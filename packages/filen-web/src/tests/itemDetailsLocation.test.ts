@@ -7,8 +7,9 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import type { Dir, File, SharedRootDir } from "@filen/sdk-rs"
 import "@/lib/i18n"
 
-const { getItemInfo, listDirectory } = vi.hoisted(() => ({
+const { getItemInfo, getDirSize, listDirectory } = vi.hoisted(() => ({
 	getItemInfo: vi.fn<(item: Dir | File) => Promise<{ path: string | null; ancestors: Dir[] }>>(),
+	getDirSize: vi.fn(() => Promise.resolve({ size: 0n, files: 0n, dirs: 0n })),
 	listDirectory: vi.fn<() => Promise<{ dirs: Dir[]; files: File[] }>>()
 }))
 
@@ -16,7 +17,7 @@ vi.mock("@/lib/sdk/client", () => ({
 	sdkApi: {
 		getItemInfo,
 		listDirectory,
-		getDirSize: () => Promise.resolve({ size: 0n, files: 0n, dirs: 0n }),
+		getDirSize,
 		getFileLinkStatus: () => Promise.resolve(null),
 		getDirectoryLinkStatus: () => Promise.resolve(null),
 		listSharedOutRoot: () => Promise.resolve({ dirs: [], files: [] })
@@ -47,7 +48,7 @@ import {
 } from "@/features/drive/queries/drive"
 import { InfoDialog } from "@/features/drive/components/infoDialog"
 import { testUuid } from "@/tests/support/uuid"
-import { receiverRole } from "@/tests/fixtures/sdk"
+import { receiverRole, sharerRole } from "@/tests/fixtures/sdk"
 
 const ROOT = testUuid("root")
 
@@ -62,8 +63,8 @@ function dir(label: string, parent: string, name = label): Dir {
 	}
 }
 
-function file(label: string, parent: string): DriveItem {
-	const raw: File = {
+function rawFile(label: string, parent: string): File {
+	return {
 		uuid: testUuid(label),
 		stableUUID: undefined,
 		parent: testUuid(parent),
@@ -76,8 +77,14 @@ function file(label: string, parent: string): DriveItem {
 		canMakeThumbnail: false,
 		meta: { type: "decoded", data: { name: `${label}.pdf`, mime: "application/pdf", modified: 0n, size: 1n, key: "k", version: 2 } }
 	}
+}
 
-	return narrowItem(raw)
+function file(label: string, parent: string): DriveItem {
+	return narrowItem(rawFile(label, parent))
+}
+
+function sharedRootInner(label: string): SharedRootDir["inner"] {
+	return { uuid: testUuid(label), color: "default", timestamp: 0n, meta: { type: "decoded", data: { name: label } } }
 }
 
 // Read under the live socket, so the listing is current.
@@ -116,6 +123,7 @@ beforeEach(async () => {
 	socketAuthenticated()
 	listDirectory.mockReset()
 	getItemInfo.mockReset()
+	getDirSize.mockClear()
 	getItemInfo.mockResolvedValue({ path: "from/the/server/", ancestors: [] })
 	queryClient.clear()
 	queryClient.setQueryData(DRIVE_ROOT_UUID_QUERY_KEY, ROOT)
@@ -277,16 +285,59 @@ describe("details location", () => {
 		expect(location("newer/answer")).toBe("")
 	})
 
-	it("asks for a shared root row, which names no parent of its own", async () => {
-		const shared = narrowItem({
-			inner: { uuid: testUuid("share"), color: "default", timestamp: 0n, meta: { type: "decoded", data: { name: "share" } } },
-			sharingRole: receiverRole(7, "friend@filen.io"),
-			writeAccess: true
-		} satisfies SharedRootDir)
+	it.each([
+		["sharedOut", receiverRole(7, "friend@filen.io")],
+		["sharedIn", sharerRole(7, "friend@filen.io")]
+	] as const)("shows no location for a %s root row, without a request", async (variant, sharingRole) => {
+		await openInfo(narrowItem({ inner: sharedRootInner("share"), sharingRole, writeAccess: true } satisfies SharedRootDir), variant)
 
-		await openInfo(shared, "sharedOut")
+		expect(getItemInfo).not.toHaveBeenCalled()
+		expect(screen.queryByText("Location")).toBeNull()
+		// The directory's size still loads.
+		expect(getDirSize).toHaveBeenCalledTimes(1)
+		expect(screen.getByText("Files")).toBeTruthy()
+	})
+
+	it("shows no location for a shared root row whose own row's answer is cached", async () => {
+		queryClient.setQueryData(itemInfoQueryKey(testUuid("share")), { path: "older/answer", ancestors: [] })
+		await openInfo(
+			narrowItem({
+				inner: sharedRootInner("share"),
+				sharingRole: receiverRole(7, "friend@filen.io"),
+				writeAccess: true
+			} satisfies SharedRootDir),
+			"sharedOut"
+		)
+
+		expect(getItemInfo).not.toHaveBeenCalled()
+		expect(screen.queryByText("Location")).toBeNull()
+	})
+
+	it("shows no location for a nested row of someone else's share, without a request", async () => {
+		const sharingRole = sharerRole(7, "friend@filen.io")
+
+		await openInfo(narrowItem({ inner: dir("theirs", "share"), sharedTag: true, sharingRole }), "sharedIn")
+
+		expect(getItemInfo).not.toHaveBeenCalled()
+		expect(screen.queryByText("Location")).toBeNull()
+		expect(getDirSize).toHaveBeenCalledTimes(1)
+		expect(screen.getByText("Files")).toBeTruthy()
+
+		cleanup()
+		await openInfo(narrowItem({ ...rawFile("theirs", "share"), sharingRole }), "sharedIn")
+
+		expect(getItemInfo).not.toHaveBeenCalled()
+		expect(screen.queryByText("Location")).toBeNull()
+	})
+
+	it("asks once for a nested row the user shared out, one of their own", async () => {
+		await openInfo(
+			narrowItem({ inner: dir("mine", "share"), sharedTag: true, sharingRole: receiverRole(7, "friend@filen.io") }),
+			"sharedOut"
+		)
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
+		expect(location("from/the/server")).toBe("")
 	})
 
 	it("follows an ancestor's rename and move while open", async () => {

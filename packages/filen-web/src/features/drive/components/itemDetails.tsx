@@ -8,6 +8,7 @@ import {
 	asDirectoryOrFile,
 	driveItemMime,
 	getSharerIdentity,
+	hasOwnLocation,
 	isDirectoryItem,
 	type DriveItem,
 	type SharedRootDriveItem
@@ -225,7 +226,7 @@ function ItemHero({
 
 // The general card in filen-mobile's order. The Location path (the cached listings where current, else getItemInfo) and
 // a directory's recursive size are off for trash (`remoteInfoEnabled`: a trashed item's ancestry has nothing navigable
-// to walk, and the worker's calls stall rather than reject on it).
+// to walk, and the worker's calls stall rather than reject on it). An item outside the user's own tree has no Location.
 function GeneralRows({
 	item,
 	variant,
@@ -240,10 +241,11 @@ function GeneralRows({
 	onNavigate: (() => void) | undefined
 }) {
 	const { t } = useTranslation("drive")
-	const cached = useCachedAncestors(item, remoteInfoEnabled)
+	const locatable = remoteInfoEnabled && hasOwnLocation(item)
+	const cached = useCachedAncestors(item, locatable)
 	const cachedCurrent = cached?.current === true
 	const infoQuery = useItemInfoQuery(item.data, {
-		enabled: remoteInfoEnabled && remoteReady && cached !== undefined && !cachedCurrent
+		enabled: locatable && remoteReady && cached !== undefined && !cachedCurrent
 	})
 	// A shared file reads as a file, a shared directory as a directory (asDirectoryOrFile) — the raw
 	// six-arm `item.type` would miss every shared arm in the branches below (see item.ts).
@@ -254,7 +256,7 @@ function GeneralRows({
 	// The sharing counterparty on the two shared variants' root rows; the only place it survives once the listing
 	// row sheds its own label on a narrow card (see driveRow.tsx).
 	const shared = sharedIdentityLabel(item, variant)
-	const remoteError = remoteInfoEnabled && !cachedCurrent && infoQuery.status === "error"
+	const remoteError = locatable && !cachedCurrent && infoQuery.status === "error"
 	// An outdated chain only stands in until an answer read after it, and past one without a path (getItemInfo's failed
 	// walk). The path names the item itself last, as get_item_path's does.
 	const answered = infoQuery.data !== undefined && infoQuery.data.path !== null
@@ -262,7 +264,7 @@ function GeneralRows({
 		cached && (cachedCurrent || !answered || infoQuery.dataUpdatedAt < cached.readAt)
 			? { path: [...cached.chain.map(ancestor => ancestor.name), driveItemName(item)].join("/"), ancestors: cached.chain }
 			: infoQuery.data
-	const remoteLoading = remoteInfoEnabled && location === undefined && infoQuery.status === "pending"
+	const remoteLoading = locatable && location === undefined && infoQuery.status === "pending"
 	const path = location?.path ?? null
 	const ancestors = location?.ancestors ?? []
 	// An item at the drive root resolves an empty path string — the root label instead; a trailing slash (get_item_path
@@ -304,7 +306,7 @@ function GeneralRows({
 				</InfoRow>
 			) : null}
 
-			{remoteInfoEnabled && (remoteLoading || remoteError || path !== null) ? (
+			{locatable && (remoteLoading || remoteError || path !== null) ? (
 				<InfoRow
 					label={t("driveInfoPath")}
 					wrap

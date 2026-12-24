@@ -632,6 +632,14 @@ describe("fetchItemInfo", () => {
 
 		await expect(fetchItemInfo(file)).resolves.toEqual(result)
 	})
+
+	// A shared root row or a public link's file: narrowed with its own uuid as the parent.
+	it("answers an item that is its own parent with no location, without a call", async () => {
+		const file = mockFile()
+
+		await expect(fetchItemInfo({ ...file, parent: file.uuid })).resolves.toEqual({ path: null, ancestors: [] })
+		expect(getItemInfo).not.toHaveBeenCalled()
+	})
 })
 
 describe("fetchDirectorySize", () => {

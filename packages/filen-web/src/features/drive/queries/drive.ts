@@ -1503,7 +1503,13 @@ export function itemInfoQueryKey(uuid: string) {
 	return ["drive", "itemInfo", uuid] as const
 }
 
+// A shared root row and a public link's file name themselves as their parent: a walk that takes the account's drive lock
+// and then always fails, so none is asked for.
 export async function fetchItemInfo(item: Dir | File): Promise<ItemInfoResult> {
+	if (item.parent === item.uuid) {
+		return { path: null, ancestors: [] }
+	}
+
 	return sdkApi.getItemInfo(item)
 }
 

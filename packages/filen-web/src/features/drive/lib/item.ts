@@ -290,6 +290,18 @@ export function isSharedOutFile(item: DriveItem): item is Extract<DriveItem, { t
 	return (item.type === "sharedFile" || item.type === "sharedRootFile") && shareRoleKind(item.data.sharingRole) === "receiver"
 }
 
+// Whether the item belongs to someone else, who shared it with the user. Its role names the other party, here the
+// sharer. One the user shared out is their own, and one without a role counts as such.
+export function isSharedWithUser(item: DriveItem): boolean {
+	return "sharingRole" in item.data && shareRoleKind(item.data.sharingRole) === "sharer"
+}
+
+// Whether the item has a place in the user's own tree to look up. A shared root row and a public link's file name
+// themselves as their parent, and a directory above someone else's item is not the user's to read.
+export function hasOwnLocation(item: DriveItem): boolean {
+	return item.data.parent !== item.data.uuid && !isSharedWithUser(item)
+}
+
 // Collapses any of the six arms onto the base directory|file projection: the base arms pass through
 // unchanged (same reference), and each shared arm re-tags to directory|file over its already
 // Dir|File-shaped `data`. The consumer fan-out routes its binary directory-vs-file dispatch through

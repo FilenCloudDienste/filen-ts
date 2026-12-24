@@ -443,8 +443,13 @@ const infoReadThisPage = new Set<string>()
 // The path the info dialog's Location row reads, from the same item-info query: read again once a page, as
 // the dialog does (its staleTime is 0), then from the cache while the cached listings still show the item
 // under the directories the entry names (nothing updates the entry on a rename or a move). One without a path is a
-// failed walk, or the info dialog's read of a Shared by me row: always read again.
+// failed walk, or a Shared by me row whose own one was not found: always read again. Someone else's item is in no
+// directory of the user's.
 async function itemInfo(row: DriveItem): Promise<ItemInfoResult> {
+	if (shareDirection(row) === "in") {
+		return { path: null, ancestors: [] }
+	}
+
 	const item = await ownDriveItem(row)
 	const base = asDirectoryOrFile(item)
 	const queryKey = itemInfoQueryKey(base.data.uuid)

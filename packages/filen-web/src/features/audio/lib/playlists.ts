@@ -4,7 +4,6 @@ import {
 	driveItemName,
 	isDotFilenSubdirName,
 	parsePlaylist,
-	shareRoleKind,
 	type Playlist,
 	type PlaylistFile,
 	addTracksToPlaylist as addTracksPure,
@@ -37,7 +36,7 @@ import {
 	noteDotFilenFile,
 	onDotFilenSubdirForgotten
 } from "@/lib/dotFilen"
-import { narrowItem, asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
+import { narrowItem, asDirectoryOrFile, isSharedWithUser, type DriveItem } from "@/features/drive/lib/item"
 import { buildQueueTrack } from "@/features/audio/lib/handoff"
 import type { QueueTrack } from "@/features/audio/store/audioQueue"
 import {
@@ -760,11 +759,6 @@ export async function deletePlaylistAction(playlist: Playlist): Promise<void> {
 }
 
 // ── Drive item ⇄ PlaylistFile ───────────────────────────────────────────
-
-// Whether the item belongs to someone else, who shared it with the user. One the user shared out is their own.
-function isSharedWithUser(item: DriveItem): boolean {
-	return "sharingRole" in item.data && shareRoleKind(item.data.sharingRole) === "sharer"
-}
 
 // Projects a picked drive file into the stored PlaylistFile shape (add-tracks picker). `null` for a
 // directory or an undecryptable file — the picker itself filters these out already; this is

@@ -1,24 +1,17 @@
-import { ancestryHits, shareRoleKind, type ParentLookup } from "@filen/shared"
-import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
+import { ancestryHits, type ParentLookup } from "@filen/shared"
+import { isDirectoryItem, isSharedWithUser, type DriveItem } from "@/features/drive/lib/item"
 import type { DirectoryTreeTarget } from "@/features/drive/components/directoryTreeSubmenu"
 
 // A move destination is illegal for two independent reasons, checked separately so the picker can
 // apply them at different points: entering a row (browsing) only ever needs the first, "Move here"
 // needs both.
 
-// A directory shared with the user sits in its owner's tree, never the user's, so it can't be above a
-// destination there. Its role names the other party, here the sharer; one without a role still counts.
-function isSharedWithUser(item: DriveItem): boolean {
-	const role = item.type === "sharedDirectory" || item.type === "sharedRootDirectory" ? item.data.sharingRole : undefined
-
-	return shareRoleKind(role) === "sharer"
-}
-
 // Item arrays (selections, drag payloads, listings, clipboard entries) are replaced, never mutated, and
 // every candidate row and dragover asks again for the same array, so each array's set is built once.
 const ownDirectoryIndexes = new WeakMap<readonly DriveItem[], ReadonlySet<string>>()
 
-// The directories among `items` that can lie on a chain in the user's own tree.
+// The directories among `items` that can lie on a chain in the user's own tree: one shared with the user sits in its
+// owner's.
 export function ownDirectoryUuids(items: readonly DriveItem[]): ReadonlySet<string> {
 	const cached = ownDirectoryIndexes.get(items)
 

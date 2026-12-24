@@ -2132,6 +2132,45 @@ describe("drive lists, sharing, contacts and transfers", () => {
 		})
 	})
 
+	it("gives an item of someone else's shared directory no path, without asking for one", async () => {
+		const taxes = testUuid("taxes")
+
+		sdk.listSharedInRoot.mockResolvedValue({ dirs: [sharedRoot(taxes, "Taxes 2025", annaRole)], files: [] })
+		sdk.listSharedDirectory.mockResolvedValue({
+			dirs: [],
+			files: [rawFile(testUuid("slip"), "payslip.pdf", taxes, "application/pdf")],
+			role: annaRole
+		})
+		await call("list_section", { section: "shared_with_me" })
+		await call("list_directory", { handle: "d1" })
+
+		const info = json(await call("get_item_info", { handle: "f1" }))
+
+		expect(info).toMatchObject({ name: "payslip.pdf" })
+		expect(info).not.toHaveProperty("path")
+		expect(sdk.getItemInfo).not.toHaveBeenCalled()
+	})
+
+	it("gives a directory nested in a shared one no path when its row carries no role", async () => {
+		const taxes = testUuid("taxes")
+		const quarter = testUuid("quarter")
+
+		sdk.listSharedInRoot.mockResolvedValue({ dirs: [sharedRoot(taxes, "Taxes 2025", annaRole)], files: [] })
+		sdk.listSharedDirectory.mockResolvedValue({
+			dirs: [{ inner: rawDir(quarter, "Q1", taxes), sharedTag: true }],
+			files: [],
+			role: undefined
+		})
+		await call("list_section", { section: "shared_with_me" })
+		await call("list_directory", { handle: "d1" })
+
+		const info = json(await call("get_item_info", { handle: "d2" }))
+
+		expect(info).toMatchObject({ name: "Q1", sharedWithYou: true })
+		expect(info).not.toHaveProperty("path")
+		expect(sdk.getItemInfo).not.toHaveBeenCalled()
+	})
+
 	it("gives a directory open on Shared with me a handle that lists through its chain", async () => {
 		const taxes = testUuid("taxes")
 		const quarter = testUuid("quarter")
