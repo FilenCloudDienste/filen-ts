@@ -225,7 +225,8 @@ export async function soak(bytes: Uint8Array, options: SoakOptions = {}): Promis
 	const deadline = performance.now() + (options.minutes ?? 0) * 60_000
 	let refused = 0
 	let operations = 0
-	let sinceSave = 0
+	// Keys recorded up to the previous save.
+	let keysAtSave = 0
 	let keyCount = 0
 	let replaced = false
 	let markup = false
@@ -265,7 +266,7 @@ export async function soak(bytes: Uint8Array, options: SoakOptions = {}): Promis
 				gate2Ms: saved.written.timings.verifyPartsMs + saved.written.timings.verifyZipMs,
 				longestTaskMs: saved.tasks.maxMs,
 				longestTaskCpuMs: saved.tasks.maxCpuMs,
-				keysP95: percentile(keys.slice(keys.length - sinceSave), 0.95)
+				keysP95: percentile(keys.slice(keysAtSave), 0.95)
 			}
 
 			saves.push(entry)
@@ -279,7 +280,7 @@ export async function soak(bytes: Uint8Array, options: SoakOptions = {}): Promis
 			failedSaves.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error))
 		}
 
-		sinceSave = 0
+		keysAtSave = keys.length
 	}
 
 	const special = async (kind: Special): Promise<void> => {
@@ -380,7 +381,6 @@ export async function soak(bytes: Uint8Array, options: SoakOptions = {}): Promis
 				}
 
 				operations++
-				sinceSave++
 
 				if (operations % plan.saveEvery === 0) await doSave()
 			}

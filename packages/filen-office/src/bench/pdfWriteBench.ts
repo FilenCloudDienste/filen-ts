@@ -36,6 +36,7 @@ async function textDocument(
 	let buffersPeak = 0
 	let heapPeak = 0
 	let retainedPeak = 0
+	let collectingCpuUs = 0
 	const start = process.cpuUsage()
 	let resumed = performance.now()
 	const writer = await PdfWriter.create({
@@ -95,9 +96,14 @@ async function textDocument(
 		// Every 50 pages: what stays reachable (garbage collected first).
 		if (index % 50 === 49) {
 			const collecting = performance.now()
+			const collectStart = process.cpuUsage()
 
 			gc()
-			// The forced collection is the bench's, not the writer's: keep it out of the slice.
+
+			const collectCpu = process.cpuUsage(collectStart)
+
+			// The forced collection is the bench's, not the writer's: keep it out of the CPU time and the slice.
+			collectingCpuUs += collectCpu.user + collectCpu.system
 			resumed += performance.now() - collecting
 			retainedPeak = Math.max(retainedPeak, memory().heap + memory().buffers - base.heap - base.buffers)
 		}
@@ -121,7 +127,14 @@ async function textDocument(
 
 	heapPeak = Math.max(heapPeak, now.heap - base.heap)
 
-	return { cpuMs: (cpu.user + cpu.system) / 1000, bytes: output.size, rssPeak, buffersPeak, heapPeak, retainedPeak }
+	return {
+		cpuMs: (cpu.user + cpu.system - collectingCpuUs) / 1000,
+		bytes: output.size,
+		rssPeak,
+		buffersPeak,
+		heapPeak,
+		retainedPeak
+	}
 }
 
 let finishMs = 0
