@@ -193,8 +193,9 @@ vi.mock("@/lib/paths", () => ({
 	normalizeFilePathForSdk: mockNormalizeFilePathForSdk
 }))
 
-const { mockRemoveDirectoryFromPhotos, mockBatcherFlushNow } = vi.hoisted(() => ({
+const { mockRemoveDirectoryFromPhotos, mockRestoreDirectoryToPhotos, mockBatcherFlushNow } = vi.hoisted(() => ({
 	mockRemoveDirectoryFromPhotos: vi.fn(),
+	mockRestoreDirectoryToPhotos: vi.fn(),
 	mockBatcherFlushNow: vi.fn()
 }))
 
@@ -224,6 +225,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdateForNormalParent: mockDriveItemsQueryUpdateForNormalParent,
 	driveItemsQueryGet: mockDriveItemsQueryGet,
 	driveItemsQueryRemoveDirectoryFromPhotos: mockRemoveDirectoryFromPhotos,
+	driveItemsQueryRestoreDirectoryToPhotos: mockRestoreDirectoryToPhotos,
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: vi.fn()
 }))
 
@@ -761,6 +763,20 @@ describe("drive.restore", () => {
 		await drive.restore({ item })
 
 		expect(mockDriveItemsQueryUpdateForNormalParent).not.toHaveBeenCalled()
+	})
+
+	it("tells Photos of a restored directory", async () => {
+		const item = makeDirItem({ uuid: "restore-dir-uuid" })
+
+		mockAuthedSdkClient.restoreDir.mockResolvedValue({ ...item.data })
+		mockUnwrappedDirIntoDriveItem.mockReturnValue({ type: "directory", data: item.data })
+
+		await drive.restore({ item })
+
+		expect(mockRestoreDirectoryToPhotos).toHaveBeenCalledExactlyOnceWith({
+			dirUuid: "restore-dir-uuid",
+			parentUuid: "parent-uuid-0001"
+		})
 	})
 
 	it("throws 'Invalid item type' for sharedFile", async () => {

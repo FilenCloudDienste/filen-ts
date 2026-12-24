@@ -7,6 +7,7 @@ const {
 	mockEnqueue,
 	mockFlushNow,
 	mockRemoveDirectoryFromPhotos,
+	mockRestoreDirectoryToPhotos,
 	mockRemoveDirectoryDescendantsFromRoots,
 	mockInvalidateAfterDeleteAll,
 	callOrder
@@ -21,6 +22,7 @@ const {
 				callOrder.push("flush")
 			}),
 			mockRemoveDirectoryFromPhotos: vi.fn(),
+			mockRestoreDirectoryToPhotos: vi.fn(),
 			mockRemoveDirectoryDescendantsFromRoots: vi.fn(),
 			mockInvalidateAfterDeleteAll: vi.fn(),
 			callOrder
@@ -97,6 +99,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdateForPhotos: vi.fn(),
 	driveItemsQueryMoveFileInPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryFromPhotos: mockRemoveDirectoryFromPhotos,
+	driveItemsQueryRestoreDirectoryToPhotos: mockRestoreDirectoryToPhotos,
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: mockRemoveDirectoryDescendantsFromRoots,
 	driveItemsQueryInvalidateAfterDeleteAll: mockInvalidateAfterDeleteAll,
 	driveItemsQueryMarkAllStale: vi.fn()
@@ -289,6 +292,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 		mockEnqueue.mockClear()
 		mockFlushNow.mockClear()
 		mockRemoveDirectoryFromPhotos.mockClear()
+		mockRestoreDirectoryToPhotos.mockClear()
 		mockRemoveDirectoryDescendantsFromRoots.mockClear()
 		mockInvalidateAfterDeleteAll.mockClear()
 		callOrder.length = 0
@@ -1123,6 +1127,7 @@ describe("handleDriveEvent — drive socket handler", () => {
 			await handleDriveEvent({ event: makeDirWithParentEvent(DriveEvent_Tags.FolderRestore, rawDir) })
 
 			expect(mockDriveItemsQueryUpdateForNormalParent).toHaveBeenCalledOnce()
+			expect(mockRestoreDirectoryToPhotos).toHaveBeenCalledExactlyOnceWith({ dirUuid: "dir-restore", parentUuid: "parent-1" })
 
 			// Should also remove from trash
 			expect(mockDriveItemsQueryUpdate).toHaveBeenCalledOnce()

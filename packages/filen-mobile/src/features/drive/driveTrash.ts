@@ -8,6 +8,7 @@ import {
 	driveItemsQueryUpdateForNormalParent,
 	driveItemsQueryGet,
 	driveItemsQueryRemoveDirectoryFromPhotos,
+	driveItemsQueryRestoreDirectoryToPhotos,
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots
 } from "@/features/drive/queries/useDriveItems.query"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
@@ -122,6 +123,13 @@ export async function restore({ item }: { item: DriveItem }) {
 			parentUuid: unwrappedParentUuid,
 			updater: prev => upsertItem(prev, item)
 		})
+
+		if (item.type === "directory") {
+			driveItemsQueryRestoreDirectoryToPhotos({
+				dirUuid: item.data.uuid,
+				parentUuid: unwrappedParentUuid
+			})
+		}
 	}
 
 	driveItemsQueryUpdateRoot("trash", prev => prev.filter(i => i.data.uuid !== item.data.uuid))

@@ -57,6 +57,7 @@ vi.mock("@/features/drive/queries/useDriveItems.query", () => ({
 	driveItemsQueryUpdateForPhotos: vi.fn(),
 	driveItemsQueryMoveFileInPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryFromPhotos: vi.fn(),
+	driveItemsQueryRestoreDirectoryToPhotos: vi.fn(),
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots: vi.fn(),
 	driveItemsQueryInvalidateAfterDeleteAll: vi.fn(),
 	driveItemsQueryMarkAllStale: vi.fn()

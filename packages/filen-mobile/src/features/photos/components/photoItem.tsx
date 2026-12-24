@@ -14,6 +14,7 @@ import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import useDriveStore, { isUuidSelected } from "@/features/drive/store/useDrive.store"
 import { IndicatorBadge } from "@/features/drive/components/item/indicators"
 import useFileKindVerdict from "@/hooks/useFileKindVerdict"
+import { driveItemDisplayName } from "@/lib/decryption"
 
 function VideoIndicator() {
 	return (
@@ -100,6 +101,10 @@ export const Photo = ({
 						// The thumbnail fills the cell, so Android's background-layer ripple would never be
 						// seen behind it (see pressables.tsx).
 						foreground={true}
+						accessibilityRole="button"
+						accessibilityLabel={driveItemDisplayName(info.item)}
+						// Never undefined: Android then keeps the last state, on recycled cells too.
+						accessibilityState={arePhotosSelected ? { selected: isSelected } : {}}
 					>
 						{previewType === "video" && <VideoIndicator />}
 						{info.item.type === "file" && info.item.data.favorited && (

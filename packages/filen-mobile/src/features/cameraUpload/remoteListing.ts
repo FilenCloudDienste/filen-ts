@@ -143,12 +143,13 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined): 
  *
  * `since` (a remoteListingPosition) opts into taking over the latest walk if it started after that
  * point, in flight or settled within SETTLED_REUSE_MS. A sync passes the position at its own start,
- * so the listing is never older than the one it would have fetched itself. The grid's re-read after a
- * socket gap passes the position when the app last left the background or the socket last dropped, to share
- * the walk of the pass the same return starts. That walk can predate the reconnect, so the grid also
- * passes when its own data was last written as `startedAfter`: a walk from before an upload or a trash
- * would revert it. Without `since` (the grid's other reads) a fresh walk always starts, since a refetch
- * must not return a listing older than the request.
+ * so the listing is never older than the one it would have fetched itself. The grid's first read, made
+ * once its tab is opened, and its re-read after a socket gap pass the position when it mounted, the app
+ * last left the background or the socket last dropped, to share the walk of the pass the same launch or
+ * return starts. That walk can predate the read, so the grid also passes when it was last written or
+ * patched as `startedAfter`: a walk from before an upload or a trash would revert it. Without `since`
+ * (the grid's other reads) a fresh walk always starts, since a refetch must not return a listing older
+ * than the request.
  */
 export async function listCameraUploadRemote({
 	remoteDir,

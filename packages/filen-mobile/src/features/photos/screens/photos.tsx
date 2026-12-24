@@ -1,15 +1,16 @@
-import { Fragment, useCallback } from "react"
+import { Fragment, useCallback, useLayoutEffect, useRef } from "react"
 import SafeAreaView from "@/components/ui/safeAreaView"
 import View from "@/components/ui/view"
 import useDriveItemsQuery from "@/features/drive/queries/useDriveItems.query"
 import useDriveListingGapRefetch from "@/features/drive/hooks/useDriveListingGapRefetch"
-import { itemSorter, captureTimestamp } from "@/lib/sort"
-import VirtualList from "@/components/ui/virtualList"
+import { itemSorter } from "@/lib/sort"
+import VirtualList, { type ListRenderItemInfo } from "@/components/ui/virtualList"
 import ListEmpty, { LoadErrorEmpty } from "@/components/ui/listEmpty"
 import { run } from "@filen/shared"
 import alerts from "@/lib/alerts"
 import useViewLayout from "@/hooks/useViewLayout"
 import useDrivePath from "@/hooks/useDrivePath"
+import useDidFocusOnce from "@/hooks/useDidFocusOnce"
 import { useFocusEffect } from "expo-router"
 import { router } from "@/lib/router"
 import cameraUpload, { useCameraUploadConfig } from "@/features/cameraUpload/cameraUpload"
@@ -28,6 +29,7 @@ import { holdsAnyOf, isPhotoGridItem } from "@/features/photos/utils"
 import { LazyWrapper } from "@/components/lazyWrapper"
 import logger from "@/lib/logger"
 import { useFileKindVerdicts } from "@/hooks/useFileKindVerdict"
+import { type DriveItemFileExtracted } from "@/types"
 
 const Photos = () => {
 	const { t } = useTranslation()
@@ -36,11 +38,11 @@ const Photos = () => {
 	const drivePath = useDrivePath()
 	const [photosGridTiles] = usePhotosGridTiles()
 	const destination = useCameraUploadDestination(config.remoteDir)
+	const didFocusOnce = useDidFocusOnce()
 
 	useFocusEffect(
 		useCallback(() => {
 			useDriveStore.getState().clearSelectedItems()
-			usePhotosStore.getState().setVisibleDate(null)
 
 			return () => {
 				useDriveStore.getState().clearSelectedItems()
@@ -48,7 +50,9 @@ const Photos = () => {
 		}, [])
 	)
 
-	const listingEnabled = drivePath.type !== null && config.enabled && config.remoteDir !== null && destination.usable
+	// The listing is the whole camera upload tree in one read, so a tab that was never opened doesn't load it.
+	const listingEnabled =
+		didFocusOnce && drivePath.type !== null && config.enabled && config.remoteDir !== null && destination.usable
 	const driveItemsQuery = useDriveItemsQuery(
 		{
 			path: drivePath
@@ -68,10 +72,32 @@ const Photos = () => {
 	const destinationUnavailable = config.enabled && config.remoteDir !== null && !destination.loading && !destination.usable
 
 	const listing = driveItemsQuery.data
-	// Sorted once per listing; a content verdict that changes what one of its files is only filters it again.
-	const sorted = listing ? itemSorter.sortItems(listing, "captureDesc") : []
 	const verdicts = useFileKindVerdicts(changed => holdsAnyOf(listing, changed))
+	// Sorted and filtered again only for a new listing or a content verdict that changes what one of its files is. No
+	// hook may sit between the two, or the compiler caches neither.
+	const sorted = listing ? itemSorter.sortItems(listing, "captureDesc") : []
 	const items = sorted.filter(item => isPhotoGridItem(item, verdicts.get(item.data.uuid) ?? null))
+
+	// A getter over a ref, as the cells read the list only at press time: renderItem then keeps its identity across
+	// listing updates and FlashList skips the cells whose own item didn't change. The layout effect lands in the same
+	// commit, before any press.
+	const listItemsRef = useRef(items)
+
+	useLayoutEffect(() => {
+		listItemsRef.current = items
+	}, [items])
+
+	const getListItems = () => listItemsRef.current
+
+	// Out of the conditional below, which the compiler caches as one block with everything the list depends on.
+	const renderItem = (info: ListRenderItemInfo<DriveItemFileExtracted>) => (
+		<Photo
+			info={info}
+			size={size}
+			drivePath={drivePath}
+			getListItems={getListItems}
+		/>
+	)
 
 	return (
 		<Fragment>
@@ -85,7 +111,7 @@ const Photos = () => {
 					className="flex-1"
 				>
 					<LazyWrapper>
-						{config.enabled && config.remoteDir && !destinationUnavailable && <DateRange />}
+						{config.enabled && config.remoteDir && !destinationUnavailable && <DateRange items={items} />}
 						<WaitingForPower
 							active={config.enabled && config.remoteDir !== null && !destinationUnavailable && config.onlyWhileCharging}
 						/>
@@ -106,28 +132,18 @@ const Photos = () => {
 									itemVisiblePercentThreshold: 99
 								}}
 								onViewableItemsChanged={info => {
-									const firstItem = info.viewableItems[0]
+									const firstVisibleIndex = info.viewableItems[0]?.index ?? null
 
-									if (!firstItem) {
+									// None is reported for an emptied grid, but also while no photo is fully visible (tiles
+									// taller than the screen): the last index then still stands.
+									if (firstVisibleIndex === null) {
 										return
 									}
 
-									// Same best-effort capture timestamp the grid is SORTED by (#43) —
-									// labeling rows with the raw `created` resurfaced the exact garbage
-									// dates (upload-stamped, epoch-zero) the capture key clamps away.
-									usePhotosStore.getState().setVisibleDate(captureTimestamp(firstItem.item))
+									usePhotosStore.getState().setFirstVisibleIndex(firstVisibleIndex)
 								}}
 								data={items}
-								renderItem={info => {
-									return (
-										<Photo
-											info={info}
-											size={size}
-											drivePath={drivePath}
-											getListItems={() => items}
-										/>
-									)
-								}}
+								renderItem={renderItem}
 								requiresOnline={true}
 								onRefresh={async () => {
 									const listingPosition = remoteListingPosition()

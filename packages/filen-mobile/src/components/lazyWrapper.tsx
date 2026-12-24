@@ -1,6 +1,5 @@
 import View from "@/components/ui/view"
-import { useIsFocused } from "expo-router"
-import { useRef } from "react"
+import useDidFocusOnce from "@/hooks/useDidFocusOnce"
 import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { ActivityIndicator } from "react-native"
 
@@ -18,16 +17,9 @@ function LazyFallback() {
 }
 
 export function LazyWrapper({ children }: { children: React.ReactNode }) {
-	const isFocused = useIsFocused()
-	const didFocusOnce = useRef(false)
+	const didFocusOnce = useDidFocusOnce()
 
-	if (isFocused) {
-		// eslint-disable-next-line react-hooks-js/refs
-		didFocusOnce.current = true
-	}
-
-	// eslint-disable-next-line react-hooks-js/refs
-	if (!didFocusOnce.current) {
+	if (!didFocusOnce) {
 		return <LazyFallback />
 	}
 

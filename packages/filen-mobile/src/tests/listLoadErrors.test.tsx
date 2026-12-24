@@ -50,7 +50,7 @@ vi.mock("@/lib/sort", () => ({
 }))
 vi.mock("react-native", async () => ({ ...(await import("@/tests/mocks/reactNative")), ActivityIndicator: () => null }))
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
-vi.mock("expo-router", () => ({ useLocalSearchParams: () => mocks.params, useFocusEffect: () => {} }))
+vi.mock("expo-router", () => ({ useLocalSearchParams: () => mocks.params, useFocusEffect: () => {}, useIsFocused: () => true }))
 
 vi.mock("@/hooks/useDismissStack", () => ({ default: () => () => {} }))
 vi.mock("@/hooks/useResolveClassNames", () => ({ useResolveClassNames: () => ({ color: "#000" }) }))

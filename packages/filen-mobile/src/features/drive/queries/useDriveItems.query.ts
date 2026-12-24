@@ -1,3 +1,4 @@
+import { useRef } from "react"
 import { useQuery, type Query, type UseQueryOptions, type UseQueryResult } from "@tanstack/react-query"
 import { queryUpdater, preserveArrayIdentity, queryClient, getCachedQuery, type QueryUpdater } from "@/queries/client"
 import auth from "@/lib/auth"
@@ -33,6 +34,7 @@ import type { DriveItem } from "@/types"
 import offline from "@/features/offline/offline"
 import cameraUpload from "@/features/cameraUpload/cameraUpload"
 import { listCameraUploadRemote, remoteWalkDropsEntries, type WalkTakeOver } from "@/features/cameraUpload/remoteListing"
+import useRemoteListingGapPosition from "@/features/drive/hooks/useRemoteListingGapPosition"
 import logger from "@/lib/logger"
 import events from "@/lib/events"
 import copyActivity from "@/features/drive/copyActivity"
@@ -583,6 +585,26 @@ export async function fetchData(
 
 const listingReadPatches = createReadPatches<Awaited<ReturnType<typeof fetchData>>>()
 
+// When a patch last reached a Photos listing, also one that found nothing to change in it, or a change that may
+// concern it was left out.
+let photosPatchedAt = 0
+
+// The walk a read of the Photos grid may take over: one started after `since` and after the grid's last patch or read,
+// as an upload or a trash since would be reverted. None for a grid without data, which takes no patches that would tell,
+// or for one marked stale: a change it missed may be newer than the walk.
+function photosWalkTakeOver(params: UseDriveItemsQueryParams, since: number): WalkTakeOver | undefined {
+	const state = queryClient.getQueryState<Awaited<ReturnType<typeof fetchData>>>(driveItemsQueryKey(params))
+
+	if (params.path.type !== "photos" || state?.data === undefined || state.isInvalidated) {
+		return undefined
+	}
+
+	return {
+		since,
+		startedAfter: Math.max(state.dataUpdatedAt, photosPatchedAt)
+	}
+}
+
 // The read behind every listing query: what lands on the listing meanwhile (an upload, a trash, a socket event) stays
 // on top of the server's snapshot (see createReadPatches).
 async function readListing(params: Parameters<typeof fetchData>[0]): Promise<Awaited<ReturnType<typeof fetchData>>> {
@@ -640,10 +662,31 @@ function removeVolatileParamsForKey(params: UseDriveItemsQueryParams): UseDriveI
 	}
 }
 
+// Photos reads its listing once its tab is opened, when camera upload may have walked the tree already. Only that first
+// read may take the walk over: a refetch must not return a listing older than its request.
+function useListingQueryFn(params: UseDriveItemsQueryParams): (context: { signal: AbortSignal }) => ReturnType<typeof readListing> {
+	const remoteListingSince = useRemoteListingGapPosition(params.path.type === "photos")
+	const isFirstRead = useRef(true)
+
+	return ({ signal }) => {
+		const walkTakeOver = isFirstRead.current ? photosWalkTakeOver(params, remoteListingSince.current) : undefined
+
+		isFirstRead.current = false
+
+		return readListing({
+			...params,
+			signal,
+			walkTakeOver
+		})
+	}
+}
+
 export function useDriveItemsQuery(
 	params: UseDriveItemsQueryParams,
 	options?: Omit<UseQueryOptions, "queryKey" | "queryFn">
 ): UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error> {
+	const queryFn = useListingQueryFn(params)
+
 	// The offline branch of fetchData reads only from the local offline.* store
 	// and never touches the network — it must not be paused by TanStack's
 	// "offlineFirst" gating. All other path types use the global default.
@@ -656,11 +699,7 @@ export function useDriveItemsQuery(
 		// (notably the `shared` nav context) — feeding it the stripped params would silently never
 		// deliver them, so the two intentionally diverge.
 		queryKey: driveItemsQueryKey(params),
-		queryFn: ({ signal }) =>
-			readListing({
-				...params,
-				signal
-			})
+		queryFn
 	})
 
 	return query as UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error>
@@ -676,9 +715,8 @@ export function driveItemsQueryPath(query: { queryKey: readonly unknown[] }): Us
 }
 
 // Reads a mounted listing again. A read under way over data is replaced: the caller knows it began too early. A first
-// one would be joined, so the caller lets it finish before (useRefetchAfterSocketGap). Photos may take
-// over a walk started after `remoteListingSince` and after the grid was last written (an upload or a trash may have
-// followed the walk); a later refetch may not, whoever starts it.
+// one would be joined, so the caller lets it finish before (useRefetchAfterSocketGap). Photos may take over a walk
+// started after `remoteListingSince` (see photosWalkTakeOver); a later refetch may not, whoever starts it.
 export async function driveItemsQueryReadAgain(params: UseDriveItemsQueryParams, remoteListingSince: number): Promise<void> {
 	const query = getCachedQuery<Awaited<ReturnType<typeof fetchData>>>(driveItemsQueryKey(params))
 
@@ -693,12 +731,7 @@ export async function driveItemsQueryReadAgain(params: UseDriveItemsQueryParams,
 			? {
 					...query.options,
 					queryFn: ({ signal }) => {
-						const walkTakeOver = takeOver
-							? {
-									since: remoteListingSince,
-									startedAfter: query.state.dataUpdatedAt
-								}
-							: undefined
+						const walkTakeOver = takeOver ? photosWalkTakeOver(params, remoteListingSince) : undefined
 
 						// The query keeps these options until its observer fetches next.
 						takeOver = false
@@ -862,6 +895,10 @@ function updateListing(
 	const queryKey = driveItemsQueryKey(params)
 
 	listingReadPatches.record(queryKey, updater)
+
+	if (params.path.type === "photos") {
+		photosPatchedAt = Date.now()
+	}
 
 	const currentData = queryClient.getQueryState<Awaited<ReturnType<typeof fetchData>>>(queryKey)?.data
 
@@ -1283,12 +1320,22 @@ function ancestryRelation(uuid: string, ancestorUuid: string): AncestryRelation 
 	return "unknown"
 }
 
-// Gates the APPEND into the recursive photos query so a file uploaded OUTSIDE the camera-upload subtree
-// is never wrongly inserted there (it would otherwise linger until the query next refetches). An
-// uncached ancestor counts as outside — a miss (the item just shows on the next fetch) is acceptable; a
-// false insert is not.
+// Whether a directory is known to lie in the camera-upload tree. An uncached ancestor counts as outside.
 function isUnderCameraUploadRoot(parentUuid: string, rootUuid: string): boolean {
 	return ancestryRelation(parentUuid, rootUuid) === "inside"
+}
+
+// Gates the APPEND into the recursive photos query so a file uploaded OUTSIDE the camera-upload subtree is never
+// wrongly inserted there (it would otherwise linger until the query next refetches). One left out because its ancestry
+// isn't cached may still belong there, so the grid's next read walks afresh.
+function reachesPhotos(parentUuid: string, rootUuid: string): boolean {
+	const relation = ancestryRelation(parentUuid, rootUuid)
+
+	if (relation === "unknown") {
+		photosPatchedAt = Date.now()
+	}
+
+	return relation === "inside"
 }
 
 type PhotosParams = {
@@ -1346,7 +1393,7 @@ export function driveItemsQueryUpsertManyIntoPhotos(entries: readonly { parentUu
 			let inside = relations.get(entry.parentUuid)
 
 			if (inside === undefined) {
-				inside = isUnderCameraUploadRoot(entry.parentUuid, rootUuid)
+				inside = reachesPhotos(entry.parentUuid, rootUuid)
 
 				relations.set(entry.parentUuid, inside)
 			}
@@ -1390,14 +1437,17 @@ export function driveItemsQueryRemoveDirectoryFromPhotos({
 }): void {
 	withReadPhotosListing("driveItemsQueryRemoveDirectoryFromPhotos", (params, rootUuid) => {
 		if (newParentUuid !== undefined) {
+			// It may bring photos into the tree, which only the next read lists.
+			if (ancestryRelation(newParentUuid, rootUuid) !== "outside") {
+				photosPatchedAt = Date.now()
+
+				return
+			}
+
 			// A directory that was outside the tree took no photos out of it: it had none, or it is the
 			// camera-upload root or one of its ancestors, and the whole tree went along. One walk up from
 			// where it was answers most moves without reading the grid.
 			if (previousParentUuid && ancestryRelation(previousParentUuid, rootUuid) === "outside") {
-				return
-			}
-
-			if (ancestryRelation(newParentUuid, rootUuid) !== "outside") {
 				return
 			}
 		}
@@ -1425,6 +1475,16 @@ export function driveItemsQueryRemoveDirectoryFromPhotos({
 	})
 }
 
+// A directory restored from the trash may bring photos into the camera-upload tree, or the tree itself back, which only
+// the grid's next read lists: that one walks afresh.
+export function driveItemsQueryRestoreDirectoryToPhotos({ dirUuid, parentUuid }: { dirUuid: string; parentUuid: string }): void {
+	withReadPhotosListing("driveItemsQueryRestoreDirectoryToPhotos", (_params, rootUuid) => {
+		if (ancestryRelation(parentUuid, rootUuid) !== "outside" || ancestryRelation(rootUuid, dirUuid) !== "outside") {
+			photosPatchedAt = Date.now()
+		}
+	})
+}
+
 // A moved file leaves Photos when its new parent is known to lie outside the camera-upload tree and joins it when that
 // lies inside. A row already there takes `updater`. One walk up from its previous parent answers most moves without
 // reading the grid: a file from outside the tree has no row there.
@@ -1443,6 +1503,10 @@ export function driveItemsQueryMoveFileInPhotos({
 		const relation = parentUuid === null ? "unknown" : ancestryRelation(parentUuid, rootUuid)
 
 		if (relation !== "inside" && previousParentUuid && ancestryRelation(previousParentUuid, rootUuid) === "outside") {
+			if (relation === "unknown") {
+				photosPatchedAt = Date.now()
+			}
+
 			return
 		}
 
@@ -1539,7 +1603,7 @@ export function driveItemsQueryUpdateForPhotos({
 		.then(config => {
 			const params = photosParams(config)
 
-			if (!params || (parentUuid !== undefined && !isUnderCameraUploadRoot(parentUuid, params.path.uuid))) {
+			if (!params || (parentUuid !== undefined && !reachesPhotos(parentUuid, params.path.uuid))) {
 				return
 			}
 
@@ -1650,7 +1714,7 @@ export function driveItemsQueryRefetchAfterSocketGap(destinationUuid: string | n
 	}
 
 	withReadPhotosListing("driveItemsQueryRefetchAfterSocketGap", (params, rootUuid) => {
-		if (isUnderCameraUploadRoot(parentUuid, rootUuid)) {
+		if (reachesPhotos(parentUuid, rootUuid)) {
 			invalidateListingActive(driveItemsQueryKey(params), "invalidation after a socket gap failed")
 		}
 	})

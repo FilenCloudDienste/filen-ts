@@ -7,6 +7,7 @@ import {
 	driveItemsQueryUpdateForNormalParent,
 	driveItemsQueryUpdateForPhotos,
 	driveItemsQueryRemoveDirectoryFromPhotos,
+	driveItemsQueryRestoreDirectoryToPhotos,
 	driveItemsQueryRemoveDirectoryDescendantsFromRoots,
 	driveItemsQueryInvalidateAfterDeleteAll,
 	driveItemsQueryMarkAllStale
@@ -613,6 +614,11 @@ export async function handleDriveEvent({ event }: { event: DriveSocketEvent }): 
 				driveItemsQueryUpdateForNormalParent({
 					parentUuid: unwrappedParentUuid,
 					updater: prev => upsertItem(prev, driveItem)
+				})
+
+				driveItemsQueryRestoreDirectoryToPhotos({
+					dirUuid: inner.dir.uuid,
+					parentUuid: unwrappedParentUuid
 				})
 			}
 

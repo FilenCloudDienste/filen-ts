@@ -24,7 +24,7 @@ vi.mock("@filen/sdk-rs", () => ({ PasswordState: {}, AnyLinkedDir: {} }))
 import { resolveDriveHeaderTitle, resolveDriveSearchScopeName } from "@/features/drive/utils"
 import { isDriveItemInSelection } from "@/features/drive/store/useDrive.store"
 import { driveRowKey } from "@/features/drive/driveSharer"
-import { compileWithReactCompiler, compilerFailures, requireFromBabelPreset } from "@/tests/compileWithReactCompiler"
+import { compileWithReactCompiler, compilerFailures, memoDependencies, requireFromBabelPreset } from "@/tests/compileWithReactCompiler"
 
 function withDefault<T>(value: T): { __esModule: true; default: T } {
 	return { __esModule: true, default: value }
@@ -81,6 +81,16 @@ describe("React Compiler coverage of the drive hot path", () => {
 		expect(code).toMatch(
 			/===\s*Symbol\.for\("react\.memo_cache_sentinel"\)\s*\)\s*\{\s*\w+\s*=\s*\(\)\s*=>\s*listItemsRef\.current\s*;/
 		)
+	})
+
+	// The list sits in a conditional the compiler caches as one block, so an inline renderItem is new whenever the listing
+	// is, whatever it captures.
+	it("keeps the Photos grid's renderItem across listing changes, and its photos across other renders", () => {
+		const { events, code } = compileWithReactCompiler("features/photos/screens/photos.tsx")
+
+		expect(compilerFailures(events)).toEqual([])
+		expect(memoDependencies(code, /var renderItem=(t\d+);/)).toEqual(["drivePath", "size"])
+		expect(code).toMatch(/if\(\$\[\d+\]!==listing\|\|\$\[\d+\]!==verdicts\)\{var sorted=/)
 	})
 
 	// A component the compiler skips runs unmemoized: every row menu rebuilds its native config on each render, and the

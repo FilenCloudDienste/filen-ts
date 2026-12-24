@@ -59,7 +59,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/lib/cache", () => ({
 	default: {
 		rootUuid: "root",
-		directoryUuidToAnyNormalDir: { get: (uuid: string) => ({ uuid }) },
+		directoryUuidToAnyNormalDir: { get: (uuid: string) => (uuid === "uncached" ? undefined : { uuid }) },
 		uuidToAnyDriveItem: { get: () => undefined },
 		cacheDriveItem: h.cacheDriveItem,
 		cacheNewFile: vi.fn(),
@@ -105,6 +105,11 @@ import useDriveItemsQuery, {
 	driveItemsQueryFindFileInNormalParent,
 	driveItemsQueryGet,
 	driveItemsQueryKey,
+	driveItemsQueryMarkAllStale,
+	driveItemsQueryMoveFileInPhotos,
+	driveItemsQueryRemoveDirectoryFromPhotos,
+	driveItemsQueryRestoreDirectoryToPhotos,
+	driveItemsQueryRefetchAfterSocketGap,
 	driveItemsQueryUpdate,
 	driveItemsQueryUpsertManyForNormalParent,
 	driveItemsQueryUpsertManyIntoPhotos
@@ -140,9 +145,9 @@ const Badge = () => {
 	return null
 }
 
-const Listing = ({ path }: { path: DrivePath }) => {
-	useDriveItemsQuery({ path })
-	useDriveListingGapRefetch(path, true)
+const Listing = ({ path, enabled = true }: { path: DrivePath; enabled?: boolean }) => {
+	useDriveItemsQuery({ path }, { enabled })
+	useDriveListingGapRefetch(path, enabled)
 
 	return null
 }
@@ -673,6 +678,158 @@ describe("photos", () => {
 		await show([photos, true])
 
 		expect(h.sdk.listDirRecursiveWithPaths).toHaveBeenCalledTimes(1)
+	})
+
+	// The tab is mounted at launch and reads its listing once it is opened, when camera upload may be walking already.
+	describe("opened after camera upload started its walk", () => {
+		const unopened = (
+			<Listing
+				path={{ type: "photos", uuid: "camera" }}
+				enabled={false}
+			/>
+		)
+		const walks = () => h.sdk.listDirRecursiveWithPaths.mock.calls.length
+		const restore = () => queryClient.setQueryData(driveItemsQueryKey(photosParams), [row("p1")], { updatedAt: Date.now() - MINUTE })
+		const walk = () => listCameraUploadRemote({ remoteDir: cameraDir, since: remoteListingPosition() })
+
+		let day = 0
+
+		// Past the patches of every test before: the module remembers when the last one was.
+		beforeEach(() => pass(++day * 24 * 60 * MINUTE))
+
+		it("takes over that walk, but not again for a refetch", async () => {
+			restore()
+
+			const show = await mount([unopened, true])
+			const answer = holdNext(h.sdk.listDirRecursiveWithPaths)
+			const uploadPass = walk()
+
+			pass(2000)
+			await show([photos, true])
+
+			expect(walks()).toBe(1)
+
+			await answer({ dirs: [], files: [{ file: { uuid: "p1" } }, { file: { uuid: "p2" } }] })
+			await uploadPass
+
+			expect(uuidsIn(photosParams)).toEqual(["p1", "p2"])
+			expect(walks()).toBe(1)
+
+			await act(async () => {
+				await queryClient.refetchQueries()
+			})
+
+			expect(walks()).toBe(2)
+		})
+
+		it("takes over a walk that just finished", async () => {
+			restore()
+
+			const show = await mount([unopened, true])
+
+			await walk()
+			pass(3000)
+			await show([photos, true])
+
+			expect(walks()).toBe(1)
+		})
+
+		it("takes over a walk followed by a restore outside the tree", async () => {
+			restore()
+
+			const show = await mount([unopened, true])
+
+			await walk()
+			pass(1000)
+			driveItemsQueryRestoreDirectoryToPhotos({ dirUuid: "docs", parentUuid: "root" })
+			await settle()
+			await show([photos, true])
+
+			expect(walks()).toBe(1)
+		})
+
+		it("walks afresh for a refetch while the taken over walk is under way", async () => {
+			restore()
+
+			const show = await mount([unopened, true])
+			const answer = holdNext(h.sdk.listDirRecursiveWithPaths)
+			const uploadPass = walk()
+
+			await show([photos, true])
+			h.sdk.listDirRecursiveWithPaths.mockResolvedValue({ dirs: [], files: [{ file: { uuid: "fresh" } }] })
+			await act(async () => {
+				await queryClient.refetchQueries()
+			})
+			await answer({ dirs: [], files: [] })
+			await uploadPass
+
+			expect(uuidsIn(photosParams)).toEqual(["fresh"])
+			expect(walks()).toBe(2)
+		})
+
+		it.each([
+			["an upload", restore, () => driveItemsQueryUpdate({ params: photosParams, updater: prev => [...prev, row("uploaded")] })],
+			// The walk still lists it, and nothing would take it away again.
+			[
+				"a trash of a photo the grid doesn't hold",
+				restore,
+				() => driveItemsQueryUpdate({ params: photosParams, updater: prev => prev })
+			],
+			// A grid that was never read takes no patch, so nothing tells of the upload.
+			[
+				"an upload the unread grid didn't take",
+				() => {},
+				() => driveItemsQueryUpsertManyIntoPhotos([{ parentUuid: "camera", item: row("uploaded") }])
+			],
+			// Whether it lies below the camera upload root is not known, so no patch adds it.
+			[
+				"an upload into a directory that isn't cached",
+				restore,
+				() => driveItemsQueryUpsertManyIntoPhotos([{ parentUuid: "uncached", item: row("uploaded") }])
+			],
+			[
+				"a file moved into a directory that isn't cached",
+				restore,
+				() =>
+					driveItemsQueryMoveFileInPhotos({
+						item: { type: "file", data: { uuid: "moved", parent: "uncached" } } as unknown as Extract<DriveItem, { type: "file" }>,
+						previousParentUuid: "root",
+						updater: prev => prev
+					})
+			],
+			[
+				"a directory moved into the tree",
+				restore,
+				() => driveItemsQueryRemoveDirectoryFromPhotos({ dirUuid: "album", newParentUuid: "camera", previousParentUuid: "root" })
+			],
+			[
+				"a directory restored into the tree",
+				restore,
+				() => driveItemsQueryRestoreDirectoryToPhotos({ dirUuid: "album", parentUuid: "camera" })
+			],
+			[
+				"a restore of the camera upload directory",
+				restore,
+				() => driveItemsQueryRestoreDirectoryToPhotos({ dirUuid: "camera", parentUuid: "root" })
+			],
+			["a socket gap", restore, () => (drop(), connect())],
+			// Changes that reached no patch only mark the grid stale.
+			["a drive event that couldn't be read", restore, () => driveItemsQueryMarkAllStale()],
+			["a copy into it that missed socket events", restore, () => driveItemsQueryRefetchAfterSocketGap("camera")]
+		])("walks afresh when the walk was followed by %s", async (_name, before, after) => {
+			before()
+
+			const show = await mount([unopened, true])
+
+			connect()
+			await walk()
+			pass(1000)
+			after()
+			await settle()
+			await show([photos, true])
+
+			expect(walks()).toBe(2)
+		})
 	})
 
 	it("doesn't walk while hidden", async () => {
