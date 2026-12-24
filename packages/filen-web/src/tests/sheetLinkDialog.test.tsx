@@ -76,6 +76,7 @@ describe("editing a link to a place in the workbook", () => {
 		["Totals", "Totals"],
 		[" #Totals", "Totals"],
 		["Umsätze", "Umsätze"],
+		["हिन्दी", "हिन्दी"],
 		["_xlnm.Print_Area", "_xlnm.Print_Area"],
 		["YTD2024", "YTD2024"],
 		["Two!Local", "Two!Local"]
@@ -87,7 +88,7 @@ describe("editing a link to a place in the workbook", () => {
 		})
 	})
 
-	it.each(["Two!B5:C6", "$B$5:$C$6", "हिन्दी"])("shows the cells %s goes to", location => {
+	it.each(["Two!B5:C6", "$B$5:$C$6", "Two words"])("shows the cells %s goes to", location => {
 		expect(editTooltip(location)).toEqual({
 			reference: "B5:C6",
 			sheet: "Two",

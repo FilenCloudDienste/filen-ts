@@ -43,6 +43,7 @@ const FILE_CELL: NameBoxCell = { row: 0, col: 0 }
 const CELL = /^\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$/
 const COLUMN = /^\$?([A-Za-z]{1,3})$/
 const ROW = /^\$?([0-9]{1,7})$/
+const CELL_SHAPED = /^([A-Za-z]{1,3})([0-9]+)$/
 // How many names one name may go through (one naming another) before it counts as naming nothing.
 const MAX_NAME_DEPTH = 4
 
@@ -159,6 +160,14 @@ function sheetName(text: string): string | null {
 	return text === "" || /['\s]/.test(text) ? null : text
 }
 
+// Whether text has a cell's shape past the grid (YTD2024): no reference, and no name to define here, but one a workbook
+// may hold.
+function pastGrid(text: string): boolean {
+	const match = CELL_SHAPED.exec(text)
+
+	return match !== null && (columnIndex(match[1] ?? "") >= SHEET_MAX_COLS || Number(match[2]) > SHEET_MAX_ROWS)
+}
+
 export function parseNameBox(input: string): NameBoxTarget | null {
 	const text = input.trim()
 	const bang = sheetSeparator(text)
@@ -175,7 +184,7 @@ export function parseNameBox(input: string): NameBoxTarget | null {
 		return { kind: "range", sheet, range }
 	}
 
-	return definedNameProblem(rest) === null ? { kind: "name", sheet, name: rest } : null
+	return definedNameProblem(rest) === null || pastGrid(rest) ? { kind: "name", sheet, name: rest } : null
 }
 
 // One answer's defined names by scope (a sheet's id, null for the workbook's) and upper-case shown name, the first of

@@ -1,14 +1,20 @@
 // Defined names as Excel takes them (ECMA-376 Part 1 §18.2.5 definedName; support.microsoft.com "Names in
-// formulas"): a letter, "_" or "\" first, then letters, digits, "_", ".", "\" and "?"; never a cell's or an R1C1
-// reference's shape; at most 255 characters; unique whatever their case within their scope (the workbook, or one
-// sheet). Built-in names are written with the _xlnm. prefix and shown without it.
+// formulas"): a letter, "_" or "\" first, then letters, digits, "_", ".", "\", "?" and what scripts write within words
+// (combining marks, joiners); never a cell's or an R1C1 reference's shape; at most 255 characters; unique whatever their
+// case within their scope (the workbook, or one sheet). Built-in names are written with the _xlnm. prefix and shown
+// without it.
 
 export const MAX_DEFINED_NAME = 255
 
 // The prefix a built-in name (Print_Area, _FilterDatabase) has in the file.
 export const BUILT_IN_NAME_PREFIX = "_xlnm."
 
-const NAME = /^[\p{L}_\\][\p{L}\p{N}_.\\?]*$/u
+const NAME_CHAR = /[\p{L}\p{M}\p{N}_.\\?\u200C\u200D]/u
+const NAME = new RegExp(`^[\\p{L}_\\\\]${NAME_CHAR.source}*$`, "u")
+// What only continues the character before it: combining marks and joiners.
+const CONTINUES = /[\p{M}\u200C\u200D]/u
+// Picks how the character before it is drawn (text or emoji); not seen itself.
+const VARIATION_SELECTOR = /[\uFE00-\uFE0F]/
 // A cell's shape, in or past the grid (A1, XFD1048576, ZZZ9).
 const CELL_SHAPED = /^[A-Za-z]{1,3}[0-9]+$/
 // An R1C1 reference's shape: R, C, RC, R1, C1, R1C1.
@@ -52,7 +58,8 @@ export function sameDefinedName(a: string, b: string): boolean {
 }
 
 // A name made from a label (Create from Selection), as Excel makes it: each character a name cannot hold as "_",
-// "_" first when the first cannot start one or the name reads as a reference. Null for an empty label.
+// "_" first when the first cannot start one or the name reads as a reference. A mark or joiner whose own character became
+// "_" does too, so an emoji leaves nothing invisible in the name. Null for an empty label.
 export function nameFromLabel(label: string): string | null {
 	const trimmed = label.trim()
 
@@ -61,11 +68,13 @@ export function nameFromLabel(label: string): string | null {
 	// Only the characters a name can keep are looked at: a label may be a whole cell's text.
 	let name = ""
 	let kept = 0
+	let holds = false
 
 	for (const char of trimmed) {
 		if (kept === MAX_DEFINED_NAME) break
 
-		name += /[\p{L}\p{N}_.\\?]/u.test(char) ? char : "_"
+		holds = NAME_CHAR.test(char) && !VARIATION_SELECTOR.test(char) && (holds || !CONTINUES.test(char))
+		name += holds ? char : "_"
 		kept++
 	}
 

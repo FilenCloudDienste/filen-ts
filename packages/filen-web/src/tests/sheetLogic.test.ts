@@ -7,6 +7,7 @@ import {
 	resolveNameBox,
 	type NameBoxDefinedNames
 } from "@/features/spreadsheet/lib/nameBox.logic"
+import { definesName } from "@/features/spreadsheet/names/names.logic"
 import { csvRefusalKey, readOnlyNoteKey, refusalKey, viewOnlyKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import { SheetEventRelay } from "@/features/spreadsheet/lib/sheetEvents"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetEvent, type SheetRange, type SheetSummary } from "@filen/office/core/sheet"
@@ -52,12 +53,26 @@ describe("name box", () => {
 		expect(parseNameBox("Total?")).toEqual({ kind: "name", sheet: null, name: "Total?" })
 	})
 
-	it("refuses anything past the grid or neither a reference nor a name", () => {
+	it("reads a defined name with combining marks, as Thai and Hindi words have", () => {
+		for (const name of ["ค่าเช่า", "हिन्दी"]) {
+			expect(parseNameBox(name)).toEqual({ kind: "name", sheet: null, name })
+		}
+	})
+
+	it("reads a cell's shape past the grid as a name a workbook may hold, but defines no new one", () => {
+		for (const name of ["YTD2024", "ZIP007", "XFE1", "A1048577"]) {
+			expect(parseNameBox(name), name).toEqual({ kind: "name", sheet: null, name })
+			expect(definesName(name, 1, []), name).toBe(false)
+		}
+	})
+
+	it("refuses anything neither a reference nor a name", () => {
 		for (const input of [
 			"",
 			"A0",
-			"XFE1",
-			"A1048577",
+			"A00000001",
+			"A1:XFE1",
+			"$XFE$1",
 			"A1:B2:C3",
 			"A1:B",
 			"1A",
@@ -114,6 +129,27 @@ describe("name box", () => {
 		for (const name of ["Loop", "Two", "Rate", "Missing", "Other"]) {
 			expect(go(name, 1), name).toBeNull()
 		}
+	})
+
+	it("goes to a held name shaped like a cell past the grid, and lists only names it goes to", () => {
+		const past: NameBoxDefinedNames = [
+			{ name: "YTD2024", sheet: null, formula: "Data!$A$1:$A$2" },
+			{ name: "Alias", sheet: null, formula: "YTD2024" }
+		]
+		const listed = nameBoxNames(2, sheets, past)
+
+		expect(listed).toEqual(["Alias", "YTD2024"])
+
+		for (const input of [...listed, "ytd2024"]) {
+			const target = parseNameBox(input)
+
+			expect(target === null ? null : resolveNameBox(target, 2, sheets, past), input).toEqual({
+				sheet: 1,
+				range: { startRow: 0, startCol: 0, endRow: 1, endCol: 0 }
+			})
+		}
+
+		expect(go("XFE1", 1)).toBeNull()
 	})
 
 	it("reads a name's relative references from the active cell, as the Name Manager shows them", () => {

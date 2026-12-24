@@ -4,10 +4,19 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../protocol"
 // R1C1 references (as Google Sheets puts formulas on the clipboard, data-sheets-formula) as A1 ones for the cell at
 // `row`, `col` (0-based). R[n] and C[n] are relative, Rn and Cn absolute ($), R or C alone the cell's own row or
 // column; a reference naming only rows (columns) is whole rows (columns). Text in quotes ("…" literals, '…' sheet
-// names) is left as written, as are words that only start like a reference (ROUND, COUNT). A reference past the sheet
-// becomes #REF!.
+// names) is left as written, as are words that only start like a reference (ROUND, COUNT). References are written in
+// upper case, so r, c and rc are names, as are R, C and RC where the formula declares them (LAMBDA(R,SUM(R))). A
+// reference past the sheet becomes #REF!.
 
 const PART = /^(?:\[(-?\d{1,7})\]|(\d{1,7}))?/
+const DECLARES = /(?:LAMBDA|LET)\s*\(/i
+// Quoted text, words and single characters, spaces left out.
+const TOKENS = /"[^"]*"|'[^']*'|[\w.]+|\S/g
+// Every how many of its arguments a function declares a name with, its last one (the result) aside.
+const DECLARING: ReadonlyMap<string, number> = new Map([
+	["LAMBDA", 1],
+	["LET", 2]
+])
 
 interface Part {
 	readonly kind: "row" | "col"
@@ -30,7 +39,7 @@ function readReference(text: string, at: number, row: number, col: number): { pa
 		["R", "row"],
 		["C", "col"]
 	] as const) {
-		if ((text[i] ?? "").toUpperCase() !== letter) continue
+		if (text[i] !== letter) continue
 
 		const match = PART.exec(text.slice(i + 1, i + 12))
 		const relative = match?.[1]
@@ -50,6 +59,43 @@ function readReference(text: string, at: number, row: number, col: number): { pa
 	return { parts, end: i }
 }
 
+// The names a formula's LAMBDA and LET calls declare, in upper case.
+function declaredNames(formula: string): ReadonlySet<string> {
+	const names = new Set<string>()
+
+	if (!DECLARES.test(formula)) return names
+
+	const open: { readonly every: number; argument: number }[] = []
+	let last = ""
+	// How many tokens the current argument has so far.
+	let count = 0
+
+	for (const [token] of formula.matchAll(TOKENS)) {
+		if (token === "(" || token === "{") {
+			open.push({ every: token === "(" ? (DECLARING.get(last.toUpperCase()) ?? 0) : 0, argument: 0 })
+			count = 0
+		} else if (token === "," || token === ";") {
+			const call = open[open.length - 1]
+
+			if (call !== undefined) {
+				if (count === 1 && call.every > 0 && call.argument % call.every === 0) names.add(last.toUpperCase())
+
+				call.argument++
+			}
+
+			count = 0
+		} else {
+			if (token === ")" || token === "}") open.pop()
+
+			count++
+		}
+
+		last = token
+	}
+
+	return names
+}
+
 function a1(parts: readonly Part[]): string | null {
 	let out = ""
 
@@ -67,6 +113,7 @@ function a1(parts: readonly Part[]): string | null {
 }
 
 export function r1c1ToA1(formula: string, row: number, col: number): string {
+	const names = declaredNames(formula)
 	let out = ""
 	let i = 0
 
@@ -118,6 +165,16 @@ export function r1c1ToA1(formula: string, row: number, col: number): string {
 				last = second.parts
 				end = second.end
 			}
+		}
+
+		const written = formula.slice(i, reference.end)
+
+		// A declared name, unless a sheet before it or a range after it makes it a reference.
+		if (last === null && previous !== 33 && names.has(written)) {
+			out += written
+			i = end
+
+			continue
 		}
 
 		const first = a1(reference.parts)

@@ -7,7 +7,7 @@ import { pivotSource, renamePivotSourceName } from "../core/xlsx/refs/parts"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { odsBytes, odsContent, table } from "./odsFixtures"
-import { IMMEDIATE } from "./sheetSessionFixtures"
+import { cells, IMMEDIATE } from "./sheetSessionFixtures"
 
 // Defined names defined, renamed, pointed elsewhere, deleted and made from labels (Excel's Name Manager, Define Name,
 // the Name Box and Create from Selection).
@@ -19,6 +19,13 @@ describe("definedNameProblem", () => {
 		["\\x", null],
 		["Tax.Rate2", null],
 		["Café", null],
+		["Cafe\u0301", null],
+		["ค่าเช่า", null],
+		["हिन्दी", null],
+		["می\u200cخواهم", null],
+		["\u0301x", "invalid"],
+		["\u200cx", "invalid"],
+		["YTD2024", "reference"],
 		["", "empty"],
 		["x".repeat(256), "tooLong"],
 		["2020", "invalid"],
@@ -43,7 +50,17 @@ describe("nameFromLabel", () => {
 		["2020", "_2020"],
 		["Q1", "_Q1"],
 		["  ", null],
-		["a-b", "a_b"]
+		["a-b", "a_b"],
+		["ค่าเช่า", "ค่าเช่า"],
+		["पिता जी", "पिता_जी"],
+		["می\u200cخواهم", "می\u200cخواهم"],
+		["\u0301x", "_x"],
+		["Cafe\u0301", "Cafe\u0301"],
+		["\u2764\ufe0f Likes", "___Likes"],
+		["Sales \u2600\ufe0f", "Sales___"],
+		["\u2139\ufe0f Info", "\u2139__Info"],
+		["1\ufe0f\u20e3 First", "_1___First"],
+		["\u{1f468}\u200d\u{1f469}\u200d\u{1f467} Family", "______Family"]
 	])("%s: %s", (label, name) => {
 		expect(nameFromLabel(label)).toBe(name)
 	})
@@ -352,6 +369,39 @@ describe("names in a workbook", () => {
 				})
 			)
 		).toBe("definedName:labels")
+		session.close()
+	})
+
+	it("makes a name of each label that differs only in its vowel signs", async () => {
+		const { session, sheet } = await open()
+
+		ok(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([
+					[0, 0, "पिता"],
+					[0, 1, "पीता"],
+					[0, 3, "=SUM(पीता)"]
+				])
+			})
+		)
+		ok(
+			await session.command({
+				type: "names.fromSelection",
+				sheet,
+				range: { startRow: 0, startCol: 0, endRow: 3, endCol: 1 },
+				top: true,
+				left: false,
+				bottom: false,
+				right: false
+			})
+		)
+		expect(await session.query("names.list", {})).toEqual([
+			{ name: "पिता", sheet: null, formula: "S!$A$2:$A$4" },
+			{ name: "पीता", sheet: null, formula: "S!$B$2:$B$4" }
+		])
+		expect(await texts(session, sheet, ["D1"])).toEqual(["60"])
 		session.close()
 	})
 
