@@ -1,14 +1,17 @@
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
-import { bytesSource } from "@filen/office/core/opc"
+import { ZipArchive, bytesSource, type PartBytes } from "@filen/office/core/opc"
 import { decodeUtf8, parseXml } from "@filen/office/core/xml"
 import { translateOdt } from "../core/odt/index"
 import { blipEffects } from "../core/odt/write/drawings"
-import { OdtWriteRefusal, writeOdt } from "../core/odt/write/writer"
+import { releasedPictures } from "../core/odt/write/pictures"
+import { OdtWriteRefusal, proveOdtWritten, writeOdt } from "../core/odt/write/writer"
 import { exifJpeg, odtBytes, type OdtParts } from "./odtFixtures"
 import { editOdt, odtEditsOf, odtSource, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 import { PNG, paragraphs } from "./rtfWriteFixtures"
+import { RtfAborted, jobOf } from "../core/rtf/turns"
 
 // Drawings an edit makes or changes in an ODF text document: shapes as custom shapes of their preset, text boxes as
 // frames holding their text, pictures turned (draw:transform), cropped (fo:clip of the picture's own size), mirrored
@@ -485,5 +488,277 @@ describe("ODT writer: new and changed drawings", () => {
 		} finally {
 			get.mockRestore()
 		}
+	})
+})
+
+// A character-anchored frame of `images` (package entries, the first the one shown).
+function framed(...images: string[]): string {
+	return `<draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm">${images.map(image => `<draw:image xlink:href="${image}"/>`).join("")}</draw:frame>`
+}
+
+// The body's top-level block `index` deleted.
+function deleteBlock(opened: OdtEditing, index: number): void {
+	const doc = opened.session.state.doc
+	let from = 0
+
+	for (let k = 0; k < index; k++) from += doc.child(k).nodeSize
+
+	expect(opened.session.dispatch(opened.session.state.tr.delete(from, from + doc.child(index).nodeSize))).toBe(true)
+}
+
+// The saved package's pictures, as entries and as its manifest lists them, with its body and proof.
+async function savedPictures(
+	opened: OdtEditing
+): Promise<{ bytes: Uint8Array; entries: string[]; listed: string[]; body: string; proof: string | undefined }> {
+	const { bytes, proof } = await saveOdt(opened)
+	const archive = await ZipArchive.open(bytesSource(bytes))
+	const picture = /\.(?:png|jpg|svg)$/u
+	const content = await zipPartText(bytes)
+	const read = await translateOdt(bytesSource(bytes))
+
+	expect(read.ok).toBe(true)
+
+	return {
+		bytes,
+		entries: archive.entries.map(entry => entry.name).filter(name => picture.test(name)),
+		listed: [...(await zipPartText(bytes, "META-INF/manifest.xml")).matchAll(/full-path="([^"]*)"/gu)]
+			.map(match => match[1] ?? "")
+			.filter(name => picture.test(name)),
+		body: /<office:text>(.*)<\/office:text>/u.exec(content)?.[1] ?? "",
+		proof
+	}
+}
+
+describe("ODT writer: deleted pictures", () => {
+	it("saves a deleted picture, its file and manifest entry gone with it, and an undo of it", async () => {
+		const opened = await editing({
+			body: `<text:p>One ${framed("Pictures/a.png")} two</text:p><text:p>Three</text:p>`,
+			extra: [{ name: "Pictures/a.png", data: PNG }]
+		})
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.delete" })
+
+		const after = await savedPictures(opened)
+
+		expect(after.body).toBe("<text:p>One <text:s/>two</text:p><text:p>Three</text:p>")
+		expect(after.entries).toEqual([])
+		expect(after.listed).toEqual([])
+
+		await run(opened, { type: "history.undo" })
+
+		const undone = await savedPictures(opened)
+
+		expect(undone.body).toContain('xlink:href="Pictures/a.png"')
+		expect(undone.entries).toEqual(["Pictures/a.png"])
+	})
+
+	it("saves a deleted picture's paragraph with what was typed elsewhere, other pictures kept", async () => {
+		// As Word writes them, one entry nothing named before the edit.
+		const opened = await editing({
+			body: `<text:p>One</text:p><text:p>${framed("media/image1.png")}</text:p><text:p>Three ${framed("media/image2.png")}</text:p>`,
+			extra: [
+				{ name: "media/image1.png", data: PNG },
+				{ name: "media/image2.png", data: exifJpeg(40, 20, 16) },
+				{ name: "media/image3.png", data: PNG }
+			]
+		})
+
+		expect(opened.session.dispatch(opened.session.state.tr.insertText("typed ", 1))).toBe(true)
+		deleteBlock(opened, 1)
+
+		const after = await savedPictures(opened)
+
+		expect(after.body).toMatch(/^<text:p>typed One<\/text:p><text:p>Three <draw:frame/u)
+		expect(after.entries).toEqual(["media/image2.png", "media/image3.png"])
+		expect(after.listed).toEqual(["media/image2.png", "media/image3.png"])
+	})
+
+	it("keeps a picture another frame, a header or an embedded object still names", async () => {
+		const parts = (named: Partial<OdtParts>, object = ""): OdtParts => ({
+			...named,
+			body: `<text:p>One ${framed("Pictures/a%20b.png")} two</text:p>${named.body ?? "<text:p>Three</text:p>"}`,
+			extra: [
+				{ name: "Pictures/a b.png", data: PNG },
+				{
+					name: "Object 1/content.xml",
+					data: new TextEncoder().encode(`<a xmlns:xlink="http://www.w3.org/1999/xlink">${object}</a>`)
+				}
+			]
+		})
+		const kept = async (source: OdtParts): Promise<string[]> => {
+			const opened = await editing(source)
+
+			deleteBlock(opened, 0)
+
+			return (await savedPictures(opened)).entries
+		}
+
+		expect(await kept(parts({}))).toEqual([])
+		expect(await kept(parts({ body: `<text:p>Three ${framed("./Pictures/a b.png")}</text:p>` }))).toEqual(["Pictures/a b.png"])
+		// Text that starts an href, its quote closed in the frame after it.
+		expect(await kept(parts({ body: `<text:p>&lt;a href="${framed("Pictures/a%20b.png")}</text:p>` }))).toEqual(["Pictures/a b.png"])
+		expect(
+			await kept(
+				parts({
+					masters: `<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:header><text:p>${framed("Pictures/a%20b.png")}</text:p></style:header></style:master-page>`
+				})
+			)
+		).toEqual(["Pictures/a b.png"])
+		expect(await kept(parts({}, '<b xlink:href="../Pictures/a%20b.png"/>'))).toEqual(["Pictures/a b.png"])
+	})
+
+	it("keeps a picture a form button still shows", async () => {
+		const opened = await editing({
+			body: `<office:forms><form:form xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0" form:name="F"><form:button form:name="B" form:id="c1" form:image-data="Pictures/a.png"/></form:form></office:forms><text:p>One ${framed("Pictures/a.png")} two</text:p><text:p>Three ${framed("Pictures/b.png")}</text:p><text:p><draw:control text:anchor-type="as-char" svg:width="2cm" svg:height="1cm" draw:control="c1"/></text:p>`,
+			extra: [
+				{ name: "Pictures/a.png", data: PNG },
+				{ name: "Pictures/b.png", data: PNG }
+			]
+		})
+
+		deleteBlock(opened, 1)
+		deleteBlock(opened, 0)
+
+		const after = await savedPictures(opened)
+
+		expect(await zipPartText(after.bytes)).toContain('form:image-data="Pictures/a.png"')
+		expect(after.entries).toEqual(["Pictures/a.png"])
+		expect(after.listed).toEqual(["Pictures/a.png"])
+	})
+
+	it("lets go of every picture a deleted frame offered", async () => {
+		const opened = await editing({
+			body: `<text:p>One ${framed("Pictures/a.png", "Pictures/b.png")} two</text:p><text:p>Three</text:p>`,
+			extra: [
+				{ name: "Pictures/a.png", data: PNG },
+				{ name: "Pictures/b.png", data: PNG }
+			]
+		})
+
+		deleteBlock(opened, 0)
+
+		expect((await savedPictures(opened)).entries).toEqual([])
+	})
+
+	it("refuses a file that lost a picture the edit kept", async () => {
+		const opened = await editing({
+			body: `<text:p>One ${framed("Pictures/a.png")} two</text:p><text:p>Three</text:p>`,
+			extra: [{ name: "Pictures/a.png", data: PNG }]
+		})
+
+		expect(opened.session.dispatch(opened.session.state.tr.insertText("typed ", 1 + opened.session.state.doc.child(0).nodeSize))).toBe(
+			true
+		)
+
+		const { bytes, proof } = await saveOdt(opened)
+
+		expect(proof).toBe("span")
+
+		const entries = unzipSync(bytes)
+
+		delete entries["Pictures/a.png"]
+		entries["META-INF/manifest.xml"] = strToU8(
+			strFromU8(entries["META-INF/manifest.xml"] ?? new Uint8Array()).replace(
+				/<manifest:file-entry[^>]*Pictures\/a\.png[^>]*\/>/u,
+				""
+			)
+		)
+
+		const verdict = await proveOdtWritten(opened.source, await odtEditsOf(opened), zipSync(entries))
+
+		expect(verdict.span).toBe(false)
+		expect(verdict.whole).not.toBe("done")
+	})
+
+	it("still refuses other parts the edit removed", async () => {
+		const opened = await editing()
+
+		await expect(writeOdt(opened.source, { ...(await odtEditsOf(opened)), removed: ["word/header1.xml"] })).rejects.toThrow(
+			"the edit removed word/header1.xml"
+		)
+	})
+})
+
+// Content whose first tag runs over `count` chunks of 64 KB, naming Pictures/a.png across the last two. The buffer is
+// one, as a chunk is the reader's only until the next one is asked for. `onChunk` runs before each.
+function longTag(count: number, onChunk: (index: number) => void = () => undefined): PartBytes {
+	const size = 64 * 1024
+
+	return {
+		length: count * size,
+		async *chunks() {
+			const buffer = new Uint8Array(size)
+
+			for (let k = 0; k < count; k++) {
+				onChunk(k)
+				buffer.fill(0x20)
+
+				if (k === 0) buffer.set(strToU8("<a"))
+				if (k === count - 2) buffer.set(strToU8(' b="Pictures/'), size - 13)
+				if (k === count - 1) buffer.set(strToU8('a.png"/>'))
+
+				yield buffer
+			}
+		}
+	}
+}
+
+describe("ODT writer: pictures the written content names", () => {
+	const archived = async (): Promise<ZipArchive> =>
+		ZipArchive.open(
+			bytesSource(
+				odtBytes({
+					body: `<text:p>${framed("Pictures/a.png")}${framed("Pictures/b.png")}</text:p>`,
+					extra: [
+						{ name: "Pictures/a.png", data: PNG },
+						{ name: "Pictures/b.png", data: PNG }
+					]
+				})
+			)
+		)
+
+	it("copies a run without a tag no more often than its length asks for", async () => {
+		const source = await archived()
+		const content = longTag(200)
+		const set = vi.spyOn(Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array, "set")
+
+		try {
+			expect(await releasedPictures(source, content, undefined, undefined)).toEqual(["Pictures/b.png"])
+
+			const copied = set.mock.calls.reduce((sum, [bytes]) => sum + bytes.length, 0)
+
+			expect(copied).toBeLessThan(4 * content.length)
+		} finally {
+			set.mockRestore()
+		}
+	})
+
+	it("ends within a run without a tag once the document closes", async () => {
+		const signal = { aborted: false }
+		let given = 0
+		const content = longTag(200, index => {
+			given++
+			signal.aborted = index >= 3
+		})
+		const job = jobOf({ signal, slicing: { pause: () => Promise.resolve(), sliceMs: 0, now: () => 0 } })
+
+		await expect(releasedPictures(await archived(), content, undefined, job)).rejects.toThrow(RtfAborted)
+		expect(given).toBe(4)
+	})
+
+	it("ends within one long tag once the document closes", async () => {
+		const signal = { aborted: false }
+		let pauses = 0
+		const pause = (): Promise<void> => {
+			signal.aborted = ++pauses === 3
+
+			return Promise.resolve()
+		}
+		const job = jobOf({ signal, slicing: { pause, sliceMs: 0, now: () => 0 } })
+		const content = strToU8(`<a${' b="/"'.repeat(20_000)} c="Pictures/a.png"/>`)
+
+		await expect(releasedPictures(await archived(), content, undefined, job)).rejects.toThrow(RtfAborted)
+		expect(pauses).toBe(3)
 	})
 })

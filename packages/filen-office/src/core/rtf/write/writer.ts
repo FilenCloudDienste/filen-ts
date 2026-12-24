@@ -2860,7 +2860,10 @@ async function partsOf(
 		else throw new RtfWriteRefusal("part", `the edit changed ${name}`)
 	}
 
-	for (const name of edits.removed ?? []) throw new RtfWriteRefusal("part", `the edit removed ${name}`)
+	// A picture's part goes with its last drawing.
+	for (const name of edits.removed ?? []) {
+		if (!MEDIA_PART.test(name)) throw new RtfWriteRefusal("part", `the edit removed ${name}`)
+	}
 
 	for (const container of source.read.containers) {
 		if (!originals.has(container.part)) {

@@ -30,6 +30,7 @@ export const IGNORED_PARTS = new Set([
 ])
 // Header and footer parts: written into styles.xml's master pages (OdtWrite.writeStories).
 const STORY_PART = /^word\/(header|footer)\d+\.xml$|^word\/_rels\/(header|footer)\d+\.xml\.rels$/u
+const MEDIA_FOLDER = "word/media/"
 const NOTE_PARTS = new Set(["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"])
 // Parts of comments' threads, states and durable ids: removed with the last comment.
 const COMMENT_PARTS = new Set(["word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"])
@@ -430,8 +431,10 @@ export class EditedDocument {
 	private checkParts(): void {
 		const plan = this.plan
 
+		// A picture's part goes with its last drawing: the package's entry likewise (releasedPictures).
 		for (const name of plan.edits.removed ?? []) {
-			if (!NOTE_PARTS.has(name) && !COMMENT_PARTS.has(name)) throw new OdtWriteRefusal("part", `the edit removed ${name}`)
+			if (!NOTE_PARTS.has(name) && !COMMENT_PARTS.has(name) && !name.startsWith(MEDIA_FOLDER))
+				throw new OdtWriteRefusal("part", `the edit removed ${name}`)
 		}
 
 		for (const [name, bytes] of plan.edits.parts) {
@@ -441,7 +444,7 @@ export class EditedDocument {
 
 			if (before instanceof Uint8Array && equalBytes(before, bytes)) continue
 
-			if (STORY_PART.test(name) || name.startsWith("word/media/")) continue
+			if (STORY_PART.test(name) || name.startsWith(MEDIA_FOLDER)) continue
 			if (name === "word/styles.xml") this.checkStyles()
 			else if (name === "word/numbering.xml") this.checkNumbering()
 			else if (name === "word/settings.xml") this.checkSettings()

@@ -5,7 +5,7 @@ import type { DeflatedChunks, DeflatedPiece } from "../opc/zipWriter"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText } from "../xml/index"
 import type { SliceClock } from "../slicing"
 import type { Picture } from "./pict"
-import { CharProps, ParaProps } from "./props"
+import { CharProps, ParaProps, type Toggle } from "./props"
 import {
 	MARK,
 	Story,
@@ -52,6 +52,38 @@ export interface StyleDef {
 	link: number
 	char: CharProps
 	para: ParaProps
+}
+
+const STYLE_TOGGLES = ["bold", "italic", "caps", "smallCaps", "strike", "dstrike", "hidden"] as const
+
+// The properties a paragraph style is completed with (DocumentParts.completed), unset ones as in ParaProps and CharProps.
+type StyleValues = Readonly<
+	Pick<ParaProps, "before" | "after" | "line" | "left" | "right" | "firstLine" | "jc"> &
+		Pick<CharProps, (typeof STYLE_TOGGLES)[number] | "underline" | "size">
+>
+
+// What `style` sets, else what `base` holds.
+function nearestValues({ para, char }: StyleDef, base: StyleValues | undefined): StyleValues {
+	const toggle = (key: (typeof STYLE_TOGGLES)[number]): Toggle => (char[key] === -1 ? (base?.[key] ?? -1) : char[key])
+
+	return {
+		before: para.before ?? base?.before,
+		after: para.after ?? base?.after,
+		line: para.line ?? base?.line,
+		left: para.left ?? base?.left,
+		right: para.right ?? base?.right,
+		firstLine: para.firstLine ?? base?.firstLine,
+		jc: para.jc ?? base?.jc,
+		bold: toggle("bold"),
+		italic: toggle("italic"),
+		caps: toggle("caps"),
+		smallCaps: toggle("smallCaps"),
+		strike: toggle("strike"),
+		dstrike: toggle("dstrike"),
+		hidden: toggle("hidden"),
+		underline: char.underline ?? base?.underline,
+		size: char.size === -1 ? (base?.size ?? -1) : char.size
+	}
 }
 
 export interface ListLevelDef {
@@ -878,6 +910,7 @@ export class DocumentParts implements StoryContext {
 		const pPr = this.defaultPara === undefined ? "" : this.defaultPara.xml(this, numId)
 		let out = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles ${NAMESPACES}><w:docDefaults><w:rPrDefault>${rPr}</w:rPrDefault><w:pPrDefault>${pPr === "" ? "" : `<w:pPr>${pPr}</w:pPr>`}</w:pPrDefault></w:docDefaults>`
 		const ids = this.ids()
+		const values = new Map<StyleDef, StyleValues>()
 		let normal = false
 
 		for (const style of this.styles) {
@@ -906,18 +939,17 @@ export class DocumentParts implements StoryContext {
 			if (next !== undefined) out += `<w:next w:val="${escapeAttribute(next)}"/>`
 			if (link !== undefined) out += `<w:link w:val="${escapeAttribute(link)}"/>`
 
+			const { para, char } = this.completed(style, values)
+
 			if (style.type === "paragraph") {
 				// A paragraph is in a list only by its own \\lsN (spec, "Bullets and Numbering"): styles carry none.
-				const paraXml = this.completed(style).para.xml(this, () => undefined)
+				const paraXml = para.xml(this, () => undefined)
 
 				if (paraXml !== "") out += `<w:pPr>${paraXml}</w:pPr>`
 			}
 
 			// A style holds no highlight (the Open XML SDK refuses w:highlight in style run properties).
-			if (style.type !== "table")
-				out += this.completed(style)
-					.char.xml(this)
-					.replace(/<w:highlight [^>]*\/>/u, "")
+			if (style.type !== "table") out += char.xml(this).replace(/<w:highlight [^>]*\/>/u, "")
 
 			out += "</w:style>"
 		}
@@ -930,55 +962,67 @@ export class DocumentParts implements StoryContext {
 	// A style as RTF defines it, whole (a definition lists every property; \\sbasedonN only names the style it
 	// came from): what its base chain sets and it leaves at the RTF default is written as that default, as the
 	// docx style inherits from its w:basedOn otherwise (a footer based on a Normal with space after has none).
-	private completed(style: StyleDef): { para: ParaProps; char: CharProps } {
-		const byKey = this.styleByKey()
-		const chain: StyleDef[] = []
-		const seen = new Set<StyleDef>([style])
-
-		for (
-			let base = style.basedOn >= 0 && style.basedOn !== style.number ? byKey.get(`${style.type[0]}${style.basedOn}`) : undefined;
-			base !== undefined && !seen.has(base);
-		) {
-			chain.push(base)
-			seen.add(base)
-			base = base.basedOn >= 0 && base.basedOn !== base.number ? byKey.get(`${base.type[0]}${base.basedOn}`) : undefined
-		}
-
+	private completed(style: StyleDef, values: Map<StyleDef, StyleValues>): { para: ParaProps; char: CharProps } {
 		// A character style adds to the text's formatting (\\additive): only paragraph styles are whole.
-		if (chain.length === 0 || style.type !== "paragraph") return { para: style.para, char: style.char }
+		const base = style.type === "paragraph" ? this.baseOf(style) : undefined
+
+		if (base === undefined) return { para: style.para, char: style.char }
 
 		const para = style.para.clone()
 		const char = style.char.clone()
 		// The value the base chain gives a property (its nearest definition), when that is not RTF's default.
-		const fromBase = <T>(value: (base: StyleDef) => T, unset: T, fallback: T): boolean => {
-			for (const base of chain) {
-				const found = value(base)
+		const inherited = this.valuesOf(base, values)
 
-				if (found !== unset) return found !== fallback
-			}
+		if (para.before === undefined && (inherited.before ?? 0) !== 0) para.before = 0
+		if (para.after === undefined && (inherited.after ?? 0) !== 0) para.after = 0
+		if (para.line === undefined && (inherited.line ?? 0) !== 0) para.line = 0
+		if (para.left === undefined && (inherited.left ?? 0) !== 0) para.left = 0
+		if (para.right === undefined && (inherited.right ?? 0) !== 0) para.right = 0
+		if (para.firstLine === undefined && (inherited.firstLine ?? 0) !== 0) para.firstLine = 0
+		if (para.jc === undefined && (inherited.jc ?? "left") !== "left") para.jc = "left"
 
-			return false
-		}
+		for (const key of STYLE_TOGGLES) if (char[key] === -1 && inherited[key] !== -1 && inherited[key] !== 0) char[key] = 0
 
-		if (para.before === undefined && fromBase(base => base.para.before, undefined, 0)) para.before = 0
-		if (para.after === undefined && fromBase(base => base.para.after, undefined, 0)) para.after = 0
-		if (para.line === undefined && fromBase(base => base.para.line, undefined, 0)) para.line = 0
-		if (para.left === undefined && fromBase(base => base.para.left, undefined, 0)) para.left = 0
-		if (para.right === undefined && fromBase(base => base.para.right, undefined, 0)) para.right = 0
-		if (para.firstLine === undefined && fromBase(base => base.para.firstLine, undefined, 0)) para.firstLine = 0
-		if (para.jc === undefined && fromBase(base => base.para.jc, undefined, "left")) para.jc = "left"
-
-		for (const key of ["bold", "italic", "caps", "smallCaps", "strike", "dstrike", "hidden"] as const) {
-			if (char[key] === -1 && fromBase(base => base.char[key], -1, 0)) char[key] = 0
-		}
-
-		if (char.underline === undefined && fromBase(base => base.char.underline, undefined, "none")) char.underline = "none"
-		if (char.size === -1 && fromBase(base => base.char.size, -1, 24)) char.size = 24
+		if (char.underline === undefined && (inherited.underline ?? "none") !== "none") char.underline = "none"
+		if (char.size === -1 && inherited.size !== -1 && inherited.size !== 24) char.size = 24
 
 		para.cached = undefined
 		char.cached = undefined
 
 		return { para, char }
+	}
+
+	// The style \\sbasedonN names, of the same type.
+	private baseOf(style: StyleDef): StyleDef | undefined {
+		return style.basedOn >= 0 && style.basedOn !== style.number ? this.styleByKey().get(`${style.type[0]}${style.basedOn}`) : undefined
+	}
+
+	// What `style` sets or, where it sets nothing, the nearest style down its base chain does, kept in `known`: every
+	// chain is walked once. A chain that returns to a style ends there.
+	private valuesOf(style: StyleDef, known: Map<StyleDef, StyleValues>): StyleValues {
+		const chain: StyleDef[] = []
+		const seen = new Set<StyleDef>()
+		let end: StyleDef | undefined = style
+
+		while (end !== undefined && !known.has(end) && !seen.has(end)) {
+			chain.push(end)
+			seen.add(end)
+			end = this.baseOf(end)
+		}
+
+		let values = end === undefined ? undefined : known.get(end)
+
+		// A cycle's first style after one pass around it has the values of all of it: what its last style inherits.
+		if (end !== undefined && values === undefined) {
+			for (let k = chain.length - 1, first = chain.indexOf(end); k >= first; k--) values = nearestValues(chain[k] as StyleDef, values)
+		}
+
+		for (let k = chain.length - 1; k >= 0; k--) {
+			values = nearestValues(chain[k] as StyleDef, values)
+			known.set(chain[k] as StyleDef, values)
+		}
+
+		return values ?? nearestValues(style, undefined)
 	}
 
 	// Whether following \\sbasedonN from `style` returns to it; every chain is walked once.

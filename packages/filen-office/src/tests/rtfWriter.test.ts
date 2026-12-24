@@ -1,10 +1,10 @@
 import { strFromU8, strToU8, unzipSync } from "fflate"
-import { TextSelection } from "prosemirror-state"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { readRtf } from "../core/rtf/index"
 import { encodeText } from "../core/rtf/write/encode"
 import { openRtfSource, proveRtf, writeRtf, type RtfSource } from "../core/rtf/write/writer"
-import { editRtf, latin1, paragraphs, saveRtf, scriptedEdits } from "./rtfWriteFixtures"
+import { editRtf, editsOf, latin1, paragraphs, PNG, saveRtf, scriptedEdits, type RtfEditing } from "./rtfWriteFixtures"
 import { budget, cpuMs } from "./timing"
 
 async function bodyXml(bytes: Uint8Array): Promise<string> {
@@ -610,5 +610,78 @@ describe("RTF writer, large documents", () => {
 
 		expect(await added(3)).toContain("{\\s3 Style 3;}{\\s4\\sbasedon0\\qc Added style;}}")
 		expect(await added(200_000)).toContain("{\\s200000 Style 200000;}{\\s200001\\sbasedon0\\qc Added style;}}")
+	})
+})
+
+describe("RTF writer: deleted pictures", () => {
+	const HEX = [...PNG].map(byte => byte.toString(16).padStart(2, "0")).join("")
+	const PICT = `{\\*\\shppict{\\pict\\pngblip\\picw2\\pich2\\picwgoal600\\pichgoal600 ${HEX}}}{\\nonshppict{\\pict\\pngblip\\picw2\\pich2\\picwgoal600\\pichgoal600 ${HEX}}}`
+	const pictured = async (...bodies: string[]): Promise<RtfEditing> =>
+		editRtf(
+			latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${bodies.map(each => `\\pard\\plain\\f0\\fs24 ${each}\\par\n`).join("")}}`)
+		)
+	const save = async (editing: RtfEditing): Promise<{ out: string; body: string; drawings: number }> => {
+		const { bytes } = await saveRtf(editing)
+		const body = await bodyXml(bytes)
+
+		return { out: strFromU8(bytes, true), body: text(body), drawings: [...body.matchAll(/<w:drawing>/gu)].length }
+	}
+	const deleteFirst = async (editing: RtfEditing): Promise<void> => {
+		let at = -1
+
+		editing.session.state.doc.descendants((node, pos) => {
+			if (at < 0 && node.type.name === "drawing") at = pos
+
+			return at < 0
+		})
+		editing.session.dispatch(editing.session.state.tr.setSelection(NodeSelection.create(editing.session.state.doc, at)))
+		expect(await editing.editor.execute({ type: "drawing.delete" })).toBe(true)
+	}
+
+	it("saves a deleted picture, no copy of it left", async () => {
+		const editing = await pictured(`One ${PICT} two`, "Three")
+
+		await deleteFirst(editing)
+
+		const { out, body, drawings } = await save(editing)
+
+		expect(body).toBe("One  two\nThree")
+		expect(drawings).toBe(0)
+		expect(out).not.toContain(HEX)
+	})
+
+	it("saves a deleted picture's paragraph with what was typed elsewhere", async () => {
+		const editing = await pictured("One", PICT, "Three")
+		const { session } = editing
+
+		expect(session.dispatch(session.state.tr.insertText("typed ", 1))).toBe(true)
+
+		const from = session.state.doc.child(0).nodeSize
+
+		expect(session.dispatch(session.state.tr.delete(from, from + session.state.doc.child(1).nodeSize))).toBe(true)
+
+		const { out, body } = await save(editing)
+
+		expect(body).toBe("typed One\nThree")
+		expect(out).not.toContain(HEX)
+	})
+
+	it("keeps the other of two like pictures", async () => {
+		const editing = await pictured(`One ${PICT}`, `Two ${PICT}`)
+
+		await deleteFirst(editing)
+
+		const { body, drawings } = await save(editing)
+
+		expect(body).toBe("One \nTwo ")
+		expect(drawings).toBe(1)
+	})
+
+	it("still refuses other parts the edit removed", async () => {
+		const editing = await pictured("One")
+
+		await expect(writeRtf(editing.source, { ...(await editsOf(editing)), removed: ["word/header1.xml"] })).rejects.toThrow(
+			"the edit removed word/header1.xml"
+		)
 	})
 })

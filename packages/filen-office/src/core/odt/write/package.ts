@@ -1,11 +1,13 @@
 import { bytesSource, planZip, writeZip, type ByteSink, type PartBytes, type PartChange, ZipError } from "../../opc/index"
 import { metaOnSave } from "../../odf/meta"
 import { OdfPackage } from "../../odf/index"
+import { withoutManifestEntries } from "../../odp/write/manifestPrune"
 import { type RtfJob } from "../../rtf/turns"
 import { assertWellFormed, decodeUtf8, encodeUtf8, parseXml } from "../../xml/index"
 import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { esc } from "../wml"
 import { OdtWriteRefusal } from "./emit"
+import { releasedPictures } from "./pictures"
 import type { OdtSource } from "./source"
 
 // Writing the package: content.xml and styles.xml replaced, every other entry copied as stored.
@@ -72,7 +74,8 @@ export async function savedMeta(source: OdtSource, date: string): Promise<Uint8A
 
 // The package with content.xml (and styles.xml, meta.xml) replaced; every other entry copied as stored, mimetype
 // first. A preview image goes: Part 2 §3.8 says a producer should make one of the first page, never that a stale one
-// may stay. The manifest as written (undefined: the source's, copied).
+// may stay. The pictures the edit let go of go too (releasedPictures). The manifest as written (undefined: the
+// source's, copied).
 export async function writePackage(
 	source: OdtSource,
 	content: PartBytes,
@@ -85,19 +88,22 @@ export async function writePackage(
 	const add: PartChange[] = []
 	const remove: string[] = []
 	const thumbnail = source.archive.get(THUMBNAIL) !== undefined
+	const released = await releasedPictures(source.archive, content, styles, job)
 	let written: Uint8Array | undefined
 
 	if (styles !== undefined) replace.push({ name: "styles.xml", bytes: styles })
 	if (meta !== undefined) replace.push({ name: META, bytes: meta })
 	if (thumbnail) remove.push(THUMBNAIL)
 
-	if (pictures.size > 0 || thumbnail) {
+	remove.push(...released)
+
+	if (pictures.size > 0 || remove.length > 0) {
 		// New pictures as entries of their own (stored: they are compressed already), listed in the manifest (Part 2 §4).
 		const entry = source.archive.get("META-INF/manifest.xml")
 
 		if (entry === undefined) throw new OdtWriteRefusal("package", "the package has no manifest")
 
-		const read = decodeUtf8(await source.archive.read(entry))
+		const read = decodeUtf8(withoutManifestEntries(await source.archive.read(entry), released))
 		const manifest = thumbnail ? withoutThumbnail(read) : read
 		const prefix = /<([A-Za-z0-9_.-]+:)?manifest[\s>]/u.exec(manifest)?.[1] ?? ""
 		let entries = ""
