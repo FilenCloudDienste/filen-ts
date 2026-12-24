@@ -1,6 +1,7 @@
 import { canMove, canResize, selectKey, type ToolKey } from "@filen/office/react/pdfedit/tools"
 import type { PdfAnnotationInfo } from "@filen/office/core/pdfedit/annotations"
 import { annotationStoreOf } from "@/features/pdf/annotations/annotationStore"
+import { editShown } from "@/features/pdf/annotations/shownEdit"
 import type { PdfToolContext, PdfToolKeyEvent } from "@/features/pdf/tools/registry"
 
 // The annotation tools' keys on the page surface. Space held is a temporary hand while a tool is active (with nothing
@@ -46,13 +47,15 @@ export function selectionKey(event: PdfToolKeyEvent, context: PdfToolContext): b
 	const step = selectKey({ selected, drag: null }, key, box ?? selected.rect)
 	const commit = step.commit
 
+	// Where editing isn't allowed the key is taken, and the selection stays where the annotation is.
+	if (commit !== undefined && commit.kind !== "select" && !context.editable) return true
+
 	if (step.state.selected !== selected) store.select(step.state.selected)
 
 	if (commit === undefined) return step.state.selected !== selected || takesArrow(selected, key)
 	if (commit.kind === "select") return true
-	if (!context.editable) return true
 
-	context.edit(session =>
+	editShown(context, selected, session =>
 		commit.kind === "move"
 			? session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
 			: commit.kind === "resize"

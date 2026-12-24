@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useState, type CSSProperties, type MouseEvent } from "react"
+import { useEffect, useEffectEvent, useId, useRef, useState, type CSSProperties, type MouseEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { pdfBox, type PdfViewport } from "@filen/office/dom/pdf"
 import {
@@ -9,6 +9,7 @@ import {
 	type PlacementRect
 } from "@filen/office/react/pdfedit"
 import { fillTextFont, PDF_FILL_FONTS } from "@filen/office/core/pdfedit/textFonts"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { PDF_TEXT_FONT_KEYS } from "@/features/pdf/annotations/annotationPopover.logic"
@@ -79,12 +80,15 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 					: signatureSize(signature, mode.role)
 	// Text being typed at a placed box.
 	const [editor, setEditor] = useState<{ readonly rect: PlacementRect; readonly text: string } | null>(null)
+	// Whether that text is still to be added or dropped (once: the overlay may go in the event that ended it).
+	const typing = useRef(false)
 	const author = settings.authorName ?? ""
 
 	const place = (rect: PlacementRect): void => {
 		const box = pageBox(rect, pageSize.height)
 
 		if (mode.kind === "text") {
+			typing.current = true
 			setEditor({ rect, text: "" })
 		} else if (mode.kind === "mark") {
 			context.edit(session => session.dispatch("fillSign.mark", { page, box, mark: mode.mark, color: BLACK, author }))
@@ -111,8 +115,9 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 	)
 
 	const commitText = (): void => {
-		if (editor === null) return
+		if (editor === null || !typing.current) return
 
+		typing.current = false
 		setEditor(null)
 
 		const text = editor.text.replace(/\r\n?/gu, "\n")
@@ -140,6 +145,20 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 
 		context.edit(session => (loading === null ? dispatch(session) : loading.then(() => dispatch(session))))
 	}
+
+	// Text still being typed when the overlay goes (another tool picked, the page scrolled far out of view) is added, as
+	// when its box loses the focus: React reports no blur of an element it removes. Not once the changes were discarded.
+	const leave = useEffectEvent((): void => {
+		if (typing.current && context.swap.getSnapshot().kind !== "view") commitText()
+	})
+
+	// A passive effect: the viewer's own cleanup (usePdfEdit) runs before it when the whole viewer closes.
+	useEffect(
+		() => () => {
+			leave()
+		},
+		[]
+	)
 
 	if (!editing || (mode.kind === "signature" && signature === null)) return null
 
@@ -207,12 +226,16 @@ export function FillSignOverlay({ mode, context, page, viewport, editing }: Fill
 					}}
 					onBlur={commitText}
 					onKeyDown={event => {
-						if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+						// An input method's Enter confirms its text and its Escape cancels it.
+						if (isImeKeydown(event.nativeEvent)) return
+
+						if (event.key === "Enter" && !event.shiftKey) {
 							event.preventDefault()
 							commitText()
 						} else if (event.key === "Escape") {
 							event.preventDefault()
 							event.stopPropagation()
+							typing.current = false
 							setEditor(null)
 						}
 					}}

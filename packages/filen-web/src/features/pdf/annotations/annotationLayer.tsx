@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStor
 import { useTranslation } from "react-i18next"
 import type { PdfAnnotationInfo, PdfPoint, PdfPresetStamp, PdfRect } from "@filen/office/core/pdfedit/annotations"
 import type { PdfCommandResult } from "@filen/office/core/pdfedit"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { isMupdfDocument, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import {
 	calloutLeader,
@@ -86,6 +87,7 @@ import {
 	viewerAnnotationInfos,
 	type PageSpace
 } from "@/features/pdf/annotations/pageSpace.logic"
+import { editShown } from "@/features/pdf/annotations/shownEdit"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolContext, PdfToolOverlayProps } from "@/features/pdf/tools/registry"
 import "@filen/office/css/pdfedit.css"
@@ -216,12 +218,14 @@ export function PdfAnnotationLayer(props: LayerProps) {
 }
 
 // Runs a command that makes an annotation, with the author's name (asked for the first time), then selects what it
-// made; `then` runs after it (back to selection, keep a drawing going).
+// made (unless `select` is false). `finish` ends the tool as soon as the command is on its way: the editor may still be
+// starting, or a save hold it, and a tool picked meanwhile stays.
 function made(
 	context: PdfToolContext,
 	store: PdfAnnotationStore,
 	make: (session: PdfEditSessionModel, author: string) => Promise<PdfCommandResult>,
-	then?: (result: PdfCommandResult) => void
+	finish?: () => void,
+	select = true
 ): void {
 	if (!context.editable) return
 
@@ -231,12 +235,11 @@ function made(
 		context.edit(async session => {
 			const result = await make(session, author)
 
-			if (result.created !== undefined) store.selectRef(result.created)
-
-			then?.(result)
+			if (select && result.created !== undefined) store.selectRef(result.created)
 
 			return result
 		})
+		finish?.()
 	})
 }
 
@@ -250,6 +253,10 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	const rootRef = useRef<HTMLDivElement | null>(null)
 	const hintId = useId()
 	const dropped = useRef(false)
+	// The pointer whose press is under way.
+	const pressed = useRef<{ readonly id: number; readonly type: string } | null>(null)
+	// Whether the tool ended since the last press began.
+	const ended = useRef(false)
 	// The markup tool's text lines and what they were built from (built once per text and page space, when a drag
 	// first needs them).
 	const linesBuilt = useRef<{
@@ -342,14 +349,16 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 	// --- Commits ---
 
 	const finishTool = (): void => {
+		ended.current = true
 		context.finish()
 	}
 
 	// A move, resize or delete of an existing annotation (the select tool's, or a text box picked up by its tool).
-	const editAnnotation = (commit: Exclude<SelectCommit, { readonly kind: "select" }>): void => {
+	// `before`: the selection the change was made from, when the selection shows its result already.
+	const editAnnotation = (commit: Exclude<SelectCommit, { readonly kind: "select" }>, before: PdfAnnotationInfo | null): void => {
 		if (!context.editable) return
 
-		context.edit(session => {
+		editShown(context, before, session => {
 			switch (commit.kind) {
 				case "move":
 					return session.dispatch("annotations.move", { ...commit.ref, dx: commit.dx, dy: commit.dy })
@@ -366,7 +375,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		})
 	}
 
-	const commitTextBox = (commit: TextBoxCommit): void => {
+	// `leaving`: the overlay is going away, so the tool in effect and the selection are not this box's to change.
+	const commitTextBox = (commit: TextBoxCommit, leaving = false): void => {
 		if (commit.id !== undefined) {
 			const ref = { page: commit.page, id: commit.id }
 
@@ -401,7 +411,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							text: commit.text,
 							anchor
 						}),
-			finishTool
+			leaving ? undefined : finishTool,
+			!leaving
 		)
 	}
 
@@ -418,9 +429,29 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 		if (commit === undefined) {
 			if (textBoxDropped(before, step)) finishTool()
-		} else if ("kind" in commit) editAnnotation(commit)
+		} else if ("kind" in commit) editAnnotation(commit, null)
 		else commitTextBox(commit)
 	}
+
+	// Text still being typed when the overlay goes (another tool picked, the page scrolled far out of view) is
+	// committed, as when its editor loses the focus: React reports no blur of an element it removes. Not an edit that
+	// ended already, nor text typed on an editor whose changes were discarded.
+	const leave = useEffectEvent((): void => {
+		const { commit } = textBoxFinish(textBox)
+
+		if (commit === undefined || dropped.current) return
+		if (engine && context.swap.getSnapshot().kind === "view") return
+
+		commitTextBox(commit, true)
+	})
+
+	// A passive effect: the viewer's own cleanup (usePdfEdit) runs before it when the whole viewer closes.
+	useEffect(
+		() => () => {
+			leave()
+		},
+		[]
+	)
 
 	// A shape drawn with the pointer or placed from the keyboard: a line (an arrow with its head) or a rect shape.
 	const commitShape = (commit: ShapeCommit): void => {
@@ -519,7 +550,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 		store.compose({ kind: "note", page, at })
 		// The note is posted through the editor: from the viewer, it starts (and reads the threads once it is there).
 		context.swap.warm()
-		context.finish()
+		finishTool()
 	}
 
 	// The file is asked for by the host (its file chooser opens in the commit of this click).
@@ -531,12 +562,36 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 	// --- Pointer ---
 
-	const onPointer = (type: PointerType, event: ReactPointerEvent<HTMLDivElement>): void => {
-		if (type === "down") {
-			if (event.button !== 0) return
+	// Whether the tool takes the event: one pointer at a time, from its primary press until it lifts, and a hover while
+	// nothing is pressed. A press whose end was never seen gives way to the next primary one of its kind of pointer, and
+	// any press to a pen's: the hand writing with it may already rest on the page.
+	const takesPointer = (type: PointerType, event: ReactPointerEvent): boolean => {
+		const current = pressed.current
+		const own = current?.id === event.pointerId
 
-			if (event.target instanceof Element) event.target.setPointerCapture(event.pointerId)
+		switch (type) {
+			case "down":
+				if (event.button !== 0) return false
+				if (current !== null && !own && !(event.isPrimary && (event.pointerType === current.type || event.pointerType === "pen")))
+					return false
+
+				pressed.current = { id: event.pointerId, type: event.pointerType }
+				ended.current = false
+
+				return true
+			case "move":
+				return current === null || own
+			default:
+				if (own) pressed.current = null
+
+				return own
 		}
+	}
+
+	const onPointer = (type: PointerType, event: ReactPointerEvent<HTMLDivElement>): void => {
+		if (!takesPointer(type, event)) return
+
+		if (type === "down" && event.target instanceof Element) event.target.setPointerCapture(event.pointerId)
 
 		if (handing) {
 			const drag = hand.current
@@ -560,16 +615,18 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 
 		switch (mode) {
 			case "select": {
-				const step = selectPointer({ selected, drag: select.drag }, input, { annotations, tolerance })
+				// Where editing isn't allowed a press only selects, and a drag begun before is dropped.
+				const step = selectPointer({ selected, drag: context.editable ? select.drag : null }, input, { annotations, tolerance })
+				const drag = context.editable ? step.state.drag : null
 
 				// A move with nothing dragged changes nothing: no render.
-				if (step.state.drag !== select.drag) setSelect({ selected: null, drag: step.state.drag })
+				if (drag !== select.drag) setSelect({ selected: null, drag })
 
 				if (step.state.selected !== selected) store.select(step.state.selected)
 
 				const commit = step.commit
 
-				if (commit !== undefined && commit.kind !== "select") editAnnotation(commit)
+				if (commit !== undefined && commit.kind !== "select") editAnnotation(commit, selected)
 
 				return
 			}
@@ -689,6 +746,15 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 				return
 		}
 	}
+
+	// A touch's mouse events and click come after its end, on what is under it by then: with the overlay gone, a link or a
+	// form field of the page. A tap that ended the tool has none. The listener stays on the element, which gets that
+	// touch's end also once it is removed (React's root, where its own handlers are called, no longer does).
+	useEffect(() => {
+		rootRef.current?.addEventListener("touchend", event => {
+			if (ended.current) event.preventDefault()
+		})
+	}, [])
 
 	// --- Keyboard placement (Enter on the focused page or the page in view, arrows, Alt+arrows, Enter, Escape) ---
 
@@ -945,6 +1011,9 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 			onPointerCancel={event => {
 				onPointer("cancel", event)
 			}}
+			onLostPointerCapture={event => {
+				if (pressed.current?.id === event.pointerId) pressed.current = null
+			}}
 		>
 			<div
 				className="absolute origin-center"
@@ -1036,7 +1105,8 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							event.stopPropagation()
 						}}
 						onKeyDown={event => {
-							if (event.key !== "Escape") return
+							// An input method's Escape cancels its composition, not the box.
+							if (event.key !== "Escape" || isImeKeydown(event.nativeEvent)) return
 
 							event.preventDefault()
 							event.stopPropagation()

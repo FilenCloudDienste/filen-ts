@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import type { PdfDomDocument } from "@filen/office/react/pdf"
 import { MupdfPdfDocument, PageViewport, type PdfEditSessionModel, type PdfEditSnapshot } from "@filen/office/react/pdfedit"
 import type { PdfWidgetSummary } from "@filen/office/core/pdfedit"
+import type { PdfEditPhase, PdfEditSwap } from "@/features/pdf/session/swap"
+import { fakeInstance } from "@/tests/support/fakeInstance"
 import { fakeToolContext } from "@/tests/support/pdfToolContext"
 import "@/lib/i18n"
 
@@ -480,6 +482,86 @@ describe("Fill & Sign placement", () => {
 			"fillSign.text",
 			expect.objectContaining({ page: 1, text: "Signed in Berlin", font: "sans", size: 12, author: "Jane Doe" })
 		)
+	})
+
+	it("leaves an input method its Enter and Escape", async () => {
+		const { dispatch, surface } = renderOverlay({ kind: "text" })
+
+		fireEvent.click(surface, { clientX: 300, clientY: 200 })
+
+		const editor = await screen.findByRole("textbox", { name: "Text to add" })
+
+		fireEvent.change(editor, { target: { value: "Signed" } })
+		fireEvent.keyDown(editor, { key: "Escape", isComposing: true, keyCode: 229 })
+		// Safari's confirming Enter comes after the composition.
+		fireEvent.keyDown(editor, { key: "Enter", isComposing: false, keyCode: 229 })
+		expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Text to add" }).value).toBe("Signed")
+		expect(dispatch).not.toHaveBeenCalled()
+
+		fireEvent.keyDown(editor, { key: "Escape" })
+		expect(screen.queryByRole("textbox", { name: "Text to add" })).toBeNull()
+	})
+
+	describe("text whose page goes away while it is typed", () => {
+		async function typed(kind: "editing" | "view" = "editing") {
+			const { dispatch, session } = fakeSession()
+			const context = fakeToolContext({
+				swap: fakeInstance<PdfEditSwap>({ getSnapshot: () => ({ kind }) as PdfEditPhase }),
+				edit: change => {
+					void change(session)
+				}
+			})
+			const view = render(
+				<FillSignOverlay
+					mode={{ kind: "text" }}
+					context={context}
+					page={1}
+					viewport={VIEWPORT}
+					widgets={null}
+					editing
+					document={pdfjsDocument()}
+					variant={null}
+				/>
+			)
+
+			fireEvent.click(screen.getByRole("application", { name: "Place on page 2" }), { clientX: 300, clientY: 200 })
+
+			const editor = await screen.findByRole("textbox", { name: "Text to add" })
+
+			fireEvent.change(editor, { target: { value: "Signed" } })
+
+			return { dispatch, editor, unmount: view.unmount }
+		}
+
+		it("is added", async () => {
+			const { dispatch, unmount } = await typed()
+
+			unmount()
+			expect(dispatch).toHaveBeenCalledTimes(1)
+			expect(dispatch).toHaveBeenCalledWith("fillSign.text", expect.objectContaining({ page: 1, text: "Signed" }))
+		})
+
+		it("is not added after Escape, nor twice after it ended in the same event", async () => {
+			for (const [key, times] of [
+				["Escape", 0],
+				["Enter", 1]
+			] as const) {
+				const { dispatch, editor, unmount } = await typed()
+
+				act(() => {
+					fireEvent.keyDown(editor, { key })
+					unmount()
+				})
+				expect(dispatch).toHaveBeenCalledTimes(times)
+			}
+		})
+
+		it("is not added once the changes were discarded", async () => {
+			const { dispatch, unmount } = await typed("view")
+
+			unmount()
+			expect(dispatch).not.toHaveBeenCalled()
+		})
 	})
 
 	it("types text in the face picked in its bar: the text box faces, the bundled ones too", async () => {

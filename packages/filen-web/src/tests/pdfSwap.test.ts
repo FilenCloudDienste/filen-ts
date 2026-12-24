@@ -121,6 +121,33 @@ describe("the swap to the editor", () => {
 		expect(swap.getSnapshot()).toMatchObject({ kind: "editing", respawned: true })
 	})
 
+	it("drops a change made once the viewer is gone, without starting the editor, until the viewer is back", async () => {
+		const open = vi.fn(() => Promise.resolve(fakeEngine([])))
+		const swap = new PdfEditSwap({ open, mobile: false, onChangeFailed: () => undefined })
+		const dropped = vi.fn()
+
+		swap.setFile(FILE)
+		swap.dispose()
+		swap.edit(() => Promise.resolve(), dropped)
+		expect(dropped).toHaveBeenCalledTimes(1)
+		expect(swap.getSnapshot().kind).toBe("view")
+
+		swap.attach()
+		swap.edit(() => Promise.resolve())
+		await vi.waitFor(() => {
+			expect(swap.getSnapshot().kind).toBe("editing")
+		})
+		expect(open).toHaveBeenCalledTimes(1)
+
+		// Discard is no goodbye: the next change starts the editor again.
+		swap.close()
+		swap.edit(() => Promise.resolve())
+		await vi.waitFor(() => {
+			expect(swap.getSnapshot().kind).toBe("editing")
+		})
+		expect(open).toHaveBeenCalledTimes(2)
+	})
+
 	it("goes back to the viewer when the engine is poisoned", async () => {
 		let poison: (message: string) => void = () => undefined
 		const swap = new PdfEditSwap({

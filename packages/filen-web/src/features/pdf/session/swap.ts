@@ -76,6 +76,8 @@ export class PdfEditSwap {
 	private file: AnyFile | null = null
 	private accepted: string | undefined
 	private generation = 0
+	// The viewer is gone: no change starts the editor again.
+	private disposed = false
 	// The saves holding the document now (each releases its own).
 	private readonly holds = new Set<object>()
 	// What a retry after "reopenFailed" opens (the saved file), and the facts it keeps.
@@ -137,11 +139,12 @@ export class PdfEditSwap {
 		prefetchPdfEngineIdle()
 	}
 
-	// Runs `change` on the editor, starting it first if needed; `dropped` runs instead when it never will.
+	// Runs `change` on the editor, starting it first if needed; `dropped` runs instead when it never will (the editor is
+	// poisoned, or the viewer is gone).
 	edit(change: Change, dropped?: () => void): void {
 		const phase = this.phase
 
-		if (phase.kind === "poisoned") {
+		if (this.disposed || phase.kind === "poisoned") {
 			dropped?.()
 
 			return
@@ -325,7 +328,18 @@ export class PdfEditSwap {
 		this.set({ kind: "poisoned" })
 	}
 
-	// Back to the viewer: the engine closes with whatever is unsaved (Discard), or the viewer was closed.
+	// The viewer is there (again: effects run twice in development).
+	attach(): void {
+		this.disposed = false
+	}
+
+	// The viewer was closed: the engine goes with it, and a change made on the way out is dropped.
+	dispose(): void {
+		this.disposed = true
+		this.close()
+	}
+
+	// Back to the viewer: the engine closes with whatever is unsaved (Discard).
 	close(): void {
 		const phase = this.phase
 

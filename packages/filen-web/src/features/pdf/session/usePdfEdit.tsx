@@ -197,13 +197,14 @@ export function usePdfEdit(
 
 	// The viewer going away closes the editor with it, drops a draft of its pages left open (its unsaved changes were
 	// asked about by the overlay), and then releases the second PDFs the closed engine read for inserting.
-	useEffect(
-		() => () => {
-			swap.close()
+	useEffect(() => {
+		swap.attach()
+
+		return () => {
+			swap.dispose()
 			pages.dispose()
-		},
-		[swap, pages]
-	)
+		}
+	}, [swap, pages])
 
 	const session = phase.kind === "editing" ? phase.session : null
 
@@ -546,8 +547,8 @@ export function usePdfEdit(
 		edit: (change, dropped) => {
 			swap.edit(change, dropped)
 		},
-		finish: () => {
-			setActiveToolState(null)
+		finish: tool => {
+			setActiveToolState(active => (tool === undefined || active === tool ? null : active))
 		},
 		activate: setActiveTool,
 		activeTool,

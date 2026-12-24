@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, renderHook, waitFor } from "@testing-library/react"
+import { StrictMode, useEffect } from "react"
+import { act, render, renderHook, waitFor } from "@testing-library/react"
 import "@/lib/i18n"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { PdfEditPhase } from "@/features/pdf/session/swap"
@@ -293,5 +294,72 @@ describe("the viewer going away", () => {
 
 		rendered.unmount()
 		expect(order).toEqual(["close", "dispose"])
+	})
+
+	it("drops a change its views make on the way out, and starts no editor", () => {
+		const dropped = vi.fn()
+
+		// A view under the hook, as a page's overlay is: its cleanup runs after the hook's.
+		function Leaving({ swap }: { swap: InstanceType<typeof PdfEditSwap> }) {
+			useEffect(
+				() => () => {
+					swap.edit(() => Promise.resolve(), dropped)
+				},
+				[swap]
+			)
+
+			return null
+		}
+
+		let swap: InstanceType<typeof PdfEditSwap> | null = null
+
+		function Viewer() {
+			const view = usePdfEdit(linkedFileItem("contract.pdf"), "authed", undefined)
+
+			useEffect(() => {
+				swap = view.swap
+			}, [view.swap])
+
+			return <Leaving swap={view.swap} />
+		}
+
+		const rendered = render(<Viewer />)
+
+		rendered.unmount()
+		expect(dropped).toHaveBeenCalledTimes(1)
+		expect((swap as InstanceType<typeof PdfEditSwap> | null)?.getSnapshot().kind).toBe("view")
+	})
+
+	it("takes changes after its effects ran twice", () => {
+		const { result, unmount } = renderHook(() => usePdfEdit(linkedFileItem("contract.pdf"), "authed", undefined), {
+			wrapper: StrictMode
+		})
+		const dropped = vi.fn()
+
+		act(() => {
+			result.current.swap.edit(() => Promise.resolve(), dropped)
+		})
+		expect(dropped).not.toHaveBeenCalled()
+		expect(result.current.swap.getSnapshot().kind).toBe("starting")
+		unmount()
+	})
+})
+
+describe("ending a tool", () => {
+	it("by its id ends it only while it is the active one", () => {
+		const { rendered } = mount()
+
+		act(() => {
+			rendered.result.current.setActiveTool("links.edit")
+		})
+		act(() => {
+			rendered.result.current.toolContext.finish("sign.certificate")
+		})
+		expect(rendered.result.current.activeTool).toBe("links.edit")
+		act(() => {
+			rendered.result.current.toolContext.finish("links.edit")
+		})
+		expect(rendered.result.current.activeTool).toBeNull()
+		rendered.unmount()
 	})
 })
