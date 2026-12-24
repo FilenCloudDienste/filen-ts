@@ -18,6 +18,7 @@ import { Switch } from "@/components/ui/switch"
 import { FIELD_CONTROL_CLASS, INVALID_RING_CLASS } from "@/components/ui/surface"
 import { cn } from "@filen/shared"
 import type { PreviewKey } from "@/lib/i18n"
+import { useKeptWhileClosing } from "@/lib/useKeptWhileClosing"
 import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import {
 	ERROR_STYLES,
@@ -30,7 +31,7 @@ import {
 
 // Excel's Data validation dialog in one column (as Format cells): what the cells allow, the input message they show
 // when selected, and the alert an invalid entry shows. Apply sends the rule; the session refuses what the file
-// cannot hold, and the refusal shows here.
+// cannot hold, and the refusal shows here. Closing, it keeps its form on screen, which acts no more.
 
 export interface ValidationDialogProps {
 	// The rule to start from (the active cell's, or a new one); null while closed.
@@ -44,18 +45,25 @@ export interface ValidationDialogProps {
 }
 
 export function ValidationDialog(props: ValidationDialogProps) {
+	const { kept, opening, closed } = useKeptWhileClosing(props.rule)
+
 	return (
 		<Dialog
 			open={props.rule !== null}
 			onOpenChange={open => {
 				if (!open) props.onClose()
 			}}
+			onOpenChangeComplete={open => {
+				if (!open) closed()
+			}}
 		>
 			<DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
-				{props.rule === null ? null : (
+				{kept === null ? null : (
 					<ValidationForm
+						key={opening}
 						{...props}
-						initial={props.rule}
+						initial={kept}
+						live={props.rule !== null}
 					/>
 				)}
 			</DialogContent>
@@ -177,8 +185,16 @@ function Text({
 	)
 }
 
-// Mounted per opening, so it starts from the cell's rule each time.
-function ValidationForm({ initial, kind, onClose, onApply, onClear }: ValidationDialogProps & { initial: SheetValidationRule }) {
+// Mounted per opening, so it starts from the cell's rule each time. `live`: the dialog is open (a closing one's buttons
+// still take clicks and Enter).
+function ValidationForm({
+	initial,
+	live,
+	kind,
+	onClose,
+	onApply,
+	onClear
+}: ValidationDialogProps & { initial: SheetValidationRule; live: boolean }) {
 	const { t } = useTranslation(["preview", "common"])
 	const [rule, setRule] = useState(initial)
 	const [refused, setRefused] = useState<PreviewKey | null>(null)
@@ -192,7 +208,7 @@ function ValidationForm({ initial, kind, onClose, onApply, onClear }: Validation
 	async function handleSubmit(event: SubmitEvent): Promise<void> {
 		event.preventDefault()
 
-		if (!validationComplete(rule) || pending) return
+		if (!live || !validationComplete(rule) || pending) return
 
 		setPending(true)
 
@@ -398,6 +414,8 @@ function ValidationForm({ initial, kind, onClose, onApply, onClear }: Validation
 					type="button"
 					variant="ghost"
 					onClick={() => {
+						if (!live) return
+
 						onClear()
 						onClose()
 					}}

@@ -2,8 +2,26 @@
 
 import { describe, expect, it, vi } from "vitest"
 import { act, renderHook } from "@testing-library/react"
-import type { SheetAbortSignal, SheetInvalidCells, SheetInvalidResume, SheetSessionApi } from "@filen/office/core/sheet"
-import type { GridCanvas, GridRect, SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
+import type {
+	SheetAbortSignal,
+	SheetAxisLayout,
+	SheetInvalidCells,
+	SheetInvalidResume,
+	SheetLayout,
+	SheetRange,
+	SheetSessionApi
+} from "@filen/office/core/sheet"
+import {
+	createGridAxis,
+	DEFAULT_THEME,
+	gridView,
+	paintScene,
+	type GridCanvas,
+	type GridPaintScene,
+	type GridRect,
+	type SheetGridModel,
+	type SheetGridState
+} from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import { preview } from "@/locales/en/preview"
 import { useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
@@ -19,9 +37,20 @@ vi.mock("sonner", () => ({ toast }))
 // Circle invalid data: the circles drawn around the cells the session marks (those off screen or hidden skipped), and
 // the ribbon's commands reaching the toolbar through the relay.
 
-function recorder(): { canvas: GridCanvas; moves: { x: number; y: number }[]; strokes: number } {
+// `clips`: the rectangle each stroke was clipped to, with the circles in it (where each starts).
+function recorder(): {
+	canvas: GridCanvas
+	moves: { x: number; y: number }[]
+	strokes: number
+	clips: { clip: GridRect | null; starts: { x: number; y: number }[] }[]
+} {
 	const moves: { x: number; y: number }[] = []
+	const clips: { clip: GridRect | null; starts: { x: number; y: number }[] }[] = []
 	const state = { strokes: 0 }
+	const saved: (GridRect | null)[] = []
+	let clip: GridRect | null = null
+	let rects: GridRect[] = []
+	let starts: { x: number; y: number }[] = []
 	const canvas = {
 		fillStyle: "",
 		strokeStyle: "",
@@ -29,8 +58,13 @@ function recorder(): { canvas: GridCanvas; moves: { x: number; y: number }[]; st
 		font: "",
 		textAlign: "left",
 		textBaseline: "top",
-		beginPath: () => undefined,
-		clip: () => undefined,
+		beginPath: () => {
+			rects = []
+			starts = []
+		},
+		clip: () => {
+			clip = rects[0] ?? null
+		},
 		clearRect: () => undefined,
 		createPattern: () => null,
 		fillRect: () => undefined,
@@ -39,15 +73,26 @@ function recorder(): { canvas: GridCanvas; moves: { x: number; y: number }[]; st
 		measureText: () => ({ width: 0 }),
 		moveTo: (x: number, y: number) => {
 			moves.push({ x, y })
+			starts.push({ x, y })
 		},
-		rect: () => undefined,
-		restore: () => undefined,
+		rect: (x: number, y: number, width: number, height: number) => {
+			rects.push({ x, y, width, height })
+		},
+		restore: () => {
+			clip = saved.pop() ?? null
+		},
 		rotate: () => undefined,
-		save: () => undefined,
+		save: () => {
+			saved.push(clip)
+		},
 		setLineDash: () => undefined,
 		setTransform: () => undefined,
 		stroke: () => {
 			state.strokes++
+			// A path still holding the clip's rectangle would draw it.
+			if (rects.length > 0) throw new Error("A rectangle was stroked")
+
+			clips.push({ clip, starts })
 		},
 		translate: () => undefined
 	} satisfies GridCanvas
@@ -55,13 +100,127 @@ function recorder(): { canvas: GridCanvas; moves: { x: number; y: number }[]; st
 	return {
 		canvas,
 		moves,
+		clips,
 		get strokes() {
 			return state.strokes
 		}
 	}
 }
 
+function axisLayout(defaultSize: number): SheetAxisLayout {
+	return {
+		defaultSize,
+		indices: new Uint32Array(0),
+		sizes: new Float32Array(0),
+		styles: new Uint32Array(0),
+		flags: new Uint16Array(0)
+	}
+}
+
+// A sheet without headings of 20 by 60 px cells, 400 by 200 px of it on show.
+function sheetScene({
+	pane = null,
+	split = null,
+	merges = [],
+	top = 0,
+	left = 0
+}: {
+	pane?: SheetLayout["pane"]
+	split?: SheetLayout["split"]
+	merges?: SheetRange[]
+	top?: number
+	left?: number
+}): GridPaintScene {
+	const layout: SheetLayout = {
+		sheet: 1,
+		version: 1,
+		rowCount: 100,
+		colCount: 50,
+		rows: axisLayout(20),
+		cols: axisLayout(60),
+		merges: new Uint32Array(0),
+		pane,
+		split,
+		zoom: 100,
+		gridLines: true,
+		headings: false,
+		rightToLeft: false,
+		protection: null
+	}
+	const axes = { rows: createGridAxis(layout.rows, 100, 1), cols: createGridAxis(layout.cols, 50, 1), scale: 1 }
+
+	return paintScene({
+		model: { merges: () => merges } as unknown as SheetGridModel,
+		sheet: 1,
+		layout,
+		view: gridView(axes, layout, { top, left }, 400, 200),
+		theme: DEFAULT_THEME,
+		scale: 1,
+		pixelRatio: 1,
+		rightToLeft: false
+	})
+}
+
+// Where each pane's circles start, by the pane's clip.
+function circledIn(scene: GridPaintScene, cells: readonly (readonly [number, number])[]) {
+	const record = recorder()
+
+	circlesLayer(Uint32Array.from(cells.flat())).paint(record.canvas, scene)
+
+	return record.clips
+}
+
 describe("validation circles", () => {
+	it("draws none for a cell scrolled behind the frozen rows or columns", () => {
+		const scene = sheetScene({ pane: { firstRow: 0, firstCol: 0, rows: 2, cols: 1, topRow: 2, leftCol: 1 }, top: 40, left: 60 })
+
+		// Row 3 and column 1 are behind the frozen ones; (0, 0), (0, 3) and (5, 3) show.
+		expect(
+			circledIn(scene, [
+				[3, 3],
+				[3, 0],
+				[0, 1],
+				[5, 1],
+				[0, 0],
+				[0, 3],
+				[5, 3]
+			])
+		).toEqual([
+			{ clip: { x: 0, y: 0, width: 60, height: 40 }, starts: [{ x: 63, y: 10 }] },
+			{ clip: { x: 60, y: 0, width: 340, height: 40 }, starts: [{ x: 183, y: 10 }] },
+			{ clip: { x: 60, y: 40, width: 340, height: 160 }, starts: [{ x: 183, y: 70 }] }
+		])
+	})
+
+	it("circles a merge that starts off screen, and one across the frozen edge, where it is drawn", () => {
+		const above: SheetRange = { startRow: 2, startCol: 1, endRow: 5, endCol: 1 }
+		const pane = { firstRow: 0, firstCol: 0, rows: 1, cols: 0, topRow: 1, leftCol: 0 }
+
+		// Rows 3 to 5 of it show, below the frozen row.
+		expect(circledIn(sheetScene({ pane, merges: [above], top: 40 }), [[2, 1]])).toEqual([
+			{ clip: { x: 0, y: 20, width: 400, height: 180 }, starts: [{ x: 123, y: 40 }] }
+		])
+
+		const across: SheetRange = { startRow: 0, startCol: 1, endRow: 2, endCol: 1 }
+		const both = [
+			{ clip: { x: 0, y: 0, width: 400, height: 20 }, starts: [{ x: 123, y: 30 }] },
+			{ clip: { x: 0, y: 20, width: 400, height: 180 }, starts: [{ x: 123, y: 30 }] }
+		]
+
+		expect(circledIn(sheetScene({ pane, merges: [across] }), [[0, 1]])).toEqual(both)
+		// Scrolled past, only its frozen part is left.
+		expect(circledIn(sheetScene({ pane, merges: [across], top: 40 }), [[0, 1]])).toEqual(both.slice(0, 1))
+	})
+
+	it("circles a cell in each of a split window's panes showing it", () => {
+		const scene = sheetScene({ split: { x: 0, y: 100, firstRow: 0, firstCol: 0, topRow: 0, leftCol: 0 } })
+
+		expect(circledIn(scene, [[2, 1]])).toEqual([
+			{ clip: { x: 0, y: 0, width: 400, height: 100 }, starts: [{ x: 123, y: 50 }] },
+			{ clip: { x: 0, y: 100, width: 400, height: 100 }, starts: [{ x: 123, y: 150 }] }
+		])
+	})
+
 	it("circles each marked cell on screen and skips hidden and off-screen ones", () => {
 		const boxes = new Map<string, GridRect | null>([
 			["0,0", { x: 0, y: 0, width: 100, height: 20 }],
@@ -71,9 +230,12 @@ describe("validation circles", () => {
 		])
 		const layer = circlesLayer(Uint32Array.from([0, 0, 1, 0, 5000, 0, 2, 3]))
 		const record = recorder()
+		const segment = { first: 0, last: 29, start: 0, end: 600, lead: false }
 		const scene = {
 			scale: 1,
 			view: { width: 800, height: 600 },
+			model: { merges: () => [] },
+			panes: [{ rows: segment, cols: { ...segment, end: 800 }, clip: { x: 0, y: 0, width: 800, height: 600 } }],
 			cellBox: (row: number, col: number) => boxes.get(`${String(row)},${String(col)}`) ?? null
 		}
 

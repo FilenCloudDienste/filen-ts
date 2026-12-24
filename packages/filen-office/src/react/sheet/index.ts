@@ -3,6 +3,7 @@ export { axisEntry, createGridAxis, shownIndex, type AxisOverrides, type GridAxi
 export { DEFAULT_DIGIT_PX } from "../../core/sheet/sizes/sizes"
 export {
 	gridPanes,
+	paintScene,
 	rangeRects,
 	segments,
 	type GridDecoration,
@@ -48,6 +49,7 @@ export {
 	EXTRA_COLS,
 	EXTRA_ROWS,
 	SheetGridModel,
+	structureEditable,
 	type GridActiveCell,
 	type GridAxes,
 	type GridEditing,

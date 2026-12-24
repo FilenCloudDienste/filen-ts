@@ -1,4 +1,5 @@
-import type { GridCanvas, GridRect, SheetGridLayer } from "@filen/office/react/sheet"
+import type { SheetRange } from "@filen/office/core/sheet"
+import type { GridCanvas, GridPane, GridRect, SheetGridLayer } from "@filen/office/react/sheet"
 
 // Excel's validation circles (Data ▸ Data Validation ▸ Circle Invalid Data, Calc's Mark Invalid Data): a red ellipse
 // around each cell whose value breaks its validation, over the cells and the selection.
@@ -26,38 +27,62 @@ export function ellipseAround(canvas: GridCanvas, box: GridRect, scale: number):
 	}
 }
 
-// `cells`: (row, col) pairs of the sheet on show. Cells off screen or hidden are skipped.
+function overlaps(range: SheetRange, pane: GridPane): boolean {
+	return (
+		range.startRow <= pane.rows.last &&
+		range.endRow >= pane.rows.first &&
+		range.startCol <= pane.cols.last &&
+		range.endCol >= pane.cols.first
+	)
+}
+
+// `cells`: (row, col) pairs of the sheet on show. Drawn per pane, clipped to it, around the cells (or their merges) the
+// pane shows: a cell scrolled behind the frozen ones has a box over them, so its box does not tell.
 export function circlesLayer(cells: Uint32Array): SheetGridLayer {
 	return {
 		id: "validationCircles",
 		stage: "chrome",
 		paint(canvas, scene) {
 			const scale = Math.max(0.5, scene.scale)
-			const pad = 4 * scale
-			const { width, height } = scene.view
+			const merges = scene.model.merges(scene.layout)
+			const ranges: SheetRange[] = []
+
+			for (let i = 0; i + 1 < cells.length; i += 2) {
+				const row = cells[i] ?? 0
+				const col = cells[i + 1] ?? 0
+				const merge = merges.find(
+					found => row >= found.startRow && row <= found.endRow && col >= found.startCol && col <= found.endCol
+				)
+
+				ranges.push(merge ?? { startRow: row, startCol: col, endRow: row, endCol: col })
+			}
 
 			canvas.strokeStyle = CIRCLE_COLOR
 			canvas.lineWidth = 1.5 * scale
 			canvas.setLineDash([])
-			canvas.beginPath()
 
-			for (let i = 0; i + 1 < cells.length; i += 2) {
-				const box = scene.cellBox(cells[i] ?? 0, cells[i + 1] ?? 0)
+			for (const pane of scene.panes) {
+				const boxes: GridRect[] = []
 
-				if (
-					box === null ||
-					box.x + box.width + pad < 0 ||
-					box.y + box.height + pad < 0 ||
-					box.x - pad > width ||
-					box.y - pad > height
-				) {
-					continue
+				for (const range of ranges) {
+					const box = overlaps(range, pane) ? scene.cellBox(range.startRow, range.startCol, pane) : null
+
+					if (box !== null) boxes.push(box)
 				}
 
-				ellipseAround(canvas, box, scale)
-			}
+				if (boxes.length === 0) continue
 
-			canvas.stroke()
+				canvas.save()
+				canvas.beginPath()
+				canvas.rect(pane.clip.x, pane.clip.y, pane.clip.width, pane.clip.height)
+				canvas.clip()
+				canvas.beginPath()
+
+				for (const box of boxes) ellipseAround(canvas, box, scale)
+
+				canvas.stroke()
+				canvas.restore()
+			}
 		}
 	}
 }

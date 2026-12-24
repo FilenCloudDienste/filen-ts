@@ -59,6 +59,10 @@ export function useValidationAlert(
 	// The last answer, for where focus goes once the dialog closes.
 	const lastVerdict = useRef<ValidationVerdict>("discard")
 	const asked = queue[0] ?? null
+	// The last alert asked, which keeps its words and buttons while the dialog closes.
+	const [shown, setShown] = useState<SheetValidationAlert | null>(null)
+
+	if (asked !== null && asked.alert !== shown) setShown(asked.alert)
 
 	function ask(alert: SheetValidationAlert): Promise<ValidationVerdict> {
 		return new Promise(resolve => {
@@ -74,7 +78,7 @@ export function useValidationAlert(
 		asked.resolve(verdict)
 	}
 
-	const alert = asked?.alert
+	const alert = asked?.alert ?? shown
 	const dialog = (
 		<AlertDialog
 			open={asked !== null && !editing}
@@ -101,7 +105,7 @@ export function useValidationAlert(
 					</AlertDialogDescription>
 				</AlertDialogHeader>
 				<AlertDialogFooter>
-					{(alert === undefined ? [] : ALERT_BUTTONS[alert.style]).map((button, index) => (
+					{(alert === null ? [] : ALERT_BUTTONS[alert.style]).map((button, index) => (
 						<Button
 							key={button.key}
 							type="button"

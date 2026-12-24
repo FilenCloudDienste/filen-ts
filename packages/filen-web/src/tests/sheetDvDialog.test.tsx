@@ -26,6 +26,22 @@ afterEach(() => {
 	cleanup()
 })
 
+// An exit animation that never ends holds a closing dialog on screen.
+async function whileClosing(test: () => Promise<void>): Promise<void> {
+	const never = new Promise<never>(() => undefined)
+
+	Object.defineProperty(Element.prototype, "getAnimations", {
+		configurable: true,
+		value: () => [{ finished: never, pending: false, playState: "running" }]
+	})
+
+	try {
+		await test()
+	} finally {
+		Reflect.deleteProperty(Element.prototype, "getAnimations")
+	}
+}
+
 describe("the Data validation dialog's fields", () => {
 	it("asks each kind of rule for what it takes, as Excel's dialog does", () => {
 		expect(validationFields({ type: "none", operator: "between" })).toEqual([])
@@ -144,6 +160,48 @@ describe("the Data validation dialog's fields", () => {
 
 		expect(screen.getByText(preview.previewSheetReadOnlySigned)).toBeTruthy()
 		expect(screen.queryByText(preview.previewSheetValidationInvalidValue)).toBeNull()
+	})
+})
+
+describe("the Data validation dialog while it closes", () => {
+	it("keeps its form as edited, whose OK and Clear all do nothing more", async () => {
+		await whileClosing(async () => {
+			const onApply = vi.fn<(rule: SheetValidationRule) => Promise<SheetRefusal | null>>().mockResolvedValue(null)
+			const onClear = vi.fn()
+			const onClose = vi.fn()
+			const dialog = (rule: SheetValidationRule | null) => (
+				<ValidationDialog
+					rule={rule}
+					kind="xlsx"
+					onClose={onClose}
+					onApply={onApply}
+					onClear={onClear}
+				/>
+			)
+			const rule: SheetValidationRule = { ...NEW_RULE, type: "list", value1: "Yes,No" }
+			const { rerender } = render(dialog(rule))
+
+			fireEvent.change(screen.getByLabelText(preview.previewSheetValidationSource), { target: { value: "One,Two" } })
+			rerender(dialog(null))
+
+			const source = screen.getByLabelText<HTMLInputElement>(preview.previewSheetValidationSource)
+
+			expect(source.value).toBe("One,Two")
+
+			await act(async () => {
+				fireEvent.click(screen.getByRole("button", { name: preview.previewSheetValidationOk }))
+				fireEvent.click(screen.getByRole("button", { name: preview.previewSheetValidationClearAll }))
+				await Promise.resolve()
+			})
+
+			expect(onApply).not.toHaveBeenCalled()
+			expect(onClear).not.toHaveBeenCalled()
+			expect(onClose).not.toHaveBeenCalled()
+
+			// Opened again before it is gone, it starts from the rule given, the same one included.
+			rerender(dialog(rule))
+			expect(screen.getByLabelText<HTMLInputElement>(preview.previewSheetValidationSource).value).toBe("Yes,No")
+		})
 	})
 })
 
@@ -322,6 +380,38 @@ describe("the invalid entry alert", () => {
 			/>
 		)
 		expect(screen.getByRole("alertdialog")).toBeTruthy()
+	})
+
+	it("keeps the last alert's words and buttons while it closes, answering nothing more", async () => {
+		await whileClosing(async () => {
+			const onVerdict = vi.fn()
+
+			render(
+				<AlertHarness
+					alerts={[
+						{ style: "stop", title: "Rooms", message: "Pick a room" },
+						{ style: "warning", title: "Budget", message: "Over budget" }
+					]}
+					onVerdict={onVerdict}
+				/>
+			)
+			fireEvent.click(screen.getByRole("button", { name: "ask" }))
+
+			for (let i = 0; i < 3; i++) {
+				await act(async () => {
+					fireEvent.click(screen.getByRole("button", { name: common.cancel }))
+					await Promise.resolve()
+				})
+			}
+
+			expect(screen.getByText("Budget")).toBeTruthy()
+			expect(screen.getByText(/Over budget/u)).toBeTruthy()
+			expect(screen.getByRole("button", { name: preview.previewSheetValidationYes })).toBeTruthy()
+			expect(onVerdict.mock.calls).toEqual([
+				["discard", 0],
+				["discard", 1]
+			])
+		})
 	})
 
 	it("gives typing back to the grid once the last alert closes, unless Retry reopened the entry", async () => {
