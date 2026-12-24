@@ -1,6 +1,8 @@
 import type { TFunction } from "i18next"
 import { DEFAULT_PRESENTATION_BUDGETS } from "@filen/office/core/presentation"
-import type { DocxPictureRefusal } from "@/features/preview/lib/docxImages.logic"
+import type { DriveItem } from "@/features/drive/lib/item"
+import { itemTypeExtension } from "@/features/drive/lib/preview.logic"
+import { isPictureFile, type DocxPictureRefusal } from "@/features/preview/lib/docxImages.logic"
 import type { AnyNamespaceKey } from "@/lib/i18n"
 
 // What a presentation takes of the pictures the DOCX editor prepares, and what it says of one it refuses (the
@@ -14,6 +16,15 @@ export const SLIDE_PICTURE_TYPES: ReadonlySet<string> = new Set(["image/png", "i
 
 // A slide's background takes a BMP too.
 export const BACKGROUND_PICTURE_TYPES: ReadonlySet<string> = new Set([...SLIDE_PICTURE_TYPES, "image/bmp"])
+
+// Extensions of pictures the preparation refuses for a slide only once it has read them.
+const NOT_ON_SLIDES: ReadonlySet<string> = new Set(["bmp", "ico", "tif", "tiff", "emf", "wmf"])
+
+// The drive files the picture picker offers for a slide: HEIC and AVIF too, refused with a reason when picked, before
+// any download.
+export function isSlidePictureFile(item: DriveItem): boolean {
+	return isPictureFile(item) && !NOT_ON_SLIDES.has(itemTypeExtension(item))
+}
 
 const REFUSAL_KEYS = {
 	tooLarge: "previewPptxPictureTooLarge",

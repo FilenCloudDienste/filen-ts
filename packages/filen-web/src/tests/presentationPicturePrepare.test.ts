@@ -7,8 +7,14 @@ vi.mock("@/features/preview/lib/docxImages", () => ({
 }))
 
 import i18n, { type TFunction } from "i18next"
+import type { File as SdkFile, UuidStr } from "@filen/sdk-rs"
+import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { preparePresentationPicture } from "@/features/presentation/components/ribbon/insertObjects"
-import { BACKGROUND_PICTURE_TYPES, pictureRefusalText } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
+import {
+	BACKGROUND_PICTURE_TYPES,
+	isSlidePictureFile,
+	pictureRefusalText
+} from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import type { DocxPictureRefusal, PictureCodecs } from "@/features/preview/lib/docxImages.logic"
 import "@/lib/i18n"
 
@@ -123,6 +129,36 @@ describe("presentation picture preparation", () => {
 			ok: false,
 			refusal: "format"
 		})
+	})
+})
+
+describe("the drive files offered as a slide's picture", () => {
+	function file(name: string): DriveItem {
+		return narrowItem({
+			uuid: `${name}-0000-0000-0000-000000000000` as UuidStr,
+			stableUUID: undefined,
+			parent: "parent-0000-0000-0000-000000000000" as UuidStr,
+			size: 1n,
+			favorited: false,
+			region: "de-1",
+			bucket: "filen-1",
+			timestamp: 0n,
+			chunks: 1n,
+			canMakeThumbnail: false,
+			meta: { type: "decoded", data: { name, mime: "application/octet-stream", modified: 0n, size: 1n, key: "key", version: 2 } }
+		} satisfies SdkFile)
+	}
+
+	const offered = (names: readonly string[]): string[] => names.filter(name => isSlidePictureFile(file(name)))
+
+	it("are those a slide takes, and HEIC and AVIF, which are refused by name before any download", () => {
+		const names = ["a.png", "b.JPG", "c.gif", "d.webp", "e.svg", "f.heic", "g.avif"]
+
+		expect(offered(names)).toEqual(names)
+	})
+
+	it("are never those refused only once downloaded, nor other files", () => {
+		expect(offered(["a.bmp", "b.BMP", "c.ico", "d.tif", "e.tiff", "f.emf", "g.wmf", "h.qoi", "notes.docx"])).toEqual([])
 	})
 })
 

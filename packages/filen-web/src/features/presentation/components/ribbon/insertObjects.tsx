@@ -43,16 +43,11 @@ import { ShapeThumbnail } from "@/features/office/components/shapeGallery"
 import { SHAPE_GROUP_KEYS, SHAPE_PRESET_LABELS } from "@/features/office/lib/shapeGallery"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import { BROWSER_PICTURE_CODECS, driveSource, fileSource } from "@/features/preview/lib/docxImages"
-import {
-	isPictureFile,
-	preparePicture,
-	type DocxPictureRefusal,
-	type PictureCodecs,
-	type PictureSource
-} from "@/features/preview/lib/docxImages.logic"
+import { preparePicture, type DocxPictureRefusal, type PictureCodecs, type PictureSource } from "@/features/preview/lib/docxImages.logic"
 import {
 	PRESENTATION_PIXELS,
 	SLIDE_PICTURE_TYPES,
+	isSlidePictureFile,
 	pictureRefusalText
 } from "@/features/presentation/components/ribbon/pictureRefusal.logic"
 import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbonDialogs"
@@ -416,7 +411,7 @@ export function PictureSourceMenu({
 								<DriveFilePickerDialog
 									title={t("previewPptxInsertPictureDriveTitle")}
 									description={t("previewPptxInsertPictureDriveDescription")}
-									accept={isPictureFile}
+									accept={isSlidePictureFile}
 									onPick={async (item: DriveItem, signal: AbortSignal) => {
 										// The picker's signal: it ends with the dialog, and the dialog with the session.
 										await takePictures(live, [driveSource(item)], replace, signal, t)
