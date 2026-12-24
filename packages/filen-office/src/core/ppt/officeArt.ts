@@ -14,6 +14,7 @@ import {
 	type ArtProperty,
 	type ArtRecord
 } from "../doc/toDocx/officeArt"
+import { unturnedBox } from "../drawingml/unturnedBox"
 import { tooDeep, tooLarge } from "../presentation/refusal"
 import type { PptFile } from "./document"
 import { i16, i32, RT, u16, u32, type PptRecord } from "./records"
@@ -599,23 +600,12 @@ export function i32Value(raw: number | undefined): number {
 	return raw === undefined ? 0 : raw | 0
 }
 
-// The rectangle of a shape as DrawingML places it: a rotation of 45°–135° or 225°–315° stores the rectangle turned by
-// 90° about its centre (MS-ODRAW §2.3.18.5), so its width and height swap back.
+// The rectangle of a shape as DrawingML places it (unturnedBox).
 export function anchorBox(
 	rect: Rect,
 	rotation: number
 ): { readonly x: number; readonly y: number; readonly w: number; readonly h: number } {
-	const width = rect.right - rect.left
-	const height = rect.bottom - rect.top
-	const turned = ((rotation % 360) + 360) % 360
-	const swap = (turned >= 45 && turned < 135) || (turned >= 225 && turned < 315)
-
-	if (!swap) return { x: rect.left, y: rect.top, w: width, h: height }
-
-	const cx = rect.left + width / 2
-	const cy = rect.top + height / 2
-
-	return { x: cx - height / 2, y: cy - width / 2, w: height, h: width }
+	return unturnedBox(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, rotation)
 }
 
 export interface ShapeGeometry {

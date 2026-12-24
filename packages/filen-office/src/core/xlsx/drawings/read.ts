@@ -1,3 +1,4 @@
+import { cNvPrOf, isHidden } from "../../drawingml/nonVisual"
 import { D, drawingReader, groupUris } from "../../drawingml/reader"
 import { selectAlternateContent, type XmlDocument } from "../../xml/index"
 import { childByLocal } from "../refs/markup"
@@ -119,22 +120,6 @@ function anchorIn(document: XmlDocument, node: number, branch: number): number {
 		if (candidate < 0) continue
 
 		for (const child of elements(document, candidate)) if (ANCHORS.has(document.localName(child))) return child
-	}
-
-	return -1
-}
-
-// The cNvPr of an object element (under its nv*Pr), -1 for none.
-function cNvPrOf(document: XmlDocument, element: number): number {
-	for (const child of elements(document, element)) {
-		const local = document.localName(child)
-
-		if (local === "cNvPr") return child
-		if (local.startsWith("nv") && local.endsWith("Pr")) {
-			const found = childByLocal(document, child, "cNvPr")
-
-			if (found >= 0) return found
-		}
 	}
 
 	return -1
@@ -286,9 +271,7 @@ function groupMacroAreas(
 		if (name === "nvGrpSpPr" || name === "grpSpPr") continue
 
 		// A hidden member is not drawn: it neither runs nor takes a click.
-		const named = cNvPrOf(document, member)
-
-		if (named >= 0 && /^(1|true)$/.test(document.attribute(named, "hidden") ?? "")) continue
+		if (isHidden(document, member)) continue
 
 		const memberXfrm = xfrmOf(document, member)
 		const box = memberXfrm < 0 ? null : xfrmBox(document, memberXfrm, false)

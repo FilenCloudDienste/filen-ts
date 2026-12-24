@@ -190,6 +190,82 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		expect(lossy).toEqual([])
 	})
 
+	it("leaves out a group's hidden members and their text, counted", async () => {
+		const group = (members: string, nv = ""): string =>
+			`<wpg:wgp>${nv}<wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1800000" cy="900000"/><a:chOff x="0" y="0"/><a:chExt cx="1800000" cy="900000"/></a:xfrm></wpg:grpSpPr>${members}</wpg:wgp>`
+		const member = (text: string, hidden: boolean): string =>
+			wsp(
+				box(0, 0, 900_000, 900_000),
+				'<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>',
+				"",
+				text,
+				`<wps:cNvPr id="3" name=""${hidden ? ' hidden="1"' : ""}/><wps:cNvSpPr/>`
+			)
+		const nested = group(member("Secret", false), '<wpg:cNvPr id="4" name="" hidden="true"/>').replaceAll("wpg:wgp", "wpg:grpSp")
+
+		for (const hidden of [member("Secret", true), nested]) {
+			const { content, lossy } = await converted(
+				`<w:p>${anchored(GROUP_URI, group(member("Shown", false) + hidden), 1_800_000, 900_000)}</w:p>`
+			)
+
+			expect(content.match(/<draw:custom-shape /gu)).toHaveLength(1)
+			expect(content).toContain("Shown")
+			expect(content).not.toContain("Secret")
+			expect(lossy).toEqual([{ kind: "drawing", count: 1 }])
+		}
+
+		// Nothing of the group is shown.
+		const { content, lossy } = await converted(`<w:p>${anchored(GROUP_URI, group(member("Secret", true)), 1_800_000, 900_000)}</w:p>`)
+
+		expect(content).not.toContain("<draw:custom-shape")
+		expect(content).not.toContain("Secret")
+		expect(lossy.map(({ kind }) => kind)).toEqual(["drawing"])
+	})
+
+	it("leaves out a hidden drawing and its text, counted", async () => {
+		const docPr = '<wp:docPr id="1" name="Drawing 1" hidden="1"/>'
+		const geometry = (prst: string): string => `<a:prstGeom prst="${prst}"><a:avLst/></a:prstGeom>`
+		const secret = (prst: string): string => wsp(box(0, 0, 900_000, 900_000), geometry(prst), "", "Secret")
+
+		// A drawn shape, a text box and a picture.
+		for (const [uri, graphic] of [
+			[SHAPE_URI, secret("ellipse")],
+			[SHAPE_URI, secret("rect")],
+			[
+				"http://schemas.openxmlformats.org/drawingml/2006/picture",
+				`<pic:pic><pic:blipFill><a:blip r:embed="rIdPicture"/></pic:blipFill><pic:spPr>${box(0, 0, 900_000, 900_000)}${geometry("rect")}</pic:spPr></pic:pic>`
+			]
+		] as const) {
+			const { content, lossy } = await converted(
+				`<w:p><w:r><w:t>Before</w:t></w:r>${anchored(uri, graphic, 900_000, 900_000, docPr)}</w:p>`,
+				[{ id: "rIdPicture", type: "image", target: "media/image1.png" }],
+				[{ name: "word/media/image1.png", data: PNG }]
+			)
+
+			expect(content).toContain("Before")
+			expect(content).not.toMatch(/Secret|<draw:/u)
+			expect(lossy).toEqual([{ kind: "drawing", count: 1 }])
+		}
+	})
+
+	it("sizes a line's ends by the theme line its style names, and writes opacities", async () => {
+		const line = wsp(
+			box(0, 0, 900_000, 0),
+			'<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom>',
+			'<a:ln><a:solidFill><a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr></a:solidFill><a:tailEnd type="triangle"/></a:ln>',
+			"",
+			"<wps:cNvCnPr/>"
+		).replace("<wps:bodyPr", `${STYLE.replace('lnRef idx="2"', 'lnRef idx="1"')}<wps:bodyPr`)
+		const { content, styles, lossy } = await converted(`<w:p>${inline(SHAPE_URI, line, 900_000, 0)}</w:p>`)
+		const own = style(content, /<draw:line draw:style-name="([^"]+)"/u.exec(content)?.[1] ?? "")
+		const parent = style(styles, /style:parent-style-name="([^"]+)"/u.exec(own)?.[1] ?? "")
+
+		// The theme's first line is 6350 EMU wide, a medium end three times that.
+		expect(parent).toContain('svg:stroke-opacity="50%" svg:stroke-width="0.018cm"')
+		expect(own).toContain('draw:marker-end-width="0.053cm"')
+		expect(lossy).toEqual([])
+	})
+
 	it("draws a custom outline as its paths", async () => {
 		const outline =
 			'<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst><a:path w="100" h="100">' +

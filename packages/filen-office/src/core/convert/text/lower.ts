@@ -1,6 +1,7 @@
 import { appendAll } from "../../arrays"
 import { anchorAxis } from "../../docx/model/drawings"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
+import { isHidden } from "../../drawingml/nonVisual"
 import { parseFraction } from "../../drawingml/reader"
 import { symbolTable, symbolToUnicode } from "../../fonts/symbols"
 import { ommlToMathTreeChecked } from "../../math/index"
@@ -1658,6 +1659,13 @@ export class Lowering {
 
 		if (holder < 0) return
 
+		// A hidden drawing is left out with its text, counted.
+		if (isHidden(document, holder)) {
+			this.lossy.add("drawing")
+
+			return
+		}
+
 		const placement = document.localName(holder)
 		// A picture's own blip first: in a group, a shape's picture fill can come before it.
 		const picture = this.descendant(holder, "pic")
@@ -1902,7 +1910,7 @@ export class Lowering {
 	}
 
 	// A group, drawing canvas or locked canvas lowered: see `drawn`. A member with no lowered form is counted, its
-	// text written after the paragraph.
+	// text written after the paragraph; a hidden one is left out with its text, counted.
 	private group(node: number, state: ParagraphOut, depth: number): string {
 		if (depth >= MAX_GROUP_DEPTH) {
 			this.lossy.add("drawing")
@@ -1913,6 +1921,7 @@ export class Lowering {
 		const document = this.document
 		const properties = this.child(node, "grpSpPr")
 		let members = ""
+		let hidden = false
 		const visit = (parent: number): void => {
 			for (let child = document.firstChildElement(parent); child >= 0; child = document.nextSiblingElement(child)) {
 				const local = document.localName(child)
@@ -1935,6 +1944,13 @@ export class Lowering {
 					continue
 				}
 
+				if (isHidden(document, child)) {
+					hidden = true
+					this.lossy.add("drawing")
+
+					continue
+				}
+
 				const lowered = this.drawn(child, state, depth + 1)
 
 				if (lowered !== "") {
@@ -1951,7 +1967,8 @@ export class Lowering {
 
 		visit(node)
 
-		if (members === "") return ""
+		// A group of hidden members alone stays a group, of nothing: its text is not the caller's to write.
+		if (members === "" && !hidden) return ""
 
 		this.ids.drawn = true
 

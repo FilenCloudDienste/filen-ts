@@ -2,6 +2,7 @@ import type { DocxPackage } from "../../docx/package"
 import { DEFAULT_COLOR_SCHEME_MAPPING, parseTheme } from "../../docx/theme/index"
 import { drawingTheme, readColorIn, type DrawingTheme } from "../../drawingml/color"
 import { rgbaHex } from "../../drawingml/displayList"
+import { isHidden } from "../../drawingml/nonVisual"
 import { D, drawingReader } from "../../drawingml/reader"
 import { odfCustomAttributes } from "../../odf/presetShapes"
 import { cmLength, ShapeStyles, ShapeWriter, type Box } from "../../ods/convert/shapes"
@@ -305,7 +306,7 @@ export class OdtDrawings {
 
 		// Line ends as markers, sized in multiples of the line's width.
 		const ends = child(document, node, "lineEnds")
-		const width = number(document, child(document, spPr, "ln"), "w", 9525)
+		const width = writer.lineWidth(spPr, child(document, node, "style"))
 
 		for (let end = ends < 0 ? -1 : document.firstChildElement(ends); end >= 0; end = document.nextSiblingElement(end)) {
 			const type = document.attribute(end, "type") ?? "none"
@@ -543,6 +544,12 @@ export class OdtDrawings {
 			const local = drawing.localName(member)
 
 			if (local !== "sp" && local !== "cxnSp" && local !== "grpSp") continue
+
+			if (isHidden(drawing, member)) {
+				writer.lost++
+
+				continue
+			}
 
 			const xfrm = memberXfrm(drawing, member)
 			const off = child(drawing, xfrm, "off")

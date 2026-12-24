@@ -1,8 +1,10 @@
 import { readColorIn, type DrawingTheme } from "../../drawingml/color"
-import { rgbaHex } from "../../drawingml/displayList"
+import { rgbaAlpha, rgbaHex } from "../../drawingml/displayList"
+import { cNvPrOf, isHidden } from "../../drawingml/nonVisual"
 import type { DrawingReader } from "../../drawingml/reader"
+import { unturnedBox } from "../../drawingml/unturnedBox"
 import { childByLocal } from "../../xlsx/refs/markup"
-import { escapeAttribute, type XmlDocument } from "../../xml/index"
+import { escapeAttribute, escapeText, type XmlDocument } from "../../xml/index"
 import { paragraphText } from "../write/cells"
 import { odfPresetAttributes } from "../../odf/presetShapes"
 
@@ -10,12 +12,15 @@ import { odfPresetAttributes } from "../../odf/presetShapes"
 // §20.5.2.17 grpSp) as OpenDocument shapes (ODF 1.3 Part 3 §10.3): a preset geometry LibreOffice knows as a
 // draw:custom-shape of that type (§10.6.1, §19.145 draw:type), a rectangle and an ellipse with their paths, a
 // connector as a draw:line, a group as a draw:g; each shape's text as its paragraphs, their runs' fonts, the shape's
-// fill and outline as a graphic style. What is lost: a preset no ODF type names (drawn as a rectangle), a custom
-// geometry, fills other than a colour, effects, rotated text.
+// fill and outline as a graphic style, its alternative text as its svg:desc (§10.3.18). What is lost: a preset no ODF
+// type names (drawn as a rectangle), a custom geometry, fills other than a colour, effects, rotated text, a line's
+// ends, links, a group's hidden members.
 
 // EMU (ECMA-376 Part 1 §20.1.2.1) per centimetre and per point, shared by the ODS converters and chart objects.
 export const EMU_PER_CM = 360_000
 export const EMU_PER_PT = 12_700
+// a:ln without w (§20.1.2.2.24).
+const DEFAULT_LINE = 9525
 
 // The paths ODF itself gives the two commonest, for readers without LibreOffice's types (§19.145 draw:enhanced-path).
 const PATHS: Readonly<Record<string, string>> = {
@@ -98,13 +103,34 @@ export class ShapeWriter {
 		return node < 0 ? -1 : childByLocal(this.document, node, local)
 	}
 
-	// A colour inside a container (a:solidFill, a style reference), as #rrggbb.
-	private color(container: number): string | undefined {
+	// A colour inside a container (a:solidFill, a style reference), as #rrggbb, and its opacity in whole percent
+	// (undefined for an opaque one).
+	private paint(container: number): { readonly color: string; readonly opacity: string | undefined } | undefined {
 		if (container < 0) return undefined
 
 		const color = readColorIn(this.reader, container, this.theme)
 
-		return color === undefined ? undefined : `#${rgbaHex(color).slice(0, 6).toLowerCase()}`
+		if (color === undefined) return undefined
+
+		const percent = Math.round(rgbaAlpha(color) * 100)
+
+		return { color: `#${rgbaHex(color).slice(0, 6).toLowerCase()}`, opacity: percent < 100 ? `${String(percent)}%` : undefined }
+	}
+
+	private color(container: number): string | undefined {
+		return this.paint(container)?.color
+	}
+
+	// The width of a shape's outline, EMU: its a:ln's, else that of the theme line its style names (§20.1.4.2.19).
+	lineWidth(spPr: number, style: number): number {
+		const own = number(this.document, this.child(spPr, "ln"), "w", Number.NaN)
+
+		if (!Number.isNaN(own)) return own
+
+		const formats = this.theme.formats
+		const line = formats?.lines[number(this.document, this.child(style, "lnRef"), "idx", 0) - 1]
+
+		return formats === undefined || line === undefined ? DEFAULT_LINE : formats.reader.emu(line, "w", DEFAULT_LINE)
 	}
 
 	// The fill and outline of spPr, falling back to the shape's style references (xdr:style, §20.1.4.2.10).
@@ -119,13 +145,17 @@ export class ShapeWriter {
 				const solid = this.child(spPr, "solidFill")
 				const gradient = this.child(spPr, "gradFill")
 				const stop = this.child(this.child(gradient, "gsLst"), "gs")
-				const own = solid >= 0 ? this.color(solid) : gradient >= 0 ? this.color(stop) : undefined
+				const own = solid >= 0 ? this.paint(solid) : gradient >= 0 ? this.paint(stop) : undefined
 
 				if (gradient >= 0 || this.child(spPr, "pattFill") >= 0 || this.child(spPr, "blipFill") >= 0) this.lost++
 
-				const color = own ?? (fillRef >= 0 && number(this.document, fillRef, "idx", 0) > 0 ? this.color(fillRef) : undefined)
+				const paint = own ?? (fillRef >= 0 && number(this.document, fillRef, "idx", 0) > 0 ? this.paint(fillRef) : undefined)
 
-				out.push(["draw:fill", color === undefined ? "none" : "solid"], ["draw:fill-color", color])
+				out.push(
+					["draw:fill", paint === undefined ? "none" : "solid"],
+					["draw:fill-color", paint?.color],
+					["draw:opacity", paint?.opacity]
+				)
 			}
 		}
 
@@ -133,18 +163,18 @@ export class ShapeWriter {
 
 		if (this.child(ln, "noFill") >= 0) out.push(["draw:stroke", "none"])
 		else {
-			const color =
-				this.color(this.child(ln, "solidFill")) ??
-				(lnRef >= 0 && number(this.document, lnRef, "idx", 0) > 0 ? this.color(lnRef) : undefined)
-			const width = number(this.document, ln, "w", 9525)
+			const paint =
+				this.paint(this.child(ln, "solidFill")) ??
+				(lnRef >= 0 && number(this.document, lnRef, "idx", 0) > 0 ? this.paint(lnRef) : undefined)
 			const dash = this.document.attribute(this.child(ln, "prstDash"), "val")
 
 			if (dash !== undefined && dash !== "solid") this.lost++
 
 			out.push(
-				["draw:stroke", color === undefined ? "none" : "solid"],
-				["svg:stroke-color", color],
-				["svg:stroke-width", color === undefined ? undefined : cmLength(width)]
+				["draw:stroke", paint === undefined ? "none" : "solid"],
+				["svg:stroke-color", paint?.color],
+				["svg:stroke-opacity", paint?.opacity],
+				["svg:stroke-width", paint === undefined ? undefined : cmLength(this.lineWidth(spPr, style))]
 			)
 		}
 
@@ -201,6 +231,9 @@ export class ShapeWriter {
 					const size = number(document, rPr, "sz", 1100) / 100
 					const family = document.attribute(this.child(rPr, "latin"), "typeface") ?? this.theme.minorFont.latin
 					const underline = document.attribute(rPr, "u")
+
+					if (this.linked(rPr)) this.lost++
+
 					const properties = attributes([
 						["fo:font-family", family === "" || family.startsWith("+") ? this.theme.minorFont.latin || undefined : family],
 						["fo:font-size", `${String(size)}pt`],
@@ -251,6 +284,30 @@ export class ShapeWriter {
 		return [["draw:transform", `rotate (${String(-theta)}) translate (${cmLength(tx)} ${cmLength(ty)})`]]
 	}
 
+	// Whether an object's cNvPr or a run's rPr holds a link (§21.1.2.3.5 hlinkClick, §20.1.2.2.23 hlinkHover).
+	private linked(properties: number): boolean {
+		return this.child(properties, "hlinkClick") >= 0 || this.child(properties, "hlinkHover") >= 0
+	}
+
+	// Whether an object is written as a draw:line.
+	private isLine(node: number): boolean {
+		return (
+			this.document.localName(node) === "cxnSp" ||
+			this.document.attribute(this.child(this.child(node, "spPr"), "prstGeom"), "prst") === "line"
+		)
+	}
+
+	// The box of an object from the rectangle its two-cell anchor covers. A line and a group are written without their
+	// turn, in that rectangle.
+	anchored(node: number, box: Box): Box {
+		if (this.document.localName(node) !== "sp" || this.isLine(node)) return box
+
+		const rotation = number(this.document, this.child(this.child(node, "spPr"), "xfrm"), "rot", 0) / 60_000
+		const { x, y, w, h } = unturnedBox(box.x, box.y, box.cx, box.cy, rotation)
+
+		return { x, y, cx: w, cy: h }
+	}
+
 	// One object (sp, cxnSp, grpSp) in `box`; `z` its draw:z-index, null inside a group.
 	shape(node: number, box: Box, z: number | null, name: string): string {
 		const document = this.document
@@ -264,6 +321,11 @@ export class ShapeWriter {
 			["draw:z-index", z === null ? undefined : String(z)],
 			["draw:name", name === "" ? undefined : name]
 		]
+		const properties = cNvPrOf(document, node)
+		const alt = document.attribute(properties, "descr") || document.attribute(properties, "title") || ""
+		const desc = alt === "" ? "" : `<svg:desc>${escapeText(alt)}</svg:desc>`
+
+		if (this.linked(properties)) this.lost++
 
 		if (local === "grpSp") {
 			const chOff = this.child(xfrm, "chOff")
@@ -286,6 +348,13 @@ export class ShapeWriter {
 					continue
 				}
 
+				// As a hidden object of the sheet, left out.
+				if (isHidden(document, member)) {
+					this.lost++
+
+					continue
+				}
+
 				const own = this.child(this.child(member, kind === "grpSp" ? "grpSpPr" : "spPr"), "xfrm")
 				const off = this.child(own, "off")
 				const ext = this.child(own, "ext")
@@ -295,28 +364,22 @@ export class ShapeWriter {
 					cx: number(document, ext, "cx", 0) * sx,
 					cy: number(document, ext, "cy", 0) * sy
 				}
-				const memberName =
-					document.attribute(
-						this.child(this.child(member, kind === "grpSp" ? "nvGrpSpPr" : kind === "sp" ? "nvSpPr" : "nvCxnSpPr"), "cNvPr"),
-						"name"
-					) ?? ""
 
-				inner += this.shape(member, memberBox, null, memberName)
+				inner += this.shape(member, memberBox, null, document.attribute(cNvPrOf(document, member), "name") ?? "")
 			}
 
-			return `<draw:g${attributes(common)}>${inner}</draw:g>`
+			return `<draw:g${attributes(common)}>${desc}${inner}</draw:g>`
 		}
 
 		const style = this.child(node, "style")
 		const geometry = this.child(spPr, "prstGeom")
 		const preset = document.attribute(geometry, "prst")
 
-		if (local === "cxnSp" || preset === "line") {
+		if (this.isLine(node)) {
 			if (preset === undefined || !STRAIGHT.has(preset)) this.lost++
 
-			const ends = this.child(this.child(spPr, "ln"), "tailEnd")
-
-			if (ends >= 0 && (document.attribute(ends, "type") ?? "none") !== "none") this.lost++
+			for (const end of ["headEnd", "tailEnd"])
+				if ((document.attribute(this.child(this.child(spPr, "ln"), end), "type") ?? "none") !== "none") this.lost++
 
 			const graphic = this.styles.style("graphic", `<style:graphic-properties${attributes(this.graphic(spPr, style, true))}/>`)
 			const [x1, x2] = flipH ? [box.x + box.cx, box.x] : [box.x, box.x + box.cx]
@@ -331,7 +394,7 @@ export class ShapeWriter {
 				["svg:y1", cmLength(y1)],
 				["svg:x2", cmLength(x2)],
 				["svg:y2", cmLength(y2)]
-			])}><text:p/></draw:line>`
+			])}>${desc}<text:p/></draw:line>`
 		}
 
 		// a:avLst (§20.1.9.5): the adjust values the shape gives its preset.
@@ -367,7 +430,7 @@ export class ShapeWriter {
 				["svg:width", cmLength(box.cx)],
 				["svg:height", cmLength(box.cy)],
 				...this.placement(box, rotation)
-			])}>${text.paragraphs}` +
+			])}>${desc}${text.paragraphs}` +
 			`<draw:enhanced-geometry${attributes(enhanced.map(([name, value]): [string, string] => [name, value]))}/></draw:custom-shape>`
 		)
 	}

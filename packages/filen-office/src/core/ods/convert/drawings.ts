@@ -7,11 +7,13 @@ import type { DrawingAnchor, DrawingMarker } from "../../xlsx/drawings/anchor"
 import { readDrawingPart, type DrawingObjectRecord } from "../../xlsx/drawings/read"
 import { ColFlag, RowFlag, rowRunAt, type XlsxColRange, type XlsxSheetModel } from "../../xlsx/model/types"
 import type { XlsxWorkbook } from "../../xlsx/model/workbook"
+import { childByLocal } from "../../xlsx/refs/markup"
 import { decodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import type { SheetView } from "../write/sheet"
 import { chartObject } from "./chart"
-import { EMU_PER_PT, ShapeStyles, ShapeWriter, cmLength } from "./shapes"
-import { drawingReader } from "../../drawingml/reader"
+import { EMU_PER_PT, ShapeStyles, ShapeWriter, cmLength, type Box } from "./shapes"
+import { cNvPrOf } from "../../drawingml/nonVisual"
+import { drawingReader, parseFraction } from "../../drawingml/reader"
 import { BLIP_EMBED, frameMarkup, imageMarkup, objectMarkup } from "../drawings/frame"
 
 // A sheet's drawing (ECMA-376 Part 1 §20.5) as frames anchored to their cells (ODF 1.3 Part 3 §10.4.3 draw:frame
@@ -222,9 +224,61 @@ function placement(anchor: DrawingAnchor, geometry: Geometry): { row: number; co
 	}
 }
 
-// What a picture holds besides its image, which its frame does not.
-const PICTURE_EXTRAS =
-	/<(?:\w+:)?(?:srcRect|ln|effectLst|scene3d|sp3d|hlinkClick|hlinkHover|duotone|grayscl|biLevel|alphaModFix|clrChange|lum|tint)\b|\s(?:rot|flipH|flipV)="(?!0")/
+// The cell a shape's box (its offset into the cell `at`) starts in: a box unturned about its centre starts outside the
+// one it was anchored to, and an offset past its cell's edges is cut off there when the copy is read. One starting
+// before the sheet keeps the part of its offset that lies before it.
+function cellOfBox(at: { row: number; col: number }, box: Box, geometry: Geometry): { row: number; col: number; box: Box } {
+	const x = geometry.cols.start(at.col) + box.x
+	const y = geometry.rows.start(at.row) + box.y
+	const col = geometry.cols.locate(x, SHEET_MAX_COLS)
+	const row = geometry.rows.locate(y, SHEET_MAX_ROWS)
+
+	return { row: row.index, col: col.index, box: { ...box, x: col.offset, y: row.offset } }
+}
+
+const LINE_FILLS = ["solidFill", "gradFill", "pattFill"] as const
+
+// Whether a picture (xdr:pic, ECMA-376 Part 1 §20.5.2.25) shows more than its image, which its frame does not: a crop,
+// a shape it is cut to, a recolouring, a turn, an outline, effects, a link. Markup that shows nothing (an empty crop, no
+// line) is none.
+function showsMore(document: XmlDocument, picture: number): boolean {
+	const child = (node: number, local: string): number => (node < 0 ? -1 : childByLocal(document, node, local))
+	const fraction = (node: number, name: string, fallback: number): number => parseFraction(document.attribute(node, name) ?? "", fallback)
+	const fill = child(picture, "blipFill")
+	const crop = child(fill, "srcRect")
+	const spPr = child(picture, "spPr")
+	const xfrm = child(spPr, "xfrm")
+	const line = child(spPr, "ln")
+	const effects = child(spPr, "effectLst")
+	const preset = document.attribute(child(spPr, "prstGeom"), "prst") ?? "rect"
+	const named = cNvPrOf(document, picture)
+	const blip = child(fill, "blip")
+
+	for (let effect = blip < 0 ? -1 : document.firstChildElement(blip); effect >= 0; effect = document.nextSiblingElement(effect)) {
+		const local = document.localName(effect)
+		const none =
+			local === "extLst" ||
+			(local === "alphaModFix" && fraction(effect, "amt", 1) >= 1) ||
+			(local === "lum" && fraction(effect, "bright", 0) === 0 && fraction(effect, "contrast", 0) === 0)
+
+		if (!none) return true
+	}
+
+	return (
+		preset !== "rect" ||
+		child(spPr, "custGeom") >= 0 ||
+		["l", "t", "r", "b"].some(side => fraction(crop, side, 0) !== 0) ||
+		Number(document.attribute(xfrm, "rot") ?? "0") !== 0 ||
+		["flipH", "flipV"].some(flip => /^(1|true)$/.test(document.attribute(xfrm, flip) ?? "")) ||
+		// An outline with no fill of its own is the style's (§20.1.4.2.19 lnRef).
+		(child(line, "noFill") < 0 &&
+			(LINE_FILLS.some(paint => child(line, paint) >= 0) ||
+				Number(document.attribute(child(child(picture, "style"), "lnRef"), "idx") ?? "0") > 0)) ||
+		(effects >= 0 && document.firstChildElement(effects) >= 0) ||
+		["scene3d", "sp3d"].some(local => child(spPr, local) >= 0) ||
+		["hlinkClick", "hlinkHover"].some(local => child(named, local) >= 0)
+	)
+}
 
 // Groups in groups a drawing may hold (Excel's own interface nests a few).
 const MAX_GROUP_DEPTH = 64
@@ -334,7 +388,7 @@ export async function sheetFrames(
 				continue
 			}
 
-			if (PICTURE_EXTRAS.test(markup)) lostPictures++
+			if (showsMore(document, object.content)) lostPictures++
 
 			const path = files.pictureAt(part) ?? files.picture(part, await workbook.parts.read(part), entry.contentType)
 
@@ -371,8 +425,11 @@ export async function sheetFrames(
 		if ((object.kind === "shape" || object.kind === "connector" || object.kind === "group") && object.content >= 0) {
 			const writer = (shapes ??= new ShapeWriter(document, drawingReader(document), theme, shapeStyles))
 			const before = writer.lost
-			const markup = writer.shape(object.content, { x: box.x, y: box.y, cx: box.cx, cy: box.cy }, z++, object.name)
-			const key = `${String(box.row)},${String(box.col)}`
+			const covered = { x: box.x, y: box.y, cx: box.cx, cy: box.cy }
+			const own = object.anchor.mode === "twoCell" ? writer.anchored(object.content, covered) : covered
+			const placed = own.x === covered.x && own.y === covered.y ? { ...box, box: own } : cellOfBox(box, own, geometry)
+			const markup = writer.shape(object.content, placed.box, z++, object.name)
+			const key = `${String(placed.row)},${String(placed.col)}`
 
 			if (writer.lost > before) lostPictures++
 
