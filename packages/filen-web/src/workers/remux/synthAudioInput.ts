@@ -1,5 +1,6 @@
 import { AudioSample } from "mediabunny"
 import { isMidiHead, synthCap, type AudioSynthKind } from "@filen/shared"
+import { BLOCK_BYTES } from "@filen/shared/videos"
 import { BlockCache } from "@/lib/media/blockCache"
 import { BLOCK_INPUT_PROFILES, type BlockInputProfile } from "@/lib/media/blockInput"
 import { rangePortReader } from "@/lib/media/rangePort"
@@ -58,7 +59,7 @@ interface Held {
 // What a new instance is told before anything else.
 type Setup = () => Promise<SynthRequest>
 
-// A file as the synthesizer reads it: its first bytes, checked before the whole of it is read.
+// A file as the synthesizer reads it: its first bytes, checked before the whole of it is taken.
 interface SynthSource {
 	size: number
 	head(): Promise<Uint8Array>
@@ -118,8 +119,8 @@ class Synth {
 	}
 
 	// The worker holding `key`'s bytes, loaded from `source` when it does not yet (or no longer: a worker that failed
-	// took them with it), and the song's length. A file is read whole only once its head reads as the synthesizer's
-	// (a camcorder's `.mod` never is). Balanced by one release.
+	// took them with it), and the song's length. A file of more than a block is read whole only once its head reads as
+	// the synthesizer's (a camcorder's `.mod` never is). Balanced by one release.
 	public async acquire(key: string, source: SynthSource): Promise<{ worker: Worker; duration: number }> {
 		// The instance holding the key's bytes, though it was retired since: another input of the key (the crossfade
 		// analysis of the playing track) is served there rather than loading the file into a second heap.
@@ -410,6 +411,9 @@ export async function synthAudioInput(port: MessagePort, size: number, profile: 
 		throw new AudioUnsupportedError(size === 0 ? "the file is empty" : `larger than the ${hint.kind} synthesizer reads`)
 	}
 
+	// A file within one block, read whole for its head (which costs the same download), until it is handed over.
+	let whole: Uint8Array | null = null
+
 	const close = (): void => {
 		cache.abort()
 		reader.close()
@@ -418,8 +422,22 @@ export async function synthAudioInput(port: MessagePort, size: number, profile: 
 	try {
 		const acquired = await synth.acquire(hint.key, {
 			size,
-			head: () => cache.readThrough(0, Math.min(size, SYNTH_HEAD_BYTES)),
-			read: () => cache.readThrough(0, size)
+			head: async () => {
+				if (size > BLOCK_BYTES) {
+					return cache.readThrough(0, SYNTH_HEAD_BYTES)
+				}
+
+				whole = await cache.readThrough(0, size)
+
+				return whole.subarray(0, SYNTH_HEAD_BYTES)
+			},
+			read: () => {
+				const bytes = whole
+
+				whole = null
+
+				return bytes === null ? cache.readThrough(0, size) : Promise.resolve(bytes)
+			}
 		})
 
 		worker = acquired.worker

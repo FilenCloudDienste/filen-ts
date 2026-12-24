@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { beforeAll, describe, expect, it, vi } from "vitest"
+import { BLOCK_BYTES } from "@filen/shared/videos"
 import { exposeRangePort } from "@/lib/media/rangePort"
 import { isAudioUnsupported, isSourceReadError } from "@/lib/media/remuxTypes"
 import { SYNTH_SOURCE_ERROR, type SynthRequest, type SynthResponse } from "@/workers/synth/protocol"
@@ -418,7 +419,25 @@ describe("module synthesizer", () => {
 		await before.close()
 	})
 
-	it("reads a camcorder's MPEG program stream named .mod no further than its head, and a file past the cap not at all", async () => {
+	it("reads a small module once, its head taken from the same bytes, and a larger one whole after its head", async () => {
+		const { synthAudioInput } = await import("@/workers/remux/synthAudioInput")
+		const { SYNTH_HEAD_BYTES } = await import("@/lib/media/remuxTypes")
+		const small = serve(tinyMod())
+		const input = await synthAudioInput(small.port, small.size, "audio", { kind: "module", key: "one-read" })
+
+		expect(small.reads()).toBe(1)
+		expect(small.bytesRead()).toBe(small.size)
+		await input.close()
+
+		const large = serve(tinyMod(), BLOCK_BYTES + 1)
+		const other = await synthAudioInput(large.port, large.size, "audio", { kind: "module", key: "two-reads" })
+
+		expect(large.reads()).toBe(2)
+		expect(large.bytesRead()).toBe(SYNTH_HEAD_BYTES + large.size)
+		await other.close()
+	})
+
+	it("reads a camcorder's MPEG program stream named .mod no further than its first block, and a file past the cap not at all", async () => {
 		const { synthAudioInput } = await import("@/workers/remux/synthAudioInput")
 		const { SYNTH_HEAD_BYTES } = await import("@/lib/media/remuxTypes")
 		const pack = new Uint8Array(64 * 1024)
@@ -439,7 +458,16 @@ describe("module synthesizer", () => {
 		await expect(synthAudioInput(small.port, small.size, "audio", { kind: "module", key: "small-ps" })).rejects.toSatisfy(
 			isAudioUnsupported
 		)
-		expect(small.bytesRead()).toBe(SYNTH_HEAD_BYTES)
+		// A file within one block costs the same download whole as its head does.
+		expect(small.reads()).toBe(1)
+		expect(small.bytesRead()).toBe(small.size)
+
+		const large = serve(pack, BLOCK_BYTES + 1)
+
+		await expect(synthAudioInput(large.port, large.size, "audio", { kind: "module", key: "large-ps" })).rejects.toSatisfy(
+			isAudioUnsupported
+		)
+		expect(large.bytesRead()).toBe(SYNTH_HEAD_BYTES)
 		expect(loads.length).toBe(loadsBefore)
 
 		const huge = serve(tinyMod(), 32 * 1024 * 1024 + 1)

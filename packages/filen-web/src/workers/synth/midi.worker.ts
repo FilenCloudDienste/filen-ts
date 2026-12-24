@@ -212,14 +212,17 @@ function close(handle: number): void {
 function seek(renderer: Renderer, seconds: number): number {
 	const position = Math.max(0, Math.min(seconds, renderer.song + RELEASE_SECONDS))
 
-	// Inside the release tail the song stays at its end: only the release renders, and nothing restarts.
-	renderer.sequencer.currentTime = Math.min(position, renderer.song)
-	renderer.position = position
-
-	// A renderer a reader played to the end before (and left for this one) has its sequencer stopped there.
+	// Resumed before it is moved, one that reached the song's end: moved while paused, it would go on from the next event
+	// after the position, or from the start past the last one.
 	if (renderer.sequencer.paused) {
 		renderer.sequencer.play()
 	}
+
+	// The voices still sounding where the renderer was left would ring into the new position.
+	renderer.synth.stopAll(true)
+	// Inside the release tail the song stays at its end: nothing restarts.
+	renderer.sequencer.currentTime = Math.min(position, renderer.song)
+	renderer.position = position
 
 	return position
 }
@@ -235,10 +238,9 @@ function render(renderer: Renderer, frames: number): { data: ArrayBuffer; frames
 		renderer.left.fill(0)
 		renderer.right.fill(0)
 
-		if (renderer.position + done / renderer.sampleRate < renderer.song) {
-			renderer.sequencer.processTick()
-		}
-
+		// Past the song's last event too: its note-offs are due only once the time is past them, and the sequencer pauses
+		// itself after them.
+		renderer.sequencer.processTick()
 		renderer.synth.process(renderer.left, renderer.right, 0, quantum)
 
 		for (let i = 0; i < quantum; i++) {
