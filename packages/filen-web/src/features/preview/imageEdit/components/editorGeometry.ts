@@ -72,29 +72,56 @@ function clamp(value: number, min: number, max: number): number {
 	return Math.min(max, Math.max(min, value))
 }
 
+// Far below a pixel of any drag, above what adding a crop's fractions rounds off.
+const CROP_NOISE = 1e-9
+
+// `next`, or `start` itself when they are the same crop but for rounding.
+function movedCrop(start: Crop, next: Crop): Crop {
+	return Math.abs(next.x - start.x) < CROP_NOISE &&
+		Math.abs(next.y - start.y) < CROP_NOISE &&
+		Math.abs(next.width - start.width) < CROP_NOISE &&
+		Math.abs(next.height - start.height) < CROP_NOISE
+		? start
+		: next
+}
+
 // `start` with `handle` dragged by (dx, dy) in the frame's normalised units, kept inside the frame, at least MIN_CROP
 // a side, and at `ratio` (normalised width over height) when one is set: the side dragged leads, the other follows,
-// anchored at the opposite edge or corner.
+// anchored at the opposite edge or corner. A straightened picture's crop can start past the frame (cropOnFrame): it may
+// stay as far out as it is, so a click or a nudge never pulls it in. `start` itself when nothing moved.
 export function dragCrop(start: Crop, handle: CropHandle, dx: number, dy: number, ratio: number | null): Crop {
-	if (handle === "move") {
-		return {
-			...start,
-			x: clamp(start.x + dx, 0, 1 - start.width),
-			y: clamp(start.y + dy, 0, 1 - start.height)
-		}
+	// An edge handle follows one axis only.
+	const stillX = dx === 0 || handle === "n" || handle === "s"
+	const stillY = dy === 0 || handle === "e" || handle === "w"
+
+	if (stillX && stillY) {
+		return start
 	}
 
 	const right = start.x + start.width
 	const bottom = start.y + start.height
+	const minX = Math.min(0, start.x)
+	const minY = Math.min(0, start.y)
+	const maxX = Math.max(1, right)
+	const maxY = Math.max(1, bottom)
+
+	if (handle === "move") {
+		return movedCrop(start, {
+			...start,
+			x: clamp(start.x + dx, minX, maxX - start.width),
+			y: clamp(start.y + dy, minY, maxY - start.height)
+		})
+	}
+
 	const west = handle.includes("w")
 	const east = handle.includes("e")
 	const north = handle.includes("n")
 	const south = handle.includes("s")
 
-	let left = west ? clamp(start.x + dx, 0, right - MIN_CROP) : start.x
-	let top = north ? clamp(start.y + dy, 0, bottom - MIN_CROP) : start.y
-	let width = east ? clamp(start.width + dx, MIN_CROP, 1 - start.x) : right - left
-	let height = south ? clamp(start.height + dy, MIN_CROP, 1 - start.y) : bottom - top
+	let left = west ? clamp(start.x + dx, minX, right - MIN_CROP) : start.x
+	let top = north ? clamp(start.y + dy, minY, bottom - MIN_CROP) : start.y
+	let width = east ? clamp(start.width + dx, MIN_CROP, maxX - start.x) : right - left
+	let height = south ? clamp(start.height + dy, MIN_CROP, maxY - start.y) : bottom - top
 
 	if (ratio !== null) {
 		const horizontal = west || east
@@ -109,8 +136,8 @@ export function dragCrop(start: Crop, handle: CropHandle, dx: number, dy: number
 		// The room the anchor leaves, in each direction the crop may grow.
 		const centreX = start.x + start.width / 2
 		const centreY = start.y + start.height / 2
-		const roomWidth = west ? right : east ? 1 - start.x : 2 * Math.min(centreX, 1 - centreX)
-		const roomHeight = north ? bottom : south ? 1 - start.y : 2 * Math.min(centreY, 1 - centreY)
+		const roomWidth = west ? right - minX : east ? maxX - start.x : 2 * Math.min(centreX - minX, maxX - centreX)
+		const roomHeight = north ? bottom - minY : south ? maxY - start.y : 2 * Math.min(centreY - minY, maxY - centreY)
 		const fit = Math.min(1, roomWidth / width, roomHeight / height)
 
 		width *= fit
@@ -119,7 +146,7 @@ export function dragCrop(start: Crop, handle: CropHandle, dx: number, dy: number
 		top = north ? bottom - height : south ? start.y : centreY - height / 2
 	}
 
-	return { x: left, y: top, width, height }
+	return movedCrop(start, { x: left, y: top, width, height })
 }
 
 function distanceToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {

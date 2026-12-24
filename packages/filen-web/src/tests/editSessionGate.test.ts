@@ -75,6 +75,18 @@ describe("enterImageEdit's gate", () => {
 		expect(openEditSession).not.toHaveBeenCalled()
 	})
 
+	it("counts a render worker ended by sign-out while it opens as cancelled, and one that broke as a failure", async () => {
+		const ended = new Error("the worker ended")
+
+		ended.name = "AbortError"
+		openEditSession.mockRejectedValueOnce(ended)
+		expect(await enter("photo.jpg", info({}))).toEqual({ status: "cancelled" })
+
+		openEditSession.mockRejectedValueOnce(new Error("the worker broke"))
+		expect(await enter("photo.jpg", info({}))).toEqual({ status: "refused", messageKey: "previewImageSaveOpenFailed" })
+		openEditSession.mockClear()
+	})
+
 	it("lets a TIFF of unknown (0 × 0) sniffed size through to the session", async () => {
 		const close = vi.fn()
 

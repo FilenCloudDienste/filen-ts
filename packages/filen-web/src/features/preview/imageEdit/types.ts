@@ -147,4 +147,7 @@ export interface EditSession {
 		meta: { exif: Uint8Array | null; icc: Uint8Array | null; hasAlpha: boolean; webpLossless: boolean }
 	): Promise<Blob>
 	close(): void
+	// Resolves when the session's worker broke: its calls reject from then on and nothing is drawn any more. Never
+	// settles for a session ended on purpose.
+	readonly lost?: Promise<undefined>
 }

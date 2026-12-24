@@ -196,6 +196,25 @@ describe("VideoEditor", () => {
 		expect(startHandle().getAttribute("aria-valuetext")).toBe("00:00.00")
 	})
 
+	it("keeps the redo steps for a choice that changes nothing", () => {
+		const { root } = mount()
+
+		trimAFrame()
+		modKey(root, "z")
+
+		const redo = screen.getByRole("button", { name: "Redo" })
+
+		expect(redo).toHaveProperty("disabled", false)
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }))
+		expect(redo).toHaveProperty("disabled", false)
+		expect(screen.getByRole("button", { name: "Undo" })).toHaveProperty("disabled", true)
+
+		modKey(root, "z", true)
+		expect(startHandle().getAttribute("aria-valuetext")).toBe("00:00.04")
+	})
+
 	it("summarises the plan in the Save popover, targets in the plan's order", async () => {
 		mount({
 			info: { hasLocation: true },

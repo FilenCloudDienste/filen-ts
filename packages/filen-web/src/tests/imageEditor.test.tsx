@@ -21,8 +21,9 @@ import { registerAction } from "@/lib/keymap/registry"
 
 // The image editor over a fake render session: the canvas is handed over once per mount, the source loads once,
 // every edit renders, sliders and nudges coalesce into one undo step, Mod+Z/Mod+Shift+Z undo and redo, the save
-// export takes the lossless path only for a turned JPEG saved in place, filter thumbnails follow the geometry only,
-// and a lock stops everything.
+// export takes the lossless path only for a turned JPEG saved in place, filter thumbnails follow the geometry and the
+// sliders, a choice that changes nothing is no undo step, a lost render worker shows the failed state, and a lock stops
+// everything.
 
 const resizeCallbacks: ResizeObserverCallback[] = []
 
@@ -333,6 +334,228 @@ describe("ImageEditor", () => {
 		expect(exportJpegQuality({ ...INFO, jpegQuality: null })).toBe(0.92)
 	})
 
+	it("draws the filter thumbnails again after a slider change, and not for a filter picked", async () => {
+		const { session, commandsRef } = mount()
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		fireEvent.click(screen.getByRole("tab", { name: "Filters" }))
+		await waitFor(() => {
+			expect(session.filterThumbnails).toHaveBeenCalledTimes(1)
+		})
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: "Mono" }))
+		expect(session.filterThumbnails).toHaveBeenCalledTimes(1)
+
+		fireEvent.click(screen.getByRole("tab", { name: "Adjust" }))
+		act(() => {
+			slider("Exposure").focus()
+		})
+		fireEvent.keyDown(slider("Exposure"), { key: "ArrowRight" })
+		expect(session.filterThumbnails).toHaveBeenCalledTimes(1)
+
+		fireEvent.click(screen.getByRole("tab", { name: "Filters" }))
+		await waitFor(() => {
+			expect(session.filterThumbnails).toHaveBeenCalledTimes(2)
+		})
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		// Undone while they are on show.
+		act(() => {
+			commandsRef.current?.undo()
+		})
+		await waitFor(() => {
+			expect(session.filterThumbnails).toHaveBeenCalledTimes(3)
+		})
+	})
+
+	it("records no undo step, and keeps the redo steps, for a choice that changes nothing", async () => {
+		const { session, commandsRef } = mount()
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		const redoKept = (): void => {
+			expect(screen.getByRole("button", { name: "Undo" })).toHaveProperty("disabled", true)
+			expect(screen.getByRole("button", { name: "Redo" })).toHaveProperty("disabled", false)
+		}
+
+		fireEvent.click(screen.getByRole("tab", { name: "Filters" }))
+		fireEvent.click(screen.getByRole("button", { name: "Mono" }))
+		act(() => {
+			commandsRef.current?.undo()
+		})
+		redoKept()
+
+		fireEvent.click(screen.getByRole("button", { name: "Original" }))
+		redoKept()
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.click(screen.getByRole("button", { name: "Reset" }))
+		redoKept()
+		fireEvent.click(screen.getByRole("button", { name: "Free" }))
+		redoKept()
+
+		act(() => {
+			commandsRef.current?.revert()
+		})
+		redoKept()
+
+		act(() => {
+			commandsRef.current?.redo()
+		})
+		expect(lastRendered(session).filter).toBe("mono")
+
+		// Another preset at the same crop changes the chip, and a preset picked again after its crop was moved the crop.
+		fireEvent.click(screen.getByRole("button", { name: "Square" }))
+		fireEvent.keyDown(screen.getByRole("button", { name: "Right edge" }), { key: "ArrowLeft" })
+		fireEvent.click(screen.getByRole("button", { name: "Square" }))
+		fireEvent.click(screen.getByRole("tab", { name: "Adjust" }))
+		expect(lastRendered(session).geometry.crop.width).toBeCloseTo(0.75)
+	})
+
+	it("keeps the redo steps when a text is opened and left as it was, or saved with it open", async () => {
+		const { session, commandsRef, saveRef } = mount()
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		resizeStage(400, 300)
+		fireEvent.click(screen.getByRole("tab", { name: "Markup" }))
+		fireEvent.click(screen.getByRole("button", { name: "Text" }))
+
+		const surface = screen.getByRole("application", { name: "Drawing surface" })
+		const press = (clientX: number, clientY: number): void => {
+			fireEvent.pointerDown(surface, { button: 0, pointerId: 1, clientX, clientY })
+		}
+		const field = (): HTMLElement => screen.getByRole("textbox", { name: "Text on the image" })
+
+		press(20, 30)
+		fireEvent.change(field(), { target: { value: "Hello" } })
+		fireEvent.keyDown(field(), { key: "Enter" })
+		press(22, 32)
+		fireEvent.change(field(), { target: { value: "Bye" } })
+		fireEvent.keyDown(field(), { key: "Enter" })
+		expect(lastRendered(session).markup).toMatchObject([{ text: "Bye" }])
+
+		act(() => {
+			commandsRef.current?.undo()
+		})
+
+		press(22, 32)
+		fireEvent.keyDown(field(), { key: "Enter" })
+		expect(lastRendered(session).markup).toMatchObject([{ text: "Hello" }])
+		expect(screen.getByRole("button", { name: "Redo" })).toHaveProperty("disabled", false)
+
+		press(22, 32)
+
+		let save: Promise<unknown> | undefined
+
+		act(() => {
+			save = saveRef.current?.({ kind: "copy", mime: "image/jpeg", extension: "jpg" })
+		})
+		await save
+		expect(screen.getByRole("button", { name: "Redo" })).toHaveProperty("disabled", false)
+
+		act(() => {
+			commandsRef.current?.redo()
+		})
+		expect(lastRendered(session).markup).toMatchObject([{ text: "Bye" }])
+	})
+
+	it("shows that it failed once the render worker is lost, keeping the edits and the editor open", async () => {
+		const lost = Promise.withResolvers<undefined>()
+		const session = { ...fakeSession(), lost: lost.promise }
+		const { onLoadFailed, saveRef } = mount({ session })
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		resizeStage(400, 300)
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.click(screen.getByRole("button", { name: "Rotate left" }))
+		expect(screen.getByRole("group", { name: "Crop area" })).toBeTruthy()
+		expect(screen.queryByText("This image couldn't be opened for editing.")).toBeNull()
+
+		await act(async () => {
+			lost.resolve(undefined)
+			await lost.promise
+		})
+
+		expect(screen.getByText("This image couldn't be opened for editing.")).toBeTruthy()
+		expect(screen.queryByRole("group", { name: "Crop area" })).toBeNull()
+		expect(onLoadFailed).not.toHaveBeenCalled()
+
+		// Needs no worker.
+		await expect(saveRef.current?.({ kind: "inPlace", mime: "image/jpeg" })).resolves.toMatchObject({ blob: null })
+	})
+
+	it("keeps text still in its field when the render worker is lost", async () => {
+		const lost = Promise.withResolvers<undefined>()
+		const session = { ...fakeSession(), lost: lost.promise }
+		const { onDirtyChange, saveRef } = mount({ session })
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		resizeStage(400, 300)
+		fireEvent.click(screen.getByRole("tab", { name: "Markup" }))
+		fireEvent.click(screen.getByRole("button", { name: "Text" }))
+		fireEvent.pointerDown(screen.getByRole("application", { name: "Drawing surface" }), {
+			button: 0,
+			pointerId: 1,
+			clientX: 20,
+			clientY: 30
+		})
+		fireEvent.change(screen.getByRole("textbox", { name: "Text on the image" }), { target: { value: "Invoice paid" } })
+
+		await act(async () => {
+			lost.resolve(undefined)
+			await lost.promise
+		})
+
+		expect(screen.queryByRole("textbox", { name: "Text on the image" })).toBeNull()
+		expect(onDirtyChange).toHaveBeenLastCalledWith(true)
+
+		session.export.mockImplementation(() => Promise.reject(new Error("no worker")))
+
+		// Not the lossless turn, which would leave the text out.
+		await expect(saveRef.current?.({ kind: "inPlace", mime: "image/jpeg" })).rejects.toThrow("no worker")
+		expect(session.export).toHaveBeenCalledWith(
+			expect.objectContaining({ markup: [expect.objectContaining({ kind: "text", text: "Invoice paid" })] }),
+			expect.anything(),
+			expect.anything()
+		)
+	})
+
+	it("says nothing when sign-out ends the worker under a load", async () => {
+		const session = fakeSession()
+
+		session.load.mockImplementation(() => Promise.reject(new DOMException("released at sign-out", "AbortError")))
+
+		const { onLoadFailed } = mount({ session })
+
+		await waitFor(() => {
+			expect(session.load).toHaveBeenCalled()
+		})
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(onLoadFailed).not.toHaveBeenCalled()
+	})
+
 	it("asks for filter thumbnails once per geometry and closes the ones it replaces", async () => {
 		const { session } = mount()
 
@@ -385,6 +608,38 @@ describe("ImageEditor", () => {
 		// Square on a 4:3 frame is 0.75 of its width; the edge pulled in, the height follows to stay square.
 		expect(crop.width).toBeCloseTo(0.74)
 		expect(crop.height).toBeCloseTo(0.74 / 0.75)
+	})
+
+	it("keeps the redo steps when an arrow key leaves the crop of a straightened picture where it is", async () => {
+		const { session, commandsRef } = mount()
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.keyDown(screen.getByRole("button", { name: "Bottom edge" }), { key: "ArrowUp", shiftKey: true })
+		act(() => {
+			slider("Straighten").focus()
+		})
+		fireEvent.keyDown(slider("Straighten"), { key: "ArrowRight", shiftKey: true })
+		fireEvent.click(screen.getByRole("button", { name: "Rotate left" }))
+		act(() => {
+			commandsRef.current?.undo()
+		})
+
+		for (const [edge, key] of [
+			["Left edge", "ArrowUp"],
+			["Right edge", "ArrowDown"],
+			["Top edge", "ArrowLeft"],
+			["Bottom edge", "ArrowRight"]
+		] as const) {
+			fireEvent.keyDown(screen.getByRole("button", { name: edge }), { key })
+			expect(screen.getByRole("button", { name: "Redo" })).toHaveProperty("disabled", false)
+		}
+
+		fireEvent.keyDown(screen.getByRole("button", { name: "Right edge" }), { key: "ArrowLeft" })
+		expect(screen.getByRole("button", { name: "Redo" })).toHaveProperty("disabled", true)
 	})
 
 	it("straightens with the crop shrinking to fit, and gives it back on straightening back", async () => {

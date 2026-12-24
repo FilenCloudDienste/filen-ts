@@ -8,7 +8,7 @@ import {
 	strokeHit,
 	type CropHandle
 } from "@/features/preview/imageEdit/components/editorGeometry"
-import { MIN_CROP, type Crop } from "@/features/preview/imageEdit/lib/recipe"
+import { clampCrop, MIN_CROP, type Crop } from "@/features/preview/imageEdit/lib/recipe"
 import type { Geometry, MarkupItem } from "@/features/preview/imageEdit/types"
 
 // The crop tab's pure math where imageEditor.test.tsx does not reach: every crop handle with and without a ratio,
@@ -129,6 +129,114 @@ describe("dragCrop", () => {
 
 	it("move keeps the size and stops at the frame", () => {
 		expectCrop(dragCrop(START, "move", 0.9, -0.9, null), { x: 0.6, y: 0, width: 0.4, height: 0.4 })
+	})
+
+	describe("a drag that moves nothing", () => {
+		// Odd fractions, whose edges do not add up exactly.
+		const CROPS: readonly Crop[] = Array.from({ length: 200 }, (_, index) => {
+			const width = 0.1 + ((index * 0.6180339887) % 1) * 0.6
+			const height = 0.1 + ((index * 0.7548776662) % 1) * 0.6
+
+			return { x: ((index * 0.5698402911) % 1) * (1 - width), y: ((index * 0.8191725134) % 1) * (1 - height), width, height }
+		})
+
+		it("across an edge handle's own axis is the same crop", () => {
+			for (const start of CROPS) {
+				for (const ratio of [null, start.width / start.height]) {
+					for (const delta of [0.013, -0.013]) {
+						expect(dragCrop(start, "e", 0, delta, ratio)).toBe(start)
+						expect(dragCrop(start, "w", 0, delta, ratio)).toBe(start)
+						expect(dragCrop(start, "n", delta, 0, ratio)).toBe(start)
+						expect(dragCrop(start, "s", delta, 0, ratio)).toBe(start)
+					}
+				}
+			}
+		})
+
+		it("against the frame's edge is the same crop", () => {
+			for (const { x, y, width, height } of CROPS) {
+				const start = { x: 1 - width, y: 1 - height, width, height }
+
+				expect(dragCrop(start, "move", 0.01, 0, null)).toBe(start)
+				expect(dragCrop(start, "e", 0.01, 0, null)).toBe(start)
+				expect(dragCrop(start, "s", 0, 0.01, null)).toBe(start)
+				expect(dragCrop({ ...start, x: 0, y }, "w", -0.01, 0, null)).toEqual({ ...start, x: 0, y })
+				expect(dragCrop({ ...start, x, y: 0 }, "n", 0, -0.01, null)).toEqual({ ...start, x, y: 0 })
+			}
+		})
+
+		it("a small drag still moves it", () => {
+			expect(dragCrop(START, "move", 0.0001, 0, null).x).toBeCloseTo(0.3001, 9)
+			expect(dragCrop(START, "e", 0.0001, 0, null).width).toBeCloseTo(0.4001, 9)
+		})
+	})
+
+	// Corner crops of a straightened picture show past the frame, whose centre they turn about.
+	describe("a crop shown past the frame", () => {
+		const FRAME = { width: 6000, height: 4000 }
+		const NUDGE = 0.001
+
+		const shownCorner = (x: number, y: number, angle: number): Crop =>
+			cropOnFrame(clampCrop({ x, y, width: 0.4, height: 0.4 }, angle, FRAME), angle, FRAME)
+		const SHOWN: readonly Crop[] = [
+			shownCorner(0.6, 0.6, 10),
+			shownCorner(0, 0, 10),
+			shownCorner(0.6, 0, -10),
+			shownCorner(0, 0.6, -10),
+			// Past a side edge, as a portrait frame's corner turns.
+			{ x: 0.63, y: 0.5, width: 0.4, height: 0.3 },
+			{ x: -0.03, y: 0.5, width: 0.4, height: 0.3 }
+		]
+
+		it("reaches past an edge", () => {
+			for (const { x, y, width, height } of SHOWN) {
+				expect(Math.min(x, y, 1 - x - width, 1 - y - height)).toBeLessThan(-0.01)
+			}
+		})
+
+		it("is the same crop when nothing moved", () => {
+			for (const start of [...SHOWN, START]) {
+				for (const handle of [...HANDLES, "move"] as const) {
+					expect(dragCrop(start, handle, 0, 0, null)).toBe(start)
+					expect(dragCrop(start, handle, 0, 0, 16 / 9)).toBe(start)
+				}
+			}
+		})
+
+		it("moves only by what it is dragged", () => {
+			for (const start of SHOWN) {
+				const ratio = start.width / start.height
+
+				for (const handle of [...HANDLES, "move"] as const) {
+					for (const [dx, dy] of [
+						[NUDGE, 0],
+						[-NUDGE, 0],
+						[0, NUDGE],
+						[0, -NUDGE]
+					] as const) {
+						for (const held of [null, ratio]) {
+							const crop = dragCrop(start, handle, dx, dy, held)
+
+							for (const side of ["x", "y", "width", "height"] as const) {
+								expect(Math.abs(crop[side] - start[side])).toBeLessThanOrEqual(NUDGE * 2 * Math.max(ratio, 1 / ratio))
+							}
+						}
+					}
+				}
+
+				expect(dragCrop(start, "move", -NUDGE, 0, null).y).toBeCloseTo(start.y, 9)
+				expect(dragCrop(start, "move", 0, -NUDGE, null).x).toBeCloseTo(start.x, 9)
+			}
+		})
+
+		it("goes no further out", () => {
+			for (const start of SHOWN) {
+				const crop = dragCrop(start, "move", 1, 1, null)
+
+				expect(crop.x + crop.width).toBeCloseTo(Math.max(1, start.x + start.width), 9)
+				expect(crop.y + crop.height).toBeCloseTo(Math.max(1, start.y + start.height), 9)
+			}
+		})
 	})
 })
 

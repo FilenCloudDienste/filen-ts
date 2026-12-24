@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { Redo2Icon, SquareSplitHorizontalIcon, Undo2Icon } from "lucide-react"
-import { cn } from "@filen/shared"
+import { cn, deepEqual, isAbortError } from "@filen/shared"
 import { ToolSheet } from "@/components/toolSheet"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -36,7 +36,7 @@ import {
 	type Crop,
 	type Size
 } from "@/features/preview/imageEdit/lib/recipe"
-import { createHistory } from "@/lib/editHistory"
+import { createHistory, type EditHistory } from "@/lib/editHistory"
 import { ImageEditPanel, type EditTab } from "@/features/preview/imageEdit/components/imageEditPanel"
 import { CropOverlay } from "@/features/preview/imageEdit/components/cropOverlay"
 import { MarkupLayer } from "@/features/preview/imageEdit/components/markupLayer"
@@ -105,6 +105,19 @@ interface Snapshot {
 	canRedo: boolean
 }
 
+function snapshotOf(history: EditHistory<ImageEditRecipe>): Snapshot {
+	return { recipe: history.current, canUndo: history.canUndo, canRedo: history.canRedo }
+}
+
+// Records the text still in its field (`flush` is MarkupLayer's), locked or not.
+function pushOpenText(history: EditHistory<ImageEditRecipe>, flush: (() => readonly MarkupItem[] | null) | null): void {
+	const markup = flush?.() ?? null
+
+	if (markup !== null && !deepEqual(markup, history.current.markup)) {
+		history.push({ ...history.current, markup }, undefined)
+	}
+}
+
 // The image editing surface inside the preview overlay: the picture (drawn by the render worker on a canvas this
 // component hands it), the crop frame or the drawing layer over it, undo/redo and hold-to-compare floating beneath it, and
 // the tools panel beside it (a bottom sheet under the sm breakpoint). The overlay owns the header (cancel, revert, save).
@@ -116,9 +129,11 @@ export function ImageEditor(props: ImageEditorProps) {
 	const slotRef = useRef<HTMLDivElement | null>(null)
 	const [history] = useState(() => createHistory(identityRecipe()))
 	// What renders reads: the history is mutable and read in handlers only.
-	const [snapshot, setSnapshot] = useState<Snapshot>(() => ({ recipe: history.current, canUndo: false, canRedo: false }))
+	const [snapshot, setSnapshot] = useState<Snapshot>(() => snapshotOf(history))
 	const [loaded, setLoaded] = useState<Size | null>(null)
+	// The picture could not be opened, or its render worker broke later.
 	const [failed, setFailed] = useState(false)
+	const ready = loaded !== null && !failed
 	const onLoadFailed = useLatestRef(props.onLoadFailed)
 	// Strict Mode runs the attach twice, both on the session's one cached load: the overlay hears of a failure once.
 	const failureReported = useRef(false)
@@ -149,11 +164,13 @@ export function ImageEditor(props: ImageEditorProps) {
 	const frameSize = turnedSize(geometry.quarterTurns, sourceSize)
 
 	const sync = (): void => {
-		setSnapshot({ recipe: history.current, canUndo: history.canUndo, canRedo: history.canRedo })
+		setSnapshot(snapshotOf(history))
 	}
 
+	// A choice that changes nothing (the filter already picked, a reset with nothing to reset) is no step and keeps the
+	// redo steps.
 	const commit = (next: ImageEditRecipe, coalesceKey: string | undefined): void => {
-		if (props.locked) {
+		if (props.locked || deepEqual(next, history.current)) {
 			return
 		}
 
@@ -226,6 +243,11 @@ export function ImageEditor(props: ImageEditorProps) {
 		const current = history.current.geometry
 		const frame = turnedSize(current.quarterTurns, sourceSize)
 
+		// Left where it is shown: turning a straightened picture's crop to the frame and back would round it to another.
+		if (deepEqual(shown, cropOnFrame(current.crop, current.angle, frame))) {
+			return
+		}
+
 		straightenBase.current = null
 		commit(
 			{
@@ -272,7 +294,7 @@ export function ImageEditor(props: ImageEditorProps) {
 
 				break
 			case "preview.imageCompare":
-				if (loaded !== null) {
+				if (ready) {
 					setCompare(true)
 				}
 
@@ -412,6 +434,11 @@ export function ImageEditor(props: ImageEditorProps) {
 					props.session.render(displayRecipe(latest.recipe, latest.cropping, latest.editingText), { compare: latest.compare })
 				},
 				(error: unknown) => {
+					// Sign-out ended the worker: the page is about to reload.
+					if (isAbortError(error)) {
+						return
+					}
+
 					log.error("image-edit", "attaching the canvas or loading the source failed", error)
 
 					if (alive) {
@@ -447,19 +474,40 @@ export function ImageEditor(props: ImageEditorProps) {
 		}
 	}, [props.session, props.source, props.info, renderArgs, onLoadFailed])
 
+	// The worker broke: the canvas went with it. The editor stays open, as a turn alone still saves without the worker.
 	useEffect(() => {
-		if (loaded !== null) {
+		let alive = true
+
+		void props.session.lost?.then(() => {
+			if (alive) {
+				log.error("image-edit", "the render worker stopped")
+				// The drawing layer goes too, and the text still in its field with it.
+				pushOpenText(history, flushMarkupRef.current)
+				setSnapshot(snapshotOf(history))
+				setFailed(true)
+				setCompare(false)
+			}
+		})
+
+		return () => {
+			alive = false
+		}
+	}, [props.session, history])
+
+	useEffect(() => {
+		if (ready) {
 			props.session.render(displayRecipe(recipe, tab === "crop", editingText), { compare })
 		}
-	}, [props.session, loaded, recipe, tab, editingText, compare])
+	}, [props.session, ready, recipe, tab, editingText, compare])
 
-	// Thumbnails follow the geometry only: a slider move would otherwise redraw nine pictures per frame.
-	const geometryKey = JSON.stringify(geometry)
+	// What the thumbnails show: the geometry and the sliders, neither the filter picked nor the markup. The sliders are on
+	// another tab, so one being dragged redraws nothing.
+	const thumbnailsKey = JSON.stringify([geometry, recipe.adjustments])
 	const latestRecipe = useLatestRef(recipe)
-	const thumbnailsKey = thumbnails?.key ?? null
+	const shownThumbnailsKey = thumbnails?.key ?? null
 
 	useEffect(() => {
-		if (tab !== "filters" || loaded === null || thumbnailsKey === geometryKey) {
+		if (tab !== "filters" || !ready || shownThumbnailsKey === thumbnailsKey) {
 			return
 		}
 
@@ -480,7 +528,7 @@ export function ImageEditor(props: ImageEditorProps) {
 				}
 
 				thumbnailsRef.current = bitmaps
-				setThumbnails({ key: geometryKey, bitmaps })
+				setThumbnails({ key: thumbnailsKey, bitmaps })
 			},
 			(error: unknown) => {
 				log.warn("image-edit", "filter thumbnails failed", error)
@@ -490,7 +538,7 @@ export function ImageEditor(props: ImageEditorProps) {
 		return () => {
 			alive = false
 		}
-	}, [tab, loaded, geometryKey, thumbnailsKey, props.session, latestRecipe])
+	}, [tab, ready, thumbnailsKey, shownThumbnailsKey, props.session, latestRecipe])
 
 	useEffect(() => {
 		return () => {
@@ -521,12 +569,8 @@ export function ImageEditor(props: ImageEditorProps) {
 		saveRef.current = target => {
 			// Text still in its field goes into the save. Pushed here, not through commit: the save is starting, and the
 			// lock it brings must not refuse what was typed before it.
-			const markup = flushMarkupRef.current?.() ?? null
-
-			if (markup !== null) {
-				history.push({ ...history.current, markup }, undefined)
-				setSnapshot({ recipe: history.current, canUndo: history.canUndo, canRedo: history.canRedo })
-			}
+			pushOpenText(history, flushMarkupRef.current)
+			setSnapshot(snapshotOf(history))
 
 			return exportForTarget(session, info, history.current, target)
 		}
@@ -601,9 +645,9 @@ export function ImageEditor(props: ImageEditorProps) {
 							ref={slotRef}
 							role="img"
 							aria-label={t("previewImageEditCanvas")}
-							className="absolute inset-0 touch-none"
+							className={cn("absolute inset-0 touch-none", failed && "invisible")}
 							onPointerDown={event => {
-								if (pressCompares && event.button === 0 && loaded !== null) {
+								if (pressCompares && event.button === 0 && ready) {
 									event.currentTarget.setPointerCapture(event.pointerId)
 									setCompare(true)
 								}
@@ -621,7 +665,7 @@ export function ImageEditor(props: ImageEditorProps) {
 								{t("previewImageEditLoadFailed")}
 							</p>
 						) : null}
-						{loaded !== null && tab === "crop" ? (
+						{ready && tab === "crop" ? (
 							<CropOverlay
 								frame={frame}
 								crop={cropOnFrame(geometry.crop, geometry.angle, frameSize)}
@@ -629,7 +673,7 @@ export function ImageEditor(props: ImageEditorProps) {
 								onCommit={handleCrop}
 							/>
 						) : null}
-						{loaded !== null && mapping !== null ? (
+						{ready && mapping !== null ? (
 							<MarkupLayer
 								frame={frame}
 								mapping={mapping}
@@ -677,7 +721,7 @@ export function ImageEditor(props: ImageEditorProps) {
 									size="icon-sm"
 									aria-label={t("previewImageEditCompare")}
 									aria-pressed={compare}
-									disabled={loaded === null}
+									disabled={!ready}
 									className={cn(
 										"touch-none rounded-full",
 										compare && "bg-foreground text-background hover:bg-foreground"

@@ -145,6 +145,7 @@ vi.mock("@/features/preview/imageEdit/components/imageEditor", () => ({
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { usePreviewUnsavedGuardStore } from "@/features/preview/store/usePreviewUnsavedGuard"
+import { emitPreviewItemRemoved } from "@/features/preview/lib/previewReconcile"
 import { narrowItem } from "@/features/drive/lib/item"
 import { PreviewOverlay } from "@/features/preview/components/previewOverlay"
 import { withCode } from "@/tests/support/keys"
@@ -174,6 +175,8 @@ function image(name: string, mime: string): DriveItem {
 	return narrowItem(file)
 }
 
+const onItemRemoved = vi.fn()
+
 async function openEditor(name: string, mime: string): Promise<void> {
 	render(
 		createElement(PreviewOverlay, {
@@ -182,7 +185,7 @@ async function openEditor(name: string, mime: string): Promise<void> {
 			index: 0,
 			onStep: vi.fn(),
 			onClose: vi.fn(),
-			onItemRemoved: vi.fn()
+			onItemRemoved
 		})
 	)
 
@@ -194,6 +197,7 @@ async function openEditor(name: string, mime: string): Promise<void> {
 }
 
 beforeEach(() => {
+	onItemRemoved.mockClear()
 	harness.saves = []
 	harness.exports = []
 	harness.released = 0
@@ -301,6 +305,28 @@ describe("PreviewOverlay — image editing", () => {
 		// Never shown in the slot: the title still names the original.
 		expect(screen.queryByTestId("image-editor")).toBeNull()
 		expect(screen.getAllByText(/photo/).some(element => element.textContent.includes("heic"))).toBe(true)
+	})
+
+	it("drops the picture trashed elsewhere while its copy was written once the copy landed", async () => {
+		harness.targets = {
+			primary: { kind: "copy", mime: "image/jpeg", extension: "jpg" },
+			copy: { kind: "copy", mime: "image/jpeg", extension: "jpg" }
+		}
+
+		await openEditor("photo.heic", "image/heic")
+
+		fireEvent.click(screen.getByRole("button", { name: "Save as JPEG copy" }))
+		act(() => {
+			emitPreviewItemRemoved("11111111-1111-1111-1111-111111111111")
+		})
+
+		expect(onItemRemoved).not.toHaveBeenCalled()
+
+		await waitFor(() => {
+			expect(harness.toastSuccess).toHaveBeenCalled()
+		})
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith("11111111-1111-1111-1111-111111111111")
+		expect(screen.queryByText("This file was deleted elsewhere")).toBeNull()
 	})
 
 	it("leaves edit mode with a toast when the editor cannot load the picture", async () => {

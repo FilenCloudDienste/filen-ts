@@ -15,7 +15,7 @@ import {
 	ZoomInIcon,
 	ZoomOutIcon
 } from "lucide-react"
-import { isAbortError } from "@filen/shared"
+import { deepEqual, isAbortError } from "@filen/shared"
 import { isImeKeydown } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -285,7 +285,14 @@ export function VideoEditor(props: VideoEditorProps) {
 			return
 		}
 
-		history.push(clampTexts(next), coalesceKey)
+		const clamped = clampTexts(next)
+
+		// A choice that changes nothing is no step and keeps the redo steps.
+		if (deepEqual(clamped, history.current)) {
+			return
+		}
+
+		history.push(clamped, coalesceKey)
 		sync()
 	}
 
