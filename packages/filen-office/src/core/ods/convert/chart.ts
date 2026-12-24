@@ -151,6 +151,17 @@ function solid(reader: DrawingReader, owner: number, theme: DrawingTheme, lose: 
 	return gradient >= 0 || reader.child(owner, D.A, "pattFill") >= 0 || reader.child(owner, D.A, "blipFill") >= 0 ? "other" : undefined
 }
 
+// A point's fill or outline as graphic properties; none at all for one its series gives.
+function paint(kind: string, colorName: string, color: string | undefined): [string, string][] {
+	if (color === undefined) return []
+	if (color === "none") return [[kind, "none"]]
+
+	return [
+		[kind, "solid"],
+		[colorName, color]
+	]
+}
+
 // chartText: what an automatic title reads where the file names none, in the app's language.
 export function chartObject(
 	document: XmlDocument,
@@ -197,8 +208,9 @@ export function chartObject(
 		}
 	}
 	const axisById = new Map(info.axes.map(axis => [axis.id, axis]))
-	const xAxis = first.type === "pie" || first.type === "doughnut" ? undefined : axisById.get(first.axes[0] ?? -1)
-	const yAxis = first.type === "pie" || first.type === "doughnut" ? undefined : axisById.get(first.axes[1] ?? -1)
+	const round = first.type === "pie" || first.type === "doughnut"
+	const xAxis = round ? undefined : axisById.get(first.axes[0] ?? -1)
+	const yAxis = round ? undefined : axisById.get(first.axes[1] ?? -1)
 	let secondary: ChartAxisInfo | undefined
 	const series: string[] = []
 	let categories: string | null = null
@@ -209,7 +221,11 @@ export function chartObject(
 		const lines = plot.type === "line" || plot.type === "scatter" || plot.type === "radar"
 		const filledRadar = plot.type === "radar" && reader.attr(reader.child(node, D.C, "radarStyle"), "val") === "filled"
 		const varyNode = reader.child(node, D.C, "varyColors")
-		const vary = varyNode < 0 ? plot.type === "pie" || plot.type === "doughnut" : reader.bool(varyNode, "val", true)
+		const slices = plot.type === "pie" || plot.type === "doughnut"
+		// Only slices and a single series of bars vary by point, as Office draws them.
+		const vary =
+			(varyNode < 0 ? slices : reader.bool(varyNode, "val", true)) &&
+			(slices || ((plot.type === "column" || plot.type === "bar") && plot.series.length === 1))
 		const plotMarkers = reader.child(node, D.C, "marker")
 		const plotSymbols = plotMarkers < 0 || reader.bool(plotMarkers, "val", true)
 		let attached: string | undefined
@@ -287,22 +303,33 @@ export function chartObject(
 				if (categories !== null) ranges.push(categories)
 			}
 
-			// Points of their own: varied colours (each point its palette colour, or its own c:dPt, §21.2.2.52) and data
-			// labels a point states itself (c:dLbl, §21.2.2.47), one chart:data-point each (§11.15), a run of points
-			// with neither one chart:data-point repeated.
+			// Points of their own: a fill and an outline a point states itself (c:dPt, §21.2.2.52), its palette colour where
+			// colours vary and it states no fill, and data labels it states itself (c:dLbl, §21.2.2.47), one
+			// chart:data-point each (§11.15), a run of points with none of them one chart:data-point repeated.
 			const pointLabels = ownLabels(reader, xml)
+			const own = new Map<number, { readonly fill: string | undefined; readonly stroke: string | undefined }>()
 
-			if ((vary && !lines) || pointLabels.size > 0) {
-				const count = Math.max(pointCount(reader, xml), ...[...pointLabels.keys()].map(k => k + 1))
-				const own = new Map<number, string>()
+			if (!lines)
+				for (const point of reader.children(xml, D.C, "dPt")) {
+					const idx = reader.number(reader.child(point, D.C, "idx"), "val", -1)
 
-				if (vary && !lines)
-					for (const point of reader.children(xml, D.C, "dPt")) {
-						const color = solid(reader, reader.child(point, D.C, "spPr"), theme, lose)
+					if (idx < 0 || idx >= 1024) continue
 
-						if (color !== undefined && color !== "other" && color !== "none")
-							own.set(reader.number(reader.child(point, D.C, "idx"), "val", -1), color)
-					}
+					const pointSpPr = reader.child(point, D.C, "spPr")
+					const [pointFill, pointStroke] = [pointSpPr, reader.child(pointSpPr, D.A, "ln")].map(owner => {
+						const color = solid(reader, owner, theme, lose)
+
+						if (color === "other") lost = true
+
+						return color === "other" ? undefined : color
+					})
+
+					if (pointFill !== undefined || pointStroke !== undefined) own.set(idx, { fill: pointFill, stroke: pointStroke })
+				}
+
+			if (vary || own.size > 0 || pointLabels.size > 0) {
+				const cached = pointCount(reader, xml)
+				const count = Math.max(cached, ...[...pointLabels.keys(), ...own.keys()].map(k => k + 1))
 
 				let plain = 0
 				const flush = (): void => {
@@ -314,14 +341,16 @@ export function chartObject(
 				for (let k = 0; k < count; k++) {
 					const labels = pointLabels.get(k)
 					const color =
-						vary && !lines
-							? (own.get(k) ??
-								`#${rgbaHex(seriesColor(theme, styleNumber, k, count))
+						own.get(k)?.fill ??
+						(vary
+							? `#${rgbaHex(seriesColor(theme, styleNumber, k, cached > 0 ? cached : count))
 									.slice(0, 6)
-									.toLowerCase()}`)
-							: undefined
+									.toLowerCase()}`
+							: undefined)
 
-					if (labels === undefined && color === undefined) {
+					const outline = own.get(k)?.stroke
+
+					if (labels === undefined && color === undefined && outline === undefined) {
 						plain++
 
 						continue
@@ -330,12 +359,7 @@ export function chartObject(
 					flush()
 					children += `<chart:data-point chart:style-name="${styles.style(
 						labels === undefined ? [] : labelPairs(labels ?? NO_LABELS),
-						color === undefined
-							? []
-							: [
-									["draw:fill", "solid"],
-									["draw:fill-color", color]
-								]
+						[...paint("draw:fill", "draw:fill-color", color), ...paint("draw:stroke", "svg:stroke-color", outline)]
 					)}"/>`
 				}
 
@@ -348,7 +372,11 @@ export function chartObject(
 					["chart:values-cell-range-address", values],
 					["chart:label-cell-address", label ?? undefined],
 					["loext:label-string", literal],
-					["chart:class", filledRadar ? "chart:filled-radar" : chartClass],
+					// LibreOffice draws no series that names a ring itself: one takes its chart's class.
+					[
+						"chart:class",
+						filledRadar ? "chart:filled-radar" : first.type === "doughnut" && plot.type === "doughnut" ? undefined : chartClass
+					],
 					["chart:attached-axis", attached ?? (xAxis === undefined ? undefined : "primary-y")]
 				])}>${children}</chart:series>`
 			)
@@ -401,6 +429,17 @@ export function chartObject(
 		return `<chart:axis chart:dimension="${dimension}" chart:name="${name}" chart:style-name="${style}">${title}${inner}${grid}</chart:axis>`
 	}
 	const categoriesMarkup = categories === null ? "" : `<chart:categories table:cell-range-address="${escapeAttribute(categories)}"/>`
+	// A pie has no axes to show, but its categories hang on one, and LibreOffice draws slices clockwise, as a chart part's
+	// are, only with the other one reversed. It reverses the first one too, and with it the order of a doughnut's rings,
+	// where a file does not say.
+	const hidden = (dimension: "x" | "y", inner: string): string =>
+		`<chart:axis chart:dimension="${dimension}" chart:name="primary-${dimension}" chart:style-name="${styles.style([
+			["chart:visible", "false"],
+			["chart:reverse-direction", String(dimension === "y")]
+		])}"${inner === "" ? "/>" : `>${inner}</chart:axis>`}`
+	const primaryAxes = round
+		? hidden("x", categoriesMarkup) + hidden("y", "")
+		: axis(xAxis, "x", "primary-x", categoriesMarkup) + axis(yAxis, "y", "primary-y", "")
 	const bars = first.type === "column" || first.type === "bar"
 	const gap = reader.number(reader.child(nodes[first.index] ?? -1, D.C, "gapWidth"), "val", 150)
 	const overlap = reader.number(
@@ -421,10 +460,7 @@ export function chartObject(
 			["chart:gap-width", bars ? String(gap) : undefined],
 			["chart:overlap", bars ? String(overlap) : undefined],
 			["chart:interpolation", smooth ? "cubic-spline" : undefined],
-			[
-				"chart:angle-offset",
-				first.type === "pie" || first.type === "doughnut" ? String((((90 - firstSlice) % 360) + 360) % 360) : undefined
-			],
+			["chart:angle-offset", round ? String((((90 - firstSlice) % 360) + 360) % 360) : undefined],
 			["chart:include-hidden-cells", "false"]
 		],
 		[]
@@ -441,8 +477,7 @@ export function chartObject(
 	)
 	const plot =
 		`<chart:plot-area chart:style-name="${plotStyle}" table:cell-range-address="${escapeAttribute(ranges.join(" "))}" chart:data-source-has-labels="none">` +
-		axis(xAxis, "x", "primary-x", categoriesMarkup) +
-		axis(yAxis, "y", "primary-y", "") +
+		primaryAxes +
 		axis(secondary, "y", "secondary-y", "") +
 		series.join("") +
 		// A flat chart's plot area is as Excel draws it, without LibreOffice's grey wall.
