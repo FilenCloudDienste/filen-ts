@@ -781,6 +781,25 @@ describe("table commands", () => {
 		expect(texts.slice(0, texts.indexOf("s1") + 1)).toEqual(["start", "H", "r1", "H", "big", "H", "s1"])
 	})
 
+	it("lays header rows too tall to repeat out no further than the page on every page", async () => {
+		const rows = (header: number): string[] =>
+			Array.from({ length: 400 }, (_, k) => tr([tc(`row ${k + 1}`, W(2000))], k < header ? "<w:tblHeader/>" : ""))
+		const laid = vi.spyOn(TableLayout.prototype as unknown as { layoutRow(...args: unknown[]): unknown }, "layoutRow")
+		const layout = await layOut(docx(tbl([2000], rows(200))))
+		const repeated = laid.mock.calls.filter(call => call[3] === true).length
+
+		laid.mockRestore()
+
+		const plain = await layOut(docx(tbl([2000], rows(0))))
+		const texts = (page: (typeof layout.pages)[number]): readonly string[] => page.sourceTexts.filter(text => text !== "")
+
+		expect(layout.pages.length).toBeGreaterThan(6)
+		// A page takes under 60 rows.
+		expect(repeated).toBeGreaterThan(0)
+		expect(repeated).toBeLessThan(60 * layout.pages.length)
+		expect(layout.pages.map(texts)).toEqual(plain.pages.map(texts))
+	})
+
 	it("keeps the header rows from ending inside a vertical merge", async () => {
 		const session = new DocxEditorSession((await openBytes(docx(MERGED))).context)
 		const headers = (): boolean[] => {

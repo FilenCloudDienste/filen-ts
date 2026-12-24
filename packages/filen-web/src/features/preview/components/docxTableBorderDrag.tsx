@@ -2,7 +2,7 @@ import { isImeKeydown } from "@filen/shared/keymap"
 import { useEffect, useLayoutEffect, useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
-import { tableBorderOf, type DocxTableBorder, type PagedEditor } from "@filen/office/core/docx/paged"
+import { tableBorderCaret, tableBorderOf, type DocxTableBorder, type PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxObjectPress } from "@filen/office/react/docx/editor"
 import { borderDragOffset, borderDragWidth } from "@/features/preview/components/docxEditor.logic"
 import { useLatestRef } from "@/lib/useLatestRef"
@@ -85,10 +85,12 @@ export function DocxTableBorderDrag({ editor, press, onPressDone, container, zoo
 				const width = widthAt(event.clientX)
 
 				if (width !== current) {
+					// The text at the press may be a nested table's, beside the border.
 					const hit = editor.hitTest(start.page, start.x, start.y)
+					const caret = hit === undefined ? undefined : tableBorderCaret(editor, start.hit, hit)
 
-					if (hit !== undefined) {
-						editor.select(hit)
+					if (caret !== undefined) {
+						editor.select(caret)
 					}
 
 					executeRef.current({ type: "table.column.width", index: line.column, twips: width })

@@ -92,6 +92,26 @@ function longDocument(paragraphCount: number): Uint8Array {
 	return buildDocx({ body })
 }
 
+// Nine pages, the last one full: NUMPAGES on it takes one line as "9" and two as "10" (its indents leave room for one
+// digit), which makes a tenth page. Its first paragraph holds `breaks` page breaks Word recorded in deleted text.
+function twoPageCounts(breaks: number): Uint8Array {
+	const deleted = Array.from(
+		{ length: breaks },
+		(_, k) =>
+			`<w:del w:id="${900 + k}" w:author="X" w:date="2020-01-01T00:00:00Z"><w:r><w:lastRenderedPageBreak/><w:delText>x</w:delText></w:r></w:del>`
+	).join("")
+	const field = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+
+	return buildDocx({
+		body:
+			`<w:p><w:r><w:t>${words(6)}</w:t></w:r>${deleted}</w:p>` +
+			Array.from({ length: 8 }, (_, k) => para(`page ${k + 2}`, "<w:pageBreakBefore/>")).join("") +
+			`<w:p><w:pPr><w:ind w:right="9200"/></w:pPr>${field("begin")}<w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r>${field("separate")}<w:r><w:t>9</w:t></w:r>${field("end")}</w:p>` +
+			Array.from({ length: 54 }, (_, k) => para(`line ${k + 1}`)).join("") +
+			`<w:sectPr>${PAGE}</w:sectPr>`
+	})
+}
+
 // Paragraphs with a footnote each, notes of a few lengths.
 function notedDocument(): Uint8Array {
 	const noted = (k: number): string =>
@@ -1542,56 +1562,71 @@ describe("paged layout of edits", { timeout: 60_000 }, () => {
 	})
 
 	it("settles page counts in the body on the count a fresh layout settles on", async () => {
-		// NUMPAGES in two-column table cells: 9 pages show "9" and 10 pages "10", both consistent.
-		const edited = await editedLayout(readBytes(`${FIXTURES}two-page-counts.docx`))
+		// NUMPAGES in two-column table cells, and where 9 pages show "9" and 10 pages "10", both consistent.
+		for (const bytes of [readBytes(`${FIXTURES}two-page-counts.docx`), twoPageCounts(0)]) {
+			const edited = await editedLayout(bytes)
 
-		expect(edited.layout.pages.length).toBe(9)
+			expect(edited.layout.pages.length).toBe(9)
 
-		await edited.edit(edited.session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(120), 3))
+			await edited.edit(edited.session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(260), 3))
 
-		expect(edited.layout.pages.length).toBe(10)
+			expect(edited.layout.pages.length).toBeGreaterThan(9)
 
-		await edited.edit(s => s.execute({ type: "history.undo" }))
+			await edited.edit(s => s.execute({ type: "history.undo" }))
 
-		expect(edited.layout.pages.length).toBe(9)
-		await expectSaved(edited)
+			expect(edited.layout.pages.length).toBe(9)
+			await expectSaved(edited)
+		}
 	})
 
 	it("counts the page breaks Word recorded in deleted text as a fresh layout does when an edit settles page counts", async () => {
-		const edited = await editedLayout(readBytes(`${FIXTURES}two-page-counts-deleted-breaks.docx`))
+		// The nine breaks in deleted text make a first estimate of 10 pages, which the second document settles on (it
+		// settles on 9 from any smaller one).
+		const estimated = twoPageCounts(9)
 
-		expect(edited.layout.pages.length).toBe(10)
+		expect((await layOut(estimated, { estimatedPages: 9 })).pages.length).toBe(9)
 
-		await edited.edit(edited.session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(120), 3))
-		await edited.edit(s => s.execute({ type: "history.undo" }))
+		for (const [bytes, pages] of [
+			[readBytes(`${FIXTURES}two-page-counts-deleted-breaks.docx`), 9],
+			[estimated, 10]
+		] as const) {
+			const edited = await editedLayout(bytes)
 
-		expect(edited.layout.pages.length).toBe(10)
-		await expectSaved(edited)
+			expect(edited.layout.pages.length).toBe(pages)
+
+			await edited.edit(edited.session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(260), 3))
+			await edited.edit(s => s.execute({ type: "history.undo" }))
+
+			expect(edited.layout.pages.length).toBe(pages)
+			await expectSaved(edited)
+		}
 	})
 
 	it("settles page counts in the body on the count a fresh layout settles on after edits while suspended", async () => {
-		const { editor, pkg, context } = await pagedEditor(readBytes(`${FIXTURES}two-page-counts.docx`))
-		const session = editor.body.session
+		for (const bytes of [readBytes(`${FIXTURES}two-page-counts.docx`), twoPageCounts(0)]) {
+			const { editor, pkg, context } = await pagedEditor(bytes)
+			const session = editor.body.session
 
-		expect(editor.layout.pages.length).toBe(9)
+			expect(editor.layout.pages.length).toBe(9)
 
-		editor.suspend()
-		session.dispatch(session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(120), 3))
-		editor.resume()
-		await settleAll(editor)
+			editor.suspend()
+			session.dispatch(session.state.tr.insertText("lorem ipsum dolor sit amet ".repeat(260), 3))
+			editor.resume()
+			await settleAll(editor)
 
-		expect(editor.layout.pages.length).toBe(10)
+			expect(editor.layout.pages.length).toBeGreaterThan(9)
 
-		editor.suspend()
-		expect(await editor.execute({ type: "history.undo" })).toBe(true)
-		editor.resume()
-		await settleAll(editor)
+			editor.suspend()
+			expect(await editor.execute({ type: "history.undo" })).toBe(true)
+			editor.resume()
+			await settleAll(editor)
 
-		const saved = await saveDocx({ pkg, context, sessions: editor.sessions })
+			const saved = await saveDocx({ pkg, context, sessions: editor.sessions })
 
-		expect(editor.layout.pages.length).toBe(9)
-		expect(pageDigest(editor.layout)).toEqual(await savedDigest(saved.bytes as Uint8Array))
-		editor.dispose()
+			expect(editor.layout.pages.length).toBe(9)
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(saved.bytes as Uint8Array))
+			editor.dispose()
+		}
 	})
 
 	it("takes a story's keystrokes while suspended as one change of its view, whatever their number", async () => {

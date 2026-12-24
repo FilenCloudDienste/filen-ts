@@ -18,7 +18,8 @@ const border = vi.hoisted(() => ({ value: undefined as import("@filen/office/cor
 
 vi.mock("@filen/office/core/docx/paged", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/paged")>("@filen/office/core/docx/paged")),
-	tableBorderOf: () => border.value
+	tableBorderOf: () => border.value,
+	tableBorderCaret: (_editor: unknown, hit: { pos: number }, at: object) => ({ ...at, pos: hit.pos + 3 })
 }))
 
 const {
@@ -451,6 +452,8 @@ describe("DocxTableBorderDrag", () => {
 
 		expect(editor.hitTest).toHaveBeenCalledWith(0, 300, 200)
 		expect(editor.select).toHaveBeenCalledTimes(1)
+		// In the pressed border's table, wherever the text at the press is.
+		expect(editor.select).toHaveBeenCalledWith(expect.objectContaining({ pos: 13, page: 0 }))
 		expect(execute).toHaveBeenCalledWith({ type: "table.column.width", index: 1, twips: 2300 })
 		expect(onPressDone).toHaveBeenCalledTimes(1)
 		expect(screen.queryByRole("separator")).toBeNull()

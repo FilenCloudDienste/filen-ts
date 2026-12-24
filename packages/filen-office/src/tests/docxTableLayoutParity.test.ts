@@ -33,6 +33,10 @@ function table(rows: string, grid: readonly number[] = [2880, 2880, 2880], tblPr
 	return `<w:tbl><w:tblPr>${BORDERS}${tblPr}${NO_MARGINS}</w:tblPr><w:tblGrid>${grid.map(w => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>${rows}</w:tbl>`
 }
 
+function merged(text: string, first: boolean, tcPr: string): string {
+	return cell(first ? text : "", `<w:vMerge${first ? ' w:val="restart"' : ""}/>${tcPr}`)
+}
+
 async function layout(body: string): Promise<DocumentLayout> {
 	return layOut(buildDocx({ body: `${body}${SECTION}` }))
 }
@@ -278,5 +282,50 @@ describe("legacy merges and diagonal borders", () => {
 
 		expect(down).toEqual([{ x: 96, y: 96, width: 192, height: expect.closeTo(LINE, 1) as number }])
 		expect(up.map(line => line.x)).toEqual([288])
+	})
+})
+
+describe("rows kept with the next under a merge begun above them", () => {
+	const KEEP = "<w:keepNext/>"
+	// A label merged over three rows, whose other cells are kept with the next, 53 lines down a page of 56.
+	const group = (label: string, tcPr: string): string =>
+		[1, 2, 3].map(k => `<w:tr>${merged(label, k === 1, tcPr)}${cell(`r${k}`, "", KEEP)}</w:tr>`).join("")
+	const next = `<w:tr>${cell("z")}${cell("r4")}</w:tr>`
+
+	it.each([
+		["a next row", next],
+		["the paragraph after the table", ""]
+	])("stay with its label when %s does not fit", async (_, rest) => {
+		for (const [tcPr, align] of [
+			['<w:vAlign w:val="center"/>', 1],
+			['<w:vAlign w:val="bottom"/>', 2]
+		] as const) {
+			const result = await layout(lines(53) + table(group("label", tcPr) + rest) + p("after"))
+			const top = find(result, 0, "r1")?.top ?? 0
+
+			expect(find(result, 0, "r3")?.top).toBeCloseTo(top + 2 * LINE, 1)
+			expect(find(result, 0, "label")?.top).toBeCloseTo(top + align * LINE, 1)
+			expect(find(result, 1, rest === "" ? "after" : "r4")?.top).toBe(96)
+		}
+
+		const sideways = await layout(lines(53) + table(group("lab", '<w:textDirection w:val="btLr"/>') + rest) + p("after"))
+
+		expect(find(sideways, 0, "r3")).toBeDefined()
+		expect(sideways.pages.map(page => page.turnCount)).toEqual([1, 0])
+
+		// A label taller than its first row, laid out over the rows under it.
+		const tall = `<w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>${p("one")}${p("two")}${p("three")}</w:tc>${cell("r1", "", KEEP)}</w:tr>`
+		const rows = group("", "")
+		const over = await layout(lines(53) + table(tall + rows.slice(rows.indexOf("</w:tr>") + 7) + rest) + p("after"))
+
+		expect(find(over, 0, "three")?.top).toBeCloseTo(find(over, 0, "r3")?.top ?? 0, 1)
+	})
+
+	it("move on without a label their first row holds whole", async () => {
+		const result = await layout(lines(53) + table(group("label", "") + next) + p("after"))
+
+		expect(find(result, 0, "label")?.top).toBe(find(result, 0, "r1")?.top)
+		expect(find(result, 1, "r2")?.top).toBe(96)
+		expect(find(result, 1, "r4")?.top).toBeCloseTo(96 + 2 * LINE, 1)
 	})
 })

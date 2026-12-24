@@ -20,7 +20,8 @@ import type { CellFormat, ParagraphFormat, PropertyResolver, RowPosition, TableF
 import { ref, refItem, refPart } from "./edits"
 import { Area, BlockFlow, byParity, FlowStatus, nextToken, type Engine, type FlowSnapshot } from "./flow"
 import { PageGraphic, Layer, OutputMark, SourceFlag } from "./output"
-import { cellContentWidths } from "./contentWidths"
+import { cellContentWidths, columnFloors, NO_CONTENT } from "./contentWidths"
+import { RowNotes } from "./rowNotes"
 import { borderWidth, shadingDark } from "./styles"
 import { textDirectionLeftToRight, textDirectionTurn, textDirectionUpright, type TurnAngle } from "./turns"
 import { EPSILON, twips } from "./units"
@@ -66,7 +67,8 @@ interface RowInfo {
 }
 
 // A vertical merge's content in one area: the cell starting it, its output between `from` and `to`, from the
-// top of the row it starts or resumes in (`exact`: that row's height is exact).
+// top of the row it starts or resumes in (`exact`: that row's height is exact). `end`: the bottom of its text there,
+// without the space after its last paragraph.
 interface MergePart {
 	readonly slot: Slot
 	readonly from: OutputMark
@@ -74,6 +76,7 @@ interface MergePart {
 	readonly top: number
 	readonly token: number
 	readonly exact: boolean
+	readonly end: number
 }
 
 // Where a run of rows kept with the next began in an area (see TableLayout.run).
@@ -87,6 +90,10 @@ interface RowChain {
 	// It began at the area's top (or right under the header rows repeated there).
 	readonly top: boolean
 }
+
+// Rows of tables nested deeper, each level in a row with notes, are not laid out again to end above the notes of their
+// later cells: each level doubles the work of the levels inside it.
+const MAX_NOTE_DEPTH = 4
 
 function widthPx(width: WidthProps | undefined, reference: number): number {
 	if (width === undefined) return 0
@@ -208,6 +215,11 @@ export function heavier(a: ResolvedBorder | undefined, b: ResolvedBorder | undef
 // edge (with the cell before it) and the end edge of a row's last cell.
 export function topEdge(borders: ResolvedCellBorders, table: ResolvedTableBorders, first: boolean): ResolvedBorder | undefined {
 	return first ? (borders.top ?? table.top) : (borders.top ?? table.insideH ?? table.top)
+}
+
+// The top of a cell below the first row where no cell lies above it (the row above is shorter or starts further in).
+export function openEdge(borders: ResolvedCellBorders, table: ResolvedTableBorders): ResolvedBorder | undefined {
+	return borders.top ?? table.insideH
 }
 
 export function bottomEdge(
@@ -716,8 +728,9 @@ export function tableGrid(
 // Sizes the grid columns `open` by the content of their cells (single column ones; a cell spanning columns gives
 // the open ones among them what it needs beyond the others) in `room` px less what the other columns take, as
 // Word's and CSS's automatic table layout do: every column its unwrapped width when they fit, else its narrowest
-// plus a share of what is left in proportion to how much more it wants, never narrower than its narrowest unless
-// even those do not fit. A cell that does not wrap (w:noWrap) needs its unwrapped width.
+// (a wider one that keeps short text whole where there is room, see columnFloors) plus a share of what is left in
+// proportion to how much more it wants, never narrower than its narrowest unless even those do not fit. A cell that
+// does not wrap (w:noWrap) needs its unwrapped width.
 function fitContent(
 	engine: Engine,
 	laid: LaidRows,
@@ -728,9 +741,10 @@ function fitContent(
 	cellProps: (part: StoryPart, cell: number) => TableCellProps
 ): void {
 	const min: number[] = grid.map(() => 0)
+	const kept: number[] = grid.map(() => 0)
 	const max: number[] = grid.map(() => 0)
 	const rows = laid.items
-	const spans: { column: number; span: number; min: number; max: number }[] = []
+	const spans: { column: number; span: number; min: number; kept: number; max: number }[] = []
 
 	for (let k = 0; k < rows.length && k < 32; k++) {
 		const row = rows[k] ?? -1
@@ -747,15 +761,17 @@ function fitContent(
 			const margins =
 				twips(marginTwips(own.margins?.start ?? props.cellMargins.start)) +
 				twips(marginTwips(own.margins?.end ?? props.cellMargins.end))
-			const content = own.vMerge === "continue" ? { min: 0, max: 0 } : cellContentWidths(engine, from, cell)
+			const content = own.vMerge === "continue" ? NO_CONTENT : cellContentWidths(engine, from, cell)
 			const narrowest = (own.noWrap === true ? content.max : content.min) + margins
+			const whole = (own.noWrap === true ? content.max : content.kept) + margins
 			const widest = content.max + margins
 
 			if (span === 1) {
 				min[column] = Math.max(min[column] ?? 0, narrowest)
+				kept[column] = Math.max(kept[column] ?? 0, whole)
 				max[column] = Math.max(max[column] ?? 0, widest)
 			} else {
-				spans.push({ column, span: Math.min(span, grid.length - column), min: narrowest, max: widest })
+				spans.push({ column, span: Math.min(span, grid.length - column), min: narrowest, kept: whole, max: widest })
 			}
 
 			column += span
@@ -764,16 +780,19 @@ function fitContent(
 
 	for (const entry of spans) {
 		let taken = 0
+		let takenKept = 0
 		let takenMax = 0
 		let count = 0
 
 		for (let c = entry.column; c < entry.column + entry.span; c++) {
 			if (open[c] === true) {
 				taken += min[c] ?? 0
+				takenKept += kept[c] ?? 0
 				takenMax += max[c] ?? 0
 				count++
 			} else {
 				taken += grid[c] ?? 0
+				takenKept += grid[c] ?? 0
 				takenMax += grid[c] ?? 0
 			}
 		}
@@ -784,34 +803,38 @@ function fitContent(
 			if (open[c] !== true) continue
 
 			min[c] = (min[c] ?? 0) + Math.max(0, entry.min - taken) / count
+			kept[c] = (kept[c] ?? 0) + Math.max(0, entry.kept - takenKept) / count
 			max[c] = (max[c] ?? 0) + Math.max(0, entry.max - takenMax) / count
 		}
 	}
 
 	let fixed = 0
-	let sumMin = 0
 	let sumMax = 0
 
 	for (let c = 0; c < grid.length; c++) {
 		if (open[c] !== true) {
 			fixed += grid[c] ?? 0
+			min[c] = 0
+			kept[c] = 0
 
 			continue
 		}
 
 		// An empty column keeps room for a caret.
 		min[c] = Math.max(min[c] ?? 0, 8)
-		max[c] = Math.max(max[c] ?? 0, min[c] ?? 0)
-		sumMin += min[c] ?? 0
+		kept[c] = Math.max(kept[c] ?? 0, min[c] ?? 0)
+		max[c] = Math.max(max[c] ?? 0, kept[c] ?? 0)
 		sumMax += max[c] ?? 0
 	}
 
 	const free = Math.max(0, room - fixed)
+	const floors = columnFloors(min, kept, free)
+	const sumMin = floors.reduce((sum, width) => sum + width, 0)
 
 	for (let c = 0; c < grid.length; c++) {
 		if (open[c] !== true) continue
 
-		const low = min[c] ?? 0
+		const low = floors[c] ?? 0
 		const high = max[c] ?? 0
 
 		grid[c] =
@@ -915,6 +938,8 @@ export class TableLayout {
 	private readonly pool: BlockFlow[] = []
 	private readonly headerPool: BlockFlow[] = []
 	private readonly cellArea = new Area()
+	// The notes of the row being laid out, null where the area takes none.
+	private rowNotes: RowNotes | null = null
 	private readonly mark = new OutputMark()
 	// Per grid column: where the content of a vertical merge ends, and the area (token) it ends in.
 	private mergeBottoms: number[] = []
@@ -984,6 +1009,7 @@ export class TableLayout {
 		if (!this.started || !this.breakChecked || this.repeating || this.floated || this.floating !== undefined) return undefined
 
 		for (const flow of this.mergeFlows) if (flow !== undefined) return undefined
+		for (const merge of this.turnedMerges) if (merge !== undefined) return undefined
 
 		let cells: (FlowSnapshot | null)[] | undefined
 
@@ -1156,7 +1182,6 @@ export class TableLayout {
 		const { table, props } = rowFormat(engine.resolver, engine.store, this.part, this.item, item, this.direct, position, from)
 		const slots: Slot[] = []
 		let column = props.gridBefore
-		const bidi = this.direct.props.bidiVisual
 		const cells = this.cellItems(from, item)
 
 		for (let c = 0; c < cells.length; c++) {
@@ -1182,9 +1207,7 @@ export class TableLayout {
 			}
 
 			const { format, span } = cellFormat(engine.resolver, table, direct, position, column, this.grid.length, own)
-			const end = Math.min(this.grid.length, column + span)
-			const start = this.gridX[Math.min(column, this.gridX.length - 1)] ?? 0
-			const width = (this.gridX[end - 1] ?? start) + (this.grid[end - 1] ?? 0) - start
+			const { x, width } = this.columnBox(column, column + span)
 
 			slots.push({
 				item: cell,
@@ -1192,8 +1215,8 @@ export class TableLayout {
 				format,
 				column,
 				span,
-				x: bidi ? this.tableX + this.tableWidth - start - width : this.tableX + start,
-				width: Math.max(1, width),
+				x,
+				width,
 				continued: format.props.vMerge === "continue",
 				// A cell's direction is as the page shows it: in a section's sideways frame, one running the section's way
 				// runs with the frame, and one running the opposite way is laid out the section's way too.
@@ -1209,6 +1232,48 @@ export class TableLayout {
 		this.infos.set(index, info)
 
 		return info
+	}
+
+	// The left edge and width of grid columns [column, to).
+	private columnBox(column: number, to: number): { readonly x: number; readonly width: number } {
+		const end = Math.min(this.grid.length, to)
+		const start = this.gridX[Math.min(column, this.gridX.length - 1)] ?? 0
+		const width = (this.gridX[end - 1] ?? start) + (this.grid[end - 1] ?? 0) - start
+
+		return {
+			x: this.direct.props.bidiVisual ? this.tableX + this.tableWidth - start - width : this.tableX + start,
+			width: Math.max(1, width)
+		}
+	}
+
+	// The body row under way lies right under the header rows repeated in its area.
+	private get underHeaders(): boolean {
+		return this.rowsPlaced === 0 && !this.repeating && this.repeatedOn === this.token
+	}
+
+	// Row `index` is the last of the header rows being repeated.
+	private lastRepeated(index: number): boolean {
+		return this.repeating && index === this.headerRows - 1
+	}
+
+	// The shown row above row `index`: under repeated header rows the last of them.
+	private rowAbove(index: number): RowInfo | undefined {
+		let above = (this.underHeaders ? this.headerRows : index) - 1
+
+		while (above >= 0 && this.info(above)?.props.hidden === true) above--
+
+		return above < 0 ? undefined : this.info(above)
+	}
+
+	// The row below row `index`: under repeated header rows the shown one the page goes on with.
+	private rowBelow(index: number): RowInfo | undefined {
+		if (!this.lastRepeated(index)) return this.info(index + 1)
+
+		let below = this.row
+
+		while (this.info(below)?.props.hidden === true) below++
+
+		return this.info(below)
 	}
 
 	// Rows a vertical merge starting at `slot` of row `index` spans, counted once (iteratively: rows are read
@@ -1267,7 +1332,7 @@ export class TableLayout {
 		this.cut = false
 
 		try {
-			for (let r = 0; r < this.headerRows; r++) this.layoutRow(area, r, this.headerPool, true, false)
+			for (let r = 0; r < this.headerRows && !this.cut; r++) this.layoutRow(area, r, this.headerPool, true, false)
 		} finally {
 			this.repeating = false
 			this.mergeBottoms = bottoms
@@ -1278,7 +1343,7 @@ export class TableLayout {
 			this.turnedMerges = turned
 		}
 
-		if (!this.cut && this.y <= area.bottom + EPSILON) {
+		if (!this.cut && this.y <= area.bottom - (area.footnotes?.reserved ?? 0) + EPSILON) {
 			this.repeatedOn = area.token
 
 			return
@@ -1351,10 +1416,11 @@ export class TableLayout {
 			placed++
 			page.mark(this.mark)
 
-			// A row kept with the next one (not the rest of a split row) begins a chain unless one is under way.
+			// A row kept with the next one (not the rest of a split row) begins a chain unless one is under way or it
+			// has to stay with a merge from above.
 			const keep = chains && this.keptWithNext(info)
 			const chain =
-				keep && this.chain === undefined && !this.continuing
+				keep && this.chain === undefined && !this.continuing && !this.underMerge(area, info)
 					? {
 							row: this.row,
 							y: this.y,
@@ -1393,7 +1459,7 @@ export class TableLayout {
 
 			// The row moved whole to the next area: the rows kept with it go along (a split row keeps them on its page).
 			if (this.continuing) this.chain = undefined
-			else this.rollbackChain(area)
+			else if (!this.rollbackChain(area)) this.y = Math.max(this.y, this.mergesEnd(area, info))
 
 			return FlowStatus.OVERFLOW
 		}
@@ -1458,11 +1524,23 @@ export class TableLayout {
 			return margins
 		}
 
-		const above = index === 0 ? undefined : this.info(index - 1)?.slots.find(candidate => candidate.column === slot.column)
+		// The widest border along its top: with each cell above it, or its own where there is none.
+		const end = slot.column + slot.span
+		let covered = 0
+		let room = 0
 
-		margins.top += width(
-			above === undefined ? topEdge(borders, table, index === 0) : bottomEdge(above.format.props.borders, table, false, borders)
-		)
+		for (const above of this.rowAbove(index)?.slots ?? []) {
+			const shared = Math.min(end, above.column + above.span) - Math.max(slot.column, above.column)
+
+			if (shared <= 0) continue
+
+			covered += shared
+			room = Math.max(room, width(bottomEdge(above.format.props.borders, table, false, borders)))
+		}
+
+		if (covered < slot.span) room = Math.max(room, width(index === 0 ? topEdge(borders, table, true) : openEdge(borders, table)))
+
+		margins.top += room
 
 		if (last) margins.bottom += width(bottomEdge(borders, table, true, undefined))
 
@@ -1484,7 +1562,16 @@ export class TableLayout {
 	}
 
 	// layoutRow inside the row's count journal (CountJournal): what a row taken back counted, it counts again.
-	private layRow(area: Area, index: number, pool: BlockFlow[], header: boolean, continuing: boolean): FlowStatus {
+	// `noteRooms`: the room the notes of the cells after each slot take at the area's bottom, when the row is laid out
+	// again to leave it.
+	private layRow(
+		area: Area,
+		index: number,
+		pool: BlockFlow[],
+		header: boolean,
+		continuing: boolean,
+		noteRooms?: readonly number[]
+	): FlowStatus {
 		const engine = this.engine
 		const info = this.info(index)
 		const page = area.page
@@ -1497,13 +1584,15 @@ export class TableLayout {
 		const rowMark = page.mark(new OutputMark())
 		const atTop = this.rowsPlaced === 0 && (area.empty || header || this.stalled > 1)
 
-		const footnoteMark = area.footnotes?.mark() ?? 0
+		const footnotes = area.footnotes === null ? null : new RowNotes(area.footnotes, this.mergesEnd(area, info, index))
+		const footnoteMark = footnotes?.mark() ?? 0
 		const exclusionMark = area.exclusions?.count ?? 0
 		const missingBefore = engine.styles.hasMissing
-		// The rest of a split row is laid out again when it needed fonts not loaded yet: its cells resume from
-		// these (null for a cell without a flow; undefined, so no resuming, for one inside a nested table).
+		// The rest of a split row is laid out again when it needed fonts not loaded yet or its notes took room its
+		// first cells had filled: its cells resume from these (null for a cell without a flow; undefined, so no
+		// resuming, for one inside a nested table).
 		const resume =
-			continuing && this.flow.suspendable
+			continuing && (this.flow.suspendable || footnotes !== null)
 				? info.slots.map((_, k) => {
 						const flow = pool[k]
 
@@ -1534,6 +1623,8 @@ export class TableLayout {
 		let overflow = false
 		let anyPlaced = false
 		let height = 0
+		// The row's height without the space after the last paragraphs of its cells.
+		let tight = 0
 		// Where each slot's output begins and ends (sideways text is laid out after the others, see layTurned).
 		const cellMarks: OutputMark[] = []
 		const cellEnds: OutputMark[] = []
@@ -1541,7 +1632,13 @@ export class TableLayout {
 		const parts: number[] = []
 		// Slots of sideways text, laid out once the row's height is known.
 		const turned: number[] = []
+		// Per slot, the bottom of the text placed for it in this area (without the space after its last paragraph), and
+		// the room the notes took once it was.
+		const bottoms: number[] = []
+		const reserves: number[] = []
 
+		this.rowNotes = footnotes
+		cellArea.footnotes = footnotes
 		cellArea.breaks = false
 		cellArea.inTable = true
 		cellArea.token = token
@@ -1573,7 +1670,7 @@ export class TableLayout {
 					token: this.mergeTokens[slot.column] ?? -1
 				})
 				cellArea.top = top
-				cellArea.bottom = area.bottom - margins.bottom
+				cellArea.bottom = area.bottom - margins.bottom - (noteRooms?.[k] ?? 0)
 
 				const before = page.text.lineCount
 
@@ -1582,6 +1679,7 @@ export class TableLayout {
 				if (page.text.lineCount > before) anyPlaced = true
 
 				this.mergeAreas[slot.column] = area.token
+				bottoms[k] = merge.y + margins.bottom
 				this.mergeBottoms[slot.column] = merge.contentBottom() + margins.bottom
 				this.mergeTokens[slot.column] = area.token
 
@@ -1594,7 +1692,8 @@ export class TableLayout {
 						to: new OutputMark(),
 						top,
 						token: area.token,
-						exact
+						exact,
+						end: merge.y + margins.bottom
 					}
 					parts.push(k)
 				}
@@ -1617,14 +1716,14 @@ export class TableLayout {
 			const merged = (this.repeating ? Math.min(span, this.headerRows - index) : span) > 1
 
 			// A merge's content fills the rows it spans; what does not fit the page continues on the next.
-			cellArea.bottom = exact ? Infinity : area.bottom - margins.bottom
+			cellArea.bottom = exact ? Infinity : area.bottom - margins.bottom - (noteRooms?.[k] ?? 0)
 
 			const before = page.text.lineCount
 			const status = flow.run(cellArea)
 
 			if (page.text.lineCount > before) anyPlaced = true
 
-			const bottom = flow.contentBottom() + margins.bottom
+			let bottom = flow.contentBottom() + margins.bottom
 
 			this.mergedSlots[k] = merged
 
@@ -1637,7 +1736,8 @@ export class TableLayout {
 					to: new OutputMark(),
 					top,
 					token: area.token,
-					exact
+					exact,
+					end: flow.y + margins.bottom
 				}
 				parts.push(k)
 
@@ -1647,14 +1747,20 @@ export class TableLayout {
 
 				// An empty cell whose mark is hidden (w:hideMark) gives the row no height of its own: rows used as
 				// thin spacers are as tall as their other cells or their w:trHeight.
-				height = Math.max(
-					height,
-					slot.format.props.hideMark && markOnly(this.engine, slot.part, slot.item) ? margins.top + margins.bottom : bottom - top
-				)
+				if (slot.format.props.hideMark && markOnly(this.engine, slot.part, slot.item)) bottom = top + margins.top + margins.bottom
+
+				height = Math.max(height, bottom - top)
+				tight = Math.max(tight, Math.min(bottom, flow.y + margins.bottom) - top)
 			}
+
+			bottoms[k] = Math.min(bottom, flow.y + margins.bottom)
 		}
 
-		info.slots.forEach(laySlot)
+		info.slots.forEach((slot, k) => {
+			bottoms.push(-Infinity)
+			laySlot(slot, k)
+			reserves.push(footnotes?.reserved ?? 0)
+		})
 
 		// Each slot ends where the next begins (sideways text laid out later gets marks of its own).
 		const rowEnd = page.mark(new OutputMark())
@@ -1668,7 +1774,10 @@ export class TableLayout {
 			if (end !== undefined) this.mergeParts[column]?.to.copy(end)
 		}
 
+		const turnedNotes = footnotes?.mark() ?? 0
+
 		// Sideways text needs the length its longest line takes, which the row grows to (in a merge, the rows it spans).
+		// The notes of its trial layouts count until the row's height is known, but a merge's, placed with its last row.
 		for (const k of turned) {
 			const slot = info.slots[k]
 			const flow = pool[k]
@@ -1678,15 +1787,18 @@ export class TableLayout {
 			const margins = this.rowMargins(slot, info, index)
 			const span = this.spanOf(index, slot)
 			const merged = (this.repeating ? Math.min(span, this.headerRows - index) : span) > 1
+			const notes = footnotes?.mark() ?? 0
 			const length = exact && !merged ? 0 : this.measureTurned(area, info, flow, slot, margins, top, atTop)
 
 			this.mergedSlots[k] = merged
 
 			if (merged) {
+				footnotes?.rollback(notes)
 				this.mergeBottoms[slot.column] = top + margins.top + length + margins.bottom
 				this.mergeTokens[slot.column] = area.token
 			} else {
 				height = Math.max(height, margins.top + length + margins.bottom)
+				tight = Math.max(tight, margins.top + length + margins.bottom)
 			}
 		}
 
@@ -1699,6 +1811,7 @@ export class TableLayout {
 			if (Number.isNaN(merged) || !this.lastOfMerge(index, column)) continue
 
 			height = Math.max(height, merged - top)
+			tight = Math.max(tight, this.mergeEnd(area, column, merged) - top)
 
 			// The merge ends here with content left: the row splits so that it continues.
 			if (this.mergeFlows[column]?.done === false && this.mergeAreas[column] === area.token) overflow = true
@@ -1707,9 +1820,40 @@ export class TableLayout {
 		if (props.height !== undefined) {
 			const h = twips(props.height.value)
 
-			if (props.height.rule === "exact") height = h
-			else height = Math.max(height, h)
+			if (props.height.rule === "exact") height = tight = h
+			else {
+				height = Math.max(height, h)
+				tight = Math.max(tight, h)
+			}
 		}
+
+		// Notes counted whole that do not fit under the row: they may start there and go on on the next page.
+		if (footnotes?.unsettled === true) {
+			if (overflow) footnotes.settleSplit(top, area.bottom)
+			else if (top + height > area.bottom - footnotes.reserved + EPSILON) footnotes.settle(top + height, area.bottom)
+		}
+
+		const reserved = footnotes?.reserved ?? 0
+		const free = area.bottom - reserved
+		// Where the area ends for this row: above the notes, but not above the text a merge from the rows before already
+		// placed here.
+		let limit = free
+		// The row cannot move on: it is the area's first, or stays with such a merge.
+		let bound = atTop
+
+		for (const slot of info.slots) {
+			const column = slot.column
+			const bottom = this.mergeBottoms[column] ?? -Infinity
+
+			if (!slot.continued || this.mergeTokens[column] !== area.token || this.turnedMerges[column] !== undefined || bottom <= free)
+				continue
+
+			bound = true
+			limit = Math.max(limit, Math.min(area.bottom, this.mergeEnd(area, column, bottom)))
+		}
+
+		// The space after its last paragraphs then ends at the notes.
+		if (bound && !overflow && reserved > 0 && top + height > limit) height = Math.max(tight, limit - top)
 
 		// A row that needed fonts not loaded yet is laid out again once they are.
 		const resumable =
@@ -1718,28 +1862,39 @@ export class TableLayout {
 
 		if (!missingBefore && this.flow.suspendable && engine.styles.hasMissing && resumable) {
 			this.takeBack(area, info, merges, rowMark, footnoteMark, exclusionMark)
-
-			if (resume !== undefined) {
-				info.slots.forEach((slot, k) => {
-					const state = resume[k]
-					const flow = pool[k]
-
-					if (state === undefined || state === null || flow === undefined || slot.continued) return
-
-					cellArea.width = this.cellWidth(slot, info)
-					flow.restore(state, cellArea)
-				})
-			}
+			this.resumeCells(info, pool, resume)
 
 			return FlowStatus.SUSPEND
+		}
+
+		// Notes a later cell refers to took room an earlier one had filled: laid out once more to end above them.
+		if (
+			noteRooms === undefined &&
+			footnotes !== null &&
+			footnotes.depth < MAX_NOTE_DEPTH &&
+			!exact &&
+			resumable &&
+			bottoms.some((bottom, k) => (reserves[k] ?? 0) < reserved - EPSILON && bottom > area.bottom - reserved + EPSILON)
+		) {
+			this.takeBack(area, info, merges, rowMark, footnoteMark, exclusionMark)
+			this.resumeCells(info, pool, resume)
+
+			return this.layRow(
+				area,
+				index,
+				pool,
+				header,
+				continuing,
+				reserves.map(before => reserved - before)
+			)
 		}
 
 		// Kept with stand-ins for fonts still loading (it could not wait for them): its page is laid out again.
 		if (this.flow.suspendable && engine.styles.hasMissing) engine.standIns = true
 
-		const fits = !overflow && top + height <= area.bottom + EPSILON
+		const fits = !overflow && top + height <= limit + EPSILON
 
-		if (this.repeating && (!fits || started.length > 0)) this.cut = true
+		if (this.repeating && (!fits || started.length > 0 || footnotes?.goesOn === true)) this.cut = true
 
 		if (!fits && !header) {
 			const splittable = !props.cantSplit && !exact
@@ -1749,12 +1904,19 @@ export class TableLayout {
 
 				return FlowStatus.OVERFLOW
 			}
+		}
 
+		// Counted again where sideways text is placed.
+		footnotes?.rollback(turnedNotes)
+
+		if (!fits && !header) {
 			if (overflow) {
-				// Split: this part reaches the area's bottom, the rest continues on the next page.
-				height = Math.max(0, area.bottom - top)
+				// Split: this part reaches the notes at the area's bottom (or the end of what it holds, when that passes
+				// them), the rest continues on the next page.
+				height = Math.max(0, Math.max(limit, Math.min(area.bottom, Math.max(...bottoms))) - top)
 				this.keepMerges(area, pool, started)
 				this.layTurned(area, info, index, pool, turned, cellMarks, cellEnds, top, height)
+				this.settleNotes(area, top + height, bottoms)
 				this.drawRow(area, info, index, top, height, true, header)
 				this.y = top + height
 				this.continuing = true
@@ -1782,10 +1944,63 @@ export class TableLayout {
 
 		this.endMerges(area, info, index, top, height)
 		this.endTurnedMerges(area, info, index, top, height)
+		this.settleNotes(area, top + height, bottoms)
 		this.drawRow(area, info, index, top, height, false, header)
 		this.y = top + height
 
 		return FlowStatus.DONE
+	}
+
+	// The end of the text placed in the area by the merges row `info` continues, -Infinity without any. `index`: only of
+	// those running on past that row (it reaches to the end of the others itself).
+	private mergesEnd(area: Area, info: RowInfo, index?: number): number {
+		let end = -Infinity
+
+		for (const { column, continued } of info.slots) {
+			const bottom = this.mergeBottoms[column]
+
+			if (
+				!continued ||
+				bottom === undefined ||
+				this.mergeTokens[column] !== area.token ||
+				this.turnedMerges[column] !== undefined ||
+				(index !== undefined && this.lastOfMerge(index, column))
+			)
+				continue
+
+			end = Math.max(end, Math.min(area.bottom, this.mergeEnd(area, column, bottom)))
+		}
+
+		return end
+	}
+
+	// The row stays, ending at `bottom`: its notes start under it, and under the text of merges running on past it (one
+	// placed before the row: RowNotes' floor).
+	private settleNotes(area: Area, bottom: number, bottoms: readonly number[]): void {
+		if (this.rowNotes?.unsettled === true) this.rowNotes.settle(Math.max(bottom, ...bottoms), area.bottom)
+	}
+
+	// The bottom of the text a merge placed in the area (`bottom`: with the space after its last paragraph).
+	private mergeEnd(area: Area, column: number, bottom: number): number {
+		const part = this.mergeParts[column]
+
+		return part !== undefined && part.token === area.token ? Math.min(bottom, part.end) : bottom
+	}
+
+	// Sets the flows of a split row taken back to go on from where its part began (`resume`: undefined for a row laid
+	// out from its start).
+	private resumeCells(info: RowInfo, pool: BlockFlow[], resume: readonly (FlowSnapshot | null | undefined)[] | undefined): void {
+		if (resume === undefined) return
+
+		info.slots.forEach((slot, k) => {
+			const state = resume[k]
+			const flow = pool[k]
+
+			if (state === undefined || state === null || flow === undefined || slot.continued) return
+
+			this.cellArea.width = this.cellWidth(slot, info)
+			flow.restore(state, this.cellArea)
+		})
 	}
 
 	// Sets `flow` to lay out the cell of `slot` from its start.
@@ -1811,6 +2026,7 @@ export class TableLayout {
 	private turnedArea(area: Area, x: number, y: number, length: number): Area {
 		const cellArea = this.cellArea.copy(area)
 
+		cellArea.footnotes = this.rowNotes
 		cellArea.breaks = false
 		cellArea.inTable = true
 		cellArea.token = nextToken()
@@ -1827,7 +2043,8 @@ export class TableLayout {
 
 	// The length the lines of sideways text in `slot` need, as Word grows the row to fit them: laid out as long as
 	// the page allows (on a page with rows above it, a whole page's height, so that a row that cannot fit moves on),
-	// the room its longest line left over taken off. The trial layout is taken back and the flow set to start over.
+	// the room its longest line left over taken off. Notes on the page keep their room, up to half of it. The trial
+	// layout is taken back but for the notes it added, and the flow set to start over.
 	private measureTurned(
 		area: Area,
 		info: RowInfo,
@@ -1841,22 +2058,27 @@ export class TableLayout {
 		const frame = area.frame
 		const body = frame.height - frame.marginTop - frame.marginBottom
 		const left = area.bottom - top
-		const room = !Number.isFinite(left) ? body : atTop ? left : Math.max(left, body)
+		const footnotes = this.rowNotes
+		const above = Math.max(left - (footnotes?.reserved ?? 0), left / 2)
+		const room = !Number.isFinite(left) ? body : atTop ? above : Math.max(left, body)
 		const length = Math.max(1, room - margins.top - margins.bottom)
 		const mark = page.mark(new OutputMark())
-		const footnotes = area.footnotes?.mark() ?? 0
 		const layouter = this.engine.layouter
 		const outer = layouter.leastFree
+		let free: number
+		let notes: number
 
-		layouter.leastFree = Infinity
-		flow.run(this.turnedArea(area, slot.x + margins.start, top + margins.top, length))
-
-		const free = layouter.leastFree
+		// Notes it added were laid out meanwhile, with lines of their own: measured again now that they are on the page.
+		do {
+			notes = footnotes?.reserved ?? 0
+			layouter.leastFree = Infinity
+			flow.run(this.turnedArea(area, slot.x + margins.start, top + margins.top, length))
+			free = layouter.leastFree
+			page.rollback(mark)
+			this.startCell(flow, slot, info)
+		} while ((footnotes?.reserved ?? 0) > notes)
 
 		layouter.leastFree = outer
-		page.rollback(mark)
-		area.footnotes?.rollback(footnotes)
-		this.startCell(flow, slot, info)
 
 		return free === Infinity ? 0 : Math.min(length, Math.max(0, length - free))
 	}
@@ -2053,6 +2275,37 @@ export class TableLayout {
 		return keep
 	}
 
+	// The row continues a merge begun above it whose content depends on the rows it spans in this area: sideways text
+	// laid out with its last row, text running on, aligned across them or reaching into this row, a clip or diagonal
+	// borders over them. Moved away alone, the row would leave that content lost or outside its cell.
+	private underMerge(area: Area, info: RowInfo): boolean {
+		for (const slot of info.slots) {
+			if (!slot.continued) continue
+
+			const column = slot.column
+
+			if (this.turnedMerges[column] !== undefined || this.mergeFlows[column] !== undefined) return true
+
+			const part = this.mergeParts[column]
+
+			if (part === undefined || part.token !== area.token) continue
+
+			const { vAlign, borders } = part.slot.format.props
+
+			if (
+				part.exact ||
+				vAlign === "center" ||
+				vAlign === "bottom" ||
+				visible(borders.tl2br) !== undefined ||
+				visible(borders.tr2bl) !== undefined ||
+				(this.mergeTokens[column] === area.token && (this.mergeBottoms[column] ?? 0) > this.y + EPSILON)
+			)
+				return true
+		}
+
+		return false
+	}
+
 	// The rows kept with the next that end the table in area `area` (their chain), undefined when it does not end
 	// with any there: they stay with the block after the table (see BlockFlow.keepTableRows).
 	keptRows(area: Area): { readonly placed: number; readonly y: number; readonly top: boolean } | undefined {
@@ -2209,15 +2462,20 @@ export class TableLayout {
 		if (up !== undefined) area.page.addGraphic(PageGraphic.DIAGONAL_UP, decorations.border(up), Layer.TEXT, x, y, width, tall)
 	}
 
+	// Row `index` is the top one of the table on its page: no header rows are repeated above it.
+	private firstOnPage(index: number): boolean {
+		return index === 0 || (this.rowsPlaced === 0 && !this.repeating && !this.underHeaders)
+	}
+
 	// A row of a table with Word's cell spacing (see spacing): the table's fill and outer border around it, and
 	// in it every cell's own fill and four borders, inset by the spacing and shared with no other cell.
 	private drawSpaced(area: Area, info: RowInfo, index: number, top: number, height: number, split: boolean, spacing: number): void {
 		const page = area.page
 		const decorations = this.engine.decorations
 		const table = info.table.props.borders
-		const first = index === 0 || this.rowsPlaced === 0
+		const first = this.firstOnPage(index)
 		const last = index === this.rows.length - 1 || split
-		const next = last ? undefined : this.info(index + 1)
+		const next = last ? undefined : this.rowBelow(index)
 		const bidi = this.direct.props.bidiVisual
 		const line = (border: ResolvedBorder | undefined, x: number, y: number, horizontal: boolean, length: number): void => {
 			if (border === undefined || border.style === "nil" || length <= 0) return
@@ -2255,7 +2513,7 @@ export class TableLayout {
 
 			// A merge's cells join up: no spacing between the rows it spans.
 			const below = next?.slots.find(candidate => candidate.column === slot.column)
-			const merged = below?.continued === true
+			const merged = below?.continued === true && !this.lastRepeated(index)
 			const y = slot.continued ? top : top + spacing
 			const bottom = merged ? top + height : top + height - spacing
 			const own = slot.format.props.shading
@@ -2273,6 +2531,57 @@ export class TableLayout {
 			line(start, bidi ? x + width : x, y, false, bottom - y)
 			line(end, bidi ? x : x + width, y, false, bottom - y)
 		})
+	}
+
+	// The edge between `slot` and the row below (its cells from `first` on), where each of those cells meets it: `draw`
+	// gets one line over grid columns [from, to) for as long as the border stays the same, and none over a merge
+	// running on (`joined`: under repeated header rows it is none of theirs, and does not hide their edge).
+	private sharedEdge(
+		slot: Slot,
+		table: ResolvedTableBorders,
+		below: readonly Slot[],
+		first: number,
+		joined: boolean,
+		draw: (border: ResolvedBorder, from: number, to: number) => void
+	): void {
+		const decorations = this.engine.decorations
+		const borders = slot.format.props.borders
+		const end = slot.column + slot.span
+		let next = first
+		let from = slot.column
+		let at = from
+		let pending: ResolvedBorder | undefined
+
+		while (at < end) {
+			const cell = below[next]
+			let to = end
+			let border: ResolvedBorder | undefined
+
+			if (cell === undefined || cell.column >= end) border = bottomEdge(borders, table, false, undefined)
+			else if (cell.column > at) {
+				border = bottomEdge(borders, table, false, undefined)
+				to = cell.column
+			} else {
+				if (!cell.continued) border = bottomEdge(borders, table, false, cell.format.props.borders)
+				else if (!joined) border = bottomEdge(borders, table, false, undefined)
+
+				to = Math.min(end, cell.column + cell.span)
+				next++
+			}
+
+			border = visible(border)
+
+			if (decorations.border(border) !== decorations.border(pending)) {
+				if (pending !== undefined) draw(pending, from, at)
+
+				from = at
+				pending = border
+			}
+
+			at = to
+		}
+
+		if (pending !== undefined) draw(pending, from, at)
 	}
 
 	private drawRow(area: Area, info: RowInfo, index: number, top: number, height: number, split: boolean, header: boolean): void {
@@ -2313,9 +2622,9 @@ export class TableLayout {
 		const page = area.page
 		const decorations = this.engine.decorations
 		const tableBorders = info.table.props.borders
-		const first = index === 0 || this.rowsPlaced === 0
+		const first = this.firstOnPage(index)
 		const last = index === this.rows.length - 1 || split
-		const next = last ? undefined : this.info(index + 1)
+		const next = last ? undefined : this.rowBelow(index)
 		const bidi = this.direct.props.bidiVisual
 		// Translated from OpenDocument, horizontal borders lie in the room rowMargins gives them: under the line they start
 		// from (`inward` 1), or over it (-1).
@@ -2337,6 +2646,23 @@ export class TableLayout {
 			)
 		}
 
+		// The line of a mid-table edge over grid columns [from, to).
+		const across = (border: ResolvedBorder | undefined, from: number, to: number, y: number): void => {
+			if (to <= from) return
+
+			const box = this.columnBox(from, to)
+
+			line(border, box.x, y, true, box.width, 1)
+		}
+		// The columns the row above covers: its cells drew the edge they share with this row.
+		const above = first ? undefined : this.rowAbove(index)?.slots
+		const lastAbove = above?.[above.length - 1]
+		const aboveFrom = above?.[0]?.column ?? Infinity
+		const aboveTo = lastAbove === undefined ? Infinity : lastAbove.column + lastAbove.span
+		const below = next?.slots
+		// The first cell below not wholly before the slot being drawn.
+		let under = 0
+
 		info.slots.forEach((slot, k) => {
 			const borders = slot.format.props.borders
 			const fill = decorations.shading(cellFill(slot.format.props.shading, info.table.props.shading))
@@ -2355,19 +2681,27 @@ export class TableLayout {
 					-1
 				)
 			} else {
-				if (first && !slot.continued) line(topEdge(borders, tableBorders, index === 0), slot.x, top, true, slot.width, 1)
+				const end = slot.column + slot.span
 
-				const below = next?.slots.find(candidate => candidate.column === slot.column)
+				if (!slot.continued) {
+					if (first) line(topEdge(borders, tableBorders, index === 0), slot.x, top, true, slot.width, 1)
+					else {
+						const open = openEdge(borders, tableBorders)
 
-				if (below === undefined || !below.continued)
-					line(
-						bottomEdge(borders, tableBorders, last, below?.format.props.borders),
-						slot.x,
-						top + height,
-						true,
-						slot.width,
-						last ? -1 : 1
-					)
+						across(open, slot.column, Math.min(end, aboveFrom), top)
+						across(open, Math.max(slot.column, aboveTo), end, top)
+					}
+				}
+
+				if (below === undefined)
+					line(bottomEdge(borders, tableBorders, last, undefined), slot.x, top + height, true, slot.width, last ? -1 : 1)
+				else {
+					for (let cell = below[under]; cell !== undefined && cell.column + cell.span <= slot.column; cell = below[under]) under++
+
+					this.sharedEdge(slot, tableBorders, below, under, !this.lastRepeated(index), (border, from, to) => {
+						across(border, from, to, top + height)
+					})
+				}
 			}
 
 			// The start edge is the right one in a right-to-left table (w:bidiVisual).

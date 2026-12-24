@@ -191,3 +191,41 @@ describe("repeated header rows in a banded table style", () => {
 		editor.dispose()
 	})
 })
+
+describe("a table whose rows' cells do not line up in Mobile view", () => {
+	const side = (name: string, size: number): string => `<w:${name} w:val="single" w:sz="${size}"/>`
+	const own = (name: string, value: string): string => `<w:tcBorders><w:${name} w:val="${value}" w:sz="24"/></w:tcBorders>`
+
+	// Per cell, the widths of its top and bottom borders ("" for none).
+	async function edges(rows: readonly string[]): Promise<string[][]> {
+		const body = `<w:tbl><w:tblPr><w:tblBorders>${side("insideH", 12)}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>${rows.map(row => `<w:tr>${row}</w:tr>`).join("")}</w:tbl><w:p/>`
+		const loaded = await loadDocx(buildDocx({ body }))
+		const part = loaded.model.parts[loaded.model.body?.part ?? -1]
+
+		if (part === undefined) throw new Error("no body")
+
+		const look = tableLook(part, part.kinds.indexOf(Item.Table), 2, loaded.resolver, loaded.store)
+		const edge = (css: string, name: string): string =>
+			(new RegExp(`border-${name}: ([^\\s;]+)`, "u").exec(css)?.[1] ?? "").replace("none", "")
+
+		return look.cells.map(cells => cells.map(css => `${edge(css, "top")}/${edge(css, "bottom")}`))
+	}
+
+	it("draws each cell's own edges there", async () => {
+		const title = cell("title", '<w:gridSpan w:val="2"/>')
+
+		expect(await edges([title, cell("a") + cell("b", own("top", "single"))])).toEqual([["/2px"], ["2px/", "4px/"]])
+		// A border of "nil" hides the edge it meets, a merge running on the edge it crosses.
+		expect(await edges([title, cell("a") + cell("b", own("top", "nil"))])).toEqual([["/2px"], ["2px/", "hidden/"]])
+		expect(await edges([cell("m", '<w:gridSpan w:val="2"/><w:vMerge w:val="restart"/>'), cell("", "<w:vMerge/>") + cell("b")])).toEqual(
+			[["/2px"], ["hidden/", "2px/"]]
+		)
+	})
+
+	it("keeps one line between cells that line up", async () => {
+		expect(await edges([cell("a") + cell("b"), cell("c") + cell("d", own("top", "single"))])).toEqual([
+			["/2px", "/4px"],
+			["/", "/"]
+		])
+	})
+})

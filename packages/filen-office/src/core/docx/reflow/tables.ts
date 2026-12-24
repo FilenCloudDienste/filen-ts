@@ -7,6 +7,7 @@ import {
 	cellItems,
 	endEdge,
 	leadingHeaderRows,
+	openEdge,
 	rowFormat,
 	startEdge,
 	tableRows,
@@ -22,7 +23,8 @@ import { borderCss, fillCss, shadingCss } from "./css"
 // A table's look in the reflowed view as the pages resolve it (layout/table.ts): its style's and its own
 // properties, each row's exceptions, each cell's conditional formatting and its own. Every edge is drawn once,
 // by the cell the pages draw it with (the top of the first row, every cell's bottom, every cell's start edge
-// and the last cell's end edge), where two borders meet the one the pages keep (`heavier`).
+// and the last cell's end edge), where two borders meet the one the pages keep (`heavier`). A cell has one line per
+// side, so where the cells of two rows do not line up each draws its own edge and the collapsed table keeps the wider.
 
 export interface TableLook {
 	// The table's declarations (direction, shading behind its cells).
@@ -43,6 +45,8 @@ interface Slot {
 	readonly format: CellFormat
 	// The grid column it starts at.
 	readonly column: number
+	// The columns it spans, 0 for a cell the view hides.
+	readonly span: number
 	readonly continued: boolean
 }
 
@@ -107,6 +111,16 @@ export function writingMode(value: string | undefined): string {
 
 function edge(side: string, border: ResolvedBorder | undefined): string {
 	return `border-${side}: ${border === undefined || border.style === "nil" ? "none" : (borderCss(border) ?? "none")}`
+}
+
+// An edge met by an edge of its own from the other side: a "nil" hides both, as on the pages.
+function metEdge(side: string, border: ResolvedBorder | undefined): string {
+	return border?.style === "nil" ? `border-${side}: hidden` : edge(side, border)
+}
+
+// The cell among `slots` over the same columns as `slot`.
+function aligned(slots: readonly Slot[] | undefined, slot: Slot): Slot | undefined {
+	return slots?.find(candidate => candidate.column === slot.column && candidate.span === slot.span)
 }
 
 // The look of the table at `item` of `part` (`columns` grid columns) in revision view `view`, kept per part,
@@ -175,17 +189,32 @@ export function tableLook(
 			slots: cellItems(from, row, RevisionView.Markup).map(cell => {
 				const own = store.cellLook(from.document, from.cells.tcPr[from.aux[cell] ?? -1] ?? -1)
 				const { format, span } = cellFormat(resolver, table, own, position, column, columns)
-				const slot = { item: cell, format, column, continued: format.props.vMerge === "continue" }
+				const shows = !hidden(index, cell)
+				const slot = {
+					item: cell,
+					format,
+					column,
+					span: shows ? span : 0,
+					continued: format.props.vMerge === "continue"
+				}
 
-				if (!hidden(index, cell)) column += span
+				if (shows) column += span
 
 				return slot
 			})
 		}
 	})
-	// The rows shown after each row, and the first and last shown.
+	// The rows shown before and after each row, and the first and last shown.
+	const previousShown: (number | undefined)[] = []
 	const nextShown: (number | undefined)[] = []
+	let before: number | undefined
 	let following: number | undefined
+
+	for (const [index, info] of infos.entries()) {
+		previousShown[index] = before
+
+		if (info.shown) before = index
+	}
 
 	for (let index = infos.length - 1; index >= 0; index--) {
 		nextShown[index] = following
@@ -200,6 +229,7 @@ export function tableLook(
 		const after = nextShown[index]
 		const last = after === undefined
 		const next = after === undefined ? undefined : infos[after]
+		const previous = infos[previousShown[index] ?? -1]
 
 		return info.slots.map((slot, k) => {
 			const props = slot.format.props
@@ -211,17 +241,23 @@ export function tableLook(
 			const mode = writingMode(props.textDirection)
 
 			if (mode !== "") out.push(mode)
-			const below = next?.slots.find(candidate => candidate.column === slot.column)
 
-			out.push(
-				edge(
-					"top",
-					(index === firstShown || firstShown === undefined) && !slot.continued ? topEdge(borders, tableBorders, true) : undefined
+			const below = aligned(next?.slots, slot)
+
+			if (index === firstShown || firstShown === undefined)
+				out.push(edge("top", slot.continued ? undefined : topEdge(borders, tableBorders, true)))
+			else if (previous === undefined || aligned(previous.slots, slot) !== undefined) out.push(edge("top", undefined))
+			else out.push(slot.continued ? "border-top: hidden" : metEdge("top", openEdge(borders, tableBorders)))
+
+			if (last || below !== undefined)
+				out.push(
+					edge(
+						"bottom",
+						below?.continued === true ? undefined : bottomEdge(borders, tableBorders, last, below?.format.props.borders)
+					)
 				)
-			)
-			out.push(
-				edge("bottom", below?.continued === true ? undefined : bottomEdge(borders, tableBorders, last, below?.format.props.borders))
-			)
+			else out.push(metEdge("bottom", bottomEdge(borders, tableBorders, false, undefined)))
+
 			out.push(edge("inline-start", startEdge(borders, tableBorders, info.slots[k - 1]?.format.props.borders, k === 0)))
 			out.push(edge("inline-end", k === info.slots.length - 1 ? endEdge(borders, tableBorders) : undefined))
 

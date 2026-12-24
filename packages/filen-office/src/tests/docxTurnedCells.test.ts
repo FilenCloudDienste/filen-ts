@@ -18,6 +18,7 @@ import { FRAGMENT_INTS, FragmentFlag } from "@filen/office/core/text"
 import { writingMode } from "../core/docx/reflow/tables"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { layOut, pageLines } from "./layoutFixtures"
+import { editedLayout, pageDigest, savedDigest } from "./pagedFixtures"
 
 // Letter paper, 1 in margins: a 624 x 864 px text area; Times New Roman 10 pt without a styles part.
 const SECTION =
@@ -228,6 +229,57 @@ describe("sideways text in table cells", () => {
 		expect(lines[0]?.top ?? 0).toBeGreaterThan(lines[1]?.top ?? 0)
 		// One fragment per East Asian character (seven), the Latin words lying with the line.
 		expect(upright).toBe(7)
+	})
+})
+
+describe("sideways cells merged over rows on several pages", () => {
+	// Groups of 20 rows beside a sideways label merged down each: the third runs over the first page's end.
+	const grouped = (direction: string): Uint8Array =>
+		buildDocx({
+			body:
+				table(
+					Array.from({ length: 70 }, (_, k) => {
+						const merge = `<w:vMerge${k % 20 === 0 ? ' w:val="restart"' : ""}/><w:textDirection w:val="${direction}"/>`
+
+						return `<w:tr>${cell(p(k % 20 === 0 ? `label${k / 20}` : ""), merge)}${cell(p(`row${k}`))}</w:tr>`
+					}).join("")
+				) + SECTION
+		})
+	const labels = (result: DocumentLayout, page: number): string[] =>
+		pageLines(result, page)
+			.map(line => line.text)
+			.filter(text => text.startsWith("label"))
+
+	it.each(["btLr", "tbRl"])(
+		"keep their text through edits on the page the merge ends on and of the text itself (%s)",
+		async direction => {
+			const edited = await editedLayout(grouped(direction))
+
+			expect(edited.layout.pages.length).toBe(2)
+			expect(labels(edited.layout, 1)).toEqual(["label2", "label3"])
+
+			for (const text of ["row59", "row65", "label2"]) {
+				let at = -1
+
+				edited.session.state.doc.descendants((node, pos) => {
+					if (node.isText && node.text === text) at = pos + text.length
+				})
+				expect(at).toBeGreaterThan(0)
+				await edited.edit(edited.session.state.tr.insertText("x", at))
+				expect(pageDigest(edited.layout)).toEqual(await savedDigest(await edited.save()))
+			}
+
+			expect(labels(edited.layout, 1)).toEqual(["label2x", "label3"])
+		}
+	)
+
+	it("keep their text on a page laid out again after it was evicted", async () => {
+		const result = await layOut(grouped("btLr"))
+
+		for (const page of [0, 1]) expect(result.evict(page)?.resident).toBe(false)
+
+		result.restore(1, 1)
+		expect(labels(result, 1)).toEqual(["label2", "label3"])
 	})
 })
 
