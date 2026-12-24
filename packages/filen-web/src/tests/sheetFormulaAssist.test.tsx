@@ -5,10 +5,10 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { preview } from "@/locales/en/preview"
-import { goTo, openViewer as openSheetViewer, stubSheetCanvas, typeInBar } from "@/tests/support/sheetViewerHarness"
+import { bar, goTo, openViewer as openSheetViewer, stubSheetCanvas, typeInBar } from "@/tests/support/sheetViewerHarness"
 
 // The function suggestions and the call's syntax under the editor a formula is typed in: tied to that editor for a
-// screen reader, and shown above it where they would cover what is below the grid.
+// screen reader, shown above it where they would cover what is below the grid and moved in from the window's right edge.
 
 vi.mock("@/providers/themeProvider", async importOriginal =>
 	(await import("@/tests/support/sheetViewerHarness")).themeProviderMock(await importOriginal<object>())
@@ -43,6 +43,13 @@ async function openViewer(
 
 function rect(top: number, bottom: number, left = 0): DOMRect {
 	return { top, bottom, left, right: left + 100, width: 100, height: bottom - top, x: left, y: top, toJSON: () => ({}) }
+}
+
+// The suggestions shown, the chosen one marked.
+function shownSuggestions(): string[] {
+	return screen
+		.queryAllByRole("option")
+		.map(option => `${option.getAttribute("aria-selected") === "true" ? "*" : ""}${option.textContent}`)
 }
 
 describe("function suggestions", () => {
@@ -133,5 +140,80 @@ describe("function suggestions", () => {
 		await waitFor(() => {
 			expect(hint.parentElement?.style.transform).toBe("translate(40px, 338px)")
 		})
+	})
+
+	it("stay in the window beside its right edge, and off screen with an editor parked there", async () => {
+		await openViewer()
+		await goTo("B2")
+
+		const input = bar()
+		const place = vi.spyOn(input, "getBoundingClientRect").mockReturnValue(rect(10, 30, window.innerWidth - 70))
+
+		vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(256)
+		await typeInBar("=sumi")
+
+		const box = (await screen.findByRole("listbox", { name: preview.previewSheetFormulaSuggestions })).parentElement
+
+		expect(box?.style.transform).toBe(`translate(${String(window.innerWidth - 256 - 8)}px, 32px)`)
+
+		place.mockReturnValue(rect(10, 30, -9999))
+		fireEvent(window, new Event("resize"))
+		expect(box?.style.transform).toBe("translate(-9999px, 32px)")
+	})
+
+	it("start on the first row in a new entry, whatever was chosen for the same word in the last one", async () => {
+		await openViewer()
+		await goTo("B2")
+
+		const input = await typeInBar("=su")
+
+		await waitFor(() => {
+			expect(shownSuggestions()[0]).toMatch(/^\*/)
+		})
+
+		const first = shownSuggestions()
+
+		fireEvent.keyDown(input, { key: "ArrowDown" })
+		await waitFor(() => {
+			expect(shownSuggestions()[1]).toMatch(/^\*/)
+		})
+		fireEvent.keyDown(input, { key: "Tab" })
+		await waitFor(() => {
+			expect(input.value).toMatch(/^=SU.*\($/)
+		})
+		fireEvent.keyDown(input, { key: "Escape" })
+		await waitFor(() => {
+			expect(bar().value).toBe("")
+		})
+
+		await goTo("B3")
+		await typeInBar("=su")
+		await waitFor(() => {
+			expect(shownSuggestions()).toEqual(first)
+		})
+	})
+
+	it("show again in a new entry after Escape closed the list in the last one, in the same cell too", async () => {
+		await openViewer()
+		await goTo("B2")
+
+		for (const next of ["B2", "B3", "B3"]) {
+			const input = await typeInBar("=su")
+
+			await waitFor(() => {
+				expect(shownSuggestions()).not.toEqual([])
+			})
+			// The first Escape closes the list, the second the entry.
+			fireEvent.keyDown(input, { key: "Escape" })
+			await waitFor(() => {
+				expect(shownSuggestions()).toEqual([])
+			})
+			expect(input.value).toBe("=su")
+			fireEvent.keyDown(input, { key: "Escape" })
+			await waitFor(() => {
+				expect(bar().value).toBe("")
+			})
+			await goTo(next)
+		}
 	})
 })

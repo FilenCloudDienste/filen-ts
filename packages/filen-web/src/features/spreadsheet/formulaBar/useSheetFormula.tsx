@@ -112,6 +112,9 @@ export function useSheetFormula({
 	const [dismissed, setDismissed] = useState<string | null>(null)
 	const pointed = useRef<Pointed | null>(null)
 	const { model, editing } = grid
+	// The cell the entry is open in: its own sheet, as another may be shown to point there.
+	const opened = editing === null ? null : `${String(editing.sheet)}:${String(editing.row)}:${String(editing.col)}`
+	const [entered, setEntered] = useState(opened)
 	const text = editing?.text ?? ""
 	const context = editing === null ? null : formulaContext(text, caret.caret, locale.argument)
 	const word = context?.word ?? null
@@ -122,6 +125,17 @@ export function useSheetFormula({
 		made.word === wordKey ? Math.min(made.index, Math.max(0, suggestions.length - 1)) : 0
 	const choice = choiceIn(chosen)
 	const sheetName = (sheet: number | undefined): string => grid.sheets.find(entry => entry.id === sheet)?.name ?? ""
+
+	// The list's choice and dismissal, and the reference pointed at, end with their entry.
+	if (entered !== opened) {
+		setEntered(opened)
+		setChosen({ word: "", index: 0 })
+		setDismissed(null)
+	}
+
+	useEffect(() => {
+		pointed.current = null
+	}, [opened])
 
 	// A text entry completes from the column's entries (formulaBar/autoComplete.ts).
 	useEntryAutoComplete({ model, session: handle.session, canEdit, editing })

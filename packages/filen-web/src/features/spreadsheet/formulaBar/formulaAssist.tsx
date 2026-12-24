@@ -5,6 +5,9 @@ import { argumentAt, sheetFunction, signatureParts, type FormulaCall, type Sheet
 import type { SheetGridHandle } from "@filen/office/react/sheet"
 import { cn } from "@filen/shared"
 
+// Kept free between the box and the window's right edge.
+const EDGE_GAP = 8
+
 function optionId(list: string, index: number): string {
 	return `${list}-${String(index)}`
 }
@@ -12,8 +15,9 @@ function optionId(list: string, index: number): string {
 // What typing a formula offers under the editor: the function names the word typed could become (Tab takes the one
 // chosen, a click any) and the syntax of the call the caret is in, its current argument in bold. Placed under the
 // editor typed in (the cell's or the formula bar's), above it where the box would cover what is below the grid (the
-// sheet tabs), and again whenever the grid draws a frame (a scroll moves the cell's editor). The editor is tied to the
-// list (aria-controls, aria-activedescendant), so a screen reader announces the suggestion chosen.
+// sheet tabs) and moved in from the window's right edge, and again whenever the grid draws a frame (a scroll moves the
+// cell's editor). The editor is tied to the list (aria-controls, aria-activedescendant), so a screen reader announces the
+// suggestion chosen.
 export function FormulaAssist({
 	editor,
 	gridRef,
@@ -49,8 +53,11 @@ export function FormulaAssist({
 		const below = rect.bottom + 2
 		const above = rect.top - 2 - height
 		const top = below + height > limit && above >= 0 ? above : below
+		const room = window.innerWidth - box.offsetWidth - EDGE_GAP
+		// The grid parks the editor off screen while its cell is out of view: the box stays there with it.
+		const left = rect.right <= 0 ? rect.left : Math.max(0, Math.min(rect.left, room))
 
-		box.style.transform = `translate(${String(Math.round(rect.left))}px, ${String(Math.round(top))}px)`
+		box.style.transform = `translate(${String(Math.round(left))}px, ${String(Math.round(top))}px)`
 	}
 
 	useLayoutEffect(place)
