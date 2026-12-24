@@ -55,12 +55,19 @@ interface UsePreviewSaveParams {
 	contentRef: RefObject<TextBuffer | null>
 	mountedRef: RefObject<boolean>
 	currentSlotRef: RefObject<string | null>
+	// The overlay's per-slot overrides (keyed by each slot's frozen uuid), as they stand now.
+	savedRef: RefObject<ReadonlyMap<string, DriveItem>>
 	remote: ReturnType<typeof usePreviewRemoteChanges>
 	readSaveEdits: (auto: boolean, explain: boolean) => Promise<PreviewSaveEdits | null>
 	commitSaved: (frozenUuid: string, item: DriveItem, ownSave?: boolean) => void
 	exitImageEdit: () => void
 	setLockedReadOnly: Dispatch<SetStateAction<{ forUuid: string } | null>>
 	setSavedReadAs: Dispatch<SetStateAction<{ forUuid: string; versionUuid: string; encoding: string } | null>>
+}
+
+// What a save uploads over, or the new file beside it.
+function writtenTo(item: DriveItem, newFile: { item: DriveItem; name: string } | null): { item: DriveItem; asNewFile?: string } {
+	return newFile === null ? { item } : { item: newFile.item, asNewFile: newFile.name }
 }
 
 // The preview overlay's (PreviewOverlay) saves of the slot on screen: the text, spreadsheet, Word document, deck and
@@ -83,6 +90,7 @@ export function usePreviewSave({
 	contentRef,
 	mountedRef,
 	currentSlotRef,
+	savedRef,
 	remote,
 	readSaveEdits,
 	commitSaved,
@@ -159,15 +167,30 @@ export function usePreviewSave({
 		return saving || inFlightRef.current !== null
 	}
 
+	// Whether the slot (`targetRawItem`) still shows the file a save started from: a copy of it may have opened there
+	// meanwhile (Save as .xlsx), which the save's end leaves alone. A rename, move or favorite keeps the uuid.
+	function stillShown(targetItem: DriveItem, targetRawItem: DriveItem): boolean {
+		const frozenUuid = targetRawItem.data.uuid
+
+		return (savedRef.current.get(frozenUuid)?.data.uuid ?? frozenUuid) === targetItem.data.uuid
+	}
+
+	// A deleted file's edits saved as a new file, whose name may not be the one on screen.
+	function sayNewFile(newFile: { name: string } | null): void {
+		if (newFile !== null) {
+			toast.success(t("previewSavedAsNewFile", { name: newFile.name }))
+		}
+	}
+
 	// A save that failed says why; one whose parent can never resolve (isUnresolvableParentError) leaves the slot
-	// (frozen uuid) read-only, as retrying can never succeed.
-	function saveFailed(dto: ErrorDTO, frozenUuid: string): void {
+	// read-only, as retrying can never succeed.
+	function saveFailed(dto: ErrorDTO, targetItem: DriveItem, targetRawItem: DriveItem): void {
 		setSaving(false)
 		settleRemote(null)
 		toast.error(errorLabel(dto))
 
-		if (isUnresolvableParentError(dto)) {
-			setLockedReadOnly({ forUuid: frozenUuid })
+		if (isUnresolvableParentError(dto) && stillShown(targetItem, targetRawItem)) {
+			setLockedReadOnly({ forUuid: targetRawItem.data.uuid })
 			toast.warning(t("previewReadOnlyAfterSaveFailure"))
 		}
 	}
@@ -245,6 +268,23 @@ export function usePreviewSave({
 
 	// True when the save went through.
 	async function saveNow(targetItem: DriveItem, targetRawItem: DriveItem, auto: boolean): Promise<boolean> {
+		// The file was deleted elsewhere and its edits kept: they go into a new file. Named before the edits are read, so a
+		// deck's session never waits on it.
+		const naming = remote.newFileForGone(targetRawItem.data.uuid, targetItem)
+		let newFile: { item: DriveItem; name: string } | null = null
+
+		if (naming !== null) {
+			const named = await naming
+
+			if ("dto" in named) {
+				saveFailed(named.dto, targetItem, targetRawItem)
+
+				return false
+			}
+
+			newFile = named
+		}
+
 		// An editor that refused to write its file (its own check failed) says why.
 		const edits = await readSaveEdits(auto, true).catch((e: unknown) => {
 			if (e instanceof SaveRefusedError) {
@@ -274,7 +314,7 @@ export function usePreviewSave({
 		}
 
 		if ("kind" in edits) {
-			return await savePresentation(edits, targetItem, targetRawItem)
+			return await savePresentation(edits, targetItem, targetRawItem, newFile)
 		}
 
 		const content = edits.bytes
@@ -290,13 +330,13 @@ export function usePreviewSave({
 				patchListing: driveListingQueryUpdate,
 				rootUuid: currentRootUuid()
 			},
-			{ item: targetItem, content }
+			{ content, ...writtenTo(targetItem, newFile) }
 		)
 
 		phase("uploaded", { status: outcome.status })
 
 		if (outcome.status === "error") {
-			saveFailed(outcome.dto, targetRawItem.data.uuid)
+			saveFailed(outcome.dto, targetItem, targetRawItem)
 
 			return false
 		}
@@ -317,8 +357,10 @@ export function usePreviewSave({
 
 		setSaving(false)
 
+		const shown = stillShown(targetItem, targetRawItem)
+
 		// Text saved in a codepage: the version it made reads in that codepage.
-		if (edits.encoding !== undefined) {
+		if (shown && edits.encoding !== undefined) {
 			const encoding = edits.encoding
 
 			setSavedReadAs(
@@ -328,12 +370,15 @@ export function usePreviewSave({
 
 		// Keyed by the FROZEN slot uuid (targetRawItem), never targetItem's own uuid — see `saved`'s own
 		// comment on why that's what makes a chained re-save of the same slot collapse onto one entry.
-		commitSaved(targetRawItem.data.uuid, outcome.item, true)
+		if (shown) {
+			commitSaved(targetRawItem.data.uuid, outcome.item, true)
+		}
+
 		// A cut of the file now moves the saved version, not the one archived under the old uuid.
 		followClipboardItem(outcome.item, targetItem.data.uuid)
 
 		// A text editor was read-only through the upload, so it holds exactly what was saved.
-		if (edits.commit === null) {
+		if (shown && edits.commit === null) {
 			// The remounted viewer re-seeds this itself when it mounts an editor; markdown returns in
 			// RENDERED mode and mounts none, so a stale buffer would otherwise stay readable to a second save.
 			dropPreviewBuffer(contentRef)
@@ -341,6 +386,7 @@ export function usePreviewSave({
 
 		// Last, so a version saved elsewhere after this one is judged against it.
 		settleRemote(outcome.item)
+		sayNewFile(newFile)
 
 		return true
 	}
@@ -403,7 +449,7 @@ export function usePreviewSave({
 		const outcome = written.outcome
 
 		if (outcome.status === "error") {
-			saveFailed(outcome.dto, targetRawItem.data.uuid)
+			saveFailed(outcome.dto, targetItem, targetRawItem)
 
 			return false
 		}
@@ -416,7 +462,11 @@ export function usePreviewSave({
 		}
 
 		setSaving(false)
-		commitSaved(targetRawItem.data.uuid, outcome.item, true)
+
+		if (stillShown(targetItem, targetRawItem)) {
+			commitSaved(targetRawItem.data.uuid, outcome.item, true)
+		}
+
 		followClipboardItem(outcome.item, targetItem.data.uuid)
 		splicePhotoSave(targetItem.data.uuid, outcome.item, "replace")
 		exitImageEdit()
@@ -481,7 +531,12 @@ export function usePreviewSave({
 	// A deck's save: the session streams the package to the upload over a port while it reads the old file; once the
 	// upload made the new file, the session moves onto it (commit), so a drive without versioning deleting the old one
 	// never leaves it reading a file that is gone. The editor stays mounted (bodyKey) with its history.
-	async function savePresentation(edits: PresentationSaveEdits, targetItem: DriveItem, targetRawItem: DriveItem): Promise<boolean> {
+	async function savePresentation(
+		edits: PresentationSaveEdits,
+		targetItem: DriveItem,
+		targetRawItem: DriveItem,
+		newFile: { item: DriveItem; name: string } | null
+	): Promise<boolean> {
 		// No upload at all unless the session is going to write (an untouched or fully undone deck, a refusal).
 		const writes = await Promise.race([
 			edits.announced,
@@ -519,7 +574,7 @@ export function usePreviewSave({
 				rootUuid: currentRootUuid()
 			},
 			{
-				item: targetItem,
+				...writtenTo(targetItem, newFile),
 				// A PDF knows its file's exact size before the upload.
 				content: { port: edits.port, ...(edits.size === undefined ? {} : { size: edits.size }) },
 				...(edits.times === undefined ? {} : { times: edits.times })
@@ -563,7 +618,7 @@ export function usePreviewSave({
 
 		if (outcome.status === "error") {
 			void edits.abandon?.()
-			saveFailed(outcome.dto, targetRawItem.data.uuid)
+			saveFailed(outcome.dto, targetItem, targetRawItem)
 
 			return false
 		}
@@ -573,9 +628,14 @@ export function usePreviewSave({
 			log.error("preview", "moving the presentation onto its saved file failed", e)
 		})
 		setSaving(false)
-		commitSaved(targetRawItem.data.uuid, outcome.item, true)
+
+		if (stillShown(targetItem, targetRawItem)) {
+			commitSaved(targetRawItem.data.uuid, outcome.item, true)
+		}
+
 		followClipboardItem(outcome.item, targetItem.data.uuid)
 		settleRemote(outcome.item)
+		sayNewFile(newFile)
 
 		return true
 	}

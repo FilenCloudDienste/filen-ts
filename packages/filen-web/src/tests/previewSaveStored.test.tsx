@@ -37,7 +37,11 @@ import { clearPreviewCache, getPreviewBytes, loadPreviewBytes } from "@/features
 
 const SCOPE = "scope"
 const CREATED = 1_600_000_000_000n
-const IDLE_REMOTE = { saveStarted: () => undefined, saveSettled: () => undefined } as unknown as ReturnType<typeof usePreviewRemoteChanges>
+const IDLE_REMOTE = {
+	saveStarted: () => undefined,
+	saveSettled: () => undefined,
+	newFileForGone: () => null
+} as unknown as ReturnType<typeof usePreviewRemoteChanges>
 const IMAGE_TARGET = { kind: "inPlace", mime: "image/png" } as const
 
 function uuidOf(version: number): DriveItem["data"]["uuid"] {
@@ -96,6 +100,7 @@ function useOverlay(readSaveEdits: () => Promise<PreviewSaveEdits | null>, editi
 			contentRef: { current: null },
 			mountedRef: { current: true },
 			currentSlotRef: { current: null },
+			savedRef: { current: new Map() },
 			remote: IDLE_REMOTE,
 			readSaveEdits,
 			commitSaved: (_frozenUuid, saved) => {

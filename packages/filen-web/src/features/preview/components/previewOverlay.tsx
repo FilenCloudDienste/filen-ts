@@ -877,7 +877,8 @@ export function PreviewOverlay({
 		}
 
 		if (spreadsheetRef.current !== null) {
-			return await spreadsheetRef.current({ auto })
+			// Edits read for a new file (never with `explain`): the slot shows another file or version once it is stored.
+			return await spreadsheetRef.current({ auto, leaving: !explain })
 		}
 
 		if (docxRef.current !== null) {
@@ -972,6 +973,7 @@ export function PreviewOverlay({
 		contentRef,
 		mountedRef,
 		currentSlotRef,
+		savedRef,
 		remote,
 		readSaveEdits,
 		commitSaved,
@@ -1103,7 +1105,7 @@ export function PreviewOverlay({
 
 	// Another file in this slot (File ▸ New presentation, New document from template, made by `make` once allowed) drops
 	// the buffer: asked about first like close/prev/next, so nothing is made when the user keeps the edits; also asked
-	// while a save is in flight, whose own commit would put the saved file back in the slot.
+	// while a save is in flight, as edits made during it, or a save that fails, would be lost with the buffer.
 	function requestReplace(make: PreviewReplaceMake): void {
 		if (rawDriveItem === undefined) {
 			return
