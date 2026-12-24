@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest"
-import type { ItemRec } from "@filen/shared/videos"
+import { itemKey, type ItemRec } from "@filen/shared/videos"
 import { planStart } from "@/features/videos/lib/player/resume.logic"
 import {
 	adjacentEpisode,
 	allEpisodes,
+	anyVersionPlayed,
 	episodeCode,
 	locateInStack,
 	nextUnwatchedInSeason,
 	pickVersion,
 	rememberedLanguages,
+	replacementTarget,
 	resolveWatchTarget,
 	stackProgress
 } from "@/features/videos/lib/player/watchTarget.logic"
@@ -151,6 +153,83 @@ describe("watch targets", () => {
 		expect(nextUnwatchedInSeason(episodes, last, target => target.key === "s1e1")).toBeNull()
 	})
 
+	it("counts an episode as watched when any of its versions was", () => {
+		const watched: ItemRec = { w: { t: 1, d: "dev", pl: true, pc: 1 } }
+		const doc = { items: { [itemKey("s1e1-720")]: watched } }
+		const episodes = allEpisodes(SERIES, null)
+
+		expect(episodes.map(target => [target.key, anyVersionPlayed(doc, target)])).toEqual([
+			["s1e1", true],
+			["s1e2", false],
+			["s2e1", false],
+			["sp1", false]
+		])
+
+		const last = episodes[1]
+
+		if (last === undefined) {
+			throw new Error("no second episode")
+		}
+
+		expect(nextUnwatchedInSeason(episodes, last, target => anyVersionPlayed(doc, target))).toBeNull()
+
+		const movie: VideoTitleDetail = {
+			kind: "movie",
+			title: title("m", "movie", "hd"),
+			versions: [{ label: "", parts: [part("hd")] }],
+			extras: [],
+			nfo: null
+		}
+		const target = resolveWatchTarget(movie, null)
+
+		expect(target === null ? null : anyVersionPlayed({ items: { [itemKey("hd")]: watched } }, target)).toBe(true)
+	})
+
+	// The one that ended was removed from the library while it played: what followed it has its place in the order.
+	it("offers the episode that followed one no longer in the season", () => {
+		const season = { number: 1, dirUuid: "s1", poster: null, backdrop: null, nfo: null }
+		const show = (numbers: number[]): VideoTitleDetail => ({
+			kind: "series",
+			title: title("series-dir", "series", null),
+			seasons: [{ ...season, episodes: numbers.map(number => episode(1, number, { "": [`e${String(number)}`] })) }],
+			extras: [],
+			nfo: null
+		})
+		const ended = resolveWatchTarget(show([1, 2, 3, 4]), "e2")
+
+		if (ended === null) {
+			throw new Error("no ended episode")
+		}
+
+		expect(nextUnwatchedInSeason(allEpisodes(show([1, 2, 3, 4]), null), ended, () => false)?.key).toBe("e3")
+		expect(nextUnwatchedInSeason(allEpisodes(show([1, 3, 4]), null), ended, () => false)?.key).toBe("e3")
+	})
+
+	it.each([
+		["numbered", (number: number) => episode(1, number, { "": [`e${String(number)}`] })],
+		["dated", (number: number) => ({ ...episode(1, 0, { "": [`e${String(number)}`] }), date: 20250100 + number })]
+	] as const)("offers the %s episode that followed one that left with others of its season", (_, build) => {
+		const show = (numbers: number[]): VideoTitleDetail => ({
+			kind: "series",
+			title: title("series-dir", "series", null),
+			seasons: [{ number: 1, dirUuid: "s1", poster: null, backdrop: null, nfo: null, episodes: numbers.map(build) }],
+			extras: [],
+			nfo: null
+		})
+		const next = (numbers: number[]): string | undefined => {
+			const ended = resolveWatchTarget(show([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), "e5")
+
+			return ended === null ? undefined : nextUnwatchedInSeason(allEpisodes(show(numbers), null), ended, () => false)?.key
+		}
+
+		expect(next([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).toBe("e6")
+		expect(next([1, 2, 3, 4, 6, 7, 8, 9, 10])).toBe("e6")
+		expect(next([1, 2, 3, 6, 7, 8, 9, 10])).toBe("e6")
+		expect(next([6, 7, 8, 9, 10])).toBe("e6")
+		// Back at the start once nothing follows it.
+		expect(next([1, 2, 3])).toBe("e1")
+	})
+
 	it("resolves movies by version and extras by file", () => {
 		const movie: VideoTitleDetail = {
 			kind: "movie",
@@ -167,6 +246,41 @@ describe("watch targets", () => {
 		expect(resolveWatchTarget(movie, "cd2")?.parts.map(entry => entry.file.stableUuid)).toEqual(["cd1", "cd2"])
 		expect(resolveWatchTarget(movie, "uhd")?.versionLabel).toBe("4K")
 		expect(resolveWatchTarget(movie, "trailer")).toMatchObject({ key: "trailer", kind: "extra", itemClass: "extra" })
+	})
+
+	it("replaces an item whose file is gone by what the title has of the same movie or episode", () => {
+		const film = (...labels: string[]): VideoTitleDetail => ({
+			kind: "movie",
+			title: title("m", "movie", labels[0] ?? null),
+			versions: labels.map(label => ({ label, parts: [part(label)] })),
+			extras: [{ part: part("trailer"), title: "Trailer", type: "trailer" }],
+			nfo: null
+		})
+		const old = resolveWatchTarget(film("old"), "old")
+		const trailer = resolveWatchTarget(film("old"), "trailer")
+		const s1e2 = resolveWatchTarget(SERIES, "s1e2-720")
+
+		if (old === null || trailer === null || s1e2 === null) {
+			throw new Error("not resolved")
+		}
+
+		expect(replacementTarget(film("new", "old"), old)).toBeNull()
+		expect(replacementTarget(film("new"), old)?.key).toBe("new")
+		expect(replacementTarget({ ...film("old"), extras: [] } as VideoTitleDetail, trailer)).toBeNull()
+
+		const without = (episodes: VideoEpisodeView[]): VideoTitleDetail => ({
+			kind: "series",
+			title: title("series-dir", "series", "s1e1"),
+			seasons: [{ number: 1, dirUuid: "s1", poster: null, backdrop: null, nfo: null, episodes }],
+			extras: [],
+			nfo: null
+		})
+
+		expect(replacementTarget(SERIES, s1e2)).toBeNull()
+		expect(replacementTarget(without([episode(1, 1, { "720p": ["s1e1"] })]), s1e2)).toBeNull()
+		expect(
+			replacementTarget(without([episode(1, 1, { "720p": ["s1e1"] }), episode(1, 2, { "1080p": ["a"], "720p": ["b"] })]), s1e2)?.key
+		).toBe("b")
 	})
 
 	it("falls back to a version that can be played, not to the first when that one can't", () => {

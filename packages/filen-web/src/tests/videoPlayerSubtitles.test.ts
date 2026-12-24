@@ -19,6 +19,7 @@ import {
 	embeddedTrackNumber,
 	restoreSubtitleTrack,
 	subtitleChoiceFor,
+	subtitleTrackToShow,
 	subtitleTracksOf
 } from "@/features/videos/lib/player/subtitles.logic"
 import type { VideoPartView } from "@/workers/videoIndex/view.logic"
@@ -270,6 +271,41 @@ describe("subtitle choices", () => {
 		expect(resolveSubtitleChoice({ ...base, choice: { kind: "off" }, remembered: null })).toBeNull()
 	})
 
+	it("leaves what depends on the file's own tracks and audio open until the file is probed", () => {
+		const base = {
+			choice: { kind: "auto" } as const,
+			tracks: subtitleTracksOf(PART, null),
+			userLanguages: ["en"],
+			audioLang: null,
+			remembered: null
+		}
+
+		expect(resolveSubtitleChoice({ ...base, probed: false })).toBeNull()
+		expect(resolveSubtitleChoice({ ...base, choice: { kind: "track", id: "e:3" }, probed: false })).toBeNull()
+		expect(
+			resolveSubtitleChoice({
+				...base,
+				choice: { kind: "track", id: "e:3" },
+				remembered: decodeRememberedSubtitle("en"),
+				probed: false
+			})
+		).toBeNull()
+		expect(resolveSubtitleChoice({ ...base, remembered: decodeRememberedSubtitle("ja"), probed: false })).toBeNull()
+		expect(resolveSubtitleChoice({ ...base, remembered: "none", probed: false })).toBeNull()
+		expect(resolveSubtitleChoice({ ...base, choice: { kind: "off" }, probed: false })).toBeNull()
+		// Probed audio that states no language is not the same as audio not probed yet.
+		expect(resolveSubtitleChoice({ ...base, probed: true })?.id).toBe("s:en")
+	})
+
+	it("shows a picked or remembered sidecar without waiting for the probe", () => {
+		const base = { tracks: subtitleTracksOf(PART, null), userLanguages: ["en"], audioLang: null, probed: false }
+
+		expect(resolveSubtitleChoice({ ...base, choice: { kind: "track", id: "s:en" }, remembered: null })?.id).toBe("s:en")
+		expect(resolveSubtitleChoice({ ...base, choice: { kind: "auto" }, remembered: decodeRememberedSubtitle("ger|f") })?.id).toBe(
+			"s:de-forced"
+		)
+	})
+
 	it("remembers a choice as language and flags, never as an index", () => {
 		const forced = tracks.find(track => track.forced) ?? null
 
@@ -367,6 +403,31 @@ describe("subtitle toggling and per-item choice", () => {
 		expect(restoreSubtitleTrack(nextEpisode, english)?.id).toBe("s:en-2")
 		expect(restoreSubtitleTrack(nextEpisode, tracks.find(track => track.id === "s:de-forced") ?? null)).toBeNull()
 		expect(restoreSubtitleTrack(tracks, null)).toBeNull()
+	})
+
+	it("C shows the first track in a user language when there is none to bring back, a forced one last", () => {
+		expect(subtitleTrackToShow(tracks, null, ["en-US"])?.id).toBe("s:en")
+		expect(subtitleTrackToShow(tracks, null, ["de"])?.id).toBe("s:de-forced")
+		expect(subtitleTrackToShow(tracks, null, ["fr"])).toBeNull()
+		expect(subtitleTrackToShow(tracks, tracks.find(track => track.id === "s:de-forced") ?? null, ["en"])?.id).toBe("s:de-forced")
+
+		const forcedFirst = subtitleTracksOf(
+			{
+				...PART,
+				subtitles: ["signs", "full"].map(name => ({
+					file: file(name),
+					format: "srt",
+					language: "en",
+					forced: name === "signs",
+					sdh: false,
+					isDefault: false,
+					title: ""
+				}))
+			},
+			null
+		)
+
+		expect(subtitleTrackToShow(forcedFirst, null, ["en"])?.id).toBe("s:full")
 	})
 
 	it("a choice holds for its item only; the next one starts from Smart", () => {

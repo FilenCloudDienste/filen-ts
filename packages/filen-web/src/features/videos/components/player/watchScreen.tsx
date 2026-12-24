@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import type { TFunction } from "i18next"
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate, useRouter } from "@tanstack/react-router"
 import { ChevronRightIcon, ListVideoIcon } from "lucide-react"
-import { itemKey, mergeSegments, segmentsFromChapters, type CueStore, type SegmentKind, type SkipSegment } from "@filen/shared/videos"
+import {
+	itemKey,
+	mergeSegments,
+	segmentsFromChapters,
+	type CueStore,
+	type SegmentKind,
+	type SkipSegment,
+	type VideoProbe
+} from "@filen/shared/videos"
 import { formatSecondsToMediaClock } from "@filen/shared"
 import { Button } from "@/components/ui/button"
 import { VideoStage } from "@/components/media/video/videoStage"
@@ -31,7 +39,7 @@ import { videoLibrary } from "@/features/videos/lib/index"
 import { watchState } from "@/features/videos/lib/watchState"
 import { probeService } from "@/features/videos/lib/probeService"
 import { PROBE_RANK } from "@/features/videos/lib/probeService.logic"
-import { PlayerController } from "@/features/videos/lib/player/playerController"
+import { PlayerController, type PlayerPhase } from "@/features/videos/lib/player/playerController"
 import { RESUME_PILL_MS } from "@/features/videos/lib/player/resume.logic"
 import { cancelPrewarm, prewarmPlayback } from "@/lib/media/playback/sources"
 import { playbackEnvironment } from "@/lib/media/playback/capabilities"
@@ -46,9 +54,11 @@ import {
 import {
 	adjacentEpisode,
 	allEpisodes,
+	anyVersionPlayed,
 	episodeCode,
 	nextUnwatchedInSeason,
 	rememberedLanguages,
+	replacementTarget,
 	resolveWatchTarget,
 	type WatchItemTarget
 } from "@/features/videos/lib/player/watchTarget.logic"
@@ -59,8 +69,8 @@ import {
 	resolveSubtitleChoice,
 	subtitleTracksOf,
 	embeddedTrackNumber,
-	restoreSubtitleTrack,
 	subtitleChoiceFor,
+	subtitleTrackToShow,
 	type ItemSubtitleChoice,
 	type PlayerSubtitleTrack,
 	type SmiClasses,
@@ -74,7 +84,7 @@ import { audioTrackNotice, subtitleTrackNotice } from "@/features/videos/lib/pla
 import { useUpNextStill } from "@/features/videos/components/player/useTitleStill"
 import type { VideoTitleDetail } from "@/workers/videoIndex/view.logic"
 import type { VideosKey } from "@/lib/i18n"
-import { UP_NEXT_CHECK_INTERVAL_MS, deriveWatchState } from "@filen/shared/videos"
+import { UP_NEXT_CHECK_INTERVAL_MS } from "@filen/shared/videos"
 
 // /videos/watch/$uuid: the Videos player. Plays one item of a title on the stage's one <video> element and
 // moves through a series' episodes by swapping what it plays (the route's `file` search changes; nothing
@@ -96,7 +106,16 @@ type Panel = "episodes" | "style" | "delay" | null
 // What post-play offers next: an episode of the same series, or another movie from the same library directory.
 type PostPlayNext = { kind: "episode"; target: WatchItemTarget } | { kind: "title"; id: string; name: string }
 
-type CenterCard = { kind: "stillWatching" } | { kind: "blocked" } | { kind: "postPlay"; next: PostPlayNext | null } | null
+// `key`: the item the question is about, opened paused behind it.
+type CenterCard = { kind: "stillWatching"; key: string } | { kind: "blocked" } | { kind: "postPlay"; next: PostPlayNext | null } | null
+
+// What a route opened, and whether it ever was ready to play.
+interface OpenedItem {
+	titleId: string
+	file: string | undefined
+	target: WatchItemTarget
+	played: boolean
+}
 
 interface LoadedCues {
 	key: string
@@ -116,11 +135,11 @@ function upNextFor(key: string): UpNextView {
 	return { key, visible: false, shown: false, dismissed: false }
 }
 
-// How the item now opening was chosen: autoplay counts toward "still watching", the user resets it.
-interface Advance {
-	key: string
-	how: "user" | "auto" | "ask"
-}
+// How an item to open was chosen: autoplay counts toward "still watching", the user resets it.
+type Advance = "user" | "auto" | "ask"
+
+// The open ended without anything to play.
+const FAILED_PHASES: ReadonlySet<PlayerPhase> = new Set(["missing", "probeFailed", "unsupported", "failed"])
 
 const SKIP_LABELS: Readonly<Record<SegmentKind, VideosKey>> = {
 	intro: "skipIntro",
@@ -160,6 +179,10 @@ function initialSubtitleChoice(search: WatchSearch): ItemSubtitleChoice {
 	return { key: search.file, choice: search.sub === "off" ? { kind: "off" } : { kind: "track", id: search.sub } }
 }
 
+function holdsFile(target: WatchItemTarget, file: string | undefined): boolean {
+	return target.parts.some(part => part.file.stableUuid === file)
+}
+
 function versionCount(detail: VideoTitleDetail | null): number {
 	return detail?.kind === "movie" ? detail.versions.length : 1
 }
@@ -181,10 +204,44 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		persister: noDiskPersister,
 		enabled: library.loaded && known
 	})
-	const detail = detailQuery.data ?? null
-	const target = detail === null ? null : resolveWatchTarget(detail, search.file ?? null)
+	// A title that is gone leaves its last detail in the cache: nothing in it can be opened from here any more.
+	const detail = known ? (detailQuery.data ?? null) : null
 	const [controller] = useState(() => new PlayerController())
 	const snap = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+	const [card, setCard] = useState<CenterCard>(null)
+	const resolved = detail === null ? null : resolveWatchTarget(detail, search.file ?? null)
+	// What the route opened stays open for as long as the route names it: a library change (its file gone, a better version
+	// giving the title another first choice or another id) neither swaps it nor takes it away. Only the file the route names
+	// replaces what opened in its place, and one that never played gives way to what replaced its file.
+	const [opened, setOpened] = useState<OpenedItem | null>(null)
+	const held =
+		opened?.titleId === titleId &&
+		opened.file === search.file &&
+		(resolved === null || holdsFile(opened.target, search.file) || !holdsFile(resolved, search.file))
+			? opened.target
+			: null
+	const heldPhase = held !== null && snap.target?.key === held.key ? snap.phase : null
+	const heldPlayed = held !== null && opened?.played === true
+	const replacement =
+		held !== null && detail !== null && !heldPlayed && heldPhase !== null && FAILED_PHASES.has(heldPhase)
+			? replacementTarget(detail, held)
+			: null
+	// The held item as the library has it now; null once its file is gone from there.
+	const found = held === null || detail === null ? null : resolveWatchTarget(detail, held.key)
+	const refreshed = held !== null && found?.key === held.key ? found : null
+	const target = held === null ? resolved : (replacement ?? refreshed ?? held)
+
+	if (target !== null && (held === null || replacement !== null)) {
+		setOpened({ titleId, file: search.file, target, played: false })
+
+		// The question moves to what is opened in its place.
+		if (held !== null && card?.kind === "stillWatching" && card.key === held.key) {
+			setCard({ kind: "stillWatching", key: target.key })
+		}
+	} else if (opened !== null && heldPhase === "ready" && !heldPlayed) {
+		setOpened({ ...opened, played: true })
+	}
+
 	const doc = useSyncExternalStore(watchState.subscribe, () => watchState.getSnapshot().doc)
 	const [video, setVideo] = useState<HTMLVideoElement | null>(null)
 	const [reader] = useState(() => new SidecarReader())
@@ -205,14 +262,16 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const [controlsVisible, setControlsVisible] = useState(true)
 	const [skipState, setSkipState] = useState<{ epoch: number; segment: SkipSegment | null }>({ epoch: -1, segment: null })
 	const [upNextStored, setUpNextStored] = useState<UpNextView>(upNextFor(""))
-	const [card, setCard] = useState<CenterCard>(null)
 	const [pillHiddenEpoch, setPillHiddenEpoch] = useState(-1)
 	const [edlSegments, setEdlSegments] = useState<{ uuid: string; segments: SkipSegment[] } | null>(null)
 	const online = useIsOnline()
 	const silent = useMediaVolumeStore(state => mediaVolumeLevel(state) === 0)
 	// The item plays again when it ends, in place of Up Next, the next episode or post-play.
 	const repeat = useVideoRepeat("videos")
-	const advanceRef = useRef<Advance | null>(null)
+	// The item the player is moving on to, until it opens.
+	const advanceRef = useRef<string | null>(null)
+	// The detail the open item was last opened from, null once its file left the library.
+	const openedFrom = useRef<VideoTitleDetail | null>(null)
 	const targetRef = useRef<WatchItemTarget | null>(null)
 	const subtitleRef = useRef<PlayerSubtitleTrack | null>(null)
 	// The track C brings back after turning subtitles off.
@@ -225,22 +284,34 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	// SAMI files whose classes were asked for (answered or pending).
 	const smiRequested = useRef(new Set<string>())
 	const targetKey = target?.key ?? null
+	const inLibrary = held === null || replacement !== null || refreshed !== null
 	const versions = versionCount(detail)
 	const next = detail === null || target === null ? null : adjacentEpisode(detail, target, 1)
 	const previous = detail === null || target === null ? null : adjacentEpisode(detail, target, -1)
 	const episodes = detail === null ? [] : allEpisodes(detail, target?.versionLabel ?? null)
 	const probe = snap.target?.key === targetKey ? snap.probe : null
+	const probed = probe !== null
 	const part = target?.parts[snap.part] ?? target?.parts[0] ?? null
 	const subtitleTracks =
 		part === null ? [] : subtitleTracksOf(part, probe, smiClasses, snap.target?.key === targetKey && snap.embeddedTextBlocked)
-	const audioLang = probe?.audio[snap.audioIndex]?.lang ?? null
+	// An item that opens again keeps its probe but names no audio track until it is there: the last one holds.
+	const [lastAudio, setLastAudio] = useState<{ probe: VideoProbe; index: number } | null>(null)
+	const audioIndex = snap.audioIndex === -1 && lastAudio?.probe === probe ? lastAudio.index : snap.audioIndex
+	const audioLang = probe?.audio[audioIndex]?.lang ?? null
+
+	if (probe !== null && audioIndex !== -1 && (lastAudio?.probe !== probe || lastAudio.index !== audioIndex)) {
+		setLastAudio({ probe, index: audioIndex })
+	}
+
+	const userLanguages = typeof navigator === "undefined" ? [] : navigator.languages
 	const choice = subtitleChoiceFor(choiceState, targetKey)
 	const subtitle = resolveSubtitleChoice({
 		choice,
 		tracks: subtitleTracks,
 		audioLang,
-		userLanguages: typeof navigator === "undefined" ? [] : navigator.languages,
-		remembered: decodeRememberedSubtitle(rememberedLanguages(doc, target).sl?.v)
+		userLanguages,
+		remembered: decodeRememberedSubtitle(rememberedLanguages(doc, target).sl?.v),
+		probed
 	})
 	const embeddedTrack = embeddedTrackNumber(subtitle)
 	const embeddedCues = embeddedTrack === null ? null : controller.embeddedCues(embeddedTrack, snap.embeddedVersion)
@@ -255,7 +326,6 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const duration = probe?.durationSec ?? 0
 	const edlRef = part?.edl ?? null
 	// The picture's frame rate times frame-based subtitles and .edl entries; null until probed or when unstated.
-	const probed = probe !== null
 	const fps = probe?.video?.fps ?? null
 	// Only a frame-based (MicroDVD) file is read again when the rate lands; any other file's read is left alone.
 	const subtitleFps = subtitle?.format === "microdvd" ? fps : null
@@ -295,15 +365,15 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	const chapters: StageChapter[] = (probe?.chapters ?? []).map(chapter => ({ start: chapter.t, title: chapter.title }))
 
 	// Opens what the user picked: the route's file changes, and the effect below opens it on the same element.
-	function playItem(item: WatchItemTarget, how: Advance["how"]): void {
+	function playItem(item: WatchItemTarget, how: Advance): void {
 		if (how === "auto") {
 			counter.note("autoplay")
 		} else if (how === "user") {
 			counter.note("interaction")
 		}
 
-		advanceRef.current = { key: item.key, how }
-		setCard(how === "ask" ? { kind: "stillWatching" } : null)
+		advanceRef.current = item.key
+		setCard(how === "ask" ? { kind: "stillWatching", key: item.key } : null)
 		setPanel(current => (current === "episodes" ? null : current))
 		void navigate({ to: "/videos/watch/$uuid", params: { uuid: titleId }, search: { file: item.key }, replace: true })
 	}
@@ -326,12 +396,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 	// directory (asked of the library's worker).
 	async function postPlayNext(current: WatchItemTarget): Promise<PostPlayNext | null> {
 		if (current.kind === "episode") {
-			const played = (episode: WatchItemTarget): boolean => {
-				const first = episode.parts[0]?.file
-
-				return first !== undefined && deriveWatchState({ rec: doc.items[itemKey(episode.key)], file: first }).played
-			}
-			const episode = nextUnwatchedInSeason(episodes, current, played)
+			const episode = nextUnwatchedInSeason(episodes, current, entry => anyVersionPlayed(doc, entry))
 
 			return episode === null ? null : { kind: "episode", target: episode }
 		}
@@ -359,6 +424,35 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		counter.note("interaction")
 		setCard(null)
 		void navigate({ to: "/videos/watch/$uuid", params: { uuid: choice.id }, search: {}, replace: true })
+	}
+
+	function continueWatching(): void {
+		counter.note("confirm")
+		setCard(null)
+		controller.play()
+	}
+
+	function playAgain(): void {
+		setCard(null)
+
+		if (target !== null) {
+			void controller.open({ target, start: "start", autoplay: true })
+		}
+	}
+
+	// The centre card's primary button, for the play and confirm keys pressed outside the card.
+	function pressCard(): boolean {
+		if (card?.kind === "stillWatching") {
+			continueWatching()
+		} else if (card?.kind !== "postPlay") {
+			return false
+		} else if (card.next === null) {
+			playAgain()
+		} else {
+			playPostPlayNext(card.next)
+		}
+
+		return true
 	}
 
 	function goBack(): void {
@@ -450,6 +544,60 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		[controller, reader]
 	)
 
+	// Playback that starts past a centre card (a media key, Picture in Picture, the bar's Play) answers it. An item played
+	// before its metadata was there starts with "playing" alone.
+	const answerCard = useEffectEvent((event: Event) => {
+		if (card?.kind === "stillWatching") {
+			const now = controller.getSnapshot()
+
+			// The item before may still play its credits.
+			if (now.target?.key === card.key && now.phase === "ready") {
+				counter.note("confirm")
+				setCard(null)
+			}
+		} else if (card?.kind === "postPlay" && event.type === "play") {
+			setCard(null)
+
+			// The element holds only the last part of several. An ended one goes to its beginning by itself; anywhere else the
+			// user has seeked back.
+			if (target !== null && target.parts.length > 1 && video !== null && video.currentTime < 1) {
+				controller.replay()
+			}
+		}
+	})
+
+	useEffect(() => {
+		if (video === null) {
+			return
+		}
+
+		const started = (event: Event): void => {
+			answerCard(event)
+		}
+
+		video.addEventListener("play", started)
+		video.addEventListener("playing", started)
+
+		return () => {
+			video.removeEventListener("play", started)
+			video.removeEventListener("playing", started)
+		}
+	}, [video])
+
+	// `again`: the open item once more, which goes on from where it was once it has played.
+	const openItem = useEffectEvent((item: WatchItemTarget, again: boolean) => {
+		advanceRef.current = null
+		prewarmed.current = null
+		autoplayFired.current = null
+		openedFrom.current = inLibrary ? detail : null
+		void controller.open({
+			target: item,
+			start: search.from === "start" && !(again && heldPlayed) ? "start" : "resume",
+			autoplay: !(card?.kind === "stillWatching" && card.key === item.key),
+			...(search.audio !== undefined && search.file === item.key ? { audioIndex: search.audio } : {})
+		})
+	})
+
 	// Opens the item the route names whenever that changes; an episode swap keeps the element.
 	useEffect(() => {
 		const current = targetRef.current
@@ -458,18 +606,21 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 			return
 		}
 
-		const advance = advanceRef.current?.key === current.key ? advanceRef.current : null
+		openItem(current, false)
+	}, [video, targetKey, search.from, search.audio, search.file])
 
-		advanceRef.current = null
-		prewarmed.current = null
-		autoplayFired.current = null
-		void controller.open({
-			target: current,
-			start: search.from === "start" ? "start" : "resume",
-			autoplay: advance?.how !== "ask",
-			...(search.audio !== undefined && search.file === current.key ? { audioIndex: search.audio } : {})
-		})
-	}, [controller, video, targetKey, search.from, search.audio, search.file])
+	// An item whose files were missing opens again when the library brings them back, once per change of its title.
+	const missing = heldPhase === "missing"
+
+	useEffect(() => {
+		const current = targetRef.current
+
+		if (!inLibrary) {
+			openedFrom.current = null
+		} else if (missing && current !== null && openedFrom.current !== detail) {
+			openItem(current, true)
+		}
+	}, [missing, inLibrary, detail])
 
 	// An embedded text track needs the remux rung (the controller restarts a direct stream on it).
 	const subtitleKind = embeddedTrack !== null ? "embedded-text" : subtitleUuid !== null ? "sidecar" : "none"
@@ -517,7 +668,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		return () => {
 			run.live = false
 
-			if (advanceRef.current?.key !== nextKey) {
+			if (advanceRef.current !== nextKey) {
 				cancelPrewarm()
 			}
 		}
@@ -602,12 +753,19 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		}
 
 		const run = { live: true }
+		const alive = (): boolean => run.live
 
 		void (async () => {
 			const stored = encodingPicked ? encodingChoice : await readSubtitleEncoding(subtitleUuid)
+
+			// Another track, or none, was chosen meanwhile.
+			if (!alive()) {
+				return
+			}
+
 			const result = await reader.subtitle(track, stored === null || stored.length === 0 ? null : stored, subtitleFps)
 
-			if (!run.live) {
+			if (!alive()) {
 				return
 			}
 
@@ -667,7 +825,9 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 				controller.replay()
 			} else if (next === null || action === "postPlay") {
 				void postPlayNext(current).then(choice => {
-					if (targetRef.current === current) {
+					const restarted = video !== null && !video.paused && !video.ended
+
+					if (targetRef.current?.key === current.key && !restarted) {
 						setCard({ kind: "postPlay", next: choice })
 					}
 				})
@@ -848,14 +1008,14 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 					return true
 				}
 
-				const restored = restoreSubtitleTrack(subtitleTracks, lastShown.current)
+				const shown = subtitleTrackToShow(subtitleTracks, lastShown.current, userLanguages)
 
-				if (restored === null) {
+				if (shown === null) {
 					return false
 				}
 
-				chooseSubtitle({ kind: "track", id: restored.id })
-				setSubtitleNotice({ text: subtitleTrackNotice(restored, t) })
+				chooseSubtitle({ kind: "track", id: shown.id })
+				setSubtitleNotice({ text: subtitleTrackNotice(shown, t) })
 
 				return true
 			}
@@ -937,8 +1097,14 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 				setSubtitleNotice({ text: t("subtitleDelayNotice", { delay: formatSubtitleDelay(0) }) })
 
 				return true
+			case "togglePlay":
+				return pressCard()
 			case "confirm":
-				if (upNext.visible && next !== null && card === null) {
+				if (pressCard()) {
+					return true
+				}
+
+				if (upNext.visible && next !== null) {
 					controller.finish()
 					playNext("user")
 
@@ -965,53 +1131,47 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 		}
 	}
 
-	const failure =
-		!library.loaded ||
-		titleQuery.isPending ||
-		(!known && scanning) ||
-		(detail === null && detailQuery.isPending && known) ? undefined : !known || target === null ? (
-			<FailureCard
-				title={t("playerMissingTitle")}
-				onBack={goBack}
-			/>
-		) : snap.phase === "missing" ? (
-			<FailureCard
-				title={t("playerMissingTitle")}
-				onBack={goBack}
-			/>
-		) : snap.phase === "probeFailed" ? (
-			<FailureCard
-				title={t("playerProbeFailedTitle")}
-				body={t("playerProbeFailedBody")}
-				onBack={goBack}
-				onRetry={() => {
-					void controller.retry()
-				}}
-			/>
-		) : snap.phase === "unsupported" ? (
-			<FailureCard
-				title={t("playerUnsupportedTitle")}
-				body={t("playerUnsupportedBody")}
-				onBack={goBack}
-			/>
-		) : snap.phase === "failed" ? (
-			<FailureCard
-				title={t("playerFailedTitle")}
-				body={
-					!online
-						? t("playerOffline")
-						: snap.playback?.failure?.trigger === "open-gop-start"
-							? t("playerFailedOpenGop")
-							: snap.playback?.failure?.trigger === "keyframe-interval"
-								? t("playerFailedKeyframes")
-								: t("playerFailedBody")
-				}
-				onBack={goBack}
-				onRetry={() => {
-					void controller.retry()
-				}}
-			/>
-		) : undefined
+	const lookingUp =
+		target === null &&
+		(!library.loaded || titleQuery.isPending || (!known && scanning) || (detail === null && detailQuery.isPending && known))
+	const failure = lookingUp ? undefined : target === null || snap.phase === "missing" ? (
+		<FailureCard
+			title={t("playerMissingTitle")}
+			onBack={goBack}
+		/>
+	) : snap.phase === "probeFailed" ? (
+		<FailureCard
+			title={t("playerProbeFailedTitle")}
+			body={t("playerProbeFailedBody")}
+			onBack={goBack}
+			onRetry={() => {
+				void controller.retry()
+			}}
+		/>
+	) : snap.phase === "unsupported" ? (
+		<FailureCard
+			title={t("playerUnsupportedTitle")}
+			body={t("playerUnsupportedBody")}
+			onBack={goBack}
+		/>
+	) : snap.phase === "failed" ? (
+		<FailureCard
+			title={t("playerFailedTitle")}
+			body={
+				!online
+					? t("playerOffline")
+					: snap.playback?.failure?.trigger === "open-gop-start"
+						? t("playerFailedOpenGop")
+						: snap.playback?.failure?.trigger === "keyframe-interval"
+							? t("playerFailedKeyframes")
+							: t("playerFailedBody")
+			}
+			onBack={goBack}
+			onRetry={() => {
+				void controller.retry()
+			}}
+		/>
+	) : undefined
 	const notice = !online ? (
 		<StageNotice>{t("playerOffline")}</StageNotice>
 	) : snap.playback?.status === "reconnecting" ? (
@@ -1065,11 +1225,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 					<>
 						<Button
 							data-primary=""
-							onClick={() => {
-								counter.note("confirm")
-								setCard(null)
-								controller.play()
-							}}
+							onClick={continueWatching}
 						>
 							{t("upNextContinue")}
 						</Button>
@@ -1097,13 +1253,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 						<Button
 							variant={card.next === null ? "default" : "outline"}
 							data-primary={card.next === null ? "" : undefined}
-							onClick={() => {
-								setCard(null)
-
-								if (target !== null) {
-									void controller.open({ target, start: "start", autoplay: true })
-								}
-							}}
+							onClick={playAgain}
 						>
 							{t("upNextPlayAgain")}
 						</Button>
@@ -1315,6 +1465,7 @@ export function WatchScreen({ titleId, search }: { titleId: string; search: Watc
 					<EpisodesPanel
 						episodes={episodes}
 						currentKey={target.key}
+						currentSeason={target.episode?.season ?? null}
 						doc={doc}
 						onPick={episode => {
 							playItem(episode, "user")

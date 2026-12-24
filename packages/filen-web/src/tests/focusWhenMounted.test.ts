@@ -82,6 +82,27 @@ describe("focusWhenMounted", () => {
 		expect(document.activeElement).toBe(second)
 	})
 
+	it("focuses without scrolling only when asked to", () => {
+		const target = button("a")
+		const focus = vi.spyOn(target, "focus")
+
+		focusWhenMounted({}, () => target, 3)
+		focusWhenMounted({}, () => target, 3, { preventScroll: true })
+
+		expect(focus.mock.calls.map(([options]) => options?.preventScroll ?? false)).toEqual([false, true])
+	})
+
+	it("focuses the fallback only once its frames are spent", () => {
+		const fallback = button("fallback")
+
+		focusWhenMounted({}, () => null, 1, { fallback: () => fallback })
+		expect(document.activeElement).toBe(document.body)
+
+		runFrame()
+		expect(document.activeElement).toBe(fallback)
+		expect(frames).toEqual([])
+	})
+
 	it("leaves another owner's request alone", () => {
 		let first: HTMLElement | null = null
 

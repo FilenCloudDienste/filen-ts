@@ -1,5 +1,13 @@
-import { compareStamps, playableVersions, seriesKey, type SeriesPrefs, type WatchItemClass, type WatchStateDoc } from "@filen/shared/videos"
-import { versionUnsupported } from "@/features/videos/lib/titleDetail.logic"
+import {
+	compareStamps,
+	itemKey,
+	playableVersions,
+	seriesKey,
+	type SeriesPrefs,
+	type WatchItemClass,
+	type WatchStateDoc
+} from "@filen/shared/videos"
+import { versionKeys, versionUnsupported } from "@/features/videos/lib/titleDetail.logic"
 import type { VideoEpisodeView, VideoPartView, VideoTitleDetail, VideoVersionView } from "@/workers/videoIndex/view.logic"
 
 // What the player plays, resolved from a title's detail (the local index; no request): the item a route
@@ -9,6 +17,8 @@ export interface WatchEpisodeInfo {
 	season: number
 	episode: number
 	episodeEnd: number
+	// yyyymmdd for date-based episodes.
+	date?: number
 	title: string
 	// Position in the series' play order.
 	order: number
@@ -29,6 +39,13 @@ export interface WatchItemTarget {
 	seriesDirUuid: string | null
 	// The season packs that series is made of: any can be, or have been, the one its id comes from.
 	seriesPacks?: readonly string[]
+	// The watch-state keys of every version of the episode, this one's included.
+	versionKeys?: readonly string[]
+}
+
+// Whether the item was watched, in this version or another.
+export function anyVersionPlayed(doc: Pick<WatchStateDoc, "items">, target: Pick<WatchItemTarget, "key" | "versionKeys">): boolean {
+	return (target.versionKeys ?? [target.key]).some(key => doc.items[itemKey(key)]?.w?.pl === true)
 }
 
 function newest<T extends { t: number; d: string }>(a: T | undefined, b: T | undefined): T | undefined {
@@ -132,10 +149,12 @@ function episodeTarget(
 			season: episode.season,
 			episode: episode.episode,
 			episodeEnd: episode.episodeEnd,
+			...(episode.date > 0 ? { date: episode.date } : {}),
 			title: episode.title,
 			order: index
 		},
 		seriesDirUuid: detail.title.id,
+		versionKeys: versionKeys(episode.versions),
 		...(detail.packs === undefined ? {} : { seriesPacks: detail.packs })
 	}
 }
@@ -265,6 +284,26 @@ export function allEpisodes(detail: VideoTitleDetail, versionLabel: string | nul
 	return out
 }
 
+// What stands in for `gone` once the title no longer has its file: the title's own choice, for an episode the one of the
+// same number. Null while the file is still there, or when nothing does.
+export function replacementTarget(detail: VideoTitleDetail, gone: WatchItemTarget): WatchItemTarget | null {
+	const found = resolveWatchTarget(detail, gone.key)
+
+	if (found === null || found.kind !== gone.kind || found.key === gone.key) {
+		return null
+	}
+
+	if (gone.episode === null) {
+		return found
+	}
+
+	const { season, episode: number } = gone.episode
+
+	return number <= 0
+		? null
+		: (allEpisodes(detail, gone.versionLabel).find(({ episode }) => episode?.season === season && episode.episode === number) ?? null)
+}
+
 // "S1:E3", "S1:E3-E4", "E12" (absolute numbering), "Special 2".
 export function episodeCode(episode: WatchEpisodeInfo): string {
 	if (episode.episode <= 0) {
@@ -371,20 +410,34 @@ export function locateInStack(
 	return { part: recordedPart, pos: 0 }
 }
 
+// Whether an episode plays after one of its season that has left the library. That one's `order` is from when it was
+// opened, and others may have left with it: only one with neither number nor date is placed by it.
+function followsGone(episode: WatchEpisodeInfo, gone: WatchEpisodeInfo): boolean {
+	const last = (value = 0): number => (value > 0 ? value : Infinity)
+
+	if (episode.episode > 0 || gone.episode > 0) {
+		return last(episode.episode) > last(gone.episode)
+	}
+
+	return episode.date === undefined && gone.date === undefined ? episode.order >= gone.order : last(episode.date) > last(gone.date)
+}
+
 // Post-play's "Next": the first unwatched episode of the same season after the one that ended, else before it.
 export function nextUnwatchedInSeason(
 	episodes: readonly WatchItemTarget[],
 	current: WatchItemTarget,
 	played: (target: WatchItemTarget) => boolean
 ): WatchItemTarget | null {
-	const season = current.episode?.season ?? null
+	const ended = current.episode
 
-	if (season === null) {
+	if (ended === null) {
 		return null
 	}
 
-	const same = episodes.filter(episode => episode.episode?.season === season && episode.key !== current.key && !played(episode))
-	const order = current.episode?.order ?? 0
+	const same = episodes.filter(episode => episode.episode?.season === ended.season && episode.key !== current.key && !played(episode))
+	const order = episodes.find(({ key, versionKeys }) => key === current.key || versionKeys?.includes(current.key) === true)?.episode
+		?.order
+	const next = same.find(({ episode }) => episode !== null && (order === undefined ? followsGone(episode, ended) : episode.order > order))
 
-	return same.find(episode => (episode.episode?.order ?? 0) > order) ?? same[0] ?? null
+	return next ?? same[0] ?? null
 }

@@ -168,15 +168,17 @@ function selectionInfo(track: PlayerSubtitleTrack): SubtitleTrackInfo {
 	}
 }
 
-// The track a choice shows; null for none. Smart takes the series' remembered choice into account.
+// The track a choice shows; null for none. Smart takes the series' remembered choice into account. `probed` false (the
+// file's own tracks and its audio's language not known yet): only a sidecar picked or remembered shows, and Smart waits.
 export function resolveSubtitleChoice(params: {
 	choice: SubtitleChoice
 	tracks: readonly PlayerSubtitleTrack[]
 	audioLang: string | null
 	userLanguages: readonly string[]
 	remembered: RememberedSubtitle | "none" | null
+	probed?: boolean
 }): PlayerSubtitleTrack | null {
-	const { choice, tracks } = params
+	const { choice, tracks, probed = true } = params
 
 	if (choice.kind === "off") {
 		return null
@@ -189,8 +191,13 @@ export function resolveSubtitleChoice(params: {
 		return picked.unavailable === null ? picked : null
 	}
 
+	// It may be a track in the file.
+	if (choice.kind === "track" && !probed) {
+		return null
+	}
+
 	const index = selectSubtitleTrack(tracks.map(selectionInfo), {
-		mode: "smart",
+		mode: probed ? "smart" : "none",
 		audioLang: params.audioLang,
 		userLanguages: params.userLanguages,
 		remembered: params.remembered
@@ -254,6 +261,19 @@ export function restoreSubtitleTrack(tracks: readonly PlayerSubtitleTrack[], las
 		.sort((a, b) => variantAgreement(b.lang, last.lang) - variantAgreement(a.lang, last.lang))
 
 	return inLanguage.find(track => track.forced === last.forced && track.hi === last.hi) ?? inLanguage.find(track => !track.forced) ?? null
+}
+
+// The track C turns on: the one it brings back, else what Smart shows under foreign audio (the first track in a user
+// language, a forced one only where there is no other).
+export function subtitleTrackToShow(
+	tracks: readonly PlayerSubtitleTrack[],
+	last: PlayerSubtitleTrack | null,
+	userLanguages: readonly string[]
+): PlayerSubtitleTrack | null {
+	return (
+		restoreSubtitleTrack(tracks, last) ??
+		resolveSubtitleChoice({ choice: { kind: "auto" }, tracks, audioLang: null, userLanguages, remembered: null })
+	)
 }
 
 // The embedded track number a choice shows, null for a sidecar or none.
