@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react"
+import {
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+	type KeyboardEvent as ReactKeyboardEvent,
+	type PointerEvent as ReactPointerEvent
+} from "react"
 import { useTranslation } from "react-i18next"
 import { cn } from "@filen/shared"
 import type { TimeRange, VideoEditClient } from "@/features/preview/videoEdit/types"
@@ -22,6 +29,7 @@ import {
 	type SnapMark,
 	type TimelineView
 } from "@/features/preview/videoEdit/lib/timeline.logic"
+import { shownSnapChips } from "@/features/preview/videoEdit/lib/snapChips.logic"
 import type { EditorPlayback } from "@/features/preview/videoEdit/components/editorPlayback"
 import { ThumbnailCache } from "@/features/preview/videoEdit/components/thumbnailCache"
 import { isAppleMobile } from "@/lib/appleMobile"
@@ -78,6 +86,7 @@ export interface VideoTimelineProps {
 }
 
 interface HandleDrag {
+	pointerId: number
 	index: number
 	edge: KeepEdge
 	bounds: TimeRange
@@ -363,7 +372,7 @@ export function VideoTimeline(props: VideoTimelineProps) {
 		}
 	}, [client, view, width])
 
-	const latest = useLatestRef({ view, duration, onView: props.onView })
+	const latest = useLatestRef({ view, duration, onView: props.onView, onScrubEnd: props.onScrubEnd })
 
 	// Ctrl/Cmd+wheel zooms about the pointer; the wheel pans while zoomed. Not passive: the page must not zoom or scroll.
 	useEffect(() => {
@@ -391,7 +400,8 @@ export function VideoTimeline(props: VideoTimelineProps) {
 				return
 			}
 
-			const delta = event.shiftKey ? event.deltaY : event.deltaX
+			// With Shift, macOS reports a wheel's turn as horizontal, other systems as vertical: the larger axis is the turn.
+			const delta = event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX
 
 			if (Math.abs(delta) > 0 && viewSpan(current.view) < current.duration) {
 				event.preventDefault()
@@ -405,6 +415,36 @@ export function VideoTimeline(props: VideoTimelineProps) {
 			track.removeEventListener("wheel", listener)
 		}
 	}, [latest])
+
+	// Parts that change mid-drag (an undo, say) did not change by the drag, which only commits once it is over: its handle
+	// may be gone or belong to another part now. The drag ends here, uncommitted, and a handle still there goes back.
+	useEffect(() => {
+		const drag = handleDrag.current
+
+		if (drag === null) {
+			return
+		}
+
+		handleDrag.current = null
+
+		if (loupeRef.current !== null) {
+			loupeRef.current.hidden = true
+		}
+
+		if (drag.element.hasPointerCapture(drag.pointerId)) {
+			drag.element.releasePointerCapture(drag.pointerId)
+		}
+
+		const range = props.keep[drag.index]
+
+		if (range !== undefined) {
+			const edge = drag.edge === "start" ? range.start : range.end
+
+			drag.element.style.left = `${String(timeToX(latest.current.view, drag.width, edge))}px`
+		}
+
+		latest.current.onScrubEnd()
+	}, [props.keep, latest])
 
 	const timeAtClient = (clientX: number, left: number, trackWidth: number): number =>
 		Math.min(duration, Math.max(0, xToTime(view, trackWidth, clientX - left)))
@@ -420,6 +460,14 @@ export function VideoTimeline(props: VideoTimelineProps) {
 
 		event.preventDefault()
 		event.stopPropagation()
+
+		const live = handleDrag.current
+
+		// One handle at a time: a second finger's press is ignored while the first one holds its handle.
+		if (live?.element.hasPointerCapture(live.pointerId) === true) {
+			return
+		}
+
 		event.currentTarget.setPointerCapture(event.pointerId)
 		event.currentTarget.focus()
 
@@ -427,6 +475,7 @@ export function VideoTimeline(props: VideoTimelineProps) {
 		const range = props.keep[index]
 
 		handleDrag.current = {
+			pointerId: event.pointerId,
 			index,
 			edge,
 			bounds: edgeBounds(props.keep, index, edge, duration),
@@ -440,7 +489,7 @@ export function VideoTimeline(props: VideoTimelineProps) {
 	const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		const drag = handleDrag.current
 
-		if (drag === null) {
+		if (drag?.pointerId !== event.pointerId) {
 			return
 		}
 
@@ -467,7 +516,7 @@ export function VideoTimeline(props: VideoTimelineProps) {
 	const handlePointerEnd = (event: ReactPointerEvent<HTMLDivElement>, commit: boolean): void => {
 		const drag = handleDrag.current
 
-		if (drag === null) {
+		if (drag?.pointerId !== event.pointerId) {
 			return
 		}
 
@@ -661,34 +710,13 @@ export function VideoTimeline(props: VideoTimelineProps) {
 	return (
 		<div className="relative flex flex-col gap-1">
 			{chips.length > 0 ? (
-				<div className="relative h-7 pointer-coarse:h-12">
-					{chips.map(mark => {
-						const at = Math.min(width, Math.max(0, x(mark.actual)))
-
-						return (
-							<div
-								key={mark.requested}
-								className="absolute top-0 flex items-center gap-1 rounded-full bg-popover/90 py-0.5 pr-0.5 pl-2.5 text-[11px] whitespace-nowrap text-popover-foreground shadow-sm ring-1 ring-border"
-								// Centred on the edge, held inside the track by its own width (any language's).
-								style={{ left: at, translate: `max(${String(-at)}px, min(-50%, calc(${String(width - at)}px - 100%)))` }}
-							>
-								<span>
-									{t(mark.delta > 0 ? "previewVideoEditSnapsLater" : "previewVideoEditSnapsEarlier", {
-										seconds: Math.abs(mark.delta).toFixed(1)
-									})}
-								</span>
-								<button
-									type="button"
-									disabled={props.locked}
-									className="rounded-full px-2 py-0.5 font-medium text-primary outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-11"
-									onClick={props.onMakePrecise}
-								>
-									{t("previewVideoEditMakePrecise")}
-								</button>
-							</div>
-						)
-					})}
-				</div>
+				<SnapChips
+					marks={chips}
+					view={view}
+					width={width}
+					locked={props.locked}
+					onMakePrecise={props.onMakePrecise}
+				/>
 			) : null}
 			<div
 				ref={trackRef}
@@ -838,6 +866,84 @@ export function VideoTimeline(props: VideoTimelineProps) {
 					className="block py-0.5 text-center text-[11px] text-white tabular-nums"
 				/>
 			</div>
+		</div>
+	)
+}
+
+// The chips over the snapped edges in view. A chip that would cover the last shown one gets visibility: hidden: its
+// ghost still marks the edge, every chip's button does the same, and it stays laid out so its width can be read.
+function SnapChips(props: { marks: readonly SnapMark[]; view: TimelineView; width: number; locked: boolean; onMakePrecise: () => void }) {
+	const { t } = useTranslation("preview")
+	const rowRef = useRef<HTMLDivElement | null>(null)
+	// Chip widths by text, which alone decides them: read once per text, not on every pan or zoom frame.
+	const [widths, setWidths] = useState<ReadonlyMap<string, number>>(() => new Map())
+	const { width } = props
+	const action = t("previewVideoEditMakePrecise")
+	const chips = props.marks.map(mark => {
+		const label = t(mark.delta > 0 ? "previewVideoEditSnapsLater" : "previewVideoEditSnapsEarlier", {
+			seconds: Math.abs(mark.delta).toFixed(1)
+		})
+		const text = `${label} ${action}`
+
+		return {
+			key: mark.requested,
+			label,
+			text,
+			at: Math.min(width, Math.max(0, timeToX(props.view, width, mark.actual))),
+			width: widths.get(text) ?? 0
+		}
+	})
+	const shown = shownSnapChips(chips, width)
+	const unmeasured = chips.some(chip => !widths.has(chip.text))
+
+	useLayoutEffect(() => {
+		const row = rowRef.current
+
+		if (row === null || !unmeasured || width <= 0) {
+			return
+		}
+
+		const measured = new Map(widths)
+
+		for (const chip of row.querySelectorAll<HTMLElement>("[data-snap-chip]")) {
+			const text = chip.dataset["snapChip"]
+
+			if (text !== undefined && !measured.has(text)) {
+				measured.set(text, chip.offsetWidth)
+			}
+		}
+
+		setWidths(measured)
+	}, [unmeasured, widths, width])
+
+	return (
+		<div
+			ref={rowRef}
+			className="relative h-7 pointer-coarse:h-12"
+		>
+			{chips.map((chip, index) => (
+				<div
+					key={chip.key}
+					data-snap-chip={chip.text}
+					className="absolute top-0 flex items-center gap-1 rounded-full bg-popover/90 py-0.5 pr-0.5 pl-2.5 text-[11px] whitespace-nowrap text-popover-foreground shadow-sm ring-1 ring-border"
+					// Centred on the edge, held inside the track by its own width (any language's).
+					style={{
+						left: chip.at,
+						translate: `max(${String(-chip.at)}px, min(-50%, calc(${String(width - chip.at)}px - 100%)))`,
+						visibility: shown[index] === true ? undefined : "hidden"
+					}}
+				>
+					<span>{chip.label}</span>
+					<button
+						type="button"
+						disabled={props.locked}
+						className="rounded-full px-2 py-0.5 font-medium text-primary outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:min-h-11"
+						onClick={props.onMakePrecise}
+					>
+						{action}
+					</button>
+				</div>
+			))}
 		</div>
 	)
 }
