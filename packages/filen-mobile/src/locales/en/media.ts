@@ -89,8 +89,8 @@ export const media = {
 	compress_description: "Compress photos before uploading to save storage. This slightly reduces photo quality.",
 	/** Camera upload settings — row title for the only-upload-after-activation toggle */
 	after_activation: "After activation",
-	/** Camera upload settings — subtitle under the after-activation toggle */
-	after_activation_description: "Only upload media captured after camera upload was first activated.",
+	/** Camera upload settings — subtitle under the after-activation toggle. The cutoff is the moment this toggle is turned on */
+	after_activation_description: "Only upload media captured after you turn this on.",
 	/** Camera upload settings — row title for the re-upload-deleted toggle (mirror semantics) */
 	reupload_deleted: "Re-upload deleted photos",
 	/** Camera upload settings — subtitle under the re-upload-deleted toggle */
@@ -220,8 +220,8 @@ export const media = {
 	no_playlists_description: "Create a playlist to organize your music.",
 	/** Playlist detail — empty-state subtitle when the playlist has no tracks yet */
 	no_tracks_description: "Add tracks to this playlist to start listening.",
-	/** Camera-upload issues — empty-state subtitle when there are no errors and no skipped assets (the clean state) */
-	no_camera_upload_errors_description: "All your photos and videos have backed up successfully.",
+	/** Camera-upload issues — empty-state subtitle when no errors or skipped assets are listed. Must not claim that everything is uploaded: the list also empties before a retry has run */
+	no_camera_upload_errors_description: "Problems with camera upload will appear here.",
 	/** Playlist detail — subtitle shown when the playlist can't be found (e.g. a stale deep link) */
 	playlist_not_found_description: "It may have been deleted.",
 	/** Albums picker — error-state title shown when the device albums could not be loaded */

@@ -100,8 +100,8 @@ export const drive = {
 	search_no_results_in_directory: "Nothing in {{name}} or its subdirectories matches. Search from Drive to look everywhere.",
 	/** Empty-state title when the cache-backed search can't run (worker wedged / cache unavailable / root removed) */
 	search_unavailable: "Search unavailable",
-	/** Empty-state subtitle under search_unavailable */
-	search_unavailable_description: "Couldn't search right now. Pull to refresh or try again later.",
+	/** Empty-state subtitle under search_unavailable. Names no action: pull to refresh is off in this state */
+	search_unavailable_description: "Couldn't search right now. Try again later.",
 	/** Footer shown when the match count exceeds the result cap; {{shown}} and {{total}} are counts */
 	search_results_truncated: "Showing the first {{shown}} of {{total}} matches (alphabetical). Refine your search to narrow it down.",
 	/** Footer shown instead of search_results_truncated once more matches exist than the search counts exactly; {{shown}} and {{total}} are counts, {{total}} the count it stopped past */
@@ -236,8 +236,8 @@ export const drive = {
 	offline_sync_errors_count_other: "{{count}} sync errors",
 	/** Empty state of the sync errors screen when the last sync pass produced no errors */
 	no_offline_sync_errors: "No sync errors",
-	/** Empty-state subtitle on the offline sync-errors screen when there are no errors (the clean state) */
-	no_offline_sync_errors_description: "All your offline files are up to date.",
+	/** Empty-state subtitle on the offline sync-errors screen when no errors are listed. Must not claim that everything is synced: the list also empties before a retry has run */
+	no_offline_sync_errors_description: "Problems with syncing offline files will appear here.",
 	/** Per-row indicator on the offline listing for an item whose last sync attempt failed */
 	offline_sync_failed: "Sync failed",
 	/** Sync error kind label: downloading the file's content failed */
@@ -258,8 +258,8 @@ export const drive = {
 	move_selected: "Move selected",
 	/** Bulk action: stop sharing all selected outgoing-share items */
 	stop_sharing_selected: "Stop sharing selected",
-	/** Bulk action: remove all selected incoming-share items */
-	remove_share_selected: "Remove from shared with me",
+	/** Bulk action: remove all selected incoming-share items. Names the view exactly as shared_with_me titles it */
+	remove_share_selected: "Remove from Shared with you",
 	/** Bulk action: disable public link for all selected items */
 	disable_public_link_selected: "Disable public link for selected",
 
@@ -272,8 +272,8 @@ export const drive = {
 	are_you_sure_trash_selected: "Are you sure you want to move the selected items to the trash? You can restore them later.",
 	/** Confirmation body for bulk stop-sharing */
 	are_you_sure_stop_sharing_selected: "Are you sure you want to stop sharing the selected items?",
-	/** Confirmation body for bulk remove-share */
-	are_you_sure_remove_share_selected: "Are you sure you want to remove the selected items from Shared with me?",
+	/** Confirmation body for bulk remove-share. Names the view exactly as shared_with_me titles it */
+	are_you_sure_remove_share_selected: "Are you sure you want to remove the selected items from Shared with you?",
 	/** Confirmation body for bulk disable-public-link */
 	are_you_sure_disable_public_link_selected: "Are you sure you want to disable the public link for the selected items?",
 	/** Confirmation body for bulk remove-offline */
@@ -312,8 +312,8 @@ export const drive = {
 	trash_is_empty_description: "Items you move to the trash will appear here.",
 	/** Empty-state subtitle for the favorites view */
 	no_favorites_description: "Items you mark as favorites will appear here.",
-	/** Empty-state subtitle for the recents view */
-	no_recents_description: "Files you open will appear here.",
+	/** Empty-state subtitle for the recents view, which lists recently uploaded files, not opened ones */
+	no_recents_description: "Files you upload will appear here.",
 	/** Empty-state subtitle for the shared-with-you view */
 	no_shared_in_items_description: "Items others share with you will appear here.",
 	/** Empty-state subtitle for the shared-with-others view */
