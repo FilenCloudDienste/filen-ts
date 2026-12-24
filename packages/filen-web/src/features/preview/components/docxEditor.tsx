@@ -66,14 +66,12 @@ import { readEditorClipboard, writeEditorClipboard } from "@/features/preview/li
 import { useDocxKeyBindings } from "@/features/preview/lib/docxKeymap"
 import { FormatSaveError } from "@/features/preview/lib/rtfEditing"
 import {
-	assertSealedUpload,
 	docxEditingHost,
 	takeProtectedDocument,
 	writeDocx,
 	type DocxEditingBackend,
 	type DocxSaveSnapshot,
-	type DocxTakenSession,
-	type SealedUpload
+	type DocxTakenSession
 } from "@/features/preview/lib/docxEditing"
 import {
 	editorMarkupView,
@@ -170,6 +168,7 @@ import { officeViewSettings, setOfficeViewSettings, useOfficeViewSettings } from
 import { officeChartText } from "@/features/office/lib/chartText"
 import { createListenerSet } from "@/lib/listenerSet"
 import { E2E_AUTOSAVE_OFF } from "@/features/office/lib/officeAutosave"
+import { assertSealedUpload, type SealedUpload } from "@/features/office/lib/sealedUpload"
 import { useMacroDocument } from "@/features/office/macros/useMacroDocument"
 import {
 	DocxMacroHost,
@@ -1826,7 +1825,7 @@ export function DocxEditView({
 
 				const notice = replaceAllStoriesToast(outcomes)
 
-				if (notice?.key === "previewDocxReplacedCount") {
+				if (notice?.key === "previewOfficeReplacedCount") {
 					toast.success(t(notice.key, { count: notice.count }))
 				} else if (notice !== undefined) {
 					toast.error(t(notice.key))

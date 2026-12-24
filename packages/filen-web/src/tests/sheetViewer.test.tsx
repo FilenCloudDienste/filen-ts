@@ -7,14 +7,24 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { writeXlsx } from "hucre/xlsx"
 import { inThreadSheetHost } from "@filen/office/dom/sheet"
 import { isSealedOfficeFile } from "@filen/office/dom/encryption"
+import { isSealedOdfPackage } from "@filen/office/core/odf"
 import type { SheetFileKind, SheetOpenResult } from "@filen/office/core/sheet"
 import type { SpreadsheetSnapshot } from "@/features/spreadsheet/save/sheetSave.logic"
-import { WORKBOOK_PASSWORD, encryptedWorkbook } from "@/tests/encryptedWorkbookFixtures"
+import { WORKBOOK_PASSWORD, encryptedOds, encryptedWorkbook } from "@/tests/encryptedWorkbookFixtures"
 import { preview } from "@/locales/en/preview"
 import { file, sheetBytes, stubSheetCanvas } from "@/tests/support/sheetViewerHarness"
 
 // The spreadsheet viewer over real sessions, on this thread (the in-thread host stands in for the workers):
 // what is typed in the formula bar reaches the session, and the overlay's save hands out what it holds.
+
+// Sealing an OpenDocument package takes this realm's arrays: jsdom's TextEncoder answers in its own.
+vi.hoisted(() => {
+	globalThis.TextEncoder = class extends TextEncoder {
+		override encode(text?: string): Uint8Array<ArrayBuffer> {
+			return Uint8Array.from(super.encode(text))
+		}
+	}
+})
 
 const { hosts, autosave } = vi.hoisted(() => ({
 	hosts: { current: null as ReturnType<typeof import("@filen/office/dom/sheet").inThreadSheetHost> | null },
@@ -280,6 +290,38 @@ describe("the spreadsheet viewer", () => {
 
 		expect(isSealedOfficeFile(snapshot.bytes)).toBe(true)
 		expect(await cellOf(snapshot.bytes, "xlsx", 1, 0, WORKBOOK_PASSWORD)).toMatchObject({ text: "Sealed edit" })
+	}, 60_000)
+
+	it("opens a password-protected OpenDocument workbook with its password and saves it sealed", async () => {
+		sheetBytes.current = await encryptedOds()
+
+		const saveRef = { current: null as (() => Promise<SpreadsheetSnapshot>) | null }
+
+		render(
+			<SheetViewer
+				item={file("locked.ods")}
+				documentKey="k10"
+				alt="locked.ods"
+				editable
+				saveRef={saveRef}
+			/>
+		)
+
+		const field = await screen.findByLabelText(preview.previewDocxPasswordLabel, {}, { timeout: 20_000 })
+
+		fireEvent.change(field, { target: { value: WORKBOOK_PASSWORD } })
+		fireEvent.click(screen.getByRole("button", { name: preview.previewDocxPasswordSubmit }))
+		await screen.findByRole("button", { name: preview.previewDocxPasswordProtected }, { timeout: 20_000 })
+
+		await enter("A2", "Sealed edit")
+		await waitFor(() => {
+			expect(saveRef.current).not.toBeNull()
+		})
+
+		const snapshot = await act(() => saveRef.current?.() ?? Promise.reject(new Error("no save")))
+
+		expect(await isSealedOdfPackage(snapshot.bytes)).toBe(true)
+		expect(await cellOf(snapshot.bytes, "ods", 1, 0, WORKBOOK_PASSWORD)).toMatchObject({ text: "Sealed edit" })
 	}, 60_000)
 
 	it("keeps a file whose name is not a spreadsheet's read-only, saying why", async () => {

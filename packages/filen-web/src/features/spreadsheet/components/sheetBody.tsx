@@ -42,7 +42,6 @@ import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { PasswordBadge } from "@/features/preview/components/docxToolbar"
 import { useSizeLayer } from "@/features/spreadsheet/hooks/useSizeLayer"
 import type { SpreadsheetSaveSource, SpreadsheetSnapshot } from "@/features/spreadsheet/save/sheetSave.logic"
-import { assertSealedUpload } from "@/features/spreadsheet/lib/xlsxEncryption"
 import { sayClipboardRefusal, useSheetClipboard } from "@/features/spreadsheet/clipboard/useSheetClipboard"
 import { SheetFormulaBar } from "@/features/spreadsheet/components/sheetFormulaBar"
 import { SheetReadOnlyNote } from "@/features/spreadsheet/components/sheetReadOnlyNote"
@@ -85,6 +84,7 @@ import { formOf, pdfFile, pdfRequest, printRequests } from "@/features/spreadshe
 import { sheetSettings } from "@/features/spreadsheet/print/printSettings"
 import { browserLanguage, sheetShortcutFormats } from "@/features/spreadsheet/formulaBar/sheetLocale"
 import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
+import { assertSealedUpload } from "@/features/office/lib/sealedUpload"
 import { PreviewErrorState } from "@/features/preview/components/previewErrorState"
 import { sheetBindings } from "@/features/spreadsheet/lib/keymap"
 import { freezeEnabled, freezeTo, splitWindow } from "@/features/spreadsheet/menus/structureCommands"
@@ -504,22 +504,26 @@ export function SheetBody({
 			throw new Error(`spreadsheet: the save failed (${result.reason}): ${result.message}`)
 		}
 
+		// At once: the changes answered from here on came after the version saved.
+		const keepSizes = sizeLayer.capture()
+
 		// A run that started while the save was written may be in it.
 		refuseForMacros(auto)
 
-		if (handle.info.encrypted !== undefined) {
-			assertSealedUpload(result.bytes)
-		}
+		await assertSealedUpload(result.bytes, handle.info.encrypted === undefined ? undefined : ods ? "odf" : "office")
 
 		return {
 			bytes: result.bytes,
-			commit: () =>
-				handle.session.markSaved(result.version).then(
+			commit: () => {
+				keepSizes()
+
+				return handle.session.markSaved(result.version).then(
 					state => {
 						model.apply({ state, patches: [], invalidated: [], layouts: [] })
 					},
 					() => undefined
 				)
+			}
 		}
 	}
 

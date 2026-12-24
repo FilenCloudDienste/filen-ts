@@ -6,7 +6,8 @@ import {
 	dataSpaceVersionStream,
 	transformPrimaryStream
 } from "@filen/office/core/encryption"
-import { agileStreams, encryptedOfficeFile, standardStreams } from "@filen/office/testing/encryption"
+import { blankOds } from "@filen/office/core/templates"
+import { agileStreams, encryptedOdfFile, encryptedOfficeFile, standardStreams } from "@filen/office/testing/encryption"
 
 // Password-protected workbooks for the spreadsheet tests and e2e, built at test time from the committed
 // fixtures/spreadsheet/lo-plain.xlsx by the office package's Node-crypto generator ([MS-OFFCRYPTO] §2.3.4),
@@ -73,4 +74,14 @@ export async function encryptedWorkbook(name: EncryptedWorkbookName): Promise<Ui
 	}
 
 	return (await file).slice()
+}
+
+// An empty OpenDocument workbook, and the same under WORKBOOK_PASSWORD. Under jsdom, whose TextEncoder answers in
+// another realm's arrays, a test sealing one brings its own (sheetViewer.test.tsx).
+export function plainOds(): Promise<Uint8Array> {
+	return blankOds({ locale: "en-US", sheetName: "Sheet1" })
+}
+
+export async function encryptedOds(): Promise<Uint8Array> {
+	return encryptedOdfFile(await plainOds(), WORKBOOK_PASSWORD)
 }

@@ -143,14 +143,15 @@ export function updateLayer(layer: SizeLayer, sheet: number, axis: SizeAxis, ent
 	return layers
 }
 
-// Sizes a delete took out, for its undo to put back; most recent last.
+// Sizes a delete took out, for its undo to put back; most recent last. One that took none out counts too: its undo
+// would otherwise take the entry of an older delete at the same place.
 export interface StashedSizes {
 	id: string
 	removed: [number, number][]
 }
 
 // Undos kept: an older one just re-inserts at the default sizes.
-const STASH_LIMIT = 50
+const STASH_LIMIT = 100
 
 const NO_SIZES: ReadonlyMap<number, number> = new Map()
 
@@ -166,18 +167,13 @@ export function followShift(
 	const axisSizes = (shift.axis === "cols" ? sizes?.cols : sizes?.rows) ?? NO_SIZES
 	// Undoing an insert deletes the run again; undoing a delete inserts it back.
 	const kind = shift.revert ? (shift.type === "insert" ? "delete" : "insert") : shift.type
-
-	// An undone delete still looks in the stash: the delete may have taken the axis' last sizes.
-	if (axisSizes.size === 0 && !(shift.revert && kind === "insert")) {
-		return { layer, stash: [...stash] }
-	}
-
 	const id = `${String(sheet)}:${shift.axis}:${String(shift.at)}:${String(shift.count)}`
 	const moved = shiftSizes(axisSizes, kind, shift.at, shift.count)
 	let next = moved.sizes
 	let nextStash = [...stash]
 
-	if (!shift.revert && kind === "delete" && moved.removed.length > 0) {
+	// With nothing stashed, there is no older entry to tell an empty one from.
+	if (!shift.revert && kind === "delete" && (moved.removed.length > 0 || stash.length > 0)) {
 		nextStash = [...nextStash, { id, removed: moved.removed }].slice(-STASH_LIMIT)
 	}
 
@@ -188,9 +184,11 @@ export function followShift(
 		if (entry !== undefined) {
 			next = restoreSizes(next, shift.at, entry.removed)
 			nextStash = nextStash.filter((_, at) => at !== index)
-		} else if (axisSizes.size === 0) {
-			return { layer, stash: nextStash }
 		}
+	}
+
+	if (axisSizes.size === 0 && next.size === 0) {
+		return { layer, stash: nextStash }
 	}
 
 	const cleared = [...axisSizes.keys()].filter(at => !next.has(at)).map((at): SizeEntry => [at, null])

@@ -167,6 +167,31 @@ describe("followShift", () => {
 		expect(undone.stash).toEqual([])
 	})
 
+	it("gives each of two undone deletes at one place its own sizes", () => {
+		const step = { axis: "cols", type: "delete", at: 1, count: 1 } as const
+		const cols = (next: ReturnType<typeof followShift>) => [...(next.layer.get(0)?.cols ?? [])]
+
+		for (const kept of [
+			[[1, 300]],
+			[
+				[1, 300],
+				[5, 80]
+			]
+		] as [number, number][][]) {
+			// The second takes out a column without a size.
+			const first = followShift(updateLayer(EMPTY_LAYER, 0, "cols", kept), 0, { ...step, revert: false }, [])
+			const second = followShift(first.layer, 0, { ...step, revert: false }, first.stash)
+			const undone = followShift(second.layer, 0, { ...step, revert: true }, second.stash)
+
+			expect(cols(undone)).toEqual(cols(first))
+
+			const undoneBoth = followShift(undone.layer, 0, { ...step, revert: true }, undone.stash)
+
+			expect(cols(undoneBoth).sort((a, b) => a[0] - b[0])).toEqual(kept)
+			expect(undoneBoth.stash).toEqual([])
+		}
+	})
+
 	it("keeps the same layer when an undone delete has nothing stashed", () => {
 		const next = followShift(EMPTY_LAYER, 0, { axis: "cols", type: "delete", at: 2, count: 1, revert: true }, [])
 

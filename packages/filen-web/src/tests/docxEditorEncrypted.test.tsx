@@ -129,7 +129,8 @@ vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 
 const { DocxEditView, DocxProtectedEditView } = await import("@/features/preview/components/docxEditor")
-const { DocxPlaintextUploadError, assertSealedUpload, takeProtectedDocument } = await import("@/features/preview/lib/docxEditing")
+const { takeProtectedDocument } = await import("@/features/preview/lib/docxEditing")
+const { PlaintextUploadError, assertSealedUpload } = await import("@/features/office/lib/sealedUpload")
 
 type DocxSaveSource = NonNullable<Parameters<typeof DocxEditView>[0]["saveRef"]["current"]>
 
@@ -233,7 +234,7 @@ describe("DocxEditView, a password-protected document", () => {
 		hooks.write = () => Promise.resolve({ bytes: BYTES, commit: () => undefined, elapsedMs: 1 })
 		typeAtStart(editor, "Edited ")
 
-		await expect(act(() => save())).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(act(() => save())).rejects.toThrow(PlaintextUploadError)
 	})
 
 	it("promises saves with the same password only while the document can be saved", async () => {
@@ -415,8 +416,8 @@ describe("takeProtectedDocument", () => {
 
 describe("assertSealedUpload", () => {
 	it("lets only a compound file leave a password-protected document's save", async () => {
-		await expect(assertSealedUpload(BYTES, "office")).rejects.toThrow(DocxPlaintextUploadError)
-		await expect(assertSealedUpload(new Uint8Array(0), "office")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(BYTES, "office")).rejects.toThrow(PlaintextUploadError)
+		await expect(assertSealedUpload(new Uint8Array(0), "office")).rejects.toThrow(PlaintextUploadError)
 		await expect(assertSealedUpload(CFB, "office")).resolves.toBeUndefined()
 		await expect(assertSealedUpload(BYTES, undefined)).resolves.toBeUndefined()
 	})
@@ -452,8 +453,8 @@ describe("assertSealedUpload", () => {
 
 		await expect(assertSealedUpload(odt("aes-gcm"), "odf")).resolves.toBeUndefined()
 		await expect(assertSealedUpload(odt("aes-cbc"), "odf")).resolves.toBeUndefined()
-		await expect(assertSealedUpload(await plain(), "odf")).rejects.toThrow(DocxPlaintextUploadError)
-		await expect(assertSealedUpload(BYTES, "odf")).rejects.toThrow(DocxPlaintextUploadError)
-		await expect(assertSealedUpload(CFB, "odf")).rejects.toThrow(DocxPlaintextUploadError)
+		await expect(assertSealedUpload(await plain(), "odf")).rejects.toThrow(PlaintextUploadError)
+		await expect(assertSealedUpload(BYTES, "odf")).rejects.toThrow(PlaintextUploadError)
+		await expect(assertSealedUpload(CFB, "odf")).rejects.toThrow(PlaintextUploadError)
 	})
 })

@@ -1,10 +1,11 @@
 import { cfbBytes } from "../../core/cfb/index"
 import { passwordDataSpaces } from "../../core/encryption/index"
+import { passwordOdfSealing } from "../../core/odf/crypto"
 import type { EncryptedStreams } from "./generate"
 
 // Test support for apps (@filen/office/testing/encryption): encrypted packages built with Node's crypto,
 // independently of the package's own WebCrypto backend, and the compound file Word writes around them; Excel 97–2003
-// workbooks built record by record, plain or encrypted. Node only.
+// workbooks built record by record, plain or encrypted; and OpenDocument packages sealed as the app seals them. Node only.
 
 export {
 	encryptedXlsStream,
@@ -41,4 +42,9 @@ export function encryptedOfficeFile(
 		{ path: ["EncryptedPackage"], bytes: streams.encryptedPackage },
 		...extra
 	])
+}
+
+// An unencrypted OpenDocument package sealed under `password`, each entry on its own.
+export async function encryptedOdfFile(plain: Uint8Array, password: string): Promise<Uint8Array> {
+	return (await passwordOdfSealing(password)).seal(plain)
 }

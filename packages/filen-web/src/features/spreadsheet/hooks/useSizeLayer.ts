@@ -22,6 +22,8 @@ export interface SizeLayerHandle {
 	update: (sheet: number, axis: SizeAxis, entries: readonly SizeEntry[]) => void
 	// A CSV's rows or columns moved: its sizes move with them (an undone delete gets its sizes back).
 	follow: (sheet: number, shift: AxisEdit & { revert: boolean }) => void
+	// A save has just written the content as it stands: the call that keeps the sizes belonging to it, once it is stored.
+	capture: () => () => void
 }
 
 // The layers live in the app's key-value store; the layer module checks what it reads back.
@@ -38,19 +40,97 @@ function persist(key: LayerKey, layer: SizeLayer): void {
 	})
 }
 
-// A change to the layer, with the stash an undone delete takes its sizes back from.
-type LayerChange = (current: { layer: SizeLayer; stash: StashedSizes[] }) => { layer: SizeLayer; stash: StashedSizes[] }
+type SizeShift = AxisEdit & { readonly sheet: number; readonly revert: boolean }
 
-// The local size layer of the file on show: loaded once per key, saved once per change. The layer of
-// record is held in a ref, so two changes before a re-render both land; changes made before the stored
-// sizes have loaded are replayed onto them, and nothing is saved until then (a save would replace them).
+// The sizes as one version of the content has them, and the shifts made to it since.
+interface VersionSizes {
+	readonly layer: SizeLayer
+	readonly shifts: readonly SizeShift[]
+}
+
+interface SizeState {
+	// As shown, with the stash an undone delete takes its sizes back from.
+	readonly layer: SizeLayer
+	readonly stash: StashedSizes[]
+	// The stored content's, which alone are kept: a shift that is never saved leaves them as they were.
+	readonly stored: VersionSizes
+	// The content's a save wrote last, until it is stored.
+	readonly captured: VersionSizes | null
+}
+
+type SizeChange = (state: SizeState) => SizeState
+
+function openedState(layer: SizeLayer): SizeState {
+	return { layer, stash: [], stored: { layer, shifts: [] }, captured: null }
+}
+
+// Sizes given for the shown content, where it had them before `shifts`; those in runs inserted since are dropped.
+function mappedBack(sheet: number, axis: SizeAxis, entries: readonly SizeEntry[], shifts: readonly SizeShift[]): SizeEntry[] {
+	// Moved as a layer of their positions in `entries`: a layer holds no null size.
+	const positions = updateLayer(
+		EMPTY_LAYER,
+		sheet,
+		axis,
+		entries.map(([index], position): SizeEntry => [index, position])
+	)
+	const moved = shifts.reduceRight(
+		(layer, shift) => followShift(layer, shift.sheet, { ...shift, revert: !shift.revert }, []).layer,
+		positions
+	)
+
+	return [...(moved.get(sheet)?.[axis] ?? [])].map(([index, position]): SizeEntry => [index, entries[position]?.[1] ?? null])
+}
+
+function resized(state: SizeState, sheet: number, axis: SizeAxis, entries: readonly SizeEntry[]): SizeState {
+	const layer = updateLayer(state.layer, sheet, axis, entries)
+	const resize = (version: VersionSizes): VersionSizes => {
+		if (version.layer === state.layer && version.shifts.length === 0) {
+			return { layer, shifts: version.shifts }
+		}
+
+		const mapped = mappedBack(sheet, axis, entries, version.shifts)
+
+		return mapped.length === 0 ? version : { layer: updateLayer(version.layer, sheet, axis, mapped), shifts: version.shifts }
+	}
+
+	return { ...state, layer, stored: resize(state.stored), captured: state.captured === null ? null : resize(state.captured) }
+}
+
+// An undo or redo of the last shift takes it back.
+function withShift(version: VersionSizes, shift: SizeShift): VersionSizes {
+	const last = version.shifts.at(-1)
+	const takesBack =
+		last !== undefined &&
+		last.revert !== shift.revert &&
+		last.sheet === shift.sheet &&
+		last.type === shift.type &&
+		last.axis === shift.axis &&
+		last.at === shift.at &&
+		last.count === shift.count
+
+	return { layer: version.layer, shifts: takesBack ? version.shifts.slice(0, -1) : [...version.shifts, shift] }
+}
+
+function shifted(state: SizeState, shift: SizeShift): SizeState {
+	const { layer, stash } = followShift(state.layer, shift.sheet, shift, state.stash)
+	const stored = withShift(state.stored, shift)
+	const captured = state.captured === null ? null : withShift(state.captured, shift)
+	// Undone or redone back to the stored content, or to the one a save wrote last.
+	const same = [stored, captured].find(version => version?.shifts.length === 0)
+
+	return { layer: same?.layer ?? layer, stash, stored, captured }
+}
+
+// The local size layer of the file on show: loaded once per key, saved with each resize, and a shift with the content
+// it belongs to. The state of record is held in a ref, so two changes before a re-render both land; changes made before
+// the stored sizes have loaded are replayed onto them, and nothing is saved until then (a save would replace them).
 export function useSizeLayer(key: LayerKey): SizeLayerHandle {
 	const { kind, id } = key
 	const keyId = `${kind}:${id}`
 	const [shown, setShown] = useState<{ keyId: string; layer: SizeLayer }>({ keyId, layer: EMPTY_LAYER })
-	const current = useRef<{ layer: SizeLayer; stash: StashedSizes[] }>({ layer: EMPTY_LAYER, stash: [] })
+	const current = useRef<SizeState>(openedState(EMPTY_LAYER))
 	// Changes made before the stored sizes loaded; null once they have.
-	const pending = useRef<LayerChange[] | null>([])
+	const pending = useRef<SizeChange[] | null>([])
 
 	// Another file starts from nothing (its refs are reset by the effect below, before its load).
 	if (shown.keyId !== keyId) {
@@ -60,7 +140,7 @@ export function useSizeLayer(key: LayerKey): SizeLayerHandle {
 	useEffect(() => {
 		let live = true
 
-		current.current = { layer: EMPTY_LAYER, stash: [] }
+		current.current = openedState(EMPTY_LAYER)
 		pending.current = []
 
 		loadLayer(storage, { kind, id }).then(
@@ -69,18 +149,14 @@ export function useSizeLayer(key: LayerKey): SizeLayerHandle {
 					return
 				}
 
-				const replayed = (pending.current ?? []).reduce((state, change) => change(state), {
-					layer: loaded,
-					stash: [] as StashedSizes[]
-				})
-				const changed = (pending.current?.length ?? 0) > 0
+				const replayed = (pending.current ?? []).reduce((state, change) => change(state), openedState(loaded))
 
 				pending.current = null
 				current.current = replayed
 				setShown({ keyId: `${kind}:${id}`, layer: replayed.layer })
 
-				if (changed) {
-					persist({ kind, id }, replayed.layer)
+				if (replayed.stored.layer !== loaded) {
+					persist({ kind, id }, replayed.stored.layer)
 				}
 			},
 			(e: unknown) => {
@@ -93,30 +169,36 @@ export function useSizeLayer(key: LayerKey): SizeLayerHandle {
 		}
 	}, [kind, id])
 
-	function change(apply: LayerChange): void {
-		const before = current.current.layer
+	function change(apply: SizeChange): void {
+		const before = current.current
+		const after = apply(before)
 
-		current.current = apply(current.current)
+		current.current = after
 		pending.current?.push(apply)
 
-		if (current.current.layer === before) {
-			return
+		if (after.layer !== before.layer) {
+			setShown({ keyId, layer: after.layer })
 		}
 
-		setShown({ keyId, layer: current.current.layer })
-
-		if (pending.current === null) {
-			persist({ kind, id }, current.current.layer)
+		if (pending.current === null && after.stored.layer !== before.stored.layer) {
+			persist({ kind, id }, after.stored.layer)
 		}
 	}
 
 	return {
 		layer: shown.keyId === keyId ? shown.layer : EMPTY_LAYER,
 		update: (sheet, axis, entries) => {
-			change(state => ({ layer: updateLayer(state.layer, sheet, axis, entries), stash: state.stash }))
+			change(state => resized(state, sheet, axis, entries))
 		},
 		follow: (sheet, shift) => {
-			change(state => followShift(state.layer, sheet, shift, state.stash))
+			change(state => shifted(state, { ...shift, sheet }))
+		},
+		capture: () => {
+			change(state => ({ ...state, captured: { layer: state.layer, shifts: [] } }))
+
+			return () => {
+				change(state => (state.captured === null ? state : { ...state, stored: state.captured, captured: null }))
+			}
 		}
 	}
 }

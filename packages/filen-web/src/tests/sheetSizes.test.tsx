@@ -7,6 +7,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MAX_RESIZE_TARGETS, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "@filen/office/core/sheet"
 import type { SheetGridModel, SheetGridProps, SheetGridSizes } from "@filen/office/react/sheet"
 import type { DriveItem } from "@/features/drive/lib/item"
+import type { SpreadsheetSaveSource } from "@/features/spreadsheet/save/sheetSave.logic"
 import { preview } from "@/locales/en/preview"
 import { openGrid } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
@@ -77,13 +78,14 @@ const item = {
 	data: { uuid: "u-sizes", stableUUID: "stable-sizes", decryptedMeta: { name: "s.csv" }, size: 1n }
 } as unknown as DriveItem
 
-function open() {
+function open(saveRef: { current: SpreadsheetSaveSource | null } = { current: null }) {
 	return render(
 		<SheetViewer
 			item={item}
 			documentKey="sizes"
 			alt="s.csv"
 			editable
+			saveRef={saveRef}
 		/>
 	)
 }
@@ -207,6 +209,42 @@ describe("sizes kept beside a text file", () => {
 			{ timeout: 5000 }
 		)
 		expect(columns()?.has(1)).toBe(false)
+	})
+
+	it("moves the kept sizes with a deleted column only once that is saved", async () => {
+		const saveRef: { current: SpreadsheetSaveSource | null } = { current: null }
+		const kept = (): unknown => kv.get("spreadsheet.sizes.v1.stable-sizes")
+		const cols = (entries: [number, number][]): unknown => ({ sheets: { "0": { cols: entries, rows: [] } } })
+
+		kv.set("spreadsheet.sizes.v1.stable-sizes", cols([[2, 150]]))
+
+		const view = open(saveRef)
+
+		await waitFor(
+			() => {
+				expect(columns()?.get(2)).toBe(150)
+				expect(saveRef.current).not.toBeNull()
+			},
+			{ timeout: 5000 }
+		)
+		await act(async () => {
+			await grid().command({ type: "axis.delete", sheet: grid().getSnapshot().sheet, axis: "cols", at: 0, count: 1 })
+		})
+		await waitFor(
+			() => {
+				expect(columns()?.get(1)).toBe(150)
+			},
+			{ timeout: 5000 }
+		)
+
+		const snapshot = await act(() => saveRef.current?.() ?? Promise.reject(new Error("no save")))
+
+		expect(kept()).toEqual(cols([[2, 150]]))
+
+		// Closed as the upload ended.
+		view.unmount()
+		await act(() => snapshot.commit())
+		expect(kept()).toEqual(cols([[1, 150]]))
 	})
 
 	it("resets a kept column width from the grid's menu", async () => {

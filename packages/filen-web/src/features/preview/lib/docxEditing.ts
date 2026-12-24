@@ -9,14 +9,12 @@ import {
 	type RevertibleUnit
 } from "@filen/office/core/docx/edit"
 import { DocxSaveError, prepareDocxSave, writerProof } from "@filen/office/core/docx/write"
-import { isSealedOdfPackage } from "@filen/office/core/odf"
 import type { ConvertEdited } from "@/features/preview/lib/docxLiveFile"
 import { OFFICE_HYPHENATION_URLS } from "virtual:office-hyphenation"
 import { fetchFontAssets, hyphenationLibrary, windowServices, type DocxUnlockedDocument } from "@filen/office/dom/docx"
 import {
 	docxSealer,
 	inThreadEditingHost,
-	isSealedOfficeFile,
 	type DocxEditingHost,
 	type DocxEditingOptions,
 	type DocxEditingWriter,
@@ -147,25 +145,6 @@ export async function takeProtectedDocument(document: DocxUnlockedDocument, sign
 			open = false
 			releaseIfIdle()
 		}
-	}
-}
-
-// What a save of a password-protected document hands to the upload must be sealed, never the decrypted zip: an
-// Office document as a compound file, an OpenDocument package with every stream encrypted. Checked once more right
-// before it leaves the editor.
-export class DocxPlaintextUploadError extends Error {
-	constructor() {
-		super("A password-protected document's save is not sealed")
-
-		this.name = "DocxPlaintextUploadError"
-	}
-}
-
-export type SealedUpload = "office" | "odf"
-
-export async function assertSealedUpload(bytes: Uint8Array, sealed: SealedUpload | undefined): Promise<void> {
-	if (sealed === "office" ? !isSealedOfficeFile(bytes) : sealed === "odf" ? !(await isSealedOdfPackage(bytes)) : false) {
-		throw new DocxPlaintextUploadError()
 	}
 }
 
