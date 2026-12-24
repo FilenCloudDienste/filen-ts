@@ -1844,12 +1844,11 @@ export class AudioEngine {
 		}
 
 		void this.deps.resolveCover(track).then(result => {
-			if (result === null) {
-				return
-			}
+			const cover = result?.cover ?? null
 
-			if (result.cover !== null) {
-				this.applyCover(track.uuid, result.cover)
+			// The tags may be read although the cover was not, so they are published either way.
+			if (cover !== null) {
+				this.applyCover(track.uuid, cover)
 			}
 
 			const state = useAudioStore.getState()

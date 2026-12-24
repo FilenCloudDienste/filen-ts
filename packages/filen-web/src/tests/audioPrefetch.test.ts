@@ -844,6 +844,26 @@ describe("metadata extraction — current + one-ahead only", () => {
 		expect(getTrackTags("a")).toEqual(record("a", false))
 	})
 
+	it("publishes the tags of a track whose cover could not be read", async () => {
+		const setMetadata = vi.fn<NonNullable<AudioEngineDeps["mediaSession"]>["setMetadata"]>()
+		const engine = makeEngine({
+			createElement: events => makeFakeElement(events).adapter,
+			resolveSource: t => Promise.resolve(urlSource(`src:${t.uuid}`, released)),
+			resolveCover: t => {
+				putTrackTags(t.uuid, record(t.uuid, true))
+
+				return Promise.resolve(null)
+			},
+			mediaSession: { setMetadata, setPlaybackState: () => undefined, setPositionState: () => undefined }
+		})
+
+		await engine.enqueueAndPlay([track("a")], 0)
+		await flush()
+
+		expect(setMetadata.mock.lastCall?.[1]).toEqual(record("a", true))
+		expect(setMetadata.mock.lastCall?.[2]).toBeNull()
+	})
+
 	it("fills a missing duration from the media element, never overriding a tagged one", async () => {
 		const h = makeHarness()
 

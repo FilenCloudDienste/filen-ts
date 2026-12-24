@@ -180,6 +180,29 @@ describe("Mermaid fences in the file preview", () => {
 		expect(note.compareDocumentPosition(source) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 	})
 
+	it("shows the note and the source of a drawing the browser cannot load, until another one replaces it", async () => {
+		const view = (text: string) => (
+			<PreviewMarkdown
+				text={text}
+				alt="flows.md"
+			/>
+		)
+		const { rerender } = render(view(fences(1)), { wrapper })
+
+		bringNear(0)
+		fireEvent.error(await screen.findByRole("img", { name: "Mermaid diagram" }))
+
+		expect(screen.getByText("This diagram can't be shown.")).toBeTruthy()
+		expect(screen.getByText("graph TD; A0-->B")).toBeTruthy()
+		expect(screen.queryByRole("status")).toBeNull()
+
+		renderSpy.mockResolvedValue({ kind: "svg", url: "data:image/svg+xml,other" })
+		rerender(view(fences(1).replace("A0", "A1")))
+
+		expect((await screen.findByRole("img", { name: "Mermaid diagram" })).getAttribute("src")).toBe("data:image/svg+xml,other")
+		expect(screen.queryByText("This diagram can't be shown.")).toBeNull()
+	})
+
 	it("leaves notes and assistant replies with the fence as code", () => {
 		const { container } = render(
 			<MarkdownRenderer
@@ -200,5 +223,19 @@ describe("a Mermaid file", () => {
 
 		expect(await screen.findByRole("img", { name: "Mermaid diagram" })).toBeTruthy()
 		expect(renderSpy).toHaveBeenCalledWith("pie\n  'a': 1", "dark")
+	})
+
+	it("shows the note and the source when the browser cannot load its drawing", async () => {
+		const { rerender } = render(<MermaidFileDiagram source="pie one" />, { wrapper })
+
+		fireEvent.error(await screen.findByRole("img", { name: "Mermaid diagram" }))
+
+		expect(screen.getByText("This diagram can't be shown.")).toBeTruthy()
+		expect(screen.getByText("pie one")).toBeTruthy()
+
+		renderSpy.mockResolvedValue({ kind: "svg", url: "data:image/svg+xml,other" })
+		rerender(<MermaidFileDiagram source="pie two" />)
+
+		expect(await screen.findByRole("img", { name: "Mermaid diagram" })).toBeTruthy()
 	})
 })

@@ -120,6 +120,24 @@ describe("note index", () => {
 		expect((await api.noteIndexSearch(ACCOUNT, "ış", 100))[0]?.[1]).toBe(`  Plan: İzmir, K${SNIPPET_OPEN}IŞ${SNIPPET_CLOSE}`)
 	})
 
+	it("cuts a short query's snippet between characters, never inside an emoji", async () => {
+		const party = "\u{1f389}"
+
+		// The cut 24 units before the hit falls inside an emoji, then the one that ends the snippet.
+		await api.noteIndexPut(ACCOUNT, [row("a", 1, `${party.repeat(16)}azq end`), row("b", 2, `zq${"-".repeat(69)}${party.repeat(4)}`)])
+
+		const snippets = new Map(await api.noteIndexSearch(ACCOUNT, "zq", 100))
+
+		expect(snippets.get("a")).toBe(`…${party.repeat(12)}a${SNIPPET_OPEN}zq${SNIPPET_CLOSE} end`)
+		expect(snippets.get("b")).toBe(`${SNIPPET_OPEN}zq${SNIPPET_CLOSE}${"-".repeat(69)}${party}…`)
+	})
+
+	it("adds no ellipsis when the whole last emoji completes the text", async () => {
+		await api.noteIndexPut(ACCOUNT, [row("a", 1, `zq${"-".repeat(69)}\u{1f389}`)])
+
+		expect((await api.noteIndexSearch(ACCOUNT, "zq", 100))[0]?.[1]).toBe(`${SNIPPET_OPEN}zq${SNIPPET_CLOSE}${"-".repeat(69)}\u{1f389}`)
+	})
+
 	it("ranks the denser match first and marks the hits in its snippet", async () => {
 		await api.noteIndexPut(ACCOUNT, [
 			row("sparse", 1, "a long note that mentions launch once among many other words about other things"),

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { MacroInspection } from "@filen/office/dom/macros/inspect"
+import { strToU8, zipSync } from "fflate"
+import { inspectMacros, type InspectMacrosOptions, type MacroInspection } from "@filen/office/dom/macros/inspect"
+import { BLOCK_BYTES } from "@filen/shared/videos"
 import { MACRO_INSPECTION_KILL_MS, MACRO_INSPECTION_TOTAL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
 import { BASIC_EVENT_LIMIT } from "@filen/office/core/macros/basic/odf"
 import { XLM_LIMITS } from "@filen/office/core/macros/xlm"
@@ -468,7 +470,7 @@ describe("an inspection through a range port", () => {
 	}
 
 	// The inspection worker over a served port: every message it posts, up to its reply.
-	async function runWorker(read: () => Promise<Uint8Array>, damaged = false): Promise<unknown[]> {
+	async function runWorker(read: (start: number, end: number) => Promise<Uint8Array>, damaged = false, size = 4): Promise<unknown[]> {
 		const scope = new EventTarget() as EventTarget & { postMessage: (data: unknown) => void }
 		const posted: unknown[] = []
 		const { port1, port2 } = new MessageChannel()
@@ -481,7 +483,7 @@ describe("an inspection through a range port", () => {
 		vi.stubGlobal("self", scope)
 		vi.resetModules()
 		await import("@/workers/macroInspect.worker")
-		scope.dispatchEvent(new MessageEvent("message", { data: { kind: "range", port: port2, size: 4 } }))
+		scope.dispatchEvent(new MessageEvent("message", { data: { kind: "range", port: port2, size } }))
 		await vi.waitFor(() => {
 			expect(posted.some(message => typeof message === "object" && message !== null && "ok" in message)).toBe(true)
 		})
@@ -614,6 +616,52 @@ describe("an inspection through a range port", () => {
 		expect(notices).toEqual(notices.map((_, i) => ({ read: i % 2 === 0 ? "start" : "end" })))
 		expect(notices.length % 2).toBe(0)
 		expect(parseMacroInspectReply(posted.at(-1))).toEqual({ kind: "none", xlm: { kind: "none" } })
+	})
+
+	it("reads each block of the document at most once, and finds the project the bytes hold", async () => {
+		const xml = (body: string) => strToU8(`<?xml version="1.0" encoding="UTF-8"?>${body}`)
+		const library = 'xmlns:library="http://openoffice.org/2000/library" xmlns:xlink="http://www.w3.org/1999/xlink"'
+		const bytes = zipSync(
+			{
+				mimetype: strToU8("application/vnd.oasis.opendocument.presentation"),
+				"content.xml": xml('<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>'),
+				"Basic/script-lc.xml": xml(
+					`<library:libraries ${library}><library:library library:name="Standard" library:link="false"/></library:libraries>`
+				),
+				"Pictures/a.bin": new Uint8Array(BLOCK_BYTES * 3).fill(7),
+				"Basic/Standard/script-lb.xml": xml(
+					`<library:library ${library} library:name="Standard" library:readonly="false" library:passwordprotected="false"><library:element library:name="Module1"/></library:library>`
+				),
+				"Basic/Standard/Module1.xml": xml(
+					'<script:module xmlns:script="http://openoffice.org/2000/script" script:name="Module1" script:language="StarBasic">Sub Main\nEnd Sub</script:module>'
+				),
+				"empty.xml": new Uint8Array(0)
+			},
+			{ level: 0 }
+		)
+		const reads = new Map<number, number>()
+		const posted = await runWorker(
+			(start, end) => {
+				for (let block = Math.floor(start / BLOCK_BYTES); block * BLOCK_BYTES < end; block++) {
+					reads.set(block, (reads.get(block) ?? 0) + 1)
+				}
+
+				return Promise.resolve(bytes.slice(start, end))
+			},
+			false,
+			bytes.length
+		)
+		const inspection = parseMacroInspectReply(posted.at(-1))
+		const whole = await inspectMacros(bytes, { der: {} } as InspectMacrosOptions)
+
+		expect(inspection).toMatchObject({ kind: "project", project: { container: "odf", readable: true } })
+		expect(inspection).toEqual(whole)
+		// The archive's tail search reaches into block 2; block 1 holds nothing but the picture.
+		expect([...reads.entries()].sort(([a], [b]) => a - b)).toEqual([
+			[0, 1],
+			[2, 1],
+			[3, 1]
+		])
 	})
 
 	it("ends a read that failed or arrived damaged before it reports the failure", async () => {

@@ -181,6 +181,14 @@ export function noteIndexPrune(db: Exec, account: string, keep: readonly string[
 const SNIPPET_LEAD = 24
 const SNIPPET_CHARS = 72
 
+// `at` as a place to cut `text`: moved by `step` when it falls inside a surrogate pair, so no half of one is shown.
+function cutAt(text: string, at: number, step: -1 | 1): number {
+	const before = text.charCodeAt(at - 1)
+	const after = text.charCodeAt(at)
+
+	return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff ? at + step : at
+}
+
 // A snippet for a hit the trigram index did not find (every query part under 3 characters): the text around the
 // first part's first occurrence, marked like snippet()'s. Located on the folded text, which keeps its indexes
 // for all but a few characters; a miss there shows the text's start.
@@ -188,12 +196,14 @@ function plainSnippet(text: string, part: string): string {
 	const at = foldForNameSearch(text).indexOf(part)
 
 	if (at === -1) {
-		return text.slice(0, SNIPPET_CHARS) + (text.length > SNIPPET_CHARS ? "…" : "")
+		const cut = cutAt(text, SNIPPET_CHARS, 1)
+
+		return text.slice(0, cut) + (cut < text.length ? "…" : "")
 	}
 
-	const start = Math.max(0, at - SNIPPET_LEAD)
+	const start = cutAt(text, Math.max(0, at - SNIPPET_LEAD), -1)
 	const hitEnd = at + part.length
-	const end = Math.max(hitEnd, Math.min(text.length, start + SNIPPET_CHARS))
+	const end = cutAt(text, Math.max(hitEnd, Math.min(text.length, start + SNIPPET_CHARS)), 1)
 
 	return (
 		(start > 0 ? "…" : "") +

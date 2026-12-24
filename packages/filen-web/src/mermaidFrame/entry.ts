@@ -43,6 +43,11 @@ function sized(svg: string): string {
 	return resized + svg.slice(tag.length)
 }
 
+// Mermaid's answer is HTML-serialised, the page's picture parses as XML: of the entities HTML writes, XML lacks this one.
+function xmlEntities(svg: string): string {
+	return svg.replaceAll("&nbsp;", "&#160;")
+}
+
 async function render(job: MermaidJob): Promise<MermaidReply> {
 	if (configured !== job.theme) {
 		mermaid.initialize(mermaidFrameConfig(job.theme))
@@ -52,7 +57,7 @@ async function render(job: MermaidJob): Promise<MermaidReply> {
 	try {
 		const { svg } = await mermaid.render(`mermaid-${String(job.id)}`, job.source)
 
-		return { id: job.id, svg: sized(svg) }
+		return { id: job.id, svg: xmlEntities(sized(svg)) }
 	} catch (e) {
 		return { id: job.id, error: TOO_COMPLEX.test(e instanceof Error ? e.message : String(e)) ? "tooComplex" : "failed" }
 	}

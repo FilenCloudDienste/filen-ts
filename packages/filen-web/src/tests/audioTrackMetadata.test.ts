@@ -24,9 +24,12 @@ vi.mock("@/lib/storage/leader", () => ({
 		})
 }))
 
+const { makeCoverThumbnail } = vi.hoisted(() => ({ makeCoverThumbnail: vi.fn() }))
+
+vi.mock("@/lib/sdk/thumbnailSdk", () => ({ thumbnailSdk: { makeCoverThumbnail } }))
 vi.mock("@/features/drive/lib/thumbCache", () => ({ readThumbnailBlob: vi.fn(), deleteThumbnail: vi.fn() }))
 
-const { TrackMetadataService } = await import("@/features/audio/lib/trackMetadata")
+const { TrackMetadataService, coverThumbnail } = await import("@/features/audio/lib/trackMetadata")
 const { JobQueue } = await import("@/features/audio/lib/trackMetadata.logic")
 const { planTrackTagEvictions, trackTagsKey, trackDisplayTitle, TRACK_TAGS_MAX_RECORDS } =
 	await import("@/features/audio/lib/trackTags.logic")
@@ -294,6 +297,20 @@ describe("useTrackTagsStore", () => {
 	})
 })
 
+describe("coverThumbnail", () => {
+	it("settles a cover past the SDK's source cap as none, and rejects for any other failure", async () => {
+		makeCoverThumbnail.mockRejectedValueOnce({ species: "sdk", kind: "InsufficientMemory", label: "cap", message: "cap" })
+
+		expect(await coverThumbnail(new Uint8Array([1]))).toBeNull()
+
+		const died = { species: "sdk", kind: "Internal", label: "died", message: "thumbnail decode worker died" }
+
+		makeCoverThumbnail.mockRejectedValueOnce(died)
+
+		await expect(coverThumbnail(new Uint8Array([1]))).rejects.toBe(died)
+	})
+})
+
 describe("TrackMetadataService", () => {
 	it("reads a track once, persists its tags, and keeps its cover thumbnail URL", async () => {
 		const { service, deps } = makeService()
@@ -416,6 +433,36 @@ describe("TrackMetadataService", () => {
 		await service.request(track("a"), { refresh: true }).promise
 
 		expect(deps.readRemote).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps a cover that failed as one still to be read, once per session", async () => {
+		const { service, deps } = makeService()
+
+		deps.readRemote.mockResolvedValueOnce({ ...parsed(), coverFailed: true })
+
+		await service.request(track("a")).promise
+
+		expect(getTrackTags("a")).toMatchObject({ title: "Song", cover: true })
+
+		deps.readRemote.mockResolvedValueOnce(parsed(new Uint8Array([1])))
+
+		await service.request(track("a"), { refresh: true }).promise
+
+		expect(service.peekCoverUrl("a")).toBe("blob:1")
+
+		expect(await service.request(track("a"), { refresh: true }).promise).toEqual({ type: "unavailable" })
+		expect(deps.readRemote).toHaveBeenCalledTimes(2)
+	})
+
+	it("keeps a cover's flag when re-reading an evicted one fails", async () => {
+		const { service, deps } = makeService()
+
+		putTrackTags("a", record({ cover: true }))
+		deps.readRemote.mockResolvedValueOnce({ ...parsed(), coverFailed: true })
+
+		await service.request(track("a"), { refresh: true }).promise
+
+		expect(getTrackTags("a")?.cover).toBe(true)
 	})
 
 	it("writes the gain with every new parse, and reads the cover with it", async () => {
@@ -681,6 +728,15 @@ describe("TrackMetadataService", () => {
 
 			expect((await service.playbackCover(track("a")))?.cover?.size).toBe(1)
 			expect(deps.readRemote).toHaveBeenCalledTimes(1)
+		})
+
+		it('resolves null, not "no cover", when the cover failed', async () => {
+			const { service, deps } = makeService()
+
+			deps.readRemote.mockResolvedValueOnce({ ...parsed(), coverFailed: true })
+
+			expect(await service.playbackCover(track("a"))).toBeNull()
+			expect(getTrackTags("a")).toMatchObject({ title: "Song", cover: true })
 		})
 
 		it("resolves null when the track could not be read", async () => {

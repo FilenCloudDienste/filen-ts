@@ -4,8 +4,10 @@ import { extensionStart } from "@filen/shared"
 // One audio file's parsed tags, persisted per file uuid so a track already read costs nothing on any later
 // visit. A uuid rotates whenever the file's content changes, so uuid keying is the whole invalidation
 // story. `parsed: false` records a file the parser could not read (final for that content); `cover` is
-// true only when a cover thumbnail was actually stored in the thumbnail cache. `gain` is absent on a record parsed
-// before ReplayGain was read ("not read yet"); a new parse always carries it, all nulls when the file has none.
+// false only when the file has no cover that can be shown; true does not promise a stored thumbnail (evicted since, or
+// its decode failed), and one missing from the thumbnail cache is read from the file again. `gain` is absent on a
+// record parsed before ReplayGain was read ("not read yet"); a new parse always carries it, all nulls when the file has
+// none.
 // `oggVideo`, on an Ogg file's record only: the real picture stream its head holds (oggHeadVideo), null when the read
 // found none, absent when the record predates the check.
 export const trackGainSchema = type({

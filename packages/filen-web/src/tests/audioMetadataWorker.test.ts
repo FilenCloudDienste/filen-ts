@@ -218,6 +218,39 @@ describe("readAudioMetadata (ranged)", () => {
 		expect(refusing.storeThumbnail).not.toHaveBeenCalled()
 	})
 
+	it("keeps the tags and marks the cover as failed when its thumbnail call rejects", async () => {
+		const bytes = mp3(8192)
+		const deps = makeDeps()
+
+		deps.makeThumbnail.mockRejectedValue(new Error("worker gone"))
+
+		expect(await readAudioMetadata(bytes.length, "audio/mpeg", readerOver(bytes), deps)).toMatchObject({
+			type: "parsed",
+			tags: { title: "Night Drive" },
+			thumbnail: null,
+			coverFailed: true
+		})
+		expect(deps.storeThumbnail).not.toHaveBeenCalled()
+
+		deps.makeThumbnail.mockResolvedValue(null)
+
+		expect(await readAudioMetadata(bytes.length, "audio/mpeg", readerOver(bytes), deps)).not.toHaveProperty("coverFailed")
+	})
+
+	it("rejects when the read is cancelled while its cover fails", async () => {
+		const controller = new AbortController()
+		const bytes = mp3(8192)
+		const deps = makeDeps(controller.signal)
+
+		deps.makeThumbnail.mockImplementation(() => {
+			controller.abort()
+
+			return Promise.reject(new Error("cancelled"))
+		})
+
+		await expect(readAudioMetadata(bytes.length, "audio/mpeg", readerOver(bytes), deps)).rejects.toBeDefined()
+	})
+
 	it('reads ReplayGain from the raw TXXX frames, "+3.2dB" without a space included', async () => {
 		const bytes = mp3(8192, false, [
 			["REPLAYGAIN_TRACK_GAIN", "+3.2dB"],

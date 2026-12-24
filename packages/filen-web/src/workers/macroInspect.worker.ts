@@ -4,6 +4,7 @@ import { crc32, type ByteSource } from "@filen/office/core/opc"
 import { Integer, ObjectIdentifier, OctetString, Sequence, fromBER } from "asn1js"
 import { ExtKeyUsage, RSAPublicKey } from "pkijs"
 import type { MacroInspectNotice, MacroInspectReply } from "@/features/office/macros/inspect"
+import { BlockCache } from "@/lib/media/blockCache"
 import { rangePortReader } from "@/lib/media/rangePort"
 
 // The macro inspection worker: one throwaway worker per inspection. It parses
@@ -23,28 +24,40 @@ function notify(read: MacroInspectNotice["read"]): void {
 	self.postMessage({ read } satisfies MacroInspectNotice)
 }
 
-// A document read through a range port: every read checked against the CRC-32 the serving side computed, so the
-// project digest consent binds to is over the file's own bytes. The worker's termination ends the reads.
+// Blocks held: the archive's directory, the project and the parts read beside it, a few MiB until the worker ends.
+const BLOCK_CAPACITY = 8
+
+// A document read through a range port, in whole blocks each fetched once: the readers ask for a few bytes at a time,
+// and every request costs the serving side a whole chunk. Every fetch is checked against the CRC-32 the serving side
+// computed, so the project digest consent binds to is over the file's own bytes. What read() returns may be a view of a
+// held block: never to be changed or transferred. The worker's termination ends the reads.
 function rangeSource(port: MessagePort, size: number): ByteSource {
 	const reader = rangePortReader(port)
-	const signal = new AbortController().signal
+	const blocks = new BlockCache(
+		size,
+		async (start, end, signal) => {
+			notify("start")
+
+			// The end is told before anything looks at the bytes: the page's budget runs again from there.
+			const read = await reader.readChecked(start, end, 0, signal).finally(() => {
+				notify("end")
+			})
+
+			if (read.bytes.length !== end - start || crc32(read.bytes, 0) !== read.crc)
+				throw new Error("a range of the document arrived damaged")
+
+			return read.bytes
+		},
+		{ capacity: BLOCK_CAPACITY, readAhead: 0 }
+	)
 
 	return {
 		size,
 		async read(offset, length) {
 			if (offset < 0 || length < 0 || offset + length > size) throw new RangeError("Read outside the document")
 
-			notify("start")
-
-			// The end is told before anything looks at the bytes: the page's budget runs again from there.
-			const read = await reader.readChecked(offset, offset + length, 0, signal).finally(() => {
-				notify("end")
-			})
-
-			if (read.bytes.length !== length || crc32(read.bytes, 0) !== read.crc)
-				throw new Error("a range of the document arrived damaged")
-
-			return read.bytes
+			// The cache refuses an empty range.
+			return length === 0 ? new Uint8Array(0) : blocks.read(offset, offset + length)
 		}
 	}
 }

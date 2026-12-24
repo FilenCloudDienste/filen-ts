@@ -19,15 +19,16 @@ export interface AudioTrackTags {
 // than tags ever need). "readFailed" says nothing about the file: the bytes did not arrive this time.
 // `gain` is all nulls for a file without ReplayGain tags. `video`: an Ogg file whose head, as the parse read it, holds
 // a real Theora/VP8 picture stream (oggHeadVideo); absent otherwise. Facts only: whether this browser plays it as a
-// video is the page's question.
+// video is the page's question. `coverFailed`: the file has a cover whose thumbnail call failed, which says nothing
+// about the cover.
 export type AudioMetadataResult =
-	| { type: "parsed"; tags: AudioTrackTags; gain: TrackGain; thumbnail: Uint8Array | null; video?: OggVideoFacts }
+	| { type: "parsed"; tags: AudioTrackTags; gain: TrackGain; thumbnail: Uint8Array | null; coverFailed?: true; video?: OggVideoFacts }
 	| { type: "unparseable"; video?: OggVideoFacts }
 	| { type: "readFailed" }
 
 export interface AudioMetadataDeps {
 	signal: AbortSignal
-	// Downscales an embedded cover; null when the image cannot be thumbnailed.
+	// Downscales an embedded cover; null when the image cannot be thumbnailed. A rejection is no answer about the image.
 	makeThumbnail: (cover: Uint8Array) => Promise<Uint8Array | null>
 	storeThumbnail: (bytes: Uint8Array) => Promise<void>
 	// A re-read for the gain alone: the cover is neither parsed, thumbnailed nor stored.
@@ -45,12 +46,14 @@ async function toResult(parsed: IAudioMetadata, deps: AudioMetadataDeps): Promis
 	const gain = parseReplayGain(parsed.native)
 	const cover = deps.skipCover === true ? null : selectCover(parsed.common.picture)
 	let thumbnail: Uint8Array | null = null
+	let coverFailed = false
 
 	if (cover !== null && cover.data.length > 0) {
 		try {
 			thumbnail = await deps.makeThumbnail(cover.data)
 		} catch (error) {
 			log.warn("audio-metadata", "cover thumbnail failed", error)
+			coverFailed = true
 		}
 	}
 
@@ -62,7 +65,7 @@ async function toResult(parsed: IAudioMetadata, deps: AudioMetadataDeps): Promis
 		})
 	}
 
-	return { type: "parsed", tags: { title, artist, album, durationSec }, gain, thumbnail }
+	return { type: "parsed", tags: { title, artist, album, durationSec }, gain, thumbnail, ...(coverFailed ? { coverFailed } : {}) }
 }
 
 async function parseTokenizer(tokenizer: BlockTokenizer, options: IOptions): Promise<IAudioMetadata> {

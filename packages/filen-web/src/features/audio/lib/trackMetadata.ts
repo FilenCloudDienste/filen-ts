@@ -2,6 +2,7 @@ import { onlineManager } from "@tanstack/react-query"
 import { InFlight } from "@filen/shared"
 import * as Comlink from "comlink"
 import { sdkApi } from "@/lib/sdk/client"
+import { asErrorDTO } from "@/lib/sdk/errors"
 import { thumbnailSdk } from "@/lib/sdk/thumbnailSdk"
 import { THUMB_MAX_DIM, THUMB_SDK_LOSSY_QUALITY } from "@/features/drive/lib/thumbnails.logic"
 import { rangeReads } from "@/lib/media/rangeReads"
@@ -326,7 +327,8 @@ export class TrackMetadataService {
 			result.thumbnail !== null ? new Blob([result.thumbnail as Uint8Array<ArrayBuffer>], { type: COVER_THUMBNAIL_TYPE }) : null
 		const record: TrackTagRecord = {
 			...result.tags,
-			cover: thumbnail !== null,
+			// A cover that failed is still the file's: read again as one that left the cache is.
+			cover: thumbnail !== null || result.coverFailed === true,
 			parsed: true,
 			gain: result.gain,
 			...oggVideoOf(track, result),
@@ -399,7 +401,7 @@ export class TrackMetadataService {
 
 	// The thumbnail the player hands to its own cover cache: from the thumbnail cache when the track has
 	// been read before (no network), otherwise from a priority read of the track itself. null when the track
-	// could not be read this time.
+	// or its cover could not be read this time.
 	public async playbackCover(track: QueueTrack): Promise<{ cover: Blob | null } | null> {
 		await hydrateTrackTags()
 
@@ -432,7 +434,11 @@ export class TrackMetadataService {
 			refresh: known !== undefined
 		}).promise
 
-		return outcome.type === "ready" ? { cover: outcome.thumbnail } : null
+		if (outcome.type !== "ready" || (outcome.thumbnail === null && outcome.record.cover)) {
+			return null
+		}
+
+		return { cover: outcome.thumbnail }
 	}
 
 	// Logout: abort what is running, drop what is waiting, forget every URL and verdict.
@@ -510,14 +516,18 @@ function considerOggVideo(track: QueueTrack, facts: OggVideoFacts): void {
 const OGG_VIDEO_BITRATE_HINT = 2_000_000
 
 // An embedded cover, decoded by the thumbnail SDK for the SDK worker's metadata read (which stores the result); null
-// when it cannot be thumbnailed. The cover arrives transferred and goes on the same way.
-async function coverThumbnail(cover: Uint8Array): Promise<Uint8Array | null> {
-	const result = await thumbnailSdk.makeCoverThumbnail(
-		Comlink.transfer(cover, [cover.buffer]),
-		THUMB_MAX_DIM,
-		THUMB_MAX_DIM,
-		THUMB_SDK_LOSSY_QUALITY
-	)
+// when it cannot be thumbnailed. The cover arrives transferred and goes on the same way. Exported for the tests.
+export async function coverThumbnail(cover: Uint8Array): Promise<Uint8Array | null> {
+	const result = await thumbnailSdk
+		.makeCoverThumbnail(Comlink.transfer(cover, [cover.buffer]), THUMB_MAX_DIM, THUMB_MAX_DIM, THUMB_SDK_LOSSY_QUALITY)
+		.catch((error: unknown) => {
+			// Past the SDK's source cap: the same for this cover every time.
+			if (asErrorDTO(error).kind === "InsufficientMemory") {
+				return { type: "overBudget" as const }
+			}
+
+			throw error
+		})
 
 	return result.type === "thumbnail" ? Comlink.transfer(result.bytes, [result.bytes.buffer]) : null
 }

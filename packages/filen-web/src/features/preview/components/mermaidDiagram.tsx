@@ -70,6 +70,17 @@ function Rendering({ source }: { source: string }) {
 function InlineSvg({ url, source }: { url: string; source: string }) {
 	const { t } = useTranslation("preview")
 	const [loaded, setLoaded] = useState(false)
+	// The drawing the browser could not load; another one (an edit, the other theme) gets its own try.
+	const [failedUrl, setFailedUrl] = useState<string | null>(null)
+
+	if (failedUrl === url) {
+		return (
+			<DiagramState
+				state={{ status: "failed" }}
+				source={source}
+			/>
+		)
+	}
 
 	return (
 		<div className="relative">
@@ -80,6 +91,9 @@ function InlineSvg({ url, source }: { url: string; source: string }) {
 				draggable={false}
 				onLoad={() => {
 					setLoaded(true)
+				}}
+				onError={() => {
+					setFailedUrl(url)
 				}}
 				// Laid out only once loaded: until then the placeholder holds its place.
 				className={loaded ? "mb-3 h-auto max-w-full" : "pointer-events-none absolute top-0 left-0 h-auto max-w-full opacity-0"}
@@ -180,12 +194,17 @@ export function MermaidFileDiagram({ source }: { source: string }) {
 	const { t } = useTranslation("preview")
 	const scope = useMermaidScope()
 	const state = useMermaidDiagram(scope, source, true)
+	// As InlineSvg's.
+	const [failedUrl, setFailedUrl] = useState<string | null>(null)
 
-	if (state.status === "svg") {
+	if (state.status === "svg" && state.url !== failedUrl) {
 		return (
 			<ZoomableImage
 				url={state.url}
 				alt={t("previewMermaidAlt")}
+				onError={() => {
+					setFailedUrl(state.url)
+				}}
 			/>
 		)
 	}
@@ -193,7 +212,7 @@ export function MermaidFileDiagram({ source }: { source: string }) {
 	return (
 		<div className="size-full overflow-auto px-6 py-4">
 			<DiagramState
-				state={state}
+				state={state.status === "svg" ? { status: "failed" } : state}
 				source={source}
 			/>
 		</div>
