@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { lengthUnit } from "@/features/preview/components/docxEditor.logic"
 import { DocxChoiceField } from "@/features/preview/components/docxFields"
+import { specialIndent } from "@/features/preview/components/docxFormatControls.logic"
 import type { TextTarget } from "@/features/presentation/components/ribbon/homeText.logic"
 import {
 	applyTextBoxPatch,
@@ -173,7 +174,7 @@ function ParagraphFields({ target, held, onClose }: { target: TextTarget; held: 
 							...(initial.special === "" ? [{ value: "" as const, label: "" }] : [])
 						]}
 						onChange={special => {
-							change({ special })
+							change(specialIndent(special, form, initial, unit))
 						}}
 					/>
 					<TextField

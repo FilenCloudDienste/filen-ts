@@ -27,9 +27,8 @@ const PART = /^(\d*)-(\d*)$|^(\d+)$/
 // A part longer than this is not a page number anyone typed; refused before it reaches Number().
 const MAX_DIGITS = 9
 
-// The zero of each decimal digit block a shipped locale's keyboard types that NFKC leaves alone (Arabic-Indic,
-// Extended Arabic-Indic, Devanagari, Bengali, Thai); each block runs 0 to 9.
-const DIGIT_ZEROS = [0x0660, 0x06f0, 0x0966, 0x09e6, 0x0e50]
+// A decimal digit of any script. Unicode encodes each set of them in one run, 0 to 9; adjacent runs start at a 0 too.
+const DIGIT = /^\p{Nd}$/u
 // Hyphens, dashes, the minus sign and the katakana long vowel mark an IME types for "-".
 const DASH = /^[\u2010-\u2015\u2212\u30fc]$/
 // The ideographic and Arabic commas and the Arabic semicolon.
@@ -45,17 +44,24 @@ function nfkc(char: string): string {
 	}
 }
 
-// One character as the grammar reads it: full-width forms, other digits, dashes and commas as their ASCII forms.
-function foldChar(char: string): string {
+// One character with other scripts' digits and full-width forms as their ASCII forms.
+export function foldDigit(char: string): string {
 	const code = char.codePointAt(0) ?? 0
 
 	if (code < 0x80) return char
 
-	for (const zero of DIGIT_ZEROS) {
-		if (code >= zero && code <= zero + 9) return String(code - zero)
-	}
+	if (!DIGIT.test(char)) return nfkc(char)
 
-	const folded = nfkc(char)
+	let zero = code
+
+	while (DIGIT.test(String.fromCodePoint(zero - 1))) zero--
+
+	return String((code - zero) % 10)
+}
+
+// One character as the grammar reads it: digits and full-width forms folded, dashes and commas as their ASCII forms.
+function foldChar(char: string): string {
+	const folded = foldDigit(char)
 
 	if (DASH.test(folded)) return "-"
 	if (COMMA.test(folded)) return ","

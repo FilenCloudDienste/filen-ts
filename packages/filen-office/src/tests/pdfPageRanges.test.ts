@@ -47,6 +47,10 @@ describe("page ranges", () => {
 			"\u0967-\u0969,\u096b",
 			"\u09e7-\u09e9,\u09eb",
 			"\u0e51-\u0e53,\u0e55",
+			"\u1041-\u1043,\u1045",
+			"\u1c51-\u1c53,\u1c55",
+			"\u{11137}-\u{11139},\u{1113b}",
+			"\u{1d7cf}-\u{1d7db},\u{1d7d3}",
 			"1\u3000-\u30003\uff0c 5"
 		])
 			expect(ranges(text, 9)).toEqual(expected)

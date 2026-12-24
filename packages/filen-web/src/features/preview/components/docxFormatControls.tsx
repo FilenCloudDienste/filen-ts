@@ -47,8 +47,10 @@ import { FormatPainterButton } from "@/features/office/components/formatPainterB
 import {
 	colorsOf,
 	fontMatches,
+	fontSizeText,
 	listedFont,
 	parseFontSize,
+	specialIndent,
 	textColor,
 	typedFont,
 	type DocxFontItem
@@ -80,7 +82,7 @@ import { usePopupCollisionPadding } from "@/lib/popupCollisionPadding"
 import { FIELD_CONTROL_CLASS } from "@/components/ui/surface"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
-import { i18n, type PreviewKey } from "@/lib/i18n"
+import type { PreviewKey } from "@/lib/i18n"
 import { isImeKeydown } from "@filen/shared/keymap"
 
 // The ribbon's Font group (font and size pickers, growing and shrinking the size, highlight and text colours, a
@@ -244,9 +246,10 @@ type MenuFocus = ReturnType<typeof useCommandMenuFocus>
 type Highlight = "user" | "auto" | null
 
 // Word's editable Font and Font Size boxes: a list to pick from and a field to type into. What is typed applies on
-// Enter or on leaving the field (`onCommit`, false when refused: the field shows the value in effect again); Escape
-// drops it and gives the document the focus (the ribbon's rule). Enter takes a highlighted item instead when the user
-// moved to it, or when it follows what is typed and `exact` does not take the text as it is.
+// Enter, on leaving the field or on a press that closes the list (`onCommit`, false when refused: the field shows the
+// value in effect again); Escape drops it and gives the document the focus (the ribbon's rule). Enter takes a
+// highlighted item instead when the user moved to it, or when it follows what is typed and `exact` does not take the
+// text as it is.
 function DocxComboBox({
 	label,
 	items,
@@ -318,7 +321,7 @@ function DocxComboBox({
 			onItemHighlighted={(item, details) => {
 				highlightRef.current = item === undefined ? null : details.reason === "none" ? "auto" : "user"
 			}}
-			onOpenChange={open => {
+			onOpenChange={(open, details) => {
 				openRef.current = open
 
 				if (!open) {
@@ -326,8 +329,21 @@ function DocxComboBox({
 				}
 
 				focus.opened(open)
+
+				// Closed, the list puts the value in effect back into the field, which a ribbon button's press never leaves.
+				if (!open && (details.reason === "outside-press" || details.reason === "trigger-press")) {
+					commit()
+				}
 			}}
-			onOpenChangeComplete={focus.settled}
+			onOpenChangeComplete={open => {
+				const active = document.activeElement
+
+				// The press that closed the list may have given another field the focus, which keeps it. What surrounds the
+				// box (the page, the preview's own dialog) has it when the press was on nothing that takes it.
+				if (open || active === null || active.contains(anchor) || anchor?.contains(active) === true) {
+					focus.settled(open)
+				}
+			}}
 		>
 			{/* Not Combobox.InputGroup, a role="group" the ribbon would take for one of its groups. */}
 			<div
@@ -505,15 +521,10 @@ export function FontPicker({
 	)
 }
 
-// A size in points as the pickers show it (half-points).
-function points(halfPoints: number): string {
-	return i18n.format(halfPoints / 2, "number")
-}
-
 const SIZE_ITEMS: readonly string[] = DOCX_FONT_SIZES.map(String)
 
 function sizeLabel(halfPoints: string): string {
-	return points(Number(halfPoints))
+	return fontSizeText(Number(halfPoints))
 }
 
 export function SizePicker({
@@ -1021,7 +1032,10 @@ export function DocxParagraphDialog({ values, execute, tabs, inputRequest, reque
 								value={form.special}
 								items={SPECIALS.map(special => ({ value: special.value, label: t(special.label) }))}
 								onChange={special => {
-									set({ special })
+									setForm(({ initial, form: held }) => ({
+										initial,
+										form: { ...held, ...specialIndent(special, held, initial, unit) }
+									}))
 								}}
 							/>
 							<Field>

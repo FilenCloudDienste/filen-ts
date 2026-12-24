@@ -1,7 +1,9 @@
 import type { DocxTextColor, DocxValuesSnapshot } from "@filen/office/core/docx/edit"
-import { HIGHLIGHT_SWATCHES, single, type DocxSwatch } from "@/features/preview/components/docxEditor.logic"
+import { foldDigit } from "@filen/office/core/pdfedit/pageRanges"
+import { HIGHLIGHT_SWATCHES, fromTwips, single, type DocxLengthUnit, type DocxSwatch } from "@/features/preview/components/docxEditor.logic"
+import { i18n } from "@/lib/i18n"
 
-// The Font group's editable boxes: what a typed size or font name applies.
+// The Font group's editable boxes: what a typed size or font name applies. And the Paragraph dialogs' By field.
 
 // Word's size range, 1 to 1638 pt in half-point steps (w:sz is ST_HpsMeasure, half-points).
 export const DOCX_MIN_HALF_POINTS = 2
@@ -9,16 +11,23 @@ export const DOCX_MAX_HALF_POINTS = 3276
 
 const SIZE_TEXT = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)$/u
 
-// A size typed in points (either decimal separator) as half-points, rounded to the nearest half point; null for text
-// that is no size or one outside Word's range (the box then shows the size in effect again; nothing is clamped).
-export function parseFontSize(text: string): number | null {
-	const trimmed = text.trim()
+// A size in points as the pickers show it, by the browser's region unless `locale` is given: ungrouped, as
+// parseFontSize reads a separator as the decimal one.
+export function fontSizeText(halfPoints: number, locale?: string): string {
+	return i18n.format(halfPoints / 2, "number(useGrouping: false)", locale)
+}
 
-	if (!SIZE_TEXT.test(trimmed)) {
+// A size typed in points (any script's digits; a point, comma or Arabic decimal separator) as half-points, rounded to
+// the nearest half point; null for text that is no size or one outside Word's range (the box then shows the size in
+// effect again; nothing is clamped).
+export function parseFontSize(text: string): number | null {
+	const typed = Array.from(text.trim(), foldDigit).join("").replace("\u066b", ".")
+
+	if (!SIZE_TEXT.test(typed)) {
 		return null
 	}
 
-	const halfPoints = Math.round(Number(trimmed.replace(",", ".")) * 2)
+	const halfPoints = Math.round(Number(typed.replace(",", ".")) * 2)
 
 	return halfPoints >= DOCX_MIN_HALF_POINTS && halfPoints <= DOCX_MAX_HALF_POINTS ? halfPoints : null
 }
@@ -50,6 +59,31 @@ export function fontMatches(label: string, query: string): boolean {
 	const typed = query.trim().toLocaleLowerCase()
 
 	return lower.startsWith(typed) || lower.includes(` ${typed}`)
+}
+
+// Word's own width of a first-line or hanging indent: half an inch.
+const SPECIAL_INDENT_TWIPS = 720
+
+// A Paragraph dialog's Special and By fields once `special` is chosen: an empty By takes Word's width; it is `initial`'s
+// again without an indent, or back at an indent of several widths (shown empty), so taking a choice back changes nothing.
+export function specialIndent<T extends string>(
+	special: T,
+	form: { readonly by: string },
+	initial: { readonly special: T; readonly by: string },
+	unit: DocxLengthUnit
+): { special: T; by: string } {
+	const width = String(fromTwips(SPECIAL_INDENT_TWIPS, unit))
+	const empty = form.by.trim() === ""
+
+	if (special !== "firstLine" && special !== "hanging") {
+		return { special, by: initial.by }
+	}
+
+	if (special === initial.special && initial.by === "" && (empty || form.by === width)) {
+		return { special, by: "" }
+	}
+
+	return { special, by: empty ? width : form.by }
 }
 
 // A colour picked in the font colour grid as the command takes it (none: Automatic).
