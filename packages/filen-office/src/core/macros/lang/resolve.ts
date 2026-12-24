@@ -1,4 +1,4 @@
-import { MACRO_HEAP_LIMITS } from "../limits"
+import { MACRO_HEAP_LIMITS, MACRO_PARSE_LIMITS, MACRO_PROJECT_LIMITS } from "../limits"
 import type { MacroAttribute, MacroLanguage, MacroModuleKind } from "../types"
 import type {
 	Argument,
@@ -45,6 +45,8 @@ import type {
 	MacroUdt,
 	MacroUdtMember
 } from "./bytecode"
+import { keepRuns, skippedDeclares, type SourceRun, sourceRuns } from "./directives"
+import type { TokenBudget } from "./lexer"
 import { parseModule } from "./parser"
 
 // The resolver: the project's symbol tables, `Option` handling, conditional
@@ -330,8 +332,9 @@ export interface ConstSymbolState {
 export interface EnumState {
 	readonly decl: EnumDeclaration
 	readonly module: number
-	status: "pending" | "busy" | "done" | "failed"
-	values: MacroConstValue[]
+	status: "pending" | "busy" | "failed"
+	// The members folded so far, from the first one on.
+	readonly values: MacroConstValue[]
 }
 
 export interface ProcSym {
@@ -403,7 +406,7 @@ export interface ResolvedModule {
 	readonly instance: boolean
 	readonly predeclared: boolean
 	readonly attributes: readonly MacroAttribute[]
-	readonly ast: ModuleAst | undefined
+	ast: ModuleAst | undefined
 	error: MacroCompileError | undefined
 	explicit: boolean
 	optionBase: 0 | 1
@@ -512,6 +515,8 @@ export class ResolvedProject {
 	private depth = 0
 	// Characters of folded text read or kept (chargeText).
 	private textChars = 0
+	// Every parse of a module counts, the ones of parseActiveLines too.
+	private readonly parsedTokens: TokenBudget = { used: 0 }
 
 	constructor(options: MacroCompileOptions) {
 		this.options = options
@@ -695,6 +700,28 @@ export class ResolvedProject {
 		return project[0]
 	}
 
+	// The name before a dot. As lookupValue, but a standard module comes before the public names it shares its name
+	// with, and a class module's name is a value only when the class is predeclared.
+	lookupQualifier(module: ResolvedModule, key: string, at: Position): ValueSymbol | undefined {
+		const project = module.values.has(key) ? undefined : this.projectValues.get(key)
+
+		if (project !== undefined && project.length > 1) {
+			const standard = project.filter(s => s.kind === "module" && this.modules[s.module]?.instance === false)
+
+			if (standard.length === 1) {
+				return standard[0]
+			}
+
+			const values = project.filter(s => s.kind !== "module" || this.modules[s.module]?.predeclared === true)
+
+			if (standard.length === 0 && values.length === 1) {
+				return values[0]
+			}
+		}
+
+		return this.lookupValue(module, key, at)
+	}
+
 	// A public (or, from the same module, any) member of a module: `Module1.Foo`.
 	lookupModuleMember(target: ResolvedModule, from: ResolvedModule, key: string): ValueSymbol | undefined {
 		const symbol = target.values.get(key)
@@ -802,10 +829,10 @@ export class ResolvedProject {
 		}
 
 		if (symbol.enumMember !== undefined) {
-			const member = symbol.enumMember
-			const values = this.guard(owner, from, at, () => this.foldEnum(member.state, owner))
-
-			return values[member.index] ?? this.fail(from, "Constant expression required", at)
+			return (
+				this.enumValue(symbol.enumMember.state, symbol.enumMember.index, owner, from, at) ??
+				this.fail(from, "Constant expression required", at)
+			)
 		}
 
 		const state = symbol.state
@@ -873,34 +900,45 @@ export class ResolvedProject {
 		return this.convert(value, base, module, decl.value)
 	}
 
-	foldEnum(state: EnumState, module: ResolvedModule): MacroConstValue[] {
-		if (state.status === "done") {
-			return state.values
+	private enumValue(
+		state: EnumState,
+		index: number,
+		owner: ResolvedModule,
+		from: ResolvedModule,
+		at: Position
+	): MacroConstValue | undefined {
+		return this.guard(owner, from, at, () => this.foldEnum(state, owner, index + 1))[index]
+	}
+
+	// Folds the first `count` members. A member may refer to the ones above it, also through constants declared
+	// elsewhere, so no member below the ones asked for is read.
+	foldEnum(state: EnumState, module: ResolvedModule, count = state.decl.members.length): readonly MacroConstValue[] {
+		const { members } = state.decl
+		const { values } = state
+
+		if (state.status === "failed") {
+			return this.fail(module, "Constant expression required", state.decl)
+		}
+
+		if (values.length >= count) {
+			return values
 		}
 
 		if (state.status === "busy") {
 			return this.fail(module, "Circular constant reference", state.decl)
 		}
 
-		if (state.status === "failed") {
-			return this.fail(module, "Constant expression required", state.decl)
-		}
-
 		state.status = "busy"
 
 		try {
-			const values: MacroConstValue[] = []
-			let next = 0
-
-			for (const member of state.decl.members) {
-				let value: number
+			for (const member of members.slice(values.length, count)) {
+				const previous = values.at(-1)
+				let value = previous?.type === "number" ? previous.value + 1 : 0
 
 				if (member.value !== undefined) {
 					const folded = this.convert(this.fold(member.value, module, undefined), "long", module, member.value)
 
 					value = folded.type === "number" ? folded.value : 0
-				} else {
-					value = next
 				}
 
 				if (value > 2_147_483_647 || value < -2_147_483_648) {
@@ -908,13 +946,9 @@ export class ResolvedProject {
 				}
 
 				values.push({ type: "number", value, numberType: "long" })
-				// Values are written back as they are folded, so a member may refer to the members above it.
-				state.values = values
-				next = value + 1
 			}
 
-			state.values = values
-			state.status = "done"
+			state.status = "pending"
 
 			return values
 		} catch (error) {
@@ -994,11 +1028,11 @@ export class ResolvedProject {
 						return { type: "nothing" }
 				}
 			case "paren":
-				return this.fold(expr.expr, module, local)
+				return conditional ? this.foldConditional(expr.expr, module) : this.fold(expr.expr, module, local)
 			case "ident":
 				return conditional ? this.conditionalName(expr.key, module) : this.constantName(expr.key, module, local, expr)
 			case "member":
-				if (!conditional && expr.object?.type === "ident" && !expr.object.bracketed) {
+				if (!conditional && expr.object?.type === "ident" && !expr.object.bracketed && local?.(expr.object.key) === undefined) {
 					return this.qualifiedConstant(expr.object.key, expr.key, module, expr)
 				}
 
@@ -1064,9 +1098,9 @@ export class ResolvedProject {
 		return this.intrinsic(key) ?? this.fail(module, "Constant expression required", at)
 	}
 
-	// `MyEnum.Member`, `Module1.SomeConst`.
+	// `MyEnum.Member`, `Module1.SomeConst`, `VBA.vbCrLf`.
 	qualifiedConstant(objectKey: string, key: string, module: ResolvedModule, at: Position): MacroConstValue {
-		const value = this.lookupValue(module, objectKey, at)
+		const value = this.lookupQualifier(module, objectKey, at)
 
 		if (value?.kind === "module") {
 			const target = this.modules[value.module]
@@ -1087,8 +1121,7 @@ export class ResolvedProject {
 				const index = type.state.decl.members.findIndex(m => m.key === key)
 
 				if (owner !== undefined && index >= 0) {
-					const values = this.guard(owner, module, at, () => this.foldEnum(type.state, owner))
-					const member = values[index]
+					const member = this.enumValue(type.state, index, owner, module, at)
 
 					if (member !== undefined) {
 						return member
@@ -1096,6 +1129,12 @@ export class ResolvedProject {
 				}
 
 				return this.fail(module, "Method or data member not found", at)
+			}
+
+			const intrinsic = type === undefined && objectKey === "vba" ? this.intrinsic(key) : undefined
+
+			if (intrinsic !== undefined) {
+				return intrinsic
 			}
 		}
 
@@ -1410,7 +1449,7 @@ export class ResolvedProject {
 			input.attributes.some(
 				a => a.member === undefined && a.name.toLowerCase() === "vb_predeclaredid" && a.value.toLowerCase() === "true"
 			)
-		const parsed = input.source === undefined ? undefined : parseModule(input.source, input.name)
+		const parsed = input.source === undefined ? undefined : parseModule(input.source, input.name, this.parsedTokens)
 		const module: ResolvedModule = {
 			index,
 			name: input.name,
@@ -1445,7 +1484,60 @@ export class ResolvedProject {
 
 		this.modules.push(module)
 
+		if (input.source !== undefined && parsed?.ok === false && input.source.length <= MACRO_PROJECT_LIMITS.sourcePerModule) {
+			this.parseActiveLines(module, input.source)
+		}
+
 		return module
+	}
+
+	// The parser keeps every #If branch, so each must hold whole items or statements. In VBA a branch may hold any lines
+	// (a procedure header, a Type member, a Case): the directives are resolved first, and the grammar sees only the lines
+	// that remain. A module that does not parse with its directives is read that way, its other lines blanked. A Declare
+	// in one of those is kept as an item, to be refused and listed.
+	private parseActiveLines(module: ResolvedModule, source: string): void {
+		const runs = sourceRuns(source)
+
+		if (!runs.some(run => run.directive)) {
+			return
+		}
+
+		module.error = undefined
+		attempt(this, module, () => {
+			// The directives alone, with a declaration standing for the lines between two of them.
+			const skeleton = this.parseSource(
+				module,
+				keepRuns(source, runs, "Dim a", run => run.directive)
+			)
+			const items: ModuleItem[] = []
+
+			this.flatten(module, skeleton.items, items)
+
+			const textLines = new Set(runs.filter(run => !run.directive).map(run => run.line))
+			const stray = items.find(item => !textLines.has(item.line))
+
+			if (stray !== undefined) {
+				this.fail(module, "Expected end of statement", stray)
+			}
+
+			const active = new Set(items.map(item => item.line))
+			const isActive = (run: SourceRun): boolean => !run.directive && active.has(run.line)
+			const ast = this.parseSource(module, keepRuns(source, runs, "", isActive))
+			const declares = runs.filter(run => !isActive(run)).flatMap(run => skippedDeclares(source, run, module.name, this.parsedTokens))
+
+			// A Declare past the budget was not read.
+			if (this.parsedTokens.used > MACRO_PARSE_LIMITS.tokensPerProject) {
+				this.fail(module, "Module too large", { line: 1, col: 1 })
+			}
+
+			module.ast = { name: ast.name, items: declares.concat(ast.items) }
+		})
+	}
+
+	private parseSource(module: ResolvedModule, source: string): ModuleAst {
+		const parsed = parseModule(source, module.name, this.parsedTokens)
+
+		return parsed.ok ? parsed.module : this.fail(module, parsed.error.message, parsed.error)
 	}
 
 	// First pass over one module: conditional compilation, options, DefType and the registration of every module
@@ -1928,7 +2020,8 @@ export class ResolvedProject {
 				}
 			} else if (param.optional) {
 				optionalSeen = true
-			} else if (optionalSeen) {
+			} else if (optionalSeen && !(last && (decl.kind === "propertyLet" || decl.kind === "propertySet"))) {
+				// The value of a Property Let or Set follows the index parameters, Optional ones included.
 				this.fail(module, "Expected Optional", param)
 			}
 
@@ -2032,7 +2125,9 @@ class FindingWalker {
 	private readonly project: ResolvedProject
 	private readonly module: ResolvedModule
 	private readonly budget: ExpressionBudget
-	private locals: ReadonlySet<string> = new Set()
+	// The procedure's local names declared so far, in order: like the compiler, a name is local from its declaration on.
+	private readonly locals = new Set<string>()
+	private readonly declared: string[] = []
 	// Each enclosing With object, for the members a `.Name` inside it calls.
 	private readonly withObjects: Expr[] = []
 
@@ -2049,7 +2144,9 @@ class FindingWalker {
 					this.project.addFinding("declare", `${item.lib}!${item.alias ?? item.name}`, this.module, item)
 					break
 				case "procedure":
-					this.locals = procedureLocals(item)
+					for (const param of item.params) {
+						this.bind(param.key)
+					}
 
 					for (const param of item.params) {
 						if (param.defaultValue !== undefined) {
@@ -2058,7 +2155,7 @@ class FindingWalker {
 					}
 
 					this.statements(item.body)
-					this.locals = new Set()
+					this.unbind(0)
 					break
 				case "variables":
 					this.declarators(item.variables)
@@ -2072,6 +2169,20 @@ class FindingWalker {
 				default:
 					break
 			}
+		}
+	}
+
+	private bind(key: string): void {
+		if (!this.locals.has(key)) {
+			this.locals.add(key)
+			this.declared.push(key)
+		}
+	}
+
+	// Forgets the names declared since `declared` had this length.
+	private unbind(length: number): void {
+		for (const key of this.declared.splice(length)) {
+			this.locals.delete(key)
 		}
 	}
 
@@ -2181,10 +2292,25 @@ class FindingWalker {
 				break
 			case "variables":
 				this.declarators(s.variables)
+
+				for (const variable of s.variables) {
+					this.bind(variable.key)
+				}
+
+				break
+			case "constants":
+				for (const constant of s.constants) {
+					this.bind(constant.key)
+				}
+
 				break
 			case "conditional":
+				// Every branch is walked, active or not, so a declaration in one hides no global outside it.
 				for (const branch of s.branches) {
+					const outer = this.declared.length
+
 					this.statements(branch.body)
+					this.unbind(outer)
 				}
 
 				break
@@ -2626,67 +2752,6 @@ function isHighSurrogate(c: number): boolean {
 
 function isFormulaWordChar(c: number): boolean {
 	return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2e
-}
-
-// Every name a procedure declares locally (parameters, Dim, Static, Const, ReDim targets), for the finding walk.
-function procedureLocals(decl: ProcedureDeclaration): ReadonlySet<string> {
-	const names = new Set<string>()
-
-	for (const param of decl.params) {
-		names.add(param.key)
-	}
-
-	const visit = (statements: readonly Statement[]): void => {
-		for (const s of statements) {
-			switch (s.type) {
-				case "variables":
-					for (const v of s.variables) {
-						names.add(v.key)
-					}
-
-					break
-				case "constants":
-					for (const c of s.constants) {
-						names.add(c.key)
-					}
-
-					break
-				case "if":
-					for (const branch of s.branches) {
-						visit(branch.body)
-					}
-
-					visit(s.elseBody ?? [])
-					break
-				case "select":
-					for (const clause of s.cases) {
-						visit(clause.body)
-					}
-
-					visit(s.elseBody ?? [])
-					break
-				case "for":
-				case "forEach":
-				case "do":
-				case "while":
-				case "with":
-					visit(s.body)
-					break
-				case "conditional":
-					for (const branch of s.branches) {
-						visit(branch.body)
-					}
-
-					break
-				default:
-					break
-			}
-		}
-	}
-
-	visit(decl.body)
-
-	return names
 }
 
 // ---------------------------------------------------------------------------------------------------------------
