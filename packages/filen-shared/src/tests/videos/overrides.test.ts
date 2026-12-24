@@ -74,6 +74,18 @@ describe("applyLibraryOverrides", () => {
 		expect(arrival).toMatchObject({ title: "The Arrival", sortName: "Arrival", year: 2016 })
 	})
 
+	it("takes the year off a movie, a series and an episode shown as a movie for a year of 0", () => {
+		const roots: FixtureRoot[] = [MOVIES, { name: "S", type: "shows", paths: ["Space (1999)/Season 1/Space S01E01.mkv"] }]
+		const { summary } = corrected(roots, { "d:M/Heat (1995)": { year: 0 }, "d:S/Space (1999)": { year: 0 } })
+
+		expect(corrected(roots, {}).summary.series).toMatchObject([{ title: "Space", year: 1999 }])
+		expect(summary.movies.find(movie => movie.title === "Heat")?.year).toBe(0)
+		expect(summary.series).toMatchObject([{ title: "Space", year: 0 }])
+		expect(
+			corrected(roots, { "s:S/Space (1999)/Season 1/Space S01E01.mkv": { kind: "movie", title: "Space", year: 0 } }).summary.movies
+		).toContainEqual(expect.objectContaining({ title: "Space", year: 0 }))
+	})
+
 	it("keys a title by `s:` only when its id is one of its files", () => {
 		expect(titleOverrideKey({ id: "f1", stableUuids: ["f0", "f1"] })).toBe("s:f1")
 		expect(titleOverrideKey({ id: "dir", stableUuids: ["f0"] })).toBe("d:dir")
@@ -673,6 +685,28 @@ describe("activeLibraryOverrides", () => {
 		expect(activeLibraryOverrides(parsed ?? doc)).toEqual({
 			"s:x": { title: "Fixed", kind: "episode", season: 1, episode: 2 },
 			"d:z": { split: true }
+		})
+	})
+
+	it("keeps a year of 0 (no year), and drops one outside the range", () => {
+		const doc = parseLibraryConfig({
+			v: 1,
+			overrides: Object.fromEntries(
+				[0, 1800, 2200, -1, 1, 1799, 2201].map((year, index) => [
+					`d:${String(year)}`,
+					{ o: { t: index + 1, d: "a", year, hidden: true } }
+				])
+			)
+		})
+
+		expect(activeLibraryOverrides(doc ?? emptyLibraryConfig())).toEqual({
+			"d:0": { year: 0, hidden: true },
+			"d:1800": { year: 1800, hidden: true },
+			"d:2200": { year: 2200, hidden: true },
+			"d:-1": { hidden: true },
+			"d:1": { hidden: true },
+			"d:1799": { hidden: true },
+			"d:2201": { hidden: true }
 		})
 	})
 })

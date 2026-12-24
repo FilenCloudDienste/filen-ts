@@ -18,7 +18,7 @@ import type { VideoCorrectionTarget, VideoEpisodeView, VideoTitleDetail, VideoTi
 // Manual corrections (title and year, movie / episode / other, merging and splitting series, hiding), as edits of
 // the synced library configuration. A correction is one register per key. An edit starts from the register as
 // stored (fields this version doesn't know included) and stores only what differs from what the classifier made of
-// the item, so saving again never loses a field; clearing every field removes it.
+// the item, so saving again never loses a field; setting every field back to that removes it.
 
 export type CorrectionKind = "movie" | "episode" | "other"
 
@@ -157,6 +157,11 @@ function countText(value: number | undefined, fallback: number, min: number): st
 	return n >= min ? String(n) : ""
 }
 
+// Episodes the file holds after its first, as the names say: what a correction without an end of its own keeps.
+function spanOf(original: CorrectionOriginal): number {
+	return original.kind === "episode" ? Math.max(0, original.episodeEnd - original.episode) : 0
+}
+
 // The fields as they show now: the stored correction's values, else the classifier's.
 export function draftFor(subject: CorrectionSubject, current: LibraryOverride | null): CorrectionDraft {
 	const { original } = subject
@@ -168,7 +173,7 @@ export function draftFor(subject: CorrectionSubject, current: LibraryOverride | 
 				? "movie"
 				: original.kind
 	const episode = countText(current?.episode, episodic ? original.episode : 0, 1)
-	const end = current?.episodeEnd ?? (episodic && current?.episode === undefined ? original.episodeEnd : undefined)
+	const end = current?.episodeEnd ?? (episodic ? (current?.episode ?? original.episode) + spanOf(original) : undefined)
 
 	return {
 		title: current?.title ?? original.title,
@@ -177,7 +182,8 @@ export function draftFor(subject: CorrectionSubject, current: LibraryOverride | 
 		series: current?.mergeInto === undefined ? (episodic ? original.seriesKey : NEW_SERIES) : (original.intoKey ?? current.mergeInto),
 		season: episodic || current?.season !== undefined ? String(current?.season ?? original.season) : "",
 		episode,
-		episodeEnd: end !== undefined && String(end) !== episode ? String(end) : "",
+		// Empty for a file without episode numbers (0) too.
+		episodeEnd: end !== undefined && end > 0 && String(end) !== episode ? String(end) : "",
 		hidden: current?.hidden === true
 	}
 }
@@ -283,7 +289,8 @@ export function overrideFromDraft({
 	setDiff(out, "title", title.length > 0 ? title : undefined, original.title)
 
 	if (showsYear(subject, draft)) {
-		setDiff(out, "year", parseCount(draft.year, 1800) ?? undefined, original.year)
+		// Cleared: no year, instead of the classifier's.
+		setDiff(out, "year", parseCount(draft.year, 1800) ?? 0, original.year)
 	}
 
 	if (original.kind !== "series") {
@@ -293,17 +300,13 @@ export function overrideFromDraft({
 
 		if (draft.kind === "episode") {
 			const episode = parseCount(draft.episode, 1)
-			const end = draft.episodeEnd.trim().length === 0 ? undefined : (parseCount(draft.episodeEnd, 1) ?? undefined)
+			const end = parseCount(draft.episodeEnd, 1) ?? episode
 			const series = draft.series === NEW_SERIES ? undefined : draft.series
 
 			setDiff(out, "season", parseCount(draft.season, 0) ?? undefined, episodic ? original.season : undefined)
 			setDiff(out, "episode", episode ?? undefined, episodic ? original.episode : undefined)
-			setDiff(
-				out,
-				"episodeEnd",
-				end === episode ? undefined : end,
-				episodic && original.episodeEnd !== original.episode ? original.episodeEnd : undefined
-			)
+			// Left out where the file's own span gives it from the first episode.
+			setDiff(out, "episodeEnd", end ?? undefined, episode === null ? undefined : episode + spanOf(original))
 			setDiff(out, "mergeInto", series, episodic ? original.seriesKey : undefined)
 
 			// An episode whose numbers moved is stored as one, so the classifier's numbers can't take over again.

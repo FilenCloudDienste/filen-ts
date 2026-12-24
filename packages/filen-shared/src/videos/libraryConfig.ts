@@ -43,6 +43,7 @@ export interface LibraryPrefRecord extends RegisterRecord {
 // `s:<stable uuid>` (a single file, an episode by its first file); one register, edited as a whole.
 export interface LibraryOverride {
 	title?: string
+	// 0 when it is shown without one, whatever the names say.
 	year?: number
 	// What the item is shown as. "episode" needs `season` and `episode`; "series" is reserved.
 	kind?: "movie" | "series" | "other" | "episode"
@@ -232,7 +233,7 @@ function cleanOverride(register: Record<string, unknown>): LibraryOverride {
 		out.title = title.trim().slice(0, MAX_OVERRIDE_TITLE)
 	}
 
-	if (typeof year === "number" && Number.isInteger(year) && year >= 1800 && year <= 2200) {
+	if (typeof year === "number" && Number.isInteger(year) && (year === 0 || (year >= 1800 && year <= 2200))) {
 		out.year = year
 	}
 

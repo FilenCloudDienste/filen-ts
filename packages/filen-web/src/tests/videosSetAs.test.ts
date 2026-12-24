@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import {
 	activeLibraryOverrides,
+	applyLibraryOverrides,
+	classifyVideoLibrary,
 	emptyLibraryConfig,
 	newSeriesId,
 	rawLibraryOverride,
@@ -10,12 +12,14 @@ import {
 import { hideManyEdit, type CorrectionSubject } from "@/features/videos/lib/corrections.logic"
 import {
 	guessSeriesName,
+	newShowAnchor,
 	planEpisodes,
 	setAsSources,
 	setKindEdit,
 	setShowEdit,
 	showDestination,
-	type SetAsSource
+	type SetAsSource,
+	type ShowTarget
 } from "@/features/videos/lib/setAs.logic"
 import {
 	NO_SELECTION,
@@ -181,6 +185,96 @@ describe("Set as show", () => {
 		const doc = apply(setShowEdit({ plan, target: { kind: "new", name: " a " } }))
 
 		expect(Object.keys(activeLibraryOverrides(doc))).toEqual(["s:a"])
+	})
+})
+
+describe("Set as show, applied to the library", () => {
+	const EPISODES = ["Andor S01E01.mkv", "Andor S01E02.mkv", "Andor S01E03.mkv"]
+	const MOVIES = ["Heat (1995).mkv", "Ronin (1998).mkv"]
+	const FILES = [
+		...EPISODES.map(name => ({ uuid: name, parent: "season", name, size: 1e9, timestamp: 1 })),
+		...MOVIES.map(name => ({ uuid: name, parent: "movies", name, size: 1e9, timestamp: 1 }))
+	]
+	// What the classifier read as episodes, corrected to movies by hand.
+	const start = EPISODES.slice(1).reduce(
+		(doc, name) => withLibraryOverride({ doc, key: `s:${name}`, override: { kind: "movie" }, stamp: { t: 1, d: "w" }, at: 1 }),
+		emptyLibraryConfig()
+	)
+
+	function library(doc: LibraryConfigDoc) {
+		return applyLibraryOverrides({
+			library: classifyVideoLibrary({
+				roots: [
+					{ uuid: "shows", name: "Shows", type: "shows" },
+					{ uuid: "movies", name: "Movies", type: "movies" }
+				],
+				dirs: [
+					{ uuid: "andor", parent: "shows", name: "Andor" },
+					{ uuid: "season", parent: "andor", name: "Season 1" }
+				],
+				files: FILES
+			}),
+			overrides: activeLibraryOverrides(doc),
+			stableUuidOf: file => FILES[file]?.uuid,
+			nameOf: file => FILES[file]?.name
+		})
+	}
+
+	function shown(doc: LibraryConfigDoc) {
+		const { library: applied } = library(doc)
+
+		return {
+			movies: applied.movies.map(movie => movie.id).sort(),
+			series: applied.series
+				.map(series => [
+					series.id,
+					series.title,
+					series.seasons.flatMap(season => season.episodes.map(episode => `${String(season.number)}x${String(episode.episode)}`))
+				])
+				.sort()
+		}
+	}
+
+	// A title as the worker hands it to Set as: with what the classifier made of it.
+	function sourceOf(name: string): SetAsSource {
+		const original = library(start).originals.get(`s:${name}`)
+
+		return original === undefined
+			? { ...source(name, name), subject: subject(`s:${name}`, "movie", name.slice(0, name.indexOf(" ("))) }
+			: { ...source(name, name), subject: { ...subject(`s:${name}`, "movie", name), original } }
+	}
+
+	const target: ShowTarget = { kind: "new", name: "My Clips" }
+
+	it("starts the new show from a title the names didn't put in one, whatever the order", () => {
+		const sources = ["Andor S01E02.mkv", ...MOVIES].map(sourceOf)
+		const plan = planEpisodes({ sources, taken: [] })
+		const id = newSeriesId("Heat (1995).mkv")
+
+		expect(sources[0]?.subject.original.kind).toBe("episode")
+		expect(shown(start).movies).toEqual(["Andor S01E02.mkv", "Andor S01E03.mkv", ...MOVIES])
+		expect(shown(apply(setShowEdit({ plan, target }), start))).toEqual({
+			movies: ["Andor S01E03.mkv"],
+			series: [
+				["andor", "Andor", ["1x1"]],
+				[id, "My Clips", ["1x2", "1x3", "1x4"]]
+			]
+		})
+		expect(showDestination({ plan, target })).toBe(id)
+	})
+
+	it("changes nothing when every title came from a show, which can't start one", () => {
+		const sources = EPISODES.slice(1).map(sourceOf)
+		const plan = planEpisodes({ sources, taken: [] })
+
+		expect(newShowAnchor(sources)).toBeUndefined()
+		expect(apply(setShowEdit({ plan, target }), start)).toBe(start)
+		expect(showDestination({ plan, target })).toBeNull()
+		// Back into the show they came from.
+		expect(shown(apply(setShowEdit({ plan, target: { kind: "existing", key: "d:andor" } }), start))).toEqual({
+			movies: MOVIES,
+			series: [["andor", "Andor", ["1x1", "1x2", "1x3"]]]
+		})
 	})
 })
 

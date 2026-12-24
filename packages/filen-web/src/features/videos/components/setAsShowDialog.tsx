@@ -10,6 +10,7 @@ import { NEW_SERIES } from "@/features/videos/lib/corrections.logic"
 import { episodeCode } from "@/features/videos/lib/videoCard.logic"
 import {
 	guessSeriesName,
+	newShowAnchor,
 	planEpisodes,
 	setShowEdit,
 	showDestination,
@@ -50,19 +51,25 @@ export function SetAsShowDialog({
 	const [picked, setPicked] = useState<string | null>(null)
 	const [name, setName] = useState(guess)
 	const [pending, setPending] = useState(false)
-	// An existing show of the guessed name is the default; until the list is known, a new one.
-	const matching = seriesList?.find(item => sameName(item.title, guess))
-	const series = picked ?? (matching === undefined ? NEW_SERIES : `d:${matching.id}`)
+	const canStart = newShowAnchor(sources) !== undefined
+	// An existing show of the guessed name is the default, else (and until the list is known) a new one. Where none can
+	// start, the show the titles came from, else none (empty) until one is picked.
+	const matching =
+		seriesList?.find(item => sameName(item.title, guess)) ??
+		(canStart ? undefined : seriesList?.find(item => sources.some(source => source.subject.original.seriesKey === `d:${item.id}`)))
+	const series = picked ?? (matching !== undefined ? `d:${matching.id}` : canStart ? NEW_SERIES : "")
 	const existingId = series === NEW_SERIES ? "" : series.slice(2)
 	const existing = useVideoTitleDetailQuery(existingId, existingId.length > 0).data
 	const taken = existing?.kind === "series" ? existing.seasons.flatMap(season => season.episodes) : NO_NUMBERS
 	const plan = planEpisodes({ sources, taken })
 	const target: ShowTarget = series === NEW_SERIES ? { kind: "new", name } : { kind: "existing", key: series }
 	const options = [
-		{ value: NEW_SERIES, label: t("detailNewSeries", { title: name.trim().length > 0 ? name.trim() : guess }) },
+		...(canStart ? [{ value: NEW_SERIES, label: t("detailNewSeries", { title: name.trim().length > 0 ? name.trim() : guess }) }] : []),
+		...(series === "" ? [{ value: "", label: t("detailMergeChoose") }] : []),
 		...(seriesList ?? []).map(item => ({ value: `d:${item.id}`, label: item.title }))
 	]
-	const invalid = target.kind === "new" && name.trim().length === 0
+	const nameless = target.kind === "new" && name.trim().length === 0
+	const invalid = nameless || series === ""
 
 	function save(): void {
 		if (invalid || pending) {
@@ -125,7 +132,7 @@ export function SetAsShowDialog({
 									id={ids.name}
 									value={name}
 									maxLength={256}
-									aria-invalid={invalid}
+									aria-invalid={nameless}
 									onChange={event => {
 										setName(event.target.value)
 									}}

@@ -45,6 +45,7 @@ import {
 	splitEdit,
 	titleSubject,
 	unhideEdit,
+	type CorrectionDraft,
 	type CorrectionSubject
 } from "@/features/videos/lib/corrections.logic"
 import { buildVideoHomeIndex } from "@/features/videos/lib/titleWatch.logic"
@@ -384,6 +385,90 @@ describe("manual corrections", () => {
 				raw: { kind: "movie" }
 			})
 		).toBeNull()
+	})
+
+	it("stores a cleared year as none, which the dialog shows empty again", () => {
+		const cleared = (subject: CorrectionSubject, stored: LibraryOverride | null) =>
+			overrideFromDraft({ subject, draft: { ...draftFor(subject, stored), year: "" }, raw: stored === null ? null : { ...stored } })
+		const doc = saveEdit(movie, cleared(movie, null))(emptyLibraryConfig(), { t: 1, d: "w" })
+		const active = activeLibraryOverrides(doc)[movie.key] ?? null
+
+		expect(cleared(movie, null)).toEqual({ year: 0 })
+		expect(cleared(movie, { title: "Heat!", year: 1996 })).toEqual({ title: "Heat!", year: 0 })
+		expect(cleared(series, null)).toEqual({ year: 0 })
+		expect(active).toEqual({ year: 0 })
+		expect(draftFor(movie, active).year).toBe("")
+		expect(resave(movie, { year: 0 })).toEqual({ year: 0 })
+		// Back to the classifier's.
+		expect(overrideFromDraft({ subject: movie, draft: { ...draftFor(movie, active), year: "1995" }, raw: { ...active } })).toBeNull()
+		// Without a year to take off there is nothing to store.
+		expect(cleared({ ...movie, original: { ...movie.original, year: 0 } }, null)).toBeNull()
+		expect(overrideFromDraft({ subject: episode, draft: { ...draftFor(episode, null), kind: "movie" }, raw: null })).toEqual({
+			kind: "movie"
+		})
+	})
+
+	describe("the last episode of a multi-episode file", () => {
+		const pair: CorrectionSubject = { ...episode, original: { ...episode.original, episode: 4, episodeEnd: 5 } }
+		const edited = (patch: Partial<CorrectionDraft>, stored: LibraryOverride | null = null) =>
+			overrideFromDraft({
+				subject: pair,
+				draft: { ...draftFor(pair, stored), ...patch },
+				raw: stored === null ? null : { ...stored }
+			})
+
+		it("is stored when it isn't what the file's span gives", () => {
+			const only = { kind: "episode", season: 1, episode: 4, episodeEnd: 4 }
+
+			expect(draftFor(pair, null)).toMatchObject({ episode: "4", episodeEnd: "5" })
+			expect(edited({})).toBeNull()
+			expect(edited({ episodeEnd: "" })).toEqual(only)
+			expect(edited({ episodeEnd: "4" })).toEqual(only)
+			expect(edited({ episode: "6", episodeEnd: "" })).toEqual({ kind: "episode", season: 1, episode: 6, episodeEnd: 6 })
+			expect(edited({ episode: "3" })).toEqual({ kind: "episode", season: 1, episode: 3, episodeEnd: 5 })
+			expect(edited({ episode: "6", episodeEnd: "7" })).toEqual({ kind: "episode", season: 1, episode: 6 })
+		})
+
+		it("shows, and keeps, the span a correction without one gives", () => {
+			const moved = { kind: "episode", season: 2, episode: 4 } as const
+
+			expect(edited({ season: "2" })).toEqual(moved)
+			expect(draftFor(pair, moved)).toMatchObject({ season: "2", episode: "4", episodeEnd: "5" })
+			expect(draftFor(pair, { kind: "episode", season: 1, episode: 6 }).episodeEnd).toBe("7")
+			expect(resave(pair, moved)).toEqual(moved)
+			expect(edited({ title: "Two parts" }, moved)).toEqual({ ...moved, title: "Two parts" })
+		})
+
+		it("stays cleared, and goes back to the file's when typed again", () => {
+			const only = { kind: "episode", season: 1, episode: 4, episodeEnd: 4 } as const
+
+			expect(draftFor(pair, only).episodeEnd).toBe("")
+			expect(resave(pair, only)).toEqual(only)
+			expect(edited({ episodeEnd: "5" }, only)).toBeNull()
+		})
+
+		it("is never stored for a file of one episode", () => {
+			const single = (patch: Partial<CorrectionDraft>) =>
+				overrideFromDraft({ subject: episode, draft: { ...draftFor(episode, null), ...patch }, raw: null })
+
+			expect(single({ episode: "3" })).toEqual({ kind: "episode", season: 1, episode: 3 })
+			expect(single({ episode: "3", episodeEnd: "3" })).toEqual({ kind: "episode", season: 1, episode: 3 })
+			expect(single({ episodeEnd: "1" })).toBeNull()
+			expect(single({ episodeEnd: "2" })).toEqual({ kind: "episode", season: 1, episode: 1, episodeEnd: 2 })
+		})
+
+		it("is empty for an episode without a number, which can then be given one", () => {
+			const unnumbered: CorrectionSubject = {
+				...episode,
+				original: { ...episode.original, season: 0, episode: 0, episodeEnd: 0 }
+			}
+			const opened = draftFor(unnumbered, null)
+			const draft = { ...opened, season: "1", episode: "3" }
+
+			expect(opened).toMatchObject({ episode: "", episodeEnd: "" })
+			expect(draftErrors(unnumbered, draft)).toEqual([])
+			expect(overrideFromDraft({ subject: unnumbered, draft, raw: null })).toEqual({ kind: "episode", season: 1, episode: 3 })
+		})
 	})
 
 	it("requires a season and episode number (and an end not before it) to show something as an episode", () => {

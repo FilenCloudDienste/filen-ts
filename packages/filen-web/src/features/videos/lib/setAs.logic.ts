@@ -231,26 +231,33 @@ export function guessSeriesName(sources: readonly SetAsSource[]): string {
 	return best.length > 0 ? best : (sources[0]?.title ?? "")
 }
 
-// The series the episodes join: an existing one (its `d:` key), or a new one named `name`, started by the first.
+// The series the episodes join: an existing one (its `d:` key), or a new one named `name`, started by its anchor.
 export type ShowTarget = { kind: "existing"; key: string } | { kind: "new"; name: string }
 
-function newSeriesKey(anchor: SetAsSource): string {
-	return seriesOverrideKey(newSeriesIdOf(anchor.subject))
+// The title a new series starts from: the first the classifier didn't put in a series, as an episode it did goes back
+// there without one to join. undefined when no title can start one.
+export function newShowAnchor(sources: readonly SetAsSource[]): SetAsSource | undefined {
+	return sources.find(({ subject }) => subject.original.kind === "movie" || subject.original.kind === "other")
 }
 
-// Every planned title as an episode of one series. A new series is the one the first title starts (the classifier
-// names it after that title); its name is stored on the new series' own key when it differs.
+function anchorOf(plan: readonly PlannedEpisode[]): SetAsSource | undefined {
+	return newShowAnchor(plan.map(entry => entry.source))
+}
+
+// Every planned title as an episode of one series. A new series is the one its anchor starts (the classifier names it
+// after that title), and nothing changes without one; its name is stored on the new series' own key when it differs.
 export function setShowEdit({ plan, target }: { plan: readonly PlannedEpisode[]; target: ShowTarget }): ConfigEdit {
 	return (doc, stamp) => {
 		const entries = uniqueByKey(plan, entry => entry.source.subject)
-		const anchor = entries[0]
+		const anchor = target.kind === "new" ? anchorOf(plan) : undefined
+		const seriesKey =
+			target.kind === "existing" ? target.key : anchor === undefined ? null : seriesOverrideKey(newSeriesIdOf(anchor.subject))
 
-		if (anchor === undefined) {
+		if (seriesKey === null) {
 			return doc
 		}
 
 		const active = activeLibraryOverrides(doc)
-		const seriesKey = target.kind === "existing" ? target.key : newSeriesKey(anchor.source)
 		let next = doc
 
 		for (const entry of entries) {
@@ -262,7 +269,7 @@ export function setShowEdit({ plan, target }: { plan: readonly PlannedEpisode[];
 				change: draft => ({
 					...draft,
 					kind: "episode",
-					series: target.kind === "new" && entry === anchor ? NEW_SERIES : seriesKey,
+					series: entry.source === anchor ? NEW_SERIES : seriesKey,
 					season: String(entry.season),
 					episode: String(entry.episode),
 					episodeEnd: entry.episodeEnd > entry.episode ? String(entry.episodeEnd) : ""
@@ -270,12 +277,12 @@ export function setShowEdit({ plan, target }: { plan: readonly PlannedEpisode[];
 			})
 		}
 
-		if (target.kind === "new") {
+		if (target.kind === "new" && anchor !== undefined) {
 			const raw = rawLibraryOverride(next, seriesKey)
 			const fields: Record<string, unknown> = { ...raw }
 			const name = target.name.trim()
 
-			if (name.length > 0 && name !== anchor.source.subject.original.title) {
+			if (name.length > 0 && name !== anchor.subject.original.title) {
 				fields["title"] = name
 			} else {
 				Reflect.deleteProperty(fields, "title")
@@ -292,13 +299,13 @@ export function setShowEdit({ plan, target }: { plan: readonly PlannedEpisode[];
 	}
 }
 
-// The series' id the episodes are shown in after a save.
+// The series' id the episodes are shown in after a save, null when a new one can't start.
 export function showDestination({ plan, target }: { plan: readonly PlannedEpisode[]; target: ShowTarget }): string | null {
 	if (target.kind === "existing") {
 		return target.key.slice(2)
 	}
 
-	const anchor = uniqueByKey(plan, entry => entry.source.subject)[0]
+	const anchor = anchorOf(plan)
 
-	return anchor === undefined ? null : newSeriesIdOf(anchor.source.subject)
+	return anchor === undefined ? null : newSeriesIdOf(anchor.subject)
 }
