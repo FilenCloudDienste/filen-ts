@@ -105,6 +105,31 @@ describe("scale, bar and icon thresholds", () => {
 		expect([looks[98]?.icon?.icon, looks[99]?.icon?.icon, looks[179]?.icon?.icon, looks[180]?.icon?.icon]).toEqual([0, 1, 1, 2])
 	})
 
+	it("calculate a volatile number threshold once per pass, and take one that is no number for none", () => {
+		const { host: formulaHost, todays } = host()
+		const icons = (type: string, val: string): number[] => {
+			const conditional = formats(
+				`<cfRule type="iconSet" priority="1"><iconSet iconSet="3Arrows"><cfvo type="num" val="0"/><cfvo type="${type}" val="${val}"/><cfvo type="num" val="190"/></iconSet></cfRule>`,
+				formulaHost
+			)
+
+			return lookAll(conditional, counted().colorOf).map(look => look?.icon?.icon ?? -1)
+		}
+		const steps = (shown: readonly number[]): number[] => [0, 1, 2].map(icon => shown.filter(value => value === icon).length)
+
+		expect(steps(icons("num", "TODAY()-44900"))).toEqual([99, 90, 11])
+		expect(todays()).toBe(1)
+
+		// Text, and a blank cell of no number.
+		for (const type of ["num", "percent", "percentile"])
+			for (const val of ["&quot;x&quot;", "$D$1"]) expect(steps(icons(type, val))).toEqual([189, 0, 11])
+
+		// A value the type has no use for is not calculated, and an empty one is zero.
+		expect(steps(icons("min", "TODAY()"))).toEqual([0, 189, 11])
+		expect(steps(icons("num", ""))).toEqual([0, 189, 11])
+		expect(todays()).toBe(1)
+	})
+
 	it("resolve a data bar's ends and colours once per pass", () => {
 		const { host: formulaHost } = host()
 		const conditional = formats(

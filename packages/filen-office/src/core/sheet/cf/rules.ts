@@ -55,7 +55,8 @@ export type CfvoType = "num" | "percent" | "max" | "min" | "formula" | "percenti
 
 export interface Cfvo {
 	readonly type: CfvoType
-	// The number or formula as written (xm:f in an x14 rule), null when absent.
+	// The number or formula as written (xm:f in an x14 rule), null when absent; a num, percent or percentile may name a
+	// cell too.
 	readonly value: string | null
 	// The threshold is reached at the value itself (">="), or only above it.
 	readonly gte: boolean
@@ -179,13 +180,15 @@ function colorScaleOf(document: XmlDocument, node: number): CfColorScale {
 	return { cfvos, colors }
 }
 
-function dataBarOf(document: XmlDocument, node: number, extended: boolean): CfDataBar {
+// `base`: the 2007 half of an Excel 2010 one, whose fill and showValue stand where this one says neither (Excel writes
+// the fill there only).
+function dataBarOf(document: XmlDocument, node: number, extended: boolean, base: CfDataBar | null = null): CfDataBar {
 	const cfvos: Cfvo[] = []
 
 	for (const child of childElements(document, node)) if (document.localName(child) === "cfvo") cfvos.push(cfvoOf(document, child))
 
 	const direction = document.attribute(node, "direction")
-	const fill = colorOf(document, node, "fillColor") ?? colorOf(document, node, "color") ?? { argb: 0xff638ec6 }
+	const fill = colorOf(document, node, "fillColor") ?? colorOf(document, node, "color") ?? base?.color ?? { argb: 0xff638ec6 }
 	const border = extended && booleanAttribute(document, node, "border", false) ? (colorOf(document, node, "borderColor") ?? fill) : null
 	const negativeSame = !extended || booleanAttribute(document, node, "negativeBarColorSameAsPositive", false)
 	const negativeBorderSame = booleanAttribute(document, node, "negativeBarBorderColorSameAsPositive", true)
@@ -197,7 +200,7 @@ function dataBarOf(document: XmlDocument, node: number, extended: boolean): CfDa
 		color: fill,
 		minLength: Math.max(0, Math.min(100, numberAttribute(document, node, "minLength") ?? 10)),
 		maxLength: Math.max(0, Math.min(100, numberAttribute(document, node, "maxLength") ?? 90)),
-		showValue: booleanAttribute(document, node, "showValue", true),
+		showValue: booleanAttribute(document, node, "showValue", base?.showValue ?? true),
 		gradient: extended ? booleanAttribute(document, node, "gradient", true) : true,
 		border,
 		negativeFill: negativeSame ? fill : (colorOf(document, node, "negativeFillColor") ?? { argb: 0xffff0000 }),
@@ -292,7 +295,7 @@ function ruleOf(document: XmlDocument, node: number, context: RuleContext, x14: 
 					const bar = childByLocal(target.document, target.node, "dataBar")
 
 					if (bar >= 0) {
-						dataBar = dataBarOf(target.document, bar, true)
+						dataBar = dataBarOf(target.document, bar, true, dataBar)
 						context.used.add(id)
 					}
 				}

@@ -1,7 +1,7 @@
 import type { SheetId, SheetRange } from "../protocol"
 import type { FormulaHost } from "./formula/evaluate"
 import { FormulaError, type Scalar } from "./formula/values"
-import type { RangeIndex } from "./ranges"
+import { boundsOf, contains, intersects, type RangeIndex } from "./ranges"
 
 // What the rules over one set of ranges compute from its cells (top and bottom ranks, the average and standard
 // deviation, how often each value occurs, the scales' ends), read a band of rows at a time and kept per band: an
@@ -34,9 +34,8 @@ const BAND_CELLS = 16_384
 const MAX_BAND_ROWS = 4_096
 const MIN_BAND_ROWS = 64
 const MAX_BANDS = 512
-// A band meeting more parts than this is read through a mask of them, up to this many cells.
-const MASK_PARTS = 32
-const MAX_MASK_CELLS = 1_048_576
+// A band meeting more parts than this is read at once, through what they cover together (coverOf).
+const COVER_PARTS = 32
 
 function bandRows(bounds: SheetRange): number {
 	const width = bounds.endCol - bounds.startCol + 1
@@ -134,6 +133,40 @@ function kth(arrays: readonly Float64Array[], k: number): number {
 	}
 }
 
+// Whether one of many parts holds a cell, for cells asked about row by row from `top` on: a part begun by a row is
+// kept as the last row it reaches, in a segment tree over the columns. Costs per part and per cell, however many rows
+// the parts span.
+function coverOf(parts: readonly SheetRange[], top: number): (row: number, col: number) => boolean {
+	const { startCol, endCol } = boundsOf(parts)
+	const width = endCol - startCol + 1
+	// The last row reached, plus one (0: none), over the columns of each node (a column's own is `width` + column).
+	const reach = new Int32Array(2 * width)
+	const waiting = [...parts].sort((a, b) => Math.max(a.startRow, top) - Math.max(b.startRow, top))
+	let begun = 0
+
+	return (row, col) => {
+		for (let part = waiting[begun]; part !== undefined && part.startRow <= row; part = waiting[++begun]) {
+			const end = part.endRow + 1
+
+			for (let low = part.startCol - startCol + width, high = part.endCol - startCol + width + 1; low < high; low >>= 1, high >>= 1) {
+				if ((low & 1) === 1) {
+					reach[low] = Math.max(reach[low] ?? 0, end)
+					low++
+				}
+
+				if ((high & 1) === 1) {
+					high--
+					reach[high] = Math.max(reach[high] ?? 0, end)
+				}
+			}
+		}
+
+		for (let node = col - startCol + width; node > 0; node >>= 1) if ((reach[node] ?? 0) > row) return true
+
+		return false
+	}
+}
+
 // What the bands give together.
 export class RangeTotals {
 	readonly count: number
@@ -202,7 +235,7 @@ export class RangeTotals {
 
 	// PERCENTILE.INC.
 	percentile(p: number): number {
-		if (this.count === 0) return Number.NaN
+		if (this.count === 0 || Number.isNaN(p)) return Number.NaN
 
 		const rank = Math.max(0, Math.min(1, p)) * (this.count - 1)
 		const low = Math.floor(rank)
@@ -221,7 +254,6 @@ export class RangeStatistics {
 	private readonly counting: boolean
 	private readonly height: number
 	private readonly firstBand: number
-	private readonly overlaps: boolean
 	private readonly bands = new Map<number, Band>()
 	// Bands read before the cells they hold changed.
 	private readonly stale = new Set<number>()
@@ -250,15 +282,6 @@ export class RangeStatistics {
 		this.height = bandRows(index.bounds)
 		this.firstBand = Math.floor(index.bounds.startRow / this.height)
 		this.cursor = this.firstBand
-		this.overlaps = index.ranges.some((range, i) => {
-			let earlier = false
-
-			index.each(range, (_part, j) => {
-				if (j < i) earlier = true
-			})
-
-			return earlier
-		})
 	}
 
 	// The last band holding cells (the sheet's used rows).
@@ -406,9 +429,9 @@ export class RangeStatistics {
 		const startRow = band * this.height
 		const endRow = startRow + this.height - 1
 		const bounds = this.index.bounds
-		const parts: [SheetRange, number][] = []
+		const parts: SheetRange[] = []
 
-		this.index.each({ startRow, startCol: bounds.startCol, endRow, endCol: bounds.endCol }, (part, index) => parts.push([part, index]))
+		this.index.each({ startRow, startCol: bounds.startCol, endRow, endCol: bounds.endCol }, part => parts.push(part))
 
 		const numbers: number[] = []
 		const texts = this.counting ? new Map<string, number>() : null
@@ -421,31 +444,30 @@ export class RangeStatistics {
 				if (key !== null) texts.set(key, (texts.get(key) ?? 0) + 1)
 			}
 		}
-		const top = Math.max(startRow, bounds.startRow)
-		const bottom = Math.min(endRow, bounds.endRow)
-		const width = bounds.endCol - bounds.startCol + 1
 
-		if (parts.length > MASK_PARTS && (bottom - top + 1) * width <= MAX_MASK_CELLS) {
-			// Many small parts (a fragmented sqref): the band's cells read at once, through a mask of what they cover
-			// (a cell in two parts once).
-			const mask = new Uint8Array((bottom - top + 1) * width)
-
-			for (const [part] of parts) {
-				for (let row = Math.max(part.startRow, top); row <= Math.min(part.endRow, bottom); row++) {
-					const offset = (row - top) * width - bounds.startCol
-
-					mask.fill(1, offset + part.startCol, offset + part.endCol + 1)
-				}
-			}
+		if (parts.length > COVER_PARTS) {
+			// Many parts (a fragmented sqref): the cells around them read at once, one in two parts counted once.
+			const around = boundsOf(parts)
+			const covered = coverOf(parts, startRow)
 
 			this.host.forEach(
-				{ kind: "ref", sheet: this.sheet, startRow: top, startCol: bounds.startCol, endRow: bottom, endCol: bounds.endCol },
+				{
+					kind: "ref",
+					sheet: this.sheet,
+					startRow: Math.max(around.startRow, startRow),
+					startCol: around.startCol,
+					endRow: Math.min(around.endRow, endRow),
+					endCol: around.endCol
+				},
 				(row, col, value) => {
-					if (mask[(row - top) * width + col - bounds.startCol] === 1) visit(value)
+					if (covered(row, col)) visit(value)
 				}
 			)
 		} else {
-			for (const [part, index] of parts) {
+			parts.forEach((part, index) => {
+				// A cell in two of the parts counts once.
+				const earlier = parts.slice(0, index).filter(other => intersects(other, part))
+
 				this.host.forEach(
 					{
 						kind: "ref",
@@ -456,11 +478,10 @@ export class RangeStatistics {
 						endCol: part.endCol
 					},
 					(row, col, value) => {
-						// A cell in two of the parts counts once.
-						if (!this.overlaps || this.index.first(row, col) === index) visit(value)
+						if (earlier.length === 0 || !earlier.some(other => contains(other, row, col))) visit(value)
 					}
 				)
-			}
+			})
 		}
 
 		const sorted = Float64Array.from(numbers).sort()

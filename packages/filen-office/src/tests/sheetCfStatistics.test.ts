@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { TILE_ROWS, type SheetRenderStyle, type SheetStyleAppend, type SheetTile } from "../core/sheet/protocol"
+import { TILE_ROWS, type SheetRange, type SheetRenderStyle, type SheetStyleAppend, type SheetTile } from "../core/sheet/protocol"
 import type { Slicing } from "../core/slicing"
+import type { FormulaHost } from "../core/sheet/cf/formula/evaluate"
 import { DocumentFormulaHost } from "../core/sheet/cf/host"
+import { RangeIndex, contains } from "../core/sheet/cf/ranges"
+import { RangeStatistics } from "../core/sheet/cf/statistics"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE, STYLES_WITH, cells, tileEntry } from "./sheetCfFixtures"
+import { budget, cpuMs } from "./timing"
 import { buildFixture } from "./xlsxWriteFixtures"
 
 // What conditional formats compute over their ranges (top and bottom ranks, averages, duplicates, the scales' ends),
@@ -305,5 +309,153 @@ describe("conditional format statistics", () => {
 		expect(second.color).toBe(0x006100)
 		expect(second.fill).toBeUndefined()
 		session.close()
+	})
+})
+
+describe("range statistics over parts that share rows", () => {
+	const LAST_ROW = 1_048_575
+	const LAST_COL = 16_383
+
+	// A sheet whose held cells are given by row, their values read in reading order.
+	function hostOf(held: ReadonlyMap<number, ReadonlyMap<number, number>>, rows: number): FormulaHost {
+		return {
+			value: (_sheet, row, col) => held.get(row)?.get(col) ?? null,
+			forEach(ref, visit) {
+				for (const [row, cols] of held)
+					if (row >= ref.startRow && row <= ref.endRow)
+						for (const [col, value] of cols) if (col >= ref.startCol && col <= ref.endCol) visit(row, col, value)
+			},
+			extent: () => ({ rows, cols: LAST_COL + 1 }),
+			spill: () => null,
+			sheetByName: () => null,
+			definedName: () => null,
+			today: () => 45_000,
+			now: () => 45_000.5,
+			date1904: false
+		}
+	}
+
+	const cell = (row: number, col: number): SheetRange => ({ startRow: row, startCol: col, endRow: row, endCol: col })
+
+	// Values 0 to 96 over the first `rows` rows and `cols` columns, and one in the grid's last cell.
+	function grid(rows: number, cols: number): Map<number, Map<number, number>> {
+		const held = new Map<number, Map<number, number>>()
+
+		for (let row = 0; row < rows; row++)
+			held.set(row, new Map(Array.from({ length: cols }, (_, col) => [col, (row * 31 + col * 7) % 97])))
+
+		held.set(LAST_ROW, new Map([[LAST_COL, 1_000]]))
+
+		return held
+	}
+
+	function check(ranges: readonly SheetRange[], held: ReadonlyMap<number, ReadonlyMap<number, number>>, rows: number): void {
+		const statistics = new RangeStatistics(1, hostOf(held, rows), new RangeIndex(ranges), true)
+		const counts = new Map<number, number>()
+
+		for (const [row, cols] of held) {
+			if (row >= rows) continue
+
+			for (const [col, value] of cols)
+				if (ranges.some(range => contains(range, row, col))) counts.set(value, (counts.get(value) ?? 0) + 1)
+		}
+
+		expect(statistics.ensure().count).toBe([...counts.values()].reduce((sum, count) => sum + count, 0))
+
+		for (const [value, count] of counts) expect(statistics.occurrences(value)).toBe(count)
+	}
+
+	it("count a cell in several parts once, however many parts and however far apart they lie", () => {
+		const held = grid(200, 40)
+		const few = [
+			{ startRow: 0, startCol: 0, endRow: 99, endCol: 9 },
+			{ startRow: 50, startCol: 5, endRow: 149, endCol: 14 },
+			{ startRow: 60, startCol: 0, endRow: 70, endCol: 39 },
+			{ startRow: 180, startCol: 20, endRow: 180, endCol: 20 }
+		]
+		const many = Array.from({ length: 900 }, (_, i) => ({
+			startRow: (i * 7) % 190,
+			startCol: (i * 3) % 38,
+			endRow: ((i * 7) % 190) + (i % 4),
+			endCol: ((i * 3) % 38) + (i % 3)
+		}))
+
+		const tall = Array.from({ length: 300 }, (_, i) => ({
+			startRow: (i * 37) % 180,
+			startCol: (i * 11) % 36,
+			endRow: Math.min(199, ((i * 37) % 180) + ((i * 13) % 90)),
+			endCol: ((i * 11) % 36) + (i % 5 === 0 ? 3 : 0)
+		}))
+
+		for (const ranges of [few, many, tall, [...many, ...few]]) {
+			check(ranges, held, 200)
+			check([...ranges, cell(LAST_ROW, LAST_COL)], held, LAST_ROW + 1)
+			// Parts of one band over the whole width.
+			check([...ranges, { startRow: 0, startCol: LAST_COL, endRow: LAST_ROW, endCol: LAST_COL }], held, LAST_ROW + 1)
+		}
+	})
+
+	it("cost what the parts cover with tens of thousands of them in a few rows", () => {
+		// Every other cell of the first 64 rows, 40,000 parts.
+		const parts = Array.from({ length: 40_000 }, (_, i) => cell(i % 64, 2 * Math.floor(i / 64)))
+		const held = new Map(
+			Array.from({ length: 64 }, (_, row): [number, Map<number, number>] => [
+				row,
+				new Map(Array.from({ length: 1_250 }, (_, col) => [col, col]))
+			])
+		)
+
+		for (const ranges of [parts, [...parts, cell(0, 0)], [...parts, cell(0, 0), cell(LAST_ROW, LAST_COL)]]) {
+			const started = cpuMs()
+			const statistics = new RangeStatistics(1, hostOf(held, LAST_ROW + 1), new RangeIndex(ranges), true)
+
+			expect(statistics.ensure().count).toBe(40_000)
+			expect(statistics.occurrences(0)).toBe(64)
+			expect(statistics.occurrences(1)).toBe(0)
+			expect(cpuMs() - started).toBeLessThan(budget(1_500))
+		}
+	})
+
+	it("cost what the parts cover with tens of thousands of whole columns", () => {
+		const held = grid(4_096, 4)
+		const repeated = Array.from({ length: 50_000 }, () => ({ startRow: 0, startCol: 0, endRow: LAST_ROW, endCol: 0 }))
+		// Beginning and ending in many rows, over one or two columns.
+		const staggered = Array.from({ length: 50_000 }, (_, i) => ({
+			startRow: 100 + ((i * 7) % 3_000),
+			startCol: i % 3,
+			endRow: LAST_ROW - (i % 1_000),
+			endCol: (i % 3) + (i % 2)
+		}))
+
+		for (const ranges of [repeated, staggered]) {
+			const started = cpuMs()
+			const { count } = new RangeStatistics(1, hostOf(held, 4_096), new RangeIndex(ranges), true).ensure()
+
+			expect(cpuMs() - started).toBeLessThan(budget(500))
+
+			// All of them end past the cells held: a column's cells count from the first row a part over it begins in.
+			const covered = [0, 1, 2, 3].map(col => {
+				const over = ranges.filter(range => contains(range, range.startRow, col))
+
+				return over.length === 0 ? 0 : 4_096 - over.reduce((first, range) => Math.min(first, range.startRow), LAST_ROW)
+			})
+
+			expect(count).toBe(covered.reduce((sum, rows) => sum + rows, 0))
+		}
+	})
+
+	it("give no percentile for a rank that is no number, over one band of rows or several", () => {
+		for (const rows of [100, 10_000]) {
+			const held = new Map(Array.from({ length: rows }, (_, row): [number, Map<number, number>] => [row, new Map([[0, row]])]))
+			const totals = new RangeStatistics(
+				1,
+				hostOf(held, rows),
+				new RangeIndex([{ startRow: 0, startCol: 0, endRow: rows - 1, endCol: 0 }]),
+				false
+			).ensure()
+
+			expect(totals.percentile(0.5)).toBe((rows - 1) / 2)
+			expect(totals.percentile(Number.NaN)).toBeNaN()
+		}
 	})
 })

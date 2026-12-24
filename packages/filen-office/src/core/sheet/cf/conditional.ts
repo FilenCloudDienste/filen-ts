@@ -285,6 +285,23 @@ function fixedRows(node: FormulaNode): boolean {
 	}
 }
 
+// Whether a cfvo's value is calculated: a formula's, and a num's, percent's or percentile's that is no plain number (a
+// reference, §18.3.1.11 @val).
+function holdsFormula(cfvo: Cfvo): cfvo is Cfvo & { readonly value: string } {
+	if (cfvo.value === null) return false
+
+	switch (cfvo.type) {
+		case "formula":
+			return true
+		case "num":
+		case "percent":
+		case "percentile":
+			return Number.isNaN(Number(cfvo.value))
+		default:
+			return false
+	}
+}
+
 class PreparedRule {
 	readonly rule: CfRule
 	readonly block: CfBlock
@@ -298,7 +315,7 @@ class PreparedRule {
 	// engine (FormulaHost.calculate), the rule unapplied where that cannot calculate it either.
 	readonly texts: readonly string[]
 	readonly formulas: readonly (ParsedFormula | Unsupported)[]
-	// Each formula cfvo's index into `formulas`.
+	// The index into `formulas` of each cfvo whose value is one.
 	private readonly cfvoFormulas = new Map<Cfvo, number>()
 	// Where the formulas read, by upper-case sheet name ("": the rule's own), or null when that is not known ahead.
 	readonly reads: ReadonlyMap<string, RangeIndex> | null
@@ -336,7 +353,7 @@ class PreparedRule {
 			...(rule.dataBar === null ? [] : [rule.dataBar.min, rule.dataBar.max]),
 			...(rule.iconSet?.cfvos ?? [])
 		])
-			if (cfvo.type === "formula" && cfvo.value !== null) {
+			if (holdsFormula(cfvo)) {
 				this.cfvoFormulas.set(cfvo, texts.length)
 				texts.push(cfvo.value)
 			}
@@ -381,7 +398,7 @@ class PreparedRule {
 		this.reads = new Map([...bySheet].map(([sheet, ranges]) => [sheet, new RangeIndex(ranges)]))
 	}
 
-	// The index of a formula cfvo among the rule's parsed formulas, -1 for one of another type.
+	// The index of a cfvo's formula among the rule's parsed formulas, -1 for one holding none.
 	cfvoFormula(cfvo: Cfvo): number {
 		return this.cfvoFormulas.get(cfvo) ?? -1
 	}
@@ -751,7 +768,13 @@ export class SheetConditionalFormats {
 	private cfvoValue(rule: PreparedRule, cfvo: Cfvo, stats: RangeTotals, formulaIndex: number): number {
 		const min = stats.min
 		const max = stats.max
-		const given = cfvo.value === null ? Number.NaN : Number(cfvo.value)
+		let given = Number.NaN
+
+		if (formulaIndex >= 0) {
+			const value = this.formulaValue(rule, formulaIndex, rule.anchorRow, rule.anchorCol)
+
+			if (typeof value === "number") given = value
+		} else if (cfvo.value !== null) given = Number(cfvo.value)
 
 		switch (cfvo.type) {
 			case "min":
@@ -763,16 +786,12 @@ export class SheetConditionalFormats {
 			case "autoMax":
 				return Math.max(0, max)
 			case "num":
+			case "formula":
 				return given
 			case "percent":
 				return min + ((max - min) * given) / 100
 			case "percentile":
 				return stats.percentile(given / 100)
-			case "formula": {
-				const value = this.formulaValue(rule, formulaIndex, rule.anchorRow, rule.anchorCol)
-
-				return typeof value === "number" ? value : Number.NaN
-			}
 		}
 	}
 

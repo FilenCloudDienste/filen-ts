@@ -77,13 +77,11 @@ export class RangeIndex {
 	}
 
 	// Each part that meets `range`, once.
-	each(range: SheetRange, visit: (part: SheetRange, index: number) => void): void {
+	each(range: SheetRange, visit: (part: SheetRange) => void): void {
 		if (!intersects(this.bounds, range)) return
 
 		if (this.buckets === null) {
-			this.ranges.forEach((part, index) => {
-				if (intersects(part, range)) visit(part, index)
-			})
+			for (const part of this.ranges) if (intersects(part, range)) visit(part)
 
 			return
 		}
@@ -91,7 +89,7 @@ export class RangeIndex {
 		for (const index of this.wide) {
 			const part = this.ranges[index] as SheetRange
 
-			if (intersects(part, range)) visit(part, index)
+			if (intersects(part, range)) visit(part)
 		}
 
 		const walk = this.nextWalk()
@@ -110,7 +108,7 @@ export class RangeIndex {
 
 				const part = this.ranges[index] as SheetRange
 
-				if (intersects(part, range)) visit(part, index)
+				if (intersects(part, range)) visit(part)
 			}
 		}
 	}
@@ -123,17 +121,6 @@ export class RangeIndex {
 		})
 
 		return found
-	}
-
-	// The first part (in the sqref's order) holding a cell, or -1.
-	first(row: number, col: number): number {
-		let first = -1
-
-		this.each({ startRow: row, startCol: col, endRow: row, endCol: col }, (_part, index) => {
-			if (first < 0 || index < first) first = index
-		})
-
-		return first
 	}
 
 	private nextWalk(): number {

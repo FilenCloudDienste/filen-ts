@@ -830,6 +830,84 @@ describe("conditional formats edited in a session, kept as written", () => {
 		session.close()
 	})
 
+	it("keeps the colour of a data bar whose Excel 2010 half names none when another field is edited", async () => {
+		const id = "{11111111-2222-3333-4444-555555555555}"
+		const { session, sheet } = await open({
+			styles: STYLES_WITH([RED]),
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${column([1, 2, 3])}</sheetData><conditionalFormatting sqref="A1:A3"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"/><cfvo type="max"/>` +
+						`<color rgb="FF63C384"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" ${X14}><x14:id>${id}</x14:id></ext></extLst></cfRule></conditionalFormatting>` +
+						`<extLst><ext uri="{78C0D931-6437-407D-A8EE-F0AAD7539E65}" ${X14}><x14:conditionalFormattings><x14:conditionalFormatting>` +
+						`<x14:cfRule type="dataBar" id="${id}"><x14:dataBar minLength="0" maxLength="100" border="1"><x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/>` +
+						'<x14:borderColor rgb="FF63C384"/></x14:dataBar></x14:cfRule><xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>'
+				}
+			]
+		})
+		const listed = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
+		const spec = listed[0]?.rule
+
+		if (spec?.kind !== "dataBar") throw new Error("no data bar")
+
+		expect(spec.color).toBe(0x63c384)
+
+		ok(
+			await session.command({
+				type: "conditionalFormat.manage",
+				sheet,
+				rules: [
+					{
+						id: 0,
+						ranges: listed[0]?.ranges ?? [],
+						stopIfTrue: false,
+						rule: { ...spec, min: { kind: "num", value: "0", gte: true } }
+					}
+				]
+			})
+		)
+
+		const xml = await sheetXml(session)
+
+		expect(xml).toContain('<color rgb="FF63C384"/>')
+		expect(xml).toContain('<x14:fillColor rgb="FF63C384"/>')
+		expect(xml).not.toContain("FF638EC6")
+		session.close()
+	})
+
+	it("shows a scale added with a number threshold read from a cell, listed as it was typed", async () => {
+		const { session, sheet, tile, looks } = await open({
+			sheets: [{ name: "One", body: `<sheetData>${column([0, 5, 10])}</sheetData>` }]
+		})
+		const rule: SheetCfRuleSpec = {
+			kind: "colorScale",
+			points: [
+				{ threshold: { kind: "min", value: "", gte: true }, color: 0xffffff },
+				{ threshold: { kind: "num", value: "=$A$2", gte: true }, color: 0xff0000 }
+			]
+		}
+
+		ok(await session.command({ type: "conditionalFormat.add", sheet, ranges: [range(0, 0, 2, 0)], rule }))
+
+		const result = await session.command({
+			type: "cells.set",
+			sheet,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["1"] }
+		})
+
+		if (!result.ok) throw new Error(result.refusal.reason)
+
+		looks.add(result.change.styles)
+
+		const shown = await tile()
+
+		expect([0, 1, 2].map(row => looks.of(shown, row, 0).fill)).toEqual([0xffffff, 0xff0000, 0xff0000])
+		expect((await session.query("conditionalFormat.rules", { sheet }))?.rules[0]?.rule).toEqual(rule)
+		expect(await sheetXml(session)).toContain('<cfvo type="num" val="$A$2"/>')
+		session.close()
+	})
+
 	it("holds each block as an occurrence of its own, so structure edits move rules added over several ranges", async () => {
 		const { session, sheet } = await open(FORMATTED)
 		const bold: SheetCfRuleSpec = { kind: "duplicates", unique: false, format: { ...CF_NO_FORMAT, bold: true } }

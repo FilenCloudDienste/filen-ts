@@ -165,9 +165,15 @@ export class ConditionStyles {
 	}
 }
 
+// Whether a cfvo's value names what its number is read from (a reference or a name) and is no number itself.
+export function readsNumber(value: string): boolean {
+	return !Number.isFinite(Number(value))
+}
+
 // A cfvo (§18.3.1.11) as a calcext entry's type and value; `automatic`: a data bar end its Excel 2010 half has
-// Excel work out ([MS-XLSX] §2.6.75 autoMin, autoMax). In a conversion (`leftOut` given), a number Excel reads from a
-// reference or a name is a formula entry, null for a percent or percentile so (LibreOffice reads those as 0).
+// Excel work out ([MS-XLSX] §2.6.75 autoMin, autoMax). A number read from a reference or a name is a formula entry.
+// A percent or percentile so has no form (LibreOffice reads it as 0): null in a conversion (`leftOut` given), written
+// unchanged for an .ods's own rules, which this package reads back.
 function entry(
 	document: XmlDocument,
 	node: number,
@@ -185,12 +191,10 @@ function entry(
 		percent: "percent",
 		num: "number"
 	}
-	const valued = type === "num" || type === "percent" || type === "percentile"
-	const read = leftOut !== null && valued && !Number.isFinite(Number(value))
 
-	if (read && type !== "num") return null
+	if (leftOut !== null && (type === "percent" || type === "percentile") && readsNumber(value)) return null
 
-	const formula = read || type === "formula"
+	const formula = type === "formula" || (type === "num" && readsNumber(value))
 	const said = formula ? expression(value, leftOut) : value
 	const kind = formula ? "formula" : types[type]
 
@@ -496,7 +500,7 @@ export function conditionTarget(sqref: string, sheet: string): { readonly target
 
 // One cfRule as a calcext condition, colour scale, data bar, icon set or date condition, its formulas for `base`;
 // null for a rule LibreOffice has no form for, or one written with a formula naming what is left out (`leftOut`, a
-// conversion's; null for an .ods's own rules, whose thresholds stay as they were read).
+// conversion's; null for an .ods's own rules, whose percent and percentile thresholds stay as they were read).
 export function conditionMarkup(
 	document: XmlDocument,
 	rule: number,

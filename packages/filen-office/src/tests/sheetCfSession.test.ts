@@ -341,6 +341,131 @@ describe("conditional formats on tiles", () => {
 		session.close()
 	})
 
+	it("takes the colour and the hidden value of a data bar's 2007 half where its 2010 one names none", async () => {
+		const x14 =
+			'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"'
+		// As Excel writes a bar: its fill in the 2007 half only.
+		const linked = (col: string, attributes: string, color: string, half: string) => ({
+			block:
+				`<conditionalFormatting sqref="${col}1:${col}2"><cfRule type="dataBar" priority="1"><dataBar${attributes}><cfvo type="min"/><cfvo type="max"/>${color}</dataBar>` +
+				`<extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}" ${x14}><x14:id>{00000000-0000-0000-0000-00000000000${col}}</x14:id></ext></extLst></cfRule></conditionalFormatting>`,
+			rule:
+				`<x14:conditionalFormatting><x14:cfRule type="dataBar" id="{00000000-0000-0000-0000-00000000000${col}}"><x14:dataBar minLength="0" maxLength="100" ${half}</x14:dataBar></x14:cfRule>` +
+				`<xm:sqref>${col}1:${col}2</xm:sqref></x14:conditionalFormatting>`
+		})
+		const auto = '<x14:cfvo type="autoMin"/><x14:cfvo type="autoMax"/>'
+		const bars = [
+			linked("A", "", '<color rgb="FF63C384"/>', `border="1" negativeBarColorSameAsPositive="1">${auto}`),
+			linked("B", ' showValue="0"', '<color theme="4"/>', `>${auto}<x14:negativeFillColor rgb="FFFF0000"/>`),
+			linked("C", ' showValue="0"', '<color rgb="FF63C384"/>', `showValue="1">${auto}<x14:fillColor rgb="FF0000FF"/>`),
+			linked("D", "", "", `>${auto}`)
+		]
+		const row = (r: number, value: number): string =>
+			`<row r="${String(r)}">${["A", "B", "C", "D"].map(col => `<c r="${col}${String(r)}"><v>${String(value)}</v></c>`).join("")}</row>`
+		const {
+			tile,
+			session,
+			sheet: id
+		} = await open(
+			sheet(
+				row(1, -5) + row(2, 10),
+				bars.map(bar => bar.block).join("") +
+					`<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" ${x14}><x14:conditionalFormattings>${bars.map(bar => bar.rule).join("")}</x14:conditionalFormattings></ext></extLst>`
+			)
+		)
+		const first = await tile()
+		const layer = first.layers?.cfBars
+		const at = (r: number, col: number) => {
+			const k = [...(layer?.entries ?? [])].findIndex(entry => first.positions[entry] === r * 32 + col)
+
+			return { fill: layer?.fills[k], border: layer?.borders[k], start: layer?.starts[k], end: layer?.ends[k] }
+		}
+
+		expect(at(1, 0)).toMatchObject({ fill: 0x63c384, border: 0x63c384 })
+		expect(at(0, 0)).toMatchObject({ fill: 0x63c384, border: 0x63c384 })
+		// The lengths are the 2010 half's.
+		expect(at(0, 0).start).toBe(0)
+		expect(at(1, 0).end).toBeCloseTo(1)
+		expect(tileEntry(first, 1, 0)?.text).toBe("10")
+
+		const listed = (await session.query("conditionalFormat.rules", { sheet: id }))?.rules ?? []
+		const colors = listed.map(entry => (entry.rule?.kind === "dataBar" ? entry.rule.color : null))
+
+		expect(at(1, 1).fill).toBe(colors[1])
+		expect(colors).toEqual([0x63c384, expect.any(Number), 0x0000ff, 0x638ec6])
+		expect(colors[1]).not.toBe(0x638ec6)
+		expect(at(0, 1).fill).toBe(0xff0000)
+		expect(tileEntry(first, 1, 1)?.text).toBe("")
+
+		expect(at(1, 2).fill).toBe(0x0000ff)
+		expect(tileEntry(first, 1, 2)?.text).toBe("10")
+		expect(at(1, 3).fill).toBe(0x638ec6)
+		session.close()
+	})
+
+	it.each(["num", "percent", "percentile"])(
+		"reads a %s threshold that holds a reference, and patches the tile when it changes",
+		async type => {
+			const values = Array.from({ length: 10 }, (_, i) => i * 10)
+			const rows = (limit: number): string => column(values).replace("</c></row>", `</c><c r="B1"><v>${String(limit)}</v></c></row>`)
+			const rules = (val: string): string =>
+				`<conditionalFormatting sqref="A1:A10"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="min"/><cfvo type="${type}" val="${val}"/><cfvo type="max"/>` +
+				'<color rgb="FFFFFFFF"/><color rgb="FFFF0000"/><color rgb="FF000000"/></colorScale></cfRule>' +
+				`<cfRule type="dataBar" priority="2"><dataBar><cfvo type="min"/><cfvo type="${type}" val="${val}"/><color rgb="FF638EC6"/></dataBar></cfRule>` +
+				`<cfRule type="iconSet" priority="3"><iconSet iconSet="3Arrows"><cfvo type="percent" val="0"/><cfvo type="${type}" val="${val}"/><cfvo type="percent" val="90"/></iconSet></cfRule></conditionalFormatting>`
+			const shown = (tile: SheetTile, looks: Looks) => ({
+				fills: values.map((_, row) => looks.of(tile, row, 0).fill),
+				ends: [...(tile.layers?.cfBars?.ends ?? [])],
+				icons: [...(tile.layers?.cfIcons?.icons ?? [])]
+			})
+			const literal = async (val: number) => {
+				const { tile, looks, session } = await open(sheet(rows(val), rules(String(val))))
+				const out = shown(await tile(), looks)
+
+				session.close()
+
+				return out
+			}
+			const { tile, looks, session, sheet: id } = await open(sheet(rows(40), rules("$B$1")))
+			const [at40, at70] = [await literal(40), await literal(70)]
+
+			expect(at40.icons).toEqual([0, 0, 0, 0, 1, 1, 1, 1, 1, 2])
+			expect(at40).not.toEqual(at70)
+			expect(shown(await tile(), looks)).toEqual(at40)
+
+			const change = changeOf(await session.command({ type: "cells.set", sheet: id, cells: cells([[0, 1, "70"]]) }))
+
+			looks.add(change.styles)
+			expect(shown(change.patches.find(patch => patch.tileRow === 0) as SheetTile, looks)).toEqual(at70)
+			session.close()
+		}
+	)
+
+	it("reads an Excel 2010 rule's number threshold from another sheet", async () => {
+		const { tile, looks, session } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${column([0, 5, 10])}</sheetData>` +
+						'<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">' +
+						'<x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="colorScale" priority="1" id="{00000000-0000-0000-0000-000000000001}"><x14:colorScale>' +
+						'<x14:cfvo type="min"/><x14:cfvo type="num"><xm:f>Other!$A$1</xm:f></x14:cfvo><x14:color rgb="FFFFFFFF"/><x14:color rgb="FFFF0000"/></x14:colorScale></x14:cfRule>' +
+						"<xm:sqref>A1:A3</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"
+				},
+				{ name: "Other", body: `<sheetData>${column([5])}</sheetData>` }
+			],
+			styles: STYLES_WITH([])
+		})
+
+		await settle()
+
+		const first = await tile()
+
+		expect([0, 1, 2].map(row => looks.of(first, row, 0).fill)).toEqual([0xffffff, 0xff0000, 0xff0000])
+		session.close()
+	})
+
 	it("gives icons by threshold, hiding the value but keeping it to edit", async () => {
 		const { tile, session } = await open(
 			sheet(

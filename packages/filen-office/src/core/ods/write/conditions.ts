@@ -16,6 +16,7 @@ import {
 	conditionMarkup,
 	conditionTarget,
 	halfId,
+	readsNumber,
 	sectionsDocument,
 	type BarHalves
 } from "../convert/conditional"
@@ -329,6 +330,13 @@ function barColorKey(document: XmlDocument, bar: number, local: string): unknown
 	return null
 }
 
+// A cfvo's type as it is written: a number read from a cell is a formula.
+function thresholdType(document: XmlDocument, node: number, value: string): string {
+	const type = document.attribute(node, "type") ?? "num"
+
+	return type === "num" && readsNumber(value) ? "formula" : type
+}
+
 // An Excel 2010 data bar half as what LibreOffice holds of it ([MS-XLSX] §2.6.30, defaults as its schema's): its
 // fill, its negative and axis colours, axis position, direction and lengths, and which ends are automatic. Its rule's
 // id and its borders, which LibreOffice has no form for, left out.
@@ -346,7 +354,7 @@ function barKey(document: XmlDocument, bar: number): unknown[] {
 	const ends: string[] = []
 
 	for (let child = document.firstChildElement(bar); child >= 0; child = document.nextSiblingElement(child))
-		if (document.localName(child) === "cfvo") ends.push(document.attribute(child, "type") ?? "num")
+		if (document.localName(child) === "cfvo") ends.push(thresholdType(document, child, document.textContent(child)))
 
 	return [
 		flag("gradient", true),
@@ -380,6 +388,7 @@ function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntri
 	}
 	const key = (node: number, implied: string | null): unknown[] => {
 		const attributes: [string, string][] = []
+		const threshold = document.localName(node) === "cfvo" ? thresholdType(document, node, document.attribute(node, "val") ?? "0") : null
 
 		for (const { name, value } of document.attributes(node)) {
 			if (name === "priority" || name === "xmlns" || name.startsWith("xmlns:")) continue
@@ -388,9 +397,11 @@ function ruleEntries(document: XmlDocument, dxfs: readonly XlsxDxf[]): RuleEntri
 				name,
 				name === "dxfId"
 					? look(Number(value))
-					: name === "val" && document.localName(node) === "cfvo" && document.attribute(node, "type") === "formula"
-						? canonicalFormula(value)
-						: value
+					: threshold !== null && name === "type"
+						? threshold
+						: threshold === "formula" && name === "val"
+							? canonicalFormula(value)
+							: value
 			])
 		}
 

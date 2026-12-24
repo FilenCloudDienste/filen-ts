@@ -292,6 +292,74 @@ describe("ODS conditional formats edited", () => {
 		session.close()
 	})
 
+	it("writes a number threshold read from a cell as a formula, which it reads back", async () => {
+		const { session, sheet } = await open(PLAIN)
+		const from = (kind: "num" | "formula", value: string) => ({ kind, value, gte: true }) as const
+		const scale = (threshold: ReturnType<typeof from>): SheetCfRuleSpec => ({
+			kind: "colorScale",
+			points: [
+				{ threshold: { kind: "min", value: "", gte: true }, color: 0xff0000 },
+				{ threshold, color: 0x00ff00 }
+			]
+		})
+
+		await ok(session, add(sheet, [A], scale(from("num", "=$B$1"))))
+		await ok(session, add(sheet, [A], scale(from("num", "7"))))
+		await ok(
+			session,
+			add(sheet, [C], {
+				kind: "dataBar",
+				color: 0x638ec6,
+				gradient: true,
+				min: from("num", "=sum($A$1:$A$2)"),
+				max: from("num", "9"),
+				showValue: true
+			})
+		)
+
+		const { bytes, content } = await saved(session)
+		const written = formats(content)
+
+		expect(written).toContain('calcext:value="[.$B$1]" calcext:type="formula" calcext:color="#00ff00"')
+		expect(written).toContain('calcext:value="7" calcext:type="number" calcext:color="#00ff00"')
+		expect(written).toContain(
+			'<calcext:formatting-entry calcext:value="SUM([.$A$1:.$A$2])" calcext:type="formula"/><calcext:formatting-entry calcext:value="9" calcext:type="number"/>'
+		)
+		session.close()
+
+		const again = await inThreadSheetHost().open(bytes, { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+		if (again.kind !== "opened") throw new Error(again.kind)
+
+		const listed = (await again.session.query("conditionalFormat.rules", { sheet: again.info.sheets[0]?.id ?? 0 }))?.rules ?? []
+
+		expect(listed.map(entry => entry.rule)).toContainEqual(scale(from("formula", "=$B$1")))
+		again.session.close()
+	})
+
+	// Files written before a number threshold's reference was written as a formula.
+	it.each([
+		["number", 'calcext:value="[.$B$2]" calcext:type="formula"'],
+		["percent", 'calcext:value="$B$2" calcext:type="percent"']
+	])("keeps a %s threshold holding a plain reference beside an edit, and moves it with its cell", async (type, moved) => {
+		const scale = `<calcext:color-scale><calcext:color-scale-entry calcext:value="0" calcext:type="minimum" calcext:color="#ff0000"/><calcext:color-scale-entry calcext:value="$B$1" calcext:type="${type}" calcext:color="#00ff00"/></calcext:color-scale>`
+		const { session, sheet } = await open({
+			styles: STYLES,
+			body: table(
+				"S",
+				`${ROWS}<calcext:conditional-formats><calcext:conditional-format calcext:target-range-address="S.A1:S.A6">${scale}</calcext:conditional-format></calcext:conditional-formats>`,
+				COLUMNS
+			)
+		})
+
+		await ok(session, add(sheet, [C], { kind: "duplicates", unique: true, format: LOOK }))
+		expect(formats((await saved(session)).content)).toContain(`calcext:value="$B$1" calcext:type="${type}"`)
+
+		await ok(session, { type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })
+		expect(formats((await saved(session)).content)).toContain(moved)
+		session.close()
+	})
+
 	it("reads a solid bar as one, and keeps its fill and axis colour when it is edited", async () => {
 		const { session, sheet } = await open(FORMATTED)
 		const listed = (await session.query("conditionalFormat.rules", { sheet }))?.rules ?? []
