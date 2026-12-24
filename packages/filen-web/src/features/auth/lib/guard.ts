@@ -2,6 +2,8 @@ import { redirect, type UseNavigateResult } from "@tanstack/react-router"
 import { sdkApi } from "@/lib/sdk/client"
 import { whenBootReady } from "@/lib/sdk/boot"
 import { takeSignInTarget } from "@/features/settings/lib/pendingPlans"
+import { signOutWritesHeld } from "@/lib/signOutPending"
+import { allowNextUnload } from "@/lib/unloadGuard"
 
 // Session presence for route guards. Awaits boot (which includes session resume) before reading
 // hasClient(): reading earlier would see `false` mid-boot and bounce an authed reload. Any failure
@@ -34,7 +36,20 @@ export async function redirectIfAuthed(): Promise<void> {
 // Where a sign-in made on a form (sign-in, password reset) goes: the plans or the page a signed-out visit asked for,
 // else the configured start screen ("/" resolves it). Taking the target here clears it, so it never waits for a later
 // sign-in in this tab.
-export async function navigateAfterSignIn(navigate: UseNavigateResult<string>): Promise<void> {
+// A page that saw a sign-out while it booted opens signed out with its writes held (signOutPending.ts) until it
+// reloads, so it reloads here instead: the boot resumes the session just saved and redirectIfAuthed takes the target.
+// Never with a session that could not be saved, which the reload would lose.
+export async function navigateAfterSignIn(
+	navigate: UseNavigateResult<string>,
+	{ persisted = true }: { persisted?: boolean } = {}
+): Promise<void> {
+	if (persisted && signOutWritesHeld()) {
+		allowNextUnload()
+		location.reload()
+
+		return
+	}
+
 	const target = takeSignInTarget()
 
 	switch (target?.kind) {

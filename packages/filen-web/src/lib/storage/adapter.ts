@@ -298,9 +298,11 @@ export async function kvClear(): Promise<void> {
 	// Sweep TWICE. A write already in flight when the wipe starts — e.g. an outbox flush past its own
 	// abort gate, or any other persist racing logout — can land after the first pass and would survive
 	// the "full wipe" as a decrypted row that replays on the next boot. A second sweep after the first
-	// drained catches that straggler. Bounded at two passes: the outbox channel is closed before logout
-	// reaches here, so no NEW write can originate; only an already-in-flight one remains, and it completes
-	// within the first pass. A failed pass (e.g. a follower RPC timeout) still runs the other one.
+	// drained catches that straggler. Bounded at two passes: the outboxes of the tab signing out are
+	// closed before logout reaches here. The other tabs keep running, and there only the writers that ask
+	// signOutWritesHeld (outboxes, chat drafts, note index, media records) start no new write: one that does not
+	// ask can still land after the second pass. Persisted query rows are purged by the next signed-out boot. A
+	// failed pass (e.g. a follower RPC timeout) still runs the other one.
 	for (let pass = 0; pass < 2; pass++) {
 		try {
 			if (pass === 0 && (await resetDatabase(api))) {

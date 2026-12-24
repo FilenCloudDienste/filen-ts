@@ -18,7 +18,11 @@ const SESSION_KV_KEY = "sdk.session.v1"
 // Versioned channel carrying auth *events* only (never key material) so open tabs stay coherent.
 const AUTH_CHANNEL = "filen.auth.v1"
 
-type AuthMessage = { kind: "login" } | { kind: "logout" }
+// `byBoot`: a "logout" from the boot that redid a sign-out's wipes, not from the tab that signed out.
+interface AuthMessage {
+	kind: "login" | "logout"
+	byBoot?: boolean
+}
 
 // A boot that could not finish a pending sign-out (its wipes failed) opened signed out and leaves the wipes here: boot.ts
 // imports this module, so they cannot be imported back. Null otherwise.
@@ -171,8 +175,8 @@ function authBroadcastChannel(): BroadcastChannel {
 	return authChannel
 }
 
-export function broadcastAuth(kind: AuthMessage["kind"]): void {
-	authBroadcastChannel().postMessage({ kind } satisfies AuthMessage)
+export function broadcastAuth(kind: AuthMessage["kind"], options: Pick<AuthMessage, "byBoot"> = {}): void {
+	authBroadcastChannel().postMessage({ kind, ...options } satisfies AuthMessage)
 }
 
 export function onAuthBroadcast(handler: (message: AuthMessage) => void): () => void {

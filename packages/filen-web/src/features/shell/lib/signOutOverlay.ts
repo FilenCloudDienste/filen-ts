@@ -25,10 +25,10 @@ function subscribe(listener: () => void): () => void {
 	}
 }
 
-function isShown(): boolean {
+export function signOutOverlayShown(): boolean {
 	return shown
 }
 
 export function useSignOutOverlayShown(): boolean {
-	return useSyncExternalStore(subscribe, isShown, () => false)
+	return useSyncExternalStore(subscribe, signOutOverlayShown, () => false)
 }

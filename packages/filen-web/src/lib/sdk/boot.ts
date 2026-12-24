@@ -3,6 +3,7 @@ import type { TransferPerformanceChoice } from "@filen/shared"
 import { sdkApi, threadCount } from "@/lib/sdk/client"
 import { asErrorDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import {
+	broadcastAuth,
 	clearSessionOutsideKv,
 	deferPendingSignOut,
 	discardUnreadableSession,
@@ -102,7 +103,11 @@ async function takeOverRevokedSignOut(): Promise<boolean> {
 // finds next to nothing to do. The flag clears only once all of them succeeded, so a failure retries on the
 // next boot, or on the next sign-in (session.ts), rather than being forgotten. False while the sign-out is still pending: whatever session a failed wipe
 // left behind is the one the user signed out of, so this boot must not resume it.
-async function finishPendingSignOut(): Promise<boolean> {
+// `tellOtherTabs`: the page that died never told them, and one that saw its sign-out start still runs that account
+// with its writes held (signOutPending.ts) until it reloads. Never while the flag is set: each reloaded tab would
+// redo the wipes and tell the others again. A sign-in's redo leaves them to its login broadcast, since the service
+// worker's wipe they send would refuse the new session's handover.
+async function finishPendingSignOut({ tellOtherTabs = false }: { tellOtherTabs?: boolean } = {}): Promise<boolean> {
 	wipePendingWatch(() => localStorage)
 
 	const outcomes = await Promise.allSettled([
@@ -122,7 +127,14 @@ async function finishPendingSignOut(): Promise<boolean> {
 		return false
 	}
 
+	// Tabs restored together each get here; only the first one tells.
+	const first = readSignOutPending()
+
 	writeSignOutPending(false)
+
+	if (tellOtherTabs && first) {
+		broadcastAuth("logout", { byBoot: true })
+	}
 
 	return true
 }
@@ -184,8 +196,8 @@ async function resumeAndOpen(injected = false, signedOut = false): Promise<boole
 	if (!resumed && !signedOut && (await takeOverRevokedSignOut())) {
 		clearDirectoryTreeState()
 
-		if (!(await finishPendingSignOut())) {
-			deferPendingSignOut(finishPendingSignOut)
+		if (!(await finishPendingSignOut({ tellOtherTabs: true }))) {
+			deferPendingSignOut(() => finishPendingSignOut())
 		}
 	}
 
@@ -319,10 +331,10 @@ export async function bootSdk(): Promise<void> {
 		await takeOverRevokedSignOut()
 		// A sign-out whose wipes failed again: this boot opens signed out instead of resuming what they left, and the next
 		// sign-in redoes them before it saves its session.
-		let signedOut = readSignOutPending() && !(await finishPendingSignOut())
+		let signedOut = readSignOutPending() && !(await finishPendingSignOut({ tellOtherTabs: true }))
 
 		if (signedOut) {
-			deferPendingSignOut(finishPendingSignOut)
+			deferPendingSignOut(() => finishPendingSignOut())
 		}
 		// This device's view settings (the editors', the shell's hidden sidebar), read before anything renders (lib/storage/preloadedPreference.ts): a
 		// document opens with them from its first render. Alongside the client config below; never fails boot.

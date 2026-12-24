@@ -171,7 +171,7 @@ function LoginForm() {
 						// resume-after-close is lost — navigating beats failing a successful login.
 						toast.warning(t("sessionPersistFailed"))
 					}
-					await navigateAfterSignIn(navigate)
+					await navigateAfterSignIn(navigate, { persisted: outcome.persisted })
 					break
 				case "two-factor":
 					setTwoFactorError(outcome.wrongCode ? t("twoFactorWrongCode") : undefined)

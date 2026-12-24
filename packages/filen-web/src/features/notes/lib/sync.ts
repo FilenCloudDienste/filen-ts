@@ -36,6 +36,7 @@ import { withoutKey } from "@/lib/utils"
 import { toast } from "sonner"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { decodeOutboxPayload, type OutboxChannelTransport, type OutboxRole, type PushDetail } from "@/lib/storage/outboxChannel"
 import { noteContentQueryKey, readNoteContent } from "@/features/notes/queries/noteContent"
 import { noteSearchIndex } from "@/features/notes/lib/searchIndex"
@@ -1024,8 +1025,15 @@ export class Sync {
 				return false
 			}
 
+			const empty = Object.keys(inflightContent).length === 0
+
+			// Nor after the wipe of another tab's sign-out, which aborts nothing here.
+			if (!empty && signOutWritesHeld()) {
+				return false
+			}
+
 			const result = await run(async () => {
-				if (Object.keys(inflightContent).length === 0) {
+				if (empty) {
 					await kvDelete(INFLIGHT_NOTE_CONTENT_KV_KEY)
 
 					return

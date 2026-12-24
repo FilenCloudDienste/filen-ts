@@ -114,7 +114,7 @@ function ResetForm({ token }: ResetFormProps) {
 					if (!outcome.persisted) {
 						toast.warning(t("sessionPersistFailed"))
 					}
-					await navigateAfterSignIn(navigate)
+					await navigateAfterSignIn(navigate, { persisted: outcome.persisted })
 					break
 				case "two-factor-terminal":
 					// The reset landed; only the automatic sign-in didn't. Close the ceremony and replace the

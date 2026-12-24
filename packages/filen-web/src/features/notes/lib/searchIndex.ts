@@ -1,6 +1,7 @@
 import type { Note, NoteType } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { storage, isMissingStorageMethod } from "@/lib/storage/adapter"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import type { StorageApi } from "@/workers/db.worker"
 import type { NoteIndexRow } from "@/workers/noteIndex"
 import { createListenerSet } from "@/lib/listenerSet"
@@ -63,7 +64,7 @@ export class NoteSearchIndex {
 
 	// Null when the index cannot serve (signed out, or a leader on an older build without it).
 	private async call<T>(run: (api: StorageApi, account: string) => Promise<T>): Promise<T | null> {
-		if (this.closed) {
+		if (this.isClosed()) {
 			return null
 		}
 
@@ -87,7 +88,7 @@ export class NoteSearchIndex {
 
 	// A note's content as read elsewhere, at the note's editedTimestamp as listed when the read began.
 	public record(note: IndexedNote, content: string): void {
-		if (this.closed || (this.written.get(note.uuid) ?? -1n) >= note.editedTimestamp) {
+		if (this.isClosed() || (this.written.get(note.uuid) ?? -1n) >= note.editedTimestamp) {
 			return
 		}
 
@@ -172,8 +173,9 @@ export class NoteSearchIndex {
 		return { uuid: note.uuid, edited: String(note.editedTimestamp), text: noteIndexText(note.noteType, content) }
 	}
 
+	// Closed here, or held by a sign-out in another tab: even a read would make the wiped tables again.
 	public isClosed(): boolean {
-		return this.closed
+		return this.closed || signOutWritesHeld()
 	}
 
 	// Sign-out: no write may land after the wipe.

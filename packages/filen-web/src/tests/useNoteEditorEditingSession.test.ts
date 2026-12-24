@@ -21,6 +21,14 @@ const { enqueue } = vi.hoisted(() => ({
 
 vi.mock("@/features/notes/lib/sync", () => ({ sync: { enqueue, cancel: vi.fn() } }))
 
+const { signOut, toastError } = vi.hoisted(() => ({ signOut: { held: false }, toastError: vi.fn() }))
+
+vi.mock("sonner", () => ({ toast: { error: toastError } }))
+vi.mock("@/lib/signOutPending", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/signOutPending")>()),
+	signOutWritesHeld: () => signOut.held
+}))
+
 // The app's singleton IS the client behind <QueryClientProvider> (routes/__root.tsx), so the hook's
 // cancel and its own query must run against ONE client here too — the bare client below stands in for
 // it, keeping the real singleton's OPFS persistence pipeline out of the test.
@@ -120,6 +128,28 @@ describe("useNoteEditor — editing session lifecycle", () => {
 		unmount()
 
 		expect(useNotesInflightStore.getState().editingSessions[NOTE.uuid]).toBeUndefined()
+	})
+})
+
+describe("useNoteEditor — an edit that could not be saved to this device", () => {
+	it.each([
+		{ held: false, toasts: 1 },
+		{ held: true, toasts: 0 }
+	])("is told unless another tab is signing out ($held)", async ({ held, toasts }) => {
+		signOut.held = held
+		enqueue.mockResolvedValueOnce(false)
+
+		const { result, unmount } = renderHook(() => useNoteEditor(NOTE, 1n), { wrapper })
+
+		await act(async () => {
+			result.current.onChange("x")
+			await Promise.resolve()
+		})
+		signOut.held = false
+
+		expect(enqueue).toHaveBeenCalledOnce()
+		expect(toastError).toHaveBeenCalledTimes(toasts)
+		unmount()
 	})
 })
 

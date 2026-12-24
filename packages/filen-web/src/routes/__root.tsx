@@ -27,7 +27,7 @@ import { NameConflictDialog } from "@/features/drive/components/nameConflictDial
 import { JobReportDialog } from "@/features/transfers/components/jobReportDialog"
 import { allowNextUnload } from "@/lib/unloadGuard"
 import { wipeSwClient } from "@/features/drive/lib/saveDownload"
-import { onLogoutBroadcast } from "@/features/shell/lib/logoutBroadcast"
+import { onLoginBroadcast, onLogoutBroadcast } from "@/features/shell/lib/logoutBroadcast"
 import { onCachesClearedElsewhere } from "@/features/settings/lib/cacheReload"
 import { guardStrayDrops } from "@/lib/dropGuard"
 import { titleMeta } from "@/lib/head/routeHead"
@@ -68,13 +68,15 @@ function BootGate() {
 
 	// Cross-tab auth coordination. A BroadcastChannel never hears its own posts, so only OTHER tabs
 	// react: a logout elsewhere reloads this tab (boot then lands on /login now that the shared kv
-	// session is cleared); a login elsewhere reloads this tab only if it is still unauthed, so it
-	// adopts the newly-persisted session. Each tab runs its own SDK worker, so a reload is the only way
-	// to re-sync a tab's in-worker client with the shared session — no key material crosses the channel.
+	// session is cleared); a login elsewhere reloads this tab only if it is still unauthed (or held by a
+	// sign-out), so it adopts the newly-persisted session. Each tab runs its own SDK worker, so a reload is
+	// the only way to re-sync a tab's in-worker client with the shared session — no key material crosses the
+	// channel.
 	useEffect(() => {
 		return onAuthBroadcast(message => {
 			if (message.kind === "logout") {
 				onLogoutBroadcast({
+					byBoot: message.byBoot,
 					wipe: wipeSwClient,
 					allowUnload: allowNextUnload,
 					reload: () => {
@@ -83,14 +85,13 @@ function BootGate() {
 				})
 				return
 			}
-			void sdkApi
-				.hasClient()
-				.catch(() => false)
-				.then(authed => {
-					if (!authed) {
-						location.reload()
-					}
-				})
+			void onLoginBroadcast({
+				hasClient: () => sdkApi.hasClient(),
+				allowUnload: allowNextUnload,
+				reload: () => {
+					location.reload()
+				}
+			})
 		})
 	}, [])
 

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { isRedirect } from "@tanstack/react-router"
 
 // The page a signed-out visit asked for survives sign-in: the `_app` guard remembers it, and the sign-in form and the
@@ -16,6 +16,7 @@ vi.mock("@/features/shell/components/appShell", () => ({ AppShell: () => null })
 import { Route as AppRoute } from "@/routes/_app/route"
 import { navigateAfterSignIn, redirectIfAuthed } from "@/features/auth/lib/guard"
 import { rememberPlansTarget, rememberReturnTarget, safeReturnPath, takeSignInTarget } from "@/features/settings/lib/pendingPlans"
+import { consumeUnloadAllowance } from "@/lib/unloadGuard"
 
 interface RedirectOptions {
 	to?: string
@@ -172,5 +173,47 @@ describe("sign-in return target", () => {
 		await visitSignedOut("/contacts/blocked")
 
 		expect(takeSignInTarget()).toEqual({ kind: "path", href: "/contacts/blocked" })
+	})
+})
+
+// The page saw another tab's sign-out start while it booted, then opened signed out without a reload: it would save
+// nothing for the whole new session.
+describe("a sign-in on a page still held by a sign-out", () => {
+	const reload = vi.fn()
+
+	// Last in this file: the hold lasts for the page.
+	beforeAll(() => {
+		window.dispatchEvent(new StorageEvent("storage", { key: "filen.signOutPending", newValue: "1" }))
+		window.dispatchEvent(new StorageEvent("storage", { key: "filen.signOutPending", newValue: null }))
+	})
+
+	beforeEach(() => {
+		vi.stubGlobal("location", { reload })
+	})
+
+	afterEach(() => {
+		vi.unstubAllGlobals()
+	})
+
+	it("reloads, which resumes the saved session and still lands on the page asked for", async () => {
+		const navigate = vi.fn().mockResolvedValue(undefined)
+
+		await visitSignedOut("/notes/x")
+		await navigateAfterSignIn(navigate)
+
+		expect(reload).toHaveBeenCalledOnce()
+		// The leave-page prompt must not keep the held page.
+		expect(consumeUnloadAllowance()).toBe(true)
+		expect(navigate).not.toHaveBeenCalled()
+		expect(await signedInRedirect()).toMatchObject({ href: "/notes/x" })
+	})
+
+	it("keeps a session that could not be saved, which a reload would lose", async () => {
+		const navigate = vi.fn().mockResolvedValue(undefined)
+
+		await navigateAfterSignIn(navigate, { persisted: false })
+
+		expect(reload).not.toHaveBeenCalled()
+		expect(navigate).toHaveBeenCalledWith({ to: "/" })
 	})
 })

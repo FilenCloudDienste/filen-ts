@@ -1,6 +1,7 @@
 import { type } from "arktype"
 import { run } from "@filen/shared"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { log } from "@/lib/log"
 
 // Cross-reload durability for the per-chat composer draft — mobile persists the input value to
@@ -86,7 +87,8 @@ export function saveDraftDebounced(chatUuid: string, value: string): void {
 		setTimeout(() => {
 			pendingWrites.delete(chatUuid)
 
-			if (persisted.get(chatUuid) === value) {
+			// A draft never follows the wipe of a sign-out, in whichever tab; its delete may.
+			if (persisted.get(chatUuid) === value || (value.length > 0 && signOutWritesHeld())) {
 				return
 			}
 

@@ -15,6 +15,7 @@ import { log } from "@/lib/log"
 import { withoutKey } from "@/lib/utils"
 import { asErrorDTO } from "@/lib/sdk/errors"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { decodeOutboxPayload, type OutboxChannelTransport, type OutboxRole } from "@/lib/storage/outboxChannel"
 import { chatsQueryUpdate, chatsQueryGet, chatsQueryFetch } from "@/features/chats/queries/chats"
 import { chatMessagesQueryUpdate, chatMessagesQueryAppend } from "@/features/chats/queries/chatMessages"
@@ -103,9 +104,10 @@ export class Sync {
 	// committed + dequeued is dropped here instead of re-sent — chat sends carry no client id, so a second push
 	// is a peer-visible duplicate. Bounded (FIFO past capacity), so it never grows without limit.
 	private readonly committedIds: CommittedIdLedger = new CommittedIdLedger()
-	// The queue as last written to disk (leader-only). Broadcasts carry this, never the live store: a follower
-	// treats what a broadcast lists as confirmed, and a promoted leader rebuilds from disk plus its own
-	// unconfirmed sends, so a send broadcast before its write landed would die with the leader.
+	// The queue as last written to disk (leader-only), or as last refused for a sign-out, which drops it anyway.
+	// Broadcasts carry this, never the live store: a follower treats what a broadcast lists as confirmed, and a
+	// promoted leader rebuilds from disk plus its own unconfirmed sends, so a send broadcast before its write
+	// landed would die with the leader.
 	private durable: InflightChatMessages = {}
 	// LEADER: the chats whose pass stopped at a send that stays queued (a failed send, or a chat it could not
 	// resolve), and the one timer that runs the pass again for them (scheduleResend), with how many waits of
@@ -437,10 +439,20 @@ export class Sync {
 			return false
 		}
 
-		const result = await run(async () => {
-			const filtered = Object.fromEntries(Object.entries(inflightChatMessages).filter(([, { messages }]) => messages.length > 0))
+		const filtered = Object.fromEntries(Object.entries(inflightChatMessages).filter(([, { messages }]) => messages.length > 0))
+		const empty = Object.keys(filtered).length === 0
 
-			if (Object.keys(filtered).length === 0) {
+		// Another tab's sign-out aborts nothing here, but its wipe must not be followed by a write of the queue either.
+		// The loop still sends: broadcast what it holds as confirmed, or a follower would keep a sent message as its own
+		// and send it again on a takeover.
+		if (!empty && signOutWritesHeld()) {
+			this.durable = inflightChatMessages
+
+			return false
+		}
+
+		const result = await run(async () => {
+			if (empty) {
 				await kvDelete(INFLIGHT_CHAT_MESSAGES_KV_KEY)
 
 				return

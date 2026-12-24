@@ -48,6 +48,7 @@ import { ComposerModeBanner } from "@/features/chats/components/thread/composerM
 import { ComposerSuggestions, type ComposerSuggestionList } from "@/features/chats/components/thread/composerSuggestions"
 import { suggestionOptionId } from "@/features/chats/components/thread/composerSuggestions.logic"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { toastObstructionRef } from "@/lib/toastClearance"
 import { useAccountQuery } from "@/queries/account"
 import { Button } from "@/components/ui/button"
@@ -500,7 +501,8 @@ export function Composer({
 			sendingRef.current = false
 		})
 
-		if (!flushed) {
+		// A write refused for another tab's sign-out is no failure: this page is about to reload signed out.
+		if (!flushed && !signOutWritesHeld()) {
 			toast.error(t("chatMessageNotSaved"))
 		}
 	}

@@ -14,7 +14,8 @@ const {
 	wipeArtStore,
 	wipeVideoIndexStore,
 	wipeSwClient,
-	wipeLegacyWebOnSignOut
+	wipeLegacyWebOnSignOut,
+	broadcastAuth
 } = vi.hoisted(() => {
 	const calls: string[] = []
 	const kv = new Map<string, unknown>()
@@ -63,7 +64,8 @@ const {
 			calls.push("wipeLegacy")
 
 			return Promise.resolve()
-		})
+		}),
+		broadcastAuth: vi.fn<(kind: "login" | "logout", options?: { byBoot?: boolean }) => void>()
 	}
 })
 
@@ -92,6 +94,7 @@ vi.mock("@/lib/storage/capability", () => ({ isOpfsApiAvailable: () => true }))
 vi.mock("@/lib/sdk/session", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/sdk/session")>()),
 	clearSessionOutsideKv,
+	broadcastAuth,
 	resumeSession: () => {
 		calls.push("resumeSession")
 
@@ -232,6 +235,49 @@ describe("bootSdk after a sign-out cut short", () => {
 		await bootSdk()
 
 		expect(calls).toEqual(["resumeSession"])
+		expect(broadcastAuth).not.toHaveBeenCalled()
+	})
+
+	// A tab that saw the sign-out start stopped saving and still runs the signed-out account.
+	it("signs the other tabs out once the wipes landed and the flag is clear", async () => {
+		writeSignOutPending(true)
+
+		const seen: { pending: boolean; wiped: boolean }[] = []
+
+		broadcastAuth.mockImplementationOnce(() => {
+			seen.push({ pending: readSignOutPending(), wiped: WIPES.every(wipe => calls.includes(wipe.call)) })
+		})
+
+		await bootSdk()
+
+		expect(broadcastAuth.mock.calls).toEqual([["logout", { byBoot: true }]])
+		expect(seen).toEqual([{ pending: false, wiped: true }])
+	})
+
+	// Every tab told would redo the wipe and tell the others in turn, for ever.
+	it("tells no other tab while a wipe still fails, nor from the sign-in that redoes it", async () => {
+		writeSignOutPending(true)
+		kvClear.mockRejectedValueOnce(new Error("storage busy"))
+
+		await bootSdk()
+		await persistSession({ userId: 1n } as unknown as StringifiedClient)
+
+		expect(readSignOutPending()).toBe(false)
+		expect(broadcastAuth).not.toHaveBeenCalled()
+	})
+
+	// Several tabs restored together each redo it.
+	it("tells no other tab when another one finished the sign-out meanwhile", async () => {
+		writeSignOutPending(true)
+		kvClear.mockImplementationOnce(() => {
+			writeSignOutPending(false)
+
+			return Promise.resolve()
+		})
+
+		await bootSdk()
+
+		expect(broadcastAuth).not.toHaveBeenCalled()
 	})
 })
 

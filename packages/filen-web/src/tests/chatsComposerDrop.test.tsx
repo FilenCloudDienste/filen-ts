@@ -12,7 +12,19 @@ import type { Chat } from "@filen/sdk-rs"
 // edit mode's emptied-input behaviour, the reply banner, the suggestion listbox's keyboard/ARIA wiring, the
 // immediate draft delete on send, and the over-limit counter and error tied to the field.
 
-const { state, preflightAttachments, uploadAttachment, toastError, navigate, deleteDraft, saveDraftDebounced } = vi.hoisted(() => ({
+const {
+	state,
+	preflightAttachments,
+	uploadAttachment,
+	toastError,
+	navigate,
+	deleteDraft,
+	saveDraftDebounced,
+	enqueueChatMessage,
+	signOut
+} = vi.hoisted(() => ({
+	enqueueChatMessage: vi.fn(() => Promise.resolve(true)),
+	signOut: { held: false },
 	navigate: vi.fn(),
 	deleteDraft: vi.fn(() => Promise.resolve()),
 	saveDraftDebounced: vi.fn(),
@@ -28,7 +40,11 @@ vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => state.isOnline }))
 vi.mock("@/queries/account", () => ({ useAccountQuery: () => ({ data: { isPremium: state.isPremium, subs: state.subs } }) }))
 vi.mock("@/features/chats/lib/attachments", () => ({ preflightAttachments, uploadAttachment }))
-vi.mock("@/features/chats/lib/sync", () => ({ enqueueChatMessage: vi.fn(() => Promise.resolve(true)) }))
+vi.mock("@/features/chats/lib/sync", () => ({ enqueueChatMessage }))
+vi.mock("@/lib/signOutPending", async importOriginal => ({
+	...(await importOriginal<typeof import("@/lib/signOutPending")>()),
+	signOutWritesHeld: () => signOut.held
+}))
 vi.mock("@/features/chats/lib/typing", () => ({ signalTyping: vi.fn(), signalStopped: vi.fn() }))
 vi.mock("@/features/chats/lib/drafts", () => ({ loadDraft: () => Promise.resolve(""), saveDraftDebounced, deleteDraft }))
 vi.mock("@/features/chats/components/thread/attachDriveDialog", () => ({ AttachDriveDialog: () => null }))
@@ -422,6 +438,30 @@ describe("Composer — sending", () => {
 
 		expect(deleteDraft).toHaveBeenCalledWith(CHAT.uuid)
 		expect(saveDraftDebounced).not.toHaveBeenCalledWith(CHAT.uuid, "hello")
+	})
+})
+
+describe("Composer — a message that could not be saved to this device", () => {
+	it.each([
+		{ held: false, toasts: [["Message couldn't be saved to this device"]] },
+		{ held: true, toasts: [] }
+	])("is told unless another tab is signing out ($held)", async ({ held, toasts }) => {
+		signOut.held = held
+		toastError.mockClear()
+		enqueueChatMessage.mockResolvedValueOnce(false)
+		renderComposer()
+
+		const input = screen.getByRole("textbox", { name: "Message" })
+
+		fireEvent.change(input, { target: { value: "hello" } })
+		await act(async () => {
+			fireEvent.keyDown(input, { key: "Enter", code: "Enter" })
+			await Promise.resolve()
+		})
+		signOut.held = false
+
+		expect(enqueueChatMessage).toHaveBeenCalled()
+		expect(toastError.mock.calls).toEqual(toasts)
 	})
 })
 

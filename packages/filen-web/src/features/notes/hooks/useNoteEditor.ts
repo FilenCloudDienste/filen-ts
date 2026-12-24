@@ -25,6 +25,7 @@ import {
 	unseedTabEditor
 } from "@/features/notes/lib/tabEditors"
 import { cancelCached } from "@/queries/patch"
+import { signOutWritesHeld } from "@/lib/signOutPending"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import {
 	deriveEditorSeed,
@@ -202,10 +203,11 @@ export function useNoteEditor(note: Note, currentUserId: bigint | undefined): No
 
 		// The outbox persists immediately (survives-window-close) and arms the 3s debounce. Surface a
 		// coalesced warning if that disk write failed — mirrors the chat composer's persist-failure toast,
-		// debounced across keystrokes so a sustained failure warns once, not per character.
+		// debounced across keystrokes so a sustained failure warns once, not per character. A write refused for
+		// another tab's sign-out is no failure: this page is about to reload signed out.
 		void sync.enqueue(note, value, tabEditorBaseHash(note.uuid) ?? sessionBaseHashRef.current).then(persisted => {
 			const notice = reducePersistFailureNotice({
-				persisted,
+				persisted: persisted || signOutWritesHeld(),
 				alreadyNotified: persistFailureNotifiedRef.current
 			})
 
