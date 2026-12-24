@@ -86,7 +86,9 @@ describe("presentation text mailbox", () => {
 				writeTextMailbox(ticket, laid(body))
 
 				return new Promise(() => undefined)
-			}
+			},
+			// The idle commit, on a run slow enough to reach it.
+			command: () => new Promise(() => undefined)
 		} as unknown as PresentationSessionApi
 		const controller = new TextEditController(session, seedOf(plain("Title")), new MeasureCache(new FakeMeasurer()), () => undefined)
 

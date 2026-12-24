@@ -42,6 +42,8 @@ interface FakeEngine {
 	onCommand?: ((op: DeckOp) => void) | undefined
 	// The Outline view's read fails.
 	outlineFails: boolean
+	// Slide 1's title placeholder holds no text body.
+	outlineEmptyTitle: boolean
 	disposed: number
 }
 
@@ -75,6 +77,7 @@ const { sdk, engine, settings, toasts, typing } = vi.hoisted(() => ({
 		saves: [],
 		held: new Map(),
 		outlineFails: false,
+		outlineEmptyTitle: false,
 		disposed: 0
 	}))(),
 	settings: { loaded: true, autosave: true, authorName: null },
@@ -202,7 +205,11 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 								index: ref - 1,
 								ref,
 								revision: 0,
-								title: { id: 2, body: outlineBody([[`Slide ${String(ref)}`, 0]]), locked: false },
+								title: {
+									id: 2,
+									body: ref === 1 && engine.outlineEmptyTitle ? undefined : outlineBody([[`Slide ${String(ref)}`, 0]]),
+									locked: false
+								},
 								...(ref === 2
 									? {
 											body: {
@@ -405,6 +412,7 @@ afterEach(() => {
 	engine.held = new Map()
 	engine.onCommand = undefined
 	engine.outlineFails = false
+	engine.outlineEmptyTitle = false
 	engine.disposed = 0
 	settings.autosave = true
 	setOfficeViewSettings(DEFAULT_OFFICE_VIEW_SETTINGS)
@@ -1202,6 +1210,172 @@ describe("presentation editor views", () => {
 
 		fireEvent.blur(title)
 		expect(engine.commands.filter(op => op.family === "text")).toHaveLength(1)
+	})
+
+	it("tells the overlay a clean deck is unsaved while an outline field holds text not sent, until its command answers", async () => {
+		const edit = await openEditor()
+		const unsaved = (): unknown => vi.mocked(edit.onDirtyChange).mock.lastCall?.[0]
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
+		const body = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 text" })
+
+		title.focus()
+		expect(unsaved()).toBe(false)
+		fireEvent.input(title, { target: { value: "Closing" } })
+		expect(unsaved()).toBe(true)
+		expect(screen.getByText("Unsaved changes")).toBeTruthy()
+		// Typing never starts an autosave.
+		expect(edit.onAutosave).not.toHaveBeenCalled()
+
+		// Typed back.
+		fireEvent.input(title, { target: { value: "Slide 3" } })
+		expect(unsaved()).toBe(false)
+
+		// Changes the keys make fire no input event: Tab's indent (and back), Shift+Enter's break.
+		body.focus()
+		body.setSelectionRange(0, 0)
+		fireEvent.keyDown(body, { key: "Tab", code: "Tab" })
+		expect(unsaved()).toBe(true)
+		fireEvent.keyDown(body, { key: "Tab", code: "Tab", shiftKey: true })
+		expect(unsaved()).toBe(false)
+		fireEvent.keyDown(body, { key: "Enter", code: "Enter", shiftKey: true })
+		expect(unsaved()).toBe(true)
+
+		// Left: unsaved until the worker answered, refused or not.
+		engine.answer = { ok: false, refusal: "locked" }
+		fireEvent.blur(body)
+		expect(engine.commands).toHaveLength(1)
+		expect(unsaved()).toBe(true)
+		await waitFor(() => {
+			expect(unsaved()).toBe(false)
+		})
+	})
+
+	it("follows typing that takes back a break Shift+Enter put in, before it was sent and after", async () => {
+		const edit = await openEditor()
+		const unsaved = (): unknown => vi.mocked(edit.onDirtyChange).mock.lastCall?.[0]
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const body = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 text" })
+		const text = body.value
+		// As a browser does it: the text changes past React's own record of the field, then the input event fires
+		// (fireEvent's target.value would reset that record).
+		const backspace = (): void => {
+			body.setRangeText("", body.selectionStart - 1, body.selectionStart, "end")
+			fireEvent(body, new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }))
+		}
+
+		body.focus()
+		body.setSelectionRange(0, 0)
+		fireEvent.keyDown(body, { key: "Enter", code: "Enter", shiftKey: true })
+		expect(unsaved()).toBe(true)
+		backspace()
+		expect(body.value).toBe(text)
+		expect(unsaved()).toBe(false)
+
+		// Sent with the break, then the break goes: a change of its own, sent even though the outline was not read again.
+		fireEvent.keyDown(body, { key: "Enter", code: "Enter", shiftKey: true })
+		await act(async () => {
+			await edit.saveRef.current?.({ auto: true })
+		})
+		expect(engine.commands).toHaveLength(1)
+		expect(unsaved()).toBe(false)
+		backspace()
+		expect(unsaved()).toBe(true)
+		fireEvent.blur(body)
+		expect(engine.commands).toHaveLength(2)
+		expect(engine.commands[1]).toEqual({
+			family: "text",
+			kind: "setText",
+			target: { slide: 2, id: 3 },
+			body: outlineBody([
+				["Point", 0],
+				["Detail", 1]
+			])
+		})
+	})
+
+	it("empties a title again that was empty when the outline was read", async () => {
+		engine.outlineEmptyTitle = true
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 1 title" })
+
+		for (const value of ["Opening", ""]) {
+			fireEvent.input(title, { target: { value } })
+			fireEvent.blur(title)
+		}
+
+		expect(engine.commands).toHaveLength(2)
+		expect(engine.commands[1]).toEqual({
+			family: "text",
+			kind: "setText",
+			target: { slide: 1, id: 2 },
+			body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }
+		})
+	})
+
+	it("stays unsaved while the text of a closed outline is on its way", async () => {
+		const edit = await openEditor()
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
+
+		title.focus()
+		fireEvent.input(title, { target: { value: "Closing" } })
+		vi.mocked(edit.onDirtyChange).mockClear()
+		// The worker's "changed" comes before its answer.
+		engine.onCommand = () => {
+			engine.listener?.({ type: "changed", revision: 1, dirty: true, slides: [] })
+		}
+		fireEvent.click(viewButton("Normal"))
+		await waitFor(() => {
+			expect(engine.commands).toHaveLength(1)
+		})
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(edit.onDirtyChange).not.toHaveBeenCalledWith(false)
+	})
+
+	it("offers File ▸ Save while an outline field holds text not sent", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
+
+		fireEvent.input(title, { target: { value: "Closing" } })
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		expect((await screen.findByRole("menuitem", { name: /^Save/u })).hasAttribute("data-disabled")).toBe(false)
+	})
+
+	it("leaves an input method's keys to it in an outline field, and takes the same keys after it", async () => {
+		await openEditor()
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(viewButton("Outline View"))
+
+		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 title" })
+		const body = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 text" })
+
+		title.focus()
+		// While it composes, and Safari's confirming Enter, which only the key code tells apart.
+		fireEvent.keyDown(title, { key: "Enter", keyCode: 229, isComposing: true })
+		fireEvent.keyDown(title, { key: "Enter", keyCode: 229 })
+		expect(document.activeElement).toBe(title)
+		fireEvent.keyDown(title, { key: "Enter", keyCode: 13 })
+		expect(document.activeElement).toBe(body)
+
+		body.setSelectionRange(0, 0)
+		fireEvent.keyDown(body, { key: "Tab", keyCode: 229, isComposing: true })
+		expect(body.value).toBe("Point\n\tDetail")
 	})
 
 	it("says so when the outline's text cannot be read", async () => {

@@ -74,6 +74,8 @@ export interface PresentationTextEditorProps {
 	readonly at?: { readonly x: number; readonly y: number }
 	// The body opens with all its text selected (Enter on a shape selected as an object); `at` wins when both are set.
 	readonly selectAll?: boolean
+	// The body opens to show something in it (find's match): focus and keys stay where they are.
+	readonly leaveFocus?: boolean
 	readonly onExit: () => void
 	// Another body to open (a table's next cell, the next placeholder): this one is closed, its text sent, first.
 	// Without it the cell and placeholder keys do what they do in any body.
@@ -172,6 +174,7 @@ export function PresentationTextEditor({
 	readOnly,
 	at,
 	selectAll,
+	leaveFocus,
 	onExit,
 	onNavigate,
 	onRefused,
@@ -193,11 +196,31 @@ export function PresentationTextEditor({
 	const [controller, setController] = useState<TextEditController | undefined>(undefined)
 	// Draws the body again (a new scale moves the box, the caret and the sink with it).
 	const redraw = useRef<(() => void) | undefined>(undefined)
-	const latest = useRef({ onExit, onRefused, onNavigate, render, shape, scale, readOnly: readOnly === true, bindings })
+	const latest = useRef({
+		onExit,
+		onRefused,
+		onNavigate,
+		render,
+		shape,
+		scale,
+		readOnly: readOnly === true,
+		leaveFocus: leaveFocus === true,
+		bindings
+	})
 	// The first caret's place (or the whole text selected): read once, when the body opens.
 	const firstAt = useRef<{ readonly x: number; readonly y: number } | "all" | undefined>(at ?? (selectAll === true ? "all" : undefined))
 
-	latest.current = { onExit, onRefused, onNavigate, render, shape, scale, readOnly: readOnly === true, bindings }
+	latest.current = {
+		onExit,
+		onRefused,
+		onNavigate,
+		render,
+		shape,
+		scale,
+		readOnly: readOnly === true,
+		leaveFocus: leaveFocus === true,
+		bindings
+	}
 
 	// The seed: once per mounted body. Keys typed from now until the view is ready are held, then typed into the body.
 	useEffect(() => {
@@ -208,7 +231,8 @@ export function PresentationTextEditor({
 		editing.expect({
 			onCancel: () => latest.current.onExit(),
 			anchor: rootRef.current,
-			keys: { bindings: latest.current.bindings, apple }
+			keys: { bindings: latest.current.bindings, apple },
+			leaveFocus: latest.current.leaveFocus
 		})
 
 		session.textSeed(shape).then(
@@ -893,7 +917,8 @@ export function PresentationTextEditor({
 		// (the find field, a ribbon tab, a dialog) stays there: the editor is open, and nothing was held for it.
 		const typedAhead = editing.take()
 
-		if (!typedAhead.focusMoved) view.focus()
+		// Its own flag too: a notes pane mounted with this body drops what the opening held, that mark with it.
+		if (!typedAhead.focusMoved && !latest.current.leaveFocus) view.focus()
 
 		for (const held of typedAhead) {
 			if (latest.current.readOnly) break

@@ -164,11 +164,11 @@ async function overlaySave(): Promise<() => Promise<boolean>> {
 
 function deckSave(
 	requestSave: () => Promise<boolean>,
-	unsaved: { dirty: boolean; pending: boolean } = { dirty: true, pending: false }
+	unsaved: { dirty: boolean; pending: boolean; drafted?: boolean } = { dirty: true, pending: false }
 ): () => Promise<void> {
 	const input = {
 		deck: { info: undefined, session: undefined },
-		editor: { store: { getSnapshot: () => ({ dirty: unsaved.dirty }) } },
+		editor: { store: { getSnapshot: () => ({ dirty: unsaved.dirty }) }, drafted: unsaved.drafted === true },
 		text: { pending: unsaved.pending },
 		item: deck(),
 		fileName: "deck.pptm",
@@ -239,5 +239,11 @@ describe("a macro run's save of the deck", () => {
 
 		await expect(typing()).rejects.toThrow()
 		expect(requestSave).toHaveBeenCalledTimes(1)
+
+		// So is an Outline view field's text not sent yet.
+		const drafted = deckSave(requestSave, { dirty: false, pending: false, drafted: true })
+
+		await expect(drafted()).rejects.toThrow()
+		expect(requestSave).toHaveBeenCalledTimes(2)
 	})
 })

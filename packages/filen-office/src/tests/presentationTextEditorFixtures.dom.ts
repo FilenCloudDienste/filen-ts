@@ -13,6 +13,8 @@ import { PresentationTextEditor, type PresentationTextEditorProps } from "../rea
 import { createTextEditing, type TextEditing } from "../react/presentation/edit/text/editing"
 import { FakeMeasurer, testFont } from "./textFixtures"
 
+export { FakeMeasurer }
+
 // What the slide text editor suites share: a body laid out as the worker lays it out, its seed, a session answering
 // at once, a slide frame painted the way paintSlide marks it, and the editor mounted in it.
 

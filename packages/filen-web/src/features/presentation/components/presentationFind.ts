@@ -18,22 +18,27 @@ import {
 import type { ShapeSelection, TextEditing } from "@filen/office/react/presentation"
 import type { DocxFindControls } from "@/features/preview/components/docxViewer.logic"
 import { log } from "@/lib/log"
+import { useLatestRef } from "@/lib/useLatestRef"
 
 // Find and replace in the presentation editor, as the document viewers' find field drives it (DocxFindControls, so
 // the shell mounts DocxFindField unchanged). The worker searches the deck (slides, notes, tables, SmartArt) and
-// answers PRESENTATION_FIND_INTS per match: slide index, shape id, paragraph, start, end, flags. A step shows the
-// match's slide, selects its shape and opens a slide shape's text with the match selected. Replace sends the open
+// answers PRESENTATION_FIND_INTS per match: slide index, shape id, paragraph, start, end, flags. A new search shows its
+// first match from the slide in view on, a step the next one, a replaced match the one after it: the match's slide, its
+// shape selected and a slide shape's text opened with the match selected, focus staying in the bar. The matches are
+// found again when the deck changes (once typing pauses, and before a step or a replace), which moves no view and
+// keeps the match the bar stands on. Replace sends the open
 // body's pending text, then one command: a text.replace (slide shapes, notes, table cells) and a smartart.replace per
 // diagram, batched when there are both (one undo step); the shell reports its refusal. A match in a locked shape
-// (FIND_LOCKED) is found but never replaced: Replace all leaves those shapes out and says how many matches it skipped,
-// Replace on one says it cannot. Replace all over more matches than a find lists refuses (its targets would be partial).
+// (FIND_LOCKED) is found but neither opened nor replaced: Replace all leaves those shapes out and says how many matches
+// it skipped, Replace on one says it cannot. Replace all over more matches than a find lists refuses (its targets would
+// be partial).
 
 export interface PresentationFindEditor {
 	readonly text: TextEditing
 	readonly selection: ShapeSelection
 	// Shows the slide at this index of info.slides.
 	show(index: number): void
-	// Opens a slide shape's text in the editor (the shell mounts the text editor on it).
+	// Opens a slide shape's text in the editor (the shell mounts the text editor on it), leaving focus where it is.
 	openText(shape: ShapeRef): void
 	// Runs an op through the session; the shell reports a refusal.
 	command(op: DeckOp): Promise<CommandResult>
@@ -43,6 +48,12 @@ export interface PresentationFindInput {
 	readonly session: PresentationSessionApi | undefined
 	readonly info: OpenInfo | undefined
 	readonly editor: PresentationFindEditor | undefined
+	// The index of the slide in view, where a new search starts.
+	readonly current?: number
+	// The deck's revision as rendered, and the deck as it is now (its "changed" events come before a command's answer,
+	// maybe before a render).
+	readonly revision?: number
+	readonly latest?: () => { readonly info: OpenInfo | undefined; readonly revision: number }
 	// After a replace, how many matches were replaced (the shell's notice).
 	readonly onReplaced?: (count: number) => void
 }
@@ -168,14 +179,123 @@ interface FindState {
 	readonly count: number
 	readonly capped: boolean
 	readonly active: number
+	// The deck's revision the matches were found at, and its slides then (a match names one by index).
+	readonly revision: number
+	readonly slides: OpenInfo["slides"]
+	// The active match was never shown: the deck changed and the one shown is gone. The next step shows it.
+	readonly unseen: boolean
 }
 
-const EMPTY: FindState = { query: "", caseSensitive: false, matches: new Int32Array(0), count: 0, capped: false, active: -1 }
+type FindSpot = Pick<FindState, "active" | "unseen">
+type FindMatches = Pick<FindState, "matches" | "count" | "slides">
 
-export function usePresentationFind({ session, info, editor, onReplaced }: PresentationFindInput): DocxFindControls {
+const EMPTY: FindState = {
+	query: "",
+	caseSensitive: false,
+	matches: new Int32Array(0),
+	count: 0,
+	capped: false,
+	active: -1,
+	revision: 0,
+	slides: [],
+	unseen: false
+}
+
+// Text edits come in a stream while the user types: the matches are found again once they pause this long.
+const REFRESH_MS = 500
+// How long a replace waits for the body its match opened in.
+const OPENING_MS = 250
+
+// The first match on slide `slide` or after it, else the deck's first; -1 for none.
+function firstFrom({ matches, count }: FindMatches, slide: number): number {
+	for (let index = 0; index < count; index++) if ((matches[index * PRESENTATION_FIND_INTS] ?? 0) >= slide) return index
+
+	return count === 0 ? -1 : 0
+}
+
+// The matches on slide `slide` (consecutive: a find walks the deck slide by slide).
+function onSlide({ matches, count }: FindMatches, slide: number): { readonly from: number; readonly count: number } {
+	let from = 0
+	let found = 0
+
+	for (let index = 0; index < count; index++) {
+		if (matches[index * PRESENTATION_FIND_INTS] !== slide) continue
+		if (found === 0) from = index
+
+		found++
+	}
+
+	return { from, count: found }
+}
+
+// Where the active match of `held` is in the matches found after the deck changed: the same text in the same place;
+// else, with as many matches left on its slide, the one of the same rank there (text before it changed); else it is
+// gone, and the next one after it takes its place, not shown yet.
+export function keepMatch(held: FindMatches & FindSpot, found: FindMatches, current: number): FindSpot {
+	const match = matchAt(held.matches, held.active)
+
+	if (found.count === 0 || match === undefined) return { active: firstFrom(found, current), unseen: found.count > 0 }
+
+	const ref = held.slides[match.slide]?.ref
+	const slide = found.slides.findIndex(each => each.ref === ref)
+
+	if (slide < 0) return { active: firstFrom(found, match.slide), unseen: true }
+
+	const before = onSlide(held, match.slide)
+	const after = onSlide(found, slide)
+
+	for (let index = after.from; index < after.from + after.count; index++) {
+		const other = matchAt(found.matches, index)
+
+		if (
+			other?.shape === match.shape &&
+			other.paragraph === match.paragraph &&
+			other.start === match.start &&
+			other.end === match.end &&
+			(other.flags & FIND_IN_NOTES) === (match.flags & FIND_IN_NOTES)
+		)
+			return { active: index, unseen: held.unseen }
+	}
+
+	const rank = held.active - before.from
+
+	return rank < after.count
+		? { active: after.from + rank, unseen: held.unseen || after.count !== before.count }
+		: { active: firstFrom(found, slide + 1), unseen: true }
+}
+
+// The match after `replaced` (the active one, replaced by `length` characters), past any the replacement itself holds.
+function nextAfter(found: FindMatches, active: number, replaced: FindMatch, length: number): FindSpot {
+	let at = active
+
+	for (; at < found.count; at++) {
+		const match = matchAt(found.matches, at)
+
+		if (
+			match === undefined ||
+			match.slide !== replaced.slide ||
+			match.shape !== replaced.shape ||
+			match.paragraph !== replaced.paragraph ||
+			(match.flags & FIND_IN_NOTES) !== (replaced.flags & FIND_IN_NOTES) ||
+			match.start >= replaced.start + length
+		)
+			break
+	}
+
+	return { active: found.count === 0 ? -1 : at < found.count ? at : 0, unseen: false }
+}
+
+export function usePresentationFind(input: PresentationFindInput): DocxFindControls {
+	const { info, editor } = input
+	const revision = input.revision ?? 0
 	const { t } = useTranslation("preview")
 	const [state, setState] = useState<FindState>(EMPTY)
+	// The same, for what runs between renders.
+	const held = useRef<FindState>(EMPTY)
 	const sequence = useRef(0)
+	// The find on its way (a newer one makes its answer stale).
+	const running = useRef<Promise<FindState | undefined> | undefined>(undefined)
+	const replacing = useRef(false)
 	// A body to select once the shell has opened it.
 	const pendingSelect = useRef<{ readonly shape: ShapeRef; readonly match: FindMatch } | undefined>(undefined)
 
@@ -203,81 +323,163 @@ export function usePresentationFind({ session, info, editor, onReplaced }: Prese
 		return text.subscribe(select)
 	}, [editor?.text])
 
-	const run = async (query: string, caseSensitive: boolean, active: number): Promise<void> => {
+	const hold = (next: FindState): void => {
+		held.current = next
+		setState(next)
+	}
+	const deck = (): { readonly info: OpenInfo | undefined; readonly revision: number } => input.latest?.() ?? { info, revision }
+
+	// Finds in the deck as it is now, standing on the match `spot` picks; undefined when a newer find (or closing the
+	// bar) took over.
+	const find = (query: string, caseSensitive: boolean, spot: (found: FindMatches) => FindSpot): Promise<FindState | undefined> => {
 		const ticket = ++sequence.current
+		const { session } = input
+		// Before the call: an edit that lands while it runs makes the answer stale, and it is found again.
+		const at = deck()
+		const none: FindState = { ...EMPTY, query, caseSensitive, revision: at.revision }
 
 		if (session === undefined || query === "") {
-			setState({ ...EMPTY, query, caseSensitive })
+			running.current = undefined
+			hold(none)
 
-			return
+			return Promise.resolve(none)
 		}
 
-		let matches: Int32Array
+		const answer = session.find(query, { caseSensitive, limit: PRESENTATION_FIND_LIMIT }).then(
+			(matches): FindState => {
+				const total = matches.length / PRESENTATION_FIND_INTS
+				const found = { matches, count: Math.min(total, PRESENTATION_FIND_LIMIT), slides: at.info?.slides ?? [] }
 
-		try {
-			matches = await session.find(query, { caseSensitive, limit: PRESENTATION_FIND_LIMIT })
-		} catch (error) {
-			// A closed session or an aborted call is the deck going away: nothing to say. Any other refusal leaves no
-			// result for this query, so the bar shows none rather than the previous query's.
-			if (!(error instanceof PresentationCallError && (error.reason === "closed" || error.reason === "aborted"))) {
-				log.warn("presentation", "find failed", { error })
+				return { ...none, ...found, capped: total > PRESENTATION_FIND_LIMIT, ...spot(found) }
+			},
+			(error: unknown): FindState => {
+				// A closed session or an aborted call is the deck going away: nothing to say. Any other refusal leaves no
+				// result for this query, so the bar shows none rather than the previous query's.
+				if (!(error instanceof PresentationCallError && (error.reason === "closed" || error.reason === "aborted"))) {
+					log.warn("presentation", "find failed", { error })
+				}
+
+				return none
 			}
+		)
+		const landed = answer.then(next => {
+			if (ticket !== sequence.current) return undefined
 
-			if (ticket === sequence.current) setState({ ...EMPTY, query, caseSensitive })
+			running.current = undefined
+			hold(next)
 
-			return
-		}
-
-		if (ticket !== sequence.current) return
-
-		const total = matches.length / PRESENTATION_FIND_INTS
-		const count = Math.min(total, PRESENTATION_FIND_LIMIT)
-
-		setState({
-			query,
-			caseSensitive,
-			matches,
-			count,
-			capped: total > PRESENTATION_FIND_LIMIT,
-			active: count === 0 ? -1 : Math.min(active, count - 1)
+			return next
 		})
+
+		running.current = landed
+
+		return landed
 	}
 
-	const go = (index: number): void => {
-		const match = matchAt(state.matches, index)
-		const slide = match === undefined ? undefined : info?.slides[match.slide]?.ref
+	// Whether the deck changed since the matches held were found.
+	const stale = (): boolean => held.current.query !== "" && held.current.revision !== deck().revision
+	// The same find again, on the match it stood on.
+	const refresh = (): Promise<FindState | undefined> => {
+		const before = held.current
 
-		if (match === undefined || slide === undefined || editor === undefined) return
+		return find(before.query, before.caseSensitive, found => keepMatch(before, found, input.current ?? 0))
+	}
+	// The matches in the deck as it is now; undefined when the bar moved on to another search meanwhile.
+	const fresh = async (): Promise<FindState | undefined> => {
+		// The deck may change again while they are found. Whoever waits joins the find on its way: one of its own would
+		// drop the others' steps.
+		while (running.current !== undefined || stale()) if ((await (running.current ?? refresh())) === undefined) return undefined
 
-		editor.show(match.slide)
+		return held.current
+	}
+
+	const latest = useLatestRef({ editor, refresh })
+
+	// The deck changed under the matches: found again once the changes pause. A find or a replace on its way ends in new
+	// matches, which are looked at here again.
+	useEffect(() => {
+		if (state.query === "" || state.revision === revision) return undefined
+
+		const timer = setTimeout(() => {
+			if (running.current === undefined && !replacing.current) void latest.current.refresh()
+		}, REFRESH_MS)
+
+		return () => {
+			clearTimeout(timer)
+		}
+	}, [state, revision, latest])
+
+	// Shows the match `found` stands on.
+	const go = (found: FindState): void => {
+		const match = matchAt(found.matches, found.active)
+		const slide = match === undefined ? undefined : found.slides[match.slide]?.ref
+		const shell = latest.current.editor
+
+		// A match shown before is not to be selected any more, whenever its body opens.
+		pendingSelect.current = undefined
+
+		if (match === undefined || slide === undefined || shell === undefined) return
+
+		shell.show(match.slide)
 
 		if ((match.flags & FIND_IN_NOTES) !== 0) return
 
-		editor.selection.show(slide)
-		editor.selection.set([match.shape])
+		shell.selection.show(slide)
+		shell.selection.set([match.shape])
 
-		if ((match.flags & (FIND_IN_TABLE | FIND_IN_SMARTART)) !== 0) return
+		// A locked shape's text does not open: the worker would refuse it.
+		if ((match.flags & (FIND_IN_TABLE | FIND_IN_SMARTART | FIND_LOCKED)) !== 0) return
 
 		const shape = { slide, id: match.shape }
 
-		pendingSelect.current = { shape, match }
-
-		const active = editor.text.active
+		const active = shell.text.active
 
 		if (active?.shape.slide === slide && active.shape.id === match.shape) {
 			const from = findOffsetToPos(active.state.doc, match.paragraph, match.start)
 			const to = findOffsetToPos(active.state.doc, match.paragraph, match.end)
 
-			pendingSelect.current = undefined
-
 			if (from !== undefined && to !== undefined) active.setSelection(from, to)
 		} else {
-			editor.openText(shape)
+			pendingSelect.current = { shape, match }
+			shell.openText(shape)
 		}
 	}
+	const step = (found: FindState, direction: 1 | -1): void => {
+		if (found.count === 0) return
+
+		const active = found.unseen && direction === 1 ? found.active : (found.active + direction + found.count) % found.count
+		const next = { ...found, active, unseen: false }
+
+		hold(next)
+		go(next)
+	}
+
+	// Once the body the match was shown in is ready: a replace before that would change it under the text it was given,
+	// unseen by its editor.
+	const opened = (text: TextEditing): Promise<void> =>
+		new Promise(resolve => {
+			if (pendingSelect.current === undefined) {
+				resolve()
+
+				return
+			}
+
+			const done = (): void => {
+				clearTimeout(timer)
+				off()
+				resolve()
+			}
+			// After the listener above, which clears the pending selection.
+			const off = text.subscribe(() => {
+				if (pendingSelect.current === undefined) done()
+			})
+			const timer = setTimeout(done, OPENING_MS)
+		})
 
 	const replace = async (replacement: string, all: boolean): Promise<void> => {
-		if (editor === undefined || info === undefined || state.count === 0) return
+		if (editor === undefined || state.query === "") return
+
+		await opened(editor.text)
 
 		try {
 			await editor.text.flush()
@@ -286,18 +488,28 @@ export function usePresentationFind({ session, info, editor, onReplaced }: Prese
 			return
 		}
 
-		const query = { query: state.query, replacement, caseSensitive: state.caseSensitive } as const
-		let replaced = 0
+		// The matches as they are after that text: the targets and the count told come from them.
+		const found = await fresh()
+		const at = deck()
+
+		// Searched for something else meanwhile: not what was to be replaced.
+		if (found === undefined || found.query !== state.query || found.caseSensitive !== state.caseSensitive) return
+		if (at.info === undefined || found.count === 0) return
+
+		const query = { query: found.query, replacement, caseSensitive: found.caseSensitive } as const
+		// Whether the bar closed or searched again while the command ran: what it holds by then stays.
+		const ticket = sequence.current
+		const superseded = (): boolean => ticket !== sequence.current
 
 		if (all) {
 			// The listed matches are not all of them: replacing only theirs would leave the rest unannounced.
-			if (state.capped) {
+			if (found.capped) {
 				toast.error(t("previewPptxFindReplaceCapped", { count: PRESENTATION_FIND_LIMIT }))
 
 				return
 			}
 
-			const { text, smartart, replaced: replaceableCount, skipped } = replaceTargets(state.matches, state.count, info)
+			const { text, smartart, replaced, skipped } = replaceTargets(found.matches, found.count, at.info)
 			// Text bodies, tables and every diagram in one command: one undo step.
 			const ops: DeckOp[] = [
 				...(text.length > 0 ? [{ family: "text", kind: "replace", ...query, targets: text } as const] : []),
@@ -305,35 +517,65 @@ export function usePresentationFind({ session, info, editor, onReplaced }: Prese
 			]
 			const op: DeckOp | undefined = ops.length === 1 ? ops[0] : ops.length > 1 ? { family: "batch", kind: "batch", ops } : undefined
 
-			if (op !== undefined && (await editor.command(op)).ok) replaced = replaceableCount
+			if (op !== undefined && (await editor.command(op)).ok) input.onReplaced?.(replaced)
 			if (skipped > 0) toast.warning(t("previewPptxFindSkippedLocked", { count: skipped }))
-		} else {
-			const match = matchAt(state.matches, Math.max(0, state.active))
-			const slide = match === undefined ? undefined : info.slides[match.slide]?.ref
+			if (!superseded()) await refresh()
 
-			if (match === undefined || slide === undefined) return
-
-			if (!replaceable(match)) {
-				toast.error(t("previewPptxFindLocked"))
-
-				return
-			}
-
-			const target = { slide, id: match.shape }
-			const at = [match.paragraph, match.start, match.end] as const
-			const notes = (match.flags & FIND_IN_NOTES) !== 0
-			const result = await editor.command(
-				(match.flags & FIND_IN_SMARTART) !== 0
-					? { family: "smartart", kind: "replace", target, ...query, match: at }
-					: { family: "text", kind: "replace", ...query, targets: [{ target, ...(notes ? { notes: true } : {}), match: at }] }
-			)
-
-			if (result.ok) replaced = 1
+			return
 		}
 
-		if (replaced > 0) onReplaced?.(replaced)
+		const match = matchAt(found.matches, found.active)
+		const slide = match === undefined ? undefined : found.slides[match.slide]?.ref
 
-		await run(state.query, state.caseSensitive, state.active)
+		if (match === undefined || slide === undefined) return
+
+		// The match shown is gone: the one that took its place is shown first, never replaced unseen.
+		if (found.unseen) {
+			step(found, 1)
+
+			return
+		}
+
+		if (!replaceable(match)) {
+			toast.error(t("previewPptxFindLocked"))
+
+			return
+		}
+
+		const target = { slide, id: match.shape }
+		const range = [match.paragraph, match.start, match.end] as const
+		const notes = (match.flags & FIND_IN_NOTES) !== 0
+		const result = await editor.command(
+			(match.flags & FIND_IN_SMARTART) !== 0
+				? { family: "smartart", kind: "replace", target, ...query, match: range }
+				: { family: "text", kind: "replace", ...query, targets: [{ target, ...(notes ? { notes: true } : {}), match: range }] }
+		)
+
+		if (!result.ok) {
+			if (!superseded()) await refresh()
+
+			return
+		}
+
+		input.onReplaced?.(1)
+
+		if (superseded()) return
+
+		const next = await find(found.query, found.caseSensitive, after => nextAfter(after, found.active, match, replacement.length))
+
+		if (next !== undefined) go(next)
+	}
+	// One at a time: a repeated key would replace the same match again before it is found anew.
+	const startReplace = (replacement: string, all: boolean): void => {
+		if (replacing.current) return
+
+		replacing.current = true
+		void replace(replacement, all).finally(() => {
+			replacing.current = false
+
+			// Another search landed meanwhile: found before the replace, and passed over by the timer above.
+			if (running.current === undefined && stale()) void latest.current.refresh()
+		})
 	}
 
 	return {
@@ -343,20 +585,30 @@ export function usePresentationFind({ session, info, editor, onReplaced }: Prese
 		capped: state.capped,
 		active: state.active,
 		search: (query, caseSensitive) => {
-			void run(query, caseSensitive, 0)
+			const from = input.current ?? 0
+
+			pendingSelect.current = undefined
+			void find(query, caseSensitive, found => ({ active: firstFrom(found, from), unseen: false })).then(next => {
+				if (next !== undefined) go(next)
+			})
 		},
 		step: direction => {
-			if (state.count === 0) return
+			if (running.current === undefined && !stale()) {
+				step(held.current, direction)
 
-			const next = (state.active + direction + state.count) % state.count
+				return
+			}
 
-			setState(previous => ({ ...previous, active: next }))
-			go(next)
+			void fresh().then(found => {
+				// From where a step pressed meanwhile left it.
+				if (found !== undefined) step(held.current, direction)
+			})
 		},
 		close: () => {
 			sequence.current++
+			running.current = undefined
 			pendingSelect.current = undefined
-			setState(EMPTY)
+			hold(EMPTY)
 		},
 		...(info?.editable === true && editor !== undefined
 			? {
@@ -364,10 +616,10 @@ export function usePresentationFind({ session, info, editor, onReplaced }: Prese
 						// Nothing found can be replaced: every match is in a locked shape.
 						disabled: state.count > 0 && !someReplaceable(state.matches, state.count),
 						one: (replacement: string) => {
-							void replace(replacement, false)
+							startReplace(replacement, false)
 						},
 						all: (replacement: string) => {
-							void replace(replacement, true)
+							startReplace(replacement, true)
 						}
 					}
 				}

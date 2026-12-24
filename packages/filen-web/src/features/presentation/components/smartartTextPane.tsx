@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { ImageIcon, ImagePlusIcon, XIcon } from "lucide-react"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import type { DeckOp, ShapeRef, SmartArtOp } from "@filen/office/core/presentation"
 import type { CommandResult } from "@filen/office/dom/presentation"
 import type { SmartArtInfo, SmartArtNodeInfo } from "@filen/office/core/smartart"
@@ -184,18 +185,14 @@ function NodeField({ editor, target, info, index, keysId, register, onEscape, pi
 	}, [node.id])
 
 	const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+		// An input method's keys (its confirming Enter, Tab between candidates, Escape) are its own.
+		if (isImeKeydown(event.nativeEvent)) return
+
 		const field = event.currentTarget
 		const moves = nodeMoves(info.nodes, index)
 		const caret = field.selectionStart
 
-		if (
-			event.key === "Enter" &&
-			!event.shiftKey &&
-			!event.altKey &&
-			!event.ctrlKey &&
-			!event.metaKey &&
-			!event.nativeEvent.isComposing
-		) {
+		if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
 			event.preventDefault()
 
 			const whole = field.value

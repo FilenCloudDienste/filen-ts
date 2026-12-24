@@ -499,6 +499,81 @@ describe("keys typed while a body opens", () => {
 		})
 	})
 
+	// Find's Next button, and the page around the slide where a click focuses no button (Safari's).
+	it.each(["button", "page"] as const)(
+		"a body opened to show a match leaves focus and keys where they are (focus on the %s)",
+		async from => {
+			const host = frame()
+			const next = document.createElement("button")
+
+			document.body.append(next)
+
+			const editing = createTextEditing()
+			const { session, answer } = slowSession("Hi")
+			const root = createRoot(host)
+
+			if (from === "button") next.focus()
+
+			const focused = document.activeElement
+
+			await act(async () => {
+				root.render(
+					<PresentationTextEditor
+						session={session}
+						shape={SHAPE}
+						scale={1}
+						editing={editing}
+						labels={{ editor: "Slide text" }}
+						apple={false}
+						measurer={new FakeMeasurer()}
+						leaveFocus
+						onExit={() => undefined}
+						onRefused={() => undefined}
+					/>
+				)
+			})
+
+			const enter = (): KeyboardEvent => {
+				const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+
+				focused?.dispatchEvent(event)
+
+				return event
+			}
+
+			expect(enter().defaultPrevented).toBe(false)
+
+			await act(async () => {
+				answer()
+				await Promise.resolve()
+			})
+			await settle()
+
+			expect(document.activeElement).toBe(focused)
+			expect(enter().defaultPrevented).toBe(false)
+			expect(editing.active?.body.paragraphs).toHaveLength(1)
+
+			act(() => {
+				root.unmount()
+			})
+		}
+	)
+
+	it("drops what an earlier open held when a body is opened to show a match", () => {
+		const host = frame()
+		const editing = createTextEditing()
+
+		host.focus()
+		editing.expect({ typed: "a" })
+		editing.expect({ leaveFocus: true })
+		typed("b")
+
+		const held = editing.take()
+
+		expect([...held]).toEqual([])
+		expect(held.focusMoved).toBe(true)
+	})
+
 	it("a character typed with AltGr (Ctrl+Alt) is text, held like any other", () => {
 		const host = frame()
 		const editing = createTextEditing()

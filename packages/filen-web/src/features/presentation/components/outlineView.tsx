@@ -5,7 +5,9 @@ import { PresentationCallError, type OutlinePlaceholder, type OutlineSlideText }
 import type { PresentationDocument, PresentationStore } from "@filen/office/react/presentation"
 import type { PresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
 import { OUTLINE_MARK, outlineFieldLines, outlineFieldText, outlineIndent } from "@/features/presentation/lib/outlineView"
+import type { TextDraft } from "@/features/presentation/lib/textDrafts"
 import { cn } from "@filen/shared"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { log } from "@/lib/log"
 import { useLatestRef } from "@/lib/useLatestRef"
 
@@ -230,19 +232,47 @@ function OutlineField({
 	const field = useRef<HTMLTextAreaElement>(null)
 	// The text last sent or read: what the field holds with nothing typed since.
 	const committed = useRef(value)
+	const draft = useRef<TextDraft | undefined>(undefined)
+	// Commands with this field's text that have not answered yet, and the last one's answer.
+	const sending = useRef(0)
+	const sent = useRef<Promise<unknown> | undefined>(undefined)
+	// Text typed since, and text on its way, is unsaved.
+	const report = (text: string): void => {
+		draft.current?.setPending(sending.current > 0 || text !== committed.current)
+	}
 	// Sends the field's text when it changed; the command's answer, or undefined when nothing was sent.
 	const commit = (text: string): Promise<unknown> | undefined => {
-		if (readOnly || text === committed.current) return undefined
+		if (readOnly) return undefined
+		if (text === committed.current) {
+			report(text)
 
-		const body = outlineEditBody(placeholder.body, outlineFieldLines(text, levels), { levels })
+			return undefined
+		}
+
+		// Back at the text last read while the deck was sent another since: the text read goes in again.
+		const body =
+			outlineEditBody(placeholder.body, outlineFieldLines(text, levels), { levels }) ??
+			(committed.current === value ? undefined : (placeholder.body ?? { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }))
 
 		committed.current = text
 
-		return body === undefined
-			? undefined
-			: editor.command({ family: "text", kind: "setText", target: { slide, id: placeholder.id }, body })
+		if (body === undefined) {
+			report(text)
+
+			return undefined
+		}
+
+		sending.current++
+
+		// Refused or not: a refusal is told, and the text is not sent again.
+		sent.current = editor.command({ family: "text", kind: "setText", target: { slide, id: placeholder.id }, body }).then(() => {
+			sending.current--
+			report(field.current?.value ?? committed.current)
+		})
+
+		return sent.current
 	}
-	const latest = useLatestRef({ commit, holdDraft: editor.holdDraft })
+	const latest = useLatestRef({ commit, drafts: editor.drafts })
 
 	// A text read anew (an edit elsewhere, an undo, this field's own edit back) replaces the field's unless it is
 	// focused with text typed since.
@@ -254,6 +284,7 @@ function OutlineField({
 		}
 
 		committed.current = value
+		draft.current?.setPending(sending.current > 0 || (element !== null && element.value !== value))
 	}, [value])
 
 	// Text typed and not yet sent goes in before a save, and as the field leaves (no blur when a focused element is
@@ -264,21 +295,27 @@ function OutlineField({
 		if (element === null) return undefined
 
 		const flush = (): Promise<unknown> | undefined => latest.current.commit(element.value)
-		const release = latest.current.holdDraft(flush)
+		const held = latest.current.drafts.hold(flush)
+
+		draft.current = held
 
 		return () => {
-			release()
-			void flush()
+			draft.current = undefined
+
+			// Unsaved until its command answers.
+			void (flush() ?? sent.current ?? Promise.resolve()).then(held.release)
 		}
 	}, [latest])
 	const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
-		if (readOnly || event.altKey || event.ctrlKey || event.metaKey) return
+		// An input method's keys (its confirming Enter, Tab between candidates) are its own.
+		if (isImeKeydown(event.nativeEvent) || readOnly || event.altKey || event.ctrlKey || event.metaKey) return
 
 		const field = event.currentTarget
 
 		if (event.key === "Enter" && event.shiftKey) {
 			event.preventDefault()
 			field.setRangeText(OUTLINE_MARK, field.selectionStart, field.selectionEnd, "end")
+			report(field.value)
 
 			return
 		}
@@ -299,6 +336,7 @@ function OutlineField({
 			event.preventDefault()
 			field.value = indented.value
 			field.setSelectionRange(indented.start, indented.end)
+			report(field.value)
 		}
 	}
 
@@ -316,6 +354,10 @@ function OutlineField({
 				kind === "title" ? "text-sm font-semibold" : "text-sm text-foreground/90"
 			)}
 			onFocus={onFocus}
+			// Not onChange: React skips it when the text is back at what it last saw, and it sees none of the keys' changes.
+			onInput={event => {
+				report(event.currentTarget.value)
+			}}
 			onBlur={event => {
 				void commit(event.currentTarget.value)
 			}}

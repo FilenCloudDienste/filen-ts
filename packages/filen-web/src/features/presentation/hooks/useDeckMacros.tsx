@@ -183,7 +183,7 @@ export function useDeckMacros(input: DeckMacrosInput): DeckMacros {
 
 					// Nothing unsaved (the user saved the run's changes already): kept as they are. The overlay's save
 					// starts nothing then and resolves false.
-					if (!editor.store.getSnapshot().dirty && !text.pending) {
+					if (!editor.store.getSnapshot().dirty && !text.pending && !editor.drafted) {
 						return
 					}
 

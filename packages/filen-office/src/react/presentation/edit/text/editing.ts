@@ -40,11 +40,14 @@ export interface TextEditing {
 	// into any other control drops. A shortcut goes to the page and the holding goes on; only focus that really moves
 	// ends it and keeps the editor from taking focus. `keys`: the body's key bindings, so its formatting keys (Mod+B…) are held too and applied in order.
 	// `typed`: what the key that asked for the open typed (a character on a shape selected as an object), held first.
+	// `leaveFocus`: the body only shows something (find's match): nothing is held, what an earlier open held is dropped,
+	// and the editor leaves focus where it is, whichever control asked.
 	expect(options?: {
 		readonly onCancel?: () => void
 		readonly anchor?: Element | null
 		readonly keys?: { readonly bindings?: TextKeyBindings; readonly apple?: boolean }
 		readonly typed?: string
+		readonly leaveFocus?: boolean
 	}): void
 	take(): TypedAhead[] & { readonly focusMoved: boolean }
 	drop(): void
@@ -212,8 +215,17 @@ export function createTextEditing(): TextEditing {
 		get pending() {
 			return active?.pending ?? false
 		},
-		command: (op, session, group) => (active === undefined ? session.command(op, undefined, group) : active.command(op, group)),
+		// A closed body (left by a key whose command this is, its view not unmounted yet) has nothing to send or reseed.
+		command: (op, session, group) =>
+			active === undefined || active.closed ? session.command(op, undefined, group) : active.command(op, group),
 		expect(options) {
+			if (options?.leaveFocus === true) {
+				release()
+				focusMoved = true
+
+				return
+			}
+
 			// Focus went elsewhere while this body opened: it holds nothing more until it is taken or given up.
 			if (held === undefined && focusMoved) return
 			if (options?.onCancel !== undefined) cancel = options.onCancel

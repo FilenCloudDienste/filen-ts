@@ -241,6 +241,20 @@ describe("SmartArt text pane", () => {
 		])
 	})
 
+	it("leaves an input method's keys to it: Safari's confirming Enter splits no node, Tab between candidates moves none", async () => {
+		mount()
+
+		const one = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Shape 1, level 1" })
+		const two = field("Shape 2, level 2")
+
+		await act(async () => {
+			fireEvent.keyDown(one, { key: "Enter", keyCode: 229 })
+			fireEvent.keyDown(two, { key: "Tab", shiftKey: true, keyCode: 229, isComposing: true })
+			await Promise.resolve()
+		})
+		expect(ops).toEqual([])
+	})
+
 	it("splits the text at the caret into a new node after on Enter, in one undo step, and focuses it", async () => {
 		const { rerender } = mount()
 		const one = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Shape 1, level 1" })

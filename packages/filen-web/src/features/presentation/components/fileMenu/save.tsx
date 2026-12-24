@@ -51,7 +51,7 @@ export function PresentationSaveEntries({ context }: PresentationFileMenuEntryPr
 		<>
 			{editor === undefined || save === undefined || !context.editable ? null : (
 				<DropdownMenuItem
-					disabled={!editor.document.dirty || editor.saving}
+					disabled={!(editor.document.dirty || editor.drafted) || editor.saving}
 					onClick={() => {
 						save()
 					}}

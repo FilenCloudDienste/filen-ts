@@ -1,4 +1,4 @@
-import { createContext, use, useEffect, useState, type RefObject } from "react"
+import { createContext, use, useEffect, useState, useSyncExternalStore, type RefObject } from "react"
 import { useOfficeSettings } from "@/features/office/lib/officeSettings"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -34,6 +34,7 @@ import { narrowToAnyFile } from "@/features/drive/lib/download"
 import { presentationSaveEdits, type PresentationSaveSource } from "@/features/drive/lib/previewSave.logic"
 import { autosaveTier, type AutosaveTier } from "@/features/presentation/lib/autosavePolicy"
 import type { PresentationZoomChange } from "@/features/presentation/lib/zoom"
+import { createTextDrafts, type TextDrafts } from "@/features/presentation/lib/textDrafts"
 import type { SelectionPaneStore } from "@/features/presentation/lib/selectionPane"
 import type { AccessibilityPaneStore } from "@/features/presentation/lib/accessibilityPane"
 import { usePresentationAutosave } from "@/features/presentation/hooks/usePresentationAutosave"
@@ -96,9 +97,10 @@ export interface PresentationEditor {
 	readonly slides: PresentationSlideCommands
 	// What the overlay's save calls (the editor puts it in the overlay's ref while the deck can be saved).
 	readonly saveSource: PresentationSaveSource | undefined
-	// Text typed outside the text editor (an Outline view field) and not sent yet: `flush` sends it (its command's
-	// answer, or undefined when nothing was pending), and every save runs it first. Answers the release.
-	readonly holdDraft: (flush: () => Promise<unknown> | undefined) => () => void
+	// Text typed outside the text editor (an Outline view field) and not sent yet, and whether there is any: unsaved, as
+	// the document's own `dirty` (never an autosave's start, which would send a field mid-word).
+	readonly drafts: TextDrafts
+	readonly drafted: boolean
 }
 
 // The slide commands on the selection (the rail's, the ribbon's and the keys').
@@ -293,7 +295,8 @@ export function usePresentationSession({
 		anchor: undefined
 	})
 	const [saving, setSaving] = useState(false)
-	const [drafts] = useState(() => new Set<() => Promise<unknown> | undefined>())
+	const [drafts] = useState(createTextDrafts)
+	const drafted = useSyncExternalStore(drafts.subscribe, drafts.pending)
 	// The saved file's range port belongs to this editor: closed when it unmounts.
 	const [token] = useState(() => crypto.randomUUID())
 	const slides = deck.slides
@@ -338,7 +341,7 @@ export function usePresentationSession({
 		session === undefined
 			? undefined
 			: async ({ auto }) => {
-					await Promise.all(Array.from(drafts, flush => flush() ?? Promise.resolve()))
+					await drafts.flush()
 					await text?.flush()
 
 					const edits = presentationSaveEdits(
@@ -602,13 +605,8 @@ export function usePresentationSession({
 		store,
 		document: deck,
 		saveSource,
-		holdDraft: flush => {
-			drafts.add(flush)
-
-			return () => {
-				drafts.delete(flush)
-			}
-		},
+		drafts,
+		drafted,
 		slides: commands,
 		editable,
 		current,

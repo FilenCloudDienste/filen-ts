@@ -514,6 +514,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const [notesOpen, setNotesOpen] = useState(() => officeViewSettings().notesPane)
 	const [selectedTab, setSelectedTab] = useState<string>("home")
 	const [editingText, setEditingText] = useState<ShapeRef | undefined>(undefined)
+	// The body Find opened to show a match in: only that open leaves focus where it is (another open names a ref of its own).
+	const [foundText, setFoundText] = useState<ShapeRef | undefined>(undefined)
 	const [sectionDialog, setSectionDialog] = useState<"add" | "rename" | null>(null)
 	// The shapes selected on the slide in view (the canvas, the ribbon and the keys share it), one per open deck.
 	const [shapes] = useState(createShapeSelection)
@@ -617,6 +619,38 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	// What the canvas shows and edits: the layout or master in the Slide Master view, else the slide in view.
 	const ref: SlideRef | undefined = masterView.ref ?? editor.currentRef
 	const render = ref === undefined ? undefined : deck.renders.get(ref)
+	// The slide in view and the selection as last seen. A change of either ends the body open in the text editor (its
+	// text sent as it unmounts): another slide in view than the body's, or other shapes selected on the same slide than
+	// the body's own. Only a change does: a body may open before its slide shows or its shape is selected.
+	const [seen, setSeen] = useState({ ref, slide: shapeState.slide, ids: shapeState.ids })
+	// The body a selection ended.
+	const [endedText, setEndedText] = useState<ShapeRef | undefined>(undefined)
+
+	if (seen.ref !== ref || seen.slide !== shapeState.slide || seen.ids !== shapeState.ids) {
+		setSeen({ ref, slide: shapeState.slide, ids: shapeState.ids })
+
+		if (editingText !== undefined) {
+			const ids = shapeState.ids
+			const selected =
+				seen.slide === shapeState.slide && (ids.length !== seen.ids.length || ids.some((id, index) => id !== seen.ids[index]))
+
+			if (seen.ref !== ref && editingText.slide !== ref) {
+				setEditingText(undefined)
+			} else if (selected && (ids.length !== 1 || ids[0] !== editingText.id)) {
+				setEditingText(undefined)
+				setEndedText(editingText)
+			}
+		}
+	}
+
+	// Focus that was in that body (a command selected what it added) goes to the slide's shapes; anywhere else it stays.
+	useEffect(() => {
+		const active = document.activeElement
+
+		if (endedText !== undefined && (active === null || active === document.body))
+			canvasRef.current?.querySelector<HTMLElement>("[data-fo-shape-edit]")?.focus({ preventScroll: true })
+	}, [endedText])
+
 	// Speaker notes being drafted for the slide in view (its notes pane shows the draft); another slide ends it.
 	const [notesDraft, setNotesDraft] = useState<SlideRef | null>(null)
 
@@ -717,6 +751,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 				const first = firstPlaceholder(shown)
 
 				if (first !== undefined) {
+					// The selection's slide first: a set on the slide before would go with it.
+					shapes.show(added)
 					shapes.set([first.id])
 					setEditingText(first)
 				}
@@ -760,7 +796,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		listener => text.subscribe(listener),
 		() => text.pending
 	)
-	const dirty = deck.dirty || typing
+	const dirty = deck.dirty || typing || editor.drafted
 
 	// Told again on each edit: the overlay may have let go of the earlier ones (a discard for a new presentation).
 	useEffect(() => {
@@ -823,13 +859,22 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	const findControls = usePresentationFind({
 		session: deck.session,
 		info,
+		current: index,
+		revision: deck.revision,
+		latest: () => store.getSnapshot(),
 		editor: {
 			text,
 			selection: shapes,
-			show: go,
+			// A match is on a slide, which the Slide Master view does not show.
+			show: at => {
+				if (inMaster) master.close()
+
+				go(at)
+			},
 			openText: shape => {
 				setTextAt(undefined)
 				setEditingText(shape)
+				setFoundText(shape)
 			},
 			command: editor.command
 		},
@@ -957,7 +1002,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 		<>
 			<SaveState
 				saving={editor.saving}
-				dirty={deck.dirty}
+				dirty={deck.dirty || editor.drafted}
 			/>
 			{reasons.length > 0 ? <ViewOnlyBadge reasons={reasons} /> : null}
 			{count === 0 ? null : <PresentationStatusZoom />}
@@ -1162,7 +1207,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 						<SlideCanvasContextMenu
 							editor={slideEditor}
 							disabled={show.showing}
-							onDraftNotes={notesDraftOffered ? startNotesDraft : undefined}
+							// Not while the draft is shown: nothing would start, and the closing menu gives no focus back.
+							onDraftNotes={notesDraftOffered && !(notesOpen && notesDraft !== null) ? startNotesDraft : undefined}
 							onEditText={shape => {
 								setTextAt(undefined)
 								setEditingText(shape)
@@ -1289,6 +1335,7 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 																: textAt === "all"
 																	? { selectAll: true }
 																	: { at: textAt })}
+															leaveFocus={editingText === foundText}
 															readOnly={!editor.editable}
 															onNavigate={navigateText}
 															onExit={() => {
