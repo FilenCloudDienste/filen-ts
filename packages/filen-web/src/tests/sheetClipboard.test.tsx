@@ -47,6 +47,14 @@ describe("the sheet clipboard sanitizer", () => {
 		expect(clean).toContain("font-weight:700")
 		expect(clean).toContain('<td class="xl65">Bold</td>')
 	})
+
+	it("keeps the elements that break lines in a cell", () => {
+		const table =
+			"<table><tbody><tr><td><h3>Title</h3><ul><li>one</li></ul><pre>a\nb</pre><hr>" +
+			"<dl><dt>Key</dt><dd>val</dd></dl><blockquote>q</blockquote></td></tr></tbody></table>"
+
+		expect(sanitizeSheetClipboard(table)).toContain(table)
+	})
 })
 
 interface Harness {

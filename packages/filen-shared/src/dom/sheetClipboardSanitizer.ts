@@ -5,6 +5,37 @@
 // as for createRichTextSanitizer; hand in an instance of its own (DOMPurify(window)), so another sanitizer's hooks
 // never run here.
 
+// Elements that start and end a line of a cell: the sheet's parser breaks the text at them, so they are kept.
+export const SHEET_CLIPBOARD_BLOCK_TAGS = [
+	"p",
+	"div",
+	"pre",
+	"ul",
+	"ol",
+	"li",
+	"dl",
+	"dt",
+	"dd",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"hr",
+	"blockquote",
+	"section",
+	"article",
+	"address",
+	"header",
+	"footer",
+	"main",
+	"aside",
+	"nav",
+	"figure",
+	"figcaption"
+] as const
+
 export const SHEET_CLIPBOARD_ALLOWED_TAGS = [
 	"html",
 	"head",
@@ -22,8 +53,7 @@ export const SHEET_CLIPBOARD_ALLOWED_TAGS = [
 	"td",
 	"th",
 	"br",
-	"p",
-	"div",
+	...SHEET_CLIPBOARD_BLOCK_TAGS,
 	"span",
 	"font",
 	"b",

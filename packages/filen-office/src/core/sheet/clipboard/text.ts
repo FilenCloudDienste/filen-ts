@@ -1,16 +1,25 @@
 import { cellKey } from "../model/model"
-import { csvCellView } from "../csv/csvView"
-import { EN_US_LOCALE, localizedNumber } from "../input/locale"
+import { csvCellView, textFieldText } from "../csv/csvView"
+import { ARABIC_DECIMAL, EN_US_LOCALE, localizedNumber } from "../input/locale"
+import { numFmt } from "../numfmt/format"
 import { SHEET_MAX_COLS, SHEET_MAX_EDIT_CELLS, SHEET_MAX_ROWS, type SheetLocale } from "../protocol"
 import { defineSheetFeature } from "../registry"
 import { ownTextClip, textFeature, type TextSheetDocument } from "../text"
-import { clipboardHtml, MAX_HTML_COPY_CELLS, MAX_HTML_COPY_LENGTH, parseClipboardHtml, type ClipOutCell, type ClipValue } from "./html"
+import {
+	clipboardHtml,
+	MAX_HTML_COPY_CELLS,
+	MAX_HTML_COPY_LENGTH,
+	parseClipboardHtml,
+	type ClipCell,
+	type ClipOutCell,
+	type ClipValue
+} from "./html"
 import { pasteRepeats } from "./tsv"
 
 // Clipboard HTML over a text file: a copy's table of the fields as they are, and a paste of a table's values (a
 // text file keeps no formats or formulas: a formula's shown value is not on the clipboard, so its text is pasted;
-// a Google Sheets formula, in R1C1, shows the empty value it has instead). The session's own copy pastes as its
-// text does, a cut moving its cells.
+// a Google Sheets formula, in R1C1, shows the empty value it has instead; a date or time, a serial number without its
+// format, is pasted as shown). The session's own copy pastes as its text does, a cut moving its cells.
 
 // A field as the view shows it: a number where it shows a plain one that writes back as the same text (read in the
 // session's locale, as typed there), so "007", "1.50" or a 20-digit id never comes back from a number as other text;
@@ -27,6 +36,20 @@ function fieldValue(text: string, locale: SheetLocale | undefined): ClipValue {
 	return number.impliedFormat === undefined && String(number.value) === text.trim()
 		? { kind: "number", value: number.value }
 		: { kind: "typed", text }
+}
+
+// The field a pasted number is written as: a date or time as shown (its number where nothing is, or a column too narrow
+// showed "###"), any other with the session's decimal point. Where that is U+066B, which the locale also reads as ".",
+// a number shown without it keeps ".", so a copied field pastes as it was.
+function numberField(cell: ClipCell, value: number, locale: SheetLocale | undefined): string {
+	const code = cell.format?.numFmt
+	const date = cell.foreignDate === true || (code !== undefined && numFmt(code).isDate)
+
+	if (date && !/^#*$/.test(cell.shown)) return cell.shown
+
+	const decimal = locale?.decimal ?? "."
+
+	return textFieldText(value, decimal === ARABIC_DECIMAL && !cell.shown.includes(ARABIC_DECIMAL) ? "." : decimal)
 }
 
 export const textClipboardHtmlFeature = defineSheetFeature<TextSheetDocument>({
@@ -72,7 +95,7 @@ export const textClipboardHtmlFeature = defineSheetFeature<TextSheetDocument>({
 						case "text":
 							return value.text
 						case "number":
-							return String(value.value)
+							return numberField(cell, value.value, context.doc.settings.locale)
 						case "boolean":
 							return value.value ? "TRUE" : "FALSE"
 						case "empty":

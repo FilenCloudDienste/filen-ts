@@ -142,7 +142,7 @@ function escaped(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-const ARABIC_DECIMAL = "\u066b"
+export const ARABIC_DECIMAL = "\u066b"
 
 // The locale's decimal point as a pattern: where it is U+066B (Intl's ar-EG, ar-SA, fa-IR, ps-AF), "." too, as a
 // keyboard there types it and LibreOffice 7.5 reads it in ar-EG and fa-IR.

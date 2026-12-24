@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { SHEET_CLIPBOARD_BLOCK_TAGS } from "@filen/shared/dom/sheetClipboardSanitizer"
 import { clipboardHtml, parseClipboardHtml, type ClipCell, type ClipTable } from "../core/sheet/clipboard/html"
 import { r1c1ToA1 } from "../core/sheet/clipboard/r1c1"
 import { SHEET_MAX_EDIT_CELLS, type SheetSessionApi } from "../core/sheet/protocol"
@@ -147,9 +148,143 @@ describe("clipboard HTML reading", () => {
 		)
 
 		expect(at(parsed, 0, 0).value).toEqual({ kind: "typed", text: "a" })
-		expect(at(parsed, 0, 1).value).toEqual({ kind: "typed", text: "bin" })
+		expect(at(parsed, 0, 1).value).toEqual({ kind: "typed", text: "b\nin" })
 		expect(at(parsed, 1, 0).value).toEqual({ kind: "empty" })
 		expect(at(parsed, 1, 1).value).toEqual({ kind: "typed", text: "c" })
+	})
+
+	it("collapses the source's line breaks as a browser does, breaking lines at br, blocks and preserved text", () => {
+		const text = (cell: string, attributes = ""): string => {
+			const html = `<style>.w{white-space:Pre-Wrap}</style><table><tr><td${attributes}>${cell}</td></tr></table>`
+			const { value } = at(table(html), 0, 0)
+
+			return value.kind === "typed" ? value.text : value.kind
+		}
+
+		expect(text("A long description\n   wrapped in source")).toBe("A long description wrapped in source")
+		expect(text("folded\r\n  by Excel", ' style="white-space:nowrap"')).toBe("folded by Excel")
+		expect(text("\n  <span>1,250</span>\n  <span>USD</span>\n")).toBe("1,250 USD")
+		expect(text("a<br>\n b")).toBe("a\nb")
+		expect(text("a<br><br>b")).toBe("a\n\nb")
+		expect(text("\n<p>a</p>\n<p>b</p>\n")).toBe("a\nb")
+		expect(text("<div>a</div>\n\t<div>b</div>")).toBe("a\nb")
+		expect(text("a&nbsp;&nbsp;b")).toBe("a  b")
+		expect(text("a\nb", ' style="white-space:pre-wrap"')).toBe("a\nb")
+		expect(text("a\nb", ' class="w"')).toBe("a\nb")
+		expect(text('<span style="white-space:pre-line">a\nb</span>\nc')).toBe("a\nb c")
+		expect(text("<pre>a\nb</pre>")).toBe("a\nb")
+		expect(text('<pre style="white-space:normal">a\nb</pre>')).toBe("a b")
+		expect(text("<ul>\n<li>a</li>\n<li>b</li>\n</ul>")).toBe("a\nb")
+		expect(text("<dl>\n<dt>Key</dt>\n<dd>val</dd>\n</dl>")).toBe("Key\nval")
+		expect(text("<dl><dt>Key</dt><dd>val</dd></dl>")).toBe("Key\nval")
+		expect(text("a<hr>b<blockquote>c</blockquote>d")).toBe("a\nb\nc\nd")
+		// A nested table, its rows and their blocks are lines of their own, preserved text in it included.
+		expect(text("a<table>\n<tr><td>b</td>\n<td>c</td></tr>\n<tr><td><p>d</p>\n<p>e</p></td></tr>\n</table>f")).toBe("a\nb c\nd\ne\nf")
+		expect(text("<table><tr><td>x\n<p>y</p></td></tr></table>")).toBe("x\ny")
+		// Its cells stay apart without whitespace between them in the source.
+		expect(text("a<table><tr><td>b</td><td>c</td></tr><tr><th>1</th><td>2</td></tr></table>")).toBe("a\nb c\n1 2")
+		expect(text("<table><tr><td><pre>1\n2</pre><span>3\n4</span></td></tr></table>5\n6")).toBe("1\n2\n3 4\n5 6")
+		expect(text('<table><tr><td style="white-space:pre">1\n2</td></tr></table>')).toBe("1\n2")
+		// A style element in a preserved run leaves the run's end where it is.
+		expect(text("<table><tr><td><pre><style>i{}</style>1\n2</pre>3\n4</td></tr></table>")).toBe("1\n2\n3 4")
+	})
+
+	it("breaks lines at every block element the sanitizer keeps", () => {
+		for (const tag of SHEET_CLIPBOARD_BLOCK_TAGS) {
+			const block = tag === "hr" ? "b<hr>" : `<${tag}>b</${tag}>`
+
+			expect(at(table(`<table><tr><td>a${block}c</td></tr></table>`), 0, 0).value, tag).toEqual({
+				kind: "typed",
+				text: tag === "hr" ? "ab\nc" : "a\nb\nc"
+			})
+		}
+	})
+
+	it("reads preserved line breaks from white-space-collapse, the later and nearest of it and white-space", () => {
+		const text = (cell: string, attributes = "", row = ""): string => {
+			const html = `<style>.k{white-space-collapse:preserve}</style><table style="white-space:normal"><tr${row}><td${attributes}>${cell}</td></tr></table>`
+			const { value } = at(table(html), 0, 0)
+
+			return value.kind === "typed" ? value.text : value.kind
+		}
+
+		expect(text('<span style="white-space-collapse: preserve;">a\nb</span>\nc')).toBe("a\nb c")
+		expect(text('<span class="k">a\nb</span>')).toBe("a\nb")
+		expect(text("a\nb", ' style="white-space-collapse: preserve-breaks;"')).toBe("a\nb")
+		expect(text("a\nb", ' style="white-space: preserve nowrap"')).toBe("a\nb")
+		expect(text("a\nb", "", ' style="white-space-collapse:break-spaces"')).toBe("a\nb")
+		expect(text("a\nb", ' style="white-space:normal"', ' style="white-space-collapse:preserve"')).toBe("a b")
+		expect(text("a\nb", ' style="white-space-collapse:preserve;white-space:nowrap"')).toBe("a b")
+		expect(text("a\nb", ' style="white-space:pre;white-space-collapse:collapse"')).toBe("a b")
+		expect(text('<pre style="white-space-collapse:collapse">a\nb</pre>')).toBe("a b")
+	})
+
+	it("reads the default alignment a browser puts on a copied table as none", () => {
+		const parsed = table(
+			'<table style="color: rgb(0, 0, 0); text-align: Start; white-space: normal;"><tr><td>42</td><td align="right">n/a</td>' +
+				'<td align="center">c</td><td style="text-align:right">7</td><td style="text-align:start">8</td></tr></table>'
+		)
+
+		expect([0, 1, 2, 3, 4].map(col => at(parsed, 0, col).format?.align)).toEqual([undefined, "right", "center", "right", undefined])
+	})
+
+	it("takes a row's default alignment over the table's, and a cell's align attribute over both", () => {
+		const parsed = table(
+			'<table style="text-align:center"><tr><td>a</td><td align="right">b</td><td align="left">c</td></tr>' +
+				'<tr style="text-align:start"><td>a</td><td align="right">b</td></tr></table>'
+		)
+
+		expect([0, 1, 2].map(col => at(parsed, 0, col).format?.align)).toEqual(["center", "right", undefined])
+		expect([0, 1].map(col => at(parsed, 1, col).format?.align)).toEqual([undefined, "right"])
+	})
+
+	it("fills cells with the background of their row, else of the table, but never with inherited white", () => {
+		const fills = (html: string) => table(html).cells.map(cell => cell.format?.fill)
+		// A dark page's table, as Chromium copies it.
+		const dark = table(
+			'<table style="color: rgb(230, 237, 243); background-color: rgb(13, 17, 23)"><tr><td>a</td></tr>' +
+				'<tr style="background: rgb(22, 27, 34);"><td>b</td></tr></table>'
+		)
+
+		expect(dark.cells.map(cell => cell.format)).toEqual([
+			{ color: 0xe6edf3, fill: 0x0d1117 },
+			{ color: 0xe6edf3, fill: 0x161b22 }
+		])
+		expect(fills('<table bgcolor="#00ff00"><tr bgcolor="#ff0000"><td>a</td></tr><tr><td>b</td></tr></table>')).toEqual([
+			0xff0000, 0x00ff00
+		])
+		// A cell's own background, shorthand or not, over the row's; a transparent one shows the row's.
+		expect(
+			fills(
+				'<table><tr style="background-color:#111111"><td style="background:#00ff00">a</td><td bgcolor="#0000ff">b</td>' +
+					'<td style="background:transparent">c</td><td style="background:#ffffff">d</td></tr></table>'
+			)
+		).toEqual([0x00ff00, 0x0000ff, 0x111111, 0xffffff])
+		// A translucent row shows the table's; a white one is no fill, not the table's.
+		expect(
+			fills(
+				'<table style="background-color:#0d1117"><tr style="background:rgba(255, 255, 255, 0.04)"><td>a</td></tr>' +
+					'<tr style="background-color:#fff"><td>b</td></tr></table>'
+			)
+		).toEqual([0x0d1117, undefined])
+		expect(fills('<table style="background-color: rgb(255, 255, 255)"><tr><td>a</td></tr></table>')).toEqual([undefined])
+	})
+
+	it("reads a cell's nearest background, however it is written", () => {
+		const parsed = table(
+			'<style>td{background-color:#00ff00}</style><table><tr><td style="background:#ff0000">a</td>' +
+				'<td bgcolor="#ff0000" style="background:#0000ff">b</td><td>c</td></tr></table>'
+		)
+
+		expect(parsed.cells.map(cell => cell.format?.fill)).toEqual([0xff0000, 0x0000ff, 0x00ff00])
+	})
+
+	it("gives a Google Sheets date format without a pattern its default one", () => {
+		const cell = (type: number): string =>
+			`<td data-sheets-value="{&quot;1&quot;:3,&quot;3&quot;:45306.5}" data-sheets-numberformat="{&quot;1&quot;:${String(type)}}">x</td>`
+		const parsed = table(`<table><tr>${[5, 6, 7, 2].map(cell).join("")}</tr></table>`)
+
+		expect(parsed.cells.map(found => found.format?.numFmt)).toEqual(["m/d/yyyy", "h:mm:ss AM/PM", "m/d/yyyy h:mm:ss", undefined])
 	})
 
 	it("is null without a table and refuses more cells than one edit takes", () => {
@@ -363,6 +498,82 @@ describe("clipboard HTML in sessions", () => {
 			{ text: "0042", input: null },
 			{ text: "0.25", input: null }
 		])
+	})
+
+	it("pastes dates and times into a text file as shown, other numbers with the session's decimal point", async () => {
+		const number = (value: number, attributes: string, shown: string): string =>
+			`<td data-sheets-value="{&quot;1&quot;:3,&quot;3&quot;:${String(value)}}" ${attributes}>${shown}</td>`
+		const html =
+			"<table><tr>" +
+			number(45306, 'data-sheets-numberformat="{&quot;1&quot;:5,&quot;2&quot;:&quot;yyyy-mm-dd&quot;}"', "2024-01-15") +
+			number(45306, 'data-sheets-numberformat="{&quot;1&quot;:5}"', "1/15/2024") +
+			'<td sdval="0.5" sdnum="1033;0;HH:MM">12:00</td>' +
+			number(45306, "style=\"mso-number-format:'yyyy-mm-dd'\"", "") +
+			number(45306, "style=\"mso-number-format:'yyyy-mm-dd'\"", "####") +
+			number(1234.5, "style=\"mso-number-format:'#,##0.00'\"", "1,234.50") +
+			"</tr></table>"
+		const pasted = async (decimal?: string): Promise<string[]> => {
+			const { session } = await openKeys("a,b,c,d,e,f\n")
+
+			if (decimal !== undefined) session.configure({ locale: { decimal, group: "'", argument: ";", dateOrder: "dmy" } })
+
+			expect((await session.command({ type: "clipboard.pasteHtml", sheet: 0, at: { row: 0, col: 0 }, html, text: "" })).ok).toBe(true)
+
+			const cells = [0, 1, 2, 3, 4, 5].map(col => [0, col] as const)
+
+			return (await texts(session, cells)).map(cell => cell.text)
+		}
+
+		expect(await pasted()).toEqual(["2024-01-15", "1/15/2024", "12:00", "45306", "45306", "1234.5"])
+		expect(await pasted(",")).toEqual(["2024-01-15", "1/15/2024", "12:00", "45306", "45306", "1234,5"])
+		// A locale that reads "." beside its own point: a number shown without that point keeps ".".
+		expect((await pasted("\u066b"))[5]).toBe("1234.5")
+	})
+
+	it("pastes a LibreOffice date in a format no workbook holds into a text file as shown", async () => {
+		const cells = [
+			['sdval="45306" sdnum="1031;0;WW"', "3"],
+			['sdval="45306" sdnum="1031;0;QQ JJ"', "1. Quartal 24"],
+			['sdval="45306" sdnum="1033;0;[~buddhist]D MMM YYYY"', "15 Jan 2567"],
+			// The system's locale writes another decimal point than the document's language.
+			['sdval="45306.5" sdnum="1031;0;DD.MM.YYYY HH:MM"', "15.01.2024 12:00"],
+			['sdval="45306" sdnum="1041;0;[NatNum1]YYYY\u5e74"', ""],
+			// Numbers, whatever their format.
+			['sdval="1234,5" sdnum="1031;0;[NatNum1]0,00"', "1234,50"],
+			['sdval="5" sdnum="1033;0;0 EUR"', "5 EUR"],
+			['sdval="1234.5" sdnum="1031;0;Standard"', "1234.5"]
+		].map(([attributes, text]) => `<td ${attributes ?? ""}>${text ?? ""}</td>`)
+		const { session } = await openKeys("a,b,c,d,e,f,g,h\n")
+		const html = `<table><tr>${cells.join("")}</tr></table>`
+
+		await session.command({ type: "clipboard.pasteHtml", sheet: 0, at: { row: 0, col: 0 }, html, text: "" })
+
+		const fields = await texts(
+			session,
+			cells.map((_, col) => [0, col] as const)
+		)
+
+		expect(fields.map(field => field.text)).toEqual([
+			"3",
+			"1. Quartal 24",
+			"15 Jan 2567",
+			"15.01.2024 12:00",
+			"45306",
+			"1234.5",
+			"5",
+			"1234.5"
+		])
+	})
+
+	it("pastes a date copied from a workbook into a text file as the date", async () => {
+		const body = '<sheetData><row r="1"><c r="A1" s="1"><v>45306</v></c><c r="B1"><v>45306</v></c></row></sheetData>'
+		const source = await openFixture({ sheets: [{ name: "S", body }] })
+		const { html } = await source.session.query("copyHtml", { sheet: 0, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 } })
+		const { session } = await openKeys("x,y\n")
+
+		await session.command({ type: "clipboard.pasteHtml", sheet: 0, at: { row: 1, col: 0 }, html: html ?? "", text: "" })
+
+		expect(new TextDecoder().decode(await savedBytes(session))).toBe("x,y\n1/15/2024,45306\n")
 	})
 
 	it("pastes a Google Sheets formula showing nothing into a text file as an empty field, an own formula as its text", async () => {

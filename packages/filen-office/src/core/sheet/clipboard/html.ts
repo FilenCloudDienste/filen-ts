@@ -22,10 +22,10 @@ import { libreOfficeNumber, type LibreOfficeNumber } from "./libreOffice"
 //   x:bool, else the cell's text, read as typed;
 // - formulas: Google Sheets' data-sheets-formula (R1C1, relative to the cell), and this app's own data-filen-formula
 //   (A1, as written in the cell data-filen-origin names);
-// - formats: inline style, the style element's td and .class rules (Excel's), inherited table and row styles, and the
-//   presentational attributes (bgcolor, align, valign); number formats from Excel's mso-number-format, LibreOffice's
-//   sdnum (in its locale's syntax: libreOffice.ts) and Google Sheets' data-sheets-numberformat. A format a workbook
-//   could not hold is left out.
+// - formats: inline style, the style element's td and .class rules (Excel's), inherited table and row styles and their
+//   backgrounds, and the presentational attributes (bgcolor, align, valign); number formats from Excel's
+//   mso-number-format, LibreOffice's sdnum (in its locale's syntax: libreOffice.ts) and Google Sheets'
+//   data-sheets-numberformat. A format a workbook could not hold is left out.
 // Rows and columns spanned (colspan, rowspan) keep the cells after them where a browser lays them out; the cells a
 // span covers are pasted empty. Text runs of a cell are flattened, a format all of them share taken for the cell.
 // Written: a table of the cells' shown text, inline styles a browser, Excel and Google Sheets read, and the values
@@ -87,6 +87,10 @@ export interface ClipCell {
 	readonly row: number
 	readonly col: number
 	readonly value: ClipValue
+	// The cell's text as laid out: what its value shows (a date, whose value is a serial number).
+	readonly shown: string
+	// Set for a number LibreOffice shows as a date or time in a format no workbook holds (a week, another calendar).
+	readonly foreignDate?: true
 	readonly formula: ClipFormula | null
 	// Null when the HTML says nothing of the cell's format.
 	readonly format: SheetFormatPatch | null
@@ -305,8 +309,8 @@ function tokenize(html: string, sink: TokenSink): void {
 
 type Declarations = Map<string, string>
 
-// What a cell's format is read from (formatOf); a declaration of anything else is dropped as it is read, so no rule,
-// cell or text run holds more than these whatever the markup says.
+// What a cell's format and its line breaks are read from; a declaration of anything else is dropped as it is read, so
+// no rule, cell or text run holds more than these whatever the markup says.
 const READ: ReadonlySet<string> = new Set([
 	"font-weight",
 	"font-style",
@@ -321,6 +325,7 @@ const READ: ReadonlySet<string> = new Set([
 	"font-family",
 	"font-size",
 	"white-space",
+	"white-space-collapse",
 	"mso-number-format",
 	"border",
 	"border-top",
@@ -379,7 +384,9 @@ function splitDeclarations(text: string): string[] {
 
 const IMPORTANT = "!important"
 
-// "a: b; c: d" as a map of the READ properties, names lower-cased; later declarations win.
+// "a: b; c: d" as a map of the READ properties, names lower-cased; later declarations win. A background is kept as
+// background-color, so the nearest layer with either is the one read; a white-space sets white-space-collapse too, which
+// is read for the line breaks.
 function declarations(text: string, into: Declarations = new Map()): Declarations {
 	for (const part of splitDeclarations(text)) {
 		const colon = part.indexOf(":")
@@ -395,7 +402,11 @@ function declarations(text: string, into: Declarations = new Map()): Declaration
 		if (value.length >= IMPORTANT.length && value.slice(-IMPORTANT.length).toLowerCase() === IMPORTANT)
 			value = value.slice(0, -IMPORTANT.length).trim()
 
-		if (value !== "") into.set(name, value)
+		if (value === "") continue
+
+		into.set(name === "background" ? "background-color" : name, value)
+
+		if (name === "white-space") into.set("white-space-collapse", value)
 	}
 
 	return into
@@ -650,9 +661,9 @@ function numberFormat(code: string): string | undefined {
 	return text === "" || numFmtProblem(text) !== null ? undefined : text
 }
 
+// "start" is CSS's initial value, which browsers write out on a copied table: no alignment (General).
 const ALIGNS: Readonly<Record<string, SheetHorizontalAlign>> = {
 	left: "left",
-	start: "left",
 	center: "center",
 	right: "right",
 	end: "right",
@@ -717,13 +728,26 @@ class FormatReader {
 	private readonly size = new Map<string, Cached<number | undefined>>()
 	private readonly code = new Map<string, Cached<string | undefined>>()
 	private readonly border = new Map<string, Cached<SheetBorderLineInput | null | undefined>>()
+	private readonly preserved = new Map<string, Cached<boolean>>()
 
 	lowerCase(value: string): string {
 		return cached(this.lower, value, text => text.toLowerCase())
 	}
 
-	// The cell format declarations ask for; borders apart.
-	format(css: Css): { patch: SheetFormatPatch; borders: ClipBorders } {
+	// A background's colour; null for none, and for a transparent or translucent one.
+	background(value: string | undefined): number | null {
+		return value === undefined ? null : cached(this.fill, value, text => cssColor(valueParts(text)[0] ?? ""))
+	}
+
+	// Whether a white-space-collapse value keeps the source's line breaks.
+	preserves(value: string | undefined): boolean {
+		return (
+			value !== undefined && cached(this.preserved, value, text => valueParts(text.toLowerCase()).some(part => PRESERVED.has(part)))
+		)
+	}
+
+	// The cell format declarations ask for, `fill` its background; borders apart.
+	format(css: Css, fill: number | null): { patch: SheetFormatPatch; borders: ClipBorders } {
 		const patch: { -readonly [K in keyof SheetFormatPatch]: SheetFormatPatch[K] } = {}
 		const borders: { -readonly [K in keyof ClipBorders]: ClipBorders[K] } = {}
 		const weight = css.get("font-weight")
@@ -752,9 +776,6 @@ class FormatReader {
 
 		// Black is automatic text: the cell keeps the theme's.
 		if (ink !== null && ink !== 0) patch.color = ink
-
-		const background = css.get("background-color") ?? css.get("background")
-		const fill = background === undefined ? null : cached(this.fill, background, value => cssColor(valueParts(value)[0] ?? ""))
 
 		if (fill !== null) patch.fill = fill
 
@@ -813,7 +834,22 @@ function generalSide(value: ClipValue): string {
 }
 
 // Inherited CSS properties: the ones a table's or row's style passes on to its cells.
-const INHERITED = ["color", "font-family", "font-size", "font-style", "font-weight", "text-align", "white-space", "text-decoration"]
+const INHERITED = [
+	"color",
+	"font-family",
+	"font-size",
+	"font-style",
+	"font-weight",
+	"text-align",
+	"white-space",
+	"white-space-collapse",
+	"text-decoration"
+]
+
+const WHITE = 0xffffff
+
+// Where a source line break is one, not a space: values of white-space and of white-space-collapse.
+const PRESERVED = new Set(["pre", "pre-wrap", "pre-line", "preserve", "preserve-breaks", "break-spaces"])
 
 interface Run {
 	readonly css: Declarations
@@ -823,9 +859,13 @@ interface OpenCell {
 	readonly row: number
 	readonly col: number
 	readonly attributes: ReadonlyMap<string, string>
-	// Nearest first.
+	// The cell's own, nearest first; then what its row and table pass on.
 	readonly layers: readonly Declarations[]
+	readonly rowCss: Declarations
+	readonly rowFill: number | null
 	text: string
+	// Whether `text` ends in a line break (asking the growing string would flatten it each time).
+	broken: boolean
 	// Text run formats inside the cell (b, i, u, s, font, span), for what all of them share.
 	readonly runs: Run[]
 	readonly stack: Declarations[]
@@ -840,13 +880,46 @@ const RUN_TAGS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
 	u: { "text-decoration": "underline" },
 	s: { "text-decoration": "line-through" },
 	strike: { "text-decoration": "line-through" },
-	del: { "text-decoration": "line-through" }
+	del: { "text-decoration": "line-through" },
+	pre: { "white-space-collapse": "preserve" }
 }
 
-const BLOCK_TAGS = new Set(["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6"])
+// Elements in a cell that are lines of their own: @filen/shared's SHEET_CLIPBOARD_BLOCK_TAGS (what its sanitizer
+// keeps), a nested table and its rows.
+const BLOCK_TAGS = new Set([
+	"p",
+	"div",
+	"pre",
+	"ul",
+	"ol",
+	"li",
+	"dl",
+	"dt",
+	"dd",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"hr",
+	"blockquote",
+	"section",
+	"article",
+	"address",
+	"header",
+	"footer",
+	"main",
+	"aside",
+	"nav",
+	"figure",
+	"figcaption",
+	"table",
+	"tr"
+])
 
 // Elements without an end tag: no text run opens.
-const VOID_TAGS = new Set(["area", "base", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"])
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"])
 
 function jsonValue(text: string): ClipValue | null {
 	try {
@@ -875,13 +948,20 @@ function jsonValue(text: string): ClipValue | null {
 	}
 }
 
+// Google Sheets' format types whose value is a serial number (date, time, date time), as shown without a pattern.
+const TEMPORAL_FORMATS: Readonly<Record<string, string>> = { 5: "m/d/yyyy", 6: "h:mm:ss AM/PM", 7: "m/d/yyyy h:mm:ss" }
+
 function jsonFormat(text: string): string | undefined {
 	try {
 		const parsed: unknown = JSON.parse(text)
 
-		return typeof parsed === "object" && parsed !== null && typeof (parsed as Record<string, unknown>)["2"] === "string"
-			? numberFormat((parsed as Record<string, string>)["2"] ?? "")
-			: undefined
+		if (typeof parsed !== "object" || parsed === null) return undefined
+
+		const format = parsed as Record<string, unknown>
+
+		return typeof format["2"] === "string" && format["2"] !== ""
+			? numberFormat(format["2"])
+			: lookup(TEMPORAL_FORMATS, String(format["1"]))
 	} catch {
 		return undefined
 	}
@@ -923,8 +1003,9 @@ function valueOf(attributes: ReadonlyMap<string, string>, text: string, libreOff
 	return text === "" ? { kind: "empty" } : { kind: "typed", text }
 }
 
-// Collapses whitespace as a browser lays text out: runs to one space, ends trimmed per line, empty lines at either end
-// dropped; no-break spaces become spaces, as Excel pastes them.
+// The text of a cell as a browser lays it out, its line breaks already those shown (appendText): whitespace runs to
+// one space, ends trimmed per line, empty lines at either end dropped; no-break spaces become spaces, as Excel pastes
+// them.
 function laidOut(text: string): string {
 	const lines = text.split("\n").map(line => line.replace(/[ \t\r\f]+/g, " ").trim())
 	let first = 0
@@ -934,6 +1015,28 @@ function laidOut(text: string): string {
 	while (last > first && lines[last - 1] === "") last--
 
 	return (first === 0 && last === lines.length ? lines : lines.slice(first, last)).join("\n").replaceAll(" ", " ")
+}
+
+function breakLine(cell: OpenCell): void {
+	cell.text += "\n"
+	cell.broken = true
+}
+
+// Markup text as a browser lays it out: whitespace runs, line breaks in the source included, are one space, none at
+// the start of a line. No-break spaces stay.
+function appendText(cell: OpenCell, text: string, preserved: boolean): void {
+	let shown = text
+
+	if (!preserved) {
+		shown = text.replace(/[ \t\r\n\f]+/g, " ")
+
+		if ((cell.broken || cell.text === "") && shown.startsWith(" ")) shown = shown.slice(1)
+	}
+
+	if (shown === "") return
+
+	cell.text += shown
+	cell.broken = shown.endsWith("\n")
 }
 
 function shared(runs: readonly Run[], name: string): string | undefined {
@@ -954,6 +1057,9 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 	let tooLarge = false
 	let tableCss: Declarations = new Map()
 	let rowCss: Declarations = new Map()
+	// The backgrounds a cell without its own shows: its row's, else its table's.
+	let tableFill: number | null = null
+	let rowFill: number | null = null
 	let row = -1
 	let col = 0
 	let rows = 0
@@ -961,14 +1067,17 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 	let cell: OpenCell | null = null
 	const reader = new FormatReader()
 
-	const inherited = (css: Declarations): Declarations => {
-		const out: Declarations = new Map()
+	// What an element with `css` passes on, over what it inherits. A default alignment passes on none.
+	const inherited = (css: Declarations, above: Declarations): Declarations => {
+		const out: Declarations = new Map(above)
 
 		for (const name of INHERITED) {
 			const value = css.get(name)
 
 			if (value !== undefined) out.set(name, value)
 		}
+
+		if (reader.lowerCase(out.get("text-align") ?? "") === "start") out.delete("text-align")
 
 		return out
 	}
@@ -1001,7 +1110,8 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		const text = laidOut(open.text).slice(0, SHEET_MAX_CELL_TEXT)
 		// What the cell's text says over its layers.
 		const over: Declarations = new Map()
-		const css = new Layers([over, ...open.layers])
+		const own = new Layers(open.layers)
+		const css = new Layers([over, ...open.layers, open.rowCss])
 
 		// What every text run of the cell has (a cell wholly bold in <b>).
 		if (open.runs.length > 0)
@@ -1018,11 +1128,14 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		const align = css.get(ALIGN_ATTRIBUTE)
 		const alignAttribute = align === undefined ? undefined : reader.lowerCase(align)
 
-		// LibreOffice and Excel write every cell's align as drawn: a value's own (General) side is no format.
-		if (alignAttribute !== undefined && css.get("text-align") === undefined && alignAttribute !== generalSide(value))
-			over.set("text-align", alignAttribute)
+		// Over an alignment the cell inherits, under its own. LibreOffice and Excel write every cell's align as drawn: a
+		// value's own (General) side is no format.
+		if (alignAttribute !== undefined && own.get("text-align") === undefined)
+			over.set("text-align", alignAttribute === generalSide(value) ? "start" : alignAttribute)
 
-		const { patch, borders } = reader.format(css)
+		// Browsers write a page's white background out on a copied table and its rows: no fill of the cell.
+		const fill = reader.background(own.get("background-color")) ?? (open.rowFill === WHITE ? null : open.rowFill)
+		const { patch, borders } = reader.format(css, fill)
 		const sheetsFormat = open.attributes.get("data-sheets-numberformat")
 		// LibreOffice 26.8 writes data-sheets-numberformat beside sdnum: sdnum says which locale's syntax it is in.
 		const numFmt =
@@ -1051,6 +1164,8 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 				row: open.row,
 				col: open.col,
 				value,
+				shown: text,
+				...(libreOffice?.foreignDate === true && { foreignDate: true }),
 				formula,
 				format: Object.keys(format).length === 0 ? null : format,
 				borders: Object.keys(borders).length === 0 ? null : borders
@@ -1062,7 +1177,17 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		for (let r = 0; r < rowSpan; r++)
 			for (let c = 0; c < colSpan; c++) {
 				if (r === 0 && c === 0) continue
-				if (!push({ row: open.row + r, col: open.col + c, value: { kind: "empty" }, formula: null, format: null, borders: null }))
+				if (
+					!push({
+						row: open.row + r,
+						col: open.col + c,
+						value: { kind: "empty" },
+						shown: "",
+						formula: null,
+						format: null,
+						borders: null
+					})
+				)
 					return
 			}
 
@@ -1073,8 +1198,8 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		col = open.col + colSpan
 	}
 
-	// A cell's layers, nearest first: its style, its classes' rules (a later class first), its presentational
-	// attributes, the style element's td rule, its row's and table's.
+	// A cell's own layers, nearest first: its style, its classes' rules (a later class first), its presentational
+	// attributes, the style element's td rule.
 	const cellLayers = (attributes: ReadonlyMap<string, string>): Declarations[] => {
 		const own: Declarations = new Map()
 		const bgcolor = attributes.get("bgcolor")
@@ -1085,7 +1210,7 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 		if (align !== undefined) own.set(ALIGN_ATTRIBUTE, align)
 		if (valign !== undefined) own.set("vertical-align", valign)
 
-		return [declarations(attributes.get("style") ?? ""), ...classRules(attributes.get("class")).reverse(), own, sheet.cells, rowCss]
+		return [declarations(attributes.get("style") ?? ""), ...classRules(attributes.get("class")).reverse(), own, sheet.cells]
 	}
 
 	// The rules of a class attribute's classes, each once, in the attribute's order.
@@ -1116,58 +1241,69 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 			if (tag.name === "table") {
 				depth++
 
-				if (depth === 1) tableCss = inherited(declarations(tag.attributes.get("style") ?? ""))
+				if (depth === 1) {
+					const css = declarations(tag.attributes.get("style") ?? "")
 
-				return
+					tableCss = inherited(css, new Map())
+					tableFill = reader.background(css.get("background-color") ?? tag.attributes.get("bgcolor"))
+
+					return
+				}
 			}
 
-			if (depth !== 1) {
-				if (cell !== null && tag.name === "br") cell.text += "\n"
-
-				return
-			}
-
-			switch (tag.name) {
-				case "tr":
+			switch (depth === 1 ? tag.name : "") {
+				case "tr": {
 					finishCell()
 					row++
 					col = 0
-					rowCss = new Map([...tableCss, ...inherited(declarations(tag.attributes.get("style") ?? ""))])
+
+					const css = declarations(tag.attributes.get("style") ?? "")
+
+					rowCss = inherited(css, tableCss)
+					rowFill = reader.background(css.get("background-color") ?? tag.attributes.get("bgcolor")) ?? tableFill
 
 					return
+				}
 				case "td":
 				case "th": {
 					finishCell()
 
 					if (row < 0) {
 						row = 0
-						rowCss = new Map(tableCss)
+						rowCss = tableCss
+						rowFill = tableFill
 					}
 
 					skipSpanned()
+
+					const layers = cellLayers(tag.attributes)
+					const collapse = new Layers([...layers, rowCss]).get("white-space-collapse")
 
 					cell = {
 						row,
 						col,
 						attributes: tag.attributes,
-						layers: cellLayers(tag.attributes),
+						layers,
+						rowCss,
+						rowFill,
 						text: "",
+						broken: false,
 						runs: [],
-						stack: [new Map()],
+						stack: [new Map(collapse === undefined ? [] : [["white-space-collapse", collapse]])],
 						texted: false
 					}
 
 					return
 				}
-				case "br":
-					if (cell !== null) cell.text += "\n"
-
-					return
 			}
 
-			if (cell === null || tag.selfClosing || VOID_TAGS.has(tag.name)) return
+			if (cell === null) return
 
-			if (BLOCK_TAGS.has(tag.name) && cell.text !== "" && !cell.text.endsWith("\n")) cell.text += "\n"
+			if (tag.name === "br" || (BLOCK_TAGS.has(tag.name) && cell.text !== "" && !cell.broken)) breakLine(cell)
+			// A nested table's cells side by side: apart, whether or not the source has whitespace between them.
+			else if (tag.name === "td" || tag.name === "th") appendText(cell, " ", false)
+
+			if (tag.selfClosing || VOID_TAGS.has(tag.name) || RAW_TEXT.has(tag.name)) return
 
 			// The run's own format; one that says nothing more shares its parent's (no copy per nested element).
 			const own: Declarations = new Map(Object.entries(lookup(RUN_TAGS, tag.name) ?? {}))
@@ -1205,26 +1341,23 @@ export function parseClipboardHtml(html: string, limit: number): ClipTable | "to
 				}
 
 				depth = Math.max(0, depth - 1)
-
-				return
 			}
 
-			if (depth !== 1) return
-
-			if (name === "td" || name === "th") finishCell()
-			else if (name === "tr") finishCell()
+			if (depth === 1 && (name === "td" || name === "th" || name === "tr")) finishCell()
 			else if (cell !== null && cell.stack.length > 1 && !RAW_TEXT.has(name)) {
 				cell.stack.pop()
 
-				if (BLOCK_TAGS.has(name) && !cell.text.endsWith("\n")) cell.text += "\n"
+				if (BLOCK_TAGS.has(name) && !cell.broken) breakLine(cell)
 			}
 		},
 		text: text => {
 			if (done || tooLarge || depth < 1 || cell === null) return
 
-			cell.text += text
+			const css = cell.stack[cell.stack.length - 1] ?? new Map<string, string>()
 
-			if (text.trim() !== "") cell.runs.push({ css: cell.stack[cell.stack.length - 1] ?? new Map() })
+			appendText(cell, text, reader.preserves(css.get("white-space-collapse")))
+
+			if (text.trim() !== "") cell.runs.push({ css })
 		}
 	})
 

@@ -11,7 +11,12 @@ const SIZE = MAX_HTML_COPY_LENGTH
 const HALF = SIZE / 2
 const BOUND_MS = 2_500
 // Shapes whose cost is per character of what a cell holds, at the plain table's own rate.
-const TIGHT: Readonly<Record<string, number>> = { libreOfficeCodes: 150, libreOfficeHugeCode: 150 }
+const TIGHT: Readonly<Record<string, number>> = {
+	libreOfficeCodes: 150,
+	libreOfficeHugeCode: 150,
+	paragraphs: 250,
+	shortParagraphs: 500
+}
 
 const declarations = (count: number): string => Array.from({ length: count }, (_, k) => `x${String(k)}:1`).join(";")
 const repeat = (unit: string, length: number): string => unit.repeat(Math.floor(length / unit.length))
@@ -24,6 +29,13 @@ const SHAPES: Record<string, () => string> = {
 	plain: () => tds("<td>12345</td>", SIZE - 40),
 	newlines: () => `<table><tr><td>a${"\n".repeat(SIZE - 40)}a</td></tr></table>`,
 	breaks: () => `<table><tr><td>a${repeat("<br>", SIZE - 40)}a</td></tr></table>`,
+	paragraphs: () => `<table><tr><td>${repeat("<p>a normal line of text here</p>", SIZE - 60)}</td></tr></table>`,
+	shortParagraphs: () => `<table><tr><td>${repeat("<p>x</p>", SIZE - 40)}</td></tr></table>`,
+	unclosedParagraphs: () => `<table><tr><td>${repeat("<p>x", SIZE - 40)}</td></tr></table>`,
+	nestedBlocks: () => `<table><tr><td><table><tr><td>${repeat("<p>x</p>", SIZE - 80)}</td></tr></table></td></tr></table>`,
+	nestedRows: () => `<table><tr><td><table>${repeat("<tr><td>x</td></tr>", SIZE - 80)}</table></td></tr></table>`,
+	nestedTables: () => `<table><tr><td>${repeat("<table><tr><td>x", SIZE - 40)}</td></tr></table>`,
+	preserved: () => `<table><tr><td style="white-space:pre">${repeat("<b>x</b>\n", SIZE - 80)}</td></tr></table>`,
 	spaces: () => `<table><tr><td>a${repeat(" \t", SIZE - 40)}a</td></tr></table>`,
 	border: () => `<table><tr><td style="border:${repeat("1 ", SIZE - 60)})">1</td></tr></table>`,
 	background: () => `<table><tr><td style="background:${repeat("1 ", SIZE - 60)})">1</td></tr></table>`,

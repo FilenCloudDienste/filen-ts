@@ -136,6 +136,8 @@ export interface LibreOfficeNumber {
 	readonly boolean: boolean
 	// The format as an Excel code; undefined when there is none, or none a workbook can take.
 	readonly format: string | undefined
+	// Set for a value whose code shows a date or time and is none of those: a week, a quarter, another calendar.
+	readonly foreignDate?: true
 }
 
 function isSpaceLike(char: string): boolean {
@@ -171,10 +173,14 @@ export function libreOfficeNumber(sdval: string | undefined, sdnum: string | und
 	const known = formatLanguage !== 0 || read.decimal === null || read.decimal === codeSyntax.decimal
 
 	// A code past Excel's 255 characters is none a workbook holds, whatever it converts to.
+	const readable = !boolean && code !== "" && code.length <= MAX_NUMFMT_LENGTH
+	const format = readable && known ? excelCode(code, codeLcid, codeSyntax) : undefined
+
 	return {
 		value: read.value,
 		boolean,
-		format: boolean || code === "" || code.length > MAX_NUMFMT_LENGTH || !known ? undefined : excelCode(code, codeLcid, codeSyntax)
+		format,
+		...(readable && format === undefined && showsDate(code, codeLcid, codeSyntax) && { foreignDate: true })
 	}
 }
 
@@ -187,8 +193,12 @@ type Piece =
 	| { readonly kind: "placeholder"; readonly char: string }
 	| { readonly kind: "letters"; readonly letter: string; readonly count: number }
 	| { readonly kind: "date"; readonly text: string }
+	// A bracket a workbook has no meaning for: a calendar ([~buddhist]), numerals ([NatNum1]), a colour.
+	| { readonly kind: "foreign" }
 
 const DATE_LETTERS = new Set(["D", "M", "Y", "H", "S", "A", "N", "G", "E"])
+// The week, the quarter and the year of a Japanese era, which a workbook has no letters for.
+const FOREIGN_DATE_LETTERS = new Set(["W", "Q", "R"])
 
 function letterRun(code: string, at: number): number {
 	const upper = code.charAt(at).toUpperCase()
@@ -247,7 +257,7 @@ function bracket(content: string, syntax: LocaleSyntax, letters: Readonly<Record
 	return null
 }
 
-// One section of a code in pieces; null when it holds what a workbook cannot.
+// One section of a code in pieces; null when a bracket is left open.
 function pieces(section: string, lcid: number, syntax: LocaleSyntax): Piece[] | null {
 	const letters = lettersOf(lcid)
 	const german = GERMAN.includes(lcid)
@@ -273,11 +283,9 @@ function pieces(section: string, lcid: number, syntax: LocaleSyntax): Piece[] | 
 
 			const content = bracket(section.slice(i + 1, close), syntax, letters, german)
 
-			if (content === null) return null
+			if (content === null) out.push({ kind: "foreign" })
+			else out.push({ kind: /^[hms]+$/.test(content) ? "date" : "literal", text: `[${content}]` })
 
-			const elapsed = /^[hms]+$/.test(content)
-
-			out.push(elapsed ? { kind: "date", text: `[${content}]` } : { kind: "literal", text: `[${content}]` })
 			i = close + 1
 		} else if (startsWithIgnoringCase(section, i, "AM/PM")) {
 			out.push({ kind: "date", text: section.slice(i, i + 5) })
@@ -352,8 +360,7 @@ function separator(parts: readonly Piece[], at: number, date: boolean, syntax: L
 	const previous = parts[at - 1]
 	const next = parts[at + 1]
 
-	if (part === undefined || part.kind === "literal" || part.kind === "date" || part.kind === "placeholder" || part.kind === "letters")
-		return ""
+	if (part === undefined || (part.kind !== "decimal" && part.kind !== "group" && part.kind !== "mark")) return ""
 
 	const char = part.kind === "decimal" ? syntax.decimal : part.char
 
@@ -379,13 +386,12 @@ function separator(parts: readonly Piece[], at: number, date: boolean, syntax: L
 	return `\\${char}`
 }
 
-// A code in LibreOffice's syntax for `lcid` as Excel writes it; undefined when it holds what a workbook cannot.
-export function excelCode(code: string, lcid: number, syntax: LocaleSyntax = syntaxOf(lcid)): string | undefined {
+// A code's sections, split at its unquoted, unescaped semicolons.
+function sectionsOf(code: string): string[] {
 	const sections: string[] = []
 	let start = 0
 	let quoted = false
 
-	// Sections split at their unquoted, unescaped semicolons.
 	for (let i = 0; i <= code.length; i++) {
 		const char = code.charAt(i)
 
@@ -396,9 +402,26 @@ export function excelCode(code: string, lcid: number, syntax: LocaleSyntax = syn
 		else if (char === "\\" && !quoted) i++
 	}
 
+	return sections
+}
+
+// Whether a code excelCode has no format for shows a date or time, by its first section, as a workbook's code does:
+// every letter in it a date's, so that no word (a currency, a name for General) reads as one.
+function showsDate(code: string, lcid: number, syntax: LocaleSyntax): boolean {
+	const parts = pieces(sectionsOf(code)[0] ?? "", lcid, syntax) ?? []
+	const letters = parts.filter(part => part.kind === "letters")
+
+	return (
+		(letters.length > 0 || parts.some(part => part.kind === "date")) &&
+		letters.every(part => DATE_LETTERS.has(part.letter) || FOREIGN_DATE_LETTERS.has(part.letter))
+	)
+}
+
+// A code in LibreOffice's syntax for `lcid` as Excel writes it; undefined when it holds what a workbook cannot.
+export function excelCode(code: string, lcid: number, syntax: LocaleSyntax = syntaxOf(lcid)): string | undefined {
 	const out: string[] = []
 
-	for (const section of sections) {
+	for (const section of sectionsOf(code)) {
 		const parts = pieces(section, lcid, syntax)
 
 		if (parts === null) return undefined
@@ -412,6 +435,8 @@ export function excelCode(code: string, lcid: number, syntax: LocaleSyntax = syn
 			if (part === undefined) continue
 
 			switch (part.kind) {
+				case "foreign":
+					return undefined
 				case "literal":
 				case "date":
 					text += part.text
