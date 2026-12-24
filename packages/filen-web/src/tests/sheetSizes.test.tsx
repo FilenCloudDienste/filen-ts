@@ -4,9 +4,12 @@ import "@/tests/support/officeKeys"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { useEffect } from "react"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { MAX_RESIZE_TARGETS, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "@filen/office/core/sheet"
 import type { SheetGridModel, SheetGridProps, SheetGridSizes } from "@filen/office/react/sheet"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { preview } from "@/locales/en/preview"
+import { openGrid } from "@/tests/sheetMenusFixtures"
+import { GridHarness } from "@/tests/sheetMenusHarness"
 
 // Sizes the spreadsheet viewer keeps beside a file whose session cannot hold them (a CSV): the grid's model
 // routes a resize to the app's layer, which the key-value store keeps across a reopen, and a row or column
@@ -67,6 +70,7 @@ vi.mock("@filen/office/react/sheet", async importOriginal => ({
 const CSV = Uint8Array.from(new TextEncoder().encode("a,b,c\r\n1,2,3\r\n"))
 
 const { SheetViewer } = await import("@/features/spreadsheet/sheetViewer")
+const { SheetGridMenu } = await import("@/features/spreadsheet/components/sheetGridMenu")
 
 const item = {
 	type: "file",
@@ -94,6 +98,30 @@ function grid(): SheetGridModel {
 
 function columns(): ReadonlyMap<number, number> | undefined {
 	return seen.sizes?.sizes(grid().getSnapshot().sheet)?.cols
+}
+
+function selectRanges(model: SheetGridModel, ranges: readonly SheetRange[]): void {
+	const last = ranges[ranges.length - 1]
+
+	if (last === undefined) {
+		throw new Error("no range")
+	}
+
+	const corner = { row: last.startRow, col: last.startCol }
+
+	act(() => {
+		model.select({ active: corner, anchor: corner, focus: { row: last.endRow, col: last.endCol }, ranges })
+	})
+}
+
+function openMenu(container: HTMLElement): void {
+	const trigger = container.querySelector("[data-slot=context-menu-trigger]")
+
+	if (trigger === null) {
+		throw new Error("no menu trigger")
+	}
+
+	fireEvent.contextMenu(trigger)
 }
 
 describe("sizes kept beside a text file", () => {
@@ -228,6 +256,74 @@ describe("sizes kept beside a text file", () => {
 			{ timeout: 5000 }
 		)
 		expect(refusals).toEqual([])
+	})
+
+	it("resets the kept widths of every selected column range", async () => {
+		const view = open()
+
+		await waitFor(
+			() => {
+				expect(seen.sizes).not.toBeNull()
+			},
+			{ timeout: 5000 }
+		)
+
+		const column = (at: number): SheetRange => ({ startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at })
+
+		await act(() => grid().resize(grid().getSnapshot().sheet, "cols", Uint32Array.of(0, 2), Float32Array.of(140, 150)))
+		await waitFor(
+			() => {
+				expect([...(columns() ?? [])]).toEqual([
+					[0, 140],
+					[2, 150]
+				])
+			},
+			{ timeout: 5000 }
+		)
+		selectRanges(grid(), [column(0), column(2)])
+		openMenu(view.container)
+		fireEvent.click(await screen.findByText("Reset 2 column widths"))
+		await waitFor(
+			() => {
+				expect([...(columns() ?? [])]).toEqual([])
+			},
+			{ timeout: 5000 }
+		)
+	})
+
+	it("resets at most as many rows as one command takes, over all the selected ranges", async () => {
+		const half = MAX_RESIZE_TARGETS / 2
+		const bytes = Uint8Array.from(new TextEncoder().encode("a\r\n".repeat(MAX_RESIZE_TARGETS + 10)))
+		const model = await openGrid(bytes, "csv")
+		const resize = vi.spyOn(model, "resize").mockResolvedValue(undefined)
+
+		vi.spyOn(model, "canResize").mockReturnValue(true)
+
+		const view = render(
+			<GridHarness model={model}>
+				{state => (
+					<SheetGridMenu
+						grid={state}
+						canEdit
+						run={() => undefined}
+						text
+					>
+						<div />
+					</SheetGridMenu>
+				)}
+			</GridHarness>
+		)
+		const rows = (startRow: number, endRow: number): SheetRange => ({ startRow, startCol: 0, endRow, endCol: SHEET_MAX_COLS - 1 })
+
+		selectRanges(model, [rows(0, half - 1), rows(half + 1, MAX_RESIZE_TARGETS + 9)])
+		openMenu(view.container)
+		fireEvent.click(await screen.findByText(/^Reset [\d.,]+ row heights$/))
+
+		const indices = resize.mock.calls[0]?.[2]
+
+		expect(indices).toHaveLength(MAX_RESIZE_TARGETS)
+		expect(indices?.[0]).toBe(0)
+		expect(indices?.at(-1)).toBe(MAX_RESIZE_TARGETS)
 	})
 
 	it("commits an open entry when the file stops being editable", async () => {

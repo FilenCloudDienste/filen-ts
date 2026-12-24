@@ -159,4 +159,48 @@ describe("the Insert and Delete dialogs", () => {
 
 		expect(checked(preview.previewSheetDialogEntireColumn)).toBe(true)
 	})
+
+	it("keeps the delete texts and choice through the exit animation, running nothing more", () => {
+		// An exit animation that never ends holds the closing dialog on screen.
+		const never = new Promise<never>(() => undefined)
+
+		Object.defineProperty(Element.prototype, "getAnimations", {
+			configurable: true,
+			value: () => [{ finished: never, pending: false, playState: "running" }]
+		})
+
+		try {
+			const run = vi.fn<(command: SheetCommand) => void>()
+			const model = modelOf([RANGE])
+			const dialog = (kind: SheetAxisDialogKind | null) => (
+				<SheetAxisDialog
+					kind={kind}
+					model={model}
+					run={run}
+					onClose={() => undefined}
+				/>
+			)
+			const { rerender } = render(dialog("delete"))
+
+			fireEvent.click(screen.getByRole("radio", { name: preview.previewSheetDialogEntireRow }))
+			rerender(dialog(null))
+
+			expect(screen.getByRole("dialog").hasAttribute("data-closed")).toBe(true)
+			expect(screen.getByRole("heading").textContent).toBe(preview.previewSheetDeleteDialogTitle)
+			expect(screen.getByText(preview.previewSheetDeleteDialogBody)).toBeTruthy()
+			expect(labels()).toEqual([
+				preview.previewSheetShiftCellsLeft,
+				preview.previewSheetShiftCellsUp,
+				preview.previewSheetDialogEntireRow,
+				preview.previewSheetDialogEntireColumn
+			])
+			expect(checked(preview.previewSheetDialogEntireRow)).toBe(true)
+
+			fireEvent.click(screen.getByRole("button", { name: preview.previewSheetDeleteDialogTitle }))
+
+			expect(run).not.toHaveBeenCalled()
+		} finally {
+			Reflect.deleteProperty(Element.prototype, "getAnimations")
+		}
+	})
 })

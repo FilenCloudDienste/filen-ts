@@ -432,6 +432,91 @@ describe("SheetGrid", () => {
 		expect(fitted).toBeGreaterThan(8)
 	})
 
+	it("resizes and fits every selected whole column when the dragged edge is one of theirs", async () => {
+		const { scroller, model, handle } = await mount()
+		const column = (at: number) => ({ startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at })
+		const widths = (): (number | undefined)[] => [0, 1, 2].map(col => model.axes(model.getSnapshot().sheet)?.cols.size(col))
+		// The right edge of column A, B or C, in the scroller.
+		const edgeOf = (col: number): number => {
+			const view = handle.renderer.currentView()
+
+			if (view === null) throw new Error("no view")
+
+			return view.cols.header + view.cols.axis.offset(col + 1) - 1
+		}
+		const drag = async (col: number, by: number): Promise<void> => {
+			const edge = edgeOf(col)
+
+			pointer(scroller, "pointerdown", { clientX: edge, clientY: 10 })
+			pointer(scroller, "pointermove", { clientX: edge + by, clientY: 10 })
+			pointer(scroller, "pointerup", { clientX: edge + by, clientY: 10 })
+			await settleGrid()
+		}
+		const select = (cols: readonly number[]): void => {
+			const last = cols.at(-1) ?? 0
+
+			act(() => {
+				model.select({
+					active: { row: 0, col: last },
+					anchor: { row: 0, col: last },
+					focus: { row: SHEET_MAX_ROWS - 1, col: last },
+					ranges: cols.map(column)
+				})
+			})
+		}
+		const between = widths()[1]
+
+		select([0, 2])
+		await drag(0, 36)
+
+		const [wide] = widths()
+
+		expect(wide).toBeGreaterThan(90)
+		expect(widths()).toEqual([wide, between, wide])
+
+		act(() => {
+			scroller.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, clientX: edgeOf(2), clientY: 10 }))
+		})
+		await settleGrid()
+
+		expect(widths()[0]).not.toBe(wide)
+		expect(widths()[1]).toBe(between)
+		expect(widths()[2]).not.toBe(wide)
+
+		const before = widths()
+
+		// An edge outside the selection is that column's alone.
+		await drag(1, 30)
+
+		expect(widths()).toEqual([before[0], (between ?? 0) + 30, before[2]])
+	})
+
+	it("resizes the dragged range alone when the selected rows are more than one resize takes", async () => {
+		const { scroller, model, handle } = await mount()
+		const rows = (startRow: number, endRow: number) => ({ startRow, startCol: 0, endRow, endCol: SHEET_MAX_COLS - 1 })
+		const view = handle.renderer.currentView()
+
+		if (view === null) throw new Error("no view")
+
+		act(() => {
+			model.select({
+				active: { row: 3, col: 0 },
+				anchor: { row: 3, col: 0 },
+				focus: { row: SHEET_MAX_ROWS - 1, col: SHEET_MAX_COLS - 1 },
+				ranges: [rows(0, 1), rows(3, SHEET_MAX_ROWS - 1)]
+			})
+		})
+
+		const edge = view.rows.header + view.rows.axis.offset(1) - 1
+
+		pointer(scroller, "pointerdown", { clientX: 10, clientY: edge })
+		pointer(scroller, "pointermove", { clientX: 10, clientY: edge + 20 })
+
+		expect([...(model.getDraft()?.sizes.keys() ?? [])]).toEqual([0, 1])
+
+		pointer(scroller, "pointerup", { clientX: 10, clientY: edge })
+	})
+
 	it("scrolls to the sheet's last row through a scroll range the browsers can hold", async () => {
 		const { model, handle, scroller, paint } = await mount()
 

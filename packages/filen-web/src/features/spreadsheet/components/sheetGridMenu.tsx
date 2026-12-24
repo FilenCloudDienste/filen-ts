@@ -1,6 +1,14 @@
 import { Fragment, useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
-import { AxisFlag, resetTargets, type LayerKey, type SheetAxis, type SheetAxisLayout, type SheetCommand } from "@filen/office/core/sheet"
+import {
+	AxisFlag,
+	MAX_RESIZE_TARGETS,
+	resetTargets,
+	type LayerKey,
+	type SheetAxis,
+	type SheetAxisLayout,
+	type SheetCommand
+} from "@filen/office/core/sheet"
 import { axisEntry, axisMove, celllessSheet, wholeAxis, type SheetGridState } from "@filen/office/react/sheet"
 import {
 	ContextMenu,
@@ -130,16 +138,28 @@ export function SheetGridMenu({
 
 	useLocalPane(grid, localPane ?? { kind: "session", id: "" }, textFile && localPane !== undefined)
 
+	// Every range's rows (columns), at most as many in all as one resize takes.
 	function resets(axis: SheetAxis): number[] {
-		if (range === undefined || layout === null) {
+		if (layout === null) {
 			return []
 		}
 
 		const sizes = axis === "cols" ? layout.cols : layout.rows
+		const used = axis === "cols" ? layout.colCount : layout.rowCount
+		const isHidden = hiddenIn(sizes)
+		const targets: number[] = []
 
-		return axis === "cols"
-			? resetTargets(range.startCol, range.endCol, layout.colCount, hiddenIn(sizes))
-			: resetTargets(range.startRow, range.endRow, layout.rowCount, hiddenIn(sizes))
+		for (const span of selectionSpans(selection.ranges, axis)) {
+			for (const index of resetTargets(span.start, span.end, used, isHidden)) {
+				if (targets.length === MAX_RESIZE_TARGETS) {
+					return targets
+				}
+
+				targets.push(index)
+			}
+		}
+
+		return targets
 	}
 
 	// Through the grid's model, as a header drag is: sizes the file cannot hold are the app's to reset. A refusal

@@ -66,18 +66,26 @@ export function SheetAxisDialog({
 		insert: "cellsRows",
 		delete: "cellsRows"
 	})
-	const choice = choices[kind ?? "insert"]
+	// The last kind keeps its texts and options through the exit animation.
+	const [last, setLast] = useState<SheetAxisDialogKind>(kind ?? "insert")
+
+	if (kind !== null && kind !== last) {
+		setLast(kind)
+	}
+
+	const shown = kind ?? last
+	const choice = choices[shown]
 	// Whether there is a range to act on; the selection itself is read as the dialog submits, so its moves do not render
 	// the dialog again.
 	const hasRange = useSyncExternalStore(model.subscribe, () => model.getSnapshot().selection.ranges.length > 0)
-	const title = t(kind === "delete" ? "previewSheetDeleteDialogTitle" : "previewSheetInsertDialogTitle")
+	const title = t(shown === "delete" ? "previewSheetDeleteDialogTitle" : "previewSheetInsertDialogTitle")
 
 	return (
 		<FormDialog
 			open={kind !== null}
 			pending={false}
 			title={title}
-			description={t(kind === "delete" ? "previewSheetDeleteDialogBody" : "previewSheetInsertDialogBody")}
+			description={t(shown === "delete" ? "previewSheetDeleteDialogBody" : "previewSheetInsertDialogBody")}
 			submitLabel={title}
 			cancelLabel={t("common:cancel")}
 			canSubmit={hasRange}
@@ -105,12 +113,11 @@ export function SheetAxisDialog({
 				value={choice}
 				onValueChange={next => {
 					const value = VALUES.find(candidate => candidate === next) ?? "cellsRows"
-					const dialog = kind ?? "insert"
 
-					setChoices(current => ({ ...current, [dialog]: value }))
+					setChoices(current => ({ ...current, [shown]: value }))
 				}}
 			>
-				{CHOICES[kind ?? "insert"].map(option => (
+				{CHOICES[shown].map(option => (
 					<div
 						key={option.value}
 						className="flex items-center gap-3"

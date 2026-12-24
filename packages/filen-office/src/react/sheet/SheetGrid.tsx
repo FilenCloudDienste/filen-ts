@@ -17,7 +17,7 @@ import { flushSync } from "react-dom"
 import { isTypedCharacter } from "../../core/sheet/grid/navigation"
 import { cellName } from "../../core/sheet/refs/cellRef"
 import { cycleReference } from "../../core/sheet/refs/formulaRefs"
-import { clampSize, resizeTargets } from "../../core/sheet/sizes/sizes"
+import { MAX_RESIZE_TARGETS, clampSize, resizeTargets } from "../../core/sheet/sizes/sizes"
 import {
 	SHEET_MAX_COLS,
 	SHEET_MAX_ROWS,
@@ -746,18 +746,33 @@ export function SheetGrid({
 		return grid.canResize()
 	}
 
+	// What a resize or fit of `index` applies to: the visible columns (rows) of every whole-column (row) range when one
+	// holds it, that range's first (a fit measures only so many); of that range alone when all are more than one resize
+	// takes.
 	function targetsFor(axis: SheetAxis, index: number): number[] {
 		const { selection: current, sheet } = grid.getSnapshot()
-		const range = current.ranges[current.ranges.length - 1] as SheetRange
-		const axes = grid.axes(sheet)
-		const whole =
-			axis === "cols"
-				? range.startRow === 0 && range.endRow >= SHEET_MAX_ROWS - 1
-				: range.startCol === 0 && range.endCol >= SHEET_MAX_COLS - 1
+		const held = current.ranges.findLast(range => holdsWhole(range, axis, index))
 
-		return resizeTargets(axis, index, range, whole, at =>
-			axes === null ? false : (axis === "cols" ? axes.cols : axes.rows).hidden(at)
-		)
+		if (held === undefined) return [index]
+
+		const axes = grid.axes(sheet)
+		const isHidden = (at: number): boolean => (axes === null ? false : (axis === "cols" ? axes.cols : axes.rows).hidden(at))
+		const targets = new Set(resizeTargets(axis, index, held, true, isHidden))
+		let count = 0
+
+		for (const range of current.ranges) {
+			const [start, end] = axis === "cols" ? [range.startCol, range.endCol] : [range.startRow, range.endRow]
+
+			if (!holdsWhole(range, axis, start)) continue
+
+			count += end - start + 1
+
+			if (count > MAX_RESIZE_TARGETS) return resizeTargets(axis, index, held, true, isHidden)
+
+			for (const target of resizeTargets(axis, start, range, true, isHidden)) targets.add(target)
+		}
+
+		return [...targets]
 	}
 
 	function startResize(event: PointerEvent<HTMLDivElement>, axis: SheetAxis, index: number): void {
