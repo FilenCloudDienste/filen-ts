@@ -10,7 +10,9 @@ import {
 	type TextRun,
 	type TextWarp
 } from "./displayList"
+import { applyL1, BIDI_REMOVED, BidiResolver, hasRightToLeft, reorder } from "../text/bidi"
 import { nextCluster } from "../text/layout"
+import { BREAK_ALLOWED, BREAK_NONE, BreakFinder } from "../text/lineBreak"
 import { lumTransfer } from "./lum"
 import { fitWarp, warpFits } from "./warp"
 
@@ -448,6 +450,47 @@ export function bulletRunOf(paragraph: TextParagraph): TextRun | undefined {
 	}
 }
 
+// A line's margins, px. `start` is measured from the edge its paragraph starts at (the right one for a right-to-left
+// paragraph): a:pPr marL, plus indent on the first line, which starts no further out than that edge (as presentation
+// text). `end` is marR from the other edge; a body that does not wrap has none.
+function lineMargins(paragraph: TextParagraph, first: boolean, wraps: boolean): { readonly start: number; readonly end: number } {
+	const margin = clamp(paragraph.marginLeft, -10_000, 10_000, 0)
+	const indent = first ? Math.max(clamp(paragraph.indent, -10_000, 10_000, 0), -Math.max(0, margin)) : 0
+
+	return { start: margin + indent, end: wraps ? clamp(paragraph.marginRight, 0, 10_000, 0) : 0 }
+}
+
+// Letters, digits and punctuation with no break opportunity among them (UAX #14).
+const UNBROKEN = /^[\w\t &'",.:;\u00c0-\u024f]*$/
+
+let breakFinder: BreakFinder | undefined
+
+// Where a line of `text` may break other than at its spaces and tabs (BREAK_ALLOWED before a code unit); undefined for
+// nowhere. Korean breaks at spaces only. No break at a soft hyphen: nothing here draws its hyphen.
+function lineBreaks(text: string): Uint8Array | undefined {
+	if (UNBROKEN.test(text)) return undefined
+
+	const breaks = new Uint8Array(text.length + 1)
+
+	breakFinder ??= new BreakFinder()
+	breakFinder.find(text, 0, text.length, breaks, { strict: false, kinsoku: null, keepHangul: true })
+
+	for (let k = text.indexOf("\u00ad"); k >= 0; k = text.indexOf("\u00ad", k + 1)) breaks[k + 1] = BREAK_NONE
+
+	return breaks
+}
+
+// The first break after `from`, at most `end`.
+function nextBreak(breaks: Uint8Array | undefined, from: number, end: number): number {
+	if (breaks === undefined) return end
+
+	let k = from + 1
+
+	while (k < end && breaks[k] !== BREAK_ALLOWED) k++
+
+	return k
+}
+
 // Space before or after a paragraph, px: a fraction of `px` (the largest size on the line next to it, already
 // scaled) or points, scaled by the autofit font scale as PowerPoint scales a:spcPts.
 function paragraphSpace(value: number, px: number, scale: number): number {
@@ -467,8 +510,21 @@ function lineHeightOf(paragraph: TextParagraph, size: number, reduction: number,
 	)
 }
 
+// What a body line is filled with: a run's text up to the next space or break opportunity, or its spaces.
+interface LineItem {
+	readonly run: TextRun
+	readonly r: number
+	readonly px: number
+	readonly text: string
+	readonly width: number
+	readonly space: boolean
+	// A line may break before it.
+	readonly breakable: boolean
+}
+
 // A body's lines, each as high as its largest run. Unmeasured: one per paragraph or line break. Measured: wrapped
-// greedily at spaces to the wrap width (a word wider than its line breaks between characters), as Office wraps.
+// greedily at spaces and line break opportunities to the wrap width (a part wider than its line breaks between
+// characters), as Office wraps.
 export function bodyLines(
 	paragraphs: readonly TextParagraph[],
 	scale: number,
@@ -506,14 +562,23 @@ export function bodyLines(
 		const runs = paragraph.runs
 		const count = Math.min(runs.length, budget.left)
 		const firstLine = lines.length
-		const marginLeft = clamp(paragraph.marginLeft, -10_000, 10_000, 0)
-		const indent = clamp(paragraph.indent, -10_000, 10_000, 0)
+		const wraps = wrap !== undefined && wrap.wrap && wrap.width > 0
+		const margins = lineMargins(paragraph, false, wraps)
+		const firstMargins = lineMargins(paragraph, true, wraps)
 		const justifyAll = paragraph.align === "dist" || paragraph.align === "thaiDist"
 		const justifyWrapped = justifyAll || paragraph.align === "just" || paragraph.align === "justLow"
 		const bullet = bulletShown(paragraph)
 		const bulletRun = bulletRunOf(paragraph)
 		const bulletPx = bulletRun === undefined ? 0 : runPx(bulletRun, scale)
-		const bulletWidth = bulletRun === undefined ? 0 : measure(bullet, bulletRun, bulletPx)
+		// A marker narrower than its hanging indent takes all of it, so the text starts at marL; the text follows a wider
+		// one directly.
+		const hang = margins.start - firstMargins.start
+		const bulletWidth =
+			bulletRun === undefined
+				? 0
+				: hang > 0 && measure(bullet.slice(0, -1), bulletRun, bulletPx) < hang
+					? hang
+					: measure(bullet, bulletRun, bulletPx)
 		let from = 0
 
 		budget.left -= count
@@ -522,7 +587,7 @@ export function bodyLines(
 			if (k < count && runs[k]?.lineBreak !== true) continue
 
 			// The runs from..k: one line, or the lines they wrap into.
-			let line: { run: TextRun; r: number; px: number; text: string; width: number; space: boolean }[] = []
+			let line: LineItem[] = []
 			let lineWidth = 0
 			let lineFrom = from
 			// The line holds text other than spaces.
@@ -593,7 +658,15 @@ export function bodyLines(
 					const run = runs[r]
 
 					if (run !== undefined && run !== null)
-						line.push({ run, r, px: runPx(run, scale), text: runShown(run), width: Number.NaN, space: false })
+						line.push({
+							run,
+							r,
+							px: runPx(run, scale),
+							text: runShown(run),
+							width: Number.NaN,
+							space: false,
+							breakable: false
+						})
 				}
 
 				push(k, false)
@@ -601,7 +674,20 @@ export function bodyLines(
 				continue
 			}
 
-			const items: typeof line = []
+			const items: LineItem[] = []
+			let segment = ""
+
+			// Over all the runs, so a word split across them stays whole.
+			if (wraps)
+				for (let r = from; r < k; r++) {
+					const run = runs[r]
+
+					if (run !== undefined && run !== null) segment += runShown(run)
+				}
+
+			const breaks = lineBreaks(segment)
+			// Where in `segment` the next item starts.
+			let at = 0
 
 			for (let r = from; r < k; r++) {
 				const run = runs[r]
@@ -612,24 +698,35 @@ export function bodyLines(
 				const shown = runShown(run)
 
 				// An empty run still sizes its line.
-				if (shown === "") items.push({ run, r, px, text: "", width: 0, space: false })
+				if (shown === "") items.push({ run, r, px, text: "", width: 0, space: false, breakable: false })
 				else
-					// Only spaces and tabs break a line; no-break spaces (U+00A0, U+202F, U+2007) hold their words together.
-					for (const token of shown.split(/([ \t]+)/))
-						if (token !== "")
+					for (const token of shown.split(/([ \t]+)/)) {
+						const space = token[0] === " " || token[0] === "\t"
+						const tokenEnd = at + token.length
+
+						for (let from = at; from < tokenEnd;) {
+							const to = space ? tokenEnd : nextBreak(breaks, from, tokenEnd)
+							const text = token.slice(from - at, to - at)
+
 							items.push({
 								run,
 								r,
 								px,
-								text: token,
-								width: measure(token, run, px),
-								space: token[0] === " " || token[0] === "\t"
+								text,
+								width: measure(text, run, px),
+								space,
+								breakable: breaks?.[from] === BREAK_ALLOWED
 							})
+							from = to
+						}
+
+						at = tokenEnd
+					}
 			}
 
-			const wraps = wrap.wrap && wrap.width > 0
-			const available = (): number => (!wraps ? Infinity : wrap.width - marginLeft - (first() ? indent + bulletWidth : 0))
-			const add = (item: (typeof line)[number]): void => {
+			const available = (): number =>
+				!wraps ? Infinity : wrap.width - margins.end - (first() ? firstMargins.start + bulletWidth : margins.start)
+			const add = (item: LineItem): void => {
 				if (!item.space && item.text !== "") {
 					if (!content) lineFrom = item.r
 
@@ -661,8 +758,17 @@ export function bodyLines(
 
 				let end = i
 				let word = 0
+				let filled = false
 
-				while (end < items.length && items[end]?.space !== true) word += items[end++]?.width ?? 0
+				for (; end < items.length; end++) {
+					const next = items[end]
+
+					// An empty run goes with the text after it.
+					if (next === undefined || next.space || (filled && next.breakable)) break
+
+					word += next.width
+					filled ||= next.text !== ""
+				}
 
 				if (lineWidth + word > available() && content) breakLine()
 
@@ -673,7 +779,7 @@ export function bodyLines(
 						if (piece !== undefined) add(piece)
 					}
 				} else {
-					// A word wider than the line, character by character.
+					// A part wider than the line, character by character.
 					for (let j = i; j < end && lines.length < MAX_BODY_LINES; j++) {
 						const piece = items[j]
 
@@ -742,6 +848,10 @@ export interface BodyFrame {
 	// The text rectangle's left, top, right and bottom (in the frame's unrotated space) its drawing is clipped to, on the
 	// sides a:bodyPr vertOverflow or horzOverflow keeps the text in.
 	readonly clip?: readonly [number, number, number, number]
+	// Its lines wrap: only then do marR, and marL on a centred or right-aligned line, count.
+	readonly wrap: boolean
+	// The x its lines are centred on as one block (a:bodyPr anchorCtr).
+	readonly center?: number
 }
 
 // How far past the box an unclipped side of a clip rectangle reaches.
@@ -768,7 +878,10 @@ export function bodyFrame(
 	const cy = y + height / 2
 	const boxWidth = swap ? height : width
 	const boxHeight = swap ? width : height
-	const [insetLeft, insetTop, insetRight, insetBottom] = insetOf(body.insets, 0, 10_000)
+	const insets = insetOf(body.insets, 0, 10_000)
+	// The insets are off the shape's own sides: turned by 90 the frame's left is the shape's top, by 270 its bottom.
+	const [insetLeft, insetTop, insetRight, insetBottom] =
+		turn === 90 ? [insets[1], insets[2], insets[3], insets[0]] : turn === 270 ? [insets[3], insets[0], insets[1], insets[2]] : insets
 	const left = cx - boxWidth / 2 + insetLeft
 	const right = cx + boxWidth / 2 - insetRight
 	const top = cy - boxHeight / 2 + insetTop
@@ -789,13 +902,8 @@ export function bodyFrame(
 		}
 	}
 
-	const lines = bodyLines(
-		paragraphs,
-		scale,
-		reduction,
-		budget,
-		measure === undefined ? undefined : { measure, width: columnWidth, wrap: body.wrap !== false }
-	)
+	const wrap = body.wrap !== false
+	const lines = bodyLines(paragraphs, scale, reduction, budget, measure === undefined ? undefined : { measure, width: columnWidth, wrap })
 
 	if (lines.length === 0) return null
 
@@ -813,21 +921,22 @@ export function bodyFrame(
 
 		if (line === undefined) break
 
-		const step = line.before + line.height + line.after
+		// The space after a line counts only before another one: neither in the text's height nor against the column.
+		const extent = line.before + line.height
 
-		if (columns > 1 && column < columns - 1 && used > 0 && used + step > room) {
+		if (columns > 1 && column < columns - 1 && used > 0 && used + extent > room) {
 			column++
 			used = 0
 		}
 
-		if (ellipsis && k > 0 && used + line.before + line.height > room + 0.01) {
+		if (ellipsis && k > 0 && used + extent > room + 0.01) {
 			cut = k
 			break
 		}
 
 		line.column = column
-		used += step
-		total = Math.max(total, used)
+		total = Math.max(total, used + extent)
+		used += extent + line.after
 	}
 
 	if (cut < lines.length) {
@@ -835,7 +944,7 @@ export function bodyFrame(
 
 		const last = lines[cut - 1]
 
-		if (last !== undefined && measure !== undefined) lines[cut - 1] = withEllipsis(last, columnWidth, measure, scale)
+		if (last !== undefined && measure !== undefined) lines[cut - 1] = withEllipsis(last, columnWidth, measure, scale, wrap)
 	}
 
 	const vertical = body.verticalOverflow === "clip" || body.verticalOverflow === "ellipsis"
@@ -852,6 +961,8 @@ export function bodyFrame(
 		cx,
 		cy,
 		scale,
+		wrap,
+		...(body.anchorCenter === true ? { center: (left + textRight) / 2 } : {}),
 		...(vertical || horizontal
 			? {
 					clip: [
@@ -867,10 +978,9 @@ export function bodyFrame(
 
 // The last line shown of a body cut short: its trailing characters dropped until an ellipsis fits in the column, the
 // ellipsis set in its last run.
-function withEllipsis(line: BodyLine, columnWidth: number, measure: BodyMeasure, scale: number): BodyLine {
-	const paragraph = line.paragraph
-	const room =
-		columnWidth - clamp(paragraph.marginLeft, -10_000, 10_000, 0) - (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
+function withEllipsis(line: BodyLine, columnWidth: number, measure: BodyMeasure, scale: number, wrap: boolean): BodyLine {
+	const margins = lineMargins(line.paragraph, line.first, wrap)
+	const room = columnWidth - margins.start - margins.end
 	const spans = [...line.spans]
 	let at = spans.length - 1
 
@@ -963,6 +1073,8 @@ export interface PlacedLine {
 // The frame's lines placed once, for a warp's fit and the painter's glyphs alike.
 export function placeLines(frame: BodyFrame, measure: BodyMeasure): PlacedLine[] {
 	const placed: PlacedLine[] = []
+	let blockLeft = Infinity
+	let blockRight = -Infinity
 	let cursor = frame.top
 	let column = 0
 
@@ -973,17 +1085,27 @@ export function placeLines(frame: BodyFrame, measure: BodyMeasure): PlacedLine[]
 		}
 
 		const shift = column * frame.columnStep
+		const pieces = linePieces(line, frame.left + shift, frame.right + shift, measure, frame.scale, frame.wrap)
+
+		for (const piece of pieces) {
+			blockLeft = Math.min(blockLeft, piece.x)
+			blockRight = Math.max(blockRight, piece.x + piece.width)
+		}
 
 		cursor += line.before
-		placed.push({
-			line,
-			baseline: lineBaseline(line, cursor),
-			pieces: linePieces(line, frame.left + shift, frame.right + shift, measure, frame.scale)
-		})
+		placed.push({ line, baseline: lineBaseline(line, cursor), pieces })
 		cursor += line.height + line.after
 	}
 
-	return placed
+	if (frame.center === undefined || !(blockRight > blockLeft)) return placed
+
+	const dx = frame.center - (blockLeft + blockRight) / 2
+
+	return placed.map(({ line, baseline, pieces }) => ({
+		line,
+		baseline,
+		pieces: pieces.map(piece => ({ ...piece, x: piece.x + dx }))
+	}))
 }
 
 export interface WarpedBody {
@@ -1068,94 +1190,178 @@ export function bodyWarp(
 	return [a, b, c, d, e + x - (a * x + c * y), f + y - (b * x + d * y)]
 }
 
-// A measured line's text as positioned pieces between `left` and `right`: aligned, indented on its paragraph's
-// first line, and spread over its spaces (or between characters, for a distributed line with none) when justified.
+// A measured line's text as positioned pieces between `left` and `right`, in visual order: aligned, indented from the
+// side its paragraph starts at, and spread over its spaces (or between characters, for a distributed line with none)
+// when justified.
 export interface BodyPiece {
 	readonly run: TextRun
 	readonly text: string
+	// Its left edge, whichever way it reads.
 	readonly x: number
 	readonly width: number
+	// Reads right to left; absent for left to right.
+	readonly rtl?: boolean
 }
 
-export function linePieces(line: BodyLine, left: number, right: number, measure: BodyMeasure, scale: number): BodyPiece[] {
-	const paragraph = line.paragraph
-	const marginLeft = clamp(paragraph.marginLeft, -10_000, 10_000, 0) + (line.first ? clamp(paragraph.indent, -10_000, 10_000, 0) : 0)
-	const width = finite(line.width, 0)
-	const pieces: BodyPiece[] = []
-	const extra = right - left - marginLeft - width
+// A stretch of a line in one run and one direction.
+interface LinePart {
+	readonly run: TextRun
+	readonly text: string
+	readonly width: number
+	readonly space: boolean
+	readonly bullet: boolean
+	// Its bidirectional level (UAX #9): odd reads right to left.
+	readonly level: number
+}
 
-	if (line.justify && extra > 0) {
-		// Split at spaces (the bullet stays whole); the extra goes to each space, or else to each character gap.
-		const parts: { readonly run: TextRun; readonly text: string; readonly space: boolean; readonly width: number }[] = []
-		let spaces = 0
+let bidiResolver: BidiResolver | undefined
 
-		for (const span of line.spans) {
-			const px = runPx(span.run, scale)
+// The bidirectional levels of a line's text without its bullet, per code unit; undefined when all of it reads left to
+// right. Resolved line by line, as an approximation of the paragraph's.
+function lineLevels(line: BodyLine, base: number): Uint8Array | undefined {
+	if (base === 0 && !line.spans.some(span => !span.bullet && hasRightToLeft(span.text, 0, span.text.length))) return undefined
 
-			if (span.bullet) {
-				parts.push({ run: span.run, text: span.text, space: false, width: span.width })
-				continue
-			}
+	let text = ""
 
-			for (const token of span.text.split(/( +)/)) {
-				if (token === "") continue
+	for (const span of line.spans) if (!span.bullet) text += span.text
 
-				const space = token.startsWith(" ")
+	const levels = new Uint8Array(text.length)
 
-				if (space) spaces += token.length
+	bidiResolver ??= new BidiResolver()
+	bidiResolver.resolve(text, 0, text.length, base === 1 ? "rtl" : "ltr", levels)
+	applyL1(text, 0, levels, 0, text.length, base)
 
-				parts.push({ run: span.run, text: token, space, width: finite(measure(token, span.run, px), 0) })
-			}
-		}
+	// Formatting characters go with the text before them.
+	let previous = base
 
-		let x = left + marginLeft
+	for (let k = 0; k < levels.length; k++) {
+		const level = levels[k] ?? base
 
-		if (spaces > 0) {
-			const gap = extra / spaces
-
-			for (const part of parts) {
-				if (!part.space) pieces.push({ run: part.run, text: part.text, x, width: part.width })
-
-				x += part.width + (part.space ? gap * part.text.length : 0)
-			}
-
-			return pieces
-		}
-
-		if (paragraph.align === "dist" || paragraph.align === "thaiDist") {
-			let gaps = -1
-
-			for (const part of parts) gaps += clusterCount(part.text)
-
-			if (gaps > 0) {
-				const gap = extra / gaps
-
-				for (const part of parts)
-					for (let at = 0; at < part.text.length;) {
-						const next = nextCluster(part.text, at, part.text.length)
-						const character = part.text.slice(at, next)
-
-						at = next
-
-						const step = finite(measure(character, part.run, runPx(part.run, scale)), 0)
-
-						pieces.push({ run: part.run, text: character, x, width: step })
-						x += step + gap
-					}
-
-				return pieces
-			}
-		}
+		if (level === BIDI_REMOVED) levels[k] = previous
+		else previous = level
 	}
 
-	let x = paragraph.align === "ctr" ? (left + right) / 2 - width / 2 : paragraph.align === "r" ? right - width : left + marginLeft
+	return levels
+}
+
+// Joined scripts (Arabic, Syriac, N'Ko, Mandaic): a word's letters are never set apart.
+const JOINED_SCRIPT = /[\u0600-\u077f\u07c0-\u07ff\u0840-\u08ff\ufb50-\ufdff\ufe70-\ufefc]/
+
+function clusterParts(part: LinePart, measure: BodyMeasure, scale: number): LinePart[] {
+	if (part.bullet || JOINED_SCRIPT.test(part.text)) return [part]
+
+	const px = runPx(part.run, scale)
+	const clusters: LinePart[] = []
+
+	for (let at = 0; at < part.text.length;) {
+		const next = nextCluster(part.text, at, part.text.length)
+		const text = part.text.slice(at, next)
+
+		clusters.push({ ...part, text, width: finite(measure(text, part.run, px), 0) })
+		at = next
+	}
+
+	return clusters
+}
+
+export function linePieces(line: BodyLine, left: number, right: number, measure: BodyMeasure, scale: number, wrap: boolean): BodyPiece[] {
+	const paragraph = line.paragraph
+	const align = paragraph.align
+	const base = paragraph.rtl === true ? 1 : 0
+	const width = finite(line.width, 0)
+	const margins = lineMargins(paragraph, line.first, wrap)
+	// A centred or right-aligned line of an unwrapped body is placed against the text rectangle itself, as presentation
+	// text is.
+	const inset = wrap || (align !== "ctr" && align !== "r")
+	const from = inset ? left + (base === 1 ? margins.end : margins.start) : left
+	const to = inset ? right - (base === 1 ? margins.start : margins.end) : right
+	const extra = to - from - width
+	const spread = line.justify && extra > 0
+	const levels = lineLevels(line, base)
+	let spaces = 0
+
+	if (spread) for (const span of line.spans) if (!span.bullet) for (const character of span.text) if (character === " ") spaces++
+
+	// In logical order, split where the direction changes and, on a line spread over its spaces, around them.
+	let parts: LinePart[] = []
+	let offset = 0
 
 	for (const span of line.spans) {
-		pieces.push({ run: span.run, text: span.text, x, width: span.width })
-		x += span.width
+		if (span.bullet) {
+			parts.push({ run: span.run, text: span.text, width: span.width, space: false, bullet: true, level: base })
+			continue
+		}
+
+		const px = runPx(span.run, scale)
+
+		for (const token of spaces > 0 ? span.text.split(/( +)/) : [span.text]) {
+			for (let at = 0; at < token.length;) {
+				const level = levels?.[offset + at] ?? base
+				let end = levels === undefined ? token.length : at + 1
+
+				while (end < token.length && levels?.[offset + end] === level) end++
+
+				const text = token.slice(at, end)
+
+				parts.push({
+					run: span.run,
+					text,
+					width: spaces === 0 && text === span.text ? span.width : finite(measure(text, span.run, px), 0),
+					space: spaces > 0 && text.startsWith(" "),
+					bullet: false,
+					level
+				})
+				at = end
+			}
+
+			offset += token.length
+		}
 	}
 
+	// Without spaces a distributed line's extra goes between its characters.
+	let gap = spaces > 0 ? extra / spaces : 0
+
+	if (spread && spaces === 0 && (align === "dist" || align === "thaiDist")) {
+		const clusters = parts.flatMap(part => clusterParts(part, measure, scale))
+		const gaps = clusters.length - 1 - (clusters[0]?.bullet === true ? 1 : 0)
+
+		if (gaps > 0) {
+			parts = clusters
+			gap = extra / gaps
+		}
+	}
+
+	if (levels !== undefined) parts = visualOrder(parts)
+
+	const pieces: BodyPiece[] = []
+	let x =
+		gap > 0 ? from : align === "ctr" ? (from + to) / 2 - width / 2 : align === "r" || (base === 1 && align !== "l") ? to - width : from
+
+	parts.forEach((part, k) => {
+		const next = parts[k + 1]
+
+		if (part.bullet && base === 1) {
+			// The marker is at the right of its hanging indent.
+			const natural = finite(measure(part.text, part.run, runPx(part.run, scale)), 0)
+
+			pieces.push({ run: part.run, text: part.text, x: x + part.width - natural, width: natural, rtl: true })
+		} else if (!part.space)
+			pieces.push({ run: part.run, text: part.text, x, width: part.width, ...((part.level & 1) === 1 ? { rtl: true } : {}) })
+
+		if (spaces > 0) x += part.width + (part.space ? gap * part.text.length : 0)
+		else x += part.width + (part.bullet || next === undefined || next.bullet ? 0 : gap)
+	})
+
 	return pieces
+}
+
+function visualOrder(parts: readonly LinePart[]): LinePart[] {
+	const levels = Uint8Array.from(parts, part => part.level)
+	const order = new Int32Array(parts.length)
+
+	reorder(levels, 0, parts.length, order)
+
+	return Array.from(order, k => parts[k]).filter(part => part !== undefined)
 }
 
 // --- Pictures recoloured (grayscale, brightness/contrast, bi-level, duotone, colour change) ---
@@ -1233,13 +1439,4 @@ export function recolorPixels(pixels: Uint8ClampedArray, image: DrawingImage): v
 		pixels[at + 1] = channel(g)
 		pixels[at + 2] = channel(b)
 	}
-}
-
-// The grapheme clusters in `text`.
-function clusterCount(text: string): number {
-	let count = 0
-
-	for (let at = 0; at < text.length; count++) at = nextCluster(text, at, text.length)
-
-	return count
 }

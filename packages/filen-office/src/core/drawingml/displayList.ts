@@ -479,8 +479,10 @@ export interface TextRun {
 export interface TextParagraph {
 	readonly align: TextAlign
 	readonly level: number
-	// px.
+	// px. marginLeft and indent (a:pPr marL, indent) are from the side the paragraph starts at (the right one when rtl),
+	// marginRight (marR; absent for none) from the other.
 	readonly marginLeft: number
+	readonly marginRight?: number
 	readonly indent: number
 	// Line spacing as a fraction of single (> 0) or exact points (< 0, negated); 0 for the default.
 	readonly lineSpacing: number

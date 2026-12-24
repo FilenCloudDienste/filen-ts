@@ -391,3 +391,61 @@ describe("preset pattern masks", () => {
 		expect(rows("sphere")[0]).toBe("01110111")
 	})
 })
+
+describe("DrawingML body text rectangle and anchoring", () => {
+	const spaced = (text: string, spaceAfter: number): TextParagraph => ({ ...paragraph(text), spaceAfter })
+	const top = (paragraphs: TextParagraph[], anchor: TextBodyProps["anchor"]): number | undefined =>
+		bodyFrame(body({ anchor }), paragraphs, [0, 0, 100, 100], { left: 1000 }, measure)?.top
+
+	it("leaves the space after the last paragraph out of the anchored height", () => {
+		for (const anchor of ["ctr", "b"] as const) {
+			expect(top([spaced("one", 0.5)], anchor)).toBe(top([spaced("one", 0)], anchor))
+			// Between paragraphs it still counts: 8px.
+			expect(top([spaced("one", 0.5), spaced("two", 0.5)], anchor)).toBeCloseTo(
+				(top([spaced("one", 0), spaced("two", 0)], anchor) ?? Number.NaN) - (anchor === "ctr" ? 4 : 8),
+				6
+			)
+		}
+	})
+
+	it("keeps a line in its column when only the space after it does not fit", () => {
+		const columns = (height: number): number[] | undefined =>
+			bodyFrame(body({ columns: 2 }), [spaced("a", 1), spaced("b", 1)], [0, 0, 200, height], { left: 1000 }, measure)?.lines.map(
+				line => line.column
+			)
+
+		// Two 19.2px lines 16px apart are 54.4px high.
+		expect(columns(55)).toEqual([0, 0])
+		expect(columns(54)).toEqual([0, 1])
+	})
+
+	it("takes the insets of sideways text off the shape's own sides", () => {
+		const insets = { left: 1, top: 2, right: 3, bottom: 4 }
+		// The clip rectangle's corners in the shape (100 × 50 at 10, 20), turned back about its centre.
+		const sides = (vertical: TextBodyProps["vertical"], rotation: number = 0): number[] => {
+			const frame = frameOf({ vertical, rotation, insets, verticalOverflow: "clip", horizontalOverflow: "clip" })
+
+			if (frame?.clip === undefined) throw new Error("no clip")
+
+			const [left, topEdge, right, bottom] = frame.clip
+			const radians = ((frame.rotation - rotation) * Math.PI) / 180
+			const turned = [
+				[left, topEdge],
+				[right, bottom]
+			].map(([x = 0, y = 0]) => [
+				frame.cx + (x - frame.cx) * Math.cos(radians) - (y - frame.cy) * Math.sin(radians),
+				frame.cy + (x - frame.cx) * Math.sin(radians) + (y - frame.cy) * Math.cos(radians)
+			])
+			const xs = turned.map(point => point[0] ?? 0)
+			const ys = turned.map(point => point[1] ?? 0)
+
+			return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map(value => Math.round(value * 1e6) / 1e6)
+		}
+
+		expect(sides("horz")).toEqual([11, 22, 107, 66])
+		expect(sides("vert")).toEqual([11, 22, 107, 66])
+		expect(sides("vert270")).toEqual([11, 22, 107, 66])
+		expect(sides("vert", 90)).toEqual([11, 22, 107, 66])
+		expect(sides("horz", 90)).toEqual([11, 22, 107, 66])
+	})
+})

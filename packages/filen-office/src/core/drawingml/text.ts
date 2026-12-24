@@ -298,6 +298,7 @@ export function readTextBody(
 
 		applyRunProps(reader, theme, reader.child(p, D.A, "endParaRPr"), endProps)
 
+		const marginRight = reader.emu(pPr, "marR", reader.emu(levelNode, "marR", 0)) / EMU_PER_PX
 		const align = reader.attr(pPr, "algn") ?? reader.attr(levelNode, "algn")
 		const containers = [pPr, levelNode]
 		const lineSpacingNode = pickChild(reader, containers, LINE_SPACING)
@@ -340,6 +341,7 @@ export function readTextBody(
 			align: isTextAlign(align) ? align : "l",
 			level,
 			marginLeft: reader.emu(pPr, "marL", reader.emu(levelNode, "marL", 0)) / EMU_PER_PX,
+			...(marginRight === 0 ? {} : { marginRight }),
 			indent: reader.emu(pPr, "indent", reader.emu(levelNode, "indent", 0)) / EMU_PER_PX,
 			lineSpacing: spacingOf(reader, lineSpacingNode),
 			spaceBefore: spacingOf(reader, pickChild(reader, containers, SPACE_BEFORE)),

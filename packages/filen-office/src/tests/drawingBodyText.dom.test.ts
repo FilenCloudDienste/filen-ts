@@ -231,6 +231,17 @@ describe("DrawingML run fills and outlines", () => {
 	})
 })
 
+describe("DrawingML paragraph margins", () => {
+	it("reads the right margin from the paragraph, then from its list level", () => {
+		const paragraphs = read(
+			'<a:p><a:pPr marR="952500"/><a:r><a:t>a</a:t></a:r></a:p><a:p><a:r><a:t>b</a:t></a:r></a:p><a:p><a:pPr lvl="1"/></a:p>',
+			'<a:lvl1pPr marR="190500"/>'
+		)
+
+		expect(paragraphs.map(p => p.marginRight)).toEqual([100, 20, undefined])
+	})
+})
+
 describe("DrawingML body layout and painting", () => {
 	it("resolves percent spacing against the largest size on the adjacent line", () => {
 		// 12pt is 16px; 18pt 24px.

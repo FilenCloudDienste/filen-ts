@@ -11,7 +11,7 @@ import {
 	type TextParagraph,
 	type TextRun
 } from "../core/drawingml/displayList"
-import { bodyLines } from "../core/drawingml/paintShared"
+import { bodyFrame, bodyLines, placeLines, warpedBody, type BodyMeasure, type BodyPiece } from "../core/drawingml/paintShared"
 import { paintDrawingPdf } from "../core/drawingml/pdf"
 import type { PdfFontSet } from "../core/pdfwrite/fonts/fontSet"
 import type { PdfPage } from "../core/pdfwrite/page"
@@ -288,5 +288,263 @@ describe("DrawingML body text wrapping", () => {
 		)
 
 		expect(shaped.at(-1)).toBe("ok")
+	})
+})
+
+// 8px a character, 16px an East Asian one, at any size.
+const advance: BodyMeasure = text => [...text].reduce((width, character) => width + (character >= "\u2e80" ? 16 : 8), 0)
+
+function placed(
+	paragraphs: TextParagraph[],
+	width: number,
+	props: Partial<TextBodyProps> = {},
+	measure: BodyMeasure = advance
+): (readonly BodyPiece[])[] {
+	const frame = bodyFrame(body(props), paragraphs, [0, 0, width, 400], { left: 1000 }, measure)
+
+	if (frame === null) throw new Error("no frame")
+
+	return placeLines(frame, measure).map(line => line.pieces)
+}
+
+const at = (lines: (readonly BodyPiece[])[]): [string, number][][] =>
+	lines.map(pieces => pieces.map((piece): [string, number] => [piece.text, piece.x]))
+
+const texts = (lines: (readonly BodyPiece[])[]): string[] => lines.map(pieces => pieces.map(piece => piece.text).join(""))
+
+describe("DrawingML body text line breaks", () => {
+	it("fills a line with East Asian text and starts none with a closing mark", () => {
+		expect(texts(placed([paragraph([run("売上は Excelで集計したデータを使用しています。")])], 160))).toEqual([
+			"売上は Excelで集計し",
+			"たデータを使用してい",
+			"ます。"
+		])
+		expect(texts(placed([paragraph([run("一二三四五六七八九十。次の文")])], 160))).toEqual(["一二三四五六七八九", "十。次の文"])
+		expect(texts(placed([paragraph([run("これはテスト「重要」です")])], 112))).toEqual(["これはテスト", "「重要」です"])
+	})
+
+	it("breaks after a hyphen, also where the word is split across runs", () => {
+		expect(texts(placed([paragraph([run("a state-of-the-art-solution")])], 120))).toEqual(["a state-of-the-", "art-solution"])
+		expect(texts(placed([paragraph([run("a state-of"), run("-the-art-solution", true)])], 120))).toEqual([
+			"a state-of-the-",
+			"art-solution"
+		])
+	})
+
+	it("lets the space before an empty run hang at a break", () => {
+		expect(at(placed([paragraph([run("a-b "), run(""), run("ccc")], "r")], 40))).toEqual([[["a-b", 16]], [["ccc", 16]]])
+	})
+
+	it("keeps Korean words whole", () => {
+		expect(texts(placed([paragraph([run("안녕하세요 데이터를 사용")])], 144))).toEqual(["안녕하세요", "데이터를 사용"])
+	})
+
+	it("does not break at a soft hyphen, which it would have to draw", () => {
+		expect(texts(placed([paragraph([run("aa bbbb\u00adcccc")])], 80))).toEqual(["aa", "bbbb\u00adcccc"])
+	})
+
+	it("still breaks a segment wider than the line between characters", () => {
+		expect(texts(placed([paragraph([run("ab-cdefghijkl")])], 40))).toEqual(["ab-", "cdefg", "hijkl"])
+	})
+})
+
+describe("DrawingML body text indents", () => {
+	it("starts a hanging bullet's text at the paragraph's margin, as its wrapped lines", () => {
+		const list = { ...paragraph([run("alpha beta gamma delta")]), bullet: "•", marginLeft: 30, indent: -30 }
+
+		expect(at(placed([list], 170))).toEqual([
+			[
+				["• ", 0],
+				["alpha beta gamma", 30]
+			],
+			[["delta", 30]]
+		])
+	})
+
+	it("fits a marker without its trailing space, and lets a wider one push the text", () => {
+		const item = (bullet: string): TextParagraph => ({ ...paragraph([run("ten")]), bullet, marginLeft: 24, indent: -24 })
+
+		// "9." is 16px, "10." 24px: as wide as the hang.
+		expect(at(placed([item("9."), item("10.")], 200))).toEqual([
+			[
+				["9. ", 0],
+				["ten", 24]
+			],
+			[
+				["10. ", 0],
+				["ten", 32]
+			]
+		])
+		expect(at(placed([{ ...item("9."), marginLeft: 20, indent: -20 }], 200))[0]?.[1]).toEqual(["ten", 20])
+	})
+
+	it("starts a first line hanging past the margin at the text rectangle's edge", () => {
+		expect(at(placed([{ ...paragraph([run("abc")]), marginLeft: 10, indent: -40 }], 200))).toEqual([[["abc", 0]]])
+	})
+
+	it("keeps a hanging bullet whole on a line distributed between characters", () => {
+		const list = { ...paragraph([run("abc")], "dist"), bullet: "•", marginLeft: 30, indent: -30 }
+
+		expect(at(placed([list], 94))).toEqual([
+			[
+				["• ", 0],
+				["a", 30],
+				["b", 58],
+				["c", 86]
+			]
+		])
+	})
+
+	it("centres, right-aligns and wraps between both margins (marL, marR)", () => {
+		const text = (align: TextAlign, marginLeft: number, marginRight?: number): TextParagraph => ({
+			...paragraph([run("abc")], align),
+			marginLeft,
+			...(marginRight === undefined ? {} : { marginRight })
+		})
+
+		expect(at(placed([text("ctr", 60), text("ctr", 0), text("ctr", 60, 40), text("r", 60, 40), text("l", 60, 40)], 160))).toEqual([
+			[["abc", 98]],
+			[["abc", 68]],
+			[["abc", 78]],
+			[["abc", 96]],
+			[["abc", 60]]
+		])
+		expect(texts(placed([{ ...paragraph([run("aaa bbb")]), marginRight: 20 }], 70))).toEqual(["aaa", "bbb"])
+		expect(at(placed([{ ...paragraph([run("aa bb cc")], "just"), marginRight: 20 }], 70))[0]).toEqual([
+			["aa", 0],
+			["bb", 34]
+		])
+	})
+
+	it("centres and right-aligns an unwrapped body's lines on the text rectangle itself", () => {
+		const text = (align: TextAlign): TextParagraph => ({ ...paragraph([run("abc")], align), marginLeft: 60, marginRight: 40 })
+
+		expect(at(placed([text("ctr"), text("r"), text("l")], 160, { wrap: false }))).toEqual([
+			[["abc", 68]],
+			[["abc", 136]],
+			[["abc", 60]]
+		])
+	})
+})
+
+describe("DrawingML body text right to left", () => {
+	const rtl = (runs: TextRun[], align: TextAlign = "r", extra: Partial<TextParagraph> = {}): TextParagraph => ({
+		...paragraph(runs, align),
+		rtl: true,
+		...extra
+	})
+
+	it("places the runs of a right-to-left paragraph from the right", () => {
+		expect(placed([rtl([run("שלום "), run("עולם", true), run(" טוב")])], 200)).toMatchObject([
+			[
+				{ text: " טוב", x: 96, rtl: true },
+				{ text: "עולם", x: 128, rtl: true },
+				{ text: "שלום ", x: 160, rtl: true }
+			]
+		])
+	})
+
+	it("justifies words from the right and leaves the last line at the right edge", () => {
+		const lines = at(placed([rtl([run("אחת שתים שלוש ארבע חמש")], "just")], 160))
+
+		expect(lines).toEqual([
+			[
+				["ארבע", 0],
+				["שלוש", 45 + 1 / 3],
+				["שתים", 90 + 2 / 3],
+				["אחת", 136]
+			].map(([text, x]) => [text, expect.closeTo(Number(x), 6)]),
+			[["חמש", 136]]
+		])
+	})
+
+	it("keeps l and r physical and measures marL, indent and the bullet from the right", () => {
+		const list = { bullet: "•", marginLeft: 30, indent: -30, marginRight: 10 }
+
+		expect(at(placed([rtl([run("שלום")], "r", list), rtl([run("שלום")], "l", list)], 200))).toEqual([
+			[
+				["שלום", 138],
+				["• ", 184]
+			],
+			[
+				["שלום", 10],
+				["• ", 56]
+			]
+		])
+	})
+
+	it("splits a line where the direction changes, numbers and Latin text reading left to right", () => {
+		expect(placed([rtl([run("שלום 123 abc")])], 200)).toMatchObject([
+			[
+				{ text: "abc", x: 104 },
+				{ text: " ", x: 128, rtl: true },
+				{ text: "123", x: 136 },
+				{ text: "שלום ", x: 160, rtl: true }
+			]
+		])
+		expect(placed([paragraph([run("abc שלום עולם!")])], 200)).toMatchObject([
+			[
+				{ text: "abc ", x: 0 },
+				{ text: "שלום עולם", x: 32, rtl: true },
+				{ text: "!", x: 104 }
+			]
+		])
+		expect(placed([paragraph([run("abc")])], 200)[0]?.[0]).not.toHaveProperty("rtl")
+	})
+
+	it("distributes Hebrew by character from the right, never splitting a joined Arabic word", () => {
+		expect(at(placed([rtl([run("אבג")], "dist")], 100))).toEqual([
+			[
+				["ג", 0],
+				["ב", 46],
+				["א", 92]
+			]
+		])
+		expect(at(placed([rtl([run("سلام")], "dist")], 100))).toEqual([[["سلام", 68]]])
+	})
+})
+
+describe("DrawingML body text anchored at the centre (a:bodyPr anchorCtr)", () => {
+	it("centres the block as a whole, its lines keeping their common edge", () => {
+		const lines = [paragraph([run("abcdef ")]), paragraph([run("abc")])]
+
+		expect(at(placed(lines, 200, { anchorCenter: true, insets: { left: 40, top: 0, right: 0, bottom: 0 } }))).toEqual([
+			[["abcdef", 96]],
+			[["abc", 96]]
+		])
+	})
+
+	it("leaves a justified line that fills the width in place", () => {
+		expect(at(placed([paragraph([run("aa bb cc")], "just")], 50, { anchorCenter: true }))[0]).toEqual([
+			["aa", 0],
+			["bb", 34]
+		])
+	})
+
+	it("centres over every column and lets an unwrapped line overhang both sides", () => {
+		const frame = bodyFrame(
+			body({ anchorCenter: true, columns: 2, columnSpacing: 20 }),
+			[paragraph([run("abc")]), paragraph([run("abc")])],
+			[0, 0, 220, LINE],
+			{ left: 1000 },
+			advance
+		)
+
+		if (frame === null) throw new Error("no frame")
+
+		// The block runs from the first column's left (0) to the second line's right (120 + 24).
+		expect(placeLines(frame, advance).map(line => line.pieces[0]?.x)).toEqual([38, 158])
+		expect(at(placed([paragraph([run("abcdefghij")])], 40, { anchorCenter: true, wrap: false }))).toEqual([[["abcdefghij", -20]]])
+	})
+
+	it("moves the block before a warp is fitted to it", () => {
+		const warp = { preset: "textPlain", adjust: new Map<string, number>() }
+		const warped = warpedBody(body({ anchorCenter: true }), [paragraph([run("abc")])], warp, [0, 0, 200, 100], { left: 1000 }, advance)
+		const x = warped?.lines[0]?.pieces[0]?.x ?? Number.NaN
+		const [a, , , , e] = warped?.warp ?? [Number.NaN, 0, 0, 0, Number.NaN]
+
+		expect(x).toBe(88)
+		expect(a * x + e).toBeCloseTo(0, 6)
+		expect(a * (x + 24) + e).toBeCloseTo(200, 6)
 	})
 })
