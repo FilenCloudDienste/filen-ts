@@ -1,4 +1,4 @@
-import type { SheetCommand } from "@filen/office/core/sheet"
+import type { SheetCommand, SheetRange } from "@filen/office/core/sheet"
 import { entryText, type SheetGridModel } from "@filen/office/react/sheet"
 import { clearTarget, filterAt, guessHeader, headerCellKind, type SortTarget } from "@/features/spreadsheet/data/sortFilter.logic"
 import { setSortFilterOpen } from "@/features/spreadsheet/data/sortFilterState"
@@ -11,45 +11,73 @@ function send(model: SheetGridModel, command: SheetCommand): void {
 	void model.command(command)
 }
 
+// Columns the header guess compares.
+const GUESSED_COLUMNS = 256
+
 // The cells a sort or a new filter takes: the selection when it is a range; for one cell, the filter it is in (its
 // header kept) or the data region around it. Null for a selection of several ranges.
-export async function sortTarget(model: SheetGridModel): Promise<SortTarget | null> {
+export async function sortRange(model: SheetGridModel): Promise<{ readonly range: SheetRange; readonly filtered: boolean } | null> {
 	const { sheet, selection, layout } = model.getSnapshot()
 
 	const range = selection.ranges.length === 1 ? selection.ranges[0] : undefined
 
 	if (range === undefined) return null
+	if (range.startRow !== range.endRow || range.startCol !== range.endCol) return { range, filtered: false }
+
 	const { row, col } = selection.active
-	const single = range.startRow === range.endRow && range.startCol === range.endCol
+	const filter = filterAt(layout, row, col)
 
-	if (single) {
-		const filter = filterAt(layout, row, col)
+	if (filter !== null) return { range: filter.range, filtered: true }
 
-		if (filter !== null) return { range: filter.range, header: true, filtered: true }
-	}
+	return { range: await model.session.query("dataRegion", { sheet, row, col }), filtered: false }
+}
 
-	const region = single ? await model.session.query("dataRegion", { sheet, row, col }) : range
-	const header = guessHeader(region, (r, c) => {
-		const found = model.entry(sheet, r, c)
+// Those cells and whether their first row is a header, guessed from the first two rows wherever the grid is scrolled
+// to. Rejects when they cannot be read: guessing without them would sort the header into the data.
+export async function sortTarget(model: SheetGridModel): Promise<SortTarget | null> {
+	const { sheet } = model.getSnapshot()
+	const found = await sortRange(model)
 
-		if (found === null) return { kind: "empty", style: 0 }
+	if (found === null) return null
+
+	const { range, filtered } = found
+
+	if (filtered) return { range, header: true, filtered }
+	if (range.endRow <= range.startRow) return { range, header: false, filtered }
+
+	const cell = await model.loadRange(sheet, {
+		...range,
+		endRow: range.startRow + 1,
+		endCol: Math.min(range.endCol, range.startCol + GUESSED_COLUMNS - 1)
+	})
+	const header = guessHeader(range, (r, c) => {
+		const entry = cell(r, c)
+
+		if (entry === null) return { kind: "empty", style: 0 }
 
 		return {
-			kind: headerCellKind(found.tile.flags[found.entry] ?? 0, entryText(found.tile, found.entry)),
-			style: found.tile.styles[found.entry] ?? 0
+			kind: headerCellKind(entry.tile.flags[entry.entry] ?? 0, entryText(entry.tile, entry.entry)),
+			style: entry.tile.styles[entry.entry] ?? 0
 		}
 	})
 
-	return { range: region, header, filtered: false }
+	return { range, header, filtered }
 }
 
-// Sort A to Z (Z to A) by the active cell's column. False when the selection is several ranges.
+// Sort A to Z (Z to A) by the active cell's column. False when the selection is several ranges. Nothing is sorted when
+// the cells it needs cannot be read (the grid shows why the sheet does not answer).
 export async function quickSort(model: SheetGridModel, descending: boolean): Promise<boolean> {
-	const target = await sortTarget(model)
+	// As they are now: the user may move on while the target is read.
+	const { sheet, selection } = model.getSnapshot()
+	let target: SortTarget | null
+
+	try {
+		target = await sortTarget(model)
+	} catch {
+		return true
+	}
 
 	if (target === null) return false
-
-	const { sheet, selection } = model.getSnapshot()
 
 	send(model, {
 		type: "sort.apply",
@@ -64,19 +92,26 @@ export async function quickSort(model: SheetGridModel, descending: boolean): Pro
 	return true
 }
 
-// Opens the custom sort dialog over the target. False when the selection is several ranges.
+// Opens the custom sort dialog over the target. False when the selection is several ranges. It opens on the sheet it
+// was asked for only (the dialog sorts the sheet shown), and not when the cells it needs cannot be read.
 export async function openCustomSort(model: SheetGridModel): Promise<boolean> {
-	const target = await sortTarget(model)
+	const { sheet, selection } = model.getSnapshot()
+	let target: SortTarget | null
+
+	try {
+		target = await sortTarget(model)
+	} catch {
+		return true
+	}
 
 	if (target === null) return false
-
-	const { col } = model.getSnapshot().selection.active
+	if (model.getSnapshot().sheet !== sheet) return true
 
 	setSortFilterOpen(model, {
 		type: "sort",
 		range: target.range,
 		header: target.header,
-		key: Math.min(Math.max(col, target.range.startCol), target.range.endCol)
+		key: Math.min(Math.max(selection.active.col, target.range.startCol), target.range.endCol)
 	})
 
 	return true
@@ -94,7 +129,7 @@ export async function toggleFilter(model: SheetGridModel): Promise<boolean> {
 		return true
 	}
 
-	const target = await sortTarget(model)
+	const target = await sortRange(model)
 
 	if (target === null) return false
 

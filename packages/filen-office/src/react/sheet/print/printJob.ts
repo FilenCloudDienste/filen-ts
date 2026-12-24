@@ -1,11 +1,4 @@
-import {
-	tileKey,
-	type SheetAbortSignal,
-	type SheetId,
-	type SheetLayout,
-	type SheetRenderStyle,
-	type SheetTile
-} from "../../../core/sheet/protocol"
+import { type SheetAbortSignal, type SheetLayout, type SheetRenderStyle, type SheetTile } from "../../../core/sheet/protocol"
 // The query names these modules declare (print.tiles): types only, nothing of theirs runs from here.
 import type {} from "../../../core/sheet/session"
 import type { HeaderFooterValues } from "../../../core/sheet/print/headerFooter"
@@ -64,44 +57,11 @@ import type { TimelineText } from "../../../core/xlsx/slicers/periods"
 // sheet's objects (pictures, shapes, charts) and shown notes placed by their anchors and clipped at the page's edge,
 // and its header and footer pictures.
 //
-// Tiles a page needs and the grid does not hold are asked of the session and put in the grid model's own cache, as if
-// the grid had fetched them: the session holds every tile it answered until its client releases it, and the cache's
-// eviction releases them like any other (a release of our own could race a fetch of the grid's for the same tile).
-// Styles the answer brings reach the model the same way. A page itself is drawn from a model of its own holding the
-// tiles as printed (errors as the sheet prints them, black and white), which never releases anything.
+// Tiles a page needs and the grid does not hold go through the grid model's own cache (SheetGridModel.load). A page
+// itself is drawn from a model of its own holding the tiles as printed (errors as the sheet prints them, black and
+// white), which never releases anything.
 
-// --- Tiles and the page's own model ---
-
-async function holdTiles(model: SheetGridModel, sheet: SheetId, coordinates: readonly number[]): Promise<SheetTile[]> {
-	const missing: number[] = []
-	const out: SheetTile[] = []
-
-	for (let i = 0; i + 1 < coordinates.length; i += 2) {
-		const tileRow = coordinates[i] ?? 0
-		const tileCol = coordinates[i + 1] ?? 0
-		const held = model.tiles.peek(tileKey(sheet, tileRow, tileCol))
-
-		if (held === undefined) missing.push(tileRow, tileCol)
-		else out.push(held)
-	}
-
-	if (missing.length === 0) return out
-
-	const answer = await model.session.tiles(sheet, Uint32Array.from(missing))
-
-	if (answer.styles !== undefined)
-		model.apply({ state: model.getSnapshot().state, patches: [], invalidated: [], layouts: [], styles: answer.styles })
-
-	for (const tile of answer.tiles) {
-		const key = tileKey(tile.sheet, tile.tileRow, tile.tileCol)
-
-		out.push(model.tiles.peek(key) ?? tile)
-
-		if (!model.tiles.has(key)) model.tiles.put(tile)
-	}
-
-	return out
-}
+// --- The page's own model ---
 
 // The highest render style index the tiles and the sheet's rows and columns use.
 function highestStyle(tiles: readonly SheetTile[], layout: SheetLayout): number {
@@ -427,7 +387,7 @@ function turn(): Promise<void> {
 const knownStyles = new WeakMap<PrintJob, number>()
 
 // A large page's cells drawn slice by slice (printSlices.ts): tiles through print.tiles, which holds nothing for the
-// grid; the styles they bring reach the grid model as holdTiles's do.
+// grid; the styles they bring are applied to the grid model.
 async function slicedCells(options: PrintRenderOptions, sheet: PrintJobSheet, page: PrintPage, index: number, id: string): Promise<string> {
 	const { job } = options
 	const model = job.model
@@ -512,7 +472,7 @@ export async function renderPrintPage(options: PrintRenderOptions, index: number
 		return placedPage({ ...common, model: job.model, page: found.page, over }, pageView(found.sheet, found.page), cells)
 	}
 
-	const tiles = await holdTiles(job.model, found.sheet.sheet, coordinates)
+	const tiles = await job.model.load(found.sheet.sheet, coordinates)
 	// Drawn in the turn the tiles landed: no frame of the grid evicts them first.
 	const model = pageModel(job.model, found.sheet, tiles)
 	const svg = printPageSvg({ ...common, model, page: found.page, measure: job.measure, over })

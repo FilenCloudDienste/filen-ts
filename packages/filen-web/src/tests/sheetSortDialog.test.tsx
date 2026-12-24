@@ -20,7 +20,12 @@ const RANGE = { startRow: 0, startCol: 0, endRow: 5, endCol: 2 }
 function renderSort(query: (...args: unknown[]) => Promise<unknown> = () => Promise.reject(new Error("no session"))) {
 	const run = vi.fn<(command: SheetCommand) => void>()
 	// No header texts: every column goes by its letter.
-	const model = { getSnapshot: () => ({ sheet: 3 }), entry: () => null, session: { query } } as unknown as SheetGridModel
+	const model = {
+		getSnapshot: () => ({ sheet: 3 }),
+		entry: () => null,
+		loadRange: () => Promise.resolve(() => null),
+		session: { query }
+	} as unknown as SheetGridModel
 
 	render(
 		<SortDialog

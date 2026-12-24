@@ -19,6 +19,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { setSortFilterOpen, type SortFilterOpen } from "@/features/spreadsheet/data/sortFilterState"
 import { listLabel, lookValue, looksOfKind, type LookPick } from "@/features/spreadsheet/data/cellLooks.logic"
 import { LookLabel } from "@/features/spreadsheet/data/cellLooks"
+import { headerNames, NAMED_COLUMNS } from "@/features/spreadsheet/data/headerCells"
 import { useCustomLists } from "@/features/spreadsheet/fill/customLists"
 
 // Excel's Sort dialog: levels (sort by a column, then by the next where it ties, up to 64), each on the cells' values
@@ -88,12 +89,13 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 	const customLists = useCustomLists(state => state.lists)
 	// The lists a sort can take (one whose items a saved sort state cannot hold is left out).
 	const lists = [...DEFAULT_FILL_LISTS.lists, ...customLists].filter(items => !sortByProblem({ kind: "list", items }))
-	// The header row's texts at open (what a column is called while the first row is a header).
-	const [names] = useState(() => {
+	// The header row's texts at open (what a column is called while the first row is a header): those the grid holds, then
+	// all of them once its tiles are read.
+	const [names, setNames] = useState<ReadonlyMap<number, string>>(() => {
 		const { sheet } = model.getSnapshot()
 		const out = new Map<number, string>()
 
-		for (let col = range.startCol; col <= Math.min(range.endCol, range.startCol + 1023); col++) {
+		for (let col = range.startCol; col <= Math.min(range.endCol, range.startCol + NAMED_COLUMNS - 1); col++) {
 			const found = model.entry(sheet, range.startRow, col)
 			const text = found === null ? "" : entryText(found.tile, found.entry)
 
@@ -173,6 +175,22 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 			live = false
 		}
 	}, [wanted, looksOf, model, range, columns, header])
+
+	useEffect(() => {
+		let live = true
+
+		void headerNames(model, model.getSnapshot().sheet, range).then(
+			found => {
+				if (live) setNames(held => (found.size > held.size ? found : held))
+			},
+			// The columns go by their letters.
+			() => undefined
+		)
+
+		return () => {
+			live = false
+		}
+	}, [model, range])
 
 	// A values level's order: ascending, descending, or a custom list's order either way.
 	const orderOptions = [

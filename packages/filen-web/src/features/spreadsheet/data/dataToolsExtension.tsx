@@ -5,6 +5,7 @@ import {
 	TABLE_STYLE_GROUPS,
 	type SheetCommand,
 	type SheetFileKind,
+	type SheetId,
 	type SheetRange,
 	type SheetRefusal,
 	type SheetTableLayout
@@ -28,8 +29,9 @@ import {
 	ResizeTableDialog,
 	TextToColumnsDialog
 } from "@/features/spreadsheet/data/dataToolsDialogs"
-import { AdvancedFilterDialog, ConsolidateDialog, SubtotalDialog } from "@/features/spreadsheet/data/dataSummaryDialogs"
-import { sortTarget } from "@/features/spreadsheet/data/sortCommands"
+import { AdvancedFilterDialog, ConsolidateDialog, SubtotalDialog, type SummaryKey } from "@/features/spreadsheet/data/dataSummaryDialogs"
+import { headerNames } from "@/features/spreadsheet/data/headerCells"
+import { sortRange, sortTarget } from "@/features/spreadsheet/data/sortCommands"
 import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 
 // Excel's Data Tools in the sheet view: Remove duplicates and Text to columns (Data tab), Format as table (Home tab,
@@ -52,11 +54,7 @@ type Open =
 	| { readonly type: "toRange"; readonly row: number; readonly col: number }
 	| { readonly type: "resize"; readonly row: number; readonly col: number; readonly range: SheetRange }
 	| { readonly type: "subtotal"; readonly range: SheetRange; readonly names: ReadonlyMap<number, string> }
-	| {
-			readonly type: "consolidate"
-			readonly at: { readonly row: number; readonly col: number }
-			readonly initial: { readonly sheet: number; readonly range: SheetRange } | null
-	  }
+	| { readonly type: "consolidate"; readonly at: { readonly row: number; readonly col: number } }
 	| { readonly type: "advancedFilter"; readonly list: SheetRange | null }
 
 const STYLE_GROUP_KEYS = {
@@ -65,8 +63,10 @@ const STYLE_GROUP_KEYS = {
 	dark: "previewSheetTableStyleDark"
 } as const
 
-// The cells a dialog reads to label and preview: at most this many.
-const SAMPLED = 1024
+// The rows Text to columns looks for samples in, how many it reads at a time, and the samples it takes.
+const SAMPLED_ROWS = 1024
+const SAMPLED_STEP = 64
+const SAMPLES = 16
 
 export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsOptions): SheetBodyExtension {
 	const { t } = useTranslation(["preview", "common"])
@@ -115,10 +115,11 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 		)
 	}
 
-	function cellText(row: number, col: number): string {
-		const found = model.entry(model.getSnapshot().sheet, row, col)
-
-		return found === null ? "" : entryText(found.tile, found.entry)
+	// Opens a dialog over what was read of `sheet`, unless another sheet is shown by now (a dialog acts on the one shown).
+	function show(sheet: SheetId, next: Open): void {
+		if (model.getSnapshot().sheet === sheet) {
+			setOpen(next)
+		}
 	}
 
 	// The data Remove duplicates and Format as table take: the table the active cell is in, else the selection or the
@@ -137,6 +138,7 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 	}
 
 	async function openDuplicates(): Promise<void> {
+		const { sheet } = model.getSnapshot()
 		const target = await dataTarget()
 
 		if (target === null) {
@@ -145,13 +147,9 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 			return
 		}
 
-		const names = new Map<number, string>()
+		const names = await headerNames(model, sheet, target.range)
 
-		for (let col = target.range.startCol; col <= Math.min(target.range.endCol, target.range.startCol + SAMPLED - 1); col++) {
-			names.set(col, cellText(target.range.startRow, col))
-		}
-
-		setOpen({ type: "duplicates", range: target.range, header: target.header, names })
+		show(sheet, { type: "duplicates", range: target.range, header: target.header, names })
 	}
 
 	async function openSplit(): Promise<void> {
@@ -173,20 +171,28 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 						endCol: range.startCol
 					}))
 				: range
+		const last = Math.min(column.endRow, column.startRow + SAMPLED_ROWS - 1)
 		const samples: string[] = []
 
-		for (let row = column.startRow; row <= column.endRow && row < column.startRow + SAMPLED && samples.length < 16; row++) {
-			const value = cellText(row, column.startCol)
+		for (let from = column.startRow; from <= last && samples.length < SAMPLES; from += SAMPLED_STEP) {
+			const to = Math.min(last, from + SAMPLED_STEP - 1)
+			const cell = await model.loadRange(sheet, { ...column, startRow: from, endRow: to })
 
-			if (value !== "") {
-				samples.push(value)
+			for (let row = from; row <= to && samples.length < SAMPLES; row++) {
+				const found = cell(row, column.startCol)
+				const value = found === null ? "" : entryText(found.tile, found.entry)
+
+				if (value !== "") {
+					samples.push(value)
+				}
 			}
 		}
 
-		setOpen({ type: "split", range: column, samples })
+		show(sheet, { type: "split", range: column, samples })
 	}
 
 	async function openSubtotal(): Promise<void> {
+		const { sheet } = model.getSnapshot()
 		const target = await dataTarget()
 
 		if (target === null || target.range.endRow <= target.range.startRow) {
@@ -195,31 +201,20 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 			return
 		}
 
-		const names = new Map<number, string>()
+		const names = await headerNames(model, sheet, target.range)
 
-		for (let col = target.range.startCol; col <= Math.min(target.range.endCol, target.range.startCol + SAMPLED - 1); col++) {
-			names.set(col, cellText(target.range.startRow, col))
-		}
-
-		setOpen({ type: "subtotal", range: target.range, names })
+		show(sheet, { type: "subtotal", range: target.range, names })
 	}
 
 	function openConsolidate(): void {
-		const { sheet, selection } = model.getSnapshot()
-		const range = selection.ranges.length === 1 ? selection.ranges[0] : undefined
-		const single = range === undefined || (range.startRow === range.endRow && range.startCol === range.endCol)
-
-		setOpen({
-			type: "consolidate",
-			at: selection.active,
-			initial: single ? null : { sheet, range }
-		})
+		setOpen({ type: "consolidate", at: model.getSnapshot().selection.active })
 	}
 
 	async function openAdvancedFilter(): Promise<void> {
-		const target = await sortTarget(model)
+		const { sheet } = model.getSnapshot()
+		const target = await sortRange(model)
 
-		setOpen({ type: "advancedFilter", list: target?.range ?? null })
+		show(sheet, { type: "advancedFilter", list: target?.range ?? null })
 	}
 
 	// Flash fill: the column of the active cell, over the data around it.
@@ -254,7 +249,7 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 			return
 		}
 
-		setOpen({ type: "table", range: target.range, header: target.header })
+		show(snapshot.sheet, { type: "table", range: target.range, header: target.header })
 	}
 
 	async function removeDuplicates(range: SheetRange, header: boolean, columns: number[]): Promise<void> {
@@ -278,32 +273,51 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 		})
 	}
 
+	// What the inserted rows are called: totals for a sum, else by the function (counting numbers is a count too).
+	function subtotalLabels(summary: SummaryKey): { group: string; grand: string } {
+		if (summary === "previewSheetSummarySum") {
+			return { group: t("previewSheetSubtotalGroupLabel"), grand: t("previewSheetSubtotalGrandLabel") }
+		}
+
+		const name = t(summary === "previewSheetSummaryCountNumbers" ? "previewSheetSummaryCount" : summary)
+
+		return {
+			group: t("previewSheetSubtotalFunctionGroupLabel", { function: name }),
+			grand: t("previewSheetSubtotalFunctionGrandLabel", { function: name })
+		}
+	}
+
 	function close(): void {
 		setOpen(null)
+	}
+
+	// A dialog whose cells cannot be read does not open (the grid shows why the sheet does not answer).
+	function start(opening: Promise<void>): void {
+		opening.catch(() => undefined)
 	}
 
 	const usable = canEdit
 	const ribbon = usable
 		? {
 				removeDuplicates: () => {
-					void openDuplicates()
+					start(openDuplicates())
 				},
 				textToColumns: () => {
-					void openSplit()
+					start(openSplit())
 				},
 				flashFill: () => {
 					void flashFill()
 				},
 				...(!text && {
 					subtotal: () => {
-						void openSubtotal()
+						start(openSubtotal())
 					},
 					consolidate: openConsolidate,
 					advancedFilter: () => {
-						void openAdvancedFilter()
+						start(openAdvancedFilter())
 					},
 					formatAsTable: () => {
-						void openTable()
+						start(openTable())
 					}
 				})
 			}
@@ -423,14 +437,14 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 						close()
 						send({ type: "data.removeSubtotals", sheet, range: open.range })
 					}}
-					onApply={choice => {
+					onApply={(choice, summary) => {
 						close()
 						send({
 							type: "data.subtotal",
 							sheet,
 							range: open.range,
 							...choice,
-							labels: { group: t("previewSheetSubtotalGroupLabel"), grand: t("previewSheetSubtotalGrandLabel") }
+							labels: subtotalLabels(summary)
 						})
 					}}
 				/>
@@ -442,7 +456,6 @@ export function useSheetDataTools({ grid, kind, canEdit, text }: SheetDataToolsO
 					sheets={grid.sheets}
 					sheet={sheet}
 					at={open.at}
-					initial={open.initial}
 					onClose={close}
 					onApply={choice => {
 						close()

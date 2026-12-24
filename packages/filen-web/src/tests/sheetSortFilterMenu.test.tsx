@@ -50,7 +50,7 @@ function fixture(kind: "xlsx" | "csv", layout: SheetLayout | null = null, filter
 		kind,
 		session: { query: vi.fn().mockResolvedValue(region) },
 		getSnapshot: () => ({ sheet: 1, selection, layout }),
-		entry: (_sheet: number, row: number) => (row === 0 ? { tile, entry: 0 } : { tile, entry: 1 }),
+		loadRange: () => Promise.resolve((row: number) => (row === 0 ? { tile, entry: 0 } : { tile, entry: 1 })),
 		intent: vi.fn().mockResolvedValue({ state: "writable" }),
 		command
 	} as unknown as SheetGridModel

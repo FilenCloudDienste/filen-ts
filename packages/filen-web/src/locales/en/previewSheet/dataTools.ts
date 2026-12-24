@@ -88,7 +88,7 @@ export const previewSheetDataTools = {
 	previewSheetCreateTableBody: "Where is the data for your table?",
 	/** Create table dialog — the field holding the table's range */
 	previewSheetCreateTableRange: "Range",
-	/** Create table dialog — the range field does not hold a range */
+	/** Create table and Resize table dialogs, Advanced filter dialog (List range) — the field does not hold a range on the current sheet */
 	previewSheetCreateTableRangeInvalid: "Enter a range on this sheet, such as A1:D10.",
 	/** Create table dialog — the checkbox saying the first row names the columns */
 	previewSheetCreateTableHeaders: "My table has headers",
@@ -252,10 +252,14 @@ export const previewSheetDataTools = {
 	previewSheetSummaryVar: "Var",
 	/** Function name in the Subtotal and Consolidate dialogs — population variance */
 	previewSheetSummaryVarP: "Varp",
-	/** Label written into the sheet beside a group's subtotal; keep {value} (the group's value) as it is */
+	/** Label written into the sheet beside a group's sum (Subtotal's Sum function); keep {value} (the group's value) as it is */
 	previewSheetSubtotalGroupLabel: "{value} Total",
-	/** Label written into the sheet beside the grand total */
+	/** Label written into the sheet beside the sum of the whole list (Subtotal's Sum function) */
 	previewSheetSubtotalGrandLabel: "Grand Total",
+	/** Label written into the sheet beside a group's subtotal by another function, as "North Average"; keep {value} (single braces, the group's value) as it is; {{function}} is the function's name, as "Average", "Count" or "Max" */
+	previewSheetSubtotalFunctionGroupLabel: "{value} {{function}}",
+	/** Label written into the sheet beside the same function over the whole list, as "Grand Average"; {{function}} is the function's name, as "Average", "Count" or "Max" */
+	previewSheetSubtotalFunctionGrandLabel: "Grand {{function}}",
 	/** Toast — Subtotal needs a list with a header row and at least one row of data */
 	previewSheetSubtotalNeedsList: "Select a list with a header row and at least one row of data.",
 	/** Spreadsheet ribbon (Data tab) — opens the Consolidate dialog */
@@ -307,7 +311,7 @@ export const previewSheetDataTools = {
 	previewSheetAdvancedFilterCopyTo: "Copy to",
 	/** Advanced filter dialog — leave out rows that repeat an earlier one */
 	previewSheetAdvancedFilterUnique: "Unique records only",
-	/** Advanced filter dialog — a range field that does not read */
+	/** Advanced filter dialog — the Criteria range field does not hold a range; it may name any sheet of the workbook */
 	previewSheetAdvancedFilterRangeInvalid: "Enter a range on this workbook, such as A1:D20.",
 	/** Advanced filter dialog — the copy's place does not read */
 	previewSheetAdvancedFilterCopyToInvalid: "Enter a cell on this sheet, such as F1.",

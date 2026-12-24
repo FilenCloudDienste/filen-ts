@@ -24,7 +24,7 @@ import { parseNameBox } from "@/features/spreadsheet/lib/nameBox.logic"
 
 // Excel's Subtotal, Consolidate and Advanced Filter dialogs (Data tab).
 
-type SummaryKey =
+export type SummaryKey =
 	| "previewSheetSummarySum"
 	| "previewSheetSummaryCount"
 	| "previewSheetSummaryAverage"
@@ -109,7 +109,8 @@ export function SubtotalDialog({
 	range: SheetRange
 	names: ReadonlyMap<number, string>
 	onClose: () => void
-	onApply: (choice: SubtotalChoice) => void
+	// `summary`: the chosen function's name.
+	onApply: (choice: SubtotalChoice, summary: SummaryKey) => void
 	onRemoveAll: () => void
 }) {
 	const { t } = useTranslation(["preview", "common"])
@@ -150,12 +151,15 @@ export function SubtotalDialog({
 			}}
 			onSubmit={event => {
 				event.preventDefault()
-				onApply({
-					groupBy,
-					fn: SUBTOTAL_FUNCTIONS[fn] ?? 9,
-					columns: [...columns].sort((a, b) => a - b),
-					replace
-				})
+				onApply(
+					{
+						groupBy,
+						fn: SUBTOTAL_FUNCTIONS[fn] ?? 9,
+						columns: [...columns].sort((a, b) => a - b),
+						replace
+					},
+					SUMMARY_KEYS[fn] ?? "previewSheetSummarySum"
+				)
 			}}
 		>
 			<div className="flex flex-col gap-3">
@@ -258,7 +262,6 @@ export function ConsolidateDialog({
 	sheets,
 	sheet,
 	at,
-	initial,
 	onClose,
 	onApply
 }: {
@@ -266,15 +269,13 @@ export function ConsolidateDialog({
 	sheet: SheetId
 	// Where the result starts: the active cell.
 	at: { readonly row: number; readonly col: number }
-	// The selection, offered as the first reference.
-	initial: SheetReference | null
 	onClose: () => void
 	onApply: (choice: ConsolidateChoice) => void
 }) {
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
 	const [fn, setFn] = useState(0)
-	const [text, setText] = useState(() => (initial === null ? "" : referenceText(initial, sheets)))
+	const [text, setText] = useState("")
 	const [sources, setSources] = useState<readonly SheetReference[]>([])
 	const [topRow, setTopRow] = useState(false)
 	const [leftColumn, setLeftColumn] = useState(false)
@@ -508,7 +509,7 @@ export function AdvancedFilterDialog({
 							setListText(event.target.value)
 						}}
 					/>
-					{range === null ? <p className="text-sm text-destructive">{t("previewSheetAdvancedFilterRangeInvalid")}</p> : null}
+					{range === null ? <p className="text-sm text-destructive">{t("previewSheetCreateTableRangeInvalid")}</p> : null}
 				</div>
 				<div className="flex flex-col gap-2">
 					<Label htmlFor={`${id}-criteria`}>{t("previewSheetAdvancedFilterCriteria")}</Label>

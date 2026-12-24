@@ -198,6 +198,9 @@ export const TEXT_KINDS: ReadonlySet<SheetFileKind> = new Set(["csv", "tsv", "ta
 // A refused command and what it was, for the app's message (or, for a refusal that asks the user, its question).
 export type SheetGridRefusalHandler = (refusal: SheetRefusal, command: SheetCommand | "undo" | "redo") => void
 
+// A cell read from loaded tiles: its entry in its tile, null for an empty cell.
+export type SheetCellReader = (row: number, col: number) => { readonly tile: SheetTile; readonly entry: number } | null
+
 export interface SheetGridModelOptions {
 	readonly source: SheetReadSource
 	// What edits go through; without it the grid only reads (commands, undo and redo are refused as read-only).
@@ -340,7 +343,8 @@ export class SheetGridModel {
 	} | null = null
 	private draft: GridResizeDraft | null = null
 	private sizeLayer: SheetGridSizes | null = null
-	// Row and column shifts of the steps the session can undo and redo, for the size layer to follow back.
+	private readonly shiftListeners = new Set<(sheet: SheetId, shift: SheetGridShift) => void>()
+	// Row and column shifts of the steps the session can undo and redo, for what follows them (the size layer, onShift).
 	private readonly shifts: { undo: (SheetShiftStep | null)[]; redo: (SheetShiftStep | null)[] } = { undo: [], redo: [] }
 	// The open history group: where its steps start in shifts.undo, and the redo shifts its first step set aside.
 	private historyGroup: { readonly from: number; readonly redo: (SheetShiftStep | null)[] } | null = null
@@ -428,6 +432,16 @@ export class SheetGridModel {
 		}
 	}
 
+	// Rows or columns shifted by an edit, an undo or a redo made through the grid, called right after its change: what
+	// the app keeps at a cell moves with it. Returns the detach.
+	onShift(listener: (sheet: SheetId, shift: SheetGridShift) => void): () => void {
+		this.shiftListeners.add(listener)
+
+		return () => {
+			this.shiftListeners.delete(listener)
+		}
+	}
+
 	// What the cells layer draws from (tiles, styles, layouts, pending entries, show formulas) may have changed since
 	// this last moved: a frame draws the cells again only then (or when its own inputs moved). Every repaint() moves
 	// it; only a change the caller knows touches none of it (a selection move, the entry's text) leaves it.
@@ -475,6 +489,7 @@ export class SheetGridModel {
 		this.disposed = true
 		this.listeners.clear()
 		this.painters.clear()
+		this.shiftListeners.clear()
 	}
 
 	// --- Reads for painting ---
@@ -792,6 +807,71 @@ export class SheetGridModel {
 				this.sheetFailed(sheet, error)
 			}
 		)
+	}
+
+	// Tiles read outside a frame (a page printed, a list's header row): those held as they are, the others asked of the
+	// session and cached as if the grid had fetched them. The session holds every tile it answered until its client
+	// releases it, and the cache's eviction releases them like any other (a release of the caller's own could race a
+	// fetch of the grid's for the same tile). A tile the grid is fetching itself is left to that fetch to cache, which
+	// follows the changes made meanwhile.
+	async load(sheet: SheetId, coordinates: readonly number[]): Promise<SheetTile[]> {
+		const missing: number[] = []
+		const out: SheetTile[] = []
+
+		for (let i = 0; i + 1 < coordinates.length; i += 2) {
+			const tileRow = coordinates[i] ?? 0
+			const tileCol = coordinates[i + 1] ?? 0
+			const held = this.tiles.peek(tileKey(sheet, tileRow, tileCol))
+
+			if (held === undefined) missing.push(tileRow, tileCol)
+			else out.push(held)
+		}
+
+		if (missing.length === 0) return out
+
+		const answer = await this.session.tiles(sheet, Uint32Array.from(missing))
+		const cached: number[] = []
+
+		if (answer.styles !== undefined) this.appendStyles(answer.styles)
+
+		for (const tile of answer.tiles) {
+			const key = tileKey(tile.sheet, tile.tileRow, tile.tileCol)
+			const held = this.tiles.peek(key)
+
+			out.push(held ?? tile)
+
+			if (held !== undefined || this.inFlight.has(key)) continue
+
+			this.tiles.put(tile)
+			cached.push(key)
+		}
+
+		this.fitter.arrived(cached)
+
+		return out
+	}
+
+	// A range's cells whether or not they are held: a lookup over their tiles, loaded where they are not (null: an empty
+	// cell). It answers from the tiles as they were read, whatever the cache drops later. Rejects when the session has
+	// no such tiles, so a cell that could not be read never passes for an empty one.
+	async loadRange(sheet: SheetId, range: SheetRange): Promise<SheetCellReader> {
+		const coordinates: number[] = []
+
+		for (let tileRow = tileRowOf(range.startRow); tileRow <= tileRowOf(range.endRow); tileRow++)
+			for (let tileCol = tileColOf(range.startCol); tileCol <= tileColOf(range.endCol); tileCol++) coordinates.push(tileRow, tileCol)
+
+		const loaded = await this.load(sheet, coordinates)
+
+		if (loaded.length * 2 < coordinates.length) throw new Error("The sheet's cells could not be read")
+
+		const tiles = new Map(loaded.map(tile => [tileKey(tile.sheet, tile.tileRow, tile.tileCol), tile]))
+
+		return (row, col) => {
+			const tile = tiles.get(cellTileKey(sheet, row, col))
+			const entry = tile === undefined ? -1 : entryOf(tile, row, col)
+
+			return tile === undefined || entry < 0 ? null : { tile, entry }
+		}
 	}
 
 	private appendStyles(append: SheetStyleAppend): void {
@@ -1542,13 +1622,18 @@ export class SheetGridModel {
 	}
 
 	private follow(step: SheetShiftStep | null, revert: boolean): void {
-		const layer = this.sizeLayer
+		if (step === null) return
 
-		if (step === null || layer === null || !this.keepsSizes()) return
-
+		const layer = this.keepsSizes() ? this.sizeLayer : null
 		const shifts = revert ? [...step.shifts].reverse() : step.shifts
 
-		for (const { sheet, ...shift } of shifts) layer.follow(sheet, { ...shift, revert })
+		for (const { sheet, ...rest } of shifts) {
+			const shift: SheetGridShift = { ...rest, revert }
+
+			layer?.follow(sheet, shift)
+
+			for (const listener of this.shiftListeners) listener(sheet, shift)
+		}
 	}
 
 	// `moves`: the selection moves counted when the command was sent.
