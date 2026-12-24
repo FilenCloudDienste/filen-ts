@@ -578,9 +578,12 @@ export function CommentThreads<C extends ThreadComment>({
 	const [list, setList] = useState<HTMLElement | null>(null)
 	const [scroller, setScroller] = useState<HTMLElement | null>(null)
 	const viewport = useElementSize(list)
-	const [scroll, setScroll] = useState(0)
+	// The list's scroll offset with the element it was read from: the list unmounts while a thread is open, the pane is
+	// closed or the threads are read, and the next one starts at the top.
+	const [scrolled, setScrolled] = useState<{ readonly element: HTMLElement | null; readonly top: number }>({ element: null, top: 0 })
+	const scroll = scrolled.element === list ? scrolled.top : 0
 	const [posting, setPosting] = useState(false)
-	// The thread last opened from its row.
+	// The thread shown, when it was opened from its row.
 	const [clicked, setClicked] = useState<string | undefined>(undefined)
 	const want = useRef<FocusWant | null>(null)
 	const listElement = useRef<HTMLElement | null>(null)
@@ -642,6 +645,10 @@ export function CommentThreads<C extends ThreadComment>({
 		row.scrollIntoView({ block: "nearest" })
 		focusSettled(row)
 	})
+
+	// The row's opening ends once its thread is not shown (another one or the list is, its thread is gone, the pane is
+	// closed): shown again by a selection on the page, an undo or the pane opening, it takes no focus.
+	if (clicked !== undefined && (!open || opened?.root.id !== clicked)) setClicked(undefined)
 
 	if (!open) return null
 
@@ -809,11 +816,12 @@ export function CommentThreads<C extends ThreadComment>({
 					}}
 					className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto p-1 [contain:content]"
 					onScroll={event => {
-						const top = event.currentTarget.scrollTop
+						const element = event.currentTarget
+						const top = element.scrollTop
 
 						cancelAnimationFrame(frame.current)
 						frame.current = requestAnimationFrame(() => {
-							setScroll(top)
+							setScrolled({ element, top })
 						})
 					}}
 					onClick={event => {

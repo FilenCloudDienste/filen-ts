@@ -138,6 +138,53 @@ function first(elements: readonly HTMLElement[]): HTMLElement {
 	return element
 }
 
+// 60 threads, `Note 0` to `Note 59`: more than the list draws at once.
+const LONG = Array.from({ length: 60 }, (_, k) => thread(0, 100 + k, `Note ${String(k)}`))
+
+function drawnRows(): HTMLElement[] {
+	return within(screen.getByRole("list", { name: "Comment threads in this document" })).getAllByRole("button")
+}
+
+// Scrolls the thread list until `text` is drawn.
+async function scrollListTo(top: number, text: RegExp): Promise<void> {
+	const scroller = screen.getByRole("list", { name: "Comment threads in this document" }).parentElement
+
+	if (scroller === null) throw new Error("no scroller")
+
+	scroller.scrollTop = top
+	fireEvent.scroll(scroller)
+	await screen.findByRole("button", { name: text })
+}
+
+// A changed scrollTop is followed by a scroll event in the next frame, as in a browser. Returns the undo.
+function scrollEvents(): () => void {
+	const own = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")
+
+	if (own === undefined) throw new Error("no scrollTop")
+
+	Object.defineProperty(Element.prototype, "scrollTop", {
+		configurable: true,
+		get(this: Element) {
+			return own.get?.call(this) as number
+		},
+		set(this: Element, top: number) {
+			const before = this.scrollTop
+
+			own.set?.call(this, top)
+
+			if (this.scrollTop !== before) {
+				requestAnimationFrame(() => {
+					fireEvent.scroll(this)
+				})
+			}
+		}
+	})
+
+	return () => {
+		Object.defineProperty(Element.prototype, "scrollTop", own)
+	}
+}
+
 describe("PDF comments panel", () => {
 	it("lists threads with author, page, replies and state; a window of a 1,000-thread document", async () => {
 		const threads: PdfCommentThread[] = [
@@ -308,6 +355,153 @@ describe("PDF comments panel", () => {
 		})
 		expect(screen.getByText("Brand new")).toBeTruthy()
 		outside.remove()
+	})
+
+	it("a selection on the page takes no focus either for a thread opened from its row before", async () => {
+		const outside = document.createElement("button")
+
+		document.body.append(outside)
+
+		const { props, view } = panel([thread(0, 3, "Zero"), thread(4, 11, "Eleven")])
+
+		fireEvent.click(await screen.findByRole("button", { name: /: Zero, Page 1$/u }))
+		await waitFor(() => {
+			expect(document.activeElement?.textContent).toContain("Zero")
+		})
+
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				selected={{ page: 4, id: 11 }}
+			/>
+		)
+		await screen.findByText("Eleven")
+		outside.focus()
+
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				selected={{ page: 0, id: 3 }}
+			/>
+		)
+		await screen.findByText("Zero")
+		expect(document.activeElement).toBe(outside)
+		outside.remove()
+	})
+
+	it("a deleted thread opened from its row takes no focus when undo brings it back", async () => {
+		const outside = document.createElement("button")
+
+		document.body.append(outside)
+
+		const threads = [thread(0, 3, "Zero"), thread(4, 11, "Eleven")]
+		const { props, view } = panel(threads)
+
+		fireEvent.click(await screen.findByRole("button", { name: /: Zero, Page 1$/u }))
+		await waitFor(() => {
+			expect(document.activeElement?.textContent).toContain("Zero")
+		})
+		outside.focus()
+
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				threads={threads.slice(1)}
+			/>
+		)
+		await screen.findByRole("list")
+
+		view.rerender(<PdfCommentsPanel {...props} />)
+		await screen.findByRole("button", { name: "All comments" })
+		await screen.findByText("Zero")
+		expect(document.activeElement).toBe(outside)
+		outside.remove()
+	})
+
+	it("a comment begun on the page keeps focus in its field, over a thread opened from its row before the pane closed", async () => {
+		const { props, view } = panel([thread(0, 3, "Zero"), thread(4, 11, "Eleven")])
+
+		fireEvent.click(await screen.findByRole("button", { name: /: Zero, Page 1$/u }))
+		await waitFor(() => {
+			expect(document.activeElement?.textContent).toContain("Zero")
+		})
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				open={false}
+			/>
+		)
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				composing
+				onPost={() => Promise.resolve(null)}
+			/>
+		)
+		await screen.findByText("Zero")
+
+		// It stays there once the thread has settled.
+		await act(() => new Promise(resolve => setTimeout(resolve, 100)))
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Add a comment" }))
+	})
+
+	it("a scrolled list closed and opened again draws its first threads", async () => {
+		const { props, view } = panel(LONG)
+
+		await scrollListTo(3000, /: Note 42, Page 1$/u)
+		expect(screen.queryByRole("button", { name: /: Note 0, Page 1$/u })).toBeNull()
+
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				open={false}
+			/>
+		)
+		view.rerender(<PdfCommentsPanel {...props} />)
+
+		expect(first(drawnRows()).getAttribute("aria-label")).toMatch(/: Note 0, Page 1$/u)
+	})
+
+	it("a short list read after a scrolled long one draws all its threads", async () => {
+		const { props, view } = panel(LONG)
+
+		await scrollListTo(3000, /: Note 42, Page 1$/u)
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				threads={[]}
+				loaded={false}
+			/>
+		)
+		view.rerender(
+			<PdfCommentsPanel
+				{...props}
+				threads={LONG.slice(0, 5)}
+			/>
+		)
+
+		expect(drawnRows()).toHaveLength(5)
+	})
+
+	it("All comments focuses the thread's row, far down the list", async () => {
+		const restore = scrollEvents()
+
+		try {
+			panel(LONG)
+			await scrollListTo(3000, /: Note 42, Page 1$/u)
+			fireEvent.click(screen.getByRole("button", { name: /: Note 42, Page 1$/u }))
+			fireEvent.click(await screen.findByRole("button", { name: "All comments" }))
+
+			await waitFor(() => {
+				expect(document.activeElement?.getAttribute("aria-label")).toMatch(/: Note 42, Page 1$/u)
+			})
+
+			// It stays there once the list has settled.
+			await act(() => new Promise(resolve => setTimeout(resolve, 100)))
+			expect(document.activeElement?.getAttribute("aria-label")).toMatch(/: Note 42, Page 1$/u)
+		} finally {
+			restore()
+		}
 	})
 
 	it("shows text as text, never as markup", async () => {
