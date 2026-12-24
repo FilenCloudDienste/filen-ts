@@ -2,12 +2,13 @@
 
 import "@/tests/support/officeKeys"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
 import { slideRef, type DeckOp, type SlideMediaInfo } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection, noteMediaDuration } from "@filen/office/react/presentation"
 import { exposeRangePort } from "@/lib/media/rangePort"
+import { fragmentedMp4 } from "@/tests/support/fragmentedMp4"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { OfficeRibbon } from "@/features/office/components/ribbon/officeRibbon"
 import { distinctShapeNames } from "@/features/presentation/components/ribbon/animations"
@@ -322,6 +323,22 @@ describe("the Editing and Bookmarks groups", () => {
 		expect(ops).toEqual([{ family: "mediaTiming", kind: "removeBookmark", target: { slide: ref, id: 4 }, name: "Chorus" }])
 	})
 
+	it("gives focus back to the slide after removing a bookmark", async () => {
+		ribbon(videoGroups, [layerOf(4, VIDEO)], [4])
+
+		const slide = document.body.appendChild(document.createElement("button"))
+
+		slide.focus()
+		fireEvent.click(within(commands()).getByRole("button", { name: "Remove bookmark" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Chorus (4 s)" }))
+		await waitFor(() => {
+			expect(document.querySelector('[role="menu"]')).toBeNull()
+			expect(document.activeElement).toBe(slide)
+		})
+
+		slide.remove()
+	})
+
 	it("shows its commands off in an OpenDocument deck, saying why", () => {
 		ribbon(videoGroups, [layerOf(4, VIDEO)], [4], { ...INFO, format: "odp" })
 
@@ -414,6 +431,27 @@ describe("a clip's length", () => {
 		junk.set(new TextEncoder().encode("moov"), 20)
 
 		expect(await readMediaDuration(containerSession(junk).session, VIDEO, { url })).toBeUndefined()
+		expect(url).not.toHaveBeenCalled()
+	})
+
+	it.each([undefined, 9])("reads a fragmented MP4's length from its fragments, with no media element (mehd: %s)", async mehd => {
+		const url = vi.fn()
+		const bytes = await fragmentedMp4({ seconds: 9, audio: false, ...(mehd === undefined ? {} : { expectedDuration: mehd }) })
+
+		expect(await readMediaDuration(containerSession(bytes).session, VIDEO, { url })).toBe(9000)
+		expect(url).not.toHaveBeenCalled()
+	})
+
+	it("never takes an element's word for an empty movie whose length its container does not say", async () => {
+		const url = vi.fn()
+
+		for (const bytes of [mp4WithDuration(1000, 0), mp4V1(1000, 0n), mp4WithDuration(0, 0)])
+			expect(await readMediaDuration(containerSession(bytes).session, VIDEO, { url })).toBeUndefined()
+
+		// A fragment read that fails is no reason to ask an element either.
+		const { session: reading } = containerSession(await fragmentedMp4({ seconds: 9, audio: false }), 4096)
+
+		expect(await readMediaDuration(reading, VIDEO, { url })).toBeUndefined()
 		expect(url).not.toHaveBeenCalled()
 	})
 
@@ -654,8 +692,9 @@ function bytesReader(bytes: Uint8Array): [number, (start: number, end: number) =
 }
 
 // A session whose media(part, port) serves `bytes` on the port, as the worker does. happy-dom's navigator has a null
-// Web Locks API, which the range port uses where it exists: the test's navigator has none.
-function containerSession(bytes: Uint8Array): { session: PresentationSessionApi; reads: [number, number][] } {
+// Web Locks API, which the range port uses where it exists: the test's navigator has none. A read longer than `longest`
+// fails.
+function containerSession(bytes: Uint8Array, longest = Infinity): { session: PresentationSessionApi; reads: [number, number][] } {
 	const reads: [number, number][] = []
 
 	vi.stubGlobal("navigator", { userAgent: "test" })
@@ -665,6 +704,8 @@ function containerSession(bytes: Uint8Array): { session: PresentationSessionApi;
 				port,
 				(start, end) => {
 					reads.push([start, end])
+
+					if (end - start > longest) return Promise.reject(new Error("read failed"))
 
 					return Promise.resolve(bytes.slice(start, end))
 				},

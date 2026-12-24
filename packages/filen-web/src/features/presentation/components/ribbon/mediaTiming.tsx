@@ -11,6 +11,7 @@ import {
 	useShapeSelection,
 	type ShowMediaStreams
 } from "@filen/office/react/presentation"
+import { probeSource, probeVideo } from "@filen/shared/videos"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import {
 	DropdownMenu,
@@ -141,14 +142,24 @@ function boxType(bytes: Uint8Array, at: number): string {
 	return String.fromCharCode(bytes[at] ?? 0, bytes[at + 1] ?? 0, bytes[at + 2] ?? 0, bytes[at + 3] ?? 0)
 }
 
-// A version 1 mvhd's 64-bit duration as a number, 0 for all ones ("unknown") or past a safe integer.
+// An mvhd's duration as a number, 0 for a 64-bit all ones ("unknown") or past a safe integer.
 function safeDuration(duration: bigint): number {
 	return duration > BigInt(Number.MAX_SAFE_INTEGER) ? 0 : Number(duration)
 }
 
+// A fragmented MP4's length (its mvhd counts an empty movie): what its mehd, or its last fragment by the mfra, says.
+// Never an element's word: Firefox reports only the fragments parsed so far, which would cut the clip short.
+async function fragmentsLength(size: number, read: (start: number, end: number) => Promise<Uint8Array>): Promise<ContainerLength> {
+	const probe = await probeVideo(probeSource(size, read, "card"), "card").catch(() => null)
+	const seconds = probe?.durationSec ?? 0
+
+	return seconds > 0 ? { kind: "known", ms: seconds * 1000 } : { kind: "unreadable" }
+}
+
 // An MP4/MOV's length from its mvhd (ISO/IEC 14496-12 §8.2.2), read by box headers (a moov at the end, as a
 // camera writes it, takes a few small reads, never the media): "unknown" for a file that is no ISO BMFF (it goes to a
-// media element), "unreadable" for one whose boxes or mvhd do not hold together (an element could not play it either).
+// media element), "unreadable" for one whose boxes or mvhd do not hold together (an element could not play it either)
+// or whose movie is empty with no length in its fragments.
 export async function isobmffLength(size: number, read: (start: number, end: number) => Promise<Uint8Array>): Promise<ContainerLength> {
 	let at = 0
 
@@ -181,9 +192,13 @@ export async function isobmffLength(size: number, read: (start: number, end: num
 					if (inner + (version === 1 ? 40 : 28) > moov.length) return { kind: "unreadable" }
 
 					const timescale = box.getUint32(inner + (version === 1 ? 28 : 20))
+					const raw = version === 1 ? box.getBigUint64(inner + 32) : BigInt(box.getUint32(inner + 24))
+
+					if (timescale > 0 && raw === 0n) return await fragmentsLength(size, read)
+
 					// All ones (in either width) is QuickTime's "unknown", and a 64-bit length past a safe integer is
-					// no real one (both read as 0); zero is a fragmented file's empty movie.
-					const duration = version === 1 ? safeDuration(box.getBigUint64(inner + 32)) : box.getUint32(inner + 24)
+					// no real one (both read as 0).
+					const duration = safeDuration(raw)
 
 					return timescale > 0 && duration > 0 && (version === 1 || duration !== 0xffffffff)
 						? { kind: "known", ms: (duration / timescale) * 1000 }
@@ -227,9 +242,10 @@ async function containerLength(session: PresentationSessionApi, part: string, ti
 	}
 }
 
-// The clip's length (ms): what the page's player learnt when it loaded the clip, else what an MP4's container says,
-// else (another container) its metadata alone streamed into a detached element (preload "metadata": the container's
-// header by range, never the whole file), then let go. Undefined when it cannot be read.
+// The clip's length (ms): what the page's player learnt when it loaded the clip, else what an MP4's container (a
+// fragmented one's fragments) says, else (another container) its metadata alone streamed into a detached element
+// (preload "metadata": the container's header by range, never the whole file), then let go. Undefined when it cannot
+// be read.
 export async function readMediaDuration(
 	session: PresentationSessionApi,
 	media: SlideMediaInfo,
@@ -753,7 +769,7 @@ function BookmarkControls({ editor, kind }: { editor: PresentationRibbonEditor; 
 									disabled={used}
 									{...(used ? { "aria-label": `${label}: ${t("previewPptxMediaBookmarkUsed")}` } : {})}
 									onClick={() => {
-										focus.ran()
+										focus.kept()
 
 										if (selected === undefined || used) return
 

@@ -122,6 +122,22 @@ function withFormat(
 	)
 }
 
+// Whether the picture has a crop or an adjustment to reset (a file may hold ones of no effect).
+function altered({ crop, adjust }: PictureFormat): boolean {
+	const set = (value: number | undefined): boolean => value !== undefined && value !== 0
+
+	return (
+		(crop !== undefined && (set(crop.l) || set(crop.t) || set(crop.r) || set(crop.b))) ||
+		(adjust !== undefined &&
+			(set(adjust.brightness) ||
+				set(adjust.contrast) ||
+				set(adjust.alpha) ||
+				adjust.grayscale === true ||
+				adjust.biLevel !== undefined ||
+				adjust.duotone !== undefined))
+	)
+}
+
 // A percentage field's value (a decimal comma taken as a point), or undefined outside [min, max].
 function percent(value: string, min: number, max: number): number | undefined {
 	const trimmed = value.trim()
@@ -206,6 +222,13 @@ function WithPictureFormat({
 	return format === undefined ? null : children(format)
 }
 
+// The percentages an edge's field takes: 0 to 99, and out to the file's own (negative pads the image inside its box).
+function cropRange(current: number | undefined): { readonly min: number; readonly max: number } {
+	const own = (current ?? 0) / 1000
+
+	return { min: Math.min(0, own), max: Math.max(99, own) }
+}
+
 function CropDialog({
 	target,
 	crop: current,
@@ -219,17 +242,19 @@ function CropDialog({
 }) {
 	const { t } = useTranslation("preview")
 	const [edges, setEdges] = useState({ l: shown(current?.l), t: shown(current?.t), r: shown(current?.r), b: shown(current?.b) })
-	const values = { l: percent(edges.l, 0, 99), t: percent(edges.t, 0, 99), r: percent(edges.r, 0, 99), b: percent(edges.b, 0, 99) }
+	const ranges = { l: cropRange(current?.l), t: cropRange(current?.t), r: cropRange(current?.r), b: cropRange(current?.b) }
+	const value = (key: keyof typeof edges): number | undefined => percent(edges[key], ranges[key].min, ranges[key].max)
+	const values = { l: value("l"), t: value("t"), r: value("r"), b: value("b") }
 	const valid = Object.values(values).every(value => value !== undefined)
 	const leaves = valid && (values.l ?? 0) + (values.r ?? 0) < 100 && (values.t ?? 0) + (values.b ?? 0) < 100
 	const field = (key: keyof typeof edges, label: PreviewKey) => (
 		<NumberField
 			label={label}
 			value={edges[key]}
-			min={0}
-			max={99}
-			onChange={value => {
-				setEdges(previous => ({ ...previous, [key]: value }))
+			min={ranges[key].min}
+			max={ranges[key].max}
+			onChange={text => {
+				setEdges(previous => ({ ...previous, [key]: text }))
 			}}
 		/>
 	)
@@ -389,7 +414,7 @@ function ColorMenu({ editor, picture }: { editor: PresentationRibbonEditor; pict
 	const modes = RECOLOR_MODES.filter(recolor => !odp || recolor.odp)
 	const variations = odp ? [] : accentRecolors(base.filter(swatch => swatch.key.startsWith("theme:accent")))
 	const pick = (recolor: Recolor): void => {
-		focus.ran()
+		focus.kept()
 		withFormat(editor, picture, format => {
 			if (picture === undefined || recolorOf(format.adjust, [recolor]) === recolor.id) return undefined
 
@@ -499,7 +524,7 @@ function StylesMenu({ editor, picture }: { editor: PresentationRibbonEditor; pic
 						key={style.id}
 						className="text-xs"
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 
 							const op =
 								picture === undefined
@@ -533,7 +558,7 @@ function CropMenu({
 	const odp = editor.info.format === "odp"
 	const groups = (Object.keys(SHAPE_GALLERY) as ShapeGalleryGroup[]).filter(group => group !== "lines")
 	const framed = (make: (shape: PlacedShape, format: PictureFormat) => DeckOp | undefined): void => {
-		focus.ran()
+		focus.kept()
 		withFormat(editor, picture, format => (picture === undefined ? undefined : make(placedPicture(picture.shape), format)))
 	}
 	const slide = picture?.target.slide
@@ -574,7 +599,7 @@ function CropMenu({
 													title={label}
 													className="size-8 justify-center p-0"
 													onClick={() => {
-														focus.ran()
+														focus.kept()
 
 														const op =
 															picture === undefined
@@ -677,9 +702,6 @@ function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; 
 	const { t } = useTranslation("preview")
 	const picture = useSelectedPicture(editor)
 	const dialog = useRibbonDialog(editor)
-	const run = (op: DeckOp): void => {
-		void editor.command(op)
-	}
 	const state = useShapeSelection(editor.selection)
 	const cropping = picture !== undefined && state.cropping?.id === picture.target.id
 	const open = (kind: "crop" | "corrections" | "alt"): void => {
@@ -767,14 +789,16 @@ function PictureControls({ editor, group }: { editor: PresentationRibbonEditor; 
 						icon={<RefreshCcwIcon />}
 						disabled={picture === undefined}
 						onClick={() => {
-							if (picture === undefined) return
+							withFormat(editor, picture, format => {
+								if (picture === undefined || !altered(format)) return undefined
 
-							const [op] = oneStep([
-								{ family: "picture", kind: "adjust", target: picture.target, adjust: undefined },
-								{ family: "picture", kind: "crop", target: picture.target, crop: undefined }
-							])
+								const [op] = oneStep([
+									{ family: "picture", kind: "adjust", target: picture.target, adjust: undefined },
+									{ family: "picture", kind: "crop", target: picture.target, crop: undefined }
+								])
 
-							if (op !== undefined) run(op)
+								return op
+							})
 						}}
 					/>
 				</>

@@ -407,6 +407,49 @@ describe("picture crop and corrections", () => {
 		})
 	})
 
+	it("keeps an edge the file pads or cuts past the range valid beside a changed one", async () => {
+		const ops = mount(pictureGroups, "picture", true, { crop: { l: -16_667, t: 0, r: -177, b: 99_500 } })
+
+		await menuFromOverflow("Crop options", "Crop by edges")
+
+		const dialog = await screen.findByRole("dialog", { name: "Crop" })
+		const left = within(dialog).getByRole<HTMLInputElement>("textbox", { name: "Left (%)" })
+
+		expect(left.value).toBe("-16.667")
+		expect(within(dialog).queryByText(/^Enter a number/u)).toBeNull()
+
+		// Not below the file's own, nor below none where the file has none.
+		fireEvent.change(left, { target: { value: "-20" } })
+		expect(within(dialog).getByText("Enter a number from -16.667 to 99.")).toBeTruthy()
+		fireEvent.change(left, { target: { value: "-16.667" } })
+		fireEvent.change(within(dialog).getByRole("textbox", { name: "Top (%)" }), { target: { value: "-1" } })
+		expect(within(dialog).getByText("Enter a number from 0 to 99.")).toBeTruthy()
+
+		fireEvent.change(within(dialog).getByRole("textbox", { name: "Top (%)" }), { target: { value: "0,25" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+
+		await waitFor(() => {
+			expect(ops).toEqual([
+				{ family: "picture", kind: "crop", target: { slide: ref, id: 7 }, crop: { l: -16_667, t: 250, r: -177, b: 99_500 } }
+			])
+		})
+	})
+
+	it("issues no command when a padded picture's crop is applied unchanged", async () => {
+		const ops = mount(pictureGroups, "picture", true, { crop: { l: -16_667, t: 0, r: -177, b: 0 } })
+
+		await menuFromOverflow("Crop options", "Crop by edges")
+
+		const dialog = await screen.findByRole("dialog", { name: "Crop" })
+
+		fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("dialog", { name: "Crop" })).toBeNull()
+		})
+
+		expect(ops).toEqual([])
+	})
+
 	it("issues no command when either dialog is applied unchanged", async () => {
 		const ops = mount(pictureGroups, "picture", true, FORMATTED)
 
@@ -496,6 +539,79 @@ describe("a video's poster from a file", () => {
 		input.dispatchEvent(new Event("change"))
 
 		expect(taken).toEqual(["poster.png"])
+	})
+})
+
+describe("Reset picture", () => {
+	const RESET = {
+		family: "batch",
+		kind: "batch",
+		ops: [
+			{ family: "picture", kind: "adjust", target: { slide: ref, id: 7 }, adjust: undefined },
+			{ family: "picture", kind: "crop", target: { slide: ref, id: 7 }, crop: undefined }
+		]
+	}
+
+	async function reset(format: PictureFormat): Promise<DeckOp[]> {
+		const ops = mount(pictureGroups, "picture", true, format)
+
+		await fromOverflow("Reset picture")
+		await settled()
+
+		return ops
+	}
+
+	it.each<PictureFormat>([
+		{},
+		{ adjust: {} },
+		{ adjust: { alpha: 0, brightness: 0, contrast: 0, grayscale: false } },
+		{ crop: { l: 0, t: 0, r: 0, b: 0 } }
+	])("sends nothing for a picture with nothing to reset: %j", async format => {
+		expect(await reset(format)).toEqual([])
+	})
+
+	it.each<PictureFormat>([
+		{ crop: { l: -177, t: 0, r: 0, b: 0 } },
+		{ crop: { l: 0, t: 0, r: 0, b: 20_000 }, adjust: { contrast: -30_000 } },
+		{ adjust: { brightness: 10_000 } },
+		{ adjust: { alpha: 40_000 } },
+		{ adjust: { grayscale: true } },
+		{ adjust: { biLevel: 0 } },
+		{
+			adjust: {
+				duotone: [
+					{ kind: "srgb", rgb: "000000" },
+					{ kind: "scheme", slot: "accent1" }
+				]
+			}
+		}
+	])("resets the picture's crop and adjustments as one op: %j", async format => {
+		expect(await reset(format)).toEqual([RESET])
+	})
+})
+
+describe("focus after a picture menu's command", () => {
+	it.each([
+		["Color", "Sepia"],
+		["Picture styles", "Simple frame, white"],
+		["Crop options", "Fill"]
+	])("goes back to the slide from %s", async (menu, item) => {
+		size.width = 3000
+		mount(pictureGroups, "picture", true, { size: { width: 1, height: 1 } })
+
+		const slide = document.body.appendChild(document.createElement("button"))
+
+		slide.focus()
+		fireEvent.click(screen.getByRole("button", { name: menu }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: item }))
+		await waitFor(() => {
+			expect(document.querySelector('[role="menu"]')).toBeNull()
+		})
+		await settled()
+
+		expect(document.activeElement).toBe(slide)
+
+		slide.remove()
 	})
 })
 

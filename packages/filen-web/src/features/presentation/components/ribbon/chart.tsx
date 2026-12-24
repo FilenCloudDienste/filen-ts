@@ -33,11 +33,13 @@ import { useRibbonDialog } from "@/features/presentation/components/ribbon/ribbo
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { ChartPanel } from "@/features/spreadsheet/charts/chartPanel"
 import { CHART_TYPES, LEGEND_OPTIONS, axisKey, editableType, typeKey } from "@/features/spreadsheet/charts/chartPanel.logic"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 
 // The Chart tab, on the one chart selected: Edit data (its workbook in the sheet engine), the chart's type, its title,
 // legend, axes (each axis, its title and its gridlines) and data labels, and Format chart (the spreadsheet's chart
 // editor panel: series, axes and the rest). What the chart holds is read from the worker for each render of its slide;
-// every command is one op. A chart the editor cannot read (one the converter does not draw) shows the tab off.
+// every command is one op, and the tab stays as it was until the read after it answers. A chart the editor cannot read
+// (one the converter does not draw) shows the tab off.
 
 const BUTTON = 30
 const MENU = 44
@@ -74,8 +76,11 @@ function chartDataOf(editor: PresentationRibbonEditor, target: ShapeRef, key: st
 	return data
 }
 
+// What the chart holds; the last read of the same chart until a newer revision's answers (null too).
 function useChartData(editor: PresentationRibbonEditor, chart: SelectedChart | undefined): ChartData | undefined {
-	const [read, setRead] = useState<{ readonly key: string; readonly data: ChartData } | undefined>(undefined)
+	const [read, setRead] = useState<
+		{ readonly session: PresentationRibbonEditor["session"]; readonly target: ShapeRef; readonly data: ChartData } | undefined
+	>(undefined)
 	const key = chart === undefined ? "" : `${String(chart.target.slide)}:${String(chart.target.id)}:${String(chart.revision)}`
 	const target = chart?.target
 
@@ -85,7 +90,7 @@ function useChartData(editor: PresentationRibbonEditor, chart: SelectedChart | u
 		let live = true
 
 		void chartDataOf(editor, target, key).then(data => {
-			if (live) setRead({ key, data })
+			if (live) setRead({ session: editor.session, target, data })
 		})
 
 		return () => {
@@ -93,7 +98,9 @@ function useChartData(editor: PresentationRibbonEditor, chart: SelectedChart | u
 		}
 	}, [editor, target, key])
 
-	return read?.key === key ? read.data : undefined
+	return target !== undefined && read?.session === editor.session && read.target.slide === target.slide && read.target.id === target.id
+		? read.data
+		: undefined
 }
 
 // Format chart: the spreadsheet's chart panel on the chart `target`, while it stays the one selected. Between an
@@ -151,6 +158,8 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 	const data = useChartData(editor, chart)
 	const info = data?.info ?? null
 	const dialog = useRibbonDialog(editor)
+	const focus = useCommandMenuFocus()
+	const axesFocus = useCommandMenuFocus()
 	const off = chart === undefined || info === null
 	const run = (edit: SheetChartEdit): void => {
 		if (chart !== undefined) void editor.command(chartEditOp(chart.target, edit))
@@ -182,18 +191,23 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 					}}
 				/>
 			) : group === "type" ? (
-				<DropdownMenu>
+				<DropdownMenu onOpenChange={focus.opened}>
 					<RibbonMenuTrigger
 						label={off ? t("previewPptxChartReadOnly") : t("previewPptxChartType")}
 						icon={type === undefined ? <ChartColumnIcon /> : <TypeIcon type={type} />}
 						disabled={off}
 					/>
-					<DropdownMenuContent data-preview-surface>
+					<DropdownMenuContent
+						finalFocus={focus.finalFocus}
+						data-preview-surface
+					>
 						<DropdownMenuGroup>
 							<DropdownMenuLabel>{t("previewPptxChartType")}</DropdownMenuLabel>
 							<DropdownMenuRadioGroup
 								value={type ?? ""}
 								onValueChange={value => {
+									focus.kept()
+
 									const next = CHART_TYPES.find(entry => entry.value === value)?.value
 									const edit = info === null || next === undefined ? undefined : chartTypeEdit(info, next)
 
@@ -224,18 +238,23 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 							run(chartTitleEdit(info?.title === null ? "" : null))
 						}}
 					/>
-					<DropdownMenu>
+					<DropdownMenu onOpenChange={focus.opened}>
 						<RibbonMenuTrigger
 							label={t("previewPptxChartLegend")}
 							icon={<ListIcon />}
 							disabled={off}
 						/>
-						<DropdownMenuContent data-preview-surface>
+						<DropdownMenuContent
+							finalFocus={focus.finalFocus}
+							data-preview-surface
+						>
 							<DropdownMenuGroup>
 								<DropdownMenuLabel>{t("previewPptxChartLegend")}</DropdownMenuLabel>
 								<DropdownMenuRadioGroup
 									value={info?.legend ?? "none"}
 									onValueChange={value => {
+										focus.kept()
+
 										const option = LEGEND_OPTIONS.find(entry => entry.value === value)
 
 										if (option !== undefined) run(chartLegendEdit(option.value === "none" ? null : option.value))
@@ -253,13 +272,16 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 							</DropdownMenuGroup>
 						</DropdownMenuContent>
 					</DropdownMenu>
-					<DropdownMenu>
+					<DropdownMenu onOpenChange={axesFocus.opened}>
 						<RibbonMenuTrigger
 							label={t("previewPptxChartAxes")}
 							icon={<Axis3dIcon />}
 							disabled={off || info.axes.length === 0}
 						/>
-						<DropdownMenuContent data-preview-surface>
+						<DropdownMenuContent
+							finalFocus={axesFocus.finalFocus}
+							data-preview-surface
+						>
 							{info === null ? null : (
 								<>
 									<DropdownMenuGroup>
@@ -269,6 +291,7 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 												key={axis.id}
 												checked={axis.visible}
 												onCheckedChange={shown => {
+													axesFocus.kept()
 													run(chartAxisVisibleEdit(axis.id, shown))
 												}}
 											>
@@ -284,6 +307,7 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 												key={axis.id}
 												checked={axis.title !== null}
 												onCheckedChange={shown => {
+													axesFocus.kept()
 													run(chartAxisTitleEdit(axis.id, shown ? t("previewPptxChartAxisTitleText") : null))
 												}}
 											>
@@ -299,6 +323,7 @@ function ChartControls({ editor, group }: { editor: PresentationRibbonEditor; gr
 												key={axis.id}
 												checked={axis.majorGridlines}
 												onCheckedChange={shown => {
+													axesFocus.kept()
 													run(chartGridlinesEdit(axis.id, shown))
 												}}
 											>
