@@ -287,6 +287,9 @@ describe("ChartDataDialog Apply", () => {
 		const onClose = opened()
 
 		await screen.findByTestId("grid")
+		await waitFor(() => {
+			expect(grid.refuse).toBeTypeOf("function")
+		})
 		fireEvent.pointerDown(screen.getByRole("button", { name: "Apply" }))
 		grid.refuse?.({ reason: "tableHeader" })
 		await applied({ detail: 1 })
@@ -306,6 +309,9 @@ describe("ChartDataDialog Apply", () => {
 		const onClose = opened()
 
 		await screen.findByTestId("grid")
+		await waitFor(() => {
+			expect(grid.refuse).toBeTypeOf("function")
+		})
 		fireEvent.pointerDown(screen.getByRole("button", { name: "Apply" }))
 		grid.refuse?.({ reason: "tableHeader" })
 		await applied()
