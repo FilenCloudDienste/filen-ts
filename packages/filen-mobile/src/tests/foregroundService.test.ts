@@ -275,14 +275,65 @@ describe("foregroundService", () => {
 		const controller = new AbortController()
 		const startPromise = fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null }, controller.signal)
 
+		await vi.waitFor(() => expect(mockNotifee.requestPermission).toHaveBeenCalledTimes(1))
+
 		controller.abort()
 		resolveRequest?.({ authorizationStatus: 2 })
 
 		await startPromise
+
+		expect(fgs.isRunning()).toBe(false)
+
 		await fgs.stop()
 
 		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
 		expect(mockNotifee.stopForegroundService).not.toHaveBeenCalled()
+	})
+
+	it("start aborted while the setting is read skips init, the permission prompt and display", async () => {
+		mockNotifee.getNotificationSettings.mockResolvedValue({ authorizationStatus: 0 })
+
+		const { default: fgs } = await import("@/features/transfers/foregroundService")
+
+		const controller = new AbortController()
+		const startPromise = fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null }, controller.signal)
+
+		controller.abort()
+
+		await startPromise
+
+		expect(mockSecureStoreGet).toHaveBeenCalledTimes(1)
+		expect(mockNotifee.registerForegroundService).not.toHaveBeenCalled()
+		expect(mockNotifee.requestPermission).not.toHaveBeenCalled()
+		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
+		expect(fgs.isRunning()).toBe(false)
+	})
+
+	it("start aborted while the channel is created skips the permission prompt and display", async () => {
+		mockNotifee.getNotificationSettings.mockResolvedValue({ authorizationStatus: 0 })
+
+		let resolveChannel: (() => void) | undefined
+		mockNotifee.createChannel.mockReturnValue(
+			new Promise<void>(resolve => {
+				resolveChannel = resolve
+			})
+		)
+
+		const { default: fgs } = await import("@/features/transfers/foregroundService")
+
+		const controller = new AbortController()
+		const startPromise = fgs.start({ count: 1, progress: 0, speed: 0, copyingItems: null, retryState: null }, controller.signal)
+
+		await vi.waitFor(() => expect(mockNotifee.createChannel).toHaveBeenCalledTimes(1))
+
+		controller.abort()
+		resolveChannel?.()
+
+		await startPromise
+
+		expect(mockNotifee.requestPermission).not.toHaveBeenCalled()
+		expect(mockNotifee.displayNotification).not.toHaveBeenCalled()
+		expect(fgs.isRunning()).toBe(false)
 	})
 
 	it("start with an already-aborted signal skips init and display", async () => {

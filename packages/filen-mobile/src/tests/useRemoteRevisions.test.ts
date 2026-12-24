@@ -471,11 +471,60 @@ describe("useRemoteRevisions", () => {
 		const { hook, updated } = mount({ hasEdits: true })
 
 		emit("driveFileRevised", { item: file("v2") })
+		await flush()
+
+		expect(confirm3).toHaveBeenCalledTimes(1)
+
 		hook.unmount()
 		answer.resolve("destructive")
 		await flush()
 
 		expect(updated).not.toHaveBeenCalled()
+	})
+
+	it("never asks once the preview closed before the prompt opened", async () => {
+		const { hook, updated } = mount({ hasEdits: true })
+
+		emit("driveFileRevised", { item: file("v2") })
+		hook.unmount()
+		await flush()
+
+		expect(confirm3).not.toHaveBeenCalled()
+		expect(updated).not.toHaveBeenCalled()
+	})
+
+	it("never asks about a deletion once the preview closed before the prompt opened", async () => {
+		const { hook } = mount({ hasEdits: true })
+
+		emit("driveFileGone", { uuid: "v1" })
+		hook.unmount()
+		await flush()
+
+		expect(confirm3).not.toHaveBeenCalled()
+	})
+
+	it("ignores an answer to the deletion prompt given after the preview closed", async () => {
+		const answer = deferred<"destructive">()
+
+		confirm3.mockReturnValue(answer.promise)
+
+		const removed = vi.fn()
+
+		emitter.current.on("driveItemRemoved", removed)
+
+		const { hook } = mount({ hasEdits: true })
+
+		emit("driveFileGone", { uuid: "v1" })
+		await flush()
+
+		expect(confirm3).toHaveBeenCalledTimes(1)
+
+		hook.unmount()
+		answer.resolve("destructive")
+		await flush()
+
+		expect(removed).not.toHaveBeenCalled()
+		expect(setHasUnsavedEdits).not.toHaveBeenCalledWith(false)
 	})
 
 	it("announces a version saved after this editor's own save, which the gallery now shows", async () => {
