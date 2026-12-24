@@ -1,4 +1,5 @@
 import { NodeKind, type XmlDocument } from "../../xml/index"
+import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
 import { effectiveTable, tableProperties } from "./tables"
 import { blipEffects, drawingLook } from "./drawings"
@@ -1475,7 +1476,10 @@ interface ListLevel {
 
 function listLevel(document: XmlDocument, level: number, ilvl: number): ListLevel {
 	const value = (local: string): string => document.attribute(childNamed(document, level, local), "w:val") ?? ""
-	const numbers = value("numFmt") === "bullet" ? [] : [...value("lvlText").matchAll(/%([1-9])/gu)].map(match => Number(match[1]) - 1)
+	const numbers =
+		document.attribute(levelNumberFormat(document, level), "w:val") === "bullet"
+			? []
+			: [...value("lvlText").matchAll(/%([1-9])/gu)].map(match => Number(match[1]) - 1)
 
 	return { text: levelText(document, level), start: Number(value("start")), shown: numbers.filter(shown => shown <= ilvl) }
 }
@@ -1766,14 +1770,7 @@ function levelText(document: XmlDocument, level: number): string {
 	for (let child = document.firstChildElement(level); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
-		if (
-			local === "start" ||
-			local === "numFmt" ||
-			local === "lvlText" ||
-			local === "suff" ||
-			local === "lvlJc" ||
-			local === "lvlRestart"
-		) {
+		if (local === "start" || local === "lvlText" || local === "suff" || local === "lvlJc" || local === "lvlRestart") {
 			values.set(local, document.attribute(child, "w:val") ?? "")
 		} else if (local === "pPr") {
 			const props: Props = new Map()
@@ -1797,7 +1794,7 @@ function levelText(document: XmlDocument, level: number): string {
 		}
 	}
 
-	const format = values.get("numFmt") ?? "decimal"
+	const format = document.attribute(levelNumberFormat(document, level), "w:val") ?? "decimal"
 
 	return `${format}|${values.get("lvlText") ?? ""}|${values.get("start") ?? "0"}|${values.get("suff") ?? "tab"}|${values.get("lvlJc") ?? "left"}|${indent}|${tab}|${format === "bullet" ? font : ""}|${size}`
 }

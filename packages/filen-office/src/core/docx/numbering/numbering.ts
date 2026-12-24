@@ -1,4 +1,6 @@
 import type { XmlDocument } from "../../xml/index"
+import { Ns, understandsChoice } from "../model/namespaces"
+import { partReader } from "../model/reader"
 import { EMPTY_PARAGRAPH, EMPTY_RUN } from "../props/parse"
 import { PropsReader } from "../props/reader"
 import type { PropsStore } from "../props/store"
@@ -174,15 +176,34 @@ export class Numbering {
 	}
 }
 
+// The w:numFmt of a w:lvl, -1 without one. Word writes the custom formats it added later in an mc:AlternateContent whose
+// mc:Fallback holds the format older readers draw.
+export function levelNumberFormat(document: XmlDocument, level: number): number {
+	const reader = partReader(document)
+
+	for (let child = document.firstChildElement(level); child >= 0; child = document.nextSiblingElement(child)) {
+		if (reader.is(child, Ns.W, "numFmt")) return child
+		if (!reader.is(child, Ns.MC, "AlternateContent")) continue
+
+		const branch = reader.selectBranch(child, understandsChoice)
+		const format = branch < 0 ? -1 : reader.child(branch, Ns.W, "numFmt")
+
+		if (format >= 0) return format
+	}
+
+	return -1
+}
+
 function readLevel(r: PropsReader, store: PropsStore, node: number): NumberingLevel | undefined {
 	const document = r.document
 	const ilvl = r.integer(node, "ilvl")
 
 	if (ilvl === undefined || ilvl < 0 || ilvl > MAX_LEVEL) return undefined
 
+	const numFmt = levelNumberFormat(document, node)
+	const format = numFmt < 0 ? "decimal" : (r.string(numFmt, "val") ?? "decimal")
+	const customFormat = numFmt < 0 ? undefined : r.string(numFmt, "format")
 	let start = 0
-	let format = "decimal"
-	let customFormat: string | undefined
 	let restart: number | undefined
 	let styleId: string | undefined
 	let legal = false
@@ -197,10 +218,6 @@ function readLevel(r: PropsReader, store: PropsStore, node: number): NumberingLe
 		switch (r.local(child)) {
 			case "start":
 				start = r.integer(child, "val") ?? 0
-				break
-			case "numFmt":
-				format = r.string(child, "val") ?? "decimal"
-				customFormat = r.string(child, "format")
 				break
 			case "lvlRestart":
 				restart = r.integer(child, "val")

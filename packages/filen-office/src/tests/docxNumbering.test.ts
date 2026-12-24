@@ -90,6 +90,28 @@ describe("numbering part", () => {
 		expect(numbering.has(0)).toBe(false)
 	})
 
+	it("reads a number format in the markup compatibility branch it understands, in a definition and an override", () => {
+		const wrapped = (requires: string, fallback: string): string =>
+			`<w:lvl w:ilvl="0"><w:start w:val="1"/><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:x="urn:unknown"><mc:Choice Requires="${requires}"><w:numFmt w:val="custom" w:format="0001, 0002, 0003, ..."/></mc:Choice>${fallback}</mc:AlternateContent><w:lvlText w:val="[%1]"/></w:lvl>`
+		const roman = '<mc:Fallback><w:numFmt w:val="upperRoman"/></mc:Fallback>'
+		const counter = new NumberingCounters(
+			parseNumbering(
+				wordPart(
+					"numbering",
+					[wrapped("w14", roman), wrapped("x", roman), wrapped("x", "")]
+						.map((markup, id) => `<w:abstractNum w:abstractNumId="${id}">${markup}</w:abstractNum>`)
+						.join("") +
+						`<w:abstractNum w:abstractNumId="3">${level(0, "decimal", "%1.")}</w:abstractNum>` +
+						[0, 1, 2].map(id => `<w:num w:numId="${id + 1}"><w:abstractNumId w:val="${id}"/></w:num>`).join("") +
+						`<w:num w:numId="4"><w:abstractNumId w:val="3"/><w:lvlOverride w:ilvl="0">${wrapped("w14", roman)}</w:lvlOverride></w:num>`
+				),
+				new PropsStore()
+			)
+		)
+
+		expect([1, 1, 2, 2, 3, 4].map(numId => counter.next(numId, 0)?.text)).toEqual(["[0001]", "[0002]", "[I]", "[II]", "[1]", "[0001]"])
+	})
+
 	it("follows numStyleLink to the levels of the linked definition", () => {
 		const store = new PropsStore()
 		const numbering = parseNumbering(NUMBERING, store, parseStyles(STYLES, store))
@@ -555,11 +577,11 @@ describe("number formats", () => {
 			"十",
 			"十一",
 			"二十",
-			"百〇五",
+			"百五",
 			"千",
 			"一万二千三百四十五"
 		])
-		expect(formatNumber(10, "chineseCountingThousand")).toBe("一十")
+		expect(formatNumber(10, "chineseCountingThousand")).toBe("十")
 		expect(formatNumber(2024, "ideographDigital")).toBe("二〇二四")
 		expect(formatNumber(12, "decimalFullWidth")).toBe("１２")
 		expect([1, 20, 21, 50, 51].map(n => formatNumber(n, "decimalEnclosedCircle"))).toEqual(["①", "⑳", "㉑", "㊿", "51"])
@@ -570,7 +592,13 @@ describe("number formats", () => {
 		expect(formatNumber(3, "ganada")).toBe("다")
 		expect(formatNumber(12, "koreanDigital")).toBe("일이")
 		expect(formatNumber(10, "koreanDigital2")).toBe("一零")
-		expect(formatNumber(12, "koreanCounting")).toBe("십이")
+		expect([12, 101, 1001, 10005, 11100].map(n => formatNumber(n, "koreanCounting"))).toEqual([
+			"십이",
+			"백영일",
+			"천영일",
+			"일만영오",
+			"일만천백"
+		])
 		expect([1, 15, 16, 42].map(n => formatNumber(n, "hebrew1"))).toEqual(["א", "טו", "טז", "מב"])
 		expect(formatNumber(23, "hebrew2")).toBe("אא")
 		expect(formatNumber(2, "arabicAlpha")).toBe("ب")
@@ -578,6 +606,45 @@ describe("number formats", () => {
 		expect(formatNumber(42, "hindiNumbers")).toBe("४२")
 		expect(formatNumber(42, "thaiNumbers")).toBe("๔๒")
 		expect(formatNumber(29, "russianUpper")).toBe("АА")
+	})
+
+	it("counts in Chinese and Japanese like Word", () => {
+		const values = [0, 1, 10, 11, 19, 20, 99, 100, 101, 110, 1001, 1010, 10005, 11100, 100000]
+		const digits = ["○", "一", "十", "十一", "十九", "二十", "九十九", "一○○", "一○一", "一一○", "一○○一", "一○一○"]
+		const thousand = ["〇", "一", "十", "十一", "十九", "二十", "九十九", "一百", "一百〇一", "一百一十", "一千〇一", "一千〇一十"]
+
+		for (const format of ["chineseCounting", "taiwaneseCounting"])
+			expect(
+				values.map(n => formatNumber(n, format)),
+				format
+			).toEqual([...digits, "一○○○五", "一一一○○", "一○○○○○"])
+
+		for (const format of ["chineseCountingThousand", "taiwaneseCountingThousand"])
+			expect(
+				values.map(n => formatNumber(n, format)),
+				format
+			).toEqual([...thousand, "一万〇五", "一万一千一百", "一十万"])
+
+		expect(values.slice(1).map(n => formatNumber(n, "japaneseCounting"))).toEqual([
+			"一",
+			"十",
+			"十一",
+			"十九",
+			"二十",
+			"九十九",
+			"百",
+			"百一",
+			"百十",
+			"千一",
+			"千十",
+			"一万五",
+			"一万一千百",
+			"十万"
+		])
+	})
+
+	it("circles only the first ten numbers of the Chinese circled format", () => {
+		expect([1, 10, 11, 20, 50].map(n => formatNumber(n, "decimalEnclosedCircleChinese"))).toEqual(["①", "⑩", "11", "20", "50"])
 	})
 })
 

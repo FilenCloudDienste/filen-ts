@@ -1,5 +1,6 @@
 import { appendAll } from "../../arrays"
 import { anchorAxis } from "../../docx/model/drawings"
+import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { MAX_TABLE_COLUMNS } from "../../docx/props/parse"
 import { isHidden } from "../../drawingml/nonVisual"
 import { parseFraction } from "../../drawingml/reader"
@@ -2737,8 +2738,13 @@ export class Lowering {
 		for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
 			const kind = document.kind(child)
 
-			if (kind === NodeKind.Element) inner += this.clean(child)
-			else if (kind === NodeKind.Text || kind === NodeKind.CData) inner += escapeText(document.text(child))
+			if (kind === NodeKind.Element) {
+				// A list level's number format within markup compatibility, as the level's own.
+				const kept =
+					name === "w:lvl" && document.localName(child) === "AlternateContent" ? levelNumberFormat(document, node) : child
+
+				if (kept >= 0) inner += this.clean(kept)
+			} else if (kind === NodeKind.Text || kind === NodeKind.CData) inner += escapeText(document.text(child))
 		}
 
 		out += inner === "" ? "/>" : `>${inner}</${name}>`

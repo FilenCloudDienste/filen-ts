@@ -448,4 +448,37 @@ describe("ODT writer settings", () => {
 		expect(sections).toContain("headerReference:default:story rId1")
 		expect(sections).toContain(`headerReference:even:${BLANK_STORY}`)
 	})
+
+	it("reads a list level's number format from the markup compatibility branch it understands", async () => {
+		const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+		const xml = (text: string): ReturnType<typeof parseXml> => parseXml(new TextEncoder().encode(text))
+		const custom = '<w:numFmt w:val="custom" w:format="001, 002, 003, ..."/>'
+		const decimal = '<w:numFmt w:val="decimal"/>'
+		const formats = [
+			`<mc:AlternateContent><mc:Choice Requires="w14">${custom}</mc:Choice><mc:Fallback>${decimal}</mc:Fallback></mc:AlternateContent>`,
+			custom,
+			decimal
+		]
+		const abstracts = formats.map(
+			(numFmt, id) =>
+				`<w:abstractNum w:abstractNumId="${id}"><w:lvl w:ilvl="0"><w:start w:val="1"/>${numFmt}<w:lvlText w:val="%1."/></w:lvl></w:abstractNum>`
+		)
+		const nums = formats.map((_, id) => `<w:num w:numId="${id + 1}"><w:abstractNumId w:val="${id}"/></w:num>`)
+		const items = formats.map((_, id) => `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${id + 1}"/></w:numPr></w:pPr></w:p>`)
+		const body = xml(`<w:document ${W}><w:body>${items.join("")}</w:body></w:document>`)
+		const meaning = new Meaning({
+			styles: undefined,
+			numbering: xml(
+				`<w:numbering ${W} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">${abstracts.join("")}${nums.join("")}</w:numbering>`
+			),
+			footnotes: undefined,
+			endnotes: undefined,
+			comments: undefined,
+			target: id => id
+		})
+		const [wrapped, bare, plain] = (await meaning.bodyIn(body, bodyOf(body), undefined)).blocks
+
+		expect(wrapped).toBe(bare)
+		expect(wrapped).not.toBe(plain)
+	})
 })

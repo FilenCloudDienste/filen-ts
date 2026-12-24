@@ -616,6 +616,11 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 			["koreanCounting", "일, 이, 삼, ..."],
 			["koreanDigital", "일, 이, 삼, ... (ko-x-digital)"],
 			["koreanDigital2", "一, 二, 三, ... (ko)"],
+			["japaneseCounting", "一, 二, 三, ..."],
+			["chineseCounting", "一, 二, 三, ..."],
+			["taiwaneseCounting", "一, 二, 三, ..."],
+			["taiwaneseCountingThousand", "一, 二, 三, ..."],
+			["chineseCountingThousand", "一, 二, 三, ..."],
 			["decimalFullWidth", "1, 2, 3, ..."],
 			["decimalFullWidth2", "1, 2, 3, ..."]
 		]
@@ -651,6 +656,42 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 			})
 
 			expect(parts.get("styles.xml"), `${word} ${sequence ?? ""}`).toContain(`text:level="1" ${expected}`)
+		}
+	})
+
+	it("writes a custom number format, wrapped in markup compatibility or not, and counts one with no counterpart, in decimal with its label", async () => {
+		const custom = (pattern: string): string => `<w:numFmt w:val="custom" w:format="${pattern}"/>`
+		const wrapped = (pattern: string): string =>
+			`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><mc:Choice Requires="w14">${custom(pattern)}</mc:Choice><mc:Fallback><w:numFmt w:val="decimal"/></mc:Fallback></mc:AlternateContent>`
+		const lost = [{ kind: "listFormat", count: 1 }]
+
+		for (const [numFmt, expected, counted] of [
+			// ODF's own names, which are none of Word's.
+			[custom("1, 2, 3, ..."), "1", lost],
+			[custom("1st"), "1", lost],
+			[wrapped("0001, 0002, 0003, ..."), "0001, 0002, 0003, ...", []],
+			[custom("0001, 0002, 0003, ..."), "0001, 0002, 0003, ...", []],
+			[wrapped("01, 02, 03, ..."), "01, 02, 03, ...", []],
+			[custom("01, 02, 03, ..."), "01, 02, 03, ...", []],
+			[custom("\uff11, \uff12, \uff13, ..."), "1, 2, 3, ...", []],
+			[custom("1st, 2nd, 3rd, ..."), "1st", []],
+			[custom("*, †, ‡, ..."), "*, †, ‡, §, **, ††, ...", []],
+			[wrapped("α, β, γ, ..."), "1", lost],
+			[custom("A, Ç, Ğ, ..."), "1", lost],
+			['<w:numFmt w:val="decimalEnclosedParen"/>', "1", lost]
+		] as const) {
+			const numbering = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/>${numFmt}<w:lvlText w:val="[%1]"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
+			const { parts, features } = await converted({
+				body: p("Item", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+				parts: [{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }],
+				relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+			})
+
+			expect(parts.get("styles.xml"), numFmt).toContain(
+				`text:level="1" style:num-format="${expected}" style:num-prefix="[" style:num-suffix="]"`
+			)
+			expect(parts.get("styles.xml"), numFmt).toContain('fo:margin-left="36pt" fo:text-indent="-18pt"')
+			expect(features, numFmt).toEqual(counted)
 		}
 	})
 

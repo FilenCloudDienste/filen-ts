@@ -402,9 +402,12 @@ export function convertLists(document: XmlDocument | undefined, fonts: FontFaces
 			let written = levelStyle(document, level, fonts, "text:list-level-style")
 
 			if (written === undefined) {
-				// A number format or label ODF has no form for: numbered in decimal with its separators.
+				// A number format ODF has no form for: numbered in decimal with its label and indents. A label it has none
+				// for: in decimal alone.
 				lossy.add("listFormat")
-				written = `<text:list-level-style-number text:level="${String(ilvl + 1)}" style:num-format="1"${ilvl > 0 ? "" : ' style:num-suffix="."'}><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab"/></style:list-level-properties></text:list-level-style-number>`
+				written =
+					levelStyle(document, level, fonts, "text:list-level-style", "1") ??
+					`<text:list-level-style-number text:level="${String(ilvl + 1)}" style:num-format="1"${ilvl > 0 ? "" : ' style:num-suffix="."'}><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab"/></style:list-level-properties></text:list-level-style-number>`
 			}
 
 			// A label without a number (a w:lvlText holding no %n): its text alone (style:num-format "" numbers nothing).

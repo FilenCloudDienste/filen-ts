@@ -23,7 +23,7 @@ export const LIST_FORMATS: Readonly<Record<string, string>> = {
 	"01, 02, 03, ...": "decimalZero",
 	"א, י, ק, ...": "hebrew1",
 	"*, †, ‡, §, **, ††, ...": "chicago",
-	"一, 二, 三, ...": "chineseCounting",
+	"一, 二, 三, ...": "chineseCountingThousand",
 	"①, ②, ③, ...": "decimalEnclosedCircle",
 	"Ⅰ, Ⅱ, Ⅲ, ...": "upperRoman",
 	"ⅰ, ⅱ, ⅲ, ...": "lowerRoman",

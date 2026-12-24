@@ -101,16 +101,27 @@ function mappedDigits(value: number, table: readonly string[]): string {
 }
 
 const IDEOGRAPH_DIGITS = chars("〇一二三四五六七八九")
+// Chinese counting writes zero as U+25CB, not U+3007.
+const CIRCLE_DIGITS = chars("○一二三四五六七八九")
 const KOREAN_DIGITS = chars("영일이삼사오육칠팔구")
 // Hanja digits write zero as 零, not 〇.
 const HANJA_DIGITS = chars("零一二三四五六七八九")
 
-// Positional counting with unit characters (十 百 千, and 万 above 9999).
-function counting(value: number, numerals: readonly string[], units: readonly string[], myriad: string, omitLeadingOne: boolean): string {
+// Positional counting with unit characters (十 百 千, and 万 above 9999). `japanese`: no zero inside a number, and the
+// group after 万 writes the 一 of 一千.
+function counting(
+	value: number,
+	numerals: readonly string[],
+	units: readonly string[],
+	myriad: string,
+	omitLeadingOne: boolean,
+	japanese: boolean = false
+): string {
 	if (value === 0) return numerals[0] ?? "0"
 	if (value < 0) return String(value)
 
-	const belowMyriad = (n: number): string => {
+	const zero = japanese ? "" : (numerals[0] ?? "")
+	const belowMyriad = (n: number, keepThousandOne: boolean = false): string => {
 		let out = ""
 		let zeroPending = false
 
@@ -124,11 +135,11 @@ function counting(value: number, numerals: readonly string[], units: readonly st
 			}
 
 			if (zeroPending) {
-				out += numerals[0] ?? ""
+				out += zero
 				zeroPending = false
 			}
 
-			if (!(digit === 1 && place > 0 && omitLeadingOne)) out += numerals[digit] ?? ""
+			if (!(digit === 1 && place > 0 && omitLeadingOne) || (place === 3 && keepThousandOne)) out += numerals[digit] ?? ""
 
 			out += units[place] ?? ""
 		}
@@ -144,12 +155,17 @@ function counting(value: number, numerals: readonly string[], units: readonly st
 	return (
 		(high < 10000 ? belowMyriad(high) : String(high)) +
 		myriad +
-		(low === 0 ? "" : (low < 1000 ? (numerals[0] ?? "") : "") + belowMyriad(low))
+		(low === 0 ? "" : (low < 1000 ? zero : "") + belowMyriad(low, japanese))
 	)
 }
 
 const CJK_UNITS = ["", "十", "百", "千"]
 const KOREAN_UNITS = ["", "십", "백", "천"]
+
+// Word drops the 一 of 一十 only in 10 to 19 themselves: 十一, but 一百一十 and 一十万.
+function chineseThousand(value: number): string {
+	return counting(value, IDEOGRAPH_DIGITS, CJK_UNITS, "万", value >= 10 && value < 20)
+}
 
 // Hebrew numerals (gematria) for 1..999, with 15 and 16 written as 9+6 and 9+7; decimal beyond.
 const HEBREW_HUNDREDS = ["", "ק", "ר", "ש", "ת", "תק", "תר", "תש", "תת", "תתק"]
@@ -319,12 +335,14 @@ export function formatNumber(value: number, format: string, customFormat?: strin
 		case "numberInDash":
 			return `- ${value} -`
 		case "decimalEnclosedCircle":
-		case "decimalEnclosedCircleChinese":
 			return enclosed(value, [
 				[1, 20, 0x2460],
 				[21, 35, 0x3251],
 				[36, 50, 0x32b1]
 			])
+		// Word circles only 1 to 10 of it ([MS-OI29500] §2.1.548).
+		case "decimalEnclosedCircleChinese":
+			return enclosed(value, [[1, 10, 0x2460]])
 		case "decimalEnclosedFullstop":
 			return enclosed(value, [[1, 20, 0x2488]])
 		case "decimalEnclosedParen":
@@ -336,12 +354,14 @@ export function formatNumber(value: number, format: string, customFormat?: strin
 		case "japaneseDigitalTenThousand":
 			return mappedDigits(value, IDEOGRAPH_DIGITS)
 		case "japaneseCounting":
+			return counting(value, IDEOGRAPH_DIGITS, CJK_UNITS, "万", true, true)
+		// Digit by digit from 100 ([MS-DOCX] §2.4).
 		case "chineseCounting":
 		case "taiwaneseCounting":
-			return counting(value, IDEOGRAPH_DIGITS, CJK_UNITS, "万", true)
+			return value === 0 || value >= 100 ? mappedDigits(value, CIRCLE_DIGITS) : chineseThousand(value)
 		case "chineseCountingThousand":
 		case "taiwaneseCountingThousand":
-			return counting(value, IDEOGRAPH_DIGITS, CJK_UNITS, "万", false)
+			return chineseThousand(value)
 		case "koreanDigital":
 			return mappedDigits(value, KOREAN_DIGITS)
 		case "koreanDigital2":

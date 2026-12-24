@@ -6,6 +6,7 @@ import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/t
 import type { RtfLockedBlock } from "../../rtf/write/proof"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import { libreOfficeFormat, wordFormatSequence } from "../../docx/numbering/libreoffice"
+import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { LIST_FORMATS, levelStart } from "../lists"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "../numberFormats"
 import { MAX_COLUMNS } from "../tables"
@@ -8381,25 +8382,61 @@ function newListStyle(
 }
 
 // w:numFmt as style:num-format: the first ODF format that reads as it (lists.ts LIST_FORMATS). decimalFullWidth2
-// draws as decimalFullWidth.
+// draws as decimalFullWidth, taiwaneseCountingThousand as chineseCountingThousand, and so do japaneseCounting,
+// chineseCounting and taiwaneseCounting up to 99.
 const ODF_LIST_FORMATS: ReadonlyMap<string, string> = new Map([
 	...Object.entries(LIST_FORMATS)
 		.map(([odf, word]) => [word, odf] as const)
 		.reverse(),
-	["decimalFullWidth2", "1, 2, 3, ..."]
+	["decimalFullWidth2", "1, 2, 3, ..."],
+	["japaneseCounting", "一, 二, 三, ..."],
+	["chineseCounting", "一, 二, 三, ..."],
+	["taiwaneseCounting", "一, 二, 三, ..."],
+	["taiwaneseCountingThousand", "一, 二, 三, ..."]
+])
+
+// Word's strings for a custom w:numFmt/@w:format ([MS-DOCX] §2.4) as the w:numFmt they name, where ODF_LIST_FORMATS has
+// it.
+const CUSTOM_FORMATS: ReadonlyMap<string, string> = new Map([
+	["", "none"],
+	["1", "decimal"],
+	["a", "lowerLetter"],
+	["A", "upperLetter"],
+	["i", "lowerRoman"],
+	["I", "upperRoman"],
+	["1st, 2nd, 3rd, ...", "ordinal"],
+	["One, Two, Three, ...", "cardinalText"],
+	["First, Second, Third, ...", "ordinalText"],
+	["01, 02, 03, ...", "decimalZero"],
+	["\uff11, \uff12, \uff13, ...", "decimalFullWidth"],
+	["①, ②, ③, ...", "decimalEnclosedCircle"],
+	["*, †, ‡, ...", "chicago"],
+	["א, י, ק, ...", "hebrew1"],
+	["१, २, ३, ...", "hindiNumbers"],
+	["一, 二, 三, ...", "japaneseCounting"],
+	["일, 이, 삼, ...", "koreanCounting"],
+	["ㄱ, ㄴ, ㄷ, ...", "chosung"],
+	["가, 나, 다, ...", "ganada"],
+	["ア, イ, ウ, ...", "aiueoFullWidth"],
+	["ｱ, ｲ, ｳ, ...", "aiueo"],
+	["イ, ロ, ハ, ...", "irohaFullWidth"],
+	["ｲ, ﾛ, ﾊ, ...", "iroha"]
 ])
 
 // A w:lvl as an ODF list level style (Part 3 §16.33 to §16.35, §16.37), "" for a level past the nine ODF has; undefined for
 // what has no form. `element`: text:list-level-style (a list style's -bullet/-number) or text:outline-level-style.
+// `fallback`: the style:num-format of a number format without one.
 export function levelStyle(
 	numbering: XmlDocument,
 	level: number,
 	fonts: { face(family: string): string },
-	element: "text:list-level-style" | "text:outline-level-style"
+	element: "text:list-level-style" | "text:outline-level-style",
+	fallback?: string
 ): string | undefined {
 	const ilvl = Number(numbering.attribute(level, "w:ilvl") ?? "0")
 	const value = (local: string): string | undefined => numbering.attribute(childNamed(numbering, level, local), "w:val")
-	const format = value("numFmt") ?? "decimal"
+	const numFmt = levelNumberFormat(numbering, level)
+	const format = numbering.attribute(numFmt, "w:val") ?? "decimal"
 	const text = value("lvlText") ?? ""
 	const start = value("start") ?? "1"
 	const suffix = value("suff") ?? "tab"
@@ -8423,8 +8460,10 @@ export function levelStyle(
 		return `<text:list-level-style-bullet text:level="${ilvl + 1}" text:bullet-char="${esc(text === "" ? "•" : text)}">${properties}${font === undefined ? "" : `<style:text-properties style:font-name="${esc(fonts.face(font))}"/>`}</text:list-level-style-bullet>`
 	}
 
-	const sequence = libreOfficeFormat(numbering.attribute(childNamed(numbering, level, "numFmt"), "w:format"))
-	const numFormat = sequence?.odf ?? ODF_LIST_FORMATS.get(format) ?? wordFormatSequence(format)?.odf
+	const pattern = numbering.attribute(numFmt, "w:format")
+	const sequence = libreOfficeFormat(pattern)
+	const word = (format === "custom" && pattern !== undefined ? CUSTOM_FORMATS.get(pattern) : undefined) ?? format
+	const numFormat = sequence?.odf ?? ODF_LIST_FORMATS.get(word) ?? wordFormatSequence(word)?.odf ?? fallback
 
 	if (numFormat === undefined) return undefined
 
