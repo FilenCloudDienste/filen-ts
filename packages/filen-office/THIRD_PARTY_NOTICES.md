@@ -183,12 +183,13 @@ defect or inaccuracy in this document or the included data.
 - Source: HarfBuzz 14.6.0 (`COPYING` SHA-256 `ba8f810f2455c2f08e2d56bb49b72f37fcf68f1f4fade38977cfd7372050ad64`), https://github.com/harfbuzz/harfbuzz
 - Copyright: the HarfBuzz authors (Google, Inc., Behdad Esfahbod, Red Hat, Inc. and the others its `COPYING` lists)
 - Licence: "Old MIT" (text below)
-- Derived files, written for `@filen/office` (tables and the structure of the algorithms ported to TypeScript, no source file copied), first ported and last changed on 2026-10-22:
+- Derived files, written for `@filen/office` (tables and the structure of the algorithms ported to TypeScript, no source file copied), first ported on 2026-10-22 and last changed on 2026-12-24:
   - `src/core/pdfwrite/fonts/shape.ts` (the Arabic joining state table of `src/hb-ot-shaper-arabic.cc`; the default feature order of `src/hb-ot-shape.cc`)
   - `src/core/pdfwrite/fonts/indic.ts` (the syllable grammar of `src/hb-ot-shaper-indic-machine.rl`; initial and final reordering and the per-script settings of `src/hb-ot-shaper-indic.cc`)
   - `src/core/pdfwrite/fonts/unicode.ts` (the modified combining classes of `src/hb-unicode.hh`)
-  - `src/core/pdfwrite/fonts/gpos.ts` (the cursive attachment convention of `src/OT/Layout/GPOS/CursivePosFormat1.hh`)
-- `src/tests/fixtures/pdfFonts/harfbuzz.json` is the output of `hb-shape` 14.6.0 for the test samples.
+  - `src/core/pdfwrite/fonts/gpos.ts` (the cursive attachment convention of `src/OT/Layout/GPOS/CursivePosFormat1.hh`; the choice of a mark's base in `src/OT/Layout/GPOS/MarkBasePosFormat1.hh`)
+  - `src/core/pdfwrite/fonts/apply.ts` (which joiners matching skips, `matcher_t` of `src/hb-ot-layout-gsubgpos.hh`)
+- `src/tests/fixtures/pdfFonts/harfbuzz.json` is the output of `hb-shape` 14.6.0 for the test samples, `harfbuzzJoiners.json` that of `hb-shape` 15.1.0.
 
 ```
 Permission is hereby granted, without written agreement and without

@@ -1,7 +1,6 @@
 import { LookupApplier } from "./apply"
-import { AttachType } from "./buffer"
+import { AttachType, GlyphFlag } from "./buffer"
 import { GlyphClass, LookupFlag, classOf, coverageIndex } from "./otl"
-import { isDefaultIgnorable } from "./unicode"
 
 // GPOS lookup types 1-8 (OpenType 1.9 "GPOS — Glyph Positioning Table"), and type 9 extension subtables, which
 // LayoutTable (otl.ts) resolves to the type they wrap. Device tables and contour-point anchors are not used: PDF
@@ -12,6 +11,7 @@ import { isDefaultIgnorable } from "./unicode"
 export class PositioningApplier extends LookupApplier {
 	// The run's direction, for cursive attachment.
 	rtl = false
+	protected override readonly positioning = true
 
 	protected isReverse(): boolean {
 		return false
@@ -164,7 +164,7 @@ export class PositioningApplier extends LookupApplier {
 
 		if (entryOffset === 0) return -1
 
-		const j = this.step(i, -1, false)
+		const j = this.step(i, -1)
 
 		if (j < 0) return -1
 
@@ -218,17 +218,31 @@ export class PositioningApplier extends LookupApplier {
 		return i + 1
 	}
 
-	// The previous glyph a mark attaches to: the first one back that is not a mark.
+	// The previous glyph a mark attaches to: the first one back that is neither a mark nor an ignorable stepped over.
 	private previousBase(i: number): number {
 		const buffer = this.buffer
 
 		let k = i - 1
 
-		while (k >= 0 && buffer.glyphClass[k] === GlyphClass.MARK) k--
+		while (k >= 0 && (buffer.glyphClass[k] === GlyphClass.MARK || this.ignorable(k, false))) k--
 
 		this.visit(i - k)
 
 		return k
+	}
+
+	// Whether glyph `k` is a later glyph of a multiple substitution, right after the one before it. A mark on such a
+	// base attaches to the last glyph of the sequence that the subtable covers (HarfBuzz's MarkBasePosFormat1.hh).
+	private continuesSequence(k: number): boolean {
+		const buffer = this.buffer
+		const both = (buffer.flags[k] ?? 0) & (buffer.flags[k - 1] ?? 0)
+
+		return (
+			(both & GlyphFlag.MULTIPLIED) !== 0 &&
+			buffer.glyphClass[k - 1] !== GlyphClass.MARK &&
+			buffer.ligId[k] === buffer.ligId[k - 1] &&
+			buffer.ligComp[k] === (buffer.ligComp[k - 1] ?? 0) + 1
+		)
 	}
 
 	private attachMark(i: number, base: number, markArray: number, markIndex: number, baseAnchor: number): number {
@@ -253,11 +267,18 @@ export class PositioningApplier extends LookupApplier {
 
 		if (markIndex < 0) return -1
 
-		const base = this.previousBase(i)
+		const baseCoverage = offset + view.getUint16(offset + 4)
 
-		if (base < 0) return -1
+		let base = this.previousBase(i)
+		let baseIndex = -1
 
-		const baseIndex = coverageIndex(view, offset + view.getUint16(offset + 4), buffer.glyph[base] ?? 0)
+		while (base >= 0) {
+			baseIndex = coverageIndex(view, baseCoverage, buffer.glyph[base] ?? 0)
+
+			if (baseIndex >= 0 || !this.continuesSequence(base)) break
+
+			base = this.previousBase(base)
+		}
 
 		if (baseIndex < 0) return -1
 
@@ -314,7 +335,7 @@ export class PositioningApplier extends LookupApplier {
 	}
 
 	// The mark before `i` that mark-to-mark attaches to: marks the lookup's filter set or attachment class
-	// excludes, and default ignorables, are stepped over; anything else stops the search.
+	// excludes, and ignorables, are stepped over; anything else stops the search.
 	private previousMark(i: number): number {
 		const buffer = this.buffer
 		const flag = this.lookup.flag & ~(LookupFlag.IGNORE_BASE_GLYPHS | LookupFlag.IGNORE_LIGATURES | LookupFlag.IGNORE_MARKS)
@@ -323,7 +344,7 @@ export class PositioningApplier extends LookupApplier {
 		let k = i - 1
 
 		for (; k >= 0; k--) {
-			if (isDefaultIgnorable(buffer.cp[k] ?? 0)) continue
+			if (this.ignorable(k, false)) continue
 			if (buffer.glyphClass[k] !== GlyphClass.MARK) break
 			if (!this.ignoredByFlag(k, flag, this.lookup.markFilteringSet)) {
 				found = k

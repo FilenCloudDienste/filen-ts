@@ -1,11 +1,13 @@
-import type { GlyphBuffer } from "./buffer"
+import { GlyphFlag, type GlyphBuffer } from "./buffer"
 import { GlyphClass, LookupFlag, classOf, coverageIndex, type GlyphDefinitions, type LayoutTable, type Lookup } from "./otl"
 import { isDefaultIgnorable } from "./unicode"
 
 // Lookup application shared by GSUB and GPOS (OpenType 1.9, "OpenType Layout common table formats": lookup
 // flags, contextual and chained contextual subtables). Glyph skipping follows the lookup flag and mark
-// filtering set; default-ignorable characters (ZWJ unless the feature handles it itself) are skipped while
-// matching context, ZWNJ never is.
+// filtering set; default-ignorable characters are skipped too, the joiners by HarfBuzz's rules (matcher_t in
+// src/hb-ot-layout-gsubgpos.hh, HarfBuzz 14.6.0, "Old MIT" licence, see THIRD_PARTY_NOTICES.md). ZWJ: always
+// skipped in backtrack and lookahead, and in input unless the feature handles it itself. ZWNJ: always skipped in
+// GPOS, never in GSUB input, and in GSUB backtrack and lookahead unless the feature handles both joiners itself.
 
 // Nested lookups beyond this depth are not run. Every lookup application is charged to the run's operations
 // budget (GlyphBuffer.limit), which ends the run's shaping when spent.
@@ -28,7 +30,7 @@ export interface LookupSettings {
 	readonly mask: number
 	// Matching stays inside one syllable (Indic and other per-syllable features).
 	readonly perSyllable: boolean
-	// ZWJ is skipped while matching (false where the feature itself handles ZWJ).
+	// ZWJ is skipped while matching input (false where the feature itself handles ZWJ); context always skips it.
 	readonly autoZwj: boolean
 }
 
@@ -40,6 +42,8 @@ export abstract class LookupApplier {
 	protected lookup!: Lookup
 	protected settings!: LookupSettings
 	protected nesting = 0
+	// GPOS: joiners block no positioning.
+	protected readonly positioning: boolean = false
 	// Glyphs stepped to or over since the last operation charged for them.
 	private visits = 0
 
@@ -149,27 +153,32 @@ export abstract class LookupApplier {
 		return false
 	}
 
-	// Whether matching may step over glyph `k`: skipped by the lookup flag, or a default ignorable.
-	protected skippable(k: number): boolean {
-		if (this.ignoredByFlag(k, this.lookup.flag, this.lookup.markFilteringSet)) return true
-
+	// Whether glyph `k` is a default ignorable that matching input, or `context` (backtrack and lookahead), steps over.
+	// One the font replaced with another glyph is none any more: fonts mark a joiner they handled that way.
+	protected ignorable(k: number, context: boolean): boolean {
 		const cp = this.buffer.cp[k] ?? 0
 
-		if (cp === ZWNJ || !isDefaultIgnorable(cp)) return false
+		if (!isDefaultIgnorable(cp) || ((this.buffer.flags[k] ?? 0) & GlyphFlag.SUBSTITUTED) !== 0) return false
+		if (cp === ZWJ) return context || this.settings.autoZwj
+		// Only the Indic features are both per syllable and manual; they handle ZWNJ as well, the Arabic ones just ZWJ.
+		if (cp === ZWNJ) return this.positioning || (context && (this.settings.autoZwj || !this.settings.perSyllable))
 
-		return this.settings.autoZwj || cp !== ZWJ
+		return true
 	}
 
-	// The next glyph after (dir 1) or before (dir -1) `from` that matching considers, or -1.
-	step(from: number, dir: 1 | -1, limitToSyllable: boolean = this.settings.perSyllable): number {
+	// The next glyph after (dir 1) or before (dir -1) `from` that matching considers, or -1. With `test`, a default
+	// ignorable that passes it as glyph `n` of the rule is not stepped over: the rule names it.
+	step(from: number, dir: 1 | -1, context = false, test?: GlyphTest, n = 0): number {
 		const buffer = this.buffer
+		const limitToSyllable = this.settings.perSyllable
 		const syllable = buffer.syllable[from] ?? 0
 		let found = -1
 		let k = from + dir
 
 		for (; k >= 0 && k < buffer.length; k += dir) {
 			if (limitToSyllable && (buffer.syllable[k] ?? 0) !== syllable) break
-			if (!this.skippable(k)) {
+			if (this.ignoredByFlag(k, this.lookup.flag, this.lookup.markFilteringSet)) continue
+			if (!this.ignorable(k, context) || test?.(buffer.glyph[k] ?? 0, n) === true) {
 				found = k
 				break
 			}
@@ -196,20 +205,14 @@ export abstract class LookupApplier {
 
 	// Matches `count` further input glyphs after `i` (the first is covered by the caller) with `test`, filling
 	// `positions` (positions[0] = i). Input glyphs must carry the lookup mask unless `context`.
-	protected matchInput(
-		i: number,
-		count: number,
-		test: (glyph: number, index: number) => boolean,
-		positions: number[],
-		context: boolean
-	): boolean {
+	protected matchInput(i: number, count: number, test: GlyphTest, positions: number[], context: boolean): boolean {
 		positions.length = 0
 		positions.push(i)
 
 		let k = i
 
 		for (let n = 1; n < count; n++) {
-			k = this.step(k, 1)
+			k = this.step(k, 1, false, test, n)
 
 			if (k < 0) return false
 
@@ -224,11 +227,11 @@ export abstract class LookupApplier {
 		return true
 	}
 
-	protected matchBacktrack(i: number, count: number, test: (glyph: number, index: number) => boolean): boolean {
+	protected matchBacktrack(i: number, count: number, test: GlyphTest): boolean {
 		let k = i
 
 		for (let n = 0; n < count; n++) {
-			k = this.step(k, -1)
+			k = this.step(k, -1, true, test, n)
 
 			if (k < 0 || !test(this.buffer.glyph[k] ?? 0, n)) return false
 		}
@@ -236,11 +239,11 @@ export abstract class LookupApplier {
 		return true
 	}
 
-	protected matchLookahead(last: number, count: number, test: (glyph: number, index: number) => boolean): boolean {
+	protected matchLookahead(last: number, count: number, test: GlyphTest): boolean {
 		let k = last
 
 		for (let n = 0; n < count; n++) {
-			k = this.step(k, 1)
+			k = this.step(k, 1, true, test, n)
 
 			if (k < 0 || !test(this.buffer.glyph[k] ?? 0, n)) return false
 		}
@@ -491,6 +494,8 @@ export abstract class LookupApplier {
 	}
 }
 
+// Whether a glyph is what the rule has at `index`.
+type GlyphTest = (glyph: number, index: number) => boolean
 type ValueTest = (glyph: number, value: number) => boolean
 
 function glyphTest(glyph: number, value: number): boolean {

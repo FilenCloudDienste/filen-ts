@@ -1,0 +1,113 @@
+{
+	"source": "hb-shape (HarfBuzz) 15.1.0, hb-shape --remove-default-ignorables; per glyph in visual order: id@x,y, the absolute origin in font units",
+	"cases": [
+		{
+			"font": "noto/noto-sans-bengali/NotoSansBengali-Regular.ttf.gz",
+			"text": "ল্\u200dপ",
+			"rtl": false,
+			"glyphs": "243@0,0 274@402,0 312@52,-80"
+		},
+		{
+			"font": "noto/noto-sans-bengali/NotoSansBengali-Regular.ttf.gz",
+			"text": "ক্\u200dত",
+			"rtl": false,
+			"glyphs": "151@0,0 320@545,23 346@710,0"
+		},
+		{
+			"font": "noto/noto-sans-bengali/NotoSansBengali-Regular.ttf.gz",
+			"text": "প্\u200dত",
+			"rtl": false,
+			"glyphs": "234@0,0 303@21,-49"
+		},
+		{
+			"font": "noto/noto-sans-bengali/NotoSansBengali-Regular.ttf.gz",
+			"text": "ত্\u200dক",
+			"rtl": false,
+			"glyphs": "71@0,0 25@542,0"
+		},
+		{
+			"font": "noto/noto-sans-bengali/NotoSansBengali-Regular.ttf.gz",
+			"text": "ক্\u200cত",
+			"rtl": false,
+			"glyphs": "25@0,0 70@414,0 40@807,0"
+		},
+		{
+			"font": "noto/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf.gz",
+			"text": "ज्\u200dज",
+			"rtl": false,
+			"glyphs": "655@0,0 63@572,0"
+		},
+		{
+			"font": "noto/noto-sans-tamil/NotoSansTamil-Regular.ttf.gz",
+			"text": "ஹார்ட்\u200cவேர்",
+			"rtl": false,
+			"glyphs": "40@0,0 41@1619,0 90@2259,0 82@2899,0 47@3517,0 36@4237,0 90@5281,0"
+		},
+		{
+			"font": "noto/noto-sans-telugu/NotoSansTelugu-Regular.ttf.gz",
+			"text": "సాహ్\u200cని",
+			"rtl": false,
+			"glyphs": "180@0,0 145@1000,0 202@2002,0"
+		},
+		{
+			"font": "noto/noto-naskh-arabic/NotoNaskhArabic-Regular.ttf.gz",
+			"text": "خانه\u200cٔ",
+			"rtl": true,
+			"glyphs": "305@163,-289 81@0,0 288@517,-308 19@452,0 9@727,0 288@1204,-330 25@980,0"
+		},
+		{
+			"font": "noto/noto-naskh-arabic/NotoNaskhArabic-Regular.ttf.gz",
+			"text": "خانه\u200cِ",
+			"rtl": true,
+			"glyphs": "436@149,-62 81@0,0 288@517,-308 19@452,0 9@727,0 288@1204,-330 25@980,0"
+		},
+		{
+			"font": "noto/noto-naskh-arabic/NotoNaskhArabic-Regular.ttf.gz",
+			"text": "متحد\u200cه",
+			"rtl": true,
+			"glyphs": "88@0,0 27@408,0 24@882,0 294@1601,-444 18@1548,0 77@1908,0"
+		},
+		{
+			"font": "noto/noto-naskh-arabic/NotoNaskhArabic-Regular.ttf.gz",
+			"text": "منطقه\u200dٔ",
+			"rtl": true,
+			"glyphs": "305@0,0 82@0,0 294@439,-333 50@381,0 42@768,0 288@1482,-428 16@1397,0 77@1689,0"
+		},
+		{
+			"font": "noto/noto-naskh-arabic/NotoNaskhArabic-Regular.ttf.gz",
+			"text": "بّ\u200dَ",
+			"rtl": true,
+			"glyphs": "380@0,0 374@49,-170 323@70,-31 19@0,0"
+		},
+		{
+			"font": "carlito/Carlito-Regular.ttf.gz",
+			"text": "T\u200co",
+			"rtl": false,
+			"glyphs": "36@0,0 111@816,0"
+		},
+		{
+			"font": "carlito/Carlito-Regular.ttf.gz",
+			"text": "of\u200cfice",
+			"rtl": false,
+			"glyphs": "111@0,0 61@1080,0 67@1685,0 49@2769,0 59@3635,0"
+		},
+		{
+			"font": "noto/noto-sans-hebrew/NotoSansHebrew-Regular.ttf.gz",
+			"text": "אֱ\u200dֽ",
+			"rtl": true,
+			"glyphs": "41@79,0 3@0,0"
+		},
+		{
+			"font": "noto/noto-sans-hebrew/NotoSansHebrew-Regular.ttf.gz",
+			"text": "אֲ\u200dֽ",
+			"rtl": true,
+			"glyphs": "37@80,0 3@0,0"
+		},
+		{
+			"font": "noto/noto-sans-hebrew/NotoSansHebrew-Regular.ttf.gz",
+			"text": "אֳ\u200dֽ",
+			"rtl": true,
+			"glyphs": "39@78,0 3@0,0"
+		}
+	]
+}
