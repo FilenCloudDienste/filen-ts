@@ -51,13 +51,13 @@ import {
 	getDriveEmptyState,
 	resolveDriveHeaderTitle,
 	resolveDriveSearchScopeName,
-	rawUploadTimestamp,
 	pickDisplayTimestamp,
 	directorySizeTypeForDrivePath,
 	filterDriveItemsBySearchQuery,
 	normalizeCustomDirColorHex,
 	sanitizeDirColorHexInput
 } from "@/features/drive/utils"
+import { rawUploadTimestamp } from "@/lib/uploadDate"
 import type { DrivePath, SelectOptions, DrivePathType } from "@/hooks/useDrivePath"
 import type { DriveItem } from "@/types"
 

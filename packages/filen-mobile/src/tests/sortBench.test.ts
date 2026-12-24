@@ -120,7 +120,9 @@ function buildDriveItems(n: number, salt: string): DriveItem[] {
 			data: {
 				uuid: makeUuid(i, salt),
 				size: BigInt((i * 104729) % 10_000_000_000),
-				timestamp: BigInt(ts),
+				...(type === "sharedDirectory" || type === "sharedRootDirectory"
+					? { inner: { timestamp: BigInt(ts) } }
+					: { timestamp: BigInt(ts) }),
 				decryptedMeta: {
 					name: makeName(i, salt),
 					mime: isFileClass ? (i % 3 === 0 ? "image/jpeg" : i % 3 === 1 ? "application/pdf" : "video/mp4") : undefined,
@@ -242,40 +244,30 @@ function refMimeKey(item: any): string {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function refDateKey(item: any): number {
-	return Number(
-		item.type === "file"
-			? item.data.timestamp
-			: item.type === "directory"
-				? item.data.timestamp
-				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
-	)
+	return Number(item.data.inner ? item.data.inner.timestamp : item.data.timestamp)
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function refLastModifiedKey(item: any): number {
+	const meta = item.data.decryptedMeta
+
 	return Number(
 		item.type === "file"
-			? (item.data.decryptedMeta?.modified ?? item.data.timestamp)
-			: item.type === "directory"
-				? (item.data.decryptedMeta?.created ?? item.data.timestamp)
-				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.modified ?? item.data.decryptedMeta?.created ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
+			? (meta?.modified ?? refDateKey(item))
+			: refIsDir(item.type)
+				? (meta?.created ?? refDateKey(item))
+				: (meta?.modified ?? meta?.created ?? refDateKey(item))
 	)
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function refCreationKey(item: any): number {
+	const meta = item.data.decryptedMeta
+
 	return Number(
-		item.type === "file"
-			? (item.data.decryptedMeta?.created ?? item.data.timestamp)
-			: item.type === "directory"
-				? (item.data.decryptedMeta?.created ?? item.data.timestamp)
-				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
+		item.type === "file" || refIsDir(item.type)
+			? (meta?.created ?? refDateKey(item))
+			: (meta?.created ?? meta?.modified ?? refDateKey(item))
 	)
 }
 
@@ -330,7 +322,8 @@ function refCompare(mode: SortByType, a: any, b: any): number {
 			const bTs = key(b)
 
 			if (aTs === bTs) {
-				const diff = refUuidNumber(a.data.uuid) - refUuidNumber(b.data.uuid)
+				const nameDiff = refCompareStringsNumeric(refNameKey(a), refNameKey(b))
+				const diff = nameDiff !== 0 ? nameDiff : refUuidNumber(a.data.uuid) - refUuidNumber(b.data.uuid)
 
 				return asc ? diff : -diff
 			}

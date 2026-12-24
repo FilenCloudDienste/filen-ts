@@ -1,14 +1,8 @@
 import type { DriveItem } from "@/types"
 
-// Shared rows carry no upload timestamp and fall back to their file dates.
-export function uploadDateSortKey(item: DriveItem): number {
-	return Number(
-		item.type === "file"
-			? item.data.timestamp
-			: item.type === "directory"
-				? item.data.timestamp
-				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
-	)
+// Every item carries its upload time (ms): shared directories under `data.inner`, all others under `data`.
+export function rawUploadTimestamp(item: DriveItem): number {
+	return item.type === "sharedDirectory" || item.type === "sharedRootDirectory"
+		? Number(item.data.inner.timestamp)
+		: Number(item.data.timestamp)
 }

@@ -225,16 +225,6 @@ export function resolveDriveSearchScopeName({
 	})
 }
 
-// The raw "uploaded" timestamp, normalized across the DriveItem shapes used by the
-// item-info rows: shared (non-root + root) directories carry it under `data.inner`,
-// every other shape carries it directly under `data`. Returned as a number for
-// `simpleDate`. Mirrors the per-type access the info rows did inline before.
-export function rawUploadTimestamp(item: DriveItem): number {
-	return item.type === "sharedDirectory" || item.type === "sharedRootDirectory"
-		? Number(item.data.inner.timestamp)
-		: Number(item.data.timestamp)
-}
-
 // Picks the timestamp to display for a created/modified row: the decrypted-meta
 // value when present, else the raw upload timestamp. Preserves the original
 // truthiness fallback (a 0 / 0n / missing meta value falls back to the upload

@@ -16,7 +16,6 @@ vi.mock("@/lib/time", () => ({ simpleDate: () => "date" }))
 vi.mock("@/lib/previewType", () => ({ getDriveItemPreviewType: () => "pdf" }))
 vi.mock("@/features/drive/queries/useDirectorySize.query", () => ({ default: () => ({ data: undefined }) }))
 vi.mock("@/features/drive/utils", () => ({
-	rawUploadTimestamp: () => 0,
 	pickDisplayTimestamp: () => 0,
 	directorySizeTypeForDrivePath: () => "normal"
 }))

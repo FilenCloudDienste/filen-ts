@@ -9,7 +9,8 @@ import { simpleDate } from "@/lib/time"
 import { getDriveItemPreviewType } from "@/lib/previewType"
 import { useTranslation } from "react-i18next"
 import { isFileItem, isDirectoryItem } from "@/features/drive/driveSelectors"
-import { rawUploadTimestamp, pickDisplayTimestamp, directorySizeTypeForDrivePath } from "@/features/drive/utils"
+import { pickDisplayTimestamp, directorySizeTypeForDrivePath } from "@/features/drive/utils"
+import { rawUploadTimestamp } from "@/lib/uploadDate"
 import { type DrivePathType } from "@/hooks/useDrivePath"
 
 function useDriveItemInfoRows(
@@ -138,7 +139,7 @@ function useDriveItemInfoRows(
 						return null
 					}
 
-					return simpleDate(pickDisplayTimestamp(item.data.decryptedMeta.created, rawUploadTimestamp(item)))
+					return simpleDate(new Date(pickDisplayTimestamp(item.data.decryptedMeta.created, rawUploadTimestamp(item))))
 				})()
 			},
 			{
@@ -154,7 +155,7 @@ function useDriveItemInfoRows(
 					// (preserves the prior per-type behavior).
 					const metaTimestamp = isFileItem(item) ? item.data.decryptedMeta?.modified : item.data.decryptedMeta?.created
 
-					return simpleDate(pickDisplayTimestamp(metaTimestamp, rawUploadTimestamp(item)))
+					return simpleDate(new Date(pickDisplayTimestamp(metaTimestamp, rawUploadTimestamp(item))))
 				})()
 			},
 			{

@@ -101,10 +101,13 @@ export const InternalAttachment = ({ data, maxWidth, fromSelf }: { data: Interna
 						</Text>
 						<Text className={detailClassName}>
 							{simpleDate(
-								Number(
-									data.info.root.inner.meta.tag === DirMeta_Tags.Decoded && data.info.root.inner.meta.inner[0].created
-										? data.info.root.inner.meta.inner[0].created
-										: data.info.root.inner.timestamp
+								// A Date, since simpleDate reads small numbers as seconds.
+								new Date(
+									Number(
+										data.info.root.inner.meta.tag === DirMeta_Tags.Decoded && data.info.root.inner.meta.inner[0].created
+											? data.info.root.inner.meta.inner[0].created
+											: data.info.root.inner.timestamp
+									)
 								)
 							)}
 						</Text>

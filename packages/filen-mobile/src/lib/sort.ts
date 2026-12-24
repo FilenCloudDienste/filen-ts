@@ -13,7 +13,7 @@ import { type DriveItem, type Note } from "@/types"
 import type { ListItem as NoteListItem, Item as NoteItem, DataItem as NoteDataItem } from "@/features/notes/components/note"
 import i18n from "@/lib/i18n"
 import { intlLanguage } from "@/lib/time"
-import { uploadDateSortKey } from "@/lib/uploadDate"
+import { rawUploadTimestamp } from "@/lib/uploadDate"
 import { isDirectoryItem, isFileItem } from "@/features/drive/driveSelectors"
 
 // Constructing an Intl.DateTimeFormat is ~98% of the cost of formatting one date with it (measured
@@ -73,8 +73,8 @@ function lastModifiedSortKey(item: DriveItem): number {
 			: item.type === "directory"
 				? (item.data.decryptedMeta?.created ?? item.data.timestamp)
 				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.modified ?? item.data.decryptedMeta?.created ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
+					? (item.data.decryptedMeta?.modified ?? item.data.decryptedMeta?.created ?? rawUploadTimestamp(item))
+					: (item.data.decryptedMeta?.created ?? rawUploadTimestamp(item))
 	)
 }
 
@@ -85,16 +85,16 @@ function creationSortKey(item: DriveItem): number {
 			: item.type === "directory"
 				? (item.data.decryptedMeta?.created ?? item.data.timestamp)
 				: item.type === "sharedFile" || item.type === "sharedRootFile"
-					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? 0)
-					: (item.data.decryptedMeta?.created ?? 0)
+					? (item.data.decryptedMeta?.created ?? item.data.decryptedMeta?.modified ?? rawUploadTimestamp(item))
+					: (item.data.decryptedMeta?.created ?? rawUploadTimestamp(item))
 	)
 }
 
 // Best-effort capture time (ms) for the photos timeline — see @filen/shared's
-// estimateCaptureTimestamp for the floor/ceiling/min-of-candidates rationale. Non-file,
-// non-shared arms have no capture concept and fall back to creationSortKey; shared items
-// carry no server upload timestamp, so the ceiling is unbounded and a fully-disqualified
-// estimate (non-finite) also falls back to creationSortKey.
+// estimateCaptureTimestamp for the floor/ceiling/min-of-candidates rationale. Directories
+// have no capture concept and fall back to creationSortKey; shared files are not bounded
+// by their upload time, so a fully-disqualified estimate (non-finite) also falls back to
+// creationSortKey.
 //
 // Exported because it is ALSO the display date for the photos grid — the floating date
 // chip must label rows with the same timestamp the timeline is ordered by (#43), or
@@ -121,8 +121,8 @@ const sortModes = {
 	mimeDesc: { kind: "parts", isAsc: false, stringKey: mimeSortKey, tiebreakByName: true },
 	lastModifiedAsc: { kind: "timestamp", isAsc: true, timestampKey: lastModifiedSortKey },
 	lastModifiedDesc: { kind: "timestamp", isAsc: false, timestampKey: lastModifiedSortKey },
-	uploadDateAsc: { kind: "timestamp", isAsc: true, timestampKey: uploadDateSortKey },
-	uploadDateDesc: { kind: "timestamp", isAsc: false, timestampKey: uploadDateSortKey },
+	uploadDateAsc: { kind: "timestamp", isAsc: true, timestampKey: rawUploadTimestamp },
+	uploadDateDesc: { kind: "timestamp", isAsc: false, timestampKey: rawUploadTimestamp },
 	creationAsc: { kind: "timestamp", isAsc: true, timestampKey: creationSortKey },
 	creationDesc: { kind: "timestamp", isAsc: false, timestampKey: creationSortKey },
 	captureDesc: { kind: "timestamp", isAsc: false, timestampKey: captureTimestamp }

@@ -35,12 +35,15 @@ function makeItem(
 		mime: string
 	}>
 ): DriveItem {
+	const timestamp = overrides?.timestamp ?? 1000
+
 	return {
 		type,
 		data: {
 			uuid: overrides?.uuid ?? crypto.randomUUID(),
 			size: overrides?.size ?? 0n,
-			timestamp: overrides?.timestamp ?? 1000,
+			// Shared directories carry their upload time under `inner`.
+			...(type === "sharedDirectory" || type === "sharedRootDirectory" ? { inner: { timestamp } } : { timestamp }),
 			decryptedMeta: {
 				name,
 				mime: overrides?.mime ?? "application/octet-stream",
@@ -294,58 +297,63 @@ describe("itemSorter", () => {
 			expect(desc.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["bbb-dir", "aaa-dir"])
 		})
 
-		it("sorts sharedFile items by uploadDateAsc using decryptedMeta.created", () => {
-			// compareDate for sharedFile: uses decryptedMeta.created ?? decryptedMeta.modified ?? 0
-			const older = makeItem("sharedFile", "old-shared.txt", { created: 1000, timestamp: 9999 })
-			const newer = makeItem("sharedFile", "new-shared.txt", { created: 8000, timestamp: 1 })
+		it.each(["sharedFile", "sharedRootFile", "sharedDirectory", "sharedRootDirectory"])(
+			"sorts %s items by their upload time, not their file dates, under the upload date modes",
+			type => {
+				const uploadedLast = makeItem(type, "old-photo", { created: 1000, modified: 1000, timestamp: 9999 })
+				const uploadedFirst = makeItem(type, "new-scan", { created: 8000, modified: 8000, timestamp: 1 })
 
-			const result = itemSorter.sortItems([newer, older], "uploadDateAsc")
+				const asc = itemSorter.sortItems([uploadedLast, uploadedFirst], "uploadDateAsc")
+				expect(asc.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["new-scan", "old-photo"])
 
-			expect(result.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["old-shared.txt", "new-shared.txt"])
-		})
+				const desc = itemSorter.sortItems([uploadedFirst, uploadedLast], "uploadDateDesc")
+				expect(desc.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["old-photo", "new-scan"])
+			}
+		)
 
-		it("sorts sharedFile items by uploadDateDesc using decryptedMeta.created", () => {
-			const older = makeItem("sharedFile", "old-shared.txt", { created: 1000, timestamp: 9999 })
-			const newer = makeItem("sharedFile", "new-shared.txt", { created: 8000, timestamp: 1 })
+		it("sorts a sharedFile without a created date by its upload time, not its modified date", () => {
+			const withoutCreated = (name: string, modified: number, timestamp: number): DriveItem =>
+				({
+					type: "sharedFile",
+					data: {
+						uuid: `uuid-${name}`,
+						size: 0n,
+						timestamp,
+						decryptedMeta: { name, mime: "text/plain", modified, created: null },
+						undecryptable: false
+					}
+				}) as unknown as DriveItem
+			const itemA = withoutCreated("a.txt", 8000, 1000)
+			const itemB = withoutCreated("b.txt", 2000, 9999)
 
-			const result = itemSorter.sortItems([older, newer], "uploadDateDesc")
-
-			expect(result.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["new-shared.txt", "old-shared.txt"])
-		})
-
-		it("sharedFile compareDate falls back to decryptedMeta.modified when created is null/undefined", () => {
-			// compareDate for sharedFile: (decryptedMeta.created ?? decryptedMeta.modified ?? 0)
-			// ?? is nullish-coalescing: only skips null/undefined, NOT 0.
-			// Use null for created so the fallback to modified is exercised.
-			const itemA = {
-				type: "sharedFile",
-				data: {
-					uuid: "uuid-a",
-					size: 0n,
-					timestamp: 9999,
-					decryptedMeta: { name: "a.txt", mime: "text/plain", modified: 2000, created: null },
-					undecryptable: false
-				}
-			} as unknown as DriveItem
-
-			const itemB = {
-				type: "sharedFile",
-				data: {
-					uuid: "uuid-b",
-					size: 0n,
-					timestamp: 9999,
-					decryptedMeta: { name: "b.txt", mime: "text/plain", modified: 8000, created: null },
-					undecryptable: false
-				}
-			} as unknown as DriveItem
-
-			// modified: 2000 < 8000, so a.txt sorts first ascending
 			const asc = itemSorter.sortItems([itemB, itemA], "uploadDateAsc")
 			expect(asc.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["a.txt", "b.txt"])
 
-			// descending: b.txt (modified 8000) sorts first
 			const desc = itemSorter.sortItems([itemA, itemB], "uploadDateDesc")
 			expect(desc.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["b.txt", "a.txt"])
+		})
+
+		it.each(
+			(["sharedFile", "sharedRootFile", "sharedDirectory", "sharedRootDirectory"] as const).flatMap(type =>
+				(["lastModifiedDesc", "creationDesc"] as const).map(mode => [type, mode] as const)
+			)
+		)("places a %s without file dates at its upload time under %s", (type, mode) => {
+			const undated = makeItem(type, "undated", { timestamp: 5000 })
+
+			undated.data.decryptedMeta = null
+
+			const older = makeItem(type, "older", { created: 1000, modified: 1000, timestamp: 9999 })
+			const newer = makeItem(type, "newer", { created: 8000, modified: 8000, timestamp: 1 })
+
+			expect(itemSorter.sortItems([undated, older, newer], mode)).toEqual([newer, undated, older])
+		})
+
+		it("keeps the order of the shared file dates: modified first for last modified, created first for creation", () => {
+			const a = makeItem("sharedFile", "a.txt", { created: 1000, modified: 9000 })
+			const b = makeItem("sharedFile", "b.txt", { created: 2000, modified: 8000 })
+
+			expect(itemSorter.sortItems([a, b], "lastModifiedAsc")).toEqual([b, a])
+			expect(itemSorter.sortItems([b, a], "creationAsc")).toEqual([a, b])
 		})
 
 		it("sorts by upload date ascending", () => {
@@ -479,8 +487,8 @@ describe("itemSorter", () => {
 				expect(result.map((i: DriveItem) => i.data.decryptedMeta?.name)).toEqual(["anchor.jpg", "broken.jpg"])
 			})
 
-			it("a sharedFile with no qualifying candidate falls through to creationSortKey (no server timestamp ceiling to fall back to)", () => {
-				// Shared items have no uploaded ceiling (Infinity), so only the floor can disqualify a
+			it("a sharedFile with no qualifying candidate falls through to creationSortKey (the upload time is no ceiling for it)", () => {
+				// Shared items get no upload ceiling (Infinity), so only the floor can disqualify a
 				// candidate. Both below it here, so the estimate is non-finite and routes to creationSortKey,
 				// which prefers created over modified.
 				const shared = makeItem("sharedFile", "shared.jpg", { created: 100, modified: 200 })

@@ -42,7 +42,7 @@ import { cacheLinkedListing } from "@/features/drive/linkedListing"
 import { findOwnDirectory } from "@/features/drive/ownDirectory"
 import socketCreateBatcher from "@/features/drive/socketCreateBatcher"
 import { toSignalOpts } from "@/lib/signals"
-import { uploadDateSortKey } from "@/lib/uploadDate"
+import { rawUploadTimestamp } from "@/lib/uploadDate"
 
 export const BASE_QUERY_KEY = DRIVE_ITEMS_QUERY_KEY
 
@@ -1621,7 +1621,7 @@ export function driveItemsQueryUpdateForPhotos({
 const MAX_RECENTS = 100
 
 function newestRecents(rows: DriveItem[]): DriveItem[] {
-	return rows.length > MAX_RECENTS ? [...rows].sort((a, b) => uploadDateSortKey(b) - uploadDateSortKey(a)).slice(0, MAX_RECENTS) : rows
+	return rows.length > MAX_RECENTS ? [...rows].sort((a, b) => rawUploadTimestamp(b) - rawUploadTimestamp(a)).slice(0, MAX_RECENTS) : rows
 }
 
 // Optimistically update the Recents virtual root (`{ type: "recents", uuid: null }`, backed by
