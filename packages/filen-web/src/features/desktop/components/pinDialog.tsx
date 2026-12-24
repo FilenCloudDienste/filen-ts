@@ -1,7 +1,7 @@
-import { useState } from "react"
+import { useRef, useState, type Ref } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import { formatSecondsToMediaClock } from "@filen/shared"
+import { cn, formatSecondsToMediaClock } from "@filen/shared"
 import { DESKTOP_PIN_MAX_LENGTH, DESKTOP_PIN_MIN_LENGTH, desktopPinSchema } from "@filen/shared/desktopLock"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -15,21 +15,24 @@ interface PinFieldProps {
 	id: string
 	label: string
 	value: string
-	disabled: boolean
+	pending: boolean
+	ref?: Ref<HTMLInputElement>
 	onChange: (value: string) => void
 }
 
-function PinField({ id, label, value, disabled, onChange }: PinFieldProps) {
+function PinField({ id, label, value, pending, ref, onChange }: PinFieldProps) {
 	return (
 		<Field>
 			<FieldLabel htmlFor={id}>{label}</FieldLabel>
 			<SecretInput
+				ref={ref}
 				id={id}
 				inputMode="numeric"
 				maxLength={DESKTOP_PIN_MAX_LENGTH}
-				className="leading-5"
+				className={cn("leading-5", pending && "opacity-50")}
 				value={value}
-				disabled={disabled}
+				// Read-only, not disabled: a disabled field drops focus, and the dialog stays open after a wrong PIN.
+				readOnly={pending}
 				onChange={event => {
 					onChange(event.target.value.replaceAll(/\D/g, ""))
 				}}
@@ -52,8 +55,17 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 	const [confirm, setConfirm] = useState("")
 	const [pending, setPending] = useState(false)
 	const [error, setError] = useState<string | null>(null)
-	const needsCurrent = mode === "change" || mode === "remove"
-	const needsNext = mode === "set" || mode === "change"
+	const currentRef = useRef<HTMLInputElement>(null)
+	// The last mode shown keeps its words and fields through the exit animation.
+	const [shown, setShown] = useState(mode)
+
+	if (mode !== null && mode !== shown) {
+		setShown(mode)
+	}
+
+	const view = mode ?? shown
+	const needsCurrent = view === "change" || view === "remove"
+	const needsNext = view === "set" || view === "change"
 	const mismatched = needsNext && confirm.length > 0 && confirm !== next
 	const canSubmit =
 		(!needsCurrent || desktopPinSchema.allows(current)) && (!needsNext || (desktopPinSchema.allows(next) && next === confirm))
@@ -69,7 +81,7 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 	async function submit(): Promise<void> {
 		const bridge = desktopBridge()
 
-		if (bridge === undefined || mode === null || !canSubmit) {
+		if (bridge === undefined || mode === null || pending || !canSubmit) {
 			return
 		}
 
@@ -92,6 +104,7 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 			}
 
 			setCurrent("")
+			currentRef.current?.focus()
 			// A first PIN checks no current one: main refused it over a PIN that waits for secure storage.
 			setError(
 				mode === "set"
@@ -112,13 +125,13 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 		<FormDialog
 			open={mode !== null}
 			pending={pending}
-			title={t(mode === "set" ? "pinSetTitle" : mode === "change" ? "pinChangeTitle" : "pinRemoveTitle")}
+			title={t(view === "set" ? "pinSetTitle" : view === "change" ? "pinChangeTitle" : "pinRemoveTitle")}
 			description={
-				mode === "remove"
+				view === "remove"
 					? t("pinRemoveDescription")
 					: t("pinRulesDescription", { min: DESKTOP_PIN_MIN_LENGTH, max: DESKTOP_PIN_MAX_LENGTH })
 			}
-			submitLabel={t(mode === "remove" ? "pinRemove" : "pinSave")}
+			submitLabel={t(view === "remove" ? "pinRemove" : "pinSave")}
 			cancelLabel={t("common:cancel")}
 			canSubmit={canSubmit}
 			onOpenChange={open => {
@@ -136,8 +149,9 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 					<PinField
 						id="desktop-pin-current"
 						label={t("pinCurrent")}
+						ref={currentRef}
 						value={current}
-						disabled={pending}
+						pending={pending}
 						onChange={setCurrent}
 					/>
 				) : null}
@@ -147,14 +161,14 @@ export function PinDialog({ mode, onClose }: PinDialogProps) {
 							id="desktop-pin-new"
 							label={t("pinNew")}
 							value={next}
-							disabled={pending}
+							pending={pending}
 							onChange={setNext}
 						/>
 						<PinField
 							id="desktop-pin-confirm"
 							label={t("pinConfirm")}
 							value={confirm}
-							disabled={pending}
+							pending={pending}
 							onChange={setConfirm}
 						/>
 					</>

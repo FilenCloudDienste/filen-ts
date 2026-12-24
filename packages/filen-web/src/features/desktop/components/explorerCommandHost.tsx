@@ -11,10 +11,16 @@ import { eventItemLookupDeps } from "@/features/settings/hooks/useEventItemActio
 
 type Opened = Extract<ExplorerCommandOutcome, { type: "open" }>
 
+function dialogKey({ kind, item }: Opened): string {
+	return `${kind}:${item.data.uuid}`
+}
+
 // Windows: File Explorer's "Share / create public link" and "Version history" on an item in the Filen directory open
 // that item's link or version dialog here, as the drive listing's do (the link dialog creates a link only on the
 // user's click). The latest command waits while the app is locked or its lock state is not known yet; a newer one
-// replaces it. Mounted by appShell only with the desktop bridge.
+// replaces it. The app's modal does not hold File Explorer back, so a command can also come while a dialog is open: one
+// for another item gets a dialog of its own, one for the same item keeps the dialog and what runs in it. Mounted by
+// appShell only with the desktop bridge.
 export function ExplorerCommandHost() {
 	const [opened, setOpened] = useState<Opened | null>(null)
 
@@ -76,11 +82,13 @@ export function ExplorerCommandHost() {
 
 	return opened === null ? null : (
 		<ItemDialog
+			key={dialogKey(opened)}
 			kind={opened.kind}
 			items={[opened.item]}
 			variant="drive"
 			onClose={() => {
-				setOpened(null)
+				// A write still running in a dialog since replaced closes that one, not the one now open.
+				setOpened(current => (current !== null && dialogKey(current) === dialogKey(opened) ? null : current))
 			}}
 		/>
 	)

@@ -9,7 +9,7 @@ import {
 } from "react"
 import { useTranslation } from "react-i18next"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
-import { formatSecondsToMediaClock } from "@filen/shared"
+import { cn, formatSecondsToMediaClock } from "@filen/shared"
 import { DESKTOP_PIN_MAX_LENGTH, desktopPinSchema } from "@filen/shared/desktopLock"
 import { matchesCombo } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
@@ -205,7 +205,7 @@ function LockScreen() {
 
 		const bridge = desktopBridge()
 
-		if (bridge === undefined || !desktopPinSchema.allows(pin) || backingOff) {
+		if (bridge === undefined || pending || !desktopPinSchema.allows(pin) || backingOff) {
 			return
 		}
 
@@ -223,6 +223,7 @@ function LockScreen() {
 		} catch (failure) {
 			log.error("desktop", "unlock failed", failure)
 			setError("failed")
+			inputRef.current?.focus()
 		} finally {
 			setPending(false)
 		}
@@ -284,8 +285,10 @@ function LockScreen() {
 					maxLength={DESKTOP_PIN_MAX_LENGTH}
 					autoFocus
 					value={pin}
-					disabled={pending}
-					className="h-10 text-center text-lg leading-6 tracking-[0.3em] app-region-no-drag"
+					// Read-only, not disabled: a disabled field drops focus and cannot take it back while `pending`, so the
+					// digits typed after a refused PIN would land nowhere. Dimmed like a disabled one.
+					readOnly={pending}
+					className={cn("h-10 text-center text-lg leading-6 tracking-[0.3em] app-region-no-drag", pending && "opacity-50")}
 					onChange={event => {
 						setPin(event.target.value.replaceAll(/\D/g, ""))
 						setError(null)

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
 import type { DesktopExplorerCommand, DesktopLockStatus } from "@filen/shared/desktop"
 import type { ExplorerCommandOutcome } from "@/features/desktop/lib/explorerCommands.logic"
@@ -12,7 +12,9 @@ const host = vi.hoisted(() => ({
 	listener: null as ((command: DesktopExplorerCommand) => void) | null,
 	unsubscribed: 0,
 	lookups: [] as { command: DesktopExplorerCommand; settle: (outcome: ExplorerCommandOutcome) => void }[],
-	toasts: [] as string[]
+	toasts: [] as string[],
+	// Every render's onClose, as a write still running holds the one it started with.
+	closers: [] as { label: string; close: () => void }[]
 }))
 
 vi.mock("@/lib/desktop", () => ({
@@ -39,8 +41,19 @@ vi.mock("@/features/desktop/lib/explorerCommands.logic", () => ({
 }))
 
 vi.mock("@/features/drive/components/itemDialogs", () => ({
-	ItemDialog: (props: { kind: string; items: { data: { uuid: string } }[] }) =>
-		createElement("div", { "data-testid": "dialog" }, `${props.kind} ${props.items.map(item => item.data.uuid).join(",")}`)
+	ItemDialog: (props: { kind: string; items: { data: { uuid: string } }[]; onClose: () => void }) => {
+		const label = `${props.kind} ${props.items.map(item => item.data.uuid).join(",")}`
+
+		host.closers.push({ label, close: props.onClose })
+
+		return createElement(
+			"div",
+			null,
+			createElement("div", { "data-testid": "dialog" }, label),
+			// Uncontrolled: what a dialog holds in its own state.
+			createElement("input", { "aria-label": "draft" })
+		)
+	}
 }))
 
 vi.mock("@/features/settings/hooks/useEventItemActions", () => ({ eventItemLookupDeps: {} }))
@@ -91,6 +104,7 @@ beforeEach(() => {
 	host.unsubscribed = 0
 	host.lookups = []
 	host.toasts = []
+	host.closers = []
 })
 
 afterEach(() => {
@@ -148,6 +162,49 @@ describe("ExplorerCommandHost", () => {
 
 		expect(screen.getByTestId("dialog").textContent).toBe("link b")
 		expect(host.toasts).toEqual([])
+	})
+
+	it("opens another item's dialog fresh, and keeps the state of the one a repeated command names", async () => {
+		useDesktopLock.setState({ status: UNLOCKED })
+		render(createElement(ExplorerCommandHost))
+
+		send(share("a"))
+		await settle(0, opened("a"))
+		fireEvent.change(screen.getByLabelText("draft"), { target: { value: "for a" } })
+
+		send(share("a"))
+		await settle(1, opened("a"))
+		expect(screen.getByLabelText<HTMLInputElement>("draft").value).toBe("for a")
+
+		send(share("b"))
+		await settle(2, opened("b"))
+		expect(screen.getByTestId("dialog").textContent).toBe("link b")
+		expect(screen.getByLabelText<HTMLInputElement>("draft").value).toBe("")
+	})
+
+	it("closes only the dialog a late close belongs to, also after a repeated command", async () => {
+		useDesktopLock.setState({ status: UNLOCKED })
+		render(createElement(ExplorerCommandHost))
+
+		send(share("a"))
+		await settle(0, opened("a"))
+		send(share("b"))
+		await settle(1, opened("b"))
+
+		const closeA = host.closers.find(closer => closer.label === "link a")?.close
+		const closeB = host.closers.find(closer => closer.label === "link b")?.close
+
+		act(() => {
+			closeA?.()
+		})
+		expect(screen.getByTestId("dialog").textContent).toBe("link b")
+
+		send(share("b"))
+		await settle(2, opened("b"))
+		act(() => {
+			closeB?.()
+		})
+		expect(screen.queryByTestId("dialog")).toBeNull()
 	})
 
 	it("tells an item that is gone", async () => {

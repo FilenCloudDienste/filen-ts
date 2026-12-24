@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
-import type { DesktopLockStatus } from "@filen/shared/desktop"
+import type { DesktopLockAttempt, DesktopLockStatus } from "@filen/shared/desktop"
 
 const desktop = vi.hoisted(() => {
 	const state = { listener: null as ((status: DesktopLockStatus) => void) | null, calls: [] as string[] }
@@ -18,7 +18,8 @@ const desktop = vi.hoisted(() => {
 			state.calls.push("reset")
 
 			return Promise.resolve()
-		})
+		}),
+		unlock: vi.fn<(pin: string) => Promise<DesktopLockAttempt>>()
 	}
 
 	return { state, bridge: { platform: "darwin", lock } }
@@ -233,6 +234,48 @@ describe("desktop lock screen", () => {
 		document.removeEventListener("keydown", listener)
 
 		expect(heard).toEqual(["ctrl+q", "F11", "ctrl+=", "ctrl+-", "ctrl+0", "ctrl++"])
+	})
+
+	it.each([
+		// A refused PIN is typed again, a failed check is submitted again.
+		{ answer: "refused", settle: () => Promise.resolve({ ok: false, retryAt: null }), message: "lockWrongPin", kept: "" },
+		{ answer: "failed", settle: () => Promise.reject(new Error("ipc")), message: "lockFailed", kept: "1234" }
+	])("keeps the PIN field focused and read-only through a $answer check, sent once", async ({ settle, message, kept }) => {
+		const answer = Promise.withResolvers<undefined>()
+
+		desktop.bridge.lock.unlock.mockReset()
+		desktop.bridge.lock.unlock.mockImplementation(() => answer.promise.then(settle))
+		await mountLocked()
+
+		const input = screen.getByLabelText<HTMLInputElement>("lockPinLabel")
+		const unlock = screen.getByRole("button", { name: "lockUnlock" })
+		const form = input.closest("form")
+
+		if (form === null) {
+			throw new Error("no form")
+		}
+
+		fireEvent.change(input, { target: { value: "1234" } })
+		// Clicked, not Enter: the button takes the focus and loses it when it is disabled.
+		unlock.focus()
+		fireEvent.submit(form)
+
+		// A disabled field cannot be focused, and drops the focus it has.
+		expect(input.disabled).toBe(false)
+		expect(input.readOnly).toBe(true)
+
+		fireEvent.submit(form)
+		expect(desktop.bridge.lock.unlock).toHaveBeenCalledOnce()
+
+		await act(async () => {
+			answer.resolve(undefined)
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+
+		expect(screen.getByText(message)).toBeTruthy()
+		expect(document.activeElement).toBe(input)
+		expect(input.readOnly).toBe(false)
+		expect(input.value).toBe(kept)
 	})
 
 	it("ends a backoff by the wall clock, as after a sleep past its deadline", async () => {
