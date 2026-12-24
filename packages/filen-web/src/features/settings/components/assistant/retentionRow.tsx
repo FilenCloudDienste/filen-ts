@@ -20,16 +20,16 @@ const RETENTION_LABEL_KEYS: Record<HistoryRetention, SettingsKey> = {
 	forever: "settingsAssistantRetentionForever"
 }
 
-// A choice waiting for confirmation, with how many saved conversations it removes (null: the list was never read, so
-// the count is unknown).
+// A choice waiting for confirmation, with how many saved conversations it removes (null: what is saved is
+// not known, so neither is the count).
 interface PendingChoice {
 	retention: HistoryRetention
 	removes: number | null
 }
 
 // How long saved assistant conversations are kept. A choice that removes saved conversations asks first, counting
-// them from the list already held (no read); with none held, a stricter choice asks without a count. Cancel keeps the
-// old value.
+// them from the list already held (no read); with none held, or one whose last read failed, a stricter choice asks
+// without a count. Cancel keeps the old value.
 export function RetentionRow() {
 	const { t } = useTranslation(["settings", "common"])
 	const retention = useHistoryRetention()
@@ -40,8 +40,8 @@ export function RetentionRow() {
 			return
 		}
 
-		const { conversations, currentId } = useAssistantHistoryStore.getState()
-		const removes = retentionRemovals(conversations, next, Date.now(), currentId)
+		const { conversations, listUnknown, currentId } = useAssistantHistoryStore.getState()
+		const removes = retentionRemovals(listUnknown ? null : conversations, next, Date.now(), currentId)
 
 		if (removes === 0 || (removes === null && !retentionIsStricter(next, retention))) {
 			setHistoryRetention(next)

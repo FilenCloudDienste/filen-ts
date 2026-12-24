@@ -98,7 +98,7 @@ test.describe("assistant in a preview", () => {
 		await previewToggle(page).click()
 		await expect(previewPane(page)).toBeVisible()
 
-		const chip = assistantPanel(page).getByRole("status").filter({ hasText: "Asking about" })
+		const chip = assistantPanel(page).getByRole("group", { name: "Asking about", exact: true })
 
 		await expect(chip).toContainText(PDF_NAME)
 

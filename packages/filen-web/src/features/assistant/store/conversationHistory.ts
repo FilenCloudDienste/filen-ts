@@ -44,15 +44,23 @@ const CHANNEL = "filen-web-assistant-history"
 const retentionMessageSchema = type({ kind: "'retention'", retention: historyRetentionSchema })
 
 interface AssistantHistoryStore {
-	// Newest activity first; null until the history view first opens.
+	// Newest activity first; null while not known: until the history view first opens, and again once another tab
+	// changed the history while the view was closed.
 	conversations: readonly ConversationMeta[] | null
+	// The last read failed, so `conversations` (empty, or as held before) may lack saved ones.
+	listUnknown: boolean
 	// The history list shows in the panel in place of the conversation.
 	open: boolean
 	// The saved conversation the panel shows; null until its first save.
 	currentId: string | null
 }
 
-export const useAssistantHistoryStore = create<AssistantHistoryStore>(() => ({ conversations: null, open: false, currentId: null }))
+export const useAssistantHistoryStore = create<AssistantHistoryStore>(() => ({
+	conversations: null,
+	listUnknown: false,
+	open: false,
+	currentId: null
+}))
 
 // The conversation the panel shows, as this tab last saved or read it.
 interface Slot {
@@ -113,8 +121,8 @@ function enqueue(task: () => Promise<void>): Promise<void> {
 }
 
 // Opened at boot (loadHistoryRetention), else by the first save or list in this tab: a tab showing the list
-// reloads it when another tab changed the history (a closed list reads it fresh on its next open); an open
-// conversation finds out on its next save. A retention another tab set is adopted here; Off is applied again,
+// reloads it when another tab changed the history (a closed list is dropped, and read fresh on its next open); an
+// open conversation finds out on its next save. A retention another tab set is adopted here; Off is applied again,
 // so a save this tab had queued before the message arrived is removed too.
 function historyChannel(): BroadcastChannel | null {
 	if (closed) {
@@ -146,6 +154,10 @@ function historyChannel(): BroadcastChannel | null {
 
 		if (useAssistantHistoryStore.getState().open) {
 			void loadConversationIndex()
+		} else {
+			// A read still in flight may predate the change.
+			indexLoads++
+			useAssistantHistoryStore.setState({ conversations: null })
 		}
 	}
 
@@ -382,13 +394,14 @@ export async function loadConversationIndex(): Promise<void> {
 		const metas = await readIndex()
 
 		if (load === indexLoads && !closed) {
-			useAssistantHistoryStore.setState({ conversations: metas.sort(compareConversationsNewestFirst) })
+			useAssistantHistoryStore.setState({ conversations: metas.sort(compareConversationsNewestFirst), listUnknown: false })
 		}
 	} catch (error) {
 		log.warn("assistant", "failed to load the conversation history", error)
 
 		if (load === indexLoads && !closed) {
-			useAssistantHistoryStore.setState(state => ({ conversations: state.conversations ?? [] }))
+			// Not left null, which the open list shows as still loading.
+			useAssistantHistoryStore.setState(state => ({ conversations: state.conversations ?? [], listUnknown: true }))
 		}
 	}
 }
@@ -417,7 +430,7 @@ export function deleteConversation(id: string): Promise<void> {
 export function clearConversations(): Promise<void> {
 	return enqueue(async () => {
 		await kvDeletePrefix(HISTORY_KV_PREFIX)
-		useAssistantHistoryStore.setState({ conversations: [], currentId: null })
+		useAssistantHistoryStore.setState({ conversations: [], listUnknown: false, currentId: null })
 		notifyOtherTabs()
 	})
 }
@@ -503,5 +516,5 @@ export function resetConversationHistory(): void {
 	slot = emptySlot()
 	channel?.close()
 	channel = null
-	useAssistantHistoryStore.setState({ conversations: null, open: false, currentId: null })
+	useAssistantHistoryStore.setState({ conversations: null, listUnknown: false, open: false, currentId: null })
 }

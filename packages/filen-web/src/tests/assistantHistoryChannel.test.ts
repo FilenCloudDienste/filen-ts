@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // Counts index reads and prefix deletes; the rows themselves do not matter here.
-const { indexReads, prefixDeletes } = vi.hoisted(() => ({ indexReads: { count: 0 }, prefixDeletes: [] as string[] }))
+const { indexReads, prefixDeletes } = vi.hoisted(() => ({
+	indexReads: { count: 0, next: null as Promise<never[]> | null },
+	prefixDeletes: [] as string[]
+}))
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
@@ -9,7 +12,11 @@ vi.mock("@/lib/storage/adapter", () => ({
 	kvEntriesJson: () => {
 		indexReads.count++
 
-		return Promise.resolve([])
+		const next = indexReads.next ?? Promise.resolve([])
+
+		indexReads.next = null
+
+		return next
 	},
 	kvKeys: () => Promise.resolve([]),
 	kvDelete: () => Promise.resolve(),
@@ -58,6 +65,7 @@ beforeEach(async () => {
 	history = await import("@/features/assistant/store/conversationHistory")
 	retention = await import("@/features/assistant/store/historyRetention")
 	indexReads.count = 0
+	indexReads.next = null
 	prefixDeletes.length = 0
 })
 
@@ -86,6 +94,57 @@ describe("history list across tabs", () => {
 		await broadcastFromOtherTab()
 
 		expect(indexReads.count).toBe(2)
+	})
+
+	it("drops the held list on another tab's change while closed, and a read still in flight cannot bring it back", async () => {
+		const { useAssistantHistoryStore } = history
+
+		history.setHistoryOpen(true)
+		await vi.waitFor(() => {
+			expect(useAssistantHistoryStore.getState().conversations).toEqual([])
+		})
+
+		const read = Promise.withResolvers<never[]>()
+
+		indexReads.next = read.promise
+		history.setHistoryOpen(true)
+		await vi.waitFor(() => {
+			expect(indexReads.count).toBe(2)
+		})
+		history.setHistoryOpen(false)
+
+		await broadcastFromOtherTab()
+
+		expect(useAssistantHistoryStore.getState().conversations).toBeNull()
+
+		read.resolve([])
+		await new Promise(resolve => setTimeout(resolve, 0))
+
+		expect(useAssistantHistoryStore.getState().conversations).toBeNull()
+
+		history.setHistoryOpen(true)
+		await vi.waitFor(() => {
+			expect(useAssistantHistoryStore.getState().conversations).toEqual([])
+		})
+	})
+
+	it("marks the list as unknown after a failed read until a read or a clear settles what is saved", async () => {
+		const { useAssistantHistoryStore } = history
+
+		indexReads.next = Promise.reject(new Error("unreadable"))
+		await history.loadConversationIndex()
+
+		expect(useAssistantHistoryStore.getState()).toMatchObject({ conversations: [], listUnknown: true })
+
+		await history.loadConversationIndex()
+
+		expect(useAssistantHistoryStore.getState()).toMatchObject({ conversations: [], listUnknown: false })
+
+		indexReads.next = Promise.reject(new Error("unreadable"))
+		await history.loadConversationIndex()
+		await history.clearConversations()
+
+		expect(useAssistantHistoryStore.getState()).toMatchObject({ conversations: [], listUnknown: false })
 	})
 })
 

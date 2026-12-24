@@ -66,16 +66,18 @@ vi.mock("@tanstack/react-router", async importOriginal => ({
 
 import { toast } from "sonner"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { activeDocumentKey, clearActiveDocument, publishActiveDocument, type ActiveDocument } from "@/lib/activeDocument"
 import { AssistantDrawer, AssistantSidePanel } from "@/features/assistant/components/assistantPanel"
 import { AssistantToggle } from "@/features/assistant/components/assistantToggle"
 import { useAssistantStore } from "@/features/assistant/store/useAssistantStore"
 import { INITIAL_TRANSCRIPT_STATE } from "@/features/assistant/store/transcript"
-import { setHistoryRetention, useAssistantHistoryStore } from "@/features/assistant/store/conversationHistory"
+import { setHistoryOpen, setHistoryRetention, useAssistantHistoryStore } from "@/features/assistant/store/conversationHistory"
 import { retentionPreference } from "@/features/assistant/store/historyRetention"
 import { RetentionRow } from "@/features/settings/components/assistant/retentionRow"
 import { registerAssistantSession, sendAssistantMessage } from "@/features/assistant/store/assistantSession"
 import { createMockAssistantSession, MOCK_ASSISTANT_MODEL } from "@/features/assistant/store/mockAssistantSession"
 import type { AssistantModelState, AssistantSession } from "@/features/assistant/types"
+import { mockFileItem } from "@/tests/fixtures/sdk"
 import { stubElementSize } from "@/tests/stubElementSize"
 
 let session: AssistantSession
@@ -1052,7 +1054,63 @@ describe("AssistantHistory", () => {
 	})
 })
 
+describe("AssistantDocumentChip", () => {
+	const token = Symbol("open document")
+
+	function openDocument(page: number): ActiveDocument {
+		return {
+			token,
+			item: mockFileItem({ uuid: "aaaa-a-a-a" }),
+			kind: "pdf",
+			position: { page, pages: 9 },
+			selection: null,
+			editable: false,
+			reader: { units: () => Promise.resolve(9), text: () => Promise.resolve({ text: "", units: [], truncated: false }) }
+		}
+	}
+
+	beforeEach(() => {
+		useAssistantStore.setState({ detachedDocument: null })
+		useAssistantHistoryStore.setState({ open: false })
+		withSession({ kind: "ready", model: MOCK_ASSISTANT_MODEL })
+		publishActiveDocument(openDocument(3))
+		render(<AssistantSidePanel />)
+	})
+
+	afterEach(() => {
+		act(() => {
+			clearActiveDocument(token)
+		})
+		useAssistantStore.setState({ detachedDocument: null })
+	})
+
+	it("moves focus to the composer when removing the document takes the button away", () => {
+		const remove = screen.getByRole("button", { name: /in the next question$/ })
+
+		remove.focus()
+		fireEvent.click(remove)
+
+		expect(useAssistantStore.getState().detachedDocument).toBe(activeDocumentKey(openDocument(3)))
+		expect(screen.queryByRole("group", { name: "Asking about" })).toBeNull()
+		expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Ask the assistant" }))
+	})
+
+	it("shows the position in the document without announcing it as it moves", () => {
+		expect(screen.getByText("p. 3").closest('[role="status"], [aria-live]')).toBeNull()
+
+		act(() => {
+			publishActiveDocument(openDocument(4))
+		})
+
+		expect(within(screen.getByRole("group", { name: "Asking about" })).getByText("p. 4")).toBeDefined()
+	})
+})
+
 describe("RetentionRow", () => {
+	afterEach(() => {
+		useAssistantHistoryStore.setState({ listUnknown: false })
+	})
+
 	it("shows the setting held now and follows a change", () => {
 		retentionPreference.adopt("forever")
 		render(<RetentionRow />)
@@ -1134,5 +1192,47 @@ describe("RetentionRow", () => {
 		expect(
 			within(screen.getByRole("alertdialog")).getByText("Every saved conversation is removed from this device. This can't be undone.")
 		).toBeDefined()
+	})
+
+	it("asks without a count once another tab changed the history the closed list holds", async () => {
+		retentionPreference.adopt("forever")
+		useAssistantHistoryStore.setState({ conversations: null, currentId: null })
+		render(<RetentionRow />)
+
+		act(() => {
+			setHistoryOpen(true)
+		})
+		await vi.waitFor(() => {
+			expect(useAssistantHistoryStore.getState().conversations).toEqual([])
+		})
+		act(() => {
+			setHistoryOpen(false)
+		})
+
+		const otherTab = new BroadcastChannel("filen-web-assistant-history")
+
+		otherTab.postMessage({ kind: "changed" })
+		await vi.waitFor(() => {
+			expect(useAssistantHistoryStore.getState().conversations).toBeNull()
+		})
+		otherTab.close()
+
+		pick("Off")
+
+		expect(
+			within(screen.getByRole("alertdialog")).getByText("Every saved conversation is removed from this device. This can't be undone.")
+		).toBeDefined()
+		expect(retentionPreference.get()).toBe("forever")
+	})
+
+	it("asks without a count while the last read of the list failed", () => {
+		retentionPreference.adopt("forever")
+		useAssistantHistoryStore.setState({ conversations: [], listUnknown: true, currentId: null })
+		render(<RetentionRow />)
+
+		pick("Off")
+
+		expect(screen.getByRole("alertdialog")).toBeDefined()
+		expect(retentionPreference.get()).toBe("forever")
 	})
 })

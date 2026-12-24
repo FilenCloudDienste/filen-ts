@@ -46,8 +46,8 @@ export function retentionLimitsAge(retention: HistoryRetention): boolean {
 }
 
 // How many of the held conversations switching to `next` removes: all of them for Off, else those last active
-// before its cutoff except `keep` (the one on screen, which pruning spares). Null when none are held (the list was
-// never opened): then whether any goes is unknown without a read, and only a stricter choice can remove any.
+// before its cutoff except `keep` (the one on screen, which pruning spares). Null when what is saved is not known
+// (`metas` null): then whether any goes is unknown without a read, and only a stricter choice can remove any.
 export function retentionRemovals(
 	metas: readonly ConversationMeta[] | null,
 	next: HistoryRetention,
