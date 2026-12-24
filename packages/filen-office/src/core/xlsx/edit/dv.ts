@@ -14,6 +14,7 @@ import { RefRefused } from "../refs/catalogue"
 import { formatSqref, parseSqref } from "../refs/sqref"
 import { refState } from "../refs/state"
 import { rootTag } from "../write/markup"
+import { xstringAttribute } from "../model/strings"
 import type { XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
 import { readEntry } from "./cells"
 import type { XlsxDocument } from "./document"
@@ -271,9 +272,8 @@ function ruleMarkup(
 	locale: SheetLocale | undefined,
 	prefix: string
 ): { readonly markup: string } | { readonly refused: "formula" | "tooLarge" | "unsupported" } {
-	const texts = [rule.promptTitle, rule.prompt, rule.errorTitle, rule.error, rule.value1, rule.value2]
-
-	if (texts.some(unwritableText)) return { refused: "unsupported" }
+	// The titles and messages escape what XML cannot hold; a formula has no escape for it.
+	if ([rule.value1, rule.value2].some(unwritableText)) return { refused: "unsupported" }
 	if (
 		rule.promptTitle.length > MAX_VALIDATION_TITLE ||
 		rule.errorTitle.length > MAX_VALIDATION_TITLE ||
@@ -317,6 +317,9 @@ function ruleMarkup(
 	const add = (name: string, value: string): void => {
 		attributes.push(`${name}="${escapeAttribute(value)}"`)
 	}
+	const addText = (name: string, value: string): void => {
+		attributes.push(`${name}="${xstringAttribute(value)}"`)
+	}
 
 	if (rule.type !== "none") add("type", rule.type)
 	if (rule.errorStyle !== "stop") add("errorStyle", rule.errorStyle)
@@ -327,10 +330,10 @@ function ruleMarkup(
 	if (rule.type === "list" && !rule.inCellDropdown) add("showDropDown", "1")
 	if (rule.showInputMessage) add("showInputMessage", "1")
 	if (rule.showErrorMessage) add("showErrorMessage", "1")
-	if (rule.errorTitle !== "") add("errorTitle", rule.errorTitle)
-	if (rule.error !== "") add("error", rule.error)
-	if (rule.promptTitle !== "") add("promptTitle", rule.promptTitle)
-	if (rule.prompt !== "") add("prompt", rule.prompt)
+	if (rule.errorTitle !== "") addText("errorTitle", rule.errorTitle)
+	if (rule.error !== "") addText("error", rule.error)
+	if (rule.promptTitle !== "") addText("promptTitle", rule.promptTitle)
+	if (rule.prompt !== "") addText("prompt", rule.prompt)
 	add("sqref", formatSqref(ranges))
 
 	const children = formulas

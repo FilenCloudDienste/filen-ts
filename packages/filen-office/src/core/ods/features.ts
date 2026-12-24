@@ -10,6 +10,7 @@ import { CF_EXT, DATA_BAR_EXT, X14_NS, XM_NS } from "../sheet/cf/rules"
 import { columnIndex } from "../sheet/refs/cellRef"
 import { holdsRelativeReference, relativeNameAt } from "../sheet/refs/formulaRefs"
 import { escapeAttribute, escapeText } from "../xml/index"
+import { xstringAttribute } from "../xlsx/model/strings"
 import type { XlsxDefinedName, XlsxDxf, XlsxSection } from "../xlsx/model/types"
 import {
 	callsOpenDocumentOnly,
@@ -49,8 +50,7 @@ const COMMENTS_CONTENT = "application/vnd.openxmlformats-officedocument.spreadsh
 export interface OdsSheetFeatures {
 	readonly sections: XlsxSection[]
 	readonly relationships: Relationship[]
-	// Each validation's dataValidation element without its sqref (as validationRuleKey gives it), to the name of the
-	// table:content-validation it came from.
+	// Each validation's rule (as validationNameKey gives it), to the name of the table:content-validation it came from.
 	readonly validationNames: ReadonlyMap<string, string>
 }
 
@@ -70,13 +70,15 @@ const DV_DEFAULTS: Readonly<Record<string, string>> = {
 	promptTitle: ""
 }
 
-// A dataValidation element's rule, its sqref aside, however its attributes are spelled and ordered: what tells two
-// validations apart.
+// An element's start tag: a message in it may hold ">".
+const START_TAG = /^<(?:[^>"']|"[^"]*"|'[^']*')*>/
 const FORMULA1 = /<formula1>([\s\S]*?)<\/formula1>/
 const FORMULA2 = /<formula2>([\s\S]*?)<\/formula2>/
 
-export function validationRuleKey(markup: string): string {
-	const open = markup.slice(0, markup.indexOf(">") + 1)
+// A dataValidation element's attributes as name=value (its sqref and those saying their default aside), however they
+// are spelled and ordered.
+export function validationAttributes(markup: string): string[] {
+	const open = START_TAG.exec(markup)?.[0] ?? ""
 	const attributes: string[] = []
 
 	for (const match of open.matchAll(/\s([A-Za-z:]+)="([^"]*)"/g)) {
@@ -89,7 +91,20 @@ export function validationRuleKey(markup: string): string {
 		attributes.push(`${name}=${value}`)
 	}
 
-	return JSON.stringify([attributes.sort(), FORMULA1.exec(markup)?.[1] ?? "", FORMULA2.exec(markup)?.[1] ?? ""])
+	return attributes.sort()
+}
+
+// What one table:content-validation can say for a dataValidation element: its rule and, where a formula holds a
+// relative reference, the cell the formulas are written for (the top-left one around its ranges) too, as the same text
+// written for another cell reads other cells.
+export function validationNameKey(
+	markup: string,
+	formulas: readonly (string | null)[],
+	anchor: { readonly row: number; readonly col: number }
+): string {
+	const key = JSON.stringify([validationAttributes(markup), FORMULA1.exec(markup)?.[1] ?? "", FORMULA2.exec(markup)?.[1] ?? ""])
+
+	return formulas.some(formula => formula !== null && holdsRelativeReference(formula)) ? `${key}@${anchor.row},${anchor.col}` : key
 }
 
 export interface OdsFeatureParts {
@@ -520,6 +535,7 @@ function* validationsSection(
 
 		const condition = validation.attributes.get("table:condition")
 		// SpreadsheetML's formulas are for the top-left cell of the rectangle around the ranges.
+		const anchor = { row: minOf(rects.map(rect => rect[0])), col: minOf(rects.map(rect => rect[1])) }
 		const rule: ValidationRule | string =
 			condition === undefined
 				? { type: "none", operator: "between", formula1: null, formula2: null }
@@ -527,11 +543,7 @@ function* validationsSection(
 						condition,
 						rects.length === 0
 							? undefined
-							: baseShift(
-									validation.attributes.get("table:base-cell-address"),
-									minOf(rects.map(rect => rect[0])),
-									minOf(rects.map(rect => rect[1]))
-								),
+							: baseShift(validation.attributes.get("table:base-cell-address"), anchor.row, anchor.col),
 						excel
 					)
 
@@ -570,16 +582,18 @@ function* validationsSection(
 			help.display ? 'showInputMessage="1"' : "",
 			error.display ? 'showErrorMessage="1"' : "",
 			error.kind === "warning" || error.kind === "information" ? `errorStyle="${error.kind}"` : "",
-			error.title === "" ? "" : `errorTitle="${escapeAttribute(error.title)}"`,
-			error.text === "" ? "" : `error="${escapeAttribute(error.text)}"`,
-			help.title === "" ? "" : `promptTitle="${escapeAttribute(help.title)}"`,
-			help.text === "" ? "" : `prompt="${escapeAttribute(help.text)}"`,
+			error.title === "" ? "" : `errorTitle="${xstringAttribute(error.title)}"`,
+			error.text === "" ? "" : `error="${xstringAttribute(error.text)}"`,
+			help.title === "" ? "" : `promptTitle="${xstringAttribute(help.title)}"`,
+			help.text === "" ? "" : `prompt="${xstringAttribute(help.text)}"`,
 			`sqref="${sqref}"`
 		].filter(part => part !== "")
 
 		const element = `<dataValidation ${attributes.join(" ")}>${rule.formula1 === null ? "" : `<formula1>${escapeText(rule.formula1)}</formula1>`}${rule.formula2 === null ? "" : `<formula2>${escapeText(rule.formula2)}</formula2>`}</dataValidation>`
 
-		if (!names.has(validationRuleKey(element))) names.set(validationRuleKey(element), name)
+		const key = validationNameKey(element, [rule.formula1, rule.formula2], anchor)
+
+		if (!names.has(key)) names.set(key, name)
 
 		out.push(element)
 	}

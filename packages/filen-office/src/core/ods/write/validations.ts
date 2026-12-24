@@ -1,15 +1,18 @@
-import { minOf } from "../../arrays"
 import type { SheetRange } from "../../sheet/protocol"
+import { unwritableText } from "../../sheet/numfmt/edit"
+import { ruleFormulaAt } from "../../sheet/refs/formulaRefs"
+import { anchorOf } from "../../xlsx/edit/dv"
+import { decodeXstring } from "../../xlsx/model/strings"
 import type { XlsxSheetModel } from "../../xlsx/model/types"
 import { parseRangeRef } from "../../xlsx/write/text"
 import { columnName } from "../../sheet/refs/cellRef"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
-import { validationRuleKey } from "../features"
+import { validationAttributes, validationNameKey } from "../features"
 import { canonicalFormula, ofSheetName, openFormula } from "../formula/toOf"
 import type { OdsTableSource } from "../source"
 import { SourceAxis } from "./axis"
 import { OdsSheet } from "../workbook"
-import { paragraphText } from "./cells"
+import { lineEnds, paragraphText } from "./cells"
 
 // Validations as the writer needs them where an edit changed them: each rule's table:content-validation name (the
 // source's for a rule it held, a new one's otherwise), which cell names which, the rows where that differs from the
@@ -30,14 +33,23 @@ export interface SheetValidations {
 	readonly fresh: readonly string[]
 }
 
+const MESSAGES = ["promptTitle", "prompt", "errorTitle", "error"] as const
+
+type Message = (typeof MESSAGES)[number]
+
 interface Rule {
+	// What a table:content-validation it shares is looked up by (validationNameKey).
 	readonly key: string
-	// The key of the element without its formulas.
-	readonly attributesKey: string
 	readonly attributes: ReadonlyMap<string, string>
+	// Its titles and messages as text (shownText), and its other attributes (validationAttributes).
+	readonly messages: Readonly<Record<Message, string>>
+	readonly others: readonly string[]
 	readonly formula1: string | null
 	readonly formula2: string | null
 	readonly ranges: readonly SheetRange[]
+	// The cell its formulas are written for: the top-left one of the rectangle around its ranges (not its first range's,
+	// which a range list need not list first).
+	readonly anchor: { readonly row: number; readonly col: number }
 }
 
 // The last section read and its rules: a conversion checks, writes and proves the same section in turn.
@@ -51,6 +63,13 @@ function rules(markup: string): readonly Rule[] {
 	lastRules = { markup, rules: read }
 
 	return read
+}
+
+// A message's text as its attribute (ST_Xstring) says it; one whose escapes XML cannot hold stays as written.
+function shownText(attribute: string | undefined): string {
+	const text = lineEnds(decodeXstring(attribute ?? ""))
+
+	return unwritableText(text) ? (attribute ?? "") : text
 }
 
 function readRules(markup: string): Rule[] {
@@ -88,13 +107,22 @@ function readRules(markup: string): Rule[] {
 			? markup.slice(document.start(node), document.end(node))
 			: decodeUtf8(bytes.subarray(document.start(node), document.end(node)))
 
+		const anchor = anchorOf(ranges)
+
 		out.push({
-			key: validationRuleKey(text),
-			attributesKey: validationRuleKey(text.slice(0, text.indexOf(">") + 1)),
+			key: validationNameKey(text, [formula1, formula2], anchor),
 			attributes,
+			messages: {
+				promptTitle: shownText(attributes.get("promptTitle")),
+				prompt: shownText(attributes.get("prompt")),
+				errorTitle: shownText(attributes.get("errorTitle")),
+				error: shownText(attributes.get("error"))
+			},
+			others: validationAttributes(text).filter(item => !MESSAGES.some(name => item.startsWith(`${name}=`))),
 			formula1,
 			formula2,
-			ranges
+			ranges,
+			anchor
 		})
 	}
 
@@ -170,15 +198,11 @@ function message(tag: string, title: string, text: string, display: boolean, kin
 	return `<table:${tag}${kind === undefined ? "" : ` table:message-type="${kind}"`} table:title="${escapeAttribute(title)}" table:display="${display ? "true" : "false"}">${lines}</table:${tag}>`
 }
 
-// A table:content-validation for a rule on `sheet`. Its formulas are SpreadsheetML's, written for the top-left cell of
-// the rectangle around its ranges (not its first range's, which a range list need not list first): that cell is the
-// base cell (§19.584).
+// A table:content-validation for a rule on `sheet`. Its formulas are SpreadsheetML's, written for its anchor: that cell
+// is the base cell (§19.584).
 function element(rule: Rule, name: string, sheet: string): string {
 	const quoted = ofSheetName(sheet)
-	const base =
-		rule.ranges.length === 0
-			? undefined
-			: `${quoted}.${columnName(minOf(rule.ranges.map(range => range.startCol)))}${minOf(rule.ranges.map(range => range.startRow)) + 1}`
+	const base = rule.ranges.length === 0 ? undefined : `${quoted}.${columnName(rule.anchor.col)}${rule.anchor.row + 1}`
 	const test = condition(rule)
 	const attributes = rule.attributes
 	const list = (attributes.get("type") ?? "") === "list"
@@ -191,14 +215,14 @@ function element(rule: Rule, name: string, sheet: string): string {
 
 	return `<table:content-validation table:name="${escapeAttribute(name)}"${test === undefined ? "" : ` table:condition="${escapeAttribute(test)}"`} table:allow-empty-cell="${on("allowBlank") ? "true" : "false"}"${list ? ` table:display-list="${on("showDropDown") ? "none" : "unsorted"}"` : ""}${base === undefined ? "" : ` table:base-cell-address="${escapeAttribute(base)}"`}>${message(
 		"help-message",
-		attributes.get("promptTitle") ?? "",
-		attributes.get("prompt") ?? "",
+		rule.messages.promptTitle,
+		rule.messages.prompt,
 		on("showInputMessage"),
 		undefined
 	)}${message(
 		"error-message",
-		attributes.get("errorTitle") ?? "",
-		attributes.get("error") ?? "",
+		rule.messages.errorTitle,
+		rule.messages.error,
 		on("showErrorMessage"),
 		attributes.get("errorStyle") ?? "stop"
 	)}</table:content-validation>`
@@ -210,10 +234,15 @@ export interface Rect {
 }
 
 // A dataValidations section as rectangles each naming its rule: what two sheets compare by. The formulas are compared
-// as canonicalFormula has them: one read back is not always spelled as it was typed.
+// as canonicalFormula has them (one read back is not always spelled as it was typed) and written for A1: what each cell
+// reads, whichever cell its rule's ranges start at.
 export function validationRects(markup: string): Rect[] {
 	return rules(markup).flatMap(rule => {
-		const name = JSON.stringify([rule.attributesKey, canonicalFormula(rule.formula1 ?? ""), canonicalFormula(rule.formula2 ?? "")])
+		if (rule.ranges.length === 0) return []
+
+		const compared = (formula: string | null): string =>
+			canonicalFormula(ruleFormulaAt(formula ?? "", -rule.anchor.row, -rule.anchor.col))
+		const name = JSON.stringify([rule.others, rule.messages, compared(rule.formula1), compared(rule.formula2)])
 
 		return rule.ranges.map(range => ({ range, name }))
 	})
@@ -246,7 +275,8 @@ class Sweep {
 	}
 
 	// The covered cells of `row` with the rules naming them, in one text: runs of columns alike (the names on them),
-	// so rectangles cut differently over the same cells read the same, and a full-width rule costs no more than one cell.
+	// so rectangles cut differently or overlapping over the same cells read the same, and a full-width rule costs no more
+	// than one cell.
 	cells(row: number): string {
 		while (this.next < this.sorted.length && (this.sorted[this.next]?.range.startRow ?? 0) <= row)
 			this.active.push(this.sorted[this.next++] as Rect)
@@ -276,10 +306,7 @@ class Sweep {
 				else on.set(event.name, count)
 			}
 
-			const names = [...on]
-				.map(([name, count]) => `${name}*${String(count)}`)
-				.sort()
-				.join(",")
+			const names = [...on.keys()].sort().join(",")
 
 			if (names === previous) continue
 			if (previous !== "") runs.push(`${String(runStart)}-${String(at - 1)}:${previous}`)

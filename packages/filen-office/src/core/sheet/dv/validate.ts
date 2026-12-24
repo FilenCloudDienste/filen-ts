@@ -9,9 +9,11 @@ import {
 	compareNumbers,
 	isArray,
 	isRef,
+	storedCols,
 	storedRows,
 	textNumber,
 	toText,
+	type FormulaArray,
 	type FormulaRef,
 	type FormulaValue,
 	type Scalar
@@ -35,6 +37,7 @@ export const MAX_LIST_ITEMS = 32_767
 
 // A host that reads one cell as holding `value` (the entry under check).
 class EntryHost implements FormulaHost {
+	readonly numberOfText: FormulaHost["numberOfText"]
 	private readonly base: FormulaHost
 	private readonly sheet: SheetId
 	private readonly row: number
@@ -47,6 +50,7 @@ class EntryHost implements FormulaHost {
 		this.row = row
 		this.col = col
 		this.entry = entry
+		this.numberOfText = base.numberOfText === undefined ? undefined : text => base.numberOfText?.(text) ?? null
 	}
 
 	get date1904(): boolean {
@@ -55,6 +59,11 @@ class EntryHost implements FormulaHost {
 
 	get openDocument(): boolean {
 		return this.base.openDocument === true
+	}
+
+	// What numbers are written as text in: numberOfText reads them back.
+	get numFmtLocale(): FormulaHost["numFmtLocale"] {
+		return this.base.numFmtLocale
 	}
 
 	private here(sheet: SheetId, row: number, col: number): boolean {
@@ -176,6 +185,35 @@ function sourceValues(
 	visit(value, -1, -1, -1)
 }
 
+// Whether one of the values a list's source gives passes `test`: up to the first that does, what lies past the cells it
+// holds looked at once.
+function someSource(array: FormulaArray, test: (value: Scalar) => boolean): boolean {
+	const rows = storedRows(array)
+	const cols = storedCols(array)
+
+	for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) if (test(arrayAt(array, r, c))) return true
+
+	return (rows < array.rows || cols < array.cols) && test(array.fill ?? null)
+}
+
+// The texts a list's source holds (upper case) and whether it holds nothing, kept with it within a pass: what a value
+// that is no number is looked up in.
+function sourceTexts(evaluator: FormulaEvaluator, source: FormulaArray): { texts: Set<string>; blank: boolean } | undefined {
+	return evaluator.kept(source, "validation", () => {
+		const texts = new Set<string>()
+		let blank = true
+
+		someSource(source, item => {
+			if (item !== null) blank = false
+			if (item !== null && !(item instanceof FormulaError)) texts.add((toText(item) as string).toUpperCase())
+
+			return false
+		})
+
+		return { texts, blank }
+	})
+}
+
 // What a list rule offers: each item as shown and as entered. `shown` gives a cell's text as the grid shows it and
 // what typing it takes, for items read from cells. Null when the source cannot be read here.
 export function listItems(
@@ -248,94 +286,112 @@ function compare(operator: DvOperator, value: number, first: number, second: num
 
 // Whether `value` (what the cell would hold) meets the rule; null when it cannot be judged here.
 export function meetsValidation(rule: DvRule, cell: DvCell, value: Scalar, base: FormulaHost): boolean | null {
-	if (rule.type === "none") return true
-
-	const host = new EntryHost(base, cell.sheet, cell.row, cell.col, value)
-	const evaluator = new FormulaEvaluator(host)
+	const evaluator = new FormulaEvaluator(new EntryHost(base, cell.sheet, cell.row, cell.col, value))
 	const at = position(rule, cell)
-	const operand = (formula: string | null): Scalar | undefined => {
-		if (formula === null) return undefined
-
-		return evaluator.scalar(evaluator.calculate(formula, at))
-	}
 
 	try {
-		switch (rule.type) {
-			case "custom": {
-				if (rule.formula1 === null) return true
-
-				const result = operand(rule.formula1) ?? null
-
-				return result instanceof FormulaError ? false : ruleTruth(result)
-			}
-			case "list": {
-				if (rule.formula1 === null) return true
-
-				const literal = literalItems(rule.formula1)
-				const text = toText(value)
-
-				if (text instanceof FormulaError) return false
-
-				const number = numberOf(value)
-				const matches = (item: Scalar): boolean => {
-					if (item === null || item instanceof FormulaError) return false
-
-					const itemNumber = numberOf(item)
-
-					if (number !== null && itemNumber !== null) return compareNumbers(number, itemNumber) === 0
-
-					const itemText = toText(item) as string
-
-					return itemText.toUpperCase() === text.toUpperCase()
-				}
-
-				if (literal !== null) return literal.some(item => matches(item))
-
-				let found = false
-				let blankSource = true
-
-				sourceValues(evaluator, evaluator.calculate(rule.formula1, at), item => {
-					if (item !== null) blankSource = false
-					if (!found && matches(item)) found = true
-				})
-
-				// "Ignore blank" lets anything through while the list's source is empty.
-				return found || (rule.allowBlank && blankSource)
-			}
-			case "textLength":
-			case "whole":
-			case "decimal":
-			case "date":
-			case "time": {
-				const first = operand(rule.formula1)
-				const second = rule.operator === "between" || rule.operator === "notBetween" ? operand(rule.formula2) : undefined
-
-				// "Ignore blank": a bound that reads a blank cell lets any value through.
-				if (rule.allowBlank && (first === null || second === null)) return true
-
-				const low = first === undefined ? Number.NaN : numberOf(first)
-				const high = second === undefined ? (low ?? Number.NaN) : numberOf(second)
-
-				if (low === null || high === null || Number.isNaN(low) || Number.isNaN(high)) return false
-
-				if (rule.type === "textLength") {
-					const text = value === null ? "" : toText(value)
-
-					return !(text instanceof FormulaError) && compare(rule.operator, text.length, low, high)
-				}
-
-				const number = typeof value === "number" ? value : null
-
-				if (number === null) return false
-				if (rule.type === "whole" && !Number.isInteger(number)) return false
-
-				return compare(rule.operator, number, low, high)
-			}
-		}
+		return meets(rule, value, evaluator, formula => evaluator.calculate(formula, at))
 	} catch (error) {
 		if (error instanceof Unsupported) return null
 
 		throw error
+	}
+}
+
+// meetsValidation for the value the cell holds (its host reads it as it is), with an evaluator one walk shares: within
+// a pass of it, a range many cells' rules read is read once. What only the workbook's engine calculates is judged as an
+// entry is.
+export function holdsValidation(rule: DvRule, cell: DvCell, value: Scalar, shared: FormulaEvaluator): boolean | null {
+	const at = position(rule, cell)
+
+	try {
+		return meets(rule, value, shared, formula => shared.evaluate(formula, at))
+	} catch (error) {
+		if (error instanceof Unsupported) return meetsValidation(rule, cell, value, shared.host)
+
+		throw error
+	}
+}
+
+function meets(rule: DvRule, value: Scalar, evaluator: FormulaEvaluator, calculate: (formula: string) => FormulaValue): boolean {
+	const operand = (formula: string | null): Scalar | undefined => (formula === null ? undefined : evaluator.scalar(calculate(formula)))
+
+	switch (rule.type) {
+		case "none":
+			return true
+		case "custom": {
+			if (rule.formula1 === null) return true
+
+			const result = operand(rule.formula1) ?? null
+
+			return result instanceof FormulaError ? false : ruleTruth(result)
+		}
+		case "list": {
+			if (rule.formula1 === null) return true
+
+			const literal = literalItems(rule.formula1)
+			const text = toText(value)
+
+			if (text instanceof FormulaError) return false
+
+			const number = numberOf(value)
+			const upper = text.toUpperCase()
+			const matches = (item: Scalar): boolean => {
+				if (item === null || item instanceof FormulaError) return false
+
+				const itemNumber = number === null ? null : numberOf(item)
+
+				if (number !== null && itemNumber !== null) return compareNumbers(number, itemNumber) === 0
+
+				return (toText(item) as string).toUpperCase() === upper
+			}
+
+			if (literal !== null) return literal.some(item => matches(item))
+
+			const source = evaluator.array(calculate(rule.formula1))
+			const known = number === null ? sourceTexts(evaluator, source) : undefined
+
+			// "Ignore blank" lets anything through while the list's source is empty.
+			if (known !== undefined) return known.texts.has(upper) || (rule.allowBlank && known.blank)
+
+			let blankSource = true
+			const found = someSource(source, item => {
+				if (item !== null) blankSource = false
+
+				return matches(item)
+			})
+
+			return found || (rule.allowBlank && blankSource)
+		}
+		case "textLength":
+		case "whole":
+		case "decimal":
+		case "date":
+		case "time": {
+			const first = operand(rule.formula1)
+			const second = rule.operator === "between" || rule.operator === "notBetween" ? operand(rule.formula2) : undefined
+
+			// "Ignore blank": a bound that reads a blank cell lets any value through.
+			if (rule.allowBlank && (first === null || second === null)) return true
+
+			const low = first === undefined ? Number.NaN : numberOf(first)
+			const high = second === undefined ? (low ?? Number.NaN) : numberOf(second)
+
+			if (low === null || high === null || Number.isNaN(low) || Number.isNaN(high)) return false
+
+			if (rule.type === "textLength") {
+				const text = value === null ? "" : toText(value)
+
+				return !(text instanceof FormulaError) && compare(rule.operator, text.length, low, high)
+			}
+
+			const number = typeof value === "number" ? value : null
+
+			if (number === null) return false
+			if (rule.type === "whole" && !Number.isInteger(number)) return false
+
+			return compare(rule.operator, number, low, high)
+		}
 	}
 }
 

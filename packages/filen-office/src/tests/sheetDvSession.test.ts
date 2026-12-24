@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { SheetCommandResult } from "../core/sheet/protocol"
 import type { Slicing } from "../core/slicing"
+import { DocumentFormulaHost } from "../core/sheet/cf/host"
 import { SHEET_INVALID_LIMIT, type SheetInvalidCells, type SheetInvalidResume, type SheetValidationRule } from "../core/sheet/dv/xlsx"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE } from "./sheetCfFixtures"
@@ -281,6 +282,56 @@ describe("data validation in a session", () => {
 		session.close()
 	})
 
+	it("reads text in a custom formula's arithmetic as the workbook does, typed or held", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>2024-01-05</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>9000-01-05</t></is></c></row>' +
+						'<row r="3"><c r="A3" t="inlineStr"><is><t>stone</t></is></c></row></sheetData>' +
+						'<dataValidations count="1"><dataValidation type="custom" allowBlank="1" showErrorMessage="1" sqref="A1:A5"><formula1>VALUE(A1)&lt;TODAY()</formula1></dataValidation></dataValidations>'
+				}
+			]
+		})
+		// "'" keeps what is typed as text.
+		const check = (input: string) => session.query("validation.check", { sheet, row: 4, col: 0, input })
+
+		expect(await check("'2024-01-05")).toBeNull()
+		expect(await check("'9000-01-05")).not.toBeNull()
+		expect(await check("'stone")).not.toBeNull()
+		expect([...(await session.query("validation.invalid", { sheet })).cells]).toEqual([1, 0, 2, 0])
+		session.close()
+	})
+
+	it("writes and reads numbers as text in the session's locale in a custom formula, typed or held", async () => {
+		const rule = (column: string, formula: string) =>
+			`<dataValidation type="custom" allowBlank="1" showErrorMessage="1" sqref="${column}1:${column}5"><formula1>${formula}</formula1></dataValidation>`
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>12.5</v></c><c r="B1"><v>12.5</v></c><c r="C1"><v>12.5</v></c></row>' +
+						'<row r="2"><c r="A2"><v>12.555</v></c><c r="B2"><v>12</v></c><c r="C2"><v>0.25</v></c></row></sheetData>' +
+						`<dataValidations count="3">${rule("A", 'VALUE(TEXT(A1,"0.00"))=A1')}${rule("B", 'ISNUMBER(FIND(",",B1))')}${rule("C", "--LEFT(C1,4)&gt;1")}</dataValidations>`
+				}
+			]
+		})
+
+		session.configure({ locale: { decimal: ",", group: ".", argument: ";", dateOrder: "dmy" } })
+
+		const check = (col: number, input: string) => session.query("validation.check", { sheet, row: 4, col, input })
+
+		for (const col of [0, 1, 2]) expect(await check(col, "12,5"), String(col)).toBeNull()
+
+		expect(await check(0, "12,555")).not.toBeNull()
+		expect(await check(1, "12")).not.toBeNull()
+		expect(await check(2, "0,25")).not.toBeNull()
+		expect([...(await session.query("validation.invalid", { sheet })).cells]).toEqual([1, 0, 1, 1, 1, 2])
+		session.close()
+	})
+
 	// The engine reads the entry's cell as it stands: spelled into the formula only where the formula names the cell
 	// itself. Reached otherwise (a defined name, INDIRECT, OFFSET, a 3D reference), nothing is judged, as with what the
 	// rules cannot calculate at all; a name reaching other cells is calculated.
@@ -412,6 +463,72 @@ describe("data validation in a session", () => {
 		session.close()
 	})
 
+	it("shows the line breaks of Excel's messages, and keeps text that looks like an escape", async () => {
+		const long = `${"p".repeat(120)}_x000a_${"q".repeat(120)}_x000a__x000a_x`
+		const { session, sheet, layout } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData/><dataValidations count="1"><dataValidation type="whole" allowBlank="1" showInputMessage="1" showErrorMessage="1" ' +
+						`errorTitle="t_x0041_" error="c_x000a_d" promptTitle="_x005F_x0041_" prompt="${long}" sqref="A1:A3"><formula1>1</formula1><formula2>2</formula2></dataValidation></dataValidations>`
+				}
+			]
+		})
+		const prompt = `${"p".repeat(120)}\n${"q".repeat(120)}\n\nx`
+
+		expect(layout.extensions?.validations?.entries).toEqual([{ dropdown: false, promptTitle: "_x0041_", prompt }])
+		expect(await session.query("validation.check", { sheet, row: 0, col: 0, input: "9" })).toEqual({
+			style: "stop",
+			title: "tA",
+			message: "c\nd"
+		})
+
+		const held = await session.query("validation.rule", { sheet, row: 0, col: 0 })
+
+		expect(held).toMatchObject({ errorTitle: "tA", error: "c\nd", promptTitle: "_x0041_", prompt })
+
+		if (held === null) throw new Error("no rule")
+
+		// Within Excel's limits as text, though its escapes are not.
+		const typed = { ...held, error: "_x0042_\n_x005F_" }
+
+		ok(
+			await session.command({
+				type: "validation.set",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }],
+				rule: typed
+			})
+		)
+		expect(await session.query("validation.rule", { sheet, row: 0, col: 0 })).toEqual(typed)
+		session.close()
+	})
+
+	it("sets a rule back unchanged whose messages hold line breaks and escapes of characters XML cannot hold", async () => {
+		const messages = 'errorTitle="t_x0000_" error="e_xFFFE_" promptTitle="p_xD800_" prompt="_x0007__x000a_b"'
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body: `<sheetData/><dataValidations count="1"><dataValidation type="whole" allowBlank="1" showInputMessage="1" ${messages} sqref="A1:A3"><formula1>1</formula1><formula2>2</formula2></dataValidation></dataValidations>`
+				}
+			]
+		})
+		const set = (rule: SheetValidationRule) =>
+			session.command({ type: "validation.set", sheet, ranges: [{ startRow: 0, startCol: 0, endRow: 4, endCol: 0 }], rule })
+		const held = await session.query("validation.rule", { sheet, row: 0, col: 0 })
+
+		if (held === null) throw new Error("no rule")
+
+		ok(await set(held))
+		expect(await session.query("validation.rule", { sheet, row: 4, col: 0 })).toEqual(held)
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toContain(messages)
+		// A formula has no such escapes.
+		expect(await set({ ...held, value1: '="\u0007"' })).toMatchObject({ ok: false, refusal: { reason: "unsupported" } })
+		session.close()
+	})
+
 	it("lets anything through a validation without an error alert", async () => {
 		const { session, sheet } = await open({
 			sheets: [
@@ -468,6 +585,252 @@ describe("data validation in a session", () => {
 		// A corrected value is no longer marked.
 		ok(await session.command({ type: "cells.set", sheet, cells: cells([[1, 0, "5"]]) }))
 		expect(await marked()).toEqual(["2,0", "4,0", "1,1", "2,1", "1,2"])
+		session.close()
+	})
+
+	it("marks by rules calling functions only the workbook's engine calculates as an entry is checked", async () => {
+		const rule = (sqref: string, formula: string) =>
+			`<dataValidation type="custom" allowBlank="1" showErrorMessage="1" sqref="${sqref}"><formula1>${formula}</formula1></dataValidation>`
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>4.5</v></c><c r="B1"><v>4.5</v></c></row><row r="2"><c r="A2"><v>4</v></c></row></sheetData>' +
+						`<dataValidations count="2">${rule("A1:A2", "TRUNC(A1)=A1")}${rule("B1", "TRUNC(Me)=Me")}</dataValidations>`
+				}
+			],
+			workbookTail: '<definedNames><definedName name="Me">One!$B$1</definedName></definedNames>'
+		})
+
+		// B1's rule reads its cell by a name: not judged, as when typed.
+		expect([...(await session.query("validation.invalid", { sheet })).cells]).toEqual([0, 0])
+		expect(await session.query("validation.check", { sheet, row: 0, col: 1, input: "4.5" })).toBeNull()
+		session.close()
+	})
+
+	it("marks by lists of whole columns, arrays and relative ranges as each value is checked", async () => {
+		const text = (ref: string, value: string) => `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`
+		const list = (sqref: string, formula: string, blank = "1") =>
+			`<dataValidation type="list" allowBlank="${blank}" sqref="${sqref}"><formula1>${formula}</formula1></dataValidation>`
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData><row r="1">${text("A1", "north")}${text("B1", "5")}${text("C1", "x")}${text("D1", "x")}${text("H1", "North")}<c r="J1"><v>1</v></c></row>` +
+						`<row r="2">${text("A2", "East")}<c r="B2"><v>5</v></c>${text("C2", "x")}${text("D2", "yy")}<c r="H2"><v>5</v></c><c r="I2"><v>7</v></c><c r="J2"><v>2</v></c></row>` +
+						'<row r="3"><c r="A3"><v>2</v></c><c r="B3"><v>2</v></c></row></sheetData>' +
+						'<dataValidations count="5">' +
+						list("A1:B2", "$H:$H") +
+						// Relative: A3 reads I2, B3 J2.
+						list("A3:B3", "I2:I2") +
+						// A list of nothing takes anything where blanks are ignored.
+						list("C1", "$M:$M") +
+						list("C2", "$M:$M", "0") +
+						// The blank rest of the column gives "x" past what it holds.
+						list("D1:D2", "$M:$M&amp;&quot;x&quot;") +
+						"</dataValidations>"
+				}
+			]
+		})
+
+		expect([...(await session.query("validation.invalid", { sheet })).cells]).toEqual([1, 0, 2, 0, 1, 2, 1, 3])
+		session.close()
+	})
+
+	it("marks many texts against one list as each is checked alone", async () => {
+		const values = ["x", "y", "true", "ÜNÏ", "no", "#N/A", "TRUE", "ünï", "North", "nor", "x"]
+		const texts = (col: string) => values.map((value, i) => `<c r="${col}${String(i + 1)}" t="inlineStr"><is><t>${value}</t></is></c>`)
+		const [a, b, c] = [texts("A"), texts("B"), texts("C")]
+		const held = [
+			'<c r="H1" t="inlineStr"><is><t>north</t></is></c>',
+			"",
+			'<c r="H3" t="b"><v>1</v></c>',
+			'<c r="H4" t="e"><v>#N/A</v></c>',
+			'<c r="H5" t="inlineStr"><is><t>Ünï</t></is></c>',
+			'<c r="H6"><v>5</v></c>'
+		]
+		const list = (col: string, formula: string) =>
+			`<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="${col}1:${col}${String(values.length)}"><formula1>${formula}</formula1></dataValidation>`
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${values.map((_, i) => `<row r="${String(i + 1)}">${a[i] ?? ""}${b[i] ?? ""}${c[i] ?? ""}${held[i] ?? ""}</row>`).join("")}</sheetData>` +
+						`<dataValidations count="3">${list("A", "$H$1:$H$9")}${list("B", "$M$1:$M$9")}${list("C", "$M$1:$M$9&amp;&quot;x&quot;")}</dataValidations>`
+				}
+			]
+		})
+		const { cells: found } = await session.query("validation.invalid", { sheet })
+		const marked = (col: number) => values.filter((_, row) => found.some((at, i) => i % 2 === 0 && at === row && found[i + 1] === col))
+
+		expect(marked(0)).toEqual(["x", "y", "no", "#N/A", "nor", "x"])
+		expect(marked(1)).toEqual([])
+		expect(marked(2)).toEqual(["y", "true", "ÜNÏ", "no", "#N/A", "TRUE", "ünï", "North", "nor"])
+		session.close()
+	})
+
+	it("reads a range its rules share once a slice, not once a cell", async () => {
+		const count = 3_000
+		const rows = Array.from({ length: count }, (_, i) => {
+			const r = String(i + 1)
+
+			return `<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><v>${i === count - 1 ? "0" : r}</v></c><c r="H${r}"><v>${r}</v></c></row>`
+		})
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData>${rows.join("")}</sheetData>` +
+						'<dataValidations count="2">' +
+						`<dataValidation type="custom" allowBlank="1" sqref="A1:A${String(count)}"><formula1>COUNTIF($A$1:$A$${String(count)},A1)=1</formula1></dataValidation>` +
+						`<dataValidation type="list" allowBlank="1" sqref="B1:B${String(count)}"><formula1>$H:$H</formula1></dataValidation>` +
+						"</dataValidations>"
+				}
+			]
+		})
+		const reads = vi.spyOn(DocumentFormulaHost.prototype, "forEach")
+
+		try {
+			expect([...(await session.query("validation.invalid", { sheet })).cells]).toEqual([count - 1, 1])
+			// One slice (IMMEDIATE), two ranges: each read for the first cell and again to be kept.
+			expect(reads.mock.calls.length).toBeLessThanOrEqual(8)
+		} finally {
+			reads.mockRestore()
+		}
+
+		session.close()
+	})
+
+	it("judges enough cells a slice to be worth its reads where they take longer than the slice", async () => {
+		const count = 3_000
+		// Column A's numbers all differ, B's come in pairs, C's are A's again.
+		const rows = Array.from({ length: count }, (_, i) => {
+			const r = String(i + 1)
+
+			return `<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><v>${String(i >> 1)}</v></c><c r="C${r}"><v>${r}</v></c></row>`
+		})
+		const forEach = DocumentFormulaHost.prototype.forEach
+		// Per rule: the ranges read, and the longest time between two turns.
+		const walk = async (sqref: string, formula: string, cost: number) => {
+			let time = 0
+			let turned = 0
+			let longest = 0
+			const { session, sheet } = await open(
+				{
+					sheets: [
+						{
+							name: "One",
+							body: `<sheetData>${rows.join("")}</sheetData><dataValidations count="1"><dataValidation type="custom" allowBlank="1" sqref="${sqref}"><formula1>${formula}</formula1></dataValidation></dataValidations>`
+						}
+					]
+				},
+				{
+					sliceMs: 8,
+					now: () => (time += 0.01),
+					pause: () => {
+						longest = Math.max(longest, time - turned)
+						turned = time
+
+						return Promise.resolve()
+					}
+				}
+			)
+			const reads = vi.spyOn(DocumentFormulaHost.prototype, "forEach").mockImplementation(function (
+				this: DocumentFormulaHost,
+				ref,
+				visit
+			) {
+				time += cost
+				forEach.call(this, ref, visit)
+			})
+
+			turned = time
+			longest = 0
+
+			try {
+				expect((await session.query("validation.invalid", { sheet })).cells.length).toBe(0)
+
+				return { reads: reads.mock.calls.length, longest }
+			} finally {
+				reads.mockRestore()
+				session.close()
+			}
+		}
+
+		for (const cost of [5, 20, 400]) {
+			expect((await walk(`A1:A${String(count)}`, "COUNTIF($A:$A,A1)=1", cost)).reads).toBeLessThan(count / 50)
+			expect((await walk(`B1:B${String(count)}`, "COUNTIF($B:$B,B1)=2", cost)).reads).toBeLessThan(count / 50)
+		}
+
+		expect((await walk(`A1:C${String(count)}`, "COUNTIF(A:A,A1)&lt;3", 20)).reads).toBeLessThan(count / 50)
+
+		// Ranges of one cell each, which no slice has a use for twice: turns are still given.
+		const relative = await walk(`A1:A${String(count)}`, "COUNTIF(A1:A9,A1)=1", 5)
+
+		expect(relative.reads).toBeGreaterThanOrEqual(count)
+		expect(relative.longest).toBeLessThan(400)
+	})
+
+	it("reads its ranges anew after a turn an edit may have taken", async () => {
+		const count = 200
+		const rows = Array.from({ length: count }, (_, i) => {
+			const r = String(i + 1)
+
+			return `<row r="${r}"><c r="A${r}"><v>1</v></c><c r="H${r}"><v>1</v></c></row>`
+		})
+		// Each turn changes what the list offers.
+		let tick = 0
+		let turn: (() => void) | null = null
+		const { session, sheet } = await open(
+			{
+				sheets: [
+					{
+						name: "One",
+						body: `<sheetData>${rows.join("")}</sheetData><dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="A1:A${String(count)}"><formula1>$H$1:$H$9</formula1></dataValidation></dataValidations>`
+					}
+				]
+			},
+			{
+				sliceMs: 40,
+				now: () => ++tick,
+				pause: () => {
+					turn?.()
+
+					return Promise.resolve()
+				}
+			}
+		)
+		const forEach = DocumentFormulaHost.prototype.forEach
+		let offered = 1
+		const reads = vi.spyOn(DocumentFormulaHost.prototype, "forEach").mockImplementation(function (
+			this: DocumentFormulaHost,
+			ref,
+			visit
+		) {
+			forEach.call(this, ref, () => undefined)
+			visit(0, 7, offered)
+		})
+
+		turn = () => {
+			offered = 2
+		}
+
+		try {
+			const { cells: found } = await session.query("validation.invalid", { sheet })
+
+			// The first slice's cells are on the list, every later one's are not.
+			expect(found.length).toBeGreaterThan(0)
+			expect(found.length).toBeLessThan(2 * count)
+			expect(found[found.length - 2]).toBe(count - 1)
+			expect(found.length / 2).toBe(count - (found[0] ?? 0))
+		} finally {
+			reads.mockRestore()
+		}
+
 		session.close()
 	})
 
@@ -999,6 +1362,53 @@ describe("data validation in a session", () => {
 		session.close()
 	})
 
+	it("shows a rule's formulas as typed for the cell asked for, and saves them unchanged", async () => {
+		const { session, sheet } = await open(ASCENDING)
+		const ranges = [{ startRow: 0, startCol: 1, endRow: 9, endCol: 1 }]
+		const shown = async (row: number) => {
+			const rule = await session.query("validation.rule", { sheet, row, col: 1 })
+
+			if (rule === null) throw new Error("no rule")
+
+			return rule
+		}
+
+		for (const [rule, first, fifth] of [
+			// Wraps round the grid's edge for the first cell.
+			[custom("=B1>=B1048576"), ["=B1>=B1048576", ""], ["=B5>=B4", ""]],
+			[custom("=B1>$A$1"), ["=B1>$A$1", ""], ["=B5>$A$1", ""]],
+			[{ ...LIST, value1: "=D1:D3" }, ["=D1:D3", ""], ["=D5:D7", ""]],
+			[LIST, ["a,b,c", ""], ["a,b,c", ""]],
+			[{ ...LIST, type: "whole", value1: "=A1", value2: "10" } satisfies SheetValidationRule, ["=A1", "10"], ["=A5", "10"]]
+		] as const) {
+			ok(await session.command({ type: "validation.set", sheet, ranges, rule }))
+
+			const written = await ruleIn(session)
+
+			expect([(await shown(0)).value1, (await shown(0)).value2]).toEqual(first)
+
+			const held = await shown(4)
+
+			expect([held.value1, held.value2]).toEqual(fifth)
+
+			// Set back unchanged over the whole range, and on the cell alone.
+			ok(await session.command({ type: "validation.set", sheet, ranges, rule: held, at: { row: 4, col: 1 } }))
+			expect(await ruleIn(session)).toBe(written)
+			ok(
+				await session.command({
+					type: "validation.set",
+					sheet,
+					ranges: [{ startRow: 4, startCol: 1, endRow: 4, endCol: 1 }],
+					rule: held,
+					at: { row: 4, col: 1 }
+				})
+			)
+			expect([(await shown(4)).value1, (await shown(4)).value2]).toEqual(fifth)
+		}
+
+		session.close()
+	})
+
 	it("keeps a wrapped reference when a rule's first cell goes, and when rows or cells move", async () => {
 		const { session, sheet } = await open(ASCENDING)
 		const check = (row: number, input: string) => session.query("validation.check", { sheet, row, col: 1, input })
@@ -1088,7 +1498,9 @@ describe("data validation in a session", () => {
 		expect(await refusal({ ...LIST, value1: "=SUM(" })).toBe("formula")
 		expect(await refusal({ ...LIST, type: "whole", value1: "ten", value2: "20" })).toBe("formula")
 		expect(await refusal({ ...LIST, errorTitle: "t".repeat(33) })).toBe("tooLarge")
-		expect(await refusal({ ...LIST, prompt: "\u0001" })).toBe("unsupported")
+		// A message escapes such a character, a list's source cannot.
+		expect(await refusal({ ...LIST, value1: "a,\u0001" })).toBe("unsupported")
+		expect(await refusal({ ...LIST, prompt: "\u0001" })).toBeNull()
 		session.close()
 
 		const locked = await open({ sheets: [{ name: "One", body: '<sheetData/><sheetProtection sheet="1"/>' }] })

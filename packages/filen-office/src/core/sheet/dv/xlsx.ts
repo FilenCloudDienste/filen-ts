@@ -3,15 +3,15 @@ import { localizedInput, localizeFormula } from "../input/locale"
 import { defineSheetFeature, type SheetReadContext } from "../registry"
 import { typedSerial, type XlsxDocument } from "../../xlsx/edit/document"
 import { entryYear, readEntry } from "../../xlsx/edit/cells"
-import { setValidation } from "../../xlsx/edit/dv"
+import { anchorOf, moved, setValidation } from "../../xlsx/edit/dv"
 import { DocumentFormulaHost, loadEngine, loadSpills, slotValue } from "../cf/host"
 import type { SheetStore } from "../../xlsx/model/store"
 import { sliceClock } from "../../slicing"
 import { SectionCache } from "../cf/sections"
-import { formulaSheets } from "../cf/formula/evaluate"
+import { FormulaEvaluator, formulaSheets } from "../cf/formula/evaluate"
 import { FormulaError, textNumber, type Scalar } from "../cf/formula/values"
 import { readValidations, validationAt, type DvErrorStyle, type DvOperator, type DvRule, type DvType } from "./rules"
-import { entryResult, listItems, meetsValidation, type DvListItem } from "./validate"
+import { entryResult, holdsValidation, listItems, meetsValidation, type DvListItem } from "./validate"
 
 // Data validation on an xlsx session: which cells offer a list or show an input message (the layout's
 // "validations"), a list's items, the check of an entry before it is written, and validations set and cleared.
@@ -206,12 +206,22 @@ function typedOf(rule: DvRule, formula: string | null, date1904: boolean, locale
 	return localizedInput(formula.trim(), locale)
 }
 
-export function ruleForDialog(rule: DvRule, date1904: boolean, locale?: SheetLocale): SheetValidationRule {
+// A rule for the dialog opened on the cell `at`: its formulas, written for the top-left cell around its ranges, as typed
+// there (validation.set takes them back so).
+export function ruleForDialog(
+	rule: DvRule,
+	at: { readonly row: number; readonly col: number },
+	date1904: boolean,
+	locale?: SheetLocale
+): SheetValidationRule {
+	const anchor = anchorOf(rule.ranges)
+	const typed = (formula: string | null): string => typedOf(rule, formula === null ? null : moved(formula, anchor, at), date1904, locale)
+
 	return {
 		type: rule.type,
 		operator: rule.operator,
-		value1: typedOf(rule, rule.formula1, date1904, locale),
-		value2: typedOf(rule, rule.formula2, date1904, locale),
+		value1: typed(rule.formula1),
+		value2: typed(rule.formula2),
 		allowBlank: rule.allowBlank,
 		inCellDropdown: !rule.hideDropDown,
 		showInputMessage: rule.showInputMessage,
@@ -260,6 +270,9 @@ function entryValue(
 	}
 }
 
+// A cell of an invalid-data walk: by the rule and the range it is in.
+type InvalidPlace = Omit<SheetInvalidResume, "sheet" | "version" | "cells">
+
 // Rows of a range whose stored cells an invalid-data walk reads at once.
 const INVALID_BAND_ROWS = 64
 
@@ -301,6 +314,14 @@ function shadowsOf(rules: readonly DvRule[], index: number, range: SheetRange): 
 // each band of rows they cut a range into: past it the walk stops unfinished. A range no earlier range meets costs none.
 const INVALID_SHADOW_WORK = 1 << 24
 
+// What an invalid-data walk's slice reads and indexes for its cells to share goes with it, so a slice goes on past its
+// time until that paid: for twice as long as the slice took up to its last dear cell (one that likely read a range), at
+// most INVALID_PAID_MS. Cells all dear share nothing: past DEAR_CELLS of them (a range is read for its first two cells,
+// for two columns' four), the slice ends INVALID_DEAR_MS after its start.
+const INVALID_PAID_MS = 100
+const INVALID_DEAR_MS = 250
+const DEAR_CELLS = 4
+
 // Every rule's ranges walked for the values that break it, a cell judged by the rule validationAt gives it: stored
 // cells only where blanks are ignored, every cell (blanks marked) where they are not. There a range is cut into bands
 // of rows over which the same earlier ranges overlap it, and only the columns none of them holds are walked (a band
@@ -320,7 +341,8 @@ async function invalidCells(
 	const model = await document.ready(sheet, context.slicing, context.signal)
 	const rules = validations(context, sheet)
 	const store = model.store as SheetStore
-	const host = stateOf(document).host
+	// Shared by the walk: a range read for many cells is read once a slice (FormulaEvaluator.pass).
+	const evaluator = new FormulaEvaluator(stateOf(document).host)
 	const yielding = context.yielding
 	const slicing = context.slicing ?? yielding?.slicing
 	// A walk read at another version or sheet starts over.
@@ -328,7 +350,7 @@ async function invalidCells(
 	const found: number[] = resumed === undefined ? [] : Array.from(resumed.cells)
 	let more = false
 	// The first cell not judged when another call stopped the walk.
-	const stop: { at: { rule: number; range: number; row: number; col: number } | null } = { at: null }
+	let stop: InvalidPlace | null = null
 
 	for (const rule of rules)
 		if (rule.type !== "none")
@@ -336,18 +358,31 @@ async function invalidCells(
 
 	// Started once the sheets are read: a resumed walk judges a whole slice before it can stop again.
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)
-	// A turn given once the slice is up (`clock.due`, looked at first: no promise per cell); whether to stop, looked
-	// at after it (nothing else runs between two): aborted, or another call waits behind this one, which then runs
-	// first, the walk to go on from (row, col) of the rule's range.
-	const pause = async (rule: number, range: number, row: number, col: number): Promise<boolean> => {
-		await clock?.pause()
+	// The slice under way: when it began, how long it took up to its last dear cell, how many it had and the dearest.
+	const slice = { began: 0, dearUntil: 0, dear: 0, dearest: 0 }
+	const holds = (rule: DvRule, row: number, col: number, value: Scalar): boolean | null => {
+		const started = clock?.now() ?? 0
+		const held = holdsValidation(rule, { sheet, row, col }, value, evaluator)
 
-		if (context.signal?.aborted === true) return true
-		if (yielding?.waiting() !== true) return false
+		if (clock !== undefined) {
+			const ended = clock.now()
+			const took = ended - started
 
-		stop.at = { rule, range, row, col }
+			if (took >= Math.max(clock.sliceMs, slice.dearest) / 4) {
+				slice.dearUntil = ended - slice.began
+				slice.dear++
+				slice.dearest = Math.max(slice.dearest, took)
+			}
+		}
 
-		return true
+		return held
+	}
+	// Whether to give a turn: the slice is up and what it read paid.
+	const up = (): boolean => {
+		if (clock?.due !== true) return false
+		if (slice.dear > DEAR_CELLS && slice.dearUntil >= INVALID_DEAR_MS) return true
+
+		return clock.now() - slice.began - slice.dearUntil >= Math.min(INVALID_PAID_MS, 2 * slice.dearUntil)
 	}
 	// One band's stored cells: row, column, slot.
 	const slots: number[] = []
@@ -368,7 +403,7 @@ async function invalidCells(
 			const value = slotValue(document, model, row, col, slot)
 
 			if (value === null) invalid = store.formula(slot) < 0 && !rule.allowBlank
-			else invalid = meetsValidation(rule, { sheet, row, col }, value, host) === false
+			else invalid = holds(rule, row, col, value) === false
 		}
 
 		if (!invalid) return true
@@ -383,132 +418,160 @@ async function invalidCells(
 		return true
 	}
 
-	scan: for (let index = resumed?.rule ?? 0; index < rules.length; index++) {
-		const rule = rules[index]
+	// The walk, synchronous between its yields: each where the slice is up (`up`), with the cell to go on from.
+	const walk = function* (): Generator<InvalidPlace, void> {
+		for (let index = resumed?.rule ?? 0; index < rules.length; index++) {
+			const rule = rules[index]
 
-		if (rule === undefined || rule.type === "none") continue
+			if (rule === undefined || rule.type === "none") continue
 
-		for (let at = resumed !== undefined && index === resumed.rule ? resumed.range : 0; at < rule.ranges.length; at++) {
-			const range = rule.ranges[at]
+			for (let at = resumed !== undefined && index === resumed.rule ? resumed.range : 0; at < rule.ranges.length; at++) {
+				const range = rule.ranges[at]
 
-			if (range === undefined) continue
+				if (range === undefined) continue
 
-			const shadows = shadowsOf(rules, index, range)
+				const shadows = shadowsOf(rules, index, range)
 
-			// A range an earlier rule's range holds whole: none of its cells is this rule's.
-			if (shadows === null) continue
+				// A range an earlier rule's range holds whole: none of its cells is this rule's.
+				if (shadows === null) continue
 
-			// No earlier range meets it: each of its cells is the rule's.
-			const owned = shadows.length === 0
-			// The first cell to judge: where a resumed walk stopped, else the range's first.
-			const first = resumed !== undefined && index === resumed.rule && at === resumed.range
-			const firstRow = first ? resumed.row : range.startRow
-			const firstCol = first ? resumed.col : range.startCol
+				// No earlier range meets it: each of its cells is the rule's.
+				const owned = shadows.length === 0
+				// The first cell to judge: where a resumed walk stopped, else the range's first.
+				const first = resumed !== undefined && index === resumed.rule && at === resumed.range
+				const firstRow = first ? resumed.row : range.startRow
+				const firstCol = first ? resumed.col : range.startCol
 
-			if (rule.allowBlank) {
-				// Stored cells read a band of rows at a time: what is held stays one band, and a walk the limit ends
-				// reads no further.
-				const last = Math.min(range.endRow, store.rowExtent - 1)
+				if (rule.allowBlank) {
+					// Stored cells read a band of rows at a time: what is held stays one band, and a walk the limit ends
+					// reads no further.
+					const last = Math.min(range.endRow, store.rowExtent - 1)
 
-				for (let top = firstRow; top <= last; top += INVALID_BAND_ROWS) {
-					slots.length = 0
-					store.forEachCell(
-						{ ...range, startRow: top, endRow: Math.min(last, top + INVALID_BAND_ROWS - 1) },
-						(row, col, slot) => {
-							slots.push(row, col, slot)
-						}
-					)
-
-					for (let i = 0; i < slots.length; i += 3) {
-						const row = slots[i] ?? 0
-						const col = slots[i + 1] ?? 0
-
-						if (row === firstRow && col < firstCol) continue
-						if (!judge(rule, row, col, slots[i + 2] ?? -1, owned)) break scan
-						if (clock?.due === true && (await pause(index, at, row, col + 1))) break scan
-					}
-
-					if (clock?.due === true && (await pause(index, at, top + INVALID_BAND_ROWS, range.startCol))) break scan
-				}
-
-				continue
-			}
-
-			// Swept down the rows in bands over which the same earlier ranges are held: a band's columns none of them
-			// holds are the rule's, judged as its own; the rest are stepped over.
-			shadows.sort((a, b) => a.startRow - b.startRow)
-			active.length = 0
-
-			let next = 0
-
-			for (let top = firstRow; top <= range.endRow;) {
-				const held = active.length
-
-				for (let shadow = shadows[next]; shadow !== undefined && shadow.startRow <= top; shadow = shadows[++next])
-					active.push(shadow)
-
-				// Columns sorted again only when the band holds other ranges than the one above.
-				const pushed = active.length !== held
-
-				let bottom = range.endRow
-				let kept = 0
-
-				for (const shadow of active)
-					if (shadow.endRow >= top) {
-						active[kept++] = shadow
-						bottom = Math.min(bottom, shadow.endRow)
-					}
-
-				active.length = kept
-
-				const upcoming = shadows[next]
-
-				if (upcoming !== undefined) bottom = Math.min(bottom, upcoming.startRow - 1)
-
-				work -= kept
-
-				if (work < 0) {
-					unfinished = true
-
-					break scan
-				}
-
-				if (pushed || kept !== held || top === firstRow) {
-					if (pushed) active.sort((a, b) => a.startCol - b.startCol)
-
-					open.length = 0
-
-					let from = range.startCol
-
-					for (const shadow of active) {
-						if (shadow.startCol > from) open.push(from, shadow.startCol - 1)
-
-						from = Math.max(from, shadow.endCol + 1)
-					}
-
-					if (from <= range.endCol) open.push(from, range.endCol)
-				}
-
-				// A band whose every column an earlier range holds is stepped over whole: each row walked judges a cell, so
-				// the rows walked count toward the blanks or stored cells the walk is bounded by.
-				if (open.length > 0)
-					for (let row = top; row <= bottom; row++)
-						for (let i = 0; i < open.length; i += 2)
-							for (let col = Math.max(open[i] ?? 0, row === firstRow ? firstCol : 0); col <= (open[i + 1] ?? -1); col++) {
-								if (!judge(rule, row, col, store.locate(row, col), true)) break scan
-								if (clock?.due === true && (await pause(index, at, row, col + 1))) break scan
+					for (let top = firstRow; top <= last; top += INVALID_BAND_ROWS) {
+						slots.length = 0
+						store.forEachCell(
+							{ ...range, startRow: top, endRow: Math.min(last, top + INVALID_BAND_ROWS - 1) },
+							(row, col, slot) => {
+								slots.push(row, col, slot)
 							}
+						)
 
-				top = bottom + 1
+						for (let i = 0; i < slots.length; i += 3) {
+							const row = slots[i] ?? 0
+							const col = slots[i + 1] ?? 0
 
-				if (clock?.due === true && (await pause(index, at, top, range.startCol))) break scan
+							if (row === firstRow && col < firstCol) continue
+							if (!judge(rule, row, col, slots[i + 2] ?? -1, owned)) return
+							if (up()) yield { rule: index, range: at, row, col: col + 1 }
+						}
+
+						if (up()) yield { rule: index, range: at, row: top + INVALID_BAND_ROWS, col: range.startCol }
+					}
+
+					continue
+				}
+
+				// Swept down the rows in bands over which the same earlier ranges are held: a band's columns none of them
+				// holds are the rule's, judged as its own; the rest are stepped over.
+				shadows.sort((a, b) => a.startRow - b.startRow)
+				active.length = 0
+
+				let next = 0
+
+				for (let top = firstRow; top <= range.endRow;) {
+					const held = active.length
+
+					for (let shadow = shadows[next]; shadow !== undefined && shadow.startRow <= top; shadow = shadows[++next])
+						active.push(shadow)
+
+					// Columns sorted again only when the band holds other ranges than the one above.
+					const pushed = active.length !== held
+
+					let bottom = range.endRow
+					let kept = 0
+
+					for (const shadow of active)
+						if (shadow.endRow >= top) {
+							active[kept++] = shadow
+							bottom = Math.min(bottom, shadow.endRow)
+						}
+
+					active.length = kept
+
+					const upcoming = shadows[next]
+
+					if (upcoming !== undefined) bottom = Math.min(bottom, upcoming.startRow - 1)
+
+					work -= kept
+
+					if (work < 0) {
+						unfinished = true
+
+						return
+					}
+
+					if (pushed || kept !== held || top === firstRow) {
+						if (pushed) active.sort((a, b) => a.startCol - b.startCol)
+
+						open.length = 0
+
+						let from = range.startCol
+
+						for (const shadow of active) {
+							if (shadow.startCol > from) open.push(from, shadow.startCol - 1)
+
+							from = Math.max(from, shadow.endCol + 1)
+						}
+
+						if (from <= range.endCol) open.push(from, range.endCol)
+					}
+
+					// A band whose every column an earlier range holds is stepped over whole: each row walked judges a cell, so
+					// the rows walked count toward the blanks or stored cells the walk is bounded by.
+					if (open.length > 0)
+						for (let row = top; row <= bottom; row++)
+							for (let i = 0; i < open.length; i += 2)
+								for (let col = Math.max(open[i] ?? 0, row === firstRow ? firstCol : 0); col <= (open[i + 1] ?? -1); col++) {
+									if (!judge(rule, row, col, store.locate(row, col), true)) return
+									if (up()) yield { rule: index, range: at, row, col: col + 1 }
+								}
+
+					top = bottom + 1
+
+					if (up()) yield { rule: index, range: at, row: top, col: range.startCol }
+				}
 			}
+		}
+	}
+	const steps = walk()
+
+	for (;;) {
+		slice.began = clock?.now() ?? 0
+		slice.dearUntil = 0
+		slice.dear = 0
+		slice.dearest = 0
+
+		// What the evaluator keeps goes with the slice: an edit may land in the turn after it.
+		const step = evaluator.pass(() => steps.next())
+
+		if (step.done === true) break
+
+		await clock?.pause()
+
+		// Whether to stop, looked at after a turn (nothing else runs between two): aborted, or another call waits behind
+		// this one, which then runs first.
+		if (context.signal?.aborted === true) break
+
+		if (yielding?.waiting() === true) {
+			stop = step.value
+
+			break
 		}
 	}
 
 	const cells = Uint32Array.from(found)
 
-	return { cells, more, unfinished, resume: stop.at === null ? null : { sheet, version: context.version, ...stop.at, cells } }
+	return { cells, more, unfinished, resume: stop === null ? null : { sheet, version: context.version, ...stop, cells } }
 }
 
 export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
@@ -592,7 +655,7 @@ export const dataValidationFeature = defineSheetFeature<XlsxDocument>({
 			run: (context, cell) => {
 				const rule = validationAt(validations(context, cell.sheet), cell.row, cell.col)
 
-				return rule === null ? null : ruleForDialog(rule, context.doc.date1904, context.settings.locale)
+				return rule === null ? null : ruleForDialog(rule, cell, context.doc.date1904, context.settings.locale)
 			}
 		}
 	},

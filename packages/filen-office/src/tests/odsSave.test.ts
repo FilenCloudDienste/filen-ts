@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
 import { odsProof } from "../core/ods/write/save"
+import { sameRects, validationRects } from "../core/ods/write/validations"
+import type { SheetValidationRule } from "../core/sheet/dv/xlsx"
 import type { SheetCommand } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { ODS_NS, odsBytes, odsContent, odsDocument, shownRows, table, type OdsParts } from "./odsFixtures"
@@ -383,6 +385,283 @@ describe("an ODS save of whole-column validations", () => {
 		// Every rule still covers its whole column, the inserted row with it.
 		expect(covered).toEqual(NAMES.map(() => [[0, 1048575]]))
 		expect(spent).toBeLessThan(budget(1000))
+		back.session.close()
+	})
+})
+
+// A cell names one validation, however many of the rule's ranges hold it, and a validation's relative references are
+// written for its base cell (ODF 1.3 Part 3 §19.584), so an element is shared only by rules written for the same cell.
+describe("an ODS save of validations an edit set", () => {
+	const RULE: SheetValidationRule = {
+		type: "custom",
+		operator: "between",
+		value1: "=TRUE",
+		value2: "",
+		allowBlank: true,
+		inCellDropdown: true,
+		showInputMessage: false,
+		promptTitle: "",
+		prompt: "",
+		showErrorMessage: false,
+		errorStyle: "stop",
+		errorTitle: "",
+		error: ""
+	}
+	// D1:F9 hold 1, 2, 3 and on along each row; column A's rows from `from` name "v" and B2 "w".
+	const grid = (from: number): string =>
+		Array.from({ length: 9 }, (_, row) => {
+			const cells = [3, 4, 5].map(col => {
+				const value = String(row * 3 + col - 2)
+
+				return `<table:table-cell office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`
+			})
+			const named = row + 1 >= from && row + 1 < from + 3 ? ' table:content-validation-name="v"' : ""
+
+			return `<table:table-row><table:table-cell${named}/><table:table-cell${row === 1 ? ' table:content-validation-name="w"' : ""}/><table:table-cell/>${cells.join("")}</table:table-row>`
+		}).join("")
+	const element = (name: string, condition: string, base: string): string =>
+		`<table:content-validation table:name="${name}" table:condition="of:${condition}" table:allow-empty-cell="true" table:base-cell-address="S.${base}"/>`
+	const source = (condition: string, from = 2, more = "") =>
+		open({
+			body: `<table:content-validations>${element("v", condition, `A${String(from)}`)}${more}</table:content-validations>${table("S", grid(from))}`
+		})
+	const at = (row: number, col: number, endRow = row, endCol = col) => ({ startRow: row, startCol: col, endRow, endCol })
+	type Session = Awaited<ReturnType<typeof open>>["session"]
+	const items = async (session: Session, sheet: number, row: number, col: number): Promise<string[] | undefined> =>
+		(await session.query("validation.list", { sheet, row, col }))?.items.map(item => item.text)
+	const typed = async (session: Session, sheet: number, row: number, col: number): Promise<string | undefined> =>
+		(await session.query("validation.rule", { sheet, row, col }))?.value1
+	const elements = (bytes: Uint8Array): number => odsContent(bytes).split("<table:content-validation ").length - 1
+
+	it("saves a rule set over ranges that overlap", async () => {
+		for (const ranges of [
+			[at(0, 0, 3, 1), at(2, 1, 5, 2)],
+			[at(1, 1), at(1, 1)]
+		]) {
+			const { session, sheet } = await open({ body: table("S", grid(20)) })
+
+			expect((await session.command({ type: "validation.set", sheet, ranges, rule: RULE })).ok).toBe(true)
+
+			const back = await open(await saved(session))
+
+			for (const range of ranges)
+				for (let row = range.startRow; row <= range.endRow; row++)
+					for (let col = range.startCol; col <= range.endCol; col++)
+						expect(await typed(back.session, back.sheet, row, col)).toBe("=TRUE")
+
+			session.close()
+			back.session.close()
+		}
+	})
+
+	it("compares the rules on each cell, not how many rectangles put them there", () => {
+		const rect = (startRow: number, endRow: number, name: string) => ({ range: at(startRow, 0, endRow, 0), name })
+
+		expect(sameRects([rect(0, 2, "R"), rect(1, 2, "R")], [rect(0, 2, "R")])).toBe(true)
+		expect(sameRects([rect(0, 2, "R"), rect(1, 2, "Q")], [rect(0, 2, "R")])).toBe(false)
+		expect(sameRects([rect(0, 2, "R"), rect(1, 3, "R")], [rect(0, 2, "R")])).toBe(false)
+	})
+
+	it("compares what each cell's rule reads, however its ranges are grouped", () => {
+		const rects = (...rules: readonly (readonly [string, string])[]) =>
+			validationRects(
+				`<dataValidations>${rules.map(([sqref, list]) => `<dataValidation type="list" sqref="${sqref}"><formula1>${list}</formula1></dataValidation>`).join("")}</dataValidations>`
+			)
+
+		expect(sameRects(rects(["A2:A4", "D2:D4"], ["B2:B4", "D2:D4"]), rects(["A2:B4", "D2:D4"]))).toBe(false)
+		expect(sameRects(rects(["A2:A4", "D2:D4"], ["B2:B4", "E2:E4"]), rects(["A2:B4", "D2:D4"]))).toBe(true)
+		expect(sameRects(rects(["A2", "$D$2:$D$4"], ["A3:A4", "$D$2:$D$4"]), rects(["A2:A4", "$D$2:$D$4"]))).toBe(true)
+	})
+
+	it("writes a formula the source holds for another cell as a rule of its own", async () => {
+		for (const col of [0, 2]) {
+			const { session, sheet } = await source("is-true-formula([.B2]&gt;0)")
+
+			expect(
+				(await session.command({ type: "validation.set", sheet, ranges: [at(0, col)], rule: { ...RULE, value1: "=B2>0" } })).ok
+			).toBe(true)
+
+			const back = await open(await saved(session))
+
+			expect(await typed(back.session, back.sheet, 0, col)).toBe("=B2>0")
+			expect(await typed(back.session, back.sheet, 1, 0)).toBe("=B2>0")
+			session.close()
+			back.session.close()
+		}
+	})
+
+	it("keeps the cells a list beside one of the same text reads", async () => {
+		for (const [row, col] of [
+			[1, 1],
+			[4, 0]
+		] as const) {
+			const { session, sheet } = await source("cell-content-is-in-list([.D2:.D4])")
+
+			expect(
+				(
+					await session.command({
+						type: "validation.set",
+						sheet,
+						ranges: [at(row, col)],
+						rule: { ...RULE, type: "list", value1: "=D2:D4" }
+					})
+				).ok
+			).toBe(true)
+			expect(await items(session, sheet, row, col)).toEqual(["4", "7", "10"])
+
+			const back = await open(await saved(session))
+
+			expect(await items(back.session, back.sheet, row, col)).toEqual(["4", "7", "10"])
+			expect(await items(back.session, back.sheet, 2, 0)).toEqual(["7", "10", "13"])
+			session.close()
+			back.session.close()
+		}
+	})
+
+	it("keeps two source rules of the same text and other base cells apart", async () => {
+		const { session, sheet } = await source(
+			"cell-content-is-in-list([.D2:.D4])",
+			2,
+			element("w", "cell-content-is-in-list([.D2:.D4])", "B2")
+		)
+
+		expect((await session.command({ type: "validation.set", sheet, ranges: [at(1, 2)], rule: RULE })).ok).toBe(true)
+
+		const written = await saved(session)
+		const back = await open(written)
+
+		expect(await items(back.session, back.sheet, 1, 0)).toEqual(["4", "7", "10"])
+		expect(await items(back.session, back.sheet, 1, 1)).toEqual(["4", "7", "10"])
+		// Both source elements named still, one added.
+		expect(elements(written)).toBe(3)
+		session.close()
+		back.session.close()
+	})
+
+	it("saves rows put in and taken out between a relative list and its cells", async () => {
+		for (const insert of [true, false]) {
+			const { session, sheet } = await source("cell-content-is-in-list([.D1:.D3])", 6)
+			const edit = { sheet, axis: "rows", at: 4, count: 1 } as const
+
+			expect((await session.command(insert ? { type: "axis.insert", ...edit } : { type: "axis.delete", ...edit })).ok).toBe(true)
+
+			const row = insert ? 6 : 4
+			const back = await open(await saved(session))
+
+			expect(await items(back.session, back.sheet, row, 0)).toEqual(["1", "4", "7"])
+			expect(await items(back.session, back.sheet, row + 1, 0)).toEqual(await items(session, sheet, row + 1, 0))
+			session.close()
+			back.session.close()
+		}
+	})
+
+	it("shares a source rule of absolute references, whatever cell it is set on", async () => {
+		const { session, sheet } = await source("cell-content-is-in-list([.$D$2:.$D$4])")
+
+		expect(
+			(
+				await session.command({
+					type: "validation.set",
+					sheet,
+					ranges: [at(0, 2)],
+					rule: { ...RULE, type: "list", value1: "=$D$2:$D$4" }
+				})
+			).ok
+		).toBe(true)
+
+		const written = await saved(session)
+
+		expect(elements(written)).toBe(1)
+		session.close()
+	})
+
+	it("keeps a rule whose base cell is not its first cell under its name", async () => {
+		const { session, sheet } = await open({
+			body: `<table:content-validations>${element("v", "is-true-formula([.B9]&gt;0)", "A9")}</table:content-validations>${table("S", grid(2))}`
+		})
+
+		expect((await session.command({ type: "validation.set", sheet, ranges: [at(1, 2)], rule: RULE })).ok).toBe(true)
+
+		const written = await saved(session)
+
+		expect(elements(written)).toBe(2)
+		expect(odsContent(written).match(/table:content-validation-name="v"/g)).toHaveLength(3)
+		session.close()
+	})
+
+	it('writes a message changed after another that holds a ">"', async () => {
+		const said =
+			'<table:help-message table:title="" table:display="true"><text:p>before</text:p></table:help-message><table:error-message table:title="" table:display="true"><text:p>&gt; 5</text:p></table:error-message>'
+		const { session, sheet } = await open({
+			body: `<table:content-validations><table:content-validation table:name="v" table:allow-empty-cell="true" table:base-cell-address="S.A2">${said}</table:content-validation></table:content-validations>${table("S", grid(2))}`
+		})
+		const held = await session.query("validation.rule", { sheet, row: 1, col: 0 })
+
+		if (held === null) throw new Error("no rule")
+
+		expect(
+			(
+				await session.command({
+					type: "validation.set",
+					sheet,
+					ranges: [at(1, 0)],
+					rule: { ...held, prompt: "after" }
+				})
+			).ok
+		).toBe(true)
+
+		const back = await open(await saved(session))
+		const prompt = async (row: number) => (await back.session.query("validation.rule", { sheet: back.sheet, row, col: 0 }))?.prompt
+
+		expect([await prompt(1), await prompt(2)]).toEqual(["after", "before"])
+		session.close()
+		back.session.close()
+	})
+
+	it("keeps a message's lines, and text that looks like an escape as it is", async () => {
+		const said =
+			'<table:help-message table:title="_x0041_" table:display="true"><text:p>_x0042_</text:p><text:p>b</text:p></table:help-message>'
+		const { session, sheet } = await open({
+			body: `<table:content-validations><table:content-validation table:name="v" table:allow-empty-cell="true" table:base-cell-address="S.A2">${said}</table:content-validation></table:content-validations>${table("S", grid(2))}`
+		})
+		const shown = async (from: Session, on: number, row: number) => {
+			const rule = await from.query("validation.rule", { sheet: on, row, col: 0 })
+
+			return [rule?.promptTitle, rule?.prompt]
+		}
+
+		expect(await shown(session, sheet, 1)).toEqual(["_x0041_", "_x0042_\nb"])
+		expect(
+			(
+				await session.command({
+					type: "validation.set",
+					sheet,
+					ranges: [at(7, 0)],
+					rule: { ...RULE, type: "none", showInputMessage: true, promptTitle: "_x0043_", prompt: "c\n_x0044_" }
+				})
+			).ok
+		).toBe(true)
+
+		const written = await saved(session)
+		const back = await open(written)
+
+		expect(odsContent(written)).toContain("<text:p>c</text:p><text:p>_x0044_</text:p>")
+		expect(await shown(back.session, back.sheet, 1)).toEqual(["_x0041_", "_x0042_\nb"])
+		expect(await shown(back.session, back.sheet, 7)).toEqual(["_x0043_", "c\n_x0044_"])
+		session.close()
+		back.session.close()
+	})
+
+	it("writes a message's character XML cannot hold as its escape", async () => {
+		const { session, sheet } = await open({ body: table("S", grid(2)) })
+		const rule = { ...RULE, type: "none" as const, showInputMessage: true, prompt: "a\u0007b" }
+
+		expect((await session.command({ type: "validation.set", sheet, ranges: [at(0, 0)], rule })).ok).toBe(true)
+
+		const back = await open(await saved(session))
+
+		expect((await back.session.query("validation.rule", { sheet: back.sheet, row: 0, col: 0 }))?.prompt).toBe("a_x0007_b")
+		session.close()
 		back.session.close()
 	})
 })

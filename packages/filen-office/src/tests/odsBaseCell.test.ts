@@ -157,6 +157,32 @@ describe("an .ods condition's base cell", () => {
 		expect(shown.sections).toContain("<formula>A1&gt;0</formula>")
 	})
 
+	it("writes a validation's message as the lines its escapes say", async () => {
+		const source = buildWorkbook({
+			sheets: [
+				{
+					name: "S",
+					body:
+						"<sheetData/>" +
+						'<dataValidations count="2"><dataValidation type="whole" showInputMessage="1" showErrorMessage="1" promptTitle="_x005F_x0041_" prompt="a_x000d__x000a_b" error="c_x000a_d" sqref="A1"><formula1>1</formula1><formula2>2</formula2></dataValidation>' +
+						'<dataValidation type="whole" showInputMessage="1" prompt="_x0001_" sqref="A2"><formula1>1</formula1><formula2>2</formula2></dataValidation></dataValidations>'
+				}
+			]
+		})
+		const result = await convertSheet(source, "xlsx", "ods")
+
+		if (!result.ok) throw new Error(`${result.reason}: ${result.message}`)
+
+		const content = strFromU8(unzipSync(result.bytes)["content.xml"] ?? new Uint8Array())
+
+		expect(content).toContain(
+			'<table:help-message table:title="_x0041_" table:display="true"><text:p>a</text:p><text:p>b</text:p></table:help-message>'
+		)
+		expect(content).toContain("<text:p>c</text:p><text:p>d</text:p></table:error-message>")
+		// A character XML cannot hold stays an escape.
+		expect(content).toContain("<text:p>_x0001_</text:p>")
+	})
+
 	it("moves whole columns and rows only along their own axis", () => {
 		expect(translateExpression("SUM([.B:.B])+SUM([.2:.2])", { rows: -1, cols: 1 })).toEqual({ text: "SUM(C:C)+SUM(1:1)" })
 		expect(translateExpression('COUNTIF([.$B:.$B];"A1")+Rate', { rows: 5, cols: 5 })).toEqual({ text: 'COUNTIF($B:$B,"A1")+Rate' })

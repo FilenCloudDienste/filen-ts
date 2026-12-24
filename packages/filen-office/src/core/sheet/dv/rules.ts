@@ -1,4 +1,5 @@
 import type { SheetRange } from "../protocol"
+import { decodeXstring } from "../../xlsx/model/strings"
 import { parseSqref } from "../../xlsx/refs/sqref"
 import { booleanAttribute, childByLocal, childElements } from "../../xlsx/read/styleRecords"
 import type { XmlDocument } from "../../xml/index"
@@ -74,6 +75,13 @@ function formulaOf(document: XmlDocument, node: number, local: "formula1" | "for
 	return document.textContent(f >= 0 ? f : child)
 }
 
+// A title or message (ST_Xstring) as Excel shows it.
+function textOf(document: XmlDocument, node: number, name: string): string | null {
+	const text = document.attribute(node, name)
+
+	return text === undefined ? null : decodeXstring(text)
+}
+
 function ruleOf(document: XmlDocument, node: number, extended: boolean): DvRule | null {
 	const type = document.attribute(node, "type") ?? "none"
 	const operator = document.attribute(node, "operator") ?? "between"
@@ -94,10 +102,10 @@ function ruleOf(document: XmlDocument, node: number, extended: boolean): DvRule 
 		showInputMessage: booleanAttribute(document, node, "showInputMessage", false),
 		showErrorMessage: booleanAttribute(document, node, "showErrorMessage", false),
 		errorStyle: style === "warning" || style === "information" ? style : "stop",
-		errorTitle: document.attribute(node, "errorTitle") ?? null,
-		error: document.attribute(node, "error") ?? null,
-		promptTitle: document.attribute(node, "promptTitle") ?? null,
-		prompt: document.attribute(node, "prompt") ?? null,
+		errorTitle: textOf(document, node, "errorTitle"),
+		error: textOf(document, node, "error"),
+		promptTitle: textOf(document, node, "promptTitle"),
+		prompt: textOf(document, node, "prompt"),
 		extended
 	}
 }

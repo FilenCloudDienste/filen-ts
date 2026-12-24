@@ -123,7 +123,7 @@ export interface OdsTableSource {
 	readonly rowProps: OdsSourceRows
 	// The columns starting a printed page (fo:break-before of their style), ascending.
 	readonly colBreaks: readonly number[]
-	// Its validations' rules (dataValidation without sqref) to the table:content-validation names they came from.
+	// Its validations' rules (features.ts validationNameKey) to the table:content-validation names they came from.
 	readonly validationNames: ReadonlyMap<string, string>
 	// Its calcext:conditional-formats as read (moved with the cells and written back as they were otherwise).
 	readonly conditionalFormats: readonly OdfElement[]
