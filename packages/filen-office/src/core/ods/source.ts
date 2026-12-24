@@ -9,6 +9,7 @@ import type {
 	XlsxSection,
 	XlsxSheetProtection,
 	XlsxSheetView,
+	XlsxStyleRuns,
 	XlsxWorkbookModel,
 	XlsxWorkbookProtection
 } from "../xlsx/model/types"
@@ -28,6 +29,10 @@ export interface OdsSourceRowProps {
 	readonly hidden: boolean
 	readonly outline: number
 	readonly defaultCellStyle: string | undefined
+	// The columns [namedFirst, namedEnd) holding every empty cell that names the very format its column defaults to (the
+	// model holds it as the column's alone), 0 and 0 for none.
+	readonly namedFirst: number
+	readonly namedEnd: number
 }
 
 // Rows [first, end) of the source in a group of outline level `level` shown collapsed (table:display="false", ODF 1.3
@@ -48,7 +53,7 @@ export class OdsSourceRows {
 	readonly collapsedGroups: OdsCollapsedGroup[] = []
 
 	add(first: number, props: OdsSourceRowProps): void {
-		const key = `${String(props.heightPt)}|${String(props.custom)}|${String(props.pageBreak)}|${String(props.hidden)}|${String(props.outline)}|${props.defaultCellStyle === undefined ? "" : `=${props.defaultCellStyle}`}`
+		const key = `${String(props.heightPt)}|${String(props.custom)}|${String(props.pageBreak)}|${String(props.hidden)}|${String(props.outline)}|${String(props.namedFirst)}|${String(props.namedEnd)}|${props.defaultCellStyle === undefined ? "" : `=${props.defaultCellStyle}`}`
 		let shared = this.interned.get(key)
 
 		if (shared === undefined) {
@@ -103,6 +108,7 @@ export interface OdsTableSource {
 	readonly tabColor: number
 	readonly cols: readonly XlsxColRange[]
 	readonly merges: Uint32Array
+	readonly styleRuns: XlsxStyleRuns | undefined
 	readonly sections: readonly XlsxSection[]
 	readonly relationships: readonly Relationship[]
 	readonly view: XlsxSheetView

@@ -430,10 +430,13 @@ export class ContentWriter implements StreamHandler {
 				if (row >= 0) rows.add(row)
 			}
 
+			// Runs a format edit restyled are written again (TableWriter.restyled).
+			const restyled = source !== null && model.styleRuns !== source.styleRuns
+
 			model.styleRuns?.forEach(
 				{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 },
 				(startRow, _c, endRow, _e, xf) => {
-					if (allRows || freshIn(startRow, endRow) >= 0 || endRow >= movedFrom) styles.cell(xf)
+					if (restyled || allRows || freshIn(startRow, endRow) >= 0 || endRow >= movedFrom) styles.cell(xf)
 				}
 			)
 
@@ -484,7 +487,7 @@ export class ContentWriter implements StreamHandler {
 				for (const col of view.cellCols(row)) {
 					const cell = view.cell(row, col)
 
-					if (rowXf === null || writer.namesStyle(cell.xf, col, rowXf)) styles.cell(cell.xf)
+					if (rowXf === null || writer.namesStyle(cell.xf, row, col, rowXf)) styles.cell(cell.xf)
 
 					for (const run of cell.runs ?? []) if (run.font !== null) styles.text(run.font)
 				}
@@ -498,6 +501,9 @@ export class ContentWriter implements StreamHandler {
 
 					if (range.style > 0) styles.cell(range.style)
 				}
+
+				// The formats the columns had: cells that kept them name them now.
+				for (const range of source?.cols ?? []) if (range.style > 0) styles.cell(range.style)
 
 				styles.column(view.defaultColumnPx(), false)
 				styles.cell(0)

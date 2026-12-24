@@ -115,6 +115,47 @@ export class StyleRuns implements XlsxStyleRuns {
 		return 4 * (this.rowStarts.length * 3 + 1 + this.colStarts.length * 3)
 	}
 
+	restyled(range: SheetRange, restyle: (xf: number, row: number, col: number) => number): StyleRuns {
+		const builder = new StyleRunsBuilder()
+		let changed = false
+
+		for (let run = 0; run < this.rowStarts.length; run++) {
+			const rows = cutsOf(this.rowStarts[run] ?? 0, this.rowEnds[run] ?? 0, range.startRow, range.endRow)
+
+			for (let r = 0; r + 1 < rows.length; r++) {
+				const row = rows[r] ?? 0
+				const inRows = row >= range.startRow && row <= range.endRow
+
+				for (let k = this.firstRun[run] ?? 0; k < (this.firstRun[run + 1] ?? 0); k++) {
+					const start = this.colStarts[k] ?? 0
+					const end = this.colEnds[k] ?? 0
+					const style = this.styles[k] ?? 0
+
+					if (!inRows || end <= range.startCol || start > range.endCol) {
+						builder.add(start, end, style)
+
+						continue
+					}
+
+					const cols = cutsOf(start, end, range.startCol, range.endCol)
+
+					for (let c = 0; c + 1 < cols.length; c++) {
+						const col = cols[c] ?? 0
+						const next = col >= range.startCol && col <= range.endCol ? restyle(style, row, col) : style
+
+						if (next !== style) changed = true
+
+						builder.add(col, cols[c + 1] ?? 0, next)
+					}
+				}
+
+				builder.endRows(row, rows[r + 1] ?? 0)
+			}
+		}
+
+		return changed ? (builder.finish() ?? this) : this
+	}
+
 	// Each run as a rectangle [startRow, endRow), [startCol, endCol).
 	private rectangles(): Rectangle[] {
 		const out: Rectangle[] = []
@@ -161,6 +202,17 @@ export class StyleRuns implements XlsxStyleRuns {
 
 		return fromRectangles(moved)
 	}
+}
+
+// Where [start, end) is cut so `first`, `last`, the indices between them and those outside are apart, ascending.
+function cutsOf(start: number, end: number, first: number, last: number): number[] {
+	const out = [start]
+
+	for (const cut of [first, first + 1, last, last + 1]) if (cut > (out[out.length - 1] ?? 0) && cut < end) out.push(cut)
+
+	out.push(end)
+
+	return out
 }
 
 interface Rectangle {

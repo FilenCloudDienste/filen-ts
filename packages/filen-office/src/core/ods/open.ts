@@ -333,6 +333,7 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 				tabColor: tableStyle.tabColor,
 				cols: model?.cols ?? [],
 				merges: model?.merges ?? new Uint32Array(0),
+				styleRuns: model?.styleRuns,
 				sections: model?.sections ?? [],
 				relationships: model?.relationships.all ?? [],
 				view: model?.view ?? DEFAULT_VIEW,

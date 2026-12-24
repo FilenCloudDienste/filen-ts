@@ -86,7 +86,8 @@ export async function quickSort(model: SheetGridModel, descending: boolean): Pro
 		orientation: "rows",
 		header: target.header,
 		caseSensitive: false,
-		keys: [{ index: Math.min(Math.max(selection.active.col, target.range.startCol), target.range.endCol), descending }]
+		keys: [{ index: Math.min(Math.max(selection.active.col, target.range.startCol), target.range.endCol), descending }],
+		...(target.filtered && { filtered: true })
 	})
 
 	return true
@@ -111,7 +112,8 @@ export async function openCustomSort(model: SheetGridModel): Promise<boolean> {
 		type: "sort",
 		range: target.range,
 		header: target.header,
-		key: Math.min(Math.max(selection.active.col, target.range.startCol), target.range.endCol)
+		key: Math.min(Math.max(selection.active.col, target.range.startCol), target.range.endCol),
+		...(target.filtered && { filtered: true })
 	})
 
 	return true

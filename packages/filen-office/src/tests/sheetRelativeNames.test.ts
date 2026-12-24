@@ -8,7 +8,8 @@ import {
 	positionedNames,
 	qualifyReferences,
 	readsBeforeFirstCell,
-	relativeNameAt
+	relativeNameAt,
+	ruleFormulaAt
 } from "../core/sheet/refs/formulaRefs"
 import { FormulaShift } from "../core/xlsx/refs/formulas"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -99,6 +100,33 @@ describe("relative name references", () => {
 		["S!XFC:XFC", true]
 	])("%s refers to cells before the first row or column: %s", (formula, before) => {
 		expect(readsBeforeFirstCell(formula)).toBe(before)
+	})
+
+	it("reads a rule's formula against its cell likewise, moving references into other workbooks too", () => {
+		expect(ruleFormulaAt("B10>=B9", -9, 0)).toBe("B1>=B1048576")
+		expect(ruleFormulaAt("B1>=B1048576", 9, 0)).toBe("B10>=B9")
+		expect(ruleFormulaAt("$B2<>$A1", -1, -1)).toBe("$B1<>$A1048576")
+		expect(ruleFormulaAt("SUM(B8:B10)", -9, 0)).toBe("SUM(B1048575:B1)")
+		expect(ruleFormulaAt("SUM(B1048575:B1)", 9, 0)).toBe("SUM(B8:B10)")
+		expect(ruleFormulaAt("[1]S!A1>$A$1", -1, -1)).toBe("[1]S!XFD1048576>$A$1")
+		expect(ruleFormulaAt("A1>A:A", 0, 1)).toBe("B1>B:B")
+	})
+
+	it("keeps an anchored formula's reference round the grid's edge at its offset", () => {
+		const still = (row: number, col: number) => ({ was: { row, col }, now: { row, col } })
+		const shifted = (type: "insert" | "delete", axis: "rows" | "cols", at: number, count: number): FormulaShift =>
+			new FormulaShift({ kind: "axis", target: "Data", shift: { type, axis, at, count } })
+		const insertRow = shifted("insert", "rows", 4, 1)
+		const insertCol = shifted("insert", "cols", 0, 2)
+		const deleteRow = shifted("delete", "rows", 4, 1)
+
+		expect(insertRow.shiftAnchored("B1>=B1048576+$B$9", "Data", 0, 0, still(0, 1))).toBe("B1>=B1048576+$B$10")
+		expect(deleteRow.shiftAnchored("Data!B1>=Data!B1048576", "Data", 0, 0, still(0, 1))).toBe("Data!B1>=Data!B1048576")
+		expect(insertRow.shiftAnchored("SUM(B1048575:B2)", "Data", 0, 0, still(0, 1))).toBe("SUM(B1048575:B2)")
+		expect(insertCol.shiftAnchored("A1>XFD1", "Data", 0, 0, { was: { row: 0, col: 0 }, now: { row: 0, col: 2 } })).toBe("C1>B1")
+		// A range down to the last row is no wrapped one, nor is a reference to another sheet or an absolute one.
+		expect(insertRow.shiftAnchored("COUNTIF(A2:A1048576,A2)", "Data", 0, 0, still(1, 0))).toBe("COUNTIF(A2:A1048576,A2)")
+		expect(deleteRow.shiftAnchored("$B$1048576+Other!B1048576", "Data", 0, 0, still(0, 1))).toBe("$B$1048575+Other!B1048576")
 	})
 
 	it("spells names in place: a reference bare, anything else in parentheses, through names read in turn", () => {

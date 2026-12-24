@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
-import { CellFlag, type SheetEvent, type SheetRenderStyle, type SheetStyleAppend, type SheetTile } from "../core/sheet/protocol"
+import {
+	CellFlag,
+	type SheetCommandResult,
+	type SheetEvent,
+	type SheetRenderStyle,
+	type SheetStyleAppend,
+	type SheetTile
+} from "../core/sheet/protocol"
 import { ICON_SETS } from "../core/sheet/cf/layers"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { XlsxDocument } from "../core/xlsx/edit/document"
@@ -154,6 +161,25 @@ describe("conditional formats on tiles", () => {
 		expect(looks.of(first, 0, 0)).toMatchObject({ bold: true, fill: 0xffc7ce })
 		expect(looks.of(first, 1, 0)).toMatchObject({ color: 0x006100, fill: 0xc6efce })
 		session.close()
+	})
+
+	it("draws no fill where the winning format names none, whatever colour is left in it", async () => {
+		for (const color of ['auto="1"', 'rgb="FFFFFFCC"']) {
+			const none = `<dxf><fill><patternFill patternType="none"><bgColor ${color}/></patternFill></fill></dxf>`
+			const fixture = sheet(
+				column([10, 4]),
+				'<conditionalFormatting sqref="A1:A2"><cfRule type="cellIs" dxfId="1" priority="2" operator="greaterThan"><formula>3</formula></cfRule>' +
+					'<cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>5</formula></cfRule></conditionalFormatting>'
+			)
+			const { tile, looks, session } = await open({ ...fixture, styles: STYLES_WITH([none, GREEN]) })
+			const first = await tile()
+
+			// The rule under it gives its font still, not its fill.
+			expect(looks.of(first, 0, 0).color).toBe(0x006100)
+			expect(looks.of(first, 0, 0).fill).toBeUndefined()
+			expect(looks.of(first, 1, 0).fill).toBe(0xc6efce)
+			session.close()
+		}
 	})
 
 	it("moves an expression's relative references with the cell", async () => {
@@ -572,6 +598,49 @@ describe("conditional formats on tiles", () => {
 		expect(looks.of(first, 0, 1).color).toBe(0x0000ff)
 		expect(looks.of(first, 0, 1).bottom).toEqual({ style: "thick", color: 0x00ff00 })
 		session.close()
+	})
+
+	it("sends the tiles of rules reading a name again when the name changes, on undo and redo too", async () => {
+		const formats = (formula: string): string =>
+			`<conditionalFormatting sqref="A1:A2"><cfRule type="expression" dxfId="0" priority="1"><formula>${formula}</formula></cfRule></conditionalFormatting>`
+		const named = (formula: string): Fixture => ({
+			...sheet(column([7, 1]), formats(formula)),
+			workbookTail: '<definedNames><definedName name="Limit">5</definedName></definedNames>'
+		})
+		const { session, tile, looks } = await open(named("A1&gt;Limit"))
+		const held = async (change: Promise<SheetCommandResult>): Promise<number | undefined> => {
+			const { patches, styles } = changeOf(await change)
+
+			looks.add(styles)
+			expect(patches.length).toBe(1)
+
+			return looks.of(patches[0] as SheetTile, 0, 0).fill
+		}
+
+		expect(looks.of(await tile(), 0, 0).fill).toBe(0xffc7ce)
+		expect(
+			await held(
+				session.command({
+					type: "names.define",
+					name: "Limit",
+					scope: null,
+					formula: "10",
+					replaces: { name: "Limit", scope: null }
+				})
+			)
+		).toBeUndefined()
+		expect(await held(session.undo())).toBe(0xffc7ce)
+		expect(await held(session.redo())).toBeUndefined()
+		expect(await held(session.undo())).toBe(0xffc7ce)
+		expect(await held(session.command({ type: "names.delete", names: [{ name: "Limit", scope: null }] }))).toBeUndefined()
+		session.close()
+
+		// A rule whose reads are known is left alone.
+		const plain = await open(named("A1&gt;5"))
+
+		await plain.tile()
+		expect(changeOf(await plain.session.command({ type: "names.delete", names: [{ name: "Limit", scope: null }] })).patches).toEqual([])
+		plain.session.close()
 	})
 
 	it("moves the formats with an inserted row", async () => {

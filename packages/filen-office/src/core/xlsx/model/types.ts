@@ -380,6 +380,9 @@ export interface XlsxStyleRuns {
 	// The runs crossing `range`, clipped to it, in row then column order.
 	forEach(range: SheetRange, visit: (startRow: number, startCol: number, endRow: number, endCol: number, style: number) => void): void
 	estimateBytes(): number
+	// The runs with those inside `range` restyled: `restyle` gives a format's new one from it and its place, which tells
+	// only the range's first and last row and column apart. The same runs where nothing changes.
+	restyled(range: SheetRange, restyle: (xf: number, row: number, col: number) => number): XlsxStyleRuns
 	// The runs after rows or columns inserted or deleted, as ranges move (refs/axis.ts); undefined when none is left.
 	shifted(shift: AxisShift): XlsxStyleRuns | undefined
 }

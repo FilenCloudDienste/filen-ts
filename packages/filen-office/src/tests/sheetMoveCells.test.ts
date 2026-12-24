@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { planCellMove, splitsMerge, usedPart } from "../core/sheet/move/plan"
-import { SHEET_MAX_COLS, type SheetCommandResult, type SheetRange, type SheetSessionApi } from "../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetCommandResult, type SheetRange, type SheetSessionApi } from "../core/sheet/protocol"
 import { openTextSession } from "../core/sheet/text"
 import { BORDER_SLOP, cellSpot, draggable, dragKeys, dropAt, onBorder, sameDrop } from "../react/sheet/cellDrag"
 import { equalBytes, parts, type Fixture } from "./xlsxWriteFixtures"
@@ -199,6 +199,95 @@ describe("cells.move in a workbook", () => {
 		changeOf(await session.undo())
 		expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
 		session.close()
+	})
+
+	it("keeps a rule's formula reading its own cells when its first cell is dragged out with an insert", async () => {
+		const { session, sheet, bytes } = await opened({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="E1"><v>4</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>' +
+						'<conditionalFormatting sqref="A1:A3"><cfRule type="expression" priority="1"><formula>A1&gt;5</formula></cfRule></conditionalFormatting>'
+				}
+			]
+		})
+
+		changeOf(
+			await session.command({ type: "cells.move", sheet, range: range(0, 0), to: { row: 0, col: 4 }, copy: false, insert: "rows" })
+		)
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toMatch(
+			/<conditionalFormatting sqref="[^"]*E1"><cfRule type="expression" priority="1"><formula>A1&gt;5<\/formula>/u
+		)
+		changeOf(await session.undo())
+		expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
+		session.close()
+	})
+
+	it("keeps rules reading the column or row that decides their cells when it is dragged", async () => {
+		const values = Array.from(
+			{ length: 10 },
+			(_, i) => `<row r="${i + 1}">${[..."ABCD"].map(name => `<c r="${name}${i + 1}"><v>${i + 1}</v></c>`).join("")}</row>`
+		).join("")
+		const dragged = async (
+			sqref: string,
+			formula: string,
+			source: SheetRange,
+			to: { row: number; col: number },
+			insert?: "rows" | "cols"
+		): Promise<string> => {
+			const { session, sheet, bytes } = await opened({
+				sheets: [
+					{
+						name: "One",
+						body:
+							`<sheetData>${values}</sheetData>` +
+							`<conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>${formula}</formula></cfRule></conditionalFormatting>` +
+							`<dataValidations count="1"><dataValidation type="custom" sqref="${sqref}"><formula1>${formula}</formula1></dataValidation></dataValidations>`
+					}
+				]
+			})
+
+			changeOf(
+				await session.command({
+					type: "cells.move",
+					sheet,
+					range: source,
+					to,
+					copy: false,
+					replace: true,
+					...(insert !== undefined && { insert })
+				})
+			)
+
+			const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+			const found = [...xml.matchAll(/<formula1?>([^<]*)/gu)].map(match => match[1] ?? "")
+
+			changeOf(await session.undo())
+			expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
+			session.close()
+
+			return found.join(" ")
+		}
+		const column = (col: number, last = SHEET_MAX_ROWS - 1): SheetRange => range(0, col, last, col)
+		const row = (at: number): SheetRange => range(at, 0, at, SHEET_MAX_COLS - 1)
+
+		// To the filled rows, past them, and over whole columns.
+		for (const last of [10, 11, 1000, SHEET_MAX_ROWS]) {
+			expect(await dragged(`A1:D${last}`, "$D1=9", column(3), { row: 0, col: 1 }, "cols")).toBe("$B1=9 $B1=9")
+			expect(await dragged(`A1:D${last}`, "$D1=9", column(3), { row: 0, col: 5 })).toBe("$F1=9 $F1=9")
+			expect(await dragged(`A1:D${last}`, "$D1=9", column(3, 9), { row: 0, col: 5 })).toBe("$F1=9 $F1=9")
+			expect(await dragged(`A1:D${last}`, "$A1=9", column(0), { row: 0, col: 3 }, "cols")).toBe("$C1=9 $C1=9")
+			expect(await dragged(`A2:D${last}`, "$D2=9", column(3), { row: 0, col: 1 }, "cols")).toBe("$B2=9 $B2=9")
+		}
+
+		for (const last of ["D", "Z", "XFD"]) {
+			expect(await dragged(`A1:${last}10`, "A$1=9", row(0), { row: 11, col: 0 })).toBe("A$12=9 A$12=9")
+			expect(await dragged(`A1:${last}10`, "A$5=9", row(4), { row: 1, col: 0 }, "rows")).toBe("A$2=9 A$2=9")
+		}
+
+		// The rule's own cells go: those left behind hold nothing.
+		expect(await dragged("A1:A1000", "A1=9", column(0), { row: 0, col: 5 })).toBe("A1=9 A1=9")
 	})
 
 	it("copies with an insert, shifting the cells there right", async () => {

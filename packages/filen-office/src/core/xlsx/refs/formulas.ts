@@ -1,8 +1,8 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import {
-	formulaTranslator,
 	holdsRelativeReference,
 	pointsInto,
+	referenceSpans,
 	heldEnd,
 	heldOffsets,
 	relativeAxis,
@@ -10,6 +10,7 @@ import {
 	renameNameInFormula,
 	renameSheetInFormula,
 	rewriteFormula,
+	ruleFormulaAt,
 	sameSheet,
 	shiftFormula,
 	shiftHeldEnd,
@@ -17,6 +18,7 @@ import {
 } from "../../sheet/refs/formulaRefs"
 import type { AxisShift } from "./axis"
 import { isWordChar } from "../../sheet/refs/scan"
+import type { AnchorCell } from "./markup"
 import { moveReference, type CellMove } from "./moveRefs"
 import { quickShift } from "./quick"
 import { rewriteStructured, type TableEdit } from "./structured"
@@ -67,6 +69,10 @@ function includesName(upper: string, name: string): boolean {
 
 	return upper.includes(target) || (target.includes("'") && upper.includes(target.replaceAll("'", "''")))
 }
+
+// What a formula naming a row or a column past the middle of the grid holds.
+const FAR_ROW = /\d{6}/
+const FAR_COLUMN = /[A-Z]{3}\$?[\d:]/i
 
 // Characters of a sheet name written without quotes (anything else is quoted): letters, digits, "_", "." and
 // characters past ASCII; ":" joins the ends of a 3-D span.
@@ -249,9 +255,36 @@ export class FormulaShift {
 	}
 
 	// A formula written relative to an anchor cell (conditional formats, validations): moved from the anchor to
-	// the cell `rows`/`cols` away first, then shifted.
-	shiftAnchored(text: string, own: string | null, rows: number, cols: number): string {
-		return this.shift(rows === 0 && cols === 0 ? text : formulaTranslator(text)(rows, cols), own)
+	// the cell `rows`/`cols` away first, then shifted. `cell`: that cell before and after rows or columns moved; a
+	// reference reaching it round the grid's edge (B1048576 from B1, the cell above) keeps its offset from it.
+	shiftAnchored(text: string, own: string | null, rows: number, cols: number, cell?: AnchorCell): string {
+		const written = ruleFormulaAt(text, rows, cols)
+		const op = this.op
+
+		if (cell === undefined || op.kind !== "axis" || own === null || !sameSheet(own, op.target)) return this.shift(written, own)
+
+		const { axis } = op.shift
+		const wrapped = (axis === "rows" ? FAR_ROW : FAR_COLUMN).test(written)
+			? referenceSpans(written).filter(
+					({ sheet, area }) =>
+						(sheet === null || sameSheet(sheet, own)) &&
+						relativeEnds(area, axis) &&
+						(axis === "rows"
+							? area.startRow - cell.was.row > SHEET_MAX_ROWS / 2
+							: area.startCol - cell.was.col > SHEET_MAX_COLS / 2)
+				)
+			: []
+		let out = ""
+		let at = 0
+
+		for (const { start, end } of wrapped) {
+			out +=
+				this.shift(written.slice(at, start), own) +
+				ruleFormulaAt(written.slice(start, end), cell.now.row - cell.was.row, cell.now.col - cell.was.col)
+			at = end
+		}
+
+		return out + this.shift(written.slice(at), own)
 	}
 
 	// `offsets`: a defined name's formula holding relative references (shiftName).

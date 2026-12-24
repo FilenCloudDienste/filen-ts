@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, render, renderHook, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
 import type { SheetFileKind, SheetRange } from "@filen/office/core/sheet"
 import { cellSelection, type SheetGridModel } from "@filen/office/react/sheet"
 import "@/lib/i18n"
@@ -144,6 +144,80 @@ describe("sorting from far down a list", () => {
 		model.select(cellSelection({ row: 2900, col: 1 }, []))
 		await sorting
 		expect(command).toHaveBeenCalledWith(expect.objectContaining({ sheet, header: true, keys: [{ index: 0, descending: true }] }))
+	})
+
+	it("sorts rows typed below a filter with it from a cell in the filter, not from a selection", async () => {
+		const FILTER = { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }
+		const filtered = async (): Promise<{ model: SheetGridModel; sheet: number }> => {
+			const { model, sheet } = await open([
+				["Name", "Amount"],
+				["pear", 2],
+				["fig", 3],
+				["apple", 1]
+			])
+
+			await model.intent()
+			await model.command({ type: "filter.toggle", sheet, range: FILTER, active: { row: 0, col: 0 } })
+			model.select(cellSelection({ row: 1, col: 0 }, []))
+
+			return { model, sheet }
+		}
+		const inside = await filtered()
+
+		expect(await quickSort(inside.model, false)).toBe(true)
+		await settle()
+		expect(await column(inside.model, inside.sheet, 0, 3)).toEqual(["Name", "apple", "fig", "pear"])
+
+		const selected = await filtered()
+
+		selected.model.select({ ...cellSelection({ row: 0, col: 0 }, []), ranges: [FILTER] })
+		expect(await quickSort(selected.model, false)).toBe(true)
+		await settle()
+		expect(await column(selected.model, selected.sheet, 0, 3)).toEqual(["Name", "fig", "pear", "apple"])
+	})
+
+	it("opens the Sort dialog knowing whether its range is a filter's, and sorts it as one", async () => {
+		const { model, sheet } = await open([
+			["Name", "Amount"],
+			["pear", 2],
+			["fig", 3],
+			["apple", 1]
+		])
+		const { result } = renderHook(() => useSortFilterOpen(model))
+
+		await act(async () => {
+			await openCustomSort(model)
+		})
+		expect(result.current).not.toHaveProperty("filtered")
+
+		await model.intent()
+		await model.command({
+			type: "filter.toggle",
+			sheet,
+			range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 },
+			active: { row: 0, col: 0 }
+		})
+		await act(async () => {
+			await openCustomSort(model)
+		})
+
+		const opened = result.current
+
+		if (opened?.type !== "sort") throw new Error("No Sort dialog")
+
+		expect(opened).toMatchObject({ header: true, filtered: true })
+
+		const run = vi.fn()
+
+		render(
+			<SortDialog
+				model={model}
+				open={opened}
+				run={run}
+			/>
+		)
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetSortApply }))
+		expect(run).toHaveBeenCalledWith(expect.objectContaining({ type: "sort.apply", range: opened.range, filtered: true }))
 	})
 
 	it("sorts nothing and opens no dialog when the header cannot be read", async () => {

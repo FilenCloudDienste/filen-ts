@@ -14,6 +14,8 @@ export interface RefJob {
 	readonly formulas: FormulaShift
 	// The sheet's relationship ids of the pivot tables the edit removes (their views' pivot selections go).
 	readonly removedPivots?: ReadonlySet<string>
+	// The targets of the sheet's relationships by id (linkTargets); absent where there are no links.
+	readonly linkTargets?: ReadonlyMap<string, string>
 	// A link's location that is a sheet's name alone, which holds no reference, as it is after the edit; null for any
 	// other. Set where links may name a sheet so (an OpenDocument spreadsheet).
 	readonly sheetLocation?: (location: string) => string | null
@@ -37,6 +39,10 @@ export class Edits {
 
 	setAttribute(node: number, name: string, value: string): void {
 		this.ops.push({ node, apply: editor => editor.setAttribute(node, name, value) })
+	}
+
+	removeAttribute(node: number, name: string): void {
+		this.ops.push({ node, apply: editor => editor.removeAttribute(node, name) })
 	}
 
 	setText(node: number, text: string): void {
@@ -119,6 +125,13 @@ export function* descendants(document: XmlDocument, node: number): Generator<num
 export interface RangeAnchor {
 	readonly rows: number
 	readonly cols: number
+	// The cell that is the top-left after the edit: where it was, and where it is. Absent where nothing moves.
+	readonly cell?: AnchorCell
+}
+
+export interface AnchorCell {
+	readonly was: { readonly row: number; readonly col: number }
+	readonly now: { readonly row: number; readonly col: number }
 }
 
 const STILL: RangeAnchor = { rows: 0, cols: 0 }
@@ -172,7 +185,7 @@ export function shiftSqrefText(
 	const after = topLeft(next)
 	const was = preimageCell(after.row, after.col, job.shift)
 
-	return { ranges: next, anchor: { rows: was.row - before.row, cols: was.col - before.col } }
+	return { ranges: next, anchor: { rows: was.row - before.row, cols: was.col - before.col, cell: { was, now: after } } }
 }
 
 // A single range attribute (ref) moved: false when the range was deleted (the caller drops the element), true
@@ -236,9 +249,9 @@ export function shiftFormulaAttribute(
 }
 
 function anchoredShift(text: string, job: RefJob, anchor: RangeAnchor | null): string {
-	if (anchor === null || (anchor.rows === 0 && anchor.cols === 0)) return job.formulas.shift(text, job.own)
-
-	return job.formulas.shiftAnchored(text, job.own, anchor.rows, anchor.cols)
+	return anchor === null
+		? job.formulas.shift(text, job.own)
+		: job.formulas.shiftAnchored(text, job.own, anchor.rows, anchor.cols, anchor.cell)
 }
 
 // A zero-based index held as text or attribute on the shifted axis: -1 when deleted.

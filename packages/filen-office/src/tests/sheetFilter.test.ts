@@ -2,7 +2,15 @@ import { describe, expect, it, vi } from "vitest"
 import { readAutoFilter, writeAutoFilter, columnMarkup, criteriaMarkup, parseA1Range } from "../core/sheet/filter/autoFilter"
 import { FilterTest, datePeriod, filterContext, type FilterCell, type SheetFilterCriteria } from "../core/sheet/filter/criteria"
 import { entryCount } from "../core/sheet/axisRuns"
-import { AxisFlag, type SheetCommandResult, type SheetLayout, type SheetOpened } from "../core/sheet/protocol"
+import {
+	AxisFlag,
+	SHEET_MAX_COLS,
+	SHEET_MAX_ROWS,
+	type SheetCommand,
+	type SheetCommandResult,
+	type SheetLayout,
+	type SheetOpened
+} from "../core/sheet/protocol"
 import { SortType } from "../core/sheet/sort/order"
 import { slotValue } from "../core/sheet/cf/host"
 import { dateSerial, isoSerial } from "../core/sheet/numfmt/date"
@@ -614,6 +622,260 @@ describe("filter commands", () => {
 		filtered.session.close()
 	})
 
+	const COUNTS = Array.from(
+		{ length: 5 },
+		(_, k) => `<row r="${String(k + 2)}"><c r="A${String(k + 2)}"><v>${String(k + 1)}</v></c></row>`
+	)
+	const NUMBERS = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>N</t></is></c></row>${COUNTS.join("")}</sheetData>`
+	const WHOLE = { startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: 0 }
+
+	it("filters whole columns as far as the sheet holds anything", async () => {
+		const opened = await open({ sheets: [{ name: "Data", body: NUMBERS }] })
+		const sheet = opened.info.sheets[0]!.id
+		const toggle = { type: "filter.toggle", sheet, range: WHOLE, active: { row: 0, col: 0 } } as const
+
+		ok(await opened.session.command(toggle))
+		ok(
+			await opened.session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 0,
+				criteria: { kind: "values", values: ["2"], blank: false, dates: [] }
+			})
+		)
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([1, 3, 4, 5])
+
+		const saved = parts(await savedBytes(opened.session))
+
+		expect(saved["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:A6">')
+		expect(saved["xl/workbook.xml"]).toContain("Data!$A$1:$A$6<")
+
+		ok(await opened.session.command(toggle))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([])
+
+		opened.session.close()
+
+		// Every cell of a sheet holding none: one button.
+		const empty = await open({ sheets: [{ name: "Data", body: "<sheetData/>" }] })
+
+		ok(await empty.session.command({ ...toggle, range: { ...WHOLE, endCol: SHEET_MAX_COLS - 1 } }))
+		expect((await empty.session.layout(sheet)).extensions?.filters?.ranges[0]?.range).toEqual({ ...WHOLE, endRow: 0 })
+		empty.session.close()
+	})
+
+	it("applies and clears a stored filter reaching the sheet's last row, its empty rows no part of the list", async () => {
+		// Row 9, past the data, was hidden by hand: it is the last row the sheet holds.
+		const body = `${NUMBERS.replace("</sheetData>", '<row r="9" hidden="1"/></sheetData>')}<autoFilter ref="A1:A1048576"/>`
+		const opened = await open({
+			sheets: [{ name: "Data", body }]
+		})
+		const sheet = opened.info.sheets[0]!.id
+		const column = { type: "filter.column", sheet, row: 0, col: 0 } as const
+
+		ok(await opened.session.command({ ...column, criteria: { kind: "top10", top: true, percent: false, value: 2 } }))
+		// The blank rows up to the last one the sheet holds fail as any other.
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([1, 2, 3, 6, 7, 8])
+		expect(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:A1048576">')
+
+		ok(await opened.session.command({ ...column, criteria: { kind: "dynamic", type: "aboveAverage" } }))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([1, 2, 3, 6, 7, 8])
+
+		ok(await opened.session.command({ type: "filter.clear", sheet, row: 0, col: 0 }))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([])
+		ok(await opened.session.undo())
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([1, 2, 3, 6, 7, 8])
+
+		ok(await opened.session.command({ type: "filter.toggle", sheet, range: WHOLE, active: { row: 0, col: 0 } }))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([])
+		opened.session.close()
+	})
+
+	// A2 a formula showing nothing, A3 "x", A4 empty; B2:B4 numbers.
+	const shownEmpty = (criteria: string, hidden: readonly number[] = []): Fixture => {
+		const row = (r: number, a: string): string =>
+			`<row r="${String(r)}"${hidden.includes(r - 1) ? ' hidden="1"' : ""}>${a}<c r="B${String(r)}"><v>${String(r)}</v></c></row>`
+
+		return {
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>' +
+						row(2, '<c r="A2" t="str"><f>IF(B2=2,"",B2)</f><v></v></c>') +
+						row(3, '<c r="A3" t="s"><v>2</v></c>') +
+						row(4, "") +
+						`</sheetData><autoFilter ref="A1:B4"><filterColumn colId="0">${criteria}</filterColumn></autoFilter>`
+				}
+			],
+			sharedStrings: STRINGS(["Mark", "Count", "x"])
+		}
+	}
+
+	it.each([
+		["blanks", '<filters blank="1"/>', [2]],
+		["blanks as an equality", '<customFilters><customFilter val=""/></customFilters>', [2]],
+		["non blanks", '<customFilters><customFilter operator="notEqual" val=" "/></customFilters>', [1, 3]],
+		// Earlier versions wrote a list's empty text so.
+		["a stored empty value", '<filters><filter val=""/></filters>', [2]]
+	])("takes a text of no characters for a blank: %s", async (_, criteria, hidden) => {
+		const opened = await open(shownEmpty(criteria, hidden))
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ type: "filter.reapply", sheet, row: 0, col: 0 }))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual(hidden)
+
+		// Another column's criteria judge every column again.
+		ok(
+			await opened.session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 1,
+				criteria: { kind: "custom", and: false, conditions: [{ operator: "greaterThan", value: "0" }] }
+			})
+		)
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual(hidden)
+		expect(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]).toContain(criteria)
+		opened.session.close()
+	})
+
+	it("lists texts of no characters among the blanks", async () => {
+		const opened = await open(shownEmpty('<filters><filter val=""/></filters>', [2]))
+		const sheet = opened.info.sheets[0]!.id
+		const values = await opened.session.query("filter.values", { sheet, row: 0, col: 0, limit: 100 })
+
+		expect(values?.items).toEqual([{ text: "x", checked: false }])
+		expect(values?.blank).toEqual({ checked: true })
+
+		// The value named by a caller too.
+		ok(
+			await opened.session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 0,
+				criteria: { kind: "values", values: ["", "x"], blank: false, dates: [] }
+			})
+		)
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([])
+		opened.session.close()
+	})
+
+	it.each([";;;", "#,###"])("keeps a number whose format (%s) shows nothing a value of its own beside the blanks", async format => {
+		const opened = await open({
+			sheets: [
+				{
+					name: "Data",
+					body: '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>N</t></is></c></row><row r="2"><c r="A2" s="1"><v>0</v></c></row><row r="3"><c r="A3"><v>7</v></c></row><row r="5"><c r="A5" t="str"><f>""</f><v></v></c></row></sheetData><autoFilter ref="A1:B5"/>'
+				}
+			],
+			styles:
+				`<numFmts count="1"><numFmt numFmtId="164" formatCode="${format}"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>` +
+				'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+				'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+				'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+				'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>' +
+				'<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+		const list = async (): Promise<unknown> => {
+			const values = await session.query("filter.values", { sheet, row: 0, col: 0, limit: 100 })
+
+			return [values?.items.map(item => [item.text, item.checked]), values?.blank?.checked]
+		}
+		const choose = async (blank: boolean, ...values: readonly string[]): Promise<void> =>
+			ok(
+				await session.command({
+					type: "filter.column",
+					sheet,
+					row: 0,
+					col: 0,
+					criteria: { kind: "values", values, blank, dates: [] }
+				})
+			)
+
+		expect(await list()).toEqual([
+			[
+				["", true],
+				["7", true]
+			],
+			true
+		])
+
+		// (Blanks) alone unticked: the empty cell and the empty text go, the number stays, also when judged again.
+		await choose(false, "", "7")
+		expect(hiddenRows(await session.layout(sheet))).toEqual([3, 4])
+		expect(await list()).toEqual([
+			[
+				["", true],
+				["7", true]
+			],
+			false
+		])
+		ok(await session.command({ type: "filter.reapply", sheet, row: 0, col: 0 }))
+		ok(
+			await session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 1,
+				criteria: { kind: "values", values: [], blank: true, dates: [] }
+			})
+		)
+		expect(hiddenRows(await session.layout(sheet))).toEqual([3, 4])
+
+		// The number alone unticked.
+		await choose(true, "7")
+		expect(hiddenRows(await session.layout(sheet))).toEqual([1])
+		expect(await list()).toEqual([
+			[
+				["", false],
+				["7", true]
+			],
+			true
+		])
+		session.close()
+	})
+
+	it("records no step where a filter is cleared or set as it already is", async () => {
+		const opened = await open({
+			sheets: [{ name: "Data", body: `${FRUIT.sheets[0]!.body!}<autoFilter ref="A1:B6"/>` }],
+			sharedStrings: FRUIT.sharedStrings!,
+			workbookTail:
+				'<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$6</definedName></definedNames>'
+		})
+		const { session } = opened
+		const sheet = opened.info.sheets[0]!.id
+		const clear = { type: "filter.clear", sheet, row: 0, col: 0 } as const
+		const apples = {
+			type: "filter.column",
+			sheet,
+			row: 0,
+			col: 0,
+			criteria: { kind: "values", values: ["apple"], blank: false, dates: [] }
+		} as const
+		const state = async (command: SheetCommand): Promise<unknown> => {
+			const result = await session.command(command)
+
+			return result.ok ? result.change.state : result.refusal
+		}
+
+		expect(await state(clear)).toMatchObject({ dirty: false, canUndo: false })
+
+		ok(await session.command(apples))
+		ok(await session.undo())
+		expect(await state(clear)).toMatchObject({ dirty: false, canRedo: true })
+		ok(await session.redo())
+		expect(hiddenRows(await session.layout(sheet))).toEqual([2, 4, 5])
+
+		ok(await session.command(apples))
+		ok(await session.undo())
+		expect(await state(clear)).toMatchObject({ canUndo: false, canRedo: true })
+		session.close()
+	})
+
 	it("filters a table through its own part", async () => {
 		const opened = await open({
 			sheets: [
@@ -742,6 +1004,28 @@ describe("filter commands", () => {
 		expect(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]).toMatch(
 			/<filterColumn colId="0"><colorFilter dxfId="\d+"\/><\/filterColumn>/
 		)
+		opened.session.close()
+	})
+
+	it("reads a stored filter by no fill, whatever colours are left in it", async () => {
+		const opened = await open({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2" s="1"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c></row></sheetData>' +
+						'<autoFilter ref="A1:A3"><filterColumn colId="0"><colorFilter dxfId="0"/></filterColumn></autoFilter>'
+				}
+			],
+			styles:
+				'<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/></patternFill></fill></fills>' +
+				'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0" applyFill="1"/></cellXfs>' +
+				'<dxfs count="1"><dxf><fill><patternFill patternType="none"><fgColor indexed="64"/><bgColor auto="1"/></patternFill></fill></dxf></dxfs>'
+		})
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ type: "filter.reapply", sheet, row: 0, col: 0 }))
+		expect(hiddenRows(await opened.session.layout(sheet))).toEqual([1])
 		opened.session.close()
 	})
 

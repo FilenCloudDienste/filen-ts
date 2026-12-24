@@ -1,4 +1,5 @@
 import { spliceAll } from "../../arrays"
+import { reportNameLooks } from "../../sheet/cf/xlsx"
 import { definedNameProblem, nameFromLabel, sameDefinedName, shownDefinedName } from "../../sheet/definedNames"
 import { SHEET_MAX_COLS, SHEET_MAX_FORMULA_TEXT, SHEET_MAX_ROWS, type SheetCommandMap, type SheetId } from "../../sheet/protocol"
 import { type NameRename, referenceText, renameNameInFormula, sameSheet, wellFormedFormula } from "../../sheet/refs/formulaRefs"
@@ -10,7 +11,7 @@ import { quotedSheetName } from "./filter"
 import { reportLogged } from "./format"
 import { CellLog } from "./history"
 import { changedNames, rebuildEngine } from "./sheets"
-import { cellBounds, planBytes, planCellsOf } from "./structure-basic"
+import { cellBounds, planCellsOf } from "./structure-basic"
 
 // The workbook's defined names (ECMA-376 Part 1 §18.2.6 definedName): listed as the app's name box and Name Manager
 // show them (hidden ones are left out, as Excel's leave them out), defined, edited, renamed and deleted. A rename
@@ -206,14 +207,13 @@ async function editNames(
 	// Sealed after a rebuild too, which returns unsealed when there is nothing to build.
 	log.seal((s, r, c) => document.state(s, r, c))
 
+	const areas = [...cells].map(([sheet, list]) => [sheet, cellBounds(list)] as const)
 	const report = (sink: SheetChangeSink): void => {
-		for (const [sheet, list] of cells) {
-			const bounds = cellBounds(list)
-
-			if (bounds !== null) sink.content(sheet, bounds)
-		}
+		for (const [sheet, area] of areas) if (area !== null) sink.content(sheet, area)
 
 		reportLogged(log, sink, "content")
+
+		if (changed.size > 0) reportNameLooks(document, sink)
 	}
 	// On undo and redo the log puts back what the edit changed: nothing the engine gives is stored.
 	const sync = (from: readonly XlsxDefinedName[], sink: SheetChangeSink): void => {
@@ -223,7 +223,7 @@ async function editNames(
 	report(changes)
 
 	return {
-		bytes: (plan === null ? 0 : planBytes(plan)) + log.bytes + (before.length + after.length) * 64,
+		bytes: (plan === null ? 0 : plan.bytes) + log.bytes + (before.length + after.length) * 64,
 		undo: sink => {
 			log.restore(document.restoreCell, "before")
 			plan?.revert()

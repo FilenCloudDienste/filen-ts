@@ -9,7 +9,7 @@ import {
 } from "../../sheet/protocol"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import type { SheetStore } from "../../xlsx/model/store"
-import { filteredOutRows } from "../../xlsx/edit/filter"
+import { filteredOutRows, grownFilterRange, holdFromRow } from "../../xlsx/edit/filter"
 import { fillSources } from "../../sheet/fill/fill"
 import { decodeUtf8 } from "../../xml/index"
 import { odsChartsRefusal } from "../charts/write"
@@ -431,6 +431,8 @@ interface Begun {
 	readonly fillsKept: boolean
 	// The cells holding one among those the edit may move, or combine with what is pasted.
 	readonly results: readonly SheetRange[]
+	// The cells a sort or a removal of duplicates may move; null for any other edit.
+	readonly moves: SheetRange | null
 }
 
 const begun = new WeakMap<XlsxDocument, Begun>()
@@ -482,9 +484,11 @@ function reorders(command: SheetCommand): command is SheetCommandOf<"sort.apply"
 	return command.type === "sort.apply" || command.type === "data.removeDuplicates"
 }
 
-// The cells such a command may move: a header stays.
-function movable(command: SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.removeDuplicates">): SheetRange {
-	const { range, header } = command
+// The cells such a command may move: a header stays, rows typed below a filter go with a sort sent from it.
+function movable(document: XlsxDocument, command: SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.removeDuplicates">): SheetRange {
+	const { header } = command
+	const model = command.type === "sort.apply" && command.filtered === true ? document.model(command.sheet) : null
+	const range = model === null ? command.range : grownFilterRange(document, model, command.range)
 
 	if (!header) return range
 
@@ -493,12 +497,45 @@ function movable(command: SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.re
 		: { ...range, startRow: range.startRow + 1 }
 }
 
+// Tells a sort sent from a filter which row below it holds a formula the model does not carry: the list ends above it.
+function holdBelowFilter(
+	document: XlsxDocument,
+	source: OdsSource,
+	shifter: Shifter,
+	command: SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.removeDuplicates">
+): void {
+	holdFromRow(document, null)
+
+	if (command.type !== "sort.apply" || command.filtered !== true) return
+
+	const { sheet, range } = command
+	const model = document.model(sheet)
+	const below = range.endRow + 1
+
+	// Not read yet: no row below is known to be free of one.
+	if (model === null) {
+		holdFromRow(document, { sheet, row: below })
+
+		return
+	}
+
+	const { endRow } = grownFilterRange(document, model, range)
+
+	if (endRow < below) return
+
+	// Those typed over too: a save writes one again where a value equal to its result comes to lie.
+	const kept = keptResults(source, shifter, sheet, [{ ...range, startRow: below, endRow }], () => true)
+
+	if (kept.length > 0) holdFromRow(document, { sheet, row: kept.reduce((row, cells) => Math.min(row, cells.startRow), endRow) })
+}
+
 export function odsEditBegins(document: XlsxDocument, command: SheetCommand): void {
 	const { clip } = document
 	const source = odsSource(document.workbook)
 	let kept = false
 	let fillsKept = false
 	let results: readonly SheetRange[] = []
+	let moves: SheetRange | null = null
 
 	if (source !== undefined && keepsFormulas(source)) {
 		let known: Shifter | undefined
@@ -515,8 +552,11 @@ export function odsEditBegins(document: XlsxDocument, command: SheetCommand): vo
 
 		fillsKept = reads !== null && heldIn(reads.sheet, reads.ranges).length > 0
 
-		if (reorders(command)) results = heldIn(command.sheet, [movable(command)])
-		else if (command.type === "clipboard.paste" && combines(command))
+		if (reorders(command)) {
+			holdBelowFilter(document, source, shifter(), command)
+			moves = movable(document, command)
+			results = heldIn(command.sheet, [moves])
+		} else if (command.type === "clipboard.paste" && combines(command))
 			results = heldIn(command.sheet, [{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }])
 	}
 
@@ -524,7 +564,8 @@ export function odsEditBegins(document: XlsxDocument, command: SheetCommand): vo
 		clip:
 			clip === null ? null : { id: clip.id, sheet: clip.sheet, range: clip.grid.range, cut: clip.grid.cut, tsv: clip.grid.tsv, kept },
 		fillsKept,
-		results
+		results,
+		moves
 	})
 }
 
@@ -762,7 +803,7 @@ function unheldRefusal(
 
 	// A paste of the session's own copy: from where it was copied (the paste handler takes it so, ownClip). A values
 	// paste writes results and moves nothing; Paste Special moves nothing either, its entries pasted from the copy.
-	const { clip, fillsKept, results } = begun.get(document) ?? { clip: null, fillsKept: false, results: [] }
+	const { clip, fillsKept, results, moves } = begun.get(document) ?? { clip: null, fillsKept: false, results: [], moves: null }
 	const special = command?.type === "clipboard.paste" ? command.special : undefined
 	const pasted =
 		((command?.type === "clipboard.paste" &&
@@ -824,11 +865,7 @@ function unheldRefusal(
 
 		// A value equal to a formula's result, moved to the cell where that was typed over: a save would write the formula
 		// again.
-		if (
-			reorders(command) &&
-			keepsFormulas(source) &&
-			heldNow(document, source, shifter, command.sheet, [movable(command)]).some(within)
-		)
+		if (reorders(command) && moves !== null && heldNow(document, source, shifter, command.sheet, [moves]).some(within))
 			return KEPT_FORMULA
 	}
 

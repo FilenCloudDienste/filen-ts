@@ -173,7 +173,8 @@ export function FilterMenu({
 			orientation: "rows",
 			header: true,
 			caseSensitive: false,
-			keys: [{ index: col, descending, ...(by !== undefined && { by }) }]
+			keys: [{ index: col, descending, ...(by !== undefined && { by }) }],
+			filtered: true
 		})
 		close()
 	}

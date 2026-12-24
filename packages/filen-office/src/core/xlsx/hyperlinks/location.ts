@@ -1,11 +1,15 @@
+import { sameDefinedName } from "../../sheet/definedNames"
 import type { SheetId, SheetRange } from "../../sheet/protocol"
-import { definedNameAt, sheetNameNeedsQuotes } from "../../sheet/refs/formulaRefs"
+import { callArguments, definedNameAt, sheetNameNeedsQuotes } from "../../sheet/refs/formulaRefs"
 import type { XlsxSheetEntry, XlsxWorkbookModel } from "../model/types"
-import { parseRangeRef } from "../write/text"
+import { parseRef } from "../refs/sqref"
+import { inSheet, parseRangeRef } from "../write/text"
+import { leavesWorkbook } from "./target"
 
 // Where a link inside the workbook goes: a location (§18.3.1.47 location; HYPERLINK's "#" link_location) is a
-// reference, optionally on a named sheet, or a defined name (local to the link's sheet first, then the workbook's). In an
-// OpenDocument spreadsheet it may be a sheet's name alone ("#Two"), which names the sheet however its cells move.
+// reference (cells, whole columns "B:B" or rows "3:3"), optionally on a named sheet, or a defined name (local to the
+// link's sheet first, then the workbook's; "Sheet2!Name" is Sheet2's own). In an OpenDocument spreadsheet it may be a
+// sheet's name alone ("#Two"), which names the sheet however its cells move.
 
 export interface LinkPlace {
 	readonly sheet: SheetId
@@ -41,8 +45,35 @@ function sheetName(text: string): string {
 	return trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2 ? trimmed.slice(1, -1).replaceAll("''", "'") : trimmed
 }
 
-function reference(text: string): SheetRange | null {
-	return parseRangeRef(text.trim().replaceAll("$", "")) ?? null
+const WHOLE_AXIS = /^(?:[A-Za-z]{1,3}:[A-Za-z]{1,3}|\d{1,7}:\d{1,7})$/
+
+// Whether text without "$" has the form of cells, whole columns or whole rows, in or past the grid.
+export function cellsForm(text: string): boolean {
+	return WHOLE_AXIS.test(text) || parseRangeRef(text) !== undefined
+}
+
+// The cells a reference names, null for one past the grid (which a defined name's text may look like: YTD2024).
+export function reference(text: string): SheetRange | null {
+	const plain = text.trim().replaceAll("$", "")
+	const range = WHOLE_AXIS.test(plain) ? parseRef(plain) : parseRangeRef(plain)
+
+	return range !== null && range !== undefined && inSheet(range) ? range : null
+}
+
+// Where a link with a relationship goes: its target with the fragment its location holds ("https://host/page" and
+// "part"), the location then being no place in the workbook. Null for a link to one.
+export function externalTarget(target: string | undefined, location: string | null): string | null {
+	if (!leavesWorkbook(target, location ?? "")) return null
+
+	const place = (location ?? "").replace(/^#/, "")
+
+	// An address the location repeats is no fragment of it.
+	if (place === target) return target
+
+	// The shared link policy takes no white space in an address.
+	const fragment = place.replace(/\s/g, space => encodeURIComponent(space))
+
+	return fragment === "" || target.includes("#") ? target : `${target}#${fragment}`
 }
 
 // A name's relative references read from `cell`, the link's.
@@ -75,9 +106,7 @@ export function sheetAlone(workbook: XlsxWorkbookModel, own: SheetId, location: 
 
 // A sheet's location by its name alone, or by its first cell where the name alone would read as something else.
 export function sheetLocation(workbook: XlsxWorkbookModel, name: string): string {
-	const upper = name.toUpperCase()
-
-	if (!/[!$'.:#]/.test(name) && reference(name) === null && !workbook.definedNames.some(defined => defined.name.toUpperCase() === upper))
+	if (!/[!$'.:#]/.test(name) && !cellsForm(name.trim()) && !workbook.definedNames.some(defined => sameDefinedName(defined.name, name)))
 		return name
 
 	return `${sheetNameNeedsQuotes(name) ? `'${name.replaceAll("'", "''")}'` : name}!A1`
@@ -97,70 +126,35 @@ export function resolveReference(
 	if (text === "" || depth > 4) return null
 
 	const bang = sheetSeparator(text)
+	let on = own
 
 	if (bang >= 0) {
 		const name = sheetName(text.slice(0, bang)).toUpperCase()
 		const sheet = workbook.sheets.find(entry => entry.name.toUpperCase() === name)
-		const range = reference(text.slice(bang + 1))
 
-		return sheet === undefined || sheet.kind !== "worksheet" || range === null ? null : { sheet: sheet.id, range }
+		if (sheet === undefined || sheet.kind !== "worksheet") return null
+
+		on = sheet.id
+		text = text.slice(bang + 1).trim()
 	}
 
 	const range = reference(text)
 
-	if (range !== null) return { sheet: own, range }
+	if (range !== null) return { sheet: on, range }
 
-	const upper = text.toUpperCase()
-	const defined =
-		workbook.definedNames.find(name => name.sheet === own && name.name.toUpperCase() === upper) ??
-		workbook.definedNames.find(name => name.sheet === null && name.name.toUpperCase() === upper)
+	const named = (scope: SheetId | null) => workbook.definedNames.find(name => name.sheet === scope && sameDefinedName(name.name, text))
+	const defined = named(on) ?? (bang >= 0 ? undefined : named(null))
 
-	return defined === undefined
-		? null
-		: resolveReference(workbook, defined.sheet ?? own, definedNameAt(defined, cell.row, cell.col), cell, depth + 1)
+	return defined === undefined ? null : resolveReference(workbook, on, definedNameAt(defined, cell.row, cell.col), cell, depth + 1)
 }
 
-// A HYPERLINK formula's arguments as written: up to its first two, split at top-level commas (strings, parentheses
-// and array constants kept whole). Null when the formula is not one call of HYPERLINK.
+// A HYPERLINK formula's arguments as written, split at top-level commas (strings, sheet names, structured references,
+// parentheses and array constants kept whole). Null when the formula is not one call of HYPERLINK.
 export function hyperlinkArguments(formula: string): string[] | null {
 	const match = /^\s*=?\s*(?:_xlfn\.)?HYPERLINK\s*\(/i.exec(formula)
+	const call = match === null ? null : callArguments(formula, match[0].length - 1)
 
-	if (match === null) return null
-
-	const args: string[] = []
-	let depth = 0
-	let quoted = false
-	let start = match[0].length
-
-	for (let k = start; k < formula.length; k++) {
-		const char = formula[k]
-
-		if (quoted) {
-			if (char === '"') {
-				if (formula[k + 1] === '"') k++
-				else quoted = false
-			}
-
-			continue
-		}
-
-		if (char === '"') quoted = true
-		else if (char === "(" || char === "{") depth++
-		else if (char === ")" || char === "}") {
-			if (depth === 0) {
-				args.push(formula.slice(start, k).trim())
-
-				return formula.slice(k + 1).trim() === "" ? args : null
-			}
-
-			depth--
-		} else if (char === "," && depth === 0) {
-			args.push(formula.slice(start, k).trim())
-			start = k + 1
-		}
-	}
-
-	return null
+	return call === null || formula.slice(call.end).trim() !== "" ? null : call.args.map(argument => argument.trim())
 }
 
 // A string literal's text, null when the argument is not one.

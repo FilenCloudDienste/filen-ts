@@ -1,13 +1,20 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
-import { rangeName, type SheetSummary } from "@filen/office/core/sheet"
+import type { SheetSummary } from "@filen/office/core/sheet"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { linkTarget, locationName, placeName, type LinkForm, type SheetLink } from "@/features/spreadsheet/comments/annotations.logic"
+import {
+	linkTarget,
+	locationName,
+	placeName,
+	placeReference,
+	type LinkForm,
+	type SheetLink
+} from "@/features/spreadsheet/comments/annotations.logic"
 
 // Excel's Insert Hyperlink (Ctrl/Cmd+K): a web, mail or phone address, or a place in this workbook (a sheet and a cell
 // reference, or a defined name); what the cell shows and a ScreenTip. Opened on a linked cell, it edits that link.
@@ -80,7 +87,7 @@ export function LinkDialog(props: LinkDialogProps) {
 		const place = link?.place ?? null
 		const named = place !== null && form.reference === locationName(link?.location ?? null)
 
-		change(named && next !== form.sheet ? { sheet: next, reference: rangeName(place.range) } : { sheet: next })
+		change(named && next !== form.sheet ? { sheet: next, reference: placeReference(place.range) } : { sheet: next })
 	}
 	const sheetItems = sheets.filter(sheet => sheet.kind === "worksheet").map(sheet => ({ value: sheet.name, label: sheet.name }))
 	const title = t(link === null ? "previewSheetLinkInsertTitle" : "previewSheetLinkEditTitle")

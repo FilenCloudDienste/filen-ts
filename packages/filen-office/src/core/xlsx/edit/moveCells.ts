@@ -1,4 +1,4 @@
-import { landedSelection, overlaps, planCellMove, runParts, splitsMerge, usedPart } from "../../sheet/move/plan"
+import { landedSelection, overlaps, planCellMove, runParts, splitsMerge, usedExtent, usedPart } from "../../sheet/move/plan"
 import type { SheetCommandOf, SheetRange } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import type { Slicing } from "../../slicing"
@@ -63,16 +63,8 @@ async function moveCells(
 
 	parts.push(async () => {
 		// Whole rows (columns) move the cells there are; merges count, as they move with a cut.
-		let rowExtent = store.rowExtent
-		let colExtent = store.colExtent
-		const merges = (document.model(sheet) ?? model).merges
-
-		for (let k = 0; k + 3 < merges.length; k += 4) {
-			rowExtent = Math.max(rowExtent, (merges[k + 2] ?? 0) + 1)
-			colExtent = Math.max(colExtent, (merges[k + 3] ?? 0) + 1)
-		}
-
-		const from = usedPart(plan.from, rowExtent, colExtent)
+		const used = usedExtent(store, (document.model(sheet) ?? model).merges)
+		const from = usedPart(plan.from, used.rows, used.cols)
 
 		if (from === null) return null
 

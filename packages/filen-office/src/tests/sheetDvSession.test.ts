@@ -908,6 +908,122 @@ describe("data validation in a session", () => {
 		session.close()
 	})
 
+	// Two Excel 2010 lists beside a sparkline extension, which an edit of the lists keeps.
+	const SPARKLINES =
+		`<ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" ${X14}><x14:sparklineGroups><x14:sparklineGroup><x14:sparklines>` +
+		"<x14:sparkline><xm:f>One!A1:A3</xm:f><xm:sqref>K1</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext>"
+	const list = (sqref: string): string =>
+		`<x14:dataValidation type="list" showErrorMessage="1"><x14:formula1><xm:f>Two!$A$1:$A$2</xm:f></x14:formula1><xm:sqref>${sqref}</xm:sqref></x14:dataValidation>`
+	const extended = (rules: readonly string[]): Fixture => ({
+		sheets: [
+			{
+				name: "One",
+				body:
+					"<sheetData/>" +
+					`<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" ${X14}><x14:dataValidations count="${String(rules.length)}">${rules.join("")}</x14:dataValidations></ext>${SPARKLINES}</extLst>`
+			},
+			VALIDATED.sheets[1] as NonNullable<Fixture["sheets"][number]>
+		]
+	})
+
+	it.each([
+		["cleared", [list("G1:G3")], null],
+		["replaced", [list("G1:G3")], LIST],
+		["both cleared", [list("G1:G2"), list("G3")], null]
+	] as const)("leaves another extension beside the last Excel 2010 rules %s", async (_name, rules, rule) => {
+		const { session, sheet, bytes } = await open(extended(rules))
+
+		ok(await session.command({ type: "validation.set", sheet, ranges: [{ startRow: 0, startCol: 6, endRow: 2, endCol: 6 }], rule }))
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(xml).toContain(`<extLst>${SPARKLINES}</extLst>`)
+		expect(xml).not.toContain("x14:dataValidation")
+		expect(xml.includes("<dataValidation ")).toBe(rule !== null)
+		ok(await session.undo())
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+		session.close()
+	})
+
+	it("keeps an Excel 2010 rule the cut leaves beside one that goes", async () => {
+		const { session, sheet } = await open(extended([list("G1:G2"), list("G3:G4")]))
+
+		ok(
+			await session.command({
+				type: "validation.set",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 6, endRow: 2, endCol: 6 }],
+				rule: null
+			})
+		)
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(xml).toContain(`<x14:dataValidations count="1">${list("G4")}</x14:dataValidations>`)
+		expect(xml).toContain(SPARKLINES)
+		session.close()
+	})
+
+	const ASCENDING: Fixture = {
+		sheets: [
+			{
+				name: "One",
+				body:
+					'<sheetData><row r="4"><c r="B4"><v>30</v></c></row><row r="9"><c r="B9"><v>40</v></c></row></sheetData>' +
+					'<dataValidations count="1"><dataValidation type="custom" showErrorMessage="1" sqref="B1:B10"><formula1>B1&gt;=B1048576</formula1></dataValidation></dataValidations>'
+			}
+		]
+	}
+	const custom = (value1: string): SheetValidationRule => ({ ...LIST, type: "custom", value1 })
+	const ruleIn = async (session: Awaited<ReturnType<typeof open>>["session"]): Promise<string | undefined> =>
+		/<dataValidation [^>]*sqref="[^"]*"><formula1>[^<]*/u.exec(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "")?.[0]
+
+	it("writes a formula typed below the ranges' first cell round the grid's edge, and reads it so", async () => {
+		const { session, sheet } = await open(ASCENDING)
+		const ranges = [{ startRow: 0, startCol: 1, endRow: 9, endCol: 1 }]
+		const check = (row: number, input: string) => session.query("validation.check", { sheet, row, col: 1, input })
+		const at = { row: 9, col: 1 }
+
+		ok(await session.command({ type: "validation.set", sheet, ranges, rule: custom("=B10>=B9"), at }))
+		expect(await ruleIn(session)).toMatch(/sqref="B1:B10"><formula1>B1&gt;=B1048576$/u)
+		expect(await check(9, "50")).toBeNull()
+		expect(await check(9, "39")).not.toBeNull()
+		expect(await check(4, "31")).toBeNull()
+		expect(await check(4, "29")).not.toBeNull()
+
+		// A range straddling the edge reads as typed again in the cells below.
+		ok(await session.command({ type: "validation.set", sheet, ranges, rule: custom("=SUM(B8:B10)<100"), at }))
+		expect(await ruleIn(session)).toMatch(/<formula1>SUM\(B1048575:B1\)&lt;100$/u)
+		expect(await check(9, "59")).toBeNull()
+		expect(await check(9, "61")).not.toBeNull()
+		session.close()
+	})
+
+	it("keeps a wrapped reference when a rule's first cell goes, and when rows or cells move", async () => {
+		const { session, sheet } = await open(ASCENDING)
+		const check = (row: number, input: string) => session.query("validation.check", { sheet, row, col: 1, input })
+
+		ok(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 6, count: 1 }))
+		expect(await ruleIn(session)).toMatch(/sqref="B1:B11"><formula1>B1&gt;=B1048576$/u)
+		ok(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 6, count: 1 }))
+		expect(await ruleIn(session)).toMatch(/sqref="B1:B10"><formula1>B1&gt;=B1048576$/u)
+		ok(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 }))
+		expect(await ruleIn(session)).toMatch(/sqref="B2:B11"><formula1>B2&gt;=B1$/u)
+		ok(await session.undo())
+		ok(
+			await session.command({
+				type: "validation.set",
+				sheet,
+				ranges: [{ startRow: 0, startCol: 1, endRow: 0, endCol: 1 }],
+				rule: null
+			})
+		)
+		expect(await ruleIn(session)).toMatch(/sqref="B2:B10"><formula1>B2&gt;=B1$/u)
+		expect(await check(9, "50")).toBeNull()
+		expect(await check(9, "39")).not.toBeNull()
+		session.close()
+	})
+
 	it("adds the section where the sheet had none, at its place, and moves it with an inserted row", async () => {
 		const { session, sheet } = await open({
 			sheets: [

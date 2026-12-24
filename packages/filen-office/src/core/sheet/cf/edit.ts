@@ -2,7 +2,7 @@ import type { SheetLocale, SheetRange, SheetRgb } from "../protocol"
 import { parseCellInput } from "../input/cellInput"
 import { localizedInput, localizeFormula } from "../input/locale"
 import { columnName } from "../refs/cellRef"
-import { formulaTranslator } from "../refs/formulaRefs"
+import { ruleFormulaAt } from "../refs/formulaRefs"
 import { parseSqref } from "../../xlsx/refs/sqref"
 import type { XlsxColor, XlsxDxf } from "../../xlsx/model/types"
 import { ICON_SETS } from "./layers"
@@ -174,10 +174,9 @@ export function cfFormatOf(dxf: XlsxDxf | null, rgbOf: RgbOf): SheetCfFormat {
 	const fill = dxf.fill
 	let fillRgb: SheetRgb | null = null
 
-	// No pattern in a dxf's fill means solid, as the tiles draw it.
 	if (fill?.kind === "gradient") fillRgb = rgbOrNull(rgbOf(fill.stops[0]?.color))
-	else if (fill !== undefined)
-		fillRgb = rgbOrNull(rgbOf(fill.pattern === "none" || fill.pattern === "solid" ? (fill.bg ?? fill.fg) : fill.fg))
+	else if (fill !== undefined && fill.pattern !== "none")
+		fillRgb = rgbOrNull(rgbOf(fill.pattern === "solid" ? (fill.bg ?? fill.fg) : fill.fg))
 
 	const edge = [dxf.border?.left, dxf.border?.top, dxf.border?.right, dxf.border?.bottom].find(line => line?.style !== undefined)
 
@@ -215,10 +214,8 @@ export interface CfTyping {
 // A formula written for the anchor, as typed for the active cell ("=" first).
 function typedFormula(formula: string, typing: CfTyping): string {
 	const { anchor, at } = typing
-	const moved =
-		anchor.row === at.row && anchor.col === at.col ? formula : formulaTranslator(formula)(at.row - anchor.row, at.col - anchor.col)
 
-	return `=${localizeFormula(moved, typing.locale)}`
+	return `=${localizeFormula(ruleFormulaAt(formula, at.row - anchor.row, at.col - anchor.col), typing.locale)}`
 }
 
 // Whether `text`, typed as a value a rule compares with, reads back as that text (not trimmed, nor a formula, a

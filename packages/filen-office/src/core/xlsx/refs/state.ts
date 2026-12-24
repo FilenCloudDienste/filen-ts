@@ -214,6 +214,11 @@ export function liveRelationships(workbook: XlsxWorkbookModel, source: string, r
 	return [...read.filter(relationship => !edits.removed.has(relationship.id)), ...edits.added]
 }
 
+// The targets of a sheet's relationships (as liveRelationships gives them) by id.
+export function linkTargets(relationships: readonly Relationship[]): ReadonlyMap<string, string> {
+	return new Map(relationships.map(({ id, target }) => [id, target]))
+}
+
 const states = new WeakMap<XlsxWorkbookModel, RefState>()
 
 export function refState(workbook: XlsxWorkbookModel): RefState {

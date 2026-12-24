@@ -660,6 +660,9 @@ export interface SheetCommandMap {
 		readonly caseSensitive: boolean
 		// Column (row) indices in the sheet; `by` orders on something other than the values (SheetSortBy).
 		readonly keys: readonly SheetSortKey[]
+		// Sent from the filter whose range this is (its menu, or a cell in it), not for a range named as such: with a
+		// header, rows typed directly below the sheet's own filter, up to a total, are sorted with it and join its range.
+		readonly filtered?: boolean
 	}
 }
 

@@ -1,6 +1,7 @@
 import { HyperFormula } from "hyperformula"
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "../core/opc/index"
+import { FilterButton } from "../core/sheet/filter/types"
 import type { SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/protocol"
 import type { SheetChangeSink } from "../core/sheet/registry"
 import { RenderStyleTable } from "../core/sheet/session"
@@ -12,6 +13,7 @@ import { SheetStore, StoreBuilder, openXlsx } from "../core/xlsx/read/index"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { buildXlsx } from "./oracles/sheet/synthetic"
 import { IMMEDIATE, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { TYPES, relationship } from "./xlsxRefsFixtures"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 
 // Sorting: Excel's order of values (numbers, text, logical values, errors, then blanks in either direction; text
@@ -374,6 +376,257 @@ describe("sort.apply", () => {
 		const layout = await opened.session.layout(sheet)
 
 		expect([...(layout.extensions?.filters?.ranges[0]?.buttons ?? [])]).toEqual([1 | 8, 1, 1])
+		opened.session.close()
+	})
+
+	// Name | Amount in A1:B3 under the sheet's filter; rows 4 and 5 were typed below it, row 7 is apart.
+	const listed = (tail = ""): Fixture => {
+		const row = (r: number, name: string, amount: number): string =>
+			`<row r="${String(r)}"><c r="A${String(r)}" t="inlineStr"><is><t>${name}</t></is></c><c r="B${String(r)}"><v>${String(amount)}</v></c></row>`
+
+		return {
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>' +
+						`${row(2, "pear", 2)}${row(3, "fig", 3)}${row(4, "apple", 4)}${row(5, "kiwi", 5)}${row(7, "apart", 7)}</sheetData><autoFilter ref="A1:B3"/>${tail}`
+				}
+			],
+			workbookTail:
+				'<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$3</definedName></definedNames>'
+		}
+	}
+	const byName = {
+		type: "sort.apply",
+		range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 },
+		orientation: "rows",
+		header: true,
+		caseSensitive: false,
+		keys: [{ index: 0, descending: false }]
+	} as const
+
+	it("sorts the rows typed directly below the sheet's filter with it when sent from the filter", async () => {
+		const opened = await open(listed())
+		const sheet = opened.info.sheets[0]!.id
+		const names = async (): Promise<string[]> => column(await texts(opened), 0, 1, 6)
+		const saved = async (): Promise<string> => {
+			const held = parts(await savedBytes(opened.session))
+
+			return `${held["xl/worksheets/sheet1.xml"] ?? ""}${held["xl/workbook.xml"] ?? ""}`
+		}
+		const grown = async (): Promise<void> => {
+			expect(await names()).toEqual(["apple", "fig", "kiwi", "pear", "", "apart"])
+
+			const layout = await opened.session.layout(sheet)
+
+			expect(layout.extensions?.filters?.ranges[0]?.range.endRow).toBe(4)
+			expect([...(layout.extensions?.filters?.ranges[0]?.buttons ?? [])]).toEqual([FilterButton.SHOWN | FilterButton.ASCENDING, 1])
+			expect(await saved()).toContain(
+				'<autoFilter ref="A1:B5"><sortState ref="A2:B5"><sortCondition ref="A2:A5"/></sortState></autoFilter>'
+			)
+			expect(await saved()).toContain("Data!$A$1:$B$5<")
+		}
+
+		ok(await opened.session.command({ ...byName, sheet, filtered: true }))
+		await grown()
+
+		ok(await opened.session.undo())
+		expect(await names()).toEqual(["pear", "fig", "apple", "kiwi", "", "apart"])
+		expect(await saved()).toContain('<autoFilter ref="A1:B3"/>')
+		expect(await saved()).toContain("Data!$A$1:$B$3<")
+
+		ok(await opened.session.redo())
+		await grown()
+		opened.session.close()
+	})
+
+	// Item | Count in A1:B4 under the sheet's filter, row 5 below it (A5, B5) and further rows after that.
+	const totalled = (row5: string, more = "", names = ""): Fixture => {
+		const row = (r: number, name: string, count: number): string =>
+			`<row r="${String(r)}"><c r="A${String(r)}" t="inlineStr"><is><t>${name}</t></is></c><c r="B${String(r)}"><v>${String(count)}</v></c></row>`
+
+		return {
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Count</t></is></c></row>' +
+						`${row(2, "apple", 2)}${row(3, "zebra", 3)}${row(4, "pear", 7)}${row5}${more}</sheetData><autoFilter ref="A1:B4"/>`
+				}
+			],
+			workbookTail: `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$B$4</definedName>${names}</definedNames>`
+		}
+	}
+	const formulaRow = (r: number, name: string, formula: string, value: number): string =>
+		`<row r="${String(r)}"><c r="A${String(r)}" t="inlineStr"><is><t>${name}</t></is></c><c r="B${String(r)}"><f>${formula}</f><v>${String(value)}</v></c></row>`
+	const byItem = { ...byName, range: { startRow: 0, startCol: 0, endRow: 3, endCol: 1 }, filtered: true } as const
+
+	it.each(
+		(
+			[
+				["SUM(B2:B4)", ""],
+				["SUBTOTAL(9,B2:B4)", ""],
+				["B2+B3+B4", ""],
+				["SUM(OFFSET(B5,-3,0,3,1))", ""],
+				["SUM(Counts)", '<definedName name="Counts">Data!$B$2:$B$4</definedName>']
+			] as const
+		).flatMap(
+			([formula, name]) =>
+				[
+					[formula, false, name],
+					[formula, true, name]
+				] as const
+		)
+	)("leaves a total directly below the filter where it is: %s, descending %s", async (formula, descending, name) => {
+		const opened = await open(totalled(formulaRow(5, "Total", formula, 12), "", name))
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ ...byItem, sheet, keys: [{ index: 0, descending }] }))
+
+		const shown = await texts(opened)
+
+		expect(column(shown, 0, 1, 4)).toEqual([...(descending ? ["zebra", "pear", "apple"] : ["apple", "pear", "zebra"]), "Total"])
+		expect(shown.get("4,1")).toBe("12")
+
+		const held = parts(await savedBytes(opened.session))
+
+		expect(held["xl/worksheets/sheet1.xml"]).toContain(`<f>${formula}</f>`)
+		expect(held["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:B4">')
+		expect(held["xl/workbook.xml"]).toContain("Data!$A$1:$B$4<")
+		opened.session.close()
+	})
+
+	it("takes a row whose formula reads itself or cells beside the list along, up to the total", async () => {
+		const opened = await open(
+			totalled(formulaRow(5, "fig", "LEN(A5)*2+$E$2", 6), formulaRow(6, "Total", "SUM(B2:B5)", 18) + formulaRow(7, "Half", "B6/2", 9))
+		)
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ ...byItem, sheet }))
+
+		const shown = await texts(opened)
+
+		expect(column(shown, 0, 1, 6)).toEqual(["apple", "fig", "pear", "zebra", "Total", "Half"])
+		expect(column(shown, 1, 1, 6)).toEqual(["2", "6", "7", "3", "18", "9"])
+		expect(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]).toContain('<autoFilter ref="A1:B5">')
+		opened.session.close()
+	})
+
+	it.each([
+		["COUNTIF(A:A,A2)", (r: number) => `COUNTIF(A:A,A${String(r)})`],
+		['COUNTIF($A$2:$A$6,"<"&A2)', (r: number) => `COUNTIF($A$2:$A$6,"&lt;"&amp;A${String(r)})`],
+		["LEN(A2)/SUMPRODUCT(LEN(A$2:A$6))", (r: number) => `LEN(A${String(r)})/SUMPRODUCT(LEN(A$2:A$6))`],
+		["N(B1)+1", (r: number) => `N(B${String(r - 1)})+1`]
+	] as const)("takes the rows a calculated column reading the list is filled down through along, up to the total: %s", async (_, at) => {
+		const names = ["pear", "fig", "zebra", "apple", "kiwi"]
+		const opened = await open({
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Share</t></is></c></row>' +
+						`${names.map((name, k) => formulaRow(k + 2, name, at(k + 2), 1)).join("")}${formulaRow(7, "Total", "SUM(B2:B6)", 5)}</sheetData><autoFilter ref="A1:B4"/>`
+				}
+			]
+		})
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ ...byItem, sheet }))
+		expect(column(await texts(opened), 0, 1, 6)).toEqual(["apple", "fig", "kiwi", "pear", "zebra", "Total"])
+
+		const xml = parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]
+
+		expect(xml).toContain('<autoFilter ref="A1:B6">')
+		expect(xml).toContain("<f>SUM(B2:B6)</f>")
+		opened.session.close()
+	})
+
+	it("sorts a range named as such, a macro's or a selection's, and no row below it", async () => {
+		const opened = await open(listed())
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ ...byName, sheet }))
+		expect(column(await texts(opened), 0, 1, 4)).toEqual(["fig", "pear", "apple", "kiwi"])
+		expect(parts(await savedBytes(opened.session))["xl/worksheets/sheet1.xml"]).toContain(
+			'<autoFilter ref="A1:B3"><sortState ref="A2:B3">'
+		)
+		opened.session.close()
+	})
+
+	it("sorts a filter's own range where the rows typed below cannot move with it", async () => {
+		const opened = await open(
+			listed(
+				'<dataValidations count="1"><dataValidation type="whole" sqref="B2:B3"><formula1>1</formula1></dataValidation></dataValidations>'
+			)
+		)
+		const sheet = opened.info.sheets[0]!.id
+
+		ok(await opened.session.command({ ...byName, sheet, filtered: true }))
+		expect(column(await texts(opened), 0, 1, 4)).toEqual(["fig", "pear", "apple", "kiwi"])
+		opened.session.close()
+	})
+
+	it.each(["sheet", "table"] as const)("leaves the %s filter's sort state as it is when some of its rows are sorted", async owner => {
+		const rows = [5, 4, 3, 2, 1].map(
+			(value, k) => `<row r="${String(k + 2)}"><c r="A${String(k + 2)}"><v>${String(value)}</v></c></row>`
+		)
+		// Two blank rows end the list.
+		const body = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>N</t></is></c></row>${rows.join("")}</sheetData>`
+		const opened = await open(
+			owner === "sheet"
+				? { sheets: [{ name: "Data", body: `${body}<autoFilter ref="A1:A8"/>` }] }
+				: {
+						sheets: [
+							{
+								name: "Data",
+								body: `${body}<tableParts count="1"><tablePart r:id="rId1"/></tableParts>`,
+								rels: relationship("rId1", "table", "../tables/table1.xml")
+							}
+						],
+						parts: {
+							"xl/tables/table1.xml": {
+								type: TYPES.table,
+								text: '<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="A1:A8"><autoFilter ref="A1:A8"/><tableColumns count="1"><tableColumn id="1" name="N"/></tableColumns></table>'
+							}
+						}
+					}
+		)
+		const sheet = opened.info.sheets[0]!.id
+		const sort = async (startRow: number, endRow: number, descending = false): Promise<void> =>
+			ok(
+				await opened.session.command({
+					...byName,
+					sheet,
+					range: { startRow, startCol: 0, endRow, endCol: 0 },
+					header: false,
+					keys: [{ index: 0, descending }]
+				})
+			)
+		const state = async (): Promise<string[]> =>
+			Object.values(parts(await savedBytes(opened.session))).flatMap(text => /<sortState.*?<\/sortState>/.exec(text)?.[0] ?? [])
+		const values = async (): Promise<string[]> => column(await texts(opened), 0, 1, 5)
+
+		await opened.session.query("filter.values", { sheet, row: 0, col: 0, limit: 1 })
+		// The last rows, then the first ones.
+		await sort(3, 5)
+		expect(await values()).toEqual(["5", "4", "1", "2", "3"])
+		await sort(1, 3)
+		expect(await values()).toEqual(["1", "4", "5", "2", "3"])
+		expect(await state()).toEqual([])
+		expect((await opened.session.layout(sheet)).extensions?.filters?.ranges[0]?.buttons[0]).toBe(FilterButton.SHOWN)
+
+		ok(await opened.session.command({ type: "filter.reapply", sheet, row: 0, col: 0 }))
+		expect(await values()).toEqual(["1", "4", "5", "2", "3"])
+
+		// All of them, the blank rows at the end included.
+		await sort(1, 7, true)
+
+		const whole = '<sortState ref="A2:A8"><sortCondition descending="1" ref="A2:A8"/></sortState>'
+
+		expect(await state()).toEqual([whole])
+		await sort(1, 3)
+		expect(await state()).toEqual([whole])
 		opened.session.close()
 	})
 

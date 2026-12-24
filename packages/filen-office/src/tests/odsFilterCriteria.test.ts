@@ -77,6 +77,8 @@ async function reapplied(bytes: Uint8Array): Promise<Uint8Array> {
 	return saved.bytes ?? bytes
 }
 
+const listOf = (blank: boolean, ...values: readonly string[]): SheetFilterCriteria => ({ kind: "values", values, blank, dates: [] })
+
 const CASES: readonly (readonly [string, SheetFilterCriteria, number, readonly string[]])[] = [
 	["begins with", custom([equal("x*")]), 0, ["xa", "xylo"]],
 	["ends with", custom([equal("*a")]), 0, ["xa", "ya"]],
@@ -101,6 +103,9 @@ const CASES: readonly (readonly [string, SheetFilterCriteria, number, readonly s
 	["a start and an end", custom([equal("x*"), equal("*o")], true), 0, ["xylo"]],
 	["at least and at most a number", custom([least("2"), most("2")], true), 1, ["ya"]],
 	["at most and at least a number", custom([most("2"), least("2")], true), 1, ["ya"]],
+	["a list's blanks alone", listOf(true), 0, [""]],
+	["a list's texts and blanks", listOf(true, "z", "xa"), 0, ["xa", "z", ""]],
+	["a list's text without the blanks", listOf(false, "z"), 0, ["z"]],
 	["neither of two texts", custom([not("a~*b"), not("z")], true), 0, ["xa", "ya", "xylo", ""]]
 ]
 
@@ -118,6 +123,76 @@ describe("a custom filter of an ODS", () => {
 
 		expect(shown(saved.bytes)).toEqual(rows)
 		expect(shown(await reapplied(saved.bytes))).toEqual(rows)
+	})
+
+	describe("a list where a number shows nothing", () => {
+		const NOTHING =
+			'<number:number-style style:name="N9"><number:number number:decimal-places="0" number:min-integer-digits="0"/></number:number-style><style:style style:name="none" style:family="table-cell" style:parent-style-name="Default" style:data-style-name="N9"/>'
+		const rows = async (last: string, criteria: SheetFilterCriteria) => {
+			const cells = [text("numbers"), number(0, ' table:style-name="none"', ""), number(5), number(7), last]
+			const { session, sheet } = await open(
+				odsBytes({ automatic: NOTHING, body: table("A", cells.map(cell => row(cell, text("x"))).join("")) })
+			)
+
+			await session.command({
+				type: "filter.toggle",
+				sheet,
+				range: { startRow: 0, startCol: 0, endRow: 4, endCol: 1 },
+				active: { row: 0, col: 0 }
+			})
+
+			const values = await session.query("filter.values", { sheet, row: 0, col: 0, limit: 9 })
+			const applied = await session.command({ type: "filter.column", sheet, row: 0, col: 0, criteria })
+			const saved = await session.save()
+
+			session.close()
+
+			expect(applied.ok).toBe(true)
+
+			if (!saved.ok || saved.bytes === undefined) throw new Error(saved.ok ? "no bytes" : saved.message)
+
+			return { bytes: saved.bytes, items: values?.items.map(item => item.text) }
+		}
+		const hidden = (bytes: Uint8Array): boolean[] =>
+			[...contentOf(bytes).matchAll(/<table:table-row([^>]*)>/g)].slice(1, 5).map(match => /filter/.test(match[1] ?? ""))
+
+		it("keeps its blanks", async () => {
+			const { bytes, items } = await rows(text(""), listOf(true, "", "7"))
+
+			expect(items).toEqual(["", "5", "7"])
+			expect(hidden(bytes)).toEqual([false, true, false, false])
+			expect(hidden(await reapplied(bytes))).toEqual([false, true, false, false])
+		})
+
+		// Applied again the value shows a blank too: the file tells the two apart no more.
+		it.each([
+			["beside a blank", text(""), false],
+			["without a blank", number(8), true]
+		])("is saved with that number alone: %s", async (_, last, hiddenAgain) => {
+			const { bytes } = await rows(last, listOf(false, ""))
+
+			expect(hidden(bytes)).toEqual([false, true, true, true])
+			expect(hidden(await reapplied(bytes))).toEqual([false, true, true, hiddenAgain])
+		})
+	})
+
+	it.each(["", ' blank="1"'])("is made of an XLSX list naming no characters alone: <filters%s>", async blank => {
+		const converted = await convertSheet(
+			buildWorkbook({
+				sheets: [
+					{
+						name: "D",
+						body: `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c></row><row r="2"><c r="A2" t="str"><f>""</f><v></v></c></row><row r="3" hidden="1"><c r="A3"><v>5</v></c></row></sheetData><autoFilter ref="A1:A3"><filterColumn colId="0"><filters${blank}><filter val=""/></filters></filterColumn></autoFilter>`
+					}
+				]
+			}),
+			"xlsx",
+			"ods"
+		)
+
+		if (!converted.ok) throw new Error(converted.message)
+
+		expect(conditionsOf(converted.bytes)).toContain('table:value="" table:operator="="')
 	})
 
 	it("is written with the operators LibreOffice reads", () => {
@@ -197,7 +272,7 @@ describe("a custom filter of an ODS", () => {
 
 		expect(() =>
 			filterRange(
-				'<autoFilter ref="A1:B7"><filterColumn colId="0"><filters blank="true"><filter val="x"/></filters></filterColumn></autoFilter>',
+				'<autoFilter ref="A1:B7"><filterColumn colId="0"><filters><filter val="x"/><dateGroupItem year="2024" dateTimeGrouping="year"/></filters></filterColumn></autoFilter>',
 				"A",
 				"n"
 			)
@@ -257,6 +332,8 @@ describe("a filter condition of an ODS as written by others", () => {
 
 		expect(await read(condition("=", "1"))).toBe(list("1"))
 		expect(await read(condition("=", "x*"))).toBe(list("x*"))
+		// A value of no characters is what empty cells show.
+		expect(await read(condition("=", "x", "", items("x", "")))).toBe(list("x", "").replace("<filters>", '<filters blank="1">'))
 		expect(await read(condition("=", "1", NUMBER, items("1", "2")))).toBe(list("1", "2"))
 		expect(
 			await read(`<table:filter-or>${["1", "2", "3"].map(value => condition("=", value, NUMBER)).join("")}</table:filter-or>`)

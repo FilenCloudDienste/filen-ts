@@ -9,6 +9,7 @@ import { applyFormat } from "../edit/format"
 import { RefRefused } from "../refs/catalogue"
 import { refState } from "../refs/state"
 import { inGrid } from "../refs/sqref"
+import { MAX_READ_LINKS } from "../read/limits"
 import type { XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
 import { namespacesOf } from "../write/namespaces"
 import { cutLinks, editLinks, readLinks, subtract, type LinksSection } from "./links"
@@ -234,9 +235,14 @@ export async function removeLinks(
 
 	if (cleared.length === 0) return null
 
+	// The pieces of the links cut through may pass Excel's limit, but not what the sheet opens with.
+	const cut = cutLinks(prepared.section, ranges)
+
+	if (cut.kept.length > MAX_READ_LINKS) return { refused: { reason: "tooLarge", detail: "hyperlinks" } }
+
 	const workbook = document.workbook
 	const writes = new AnnotationWrites(workbook)
-	const edited = editLinks(prepared.section, ranges, [], namespacesOf(workbook.strict).relationships, elementPrefix(prepared.model))
+	const edited = editLinks(prepared.section, ranges, [], namespacesOf(workbook.strict).relationships, elementPrefix(prepared.model), cut)
 
 	for (const id of edited.released) writes.removeRelationship(prepared.part, id)
 

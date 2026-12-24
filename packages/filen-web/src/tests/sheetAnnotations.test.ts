@@ -34,4 +34,34 @@ describe("a link's place in the workbook", () => {
 
 		expect(linkTarget({ ...PLACE, sheet: "Data" })).toEqual({ ok: true, target: { location: "Data!B3" } })
 	})
+
+	it("names whole columns and rows as references write them, and takes them back", () => {
+		const all = sheets("Data", "My Sheet")
+
+		for (const [place, name] of [
+			[{ sheet: 1, range: range(0, 1, 1_048_575, 1) }, "Data!B:B"],
+			[{ sheet: 2, range: range(0, 0, 1_048_575, 2) }, "'My Sheet'!A:C"],
+			[{ sheet: 1, range: range(2, 0, 2, 16_383) }, "Data!3:3"]
+		] as const) {
+			expect(placeName(all, place)).toBe(name)
+			expect(
+				linkTarget({ ...PLACE, sheet: all[place.sheet - 1]?.name ?? "", reference: name.slice(name.lastIndexOf("!") + 1) })
+			).toEqual({ ok: true, target: { location: name } })
+		}
+
+		expect(linkTarget({ ...PLACE, sheet: "Data", reference: "$B:$C" })).toEqual({ ok: true, target: { location: "Data!$B:$C" } })
+	})
+
+	it("takes a name that reads as a cell past the grid, and a sheet's own name", () => {
+		for (const reference of ["YTD2024", "A2000000", "One!Local", "'My Sheet'!Total"])
+			expect(linkTarget({ ...PLACE, sheet: "Data", reference }), reference).toEqual({ ok: true, target: { location: reference } })
+
+		expect(linkTarget({ ...PLACE, sheet: "Data", reference: "XFD1048576" })).toEqual({
+			ok: true,
+			target: { location: "Data!XFD1048576" }
+		})
+
+		for (const reference of ["B:3", "XFE:XFE", "One!B3", "!Local", "TRUE"])
+			expect(linkTarget({ ...PLACE, sheet: "Data", reference }), reference).toEqual({ ok: false, field: "reference" })
+	})
 })

@@ -97,6 +97,8 @@ export interface ColWidthFormat {
 	readonly defaultColWidth: number
 	// Characters, padding not counted.
 	readonly baseColWidth: number
+	// The default as a length in pixels, before both (an OpenDocument sheet's).
+	readonly defaultColPx?: number
 }
 
 // The default column's pixels: defaultColWidth's, else baseColWidth characters with their padding (§18.3.1.81),
@@ -109,6 +111,8 @@ export function defaultColPx(format: ColWidthFormat, digit = DEFAULT_DIGIT_PX): 
 
 // The width a <col> of the default column's size stores.
 export function defaultColWidth(format: ColWidthFormat, digit = DEFAULT_DIGIT_PX): number {
+	if (format.defaultColPx !== undefined) return pxToColWidth(format.defaultColPx, digit)
+
 	return Number.isNaN(format.defaultColWidth) ? pxToColWidth(defaultColPx(format, digit), digit) : format.defaultColWidth
 }
 

@@ -168,6 +168,22 @@ export function usedPart(range: SheetRange, rowExtent: number, colExtent: number
 	return endRow < range.startRow || endCol < range.startCol ? null : { ...range, endRow, endCol }
 }
 
+// Past the last row and column of a sheet holding anything, its merges (quads) counted.
+export function usedExtent(
+	store: { readonly rowExtent: number; readonly colExtent: number },
+	merges: ArrayLike<number>
+): { rows: number; cols: number } {
+	let rows = store.rowExtent
+	let cols = store.colExtent
+
+	for (let k = 0; k + 3 < merges.length; k += 4) {
+		rows = Math.max(rows, (merges[k + 2] ?? 0) + 1)
+		cols = Math.max(cols, (merges[k + 3] ?? 0) + 1)
+	}
+
+	return { rows, cols }
+}
+
 // The selection a drag leaves: the landed block, the active cell at its place in it.
 export function landedSelection(
 	plan: CellMovePlan,

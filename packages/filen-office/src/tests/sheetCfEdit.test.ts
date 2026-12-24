@@ -172,6 +172,61 @@ describe("conditional formats edited in a session", () => {
 		session.close()
 	})
 
+	it("writes and lists formulas round the grid's edge for cells past it", async () => {
+		const { session, sheet, tile, looks } = await open(FORMATTED)
+		const ranges = [range(0, 0, 4, 0)]
+
+		ok(
+			await session.command({
+				type: "conditionalFormat.add",
+				sheet,
+				ranges,
+				rule: { kind: "expression", formula: "=A5>A4", format: LIGHT_RED },
+				at: { row: 4, col: 0 }
+			})
+		)
+		expect(await sheetXml(session)).toContain("<formula>A1&gt;A1048576</formula>")
+
+		const shown = await tile()
+
+		// 1, 5, 9, 2, 7: more than the cell above.
+		expect([1, 2, 3, 4].map(row => looks.of(shown, row, 0).fill)).toEqual([0xffc7ce, 0xffc7ce, undefined, 0xffc7ce])
+
+		// Listed for another cell and saved from there, only its format changed, it reads the same cells.
+		const listed = async (row: number) => (await session.query("conditionalFormat.rules", { sheet, at: { row, col: 0 } }))?.rules ?? []
+		const rules = await listed(4)
+
+		expect(rules[0]?.rule).toMatchObject({ formula: "=A5>A4" })
+		expect((await listed(0))[0]?.rule).toMatchObject({ formula: "=A1>A1048576" })
+		ok(
+			await session.command({
+				type: "conditionalFormat.manage",
+				sheet,
+				rules: rules.map(({ id, ranges: over, stopIfTrue, rule }, i) => ({
+					id,
+					ranges: over,
+					stopIfTrue,
+					rule: i === 0 && rule?.kind === "expression" ? { ...rule, format: { ...LIGHT_RED, bold: true } } : null
+				})),
+				at: { row: 4, col: 0 }
+			})
+		)
+		expect(await sheetXml(session)).toContain("<formula>A1&gt;A1048576</formula>")
+
+		// Its first cell cleared, it is written for the next one.
+		ok(await session.command({ type: "conditionalFormat.clear", sheet, ranges: [range(0, 0, 0, 0)] }))
+		expect(await sheetXml(session)).toContain("<formula>A2&gt;A1</formula>")
+		session.close()
+	})
+
+	it("reads no fill where a format names none, and none is written back", async () => {
+		const none = '<dxf><font><b/></font><fill><patternFill patternType="none"><bgColor auto="1"/></patternFill></fill></dxf>'
+		const { session, sheet } = await open({ ...FORMATTED, styles: STYLES_WITH([none]) })
+
+		expect((await session.query("conditionalFormat.rules", { sheet }))?.rules[0]?.format).toEqual({ ...CF_NO_FORMAT, bold: true })
+		session.close()
+	})
+
 	it("writes a data bar with its Excel 2010 half, a colour scale and an icon set, and reads them back", async () => {
 		const { session, sheet, tile } = await open(FORMATTED)
 		const ranges = [range(0, 0, 4, 0)]

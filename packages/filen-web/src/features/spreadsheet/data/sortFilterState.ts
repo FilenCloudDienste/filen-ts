@@ -9,7 +9,8 @@ import { createModelStore } from "@/features/spreadsheet/lib/modelStore"
 
 export type SortFilterOpen =
 	| { readonly type: "menu"; readonly row: number; readonly col: number }
-	| { readonly type: "sort"; readonly range: SheetRange; readonly header: boolean; readonly key: number }
+	// `filtered`: opened from a cell of the filter whose range it is.
+	| { readonly type: "sort"; readonly range: SheetRange; readonly header: boolean; readonly key: number; readonly filtered?: boolean }
 	| {
 			readonly type: "condition"
 			readonly row: number

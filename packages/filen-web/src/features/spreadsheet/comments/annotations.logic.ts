@@ -2,11 +2,13 @@ import {
 	CellFlag,
 	definedNameProblem,
 	quotedSheetName,
-	rangeName,
 	type SheetQueryResult,
+	type SheetRange,
 	type SheetSummary
 } from "@filen/office/core/sheet"
 import type { GridRect } from "@filen/office/react/sheet"
+import { parseReference } from "@/features/spreadsheet/lib/nameBox.logic"
+import { rangeText } from "@/features/spreadsheet/print/pageLayout.logic"
 import { isSafeAbsoluteHref } from "@/lib/safeUrl"
 
 // Notes, threaded comments and hyperlinks in the sheet view: what a cell has, where a link goes and where a card goes
@@ -32,10 +34,15 @@ export function noteStart(author: string | null): string {
 	return author === null || author === "" ? "" : `${author}:\n`
 }
 
+// A place's cells as the link dialog's reference names them: "B3:C4", whole columns "B:B", whole rows "3:3".
+export function placeReference(range: SheetRange): string {
+	return rangeText(range).replaceAll("$", "")
+}
+
 // A place in the workbook as Excel names it ("Sheet2!B3:C4").
 export function placeName(sheets: readonly SheetSummary[], place: NonNullable<SheetLink["place"]>): string {
 	const sheet = sheets.find(candidate => candidate.id === place.sheet)
-	const reference = rangeName(place.range)
+	const reference = placeReference(place.range)
 
 	return sheet === undefined ? reference : `${quotedSheetName(sheet.name)}!${reference}`
 }
@@ -105,20 +112,27 @@ export type LinkFormResult =
 	| { readonly ok: true; readonly target: { readonly url: string } | { readonly location: string } }
 	| { readonly ok: false; readonly field: "address" | "reference" }
 
-const REFERENCE = /^\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?$/
+const CELL_SHAPED = /^[A-Za-z]{1,3}\d+$/
 
-// Whether the dialog takes `reference` as a defined name, a built-in one (_xlnm.Print_Area) included.
+// Whether the dialog takes `reference` as a defined name: a built-in one (_xlnm.Print_Area) included, and one that reads
+// as a cell only past the grid (YTD2024).
 function isName(reference: string): boolean {
 	const problem = definedNameProblem(reference)
 
-	return problem === null || problem === "reserved"
+	return (
+		problem === null ||
+		problem === "reserved" ||
+		(problem === "reference" && CELL_SHAPED.test(reference) && parseReference(reference) === null)
+	)
 }
 
-// The defined name a link's location is, null when it is a reference or no name the dialog takes.
+// The defined name a link's location is, a sheet's own with its sheet ("Sheet2!Name"); null when it is a reference or no
+// name the dialog takes.
 export function locationName(location: string | null): string | null {
 	const name = location?.trim().replace(/^#/, "") ?? ""
+	const bang = name.lastIndexOf("!")
 
-	return isName(name) ? name : null
+	return bang !== 0 && isName(name.slice(bang + 1)) ? name : null
 }
 
 // A web address without its scheme ("filen.io") is taken as https, as Excel takes one; a bare email address as mailto.
@@ -126,14 +140,13 @@ export function linkTarget(form: LinkForm): LinkFormResult {
 	if (form.kind === "place") {
 		const reference = form.reference.trim()
 
-		if (!REFERENCE.test(reference) && !isName(reference)) return { ok: false, field: "reference" }
+		const cells = parseReference(reference) !== null
+
+		if (!cells && locationName(reference) === null) return { ok: false, field: "reference" }
 
 		const sheet = form.sheet.trim()
 
-		return {
-			ok: true,
-			target: { location: sheet === "" || !REFERENCE.test(reference) ? reference : `${quotedSheetName(sheet)}!${reference}` }
-		}
+		return { ok: true, target: { location: sheet === "" || !cells ? reference : `${quotedSheetName(sheet)}!${reference}` } }
 	}
 
 	let address = form.address.trim()

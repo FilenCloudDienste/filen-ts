@@ -27,7 +27,15 @@ export interface XlsxLimits {
 	readonly maxStyleRecords: number
 	// Column ranges across every parsed sheet (one sheet holds at most one per column).
 	readonly maxColRanges: number
+	// Hyperlinks of one sheet.
+	readonly maxSheetLinks: number
+	// Elements of one sheet's data validations, and of its conditional formats: rules and what they hold.
+	readonly maxSheetRuleElements: number
 }
+
+// Hyperlinks a sheet may hold and still open: above Excel's 65,530, which a generator may pass and links cut into
+// pieces do. No edit leaves a sheet with more.
+export const MAX_READ_LINKS = 262_144
 
 // Distinct strings one sheet's own table holds: a JS Map refuses past 2^24 entries, so the reader refuses first.
 // A sheet's own strings are at most one per cell, so the largest cell budget is this cap.
@@ -64,7 +72,9 @@ export function workbookReadLimits(maxCells: number): XlsxLimits {
 		maxMerges: 1_000_000,
 		maxDefinedNames: 1_000_000,
 		maxStyleRecords: 1_000_000,
-		maxColRanges: 262_144
+		maxColRanges: 262_144,
+		maxSheetLinks: MAX_READ_LINKS,
+		maxSheetRuleElements: 1_000_000
 	}
 }
 

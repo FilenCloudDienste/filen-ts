@@ -68,6 +68,39 @@ describe("xlsx reader: counts are capped before they cost memory", () => {
 		expect((await workbook.load(2)).merges.length).toBe(16)
 	})
 
+	it("refuses a sheet's links past the cap before parsing them, in one section or several", async () => {
+		const links = (count: number): string => `<hyperlinks>${'<hyperlink ref="A1"/>'.repeat(count)}</hyperlinks>`
+		const load = async (body: string) => (await open({ sheets: [{ body: `<sheetData/>${body}` }] }, { maxSheetLinks: 10 })).load(0)
+		const refusal = { code: "tooLarge", message: expect.stringContaining("Too many hyperlinks") }
+
+		expect((await load(links(10))).sections.map(section => section.name)).toEqual(["sheetData", "hyperlinks"])
+		await expect(load(links(11))).rejects.toMatchObject(refusal)
+		await expect(load(links(6) + links(6))).rejects.toMatchObject(refusal)
+	})
+
+	it("holds each sheet's links to the cap on their own, and takes more than Excel's 65,530 by default", async () => {
+		const body = `<sheetData/><hyperlinks>${'<hyperlink ref="A1"/>'.repeat(8)}</hyperlinks>`
+		const workbook = await open({ sheets: [{ body }, { body }] }, { maxSheetLinks: 10 })
+
+		await workbook.load(0)
+		await expect(workbook.load(1)).resolves.toBeDefined()
+		expect(DEFAULT_XLSX_LIMITS.maxSheetLinks).toBe(262_144)
+	})
+
+	it.each([
+		["dataValidations", '<dataValidation sqref="A1"><formula1>1</formula1></dataValidation>'],
+		["conditionalFormatting", '<cfRule type="expression" priority="1"><formula>1</formula></cfRule>']
+	])("refuses a sheet's %s past the cap of elements, in one section or several", async (name, rule) => {
+		const section = (rules: number): string => `<${name} sqref="A1">${rule.repeat(rules)}</${name}>`
+		const load = async (body: string) =>
+			(await open({ sheets: [{ body: `<sheetData/>${body}` }] }, { maxSheetRuleElements: 10 })).load(0)
+		const refusal = { code: "tooLarge", message: expect.stringContaining(`Too many ${name} elements`) }
+
+		await expect(load(section(5))).resolves.toBeDefined()
+		await expect(load(section(6))).rejects.toMatchObject(refusal)
+		await expect(load(section(3) + section(3))).rejects.toMatchObject(refusal)
+	})
+
 	it("reads merged ranges as written: absolute, reversed, escaped, and skips what is not one", async () => {
 		const body =
 			'<sheetData/><mergeCells><mergeCell ref="$C$3:$A$1"/><mergeCell ref="D4"/><mergeCell ref="E5&#58;F6"/>' +

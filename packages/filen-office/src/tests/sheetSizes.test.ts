@@ -47,6 +47,14 @@ describe("units", () => {
 		expect(defaultColWidth({ defaultColWidth: 12.5, baseColWidth: 8 })).toBe(12.5)
 	})
 
+	it("stores a default given as a length so it is shown at that length, none of it included", () => {
+		for (const px of [0, 60, 85, 189])
+			for (const digit of [6, 7, 9])
+				expect(
+					colWidthToPx(defaultColWidth({ defaultColWidth: Number.NaN, baseColWidth: 8, defaultColPx: px }, digit), digit)
+				).toBe(px)
+	})
+
 	it("stores widths at Excel's 1/256-character precision", () => {
 		expect((pxToColWidth(100) * 256) % 1).toBe(0)
 	})

@@ -2,7 +2,9 @@ import { appendAll, minOf } from "../arrays"
 import type { OdfElement } from "../odf/tree"
 import { parseColor } from "../odf/units"
 import { parseRelationships, type Relationship } from "../opc/relationships"
-import { placeSheetName } from "../xlsx/hyperlinks/location"
+import { MAX_SHEET_LINKS } from "../xlsx/hyperlinks/edit"
+import { placeSheetName, reference as cellsIn } from "../xlsx/hyperlinks/location"
+import { BUILT_IN_NAME_PREFIX, shownDefinedName } from "../sheet/definedNames"
 import { filterNumber } from "../sheet/filter/criteria"
 import { CF_EXT, DATA_BAR_EXT, X14_NS, XM_NS } from "../sheet/cf/rules"
 import { columnIndex } from "../sheet/refs/cellRef"
@@ -254,9 +256,10 @@ function commentsPart(
 
 // --- Links ---
 
-// A cell or a range of cells as a place names it, and one with its sheet's name on both ends, quoted or not.
+// A cell, a range of cells, whole columns or whole rows as a place names them, and a range with its sheet's name on both
+// ends, quoted or not.
 const PLACE_CELL = "\\$?[A-Za-z]{1,3}\\$?\\d+"
-const PLACE = new RegExp(`^${PLACE_CELL}(?::${PLACE_CELL})?$`)
+const PLACE = new RegExp(`^(?:${PLACE_CELL}(?::${PLACE_CELL})?|\\$?[A-Za-z]{1,3}:\\$?[A-Za-z]{1,3}|\\$?\\d{1,7}:\\$?\\d{1,7})$`)
 const PLACE_TWICE = new RegExp(`^\\$?([^!]{1,255})\\.(${PLACE_CELL}):\\$?\\1\\.(${PLACE_CELL})$`, "i")
 
 // A place in the workbook ("Sheet2.A1", decoded) as a reference SpreadsheetML has, null for one that names no cells.
@@ -287,11 +290,13 @@ function placeReference(place: string): string | null {
 // A link target as SpreadsheetML holds it: a place in the workbook (location) or an external target; undefined for a
 // place whose percent-encoding is malformed (the cell keeps its text, without the link). A place that names no cells is
 // a name or a sheet ("#Two"): `alone` gives what stands for the sheet where it cannot be named so. So does one whose cell
-// is the end of a sheet's name ("#Plan.B2"), `isSheet` saying which are sheets.
+// is the end of a sheet's name ("#Plan.B2"), `isSheet` saying which are sheets, or of a defined name ("#sales.q1").
+// `named` gives a defined name, a sheet's own ("#Two.Name") too, as SpreadsheetML has it.
 function linkTarget(
 	href: string,
 	alone: (place: string) => string | null,
-	isSheet: (place: string) => boolean
+	isSheet: (place: string) => boolean,
+	named: (place: string) => string | undefined
 ): { location: string } | { external: string } | null | undefined {
 	if (href.startsWith("#")) {
 		let place: string
@@ -305,11 +310,15 @@ function linkTarget(
 		const reference = placeReference(place)
 		const dot = place.lastIndexOf(".")
 
-		// In the form a cell's place is written in, which is what the name reads as once the sheet is gone.
-		if (reference !== null && isSheet(place) && !isSheet(place.slice(0, dot)))
-			return { location: alone(place) ?? `${place.slice(0, dot).replace(/^\$/, "")}${place.slice(dot).toUpperCase()}` }
+		if (reference !== null && !isSheet(place.slice(0, dot))) {
+			// In the form a cell's place is written in, which is what the name reads as once the sheet is gone.
+			if (isSheet(place))
+				return { location: alone(place) ?? `${place.slice(0, dot).replace(/^\$/, "")}${place.slice(dot).toUpperCase()}` }
 
-		return { location: reference ?? alone(place) ?? place }
+			return { location: named(place) ?? reference }
+		}
+
+		return { location: reference ?? alone(place) ?? (isSheet(place) ? undefined : named(place)) ?? place }
 	}
 
 	return href === "" ? null : { external: href }
@@ -761,8 +770,11 @@ function filterColumns(filter: OdfElement | undefined, table: string, issues: Od
 				return set.length > 0 ? set : [condition.attributes.get("table:value") ?? ""]
 			})
 
+			// LibreOffice's value of no characters is what empty cells show too.
+			const blank = values.includes("") ? ' blank="1"' : ""
+
 			out.push(
-				`<filterColumn colId="${field}"><filters>${values.map(value => `<filter val="${escapeAttribute(value)}"/>`).join("")}</filters></filterColumn>`
+				`<filterColumn colId="${field}"><filters${blank}>${values.map(value => `<filter val="${escapeAttribute(value)}"/>`).join("")}</filters></filterColumn>`
 			)
 
 			continue
@@ -1326,6 +1338,9 @@ export function* featurePartsSteps(
 	const sheetIndex = new Map(content.tables.map((table, index) => [table.name, index]))
 	// The names links find them by, in any case.
 	const tableNames = new Map(content.tables.map(table => [table.name.toUpperCase(), table.name]))
+	// The defined names by the place links find them at ("NAME", a sheet's own "SHEET.NAME"), each with how many of the
+	// place's parts between dots are the sheet's name; made for the first link that asks.
+	let namedPlaces: ReadonlyMap<string, number> | null = null
 	const filters = new Map<number, string>()
 	const noteBudget: NoteBudget = { cells: MAX_NOTE_CELLS, bytes: MAX_NOTE_BYTES }
 
@@ -1412,12 +1427,19 @@ export function* featurePartsSteps(
 
 	for (const container of content.names) names(container, null, undefined)
 
+	// Every sheet's before any link: a link may name another sheet's.
+	for (const [index, table] of content.tables.entries()) {
+		if (table.names.length === 0) continue
+
+		yield
+
+		for (const container of table.names) names(container, index, table.name)
+	}
+
 	const sheets: OdsSheetFeatures[] = []
 
 	for (const [index, table] of content.tables.entries()) {
 		yield
-
-		for (const container of table.names) names(container, index, table.name)
 
 		const sections: XlsxSection[] = []
 		const relationships: { id: string; type: string; target: string; external: boolean }[] = []
@@ -1492,6 +1514,29 @@ export function* featurePartsSteps(
 
 	return { sheets, definedNames, parts }
 
+	function placesOfNames(): Map<string, number> {
+		const places = new Map<string, number>()
+		const add = (table: string, name: string): void => {
+			const shown = shownDefinedName(name)
+
+			for (const spelled of [shown, `${BUILT_IN_NAME_PREFIX}${shown}`])
+				places.set(`${table}.${spelled}`.toUpperCase(), table.split(".").length)
+		}
+
+		// The names made of each table's own print settings (workbook.ts), whether it has them yet or not.
+		for (const table of content.tables) for (const name of ["Print_Area", "Print_Titles"]) add(table.name, name)
+
+		for (const { name, sheet } of definedNames) {
+			const table = sheet === null ? undefined : content.tables[sheet]?.name
+
+			if (table !== undefined) add(table, name)
+		}
+
+		for (const { name, sheet } of definedNames) if (sheet === null) places.set(name.toUpperCase(), 0)
+
+		return places
+	}
+
 	function hyperlinks(
 		list: readonly OdsCellLink[],
 		relationships: { id: string; type: string; target: string; external: boolean }[],
@@ -1505,7 +1550,7 @@ export function* featurePartsSteps(
 		const alone = (place: string): string | null => {
 			const name = placeSheetName(place).toUpperCase()
 
-			if (!excel || PLACE.test(place)) return null
+			if (!excel || cellsIn(place) !== null) return null
 			if (definedNames.some(defined => (defined.sheet === null || defined.sheet === sheet) && defined.name.toUpperCase() === name))
 				return null
 
@@ -1513,11 +1558,30 @@ export function* featurePartsSteps(
 
 			return table === undefined ? null : `${sheetRef(table)}A1`
 		}
+		// A defined name as the place spells it: this sheet's own or the workbook's, else another sheet's own, the sheet
+		// quoted or not.
+		const named = (place: string): string | undefined => {
+			const places = (namedPlaces ??= placesOfNames())
+
+			if (places.has(`${sheetName}.${place}`.toUpperCase())) return place
+
+			const bare = place.replace(/^\$?(?:'((?:[^']|'')+)'(?=\.))?/, (_, name: string | undefined) =>
+				(name ?? "").replaceAll("''", "'")
+			)
+			const inSheet = places.get(bare.toUpperCase())
+
+			if (inSheet === undefined) return undefined
+			if (inSheet === 0) return bare === place ? place : undefined
+
+			const parts = bare.split(".")
+
+			return `${sheetRef(parts.slice(0, inSheet).join("."))}${parts.slice(inSheet).join(".")}`
+		}
 		// One relationship per external target, however many cells link to it.
 		const external = new Map<string, string>()
 
 		for (const link of list) {
-			const target = linkTarget(link.href, alone, place => tableNamed(place) !== undefined)
+			const target = linkTarget(link.href, alone, place => tableNamed(place) !== undefined, named)
 			const ref = rangeRef(link.row, link.col, link.endRow, link.endCol)
 
 			if (target === undefined) {
@@ -1527,6 +1591,13 @@ export function* featurePartsSteps(
 			}
 
 			if (target === null) continue
+
+			// The cells past what an Excel sheet holds keep their text, without the link.
+			if (excel && out.length >= MAX_SHEET_LINKS) {
+				issues.add("link", sheetName, "past the limit")
+
+				continue
+			}
 
 			if ("location" in target) {
 				out.push(`<hyperlink ref="${ref}" location="${escapeAttribute(target.location)}"/>`)

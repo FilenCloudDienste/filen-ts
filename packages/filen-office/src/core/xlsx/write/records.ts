@@ -579,6 +579,17 @@ export function dxfMarkup(dxf: XlsxDxf, prefix: string): string {
 	return children === "" ? `<${qualify(prefix, "dxf")}/>` : `<${qualify(prefix, "dxf")}>${children}</${qualify(prefix, "dxf")}>`
 }
 
+// As the reader takes a differential format's fill: colours with no pattern named are a solid fill's.
+function readDxfFill(document: XmlDocument, node: number): XlsxFill {
+	const fill = readFill(document, node)
+
+	if (fill.kind !== "pattern" || (fill.fg === undefined && fill.bg === undefined)) return fill
+
+	return document.attribute(childElement(document, node, "patternFill"), "patternType") === undefined
+		? { ...fill, pattern: "solid" }
+		: fill
+}
+
 export function readDxf(document: XmlDocument, node: number): XlsxDxf {
 	const dxf: Record<string, unknown> = {}
 	const font = childElement(document, node, "font")
@@ -591,7 +602,7 @@ export function readDxf(document: XmlDocument, node: number): XlsxDxf {
 	if (font >= 0) dxf["font"] = readFont(document, font)
 	if (numFmt >= 0)
 		dxf["numFmt"] = { id: Number(document.attribute(numFmt, "numFmtId") ?? 0), code: document.attribute(numFmt, "formatCode") ?? "" }
-	if (fill >= 0) dxf["fill"] = readFill(document, fill)
+	if (fill >= 0) dxf["fill"] = readDxfFill(document, fill)
 	if (alignment !== undefined) dxf["alignment"] = alignment
 	if (border >= 0) dxf["border"] = readBorder(document, border)
 	if (protection !== undefined) dxf["protection"] = protection

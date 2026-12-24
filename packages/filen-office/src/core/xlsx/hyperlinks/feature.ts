@@ -1,13 +1,17 @@
 import { CellFlag, SHEET_MAX_COLS, TILE_COLS, TILE_ROWS, type SheetCell, type SheetRange } from "../../sheet/protocol"
+import { resolveStructured } from "../../ods/convert/structured"
 import { defineSheetFeature, type SheetTileBuilder } from "../../sheet/registry"
 import { annotationStore } from "../comments/store"
 import type { XlsxDocument } from "../edit/document"
+import { loadTables } from "../edit/filter"
 import { FormulaTable } from "../model/formulas"
 import type { SheetStore } from "../model/store"
+import { decodeXstring } from "../model/strings"
 import { FormulaKind, type XlsxFormulaTable, type XlsxSheetModel } from "../model/types"
 import { linksOf, removeLinks, setLinks, type LinkTarget } from "./edit"
 import { linkAt, type LinkEntry, type LinksSection } from "./links"
-import { hyperlinkArguments, resolvePlace, resolveReference, stringLiteral, type LinkPlace } from "./location"
+import { externalTarget, hyperlinkArguments, resolvePlace, resolveReference, stringLiteral, type LinkPlace } from "./location"
+import { placeOf } from "./target"
 
 // Hyperlinks: cells under a link of the sheet's hyperlinks section, and cells whose formula is a HYPERLINK call, carry
 // CellFlag.HYPERLINK; link.get says where one goes (an external URL, which the app opens through the shared link
@@ -33,7 +37,7 @@ declare module "../../sheet/protocol" {
 }
 
 export interface SheetLink {
-	// An external target as written (the app judges it before opening it), null for a place in the workbook.
+	// An external target with its fragment (the app judges it before opening it), null for a place in the workbook.
 	readonly url: string | null
 	// A place in the workbook as written, and where it is (null when it names nothing there).
 	readonly location: string | null
@@ -174,9 +178,30 @@ function flagLinks(document: XlsxDocument, tile: SheetTileBuilder): void {
 	})
 }
 
+// An argument's structured references to the tables of the formula's own sheet (Table1[[#This Row],[URL]], [@URL]) as the
+// cells they name; null when one names none there.
+async function withoutTables(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	argument: string,
+	row: number,
+	col: number
+): Promise<string | null> {
+	const sheet = document.entry(model.id)?.name ?? ""
+	const tables = new Map(
+		(await loadTables(document, model)).map(({ info }) => {
+			const name = decodeXstring(info.name)
+
+			return [name.toUpperCase(), { ...info, name, sheet, columns: info.columns.map(column => decodeXstring(column.name)) }]
+		})
+	)
+
+	return resolveStructured(argument, tables, { sheet, row, col })
+}
+
 // Where a HYPERLINK formula goes: its first argument as a string, a cell's text, or (without a friendly name) what the
 // cell itself shows. Null when that is not known without calculating it.
-function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number): SheetLink | null {
+async function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number): Promise<SheetLink | null> {
 	const slot = model.store.locate(row, col)
 	const id = slot < 0 ? -1 : (model.store as SheetStore).formula(slot)
 
@@ -186,11 +211,12 @@ function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number,
 
 	if (args === null || args.length === 0) return null
 
-	const first = args[0] ?? ""
-	let target = stringLiteral(first)
+	const written = args[0] ?? ""
+	let target = stringLiteral(written)
 
 	if (target === null) {
-		const place = /^[A-Za-z$'_]/.test(first) ? resolveReference(document.workbook, model.id, first, { row, col }) : null
+		const first = written.includes("[") ? ((await withoutTables(document, model, written, row, col)) ?? written) : written
+		const place = /^[\p{L}$'_\\]/u.test(first) ? resolveReference(document.workbook, model.id, first, { row, col }) : null
 
 		if (place !== null && place.range.startRow === place.range.endRow && place.range.startCol === place.range.endCol)
 			target = document.cellView(place.sheet, place.range.startRow, place.range.startCol).text
@@ -227,10 +253,13 @@ async function linkAtCell(document: XlsxDocument, cell: SheetCell): Promise<Shee
 					.relationships(cell.sheet)
 					.find(found => found.id === link.relationshipId)
 
+	const external = externalTarget(relationship?.target, link.location)
+	const location = external === null ? (placeOf(relationship?.target, link.location) ?? null) : null
+
 	return {
-		url: relationship?.target ?? null,
-		location: link.location,
-		place: link.location === null ? null : resolvePlace(document.workbook, cell.sheet, link.location, cell),
+		url: external ?? (location === null ? (relationship?.target ?? null) : null),
+		location,
+		place: location === null ? null : resolvePlace(document.workbook, cell.sheet, location, cell),
 		tooltip: link.tooltip,
 		display: link.display,
 		range: link.range,

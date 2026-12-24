@@ -23,6 +23,7 @@ import {
 	type AutoFilterColumn
 } from "../../sheet/filter/autoFilter"
 import { columnName } from "../../sheet/refs/cellRef"
+import { formulaInputs, formulaTranslator, sameSheet } from "../../sheet/refs/formulaRefs"
 import { advancedCriteria, passesCriteria, type AdvancedCriteria } from "../../sheet/data/advancedFilter"
 import { KEY_SEPARATOR, duplicateKeyPart } from "../../sheet/data/tools"
 import { EN_US_LOCALE } from "../../sheet/input/locale"
@@ -53,6 +54,7 @@ import {
 	type SheetReadContext
 } from "../../sheet/registry"
 import { SortType, compareSortValues, fillSortValue, textSortKey, type SortValue, type SortValueScratch } from "../../sheet/sort/order"
+import { sameRange, usedPart } from "../../sheet/move/plan"
 import { visibleRanges, type RowSpan } from "../../sheet/visibleRows"
 import { decodeUtf8, parseXml, XmlEditor } from "../../xml/index"
 import type { SheetStore } from "../model/store"
@@ -335,6 +337,85 @@ function grownTarget(model: XlsxSheetModel, target: FilterTarget, tables: readon
 	return endRow === target.range.endRow ? target : { ...target, range: { ...target.range, endRow } }
 }
 
+// The first row a sort sent from a sheet's filter must leave where it is although the cells do not tell why, by document:
+// one holding a formula the model does not carry, told before each edit (ods/write/check.ts).
+const heldRows = new WeakMap<XlsxDocument, { readonly sheet: SheetId; readonly row: number }>()
+
+export function holdFromRow(document: XlsxDocument, held: { readonly sheet: SheetId; readonly row: number } | null): void {
+	if (held === null) heldRows.delete(document)
+	else heldRows.set(document, held)
+}
+
+// Whether a cell of `row`, the one below `list`, totals it in the list's columns: a formula reading its cells, directly or
+// through names, or one whose references are not known. One reading its own row alone is a data row's, and so is one
+// filled down from the list's last row (a calculated column's), whatever it reads.
+function totals(document: XlsxDocument, model: XlsxSheetModel, list: SheetRange, row: number): boolean {
+	const store = model.store as SheetStore
+	const texts: string[] = []
+
+	store.forEachCell({ ...list, startRow: row, endRow: row }, (_row, col, slot) => {
+		const id = store.formula(slot)
+
+		if (id < 0) return
+
+		const text = document.formulaText(model, id, row, col)
+		const above = row > list.startRow ? store.locate(row - 1, col) : -1
+		const aboveId = above < 0 ? -1 : store.formula(above)
+
+		if (aboveId < 0 || formulaTranslator(document.formulaText(model, aboveId, row - 1, col))(1, 0) !== text) texts.push(text)
+	})
+
+	const own = document.workbook.sheet(model.id)?.name ?? ""
+
+	// The names' own formulas join as they are met.
+	for (const text of texts) {
+		const { refs, names, dynamic } = formulaInputs(text)
+
+		if (dynamic) return true
+
+		for (const { sheet, lastSheet, area } of refs) {
+			if (sheet !== null && lastSheet === null && !sameSheet(sheet, own)) continue
+
+			const meetsRows =
+				area.kind === "cols" ||
+				(Math.min(area.startRow, area.endRow) <= list.endRow && Math.max(area.startRow, area.endRow) >= list.startRow)
+			const meetsCols =
+				area.kind === "rows" ||
+				(Math.min(area.startCol, area.endCol) <= list.endCol && Math.max(area.startCol, area.endCol) >= list.startCol)
+
+			if (meetsRows && meetsCols) return true
+		}
+
+		for (const name of names)
+			for (const entry of document.workbook.definedNames)
+				if (entry.name.toUpperCase() === name && !texts.includes(entry.formula)) texts.push(entry.formula)
+	}
+
+	return false
+}
+
+// The range a sort sent from a filter (sort.apply `filtered`) orders: the sheet's own filter's `range` grown as above but
+// for a total below the list and what follows it, any other as it is. Read from the tables at hand (loadTables).
+export function grownFilterRange(document: XlsxDocument, model: XlsxSheetModel, range: SheetRange): SheetRange {
+	const tables = tablesNow(document, model) ?? []
+	const own = filterTargets(document, model, tables).find(target => target.table === null)
+
+	if (own === undefined || !sameRange(own.range, range)) return range
+
+	const held = heldRows.get(document)
+	const last = grownTarget(model, own, tables).range.endRow
+	let endRow = range.endRow
+
+	while (
+		endRow < last &&
+		(held?.sheet !== model.id || endRow + 1 < held.row) &&
+		!totals(document, model, { ...range, startRow: range.startRow + 1, endRow }, endRow + 1)
+	)
+		endRow++
+
+	return { ...range, endRow }
+}
+
 // The filter whose range holds the cell.
 function targetAt(targets: readonly FilterTarget[], row: number, col: number): FilterTarget | undefined {
 	return targets.find(target => within(target.range, row, col))
@@ -440,21 +521,23 @@ function readValue(document: XlsxDocument, model: XlsxSheetModel, row: number, c
 }
 
 // A cell's value as a filter reads it: its kind (a formula's result when it has one), its number and whether its
-// format is a date's. `text` reads what it shows, only when asked.
+// format is a date's. `text` reads what it shows, only when asked. `emptyBlank`: a text of no characters
+// (=IF(A2="","",A2)) is a blank, as an autofilter takes it.
 export function readCell(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
 	row: number,
 	col: number,
 	slot: number,
-	withText: boolean
+	withText: boolean,
+	emptyBlank = false
 ): FilterCell {
 	if (slot < 0) return BLANK_CELL
 
 	const cell = readValue(document, model, row, col, slot)
 
 	if (cell.pending) return withText ? { ...BLANK_CELL, text: document.cellView(model.id, row, col).text } : BLANK_CELL
-	if (cell.type === SortType.BLANK) return BLANK_CELL
+	if (cell.type === SortType.BLANK || (emptyBlank && cell.type === SortType.TEXT && cell.text === "")) return BLANK_CELL
 
 	const date = cell.type === SortType.NUMBER && document.numFmt((model.store as SheetStore).style(slot)).isDate
 
@@ -769,9 +852,8 @@ function dxfColor(document: XlsxDocument, dxfId: number, cell: boolean): SheetRg
 
 	const fill = dxf.fill
 
-	// In a differential format a fill with no pattern named is solid ([MS-OI29500] §2.1.680): none only without colours.
-	if (fill === undefined || (fill.kind === "pattern" && fill.pattern === "none" && fill.bg === undefined && fill.fg === undefined))
-		return null
+	// An explicit none is no fill, whatever colours are left in it.
+	if (fill === undefined || (fill.kind === "pattern" && fill.pattern === "none")) return null
 	if (fill.kind !== "pattern") return undefined
 
 	const rgb = document.styles.color(fill.bg ?? fill.fg)
@@ -835,11 +917,13 @@ function columnTests(
 	})
 }
 
-// Whether each data row of `range` (from its second row) passes every test: 1 passes.
+// Whether each data row of `range` (from its second row) passes every test: 1 passes. In a range reaching the sheet's
+// last row (a whole column's), the rows past the last one the sheet holds are no part of the list: they stay shown.
 function passing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRange, tests: readonly ColumnTest[]): Uint8Array {
 	const store = model.store as SheetStore
 	const count = range.endRow - range.startRow
 	const pass = new Uint8Array(count).fill(1)
+	const listed = range.endRow >= SHEET_MAX_ROWS - 1 ? Math.max(0, Math.min(count, store.rowExtent - 1 - range.startRow)) : count
 
 	for (const { col, test, withText, blank, colors, looks } of tests) {
 		// Rows with no cell in the column are blank (a colour or icon filter reads their look).
@@ -856,12 +940,12 @@ function passing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRang
 			const colorOf = colors ? (cell: boolean) => shownColor(document, model, row, col, slot, cell, looks, index) : undefined
 			const icon = iconOf === undefined ? undefined : () => iconOf(index)
 
-			if (!test.passes(readCell(document, model, row, col, slot, withText), colorOf, icon)) pass[index] = 0
+			if (!test.passes(readCell(document, model, row, col, slot, withText, true), colorOf, icon)) pass[index] = 0
 		})
 
 		if (seen === null) continue
 
-		for (let index = 0; index < count; index++) {
+		for (let index = 0; index < listed; index++) {
 			if (seen[index] === 1 || pass[index] === 0) continue
 
 			const row = range.startRow + 1 + index
@@ -1134,6 +1218,33 @@ export interface FilterEditParts {
 	readonly names: { readonly before: readonly XlsxDefinedName[]; readonly after: readonly XlsxDefinedName[] } | null
 	// filterMode as the edit leaves it; worked out from what the filters then hide when absent.
 	readonly mode?: boolean
+	// The advanced filter shown in place, where the edit changes it (null for none).
+	readonly advanced?: { readonly before: AdvancedFilter | null; readonly after: AdvancedFilter | null }
+}
+
+// The advanced filter this session shows in place on a sheet, and whether it left repeated rows out. The file keeps
+// no record of either: a sheet opened filtered has none, and Reapply lets its repeated rows through.
+interface AdvancedFilter {
+	readonly unique: boolean
+}
+
+const advancedFilters = new WeakMap<XlsxSheetModel, AdvancedFilter>()
+
+function setAdvancedFilter(model: XlsxSheetModel, advanced: AdvancedFilter | null): void {
+	if (advanced === null) advancedFilters.delete(model)
+	else advancedFilters.set(model, advanced)
+}
+
+// The advanced filter shown in place on a sheet given to a copy of it.
+export function copyAdvancedFilter(from: XlsxSheetModel, to: XlsxSheetModel): void {
+	setAdvancedFilter(to, advancedFilters.get(from) ?? null)
+}
+
+// An edit's part that leaves the sheet's advanced filter as `after`; none where it is already so.
+function advancedChange(model: XlsxSheetModel, after: AdvancedFilter | null): Pick<FilterEditParts, "advanced"> {
+	const before = advancedFilters.get(model) ?? null
+
+	return before === after ? {} : { advanced: { before, after } }
 }
 
 function applyParts(
@@ -1173,6 +1284,8 @@ function applyParts(
 		document.workbook.changes.workbookSection("definedNames")
 	}
 
+	if (parts.advanced !== undefined) setAdvancedFilter(model, parts.advanced[which])
+
 	if (parts.table !== null) document.structureChanged()
 
 	// The live engine takes the names as they now are, and what reads them is recalculated.
@@ -1180,6 +1293,16 @@ function applyParts(
 
 	filteringRanges.delete(document)
 	sink.layout(parts.sheet)
+}
+
+// Whether every row of the list this session's advanced filter shows is shown again: the filter is over (a table's on the
+// same rows showed them).
+function listShown(document: XlsxDocument, model: XlsxSheetModel): boolean {
+	if (!advancedFilters.has(model)) return false
+
+	const list = advancedRange(document, model, filterTargets(document, model, tablesNow(document, model) ?? []))
+
+	return list !== null && !hiddenRowSpans(model).some(span => span.last > list.startRow && span.first <= list.endRow)
 }
 
 // Applies an edit's parts. filterMode is worked out when the edit is first applied and put back exactly on undo and
@@ -1191,6 +1314,7 @@ function partsApplier(
 	parts: FilterEditParts
 ): (which: "before" | "after", sink: SheetChangeSink) => void {
 	let modes: { readonly before: boolean | undefined; readonly after: boolean | undefined } | null = null
+	let ended: AdvancedFilter | null = null
 
 	return (which, sink) => {
 		const before = model.filterMode
@@ -1198,11 +1322,18 @@ function partsApplier(
 		applyParts(document, model, parts, which, sink)
 
 		if (modes === null) {
+			if (parts.advanced === undefined && listShown(document, model)) ended = advancedFilters.get(model) ?? null
+			if (ended !== null) setAdvancedFilter(model, null)
+
 			if (parts.mode === undefined) syncFilterMode(document, model)
 			else if (parts.mode !== (model.filterMode ?? sourceFilterMode(model))) setFilterMode(document, model, parts.mode)
 
 			modes = { before, after: model.filterMode }
-		} else setFilterMode(document, model, which === "before" ? modes.before : modes.after)
+		} else {
+			if (ended !== null) setAdvancedFilter(model, which === "before" ? ended : null)
+
+			setFilterMode(document, model, which === "before" ? modes.before : modes.after)
+		}
 
 		// An advanced filter's range counts while the sheet is filtered (advancedRange).
 		filteringRanges.delete(document)
@@ -1369,8 +1500,9 @@ async function editStep(
 	apply("after", changes)
 
 	// SUBTOTAL and AGGREGATE leave the rows a filter hides out. An engine a changed name could not be given to in place
-	// was dropped (applyParts): it is built again, so the rows are what it recalculates.
-	const rows = parts.rows !== null && parts.rows.rows.length > 0
+	// was dropped (applyParts): it is built again, so the rows are what it recalculates. An advanced filter shown or
+	// cleared may leave the rows as they are and still change whether a filter hides them.
+	const rows = (parts.rows !== null && parts.rows.rows.length > 0) || parts.advanced !== undefined
 	const results = new CellLog()
 
 	if (rows) {
@@ -1404,8 +1536,9 @@ export interface SortStateEdit {
 	apply(which: "before" | "after", sink: SheetChangeSink): void
 }
 
-// The sort state `markup` on the sheet's autofilter (`target.table` null) or as the table's own child (a table's
-// sort state is the table's, beside its autofilter); null when it is already so.
+// The sort state `markup` on the sheet's autofilter (`target.table` null; its range and _FilterDatabase name become
+// `target.range`, grown over the rows sorted with it) or as the table's own child (a table's sort state is the
+// table's, beside its autofilter); null when it is already so.
 export function sortStateParts(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
@@ -1432,11 +1565,20 @@ export function sortStateParts(
 
 		for (const column of target.filter.columns) if (column.markup !== null) columns.set(column.colId, column.markup)
 
-		const after = writeAutoFilter(target.filter, model.prefix, { ref: target.filter.ref, columns, sort: markup })
+		const after = writeAutoFilter(target.filter, model.prefix, { ref: target.range, columns, sort: markup })
 
 		if (before.length === 1 && before[0] === after) return null
 
-		parts = { sheet: model.id, rows: null, section: { before, after: [after] }, table: null, names: null }
+		// Only a range that grew names itself anew.
+		const names = target.range.endRow === target.filter.ref.endRow ? null : namesWith(document, model.id, target.range)
+
+		parts = {
+			sheet: model.id,
+			rows: null,
+			section: { before, after: [after] },
+			table: null,
+			names: names === null ? null : { before: document.workbook.definedNames.slice(), after: names }
+		}
 	} else {
 		const after = tableWith(target.table, null, markup)
 
@@ -1527,9 +1669,47 @@ function emptyEdit(parts: FilterEditParts): boolean {
 	return (parts.rows === null || parts.rows.rows.length === 0) && parts.section === null && parts.table === null && parts.names === null
 }
 
+// Whether a cell of the column's data rows that is not blank shows nothing (a number under ;;;): the list's value "".
+function showsNothing(document: XlsxDocument, model: XlsxSheetModel, range: SheetRange, col: number): boolean {
+	let found = false
+
+	;(model.store as SheetStore).forEachCell(
+		{ startRow: range.startRow + 1, endRow: range.endRow, startCol: col, endCol: col },
+		(row, _, slot) => {
+			if (found) return
+
+			const cell = readCell(document, model, row, col, slot, true, true)
+
+			found = cell.type !== SortType.BLANK && cell.text === ""
+		}
+	)
+
+	return found
+}
+
+// Criteria of column `col` as the rows are judged by them: a text of no characters is a blank there (readCell), so a
+// list naming one (<filter val=""/>, as earlier versions wrote for such cells) lets blanks through, unless the column
+// holds another cell that value is.
+function judged(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	range: SheetRange,
+	col: number,
+	criteria: SheetFilterCriteria
+): SheetFilterCriteria {
+	return criteria.kind === "values" && !criteria.blank && criteria.values.includes("") && !showsNothing(document, model, range, col)
+		? { ...criteria, blank: true }
+		: criteria
+}
+
 // Every column's criteria of a filter, by sheet column (a colour filter's colour read from its dxf), or why they cannot
 // all be worked out.
-function criteriaOf(document: XlsxDocument, filter: AutoFilter, range: SheetRange): Map<number, SheetFilterCriteria> | SheetRefusal {
+function criteriaOf(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	filter: AutoFilter,
+	range: SheetRange
+): Map<number, SheetFilterCriteria> | SheetRefusal {
 	const out = new Map<number, SheetFilterCriteria>()
 
 	for (const column of filter.columns) {
@@ -1548,7 +1728,9 @@ function criteriaOf(document: XlsxDocument, filter: AutoFilter, range: SheetRang
 			continue
 		}
 
-		out.set(range.startCol + column.colId, column.criteria)
+		const col = range.startCol + column.colId
+
+		out.set(col, judged(document, model, range, col, column.criteria))
 	}
 
 	return out
@@ -1562,10 +1744,6 @@ function criteriaOf(document: XlsxDocument, filter: AutoFilter, range: SheetRang
 // rows again and Reapply reads the criteria range again.
 
 const CRITERIA_NAME = "_xlnm.Criteria"
-
-// Whether the advanced filter last shown in place on a sheet left repeated rows out. The file keeps no record of it:
-// Reapply in a later session lets them through.
-const uniqueOnly = new WeakMap<XlsxSheetModel, boolean>()
 
 function localName(document: XlsxDocument, sheet: SheetId, name: string): XlsxDefinedName | undefined {
 	const upper = name.toUpperCase()
@@ -1595,17 +1773,19 @@ function areaFormula(document: XlsxDocument, sheet: SheetId, range: SheetRange):
 }
 
 // The list an advanced filter shows in place on the sheet, or null for none. Excel keeps a _FilterDatabase name after
-// an autofilter is removed: while the sheet has an autofilter or a table filters, filterMode is theirs, not a list's.
+// an autofilter is removed: while the sheet has an autofilter or a table filters, filterMode is theirs, not a list's,
+// unless this session showed the list so.
 function advancedRange(document: XlsxDocument, model: XlsxSheetModel, targets: readonly FilterTarget[]): SheetRange | null {
 	const formula = localName(document, model.id, FILTER_DATABASE)?.formula
+	const shown = advancedFilters.has(model)
 
-	if (formula === undefined || targets.some(target => target.table === null || filters(target))) return null
+	if (formula === undefined || targets.some(target => target.table === null || (!shown && filters(target)))) return null
 
 	const area = nameArea(document, formula)
 
 	if (area === null || area.sheet !== model.id || area.range.endRow <= area.range.startRow) return null
 
-	return (model.filterMode ?? sourceFilterMode(model)) ? area.range : null
+	return shown || (model.filterMode ?? sourceFilterMode(model)) ? area.range : null
 }
 
 // `names` with the sheet's local name `name` on `formula` (null removes it), or why that cannot be written.
@@ -1738,9 +1918,41 @@ async function advancedCriteriaOf(
 	)
 }
 
+// Whether a filter of one of the sheet's tables hides the row: hidden now, and failing that filter's criteria (all its
+// hidden rows, where those cannot be worked out here).
+function hiddenByTable(document: XlsxDocument, model: XlsxSheetModel, list: SheetRange): (row: number) => boolean {
+	const store = model.store as SheetStore
+	const filtered: { readonly range: SheetRange; readonly pass: Uint8Array | null }[] = []
+
+	for (const target of filterTargets(document, model, tablesNow(document, model) ?? [])) {
+		const { range } = target
+
+		if (target.table === null || !filters(target) || range.startRow >= list.endRow || range.endRow <= list.startRow) continue
+
+		const criteria = criteriaOf(document, model, target.filter, range)
+		const tests =
+			"reason" in criteria
+				? criteria
+				: columnTests(
+						document,
+						model,
+						range,
+						[...criteria].map(([col, value]) => ({ col, criteria: value }))
+					)
+
+		filtered.push({ range, pass: "reason" in tests ? null : passing(document, model, range, tests) })
+	}
+
+	if (filtered.length === 0) return () => false
+
+	return row =>
+		(rowState(store, row).flags & RowFlag.HIDDEN) !== 0 &&
+		filtered.some(({ range, pass }) => row > range.startRow && row <= range.endRow && pass?.[row - range.startRow - 1] !== 1)
+}
+
 // An advanced filter shown in place on `list`: its data rows hidden where `pass` (by index) is 0 and shown where 1
-// (and past what `pass` covers), the sheet's autofilter turned off with the rows it hid shown, the names set and the
-// sheet filtered: one step.
+// (and past what `pass` covers) but for those a table's filter hides, the sheet's autofilter turned off with the rows
+// it hid shown, the names set and the sheet filtered: one step.
 export async function advancedFilterInPlace(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
@@ -1767,22 +1979,24 @@ export async function advancedFilterInPlace(
 
 	const rows: number[] = []
 	const hide: boolean[] = []
+	const top = Math.min(list.startRow, own?.ref.startRow ?? list.startRow)
+	const bottom = Math.max(list.endRow, own?.ref.endRow ?? list.endRow)
+	const tableHides = hiddenByTable(document, model, { ...list, startRow: top, endRow: bottom })
 
 	pass.forEach((passes, index) => {
-		rows.push(list.startRow + 1 + index)
-		hide.push(passes === 0)
+		const row = list.startRow + 1 + index
+
+		rows.push(row)
+		hide.push(passes === 0 || tableHides(row))
 	})
 
 	// Hidden rows past those read: the list's own, and those of the autofilter turned off outside the list.
 	const read = list.startRow + pass.length
 	const inList = (row: number): boolean => row > list.startRow && row <= list.endRow
 
-	const top = Math.min(list.startRow, own?.ref.startRow ?? list.startRow)
-	const bottom = Math.max(list.endRow, own?.ref.endRow ?? list.endRow)
-
 	for (const span of hiddenRowSpans(model))
 		for (let row = Math.max(span.first, top + 1); row <= Math.min(span.last, bottom); row++)
-			if (inList(row) ? row > read : own !== null && row > own.ref.startRow && row <= own.ref.endRow) {
+			if (!tableHides(row) && (inList(row) ? row > read : own !== null && row > own.ref.startRow && row <= own.ref.endRow)) {
 				rows.push(row)
 				hide.push(false)
 			}
@@ -1807,8 +2021,6 @@ export async function advancedFilterInPlace(
 
 	if ("reason" in names) return { refused: names }
 
-	uniqueOnly.set(model, unique)
-
 	return editStep(
 		document,
 		model,
@@ -1818,14 +2030,15 @@ export async function advancedFilterInPlace(
 			section,
 			table: null,
 			names: names === before ? null : { before: before.slice(), after: names.slice() },
-			mode: true
+			mode: true,
+			...advancedChange(model, { unique })
 		},
 		changes
 	)
 }
 
-// The advanced filter on `list` cleared: its rows shown, the sheet no longer filtered (the names kept, as Excel
-// keeps them).
+// The advanced filter on `list` cleared: its rows shown but for those a table's filter hides, the sheet no longer
+// filtered unless a table's does (the names kept, as Excel keeps them).
 async function advancedFilterOff(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
@@ -1833,9 +2046,11 @@ async function advancedFilterOff(
 	changes: SheetChangeSink
 ): Promise<SheetHandled> {
 	const rows: number[] = []
+	const tableHides = hiddenByTable(document, model, list)
 
 	for (const span of hiddenRowSpans(model))
-		for (let row = Math.max(span.first, list.startRow + 1); row <= Math.min(span.last, list.endRow); row++) rows.push(row)
+		for (let row = Math.max(span.first, list.startRow + 1); row <= Math.min(span.last, list.endRow); row++)
+			if (!tableHides(row)) rows.push(row)
 
 	const changed = rowsHidden(
 		model.store as SheetStore,
@@ -1846,7 +2061,12 @@ async function advancedFilterOff(
 
 	if (changed === "tooLarge") return { refused: { reason: "tooLarge", detail: "rows" } }
 
-	return editStep(document, model, { sheet: model.id, rows: changed, section: null, table: null, names: null, mode: false }, changes)
+	return editStep(
+		document,
+		model,
+		{ sheet: model.id, rows: changed, section: null, table: null, names: null, ...advancedChange(model, null) },
+		changes
+	)
 }
 
 // The advanced filter on `list` applied again: its criteria range read again from its name.
@@ -1862,7 +2082,7 @@ async function advancedReapply(
 
 	if (formula !== undefined && criteria === null) return { refused: { reason: "criteriaRange", detail: "name" } }
 
-	const unique = uniqueOnly.get(model) ?? false
+	const unique = advancedFilters.get(model)?.unique ?? false
 	const last = Math.min(list.endRow, (model.store as SheetStore).rowExtent - 1)
 	const pass = await advancedRows(document, model, list, last, criteria, unique, slicing)
 
@@ -1938,6 +2158,7 @@ async function toggleFilter(
 	await document.engineBeforeRows(changes)
 
 	const { model, tables } = found
+	const store = model.store as SheetStore
 
 	// Turning a filter on or off is not among what sheet protection allows (autoFilter only lets existing ones be used).
 	if (model.protection !== null) return { refused: { reason: "protectedSheet", detail: "autoFilter" } }
@@ -1964,13 +2185,19 @@ async function toggleFilter(
 		return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
 	}
 
+	// Whole columns (rows) are filtered as far as the sheet holds anything, their first row at least.
+	const list = usedPart(range, Math.max(1, store.rowExtent), Math.max(1, store.colExtent)) ?? range
+
 	// A new filter cannot cross a table or a merge that reaches out of the range's header row.
-	if (tables.some(candidate => intersects(candidate.info.ref, range))) return { refused: { reason: "structureLocked", detail: "tables" } }
+	if (tables.some(candidate => intersects(candidate.info.ref, list))) return { refused: { reason: "structureLocked", detail: "tables" } }
 
-	const markup = writeAutoFilter(null, model.prefix, { ref: range, columns: new Map() })
-	const parts = filterEdit(document, model, { table: null, filter: null, range }, markup, new Map())
+	const markup = writeAutoFilter(null, model.prefix, { ref: list, columns: new Map() })
+	const parts = filterEdit(document, model, { table: null, filter: null, range: list }, markup, new Map())
 
-	return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
+	if ("reason" in parts) return { refused: parts }
+
+	// The sheet's filter is the autofilter from here on.
+	return editStep(document, model, { ...parts, ...advancedChange(model, null) }, changes)
 }
 
 // `buttonless`: a table without filter buttons takes the criteria too (a slicer's), its buttons hidden.
@@ -2002,6 +2229,7 @@ export async function setColumn(
 
 	const all = criteriaOf(
 		document,
+		model,
 		{ ...target.filter, columns: target.filter.columns.filter(column => target.range.startCol + column.colId !== col) },
 		target.range
 	)
@@ -2009,7 +2237,7 @@ export async function setColumn(
 	if ("reason" in all) return { refused: all }
 
 	if (criteria === null) all.delete(col)
-	else all.set(col, criteria)
+	else all.set(col, judged(document, model, target.range, col, criteria))
 
 	const own = target.filter.columns.find(column => target.range.startCol + column.colId === col)
 
@@ -2018,7 +2246,9 @@ export async function setColumn(
 	const markup = filterWith(document, model, target.filter, target.filter.prefix, target.range, new Map([[col, criteria]]))
 	const parts = filterEdit(document, model, target, markup, all)
 
-	return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
+	if ("reason" in parts) return { refused: parts }
+
+	return emptyEdit(parts) ? null : editStep(document, model, parts, changes)
 }
 
 async function clearFilter(
@@ -2054,7 +2284,9 @@ async function clearFilter(
 	const markup = filterWith(document, model, target.filter, target.filter.prefix, target.range, clear)
 	const parts = filterEdit(document, model, target, markup, new Map())
 
-	return "reason" in parts ? { refused: parts } : editStep(document, model, parts, changes)
+	if ("reason" in parts) return { refused: parts }
+
+	return emptyEdit(parts) ? null : editStep(document, model, parts, changes)
 }
 
 async function reapplyFilter(
@@ -2085,7 +2317,7 @@ async function reapplyFilter(
 
 	const target = grownTarget(model, at, tables)
 
-	const all = criteriaOf(document, target.filter, target.range)
+	const all = criteriaOf(document, model, target.filter, target.range)
 
 	if ("reason" in all) return { refused: all }
 
@@ -2214,7 +2446,7 @@ export async function filterValues(
 	const store = model.store as SheetStore
 	const range = target.range
 	const own = target.filter.columns.find(column => range.startCol + column.colId === col)
-	const others = criteriaOf(document, { ...target.filter, columns: target.filter.columns.filter(column => column !== own) }, range)
+	const others = criteriaOf(document, model, { ...target.filter, columns: target.filter.columns.filter(column => column !== own) }, range)
 	const otherTests =
 		"reason" in others
 			? []
@@ -2229,7 +2461,7 @@ export async function filterValues(
 			? new Uint8Array(range.endRow - range.startRow).fill(1)
 			: passing(document, model, range, otherTests)
 	const criteria = own?.criteria ?? null
-	const resolved = own === undefined ? null : criteriaOf(document, { ...target.filter, columns: [own] }, range)
+	const resolved = own === undefined ? null : criteriaOf(document, model, { ...target.filter, columns: [own] }, range)
 	const ownTests =
 		criteria === null || resolved === null || "reason" in resolved
 			? null
@@ -2257,7 +2489,7 @@ export async function filterValues(
 		// Once the list is full, only the counts and listed items' data flags still change: the rest needs no display
 		// text.
 		const text = !more || (every && through && dataless > 0)
-		const cell = readCell(document, model, r, col, slot, text)
+		const cell = readCell(document, model, r, col, slot, text, true)
 
 		if (every || through) present++
 		if (every && through) throughPresent++

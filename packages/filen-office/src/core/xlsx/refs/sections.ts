@@ -2,8 +2,9 @@ import { cellName } from "../../sheet/refs/cellRef"
 import { decodeUtf8, encodeUtf8, type XmlDocument } from "../../xml/index"
 import { axisLimit, inBand, shiftAxisSpan, shiftIndex, straddles } from "./axis"
 import { shiftSplit, shiftViewStart, viewIndex } from "./views"
-import { refuse } from "./catalogue"
+import { RefRefused, refuse } from "./catalogue"
 import { shiftAnchor } from "./anchors"
+import { FormulaShift } from "./formulas"
 import {
 	childByLocal,
 	childElements,
@@ -20,6 +21,7 @@ import {
 	type RangeAnchor,
 	type RefJob
 } from "./markup"
+import { leavesWorkbook, placeOf } from "../hyperlinks/target"
 import { parseRef } from "./sqref"
 
 // The worksheet's own sections (children of <worksheet>, ECMA-376 Part 1 §18.3.1.99) that refer to cells, each
@@ -470,6 +472,36 @@ function dataValidations(edited: Edited, root: number, job: RefJob): boolean {
 
 // --- Hyperlinks ---
 
+// A hyperlink's location after the edit; `moved` gives a place's. Where its relationship leaves the workbook (`targets`, a
+// job's linkTargets; any relationship when they are not known) the location is a place in that target (a web address's
+// fragment, a cell of another workbook), never one of this workbook, and stays. The link goes on without a relationship
+// that held the place itself, or that repeated it and would now read as leaving the workbook.
+export function moveLocation(
+	{ document, editor }: Edited,
+	hyperlink: number,
+	targets: ReadonlyMap<string, string> | undefined,
+	moved: (location: string) => string
+): boolean {
+	const id = document.attributes(hyperlink).find(({ name, value }) => name.endsWith(":id") && value !== "")
+	const target = id === undefined ? undefined : targets?.get(id.value)
+	const written = document.attribute(hyperlink, "location")
+	const location = placeOf(target, written) ?? ""
+
+	if (location === "") return false
+
+	if (id !== undefined && (targets === undefined || leavesWorkbook(target, location))) return false
+
+	const next = moved(location)
+
+	if (next === location) return false
+
+	editor.setAttribute(hyperlink, "location", next)
+
+	if (id !== undefined && (written === undefined || leavesWorkbook(target, next))) editor.removeAttribute(hyperlink, id.name)
+
+	return true
+}
+
 function hyperlinks(edited: Edited, root: number, job: RefJob): boolean {
 	const { left, dropped } = filterChildren(edited, root, "hyperlink", node => {
 		const range = parseRef(edited.document.attribute(node, "ref") ?? "")
@@ -478,14 +510,9 @@ function hyperlinks(edited: Edited, root: number, job: RefJob): boolean {
 		if (job.shift?.band !== undefined && range !== null && straddles(range, job.shift)) refuse("structureLocked", "hyperlinks")
 		if (!shiftRefAttribute(edited, node, "ref", job, "hyperlinks")) return true
 
-		const location = edited.document.attribute(node, "location") ?? ""
-		const sheet = job.sheetLocation?.(location) ?? null
+		const moved = (location: string): string => job.sheetLocation?.(location) ?? job.formulas.shift(location, job.own)
 
-		if (sheet === null) shiftFormulaAttribute(edited, node, "location", job, "hyperlinks", null)
-		else if (sheet !== location) {
-			job.touch("hyperlinks")
-			edited.editor.setAttribute(node, "location", sheet)
-		}
+		if (moveLocation(edited, node, job.linkTargets, moved)) job.touch("hyperlinks")
 
 		return false
 	})
@@ -640,6 +667,35 @@ function sparklineGroups(edited: Edited, groups: number, job: RefJob): boolean {
 	})
 
 	return kept.left > 0 || kept.dropped === 0
+}
+
+// An extLst with the ranges its sparklines plot (date axes included) naming the sheet `to` where they name `from`,
+// every other extension as written; markup that does not read is given back as it is.
+export function renameSheetInSparklines(markup: string, from: string, to: string): string {
+	const formulas = new FormulaShift({ kind: "renameSheet", target: from, name: to })
+
+	if (!markup.includes("sparklineGroup") || !formulas.markupMayChange(markup, null)) return markup
+
+	const job: RefJob = { own: null, shift: null, formulas, touch: () => undefined }
+
+	try {
+		const edited = editMarkup(encodeUtf8(markup), "section extLst")
+		const { document, editor } = edited
+
+		for (const ext of childElements(document, document.documentElement())) {
+			if ((document.attribute(ext, "uri") ?? "").toUpperCase() !== EXT_SPARKLINE_GROUPS.toUpperCase()) continue
+
+			const groups = document.firstChildElement(ext)
+
+			if (groups >= 0) sparklineGroups(edited, groups, job)
+		}
+
+		return editor.changed ? decodeUtf8(editor.serialize()) : markup
+	} catch (error) {
+		if (error instanceof RefRefused) return markup
+
+		throw error
+	}
 }
 
 function extLst(edited: Edited, root: number, job: RefJob): boolean {

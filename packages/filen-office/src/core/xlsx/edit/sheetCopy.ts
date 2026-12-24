@@ -30,22 +30,24 @@ import { RefRefused } from "../refs/catalogue"
 import { FormulaShift } from "../refs/formulas"
 import { rewriteChart } from "../refs/parts"
 import { lastSegment, nameWithFormula } from "../refs/plan"
+import { renameSheetInSparklines } from "../refs/sections"
 import { liveRelationships, refState } from "../refs/state"
 import { renameTables } from "../refs/structured"
 import { tableName, tablePart } from "../refs/tables"
 import { relationshipType } from "../write/index"
 import { OWN_SHEET_SECTIONS } from "../write/sheet"
 import type { XlsxDocument } from "./document"
+import { copyAdvancedFilter } from "./filter"
 import { reportLogged } from "./format"
 import { CellLog } from "./history"
-import { newSheetPart, relativeTarget, sheetNameRefusal } from "./structure-basic"
+import { engineBeforeOrder, newSheetPart, relativeTarget, sheetNameRefusal } from "./structure-basic"
 
 // A sheet duplicated (Excel's "Move or Copy" with "Create a copy"): its cells, formats, sizes, merges, views,
-// protection, conditional formats, validations, hyperlinks and page setup, with its drawings (charts reading the
-// copy, as Excel retargets them), notes and tables (new unique names; the copy's structured references follow) as
-// parts of its own, and its local names copied to it. Formulas naming the source sheet keep naming it, as in
-// Excel. What cannot be cloned is refused, naming it: pivot tables, slicers, timelines, threaded comments, form
-// controls, embedded objects and named sheet views.
+// protection, filters, conditional formats, validations, hyperlinks, sparklines (over the copy's own cells) and page
+// setup, with its drawings (charts reading the copy, as Excel retargets them), notes and tables (new unique names; the
+// copy's structured references follow) as parts of its own, and its local names copied to it. Formulas naming the
+// source sheet keep naming it, as in Excel. What cannot be cloned is refused, naming it: pivot tables, slicers,
+// timelines, threaded comments, form controls, embedded objects and named sheet views.
 
 declare module "../../sheet/protocol" {
 	interface SheetCommandMap {
@@ -534,6 +536,8 @@ export async function duplicateSheet(
 		throw error
 	}
 
+	await engineBeforeOrder(document, changes)
+
 	// The copy's cells, rows and formulas: the source's blocks cloned array by array (new rows, no source spans),
 	// its own strings and formula records re-made, cells carrying markup the model does not carrying it on.
 	const sourceStore = model.store as SheetStore
@@ -660,6 +664,8 @@ export async function duplicateSheet(
 			let next = freshUids(remapIds(markup, ids, prefixes), uids)
 
 			if (section === "sheetPr") next = next.replace(/\scodeName\s*=\s*"[^"]*"/, "")
+			// A sparkline names its sheet in every range, its own sheet's too.
+			if (section === "extLst") next = renameSheetInSparklines(next, source.name, name)
 
 			copied.push({ name: section, markup: next, own })
 		}
@@ -711,11 +717,21 @@ export async function duplicateSheet(
 		copied.fitToPage = model.fitToPage
 	}
 
+	// Whether a filter hides rows, false too where the source was cleared: the sheetPr copied may say otherwise.
+	if (model.filterMode !== undefined) {
+		const copied: XlsxSheetModel = copy
+
+		copied.filterMode = model.filterMode
+	}
+
+	copyAdvancedFilter(model, copy)
+
 	for (const section of copied) {
 		const writer = section.own ? OWN_SHEET_SECTIONS.get(section.name) : undefined
 
 		if (writer !== undefined) {
-			const written = writer(copy, encodeUtf8(section.markup), copy.prefix)
+			// A section an edit added has no markup as read.
+			const written = writer(copy, section.markup === "" ? null : encodeUtf8(section.markup), copy.prefix)
 
 			section.markup = written === null ? "" : decodeUtf8(written)
 		}
@@ -830,17 +846,21 @@ export async function duplicateSheet(
 		sink.sheets()
 	}
 	// The copy put into the live engine in place where the workbook's order has it, its cells and names given: what that
-	// recalculates elsewhere (INDIRECT naming it, 3-D spans across it) logged the first time, put back from the log after.
+	// recalculates elsewhere (INDIRECT naming it, 3-D spans across it) logged the first time an engine did, put back from
+	// the log after.
 	const log = new CellLog()
 	let logged = false
 	const engineAdd = async (sink: SheetChangeSink): Promise<void> => {
-		const moved = await document.insertEngineSheet(id)
+		// The results put back before the engine's are compared with them (syncEngine, not storing).
+		if (logged) log.restore(document.restoreCell, "after")
 
-		if (moved !== null)
+		const moved = await document.insertEngineSheet(id, clock)
+
+		const synced =
+			moved !== null &&
 			document.syncEngine(names.before, new Map([[id, document.sheetCells(id)]]), logged ? null : log, sink, moved, !logged)
 
-		if (logged) log.restore(document.restoreCell, "after")
-		else {
+		if (synced && !logged) {
 			log.seal((s, r, c) => document.state(s, r, c))
 			logged = true
 		}
@@ -879,12 +899,16 @@ export async function duplicateSheet(
 			document.structureChanged()
 			await document.loadTables()
 
-			// Out of the live engine in place with its names; what the log holds of what that recalculates as it was.
-			const removed = await document.removeEngineSheet(id)
-
-			if (removed !== null) document.syncEngine(names.after, new Map(), null, sink, removed, false)
-
+			// What the log holds of what the copy recalculated is as it was before the engine's results are compared with it
+			// (syncEngine, not storing).
 			log.restore(document.restoreCell, "before")
+
+			// Out of the live engine in place with its names: what that recalculates is stored where no engine logged the
+			// copy.
+			const removed = await document.removeEngineSheet(id, clock)
+
+			if (removed !== null) document.syncEngine(names.after, new Map(), null, sink, removed, !logged)
+
 			reportLogged(log, sink, "content")
 			sink.sheets()
 		},

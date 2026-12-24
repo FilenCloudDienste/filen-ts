@@ -76,7 +76,9 @@ describe("editing a link to a place in the workbook", () => {
 		["Totals", "Totals"],
 		[" #Totals", "Totals"],
 		["Umsätze", "Umsätze"],
-		["_xlnm.Print_Area", "_xlnm.Print_Area"]
+		["_xlnm.Print_Area", "_xlnm.Print_Area"],
+		["YTD2024", "YTD2024"],
+		["Two!Local", "Two!Local"]
 	])("keeps the defined name %s", (location, name) => {
 		expect(editTooltip(location)).toEqual({
 			reference: name,
@@ -90,6 +92,14 @@ describe("editing a link to a place in the workbook", () => {
 			reference: "B5:C6",
 			sheet: "Two",
 			request: { target: { location: "Two!B5:C6" }, text: undefined, tooltip: "My tip" }
+		})
+	})
+
+	it("shows whole columns as a reference writes them", () => {
+		expect(editTooltip("Two!$B:$B", { sheet: 2, range: { startRow: 0, startCol: 1, endRow: 1_048_575, endCol: 1 } })).toEqual({
+			reference: "B:B",
+			sheet: "Two",
+			request: { target: { location: "Two!B:B" }, text: undefined, tooltip: "My tip" }
 		})
 	})
 

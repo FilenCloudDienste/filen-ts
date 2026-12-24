@@ -134,7 +134,8 @@ describe("the filter menu", () => {
 			orientation: "rows",
 			header: true,
 			caseSensitive: false,
-			keys: [{ index: 1, descending: false, by: { kind: "cellColor", color: null } }]
+			keys: [{ index: 1, descending: false, by: { kind: "cellColor", color: null } }],
+			filtered: true
 		})
 	})
 
@@ -284,7 +285,8 @@ describe("the filter menu", () => {
 			orientation: "rows",
 			header: true,
 			caseSensitive: false,
-			keys: [{ index: 1, descending: true }]
+			keys: [{ index: 1, descending: true }],
+			filtered: true
 		})
 
 		cleanup()

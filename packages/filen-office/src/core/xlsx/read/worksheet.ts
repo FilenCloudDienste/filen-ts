@@ -136,7 +136,7 @@ const CELLS_PER_STEP = 8192
 const SECTIONS_PER_STEP = 256
 const TAGS_PER_STEP = 16_384
 // Elements a section the model parses into a tree may hold (sheetPr, sheetFormatPr, sheetViews, sheetProtection
-// hold a few each); cols and mergeCells are counted against their own caps.
+// hold a few each); columns, merges, links, validations and conditional formats are counted against their own caps.
 const MAX_TREE_ELEMENTS = 65_536
 const TREE_SECTIONS: ReadonlySet<string> = new Set(["sheetPr", "sheetFormatPr", "sheetViews", "sheetProtection"])
 
@@ -168,8 +168,14 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 	let reader: SheetDataReader | null = null
 	let rootEnd = rootOpenEnd
 	let at = rootOpenEnd
-	let colElements = 0
-	let mergeElements = 0
+	// What the sections of a name may still hold, over all of them.
+	const capped = new Map([
+		["cols", { left: SHEET_MAX_COLS, what: "column ranges" }],
+		["mergeCells", { left: limits.maxMerges, what: "merged ranges" }],
+		["hyperlinks", { left: limits.maxSheetLinks, what: "hyperlinks" }],
+		["dataValidations", { left: limits.maxSheetRuleElements, what: "dataValidations elements" }],
+		["conditionalFormatting", { left: limits.maxSheetRuleElements, what: "conditionalFormatting elements" }]
+	])
 	// Counted, and checked against the caps, before the section is copied.
 	const admit = (): void => {
 		if (sections.length >= limits.maxSections) throw new XlsxReadError("tooLarge", "The sheet holds more sections than the limit", part)
@@ -247,16 +253,10 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 				admit()
 
 				// The section's elements below its own (what its tree would hold), refused past their cap as soon as
-				// they pass it: one range per column at most, the merges the sheet may hold, a few in the others the
-				// model parses.
-				const cap =
-					sectionName === "cols"
-						? SHEET_MAX_COLS - colElements
-						: sectionName === "mergeCells"
-							? limits.maxMerges - mergeElements
-							: TREE_SECTIONS.has(sectionName)
-								? MAX_TREE_ELEMENTS
-								: Number.POSITIVE_INFINITY
+				// they pass it: one range per column at most, the merges, links and rules the sheet may hold, a few in
+				// the others the model parses.
+				const counted = capped.get(sectionName)
+				const cap = counted?.left ?? (TREE_SECTIONS.has(sectionName) ? MAX_TREE_ELEMENTS : Number.POSITIVE_INFINITY)
 				let end: number
 
 				scanner.elements = 0
@@ -265,16 +265,8 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 				for (;;) {
 					end = scanner.walk(TAGS_PER_STEP)
 
-					if (scanner.elements - 1 > cap) {
-						const what =
-							sectionName === "cols"
-								? "column ranges"
-								: sectionName === "mergeCells"
-									? "merged ranges"
-									: `${sectionName} elements`
-
-						throw new XlsxReadError("tooLarge", `Too many ${what}`, part)
-					}
+					if (scanner.elements - 1 > cap)
+						throw new XlsxReadError("tooLarge", `Too many ${counted?.what ?? `${sectionName} elements`}`, part)
 
 					if (end >= 0) break
 					if (options.signal?.aborted === true) throw new XlsxReadError("aborted", "Reading was aborted", part)
@@ -283,13 +275,9 @@ async function readSheet(input: Uint8Array, options: WorksheetReadOptions, lease
 
 				const inner = scanner.elements - 1
 
-				if (sectionName === "cols") {
-					colElements += inner
-					lease?.take("colRanges", inner)
-				} else if (sectionName === "mergeCells") {
-					mergeElements += inner
-					lease?.take("merges", inner)
-				}
+				if (counted !== undefined) counted.left -= inner
+				if (sectionName === "cols") lease?.take("colRanges", inner)
+				else if (sectionName === "mergeCells") lease?.take("merges", inner)
 
 				sections.push({ name: sectionName, start: lt, end, bytes: bytes.slice(lt, end) })
 				at = end

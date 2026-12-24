@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest"
-import { CellFlag } from "../core/sheet/protocol"
+import { CellFlag, SHEET_MAX_ROWS, type SheetRange } from "../core/sheet/protocol"
 import { hyperlinkArguments, stringLiteral } from "../core/xlsx/hyperlinks/location"
 import { subtract } from "../core/xlsx/hyperlinks/links"
 import { SML, buildFixture, firstTile, savedBytes, tileEntry } from "./sheetSessionFixtures"
-import { changeOf, entries, openAnnotated, range, refusalOf } from "./sheetNotesFixtures"
+import { changeOf, entries, openAnnotated, range, refusalOf, settle } from "./sheetNotesFixtures"
+import { TYPES, relationship } from "./xlsxRefsFixtures"
 
 // Hyperlinks: their flag, where they go (external targets, places in the workbook, HYPERLINK formulas), and their
 // edits through the hyperlinks section and external relationships, saved through the gate.
@@ -338,6 +339,10 @@ describe("hyperlinks", () => {
 		expect(hyperlinkArguments("_xlfn.HYPERLINK({1,2})")).toEqual(["{1,2}"])
 		expect(hyperlinkArguments('HYPERLINK("a")&"b"')).toBeNull()
 		expect(hyperlinkArguments("SUM(A1)")).toBeNull()
+		expect(hyperlinkArguments("HYPERLINK(Table1[[#This Row],[URL]])")).toEqual(["Table1[[#This Row],[URL]]"])
+		expect(hyperlinkArguments("HYPERLINK( 'My, Data'!A1 , \"Open\" )")).toEqual(["'My, Data'!A1", '"Open"'])
+		expect(hyperlinkArguments("=HYPERLINK('Plan (old'!A1,\"Open\") ")).toEqual(["'Plan (old'!A1", '"Open"'])
+		expect(hyperlinkArguments("HYPERLINK('It''s, x'!A1)&\"b\"")).toBeNull()
 		expect(stringLiteral('"say ""hi"""')).toBe('say "hi"')
 		expect(stringLiteral("A1")).toBeNull()
 		expect(subtract(range(0, 0, 4, 4), range(1, 1, 2, 2))).toEqual([
@@ -346,5 +351,285 @@ describe("hyperlinks", () => {
 			range(1, 0, 2, 0),
 			range(1, 3, 2, 4)
 		])
+	})
+})
+
+// A sheet of one linked cell a row, and the sheets and names the links are to.
+const linked = (locations: readonly string[]): Uint8Array =>
+	buildFixture({
+		sheets: [
+			{
+				name: "One",
+				body: `<sheetData/><hyperlinks>${locations.map((location, k) => `<hyperlink ref="A${String(k + 1)}" location="${location}"/>`).join("")}</hyperlinks>`
+			},
+			{ name: "Two", body: "<sheetData/>" },
+			{ name: "My Sheet", body: "<sheetData/>" }
+		],
+		workbookTail:
+			"<definedNames>" +
+			'<definedName name="_xlnm.Print_Area" localSheetId="1">Two!$A$1:$C$3</definedName>' +
+			'<definedName name="Local" localSheetId="0">One!$C$5</definedName>' +
+			'<definedName name="Total">Two!$D$4</definedName>' +
+			'<definedName name="Whole">Two!$B:$B</definedName>' +
+			'<definedName name="YTD2024">Two!$C$7</definedName>' +
+			"</definedNames>"
+	})
+
+describe("a place in the workbook", () => {
+	const ROWS = 1_048_575
+	const COLS = 16_383
+
+	it("is whole columns and rows, a sheet's own name, and a built-in name as Excel shows it", async () => {
+		const places: readonly (readonly [string, number, ReturnType<typeof range> | null])[] = [
+			["Two!B:B", 1, range(0, 1, ROWS, 1)],
+			["Two!$C:$B", 1, range(0, 1, ROWS, 2)],
+			["3:3", 0, range(2, 0, 2, COLS)],
+			["Whole", 1, range(0, 1, ROWS, 1)],
+			["One!Local", 0, range(4, 2)],
+			["one!LOCAL", 0, range(4, 2)],
+			["Two!Print_Area", 1, range(0, 0, 2, 2)],
+			["Two!_xlnm.Print_Area", 1, range(0, 0, 2, 2)],
+			// The name is not that sheet's own.
+			["Two!Local", 1, null],
+			["Two!Total", 1, null],
+			["Two!0:3", 1, null],
+			["Two!B:3", 1, null],
+			// As written by other programs.
+			["My Sheet!A2", 2, range(1, 0)],
+			["#Two!A2", 1, range(1, 0)]
+		]
+		const { session, sheets } = await openAnnotated(linked(places.map(([location]) => location)))
+
+		for (const [row, [location, sheet, expected]] of places.entries())
+			expect((await session.query("link.get", { sheet: sheets[0] ?? 0, row, col: 0 }))?.place, location).toEqual(
+				expected === null ? null : { sheet: sheets[sheet], range: expected }
+			)
+
+		session.close()
+	})
+
+	it("ends at the sheet's last cell: text past it is a name or nothing", async () => {
+		const { session, sheets } = await openAnnotated(linked(["YTD2024", "Two!ZZZ1", "Two!A2000000", "Two!XFE:XFE", "Two!XFD1048576"]))
+		const sheet = sheets[0] ?? 0
+		const place = async (row: number) => (await session.query("link.get", { sheet, row, col: 0 }))?.place
+
+		expect(await place(0)).toEqual({ sheet: sheets[1], range: range(6, 2) })
+		expect(await place(1)).toBeNull()
+		expect(await place(2)).toBeNull()
+		expect(await place(3)).toBeNull()
+		expect(await place(4)).toEqual({ sheet: sheets[1], range: range(ROWS, COLS) })
+
+		for (const location of ["Two!ZZZ1", "Two!A2000000", "ZZZ1"])
+			expect(
+				refusalOf(await session.command({ type: "link.set", sheet, ranges: [range(9, 0)], target: { location } })),
+				location
+			).toBe("linkTarget")
+
+		for (const location of ["Two!B:B", "One!Local"])
+			changeOf(await session.command({ type: "link.set", sheet, ranges: [range(9, 0)], target: { location } }))
+
+		session.close()
+	})
+})
+
+describe("a web link whose fragment is its location", () => {
+	const TARGETS: readonly (readonly [string, string, string])[] = [
+		["https://example.com/page", "section", "https://example.com/page#section"],
+		// One that reads as a cell or a name of the workbook.
+		["https://example.com/page", "A1", "https://example.com/page#A1"],
+		["https://example.com/page", "Target", "https://example.com/page#Target"],
+		["https://example.com/page", "#top", "https://example.com/page#top"],
+		["https://example.com/page", "my part", "https://example.com/page#my%20part"],
+		["https://example.com/page", "", "https://example.com/page"],
+		["https://example.com/page#a", "b", "https://example.com/page#a"]
+	]
+	// Relationships that repeat the link's own location.
+	const REPEATED: readonly (readonly [string, SheetRange])[] = [
+		["Target", range(3, 2)],
+		["One!Target", range(3, 2)],
+		["One!Own.Name", range(4, 2)],
+		["B5", range(4, 1)],
+		["B5:B5", range(4, 1)],
+		["One!B:B", { startRow: 0, startCol: 1, endRow: SHEET_MAX_ROWS - 1, endCol: 1 }],
+		["B:B", { startRow: 0, startCol: 1, endRow: SHEET_MAX_ROWS - 1, endCol: 1 }]
+	]
+	const fixture = buildFixture({
+		sheets: [
+			{
+				name: "One",
+				body: `<sheetData/><hyperlinks>${REPEATED.map(
+					([target], k) => `<hyperlink ref="C${String(k + 1)}" r:id="rId${String(k + 50)}" location="${target}"/>`
+				).join("")}${TARGETS.map(
+					([, location], k) => `<hyperlink ref="A${String(k + 1)}" r:id="rId${String(k + 1)}" location="${location}"/>`
+				).join(
+					""
+				)}<hyperlink ref="B1" r:id="rId99" location="B3"/><hyperlink ref="B2" r:id="rId98" location="B4"/><hyperlink ref="B3" r:id="rId97" location="One!B5"/></hyperlinks>`,
+				rels:
+					REPEATED.map(
+						([target], k) =>
+							`<Relationship Id="rId${String(k + 50)}" Type="${R}/hyperlink" Target="${target}" TargetMode="External"/>`
+					).join("") +
+					TARGETS.map(
+						([target], k) =>
+							`<Relationship Id="rId${String(k + 1)}" Type="${R}/hyperlink" Target="${target}" TargetMode="External"/>`
+					).join("") +
+					`<Relationship Id="rId98" Type="${R}/hyperlink" Target="#B4" TargetMode="External"/><Relationship Id="rId97" Type="${R}/hyperlink" Target="One!B5" TargetMode="External"/>`
+			}
+		],
+		workbookTail:
+			'<definedNames><definedName name="Own.Name" localSheetId="0">One!$C$5</definedName><definedName name="Target">One!$C$4</definedName>' +
+			'<definedName name="Target" localSheetId="0">One!$C$4</definedName></definedNames>'
+	})
+
+	it("goes to the address with its fragment", async () => {
+		const { session, sheets } = await openAnnotated(fixture)
+		const sheet = sheets[0] ?? 0
+
+		for (const [row, [, location, url]] of TARGETS.entries())
+			expect(await session.query("link.get", { sheet, row, col: 0 }), location).toMatchObject({ url, location: null, place: null })
+
+		session.close()
+	})
+
+	it("stays a place where its relationship is missing or names this workbook", async () => {
+		const { session, sheets } = await openAnnotated(fixture)
+		const sheet = sheets[0] ?? 0
+
+		expect(await session.query("link.get", { sheet, row: 0, col: 1 })).toMatchObject({
+			url: null,
+			location: "B3",
+			place: { sheet, range: range(2, 1) }
+		})
+		expect(await session.query("link.get", { sheet, row: 1, col: 1 })).toMatchObject({
+			url: null,
+			place: { sheet, range: range(3, 1) }
+		})
+		expect(await session.query("link.get", { sheet, row: 2, col: 1 })).toMatchObject({
+			url: null,
+			place: { sheet, range: range(4, 1) }
+		})
+
+		for (const [row, [location, at]] of REPEATED.entries())
+			expect(await session.query("link.get", { sheet, row, col: 2 }), location).toMatchObject({
+				url: null,
+				location,
+				place: { sheet, range: at }
+			})
+
+		session.close()
+	})
+
+	it("is an address where its relationship and location are the same one", async () => {
+		const url = "https://example.com/page"
+		const { session, sheets } = await openAnnotated({
+			sheets: [
+				{
+					name: "One",
+					body: `<sheetData/><hyperlinks><hyperlink ref="A1" r:id="rId1" location="${url}"/></hyperlinks>`,
+					rels: `<Relationship Id="rId1" Type="${R}/hyperlink" Target="${url}" TargetMode="External"/>`
+				}
+			]
+		})
+
+		expect(await session.query("link.get", { sheet: sheets[0] ?? 0, row: 0, col: 0 })).toMatchObject({
+			url,
+			location: null,
+			place: null
+		})
+		session.close()
+	})
+
+	it("is a place its relationship alone names", async () => {
+		const { session, sheets } = await openAnnotated({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData/><hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks>',
+					rels: `<Relationship Id="rId1" Type="${R}/hyperlink" Target="#Two!B5" TargetMode="External"/>`
+				},
+				{ name: "Two", body: "<sheetData/>" }
+			]
+		})
+
+		expect(await session.query("link.get", { sheet: sheets[0] ?? 0, row: 0, col: 0 })).toMatchObject({
+			url: null,
+			location: "Two!B5",
+			place: { sheet: sheets[1], range: range(4, 1) }
+		})
+		session.close()
+	})
+})
+
+describe("a HYPERLINK formula", () => {
+	const text = (ref: string, value: string): string => `<c r="${ref}" t="inlineStr"><is><t>${value}</t></is></c>`
+	const formula = (ref: string, content: string, value: string): string => `<c r="${ref}" t="str"><f>${content}</f><v>${value}</v></c>`
+
+	it("goes to the address its row of a table holds, with a friendly name or without", async () => {
+		const { session, sheets } = await openAnnotated({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData><row r="1">${["URL, x", "Open", "Name"].map((name, k) => text(`${"ABC"[k] ?? ""}1`, name)).join("")}</row>` +
+						[2, 3]
+							.map(
+								row =>
+									`<row r="${String(row)}">${text(`A${String(row)}`, `https://example.com/${String(row)}`)}` +
+									`${formula(`B${String(row)}`, "HYPERLINK(Links[[#This Row],[URL, x]])", `https://example.com/${String(row)}`)}` +
+									`${formula(`C${String(row)}`, 'HYPERLINK(Links[[#This Row],[URL, x]],"Open")', "Open")}</row>`
+							)
+							.join("") +
+						`<row r="5">${formula("A5", 'HYPERLINK(Links[[#This Row],[URL, x]],"Open")', "#VALUE!")}</row></sheetData>` +
+						'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				"xl/tables/table1.xml": {
+					text:
+						`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="${SML}" id="1" name="Links" displayName="Links" ref="A1:C3"><autoFilter ref="A1:C3"/>` +
+						'<tableColumns count="3"><tableColumn id="1" name="URL, x"/><tableColumn id="2" name="Open"/><tableColumn id="3" name="Name"/></tableColumns></table>',
+					type: TYPES.table
+				}
+			}
+		})
+		const sheet = sheets[0] ?? 0
+
+		await settle()
+
+		for (const row of [1, 2])
+			for (const col of [1, 2])
+				expect(await session.query("link.get", { sheet, row, col })).toMatchObject({
+					url: `https://example.com/${String(row + 1)}`,
+					formula: true
+				})
+
+		// Past the table's rows.
+		expect(await session.query("link.get", { sheet, row: 4, col: 0 })).toBeNull()
+		session.close()
+	})
+
+	it("goes to the address on a sheet whose name holds a comma, a parenthesis or a letter past ASCII", async () => {
+		const target = (value: string): string => `<sheetData><row r="1">${text("A1", value)}</row></sheetData>`
+		const { session, sheets } = await openAnnotated({
+			sheets: [
+				{
+					name: "One",
+					body:
+						`<sheetData><row r="1">${formula("A1", "HYPERLINK('My, Data'!A1,\"Open\")", "Open")}` +
+						`${formula("B1", "HYPERLINK('Plan (old'!A1,\"Open\")", "Open")}` +
+						`${formula("C1", 'HYPERLINK(Übersicht!A1,"Open")', "Open")}</row></sheetData>`
+				},
+				{ name: "My, Data", body: target("https://example.com/a") },
+				{ name: "Plan (old", body: target("https://example.com/b") },
+				{ name: "Übersicht", body: target("https://example.com/c") }
+			]
+		})
+
+		await settle()
+		expect(await session.query("link.get", { sheet: sheets[0] ?? 0, row: 0, col: 0 })).toMatchObject({ url: "https://example.com/a" })
+		expect(await session.query("link.get", { sheet: sheets[0] ?? 0, row: 0, col: 1 })).toMatchObject({ url: "https://example.com/b" })
+		expect(await session.query("link.get", { sheet: sheets[0] ?? 0, row: 0, col: 2 })).toMatchObject({ url: "https://example.com/c" })
+		session.close()
 	})
 })

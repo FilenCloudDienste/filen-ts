@@ -432,6 +432,18 @@ export function readXf(document: XmlDocument, node: number, styleRecord: boolean
 	return xf
 }
 
+// A differential format's fill: colours with no pattern named are a solid fill's ([MS-OI29500] §2.1.680), and
+// patternType="none" is no fill whatever colours are left in it. A cell's fill without a pattern named is none.
+function readDxfFill(document: XmlDocument, node: number): XlsxFill {
+	const fill = readFill(document, node)
+
+	if (fill.kind !== "pattern" || (fill.fg === undefined && fill.bg === undefined)) return fill
+
+	return document.attribute(childByLocal(document, node, "patternFill"), "patternType") === undefined
+		? { ...fill, pattern: "solid" }
+		: fill
+}
+
 export function readDxf(document: XmlDocument, node: number): XlsxDxf {
 	const dxf: Mutable<XlsxDxf> = {}
 
@@ -444,7 +456,7 @@ export function readDxf(document: XmlDocument, node: number): XlsxDxf {
 				dxf.numFmt = { id: intAttribute(document, child, "numFmtId", 0), code: document.attribute(child, "formatCode") ?? "" }
 				break
 			case "fill":
-				dxf.fill = readFill(document, child)
+				dxf.fill = readDxfFill(document, child)
 				break
 			case "alignment":
 				dxf.alignment = readAlignment(document, child)

@@ -595,6 +595,13 @@ async function prepareCells(
 					}
 				}
 
+				// A number past a double, which OpenDocument reads as no value: the error it is shown as.
+				if (cellKind === CellKind.NUMBER && !Number.isFinite(value)) {
+					value = store.strings.intern("#NUM!")
+					cellKind = CellKind.ERROR
+					changed = true
+				}
+
 				let formula = id
 
 				if (id >= 0) {

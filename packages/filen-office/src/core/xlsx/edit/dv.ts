@@ -6,7 +6,7 @@ import { X14_NS, XM_NS } from "../../sheet/cf/rules"
 import type { SheetValidationRule } from "../../sheet/dv/xlsx"
 import { unwritableText } from "../../sheet/numfmt/edit"
 import { delocalizeFormula } from "../../sheet/input/locale"
-import { formulaTranslator, wellFormedFormula } from "../../sheet/refs/formulaRefs"
+import { ruleFormulaAt, wellFormedFormula } from "../../sheet/refs/formulaRefs"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, XmlEditor, type XmlDocument } from "../../xml/index"
 import { childByLocal, childElements } from "../read/styleRecords"
 import { XlsxSheet } from "../read/worksheet"
@@ -75,13 +75,13 @@ export function anchorOf(ranges: readonly SheetRange[]): { readonly row: number;
 	return { row: minOf(ranges.map(range => range.startRow)), col: minOf(ranges.map(range => range.startCol)) }
 }
 
-// A formula written for one cell, written again for another.
+// A rule's formula written for one cell, written again for another.
 export function moved(
 	formula: string,
 	from: { readonly row: number; readonly col: number },
 	to: { readonly row: number; readonly col: number }
 ): string {
-	return formulaTranslator(formula)(to.row - from.row, to.col - from.col)
+	return ruleFormulaAt(formula, to.row - from.row, to.col - from.col)
 }
 
 // Rewrites a validation's ranges (and its formulas for a new first cell); false when none is left.
@@ -180,6 +180,8 @@ function extSection(markup: string, cuts: readonly SheetRange[], added: readonly
 		}
 
 		const section = childByLocal(document, ext, "dataValidations")
+		// Rules left without cells: removed one by one only where the ext around them stays.
+		const emptied: number[] = []
 		let count = 0
 
 		for (const node of section < 0 ? [] : childElements(document, section)) {
@@ -188,7 +190,7 @@ function extSection(markup: string, cuts: readonly SheetRange[], added: readonly
 			const sqref = childByLocal(document, node, "sqref")
 
 			if (cutRule(document, editor, node, sqref < 0 ? null : sqref, cuts)) count++
-			else editor.remove(node)
+			else emptied.push(node)
 		}
 
 		if (!placed) {
@@ -208,6 +210,8 @@ function extSection(markup: string, cuts: readonly SheetRange[], added: readonly
 		if (count === 0) {
 			editor.remove(ext)
 		} else {
+			for (const node of emptied) editor.remove(node)
+
 			editor.setAttribute(section, "count", String(count))
 			extensions++
 		}

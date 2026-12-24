@@ -6,9 +6,12 @@ import { bytesSource } from "../core/opc/index"
 import { openXlsx } from "../core/xlsx/read/index"
 import { CORPUS_DIR } from "./corpusDir"
 import { OpenXmlSdk, openXmlSdkMissing, sdkErrorCounts } from "./oracles/openXmlSdk"
-import { parts } from "./xlsxWriteFixtures"
-import { cells, firstTile, openFixture, savedBytes, tileEntry, changeOf } from "./sheetSessionFixtures"
-import { R, TYPES, relationship } from "./xlsxRefsFixtures"
+import type { SheetReadSource } from "../core/sheet/protocol"
+import type { SheetSession } from "../core/sheet/session"
+import type { XlsxDocument } from "../core/xlsx/edit/document"
+import { parts, type Fixture } from "./xlsxWriteFixtures"
+import { SML, cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
+import { R, TYPES, X14, XM, relationship } from "./xlsxRefsFixtures"
 
 // Sheets duplicated: cells, formats, sections, local names, and the parts cloned for the copy (drawings with their
 // charts retargeted, notes, tables under new names), each save passing the gate and reading back.
@@ -675,4 +678,264 @@ describe.skipIf(openXmlSdkMissing() !== undefined)("sheet session: duplicated sh
 				session.close()
 			}
 		})
+})
+
+describe("sheet session: a filtered sheet duplicated", () => {
+	const shared = (index: number): string => `t="s"><v>${String(index)}</v></c>`
+	const fixture = (hidden: boolean): Fixture => ({
+		sheets: [
+			{
+				name: "Data",
+				body:
+					`${hidden ? '<sheetPr filterMode="1"/>' : ""}<sheetData><row r="1"><c r="A1" ${shared(0)}<c r="C1" ${shared(0)}` +
+					`<c r="E1"><f>SUBTOTAL(9,A2:A6)</f><v>${hidden ? "9" : "15"}</v></c></row>` +
+					[1, 2, 3, 4, 5]
+						.map(
+							value =>
+								`<row r="${String(value + 1)}"${hidden && value < 4 ? ' hidden="1"' : ""}><c r="A${String(value + 1)}"><v>${String(value)}</v></c>` +
+								`${value === 1 ? `<c r="C2" ${shared(1)}` : ""}</row>`
+						)
+						.join("") +
+					"</sheetData>"
+			}
+		],
+		sharedStrings: `<sst xmlns="${SML}" count="3" uniqueCount="2"><si><t>Num</t></si><si><t>&gt;3</t></si></sst>`,
+		...(hidden && {
+			workbookTail:
+				'<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Data!$A$1:$A$6</definedName>' +
+				'<definedName name="_xlnm.Criteria" localSheetId="0">Data!$C$1:$C$2</definedName></definedNames>'
+		})
+	})
+	const list = { startRow: 0, startCol: 0, endRow: 5, endCol: 0 }
+	const values = { ...list, startRow: 1 }
+
+	it("is filtered as the source is: its subtotals, hidden cells and Clear", async () => {
+		const { session, info } = await openFixture(fixture(false))
+		const sheet = info.sheets[0]!.id
+
+		changeOf(
+			await session.command({
+				type: "filter.advanced",
+				sheet,
+				range: list,
+				criteria: { sheet, range: { startRow: 0, startCol: 2, endRow: 1, endCol: 2 } },
+				unique: false
+			})
+		)
+
+		const copy = changeOf(await session.command({ type: "sheet.duplicate", sheet })).sheets?.[1]?.id ?? -1
+
+		expect(tileEntry(await firstTile(session, copy), 0, 4)?.text).toBe("9")
+		expect((await session.layout(copy)).extensions?.filters?.advanced).toEqual(list)
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"]).toContain('<sheetPr filterMode="1"/>')
+
+		// Contents cleared over the list leave the rows the filter hides.
+		changeOf(await session.command({ type: "cells.clear", sheet: copy, ranges: [values], what: "contents" }))
+		changeOf(await session.command({ type: "filter.clear", sheet: copy, row: 1, col: 0 }))
+
+		const texts = tileTexts(await firstTile(session, copy))
+
+		expect([1, 2, 3, 4, 5].map(row => texts.get(`${String(row)},0`) ?? "")).toEqual(["1", "2", "3", "", ""])
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"]).not.toMatch(/filterMode|hidden/)
+		session.close()
+	})
+
+	it("leaves repeated rows out when its unique records are filtered again", async () => {
+		const { session, info } = await openFixture(fixture(false))
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[2, 0, "1"]]) }))
+		changeOf(await session.command({ type: "filter.advanced", sheet, range: list, criteria: null, unique: true }))
+
+		const copy = changeOf(await session.command({ type: "sheet.duplicate", sheet })).sheets?.[1]?.id ?? -1
+		const total = async (): Promise<string | undefined> => tileEntry(await firstTile(session, copy), 0, 4)?.text
+
+		expect(await total()).toBe("13")
+		changeOf(await session.command({ type: "cells.set", sheet: copy, cells: cells([[5, 0, "4"]]) }))
+		changeOf(await session.command({ type: "filter.reapply", sheet: copy, row: 1, col: 0 }))
+		expect(await total()).toBe("8")
+		session.close()
+	})
+
+	it("is not filtered once the source's own filter was cleared", async () => {
+		const { session, info } = await openFixture(fixture(true))
+		const sheet = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "filter.clear", sheet, row: 1, col: 0 }))
+
+		const copy = changeOf(await session.command({ type: "sheet.duplicate", sheet })).sheets?.[1]?.id ?? -1
+
+		expect((await session.layout(copy)).extensions?.filters?.advanced).toBeUndefined()
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"]).not.toMatch(/filterMode|hidden/)
+		session.close()
+	})
+})
+
+describe("sheet session: a sheet with sparklines duplicated", () => {
+	const sparkline = (formula: string, cell: string): string =>
+		`<x14:sparkline><xm:f>${formula}</xm:f><xm:sqref>${cell}</xm:sqref></x14:sparkline>`
+	const sparklines =
+		`<ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="${X14}"><x14:sparklineGroups xmlns:xm="${XM}">` +
+		`<x14:sparklineGroup dateAxis="1"><xm:f>Jan!A2:C2</xm:f><x14:sparklines>${sparkline("Jan!A1:C1", "E1")}${sparkline("'Jan'!A2:C2", "E2")}` +
+		`${sparkline("Other!A1:C1", "E3")}${sparkline("[1]Jan!A1:C1", "E4")}${sparkline("Range", "E5")}</x14:sparklines></x14:sparklineGroup>` +
+		"</x14:sparklineGroups></ext>"
+	const formats =
+		`<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="${X14}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="${XM}">` +
+		'<x14:cfRule type="expression" priority="1" id="{00000000-0001-0000-0000-000000000000}"><xm:f>Jan!$A$1&gt;0</xm:f></x14:cfRule>' +
+		"<xm:sqref>A1</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>"
+	const unknown = '<ext uri="{11111111-2222-3333-4444-555555555555}" xmlns:q="urn:q"><q:f>Jan!A1</q:f></ext>'
+	const cellsOf = (a: number, b: number, c: number, row = 1): string =>
+		`<row r="${String(row)}"><c r="A${String(row)}"><v>${String(a)}</v></c><c r="B${String(row)}"><v>${String(b)}</v></c><c r="C${String(row)}"><v>${String(c)}</v></c></row>`
+	const fixture = (extensions: string): Fixture => ({
+		sheets: [
+			{ name: "Jan", body: `<sheetData>${cellsOf(1, 5, 3)}${cellsOf(1, 2, 3, 2)}</sheetData><extLst>${extensions}</extLst>` },
+			{ name: "Other", body: `<sheetData>${cellsOf(7, 8, 9)}</sheetData>` }
+		]
+	})
+	const points = async (session: SheetReadSource, sheet: number): Promise<number[]> => {
+		const tile = await firstTile(session, sheet)
+		const layer = tile.layers?.sparklines
+		// The first sparkline's cell, E1.
+		const at = layer === undefined ? -1 : layer.entries.indexOf(tile.positions.indexOf(4))
+
+		return layer === undefined || at < 0 ? [] : [...layer.values.slice(layer.starts[at], layer.starts[at + 1])]
+	}
+
+	it("plots the copy's own cells, ranges elsewhere and other extensions as written, through undo and redo", async () => {
+		const { session, info, bytes } = await openFixture(fixture(formats + sparklines + unknown))
+		const source = info.sheets[0]!.id
+		const copy = changeOf(await session.command({ type: "sheet.duplicate", sheet: source })).sheets?.[1]?.id ?? -1
+		const check = async (): Promise<void> => {
+			const saved = parts(await savedBytes(session))
+			const sheet = saved["xl/worksheets/sheet3.xml"] ?? ""
+
+			expect(saved["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+			expect([...sheet.matchAll(/<(?:xm|q):f>(.*?)<\/(?:xm|q):f>/g)].map(match => match[1])).toEqual([
+				"Jan!$A$1&gt;0",
+				"'Jan (2)'!A2:C2",
+				"'Jan (2)'!A1:C1",
+				"'Jan (2)'!A2:C2",
+				"Other!A1:C1",
+				"[1]Jan!A1:C1",
+				"Range",
+				"Jan!A1"
+			])
+		}
+
+		await check()
+		changeOf(await session.undo())
+		changeOf(await session.redo())
+		await check()
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet: copy,
+				cells: cells([
+					[0, 0, "30"],
+					[0, 1, "20"],
+					[0, 2, "10"]
+				])
+			})
+		)
+		expect(await points(session, copy)).toEqual([30, 20, 10])
+		expect(await points(session, source)).toEqual([1, 5, 3])
+		session.close()
+	})
+
+	it("names the copy in sparklines the session inserted", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "Jan", body: `<sheetData>${cellsOf(1, 5, 3)}</sheetData>` }] })
+		const sheet = info.sheets[0]!.id
+
+		changeOf(
+			await session.command({
+				type: "sparkline.insert",
+				sheet,
+				kind: "line",
+				data: { startRow: 0, startCol: 0, endRow: 0, endCol: 2 },
+				location: { startRow: 0, startCol: 4, endRow: 0, endCol: 4 }
+			})
+		)
+		changeOf(await session.command({ type: "sheet.duplicate", sheet, name: "Feb" }))
+
+		const saved = parts(await savedBytes(session))
+
+		expect(saved["xl/worksheets/sheet1.xml"]).toContain("<xm:f>'Jan'!A1:C1</xm:f>")
+		expect(saved["xl/worksheets/sheet2.xml"]).toContain("<xm:f>'Feb'!A1:C1</xm:f>")
+		session.close()
+	})
+
+	it("duplicates a sheet whose sparklines do not read, with their markup as written", async () => {
+		const broken = sparklines.replace("<xm:sqref>E1</xm:sqref>", "<xm:sqref>nowhere</xm:sqref>")
+		const { session, info } = await openFixture(fixture(broken))
+
+		changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[0]!.id }))
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet3.xml"]).toContain("<xm:f>Jan!A1:C1</xm:f><xm:sqref>nowhere</xm:sqref>")
+		session.close()
+	})
+})
+
+describe("sheet session: a duplicate INDIRECT names", () => {
+	it("gives and takes back what INDIRECT shows, made before anything was calculated", async () => {
+		const { session, info, bytes } = await openFixture({
+			sheets: [
+				{
+					name: "S",
+					body: '<sheetData><row r="1"><c r="A1"><f>IFERROR(INDIRECT("\'T (2)\'!A1")+5,-1)</f><v>-1</v></c></row></sheetData>'
+				},
+				{ name: "T", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' }
+			]
+		})
+		const shown = async (): Promise<string | undefined> => tileEntry(await firstTile(session, info.sheets[0]!.id), 0, 0)?.text
+
+		changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[1]!.id }))
+		await session.intent()
+		expect(await shown()).toBe("6")
+
+		changeOf(await session.undo())
+		expect(await shown()).toBe("-1")
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+		changeOf(await session.redo())
+		expect(await shown()).toBe("6")
+		changeOf(await session.undo())
+		expect(await shown()).toBe("-1")
+		session.close()
+	})
+})
+
+describe("sheet session: a sheet duplicated before anything was calculated", () => {
+	const open = (formula: string, result: string): ReturnType<typeof openFixture> =>
+		openFixture({
+			sheets: [
+				{ name: "S", body: `<sheetData><row r="1"><c r="A1"><f>${formula}</f><v>${result}</v></c></row></sheetData>` },
+				{ name: "T", body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>' },
+				{ name: "My U", body: '<sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData>' }
+			]
+		})
+
+	for (const [formula, before, after] of [
+		["_xlfn.SHEETS()", "3", "4"],
+		["_xlfn.SHEET('My U'!A1)", "3", "4"],
+		["SUM('T:My U'!A1)", "3", "4"]
+	] as const)
+		it(`saves what ${formula} gives with the copy, and takes it back`, async () => {
+			const { session, info, bytes } = await open(formula, before)
+			const saved = async (): Promise<string> => parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[1]!.id }))
+			expect(await saved()).toContain(`<v>${after}</v>`)
+			changeOf(await session.undo())
+			expect(await saved()).toBe(parts(bytes)["xl/worksheets/sheet1.xml"])
+			changeOf(await session.redo())
+			expect(await saved()).toContain(`<v>${after}</v>`)
+			session.close()
+		})
+
+	it("does not wait for the engine where no formula reads the sheets by their order", async () => {
+		const { session, info } = await open("SUM(T!A1:B2)+'My U'!A1", "3")
+
+		changeOf(await session.command({ type: "sheet.duplicate", sheet: info.sheets[1]!.id }))
+		expect((session as unknown as SheetSession<XlsxDocument>).document.engine === null).toBe(true)
+		session.close()
+	})
 })

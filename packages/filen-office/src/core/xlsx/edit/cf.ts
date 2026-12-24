@@ -33,7 +33,7 @@ import {
 import { sectionMarkup } from "../../sheet/cf/sections"
 import { unwritableText } from "../../sheet/numfmt/edit"
 import { cellName } from "../../sheet/refs/cellRef"
-import { formulaTranslator } from "../../sheet/refs/formulaRefs"
+import { ruleFormulaAt } from "../../sheet/refs/formulaRefs"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, XmlEditor, type XmlDocument } from "../../xml/index"
 import { childElements } from "../read/styleRecords"
 import { RefRefused } from "../refs/catalogue"
@@ -507,12 +507,12 @@ function editedRule(
 				const local = document.localName(child)
 
 				if (local === "formula" || local === "f") {
-					editor.setText(child, formulaTranslator(document.textContent(child))(shift.rows, shift.cols))
+					editor.setText(child, ruleFormulaAt(document.textContent(child), shift.rows, shift.cols))
 				} else {
 					const value = local === "cfvo" ? document.attribute(child, "val") : undefined
 
 					if (value !== undefined && textNumber(value) === null)
-						editor.setAttribute(child, "val", formulaTranslator(value)(shift.rows, shift.cols))
+						editor.setAttribute(child, "val", ruleFormulaAt(value, shift.rows, shift.cols))
 
 					visit(child)
 				}

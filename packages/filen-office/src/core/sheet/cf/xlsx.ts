@@ -1,5 +1,5 @@
 import { CellFlag, TILE_COLS, TILE_ROWS, type SheetBorderLine, type SheetId, type SheetRange, type SheetRenderStyle } from "../protocol"
-import { defineSheetFeature, type SheetReadContext, type SheetTileBuilder } from "../registry"
+import { defineSheetFeature, type SheetChangeSink, type SheetReadContext, type SheetTileBuilder } from "../registry"
 import { runSliced, sliceClock, type Slicing } from "../../slicing"
 import { formatNumberInto, formatTextInto, numFmt, NumFmtOutput, type NumFmtOptions } from "../numfmt/format"
 import type { NumFmt } from "../numfmt/parse"
@@ -159,6 +159,14 @@ export function lookFill(document: XlsxDocument, look: CfLook): number | null | 
 	return style.fill ?? null
 }
 
+// Every sheet's rules that may read a defined name, reported to be drawn again: a name changed where no cell reads it
+// changes no cell. Rules of sheets not shown yet are read with the names as they then are.
+export function reportNameLooks(document: XlsxDocument, changes: SheetChangeSink): void {
+	states.get(document)?.formats.forEach((formats, sheet) => {
+		for (const range of formats?.lookRanges(rule => rule.reads === null) ?? []) changes.look(sheet, range)
+	})
+}
+
 // The font colour a look gives a cell, or undefined when it gives none (an automatic colour leaves the cell's).
 export function lookFontColor(document: XlsxDocument, look: CfLook): number | undefined {
 	const color = look.font?.color
@@ -183,7 +191,7 @@ function formatOptions(document: XlsxDocument): NumFmtOptions {
 type Building = { -readonly [K in keyof SheetRenderStyle]: SheetRenderStyle[K] }
 
 // A dxf's fill as a cell draws it. In a differential format a solid fill's colour is its bgColor ([MS-OI29500]
-// §2.1.680; LibreOffice reads it so), with no pattern given meaning solid.
+// §2.1.680; LibreOffice reads it so), and one of no pattern clears the cell's.
 export function applyFill(style: Building, fill: NonNullable<XlsxDxf["fill"]>, colorOf: (color: XlsxColor | undefined) => number): void {
 	delete style.pattern
 	delete style.fill
@@ -197,7 +205,9 @@ export function applyFill(style: Building, fill: NonNullable<XlsxDxf["fill"]>, c
 		return
 	}
 
-	if (fill.pattern === "none" || fill.pattern === "solid") {
+	if (fill.pattern === "none") return
+
+	if (fill.pattern === "solid") {
 		const rgb = colorOf(fill.bg ?? fill.fg)
 
 		if (rgb >= 0) style.fill = rgb

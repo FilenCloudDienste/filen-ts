@@ -1,7 +1,8 @@
 import { partKey, resolvePartName } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
-import { sheetAlone } from "../../xlsx/hyperlinks/location"
-import { parseCellRef, parseRangeRef } from "../../xlsx/write/text"
+import { cellsForm, externalTarget, placeSheetName, resolvePlace, resolveReference, sheetAlone } from "../../xlsx/hyperlinks/location"
+import { placeOf } from "../../xlsx/hyperlinks/target"
+import { parseCellRef, parseRangeRef, rangeRef } from "../../xlsx/write/text"
 import { CellKind, type XlsxSection, type XlsxSheetModel, type XlsxWorkbookModel } from "../../xlsx/model/types"
 import type { SheetStore } from "../../xlsx/model/store"
 import type { SheetId, SheetRange } from "../../sheet/protocol"
@@ -151,7 +152,8 @@ function movedTextCells(store: SheetStore, rows: SourceAxis, cols: SourceAxis): 
 
 // A hyperlinks section's links by cell, as text:a's xlink:href (a place in the workbook as "#Sheet.A1"), on the
 // cells `cells` gives; a link on none of them keeps its first cell (where it is now, `first`), so that a link the
-// save cannot write still differs from what it reads back.
+// save cannot write still differs from what it reads back. `readBack` false: a name stays written as it is where it
+// would now read as cells (asRead), as the source has it.
 function readLinks(
 	workbook: XlsxWorkbookModel,
 	own: SheetId,
@@ -159,7 +161,8 @@ function readLinks(
 	relationships: ReadonlyMap<string, string>,
 	store: SheetStore,
 	cells: LinkCells,
-	first: (row: number, col: number) => readonly [number, number] | null
+	first: (row: number, col: number) => readonly [number, number] | null,
+	readBack = true
 ): Map<string, string> {
 	const out = new Map<string, string>()
 
@@ -174,13 +177,15 @@ function readLinks(
 
 		if (range === null || range === undefined) continue
 
-		const location = document.attribute(link, "location")
 		let id: string | undefined
 
 		for (const { name, value } of document.attributes(link)) if (name.endsWith(":id")) id = value
 
+		const target = id === undefined ? undefined : relationships.get(id)
+		const location = placeOf(target, document.attribute(link, "location"))
 		const href =
-			location !== undefined ? `#${placeHref(workbook, own, location)}` : id === undefined ? undefined : relationships.get(id)
+			externalTarget(target, location ?? null) ??
+			(location === undefined ? target : `#${placeHref(workbook, own, location, readBack)}`)
 
 		if (href === undefined) continue
 
@@ -205,29 +210,52 @@ const IN_PLACE = (row: number, col: number): readonly [number, number] => [row, 
 // A place in the workbook ("Sheet 2!A1", a name) as LibreOffice writes it after "#" ("Sheet 2.A1"), its cells in the
 // one form the reader gives them, whatever case the place names them in.
 // A place whose cells were deleted ("Sheet 2!#REF!") keeps its error whole ("Sheet 2.#REF!").
-function placeHref(workbook: XlsxWorkbookModel, own: SheetId, location: string): string {
+function placeHref(workbook: XlsxWorkbookModel, own: SheetId, location: string, readBack: boolean): string {
 	const dead = /(?:^|!)#REF!$/.test(location)
 	const bang = dead ? location.length - "!#REF!".length : location.lastIndexOf("!")
 
 	// No "!" past a quoted name ("'Q1!'"): it is part of the name.
-	if (bang < 0 || /^\$?'(?:[^']|'')+'(?:[^'!]|$)/.test(location)) return encodeURI(location)
+	if (bang < 0 || /^\$?'(?:[^']|'')+'(?:[^'!]|$)/.test(location)) return encodeURI(asRead(workbook, own, location, location, readBack))
 
 	const place = location.slice(bang + 1).replaceAll("$", "")
-	const cells = parseRangeRef(place) !== undefined
+	const cells = cellsForm(place)
 
 	// Nor one in a bare name that is a sheet's.
 	if (!dead && !cells && sheetAlone(workbook, own, location) !== null) return encodeURI(location)
 
-	const sheet = location
-		.slice(0, bang)
-		.replace(/^'(.*)'$/, "$1")
-		.replaceAll("''", "'")
+	const sheet = sheetText(
+		location
+			.slice(0, bang)
+			.replace(/^'(.*)'$/, "$1")
+			.replaceAll("''", "'")
+	)
 
-	// Bare, whatever the name holds, but for a "$" it starts with, which would read as an absolute sheet's, and a "!",
-	// which would read as the end of the name.
-	const named = /^\$|!/.test(sheet) ? `'${sheet.replaceAll("'", "''")}'` : sheet
+	return encodeURI(cells ? `${sheet}.${place.toUpperCase()}` : asRead(workbook, own, location, `${sheet}.${place}`, readBack))
+}
 
-	return encodeURI(`${named}.${cells ? place.toUpperCase() : place}`)
+// A sheet's name in a place: bare, whatever it holds, but for a "$" it starts with, which would read as an absolute
+// sheet's, and a "!", which would read as the end of the name.
+function sheetText(name: string): string {
+	return /^\$|!/.test(name) ? `'${name.replaceAll("'", "''")}'` : name
+}
+
+// `place`, the text of a location that names no cells, where its end reads as cells ("sales.q1"): as it is for a defined
+// name, the cells it names where the rest is a sheet's name (the place would be that sheet's cells), else in the one form
+// the reader gives cells.
+function asRead(workbook: XlsxWorkbookModel, own: SheetId, location: string, place: string, readBack: boolean): string {
+	const dot = place.lastIndexOf(".")
+	const cells = place.slice(dot + 1).replaceAll("$", "")
+
+	if (dot < 1 || !cellsForm(cells)) return place
+
+	const before = placeSheetName(place.slice(0, dot)).toUpperCase()
+	const target =
+		readBack && workbook.sheets.some(entry => entry.name.toUpperCase() === before) ? resolvePlace(workbook, own, location) : null
+	const sheet = workbook.sheets.find(entry => entry.id === target?.sheet)
+
+	if (target !== null && sheet !== undefined) return `${sheetText(sheet.name)}.${rangeRef(target.range)}`
+
+	return resolveReference(workbook, own, location) === null ? `${place.slice(0, dot + 1)}${cells.toUpperCase()}` : place
 }
 
 export function sectionText(sections: readonly XlsxSection[], name: string): string {
@@ -348,6 +376,13 @@ export function currentLinks(workbook: XlsxWorkbookModel, model: XlsxSheetModel)
 	)
 }
 
+// Whether a sheet has a name no table of the source has.
+function namesNewSheet(workbook: XlsxWorkbookModel, source: OdsSource): boolean {
+	const names = new Set(source.tables.map(table => table.name.toUpperCase()))
+
+	return workbook.sheets.some(entry => !names.has(entry.name.toUpperCase()))
+}
+
 // The notes and links of a sheet, where an edit changed them.
 export async function sheetFeatures(
 	workbook: XlsxWorkbookModel,
@@ -387,10 +422,16 @@ export async function sheetFeatures(
 		if (rows.size > 0 || table === null) notes = now
 	}
 
-	// Links: the hyperlinks section now, against the source's.
+	// Links: the hyperlinks section now, against the source's. A sheet with a new name can change how a link's place reads.
 	const linkMarkup = currentSection(workbook, model, "hyperlinks")
 
-	if (linkMarkup !== null || table === null || !rowAxis.identity || !colAxis.identity) {
+	if (
+		linkMarkup !== null ||
+		table === null ||
+		!rowAxis.identity ||
+		!colAxis.identity ||
+		(model.sections.some(section => section.name === "hyperlinks") && namesNewSheet(workbook, source))
+	) {
 		const external = new Map<string, string>()
 
 		for (const relationship of relationships)
@@ -427,7 +468,8 @@ export async function sheetFeatures(
 							const targetCol = colAxis.target(col)
 
 							return targetRow < 0 || targetCol < 0 ? null : [targetRow, targetCol]
-						}
+						},
+						false
 					)
 		const linkRows = new Set<number>()
 

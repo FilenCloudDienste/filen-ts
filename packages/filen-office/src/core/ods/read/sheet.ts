@@ -6,7 +6,7 @@ import { encodeXstring } from "../../xlsx/edit/document"
 import { cellKeyOf } from "../../xlsx/edit/history"
 import { odsArrayKind } from "../../xlsx/edit/spill"
 import type { SharedStrings } from "../../xlsx/model/sharedStrings"
-import { MAX_SHEET_LINKS } from "../../xlsx/hyperlinks/edit"
+import { MAX_READ_LINKS } from "../../xlsx/read/limits"
 import {
 	CellKind,
 	ColFlag,
@@ -248,6 +248,9 @@ export class OdsSheetBuilder {
 	private readonly setHeights = new Map<number, number>()
 	private readonly rowBreaks: number[] = []
 	private readonly rowProps = new OdsSourceRows()
+	// Of the row under way (OdsSourceRowProps).
+	private namedFirst = 0
+	private namedEnd = 0
 	// Per open table:table-row-group, its first row, -1 for one not collapsed.
 	private readonly rowGroups: number[] = []
 	private readonly colBreaks: number[] = []
@@ -377,6 +380,8 @@ export class OdsSheetBuilder {
 	beginRow(): void {
 		this.cellsInRow = 0
 		this.rowCol = 0
+		this.namedFirst = 0
+		this.namedEnd = 0
 	}
 
 	// A cell (or a run of equal ones) of the row under way, in column order.
@@ -429,7 +434,12 @@ export class OdsSheetBuilder {
 			const columnXf = this.columns[index]?.defaultXf ?? 0
 			const own = xf < 0 ? columnXf : xf
 
-			if (own !== columnXf) {
+			if (own === columnXf) {
+				if (xf >= 0) {
+					if (this.namedEnd === 0) this.namedFirst = at
+					this.namedEnd = end
+				}
+			} else {
 				if (rowInput.repeat === 1 && end - at <= SHORT_RUN) {
 					const cell = this.take(input, at, end - at)
 
@@ -519,7 +529,9 @@ export class OdsSheetBuilder {
 			pageBreak: style.pageBreak,
 			hidden: input.hidden,
 			outline: Math.min(7, input.outline),
-			defaultCellStyle: input.defaultCellStyle
+			defaultCellStyle: input.defaultCellStyle,
+			namedFirst: this.namedFirst,
+			namedEnd: this.namedEnd
 		})
 
 		// A row whose style gives no height has LibreOffice's default (ODF 1.3 Part 3 §17.17.2 leaves it to the
@@ -781,7 +793,7 @@ export class OdsSheetBuilder {
 			if (last !== undefined && last.href === cell.link && last.endCol === endCol && last.endRow + 1 === row) {
 				last.endRow = row
 			} else {
-				if (this.links.length >= MAX_SHEET_LINKS) throw new OdsReadError("tooLarge", "A sheet holds more links than the limit")
+				if (this.links.length >= MAX_READ_LINKS) throw new OdsReadError("tooLarge", "A sheet holds more links than the limit")
 
 				const link: OdsCellLink = { row, col: cell.col, endRow: row, endCol, href: cell.link }
 

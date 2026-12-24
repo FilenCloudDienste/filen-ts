@@ -373,6 +373,36 @@ describe("sheet session: formats, sizes and structure", () => {
 		session.close()
 	})
 
+	it("samples a column's own texts for its width, not those merged across columns", async () => {
+		// Row 1 merged across A:F, its covered B1 holding text too; A2:A3 merged down the column; 40 rows merged across.
+		const text = (ref: string, value: string): string => `<c r="${ref}" t="str"><v>${value}</v></c>`
+		const across = Array.from({ length: 40 }, (_, k) => k + 5)
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "S",
+					body:
+						`<sheetData><row r="1">${text("A1", "a long title over six columns")}${text("B1", "a long covered text")}</row>` +
+						`<row r="2">${text("A2", "down")}${text("B2", "y")}</row><row r="4">${text("A4", "x")}</row>` +
+						`${across.map(row => `<row r="${row}">${text(`A${row}`, `long merged text ${row}`)}</row>`).join("")}</sheetData>` +
+						`<mergeCells count="42">${across.map(row => `<mergeCell ref="A${row}:C${row}"/>`).join("")}` +
+						'<mergeCell ref="A2:A3"/><mergeCell ref="A1:F1"/></mergeCells>'
+				}
+			]
+		})
+		const sheet = info.sheets[0]!.id
+		const texts = async (axis: "rows" | "cols", index: number): Promise<readonly string[]> => {
+			const sample = await session.query("fitSample", { sheet, axis, index, limit: 32 })
+
+			return "texts" in sample ? sample.texts : []
+		}
+
+		expect(await texts("cols", 0)).toEqual(["down", "x"])
+		expect(await texts("cols", 1)).toEqual(["y"])
+		expect(await texts("rows", 0)).toEqual(["a long title over six columns", "a long covered text"])
+		session.close()
+	})
+
 	it("inserts rows, moving cells and every formula that refers to them; undo saves as the source", async () => {
 		const { session, info, bytes } = await openFixture(BASIC)
 		const one = info.sheets[0]!.id

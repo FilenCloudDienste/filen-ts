@@ -380,6 +380,190 @@ describe("sheet session: what else refers to cut cells", () => {
 		session.close()
 	})
 
+	// A formula of a rule on `sqref` after a cut and paste: of a conditional format, a formula threshold, a validation
+	// and their Excel 2010 forms, each written alike. Undo gives the source back.
+	// A1:H10 holds values.
+	const values = Array.from(
+		{ length: 10 },
+		(_, i) => `<row r="${i + 1}">${[..."ABCDEFGH"].map(name => `<c r="${name}${i + 1}"><v>${i + 1}</v></c>`).join("")}</row>`
+	).join("")
+
+	async function ruled(sqref: string, formula: string, source: SheetRange, at: { row: number; col: number }): Promise<string> {
+		const text = formula.replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+		const ns =
+			'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"'
+		const { session, result, bytes } = await cutOne(
+			{
+				sheets: [
+					{
+						...ONE,
+						body:
+							`<sheetData>${values}</sheetData><conditionalFormatting sqref="${sqref}"><cfRule type="expression" priority="1"><formula>${text}</formula></cfRule>` +
+							`<cfRule type="colorScale" priority="2"><colorScale><cfvo type="formula" val="${text}"/><cfvo type="max"/><color rgb="FFFFFFFF"/><color rgb="FFFF0000"/></colorScale></cfRule></conditionalFormatting>` +
+							`<dataValidations count="1"><dataValidation type="custom" sqref="${sqref}"><formula1>${text}</formula1></dataValidation></dataValidations>` +
+							`<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" ${ns}><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="3" id="{00000000-0000-4000-8000-000000000001}"><xm:f>${text}</xm:f></x14:cfRule><xm:sqref>${sqref}</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext>` +
+							`<ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" ${ns}><x14:dataValidations count="1"><x14:dataValidation type="custom"><x14:formula1><xm:f>${text}</xm:f></x14:formula1><xm:sqref>${sqref}</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst>`
+					}
+				]
+			},
+			source,
+			at
+		)
+
+		changeOf(result)
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+		const formulas = [...xml.matchAll(/(?:<(?:formula1?|xm:f)>|<cfvo type="formula" val=")([^<"]+)/gu)].map(match =>
+			(match[1] ?? "").replaceAll("&lt;", "<").replaceAll("&gt;", ">")
+		)
+		const found = new Set(formulas)
+		const ranges = new Set(
+			[...xml.matchAll(/ sqref="([^"]*)"><(?:cfRule|formula1)|<xm:sqref>([^<]*)/gu)].map(match => match[1] ?? match[2])
+		)
+
+		expect(formulas.length).toBe(5)
+		expect(found.size).toBe(1)
+		expect(ranges.size).toBe(1)
+		changeOf(await session.undo())
+		expect(equalBytes(await savedBytes(session), bytes)).toBe(true)
+		session.close()
+
+		return `${[...ranges].join("|")}: ${[...found].join("|")}`
+	}
+
+	it("moves a rule's relative references with its ranges' first cell, once", async () => {
+		const column = range(0, 0, 2, 0)
+
+		expect(await ruled("A1:A3", "A1>5", column, { row: 0, col: 4 })).toBe("E1:E3: E1>5")
+		expect(await ruled("A1:A3", "NOT(ISERROR(SEARCH($C$9,A1)))", column, { row: 0, col: 4 })).toBe(
+			"E1:E3: NOT(ISERROR(SEARCH($C$9,E1)))"
+		)
+		// Over its own cells, up to the sheet's first row, and beside the cells it reads.
+		expect(await ruled("A1:A3", "A1>5", column, { row: 1, col: 0 })).toBe("A2:A4: A2>5")
+		expect(await ruled("A10:A12", "A10>A9", range(9, 0, 11, 0), { row: 0, col: 0 })).toBe("A1:A3: A1>A1048576")
+		expect(await ruled("A1:A3", "B1>5", column, { row: 0, col: 4 })).toBe("E1:E3: F1>5")
+		// The first cell alone goes, or is written over: the rule's formula stays that of its first cell.
+		expect(await ruled("A1:A3", "A1>5", range(0, 0), { row: 0, col: 4 })).toBe("A2:A3 E1: A1>5")
+		expect(await ruled("A1:A3", "A1>5", range(9, 2), { row: 0, col: 0 })).toBe("A2:A3: A2>5")
+	})
+
+	it("moves a rule's absolute references with the cut cells they name", async () => {
+		const column = range(0, 0, 2, 0)
+
+		expect(await ruled("A1:A3", "COUNTIF($A$1:$A$3,A1)>1", column, { row: 0, col: 4 })).toBe("E1:E3: COUNTIF($E$1:$E$3,E1)>1")
+		expect(await ruled("A1:A3", "COUNTIF($A$1:A1,A1)>1", column, { row: 0, col: 4 })).toBe("E1:E3: COUNTIF($E$1:E1,E1)>1")
+		expect(await ruled("A1:A3", "COUNTIF($A$1:A1,A1)>1", range(0, 0), { row: 0, col: 4 })).toBe("A2:A3 E1: COUNTIF($A$1:A1,A1)>1")
+		expect(await ruled("A1:B3", "$A1>5", range(0, 0, 2, 1), { row: 4, col: 0 })).toBe("A5:B7: $A5>5")
+		expect(await ruled("A1:B3", "$A1>5", range(0, 0, 2, 1), { row: 0, col: 4 })).toBe("E1:F3: $E1>5")
+		expect(await ruled("A1:B3", "$A1>5", range(0, 0), { row: 0, col: 4 })).toBe("A2:B3 B1 E1: $A1>5")
+		expect(await ruled("A1:A3", "A$1>5", column, { row: 1, col: 0 })).toBe("A2:A4: A$2>5")
+		expect(await ruled("A1:A3", "$B1>5", column, { row: 4, col: 4 })).toBe("E5:E7: $B5>5")
+		// An absolute reference to a written-over cell is lost, as a formula's is.
+		expect(await ruled("A1:A3", "A1>$E$1", column, { row: 0, col: 4 })).toBe("E1:E3: E1>#REF!")
+	})
+
+	it("moves a rule's references to cells the cut takes whole out of its ranges", async () => {
+		const column = (col: number): SheetRange => range(0, col, 9, col)
+
+		// The column or row that decides the others: out of the ranges, from their first cells, and onto them.
+		expect(await ruled("A1:D10", "$D1=9", column(3), { row: 0, col: 5 })).toBe("A1:C10 F1:F10: $F1=9")
+		expect(await ruled("A1:D10", "$A1=9", column(0), { row: 0, col: 5 })).toBe("B1:D10 F1:F10: $F1=9")
+		expect(await ruled("A1:D10", "COUNTIF($D$1:$D$10,$D1)>1", column(3), { row: 0, col: 5 })).toBe(
+			"A1:C10 F1:F10: COUNTIF($F$1:$F$10,$F1)>1"
+		)
+		expect(await ruled("A1:D10", "A$1=1", range(0, 0, 0, 3), { row: 11, col: 0 })).toBe("A2:D10 A12:D12: A$12=1")
+		expect(await ruled("A1:F10", "$H1=9", column(7), { row: 0, col: 5 })).toBe("A1:E10: $F1=9")
+		expect(await ruled("A1:B10", "D1=9", range(0, 3, 9, 4), { row: 0, col: 1 })).toBe("A1:A10: B1=9")
+		// To other rows: as most of the cells left read them, those that stay or those that went.
+		expect(await ruled("A1:D10", "$D1=9", column(3), { row: 3, col: 5 })).toBe("A1:C10 F4:F13: $F4=9")
+		expect(await ruled("A2:A10", "A1=9", range(0, 0, 8, 0), { row: 0, col: 4 })).toBe("A10 E2:E9: A1=9")
+		// Cut in part, it still decides the cells left.
+		expect(await ruled("A1:D10", "$D1=9", range(0, 3, 4, 3), { row: 0, col: 5 })).toMatch(/: \$D1=9$/u)
+	})
+
+	it("takes a column or row as cut whole where the rule goes on past the sheet's last filled cell", async () => {
+		const column = (col: number, first = 0): SheetRange => range(first, col, 9, col)
+
+		for (const last of [11, 1000, 1_048_576]) {
+			expect(await ruled(`A1:D${last}`, "$D1=9", column(3), { row: 0, col: 5 })).toMatch(/: \$F1=9$/u)
+			expect(await ruled(`A1:D${last}`, "$A1=9", column(0), { row: 0, col: 5 })).toMatch(/: \$F1=9$/u)
+			expect(await ruled(`A2:D${last}`, "$D2=9", column(3, 1), { row: 1, col: 5 })).toMatch(/: \$F2=9$/u)
+			// Its own cells: those left behind hold nothing.
+			expect(await ruled(`A1:A${last}`, "A1=9", column(0), { row: 0, col: 4 })).toBe(
+				`A11:A${last} E1:E10: A1=9`.replace("A11:A11", "A11")
+			)
+		}
+
+		expect(await ruled("A1:Z10", "A$1=9", range(0, 0, 0, 7), { row: 11, col: 0 })).toMatch(/: A\$12=9$/u)
+		expect(await ruled("A1:D1000", "$D1=9", range(0, 3, 8, 3), { row: 0, col: 5 })).toMatch(/: \$D1=9$/u)
+		// Past the filled cells altogether, only a cut of all it reads counts.
+		expect(await ruled("A20:D30", "$D20=9", range(19, 3), { row: 19, col: 5 })).toMatch(/: \$D20=9$/u)
+		expect(await ruled("A20:D30", "$D20=9", range(19, 3, 29, 3), { row: 19, col: 5 })).toMatch(/: \$F20=9$/u)
+	})
+
+	it("keeps an end past the sheet's last filled cell on the grid", async () => {
+		const column = (col: number, first = 0): SheetRange => range(first, col, 9, col)
+
+		expect(await ruled("A2:A10", "COUNTIF(A$2:A$1048576,A2)=1", column(0, 1), { row: 3, col: 2 })).toBe(
+			"C4:C12: COUNTIF(C$4:C$1048576,C4)=1"
+		)
+		expect(await ruled("A1:A10", "COUNTIF(A$1:A$1048576,A1)>1", column(0), { row: 4, col: 0 })).toBe(
+			"A5:A14: COUNTIF(A$5:A$1048576,A5)>1"
+		)
+		expect(await ruled("A5:A10", "COUNTIF(A$5:A$1048576,A5)>1", column(0, 4), { row: 0, col: 5 })).toBe(
+			"F1:F6: COUNTIF(F$1:F$1048576,F1)>1"
+		)
+		expect(await ruled("A1:A10", "COUNTIF(A2:A$1048576,A1)>0", column(0), { row: 4, col: 5 })).toBe(
+			"F5:F14: COUNTIF(F6:F$1048576,F5)>0"
+		)
+		expect(await ruled("A1:A10", "COUNTIF(A$1:A$1048575,A1)>1", column(0), { row: 4, col: 0 })).toBe(
+			"A5:A14: COUNTIF(A$5:A$1048576,A5)>1"
+		)
+		expect(await ruled("A1:H10", "COUNTA($A1:$XFD1)>1", range(0, 0, 9, 7), { row: 0, col: 4 })).toBe("E1:L10: COUNTA($E1:$XFD1)>1")
+		expect(await ruled("A1:H10", "COUNTA($H1:$XFD1)>0", column(7), { row: 0, col: 9 })).toBe("A1:G10 J1:J10: COUNTA($J1:$XFD1)>0")
+	})
+
+	it("counts what the cells left in a rule's ranges read, not those written over", async () => {
+		expect(await ruled("B2:C5", "E2>5", range(1, 4, 4, 4), { row: 1, col: 2 })).toBe("B2:B5: C2>5")
+		expect(await ruled("B2:C7", "A$2>5", range(1, 0, 6, 0), { row: 1, col: 2 })).toBe("B2:B7: C$2>5")
+		// A cell left past the filled ones does not count either.
+		expect(await ruled("D3:E11", "A$7>5", range(0, 0, 9, 0), { row: 0, col: 4 })).toBe("D11:E11 D3:D10: E$7>5")
+		// The first column goes, the second read the column that was cut.
+		expect(await ruled("B2:C5", "D2>5", range(1, 4, 4, 4), { row: 1, col: 1 })).toBe("C2:C5: B2>5")
+	})
+
+	it("moves the reference of a rule beside the cut cells, whose ranges stay", async () => {
+		expect(await ruled("C1:C3", "A1>5", range(0, 0, 2, 0), { row: 0, col: 4 })).toBe("C1:C3: E1>5")
+	})
+
+	it("leaves the fragment of a web address a hyperlink goes to as written", async () => {
+		const { session, result } = await cutOne(
+			{
+				sheets: [
+					{
+						...ONE,
+						body: `${ONE.body ?? ""}<hyperlinks><hyperlink ref="C3" r:id="rId1" location="A1"/><hyperlink ref="C4" location="One!A1"/><hyperlink ref="C5" r:id="rId2" location="One!A1"/></hyperlinks>`,
+						rels:
+							`<Relationship Id="rId1" Type="${R}/hyperlink" Target="https://example.com/page" TargetMode="External"/>` +
+							`<Relationship Id="rId2" Type="${R}/hyperlink" Target="One!A1" TargetMode="External"/>`
+					}
+				]
+			},
+			range(0, 0),
+			{ row: 0, col: 4 }
+		)
+
+		changeOf(result)
+
+		const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(xml).toContain('<hyperlink ref="C3" r:id="rId1" location="A1"/>')
+		expect(xml).toContain('<hyperlink ref="C4" location="One!E1"/>')
+		// A relationship naming the place itself goes nowhere else: the link follows.
+		expect(xml).toContain('<hyperlink ref="C5" r:id="rId2" location="One!E1"/>')
+		session.close()
+	})
+
 	it("refuses to carry a cut cell's conditional format to another sheet", async () => {
 		const opened = await openFixture({
 			sheets: [

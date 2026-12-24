@@ -92,7 +92,9 @@ function span(startRow: number, startCol: number, endRow: number, endCol: number
 	}
 }
 
-function reference(text: string): SheetRange | null {
+// The cells a reference without a sheet names: a cell, a range, whole columns or whole rows of the grid. null for
+// anything else.
+export function parseReference(text: string): SheetRange | null {
 	const parts = text.split(":")
 
 	if (parts.length > 2) {
@@ -167,7 +169,7 @@ export function parseNameBox(input: string): NameBoxTarget | null {
 	}
 
 	const rest = bang < 0 ? text : text.slice(bang + 1)
-	const range = reference(rest)
+	const range = parseReference(rest)
 
 	if (range !== null) {
 		return { kind: "range", sheet, range }

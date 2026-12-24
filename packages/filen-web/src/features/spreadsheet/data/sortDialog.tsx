@@ -280,7 +280,8 @@ export function SortDialog({ model, open, run }: { model: SheetGridModel; open: 
 						index: level.key,
 						descending: level.descending,
 						...(level.by !== undefined && { by: level.by })
-					}))
+					})),
+					...(open.filtered === true && { filtered: true })
 				})
 				close()
 			}}

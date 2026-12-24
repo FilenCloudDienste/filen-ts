@@ -2,7 +2,7 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRange } from ".
 import { defaultColWidth } from "../../sheet/sizes/sizes"
 import type { SheetChangeSink } from "../../sheet/registry"
 import type { RowProperties, SheetStore } from "../model/store"
-import { RowFlag, type XlsxColRange, type XlsxSheetModel } from "../model/types"
+import { RowFlag, type XlsxColRange, type XlsxSheetModel, type XlsxStyleRuns } from "../model/types"
 import type { XlsxDocument } from "./document"
 import { NO_ROW, rowState, type RowState } from "./history"
 
@@ -13,7 +13,8 @@ import { NO_ROW, rowState, type RowState } from "./history"
 // formatted rows; the range's first or last row or column where a border differs, the grid's last row or column
 // included; the cells before a range that starts inside the grid) it gets a cell of its own. A row without a style
 // of its own takes one where that writes fewer cells: select-all puts its first and last rows' lines on those
-// rows' styles, not on a cell per column.
+// rows' styles, not on a cell per column. Empty cells formatted in runs the store does not hold (XlsxStyleRuns) have a
+// format of their own, before both axes': they are restyled as runs, whatever their number, and take no cell.
 
 // A cell's new format from its old one and where it is (row, col). A patch depends on the place only as the
 // range's first or last row or column, so one inside place stands for all. `cell`: the answer is written to that
@@ -49,10 +50,23 @@ export interface CellTarget {
 	readonly style: number
 }
 
-// What a whole-axis format changes besides cells, accumulated over an edit's ranges: the column list and row
-// properties as they were before the edit's first change and as the edit left them.
+// The formats a sheet keeps beside its rows and cells: its columns', and its empty cells' in runs.
+export interface SheetFormats {
+	readonly ranges: readonly XlsxColRange[]
+	readonly runs: XlsxStyleRuns | undefined
+}
+
+function setFormats(model: XlsxSheetModel, formats: SheetFormats): void {
+	model.cols = formats.ranges
+
+	if (formats.runs === undefined) delete model.styleRuns
+	else model.styleRuns = formats.runs
+}
+
+// What a whole-axis format changes besides cells, accumulated over an edit's ranges: the column list, the runs and the
+// row properties as they were before the edit's first change and as the edit left them.
 export class AxisChange {
-	cols: { readonly before: readonly XlsxColRange[]; after: readonly XlsxColRange[] } | null = null
+	cols: { readonly before: SheetFormats; after: SheetFormats } | null = null
 	readonly rows = new Map<number, { readonly before: RowState; after: RowState }>()
 
 	readonly sheet: SheetId
@@ -66,13 +80,16 @@ export class AxisChange {
 	}
 
 	get bytes(): number {
-		return ((this.cols?.before.length ?? 0) + (this.cols?.after.length ?? 0)) * 64 + this.rows.size * 96
+		const cols = this.cols
+		const runs = cols === null || cols.before.runs === cols.after.runs ? 0 : (cols.before.runs?.estimateBytes() ?? 0)
+
+		return ((cols?.before.ranges.length ?? 0) + (cols?.after.ranges.length ?? 0)) * 64 + this.rows.size * 96 + runs
 	}
 
-	// Columns now as `after`, kept for undo.
-	setCols(model: XlsxSheetModel, after: readonly XlsxColRange[]): void {
-		this.cols = { before: this.cols?.before ?? model.cols, after }
-		model.cols = after
+	// Columns and runs now as `after`, kept for undo.
+	setCols(model: XlsxSheetModel, after: SheetFormats): void {
+		this.cols = { before: this.cols?.before ?? { ranges: model.cols, runs: model.styleRuns }, after }
+		setFormats(model, after)
 	}
 
 	setRows(store: SheetStore, rows: readonly { readonly row: number; readonly state: RowState }[]): void {
@@ -85,7 +102,8 @@ export class AxisChange {
 // What a whole-axis range takes: cells (patched or new) and the axes' new formats.
 export interface WholeAxisTargets {
 	readonly cells: CellTarget[]
-	readonly cols: readonly XlsxColRange[] | null
+	// Null where neither the columns nor the runs change.
+	readonly cols: SheetFormats | null
 	readonly rows: readonly { readonly row: number; readonly state: RowState }[]
 }
 
@@ -99,6 +117,7 @@ function sameRange(a: XlsxColRange, b: XlsxColRange): boolean {
 		a.last + 1 === b.first &&
 		a.style === b.style &&
 		a.flags === b.flags &&
+		a.px === b.px &&
 		(Number.isNaN(a.width) ? Number.isNaN(b.width) : a.width === b.width)
 	)
 }
@@ -274,6 +293,9 @@ export function* wholeAxisTargets(
 		if (due(seen + 1)) yield
 	}
 
+	const runs = model.styleRuns
+	const restyled = runs?.restyled(range, (xf, row, col) => patch(xf, row, col, true))
+
 	const classes = colClasses(model.cols, firstCol, lastCol)
 
 	// The columns' new styles.
@@ -318,7 +340,7 @@ export function* wholeAxisTargets(
 			if (count) continue
 
 			for (let col = entry.first; col <= entry.last; col++) {
-				if (store.locate(row, col) >= 0 || taken.has(row * SHEET_MAX_COLS + col)) continue
+				if (store.locate(row, col) >= 0 || taken.has(row * SHEET_MAX_COLS + col) || (runs?.styleAt(row, col) ?? -1) >= 0) continue
 				if (!add(row, col, desired)) return false
 			}
 		}
@@ -407,9 +429,13 @@ export function* wholeAxisTargets(
 		if (due(classes.length)) yield
 	}
 
-	const cols = kind === "rows" ? null : restyledCols(model, classes, firstCol, lastCol, digit)
+	const ranges = kind === "rows" ? model.cols : restyledCols(model, classes, firstCol, lastCol, digit)
 
-	return { cells: targets, cols, rows: rowStates }
+	return {
+		cells: targets,
+		cols: kind === "rows" && restyled === runs ? null : { ranges, runs: restyled },
+		rows: rowStates
+	}
 }
 
 // Puts the column list and rows as `which` side of the change has them (an undo or redo).
@@ -419,7 +445,7 @@ export function restoreAxisChange(document: XlsxDocument, change: AxisChange, wh
 	if (model === null || !change.changed) return
 
 	if (change.cols !== null) {
-		model.cols = which === "before" ? change.cols.before : change.cols.after
+		setFormats(model, which === "before" ? change.cols.before : change.cols.after)
 		document.workbook.changes.sheetSection(change.sheet, "cols")
 	}
 

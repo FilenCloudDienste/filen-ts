@@ -1,7 +1,8 @@
 import { appendAll } from "../../arrays"
 import { partKey } from "../../opc/partNames"
 import type { SheetRange, SheetRefusal } from "../../sheet/protocol"
-import { formulaTranslator, sameSheet } from "../../sheet/refs/formulaRefs"
+import { usedExtent } from "../../sheet/move/plan"
+import { sameSheet } from "../../sheet/refs/formulaRefs"
 import { sliceClock, type Slicing } from "../../slicing"
 import { decodeUtf8, encodeUtf8 } from "../../xml/index"
 import type { XlsxSheetEntry, XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
@@ -9,12 +10,20 @@ import { RefRefused, refuse } from "./catalogue"
 import { FormulaShift } from "./formulas"
 import { childElements, descendants, editMarkup, type Edited, type RefJob } from "./markup"
 import { sheetAlone } from "../hyperlinks/location"
-import { contains, intersects, type CellMove } from "./moveRefs"
-import { pivotSource, rewriteChart, rewriteConnections, rewriteControlProperties, rewriteDrawing, rewriteVml } from "./parts"
+import { contains, intersects, moveRuleFormula, type CellMove, type RuleMove } from "./moveRefs"
+import {
+	pivotRangeSets,
+	pivotSource,
+	rewriteChart,
+	rewriteConnections,
+	rewriteControlProperties,
+	rewriteDrawing,
+	rewriteVml
+} from "./parts"
 import { lastSegment, partKind, type Step } from "./plan"
-import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection } from "./sections"
+import { MODEL_SECTIONS, PLAIN_SECTIONS, moveLocation, rewriteSection } from "./sections"
 import { formatRef, formatSqref, overlapRange, parseRef, parseSqref, subtractRange, topLeft } from "./sqref"
-import { liveRelationships, refState } from "./state"
+import { liveRelationships, linkTargets, refState } from "./state"
 import { readTable, rewriteTable } from "./tables"
 
 // What a cut and paste (cells moved) does outside the cells themselves, planned before anything changes. As Excel
@@ -37,13 +46,16 @@ const TRAVELLING_SECTIONS: ReadonlySet<string> = new Set(["conditionalFormatting
 // One sheet's view of the move.
 class SheetMove {
 	readonly move: CellMove
+	// Past the last cell the cut's sheet uses.
+	readonly used: RuleMove["used"]
 	readonly onSource: boolean
 	readonly onDestination: boolean
 	readonly rows: number
 	readonly cols: number
 
-	constructor(entry: XlsxSheetEntry, move: CellMove) {
+	constructor(entry: XlsxSheetEntry, move: CellMove, used: RuleMove["used"] = { rows: Infinity, cols: Infinity }) {
 		this.move = move
+		this.used = used
 		this.onSource = sameSheet(entry.name, move.sheet)
 		this.onDestination = sameSheet(entry.name, move.to)
 		this.rows = move.destination.startRow - move.range.startRow
@@ -63,22 +75,22 @@ class SheetMove {
 		}
 	}
 
-	// A range list after the move: what is left of it, then the part the cut takes, moved. Its part going to another
-	// sheet refuses (`what`).
-	ranges(ranges: readonly SheetRange[], what: string): SheetRange[] {
+	// The part of a range list the move leaves in place, and the part the cut takes, where it was. A part going to
+	// another sheet refuses (`what`).
+	split(ranges: readonly SheetRange[], what: string): { kept: SheetRange[]; went: SheetRange[] } {
 		const move = this.move
 		let kept = ranges.slice()
 
 		if (this.onSource) kept = kept.flatMap(range => subtractRange(range, move.range))
 		if (this.onDestination) kept = kept.flatMap(range => subtractRange(range, move.destination))
 
-		const moved = this.onSource
-			? ranges.filter(range => intersects(range, move.range)).map(range => this.offset(overlapRange(range, move.range)))
+		const went = this.onSource
+			? ranges.filter(range => intersects(range, move.range)).map(range => overlapRange(range, move.range))
 			: []
 
-		if (moved.length > 0 && !this.onDestination) refuse("structureLocked", `${what}: another sheet`)
+		if (went.length > 0 && !this.onDestination) refuse("structureLocked", `${what}: another sheet`)
 
-		return [...kept, ...moved]
+		return { kept, went }
 	}
 
 	// Whether something placed over one range is moved whole, written over whole, or neither; partly refuses.
@@ -102,15 +114,9 @@ class SheetMove {
 	}
 }
 
-// The formulas below `node` of a range list whose first cell moved by (rows, cols): their references moved, then
-// written from the new first cell.
-function moveFormulas(edited: Edited, node: number, job: RefJob, rows: number, cols: number, done: Set<number>): void {
+// The formulas below `node` of a range list, each written again by `shift`.
+function moveFormulas(edited: Edited, node: number, shift: (text: string) => string, done: Set<number>): void {
 	const { document, editor } = edited
-	const shift = (text: string): string => {
-		const moved = job.formulas.shift(text, job.own)
-
-		return rows === 0 && cols === 0 ? moved : formulaTranslator(moved)(rows, cols)
-	}
 
 	for (const child of descendants(document, node)) {
 		done.add(child)
@@ -134,6 +140,17 @@ function moveFormulas(edited: Edited, node: number, job: RefJob, rows: number, c
 	}
 }
 
+function cellCount(ranges: readonly SheetRange[]): number {
+	return ranges.reduce((sum, range) => sum + (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1), 0)
+}
+
+// The parts of `ranges` before the end of `used`.
+function usedParts(ranges: readonly SheetRange[], used: RuleMove["used"]): SheetRange[] {
+	return ranges
+		.filter(range => range.startRow < used.rows && range.startCol < used.cols)
+		.map(range => ({ ...range, endRow: Math.min(range.endRow, used.rows - 1), endCol: Math.min(range.endCol, used.cols - 1) }))
+}
+
 // A range list (an sqref attribute, or the text of an sqref child) carried by the move; false when none is left.
 function travel(edited: Edited, node: number, sheet: SheetMove, job: RefJob, what: string, done: Set<number>): boolean {
 	const { document, editor } = edited
@@ -143,20 +160,46 @@ function travel(edited: Edited, node: number, sheet: SheetMove, job: RefJob, wha
 
 	if (ranges === null || ranges.length === 0) refuse("structureLocked", `${what}: range`)
 
-	const next = ranges.some(range => sheet.touched.some(touched => intersects(range, touched))) ? sheet.ranges(ranges, what) : ranges
+	// A list the move leaves alone reads what moved as any formula does.
+	if (!ranges.some(range => sheet.touched.some(touched => intersects(range, touched)))) {
+		moveFormulas(edited, node, formula => job.formulas.shift(formula, job.own), done)
+
+		return true
+	}
+
+	const { kept, went } = sheet.split(ranges, what)
+	const next = [...kept, ...went.map(range => sheet.offset(range))]
 
 	if (next.length === 0) return false
+
+	if (child === undefined) editor.setAttribute(node, "sqref", formatSqref(next))
+	else editor.setText(child, formatSqref(next))
 
 	// Formulas are written for the top-left of the rectangle around the list's ranges.
 	const first = topLeft(ranges)
 	const now = topLeft(next)
-
-	if (next !== ranges) {
-		if (child === undefined) editor.setAttribute(node, "sqref", formatSqref(next))
-		else editor.setText(child, formatSqref(next))
+	const rows = now.row - first.row
+	const cols = now.col - first.col
+	// The cells that count: those of the sheet's used part, all of them where the list has none there.
+	const usedKept = usedParts(kept, sheet.used)
+	const usedWent = usedParts(went, sheet.used)
+	const [staying, going] = usedKept.length + usedWent.length > 0 ? [usedKept, usedWent] : [kept, went]
+	const read = [...staying, ...going]
+	const rule: RuleMove = {
+		rows,
+		cols,
+		cut: sheet.onSource && rows === sheet.rows && cols === sheet.cols,
+		reach: {
+			startRow: read.reduce((least, range) => Math.min(least, range.startRow), Infinity) - first.row,
+			startCol: read.reduce((least, range) => Math.min(least, range.startCol), Infinity) - first.col,
+			endRow: read.reduce((most, range) => Math.max(most, range.endRow), 0) - first.row,
+			endCol: read.reduce((most, range) => Math.max(most, range.endCol), 0) - first.col
+		},
+		used: sheet.used,
+		stays: cellCount(staying) >= cellCount(going)
 	}
 
-	moveFormulas(edited, node, job, now.row - first.row, now.col - first.col, done)
+	moveFormulas(edited, node, formula => moveRuleFormula(formula, job.own, sheet.move, rule), done)
 
 	return true
 }
@@ -213,13 +256,7 @@ function travelSection(name: string, markup: string, sheet: SheetMove, job: RefJ
 
 			if (placed === "moved") editor.setAttribute(node, "ref", formatRef(sheet.offset(range)))
 
-			const location = document.attribute(node, "location")
-			const next =
-				location === undefined || location === ""
-					? location
-					: (job.sheetLocation?.(location) ?? job.formulas.shift(location, job.own))
-
-			if (next !== undefined && next !== location) editor.setAttribute(node, "location", next)
+			moveLocation(edited, node, job.linkTargets, location => job.sheetLocation?.(location) ?? job.formulas.shift(location, job.own))
 		}
 
 		if (left === 0) return ""
@@ -335,6 +372,7 @@ async function plan(workbook: XlsxWorkbookModel, move: CellMove, slicing: Slicin
 			return true
 		})
 	}
+	const used = usedExtent(sourceModel.store, sourceModel.merges)
 	const sourceAfter = left(sourceModel, source)
 	const destinationAfter = destination === source ? sourceAfter : left(destinationModel, destination)
 
@@ -370,15 +408,18 @@ async function plan(workbook: XlsxWorkbookModel, move: CellMove, slicing: Slicin
 
 		if (model === null) refuse("structureLocked", "unreadSheet")
 
-		for (const relationship of liveRelationships(workbook, entry.part, model.relationships.all))
+		const relationships = liveRelationships(workbook, entry.part, model.relationships.all)
+
+		for (const relationship of relationships)
 			if (!relationship.external && relationship.partName !== undefined) owners.set(partKey(relationship.partName), entry)
 
-		const sheet = new SheetMove(entry, move)
+		const sheet = new SheetMove(entry, move, used)
 		const job: RefJob = {
 			own: entry.name,
 			shift: null,
 			formulas,
 			touch,
+			linkTargets: linkTargets(relationships),
 			...(workbook.format === "ods" && {
 				sheetLocation: (location: string) => (sheetAlone(workbook, entry.id, location) === null ? null : location)
 			})
@@ -462,14 +503,13 @@ async function plan(workbook: XlsxWorkbookModel, move: CellMove, slicing: Slicin
 				// A source the cut takes whole would have to follow it; one it takes in part keeps its range. The source
 				// is read from the head of the part, never the whole cache.
 				const bytes = await state.partBytes(part.name)
-				const found = bytes === null ? null : pivotSource(bytes, part.name)
+				const source = bytes === null ? null : pivotSource(bytes, part.name)
+				const sources = bytes === null ? [] : source === null ? pivotRangeSets(bytes, part.name) : [source]
 
 				if (
-					found !== null &&
-					found.sheet !== null &&
-					found.ref !== null &&
-					sameSheet(found.sheet, move.sheet) &&
-					contains(move.range, found.ref)
+					sources.some(
+						({ sheet, ref }) => sheet !== null && ref !== null && sameSheet(sheet, move.sheet) && contains(move.range, ref)
+					)
 				)
 					refuse("pivot", "pivotSources")
 				break

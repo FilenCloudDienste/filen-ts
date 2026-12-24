@@ -37,6 +37,9 @@ interface Criterion {
 	readonly pattern?: boolean
 }
 
+// The blank test, with the value LibreOffice gives it.
+const EMPTY = { operator: "empty", value: "66", type: "number" } as const satisfies Criterion
+
 // A customFilter as table:filter-condition says it.
 function criterion(operator: string, value: string): Criterion {
 	const said = OPERATORS[operator]
@@ -45,9 +48,8 @@ function criterion(operator: string, value: string): Criterion {
 
 	const negated = operator === "notEqual"
 
-	// The blank tests, with the values LibreOffice gives them.
 	if (negated && (value === "" || value === " ")) return { operator: "!empty", value: "67", type: "number" }
-	if (operator === "equal" && value === "") return { operator: "empty", value: "66", type: "number" }
+	if (operator === "equal" && value === "") return EMPTY
 	if (!Number.isNaN(filterNumber(value))) return { operator: said, value, type: "number" }
 	if (!negated && operator !== "equal") return { operator: said, value }
 
@@ -105,10 +107,21 @@ export function filterRange(markup: string, sheet: string, name: string, exact =
 		const customs = elements(document, filterColumn, "customFilters")[0]
 
 		if (values !== undefined) {
-			if (booleanAttribute(document, values, "blank", false) || elements(document, values, "dateGroupItem").length > 0)
-				throw new FilterRefused("A blank or date-group filter")
+			if (elements(document, values, "dateGroupItem").length > 0) throw new FilterRefused("A date-group filter")
 
 			const items = elements(document, values, "filter").map(node => document.attribute(node, "val") ?? "")
+
+			// Blanks are a value of no characters among others, the empty test alone. Such a value says them too where it is
+			// the only one: read back it is one with the blanks.
+			if (booleanAttribute(document, values, "blank", false)) {
+				if (items.length === 0) {
+					conditions.push(condition(field, EMPTY.operator, EMPTY.value, [], EMPTY.type))
+
+					continue
+				}
+
+				if (!items.includes("")) items.push("")
+			}
 
 			if (items.length === 0) continue
 

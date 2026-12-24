@@ -45,6 +45,7 @@ import {
 	colorDxf,
 	fillCellSortValue,
 	filterTargets,
+	grownFilterRange,
 	loadTables,
 	readCell,
 	sortStateParts,
@@ -294,8 +295,9 @@ function slotAt(cells: SortCells, line: number, position: number): number {
 	return low < (cells.lineStarts[line + 1] ?? 0) && cells.positions[low] === position ? (cells.slots[low] ?? -1) : -1
 }
 
-// The sort state a sort of `range` writes: on the sheet's autofilter or a table whose range it sorts (the data rows
-// below the header), or none.
+// The sort state a sort of `area` writes: on the sheet's autofilter (grown as the command's range did) or a table all
+// of whose data rows it sorts, as far down as the sheet holds anything, or none (a sort of some of them leaves the
+// state there is).
 function sortStateEdit(
 	document: XlsxDocument,
 	model: XlsxSheetModel,
@@ -305,17 +307,19 @@ function sortStateEdit(
 ): SortStateEdit | null {
 	if (command.orientation !== "rows") return null
 
-	for (const target of filterTargets(document, model, tables)) {
+	const { rowExtent } = model.store as SheetStore
+	const sortsAll = (data: SheetRange): boolean =>
+		area.startRow === data.startRow &&
+		area.endRow === Math.min(data.endRow, rowExtent - 1) &&
+		area.startCol === data.startCol &&
+		area.endCol === data.endCol
+
+	for (const own of filterTargets(document, model, tables)) {
+		// `filtered`: the command's range is the sheet's own filter's as grown (applySort).
+		const target = command.filtered === true && own.table === null ? { ...own, range: command.range } : own
 		const data = { ...target.range, startRow: target.range.startRow + 1 }
 
-		if (
-			data.startRow > data.endRow ||
-			area.startRow !== data.startRow ||
-			area.startCol !== data.startCol ||
-			area.endCol !== data.endCol
-		)
-			continue
-		if (area.endRow > data.endRow) continue
+		if (data.startRow > data.endRow || !sortsAll(data)) continue
 
 		const markup = sortStateMarkup(target.filter.prefix, {
 			ref: data,
@@ -334,7 +338,7 @@ function sortStateEdit(
 	for (const table of tables) {
 		const body = tableBody(table)
 
-		if (body === null || !contains(body, area) || body.startCol !== area.startCol || body.endCol !== area.endCol) continue
+		if (body === null || !sortsAll(body)) continue
 
 		const markup = sortStateMarkup(table.prefix, {
 			ref: body,
@@ -368,6 +372,38 @@ function conditionBy(document: XlsxDocument, key: SheetSortKey): { by?: SortCond
 		case "list":
 			return { by: { sortBy: "value", customList: by.items } }
 	}
+}
+
+// sort.apply as sent: a sort from the sheet's filter takes the rows typed directly below its range along, unless they
+// cannot move with the list (a conditional format or validation ending above them, say): then the range as it stands. A
+// total below the list is none of its rows (grownFilterRange).
+async function applySort(
+	document: XlsxDocument,
+	command: SheetCommandOf<"sort.apply">,
+	changes: SheetChangeSink,
+	slicing: Slicing | undefined
+): Promise<SheetHandled> {
+	if (command.filtered === true && command.header && command.orientation === "rows") {
+		const model = await document.ready(command.sheet, slicing)
+
+		try {
+			await loadTables(document, model)
+		} catch (error) {
+			if (error instanceof RefRefused) return { refused: error.refusal }
+
+			throw error
+		}
+
+		const range = grownFilterRange(document, model, command.range)
+
+		if (range.endRow > command.range.endRow) {
+			const handled = await sortRange(document, { ...command, range }, changes, slicing)
+
+			if (handled === null || !("refused" in handled)) return handled
+		}
+	}
+
+	return sortRange(document, { ...command, filtered: false }, changes, slicing)
 }
 
 export async function sortRange(
@@ -689,6 +725,7 @@ export async function reorderLines(
 	}
 
 	const before = new StoreSnapshot(store, true)
+	const calculations = document.calculations
 	const shownBefore = new Map(document.shownResults.get(sheet) ?? [])
 	if (moves.length > 0) {
 		// A shared formula a moved cell belongs to becomes formulas of their own first (its master or a child moving
@@ -827,7 +864,10 @@ export async function reorderLines(
 	// The engine takes the moved cells as they now stand; its results are the log's (not read back, but under manual
 	// calculation: XlsxDocument.restoredResults).
 	const syncEngine = async (): Promise<void> => {
-		if (moves.length > 0 && document.engine !== null) document.restoredResults(await engineInParts(document.manualCalc))
+		if (moves.length === 0) return
+		if (document.engine !== null) document.restoredResults(await engineInParts(document.manualCalc))
+
+		document.snapshotRestored(sheet, calculations)
 	}
 	const report = (sink: SheetChangeSink): void => {
 		if (moves.length > 0) sink.content(sheet, area)
@@ -1094,7 +1134,7 @@ export const sortFeature = defineSheetFeature<XlsxDocument>({
 	commands: {
 		"sort.apply": {
 			info: { write: true, protection: "sort" },
-			run: (context, command) => sortRange(context.doc, command, context.changes, context.slicing)
+			run: (context, command) => applySort(context.doc, command, context.changes, context.slicing)
 		}
 	},
 	queries: {

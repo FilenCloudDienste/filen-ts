@@ -7,7 +7,7 @@ import { UnheldCollector, unheldDifference, type OdsUnheld, type UnheldItem } fr
 import { SourceAxis } from "../core/ods/write/axis"
 import { ChangeLog } from "../core/xlsx/model/changes"
 import { odsBytes, table, type OdsParts } from "./odsFixtures"
-import { IMMEDIATE } from "./sheetSessionFixtures"
+import { IMMEDIATE, tileTexts } from "./sheetSessionFixtures"
 import { budget, cpuMs } from "./timing"
 
 // What an OpenDocument spreadsheet names cells by but the model does not carry (formulas outside the engine's
@@ -148,6 +148,34 @@ describe("ODS formulas the model does not carry", () => {
 		})
 
 		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+		session.close()
+	})
+
+	it("sorts a filter's own rows alone where one lies below them", async () => {
+		const row = (first: string, second = ""): string => `<table:table-row>${cell(first)}${second}</table:table-row>`
+		const ranges =
+			'<table:database-ranges><table:database-range table:name="__Anonymous_Sheet_DB__0" table:target-range-address="S.A1:S.B3" table:display-filter-buttons="true"/></table:database-ranges>'
+		const { session, sheets } = await open({
+			body: sheet(row("N") + row("3") + row("1") + row("2", kept("of:=FORMULA([.D9])"))) + ranges
+		})
+		const s = sheets[0] ?? 0
+		const result = await run(session, {
+			type: "sort.apply",
+			sheet: s,
+			range: { startRow: 0, startCol: 0, endRow: 2, endCol: 1 },
+			orientation: "rows",
+			header: true,
+			caseSensitive: false,
+			keys: [{ index: 0, descending: false }],
+			filtered: true
+		})
+
+		expect(result.ok ? "ok" : result.refusal).toBe("ok")
+
+		const { tiles } = await session.tiles(s, Uint32Array.of(0, 0))
+		const shown = tileTexts(tiles[0]!)
+
+		expect([1, 2, 3].map(at => shown.get(`${at},0`))).toEqual(["1", "3", "2"])
 		session.close()
 	})
 

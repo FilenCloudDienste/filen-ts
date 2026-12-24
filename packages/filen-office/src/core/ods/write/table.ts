@@ -84,7 +84,9 @@ const NO_ROW_PROPS: OdsSourceRowProps = {
 	pageBreak: false,
 	hidden: false,
 	outline: 0,
-	defaultCellStyle: undefined
+	defaultCellStyle: undefined,
+	namedFirst: 0,
+	namedEnd: 0
 }
 
 interface CellExtras {
@@ -438,6 +440,8 @@ export class TableWriter {
 	// from which cells shifted in a band may.
 	private readonly columnsMoved: boolean
 	private readonly movedFrom: number
+	// Whether the model's formats of empty cells (XlsxStyleRuns) are not the source's own: restyled, or only moved.
+	private readonly runsEdited: boolean
 	// The columns are through: rows come next.
 	hasRowsStarted = false
 	// Some row of the table was written.
@@ -494,6 +498,7 @@ export class TableWriter {
 		this.colAxis = sheet === null ? SourceAxis.identity(0) : sheet.colAxis
 		this.columnsMoved = !this.colAxis.identity
 		this.movedFrom = model instanceof OdsSheet ? model.movedFrom : SHEET_MAX_ROWS
+		this.runsEdited = source !== null && model.styleRuns !== source.styleRuns
 		this.regroup = source !== null && (model.rowGroupsEdited === true || this.insertedOffLevel(source))
 
 		// Rows read back alone carry no group: the whole file's proof compares their levels.
@@ -805,8 +810,9 @@ export class TableWriter {
 	}
 
 	// Whether a cell of format `xf` names its style, in a row whose cells take `rowXf` without one (-1: their column's).
-	namesStyle(xf: number, col: number, rowXf: number): boolean {
-		return xf !== (rowXf >= 0 ? rowXf : this.columnXf(col))
+	// A row of a format of its own: every one, as its empty cells take the row's in some readers, the column's in others.
+	namesStyle(xf: number, row: number, col: number, rowXf: number): boolean {
+		return rowXf >= 0 ? xf !== rowXf : this.view.rowStyle(row) >= 0 || xf !== this.columnXf(col)
 	}
 
 	private sameProps(source: SourceRowProps, row: number): boolean {
@@ -887,7 +893,7 @@ export class TableWriter {
 			if (this.movedFrom > target && this.movedFrom < stop) special.add(this.movedFrom)
 
 			// Rows alike only between where formats of empty cells and merges change.
-			if (this.columnsMoved || stop > this.movedFrom) {
+			if (this.runsEdited || this.columnsMoved || stop > this.movedFrom)
 				this.model.styleRuns?.forEach(
 					{ startRow: target, startCol: 0, endRow: stop - 1, endCol: SHEET_MAX_COLS - 1 },
 					(startRow, _c, endRow) => {
@@ -896,6 +902,7 @@ export class TableWriter {
 					}
 				)
 
+			if (this.columnsMoved || stop > this.movedFrom) {
 				for (const merge of this.view.mergesBetween(target, stop)) {
 					const last = Math.min(merge.endRow + 1, stop - 1)
 
@@ -909,6 +916,9 @@ export class TableWriter {
 			}
 
 			const ordered = [...special].sort((a, b) => a - b)
+			const from = at
+			// Whether a row's cells show other formats than its source row's although no edit marked it.
+			const restyled = (of: number): boolean => this.restyled(of, from + of - target) || this.columnsLeft(of, from + of - target)
 			let row = target
 
 			const plain = (to: number): void => {
@@ -916,7 +926,7 @@ export class TableWriter {
 
 				const count = to - row
 
-				const moved = this.columnsMoved || row >= this.movedFrom
+				const moved = this.columnsMoved || row >= this.movedFrom || restyled(row)
 
 				if (moved || !this.sameProps(props, row)) {
 					// A run's (or no) properties over these rows: the same for each.
@@ -936,13 +946,13 @@ export class TableWriter {
 				plain(next)
 
 				const marked = this.view.markedIn(next, next + 1).length > 0 || this.features.rows.has(next)
-				const nextRun = this.view.runsIn(next, next + 1)[0]
+				const stored = this.view.storeRowsIn(next, next + 1).length > 0
 
-				if (marked || this.columnsMoved || next >= this.movedFrom || respanned.includes(next)) {
+				if (marked || this.columnsMoved || next >= this.movedFrom || respanned.includes(next) || (stored && restyled(next))) {
 					add({ kind: "rewrite", target: next, count: 1 })
 					row = next + 1
-				} else if (nextRun !== undefined && this.view.storeRowsIn(next, next + 1).length === 0) {
-					// Left to the next one's plain(): rows inside the run may be special too.
+				} else if (!stored) {
+					// Left to the next one's plain(): the rows up to it are alike.
 					continue
 				} else {
 					if (this.sameProps(props, next)) add({ kind: "copy", count: 1 })
@@ -970,6 +980,103 @@ export class TableWriter {
 		this.passNest = pass ? (this.pending[0]?.nest ?? "") : ""
 
 		return pass ? "pass" : "capture"
+	}
+
+	// The columns whose cells default to another format than the source's (`was`), where they are now.
+	private restyledColumnsNow: readonly RestyledColumns[] | null = null
+
+	private get restyledColumns(): readonly RestyledColumns[] {
+		if (this.restyledColumnsNow !== null) return this.restyledColumnsNow
+
+		const was = this.source?.cols ?? []
+		const now = this.model.cols
+		const styleOf = (cols: readonly XlsxColRange[], col: number): number =>
+			Math.max(0, cols.find(range => col >= range.first && col <= range.last)?.style ?? 0)
+		const out: RestyledColumns[] = []
+
+		if (was !== now)
+			this.colAxis.forEach((target, source, length) => {
+				const cuts = new Set([target, target + length])
+
+				for (const range of was) cuts.add(range.first - source + target).add(range.last + 1 - source + target)
+				for (const range of now) cuts.add(range.first).add(range.last + 1)
+
+				const bounds = [...cuts].filter(col => col >= target && col <= target + length).sort((a, b) => a - b)
+
+				for (let k = 0; k + 1 < bounds.length; k++) {
+					const first = bounds[k] ?? 0
+					const old = styleOf(was, first - target + source)
+
+					if (old !== styleOf(now, first))
+						out.push({ first, last: (bounds[k + 1] ?? 0) - 1, source: first - target + source, was: old })
+				}
+			})
+
+		this.restyledColumnsNow = out
+
+		return out
+	}
+
+	// Whether the cells of target row `row`, source row `at`, name no format or theirs as their column no longer has it: an
+	// empty one naming the format its column had, or a stored one keeping that format, which may name none.
+	private columnsLeft(row: number, at: number): boolean {
+		const columns = this.restyledColumns
+
+		if (columns.length === 0) return false
+
+		const props = this.source?.rowProps.at(at)
+
+		if (
+			props !== undefined &&
+			columns.some(({ first, last, source }) => source < props.namedEnd && source + last - first >= props.namedFirst)
+		)
+			return true
+
+		const store = this.view.store
+
+		return this.view
+			.cellCols(row)
+			.some(col => columns.find(range => col >= range.first && col <= range.last)?.was === store.style(store.locate(row, col)))
+	}
+
+	// Whether target row `row` has other formats of empty cells (XlsxStyleRuns) than the cells of source row `at` it holds:
+	// a format edit restyles them where they are, structure edits only move them.
+	private restyled(row: number, at: number): boolean {
+		if (!this.runsEdited) return false
+
+		let differs = false
+
+		this.source?.styleRuns?.forEach(
+			{ startRow: at, startCol: 0, endRow: at, endCol: SHEET_MAX_COLS - 1 },
+			(_r0, startCol, _r1, endCol, xf) => {
+				for (let col = startCol; col <= endCol && !differs;) {
+					const target = this.colAxis.target(col)
+
+					if (target < 0) {
+						const kept = this.colAxis.nextKept(col)
+
+						if (kept < 0) break
+
+						col = kept
+
+						continue
+					}
+
+					const length = Math.min(endCol - col + 1, this.colAxis.runFrom(col))
+
+					this.model.styleRuns?.forEach(
+						{ startRow: row, startCol: target, endRow: row, endCol: target + length - 1 },
+						(_a, _b, _c, _d, now) => {
+							if (now !== xf) differs = true
+						}
+					)
+
+					col += length
+				}
+			}
+		)
+
+		return differs
 	}
 
 	private rowGroups(): RowGroups {
@@ -1170,9 +1277,15 @@ export class TableWriter {
 		for (const decision of decisions) {
 			if (decision.kind !== "rewrite") continue
 
+			const at = this.rowAxis.source(decision.target)
+
+			// Its rows are alike.
+			if (this.restyled(decision.target, at)) return false
+
 			for (let row = decision.target; row < decision.target + decision.count; row++)
 				if (
 					row >= this.movedFrom ||
+					this.columnsLeft(row, at) ||
 					features.rows.has(row) ||
 					this.view.markedIn(row, row + 1).length > 0 ||
 					this.view.mergesIn(row).length > 0 ||
@@ -1732,7 +1845,6 @@ export class TableWriter {
 		extras: CellExtras,
 		rowXf = -1
 	): string {
-		const implicit = rowXf >= 0 ? rowXf : this.columnXf(col)
 		const merge = this.view.mergeAt(row, col)
 		const covered = this.view.covered(row, col)
 		const styles = this.context.styles
@@ -1740,7 +1852,7 @@ export class TableWriter {
 		if (cell.formula !== null && cell.formula !== "" && repeat > 1) throw new CellRefused("a repeated formula")
 
 		return cellMarkup(cell, {
-			styleName: cell.xf === implicit ? undefined : styles.cell(cell.xf),
+			styleName: this.namesStyle(cell.xf, row, col, rowXf) ? styles.cell(cell.xf) : undefined,
 			repeat: merge === undefined ? repeat : 1,
 			colSpan: merge === undefined ? 1 : merge.endCol - merge.startCol + 1,
 			rowSpan: merge === undefined ? 1 : merge.endRow - merge.startRow + 1,
@@ -1991,7 +2103,10 @@ export class TableWriter {
 					sameShapes &&
 					sameValidation &&
 					sameContent(model, read) &&
-					model.xf === read.xf
+					model.xf === read.xf &&
+					// A cell naming no style takes its row's or column's as they are written.
+					(!this.namesStyle(model.xf, target, from, rowXf) ||
+						tagAttribute(element.subarray(source.start, source.openEnd), "table:style-name") !== undefined)
 				) {
 					out.push(this.copyCell(element, source, to - from))
 
@@ -2115,6 +2230,14 @@ export interface SpanRow {
 	readonly target: number
 	readonly count: number
 	readonly markup: string
+}
+
+interface RestyledColumns {
+	readonly first: number
+	readonly last: number
+	// `first` in the source.
+	readonly source: number
+	readonly was: number
 }
 
 interface QueuedRow {

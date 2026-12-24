@@ -1109,6 +1109,34 @@ export function formulaTranslator(formula: string): (rows: number, cols: number)
 		})
 }
 
+// An area with its relative coordinates moved `rows` down and `cols` right, wrapping past the grid's last row or
+// column to its first (and back).
+function wrappedArea(area: RefArea, rows: number, cols: number): RefArea {
+	const wrap = (at: number, by: number, limit: number): number => (((at + by) % limit) + limit) % limit
+	const moveRows = area.kind !== "cols"
+	const moveCols = area.kind !== "rows"
+
+	return {
+		...area,
+		startRow: moveRows && !area.startRowAbs ? wrap(area.startRow, rows, MAX_ROWS) : area.startRow,
+		endRow: moveRows && !area.endRowAbs ? wrap(area.endRow, rows, MAX_ROWS) : area.endRow,
+		startCol: moveCols && !area.startColAbs ? wrap(area.startCol, cols, MAX_COLUMNS) : area.startCol,
+		endCol: moveCols && !area.endColAbs ? wrap(area.endCol, cols, MAX_COLUMNS) : area.endCol
+	}
+}
+
+// A reference of a rule's formula (a conditional format's, a validation's) written for one cell, as written for the
+// cell `rows` down and `cols` right: relative coordinates wrap round the grid, as such formulas are read (Excel's
+// B1>=B1048576 over B1:B10 reads B9 in B10). References into other workbooks move too.
+export function ruleReferenceAt(ref: FormulaRef, rows: number, cols: number): FormulaRef | undefined {
+	return ref.area === null ? undefined : { ...ref, area: wrappedArea(ref.area, rows, cols) }
+}
+
+// A rule's formula written for the cell `rows` down and `cols` right of the one it is written for (ruleReferenceAt).
+export function ruleFormulaAt(formula: string, rows: number, cols: number): string {
+	return rows === 0 && cols === 0 ? formula : rewriteFormula(formula, ref => ruleReferenceAt(ref, rows, cols))
+}
+
 export function sameSheet(a: string, b: string): boolean {
 	return a === b || a.toUpperCase() === b.toUpperCase()
 }
@@ -1492,33 +1520,40 @@ export function holdsRelativeReference(formula: string): boolean {
 	)
 }
 
+// Whether a defined name's formula holds a 3-D reference (Jan:Mar!$A$1) into this workbook.
+export function holdsSheetSpan(formula: string): boolean {
+	return formulaParts(formula).some(part => typeof part !== "string" && !part.ref.external && part.ref.lastSheet !== null)
+}
+
+// Whether a formula names a cell of `sheet`: on its own, within a 3-D span (`sheets`: the workbook's, in order), or
+// without saying which sheet.
+export function readsSheet(formula: string, sheet: string, sheets: readonly string[]): boolean {
+	const at = (name: string): number => sheets.findIndex(entry => sameSheet(entry, name))
+	const place = at(sheet)
+
+	return formulaParts(formula).some(part => {
+		if (typeof part === "string" || part.ref.external) return false
+
+		const { sheet: first, lastSheet: last } = part.ref
+
+		if (first === null || sameSheet(first, sheet)) return true
+		if (last === null) return false
+
+		const ends = [at(first), at(last)]
+
+		return Math.min(...ends) <= place && place <= Math.max(...ends)
+	})
+}
+
 // A defined name's formula with its relative references moved `rows` down and `cols` right, wrapping past the grid's
 // last row or column to its first (and back): SpreadsheetML stores a relative name as read from A1, so used in the
 // cell `rows`, `cols` it reads this.
 export function relativeNameAt(formula: string, rows: number, cols: number): string {
 	if (rows === 0 && cols === 0) return formula
 
-	const wrap = (at: number, by: number, limit: number): number => (((at + by) % limit) + limit) % limit
-
-	return render(formulaParts(formula), ref => {
-		const area = ref.area
-
-		if (ref.external || area === null || !relativeArea(area)) return undefined
-
-		const moveRows = area.kind !== "cols"
-		const moveCols = area.kind !== "rows"
-
-		return {
-			...ref,
-			area: {
-				...area,
-				startRow: moveRows && !area.startRowAbs ? wrap(area.startRow, rows, MAX_ROWS) : area.startRow,
-				endRow: moveRows && !area.endRowAbs ? wrap(area.endRow, rows, MAX_ROWS) : area.endRow,
-				startCol: moveCols && !area.startColAbs ? wrap(area.startCol, cols, MAX_COLUMNS) : area.startCol,
-				endCol: moveCols && !area.endColAbs ? wrap(area.endCol, cols, MAX_COLUMNS) : area.endCol
-			}
-		}
-	})
+	return render(formulaParts(formula), ref =>
+		ref.external || ref.area === null || !relativeArea(ref.area) ? undefined : { ...ref, area: wrappedArea(ref.area, rows, cols) }
+	)
 }
 
 // A defined name's formula as the cell `rows`, `cols` reads it. What reads a built-in name (a print area, print titles,
@@ -1582,7 +1617,8 @@ const NAME_DEPTH = 32
 const NAME_TEXT_BUDGET = 1 << 18
 
 // A formula at the cell `row`, `col` of sheet `own` with each defined name read against its cell (one holding a
-// relative reference, or reading one) spelled as what it reads there (relativeNameAt): the engine takes no such name.
+// relative reference or a 3-D one, or reading one) spelled as what it reads there (relativeNameAt): the engine takes no
+// such name.
 // `definition` gives a name's formula (upper case) as the formula on sheet `sheet` (its own, or the one qualifying the
 // name) finds it, undefined for none or one read as a name; `scope` the sheet a name's formula is written on (null: a
 // workbook name's). Null when names read one another without end, or spell more text than NAME_TEXT_BUDGET.
@@ -3000,7 +3036,7 @@ function arrayTooLarge(formula: string): boolean {
 }
 
 // The end of the call whose "(" is at `open`, and its top-level argument texts.
-function callArguments(text: string, open: number): { end: number; args: string[] } | null {
+export function callArguments(text: string, open: number): { end: number; args: string[] } | null {
 	const args: string[] = []
 	let depth = 0
 	let start = open + 1

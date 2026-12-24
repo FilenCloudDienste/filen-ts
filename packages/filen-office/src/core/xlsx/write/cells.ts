@@ -62,6 +62,8 @@ const TYPES: Readonly<Record<number, string>> = {
 	[CellKind.ERROR]: "e",
 	[CellKind.DATE]: "d"
 }
+// How a number past a double is written where no source cell spells it: the error it is shown as.
+const OVERFLOW = "#NUM!"
 const FORMULA_FLAGS: readonly (readonly [string, number])[] = [
 	["aca", FormulaFlag.ALWAYS_ARRAY],
 	["dt2D", FormulaFlag.TWO_D],
@@ -404,7 +406,8 @@ function decodeCell(document: XmlDocument, node: number, base: number, row: numb
 				text = value
 				break
 			case "n":
-				numeric = number(value, Number.NaN)
+				// As the reader takes it: a number past a double reads as infinite, so an unchanged cell still equals its source.
+				numeric = value.trim() === "" ? Number.NaN : Number(value)
 				kind = Number.isNaN(numeric) ? UNREADABLE : CellKind.NUMBER
 				break
 			default:
@@ -517,8 +520,12 @@ export function sameFormula(decoded: DecodedFormula | null, cm: number, formula:
 	)
 }
 
+function overflows(kind: number, value: number): boolean {
+	return kind === CellKind.NUMBER && (value === Number.POSITIVE_INFINITY || value === Number.NEGATIVE_INFINITY)
+}
+
 export function sameValue(cell: DecodedCell, kind: number, value: number, strings: XlsxSheetStrings): boolean {
-	if (cell.kind !== kind) return false
+	if (cell.kind !== kind) return cell.kind === CellKind.ERROR && cell.text === OVERFLOW && overflows(kind, value)
 	if (kind === CellKind.EMPTY) return true
 	if (TEXT_KINDS.has(kind)) return cell.text === strings.text(value)
 
@@ -600,13 +607,17 @@ function writeCell(
 
 	if (style !== 0) out.ascii(` s="${style}"`)
 
-	const type = TYPES[kind]
+	const same = keep !== undefined && sameValue(keep, kind, value, strings)
+	const sourceValue = keep?.valueSpan ?? null
+	// A value the store holds as the source cell did: its <v> as written (number text, spelling).
+	const copied = same && bytes !== null && sourceValue !== null && kind !== CellKind.EMPTY && kind !== CellKind.INLINE_STRING
+	const type = TYPES[copied ? keep.kind : overflows(kind, value) ? CellKind.ERROR : kind]
 
 	if (type !== undefined) out.ascii(` t="${type}"`)
 	if (formula !== null && formula.cellMetadata >= 0) out.ascii(` cm="${formula.cellMetadata}"`)
 
 	if (keep !== undefined && bytes !== null) {
-		if (keep.vm && sameValue(keep, kind, value, strings)) {
+		if (keep.vm && same) {
 			const tag = scanTag(bytes, keep.start)
 			const at = tag === undefined ? -1 : findAttribute(bytes, tag, "vm")
 
@@ -640,23 +651,18 @@ function writeCell(
 		writeFormula(out, n, formula)
 	}
 
-	const sourceValue = keep?.valueSpan ?? null
-
-	// A value the store holds as the source cell did: its <v> as written (number text, spelling).
-	if (
-		kind !== CellKind.EMPTY &&
-		kind !== CellKind.INLINE_STRING &&
-		bytes !== null &&
-		keep !== undefined &&
-		sourceValue !== null &&
-		sameValue(keep, kind, value, strings)
-	) {
+	if (copied) {
 		out.bytes(bytes, sourceValue[0], sourceValue[1])
 	} else
 		switch (kind) {
 			case CellKind.EMPTY:
 				break
 			case CellKind.NUMBER:
+				if (overflows(kind, value)) {
+					out.ascii(`<${n.v}>${OVERFLOW}</${n.v}>`)
+					break
+				}
+
 				if (!Number.isFinite(value)) throw new XlsxWriteError("write", `Cell ${cellRef(row, col)} holds ${String(value)}`)
 
 				out.ascii(`<${n.v}>${formatNumber(value)}</${n.v}>`)

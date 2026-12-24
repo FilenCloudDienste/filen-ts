@@ -10,6 +10,8 @@ import { CellKind, RowFlag, rowRunAt, type XlsxSheetModel } from "../core/xlsx/m
 import type { SheetStore } from "../core/xlsx/model/store"
 import type { XlsxWorkbook } from "../core/xlsx/model/workbook"
 import { buildWorkbook } from "./xlsxReadFixtures"
+import { buildFixture } from "./xlsxWriteFixtures"
+import { STYLES_WITH } from "./sheetCfFixtures"
 import { odsBytes, shownRows, table } from "./odsFixtures"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE } from "./sheetSessionFixtures"
@@ -233,6 +235,25 @@ describe("xlsx to ods", () => {
 		expect(dxf).not.toBeNull()
 		expect(back.workbook.styles.dxfs[Number(dxf?.[1])]?.font?.bold).toBe(true)
 		expect(result.lossy).toContainEqual({ kind: "conditionalFormat", count: 1, sheets: ["S"] })
+	})
+
+	it("carries a rule's fill over when its format names no pattern, and none where it names none", async () => {
+		const rule = (dxfId: number): string =>
+			`<conditionalFormatting sqref="A${String(dxfId + 1)}"><cfRule type="cellIs" dxfId="${String(dxfId)}" priority="${String(dxfId + 1)}" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting>`
+		const dxf = (pattern: string): string =>
+			`<dxf><font><color rgb="FF9C0006"/></font><fill><patternFill${pattern}><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf>`
+		const source = buildFixture({
+			sheets: [{ name: "S", body: `<sheetData/>${rule(0)}${rule(1)}` }],
+			styles: STYLES_WITH([dxf(""), dxf(' patternType="none"')])
+		})
+		const result = converted(await convertSheet(source, "xlsx", "ods"))
+		const written = strFromU8(unzipSync(result.bytes)["styles.xml"] ?? new Uint8Array(0))
+		const styles = [...written.matchAll(/style:name="ConditionalStyle_\d+"[^>]*>(.*?)<\/style:style>/gu)].map(match => match[1])
+
+		expect(styles).toEqual([
+			'<style:table-cell-properties fo:background-color="#ffc7ce"/><style:text-properties fo:color="#9c0006"/>',
+			'<style:text-properties fo:color="#9c0006"/>'
+		])
 	})
 
 	it("carries the page over as a master page: paper, margins, scale, headers with their fields, breaks and print titles", async () => {

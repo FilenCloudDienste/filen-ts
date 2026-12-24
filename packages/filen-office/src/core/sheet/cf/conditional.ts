@@ -550,13 +550,13 @@ export class SheetConditionalFormats {
 		return this.rules.filter(rule => intersects(rule.bounds, range) && rule.index.any(range))
 	}
 
-	// The ranges whose tiles show the rules.
-	lookRanges(): SheetRange[] {
+	// The ranges whose tiles show the rules (those `which` names).
+	lookRanges(which: (rule: PreparedRule) => boolean = () => true): SheetRange[] {
 		const seen = new Set<RangeIndex>()
 		const ranges: SheetRange[] = []
 
 		for (const rule of this.rules) {
-			if (seen.has(rule.index)) continue
+			if (seen.has(rule.index) || !which(rule)) continue
 
 			seen.add(rule.index)
 			appendAll(ranges, addedRanges(rule.index))
