@@ -1,5 +1,6 @@
 import {
 	Box3,
+	BufferAttribute,
 	BufferGeometry,
 	DoubleSide,
 	Group,
@@ -74,16 +75,35 @@ function refuse(check: Preflight): void {
 
 const SURFACE = 0xb4bcc8
 
-// A bare geometry (STL, PLY) as a lit mesh, or as points when it has no faces.
-function geometryObject(geometry: BufferGeometry): Object3D {
-	const colored = geometry.hasAttribute("color")
+// A point's size over its cloud's radius, so a cloud looks the same in any unit; the size itself when it has no extent.
+const POINT_SIZE = 0.01
 
-	if (geometry.index === null && !geometry.hasAttribute("normal") && geometry.getAttribute("position").count % 3 !== 0) {
-		return new Points(
-			geometry,
-			new PointsMaterial({ size: 0.01, vertexColors: colored, color: colored ? 0xffffff : SURFACE, sizeAttenuation: true })
-		)
-	}
+// Whether a parsed PLY has triangles: none without faces, and none when every face has more than four corners, which
+// PLYLoader drops. Per-face colours or texture coordinates leave a mesh without an index too: un-indexing rebuilds each
+// attribute as a plain BufferAttribute, where the ones read from the file are of a typed subclass.
+function plyHasTriangles(geometry: BufferGeometry): boolean {
+	return geometry.index !== null || geometry.getAttribute("position").constructor === BufferAttribute
+}
+
+// A PLY without triangles as unlit points.
+function pointsObject(geometry: BufferGeometry): Object3D {
+	// Colours of dropped faces, three to a face, are not the points' own.
+	const colored = geometry.hasAttribute("color") && geometry.getAttribute("color").count === geometry.getAttribute("position").count
+
+	if (geometry.boundingSphere === null) geometry.computeBoundingSphere()
+
+	// A radius of 0 or NaN falls back too.
+	const size = (geometry.boundingSphere?.radius ?? 0) * POINT_SIZE || POINT_SIZE
+
+	return new Points(
+		geometry,
+		new PointsMaterial({ size, vertexColors: colored, color: colored ? 0xffffff : SURFACE, sizeAttenuation: true })
+	)
+}
+
+// A bare geometry (STL, PLY) as a lit mesh.
+function meshObject(geometry: BufferGeometry): Object3D {
+	const colored = geometry.hasAttribute("color")
 
 	if (!geometry.hasAttribute("normal")) geometry.computeVertexNormals()
 
@@ -237,11 +257,14 @@ export async function loadModel(
 		case "stl":
 			refuse(preflightStl(bytes))
 
-			return { root: geometryObject(new STLLoader().parse(buffer(bytes))), animations: [] }
-		case "ply":
+			return { root: meshObject(new STLLoader().parse(buffer(bytes))), animations: [] }
+		case "ply": {
 			refuse(preflightPly(bytes))
 
-			return { root: geometryObject(new PLYLoader().parse(buffer(bytes))), animations: [] }
+			const geometry = new PLYLoader().parse(buffer(bytes))
+
+			return { root: plyHasTriangles(geometry) ? meshObject(geometry) : pointsObject(geometry), animations: [] }
+		}
 		case "obj":
 			return await loadObj(bytes, fetchText)
 		case "gltf":

@@ -147,6 +147,10 @@ describe("preflight", () => {
 		const ply = encode("ply\nformat ascii 1.0\nelement vertex 8\nproperty float x\nelement face 12\nend_header\n")
 
 		expect(plyCounts(ply)).toEqual({ vertices: 8, faces: 12 })
+		// Lone CR and CRLF line ends, as the loader splits them.
+		for (const eol of ["\r", "\r\n"]) {
+			expect(plyCounts(encode(new TextDecoder().decode(ply).replaceAll("\n", eol)))).toEqual({ vertices: 8, faces: 12 })
+		}
 		expect(preflightPly(ply)).toEqual({ ok: true })
 		expect(preflightPly(encode("ply\nformat ascii 1.0\nelement vertex 40000000\nend_header\n"))).toEqual({
 			ok: false,

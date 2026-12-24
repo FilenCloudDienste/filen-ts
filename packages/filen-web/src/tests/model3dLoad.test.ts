@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it, vi } from "vitest"
 import { deflateSync, strToU8, zipSync } from "fflate"
-import { ImageBitmapLoader, ImageLoader, type Texture } from "three"
+import { ImageBitmapLoader, ImageLoader, Mesh, Points, PointsMaterial, type Texture } from "three"
 import { KTX2Loader } from "three/examples/jsm/loaders/KTX2Loader.js"
 import {
 	installTextureShim,
@@ -140,6 +140,141 @@ describe("loadModel", () => {
 		await expect(
 			loadModel(encode("ply\nformat ascii 1.0\nelement vertex 40000000\nend_header\n"), "ply", null, () => Promise.resolve(null))
 		).rejects.toBeInstanceOf(ModelRefusedError)
+	})
+})
+
+interface PlyParts {
+	readonly properties?: readonly string[]
+	readonly faceHeader?: readonly string[]
+	readonly faces?: readonly string[]
+	readonly eol?: string
+}
+
+// An ASCII PLY of `vertices`, each its property values in order, and its header and body lines after them.
+function plyOf(
+	vertices: readonly (readonly number[])[],
+	{ properties = ["x", "y", "z"], faceHeader = [], faces = [], eol = "\n" }: PlyParts = {}
+): Uint8Array {
+	return encode(
+		[
+			"ply",
+			"format ascii 1.0",
+			`element vertex ${String(vertices.length)}`,
+			...properties.map(name => `property float ${name}`),
+			...faceHeader,
+			"end_header",
+			...vertices.map(vertex => vertex.join(" ")),
+			...faces,
+			""
+		].join(eol)
+	)
+}
+
+describe("a PLY's object", () => {
+	const corners = [
+		[0, 0, 0],
+		[2, 0, 0],
+		[0, 2, 0]
+	]
+	const pentagon = [
+		[0, 0, 0],
+		[2, 0, 0],
+		[3, 2, 0],
+		[1, 3, 0],
+		[-1, 2, 0]
+	]
+	const face = ["element face 1", "property list uchar int vertex_indices"]
+	const twoFaces = ["element face 2", "property list uchar int vertex_indices"]
+	const faceColors = ["property uchar red", "property uchar green", "property uchar blue"]
+	const load = async (bytes: Uint8Array) => (await loadModel(bytes, "ply", null, () => Promise.resolve(null))).root
+
+	it.each([
+		["a point count divisible by three", plyOf(corners)],
+		["any other point count", plyOf(corners.slice(1))],
+		[
+			"normals",
+			plyOf(
+				corners.map(corner => [...corner, 0, 0, 1]),
+				{ properties: ["x", "y", "z", "nx", "ny", "nz"] }
+			)
+		],
+		["a face element of none", plyOf(corners, { faceHeader: ["element face 0", "property list uchar int vertex_indices"] })],
+		// The loader reads triangles and quads, and drops every other face.
+		["a pentagon", plyOf(pentagon, { faceHeader: face, faces: ["5 0 1 2 3 4"] })],
+		[
+			"a pentagon among a vertex count divisible by three",
+			plyOf([...pentagon, [1, 1, 0]], { faceHeader: face, faces: ["5 0 1 2 3 4"] })
+		],
+		["a coloured pentagon", plyOf(pentagon, { faceHeader: [...face, ...faceColors], faces: ["5 0 1 2 3 4 255 0 0"] })]
+	])("is points without a triangle to draw: %s", async (_, bytes) => {
+		const root = await load(bytes)
+
+		expect(root).toBeInstanceOf(Points)
+		expect(modelInfo(root).triangles).toBe(0)
+	})
+
+	it.each([
+		["indexed", plyOf(corners, { faceHeader: face, faces: ["3 0 1 2"] })],
+		["with lone CR line ends", plyOf(corners, { faceHeader: face, faces: ["3 0 1 2"], eol: "\r" })],
+		[
+			"un-indexed by its per-face texture coordinates",
+			plyOf(corners, { faceHeader: [...face, "property list uchar float texcoord"], faces: ["3 0 1 2 6 0 0 1 0 0 1"] })
+		],
+		[
+			"un-indexed by its per-face colours",
+			plyOf([...corners, [2, 2, 0]], { faceHeader: [...face, ...faceColors], faces: ["3 0 1 2 255 0 0"] })
+		],
+		[
+			"un-indexed with as many vertices as before",
+			plyOf(corners, { faceHeader: [...face, ...faceColors], faces: ["3 0 1 2 255 0 0"] })
+		],
+		["with a pentagon the loader drops", plyOf(pentagon, { faceHeader: twoFaces, faces: ["3 0 1 2", "5 0 1 2 3 4"] })]
+	])("is a mesh with faces: %s", async (_, bytes) => {
+		const root = await load(bytes)
+
+		expect(root).toBeInstanceOf(Mesh)
+		expect(modelInfo(root).triangles).toBe(1)
+	})
+
+	it("colours its points by their own colours, not by those of dropped faces", async () => {
+		const colored = async (bytes: Uint8Array) => {
+			const root = await load(bytes)
+
+			if (!(root instanceof Points) || !(root.material instanceof PointsMaterial)) throw new Error("not points")
+
+			return root.material.vertexColors
+		}
+		const properties = ["x", "y", "z", "red", "green", "blue"]
+
+		expect(
+			await colored(
+				plyOf(
+					corners.map(corner => [...corner, 1, 0, 0]),
+					{ properties }
+				)
+			)
+		).toBe(true)
+		expect(await colored(plyOf(pentagon, { faceHeader: [...face, ...faceColors], faces: ["5 0 1 2 3 4 255 0 0"] }))).toBe(false)
+	})
+
+	it("sizes its points to the cloud's extent, whatever the unit", async () => {
+		const pointSize = async (vertices: readonly (readonly number[])[]) => {
+			const root = await load(plyOf(vertices))
+
+			if (!(root instanceof Points) || !(root.material instanceof PointsMaterial)) throw new Error("not points")
+
+			return root.material.size
+		}
+		const cloud = (radius: number) => [
+			[-radius, 0, 0],
+			[radius, 0, 0]
+		]
+
+		expect(await pointSize(cloud(1))).toBeCloseTo(0.01, 10)
+		expect(await pointSize(cloud(0.05))).toBeCloseTo(0.0005, 10)
+		expect(await pointSize(cloud(50))).toBeCloseTo(0.5, 10)
+		// No extent to size by.
+		expect(await pointSize([[1, 1, 1]])).toBe(0.01)
 	})
 })
 

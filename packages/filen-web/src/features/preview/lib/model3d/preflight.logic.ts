@@ -174,7 +174,7 @@ export function plyCounts(bytes: Uint8Array): { vertices: number; faces: number 
 	let vertices = 0
 	let faces = 0
 
-	for (const line of head.slice(0, end).split(/\r?\n/)) {
+	for (const line of head.slice(0, end).split(/\r\n|\r|\n/)) {
 		const [keyword, element, count] = line.trim().split(/\s+/)
 
 		if (keyword !== "element" || count === undefined) continue
