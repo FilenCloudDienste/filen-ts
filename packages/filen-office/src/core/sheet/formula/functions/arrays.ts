@@ -1,9 +1,11 @@
 import { CellError, EmptyValue, FunctionArgumentType, SimpleRangeValue, type ImplementedFunctions } from "hyperformula"
+import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import {
 	ARRAY_ARGUMENTS,
 	calcError,
 	rawNumber,
 	SheetFunctionPlugin,
+	unmodeledError,
 	valueError,
 	type PluginAst,
 	type PluginCall,
@@ -11,6 +13,7 @@ import {
 	type PluginState,
 	type PluginValue
 } from "./plugin"
+import { given } from "./shape"
 
 // Array shaping functions as support.microsoft.com defines them, and TYPE.
 
@@ -23,7 +26,7 @@ const SHAPE = {
 	...ARRAY_ARGUMENTS
 }
 const CHOOSE = {
-	parameters: [{ argumentType: FunctionArgumentType.RANGE }, { argumentType: FunctionArgumentType.INTEGER }],
+	parameters: [{ argumentType: FunctionArgumentType.RANGE }, { argumentType: FunctionArgumentType.RANGE }],
 	repeatLastArgs: 1,
 	...ARRAY_ARGUMENTS
 }
@@ -120,13 +123,17 @@ export class ArrayFunctions extends SheetFunctionPlugin {
 		)
 	}
 
-	// TAKE(array, rows, [columns]): rows and columns from the start (from the end when negative); 0 is #CALC!.
+	// TAKE(array, rows, [columns]): rows and columns from the start (from the end when negative), all of them where the
+	// argument is left empty; 0 is #CALC!.
 	take(ast: PluginCall, state: PluginState): unknown {
-		return this.runFunction(ast.args, state, this.metadata("TAKE"), (array: SimpleRangeValue, rows?: number, cols?: number) => {
-			if (rows === undefined && cols === undefined) return valueError()
+		if (ast.args.length < 2) return valueError()
 
-			const rowSpan = taken(array.height(), rows)
-			const colSpan = taken(array.width(), cols)
+		const withRows = given(ast, 1)
+		const withCols = given(ast, 2)
+
+		return this.runFunction(ast.args, state, this.metadata("TAKE"), (array: SimpleRangeValue, rows?: number, cols?: number) => {
+			const rowSpan = taken(array.height(), withRows ? rows : undefined)
+			const colSpan = taken(array.width(), withCols ? cols : undefined)
 
 			return rowSpan === null || colSpan === null ? calcError() : block(array.data, rowSpan, colSpan)
 		})
@@ -146,16 +153,27 @@ export class ArrayFunctions extends SheetFunctionPlugin {
 	}
 
 	private choose(ast: PluginCall, state: PluginState, name: "CHOOSECOLS" | "CHOOSEROWS"): unknown {
-		return this.runFunction(ast.args, state, this.metadata(name), (array: SimpleRangeValue, ...picks: number[]) => {
+		return this.runFunction(ast.args, state, this.metadata(name), (array: SimpleRangeValue, ...picks: SimpleRangeValue[]) => {
 			const rows = array.data
-			const size = name === "CHOOSECOLS" ? array.width() : array.height()
+			const [size, across] = name === "CHOOSECOLS" ? [array.width(), array.height()] : [array.height(), array.width()]
 			const indices: number[] = []
 
-			for (const pick of picks) {
-				if (pick === 0 || Math.abs(pick) > size) return valueError()
+			for (const line of picks.flatMap(pick => pick.data)) {
+				for (const value of line) {
+					const number = this.numberOf(value)
 
-				indices.push(pick > 0 ? pick - 1 : size + pick)
+					if (number instanceof CellError) return number
+
+					const pick = Math.trunc(number)
+
+					if (pick === 0 || Math.abs(pick) > size) return valueError()
+
+					indices.push(pick > 0 ? pick - 1 : size + pick)
+				}
 			}
+
+			// Only repeated lines give more than the array itself holds.
+			if (indices.length > size && indices.length * across > MAX_ARRAY_CELLS) return unmodeledError()
 
 			return SimpleRangeValue.onlyValues(
 				name === "CHOOSECOLS"
@@ -165,8 +183,8 @@ export class ArrayFunctions extends SheetFunctionPlugin {
 		})
 	}
 
-	// CHOOSECOLS(array, col_num1, ...) and CHOOSEROWS: the columns or rows named, from the end when negative; 0 or
-	// past the array is #VALUE!.
+	// CHOOSECOLS(array, col_num1, ...) and CHOOSEROWS: the columns or rows named, from the end when negative, an array
+	// of them read row by row; 0 or past the array is #VALUE!.
 	choosecols(ast: PluginCall, state: PluginState): unknown {
 		return this.choose(ast, state, "CHOOSECOLS")
 	}

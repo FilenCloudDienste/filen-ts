@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
-import { absoluteCell, engineCellFormula, engineFormula, holdsBracket } from "../core/sheet/refs/formulaRefs"
+import { absoluteCell, engineArrayFormula, engineCellFormula, engineFormula, holdsBracket } from "../core/sheet/refs/formulaRefs"
 import { budget } from "./timing"
-import { calculate as calculateTyped, type Typed } from "./sheetEngineFixtures"
+import { calculate as calculateTyped, shownResult, type Typed } from "./sheetEngineFixtures"
 
 // The engine against Excel's own reading of formulas, where HyperFormula alone differs: each case is Excel's result
 // per the function's page on support.microsoft.com (cited by the test).
@@ -18,6 +18,13 @@ function rounded(values: Record<string, unknown>, decimals = 9): Record<string, 
 	return Object.fromEntries(
 		Object.entries(values).map(([key, value]) => [key, typeof value === "number" ? Number(value.toFixed(decimals)) : value])
 	)
+}
+
+// Each formula's value in column A, below the block 1 to 9 in A1:C3.
+function onBlock(formulas: readonly string[]): unknown[] {
+	const values = calculate([[1, 2, 3], [4, 5, 6], [7, 8, 9], ...formulas.map(formula => [`=${formula}`])])
+
+	return formulas.map((_, index) => values[`A${String(index + 4)}`])
 }
 
 describe("Excel's coercion in the engine", () => {
@@ -455,6 +462,91 @@ describe("the app's functions, from their pages' examples", () => {
 			])
 		).toEqual({ A4: 21, B4: 17, C4: 28, D4: 30, E4: 15, F4: "!#CALC!", G4: "!#VALUE!" })
 	})
+
+	it("takes every row or column for a count left empty", () => {
+		// "TAKE function": =TAKE(A2:C4,,2) returns the first two columns; #CALC! where rows or columns is 0.
+		expect(
+			onBlock([
+				"SUM(TAKE(A1:C3,,1))",
+				"SUM(TAKE(A1:C3,,-1))",
+				"SUM(TAKE(A1:C3,2,))",
+				"COLUMNS(TAKE(A1:C3,,2))",
+				"SUM(TAKE(A1:C3,))",
+				"SUM(TAKE(A1:C3,,))",
+				"TAKE(A1:C3,,0)",
+				"TAKE(A1:C3,D9)",
+				"SUM(DROP(A1:C3,,1))",
+				"SUM(DROP(A1:C3,))",
+				"SUM(DROP(A1:C3,,))"
+			])
+		).toEqual([12, 18, 21, 2, 45, 45, "!#CALC!", "!#CALC!", 33, 45, 45])
+	})
+
+	it("reads every position of an array given to CHOOSECOLS and CHOOSEROWS", () => {
+		// "CHOOSEROWS function": =CHOOSEROWS(A2:B7,{1,3},5,1) gives the rows =CHOOSEROWS(A2:B7,1,3,5,1) does.
+		expect(
+			onBlock([
+				"CONCAT(CHOOSECOLS(A1:C3,{3,1}))",
+				"CONCAT(CHOOSECOLS(A1:C3,{1;3}))",
+				"CONCAT(CHOOSECOLS(A1:C3,{1,-1},2,1))",
+				"CONCAT(CHOOSEROWS(A1:C3,SEQUENCE(2)))",
+				"CONCAT(CHOOSEROWS(SORT(A1:C3,2,-1),SEQUENCE(2)))",
+				"CONCAT(CHOOSEROWS(A1:C3,A1:C1))",
+				"CONCAT(CHOOSEROWS(A1:C3,{2,1;3,3}))",
+				'CONCAT(CHOOSEROWS(A1:C3,"2",TRUE))',
+				"CHOOSECOLS(A1:C3,{1,4})",
+				"CHOOSECOLS(A1:C3,{1,0})",
+				"CHOOSEROWS(A1:C3,{1,#N/A})",
+				'CHOOSEROWS(A1:C3,{1,"x"})',
+				"CHOOSEROWS(A1:C3,1,)",
+				"CHOOSEROWS(A1:C3,1/0)"
+			])
+		).toEqual([
+			"316497",
+			"134679",
+			"132146547987",
+			"123456",
+			"789456",
+			"123456789",
+			"456123789789",
+			"456123",
+			"!#VALUE!",
+			"!#VALUE!",
+			"!#N/A",
+			"!#VALUE!",
+			"!#VALUE!",
+			"!#DIV/0!"
+		])
+	})
+
+	it("refuses to repeat rows past what an array may hold", () => {
+		const start = performance.now()
+
+		// No result of its own: the formula keeps the file's.
+		expect(onBlock(["ROWS(CHOOSEROWS(A1:C3,SEQUENCE(60000,1,1,0)))", "ROWS(CHOOSEROWS(A1:C3,SEQUENCE(70000,1,1,0)))"])).toEqual([
+			60_000,
+			"!#ERROR!"
+		])
+		expect(performance.now() - start).toBeLessThan(budget(1_000))
+	})
+
+	it("truncates the counts and positions of TAKE, DROP, CHOOSECOLS and CHOOSEROWS", () => {
+		// The pages are silent: truncated as the counts of EXPAND and WRAPROWS are.
+		expect(
+			onBlock([
+				"SUM(TAKE(A1:C3,2.7))",
+				"SUM(TAKE(A1:C3,-2.7))",
+				"SUM(TAKE(A1:C3,ROWS(A1:C3)/2,2.9))",
+				"SUM(TAKE(A1:C3,,1.5))",
+				"TAKE(A1:C3,0.5)",
+				"SUM(DROP(A1:C3,1.5))",
+				"SUM(DROP(A1:C3,0.5,-1.9))",
+				"SUM(CHOOSEROWS(A1:C3,1.9,-1.9))",
+				"SUM(CHOOSECOLS(A1:C3,{1.9,2.9}))",
+				"CHOOSECOLS(A1:C3,0.9)"
+			])
+		).toEqual([21, 39, 3, 12, "!#CALC!", 39, 27, 30, 27, "!#VALUE!"])
+	})
 })
 
 describe("formula text as the engine is given it", () => {
@@ -810,6 +902,185 @@ describe("arguments Excel truncates", () => {
 			"TDIST(1.959999998,60.9,2.9)": 0.05464493
 		})
 	})
+
+	it("truncates the index of VLOOKUP and HLOOKUP", () => {
+		// The pages are silent; LibreOffice truncates it.
+		expect(
+			onBlock([
+				"VLOOKUP(4,A1:C3,2.7,FALSE)",
+				"VLOOKUP(4,A1:C3,(0.1+0.2)*10,FALSE)",
+				"VLOOKUP(4,A1:C3,3.5,FALSE)",
+				"VLOOKUP(5,A1:C3,2.7)",
+				"HLOOKUP(2,A1:C3,2.7,FALSE)",
+				"VLOOKUP(2,{1,3;2,4},2.5,FALSE)",
+				"HLOOKUP(2,{1,2;3,4},2.5,FALSE)",
+				"VLOOKUP(4,A1:C3,0.5,FALSE)",
+				"VLOOKUP(4,A1:C3,4,FALSE)"
+			])
+		).toEqual([5, 6, 6, 5, 5, 4, 4, "!#VALUE!", "!#REF!"])
+	})
+
+	it("gives CHOOSE #VALUE! for an index out of its list, and passes on any other error", () => {
+		// "CHOOSE function": "If index_num is less than 1 or greater than the number of the last value in the list, CHOOSE
+		// returns the #VALUE! error value."
+		expectColumn({
+			"CHOOSE(0,1,2)": "!#VALUE!",
+			"CHOOSE(-1,1,2)": "!#VALUE!",
+			"CHOOSE(0.5,1,2)": "!#VALUE!",
+			"CHOOSE(3,1,2)": "!#VALUE!",
+			"CHOOSE(Z99,1,2)": "!#VALUE!",
+			"CHOOSE(2.9,1,2)": 2,
+			"ERROR.TYPE(CHOOSE(3,1,2))": 3,
+			"CHOOSE(1,SQRT(-1))": "!#NUM!",
+			"CHOOSE(2,1,SQRT(-1))": "!#NUM!",
+			"CHOOSE(1,1,SQRT(-1))": 1,
+			"CHOOSE(SQRT(-1),1)": "!#NUM!",
+			"SUM(CHOOSE(3,A1:A2,B1:B2))": "!#VALUE!",
+			"INDEX(TAKE(CHOOSE({0,3,1,2},5,SQRT(-1)),1),1,1)": "!#VALUE!",
+			"INDEX(TAKE(CHOOSE({0,3,1,2},5,SQRT(-1)),1),1,2)": "!#VALUE!",
+			"INDEX(TAKE(CHOOSE({0,3,1,2},5,SQRT(-1)),1),1,3)": 5,
+			"INDEX(TAKE(CHOOSE({0,3,1,2},5,SQRT(-1)),1),1,4)": "!#NUM!"
+		})
+	})
+
+	it("gives #N/A where an array CHOOSE was given does not reach", () => {
+		expect(
+			onBlock([
+				"INDEX(TAKE(CHOOSE({1,2},A1:A3,B1:B2),3),3,2)",
+				"SUMPRODUCT(IFNA(CHOOSE({1,2},A1:A3,B1:B2),0))",
+				"VLOOKUP(9,CHOOSE({1,2},C1:C3,B1:B2),2,FALSE)",
+				'IFNA(VLOOKUP(9,CHOOSE({1,2},C1:C3,B1:B2),2,FALSE),"none")',
+				"VLOOKUP(6,CHOOSE({1,2},C1:C3,B1:B2),2,FALSE)",
+				"INDEX(TAKE(CHOOSE({1;2},A1:A3),3),3,1)",
+				// Empty cells the array does reach are blank.
+				"VLOOKUP(9,CHOOSE({1,2},C:C,E:E),2,FALSE)",
+				"INDEX(TAKE(CHOOSE({1,2},A1:A3,E1:E3),3),3,2)"
+			])
+		).toEqual(["!#N/A", 19, "!#N/A", "none", 5, "!#N/A", 0, 0])
+	})
+
+	it("reads the empty rest of a whole column CHOOSE was given as blank", () => {
+		// T has keys in B1:B5 and numbers in A1:A3 and C1:C3, U two numbers in A1:A2, each column empty below them.
+		const T: EngineSheet["rows"] = ["k1", "k2", "k3", "k4", "k5"].map((key, row) =>
+			row < 3 ? [row + 1, key, (row + 1) * 10] : [null, key]
+		)
+		const U: EngineSheet["rows"] = [[7], [8]]
+		const shown = (formula: string | null): unknown => {
+			const engine = new FormulaEngine(
+				[
+					{ name: "S", rows: [[formula]], formulas: [] },
+					{ name: "T", rows: T, formulas: [] },
+					{ name: "U", rows: U, formulas: [] }
+				],
+				[{ name: "Rates", expression: "{1;2;3}" }]
+			)
+
+			try {
+				return shownResult(engine.result(0, 0, 0))
+			} finally {
+				engine.destroy()
+			}
+		}
+
+		for (const [text, value] of [
+			['VLOOKUP("k4",CHOOSE({1,2},T!$B$1:$B$9,T!A:A),2,FALSE)', 0],
+			['IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B9,T!A:A),2,FALSE),"none")', 0],
+			['SUMPRODUCT(CHOOSE({1,2},INDIRECT("T!C:C"),INDIRECT("U!A:A")))', 75]
+		] as const) {
+			expect.soft(shown(engineCellFormula(text)), text).toBe(value)
+			expect.soft(shown(engineArrayFormula(text)), text).toBe(value)
+		}
+
+		for (const [text, value] of [
+			["SUM(CHOOSE({1,2},T!A:A,T!C1:C1048576))", 66],
+			["SUM(CHOOSE({1,2},T!C1:C1048576,U!A:A*2))", 90],
+			["INDEX(CHOOSE({1;2},T!A1:J1,U!1:1),2,9)", 0],
+			// Computed from a whole column, its rest is what an empty cell gives.
+			["INDEX(CHOOSE({1,2},T!C1:C9,U!A:A+1),9,2)", 1],
+			['INDEX(CHOOSE({1,2},T!C1:C9,U!A:A&"x"),9,2)', "x"],
+			['INDEX(CHOOSE({1;2},T!A1:J1,U!1:1&"x"),2,9)', "x"],
+			['INDEX(CHOOSE({1,2,2},T!A1:C9,U!A:B&"x"),9,2)', "x"],
+			['INDEX(CHOOSE({1,2,2},T!A1:C9,U!A:B&"x"),9,3)', "!#N/A"],
+			// Where that cannot be told, no result of its own: the formula keeps the file's.
+			["INDEX(CHOOSE({1,2},T!C1:C9,ROW(U!A:A)),9,2)", "!#ERROR!"],
+			// So is what is looked up for an empty cell. Not told: what each is counted as, or what a name's array was computed from.
+			['VLOOKUP("k4",CHOOSE({1,2},T!B1:B9,COUNTIF(U!A:A,U!A:A)),2,FALSE)', "!#ERROR!"],
+			['VLOOKUP("k4",CHOOSE({1,2},T!B1:B9,IFERROR(VLOOKUP(U!A:A,T!A1:C5,3,FALSE),"")),2,FALSE)', ""],
+			['IFNA(VLOOKUP("k4",CHOOSE({1,2},T!B1:B9,ISNUMBER(MATCH(U!A:A,T!A1:A5,0))),2,FALSE),"none")', false],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,IFNA(VLOOKUP("k4",CHOOSE({1,2},T!B1:B9,_xlpm.d),2,FALSE),"none"))', "!#ERROR!"],
+			['IFERROR(VLOOKUP("k4",CHOOSE({1,2},T!B1:B9,DATE(U!A:A,1,1)),2,FALSE),"none")', "!#ERROR!"],
+			["SUM(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)))", "!#ERROR!"],
+			// Nor for a function that reads an error as a value: as one of an array's, or leaving it out or counting it.
+			['INDEX(IFERROR(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),"n"),9,2)', "!#ERROR!"],
+			["SUM(IFERROR(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),0))", "!#ERROR!"],
+			["SUM(--ISERROR(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1))))", "!#ERROR!"],
+			["SUM(--ISNUMBER(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1))))", "!#ERROR!"],
+			["COUNT(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)))", "!#ERROR!"],
+			["COUNTA((CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1))))", "!#ERROR!"],
+			["AGGREGATE(9,6,CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)))", "!#ERROR!"],
+			["AGGREGATE(2,4,CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)))", "!#ERROR!"],
+			["COUNT(INDEX(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),0,1))", 3],
+			['INDEX(IFERROR(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),"n"),2,2)', 2923],
+			['SUM(IFERROR(VLOOKUP({"k1";"k2"},CHOOSE({1,2},T!B1:B9,DATE(U!A:A,1,1)),2,FALSE),0))', 5481],
+			// Nor for a lookup that finds nothing where it searched there.
+			['IFNA(MATCH(5,INDEX(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),0,2),0),"none")', "!#ERROR!"],
+			['IFNA(VLOOKUP(5,CHOOSE({2,1},T!C1:C9,DATE(U!A:A,1,1)),2,FALSE),"none")', "!#ERROR!"],
+			['_xlfn.XLOOKUP(5,INDEX(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),0,2),T!B1:B9,"none")', "!#ERROR!"],
+			['IFNA(VLOOKUP("k9",CHOOSE({1,2},T!B1:B9,DATE(U!A:A,1,1)),2,FALSE),"none")', "none"],
+			["MATCH(2923,INDEX(CHOOSE({1,2},T!C1:C9,DATE(U!A:A,1,1)),0,2),0)", 2],
+			// One that reads what is there is calculated.
+			['VLOOKUP("k2",CHOOSE({1,2},T!B1:B9,DATE(U!A:A,1,1)),2,FALSE)', 2923],
+			['VLOOKUP("k2",CHOOSE({1,2},T!B1:B9,COUNTIF(U!A:A,U!A:A)),2,FALSE)', 1],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,VLOOKUP("k2",CHOOSE({1,2},T!B1:B9,_xlpm.d),2,FALSE))', 16],
+			// An array a name holds is one that ends where no whole column is among what it was computed from line by line.
+			["_xlfn.LET(_xlpm.k,T!A1:A3&T!B1:B3,COUNT(CHOOSE({1,2},_xlpm.k,T!A1:A5)))", 3],
+			['_xlfn.LET(_xlpm.k,T!A1:A3&T!B1:B3,IFERROR(VLOOKUP("qq",CHOOSE({1,2},_xlpm.k,T!A1:A5),2,0),"none"))', "none"],
+			['_xlfn.LET(_xlpm.d,_xlfn._xlws.FILTER(T!C1:C5,T!C1:C5>10),INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.d),"-"),5,2))', "-"],
+			['_xlfn.LET(_xlpm.d,_xlfn._xlws.FILTER(T!C:C,T!C:C>10),INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.d),"-"),5,2))', "-"],
+			['_xlfn.LET(_xlpm.s,SUM(U!A:A*1),_xlpm.d,U!A1:A2*_xlpm.s,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.d),"-"),5,2))', "-"],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,_xlpm.e,U!A1:A2*SUM(_xlpm.d),INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.e),"-"),5,2))', "-"],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,_xlpm.e,_xlpm.d,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.e),"-"),5,2))', "!#ERROR!"],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,_xlpm.e,_xlpm.d+1,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.e),"-"),5,2))', "!#ERROR!"],
+			['_xlfn.LET(_xlpm.d,U!A:A*2,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.d&U!A:A),"-"),5,2))', "!#ERROR!"],
+			[
+				'_xlfn.LET(_xlpm.f,_xlfn.LAMBDA(_xlpm.x,U!A:A*_xlpm.x),_xlpm.d,_xlpm.f(2),INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.d),"-"),5,2))',
+				"!#ERROR!"
+			],
+			['_xlfn.LAMBDA(_xlpm.k,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.k),"-"),5,2))(U!A1:A2*2)', "-"],
+			['_xlfn.LAMBDA(_xlpm.k,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.k),"-"),5,2))(U!A:A*2)', "!#ERROR!"],
+			['INDEX(_xlfn.BYCOL(U!A1:A2*2,_xlfn.LAMBDA(_xlpm.k,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.k),"-"),5,2))),1)', "-"],
+			[
+				'_xlfn.LET(_xlpm.d,U!A:A*2,INDEX(_xlfn.BYCOL(_xlpm.d,_xlfn.LAMBDA(_xlpm.k,INDEX(IFERROR(CHOOSE({1,2},T!B1:B5,_xlpm.k),"-"),5,2))),1))',
+				"!#ERROR!"
+			],
+			// Nor told past a column INDEX takes of such an array, or in a LAMBDA called where it is written.
+			['_xlfn.LET(_xlpm.d,INDEX(U!A:B*2,0,1),IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B5,_xlpm.d),2,0),"none"))', "!#ERROR!"],
+			[
+				'_xlfn.LET(_xlpm.d,_xlfn.LAMBDA(_xlpm.x,U!A:A*_xlpm.x)(2),IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B5,_xlpm.d),2,0),"none"))',
+				"!#ERROR!"
+			],
+			[
+				'_xlfn.LET(_xlpm.d,_xlfn.LAMBDA(_xlpm.x,U!A1:A2*_xlpm.x)(2),IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B5,_xlpm.d),2,0),"none"))',
+				"none"
+			],
+			['_xlfn.LET(_xlpm.d,SUM(INDEX(U!A:B*2,0,1))*U!A1:A2,IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B5,_xlpm.d),2,0),"none"))', "none"],
+			// A defined name's array ends where what it is defined by does.
+			["SUM(IFERROR(CHOOSE({1,2},Rates,T!A1:A5),0))", 12],
+			["COUNT(CHOOSE({1,2},Rates,T!A1:A5))", 6],
+			['IFERROR(VLOOKUP("zz",CHOOSE({1,2},Rates,T!B1:B5),2,FALSE),"none")', "none"],
+			[
+				'_xlfn.REDUCE(U!A:A*2,{1},_xlfn.LAMBDA(_xlpm.rates,_xlpm.k,IFNA(VLOOKUP("k5",CHOOSE({1,2},T!B1:B5,_xlpm.rates),2,0),"none")))',
+				"!#ERROR!"
+			],
+			// The index of an empty cell is 0. Past the columns given, and past a block that ends, there is nothing.
+			["INDEX(CHOOSE(U!A:A,T!C1:C9),9,1)", "!#VALUE!"],
+			["INDEX(CHOOSE({1,1,1},T!A:B,T!A1:C9),9,2)", 0],
+			["INDEX(CHOOSE({1,1,2},T!A:B,T!A1:C9),9,3)", 0],
+			["INDEX(CHOOSE({1,1,1},T!A:B,T!A1:C9),9,3)", "!#N/A"],
+			["INDEX(CHOOSE({1,2},T!C1:C9,U!A1:A2),9,2)", "!#N/A"]
+		] as const)
+			expect.soft(shown(engineArrayFormula(text)), text).toBe(value)
+	}, 30_000)
 
 	it("gives ROMAN #VALUE! out of 0 to 3999 and nothing for 0", () => {
 		// "ROMAN function": negative and past 3999 are #VALUE!; LibreOffice gives "" for 0.
