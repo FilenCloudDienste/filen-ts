@@ -1503,7 +1503,7 @@ const MUPDF_COMPONENTS: readonly MupdfComponent[] = [
 		copyright: ["Copyright (C) 2004-2026 Artifex Software, Inc."],
 		mirror: "mupdf",
 		commit: MUPDF_VERSION,
-		what: "The MuPDF library and its WebAssembly bindings (the mupdf package), unmodified, licensed under the GNU Affero General Public License, version 3 or later. Corresponding source: the MuPDF release tagged 1.28.6, its submodules and platform/wasm (the package's build).",
+		what: "The MuPDF library and its WebAssembly bindings (the mupdf package, whose JavaScript is patched as its own notice says; the WebAssembly module is unmodified), licensed under the GNU Affero General Public License, version 3 or later. Corresponding source: the MuPDF release tagged 1.28.6, its submodules and platform/wasm (the package's build).",
 		files: ["agpl-3.0.txt"]
 	},
 	{

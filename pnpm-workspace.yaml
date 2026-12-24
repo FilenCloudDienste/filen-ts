@@ -150,6 +150,9 @@ patchedDependencies:
   # jitter) and composition offsets round each time on its own, so audio never presents before it decodes.
   # Re-author on every bump; drop each hunk once upstream has it.
   mediabunny@1.66.5: patches/mediabunny@1.66.5.patch
+  # StructuredText.walk cut every character above U+FFFF (emoji, maths letters, rare CJK) to 16 bits; it passes the
+  # whole code point, U+FFFD for an invalid one. Drop once upstream does.
+  mupdf@1.28.6: patches/mupdf@1.28.6.patch
   # RNGH 3 dropped the v2 button callbacks pressto's feedback and haptics run on; moved onto LegacyBaseButton.
   # Drop once pressto supports RNGH 3 (enzomanuelmangano/pressto#37).
   pressto@0.7.0: patches/pressto@0.7.0.patch
