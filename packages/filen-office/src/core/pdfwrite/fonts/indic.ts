@@ -166,8 +166,9 @@ function initialPosition(cp: number, category: number): number {
 	const side = sideOf(matraPosition(cp))
 
 	if (category === C.M) return matraPositionOf(cp, side)
-	if (category === C.SM || category === C.A || category === C.Symbol) return P.SMVD
+	// The Odia candrabindu, a sign as well, goes before the below-base forms and the vowel signs after them.
 	if (cp === 0x0b01) return P.BEFORE_SUB
+	if (category === C.SM || category === C.A || category === C.Symbol) return P.SMVD
 
 	return side
 }
@@ -228,7 +229,9 @@ const halantOrMatra = `(?:${finalHalantGroup}|${matraGroup}*)`
 const complexTail = `(?:(?:${halantGroup}${cn})*m?${halantOrMatra}${tail})`
 const SYLLABLES: readonly (readonly [number, RegExp])[] = [
 	[Syllable.CONSONANT, new RegExp(`(?:E|s)?${cn}${complexTail}`, "y")],
-	[Syllable.VOWEL, new RegExp(`${reph}?V${modifier}?(?:J|${complexTail})`, "y")],
+	// Two entries, as an alternation takes its first branch that matches rather than the longest.
+	[Syllable.VOWEL, new RegExp(`${reph}?V${modifier}?J`, "y")],
+	[Syllable.VOWEL, new RegExp(`${reph}?V${modifier}?${complexTail}`, "y")],
 	[Syllable.STANDALONE, new RegExp(`(?:(?:E|s)?P|${reph}?D)${modifier}?${complexTail}`, "y")],
 	[Syllable.SYMBOL, new RegExp(`${symbol}${tail}`, "y")],
 	[Syllable.BROKEN, new RegExp(`${reph}?${modifier}?${complexTail}`, "y")]

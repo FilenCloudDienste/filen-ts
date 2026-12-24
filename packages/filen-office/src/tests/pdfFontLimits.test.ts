@@ -11,7 +11,7 @@ import { wouldSubstitute } from "../core/pdfwrite/fonts/gsub"
 import { LayoutTable } from "../core/pdfwrite/fonts/otl"
 import { ShapingFace } from "../core/pdfwrite/fonts/shape"
 import { scriptOf } from "../core/pdfwrite/fonts/unicode"
-import { directoryRecord, gsubTable, multiply, recurse, withTable } from "./pdfFontLimitsFixtures"
+import { directoryRecord, gdefTable, gsubTable, multiply, recurse, withTable, words } from "./pdfFontLimitsFixtures"
 import { budget, cpuMs } from "./timing"
 
 // Fonts whose layout tables or glyph data are hostile: shaping stays within HarfBuzz's buffer limits and a font
@@ -25,6 +25,7 @@ const CALADEA = new Uint8Array(gunzipSync(readFileSync(new URL("caladea/Caladea-
 const SFNT = readSfnt(CALADEA)
 const GLYPH_A = SFNT.glyphId(0x61)
 const GLYPH_X = SFNT.glyphId(0x78)
+const GLYPH_Y = SFNT.glyphId(0x79)
 const GLYPH_LAST = SFNT.numGlyphs - 1
 const REQUEST: PdfFontFaceRequest = { family: "Embedded", bold: false, italic: false, slot: "hAnsi" }
 // How many times the feature lists the lookups of the ligature, rule set and nested record cases.
@@ -70,10 +71,6 @@ async function shaped(
 	const result = fonts.shape(text, 0, text.length, REQUEST, { level: 0, flags: 0 })
 
 	return { fonts, shaped: result, ms: cpuMs() - started }
-}
-
-function words(...values: number[]): number[] {
-	return values.flatMap(value => [(value >>> 8) & 0xff, value & 0xff])
 }
 
 // A GSUB (or GPOS) whose `tag` feature (DFLT and latn) runs `count` lookups at `lookup`, `stride` bytes apart (0: one
@@ -245,10 +242,12 @@ function markSubtables(type: 4 | 6, count: number): number[] {
 	]
 }
 
-// A GSUB whose ccmp feature runs `count` - 1 lookups at one contextual lookup of glyph "x" with 16000 nested records,
-// each running the last lookup at it: a ligature of the one component "x", formed again and again at that glyph.
+// A GSUB whose ccmp feature first ligates "x" and "y" over the marks between them, so those carry the ligature's id,
+// and then runs `count` lookups at one contextual lookup of glyph "x" with 16000 nested records, each running the
+// last lookup at it: a ligature of the one component "x", formed again and again at that glyph.
 function repeatedOneComponentLigature(count: number): Uint8Array {
 	const records = 16000
+	const total = count + 2
 	const context = words(
 		5,
 		0,
@@ -258,17 +257,19 @@ function repeatedOneComponentLigature(count: number): Uint8Array {
 		1,
 		records,
 		8 + records * 4,
-		...new Array<number[]>(records).fill([0, count - 1]).flat(),
+		...new Array<number[]>(records).fill([0, total - 1]).flat(),
 		1,
 		1,
 		GLYPH_X
 	)
 	const ligature = words(4, 0, 1, 8, 1, 8, 1, 14, 1, 1, GLYPH_X, 1, 4, GLYPH_X, 1)
-	const gsub = aliasedGsub(count, [...context, ...ligature])
+	const joining = words(4, 8, 1, 8, 1, 8, 1, 14, 1, 1, GLYPH_X, 1, 4, GLYPH_X, 2, GLYPH_Y)
+	const gsub = aliasedGsub(total, [...context, ...joining, ...ligature])
 	const view = new DataView(gsub.buffer)
-	const lookupList = 48 + count * 2
+	const offsets = 48 + total * 2 + 2
 
-	view.setUint16(lookupList + 2 + (count - 1) * 2, 2 + count * 2 + context.length)
+	view.setUint16(offsets, 2 + total * 2 + context.length)
+	view.setUint16(offsets + (total - 1) * 2, 2 + total * 2 + context.length + joining.length)
 
 	return gsub
 }
@@ -541,14 +542,11 @@ describe("PDF font limits", () => {
 		})
 	}
 
-	it("charges the marks a ligature tags after its last component, so a one-component ligature formed again and again stops at the operations limit", async () => {
+	it("charges the marks a ligature tags again after its last component, so a one-component ligature formed again and again stops at the operations limit", async () => {
 		const marks = 500
-		const text = `x${"a".repeat(marks)}`
-		const font = withTable(
-			withGsub(repeatedOneComponentLigature(Math.ceil(marks / 12) + 4)),
-			"GDEF",
-			Uint8Array.from(words(1, 0, 12, 0, 0, 0, 2, 1, GLYPH_A, GLYPH_A, 3))
-		)
+		const text = `x${"a".repeat(marks)}y`
+		// Few enough lookups that the walks over the marks, not the lookups, spend the budget.
+		const font = withTable(withGsub(repeatedOneComponentLigature(20)), "GDEF", gdefTable([[GLYPH_A, 3]]))
 		const { fonts, shaped: result, ms } = await shaped(font, text)
 
 		expect(glyphCount(result)).toBe(text.length)

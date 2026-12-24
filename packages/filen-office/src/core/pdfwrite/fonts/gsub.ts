@@ -55,7 +55,7 @@ export class SubstitutionApplier extends LookupApplier {
 				out.glyph[at] = next
 				out.flags[at] = (out.flags[at] ?? 0) | GlyphFlag.SUBSTITUTED | GlyphFlag.MULTIPLIED
 
-				if (glyphClass !== GlyphClass.UNKNOWN) out.glyphClass[at] = glyphClass
+				if (glyphClass !== GlyphClass.UNKNOWN || this.gdef.hasClasses) out.glyphClass[at] = glyphClass
 				// Components of a decomposed glyph keep apart for mark attachment (as HarfBuzz numbers them).
 				if (ligId === 0) out.ligComp[at] = Math.min(15, k + 1)
 			}
@@ -118,9 +118,11 @@ export class SubstitutionApplier extends LookupApplier {
 		buffer.glyph[i] = glyph
 		buffer.flags[i] = (buffer.flags[i] ?? 0) | flags
 
+		// A font with a GlyphClassDef leaves the glyph unclassified on purpose (as ShapingFace.classOf). hasClasses is
+		// read last, as glyphClass drops a ClassDef that is broken.
 		const glyphClass = this.gdef.glyphClass(glyph)
 
-		if (glyphClass !== GlyphClass.UNKNOWN) buffer.glyphClass[i] = glyphClass
+		if (glyphClass !== GlyphClass.UNKNOWN || this.gdef.hasClasses) buffer.glyphClass[i] = glyphClass
 	}
 
 	private single(offset: number, i: number): number {
@@ -225,40 +227,57 @@ export class SubstitutionApplier extends LookupApplier {
 		return -1
 	}
 
-	// Replaces the matched components with the ligature glyph. Marks skipped between and after them stay,
-	// tagged with the component they follow, so mark-to-ligature positioning can find it.
+	// Replaces the matched components with the ligature glyph. Marks skipped between them stay, tagged with the
+	// component they follow, so mark-to-ligature positioning can find it. Marks after the last component stay
+	// untagged and attach to the ligature's last component, unless they belong to a component that was itself a
+	// ligature: they are tagged again with the new one. As in HarfBuzz, marks alone, or a base glyph with marks,
+	// form no ligature in this sense: the glyph keeps the tag of its first component, and no mark gets a new one.
 	private formLigature(ligatureGlyph: number, positions: readonly number[]): void {
 		const buffer = this.buffer
 		const count = positions.length
 		const first = positions[0] ?? 0
 		const last = positions[count - 1] ?? first
-		const isMarkLigature = positions.every(p => buffer.glyphClass[p] === GlyphClass.MARK)
-		const ligId = isMarkLigature ? 0 : this.nextLigId
+		const firstClass = buffer.glyphClass[first]
+		const marksFollow = positions.every((p, n) => n === 0 || buffer.glyphClass[p] === GlyphClass.MARK)
+		const isMarkLigature = marksFollow && firstClass === GlyphClass.MARK
+		const isLigature = !isMarkLigature && !(marksFollow && firstClass === GlyphClass.BASE)
+		const ligId = isLigature ? this.nextLigId : 0
+		const lastLigId = buffer.ligId[last] ?? 0
 
-		if (!isMarkLigature) {
+		if (isLigature) {
 			this.nextLigId = (this.nextLigId % 255) + 1
 
-			for (let p = 0; p < count; p++) {
-				const from = (positions[p] ?? 0) + 1
-				const to = p + 1 < count ? (positions[p + 1] ?? 0) : buffer.length
-				let k = from
+			for (let p = 0; p + 1 < count; p++) {
+				const to = positions[p + 1] ?? 0
 
-				for (; k < to && buffer.glyphClass[k] === GlyphClass.MARK; k++) {
+				for (let k = (positions[p] ?? 0) + 1; k < to && buffer.glyphClass[k] === GlyphClass.MARK; k++) {
 					buffer.ligId[k] = ligId
 					buffer.ligComp[k] = Math.min(15, p + 1)
 				}
-
-				// The marks after the last component are not paid for by matching or removing, and a ligature of one
-				// component applied again and again at one glyph (by nested lookups) would walk them every time.
-				this.visit(k - from)
 			}
+		}
+
+		if (!isMarkLigature && lastLigId !== 0) {
+			let k = last + 1
+
+			for (; k < buffer.length && buffer.ligId[k] === lastLigId && (buffer.ligComp[k] ?? 0) > 0; k++) {
+				buffer.ligId[k] = ligId
+				buffer.ligComp[k] = Math.min(15, count - 1 + (buffer.ligComp[k] ?? 0))
+			}
+
+			// These marks are not paid for by matching or removing, and a ligature of one component applied again and
+			// again at one glyph (by nested lookups) would walk them every time.
+			this.visit(k - last - 1)
 		}
 
 		buffer.mergeClusters(first, last + 1)
 		buffer.flags[first] = (buffer.flags[first] ?? 0) & ~GlyphFlag.MULTIPLIED
 		this.setGlyph(first, ligatureGlyph, GlyphFlag.SUBSTITUTED | GlyphFlag.LIGATED)
-		buffer.ligId[first] = ligId
-		buffer.ligComp[first] = 0
+
+		if (isLigature) {
+			buffer.ligId[first] = ligId
+			buffer.ligComp[first] = 0
+		}
 
 		for (let p = count - 1; p >= 1; p--) buffer.remove(positions[p] ?? 0)
 	}
