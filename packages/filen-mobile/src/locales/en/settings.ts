@@ -254,9 +254,9 @@ export const settings = {
 		"The .filen directory holds the settings Filen syncs between your devices. While this is off, it is left out of your drive, search and directory pickers.",
 	/** Appearance — row title: toggle that hides dot-prefixed files and directories from the drive listings */
 	hide_hidden_items: "Hide hidden items",
-	/** Appearance — description for the hide hidden items toggle. "hidden" here means the dot-prefix naming convention. States the scope explicitly: your own listings only — never the pickers, never content someone shared with you */
+	/** Appearance — description for the hide hidden items toggle. "hidden" here means the dot-prefix naming convention. States the scope explicitly: only the drive browser and Recents (same term as the "recents" key) — never the other lists, the pickers or content someone shared with you */
 	hide_hidden_items_description:
-		"Leave files and directories whose name starts with a dot out of the drive browser. Nothing is deleted or stops syncing. Other lists, and content shared with you, always show everything.",
+		"Leave files and directories whose name starts with a dot out of the drive browser and Recents. Nothing is deleted or stops syncing. Other lists, and content shared with you, always show everything.",
 	/** Advanced — row title: clear generated image thumbnails */
 	clear_image_thumbnails: "Clear image thumbnails",
 	/** Advanced — confirm message before clearing image thumbnails */

@@ -59,8 +59,8 @@ export const security = {
 	// ── Biometric authentication (settings row + biometric screen) ────────────
 	/** Biometric authentication row and screen — title */
 	biometric_authentication: "Biometric authentication",
-	/** Biometric authentication row — subtitle describing the feature */
-	biometric_authentication_description: "Unlock the app with Face ID, Touch ID, or your device PIN",
+	/** Biometric authentication row — subtitle, also shown on devices without biometrics. "App passcode" is a passcode the user chooses for Filen, never the device's own PIN or passcode */
+	biometric_authentication_description: "Unlock the app with biometrics or your app passcode",
 	/** Security — title for the privacy-screen toggle (hides app contents in the app switcher) */
 	privacy_screen: "Privacy screen",
 	/** Security — subtitle under the privacy-screen toggle */
@@ -76,14 +76,15 @@ export const security = {
 	 */
 	biometric_disables_file_provider_message:
 		"Enabling biometric authentication will disable the file provider, because the provider bypasses the lock screen. Do you want to continue?",
-	/** Fallback-password dialog — title shown when setting the password fallback for biometrics */
-	fallback_password: "Fallback password",
-	/** Fallback-password dialog — message asking the user to set a fallback password */
-	enter_fallback_password: "Enter a fallback password to use when biometrics are unavailable",
-	/** Fallback-password confirm dialog — message asking the user to re-enter the fallback password */
-	enter_confirm_fallback_password: "Confirm your fallback password",
-	/** Inline error shown when the two fallback-password fields do not match */
-	fallback_passwords_do_not_match: "Fallback passwords do not match",
+	/** App-passcode setup dialogs — title. The app passcode is chosen for Filen, may contain any characters (not only digits) and is the "passcode" the lock screen asks for */
+	fallback_password: "App passcode",
+	/** App-passcode setup dialog — message asking the user to choose the app passcode; it must be clear that this is not the device's own passcode */
+	enter_fallback_password:
+		"Choose a passcode for unlocking Filen when biometrics are unavailable. It is separate from your device's own passcode.",
+	/** App-passcode confirm dialog — message asking the user to re-enter the app passcode they just chose */
+	enter_confirm_fallback_password: "Confirm your app passcode",
+	/** Error shown when the two app-passcode entries do not match */
+	fallback_passwords_do_not_match: "App passcodes do not match",
 	/** Biometric settings row — title for the passcode-only toggle */
 	pin_only: "Passcode only",
 	/** Biometric settings row — subtitle describing the passcode-only mode */

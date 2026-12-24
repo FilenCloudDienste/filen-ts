@@ -34,8 +34,8 @@ export const misc = {
 	use_pin: "Use passcode",
 	/** Passcode prompt title */
 	pin_code: "Passcode",
-	/** Passcode prompt message asking the user to enter their passcode */
-	enter_pin: "Enter your passcode",
+	/** Passcode prompt message asking for the app passcode the user chose for Filen (same term as fallback_password in security.ts), not the device's own passcode */
+	enter_pin: "Enter your app passcode",
 	/** Error toast shown after an incorrect passcode is entered */
 	invalid_pin: "Incorrect passcode",
 	/** Lock-overlay heading shown while the app is temporarily locked after failed attempts */
