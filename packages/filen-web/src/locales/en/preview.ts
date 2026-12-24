@@ -326,7 +326,7 @@ export const preview = {
 	previewSpreadsheetSaveAsXlsxTitle: "Save as .xlsx?",
 	/** Spreadsheet viewer — confirm dialog body: what the .xls to .xlsx conversion keeps and loses */
 	previewSpreadsheetSaveAsXlsxBody:
-		"An editable .xlsx copy is saved in the same directory, and the .xls stays as it is. Only the values come along: formulas become their results, and formatting, column widths, row heights and named ranges are not kept.",
+		"An editable .xlsx copy is saved in the same directory, and the .xls stays as it is. Values, formulas, formatting, column widths, row heights and named ranges come along; charts, pictures, conditional formatting, data validation, pivot tables, macros and other content the copy cannot hold are left out. An Excel 5.0/95 file keeps only its values.",
 	/** Spreadsheet viewer — toast once the .xlsx copy is saved */
 	previewSpreadsheetSavedAsXlsx: "Saved as {{name}}",
 	/** Spreadsheet viewer — toast when the .xls could not be converted */
@@ -375,8 +375,8 @@ export const preview = {
 	previewSpreadsheetReadOnlyLossy: "Read-only here: this file has content this app can't save without losing it.",
 	/** Spreadsheet viewer — note beside the cell contents when an Excel file opens read-only because it is too large to check that saving it keeps everything in it */
 	previewSpreadsheetReadOnlyTooLarge: "Read-only here: this file is too large to edit.",
-	/** Spreadsheet viewer — shown beside the formula bar (and as a toast for a paste) when an entry starts with "=" but isn't a formula Excel can read, e.g. a parenthesis left open or ";" between arguments */
-	previewSpreadsheetFormulaInvalid: "This formula can't be read. Check its parentheses and quotes, and separate arguments with commas.",
+	/** Spreadsheet viewer — shown beside the formula bar (and as a toast for a paste) when an entry starts with "=" but isn't a formula Excel can read, e.g. a parenthesis left open. Names no separator: whether arguments are separated by "," or ";" depends on the user's regional format, not on the app's language */
+	previewSpreadsheetFormulaInvalid: "This formula can't be read. Check its parentheses, quotes and argument separators.",
 
 	// ── PDF ──────────────────────────────────────────────────────────────────
 	/** PDF viewer — password dialog title, shown both on the first prompt and on a wrong-password retry */

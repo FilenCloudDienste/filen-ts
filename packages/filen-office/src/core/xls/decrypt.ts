@@ -1,4 +1,4 @@
-import { CfbFile, cfbBytes } from "../cfb/index"
+import { CfbFile, cfbBytes, type CfbWriteEntry } from "../cfb/index"
 import {
 	cryptoApiHeaderProblem,
 	type DocCipherScheme,
@@ -41,6 +41,7 @@ const CLEAR = new Set([BOF, FILEPASS, 0x0194, 0x0195, 0x00e1, 0x0196, 0x0138])
 const RC4_BLOCK = 1024
 // The globals' first records read for a FilePass: it follows BOF and at most WriteProtect ([MS-XLS] §2.1.7.20.1).
 const HEAD_WINDOW = 4096
+const VBA_PROJECT = "_VBA_PROJECT_CUR"
 
 function le16(bytes: Uint8Array, at: number): number {
 	return (bytes[at] ?? 0) | ((bytes[at + 1] ?? 0) << 8)
@@ -117,7 +118,8 @@ function filePassEncryption(filePass: Uint8Array): XlsEncryption {
 }
 
 // `encryption`'s Workbook stream decrypted with `decryption.password`, as a compound file holding only it (the
-// FilePass record kept, which a reader skips). The plaintext stream is wiped once written into the file; the file
+// FilePass record kept, which a reader skips) and, for a workbook with a VBA project, that project's storage, empty:
+// the reader reports the macros from its presence. The plaintext stream is wiped once written into the file; the file
 // is the caller's to wipe.
 export async function decryptXlsWorkbook(
 	file: Uint8Array,
@@ -150,8 +152,12 @@ export async function decryptXlsWorkbook(
 		}
 	}
 
+	const entries: CfbWriteEntry[] = [{ path: ["Workbook"], bytes: plain }]
+
+	if (workbook.cfb.entry(VBA_PROJECT) !== undefined) entries.push({ path: [VBA_PROJECT], storage: true })
+
 	try {
-		return { kind: "decrypted", file: await cfbBytes([{ path: ["Workbook"], bytes: plain }]) }
+		return { kind: "decrypted", file: await cfbBytes(entries) }
 	} finally {
 		plain.fill(0)
 	}

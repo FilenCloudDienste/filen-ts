@@ -563,6 +563,9 @@ export interface SheetWorkbookInfo {
 	readonly macros?: MacroFacts
 	// The workbook's codeName (workbookPr, ECMA-376 Part 1 §18.2.28), the name of its document module; only with macros.
 	readonly codeName?: string
+	// A workbook opened from its conversion to an .xlsx: what that left out; absent: not converted, or the converter did
+	// not say.
+	readonly legacyLosses?: readonly SheetLossyFeature[]
 }
 
 export interface SheetDocState {

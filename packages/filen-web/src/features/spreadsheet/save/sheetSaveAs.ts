@@ -15,8 +15,8 @@ export function savesAsXlsx(kind: SheetFileKind): boolean {
 	return isLegacySheetKind(kind) || isTextSheetKind(kind)
 }
 
-// What the confirm before a Save as .xlsx says the copy keeps: a text file's cells as typed, or a legacy workbook's
-// values, naming the format it is in.
+// What the confirm before a Save as .xlsx says the copy keeps: a text file's cells as typed, or what a legacy
+// workbook's conversion carries over, naming the format it is in.
 export function saveAsXlsxBodyKey(kind: SheetFileKind): PreviewKey {
 	if (isTextSheetKind(kind)) {
 		return "previewSheetSaveAsXlsxTextBody"

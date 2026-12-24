@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest"
 import { CfbFile } from "../core/cfb/index"
 import { isSealedOfficeFile } from "../core/encryption/index"
+import { VBA_MACRO_FACTS } from "../core/macros/types"
+import type { SheetLossyFeature } from "../core/ods/convert/index"
 import { bytesSource } from "../core/opc/index"
 import type { SheetOpenResult } from "../core/sheet/protocol"
+import { xlsToXlsx } from "../core/xls/index"
 import { inThreadSheetHost, type SheetHostOptions } from "../dom/sheet/host"
 import { readCfbStreams } from "./encryption/cfbStreams"
 import { decryptAgileStreams } from "./encryption/generate"
@@ -20,7 +23,7 @@ import { BASIC, IMMEDIATE, buildFixture, workerPair } from "./sheetSessionFixtur
 
 // An Excel 97–2003 workbook with a password to open, as the sheet host opens it: decrypted with Excel's default
 // password without asking, else after the prompt; its Save as .xlsx sealed under the same password. The BIFF8 reader
-// is stood in for by a converter that checks it was handed the plain Workbook stream.
+// is stood in for by a converter that checks it was handed the plain Workbook stream, save where its own list is checked.
 
 const SHEETS: readonly XlsSheetSpec[] = [{ name: "Sheet1", records: [xlsLabel(0, 0, "Item"), xlsNumber(1, 0, 12.5)] }]
 
@@ -125,6 +128,43 @@ describe("Excel 97–2003 workbooks with a password to open", { timeout: 60_000 
 		expect(unsealed(saved.bytes, "secret").subarray(0, 2).toString()).toBe("PK")
 		expect(() => unsealed(saved.bytes, "VelvetSweatshop")).toThrow()
 		unlocked.session.close()
+	})
+
+	it("says through a worker host what the conversion left out, nothing where the converter does not say", async () => {
+		const { file } = await encryptedXls({ scheme: "rc4", password: "secret" })
+		const lossy: readonly SheetLossyFeature[] = [{ kind: "chart", count: 2, sheets: ["Sheet1"] }]
+
+		for (const conversion of [{ xlsx: buildFixture(BASIC), lossy }, buildFixture(BASIC)]) {
+			const { host, close } = workerPair({ legacy: () => Promise.resolve(conversion) })
+			const unlocked = await locked(await host.open(file.slice(), { kind: "xls" }, () => undefined)).unlock("secret")
+
+			if (!unlocked.ok) throw new Error(unlocked.reason)
+
+			expect(unlocked.info.legacyLosses).toEqual("xlsx" in conversion ? lossy : undefined)
+			unlocked.session.close()
+			close()
+		}
+	})
+
+	it("reports a VBA project the copy leaves out as for the same workbook without a password", async () => {
+		const project = [{ path: ["_VBA_PROJECT_CUR", "VBA", "dir"], bytes: new Uint8Array(16) }]
+		const { encrypted } = encryptedXlsStream(SHEETS, { scheme: "rc4", password: "secret" })
+		const host = inThreadSheetHost({ legacy: file => xlsToXlsx(file) })
+		const open = (file: Uint8Array): Promise<SheetOpenResult> => host.open(file, { kind: "xls", slicing: IMMEDIATE }, () => undefined)
+
+		for (const extra of [project, []]) {
+			const unprotected = opened(await open(await xlsFile(xlsWorkbookStream(SHEETS), extra)))
+			const unlocked = await locked(await open(await xlsFile(encrypted, extra))).unlock("secret")
+
+			if (!unlocked.ok) throw new Error(unlocked.reason)
+
+			expect(unlocked.info.legacyLosses).toEqual(extra === project ? [{ kind: "macros", count: 1, sheets: [] }] : [])
+			expect(unlocked.info.macros).toEqual(extra === project ? VBA_MACRO_FACTS : undefined)
+			expect(unprotected.info.legacyLosses).toEqual(unlocked.info.legacyLosses)
+			expect(unprotected.info.macros).toEqual(unlocked.info.macros)
+			unprotected.session.close()
+			unlocked.session.close()
+		}
 	})
 
 	it("unlocks through a worker host as on the thread", async () => {

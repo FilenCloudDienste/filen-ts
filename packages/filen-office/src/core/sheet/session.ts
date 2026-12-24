@@ -769,6 +769,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	private queued = 0
 	private readonly yielding: SheetReadContext<D>["yielding"]
 	private readonly legacyMacroFacts: MacroFacts | undefined
+	private readonly legacyLosses: SheetSessionOptions["legacyLosses"]
 
 	constructor(
 		document: D,
@@ -786,6 +787,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
 		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES)
 		this.legacyMacroFacts = options.legacyMacroFacts
+		this.legacyLosses = options.legacyLosses
 		this.writability = document.initialWritability()
 		this.registry = hooks.features(this)
 		document.useSlicing?.(options.slicing)
@@ -835,7 +837,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			...(title !== undefined && { title }),
 			...(properties !== undefined && { properties }),
 			...(document.encrypted !== undefined && { encrypted: document.encrypted }),
-			...(macros !== undefined && hasMacros(macros) && { macros, ...(codeName !== undefined && { codeName }) })
+			...(macros !== undefined && hasMacros(macros) && { macros, ...(codeName !== undefined && { codeName }) }),
+			...(this.legacyLosses !== undefined && { legacyLosses: this.legacyLosses })
 		}
 
 		void this.loadRest(active, previewed)

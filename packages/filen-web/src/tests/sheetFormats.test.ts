@@ -8,6 +8,7 @@ import * as preview from "@/features/drive/lib/preview.logic"
 import * as sheetKind from "@/features/spreadsheet/lib/sheetKind"
 import * as saveAs from "@/features/spreadsheet/save/sheetSaveAs"
 import * as messages from "@/features/spreadsheet/lib/sheetMessages.logic"
+import { preview as previewCatalog } from "@/locales/en/preview"
 
 // The spreadsheet formats beyond .xlsx, CSV and TSV that Google's "can open" list holds: a legacy template (.xlt)
 // opens like an .xls (view-only, Save as .xlsx) and a .tab file as tab-separated text.
@@ -102,6 +103,14 @@ describe("spreadsheet formats", () => {
 		expect(saveAs.saveAsXlsxBodyKey("xlt")).toBe("previewSheetSaveAsXlsxXltBody")
 		expect(saveAs.saveAsXlsxBodyKey("xls")).toBe("previewSpreadsheetSaveAsXlsxBody")
 		expect(saveAs.saveAsXlsxBodyKey("tab")).toBe("previewSheetSaveAsXlsxTextBody")
+
+		// The conversion keeps formulas and formats (xlsConvert.ts); only an Excel 5.0/95 file comes over as values.
+		for (const kind of ["xls", "xlt"] as const) {
+			const body = previewCatalog[saveAs.saveAsXlsxBodyKey(kind)]
+
+			expect(body).toContain("Values, formulas, formatting")
+			expect(body).toContain("Excel 5.0/95 file keeps only its values")
+		}
 
 		const legacy = { state: "viewOnly", reason: "legacyFormat" } as const
 		const note = { editable: true, readOnlyReason: undefined, unnamed: false, renamed: false, writability: legacy }

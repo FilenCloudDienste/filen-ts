@@ -755,7 +755,7 @@ function convertFailed(key: DriveKey): Exported {
 }
 
 // What a converted copy lacks, told once per kind of loss: formulas by count, the rest together. A workbook read as
-// its values alone (Excel 97–2003) says so as Save as .xlsx does, which covers the rest.
+// its values alone (Excel 5.0/95) says that, which covers the rest.
 function lossyWarnings(lossy: readonly LossyFeature[]): Message[] {
 	if (lossy.some(feature => feature.kind === "valuesOnly")) {
 		return [{ key: "drive:driveDownloadAsConvertValuesOnly", values: {} }]
@@ -1058,7 +1058,7 @@ async function protectedXlsx(locked: SheetLockedFile, bytes: Uint8Array, name: s
 			return prompted
 	}
 
-	const { session } = prompted.value
+	const { session, info } = prompted.value
 
 	try {
 		const saved = await session.save({ signal: run.signal })
@@ -1073,8 +1073,8 @@ async function protectedXlsx(locked: SheetLockedFile, bytes: Uint8Array, name: s
 			return convertFailed("driveDownloadAsConvertFailed")
 		}
 
-		// Its values alone, as every copy of an Excel 97–2003 workbook (saveAs.format's report).
-		return convertedFile(saved.bytes, "xlsx", [{ kind: "valuesOnly", count: 1 }])
+		// What the workbook's conversion left out; where the session does not say, that something may be missing.
+		return convertedFile(saved.bytes, "xlsx", info.legacyLosses ?? [{ kind: "other", count: 1 }])
 	} finally {
 		session.close()
 	}

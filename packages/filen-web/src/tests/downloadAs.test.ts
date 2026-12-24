@@ -1047,7 +1047,7 @@ describe("Download as ▸ another editable format", () => {
 		expect(mocks.toast.warning).toHaveBeenCalledWith("3 formulas are kept only as their values", { description: "book.ods" })
 	})
 
-	it("says an Excel 97–2003 workbook's copy holds its values alone, as Save as .xlsx does", async () => {
+	it("says an Excel 5.0/95 workbook's copy holds its values alone", async () => {
 		const opened = workbook({ ok: true, bytes: new TextEncoder().encode("xlsx"), lossy: [{ kind: "valuesOnly", count: 1 }] })
 
 		mocks.openSheet.mockResolvedValue({ kind: "opened", session: opened, info: {} })
@@ -1119,6 +1119,58 @@ describe("Download as ▸ another editable format", () => {
 		expect(locked.dispose).not.toHaveBeenCalled()
 		expect((await downloaded())[0]).toBe("book.xlsx")
 		expect(await (mocks.downloadBlob.mock.calls[0]?.[1] ?? new Blob()).text()).toBe("sealed xlsx")
+	})
+
+	it.each([
+		["nothing for one converted whole", { legacyLosses: [] }, []],
+		[
+			"the formulas and content left out",
+			{
+				legacyLosses: [
+					{ kind: "formula", count: 2, sheets: ["Sheet1"] },
+					{ kind: "chart", count: 1, sheets: ["Sheet1"] }
+				]
+			},
+			["2 formulas are kept only as their values", "Some of this file's content or formatting is not in the converted copy"]
+		],
+		[
+			"the values alone of an Excel 5.0/95 workbook",
+			{ legacyLosses: [{ kind: "valuesOnly", count: 1, sheets: [] }] },
+			[
+				"Only the values are in the converted copy: formulas become their results, and formatting, column widths, row heights and named ranges are not kept"
+			]
+		],
+		[
+			"that something may be missing where the session names no losses",
+			{},
+			["Some of this file's content or formatting is not in the converted copy"]
+		]
+	])("warns for a protected Excel 97–2003 workbook of its conversion's losses: %s", async (_name, info, warnings) => {
+		const opened = {
+			save: vi.fn(() => Promise.resolve({ ok: true, bytes: new TextEncoder().encode("sealed xlsx") })),
+			query: vi.fn(),
+			close: vi.fn()
+		}
+		const locked = {
+			scheme: "rc4",
+			spinCount: 0,
+			unlock: vi.fn(() => Promise.resolve({ ok: true, session: opened, info })),
+			dispose: vi.fn()
+		}
+
+		mocks.joinPreviewBytes.mockResolvedValue(COMPOUND.slice())
+		mocks.openSheet.mockResolvedValue({ kind: "needsPassword", locked })
+
+		const done = startDownloadAs([file("book.xls")], "xlsx", CONTEXT)
+
+		await until(() => currentPasswordAsk() !== null)
+		expect(await currentPasswordAsk()?.verify("right", new AbortController().signal)).toBe("accepted")
+		await done
+
+		// The sealed save, never the plain package saveAs.format gives.
+		expect(await (mocks.downloadBlob.mock.calls[0]?.[1] ?? new Blob()).text()).toBe("sealed xlsx")
+		expect(opened.query).not.toHaveBeenCalled()
+		expect(mocks.toast.warning.mock.calls.map(call => call[0] as string)).toEqual(warnings)
 	})
 
 	it("refuses a password-protected Excel 97–2003 workbook to .ods without asking its password", async () => {

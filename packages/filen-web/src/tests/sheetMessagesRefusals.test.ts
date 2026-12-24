@@ -11,6 +11,10 @@ describe("sheet refusal toasts", () => {
 		expect(preview).toHaveProperty("previewSheetMoveSplit")
 	})
 
+	it("names no one argument separator for an unreadable formula: it is the regional format's", () => {
+		expect(preview[refusalKey({ reason: "formula" }, "xlsx")]).not.toMatch(/comma|semicolon|[,;] ?["”]/i)
+	})
+
 	it("blames a chart editor value the user can correct, not the chart", () => {
 		expect(refusalKey({ reason: "chartValue", detail: "axis bounds" }, "xlsx")).toBe("previewSheetChartValueInvalid")
 		expect(refusalKey({ reason: "chartUnsupported", detail: "pivot chart" }, "xlsx")).toBe("previewSheetChartUnsupported")
