@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { toast } from "sonner"
 import type { SheetSessionApi } from "@filen/office/core/sheet"
 import type { SheetPdfRequest } from "@filen/office/react/sheet/print"
+import { currentPdfProtectionAsk, setPdfEncrypt } from "@/features/office/lib/pdfExportProtection"
 import { useSheetPdfExport, type SheetPrintRequest } from "@/features/spreadsheet/save/useSheetPdfExport"
 import { preview } from "@/locales/en/preview"
 import "@/lib/i18n"
@@ -16,19 +17,23 @@ const state = vi.hoisted(() => ({
 	password: "secret",
 	defaulted: false,
 	checks: [] as string[],
-	exports: [] as (string | undefined)[]
+	exports: [] as unknown[],
+	// What the check of a typed password answers instead of comparing it.
+	check: null as ((signal: AbortSignal | undefined) => Promise<"failed">) | null
 }))
 
 vi.mock("@filen/office/dom/sheet", () => ({
-	checkSheetPassword: (_session: unknown, _bytes: Uint8Array, password: string) => {
+	checkSheetPassword: (_session: unknown, _bytes: Uint8Array, password: string, signal?: AbortSignal) => {
 		state.checks.push(password)
+
+		if (state.check !== null && password !== "") return state.check(signal)
 
 		return Promise.resolve(state.defaulted ? "default" : password === state.password ? "accepted" : "wrong")
 	}
 }))
 vi.mock("@/features/spreadsheet/save/sheetPdf", () => ({
-	downloadSheetPdf: (_session: unknown, _request: unknown, _name: string, password?: string) => {
-		state.exports.push(password)
+	downloadSheetPdf: (_session: unknown, _request: unknown, _name: string, protection?: unknown) => {
+		state.exports.push(protection)
 
 		return Promise.resolve()
 	}
@@ -135,5 +140,67 @@ describe("a spreadsheet's PDF of a password-protected workbook", () => {
 		expect(state.checks).toEqual([""])
 		expect(state.exports).toEqual([])
 		error.mockRestore()
+	})
+
+	it("exports with the protection chosen, whatever the workbook's own password", async () => {
+		reset()
+		state.defaulted = false
+		state.password = "secret\u0007"
+		setPdfEncrypt(true)
+
+		try {
+			render(<Harness encrypted />)
+			fireEvent.click(screen.getByRole("button", { name: "Export" }))
+			act(() => {
+				currentPdfProtectionAsk()?.settle({ userPassword: "chosen" })
+			})
+			fireEvent.change(await screen.findByLabelText(preview.previewOfficePdfPasswordLabel), { target: { value: "secret\u0007" } })
+			fireEvent.click(screen.getByRole("button", { name: preview.previewOfficePdfPasswordSubmit }))
+
+			await waitFor(() => {
+				expect(state.exports).toEqual([{ userPassword: "chosen" }])
+			})
+		} finally {
+			state.password = "secret"
+			setPdfEncrypt(false)
+		}
+	})
+
+	it("says when the check fails, but not when it was cancelled", async () => {
+		reset()
+		state.defaulted = false
+
+		const error = vi.spyOn(toast, "error").mockImplementation(() => "")
+		const submit = async (): Promise<void> => {
+			fireEvent.change(await screen.findByLabelText(preview.previewOfficePdfPasswordLabel), { target: { value: "secret" } })
+			fireEvent.click(screen.getByRole("button", { name: preview.previewOfficePdfPasswordSubmit }))
+		}
+
+		try {
+			state.check = signal =>
+				new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => {
+						reject(new Error("The session is closed"))
+					})
+				})
+			render(<Harness encrypted />)
+			fireEvent.click(screen.getByRole("button", { name: "Export" }))
+			await submit()
+			fireEvent.click(await screen.findByRole("button", { name: "Cancel" }))
+			await act(async () => {
+				await Promise.resolve()
+			})
+			expect(error).not.toHaveBeenCalled()
+
+			state.check = () => Promise.resolve("failed")
+			await submit()
+			await waitFor(() => {
+				expect(error.mock.calls).toEqual([[preview.previewSheetPdfFailed]])
+			})
+			expect(state.exports).toEqual([])
+		} finally {
+			state.check = null
+			error.mockRestore()
+		}
 	})
 })

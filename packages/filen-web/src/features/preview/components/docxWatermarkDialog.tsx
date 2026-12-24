@@ -193,8 +193,15 @@ export function DocxWatermarkDialog({ editor, readOnly, enabled, media, pictures
 
 				const applied = (done: boolean): void => {
 					if (done) {
-						// The watermark took the picture: the editor gives it back once nothing uses it.
-						pickedRef.current = null
+						// A watermark that took the picture keeps it: the editor gives it back once nothing uses it.
+						if (
+							command.type === "page.watermark" &&
+							command.watermark?.kind === "picture" &&
+							command.watermark.media === pickedRef.current
+						) {
+							pickedRef.current = null
+						}
+
 						close()
 					} else {
 						setForm(previous => ({ ...previous, refused: true }))

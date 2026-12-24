@@ -6,10 +6,11 @@ import type { PdfProtection } from "@filen/office/core/pdfwrite"
 import type { DocxMarkupFilter, DocxMarkupMode } from "@filen/office/dom/docx"
 import { exportPdfProtection } from "@/features/office/lib/pdfExportProtection"
 import { pdfPasswordAllowed } from "@/features/office/lib/pdfPassword"
-import { DocxPasswordPrompt } from "@/features/preview/components/docxPasswordPrompt"
+import { DocxPasswordPrompt, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
 import { DocxPdfOptionsDialog } from "@/features/preview/components/docxPdfOptionsDialog"
-import { usePreviewDownload } from "@/features/preview/lib/accessMode"
+import { usePreviewDownloadable } from "@/features/preview/lib/accessMode"
 import { downloadDocxPdf, unlockForPdf, type DocxPdfSource } from "@/features/preview/lib/docxPdf"
+import { log } from "@/lib/log"
 
 export interface DocxPdfExportTarget {
 	readonly fileName: string
@@ -31,8 +32,8 @@ export interface DocxPdfExportTarget {
 
 // Download as ▸ PDF for a Word document: the menu's action, which asks which pages first, and the password prompt a
 // protected document asks next (render `prompt` beside the menu). While Encrypt with password is on, the passwords and permissions chosen for
-// the export are asked before anything else and encrypt the PDF instead of the document's password. Offered only where the preview offers the file's own Download (the
-// overlay's rule: never in the trash, never for a file that may not be downloaded); `target` null: not at all.
+// the export are asked before anything else and encrypt the PDF instead of the document's password. Offered where the
+// file may be downloaded, a public link's page too (never in the trash); `target` null: not at all.
 export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 	readonly onDownloadPdf: (() => void) | undefined
 	readonly prompt: ReactNode
@@ -50,7 +51,7 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 	} | null>(null)
 	// The pages are being chosen.
 	const [choosing, setChoosing] = useState(false)
-	const download = usePreviewDownload()
+	const downloadable = usePreviewDownloadable()
 	const encrypted = target?.encryptedFile
 
 	const start = (pages: readonly PageRange[] | undefined, showMarkup: boolean): void => {
@@ -71,12 +72,25 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 		})
 	}
 
-	const onDownloadPdf =
-		target !== null && download !== null
-			? () => {
-					setChoosing(true)
-				}
-			: undefined
+	// Read apart from the action, which then stays the same while an editor's `target` is made anew on each keystroke.
+	const offered = target !== null && downloadable
+	const onDownloadPdf = offered
+		? () => {
+				setChoosing(true)
+			}
+		: undefined
+
+	// A check that failed is told and logged, unless it ended with the prompt's own cancel; the prompt stays for another try.
+	const checkRejected = (error: unknown, signal: AbortSignal): "failed" => {
+		if (!signal.aborted) log.error("docx", "pdf password check failed", error)
+
+		return "failed"
+	}
+	const notAccepted = (verdict: "wrong" | "aborted" | "failed", signal: AbortSignal): PasswordVerdict => {
+		if (verdict === "failed" && !signal.aborted) toast.error(t("previewDocxPdfFailed"))
+
+		return verdict === "wrong" ? "wrong" : "aborted"
+	}
 
 	const options =
 		choosing && target !== null ? (
@@ -103,8 +117,9 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 					if (!open) setAsking(null)
 				}}
 				verify={async (password, signal) => {
-					// The PDF is encrypted with this password: one it cannot take is refused before any work starts.
-					if (!pdfPasswordAllowed(password)) {
+					// Without a protection chosen the PDF is encrypted with this password: one it cannot take is refused
+					// before any work starts.
+					if (asking?.protection === undefined && !pdfPasswordAllowed(password)) {
 						setAsking(null)
 						toast.error(t("previewDocxPdfPasswordUnsupported"))
 
@@ -114,10 +129,10 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 					const checkPassword = target.checkPassword
 
 					if (checkPassword !== undefined) {
-						const verdict = await checkPassword(password, signal).catch(() => "failed" as const)
+						const verdict = await checkPassword(password, signal).catch((error: unknown) => checkRejected(error, signal))
 
 						if (verdict !== "accepted") {
-							return verdict === "wrong" ? "wrong" : "aborted"
+							return notAccepted(verdict, signal)
 						}
 
 						const source = target.source()
@@ -140,10 +155,12 @@ export function useDocxPdfExport(target: DocxPdfExportTarget | null): {
 						return "accepted"
 					}
 
-					const unlocked = await unlockForPdf(encrypted, password, signal).catch(() => ({ verdict: "failed" as const }))
+					const unlocked = await unlockForPdf(encrypted, password, signal).catch((error: unknown) => ({
+						verdict: checkRejected(error, signal)
+					}))
 
 					if (unlocked.verdict !== "accepted") {
-						return unlocked.verdict === "wrong" ? "wrong" : "aborted"
+						return notAccepted(unlocked.verdict, signal)
 					}
 
 					// Cancelled while the check finished: nothing is exported.

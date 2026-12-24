@@ -1,20 +1,25 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { toast } from "sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { DocxFileMenu } from "@/features/preview/components/docxFileMenu"
 import { useDocxPdfExport, type DocxPdfExportTarget } from "@/features/preview/hooks/useDocxPdfExport"
-import { PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
+import { PreviewAccessModeProvider, PreviewDownloadableProvider } from "@/features/preview/lib/accessMode"
+import { currentPdfProtectionAsk, setPdfEncrypt } from "@/features/office/lib/pdfExportProtection"
 import { officeViewSettings } from "@/features/office/lib/officeViewSettings"
 import "@/lib/i18n"
+import { log } from "@/lib/log"
 
 const exports = vi.hoisted(() => ({
 	calls: [] as { kind: string; name: string; password: string | undefined }[],
 	pages: [] as unknown[],
 	markups: [] as unknown[],
-	unlocks: [] as string[]
+	protections: [] as unknown[],
+	unlocks: [] as string[],
+	// What the check answers instead of comparing the password.
+	unlock: null as ((signal: AbortSignal) => Promise<{ verdict: "failed" }>) | null
 }))
 
 vi.mock("@/features/preview/lib/docxPdf", () => ({
@@ -22,18 +27,21 @@ vi.mock("@/features/preview/lib/docxPdf", () => ({
 		source: { kind: string },
 		name: string,
 		password?: string,
-		_protection?: unknown,
+		protection?: unknown,
 		pages?: unknown,
 		markup?: unknown
 	) => {
 		exports.calls.push({ kind: source.kind, name, password })
 		exports.pages.push(pages)
 		exports.markups.push(markup)
+		exports.protections.push(protection)
 
 		return Promise.resolve()
 	},
-	unlockForPdf: (_bytes: Uint8Array, password: string) => {
+	unlockForPdf: (_bytes: Uint8Array, password: string, signal: AbortSignal) => {
 		exports.unlocks.push(password)
+
+		if (exports.unlock !== null) return exports.unlock(signal)
 
 		return Promise.resolve(
 			password.startsWith("right") ? { verdict: "accepted", document: { release: () => undefined } } : { verdict: "wrong" }
@@ -49,6 +57,27 @@ async function choosePdf(): Promise<void> {
 
 	expect(within(options).getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("true")
 	fireEvent.click(within(options).getByRole("button", { name: "Download" }))
+}
+
+// File ▸ Download as ▸ PDF of a protected document, up to its password prompt.
+async function askPassword(exportTarget: DocxPdfExportTarget): Promise<void> {
+	render(
+		<PreviewDownloadableProvider
+			downloadable
+			onDownload={() => undefined}
+		>
+			<Harness exportTarget={exportTarget} />
+		</PreviewDownloadableProvider>
+	)
+
+	fireEvent.click(screen.getByRole("button", { name: "File" }))
+	fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+	await choosePdf()
+}
+
+async function submitPassword(password: string): Promise<void> {
+	fireEvent.change(await screen.findByLabelText("Document password"), { target: { value: password } })
+	fireEvent.click(screen.getByRole("button", { name: "Download PDF" }))
 }
 
 const target: DocxPdfExportTarget = { fileName: "Report.docx", source: () => ({ kind: "file", bytes: new Uint8Array([1]) }) }
@@ -218,17 +247,36 @@ describe("the Word document's File menu", () => {
 
 		expect(screen.queryByRole("button", { name: "File" })).toBeNull()
 
-		// In the trash the overlay offers no Download: its handler is null.
+		// In the trash the overlay offers no Download, though it has a handler.
 		rerender(
 			<PreviewDownloadableProvider
-				downloadable
-				onDownload={null}
+				downloadable={false}
+				onDownload={() => undefined}
 			>
 				<Harness exportTarget={target} />
 			</PreviewDownloadableProvider>
 		)
 
 		expect(screen.queryByRole("button", { name: "File" })).toBeNull()
+	})
+
+	it("is offered on a public link that allows downloads, whose page has its own Download button", async () => {
+		exports.calls.length = 0
+		render(
+			<PreviewAccessModeProvider mode="anon">
+				<PreviewDownloadableProvider downloadable>
+					<Harness exportTarget={target} />
+				</PreviewDownloadableProvider>
+			</PreviewAccessModeProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button", { name: "File" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Download as" }))
+		await choosePdf()
+
+		await waitFor(() => {
+			expect(exports.calls).toEqual([{ kind: "file", name: "Report.docx", password: undefined }])
+		})
 	})
 
 	it("asks a password-protected document's password first and checks it", async () => {
@@ -377,5 +425,82 @@ describe("the Word document's File menu", () => {
 		})
 		expect(exports.unlocks).toEqual([])
 		expect(exports.calls).toEqual([{ kind: "held", name: "Letter.odt", password: "right" }])
+	})
+
+	it("exports with the protection chosen, whatever the document's own password", async () => {
+		exports.calls.length = 0
+		exports.protections.length = 0
+		setPdfEncrypt(true)
+
+		try {
+			await askPassword({ ...target, encryptedFile: new Uint8Array([0xd0, 0xcf]) })
+			await waitFor(() => {
+				expect(currentPdfProtectionAsk()).not.toBeNull()
+			})
+			act(() => {
+				currentPdfProtectionAsk()?.settle({ userPassword: "chosen" })
+			})
+			await submitPassword("right\u0007")
+
+			await waitFor(() => {
+				expect(exports.protections).toEqual([{ userPassword: "chosen" }])
+			})
+		} finally {
+			setPdfEncrypt(false)
+		}
+	})
+
+	describe("whose password could not be checked", () => {
+		const encrypted: DocxPdfExportTarget = { ...target, encryptedFile: new Uint8Array([0xd0, 0xcf]) }
+
+		afterEach(() => {
+			exports.unlock = null
+			vi.restoreAllMocks()
+		})
+
+		it.each<[string, DocxPdfExportTarget, (() => Promise<{ verdict: "failed" }>) | null, boolean]>([
+			["the unlock rejects", encrypted, () => Promise.reject(new Error("Unlock failed")), true],
+			["the unlock fails", encrypted, () => Promise.resolve({ verdict: "failed" }), false],
+			["the held document's check rejects", { ...encrypted, checkPassword: () => Promise.reject(new Error("closed")) }, null, true],
+			["the held document's check fails", { ...encrypted, checkPassword: () => Promise.resolve("failed") }, null, false]
+		])("says so once and keeps the prompt open: %s", async (_name, exportTarget, unlock, rejects) => {
+			const error = vi.spyOn(toast, "error").mockImplementation(() => "")
+			const logged = vi.spyOn(log, "error").mockImplementation(() => undefined)
+
+			exports.calls.length = 0
+			exports.unlock = unlock
+			await askPassword(exportTarget)
+			await submitPassword("right")
+
+			await waitFor(() => {
+				expect(error.mock.calls).toEqual([["The PDF could not be made"]])
+			})
+			expect(logged).toHaveBeenCalledTimes(rejects ? 1 : 0)
+			expect(JSON.stringify(logged.mock.calls)).not.toContain("right")
+			expect(screen.getByLabelText<HTMLInputElement>("Document password").disabled).toBe(false)
+			expect(exports.calls).toEqual([])
+		})
+
+		it("says nothing when the check was cancelled", async () => {
+			const error = vi.spyOn(toast, "error").mockImplementation(() => "")
+			const logged = vi.spyOn(log, "error").mockImplementation(() => undefined)
+
+			exports.unlock = signal =>
+				new Promise((_resolve, reject) => {
+					signal.addEventListener("abort", () => {
+						reject(new Error("closed"))
+					})
+				})
+			await askPassword(encrypted)
+			await submitPassword("right")
+			fireEvent.click(await screen.findByRole("button", { name: "Cancel" }))
+			await act(async () => {
+				await Promise.resolve()
+			})
+
+			expect(screen.getByLabelText<HTMLInputElement>("Document password").disabled).toBe(false)
+			expect(error).not.toHaveBeenCalled()
+			expect(logged).not.toHaveBeenCalled()
+		})
 	})
 })

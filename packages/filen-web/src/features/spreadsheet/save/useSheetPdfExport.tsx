@@ -102,8 +102,9 @@ export function useSheetPdfExport({
 					if (!open) setAsking(null)
 				}}
 				verify={async (password, signal) => {
-					// The PDF is encrypted with this password: one it cannot take is refused before the worker checks it.
-					if (!pdfPasswordAllowed(password)) {
+					// Without a protection chosen the PDF is encrypted with this password: one it cannot take is refused
+					// before the worker checks it.
+					if (asking?.protection === undefined && !pdfPasswordAllowed(password)) {
 						setAsking(null)
 						toast.error(t("previewSheetPdfPasswordUnsupported"))
 
@@ -114,7 +115,7 @@ export function useSheetPdfExport({
 
 					if (verdict === "wrong") return "wrong"
 
-					if (verdict === "failed") {
+					if (verdict === "failed" && !signal.aborted) {
 						toast.error(t("previewSheetPdfFailed"))
 					}
 

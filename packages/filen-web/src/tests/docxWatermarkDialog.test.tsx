@@ -45,6 +45,25 @@ afterEach(() => {
 	cleanup()
 })
 
+// A PNG header (16 x 16): the dialog reads its size, never its pixels.
+const PNG = new Uint8Array([
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0, 0, 0, 0
+])
+
+async function chooseKind(name: string): Promise<void> {
+	fireEvent.click(screen.getByRole("combobox", { name: "Watermark" }))
+	choose(await screen.findByRole("option", { name }))
+}
+
+async function pickPicture(): Promise<void> {
+	await chooseKind("Picture")
+	fireEvent.change(screen.getByLabelText("Select picture…", { selector: "input" }), {
+		target: { files: [new File([PNG], "logo.png", { type: "image/png" })] }
+	})
+	expect(await screen.findByText("logo.png")).toBeTruthy()
+}
+
 function choose(option: HTMLElement): void {
 	fireEvent.pointerDown(option, { pointerType: "mouse", button: 0 })
 	fireEvent.mouseDown(option, { button: 0 })
@@ -121,6 +140,37 @@ describe("DocxWatermarkDialog", () => {
 		fireEvent.click(screen.getByRole("switch", { name: "Washout" }))
 		fireEvent.click(apply())
 		expect(execute).toHaveBeenCalledWith({ type: "page.watermark", watermark: { kind: "picture", keepSize: true, washout: false } })
+	})
+
+	it("gives back a picture picked when text is applied instead", async () => {
+		const { execute, onInputDone, media } = renderDialog(null)
+
+		await pickPicture()
+		await chooseKind("Text")
+		fireEvent.click(apply())
+		expect(execute).toHaveBeenCalledWith(expect.objectContaining({ watermark: expect.objectContaining({ kind: "text" }) as unknown }))
+		expect(onInputDone).toHaveBeenCalledTimes(1)
+		expect(media.releaseMedia.mock.calls).toEqual([[7]])
+	})
+
+	it("gives back a picture picked when the watermark is removed instead", async () => {
+		const { execute, media } = renderDialog({ kind: "picture", washout: true })
+
+		await pickPicture()
+		await chooseKind("No watermark")
+		fireEvent.click(apply())
+		expect(execute).toHaveBeenCalledWith({ type: "page.watermark", watermark: null })
+		expect(media.releaseMedia.mock.calls).toEqual([[7]])
+	})
+
+	it("leaves a picture to the watermark that takes it", async () => {
+		const { execute, media } = renderDialog(null)
+
+		await pickPicture()
+		fireEvent.click(apply())
+		expect(execute).toHaveBeenCalledWith(expect.objectContaining({ watermark: expect.objectContaining({ media: 7 }) as unknown }))
+		cleanup()
+		expect(media.releaseMedia).not.toHaveBeenCalled()
 	})
 
 	it("sends nothing for the document's text watermark unchanged", () => {

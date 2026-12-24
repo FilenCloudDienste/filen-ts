@@ -13,8 +13,8 @@ import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 
-// What a keystroke costs the toolbar, the review layer and the pages' overlays: nothing. The tests run uncompiled, so the editor's view and its toolbar
-// are compiled here the way vite.config.ts compiles them (into a git-ignored directory inside the package);
+// What a keystroke costs the toolbar, the review layer and the pages' overlays: nothing. The tests run uncompiled, so the editor's view, its toolbar
+// and the PDF export its File menu offers are compiled here the way vite.config.ts compiles them (into a git-ignored directory inside the package);
 // the toolbar and its formatting slot count their renders.
 
 const { renders, hosts, compiledPath } = vi.hoisted(() => ({
@@ -98,6 +98,10 @@ vi.mock("@/features/preview/components/docxEditToolbar", async () => {
 		}
 	}
 })
+vi.mock(
+	"@/features/preview/hooks/useDocxPdfExport",
+	() => import(/* @vite-ignore */ compiledPath("useDocxPdfExport")) as Promise<typeof import("@/features/preview/hooks/useDocxPdfExport")>
+)
 vi.mock("@/features/preview/components/docxFormatControls", async () => {
 	const actual = await vi.importActual<typeof import("@/features/preview/components/docxFormatControls")>(
 		"@/features/preview/components/docxFormatControls"
@@ -158,7 +162,8 @@ beforeAll(async () => {
 
 	for (const [source, name] of [
 		["src/features/preview/components/docxEditor.tsx", "docxEditor"],
-		["src/features/preview/components/docxEditToolbar.tsx", "docxEditToolbar"]
+		["src/features/preview/components/docxEditToolbar.tsx", "docxEditToolbar"],
+		["src/features/preview/hooks/useDocxPdfExport.tsx", "useDocxPdfExport"]
 	] as const) {
 		const result = transformFileSync(source, {
 			babelrc: false,
@@ -225,6 +230,7 @@ describe("DocxEditView render counts", () => {
 	}, 60_000)
 
 	it("re-renders neither the toolbar nor its formatting controls on a keystroke", async () => {
+		expect(screen.getByRole("button", { name: "File" })).toBeTruthy()
 		act(() => {
 			editor.selectParagraph(1)
 		})

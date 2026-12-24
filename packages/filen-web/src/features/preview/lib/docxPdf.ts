@@ -271,7 +271,11 @@ export async function unlockForPdf(
 		return { verdict: "failed" }
 	}
 
-	const unlocked = await opened.locked.unlock(password, { signal })
+	const unlocked = await opened.locked.unlock(password, { signal }).catch((error: unknown) => {
+		opened.locked.dispose()
+
+		throw error
+	})
 
 	if (unlocked.ok) {
 		return { verdict: "accepted", document: unlocked.document }
