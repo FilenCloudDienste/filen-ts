@@ -1,10 +1,13 @@
+import { continuesSequence } from "./slots"
+
 // Which of a DrawingML run's fonts (a:latin, a:ea, a:cs, a:sym; ECMA-376 §21.1.2.3.1, .3, .7, .10) draws each
 // character. DrawingML names no table of its own (MS-OI29500 is silent), so the script of each character decides,
 // as PowerPoint and LibreOffice draw slides: East Asian scripts take ea, complex scripts (right-to-left and the
 // South and Southeast Asian scripts) take cs, the symbol area of the private use plane (U+F000–U+F0FF, where
 // symbol fonts map their glyphs) takes sym when the run names one, everything else latin. Characters of no
-// script (spaces, digits, punctuation, marks) take the slot of the text before them, at the start the slot of
-// the text after them (LibreOffice's weak-script rule).
+// script (spaces, digits, punctuation, marks) and those continuing an emoji or variation sequence take the slot
+// of the text before them, at the start the slot of the text after them (LibreOffice's weak-script rule). They
+// never take sym: symbol fonts have pictograms at the codes of digits and punctuation.
 
 export type DrawingSlot = "latin" | "ea" | "cs" | "sym"
 
@@ -70,6 +73,15 @@ function classOf(code: number): number {
 	return LATIN
 }
 
+// The class of the character at `at`, weak when it continues the sequence before it.
+function classAt(text: string, at: number, code: number, hasSymbolFont: boolean): number {
+	if (continuesSequence(text, at, code)) return WEAK
+
+	const cls = classOf(code)
+
+	return cls === SYM && !hasSymbolFont ? LATIN : cls
+}
+
 // The script slot of one code point, before the weak-character rule (WEAK for characters of no script).
 export function drawingSlotOf(code: number, hasSymbolFont: boolean): DrawingSlot | undefined {
 	const cls = classOf(code)
@@ -92,37 +104,38 @@ export function forEachDrawingSlotRun(
 
 	if (length === 0) return
 
-	// The first strong slot, for the weak characters before it.
-	let current = -1
+	// The slot of weak characters: the last strong one, at the start the first. Symbols do not count.
+	let strong = -1
 
-	for (let at = 0; at < length && current < 0;) {
+	for (let at = 0; at < length && strong < 0;) {
 		const code = text.codePointAt(at) ?? 0
-		const cls = classOf(code)
+		const cls = classAt(text, at, code, hasSymbolFont)
 
-		if (cls !== WEAK) current = cls === SYM && !hasSymbolFont ? LATIN : cls
+		if (cls !== WEAK && cls !== SYM) strong = cls
 
 		at += code > 0xffff ? 2 : 1
 	}
 
-	if (current < 0) current = SLOTS.indexOf(fallback)
+	if (strong < 0) strong = SLOTS.indexOf(fallback)
 
+	let current = strong
 	let start = 0
 
 	for (let at = 0; at < length;) {
 		const code = text.codePointAt(at) ?? 0
-		const step = code > 0xffff ? 2 : 1
-		let cls = classOf(code)
+		let cls = classAt(text, at, code, hasSymbolFont)
 
-		if (cls === SYM && !hasSymbolFont) cls = LATIN
+		if (cls === WEAK) cls = strong
+		else if (cls !== SYM) strong = cls
 
-		if (cls !== WEAK && cls !== current) {
+		if (cls !== current) {
 			if (at > start) visit(start, at, SLOTS[current] ?? "latin")
 
 			start = at
 			current = cls
 		}
 
-		at += step
+		at += code > 0xffff ? 2 : 1
 	}
 
 	visit(start, length, SLOTS[current] ?? "latin")

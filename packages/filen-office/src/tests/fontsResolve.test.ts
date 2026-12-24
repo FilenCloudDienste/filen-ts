@@ -757,6 +757,50 @@ describe("font slots", () => {
 		forEachSlotRun("abc", context({ complexScript: true }), (_start, _end, slot) => all.push(slot))
 		expect(all).toEqual(["cs"])
 	})
+
+	it("keeps skin tones and the pictographs a joiner adds in the slot of the emoji before them", () => {
+		const slots = (text: string): [string, FontSlot][] => {
+			const runs: [string, FontSlot][] = []
+
+			forEachSlotRun(text, context(), (start, end, slot) => runs.push([text.slice(start, end), slot]))
+
+			return runs
+		}
+
+		for (const [emoji, slot] of [
+			["\u{1f937}\u200d\u2642\ufe0f", "eastAsia"],
+			["\u{1f468}\u200d\u2695\ufe0f", "eastAsia"],
+			["\u{1f937}\u{1f3fb}\u200d\u2640\ufe0f", "eastAsia"],
+			["\u2764\ufe0f\u200d\u{1f525}", "hAnsi"],
+			["\u270c\u{1f3fb}", "hAnsi"]
+		] as const)
+			expect(slots(emoji), emoji).toEqual([[emoji, slot]])
+
+		// Nothing to continue: a skin tone at the start, a pictograph next to an emoji without a joiner.
+		expect(slots("\u{1f3fb}")).toEqual([["\u{1f3fb}", "eastAsia"]])
+		expect(slots("\u{1f937}\u2642")).toEqual([
+			["\u{1f937}", "eastAsia"],
+			["\u2642", "hAnsi"]
+		])
+
+		// A joiner between letters, or between a letter and a pictograph, leaves the table's slots.
+		expect(slots("\u0647\u200d\u4e16")).toEqual([
+			["\u0647\u200d", "ascii"],
+			["\u4e16", "eastAsia"]
+		])
+		expect(slots("\u0915\u094d\u200d\u{1f525}")).toEqual([
+			["\u0915\u094d\u200d", "hAnsi"],
+			["\u{1f525}", "eastAsia"]
+		])
+		expect(slots("\u4e16\u{e0100}\u200d\u2642")).toEqual([
+			["\u4e16\u{e0100}\u200d", "eastAsia"],
+			["\u2642", "hAnsi"]
+		])
+		expect(slots("\u2764\u200d\u{20000}")).toEqual([
+			["\u2764\u200d", "hAnsi"],
+			["\u{20000}", "eastAsia"]
+		])
+	})
 })
 
 describe("FontFace host", () => {

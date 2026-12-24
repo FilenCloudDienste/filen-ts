@@ -149,12 +149,44 @@ export function fontSlot(codePoint: number, context: SlotContext): FontSlot {
 	}
 }
 
-// Joiners, variation selectors and combining marks for symbols (the keycap U+20E3) stay with the character
-// before them, unlike in Word's table: splitting an emoji or keycap sequence across fonts breaks its
-// shaping. Combining marks for letters (U+0300-036F) follow the table as Word does, since the letters
-// they sit on usually take the same font.
+const ZWJ = 0x200d
+
+// Joiners, variation selectors, combining marks for symbols (the keycap U+20E3) and emoji skin tones.
 function attaches(c: number): boolean {
-	return c === 0x200c || c === 0x200d || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef)
+	return (
+		c === 0x200c ||
+		c === ZWJ ||
+		(c >= 0x20d0 && c <= 0x20ff) ||
+		(c >= 0xfe00 && c <= 0xfe0f) ||
+		(c >= 0x1f3fb && c <= 0x1f3ff) ||
+		(c >= 0xe0100 && c <= 0xe01ef)
+	)
+}
+
+// The blocks of the pictographs that emoji sequences join.
+function isPictograph(c: number): boolean {
+	return (c >= 0x2190 && c <= 0x2bff) || (c >= 0x1f000 && c <= 0x1faff)
+}
+
+// Whether the character `codePoint` at `at` continues the emoji, keycap or variation sequence before it and so
+// stays in its font, unlike in Word's table: splitting such a sequence across fonts breaks its shaping. A joiner
+// adds a pictograph only to another one; letters around a joiner keep their own slots. Combining marks for
+// letters (U+0300-036F) follow the table as Word does, since the letters they sit on usually take the same font.
+export function continuesSequence(text: string, at: number, codePoint: number): boolean {
+	if (codePoint < 0x200c) return false
+	if (attaches(codePoint)) return true
+	if (!isPictograph(codePoint) || text.charCodeAt(at - 1) !== ZWJ) return false
+
+	let before = ZWJ
+
+	for (let i = at - 1; i > 0 && attaches(before);) {
+		const pair = i > 1 ? (text.codePointAt(i - 2) ?? 0) : 0
+
+		before = pair > 0xffff ? pair : text.charCodeAt(i - 1)
+		i -= pair > 0xffff ? 2 : 1
+	}
+
+	return isPictograph(before)
 }
 
 // Calls `run` for each maximal stretch of `text` (UTF-16 offsets, end exclusive) drawn by one slot.
@@ -172,7 +204,7 @@ export function forEachSlotRun(text: string, context: SlotContext, run: (start: 
 
 	for (let i = 0; i < text.length;) {
 		const codePoint = text.codePointAt(i) ?? 0
-		const slot: FontSlot = current !== null && attaches(codePoint) ? current : fontSlot(codePoint, context)
+		const slot: FontSlot = current !== null && continuesSequence(text, i, codePoint) ? current : fontSlot(codePoint, context)
 
 		if (slot !== current) {
 			if (current !== null) run(start, i, current)

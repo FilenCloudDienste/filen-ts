@@ -787,6 +787,85 @@ describe("DrawingML font slots", () => {
 		forEachDrawingSlotRun("123 ", false, "ea", (_s, _e, slot) => weak.push(slot))
 		expect(weak).toEqual(["ea"])
 	})
+
+	const split = (text: string, hasSymbolFont = false): [string, DrawingSlot][] => {
+		const pieces: [string, DrawingSlot][] = []
+
+		forEachDrawingSlotRun(text, hasSymbolFont, "latin", (start, end, slot) => pieces.push([text.slice(start, end), slot]))
+
+		return pieces
+	}
+
+	it("keeps emoji, keycap and variation sequences in the slot of the text around them", () => {
+		for (const text of [
+			"我爱\u2764\ufe0f你",
+			"\u2764\ufe0f你",
+			"第1\ufe0f\u20e3步",
+			"葛\u{e0100}城",
+			"我\u2764\ufe0f\u200d\u{1f525}你",
+			"\u2764\ufe0f\u200d\u{1f525}你",
+			"我\u270c\u{1f3fd}你"
+		])
+			expect(split(text), text).toEqual([[text, "ea"]])
+
+		for (const text of [
+			"مرحبا \u2764\ufe0f 123",
+			"مرحبا 1\ufe0f\u20e3 2",
+			"مرحبا \u2764\ufe0f\u200d\u{1f525} 3",
+			"مرحبا \u270c\u{1f3fd} 4"
+		])
+			expect(split(text), text).toEqual([[text, "cs"]])
+
+		expect(split("\u2764\ufe0f")).toEqual([["\u2764\ufe0f", "latin"]])
+		expect(split("我\u{1f469}\u200d\u2764\ufe0f\u200d\u{1f468}")).toEqual([
+			["我", "ea"],
+			["\u{1f469}\u200d\u2764\ufe0f\u200d\u{1f468}", "latin"]
+		])
+	})
+
+	it("classifies letters after a joiner, and pictographs joined to letters, on their own", () => {
+		expect(split("我\u200da")).toEqual([
+			["我\u200d", "ea"],
+			["a", "latin"]
+		])
+		expect(split("ه\u200d我")).toEqual([
+			["ه\u200d", "cs"],
+			["我", "ea"]
+		])
+		expect(split("\u2764\u200d\u{20000}ab\u200d\u{20000}")).toEqual([
+			["\u2764\u200d\u{20000}", "ea"],
+			["ab\u200d", "latin"],
+			["\u{20000}", "ea"]
+		])
+		expect(split("ह\u200d\u{1f525}")).toEqual([
+			["ह\u200d", "cs"],
+			["\u{1f525}", "latin"]
+		])
+	})
+
+	it("draws only symbol characters with the symbol font, never the digits and punctuation next to them", () => {
+		expect(split("2019 \uf0e0 2020", true)).toEqual([
+			["2019 ", "latin"],
+			["\uf0e0", "sym"],
+			[" 2020", "latin"]
+		])
+		expect(split("3 \uf0e0 5", true)).toEqual([
+			["3 ", "latin"],
+			["\uf0e0", "sym"],
+			[" 5", "latin"]
+		])
+		expect(split("\uf0e0 5 items", true)).toEqual([
+			["\uf0e0", "sym"],
+			[" 5 items", "latin"]
+		])
+		expect(split("\uf0e0 5 日本 \uf0e0\uf0e8 (7)", true)).toEqual([
+			["\uf0e0", "sym"],
+			[" 5 日本 ", "ea"],
+			["\uf0e0\uf0e8", "sym"],
+			[" (7)", "ea"]
+		])
+		expect(split("3 \uf0e0 5")).toEqual([["3 \uf0e0 5", "latin"]])
+	})
 })
 
 describe("text fields", () => {
