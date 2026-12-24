@@ -129,6 +129,16 @@ describe("sdk worker sign-out with calls in flight", () => {
 		expect(client.free).toHaveReturned()
 	})
 
+	it("searches no more once another tab signs out, until a new client", async () => {
+		await api.injectClient(BLOB)
+		await api.searchShutdown()
+
+		await expect(api.searchOpen({ rootUuid: null, name: "a" }, () => undefined)).rejects.toMatchObject({
+			kind: "SearchSupersededError"
+		})
+		expect(await api.hasClient()).toBe(true)
+	})
+
 	it("frees an idle client at once", async () => {
 		const client = nextClient
 		await api.injectClient(BLOB)

@@ -11,6 +11,8 @@ import {
 	resumeSession,
 	SessionUnreadableError
 } from "@/lib/sdk/session"
+import { hasSessionOwner, setAccountDataWipe } from "@/lib/sdk/sessionOwner"
+import { sweepSearchCaches } from "@/lib/sdk/searchCacheSweep"
 import { parseEnvelope } from "@filen/shared/session"
 import { takeSeededSession } from "@/e2e-hooks/sessionSeed"
 import { kvClear, storage } from "@/lib/storage/adapter"
@@ -24,6 +26,7 @@ import { wipePendingWatch } from "@/features/videos/lib/watchState.logic"
 import { wipeSwClient } from "@/features/drive/lib/saveDownload"
 import { isOpfsApiAvailable } from "@/lib/storage/capability"
 import { isOpfsUnavailableError } from "@/lib/storage/errors"
+import { rereadPreloadedPreferences } from "@/lib/storage/preloadedPreference"
 import { useBootStore } from "@/stores/boot"
 import { queryClient } from "@/queries/client"
 import { restorePersistedQueries, purgePersistedQueries } from "@/queries/persist"
@@ -60,7 +63,7 @@ import { loadComicPreferences } from "@/features/comics/lib/comicPreferences"
 import { loadCollapsedChatSections } from "@/features/chats/lib/sidebarSections"
 import { clearDirectoryTreeState, loadDirectoryTreeOpen } from "@/features/drive/store/useDirectoryTreeStore"
 import { loadDefaultNoteType } from "@/features/notes/lib/preferences"
-import { loadHistoryRetention } from "@/features/assistant/store/conversationHistory"
+import { loadHistoryRetention, withHistoryWritesHeld } from "@/features/assistant/store/conversationHistory"
 import { loadAssistantHidden } from "@/features/assistant/store/assistantHidden"
 import { loadDriveDetailsPanelOpen } from "@/features/drive/store/useDriveDetailsPanel"
 
@@ -98,6 +101,35 @@ async function takeOverRevokedSignOut(): Promise<boolean> {
 	return false
 }
 
+// Wipes what this page and its storage hold of an account, from a page that signs in or opens signed out next and is not
+// reloaded in between: the rows, the caches, and what boot had read of them. Every wipe runs to the end; rejects with
+// the first failure.
+async function wipeAccountData(more: readonly (() => Promise<void>)[] = []): Promise<void> {
+	wipePendingWatch(() => localStorage)
+
+	const outcomes = await Promise.allSettled([
+		// The accounts' keyboard shortcuts and the analytics choice survive, as in the sign-out itself.
+		withHistoryWritesHeld(() => keepAnalyticsConsentAcrossWipe(() => keepKeymapsAcrossWipe(kvClear))),
+		wipeImageCaches(),
+		// The sign-out this may finish armed its own refusal already.
+		wipeSwClient({ refuse: false }),
+		...more.map(wipe => wipe())
+	])
+
+	clearDirectoryTreeState()
+	await rereadPreloadedPreferences()
+
+	const failed = outcomes.find(outcome => outcome.status === "rejected")
+
+	if (failed !== undefined) {
+		throw failed.reason
+	}
+}
+
+// A sign-in as another account than the one whose data is here (sessionOwner.ts). Neither the desktop vault's clear,
+// which runs the shell's sign-out, nor the previous app's data, which the sign-in may be importing.
+setAccountDataWipe(() => wipeAccountData([sweepSearchCaches]))
+
 // Finishes a sign-out the previous page did not live to complete (see signOutPending.ts): every wipe again,
 // before any session could be resumed from what it left. After a sign-out that did complete, each of these
 // finds next to nothing to do. The flag clears only once all of them succeeded, so a failure retries on the
@@ -108,21 +140,13 @@ async function takeOverRevokedSignOut(): Promise<boolean> {
 // redo the wipes and tell the others again. A sign-in's redo leaves them to its login broadcast, since the service
 // worker's wipe they send would refuse the new session's handover.
 async function finishPendingSignOut({ tellOtherTabs = false }: { tellOtherTabs?: boolean } = {}): Promise<boolean> {
-	wipePendingWatch(() => localStorage)
+	// Not one of the wipes that keep the flag: a cache another tab still uses stays for a later boot.
+	void sweepSearchCaches()
 
-	const outcomes = await Promise.allSettled([
-		// The accounts' keyboard shortcuts and the analytics choice survive, as in the sign-out itself.
-		keepAnalyticsConsentAcrossWipe(() => keepKeymapsAcrossWipe(kvClear)),
-		clearSessionOutsideKv(),
-		wipeImageCaches(),
-		// A fresh page about to sign in (or open signed out): the sign-out it finishes armed its own refusal already.
-		wipeSwClient({ refuse: false }),
-		wipeLegacyWebOnSignOut()
-	])
-	const failed = outcomes.find(outcome => outcome.status === "rejected")
-
-	if (failed !== undefined) {
-		log.error("boot", "finishing a pending sign-out failed", asErrorDTO(failed.reason))
+	try {
+		await wipeAccountData([clearSessionOutsideKv, wipeLegacyWebOnSignOut])
+	} catch (e) {
+		log.error("boot", "finishing a pending sign-out failed", asErrorDTO(e))
 
 		return false
 	}
@@ -168,6 +192,15 @@ function readTransferClientConfig(): Promise<{ config: JsClientConfig; preset: T
 	)
 }
 
+// A sign-out took the data's owner along, so any search cache still here is one its purge left. While an owner is
+// recorded, the session ended without a sign-out (a desktop vault that only lasts one run starts every launch so): the
+// cache stays with the account's other data, or the next sign-in would list the whole drive again.
+async function sweepSignedOutSearchCaches(): Promise<void> {
+	if (!(await hasSessionOwner())) {
+		await sweepSearchCaches()
+	}
+}
+
 // Resumes the persisted session into the worker and marks boot ready. Guards observe readiness via whenBootReady() and
 // then read hasClient(), so the client must already be injected. Self-heals an invalid blob; a missing one just leaves
 // the tab unauthed. Runs before the query-cache restore, which is gated on whether this boot is authed. False when
@@ -191,14 +224,9 @@ async function resumeAndOpen(injected = false, signedOut = false): Promise<boole
 		return false
 	}
 
-	// The shell may have signed the session out since the boot asked, or behind the recovery screen. The tree map loaded
-	// meanwhile is that account's.
-	if (!resumed && !signedOut && (await takeOverRevokedSignOut())) {
-		clearDirectoryTreeState()
-
-		if (!(await finishPendingSignOut({ tellOtherTabs: true }))) {
-			deferPendingSignOut(() => finishPendingSignOut())
-		}
+	// The shell may have signed the session out since the boot asked, or behind the recovery screen.
+	if (!resumed && !signedOut && (await takeOverRevokedSignOut()) && !(await finishPendingSignOut({ tellOtherTabs: true }))) {
+		deferPendingSignOut(() => finishPendingSignOut())
 	}
 
 	// Consumed whether or not a session resumed: the locks belong to the session the page before held, and no later
@@ -223,6 +251,8 @@ async function resumeAndOpen(injected = false, signedOut = false): Promise<boole
 		// logout/persister-write race) into the cache, where it would flash under whatever
 		// account signs in next — wipe instead of restoring.
 		await purgePersistedQueries()
+		// Nothing waits for it.
+		void sweepSignedOutSearchCaches()
 	}
 
 	advanceBootSplash("session")

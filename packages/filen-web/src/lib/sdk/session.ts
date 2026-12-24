@@ -10,6 +10,7 @@ import { log } from "@/lib/log"
 import { writeSignedInHint } from "@/lib/signedInHint"
 import { clearSessionEndedNote } from "@/lib/sessionEndedNote"
 import { readSignOutPending, writeSignOutPending } from "@/lib/signOutPending"
+import { recordSessionOwner, wipeOtherAccountData } from "@/lib/sdk/sessionOwner"
 
 // The single kv key the persisted SDK session blob lives under in the browser. The blob is written via
 // `kvSetJson` (envelope-serialized, bigint-safe — the StringifiedClient carries a bigint `userId`).
@@ -57,10 +58,17 @@ async function finishSignOutBeforeSignIn(): Promise<void> {
 // delete goes through these two, so the splash's signed-in hint follows them here.
 export async function persistSession(blob: StringifiedClient): Promise<void> {
 	await finishSignOutBeforeSignIn()
+	await wipeOtherAccountData(blob.userId)
 
 	const vault = desktopBridge()?.session
 
-	await (vault === undefined ? kvSetJson(SESSION_KV_KEY, blob) : vault.set(stringifyEnvelope(blob)))
+	try {
+		await (vault === undefined ? kvSetJson(SESSION_KV_KEY, blob) : vault.set(stringifyEnvelope(blob)))
+	} finally {
+		// Also for a session that could not be saved: the page goes on signed in and stores this account's data.
+		await recordSessionOwner(blob.userId)
+	}
+
 	writeSignedInHint(true)
 	clearSessionEndedNote()
 }
@@ -156,6 +164,8 @@ export async function resumeSession(): Promise<boolean> {
 	try {
 		await sdkApi.injectClient(blob)
 		writeSignedInHint(true)
+		// A session saved by a build that recorded no owner gets one here.
+		await recordSessionOwner(blob.userId, { resumed: true })
 		return true
 	} catch (e) {
 		// Schema-valid but the SDK rejected it (stale/tampered internal fields): drop it so the next

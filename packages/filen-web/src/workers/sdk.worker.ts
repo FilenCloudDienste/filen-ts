@@ -4053,13 +4053,19 @@ const api = {
 	searchQueryCancel(id: number): void {
 		searchEngine.cancelQuery(id)
 	},
+	// Another tab is signing this account out: every search closes and none opens again with this client, so this tab
+	// doesn't fill the search cache that sign-out purges.
+	searchShutdown(): Promise<void> {
+		return searchEngine.shutdown(client)
+	},
 	// Closes every search BEFORE releasing the client — searchEngine.ts's teardown calls
 	// close()/free() on handles that belong to THIS client; releasing it first would race that.
 	// Detached first, so no new op takes a lock, then the releases still in flight get a bounded wait on the
 	// detached handle: a sign-out that cut them short would leave the next sign-in waiting out the leases.
 	// A user's sign-out (`purgeCache`) also deletes the search cache the SDK keeps in OPFS, alongside that wait;
-	// one cut short stays recorded in OPFS and the next tab to open the cache deletes it first. Dropping a
-	// stale or imported client keeps it: the account may still be signed in.
+	// one cut short stays recorded in OPFS and the next tab to open the cache deletes it first, or the next boot
+	// that ends signed out (lib/sdk/searchCacheSweep.ts). Dropping a stale or imported client keeps it: the account
+	// may still be signed in.
 	async logout(options?: { purgeCache?: boolean }): Promise<void> {
 		await searchEngine.shutdown()
 		const prev = detachClient()
@@ -4082,8 +4088,8 @@ const api = {
 				log.warn("sdk.worker", "search cache purge did not finish before sign-out; the next cache open completes it", purged.error)
 			}
 		} else if (options?.purgeCache === true) {
-			// No live client to purge with (released after a failed op): the persisted cache stays until a tab opening
-			// another account's cache sweeps it.
+			// No live client to purge with (released after a failed op): the persisted cache stays until the next boot
+			// that ends signed out sweeps it.
 			log.warn("sdk.worker", "search cache purge skipped at sign-out: no live client")
 		}
 		freeWhenIdle(prev)

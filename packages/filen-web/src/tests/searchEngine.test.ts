@@ -715,6 +715,41 @@ describe("createSearchEngine — close", () => {
 	})
 })
 
+describe("createSearchEngine — shutdown", () => {
+	const TIMING = { settleMs: 0, stallMs: 10, capMs: 10, keepMs: 10 }
+
+	it("closes the open search and runs nothing on the client again, though a new sign-in's client searches", async () => {
+		const search = fakeSearchResolving(makeFakeWindow(snapshot()))
+		const createSearch = vi.fn(() => Promise.resolve(search))
+		const { client } = makeFakeClient(createSearch)
+		const engine = createSearchEngine()
+		const { push } = collectPushes()
+
+		await engine.open(client, { rootUuid: null, name: "" }, push)
+		await engine.shutdown(client)
+
+		expect(search.close).toHaveBeenCalledTimes(1)
+		await expect(engine.open(client, { rootUuid: null, name: "a" }, push)).rejects.toBeInstanceOf(SearchSupersededError)
+		await expect(engine.query(client, { rootUuid: null, names: ["a"] }, TIMING)).resolves.toMatchObject({ settled: false })
+		expect(createSearch).toHaveBeenCalledTimes(1)
+
+		const next = makeFakeClient(vi.fn(() => Promise.resolve(fakeSearchResolving(makeFakeWindow(snapshot())))))
+
+		await expect(engine.open(next.client, { rootUuid: null, name: "" }, push)).resolves.toMatchObject({ live: true })
+	})
+
+	it("refuses a client that never searched", async () => {
+		const createSearch = vi.fn()
+		const { client } = makeFakeClient(createSearch)
+		const engine = createSearchEngine()
+
+		await engine.shutdown(client)
+
+		await expect(engine.open(client, { rootUuid: null, name: "" }, collectPushes().push)).rejects.toBeInstanceOf(SearchSupersededError)
+		expect(createSearch).not.toHaveBeenCalled()
+	})
+})
+
 // The SDK commits a resync's last batch before `finished`, then re-reads the window only after its own
 // debounce + the query, and fires the window only on a change. `engineTotal` is what a refilter re-read
 // reports; `push` delivers the late post-finished snapshot.

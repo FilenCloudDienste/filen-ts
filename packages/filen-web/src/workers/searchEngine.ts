@@ -235,7 +235,8 @@ export function createSearchEngine() {
 	let resyncEpoch = 0
 	let resyncEndedAt = 0
 	let converged = true
-	// Clients a logout shut the engine down for: nothing runs on one again. A new sign-in's client does.
+	// Clients a sign-out, here or in another tab, shut the engine down for: nothing runs on one again. A new sign-in's
+	// client does.
 	const retired = new WeakSet<Client>()
 	let lastClient: Client | null = null
 
@@ -442,6 +443,11 @@ export function createSearchEngine() {
 		{ rootUuid, name }: { rootUuid: string | null; name: string },
 		push: (p: SearchPush) => void
 	): Promise<SequencedSnapshotDTO> {
+		// A page being signed out: the search would write the drive's names into the cache its sign-out purged.
+		if (isShutDown(client)) {
+			throw new SearchSupersededError()
+		}
+
 		// Supersede synchronously, before any await, so a close() or a newer open() racing this call
 		// always observes the flip. The installed window is superseded too: its deliveries are dropped
 		// main-side from here on, so its listener stops building them now rather than when this open
@@ -984,10 +990,13 @@ export function createSearchEngine() {
 		}
 	}
 
-	// Logout: every query stops and every handle closes, the user's too, before the client is released.
-	async function shutdown(): Promise<void> {
-		if (lastClient !== null) {
-			retired.add(lastClient)
+	// Sign-out: every query stops and every handle closes, the user's too, before the client is released. `client`: one
+	// that may not have searched yet.
+	async function shutdown(client: Client | null = null): Promise<void> {
+		for (const signedOut of [lastClient, client]) {
+			if (signedOut !== null) {
+				retired.add(signedOut)
+			}
 		}
 
 		lastClient = null

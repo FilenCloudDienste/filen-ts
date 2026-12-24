@@ -37,6 +37,7 @@ import { DesktopWindowKeys } from "@/features/desktop/components/desktopWindowKe
 import { ShortcutsHost } from "@/lib/keymap/shortcutsHost"
 import { AnalyticsConsentPrompt } from "@/features/shell/components/analyticsConsentPrompt"
 import { desktopBridge } from "@/lib/desktop"
+import { onSignOutPending } from "@/lib/signOutPending"
 import { capabilityReturnHref, currentHref } from "@/lib/capabilityReturn"
 
 // The bridge never appears or disappears mid-session.
@@ -94,6 +95,15 @@ function BootGate() {
 			})
 		})
 	}, [])
+
+	// Another tab is signing out: it tells this one to reload only once its wipes landed.
+	useEffect(
+		() =>
+			onSignOutPending(() => {
+				void sdkApi.searchShutdown()
+			}),
+		[]
+	)
 
 	// Caches another tab cleared that this one still holds in memory: reload when nothing holds the tab, ask otherwise.
 	useEffect(() => onCachesClearedElsewhere(), [])

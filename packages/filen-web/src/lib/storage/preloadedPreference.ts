@@ -20,6 +20,13 @@ export interface PreloadedPreference<T> {
 	load: () => Promise<void>
 }
 
+const rereads: (() => Promise<void>)[] = []
+
+// Every preference already read is read again, for a page that goes on without a reload after its rows were wiped.
+export async function rereadPreloadedPreferences(): Promise<void> {
+	await Promise.all(rereads.map(reread => reread()))
+}
+
 // A kv-backed preference held in memory, read during boot before anything renders (lib/sdk/boot.ts), so a first
 // render reads the user's value synchronously and never a default that a later read replaces. `normalize` (a clamp,
 // a snap to steps) runs on every stored read and write (kvPreference).
@@ -98,6 +105,25 @@ export function preloadedPreference<T>({
 		}
 	}
 
+	// Never rejects: an unreadable row leaves the value held.
+	function read(): Promise<void> {
+		return preference.get().then(
+			stored => {
+				show(withUnsaved(stored))
+			},
+			(error: unknown) => {
+				log.warn(scope, "preference not read", { key, error })
+			}
+		)
+	}
+
+	rereads.push(async () => {
+		if (loading !== null) {
+			loading = read()
+			await loading
+		}
+	})
+
 	return {
 		get,
 		subscribe,
@@ -119,14 +145,7 @@ export function preloadedPreference<T>({
 		},
 		adopt: show,
 		load: () => {
-			loading ??= preference.get().then(
-				stored => {
-					show(withUnsaved(stored))
-				},
-				(error: unknown) => {
-					log.warn(scope, "preference not read", { key, error })
-				}
-			)
+			loading ??= read()
 
 			return loading
 		}

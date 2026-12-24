@@ -233,7 +233,8 @@ describe("desktop vault", () => {
 		await persistSession(blob)
 
 		expect(vault.state.stored).toBe(stringifyEnvelope(blob))
-		expect(fakeStore.size).toBe(0)
+		// Whose data the device holds is all that reaches web storage.
+		expect([...fakeStore]).toEqual([["sdk.sessionOwner.v1", JSON.stringify(String(blob.userId))]])
 		await expect(hasPersistedSession()).resolves.toBe(true)
 		await expect(resumeSession()).resolves.toBe(true)
 		expect(injectClient).toHaveBeenCalledWith(blob)
