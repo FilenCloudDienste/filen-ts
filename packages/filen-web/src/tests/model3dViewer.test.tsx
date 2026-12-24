@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen } from "@testing-library/react"
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import "@/lib/i18n"
 import type { ModelLoad } from "@/features/preview/workers/model3d.worker"
 import type { ReferenceResolver } from "@/features/preview/lib/referenceResolver"
@@ -15,29 +15,54 @@ type Resolve = (path: string) => Promise<Blob | null>
 const { scene } = vi.hoisted(() => ({
 	scene: { next: (_resolve: (path: string) => Promise<Blob | null>): Promise<ModelLoad> => new Promise(() => undefined) }
 }))
-const worker = vi.hoisted(() => ({ status: "ready", generation: 1, owned: {} }))
+const workers = new Map<string, object>()
 
-function freshWorker(): void {
-	Object.assign(worker, {
-		owned: {
-			run: (call: (remote: unknown) => unknown) =>
-				call({ load: (_init: unknown, resolve: Resolve) => scene.next(resolve), wireframe: () => Promise.resolve() })
+// A fresh worker per key, as the hook gives one.
+function worker(key: string) {
+	let session = workers.get(key)
+
+	if (session === undefined) {
+		session = {
+			status: "ready",
+			generation: workers.size + 1,
+			owned: {
+				run: (call: (remote: unknown) => unknown) =>
+					call({
+						load: (_init: unknown, resolve: Resolve) => scene.next(resolve),
+						wireframe: () => Promise.resolve(),
+						play: () => Promise.resolve()
+					})
+			}
 		}
-	})
+		workers.set(key, session)
+	}
+
+	return session
 }
 
 vi.mock("@/lib/workers/ownedWorker", async importOriginal => ({
 	...(await importOriginal<typeof import("@/lib/workers/ownedWorker")>()),
-	useOwnedWorker: () => worker
+	useOwnedWorker: (_create: unknown, key: string) => worker(key)
 }))
 vi.mock("@/features/preview/workers/model3d.worker.ts?worker", () => ({ default: vi.fn() }))
 vi.mock("@/features/preview/hooks/usePreviewFetch", () => ({
 	usePreviewFetch: () => ({ status: "success", value: new TextEncoder().encode("mtllib mesh.mtl\nv 0 0 0\n"), refetch: () => undefined })
 }))
 vi.mock("@/features/preview/components/canvasViewerShell", () => ({
-	CanvasViewerShell: ({ notice, toolbar, sidePanel }: { notice?: unknown; toolbar?: unknown; sidePanel?: unknown }) => (
+	CanvasViewerShell: ({
+		onReload,
+		notice,
+		toolbar,
+		sidePanel
+	}: {
+		onReload: () => void
+		notice?: unknown
+		toolbar?: unknown
+		sidePanel?: unknown
+	}) => (
 		<div>
 			model
+			<button onClick={onReload}>reload display</button>
 			{notice as never}
 			{toolbar as never}
 			{sidePanel as never}
@@ -60,15 +85,19 @@ function outcome(status: ModelLoad["status"], overrides: Partial<ModelLoad> = {}
 	return { status, info: status === "ready" ? INFO : null, animations: [], skippedTextures: 0, blocked: 0, unlisted: 0, ...overrides }
 }
 
+beforeAll(async () => {
+	await import("@/features/preview/components/model3dViewer")
+}, 30_000)
+
 afterEach(() => {
 	cleanup()
+	workers.clear()
 })
 
 async function renderViewer(name: string, resolver: ReferenceResolver | null = null): Promise<void> {
 	const { Model3dViewer } = await import("@/features/preview/components/model3dViewer")
 	const { PreviewReferenceSourceContext } = await import("@/features/preview/lib/referenceResolver")
 
-	freshWorker()
 	render(
 		<PreviewReferenceSourceContext value={() => resolver}>
 			<Model3dViewer item={linkedFileItem(name)} />
@@ -139,6 +168,37 @@ describe("Model3dViewer", () => {
 		screen.getByRole("button", { name: "Info" }).click()
 
 		expect(await screen.findByText("and 3 more")).toBeTruthy()
+	})
+
+	it("starts over with a solid, still model after a reload", async () => {
+		scene.next = () => Promise.resolve(outcome("ready", { animations: ["Walk"] }))
+		await renderViewer("mesh.gltf")
+
+		fireEvent.click(await screen.findByRole("button", { name: "Wireframe" }))
+		fireEvent.click(screen.getByRole("button", { name: "Play" }))
+		expect(screen.getByRole("button", { name: "Wireframe" }).getAttribute("aria-pressed")).toBe("true")
+		expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy()
+
+		fireEvent.click(screen.getByText("reload display"))
+
+		expect((await screen.findByRole("button", { name: "Wireframe" })).getAttribute("aria-pressed")).toBe("false")
+		expect(screen.getByRole("button", { name: "Play" })).toBeTruthy()
+		expect(workers.size).toBe(2)
+	})
+
+	it.each([
+		[[12345.6, 8200, 27500], "12,350 × 8,200 × 27,500"],
+		[[1, 2.5, 0.012345], "1 × 2.5 × 0.01235"],
+		// A flat model's rounding noise.
+		[[10, 5, 2.4e-16], "10 × 5 × 0"],
+		[[0, 0, 0], "0 × 0 × 0"]
+	] as const)("writes the size %j as %s", async (size, text) => {
+		scene.next = () => Promise.resolve(outcome("ready", { info: { ...INFO, size } }))
+		await renderViewer("mesh.obj")
+
+		fireEvent.click(await screen.findByRole("button", { name: "Info" }))
+
+		expect(await screen.findByText(text)).toBeTruthy()
 	})
 
 	it("offers no source for a binary format", async () => {

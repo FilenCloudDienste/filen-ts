@@ -332,6 +332,67 @@ describe("EbookViewer", () => {
 		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
 	})
 
+	// An engine that breaks reports it, then rejects the call it was on.
+	it("offers one Retry for a book that breaks its engine while it opens", async () => {
+		openMupdfReader.mockImplementation((options: { readonly onPoisoned: (message: string) => void }) => {
+			options.onPoisoned("out of memory")
+
+			return Promise.reject(new PdfEngineError("poisoned", "out of memory"))
+		})
+		render(
+			<EbookViewer
+				item={book("novel.epub")}
+				alt="novel.epub"
+			/>
+		)
+		await settle()
+		expect(screen.getByText("This e-book couldn't be read. Check your connection and try again.")).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		await settle()
+		expect(openMupdfReader).toHaveBeenCalledTimes(2)
+		expect(screen.getByText("This e-book can't be shown here. It may be damaged or protected.")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
+	})
+
+	it("offers one Retry for a book that breaks its engine while it is laid out", async () => {
+		vi.useFakeTimers()
+
+		const reader = fakeReader()
+		let poison: (message: string) => void = () => undefined
+
+		reader.relayout.mockImplementation(() => {
+			poison("out of memory")
+
+			return Promise.reject(new PdfEngineError("poisoned", "out of memory"))
+		})
+		openMupdfReader.mockImplementation((options: { readonly onPoisoned: (message: string) => void }) => {
+			poison = options.onPoisoned
+
+			return Promise.resolve(reader)
+		})
+		render(
+			<EbookViewer
+				item={book("novel.epub")}
+				alt="novel.epub"
+			/>
+		)
+		await settle()
+		fireEvent.click(screen.getByRole("button", { name: "Larger text" }))
+		await act(() => vi.advanceTimersByTimeAsync(EBOOK_TEXT_SIZE_DEBOUNCE_MS + 10))
+		await settle()
+		expect(liveRegion().textContent).toBe("")
+
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		await settle()
+		fireEvent.click(screen.getByRole("button", { name: "Smaller text" }))
+		await act(() => vi.advanceTimersByTimeAsync(EBOOK_TEXT_SIZE_DEBOUNCE_MS + 10))
+		await settle()
+		expect(reader.relayout).toHaveBeenCalledTimes(2)
+		expect(screen.getByText("This e-book can't be shown here. It may be damaged or protected.")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
+	})
+
 	it("leaves no visibility listener behind once the viewer goes", async () => {
 		const added = vi.spyOn(document, "addEventListener")
 		const removed = vi.spyOn(document, "removeEventListener")

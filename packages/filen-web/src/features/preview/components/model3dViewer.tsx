@@ -53,8 +53,11 @@ const FORMAT_LABELS: Record<ModelFormat, string> = {
 	ply: "PLY"
 }
 
+// A side this small beside the largest one is rounding noise of a flat model: shown as 0.
+const NEGLIGIBLE_SIDE = 1e-6
+
 function InfoPanel({ item, scene }: { item: DriveItem; scene: SceneLoad }) {
-	const { t } = useTranslation("preview")
+	const { t, i18n } = useTranslation("preview")
 	const { load, references } = scene
 	const info = load.info
 	const format = modelFormat(itemTypeExtension(item))
@@ -62,7 +65,8 @@ function InfoPanel({ item, scene }: { item: DriveItem; scene: SceneLoad }) {
 	const sections: MetadataSectionData[] = []
 
 	if (info !== null) {
-		const [x, y, z] = info.size
+		const largest = Math.max(...info.size)
+		const length = new Intl.NumberFormat(i18n.language, { maximumSignificantDigits: 4 })
 
 		sections.push({
 			title: t("previewModelInfoModel"),
@@ -73,7 +77,10 @@ function InfoPanel({ item, scene }: { item: DriveItem; scene: SceneLoad }) {
 				{ label: t("previewModelInfoMeshes"), value: number(info.meshes) },
 				{ label: t("previewModelInfoMaterials"), value: number(info.materials) },
 				{ label: t("previewModelInfoTextures"), value: number(info.textures) },
-				{ label: t("previewModelInfoBounds"), value: [x, y, z].map(side => side.toPrecision(4)).join(" × ") }
+				{
+					label: t("previewModelInfoBounds"),
+					value: info.size.map(side => length.format(side < largest * NEGLIGIBLE_SIDE ? 0 : side)).join(" × ")
+				}
 			]
 		})
 	}
@@ -212,10 +219,17 @@ function ModelScene({
 	const [info, setInfo] = useState(false)
 	const [wireframe, setWireframe] = useState(false)
 	const [playing, setPlaying] = useState<number | null>(null)
-	// A new worker for the display it lost: the page's copy, else the file read again.
+	// A new worker for the display it lost: the page's copy, else the file read again. It draws the model solid and still.
 	const onReload = (): void => {
-		if (keep) setAttempt(previous => previous + 1)
-		else onReread()
+		if (!keep) {
+			onReread()
+
+			return
+		}
+
+		setWireframe(false)
+		setPlaying(null)
+		setAttempt(previous => previous + 1)
 	}
 	const start = useEffectEvent((target: NonNullable<typeof owned>): Promise<SceneLoad> => {
 		const outcomes: ReferenceOutcome[] = []

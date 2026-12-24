@@ -11,13 +11,15 @@ import { linkedFileItem } from "@/tests/fixtures/sdk"
 
 const { load } = vi.hoisted(() => ({ load: { next: (): Promise<DxfLoad> => new Promise(() => undefined) } }))
 const terminated = vi.hoisted(() => ({ count: 0 }))
+const showLayer = vi.hoisted(() => vi.fn((_name: string, _visible: boolean) => Promise.resolve()))
 const owned = vi.hoisted(() => ({
 	run: (call: (remote: unknown) => unknown) =>
 		call({
 			load: () => load.next(),
 			// A worker that is gone: what the shell hands it is never taken.
 			attach: () => Promise.reject(new Error("worker gone")),
-			fit: () => Promise.reject(new Error("worker gone"))
+			fit: () => Promise.reject(new Error("worker gone")),
+			showLayer
 		}),
 	terminate: () => {
 		terminated.count++
@@ -38,11 +40,13 @@ vi.mock("@/features/preview/components/canvasViewerShell", () => ({
 	CanvasViewerShell: ({
 		connect,
 		onStatus,
-		toolbar
+		toolbar,
+		sidePanel
 	}: {
 		connect: (port: MessagePort) => void
 		onStatus: (status: "restart") => void
 		toolbar?: unknown
+		sidePanel?: unknown
 	}) => {
 		connect(new MessageChannel().port1)
 
@@ -56,6 +60,7 @@ vi.mock("@/features/preview/components/canvasViewerShell", () => ({
 					lose display
 				</button>
 				{toolbar as never}
+				{sidePanel as never}
 			</div>
 		)
 	}
@@ -90,6 +95,7 @@ afterEach(() => {
 	cleanup()
 	vi.useRealTimers()
 	workers.clear()
+	showLayer.mockClear()
 })
 
 async function renderViewer(): Promise<void> {
@@ -152,5 +158,28 @@ describe("DxfViewer", () => {
 		})
 
 		expect(screen.getByRole("button", { name: "Fit" })).toBeTruthy()
+	})
+
+	it("lists a layer the drawing has switched off as hidden, and shows it on the first click", async () => {
+		load.next = () =>
+			Promise.resolve({
+				...READY,
+				layers: [
+					{ name: "WALLS", label: "WALLS", color: "#000000", visible: true },
+					{ name: "DIMS", label: "DIMS", color: "#ff0000", visible: false },
+					{ name: "NOTES", label: "NOTES", color: "#00ff00", visible: false }
+				]
+			})
+		await renderViewer()
+
+		const checked = () => ["WALLS", "DIMS", "NOTES"].map(name => screen.getByRole<HTMLInputElement>("checkbox", { name }).checked)
+
+		await screen.findByRole("checkbox", { name: "DIMS" })
+		expect(checked()).toEqual([true, false, false])
+
+		fireEvent.click(screen.getByRole("checkbox", { name: "DIMS" }))
+
+		expect(showLayer.mock.calls).toEqual([["DIMS", true]])
+		expect(checked()).toEqual([true, true, false])
 	})
 })

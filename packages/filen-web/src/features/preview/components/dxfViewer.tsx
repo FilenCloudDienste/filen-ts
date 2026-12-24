@@ -97,7 +97,9 @@ function DxfDrawing({ item, bytes, onSource }: { item: DriveItem; bytes: Uint8Ar
 	const [dark, setDark] = useState(() => resolveTheme(theme) === "dark")
 	const [panel, setPanel] = useState<boolean | null>(null)
 	const [hidden, setHidden] = useState<{ owner: object | null; names: ReadonlySet<string> }>({ owner: null, names: new Set() })
-	const hiddenNames = hidden.owner === owned ? hidden.names : new Set<string>()
+	// Until one is toggled, the layers the drawing itself has switched off: the worker loads them hidden.
+	const hiddenNames =
+		hidden.owner === owned ? hidden.names : new Set(load?.layers.filter(layer => !layer.visible).map(layer => layer.name))
 	const [restarts, setRestarts] = useState(0)
 	const [displayLost, setDisplayLost] = useState(false)
 	// A new worker over the bytes still held: Reload viewer.

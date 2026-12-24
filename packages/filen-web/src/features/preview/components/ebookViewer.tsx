@@ -51,6 +51,11 @@ interface PageSize {
 	readonly height: number
 }
 
+// The engine broke: onPoisoned has set the state already, before the call it was on rejects.
+function isPoisoned(error: unknown): boolean {
+	return error instanceof PdfEngineError && error.failure === "poisoned"
+}
+
 function failureOf(error: unknown): "notSupported" | "overBudget" | "readFailed" {
 	if (error instanceof PdfEngineError && (error.failure === "notSupported" || error.failure === "overBudget")) return error.failure
 
@@ -135,7 +140,7 @@ export function EbookViewer({ item, alt }: { item: DriveItem; alt: string }) {
 				setState({ kind: "open", reader, document: reader.document })
 			},
 			(error: unknown) => {
-				if (abort.signal.aborted) return
+				if (abort.signal.aborted || isPoisoned(error)) return
 
 				log.warn("preview", "e-book open failed", { error: error instanceof Error ? error.message : String(error) })
 				setState({ kind: "failed", failure: failureOf(error) })
@@ -168,6 +173,7 @@ export function EbookViewer({ item, alt }: { item: DriveItem; alt: string }) {
 			(error: unknown) => {
 				setRelayouts(count => count - 1)
 
+				if (isPoisoned(error)) return
 				if (error instanceof PdfEngineError && (error.failure === "cancelled" || error.failure === "closed")) return
 
 				log.warn("preview", "e-book layout failed", { error: error instanceof Error ? error.message : String(error) })
