@@ -3,7 +3,7 @@ import { heldOdpMedia } from "../../../core/odp/write/save"
 import { releasedMediaBytes, releasedMediaRelationship } from "../../../core/pptx/write/parts"
 import { scriptForLanguage } from "../../../core/docx/theme/index"
 import { FontManager, logEmbeddedFontFailures, type FontRequest } from "../../../core/fonts/index"
-import { partKey, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
+import { partKey, ZipError, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
 import { imageWithinBudget } from "../../../core/opc/mediaPolicy"
 import type { PresentationBudgets } from "../../../core/presentation/budget"
 import { insertedImage, insertedImageWritten } from "../../../core/presentation/edit/apply/picture"
@@ -368,11 +368,22 @@ async function relationshipsOf(state: ViewState, part: string): Promise<Relation
 const OFFICE_DOCUMENT = /\/officeDocument$/u
 const TABLE_STYLES = /\/tableStyles$/u
 
-// The presentation's tableStyles part (§19.3.3.1), read into the documents the renderer reads.
+// The presentation's table styles located, once: a read that failed is made again for the next slide.
 async function locateTableStyles(context: CallContext, state: ViewState): Promise<void> {
 	if (state.located) return
 
+	try {
+		await readTableStyles(context, state)
+	} catch (error) {
+		// Damaged zip data stays damaged: the deck draws without its table styles, as when they are not well-formed XML.
+		if (!(error instanceof ZipError)) throw error
+	}
+
 	state.located = true
+}
+
+// The presentation's tableStyles part (§19.3.3.1), read into the documents the renderer reads.
+async function readTableStyles(context: CallContext, state: ViewState): Promise<void> {
 	state.deckKeys.add(partKey(""))
 
 	const main = (await relationshipsOf(state, "")).all.find(

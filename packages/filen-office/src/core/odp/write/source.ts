@@ -79,13 +79,21 @@ export class OdpWriteSource {
 
 	// A second reading of the same bytes, never edited: what each page said before the session's edits.
 	private pristineReading(): Promise<{ readonly deck: Deck; readonly parts: OdpParts }> {
-		this.shadow ??= openOdp(this.parts.odf.archive.source, { epoch: this.parts.epoch, budgets: this.parts.budgets }).then(opened => {
+		if (this.shadow !== undefined) return this.shadow
+
+		const { odf, epoch, budgets } = this.parts
+		const reading = openOdp(odf.archive.source, { epoch, budgets }).then(opened => {
 			if (opened.kind !== "opened") throw new PresentationError(opened.reason, opened.detail ?? "the source reads differently now")
 
 			return opened
 		})
 
-		return this.shadow
+		this.shadow = reading
+		reading.catch(() => {
+			if (this.shadow === reading) this.shadow = undefined
+		})
+
+		return reading
 	}
 
 	// The package's pages in content order, by the refs the deck names them with.

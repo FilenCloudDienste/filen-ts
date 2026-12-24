@@ -814,8 +814,13 @@ export async function saveSession(
 			let baseline = sourceDamage.get(deck)
 
 			if (baseline === undefined) {
-				baseline = proof.baseline(input.source)
-				sourceDamage.set(deck, baseline)
+				const reading = proof.baseline(input.source)
+
+				baseline = reading
+				sourceDamage.set(deck, reading)
+				reading.catch(() => {
+					if (sourceDamage.get(deck) === reading) sourceDamage.delete(deck)
+				})
 			}
 
 			const known = await baseline

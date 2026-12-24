@@ -2,6 +2,7 @@ import { ITEM_FLOATS, ITEM_INTS, ItemFloat, ItemInt, multiply, type DrawingList,
 import { MAX_IMAGE_BYTES, sniffImage } from "../../docx/objects/images"
 import { MetafileCache } from "../../metafile/cache"
 import { MAX_METAFILE_BYTES, convertMetafile, expandMetafiles, hasMetafileImages } from "../../metafile/index"
+import { ZipError } from "../../opc/index"
 import type { RenderReport } from "./effects"
 import type { RenderServices } from "./services"
 
@@ -11,29 +12,55 @@ import type { RenderServices } from "./services"
 //   repeat on every slide), bounded by core/metafile's cache.
 // - Tiled picture fills (a:tile, ECMA-376 §20.1.8.58) placed at the picture's own size: its pixels at its resolution
 //   (96 dpi when it states none), scaled by sx/sy, aligned in the filled box by algn and offset by tx/ty, repeated.
+// A picture that cannot be read never fails the slide. One that is damaged stays so for the host; a read that failed
+// otherwise (a dropped connection) is made again by a later render, a while on: a failed read may take a minute to
+// fail, which every shape showing the picture and every render of an edit would otherwise wait for again.
 
 const caches = new WeakMap<RenderServices, MetafileCache>()
 const sizes = new WeakMap<RenderServices, Map<string, Promise<{ readonly width: number; readonly height: number } | undefined>>>()
 // The names of cached conversions' embedded bitmaps (weak: a conversion the cache drops takes its names along).
 const bitmapNames = new WeakMap<Uint8Array, string>()
 let bitmapCount = 0
+// When the last read of a part failed, per host.
+const failedReads = new WeakMap<RenderServices, Map<string, number>>()
+const READ_AGAIN_MS = 60_000
 // Tiled pictures whose sizes are kept per host.
 const MAX_SIZES = 256
 const PX_PER_INCH = 96
+
+// A picture's bytes; undefined when its zip data is damaged. Any other failure is thrown, without another read until
+// READ_AGAIN_MS have passed.
+async function pictureBytes(
+	services: RenderServices,
+	read: NonNullable<RenderServices["bytes"]>,
+	part: string,
+	limit: number
+): Promise<Uint8Array | undefined> {
+	const failed = failedReads.get(services) ?? new Map<string, number>()
+
+	failedReads.set(services, failed)
+
+	const failedAt = failed.get(part)
+
+	if (failedAt !== undefined && Date.now() - failedAt < READ_AGAIN_MS) throw new Error(`Part ${part} was not read a moment ago`)
+
+	try {
+		return await read(part, limit)
+	} catch (error) {
+		if (error instanceof ZipError) return undefined
+
+		failed.set(part, Date.now())
+
+		throw error
+	}
+}
 
 function cacheOf(services: RenderServices, read: NonNullable<RenderServices["bytes"]>): MetafileCache {
 	let cache = caches.get(services)
 
 	if (cache === undefined) {
 		cache = new MetafileCache(async part => {
-			let bytes: Uint8Array | undefined
-
-			// An unreadable part is a picture that does not convert (a placeholder, counted), not a failed slide.
-			try {
-				bytes = await read(part, MAX_METAFILE_BYTES)
-			} catch {
-				return undefined
-			}
+			const bytes = await pictureBytes(services, read, part, MAX_METAFILE_BYTES)
 
 			return bytes === undefined || bytes.length > MAX_METAFILE_BYTES ? undefined : convertMetafile(bytes)
 		})
@@ -67,7 +94,8 @@ async function expandMetafilePictures(list: DrawingList, services: RenderService
 	let expanded: DrawingList
 
 	try {
-		expanded = await expandMetafiles(list, image => cache.get(image.partName), starts)
+		// A picture whose read failed is one that does not convert.
+		expanded = await expandMetafiles(list, image => cache.get(image.partName).catch(() => undefined), starts)
 	} catch {
 		report.refuse("metafile:failed")
 
@@ -122,34 +150,27 @@ function ownArrays(value: unknown, depth: number): unknown {
 	return out
 }
 
-// A picture's size as drawn at 100%, in px (the slide's 96 per inch).
+// A picture's size as drawn at 100%, in px (the slide's 96 per inch). Rejects when its read failed.
 function pictureSize(
 	services: RenderServices,
 	read: NonNullable<RenderServices["bytes"]>,
 	part: string
 ): Promise<{ readonly width: number; readonly height: number } | undefined> {
-	let held = sizes.get(services)
+	const held = sizes.get(services) ?? new Map<string, Promise<{ readonly width: number; readonly height: number } | undefined>>()
 
-	if (held === undefined) {
-		held = new Map()
-		sizes.set(services, held)
-	}
+	sizes.set(services, held)
 
 	const cached = held.get(part)
 
 	if (cached !== undefined) return cached
 
 	const size = (async () => {
-		try {
-			const bytes = await read(part, MAX_IMAGE_BYTES)
-			const info = bytes === undefined ? undefined : sniffImage(bytes)
+		const bytes = await pictureBytes(services, read, part, MAX_IMAGE_BYTES)
+		const info = bytes === undefined ? undefined : sniffImage(bytes)
 
-			return info === undefined || typeof info === "string"
-				? undefined
-				: { width: (info.width * PX_PER_INCH) / info.dpiX, height: (info.height * PX_PER_INCH) / info.dpiY }
-		} catch {
-			return undefined
-		}
+		return info === undefined || typeof info === "string"
+			? undefined
+			: { width: (info.width * PX_PER_INCH) / info.dpiX, height: (info.height * PX_PER_INCH) / info.dpiY }
 	})()
 
 	if (held.size >= MAX_SIZES)
@@ -159,6 +180,9 @@ function pictureSize(
 		}
 
 	held.set(part, size)
+	size.catch(() => {
+		if (held.get(part) === size) held.delete(part)
+	})
 
 	return size
 }
@@ -208,7 +232,10 @@ async function placeTiles(list: DrawingList, services: RenderServices, report: R
 
 		const image = list.images[paint.image]
 		const part = image?.partName
-		const size = part === undefined || image?.handling !== "native" ? undefined : await pictureSize(services, read.bind(services), part)
+		const size =
+			part === undefined || image?.handling !== "native"
+				? undefined
+				: await pictureSize(services, read.bind(services), part).catch(() => undefined)
 
 		if (size === undefined || !(size.width > 0 && size.height > 0)) {
 			report.approximate("tile:size")

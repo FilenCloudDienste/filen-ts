@@ -668,7 +668,7 @@ export class PptxParts {
 	}
 
 	// PowerPoint 2007-style OLE objects keep their preview in the part's legacy VML drawing: spid → the preview part.
-	// Undefined without a VML drawing; an unreadable one gives no previews (the objects draw without one).
+	// Undefined without a VML drawing; a damaged one gives no previews (the objects draw without one).
 	private async legacyPreviews(relationships: Relationships): Promise<((spid: string) => string | undefined) | undefined> {
 		const vml = relatedParts(relationships, "vmlDrawing")[0]
 
@@ -681,9 +681,9 @@ export class PptxParts {
 			previews = legacyOlePreviews(await this.xml(vml))
 			vmlRelationships = await this.opc.relationships(vml.slice(1))
 		} catch (error) {
-			if (error instanceof PresentationError) throw error
+			if (error instanceof XmlError || error instanceof OpcError || error instanceof ZipError) return undefined
 
-			return undefined
+			throw error
 		}
 
 		return spid => {

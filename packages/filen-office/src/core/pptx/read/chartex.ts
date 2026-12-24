@@ -1,6 +1,7 @@
 import { chartexDrawable } from "../../drawingml/chart/chartex"
-import { partKey, type Relationships } from "../../opc/index"
-import { type XmlDocument } from "../../xml/index"
+import { partKey, ZipError, type Relationships } from "../../opc/index"
+import { PresentationError } from "../../presentation/model"
+import { XmlError, type XmlDocument } from "../../xml/index"
 
 // A chartEx relationship (http://schemas.microsoft.com/office/2014/relationships/chartEx, a base relationshipKind
 // does not list).
@@ -10,7 +11,9 @@ export function isChartEx(type: string): boolean {
 
 // Whether each chartEx part `relationships` relates draws (chartexDrawable), so a slide reads a chartex mc:Choice over
 // its Fallback only where the chart renders. Undefined when none is related; a part missing, over `limit` bytes or
-// unreadable does not draw. The open and the save's read-back judge alike through this.
+// damaged does not draw. A read that failed otherwise (of a file a save replaced, too) is thrown: taken for a chart
+// that does not draw, it would leave the slide its fallback and the save's read-back, which judges through this too, a
+// difference to refuse.
 export async function chartexDraws(
 	relationships: Relationships,
 	size: (part: string) => number | undefined,
@@ -33,8 +36,8 @@ export async function chartexDraws(
 		if (bytes !== undefined && bytes <= limit) {
 			try {
 				drawable = chartexDrawable(await xml(part))
-			} catch {
-				drawable = false
+			} catch (error) {
+				if (!isDamage(error)) throw error
 			}
 		}
 
@@ -43,4 +46,10 @@ export async function chartexDraws(
 	}
 
 	return draws === undefined ? undefined : part => draws.get(partKey(part)) === true
+}
+
+function isDamage(error: unknown): boolean {
+	if (error instanceof PresentationError) return error.reason === "tooDeep" || error.reason === "tooLarge"
+
+	return error instanceof XmlError || error instanceof ZipError
 }

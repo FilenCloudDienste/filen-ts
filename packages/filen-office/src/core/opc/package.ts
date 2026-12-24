@@ -19,7 +19,7 @@ export interface LinkedPart {
 
 // An OPC package (docx, xlsx, pptx) over a lazily read zip. Parts are inflated on request and not kept:
 // whoever parses a part owns the cache for it. Content types and relationships, small and read often,
-// are parsed once.
+// are parsed once (a read that failed is made again when next asked for).
 //
 // A package can also be a map of parts held in memory (a document translated from another format): it reads
 // like an opened one and has no archive, so nothing saves from it.
@@ -150,24 +150,34 @@ export class OpcPackage {
 	}
 
 	contentTypes(): Promise<ContentTypes> {
-		this.contentTypesPromise ??= this.read(CONTENT_TYPES_PART).then(parseContentTypes)
+		if (this.contentTypesPromise !== null) return this.contentTypesPromise
 
-		return this.contentTypesPromise
+		const promise = this.read(CONTENT_TYPES_PART).then(parseContentTypes)
+
+		this.contentTypesPromise = promise
+		promise.catch(() => {
+			if (this.contentTypesPromise === promise) this.contentTypesPromise = null
+		})
+
+		return promise
 	}
 
 	// Relationships whose source is `sourcePart` ("" for the package); none when it has no .rels part.
 	relationships(sourcePart: string): Promise<Relationships> {
 		const key = partKey(sourcePart)
-		let promise = this.relationshipsPromises.get(key)
+		const held = this.relationshipsPromises.get(key)
 
-		if (promise === undefined) {
-			const relsPart = relationshipsPartName(this.entry(sourcePart)?.name ?? sourcePart)
+		if (held !== undefined) return held
 
-			promise = this.has(relsPart)
-				? this.read(relsPart).then(bytes => parseRelationships(bytes, sourcePart))
-				: Promise.resolve(new Relationships([]))
-			this.relationshipsPromises.set(key, promise)
-		}
+		const relsPart = relationshipsPartName(this.entry(sourcePart)?.name ?? sourcePart)
+		const promise = this.has(relsPart)
+			? this.read(relsPart).then(bytes => parseRelationships(bytes, sourcePart))
+			: Promise.resolve(new Relationships([]))
+
+		this.relationshipsPromises.set(key, promise)
+		promise.catch(() => {
+			if (this.relationshipsPromises.get(key) === promise) this.relationshipsPromises.delete(key)
+		})
 
 		return promise
 	}

@@ -1,6 +1,17 @@
 import { randomBytes } from "node:crypto"
 import { describe, expect, it } from "vitest"
-import { bytesSource, chunksSource, crc32, memorySink, planZip, writeZip, ZipArchive, ZipError, type ByteSource } from "../core/opc/index"
+import {
+	bytesSource,
+	chunksSource,
+	crc32,
+	memorySink,
+	OpcPackage,
+	planZip,
+	writeZip,
+	ZipArchive,
+	ZipError,
+	type ByteSource
+} from "../core/opc/index"
 import { savePptx } from "../core/pptx/write/save"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { Changes, openDeck, shapeOf, slideNode } from "./pptxWriteFixtures"
@@ -125,6 +136,57 @@ describe("zip entries whose source read fails", () => {
 
 		await expect(streamed).rejects.toBe(failure)
 	})
+})
+
+describe("package parts parsed once", () => {
+	// A package whose source fails every read while `offline`, and counts them all.
+	async function remotePackage(): Promise<{ opc: OpcPackage; link: { offline: boolean; reads: number } }> {
+		const bytes = deck()
+		const link = { offline: false, reads: 0 }
+		const opc = await OpcPackage.open({
+			size: bytes.length,
+			read: (offset, length) => {
+				link.reads++
+
+				return link.offline
+					? Promise.reject(new Error("range read timed out"))
+					: Promise.resolve(bytes.slice(offset, offset + length))
+			}
+		})
+
+		return { opc, link }
+	}
+
+	const asks: readonly (readonly [string, (opc: OpcPackage) => Promise<unknown>])[] = [
+		["relationships", opc => opc.relationships("ppt/slides/slide1.xml")],
+		["content types", opc => opc.contentTypes()]
+	]
+
+	for (const [name, ask] of asks) {
+		it(`reads the ${name} again after a read that failed, and once for callers that ask together`, async () => {
+			const { opc, link } = await remotePackage()
+			const opened = link.reads
+
+			link.offline = true
+
+			const failed = await Promise.allSettled([ask(opc), ask(opc)])
+
+			expect(failed.map(result => (result.status === "rejected" ? (result.reason as Error).message : result.status))).toEqual([
+				"range read timed out",
+				"range read timed out"
+			])
+			expect(link.reads - opened).toBe(1)
+
+			link.offline = false
+
+			const [first, second] = await Promise.all([ask(opc), ask(opc)])
+			const settled = link.reads
+
+			expect(second).toBe(first)
+			expect(await ask(opc)).toBe(first)
+			expect(link.reads).toBe(settled)
+		})
+	}
 })
 
 describe("in-memory pptx save", () => {

@@ -683,7 +683,7 @@ function prunableOdp(session: EngineSession, history: DeckHistory | undefined): 
 	return list.filter(name => !reach.names.has(name) && !reach.markup.names(name)).map(name => entries.get(name) as string)
 }
 
-// Every package relationship by source part key (cached per package).
+// Every package relationship by source part key (cached per package once read).
 interface Related {
 	readonly id: string
 	readonly target: string
@@ -700,7 +700,7 @@ function relationshipIndex(session: EngineSession): Promise<Map<string, Related[
 	let index = relationshipIndexes.get(pkg)
 
 	if (index === undefined) {
-		index = (async () => {
+		const reading = (async () => {
 			const out = new Map<string, Related[]>()
 
 			for (const entry of parts.opc.entries()) {
@@ -726,7 +726,12 @@ function relationshipIndex(session: EngineSession): Promise<Map<string, Related[
 
 			return out
 		})()
-		relationshipIndexes.set(pkg, index)
+
+		index = reading
+		relationshipIndexes.set(pkg, reading)
+		reading.catch(() => {
+			if (relationshipIndexes.get(pkg) === reading) relationshipIndexes.delete(pkg)
+		})
 	}
 
 	return index

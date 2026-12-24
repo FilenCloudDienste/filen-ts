@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { drawingTheme } from "../core/drawingml/color"
 import { DrawingList, ItemKind, multiply } from "../core/drawingml/displayList"
 import { readFillElement } from "../core/drawingml/fill"
 import { drawingReader } from "../core/drawingml/reader"
-import { bytesSource } from "../core/opc/index"
+import { bytesSource, ZipError } from "../core/opc/index"
 import { openPptx } from "../core/pptx/package"
 import { legacyOlePreviews } from "../core/pptx/read/legacyOle"
 import { RenderReport } from "../core/presentation/render/effects"
@@ -26,6 +26,10 @@ import { inThreadPresentationWorker, presentationWorkerPool } from "../dom/prese
 import type { PresentationEvent } from "../dom/presentation/protocol"
 import { ByteWriter, brush, dib24, emf, rectangle, wmf } from "./metafileFixtures"
 import { buildPptx } from "./pptxFixtures"
+
+afterEach(() => {
+	vi.useRealTimers()
+})
 
 const EMU = 9525
 const SLICING = { pause: () => Promise.resolve(), sliceMs: 8, now: () => 0 }
@@ -237,6 +241,59 @@ describe("metafile pictures", () => {
 		expect(kinds(render.layers[0]?.drawing as never)).toContain(ItemKind.IMAGE)
 		expect(report.toJSON().unsupported["metafile:noReader"]).toBe(2)
 	})
+
+	// The slide's converted pictures and those counted as not converted, with the reads of the logo made so far.
+	const failingLogo = (error: Error) => {
+		const { services, deck } = setup(true)
+		const link = { broken: true, reads: 0 }
+		const failing = {
+			...services,
+			bytes: (name: string) => {
+				if (name === "/ppt/media/image1.emf") link.reads++
+
+				return link.broken && name === "/ppt/media/image1.emf" ? Promise.reject(error) : Promise.resolve(picture)
+			}
+		}
+		const show = async () => {
+			const report = new RenderReport()
+			const { layers } = await renderSlide(deck, SLIDE, failing, SLICING, report)
+			const all = layers.flatMap(layer => kinds(layer.drawing))
+
+			return {
+				converted: all.filter(kind => kind === ItemKind.PATH).length,
+				placeholders: all.filter(kind => kind === ItemKind.IMAGE).length,
+				unsupported: report.toJSON().unsupported["metafile"]
+			}
+		}
+
+		return { link, show }
+	}
+
+	it("reads a picture again a minute after a read that failed, and keeps the other pictures meanwhile", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		const { link, show } = failingLogo(new Error("range read timed out"))
+
+		expect(await show()).toEqual({ converted: 1, placeholders: 1, unsupported: 1 })
+
+		link.broken = false
+
+		// Drawn again at once (an edit), the slide does not wait for the read again.
+		expect(await show()).toEqual({ converted: 1, placeholders: 1, unsupported: 1 })
+		expect(link.reads).toBe(1)
+
+		vi.advanceTimersByTime(60_000)
+
+		expect(await show()).toEqual({ converted: 2, placeholders: 0, unsupported: undefined })
+	})
+
+	it("reads a damaged picture once", async () => {
+		const { link, show } = failingLogo(new ZipError("corrupt", "Corrupt deflate data"))
+
+		expect(await show()).toEqual({ converted: 1, placeholders: 1, unsupported: 1 })
+		expect(await show()).toEqual({ converted: 1, placeholders: 1, unsupported: 1 })
+		expect(link.reads).toBe(1)
+	})
 })
 
 // A PNG header of `width` × `height` pixels at `dpi` (pHYs), enough for its size to be read.
@@ -259,16 +316,17 @@ function pngHead(width: number, height: number, dpi: number): Uint8Array {
 }
 
 describe("picture tiles and recolouring", () => {
-	const tiled = (algn: string, rot: number, blipFill: string) =>
-		`<p:sp><p:nvSpPr><p:cNvPr id="9" name="Tiled"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${rot === 0 ? "" : ` rot="${String(rot)}"`}><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
+	const tiledShape = (id: number, algn: string, rot: number, blipFill: string) =>
+		`<p:sp><p:nvSpPr><p:cNvPr id="${String(id)}" name="Tiled"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${rot === 0 ? "" : ` rot="${String(rot)}"`}><a:off x="0" y="0"/><a:ext cx="1905000" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
 		`<a:blipFill${blipFill}><a:blip r:embed="rId1"/><a:tile tx="95250" ty="0" sx="50000" sy="25000" flip="none" algn="${algn}"/></a:blipFill></p:spPr></p:sp>`
-	const placed = async (algn: string, rot = 0, blipFill = "") => {
+	// 100 × 80 pixels at 192 dpi: 50 × 40 px on the slide.
+	const picture = () => Promise.resolve(pngHead(100, 80, 192))
+	const tiledSlide = (algn: string, rot = 0, blipFill = "", bytes: () => Promise<Uint8Array> = picture) => {
 		const fixture = renderServices({
-			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(tiled(algn, rot, blipFill)) },
+			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(tiledShape(9, algn, rot, blipFill)) },
 			rels: { [SLIDE_PART]: { rId1: "/ppt/media/image1.png" } }
 		})
-		// 100 × 80 pixels at 192 dpi: 50 × 40 px on the slide.
-		const services = { ...fixture.services, bytes: () => Promise.resolve(pngHead(100, 80, 192)) }
+		const services = { ...fixture.services, bytes }
 		const deck = deckOf(
 			[],
 			[],
@@ -283,12 +341,16 @@ describe("picture tiles and recolouring", () => {
 				}
 			]
 		)
-		const layer = (await renderSlide(deck, SLIDE, services, SLICING)).layers[0]
-		const data = layer?.drawing
-		const fill = data?.paints[data.itemInts[4] ?? -1]
 
-		return { layer: layer?.matrix ?? [], tile: fill?.kind === "image" ? fill.tile : undefined }
+		return async () => {
+			const layer = (await renderSlide(deck, SLIDE, services, SLICING)).layers[0]
+			const data = layer?.drawing
+			const fill = data?.paints[data.itemInts[4] ?? -1]
+
+			return { layer: layer?.matrix ?? [], tile: fill?.kind === "image" ? fill.tile : undefined }
+		}
 	}
+	const placed = (algn: string, rot = 0, blipFill = "") => tiledSlide(algn, rot, blipFill)()
 	const round = (value: number | undefined) => Math.round((value ?? NaN) * 100) / 100 + 0
 	const render = async (algn: string) => {
 		const { tile } = await placed(algn)
@@ -301,6 +363,127 @@ describe("picture tiles and recolouring", () => {
 		expect(await render("tl")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 10, 0] })
 		expect(await render("br")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 185, 90] })
 		expect(await render("ctr")).toEqual({ width: 25, height: 10, matrix: [1, 0, 0, 1, 97.5, 45] })
+	})
+
+	it("sizes a tile once the picture read that failed is made again, and reads a damaged picture once", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		const reading = (error: Error) => {
+			const link = { broken: true, reads: 0 }
+			const show = tiledSlide("tl", 0, "", () => {
+				link.reads++
+
+				return link.broken ? Promise.reject(error) : picture()
+			})
+
+			return { link, width: async () => (await show()).tile?.width }
+		}
+		const dropped = reading(new Error("range read timed out"))
+		const damaged = reading(new ZipError("corrupt", "Corrupt deflate data"))
+
+		expect(await dropped.width()).toBeUndefined()
+
+		dropped.link.broken = false
+		vi.advanceTimersByTime(60_000)
+
+		expect(round(await dropped.width())).toBe(25)
+		expect(round(await dropped.width())).toBe(25)
+		expect(dropped.link.reads).toBe(2)
+
+		expect(await damaged.width()).toBeUndefined()
+		expect(await damaged.width()).toBeUndefined()
+		expect(damaged.link.reads).toBe(1)
+	})
+
+	it("reads a picture many shapes tile once when the read fails", async () => {
+		const ids = [9, 10, 11, 12]
+		const shapes = ids.map(id => tiledShape(id, "tl", 0, ""))
+		const fixture = renderServices({
+			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(shapes.join("")) },
+			rels: { [SLIDE_PART]: { rId1: "/ppt/media/image1.png" } }
+		})
+		let reads = 0
+		const services = {
+			...fixture.services,
+			bytes: () => {
+				reads++
+
+				return Promise.reject(new Error("range read timed out"))
+			}
+		}
+		const deck = deckOf(
+			[],
+			[],
+			ids.map(id => ({
+				id,
+				name: "Tiled",
+				hidden: false,
+				kind: "sp" as const,
+				xfrm: xfrm(0, 0, 200 * EMU, 100 * EMU),
+				src: src(fixture, SLIDE_PART, elementById(fixture.documents.get(SLIDE_PART) as XmlDocument, id))
+			}))
+		)
+		const report = new RenderReport()
+
+		await renderSlide(deck, SLIDE, services, SLICING, report)
+
+		expect(report.toJSON().approximated["tile:size"]).toBe(ids.length)
+		expect(reads).toBe(1)
+
+		await renderSlide(deck, SLIDE, services, SLICING)
+
+		expect(reads).toBe(1)
+	})
+
+	it("remembers each of several reads that failed at once", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		const names = ["/ppt/media/image1.png", "/ppt/media/image2.png"]
+		const shapes = names.map((_, k) => tiledShape(9 + k, "tl", 0, "").replace("rId1", `rId${String(k + 1)}`))
+		const fixture = renderServices({
+			parts: { [THEME_PART]: THEME, [SLIDE_PART]: part(shapes.join("")) },
+			rels: { [SLIDE_PART]: { rId1: names[0] ?? "", rId2: names[1] ?? "" } }
+		})
+		const reads: string[] = []
+		const dropped = Promise.withResolvers<Uint8Array>()
+		const services = {
+			...fixture.services,
+			bytes: (name: string) => {
+				reads.push(name)
+
+				return dropped.promise
+			}
+		}
+		const show = (k: number) =>
+			renderSlide(
+				deckOf(
+					[],
+					[],
+					[
+						{
+							id: 9 + k,
+							name: "Tiled",
+							hidden: false,
+							kind: "sp",
+							xfrm: xfrm(0, 0, 200 * EMU, 100 * EMU),
+							src: src(fixture, SLIDE_PART, elementById(fixture.documents.get(SLIDE_PART) as XmlDocument, 9 + k))
+						}
+					]
+				),
+				SLIDE,
+				services,
+				SLICING
+			)
+		const both = Promise.all([show(0), show(1)])
+
+		await vi.waitFor(() => {
+			expect(reads).toHaveLength(2)
+		})
+		dropped.reject(new Error("range read timed out"))
+		await both
+		await Promise.all([show(0), show(1)])
+
+		expect([...reads].sort()).toEqual(names)
 	})
 
 	it("tiles a turned shape's fill in its own space, or upright on the page with rotWithShape off", async () => {
