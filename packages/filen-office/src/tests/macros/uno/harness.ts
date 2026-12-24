@@ -67,10 +67,11 @@ export interface UnoHarnessOptions {
 export function unoHarness(modules: string | readonly UnoModule[], page: UnoPage, options: UnoHarnessOptions = {}): UnoHarness {
 	const client = new MacroBridgeClient()
 	const model = createMacroUnoModel(client)
+	const office = options.office === true ? createMacroExcelModel(client) : undefined
 	const natives: MacroDialectNatives = {
 		common: new Map([...allBuiltins(), ...createMacroObjectBuiltins(MACRO_LIBRARY_CLASSES)]),
 		uno: model.natives,
-		...(options.office === true ? { office: createMacroExcelModel(client).natives } : {})
+		...(office === undefined ? {} : { office: office.natives })
 	}
 	const setup = macroDialectSetup({ language: "basic", natives })
 	const specs = typeof modules === "string" ? [{ name: "Module1", source: modules }] : modules
@@ -100,6 +101,7 @@ export function unoHarness(modules: string | readonly UnoModule[], page: UnoPage
 		}
 
 		client.beginRun(vm.ledger)
+		office?.beginRun({ host, sheet: { active: 0, selection: [], activeCell: { row: 0, col: 0 } } })
 		model.beginRun({ host })
 
 		let step = vm.start(index)

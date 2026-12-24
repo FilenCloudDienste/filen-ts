@@ -590,6 +590,9 @@ export class MacroBridgeClient {
 	private statusShown: string | undefined
 	private statusSentAt = -Infinity
 
+	// Moves with every sheet.add and sheet.rename sent: a sheet list read before is out of date. Never reset.
+	private sheetListRevision = 0
+
 	// -----------------------------------------------------------------------------------------------------------
 	// Runs
 
@@ -692,6 +695,10 @@ export class MacroBridgeClient {
 
 	get stats(): MacroBridgeStats {
 		return { calls: this.calls, cellsWritten: this.cellsWritten, cellsRead: this.cellsRead, dialogs: this.dialogs }
+	}
+
+	get sheetRevision(): number {
+		return this.sheetListRevision
 	}
 
 	// Cells waiting to be sent.
@@ -1562,6 +1569,8 @@ export class MacroBridgeClient {
 
 		if (sent.op === "dialog.msgbox" || sent.op === "dialog.inputbox") {
 			this.dialogs++
+		} else if (sent.op === "sheet.command" && (sent.command.type === "sheet.add" || sent.command.type === "sheet.rename")) {
+			this.sheetListRevision++
 		}
 
 		// A status call of its own replaces the waiting line; any other call takes the waiting line along in front.

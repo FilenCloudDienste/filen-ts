@@ -701,8 +701,8 @@ function needsQuotes(name: string): boolean {
 	return !PLAIN_NAME.test(name) || point(name) !== null || R1C1.test(name) || /^(TRUE|FALSE)$/i.test(name)
 }
 
-// A sheet named in a formula: Data!, 'Bob''s Data'!, Jan:Mar!.
-function sheetPrefix(sheet: string, lastSheet: string | null = null): string {
+// A sheet named in a formula: Data!, 'Bob''s Data'!, Jan:Mar!, a 3-D span quoted whole where either name needs it.
+export function sheetPrefix(sheet: string, lastSheet: string | null = null): string {
 	const name = lastSheet === null ? sheet : `${sheet}:${lastSheet}`
 
 	return needsQuotes(sheet) || (lastSheet !== null && needsQuotes(lastSheet)) ? `'${name.replaceAll("'", "''")}'!` : `${name}!`

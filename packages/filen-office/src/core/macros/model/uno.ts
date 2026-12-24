@@ -1,13 +1,14 @@
 import { SHEET_MAX_COLS, SHEET_MAX_FORMULA_TEXT, SHEET_MAX_ROWS, type SheetId, type SheetRange } from "../../sheet/protocol"
 import { parseCellInput } from "../../sheet/input/cellInput"
 import { EN_US_LOCALE } from "../../sheet/input/locale"
+import { sheetPrefix, type SheetSpanReference, sheetSpanReferences } from "../../sheet/refs/formulaRefs"
 import type { MacroBridgeClient, MacroCellView } from "../bridge/client"
 import { MACRO_CELL, MACRO_DOCX_READ_CHARS, type MacroRunInit } from "../bridge/protocol"
 import type { MacroRefusalKind } from "../lang/bytecode"
 import { bindArgs, chargeBuilt, longArg, numberArg, required, TextBuilder, textArg } from "../lang/builtins/convert"
 import { macroDialectOf } from "../lang/dialects"
 import { notSupported, raise } from "../lang/errors"
-import { checkStringChars, objectCost, stringCost } from "../lang/ledger"
+import { checkStringChars, type MacroLedger, objectCost, stringCost } from "../lang/ledger"
 import { formulaRefusals } from "../lang/resolve"
 import {
 	EMPTY,
@@ -53,21 +54,27 @@ import { createMacroCommonNatives, HOST_REFUSAL_ERROR, hostError, hostProtocolEr
 // - setValue of text that is not a number is error 13 (LibreOffice writes 0); a control character other than CR, LF
 //   and tab in Text.setString is error 438 (LibreOffice leaves the document empty).
 // - setFormula: the file syntax has no absolute sheet, so `$Sheet2.A1` reads back as `Sheet2.A1`; both ends of a
-//   range on one sheet name it once (`Sheet2.A1:B2`); the union operator "~" is error 438; a "," outside a string
-//   separates arguments (in LibreOffice it makes a #NAME? error); a formula's booleans read back as TRUE and FALSE.
+//   range on one sheet name it once (`Sheet2.A1:B2`), those of a range over sheets each their own; the union operator
+//   "~" is error 438; a "," outside a string separates arguments (in LibreOffice it makes a #NAME? error); a formula's
+//   booleans read back as TRUE and FALSE.
+// - getFormula leaves the quotes the file has around one sheet's name (`'Q1'.A1`; LibreOffice: `Q1.A1`), and quotes
+//   the names of a 3-D reference that start with a digit.
 // - getFormula puts the apostrophe before text the page would read as something else (its entry rules, not
-//   LibreOffice's: "12a" is a time there).
+//   LibreOffice's: "12a" is a time and "1-2" a date there).
 // - Defined names in getCellRangeByName are error 1.
 // - Positions are those of the page's text projection: an inline object is one character.
-// - A Sheets object reads the sheet list when it is first used in a run and keeps it for that run, so sheets an
-//   Office-model module adds or renames in the same run are not in a Sheets object taken before. A Sheets object kept
-//   in a module variable reads the list again in each later run.
+// - The sheet list is read once per run, and again after an Office-model module added or renamed a sheet. A Sheets
+//   object keeps the list it first used in a run, so such a sheet is not in one used before; kept in a module variable,
+//   it takes the list again in each later run.
 
 // ---------------------------------------------------------------------------------------------------------------
 // Constants
 
 const LAST_ROW = SHEET_MAX_ROWS - 1
 const LAST_COL = SHEET_MAX_COLS - 1
+
+// The year a day and month without one are read in when only whether they are a date matters: a leap year, for 2/29.
+const ANY_LEAP_YEAR = 2000
 
 // LibreOffice's error for a UNO exception.
 const UNO_EXCEPTION = 1
@@ -345,13 +352,6 @@ function parseRangeName(text: string): RangeName | undefined {
 // ---------------------------------------------------------------------------------------------------------------
 // Formulas: LibreOffice's API syntax and the file's (en-US) one
 
-// Whether text[at…end) is a cell reference: `$A$1`, `B12`.
-function isCellReference(text: string, at: number, end: number): boolean {
-	const part = rangePart(text, at, end)
-
-	return part !== undefined && part.end === end && part.col >= 0 && part.row >= 0
-}
-
 // The index after the string literal starting at at (a `""` inside is a quote), or text.length when it is open.
 function stringEnd(text: string, at: number): number {
 	let i = at + 1
@@ -426,18 +426,89 @@ function nextNonSpace(text: string, at: number): number {
 	return text.charCodeAt(i)
 }
 
-// A sheet's key for comparing two ends of a range: the name, unquoted, upper case.
-function sheetKey(text: string, start: number, end: number): string {
-	const quoted = text.charCodeAt(start) === 0x27
+// The sheet name text[start…end) writes, unquoted.
+function sheetNameAt(text: string, start: number, end: number): string {
+	return text.charCodeAt(start) === 0x27 ? text.slice(start + 1, end - 1).replaceAll("''", "'") : text.slice(start, end)
+}
 
-	return (quoted ? text.slice(start + 1, end - 1).replaceAll("''", "'") : text.slice(start, end)).toUpperCase()
+// One end of a range in a formula: a cell, a whole column or a whole row, after a sheet or not.
+interface RangeEnd {
+	readonly kind: "cell" | "column" | "row"
+	// The sheet's name, its quotes included (sheetStart === sheetEnd for none).
+	readonly sheetStart: number
+	readonly sheetEnd: number
+	readonly partStart: number
+	readonly end: number
+}
+
+// The range end at text[at…]: `A1`, `Sheet2.A1`, `$'My sheet'.$A`, `Sheet2.3`. undefined for anything else, a call
+// included. Reads no further than the word or quoted name there and the word after it.
+function rangeEndAt(text: string, at: number): RangeEnd | undefined {
+	const start = text.charCodeAt(at) === 0x24 ? at + 1 : at
+	let sheetStart = at
+	let sheetEnd = at
+	let partStart = at
+	let end = at
+
+	if (text.charCodeAt(start) === 0x27) {
+		sheetStart = start
+		sheetEnd = quotedEnd(text, start)
+
+		if (text.charCodeAt(sheetEnd) !== 0x2e) {
+			return undefined
+		}
+
+		partStart = sheetEnd + 1
+		end = partStart
+
+		while (isWordUnit(text.charCodeAt(end)) && text.charCodeAt(end) !== 0x2e) {
+			end++
+		}
+	} else {
+		let dot = -1
+		let dollar = false
+
+		for (; isWordUnit(text.charCodeAt(end)); end++) {
+			const unit = text.charCodeAt(end)
+
+			if (unit === 0x2e) {
+				// Before the dot, a plain name only.
+				if (dot >= 0 || dollar) {
+					return undefined
+				}
+
+				dot = end
+			}
+
+			dollar ||= unit === 0x24 && end >= start
+		}
+
+		if (dot >= 0) {
+			if (dot <= start || isDigit(text.charCodeAt(at))) {
+				return undefined
+			}
+
+			sheetStart = start
+			sheetEnd = dot
+			partStart = dot + 1
+		}
+	}
+
+	const part = nextNonSpace(text, end) === 0x28 ? undefined : rangePart(text, partStart, end)
+
+	if (part === undefined || part.end !== end) {
+		return undefined
+	}
+
+	return { kind: part.row < 0 ? "column" : part.col < 0 ? "row" : "cell", sheetStart, sheetEnd, partStart, end }
 }
 
 // A formula from setFormula (LibreOffice's API syntax, "=" first) in the file's en-US syntax: ";" separates
 // arguments and array columns, "|" array rows, and `Sheet2.A1` (or `$'My sheet'.$A$1`) is `Sheet2!A1`; the second
-// end of `Sheet2.A1:Sheet2.B2` loses its sheet. One linear pass; strings are kept as they are. A reference into
-// another document (`'file:///x.ods'#$Sheet1.A1`) and DDE are refused (counted), the union operator "~" is not
-// supported.
+// end of `Sheet2.A1:Sheet2.B2` loses its sheet, and `Sheet1.A1:Sheet3.B2` is the 3-D `Sheet1:Sheet3!A1:B2`. A whole
+// column or row takes a sheet only as an end of a range (`Sheet2.A:B`); alone, `Tax.A` is a name. One linear pass that
+// looks ahead one range end; strings are kept as they are. A reference into another document
+// (`'file:///x.ods'#$Sheet1.A1`) and DDE are refused (counted), the union operator "~" is not supported.
 export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string {
 	const length = text.length
 	const out = new TextBuilder()
@@ -473,6 +544,51 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 			continue
 		}
 
+		const first = c === 0x27 || isWordUnit(c) ? rangeEndAt(text, i) : undefined
+
+		if (first !== undefined && first.sheetEnd > first.sheetStart) {
+			const sheet = sheetNameAt(text, first.sheetStart, first.sheetEnd)
+			const key = sheet.toUpperCase()
+			const drops = colonSheet === key
+			const next = !drops && text.charCodeAt(first.end) === 0x3a ? rangeEndAt(text, first.end + 1) : undefined
+			const second = next?.kind === first.kind ? next : undefined
+
+			if (second !== undefined && second.sheetEnd > second.sheetStart && text.charCodeAt(i - 1) !== 0x3a) {
+				const lastName = sheetNameAt(text, second.sheetStart, second.sheetEnd)
+
+				if (lastName.toUpperCase() !== key) {
+					const prefix = sheetPrefix(sheet, lastName)
+					const firstPart = text.slice(first.partStart, first.end)
+					const secondPart = text.slice(second.partStart, second.end)
+
+					// Quotes can make it longer than what it replaces.
+					chargeBuilt(ctx, prefix.length)
+					out.text(prefix)
+					out.text(firstPart)
+
+					if (first.kind !== "cell" || firstPart !== secondPart) {
+						out.code(0x3a)
+						out.text(secondPart)
+					}
+
+					i = second.end
+					continue
+				}
+			}
+
+			if (first.kind === "cell" || second !== undefined || drops) {
+				if (!drops) {
+					out.range(text, first.sheetStart, first.sheetEnd)
+					out.code(0x21)
+				}
+
+				out.range(text, first.partStart, first.end)
+				lastSheet = key
+				i = first.end
+				continue
+			}
+		}
+
 		if (c === 0x27 || (c === 0x24 && text.charCodeAt(i + 1) === 0x27)) {
 			const start = c === 0x24 ? i + 1 : i
 			const end = quotedEnd(text, start)
@@ -480,12 +596,6 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 
 			if (after === 0x23) {
 				return ctx.refuse("links", "setFormula reference to another document", HOST_REFUSAL_ERROR)
-			}
-
-			let refEnd = end + 1
-
-			while (refEnd < length && isWordUnit(text.charCodeAt(refEnd)) && text.charCodeAt(refEnd) !== 0x2e) {
-				refEnd++
 			}
 
 			const errorEnd = after === 0x2e ? errorLiteralEnd(text, end + 1) : end + 1
@@ -496,20 +606,6 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 				out.code(0x21)
 				out.range(text, end + 1, errorEnd)
 				i = errorEnd
-				continue
-			}
-
-			if (after === 0x2e && isCellReference(text, end + 1, refEnd)) {
-				const key = sheetKey(text, start, end)
-
-				if (colonSheet !== key) {
-					out.range(text, start, end)
-					out.code(0x21)
-				}
-
-				out.range(text, end + 1, refEnd)
-				lastSheet = key
-				i = refEnd
 				continue
 			}
 
@@ -544,17 +640,12 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 				continue
 			}
 
-			// The word's last ".", searched within the word only (the pass stays linear).
-			let dot = end - 1
-
-			while (dot > i && text.charCodeAt(dot) !== 0x2e) {
-				dot--
-			}
-
+			// `Sheet2.#REF!` keeps its error literal after the sheet.
 			const sheetStart = c === 0x24 ? i + 1 : i
-			const errorEnd = dot === end - 1 ? errorLiteralEnd(text, end) : end
+			const dot = end - 1
+			const errorEnd = text.charCodeAt(dot) === 0x2e ? errorLiteralEnd(text, end) : end
 
-			if (!isDigit(c) && c !== 0x2e && dot > sheetStart && (errorEnd > end || isCellReference(text, dot + 1, end))) {
+			if (!isDigit(c) && c !== 0x2e && dot > sheetStart && errorEnd > end) {
 				let plain = true
 
 				for (let k = sheetStart; k < dot; k++) {
@@ -567,16 +658,9 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 				}
 
 				if (plain) {
-					const key = sheetKey(text, sheetStart, dot)
-
-					if (colonSheet !== key || errorEnd > end) {
-						out.range(text, sheetStart, dot)
-						out.code(0x21)
-					}
-
-					// `Sheet2.#REF!` keeps its error literal after the sheet.
-					out.range(text, dot + 1, errorEnd)
-					lastSheet = errorEnd > end ? undefined : key
+					out.range(text, sheetStart, dot)
+					out.code(0x21)
+					out.range(text, end, errorEnd)
 					i = errorEnd
 					continue
 				}
@@ -616,10 +700,29 @@ export function unoFormulaToFile(ctx: MacroNativeContext, text: string): string 
 	return out.finish()
 }
 
+// A sheet name LibreOffice's syntax takes without quotes: letters, digits and "_", also one that looks like a column or a
+// cell (`Jan.A1`, `Q1.A1`), which the file's syntax quotes. One that starts with a digit is read back only in quotes.
+const PLAIN_UNO_SHEET = /^[\p{L}_][\p{L}\p{N}_]*$/u
+
+function unoSheetName(name: string): string {
+	return PLAIN_UNO_SHEET.test(name) ? name : `'${name.replaceAll("'", "''")}'`
+}
+
+// A 3-D reference of the file's syntax (`Sheet1:Sheet3!A1`, `Sheet1:Sheet3!A1:B2`) as LibreOffice writes it: a range
+// whose ends each name their sheet.
+function unoSpan(text: string, span: SheetSpanReference): string {
+	const area = text.slice(text.lastIndexOf("!", span.end - 1) + 1, span.end)
+	const colon = area.indexOf(":")
+	const first = colon < 0 ? area : area.slice(0, colon)
+	const second = colon < 0 ? area : area.slice(colon + 1)
+
+	return `${unoSheetName(span.sheet ?? "")}.${first}:${unoSheetName(span.lastSheet ?? "")}.${second}`
+}
+
 // A formula the page read (en-US, "=" first) in LibreOffice's API syntax for getFormula: the inverse of
 // unoFormulaToFile. A "," separates a function's arguments (";"), an array's columns (";"), or is the union
 // operator ("~") inside parentheses that call nothing; an array's ";" separates rows ("|"); `Sheet2!A1` is
-// `Sheet2.A1`.
+// `Sheet2.A1`, and the 3-D `Sheet1:Sheet3!A1` `Sheet1.A1:Sheet3.A1`.
 export function fileFormulaToUno(ctx: MacroNativeContext, text: string): string {
 	const length = text.length
 	const out = new TextBuilder()
@@ -632,11 +735,34 @@ export function fileFormulaToUno(ctx: MacroNativeContext, text: string): string 
 	chargeBuilt(ctx, length)
 	ctx.ledger.charge(objectCost(0) + length)
 
+	// A span behind a "!" is none: `Data!Start:Data!A10` runs from a name of the sheet Data to its cell.
+	const spans =
+		text.includes("!") && text.includes(":")
+			? sheetSpanReferences(text).filter(span => span.lastSheet !== null && text.charCodeAt(span.start - 1) !== 0x21)
+			: []
+	let spanIndex = 0
+
 	for (let i = 0; i < length;) {
 		const c = text.charCodeAt(i)
 		const name = afterName
 
 		afterName = false
+
+		while ((spans[spanIndex]?.start ?? length) < i) {
+			spanIndex++
+		}
+
+		const span = spans[spanIndex]
+
+		if (span?.start === i) {
+			const reference = unoSpan(text, span)
+
+			// Longer than what it replaces: both ends name their sheet.
+			chargeBuilt(ctx, reference.length)
+			out.text(reference)
+			i = span.end
+			continue
+		}
 
 		if (c === 0x22) {
 			const end = stringEnd(text, i)
@@ -679,9 +805,20 @@ export function fileFormulaToUno(ctx: MacroNativeContext, text: string): string 
 				end++
 			}
 
-			out.range(text, i, end)
+			const names = text.charCodeAt(end) === 0x21
+			const word = names ? text.slice(i, end) : ""
 
-			if (text.charCodeAt(end) === 0x21) {
+			if (word.includes(".")) {
+				// The file writes a sheet's name with a dot bare; here the dot would end it.
+				const sheet = unoSheetName(word)
+
+				chargeBuilt(ctx, sheet.length)
+				out.text(sheet)
+			} else {
+				out.range(text, i, end)
+			}
+
+			if (names) {
 				out.code(0x2e)
 				i = end + 1
 			} else {
@@ -739,7 +876,7 @@ function needsApostrophe(ctx: MacroNativeContext, text: string): boolean {
 
 	ctx.chargeSteps(text.length)
 
-	const parsed = parseCellInput(text, EN_US_LOCALE)
+	const parsed = parseCellInput(text, EN_US_LOCALE, ANY_LEAP_YEAR)
 
 	return parsed.type === "value" && typeof parsed.value !== "string"
 }
@@ -794,6 +931,17 @@ function validRead(result: unknown, from: number, to: number): { readonly text: 
 	return { text, length }
 }
 
+// Ledger bytes of a sheet list: an entry and a name per sheet.
+function sheetListBytes(sheets: readonly SheetEntry[]): number {
+	let bytes = objectCost(sheets.length)
+
+	for (const sheet of sheets) {
+		bytes += stringCost(sheet.name.length)
+	}
+
+	return bytes
+}
+
 class UnoHost {
 	readonly client: MacroBridgeClient
 	readonly document: UnoDocument
@@ -801,13 +949,35 @@ class UnoHost {
 	kind: MacroRunInit["host"] | undefined
 	// Counts runs: a sheet list kept from an earlier run is read again (the sheets may have changed between runs).
 	epoch = 0
+	// The run's sheet list, replaced and never changed in place (Sheets objects keep the array), the client's
+	// sheetRevision it was read at, and the ledger that holds its bytes.
+	private sheets: readonly SheetEntry[] | undefined
+	private sheetsRevision = 0
+	private held = 0
+	private ledger: MacroLedger | undefined
 
 	constructor(client: MacroBridgeClient) {
 		this.client = client
 		this.document = new UnoDocument(this)
 	}
 
+	beginRun(init: MacroRunInit): void {
+		this.ledger?.drop(this.held)
+		this.held = 0
+		this.sheets = undefined
+		this.kind = init.host
+		this.epoch++
+	}
+
+	// fn over the sheet list: at once when the run has read it and no sheet was added or renamed since, else after one
+	// sheet.list.
 	sheetList(ctx: MacroNativeContext, fn: (sheets: readonly SheetEntry[]) => MacroNativeResult): MacroNativeResult {
+		const known = this.sheets
+
+		if (known !== undefined && this.sheetsRevision === this.client.sheetRevision) {
+			return fn(known)
+		}
+
 		return this.client.call(ctx, { op: "sheet.list" }, result => {
 			const sheets = validSheets(result)
 			let chars = 0
@@ -818,8 +988,27 @@ class UnoHost {
 
 			ctx.chargeSteps(chars)
 
+			// The list before may live on in Sheets objects: a plain charge until the next recount, which asks them.
+			ctx.ledger.drop(this.held)
+			ctx.ledger.charge(this.held)
+			this.sheets = undefined
+			this.held = 0
+
+			const bytes = sheetListBytes(sheets)
+
+			ctx.ledger.hold(bytes)
+			this.ledger = ctx.ledger
+			this.held = bytes
+			this.sheets = sheets
+			this.sheetsRevision = this.client.sheetRevision
+
 			return fn(sheets)
 		})
+	}
+
+	// Whether sheets is the list held on the ledger here.
+	holds(sheets: readonly SheetEntry[]): boolean {
+		return this.sheets === sheets
 	}
 
 	range(ctx: MacroNativeContext, sheet: SheetId, area: SheetRange): UnoRange {
@@ -1028,40 +1217,25 @@ class UnoDocument extends UnoObject {
 	}
 }
 
-// ThisComponent.Sheets: the sheet list is read when the object is first used in a run, then kept for that run.
+// ThisComponent.Sheets: the run's sheet list as it was when the object was first used in the run.
 class UnoSheets extends UnoObject {
 	private sheets: readonly SheetEntry[] | undefined
-	// The run the kept list was read in.
+	// The run the kept list is of.
 	private epoch = -1
-	// Ledger bytes of the kept list: an entry and a name per sheet.
-	private held = objectCost(0)
 
 	private withSheets(ctx: MacroNativeContext, fn: (sheets: readonly SheetEntry[]) => MacroNativeResult): MacroNativeResult {
 		const known = this.sheets
 
-		if (known !== undefined) {
-			if (this.epoch === this.host.epoch) {
-				return fn(known)
-			}
-
-			// Kept from an earlier run: drop it (the next recount no longer counts it) and read the list again.
-			this.sheets = undefined
-			this.held = objectCost(0)
+		if (known !== undefined && this.epoch === this.host.epoch) {
+			return fn(known)
 		}
 
-		const epoch = this.host.epoch
+		// One kept from an earlier run is dropped.
+		this.sheets = undefined
 
 		return this.host.sheetList(ctx, sheets => {
-			let bytes = objectCost(sheets.length)
-
-			for (const sheet of sheets) {
-				bytes += stringCost(sheet.name.length)
-			}
-
-			ctx.ledger.charge(bytes)
 			this.sheets = sheets
-			this.epoch = epoch
-			this.held = bytes
+			this.epoch = this.host.epoch
 
 			return fn(sheets)
 		})
@@ -1100,8 +1274,11 @@ class UnoSheets extends UnoObject {
 		return "Spreadsheets"
 	}
 
+	// The host holds the run's current list; one it replaced is counted here.
 	override bytes(): number {
-		return this.held
+		const sheets = this.sheets
+
+		return objectCost(0) + (sheets === undefined || this.host.holds(sheets) ? 0 : sheetListBytes(sheets))
 	}
 }
 
@@ -1465,8 +1642,7 @@ export function createMacroUnoModel(client: MacroBridgeClient): MacroUnoModel {
 	return {
 		natives,
 		beginRun: init => {
-			host.kind = init.host
-			host.epoch++
+			host.beginRun(init)
 		}
 	}
 }

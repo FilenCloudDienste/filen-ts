@@ -5,6 +5,7 @@ import {
 	isOpenDocumentCall,
 	prefixParameters,
 	sheetNameNeedsQuotes,
+	sheetPrefix,
 	wellFormedFormula
 } from "../../sheet/refs/formulaRefs"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
@@ -112,13 +113,6 @@ function inGrid(address: Address): boolean {
 
 export function sheetRef(name: string): string {
 	return sheetNameNeedsQuotes(name) ? `'${name.replaceAll("'", "''")}'!` : `${name}!`
-}
-
-// A 3-D span's prefix (Jan:Mar!), quoted whole where either name needs it.
-function spanRef(first: string, last: string): string {
-	const name = `${first}:${last}`
-
-	return sheetNameNeedsQuotes(first) || sheetNameNeedsQuotes(last) ? `'${name.replaceAll("'", "''")}'!` : `${name}!`
 }
 
 interface Address {
@@ -257,7 +251,7 @@ function reference(body: string, shift?: ReferenceShift, spanning = false): Tran
 	if (span && second !== null && first.sheet !== null && second.sheet !== null) {
 		if ((first.column === "") !== (second.column === "") || (first.row === "") !== (second.row === "")) return { refused: "reference" }
 
-		const prefix = spanRef(first.sheet, second.sheet)
+		const prefix = sheetPrefix(first.sheet, second.sheet)
 
 		// Both ends the same cell: the 3-D reference of one cell (Jan:Mar!A1), as LibreOffice writes it.
 		return first.column === second.column && first.row === second.row && first.column !== "" && first.row !== ""
