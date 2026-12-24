@@ -40,6 +40,8 @@ export interface ShapeContext extends PaintContext {
 	// text): the body then becomes a story item over the same text rectangle, never laid out here. Undefined
 	// keeps the body as DrawingML text.
 	readonly body?: (txBody: number) => number | undefined
+	// Only the text box stories are converted, for a host that asks where they lie: nothing drawn is read.
+	readonly storiesOnly?: boolean
 	// Run properties DrawingML text falls back to before the shape's font reference applies.
 	readonly text?: TextDefaults
 	// Draws a graphic frame inside a group (a chart) into `list`, placed by `matrix` (the frame's px to the list's), at
@@ -300,7 +302,7 @@ function placedBounds(matrix: readonly number[], width: number, height: number):
 }
 
 // Non-visual properties (cNvPr) under nvSpPr/nvPicPr/nvGrpSpPr, or directly (wps:cNvPr).
-function hidden(reader: DrawingReader, node: number): boolean {
+export function hidden(reader: DrawingReader, node: number): boolean {
 	const document = reader.document
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
@@ -650,7 +652,7 @@ class ShapeWalker {
 		if (hidden(reader, node)) return
 
 		if (local === "pic") {
-			this.picture(reader, node, frame, depth)
+			if (this.context.storiesOnly !== true) this.picture(reader, node, frame, depth)
 		} else if (SHAPES.has(local)) {
 			this.shape(reader, node, frame, depth)
 		} else if (GROUPS.has(local)) {
@@ -803,6 +805,18 @@ class ShapeWalker {
 		const spPr = propertiesOf(reader, node, "spPr")
 		const xfrm = readXfrm(reader, reader.child(spPr, D.A, "xfrm"))
 		const box = this.box(xfrm, frame)
+		const context = this.context
+
+		if (context.storiesOnly === true) {
+			if (reader.child(node, D.Wps, "txbx") < 0) return
+
+			const { program, adjust } = shapeGeometry(reader, spPr)
+
+			this.text(reader, node, frame, program, adjust, box, -1)
+
+			return
+		}
+
 		const matrix = multiply(
 			frame.matrix,
 			boxMatrix(
@@ -816,7 +830,6 @@ class ShapeWalker {
 			)
 		)
 		const style = propertiesOf(reader, node, "style")
-		const context = this.context
 		const fillRef = styleRef(context, reader, reader.child(style, D.A, "fillRef"), "fill")
 		const lnRef = styleRef(context, reader, reader.child(style, D.A, "lnRef"), "line")
 		const effectRef = styleRef(context, reader, reader.child(style, D.A, "effectRef"), "effect")

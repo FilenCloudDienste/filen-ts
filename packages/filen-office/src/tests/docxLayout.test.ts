@@ -963,6 +963,103 @@ describe("lists, fields and hidden text", () => {
 
 		expect(graphics(split, 0, PageGraphic.BORDER).length).toBe(4)
 	})
+
+	// Text lines a page holds inside the vertical extent of its shading.
+	const shadedLines = (result: DocumentLayout, page: number): string[] => {
+		const fills = graphics(result, page, PageGraphic.SHADING)
+
+		return texts(
+			body(result, page).filter(line =>
+				fills.some(fill => line.x >= fill.x && line.top >= fill.y - 0.01 && line.bottom <= fill.y + fill.height + 0.01)
+			)
+		)
+	}
+	const SHADED = '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>'
+	const BOXED =
+		'<w:pBdr><w:top w:val="single" w:sz="8" w:space="4"/><w:left w:val="single" w:sz="8" w:space="4"/><w:bottom w:val="single" w:sz="8" w:space="4"/><w:right w:val="single" w:sz="8" w:space="4"/></w:pBdr>'
+
+	it("draws the shading and borders of a paragraph on every page it is on, its text where it was", async () => {
+		const plain = await layout({ body: lines(50) + p(words(2000)) })
+		const result = await layout({ body: lines(50) + p(words(2000), SHADED) })
+
+		expect(result.pages.length).toBeGreaterThan(2)
+
+		for (let page = 0; page < result.pages.length; page++) {
+			expect(shadedLines(result, page)).toEqual(texts(body(result, page)).filter(text => !text.startsWith("line ")))
+			expect(body(result, page).map(line => line.top)).toEqual(body(plain, page).map(line => line.top))
+		}
+
+		const boxed = await layout({ body: lines(50) + p(words(300), BOXED + SHADED) + p("after") })
+		const second = body(boxed, 1)
+		const sides = graphics(boxed, 1, PageGraphic.BORDER)
+		const first = second[0]
+		const last = second.at(-2)
+
+		expect(shadedLines(boxed, 1)).toEqual(texts(second).slice(0, -1))
+		expect(sides.length).toBe(4)
+		// The first line keeps its place, the top border above it and the bottom one below the last.
+		expect(first?.top).toBe(96)
+		expect(Math.min(...sides.map(side => side.y + side.height))).toBeLessThanOrEqual((first?.top ?? 0) + 0.01)
+		expect(Math.max(...sides.filter(side => side.height < 3).map(side => side.y))).toBeGreaterThanOrEqual((last?.bottom ?? 0) - 0.01)
+		expect(second.at(-1)?.top).toBeGreaterThan((last?.bottom ?? 0) + 5)
+	})
+
+	it("draws the shading of a paragraph split between columns, table rows' pages and by a page break inside it", async () => {
+		const columns = await layout({
+			body: p(words(700), SHADED),
+			section: SECTION.replace("</w:sectPr>", '<w:cols w:num="2" w:space="720"/></w:sectPr>')
+		})
+		const cell = await layout({
+			body: `${lines(50)}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:tc>${p(words(300), SHADED)}</w:tc></w:tr></w:tbl>${p("after")}`
+		})
+		const broken = await layout({
+			body: `<w:p><w:pPr>${SHADED}</w:pPr><w:r><w:t>one</w:t><w:br w:type="page"/><w:t>two</w:t></w:r></w:p>`
+		})
+
+		expect(new Set(body(columns, 0).map(line => line.x)).size).toBe(2)
+		expect(shadedLines(columns, 0)).toEqual(texts(body(columns, 0)))
+		expect(body(cell, 1).length).toBeGreaterThan(2)
+		expect(shadedLines(cell, 1)).toEqual(texts(body(cell, 1)).filter(text => text !== "after"))
+		expect(shadedLines(broken, 1)).toEqual(["two"])
+	})
+
+	it("draws a box's paragraphs left on a page when the next one of the box moves on", async () => {
+		const code = (count: number, pPr = SHADED): string => Array.from({ length: count }, (_, k) => p(`code ${k + 1}`, pPr)).join("")
+		const listing = await layout({ body: lines(40) + code(100) })
+
+		for (let page = 0; page < listing.pages.length; page++)
+			expect(shadedLines(listing, page)).toEqual(texts(body(listing, page)).filter(text => text.startsWith("code ")))
+
+		const between = BOXED.replace("</w:pBdr>", '<w:between w:val="single" w:sz="8"/></w:pBdr>')
+		const kept = await layout({ body: lines(50) + code(2, between) + p(words(200), `<w:keepLines/>${between}`) })
+
+		expect(texts(body(kept, 0)).slice(-2)).toEqual(["code 1", "code 2"])
+		// Four sides and the one rule between the two paragraphs left, none after the last.
+		expect(graphics(kept, 0, PageGraphic.BORDER).length).toBe(5)
+	})
+
+	it("draws a box above a run of paragraphs kept with the next that moves on", async () => {
+		const inBox = await layout({
+			body:
+				lines(52) +
+				p("first", BOXED + SHADED) +
+				p("second", `<w:keepNext/>${BOXED}${SHADED}`) +
+				p(words(200), `<w:keepLines/>${BOXED}${SHADED}`)
+		})
+
+		expect(texts(body(inBox, 0)).at(-1)).toBe("first")
+		expect(shadedLines(inBox, 0)).toEqual(["first"])
+		expect(graphics(inBox, 0, PageGraphic.BORDER).length).toBe(4)
+
+		// The heading is not part of the box above it.
+		const heading = await layout({
+			body: lines(52) + p("one", SHADED) + p("two", SHADED) + p("heading", "<w:keepNext/>") + p(words(200), "<w:keepLines/>")
+		})
+
+		expect(texts(body(heading, 0)).at(-1)).toBe("two")
+		expect(shadedLines(heading, 0)).toEqual(["one", "two"])
+		expect(graphics(heading, 1, PageGraphic.SHADING)).toEqual([])
+	})
 })
 
 describe("tables", () => {
@@ -1396,7 +1493,6 @@ describe("notes", () => {
 	const columnsSectPr = (extra: string, type = ""): string =>
 		`<w:sectPr>${type}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="2" w:space="720"/>${extra}</w:sectPr>`
 	const spanning = '<w15:footnoteColumns w:val="1"/>'
-	const noteSettings = '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'
 	const note = (id: number, content: string): string =>
 		`<w:footnote w:id="${id}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> ${content}</w:t></w:r></w:p></w:footnote>`
 	const separators = footnotes.slice(0, footnotes.indexOf('<w:footnote w:id="1">'))
@@ -1663,6 +1759,85 @@ describe("notes", () => {
 		editor.dispose()
 	})
 
+	const FRAMED = '<w:framePr w:w="2880" w:hSpace="180" w:wrap="around" w:hAnchor="margin" w:xAlign="right"'
+	const noteSettings = '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'
+	const noted = (text: string, id: number, pPr = ""): string =>
+		`<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t>${text}</w:t></w:r>${reference(id)}</w:p>`
+	const notesOf = (result: DocumentLayout, page: number): string[] =>
+		pageLines(result, page)
+			.filter(line => line.region === Region.FOOTNOTE && /^\d/.test(line.text))
+			.map(line => line.text)
+
+	it("places the notes of framed paragraphs and drop caps", async () => {
+		for (const vAnchor of ["text", "page"]) {
+			const framePr = `${FRAMED} w:vAnchor="${vAnchor}" w:y="${vAnchor === "page" ? "14000" : "1"}"/>`
+			const result = await layout({ body: noted("title", 1, framePr) + noted("body", 2), footnotes, settings: noteSettings })
+
+			expect(result.pages.length).toBe(1)
+			expect(texts(body(result, 0))).toEqual(["title1", "body2"])
+			expect(notesOf(result, 0)).toEqual(["1 first note", "2 second note"])
+		}
+
+		const cap = await layout({
+			body:
+				noted("D", 1, '<w:framePr w:dropCap="drop" w:lines="3" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/>') +
+				noted("body", 2),
+			footnotes,
+			settings: noteSettings
+		})
+
+		expect(notesOf(cap, 0)).toEqual(["1 first note", "2 second note"])
+	})
+
+	it("places the endnotes of framed paragraphs", async () => {
+		const mark = (id: number): string => `<w:r><w:endnoteReference w:id="${id}"/></w:r>`
+		const result = await layout({
+			body: `<w:p><w:pPr>${FRAMED} w:vAnchor="text" w:y="1"/></w:pPr><w:r><w:t>title</w:t></w:r>${mark(1)}</w:p><w:p><w:r><w:t>body</w:t></w:r>${mark(2)}</w:p>`,
+			endnotes: footnotes.replaceAll("footnote", "endnote").replaceAll("w:footnoteRef", "w:endnoteRef"),
+			settings: '<w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/></w:endnotePr>'
+		})
+
+		expect(
+			pageLines(result, 0)
+				.filter(line => line.region === Region.ENDNOTE)
+				.map(line => line.text)
+				.filter(text => text.endsWith("note"))
+		).toEqual(["i first note", "ii second note"])
+	})
+
+	it("moves a frame whose note does not fit on to the next page, numbered from there", async () => {
+		const settings = noteSettings.replace("<w:footnotePr>", '<w:footnotePr><w:numRestart w:val="eachPage"/>')
+		const short = footnotes.replace(lines(3), "")
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					noted("one", 1) +
+					lines(51) +
+					noted("title", 2, `${FRAMED} w:vAnchor="text" w:y="1"/>`) +
+					noted("author", 3, `${FRAMED} w:vAnchor="text" w:y="1"/>`) +
+					noted("body", 4) +
+					SECTION,
+				footnotes:
+					short +
+					short.slice(short.indexOf('<w:footnote w:id="1">')).replace('w:id="1"', 'w:id="3"').replace('w:id="2"', 'w:id="4"'),
+				settings
+			})
+		)
+		const paged = editor.layout
+
+		expect(texts(body(paged, 0)).at(-1)).toBe("line 51")
+		expect(notesOf(paged, 0)).toEqual(["1 first note"])
+		expect(texts(body(paged, 1))).toEqual(["title1", "author2", "body3"])
+		expect(notesOf(paged, 1)).toEqual(["1 second note", "2 first note", "3 second note"])
+
+		const first = pageDigest(paged)
+
+		paged.beginEdit(1, undefined)
+		await finishLayout(paged)
+		expect(pageDigest(paged)).toEqual(first)
+		editor.dispose()
+	})
+
 	it("collects endnotes at the end of the document", async () => {
 		const result = await layout({
 			body: '<w:p><w:r><w:t>text</w:t></w:r><w:r><w:endnoteReference w:id="1"/></w:r></w:p>',
@@ -1751,6 +1926,37 @@ describe("objects", () => {
 		expect(page?.objectCount).toBe(2)
 		expect(page?.objectFloats[1]).toBe(96)
 		expect(page?.objectFloats[OBJECT_FLOATS + 1]).toBeCloseTo(196, 1)
+	})
+
+	it("keeps the anchored objects of a page break before paragraph when its page is laid out again", async () => {
+		const square = anchor('<wp:wrapSquare wrapText="bothSides"/>', 0, 0, 952500, 952500)
+		const text = `<w:p><w:pPr><w:pageBreakBefore/></w:pPr>${square}<w:r><w:t>${words(60)}</w:t></w:r></w:p>`
+		const { editor } = await pagedEditor(buildDocx({ body: p("one") + text + p("two") + SECTION }))
+		const paged = editor.layout
+		const counts = (): number[] => Array.from(paged.shownPages(), page => page.objectCount)
+		const first = pageDigest(paged)
+
+		expect(counts()).toEqual([0, 1])
+
+		paged.beginEdit(1, undefined)
+		await finishLayout(paged)
+
+		expect(counts()).toEqual([0, 1])
+		expect(pageDigest(paged)).toEqual(first)
+
+		expect(paged.evict(1)).toBeDefined()
+		expect(paged.peek(1)?.objectCount).toBe(1)
+		expect(counts()).toEqual([0, 1])
+		editor.dispose()
+
+		// Balanced columns are laid out twice on the first run.
+		const columns = SECTION.replace("</w:sectPr>", '<w:cols w:num="2" w:space="720"/></w:sectPr>')
+		const balanced = await layout({
+			body: `${p("one")}${text}${p("two")}<w:p><w:pPr>${columns}</w:pPr></w:p>${p("after")}`,
+			section: SECTION.replace("<w:sectPr>", '<w:sectPr><w:type w:val="continuous"/>')
+		})
+
+		expect(balanced.pages.map(page => page.objectCount)).toEqual([0, 1])
 	})
 
 	it("places an object relative to its anchor's line and character", async () => {
@@ -1926,6 +2132,23 @@ describe("objects", () => {
 		expect(Math.max(...first.map(line => line.bottom))).toBeLessThanOrEqual(96 + 864 + 0.01)
 		expect(second[0]?.text).toBe("D")
 		expect(second[1]?.top).toBe(second[0]?.top)
+	})
+
+	it("starts the text beside a drop cap at the cap's top on a new page, whatever space lies between paragraphs", async () => {
+		const spaced = '<w:spacing w:before="240" w:after="200"/>'
+		const spacedCap = cap(72).replace("<w:pPr>", `<w:pPr>${spaced}`)
+
+		for (const above of [
+			lines(54) + p("above", spaced),
+			`<w:p><w:pPr>${spaced}</w:pPr><w:r><w:t>above</w:t><w:br w:type="page"/></w:r></w:p>`
+		]) {
+			const result = await layout({ body: above + spacedCap + p(words(120), spaced) })
+			const second = body(result, 1)
+
+			expect(second[0]?.text).toBe("D")
+			expect(second[0]?.top).toBe(96)
+			expect(second[1]?.top).toBe(96)
+		}
 	})
 
 	it("places a drop cap taller than the page at the top of an empty one", async () => {

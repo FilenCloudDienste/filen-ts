@@ -60,6 +60,7 @@ import { REF_SPAN, refItem, refPart, type LayoutEdits } from "./edits"
 import { documentPageColor } from "./pageColor"
 import { borderWidth, charGridOf, darkFill, modelAuthors, type DecorationTable, type RevisionMarks, type RunStyles } from "./styles"
 import type { LaidTables } from "./laidTables"
+import { textboxPlaces, type TextboxPlace } from "./textboxGeometry"
 import { TableLayout, type TableSnapshot } from "./table"
 import {
 	WARP,
@@ -144,6 +145,27 @@ export interface FootnoteSink {
 	// Reserves room for a note referenced on a line ending at `lineBottom`; false when the note does not fit
 	// above `limit` (unless `force`, which splits it to the next page).
 	add(story: number, lineBottom: number, limit: number, force: boolean): boolean
+}
+
+// The notes referenced in a frame, held while it is laid out: its place, and so theirs, is known only then.
+class FrameNotes implements FootnoteSink {
+	readonly reserved = 0
+	readonly split = false
+	readonly stories: number[] = []
+
+	mark(): number {
+		return this.stories.length
+	}
+
+	rollback(mark: number): void {
+		this.stories.length = Math.min(this.stories.length, mark)
+	}
+
+	add(story: number): boolean {
+		if (!this.stories.includes(story)) this.stories.push(story)
+
+		return true
+	}
 }
 
 // What an Area's page is until its owner assigns the page it lays out on. Every owner (the paginator, layoutBox,
@@ -621,6 +643,8 @@ interface Chain {
 	// The chain began with the rows that end this table (kept with the next, see TableLayout.keptRows): it moves
 	// back into the table, which takes back its own output.
 	table: TableLayout | undefined
+	// The box open above the chain's first paragraph (a copy), undefined for none.
+	box: BorderBox | undefined
 }
 
 // A chain carried over from an earlier area (a page break inside it): it can no longer move, it only keeps
@@ -638,7 +662,8 @@ const STALE_CHAIN: Chain = {
 	footnotes: 0,
 	notes: -1,
 	token: -1,
-	table: undefined
+	table: undefined,
+	box: undefined
 }
 
 // Text boxes nested deeper are left empty: a box anchored to a line or character is laid out again once its anchor
@@ -811,6 +836,10 @@ export class BlockFlow {
 	private source = -1
 	private token = -1
 	private areaPlaced = 0
+	// gap() dropped the space above the last paragraph asked for, and above the drop cap that opened the area: the
+	// paragraph beside the cap starts where it does.
+	private gapDropped = false
+	private capDropped = false
 	// Areas in a row where floats left no room for the pending paragraph.
 	private noRoom = 0
 	// Output and obstacles before the pending paragraph's anchored objects, to take them back when the
@@ -844,6 +873,8 @@ export class BlockFlow {
 	// pairs of pages back to that page and the block's index. An edit to that block or one before it may let
 	// the chain fit there again; blocks after it were never tried there.
 	private moves: number[] = []
+	// The open box's borders before the paragraph under way joined it.
+	private joinedBorders: ResolvedParagraphBorders | undefined = undefined
 	private box: BorderBox = { borders: undefined, shading: 0, left: 0, right: 0, top: 0, bottom: 0, joins: [], open: false }
 
 	constructor(engine: Engine, story: StoryContext, region: Region, suspendable: boolean) {
@@ -1116,7 +1147,8 @@ export class BlockFlow {
 		this.cursor.pendingMark = snapshot.pendingMark
 		this.cursor.hyphens = snapshot.hyphens
 		this.breakBeforeDone = snapshot.breakBeforeDone
-		this.floatsPlaced = true
+		// None yet for a paragraph a page break before moved here: it was only built on the page before.
+		this.floatsPlaced = snapshot.rows > 0
 		this.source = -1
 	}
 
@@ -1360,9 +1392,13 @@ export class BlockFlow {
 				if (kind === Item.PageNumber) own = undefined
 				else if (kind === Item.FieldSimple || (kind === Item.FieldChar && part.fieldCharType(item) === FieldCharType.Begin)) {
 					const field = kind === Item.FieldSimple ? (part.aux[item] ?? -1) : part.fieldOf(item)
-					const info = fieldInfo(field < 0 ? "" : part.fieldInstruction(field, view))
+					const instruction = field < 0 ? "" : part.fieldInstruction(field, view)
+					const info = fieldInfo(instruction)
 
 					if (info.kind !== FieldKind.PAGE) continue
+
+					// More than a number in a format: written anew for each page.
+					if (info.code !== undefined) return null
 
 					own = info.format
 				} else continue
@@ -1439,6 +1475,7 @@ export class BlockFlow {
 			this.token = area.token
 			this.y = area.top
 			this.areaPlaced = 0
+			this.capDropped = false
 			this.source = -1
 			this.box.open = false
 		}
@@ -1620,6 +1657,7 @@ export class BlockFlow {
 	// Saves the state at the start of a keep-with-next chain.
 	private startChain(area: Area): void {
 		const footnotes = area.footnotes
+		const box = this.box
 
 		this.chain = {
 			index: this.index,
@@ -1634,7 +1672,8 @@ export class BlockFlow {
 			footnotes: footnotes === null ? 0 : footnotes.mark(),
 			notes: this.noteRefs,
 			token: area.token,
-			table: undefined
+			table: undefined,
+			box: box.open ? { ...box, joins: box.joins.slice() } : undefined
 		}
 	}
 
@@ -1662,7 +1701,8 @@ export class BlockFlow {
 			footnotes: 0,
 			notes: -1,
 			token: area.token,
-			table
+			table,
+			box: undefined
 		}
 
 		return true
@@ -1730,6 +1770,12 @@ export class BlockFlow {
 		this.inParagraph = false
 		this.table = table
 		this.box.open = false
+
+		// The box above the chain stays here, drawn after the chain began at the latest: drawn again without it.
+		if (chain.box !== undefined) {
+			this.box = chain.box
+			this.closeBox(area)
+		}
 
 		return true
 	}
@@ -1911,6 +1957,9 @@ export class BlockFlow {
 			placed = page.text.lineCount - start
 		}
 
+		if (first && engine.recordMarks && placed > 0)
+			page.markPushed(this.source, (page.text.lineFloats[start * LINE_FLOATS] ?? top) - top)
+
 		if (status === LayoutStatus.NO_ROOM) {
 			this.noRoom++
 			this.copyCursor(cursor, this.saved)
@@ -1984,7 +2033,10 @@ export class BlockFlow {
 			area.empty = false
 			this.areaPlaced++
 			this.y = cursor.y
-			this.afterPlaced(area, start, placed, props)
+
+			if (!first && !this.box.open) this.continueBox(area, props, start)
+
+			this.afterPlaced(area, start, placed)
 
 			// The paragraph after a keep-with-next run has its first lines here (widow control keeps two): the
 			// run stays on this page.
@@ -2016,8 +2068,16 @@ export class BlockFlow {
 	// Takes back what a paragraph that placed no line here put into the area (anchored objects, text boxes,
 	// its source), so it starts over cleanly in the next one.
 	private withdraw(area: Area): void {
+		const box = this.box
+
 		this.inParagraph = false
-		this.box.open = false
+
+		// A box it joined stays open for the paragraphs already in it.
+		if (box.joins.length > 0) {
+			box.joins.pop()
+			box.borders = this.joinedBorders
+		} else box.open = false
+
 		this.engine.notes.forgetPageRefs(this.noteRefs)
 
 		if (this.floatsPlaced) {
@@ -2210,7 +2270,11 @@ export class BlockFlow {
 		const collapse = tuning.paragraphSpacing === "max" || (tuning.paragraphSpacing === "auto" && this.engine.compat.htmlSpacing)
 		const join = (a: number, b: number): number => (collapse ? Math.max(a, b) : a + b)
 
+		this.gapDropped = false
+
 		if (this.areaPlaced === 0) {
+			if (this.capDropped) return 0
+
 			if (area.breaks && area.empty) {
 				const compat = this.engine.compat
 				const afterBreaks =
@@ -2223,7 +2287,11 @@ export class BlockFlow {
 							? area.start !== AreaStart.DOCUMENT
 							: area.start === AreaStart.OVERFLOW && !this.breakBeforeDone
 
-				if (drop) return 0
+				if (drop) {
+					this.gapDropped = true
+
+					return 0
+				}
 			}
 
 			return this.hasPrevious && !area.empty ? join(after, own) : own
@@ -2307,7 +2375,7 @@ export class BlockFlow {
 		to.y = from.y
 	}
 
-	private afterPlaced(area: Area, start: number, placed: number, _props: ResolvedParagraphProps): void {
+	private afterPlaced(area: Area, start: number, placed: number): void {
 		const box = this.box
 		const text = area.page.text
 
@@ -2401,17 +2469,21 @@ export class BlockFlow {
 	// Lays out object `id`'s text box stories; `behind`: the box lies behind the body text.
 	private textboxes(area: Area, id: number, x: number, y: number, behind: boolean): void {
 		const engine = this.engine
+
+		if (engine.boxDepth >= MAX_BOX_DEPTH) return
+
+		for (const place of textboxPlaces(engine.model, engine.objects, id)) this.textbox(area, id, place, x, y, behind)
+	}
+
+	private textbox(area: Area, id: number, place: TextboxPlace, x: number, y: number, behind: boolean): void {
+		const engine = this.engine
 		const objects = engine.objects
-		const stories = objects.textboxes[id]
 		// An upright box in a section's sideways frame (Area.turn): its sides and the way its text runs as the page
 		// shows them, turned into the frame.
 		const sideways = area.turn !== 0
-		const insets = frameInsets(objects.insets[id] ?? NO_INSETS, area.turn, area.mirrored)
-
-		if (stories === undefined || engine.boxDepth >= MAX_BOX_DEPTH) return
-
+		const insets = frameInsets(place.insets, area.turn, area.mirrored)
 		const across = ((sideways ? objects.heights[id] : objects.widths[id]) ?? 0) - (insets[0] ?? 0) - (insets[2] ?? 0)
-		const vertical = objects.verticals[id]
+		const vertical = place.vertical
 		const turn = turnWithin(verticalTurn(vertical), area.turn)
 		const tall = ((sideways ? objects.widths[id] : objects.heights[id]) ?? 0) - (insets[1] ?? 0) - (insets[3] ?? 0)
 		// Sideways text runs along the box's height (layout/turns.ts).
@@ -2443,15 +2515,16 @@ export class BlockFlow {
 		const firstSource = area.page.sourceCount
 		const outer = engine.boxBehindText
 		// WordArt text runs across the page as laid out; sideways text is drawn straight (warpApproximation reports it).
-		const warp = verticalTurn(vertical) === 0 ? objects.warps[id] : undefined
-		const mark = turn === 0 && withFrame === null && warp === undefined ? undefined : area.page.mark(new OutputMark())
+		const warp = verticalTurn(vertical) === 0 ? place.warp : undefined
+		const mark =
+			turn === 0 && withFrame === null && warp === undefined && place.anchor === "t" ? undefined : area.page.mark(new OutputMark())
 		let top = boxTop
 
 		engine.boxBehindText = behind
 		engine.boxDepth++
 
 		try {
-			for (const index of stories) {
+			for (const index of place.stories) {
 				const story = engine.model.stories[index]
 
 				if (story === undefined) continue
@@ -2480,11 +2553,13 @@ export class BlockFlow {
 		}
 
 		const page = area.page
+		// The box's extent across its lines.
+		const room = turn === 0 || turn === 180 ? tall : across
+		let fitted = false
 
 		// The warp's fit, drawn through before the box's own turn.
 		if (warp !== undefined && mark !== undefined) {
 			const left = x + (insets[0] ?? 0)
-			const room = turn === 0 || turn === 180 ? tall : across
 			const table = engine.styles.table
 			const fit = fitTextWarp(
 				warp,
@@ -2502,7 +2577,18 @@ export class BlockFlow {
 				left,
 				boxTop
 			)
-			if (fit !== undefined) page.addTurn(WARP, left, boxTop, width, room, mark, 0, fit.matrix)
+
+			if (fit !== undefined) {
+				fitted = true
+				page.addTurn(WARP, left, boxTop, width, room, mark, 0, fit.matrix)
+			}
+		}
+
+		// Text anchored to the middle or bottom of its box takes the room left above it (a warp fits it to the box).
+		if (mark !== undefined && !fitted && place.anchor !== "t") {
+			const free = Math.max(0, room - (top - boxTop))
+
+			page.move(mark, null, 0, place.anchor === "b" ? free : free / 2)
 		}
 
 		if (mark !== undefined && withFrame !== null) {
@@ -2512,7 +2598,7 @@ export class BlockFlow {
 			if (leftToRight !== area.mirrored) page.mirrorSince(mark, boxTop, tall)
 		} else if (mark !== undefined && turn !== 0) {
 			if (upright) page.uprightSince(mark, engine.styles.table)
-			if (leftToRight) page.mirrorSince(mark, boxTop, turn === 180 ? tall : across)
+			if (leftToRight) page.mirrorSince(mark, boxTop, room)
 
 			page.addTurn(turn, x + (insets[0] ?? 0), boxTop, across, tall, mark)
 		}
@@ -2713,6 +2799,8 @@ export class BlockFlow {
 
 		this.furthest = Math.max(this.furthest, end - 1)
 
+		const noteRefs = engine.notes.pageRefCount
+
 		// The fonts the frame's text needs, loaded before it is laid out.
 		if (this.suspendable) {
 			for (let k = this.index; k < end; k++) {
@@ -2730,6 +2818,9 @@ export class BlockFlow {
 					this.darkFill
 				)
 			}
+
+			// Per-page note numbers are given again below, counting the notes of the frame's paragraphs before.
+			engine.notes.forgetPageRefs(noteRefs)
 
 			if (engine.styles.hasMissing) return FlowStatus.SUSPEND
 		}
@@ -2769,9 +2860,22 @@ export class BlockFlow {
 		box.empty = true
 		box.inTable = false
 		box.exclusions = null
-		box.footnotes = null
 		box.token = nextToken()
-		inner.run(box)
+
+		const footnotes = area.footnotes
+		const notes = new FrameNotes()
+		const pageNotes = engine.notes.pageNotes
+
+		if (footnotes !== null) {
+			box.footnotes = notes
+			engine.notes.pageNotes = () => pageNotes() + notes.stories.length
+		}
+
+		try {
+			inner.run(box)
+		} finally {
+			engine.notes.pageNotes = pageNotes
+		}
 
 		let width = box.width
 
@@ -2800,13 +2904,18 @@ export class BlockFlow {
 			(vAnchor === "text" ? undefined : alignWithin(frame.yAlign, vStart, vSize, height, pageFrame.odd)) ??
 			vStart + twips(frame.y ?? 0)
 
-		// Anchored to the text and not fitting below it: the frame starts on the next page.
+		// Anchored to the text and not fitting below it, or its notes not fitting: the frame starts on the next page. One
+		// placed on the page takes no room from the text, so its notes lie below the text above it.
+		const force = area.empty && this.areaPlaced === 0
+		const noteMark = footnotes?.mark() ?? 0
+
 		if (
-			vAnchor === "text" &&
-			y + height > area.bottom - (area.footnotes?.reserved ?? 0) + EPSILON &&
-			(!area.empty || this.areaPlaced > 0)
+			(vAnchor === "text" && !force && y + height > area.bottom - (footnotes?.reserved ?? 0) + EPSILON) ||
+			(footnotes !== null && !addNotes(footnotes, notes.stories, vAnchor === "text" ? y + height : this.y, area.bottom, force))
 		) {
 			page.rollback(mark)
+			footnotes?.rollback(noteMark)
+			engine.notes.forgetPageRefs(noteRefs)
 
 			return FlowStatus.OVERFLOW
 		}
@@ -2882,6 +2991,26 @@ export class BlockFlow {
 			return FlowStatus.OVERFLOW
 		}
 
+		const footnotes = area.footnotes
+
+		if (footnotes !== null) {
+			const { noteStories, noteEndnote } = this.built
+			const noteMark = footnotes.mark()
+			const stories: number[] = []
+
+			noteStories.forEach((story, k) => {
+				if (noteEndnote[k] === 1) engine.addEndnote(story)
+				else stories.push(story)
+			})
+
+			if (!addNotes(footnotes, stories, top + height, area.bottom, this.areaPlaced === 0 && area.empty)) {
+				footnotes.rollback(noteMark)
+				this.withdraw(area)
+
+				return FlowStatus.OVERFLOW
+			}
+		}
+
 		const space = twips(frame?.hSpace ?? 0)
 		const x = this.built.dropCap === "margin" ? area.left - width - space : area.left
 
@@ -2905,6 +3034,7 @@ export class BlockFlow {
 		if (this.built.dropCap === "drop" && area.exclusions !== null)
 			area.exclusions.add(x, top, x + width + space, top + height, Wrap.RIGHT)
 
+		this.capDropped = this.gapDropped
 		area.empty = false
 		this.inParagraph = false
 		this.index = this.groupEnd
@@ -2926,10 +3056,11 @@ export class BlockFlow {
 			box.borders === borders &&
 			box.shading === shading &&
 			(borders !== undefined || shading !== 0) &&
-			box.left === area.left + paragraphLeft(props) &&
-			box.right === area.left + area.width - paragraphRight(props)
+			box.left === this.boxLeft(area, props) &&
+			box.right === this.boxRight(area, props)
 		) {
 			box.joins.push(box.bottom)
+			this.joinedBorders = box.borders
 
 			return top
 		}
@@ -2941,21 +3072,47 @@ export class BlockFlow {
 		// The closed box's bottom border pushes this paragraph down.
 		top += this.y - before
 
-		if (borders === undefined && shading === 0) return top
+		return borders === undefined && shading === 0 ? top : this.startBox(area, props, shading, top)
+	}
+
+	// The sides of the paragraph's box: its text's, or with LayoutCompat.joinsBoxes, where the borders sit inside the
+	// indents, theirs.
+	private boxLeft(area: Area, props: ResolvedParagraphProps): number {
+		const inset = this.engine.compat.joinsBoxes ? borderInset(props.bidi ? props.borders?.end : props.borders?.start) : 0
+
+		return area.left + paragraphLeft(props) + inset
+	}
+
+	private boxRight(area: Area, props: ResolvedParagraphProps): number {
+		const inset = this.engine.compat.joinsBoxes ? borderInset(props.bidi ? props.borders?.start : props.borders?.end) : 0
+
+		return area.left + area.width - paragraphRight(props) - inset
+	}
+
+	// Opens the paragraph's box at `top`; returns where its text starts, below its top border.
+	private startBox(area: Area, props: ResolvedParagraphProps, shading: number, top: number): number {
+		const box = this.box
 
 		box.open = true
-		box.borders = borders
+		box.borders = props.borders
 		box.shading = shading
-		box.left = area.left + paragraphLeft(props)
-		box.right = area.left + area.width - paragraphRight(props)
+		box.left = this.boxLeft(area, props)
+		box.right = this.boxRight(area, props)
 		box.joins.length = 0
-
-		const topBorder = borders?.top
-
 		box.top = top
 		box.bottom = top
 
-		return topBorder === undefined ? top : top + borderWidth(topBorder) + points(topBorder.space)
+		return top + borderRoom(props.borders?.top)
+	}
+
+	// A paragraph goes on in this area, its first line here `line`: its box opens again around the lines, which stay
+	// where they are (the top border lies above them).
+	private continueBox(area: Area, props: ResolvedParagraphProps, line: number): void {
+		const shading = this.engine.decorations.shading(props.shading)
+
+		if (props.borders === undefined && shading === 0 && !this.engine.compat.joinsBoxes) return
+
+		this.startBox(area, props, shading, (area.page.text.lineFloats[line * LINE_FLOATS] ?? 0) - borderRoom(props.borders?.top))
 	}
 
 	// openBox for LayoutCompat.joinsBoxes: a paragraph joins the open box when its lines and text edges agree (the
@@ -2964,15 +3121,15 @@ export class BlockFlow {
 		const box = this.box
 		const borders = props.borders
 		const shading = this.engine.decorations.shading(props.shading)
-		// The box's edges are the text's: the borders sit inside the indents.
-		const left = area.left + paragraphLeft(props) + borderInset(props.bidi ? borders?.end : borders?.start)
-		const right = area.left + area.width - paragraphRight(props) - borderInset(props.bidi ? borders?.start : borders?.end)
+		const left = this.boxLeft(area, props)
+		const right = this.boxRight(area, props)
 
 		if (box.open && box.shading === shading && box.left === left && box.right === right && joinable(box.borders, borders)) {
 			// An empty box (no borders, no shading) draws nothing: its paragraphs stay blocks of their own.
 			if (box.borders === undefined && borders === undefined && shading === 0) top += this.startBlock(area)
 
 			box.joins.push(box.bottom)
+			this.joinedBorders = box.borders
 			box.borders = borders
 
 			return top
@@ -2984,18 +3141,7 @@ export class BlockFlow {
 		this.startBlock(area)
 		top += this.y - before
 
-		box.open = true
-		box.borders = borders
-		box.shading = shading
-		box.left = left
-		box.right = right
-		box.joins.length = 0
-		box.top = top
-		box.bottom = top
-
-		const topBorder = borders?.top
-
-		return topBorder === undefined ? top : top + borderWidth(topBorder) + points(topBorder.space)
+		return this.startBox(area, props, shading, top)
 	}
 
 	// A block of the body starts (see PageOutput.spreadText); below the area's first, it moves down by the area's
@@ -3060,6 +3206,11 @@ export class BlockFlow {
 	}
 }
 
+// Registers the notes `stories` referenced above `lineBottom` (FootnoteSink.add); false when one does not fit.
+function addNotes(footnotes: FootnoteSink, stories: readonly number[], lineBottom: number, limit: number, force: boolean): boolean {
+	return stories.every(story => footnotes.add(story, lineBottom, limit, force))
+}
+
 // Whether a paragraph's borders join the open box's (LayoutCompat.joinsBoxes): the same lines on every side, a border
 // that draws nothing counting as none unless it carries a shadow (which keeps neighbours apart), the same spacing at
 // the start and end, and no w:frame on the open box's bottom (style:join-border false).
@@ -3081,6 +3232,11 @@ function joinable(a: ResolvedParagraphBorders | undefined, b: ResolvedParagraphB
 	}
 
 	return same(a?.top, b?.top) && same(a?.bottom, b?.bottom) && line(a?.start) === line(b?.start) && line(a?.end) === line(b?.end)
+}
+
+// What a border takes between a box's edge and its text.
+function borderRoom(border: ResolvedBorder | undefined): number {
+	return border === undefined ? 0 : borderWidth(border) + points(border.space)
 }
 
 function paragraphLeft(props: ResolvedParagraphProps): number {
@@ -3318,8 +3474,6 @@ function onPageHorizontally(spec: FloatSpec): boolean {
 			return false
 	}
 }
-
-const NO_INSETS: readonly number[] = [0, 0, 0, 0]
 
 // The top plus the bottom of a section's sideways frame's text band: a frame mirrored across it (Area.mirrored)
 // draws content at y, `height` tall, at this minus y minus `height`.
