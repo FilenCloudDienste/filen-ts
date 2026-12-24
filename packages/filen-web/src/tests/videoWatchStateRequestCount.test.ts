@@ -403,7 +403,11 @@ interface Tab {
 	signOutElsewhere: () => void
 }
 
-function openTab({ account = ACCOUNT, kv = store.kv }: { account?: string; kv?: WatchStateKv } = {}): Tab {
+function openTab({
+	account = ACCOUNT,
+	kv = store.kv,
+	socketEpoch
+}: { account?: string; kv?: WatchStateKv; socketEpoch?: () => number | null } = {}): Tab {
 	let handlers: { hidden: () => void; signOut: () => void } | null = null
 	const engine = new WatchStateEngine({
 		kv,
@@ -413,6 +417,7 @@ function openTab({ account = ACCOUNT, kv = store.kv }: { account?: string; kv?: 
 			storage: () => storage,
 			random: () => jitter,
 			signOutPending: () => false,
+			...(socketEpoch === undefined ? {} : { socketEpoch }),
 			attach: next => {
 				handlers = next
 
@@ -557,6 +562,28 @@ describe("watch-state flush requests", () => {
 
 		expect(server.counts).toEqual({ getFile: 0, list: 1, download: 0, upload: 1, versions: 0, deletes: 0 })
 		expect(episodes.every(episode => server.headDoc().items[itemKey(episode.stableUuid)]?.w?.pl === true)).toBe(true)
+	})
+
+	it("reads the journal once and writes it in one transaction for an edit of many records", async () => {
+		const { engine } = openTab()
+		const known = movie()
+		const others = Array.from({ length: 5 }, () => hexUuid())
+
+		await engine.setSubtitleOffset({ stableUuid: known.stableUuid, subMs: 250 })
+
+		const single = [vi.spyOn(store.kv, "kvGetJson"), vi.spyOn(store.kv, "kvSetJson")]
+		const read = vi.spyOn(store.kv, "kvEntriesJson")
+		const write = vi.spyOn(store.kv, "kvSetManyJson")
+
+		// An id given twice is one record.
+		await engine.markWatched({ stableUuids: [known.stableUuid, ...others, known.stableUuid] })
+
+		expect(single.map(spy => spy.mock.calls.length)).toEqual([0, 0])
+		expect(read).toHaveBeenCalledTimes(1)
+		expect(write).toHaveBeenCalledTimes(1)
+		expect(journalRows()).toHaveLength(6)
+		// Built on the row already there.
+		expect(engine.getSnapshot().doc.items[itemKey(known.stableUuid)]).toMatchObject({ w: { pl: true }, o: { subMs: 250 } })
 	})
 
 	it("remembers a show's language under each of its season packs as one edit", async () => {
@@ -1047,6 +1074,145 @@ describe("watch-state sign-out", () => {
 	})
 })
 
+// A leader tab on an older build, without the batch write: each journal row takes `ms`, and the storage fails once
+// `failAfter` are written.
+function rowByRowKv(ms: number, failAfter = Infinity): WatchStateKv {
+	let written = 0
+
+	return {
+		...store.kv,
+		kvSetJson: async (key, value) => {
+			if (key.startsWith(JOURNAL_KV_PREFIX)) {
+				if (written >= failAfter) {
+					throw new Error("db rpc timeout: kvSet")
+				}
+
+				written++
+				await new Promise(resolve => {
+					setTimeout(resolve, ms)
+				})
+			}
+
+			await store.kv.kvSetJson(key, value)
+		},
+		kvSetManyJson: () => Promise.resolve(false)
+	}
+}
+
+// Whether each of `stableUuids` is watched in the file on the server.
+function savedAsWatched(stableUuids: readonly string[]): boolean {
+	const { items } = server.headDoc()
+
+	return stableUuids.every(stableUuid => items[itemKey(stableUuid)]?.w?.pl === true)
+}
+
+describe("watch-state journal writes that take long or fail", () => {
+	it("uploads all of a long series marked while its journal rows are still being written, once", async () => {
+		const { engine } = openTab({ kv: rowByRowKv(20) })
+		const stableUuids = Array.from({ length: 200 }, () => hexUuid())
+		const marked = engine.markWatched({ stableUuids })
+
+		await tick()
+
+		for (let elapsed = 0; elapsed < 10_000; elapsed += 500) {
+			await vi.advanceTimersByTimeAsync(500)
+			await tick()
+		}
+
+		await marked
+		await settle(engine)
+
+		expect(savedAsWatched(stableUuids)).toBe(true)
+		expect(server.counts.upload).toBe(1)
+		expect(engine.getSnapshot().dirty).toBe(false)
+		expect(journalRows()).toEqual([])
+	})
+
+	it("waits for a journal write that is still running before a sign-out's upload", async () => {
+		const { engine } = openTab({ kv: rowByRowKv(20) })
+		const stableUuids = Array.from({ length: 50 }, () => hexUuid())
+
+		await engine.open()
+
+		const marked = engine.markWatched({ stableUuids })
+
+		await tick()
+		await vi.advanceTimersByTimeAsync(200)
+
+		const executed = engine.executeNow()
+
+		for (let elapsed = 0; elapsed < 2_000; elapsed += 100) {
+			await vi.advanceTimersByTimeAsync(100)
+			await tick()
+		}
+
+		await Promise.all([marked, executed])
+
+		expect(savedAsWatched(stableUuids)).toBe(true)
+		expect(server.counts.upload).toBe(1)
+		expect(journalRows()).toEqual([])
+	})
+
+	it("shows and uploads the rows written before a storage failure", async () => {
+		const { engine } = openTab({ kv: rowByRowKv(20, 3) })
+		const stableUuids = Array.from({ length: 5 }, () => hexUuid())
+		const marked = engine.markWatched({ stableUuids }).then(
+			() => "resolved",
+			() => "rejected"
+		)
+
+		await tick()
+		await vi.advanceTimersByTimeAsync(100)
+		expect(await marked).toBe("rejected")
+		expect(Object.keys(engine.getSnapshot().doc.items)).toHaveLength(3)
+		await advance(2_000, engine)
+
+		expect(savedAsWatched(stableUuids.slice(0, 3))).toBe(true)
+		expect(Object.keys(engine.getSnapshot().doc.items)).toHaveLength(3)
+		expect(journalRows()).toEqual([])
+	})
+
+	it("writes no further row once a sign-out started elsewhere", async () => {
+		const { engine, signOutElsewhere } = openTab({ kv: rowByRowKv(20) })
+
+		await engine.open()
+
+		const marked = engine.markWatched({ stableUuids: Array.from({ length: 10 }, () => hexUuid()) })
+
+		await tick()
+		await vi.advanceTimersByTimeAsync(50)
+		signOutElsewhere()
+
+		const written = journalRows().length
+
+		await vi.advanceTimersByTimeAsync(1_000)
+		await marked
+
+		// The one under way lands.
+		expect(journalRows()).toHaveLength(written + 1)
+	})
+
+	it("tells the caller when a mark or a hide could not be saved, and settles all the same", async () => {
+		const failing = new Error("db rpc timeout: kvSet")
+		const { engine } = openTab({
+			kv: {
+				...store.kv,
+				kvSetJson: (key, value) => (key.startsWith(JOURNAL_KV_PREFIX) ? Promise.reject(failing) : store.kv.kvSetJson(key, value)),
+				kvSetManyJson: () => Promise.reject(failing)
+			}
+		})
+		const stableUuid = hexUuid()
+
+		await expect(engine.markWatched({ stableUuids: [stableUuid, hexUuid()] })).rejects.toBe(failing)
+		await expect(engine.markUnwatched({ stableUuids: [stableUuid] })).rejects.toBe(failing)
+		await expect(engine.hide({ stableUuid })).rejects.toBe(failing)
+		// Set by the player without waiting for the outcome.
+		await expect(engine.setSubtitleOffset({ stableUuid, subMs: 100 })).resolves.toBeUndefined()
+		await expect(engine.setSeriesLanguages({ seriesDirUuid: hexUuid(), audio: "jpn" })).resolves.toBeUndefined()
+		await expect(engine.idle()).resolves.toBeUndefined()
+	})
+})
+
 describe("watch-state local journal", () => {
 	it("merges the progress a page saved as it went away on the next open, and uploads it", async () => {
 		const item = movie()
@@ -1300,6 +1466,64 @@ describe("watch-state cleanup across lineages and restores", () => {
 
 		expect(server.counts).toMatchObject({ getFile: 0, list: 1, upload: 1 })
 		expect(Object.keys(server.headDoc().items)).toHaveLength(2)
+	})
+})
+
+describe("watch-state when another browser deletes versions", () => {
+	it("makes no request when its cached head is cleaned up after newer saves, and reads the newest on the next open", async () => {
+		const { engine } = openTab()
+		const theirs = movie()
+
+		await engine.open()
+		await engine.markWatched({ stableUuids: [movie().stableUuid] })
+		await advance(2_000, engine)
+
+		const cached = server.head()
+
+		if (cached === undefined) {
+			throw new Error("no head")
+		}
+
+		server.emit(foreignSaveOver(movie().stableUuid, (T0 + 5_000) * 1000))
+		server.emit(foreignSaveOver(theirs.stableUuid, (T0 + 6_000) * 1000))
+		server.reset()
+		// Sent for a deleted version just as for a deleted file.
+		server.event({ type: "fileDeletedPermanent", uuid: cached.uuid, stableUUID: cached.stableUUID })
+		await advance(60_000, engine)
+
+		expect(server.requests()).toBe(0)
+
+		await engine.open()
+		await settle(engine)
+
+		expect(server.counts).toEqual({ getFile: 0, list: 0, download: 1, upload: 0, versions: 0, deletes: 0 })
+		expect(engine.getSnapshot().doc.items[itemKey(theirs.stableUuid)]?.w?.pl).toBe(true)
+	})
+
+	it("still writes the state anew when its cached head was restored elsewhere and then deleted", async () => {
+		const { engine } = openTab()
+		const item = movie()
+
+		await engine.markWatched({ stableUuids: [item.stableUuid] })
+		await advance(2_000, engine)
+
+		const cached = server.lineage[0]
+
+		if (cached === undefined) {
+			throw new Error("no head")
+		}
+
+		const over = foreignSaveOver(movie().stableUuid, (T0 + 5_000) * 1000)
+
+		server.emit(over)
+		server.lineage.push({ ...cached })
+		server.event({ type: "fileArchiveRestored", currentUuid: over.uuid, file: cached.file })
+		server.reset()
+		server.deleteHeadPermanently()
+		await settle(engine)
+
+		expect(server.counts).toMatchObject({ getFile: 0, list: 1, upload: 1 })
+		expect(server.headDoc().items[itemKey(item.stableUuid)]?.w?.pl).toBe(true)
 	})
 })
 
@@ -1842,6 +2066,172 @@ describe("watch-state after a gap in the socket", () => {
 		expect(server.counts).toEqual({ getFile: 1, list: 1, download: 0, upload: 1, versions: 0, deletes: 0 })
 		expect(server.head()?.stableUUID).not.toBe(moved?.stableUUID)
 		expect(server.headDoc().items[itemKey(mine.stableUuid)]?.w?.pl).toBe(true)
+	})
+})
+
+describe("watch-state without a live socket", () => {
+	let socketEpoch: number | null
+
+	beforeEach(() => {
+		socketEpoch = null
+		// No version cleanup in the counts.
+		versioning = false
+	})
+
+	function connect(engine: WatchStateEngine, epoch: number): void {
+		socketEpoch = epoch
+		engine.socketConnected()
+	}
+
+	function drop(engine: WatchStateEngine): void {
+		socketEpoch = null
+		engine.loseHead()
+	}
+
+	async function cachedHead(engine: WatchStateEngine): Promise<string> {
+		const mine = movie().stableUuid
+
+		await engine.markWatched({ stableUuids: [mine] })
+		await advance(2_000, engine)
+
+		return mine
+	}
+
+	it("reads a save made after a lookup during the gap, on the first open after the socket returned", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+		const theirs = movie()
+
+		connect(engine, 1)
+		await engine.open()
+		await cachedHead(engine)
+
+		drop(engine)
+		server.reset()
+		await engine.open()
+		await settle(engine)
+		expect(server.counts).toMatchObject({ getFile: 1, download: 0 })
+
+		// Saved elsewhere before the socket is back: never announced here.
+		foreignSaveOver(theirs.stableUuid, (T0 + 5_000) * 1000)
+		connect(engine, 2)
+		server.reset()
+		await engine.open()
+		await settle(engine)
+
+		expect(server.counts).toEqual({ getFile: 1, list: 0, download: 1, upload: 0, versions: 0, deletes: 0 })
+		expect(engine.getSnapshot().doc.items[itemKey(theirs.stableUuid)]?.w?.pl).toBe(true)
+
+		// Looked up with the socket live: the next open costs nothing.
+		server.reset()
+		await engine.open()
+		await settle(engine)
+		expect(server.requests()).toBe(0)
+	})
+
+	it("doesn't vouch for a lookup that began during the gap and ended after it", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+
+		connect(engine, 1)
+		await engine.open()
+		await cachedHead(engine)
+		drop(engine)
+		server.headLookup = () => {
+			connect(engine, 2)
+
+			return undefined
+		}
+		await engine.open()
+		await settle(engine)
+		server.headLookup = null
+		server.reset()
+		await engine.open()
+		await settle(engine)
+
+		expect(server.counts).toMatchObject({ getFile: 1, download: 0 })
+	})
+
+	it("merges a save made after its own upload during the gap instead of replacing it", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+		const theirs = movie().stableUuid
+		const later = movie().stableUuid
+
+		connect(engine, 1)
+		await engine.open()
+
+		const mine = await cachedHead(engine)
+
+		drop(engine)
+		await engine.markWatched({ stableUuids: [movie().stableUuid] })
+		await advance(10_000, engine)
+		foreignSaveOver(theirs, (T0 + 15_000) * 1000)
+		connect(engine, 2)
+		server.reset()
+		await engine.markWatched({ stableUuids: [later] })
+		await advance(10_000, engine)
+
+		expect(server.counts).toEqual({ getFile: 1, list: 0, download: 1, upload: 1, versions: 0, deletes: 0 })
+		expect(savedAsWatched([mine, theirs, later])).toBe(true)
+	})
+
+	it("looks the head up on every open and flush of a page whose socket never connects", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+		const [first, second, later] = [movie().stableUuid, movie().stableUuid, movie().stableUuid]
+
+		await engine.open()
+		await cachedHead(engine)
+		foreignSaveOver(first, (T0 + 5_000) * 1000)
+		server.reset()
+		await engine.open()
+		await settle(engine)
+
+		expect(server.counts).toEqual({ getFile: 1, list: 0, download: 1, upload: 0, versions: 0, deletes: 0 })
+		expect(engine.getSnapshot().doc.items[itemKey(first)]?.w?.pl).toBe(true)
+
+		foreignSaveOver(second, (T0 + 6_000) * 1000)
+		server.reset()
+		await engine.markWatched({ stableUuids: [later] })
+		await advance(10_000, engine)
+
+		expect(server.counts).toEqual({ getFile: 1, list: 0, download: 1, upload: 1, versions: 0, deletes: 0 })
+		expect(savedAsWatched([first, second, later])).toBe(true)
+	})
+
+	it("downloads a head it can't use once, however often it is looked up", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+
+		await engine.open()
+		await cachedHead(engine)
+		server.put(new TextEncoder().encode(JSON.stringify({ v: 2, items: {}, series: {} })))
+		server.reset()
+
+		for (let i = 0; i < 3; i++) {
+			await engine.open()
+			await engine.markWatched({ stableUuids: [movie().stableUuid] })
+			await advance(10_000, engine)
+		}
+
+		expect(server.counts).toEqual({ getFile: 6, list: 0, download: 1, upload: 0, versions: 0, deletes: 0 })
+	})
+
+	it("takes a shared listing for its first look at a new browser's directory, then lists again", async () => {
+		const { engine } = openTab({ socketEpoch: () => socketEpoch })
+		const theirs = movie()
+
+		await engine.executeNow()
+		// The state file isn't there yet when the library configuration lists the directory.
+		server.sharedListing = { startedAt: performance.now(), files: [] }
+		await tick()
+		await engine.open()
+		await settle(engine)
+
+		expect(server.requests()).toBe(0)
+
+		foreignSaveOver(theirs.stableUuid, (T0 + 5_000) * 1000)
+		await engine.open()
+		await settle(engine)
+
+		expect(server.counts).toEqual({ getFile: 0, list: 1, download: 1, upload: 0, versions: 0, deletes: 0 })
+		expect(engine.getSnapshot().doc.items[itemKey(theirs.stableUuid)]?.w?.pl).toBe(true)
 	})
 })
 

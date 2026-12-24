@@ -111,6 +111,36 @@ describe("db.worker bulk kv ops", () => {
 		expect(await api.kvKeys("r.")).toEqual(["r.b", "r.c", "r.d", "r.e"])
 	})
 
+	it("kvSetMany writes and overwrites every row it is given, and the same again when it is replayed", async () => {
+		const entries: [string, string][] = [
+			["r.a", "1"],
+			["r.b", "2"]
+		]
+
+		await api.kvSet("r.a", "old")
+		await api.kvSetMany(entries)
+		await api.kvSetMany(entries)
+
+		expect(await api.kvEntries("r.")).toEqual(entries)
+	})
+
+	it("kvSetMany writes nothing when one row fails, and leaves the connection usable", async () => {
+		await api.kvSet("r.a", "old")
+
+		await expect(
+			(async () => {
+				await api.kvSetMany([
+					["r.a", "new"],
+					["r.b", null as unknown as string]
+				])
+			})()
+		).rejects.toThrow()
+
+		expect(await api.kvEntries("r.")).toEqual([["r.a", "old"]])
+		await api.kvSetMany([["r.b", "2"]])
+		expect(await api.kvGet("r.b")).toBe("2")
+	})
+
 	it("kvDeletePrefix drops every row under the prefix and leaves the rest", async () => {
 		await api.kvSet("rq.v3-a", "1")
 		await api.kvSet("rq.v2-b", "2")

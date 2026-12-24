@@ -143,6 +143,24 @@ export async function kvSetJson(key: string, value: unknown): Promise<void> {
 	await api.kvSet(key, stringifyEnvelope(value))
 }
 
+// Every row in one transaction and one round trip. False from a leader on an older build without it: nothing is
+// written, and the caller writes row by row.
+export async function kvSetManyJson(entries: readonly (readonly [string, unknown])[]): Promise<boolean> {
+	const { api } = await storage()
+
+	try {
+		await api.kvSetMany(entries.map(([key, value]): [string, string] => [key, stringifyEnvelope(value)]))
+
+		return true
+	} catch (e) {
+		if (isMissingStorageMethod(e)) {
+			return false
+		}
+
+		throw e
+	}
+}
+
 // No envelope on delete — the key is the only argument. The primitive already exists in the worker
 // layer; the adapter simply exposes it alongside get/set.
 export async function kvDelete(key: string): Promise<void> {

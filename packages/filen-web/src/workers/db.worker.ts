@@ -46,6 +46,8 @@ const DB_PATH = "/filen-web.sqlite3"
 // orphaning every existing database.
 const POOL_DIRECTORY = `.${POOL_NAME}`
 const POOL_FILES_DIRECTORY = ".opaque"
+// Files the pool holds at least: the database and its journal take two.
+const POOL_CAPACITY = 4
 
 // Waits between lock probes, ~3s in all.
 const POOL_RELEASE_BACKOFF_MS = [50, 100, 200, 400, 800, 1600] as const
@@ -79,10 +81,9 @@ async function probePool(): Promise<void> {
 
 // Right after a reload or a leader handoff, the previous document's db worker can still hold the pool's
 // sync access handles: they are released only when that worker is torn down, which can land after this
-// tab already holds the leader lock. Installing the pool then fails with NoModificationAllowedError, and
-// the library's failure cleanup (removeVfs) tries to delete the pool directory, so a transient lock is
-// waited out here rather than retried through the install. Only a dying holder can own the handles while
-// this tab holds the lock, so once the probe passes they stay free. Anything other than a lock conflict,
+// tab already holds the leader lock. Installing the pool then fails with NoModificationAllowedError, which
+// would fail the boot, so a transient lock is waited out here first. Only a dying holder can own the handles
+// while this tab holds the lock, so once the probe passes they stay free. Anything other than a lock conflict,
 // or one outlasting the budget, is left to the install to surface.
 async function waitForPoolRelease(): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
@@ -114,7 +115,15 @@ async function open(): Promise<void> {
 	const [sqlite3] = await Promise.all([sqlite3InitModule(), waitForPoolRelease()])
 
 	try {
-		pool = await sqlite3.installOpfsSAHPoolVfs({ name: POOL_NAME, directory: POOL_DIRECTORY, initialCapacity: 4 })
+		pool = await sqlite3.installOpfsSAHPoolVfs({
+			name: POOL_NAME,
+			directory: POOL_DIRECTORY,
+			initialCapacity: POOL_CAPACITY,
+			// By default the library deletes the pool, and the database in it, when any of its files fails to open once.
+			preserveOnInitFailure: true
+		})
+		// initialCapacity fills only an empty pool: a first install that failed partway left fewer files than needed.
+		await pool.reserveMinimumCapacity(POOL_CAPACITY)
 		db = connect(pool)
 	} catch (e) {
 		throw opfsUnavailableError(e)
@@ -252,6 +261,8 @@ function vacuum(): number {
 	return Math.max(0, before.fileBytes - dbStats().fileBytes)
 }
 
+const KV_UPSERT = "INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+
 const api = {
 	open,
 	wipe,
@@ -295,10 +306,25 @@ const api = {
 		return out
 	},
 	kvSet: (key: string, value: string): void => {
-		requireDb().exec({
-			sql: "INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-			bind: [key, value]
-		})
+		requireDb().exec({ sql: KV_UPSERT, bind: [key, value] })
+	},
+	// Every row in one transaction. Upserts, so running it again after a leader handover changes nothing.
+	kvSetMany: (entries: [string, string][]): void => {
+		const connection = requireDb()
+
+		connection.exec({ sql: "BEGIN" })
+
+		try {
+			for (const [key, value] of entries) {
+				connection.exec({ sql: KV_UPSERT, bind: [key, value] })
+			}
+
+			connection.exec({ sql: "COMMIT" })
+		} catch (e) {
+			connection.exec({ sql: "ROLLBACK" })
+
+			throw e
+		}
 	},
 	kvDelete: (key: string): void => {
 		requireDb().exec({ sql: "DELETE FROM kv WHERE key = ?", bind: [key] })

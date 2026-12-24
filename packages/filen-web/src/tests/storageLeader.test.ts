@@ -8,6 +8,7 @@ const worker = vi.hoisted(() => ({
 	release: vi.fn(),
 	open: { current: (): Promise<void> => Promise.resolve() },
 	kvGets: [] as string[],
+	kvSetManys: [] as unknown[][],
 	noteIndexPuts: [] as unknown[][]
 }))
 
@@ -28,6 +29,11 @@ vi.mock("comlink", () => {
 				worker.kvGets.push(key)
 
 				return Promise.resolve("from-leader")
+			},
+			kvSetMany: (...args: unknown[]) => {
+				worker.kvSetManys.push(args)
+
+				return Promise.resolve()
 			},
 			noteIndexPut: (...args: unknown[]) => {
 				worker.noteIndexPuts.push(args)
@@ -189,6 +195,7 @@ beforeEach(() => {
 	worker.release.mockClear()
 	worker.open.current = () => Promise.resolve()
 	worker.kvGets.length = 0
+	worker.kvSetManys.length = 0
 	worker.noteIndexPuts.length = 0
 	vi.stubGlobal("navigator", { locks })
 	vi.stubGlobal("BroadcastChannel", FakeChannel)
@@ -374,6 +381,18 @@ describe("follower RPC", () => {
 		await api.noteIndexPut("account", rows)
 
 		expect(worker.noteIndexPuts).toEqual([["account", rows]])
+	})
+
+	it("runs a follower's batch write on the leader's worker in one request", async () => {
+		const api = await follower()
+		const rows: [string, string][] = [
+			["a", "1"],
+			["b", "2"]
+		]
+
+		await api.kvSetMany(rows)
+
+		expect(worker.kvSetManys).toEqual([[rows]])
 	})
 
 	it("reaches dumpLogs on the leader", async () => {

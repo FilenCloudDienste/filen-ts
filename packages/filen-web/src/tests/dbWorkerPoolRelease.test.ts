@@ -69,6 +69,9 @@ class FakeDb {
 	}
 }
 
+// An install that worked: a pool already at its capacity.
+const installed = { OpfsSAHPoolDb: FakeDb, reserveMinimumCapacity: () => Promise.resolve(POOL_FILES) }
+
 let api: StorageApi
 
 beforeAll(async () => {
@@ -83,7 +86,7 @@ beforeEach(() => {
 	probes = 0
 	poolMissing = false
 	probeError = null
-	mocks.install.mockImplementation(() => Promise.resolve({ OpfsSAHPoolDb: FakeDb }))
+	mocks.install.mockImplementation(() => Promise.resolve(installed))
 })
 
 afterEach(() => {
@@ -110,7 +113,7 @@ describe("db.worker open", () => {
 		mocks.install.mockImplementation(() => {
 			probesBeforeInstall = probes
 
-			return Promise.resolve({ OpfsSAHPoolDb: FakeDb })
+			return Promise.resolve(installed)
 		})
 
 		expect(await open()).toBeNull()
@@ -129,6 +132,11 @@ describe("db.worker open", () => {
 		expect(error).toMatchObject({ name: "OpfsUnavailableError" })
 		expect(mocks.install).toHaveBeenCalledTimes(1)
 		expect(mocks.warn).toHaveBeenCalledTimes(6)
+	})
+
+	it("asks the library to keep the pool's files when an install fails", async () => {
+		expect(await open()).toBeNull()
+		expect(mocks.install).toHaveBeenCalledWith(expect.objectContaining({ preserveOnInitFailure: true }))
 	})
 
 	it("installs straight away on a first run, with no pool to wait for", async () => {

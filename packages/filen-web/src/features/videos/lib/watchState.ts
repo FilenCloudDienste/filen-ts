@@ -36,10 +36,11 @@ import { runOp } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
 import { createListenerSet } from "@/lib/listenerSet"
 import { registerSocketHandler } from "@/lib/sdk/socket"
+import { currentSocketEpoch, subscribeSocketLive } from "@/lib/sdk/socketSession"
 import { onSignOutPending, readSignOutPending } from "@/lib/signOutPending"
 import { onAuthBroadcast } from "@/lib/sdk/session"
 import { dotFilenSubdirUuid, findDotFilenSubdir, getDotFilenSubdir, noteDotFilenFile, onDotFilenSubdirForgotten } from "@/lib/dotFilen"
-import { kvDelete, kvDeleteIfAt, kvDeletePrefix, kvEntriesJson, kvGetJson, kvKeys, kvSetJson } from "@/lib/storage/adapter"
+import { kvDelete, kvDeleteIfAt, kvDeletePrefix, kvEntriesJson, kvGetJson, kvKeys, kvSetJson, kvSetManyJson } from "@/lib/storage/adapter"
 import { accountQueryGet } from "@/queries/account"
 import type { RecordStoreKv } from "@/features/videos/lib/recordStore.logic"
 import { versionAsFile } from "@/features/videos/lib/library.logic"
@@ -140,6 +141,7 @@ const EMPTY_SNAPSHOT: WatchStateSnapshot = {
 
 export interface WatchStateKv extends RecordStoreKv {
 	kvDeletePrefix: (prefix: string) => Promise<void>
+	kvSetManyJson: typeof kvSetManyJson
 }
 
 export interface WatchStateSdk {
@@ -167,6 +169,8 @@ export interface WatchStateHost {
 	versioningEnabled: () => boolean | undefined
 	storage: () => Storage | null
 	signOutPending: () => boolean
+	// The live socket session, null while none is there to report other devices' saves; absent = always live.
+	socketEpoch?: () => number | null
 	// Page hidden or going away; a sign-out started elsewhere. Returns the detach.
 	attach: (handlers: { hidden: () => void; signOut: () => void }) => () => void
 	channel: () => BroadcastChannel | null
@@ -192,11 +196,11 @@ interface Playback {
 	synced: { pos: number; at: number }
 }
 
-// The newest save from elsewhere not read yet: the tracking epoch when it was seen, and its order among the saves
-// seen (a head lookup started after it covers it).
+// The newest save from elsewhere not read yet: the tracking epoch when it was seen (null without a live socket), and
+// its order among the saves seen (a head lookup started after it covers it).
 interface RemoteSave {
 	file: SdkFile
-	epoch: number
+	epoch: number | null
 	seq: number
 }
 
@@ -281,8 +285,9 @@ export class WatchStateEngine {
 	private currentUuid: string | null = null
 	// Bumped whenever the socket can no longer vouch.
 	private epoch = 0
-	// The epoch a head lookup last completed in; -1 before the first. Another epoch = the next open looks it up again.
-	private headCheckedEpoch = -1
+	// The epoch a head lookup last completed in, null when it began without a live socket (or before the first). Another
+	// one than the current = the next open looks it up again.
+	private headCheckedEpoch: number | null = null
 	// Since when (performance.now()) the socket has vouched without a gap: a listing that started since misses no save
 	// the socket didn't report.
 	private vouchedSince = Number.POSITIVE_INFINITY
@@ -301,7 +306,7 @@ export class WatchStateEngine {
 	private held: SdkFile[] | null = null
 	private peerHeld: SdkFile[] | null = null
 	private peerHeldAt = 0
-	private peerEpoch = 0
+	private peerEpoch: number | null = null
 	private uploadToken: string | null = null
 
 	private timer: ReturnType<typeof setTimeout> | null = null
@@ -310,7 +315,7 @@ export class WatchStateEngine {
 	// Flushes running here, and the one trigger that arrived meanwhile (scheduled once they end).
 	private flushes = 0
 	private followUp: FlushReason | null = null
-	// Semantic changes made, and how many of them the last successful flush covered.
+	// Semantic changes journaled, and how many of them the last successful flush covered.
 	private semanticEdits = 0
 	private semanticSynced = 0
 	private lastHiddenAt = -Infinity
@@ -399,13 +404,13 @@ export class WatchStateEngine {
 				pos,
 				at: now
 			}
-			void this.track(this.journalProgress(playback, crossed))
+
+			const written = this.journalProgress(playback, crossed)
+
+			void this.track(crossed ? this.semanticEdit(written) : written)
 		}
 
 		if (crossed) {
-			this.semanticEdits++
-			this.schedule("semantic")
-
 			return
 		}
 
@@ -535,6 +540,7 @@ export class WatchStateEngine {
 		])
 	}
 
+	// Never rejects, unlike a mark or a hide: the player doesn't wait for it.
 	public setSubtitleOffset({ stableUuid, subMs }: { stableUuid: string; subMs: number }): Promise<void> {
 		const key = itemKey(stableUuid)
 
@@ -548,7 +554,7 @@ export class WatchStateEngine {
 						subMs
 					})
 			}
-		])
+		]).catch(() => undefined)
 	}
 
 	// An edited video was saved as a new version of the same file (rebasedEditRecord): its resume point follows the
@@ -573,14 +579,11 @@ export class WatchStateEngine {
 			}
 		])
 
-		this.semanticEdits++
-		this.schedule("semantic")
-
-		return this.track(written)
+		return this.track(this.semanticEdit(written))
 	}
 
 	// A series' audio and subtitle language (null subtitle = off); an omitted one is left as it is. Kept under each of
-	// its season packs too: the one its id comes from can be deleted.
+	// its season packs too: the one its id comes from can be deleted. Never rejects, like setSubtitleOffset.
 	public setSeriesLanguages({
 		seriesDirUuid,
 		seriesPacks = [],
@@ -617,7 +620,7 @@ export class WatchStateEngine {
 					return prefs ?? {}
 				}
 			}))
-		)
+		).catch(() => undefined)
 	}
 
 	// The Videos screen or the player opened: reads the newest save made elsewhere since (one download), and on the
@@ -700,6 +703,7 @@ export class WatchStateEngine {
 	// head cached yet (a new browser), the state file is found by listing `.filen/videos` when that directory exists.
 	private async checkHead(): Promise<void> {
 		const epoch = this.epoch
+		const liveEpoch = this.liveEpoch()
 		const seq = this.saveSeq
 		const head = this.head
 		let file: SdkFile | null
@@ -712,11 +716,11 @@ export class WatchStateEngine {
 				const dropped = this.dropRemoteSavesThrough(seq)
 
 				if (this.epoch === epoch && this.remoteSave === null) {
-					this.currentUuid = file.uuid
 					this.confirmedHead = { file, epoch }
 				}
 
-				this.headCheckedEpoch = epoch
+				this.vouch(file.uuid, liveEpoch)
+				this.headCheckedEpoch = liveEpoch
 
 				if (dropped) {
 					this.rebuild()
@@ -728,7 +732,7 @@ export class WatchStateEngine {
 			if (file === null) {
 				// The cached lineage is gone, which says nothing of a state file started elsewhere in a new one: a save the
 				// socket named stays for readLatestSave, and the next flush's listing finds any other.
-				this.headCheckedEpoch = epoch
+				this.headCheckedEpoch = liveEpoch
 
 				return
 			}
@@ -740,9 +744,14 @@ export class WatchStateEngine {
 					: await (this.sdk.listVideosDir?.(videosDir, this.vouchedSince) ?? this.sdk.listDirectory(videosDir))
 
 			file = listed?.find(isStateFileName) ?? null
+
+			// Nothing reports a save made since this listing: the next open takes only a later one.
+			if (liveEpoch === null) {
+				this.vouchedSince = performance.now()
+			}
 		}
 
-		this.headCheckedEpoch = epoch
+		this.headCheckedEpoch = liveEpoch
 
 		// Listed without a state file: nothing seen before the lookup is still the head.
 		if (file === null && this.dropRemoteSavesThrough(seq)) {
@@ -757,7 +766,7 @@ export class WatchStateEngine {
 		this.sdk.noteSystemFile(file.uuid)
 		this.remoteSave = {
 			file,
-			epoch,
+			epoch: liveEpoch,
 			seq: ++this.saveSeq
 		}
 	}
@@ -865,6 +874,11 @@ export class WatchStateEngine {
 				return
 
 			case "fileDeletedPermanent":
+				// Also sent for a deleted version: with a newer save named, the cached head is one another browser cleaned up.
+				if (this.remoteSave !== null && this.remoteSave.file.uuid !== inner.uuid) {
+					return
+				}
+
 				if (inner.uuid === this.head?.u && this.writable()) {
 					// The live file is gone for good (and its lineage left on an unlisted version): written anew now.
 					this.headGone = true
@@ -886,6 +900,25 @@ export class WatchStateEngine {
 		this.currentUuid = null
 		this.epoch++
 		this.vouchedSince = performance.now()
+	}
+
+	// Saves are reported again from now on. What was looked up without a live socket vouches for nothing, so there is no
+	// head to lose here, and a lookup still out keeps its result.
+	public socketConnected(): void {
+		this.vouchedSince = performance.now()
+	}
+
+	// The epoch a read of the head begun now can vouch in (vouch); null while no live socket would report a later save.
+	private liveEpoch(): number | null {
+		return this.host.socketEpoch?.() === null ? null : this.epoch
+	}
+
+	// The head as read by something that began in `epoch` (liveEpoch): trusted without a lookup until the socket names
+	// another or has a gap, unless either happened since.
+	private vouch(uuid: string, epoch: number | null): void {
+		if (epoch === this.epoch && this.remoteSave === null) {
+			this.currentUuid = uuid
+		}
 	}
 
 	// `.filen/videos` was trashed, moved or renamed: looked up again before the next upload.
@@ -1139,9 +1172,23 @@ export class WatchStateEngine {
 		}).doc
 	}
 
+	// The journal rows of `keys`, by record key: one read whatever their number.
+	private async journalRows(keys: readonly string[]): Promise<Map<string, RegisterRecord>> {
+		const [only] = keys
+
+		if (keys.length === 1 && only !== undefined) {
+			const row = await this.kv.kvGetJson(journalRowKey(only), journalRowSchema)
+
+			return new Map(row === null ? [] : [[only, row.r]])
+		}
+
+		const rows = await this.kv.kvEntriesJson(JOURNAL_KV_PREFIX, journalRowSchema)
+
+		return new Map(rows.map(([key, row]) => [key.slice(JOURNAL_KV_PREFIX.length), row.r]))
+	}
+
 	// Journal rows are read-modify-written under one lock across tabs, so two tabs never lose each other's register.
-	// `publish` false (progress only) updates no view: nothing shown depends on a position until it is synced, so
-	// neither this tab nor another renders for it.
+	// Several go in one transaction where the storage leader's build can (kvSetManyJson).
 	private async writeRecords(edits: readonly RecordEdit[], publish = true): Promise<void> {
 		if (!this.writable() || edits.length === 0) {
 			return
@@ -1149,26 +1196,53 @@ export class WatchStateEngine {
 
 		const written: [string, RegisterRecord][] = []
 
-		await navigator.locks.request(JOURNAL_LOCK, async () => {
-			for (const { key, edit } of edits) {
+		try {
+			await navigator.locks.request(JOURNAL_LOCK, async () => {
 				if (!this.writable()) {
 					return
 				}
 
-				const row = (await this.kv.kvGetJson(journalRowKey(key), journalRowSchema))?.r
-				const next = edit(this.recordDoc(key, row))
+				const rows = await this.journalRows(edits.map(({ key }) => key))
+				const changed = new Map<string, RegisterRecord>()
 
-				if (next === null || !this.writable()) {
-					continue
+				for (const { key, edit } of edits) {
+					const next = edit(this.recordDoc(key, changed.get(key) ?? rows.get(key)))
+
+					if (next !== null) {
+						changed.set(key, next)
+					}
 				}
 
-				await this.kv.kvSetJson(journalRowKey(key), {
-					r: next
-				})
-				written.push([key, next])
-			}
-		})
+				if (
+					changed.size > 1 &&
+					this.writable() &&
+					(await this.kv.kvSetManyJson([...changed].map(([key, r]) => [journalRowKey(key), { r }] as const)))
+				) {
+					written.push(...changed)
 
+					return
+				}
+
+				for (const [key, r] of changed) {
+					if (!this.writable()) {
+						return
+					}
+
+					await this.kv.kvSetJson(journalRowKey(key), {
+						r
+					})
+					written.push([key, r])
+				}
+			})
+		} finally {
+			// Also the rows written before one failed.
+			this.noteWritten(written, publish)
+		}
+	}
+
+	// `publish` false (progress only) updates no view: nothing shown depends on a position until it is synced, so
+	// neither this tab nor another renders for it.
+	private noteWritten(written: [string, RegisterRecord][], publish: boolean): void {
 		if (written.length === 0 || this.closed) {
 			return
 		}
@@ -1199,22 +1273,35 @@ export class WatchStateEngine {
 		await this.writeRecords(edits, publish)
 	}
 
+	// A change worth an upload of its own: counted and scheduled once its journal write has settled, since a flush before
+	// that finds only some of its rows, or none. Also after a failure, which can leave rows written.
+	private async semanticEdit(written: Promise<void>): Promise<void> {
+		try {
+			await written
+		} finally {
+			this.semanticEdits++
+			this.schedule("semantic")
+		}
+	}
+
+	// Rejects when the change couldn't be journaled, so the caller can say so.
 	private edit(edits: readonly { key: string; edit: DocEdit }[]): Promise<void> {
 		if (!this.writable()) {
 			return Promise.resolve()
 		}
 
-		const written = this.journal(
-			edits.map(({ key, edit }) => ({
-				key,
-				edit: doc => edit(doc, this.stamp())
-			}))
+		const written = this.semanticEdit(
+			this.journal(
+				edits.map(({ key, edit }) => ({
+					key,
+					edit: doc => edit(doc, this.stamp())
+				}))
+			)
 		)
 
-		this.semanticEdits++
-		this.schedule("semantic")
+		void this.track(written)
 
-		return this.track(written)
+		return written
 	}
 
 	// `final`: a completion or the end of playback, which the views show; a mere position update isn't.
@@ -1264,10 +1351,7 @@ export class WatchStateEngine {
 			return Promise.resolve()
 		}
 
-		this.semanticEdits++
-		this.schedule("semantic")
-
-		return this.track(this.journalProgress(playback, completion, true))
+		return this.track(this.semanticEdit(this.journalProgress(playback, completion, true)))
 	}
 
 	private async runExecuteNow(): Promise<void> {
@@ -1436,7 +1520,7 @@ export class WatchStateEngine {
 			case "flushing":
 				this.peerHeld = []
 				this.peerHeldAt = Date.now()
-				this.peerEpoch = this.epoch
+				this.peerEpoch = this.liveEpoch()
 
 				return
 
@@ -1454,13 +1538,8 @@ export class WatchStateEngine {
 				}
 
 				// The other tab's upload is the head unless a save came after it or the stream had a gap meanwhile.
-				if (
-					!this.settle(echoes, message.uuid) &&
-					message.uuid !== null &&
-					this.epoch === this.peerEpoch &&
-					this.remoteSave === null
-				) {
-					this.currentUuid = message.uuid
+				if (!this.settle(echoes, message.uuid) && message.uuid !== null) {
+					this.vouch(message.uuid, this.peerEpoch)
 				}
 
 				this.rebuild()
@@ -1509,7 +1588,7 @@ export class WatchStateEngine {
 		if (latest !== undefined) {
 			this.remoteSave = {
 				file: latest,
-				epoch: this.epoch,
+				epoch: this.liveEpoch(),
 				seq: ++this.saveSeq
 			}
 		}
@@ -1633,7 +1712,12 @@ export class WatchStateEngine {
 		}
 
 		this.abandonPeerFlush()
-		await this.reload()
+
+		// Edits journaled so far, which the read below covers. It waits for the journal writes already under way (a
+		// sign-out's flush right after a mark), so none is uploaded in part.
+		const semantic = this.semanticEdits
+
+		await navigator.locks.request(JOURNAL_LOCK, () => this.reload())
 
 		const meta = this.meta
 
@@ -1657,9 +1741,12 @@ export class WatchStateEngine {
 				return
 			}
 
-			if (!(await this.sync(new Map(this.rows), meta, reason))) {
+			if (!(await this.sync(new Map(this.rows), meta, reason, semantic))) {
 				return
 			}
+		} else {
+			// An earlier flush took those edits along.
+			this.semanticSynced = Math.max(this.semanticSynced, semantic)
 		}
 
 		if (this.pruneDue) {
@@ -1673,9 +1760,13 @@ export class WatchStateEngine {
 
 	// One flush: merge the journal into the head, upload if that adds anything, drop the rows it covered. False
 	// when it failed (the rows stay; retried after the backoff).
-	private async sync(rows: ReadonlyMap<string, RegisterRecord>, meta: WatchMeta, reason: FlushReason): Promise<boolean> {
-		const epoch = this.epoch
-		const semantic = this.semanticEdits
+	private async sync(
+		rows: ReadonlyMap<string, RegisterRecord>,
+		meta: WatchMeta,
+		reason: FlushReason,
+		semantic: number
+	): Promise<boolean> {
+		const epoch = this.liveEpoch()
 		const now = Date.now()
 		const playback = this.playback
 
@@ -1745,8 +1836,8 @@ export class WatchStateEngine {
 			await this.consume(rows)
 			await this.saveMeta(patch)
 
-			if (ref !== null && this.epoch === epoch && this.remoteSave === null) {
-				this.currentUuid = ref.uuid
+			if (ref !== null) {
+				this.vouch(ref.uuid, epoch)
 			}
 
 			this.semanticSynced = Math.max(this.semanticSynced, semantic)
@@ -1812,7 +1903,7 @@ export class WatchStateEngine {
 
 	// The head's document, read only when its uuid changed since the cached copy. Null when the head can't be used
 	// (a newer schema, or unreadable with no readable version): it is never overwritten as if it were empty.
-	private async resolveRemote(epoch: number): Promise<Remote | null> {
+	private async resolveRemote(epoch: number | null): Promise<Remote | null> {
 		const head = this.head
 
 		if (this.blockedHead !== null && this.blockedHead === this.currentUuid) {
@@ -1892,16 +1983,15 @@ export class WatchStateEngine {
 			}
 		}
 
-		const read = await this.readHeadDoc(file)
+		// Found unusable before: its content never changes.
+		const read = file.uuid === this.blockedHead ? null : await this.readHeadDoc(file)
 
 		this.dropRemoteSavesThrough(seq)
 
 		if (read === null) {
 			this.blockedHead = file.uuid
 
-			if (this.epoch === epoch) {
-				this.currentUuid = file.uuid
-			}
+			this.vouch(file.uuid, epoch)
 
 			return null
 		}
@@ -2046,7 +2136,7 @@ export class WatchStateEngine {
 			return
 		}
 
-		if (save.file.uuid === this.head?.u || this.ownUuids.has(save.file.uuid)) {
+		if (save.file.uuid === this.head?.u || save.file.uuid === this.blockedHead || this.ownUuids.has(save.file.uuid)) {
 			this.remoteSave = null
 			this.rebuild()
 
@@ -2076,6 +2166,10 @@ export class WatchStateEngine {
 			this.remoteSave = null
 		}
 
+		if (!parsed.ok && parsed.reason === "unsupportedVersion") {
+			this.blockedHead = save.file.uuid
+		}
+
 		const ref = refOf(save.file)
 
 		// An unreadable save is left to the next flush's head lookup.
@@ -2095,9 +2189,7 @@ export class WatchStateEngine {
 			hg: this.headGen
 		})
 
-		if (this.epoch === save.epoch && this.remoteSave === null) {
-			this.currentUuid = ref.uuid
-		}
+		this.vouch(ref.uuid, save.epoch)
 
 		if (missing.length > 0) {
 			await this.writeRecords(
@@ -2201,6 +2293,7 @@ export class WatchStateEngine {
 		}
 
 		const epoch = this.epoch
+		const liveEpoch = this.liveEpoch()
 		const confirmed = this.confirmedHead
 
 		this.confirmedHead = null
@@ -2211,7 +2304,7 @@ export class WatchStateEngine {
 				confirmed?.epoch === epoch &&
 				confirmed.file.uuid === head.u &&
 				confirmed.file.stableUUID === stable &&
-				this.currentUuid === head.u &&
+				(this.currentUuid ?? head.u) === head.u &&
 				this.remoteSave === null
 					? confirmed.file
 					: await this.liveHead(stable)
@@ -2220,8 +2313,8 @@ export class WatchStateEngine {
 				return
 			}
 
-			if (live.uuid === head.u && this.epoch === epoch && this.remoteSave === null) {
-				this.currentUuid = live.uuid
+			if (live.uuid === head.u && live !== confirmed?.file) {
+				this.vouch(live.uuid, liveEpoch)
 			}
 
 			const lastOwn = meta.own.at(-1)?.[0]
@@ -2314,7 +2407,8 @@ const kv: WatchStateKv = {
 	kvEntriesJson,
 	kvDelete,
 	kvDeletePrefix,
-	kvDeleteIfAt: entries => kvDeleteIfAt(entries)
+	kvDeleteIfAt: entries => kvDeleteIfAt(entries),
+	kvSetManyJson: entries => kvSetManyJson(entries)
 }
 
 export const watchState = new WatchStateEngine({
@@ -2354,6 +2448,7 @@ export const watchState = new WatchStateEngine({
 		versioningEnabled: () => accountQueryGet()?.versioningEnabled,
 		storage: pageStorage,
 		signOutPending: readSignOutPending,
+		socketEpoch: currentSocketEpoch,
 		attach: ({ hidden, signOut }) => {
 			const onVisibility = (): void => {
 				if (document.visibilityState === "hidden") {
@@ -2390,8 +2485,12 @@ export function registerWatchStateSocketHandlers(): () => void {
 	const unregisterMalformed = registerSocketHandler("driveMalformed", () => {
 		watchState.loseHead()
 	})
-	const unregisterReconnecting = registerSocketHandler("reconnecting", () => {
-		watchState.loseHead()
+	const unsubscribeLive = subscribeSocketLive(live => {
+		if (live) {
+			watchState.socketConnected()
+		} else {
+			watchState.loseHead()
+		}
 	})
 	const unforget = onDotFilenSubdirForgotten(VIDEOS_DIR_NAME, () => {
 		watchState.forgetDirectory()
@@ -2400,7 +2499,7 @@ export function registerWatchStateSocketHandlers(): () => void {
 	return () => {
 		unregisterDrive()
 		unregisterMalformed()
-		unregisterReconnecting()
+		unsubscribeLive()
 		unforget()
 	}
 }

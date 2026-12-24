@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { type } from "arktype"
-import { kvClear, kvDeleteIfAt, kvEntriesJson, kvEntriesJsonInSlices, kvGetJson, kvHas, kvSetJson } from "@/lib/storage/adapter"
+import {
+	kvClear,
+	kvDeleteIfAt,
+	kvEntriesJson,
+	kvEntriesJsonInSlices,
+	kvGetJson,
+	kvHas,
+	kvSetJson,
+	kvSetManyJson
+} from "@/lib/storage/adapter"
 import { log } from "@/lib/log"
 
 // node vitest cannot provide navigator.locks/BroadcastChannel/real workers (leader.ts's actual
@@ -14,6 +23,13 @@ const { fakeStore, fakeApi } = vi.hoisted(() => {
 		kvGet: (key: string) => Promise.resolve(fakeStore.get(key) ?? null),
 		kvSet: (key: string, value: string) => {
 			fakeStore.set(key, value)
+			return Promise.resolve()
+		},
+		kvSetMany: (entries: [string, string][]) => {
+			for (const [key, value] of entries) {
+				fakeStore.set(key, value)
+			}
+
 			return Promise.resolve()
 		},
 		kvDelete: (key: string) => {
@@ -215,6 +231,33 @@ describe("storage adapter (Map-backed fake StorageApi)", () => {
 
 		await expect(kvClear()).rejects.toBe(timeout)
 		expect(deletePrefix).toHaveBeenCalledTimes(1)
+		expect(fakeStore.size).toBe(0)
+	})
+
+	it("kvSetManyJson writes every row in one call, enveloped like kvSetJson", async () => {
+		const single = vi.spyOn(fakeApi, "kvSet")
+
+		await expect(
+			kvSetManyJson([
+				["r.a", { n: 1n }],
+				["r.b", { n: 2n }]
+			])
+		).resolves.toBe(true)
+
+		expect(single).not.toHaveBeenCalled()
+		await expect(kvGetJson("r.a", type({ n: "bigint" }))).resolves.toEqual({ n: 1n })
+		await expect(kvGetJson("r.b", type({ n: "bigint" }))).resolves.toEqual({ n: 2n })
+	})
+
+	it("kvSetManyJson answers false for a leader on an older build without kvSetMany, and passes on any other failure", async () => {
+		const many = vi.spyOn(fakeApi, "kvSetMany").mockRejectedValue(new TypeError("unknown method kvSetMany"))
+
+		await expect(kvSetManyJson([["r.a", { n: 1n }]])).resolves.toBe(false)
+
+		const timeout = new Error("db rpc timeout: kvSetMany")
+
+		many.mockRejectedValue(timeout)
+		await expect(kvSetManyJson([["r.a", { n: 1n }]])).rejects.toBe(timeout)
 		expect(fakeStore.size).toBe(0)
 	})
 

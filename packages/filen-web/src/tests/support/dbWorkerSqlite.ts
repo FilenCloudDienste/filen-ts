@@ -22,7 +22,14 @@ export function memorySqliteModule(
 				}
 			}
 
-			return { installOpfsSAHPoolVfs: () => Promise.resolve({ OpfsSAHPoolDb: MemoryDb, wipeFiles }) }
+			return {
+				installOpfsSAHPoolVfs: () =>
+					Promise.resolve({
+						OpfsSAHPoolDb: MemoryDb,
+						wipeFiles,
+						reserveMinimumCapacity: (capacity: number) => Promise.resolve(capacity)
+					})
+			}
 		}
 	}
 }

@@ -76,6 +76,7 @@ const STORAGE_METHODS = [
 	"open",
 	"kvGet",
 	"kvSet",
+	"kvSetMany",
 	"kvDelete",
 	"kvKeys",
 	"kvEntries",

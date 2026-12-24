@@ -40,6 +40,8 @@ import { registerGeneralSocketHandlers, handleGeneralEvent } from "@/features/sh
 import { registerNoteSocketHandlers, handleNoteEvent } from "@/features/notes/lib/socketHandlers"
 import { registerChatSocketHandlers, handleChatEvent, handleReconnecting, handleAuthSuccess } from "@/features/chats/lib/socketHandlers"
 import { registerContactSocketHandlers, handleContactEvent } from "@/features/contacts/lib/socketHandlers"
+import { registerWatchStateSocketHandlers, watchState } from "@/features/videos/lib/watchState"
+import { socketAuthenticated, socketDropped } from "@/lib/sdk/socketSession"
 import { forgetDirectoryRootChains, registerDirectoryRootSocketHandlers } from "@/lib/directoryRoots"
 
 // The domain that subscribes exactly one category.
@@ -135,6 +137,30 @@ describe("socket handler registration", () => {
 		off()
 
 		expect(unregister).toHaveBeenCalledTimes(4)
+	})
+
+	// A socket that is refused or never connects sends no "reconnecting", so the watch state follows whether it is live.
+	it("subscribes the watch state to drive events and to the socket going live or down, and releases both", () => {
+		const connected = vi.spyOn(watchState, "socketConnected")
+		const lost = vi.spyOn(watchState, "loseHead")
+		const off = registerWatchStateSocketHandlers()
+
+		expect(registerSocketHandler.mock.calls).toEqual([
+			["drive", expect.any(Function)],
+			["driveMalformed", expect.any(Function)]
+		])
+
+		socketAuthenticated()
+		expect([connected.mock.calls.length, lost.mock.calls.length]).toEqual([1, 0])
+		socketDropped()
+		expect([connected.mock.calls.length, lost.mock.calls.length]).toEqual([1, 1])
+
+		off()
+		socketAuthenticated()
+		socketDropped()
+
+		expect(unregister).toHaveBeenCalledTimes(2)
+		expect([connected.mock.calls.length, lost.mock.calls.length]).toEqual([1, 1])
 	})
 
 	// Connection-lifecycle categories are shared by design: every domain that caches socket-fed data

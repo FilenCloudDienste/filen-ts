@@ -1,8 +1,13 @@
 import type { RecordStoreKv } from "@/features/videos/lib/recordStore.logic"
+import type { kvSetManyJson } from "@/lib/storage/adapter"
 import { decodeValue } from "@/lib/storage/decode"
 
 // An in-memory kv with the adapter's semantics: absent and schema-invalid rows read as null.
-export function memoryKv(): { kv: RecordStoreKv; rows: Map<string, unknown>; reads: () => number } {
+export function memoryKv(): {
+	kv: RecordStoreKv & { kvSetManyJson: typeof kvSetManyJson }
+	rows: Map<string, unknown>
+	reads: () => number
+} {
 	const rows = new Map<string, unknown>()
 	let reads = 0
 
@@ -19,6 +24,13 @@ export function memoryKv(): { kv: RecordStoreKv; rows: Map<string, unknown>; rea
 				rows.set(key, value)
 
 				return Promise.resolve()
+			},
+			kvSetManyJson: entries => {
+				for (const [key, value] of entries) {
+					rows.set(key, value)
+				}
+
+				return Promise.resolve(true)
 			},
 			kvKeys: prefix => Promise.resolve([...rows.keys()].filter(key => key.startsWith(prefix))),
 			kvEntriesJson: (prefix, schema) =>
