@@ -33,9 +33,12 @@ import { BUILTIN_NUMBER_FORMATS } from "../model/styles"
 import type { SheetStore } from "../model/store"
 import { CellKind, type XlsxWorkbookModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
-import { slicerSource } from "../refs/parts"
+import { setPivotSourceRef, slicerSource } from "../refs/parts"
 import { refState } from "../refs/state"
 import { lastSegment } from "../refs/plan"
+import { drawnSlicerCaches, parsedPart } from "../slicers/drawn"
+import { SLICER_CACHE_TYPE, TIMELINE_CACHE_TYPE, readSlicerCache, type SlicerCacheRecord } from "../slicers/parts"
+import { removeSlicerCaches } from "../slicers/unshown"
 import { rootTag } from "../write/markup"
 import { relationshipType } from "../write/namespaces"
 import { boundPrefix } from "../write/workbook"
@@ -57,9 +60,23 @@ import {
 	withCache,
 	withDateFilters,
 	type PivotCacheField,
+	type PivotDefinition,
 	type PivotLocation
 } from "./parts"
-import { cacheRelation, keptCacheKeys, openPivot, partBytes, readSource, relationshipsOf, resolveSource, sheetTables } from "./open"
+import {
+	cacheRelation,
+	gainedItems,
+	keptCacheKeys,
+	openPivot,
+	othersHidden,
+	partBytes,
+	readSource,
+	refreshedHidden,
+	relationshipsOf,
+	resolveSource,
+	sheetTables,
+	type Source
+} from "./open"
 import { loadPivotDirectory, pivotEntries, setPivotEntries, type PivotEntry } from "./directory"
 import { onPivotsMoved, onPivotsRemoved, type PivotMove, type PivotRemoved } from "./moves"
 import { PIVOT_LIST_ITEMS, type SheetPivotArea, type SheetPivotInfo, type SheetPivotLayout } from "./protocol"
@@ -80,11 +97,52 @@ function refused(refusal: SheetRefusal): { readonly refused: SheetRefusal } {
 
 // --- The sheets' tables ---
 
+// The source the last edit laid a table out from, for the field list read after it. `before`: the state the edit ran on;
+// `edited`: the one it made, null until the session has recorded it.
+interface HeldSource {
+	readonly part: string
+	readonly source: Source
+	readonly before: number
+	readonly edited: number | null
+}
+
 class PivotIndex {
 	private readonly sheets = new Map<SheetId, readonly SheetPivotArea[]>()
 	private readonly loading = new Map<SheetId, Promise<readonly SheetPivotArea[]>>()
 	// The field list's last answer, while nothing changed.
 	cached: { readonly part: string; readonly edited: number; readonly info: SheetPivotInfo } | null = null
+	private held: HeldSource | null = null
+
+	hold(part: string, source: Source, before: number): void {
+		this.held = { part, source, before, edited: null }
+	}
+
+	// What was read before may no longer be what the workbook holds.
+	forget(): void {
+		this.cached = null
+		this.held = null
+	}
+
+	// The session shows the state `edited`, `ranges` changed since it last did: the source held is the one of the edit
+	// that made that state, and goes with any other or when its cells changed too.
+	shown(edited: number, ranges: ReadonlyMap<SheetId, readonly SheetRange[]>): void {
+		const { held } = this
+
+		if (held === null) return
+
+		const { source } = held
+		const made = held.edited ?? (edited === held.before ? null : edited)
+
+		if ((made !== null && made !== edited) || ranges.get(source.sheet)?.some(range => overlaps(range, source.ref)) === true)
+			this.held = null
+		else this.held = { ...held, edited: made }
+	}
+
+	source(part: string, edited: number): Source | null {
+		const { held } = this
+
+		return held !== null && held.edited === edited && partKey(held.part) === partKey(part) ? held.source : null
+	}
 
 	get(sheet: SheetId): readonly SheetPivotArea[] | undefined {
 		return this.sheets.get(sheet)
@@ -116,7 +174,7 @@ class PivotIndex {
 		const areas = this.sheets.get(sheet)
 		const keys = new Set(tables.map(table => partKey(table.part)))
 
-		this.cached = null
+		this.forget()
 
 		if (areas !== undefined)
 			this.sheets.set(
@@ -125,7 +183,7 @@ class PivotIndex {
 			)
 
 		return () => {
-			this.cached = null
+			this.forget()
 
 			if (areas !== undefined) {
 				this.sheets.set(sheet, areas)
@@ -205,14 +263,14 @@ async function readAreas(document: XlsxDocument, sheet: SheetId): Promise<readon
 	return areas
 }
 
-function sourceText(source: { readonly sheetName: string; readonly range: SheetRange; readonly name: string | null }): string {
+function sourceText(source: Pick<Source, "sheetName" | "ref" | "name">): string {
 	if (source.name !== null) return source.name
 
 	return referenceText(
 		{
 			kind: "cell",
 			range: true,
-			...source.range,
+			...source.ref,
 			startRowAbs: true,
 			startColAbs: true,
 			endRowAbs: true,
@@ -283,41 +341,69 @@ function fieldKey(name: string): string {
 	return name.trim().toLowerCase()
 }
 
-// The field of `to` named as `from`'s field; -1 for none.
-function sameField(from: readonly string[], field: number, to: readonly string[]): number {
-	const name = from[field]
+// Where each field of `from` is in `to`, by its name; -1 for one it lacks. `renamed`: a field whose name is gone is the one
+// in its place under a new name, when there are as many fields as before.
+function fieldPlaces(from: readonly string[], to: readonly string[], renamed: boolean): readonly number[] {
+	const before = from.map(fieldKey)
+	const after = to.map(fieldKey)
 
-	if (name === undefined) return -1
+	if (before.length === after.length && before.every((name, field) => name === after[field])) return before.map((_, field) => field)
 
-	const key = fieldKey(name)
+	return before.map((name, field) => {
+		const found = after.indexOf(name)
 
-	return to.findIndex(candidate => fieldKey(candidate) === key)
+		return found < 0 && renamed && before.length === after.length && !before.includes(after[field] ?? "") ? field : found
+	})
 }
 
-// A table's own field settings over another source's fields: each field by its name, those it lacks left out.
-function renamedBase(layout: PivotLayout, from: readonly string[], to: readonly string[]): PivotLayout {
-	const map = (field: number): number => sameField(from, field, to)
-	const noSubtotals = new Set<number>()
-	const fieldCaptions = new Map<number, string>()
-
-	for (const field of layout.noSubtotals) if (map(field) >= 0) noSubtotals.add(map(field))
-	for (const [field, caption] of layout.fieldCaptions ?? []) if (map(field) >= 0) fieldCaptions.set(map(field), caption)
-
-	return { ...layout, noSubtotals, fieldCaptions }
-}
-
-// A layout over another source's fields: each field by its name.
-function renamedLayout(layout: SheetPivotLayout, from: readonly string[], to: readonly string[]): SheetPivotLayout {
-	const map = (field: number): number => sameField(from, field, to)
+// A table's own field settings over another source's fields: each field at its place there, those it lacks left out.
+function placedBase(layout: PivotLayout, places: readonly number[]): PivotLayout {
+	const place = (field: number): number => places[field] ?? -1
 
 	return {
-		rows: layout.rows.map(map),
-		cols: layout.cols.map(map),
-		filters: layout.filters.map(map),
-		values: layout.values.map(value => ({ ...value, field: map(value.field) })),
-		hidden: layout.hidden.map(entry => ({ ...entry, field: map(entry.field) })),
-		...(layout.compact !== undefined && { compact: layout.compact })
+		...layout,
+		noSubtotals: new Set([...layout.noSubtotals].map(place).filter(field => field >= 0)),
+		fieldCaptions: new Map(
+			[...(layout.fieldCaptions ?? [])].flatMap(([field, caption]) => (place(field) < 0 ? [] : ([[place(field), caption]] as const)))
+		)
 	}
+}
+
+// A layout over another source's fields: each field at its place there, those it lacks left out.
+function placedLayout<T extends SheetPivotLayout>(layout: T, places: readonly number[]): T {
+	const place = (field: number): number => places[field] ?? -1
+	const placed = (fields: readonly number[]): number[] => fields.map(place).filter(field => field >= 0)
+
+	return {
+		...layout,
+		rows: placed(layout.rows),
+		cols: placed(layout.cols),
+		filters: placed(layout.filters),
+		values: layout.values.flatMap(value => (place(value.field) < 0 ? [] : [{ ...value, field: place(value.field) }])),
+		hidden: layout.hidden.flatMap(entry => (place(entry.field) < 0 ? [] : [{ ...entry, field: place(entry.field) }]))
+	}
+}
+
+// The field names a table's field list indexes: its source's as they now are, else (it cannot be read) its cache's.
+function listedNames(definition: PivotDefinition, source: Source | SheetRefusal): readonly string[] {
+	return "reason" in source ? definition.fieldNames : source.table.fields.map(field => field.name)
+}
+
+// Whether a source read before an edit wrote `covered` on `sheet` reads the same after it: its cells are no formulas'
+// results and the edit neither wrote in the range asked for nor may have moved where the sheet's columns end, which cuts it.
+function readsSame(document: XlsxDocument, source: Source, asked: SheetRange, sheet: SheetId, covered: readonly SheetRange[]): boolean {
+	const { ref } = source
+
+	if (source.sheet === sheet && (asked.endCol > ref.endCol || covered.some(written => overlaps(written, ref)))) return false
+
+	const store = document.model(source.sheet)?.store as SheetStore | undefined
+	let formulas = store === undefined
+
+	store?.forEachCell(ref, (_, __, slot) => {
+		formulas ||= store.formula(slot) >= 0
+	})
+
+	return !formulas
 }
 
 function protocolLayout(layout: PivotLayout): Required<SheetPivotLayout> {
@@ -365,6 +451,39 @@ function bodyLocation(origin: { row: number; col: number }, output: PivotOutput)
 	}
 }
 
+// The cells a table holds: its body and, above it and a blank row, its report filters (what is beside those is not its).
+function covered(location: PivotLocation): readonly SheetRange[] {
+	return [location.ref, ...filterRanges(location)]
+}
+
+// A table's report filters: a caption and its value, those of the next column of filters a blank column further.
+function filterRanges(location: PivotLocation): SheetRange[] {
+	const { ref, rowPageCount } = location
+	const ranges: SheetRange[] = []
+
+	if (rowPageCount <= 0 || ref.startRow < 2) return ranges
+
+	const end = Math.min(SHEET_MAX_COLS, ref.startCol + pageColumns(location.colPageCount))
+
+	for (let col = ref.startCol; col < end; col += 3)
+		ranges.push({
+			startRow: Math.max(0, ref.startRow - rowPageCount - 1),
+			startCol: col,
+			endRow: ref.startRow - 2,
+			endCol: Math.min(SHEET_MAX_COLS - 1, col + 1)
+		})
+
+	return ranges
+}
+
+// The reference a table at `location` on `sheet` keeps for its source: the rows asked for, or, where the table lies in
+// them (as it did not `before`), only those read, so that it does not read itself.
+function keptRef(source: Source, sheet: SheetId, location: PivotLocation, before: PivotLocation | null): SheetRange {
+	const lies = (at: PivotLocation): boolean => covered(at).some(range => overlaps(range, source.ref))
+
+	return source.sheet === sheet && lies(location) && (before === null || !lies(before)) ? source.range : source.ref
+}
+
 function overlaps(a: SheetRange, b: SheetRange): boolean {
 	return a.startRow <= b.endRow && b.startRow <= a.endRow && a.startCol <= b.endCol && b.startCol <= a.endCol
 }
@@ -380,41 +499,42 @@ async function writeCells(
 	sheet: SheetId,
 	output: PivotOutput,
 	location: PivotLocation,
-	previous: SheetRange | null,
+	previous: readonly SheetRange[],
 	part: string | null,
 	changes: SheetChangeSink,
 	slicing: Slicing | undefined
 ): Promise<SheetEditStep | SheetRefusal | null> {
 	const model = await document.ready(sheet)
 	const store = model.store as SheetStore
-	const area = pivotArea(location)
+	const areas = covered(location)
 
 	// Other tables, tables and merged cells it would cover.
 	for (const other of await pivotIndex(document.workbook).load(document, sheet))
-		if ((part === null || partKey(other.part) !== partKey(part)) && overlaps(other.area, area))
+		if ((part === null || partKey(other.part) !== partKey(part)) && areas.some(area => overlaps(other.area, area)))
 			return { reason: "pivotOverlap", detail: other.name }
 
 	for (const table of await document.sheetTables(sheet))
-		if (overlaps(table.range, area)) return { reason: "pivotOverlap", detail: "table" }
+		if (areas.some(area => overlaps(table.range, area))) return { reason: "pivotOverlap", detail: "table" }
 
 	const merges = model.merges
 
 	for (let k = 0; k + 3 < merges.length; k += 4) {
 		const merge = { startRow: merges[k] ?? 0, startCol: merges[k + 1] ?? 0, endRow: merges[k + 2] ?? 0, endCol: merges[k + 3] ?? 0 }
 
-		if (overlaps(merge, area)) return { reason: "pivotOverlap", detail: "merge" }
+		if (areas.some(area => overlaps(merge, area))) return { reason: "pivotOverlap", detail: "merge" }
 	}
 
 	// What else the new area covers must be empty, unless the table covered it before (the sheet's stored cells only).
 	let held = false
 
-	store.forEachCell(area, (row, col) => {
-		if (held || (previous !== null && inside(previous, row, col))) return
+	for (const area of areas)
+		store.forEachCell(area, (row, col) => {
+			if (held || previous.some(range => inside(range, row, col))) return
 
-		const state = document.state(sheet, row, col)
+			const state = document.state(sheet, row, col)
 
-		if (state.kind !== CellKind.EMPTY || state.formula >= 0) held = true
-	})
+			if (state.kind !== CellKind.EMPTY || state.formula >= 0) held = true
+		})
 
 	if (held) return { reason: "pivotOverlap", detail: "cells" }
 
@@ -442,8 +562,8 @@ async function writeCells(
 	// What the old area held that the new one leaves.
 	const cleared: number[] = []
 
-	if (previous !== null)
-		store.forEachCell(previous, (row, col) => {
+	for (const range of previous)
+		store.forEachCell(range, (row, col) => {
 			if (!written.has(key(row, col))) cleared.push(row, col)
 		})
 
@@ -523,12 +643,12 @@ async function writeCells(
 
 // --- Parts ---
 
-// One pivot edit's parts, relationships, workbook section and the sheet's list of tables, made forward once, then
+// One pivot edit's parts, relationships, workbook sections and the sheet's list of tables, made forward once, then
 // undone and redone as recorded.
 class PivotWrites {
 	readonly writes: AnnotationWrites
 	private readonly workbook: XlsxWorkbookModel
-	private section: { readonly before: string; readonly after: string } | null = null
+	private readonly sections: { readonly name: string; readonly before: string; readonly after: string }[] = []
 	private areas: {
 		readonly sheet: SheetId
 		readonly before: readonly SheetPivotArea[]
@@ -548,9 +668,10 @@ class PivotWrites {
 		this.writes = new AnnotationWrites(workbook)
 	}
 
-	setCaches(before: string, after: string): void {
-		this.section = { before, after }
-		refState(this.workbook).setWorkbookSection("pivotCaches", after)
+	// Each section once.
+	setWorkbookSection(name: string, before: string, after: string): void {
+		this.sections.push({ name, before, after })
+		refState(this.workbook).setWorkbookSection(name, after)
 	}
 
 	setAreas(sheet: SheetId, before: readonly SheetPivotArea[], after: readonly SheetPivotArea[]): void {
@@ -606,7 +727,8 @@ class PivotWrites {
 		}
 
 		if (this.areas !== null) pivotIndex(this.workbook).set(this.areas.sheet, this.areas.before)
-		if (this.section !== null) refState(this.workbook).setWorkbookSection("pivotCaches", this.section.before)
+
+		for (const { name, before } of this.sections) refState(this.workbook).setWorkbookSection(name, before)
 
 		this.writes.undo()
 	}
@@ -614,7 +736,8 @@ class PivotWrites {
 	redo(sink: SheetChangeSink): void {
 		this.writes.redo()
 
-		if (this.section !== null) refState(this.workbook).setWorkbookSection("pivotCaches", this.section.after)
+		for (const { name, after } of this.sections) refState(this.workbook).setWorkbookSection(name, after)
+
 		if (this.areas !== null) pivotIndex(this.workbook).set(this.areas.sheet, this.areas.after)
 
 		if (this.snapshots !== null) {
@@ -669,10 +792,12 @@ async function createPivot(
 		readonly layout?: SheetPivotLayout
 	},
 	changes: SheetChangeSink,
-	slicing: Slicing | undefined
+	slicing: Slicing | undefined,
+	edited: number
 ): Promise<SheetHandled> {
 	const { range, target } = command
 
+	if (document.workbook.format === "ods") return refused({ reason: "unsupported", detail: "pivotTables" })
 	if (range.startRow > range.endRow || range.startCol > range.endCol) return refused({ reason: "pivotSource", detail: "range" })
 
 	await loadPivotDirectory(document)
@@ -756,7 +881,7 @@ async function createPivot(
 	}
 
 	// An empty table's placeholder is checked as any table's area is, though it writes nothing.
-	const cellsStep = await writeCells(document, sheet, output, location, null, null, changes, slicing)
+	const cellsStep = await writeCells(document, sheet, output, location, [], null, changes, slicing)
 
 	if (cellsStep !== null && "reason" in cellsStep) {
 		await undoSheet()
@@ -775,6 +900,7 @@ async function createPivot(
 	}
 
 	const writes = new PivotWrites(workbook)
+	let made: string
 
 	try {
 		const folder = partFolder(workbook)
@@ -798,6 +924,9 @@ async function createPivot(
 		writes.writes.setPart(records, PIVOT_RECORDS_TYPE, recordsPart(strict))
 
 		const table = freePartName(workbook, n => `${folder}pivotTables/pivotTable${String(n)}.xml`)
+
+		made = table
+
 		for (const source of [cache, table, entry.part, workbook.workbookPart]) await readRelationships(workbook, source)
 
 		const recordsRelationship = writes.writes.addRelationship(cache, {
@@ -810,7 +939,7 @@ async function createPivot(
 			PIVOT_CACHE_TYPE,
 			cachePart({
 				strict,
-				source: { sheet: source.sheetName, ref: source.range, name: null },
+				source: { sheet: source.sheetName, ref: keptRef(source, sheet, location, null), name: null },
 				fields,
 				recordsId: recordsRelationship.id
 			})
@@ -840,7 +969,11 @@ async function createPivot(
 			target: relativePath(workbook.workbookPart, cache)
 		})
 
-		writes.setCaches(caches, withCache(caches, cacheId, workbookRelationship.id, workbookPrefix, relationshipsPrefix, strict))
+		writes.setWorkbookSection(
+			"pivotCaches",
+			caches,
+			withCache(caches, cacheId, workbookRelationship.id, workbookPrefix, relationshipsPrefix, strict)
+		)
 		writes.setAreas(
 			sheet,
 			areasBefore,
@@ -856,11 +989,14 @@ async function createPivot(
 	}
 
 	const report = (sink: SheetChangeSink): void => {
-		pivotIndex(workbook).cached = null
+		pivotIndex(workbook).forget()
 		sink.layout(sheet)
 	}
 
 	report(changes)
+
+	if (readsSame(document, source, range, sheet, covered(location))) pivotIndex(workbook).hold(made, source, edited)
+
 	changes.select(sheet, {
 		activeRow: location.ref.startRow,
 		activeCol: location.ref.startCol,
@@ -877,9 +1013,16 @@ async function createPivot(
 	return chain([sheetStep, cellsStep], writes, report)
 }
 
-// Another pivot table reading the same cache, or a slicer or timeline reading the table: a cache written again
-// would change their items.
-async function sharedCache(document: XlsxDocument, sheet: SheetId, part: string, cache: string): Promise<string | null> {
+// What else reads a table's cache: `refusal`, why it is not written again (another pivot table reads it, or a slicer or
+// timeline shown reads the table: their items would change); `unshown`, the slicer caches on the table no slicer shows,
+// which go when it is.
+async function cacheReaders(
+	document: XlsxDocument,
+	sheet: SheetId,
+	part: string,
+	name: string,
+	cache: string
+): Promise<{ readonly refusal: string | null; readonly unshown: readonly SlicerCacheRecord[] }> {
 	const workbook = document.workbook
 
 	for (const entry of document.worksheets())
@@ -888,28 +1031,51 @@ async function sharedCache(document: XlsxDocument, sheet: SheetId, part: string,
 
 			const otherCache = await cacheRelation(workbook, other)
 
-			if (otherCache !== null && partKey(otherCache) === partKey(cache)) return "shared cache"
+			if (otherCache !== null && partKey(otherCache) === partKey(cache)) return { refusal: "shared cache", unshown: [] }
 		}
 
 	const sheetId = document.entry(sheet)?.sheetId
 
-	for (const candidate of workbook.parts.parts()) {
-		if (!/slicerCache|timelineCache/i.test(candidate.contentType)) continue
+	// The slicer and timeline caches the file holds and those edits added (one an edit removed has no bytes).
+	const caches = new Map<string, { readonly name: string; readonly contentType: string }>()
 
-		const bytes = await partBytes(workbook, candidate.name)
+	for (const candidate of workbook.parts.parts()) caches.set(partKey(candidate.name), candidate)
+	for (const [added, write] of workbook.changes.parts)
+		if (write !== null) caches.set(partKey(added), { name: added, contentType: write.contentType })
+
+	const unshown: SlicerCacheRecord[] = []
+	let drawn: ReadonlySet<string> | null = null
+
+	for (const [key, { name: reader, contentType }] of caches) {
+		if (!/slicerCache|timelineCache/i.test(contentType)) continue
+
+		const bytes = await partBytes(workbook, reader)
 
 		if (bytes === null) continue
 
 		try {
-			if (sheetId !== undefined && slicerSource(bytes, candidate.name).pivotSheets.includes(sheetId)) return "slicer"
+			if (sheetId === undefined || !slicerSource(bytes, reader).pivotSheets.includes(sheetId)) continue
 		} catch (error) {
-			if (error instanceof RefRefused) return "slicer"
+			if (error instanceof RefRefused) return { refusal: "slicer", unshown: [] }
 
 			throw error
 		}
+
+		// One whose slicers were all deleted stays in the package and shows nothing.
+		drawn ??= await drawnSlicerCaches(document)
+
+		if (drawn.has(key) || (contentType !== SLICER_CACHE_TYPE && contentType !== TIMELINE_CACHE_TYPE))
+			return { refusal: "slicer", unshown: [] }
+
+		// A timeline's names a pivot cache of its own, which stays.
+		if (contentType !== SLICER_CACHE_TYPE) continue
+
+		const record = await parsedPart(document, SLICER_CACHE_TYPE, reader, read => readSlicerCache(reader, read))
+
+		if (record?.pivot?.tables.some(table => table.tabId === sheetId && table.name === name) === true) unshown.push(record)
 	}
 
-	return null
+	return { refusal: null, unshown }
 }
 
 // One field's filter as a slicer or timeline sets it: the items hidden (by key; null leaves them), and the date range
@@ -943,7 +1109,8 @@ async function updatePivot(
 		readonly filter?: PivotFieldFilter
 	},
 	changes: SheetChangeSink,
-	slicing: Slicing | undefined
+	slicing: Slicing | undefined,
+	edited?: number
 ): Promise<SheetHandled> {
 	const { sheet, part } = command
 	const workbook = document.workbook
@@ -965,11 +1132,9 @@ async function updatePivot(
 	if (definition.refreshRefusal !== null) return refused({ reason: "pivotUnsupported", detail: definition.refreshRefusal })
 	if (rewrite && definition.rewriteRefusal !== null) return refused({ reason: "pivotUnsupported", detail: definition.rewriteRefusal })
 
-	if (rewrite && open.cache !== null) {
-		const shared = await sharedCache(document, sheet, part, open.cache)
+	const readers = rewrite && open.cache !== null ? await cacheReaders(document, sheet, part, definition.name, open.cache) : null
 
-		if (shared !== null) return refused({ reason: "pivotUnsupported", detail: shared })
-	}
+	if (readers !== null && readers.refusal !== null) return refused({ reason: "pivotUnsupported", detail: readers.refusal })
 
 	// The source: the one asked for, else the cache's.
 	let where: { sheet: SheetId; range: SheetRange; name: string | null } | SheetRefusal
@@ -1003,12 +1168,15 @@ async function updatePivot(
 	if ("reason" in source) return refused(source)
 
 	const fieldsNow = source.table.fields.map(field => field.name)
-	const asked = command.layout ?? protocolLayout(definition.layout)
-	const mapped = command.source === undefined ? asked : renamedLayout(asked, definition.fieldNames, fieldsNow)
-	const own = command.source === undefined ? definition.layout : renamedBase(definition.layout, definition.fieldNames, fieldsNow)
+	// The layout asked for names fields as the field list does (listedNames); the table's own settings, as its cache does.
+	const own = command.source === undefined ? source : await ownSource(document, definition)
+	const listed = listedNames(definition, own)
+	const toNow = fieldPlaces(listed, fieldsNow, false)
+	const ownPlaces = fieldPlaces(definition.fieldNames, listed, true)
+	const places = ownPlaces.map(field => toNow[field] ?? -1)
 	const filteredHidden = fieldFilter?.hidden ?? null
 	const base = rewrite
-		? layoutOf(mapped, source.table, definition.layout.compact, own)
+		? layoutOf(placedLayout(command.layout, toNow), source.table, definition.layout.compact, placedBase(definition.layout, places))
 		: filteredHidden === null
 			? definition.layout
 			: {
@@ -1033,15 +1201,12 @@ async function updatePivot(
 	)
 		return refused({ reason: "pivotUnsupported", detail: "source fields changed" })
 
-	// A field of the source now as the cache's (by name when the source changed); -1 when the cache lacks it.
-	const storedField = (field: number): number =>
-		command.source === undefined ? field : sameField(fieldsNow, field, definition.fieldNames)
 	// Data fields keep the number format they had: matched by field and function when laid out again, the n-th such
 	// data field taking the n-th one's.
 	const claimed = new Set<number>()
 	const formats = rewrite
 		? base.values.map(value => {
-				const field = storedField(value.field)
+				const field = places.indexOf(value.field)
 				const before = definition.layout.values.findIndex(
 					(old, index) => !claimed.has(index) && field >= 0 && old.field === field && old.fn === value.fn
 				)
@@ -1054,28 +1219,46 @@ async function updatePivot(
 			})
 		: definition.dataFormats
 	// A report filter set to one item shows only that item, also one the source gained since; one whose item the
-	// source lost shows all. A filter laid out again with other hidden items is no longer set to one item.
+	// source lost shows all. A filter laid out again to show other items of the field list is no longer set to one item.
 	const hidden = new Map(base.hidden)
 	const pageItems = new Map<number, string>()
 
 	for (const [old, key] of definition.layout.pageItems ?? []) {
-		const field = command.source === undefined ? old : sameField(definition.fieldNames, old, fieldsNow)
+		const field = places[old] ?? -1
 		const stored = definition.layout.hidden.get(old) ?? new Set<string>()
 		const asked = base.hidden.get(field) ?? new Set<string>()
 
-		if (field < 0 || !base.filters.includes(field) || asked.size !== stored.size || [...stored].some(entry => !asked.has(entry)))
-			continue
+		// The field list shows the source's items as a refresh hides them (refreshedHidden), or what is stored without one.
+		const kept =
+			rewrite && !("reason" in own)
+				? own.table.fields[ownPlaces[old] ?? -1]?.items.every(item => asked.has(item.key) !== (item.key === key)) === true
+				: asked.size === stored.size && [...stored].every(entry => asked.has(entry))
 
-		const items = source.table.fields[field]?.items ?? []
+		if (field < 0 || !base.filters.includes(field) || !kept) continue
 
-		if (!items.some(item => item.key === key)) {
+		const others = othersHidden(source.table, field, key)
+
+		if (others === null) {
 			hidden.delete(field)
 
 			continue
 		}
 
-		hidden.set(field, new Set(items.flatMap(item => (item.key === key ? [] : [item.key]))))
+		hidden.set(field, others)
 		pageItems.set(field, key)
+	}
+
+	// A layout asked for lists what it hides; otherwise a field hiding items, those asked for a field too, hides those its
+	// source gained.
+	if (!rewrite) {
+		const settled = new Map(definition.layout.pageItems)
+
+		if (filteredHidden !== null && !pageItems.has(filterField)) settled.delete(filterField)
+
+		const asked = { ...open, definition: { ...definition, layout: { ...base, pageItems: settled } } }
+
+		for (const [field, keys] of gainedItems(document, asked, source.table, places))
+			hidden.set(field, new Set([...(hidden.get(field) ?? []), ...keys]))
 	}
 
 	const layout: PivotLayout = {
@@ -1098,20 +1281,7 @@ async function updatePivot(
 	// An empty table wrote nothing in its placeholder but its report filters: what is there now is not the table's.
 	const old = definition.layout
 	const wasEmpty = old.rows.length === 0 && old.cols.length === 0 && old.values.length === 0
-	const pageRows = definition.location.rowPageCount
-	const previous = !wasEmpty
-		? pivotArea(definition.location)
-		: pageRows > 0
-			? {
-					startRow: Math.max(0, definition.location.ref.startRow - pageRows - 1),
-					startCol: definition.location.ref.startCol,
-					endRow: Math.max(0, definition.location.ref.startRow - 2),
-					endCol: Math.min(
-						SHEET_MAX_COLS - 1,
-						definition.location.ref.startCol + pageColumns(definition.location.colPageCount) - 1
-					)
-				}
-			: null
+	const previous = wasEmpty ? filterRanges(definition.location) : covered(definition.location)
 	const location = bodyLocation({ row: definition.location.ref.startRow, col: definition.location.ref.startCol }, output)
 
 	if (location === null) return refused({ reason: "tooLarge", detail: "pivot" })
@@ -1129,6 +1299,12 @@ async function updatePivot(
 		if (rewrite) {
 			const fields = cacheFields(source.table, layout)
 			let recordsId: string | null = null
+
+			if (readers !== null && readers.unshown.length > 0) {
+				const before = refState(workbook).workbookMarkup("extLst")
+
+				writes.setWorkbookSection("extLst", before, await removeSlicerCaches(document, writes.writes, readers.unshown))
+			}
 
 			if (open.cache !== null) {
 				const records = (await relationshipsOf(workbook, open.cache)).find(
@@ -1161,7 +1337,11 @@ async function updatePivot(
 						source:
 							where.name !== null
 								? { sheet: null, ref: null, name: where.name }
-								: { sheet: source.sheetName, ref: source.range, name: null },
+								: {
+										sheet: source.sheetName,
+										ref: keptRef(source, sheet, location, command.source === undefined ? definition.location : null),
+										name: null
+									},
 						fields,
 						recordsId
 					})
@@ -1190,7 +1370,10 @@ async function updatePivot(
 			)
 		} else {
 			if (open.cache !== null && open.cacheBytes !== null) {
-				const refreshing = refreshingCache(open.cacheBytes)
+				const ref = keptRef(source, sheet, location, definition.location)
+				const cache =
+					source.name !== null || ref === source.ref ? open.cacheBytes : setPivotSourceRef(open.cacheBytes, ref, open.cache)
+				const refreshing = refreshingCache(cache)
 
 				if (refreshing !== open.cacheBytes)
 					writes.writes.setPart(open.cache, workbook.parts.get(open.cache)?.contentType ?? PIVOT_CACHE_TYPE, refreshing)
@@ -1226,13 +1409,33 @@ async function updatePivot(
 	writes.setSnapshot(document, sheet, part, pivotArea(location), { table: source.table, layout: calculated }, changes)
 
 	const report = (sink: SheetChangeSink): void => {
-		index.cached = null
+		index.forget()
 		sink.layout(sheet)
 	}
 
 	report(changes)
 
+	if (edited !== undefined && readsSame(document, source, where.range, sheet, [...covered(location), ...previous]))
+		index.hold(part, source, edited)
+
 	return chain([cellsStep], writes, report)
+}
+
+// A table's own source, for its field list: its header (the fields' names), and its records only for a report filter set to
+// one item.
+async function ownSource(document: XlsxDocument, definition: PivotDefinition): Promise<Source | SheetRefusal> {
+	const where = await resolveSource(document, definition.source)
+
+	if ("reason" in where) return where
+
+	const { startRow, endRow } = where.range
+
+	return readSource(
+		document,
+		where.sheet,
+		{ ...where.range, endRow: (definition.layout.pageItems?.size ?? 0) > 0 ? endRow : startRow },
+		where.name
+	)
 }
 
 async function pivotInfo(document: XlsxDocument, sheet: SheetId, part: string, edited: number): Promise<SheetPivotInfo | null> {
@@ -1246,8 +1449,18 @@ async function pivotInfo(document: XlsxDocument, sheet: SheetId, part: string, e
 	if (open === null) return null
 
 	const { definition } = open
-	const where = await resolveSource(document, definition.source)
-	const source = "reason" in where ? where : await readSource(document, where.sheet, where.range, where.name)
+	let source: Source | SheetRefusal | null = index.source(part, edited)
+
+	if (source === null) {
+		const where = await resolveSource(document, definition.source)
+
+		source = "reason" in where ? where : await readSource(document, where.sheet, where.range, where.name)
+	}
+
+	// In the fields' order, the items hidden as a refresh hides them.
+	const places = fieldPlaces(definition.fieldNames, listedNames(definition, source), true)
+	const hidden = "reason" in source ? definition.layout.hidden : refreshedHidden(document, open, source.table, places)
+	const layout = placedLayout(protocolLayout({ ...definition.layout, hidden }), places)
 	const fields =
 		"reason" in source
 			? definition.fieldNames.map(name => ({ name, items: [], more: false, numeric: false }))
@@ -1271,18 +1484,19 @@ async function pivotInfo(document: XlsxDocument, sheet: SheetId, part: string, e
 				: null
 	const shared =
 		refreshRefusal === null && definition.rewriteRefusal === null && open.cache !== null
-			? await sharedCache(document, sheet, part, open.cache)
+			? (await cacheReaders(document, sheet, part, definition.name, open.cache)).refusal
 			: null
 	const why = definition.rewriteRefusal ?? shared
 	const info: SheetPivotInfo = {
 		name: definition.name,
 		source: "reason" in source ? (definition.source?.name ?? definition.source?.sheet ?? "") : sourceText(source),
 		fields,
-		layout: protocolLayout(definition.layout),
+		layout,
 		rewriteRefusal: refreshRefusal ?? (why === null ? null : { reason: "pivotUnsupported", detail: why }),
 		refreshRefusal
 	}
 
+	index.forget()
 	index.cached = { part, edited, info }
 
 	return info
@@ -1293,16 +1507,16 @@ export const pivotFeature = defineSheetFeature<XlsxDocument>({
 	commands: {
 		"pivot.create": {
 			info: { write: true },
-			run: (context, command) => createPivot(context.doc, command, context.changes, context.slicing)
+			run: (context, command) => createPivot(context.doc, command, context.changes, context.slicing, context.edited)
 		},
 		"pivot.update": {
 			info: { write: true, protection: "pivotTables" },
-			run: (context, command) => updatePivot(context.doc, command, context.changes, context.slicing)
+			run: (context, command) => updatePivot(context.doc, command, context.changes, context.slicing, context.edited)
 		},
 		"pivot.refresh": {
 			info: { write: true, protection: "pivotTables" },
 			run: (context, command) =>
-				updatePivot(context.doc, { sheet: command.sheet, part: command.part }, context.changes, context.slicing)
+				updatePivot(context.doc, { sheet: command.sheet, part: command.part }, context.changes, context.slicing, context.edited)
 		}
 	},
 	queries: {
@@ -1319,5 +1533,6 @@ export const pivotFeature = defineSheetFeature<XlsxDocument>({
 
 			return areas === undefined || areas.length === 0 ? undefined : areas
 		}
-	}
+	},
+	observe: (context, change) => pivotIndex(context.doc.workbook).shown(context.edited, change.ranges)
 })

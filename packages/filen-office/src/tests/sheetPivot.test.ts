@@ -829,7 +829,8 @@ describe("pivot tables", () => {
 		const part = "xl/pivotTables/pivotTable1.xml"
 		const got = await session.query("pivot.get", { sheet, part })
 
-		expect(got?.layout.hidden).toEqual([{ field: 0, keys: ["swest"] }])
+		// West, and North, which the source gained since: the filter keeps the items shown.
+		expect(got?.layout.hidden).toEqual([{ field: 0, keys: ["swest", "snorth"] }])
 		expect(got?.rewriteRefusal).toEqual({ reason: "pivotUnsupported", detail: "formats" })
 		expect(got?.refreshRefusal).toBeNull()
 		expect(refusalOf(await session.command({ type: "pivot.update", sheet, part, layout: BY_REGION }))).toBe("pivotUnsupported")
@@ -838,7 +839,7 @@ describe("pivot tables", () => {
 
 		const shown = await texts(session, sheet)
 
-		// West stays filtered out; the new North item shows.
+		// West stays filtered out, and the new North item with it.
 		expect([
 			shown.get("0,4"),
 			shown.get("0,5"),
@@ -846,18 +847,121 @@ describe("pivot tables", () => {
 			shown.get("1,5"),
 			shown.get("2,4"),
 			shown.get("2,5"),
-			shown.get("3,4"),
-			shown.get("3,5")
-		]).toEqual(["Row Labels", "Total sales", "East", "18", "North", "1", "Grand Total", "19"])
+			shown.get("3,4")
+		]).toEqual(["Row Labels", "Total sales", "East", "18", "Grand Total", "18", undefined])
 
 		const files = unzipSync(await savedBytes(session))
 		const written = text(files, part)
 
-		expect(written).toContain('<location ref="E1:F4" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>')
+		expect(written).toContain('<location ref="E1:F3" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>')
 		expect(written).not.toContain("rowItems")
 		expect(written).toContain('<formats count="1">')
 		expect(written).toContain('name="PivotStyleMedium2"')
 		expect(text(files, "xl/pivotCache/pivotCacheDefinition1.xml")).toMatch(/^[^>]*>\s*<pivotCacheDefinition refreshOnLoad="1" xmlns=/)
+		session.close()
+	})
+
+	it("hides the items a filtered field's source gained until they are chosen, unless the field shows new items", async () => {
+		const part = "xl/pivotTables/pivotTable1.xml"
+		const items = '<item x="0"/><item h="1" x="1"/>'
+		const labels = async (session: SheetSessionApi, sheet: number): Promise<(string | undefined)[]> => {
+			const shown = await texts(session, sheet)
+
+			return [1, 2, 3, 4].map(row => shown.get(`${String(row)},4`))
+		}
+		const filtered = await openFixture(excelPivot(excelTable({ items })))
+		const sheet = filtered.info.sheets[0]?.id ?? 0
+
+		changeOf(await filtered.session.command({ type: "pivot.refresh", sheet, part }))
+		expect(await labels(filtered.session, sheet)).toEqual(["East", "Grand Total", undefined, undefined])
+
+		const got = await filtered.session.query("pivot.get", { sheet, part })
+
+		if (got === null) throw new Error("no pivot table")
+
+		expect(got.layout.hidden).toEqual([{ field: 0, keys: ["swest", "snorth"] }])
+
+		// Laid out as the field list has it, then with North chosen: known to the cache since, it stays as chosen.
+		changeOf(await filtered.session.command({ type: "pivot.update", sheet, part, layout: got.layout }))
+		expect(await labels(filtered.session, sheet)).toEqual(["East", "Grand Total", undefined, undefined])
+		changeOf(
+			await filtered.session.command({
+				type: "pivot.update",
+				sheet,
+				part,
+				layout: { ...got.layout, hidden: [{ field: 0, keys: ["swest"] }] }
+			})
+		)
+		expect(await labels(filtered.session, sheet)).toEqual(["East", "North", "Grand Total", undefined])
+		changeOf(await filtered.session.command({ type: "pivot.refresh", sheet, part }))
+		expect(await labels(filtered.session, sheet)).toEqual(["East", "North", "Grand Total", undefined])
+		filtered.session.close()
+
+		for (const options of [{ items, region: ' axis="axisRow" showAll="0" includeNewItemsInFilter="1"' }, {}]) {
+			const { session } = await openFixture(excelPivot(excelTable(options)))
+
+			changeOf(await session.command({ type: "pivot.refresh", sheet, part }))
+			expect(await labels(session, sheet)).toContain("North")
+			session.close()
+		}
+	})
+
+	it("answers GETPIVOTDATA of a refreshed table as its cells show it, also saved and opened again", async () => {
+		const part = "xl/pivotTables/pivotTable1.xml"
+		const { session, info } = await openFixture(excelPivot(excelTable({ items: '<item x="0"/><item h="1" x="1"/>' })))
+		const sheet = info.sheets[0]?.id ?? 0
+
+		changeOf(await session.command({ type: "pivot.refresh", sheet, part }))
+
+		const saved = await savedBytes(session)
+		const answers = async (from: SheetSessionApi): Promise<(string | undefined)[]> => {
+			const value = (await texts(from, sheet)).get("1,5")
+
+			changeOf(
+				await from.command({
+					type: "cells.set",
+					sheet,
+					cells: cells([
+						[10, 7, '=GETPIVOTDATA("Total",$E$1)'],
+						[11, 7, '=GETPIVOTDATA("Total",$E$1,"Region","North")']
+					])
+				})
+			)
+
+			const shown = await texts(from, sheet)
+
+			return [value, shown.get("10,7"), shown.get("11,7")]
+		}
+
+		expect(await answers(session)).toEqual(["18", "18", "#REF!"])
+		session.close()
+
+		const { session: again } = await openFixture(saved)
+
+		expect(await answers(again)).toEqual(["18", "18", "#REF!"])
+		again.close()
+	})
+
+	it("still shows a date-time its cache holds to the second only, beside hidden ones", async () => {
+		const part = "xl/pivotTables/pivotTable1.xml"
+		const table = excelTable({ items: '<item x="0"/><item h="1" x="1"/>' })
+		const cache = EXCEL_CACHE.replace('<s v="East"/><s v="West"/>', '<d v="2020-01-15T12:00:01"/><d v="2020-01-16T00:00:00"/>')
+		const { session, info } = await openFixture(excelPivot(table, { cache }))
+		const sheet = info.sheets[0]?.id ?? 0
+		const serials = ["43845.50001", "43846", "43845.50001", "43846", "43845.50001", "43847"]
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells(serials.map((serial, index) => [index + 1, 0, serial] as const))
+			})
+		)
+		changeOf(await session.command({ type: "pivot.refresh", sheet, part }))
+
+		const shown = await texts(session, sheet)
+
+		expect([shown.get("1,5"), shown.get("2,4"), shown.get("2,5")]).toEqual(["18", "Grand Total", "18"])
 		session.close()
 	})
 
@@ -1063,8 +1167,58 @@ describe("pivot tables", () => {
 		return { session, sheet, layout: got.layout }
 	}
 
+	it("lists the items a report filter's field gained as hidden with its other ones, and shows them once chosen", async () => {
+		const { session, sheet, layout } = await openOneItemFilter(ONE_ITEM_FILTER(0))
+		const hidden = async (): Promise<(readonly string[])[] | undefined> =>
+			(await session.query("pivot.get", { sheet, part: PART }))?.layout.hidden.map(({ keys }) => [...keys].sort())
+		const others = ["snorth", "swest"]
+
+		expect(layout.hidden.map(({ keys }) => [...keys].sort())).toEqual([others])
+		changeOf(await session.command({ type: "pivot.refresh", sheet, part: PART }))
+		expect(await hidden()).toEqual([others])
+
+		// The list sent back as it is keeps the one item, also over a source typed.
+		for (const source of [undefined, "Data!A1:C6"]) {
+			changeOf(await session.command({ type: "pivot.update", sheet, part: PART, layout, ...(source !== undefined && { source }) }))
+			expect((await texts(session, sheet)).get("0,5")).toBe("East")
+			expect(text(unzipSync(await savedBytes(session)), PART)).toMatch(/<pageField fld="0" item="\d" hier="-1"\/>/)
+
+			if (source === undefined) await session.undo()
+		}
+
+		await session.undo()
+		changeOf(
+			await session.command({
+				type: "pivot.update",
+				sheet,
+				part: PART,
+				layout: { ...layout, hidden: [{ field: 0, keys: ["swest"] }] }
+			})
+		)
+		expect((await texts(session, sheet)).get("0,5")).toBe("(Multiple Items)")
+		expect(await hidden()).toEqual([["swest"]])
+		session.close()
+	})
+
+	it("answers GETPIVOTDATA of a refreshed report filter's one item, also saved and opened again", async () => {
+		const made = await openOneItemFilter(ONE_ITEM_FILTER(0))
+
+		changeOf(await made.session.command({ type: "pivot.refresh", sheet: made.sheet, part: PART }))
+
+		const { session, info } = await openFixture(await savedBytes(made.session))
+		const sheet = info.sheets[0]?.id ?? 0
+
+		made.session.close()
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[10, 7, '=GETPIVOTDATA("Total",$E$3)']]) }))
+
+		const shown = await texts(session, sheet)
+
+		expect([shown.get("5,5"), shown.get("10,7")]).toEqual(["18", "18"])
+		session.close()
+	})
+
 	it("shows all of a report filter whose one item the source lost, and writes no item chosen or hidden", async () => {
-		const { session, sheet, layout } = await openOneItemFilter(ONE_ITEM_FILTER(1))
+		const { session, sheet } = await openOneItemFilter(ONE_ITEM_FILTER(1))
 
 		changeOf(
 			await session.command({
@@ -1076,6 +1230,12 @@ describe("pivot tables", () => {
 				])
 			})
 		)
+
+		// As the field list now has it.
+		const layout = (await session.query("pivot.get", { sheet, part: PART }))?.layout
+
+		if (layout === undefined) throw new Error("no pivot table")
+
 		changeOf(await session.command({ type: "pivot.update", sheet, part: PART, layout }))
 
 		const shown = await texts(session, sheet)
@@ -1135,13 +1295,13 @@ describe("pivot tables", () => {
 				type: "pivot.update",
 				sheet,
 				part: PART,
-				layout: { ...layout, hidden: [{ field: 0, keys: ["swest", "snorth"] }] }
+				layout: { ...layout, hidden: [{ field: 0, keys: ["seast", "snorth"] }] }
 			})
 		)
 
 		const shown = await texts(session, sheet)
 
-		expect([shown.get("0,4"), shown.get("0,5")]).toEqual(["Region", "East"])
+		expect([shown.get("0,4"), shown.get("0,5")]).toEqual(["Region", "West"])
 
 		const written = text(unzipSync(await savedBytes(session)), PART)
 

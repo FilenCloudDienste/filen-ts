@@ -145,8 +145,8 @@ function ItemFilter({
 				) : null}
 				<Button
 					size="sm"
-					// Every item hidden shows nothing: Excel asks for one at least.
-					disabled={draft.size >= field.items.length && !field.more}
+					// Every item hidden shows nothing: Excel asks for one at least. The draft may hold items the source lost.
+					disabled={!field.more && field.items.every(item => draft.has(item.key))}
 					onClick={() => {
 						setOpen(false)
 						onApply(draft)

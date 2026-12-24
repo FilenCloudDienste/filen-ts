@@ -6,7 +6,7 @@ import type { XlsxDocument } from "../edit/document"
 import type { XlsxWorkbookModel } from "../model/types"
 import { intersects } from "../refs/moveRefs"
 import { lastSegment } from "../refs/plan"
-import { MAX_SOURCE_CELLS, openPivot, partBytes, readSource, relationshipsOf, resolveSource, sheetTables } from "./open"
+import { MAX_SOURCE_CELLS, openPivot, partBytes, readSource, refreshedLayout, relationshipsOf, resolveSource, sheetTables } from "./open"
 import { onPivotsMoved, onPivotsRemoved } from "./moves"
 import { pivotArea, readPivotRecords, withDateFilters, type PivotDefinition } from "./parts"
 
@@ -194,7 +194,12 @@ async function sheetEntries(document: XlsxDocument, directory: PivotDirectory, s
 
 					const table = await read
 
-					return table === null ? null : { table, layout: withDateFilters(definition.layout, table, definition.dateFilters) }
+					if (table === null) return null
+
+					// Its cells show what a refresh of it does: the items its source gained hidden with the others.
+					const layout = definition.refreshOnLoad ? refreshedLayout(document, open, table) : definition.layout
+
+					return { table, layout: withDateFilters(layout, table, definition.dateFilters) }
 				})
 			}
 

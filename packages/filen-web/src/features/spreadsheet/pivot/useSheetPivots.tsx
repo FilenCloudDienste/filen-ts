@@ -32,6 +32,8 @@ export interface SheetPivotsOptions {
 	canEdit: boolean
 	// A text file: it holds no pivot tables.
 	text: boolean
+	// An OpenDocument file: none are made here.
+	ods: boolean
 }
 
 export interface SheetPivots {
@@ -61,7 +63,7 @@ interface DialogState {
 	readonly existing: boolean
 }
 
-export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptions): SheetPivots {
+export function useSheetPivots({ grid, handle, canEdit, text, ods }: SheetPivotsOptions): SheetPivots {
 	const { t } = useTranslation(["preview", "common"])
 	const id = useId()
 	const model = grid.model
@@ -167,10 +169,20 @@ export function useSheetPivots({ grid, handle, canEdit, text }: SheetPivotsOptio
 		})
 	}
 
-	const insertable = canEdit && !text
+	const insertable = canEdit && !text && !ods
 
 	const onRequest = useEffectEvent(() => {
-		if (insertable) void openDialog()
+		if (insertable) {
+			void openDialog()
+
+			return
+		}
+
+		const { sheet: current, selection } = model.getSnapshot()
+		const range = selection.ranges[selection.ranges.length - 1]
+
+		if (ods && canEdit && range !== undefined)
+			model.refuse({ reason: "unsupported", detail: "pivotTables" }, { type: "pivot.create", sheet: current, range, target: null })
 	})
 
 	useEffect(

@@ -25,7 +25,8 @@ function View({ grid }: { grid: SheetGridState }) {
 		grid,
 		handle: { session: sessionOf(grid.model) } as Parameters<typeof useSheetPivots>[0]["handle"],
 		canEdit: true,
-		text: false
+		text: false,
+		ods: false
 	})
 
 	return panel

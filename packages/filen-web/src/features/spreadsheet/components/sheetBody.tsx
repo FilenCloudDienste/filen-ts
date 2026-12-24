@@ -643,7 +643,7 @@ export function SheetBody({
 					}
 	})
 	const charts = useSheetCharts({ grid, gridRef, handle, canEdit, text })
-	const pivots = useSheetPivots({ grid, handle, canEdit: cellsWritable, text })
+	const pivots = useSheetPivots({ grid, handle, canEdit: cellsWritable, text, ods })
 	const names = useSheetNames({ grid, canEdit: cellsWritable, text })
 	const formulaTools = useSheetFormulaTools({ grid, gridRef, canEdit: cellsWritable, text })
 	const spelling = useSheetSpelling({ grid, gridRef, canEdit: cellsWritable })
