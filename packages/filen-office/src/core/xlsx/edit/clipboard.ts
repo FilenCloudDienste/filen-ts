@@ -686,11 +686,15 @@ export async function pasteClip(
 	)
 
 	if (handled === null || "refused" in handled) return handled
-	if (latest && cut !== null && block.clip !== null) document.clip = { ...cut, sheet, grid: block.clip }
+
+	const move = {}
+
+	if (cut !== null) document.cellsLeft(cut.sheet, cut.grid.range, move)
+	if (latest && cut !== null && block.clip !== null) document.placeCopy({ ...cut, sheet, grid: block.clip })
 
 	changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
 
-	if (plan === null) return handled
+	if (cut === null || plan === null) return handled
 
 	const { parts, names } = plan
 
@@ -703,6 +707,7 @@ export async function pasteClip(
 			if (names !== null) setNames(document, names.before, null, sink)
 
 			await handled.undo(sink)
+			document.cellsLeft(sheet, range, move)
 		},
 		redo: async sink => {
 			parts.apply()
@@ -710,11 +715,17 @@ export async function pasteClip(
 			if (names !== null) setNames(document, names.after, null, sink)
 
 			await handled.redo(sink)
+			document.cellsLeft(cut.sheet, cut.grid.range, move)
 		}
 	}
 }
 
 // --- HTML ---
+
+// A number past a double is copied as the error it is shown as.
+function copiedNumber(value: number): ClipValue {
+	return Number.isFinite(value) ? { kind: "number", value } : { kind: "typed", text: "#NUM!" }
+}
 
 function copiedValue(document: XlsxDocument, model: XlsxSheetModel, sheet: SheetId, row: number, col: number, text: string): ClipValue {
 	const state = document.state(sheet, row, col)
@@ -725,7 +736,7 @@ function copiedValue(document: XlsxDocument, model: XlsxSheetModel, sheet: Sheet
 		if (state.shown.error || value === null) return text === "" ? { kind: "empty" } : { kind: "typed", text }
 
 		return typeof value === "number"
-			? { kind: "number", value }
+			? copiedNumber(value)
 			: typeof value === "boolean"
 				? { kind: "boolean", value }
 				: { kind: "text", text: value }
@@ -733,7 +744,7 @@ function copiedValue(document: XlsxDocument, model: XlsxSheetModel, sheet: Sheet
 
 	switch (state.kind) {
 		case CellKind.NUMBER:
-			return { kind: "number", value: state.value }
+			return copiedNumber(state.value)
 		case CellKind.BOOLEAN:
 			return { kind: "boolean", value: state.value !== 0 }
 		case CellKind.SHARED_STRING:

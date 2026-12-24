@@ -176,11 +176,9 @@ export class StoreSnapshot {
 
 	constructor(store: SheetStore, columns: boolean) {
 		this.blocks = store.blocks.slice()
-
-		for (const block of this.blocks) store.held.add(block)
-
 		this.firstRows = Int32Array.from(this.blocks, block => block.firstRow)
 		this.cols = columns ? this.blocks.map(block => (block.cellCount > 0 ? block.cols.slice() : null)) : null
+		store.hold(this.blocks, this.bytes)
 	}
 
 	get bytes(): number {

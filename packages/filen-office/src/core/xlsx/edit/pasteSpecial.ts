@@ -52,6 +52,14 @@ type Source =
 
 const BLANK: Source = { kind: "blank" }
 
+// How far the copied cells moved since the copy.
+interface Moved {
+	readonly rows: number
+	readonly cols: number
+}
+
+const UNMOVED: Moved = { rows: 0, cols: 0 }
+
 // What the cell at clip row `row`, column `col` pastes as: its values (a values paste) or its entry.
 function sourceOf(
 	document: XlsxDocument,
@@ -153,6 +161,14 @@ export async function pasteSpecial(
 	if (held === null && paste !== "all" && paste !== "formulas" && paste !== "values")
 		return { refused: { reason: "unsupported", detail: "pasteSpecialCopy" } }
 
+	// What is read where the copied cells are now, not from the copy: refused once an edit cut through them.
+	const live =
+		paste === "link" || paste === "comments" || paste === "validation" || paste === "columnWidths"
+			? document.copyMoved(paste === "columnWidths")
+			: UNMOVED
+
+	if (live === null) return { refused: { reason: "unsupported", detail: "pasteSpecialCopy" } }
+
 	const fields = parseTsv(text)
 	const sourceRows = held === null ? fields.length : clipRows(held.grid)
 	const sourceCols =
@@ -160,7 +176,7 @@ export async function pasteSpecial(
 
 	if (sourceRows === 0 || sourceCols === 0) return null
 
-	if (paste === "columnWidths" && held !== null) return pasteWidths(document, sheet, at, held, sourceCols, changes, area)
+	if (paste === "columnWidths" && held !== null) return pasteWidths(document, sheet, at, held, live.cols, sourceCols, changes, area)
 
 	const model = await document.ready(sheet)
 	const blockRows = transpose ? sourceCols : sourceRows
@@ -269,7 +285,7 @@ export async function pasteSpecial(
 		const cells = pasted.map(({ row, col }): AnnotationPaste => {
 			const cell = clipCell(row, col)
 
-			return { row, col, fromRow: sourceRowOf(held, cell.row), fromCol: held.grid.range.startCol + cell.col }
+			return { row, col, fromRow: sourceRowOf(held, cell.row) + live.rows, fromCol: held.grid.range.startCol + live.cols + cell.col }
 		})
 		const handled = await pasteAnnotations(document, sheet, held.sheet, cells, changes)
 
@@ -313,8 +329,8 @@ export async function pasteSpecial(
 		return (sourceRow: number, sourceCol: number): CellPosition | null => {
 			if (held === null) return null
 
-			const clipRow = clipRowOf(held, sourceRow)
-			const clipCol = sourceCol - held.grid.range.startCol
+			const clipRow = clipRowOf(held, sourceRow - live.rows)
+			const clipCol = sourceCol - live.cols - held.grid.range.startCol
 
 			return clipRow < 0 || clipCol < 0 || clipCol >= sourceCols ? null : { row: tileRow + clipCol, col: tileCol + clipRow }
 		}
@@ -324,8 +340,8 @@ export async function pasteSpecial(
 	const moved = (formula: string, cell: CellPosition, row: number, col: number): string => {
 		if (held === null) return formula
 
-		const rows = row - sourceRowOf(held, cell.row)
-		const cols = col - (held.grid.range.startCol + cell.col)
+		const rows = row - (sourceRowOf(held, cell.row) + live.rows)
+		const cols = col - (held.grid.range.startCol + live.cols + cell.col)
 
 		if (transpose) return transposedFormula(formula, copied, landingFor(row, col), rows, cols)
 
@@ -340,7 +356,7 @@ export async function pasteSpecial(
 		return translate(rows, cols)
 	}
 	if (paste === "validation" && held !== null) {
-		const handled = await pasteValidationCopies(document, sheet, held, pasted, clipCell, transpose ? moved : null, changes)
+		const handled = await pasteValidationCopies(document, sheet, held, live, pasted, clipCell, transpose ? moved : null, changes)
 
 		if (handled !== null && !("refused" in handled)) changes.select(sheet, { activeRow: at.row, activeCol: at.col, ranges: [range] })
 
@@ -367,8 +383,8 @@ export async function pasteSpecial(
 		let exact = true
 
 		if (paste === "link" && held !== null) {
-			const sourceRow = sourceRowOf(held, cell.row)
-			const sourceCol = held.grid.range.startCol + cell.col
+			const sourceRow = sourceRowOf(held, cell.row) + live.rows
+			const sourceCol = held.grid.range.startCol + live.cols + cell.col
 
 			input = `=${referenceText(
 				{
@@ -531,6 +547,7 @@ async function pasteValidationCopies(
 	document: XlsxDocument,
 	sheet: SheetId,
 	held: XlsxClip,
+	live: Moved,
 	pasted: readonly CellPosition[],
 	clipCell: (row: number, col: number) => CellPosition,
 	transposed: ((formula: string, cell: CellPosition, row: number, col: number) => string) | null,
@@ -550,7 +567,13 @@ async function pasteValidationCopies(
 	}
 
 	// Only the rules over the copied cells.
-	const copied = held.grid.range
+	const { range } = held.grid
+	const copied = {
+		startRow: range.startRow + live.rows,
+		startCol: range.startCol + live.cols,
+		endRow: range.endRow + live.rows,
+		endCol: range.endCol + live.cols
+	}
 	const over = rules.filter(rule =>
 		rule.ranges.some(
 			r => r.startRow <= copied.endRow && r.endRow >= copied.startRow && r.startCol <= copied.endCol && r.endCol >= copied.startCol
@@ -563,7 +586,7 @@ async function pasteValidationCopies(
 
 	for (const { row, col } of pasted) {
 		const cell = clipCell(row, col)
-		const sourceRow = sourceRowOf(held, cell.row)
+		const sourceRow = sourceRowOf(held, cell.row) + live.rows
 		const sourceCol = copied.startCol + cell.col
 		const index = over.findIndex(rule =>
 			rule.ranges.some(r => sourceRow >= r.startRow && sourceRow <= r.endRow && sourceCol >= r.startCol && sourceCol <= r.endCol)
@@ -634,6 +657,7 @@ function pasteWidths(
 	sheet: SheetId,
 	at: { readonly row: number; readonly col: number },
 	held: XlsxClip,
+	movedCols: number,
 	sourceCols: number,
 	changes: SheetChangeSink,
 	area: SheetRange | undefined
@@ -653,7 +677,7 @@ function pasteWidths(
 	const targets = new Uint32Array(count)
 
 	for (let i = 0; i < count; i++) {
-		sources[i] = held.grid.range.startCol + (i % sourceCols)
+		sources[i] = held.grid.range.startCol + movedCols + (i % sourceCols)
 		targets[i] = at.col + i
 	}
 

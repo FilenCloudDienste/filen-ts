@@ -234,6 +234,34 @@ describe("ODS pictures and shapes edited", () => {
 		}
 	})
 
+	it("writes an inserted picture at its size once a column under it is wider", async () => {
+		const { session, sheet } = await open(workbook(SHAPE))
+		const inserted = await session.command({
+			type: "drawing.insertImage",
+			sheet,
+			placement: { from: { row: 1, col: 1, rowOff: 0, colOff: 0 }, cx: 12_700 * 80, cy: 12_700 * 20 },
+			bytes: PNG,
+			name: "Dot",
+			alt: ""
+		})
+
+		expect(inserted.ok).toBe(true)
+
+		const resized = await session.command({
+			type: "axis.resize",
+			sheet,
+			axis: "cols",
+			indices: Uint32Array.of(1),
+			sizes: Float32Array.of(20)
+		})
+
+		expect(resized.ok).toBe(true)
+		expect(entry(await saved(session), "content.xml")).toMatch(
+			/<draw:frame [^>]*draw:name="Dot"[^>]*svg:width="80pt" svg:height="20pt"/
+		)
+		session.close()
+	})
+
 	it("adds an inserted chart as a chart object of its own", async () => {
 		const rows = ["Fruit,Sold", "Apple,3", "Pear,5"]
 			.map(line => {

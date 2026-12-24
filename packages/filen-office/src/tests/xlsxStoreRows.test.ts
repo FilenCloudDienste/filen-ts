@@ -3,7 +3,7 @@ import { CellKind, RowFlag } from "../core/xlsx/model/types"
 import { BLOCK_ROWS, SheetStore, StoreBuilder } from "../core/xlsx/read/index"
 import { FormulaTable } from "../core/xlsx/model/formulas"
 import { SheetStrings } from "../core/xlsx/model/strings"
-import { rowState } from "../core/xlsx/edit/history"
+import { StoreSnapshot, rowState } from "../core/xlsx/edit/history"
 
 // Rows and cells set many at a time (a format on whole rows or a long column, a resize of many): the same as one
 // setRow or setCell each, with each block rebuilt once.
@@ -77,6 +77,18 @@ describe("setting existing rows' properties", () => {
 		expect(block.rowFlags).toEqual(before)
 		expect((store.blocks[0]!.rowFlags[2] ?? 0) & RowFlag.HIDDEN).toBe(RowFlag.HIDDEN)
 		expect(store.blocks[0]!.values).toEqual(block.values)
+	})
+
+	it("keeps a snapshot's row heights and styles once a cell was added to a block it holds", () => {
+		const store = storeOf(10, 0)
+		const before = rowState(store, 2)
+		const snapshot = new StoreSnapshot(store, true)
+
+		store.setCell(5, 3, CellKind.NUMBER, 1, 0, -1)
+		store.setRow(2, 90, 4, RowFlag.CUSTOM_HEIGHT | RowFlag.CUSTOM_FORMAT)
+		snapshot.restore(store)
+
+		expect(rowState(store, 2)).toEqual(before)
 	})
 
 	it("drops a row left vacant and adds a missing one, as setRow does", () => {

@@ -1,10 +1,16 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { parseCsvFile } from "../core/sheet/csv/csvView"
-import type { SheetCommandResult, SheetDocState } from "../core/sheet/protocol"
+import type { SheetCommand, SheetCommandResult, SheetDocState, SheetId, SheetSessionApi } from "../core/sheet/protocol"
+import { bytesSource } from "../core/opc/index"
+import { XLSX_FEATURES } from "../core/sheet/commands"
 import { sheetRegistry } from "../core/sheet/registry"
 import { RenderStyleTable, SESSION_HISTORY_STEPS, SheetSession, sessionFeature } from "../core/sheet/session"
 import { TEXT_SHEET, TextSheetDocument, textFeature } from "../core/sheet/text"
-import { IMMEDIATE, cells, firstTile, tileTexts } from "./sheetSessionFixtures"
+import { XlsxDocument } from "../core/xlsx/edit/document"
+import type { RowBlock, SheetStore } from "../core/xlsx/model/store"
+import { openXlsx } from "../core/xlsx/read/index"
+import { IMMEDIATE, buildFixture, cells, changeOf, firstTile, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { parts } from "./xlsxWriteFixtures"
 
 // The undo history's bounds: at most SESSION_HISTORY_STEPS steps and a byte budget, never evicting the newest step,
 // and a save point whose step fell out stays unreachable.
@@ -168,6 +174,357 @@ describe("the sheet undo history", () => {
 
 		expect(state.canUndo).toBe(false)
 		expect(state.dirty).toBe(true)
+		session.close()
+	})
+})
+
+// Rows with cells in columns A and D only.
+const GAPPED = `<sheetData>${Array.from({ length: 6 }, (_, r) => `<row r="${r + 1}"><c r="A${r + 1}"><v>${6 - r}</v></c><c r="D${r + 1}"><v>7</v></c></row>`).join("")}</sheetData>`
+
+describe("row heights across undo and redo", () => {
+	// A structure edit whose step keeps the store's blocks, a cell added to one of them, row 4 resized, then the block
+	// built again for a new row.
+	const edits = (sheet: SheetId, first: SheetCommand): SheetCommand[] => [
+		first,
+		{ type: "cells.set", sheet, cells: cells([[2, 1, "x"]]) },
+		{ type: "axis.resize", sheet, axis: "rows", indices: Uint32Array.of(3), sizes: Float32Array.of(90) },
+		{ type: "cells.set", sheet, cells: cells([[8, 0, "new"]]) }
+	]
+	const heights = async (session: SheetSessionApi, sheet: SheetId): Promise<number[][]> => {
+		const { rows } = await session.layout(sheet)
+
+		return [[...rows.indices], [...rows.sizes]]
+	}
+
+	it("undoes a row's height under the deletion of an empty column", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: GAPPED }] })
+		const sheet = info.activeSheet
+		const start = await heights(session, sheet)
+
+		for (const command of edits(sheet, { type: "axis.delete", sheet, axis: "cols", at: 2, count: 1 }))
+			changeOf(await session.command(command))
+
+		for (let k = 0; k < 4; k++) await session.undo()
+
+		expect(await heights(session, sheet)).toEqual(start)
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toContain('<row r="4">')
+		session.close()
+	})
+
+	it("redoes inserted cells without a height set after them", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: GAPPED }] })
+		const sheet = info.activeSheet
+		const start = await heights(session, sheet)
+		const range = { startRow: 0, startCol: 1, endRow: 0, endCol: 1 }
+
+		for (const command of edits(sheet, { type: "cells.shift", sheet, range, edit: "insert", axis: "rows" }))
+			changeOf(await session.command(command))
+
+		for (let k = 0; k < 4; k++) await session.undo()
+
+		expect(await heights(session, sheet)).toEqual(start)
+
+		changeOf(await session.redo())
+
+		expect(await heights(session, sheet)).toEqual(start)
+		session.close()
+	})
+})
+
+describe("sheet data undo steps keep", () => {
+	const ROWS = 4000
+	const COLS = 8
+	const name = (row: number, col: number): string => `${String.fromCharCode(65 + col)}${row + 1}`
+	const body = `<sheetData>${Array.from({ length: ROWS }, (_, r) => `<row r="${r + 1}">${Array.from({ length: COLS }, (_, c) => `<c r="${name(r, c)}"><v>${r * COLS + c}</v></c>`).join("")}</row>`).join("")}</sheetData>`
+	const workbook = buildFixture({
+		sheets: [
+			{ name: "One", body },
+			{ name: "Two", body }
+		]
+	})
+
+	interface Opened {
+		readonly session: SheetSession<XlsxDocument>
+		readonly document: XlsxDocument
+		readonly sheets: readonly SheetId[]
+		// The bytes of the blocks the undo stack's snapshots hold and no sheet has.
+		held(): number
+		// What the history counts, and how many steps it keeps.
+		weight(): number
+		steps(): number
+		content(): string
+	}
+
+	async function openWorkbook(historyBytes?: number): Promise<Opened> {
+		const read = await openXlsx(bytesSource(workbook.slice()), { slicing: IMMEDIATE })
+
+		if (!read.ok) throw new Error(read.message)
+
+		const styles = new RenderStyleTable()
+		const document = new XlsxDocument(read.workbook, styles, { kind: "xlsx" })
+		const session = new SheetSession(
+			document,
+			styles,
+			{
+				features: own => sheetRegistry([...XLSX_FEATURES, sessionFeature(own)]),
+				...(historyBytes !== undefined && { historyBytes })
+			},
+			{ kind: "xlsx", slicing: IMMEDIATE },
+			() => undefined
+		)
+
+		await session.start()
+		await document.readyAllSheets()
+
+		const history = (session as unknown as { readonly history: { readonly weight: number; readonly undos: readonly unknown[] } })
+			.history
+		const sheets = document.workbook.sheets.map(sheet => sheet.id)
+		const stores = (): SheetStore[] => sheets.map(sheet => document.store(sheet) as SheetStore)
+		const seen = new Set<RowBlock>()
+
+		for (const store of stores()) {
+			const hold = store.hold.bind(store)
+
+			store.hold = (blocks, copied) => {
+				for (const block of blocks) seen.add(block)
+
+				hold(blocks, copied)
+			}
+		}
+
+		return {
+			session,
+			document,
+			sheets,
+			held: () => {
+				const live = new Set(stores().flatMap(store => store.blocks))
+
+				return [...seen].reduce((sum, block) => sum + (live.has(block) ? 0 : block.bytes()), 0)
+			},
+			weight: () => history.weight,
+			steps: () => history.undos.length,
+			content: () =>
+				stores()
+					.map(store => {
+						let hash = 0
+
+						store.forEachCell({ startRow: 0, startCol: 0, endRow: ROWS, endCol: COLS }, (row, col, slot) => {
+							hash = (Math.imul(hash, 31) + store.value(slot) * 7 + row * COLS + col) | 0
+						})
+
+						return hash
+					})
+					.join()
+		}
+	}
+
+	const deleteCol = (sheet: SheetId): SheetCommand => ({ type: "axis.delete", sheet, axis: "cols", at: 1, count: 1 })
+	const deleteRow = (sheet: SheetId): SheetCommand => ({ type: "axis.delete", sheet, axis: "rows", at: 50, count: 1 })
+	const set = (sheet: SheetId, text: string): SheetCommand => ({ type: "cells.set", sheet, cells: cells([[0, 0, text]]) })
+
+	it("counts the blocks a column deletion replaced, on every sheet", async () => {
+		const { session, sheets, held, weight, steps } = await openWorkbook()
+
+		for (const sheet of [sheets[0] ?? 0, sheets[1] ?? 0, sheets[0] ?? 0]) changeOf(await session.command(deleteCol(sheet)))
+
+		expect(steps()).toBe(3)
+		expect(held()).toBeGreaterThan(3 * ROWS * 15)
+		expect(weight()).toBeGreaterThanOrEqual(held())
+		session.close()
+	})
+
+	it("evicts older steps for the sheet data they keep, and undoes the kept ones exactly", async () => {
+		const { session, sheets, steps, content } = await openWorkbook(2_000_000)
+		const sheet = sheets[0] ?? 0
+		const states: string[] = []
+
+		for (let k = 0; k < 6; k++) {
+			states.push(content())
+			changeOf(await session.command(deleteCol(sheet)))
+		}
+
+		const kept = steps()
+
+		expect(kept).toBeGreaterThan(0)
+		expect(kept).toBeLessThan(6)
+
+		for (let k = 0; k < kept; k++) await session.undo()
+
+		expect(content()).toBe(states[6 - kept])
+		session.close()
+	})
+
+	it("counts a block a row deletion holds once a later edit replaces it, the edit undone too", async () => {
+		const { session, sheets, held, weight } = await openWorkbook()
+		const sheet = sheets[0] ?? 0
+
+		for (let k = 0; k < 8; k++) {
+			changeOf(await session.command(deleteRow(sheet)))
+			changeOf(await session.command(set(sheet, String(k))))
+			await session.undo()
+		}
+
+		changeOf(await session.command(deleteRow(sheet)))
+
+		expect(held()).toBeGreaterThan(0)
+		expect(weight()).toBeGreaterThanOrEqual(held())
+		session.close()
+	})
+
+	it("counts a block a row deletion holds once an edit refused after it ran has replaced it", async () => {
+		const { session, document, sheets, held, weight, steps } = await openWorkbook()
+		const sheet = sheets[0] ?? 0
+		const every = cells(Array.from({ length: ROWS }, (_, row) => [row, 0, "x"] as [number, number, string]))
+		const check = vi.spyOn(document, "checkEdit")
+
+		for (let k = 0; k < 4; k++) {
+			changeOf(await session.command(deleteRow(sheet)))
+			check.mockReturnValueOnce({ reason: "unsupported", detail: "stub" })
+			expect((await session.command({ type: "cells.set", sheet, cells: every })).ok).toBe(false)
+		}
+
+		check.mockRestore()
+		changeOf(await session.command(deleteRow(sheet)))
+
+		expect(steps()).toBe(5)
+		expect(held()).toBeGreaterThan(3 * ROWS * COLS * 10)
+		expect(weight()).toBeGreaterThanOrEqual(held())
+		session.close()
+	})
+
+	it("counts nothing more for steps undone and done again, or undone for good", async () => {
+		const { session, sheets, weight } = await openWorkbook()
+		const sheet = sheets[0] ?? 0
+		const range = { startRow: 0, startCol: 1, endRow: 0, endCol: 1 }
+
+		for (const command of [deleteCol(sheet), { type: "cells.shift", sheet, range, edit: "insert", axis: "rows" } as const]) {
+			changeOf(await session.command(command))
+
+			const once = weight()
+
+			for (let k = 0; k < 5; k++) {
+				await session.undo()
+				await session.redo()
+			}
+
+			expect(weight()).toBe(once)
+
+			for (let k = 0; k < 5; k++) {
+				await session.undo()
+				changeOf(await session.command(command))
+			}
+
+			expect(weight()).toBeLessThan(once * 1.1)
+			await session.undo()
+			expect(weight()).toBe(0)
+		}
+
+		session.close()
+	})
+
+	it("keeps nothing counted for an undone edit of several structure changes, nor the older steps' room", async () => {
+		const spans = [1, 3, 5].map(at => ({ at, count: 1 }))
+		const { session, sheets, weight, steps } = await openWorkbook(4_000_000)
+		const sheet = sheets[0] ?? 0
+		const deletions = async (): Promise<void> => {
+			for (const at of [5, 3, 1]) changeOf(await session.command({ type: "axis.delete", sheet, axis: "cols", at, count: 1 }))
+		}
+		const undone: (() => Promise<void>)[] = [
+			async () => {
+				changeOf(await session.command({ type: "axis.delete", sheet, axis: "cols", spans }))
+				await session.undo()
+			},
+			async () => {
+				await session.group("begin")
+				await deletions()
+				await session.group("rollback")
+			},
+			async () => {
+				await session.group("begin")
+				await deletions()
+				await session.group("commit")
+				await session.undo()
+			},
+			// A row insertion holds the blocks the deletion made, which typing then replaces.
+			async () => {
+				await session.group("begin")
+				changeOf(await session.command(deleteCol(sheet)))
+				changeOf(await session.command({ type: "axis.insert", sheet, axis: "rows", at: ROWS, count: 1 }))
+
+				for (let row = 0; row < ROWS; row += 200)
+					changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[row, 0, "x"]]) }))
+
+				await session.group("commit")
+				await session.undo()
+				await session.redo()
+				await session.undo()
+			}
+		]
+
+		for (let k = 0; k < 5; k++) changeOf(await session.command(set(sheet, String(k))))
+
+		for (const run of undone) {
+			for (let k = 0; k < 3; k++) {
+				const kept = steps()
+				const before = weight()
+
+				await run()
+				changeOf(await session.command(set(sheet, "typed")))
+
+				expect(steps()).toBe(kept + 1)
+				// Typing replaces a block or two at most.
+				expect(weight() - before).toBeLessThan(200_000)
+			}
+		}
+
+		session.close()
+	})
+
+	it("still counts what an older step holds once a group that replaced it is undone", async () => {
+		const { session, document, sheets, weight } = await openWorkbook()
+		const sheet = sheets[0] ?? 0
+		const store = document.store(sheet) as SheetStore
+		const before = store.blocks.slice()
+
+		changeOf(await session.command(deleteRow(sheet)))
+
+		const held = (): number => before.reduce((sum, block) => sum + (store.blocks.includes(block) ? 0 : block.bytes()), 0)
+
+		for (const action of ["commit", "rollback"] as const) {
+			await session.group("begin")
+
+			for (let row = 0; row < ROWS; row += 200)
+				changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[row, 0, "x"]]) }))
+
+			changeOf(await session.command(deleteCol(sheet)))
+			await session.group(action)
+
+			if (action === "commit") await session.undo()
+
+			changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 0, "y"]]) }))
+			expect(held()).toBeGreaterThan(300_000)
+			expect(weight()).toBeGreaterThanOrEqual(held())
+		}
+
+		session.close()
+	})
+
+	it("commits a group whose steps keep more sheet data than the budget, dropping the older steps", async () => {
+		const { session, sheets, steps, content } = await openWorkbook(1_200_000)
+		const sheet = sheets[0] ?? 0
+
+		changeOf(await session.command(set(sheet, "9")))
+
+		const before = content()
+
+		await session.group("begin")
+
+		for (let k = 0; k < 4; k++) changeOf(await session.command(deleteCol(sheet)))
+
+		expect((await session.group("commit")).ok).toBe(true)
+		expect(steps()).toBe(1)
+		await session.undo()
+		expect(content()).toBe(before)
 		session.close()
 	})
 })

@@ -135,7 +135,7 @@ const PLACEMENT: ReadonlySet<string> = new Set(["from", "to", "pos", "ext"])
 
 // The anchors of an object: its own, or one per branch of the mc:AlternateContent around it (each branch places the
 // object for its readers, so all move together).
-function anchorsOf(document: XmlDocument, object: DrawingObjectRecord): number[] {
+export function anchorsOf(document: XmlDocument, object: DrawingObjectRecord): number[] {
 	if (object.node === object.anchorNode) return [object.anchorNode]
 
 	const anchors: number[] = []
@@ -169,15 +169,8 @@ function contentsOf(document: XmlDocument, anchor: number): number[] {
 	return []
 }
 
-// An anchor's placement written again and the frames its content records (a:xfrm under spPr or grpSpPr, xdr:xfrm of
-// a graphic frame) set to `box`, as Excel writes them. False when the anchor has no placement to replace.
-function placeAnchor(
-	document: XmlDocument,
-	editor: XmlEditor,
-	anchorNode: number,
-	anchor: DrawingAnchor,
-	box: { x: number; y: number; cx: number; cy: number }
-): boolean {
+// An anchor's placement written again. False when it has none to replace.
+export function writePlacement(document: XmlDocument, editor: XmlEditor, anchorNode: number, anchor: DrawingAnchor): boolean {
 	const placement: number[] = []
 
 	for (let child = document.firstChildElement(anchorNode); child >= 0; child = document.nextSiblingElement(child))
@@ -190,6 +183,20 @@ function placeAnchor(
 	editor.replace(first, placementMarkup(prefixOf(document, anchorNode), anchor))
 
 	for (const node of placement.slice(1)) editor.remove(node)
+
+	return true
+}
+
+// An anchor's placement written again and the frames its content records (a:xfrm under spPr or grpSpPr, xdr:xfrm of
+// a graphic frame) set to `box`, as Excel writes them. False when the anchor has no placement to replace.
+function placeAnchor(
+	document: XmlDocument,
+	editor: XmlEditor,
+	anchorNode: number,
+	anchor: DrawingAnchor,
+	box: { x: number; y: number; cx: number; cy: number }
+): boolean {
+	if (!writePlacement(document, editor, anchorNode, anchor)) return false
 
 	for (const content of contentsOf(document, anchorNode)) {
 		const local = document.localName(content)

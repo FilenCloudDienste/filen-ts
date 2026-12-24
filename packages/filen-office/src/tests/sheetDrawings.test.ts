@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest"
-import type { SheetSessionApi } from "../core/sheet/protocol"
+import { describe, expect, it, vi } from "vitest"
+import type { SheetChange, SheetCommand, SheetSessionApi } from "../core/sheet/protocol"
 import type { DrawingAnchor } from "../core/xlsx/drawings/anchor"
 import type { SheetDrawingObject, SheetDrawings } from "../core/xlsx/drawings/feature"
+import { anchorBox, axisPositions, type AnchorBox } from "../core/xlsx/drawings/geometry"
 import { ItemKind, ItemInt, ITEM_INTS } from "../core/drawingml/displayList"
-import { buildFixture, savedBytes } from "./sheetSessionFixtures"
+import { XlsxDocument } from "../core/xlsx/edit/document"
+import { buildFixture, cells, savedBytes } from "./sheetSessionFixtures"
 import { changeOf, entries, refusalOf, settle } from "./sheetNotesFixtures"
 import {
 	CONNECTOR,
@@ -710,6 +712,305 @@ describe("sheet WordArt", () => {
 
 		expect(await render("TextBox 2")).toEqual(["prstTxWarp:textArchUp"])
 		expect(await render("Picture 1")).toBeUndefined()
+		session.close()
+	})
+})
+
+describe("objects that keep their size", () => {
+	// Picture 1 of the fixture ("oneCell", B2 to D6) with row 4 150 px high, a text box that sizes with its cells, and a
+	// picture that stays where it is.
+	const FIXED = PICTURE.replace('editAs="oneCell"', 'editAs="absolute"').replace('name="Picture 1"', 'name="Fixed"')
+
+	async function openTall(): Promise<{ session: SheetSessionApi; sheet: number; box: (name: string) => Promise<AnchorBox> }> {
+		const bytes = withMedia(
+			buildFixture({
+				...DRAWINGS,
+				parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(PICTURE, TEXT_BOX, FIXED), type: TYPES.drawing } }
+			}),
+			{ "xl/media/image1.png": PNG }
+		)
+		const { session, sheets } = await openDrawings(bytes)
+		const sheet = sheets[0] ?? 0
+		const box = async (name: string): Promise<AnchorBox> => {
+			const object = objectOf(await drawingsOf(session, sheet), name)
+			const layout = await session.layout(sheet)
+
+			return anchorBox(object.anchor, axisPositions(layout.rows), axisPositions(layout.cols))
+		}
+
+		return { session, sheet, box }
+	}
+
+	const px = (box: AnchorBox): number[] => [box.x, box.y, box.cx, box.cy].map(emu => emu / 9525)
+	const resize = (sheet: number, axis: "rows" | "cols", index: number, size: number): SheetCommand => ({
+		type: "axis.resize",
+		sheet,
+		axis,
+		indices: Uint32Array.of(index),
+		sizes: Float32Array.of(size)
+	})
+
+	it("keeps a picture's size as rows and columns under it are resized, hidden, shown, deleted and inserted", async () => {
+		const { session, sheet, box } = await openTall()
+		const edits: readonly SheetCommand[] = [
+			resize(sheet, "rows", 3, 150),
+			resize(sheet, "cols", 1, 300),
+			{ type: "axis.insert", sheet, axis: "rows", at: 3, count: 1 },
+			{ type: "axis.hide", sheet, axis: "rows", spans: [{ start: 2, end: 3 }], hidden: true },
+			{ type: "axis.hide", sheet, axis: "rows", spans: [{ start: 2, end: 3 }], hidden: false },
+			{ type: "axis.delete", sheet, axis: "rows", at: 4, count: 1 },
+			resize(sheet, "cols", 1, 10),
+			{ type: "axis.delete", sheet, axis: "cols", at: 1, count: 1 }
+		]
+		const start = (await drawingsOf(session, sheet))?.objects
+
+		expect(px(await box("Picture 1"))).toEqual([64, 20, 128, 80])
+
+		const texts: string[] = []
+
+		for (const edit of edits) {
+			changeOf(await session.command(edit))
+			expect(px(await box("Picture 1"))).toEqual([64, 20, 128, 80])
+			// Always where it was.
+			expect(px(await box("Fixed"))).toEqual([64, 20, 128, 80])
+			texts.push(JSON.stringify(await drawingsOf(session, sheet)))
+		}
+
+		for (let k = edits.length - 1; k >= 0; k--) {
+			await session.undo()
+			expect(JSON.stringify((await drawingsOf(session, sheet))?.objects)).toBe(
+				k === 0 ? JSON.stringify(start) : JSON.stringify((JSON.parse(texts[k - 1] ?? "") as SheetDrawings).objects)
+			)
+		}
+
+		for (const text of texts) {
+			await session.redo()
+			expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(text)
+		}
+
+		const bytes = await savedBytes(session)
+
+		session.close()
+
+		const reopened = await openDrawings(bytes)
+		const layout = await reopened.session.layout(reopened.sheets[0] ?? 0)
+		const { anchor } = objectOf(await drawingsOf(reopened.session, reopened.sheets[0] ?? 0), "Picture 1")
+
+		expect(px(anchorBox(anchor, axisPositions(layout.rows), axisPositions(layout.cols)))).toEqual([64, 20, 128, 80])
+		reopened.session.close()
+	})
+
+	it("moves a picture with its first cell, and sizes the others with theirs", async () => {
+		const { session, sheet, box } = await openTall()
+
+		changeOf(await session.command(resize(sheet, "rows", 0, 50)))
+		changeOf(await session.command(resize(sheet, "rows", 2, 100)))
+		expect(px(await box("Picture 1"))).toEqual([64, 50, 128, 80])
+		expect(px(await box("Fixed"))).toEqual([64, 20, 128, 80])
+		expect(px(await box("TextBox 2"))).toEqual([320, 50, 128, 120])
+		session.close()
+	})
+
+	it("leaves the drawing as it is where no kept size changes", async () => {
+		const { session, sheet } = await openTall()
+		const before = JSON.stringify((await drawingsOf(session, sheet))?.objects)
+
+		changeOf(await session.command(resize(sheet, "rows", 20, 150)))
+		changeOf(await session.command(resize(sheet, "cols", 9, 150)))
+		expect(JSON.stringify((await drawingsOf(session, sheet))?.objects)).toBe(before)
+		session.close()
+	})
+
+	it("keeps a picture's size as shifted cells move it past rows of other heights", async () => {
+		const { session, sheet, box } = await openTall()
+
+		changeOf(await session.command(resize(sheet, "rows", 7, 150)))
+		changeOf(
+			await session.command({
+				type: "cells.shift",
+				sheet,
+				range: { startRow: 0, startCol: 1, endRow: 3, endCol: 2 },
+				edit: "insert",
+				axis: "rows"
+			})
+		)
+		expect(px(await box("Picture 1"))).toEqual([64, 100, 128, 80])
+		session.close()
+	})
+
+	it("places a picture where it is moved to, one that stays where it is too", async () => {
+		const { session, sheet, box } = await openTall()
+
+		changeOf(await session.command(resize(sheet, "rows", 7, 150)))
+
+		const fixed = objectOf(await drawingsOf(session, sheet), "Fixed")
+		const anchor: DrawingAnchor = {
+			mode: "twoCell",
+			editAs: "absolute",
+			from: { row: 5, col: 1, rowOff: 0, colOff: 0 },
+			to: { row: 9, col: 3, rowOff: 0, colOff: 0 }
+		}
+
+		changeOf(await session.command({ type: "drawing.move", sheet, key: fixed.key, stamp: fixed.stamp, anchor }))
+		expect(px(await box("Fixed"))).toEqual([64, 100, 128, 210])
+		session.close()
+	})
+
+	// A picture on each of `count` rows, 80 px high over the four rows from its own.
+	async function openCatalogue(count: number): Promise<{ session: SheetSessionApi; sheet: number }> {
+		const pictures = Array.from({ length: count }, (_, k) =>
+			PICTURE.replace("<xdr:row>5<", `<xdr:row>${String(k + 5)}<`)
+				.replace("<xdr:row>1<", `<xdr:row>${String(k + 1)}<`)
+				.replace('name="Picture 1"', `name="P${String(k)}"`)
+		)
+		const { session, sheets } = await openDrawings(
+			withMedia(
+				buildFixture({
+					...DRAWINGS,
+					sheets: DRAWINGS.sheets.map((sheet, k) =>
+						k === 0
+							? {
+									...sheet,
+									body: `<sheetData>${Array.from({ length: count + 1 }, (_, r) => `<row r="${String(r + 1)}"><c r="A${String(r + 1)}"><v>${String(r)}</v></c></row>`).join("")}</sheetData><drawing r:id="rId1"/>`
+								}
+							: sheet
+					),
+					parts: { ...DRAWINGS.parts, "xl/drawings/drawing1.xml": { text: wsDr(...pictures), type: TYPES.drawing } }
+				}),
+				{ "xl/media/image1.png": PNG }
+			)
+		)
+		const sheet = sheets[0] ?? 0
+
+		await drawingsOf(session, sheet)
+		await settle()
+
+		return { session, sheet }
+	}
+
+	async function heightsOf(session: SheetSessionApi, sheet: number, change?: SheetChange): Promise<Set<number>> {
+		const layout = change === undefined ? await session.layout(sheet) : change.layouts[0]?.layout
+		const drawings = layout?.extensions?.drawings
+		const { rows, cols } = await session.layout(sheet)
+
+		expect(drawings?.objects.length).toBeGreaterThan(0)
+
+		return new Set(
+			(drawings?.objects ?? []).map(object =>
+				Math.round(anchorBox(object.anchor, axisPositions(rows), axisPositions(cols)).cy / 9525)
+			)
+		)
+	}
+
+	it("keeps the sizes through a group of hundreds of resizes and hides, whatever the drawing's bytes, as one step", async () => {
+		const count = 300
+		const { session, sheet } = await openCatalogue(count)
+		const start = JSON.stringify(await drawingsOf(session, sheet))
+
+		expect(await heightsOf(session, sheet)).toEqual(new Set([80]))
+		expect((await session.group("begin")).ok).toBe(true)
+
+		for (let row = 1; row <= count; row++) {
+			changeOf(await session.command(resize(sheet, "rows", row, 60)))
+
+			if (row % 3 === 0)
+				changeOf(await session.command({ type: "axis.hide", sheet, axis: "rows", spans: [{ start: row, end: row }], hidden: true }))
+		}
+
+		const committed = await session.group("commit")
+
+		if (!committed.ok) throw new Error("refused")
+
+		// The commit gives the client the anchors.
+		expect(await heightsOf(session, sheet, committed.change)).toEqual(new Set([80]))
+
+		const done = JSON.stringify(await drawingsOf(session, sheet))
+
+		await session.undo()
+		expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(start)
+		expect(await heightsOf(session, sheet)).toEqual(new Set([80]))
+		await session.redo()
+		expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(done)
+		session.close()
+	})
+
+	it("keeps the sizes through a group that inserts and deletes rows and works on objects between, and rolls it back", async () => {
+		const { session, sheet } = await openCatalogue(12)
+		const start = JSON.stringify(await drawingsOf(session, sheet))
+		const run = async (): Promise<void> => {
+			expect((await session.group("begin")).ok).toBe(true)
+			changeOf(await session.command(resize(sheet, "rows", 6, 150)))
+			changeOf(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 4, count: 2 }))
+			changeOf(await session.command(resize(sheet, "rows", 5, 7)))
+
+			// Saved with the anchors, the group open.
+			const saved = await openDrawings(await savedBytes(session))
+
+			expect(await heightsOf(saved.session, saved.sheets[0] ?? 0)).toEqual(new Set([80]))
+			saved.session.close()
+			changeOf(await session.command(resize(sheet, "rows", 8, 90)))
+
+			// Refused for its stale stamp, after the anchors that waited were written.
+			const { key, stamp } = objectOf(await drawingsOf(session, sheet), "P11")
+
+			expect(refusalOf(await session.command({ type: "drawing.delete", sheet, objects: [{ key, stamp: `${stamp}x` }] }))).toBe(
+				"unsupported"
+			)
+			expect(await heightsOf(session, sheet)).toEqual(new Set([80]))
+
+			const last = objectOf(await drawingsOf(session, sheet), "P0")
+
+			changeOf(await session.command({ type: "drawing.delete", sheet, objects: [{ key: last.key, stamp: last.stamp }] }))
+			changeOf(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 7, count: 2 }))
+		}
+
+		await run()
+
+		const committed = await session.group("commit")
+
+		if (!committed.ok) throw new Error("refused")
+
+		expect(await heightsOf(session, sheet, committed.change)).toEqual(new Set([80]))
+
+		const done = JSON.stringify(await drawingsOf(session, sheet))
+
+		await session.undo()
+		expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(start)
+		await session.redo()
+		expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(done)
+		await session.undo()
+		await run()
+		expect((await session.group("rollback")).ok).toBe(true)
+		expect(JSON.stringify(await drawingsOf(session, sheet))).toBe(start)
+
+		// Nothing of the group is left over for the next edit.
+		changeOf(await session.command(resize(sheet, "rows", 3, 100)))
+		expect(await heightsOf(session, sheet)).toEqual(new Set([80]))
+		session.close()
+	})
+
+	it("reads the rows' places once for edits that change no size, and again after one was undone", async () => {
+		const { session, sheet, box } = await openTall()
+		const layouts = vi.spyOn(XlsxDocument.prototype, "axisLayouts")
+		const type = async (row: number): Promise<void> => {
+			changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[row, 0, "x"]]) }))
+		}
+
+		await type(0)
+		layouts.mockClear()
+		for (let row = 1; row < 20; row++) await type(row)
+
+		expect(layouts).not.toHaveBeenCalled()
+		layouts.mockRestore()
+
+		changeOf(await session.command(resize(sheet, "rows", 0, 50)))
+		await type(20)
+		await session.undo()
+		await session.undo()
+		await type(21)
+		changeOf(await session.command(resize(sheet, "rows", 2, 100)))
+		expect(px(await box("Picture 1"))).toEqual([64, 20, 128, 80])
+		expect(px(await box("Fixed"))).toEqual([64, 20, 128, 80])
 		session.close()
 	})
 })

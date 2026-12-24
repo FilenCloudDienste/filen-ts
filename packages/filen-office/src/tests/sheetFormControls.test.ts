@@ -505,6 +505,20 @@ describe("form controls: editing", () => {
 		session.close()
 	})
 
+	it("leaves a control's drawing copy where the control is as a column under both is resized", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+
+		changeOf(
+			await session.command({ type: "axis.resize", sheet, axis: "cols", indices: Uint32Array.of(1), sizes: Float32Array.of(200) })
+		)
+
+		const files = entries(await savedBytes(session))
+
+		expect(files["xl/drawings/drawing1.xml"]).toBe(wsDr(COMPAT))
+		session.close()
+	})
+
 	it("deletes a control with its <controls> entry, properties part and drawing copy; undo brings them back", async () => {
 		const { session, sheets } = await open()
 		const sheet = sheets[0] ?? 0

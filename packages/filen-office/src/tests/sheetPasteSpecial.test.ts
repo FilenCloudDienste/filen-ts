@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest"
 import { combinedEntry, transposedFormula } from "../core/sheet/clipboard/special"
-import { CellFlag, type SheetCommandResult, type SheetPasteSpecial, type SheetRange, type SheetSessionApi } from "../core/sheet/protocol"
+import {
+	CellFlag,
+	SHEET_MAX_COLS,
+	type SheetCommand,
+	type SheetCommandResult,
+	type SheetPasteSpecial,
+	type SheetRange,
+	type SheetSessionApi
+} from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE, buildFixture, changeOf, firstTile, refusalOf, savedBytes, tileEntry } from "./sheetSessionFixtures"
@@ -55,6 +63,28 @@ async function pasteSpecial(
 		special: { ...SPECIAL, ...special },
 		...(options.target !== undefined && { target: options.target })
 	})
+}
+
+// A copy held while rows or columns move, pasted afterwards as often as asked.
+async function heldCopy(
+	session: SheetSessionApi,
+	sheet: number,
+	source: SheetRange
+): Promise<(at: { row: number; col: number }, special: Partial<SheetPasteSpecial>, area?: SheetRange) => Promise<SheetCommandResult>> {
+	const copy = await session.query("copy", { sheet, range: source, cut: false })
+
+	if (!("clip" in copy)) throw new Error("copy refused")
+
+	return (at, special, area) =>
+		session.command({
+			type: "clipboard.paste",
+			sheet,
+			at,
+			text: copy.text,
+			clip: copy.clip,
+			...(area !== undefined && { area }),
+			special: { ...SPECIAL, ...special }
+		})
 }
 
 describe("paste special rules", () => {
@@ -218,6 +248,182 @@ describe("sheet session: paste special", () => {
 		const tile = await firstTile(session, 1)
 
 		expect([tileEntry(tile, 0, 0)?.input, tileEntry(tile, 1, 0)?.input]).toEqual(["=Data!A1", "=Data!B1"])
+	})
+
+	it("links the copied cells where rows and columns inserted or deleted since moved them, as undo and redo do", async () => {
+		const { session } = await openKeys({
+			sheets: [{ name: "S", body: sheetBody([["a"], ["b"], ["c"], ["first"], ["second"], ["third"]]) }]
+		})
+		const move = (type: "axis.insert" | "axis.delete", axis: "rows" | "cols", at: number, count: number) =>
+			session.command(type === "axis.insert" ? { type, sheet: 0, axis, at, count } : { type, sheet: 0, axis, at, count })
+
+		changeOf(await move("axis.insert", "rows", 0, 1))
+
+		// "second" is A6 as copied.
+		const paste = await heldCopy(session, 0, range(5, 0, 5, 0))
+		const linked = async (): Promise<string | null> => {
+			const result = await paste({ row: 0, col: 5 }, { paste: "link" })
+
+			if (!result.ok) return `${result.refusal.reason}:${result.refusal.detail ?? ""}`
+
+			const [input] = await texts(session, [[0, 5]])
+
+			await session.undo()
+
+			return input ?? null
+		}
+
+		expect(await linked()).toBe("=$A$6")
+
+		// The insert older than the copy undone, done again and undone once more.
+		await session.undo()
+		await session.redo()
+		await session.undo()
+		expect(await linked()).toBe("=$A$5")
+		changeOf(await move("axis.insert", "rows", 0, 1))
+		expect(await linked()).toBe("=$A$6")
+
+		changeOf(await move("axis.insert", "rows", 2, 3))
+		expect(await linked()).toBe("=$A$9")
+		await session.undo()
+		expect(await linked()).toBe("=$A$6")
+		changeOf(await move("axis.delete", "rows", 1, 2))
+		expect(await linked()).toBe("=$A$4")
+		changeOf(await move("axis.insert", "cols", 0, 1))
+		expect(await linked()).toBe("=$B$4")
+		// Past the copied cell.
+		changeOf(await move("axis.insert", "rows", 4, 1))
+		expect(await linked()).toBe("=$B$4")
+		// Cells shifted beside it, and with it.
+		changeOf(await session.command({ type: "cells.shift", sheet: 0, range: range(0, 3, 0, 3), edit: "insert", axis: "rows" }))
+		expect(await linked()).toBe("=$B$4")
+		changeOf(await session.command({ type: "cells.shift", sheet: 0, range: range(0, 1, 0, 1), edit: "insert", axis: "rows" }))
+		expect(await linked()).toBe("=$B$5")
+		expect((await paste({ row: 20, col: 5 }, { paste: "values" })).ok).toBe(true)
+		expect(await texts(session, [[20, 5]])).toEqual(["second"])
+		session.close()
+	})
+
+	it("refuses what is read from the copied cells once an edit cut through them, until it is undone", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([["a"], ["b"], ["c"], ["d"]]) }] })
+		const paste = await heldCopy(session, 0, range(1, 0, 2, 0))
+		const refused = { reason: "unsupported", detail: "pasteSpecialCopy" }
+
+		const edits: readonly SheetCommand[] = [
+			{ type: "axis.insert", sheet: 0, axis: "rows", at: 2, count: 1 },
+			{ type: "axis.delete", sheet: 0, axis: "rows", at: 1, count: 1 }
+		]
+
+		for (const edit of edits) {
+			changeOf(await session.command(edit))
+
+			for (const kind of ["link", "comments", "validation"] as const)
+				expect(await paste({ row: 0, col: 5 }, { paste: kind })).toMatchObject({ ok: false, refusal: refused })
+
+			// The columns are as they were.
+			expect((await paste({ row: 0, col: 5 }, { paste: "columnWidths" })).ok).toBe(true)
+
+			// Rows moved meanwhile, then all of it undone.
+			changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "rows", at: 0, count: 1 }))
+			await session.undo()
+			await session.undo()
+
+			changeOf(await paste({ row: 0, col: 5 }, { paste: "link" }))
+			expect(await texts(session, [[1, 5]])).toEqual(["=A3"])
+			await session.undo()
+		}
+
+		// A row put in where the copied one was deleted is not that row.
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 1, count: 1 }))
+		changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "rows", at: 1, count: 1 }))
+		expect(await paste({ row: 0, col: 5 }, { paste: "link" })).toMatchObject({ ok: false, refusal: refused })
+		session.close()
+	})
+
+	it("refuses what is read from the copied cells once they were dragged elsewhere, until that is undone", async () => {
+		const { session } = await openKeys({
+			sheets: [{ name: "S", body: sheetBody([["a"], ["b"], ["c"], ["d"]]) }]
+		})
+		const refused = { ok: false, refusal: { reason: "unsupported", detail: "pasteSpecialCopy" } }
+		const link = { paste: "link" } as const
+		const drag = (from: SheetRange, row: number, col: number): SheetCommand => ({
+			type: "cells.move",
+			sheet: 0,
+			range: from,
+			to: { row, col },
+			copy: false,
+			replace: true
+		})
+		const paste = await heldCopy(session, 0, range(1, 0, 1, 0))
+		const linked = async (): Promise<string | null | undefined> => {
+			changeOf(await paste({ row: 0, col: 5 }, link))
+
+			const [input] = await texts(session, [[0, 5]])
+
+			await session.undo()
+
+			return input
+		}
+
+		changeOf(await session.command(drag(range(1, 0, 1, 0), 4, 2)))
+
+		for (const kind of ["link", "comments", "validation"] as const)
+			expect(await paste({ row: 0, col: 5 }, { paste: kind })).toMatchObject(refused)
+
+		// The copy itself and the columns' widths are as they were.
+		expect((await paste({ row: 0, col: 5 }, { paste: "columnWidths" })).ok).toBe(true)
+		changeOf(await paste({ row: 20, col: 5 }, { paste: "values" }))
+		expect(await texts(session, [[20, 5]])).toEqual(["b"])
+		await session.undo()
+		await session.undo()
+		await session.undo()
+		expect(await linked()).toBe("=$A$2")
+		changeOf(await session.command(drag(range(1, 0, 1, 0), 4, 2)))
+		await session.undo()
+		await session.redo()
+		expect(await paste({ row: 0, col: 5 }, link)).toMatchObject(refused)
+		await session.undo()
+
+		// Another cell dragged onto the copied one, and beside it.
+		changeOf(await session.command(drag(range(2, 0, 2, 0), 1, 0)))
+		await session.undo()
+		expect(await linked()).toBe("=$A$2")
+		changeOf(await session.command(drag(range(2, 0, 2, 0), 5, 0)))
+		expect(await linked()).toBe("=$A$2")
+
+		// A copy of cells a drag brought, that drag then undone.
+		const brought = await heldCopy(session, 0, range(5, 0, 5, 0))
+
+		await session.undo()
+		expect(await brought({ row: 0, col: 5 }, link)).toMatchObject(refused)
+		await session.redo()
+		expect((await brought({ row: 0, col: 5 }, link)).ok).toBe(true)
+		session.close()
+	})
+
+	it("pastes the widths of the copied columns where they moved, cells inserted beside them leaving them alone", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody([[1, 2]]) }] })
+
+		changeOf(
+			await session.command({
+				type: "axis.resize",
+				sheet: 0,
+				axis: "cols",
+				indices: Uint32Array.of(0, 1),
+				sizes: Float32Array.of(280, 140)
+			})
+		)
+
+		const paste = await heldCopy(session, 0, range(0, 1, 0, 1))
+
+		changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "cols", at: 0, count: 1 }))
+		changeOf(await session.command({ type: "cells.shift", sheet: 0, range: range(0, 0, 0, 0), edit: "insert", axis: "cols" }))
+		changeOf(await paste({ row: 0, col: 6 }, { paste: "columnWidths" }))
+
+		const { cols } = await session.layout(0)
+
+		expect(cols.sizes[Array.from(cols.indices).indexOf(6)]).toBe(140)
+		session.close()
 	})
 
 	it("pastes column widths alone", async () => {
@@ -641,6 +847,20 @@ describe("sheet session: paste special comments", () => {
 		session.close()
 	})
 
+	it("pastes the notes of the copied cells where they moved", async () => {
+		const { session, sheets } = await openAnnotated(NOTES)
+		const sheet = sheets[0] ?? 0
+		const paste = await heldCopy(session, sheet, range(4, 3, 4, 3))
+
+		changeOf(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 3 }))
+		changeOf(await paste({ row: 20, col: 5 }, { paste: "comments" }))
+		expect(await session.query("note.get", { sheet, row: 20, col: 5 })).toEqual(
+			await session.query("note.get", { sheet, row: 7, col: 3 })
+		)
+		expect(await session.query("note.get", { sheet, row: 20, col: 5 })).not.toBeNull()
+		session.close()
+	})
+
 	it("pastes a thread under new ids, replacing the note of the cell it lands on", async () => {
 		const { session, sheets } = await openAnnotated(NOTES, {
 			author: "Jan",
@@ -864,6 +1084,47 @@ describe("sheet session: paste special validation", () => {
 		expect(await sheetXml(session)).toContain(
 			'<dataValidation type="custom" showErrorMessage="1" sqref="A6:B6"><formula1>ISNUMBER(B6)</formula1></dataValidation>'
 		)
+		session.close()
+	})
+
+	it("pastes the validations of the copied cells where they moved, transposed too", async () => {
+		const { session } = await open()
+		const paste = await heldCopy(session, 0, range(0, 0, 1, 0))
+
+		changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "rows", at: 0, count: 2 }))
+		changeOf(await paste({ row: 7, col: 0 }, { paste: "validation", transpose: true }))
+		expect(await sheetXml(session)).toContain(
+			'<dataValidation type="custom" showErrorMessage="1" sqref="A8:B8"><formula1>ISNUMBER(B8)</formula1></dataValidation>'
+		)
+		await session.undo()
+		changeOf(await paste({ row: 7, col: 6 }, { paste: "validation" }))
+		expect(await sheetXml(session)).toContain(
+			'<dataValidation type="custom" showErrorMessage="1" sqref="G8:G9"><formula1>ISNUMBER(H8)</formula1></dataValidation>'
+		)
+		session.close()
+	})
+
+	it("pastes the validations of whole copied rows after columns or cells were inserted or deleted in them", async () => {
+		const { session } = await open()
+		const paste = await heldCopy(session, 0, range(0, 0, 1, SHEET_MAX_COLS - 1))
+		const target = range(20, 0, 21, SHEET_MAX_COLS - 1)
+		const pasted = (): Promise<SheetCommandResult> => paste({ row: 20, col: 0 }, { paste: "validation" }, target)
+		const edits: readonly SheetCommand[] = [
+			{ type: "axis.insert", sheet: 0, axis: "cols", at: 3, count: 1 },
+			{ type: "axis.delete", sheet: 0, axis: "cols", at: 5, count: 2 },
+			{ type: "cells.shift", sheet: 0, range: range(0, 3, 1, 4), edit: "insert", axis: "cols" }
+		]
+
+		for (const edit of edits) changeOf(await session.command(edit))
+
+		changeOf(await pasted())
+		expect(await sheetXml(session)).toContain('sqref="A21:A22"><formula1>ISNUMBER(B21)</formula1>')
+		expect(await sheetXml(session)).toContain('sqref="I21:I22"><formula1>1</formula1>')
+		await session.undo()
+
+		// Cells moved in one of the two rows only.
+		changeOf(await session.command({ type: "cells.shift", sheet: 0, range: range(0, 3, 0, 3), edit: "insert", axis: "cols" }))
+		expect(await pasted()).toMatchObject({ ok: false, refusal: { reason: "unsupported", detail: "pasteSpecialCopy" } })
 		session.close()
 	})
 

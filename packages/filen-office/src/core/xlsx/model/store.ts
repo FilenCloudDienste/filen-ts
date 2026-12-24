@@ -1,5 +1,6 @@
 import { spliceAll } from "../../arrays"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../../sheet/protocol"
+import { NOTHING_HELD, type SheetHeldBytes } from "../../sheet/registry"
 import {
 	CARRIED,
 	CellKind,
@@ -30,6 +31,8 @@ const PROPERTY_FLAGS =
 	RowFlag.THICK_BOTTOM |
 	RowFlag.OUTLINE_MASK
 
+let madeBlocks = 0
+
 export class RowBlock implements XlsxRowBlock {
 	firstRow: number
 	readonly sourceFirstRow: number
@@ -48,6 +51,8 @@ export class RowBlock implements XlsxRowBlock {
 	readonly origins: Uint32Array | null
 	// One past the highest column of a cell in the block.
 	colExtent = 0
+	// Its place in the order blocks were made.
+	readonly made = ++madeBlocks
 
 	constructor(
 		firstRow: number,
@@ -578,6 +583,14 @@ export class SheetStore implements XlsxSheetStore {
 	version = 0
 	// Blocks undo snapshots hold (edit/history.ts StoreSnapshot): an in-place write copies one first.
 	readonly held = new WeakSet<RowBlock>()
+	// Held blocks takeHeld has not seen leave: those the sheet had when it last looked, those snapshots took since.
+	private watched: RowBlock[] = []
+	// Held blocks that left the sheet.
+	private readonly gone = new WeakSet<RowBlock>()
+	private copied = 0
+	private snapshots = false
+	// The newest block there was when takeHeld last looked.
+	private lookedAt = madeBlocks
 	// What rows the store does not hold have of their own, for one it adds (none for a SpreadsheetML sheet).
 	rowBase: RowBase | undefined = undefined
 
@@ -596,6 +609,56 @@ export class SheetStore implements XlsxSheetStore {
 		this.rowExtent = 0
 		this.colExtent = 0
 		this.measure()
+	}
+
+	// An undo snapshot took `blocks`, copying `copied` bytes of them.
+	hold(blocks: readonly RowBlock[], copied: number): void {
+		for (const block of blocks) {
+			if (this.held.has(block)) continue
+
+			this.held.add(block)
+			this.watched.push(block)
+		}
+
+		this.copied += copied
+		this.snapshots = true
+	}
+
+	// What snapshots keep since this was last asked. A block that left and came back meanwhile counts for neither.
+	takeHeld(): SheetHeldBytes {
+		const lookedAt = this.lookedAt
+
+		this.lookedAt = madeBlocks
+
+		if (!this.snapshots) return NOTHING_HELD
+
+		const live = new Set(this.blocks)
+		const copied = this.copied
+		let left = 0
+		let made = 0
+		let back = 0
+
+		for (const block of this.watched) {
+			if (live.has(block)) continue
+
+			const bytes = block.bytes()
+
+			left += bytes
+
+			if (block.made > lookedAt) made += bytes
+
+			this.gone.add(block)
+		}
+
+		this.watched = []
+		this.copied = 0
+
+		for (const block of live) {
+			if (this.gone.delete(block)) back += block.bytes()
+			if (this.held.has(block)) this.watched.push(block)
+		}
+
+		return { left, made, back, copied }
 	}
 
 	private measure(): void {
@@ -1350,8 +1413,8 @@ function spliceCell(
 		rowStarts,
 		block.rowSpans,
 		rowFlags,
-		block.rowHeights,
-		block.rowStyles,
+		block.rowHeights.slice(),
+		block.rowStyles.slice(),
 		copy(block.cols, size => new Uint16Array(size), col),
 		copy(block.kinds, size => new Uint8Array(size), kind),
 		copy(block.values, size => new Float64Array(size), value),

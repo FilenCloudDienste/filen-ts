@@ -57,12 +57,14 @@ import {
 	saveFailure
 } from "./protocol"
 import {
+	NOTHING_HELD,
 	defineSheetFeature,
 	type SheetChangeSink,
 	type SheetCommandInfo,
 	type SheetCommandContext,
 	type SheetEditStep,
 	type SheetFeature,
+	type SheetHeldBytes,
 	type SheetReadContext,
 	type SheetReadyResult,
 	type SheetRegistry,
@@ -144,8 +146,20 @@ export interface SheetSessionDocument {
 	dropPreview?(sheet: SheetId): void
 	viewOnly(): void
 	close(): void
+	// Before each edit, ahead of beginEdit: what gives the edit's step with the placement of the objects that keep their size
+	// or place whatever the rows and columns under them become (`layouts`: the sheets whose layout it changed); null for none.
+	// While `grouped` (a history group is open) they wait for placeObjects.
+	resizing?(
+		command: SheetCommand,
+		grouped: boolean
+	): Promise<((step: SheetEditStep, layouts: ReadonlySet<SheetId>) => SheetEditStep) | null>
+	// Within a history group, before each edit that is no group of sheets, and as it commits or is saved (null): the step
+	// of the placements that waited, when they wait no longer.
+	placeObjects?(command: SheetCommand | null, changes: SheetChangeSink): SheetEditStep | null
 	// Called before each edit runs: what checkEdit judges is what the edit itself did.
 	beginEdit?(command: SheetCommand): void
+	// Called before an edit made earlier is undone or redone (`rollback`: the whole history group that was open).
+	revisit?(rollback: boolean): void
 	// Whether the file's writer can hold what an edit just did (`touched`: the ranges it reported): a refusal undoes
 	// the edit at once, before anything is recorded or handed out.
 	checkEdit?(touched: ReadonlyMap<SheetId, readonly SheetRange[]>, command: SheetCommand): SheetRefusal | null
@@ -154,6 +168,8 @@ export interface SheetSessionDocument {
 	// What the edit since beginEdit added that its step does not hold yet stays while the step is kept (entries of
 	// append-only tables): counted in the step's bytes, so the history budget bounds it.
 	editRetainedBytes?(): number
+	// What undo steps keep beside the sheets, since last asked: evicts older steps, never refuses an edit.
+	heldBytes?(): SheetHeldBytes
 	// After an edit, its undo or redo: what its results derive from is brought up to date (formulas reading tables the
 	// edit resized or whose columns it changed calculated again), reporting what that changed.
 	settle?(changes: SheetChangeSink): void | Promise<void>
@@ -528,7 +544,12 @@ interface HistoryEntry {
 	readonly step: SheetEditStep
 	readonly before: number
 	readonly after: number
+	// What it counts against the budget.
 	readonly bytes: number
+	// Of the sheet data counted with it, what an older step may hold too (none for a group, whose steps' undo settles it).
+	readonly held: number
+	// What undoing it added to StepHistory.unowned (redoing takes it off again).
+	unowned: number
 }
 
 // Excel keeps 100 steps; the byte budget bounds what they retain.
@@ -538,7 +559,12 @@ export const SESSION_HISTORY_BYTES = 64 * 1024 * 1024
 // A history group: the edits made since it opened, kept as one step when it commits.
 interface OpenGroup {
 	readonly steps: SheetEditStep[]
+	// HistoryEntry.held of each step.
+	readonly held: number[]
+	// Its steps' own bytes, which bound it.
 	bytes: number
+	// What it counts against the budget beside the other entries (HistoryEntry.bytes).
+	weight: number
 	// The state it opened on, and the redo entries its first edit set aside (null before one) with their bytes: a
 	// rollback brings both back.
 	readonly before: number
@@ -551,14 +577,21 @@ class StepHistory {
 	private redos: HistoryEntry[] = []
 	private weight = 0
 	private readonly budget: number
+	private readonly heldBytes: () => SheetHeldBytes
+	// Sheet data only the kept steps hold that no entry counts: a write made outside an edit replaced it, or the edit that
+	// replaced it was undone while an older step still holds it. The next step takes it over.
+	private unowned = 0
+	// `unowned` as the edit, undo or redo under way began.
+	private settled = 0
 	private group: OpenGroup | null = null
 	// State ids: equal ids, equal content; never reused, so a save point whose step fell out stays unreachable.
 	current = 0
 	saved = 0
 	private next = 1
 
-	constructor(budget: number) {
+	constructor(budget: number, heldBytes: () => SheetHeldBytes) {
 		this.budget = budget
+		this.heldBytes = heldBytes
 	}
 
 	// While a group is open nothing is undone or redone.
@@ -574,13 +607,36 @@ class StepHistory {
 		return this.group !== null
 	}
 
+	// Called before an edit, an undo or a redo runs: what left the sheets since the last one is no part of it.
+	settle(): void {
+		const { left } = this.heldBytes()
+
+		this.unowned = this.undos.length === 0 && this.group === null ? 0 : this.unowned + left
+		this.settled = this.unowned
+	}
+
+	// The edit settle was called for was refused and is undone. What it replaced and did not bring back older steps hold.
+	dropped(): void {
+		const { left, made, back } = this.heldBytes()
+
+		if (this.undos.length > 0 || this.group !== null) this.unowned = Math.max(0, this.unowned + left - made - back)
+	}
+
 	record(step: SheetEditStep): void {
 		const after = this.next++
 		const group = this.group
+		const { left, made, copied } = this.heldBytes()
+		const held = this.unowned + left - made
+		// The larger of the two: a step's own bytes may stand for data it replaced already (a sort's do).
+		const bytes = Math.max(stepBytes(step), held + made + copied)
+
+		this.unowned = 0
 
 		if (group !== null) {
 			group.steps.push(step)
+			group.held.push(held)
 			group.bytes += stepBytes(step)
+			group.weight += bytes
 
 			if (group.redos === null) {
 				group.redos = this.redos
@@ -590,12 +646,12 @@ class StepHistory {
 
 			// The open group shares the budget with the undo stack and the redo entries it set aside: as it grows,
 			// those go first (a commit drops them anyway), then the oldest undo entries.
-			if (group.redoBytes > 0 && this.weight + group.bytes + group.redoBytes > this.budget) {
+			if (group.redoBytes > 0 && this.weight + group.weight + group.redoBytes > this.budget) {
 				group.redos = []
 				group.redoBytes = 0
 			}
 
-			while (this.undos.length > 0 && this.weight + group.bytes > this.budget) {
+			while (this.undos.length > 0 && this.weight + group.weight > this.budget) {
 				const dropped = this.undos.shift()
 
 				this.weight -= dropped?.bytes ?? 0
@@ -606,22 +662,23 @@ class StepHistory {
 			return
 		}
 
-		this.push({ step, before: this.current, after, bytes: stepBytes(step) })
+		this.push({ step, before: this.current, after, bytes, held, unowned: 0 })
 		this.redos = []
 		this.current = after
 	}
 
-	// Whether recording `step` would take the open group past the budget (the undo stack gives way to it up to there).
+	// Whether recording `step` would take the open group past the budget (the undo stack gives way to it up to there), by
+	// the steps' own bytes: the sheet data they hold only evicts older entries.
 	overflows(step: SheetEditStep): boolean {
 		return this.group !== null && this.group.bytes + stepBytes(step) > this.budget
 	}
 
 	begin(): void {
-		this.group = { steps: [], bytes: 0, before: this.current, redos: null, redoBytes: 0 }
+		this.group = { steps: [], held: [], bytes: 0, weight: 0, before: this.current, redos: null, redoBytes: 0 }
 	}
 
 	// Closes the open group (null when none is): commit keeps its edits as one step; else the caller undoes them, last
-	// first, and calls rolledBack.
+	// first (unwind), and calls rolledBack.
 	end(commit: boolean): OpenGroup | null {
 		const group = this.group
 
@@ -629,27 +686,37 @@ class StepHistory {
 
 		if (group === null || !commit || group.steps.length === 0) return group
 
-		const steps = [...group.steps]
-
 		this.push({
 			step: {
 				bytes: group.bytes,
-				undo: async sink => {
-					for (let k = steps.length - 1; k >= 0; k--) await steps[k]?.undo(sink)
-				},
+				undo: sink => this.unwind(group, sink),
 				redo: async sink => {
-					for (const step of steps) await step.redo(sink)
+					for (const step of group.steps) await step.redo(sink)
 				}
 			},
 			before: group.before,
 			after: this.current,
-			bytes: group.bytes
+			bytes: group.weight,
+			held: 0,
+			unowned: 0
 		})
 
 		return group
 	}
 
+	// Undoes a group's steps, last first. What an undo brings back is settled before the step that made it is undone.
+	async unwind(group: OpenGroup, sink: SheetChangeSink): Promise<void> {
+		for (let k = group.steps.length - 1; k >= 0; k--) {
+			const held = group.held[k] ?? 0
+
+			await group.steps[k]?.undo(sink)
+
+			if (held > 0 || this.unowned > 0) this.release(held)
+		}
+	}
+
 	rolledBack(group: OpenGroup): void {
+		this.release(0)
 		this.current = group.before
 
 		if (group.redos !== null) this.redos = group.redos
@@ -664,6 +731,8 @@ class StepHistory {
 
 		if (entry === undefined) return
 
+		this.release(entry.held)
+		entry.unowned = this.unowned - this.settled
 		this.weight -= entry.bytes
 		this.redos.push(entry)
 		this.current = entry.before
@@ -678,8 +747,17 @@ class StepHistory {
 
 		if (entry === undefined) return
 
+		this.heldBytes()
+		this.unowned = Math.max(0, this.unowned - entry.unowned)
 		this.push(entry)
 		this.current = entry.after
+	}
+
+	// An undone step's sheet data: what did not come back with it an older step holds.
+	private release(held: number): void {
+		const { back } = this.heldBytes()
+
+		this.unowned = this.undos.length === 0 ? 0 : Math.max(0, this.unowned + held - back)
 	}
 
 	private push(entry: HistoryEntry): void {
@@ -785,7 +863,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		const turns = options.slicing ?? options.turns
 
 		this.yielding = turns === undefined ? undefined : { slicing: turns, waiting: () => this.queued > 1 }
-		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES)
+		this.history = new StepHistory(hooks.historyBytes ?? SESSION_HISTORY_BYTES, () => document.heldBytes?.() ?? NOTHING_HELD)
 		this.legacyMacroFacts = options.legacyMacroFacts
 		this.legacyLosses = options.legacyLosses
 		this.writability = document.initialWritability()
@@ -1446,21 +1524,31 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		const collector = new ChangeCollector()
 
 		await this.settleFor(handler.info)
+
+		if (handler.info.write) this.placeObjects(command, collector)
+
+		const resizing = handler.info.write ? await this.document.resizing?.(command, this.history.grouping) : null
+
+		this.history.settle()
 		this.document.beginEdit?.(command)
 
-		const handled = await handler.run({ ...this.readContext(undefined), changes: collector }, command)
+		const run = await handler.run({ ...this.readContext(undefined), changes: collector }, command)
 
-		if (handled !== null && "refused" in handled) {
+		if (run !== null && "refused" in run) {
+			this.history.dropped()
+
 			// A refused edit may have read (a sheet parsed) but changed nothing the client holds.
-			return this.refused(handled.refused)
+			return this.refused(run.refused)
 		}
 
-		if (handled !== null) {
+		if (run !== null) {
+			const handled = resizing?.(run, collector.layouts) ?? run
 			const unwritable = this.document.checkEdit?.(collector.ranges, command) ?? null
 
 			if (unwritable !== null) {
 				await handled.undo(new ChangeCollector())
 				this.document.editUndone?.()
+				this.history.dropped()
 
 				return this.refused(unwritable)
 			}
@@ -1470,6 +1558,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			if (this.history.overflows(step)) {
 				await step.undo(new ChangeCollector())
 				this.document.editUndone?.()
+				this.history.dropped()
 
 				return this.refused(GROUP_OVERFLOW)
 			}
@@ -1480,7 +1569,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		await this.document.settle?.(collector)
 		this.rebuildLater()
 
-		return { ok: true, change: this.change(collector), ...(handled?.replaced !== undefined && { replaced: handled.replaced }) }
+		return { ok: true, change: this.change(collector), ...(run?.replaced !== undefined && { replaced: run.replaced }) }
 	}
 
 	// One edit on each sheet of a group: each sheet's edit gated, run and checked as a command of its own, the steps
@@ -1505,8 +1594,14 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		const putBack = async (): Promise<void> => {
 			const discarded = new ChangeCollector()
 
+			this.document.revisit?.(false)
+
 			for (const step of [...steps].reverse()) await step.undo(discarded)
+
+			this.history.dropped()
 		}
+
+		this.history.settle()
 
 		for (const sheet of sheets) {
 			const command = { ...inner, sheet } as SheetCommand
@@ -1523,17 +1618,21 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 			const own = new ChangeCollector()
 
 			await this.settleFor(handler.info)
+
+			const resizing = handler.info.write ? await this.document.resizing?.(command, this.history.grouping) : null
+
 			this.document.beginEdit?.(command)
 
-			const handled = await handler.run({ ...this.readContext(undefined), changes: own }, command)
+			const run = await handler.run({ ...this.readContext(undefined), changes: own }, command)
 
-			if (handled !== null && "refused" in handled) {
+			if (run !== null && "refused" in run) {
 				await putBack()
 
-				return this.refused(handled.refused)
+				return this.refused(run.refused)
 			}
 
-			if (handled !== null) {
+			if (run !== null) {
+				const handled = resizing?.(run, own.layouts) ?? run
 				const unwritable = this.document.checkEdit?.(own.ranges, command) ?? null
 
 				if (unwritable !== null) {
@@ -1575,6 +1674,12 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.rebuildLater()
 
 		return { ok: true, change: this.change(collector) }
+	}
+
+	private placeObjects(command: SheetCommand | null, changes: SheetChangeSink): void {
+		const placed = this.history.grouping ? (this.document.placeObjects?.(command, changes) ?? null) : null
+
+		if (placed !== null) this.history.record(placed)
 	}
 
 	// An edit's step with what it retains outside the step (editRetainedBytes) added to its bytes.
@@ -1621,6 +1726,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			const collector = new ChangeCollector()
 
+			this.history.settle()
+			this.document.revisit?.(false)
 			await entry.step.undo(collector)
 			this.history.undone()
 			await this.document.settle?.(collector)
@@ -1640,6 +1747,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			const collector = new ChangeCollector()
 
+			this.history.settle()
+			this.document.revisit?.(false)
 			await entry.step.redo(collector)
 			this.history.redone()
 			await this.document.settle?.(collector)
@@ -1663,16 +1772,27 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 			if (action !== "commit" && action !== "rollback") return this.refused(GROUP_MISUSE)
 
+			history.settle()
+
+			const collector = new ChangeCollector()
+
+			if (action === "commit") this.placeObjects(null, collector)
+
 			const group = history.end(action === "commit")
 
 			if (group === null) return this.refused(GROUP_MISUSE)
-			if (action === "commit") return { ok: true, change: this.stateChange(), steps: group.steps.length }
+
+			if (action === "commit") {
+				collector.state()
+
+				return { ok: true, change: this.change(collector), steps: group.steps.length }
+			}
 
 			// A rollback changes what the client holds back to where the group opened.
-			const collector = new ChangeCollector()
 
-			for (let k = group.steps.length - 1; k >= 0; k--) await group.steps[k]?.undo(collector)
+			this.document.revisit?.(true)
 
+			await history.unwind(group, collector)
 			history.rolledBack(group)
 			await this.document.settle?.(collector)
 			this.rebuildLater()
@@ -1761,6 +1881,12 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 
 	save(options?: { readonly signal?: SheetAbortSignal }): Promise<SheetSaveResult> {
 		return this.enqueue(async (): Promise<SheetSaveResult> => {
+			const placed = new ChangeCollector()
+
+			this.placeObjects(null, placed)
+
+			if (placed.any) this.onEvent({ type: "change", change: this.change(placed) })
+
 			const version = this.history.current
 
 			const restores: (() => void)[] = []

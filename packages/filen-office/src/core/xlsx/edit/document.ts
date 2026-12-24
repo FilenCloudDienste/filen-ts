@@ -69,7 +69,7 @@ import {
 	type SheetWorkbookProtection,
 	type SheetWritability
 } from "../../sheet/protocol"
-import type { SheetChangeSink } from "../../sheet/registry"
+import { NOTHING_HELD, type SheetChangeSink, type SheetEditStep, type SheetHeldBytes } from "../../sheet/registry"
 import type { SheetCalcMode } from "./calculation"
 import { SHEET_TRACE_LIMIT, type SheetTraceArea } from "../../sheet/audit/xlsx"
 import type { AxisEdit } from "../../sheet/model/edits"
@@ -86,6 +86,8 @@ import {
 	holdsArrayConstant,
 	holdsBracket,
 	holdsRelativeReference,
+	holdsSheetSpan,
+	readsSheet,
 	legacyIntersections,
 	MAX_ARRAY_CELLS,
 	positionedNames,
@@ -129,8 +131,11 @@ import { withRuns, type AxisRun } from "../../sheet/axisRuns"
 import { XlsxReadError, decodeXstring, parseRange, type XlsxWorkbook } from "../read/index"
 import { saveXlsx, seedImpliedStyles } from "../write/index"
 import type { XlsxClip } from "./clipboard"
+import { ClipSource } from "./clipSource"
+import { KeptSizes, type SizedStep } from "../drawings/keepSizes"
 import { readEntry } from "./cells"
 import type { ChangeLog } from "../model/changes"
+import { encodeXstring } from "../model/strings"
 import { RefRefused } from "../refs/catalogue"
 import { refState } from "../refs/state"
 import { loadPivotRecords, pivotSnapshotAt } from "../pivot/directory"
@@ -151,6 +156,8 @@ import {
 } from "./spill"
 import { ExternalAreas, externalValuesFormula, type ExternalBookValues } from "../../sheet/formula/externalValues"
 import { readExternalLinks } from "../read/externalLinks"
+
+export { encodeXstring } from "../model/strings"
 
 // The xlsx session's document: the workbook model with what a session adds to it. It shows cells (their text
 // through their number format, their look through the render style table), lays sheets out, keeps the formula
@@ -599,7 +606,13 @@ export class XlsxDocument {
 	readonly previews = new Map<SheetId, SheetPreview>()
 	// The latest copy (clipboard.ts): a paste of its text writes what its cells held.
 	clip: XlsxClip | null = null
+	// Where the cells of that copy are now.
+	private clipSource: ClipSource | null = null
+	private readonly keptSizes: KeptSizes
 	nextClip = 1
+	// The edit under way (beginEdit counts them), 0 while one is undone or redone.
+	private moment = 0
+	private edits = 0
 	private closed = false
 
 	constructor(workbook: XlsxWorkbook, interner: RenderStyleInterner, options: XlsxDocumentOptions) {
@@ -615,6 +628,7 @@ export class XlsxDocument {
 		this.writer = options.writer
 		this.legacyLosses = options.legacyLosses
 		this.macroPackage = options.macroPackage
+		this.keptSizes = new KeptSizes(this)
 		this.ownSettings = this.entrySettings(options.settings ?? {})
 		this.shownLocale = options.settings?.locale?.numFmt
 		this.interner = interner
@@ -859,6 +873,8 @@ export class XlsxDocument {
 	// Results shown for formulas the file keeps none for move with their cells; a deleted one goes. `band`: only the
 	// cells of these columns (an edit of rows) or rows (of columns) move (cells inserted or deleted).
 	shiftShown(sheet: SheetId, edit: AxisEdit & { readonly band?: CellBand }): void {
+		if (this.clip?.sheet === sheet) this.clipSource?.shift(edit, this.moment)
+
 		// What alone-held results read moves too: read again when next needed.
 		this.aloneInputs.clear()
 
@@ -1360,8 +1376,10 @@ export class XlsxDocument {
 		shown.repeatChar = out.repeatChar
 		shown.flags |= CellFlag.NUMBER
 
-		if (!formula)
-			shown.input = format.isDate ? typedSerial(value, this.dateBase) : localizedInput(String(value), this.ownSettings.locale)
+		if (formula) return
+		// A number past a double types again as the error it is shown as.
+		if (!Number.isFinite(value)) shown.input = "#NUM!"
+		else shown.input = format.isDate ? typedSerial(value, this.dateBase) : localizedInput(String(value), this.ownSettings.locale)
 	}
 
 	// Text an OpenDocument cell holds that typed again would be no text (a number, a date, a formula): its entry
@@ -1685,6 +1703,56 @@ export class XlsxDocument {
 		if (model === null) throw new Error(`Sheet ${String(sheet)} is not ready`)
 
 		const store = model.store as SheetStore
+		const lastRun = model.rowRuns?.[model.rowRuns.length - 1]
+		let rowCount = Math.max(store.rowExtent, model.styleRuns?.rowExtent ?? 0, lastRun === undefined ? 0 : lastRun.last + 1)
+		let colCount = Math.max(store.colExtent, model.styleRuns?.colExtent ?? 0)
+		const merges = model.merges
+
+		for (let i = 0; i + 3 < merges.length; i += 4) {
+			rowCount = Math.max(rowCount, (merges[i + 2] ?? 0) + 1)
+			colCount = Math.max(colCount, (merges[i + 3] ?? 0) + 1)
+		}
+
+		// A preview stands for the whole sheet: its dimension says how far it reaches.
+		if (preview?.dimension !== null && preview?.dimension !== undefined) {
+			rowCount = Math.max(rowCount, preview.dimension.endRow + 1)
+			colCount = Math.max(colCount, preview.dimension.endCol + 1)
+		}
+
+		const view = model.view
+		const frozen = view.frozen
+
+		return {
+			sheet,
+			rowCount: Math.min(rowCount, SHEET_MAX_ROWS),
+			colCount: Math.min(colCount, SHEET_MAX_COLS),
+			...this.axesOf(model),
+			merges: merges.slice(),
+			pane: frozen === null ? null : layoutPane(view, frozen),
+			split: frozen === null && view.split !== undefined ? layoutSplit(view, view.split) : null,
+			selection: { activeRow: view.activeRow, activeCol: view.activeCol, ranges: view.selection },
+			zoom: view.zoom,
+			gridLines: view.gridLines,
+			headings: view.headings,
+			rightToLeft: view.rightToLeft,
+			// The model shown (a preview's while the sheet is parsed), as its tiles flag locked cells.
+			protection: model.protection === null ? null : { hasPassword: hasHash(model.protection.hash), allows: model.protection.allows },
+			...(model.summaryAbove === true && { summaryAbove: true }),
+			...(model.summaryLeft === true && { summaryLeft: true })
+		}
+	}
+
+	// A ready sheet's rows (those up to `lastRow` at least) and columns as its layout gives them.
+	axisLayouts(sheet: SheetId, lastRow?: number): Pick<SheetLayout, "rows" | "cols"> {
+		const model = this.model(sheet)
+
+		if (model === null) throw new Error(`Sheet ${String(sheet)} is not ready`)
+
+		return this.axesOf(model, lastRow)
+	}
+
+	private axesOf(model: XlsxSheetModel, lastRow = SHEET_MAX_ROWS): Pick<SheetLayout, "rows" | "cols"> {
+		const store = model.store as SheetStore
 		const format = model.format
 		const defaultRow = rowHeightToPx(format.defaultRowHeight)
 		const rowIndices: number[] = []
@@ -1714,6 +1782,8 @@ export class XlsxDocument {
 		}
 
 		for (const block of store.blocks) {
+			if (block.firstRow > lastRow) break
+
 			for (let i = 0; i < block.rowCount; i++) {
 				const own = block.rowFlags[i] ?? 0
 				const height = block.rowHeights[i] ?? Number.NaN
@@ -1809,43 +1879,9 @@ export class XlsxDocument {
 			}
 		}
 
-		const lastRun = model.rowRuns?.[model.rowRuns.length - 1]
-		let rowCount = Math.max(store.rowExtent, model.styleRuns?.rowExtent ?? 0, lastRun === undefined ? 0 : lastRun.last + 1)
-		let colCount = Math.max(store.colExtent, model.styleRuns?.colExtent ?? 0)
-		const merges = model.merges
-
-		for (let i = 0; i + 3 < merges.length; i += 4) {
-			rowCount = Math.max(rowCount, (merges[i + 2] ?? 0) + 1)
-			colCount = Math.max(colCount, (merges[i + 3] ?? 0) + 1)
-		}
-
-		// A preview stands for the whole sheet: its dimension says how far it reaches.
-		if (preview?.dimension !== null && preview?.dimension !== undefined) {
-			rowCount = Math.max(rowCount, preview.dimension.endRow + 1)
-			colCount = Math.max(colCount, preview.dimension.endCol + 1)
-		}
-
-		const view = model.view
-		const frozen = view.frozen
-
 		return {
-			sheet,
-			rowCount: Math.min(rowCount, SHEET_MAX_ROWS),
-			colCount: Math.min(colCount, SHEET_MAX_COLS),
 			rows: withRuns(defaultRow, rowIndices, rowSizes, rowStyles, rowFlags, mergeRuns(storeRuns, rowRuns)),
-			cols: axisLayout(defaultCol, colIndices, colSizes, colStyles, colFlags),
-			merges: merges.slice(),
-			pane: frozen === null ? null : layoutPane(view, frozen),
-			split: frozen === null && view.split !== undefined ? layoutSplit(view, view.split) : null,
-			selection: { activeRow: view.activeRow, activeCol: view.activeCol, ranges: view.selection },
-			zoom: view.zoom,
-			gridLines: view.gridLines,
-			headings: view.headings,
-			rightToLeft: view.rightToLeft,
-			// The model shown (a preview's while the sheet is parsed), as its tiles flag locked cells.
-			protection: model.protection === null ? null : { hasPassword: hasHash(model.protection.hash), allows: model.protection.allows },
-			...(model.summaryAbove === true && { summaryAbove: true }),
-			...(model.summaryLeft === true && { summaryLeft: true })
+			cols: axisLayout(defaultCol, colIndices, colSizes, colStyles, colFlags)
 		}
 	}
 
@@ -2922,6 +2958,15 @@ export class XlsxDocument {
 	// formula or data table, one calling a function the engine lacks, syntax it cannot read) holds that result
 	// there instead, reported stale once what it reads changes; with none stored, it shows #NAME?.
 	engineCell(model: XlsxSheetModel, row: number, col: number): EngineCell {
+		const cell = this.givenCell(model, row, col)
+
+		// Held alone before, its formula since one the engine calculates (its sheet or name put back).
+		if (this.alone.size > 0 && !(cell.content instanceof HeldResult)) this.releaseAlone(model.id, row, col)
+
+		return cell
+	}
+
+	private givenCell(model: XlsxSheetModel, row: number, col: number): EngineCell {
 		const store = model.store as SheetStore
 		const slot = store.locate(row, col)
 
@@ -3045,7 +3090,7 @@ export class XlsxDocument {
 	private builtAliases: ReadonlyMap<string, string> = new Map()
 	// The names the engine was built with spelled as their one cell, upper case: only these are spelled anew.
 	private builtCells: ReadonlySet<string> = new Set()
-	// Defined names read against the cell of each formula using them (positionalNames), by positionalKey.
+	// Defined names spelled in place in each formula using them (positionalNames), by positionalKey.
 	private positional: ReadonlyMap<string, XlsxDefinedName> = new Map()
 	// The defined names the engine is not given, upper case: unknownNames and the positional names. INDIRECT naming
 	// one keeps the file's result. Changed in place, the engine holding it.
@@ -3059,10 +3104,10 @@ export class XlsxDocument {
 		for (const entry of positional.values()) this.withheldNames.add(entry.name.toUpperCase())
 	}
 
-	// The defined names among `named` a formula reads against its own cell, by positionalKey: those holding a relative
-	// reference, those reading one of them, and any other of their names (one name's definitions are all spelled in
-	// place, or all given to the engine). The engine takes no relative reference in a name. A name holding a LAMBDA is
-	// called, never spelled.
+	// The defined names among `named` spelled in place in each formula reading them, by positionalKey: those holding a
+	// relative reference, read against the formula's own cell, or a 3-D one, whose sheets the engine is given one by one
+	// (it takes neither in a name), those reading one of them, and any other of their names (one name's definitions are
+	// all spelled in place, or all given to the engine). A name holding a LAMBDA is called, never spelled.
 	private static positionalNames(named: readonly XlsxDefinedName[], lambdas: ReadonlySet<string>): Map<string, XlsxDefinedName> {
 		const positional = new Map<string, XlsxDefinedName>()
 		const reading = new Set<string>()
@@ -3070,7 +3115,7 @@ export class XlsxDocument {
 		for (const entry of named) {
 			const upper = entry.name.toUpperCase()
 
-			if (!lambdas.has(upper) && holdsRelativeReference(entry.formula)) reading.add(upper)
+			if (!lambdas.has(upper) && (holdsRelativeReference(entry.formula) || holdsSheetSpan(entry.formula))) reading.add(upper)
 		}
 
 		if (reading.size === 0) return positional
@@ -3101,7 +3146,7 @@ export class XlsxDocument {
 
 	// A formula at `row`, `col` of `model` with the positional names it reads spelled as what they read there
 	// (positionedNames); null when they read one another without end, or when it is written to no cell (`row` -1) and
-	// reads one.
+	// one reads against its cell.
 	private positioned(model: XlsxSheetModel, text: string | null, row: number, col: number): string | null {
 		if (text === null || this.positional.size === 0) return text
 
@@ -3109,6 +3154,7 @@ export class XlsxDocument {
 
 		if (own === undefined) return text
 
+		let relative = false
 		const read = positionedNames(text, own.name, Math.max(row, 0), Math.max(col, 0), (upper, sheet) => {
 			const id = sameSheet(sheet, own.name) ? own.id : this.workbook.sheets.find(entry => sameSheet(entry.name, sheet))?.id
 			const found =
@@ -3117,10 +3163,12 @@ export class XlsxDocument {
 
 			if (found === undefined) return undefined
 
+			relative ||= row < 0 && holdsRelativeReference(found.formula)
+
 			return { formula: deadReferences(found.formula), scope: found.sheet === null ? null : (this.entry(found.sheet)?.name ?? null) }
 		})
 
-		return row < 0 && read !== text ? null : read
+		return relative ? null : read
 	}
 
 	// `aliases` with every name defined once among `named` as one absolute cell spelled as that cell: the engine would
@@ -3168,13 +3216,27 @@ export class XlsxDocument {
 		this.nameAliases = spelled
 	}
 
-	// After rows or columns were inserted or deleted under a live engine (and undone): each formula reading a positional
-	// name is given again, the name spelled where the formula now is. The engine moved what it was given as fixed
-	// references, where the name reads from the formula's cell. What that recalculates is stored (logged).
-	positionalCellsMoved(log: CellLog | null, changes: SheetChangeSink): void {
-		if (this.engine === null || this.positional.size === 0) return
+	// After rows or columns of `edited` were inserted or deleted under a live engine (and undone): each formula reading a
+	// positional name is given again, the name spelled where the formula now is, where the engine may have moved it
+	// otherwise. It moved what it was given as fixed references, where a relative name reads from the formula's cell, a
+	// 3-D reference stays as the cells of one of its sheets move, and an undone deletion brings back what it cut. Any
+	// other name reads the same as before: giving it again costs a removal per formula, each as long as the list of
+	// all that read those cells. What that recalculates is stored (logged).
+	positionalCellsMoved(edited: SheetId, log: CellLog | null, changes: SheetChangeSink): void {
+		const own = this.entry(edited)
 
-		const names = new Set([...this.positional.values()].map(entry => entry.name.toUpperCase()))
+		if (this.engine === null || this.positional.size === 0 || own === undefined) return
+
+		const sheets = this.workbook.sheets.map(entry => entry.name)
+		const positional = [...this.positional.values()]
+		const reading = this.namesReading(
+			new Set(
+				positional
+					.filter(({ formula }) => holdsRelativeReference(formula) || readsSheet(formula, own.name, sheets))
+					.map(entry => entry.name.toUpperCase())
+			)
+		)
+		const names = new Set(positional.map(entry => entry.name.toUpperCase()).filter(name => reading.has(name)))
 
 		for (const [sheet, cells] of this.cellsNaming(names)) this.recalculate(sheet, cells, log, changes)
 	}
@@ -3268,7 +3330,8 @@ export class XlsxDocument {
 		const unknown = new Set<string>()
 
 		candidates.forEach((candidate, index) => {
-			if (refused.has(index)) unknown.add(candidate.named.name.toUpperCase())
+			// A LAMBDA's 3-D reference is not spelled in place (positionalNames).
+			if (refused.has(index) || holdsSheetSpan(candidate.named.formula)) unknown.add(candidate.named.name.toUpperCase())
 		})
 
 		// A name reading one the engine lacks is lacking too: until none is added.
@@ -4331,9 +4394,10 @@ export class XlsxDocument {
 	// (by sheet): the engine given the names as a build would give them (their engine text, a one-cell name's spelling),
 	// and those cells and every formula naming a changed name (or a name defined through one) given again. What that
 	// recalculates is stored (logged) once, with `earlier` (what the edit's own engine work recalculated): a cell's last
-	// result only, never one it gave part-way; with `store` false (an undo or redo, whose log puts back what the edit
-	// changed) nothing is. False without a live engine, or where the names cannot change in place (one the engine would
-	// now lack, hold as a LAMBDA or alias otherwise): the engine is dropped then.
+	// result only, never one it gave part-way; with `store` false (an undo or redo, whose log has put back what the edit
+	// changed) nothing is, but under manual calculation (restoredResults). False without a live engine, or where the
+	// names cannot change in place (one the engine would now lack, hold as a LAMBDA or alias otherwise): the engine is
+	// dropped then.
 	syncEngine(
 		before: readonly XlsxDefinedName[],
 		cells: ReadonlyMap<SheetId, readonly { row: number; col: number }[]>,
@@ -4374,6 +4438,8 @@ export class XlsxDocument {
 				!same(next.lambdas, this.lambdaNames) ||
 				!same(next.aliases, this.builtAliases)
 			) {
+				// What the engine calculated and no cell shows yet still waits for Calculate Now.
+				this.restoredResults([...results.values()])
 				this.dropEngine()
 
 				return false
@@ -4442,6 +4508,7 @@ export class XlsxDocument {
 		}
 
 		if (store) this.apply([...results.values()], log, changes)
+		else this.restoredResults([...results.values()])
 
 		return true
 	}
@@ -4599,7 +4666,7 @@ export class XlsxDocument {
 			if (store.formulas.kind(formula) !== FormulaKind.ARRAY) {
 				const result = { ...cell, ...engine.result(cell.sheet, cell.row, cell.col) }
 
-				if (result.value === CYCLE || FormulaEngine.unsupported(result.value) || this.holdsResult(sheet, result)) continue
+				if ((FormulaEngine.unsupported(result.value) && !this.shownFailure(result)) || this.holdsResult(sheet, result)) continue
 			}
 
 			const list = bySheet.get(sheet)
@@ -5049,6 +5116,44 @@ export class XlsxDocument {
 		}
 	}
 
+	// How often Calculate Now has stored results.
+	calculations = 0
+
+	// Under manual calculation, after an undo or redo put a sheet's cells back as they were (StoreSnapshot): results
+	// Calculate Now stored since (its count then: `calculations`) went with the cells they were in, and the engine, which
+	// calculated them already, reports none of them. Those the cells do not show wait for Calculate Now again.
+	snapshotRestored(sheet: SheetId, calculations: number): void {
+		const engine = this.engine
+		const store = this.model(sheet)?.store as SheetStore | undefined
+		const index = this.engineIndex(sheet)
+
+		if (!this.manualCalc || calculations === this.calculations || engine === null || store === undefined || index < 0) return
+
+		const spills = new Map(engine.spillsOf(index).map(({ row, col, size }) => [cellKeyOf(row, col), size]))
+		const results: RecalculatedCell[] = []
+
+		store.forEachCell({ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }, (row, col, slot) => {
+			if (store.formula(slot) < 0) return
+
+			const spill = spills.get(cellKeyOf(row, col))
+			const result = { sheet: index, row, col, ...engine.result(index, row, col) }
+
+			// What the engine cannot give leaves the stored result.
+			if (FormulaEngine.unsupported(result.value) && spill === undefined && !this.shownFailure(result)) return
+			if (spill === undefined) {
+				results.push(result)
+
+				return
+			}
+
+			results.push({ ...result, spill })
+
+			for (const at of engine.spilledPast(index, row, col, { rows: 1, cols: 1 }))
+				results.push({ sheet: index, ...at, ...engine.result(index, at.row, at.col), spilled: true })
+		})
+		this.restoredResults(results)
+	}
+
 	// Whether a cell put back holds its result, a dynamic array's over the range it spills over. The engine reports the
 	// values it was given too: a cell of one has no result to wait for.
 	private showsRestored(sheet: SheetId, result: RecalculatedCell): boolean {
@@ -5110,6 +5215,8 @@ export class XlsxDocument {
 		}
 
 		if (this.engine !== engine) return
+
+		this.calculations++
 
 		const calculating = this.calculatingNow
 
@@ -5452,8 +5559,9 @@ export class XlsxDocument {
 	// A #NAME? that comes from another cell's formula which shows it (holding no result of the file's in its place),
 	// over a name the workbook does not define or a function Excel does not have: that formula's own error, which a
 	// formula reading it gives too, as Excel does; not the engine failing (a name kept from it, a function it lacks).
+	// Likewise the #SPILL! of a dynamic array with cells in its way.
 	private shownFailure(result: RecalculatedCell): boolean {
-		if (result.value !== "#NAME?" || result.root === undefined) return false
+		if ((result.value !== "#NAME?" && result.value !== "#SPILL!") || result.root === undefined) return false
 
 		const sheet = this.engineSheets[result.root.sheet]
 		const model = sheet === undefined ? null : this.model(sheet)
@@ -5464,7 +5572,9 @@ export class XlsxDocument {
 		const slot = store.locate(result.root.row, result.root.col)
 		const formula = slot < 0 ? -1 : store.formula(slot)
 
-		if (formula < 0 || store.kind(slot) !== CellKind.EMPTY) return false
+		if (formula < 0) return false
+		if (result.value === "#SPILL!") return this.spillsAt(store, slot, result.root.row, result.root.col)
+		if (store.kind(slot) !== CellKind.EMPTY) return false
 
 		// What Excel would not know either: the name the engine reports, else a function the formula calls.
 		const unknown = result.unknown
@@ -5787,13 +5897,31 @@ export class XlsxDocument {
 
 	// A copy the session made, its latest from now on.
 	holdCopy(clip: XlsxClip): void {
-		this.clip = clip
+		this.placeCopy(clip)
 		this.writer?.copied?.(this, clip)
+	}
+
+	// A cut block's paste (`move` names it), made, undone or redone, took the cells of `range` elsewhere.
+	cellsLeft(sheet: SheetId, range: SheetRange, move: object): void {
+		this.clipSource?.leave(this.clip?.sheet === sheet ? range : null, move)
+	}
+
+	// The held copy, its cells where it says they are.
+	placeCopy(clip: XlsxClip): void {
+		this.clip = clip
+		this.clipSource = new ClipSource(clip.grid.range)
+	}
+
+	// How far the held copy's cells (or its columns, for their widths) moved since they were copied; null when an edit cut
+	// through them.
+	copyMoved(columns: boolean): { readonly rows: number; readonly cols: number } | null {
+		return (columns ? this.clipSource?.columns() : this.clipSource?.cells()) ?? null
 	}
 
 	// Results stored from now on may follow from the edit; and whether the format's writer can hold what it does (an
 	// OpenDocument spreadsheet's).
 	beginEdit(command: SheetCommand): void {
+		this.moment = ++this.edits
 		this.workbook.changes.editBegun()
 		this.writer?.begin?.(this, command)
 		this.sharedAtEdit = this.workbook.sharedStrings.appendedBytes
@@ -5806,6 +5934,14 @@ export class XlsxDocument {
 		}
 	}
 
+	resizing(command: SheetCommand, grouped: boolean): Promise<SizedStep | null> {
+		return this.keptSizes.before(command, grouped)
+	}
+
+	placeObjects(command: SheetCommand | null, changes: SheetChangeSink): SheetEditStep | null {
+		return this.keptSizes.place(command, changes)
+	}
+
 	// What the edit added to the string tables, which never give an entry back, an undo included. A sheet the edit
 	// itself loaded is left out: its own strings came with its parse.
 	editRetainedBytes(): number {
@@ -5816,9 +5952,32 @@ export class XlsxDocument {
 		return Math.max(0, bytes)
 	}
 
+	heldBytes(): SheetHeldBytes {
+		let left = 0
+		let made = 0
+		let back = 0
+		let copied = 0
+
+		for (const entry of this.workbook.sheets) {
+			const held = this.store(entry.id)?.takeHeld() ?? NOTHING_HELD
+
+			left += held.left
+			made += held.made
+			back += held.back
+			copied += held.copied
+		}
+
+		return { left, made, back, copied: copied + this.keptSizes.takeWritten() }
+	}
+
 	// The string tables' bytes as the current edit began: the shared table's appended entries, each loaded sheet's own.
 	private sharedAtEdit = 0
 	private readonly stringsAtEdit = new Map<SheetId, number>()
+
+	revisit(rollback: boolean): void {
+		this.moment = 0
+		this.keptSizes.forget(rollback)
+	}
 
 	editUndone(): void {
 		this.writer?.refused?.(this)
@@ -6032,47 +6191,6 @@ function axisLayout(defaultSize: number, indices: number[], sizes: number[], sty
 		styles: Uint32Array.from(styles),
 		flags: Uint16Array.from(flags)
 	}
-}
-
-// Text from the user as the model keeps it (ST_Xstring, ECMA-376 Part 1 §22.9.2.19): a control character XML
-// cannot hold (but tab, line feed and carriage return), U+FFFE, U+FFFF and a lone surrogate as _xHHHH_, and a
-// literal "_xHHHH_" with its underscore escaped, so it reads back as typed.
-export function encodeXstring(text: string): string {
-	let out = ""
-	let from = 0
-
-	for (let i = 0; i < text.length; i++) {
-		const code = text.charCodeAt(i)
-		let escape = false
-
-		if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0xfffe || code === 0xffff) {
-			escape = true
-		} else if (code >= 0xd800 && code <= 0xdbff) {
-			const next = text.charCodeAt(i + 1)
-
-			if (next >= 0xdc00 && next <= 0xdfff) {
-				i++
-
-				continue
-			}
-
-			escape = true
-		} else if (code >= 0xdc00 && code <= 0xdfff) {
-			escape = true
-		} else if (code === 0x5f && /^_x[0-9A-Fa-f]{4}_/.test(text.slice(i, i + 7))) {
-			out += `${text.slice(from, i)}_x005F_`
-			from = i + 1
-
-			continue
-		}
-
-		if (escape) {
-			out += `${text.slice(from, i)}_x${code.toString(16).toUpperCase().padStart(4, "0")}_`
-			from = i + 1
-		}
-	}
-
-	return from === 0 ? text : out + text.slice(from)
 }
 
 // A split window as the grid shows it: the top-left pane from the view's first cell, the bottom-right from the pane's.

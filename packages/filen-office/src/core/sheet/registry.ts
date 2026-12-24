@@ -91,6 +91,18 @@ export interface SheetEditStep {
 	redo(changes: SheetChangeSink): void | Promise<void>
 }
 
+// Bytes undo steps keep beside the sheets: the sheet data that left a sheet while a step held it, what of it came back,
+// and the copies steps made.
+export interface SheetHeldBytes {
+	readonly left: number
+	// Of `left`, data made since it was last asked: no step older than that can hold it.
+	readonly made: number
+	readonly back: number
+	readonly copied: number
+}
+
+export const NOTHING_HELD: SheetHeldBytes = { left: 0, made: 0, back: 0, copied: 0 }
+
 // A step, a refusal, or null when the command ran and changed nothing.
 export type SheetHandled = SheetEditStep | { readonly refused: SheetRefusal } | null
 
