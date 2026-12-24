@@ -10,6 +10,7 @@ import {
 	type SheetCfThresholdKind,
 	type SheetCfTimePeriod,
 	type SheetFileKind,
+	type SheetRange,
 	type SheetRefusalReason,
 	type SheetRgb
 } from "@filen/office/core/sheet"
@@ -128,21 +129,24 @@ export function quickFields(quick: CfQuick): "values" | "value" | "text" | "peri
 	}
 }
 
-// The rule a quick dialog makes, null while something it needs is missing.
-export function quickRule(quick: CfQuick, state: CfQuickState, format: SheetCfFormat): SheetCfRuleSpec | null {
-	const filled = (value: string): boolean => value.trim() !== ""
+// The rank as typed, null when it is no positive whole number.
+function rankOf(state: CfQuickState): number | null {
+	const rank = Number(state.rank)
 
+	return Number.isInteger(rank) && rank > 0 ? rank : null
+}
+
+// The rule a quick dialog is making, with what is typed so far (rank 10 without one): what the rule editor starts from.
+export function quickDraft(quick: CfQuick, state: CfQuickState, format: SheetCfFormat): SheetCfRuleSpec {
 	switch (quick) {
 		case "greaterThan":
 		case "lessThan":
 		case "equal":
-			return filled(state.value1) ? { kind: "cellIs", operator: quick, value1: state.value1, value2: "", format } : null
+			return { kind: "cellIs", operator: quick, value1: state.value1, value2: "", format }
 		case "between":
-			return filled(state.value1) && filled(state.value2)
-				? { kind: "cellIs", operator: "between", value1: state.value1, value2: state.value2, format }
-				: null
+			return { kind: "cellIs", operator: "between", value1: state.value1, value2: state.value2, format }
 		case "text":
-			return state.value1 === "" ? null : { kind: "text", operator: "containsText", text: state.value1, format }
+			return { kind: "text", operator: "containsText", text: state.value1, format }
 		case "date":
 			return { kind: "timePeriod", period: state.period, format }
 		case "duplicates":
@@ -150,20 +154,24 @@ export function quickRule(quick: CfQuick, state: CfQuickState, format: SheetCfFo
 		case "above":
 		case "below":
 			return { kind: "average", above: quick === "above", equal: false, stdDev: 0, format }
-		default: {
-			const rank = Number(state.rank)
-
-			return Number.isInteger(rank) && rank > 0
-				? {
-						kind: "top10",
-						bottom: quick === "bottom" || quick === "bottomPercent",
-						percent: quick === "topPercent" || quick === "bottomPercent",
-						rank,
-						format
-					}
-				: null
-		}
+		default:
+			return {
+				kind: "top10",
+				bottom: quick === "bottom" || quick === "bottomPercent",
+				percent: quick === "topPercent" || quick === "bottomPercent",
+				rank: rankOf(state) ?? 10,
+				format
+			}
 	}
+}
+
+// The rule a quick dialog makes, null while something it needs is missing (the draft's own rank stands for none typed).
+export function quickRule(quick: CfQuick, state: CfQuickState, format: SheetCfFormat): SheetCfRuleSpec | null {
+	if (quickFields(quick) === "rank" && rankOf(state) === null) return null
+
+	const draft = quickDraft(quick, state, format)
+
+	return ruleComplete(draft) ? draft : null
 }
 
 export const CF_PERIODS: readonly { readonly value: SheetCfTimePeriod; readonly key: PreviewKey }[] = [
@@ -545,7 +553,28 @@ export function describeRule(entry: Pick<SheetCfRuleEntry, "rule" | "type">): {
 				translate: {}
 			}
 		case "average":
-			return plain(rule.above ? "previewSheetCfDescAbove" : "previewSheetCfDescBelow")
+			if (rule.stdDev === 0)
+				return plain(
+					rule.equal
+						? rule.above
+							? "previewSheetCfDescEqualOrAbove"
+							: "previewSheetCfDescEqualOrBelow"
+						: rule.above
+							? "previewSheetCfDescAbove"
+							: "previewSheetCfDescBelow"
+				)
+
+			return {
+				key: rule.equal
+					? rule.above
+						? "previewSheetCfDescEqualOrAboveDeviations"
+						: "previewSheetCfDescEqualOrBelowDeviations"
+					: rule.above
+						? "previewSheetCfDescAboveDeviations"
+						: "previewSheetCfDescBelowDeviations",
+				values: { deviations: rule.stdDev },
+				translate: {}
+			}
 		case "expression":
 			return { key: "previewSheetCfDescFormula", values: { formula: rule.formula }, translate: {} }
 		case "colorScale":
@@ -578,6 +607,9 @@ export interface CfManagedRule {
 	readonly type: SheetCfRuleEntry["type"]
 	readonly format: SheetCfFormat | null
 	readonly appliesTo: string
+	// The ranges "Current selection" lists it by: as they were when the scope was chosen, never as they are being
+	// typed. Empty: always listed.
+	readonly listed: readonly SheetRange[]
 	readonly stopIfTrue: boolean
 	// The rule was edited here (it is written again).
 	readonly edited: boolean

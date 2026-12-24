@@ -1,6 +1,7 @@
-import { useState, type ReactNode, type SubmitEvent } from "react"
+import { useEffect, useState, type ReactNode, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react"
+import { defaultRangeExtractor } from "@tanstack/virtual-core"
 import {
 	CF_NO_FORMAT,
 	cfAppliesTo,
@@ -27,6 +28,8 @@ import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import { DocxColorGrid } from "@/features/office/components/officeColorGrid"
 import type { PreviewKey } from "@/lib/i18n"
+import { useKeptWhileClosing } from "@/lib/useKeptWhileClosing"
+import { useVirtualList, withActiveRow } from "@/lib/virtualList"
 import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
 import { STANDARD_SHEET_SWATCHES, swatchKeyOf, type SheetSwatch } from "@/features/spreadsheet/toolbar/toolbar.logic"
 import {
@@ -48,6 +51,7 @@ import {
 	formatOf,
 	iconPreset,
 	moveRow,
+	quickDraft,
 	quickFields,
 	quickRule,
 	quickStart,
@@ -63,16 +67,17 @@ import {
 
 // Excel's conditional formatting dialogs: a quick rule from the menu (a value and a highlight style), the formatting
 // rule editor (New rule, Edit rule) and the rules manager (priorities, Applies to, Stop if true). Each sends its
-// rule to the session; a refusal shows in the dialog.
+// rule to the session; a refusal shows in the dialog. Closing, each keeps its form on screen, which acts no more.
 
 type Apply = () => Promise<SheetRefusal | null>
 
-function useRefusal(kind: SheetFileKind) {
+// `live`: the dialog is open. While it closes nothing is applied, so a second click or Enter adds no second rule.
+function useRefusal(kind: SheetFileKind, live: boolean) {
 	const [refused, setRefused] = useState<PreviewKey | null>(null)
 	const [pending, setPending] = useState(false)
 
 	async function run(apply: Apply, done: () => void): Promise<void> {
-		if (pending) return
+		if (pending || !live) return
 
 		setPending(true)
 
@@ -102,6 +107,7 @@ function useRefusal(kind: SheetFileKind) {
 function Choice<T extends string | number>({
 	id,
 	label,
+	ariaLabel,
 	value,
 	options,
 	className,
@@ -109,6 +115,8 @@ function Choice<T extends string | number>({
 }: {
 	id: string
 	label?: string
+	// The name of a list drawn without a label.
+	ariaLabel?: string
 	value: T
 	options: readonly { readonly value: T; readonly label: string }[]
 	className?: string
@@ -125,7 +133,7 @@ function Choice<T extends string | number>({
 		>
 			<SelectTrigger
 				id={id}
-				aria-label={label}
+				aria-label={label ?? ariaLabel}
 				className={label === undefined ? className : undefined}
 			>
 				<SelectValue />
@@ -200,18 +208,28 @@ function Toggle({ id, label, checked, onChange }: { id: string; label: string; c
 	)
 }
 
+// A colour as the grid draws it: black on a fill where the format has none, automatic (black) in the theme's text colour
+// without a fill.
+function sampleColor(rgb: SheetRgb | null, filled: boolean): string | undefined {
+	return rgb === null || rgb === 0 ? (filled ? cssRgb(0) : undefined) : cssRgb(rgb)
+}
+
 // A sample of a highlighting rule's format.
 export function FormatSample({ format, className }: { format: SheetCfFormat | null; className?: string }) {
 	const { t } = useTranslation("preview")
+	const filled = format !== null && format.fill !== null
 	const decoration = [format?.underline === true ? "underline" : "", format?.strike === true ? "line-through" : ""].join(" ").trim()
 
 	return (
 		<span
 			className={cn("inline-block truncate border px-2 py-0.5 text-sm", className)}
 			style={{
-				color: format?.color === null || format === null ? undefined : cssRgb(format.color),
+				color: format === null ? undefined : sampleColor(format.color, filled),
 				backgroundColor: format?.fill === null || format === null ? undefined : cssRgb(format.fill),
-				borderColor: format?.border === null || format === null ? "transparent" : cssRgb(format.border),
+				borderColor:
+					format?.border === null || format === null
+						? "transparent"
+						: (sampleColor(format.border, filled) ?? "var(--foreground)"),
 				fontWeight: format?.bold === true ? 700 : undefined,
 				fontStyle: format?.italic === true ? "italic" : undefined,
 				textDecoration: decoration === "" ? undefined : decoration
@@ -297,18 +315,25 @@ export interface CfQuickDialogProps {
 }
 
 export function CfQuickDialog(props: CfQuickDialogProps) {
+	const { kept, opening, closed } = useKeptWhileClosing(props.quick)
+
 	return (
 		<Dialog
 			open={props.quick !== null}
 			onOpenChange={open => {
 				if (!open) props.onClose()
 			}}
+			onOpenChangeComplete={open => {
+				if (!open) closed()
+			}}
 		>
 			<DialogContent className="sm:max-w-md">
-				{props.quick === null ? null : (
+				{kept === null ? null : (
 					<QuickForm
+						key={opening}
 						{...props}
-						quick={props.quick}
+						quick={kept}
+						live={props.quick !== null}
 					/>
 				)}
 			</DialogContent>
@@ -318,10 +343,10 @@ export function CfQuickDialog(props: CfQuickDialogProps) {
 
 const CUSTOM = -1
 
-function QuickForm({ quick, kind, onClose, onApply, onCustom }: CfQuickDialogProps & { quick: CfQuick }) {
+function QuickForm({ quick, live, kind, onClose, onApply, onCustom }: CfQuickDialogProps & { quick: CfQuick; live: boolean }) {
 	const { t } = useTranslation(["preview", "common"])
 	const [state, setState] = useState(() => quickStart(quick))
-	const refusal = useRefusal(kind)
+	const refusal = useRefusal(kind, live)
 	const fields = quickFields(quick)
 	const format = CF_STYLES[state.style]?.format ?? CF_NO_FORMAT
 	const rule = quickRule(quick, state, format)
@@ -416,11 +441,9 @@ function QuickForm({ quick, kind, onClose, onApply, onCustom }: CfQuickDialogPro
 					]}
 					onChange={style => {
 						if (style === CUSTOM) {
-							onCustom(
-								quickRule(quick, state, format) ??
-									quickRule(quick, { ...state, value1: "", value2: "", rank: "10" }, format) ??
-									editorStart("cellIs", format)
-							)
+							if (!live) return
+
+							onCustom(quickDraft(quick, state, format))
 							onClose()
 
 							return
@@ -464,19 +487,26 @@ export interface CfRuleDialogProps {
 }
 
 export function CfRuleDialog(props: CfRuleDialogProps) {
+	const { kept, opening, closed } = useKeptWhileClosing(props.editing)
+
 	return (
 		<Dialog
 			open={props.editing !== null}
 			onOpenChange={open => {
 				if (!open) props.onClose()
 			}}
+			onOpenChangeComplete={open => {
+				if (!open) closed()
+			}}
 		>
 			<DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-				{props.editing === null ? null : (
+				{kept === null ? null : (
 					<RuleForm
+						key={opening}
 						{...props}
-						initial={props.editing.rule}
-						isNew={props.editing.isNew}
+						initial={kept.rule}
+						isNew={kept.isNew}
+						live={props.editing !== null}
 					/>
 				)}
 			</DialogContent>
@@ -511,6 +541,7 @@ function ThresholdRow({
 			{place === "icon" && !odf ? (
 				<Choice
 					id={`${id}-gte`}
+					ariaLabel={t("previewSheetCfOperator")}
 					value={threshold.gte ? "gte" : "gt"}
 					options={[
 						{ value: "gte", label: t("previewSheetCfAtLeast") },
@@ -523,6 +554,7 @@ function ThresholdRow({
 			) : null}
 			<Choice
 				id={`${id}-kind`}
+				ariaLabel={t("previewSheetCfValueType")}
 				value={threshold.kind}
 				options={CF_THRESHOLD_KINDS.filter(entry => kinds.includes(entry.value)).map(entry => ({
 					value: entry.value,
@@ -955,10 +987,18 @@ function RuleFields({
 	}
 }
 
-function RuleForm({ initial, isNew, kind, theme, onClose, onApply }: CfRuleDialogProps & { initial: SheetCfRuleSpec; isNew: boolean }) {
+function RuleForm({
+	initial,
+	isNew,
+	live,
+	kind,
+	theme,
+	onClose,
+	onApply
+}: CfRuleDialogProps & { initial: SheetCfRuleSpec; isNew: boolean; live: boolean }) {
 	const { t } = useTranslation(["preview", "common"])
 	const [rule, setRule] = useState(initial)
-	const refusal = useRefusal(kind)
+	const refusal = useRefusal(kind, live)
 	const format = formatOf(rule)
 	const change = (next: SheetCfRuleSpec): void => {
 		refusal.clear()
@@ -1041,18 +1081,25 @@ export interface CfManageDialogProps {
 }
 
 export function CfManageDialog(props: CfManageDialogProps) {
+	const { kept, opening, closed } = useKeptWhileClosing(props.rules)
+
 	return (
 		<Dialog
 			open={props.rules !== null}
 			onOpenChange={open => {
 				if (!open) props.onClose()
 			}}
+			onOpenChangeComplete={open => {
+				if (!open) closed()
+			}}
 		>
 			<DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-3xl">
-				{props.rules === null ? null : (
+				{kept === null ? null : (
 					<ManageForm
+						key={opening}
 						{...props}
-						initial={props.rules}
+						initial={kept}
+						live={props.rules !== null}
 					/>
 				)}
 			</DialogContent>
@@ -1069,7 +1116,154 @@ function intersects(ranges: readonly SheetRange[], selection: readonly SheetRang
 	)
 }
 
-function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfManageDialogProps & { initial: readonly SheetCfRuleEntry[] }) {
+const ROW_ESTIMATE = 49
+const OVERSCAN = 8
+
+// The manager's rules as a window over their rows, in a scroller of its own: a sheet whose rules were split by years of
+// pasting holds thousands. The rows stack on a narrow screen, so each is measured. The row last focused stays mounted,
+// so a range being typed keeps its input as the list scrolls.
+function RuleList({
+	rows,
+	unread,
+	chosen,
+	reveal,
+	stops,
+	onPick,
+	onChange
+}: {
+	rows: readonly CfManagedRule[]
+	// The keys of the rules whose ranges do not read.
+	unread: ReadonlySet<number>
+	chosen: number | null
+	// The rule to scroll into view, a new object for each request.
+	reveal: { readonly key: number } | null
+	// The file holds Stop If True.
+	stops: boolean
+	onPick: (key: number) => void
+	onChange: (key: number, next: Partial<CfManagedRule>) => void
+}) {
+	const { t } = useTranslation("preview")
+	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
+	const [focused, setFocused] = useState<number | null>(null)
+	const focusedIndex = focused === null ? -1 : rows.findIndex(row => row.key === focused)
+	const revealIndex = reveal === null ? -1 : rows.findIndex(row => row.key === reveal.key)
+	const columns = stops ? "sm:grid-cols-[1fr_8rem_12rem_6rem]" : "sm:grid-cols-[1fr_8rem_12rem]"
+	const list = useVirtualList({
+		count: rows.length,
+		getScrollElement: () => scrollElement,
+		estimateSize: () => ROW_ESTIMATE,
+		overscan: OVERSCAN,
+		getItemKey: index => rows[index]?.key ?? index,
+		rangeExtractor: range => withActiveRow(defaultRangeExtractor(range), focusedIndex, range.count)
+	})
+	const { handle } = list
+
+	useEffect(() => {
+		if (scrollElement !== null && revealIndex >= 0) handle.scrollToIndex(revealIndex, { align: "auto" })
+	}, [handle, scrollElement, reveal, revealIndex])
+
+	return (
+		<div className="flex flex-col divide-y rounded-md border">
+			<div
+				className={cn(
+					"hidden scrollbar-gutter-stable gap-3 overflow-hidden px-3 py-2 text-xs font-medium text-muted-foreground sm:grid",
+					columns
+				)}
+			>
+				<span>{t("previewSheetCfColumnRule")}</span>
+				<span>{t("previewSheetCfFormat")}</span>
+				<span>{t("previewSheetCfColumnAppliesTo")}</span>
+				{stops ? <span>{t("previewSheetCfColumnStop")}</span> : null}
+			</div>
+			<div
+				ref={setScrollElement}
+				role="listbox"
+				aria-label={t("previewSheetCfManageTitle")}
+				className="max-h-[50dvh] scrollbar-gutter-stable overflow-y-auto"
+			>
+				<div
+					className="relative w-full"
+					style={{ height: list.totalSize }}
+				>
+					{list.virtualItems.map(item => {
+						const row = rows[item.index]
+
+						if (row === undefined) return null
+
+						const description = describeRule(row)
+						const translated = Object.fromEntries(Object.entries(description.translate).map(([name, key]) => [name, t(key)]))
+
+						return (
+							<div
+								key={item.key}
+								ref={handle.measureElement}
+								data-index={item.index}
+								role="option"
+								aria-selected={row.key === chosen}
+								aria-posinset={item.index + 1}
+								aria-setsize={rows.length}
+								tabIndex={0}
+								className={cn(
+									"absolute top-0 left-0 grid w-full grid-cols-1 items-center gap-2 px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset sm:gap-3",
+									columns,
+									item.index < rows.length - 1 && "border-b",
+									row.key === chosen && "bg-accent"
+								)}
+								style={{ transform: `translateY(${String(item.start)}px)` }}
+								onFocus={() => {
+									setFocused(row.key)
+								}}
+								onClick={() => {
+									onPick(row.key)
+								}}
+								onKeyDown={event => {
+									// The row's own keys: those typed in its input or pressed on its switch are theirs.
+									if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return
+
+									event.preventDefault()
+									onPick(row.key)
+								}}
+							>
+								<span className="truncate text-sm">{t(description.key, { ...description.values, ...translated })}</span>
+								<FormatSample format={row.format} />
+								<Input
+									aria-label={t("previewSheetCfColumnAppliesTo")}
+									aria-invalid={unread.has(row.key) ? true : undefined}
+									value={row.appliesTo}
+									spellCheck={false}
+									autoComplete="off"
+									className="font-mono"
+									onChange={event => {
+										onChange(row.key, { appliesTo: event.target.value })
+									}}
+								/>
+								{stops ? (
+									<Switch
+										aria-label={t("previewSheetCfColumnStop")}
+										checked={row.stopIfTrue}
+										onCheckedChange={stopIfTrue => {
+											onChange(row.key, { stopIfTrue })
+										}}
+									/>
+								) : null}
+							</div>
+						)
+					})}
+				</div>
+			</div>
+		</div>
+	)
+}
+
+function ManageForm({
+	initial,
+	live,
+	selection,
+	kind,
+	theme,
+	onClose,
+	onApply
+}: CfManageDialogProps & { initial: readonly SheetCfRuleEntry[]; live: boolean }) {
 	const { t } = useTranslation(["preview", "common"])
 	const [rows, setRows] = useState<CfManagedRule[]>(() =>
 		initial.map(entry => ({
@@ -1079,25 +1273,23 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 			type: entry.type,
 			format: entry.format,
 			appliesTo: cfAppliesTo(entry.ranges),
+			listed: entry.ranges,
 			stopIfTrue: entry.stopIfTrue,
 			edited: false
 		}))
 	)
 	const [scope, setScope] = useState<"selection" | "sheet">("selection")
 	const [picked, setPicked] = useState<number | null>(null)
+	const [reveal, setReveal] = useState<{ readonly key: number } | null>(null)
 	const [editing, setEditing] = useState<{ key: number | null; rule: SheetCfRuleSpec } | null>(null)
 	const [nextKey, setNextKey] = useState(-1)
-	const refusal = useRefusal(kind)
+	const refusal = useRefusal(kind, live)
 	// LibreOffice has no Stop If True.
 	const stops = !cfOpenDocument(kind)
-	const columns = stops ? "sm:grid-cols-[1fr_8rem_12rem_6rem]" : "sm:grid-cols-[1fr_8rem_12rem]"
-	const shown = rows.filter(row => {
-		if (scope === "sheet") return true
-
-		const ranges = parseCfAppliesTo(row.appliesTo)
-
-		return ranges === null || intersects(ranges, selection)
-	})
+	const unread = new Set(rows.filter(row => parseCfAppliesTo(row.appliesTo) === null).map(row => row.key))
+	const shown = rows.filter(
+		row => scope === "sheet" || unread.has(row.key) || row.listed.length === 0 || intersects(row.listed, selection)
+	)
 	// The chosen rule among those shown (the first while none is): a hidden rule is never acted on.
 	const shownKeys = new Set(shown.map(row => row.key))
 	const chosen = picked !== null && shownKeys.has(picked) ? picked : (shown[0]?.key ?? null)
@@ -1105,10 +1297,16 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 	const current = shown[shownIndex]
 	const index = rows.findIndex(row => row.key === chosen)
 	const isShown = (row: CfManagedRule): boolean => shownKeys.has(row.key)
-	const invalid = rows.some(row => parseCfAppliesTo(row.appliesTo) === null)
+	const [firstUnread] = unread
 	const update = (key: number, next: Partial<CfManagedRule>): void => {
 		refusal.clear()
 		setRows(list => list.map(row => (row.key === key ? { ...row, ...next } : row)))
+	}
+
+	// Picks the rule and scrolls it into view.
+	function show(key: number): void {
+		setPicked(key)
+		setReveal({ key })
 	}
 
 	function changes(): SheetCfRuleChange[] | null {
@@ -1147,8 +1345,14 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 						{ value: "sheet", label: t("previewSheetCfShowSheet") }
 					]}
 					onChange={next => {
+						// Also called when the scope in use is picked again.
+						if (next === scope) return
+
 						setScope(next)
 						setPicked(null)
+						setReveal(null)
+						// One that does not read now stays listed while it is corrected, until the scope changes again.
+						setRows(list => list.map(row => ({ ...row, listed: parseCfAppliesTo(row.appliesTo) ?? [] })))
 					}}
 				/>
 				<Button
@@ -1175,9 +1379,12 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 					variant="outline"
 					disabled={current === undefined}
 					onClick={() => {
+						const next = shown[shownIndex + 1] ?? shown[shownIndex - 1]
+
 						refusal.clear()
 						setRows(list => list.filter(row => row.key !== chosen))
-						setPicked(shown[shownIndex + 1]?.key ?? shown[shownIndex - 1]?.key ?? null)
+
+						if (next !== undefined) show(next.key)
 					}}
 				>
 					{t("previewSheetCfDeleteRule")}
@@ -1190,6 +1397,8 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 					disabled={shownIndex <= 0}
 					onClick={() => {
 						setRows(list => moveRow(list, index, -1, isShown))
+
+						if (chosen !== null) show(chosen)
 					}}
 				>
 					<ArrowUpIcon />
@@ -1202,6 +1411,8 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 					disabled={shownIndex < 0 || shownIndex >= shown.length - 1}
 					onClick={() => {
 						setRows(list => moveRow(list, index, 1, isShown))
+
+						if (chosen !== null) show(chosen)
 					}}
 				>
 					<ArrowDownIcon />
@@ -1210,68 +1421,32 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 			{shown.length === 0 ? (
 				<p className="py-6 text-center text-sm text-muted-foreground">{t("previewSheetCfNoRules")}</p>
 			) : (
-				<div
-					role="listbox"
-					aria-label={t("previewSheetCfManageTitle")}
-					className="flex flex-col divide-y rounded-md border"
-				>
-					<div className={cn("hidden gap-3 px-3 py-2 text-xs font-medium text-muted-foreground sm:grid", columns)}>
-						<span>{t("previewSheetCfColumnRule")}</span>
-						<span>{t("previewSheetCfFormat")}</span>
-						<span>{t("previewSheetCfColumnAppliesTo")}</span>
-						{stops ? <span>{t("previewSheetCfColumnStop")}</span> : null}
-					</div>
-					{shown.map(row => {
-						const description = describeRule(row)
-						const translated = Object.fromEntries(Object.entries(description.translate).map(([name, key]) => [name, t(key)]))
-						const valid = parseCfAppliesTo(row.appliesTo) !== null
-
-						return (
-							<div
-								key={row.key}
-								role="option"
-								aria-selected={row.key === chosen}
-								tabIndex={0}
-								className={cn(
-									"grid grid-cols-1 items-center gap-2 px-3 py-2 sm:gap-3",
-									columns,
-									row.key === chosen && "bg-accent"
-								)}
-								onClick={() => {
-									setPicked(row.key)
-								}}
-								onKeyDown={event => {
-									if (event.key === "Enter" || event.key === " ") setPicked(row.key)
-								}}
-							>
-								<span className="truncate text-sm">{t(description.key, { ...description.values, ...translated })}</span>
-								<FormatSample format={row.format} />
-								<Input
-									aria-label={t("previewSheetCfColumnAppliesTo")}
-									aria-invalid={valid ? undefined : true}
-									value={row.appliesTo}
-									spellCheck={false}
-									autoComplete="off"
-									className="font-mono"
-									onChange={event => {
-										update(row.key, { appliesTo: event.target.value })
-									}}
-								/>
-								{stops ? (
-									<Switch
-										aria-label={t("previewSheetCfColumnStop")}
-										checked={row.stopIfTrue}
-										onCheckedChange={stopIfTrue => {
-											update(row.key, { stopIfTrue })
-										}}
-									/>
-								) : null}
-							</div>
-						)
-					})}
-				</div>
+				// By scope: another one starts the list at its first rule, the chosen one.
+				<RuleList
+					key={scope}
+					rows={shown}
+					unread={unread}
+					chosen={chosen}
+					reveal={reveal}
+					stops={stops}
+					onPick={setPicked}
+					onChange={update}
+				/>
 			)}
-			{invalid ? <FieldError>{t("previewSheetCfInvalidRange")}</FieldError> : null}
+			{firstUnread === undefined ? null : (
+				<FieldError>
+					<Button
+						type="button"
+						variant="link"
+						className="h-auto p-0 text-left font-normal whitespace-normal text-destructive underline"
+						onClick={() => {
+							show(firstUnread)
+						}}
+					>
+						{t("previewSheetCfInvalidRange")}
+					</Button>
+				</FieldError>
+			)}
 			{refusal.refused === null ? null : <FieldError>{t(refusal.refused)}</FieldError>}
 			<DialogFooter>
 				<Button
@@ -1283,7 +1458,7 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 				</Button>
 				<Button
 					type="button"
-					disabled={invalid || refusal.pending}
+					disabled={firstUnread !== undefined || refusal.pending}
 					onClick={apply}
 				>
 					{t("previewSheetCfOk")}
@@ -1310,12 +1485,13 @@ function ManageForm({ initial, selection, kind, theme, onClose, onApply }: CfMan
 								type: null,
 								format: formatOf(rule),
 								appliesTo: cfAppliesTo(selection),
+								listed: selection,
 								stopIfTrue: false,
 								edited: true
 							},
 							...list
 						])
-						setPicked(nextKey)
+						show(nextKey)
 						setNextKey(value => value - 1)
 					} else {
 						const row = rows.find(candidate => candidate.key === key)

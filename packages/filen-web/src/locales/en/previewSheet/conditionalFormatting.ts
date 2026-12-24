@@ -307,6 +307,8 @@ export const previewSheetConditionalFormatting = {
 	previewSheetCfMidpoint: "Midpoint",
 	/** Rule editor — heading of a colour scale's or bar's highest point */
 	previewSheetCfHighest: "Maximum",
+	/** Rule editor — accessible name of a threshold's list of kinds (number, percent, formula…) */
+	previewSheetCfValueType: "Value type",
 	/** Threshold kind */
 	previewSheetCfKindAuto: "Automatic",
 	/** Threshold kind */
@@ -415,6 +417,18 @@ export const previewSheetConditionalFormatting = {
 	previewSheetCfDescAbove: "Above average",
 	/** Rules manager description */
 	previewSheetCfDescBelow: "Below average",
+	/** Rules manager description */
+	previewSheetCfDescEqualOrAbove: "Equal to or above average",
+	/** Rules manager description */
+	previewSheetCfDescEqualOrBelow: "Equal to or below average",
+	/** Rules manager description — {{deviations}} is how many standard deviations from the average */
+	previewSheetCfDescAboveDeviations: "Above average, standard deviations: {{deviations}}",
+	/** Rules manager description — {{deviations}} is how many standard deviations from the average */
+	previewSheetCfDescBelowDeviations: "Below average, standard deviations: {{deviations}}",
+	/** Rules manager description — {{deviations}} is how many standard deviations from the average */
+	previewSheetCfDescEqualOrAboveDeviations: "Equal to or above average, standard deviations: {{deviations}}",
+	/** Rules manager description — {{deviations}} is how many standard deviations from the average */
+	previewSheetCfDescEqualOrBelowDeviations: "Equal to or below average, standard deviations: {{deviations}}",
 	/** Rules manager description */
 	previewSheetCfDescFormula: "Formula: {{formula}}",
 	/** Rules manager description */
