@@ -27,6 +27,8 @@ vi.mock("@/features/offline/offline", () => ({
 	}
 }))
 
+vi.mock("@/features/transfers/transfers", () => ({ default: { scopeSignal: vi.fn() } }))
+
 vi.mock("@/lib/auth", () => ({
 	default: {
 		getSdkClients: vi.fn()
@@ -60,7 +62,9 @@ vi.mock("@/lib/sdkErrors", () => ({
 					kind: () => kind
 				}
 			: null
-	}
+	},
+	isNetworkClassError: (error: unknown) => isNetworkClassErrorKind((error as { __kind?: string } | null)?.__kind),
+	isTlsVerificationError: (error: unknown) => (error as { __kind?: string } | null)?.__kind === "TlsVerification"
 }))
 
 vi.mock("@/lib/sdkUnwrap", async () => await import("@/tests/mocks/sdkUnwrapSynthetic"))
@@ -74,10 +78,17 @@ vi.mock("@filen/sdk-rs", async () => ({
 	}
 }))
 
+import { isNetworkClassErrorKind } from "@filen/shared"
+import { AppState } from "react-native"
 import { OfflineSync, HEAL_BACKOFF_MS } from "@/features/offline/offlineSync"
+import reachability from "@/lib/reachability"
+import { deserialize, serialize } from "@/lib/serializer"
+import { OFFLINE_FILES_DIRECTORY } from "@/lib/storageRoots"
 import { AUTO_SYNC_MIN_INTERVAL_MS } from "@/constants"
 import offline from "@/features/offline/offline"
 import auth from "@/lib/auth"
+import transfers from "@/features/transfers/transfers"
+import { LEFT_FOREGROUND } from "@/features/transfers/leftForeground"
 import secureStore from "@/lib/secureStore"
 import NetInfo from "@react-native-community/netinfo"
 import { onlineManager } from "@tanstack/react-query"
@@ -93,6 +104,7 @@ type MockClient = {
 	root: ReturnType<typeof vi.fn>
 	getDirOptional: ReturnType<typeof vi.fn>
 	getFileOptional: ReturnType<typeof vi.fn>
+	getFileByStableUuidOptional: ReturnType<typeof vi.fn>
 	listDir: ReturnType<typeof vi.fn>
 	listSharedDir: ReturnType<typeof vi.fn>
 	listInSharedRoot: ReturnType<typeof vi.fn>
@@ -164,6 +176,7 @@ let client: MockClient
 
 function primeDefaults(): MockClient {
 	vi.resetAllMocks()
+	fs.clear()
 
 	const freshClient: MockClient = {
 		root: vi.fn(() => ({
@@ -171,6 +184,7 @@ function primeDefaults(): MockClient {
 		})),
 		getDirOptional: vi.fn(async () => undefined),
 		getFileOptional: vi.fn(async () => undefined),
+		getFileByStableUuidOptional: vi.fn(async () => undefined),
 		listDir: vi.fn(async () => ({
 			dirs: [],
 			files: []
@@ -209,6 +223,7 @@ function primeDefaults(): MockClient {
 				authedSdkClient: freshClient
 			}) as never
 	)
+	vi.mocked(transfers.scopeSignal).mockReturnValue(new AbortController().signal)
 	vi.mocked(secureStore.get).mockResolvedValue(null)
 	vi.mocked(NetInfo.fetch).mockResolvedValue({
 		type: "wifi"
@@ -236,6 +251,14 @@ function givenTrees(trees: { item: DriveItem; parent: OfflineParent }[]): void {
 
 function givenFiles(files: { item: DriveItem; parent: OfflineParent }[]): void {
 	vi.mocked(offline.listFiles).mockResolvedValue(files)
+
+	for (const file of files) {
+		fs.set(standaloneDirectory(file.item.data.uuid), "dir")
+	}
+}
+
+function standaloneDirectory(uuid: string): string {
+	return `${OFFLINE_FILES_DIRECTORY.uri}/${uuid}`
 }
 
 async function runManualPass(): Promise<void> {
@@ -2332,5 +2355,800 @@ describe("offlineSync — heal backoff for broken metas whose parent stays unres
 		expect(client.getDirOptional.mock.calls.filter(call => call[0] === "broken-tree")).toHaveLength(1)
 		expect(syncErrors()).toHaveLength(1)
 		expect(vi.mocked(offline.removeTreeDirectory)).not.toHaveBeenCalled()
+	})
+})
+
+describe("offlineSync — stored metas follow the remote item", () => {
+	const parent = makeNormalParent("parent-1")
+
+	// As the SDK hands it out: a real hash buffer, and `created` present but undefined.
+	function remoteFile(fields: Record<string, unknown> = {}): unknown {
+		const file = makeRemoteFile("file-1", "doc.txt", uuidParent("parent-1")) as { meta: { inner: [object] } }
+
+		return {
+			...file,
+			favorited: true,
+			stableUuid: "stable-1",
+			canMakeThumbnail: true,
+			meta: {
+				tag: "Decoded",
+				inner: [{ ...file.meta.inner[0], mime: "text/plain", hash: new Uint8Array([1, 2, 3]).buffer }]
+			},
+			...fields
+		}
+	}
+
+	function storedFile(fields: Record<string, unknown> = {}): DriveItem {
+		const item = makeFileItem("file-1", "doc.txt")
+
+		return {
+			...item,
+			data: {
+				...item.data,
+				favorited: true,
+				stableUuid: "stable-1",
+				canMakeThumbnail: true,
+				decryptedMeta: { ...item.data.decryptedMeta, mime: "text/plain", hash: new Uint8Array([1, 2, 3]).buffer },
+				...fields
+			}
+		} as unknown as DriveItem
+	}
+
+	it.each<[string, Record<string, unknown>]>([
+		["favourite", { favorited: false }],
+		["missing stableUuid", { stableUuid: undefined }]
+	])("a standalone file with a stale %s is rewritten once, then never again", async (_what, stale) => {
+		// The storage layer keeps the item as JSON.
+		let stored = deserialize<DriveItem>(serialize(storedFile(stale)))
+
+		vi.mocked(offline.renameStandaloneFile).mockImplementation(async ({ item }) => {
+			stored = deserialize<DriveItem>(serialize(item))
+		})
+		vi.mocked(offline.listFiles).mockImplementation(async () => [{ item: stored, parent }])
+		client.listDir.mockImplementation(async () => ({ dirs: [], files: [remoteFile()] }))
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.renameStandaloneFile)).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(offline.renameStandaloneFile).mock.calls[0]?.[0]?.parent).toBe(parent)
+		expect(stored.data).toMatchObject({ favorited: true, stableUuid: "stable-1" })
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.renameStandaloneFile)).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(offline.redownloadStandaloneFile)).not.toHaveBeenCalled()
+	})
+
+	it("an unchanged file whose stored item lost its undefined fields in JSON is not rewritten", async () => {
+		const remote = remoteFile({ stableUuid: undefined })
+
+		givenFiles([{ item: deserialize<DriveItem>(serialize(storedFile({ stableUuid: undefined }))), parent }])
+		client.listDir.mockResolvedValue({ dirs: [], files: [remote] })
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.renameStandaloneFile)).not.toHaveBeenCalled()
+	})
+
+	it("a file inside a share keeps its meta: shared items have another shape", async () => {
+		givenFiles([{ item: storedFile({ favorited: false }), parent: makeSharedParent("sparent-1") }])
+		client.listSharedDir.mockResolvedValue({ dirs: [], files: [remoteFile()] })
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.renameStandaloneFile)).not.toHaveBeenCalled()
+	})
+
+	it.each<[string, Record<string, unknown>]>([
+		["favourite", { favorited: true, color: { tag: "Default" } }],
+		["colour", { favorited: false, color: { tag: "Custom", inner: ["#ff0000"] } }]
+	])("a directory whose %s changed gets its root meta rewritten once, then never again", async (_what, fields) => {
+		const base = makeTreeItem("tree-1", "Tree", "parent-1")
+		let stored = { ...base, data: { ...base.data, favorited: false, color: { tag: "Default" } } } as unknown as DriveItem
+
+		vi.mocked(offline.updateTreeRootMeta).mockImplementation(async ({ item }) => {
+			stored = deserialize<DriveItem>(serialize(item))
+		})
+		vi.mocked(offline.listDirectories).mockImplementation(async () => ({ files: [], directories: [{ item: stored, parent }] }))
+		client.getDirOptional.mockImplementation(async (uuid: string) =>
+			uuid === "tree-1" ? { ...(makeRemoteDir("tree-1", "Tree", uuidParent("parent-1")) as object), ...fields } : undefined
+		)
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.updateTreeRootMeta)).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(offline.updateTreeRootMeta).mock.calls[0]?.[0]?.parent).toBe(parent)
+		expect(stored.data).toMatchObject(fields)
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.updateTreeRootMeta)).toHaveBeenCalledTimes(1)
+		expect(vi.mocked(offline.reconcileTree)).toHaveBeenCalledTimes(2)
+	})
+})
+
+describe("offlineSync — sharing role of a stored shared subdirectory", () => {
+	// makeSharedParent's shareInfo.
+	const ROLE = "Receiver"
+
+	function givenSharedTree(role: string | undefined, listedName: string): void {
+		const item = makeSharedTreeItem("stree-1", "Shared tree")
+
+		givenTrees([
+			{
+				item: { ...item, data: { ...item.data, ...(role ? { sharingRole: role } : {}) } } as unknown as DriveItem,
+				parent: makeSharedParent("sparent-1")
+			}
+		])
+		// SharedDir carries no role.
+		client.listSharedDir.mockResolvedValue({
+			dirs: [{ inner: makeRemoteDir("stree-1", listedName, uuidParent("sparent-1")), sharedTag: true }],
+			files: []
+		})
+	}
+
+	const reconciled = () => vi.mocked(offline.reconcileTree).mock.calls[0]?.[0]?.directory.data
+	const rewritten = () => vi.mocked(offline.updateTreeRootMeta).mock.calls.map(call => call[0].item.data)
+
+	it("reaches reconcileTree without a meta write when nothing changed", async () => {
+		givenSharedTree(ROLE, "Shared tree")
+
+		await runAutoPass()
+
+		expect(reconciled()).toMatchObject({ uuid: "stree-1", sharingRole: ROLE })
+		expect(rewritten()).toEqual([])
+	})
+
+	it("survives a rename", async () => {
+		givenSharedTree(ROLE, "Renamed")
+
+		await runAutoPass()
+
+		expect(rewritten()).toEqual([expect.objectContaining({ sharingRole: ROLE })])
+		expect(reconciled()).toMatchObject({ sharingRole: ROLE })
+	})
+
+	it("is restored from the stored parent in a meta written without it, though the tree is unchanged", async () => {
+		givenSharedTree(undefined, "Shared tree")
+
+		await runAutoPass()
+
+		expect(rewritten()).toEqual([expect.objectContaining({ uuid: "stree-1", sharingRole: ROLE })])
+		expect(reconciled()).toMatchObject({ sharingRole: ROLE })
+	})
+})
+
+describe("offlineSync — own file edited and also renamed or moved", () => {
+	const oldParent = makeNormalParent("parent-1")
+
+	function storedWith(stableUuid: string | undefined): DriveItem {
+		const item = makeFileItem("file-old", "report.docx")
+
+		return { ...item, data: { ...item.data, ...(stableUuid ? { stableUuid } : {}) } } as unknown as DriveItem
+	}
+
+	function remote(uuid: string, name: string, parent: unknown): unknown {
+		return { ...(makeRemoteFile(uuid, name, parent) as object), stableUuid: "stable-1" }
+	}
+
+	const removed = () => vi.mocked(offline.removeItem).mock.calls.map(call => call[0].data.uuid)
+	const storedUuids = () => vi.mocked(offline.storeFile).mock.calls.map(call => call[0].file.data.uuid)
+
+	beforeEach(() => {
+		// The archived version answers for its own uuid as if alive, old name and parent included.
+		client.getFileOptional.mockImplementation(async () => remote("file-old", "report.docx", uuidParent("parent-1")))
+		client.getDirOptional.mockImplementation(async (uuid: string) =>
+			uuid === "parent-1" || uuid === "parent-2" ? makeRemoteDir(uuid, "Parent", uuidParent(ROOT_UUID)) : undefined
+		)
+	})
+
+	it("stores the head under the head's parent, then removes the old copy, from one lookup", async () => {
+		givenFiles([{ item: storedWith("stable-1"), parent: oldParent }])
+		client.getFileByStableUuidOptional.mockResolvedValue(remote("file-new", "report final.docx", uuidParent("parent-2")))
+
+		await runAutoPass()
+
+		expect(client.getFileByStableUuidOptional).toHaveBeenCalledWith("stable-1", expect.anything())
+		expect(client.getFileOptional).not.toHaveBeenCalled()
+		expect(storedUuids()).toEqual(["file-new"])
+		expect(removed()).toEqual(["file-old"])
+		expect(vi.mocked(offline.renameStandaloneFile)).not.toHaveBeenCalled()
+
+		const storeArgs = vi.mocked(offline.storeFile).mock.calls[0]?.[0] as unknown as {
+			parent: { inner: [{ inner: [{ uuid: string }] }] }
+			skipIndexUpdate: boolean
+		}
+
+		expect(storeArgs.parent.inner[0].inner[0].uuid).toBe("parent-2")
+		expect(storeArgs.skipIndexUpdate).toBe(true)
+		expect(vi.mocked(offline.storeFile).mock.invocationCallOrder[0]).toBeLessThan(
+			vi.mocked(offline.removeItem).mock.invocationCallOrder[0] ?? 0
+		)
+	})
+
+	it("follows the file although an unread file in the listing may be anything", async () => {
+		givenFiles([{ item: storedWith("stable-1"), parent: oldParent }])
+		client.listDir.mockResolvedValue({
+			dirs: [],
+			files: [{ uuid: "file-unreadable", parent: uuidParent("parent-1"), meta: { tag: "Encrypted", inner: ["ciphertext"] } }]
+		})
+		client.getFileByStableUuidOptional.mockResolvedValue(remote("file-new", "report final.docx", uuidParent("parent-1")))
+
+		await runAutoPass()
+
+		expect(storedUuids()).toEqual(["file-new"])
+		expect(removed()).toEqual(["file-old"])
+		expect(vi.mocked(offline.storeFile).mock.invocationCallOrder[0]).toBeLessThan(
+			vi.mocked(offline.removeItem).mock.invocationCallOrder[0] ?? 0
+		)
+	})
+
+	it("a meta without a stableUuid finds the head through the archived version's answer", async () => {
+		givenFiles([{ item: storedWith(undefined), parent: oldParent }])
+		client.getFileByStableUuidOptional.mockResolvedValue(remote("file-new", "report final.docx", uuidParent("parent-1")))
+
+		await runAutoPass()
+
+		expect(client.getFileOptional).toHaveBeenCalledWith("file-old", expect.anything())
+		expect(client.getFileByStableUuidOptional).toHaveBeenCalledWith("stable-1", expect.anything())
+		expect(storedUuids()).toEqual(["file-new"])
+		expect(removed()).toEqual(["file-old"])
+	})
+
+	it("the same uuid under another parent is a plain move", async () => {
+		givenFiles([{ item: storedWith("stable-1"), parent: oldParent }])
+		client.getFileByStableUuidOptional.mockResolvedValue(remote("file-old", "report.docx", uuidParent("parent-2")))
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.renameStandaloneFile)).toHaveBeenCalledTimes(1)
+		expect(storedUuids()).toEqual([])
+		expect(removed()).toEqual([])
+	})
+
+	it.each<[string, () => unknown]>([
+		["is missing", () => undefined],
+		["is trashed", () => remote("file-new", "report final.docx", trashParent)],
+		["sits in a trashed directory", () => remote("file-new", "report final.docx", uuidParent("parent-trashed"))]
+	])("removes the copy when the head %s", async (_what, head) => {
+		givenFiles([{ item: storedWith("stable-1"), parent: oldParent }])
+		client.getFileByStableUuidOptional.mockResolvedValue(head())
+		client.getDirOptional.mockImplementation(async (uuid: string) => makeRemoteDir(uuid, "Trashed", trashParent))
+
+		await runAutoPass()
+
+		expect(removed()).toEqual(["file-old"])
+		expect(storedUuids()).toEqual([])
+	})
+
+	it.each<[string, () => void, boolean]>([
+		["the lookup fails", () => client.getFileByStableUuidOptional.mockRejectedValue(new Error("boom")), true],
+		[
+			"the head does not decrypt",
+			() =>
+				client.getFileByStableUuidOptional.mockResolvedValue({
+					uuid: "file-new",
+					stableUuid: "stable-1",
+					parent: uuidParent("parent-1"),
+					meta: { tag: "Encrypted", inner: ["ciphertext"] }
+				}),
+			false
+		],
+		[
+			"the head's parent does not resolve",
+			() =>
+				client.getFileByStableUuidOptional.mockResolvedValue(remote("file-new", "report final.docx", uuidParent("parent-gone"))),
+			true
+		],
+		[
+			"the download is cut off",
+			() => {
+				client.getFileByStableUuidOptional.mockResolvedValue(remote("file-new", "report final.docx", uuidParent("parent-1")))
+				vi.mocked(offline.storeFile).mockResolvedValue(false)
+			},
+			false
+		]
+	])("keeps the copy when %s", async (_what, given, reported) => {
+		givenFiles([{ item: storedWith("stable-1"), parent: oldParent }])
+		given()
+
+		await runAutoPass()
+
+		expect(removed()).toEqual([])
+		expect(vi.mocked(offline.renameStandaloneFile)).not.toHaveBeenCalled()
+		expect(syncErrors().map(error => error.itemUuid)).toEqual(reported ? ["file-old"] : [])
+	})
+})
+
+describe("offlineSync — an item removed while its new version is adopted", () => {
+	beforeEach(() => {
+		givenFiles([{ item: makeFileItem("file-old", "doc.txt"), parent: makeNormalParent("parent-1") }])
+		client.listDir.mockResolvedValue({ dirs: [], files: [makeRemoteFile("file-new", "doc.txt", uuidParent("parent-1"))] })
+	})
+
+	const removed = () => vi.mocked(offline.removeItem).mock.calls.map(call => call[0].data.uuid)
+
+	it("before the download: the new version is not stored", async () => {
+		fs.delete(standaloneDirectory("file-old"))
+
+		await runAutoPass()
+
+		expect(vi.mocked(offline.storeFile)).not.toHaveBeenCalled()
+	})
+
+	it("during the download: the new version goes too", async () => {
+		vi.mocked(offline.storeFile).mockImplementation(async () => {
+			fs.delete(standaloneDirectory("file-old"))
+			fs.set(standaloneDirectory("file-new"), "dir")
+
+			return true
+		})
+
+		await runAutoPass()
+
+		expect(removed()).toEqual(["file-new"])
+	})
+
+	it("during the download, with the new version already stored on its own: that copy stays", async () => {
+		fs.set(standaloneDirectory("file-new"), "dir")
+		vi.mocked(offline.storeFile).mockImplementation(async () => {
+			fs.delete(standaloneDirectory("file-old"))
+
+			return true
+		})
+
+		await runAutoPass()
+
+		expect(removed()).toEqual([])
+	})
+})
+
+describe("offlineSync — broken metas are healed only while still broken", () => {
+	it("passes onlyIfBroken from both heals, and from nothing else", async () => {
+		givenTrees([{ item: makeTreeItem("tree-1", "Tree", ROOT_UUID), parent: makeNormalParent(ROOT_UUID) }])
+		givenFiles([{ item: makeFileItem("file-1", "doc.txt"), parent: makeNormalParent("parent-1") }])
+		client.listDir.mockResolvedValue({ dirs: [], files: [makeRemoteFile("file-1", "doc.txt", uuidParent("parent-1"))] })
+		vi.mocked(offline.listBrokenStandaloneUuids).mockResolvedValue([{ uuid: "broken-file", hasDataFile: false, dataFileSize: null }])
+		vi.mocked(offline.listBrokenTreeUuids).mockResolvedValue(["broken-tree"])
+		client.getFileOptional.mockImplementation(async (uuid: string) => makeRemoteFile(uuid, "rescued.txt", uuidParent(ROOT_UUID)))
+		client.getDirOptional.mockImplementation(async (uuid: string) => makeRemoteDir(uuid, "Tree", uuidParent(ROOT_UUID)))
+
+		await runManualPass()
+
+		const flags = (calls: unknown[][], uuidOf: (args: Record<string, { data: { uuid: string } }>) => string | undefined) =>
+			Object.fromEntries(
+				calls.map(([args]) => [
+					uuidOf(args as Record<string, { data: { uuid: string } }>),
+					(args as { onlyIfBroken?: boolean }).onlyIfBroken
+				])
+			)
+
+		expect(flags(vi.mocked(offline.redownloadStandaloneFile).mock.calls, args => args["item"]?.data.uuid)).toEqual({
+			"file-1": undefined,
+			"broken-file": true
+		})
+		expect(flags(vi.mocked(offline.reconcileTree).mock.calls, args => args["directory"]?.data.uuid)).toEqual({
+			"tree-1": undefined,
+			"broken-tree": true
+		})
+	})
+})
+
+describe("offlineSync — a pass that did not finish does not hold back the next one", () => {
+	const networkError = { __kind: "Reqwest", message: "network down" }
+
+	// Whether an automatic sync right after an automatic pass runs again.
+	async function runsAgain(): Promise<boolean> {
+		const sync = new OfflineSync()
+
+		await sync.sync()
+
+		const passes = vi.mocked(offline.listFiles).mock.calls.length
+
+		await sync.sync()
+
+		return vi.mocked(offline.listFiles).mock.calls.length > passes
+	}
+
+	const file = () => givenFiles([{ item: makeFileItem("file-1", "doc.txt"), parent: makeNormalParent("parent-1") }])
+	const tree = () => {
+		givenTrees([{ item: makeTreeItem("tree-1", "Tree", "parent-1"), parent: makeNormalParent("parent-1") }])
+		client.getDirOptional.mockImplementation(async (uuid: string) =>
+			uuid === "tree-1" ? makeRemoteDir("tree-1", "Tree", uuidParent("parent-1")) : undefined
+		)
+	}
+
+	it.each<[string, () => void]>([
+		[
+			"a parent listing",
+			() => {
+				file()
+				client.listDir.mockRejectedValue(networkError)
+			}
+		],
+		[
+			"a tree lookup",
+			() => {
+				tree()
+				client.getDirOptional.mockRejectedValue(networkError)
+			}
+		],
+		[
+			"a parent lookup",
+			() => {
+				tree()
+				client.getDirOptional.mockImplementation(async (uuid: string) => {
+					if (uuid === "tree-1") {
+						return makeRemoteDir("tree-1", "Tree", uuidParent("parent-1"))
+					}
+
+					throw networkError
+				})
+			}
+		],
+		[
+			"a file lookup",
+			() => {
+				file()
+				client.getFileOptional.mockRejectedValue(networkError)
+			}
+		],
+		[
+			"a broken item's lookup",
+			() => {
+				vi.mocked(offline.listBrokenTreeUuids).mockResolvedValue(["broken-tree"])
+				client.getDirOptional.mockRejectedValue(networkError)
+			}
+		]
+	])("%s failing on the network", async (_what, given) => {
+		given()
+
+		expect(await runsAgain()).toBe(true)
+		expect(syncErrors()).toHaveLength(1)
+	})
+
+	it("requests answered by a captive portal's certificate", async () => {
+		file()
+		client.listDir.mockRejectedValue({ __kind: "TlsVerification", message: "certificate rejected" })
+
+		expect(await runsAgain()).toBe(true)
+	})
+
+	describe("an automatic sync that joined it", () => {
+		// Passes that ran after a second sync() joined the first pass, whose listing settles with `listing`.
+		async function passesAfterJoin({
+			listing,
+			first,
+			joined,
+			before
+		}: {
+			listing: () => Promise<unknown>
+			first?: Parameters<OfflineSync["sync"]>[0]
+			joined?: Parameters<OfflineSync["sync"]>[0]
+			before?: (sync: OfflineSync) => void
+		}): Promise<number> {
+			const sync = new OfflineSync()
+			let settleListing: () => void = () => undefined
+
+			file()
+			client.listDir.mockImplementation(async () => {
+				await new Promise<void>(resolve => {
+					settleListing = resolve
+				})
+
+				return await listing()
+			})
+
+			const pass = sync.sync(first)
+
+			await vi.waitFor(() => expect(client.listDir).toHaveBeenCalledTimes(1))
+
+			const join = sync.sync(joined)
+
+			before?.(sync)
+			client.listDir.mockImplementation(listing)
+			settleListing()
+
+			await Promise.all([pass, join])
+			await new Promise<void>(resolve => setImmediate(resolve))
+
+			return vi.mocked(offline.listFiles).mock.calls.length
+		}
+
+		const failing = () => Promise.reject(networkError)
+
+		beforeEach(() => {
+			AppState.currentState = "active"
+		})
+
+		afterEach(() => {
+			AppState.currentState = "active"
+		})
+
+		it("runs once after it, also when that pass fails too", async () => {
+			expect(await passesAfterJoin({ listing: failing })).toBe(2)
+		})
+
+		it("runs after an incomplete background pass, unbudgeted", async () => {
+			expect(await passesAfterJoin({ listing: failing, first: { background: true } })).toBe(2)
+			// Only a foreground pass reports its errors.
+			expect(syncErrors()).toHaveLength(1)
+		})
+
+		it("does not run after a completed pass", async () => {
+			expect(
+				await passesAfterJoin({
+					listing: async () => ({ dirs: [], files: [makeRemoteFile("file-1", "doc.txt", uuidParent("parent-1"))] })
+				})
+			).toBe(1)
+		})
+
+		it.each<[string, Omit<Parameters<typeof passesAfterJoin>[0], "listing">]>([
+			["a manual sync", { joined: { manual: true } }],
+			["a background sync", { joined: { background: true } }],
+			["a logout", { before: sync => sync.cancel() }],
+			["the app going to the background", { before: () => (AppState.currentState = "background") }]
+		])("does not run for %s", async (_what, given) => {
+			expect(await passesAfterJoin({ listing: failing, ...given })).toBe(1)
+		})
+
+		describe("whose download was cut off", () => {
+			const newVersion = async () => ({ dirs: [], files: [makeRemoteFile("file-new", "doc.txt", uuidParent("parent-1"))] })
+			const unchanged = async () => ({ dirs: [], files: [makeRemoteFile("file-1", "doc.txt", uuidParent("parent-1"))] })
+			let scope: AbortController
+
+			function givenCutOffTree(errors: Partial<OfflineSyncError>[]): void {
+				tree()
+				vi.mocked(offline.reconcileTree).mockImplementation(async ({ onIncomplete }) => {
+					onIncomplete?.()
+
+					return errors as OfflineSyncError[]
+				})
+			}
+
+			beforeEach(() => {
+				scope = new AbortController()
+				vi.mocked(transfers.scopeSignal).mockImplementation(() => scope.signal)
+				vi.mocked(offline.storeFile).mockResolvedValue(false)
+			})
+
+			const leaveApp = () => {
+				scope.abort(LEFT_FOREGROUND)
+				scope = new AbortController()
+			}
+
+			it("does not run when the user cancelled the transfer", async () => {
+				expect(await passesAfterJoin({ listing: newVersion })).toBe(1)
+			})
+
+			it("does not run when the user cancelled every transfer", async () => {
+				expect(await passesAfterJoin({ listing: newVersion, before: () => scope.abort() })).toBe(1)
+			})
+
+			it("runs once when leaving the app stopped it", async () => {
+				expect(await passesAfterJoin({ listing: newVersion, before: leaveApp })).toBe(2)
+			})
+
+			it("does not run after leaving the app when nothing was cut off", async () => {
+				expect(await passesAfterJoin({ listing: unchanged, before: leaveApp })).toBe(1)
+			})
+
+			it.each<[string, Partial<OfflineSyncError>[], number]>([
+				["does not run for a tree the user cancelled", [], 1],
+				["does not run for a cancelled tree with a known damaged file", [{ kind: "download", degraded: true }], 1],
+				["runs for a tree that failed on the network", [{ kind: "download", message: "network down" }], 2]
+			])("%s", async (_what, errors, passes) => {
+				givenCutOffTree(errors)
+
+				expect(await passesAfterJoin({ listing: unchanged })).toBe(passes)
+			})
+		})
+	})
+
+	it("a tree whose reconcile was cut off", async () => {
+		tree()
+		vi.mocked(offline.reconcileTree).mockImplementation(async ({ onIncomplete }) => {
+			onIncomplete?.()
+
+			return []
+		})
+
+		expect(await runsAgain()).toBe(true)
+	})
+
+	it("a new version whose download was cut off", async () => {
+		file()
+		client.listDir.mockResolvedValue({ dirs: [], files: [makeRemoteFile("file-new", "doc.txt", uuidParent("parent-1"))] })
+		vi.mocked(offline.storeFile).mockResolvedValue(false)
+
+		expect(await runsAgain()).toBe(true)
+	})
+
+	it("an incomplete manual pass also lifts the interval of the completed pass before it", async () => {
+		const sync = new OfflineSync()
+
+		await sync.sync()
+
+		tree()
+		client.getDirOptional.mockRejectedValue(networkError)
+
+		await sync.sync({ manual: true })
+		await sync.sync()
+
+		expect(vi.mocked(offline.listFiles)).toHaveBeenCalledTimes(3)
+	})
+
+	it.each<[string, () => void]>([
+		["a permanent listing error", () => client.listDir.mockRejectedValue({ __kind: "Server", message: "boom" })],
+		[
+			"a degraded listing",
+			() =>
+				client.listDir.mockResolvedValue({
+					dirs: [],
+					files: [{ uuid: "file-x", parent: uuidParent("parent-1"), meta: { tag: "Encrypted", inner: ["ciphertext"] } }]
+				})
+		]
+	])("%s still completes the pass", async (_what, given) => {
+		file()
+		given()
+
+		expect(await runsAgain()).toBe(false)
+	})
+})
+
+describe("offlineSync — Wi-Fi only while a pass runs", () => {
+	let sync: OfflineSync
+	let releases: (() => void)[] = []
+
+	function givenHeldTree(): void {
+		givenTrees([{ item: makeTreeItem("tree-1", "Tree", ROOT_UUID), parent: makeNormalParent(ROOT_UUID) }])
+		client.getDirOptional.mockImplementation(async () => makeRemoteDir("tree-1", "Tree", uuidParent(ROOT_UUID)))
+		vi.mocked(offline.reconcileTree).mockImplementation(async () => {
+			await new Promise<void>(resolve => {
+				releases.push(resolve)
+			})
+
+			return []
+		})
+	}
+
+	const passes = () => vi.mocked(offline.reconcileTree).mock.calls.length
+	const passSignal = (pass: number) => vi.mocked(offline.reconcileTree).mock.calls[pass]?.[0]?.signal
+	const settle = () => new Promise<void>(resolve => setImmediate(resolve))
+
+	beforeEach(async () => {
+		// Resumes the pass an earlier test left skipped on mobile data, outside of what this one counts.
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		client = primeDefaults()
+		sync = new OfflineSync()
+		releases = []
+		AppState.currentState = "active"
+		vi.mocked(secureStore.get).mockResolvedValue(true as never)
+		givenHeldTree()
+	})
+
+	afterEach(() => {
+		sync.cancel()
+		AppState.currentState = "active"
+	})
+
+	it("stops the pass on mobile data and resumes it once Wi-Fi is back and the pass has unwound", async () => {
+		const first = sync.sync({ manual: true })
+
+		await vi.waitFor(() => expect(passes()).toBe(1))
+
+		reachability.setInterface(false, "none")
+
+		expect(passSignal(0)?.aborted).toBe(false)
+
+		reachability.setInterface(true, "cellular")
+
+		expect(passSignal(0)?.aborted).toBe(true)
+
+		// Back before the stopped pass unwound: a sync now would only join it.
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		expect(passes()).toBe(1)
+
+		releases[0]?.()
+		await first
+		await vi.waitFor(() => expect(passes()).toBe(2))
+
+		// What the stopped pass had already stored is in the index before the next pass runs.
+		expect(vi.mocked(offline.updateIndex)).toHaveBeenCalledTimes(1)
+		expect(passSignal(1)?.aborted).toBe(false)
+		// Resumed as an automatic pass.
+		expect(vi.mocked(offline.reconcileTree).mock.calls[1]?.[0]?.thorough).toBe(false)
+
+		releases[1]?.()
+		await vi.waitFor(() => expect(useOfflineStore.getState().syncing).toBe(false))
+
+		// Resumed once: later changes between other networks start nothing.
+		reachability.setInterface(true, "ethernet")
+		await settle()
+
+		expect(passes()).toBe(2)
+	})
+
+	it("resumes a pass the start gate skipped, not between networks", async () => {
+		reachability.setInterface(true, "cellular")
+		vi.mocked(NetInfo.fetch).mockResolvedValue({ type: "cellular" } as never)
+
+		await sync.sync()
+
+		expect(vi.mocked(offline.listFiles)).not.toHaveBeenCalled()
+
+		vi.mocked(NetInfo.fetch).mockResolvedValue({ type: "wifi" } as never)
+		reachability.setInterface(false, "none")
+		await settle()
+
+		expect(passes()).toBe(0)
+
+		reachability.setInterface(true, "wifi")
+		await vi.waitFor(() => expect(passes()).toBe(1))
+
+		releases[0]?.()
+	})
+
+	it("a switch during the start check stops the pass before it reads anything", async () => {
+		vi.mocked(NetInfo.fetch).mockImplementation(async () => {
+			reachability.setInterface(true, "cellular")
+
+			return { type: "wifi" } as never
+		})
+
+		await sync.sync()
+
+		expect(vi.mocked(offline.listFiles)).not.toHaveBeenCalled()
+	})
+
+	it.each<[string, () => void]>([
+		["after a logout", () => sync.cancel()],
+		["in the background", () => (AppState.currentState = "background")]
+	])("does not resume %s", async (_what, given) => {
+		const first = sync.sync()
+
+		await vi.waitFor(() => expect(passes()).toBe(1))
+
+		reachability.setInterface(true, "cellular")
+		given()
+		releases[0]?.()
+		await first
+
+		reachability.setInterface(true, "wifi")
+		await settle()
+
+		expect(passes()).toBe(1)
+	})
+
+	it("a logout while the stopped pass unwinds leaves the index alone", async () => {
+		const first = sync.sync()
+
+		await vi.waitFor(() => expect(passes()).toBe(1))
+
+		reachability.setInterface(true, "cellular")
+		sync.cancel()
+		releases[0]?.()
+		await first
+
+		expect(vi.mocked(offline.updateIndex)).not.toHaveBeenCalled()
+	})
+
+	it("keeps running on mobile data with the setting off", async () => {
+		vi.mocked(secureStore.get).mockResolvedValue(null)
+
+		const pass = sync.sync()
+
+		await vi.waitFor(() => expect(passes()).toBe(1))
+
+		reachability.setInterface(true, "cellular")
+
+		expect(passSignal(0)?.aborted).toBe(false)
+
+		releases[0]?.()
+		await pass
 	})
 })

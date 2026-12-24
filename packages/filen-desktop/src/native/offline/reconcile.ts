@@ -826,13 +826,19 @@ interface ListedStandalone {
 	sharer: bigint | null
 }
 
-// A new version of a standalone file (new uuid, same name key, same parent; sharedRootVersions at the shared root):
-// stored first, then it replaces the old.
-async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow, listed: ListedStandalone): Promise<ReconcileOutcome> {
+// A new version of a standalone file (new uuid; same name key and parent in a listing, sharedRootVersions at the shared
+// root, any name and `parent` when followed): stored first, then it replaces the old.
+async function adoptFile(
+	pass: Pass,
+	item: OfflineItemRow,
+	entry: OfflineEntryRow,
+	listed: ListedStandalone,
+	parent: string | null = item.parentUuid
+): Promise<ReconcileOutcome> {
 	const { deps } = pass
 	const { db, files, feed, signal } = deps
 	const match = listed.file
-	const row = standaloneRow(match, item.parentUuid, item.scope === "own" ? listed.stableUuid : null)
+	const row = standaloneRow(match, parent, item.scope === "own" ? listed.stableUuid : null)
 
 	if (row === null) {
 		return "done"
@@ -862,7 +868,7 @@ async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRo
 				return false
 			}
 
-			db.putItem({ ...item, uuid: match.uuid, name: row.name, state: "ready", error: null })
+			db.putItem({ ...item, uuid: match.uuid, parentUuid: parent, name: row.name, state: "ready", error: null })
 			db.upsertEntries([{ ...row, present: true }])
 			db.deleteItem(item.uuid)
 			db.refreshItemTotals(match.uuid)
@@ -883,11 +889,62 @@ async function adoptFile(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRo
 	return "done"
 }
 
-// An own standalone file its parent no longer lists (or a parent that could not be listed): looked up by uuid.
+// The current file behind a stored own one, undefined when it is gone. By lineage: a lookup by uuid answers a superseded
+// version as if it were alive, with its old name and parent. A row without a stableUuid takes it from that answer.
+async function currentFile(deps: ReconcileDeps, uuid: string, stableUuid: string | null): Promise<Napi.File | undefined> {
+	const { sync, signal } = deps
+
+	if (stableUuid !== null) {
+		return sync.getFileByStableUuidOptional(stableUuid, { signal })
+	}
+
+	const file = await sync.getFileOptional(uuid, { signal })
+
+	return isGoneOrTrashed(file) || file.stableUuid === undefined ? file : sync.getFileByStableUuidOptional(file.stableUuid, { signal })
+}
+
+// A new version of an own standalone file that was also renamed or moved, under its own parent. A parent directory in
+// the trash takes the copy with it; one that does not resolve keeps the old copy.
+async function adoptHead(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow, file: Napi.File): Promise<ReconcileOutcome> {
+	const { deps } = pass
+	const { sync, signal } = deps
+	const parent = parentUuidOf(file.parent)
+
+	if (parent === null) {
+		return "done"
+	}
+
+	if (parent !== sync.root().uuid) {
+		const found = await call(deps, () => sync.getDirOptional(parent, { signal }), false)
+
+		if (!found.ok) {
+			return failedFiles(deps, [item], found.failure, false)
+		}
+
+		switch (classifyParentLookup(found.value, false)) {
+			case "trashContained":
+				await removeItems(deps, [item.uuid])
+
+				return "done"
+			case "unresolvable":
+				deps.log.warn(`offline: the new version of ${item.uuid} was not stored: its parent directory does not resolve`)
+
+				return "done"
+			case "alive":
+				break
+		}
+	}
+
+	const [listed] = listedFiles([file], true)
+
+	return listed === undefined ? "done" : adoptFile(pass, item, entry, listed, parent)
+}
+
+// An own standalone file its parent no longer lists (or a parent that could not be listed): its current version decides.
 async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow): Promise<ReconcileOutcome> {
 	const { deps } = pass
-	const { db, sync, signal } = deps
-	const found = await call(deps, () => sync.getFileOptional(item.uuid, { signal }), false)
+	const { db } = deps
+	const found = await call(deps, () => currentFile(deps, item.uuid, entry.stableUuid), false)
 
 	if (!found.ok) {
 		return failedFiles(deps, [item], found.failure, false)
@@ -900,6 +957,11 @@ async function follow(pass: Pass, item: OfflineItemRow, entry: OfflineEntryRow):
 	}
 
 	const file = found.value
+
+	if (file.uuid !== item.uuid) {
+		return adoptHead(pass, item, entry, file)
+	}
+
 	const parent = parentUuidOf(file.parent) ?? item.parentUuid
 	const row = standaloneRow(file, parent, file.stableUuid ?? null)
 	const next: OfflineEntryRow = row === null ? { ...entry, parent } : { ...row, present: entry.present }
@@ -1009,6 +1071,7 @@ async function applyFiles(
 			const versions = item.scope === "shared" && item.parentUuid === null ? sharedRootVersions(item, entry, listed) : byName
 			const verdict = vanishedFileVerdict({ uuid: item.uuid, name: nameOf(entry) }, versions, match => match.file.uuid, {
 				followable,
+				lineageKnown: entry.stableUuid !== null,
 				degraded
 			})
 

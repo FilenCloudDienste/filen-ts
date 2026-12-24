@@ -7,6 +7,7 @@ export const OFFLINE_LIST_METHODS = [
 	"root",
 	"getDirOptional",
 	"getFileOptional",
+	"getFileByStableUuidOptional",
 	"listDir",
 	"listSharedDir",
 	"listInSharedRoot",

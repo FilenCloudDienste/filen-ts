@@ -82,6 +82,13 @@ test("a degraded listing keeps an unmatched vanished file", () => {
 		kind: "keep"
 	})
 })
+test("a degraded listing does not hold back a file whose lineage answers for it", () => {
+	const verdict = (options: { followable: boolean; lineageKnown: boolean }) =>
+		vanishedFileVerdict({ uuid: "old", name: "a" }, new Map(), f => f, { ...options, degraded: true })
+	expect(verdict({ followable: true, lineageKnown: true })).toEqual({ kind: "followByUuid" })
+	expect(verdict({ followable: true, lineageKnown: false })).toEqual({ kind: "keep" })
+	expect(verdict({ followable: false, lineageKnown: true })).toEqual({ kind: "keep" })
+})
 test("a match under the same uuid is no adoption", () => {
 	const byName = filesByNameKey([{ uuid: "old", name: "a" }], f => f.name)
 	expect(vanishedFileVerdict({ uuid: "old", name: "a" }, byName, f => f.uuid, opts)).toEqual({ kind: "followByUuid" })

@@ -8,7 +8,7 @@ import { nameCollisionKey } from "./driveItem"
 //   shared-with-me root, which is no single parent, see sharedRootFilesByNameKey).
 // - An adopted new version is stored before the old copy is dropped, so a failed download never loses the copy.
 // - Undecryptable metadata never deletes: an item whose name cannot be read is neither matched nor removed by it.
-// - A degraded listing never deletes. A trashed or deleted item, or a revoked share, removes its copy.
+// - A degraded listing never deletes by itself. A trashed or deleted item, or a revoked share, removes its copy.
 // - Trash containment is one level: the item's parent directory's own parent tag.
 
 // Callers outside the root index import subpaths only, so the name key, the share identity and the network error kinds
@@ -115,12 +115,13 @@ export function sharedRootFilesByNameKey<T>(
 export type VanishedFile<T> = { kind: "adopt"; match: T } | { kind: "followByUuid" } | { kind: "remove" } | { kind: "keep" }
 
 // A stored file its parent's listing no longer holds. `followable`: the file can still be looked up by uuid
-// (own drive). `degraded`: the listing missed entries, so an unread file may be the new version.
+// (own drive). `lineageKnown`: its stableUuid is stored, so that lookup answers with the current version.
+// `degraded`: the listing missed entries, so an unread file may be the new version, which only the lineage can tell.
 export function vanishedFileVerdict<T>(
 	file: { uuid: string; name: string | null },
 	byName: ReadonlyMap<string, T>,
 	uuidOf: (match: T) => string,
-	options: { followable: boolean; degraded: boolean }
+	options: { followable: boolean; lineageKnown?: boolean; degraded: boolean }
 ): VanishedFile<T> {
 	if (file.name !== null) {
 		const match = byName.get(nameCollisionKey(file.name))
@@ -130,7 +131,7 @@ export function vanishedFileVerdict<T>(
 		}
 	}
 
-	if (options.degraded) {
+	if (options.degraded && !(options.followable && options.lineageKnown === true)) {
 		return { kind: "keep" }
 	}
 

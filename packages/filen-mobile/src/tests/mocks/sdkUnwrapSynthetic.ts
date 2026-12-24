@@ -25,6 +25,19 @@ type DecodedMeta = {
 	size?: bigint
 	modified?: number
 	created?: number
+	mime?: string
+	hash?: ArrayBuffer
+}
+
+// SDK fields a suite sets only when it is about them; absent ones stay absent.
+const FILE_FIELDS = ["favorited", "stableUuid", "canMakeThumbnail"]
+const DIR_FIELDS = ["favorited", "color"]
+const FILE_META_FIELDS = ["mime", "hash"]
+
+function present(source: unknown, fields: string[]): Record<string, unknown> {
+	const record = (source ?? {}) as Record<string, unknown>
+
+	return Object.fromEntries(fields.filter(field => field in record).map(field => [field, record[field]]))
 }
 
 function decodedMeta(item: SyntheticItem | undefined): DecodedMeta | null {
@@ -74,6 +87,20 @@ export function unwrapFileMeta(file: unknown) {
 }
 
 export function unwrapDirMeta(dir: unknown) {
+	// SharedDir: { inner: Dir, sharedTag }.
+	if (typeof dir === "object" && dir !== null && "sharedTag" in dir) {
+		const inner = (dir as unknown as { inner: SyntheticItem }).inner
+		const meta = decodedMeta(inner)
+
+		return {
+			dir: dir as SyntheticItem,
+			uuid: inner.uuid ?? "unknown",
+			meta,
+			undecryptable: meta === null,
+			shared: true
+		}
+	}
+
 	const d = dir as SyntheticItem
 	const meta = decodedMeta(d)
 
@@ -92,12 +119,14 @@ export function unwrappedFileIntoDriveItem(unwrapped: { file: SyntheticItem; met
 		data: {
 			uuid: unwrapped.file?.uuid ?? "file-uuid",
 			parent: unwrapped.file?.parent,
+			...present(unwrapped.file, FILE_FIELDS),
 			decryptedMeta: unwrapped.meta
 				? {
 						name: unwrapped.meta.name,
 						size: unwrapped.meta.size ?? 100n,
 						modified: unwrapped.meta.modified ?? 1000,
-						created: unwrapped.meta.created ?? 900
+						created: unwrapped.meta.created ?? 900,
+						...present(unwrapped.meta, FILE_META_FIELDS)
 					}
 				: null,
 			undecryptable: unwrapped.meta === null
@@ -105,12 +134,26 @@ export function unwrappedFileIntoDriveItem(unwrapped: { file: SyntheticItem; met
 	}
 }
 
-export function unwrappedDirIntoDriveItem(unwrapped: { dir: SyntheticItem; uuid: string; meta: DecodedMeta | null }) {
+export function unwrappedDirIntoDriveItem(unwrapped: { dir: SyntheticItem; uuid: string; meta: DecodedMeta | null; shared?: boolean }) {
+	if (unwrapped.shared) {
+		return {
+			type: "sharedDirectory" as const,
+			data: {
+				...unwrapped.dir,
+				uuid: unwrapped.uuid,
+				size: 0n,
+				decryptedMeta: unwrapped.meta,
+				undecryptable: unwrapped.meta === null
+			}
+		}
+	}
+
 	return {
 		type: "directory" as const,
 		data: {
 			uuid: unwrapped.uuid ?? unwrapped.dir?.uuid ?? "dir-uuid",
 			parent: unwrapped.dir?.parent,
+			...present(unwrapped.dir, DIR_FIELDS),
 			decryptedMeta: unwrapped.meta
 				? {
 						name: unwrapped.meta.name,

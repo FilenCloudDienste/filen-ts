@@ -15,12 +15,25 @@ import {
 	type SharingRoleLike
 } from "@filen/shared"
 import logger from "@/lib/logger"
+import { AppState } from "react-native"
+import * as FileSystem from "expo-file-system"
 import { onlineManager } from "@tanstack/react-query"
 import NetInfo from "@react-native-community/netinfo"
-import { ErrorKind, AnyDirWithContext, AnyDirWithContext_Tags, AnyNormalDir, AnySharedDir_Tags, type ParentUuid } from "@filen/sdk-rs"
+import {
+	ErrorKind,
+	AnyDirWithContext,
+	AnyDirWithContext_Tags,
+	AnyNormalDir,
+	AnySharedDir_Tags,
+	type File as SdkFile,
+	type ParentUuid
+} from "@filen/sdk-rs"
 import auth from "@/lib/auth"
+import reachability from "@/lib/reachability"
 import secureStore from "@/lib/secureStore"
 import offline from "@/features/offline/offline"
+import transfers from "@/features/transfers/transfers"
+import { stoppedByLeaving } from "@/features/transfers/leftForeground"
 import useOfflineStore from "@/features/offline/store/useOffline.store"
 import {
 	parentCacheKey,
@@ -45,7 +58,9 @@ import {
 	type UnwrapDirMetaResult,
 	type UnwrapFileMetaResult
 } from "@/lib/sdkUnwrap"
-import { unwrapSdkError } from "@/lib/sdkErrors"
+import { isNetworkClassError, isTlsVerificationError, unwrapSdkError } from "@/lib/sdkErrors"
+import { serializeEquals } from "@/lib/serializer"
+import { OFFLINE_FILES_DIRECTORY } from "@/lib/storageRoots"
 import { isFileItem } from "@/features/drive/driveSelectors"
 import type { DriveItem } from "@/types"
 import { AUTO_SYNC_MIN_INTERVAL_MS } from "@/constants"
@@ -119,6 +134,13 @@ type SyncPassContext = {
 	signal: AbortSignal
 	pushError: (error: OfflineSyncError) => void
 	pushErrors: (errors: OfflineSyncError[]) => void
+	// A download was cut off or a request failed on the network: the pass is not stamped as completed,
+	// so the next automatic trigger retries instead of falling into the min-interval. `networkFailed` also
+	// lets an automatic sync() that joined the pass run after it; a cut-off download may be the user's cancel.
+	markIncomplete: (networkFailed?: boolean) => void
+	// Same, for a caught error: only one about the network path (a rejected certificate is a captive portal
+	// or a proxy) can pass on its own.
+	noteFailure: (error: unknown) => void
 }
 
 type ParentListingState =
@@ -170,6 +192,83 @@ function isOwnCloudParent(parent: OfflineParent): boolean {
 	return typeof parent !== "string" && parent.tag === AnyDirWithContext_Tags.Normal
 }
 
+// Whether the refreshed item differs from the stored one in a field that changes under a kept uuid and that
+// a view shows or an action needs (stableUuid: copying; metas of old versions lack it). Field by field: a
+// stored item went through JSON, so a whole-item compare never settles (dropped undefined keys, the hash's
+// ArrayBuffer) and would rewrite the meta on every pass.
+function hasStaleFields(stored: DriveItem, fresh: DriveItem): boolean {
+	if (stored.type === "file" && fresh.type === "file") {
+		return (
+			stored.data.favorited !== fresh.data.favorited ||
+			stored.data.stableUuid !== fresh.data.stableUuid ||
+			stored.data.canMakeThumbnail !== fresh.data.canMakeThumbnail ||
+			stored.data.decryptedMeta?.mime !== fresh.data.decryptedMeta?.mime ||
+			stored.data.decryptedMeta?.created !== fresh.data.decryptedMeta?.created ||
+			stored.data.decryptedMeta?.modified !== fresh.data.decryptedMeta?.modified
+		)
+	}
+
+	if (stored.type === "directory" && fresh.type === "directory") {
+		return (
+			stored.data.favorited !== fresh.data.favorited ||
+			!serializeEquals(stored.data.color, fresh.data.color) ||
+			stored.data.decryptedMeta?.created !== fresh.data.decryptedMeta?.created
+		)
+	}
+
+	return false
+}
+
+// Shared listings return subdirectories without the share role the drive listing stamps on them, and nested
+// directories of a stored tree resolve only through the role of its root. The stored parent context has it.
+function withSharingRole(item: DriveItem, stored: DriveItem, parent: OfflineParent): DriveItem {
+	if (item.type !== "sharedDirectory" || typeof parent === "string" || parent.tag !== AnyDirWithContext_Tags.Shared) {
+		return item
+	}
+
+	return {
+		...item,
+		data: {
+			...item.data,
+			sharingRole: (stored.type === "sharedDirectory" ? stored.data.sharingRole : undefined) ?? parent.inner[0].shareInfo
+		}
+	}
+}
+
+function storedStableUuid(item: DriveItem): string | undefined {
+	return "stableUuid" in item.data ? item.data.stableUuid : undefined
+}
+
+// One native stat, not the index: the index is rebuilt only at the end of a pass.
+function hasStandaloneDirectory(uuid: string): boolean {
+	return new FileSystem.Directory(FileSystem.Paths.join(OFFLINE_FILES_DIRECTORY.uri, uuid)).exists
+}
+
+// The current file behind a stored own-cloud one, undefined when it is gone. By lineage: a lookup by uuid
+// answers a superseded version as if it were alive, with its old name and parent. Metas without a stableUuid
+// take it from that answer.
+async function lookupCurrentFile(client: AuthedSdkClient, item: DriveItem, signal: AbortSignal): Promise<SdkFile | undefined> {
+	const stableUuid = storedStableUuid(item)
+
+	if (stableUuid !== undefined) {
+		return await client.getFileByStableUuidOptional(stableUuid, {
+			signal
+		})
+	}
+
+	const file = await client.getFileOptional(item.data.uuid, {
+		signal
+	})
+
+	if (isGoneOrTrashed(file) || file.stableUuid === undefined) {
+		return file
+	}
+
+	return await client.getFileByStableUuidOptional(file.stableUuid, {
+		signal
+	})
+}
+
 // Trash policy: a remote that no longer resolves, or resolves with a Trash parent-tag, loses its
 // local copy. The predicate's narrowing is only meaningful on the false branch.
 function isGoneOrTrashed(remote: { parent: ParentUuid } | undefined): remote is undefined {
@@ -203,24 +302,27 @@ function isGoneListingError(error: unknown): boolean {
 //     a crashed mutation pass, regardless of the pass mode.
 //
 // One pass (runPass):
-//   1. Gates: abort signal, onlineManager, Wi-Fi-only setting (all passes incl. manual).
+//   1. Gates: abort signal, onlineManager, Wi-Fi-only setting (all passes incl. manual). With the
+//      setting on, a switch to mobile data also aborts a running pass; a pass stopped or skipped
+//      for it resumes as an automatic pass once another network is up.
 //   2. Normal trees (own cloud): one getDirOptional per tree root, unless a parent listing made for
 //      step 3 holds it (absent from it → the by-uuid lookup still decides). undefined/trashed → remove;
 //      alive → ONE-LEVEL trash-containment gate (the tree's parent dir resolved via a per-pass
 //      cached getDirOptional; a trash-tagged parent ⇒ the tree lives inside a trashed folder ⇒
 //      remove — items inside trashed dirs keep resolving alive, so the item's own parent-tag
-//      alone misses this); renamed/moved → updateTreeRootMeta (the move re-anchor reuses the
-//      gate's parent lookup); then one hash-idempotent reconcileTree (thorough follows the pass
-//      mode).
+//      alone misses this); renamed/moved, or another shown field changed → updateTreeRootMeta (the
+//      move re-anchor reuses the gate's parent lookup); then one hash-idempotent reconcileTree
+//      (thorough follows the pass mode).
 //   3. Shared trees + ALL standalone-file parents: ONE deduped listing per unique parent
 //      (listDir/listSharedDir/listInSharedRoot). FolderNotFound/WrongPassword ⇒ children removed;
 //      other failures ⇒ `listing` errors, items skipped (NO deletions on errors).
 //   4. Standalone files: present byUuid → heal (missing/size-mismatched data re-downloads in
 //      place; THOROUGH passes only — automatic passes trust the meta and skip the stat) then
-//      rename; vanished → byName version adoption (store new uuid FIRST, remove old only once
-//      storeFile reports the new copy durably stored — an aborted store keeps the old copy, no
-//      error) → own-cloud getFileOptional move-follow/trash/delete (a move INTO a trash-contained
-//      parent counts as trashed) → shared ⇒ remove.
+//      rename/meta refresh; vanished → byName version adoption (store new uuid FIRST, remove old
+//      only once storeFile reports the new copy durably stored — an aborted store keeps the old
+//      copy, no error) → own-cloud by-stableUuid lookup: move-follow, version adoption under a new
+//      name or parent, trash/delete (a move INTO a trash-contained parent counts as trashed) →
+//      shared ⇒ remove.
 //   5. Broken standalone metas: rebuild own-cloud alive items via getFileOptional (meta rewrite
 //      only when the data file exists at the remote meta's exact size, redownload otherwise —
 //      wrong-size bytes are never blessed), remove trashed/deleted/trash-contained leftovers.
@@ -229,13 +331,17 @@ function isGoneListingError(error: unknown): boolean {
 //      modes); trashed/deleted/trash-contained/undecidable → removeTreeDirectory. An item whose
 //      parent stayed unresolvable is not looked up again for HEAL_BACKOFF_MS on automatic passes
 //      (its error stays on the surface); thorough (manual) passes always look.
-//   6. Finish: one updateIndex, replace useOfflineStore.syncErrors, stamp lastCompletedAt.
+//   6. Finish: one updateIndex, replace useOfflineStore.syncErrors, stamp lastCompletedAt (cleared
+//      instead when a network failure or a cut-off download left the pass incomplete).
 //
 // Coalescing: concurrent sync() calls join the in-flight pass; auto passes within
 // AUTO_SYNC_MIN_INTERVAL_MS of the last completed pass no-op; manual bypasses the interval.
 // A manual sync() that joins an in-flight AUTO pass awaits that index-only pass as-is — no queue,
 // no mid-flight upgrade (the next explicit manual trigger gets its thorough pass; lastCompletedAt
-// is stamped by the joined pass like any other completion).
+// is stamped by the joined pass like any other completion). An automatic foreground sync() that
+// joined a pass which a network failure or leaving the app left incomplete runs one automatic pass after
+// it: its trigger (a reconnect, a return to the app) may be what that part was waiting for. A download the
+// user cancelled stays cancelled until the next trigger.
 export class OfflineSync {
 	private readonly syncMutex = new Semaphore(1)
 	// Per-session, bounded by the number of broken metas: pruned every heal to the uuids still broken.
@@ -244,12 +350,70 @@ export class OfflineSync {
 	private inFlight: Promise<void> | null = null
 	// Whether the in-flight pass was started by a background caller (see cancelBackground).
 	private inFlightBackground = false
+	// Whether an automatic foreground sync() joined the in-flight pass.
+	private joinedInFlight = false
 	private lastCompletedAt = 0
 	private abortController = new AbortController()
+	// Set while a pass stopped or skipped on mobile data waits for another network. Outlives that pass;
+	// `ready` keeps a network that returned while the stopped pass still unwinds.
+	private pendingResume: { unsubscribe: () => void; ready: boolean } | null = null
 
 	public cancel(): void {
+		this.clearPendingResume()
+		this.abortPass()
+	}
+
+	private abortPass(): void {
 		this.abortController.abort()
 		this.abortController = new AbortController()
+	}
+
+	private clearPendingResume(): void {
+		this.pendingResume?.unsubscribe()
+		this.pendingResume = null
+	}
+
+	// Its own interface listener: a direct switch from mobile data to Wi-Fi never goes offline, so the
+	// reconnect listener does not see it.
+	private resumeOffCellular(): void {
+		// The work is still open, so an earlier completed pass must not coalesce the resume away.
+		this.lastCompletedAt = 0
+
+		if (this.pendingResume) {
+			return
+		}
+
+		this.pendingResume = {
+			ready: false,
+			unsubscribe: reachability.subscribeInterface(() => {
+				if (this.pendingResume) {
+					this.pendingResume.ready =
+						reachability.getInterfaceConnected() !== false && reachability.getInterfaceType() !== "cellular"
+
+					this.resumeWhenReady()
+				}
+			})
+		}
+	}
+
+	private resumeWhenReady(): void {
+		if (!this.pendingResume?.ready || this.inFlight) {
+			return
+		}
+
+		this.clearPendingResume()
+		this.startFollowUp()
+	}
+
+	private startFollowUp(): void {
+		// In the background the next foreground transition starts the pass.
+		if (AppState.currentState !== "active") {
+			return
+		}
+
+		this.sync().catch(e => {
+			logger.warn("offline-sync", "Follow-up sync failed", { error: e })
+		})
 	}
 
 	/**
@@ -271,6 +435,10 @@ export class OfflineSync {
 			// to BACKGROUND passes (rare — needs an active user during an OS background window, e.g.
 			// foregrounding mid-run): a joined manual sync gets that budgeted partial pass, which
 			// does NOT stamp lastCompletedAt, so the next auto/manual trigger is not suppressed.
+			if (!manual && !background) {
+				this.joinedInFlight = true
+			}
+
 			return this.inFlight
 		}
 
@@ -284,17 +452,31 @@ export class OfflineSync {
 		// passes trust the metas. background ⟹ BUDGETED (see runPass): tree selection is gated
 		// by meta size and standalone files are capped, so an OS background window never pays a
 		// deep tree's full listing.
+		let retryable = false
+
 		this.inFlightBackground = background === true
 		this.inFlight = this.runPass({
 			thorough: manual === true,
-			background: background === true
+			background: background === true,
+			onRetryable: () => {
+				retryable = true
+			}
 		}).catch(e => {
 			logger.error("offline-sync", "Sync pass threw unexpectedly", { error: e })
 
 			throw e
 		}).finally(() => {
+			const followUp = retryable && this.joinedInFlight
+
 			this.inFlight = null
 			this.inFlightBackground = false
+			this.joinedInFlight = false
+
+			this.resumeWhenReady()
+
+			if (followUp && !this.inFlight) {
+				this.startFollowUp()
+			}
 		})
 
 		return this.inFlight
@@ -306,7 +488,7 @@ export class OfflineSync {
 	// The same lookup doubles as the one-level trash-containment check: a parent dir whose OWN
 	// parent-tag is Trash means the item lives inside a trashed directory (see OwnParentResolution).
 	private async resolveOwnParentContext(
-		{ authedSdkClient, parentContextCache, signal }: SyncPassContext,
+		{ authedSdkClient, parentContextCache, signal, noteFailure }: SyncPassContext,
 		parentUuid: string | null
 	): Promise<OwnParentResolution> {
 		if (!parentUuid) {
@@ -339,6 +521,8 @@ export class OfflineSync {
 			)
 
 			if (!parentLookup.success) {
+				noteFailure(parentLookup.error)
+
 				return {
 					status: "failed",
 					message: errorMessage(parentLookup.error)
@@ -375,15 +559,10 @@ export class OfflineSync {
 	// Fetches ONE listing per unique parent (deduped by parentCacheKey) using the SDK call that
 	// matches the parent's context. Aborted parents simply stay absent from the map — their items
 	// are skipped silently this pass.
-	private async fetchParentListings({
-		parents,
-		authedSdkClient,
-		signal
-	}: {
+	private async fetchParentListings(
+		{ authedSdkClient, signal, noteFailure }: SyncPassContext,
 		parents: OfflineParent[]
-		authedSdkClient: AuthedSdkClient
-		signal: AbortSignal
-	}): Promise<Map<string, ParentListingState>> {
+	): Promise<Map<string, ParentListingState>> {
 		const uniqueParents = new Map<string, OfflineParent>()
 
 		for (const parent of parents) {
@@ -443,6 +622,8 @@ export class OfflineSync {
 							status: "gone"
 						})
 					} else {
+						noteFailure(listResult.error)
+
 						listings.set(key, {
 							status: "failed",
 							message: errorMessage(listResult.error)
@@ -502,7 +683,7 @@ export class OfflineSync {
 	// A failed lookup (tree or parent) is inconclusive — record a `listing` error and keep
 	// everything (NO deletions on errors).
 	private async syncNormalTree(ctx: SyncPassContext, { item, parent, listingState }: SyncItemArgs): Promise<void> {
-		const { authedSdkClient, thorough, background, signal, pushError, pushErrors } = ctx
+		const { authedSdkClient, signal, pushError, noteFailure } = ctx
 
 		if (item.type !== "directory") {
 			return
@@ -526,6 +707,7 @@ export class OfflineSync {
 					)
 
 		if (!lookup.success) {
+			noteFailure(lookup.error)
 			pushError(syncErrorForItem(item, item.data.uuid, "listing", errorMessage(lookup.error)))
 
 			return
@@ -575,7 +757,7 @@ export class OfflineSync {
 
 			currentItem = updated
 
-			if (nameChanged || parentChanged) {
+			if (nameChanged || parentChanged || hasStaleFields(item, updated)) {
 				if (parentChanged && parentResolution.status === "resolved") {
 					// Move-following: re-anchor the stored parent context (reusing the trash-gate
 					// lookup — no second request). An unresolvable parent keeps the OLD stored
@@ -591,25 +773,49 @@ export class OfflineSync {
 			}
 		}
 
-		pushErrors(
-			await offline.reconcileTree({
-				directory: currentItem,
-				parent: resolvedParent,
-				skipIndexUpdate: true,
-				thorough,
-				background,
-				signal
-			})
-		)
+		await this.reconcileTree(ctx, {
+			directory: currentItem,
+			parent: resolvedParent
+		})
+	}
+
+	// Converges one stored tree and collects what it reports. A tree cut off by a cancel reports no error of
+	// its own, one that failed on the network does (degraded ones describe the remote, not the attempt).
+	private async reconcileTree(
+		{ thorough, background, signal, pushErrors, markIncomplete }: SyncPassContext,
+		args: { directory: DriveItem; parent: OfflineParent; onlyIfBroken?: boolean }
+	): Promise<void> {
+		let incomplete = false
+
+		const errors = await offline.reconcileTree({
+			...args,
+			skipIndexUpdate: true,
+			thorough,
+			background,
+			signal,
+			onIncomplete: () => {
+				incomplete = true
+
+				markIncomplete()
+			}
+		})
+
+		if (incomplete) {
+			markIncomplete(errors.some(error => !error.degraded))
+		}
+
+		pushErrors(errors)
 	}
 
 	// One stored shared-in tree root: shared items support no by-uuid fallbacks, so presence in the
 	// parent listing is the only signal. Gone/revoked parent or absence from a clean listing is
 	// positive evidence ⇒ remove; any other listing failure ⇒ `listing` error, keep everything.
 	private async syncListedTree(
-		{ thorough, background, signal, pushError, pushErrors }: SyncPassContext,
+		ctx: SyncPassContext,
 		{ item, parent, listingState }: SyncItemArgs
 	): Promise<void> {
+		const { pushError } = ctx
+
 		if (!listingState) {
 			// Listing skipped (aborted) — silently leave this tree for the next pass.
 			return
@@ -635,57 +841,94 @@ export class OfflineSync {
 			return
 		}
 
-		let currentItem = item
+		const currentItem = withSharingRole(present.meta ? unwrappedDirIntoDriveItem(present) : item, item, parent)
+		const renamed = present.meta && item.data.decryptedMeta && present.meta.name !== item.data.decryptedMeta.name
+		// Earlier versions wrote metas without the role; reconcileTree leaves the meta of an unchanged tree alone.
+		const roleRestored =
+			item.type === "sharedDirectory" &&
+			!item.data.sharingRole &&
+			currentItem.type === "sharedDirectory" &&
+			currentItem.data.sharingRole !== undefined
 
-		if (present.meta) {
-			const updated = unwrappedDirIntoDriveItem(present)
-
-			currentItem = updated
-
-			if (item.data.decryptedMeta && present.meta.name !== item.data.decryptedMeta.name) {
-				// Remote rename: refresh the meta item, keep the stored parent (shared items are
-				// never move-followed).
-				await offline.updateTreeRootMeta({
-					uuid: item.data.uuid,
-					item: updated,
-					parent
-				})
-			}
+		if (renamed || roleRestored) {
+			// Refresh the meta item, keep the stored parent (shared items are never move-followed).
+			await offline.updateTreeRootMeta({
+				uuid: item.data.uuid,
+				item: currentItem,
+				parent
+			})
 		}
 
-		pushErrors(
-			await offline.reconcileTree({
-				directory: currentItem,
+		await this.reconcileTree(ctx, {
+			directory: currentItem,
+			parent
+		})
+	}
+
+	// Replaces a stored standalone file with its new version: the new uuid is stored FIRST, the old copy goes
+	// only once the new one is durably stored. The user can remove the item before or during that download;
+	// then nothing may be left of either (a copy of the new version that was there before stays).
+	private async adoptNewVersion(
+		{ background, signal, pushError, markIncomplete, noteFailure }: SyncPassContext,
+		{ item, version, parent }: { item: DriveItem; version: DriveItem; parent: OfflineParent }
+	): Promise<void> {
+		if (!hasStandaloneDirectory(item.data.uuid)) {
+			return
+		}
+
+		const storedBefore = hasStandaloneDirectory(version.data.uuid)
+		const adoption = await run(async () =>
+			offline.storeFile({
+				file: version,
 				parent,
 				skipIndexUpdate: true,
-				thorough,
 				background,
 				signal
 			})
 		)
+
+		if (!adoption.success) {
+			noteFailure(adoption.error)
+			pushError(syncErrorForItem(item, null, "download", errorMessage(adoption.error)))
+
+			return
+		}
+
+		if (!adoption.data) {
+			// Aborted mid-download (not an error): nothing was stored for the new uuid, so the
+			// old copy MUST survive. The next pass retries the adoption.
+			markIncomplete()
+
+			return
+		}
+
+		if (!hasStandaloneDirectory(item.data.uuid)) {
+			if (!storedBefore) {
+				await offline.removeItem(version)
+			}
+
+			return
+		}
+
+		await offline.removeItem(item)
 	}
 
-	// Own-cloud by-uuid fallback for a standalone file that vanished from its parent's view
-	// (absent from a clean listing, or the parent itself is gone): ONE getFileOptional decides.
-	// Moved to another own-cloud directory → re-anchor the stored parent context and keep the copy
-	// (renameStandaloneFile rewrites the meta incl. parent and renames the data file when the name
-	// changed too) — unless the NEW parent dir itself sits in trash (one-level containment), which
-	// means the file was moved into a trashed folder ⇒ remove like any trashed item. Trashed/
-	// deleted → remove. Lookup failure → `listing` error, keep everything (retried next pass).
-	// Alive but undecryptable → never a deletion signal; keep untouched.
-	private async followStandaloneFileByUuid(
-		ctx: SyncPassContext,
-		{ item, parent }: { item: DriveItem; parent: OfflineParent }
-	): Promise<void> {
-		const { authedSdkClient, signal, pushError } = ctx
+	// Own-cloud fallback for a standalone file that vanished from its parent's view (absent from a
+	// clean listing, or the parent itself is gone): the lineage's current file decides (ONE lookup, two
+	// for a meta without a stableUuid). Moved to another own-cloud directory → re-anchor the stored
+	// parent context and keep the copy (renameStandaloneFile rewrites the meta incl. parent and
+	// renames the data file when the name changed too). A different uuid → a new version that was also
+	// renamed or moved: adopt it under ITS parent. The parent dir itself in trash (one-level
+	// containment) ⇒ remove like any trashed item. Trashed/deleted → remove. Lookup failure →
+	// `listing` error, keep everything (retried next pass). Alive but undecryptable → never a
+	// deletion signal; keep untouched.
+	private async followStandaloneFile(ctx: SyncPassContext, { item, parent }: { item: DriveItem; parent: OfflineParent }): Promise<void> {
+		const { authedSdkClient, signal, pushError, noteFailure } = ctx
 
-		const lookup = await run(async () =>
-			authedSdkClient.getFileOptional(item.data.uuid, {
-				signal
-			})
-		)
+		const lookup = await run(async () => lookupCurrentFile(authedSdkClient, item, signal))
 
 		if (!lookup.success) {
+			noteFailure(lookup.error)
 			pushError(syncErrorForItem(item, null, "listing", errorMessage(lookup.error)))
 
 			return
@@ -717,6 +960,32 @@ export class OfflineSync {
 			return
 		}
 
+		if (remoteFile.uuid !== item.data.uuid) {
+			if (parentResolution.status !== "resolved") {
+				// Never stored under the old parent, whose listing does not hold it. Retried next pass.
+				pushError(
+					syncErrorForItem(
+						item,
+						null,
+						"listing",
+						parentResolution.status === "failed"
+							? parentResolution.message
+							: "Could not resolve the parent directory of a new offline file version"
+					)
+				)
+
+				return
+			}
+
+			await this.adoptNewVersion(ctx, {
+				item,
+				version: updated,
+				parent: parentResolution.parent
+			})
+
+			return
+		}
+
 		// Re-anchor the stored parent context; on an unresolvable/failed parent keep the OLD stored
 		// parent — the next pass retries.
 		await offline.renameStandaloneFile({
@@ -730,7 +999,7 @@ export class OfflineSync {
 	// positive evidence of removal. All those decisions are LISTING-driven and run on every pass;
 	// only the disk-stat heal below is gated on `thorough`.
 	private async syncStandaloneFile(ctx: SyncPassContext, { item, parent, listingState }: SyncItemArgs): Promise<void> {
-		const { thorough, background, signal, pushError } = ctx
+		const { thorough, signal, pushError, markIncomplete, noteFailure } = ctx
 
 		if (!isFileItem(item)) {
 			return
@@ -753,7 +1022,7 @@ export class OfflineSync {
 			// before its old parent vanished — give it the same by-uuid move-follow that a
 			// vanished-from-a-clean-listing file gets before concluding removal.
 			if (isOwnCloudParent(parent)) {
-				await this.followStandaloneFileByUuid(ctx, {
+				await this.followStandaloneFile(ctx, {
 					item,
 					parent
 				})
@@ -804,6 +1073,7 @@ export class OfflineSync {
 					)
 
 					if (!heal.success) {
+						noteFailure(heal.error)
 						pushError(
 							makeSyncError({
 								itemUuid: item.data.uuid,
@@ -814,13 +1084,19 @@ export class OfflineSync {
 								message: errorMessage(heal.error)
 							})
 						)
+					} else if (!heal.data) {
+						markIncomplete()
 					}
 
 					return
 				}
 			}
 
-			if (present.meta && item.data.decryptedMeta && present.meta.name !== item.data.decryptedMeta.name) {
+			if (
+				present.meta &&
+				item.data.decryptedMeta &&
+				(present.meta.name !== item.data.decryptedMeta.name || (isOwnCloudParent(parent) && hasStaleFields(item, currentItem)))
+			) {
 				await offline.renameStandaloneFile({
 					item: currentItem,
 					parent
@@ -857,41 +1133,23 @@ export class OfflineSync {
 			match => match.file.uuid,
 			{
 				followable: isOwnCloudParent(parent),
+				lineageKnown: storedStableUuid(item) !== undefined,
 				degraded: listingState.degraded
 			}
 		)
 
 		if (verdict.kind === "adopt") {
-			const newItem = unwrappedFileIntoDriveItem(verdict.match)
-			const adoption = await run(async () =>
-				offline.storeFile({
-					file: newItem,
-					parent,
-					skipIndexUpdate: true,
-					background,
-					signal
-				})
-			)
-
-			if (!adoption.success) {
-				pushError(syncErrorForItem(item, null, "download", errorMessage(adoption.error)))
-
-				return
-			}
-
-			if (!adoption.data) {
-				// Aborted mid-download (not an error): nothing was stored for the new uuid, so the
-				// old copy MUST survive. The next pass retries the adoption.
-				return
-			}
-
-			await offline.removeItem(item)
+			await this.adoptNewVersion(ctx, {
+				item,
+				version: unwrappedFileIntoDriveItem(verdict.match),
+				parent
+			})
 
 			return
 		}
 
-		// (b) No name match. A degraded listing (scan errors or unreadable listed files) never
-		// deletes: an unread file may be the new version, so the copy stays for the next pass.
+		// (b) No name match. In a degraded listing (scan errors or unreadable listed files) an unread
+		// file may be the new version, so the copy stays for the next pass unless its lineage can tell.
 		if (verdict.kind === "keep") {
 			logger.debug("offline-sync", "Kept a vanished standalone file: its parent listing is degraded", {
 				uuid: item.data.uuid
@@ -909,7 +1167,7 @@ export class OfflineSync {
 			return
 		}
 
-		await this.followStandaloneFileByUuid(ctx, {
+		await this.followStandaloneFile(ctx, {
 			item,
 			parent
 		})
@@ -953,7 +1211,7 @@ export class OfflineSync {
 	}
 
 	private async healBrokenStandalones(ctx: SyncPassContext): Promise<void> {
-		const { authedSdkClient, signal } = ctx
+		const { authedSdkClient, signal, markIncomplete } = ctx
 
 		await this.healBroken(ctx, {
 			entries: await offline.listBrokenStandaloneUuids(),
@@ -985,11 +1243,16 @@ export class OfflineSync {
 				// No bytes on disk (crash/aborted-adoption residue), or bytes whose size diverges
 				// from the remote meta (partial download residue) — never bless wrong-size bytes
 				// with a fresh meta. Redownload writes bytes AND meta.
-				await offline.redownloadStandaloneFile({
+				const downloaded = await offline.redownloadStandaloneFile({
 					item: rebuilt,
 					parent,
-					signal
+					signal,
+					onlyIfBroken: true
 				})
+
+				if (!downloaded) {
+					markIncomplete()
+				}
 			}
 		})
 	}
@@ -1003,7 +1266,7 @@ export class OfflineSync {
 	// Trashed/deleted/trash-contained/undecidable → removeTreeDirectory. Lookup failure →
 	// `listing` error, dir left for the next pass.
 	private async healBrokenTrees(ctx: SyncPassContext): Promise<void> {
-		const { authedSdkClient, thorough, signal, pushErrors } = ctx
+		const { authedSdkClient, signal } = ctx
 		const brokenTrees = await offline.listBrokenTreeUuids()
 
 		await this.healBroken(ctx, {
@@ -1022,18 +1285,12 @@ export class OfflineSync {
 			unwrap: unwrapDirMeta,
 			toDriveItem: unwrappedDirIntoDriveItem,
 			remove: uuid => offline.removeTreeDirectory(uuid),
-			rebuild: async (_entry, rebuilt, parent) => {
-				pushErrors(
-					await offline.reconcileTree({
-						directory: rebuilt,
-						parent,
-						skipIndexUpdate: true,
-						background: false,
-						thorough,
-						signal
-					})
-				)
-			}
+			rebuild: (_entry, rebuilt, parent) =>
+				this.reconcileTree(ctx, {
+					directory: rebuilt,
+					parent,
+					onlyIfBroken: true
+				})
 		})
 	}
 
@@ -1066,7 +1323,7 @@ export class OfflineSync {
 			rebuild: (entry: TEntry, rebuilt: DriveItem, parent: OfflineParent) => Promise<void>
 		}
 	): Promise<void> {
-		const { signal, pushError } = ctx
+		const { signal, pushError, noteFailure } = ctx
 		const candidates = this.healCandidates(ctx, {
 			uuids: entries.map(entry => entry.uuid),
 			backoff
@@ -1090,6 +1347,7 @@ export class OfflineSync {
 					const lookupResult = await run(async () => lookup(uuid))
 
 					if (!lookupResult.success) {
+						noteFailure(lookupResult.error)
 						pushError(
 							makeSyncError({
 								itemUuid: uuid,
@@ -1164,6 +1422,7 @@ export class OfflineSync {
 				})
 
 				if (!result.success) {
+					noteFailure(result.error)
 					logger.error("offline-sync", `${label}: repair threw`, { uuid, name: resolvedName ?? uuid, error: errorMessage(result.error) })
 
 					pushError(
@@ -1181,7 +1440,16 @@ export class OfflineSync {
 		)
 	}
 
-	private async runPass({ thorough, background = false }: { thorough: boolean; background?: boolean }): Promise<void> {
+	// onRetryable: the pass reached its end, but the network or leaving the app left work a retry can finish.
+	private async runPass({
+		thorough,
+		background,
+		onRetryable
+	}: {
+		thorough: boolean
+		background: boolean
+		onRetryable: () => void
+	}): Promise<void> {
 		await run(
 			async defer => {
 				await this.syncMutex.acquire()
@@ -1210,7 +1478,29 @@ export class OfflineSync {
 				const wifiOnly = (await secureStore.get<boolean>(OFFLINE_SYNC_WIFI_ONLY_SECURE_STORE_KEY)) === true
 
 				if (wifiOnly) {
+					// Subscribed before the check, so no switch falls between the two.
+					defer(
+						reachability.subscribeInterface(() => {
+							if (
+								!signal.aborted &&
+								shouldSkipOfflineSyncForConnection({
+									wifiOnly,
+									connectionType: reachability.getInterfaceType()
+								})
+							) {
+								logger.info("offline-sync", "Sync pass stopped on mobile data")
+
+								this.abortPass()
+								this.resumeOffCellular()
+							}
+						})
+					)
+
 					const connectionType = (await NetInfo.fetch()).type
+
+					if (signal.aborted) {
+						return
+					}
 
 					if (
 						shouldSkipOfflineSyncForConnection({
@@ -1218,11 +1508,31 @@ export class OfflineSync {
 							connectionType
 						})
 					) {
+						this.resumeOffCellular()
+
 						return
 					}
 				}
 
+				// This pass does the work a stopped one left; a budgeted background pass does not.
+				if (!background) {
+					this.clearPendingResume()
+				}
+
 				const { errors, push: pushError, pushAll: pushErrors } = createSyncErrorCollector()
+				// The scope this pass's downloads start under; leaving the app replaces it.
+				const transferScope = transfers.scopeSignal(background)
+				let incomplete = false
+				let networkFailed = false
+				const markIncomplete = (failed = false): void => {
+					incomplete = true
+					networkFailed ||= failed
+				}
+				const noteFailure = (error: unknown): void => {
+					if (isNetworkClassError(error) || isTlsVerificationError(error)) {
+						markIncomplete(true)
+					}
+				}
 
 				const [files, { directories: trees }, { authedSdkClient }] = await Promise.all([
 					offline.listFiles(),
@@ -1281,16 +1591,6 @@ export class OfflineSync {
 					listingParents.push(file.parent)
 				}
 
-				// ONE deduped listing per unique parent, shared by the shared-trees pass and the
-				// standalone-files pass. Own-cloud trees never add their parent: that listing fetches and
-				// decrypts every entry there (often the root), where their by-uuid lookups cost ~1 KB each.
-				// A parent listed anyway answers its trees for free.
-				const parentListings = await this.fetchParentListings({
-					parents: listingParents,
-					authedSdkClient,
-					signal
-				})
-
 				const ctx: SyncPassContext = {
 					authedSdkClient,
 					// ONE deduped getDirOptional per unique parent uuid for the trash-containment gate /
@@ -1300,8 +1600,16 @@ export class OfflineSync {
 					background,
 					signal,
 					pushError,
-					pushErrors
+					pushErrors,
+					markIncomplete,
+					noteFailure
 				}
+
+				// ONE deduped listing per unique parent, shared by the shared-trees pass and the
+				// standalone-files pass. Own-cloud trees never add their parent: that listing fetches and
+				// decrypts every entry there (often the root), where their by-uuid lookups cost ~1 KB each.
+				// A parent listed anyway answers its trees for free.
+				const parentListings = await this.fetchParentListings(ctx, listingParents)
 
 				// Unexpected per-item failures (lock/setup errors thrown by the offline methods) are
 				// converted into `store` errors so one bad item never aborts the whole pass.
@@ -1321,6 +1629,7 @@ export class OfflineSync {
 					const result = await run(fn)
 
 					if (!result.success) {
+						noteFailure(result.error)
 						pushError(syncErrorForItem(item, topLevelUuid, "store", errorMessage(result.error)))
 					}
 				}
@@ -1375,9 +1684,15 @@ export class OfflineSync {
 				}
 
 				if (signal.aborted) {
-					// Aborted mid-pass (logout/teardown): removeItem already reindexed its own
-					// deletions; everything else re-converges next pass. Don't touch the error
-					// surface or the completion stamp.
+					// Aborted mid-pass: don't touch the error surface or the completion stamp. Stopped on
+					// mobile data (cancel() clears pendingResume), the app stays in use and the resume may
+					// be hours away, so what this pass stored has to reach the index now. On a cancel
+					// (logout/teardown/background deadline) removeItem already reindexed its own deletions
+					// and everything else re-converges next pass.
+					if (this.pendingResume) {
+						await offline.updateIndex()
+					}
+
 					return
 				}
 
@@ -1393,10 +1708,14 @@ export class OfflineSync {
 					// Session error surface is rebuilt every pass (stale errors clear on success).
 					useOfflineStore.getState().setSyncErrors(errors)
 
-					this.lastCompletedAt = Date.now()
+					this.lastCompletedAt = incomplete ? 0 : Date.now()
 				}
 
-				logger.info("offline-sync", "Sync pass completed", { thorough, errorCount: errors.length })
+				if (incomplete && !signal.aborted && (networkFailed || stoppedByLeaving(transferScope))) {
+					onRetryable()
+				}
+
+				logger.info("offline-sync", "Sync pass completed", { thorough, errorCount: errors.length, incomplete })
 			},
 			{
 				throw: true

@@ -742,8 +742,125 @@ describe("change detection", () => {
 		offline.retry([file.uuid])
 		await until(() => offline.items()[0]?.parentUuid === moved.uuid, "followed")
 
-		expect(methods(sync, base)).toEqual(["getDirOptional", "listDir", "getFileOptional"])
+		expect(methods(sync, base)).toEqual(["getDirOptional", "listDir", "getFileByStableUuidOptional"])
 		expect(stored(file.uuid)).toBe(content(file))
+	})
+
+	describe("an own standalone file edited and also renamed or moved", () => {
+		// The archived version still answers for its uuid, alive and under its old name and parent; the parent lists neither.
+		function edited(options: { withoutStableUuid?: boolean; moved?: Dir; unreadSibling?: boolean } = {}): { old: File; head: File } {
+			const parent = newDir("P")
+			const current = newFile(parent.uuid, "report.docx", { stableUuid: "stable-1" })
+			const old = options.withoutStableUuid === true ? { ...current, stableUuid: undefined } : current
+			const head = newFile((options.moved ?? parent).uuid, "report final.docx", { stableUuid: "stable-1" })
+
+			seed([], [{ file: old }])
+			sync.dirs.set(parent.uuid, parent)
+			sync.files.set(current.uuid, current)
+			sync.heads.set("stable-1", head)
+
+			if (options.unreadSibling === true) {
+				const unread = napiFile("unread", { parent: parent.uuid, undecryptable: true })
+
+				sync.normalDirs.set(parent.uuid, { dirs: [], files: [unread] })
+			}
+
+			return { old, head }
+		}
+
+		test("a renamed new version replaces the old copy, from one file lookup", async () => {
+			const { old, head } = edited()
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => stored(old.uuid) === null, "old copy removed")
+
+			expect(stored(head.uuid)).toBe(content(head))
+			expect(offline.items().map(item => [item.uuid, item.name, item.state])).toEqual([[head.uuid, "report final.docx", "ready"]])
+			expect(count(sync, "getFileByStableUuidOptional")).toBe(1)
+			expect(count(sync, "getFileOptional")).toBe(0)
+		})
+
+		test("an unread file in the parent's listing does not hold back the new version", async () => {
+			const { old, head } = edited({ unreadSibling: true })
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => stored(old.uuid) === null, "old copy removed")
+
+			expect(stored(head.uuid)).toBe(content(head))
+		})
+
+		test("without a stableUuid, an unread file in the parent's listing keeps the old copy without a lookup", async () => {
+			const { old } = edited({ unreadSibling: true, withoutStableUuid: true })
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => count(sync, "listDir") === 1, "listing")
+			await settle()
+
+			expect(stored(old.uuid)).toBe(content(old))
+			expect(count(sync, "getFileOptional")).toBe(0)
+		})
+
+		test("a moved new version is stored under its own parent", async () => {
+			const moved = newDir("Q")
+			const { old, head } = edited({ moved })
+
+			sync.dirs.set(moved.uuid, moved)
+
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => stored(old.uuid) === null, "old copy removed")
+
+			expect(offline.items().map(item => [item.uuid, item.parentUuid])).toEqual([[head.uuid, moved.uuid]])
+		})
+
+		test("a row without a stableUuid finds the new version through the archived one's answer", async () => {
+			const { old, head } = edited({ withoutStableUuid: true })
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => stored(old.uuid) === null, "old copy removed")
+
+			expect(stored(head.uuid)).toBe(content(head))
+			expect(count(sync, "getFileOptional")).toBe(1)
+		})
+
+		test("a new version in a trashed directory removes the copy without a download", async () => {
+			const moved = newDir("Q")
+			const { old } = edited({ moved })
+
+			sync.dirs.set(moved.uuid, trashed(moved))
+
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => offline.items().length === 0 && filesOnDisk().length === 0, "removed")
+
+			expect(transfers.calls).toEqual([])
+		})
+
+		test.each<[string, (head: File) => void]>([
+			["whose parent does not resolve", head => sync.heads.set("stable-1", { ...head, parent: { tag: "Uuid", inner: ["gone"] } })],
+			["that does not decrypt", head => sync.heads.set("stable-1", { ...head, meta: { tag: "Encrypted", inner: ["002encrypted"] } })],
+			["that fails to download", () => transfers.fail("downloadFileToPath", sdkError(fakeSdk.ErrorKind.Server, "boom"))]
+		])("a new version %s keeps the old copy", async (_what, given) => {
+			const { old, head } = edited()
+
+			given(head)
+
+			const offline = await running()
+
+			offline.retry([old.uuid])
+			await until(() => count(sync, "getFileByStableUuidOptional") === 1, "lookup")
+			await settle()
+
+			expect(offline.items().map(item => item.uuid)).toEqual([old.uuid])
+			expect(stored(old.uuid)).toBe(content(old))
+			expect(stored(head.uuid)).toBeNull()
+		})
 	})
 
 	test("a shared root missing from listInSharedRoot is removed", async () => {

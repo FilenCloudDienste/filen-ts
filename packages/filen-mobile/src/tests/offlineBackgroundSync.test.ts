@@ -38,6 +38,8 @@ vi.mock("@/features/offline/offline", () => ({
 	}
 }))
 
+vi.mock("@/features/transfers/transfers", () => ({ default: { scopeSignal: vi.fn() } }))
+
 vi.mock("@/lib/auth", () => ({
 	default: {
 		getSdkClients: vi.fn()
@@ -69,7 +71,9 @@ vi.mock("@/lib/sdkErrors", () => ({
 					kind: () => kind
 				}
 			: null
-	}
+	},
+	isNetworkClassError: (error: unknown) => isNetworkClassErrorKind((error as { __kind?: string } | null)?.__kind),
+	isTlsVerificationError: (error: unknown) => (error as { __kind?: string } | null)?.__kind === "TlsVerification"
 }))
 
 vi.mock("@/lib/sdkUnwrap", async () => await import("@/tests/mocks/sdkUnwrapSynthetic"))
@@ -83,9 +87,11 @@ vi.mock("@filen/sdk-rs", async () => ({
 	}
 }))
 
+import { isNetworkClassErrorKind } from "@filen/shared"
 import { OfflineSync } from "@/features/offline/offlineSync"
 import offline from "@/features/offline/offline"
 import auth from "@/lib/auth"
+import transfers from "@/features/transfers/transfers"
 import secureStore from "@/lib/secureStore"
 import NetInfo from "@react-native-community/netinfo"
 import { onlineManager } from "@tanstack/react-query"
@@ -108,6 +114,7 @@ type MockClient = {
 	root: ReturnType<typeof vi.fn>
 	getDirOptional: ReturnType<typeof vi.fn>
 	getFileOptional: ReturnType<typeof vi.fn>
+	getFileByStableUuidOptional: ReturnType<typeof vi.fn>
 	listDir: ReturnType<typeof vi.fn>
 	listSharedDir: ReturnType<typeof vi.fn>
 	listInSharedRoot: ReturnType<typeof vi.fn>
@@ -129,6 +136,7 @@ function primeDefaults(): MockClient {
 		})),
 		getDirOptional: vi.fn(async () => undefined),
 		getFileOptional: vi.fn(async () => undefined),
+		getFileByStableUuidOptional: vi.fn(async () => undefined),
 		listDir: vi.fn(async () => ({
 			dirs: [],
 			files: []
@@ -167,6 +175,7 @@ function primeDefaults(): MockClient {
 				authedSdkClient: freshClient
 			}) as never
 	)
+	vi.mocked(transfers.scopeSignal).mockReturnValue(new AbortController().signal)
 	vi.mocked(secureStore.get).mockResolvedValue(null)
 	vi.mocked(NetInfo.fetch).mockResolvedValue({
 		type: "wifi"

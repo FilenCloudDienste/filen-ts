@@ -214,7 +214,10 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 	// downloadFileToPath writes the file, then rejects with this error.
 	readonly failAfterWrite = new Map<string, unknown>()
 	readonly dirs = new Map<string, Dir>()
+	// getFileOptional, by uuid; getFileByStableUuidOptional answers from here too, unless `heads` holds the lineage.
 	readonly files = new Map<string, File>()
+	// The current version of a lineage whose stored uuid is superseded, by stable uuid.
+	readonly heads = new Map<string, File>()
 	sharedRoot: SharedRootDirsAndFiles = { dirs: [], files: [] }
 	readonly sharedDirs = new Map<string, SharedDirsAndFiles>()
 	// listDir, by the listed directory's uuid (the account root's is REMOTE_ROOT).
@@ -283,6 +286,15 @@ export class FakeOfflineClient implements OfflineListClient, OfflineDownloadClie
 
 	getFileOptional(uuid: string, asyncOpts?: { signal: AbortSignal }): Promise<File | undefined> {
 		return this.#call("getFileOptional", [uuid], () => this.files.get(uuid), asyncOpts?.signal)
+	}
+
+	getFileByStableUuidOptional(stableUuid: string, asyncOpts?: { signal: AbortSignal }): Promise<File | undefined> {
+		return this.#call(
+			"getFileByStableUuidOptional",
+			[stableUuid],
+			() => this.heads.get(stableUuid) ?? [...this.files.values()].find(file => file.stableUuid === stableUuid),
+			asyncOpts?.signal
+		)
 	}
 
 	listDir(dir: AnyNormalDir, asyncOpts?: { signal: AbortSignal }): Promise<NormalDirsAndFiles> {

@@ -63,7 +63,8 @@ vi.mock("@/features/transfers/transfers", () => ({
 			H.counts.downloads++
 
 			return H.download(args)
-		}
+		},
+		scopeSignal: () => new AbortController().signal
 	}
 }))
 
