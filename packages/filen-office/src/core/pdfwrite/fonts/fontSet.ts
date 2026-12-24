@@ -1,4 +1,4 @@
-import { appendAll } from "../../arrays"
+import { appendAll, fromCodePoints } from "../../arrays"
 import type { PdfFaceSource } from "../../fonts/manager"
 import { BIDI_REMOVED, BidiResolver, applyL1, hasRightToLeft, reorder } from "../../text/bidi"
 import { readSfnt, type SfntFont } from "../../fonts/sfnt"
@@ -13,7 +13,17 @@ import { EmbeddedPdfFont } from "./pdfFont"
 import { ShapingFace, registerIndicShaper } from "./shape"
 import { checkTrueTypeSubset } from "./subset"
 import { SCRIPT_CODES } from "./shaping.generated"
-import { SCRIPT_COMMON, SCRIPT_INHERITED, codePointAt, isDefaultIgnorable, isMark, scriptCode, scriptOf, type ScriptCode } from "./unicode"
+import {
+	SCRIPT_COMMON,
+	SCRIPT_INHERITED,
+	codePointAt,
+	graphemeEnd,
+	isDefaultIgnorable,
+	isMark,
+	scriptCode,
+	scriptOf,
+	type ScriptCode
+} from "./unicode"
 
 registerIndicShaper(INDIC_SHAPER)
 
@@ -117,6 +127,18 @@ interface Resolved {
 	readonly primary: Face
 	readonly weight: number
 	readonly italic: boolean
+}
+
+// The Noto Sans CJK families, by the region whose glyph forms they draw.
+type CjkRegion = "sc" | "jp" | "tc" | "kr"
+
+// What a whole text decides about a character's fallback, whichever range of it is prepared or shaped.
+interface TextContext {
+	readonly text: string
+	readonly language: string | undefined
+	// Script per UTF-16 unit, Common and Inherited taking the script around them.
+	scripts: Uint8Array | null
+	region: CjkRegion | null
 }
 
 export class PdfFontSet {
@@ -241,11 +263,8 @@ export class PdfFontSet {
 		const faceOf: (Face | null)[] = new Array<Face | null>(count).fill(null)
 
 		for (let i = 0; i < count;) {
-			let next = i + 1
-
-			while (next < count && (isMark(input.cps[next] ?? 0) || input.cps[next] === 0x200d)) next++
-
-			const face = this.faceFor(input.cps.subarray(i, next), scripts[i] ?? 0, request, resolved)
+			const next = graphemeEnd(input.cps, i, count, true)
+			const face = this.faceFor(input.cps.subarray(i, next), text, input.clusters[i] ?? 0, request, resolved)
 
 			faceOf.fill(face, i, next)
 			i = next
@@ -303,6 +322,7 @@ export class PdfFontSet {
 		this.faces.clear()
 		this.resolved.clear()
 		this.candidateLists.clear()
+		this.context = null
 		this.used.length = 0
 		this.usedSet.clear()
 	}
@@ -420,26 +440,72 @@ export class PdfFontSet {
 	}
 
 	// The face for one grapheme: the request's if it has every character, else the script's fallback.
-	private faceFor(cps: Uint32Array, script: number, request: PdfFontFaceRequest, resolved: Resolved): Face | null {
+	private faceFor(cps: Uint32Array, text: string, offset: number, request: PdfFontFaceRequest, resolved: Resolved): Face | null {
 		if (covers(resolved.primary, cps)) return resolved.primary
 
-		for (const candidate of this.candidates(cps, script, request, resolved)) {
+		for (const candidate of this.candidates(cps, text, offset, request, resolved)) {
 			if (candidate.state === "ready" && covers(candidate, cps)) return candidate
+		}
+
+		const cp = cps[0] ?? 0
+
+		// The script or region decided here is not always the one prepare() saw (a line below text of another script, a
+		// part of a text joined for prepare()): a symbol takes any fallback that is loaded and has it.
+		if (isGeneralSymbol(cp) && !isUndrawnControl(cp)) {
+			const region = this.textRegionOf(this.contextOf(text, request.language))
+			const loaded = this.list(`loaded\u0000${region}`, resolved, () =>
+				[...new Set([...cjkFamilies(region), ...FALLBACK_FAMILIES])].map(family => this.fallbackFace(family, resolved))
+			).find(face => face.state === "ready" && covers(face, cps))
+
+			if (loaded !== undefined) return loaded
 		}
 
 		return resolved.primary
 	}
 
-	// Per resolved request, the candidate lists by script, language and the first code point's symbol class. Faces
-	// keep their identity as they load, so the lists never go stale.
+	// The context of the last text: its ranges are prepared, measured and shaped one after another.
+	private context: TextContext | null = null
+
+	private contextOf(text: string, language: string | undefined): TextContext {
+		if (this.context === null || this.context.text !== text || this.context.language !== language) {
+			this.context = { text, language, scripts: null, region: null }
+		}
+
+		return this.context
+	}
+
+	// The script that picks a character's fallback: its own, else the one around it in the whole text, so that every
+	// range of a text gets the face prepare() loaded.
+	private fallbackScript(cp: number, offset: number, context: TextContext): ScriptCode {
+		const own = scriptOf(cp)
+
+		if (own !== SCRIPT_COMMON && own !== SCRIPT_INHERITED) return scriptCode(own)
+
+		context.scripts ??= textScripts(context.text)
+
+		return scriptCode(context.scripts[Math.min(offset, context.text.length - 1)] ?? own)
+	}
+
+	private textRegionOf(context: TextContext): CjkRegion {
+		return (context.region ??= languageRegion(context.language) ?? textRegion(context.text))
+	}
+
+	// The CJK family that is tried first, "" where none is: Hangul in KR, else by the language, else by the script of
+	// the text (kana: Japanese), and bopomofo in TC.
+	private cjkRegion(code: string, cp: number, context: TextContext): CjkRegion | "" {
+		if (!CJK.has(code) && !isCjkSymbol(cp)) return ""
+		if (code === "Hang") return "kr"
+
+		const region = this.textRegionOf(context)
+
+		return code === "Bopo" && region === "sc" ? "tc" : region
+	}
+
+	// Per resolved request, the candidate lists by script, CJK region and the first code point's symbol class, and the
+	// lists of every fallback by CJK region. Faces keep their identity as they load, so the lists never go stale.
 	private readonly candidateLists = new Map<Resolved, Map<string, readonly Face[]>>()
 
-	private candidates(cps: Uint32Array, script: number, request: PdfFontFaceRequest, resolved: Resolved): readonly Face[] {
-		const code = scriptCode(script)
-		const cp = cps[0] ?? 0
-		const symbols = symbolFamilies(cp)
-		const symbolClass = symbols === MATH_FIRST ? 1 : symbols === SYMBOLS_FIRST ? 2 : isCjkSymbol(cp) ? 3 : 0
-		const key = `${code}\u0000${String(symbolClass)}\u0000${request.language ?? ""}`
+	private list(key: string, resolved: Resolved, build: () => readonly Face[]): readonly Face[] {
 		let lists = this.candidateLists.get(resolved)
 
 		if (lists === undefined) {
@@ -450,25 +516,44 @@ export class PdfFontSet {
 		let list = lists.get(key)
 
 		if (list === undefined) {
-			list = this.candidatesOf(code, cp, request, resolved)
+			list = build()
 			lists.set(key, list)
 		}
 
 		return list
 	}
 
-	private candidatesOf(code: string, cp: number, request: PdfFontFaceRequest, resolved: Resolved): Face[] {
-		const out: Face[] = []
-		const bold = resolved.weight >= 600
+	private candidates(cps: Uint32Array, text: string, offset: number, request: PdfFontFaceRequest, resolved: Resolved): readonly Face[] {
+		const cp = cps[0] ?? 0
+		const context = this.contextOf(text, request.language)
+		const code = this.fallbackScript(cp, offset, context)
+		const region = this.cjkRegion(code, cp, context)
+		const symbols = symbolFamilies(cp)
+		const symbolClass = symbols === MATH_FIRST ? 1 : symbols === SYMBOLS_FIRST ? 2 : isCjkSymbol(cp) ? 3 : 0
+		const key = `${code}\u0000${String(symbolClass)}\u0000${isGeneralSymbol(cp) ? 1 : 0}\u0000${region}`
 
-		for (const family of fallbackFamilies(code, request.language, cp)) {
-			const file = pickFace(family.faces, bold ? 700 : 400, false)
+		return this.list(key, resolved, () => this.candidatesOf(code, region, cp, resolved))
+	}
 
-			out.push(this.face(`asset:${file.file}`, file.weight, file.italic, () => readFace(this.assets, file, this.signal)))
-		}
+	private fallbackFace(family: FallbackFamily, resolved: Resolved): Face {
+		const file = pickFace(family.faces, resolved.weight >= 600 ? 700 : 400, false)
 
-		// Symbols and Latin-script letters a decorative or non-Latin face lacks.
-		if (out.length === 0 || code === "Zyyy" || code === "Zinh" || code === "Latn" || code === "Grek" || code === "Cyrl") {
+		return this.face(`asset:${file.file}`, file.weight, file.italic, () => readFace(this.assets, file, this.signal))
+	}
+
+	private candidatesOf(code: string, region: CjkRegion | "", cp: number, resolved: Resolved): Face[] {
+		const out = fallbackFamilies(code, region, cp).map(family => this.fallbackFace(family, resolved))
+
+		// Symbols (beside any script) and Latin-script letters a decorative or non-Latin face lacks.
+		if (
+			out.length === 0 ||
+			isGeneralSymbol(cp) ||
+			code === "Zyyy" ||
+			code === "Zinh" ||
+			code === "Latn" ||
+			code === "Grek" ||
+			code === "Cyrl"
+		) {
 			for (const family of ["arimo", "tinos", "cousine"] as const) {
 				const face = this.bundledFace(family, resolved.weight, resolved.italic)
 
@@ -487,20 +572,16 @@ export class PdfFontSet {
 		resolved: Resolved,
 		flags: number
 	): Face[] {
-		const cps = this.codePoints(text, start, end, flags).cps
-		const scripts = resolveScripts(cps)
+		const { cps, clusters } = this.codePoints(text, start, end, flags)
 		const needed = new Set<Face>()
 
 		for (let i = 0; i < cps.length;) {
-			let next = i + 1
-
-			while (next < cps.length && (isMark(cps[next] ?? 0) || cps[next] === 0x200d)) next++
-
+			const next = graphemeEnd(cps, i, cps.length, true)
 			const grapheme = cps.subarray(i, next)
 
-			if (!covers(resolved.primary, grapheme)) {
+			if (!covers(resolved.primary, grapheme) && !(grapheme.length === 1 && isUndrawnControl(cps[i] ?? 0))) {
 				// The first candidate that is not yet known not to cover it: loaded one at a time, cheapest first.
-				for (const candidate of this.candidates(grapheme, scripts[i] ?? 0, request, resolved)) {
+				for (const candidate of this.candidates(grapheme, text, clusters[i] ?? 0, request, resolved)) {
 					if (candidate.state === "pending") {
 						needed.add(candidate)
 						break
@@ -723,15 +804,34 @@ function sameRun(a: number, b: number): boolean {
 	return a === b || (CJK_INDICES.has(a) && CJK_INDICES.has(b))
 }
 
+// Brackets and quotes that are no CJK symbols, opening to closing.
+const PAIRS: ReadonlyMap<number, number> = new Map(
+	["()", "[]", "{}", "“”", "‘’", "«»", "‹›"].map(pair => [pair.charCodeAt(0), pair.charCodeAt(1)])
+)
+
 // Spaces, punctuation and marks (Common and Inherited) inside text a fallback face draws stay in that face
 // when it has them, so a run is not cut into fonts at every space. A CJK symbol beside another script does not
-// spread its face: the digits and punctuation around it belong to that script's text.
+// spread its face: the digits and punctuation around it belong to that script's text. ASCII digits the primary face
+// has stay in it, with the marks on them: a number looks the same beside every script. No face spreads past them, so
+// the brackets and quotes of a pair they part are then drawn alike.
 function stickCommonFaces(cps: Uint32Array, scripts: Uint8Array, faceOf: (Face | null)[], primary: Face): void {
+	if (faceOf.every(face => face === primary)) return
+
 	const count = cps.length
 	const common = (k: number): boolean => {
 		const raw = scriptOf(cps[k] ?? 0)
 
 		return raw === SCRIPT_COMMON || raw === SCRIPT_INHERITED
+	}
+
+	// The digits that stay, and the marks on them.
+	const digits = new Uint8Array(count)
+
+	for (let k = 0; k < count; k++) {
+		const cp = cps[k] ?? 0
+
+		if (isMark(cp)) digits[k] = digits[k - 1] ?? 0
+		else if (cp >= 0x30 && cp <= 0x39 && faceOf[k] === primary && covers(primary, [cp])) digits[k] = 1
 	}
 
 	for (let pass = 0; pass < 2; pass++) {
@@ -743,10 +843,38 @@ function stickCommonFaces(cps: Uint32Array, scripts: Uint8Array, faceOf: (Face |
 			const face = faceOf[neighbour]
 
 			if (face === undefined || face === null || face === primary || faceOf[k] !== primary || !common(k)) continue
+			if (digits[k] === 1) continue
 			if (isCjkSymbol(cps[neighbour] ?? 0) && !CJK.has(scriptCode(scripts[neighbour] ?? 0))) continue
 			if (scripts[k] !== scripts[neighbour] || !covers(face, [cps[k] ?? 0])) continue
 
 			faceOf[k] = face
+		}
+	}
+
+	if (!digits.includes(1)) return
+
+	const open: number[] = []
+
+	for (let k = 0; k < count; k++) {
+		const cp = cps[k] ?? 0
+		const start = open[open.length - 1]
+
+		if (PAIRS.has(cp)) open.push(k)
+		else if (start !== undefined && cp === PAIRS.get(cps[start] ?? 0)) {
+			open.pop()
+
+			const from = faceOf[start] === primary ? k : start
+			const to = from === k ? start : k
+			const face = faceOf[from]
+
+			if (
+				face !== undefined &&
+				face !== null &&
+				faceOf[to] === primary &&
+				scripts[to] === scripts[from] &&
+				covers(face, [cps[to] ?? 0])
+			)
+				faceOf[to] = face
 		}
 	}
 }
@@ -795,18 +923,28 @@ function covers(face: Face, cps: Uint32Array | readonly number[]): boolean {
 
 	for (const cp of cps) {
 		if (shaping.hasGlyph(cp) || isDefaultIgnorable(cp)) continue
-		// Nothing below U+00C0 decomposes.
-		if (cp < 0xc0) return false
 
-		// The composed or decomposed form counts too.
-		const decomposed = String.fromCodePoint(cp).normalize("NFD")
+		// The decomposed or composed form counts too. Nothing below U+00C0 decomposes.
+		const decomposed = cp < 0xc0 ? "" : String.fromCodePoint(cp).normalize("NFD")
 
 		if (decomposed.length > 1 && [...decomposed].every(char => shaping.hasGlyph(char.codePointAt(0) ?? 0))) continue
 
-		return false
+		return cps.length > 1 && coversComposed(shaping, cps)
 	}
 
 	return true
+}
+
+// Whether a grapheme composes to one character the face has, which every shaper then draws.
+function coversComposed(shaping: ShapingFace, cps: Uint32Array | readonly number[]): boolean {
+	const drawn = [...fromCodePoints(cps).normalize("NFC")].map(char => char.codePointAt(0) ?? 0).filter(cp => !isDefaultIgnorable(cp))
+
+	return drawn.length === 1 && shaping.hasGlyph(drawn[0] ?? 0)
+}
+
+// Controls no bundled face has a glyph for. U+000D is left out, as Arimo, Tinos and Cousine have one.
+function isUndrawnControl(cp: number): boolean {
+	return (cp > 0 && cp < 0x20 && cp !== 0x0d) || (cp >= 0x80 && cp < 0xa0)
 }
 
 // Scripts per code point: Common and Inherited take the script before them, or after them at the start.
@@ -835,25 +973,78 @@ function resolveScripts(cps: Uint32Array): Uint8Array {
 	return out
 }
 
-// Noto families for a script, the CJK ones by language: Japanese kana and kanji in JP, Hangul in KR,
-// traditional Chinese in TC, everything else Han in SC. They also draw the CJK symbols, full-width letters and
-// ideographic space beside another script. Then the symbol and math faces for code points in their blocks, whatever
-// script the neighbouring text resolved them to.
-function fallbackFamilies(code: string, language: string | undefined, cp: number): readonly FallbackFamily[] {
-	const symbols = symbolFamilies(cp)
+// Scripts per UTF-16 unit of a text, resolved as resolveScripts does.
+function textScripts(text: string): Uint8Array {
+	const cps = new Uint32Array(text.length)
+
+	for (let i = 0; i < text.length; i++) {
+		const cp = codePointAt(text, i, text.length)
+
+		cps[i] = cp
+
+		if (cp > 0xffff) cps[++i] = cp
+	}
+
+	return resolveScripts(cps)
+}
+
+// The CJK region a BCP 47 language names; null for the languages of other scripts.
+function languageRegion(language: string | undefined): CjkRegion | null {
 	const lang = (language ?? "").toLowerCase()
-	let preferred: string | undefined
-	let families: FallbackFamily[]
 
-	if (CJK.has(code) || isCjkSymbol(cp)) {
-		if (code === "Hang" || lang.startsWith("ko")) preferred = "noto-sans-kr"
-		else if (lang.startsWith("ja") || ((code === "Hira" || code === "Kana") && !lang.startsWith("zh"))) preferred = "noto-sans-jp"
-		else if (/^zh-(hant|tw|hk|mo)/.test(lang) || code === "Bopo") preferred = "noto-sans-tc"
-		else preferred = "noto-sans-sc"
+	switch (lang.split(/[-_]/, 1)[0]) {
+		case "ko":
+			return "kr"
+		case "ja":
+			return "jp"
+		case "zh":
+			return /^zh-(hant|tw|hk|mo)/.test(lang) ? "tc" : "sc"
+		default:
+			return null
+	}
+}
 
-		const order = [preferred, "noto-sans-sc", "noto-sans-jp", "noto-sans-tc", "noto-sans-kr"]
+// The CJK region of a text no language names: any kana is Japanese (which may quote Hangul), else any Hangul Korean.
+// Han alone is Simplified Chinese.
+function textRegion(text: string): CjkRegion {
+	let region: CjkRegion = "sc"
 
-		families = [...new Set(order)].map(id => FALLBACK_FAMILIES.find(family => family.id === id)).filter(family => family !== undefined)
+	for (let i = 0; i < text.length; i++) {
+		const cp = codePointAt(text, i, text.length)
+		const code = scriptCode(scriptOf(cp))
+
+		if (code === "Hira" || code === "Kana") return "jp"
+		if (code === "Hang") region = "kr"
+		if (cp > 0xffff) i++
+	}
+
+	return region
+}
+
+// A symbol, punctuation mark or emoji that belongs to no script, CJK ones apart.
+function isGeneralSymbol(cp: number): boolean {
+	const script = scriptOf(cp)
+
+	return (script === SCRIPT_COMMON || script === SCRIPT_INHERITED) && !isCjkSymbol(cp)
+}
+
+// The CJK families, the region's first.
+function cjkFamilies(region: CjkRegion): readonly FallbackFamily[] {
+	return [...new Set([region, "sc", "jp", "tc", "kr"])]
+		.map(name => FALLBACK_FAMILIES.find(family => family.id === `noto-sans-${name}`))
+		.filter(family => family !== undefined)
+}
+
+// Noto families for a script, the CJK ones from the text's region on. They also draw the CJK symbols, full-width
+// letters and ideographic space beside another script. A general symbol beside CJK text only gets the region's family,
+// as the others have no more of them. Then the symbol and math faces for code points in their blocks, whatever script
+// the neighbouring text resolved them to.
+function fallbackFamilies(code: string, region: CjkRegion | "", cp: number): readonly FallbackFamily[] {
+	const symbols = symbolFamilies(cp)
+	let families: readonly FallbackFamily[]
+
+	if (region !== "") {
+		families = isGeneralSymbol(cp) ? cjkFamilies(region).slice(0, 1) : cjkFamilies(region)
 	} else {
 		families = FALLBACK_FAMILIES.filter(family => family.scripts.includes(code))
 	}

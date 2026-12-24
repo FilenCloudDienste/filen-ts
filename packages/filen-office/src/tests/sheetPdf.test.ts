@@ -372,7 +372,13 @@ describe("a sheet's print as a PDF", () => {
 
 		expect(result.pages).toBe(2)
 		expect(result.missingGlyphs).toBe(0)
-		expect(readable(pdfBytes(result.output.parts))).toMatch(/\/BaseFont \/[A-Z]{6}\+NotoSans(CJK|JP|SC|TC|Hebrew)/)
+
+		const text = readable(pdfBytes(result.output.parts))
+
+		// Japanese text without a language: one Japanese font for its kana and kanji.
+		expect(text).toMatch(/\/BaseFont \/[A-Z]{6}\+NotoSansJP/)
+		expect(text).toMatch(/\/BaseFont \/[A-Z]{6}\+NotoSansHebrew/)
+		expect(text).not.toMatch(/\/BaseFont \/[A-Z]{6}\+NotoSans(SC|TC|KR)/)
 		session.close()
 	})
 

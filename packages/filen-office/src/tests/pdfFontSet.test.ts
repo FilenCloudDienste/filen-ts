@@ -292,7 +292,7 @@ describe("PDF font set", () => {
 		fonts.close()
 	})
 
-	it("keeps digits, spaces and punctuation beside a CJK symbol in the text's font unless the text is CJK", async () => {
+	it("keeps digits in the text's font, and spaces and punctuation beside a CJK symbol unless the text is CJK", async () => {
 		const fonts = new PdfFontSet({ assets })
 		const spans = async (text: string) => {
 			const { runs } = await shape(fonts, text)
@@ -316,7 +316,12 @@ describe("PDF font set", () => {
 			["NotoSansSC-Regular", "\u3000"],
 			["Carlito-Regular", "100"]
 		])
-		expect(await spans("漢字（100）")).toEqual([["NotoSansSC-Regular", "漢字（100）"]])
+		expect(await spans("漢字（漢字, 漢字）")).toEqual([["NotoSansSC-Regular", "漢字（漢字, 漢字）"]])
+		expect(await spans("漢字（100）")).toEqual([
+			["NotoSansSC-Regular", "漢字（"],
+			["Carlito-Regular", "100"],
+			["NotoSansSC-Regular", "）"]
+		])
 		expect(fonts.missing().size).toBe(0)
 
 		fonts.close()

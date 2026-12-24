@@ -1,13 +1,14 @@
 import { fromCodePoints } from "../../arrays"
 import type { SfntFont } from "../../fonts/sfnt"
 import { ZWJ } from "./apply"
-import { GlyphBuffer, ShapingLimitError } from "./buffer"
+import { GlyphBuffer, GlyphFlag, ShapingLimitError } from "./buffer"
 import { PositioningApplier, resolveOrigins } from "./gpos"
 import { SubstitutionApplier } from "./gsub"
 import { GlyphClass, GlyphDefinitions, LayoutTable } from "./otl"
 import {
 	JoiningType,
 	combiningClass,
+	graphemeEnd,
 	isDefaultIgnorable,
 	isMark,
 	joiningType,
@@ -189,7 +190,8 @@ function collectPlan(builder: PlanBuilder, shaper: Shaper): void {
 
 	if (builder.rtl) {
 		builder.add("rtla")
-		builder.add("rtlm")
+		// Only for characters without a mirrored code point in the font: fill() sets its mask.
+		builder.add("rtlm", { global: false })
 	} else {
 		builder.add("ltra")
 		builder.add("ltrm")
@@ -200,7 +202,9 @@ function collectPlan(builder: PlanBuilder, shaper: Shaper): void {
 	const disabled = new Set(shaper.disabled ?? [])
 
 	for (const tag of ["ccmp", "locl", "rlig", "calt", "clig", "liga", "rclt"]) if (!disabled.has(tag)) builder.add(tag)
-	for (const tag of ["abvm", "blwm", "mark", "mkmk", "curs", "dist", "kern"]) builder.position(tag)
+	// Mark attachment handles ZWJ itself (as HarfBuzz): a mark typed after ZWJ stays unattached.
+	for (const tag of ["mark", "mkmk"]) builder.position(tag, { global: true, manualZwj: true })
+	for (const tag of ["abvm", "blwm", "curs", "dist", "kern"]) builder.position(tag)
 }
 
 const DEFAULT_SHAPER: Shaper = {
@@ -604,6 +608,7 @@ export class ShapingFace {
 	private fill(input: ShapeInput, plan: Plan): void {
 		const buffer = this.buffer
 		const sequence = this.normalize(input, plan)
+		const rtlm = plan.gsubFeatures.has("rtlm") ? (plan.masks.get("rtlm") ?? 0) : 0
 
 		buffer.reset(sequence.count)
 
@@ -614,7 +619,7 @@ export class ShapingFace {
 			buffer.glyph[i] = glyph
 			buffer.cp[i] = cp
 			buffer.cluster[i] = sequence.clusters[i] ?? 0
-			buffer.mask[i] = plan.globalMask
+			buffer.mask[i] = rtlm === 0 || this.mirrored(cp) !== 0 ? plan.globalMask : plan.globalMask | rtlm
 			buffer.glyphClass[i] = this.classOf(glyph, cp)
 		}
 
@@ -624,6 +629,14 @@ export class ShapingFace {
 
 			if (isMark(cp) || cp === ZWJ) buffer.cluster[i] = buffer.cluster[i - 1] ?? 0
 		}
+	}
+
+	// The mirrored form of a character the font has, 0 for none. Mirroring is its own inverse, so it is also set for a
+	// character that already is the mirrored form of another one.
+	private mirrored(cp: number): number {
+		const mirror = mirrorOf(cp)
+
+		return mirror !== 0 && this.hasGlyph(mirror) ? mirror : 0
 	}
 
 	private sequenceCps = new Uint32Array(0)
@@ -647,32 +660,29 @@ export class ShapingFace {
 		let count = 0
 
 		for (let start = 0; start < input.count;) {
-			let end = start + 1
+			const end = graphemeEnd(input.cps, start, input.count)
 
-			while (end < input.count && isMark(input.cps[end] ?? 0)) end++
+			// A lone character the font has, or its mirrored form right to left, needs no normalization.
+			if (end === start + 1) {
+				const first = input.cps[start] ?? 0
+				const lone = (input.rtl ? this.mirrored(first) : 0) || first
 
-			const first = input.cps[start] ?? 0
+				if (this.hasGlyph(lone)) {
+					if (count < cps.length) {
+						cps[count] = lone
+						clusters[count] = input.clusters[start] ?? 0
+						count++
+					}
 
-			// A lone character the font has needs no normalization (and no mirroring left to right).
-			if (end === start + 1 && !input.rtl && this.hasGlyph(first)) {
-				if (count < cps.length) {
-					cps[count] = first
-					clusters[count] = input.clusters[start] ?? 0
-					count++
+					start = end
+					continue
 				}
-
-				start = end
-				continue
 			}
 
 			const grapheme = Array.from(input.cps.subarray(start, end))
 
 			if (input.rtl) {
-				for (let k = 0; k < grapheme.length; k++) {
-					const mirrored = mirrorOf(grapheme[k] ?? 0)
-
-					if (mirrored !== 0 && this.hasGlyph(mirrored)) grapheme[k] = mirrored
-				}
+				for (let k = 0; k < grapheme.length; k++) grapheme[k] = this.mirrored(grapheme[k] ?? 0) || (grapheme[k] ?? 0)
 			}
 
 			const chosen = this.chooseForm(grapheme, plan.shaper.compose)
@@ -763,14 +773,17 @@ export class ShapingFace {
 		}
 	}
 
-	// Default ignorables are not drawn; their text stays with the cluster before them.
+	// Default ignorables are not drawn; their text stays with the cluster before them. One the font replaced with another
+	// glyph is none any more and stays, as in LookupApplier.ignorable: that glyph may take up room.
 	private removeIgnorables(): void {
 		const buffer = this.buffer
+		const hidden = (i: number): boolean =>
+			isDefaultIgnorable(buffer.cp[i] ?? 0) && ((buffer.flags[i] ?? 0) & GlyphFlag.SUBSTITUTED) === 0
 		let any = false
 
-		for (let i = 0; i < buffer.length && !any; i++) any = isDefaultIgnorable(buffer.cp[i] ?? 0)
+		for (let i = 0; i < buffer.length && !any; i++) any = hidden(i)
 
-		if (any) buffer.removeWhere(i => isDefaultIgnorable(buffer.cp[i] ?? 0))
+		if (any) buffer.removeWhere(hidden)
 	}
 }
 

@@ -1,3 +1,4 @@
+import { hangulSyllableEnd } from "../../text/nfc"
 import { CodePointTable, unpackNumbers } from "../../text/packed"
 import { COMBINING_CLASS_RUNS, INDIC_RUNS, MIRROR_PAIRS, SCRIPT_CODES, SCRIPT_RUNS, SHAPING_PROPS_RUNS } from "./shaping.generated"
 
@@ -53,6 +54,16 @@ export function joiningType(cp: number): number {
 
 export function isMark(cp: number): boolean {
 	return ((props ??= new CodePointTable(SHAPING_PROPS_RUNS)).get(cp) & 8) !== 0
+}
+
+// The end of the grapheme at `start`: a character or a Hangul syllable in conjoining jamo, and the marks after it
+// (with `joiners`, ZWJ too).
+export function graphemeEnd(cps: ArrayLike<number>, start: number, count: number, joiners: boolean = false): number {
+	let end = hangulSyllableEnd(cps, start, count)
+
+	while (end < count && (isMark(cps[end] ?? 0) || (joiners && cps[end] === 0x200d))) end++
+
+	return end
 }
 
 export function isDefaultIgnorable(cp: number): boolean {
