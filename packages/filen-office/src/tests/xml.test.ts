@@ -13,7 +13,7 @@ import {
 	selectAlternateContent,
 	type XmlDocument
 } from "@filen/office/core/xml"
-import { budget } from "./timing"
+import { budget, cpuMs } from "./timing"
 
 const encoder = new TextEncoder()
 const slicing = { pause: () => Promise.resolve(), sliceMs: 8, now: () => 0 }
@@ -425,7 +425,7 @@ describe("parseXml encodings and document types", () => {
 		expect(document.encoding).toBe(littleEndian ? "utf-16le" : "utf-16be")
 		expect(document.textContent(document.documentElement())).toBe("日本 😀")
 		expect(document.attribute(document.documentElement(), "a")).toBe("é")
-		expect(decodeUtf8(document.bytes).startsWith('<?xml version="1.0" encoding="UTF-16"?>')).toBe(true)
+		expect(decodeUtf8(document.bytes).startsWith('<?xml version="1.0" encoding="UTF-8" ?>')).toBe(true)
 	})
 
 	it("keeps an external document type as an opaque node and refuses internal subsets", () => {
@@ -583,6 +583,94 @@ describe("linear time on hostile shapes", () => {
 				for (let k = 0; k < 100; k++) document.attribute(1, "a39999")
 			})
 		).toBeLessThan(budget(5000))
+	})
+
+	// Every mix of "Aa" and "BB" has the same length and the same 31-polynomial hash.
+	const colliding = (count: number): string[] => {
+		const bits = Math.ceil(Math.log2(count))
+
+		return Array.from({ length: count }, (_, k) => {
+			let name = ""
+
+			for (let b = 0; b < bits; b++) name += (k >> b) & 1 ? "BB" : "Aa"
+
+			return name
+		})
+	}
+
+	const childElements = (document: XmlDocument): number[] => {
+		const out: number[] = []
+
+		for (let node = document.firstChildElement(1); node >= 0; node = document.nextSiblingElement(node)) out.push(node)
+
+		return out
+	}
+
+	it("keeps 65,536 element names apart whose hashes collide", () => {
+		const names = colliding(65_536)
+		// Each twice: a name found again keeps its id.
+		const bytes = encoder.encode(`<r>${names.map(name => `<${name}/>`).join("")}${names.map(name => `<${name}/>`).join("")}</r>`)
+
+		const started = cpuMs()
+		const document = parseXml(bytes)
+
+		// About 50 ms; a chain of them all took over half a minute.
+		expect(cpuMs() - started).toBeLessThan(budget(2000))
+
+		const children = childElements(document)
+
+		expect(children.map(node => document.name(node))).toEqual([...names, ...names])
+		expect(document.nameId(children[70_000] as number)).toBe(document.nameId(children[70_000 - names.length] as number))
+	})
+
+	it("checks 65,536 attribute names of one tag whose hashes collide", () => {
+		const names = colliding(65_536)
+		const tag = (all: readonly string[]): Uint8Array => encoder.encode(`<r ${all.map(name => `${name}=""`).join(" ")}/>`)
+
+		const started = cpuMs()
+
+		expect(parseXml(tag(names)).isMalformed(1)).toBe(false)
+		expect(parseXml(tag([...names, names[3] as string])).isMalformed(1)).toBe(true)
+		expect(parseXml(tag([...names, names[60_000] as string])).isMalformed(1)).toBe(true)
+		expect(cpuMs() - started).toBeLessThan(budget(3000))
+	})
+
+	it("checks 65,536 attribute names spread over as many tags whose hashes collide", () => {
+		const names = colliding(65_536)
+		const part = (last: string): XmlDocument =>
+			// Each twice: a name found again is the one checked before.
+			parse(`<r>${[...names, ...names].map(name => `<a ${name}=""/>`).join("")}<a ${last}=""/></r>`)
+		const valid = part("p")
+		// "C#" collides with "Aa" too: a name past the chain's limit is still checked by its own bytes.
+		const invalid = part(`C#${"Aa".repeat(15)}`)
+
+		const started = cpuMs()
+
+		expect(() => assertWellFormed(valid)).not.toThrow()
+		expect(codeOf(() => assertWellFormed(invalid))).toBe("invalidName")
+		expect(cpuMs() - started).toBeLessThan(budget(2000))
+	})
+
+	it("never merges colliding names that differ in invalid bytes alone", () => {
+		// 0xff and 0xfe decode to U+FFFD both. The second byte makes up for the first in the hash: 0xff*31 + 0x81 is
+		// 0xfe*31 + 0xa0.
+		const pairs = [
+			[0xff, 0x81],
+			[0xfe, 0xa0]
+		]
+		const names = Array.from({ length: 64 }, (_, k) => Array.from({ length: 6 }, (__, b) => pairs[(k >> b) & 1] as number[]).flat())
+		const elements = Uint8Array.from([
+			...encoder.encode("<r>"),
+			...names.flatMap(name => [60, ...name, 47, 62]),
+			...encoder.encode("</r>")
+		])
+		const document = parseXml(elements)
+
+		expect(new Set(childElements(document).map(node => document.nameId(node))).size).toBe(64)
+
+		const attributes = Uint8Array.from([...encoder.encode("<r"), ...names.flatMap(name => [32, ...name, 61, 34, 34]), 47, 62])
+
+		expect(parseXml(attributes).isMalformed(1)).toBe(false)
 	})
 
 	it("refuses nested elements that each declare a new prefix", async () => {

@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
-import { utf8Declared } from "../core/odp/write/splice"
+import { utf8Declared } from "../core/xml/index"
 import type { SlideRef, TextBody } from "../core/presentation/model"
 import { review } from "../dom/presentation/engine/review"
 import { odpBytes } from "./odpFixtures"

@@ -1039,8 +1039,8 @@ function filterWith(
 	return writeAutoFilter(filter, prefix, { ref, columns, ...(sort !== undefined && { sort }) })
 }
 
-// A table part with its autofilter (and, with `sort`, its sort state) replaced.
-function tableWith(table: FilterTable, filterMarkup: string | null, sort?: string | null): Uint8Array {
+// A table part with its autofilter (and, with `sort`, its sort state) replaced; null when it is already so.
+function tableWith(table: FilterTable, filterMarkup: string | null, sort?: string | null): Uint8Array | null {
 	const xml = parseXml(table.info.bytes)
 	const root = xml.documentElement()
 	const editor = new XmlEditor(xml)
@@ -1069,7 +1069,10 @@ function tableWith(table: FilterTable, filterMarkup: string | null, sort?: strin
 	if (filterMarkup !== null) place(filterNode, filterMarkup, sortNode >= 0 ? sortNode : firstAfter)
 	if (sort !== undefined) place(sortNode, sort ?? "", firstAfter)
 
-	return editor.serialize()
+	const after = editor.serialize()
+
+	// Compared as written without an edit: the part as stored, or with another encoding declared.
+	return sameBytes(after, new XmlEditor(xml).serialize()) ? null : after
 }
 
 // A sheet's name as a reference to it writes it before the "!": as it is, or in quotes (doubled inside) when it is not a
@@ -1437,7 +1440,7 @@ export function sortStateParts(
 	} else {
 		const after = tableWith(target.table, null, markup)
 
-		if (sameBytes(after, target.table.info.bytes)) return null
+		if (after === null) return null
 
 		const part = target.table.info.part
 
@@ -1514,9 +1517,7 @@ function filterEdit(
 		sheet,
 		rows,
 		section: null,
-		table: sameBytes(after, target.table.info.bytes)
-			? null
-			: { part, contentType: target.table.info.contentType, before: state.heldPart(part), after },
+		table: after === null ? null : { part, contentType: target.table.info.contentType, before: state.heldPart(part), after },
 		names: null
 	}
 }

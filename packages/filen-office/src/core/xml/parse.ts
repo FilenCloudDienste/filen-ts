@@ -1,7 +1,7 @@
-import { NodeKind, PAIRWISE_DUPLICATE_LIMIT, XmlDocument, type XmlEncoding } from "./document"
+import { HASH_CHAIN_LIMIT, NodeKind, PAIRWISE_DUPLICATE_LIMIT, XmlDocument, type XmlEncoding } from "./document"
 import { XmlError } from "./errors"
 import { sliceClock, type Slicing } from "../slicing"
-import { decodeUtf8, transcodeUtf16 } from "./utf8"
+import { byteString, decodeUtf8, utf8Part } from "./utf8"
 
 const LT = 60
 const GT = 62
@@ -58,6 +58,8 @@ class NameTable {
 	private readonly starts: number[] = []
 	private readonly chain: number[] = []
 	private readonly buckets = new Map<number, number>()
+	// The names whose hash already has a full chain, by their bytes.
+	private readonly crowded = new Map<string, number>()
 	private readonly bytes: Uint8Array
 
 	constructor(bytes: Uint8Array) {
@@ -67,18 +69,32 @@ class NameTable {
 	// `hash` is hashName over the same bytes, computed by the caller while it scanned them.
 	intern(start: number, end: number, hash: number = hashName(this.bytes, start, end)): number {
 		const head = this.buckets.get(hash)
+		let length = 0
 
 		for (let id = head ?? -1; id >= 0; id = this.chain[id] ?? -1) {
 			if (this.matches(id, start, end)) return id
+
+			length++
 		}
 
 		const id = this.names.length
 
+		if (length < HASH_CHAIN_LIMIT) {
+			this.chain.push(head ?? -1)
+			this.buckets.set(hash, id)
+		} else {
+			const key = byteString(this.bytes, start, end)
+			const known = this.crowded.get(key)
+
+			if (known !== undefined) return known
+
+			this.chain.push(-1)
+			this.crowded.set(key, id)
+		}
+
 		this.names.push(decodeUtf8(this.bytes, start, end))
 		this.lengths.push(end - start)
 		this.starts.push(start)
-		this.chain.push(head ?? -1)
-		this.buckets.set(hash, id)
 
 		return id
 	}
@@ -130,9 +146,12 @@ function sameName(bytes: Uint8Array, spans: Int32Array, a: number, b: number): b
 function repeatsName(bytes: Uint8Array, spans: Int32Array, count: number): boolean {
 	if (count > PAIRWISE_DUPLICATE_LIMIT) {
 		const seen = new Map<number, number[]>()
+		const crowded = new Set<string>()
 
 		for (let a = 0; a < count; a++) {
-			const hash = hashName(bytes, spans[a * 2] ?? 0, spans[a * 2 + 1] ?? 0)
+			const start = spans[a * 2] ?? 0
+			const end = spans[a * 2 + 1] ?? 0
+			const hash = hashName(bytes, start, end)
 			const bucket = seen.get(hash)
 
 			if (bucket === undefined) {
@@ -143,7 +162,17 @@ function repeatsName(bytes: Uint8Array, spans: Int32Array, count: number): boole
 
 			for (const b of bucket) if (sameName(bytes, spans, a, b)) return true
 
-			bucket.push(a)
+			if (bucket.length < HASH_CHAIN_LIMIT) {
+				bucket.push(a)
+
+				continue
+			}
+
+			const key = byteString(bytes, start, end)
+
+			if (crowded.has(key)) return true
+
+			crowded.add(key)
 		}
 
 		return false
@@ -200,8 +229,7 @@ function begin(input: Uint8Array): ParseState {
 
 	if (encoding !== "utf-8" && input.length % 2 !== 0) throw new XmlError("encoding", "Truncated UTF-16 part", input.length - 1)
 
-	const bom = encoding !== "utf-8" && (input[0] === 0xff || input[0] === 0xfe) ? 2 : 0
-	const bytes = encoding === "utf-8" ? input : transcodeUtf16(input, bom, encoding === "utf-16le")
+	const bytes = utf8Part(input)
 	const length = bytes.length
 	const prologStart = length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0
 	// OOXML averages 35-40 bytes per node; starting near that grows the arrays once or twice at most.
@@ -660,7 +688,8 @@ function documentOf(state: ParseState): XmlDocument {
 // attributes do not read as name="value" pairs is recorded (XmlDocument.isMalformed) rather than refused;
 // names, characters and references are checked by assertWellFormed, as only written parts need them.
 // A DOCTYPE with an internal subset is refused, so no entity can ever expand; an external one is kept as an
-// opaque node and never read. UTF-16 parts are transcoded: the document's bytes are then UTF-8.
+// opaque node and never read. The document's bytes are UTF-8 under a declaration that does not say otherwise
+// (utf8Part): the input itself, or a copy where it is UTF-16 or names ASCII or UTF-16.
 export function parseXml(input: Uint8Array): XmlDocument {
 	const state = begin(input)
 

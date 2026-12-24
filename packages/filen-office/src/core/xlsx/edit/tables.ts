@@ -868,7 +868,9 @@ export function styleTable(
 
 		const bytes = editor.serialize()
 
-		if (!sameBytes(bytes, table.info.bytes)) writeTablePart(document, command.sheet, table, bytes, table.info.ref, steps, changes)
+		// Compared as written without an edit: the part as stored, or with another encoding declared.
+		if (!sameBytes(bytes, new XmlEditor(xml).serialize()))
+			writeTablePart(document, command.sheet, table, bytes, table.info.ref, steps, changes)
 
 		return null
 	})

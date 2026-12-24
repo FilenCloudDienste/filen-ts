@@ -1,7 +1,7 @@
 import { NodeKind, type XmlDocument } from "./document"
 import { escapeAttribute, escapeText } from "./entities"
 import { XmlError } from "./errors"
-import { decodeUtf8, encodeUtf8 } from "./utf8"
+import { declaredEncoding, encodeUtf8 } from "./utf8"
 
 export type Markup = Uint8Array | string
 
@@ -23,12 +23,12 @@ interface ElementEdit {
 const EMPTY = new Uint8Array(0)
 const GT = encodeUtf8(">")
 
-// The encoding pseudo-attribute of an XML declaration: the text before its value, the quote, the value. Not
-// global, so one shared instance keeps no state between uses.
-export const ENCODING_DECLARATION = /(encoding\s*=\s*)(["'])[^"']*\2/
-
 export function toBytes(markup: Markup): Uint8Array {
 	return typeof markup === "string" ? encodeUtf8(markup) : markup
+}
+
+function rangeKey(from: number, to: number): string {
+	return `${from}:${to}`
 }
 
 function isSpace(b: number | undefined): boolean {
@@ -99,15 +99,19 @@ export class XmlEditor {
 		const from = document.contentStart(node)
 		const to = document.contentEnd(node)
 
-		// Everything recorded inside the old content goes with it.
-		this.inserts = this.inserts.filter(insert => insert.from < from || insert.from > to)
+		// Everything recorded inside the old content goes with it. Edits are looked up by the nodes inside (numbered on
+		// from this one), so that one leaf after another costs the leaf, not every edit so far.
+		if (this.inserts.length > 0) this.inserts = this.inserts.filter(insert => insert.from < from || insert.from > to)
 
-		for (const [key, splice] of this.ranges) {
-			if (splice.from >= from && splice.to <= to) this.ranges.delete(key)
-		}
+		if (this.ranges.size > 0 || this.elements.size > 1) {
+			for (let inner = node + 1; inner < document.count && document.start(inner) < to; inner++) {
+				this.ranges.delete(rangeKey(document.start(inner), document.end(inner)))
 
-		for (const inner of this.elements.keys()) {
-			if (inner !== node && document.start(inner) >= from && document.end(inner) <= to) this.elements.delete(inner)
+				if (document.kind(inner) !== NodeKind.Element) continue
+
+				this.ranges.delete(rangeKey(document.contentStart(inner), document.contentEnd(inner)))
+				this.elements.delete(inner)
+			}
 		}
 
 		this.range(from, to, toBytes(markup))
@@ -147,7 +151,7 @@ export class XmlEditor {
 
 		for (const [node, edit] of this.elements) this.materialize(node, edit, splices)
 
-		if (document.encoding !== "utf-8") this.declareUtf8(splices)
+		if (document.encoding !== "utf-8") this.trimDeclaration(splices)
 
 		if (splices.length === 0) return source
 
@@ -194,7 +198,7 @@ export class XmlEditor {
 	}
 
 	private range(from: number, to: number, data: Uint8Array): void {
-		this.ranges.set(`${from}:${to}`, { from, to, data: [data], order: ++this.sequence })
+		this.ranges.set(rangeKey(from, to), { from, to, data: [data], order: ++this.sequence })
 	}
 
 	private insert(at: number, data: Uint8Array, front: boolean): void {
@@ -294,20 +298,21 @@ export class XmlEditor {
 		splices.push({ from: openEnd - 2, to: openEnd, data: [GT, ...inner, encodeUtf8(`</${document.name(node)}>`)], order: 0 })
 	}
 
-	// A transcoded UTF-16 part is written as UTF-8, so its declaration must stop claiming otherwise.
-	private declareUtf8(splices: Splice[]): void {
-		const document = this.document
-		const declaration = document.firstChild(0)
+	// A transcoded UTF-16 part's declaration names UTF-8 padded to its length as read (utf8Part): written without the
+	// padding.
+	private trimDeclaration(splices: Splice[]): void {
+		const bytes = this.document.bytes
+		const declared = declaredEncoding(bytes)
 
-		if (declaration < 0 || document.kind(declaration) !== NodeKind.ProcessingInstruction || document.name(declaration) !== "xml") return
+		if (declared === undefined) return
 
-		const start = document.start(declaration)
-		const end = document.end(declaration)
-		const text = decodeUtf8(document.bytes, start, end)
-		const rewritten = text.replace(ENCODING_DECLARATION, "$1$2UTF-8$2")
+		const from = declared.end + 1
+		let to = from
 
-		if (rewritten !== text && !splices.some(splice => splice.from < end && splice.to > start)) {
-			splices.push({ from: start, to: end, data: [encodeUtf8(rewritten)], order: 0 })
+		while (bytes[to] === 32 && (bytes[to + 1] === 32 || bytes[to + 1] === 63)) to++
+
+		if (to > from && !splices.some(splice => splice.from < to && splice.to > from)) {
+			splices.push({ from, to, data: [EMPTY], order: 0 })
 		}
 	}
 }

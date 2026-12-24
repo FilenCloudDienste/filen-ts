@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { XmlEditor, XmlError, assertWellFormed, decodeUtf8, parseXml, type XmlDocument } from "@filen/office/core/xml"
+import { budget, cpuMs } from "./timing"
 
 const encoder = new TextEncoder()
 
@@ -257,6 +258,37 @@ describe("XmlEditor ordering and repeated edits", () => {
 				editor.append(1, "<after/>")
 			})
 		).toBe("<p><new/><after/></p>")
+	})
+
+	it("drops edits on every kind of node inside, and on the content of an element inside", () => {
+		expect(
+			run("<p><q><t>a</t>text<!--c--></q><u>b</u></p>", (editor, document) => {
+				const q = child(document, "q")
+
+				editor.setText(document.firstChildElement(q), "x")
+
+				for (let node = document.firstChildElement(q) + 2; document.parent(node) === q; node++) editor.remove(node)
+
+				editor.insertBefore(document.firstChildElement(q), "<s/>")
+				editor.setText(child(document, "u"), "kept")
+				editor.setText(q, "new")
+			})
+		).toBe("<p><q>new</q><u>kept</u></p>")
+	})
+
+	it("costs the element a content edit replaces, not the edits before it", () => {
+		const count = 40_000
+		const document = parseXml(encoder.encode(`<p>${"<t>a</t>".repeat(count)}</p>`))
+		const editor = new XmlEditor(document)
+		const started = cpuMs()
+
+		for (let node = document.firstChildElement(1); node >= 0; node = document.nextSiblingElement(node)) editor.setText(node, "b")
+
+		const out = editor.serialize()
+
+		// About 30 ms; a look at every edit so far took over ten seconds.
+		expect(cpuMs() - started).toBeLessThan(budget(1000))
+		expect(decodeUtf8(out)).toBe(`<p>${"<t>b</t>".repeat(count)}</p>`)
 	})
 
 	it("writes an edited UTF-16 part as UTF-8 and says so in its declaration", () => {

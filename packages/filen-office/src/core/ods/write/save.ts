@@ -4,7 +4,7 @@ import { bytesSource, memorySink, planZip, writeZip, type ByteChunks, type PartC
 import type { InflateHook } from "../../opc/zipReader"
 import { SliceClock, sliceClock, type Slicing } from "../../slicing"
 import type { XlsxDocument } from "../../xlsx/edit/document"
-import { encodeUtf8 } from "../../xml/index"
+import { encodeUtf8, utf8Part } from "../../xml/index"
 import { withManifestEntries, withoutManifestEntries } from "../../odp/write/manifestPrune"
 import { NULL_DATE_1899, NULL_DATE_1904 } from "../read/values"
 import { odsSource, type OdsSource } from "../source"
@@ -159,7 +159,7 @@ async function commonStylesChange(source: OdsSource, styles: string): Promise<Pa
 
 	if (entry === undefined) return undefined
 
-	const bytes = withCommonStyles(await source.odf.archive.read(entry), styles)
+	const bytes = withCommonStyles(utf8Part(await source.odf.archive.read(entry)), styles)
 
 	return bytes === null ? undefined : { name: STYLES, bytes }
 }

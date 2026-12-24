@@ -1,9 +1,9 @@
-import { NodeKind, PAIRWISE_DUPLICATE_LIMIT, type XmlDocument } from "./document"
+import { HASH_CHAIN_LIMIT, NodeKind, PAIRWISE_DUPLICATE_LIMIT, type XmlDocument } from "./document"
 import { decodeCharacterData } from "./entities"
 import { XmlError } from "./errors"
 import { Namespaces, XML_NAMESPACE, XMLNS_NAMESPACE } from "./namespaces"
 import { sliceClock, type Slicing } from "../slicing"
-import { decodeUtf8 } from "./utf8"
+import { byteString, decodeUtf8 } from "./utf8"
 
 // XML 1.0 (fifth edition) NameStartChar, without ":" (namespaces give it its own role).
 function isNameStart(code: number): boolean {
@@ -150,6 +150,8 @@ interface AttributeName {
 class AttributeNames {
 	private readonly bytes: Uint8Array
 	private readonly buckets = new Map<number, number[]>()
+	// The names whose hash already has a full bucket, by their bytes.
+	private readonly crowded = new Map<string, AttributeName>()
 	private readonly starts: number[] = []
 	private readonly lengths: number[] = []
 	private readonly names: AttributeName[] = []
@@ -178,12 +180,23 @@ class AttributeNames {
 			if (same) return this.names[id] ?? { prefix: "", local: "" }
 		}
 
+		const key = bucket !== undefined && bucket.length >= HASH_CHAIN_LIMIT ? byteString(bytes, start, end) : undefined
+		const known = key === undefined ? undefined : this.crowded.get(key)
+
+		if (known !== undefined) return known
+
 		const name = decodeUtf8(bytes, start, end)
 
 		assertName(name, start)
 
 		const colon = name.indexOf(":")
 		const entry = { prefix: colon < 0 ? "" : name.slice(0, colon), local: name.slice(colon + 1) }
+
+		if (key !== undefined) {
+			this.crowded.set(key, entry)
+
+			return entry
+		}
 
 		this.names.push(entry)
 		this.starts.push(start)

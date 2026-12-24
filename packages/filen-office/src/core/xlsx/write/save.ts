@@ -17,7 +17,7 @@ import {
 	type Relationship,
 	type WriteZipOptions
 } from "../../opc/index"
-import { XmlError } from "../../xml/index"
+import { utf8Part, XmlError } from "../../xml/index"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { DocxSaveError } from "../../docx/write/failure"
 import { equalBytes } from "../../docx/write/bytes"
@@ -25,7 +25,7 @@ import { zipDocxSave } from "../../docx/write/zip"
 import { CellKind, RowFlag, type XlsxRelationshipChanges, type XlsxWorkbookModel } from "../model/types"
 import { verifyXlsxParts } from "../verify/verify"
 import { XlsxWriteError, type XlsxSaveFailure, type XlsxSaveRefusal } from "./failure"
-import { utf8Part, type Pieces } from "./markup"
+import type { Pieces } from "./markup"
 import { editRelationships, freeRelationshipId, relationshipIds } from "./parts"
 import { SHEET_CONTENT_TYPES, SIGNATURE, SIGNATURE_CERTIFICATE, SIGNATURE_ORIGIN, namespacesOf, relationshipType } from "./namespaces"
 import { SHARED_STRINGS_CONTENT_TYPE, writeSharedStrings, type WrittenSharedStrings } from "./sharedStrings"
@@ -111,7 +111,8 @@ interface PartPlan {
 	readonly types: Map<string, string>
 }
 
-// Whether new content is its source's bytes (an edit and its undo): the entry is then copied as stored.
+// Whether new content is the source it was written from (an edit and its undo), given as utf8Part has it: the entry is
+// then copied as stored.
 function unchanged(bytes: PartBytes, source: Uint8Array | null): boolean {
 	if (source === null || bytes.length !== source.length) return false
 	if (bytes instanceof Uint8Array) return equalBytes(bytes, 0, source, 0, source.length)
@@ -223,8 +224,8 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 		if (changes.parts.has(entry.part) || (sheetChanges === undefined && !fresh)) continue
 		if (!fresh && !opc.has(entry.part)) continue
 
-		const source = fresh ? null : await workbook.parts.read(entry.part, clock)
-		const written = await writeSheet(entry, workbook, sheetChanges, source === null ? null : utf8Part(source), clock)
+		const source = fresh ? null : utf8Part(await workbook.parts.read(entry.part, clock))
+		const written = await writeSheet(entry, workbook, sheetChanges, source, clock)
 
 		sheets.push(written)
 		put(plan, opc, entry.part, await piecesBytes(written.pieces, clock), WORKSHEET_CONTENT_TYPE, source)
@@ -236,13 +237,8 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 
 	if (changes.sharedStrings && (used.strings > workbook.sharedStrings.sourceLength || workbook.sharedStrings.referenceDelta !== 0)) {
 		const { name, fresh } = workbookPartFor(relationshipType(workbook.strict, "sharedStrings"), "sharedStrings.xml")
-		const source = fresh ? null : await workbook.parts.read(name, clock)
-		const written = writeSharedStrings(
-			workbook.sharedStrings,
-			used.strings,
-			source === null ? null : utf8Part(source),
-			namespacesOf(workbook.strict).main
-		)
+		const source = fresh ? null : utf8Part(await workbook.parts.read(name, clock))
+		const written = writeSharedStrings(workbook.sharedStrings, used.strings, source, namespacesOf(workbook.strict).main)
 
 		sharedStrings = { ...written, part: name }
 		put(plan, opc, name, await piecesBytes(written.pieces, clock), SHARED_STRINGS_CONTENT_TYPE, source)
@@ -253,15 +249,8 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 
 	if (changes.styles && stylesGrow(workbook.styles, extent)) {
 		const { name, fresh } = workbookPartFor(relationshipType(workbook.strict, "styles"), "styles.xml")
-		const source = fresh ? null : await workbook.parts.read(name, clock)
-		const bytes = await writeStyles(
-			workbook.styles,
-			extent,
-			source === null ? null : utf8Part(source),
-			namespacesOf(workbook.strict).main,
-			name,
-			clock
-		)
+		const source = fresh ? null : utf8Part(await workbook.parts.read(name, clock))
+		const bytes = await writeStyles(workbook.styles, extent, source, namespacesOf(workbook.strict).main, name, clock)
 
 		styles = { part: name, bytes, extent }
 		put(plan, opc, name, bytes, STYLES_CONTENT_TYPE, source)
@@ -288,9 +277,9 @@ export async function writeXlsx(input: XlsxSaveInput, slicing?: Slicing): Promis
 	let writtenWorkbook: WrittenWorkbook | null = null
 
 	if (changes.workbookSections.size > 0 || changes.fullCalcOnLoad) {
-		const source = await workbook.parts.read(workbook.workbookPart, clock)
+		const source = utf8Part(await workbook.parts.read(workbook.workbookPart, clock))
 
-		writtenWorkbook = writeWorkbook(workbook, changes, utf8Part(source))
+		writtenWorkbook = writeWorkbook(workbook, changes, source)
 		put(plan, opc, workbook.workbookPart, writtenWorkbook.bytes, undefined, source)
 	}
 

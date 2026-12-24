@@ -12,7 +12,7 @@ import {
 	type XlsxSheetProtection,
 	type XlsxWorkbookProtection
 } from "../../xlsx/model/types"
-import { decodeUtf8, encodeUtf8, escapeAttribute } from "../../xml/index"
+import { decodeUtf8, encodeUtf8, escapeAttribute, utf8Named } from "../../xml/index"
 import type { OdsSource, OdsTableSource } from "../source"
 import { SheetView } from "./sheet"
 import { TagKind, TagStream, tagAttributes, type StreamHandler } from "./stream"
@@ -871,7 +871,16 @@ export class ContentWriter implements StreamHandler {
 
 		this.out = this.main
 
-		for await (const chunk of chunks) {
+		let first = true
+
+		for await (const piece of chunks) {
+			if (piece.length === 0) continue
+
+			// The first holds the XML declaration.
+			const chunk = first ? utf8Named(piece) : piece
+
+			first = false
+
 			// In pieces, the clock looked at after each: rows written again cost more than reading them.
 			for (let at = 0; at < chunk.length; at += WRITE_SLICE) {
 				this.stream.push(at === 0 && chunk.length <= WRITE_SLICE ? chunk : chunk.subarray(at, at + WRITE_SLICE))

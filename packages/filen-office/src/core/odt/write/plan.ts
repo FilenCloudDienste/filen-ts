@@ -4,7 +4,7 @@ import { readContentPrologueSliced } from "../../odf/prologue"
 import { OdfStyleSheet } from "../../odf/styles"
 import { sliceClock } from "../../slicing"
 import { turn, type RtfJob } from "../../rtf/turns"
-import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
+import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, utf8Part, type XmlDocument } from "../../xml/index"
 import { StyleMapper } from "../styles"
 import type { PictureSize } from "../frames"
 import { configBoolean } from "../translate"
@@ -406,7 +406,11 @@ export class OdtPlan {
 
 		const tabs = configBoolean(settings, "TabsRelativeToIndent") ?? true
 
-		return new OdtPlan(source, edits, content, styles, settings, await OdtPlan.readStyles(content, styles, tabs, job))
+		// What the writer copies around its own UTF-8 text: under a declaration that text does not break.
+		const contentPart = utf8Part(content)
+		const stylesPart = utf8Part(styles)
+
+		return new OdtPlan(source, edits, contentPart, stylesPart, settings, await OdtPlan.readStyles(contentPart, stylesPart, tabs, job))
 	}
 
 	// The styles read again after they were let go (a further write round).

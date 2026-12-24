@@ -1,6 +1,6 @@
 import { RELATIONSHIPS_NAMESPACE, type Relationship, type Relationships } from "../../opc/index"
-import { XmlEditor, encodeUtf8, parseXml } from "../../xml/index"
-import { attr, qualify, rootTag, utf8Part } from "./markup"
+import { XmlEditor, encodeUtf8, parseXml, utf8Part } from "../../xml/index"
+import { attr, qualify, rootTag } from "./markup"
 
 // Relationship parts: source relationships removed by id and new ones appended with the ids the change log
 // allocated; everything else as written.

@@ -27,6 +27,7 @@ import {
 	encodeUtf8,
 	escapeAttribute,
 	parseXml,
+	utf8Declared,
 	type XmlDocument
 } from "../../xml/index"
 import { concatBytes, isXmlNameEnd } from "../../xml/bytes"
@@ -1600,27 +1601,6 @@ function decodeAttribute(bytes: Uint8Array, start: number, end: number): string 
 	} catch {
 		return decodeUtf8(bytes, start, end)
 	}
-}
-
-// A part declared encoding="us-ascii" (XML 1.0 §4.3.3) that holds a byte past ASCII (text a save wrote, always UTF-8)
-// declared UTF-8: its ASCII bytes are UTF-8 as they are. Any other part is returned as it is.
-export function utf8Declared(bytes: Uint8Array): Uint8Array {
-	const head = decodeUtf8(bytes, 0, Math.min(bytes.length, 256))
-	const declaration = /^(\uFEFF?<\?xml\s[^>]*?\bencoding\s*=\s*)(["'])((?:us-)?ascii)\2/iu.exec(head)
-
-	if (declaration === null || !bytes.some(byte => byte >= 0x80)) return bytes
-
-	const start = encodeUtf8(declaration[1] ?? "").length + 1
-	const end = start + (declaration[3] ?? "").length
-
-	const name = encodeUtf8("UTF-8")
-	const out = new Uint8Array(bytes.length - (end - start) + name.length)
-
-	out.set(bytes.subarray(0, start))
-	out.set(name, start)
-	out.set(bytes.subarray(end), start + name.length)
-
-	return out
 }
 
 // The automatic styles of content.xml an edit left without a reference (a deleted page's, a style a patched copy

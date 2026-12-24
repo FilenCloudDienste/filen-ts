@@ -20,7 +20,7 @@ import { DEFLATE_HELD, storedByType } from "../../opc/mediaPolicy"
 import { formerName, issuedNames, noteFormerName, noteIssuedNames } from "../../presentation/issuedNames"
 import { PresentationError } from "../../presentation/model"
 import { noteRestoredMedia } from "../../presentation/restoredMedia"
-import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
+import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, utf8Named, type XmlDocument } from "../../xml/index"
 import type { PartsApi, PptxPartKind } from "./types"
 
 // The package as a save edits it: names for new parts, relationships with their ids, content types, and the
@@ -1700,7 +1700,12 @@ export class PackageWriter {
 
 			const joined = await joinBytes(bytes)
 
-			if (entry.uncompressedSize === joined.length && equalBytes(await this.opc.read(entry.name), joined)) return
+			if (entry.uncompressedSize === joined.length) {
+				const source = await this.opc.read(entry.name)
+
+				// Edits are written over the part as parsed: as stored, or with another encoding declared.
+				if (equalBytes(source, joined) || equalBytes(utf8Named(source), joined)) return
+			}
 
 			replace.push({ name: entry.name, bytes: joined })
 			changedKeys.add(key)

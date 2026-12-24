@@ -143,6 +143,16 @@ export function encodeUtf8(text: string): Uint8Array {
 	return encoder.encode(text)
 }
 
+// One character per byte: equal exactly where the bytes are, every index a byte offset. Decoded text is neither where
+// bytes are invalid (each reads as U+FFFD).
+export function byteString(bytes: Uint8Array, start: number, end: number): string {
+	let out = ""
+
+	for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i] ?? 0)
+
+	return out
+}
+
 // UTF-16 (either byte order) to UTF-8, starting after any byte order mark. Unpaired surrogates become U+FFFD.
 export function transcodeUtf16(bytes: Uint8Array, start: number, littleEndian: boolean): Uint8Array {
 	const units = (bytes.length - start) >> 1
@@ -185,6 +195,92 @@ export function transcodeUtf16(bytes: Uint8Array, start: number, littleEndian: b
 	}
 
 	return out.slice(0, o)
+}
+
+interface EncodingName {
+	readonly start: number
+	readonly end: number
+	readonly name: string
+}
+
+// Where an XML declaration is looked for its encoding.
+const DECLARATION_BYTES = 256
+const ENCODING_DECLARATION = /^(<\?xml\s[^>]*?\sencoding\s*=\s*)(["'])([^"'>]*)\2/u
+const ASCII_NAME = /^(?:us-)?ascii$/iu
+// The names a UTF-8 part cannot bear: ASCII (once text past it is written), and UTF-16 (what its bytes are not).
+const RENAMED = /^(?:(?:us-)?ascii|utf-16(?:le|be)?)$/iu
+
+// The encoding the XML declaration opening the UTF-8 `bytes` names: the name's span, the quotes left out.
+export function declaredEncoding(bytes: Uint8Array): EncodingName | undefined {
+	const at = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0
+
+	if (bytes[at] !== 0x3c || bytes[at + 1] !== 0x3f) return undefined
+
+	const match = ENCODING_DECLARATION.exec(byteString(bytes, at, Math.min(bytes.length, at + DECLARATION_BYTES)))
+
+	if (match === null) return undefined
+
+	const start = at + (match[1] ?? "").length + 1
+	const name = match[3] ?? ""
+
+	return { start, end: start + name.length, name }
+}
+
+// `bytes` with the encoding name declared as UTF-8 in as many bytes: the space XMLDecl allows after the closing quote
+// takes up the difference. A name too short for it stays.
+function renamedInPlace(bytes: Uint8Array, declared: EncodingName): Uint8Array {
+	const { start, end } = declared
+
+	if (end - start < 5) return bytes
+
+	const quote = bytes[end] ?? 0x22
+
+	bytes.fill(0x20, start, end + 1)
+	bytes.set(encodeUtf8("UTF-8"), start)
+	bytes[start + 5] = quote
+
+	return bytes
+}
+
+// UTF-8 bytes under a declaration that writing them on keeps true: one naming ASCII or UTF-16 names UTF-8 (in a copy),
+// every offset as it was. Others are returned as they are.
+export function utf8Named(bytes: Uint8Array): Uint8Array {
+	const declared = declaredEncoding(bytes)
+
+	return declared !== undefined && RENAMED.test(declared.name) ? renamedInPlace(bytes.slice(), declared) : bytes
+}
+
+// A part as UTF-8, as every span into it is counted: UTF-16 (with or without its byte order mark) transcoded, its
+// declaration naming UTF-8 without a change of length; any other part as utf8Named gives it.
+export function utf8Part(bytes: Uint8Array): Uint8Array {
+	const b0 = bytes[0]
+	const b1 = bytes[1]
+	const little = (b0 === 0xff && b1 === 0xfe) || (b0 === 0x3c && b1 === 0)
+
+	if (!little && !((b0 === 0xfe && b1 === 0xff) || (b0 === 0 && b1 === 0x3c))) return utf8Named(bytes)
+
+	const utf8 = transcodeUtf16(bytes, b0 === 0xff || b0 === 0xfe ? 2 : 0, little)
+	const declared = declaredEncoding(utf8)
+
+	return declared === undefined ? utf8 : renamedInPlace(utf8, declared)
+}
+
+// A written part declared encoding="us-ascii" (XML 1.0 §4.3.3) that holds a byte past ASCII (text a save wrote, always
+// UTF-8) declared UTF-8: its ASCII bytes are UTF-8 as they are. Any other part is returned as it is.
+export function utf8Declared(bytes: Uint8Array): Uint8Array {
+	const declared = declaredEncoding(bytes)
+
+	if (declared === undefined || !ASCII_NAME.test(declared.name) || !bytes.some(byte => byte >= 0x80)) return bytes
+
+	const { start, end } = declared
+	const name = encodeUtf8("UTF-8")
+	const out = new Uint8Array(bytes.length - (end - start) + name.length)
+
+	out.set(bytes.subarray(0, start))
+	out.set(name, start)
+	out.set(bytes.subarray(end), start + name.length)
+
+	return out
 }
 
 // Whether the bytes read as UTF-8 by their lead and continuation bytes (no C0, C1 or F5..FF lead).

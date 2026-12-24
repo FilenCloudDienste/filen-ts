@@ -1,5 +1,4 @@
-import { ENCODING_DECLARATION } from "../../xml/editor"
-import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, transcodeUtf16 } from "../../xml/index"
+import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml } from "../../xml/index"
 import type { SliceClock } from "../../slicing"
 import { XlsxReadError } from "../read/errors"
 import { Scanner } from "../read/scan"
@@ -385,34 +384,6 @@ export function lastIndexOfText(bytes: Uint8Array, ascii: string, from: number, 
 	}
 
 	return -1
-}
-
-// A part as UTF-8, as the model's spans index it: a UTF-16 part transcoded as the reader does, its declaration
-// made to say UTF-8 without changing its length (the space XMLDecl allows before "?>" takes up the difference).
-export function utf8Part(bytes: Uint8Array): Uint8Array {
-	const b0 = bytes[0]
-	const b1 = bytes[1]
-	const little = (b0 === 0xff && b1 === 0xfe) || (b0 === 0x3c && b1 === 0)
-
-	if (!little && !((b0 === 0xfe && b1 === 0xff) || (b0 === 0 && b1 === 0x3c))) return bytes
-
-	const utf8 = transcodeUtf16(bytes, b0 === 0xff || b0 === 0xfe ? 2 : 0, little)
-
-	if (!spells(utf8, 0, 5, "<?xml")) return utf8
-
-	const end = utf8.indexOf(62)
-	const declaration = decodeUtf8(utf8, 0, end + 1)
-	const match = ENCODING_DECLARATION.exec(declaration)
-
-	if (match === null) return utf8
-
-	const replacement = `${match[1] ?? ""}${match[2] ?? ""}UTF-8${match[2] ?? ""}`
-
-	if (replacement.length > match[0].length) return utf8
-
-	utf8.set(encodeUtf8(replacement.padEnd(match[0].length, " ")), match.index)
-
-	return utf8
 }
 
 // Tags a walk reads between looks at the slice clock.
