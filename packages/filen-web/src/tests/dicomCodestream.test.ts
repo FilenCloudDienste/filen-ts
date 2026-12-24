@@ -307,6 +307,7 @@ function grayModule(rows: number, columns: number, bitsStored: number, signed = 
 		voiFunction: "LINEAR",
 		palette: null,
 		modality: null,
+		hounsfield: false,
 		frameTimeMs: null,
 		pixelAspect: 1,
 		pixelData: { offset: 0, length: -1 },

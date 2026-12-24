@@ -1,5 +1,6 @@
 import type { DataSet } from "dicom-parser"
 import { DICOM_MAX_SIDE, type DicomDecoder, type TransferSyntax } from "@/features/preview/lib/dicom/transferSyntax"
+import { decodeValue, held, textOf } from "@/features/preview/lib/dicom/tagTree"
 import { MAX_FRAGMENTS, nativeFrameBytes } from "@/features/preview/lib/dicom/frames.logic"
 import {
 	paletteChannel,
@@ -35,6 +36,8 @@ export interface PixelModule {
 	readonly voiFunction: VoiFunction
 	readonly palette: Palette | null
 	readonly modality: string | null
+	// Modality values are Hounsfield units, as far as the file says.
+	readonly hounsfield: boolean
 	// Milliseconds between frames the file asks for, if any.
 	readonly frameTimeMs: number | null
 	// Row spacing over column spacing: how much taller than wide a pixel is shown.
@@ -71,18 +74,51 @@ function decimals(dataSet: DataSet, tag: string): number[] {
 		.filter(value => Number.isFinite(value))
 }
 
-function windows(dataSet: DataSet): WindowPreset[] {
-	const centers = decimals(dataSet, "x00281050")
-	const widths = decimals(dataSet, "x00281051")
-	const explanations = strings(dataSet, "x00281055")
+// An enhanced (multi-frame) object's functional groups: those all its frames share, then each frame's own.
+const FUNCTIONAL_GROUPS = ["x52009229", "x52009230"] as const
+
+// Where the attributes of a functional group macro (PS3.3 C.7.6.16) are read: the root when it has one of `tags`, else
+// `sequence`'s item in the shared group, else in the first frame's, so they never mix. The root when nothing has any.
+function macro(dataSet: DataSet, sequence: string, tags: readonly string[]): { readonly source: DataSet; readonly found: boolean } {
+	const groups = FUNCTIONAL_GROUPS.map(tag => dataSet.elements[tag]?.items?.[0]?.dataSet?.elements[sequence]?.items?.[0]?.dataSet)
+	const source = [dataSet, ...groups].find(from => tags.some(tag => (from?.elements[tag]?.length ?? 0) > 0))
+
+	return { source: source ?? dataSet, found: source !== undefined }
+}
+
+// The names of the windows. Decoded whole before it is split: a backslash's byte can end a multi-byte character.
+function explanations(source: DataSet, root: DataSet): string[] {
+	const element = source.elements["x00281055"]
+
+	if (element === undefined || !held(source, element)) return []
+
+	return decodeValue(source, element, "LO", textOf(source, textOf(root, null)), element.length)
+		.split("\\", 16)
+		.map(value => value.split("\0", 1)[0]?.trim() ?? "")
+}
+
+function windows(source: DataSet, root: DataSet, fn: VoiFunction): WindowPreset[] {
+	const centers = strings(source, "x00281050").map(value => Number.parseFloat(value))
+	const widths = strings(source, "x00281051").map(value => Number.parseFloat(value))
+	const names = explanations(source, root)
 
 	return centers.flatMap((center, i) => {
 		const width = widths[i]
 
-		const explanation = explanations[i]?.trim() ?? ""
+		if (!Number.isFinite(center) || width === undefined || !Number.isFinite(width)) return []
+		// LINEAR takes no width under 1 (PS3.3 C.11.2.1.2.1), the other functions any above 0.
+		if (fn === "LINEAR" ? width < 1 : width <= 0) return []
 
-		return width === undefined || width < 1 ? [] : [{ center, width, explanation: explanation === "" ? null : explanation }]
+		return [{ center, width, explanation: nonEmpty(names[i]) }]
 	})
+}
+
+// CT values are Hounsfield units, but for a Rescale Type naming another unit, or functional groups that give no rescale.
+function hounsfield(dataSet: DataSet, rescale: { readonly source: DataSet; readonly found: boolean }): boolean {
+	if (nonEmpty(dataSet.string("x00080060")) !== "CT") return false
+	if (!rescale.found && FUNCTIONAL_GROUPS.some(tag => dataSet.elements[tag] !== undefined)) return false
+
+	return (nonEmpty(rescale.source.string("x00281054")) ?? "HU").toUpperCase() === "HU"
 }
 
 function voiFunction(dataSet: DataSet): VoiFunction {
@@ -142,7 +178,7 @@ function frameTime(dataSet: DataSet): number | null {
 }
 
 function pixelAspect(dataSet: DataSet): number {
-	const spacing = decimals(dataSet, "x00280030")
+	const spacing = decimals(macro(dataSet, "x00289110", ["x00280030"]).source, "x00280030")
 	const [row, column] = spacing
 
 	if (row !== undefined && column !== undefined && row > 0 && column > 0) return row / column
@@ -179,6 +215,9 @@ export function readPixelModule(dataSet: DataSet, littleEndian: boolean): PixelM
 	const signed = int(dataSet, "x00280103") === 1
 	const pixel = dataSet.elements["x7fe00010"]
 	const frames = dataSet.intString("x00280008")
+	const rescale = macro(dataSet, "x00289145", ["x00281052", "x00281053"])
+	const voi = macro(dataSet, "x00289132", ["x00281050", "x00281051"]).source
+	const fn = voiFunction(voi)
 
 	return {
 		rows: int(dataSet, "x00280010") ?? 0,
@@ -191,12 +230,13 @@ export function readPixelModule(dataSet: DataSet, littleEndian: boolean): PixelM
 		highBit: int(dataSet, "x00280102") ?? bitsStored - 1,
 		signed,
 		frames: frames !== undefined && Number.isSafeInteger(frames) && frames > 0 ? frames : 1,
-		slope: dataSet.floatString("x00281053") ?? 1,
-		intercept: dataSet.floatString("x00281052") ?? 0,
-		windows: windows(dataSet),
-		voiFunction: voiFunction(dataSet),
+		slope: rescale.source.floatString("x00281053") ?? 1,
+		intercept: rescale.source.floatString("x00281052") ?? 0,
+		windows: windows(voi, dataSet, fn),
+		voiFunction: fn,
 		palette: palette(dataSet, signed, littleEndian),
 		modality: nonEmpty(dataSet.string("x00080060")),
+		hounsfield: hounsfield(dataSet, rescale),
 		frameTimeMs: frameTime(dataSet),
 		pixelAspect: pixelAspect(dataSet),
 		pixelData: pixel === undefined ? null : { offset: pixel.dataOffset, length: pixel.hadUndefinedLength === true ? -1 : pixel.length },

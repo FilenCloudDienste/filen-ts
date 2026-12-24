@@ -118,6 +118,31 @@ describe("the DICOM worker", () => {
 		expect(posted.at(-1)).toMatchObject({ window: { center: 100, width: 1000 }, atDefault: true, frame: 0, failure: null })
 	})
 
+	it("windows a frame whose file names none by its own range, for the function its file names", async () => {
+		const { posted } = shellPort()
+		const file = (voi: string) =>
+			dicomFile({
+				transferSyntax: EXPLICIT_LE,
+				elements: [
+					...grayModule({ rows: 1, columns: 2, bitsAllocated: 16, bitsStored: 12, highBit: 11, signed: false }),
+					text(0x00281053, "DS", "0.0001"),
+					text(0x00281056, "CS", voi)
+				],
+				pixelData: new Uint8Array(Uint16Array.of(0, 4000).buffer)
+			})
+
+		for (const [voi, center, width] of [
+			["LINEAR", 0.7, 1.4],
+			["LINEAR_EXACT", 0.2, 0.4]
+		] as const) {
+			api.open({ kind: "whole", bytes: file(voi) }, { decodeBytes: 64 * 1024 * 1024 })
+			expect(await api.show(0)).toBe("ok")
+			await frameTurn()
+			expect(posted.at(-1)?.window?.center).toBeCloseTo(center)
+			expect(posted.at(-1)?.window?.width).toBeCloseTo(width)
+		}
+	})
+
 	it("plays a cine loop through every frame and round again, each next frame decoded ahead of its step", async () => {
 		const frames = 4
 		const pixels = new Uint8Array(frames * 4).map((_, i) => Math.floor(i / 4) * 60)

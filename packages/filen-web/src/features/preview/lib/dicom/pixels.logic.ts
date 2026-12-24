@@ -124,9 +124,15 @@ export function modalityRange(samples: FrameSamples, model: GrayModel): { min: n
 	return { min: Math.min(a, b), max: Math.max(a, b) }
 }
 
-// The window that spans the whole range.
-export function rangeWindow(range: { min: number; max: number }): Window {
-	return { center: (range.min + range.max) / 2, width: Math.max(1, range.max - range.min + 1) }
+// The window that spans the whole range under `fn`: voi()'s inverse, so LINEAR's half and one are added back in full. A
+// single value has no span: LINEAR's threshold goes half a unit above it, so it is black whichever way it rounds.
+export function rangeWindow(range: { min: number; max: number }, fn: VoiFunction): Window {
+	const middle = (range.min + range.max) / 2
+	const span = range.max - range.min
+
+	if (fn === "LINEAR") return { center: middle + (span > 0 ? 0.5 : 1), width: span + 1 }
+
+	return { center: middle, width: span > 0 ? span : 1 }
 }
 
 // Every `step`th pixel each way: the size drawn of a frame larger than the canvas allows.

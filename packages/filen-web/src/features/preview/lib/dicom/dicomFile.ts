@@ -1,4 +1,11 @@
-import { parseDicom, readPart10Header, type DataSet } from "dicom-parser"
+import {
+	ByteStream,
+	littleEndianByteArrayParser,
+	parseDicom,
+	parseDicomDataSetExplicit,
+	readPart10Header,
+	type DataSet
+} from "dicom-parser"
 import { DicomInflateCapError, inflateDataset } from "@/features/preview/lib/dicom/inflate"
 import { DICOM_WHOLE_MAX_BYTES, transferSyntax, type TransferSyntax } from "@/features/preview/lib/dicom/transferSyntax"
 import type { DicomOpenFailure } from "@/features/preview/lib/dicom/protocol"
@@ -165,7 +172,7 @@ export function readHeader(source: DicomSource, options: HeaderOptions): DicomHe
 	const parseOptions = meta.raw ? { TransferSyntaxUID: meta.uid } : {}
 
 	if (syntax?.deflated === true) {
-		return readDeflated(source, prefix, meta.position, meta.uid, syntax, options.decodeBytes, cap)
+		return readDeflated(source, meta.position, meta.uid, syntax, options.decodeBytes, cap)
 	}
 
 	for (let length = prefix.length; ;) {
@@ -223,16 +230,37 @@ function tryParse(bytes: Uint8Array, fileSize: number, options: Parameters<typeo
 		const record = typeof thrown === "object" && thrown !== null && "exception" in thrown ? thrown : null
 		const error: unknown = record === null ? thrown : record.exception
 		const partial = record !== null && "dataSet" in record ? (record.dataSet as DataSet | undefined) : undefined
-		const message = typeof error === "string" ? error : error instanceof Error && !(error instanceof RangeError) ? error.message : ""
 
-		if (!PAST_END.test(message)) return "damaged"
+		return failedParse(error, partial, fileSize)
+	}
+}
 
-		// An element whose value would end past the file is no truncation a longer read mends.
-		const elements = partial === undefined ? [] : Object.values(partial.elements)
+// Why a parse failed, from what it threw and the elements it had read.
+function failedParse(error: unknown, partial: DataSet | undefined, fileSize: number): "more" | "damaged" {
+	const message = typeof error === "string" ? error : error instanceof Error && !(error instanceof RangeError) ? error.message : ""
 
-		return elements.some(element => element.length !== 0xffffffff && element.dataOffset + element.length > fileSize)
-			? "damaged"
-			: "more"
+	if (!PAST_END.test(message)) return "damaged"
+
+	// An element whose value would end past the file is no truncation a longer read mends.
+	const elements = partial === undefined ? [] : Object.values(partial.elements)
+
+	return elements.some(element => element.length !== 0xffffffff && element.dataOffset + element.length > fileSize) ? "damaged" : "more"
+}
+
+// tryParse for an inflated file, its data set at `position`. parseDicom with an `inflater` reads the array it returns
+// from its start, the preamble as elements, so the meta group and the data set are read here one after the other.
+function tryParseInflated(bytes: Uint8Array, position: number, fileSize: number): Parsed {
+	let dataSet: DataSet | undefined
+
+	try {
+		dataSet = readPart10Header(bytes)
+		parseDicomDataSetExplicit(dataSet, new ByteStream(littleEndianByteArrayParser, bytes, position), bytes.length, {
+			untilTag: PIXEL_DATA
+		})
+
+		return { dataSet }
+	} catch (error) {
+		return failedParse(error, dataSet, fileSize)
 	}
 }
 
@@ -240,7 +268,6 @@ function tryParse(bytes: Uint8Array, fileSize: number, options: Parameters<typeo
 // like any other from a growing prefix of the inflated bytes. The compressed bytes are let go once inflated.
 function readDeflated(
 	source: DicomSource,
-	prefix: Uint8Array,
 	position: number,
 	uid: string,
 	syntax: TransferSyntax,
@@ -264,15 +291,13 @@ function readDeflated(
 		throw parseFailure()
 	}
 
-	const meta = prefix.subarray(0, position)
-
 	for (
 		let length = Math.min(inflated.length, position + FIRST_PREFIX);
 		;
 		length = Math.min(inflated.length, length * 2, position + cap)
 	) {
 		const limit = length
-		const parsed = tryParse(meta, inflated.length, { untilTag: PIXEL_DATA, inflater: () => inflated.subarray(0, limit) })
+		const parsed = tryParseInflated(inflated.subarray(0, limit), position, inflated.length)
 
 		if (parsed === "damaged") throw parseFailure()
 

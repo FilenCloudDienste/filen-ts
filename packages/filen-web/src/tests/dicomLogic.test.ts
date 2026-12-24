@@ -18,7 +18,7 @@ import {
 import { FragmentIndex, nativeFrameBytes, nativeFrameSpan } from "@/features/preview/lib/dicom/frames.logic"
 import { DicomInflateCapError, inflateDataset } from "@/features/preview/lib/dicom/inflate"
 import { FrameCache } from "@/features/preview/lib/dicom/frameCache.logic"
-import { FITTED, placement, zoomAt } from "@/features/preview/lib/dicom/view.logic"
+import { FITTED, dragWindow, placement, windowStep, zoomAt } from "@/features/preview/lib/dicom/view.logic"
 import { stepFrame, dicomViewerKey } from "@/features/preview/lib/dicom/keys.logic"
 import { transferSyntax } from "@/features/preview/lib/dicom/transferSyntax"
 import { frameRequester, presetOf, windowFigure, windowPresets } from "@/features/preview/components/dicomViewer.logic"
@@ -144,7 +144,44 @@ describe("the pixel pipeline", () => {
 		expect(voi(240, { center: 40, width: 400 }, "LINEAR")).toBe(255)
 		expect(voi(40, { center: 40, width: 400 }, "LINEAR_EXACT")).toBe(127.5)
 		expect(voi(40, { center: 40, width: 400 }, "SIGMOID")).toBe(127.5)
-		expect(rangeWindow({ min: -1000, max: 1000 })).toEqual({ center: 0, width: 2001 })
+		// The centre half a unit up, as LINEAR's own correction takes it back off.
+		expect(rangeWindow({ min: -1000, max: 1000 }, "LINEAR")).toEqual({ center: 0.5, width: 2001 })
+		expect(rangeWindow({ min: -1000, max: 1000 }, "LINEAR_EXACT")).toEqual({ center: 0, width: 2000 })
+	})
+
+	it.each(["LINEAR", "LINEAR_EXACT"] as const)("spans a range from black to white whatever its slope, through %s", voiFunction => {
+		for (const slope of [1, 0.002, 0.00025, 0.0001, 7e-7, -0.0001]) {
+			const model: GrayModel = { ...GRAY16, signed: false, slope, voiFunction }
+			const window = rangeWindow(modalityRange(gray(Uint16Array.from([0, 4095]), 1, 2), model), voiFunction)
+			const lut = grayLut(model, window, false)
+			const levels = [0, 1024, 2048, 3071, 4095].map(stored => lut[slope < 0 ? 4095 - stored : stored] ?? -1)
+
+			for (const [i, expected] of [0, 64, 128, 191, 255].entries()) {
+				expect(Math.abs((levels[i] ?? -1) - expected)).toBeLessThanOrEqual(1)
+			}
+		}
+	})
+
+	it("draws a 0/1 mask black and white, and a frame of one value black", () => {
+		const model: GrayModel = { ...GRAY16, signed: false }
+		const mask = grayLut(model, rangeWindow({ min: 0, max: 1 }, "LINEAR"), false)
+
+		expect([mask[0], mask[1]]).toEqual([0, 255])
+
+		// Every stored value: with a fractional slope, rounding puts some just above a threshold set at the value itself.
+		for (const slope of [1, 0.1, 0.0001, -0.0001]) {
+			const scaled: GrayModel = { ...model, slope }
+			const white = Array.from({ length: 4096 }, (_, stored) => stored).filter(stored => {
+				const range = modalityRange(gray(Uint16Array.of(stored), 1, 1), scaled)
+				const value = stored * slope
+
+				return voi(value, rangeWindow(range, "LINEAR"), "LINEAR") !== 0
+			})
+
+			expect(white).toEqual([])
+		}
+
+		expect(rangeWindow({ min: 3, max: 3 }, "LINEAR_EXACT").width).toBeGreaterThan(0)
 	})
 
 	it("converts YBR_FULL and YBR_FULL_422 and reads planar RGB", () => {
@@ -333,6 +370,39 @@ describe("the view, keys and presets", () => {
 
 		expect(after.x + u * after.width).toBeCloseTo(100)
 		expect(after.y + v * after.height).toBeCloseTo(100)
+	})
+
+	it("drags a window in steps of the values it covers, down to what its function allows", () => {
+		// LINEAR's width counts one more than it covers, and 1 is its least.
+		const linear = { center: 0.70475, width: 1.4095 }
+		const step = windowStep(linear, "LINEAR")
+
+		expect(step).toBeCloseTo(0.4095 / 256)
+		expect(dragWindow(linear, 0, 10, step, "LINEAR").center).toBeCloseTo(0.70475 + 10 * step)
+		expect(dragWindow(linear, -1000, 0, step, "LINEAR").width).toBe(1)
+		expect(windowStep({ center: 1, width: 1 }, "LINEAR")).toBeGreaterThan(0)
+
+		const exact = { center: 0.25, width: 0.5 }
+		const fine = windowStep(exact, "LINEAR_EXACT")
+
+		expect(fine).toBe(0.5 / 256)
+		expect(dragWindow(exact, -128, 0, fine, "LINEAR_EXACT").width).toBe(0.25)
+		expect(dragWindow(exact, -1000, 0, fine, "SIGMOID").width).toBe(fine)
+		expect(dragWindow({ center: 0, width: 5120 }, -1000, 0, 20, "LINEAR_EXACT").width).toBe(1)
+	})
+
+	it("shows a narrow window's figures to the digits it covers", () => {
+		expect([windowFigure(0.004, 0.004), windowFigure(0.0021, 0.004)]).toEqual(["0.004", "0.0021"])
+		// LINEAR over a range of 0.0041, and an exact window that narrow away from zero.
+		expect([windowFigure(1.0041, 1.0041), windowFigure(0.50214, 1.0041)]).toEqual(["1.0041", "0.5021"])
+		expect(windowFigure(37.0021, 0.004)).toBe("37.0021")
+		expect(windowFigure(5, 1e-200)).toBe("5")
+		expect([windowFigure(400, 400), windowFigure(40, 400), windowFigure(2.345, 5), windowFigure(1, 1)]).toEqual([
+			"400",
+			"40",
+			"2.3",
+			"1"
+		])
 	})
 
 	it("steps frames with Page Down and Page Up, holding at the ends", () => {

@@ -363,7 +363,13 @@ function input(events: readonly CanvasInput[]): void {
 						baseWindow !== null
 					) {
 						// The primary button sets the window, as in every DICOM viewer; the others, and a finger, pan.
-						nextWindow = dragWindow(nextWindow, dx, dy, windowStep(baseWindow))
+						nextWindow = dragWindow(
+							nextWindow,
+							dx,
+							dy,
+							windowStep(baseWindow, state.model.voiFunction),
+							state.model.voiFunction
+						)
 					} else {
 						nextView = panBy(nextView, dx, dy)
 					}
@@ -526,7 +532,10 @@ async function showFrame(index: number): Promise<DicomFrameOutcome> {
 			const [first] = state.module.windows
 
 			baseWindow =
-				first ?? (decoded.color === "gray" ? rangeWindow(modalityRange(decoded, state.model)) : { center: 127.5, width: 256 })
+				first ??
+				(decoded.color === "gray"
+					? rangeWindow(modalityRange(decoded, state.model), state.model.voiFunction)
+					: { center: 127.5, width: 256 })
 			voiWindow ??= baseWindow
 		}
 
@@ -597,7 +606,7 @@ const api = {
 				frameTimeMs: module.frameTimeMs ?? DEFAULT_FRAME_MS,
 				windowed: color === "gray",
 				windows: module.windows,
-				hounsfield: module.modality === "CT"
+				hounsfield: module.hounsfield
 			}
 
 			opened = {

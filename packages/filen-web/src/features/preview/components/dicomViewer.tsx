@@ -534,8 +534,8 @@ function DicomImage({
 				{info.windowed && status.window !== null && status.failure === null ? (
 					<span className="pointer-events-none absolute top-2 right-3 rounded-md bg-background/70 px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
 						{t("previewDicomWindowReadout", {
-							width: windowFigure(status.window.width),
-							center: windowFigure(status.window.center)
+							width: windowFigure(status.window.width, status.window.width),
+							center: windowFigure(status.window.center, status.window.width)
 						})}
 					</span>
 				) : null}

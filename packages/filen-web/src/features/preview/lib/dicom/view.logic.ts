@@ -1,4 +1,4 @@
-import type { Window } from "@/features/preview/lib/dicom/pixels.logic"
+import type { VoiFunction, Window } from "@/features/preview/lib/dicom/pixels.logic"
 
 // The DICOM canvas's view: the frame fitted to the canvas, zoomed about a point and panned (backing pixels), and the
 // window a drag sets. Pure: the worker holds the state.
@@ -55,12 +55,17 @@ export function wheelFactor(deltaY: number): number {
 }
 
 // A drag of (dx, dy) backing pixels on the window: right widens, down raises the level, at `perPixel` modality units a
-// pixel.
-export function dragWindow(window: Window, dx: number, dy: number, perPixel: number): Window {
-	return { center: window.center + dy * perPixel, width: Math.max(1, window.width + dx * perPixel) }
+// pixel. LINEAR takes no width under 1; the other functions take any above 0, so theirs stops at a step.
+export function dragWindow(window: Window, dx: number, dy: number, perPixel: number, fn: VoiFunction): Window {
+	const least = fn === "LINEAR" ? 1 : Math.min(1, perPixel)
+
+	return { center: window.center + dy * perPixel, width: Math.max(least, window.width + dx * perPixel) }
 }
 
-// Modality units a pixel of drag moves the window: the default window's width over 256 pixels.
-export function windowStep(base: Window): number {
-	return Math.max(1, base.width) / 256
+// Modality units a pixel of drag moves the window: what the default window covers (one less than LINEAR's width) over
+// 256 pixels.
+export function windowStep(base: Window, fn: VoiFunction): number {
+	const covered = fn === "LINEAR" ? base.width - 1 : base.width
+
+	return (covered > 0 ? covered : 1) / 256
 }

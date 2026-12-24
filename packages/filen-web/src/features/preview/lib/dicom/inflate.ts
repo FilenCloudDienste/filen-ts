@@ -1,7 +1,7 @@
 import { Inflate } from "fflate"
 
-// A deflated data set (PS3.5 A.5): the file meta group as stored, the rest raw deflate. dicom-parser's `inflater` must
-// return the whole stream, header bytes included, so the header is kept in place and the rest inflated after it.
+// A deflated data set (PS3.5 A.5): the file meta group as stored, the rest raw deflate. The header is kept in place and
+// the rest inflated after it, so the elements of both are read from one array.
 
 // Fed this much at a time: one push inflates to at most about 1032× its input (deflate's ceiling) before the running
 // total is checked, so a bomb is stopped within about 16.5 MiB of the cap.

@@ -96,8 +96,15 @@ function vrOf(element: Element, signed: boolean): string {
 	return alternatives[0] ?? "UN"
 }
 
-function held(dataSet: DataSet, element: Element): boolean {
+// Whether an element's whole value is in what was read.
+export function held(dataSet: DataSet, element: Element): boolean {
 	return element.length !== 0xffffffff && element.dataOffset + element.length <= dataSet.byteArray.length
+}
+
+// The first `length` bytes of an element's value as text. A copy of them, not a view: TextDecoder refuses the resizable
+// buffer an inflated data set is in.
+export function decodeValue(dataSet: DataSet, element: Element, vr: string, text: DicomText, length: number): string {
+	return text.decode(dataSet.byteArray.slice(element.dataOffset, element.dataOffset + length), vr)
 }
 
 // A value as text, and whether it was cut short of the whole.
@@ -163,7 +170,7 @@ function valueOf(dataSet: DataSet, element: Element, vr: string, text: DicomText
 	if (TEXT_VRS.has(vr)) {
 		// Long text past the cut is never decoded whole for its row.
 		const length = whole ? element.length : Math.min(element.length, TAG_VALUE_CHARS * 4)
-		const value = withoutPadding(text.decode(dataSet.byteArray.subarray(element.dataOffset, element.dataOffset + length), vr))
+		const value = withoutPadding(decodeValue(dataSet, element, vr, text, length))
 
 		if (whole) return { text: value, truncated: false }
 

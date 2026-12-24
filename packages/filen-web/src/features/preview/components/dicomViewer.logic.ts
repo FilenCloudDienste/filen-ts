@@ -47,9 +47,16 @@ export function presetOf(
 	return presets.find(preset => preset.kind !== "default" && preset.center === window.center && preset.width === window.width) ?? null
 }
 
-// A window figure as shown: whole above 100, two significant decimals below (a PET's SUV window, say).
-export function windowFigure(value: number): string {
+// A window figure as shown: whole above 100, two significant decimals below (a PET's SUV window, say). In a window
+// that covers less than 1 (its width, or one less for LINEAR's just above 1) it goes to the second digit of that.
+export function windowFigure(value: number, width = Number.POSITIVE_INFINITY): string {
 	const magnitude = Math.abs(value)
+	const covered = width > 1 ? width - 1 : width
+
+	if (covered > 0 && covered < 1) {
+		// toFixed takes 100 decimals at most.
+		return String(Number(value.toFixed(Math.min(100, 1 - Math.floor(Math.log10(covered))))))
+	}
 
 	return magnitude >= 100 ? String(Math.round(value)) : String(Number(value.toPrecision(magnitude >= 10 ? 3 : 2)))
 }

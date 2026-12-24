@@ -163,6 +163,119 @@ describe("the header", () => {
 		expect(readPixelModule(header.dataSet, true).modality).toBe("MR")
 	})
 
+	const pixelModule = (elements: ReturnType<typeof text>[], transferSyntax = EXPLICIT_LE) =>
+		readPixelModule(readHeader(memorySource(dicomFile({ transferSyntax, elements })), { decodeBytes: DECODE }).dataSet, true)
+
+	it.each([
+		["UTF-8", "ISO_IR 192", new TextEncoder().encode("Weichteile\\Schädel"), ["Weichteile", "Schädel"]],
+		["Cyrillic", "ISO_IR 144", Uint8Array.from([0x41, 0x5c, 0xba, 0xde, 0xe1, 0xe2, 0xec]), ["A", "Кость"]],
+		// Trail bytes of 0x5C, which separate nothing.
+		["GB18030", "GB18030", Uint8Array.from([0x81, 0x5c, 0x5c, 0x41]), ["乗", "A"]],
+		["ISO 2022 Japanese", "\\ISO 2022 IR 87", Uint8Array.from([0x41, 0x5c, 0x1b, 0x24, 0x42, 0x46, 0x7c, 0x4b, 0x5c]), ["A", "日本"]],
+		["NUL-padded", "ISO_IR 100", Uint8Array.from([0x41, 0, 0x5c, 0x42, 0, 0]), ["A", "B"]],
+		["blank", "ISO_IR 100", Uint8Array.from([0x20, 0x5c, 0x42, 0x20]), [null, "B"]]
+	] as const)("reads the names of a file's windows by its character set: %s", (_name, charset, value, names) => {
+		for (const syntax of [EXPLICIT_LE, IMPLICIT_LE]) {
+			const { windows } = pixelModule(
+				[
+					text(0x00080005, "CS", charset),
+					text(0x00281050, "DS", "40\\300"),
+					text(0x00281051, "DS", "400\\1500"),
+					binary(0x00281055, "LO", value)
+				],
+				syntax
+			)
+
+			expect(windows.map(window => window.explanation)).toEqual(names)
+		}
+	})
+
+	it("keeps each window's name with it when another is unusable, and gives none without the element", () => {
+		const windows = (widths: string, extra: ReturnType<typeof text>[] = []) =>
+			pixelModule([text(0x00281050, "DS", "10\\20\\30"), text(0x00281051, "DS", widths), ...extra]).windows
+
+		expect(windows("0\\\\5", [text(0x00281055, "LO", "A\\B\\C")])).toEqual([{ center: 30, width: 5, explanation: "C" }])
+		expect(windows("1\\2").map(window => window.explanation)).toEqual([null, null])
+		expect(windows("1\\2", [text(0x00281055, "LO", "")]).map(window => window.explanation)).toEqual([null, null])
+	})
+
+	it("keeps a window narrower than 1 for the functions that take any width", () => {
+		const windows = (voi: string, width: string) =>
+			pixelModule([text(0x00281050, "DS", "0.25"), text(0x00281051, "DS", width), text(0x00281056, "CS", voi)]).windows
+
+		expect(windows("LINEAR_EXACT", "0.5")).toEqual([{ center: 0.25, width: 0.5, explanation: null }])
+		expect(windows("SIGMOID", "0.5")).toHaveLength(1)
+		expect(windows("LINEAR", "0.5")).toEqual([])
+		expect(windows("LINEAR_EXACT", "0")).toEqual([])
+	})
+
+	describe("an enhanced object's functional groups", () => {
+		const SHARED = 0x52009229
+		const PER_FRAME = 0x52009230
+		const ct = text(0x00080060, "CS", "CT")
+		const rescale = (intercept: string, slope: string, ...extra: ReturnType<typeof text>[]) =>
+			sequence(0x00289145, [[text(0x00281052, "DS", intercept), text(0x00281053, "DS", slope), ...extra]])
+		const voi = (center: string, width: string, ...extra: ReturnType<typeof text>[]) =>
+			sequence(0x00289132, [[text(0x00281050, "DS", center), text(0x00281051, "DS", width), ...extra]])
+		const spacing = sequence(0x00289110, [[text(0x00280030, "DS", "2\\1")]])
+
+		it.each([EXPLICIT_LE, IMPLICIT_LE])("gives the rescale, windows and spacing, in %s", syntax => {
+			const shared = pixelModule(
+				[
+					ct,
+					sequence(SHARED, [
+						[
+							rescale("-1024", "2", text(0x00281054, "LO", "HU")),
+							voi("0.4", "0.8", text(0x00281055, "LO", "LUNG"), text(0x00281056, "CS", "LINEAR_EXACT")),
+							spacing
+						]
+					])
+				],
+				syntax
+			)
+
+			expect(shared).toMatchObject({
+				slope: 2,
+				intercept: -1024,
+				hounsfield: true,
+				voiFunction: "LINEAR_EXACT",
+				windows: [{ center: 0.4, width: 0.8, explanation: "LUNG" }],
+				pixelAspect: 2
+			})
+		})
+
+		it("takes each macro from one place: the root, the shared item, then the first frame's", () => {
+			const frames = sequence(PER_FRAME, [
+				[rescale("-1000", "3"), voi("1", "10", text(0x00281055, "LO", "FRAME"))],
+				[rescale("-2000", "4"), voi("2", "20")]
+			])
+
+			expect(pixelModule([ct, sequence(SHARED, [[rescale("-1024", "1")]]), frames])).toMatchObject({
+				slope: 1,
+				intercept: -1024,
+				windows: [{ center: 1, width: 10, explanation: "FRAME" }]
+			})
+			expect(
+				pixelModule([ct, text(0x00281052, "DS", "-5"), text(0x00281050, "DS", "7"), text(0x00281051, "DS", "70"), frames])
+			).toMatchObject({
+				slope: 1,
+				intercept: -5,
+				windows: [{ center: 7, width: 70, explanation: null }]
+			})
+			expect(pixelModule([ct, sequence(SHARED, []), sequence(PER_FRAME, [])])).toMatchObject({ slope: 1, intercept: 0, windows: [] })
+		})
+
+		it("calls CT values Hounsfield units unless groups give no rescale or its type says otherwise", () => {
+			expect(pixelModule([ct]).hounsfield).toBe(true)
+			expect(pixelModule([text(0x00080060, "CS", "MR")]).hounsfield).toBe(false)
+			expect(pixelModule([ct, sequence(SHARED, [[spacing]])]).hounsfield).toBe(false)
+			expect(pixelModule([ct, text(0x00281052, "DS", "0"), sequence(SHARED, [[spacing]])]).hounsfield).toBe(true)
+			expect(pixelModule([ct, sequence(SHARED, [[rescale("0", "1", text(0x00281054, "LO", "MGML"))]])]).hounsfield).toBe(false)
+			expect(pixelModule([ct, text(0x00281052, "DS", "0"), text(0x00281054, "LO", "HU")]).hounsfield).toBe(true)
+			expect(pixelModule([ct, text(0x00281052, "DS", "0"), text(0x00281054, "LO", "US")]).hounsfield).toBe(false)
+		})
+	})
+
 	it("refuses what is not DICOM", () => {
 		expect(() => readHeader(memorySource(new TextEncoder().encode("hello, world ".repeat(20))), { decodeBytes: DECODE })).toThrow(
 			expect.objectContaining({ reason: "notDicom" })
@@ -223,6 +336,35 @@ describe("the header", () => {
 		expect(() => readHeader(memorySource(file), { decodeBytes: file.length + 16 })).toThrow(
 			expect.objectContaining({ reason: "tooLarge" })
 		)
+	})
+
+	it("reads a deflated data set's elements from after its header, whatever its preamble holds", () => {
+		const tags = (file: Uint8Array) => {
+			const header = readHeader(memorySource(file), { decodeBytes: DECODE })
+
+			return tagLevel(header.dataSet, [], textOf(header.dataSet, null)).rows.map(row => [row.tag, row.value])
+		}
+		const plain = tags(ctFile(EXPLICIT_LE))
+		const file = ctFile(DEFLATED)
+		const deflated = plain.map(([tag, value]) => [tag, tag === "(0002,0010)" ? DEFLATED : value])
+
+		// The meta group's own length follows its transfer syntax's.
+		const comparable = (rows: (string | null | undefined)[][]) => rows.filter(([tag]) => tag !== "(0002,0000)")
+
+		expect(comparable(tags(file))).toEqual(comparable(deflated))
+
+		// A TIFF header in the preamble (a dual-personality file).
+		file.set([0x49, 0x49, 0x2a, 0, 0x08, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], 0)
+		expect(comparable(tags(file))).toEqual(comparable(deflated))
+	})
+
+	it("grows a deflated data set's prefix until Pixel Data's header", () => {
+		const file = ctFile(DEFLATED, [binary(0x00091010, "OB", new Uint8Array(1.5 * MIB))])
+		const header = readHeader(memorySource(file), { decodeBytes: DECODE })
+		const pixels = readPixelModule(header.dataSet, true).pixelData
+
+		expect(pixels?.length).toBe(12)
+		expect([...header.pixels.read(pixels?.offset ?? 0, 4)]).toEqual([0xfb, 0xff, 0, 0])
 	})
 
 	it("calls a header damaged at once when no longer prefix could mend it, rather than reading up to the cap", () => {
@@ -615,6 +757,28 @@ describe("the tags", () => {
 
 		expect(items.rows.map(row => row.item)).toEqual([1, 2])
 		expect(tagLevel(header.dataSet, [series?.index ?? -1, 1], decoder).rows[0]).toMatchObject({ tag: "(0020,000E)", value: "1.2.4" })
+	})
+
+	it("decodes a deflated file's text from a buffer TextDecoder takes: browsers refuse a resizable one", () => {
+		const decode = Reflect.get(TextDecoder.prototype, "decode")
+
+		vi.spyOn(TextDecoder.prototype, "decode").mockImplementation(function (this: TextDecoder, input, options) {
+			const buffer = ArrayBuffer.isView(input) ? input.buffer : input
+
+			if (buffer instanceof ArrayBuffer && buffer.resizable)
+				throw new TypeError("The provided ArrayBuffer value must not be resizable")
+
+			return decode.call(this, input, options)
+		})
+
+		const header = readHeader(memorySource(ctFile(DEFLATED)), { decodeBytes: DECODE })
+		const rootText = textOf(header.dataSet, null)
+		const rows = tagLevel(header.dataSet, [], rootText).rows
+		const name = rows.findIndex(row => row.tag === "(0010,0010)")
+
+		expect(rows[name]?.value).toBe("Doe^Jane")
+		expect(tagValue(header.dataSet, [name], rootText)).toBe("Doe^Jane")
+		expect(readPixelModule(header.dataSet, true).windows.map(window => window.explanation)).toEqual(["SOFT", "BONE"])
 	})
 
 	it("reads an implicit VR value whose dictionary entry allows US or SS by Pixel Representation", () => {
