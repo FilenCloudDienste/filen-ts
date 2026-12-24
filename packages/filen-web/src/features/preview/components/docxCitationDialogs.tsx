@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type SubmitEvent } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, type SubmitEvent } from "react"
 import { useTranslation } from "react-i18next"
 import {
 	DOCX_SOURCE_TYPES,
@@ -19,6 +19,7 @@ import {
 } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { DocxChoiceField, DocxPickRows } from "@/features/preview/components/docxFields"
+import { readTextFileDetected } from "@/features/preview/lib/encodingGuess"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -33,7 +34,8 @@ import type { PreviewKey } from "@/lib/i18n"
 export interface DocxCitationDialogProps {
 	editor: PagedEditor
 	enabled: (type: "citation.insert" | "merge.insertField" | "merge.recipients" | "merge.preview") => boolean
-	run: (value: object) => boolean
+	// `keepFocus`: the dialog stays open after the command, so the document does not take the focus.
+	run: (value: object, options?: { keepFocus?: boolean }) => boolean
 	close: () => void
 }
 
@@ -421,6 +423,8 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 	const [error, setError] = useState(false)
 	const [reading, setReading] = useState(false)
 	const fileId = useId()
+	const fileRef = useRef<HTMLInputElement | null>(null)
+	const doneRef = useRef<HTMLButtonElement | null>(null)
 
 	const take = async (file: File | undefined): Promise<void> => {
 		if (file === undefined) {
@@ -441,7 +445,7 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 		let text: string
 
 		try {
-			text = await file.text()
+			text = (await readTextFileDetected(new Uint8Array(await file.arrayBuffer()))).text
 		} catch {
 			setError(true)
 
@@ -450,13 +454,15 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 			setReading(false)
 		}
 
-		if (!run({ type: "merge.recipients", text })) {
+		if (!run({ type: "merge.recipients", text }, { keepFocus: true })) {
 			setError(true)
 
 			return
 		}
 
 		setRecipients(mergeRecipients(context))
+		// The file input lost the focus while it was disabled for the read.
+		doneRef.current?.focus()
 	}
 
 	return (
@@ -476,6 +482,7 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 				<Field>
 					<FieldLabel htmlFor={fileId}>{t("previewDocxRecipientsFile")}</FieldLabel>
 					<Input
+						ref={fileRef}
 						id={fileId}
 						type="file"
 						accept=".csv,.txt,.tsv,text/csv,text/plain,text/tab-separated-values"
@@ -503,8 +510,10 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 							variant="outline"
 							disabled={!enabled("merge.recipients")}
 							onClick={() => {
-								if (run({ type: "merge.recipients", text: "" })) {
+								if (run({ type: "merge.recipients", text: "" }, { keepFocus: true })) {
 									setRecipients(undefined)
+									// This button goes with the list.
+									fileRef.current?.focus()
 								}
 							}}
 						>
@@ -512,6 +521,7 @@ export function DocxRecipientsDialog({ editor, enabled, run, close }: DocxCitati
 						</Button>
 					)}
 					<Button
+						ref={doneRef}
 						onClick={() => {
 							close()
 						}}
@@ -530,11 +540,27 @@ export function DocxMergePreviewDialog({ editor, enabled, run, close }: DocxCita
 	const [count] = useState(() => mergeRecipients(context)?.records.length ?? 0)
 	const [record, setRecord] = useState(() => mergeRecord(context))
 	const previewId = useId()
+	const previousRef = useRef<HTMLButtonElement | null>(null)
+	const nextRef = useRef<HTMLButtonElement | null>(null)
 	const show = (next: number): void => {
-		if (run({ type: "merge.preview", record: next })) {
+		if (run({ type: "merge.preview", record: next }, { keepFocus: true })) {
 			setRecord(next)
 		}
 	}
+
+	// A step to either end disables the button that made it: the focus goes to the other one.
+	useLayoutEffect(() => {
+		const previous = previousRef.current
+		const next = nextRef.current
+		const focused = document.activeElement
+
+		if (previous?.disabled === true && focused === previous) {
+			next?.focus()
+		} else if (next?.disabled === true && focused === next) {
+			previous?.focus()
+		}
+	}, [record])
+
 	const on = record >= 0
 	const usable = enabled("merge.preview") && count > 0
 
@@ -565,6 +591,7 @@ export function DocxMergePreviewDialog({ editor, enabled, run, close }: DocxCita
 				</Field>
 				<div className="flex items-center justify-between gap-2">
 					<Button
+						ref={previousRef}
 						variant="outline"
 						disabled={!usable || !on || record === 0}
 						onClick={() => {
@@ -580,6 +607,7 @@ export function DocxMergePreviewDialog({ editor, enabled, run, close }: DocxCita
 						{on ? t("previewDocxMergePreviewRecord", { record: record + 1, count }) : t("previewDocxMergePreviewNames")}
 					</span>
 					<Button
+						ref={nextRef}
 						variant="outline"
 						disabled={!usable || !on || record >= count - 1}
 						onClick={() => {

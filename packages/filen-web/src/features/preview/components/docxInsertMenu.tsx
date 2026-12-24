@@ -408,7 +408,7 @@ export function SmartArtMenu(props: DocxCommandProps) {
 					off={off}
 					onPick={uniqueId => {
 						props.requestInput("smartArt.insert", uniqueId)
-						focus.ran()
+						focus.kept()
 					}}
 				/>
 			</DropdownMenuContent>

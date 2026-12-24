@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next"
 import { compareOutcome, compareTextParagraphs, type CompareOutcome } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { docxConvert } from "@/features/preview/lib/docxEngine"
+import { readTextFileDetected } from "@/features/preview/lib/encodingGuess"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
@@ -47,14 +48,14 @@ async function revisedParagraphs(file: File, signal: AbortSignal): Promise<reado
 		return undefined
 	}
 
-	if (kind === "txt") {
-		return compareTextParagraphs(await file.text())
-	}
-
 	const bytes = new Uint8Array(await file.arrayBuffer())
 
 	if (signal.aborted) {
 		return undefined
+	}
+
+	if (kind === "txt") {
+		return compareTextParagraphs((await readTextFileDetected(bytes)).text)
 	}
 
 	const read = await docxConvert.paragraphs(bytes, kind, { owned: true, signal })

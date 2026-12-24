@@ -23,6 +23,10 @@ vi.mock("@/features/preview/lib/docxEngine", () => ({
 	docxConvert: { paragraphs: reads.paragraphs }
 }))
 
+vi.mock("@filen/encoding-detect", () => ({
+	EncodingDetector: { instantiate: () => Promise.resolve({ guess: () => "windows-1252" }) }
+}))
+
 vi.mock("@filen/office/core/docx/edit", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/edit")>("@filen/office/core/docx/edit")),
 	compareOutcome: () => reads.outcome
@@ -33,12 +37,12 @@ vi.mock("@filen/office/core/docx/edit", async () => ({
 
 const editor = { body: { session: {} } } as unknown as PagedEditor
 
-function choose(name: string, text: string): void {
+function choose(name: string, content: string | Uint8Array<ArrayBuffer>): void {
 	const input = document.querySelector<HTMLInputElement>('input[type="file"]')
 
 	if (input === null) throw new Error("no file input")
 
-	fireEvent.change(input, { target: { files: [new File([text], name)] } })
+	fireEvent.change(input, { target: { files: [new File([content], name)] } })
 }
 
 describe("DocxCompareDialog", () => {
@@ -46,6 +50,7 @@ describe("DocxCompareDialog", () => {
 		cleanup()
 		reads.outcome = "changes"
 		reads.paragraphs.mockClear()
+		vi.unstubAllGlobals()
 	})
 
 	it("reads a revised document in the document worker, and ends the read when closed", async () => {
@@ -117,6 +122,30 @@ describe("DocxCompareDialog", () => {
 			expect(close).toHaveBeenCalled()
 		})
 		expect(run).toHaveBeenCalledWith({ type: "review.compare", paragraphs: ["One", "Two"] })
+	})
+
+	it.each([
+		["UTF-16", new Uint8Array(Uint16Array.from("\ufeffCaf\u00e9 costs\r\nplain line", char => char.charCodeAt(0)).buffer)],
+		["a codepage", Uint8Array.from("Caf\u00e9 costs\r\nplain line", char => char.charCodeAt(0))]
+	])("reads a plain text version in %s", async (_name, bytes) => {
+		vi.stubGlobal("fetch", () => Promise.resolve(new Response()))
+		vi.stubGlobal("WebAssembly", { ...WebAssembly, compileStreaming: () => Promise.resolve({}) })
+
+		const run = vi.fn(() => true)
+
+		render(
+			<DocxCompareDialog
+				editor={editor}
+				enabled
+				run={run}
+				close={vi.fn()}
+			/>
+		)
+		choose("revised.txt", bytes)
+
+		await waitFor(() => {
+			expect(run).toHaveBeenCalledWith({ type: "review.compare", paragraphs: ["Café costs", "plain line"] })
+		})
 	})
 
 	it("says when the texts are the same", async () => {
