@@ -3,6 +3,7 @@ import { isValidElement, type ReactNode } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
 import type { MacroFinding } from "@filen/office/core/macros/lang/bytecode"
+import type { MacroRunResult } from "@filen/office/core/macros/lang/vm"
 import type { MacroEventBinding } from "@filen/office/core/macros/types"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
 import type { MacroBannerProps } from "@/features/office/macros/macroBanner"
@@ -15,6 +16,7 @@ import {
 	type MacroDocumentOptions,
 	type MacroDocumentRead
 } from "@/features/office/macros/useMacroDocument"
+import type { MacroRunNotice } from "@/features/office/macros/runController"
 import { RunMacroDialog, type RunMacroDialogProps } from "@/features/office/macros/runMacroDialog"
 import { preview } from "@/locales/en/preview"
 
@@ -25,14 +27,16 @@ import { preview } from "@/locales/en/preview"
 const mocks = vi.hoisted(() => ({
 	inspect: vi.fn(),
 	findRefusals: vi.fn(),
+	toast: vi.fn(),
 	toastError: vi.fn(),
+	controllerOptions: vi.fn(),
 	saved: vi.fn(),
 	opened: vi.fn()
 }))
 
 const DIGEST = "a".repeat(64)
 
-vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: mocks.toastError }) }))
+vi.mock("sonner", () => ({ toast: Object.assign(mocks.toast, { error: mocks.toastError }) }))
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock("@/features/office/macros/inspect", () => ({ inspectMacrosInWorker: mocks.inspect }))
 vi.mock("@/features/office/macros/findings", () => ({
@@ -49,6 +53,9 @@ vi.mock("@/features/office/macros/sandboxHost", () => ({
 vi.mock("@/features/office/macros/runController", async () => ({
 	...(await vi.importActual<typeof import("@/features/office/macros/runController")>("@/features/office/macros/runController")),
 	MacroRunController: class {
+		constructor(options: unknown) {
+			mocks.controllerOptions(options)
+		}
 		readonly subscribe = () => () => undefined
 		readonly getSnapshot = () => IDLE_RUN
 		blockedReason(): undefined {
@@ -376,6 +383,60 @@ describe("the Run list of a readable project", () => {
 		if (!isValidElement<RunMacroDialogProps>(list)) throw new Error("no Run list")
 
 		expect(list.props.events).toBe(events)
+	})
+})
+
+describe("the notice of a run that left nothing to keep", () => {
+	async function notify(): Promise<(notice: MacroRunNotice) => void> {
+		mocks.inspect.mockResolvedValue({
+			...PROJECT,
+			project: { readable: true, language: "vba", name: "VBAProject", modules: [], scripts: [], events: [] }
+		})
+		mocks.controllerOptions.mockReset()
+
+		const { result } = renderHook(() =>
+			useMacroDocument({
+				...options(() => Promise.resolve(BYTES), null),
+				adapter: {} as unknown as MacroDocumentOptions["adapter"]
+			})
+		)
+
+		await inspected(result)
+
+		const created = mocks.controllerOptions.mock.lastCall?.[0] as { readonly onNotice: (notice: MacroRunNotice) => void } | undefined
+
+		if (created === undefined) throw new Error("no controller")
+
+		mocks.toast.mockReset()
+		mocks.toastError.mockReset()
+
+		return created.onNotice
+	}
+
+	const finished = (outcome: MacroRunResult["outcome"], refused: boolean): MacroRunNotice => ({
+		kind: "finished",
+		result: { outcome, refusals: [] } as unknown as MacroRunResult,
+		tooLarge: false,
+		refused
+	})
+
+	it.each(["done", "error", "terminated"] as const)(
+		"is an error when the document refused the changes, though the run ended %s",
+		async outcome => {
+			const onNotice = await notify()
+
+			onNotice(finished(outcome, true))
+			expect(mocks.toastError.mock.calls).toEqual([[preview.previewOfficeMacroOutcomeRefused]])
+			expect(mocks.toast).not.toHaveBeenCalled()
+		}
+	)
+
+	it("is the run's outcome when it changed nothing", async () => {
+		const onNotice = await notify()
+
+		onNotice(finished("done", false))
+		expect(mocks.toast).toHaveBeenCalledTimes(1)
+		expect(mocks.toastError).not.toHaveBeenCalled()
 	})
 })
 

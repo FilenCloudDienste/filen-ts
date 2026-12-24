@@ -116,8 +116,9 @@ export interface MacroRunSandbox {
 // How the host's history group closed.
 // - "changed": committed as one undo step that changed the document;
 // - "unchanged": nothing changed (or nothing was left after a rollback the controller asked for);
-// - "tooLarge": the step outgrew the history budget, and the adapter rolled it back.
-export type MacroGroupEnd = "changed" | "unchanged" | "tooLarge"
+// - "tooLarge": the step outgrew the history budget, and the adapter rolled it back;
+// - "refused": the document took none of the run's changes at the commit, and is as it was before the run.
+export type MacroGroupEnd = "changed" | "unchanged" | "tooLarge" | "refused"
 
 interface MacroHostAdapterBase {
 	// The run's init: the selection and active sheet at run start, the file name. `caller` is the clicked shape's name.
@@ -207,10 +208,14 @@ export const MACRO_TRIGGER_MESSAGES: Readonly<Record<Exclude<MacroTriggerRefusal
 
 export const MACRO_TOO_LARGE_MESSAGE: PreviewKey = "previewOfficeMacroOutcomeTooLarge"
 
+export const MACRO_REFUSED_MESSAGE: PreviewKey = "previewOfficeMacroOutcomeRefused"
+
 export type MacroRunNotice =
+	// A trigger that started nothing.
 	| { readonly kind: "refused"; readonly reason: Exclude<MacroTriggerRefusal, "disabled">; readonly message: PreviewKey }
-	// A run that left nothing to keep: it changed nothing, or its changes were too large to undo and were rolled back.
-	| { readonly kind: "finished"; readonly result: MacroRunResult; readonly tooLarge: boolean }
+	// A run that left nothing to keep: it changed nothing, or its changes were too large to undo and were rolled back
+	// (`tooLarge`), or the document refused them (`refused`).
+	| { readonly kind: "finished"; readonly result: MacroRunResult; readonly tooLarge: boolean; readonly refused: boolean }
 
 export type MacroStartOutcome = "started" | "confirm" | MacroTriggerRefusal
 
@@ -804,7 +809,7 @@ export class MacroRunController {
 
 		this.resumeAutosave()
 		this.set(IDLE)
-		this.notice({ kind: "finished", result, tooLarge: rollback || end === "tooLarge" })
+		this.notice({ kind: "finished", result, tooLarge: rollback || end === "tooLarge", refused: end === "refused" })
 	}
 
 	private resumeAutosave(): void {

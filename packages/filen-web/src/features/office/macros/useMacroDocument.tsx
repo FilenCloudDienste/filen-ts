@@ -19,6 +19,7 @@ import { MacroRunOutcome, MacroRunPrompt } from "@/features/office/macros/macroR
 import { macroBannerModel, macroRefusalSummary, type MacroBannerConsent } from "@/features/office/macros/macroUi.logic"
 import {
 	followMacroConsent,
+	MACRO_REFUSED_MESSAGE,
 	MACRO_TOO_LARGE_MESSAGE,
 	MACRO_TRIGGER_MESSAGES,
 	MacroRunController,
@@ -116,6 +117,13 @@ function notice(notice: MacroRunNotice): void {
 
 	if (notice.kind === "refused") {
 		toast.error(t(notice.message))
+
+		return
+	}
+
+	// Whatever the run's own outcome: nothing it did is in the document.
+	if (notice.refused) {
+		toast.error(t(MACRO_REFUSED_MESSAGE))
 
 		return
 	}

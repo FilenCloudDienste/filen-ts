@@ -156,6 +156,8 @@ export const previewOfficeMacros = {
 	previewOfficeMacroOutcomeInternal: "This macro was stopped by an internal error.",
 	/** Macro run — outcome: the run was rolled back */
 	previewOfficeMacroOutcomeTooLarge: "This macro was stopped: its changes are too large to undo, so they were undone",
+	/** Toast — the document refused all of a run's changes when the run ended */
+	previewOfficeMacroOutcomeRefused: "The macro's changes could not be applied, so the document was not changed.",
 	/** Macro run — where the error happened, after the outcome; keep the <name/> tag (the module and procedure) */
 	previewOfficeMacroErrorIn: "(in <name/>)",
 	/** Macro run — where the error happened, after the outcome; keep the <name/> tag (the module and procedure); {{line}} is the line number */

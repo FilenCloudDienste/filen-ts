@@ -173,9 +173,42 @@ describe("the Word macro host", () => {
 		await settle(adapter.docx.replace({ from: 0, to: 0, text: "x" }, signal))
 		host.attach(fakeEditor(other))
 		expect(await settle(adapter.docx.replace({ from: 0, to: 0, text: "y" }, signal))).toBeInstanceOf(MacroBridgeRefusal)
-		expect(await adapter.endGroup("commit")).toBe("unchanged")
+		// The write is lost with the editor it was made on.
+		expect(await adapter.endGroup("commit")).toBe("refused")
 		expect(textOf(session)).toBe(before)
 		expect(textOf(other)).toBe(before)
+
+		// A rollback asked for loses nothing, nor does a run that wrote nothing.
+		adapter.beginGroup(() => undefined)
+		await settle(adapter.docx.replace({ from: 0, to: 0, text: "x" }, signal))
+		host.attach(fakeEditor(session))
+		expect(await adapter.endGroup("rollback")).toBe("unchanged")
+
+		adapter.beginGroup(() => undefined)
+		host.attach(fakeEditor(other))
+		expect(await adapter.endGroup("commit")).toBe("unchanged")
+	})
+
+	it("reports a run the document refused as a whole, with nothing applied and nothing to undo", async () => {
+		const session = await openSession()
+		const host = new DocxMacroHost()
+		const before = textOf(session)
+
+		host.attach(fakeEditor(session))
+
+		const { adapter } = host
+
+		if (adapter.kind !== "docx") throw new Error("not the docx adapter")
+
+		adapter.beginGroup(() => undefined)
+		expect(await settle(adapter.docx.replace({ from: 0, to: 0, text: "x" }, signal))).not.toBeInstanceOf(MacroBridgeRefusal)
+
+		const dispatch = vi.spyOn(session, "dispatch").mockReturnValueOnce(false)
+
+		expect(await adapter.endGroup("commit")).toBe("refused")
+		expect(dispatch).toHaveBeenCalledTimes(1)
+		expect(textOf(session)).toBe(before)
+		await expect(adapter.undoRun()).rejects.toThrow()
 	})
 
 	it("passes autosave, chrome, focus and [Keep changes] to the editor's hooks", async () => {

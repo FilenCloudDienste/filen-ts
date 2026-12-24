@@ -176,9 +176,16 @@ export class DocxMacroHost {
 		}
 
 		if (action === "rollback" || run.editor !== this.editor) {
+			// Read before the abandon, which drops the changes.
+			const lost = action === "commit" && run.bridge.changed
+
 			run.bridge.abandon()
 
-			return run.bridge.overflowed ? "tooLarge" : "unchanged"
+			if (run.bridge.overflowed) {
+				return "tooLarge"
+			}
+
+			return lost ? "refused" : "unchanged"
 		}
 
 		const outcome = run.bridge.end()
@@ -193,7 +200,7 @@ export class DocxMacroHost {
 			case "refused":
 				log.warn("docx", "the document refused a macro run's changes as a whole")
 
-				return "unchanged"
+				return "refused"
 			case "unchanged":
 				return "unchanged"
 		}

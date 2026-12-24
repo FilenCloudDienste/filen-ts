@@ -441,6 +441,20 @@ describe("MacroRunController: autosave and the post-run prompt", () => {
 		expect(notices).toEqual([expect.objectContaining({ kind: "finished", tooLarge: false })])
 	})
 
+	it("reports a run whose changes the document refused, with no prompt, and resumes autosave", async () => {
+		const { events, sandbox, fake, notices, controller } = setup()
+
+		fake.groupEnd = "refused"
+		controller.runFromList(FILL)
+		sandbox.end()
+		await flush()
+
+		expect(controller.getSnapshot().phase).toBe("idle")
+		expect(controller.awaitingAnswer).toBe(false)
+		expect(events.at(-1)).toBe("autosave.resume")
+		expect(notices).toEqual([expect.objectContaining({ kind: "finished", tooLarge: false, refused: true })])
+	})
+
 	it("commits a stopped run's partial changes as one step and shows the prompt", async () => {
 		const { events, sandbox, controller } = setup()
 
