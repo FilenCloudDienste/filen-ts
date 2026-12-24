@@ -76,6 +76,9 @@ class Auth {
 	private logoutPromise: Promise<void> | null = null
 	private passwordChangesInFlight = 0
 	private passwordChangeSettledAt = 0
+	private passwordChangesStarted = 0
+	private passwordChangeWaiters: (() => void)[] = []
+	private sessionProbe: Promise<SessionProbeOutcome> | null = null
 	private clientsReadyResolve: (() => void) | null = null
 	private clientsReady: Promise<void> = new Promise(resolve => {
 		this.clientsReadyResolve = resolve
@@ -454,6 +457,7 @@ class Auth {
 		const { authedSdkClient } = await this.getSdkClients()
 
 		this.passwordChangesInFlight++
+		this.passwordChangesStarted++
 
 		try {
 			let changeError: unknown = null
@@ -484,6 +488,12 @@ class Auth {
 		} finally {
 			this.passwordChangesInFlight--
 			this.passwordChangeSettledAt = Date.now()
+
+			if (this.passwordChangesInFlight === 0) {
+				for (const resolve of this.passwordChangeWaiters.splice(0)) {
+					resolve()
+				}
+			}
 		}
 	}
 
@@ -507,8 +517,35 @@ class Auth {
 	/**
 	 * One cheap authenticated read (a single request, nothing to decrypt) telling whether the server still
 	 * accepts this session's API key. "unknown" when it could not tell: offline, timed out, signing out.
+	 * One request for everyone asking at the same time.
 	 */
-	public async probeSession(): Promise<SessionProbeOutcome> {
+	public probeSession(): Promise<SessionProbeOutcome> {
+		this.sessionProbe ??= this.probeOutsidePasswordChange().finally(() => {
+			this.sessionProbe = null
+		})
+
+		return this.sessionProbe
+	}
+
+	// The server revokes the old key before a password change made here gets the new one, so a request sent
+	// meanwhile is refused although the session goes on. An answer that overlapped a change says nothing about
+	// the key held after it, so it is asked for again.
+	private async probeOutsidePasswordChange(): Promise<SessionProbeOutcome> {
+		for (;;) {
+			while (this.passwordChangesInFlight > 0) {
+				await new Promise<void>(resolve => this.passwordChangeWaiters.push(resolve))
+			}
+
+			const changesStarted = this.passwordChangesStarted
+			const outcome = await this.sendSessionProbe()
+
+			if (changesStarted === this.passwordChangesStarted) {
+				return outcome
+			}
+		}
+	}
+
+	private async sendSessionProbe(): Promise<SessionProbeOutcome> {
 		const client = this.authedClient
 
 		if (this.logoutPromise || !client) {

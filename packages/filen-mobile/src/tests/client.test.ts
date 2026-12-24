@@ -7,6 +7,7 @@ const {
 	mockIsTlsVerificationError,
 	mockUnwrapSdkError,
 	mockLogout,
+	mockProbeSession,
 	mockAlertsError,
 	mockIsOnline,
 	mockSetQueryData,
@@ -19,6 +20,7 @@ const {
 	mockIsTlsVerificationError: vi.fn().mockReturnValue(false),
 	mockUnwrapSdkError: vi.fn().mockReturnValue(null),
 	mockLogout: vi.fn().mockResolvedValue(undefined),
+	mockProbeSession: vi.fn().mockResolvedValue("ended"),
 	mockAlertsError: vi.fn(),
 	mockIsOnline: vi.fn().mockReturnValue(true),
 	mockSetQueryData: vi.fn(),
@@ -66,7 +68,8 @@ vi.mock("@/lib/reachability", () => ({
 
 vi.mock("@/lib/auth", () => ({
 	default: {
-		logout: mockLogout
+		logout: mockLogout,
+		probeSession: mockProbeSession
 	}
 }))
 
@@ -438,6 +441,7 @@ describe("QueryCache onError sink", () => {
 		mockUnwrapSdkError.mockReset().mockReturnValue(null)
 		mockIsOnline.mockReset().mockReturnValue(true)
 		mockLogout.mockReset().mockResolvedValue(undefined)
+		mockProbeSession.mockReset().mockResolvedValue("ended")
 		mockAlertsError.mockReset()
 		mockRequestProbe.mockReset()
 	})
@@ -492,16 +496,18 @@ describe("QueryCache onError sink", () => {
 		expect(mockAlertsError).not.toHaveBeenCalled()
 	})
 
-	it("calls auth.logout (once) for an online Unauthenticated error", async () => {
+	it("calls auth.logout (once) for an online Unauthenticated error the session check confirms", async () => {
 		mockUnwrapSdkError.mockReturnValue({ kind: () => ErrorKind.Unauthenticated })
 		mockIsOnline.mockReturnValue(true)
 
 		const onError = await getOnError()
 		onError(new Error("unauth"), { queryKey: ["k"] })
 
-		await Promise.resolve()
+		expect(mockLogout).not.toHaveBeenCalled()
 
-		expect(mockLogout).toHaveBeenCalledTimes(1)
+		await vi.waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1))
+
+		expect(mockProbeSession).toHaveBeenCalledTimes(1)
 		expect(mockAlertsError).not.toHaveBeenCalled()
 	})
 

@@ -9,6 +9,8 @@ import { type NoteHistory } from "@/types"
 
 export const BASE_QUERY_KEY = "useNoteHistoryQuery"
 
+const HISTORY_GC_TIME = 5 * 60 * 1000
+
 export type UseNoteHistoryQueryParams = {
 	uuid: string
 }
@@ -53,6 +55,8 @@ export function useNoteHistoryQuery(
 	options?: Omit<UseQueryOptions, "queryKey" | "queryFn">
 ): UseQueryResult<Awaited<ReturnType<typeof fetchData>>, Error> {
 	const query = useQuery({
+		// Every version with its full content, up to tens of MB: kept only long enough to reopen it.
+		gcTime: HISTORY_GC_TIME,
 		...options,
 		queryKey: noteHistoryQueryKey(params),
 		queryFn: ({ signal }) =>

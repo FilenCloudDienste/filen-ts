@@ -91,3 +91,35 @@ describe("a history read that lands after a restore made meanwhile", () => {
 		expect(await restoreDuringRead([newest, restored, later])).toEqual([newest, restored, later])
 	})
 })
+
+describe("a history nobody shows any more", () => {
+	// Tens of MB for a long, much-edited note, while the app keeps every other query.
+	it("does not stay in memory for the whole session", async () => {
+		const queryKey = noteHistoryQueryKey({ uuid: note.uuid })
+		const defaults = queryClient.getDefaultOptions()
+
+		queryClient.setDefaultOptions({ queries: { ...defaults.queries, gcTime: Infinity } })
+
+		try {
+			notesQueryUpdate({ updater: [note] })
+			sdk.getNoteHistory.mockResolvedValueOnce([old, newest])
+
+			const { result, unmount } = renderHook(() => useNoteHistoryQuery({ uuid: note.uuid }), {
+				wrapper: ({ children }: { children: ReactNode }) => (
+					<QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+				)
+			})
+
+			await waitFor(() => expect(result.current.data).toHaveLength(2))
+
+			vi.useFakeTimers()
+			unmount()
+			vi.advanceTimersByTime(10 * 60 * 1000)
+
+			expect(queryClient.getQueryData(queryKey)).toBeUndefined()
+		} finally {
+			vi.useRealTimers()
+			queryClient.setDefaultOptions(defaults)
+		}
+	})
+})

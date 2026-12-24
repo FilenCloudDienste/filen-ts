@@ -310,3 +310,135 @@ describe("hardening — persist gate skips writes for unchanged data", () => {
 		expect(mockDb.executeBatch).toHaveBeenCalledTimes(3)
 	})
 })
+
+// ---------------------------------------------------------------------------
+// A write that keeps failing (no free storage): every attempt serializes the whole batch again.
+// ---------------------------------------------------------------------------
+
+describe("hardening — backoff while batches keep failing", () => {
+	let start = 0
+	let attempts: number[] = []
+	let fail = true
+
+	// Seconds since the first write, one entry per attempted batch.
+	function failingDb() {
+		start = performance.now()
+		attempts = []
+		fail = true
+
+		mockDb.executeBatch.mockImplementation(async () => {
+			attempts.push(Math.round((performance.now() - start) / 1000))
+
+			if (fail) {
+				throw new Error("database or disk is full")
+			}
+
+			return { rowsAffected: 1 }
+		})
+	}
+
+	beforeEach(() => {
+		failingDb()
+	})
+
+	afterEach(() => {
+		mockDb.executeBatch.mockReset().mockResolvedValue({ rowsAffected: 0 })
+	})
+
+	it("retries after 1 s, then doubles up to 30 s", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		await vi.advanceTimersByTimeAsync(100_000)
+
+		expect(attempts).toEqual([1, 2, 4, 8, 16, 32, 62, 92])
+	})
+
+	it("neither hurries nor delays the retry for mutations made meanwhile", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		for (let i = 0; i < 70; i++) {
+			await vi.advanceTimersByTimeAsync(500)
+
+			// The first write settles before the updates start: they would extend its own debounce.
+			if (i > 1) {
+				persister.setItem(`q-${i % 5}`, { state: i })
+			}
+		}
+
+		expect(attempts).toEqual([1, 2, 4, 8, 16, 32])
+	})
+
+	it("goes back to the normal debounce after a success", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		await vi.advanceTimersByTimeAsync(9_000)
+
+		fail = false
+
+		await vi.advanceTimersByTimeAsync(11_000)
+
+		expect(attempts).toEqual([1, 2, 4, 8, 16])
+
+		// t=20: written after one debounce, and a new failure starts at 1 s again.
+		fail = true
+		persister.setItem("q", { state: 2 })
+
+		await vi.advanceTimersByTimeAsync(4_500)
+
+		expect(attempts).toEqual([1, 2, 4, 8, 16, 21, 22, 24])
+	})
+
+	it("flushNow writes at once, and its success ends the backoff", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		await vi.advanceTimersByTimeAsync(10_000)
+
+		fail = false
+
+		await persister.flushNow()
+
+		persister.setItem("q", { state: 2 })
+
+		await vi.advanceTimersByTimeAsync(5_000)
+
+		expect(attempts).toEqual([1, 2, 4, 8, 10, 11])
+	})
+
+	it("counts a failed flushNow as one more failure", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		await persister.flushNow()
+		await persister.flushNow()
+		await persister.flushNow()
+
+		// The fourth attempt waits out the third delay.
+		await vi.advanceTimersByTimeAsync(5_000)
+
+		expect(attempts).toEqual([0, 0, 0, 4])
+	})
+
+	it("clear() ends the backoff", async () => {
+		const persister = new QueryPersisterKv()
+
+		persister.setItem("q", { state: 1 })
+
+		await vi.advanceTimersByTimeAsync(9_000)
+
+		persister.clear()
+		persister.setItem("q", { state: 2 })
+
+		await vi.advanceTimersByTimeAsync(2_500)
+
+		expect(attempts).toEqual([1, 2, 4, 8, 10, 11])
+	})
+})

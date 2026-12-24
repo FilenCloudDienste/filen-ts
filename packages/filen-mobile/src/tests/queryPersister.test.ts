@@ -338,14 +338,46 @@ describe("QueryPersisterKv", () => {
 
 			const deletes = mockDb.execute.mock.calls.filter(call => String(call[0]).startsWith("DELETE FROM kv"))
 
-			expect(deletes).toHaveLength(1)
-			// ';' is ':' + 1 — the exclusive upper bound that stops at the end of the v1 namespace.
-			expect(deletes[0]?.[1]).toEqual(["reactQuery_v1:", "reactQuery_v1;"])
+			// The retired query's range (its own test below) and the superseded version's. ';' is ':' + 1, the
+			// exclusive upper bound that stops at the end of the v1 namespace.
+			expect(deletes.map(call => call[1])).toEqual([
+				[expect.stringContaining("useDriveItemStoredOfflineQuery"), expect.any(String)],
+				["reactQuery_v1:", "reactQuery_v1;"]
+			])
 
 			const bounds = deletes.flatMap(call => call[1] as string[])
 
 			expect(bounds.some(bound => bound.startsWith("cameraUpload"))).toBe(false)
 			expect(bounds).not.toContain(`${QUERY_CLIENT_PERSISTER_PREFIX}:`)
+		})
+
+		it("deletes the rows of the retired per-item offline query before loading anything", async () => {
+			const rowKey = (queryKey: unknown[]) => `${QUERY_CLIENT_PERSISTER_PREFIX}-${serialize(queryKey)}`
+			const retired = ["a", "b", "c"].map(uuid => rowKey(["useDriveItemStoredOfflineQuery", { type: "file", uuid }]))
+			const live = [
+				rowKey(["useDriveItemsQuery", { path: { type: "drive", uuid: null } }]),
+				rowKey(["useDriveItemVersionsQuery", { uuid: "a" }])
+			]
+
+			for (const key of [...retired, ...live]) {
+				seedKvStore(key, { queryKey: [], state: { data: true, dataUpdatedAt: 1 } })
+			}
+
+			const kv = new QueryPersisterKv()
+			await kv.restore()
+
+			expect(kv.keys().sort()).toEqual([...live].sort())
+			expect([...kvStore.keys()].sort()).toEqual(live.map(kvKey).sort())
+		})
+
+		it("restores every row when the retired rows cannot be deleted", async () => {
+			seedKvStore("query-1", "value-1")
+			mockDb.execute.mockRejectedValue(new Error("disk I/O error"))
+
+			const kv = new QueryPersisterKv()
+			await kv.restore()
+
+			expect(kv.getItem("query-1")).toBe("value-1")
 		})
 
 		it("handles empty SQLite gracefully", async () => {
@@ -1119,7 +1151,8 @@ describe("shouldPersistQuery()", () => {
 			"useCameraUploadAlbumsQuery",
 			"useLocalAuthenticationQuery",
 			"useCacheSizes",
-			"useFileProviderCacheBudget"
+			"useFileProviderCacheBudget",
+			"useNoteHistoryQuery"
 		]
 
 		for (const key of uncachedKeys) {
@@ -1227,6 +1260,18 @@ describe("restoreQueries()", () => {
 		await restoreQueries()
 
 		expect(queryClient.setQueryData).not.toHaveBeenCalled()
+	})
+
+	it("deletes a note history row written by an older build instead of loading it", async () => {
+		makePersistedQuery({ key: "history-q", queryKey: ["useNoteHistoryQuery", { uuid: "note-a" }] })
+
+		await restoreQueries()
+
+		expect(queryClient.setQueryData).not.toHaveBeenCalled()
+
+		await flushDebounce()
+
+		expect(kvStore.has(kvKey("history-q"))).toBe(false)
 	})
 
 	it("passes the correct queryKey and data to setQueryData", async () => {

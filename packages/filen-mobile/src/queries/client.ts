@@ -37,6 +37,9 @@ export const QUERY_CLIENT_CACHE_TIME = 86400 * 365 * 1000
 
 const PERSIST_DEBOUNCE = 1000
 const PERSIST_CHUNK_SIZE = 100
+// Every attempt serializes the whole batch again, so a failure that lasts (no free storage) is retried after
+// PERSIST_DEBOUNCE first, then doubling up to this.
+const PERSIST_RETRY_MAX_MS = 30 * 1000
 // How far the stored `dataUpdatedAt` may lag reality while unchanged rows are skipped (see
 // canSkipPersist). Far inside QUERY_CLIENT_CACHE_TIME, so the restore-time eviction clock can never
 // fire on a row that is still being viewed.
@@ -63,6 +66,8 @@ const LARGE_ROW_MIN_INTERVAL_MS = 30 * 1000
 // fail for different reasons — row bytes versus row count.
 const SLOW_RESTORE_WARN_MS = 1500
 const SLOW_REPLAY_WARN_MS = 1000
+// Builds up to 4.0.18 kept one row per offline item under this query. Nothing reads them any more.
+const RETIRED_ROWS_PREFIX = `${QUERY_CLIENT_PERSISTER_PREFIX}:${QUERY_CLIENT_PERSISTER_PREFIX}-["useDriveItemStoredOfflineQuery"`
 
 /**
  * The two persisted fields a skip decision depends on, or null when the value is not shaped like a
@@ -103,7 +108,9 @@ const UNCACHED_QUERY_KEYS = new Map<string, true>([
 	["useCacheSizes", true],
 	["useFileProviderCacheBudget", true],
 	["useRegisterCheck", true],
-	["useLinkOwnedQuery", true]
+	["useLinkOwnedQuery", true],
+	// The full content of every version of a note, and only shown online.
+	["useNoteHistoryQuery", true]
 ])
 
 // Hoisted .some predicates — shouldPersistQuery runs per persisted row at restore and
@@ -149,6 +156,40 @@ export function preserveArrayIdentity<T>(prev: T[], next: T[]): T[] {
 	}
 
 	return prev
+}
+
+// A key part without what opens a public link: the link key and password of a linked listing, and the message URLs of a
+// link preview (the key is in their fragment).
+function withoutLinkSecrets(part: unknown): unknown {
+	if (typeof part !== "object" || part === null) {
+		return part
+	}
+
+	const { urls, path } = part as { urls?: unknown; path?: { linked?: { uuid?: unknown } } }
+
+	if (Array.isArray(urls)) {
+		return { ...part, urls: urls.length }
+	}
+
+	return path?.linked ? { ...part, path: { ...path, linked: { uuid: path.linked.uuid } } } : part
+}
+
+// The query for a log line, instead of its hash: that is the serialized key, link secrets included.
+function loggableQueryKey(queryKey: unknown): string {
+	try {
+		return serialize((queryKey as readonly unknown[]).map(withoutLinkSecrets))
+	} catch {
+		return "unknown"
+	}
+}
+
+// The same for a stored row, which only has its row id (see persistedQueryStorageKey).
+function loggableRowId(rowId: string): string {
+	try {
+		return loggableQueryKey(deserialize(rowId.slice(rowId.indexOf("["))))
+	} catch {
+		return "unknown"
+	}
 }
 
 export const shouldPersistQuery = (query: PersistedQuery): boolean => {
@@ -315,6 +356,9 @@ export class QueryPersisterKv {
 		this.persistedBytes.clear()
 		this.persistedAt.clear()
 		this.restoredOnce = false
+		this.persistDirty.cancel()
+		this.failedBatches = 0
+		this.retryNotBefore = null
 
 		sqlite.kvAsync.removeByPrefixRange(`${QUERY_CLIENT_PERSISTER_PREFIX}:`).catch(err => {
 			logger.error("queries-persist", "Failed to clear persisted query cache from SQLite", { error: err })
@@ -324,7 +368,6 @@ export class QueryPersisterKv {
 	// Logout: empties everything and takes no write until the JS reload.
 	public clearForLogout(): void {
 		this.closed = true
-		this.persistDirty.cancel()
 
 		this.clear()
 	}
@@ -342,6 +385,13 @@ export class QueryPersisterKv {
 		const now = performance.now()
 		const prefix = `${QUERY_CLIENT_PERSISTER_PREFIX}:`
 		const db = await sqlite.openDb()
+
+		// Awaited: rows deleted after the walk would still be loaded this once.
+		try {
+			await db.execute("DELETE FROM kv WHERE key >= ? AND key < ?", [RETIRED_ROWS_PREFIX, prefixUpperBound(RETIRED_ROWS_PREFIX)])
+		} catch (err) {
+			logger.warn("queries-restore", "Failed to delete retired persisted query rows", { error: err })
+		}
 
 		// Paged walk (not one full-range executeRaw): a large account's persisted queries can
 		// total tens of MB — loading every row's JSON string alongside its parsed object graph
@@ -366,7 +416,7 @@ export class QueryPersisterKv {
 					this.persistedStamp.set(bufferKey, fields.dataUpdatedAt)
 				}
 			} catch (err) {
-				logger.warn("queries-restore", "Skipped corrupt persisted query row", { rowId: key, error: err })
+				logger.warn("queries-restore", "Skipped corrupt persisted query row", { queryKey: loggableRowId(key), error: err })
 			}
 		})
 
@@ -473,6 +523,10 @@ export class QueryPersisterKv {
 
 		logger.debug("queries-persist", "In-flight persist started", { count: commands.length })
 
+		this.retryNotBefore = null
+
+		let failed = false
+
 		// Chain depth is pinned by client.test.ts (openDb → executeBatch → catch → finally,
 		// one microtask each) — the void-normalizing .then must come AFTER the catch so the
 		// dirty-set restore still lands on the third hop.
@@ -483,10 +537,16 @@ export class QueryPersisterKv {
 			.catch(err => {
 				logger.error("queries-persist", "In-flight persist failed before flush", { error: err })
 
+				failed = true
+
 				this.restoreFailedBatch(snapshotUpserts, snapshotDeletes)
 				this.persistDirty()
 			})
-			.then(() => undefined)
+			.then(() => {
+				if (!failed) {
+					this.failedBatches = 0
+				}
+			})
 			.finally(() => {
 				logger.debug("queries-persist", "In-flight persist completed", { ms: (performance.now() - now).toFixed(2) })
 			})
@@ -595,6 +655,8 @@ export class QueryPersisterKv {
 
 			await db.executeBatch(commands)
 
+			this.failedBatches = 0
+
 			logger.debug("queries-persist", "Async persist completed", { ms: (performance.now() - now).toFixed(2) })
 		} catch (err) {
 			logger.error("queries-persist", "Batch persist to SQLite failed", {
@@ -615,8 +677,11 @@ export class QueryPersisterKv {
 	}
 
 	// Puts a batch that never reached disk back into the dirty sets, skipping keys re-dirtied or
-	// removed since the snapshot.
+	// removed since the snapshot, and sets when the next attempt is due.
 	private restoreFailedBatch(snapshotUpserts: Set<string>, snapshotDeletes: Set<string>): void {
+		this.retryNotBefore = performance.now() + Math.min(PERSIST_DEBOUNCE * 2 ** this.failedBatches, PERSIST_RETRY_MAX_MS)
+		this.failedBatches++
+
 		for (const key of snapshotUpserts) {
 			// No key in the batch may count as "just written" — otherwise a large row's retry would sit
 			// out the whole deferral interval for a write that failed. Clearing the stamp (not the size)
@@ -672,18 +737,31 @@ export class QueryPersisterKv {
 	// semantics pinned by the hardening suite).
 	private persistTimer: ReturnType<typeof setTimeout> | null = null
 	private lastMutationAt = 0
+	// Batches that failed in a row, and when the next attempt is due after the last one. Until then it alone
+	// decides when the drain runs: mutations made meanwhile neither hurry nor delay it. Taken back when an
+	// attempt starts. flushNow does not wait for it.
+	private failedBatches = 0
+	private retryNotBefore: number | null = null
+
+	private msUntilPersist(): number {
+		const now = performance.now()
+
+		return this.retryNotBefore !== null ? this.retryNotBefore - now : PERSIST_DEBOUNCE - (now - this.lastMutationAt)
+	}
 
 	private readonly persistDirty: (() => void) & { cancel: () => void } = (() => {
 		const onTimer = (): void => {
 			this.persistTimer = null
 
-			const elapsed = performance.now() - this.lastMutationAt
+			const remaining = this.msUntilPersist()
 
-			if (elapsed < PERSIST_DEBOUNCE) {
-				this.persistTimer = setTimeout(onTimer, PERSIST_DEBOUNCE - elapsed)
+			if (remaining > 0) {
+				this.persistTimer = setTimeout(onTimer, remaining)
 
 				return
 			}
+
+			this.retryNotBefore = null
 
 			this.persistAsync()
 		}
@@ -692,7 +770,7 @@ export class QueryPersisterKv {
 			this.lastMutationAt = performance.now()
 
 			if (this.persistTimer === null) {
-				this.persistTimer = setTimeout(onTimer, PERSIST_DEBOUNCE)
+				this.persistTimer = setTimeout(onTimer, this.msUntilPersist())
 			}
 		}
 
@@ -854,6 +932,36 @@ const ALERT_DEDUPE_WINDOW = 3000
 let lastAlertMessage: string | null = null
 let lastAlertAt = 0
 
+// The data version a refused query had when it was read again.
+const refusedReads = new WeakMap<Query<unknown, unknown, unknown>, number>()
+
+// A refused read is no proof that the session ended: a password change made in this app revokes the key of the reads
+// already under way, before the new one is here. auth.probeSession and auth.logout each run once for everyone who asks at
+// the same time.
+async function onQueryRefused(query: Query<unknown, unknown, unknown>): Promise<void> {
+	const outcome = await auth.probeSession()
+
+	if (outcome === "ended") {
+		await auth.logout()
+
+		return
+	}
+
+	// "unknown": the next refused query asks again.
+	if (outcome !== "valid") {
+		return
+	}
+
+	// Refused again since, without a success in between: reading it once more would go on forever.
+	if (refusedReads.get(query) === query.state.dataUpdateCount) {
+		return
+	}
+
+	refusedReads.set(query, query.state.dataUpdateCount)
+
+	await queryClient.invalidateQueries({ predicate: candidate => candidate === query })
+}
+
 const queryCache = new QueryCache({
 	// Fires ONCE when a query settles into an error state — not on every render. This is the
 	// correct place for imperative error UX (logging, logout, banners).
@@ -877,24 +985,22 @@ const queryCache = new QueryCache({
 		// red-flagging dev LogBox or inflating the persisted error log.
 		if (action === "unverified") {
 			connectionTrust.markUnverified()
-			logger.warn("queries", "QueryCache error", { queryHash: query.queryHash, error: err, action })
+			logger.warn("queries", "QueryCache error", { queryKey: loggableQueryKey(query.queryKey), error: err, action })
 
 			return
 		}
 
 		if (action === "suppress") {
-			logger.info("queries", "QueryCache error", { queryHash: query.queryHash, error: err, action })
+			logger.info("queries", "QueryCache error", { queryKey: loggableQueryKey(query.queryKey), error: err, action })
 
 			return
 		}
 
-		logger.error("queries", "QueryCache error", { queryHash: query.queryHash, error: err, action })
+		logger.error("queries", "QueryCache error", { queryKey: loggableQueryKey(query.queryKey), error: err, action })
 
 		if (action === "logout") {
-			// auth.logout() is internally idempotent (logoutPromise dedup), so concurrent
-			// Unauthenticated errors collapse into a single logout.
-			auth.logout().catch(e => {
-				logger.error("queries", "logout triggered by Unauthenticated query error failed", { error: e })
+			onQueryRefused(query).catch(e => {
+				logger.error("queries", "handling of an Unauthenticated query error failed", { error: e })
 			})
 
 			return
@@ -1042,7 +1148,7 @@ export const queryUpdater = {
 		} as unknown as QueryClient
 
 		queryClientPersister.persistQueryByKey(queryKey, lookupFacade).catch(err => {
-			logger.error("queries-persist", "persistQueryByKey failed", { queryHash, error: err })
+			logger.error("queries-persist", "persistQueryByKey failed", { queryKey: loggableQueryKey(queryKey), error: err })
 		})
 	}
 }

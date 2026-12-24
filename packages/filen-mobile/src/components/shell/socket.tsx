@@ -87,13 +87,6 @@ async function checkSessionAfterPasswordChanged(): Promise<void> {
 		return
 	}
 
-	// A change in this app may have started while the probe was out.
-	if (auth.isOwnPasswordChangeRecent()) {
-		logger.info("socket", "PasswordChanged: own password change in progress, ignored")
-
-		return
-	}
-
 	logger.warn("socket", "PasswordChanged: session revoked by a password change elsewhere, signing out")
 
 	await auth.logout()

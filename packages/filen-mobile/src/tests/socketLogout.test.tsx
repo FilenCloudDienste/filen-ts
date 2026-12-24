@@ -240,7 +240,8 @@ describe("the shell socket's PasswordChanged event", () => {
 		expect(h.auth.logout).not.toHaveBeenCalled()
 	})
 
-	it("does not sign out when an own change started while the probe was out", async () => {
+	// The probe itself waits for a change made here and asks again after it.
+	it("signs out when the probe finds the session revoked after a failed change in this app", async () => {
 		h.auth.probeSession.mockImplementation(async () => {
 			h.auth.isOwnPasswordChangeRecent.mockReturnValue(true)
 
@@ -249,7 +250,7 @@ describe("the shell socket's PasswordChanged event", () => {
 
 		await onPasswordChanged()
 
-		expect(h.auth.logout).not.toHaveBeenCalled()
+		expect(h.auth.logout).toHaveBeenCalledOnce()
 	})
 
 	it("runs one probe for the two events of one change (old key + new key)", async () => {

@@ -1830,6 +1830,122 @@ describe("auth.probeSession", () => {
 		expect(await auth.probeSession()).toBe("unknown")
 	})
 
+	it("sends one request for everyone asking at the same time, and a new one afterwards", async () => {
+		const probe = withProbe(async () => 0n)
+
+		expect(await Promise.all([auth.probeSession(), auth.probeSession(), auth.probeSession()])).toEqual(["valid", "valid", "valid"])
+		expect(probe).toHaveBeenCalledOnce()
+
+		await auth.probeSession()
+
+		expect(probe).toHaveBeenCalledTimes(2)
+	})
+
+	// The server revokes the old key before its answer brings the new one.
+	describe("around a password change in this app", () => {
+		function changingClient({ fails = false }: { fails?: boolean } = {}) {
+			const { promise: answered, resolve: answer } = Promise.withResolvers<void>()
+			let apiKey = "old-key"
+			let serverKey = "old-key"
+
+			const client = {
+				changePassword: vi.fn(async () => {
+					serverKey = "new-key"
+
+					await answered
+
+					if (fails) {
+						throw new Error("answer lost")
+					}
+
+					apiKey = "new-key"
+				}),
+				toStringified: vi.fn(async () => ({ apiKey, email: "user@example.com" })),
+				getAllChatsUnreadCount: vi.fn(async () => {
+					if (apiKey !== serverKey) {
+						throw Object.assign(new Error("API key not valid"), { sdkKind: 7 })
+					}
+
+					return 0n
+				})
+			}
+
+			authInternals().authedClient = client
+			authInternals().unauthedClient = {}
+			authInternals().lastStringifiedClient = { apiKey: "old-key", email: "user@example.com" }
+
+			return { client, answer }
+		}
+
+		const params = { currentPassword: "a", newPassword: "b" }
+
+		it("waits for the change and asks with the new key", async () => {
+			const { client, answer } = changingClient()
+			const change = auth.changePassword(params)
+
+			await vi.waitFor(() => expect(client.changePassword).toHaveBeenCalledOnce())
+
+			const outcomes = Promise.all([auth.probeSession(), auth.probeSession()])
+
+			await vi.advanceTimersByTimeAsync(0)
+
+			expect(client.getAllChatsUnreadCount).not.toHaveBeenCalled()
+
+			answer()
+			await change
+
+			expect(await outcomes).toEqual(["valid", "valid"])
+			expect(client.getAllChatsUnreadCount).toHaveBeenCalledOnce()
+		})
+
+		it("is ended when the change failed and left a revoked key behind", async () => {
+			const { client, answer } = changingClient({ fails: true })
+			const change = auth.changePassword(params).catch(() => undefined)
+
+			await vi.waitFor(() => expect(client.changePassword).toHaveBeenCalledOnce())
+
+			const outcome = auth.probeSession()
+
+			answer()
+			await change
+
+			expect(await outcome).toBe("ended")
+			expect(client.getAllChatsUnreadCount).toHaveBeenCalledOnce()
+		})
+
+		it.each([
+			["accepted", (settle: PromiseWithResolvers<bigint>) => settle.resolve(0n)],
+			["refused", (settle: PromiseWithResolvers<bigint>) => settle.reject(Object.assign(new Error("API key not valid"), { sdkKind: 7 }))],
+			["lost", (settle: PromiseWithResolvers<bigint>) => settle.reject(new Error("timed out"))]
+		])("asks again after a change that started while a request was out, which is then %s", async (_case, settleFirst) => {
+			const { client, answer } = changingClient()
+			const first = Promise.withResolvers<bigint>()
+
+			client.getAllChatsUnreadCount.mockImplementationOnce(() => first.promise)
+
+			const settled = vi.fn()
+			const outcome = auth.probeSession().finally(settled)
+
+			await vi.waitFor(() => expect(client.getAllChatsUnreadCount).toHaveBeenCalledOnce())
+
+			const change = auth.changePassword(params)
+
+			await vi.waitFor(() => expect(client.changePassword).toHaveBeenCalledOnce())
+
+			settleFirst(first)
+			await vi.advanceTimersByTimeAsync(0)
+
+			expect(settled).not.toHaveBeenCalled()
+			expect(client.getAllChatsUnreadCount).toHaveBeenCalledOnce()
+
+			answer()
+			await change
+
+			expect(await outcome).toBe("valid")
+			expect(client.getAllChatsUnreadCount).toHaveBeenCalledTimes(2)
+		})
+	})
+
 	it("is unknown with no client or while signing out, and sends nothing", async () => {
 		expect(await auth.probeSession()).toBe("unknown")
 
