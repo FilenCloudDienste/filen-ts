@@ -49,35 +49,42 @@ function countDuplicates(document: TextSheetDocument, request: SheetQueryRequest
 	return { duplicates, unique: flags.length - duplicates }
 }
 
-// Rows rewritten as an undoable step: `after` replaces `rows`' current fields.
+// Rows rewritten as an undoable step: `after` replaces `rows`' current fields. A smaller `rowCount` ends the file there;
+// every row past it must be in `rows`, in ascending order, so an undo puts it back.
 function rewriteRows(
 	document: TextSheetDocument,
 	rows: readonly number[],
 	after: readonly string[][],
 	span: SheetRange,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	rowCount = document.rows.length
 ): SheetHandled {
 	const before = rows.map(row => document.rows[row] ?? [])
-	const apply = (values: readonly string[][], sink: SheetChangeSink): void => {
-		const width = document.width
+	const rowCountBefore = document.rows.length
+	const apply = (values: readonly string[][], count: number, sink: SheetChangeSink): void => {
+		const { width } = document
+		const { length } = document.rows
 
 		rows.forEach((row, index) => {
 			document.rows[row] = values[index] ?? []
 		})
+
+		if (document.rows.length > count) document.rows.length = count
+
 		document.reshaped()
 		sink.content(TEXT_SHEET, span)
 
-		if (document.width !== width) sink.layout(TEXT_SHEET)
+		if (document.width !== width || document.rows.length !== length) sink.layout(TEXT_SHEET)
 	}
 
-	apply(after, changes)
+	apply(after, rowCount, changes)
 
 	let bytes = 64
 
 	for (const row of after) for (const text of row) bytes += 16 + text.length * 2
 	for (const row of before) bytes += 16 + row.length * 8
 
-	return { bytes, undo: sink => apply(before, sink), redo: sink => apply(after, sink) }
+	return { bytes, undo: sink => apply(before, rowCountBefore, sink), redo: sink => apply(after, rowCount, sink) }
 }
 
 export function removeTextDuplicates(
@@ -112,7 +119,14 @@ export function removeTextDuplicates(
 		after.push(withSegment(old, source === undefined ? [] : (table[source] ?? []), startCol, endCol))
 	}
 
-	return rewriteRows(document, rows, after, { startRow: first, endRow: last, startCol, endCol }, changes)
+	// A row left without text at the end of the file would be written as an empty record: the removed ones go with it.
+	let rowCount = table.length
+
+	if (last === rowCount - 1)
+		while (rowCount > first + kept.length && after[after.length - 1 - (table.length - rowCount)]?.every(text => text === "") === true)
+			rowCount--
+
+	return rewriteRows(document, rows, after, { startRow: first, endRow: last, startCol, endCol }, changes, rowCount)
 }
 
 export function textToColumnsText(

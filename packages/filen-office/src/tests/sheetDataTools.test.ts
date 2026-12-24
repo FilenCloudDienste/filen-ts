@@ -719,6 +719,49 @@ describe("data tools over a text file", () => {
 		opened.session.close()
 	})
 
+	const removeAll = (endRow: number, columns: readonly number[], header: boolean) =>
+		({
+			type: "data.removeDuplicates",
+			sheet: 0,
+			range: { startRow: 0, startCol: 0, endRow, endCol: columns.length - 1 },
+			header,
+			columns
+		}) as const
+
+	it("drops the records left empty at the end of a text file, and restores them on undo", async () => {
+		const source = "k,v\r\na,1\r\na,1\r\nb,2\r\na,1\r\n"
+		const opened = await open(source)
+		const rowCount = async (): Promise<number> => (await opened.session.layout(0)).rowCount
+
+		ok(await opened.session.command(removeAll(4, [0, 1], true)))
+		expect(await saved(opened)).toBe("k,v\r\na,1\r\nb,2\r\n")
+		expect(await rowCount()).toBe(3)
+
+		ok(await opened.session.undo())
+		expect(await saved(opened)).toBe(source)
+		expect(await rowCount()).toBe(5)
+
+		ok(await opened.session.redo())
+		expect(await saved(opened)).toBe("k,v\r\na,1\r\nb,2\r\n")
+		expect(await rowCount()).toBe(3)
+		opened.session.close()
+	})
+
+	it("drops no more records than it removed, and none before the end of a text file", async () => {
+		// The blank record is one of the unique ones.
+		const blank = await open("a\r\na\r\n\r\n")
+
+		ok(await blank.session.command(removeAll(2, [0], false)))
+		expect(await saved(blank)).toBe("a\r\n\r\n")
+		blank.session.close()
+
+		const inner = await open("a,1\r\na,1\r\nb,2")
+
+		ok(await inner.session.command(removeAll(1, [0, 1], false)))
+		expect(await saved(inner)).toBe("a,1\r\n\r\nb,2")
+		inner.session.close()
+	})
+
 	it("splits a column of a text file", async () => {
 		const opened = await open("a b\r\nc\r\n")
 

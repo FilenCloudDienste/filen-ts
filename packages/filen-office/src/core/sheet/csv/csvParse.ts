@@ -152,80 +152,76 @@ export function parseCsvRecords(text: string, delimiter: string, limits: CsvLimi
 	return { rows, complete: true }
 }
 
+// Just past the quote that closes the run opened at `open`, a doubled quote inside it skipped; the end of the text when
+// nothing closes it.
+export function quotedEnd(text: string, open: number): number {
+	let quote = text.indexOf('"', open + 1)
+
+	while (quote !== -1 && text.charCodeAt(quote + 1) === QUOTE) quote = text.indexOf('"', quote + 2)
+
+	return quote === -1 ? text.length : quote + 1
+}
+
 const DELIMITERS = [",", ";", "\t", "|"]
+const DELIMITER_CODES = DELIMITERS.map(delimiter => delimiter.charCodeAt(0))
+const SPACE = 0x20
 const SAMPLE_LINES = 10
 
-// The first non-empty lines of the text, a quoted line end kept inside its line.
-function sampleLines(text: string): string[] {
-	const lines: string[] = []
-	let quoted = false
+// How often each of DELIMITERS stands outside quotes on each of the first non-empty lines, a quoted line end kept inside
+// its line. The separator is not known yet, so a quote opens a quoted run at the start of a line or after any of them,
+// spaces between allowed; any other quote is text.
+function sampleCounts(text: string): number[][] {
+	const lines: number[][] = []
+	let counts = DELIMITERS.map(() => 0)
+	let fieldStart = true
 	let start = 0
 	let i = 0
 
-	for (; i < text.length && lines.length < SAMPLE_LINES; i++) {
+	while (i < text.length && lines.length < SAMPLE_LINES) {
 		const code = text.charCodeAt(i)
 
-		if (code === QUOTE) {
-			if (quoted && text.charCodeAt(i + 1) === QUOTE) {
-				i++
-			} else {
-				quoted = !quoted
-			}
+		if (code === QUOTE && fieldStart) {
+			fieldStart = false
+			i = quotedEnd(text, i)
 
 			continue
 		}
 
-		if (!quoted && (code === LF || code === CR)) {
+		if (code === LF || code === CR) {
 			if (i > start) {
-				lines.push(text.slice(start, i))
+				lines.push(counts)
+				counts = DELIMITERS.map(() => 0)
 			}
 
-			if (code === CR && text.charCodeAt(i + 1) === LF) {
-				i++
-			}
-
+			fieldStart = true
 			start = i + 1
+		} else {
+			const delimiter = DELIMITER_CODES.indexOf(code)
+
+			if (delimiter !== -1) {
+				counts[delimiter] = (counts[delimiter] ?? 0) + 1
+				fieldStart = true
+			} else if (code !== SPACE) {
+				fieldStart = false
+			}
 		}
+
+		i++
 	}
 
-	if (lines.length < SAMPLE_LINES && i >= text.length && text.length > start) {
-		lines.push(text.slice(start))
-	}
+	if (lines.length < SAMPLE_LINES && text.length > start) lines.push(counts)
 
 	return lines
-}
-
-// The separators in a line outside quotes.
-function countUnquoted(line: string, separator: number): number {
-	let count = 0
-	let quoted = false
-
-	for (let i = 0; i < line.length; i++) {
-		const code = line.charCodeAt(i)
-
-		if (code === QUOTE) {
-			if (quoted && line.charCodeAt(i + 1) === QUOTE) {
-				i++
-			} else {
-				quoted = !quoted
-			}
-		} else if (!quoted && code === separator) {
-			count++
-		}
-	}
-
-	return count
 }
 
 // How each separator found in the first ten lines is spread: on how many lines it is found its most common number
 // of times (the first line's), and that number.
 function delimiterScores(text: string): { delimiter: string; lines: number; mode: number }[] {
-	const lines = sampleLines(text)
+	const lines = sampleCounts(text)
 	const scores: { delimiter: string; lines: number; mode: number }[] = []
 
-	for (const delimiter of DELIMITERS) {
-		const separator = delimiter.charCodeAt(0)
-		const counts = lines.map(line => countUnquoted(line, separator)).filter(count => count > 0)
+	for (const [index, delimiter] of DELIMITERS.entries()) {
+		const counts = lines.map(line => line[index] ?? 0).filter(count => count > 0)
 		const mode = counts[0]
 
 		if (mode !== undefined) scores.push({ delimiter, lines: counts.filter(count => count === mode).length, mode })

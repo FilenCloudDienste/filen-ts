@@ -1,4 +1,4 @@
-import { detectDelimiter, detectsStably, parseCsvRecords, utf8Length, writeCsv, type CsvLimits } from "./csvParse"
+import { detectDelimiter, detectsStably, parseCsvRecords, quotedEnd, utf8Length, writeCsv, type CsvLimits } from "./csvParse"
 import {
 	decodeUtf16,
 	decodeUtf8Strict,
@@ -77,7 +77,9 @@ function hasWin1252UndefinedByte(bytes: Uint8Array): boolean {
 // ("Größe", "café"): a short run of high bytes and a low overall share of them. Those other encodings
 // decode as long runs of consecutive high bytes and a high overall share, since most or all of every
 // multi-byte character's bytes are >=0x80. The ratio check is skipped on very short bodies, where a single
-// accented word can cross it by chance; the run check has no such floor, since it takes 3 in a row.
+// accented word can cross it by chance; the run check has no such floor, since it takes 3 in a row. French sets a
+// no-break space inside its guillemets, which may touch an accented letter ("« É"): only those two pairs end a
+// run, not the bytes alone, which are also halves of characters in GBK and EUC-KR.
 const HIGH_BYTE_RUN_LIMIT = 3
 const HIGH_BYTE_RATIO_LIMIT = 0.3
 const HIGH_BYTE_RATIO_MIN_LENGTH = 16
@@ -87,13 +89,19 @@ function looksWesternWindows1252(bytes: Uint8Array): boolean {
 	let run = 0
 	let maxRun = 0
 
-	for (const byte of bytes) {
-		if (byte >= 0x80) {
+	for (let i = 0; i < bytes.length; i++) {
+		const byte = bytes[i] ?? 0
+
+		if (byte < 0x80) {
+			run = 0
+		} else if ((byte === 0xab && bytes[i + 1] === 0xa0) || (byte === 0xa0 && bytes[i + 1] === 0xbb)) {
+			high += 2
+			run = 0
+			i++
+		} else {
 			high++
 			run++
 			maxRun = maxRun < run ? run : maxRun
-		} else {
-			run = 0
 		}
 	}
 
@@ -134,35 +142,29 @@ function decodeCsv(bytes: Uint8Array): { text: string; bom: boolean; encoding: C
 	}
 }
 
-// The first line break outside a quoted field, whichever line ending it uses ("\r" alone included). A
-// newline embedded in a quoted value (e.g. a multi-line header cell) is not the row separator.
-function detectLineSeparator(text: string): CsvFormat["lineSeparator"] {
-	let quoted = false
+// The first line break outside a quoted field, whichever line ending it uses ("\r" alone included). A newline
+// embedded in a quoted value (e.g. a multi-line header cell) is not the row separator. As in parseCsvRecords, a quote
+// opens a quoted value only at the start of a field; any other is text.
+function detectLineSeparator(text: string, delimiter: string): CsvFormat["lineSeparator"] {
+	const separator = delimiter.charCodeAt(0)
+	let fieldStart = true
+	let i = 0
 
-	for (let i = 0; i < text.length; i++) {
-		const char = text[i]
+	while (i < text.length) {
+		const code = text.charCodeAt(i)
 
-		if (char === '"') {
-			if (quoted && text[i + 1] === '"') {
-				i++
-			} else {
-				quoted = !quoted
-			}
+		if (code === 0x22 && fieldStart) {
+			fieldStart = false
+			i = quotedEnd(text, i)
 
 			continue
 		}
 
-		if (quoted) {
-			continue
-		}
+		if (code === 0x0a) return "\n"
+		if (code === 0x0d) return text.charCodeAt(i + 1) === 0x0a ? "\r\n" : "\r"
 
-		if (char === "\n") {
-			return "\n"
-		}
-
-		if (char === "\r") {
-			return text[i + 1] === "\n" ? "\r\n" : "\r"
-		}
+		fieldStart = code === separator
+		i++
 	}
 
 	return "\n"
@@ -177,7 +179,7 @@ export function parseCsvFile(
 ): { rows: string[][]; complete: boolean; format: CsvFormat } {
 	const { text, bom, encoding, writable } = decodeCsv(bytes)
 	const delimiter = tabSeparated ? "\t" : text.length === 0 ? "," : detectDelimiter(text, options.listSeparator)
-	const lineSeparator = detectLineSeparator(text)
+	const lineSeparator = detectLineSeparator(text, delimiter)
 	const limits = options.limits ?? {}
 	// The last character alone, not a search of the whole text (NaN for an empty one).
 	const lastCode = text.charCodeAt(text.length - 1)

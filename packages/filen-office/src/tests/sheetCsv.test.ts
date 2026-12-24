@@ -113,6 +113,28 @@ describe("CSV encodings", () => {
 		}
 	})
 
+	it("keeps a windows-1252 file whose no-break spaces inside guillemets touch accented letters writable", () => {
+		// "« café »", "« École »", "« créé »" and "« à »", with no-break spaces inside the guillemets.
+		for (const quotation of ["aba0636166e9a0bb", "aba0c9636f6c65a0bb", "aba06372e9e9a0bb", "aba0e0a0bb"]) {
+			const bytes = hexBytes(`69643b6e6f6d0d0a313b4c6520${quotation}20647520636f696e2c206f75766572740d0a`)
+			const { rows, format } = parseCsvFile(bytes, false)
+
+			expect(format.encoding).toBe("windows-1252")
+			expect(format.writable).toBe(true)
+			expect(Array.from(serializeCsv(rows, format))).toEqual(Array.from(bytes))
+		}
+	})
+
+	it("opens a mostly ASCII file with a few CJK words read-only", () => {
+		// "东京" and "客户" in GBK, "부산" in EUC-KR: their bytes include 0xAB and 0xBB.
+		for (const word of ["b6abbea9", "bfcdbba7", "bacebbea"]) {
+			const { format } = parseCsvFile(hexBytes(`${"69642c6e616d650a312c706c61696e0a".repeat(20)}322c${word}0a`), false)
+
+			expect(format.encoding).toBe("windows-1252")
+			expect(format.writable).toBe(false)
+		}
+	})
+
 	it("keeps a UTF-8 file's BOM presence as read", () => {
 		const withBom = parseCsvFile(encoder.encode("﻿a,b\n"), false)
 		const withoutBom = parseCsvFile(encoder.encode("a,b\n"), false)
@@ -143,6 +165,31 @@ describe("CSV line endings", () => {
 		expect(format.lineSeparator).toBe("\r")
 		expect(format.trailingNewline).toBe(true)
 		expect(new TextDecoder().decode(serializeCsv(rows, format))).toBe(source)
+	})
+
+	it.each([
+		['Diameter (");Price\r\n5;1\r\n6;2\r\n', false, ";"],
+		['Name;Tube 5"\r\na;1\r\nb;2\r\n', false, ";"],
+		['Name,Tube 5"\r\na,1\r\nb,2\r\n', false, ","],
+		['Name\tTube 5"\r\na\t1\r\nb\t2\r\n', true, "\t"],
+		// A quote after a comma opens no field of a tab-separated file.
+		['Name\tTube,"\r\na\t1\r\nb\t2\r\n', true, "\t"]
+	])("keeps the columns and line ends of %j, whose first line holds a lone quote", (source, tabSeparated, delimiter) => {
+		const { rows, format } = parseCsvFile(encoder.encode(source), tabSeparated)
+
+		expect(format.delimiter).toBe(delimiter)
+		expect(format.lineSeparator).toBe("\r\n")
+		expect(rows.map(row => row.length)).toEqual([2, 2, 2])
+
+		const saved = new TextDecoder().decode(serializeCsv(rows, format)).split("\r\n")
+
+		expect(saved.slice(1)).toEqual(source.split("\r\n").slice(1))
+	})
+
+	it("takes no line end inside a quoted field for the file's", () => {
+		const { format } = parseCsvFile(encoder.encode('a,"x\n""y""\nz"\r\nb,c\r\n'), false)
+
+		expect(format.lineSeparator).toBe("\r\n")
 	})
 
 	it("keeps a file with no trailing newline from gaining one", () => {

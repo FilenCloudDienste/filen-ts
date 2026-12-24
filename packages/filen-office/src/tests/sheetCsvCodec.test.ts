@@ -83,6 +83,19 @@ describe("detectDelimiter", () => {
 		expect(detectDelimiter('"x""y,z";w\n"p""q,r";s\n')).toBe(";")
 		expect(detectDelimiter('"a\nb;c",d\n"e;f",g\n')).toBe(",")
 	})
+
+	it("takes a quote inside a field for text", () => {
+		expect(detectDelimiter('Länge (");Preis\n5;10\n6;11\n', ";")).toBe(";")
+		expect(detectDelimiter('Zoll";Preis\n5;10\n6;11\n')).toBe(";")
+		expect(detectDelimiter('Zoll"\tPreis\n5\t10\n6\t11\n')).toBe("\t")
+		expect(detectDelimiter('"a"b"c;d\n1;2\n')).toBe(";")
+	})
+
+	it("counts nothing inside a field quoted after another separator, or after spaces", () => {
+		expect(detectDelimiter('1;"Doe, John"\n2;"Roe, Jane"\n', ",")).toBe(";")
+		expect(detectDelimiter('d,"a;b"\ne,"f;g"\nh,"i;j"\n', ";")).toBe(",")
+		expect(detectDelimiter('1, "x;y;z"\n2, "u;v;w"\n', ";")).toBe(",")
+	})
 })
 
 describe("writeCsv", () => {
