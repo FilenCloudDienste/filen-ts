@@ -9,6 +9,11 @@ export interface PreloadedPreference<T> {
 	subscribe: (listener: () => void) => () => void
 	// Shown at once; stored in the background (a failed write is logged and the value holds for this session).
 	set: (next: T) => void
+	// For a value of several fields: an edit of one of them, shown at once and stored onto the row as it stands then,
+	// so what another tab stored in the other fields stays. The edit runs more than once, on values other than the
+	// one held: it sets what the user chose and never flips what it is given. One that could not be stored is kept
+	// and goes with the next.
+	change: (edit: (value: T) => T) => void
 	// A value another tab stored and announced: shown at once, never stored again.
 	adopt: (next: T) => void
 	// Reads the stored value once; never rejects (an unreadable one leaves the fallback).
@@ -37,6 +42,9 @@ export function preloadedPreference<T>({
 	const listeners = new Set<() => void>()
 	let value = fallback
 	let loading: Promise<void> | null = null
+	// Edits shown and not stored yet, oldest first.
+	const unsaved: ((value: T) => T)[] = []
+	let saving = Promise.resolve()
 
 	function notify(): void {
 		for (const listener of listeners) {
@@ -56,6 +64,40 @@ export function preloadedPreference<T>({
 		return value
 	}
 
+	function show(next: T): void {
+		if (!same(next, value)) {
+			value = next
+			notify()
+		}
+	}
+
+	function withUnsaved(base: T): T {
+		return unsaved.reduce((edited, edit) => edit(edited), base)
+	}
+
+	// Never rejects, so the next save in the chain runs.
+	async function saveEdits(): Promise<void> {
+		// Stored with an earlier edit's save.
+		if (unsaved.length === 0) {
+			return
+		}
+
+		try {
+			const stored = await preference.stored()
+			const count = unsaved.length
+			const next = withUnsaved(stored ?? value)
+
+			if (stored === null || !same(next, stored)) {
+				await preference.set(next)
+			}
+
+			unsaved.splice(0, count)
+			show(withUnsaved(next))
+		} catch (error) {
+			log.warn(scope, "preference not saved", { key, error })
+		}
+	}
+
 	return {
 		get,
 		subscribe,
@@ -70,19 +112,16 @@ export function preloadedPreference<T>({
 				log.warn(scope, "preference not saved", { key, error })
 			})
 		},
-		adopt: next => {
-			if (!same(next, value)) {
-				value = next
-				notify()
-			}
+		change: edit => {
+			unsaved.push(edit)
+			show(edit(value))
+			saving = saving.then(saveEdits)
 		},
+		adopt: show,
 		load: () => {
 			loading ??= preference.get().then(
 				stored => {
-					if (!same(stored, value)) {
-						value = stored
-						notify()
-					}
+					show(withUnsaved(stored))
 				},
 				(error: unknown) => {
 					log.warn(scope, "preference not read", { key, error })

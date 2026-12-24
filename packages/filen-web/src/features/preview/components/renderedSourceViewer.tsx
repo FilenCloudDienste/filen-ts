@@ -103,11 +103,11 @@ export function RenderedSourceViewer({
 			return
 		}
 
-		const nextChoice: MarkdownViewChoice = next === "rendered" ? { edit: choice.edit, read: true } : { edit: next, read: false }
+		const change: Partial<MarkdownViewChoice> = next === "rendered" ? { read: true } : { edit: next, read: false }
 
 		setChosen(true)
-		setChoice(nextChoice)
-		setMarkdownView(nextChoice)
+		setChoice({ ...choice, ...change })
+		setMarkdownView(change)
 	}
 	// Where focus goes after a keyboard toggle: into the source editor, or onto the command bar's switch when
 	// the toggle unmounted the editor that had it.

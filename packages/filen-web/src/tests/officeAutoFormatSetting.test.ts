@@ -39,7 +39,9 @@ describe("docx AutoFormat setting", () => {
 
 		setOfficeViewSettings({ autoLists: false })
 		expect(docxAutoFormat()).toMatchObject({ quotes: false, lists: false })
-		expect(stored.get("office.viewSettings.v1")).toMatchObject({ markup: "all", autoQuotes: false, autoLists: false })
+		await vi.waitFor(() => {
+			expect(stored.get("office.viewSettings.v1")).toMatchObject({ markup: "all", autoQuotes: false, autoLists: false })
+		})
 	})
 
 	it("stores the AutoCorrect switches", async () => {
@@ -51,7 +53,9 @@ describe("docx AutoFormat setting", () => {
 
 		setOfficeViewSettings({ autoCapitalize: false })
 		expect(docxAutoFormat()).toMatchObject({ replace: false, capitalize: false })
-		expect(stored.get("office.viewSettings.v1")).toMatchObject({ autoReplace: false, autoCapitalize: false })
+		await vi.waitFor(() => {
+			expect(stored.get("office.viewSettings.v1")).toMatchObject({ autoReplace: false, autoCapitalize: false })
+		})
 		setOfficeViewSettings({ autoReplace: true, autoCapitalize: true })
 	})
 

@@ -201,7 +201,9 @@ describe("OCR language preference", () => {
 		stored.value = { languages: ["fra"], downloaded: [] }
 		await loadOcrLanguages()
 		markOcrLanguagesDownloaded(["fra"])
-		expect(stored.value).toEqual({ languages: ["fra"], downloaded: ["fra"] })
+		await vi.waitFor(() => {
+			expect(stored.value).toEqual({ languages: ["fra"], downloaded: ["fra"] })
+		})
 		expect(typeof useOcrLanguagePreference).toBe("function")
 	})
 })
@@ -330,7 +332,7 @@ describe("RecogniseTextDialog", () => {
 })
 
 describe("OcrLanguagesRow", () => {
-	it("lists the languages and saves a change", () => {
+	it("lists the languages and saves a change", async () => {
 		// Loaded once already (above): the held value is what the row shows.
 		setOcrLanguages(["fra", "eng"])
 		render(<OcrLanguagesRow />)
@@ -339,6 +341,8 @@ describe("OcrLanguagesRow", () => {
 		fireEvent.click(screen.getByText("previewPdfOcrSettingsChange"))
 		fireEvent.click(screen.getByLabelText('previewPdfOcrRemoveLanguage {"language":"French"}'))
 		fireEvent.click(screen.getByText("previewPdfOcrSettingsSave"))
-		expect(stored.value).toMatchObject({ languages: ["eng"] })
+		await vi.waitFor(() => {
+			expect(stored.value).toMatchObject({ languages: ["eng"] })
+		})
 	})
 })

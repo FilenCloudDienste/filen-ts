@@ -23,7 +23,7 @@ export function useCollapsedChatSections(): CollapsedChatSections {
 }
 
 export function toggleChatSection(section: ChatSection): void {
-	const current = preference.get()
+	const collapsed = !preference.get()[section]
 
-	preference.set({ ...current, [section]: !current[section] })
+	preference.change(value => ({ ...value, [section]: collapsed }))
 }

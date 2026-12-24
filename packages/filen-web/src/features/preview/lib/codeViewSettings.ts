@@ -38,5 +38,5 @@ export function useCodeViewSettings(): CodeViewSettings {
 }
 
 export function setCodeViewSettings(change: Partial<CodeViewSettings>): void {
-	preference.set({ ...preference.get(), ...change })
+	preference.change(value => ({ ...value, ...change }))
 }

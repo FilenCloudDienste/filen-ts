@@ -42,5 +42,5 @@ export function useMarkdownView(): MarkdownViewChoice {
 }
 
 export function setMarkdownView(change: Partial<MarkdownViewChoice>): void {
-	preference.set({ ...preference.get(), ...change })
+	preference.change(value => ({ ...value, ...change }))
 }

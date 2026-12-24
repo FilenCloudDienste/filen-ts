@@ -44,17 +44,12 @@ export function pickedOcrLanguages(value: OcrLanguagePreference, uiLanguage: str
 }
 
 export function setOcrLanguages(languages: readonly OcrLanguage[]): void {
-	const current = preference.get()
-
-	preference.set({ ...current, languages: [...languages] })
+	preference.change(value => ({ ...value, languages: [...languages] }))
 }
 
 // After a run loaded these models.
 export function markOcrLanguagesDownloaded(languages: readonly OcrLanguage[]): void {
-	const current = preference.get()
-	const downloaded = [...new Set([...current.downloaded, ...languages])]
-
-	preference.set({ ...current, downloaded })
+	preference.change(value => ({ ...value, downloaded: [...new Set([...value.downloaded, ...languages])] }))
 }
 
 // The models among these not downloaded on this device yet.

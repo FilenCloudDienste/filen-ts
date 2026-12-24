@@ -38,6 +38,8 @@ describe("collapsed chat sections", () => {
 		})
 
 		expect(result.current).toEqual({ direct: true, groups: true })
-		expect(kvSetJson).toHaveBeenLastCalledWith("chats.collapsedSections.v1", { direct: true, groups: true })
+		await vi.waitFor(() => {
+			expect(kvSetJson).toHaveBeenLastCalledWith("chats.collapsedSections.v1", { direct: true, groups: true })
+		})
 	})
 })

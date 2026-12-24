@@ -56,7 +56,9 @@ export function NoteMarkdownEditor({ note, controller }: { note: Note; controlle
 		onView(view)
 	}
 
-	const choose = (next: MarkdownViewChoice): void => {
+	const choose = (change: Partial<MarkdownViewChoice>): void => {
+		const next = { ...choice, ...change }
+
 		if (next.read) {
 			setReadValue(latestValueRef.current)
 		} else if (choice.read) {
@@ -64,14 +66,14 @@ export function NoteMarkdownEditor({ note, controller }: { note: Note; controlle
 		}
 
 		setChoice(next)
-		setMarkdownView(next)
+		setMarkdownView(change)
 	}
 
 	useAction(
 		"editor.togglePreview",
 		keyboardEvent => {
 			keyboardEvent.preventDefault()
-			choose({ edit: choice.edit, read: !choice.read })
+			choose({ read: !choice.read })
 		},
 		TOGGLE_OPTIONS
 	)
@@ -105,7 +107,7 @@ export function NoteMarkdownEditor({ note, controller }: { note: Note; controlle
 							liveAvailable={liveAvailable}
 							readLocked={false}
 							onRead={read => {
-								choose({ edit: choice.edit, read })
+								choose({ read })
 							}}
 							onEditMode={edit => {
 								choose({ edit, read: false })

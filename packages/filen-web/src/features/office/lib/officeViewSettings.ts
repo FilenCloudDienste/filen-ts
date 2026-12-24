@@ -83,7 +83,7 @@ export function useOfficeViewSettings(): OfficeViewSettings {
 }
 
 export function setOfficeViewSettings(change: Partial<OfficeViewSettings>): void {
-	preference.set({ ...preference.get(), ...change })
+	preference.change(value => ({ ...value, ...change }))
 }
 
 // The AutoFormat As You Type and AutoCorrect a Word document opens with; text without a language is read in the

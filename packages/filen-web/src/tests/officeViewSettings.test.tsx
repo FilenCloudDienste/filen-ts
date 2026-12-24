@@ -50,7 +50,9 @@ describe("office view settings", () => {
 		})
 
 		expect(result.current.notesPane).toBe(false)
-		expect(stored.get("office.viewSettings.v1")).toEqual({ markup: "all", docxView: "pages", slideRail: false, notesPane: false })
+		await vi.waitFor(() => {
+			expect(stored.get("office.viewSettings.v1")).toEqual({ markup: "all", docxView: "pages", slideRail: false, notesPane: false })
+		})
 	})
 
 	it("exports PDF/A only once chosen, and never for a protected file", async () => {

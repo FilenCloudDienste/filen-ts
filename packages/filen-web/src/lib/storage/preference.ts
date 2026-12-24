@@ -3,6 +3,8 @@ import { kvGetJson, kvSetJson } from "@/lib/storage/adapter"
 
 export interface KvPreference<T> {
 	get: () => Promise<T>
+	// The stored value alone: null for a row that is absent or invalid.
+	stored: () => Promise<T | null>
 	set: (next: T) => Promise<void>
 }
 
@@ -20,16 +22,15 @@ export function kvPreference<T>({
 	fallback: T
 	normalize?: (value: T) => T
 }): KvPreference<T> {
+	async function stored(): Promise<T | null> {
+		const value = await kvGetJson(key, schema)
+
+		return value !== null && normalize ? normalize(value) : value
+	}
+
 	return {
-		get: async () => {
-			const stored = await kvGetJson(key, schema)
-
-			if (stored === null) {
-				return fallback
-			}
-
-			return normalize ? normalize(stored) : stored
-		},
+		get: async () => (await stored()) ?? fallback,
+		stored,
 		set: async next => {
 			await kvSetJson(key, normalize ? normalize(next) : next)
 		}
