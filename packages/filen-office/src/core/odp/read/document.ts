@@ -178,6 +178,15 @@ interface MasterInfo {
 	readonly notesSize: { cx: number; cy: number } | undefined
 }
 
+// A master's header, footer, date-time and page-number frames, by class, and what they are read with: styles.xml, or
+// the document of its own a master page a design op made is held as.
+export interface FooterFrames {
+	readonly context: OdpContext
+	readonly fragment: Fragment
+	readonly elements: ReadonlyMap<string, number>
+	readonly masterName: string
+}
+
 // The view a package stream offers the renderer and the image service (OPC-shaped; ODF has no relationships).
 export interface OdpPackageView {
 	entry(name: string): ZipEntry | undefined
@@ -565,7 +574,7 @@ export class OdpParts {
 		}
 		const shapes = page < 0 ? [] : readShapes(this.context, scope, page)
 
-		this.pushMasterFooters(shapes, master, headerFooter, scope)
+		this.pushMasterFooters(shapes, this.footerFrames(master), headerFooter, scope)
 
 		let notes: SlideRef | undefined
 		const comments: CommentRef[] = []
@@ -761,11 +770,11 @@ export class OdpParts {
 	// no per-page copy of it): synthetic, and no edit of the slide can change it.
 	private pushMasterFooters(
 		shapes: ShapeNode[],
-		master: MasterInfo | undefined,
+		frames: FooterFrames | undefined,
 		settings: OdpHeaderFooter | undefined,
 		scope: ShapeScope
 	): void {
-		if (master === undefined || this.stylesFragment === undefined) return
+		if (frames === undefined) return
 
 		const fields = scope.text.fields
 		const display = (name: "date-time" | "footer" | "page-number", fallback: boolean): boolean => settings?.display[name] ?? fallback
@@ -776,12 +785,12 @@ export class OdpParts {
 		]
 
 		for (const [kind, visible] of shown) {
-			const element = master.footers.get(kind)
+			const element = frames.elements.get(kind)
 
 			if (!visible || element === undefined) continue
 
-			const footerScope: ShapeScope = { ...scope, fragment: this.stylesFragment, masterBoxes: new Map() }
-			const footer: ShapeNode | undefined = readShapeElements(this.context, footerScope, [element])[0]
+			const footerScope: ShapeScope = { ...scope, fragment: frames.fragment, masterBoxes: new Map() }
+			const footer: ShapeNode | undefined = readShapeElements(frames.context, footerScope, [element])[0]
 
 			if (footer === undefined) continue
 
@@ -791,6 +800,12 @@ export class OdpParts {
 		}
 	}
 
+	private footerFrames(master: MasterInfo | undefined): FooterFrames | undefined {
+		return master === undefined || this.stylesFragment === undefined
+			? undefined
+			: { context: this.context, fragment: this.stylesFragment, elements: master.footers, masterName: master.name }
+	}
+
 	// A source page's header and footer settings (parsed or not), from its start tag and drawing-page style.
 	headerFooter(ref: SlideRef): OdpHeaderFooter | undefined {
 		const head = this.heads.get(ref)
@@ -798,17 +813,16 @@ export class OdpParts {
 		return head === undefined ? undefined : headerFooterOf(head.attributes, this.pageStyle(head.style, "content").attributes)
 	}
 
-	// The master footers a page an op made on `master` shows with `settings`, as a read page with them shows them,
-	// pushed onto its shapes with ids from `nextId`.
-	pushNewPageFooters(shapes: ShapeNode[], master: SlideRef | undefined, settings: OdpHeaderFooter, nextId: () => number): void {
-		let info: MasterInfo | undefined
+	// The footers a page an op put on `master` shows with `settings`, as a read page with them shows them, with ids from
+	// `nextId`; `held`: the frames of a master page a design op made.
+	masterFooters(master: SlideRef, settings: OdpHeaderFooter, nextId: () => number, held?: FooterFrames): ShapeNode[] {
+		const frames = held ?? this.footerFrames([...this.masters.values()].find(each => each.ref === master))
+		const shapes: ShapeNode[] = []
 
-		for (const each of this.masters.values()) if (each.ref === master) info = each
+		if (frames === undefined) return shapes
 
-		if (info === undefined || this.stylesFragment === undefined) return
-
-		const scope: ShapeScope = {
-			fragment: this.stylesFragment,
+		this.pushMasterFooters(shapes, frames, settings, {
+			fragment: frames.fragment,
 			text: { fields: this.declFields(settings) },
 			masterBoxes: new Map(),
 			nextId,
@@ -816,10 +830,10 @@ export class OdpParts {
 			charts: new Set(),
 			clips: [],
 			unread: 0,
-			masterName: info.name
-		}
+			masterName: frames.masterName
+		})
 
-		this.pushMasterFooters(shapes, info, settings, scope)
+		return shapes
 	}
 
 	// A drawing-page style's properties (§17.25), its chain resolved.

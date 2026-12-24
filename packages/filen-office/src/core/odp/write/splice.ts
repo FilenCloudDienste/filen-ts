@@ -38,6 +38,7 @@ import type { EmitPiece } from "../../pptx/write/types"
 import { emitOdp, type OdpEmitContext } from "./emit"
 import { copyObject, isChartObject } from "./emit/chart"
 import { odpDesignStyles } from "./emit/design"
+import { boxesMovedSinceBase } from "../../presentation/edit/apply/design"
 import { IDENTITY, OdpShapeWriter, hasAspects, type Aspects } from "./emit/shape"
 import { newPage, pageAspects, pageChanges, startTag, timingPieces } from "./emit/slide"
 import { odpTransitionPar, odpTransitionSound, pageIdOf, placeTransitionPar, transitionParOf, withTransitionPar } from "./emit/transition"
@@ -1509,8 +1510,10 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 	const settingsChanged = structural || changes.presentation.has("customShows") || show !== undefined
 	const rewritten = pages.some(page => page.kind === "written")
 	// styles.xml: a slide size change (page layouts, moved master shapes), the drawing resources the written pages
-	// name, and the gallery master pages (emit/design.ts).
-	const sized = odpDesignStyles(deck, parts.stylesFragment, splicer.styles, changes.presentation.has("size"))
+	// name, and the gallery master pages (emit/design.ts). Two size changes may end at the file's size with the masters
+	// moved and scaled.
+	const resized = changes.presentation.has("size") || boxesMovedSinceBase(deck)
+	const sized = odpDesignStyles(deck, parts.stylesFragment, splicer.styles, resized)
 
 	if (isRefused(sized)) return sized
 

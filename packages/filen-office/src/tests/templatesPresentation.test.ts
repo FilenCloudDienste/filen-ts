@@ -6,11 +6,13 @@ import { unzipSync } from "fflate"
 import { bytesSource } from "../core/opc/index"
 import { openOdp } from "../core/odp/read/document"
 import { openPptx } from "../core/pptx/package"
+import { contrastRatio } from "../core/presentation/accessibility"
 import { masterGalleryTheme } from "../core/presentation/edit/apply/design"
 import { blankOdp } from "../core/templates/odp"
 import { blankPptx } from "../core/templates/pptx"
 import { FILEN_THEMES } from "../core/templates/themes/catalog"
-import { LAYOUT_TYPES } from "../core/templates/themes/pptx"
+import { odpColor, odpThemeStyles } from "../core/templates/themes/odp"
+import { DATE, FOOTER, LAYOUT_TYPES, NUMBER, WIDESCREEN, decorationOf } from "../core/templates/themes/pptx"
 import { decodeUtf8 } from "../core/xml/index"
 import { OpenXmlSdk, openXmlSdkMissing, sdkErrorCounts } from "./oracles/openXmlSdk"
 
@@ -129,6 +131,48 @@ describe("the Filen themes", () => {
 			expect(fonts.has(theme.major) && fonts.has(theme.minor)).toBe(true)
 			expect(parts["ppt/theme/theme1.xml"]).toContain(`name="Filen ${theme.id} ${String(variant + 1)}"`)
 			expect(parts["ppt/slideMasters/slideMaster1.xml"]).toContain(dark ? 'bg1="dk1" tx1="lt1"' : 'bg1="lt1" tx1="dk1"')
+		}
+	})
+
+	it("fill no decoration under the date, the footer or the slide number", () => {
+		for (const theme of FILEN_THEMES) {
+			const decoration = decorationOf(theme)
+
+			if (decoration === undefined || decoration.outline === true) continue
+
+			const { box, geometry } = decoration
+
+			for (const { x, y, w, h } of [DATE, FOOTER, NUMBER]) {
+				const right = x + w
+				const bottom = y + h
+				const apart = right <= box.x || x >= box.x + box.w || bottom <= box.y || y >= box.y + box.h
+				// The corner triangle's right angle is at its box's bottom right: the frame's own is outside its long side.
+				const beside = geometry === "rtTriangle" && (right - box.x) / box.w + (bottom - box.y) / box.h <= 1
+
+				expect(apart || beside, theme.id).toBe(true)
+			}
+		}
+	})
+
+	it("draw an ODP master's date, footer and slide number readable on the background, in a frame without fill or line", () => {
+		for (const { theme, variant } of VARIANTS) {
+			const { automatic } = odpThemeStyles(theme, variant, WIDESCREEN, { master: "T", prefix: "T" })
+			const backgrounds = theme.variants[variant]?.background === "gradient" ? (["bg1", "bg2"] as const) : (["bg1"] as const)
+
+			for (const kind of ["date-time", "footer", "page-number"]) {
+				const name = `${theme.id} ${String(variant)} ${kind}`
+				const style = new RegExp(`<style:style style:name="T${kind}".*?</style:style>`, "u").exec(automatic)?.[0] ?? ""
+				const color = /fo:color="#([0-9a-f]{6})"/u.exec(style)?.[1] ?? ""
+
+				// LibreOffice takes neither from the parent style: it would fill the frame in its default blue.
+				expect(style, name).toMatch(/<style:graphic-properties draw:stroke="none" draw:fill="none"/u)
+
+				for (const background of backgrounds)
+					expect(
+						contrastRatio(color, odpColor(theme, variant, background).slice(1)),
+						`${name} on ${background}`
+					).toBeGreaterThanOrEqual(4.5)
+			}
 		}
 	})
 })

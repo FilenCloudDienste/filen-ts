@@ -173,7 +173,8 @@ const DECORATIONS: Readonly<Record<Exclude<ThemeDecoration, "none">, Decoration>
 	sideBand: { box: { x: 0.975, y: 0, w: 0.025, h: 1 }, geometry: "rect" },
 	frame: { box: { x: 0.02, y: 0.0356, w: 0.96, h: 0.9288 }, geometry: "rect", outline: true },
 	titleRule: { box: { x: MARGIN_X, y: 0.2495, w: 0.1, h: 0.006 }, geometry: "rect" },
-	corner: { box: { x: 0.88, y: 0.79, w: 0.12, h: 0.21 }, geometry: "rtTriangle", flipH: true }
+	// Small enough to end beside NUMBER, whose text sits at that end.
+	corner: { box: { x: 0.92, y: 0.86, w: 0.08, h: 0.14 }, geometry: "rtTriangle", flipH: true }
 }
 
 export function decorationOf(theme: FilenTheme): Decoration | undefined {

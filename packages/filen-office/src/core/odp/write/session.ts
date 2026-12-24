@@ -1,13 +1,24 @@
 import { OdfNs, OdfStyleResolver, OdfStyleSheet } from "../../odf/index"
 import { nextShapeId } from "../../presentation/ids"
-import type { DesignReading } from "../../presentation/edit/apply/design"
+import { masterOfSlide, textScaleOf, type DesignReading } from "../../presentation/edit/apply/design"
+import { ContentScaler } from "../../presentation/edit/apply/designScale"
+import type { MasterFooterReading } from "../../presentation/edit/apply/masterFooters"
 import type { ComparingReading } from "../../presentation/edit/apply/table"
 import type { SlideSourceReading } from "../../presentation/edit/apply/slide"
 import type { ReferenceFacts } from "../../presentation/edit/integrity"
-import { refused, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef } from "../../presentation/model"
+import {
+	refused,
+	type Deck,
+	type OdpHeaderFooter,
+	type Refused,
+	type ShapeNode,
+	type SlideNode,
+	type SlideRef
+} from "../../presentation/model"
 import { XmlError, decodeUtf8, encodeUtf8, parseXml } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
 import { Fragment, type OdpContext } from "../read/context"
+import type { FooterFrames } from "../read/document"
 import { fillOf } from "../read/fills"
 import { readShapeElements, readShapes, type ShapeScope } from "../read/shapes"
 import { masterMoveRefusal } from "./emit/design"
@@ -63,6 +74,9 @@ function newMasterName(deck: Deck, styles: Uint8Array | undefined): string {
 	return name
 }
 
+// The footer frames of each master page readDesignMaster read, by the master's node.
+const DESIGN_FOOTERS = new WeakMap<SlideNode, FooterFrames>()
+
 // A master page a design op made (a styles document of its own: themes/odp.ts odpGalleryMaster), read as the reader
 // reads styles.xml's: against a style sheet of the document's own styles and the deck's default styles, its shapes
 // referring into the held document.
@@ -112,7 +126,15 @@ function readDesignMaster(source: OdpWriteSource, bytes: Uint8Array, ref: SlideR
 			? undefined
 			: fillOf(context.resolver.resolve("drawing-page", page.drawStyle, "styles").properties("drawing-page"), sheet.drawResources)
 
-	return {
+	const elements = new Map<string, number>()
+
+	for (const { src } of shapes) {
+		const presentationClass = src?.format === "odp" ? fragment.attributes(src.node).get("presentation:class") : undefined
+
+		if (src?.format === "odp" && presentationClass !== undefined) elements.set(presentationClass, src.node)
+	}
+
+	const master: SlideNode = {
 		ref,
 		kind: "master",
 		part: "/styles.xml",
@@ -125,6 +147,10 @@ function readDesignMaster(source: OdpWriteSource, bytes: Uint8Array, ref: SlideR
 		comments: [],
 		revision: 0
 	}
+
+	DESIGN_FOOTERS.set(master, { context, fragment, elements, masterName: name })
+
+	return master
 }
 
 // `holdsMedia`: false for a deck a flat document opened, whose saves hold no medium's stream (ApplyContext).
@@ -133,7 +159,7 @@ export function odpSourceReading(
 	source: OdpWriteSource,
 	refs: OdpSessionRefs,
 	holdsMedia = true
-): SlideSourceReading & DesignReading & ComparingReading {
+): SlideSourceReading & DesignReading & ComparingReading & MasterFooterReading {
 	const parts = source.parts
 	const content = parts.content
 	// A held fragment: markup an inverse held, parsed under the content root (so it reads with content.xml's scope).
@@ -190,6 +216,39 @@ export function odpSourceReading(
 		const shape = shapesOf(fragment, page)[0]
 
 		return shape === undefined ? refused("malformed", "held shape markup") : shape
+	}
+
+	// A page an op made holds its own header and footer settings; a source page's (parsed or not, or restored) are its
+	// head's.
+	const settingsOf = (ref: SlideRef): OdpHeaderFooter | undefined => {
+		const node = deck.nodes.get(ref)
+
+		return node?.odpHeaderFooter ?? (node !== undefined && node.src === undefined ? undefined : parts.headerFooter(ref))
+	}
+	const footersOf = (slide: SlideNode, settings: OdpHeaderFooter | undefined): ShapeNode[] => {
+		const ref = masterOfSlide(deck, slide)
+		const master = ref === undefined ? undefined : deck.nodes.get(ref)
+
+		if (master === undefined || settings === undefined) return []
+
+		const made = DESIGN_FOOTERS.get(master)
+		let next = nextShapeId(slide.shapes) - 1
+		const footers = parts.masterFooters(master.ref, settings, () => ++next, made)
+
+		// A size change since the last save moved and scaled a master of the file, not its source (one made here is made
+		// again at the new size).
+		if (made === undefined) {
+			const scale = textScaleOf(deck)
+
+			for (const footer of footers) {
+				const frame = master.shapes.find(shape => shape.ph?.type === footer.ph?.type)
+
+				if (frame?.xfrm !== undefined) footer.xfrm = { ...frame.xfrm }
+				if (footer.text !== undefined && scale !== 1) footer.text = new ContentScaler(scale).body(footer.text)
+			}
+		}
+
+		return footers
 	}
 
 	return {
@@ -260,21 +319,14 @@ export function odpSourceReading(
 		// A new page (an add or a duplicate) is a part of its own under a ref nothing else names.
 		newPart: () => odpPagePart(refs.next()),
 		headerFooterFrom(slide, neighbour) {
-			const node = deck.nodes.get(neighbour)
-			// A page an op made holds its own; a source page's (parsed or not, or restored) are its head's.
-			const settings =
-				node?.odpHeaderFooter ?? (node !== undefined && node.src === undefined ? undefined : parts.headerFooter(neighbour))
+			const settings = settingsOf(neighbour)
 
 			if (settings === undefined) return
 
 			slide.odpHeaderFooter = settings
-
-			const layout = slide.parent === undefined ? undefined : deck.nodes.get(slide.parent)
-			const master = layout?.kind === "master" ? layout.ref : layout?.parent
-			let next = nextShapeId(slide.shapes) - 1
-
-			parts.pushNewPageFooters(slide.shapes, master, settings, () => ++next)
+			slide.shapes.push(...footersOf(slide, settings))
 		},
+		masterFooters: slide => footersOf(slide, settingsOf(slide.ref)),
 		facts: NO_FACTS,
 		partOf: ref => deck.nodes.get(ref)?.part ?? (deck.slides.includes(ref) ? odpPagePart(ref) : undefined),
 		// A gallery theme is a master page of styles.xml: only a master is held (ODP has no theme or layout parts; layouts

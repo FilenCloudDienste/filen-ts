@@ -4,7 +4,7 @@ import { bytesSource } from "../core/opc/index"
 import { openOdp } from "../core/odp/read/document"
 import { backgroundOp } from "../core/presentation/edit/commands/design"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { Background, Deck, SlideNode } from "../core/presentation/model"
+import type { Background, Deck, ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
 import { zipParts, type TemplatePart } from "../core/templates/zip"
 import { designOdp } from "./presentationDesignFixtures"
 import { driveSession } from "./odpWriteDrive"
@@ -56,6 +56,47 @@ function png(rgb: readonly [number, number, number], size = 4): Uint8Array {
 	for (let k = 0; k < size * size; k++) pixels.set([...rgb, 255], k * 4)
 
 	return encodePng(pixels, size, size)
+}
+
+// A deck whose pages show a fixed date, a footer and the slide number.
+function footedOdp(): Promise<Uint8Array> {
+	return designOdp(2, markup =>
+		markup
+			.replace(
+				"</office:automatic-styles>",
+				'<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:display-date-time="true" presentation:display-footer="true" presentation:display-page-number="true"/></style:style></office:automatic-styles>'
+			)
+			.replace(
+				"<office:presentation>",
+				'<office:presentation><presentation:footer-decl presentation:name="ftr1">Footer text</presentation:footer-decl>' +
+					'<presentation:date-time-decl presentation:name="dtd1" presentation:source="fixed">1 May</presentation:date-time-decl>'
+			)
+			.replace(
+				/<draw:page /gu,
+				'<draw:page draw:style-name="dp1" presentation:use-footer-name="ftr1" presentation:use-date-time-name="dtd1" '
+			)
+	)
+}
+
+// The master's footers each slide shows, without what a reading numbers anew (sources, shape and field ids), their
+// boxes to 0.01 cm (the file's lengths are rounded).
+function shownFooters(slides: readonly (SlideNode | undefined)[]): unknown[] {
+	return slides.map(slide =>
+		(slide?.shapes ?? [])
+			.filter(shape => shape.synthetic === true)
+			.map(({ ph, xfrm, text }) => ({
+				type: ph?.type,
+				box: xfrm === undefined ? undefined : [xfrm.x, xfrm.y, xfrm.cx, xfrm.cy].map(length => Math.round(length / 3600)),
+				levels: text?.lstStyle?.levels,
+				paragraphs: text?.paragraphs.map(paragraph =>
+					paragraph.runs.map(run => (run.kind === "fld" ? { ...run, id: undefined, text: undefined } : run))
+				)
+			}))
+	)
+}
+
+function liveSlides(deck: Deck): (SlideNode | undefined)[] {
+	return deck.slides.map(ref => deck.nodes.get(ref))
 }
 
 const GRADIENT: Background = {
@@ -282,6 +323,233 @@ describe("a gallery theme on an ODP deck", () => {
 		const readMaster = read.deck.nodes.get(read.deck.masters[2] as never)
 
 		expect(readMaster?.background).toEqual(master?.background)
+	})
+
+	it("keeps the date, footer text and slide number the pages show, from the new master's frames", async () => {
+		const bytes = await footedOdp()
+		const d = await driveSession(bytes)
+
+		await run(d, {
+			family: "design",
+			kind: "setTheme",
+			theme: { kind: "gallery", id: "slate", variant: 3 },
+			slides: [...d.session.deck.slides]
+		})
+
+		const read = await reopen(await saved(d))
+
+		expect(read.slides).toHaveLength(2)
+
+		for (const slide of read.slides) {
+			const footers = slide.shapes.filter(shape => shape.synthetic === true)
+			const runs = footers.map(shape => shape.text?.paragraphs.flatMap(paragraph => paragraph.runs))
+
+			expect(masterOf(read.deck, slide)?.name).toBe("Filen slate 4")
+			expect(footers.map(shape => shape.ph?.type)).toEqual(["dt", "ftr", "sldNum"])
+			expect(runs).toMatchObject([[{ text: "1 May" }], [{ kind: "r", text: "Footer text" }], [{ kind: "fld", type: "slidenum" }]])
+		}
+	})
+
+	it("shows the new master's footers before a save as the saved file does, and the old ones again on undo", async () => {
+		const d = await driveSession(await footedOdp())
+		const deck = d.session.deck
+		const theme = { kind: "gallery", id: "harbor", variant: 3 } as const
+
+		await run(d, { family: "design", kind: "setTheme", theme: { kind: "gallery", id: "slate", variant: 0 }, slides: [...deck.slides] })
+
+		const shapes = (): unknown[] => liveSlides(deck).map(slide => slide?.shapes.map(({ id, name }) => [id, name]))
+		const before = [shapes(), shownFooters(liveSlides(deck))]
+
+		await run(d, { family: "design", kind: "setTheme", theme, slides: [...deck.slides] })
+
+		const after = [shapes(), shownFooters(liveSlides(deck))]
+
+		// The dark variant's text colour, not the light one's.
+		expect(JSON.stringify(before[1]).toLowerCase()).toContain("334155")
+		expect(JSON.stringify(after[1]).toLowerCase()).not.toContain("334155")
+		expect(JSON.stringify(after[1]).toLowerCase()).toContain("f4f8fb")
+
+		expect(shownFooters(liveSlides(deck))).toEqual(shownFooters((await reopen(await saved(d))).slides))
+
+		expect((await d.undo()).ok).toBe(true)
+		expect([shapes(), shownFooters(liveSlides(deck))]).toEqual(before)
+		expect(shownFooters(liveSlides(deck))).toEqual(shownFooters((await reopen(await saved(d))).slides))
+
+		expect((await d.redo()).ok).toBe(true)
+		expect([shapes(), shownFooters(liveSlides(deck))]).toEqual(after)
+	})
+
+	it.each(["none", "ensureFit"] as const)(
+		"shows a file master's and a gallery master's footers at a new slide size (%s)",
+		async scale => {
+			const d = await driveSession(await footedOdp())
+			const deck = d.session.deck
+			const [first, second] = deck.slides
+			const slate = deck.nodes.get(deck.masters[1] as SlideRef)
+
+			if (first === undefined || second === undefined || slate === undefined) throw new Error("no slides")
+
+			await run(d, { family: "design", kind: "setTheme", theme: { kind: "gallery", id: "harbor", variant: 3 }, slides: [first] })
+
+			const before = shownFooters(liveSlides(deck))
+
+			await run(d, { family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale })
+			await run(d, {
+				family: "design",
+				kind: "setTheme",
+				theme: { kind: "deck", part: `/styles.xml#${slate.name ?? ""}` },
+				slides: [second]
+			})
+
+			const read = shownFooters((await reopen(await saved(d))).slides)
+
+			expect(shownFooters(liveSlides(deck))).toEqual(read)
+
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(shownFooters(liveSlides(deck))).toEqual(before)
+		}
+	)
+
+	it.each(["none", "ensureFit", "maximize"] as const)(
+		"keeps every shape at its place among a gallery master's footers through a slide size change and its undo (%s)",
+		async scale => {
+			const d = await driveSession(await footedOdp())
+			const deck = d.session.deck
+			const [slide] = deck.slides
+
+			if (slide === undefined) throw new Error("no slide")
+
+			// Without the sources, which a redo numbers anew.
+			const shapes = (): ShapeNode[] =>
+				JSON.parse(
+					JSON.stringify(deck.nodes.get(slide)?.shapes ?? [], (key, value: unknown) => (key === "src" ? undefined : value))
+				) as ShapeNode[]
+			const names = (): string[] => shapes().map(shape => shape.name)
+
+			await run(d, {
+				family: "design",
+				kind: "setTheme",
+				theme: { kind: "gallery", id: "harbor", variant: 3 },
+				slides: [...deck.slides]
+			})
+
+			for (const [at, name] of ["A", "B", "C"].entries())
+				await run(d, {
+					family: "shape",
+					kind: "insert",
+					slide,
+					shape: {
+						id: 50 + at,
+						name,
+						kind: "sp",
+						hidden: false,
+						props: { geometry: { kind: "preset", preset: "rect", guides: [] } },
+						xfrm: { x: 1_000_000, y: 1_000_000, cx: 2_000_000, cy: 700_000, rot: 0, flipH: false, flipV: false },
+						text: {
+							bodyPr: {},
+							paragraphs: [
+								{
+									pPr: {},
+									runs: [
+										{ kind: "r", text: "Large", rPr: { sz: 4000, b: true } },
+										{ kind: "r", text: "small", rPr: { sz: 2000 } }
+									]
+								}
+							]
+						}
+					}
+				})
+
+			const inserted = names()
+
+			// The new shapes stand after the footers.
+			expect(inserted.slice(-3)).toEqual(["A", "B", "C"])
+
+			await run(d, { family: "shape", kind: "zOrder", slide, shapes: [51], to: "forward" })
+
+			const before = shapes()
+
+			await run(d, { family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale })
+
+			const after = shapes()
+
+			expect(after.map(shape => shape.name)).toEqual(before.map(shape => shape.name))
+
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(shapes()).toEqual(before)
+			expect(await d.redo()).toMatchObject({ ok: true })
+			expect(shapes()).toEqual(after)
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(shapes()).toEqual(before)
+
+			const read = await reopen(await saved(d))
+			const sizes = read.slides[0]?.shapes
+				.filter(shape => ["A", "B", "C"].includes(shape.name))
+				.map(shape => [shape.name, shape.text?.paragraphs[0]?.runs.map(run => (run.kind === "opaque" ? undefined : run.rPr.sz))])
+
+			expect(sizes).toEqual(["A", "C", "B"].map(name => [name, [4000, 2000]]))
+
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(names()).toEqual(inserted)
+		}
+	)
+
+	it.each([
+		["back to the file's size", false],
+		["after a save, its undo and another scale", true]
+	] as const)("writes the file's masters where a second size change put them (%s)", async (_, undone) => {
+		const d = await driveSession(await designOdp(2))
+		const deck = d.session.deck
+		const { cx, cy } = deck.size
+		const masters = (of: Deck): unknown[] =>
+			of.masters.map(ref =>
+				of.nodes
+					.get(ref)
+					?.shapes.map(({ xfrm, text }) => [
+						xfrm === undefined ? undefined : [xfrm.x, xfrm.y, xfrm.cx, xfrm.cy].map(length => Math.round(length / 3600)),
+						text?.lstStyle?.levels[0]?.defRPr?.sz
+					])
+			)
+
+		await run(d, { family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale: "ensureFit" })
+
+		if (undone) {
+			await saved(d)
+			expect(await d.undo()).toMatchObject({ ok: true })
+			await run(d, { family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale: "maximize" })
+		} else await run(d, { family: "design", kind: "setSize", cx, cy, scale: "ensureFit" })
+
+		expect(masters((await reopen(await saved(d))).deck)).toEqual(masters(deck))
+	})
+
+	it("shows a gallery master's footers on a page added to it, and on a page a layout of it moves there", async () => {
+		const d = await driveSession(await footedOdp())
+		const deck = d.session.deck
+		const [first, second] = deck.slides
+
+		if (first === undefined || second === undefined) throw new Error("no slides")
+
+		await run(d, { family: "design", kind: "setTheme", theme: { kind: "gallery", id: "harbor", variant: 3 }, slides: [first] })
+
+		const layout = deck.nodes.get(first)?.parent
+		const before = structuredClone(deck.nodes.get(second)?.shapes)
+
+		if (layout === undefined) throw new Error("no layout")
+
+		await run(d, { family: "slide", kind: "setLayout", slide: second, layout })
+		expect((await d.undo()).ok).toBe(true)
+		expect(deck.nodes.get(second)?.shapes).toEqual(before)
+		expect((await d.redo()).ok).toBe(true)
+		await run(d, { family: "slide", kind: "add", layout, at: 1 })
+
+		const live = shownFooters(liveSlides(deck))
+
+		expect(live).toHaveLength(3)
+		expect(live[0]).toHaveLength(3)
+		expect(live[1]).toEqual(live[0])
+		expect(live[2]).toEqual(live[0])
+		expect(live).toEqual(shownFooters((await reopen(await saved(d))).slides))
 	})
 
 	it("undoes to the file's master and the next save takes the gallery master page out again", async () => {

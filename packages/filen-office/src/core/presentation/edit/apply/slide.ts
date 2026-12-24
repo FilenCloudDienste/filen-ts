@@ -18,7 +18,8 @@ import {
 import type { ApplyContext, ApplyFamily, ApplyResult, Dirt, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { holdDiagramCopies } from "./smartart"
-import { designReadingOf, importDesigns, importDesignTouches } from "./design"
+import { designReadingOf, importDesigns, importDesignTouches, masterOfSlide } from "./design"
+import { heldFooters, restoreFooters, showMasterFooters, type HeldFooters } from "./masterFooters"
 import { heldChart, isHeldChart } from "./chart"
 import { namesLostImage, registerInsertedImage, reinstateInsertedImage, reviveWrittenImage, writtenImagesBack } from "./picture"
 import { withDeckIds } from "../portable"
@@ -1041,6 +1042,9 @@ function gluedPlaceholders<O extends SlideOp>(
 	return node?.kind === "slide" ? withGluedEnds(deck, node, context, (shape, at) => moveLock(shape, at) === undefined, run) : run()
 }
 
+// By the inverse of a layout change: the master's footers the slide showed (none in pptx).
+const FOOTERS_BACK = new WeakMap<DeckOp, HeldFooters>()
+
 function setLayout(deck: Deck, op: OpOf<"slide"> & { kind: "setLayout" }, context: ApplyContext): ApplyResult<typeof op> {
 	const node = deck.nodes.get(op.slide)
 	const layout = deck.nodes.get(op.layout)
@@ -1051,7 +1055,8 @@ function setLayout(deck: Deck, op: OpOf<"slide"> & { kind: "setLayout" }, contex
 
 	// A placeholder the new layout has no placeholder of its idx for takes the idx of one of its type (PowerPoint's
 	// re-parenting); the inverse puts those shapes back as they were.
-	const back: DeckOp[] = [{ family: "slide", kind: "setLayout", slide: op.slide, layout: node.parent }]
+	const first: DeckOp = { family: "slide", kind: "setLayout", slide: op.slide, layout: node.parent }
+	const back: DeckOp[] = [first]
 	const renumbered: { shape: ShapeNode; idx: number }[] = []
 
 	for (const [index, shape] of node.shapes.entries()) {
@@ -1103,8 +1108,15 @@ function setLayout(deck: Deck, op: OpOf<"slide"> & { kind: "setLayout" }, contex
 	// Renumbered only once nothing can refuse: a refusal above leaves the slide as it was.
 	for (const { shape, idx } of renumbered) if (shape.ph !== undefined) shape.ph = { ...shape.ph, idx, idxWritten: true }
 
+	const master = masterOfSlide(deck, node)
+	const undone = FOOTERS_BACK.get(op)
+
+	FOOTERS_BACK.set(first, heldFooters(node))
 	node.parent = op.layout
 	node.revision++
+
+	if (undone !== undefined) restoreFooters(node, undone)
+	else if (masterOfSlide(deck, node) !== master) showMasterFooters(node, context)
 
 	return { kind: "applied", inverse: { ops: back, bytes: 0 }, op }
 }

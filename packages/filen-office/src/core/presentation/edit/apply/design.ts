@@ -24,6 +24,7 @@ import {
 import { ContentScaler, holdsLock, statedValues, statesWithin } from "./designScale"
 import { onHeldPage, pageMarkup, sourceReading } from "./heldPage"
 import { namesLostImage, registerInsertedImage } from "./picture"
+import { heldFooters, restoreFooters, showMasterFooters, type HeldFooters } from "./masterFooters"
 import { moveLock } from "./shape"
 import { isRefused } from "../../refusal"
 import { decodeUtf8 } from "../../../xml/utf8"
@@ -149,6 +150,7 @@ interface DesignState {
 	readonly masters: readonly SlideRef[]
 	readonly layouts: readonly SlideRef[]
 	readonly parents: readonly (readonly [SlideRef, SlideRef])[]
+	readonly footers: ReadonlyMap<SlideRef, HeldFooters>
 }
 
 const PRIOR = new WeakMap<DesignOp, DesignState>()
@@ -242,6 +244,22 @@ function slidesOf(deck: Deck, refs: readonly SlideRef[]): SlideNode[] | Refused 
 	return out
 }
 
+// ODP: the master's footers each slide shows (a slide that shows none is not listed).
+function footersOf(deck: Deck): Map<SlideRef, HeldFooters> {
+	const footers = new Map<SlideRef, HeldFooters>()
+
+	if (deck.format !== "odp") return footers
+
+	for (const ref of deck.slides) {
+		const node = deck.nodes.get(ref)
+		const held = node === undefined ? [] : heldFooters(node)
+
+		if (held.length > 0) footers.set(ref, held)
+	}
+
+	return footers
+}
+
 function stateOf(deck: Deck): DesignState {
 	const parents: [SlideRef, SlideRef][] = []
 
@@ -251,7 +269,7 @@ function stateOf(deck: Deck): DesignState {
 		if (parent !== undefined) parents.push([ref, parent])
 	}
 
-	return { masters: [...deck.masters], layouts: [...deck.layouts], parents }
+	return { masters: [...deck.masters], layouts: [...deck.layouts], parents, footers: footersOf(deck) }
 }
 
 export function masterOfSlide(deck: Deck, slide: SlideNode): SlideRef | undefined {
@@ -815,6 +833,8 @@ function restore(deck: Deck, state: DesignState, reading: DesignReading | undefi
 		if (node !== undefined && node.parent !== parent) {
 			node.parent = parent
 			node.revision++
+
+			if (deck.format === "odp") restoreFooters(node, state.footers.get(slide) ?? [])
 		}
 	}
 
@@ -916,6 +936,7 @@ function applyGallery(
 
 		slide.parent = target
 		slide.revision++
+		showMasterFooters(slide, context)
 	}
 
 	dropUnusedGallery(deck)
@@ -1023,6 +1044,7 @@ function applyDeckTheme(deck: Deck, op: SetTheme, key: string, context: ApplyCon
 
 		slide.parent = target.ref
 		slide.revision++
+		showMasterFooters(slide, context)
 	}
 
 	dropUnusedGallery(deck)
@@ -1235,16 +1257,23 @@ export interface PageMapping {
 const UNMAPPED: PageMapping = { scale: 1, dx: 0, dy: 0 }
 
 // How many size changes that moved the content are in effect since the base file was read (an undo of one takes one
-// off; after a save, its undo counts -1): none, and every master shape stands at its source box. `mapping` is theirs
-// composed: where a source position is now.
+// off; after a save, its undo counts -1). `mapping` is theirs composed: where a source position is now. None and no
+// mapping (the undo of a saved change and a new one count none together): every master shape stands at its source box.
 const BOX_MOVES = new WeakMap<Deck, { readonly epoch: number; readonly moves: number; readonly mapping: PageMapping }>()
 // The size ops of inverses that move the content back, with the mapping of the change they undo.
 const MOVES_BACK = new WeakMap<DesignOp, PageMapping>()
+// ODP: by the inverse of a size change, the master's footers each slide showed (no shape op moves one).
+const FOOTERS_BACK = new WeakMap<DesignOp, ReadonlyMap<SlideRef, HeldFooters>>()
 
 export function boxesMovedSinceBase(deck: Deck): boolean {
 	const held = BOX_MOVES.get(deck)
 
-	return held !== undefined && held.epoch === baseEpoch(deck) && held.moves !== 0
+	if (held === undefined || held.epoch !== baseEpoch(deck)) return false
+
+	const { scale, dx, dy } = held.mapping
+
+	// An undo's mapping back is exact but for floating point.
+	return held.moves !== 0 || Math.abs(scale - 1) > 1e-9 || Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5
 }
 
 // The page mapping of the size changes in effect since the base file was read.
@@ -1466,6 +1495,8 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 	const inverse: DeckOp[] = []
 	const touches: Touch[] = [{ kind: "presentation", what: "size" }]
 	const scaled: { readonly node: SlideNode; readonly shape: ShapeNode; readonly xfrm: Xfrm }[] = []
+	const footers = footersOf(deck)
+	const footersBack = FOOTERS_BACK.get(op)
 	const gallery = GALLERY.get(deck)
 	const reading = designReadingOf(context)
 	const restoring = RESTORE.get(op)
@@ -1539,15 +1570,29 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 		}
 
 		// The inverse puts every xfrm back exactly (scaling back would round).
-		for (const { node, shape, xfrm } of scaled)
-			inverse.push({ family: "shape", kind: "setXfrm", target: { slide: node.ref, id: shape.id }, xfrm })
-	} else if (restoring !== undefined) {
-		const nodes = scaledNodes(deck, gallery)
+		for (const { node, shape, xfrm } of scaled) {
+			if (shape.synthetic !== true)
+				inverse.push({ family: "shape", kind: "setXfrm", target: { slide: node.ref, id: shape.id }, xfrm })
+		}
+	} else {
+		const nodes = restoring === undefined ? [] : scaledNodes(deck, gallery)
 
 		if (isRefused(nodes)) return nodes
 
-		scaleContent(deck, nodes, new ContentScaler(undefined, restoring.values), new Map(), touches)
-		scaleText(deck, 1 / restoring.scale)
+		// First: the walk below visits the shapes in the order it recorded their values in.
+		for (const [ref, held] of footersBack ?? []) {
+			const node = deck.nodes.get(ref)
+
+			if (node === undefined) continue
+
+			restoreFooters(node, held)
+			node.revision++
+		}
+
+		if (restoring !== undefined) {
+			scaleContent(deck, nodes, new ContentScaler(undefined, restoring.values), new Map(), touches)
+			scaleText(deck, 1 / restoring.scale)
+		}
 	}
 
 	const undone = MOVES_BACK.get(op)
@@ -1567,6 +1612,15 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 
 		// A layout of it the Slide Master view deleted stays out of the node table (its delete's undo puts it back).
 		for (const ref of design.layouts) if (!deck.layouts.includes(ref)) deck.nodes.delete(ref)
+
+		for (const ref of deck.slides) {
+			const node = deck.nodes.get(ref)
+
+			if (node === undefined || footersBack?.has(ref) === true || masterOfSlide(deck, node) !== design.master) continue
+
+			showMasterFooters(node, context)
+			node.revision++
+		}
 	}
 
 	for (const ref of deck.slides) touches.push(slideTouch(ref, { kind: "slidePart", part: "attributes" }))
@@ -1582,6 +1636,7 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 
 	if (recorded !== undefined) RESTORE.set(back, recorded)
 	if (moved !== undefined) MOVES_BACK.set(back, moved)
+	if (footers.size > 0) FOOTERS_BACK.set(back, footers)
 
 	TOUCHES.set(op, touches)
 	TOUCHES.set(back, touches)

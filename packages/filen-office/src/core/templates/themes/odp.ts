@@ -98,10 +98,11 @@ function frameOf(b: Box): Frame {
 	return [b.x, b.y, b.w, b.h]
 }
 
+// Each holds its field: a page has no copy of these frames, it shows the master's.
 const FOOTERS = [
-	["date-time", DATE, "start"],
-	["footer", FOOTER, "center"],
-	["page-number", NUMBER, "end"]
+	["date-time", DATE, "start", "<presentation:date-time/>"],
+	["footer", FOOTER, "center", "<presentation:footer/>"],
+	["page-number", NUMBER, "end", "<text:page-number>&lt;number&gt;</text:page-number>"]
 ] as const
 export const ODP_TITLE_SLIDE = { title: frameOf(TITLE_SLIDE.title), subtitle: frameOf(TITLE_SLIDE.subtitle) } as const
 // The content layouts' boxes, as the PresentationML master's Title and Content and Two Content layouts place them.
@@ -164,7 +165,8 @@ export function odpThemeStyles(
 	const text = odpColor(theme, variantIndex, "tx1")
 	const background = odpColor(theme, variantIndex, "bg1")
 	const accent = odpColor(theme, variantIndex, "accent1")
-	const footerColor = odpColor(theme, variantIndex, "tx2")
+	// A dark variant's tx2 is a surface colour, unreadable on its background.
+	const footerColor = variant.dark ? text : odpColor(theme, variantIndex, "tx2")
 	const presentationStyle = (name: string, graphic: string, paragraph: string, textProps: string, parent?: string): string =>
 		`<style:style style:name="${m}-${name}" style:family="presentation"${parent === undefined ? "" : ` style:parent-style-name="${m}-${parent}"`}>` +
 		`<style:graphic-properties ${graphic}/>${paragraph}${textProps}</style:style>`
@@ -217,7 +219,8 @@ export function odpThemeStyles(
 		FOOTERS.map(
 			([kind, , align]) =>
 				`<style:style style:name="${p}${kind}" style:family="presentation" style:parent-style-name="${m}-backgroundobjects">` +
-				'<style:graphic-properties draw:textarea-vertical-align="middle"/>' +
+				// LibreOffice does not take the stroke and fill from the parent: it would draw its default blue box.
+				'<style:graphic-properties draw:stroke="none" draw:fill="none" draw:textarea-vertical-align="middle"/>' +
 				`<style:paragraph-properties fo:text-align="${align}" style:font-independent-line-spacing="true"/>${textProperties(theme.minor, 12, footerColor, locale)}</style:style>`
 		).join("")
 	const decorationShape =
@@ -227,14 +230,18 @@ export function odpThemeStyles(
 				? `<draw:custom-shape draw:style-name="${p}gr" draw:layer="backgroundobjects" ${box(decoration.box.x, decoration.box.y, decoration.box.w, decoration.box.h, size)}>` +
 					'<draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:mirror-horizontal="true" draw:type="right-triangle" draw:enhanced-path="M 0 0 L 21600 21600 0 21600 0 0 Z N"/></draw:custom-shape>'
 				: `<draw:rect draw:style-name="${p}gr" draw:layer="backgroundobjects" ${box(decoration.box.x, decoration.box.y, decoration.box.w, decoration.box.h, size)}/>`
-	const frame = (cls: string, style: string, [x, y, w, h]: readonly number[]): string =>
-		`<draw:frame presentation:style-name="${style}" draw:layer="backgroundobjects" ${box(x ?? 0, y ?? 0, w ?? 0, h ?? 0, size)} presentation:class="${cls}" presentation:placeholder="true"><draw:text-box/></draw:frame>`
+	// Without `field`, an empty placeholder.
+	const frame = (cls: string, style: string, [x, y, w, h]: Frame, field?: string): string =>
+		`<draw:frame presentation:style-name="${style}" draw:layer="backgroundobjects" ${box(x, y, w, h, size)} presentation:class="${cls}"` +
+		(field === undefined
+			? ' presentation:placeholder="true"><draw:text-box/></draw:frame>'
+			: `><draw:text-box><text:p>${field}</text:p></draw:text-box></draw:frame>`)
 	const master =
 		`<style:master-page style:name="${m}"${names.displayName === undefined ? "" : ` style:display-name="${escapeAttribute(names.displayName)}"`} style:page-layout-name="${p}PM" draw:style-name="${p}dp">` +
 		decorationShape +
 		frame("title", `${m}-title`, ODP_CONTENT_SLIDE.title) +
 		frame("outline", `${m}-outline1`, ODP_CONTENT_SLIDE.body) +
-		FOOTERS.map(([kind, footer]) => frame(kind, `${p}${kind}`, frameOf(footer))).join("") +
+		FOOTERS.map(([kind, footer, , field]) => frame(kind, `${p}${kind}`, frameOf(footer), field)).join("") +
 		"</style:master-page>"
 
 	return { styles, automatic, master }
