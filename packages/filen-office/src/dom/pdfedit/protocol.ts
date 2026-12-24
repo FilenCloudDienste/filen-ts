@@ -14,7 +14,7 @@ import type { PdfSourceAttach } from "./pages/sources"
 import type { SyncRangePort } from "./syncRange"
 import type { PdfPageText } from "./text"
 import type { OcrRenderedPage } from "./ocr/pipeline"
-import type { TextEditSource, TextEditStyle } from "./textEdit/prepare"
+import type { PreparedTextEdit, TextEditSource, TextEditStyle } from "./textEdit/prepare"
 import type { PdfPageMarks } from "../../core/pdfedit/pageMarks"
 import type { TextEditChar, TextEditHit } from "./textEdit/target"
 import type { PdfTextLayout } from "./annotations/textAppearance"
@@ -334,11 +334,11 @@ export interface PdfEngineOps {
 		}
 		readonly value: PdfTextPreview
 	}
-	// New text laid out into a one-page overlay PDF (null for empty text), before the command that grafts it. Served by a
-	// worker that registers textPrepareRequest with its font files.
+	// New text laid out into a one-page overlay PDF, with its size (null for empty text), before the command that grafts
+	// it. Served by a worker that registers textPrepareRequest with its font files.
 	textPrepare: {
 		readonly args: { readonly source: TextEditSource; readonly text: string; readonly style: TextEditStyle }
-		readonly value: Uint8Array | null
+		readonly value: PreparedTextEdit | null
 	}
 	// The text of the text boxes a command would make or change (`args` as it takes them, without a layout) laid out with
 	// every other laid-out text box in a bundled face they use, for the command's `layout`; null when none needs one (a

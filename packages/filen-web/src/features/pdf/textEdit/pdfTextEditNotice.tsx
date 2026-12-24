@@ -4,14 +4,15 @@ import { Button } from "@/components/ui/button"
 
 // The one-line notice under the ribbon when clicked text can't be edited ("cantEdit": shapes, a Type 3 font, vertical
 // or curved text), there is no text where Edit text was used ("noText"), or an edit was refused because it would have
-// removed nearby text ("unsafe"). Where it sits is
-// the shell's; this is the line itself.
+// removed nearby text ("unsafe") or covered or displaced it ("crowded"). Where it sits is the shell's; this is the line
+// itself.
 
-export type PdfTextEditNoticeKind = "cantEdit" | "unsafe" | "noText"
+export type PdfTextEditNoticeKind = "cantEdit" | "unsafe" | "crowded" | "noText"
 
 const NOTICE_KEYS = {
 	cantEdit: "previewPdfTextEditNotPossible",
 	unsafe: "previewPdfTextEditUnsafe",
+	crowded: "previewPdfTextEditCrowded",
 	noText: "previewPdfTextEditNoText"
 } as const satisfies Record<PdfTextEditNoticeKind, string>
 

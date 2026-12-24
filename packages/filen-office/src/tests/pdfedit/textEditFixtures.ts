@@ -32,7 +32,7 @@ export const LATIN_CONTENT = `BT /F1 12 Tf 72 722 Td (${LINE}) Tj ET BT /F1 12 T
 
 // Pages have the fonts F1 (Helvetica), F2 (Times-Bold, as "ABCDEF+Garamond-Italic" when `garamond`), F3 (Type 3,
 // one square glyph for "A"), F4 (Arimo as an Identity-V Type0 font), F5 (Arimo as an Identity-H Type0 font, for
-// Hebrew).
+// Hebrew), F6 and F7 (Helvetica again, as a producer names one face it embeds in two subsets).
 export function makeDocument(spec: DocumentSpec): mupdf.PDFDocument {
 	const document = new mupdf.PDFDocument()
 	const helvetica = document.addSimpleFont(new mupdf.Font("Helvetica"))
@@ -66,7 +66,12 @@ export function makeDocument(spec: DocumentSpec): mupdf.PDFDocument {
 		DescendantFonts: arimo.get("DescendantFonts"),
 		ToUnicode: arimo.get("ToUnicode")
 	})
-	const resources = document.addObject({ Font: { F1: helvetica, F2: times, F3: type3, F4: arimo, F5: arimoHorizontal } })
+	const [firstSubset, secondSubset] = ["ABCDEF", "GHIJKL"].map(tag =>
+		document.addObject({ Type: "Font", Subtype: "Type1", BaseFont: `${tag}+Helvetica`, Encoding: "WinAnsiEncoding" })
+	)
+	const resources = document.addObject({
+		Font: { F1: helvetica, F2: times, F3: type3, F4: arimo, F5: arimoHorizontal, F6: firstSubset, F7: secondSubset }
+	})
 
 	for (const page of spec.pages) {
 		const object = document.addPage([...(page.mediaBox ?? [0, 0, 595, 842])], page.rotate ?? 0, resources, page.content)

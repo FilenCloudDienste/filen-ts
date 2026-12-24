@@ -4,12 +4,14 @@ import { layoutTextOverlay } from "../../core/pdfedit/textLayout"
 import {
 	applyAddText,
 	applyTextEdit,
+	fitTextEdit,
 	hitTestText,
 	narrowTarget,
 	newTextFrame,
 	prepareTextEdit,
 	previewTextEdit,
-	type TextEditTarget
+	type TextEditTarget,
+	type TextFitOutcome
 } from "../../dom/pdfedit/textEdit"
 import { allChars, readStext } from "../../dom/pdfedit/textEdit/stext"
 import { matchPdfFont } from "../../core/pdfedit/fontMatch"
@@ -218,7 +220,7 @@ describe("replacing text", () => {
 		const original = pageString(document, 0)
 
 		document.enableJournal()
-		inOperation(document, () => applyTextEdit(mupdf, document, 0, edit, overlay))
+		inOperation(document, () => applyTextEdit(mupdf, document, 0, edit, overlay?.bytes ?? null))
 		expect(pageString(document, 0)).toContain("Replaced line")
 		expect([...fontsOf(document, 0, "R")]).toEqual([expect.stringContaining("Arimo-Bold")])
 		expect(pageChars(document, 0).find(char => char.c === "R")?.size).toBeCloseTo(14, 1)
@@ -434,6 +436,538 @@ describe("replacing text", () => {
 		root.delete("MarkInfo")
 		expect(isTagged(document)).toBe(false)
 		document.destroy()
+	})
+})
+
+describe("text that no longer fits where it stood", () => {
+	const SIZE = 12
+	const PARAGRAPH = "BT /F1 12 Tf 14 TL 72 722 Td (Hello brave new world) Tj T* (second line of it) Tj T* (and the third) Tj ET"
+	const ROW = "BT /F1 12 Tf 72 722 Td (Unit price) Tj 150 0 Td (Amount) Tj 100 0 Td (99) Tj ET"
+	const TABLE = `${ROW} BT /F1 12 Tf 72 706 Td (Next row) Tj 150 0 Td (Two) Tj 100 0 Td (100) Tj ET`
+
+	// `from` of the block at `point` changed to `to`, as the editor applies it.
+	async function edit(document: mupdf.PDFDocument, from: string, to: string, point: readonly [number, number]) {
+		const before = target(document, point, "block")
+		const start = before.text.indexOf(from)
+
+		expect(start).toBeGreaterThanOrEqual(0)
+
+		let replaced = 0
+
+		document.enableJournal()
+
+		const outcome = await fitTextEdit(
+			before,
+			{ start, end: start + from.length, text: to },
+			(part, text) => prepareTextEdit(part, text, nodeFontAssets),
+			(part, overlay) => {
+				replaced = part.chars.length
+
+				return Promise.resolve(
+					inOperation(document, () => applyTextEdit(mupdf, document, 0, part, overlay?.bytes ?? null)).status === "applied"
+				)
+			}
+		)
+
+		return { outcome, replaced }
+	}
+
+	// `from` of the text at `point` changed to `to`; the glyphs of the page after, line by line
+	// (top to bottom, left to right).
+	async function change(
+		content: string,
+		from: string,
+		to: string,
+		point: readonly [number, number] = [76, LINE_Y - 4],
+		expected: TextFitOutcome = "applied",
+		// Edits applied before it, one by one.
+		earlier: readonly (readonly [string, string])[] = []
+	) {
+		const document = makeDocument({ pages: [{ content }] })
+
+		for (const [old, text] of earlier) expect((await edit(document, old, text, point)).outcome).toBe("applied")
+
+		const { outcome, replaced } = await edit(document, from, to, point)
+
+		expect(outcome).toBe(expected)
+
+		const rows: ReturnType<typeof pageChars>[] = []
+
+		for (const char of pageChars(document, 0)) {
+			const row = rows.find(([head]) => head !== undefined && Math.abs(head.y - char.y) < SIZE / 2)
+
+			if (row === undefined) rows.push([char])
+			else row.push(char)
+		}
+
+		document.destroy()
+		rows.sort(([a], [b]) => (a?.y ?? 0) - (b?.y ?? 0))
+
+		return rows.map(row => {
+			const inked = row.sort((a, b) => a.x - b.x).filter(char => char.c.trim() !== "")
+
+			inked.forEach((char, index) => {
+				const previous = inked[index - 1]
+
+				if (previous !== undefined)
+					expect(char.quad[0], `${previous.c} over ${char.c}`).toBeGreaterThan(previous.quad[2] - 0.06 * SIZE)
+			})
+
+			return {
+				text: row
+					.map(char => char.c)
+					.join("")
+					.replace(/\s+/gu, " ")
+					.trim(),
+				x: inked[0]?.x ?? 0,
+				end: inked.at(-1)?.quad[2] ?? 0,
+				y: inked[0]?.y ?? 0,
+				replaced
+			}
+		})
+	}
+
+	it.each([
+		["an inserted word", "new", "big new"],
+		["a longer word", "brave", "extraordinary"],
+		["a word that takes the space after it", "brave", "bravery"]
+	])("moves the rest of the line for %s", { timeout: TIMEOUT }, async (_name, from, to) => {
+		const [line, second] = await change(LATIN_CONTENT, from, to)
+
+		expect(line?.text).toBe(LINE.replace(from, to))
+		expect(line?.x).toBeCloseTo(72, 0)
+		expect(second?.text).toBe(SECOND)
+	})
+
+	it("replaces only the word when the new one fits", { timeout: TIMEOUT }, async () => {
+		const [line] = await change(LATIN_CONTENT, "brave", "break")
+
+		expect(line).toMatchObject({ text: "Hello break new world", replaced: 5 })
+	})
+
+	it("moves the rest of a paragraph's line that stays inside the block", { timeout: TIMEOUT }, async () => {
+		const rows = await change(PARAGRAPH, "line", "short line")
+
+		expect(rows.map(row => row.text)).toEqual(["Hello brave new world", "second short line of it", "and the third"])
+		expect(rows[1]?.replaced).toBeLessThan("second line of it".length)
+	})
+
+	it("wraps the block again when the line would leave it", { timeout: TIMEOUT }, async () => {
+		const content =
+			"BT /F1 12 Tf 14 TL 72 722 Td (Hello brave new world, here is a full line) Tj T* (second line of it) Tj T* (and the third) Tj ET"
+		const rows = await change(content, "brave", "extraordinarily brave")
+
+		expect(rows.map(row => row.text)).toEqual([
+			"Hello extraordinarily brave new world,",
+			"here is a full line",
+			"second line of it",
+			"and the third"
+		])
+		for (const row of rows) expect(row.x).toBeCloseTo(72, 0)
+	})
+
+	it.each([
+		["in place of a space", " new", "\nnew"],
+		["before a word", "new", "\nnew"]
+	])("starts the new line at the block's edge for a line break %s", { timeout: TIMEOUT }, async (_name, from, to) => {
+		const rows = await change("BT /F1 12 Tf 72 722 Td (Hello brave new world) Tj ET", from, to)
+
+		expect(rows.map(row => row.text)).toEqual(["Hello brave", "new world"])
+		expect(rows[1]?.x).toBeCloseTo(72, 0)
+	})
+
+	it("moves a paragraph's later lines down for a line break, its widest line kept whole", { timeout: TIMEOUT }, async () => {
+		const rows = await change(PARAGRAPH, "line", "\nline")
+
+		expect(rows.map(row => row.text)).toEqual(["Hello brave new world", "second", "line of it", "and the third"])
+		rows.forEach((row, index) => {
+			expect(row.x).toBeCloseTo(72, 0)
+			expect(row.y).toBeCloseTo(LINE_Y + index * 14, 0)
+		})
+	})
+
+	it("keeps a table's other cells in their columns", { timeout: TIMEOUT }, async () => {
+		const wider = await change(TABLE, "Unit", "Single unit")
+
+		expect(wider.map(row => row.text)).toEqual(["Single unit priceAmount99", "Next rowTwo100"])
+		expect(wider[0]?.replaced).toBe("Unit price".length)
+
+		// Wider than its column: the cells after it on the row move, the next row stays.
+		const wide = await change(TABLE, "price", "price of the whole thing sold here")
+
+		expect(wide.map(row => row.text)).toEqual(["Unit price of the whole thing sold here Amount 99", "Next rowTwo100"])
+
+		// A line break stays in its cell.
+		const broken = await change(ROW, "price", "\nprice")
+
+		expect(broken.map(row => row.text)).toEqual(["UnitAmount99", "price"])
+		expect(broken[1]?.x).toBeCloseTo(72, 0)
+	})
+
+	const LIST =
+		"BT /F1 12 Tf 14 TL 72 722 Td (-) Tj 18 0 Td (First item) Tj -18 -14 Td (-) Tj 18 0 Td (Second item) Tj -18 -14 Td (-) Tj 18 0 Td (Third item) Tj ET"
+	const BULLET =
+		"BT /F1 12 Tf 14 TL 72 722 Td (-) Tj 18 0 Td (First line of the bullet) Tj T* (second line of it) Tj T* (third line) Tj ET"
+
+	it.each([
+		["a full stop after a cell", TABLE, "\nAmount", ".\nAmount", ["Unit price.Amount99", "Next rowTwo100"]],
+		["a word after a cell", TABLE, "\nAmount", " net\nAmount", ["Unit price netAmount99", "Next rowTwo100"]],
+		["a word after the last cell of a row", TABLE, "\nNext", " EUR\nNext", ["Unit priceAmount99 EUR", "Next rowTwo100"]],
+		["words after a list item", LIST, "\n-\nSecond", ", (much)\n-\nSecond", ["-First item, (much)", "-Second item", "-Third item"]],
+		["a word after the last item", LIST, "Third item", "Third item more", ["-First item", "-Second item", "-Third item more"]]
+	])("keeps the rows of a table or list for %s", { timeout: TIMEOUT }, async (_name, content, from, to, expected) => {
+		const rows = await change(content, from, to)
+
+		expect(rows.map(row => row.text)).toEqual(expected)
+		expect(rows[0]?.replaced).toBeLessThanOrEqual("Third item".length)
+	})
+
+	it.each([
+		["a line break in a table's upper row", TABLE, "Unit price", "Unit\nprice"],
+		["a line break in a list's first item", LIST, "First item", "First\nitem"],
+		["a new line after a list's first item", LIST, "\n-\nSecond", "\nmore\n-\nSecond"],
+		["two cells at once", TABLE, "Unit price\nAmount\n99", "Item price\nAmount\n98"]
+	])("refuses what would cover or misplace the other rows: %s", { timeout: TIMEOUT }, async (_name, content, from, to) => {
+		const rows = await change(content, from, to, undefined, "crowded")
+
+		expect(rows.map(row => row.text)).toEqual(
+			content === TABLE ? ["Unit priceAmount99", "Next rowTwo100"] : ["-First item", "-Second item", "-Third item"]
+		)
+	})
+
+	it.each([
+		["a whole table", TABLE, "Unit price\nAmount\n99\nNext row\nTwo\n100", []],
+		["a whole list", LIST, "-\nFirst item\n-\nSecond item\n-\nThird item", []],
+		["the last item with its bullet", LIST, "\n-\nThird item", ["-First item", "-Second item"]],
+		// The same text is left without the item and the bullet after it.
+		["an item with its bullet", LIST, "Second item\n-\n", ["-First item", "-Third item"]],
+		["a row", TABLE, "\nNext row\nTwo\n100", ["Unit priceAmount99"]],
+		["the last cells of a row", ROW, "\nAmount\n99", ["Unit price"]],
+		["the end of a cell and the next one", TABLE, " price\nAmount", ["Unit99", "Next rowTwo100"]]
+	])("takes out %s and leaves the others where they are", { timeout: TIMEOUT }, async (_name, content, from, expected) => {
+		const rows = await change(content, from, "")
+
+		expect(rows.map(row => row.text)).toEqual(expected)
+		rows.forEach(row => {
+			expect(row.x).toBeCloseTo(72, 0)
+		})
+	})
+
+	it("takes out a row whose word the next one begins like", { timeout: TIMEOUT }, async () => {
+		const cells = ["Apple", "Apricot", "Avocado"].map(
+			(name, index) =>
+				`1 0 0 1 72 ${String(722 - index * 16)} Tm (${name}) Tj 1 0 0 1 222 ${String(722 - index * 16)} Tm (${String(index)}) Tj`
+		)
+		const rows = await change(`BT /F1 12 Tf ${cells.join(" ")} ET`, "Apricot\n1\nAvocado", "Avocado")
+
+		expect(rows.map(row => row.text)).toEqual(["Apple0", "Avocado2"])
+		expect(rows[1]?.y).toBeCloseTo(LINE_Y + 32, 0)
+	})
+
+	it.each([
+		["a row", ROW, "Unit price\nAmount\n99", "Overall", ["Overall"]],
+		["a list", LIST, "-\nFirst item\n-\nSecond item\n-\nThird", "One", ["One item"]],
+		["a list, as other lines", LIST, "-\nFirst item\n-\nSecond item\n-\nThird item", "Nothing\nto list", ["Nothing", "to list"]],
+		["a numbered line", "BT /F1 12 Tf 72 722 Td (1.) Tj 30 0 Td (Introduction) Tj ET", "\nIntroduction", " Overview", ["1. Overview"]]
+	])("sets new text in place of %s", { timeout: TIMEOUT }, async (_name, content, from, to, expected) => {
+		const rows = await change(content, from, to)
+
+		expect(rows.map(row => row.text)).toEqual(expected)
+		expect(rows[0]?.x).toBeCloseTo(72, 0)
+	})
+
+	it("refuses to set every cell of a row anew at once, one under the other", { timeout: TIMEOUT }, async () => {
+		const rows = await change(ROW, "Unit price\nAmount\n99", "Item\nTotal\n98", undefined, "crowded")
+
+		expect(rows.map(row => row.text)).toEqual(["Unit priceAmount99"])
+	})
+
+	it("adds no line to a paragraph over the text below it", { timeout: TIMEOUT }, async () => {
+		const wrapped = "BT /F1 12 Tf 14 TL 72 722 Td (Hello brave new world, here is a full line) Tj T* (second line) Tj ET"
+		const next = (y: number): string => `BT /F1 12 Tf 72 ${String(y)} Td (Next paragraph) Tj ET`
+		const lines = ["Hello brave new world, here is a full line", "second line"]
+		// Into the empty margin.
+		const margin = await change(`${wrapped} ${next(684)}`, "full", "full and longer")
+
+		expect(margin.map(row => row.text)).toEqual([
+			"Hello brave new world, here is a full and longer line",
+			"second line",
+			"Next paragraph"
+		])
+
+		// Text beside it.
+		const beside = "BT /F1 12 Tf 14 TL 320 722 Td (Beside) Tj T* (it) Tj ET"
+		const kept = await change(`${wrapped} ${beside} ${next(684)}`, "full", "full and longer", undefined, "crowded")
+
+		expect(kept.map(row => row.text)).toEqual([`${lines[0] ?? ""}Beside`, `${lines[1] ?? ""}it`, "Next paragraph"])
+
+		const roomy = await change(`${wrapped} ${beside} ${next(670)}`, "full", "full and longer")
+
+		expect(roomy.map(row => row.text)).toEqual([
+			"Hello brave new world, here is a fullBeside",
+			"and longer lineit",
+			"second line",
+			"Next paragraph"
+		])
+
+		const line = "BT /F1 12 Tf 72 722 Td (Hello brave new world) Tj ET"
+
+		await change(`${line} ${next(702)}`, " new", "\nnew", undefined, "crowded")
+		// The last item's new line.
+		await change(`${LIST} BT /F1 12 Tf 72 674 Td (Next paragraph) Tj ET`, "Third item", "Third\nitem", undefined, "crowded")
+	})
+
+	it.each([
+		["a word", "Title here", "here", "here now\n", "Title here now"],
+		["a corrected word", "Title here", "here", "hero\n \n", "Title hero"],
+		["nothing", "Title here", "here", "here\n", "Title here"],
+		["the space it ends in", "Title here ", "here ", "here \n", "Title here"],
+		["a word before the space it ends in", "Title here ", "here ", "here now \n", "Title here now"]
+	])("leaves out line breaks at the end of the text, typed after %s", { timeout: TIMEOUT }, async (_name, title, from, to, expected) => {
+		const below = "BT /F1 12 Tf 14 TL 72 700 Td (The quick brown fox jumps over it all) Tj T* (and the lazy dog) Tj ET"
+		const unchanged = to.trim() === from.trim()
+		const rows = await change(
+			`BT /F1 12 Tf 72 722 Td (${title}) Tj ET ${below}`,
+			from,
+			to,
+			undefined,
+			unchanged ? "unchanged" : "applied"
+		)
+
+		expect(rows.map(row => row.text)).toEqual([expected, "The quick brown fox jumps over it all", "and the lazy dog"])
+		expect(rows[0]?.replaced).toBe(unchanged ? 0 : from.length)
+	})
+
+	it("keeps the other styles of a paragraph where the line fits into the empty margin", { timeout: TIMEOUT }, async () => {
+		const content =
+			"BT /F1 12 Tf 14 TL 72 722 Td (The parties agreed to it on 1 May 2026) Tj T* (that ) Tj /F2 12 Tf 1 0 0 rg (services) Tj 0 g /F1 12 Tf ( are paid) Tj T* (within a month) Tj ET"
+		const rows = await change(content, "May", "December")
+
+		expect(rows.map(row => row.text)).toEqual([
+			"The parties agreed to it on 1 December 2026",
+			"that services are paid",
+			"within a month"
+		])
+		expect(rows[0]?.replaced).toBeLessThanOrEqual("May 2026".length)
+	})
+
+	it("wraps a paragraph again whose face comes in two subsets, or whose blanks alone differ", { timeout: TIMEOUT }, async () => {
+		const paragraph = (first: string, other: string, blank: string): string =>
+			`BT ${first} 14 TL 72 722 Td (The par) Tj ${other} (ti) Tj ${first} (es agreed to it on 1 May 2026) Tj ${blank} ( ) Tj ${first} T* (that services are paid) Tj T* (within a month) Tj ET`
+		const document = makeDocument({ pages: [{ content: paragraph("/F6 12 Tf", "/F7 12 Tf", "/F2 12 Tf") }] })
+
+		expect(new Set(pageChars(document, 0).map(char => char.font)).size).toBe(3)
+		document.destroy()
+
+		const rows = await change(paragraph("/F6 12 Tf", "/F7 12 Tf", "/F2 12 Tf"), "May", "December")
+
+		expect(rows.map(row => row.text)).toEqual([
+			"The parties agreed to it on 1 December",
+			"2026",
+			"that services are paid",
+			"within a month"
+		])
+
+		// Another size is a style of its own.
+		const sized = await change(paragraph("/F6 12 Tf", "/F7 11 Tf", "/F2 12 Tf"), "May", "December")
+
+		expect(sized[0]?.text).toBe("The parties agreed to it on 1 December 2026")
+	})
+
+	it("keeps a wrapped paragraph's lines off the text close beside it", { timeout: TIMEOUT }, async () => {
+		const cell = "BT /F1 12 Tf 14 TL 72 722 Td (The quick brown fox jumps over it all) Tj T* (and the lazy dog was sleeping) Tj ET"
+		const width = target(makeDocument({ pages: [{ content: cell }] }), [76, LINE_Y - 4], "block").frame.width ?? 0
+		const next = `BT /F1 12 Tf 14 TL ${String(72 + width + 10.8)} 722 Td (Next cell text) Tj T* (goes on here) Tj ET`
+		const rows = await change(`${cell} ${next}`, "quick", "quicksc")
+
+		expect(rows.map(row => row.text)).toEqual([
+			"The quicksc brown fox jumps over itNext cell text",
+			"allgoes on here",
+			"and the lazy dog was sleeping"
+		])
+	})
+
+	it("adds no line over text lower down beside the block, and one that ends before it", { timeout: TIMEOUT }, async () => {
+		const content = "BT /F1 12 Tf 72 722 Td (Summary) Tj ET BT /F1 12 Tf 200 706 Td (Date of issue 2026) Tj ET"
+		const kept = await change(content, "Summary", "Summary\nA longer second line of the summary", undefined, "crowded")
+
+		expect(kept.map(row => row.text)).toEqual(["Summary", "Date of issue 2026"])
+
+		const short = await change(content, "Summary", "Summary\nof the year")
+
+		expect(short.map(row => row.text)).toEqual(["Summary", "of the yearDate of issue 2026"])
+	})
+
+	const AGREEMENT =
+		"BT /F1 12 Tf 14 TL 72 722 Td (The parties agreed to it on 1 May 2026) Tj T* (that the services are all paid) Tj T* (within a month) Tj ET"
+
+	it.each([
+		[
+			"beside it, moving it",
+			[["paid", "good"]],
+			"all",
+			"nearly all",
+			["The parties agreed to it on 1 May 2026", "that the services are nearly all good", "within a month"]
+		],
+		[
+			"in a line wrapped again",
+			[["paid", "good"]],
+			"May",
+			"December or some other month",
+			["The parties agreed to it on 1", "December or some other month 2026", "that the services are all good", "within a month"]
+		],
+		["itself", [["services", "goods"]], "goods", "wares", [undefined, "that the wares are all paid", "within a month"]],
+		[
+			"after two others",
+			[
+				["services", "goods"],
+				["May", "June"]
+			],
+			"the goods",
+			"these other goods",
+			["The parties agreed to it on 1 June 2026", "that these other goods are all paid", "within a month"]
+		]
+	] as const)(
+		"counts a word an earlier edit set to its paragraph: a change %s",
+		{ timeout: TIMEOUT },
+		async (_name, earlier, from, to, expected) => {
+			const rows = await change(AGREEMENT, from, to, undefined, "applied", earlier)
+
+			expect(rows.map(row => row.text)).toEqual(expected.map(text => text ?? "The parties agreed to it on 1 May 2026"))
+		}
+	)
+
+	it("prints over no other text inside the block", { timeout: TIMEOUT }, async () => {
+		const [first, second] = ["The parties agreed to it on 1 May 2026", "within a month or two from the signature"]
+		const paragraph = `BT /F1 12 Tf 16 TL 72 722 Td (${first}) Tj T* (that ) Tj 100 0 Td (paid) Tj -100 -16 Td (${second}) Tj ET`
+		// Small text set into the gap of the second line, off its baseline.
+		const note = "BT /F1 7 Tf 110 708 Td (see note) Tj ET"
+		const kept = await change(`${paragraph} ${note}`, "that", "that all of this", undefined, "crowded")
+
+		expect(kept.map(row => row.text)).toEqual([first, "that see notepaid", second])
+	})
+
+	it("adds a line under a mark across the page, and none over text turned by a right angle", { timeout: TIMEOUT }, async () => {
+		const address = "BT /F1 12 Tf 72 500 Td (Address: 5 Main Street) Tj ET"
+		const [cos, sin] = [Math.SQRT1_2, Math.SQRT1_2]
+		const marks = [
+			`BT /F1 90 Tf ${String(cos)} ${String(sin)} ${String(-sin)} ${String(cos)} 130 230 Tm (CONFIDENTIAL) Tj ET`,
+			"BT /F1 72 Tf 60 470 Td (DRAFT) Tj ET"
+		]
+
+		for (const mark of marks) {
+			const document = makeDocument({ pages: [{ content: `${address} 0.8 g ${mark}` }] })
+			const { outcome } = await edit(document, "Street", "Street\n12345 Town", [76, 338])
+
+			expect(outcome).toBe("applied")
+			document.destroy()
+		}
+
+		const document = makeDocument({ pages: [{ content: `${address} BT /F1 12 Tf 0 1 -1 0 90 455 Tm (Turned) Tj ET` }] })
+		const { outcome } = await edit(document, "Street", "Street\n12345 Town", [76, 338])
+
+		expect(outcome).toBe("crowded")
+		document.destroy()
+	})
+
+	it("wraps a single line before the text beside it and the page's edge", { timeout: TIMEOUT }, async () => {
+		const label = (x: number): string => `BT /F1 12 Tf ${String(x)} 722 Td (Left total due) Tj ET`
+		const beside = "BT /F1 12 Tf 14 TL 200 736 Td (Right) Tj T* (block) Tj T* (here) Tj ET"
+		const rows = await change(`${label(72)} ${beside}`, "due", "due before the end of the month", [76, LINE_Y - 4])
+
+		expect(rows.map(row => row.text)).toEqual(["Right", "Left total due beforeblock", "the end of the monthhere"])
+
+		const edge = await change(label(400), "due", "due before the end of the month, at the latest", [404, LINE_Y - 4])
+
+		expect(edge.map(row => row.text)).toEqual(["Left total due before the end of the", "month, at the latest"])
+		expect(Math.max(...edge.map(row => row.end))).toBeLessThan(595)
+
+		// One word that cannot be wrapped.
+		const stretch = "Donaudampfschifffahrtsgesellschaft"
+
+		await change(`${label(72)} ${beside}`, "Left total due", stretch, [76, LINE_Y - 4], "crowded")
+	})
+
+	it("ends right-to-left text in place of a line where the line ended", { timeout: TIMEOUT }, async () => {
+		const rows = await change("BT /F1 12 Tf 72 722 Td (Hello brave new world) Tj ET", LINE, "שלום\nעולם")
+		const end = 72 + 118
+
+		expect(rows).toHaveLength(2)
+		for (const row of rows) expect(Math.abs(row.end - end)).toBeLessThan(1)
+	})
+
+	it("lays out a bullet's own lines for a line break in it", { timeout: TIMEOUT }, async () => {
+		const rows = await change(BULLET, " of the", "\nof the")
+
+		expect(rows.map(row => row.text)).toEqual(["-First line", "of the bullet", "second line of it", "third line"])
+		rows.forEach((row, index) => {
+			expect(row.x).toBeCloseTo(index === 0 ? 72 : 90, 0)
+			expect(row.y).toBeCloseTo(LINE_Y + index * 14, 0)
+		})
+
+		const last = await change(LIST, "Third item", "Third\nitem")
+
+		expect(last.map(row => row.text)).toEqual(["-First item", "-Second item", "-Third", "item"])
+		expect(last[3]?.x).toBeCloseTo(90, 0)
+	})
+
+	it("lets short lines under each other grow past the longest, up to the text beside them", { timeout: TIMEOUT }, async () => {
+		const address = "BT /F1 12 Tf 14 TL 72 722 Td (John Doe) Tj T* (High Street 12) Tj T* (London) Tj ET"
+		const greeting = "BT /F1 12 Tf 72 660 Td (Dear John) Tj ET"
+		const rows = await change(`${address} ${greeting}`, "London", "London, United Kingdom")
+
+		expect(rows.map(row => row.text)).toEqual(["John Doe", "High Street 12", "London, United Kingdom", "Dear John"])
+		expect(rows[0]?.replaced).toBe("London".length)
+
+		const beside = "BT /F1 12 Tf 14 TL 180 722 Td (Ship to) Tj T* (Jane Doe) Tj T* (Low Street 3) Tj ET"
+		const [, , third, fourth] = await change(`${address} ${beside}`, "London", "London, United Kingdom")
+
+		expect(third?.text).toBe("London, UnitedLow Street 3")
+		expect(fourth?.text).toBe("Kingdom")
+	})
+
+	it("keeps the order of the words in a line of both directions", { timeout: TIMEOUT }, async () => {
+		const visual = (text: string): string => [...text].reverse().join("")
+		const line = (text: string): string => `BT /F5 14 Tf 72 722 Td ${arimoCodes(text)} Tj ET`
+		const [hebrew, more, longer] = ["שלום", "עולם", "שלוםעולם"]
+		const [mixed] = await change(line(`Name: ${visual(hebrew)} signed here`), hebrew, longer)
+
+		// A space glyph MuPDF counts to the word on its other side may stay under the new one.
+		expect(mixed?.text.replaceAll(" ", "")).toBe(`Name:${visual(longer)}signedhere`)
+
+		const [first] = await change(line(`${visual(hebrew)} Filen ${visual(more)}`), hebrew, longer)
+
+		expect(first?.text.replaceAll(" ", "")).toBe(`${visual(longer)}Filen${visual(more)}`)
+	})
+
+	it("replaces more where the rest of a line cannot be removed alone", { timeout: TIMEOUT }, async () => {
+		const visual = (text: string): string => [...text].reverse().join("")
+		// Words drawn from the right.
+		const words = [
+			[200, visual("שלום")],
+			[168, "Filen"],
+			[136, visual("עולם")]
+		] as const
+		const content = `BT /F5 12 Tf ${words.map(([x, text]) => `1 0 0 1 ${String(x)} 722 Tm ${arimoCodes(text)} Tj`).join(" ")} ET`
+		const [row] = await change(content, "Filen", "Filens", [140, LINE_Y - 4])
+
+		expect(row?.text).toBe(`${visual("עולם")} Filens ${visual("שלום")}`)
+	})
+
+	it("grows right-to-left text away from the words before it", { timeout: TIMEOUT }, async () => {
+		const hebrew = "שלום עולם חדש"
+		const visual = (text: string): string => [...text].reverse().join("")
+		const content = `BT /F5 14 Tf 172 722 Td ${arimoCodes(visual(hebrew))} Tj ET`
+		const end = 172 + 94.4
+		const [longer] = await change(content, "עולם", "עולםעולםעולם", [176, LINE_Y - 4])
+
+		expect(longer?.text).toBe(visual("שלום עולםעולםעולם חדש"))
+		expect(longer?.end).toBeCloseTo(end, 0)
+
+		const [last] = await change(content, "חדש", "חדשחדשחדש", [176, LINE_Y - 4])
+
+		expect(last).toMatchObject({ text: visual("שלום עולם חדשחדשחדש"), replaced: 3 })
+		expect(last?.end).toBeCloseTo(end, 0)
 	})
 })
 

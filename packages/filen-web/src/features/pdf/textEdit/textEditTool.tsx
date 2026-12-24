@@ -1,9 +1,10 @@
-import { useEffect, useEffectEvent, useId, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react"
+import { useEffect, useEffectEvent, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { matchPdfFont } from "@filen/office/core/pdfedit/fontMatch"
 import { PdfEngineError, TEXT_EDIT_UNSAFE, type PdfTile } from "@filen/office/dom/pdfedit"
-import { narrowTarget, newTextFrame, type TextEditTarget } from "@filen/office/dom/pdfedit/textEdit/target"
+import { fitTextEdit, type TextFitOutcome } from "@filen/office/dom/pdfedit/textEdit/fit"
+import { newTextFrame, type TextEditTarget } from "@filen/office/dom/pdfedit/textEdit/target"
 import { placementPosition, useKeyboardPlacement, type PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import { PdfTextEditor } from "@/features/pdf/textEdit/pdfTextEditor"
 import { PdfTextEditNotice, type PdfTextEditNoticeKind } from "@/features/pdf/textEdit/pdfTextEditNotice"
@@ -24,10 +25,11 @@ import { log } from "@/lib/log"
 // Enter) asks the editor what text is there (a block, laid out in lines);
 // the in-place editor opens over it, prefilled, with the font it will be set in, over the page drawn without that text
 // (text Done would refuse to replace is refused before the editor opens). Done replaces only the words that
-// changed (their glyphs removed, the new words laid out in the matched font and grafted over the page) as one undo
-// step; a change that would also remove nearby text is refused whole and said so. Add text places an empty editor
-// where the page is clicked. Text drawn as shapes, in a Type 3 font, vertical or curved can't be edited (a notice).
-// A document with accessibility tags is told once that its tags may be incomplete.
+// changed (their glyphs removed, the new words laid out in the matched font and grafted over the page), with the rest
+// of their line or block when they no longer fit where they stood, as one undo step; a change that would also remove
+// nearby text, or cover it, is refused whole and said so. Add text places an empty editor where the page is clicked. Text drawn as
+// shapes, in a Type 3 font, vertical or curved can't be edited (a notice). A document with accessibility tags is told
+// once that its tags may be incomplete.
 
 // New text's size and colour when added.
 const ADD_SIZE = 12
@@ -47,6 +49,12 @@ interface OpenEditor {
 	readonly busy: boolean
 	// The page under the target without its text, drawn under the editor; null: none (new text, or not drawn).
 	readonly patch: TextPatch | null
+	readonly draft: TextDraft
+}
+
+// The text typed so far, written as it is typed (no render follows it): one object for as long as the editor is open.
+interface TextDraft {
+	text: string
 }
 
 interface TextPatch {
@@ -82,6 +90,18 @@ function notifyTextNotice(context: PdfToolContext, kind: PdfTextEditNoticeKind):
 	)
 }
 
+type TextEditRefusal = Exclude<TextFitOutcome, "applied" | "unchanged">
+
+// Done was refused: nothing changed.
+class TextEditRefusedError extends Error {
+	readonly outcome: TextEditRefusal
+
+	constructor(outcome: TextEditRefusal) {
+		super(outcome)
+		this.outcome = outcome
+	}
+}
+
 function isUnsafe(error: unknown): boolean {
 	return error instanceof PdfEngineError && error.failure === "notAllowed" && error.message === TEXT_EDIT_UNSAFE
 }
@@ -115,13 +135,29 @@ async function previewPatch(
 	return { bitmap, tile: preview.tile, scale: preview.scale, asked }
 }
 
+function keepDraft(editor: OpenEditor, text: string): void {
+	editor.draft.text = text
+}
+
+// The open editor as a page's overlay finds it when it mounts. The editor outlives its page's view, which goes when the
+// page is scrolled far off: the text typed before then, and the patch when its bitmap went with the canvas.
+function resumedEditor(): { readonly draft: TextDraft; readonly text: string; readonly spent: TextPatch | null } | null {
+	const editor = editorState.get()
+
+	return editor === null
+		? null
+		: { draft: editor.draft, text: editor.draft.text, spent: editor.patch?.bitmap.width === 0 ? editor.patch : null }
+}
+
 // The patch drawn again at the view's settled scale; kept as it is (CSS-scaled) when that fails or the editor moved on.
 async function refreshPatch(context: PdfToolContext, editor: OpenEditor, target: TextEditTarget, asked: number): Promise<void> {
-	const patch = await withPdfSession(context, session => previewPatch(session, editor.page, target, asked)).catch((error: unknown) => {
-		log.warn("pdf", "text edit preview failed", { error })
+	const patch = await withPdfSession(context, session => previewPatch(session, editor.page, target, asked), "read").catch(
+		(error: unknown) => {
+			log.warn("pdf", "text edit preview failed", { error })
 
-		return null
-	})
+			return null
+		}
+	)
 
 	if (patch === null || patch === "unsafe") return
 
@@ -169,19 +205,8 @@ function TextPatchCanvas({ patch, scale }: { patch: TextPatch; scale: number }) 
 	)
 }
 
-// What Done replaces: the changed words of the target (or all of it when the change crosses lines), with what.
-function replacement(target: TextEditTarget, text: string): { readonly target: TextEditTarget; readonly text: string } | null {
-	const change = changedSpan(target.text, text)
-
-	if (change === null) return null
-
-	const narrowed = target.text.slice(change.start, change.end).includes("\n") ? null : narrowTarget(target, change.start, change.end)
-
-	return narrowed === null ? { target, text } : { target: narrowed, text: change.text }
-}
-
 // Closes the editor once the edit was made (or nothing changed); a refused or failed one leaves it open with the typed
-// text (the textarea is uncontrolled and stays mounted), unless it was closed or replaced meanwhile.
+// text, unless it was closed or replaced meanwhile.
 async function apply(context: PdfToolContext, editor: OpenEditor, text: string, words: ApplyWords): Promise<void> {
 	const applying = { ...editor, busy: true }
 
@@ -200,15 +225,31 @@ async function apply(context: PdfToolContext, editor: OpenEditor, text: string, 
 					style: {}
 				})
 
-				if (overlay !== null) await session.dispatch("textEdit.add", { page: editor.page, overlay })
+				if (overlay !== null) await session.dispatch("textEdit.add", { page: editor.page, overlay: overlay.bytes })
 			} else {
-				const change = replacement(target, text)
+				const change = changedSpan(target.text, text)
 
 				if (change === null) return false
 
-				const overlay = await session.engine.call("textPrepare", { source: change.target, text: change.text, style: {} })
+				const outcome = await fitTextEdit(
+					target,
+					change,
+					(source, words) => session.engine.call("textPrepare", { source, text: words, style: {} }),
+					async ({ chars }, overlay) => {
+						try {
+							await session.dispatch("textEdit.replace", { page: editor.page, chars, overlay: overlay?.bytes ?? null })
 
-				await session.dispatch("textEdit.replace", { page: editor.page, chars: change.target.chars, overlay })
+							return true
+						} catch (error) {
+							if (isUnsafe(error)) return false
+
+							throw error
+						}
+					}
+				)
+
+				if (outcome === "unchanged") return false
+				if (outcome !== "applied") throw new TextEditRefusedError(outcome)
 			}
 
 			return session.getSnapshot().state.tagged
@@ -227,7 +268,8 @@ async function apply(context: PdfToolContext, editor: OpenEditor, text: string, 
 			)
 		}
 	} catch (error) {
-		if (isUnsafe(error)) notifyTextNotice(context, "unsafe")
+		if (error instanceof TextEditRefusedError) notifyTextNotice(context, error.outcome)
+		else if (isUnsafe(error)) notifyTextNotice(context, "unsafe")
 		else {
 			log.warn("pdf", "text edit failed", { error })
 			toast.error(words.failed)
@@ -263,21 +305,29 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 	const mine = editor?.page === page ? editor : null
 	const hintId = useId()
 	const asked = patchScale(viewport.scale)
+	const [resumed] = useState(resumedEditor)
+	const spent = resumed?.spent ?? null
+	const patch = mine === null || mine.patch === spent ? null : mine.patch
+	// The scale a spent patch was last asked for again at.
+	const renewed = useRef<number | null>(null)
 
-	// A zoom stretches the patch; once the scale settles it is drawn again at it.
+	// A zoom stretches the patch; once the scale settles it is drawn again at it. So is one whose bitmap is spent, asked
+	// for once a scale (the engine may be busy).
 	useEffect(() => {
 		const target = mine?.target ?? null
 
-		if (mine === null || target === null || mine.patch === null || mine.busy || mine.patch.asked === asked) return
+		if (mine === null || target === null || mine.patch === null || mine.busy) return
+		if (mine.patch === spent ? renewed.current === asked : mine.patch.asked === asked) return
 
 		const timer = window.setTimeout(() => {
+			renewed.current = asked
 			void refreshPatch(context, mine, target, asked)
 		}, PATCH_SETTLE_MS)
 
 		return () => {
 			window.clearTimeout(timer)
 		}
-	}, [context, mine, asked])
+	}, [context, mine, asked, spent])
 
 	const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = viewport.viewBox
 	const pageWidth = x1 - x0
@@ -301,7 +351,8 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 			pageWidth,
 			pageHeight,
 			busy: false,
-			patch: null
+			patch: null,
+			draft: { text: "" }
 		})
 	}
 
@@ -311,20 +362,24 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 		const asked = patchScale(viewport.scale)
 		const during = ended
 
-		void withPdfSession(context, async session => {
-			const hit = await session.engine.call("textHit", { page, point: [point[0], point[1]] })
+		void withPdfSession(
+			context,
+			async session => {
+				const hit = await session.engine.call("textHit", { page, point: [point[0], point[1]] })
 
-			if (hit.kind !== "target") return { hit, patch: null }
+				if (hit.kind !== "target") return { hit, patch: null }
 
-			// Without a patch the editor still opens, over the page as it is.
-			const patch = await previewPatch(session, page, hit.target, asked).catch((error: unknown) => {
-				log.warn("pdf", "text edit preview failed", { error })
+				// Without a patch the editor still opens, over the page as it is.
+				const patch = await previewPatch(session, page, hit.target, asked).catch((error: unknown) => {
+					log.warn("pdf", "text edit preview failed", { error })
 
-				return null
-			})
+					return null
+				})
 
-			return { hit, patch }
-		}).then(
+				return { hit, patch }
+			},
+			"read"
+		).then(
 			({ hit, patch }) => {
 				if (during !== ended) {
 					if (patch !== null && patch !== "unsafe") patch.bitmap.close()
@@ -337,7 +392,16 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 				else if (patch === "unsafe") notifyTextNotice(context, "unsafe")
 				else {
 					context.notify(null)
-					editorState.set({ page, source: hit.target, target: hit.target, pageWidth, pageHeight, busy: false, patch })
+					editorState.set({
+						page,
+						source: hit.target,
+						target: hit.target,
+						pageWidth,
+						pageHeight,
+						busy: false,
+						patch,
+						draft: { text: hit.target.text }
+					})
 				}
 			},
 			(error: unknown) => {
@@ -435,9 +499,9 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 						event.stopPropagation()
 					}}
 				>
-					{mine.patch === null ? null : (
+					{patch === null ? null : (
 						<TextPatchCanvas
-							patch={mine.patch}
+							patch={patch}
 							scale={viewport.scale}
 						/>
 					)}
@@ -447,7 +511,11 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 						scale={viewport.scale}
 						busy={mine.busy}
 						// Over its patch, or over blank page for new text, the editor shows the page through.
-						clear={mine.patch !== null || mine.target === null}
+						clear={patch !== null || mine.target === null}
+						draft={resumed?.draft === mine.draft ? resumed.text : undefined}
+						onInput={text => {
+							keepDraft(mine, text)
+						}}
 						onDone={text => {
 							if (text === mine.source.text) editorState.set(null)
 							else void apply(context, mine, text, { failed: t("previewPdfChangeFailed"), tagged: t("previewPdfTagged") })
@@ -466,7 +534,7 @@ function TextOverlay({ context, page, viewport, editing, mode }: PdfToolOverlayP
 // and the tool's notices go with it.
 export function TextToolPanel({ context }: PdfToolPanelProps) {
 	const start = useEffectEvent(() => {
-		context.edit(() => Promise.resolve())
+		context.edit(() => Promise.resolve(), undefined, "read")
 	})
 	const end = useEffectEvent(() => {
 		ended++

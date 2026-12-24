@@ -100,12 +100,13 @@ describe("editing text in the engine", () => {
 
 			const overlay = await engine.client.call("textPrepare", { source: word, text: "bold", style: {} })
 
-			expect(overlay).toBeInstanceOf(Uint8Array)
+			expect(overlay?.bytes).toBeInstanceOf(Uint8Array)
+			expect(overlay?.width).toBeGreaterThan(0)
 
 			// Only the word's glyphs replaced, the overlay laid out at the word's origin.
 			let result = await engine.client.call("dispatch", {
 				command: "textEdit.replace",
-				args: { page: 0, chars: word.chars, overlay }
+				args: { page: 0, chars: word.chars, overlay: overlay?.bytes }
 			})
 
 			expect(result.pages).toEqual([0])
@@ -288,7 +289,7 @@ describe("editing text in the engine", () => {
 
 			if (overlay === null) throw new Error("no overlay")
 
-			await engine.client.call("dispatch", { command: "textEdit.add", args: { page: 0, overlay } })
+			await engine.client.call("dispatch", { command: "textEdit.add", args: { page: 0, overlay: overlay.bytes } })
 
 			const saved = await saveVersion(engine.client, bytes.length)
 

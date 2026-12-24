@@ -45,7 +45,7 @@ export function textPrepareRequest(assets: PdfFontAssets): PdfRequestHandler<"te
 
 		const overlay = await prepareTextEdit(source, text, assets, style)
 
-		return overlay === null ? { value: null } : { value: overlay, transfer: [overlay.buffer] }
+		return overlay === null ? { value: null } : { value: overlay, transfer: [overlay.bytes.buffer] }
 	}
 }
 

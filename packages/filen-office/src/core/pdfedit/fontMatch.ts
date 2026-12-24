@@ -85,9 +85,14 @@ function compact(name: string): string {
 	return name.toLowerCase().replace(/[\s_-]+/gu, "")
 }
 
+// The name without the tag of the subset a document embeds: one face in several subsets has one such name.
+export function pdfFontFace(name: string): string {
+	return name.replace(SUBSET_TAG, "")
+}
+
 // "ABCDEF+TimesNewRomanPS-BoldItalicMT" -> "Times New Roman"; "Calibri,Bold" -> "Calibri".
 export function pdfFontFamily(name: string): string {
-	let base = name.replace(SUBSET_TAG, "")
+	let base = pdfFontFace(name)
 	const cut = base.search(/[,-]/u)
 
 	if (cut > 0) base = base.slice(0, cut)
@@ -107,7 +112,7 @@ export function matchPdfFont(traits: PdfFontTraits): PdfFontMatch {
 	const alias = ALIASES.get(key)
 	const substitutionKey = alias ?? COMPACT_SUBSTITUTIONS.get(key)
 	const substitution = substitutionKey === undefined ? undefined : SUBSTITUTIONS.get(substitutionKey)
-	const unprefixed = traits.name.replace(SUBSET_TAG, "")
+	const unprefixed = pdfFontFace(traits.name)
 	const bold = traits.bold || BOLD_WORD.test(unprefixed) || (substitution?.weight ?? 400) >= 600
 	const italic = traits.italic || ITALIC_WORD.test(unprefixed)
 	let family: BundledFamily
@@ -134,4 +139,11 @@ export function matchPdfFont(traits: PdfFontTraits): PdfFontMatch {
 		substitute: !SAME_METRICS.has(alias === undefined ? key : compact(alias)),
 		original
 	}
+}
+
+// Whether a font is the very face that text matched to `match` is set in (what an edit left on the page).
+export function isMatchedFace(traits: PdfFontTraits, match: PdfFontMatch): boolean {
+	const { family, bold, italic, original } = matchPdfFont(traits)
+
+	return compact(original) === family && family === match.family && bold === match.bold && italic === match.italic
 }

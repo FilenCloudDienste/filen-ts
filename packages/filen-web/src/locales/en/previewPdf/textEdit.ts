@@ -25,6 +25,8 @@ export const previewPdfTextEdit = {
 		"This text can't be edited here. It may be drawn as shapes, use a Type 3 font, be vertical or follow a curve.",
 	/** One-line notice when an edit was refused because it would have removed text next to it (exact wording) */
 	previewPdfTextEditUnsafe: "This change would also remove nearby text, so it wasn't applied.",
+	/** One-line notice when an edit was refused because the new text would cover the text around it or move it out of place, as in a table or list. The typed text is still in the box */
+	previewPdfTextEditCrowded: "This change would cover or misplace nearby text, so it wasn't applied. Try a smaller change.",
 	/** One-line notice when Edit text was used where the page has no text */
 	previewPdfTextEditNoText: "There's no text there to edit.",
 	/** Toast when the editor couldn't read which text is at the chosen place (an error, not an empty spot) */

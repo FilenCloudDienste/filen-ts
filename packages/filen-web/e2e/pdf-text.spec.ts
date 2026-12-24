@@ -114,7 +114,11 @@ test("a word is replaced in place, text is added, and the saved file reads them"
 		await page.getByRole("button", { name: preview.previewPdfTextAddTool }).click()
 		await clickAt(surface, 72, 400)
 		await expect(editor).toBeVisible()
-		await editor.fill("Added by e2e")
+		await editor.fill("Added by e2e, longer than the box it starts in")
+		// The box grows with the text: none of it is cut off.
+		expect(await editor.evaluate(field => field.scrollWidth <= field.clientWidth && field.scrollHeight <= field.clientHeight)).toBe(
+			true
+		)
 		await page.getByRole("button", { name: preview.previewPdfTextEditDone }).click()
 		await expect(editor).toHaveCount(0, { timeout: ENGINE_TIMEOUT_MS })
 

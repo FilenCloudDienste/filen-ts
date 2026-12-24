@@ -1,4 +1,4 @@
-import { BidiResolver } from "../text/bidi"
+import { BidiResolver, type BidiDirection } from "../text/bidi"
 import { BREAK_ALLOWED, BREAK_MANDATORY, BreakFinder } from "../text/lineBreak"
 import { PdfFontSet, type PdfFontAssets, type PdfFontFaceRequest, type PdfShapedText } from "../pdfwrite/fonts"
 import type { PdfPage } from "../pdfwrite/page"
@@ -18,6 +18,11 @@ export interface TextOverlayFrame {
 	readonly direction: readonly [number, number]
 	// Wrap width along the baseline; null: no wrapping, only the text's own line breaks.
 	readonly width: number | null
+	// Where lines set from the right end, along the baseline from the origin. Absent: at the width; without a width they
+	// start at the origin.
+	readonly end?: number
+	// The base direction of text that is part of a line; absent: each paragraph's, from its first strong character.
+	readonly rightToLeft?: boolean | undefined
 	// Baseline to baseline.
 	readonly lineHeight: number
 }
@@ -49,6 +54,8 @@ export interface TextOverlay {
 	readonly lines: number
 	// The widest line, points.
 	readonly width: number
+	// Where each line starts and ends along the baseline from the frame's origin, points; an empty one ends where it starts.
+	readonly extents: readonly (readonly [number, number])[]
 	// Characters no bundled face can draw (shown as .notdef).
 	readonly missing: number
 }
@@ -82,10 +89,11 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 
 		if (pending !== undefined) await pending
 
-		const lines = breakLines(fonts, face, text, style.size, frame.width)
+		const lines = breakLines(fonts, face, text, style.size, frame.width, baseDirection(frame))
 		const writer = await PdfWriter.create({ deterministic: true, ...(request.signal === undefined ? {} : { signal: request.signal }) })
 		const page = writer.beginPage(request.pageWidth * PX_PER_PT, request.pageHeight * PX_PER_PT)
 		const [dx, dy] = frame.direction
+		const extents: [number, number][] = []
 		let widest = 0
 
 		lines.forEach((line, index) => {
@@ -94,10 +102,20 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 
 			widest = Math.max(widest, width)
 
+			// Right-to-left paragraphs align to the frame's far edge when there is one.
+			const along =
+				frame.width === null
+					? frame.end === undefined
+						? 0
+						: frame.end - width
+					: (line.level & 1) === 1
+						? Math.max(0, (frame.end ?? frame.width) - width)
+						: 0
+
+			extents.push([along, along + width])
+
 			if (shaped.runs.length === 0) return
 
-			// Right-to-left paragraphs align to the frame's far edge when there is one.
-			const along = frame.width !== null && (line.level & 1) === 1 ? Math.max(0, frame.width - width) : 0
 			const across = index * frame.lineHeight
 			const x = frame.origin[0] + along * dx - across * dy
 			const y = frame.origin[1] + along * dy + across * dx
@@ -117,10 +135,14 @@ export async function layoutTextOverlay(request: TextOverlayRequest): Promise<Te
 
 		for (const count of fonts.missing().values()) missing += count
 
-		return { bytes, lines: lines.length, width: widest, missing }
+		return { bytes, lines: lines.length, width: widest, extents, missing }
 	} finally {
 		fonts.close()
 	}
+}
+
+function baseDirection({ rightToLeft }: TextOverlayFrame): BidiDirection {
+	return rightToLeft === undefined ? "auto" : rightToLeft ? "rtl" : "ltr"
 }
 
 // Draws a shaped line on an overlay page: its baseline from `origin` along `direction` (display space, points),
@@ -175,7 +197,14 @@ export function shapeLine(fonts: PdfFontSet, face: PdfFontFaceRequest, text: str
 
 // Hard breaks at line feeds; within a paragraph, greedy filling at UAX #14 opportunities, trailing spaces hanging.
 // A piece wider than the frame gets a line of its own.
-export function breakLines(fonts: PdfFontSet, face: PdfFontFaceRequest, text: string, size: number, width: number | null): TextLine[] {
+export function breakLines(
+	fonts: PdfFontSet,
+	face: PdfFontFaceRequest,
+	text: string,
+	size: number,
+	width: number | null,
+	direction: BidiDirection = "auto"
+): TextLine[] {
 	const lines: TextLine[] = []
 	const finder = new BreakFinder()
 	const bidi = new BidiResolver()
@@ -186,7 +215,7 @@ export function breakLines(fonts: PdfFontSet, face: PdfFontFaceRequest, text: st
 		const paragraphEnd = newline === -1 ? text.length : newline
 		const end = paragraphEnd > paragraphStart && text.charCodeAt(paragraphEnd - 1) === 0x0d ? paragraphEnd - 1 : paragraphEnd
 		const count = end - paragraphStart
-		const level = count === 0 ? 0 : bidi.resolve(text, paragraphStart, end, "auto", new Uint8Array(count))
+		const level = count === 0 ? 0 : bidi.resolve(text, paragraphStart, end, direction, new Uint8Array(count))
 
 		if (width === null || count === 0) {
 			lines.push({ start: paragraphStart, end, level })

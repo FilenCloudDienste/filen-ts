@@ -193,6 +193,38 @@ describe("PdfTextEditor", () => {
 		expect(onDone).toHaveBeenCalledTimes(2)
 	})
 
+	it("grows with text that never wraps, and keeps the width of text that does", () => {
+		const shown = (frame: Source["frame"]): HTMLTextAreaElement => {
+			const { unmount } = render(
+				<PdfTextEditor
+					source={source({ frame })}
+					scale={1}
+					onDone={() => undefined}
+					onCancel={() => undefined}
+				/>
+			)
+			const field = screen.getByRole<HTMLTextAreaElement>("textbox")
+
+			unmount()
+
+			return field
+		}
+		const line = shown({ origin: [72, 120], direction: [1, 0], width: null, lineHeight: 14.4 })
+
+		expect(line.style.width).toBe("")
+		expect(line.style.minWidth).toBe("122px")
+		expect(line.className).toContain("whitespace-pre")
+		expect(line.cols).toBe("Hello world".length)
+
+		// Short lines under each other: each as long as its text.
+		expect(shown({ origin: [72, 120], direction: [1, 0], width: 120, lineHeight: 14.4 }).style.minWidth).toBe("124px")
+
+		const block = shown({ origin: [72, 120], direction: [1, 0], width: 200, lineHeight: 14.4 })
+
+		expect(block.style.width).toBe("204px")
+		expect(block.className).not.toContain("whitespace-pre")
+	})
+
 	it("cancels on Escape without letting the key reach the viewer", () => {
 		const onCancel = vi.fn()
 		const outer = vi.fn()
@@ -237,6 +269,7 @@ describe("PdfTextEditNotice", () => {
 	it.each([
 		["cantEdit", "previewPdfTextEditNotPossible"],
 		["unsafe", "previewPdfTextEditUnsafe"],
+		["crowded", "previewPdfTextEditCrowded"],
 		["noText", "previewPdfTextEditNoText"]
 	] as const)("says %s in one line", (kind, key) => {
 		const onDismiss = vi.fn()

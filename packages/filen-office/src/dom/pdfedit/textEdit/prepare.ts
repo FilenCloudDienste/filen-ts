@@ -19,18 +19,34 @@ export interface TextEditStyle {
 // What laying out new text needs of a target ("Add text" makes one: newTextFrame, a matched font, the page's size).
 export type TextEditSource = Pick<TextEditTarget, "frame" | "size" | "color" | "font" | "pageWidth" | "pageHeight">
 
+export interface PreparedTextEdit {
+	readonly bytes: Uint8Array
+	// The widest line, points.
+	readonly width: number
+	// Each line's start and end along the baseline from the frame's origin, points.
+	readonly extents: readonly (readonly [number, number])[]
+}
+
+// Of the size, added to a wrap width measured from the page's glyphs: the lines it was measured from fit it again.
+const WRAP_SLACK = 0.02
+
 export async function prepareTextEdit(
 	target: TextEditSource,
 	text: string,
 	assets: PdfFontAssets,
 	style: TextEditStyle = {},
 	signal?: PdfAbortSignal
-): Promise<Uint8Array | null> {
+): Promise<PreparedTextEdit | null> {
 	if (text.trim().length === 0) return null
 
 	const size = style.size ?? target.size
 	const scale = size / target.size
-	const frame: TextOverlayFrame = { ...target.frame, lineHeight: target.frame.lineHeight * scale }
+	const { width } = target.frame
+	const frame: TextOverlayFrame = {
+		...target.frame,
+		width: width === null ? null : width + size * WRAP_SLACK,
+		lineHeight: target.frame.lineHeight * scale
+	}
 	const overlay = await layoutTextOverlay({
 		pageWidth: target.pageWidth,
 		pageHeight: target.pageHeight,
@@ -46,5 +62,5 @@ export async function prepareTextEdit(
 		...(signal === undefined ? {} : { signal })
 	})
 
-	return overlay.bytes
+	return { bytes: overlay.bytes, width: overlay.width, extents: overlay.extents }
 }

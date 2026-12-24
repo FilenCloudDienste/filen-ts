@@ -97,8 +97,13 @@ export function editorKey(event: EditorKeyEvent, mac: boolean): "done" | "cancel
 	return event.key === "Enter" && mod && !event.altKey ? "done" : null
 }
 
+// The box's size in rows and columns where the browser does not size a field by its content.
 export function textRows(text: string): number {
 	return Math.max(1, text.split("\n").length)
+}
+
+export function textCols(text: string): number {
+	return text.split("\n").reduce((longest, line) => Math.max(longest, line.length), 1)
 }
 
 // --- The page surface and the engine's display space ---

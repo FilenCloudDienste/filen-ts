@@ -34,17 +34,18 @@ const VIEWPORT = new PageViewport({ viewBox: [0, 0, 600, 800], scale: 1, rotatio
 function setup(
 	mode: "edit" | "add",
 	textHit: (args: { page: number; point: readonly number[] }) => Promise<unknown>,
-	textPrepare: () => Promise<unknown> = () => Promise.resolve(null),
-	textPreview: () => Promise<unknown> = () => Promise.resolve({ status: "busy" })
+	textPrepare: (args: { text: string }) => Promise<unknown> = () => Promise.resolve(null),
+	textPreview: () => Promise<unknown> = () => Promise.resolve({ status: "busy" }),
+	tagged = false
 ) {
 	const calls: unknown[] = []
 	const notices: ReactNode[] = []
 	const session = {
 		engine: {
-			call: (op: string, args: { page: number; point: readonly number[] }) => {
+			call: (op: string, args: { page: number; point: readonly number[]; text: string }) => {
 				calls.push([op, args])
 
-				if (op === "textPrepare") return textPrepare()
+				if (op === "textPrepare") return textPrepare(args)
 				if (op === "textPreview") return textPreview()
 
 				return op === "textHit" ? textHit(args) : Promise.resolve(null)
@@ -55,7 +56,7 @@ function setup(
 
 			return Promise.resolve({})
 		},
-		getSnapshot: () => ({ state: { tagged: false } })
+		getSnapshot: () => ({ state: { tagged } })
 	} as unknown as PdfEditSessionModel
 	const context = fakeToolContext({
 		edit: (change, dropped) => {
@@ -67,7 +68,8 @@ function setup(
 	})
 	const Overlay = mode === "add" ? AddTextOverlay : EditTextOverlay
 
-	const { unmount } = render(
+	// `shown`: the page is near the view (far off, its overlay is unmounted and the tool's panel stays).
+	const tool = (shown: boolean) => (
 		<div>
 			<PdfLiveRegion owner={context.swap} />
 			<TextToolPanel
@@ -76,19 +78,28 @@ function setup(
 				active
 				phone={false}
 			/>
-			<Overlay
-				context={context}
-				page={2}
-				viewport={VIEWPORT}
-				widgets={null}
-				editing
-				document={{} as PdfDomDocument}
-				variant={null}
-			/>
+			{shown ? (
+				<Overlay
+					context={context}
+					page={2}
+					viewport={VIEWPORT}
+					widgets={null}
+					editing
+					document={{} as PdfDomDocument}
+					variant={null}
+				/>
+			) : null}
 		</div>
 	)
+	const { unmount, rerender } = render(tool(true))
+	const scrollAway = (): void => {
+		rerender(tool(false))
+	}
+	const scrollBack = (): void => {
+		rerender(tool(true))
+	}
 
-	return { calls, notices, unmount }
+	return { calls, notices, unmount, scrollAway, scrollBack }
 }
 
 const noticeKinds = (notices: readonly ReactNode[]): unknown[] =>
@@ -238,12 +249,165 @@ describe("applying a text edit", () => {
 	})
 })
 
+describe("what Done replaces", () => {
+	const LINE = "Hello brave new world"
+	const chars = Array.from(LINE, (c, index) => {
+		const x = 72 + index * 6
+
+		return { c, x, y: 120, quad: [x, 111, x + 6, 111, x, 123, x + 6, 123] }
+	})
+	const target = {
+		text: LINE,
+		chars,
+		offsets: chars.map((_char, index) => index),
+		frame: { origin: [72, 120], direction: [1, 0], width: null, lineHeight: 14 },
+		clear: [60, 390],
+		below: 680,
+		others: [],
+		mixed: false,
+		bounds: [72, 111, 72 + chars.length * 6, 123],
+		angle: 0,
+		size: 12,
+		color: 0,
+		font: matchPdfFont({ name: "Helvetica", bold: false, italic: false, serif: false, mono: false }),
+		fontName: "Helvetica",
+		pageWidth: 600,
+		pageHeight: 800
+	}
+
+	// The texts laid out and the glyphs replaced for `text` typed over the line, each letter 6 pt wide.
+	async function replaced(text: string): Promise<{ laidOut: string[]; glyphs: string }> {
+		const laidOut: string[] = []
+		const { calls, unmount } = setup(
+			"edit",
+			() => Promise.resolve({ kind: "target", target }),
+			args => {
+				laidOut.push(args.text)
+
+				return Promise.resolve({ bytes: new Uint8Array(1), width: args.text.length * 6, extents: [[0, args.text.length * 6]] })
+			}
+		)
+		const page = screen.getByRole("application")
+
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.keyDown(page, { key: "Enter" })
+
+		const field = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		fireEvent.input(field, { target: { value: text } })
+		fireEvent.click(screen.getByRole("button", { name: "previewPdfTextEditDone" }))
+		await waitFor(() => {
+			expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
+		})
+
+		unmount()
+
+		const dispatched = calls.find(call => (call as unknown[])[0] === "textEdit.replace") as [string, { chars: { c: string }[] }]
+
+		return { laidOut, glyphs: dispatched[1].chars.map(char => char.c).join("") }
+	}
+
+	it.each([["Hello brave\nnew world"], ["Hello brave \nnew world"]])("replaces the whole text for the line break in %j", async text => {
+		expect(await replaced(text)).toEqual({ laidOut: [text], glyphs: LINE })
+	})
+
+	it("tells of the tags of a tagged document for an edit, not for line breaks typed at the end", async () => {
+		const { calls, notices } = setup(
+			"edit",
+			() => Promise.resolve({ kind: "target", target }),
+			args => Promise.resolve({ bytes: new Uint8Array(1), width: args.text.length * 6, extents: [[0, args.text.length * 6]] }),
+			undefined,
+			true
+		)
+		const told = (): boolean =>
+			notices.some(notice => isValidElement<{ children?: unknown }>(notice) && notice.props.children === "previewPdfTagged")
+
+		for (const text of [`${LINE}\n`, "Hello bold new world"]) {
+			const page = screen.getByRole("application")
+
+			fireEvent.keyDown(page, { key: "Enter" })
+			fireEvent.keyDown(page, { key: "Enter" })
+
+			const field = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+			fireEvent.input(field, { target: { value: text } })
+			fireEvent.click(screen.getByRole("button", { name: "previewPdfTextEditDone" }))
+			await waitFor(() => {
+				expect(screen.queryByRole("textbox", { name: "previewPdfTextEditField" })).toBeNull()
+			})
+
+			const edited = text !== `${LINE}\n`
+
+			expect(calls.some(call => (call as unknown[])[0] === "textEdit.replace")).toBe(edited)
+			expect(told()).toBe(edited)
+		}
+	})
+
+	it("replaces a word alone while the new one fits, else the rest of its line with it", async () => {
+		expect(await replaced("Hello bold new world")).toEqual({ laidOut: ["bold"], glyphs: "brave" })
+		expect(await replaced("Hello big brave new world")).toEqual({
+			laidOut: ["big brave", "big brave new world"],
+			glyphs: "brave new world"
+		})
+	})
+
+	it("says so and keeps the typed text when the change would misplace a table's other cells", async () => {
+		const cell = (c: string, x: number, y: number) => ({ c, x, y, quad: [x, y - 9, x + 6, y - 9, x, y + 3, x + 6, y + 3] })
+		const table = {
+			...target,
+			text: "a\nb\nc\nd",
+			chars: [cell("a", 72, 120), cell("b", 172, 120), cell("c", 72, 134), cell("d", 172, 134)],
+			offsets: [0, 2, 4, 6],
+			frame: { ...target.frame, width: 106 },
+			clear: [60, 400],
+			below: 650,
+			others: [],
+			mixed: false
+		}
+		const { calls, notices } = setup(
+			"edit",
+			() => Promise.resolve({ kind: "target", target: table }),
+			({ text }) =>
+				Promise.resolve({
+					bytes: new Uint8Array(1),
+					width: Math.max(...text.split("\n").map(line => line.length * 6)),
+					extents: text.split("\n").map(line => [0, line.length * 6])
+				})
+		)
+		const page = screen.getByRole("application")
+
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.keyDown(page, { key: "Enter" })
+
+		const field = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		for (const text of ["a\na\nb\nc\nd", "x\ny\nc\nd"]) {
+			notices.length = 0
+			fireEvent.input(field, { target: { value: text } })
+			fireEvent.click(screen.getByRole("button", { name: "previewPdfTextEditDone" }))
+			await waitFor(() => {
+				expect(noticeKinds(notices)).toContain("crowded")
+			})
+			await waitFor(() => {
+				expect(field.readOnly).toBe(false)
+			})
+			expect(field.value).toBe(text)
+		}
+
+		expect(calls.some(call => (call as unknown[])[0] === "textEdit.replace")).toBe(false)
+	})
+})
+
 describe("the page under the text editor", () => {
 	const TARGET = {
 		text: "Hello",
 		chars: [{ c: "H", x: 72, y: 120, quad: [72, 111, 80, 111, 72, 123, 80, 123] }],
 		offsets: [0],
 		frame: { origin: [72, 120], direction: [1, 0], width: null, lineHeight: 14 },
+		clear: [60, 390],
+		below: 680,
+		others: [],
+		mixed: false,
 		bounds: [72, 111, 100, 123],
 		angle: 0,
 		size: 12,
@@ -254,10 +418,13 @@ describe("the page under the text editor", () => {
 		pageHeight: 800
 	}
 
+	// Closed or handed to a canvas it reads 0 wide.
 	class FakeBitmap {
-		readonly width = 64
+		width = 64
 		readonly height = 32
-		readonly close = vi.fn()
+		readonly close = vi.fn(() => {
+			this.width = 0
+		})
 	}
 
 	function openEditor(preview: () => Promise<unknown>) {
@@ -290,6 +457,87 @@ describe("the page under the text editor", () => {
 		})
 		expect(bitmap.close).toHaveBeenCalled()
 		vi.unstubAllGlobals()
+	})
+
+	it("keeps the typed text and draws the page again when its view comes back", async () => {
+		vi.stubGlobal("ImageBitmap", FakeBitmap)
+
+		const transfer = vi.fn((bitmap: FakeBitmap) => {
+			bitmap.width = 0
+		})
+		const context = vi
+			.spyOn(HTMLCanvasElement.prototype, "getContext")
+			.mockReturnValue({ transferFromImageBitmap: transfer } as unknown as null)
+		let busy = false
+		const { calls, scrollAway, scrollBack } = openEditor(() =>
+			Promise.resolve(busy ? { status: "busy" } : { status: "clean", bitmap: new FakeBitmap(), tile: [140, 218, 204, 250], scale: 2 })
+		)
+		const previews = (): number => calls.filter(call => (call as unknown[])[0] === "textPreview").length
+		const field = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		fireEvent.input(field, { target: { value: "A rewritten\nparagraph" } })
+		expect(transfer).toHaveBeenCalledTimes(1)
+
+		// Busy: the box veils the page's own text, and asks no more than once.
+		busy = true
+		scrollAway()
+		scrollBack()
+
+		const veiled = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		expect(veiled).not.toBe(field)
+		expect(veiled.value).toBe("A rewritten\nparagraph")
+		expect(veiled.rows).toBe(2)
+		expect(document.activeElement).not.toBe(veiled)
+		expect(veiled.className).toContain("bg-background/80")
+		await waitFor(() => {
+			expect(previews()).toBe(2)
+		})
+		await new Promise(resolve => setTimeout(resolve, 300))
+		expect(previews()).toBe(2)
+
+		busy = false
+		scrollAway()
+		scrollBack()
+		await waitFor(() => {
+			expect(transfer).toHaveBeenCalledTimes(2)
+		})
+
+		const back = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		expect(back.value).toBe("A rewritten\nparagraph")
+		expect(back.className).toContain("bg-transparent")
+		context.mockRestore()
+		vi.unstubAllGlobals()
+	})
+
+	it("keeps new text typed on a page scrolled away while its edit failed", async () => {
+		let fail: (error: Error) => void = () => undefined
+		const { scrollAway, scrollBack } = setup(
+			"add",
+			() => Promise.resolve({ kind: "none" }),
+			() =>
+				new Promise((_resolve, reject) => {
+					fail = reject
+				})
+		)
+		const page = screen.getByRole("application")
+
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.keyDown(page, { key: "Enter" })
+		fireEvent.input(await screen.findByRole("textbox", { name: "previewPdfTextEditField" }), { target: { value: "Added" } })
+		fireEvent.click(screen.getByRole("button", { name: "previewPdfTextEditDone" }))
+		scrollAway()
+		fail(new Error("engine trap"))
+		await waitFor(() => {
+			expect(toastError).toHaveBeenCalledWith("previewPdfChangeFailed")
+		})
+		scrollBack()
+
+		const field = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "previewPdfTextEditField" })
+
+		expect(field.value).toBe("Added")
+		expect(field.readOnly).toBe(false)
 	})
 
 	it("refuses text Done would refuse before the editor opens", async () => {
