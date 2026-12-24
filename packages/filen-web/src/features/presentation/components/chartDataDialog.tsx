@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { chartWorkbookOp, type ShapeRef } from "@filen/office/core/presentation"
@@ -11,6 +11,8 @@ import type { PresentationRibbonEditor } from "@/features/presentation/component
 import { openSheet } from "@/features/spreadsheet/lib/sheetHosts"
 import { SheetEventRelay } from "@/features/spreadsheet/lib/sheetEvents"
 import { withWorkbookDigit } from "@/features/spreadsheet/lib/sheetDigitWidth"
+import { refusalKey } from "@/features/spreadsheet/lib/sheetMessages.logic"
+import { commitForExport } from "@/features/spreadsheet/save/sheetConvert"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { log } from "@/lib/log"
 import { resolveTheme, useTheme } from "@/providers/themeProvider"
@@ -107,10 +109,16 @@ export function ChartDataDialog({ editor, target, onClose }: { editor: Presentat
 	const [discarding, setDiscarding] = useState(false)
 	// Bumped by Retry: opens the chart's data again after it failed.
 	const [attempt, setAttempt] = useState(0)
+	const model = state.status === "ready" ? state.model : null
+	// Entries the sheet refused, and how many it had at the press on Apply: one more since stops it. The press takes
+	// the focus from an open entry, whose commit can be answered before the click.
+	const refusals = useRef(0)
+	const refusalsAtPress = useRef(0)
 
 	useEffect(() => {
 		const leaving = new AbortController()
 		let handle: SheetHandle | undefined
+		let detach: (() => void) | undefined
 
 		openChartData(editor, target, leaving.signal).then(
 			result => {
@@ -120,8 +128,23 @@ export function ChartDataDialog({ editor, target, onClose }: { editor: Presentat
 					return
 				}
 
+				const sheet = createSheetGrid(result.handle)
+
 				handle = result.handle
-				setState({ status: "ready", handle: result.handle, model: createSheetGrid(result.handle), converted: result.converted })
+				setState({ status: "ready", handle, model: sheet, converted: result.converted })
+				// After "ready": a "failed" held since the open is told at once and stands.
+				detach = handle.events.attach(event => {
+					if (event.type === "featureUnavailable") {
+						log.warn("presentation", "a chart data feature is unavailable", event.feature, event.message)
+					}
+
+					sheet.handleEvent(event)
+
+					if (event.type === "failed") {
+						log.error("presentation", "a chart's data session failed", event.message)
+						setState({ status: "failed" })
+					}
+				})
 			},
 			(error: unknown) => {
 				if (leaving.signal.aborted) return
@@ -133,21 +156,46 @@ export function ChartDataDialog({ editor, target, onClose }: { editor: Presentat
 
 		return () => {
 			leaving.abort()
+			detach?.()
 			handle?.session.close()
 		}
 	}, [editor, target, attempt])
 
+	useEffect(() => {
+		model?.setRefusalHandler(refusal => {
+			refusals.current++
+			toast.error(t(refusalKey(refusal, "xlsx")), { id: refusal.reason })
+		})
+
+		return () => {
+			model?.setRefusalHandler(null)
+		}
+	}, [model, t])
+
+	function sayInvalidEntry(): void {
+		toast.error(t("previewSpreadsheetFormulaInvalid"), { id: "sheet-entry-invalid" })
+	}
+
 	async function apply(): Promise<void> {
 		if (state.status !== "ready" || applying) return
+
+		const refusedBefore = refusalsAtPress.current
 
 		setApplying(true)
 
 		try {
-			await state.model.commitEditing(null)
+			if (!(await commitForExport(state.model, sayInvalidEntry))) return
+			if (refusals.current !== refusedBefore) return
 
 			const saved = await state.handle.session.save()
 
 			if (!saved.ok) throw new Error(`the chart's workbook did not save (${saved.reason})`)
+
+			// The entry's commit at the press, if still unanswered at the click, is by now: refused, or open again.
+			const { editing } = state.model.getSnapshot()
+
+			if (editing?.invalid === true) sayInvalidEntry()
+			if (editing !== null || refusals.current !== refusedBefore) return
 
 			const result = await editor.command(chartWorkbookOp(target, saved.bytes))
 
@@ -157,7 +205,8 @@ export function ChartDataDialog({ editor, target, onClose }: { editor: Presentat
 				return
 			}
 
-			toast.error(t("previewPptxChartDataApplyFailed"))
+			// The shell tells every other refusal.
+			if (result.refusal === "viewOnly") toast.error(t("previewPptxChartDataApplyFailed"))
 		} catch (error) {
 			log.error("presentation", "applying a chart's data failed", error)
 			toast.error(t("previewPptxChartDataApplyFailed"))
@@ -244,7 +293,13 @@ export function ChartDataDialog({ editor, target, onClose }: { editor: Presentat
 					</Button>
 					<Button
 						disabled={state.status !== "ready" || applying}
-						onClick={() => {
+						onPointerDown={() => {
+							refusalsAtPress.current = refusals.current
+						}}
+						onClick={event => {
+							// From the keyboard: no press before it.
+							if (event.detail === 0) refusalsAtPress.current = refusals.current
+
 							void apply()
 						}}
 					>
