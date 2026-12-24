@@ -13,8 +13,15 @@ import type { Thread, ThreadedPart } from "./threads"
 
 declare module "../../sheet/protocol" {
 	interface SheetCommandMap {
-		// A comment on a cell: a new thread, or a reply to the cell's thread.
-		"thread.add": { readonly sheet: SheetId; readonly row: number; readonly col: number; readonly text: string }
+		// A comment on a cell: a new thread, or a reply to the cell's thread. `repliesTo`: the first comment of the thread
+		// it was written for, null for a new one; the cell holding another by now refuses it.
+		"thread.add": {
+			readonly sheet: SheetId
+			readonly row: number
+			readonly col: number
+			readonly text: string
+			readonly repliesTo?: string | null
+		}
 		// A comment of the session's author edited.
 		"thread.edit": { readonly sheet: SheetId; readonly id: string; readonly text: string }
 		// A reply deleted, or a thread with its first comment.
@@ -140,7 +147,8 @@ export const threadsFeature = defineSheetFeature<XlsxDocument>({
 		"thread.add": {
 			info: { write: true, protection: "objects" },
 			check: (context, target) => threadsRefusal(context.doc, target.sheet),
-			run: (context, command) => addThreadComment(context.doc, command.sheet, command.row, command.col, command.text, context.changes)
+			run: (context, command) =>
+				addThreadComment(context.doc, command.sheet, command.row, command.col, command.text, context.changes, command.repliesTo)
 		},
 		"thread.edit": {
 			info: { write: true, protection: "objects" },

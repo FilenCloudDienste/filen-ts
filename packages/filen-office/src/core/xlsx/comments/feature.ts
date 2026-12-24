@@ -15,8 +15,15 @@ import { annotationStore, type AnnotationStore } from "./store"
 declare module "../../sheet/protocol" {
 	interface SheetCommandMap {
 		// A cell's note: its text replaced, or a new note written under the session's author (Excel starts a new note's
-		// text with the author's name and a colon on a line of its own: the app puts that in the text).
-		"note.set": { readonly sheet: SheetId; readonly row: number; readonly col: number; readonly text: string }
+		// text with the author's name and a colon on a line of its own: the app puts that in the text). `replaces`: the
+		// text of the note it was written over, null for none; the cell holding another by now refuses it.
+		"note.set": {
+			readonly sheet: SheetId
+			readonly row: number
+			readonly col: number
+			readonly text: string
+			readonly replaces?: string | null
+		}
 		// The notes of the cells in `ranges` deleted.
 		"note.delete": { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] }
 		// A note shown all the time (true), or only when its cell is pointed at.
@@ -132,7 +139,8 @@ export const notesFeature = defineSheetFeature<XlsxDocument>({
 		"note.set": {
 			info: { write: true, protection: "objects" },
 			check: (context, target) => notesRefusal(context.doc, target.sheet),
-			run: (context, command) => setNote(context.doc, command.sheet, command.row, command.col, command.text, context.changes)
+			run: (context, command) =>
+				setNote(context.doc, command.sheet, command.row, command.col, command.text, context.changes, command.replaces)
 		},
 		"note.delete": {
 			info: { write: true, protection: "objects" },

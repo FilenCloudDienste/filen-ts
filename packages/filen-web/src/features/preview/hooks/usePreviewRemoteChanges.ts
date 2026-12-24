@@ -40,7 +40,7 @@ import { dropPreviewBuffer, usePreviewUnsavedGuardStore } from "@/features/previ
 import { queryNow } from "@/queries/queryNow"
 import { sdkApi } from "@/lib/sdk/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
-import { PARENT_NOT_FOUND_PREFIX, type ErrorDTO } from "@/lib/sdk/errors"
+import { asErrorDTO, PARENT_NOT_FOUND_PREFIX, type ErrorDTO } from "@/lib/sdk/errors"
 import { log } from "@/lib/log"
 import { i18n } from "@/lib/i18n"
 import type { TextBuffer } from "@/features/preview/lib/textFile"
@@ -571,6 +571,31 @@ function handleEvent(ctx: RemoteChangeContext, event: PreviewReconcileEvent): vo
 	}
 }
 
+// The file with its directory (withOwnDirectory) and a free name there for a new file holding its edits: `original` when
+// `deleted` and nothing took it meanwhile, else a conflicted copy's. The directory's names are read once (its cached
+// listing when current), every candidate answered from them.
+async function freeNameBeside(
+	item: DriveItem,
+	original: string,
+	deleted: boolean,
+	t: TFunction<"preview">
+): Promise<{ item: DriveItem; name: string }> {
+	const own = await withOwnDirectory(item)
+
+	if (own === undefined) {
+		throw new Error(`${PARENT_NOT_FOUND_PREFIX}${item.data.uuid}`)
+	}
+
+	const names = await takenNamesInDirectory(normalizeParentUuid(own.data.parent, currentRootUuid()))
+	const taken = (candidate: string) => Promise.resolve(names.has(nameCollisionKey(candidate)))
+	const name =
+		deleted && !(await taken(original))
+			? original
+			: await conflictCopyName(original, new Date(), args => t("previewConflictCopyName", args), taken)
+
+	return { item: own, name }
+}
+
 // The upload behind the hook's saveMineAsNewFile; null when there was nothing to write or the upload
 // failed (either already told). Module scope: the React Compiler cannot lower an await inside a
 // conditional expression, and would skip the whole hook. `bytes`: a copy of what was uploaded (the upload
@@ -605,25 +630,12 @@ async function writeAsNewFile(
 	let own: DriveItem
 	let name: string
 
-	// The directory found (withOwnDirectory) and its names read once (its cached listing when current), the original and
-	// every conflict name answered from them. A deck's session already writes: a failed read releases it before the
-	// failure is told.
+	// A deck's session already writes: a failed read releases it before the failure is told.
 	try {
-		const found = await withOwnDirectory(item)
+		const beside = await freeNameBeside(item, original, asked.kind === "deleted", t)
 
-		if (found === undefined) {
-			throw new Error(`${PARENT_NOT_FOUND_PREFIX}${item.data.uuid}`)
-		}
-
-		own = found
-
-		const names = await takenNamesInDirectory(normalizeParentUuid(own.data.parent, rootUuid))
-		const taken = (candidate: string) => Promise.resolve(names.has(nameCollisionKey(candidate)))
-
-		name =
-			asked.kind === "deleted" && !(await taken(original))
-				? original
-				: await conflictCopyName(original, new Date(), args => t("previewConflictCopyName", args), taken)
+		own = beside.item
+		name = beside.name
 	} catch (e) {
 		if ("kind" in content && content.kind === "port") {
 			await releaseDeckSave(content)
@@ -957,16 +969,20 @@ export function usePreviewRemoteChanges({
 		return item === undefined ? undefined : (savedRef.current.get(frozenUuid) ?? item)
 	}
 
-	function keepMine(): void {
-		if (prompt !== null) {
-			kept.current.set(prompt.frozenUuid, {
-				over: displayedUuid(ctx, prompt.frozenUuid),
-				theirs: prompt.kind === "revised" ? prompt.theirs : null,
-				gone: prompt.kind === "deleted"
+	function keepOnScreen(asked: RemoteChangePrompt | null): void {
+		if (asked !== null) {
+			kept.current.set(asked.frozenUuid, {
+				over: displayedUuid(ctx, asked.frozenUuid),
+				theirs: asked.kind === "revised" ? asked.theirs : null,
+				gone: asked.kind === "deleted"
 			})
 		}
 
 		setPrompt(null)
+	}
+
+	function keepMine(): void {
+		keepOnScreen(prompt)
 	}
 
 	function loadTheirs(): void {
@@ -989,6 +1005,21 @@ export function usePreviewRemoteChanges({
 		onItemRemoved(prompt.frozenUuid)
 	}
 
+	// Where a save of the slot goes once its deleted file was kept on screen (an editor refused to write the new file asked
+	// for): a new file in its directory, as saveMineAsNewFile's, or why there is none. Never onto the file's own name, which
+	// another file may have taken since: that upload would become its new version. Null for any other slot.
+	function newFileForGone(frozenUuid: string, item: DriveItem): Promise<{ item: DriveItem; name: string } | { dto: ErrorDTO }> | null {
+		const mine = kept.current.get(frozenUuid)
+
+		return mine?.gone === true && mine.over === item.data.uuid
+			? freeNameBeside(item, driveItemName(item), true, t).catch((e: unknown) => {
+					log.error("preview", "naming a new file for a deleted file's edits failed", e)
+
+					return { dto: asErrorDTO(e) }
+				})
+			: null
+	}
+
 	// Writes the unsaved edits beside the file as a new one: a conflicted copy when the file moved on to
 	// another version (which the preview then shows), or the file's own name again when it was deleted and
 	// that name is free (the preview then shows the new file).
@@ -1009,6 +1040,14 @@ export function usePreviewRemoteChanges({
 			if (e instanceof SaveRefusedError) {
 				if (!e.silent) {
 					toast.error(t(e.messageKey))
+				}
+
+				const shown = promptRef.current
+
+				// What the reason asks for is done in the editor: the question about a deleted file has no answer that leads
+				// back to it (one about a newer version has Keep mine), so the edits are kept on screen as they are.
+				if (shown?.kind === "deleted" && shown.frozenUuid === asked.frozenUuid) {
+					keepOnScreen(shown)
 				}
 
 				return null
@@ -1076,6 +1115,7 @@ export function usePreviewRemoteChanges({
 		loadTheirs,
 		discardMine,
 		saveMineAsNewFile,
+		newFileForGone,
 		expectOwnChange,
 		forgetOwnChange
 	}

@@ -1459,5 +1459,51 @@ describe("usePreviewRemoteChanges", () => {
 		expect(toast.error.mock.calls).toEqual([["previewTextUnencodableSaveAsNew"]])
 		expect(logError).not.toHaveBeenCalled()
 		expect(runPreviewSave).not.toHaveBeenCalled()
+		// Its Keep mine leads back to the editor.
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised" })
+	})
+
+	it("goes back to the editor when it refused to write a deleted file's edits, which stay", async () => {
+		const { SaveRefusedError } = await vi.importActual<typeof import("@/features/drive/lib/previewSave.logic")>(
+			"@/features/drive/lib/previewSave.logic"
+		)
+		const { hook, commitSaved, onItemRemoved } = setup(undefined, undefined, () =>
+			Promise.reject(new SaveRefusedError("previewSheetTextUnsent"))
+		)
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		expect(hook.result.current.prompt).toEqual({ kind: "deleted", frozenUuid: testUuid("a") })
+
+		await act(async () => {
+			await hook.result.current.saveMineAsNewFile()
+		})
+
+		expect(toast.error.mock.calls).toEqual([["previewSheetTextUnsent"]])
+		expect(hook.result.current).toMatchObject({ prompt: null, pending: false })
+		expect(usePreviewUnsavedGuardStore.getState().dirty).toBe(true)
+		expect(commitSaved).not.toHaveBeenCalled()
+		expect(onItemRemoved).not.toHaveBeenCalled()
+
+		// A save of them never lands on its name, which another file took meanwhile; a file still there is saved as ever.
+		serveListing([file("other", { stableUUID: "unrelated" as File["stableUUID"], meta: meta("Notes.txt") })])
+		queryClient.clear()
+		await expect(hook.result.current.newFileForGone(testUuid("a"), file("a"))).resolves.toMatchObject({
+			item: { data: { uuid: testUuid("a") } },
+			name: expect.stringMatching(/^notes \(conflicted copy .*\)\.txt$/) as unknown
+		})
+		serveListing([])
+		queryClient.clear()
+		await expect(hook.result.current.newFileForGone(testUuid("a"), file("a"))).resolves.toMatchObject({ name: "notes.txt" })
+		expect(hook.result.current.newFileForGone(testUuid("a"), file("saved"))).toBeNull()
+		expect(hook.result.current.newFileForGone(testUuid("b"), file("b"))).toBeNull()
+
+		// The gone file leaves the pager with the user, as one kept by choice does.
+		act(() => {
+			setPreviewDirty(false)
+			hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+		})
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
 	})
 })

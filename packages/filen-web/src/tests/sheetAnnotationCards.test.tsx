@@ -170,6 +170,27 @@ describe("an opened annotation card", () => {
 	})
 })
 
+describe("Escape while an input method composes", () => {
+	it("cancels the conversion only: a note's field and its text stay", { timeout: 30_000 }, async () => {
+		const { model, probe } = await mount(true)
+
+		await openNote(model, probe)
+
+		const field = await screen.findByRole<HTMLTextAreaElement>("textbox")
+
+		fireEvent.change(field, { target: { value: "long note" } })
+		fireEvent.keyDown(field, { key: "Escape", isComposing: true, keyCode: 229 })
+		// Safari ends the composition before the keydown.
+		fireEvent.keyDown(field, { key: "Escape", isComposing: false, keyCode: 229 })
+		fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape", isComposing: true, keyCode: 229 })
+
+		expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("long note")
+
+		fireEvent.keyDown(field, { key: "Escape" })
+		expect(screen.queryByRole("textbox")).toBeNull()
+	})
+})
+
 describe("a link's card edited from another cell", () => {
 	it("fills the dialog's text with the linked cell's text, not the active cell's", { timeout: 30_000 }, async () => {
 		const { model, probe, focus } = await mount(true)

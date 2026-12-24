@@ -16,6 +16,8 @@ declare module "../../sheet/protocol" {
 	interface SheetRefusalReasons {
 		// The edit records its author, and the session has none (SheetSessionSettings.author).
 		authorNeeded: true
+		// The cell holds another note or thread than the one the text was written for (a sort or shifted cells moved it).
+		annotationMoved: true
 	}
 }
 
@@ -195,7 +197,8 @@ export async function setNote(
 	row: number,
 	col: number,
 	text: string,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	replaces?: string | null
 ): Promise<SheetHandled> {
 	if (!inGrid(row, col)) return { refused: { reason: "tooLarge" } }
 	if (text.length > MAX_NOTE_TEXT) return { refused: { reason: "tooLarge", detail: "note" } }
@@ -218,6 +221,7 @@ export async function setNote(
 	if (thread !== null && store.threadedOf(sheet)?.comments.has(thread) === true)
 		return { refused: { reason: "unsupported", detail: "thread" } }
 	if (existing !== undefined && existing.text === text) return null
+	if (replaces !== undefined && (existing?.text ?? null) !== replaces) return { refused: { reason: "annotationMoved" } }
 
 	const writes = new AnnotationWrites(document.workbook)
 

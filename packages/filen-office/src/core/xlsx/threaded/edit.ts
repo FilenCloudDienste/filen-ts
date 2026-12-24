@@ -193,7 +193,8 @@ export async function addThreadComment(
 	row: number,
 	col: number,
 	text: string,
-	changes: SheetChangeSink
+	changes: SheetChangeSink,
+	repliesTo?: string | null
 ): Promise<SheetHandled> {
 	if (!inGrid(row, col)) return { refused: { reason: "tooLarge" } }
 	if (text.length > MAX_NOTE_TEXT) return { refused: { reason: "tooLarge", detail: "comment" } }
@@ -213,6 +214,8 @@ export async function addThreadComment(
 	const current = store.threadedOf(sheet)
 	const thread: Thread | undefined = current?.threads.get(key)
 	const note = store.commentsOf(sheet)?.notes.get(key)
+
+	if (repliesTo !== undefined && (thread?.root.id ?? null) !== repliesTo) return { refused: { reason: "annotationMoved" } }
 
 	// A cell holds a note or a thread, not both.
 	if (thread === undefined && note !== undefined && (note.thread === null || current?.comments.has(note.thread) !== true))

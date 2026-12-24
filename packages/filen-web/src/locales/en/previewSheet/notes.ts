@@ -103,6 +103,10 @@ export const previewSheetNotes = {
 	previewSheetAuthorNeeded: "Set an author name to add notes and comments",
 	/** Toast — someone else's comment cannot be edited */
 	previewSheetNotOwnComment: "Only its author can edit a comment",
+	/** Toast — a note or comment was not saved: a sort or shifted cells moved the one it was written for. Its text is still in the card */
+	previewSheetAnnotationMoved: "Not saved: the note or comment on this cell has changed",
+	/** Toast — Save (while nothing else is unsaved) or Save as new file was asked for while text typed in a note or comment card is not posted or saved there yet. "Finish": post or save it */
+	previewSheetTextUnsent: "Not saved: finish or cancel the open note or comment first",
 	/** Toast — a link target that cannot be used */
 	previewSheetLinkTargetInvalid: "This link target can't be used"
 }

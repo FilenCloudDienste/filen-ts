@@ -10,8 +10,9 @@ export interface SpreadsheetSnapshot {
 	commit: () => Promise<void>
 }
 
-// What the viewer hands the overlay to save with. `auto`: an idle autosave, not a save the user asked for.
-export type SpreadsheetSaveSource = (options?: { readonly auto: boolean }) => Promise<SpreadsheetSnapshot>
+// What the viewer hands the overlay to save with. `auto`: an idle autosave, not a save the user asked for. `leaving`:
+// the view is replaced once the bytes are stored, and text still typed in it goes with it.
+export type SpreadsheetSaveSource = (options?: { readonly auto: boolean; readonly leaving?: boolean }) => Promise<SpreadsheetSnapshot>
 
 export { fileStem }
 

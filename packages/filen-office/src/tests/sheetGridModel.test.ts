@@ -393,6 +393,31 @@ describe("sheet grid model", () => {
 		])
 	})
 
+	it("tells of rows and columns shifted by an edit, an undo and a redo, without a size layer", async () => {
+		const { model, sheet } = await opened()
+		const shifts: [number, SheetGridShift][] = []
+		const detach = model.onShift((of, shift) => {
+			shifts.push([of, shift])
+		})
+		const spans = [
+			{ at: 0, count: 1 },
+			{ at: 2, count: 1 }
+		]
+
+		await model.command({ type: "axis.delete", sheet, axis: "rows", spans })
+		await model.undo()
+		await model.redo()
+
+		const shift = (at: number, revert: boolean) => [sheet, { type: "delete", axis: "rows", at, count: 1, revert }]
+
+		expect(shifts).toEqual([shift(2, false), shift(0, false), shift(0, true), shift(2, true), shift(2, false), shift(0, false)])
+
+		detach()
+		await model.undo()
+
+		expect(shifts).toHaveLength(6)
+	})
+
 	it("sends sizes to the session for a writable workbook and to the layer once it is view-only", async () => {
 		const { model, session, sheet } = await opened()
 		const update = vi.fn()

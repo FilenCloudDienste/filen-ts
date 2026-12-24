@@ -184,6 +184,8 @@ export function refusalKey(refusal: SheetRefusal, kind: SheetFileKind): PreviewK
 			return "previewSheetAuthorNeeded"
 		case "notOwnComment":
 			return "previewSheetNotOwnComment"
+		case "annotationMoved":
+			return "previewSheetAnnotationMoved"
 		case "linkTarget":
 			return "previewSheetLinkTargetInvalid"
 		case "filterCriteria":

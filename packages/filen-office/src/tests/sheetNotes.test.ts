@@ -101,6 +101,27 @@ describe("sheet notes", () => {
 		session.close()
 	})
 
+	it("refuses a note written over another than the one it replaces", async () => {
+		const { session, sheets } = await openAnnotated(NOTES)
+		const sheet = sheets[0] ?? 0
+		const at = { sheet, row: 1, col: 1 }
+		const read = async () => (await session.query("note.get", at))?.text ?? null
+		const before = await read()
+
+		for (const replaces of ["another", null])
+			expect(refusalOf(await session.command({ type: "note.set", ...at, text: "mine", replaces }))).toBe("annotationMoved")
+
+		expect(await read()).toBe(before)
+		changeOf(await session.command({ type: "note.set", ...at, text: "mine", replaces: before }))
+		expect(await read()).toBe("mine")
+
+		expect(refusalOf(await session.command({ type: "note.set", sheet, row: 7, col: 7, text: "x", replaces: "gone" }))).toBe(
+			"annotationMoved"
+		)
+		changeOf(await session.command({ type: "note.set", sheet, row: 7, col: 7, text: "x", replaces: null }))
+		session.close()
+	})
+
 	it("adds a note beside others: a shape in the sheet's drawing with the next id, the note in cell order", async () => {
 		const { session, sheets } = await openAnnotated(NOTES)
 		const sheet = sheets[0] ?? 0

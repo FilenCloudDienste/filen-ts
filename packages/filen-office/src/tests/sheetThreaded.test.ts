@@ -146,6 +146,28 @@ describe("threaded comments", () => {
 		session.close()
 	})
 
+	it("refuses a reply to another thread than the cell's, and a new thread where there is one", async () => {
+		const { session, sheets } = await openAnnotated(THREADED)
+		const sheet = sheets[0] ?? 0
+		const add = (row: number, repliesTo: string | null) =>
+			session.command({ type: "thread.add", sheet, row, col: 0, text: "mine", repliesTo })
+		const texts = async (row: number) =>
+			(await session.query("thread.get", { sheet, row, col: 0 }))?.comments.map(comment => comment.text) ?? null
+		const before = await texts(1)
+
+		for (const repliesTo of [REPLY, null]) expect(refusalOf(await add(1, repliesTo))).toBe("annotationMoved")
+
+		expect(refusalOf(await add(7, ROOT))).toBe("annotationMoved")
+		expect(await texts(1)).toEqual(before)
+		expect(await texts(7)).toBeNull()
+
+		changeOf(await add(1, ROOT))
+		expect(await texts(1)).toEqual([...(before ?? []), "mine"])
+		changeOf(await add(7, null))
+		expect(await texts(7)).toEqual(["mine"])
+		session.close()
+	})
+
 	it("edits only the author's own comments", async () => {
 		const { session, sheets } = await openAnnotated(THREADED)
 		const sheet = sheets[0] ?? 0

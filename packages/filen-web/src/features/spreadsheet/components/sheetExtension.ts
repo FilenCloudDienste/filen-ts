@@ -21,6 +21,13 @@ export interface SheetBodyExtension {
 	readonly shortcut?: (shortcut: SheetShortcut) => boolean
 	// What the ribbon runs of the feature (absent: not offered now).
 	readonly ribbon?: SheetRibbonCommands
+	// Holds typed text not in the workbook yet.
+	readonly unsent?: boolean
+	// Writes what of it a save takes along; resolves once the workbook has it or refused it, with whether text is left
+	// unsent.
+	readonly settle?: () => Promise<boolean>
+	// Brings the text left unsent into view and gives it the keyboard, when it is on no sheet or cell on screen.
+	readonly showUnsent?: () => void
 }
 
 // The features' commands the ribbon offers, each present only while it can run: the active cell's comment and note,
