@@ -281,4 +281,39 @@ describe("docx tracked moves", () => {
 		expect(moveCount(session.state.doc)).toBe(0)
 		expect(shown(session.state.doc)).toEqual(["[-One two-].", "[+One new two+]Target."])
 	})
+
+	it("writes a move range's end with its start's id in a save after another", async () => {
+		const doc = await tracked({ body: p("First") })
+		const session = doc.session
+
+		// Paragraphs without a source, as pasted ones: a block written before is written again as it was only while
+		// no source item stands twice.
+		const pasted = ["Some moved words", "The target here"].map(line => docxSchema.nodes.paragraph.create(null, docxSchema.text(line)))
+
+		doc.context.review.tracking = false
+		expect(session.dispatch(session.state.tr.insert(session.state.doc.content.size, pasted))).toBe(true)
+		doc.context.review.tracking = true
+
+		const from = find(session, "moved ")
+
+		expect(drag(session, from, from + 6, find(session, "target"))).toBe(true)
+		// The range's end into a paragraph of its own.
+		expect(session.dispatch(session.state.tr.split(find(session, "target") - 1))).toBe(true)
+		expect(shown(session.state.doc).at(-1)).toBe("|moveToRangeEnd|target here")
+
+		const ids = (xml: string): string[][] =>
+			["moveFrom", "moveTo"].map(kind =>
+				[...xml.matchAll(new RegExp(`<w:${kind}Range(?:Start|End) [^>]*?w:id="(\\d+)"`, "g"))].map(match => match[1] ?? "")
+			)
+		const first = ids((await save(doc, session)).xml)
+
+		expect(session.dispatch(session.state.tr.insertText("typed ", 1))).toBe(true)
+
+		const second = ids((await save(doc, session)).xml)
+
+		for (const [start, end] of [...first, ...second]) expect(end).toBe(start)
+		expect(second.map(pair => pair.length)).toEqual([2, 2])
+		// The change typed before it took an id: the ranges were numbered again.
+		expect(second).not.toEqual(first)
+	})
 })

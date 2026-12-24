@@ -378,7 +378,8 @@ export class StoryWriting {
 	private readonly containers: WrittenContainer[] = []
 	// Bases whose w:rPrChange has been written (copied runs included).
 	readonly writtenChanges: Set<number> = new TouchSet()
-	// Calls on the save's environment (new ids, relationships, parts, stories spliced in) while a block is written.
+	// Calls on the save's environment (new ids, relationships, parts, stories spliced in) and uses of what a draft
+	// keeps for itself (see drafted) while a block is written.
 	private effects = 0
 	// The blocks this draft wrote alone, for the next draft of the story written the same way (see writeTop).
 	private written: WeakMap<Node, WrittenBlock> | undefined = undefined
@@ -439,6 +440,12 @@ export class StoryWriting {
 			env.parts !== undefined,
 			env.nested !== undefined
 		].join("\u0001")
+	}
+
+	// The block being written depends on what this draft gave out (a move range's id, which piece of a control was
+	// first): a later draft writes it anew.
+	drafted(): void {
+		this.effects++
 	}
 
 	*draft(doc: Node): Generator<void, StoryDraft> {

@@ -71,7 +71,7 @@ function checkControl(name: string, reader: PartReader, sdt: number): void {
 		let found = last === undefined
 
 		for (let item = document.firstChildElement(list); item >= 0 && !found; item = document.nextSiblingElement(item)) {
-			if (reader.is(item, Ns.W, "listItem") && reader.attr(item, Ns.W, "value") === last) found = true
+			if (reader.is(item, Ns.W, "listItem") && (reader.attr(item, Ns.W, "value") ?? "") === last) found = true
 		}
 
 		if (!found) fail(`${name}: a drop-down list's last value is none of its entries`)

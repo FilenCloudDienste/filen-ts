@@ -16,6 +16,7 @@ import { NO_SOURCE, docxSchema } from "../edit/schema"
 import { Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
 import { MAIN, dataMarkup as elementMarkup, type ElementData } from "../edit/copies"
+import { copyItems, type Restyle } from "./fieldItems"
 import { copyNode, openTag, spliceChildren, textElement, type Names, type Out } from "./markup"
 import { src } from "./source"
 import type { StoryWriting } from "./story"
@@ -380,6 +381,8 @@ export function newSdtPr(names: Names, part: StoryPart, made: MadeControl, state
 const madeWritten = new WeakMap<StoryWriting, Set<string>>()
 
 function writeNewSdtPr(w: StoryWriting, out: Out, made: MadeControl, state: ControlState): void {
+	w.drafted()
+
 	let written = madeWritten.get(w)
 
 	if (written === undefined) {
@@ -580,10 +583,11 @@ function dataMarkup(names: Names, data: FormFieldData): string {
 
 // A legacy form field whose value a form command set: its runs from w:fldChar begin to end as the source has
 // them, with w:ffData's w:checkBox/w:checked or w:ddList/w:result set and, for a text field, its result runs
-// replaced by one run of the new text (in the first result run's properties). `restyle`: the run properties
-// the field's formatting gives a source run (`fresh`: the new result run modelled on it), as the field writer
-// gives them (write/atoms/fields.ts), when the field's formatting changed.
-export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, restyle?: (run: number, fresh: boolean) => string): void {
+// replaced by one run of the new text (in the first result run's properties). `removed`: the field is deleted, its
+// text and code written as deleted text. `restyle`: the run properties the field's formatting gives a source run
+// (`fresh`: the new result run modelled on it), as the field writer gives them (write/atoms/fields.ts), when the
+// field's formatting changed.
+export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, removed: boolean, restyle?: Restyle): void {
 	const part = w.part
 	const document = part.document
 	const reader = part.reader
@@ -599,27 +603,10 @@ export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, rest
 	const separate = field < 0 ? -1 : (part.fields.separate[field] ?? -1)
 	const from = part.start(begin)
 	const to = part.byteEnd(end)
-	// Source bytes [start, stop), each run starting in them with the properties `restyle` gives it.
+	const container = part.parent(begin)
+	// Source bytes [start, stop) of the field.
 	const copy = (start: number, stop: number): void => {
-		let at = start
-
-		if (restyle !== undefined) {
-			for (let item = begin; item <= end && item < part.count; item++) {
-				if (part.kinds[item] !== Item.Run || document.isSelfClosing(part.node(item))) continue
-
-				const openEnd = document.openEnd(part.node(item))
-
-				if (openEnd <= at || openEnd > stop) continue
-
-				const rPr = part.runs.rPr[part.aux[item] ?? -1] ?? -1
-
-				w.copySource(out, at, openEnd, false)
-				out.text(restyle(item, false))
-				at = rPr >= 0 ? document.end(rPr) : openEnd
-			}
-		}
-
-		w.copySource(out, at, stop, false)
+		copyItems(w, out, begin, end, stop, container, removed, restyle, start)
 	}
 
 	copy(from, document.start(ffData))
@@ -648,7 +635,7 @@ export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, rest
 					? ""
 					: decodeUtf8(document.bytes, document.start(properties), document.end(properties))
 
-		out.text(`<${names.el("r")}>${rPr}${resultMarkup(names, state.text ?? "")}</${names.el("r")}>`)
+		out.text(`<${names.el("r")}>${rPr}${resultMarkup(names, state.text ?? "", removed)}</${names.el("r")}>`)
 		written = true
 	}
 
@@ -669,7 +656,7 @@ export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, rest
 			continue
 		}
 
-		copyNode(out, document, child)
+		copyItems(w, out, begin, end, document.end(child), container, removed, undefined, document.start(child))
 	}
 
 	if (!written) resultRun(separateRun, reader.child(part.node(separateRun), Ns.W, "rPr"))
@@ -678,12 +665,12 @@ export function writeLegacyFormField(w: StoryWriting, out: Out, node: Node, rest
 }
 
 // A text field's result: Word's five en spaces for an empty one, line feeds as w:br.
-function resultMarkup(names: Names, text: string): string {
-	if (text === "") return textElement(names, "     ", false)
+function resultMarkup(names: Names, text: string, removed: boolean): string {
+	if (text === "") return textElement(names, "     ", removed)
 
 	return text
 		.split("\n")
-		.map(line => (line === "" ? "" : textElement(names, line, false)))
+		.map(line => (line === "" ? "" : textElement(names, line, removed)))
 		.join(names.empty("br"))
 }
 

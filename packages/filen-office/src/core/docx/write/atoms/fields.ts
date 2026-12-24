@@ -1,5 +1,5 @@
 import type { Mark, Node } from "prosemirror-model"
-import { decodeUtf8, escapeText } from "../../../xml/index"
+import { decodeUtf8 } from "../../../xml/index"
 import type { RunBase } from "../../edit/formatting"
 import { NO_SOURCE, docxSchema } from "../../edit/schema"
 import { fieldUpdateOf, rewritableSource, simpleFieldRewritable, type SourceField } from "../../fields/evaluate"
@@ -7,6 +7,7 @@ import { fieldFormatRun, fieldFormatState, fieldFormatting, resultFormatRun, res
 import { storedResult, type FieldUpdate } from "../../fields/result"
 import { Item, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
+import { copyItems, instructionElement, type Restyle } from "../fieldItems"
 import { MARKER_ITEMS } from "../markers"
 import { Out, spliceChildren, textElement, type Names } from "../markup"
 import { PROPERTY_MARKS, writeRunProperties, type RunChange } from "../runs"
@@ -49,12 +50,6 @@ function resultContent(names: Names, text: string, removed: boolean): string {
 	return out
 }
 
-function instructionElement(names: Names, instruction: string, removed: boolean): string {
-	const local = names.el(removed ? "delInstrText" : "instrText")
-
-	return `<${local} xml:space="preserve">${escapeText(instruction)}</${local}>`
-}
-
 function fieldChar(names: Names, type: "begin" | "separate" | "end", dirty = false): string {
 	return names.empty("fldChar", [
 		["fldCharType", type],
@@ -62,12 +57,7 @@ function fieldChar(names: Names, type: "begin" | "separate" | "end", dirty = fal
 	])
 }
 
-const DELETED_KINDS: ReadonlySet<number> = new Set([Item.DeletedText, Item.DeletedInstrText])
 const PROPERTY: ReadonlySet<unknown> = new Set(PROPERTY_MARKS)
-
-// The w:rPr markup of a run of a field written with its formatting: source run `run` (NO_SOURCE for a new one),
-// `fresh` when a new run takes its properties (its own tracked change is not the new run's).
-type Restyle = (run: number, fresh: boolean) => string
 
 // `marks` (a run's) with what changed from `from` to `to` (a field's formatting) applied.
 function restyled(marksOf: readonly Mark[], from: readonly Mark[], to: readonly Mark[]): readonly Mark[] {
@@ -204,61 +194,6 @@ function restyleOf(w: StoryWriting, node: Node): Restyle | undefined {
 
 		return properties(target, runChange, base)
 	}
-}
-
-// Whether a tracked change inside `container` (a field's) deletes source item `item`.
-function deletedWithin(part: StoryPart, item: number, container: number): boolean {
-	for (let at = part.parent(item); at > container; at = part.parent(at))
-		if (part.kinds[at] === Item.Deletion || part.kinds[at] === Item.MoveFrom) return true
-
-	return false
-}
-
-// Source items `first` to `last` (siblings, of `container`) as their bytes up to byte `to`, their text and
-// field codes as deleted text (w:delText, w:delInstrText) where the field is deleted (`removed`) or a tracked
-// change inside it deletes them, else as text (a deletion of the field rejected).
-function copyItems(
-	w: StoryWriting,
-	out: Out,
-	first: number,
-	last: number,
-	to: number,
-	container: number,
-	removed: boolean,
-	restyle?: Restyle
-): void {
-	const part = w.part
-	const document = part.document
-	let at = part.start(first)
-
-	for (let item = first; item < part.end(last) && part.start(item) < to; item++) {
-		const kind = part.kinds[item] ?? 0
-		const code = kind === Item.InstrText || kind === Item.DeletedInstrText
-
-		// A run of the field given its new properties in place of its w:rPr.
-		if (restyle !== undefined && kind === Item.Run && !document.isSelfClosing(part.node(item))) {
-			const rPr = part.runs.rPr[part.aux[item] ?? -1] ?? -1
-			const openEnd = document.openEnd(part.node(item))
-
-			w.copySource(out, at, openEnd, false)
-			out.text(restyle(item, false))
-			at = rPr >= 0 ? document.end(rPr) : openEnd
-
-			continue
-		}
-
-		if (!code && kind !== Item.Text && kind !== Item.DeletedText) continue
-
-		const gone = removed || deletedWithin(part, item, container)
-
-		if (gone === DELETED_KINDS.has(kind)) continue
-
-		w.copySource(out, at, part.start(item), false)
-		out.text(code ? instructionElement(w.names, part.text(item), gone) : textElement(w.names, part.text(item), gone))
-		at = part.byteEnd(item)
-	}
-
-	w.copySource(out, at, to, false)
 }
 
 // Whether item `item` is the first content of run `run` (only its properties, if any, before it).
@@ -572,7 +507,7 @@ const FIELD: AtomWriter = {
 
 		// A legacy form field a form command filled in is the forms writer's.
 		if (legacyFieldEdited(node)) {
-			writeLegacyFormField(w, out, node, restyleOf(w, node))
+			writeLegacyFormField(w, out, node, deleted(node), restyleOf(w, node))
 
 			return
 		}

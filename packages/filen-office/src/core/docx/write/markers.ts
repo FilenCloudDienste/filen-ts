@@ -82,6 +82,8 @@ function bookmark(kind: "bookmarkStart" | "bookmarkEnd"): MarkerWriter {
 const moveIds = new WeakMap<object, Map<string, number>>()
 
 function moveId(w: StoryWriting, key: string): number {
+	w.drafted()
+
 	let ids = moveIds.get(w.env)
 
 	if (ids === undefined) moveIds.set(w.env, (ids = new Map()))

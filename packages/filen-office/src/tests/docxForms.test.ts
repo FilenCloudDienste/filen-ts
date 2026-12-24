@@ -337,6 +337,24 @@ describe("content controls: commands", () => {
 		expect(control(session)).toMatchObject({ placeholder: true, value: null })
 	})
 
+	it("saves the choice of a list entry without a value of its own", async () => {
+		const list = LIST("dropDownList", "Choose an item.", true).replace(
+			/<w:listItem [^>]*w:value="P"[^>]*\/>/,
+			'<w:listItem w:displayText="Pear"/>'
+		)
+		const opened = await open({ body: inParagraph(list), ...STYLED })
+		const session = opened.session
+
+		expect(list).toContain('<w:listItem w:displayText="Pear"/>')
+		select(session, find(session, "Choose") + 2)
+		expect(run({ type: "control.choose", value: "" }, session)).toBe(true)
+
+		const xml = part(await save(opened), "word/document.xml")
+
+		expect(xml).toContain('<w:dropDownList w:lastValue="">')
+		expect(xml).toContain("<w:t>Pear</w:t>")
+	})
+
 	it("sets a block date control's date, formatted as its picture says, and clears it, keeping the last date", async () => {
 		const opened = await open({ body: DATE_BLOCK, ...STYLED })
 		const session = opened.session
@@ -1798,6 +1816,142 @@ describe("content controls: made controls under tracking", () => {
 
 		expect(xml.match(/<w:sdt>/g)?.length).toBe(2)
 		expect(xml.match(/<w:id w:val=/g)?.length).toBe(1)
+	})
+})
+
+describe("content controls: saves after saves", () => {
+	it("writes a made control split over two paragraphs with its w:id once in every save", async () => {
+		const opened = await open({ body: p("line") })
+		const session = opened.session
+
+		// Paragraphs without a source, as pasted ones: a block written before is written again as it was only while
+		// no source item stands twice.
+		const pasted = ["Hello world", "other"].map(line => nodes.paragraph.create(null, docxSchema.text(line)))
+
+		expect(session.dispatch(session.state.tr.insert(session.state.doc.content.size, pasted))).toBe(true)
+
+		const at = find(session, "Hello world")
+
+		select(session, at, at + 11)
+		expect(run({ type: "control.insert", kind: "richText" }, session)).toBe(true)
+		expect(session.dispatch(session.state.tr.split(find(session, "Hello world") + 5))).toBe(true)
+
+		for (const typed of ["", "XX", "YY"]) {
+			if (typed !== "") expect(session.dispatch(session.state.tr.insertText(typed, find(session, "wor") + 3))).toBe(true)
+
+			const xml = part(await save(opened), "word/document.xml")
+
+			expect(xml.match(/<w:sdt>/g)?.length).toBe(2)
+			expect(xml.match(/<w:id w:val=/g)?.length).toBe(1)
+		}
+	})
+})
+
+describe("legacy form fields: tracked deletions", () => {
+	const field = (code: string, ffData: string, result: string, removed: boolean): string => {
+		const name = removed ? "delInstrText" : "instrText"
+		const runs =
+			`<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="F"/><w:enabled/><w:calcOnExit w:val="0"/>${ffData}</w:ffData></w:fldChar></w:r>` +
+			`<w:r><w:${name} xml:space="preserve"> ${code} </w:${name}></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${result}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+
+		return removed ? `<w:del w:id="5" w:author="Bob" w:date="2026-01-01T00:00:00Z">${runs}</w:del>` : runs
+	}
+	const CHECK = '<w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox>'
+	const DROP_DOWN = '<w:ddList><w:listEntry w:val="Red"/><w:listEntry w:val="Blue"/></w:ddList>'
+	const TEXT = "<w:textInput/>"
+	const fieldAt = (session: DocxEditorSession): number => {
+		let at = -1
+
+		session.state.doc.descendants((node, pos) => {
+			if (node.type === nodes.field) at = pos
+		})
+
+		return at
+	}
+	const fill = (session: DocxEditorSession, command: object): void => {
+		session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, fieldAt(session))))
+		expect(run(command, session)).toBe(true)
+	}
+
+	it.each([
+		["check box", "FORMCHECKBOX", CHECK, "<w:r><w:delText>x</w:delText></w:r>", { type: "control.check" }, ["x"]],
+		["drop-down", "FORMDROPDOWN", DROP_DOWN, "", { type: "control.choose", value: "Blue" }, []],
+		["text field", "FORMTEXT", TEXT, "<w:r><w:delText>old</w:delText></w:r>", { type: "control.text", text: "new" }, ["new"]],
+		[
+			"emptied text field",
+			"FORMTEXT",
+			TEXT,
+			"<w:r><w:delText>old</w:delText></w:r>",
+			{ type: "control.text", text: "" },
+			["\u2002\u2002\u2002\u2002\u2002"]
+		],
+		[
+			"text field with a link in its result",
+			"FORMTEXT",
+			TEXT,
+			'<w:r><w:delText>old</w:delText></w:r><w:hyperlink w:anchor="a"><w:r><w:delText/></w:r></w:hyperlink>',
+			{ type: "control.text", text: "new" },
+			["new", ""]
+		]
+	] as const)("saves a %s filled in after its deletion was rejected", async (_name, code, ffData, result, command, texts) => {
+		for (const bold of [false, true]) {
+			const opened = await open({ body: `<w:p>${field(code, ffData, result, true)}</w:p>${p("tail")}` }, "Ann Lee")
+			const session = opened.session
+
+			const rejected = resolveChanges(session, storyReviewIndex(session), { all: true }, false).tr
+
+			expect(rejected !== null && session.dispatch(rejected)).toBe(true)
+
+			if (bold) {
+				select(session, fieldAt(session), fieldAt(session) + 1)
+				expect(run({ type: "format.bold" }, session)).toBe(true)
+			}
+
+			fill(session, command)
+
+			const xml = part(await save(opened), "word/document.xml")
+
+			expect(xml).not.toMatch(/<w:del|<w:delText|<w:delInstrText/)
+			expect(xml).toContain(`<w:instrText xml:space="preserve"> ${code} </w:instrText>`)
+			expect([...xml.matchAll(/<w:t(?: [^>]*)?>([^<]*)</g)].map(match => match[1])).toEqual([...texts, "tail"])
+		}
+	})
+
+	it("writes a filled-in text field deleted while tracking as deleted text", async () => {
+		for (const text of ["Ada\nLovelace", ""]) {
+			const opened = await open(
+				{ body: `<w:p>${field("FORMTEXT", TEXT, "<w:r><w:t>old</w:t></w:r>", false)}</w:p>${p("tail")}` },
+				"Ann Lee"
+			)
+			const session = opened.session
+
+			fill(session, { type: "control.text", text })
+			opened.context.review.tracking = true
+			expect(session.dispatch(session.state.tr.delete(fieldAt(session), fieldAt(session) + 1))).toBe(true)
+
+			const xml = part(await save(opened), "word/document.xml")
+
+			expect(xml).toContain('<w:delInstrText xml:space="preserve"> FORMTEXT </w:delInstrText>')
+			expect(xml).not.toContain("<w:instrText")
+			expect([...xml.matchAll(/<w:delText(?: [^>]*)?>([^<]*)</g)].map(match => match[1])).toEqual(
+				text === "" ? ["\u2002\u2002\u2002\u2002\u2002"] : ["Ada", "Lovelace"]
+			)
+			expect(xml.match(/<w:t[ >]/g)?.length).toBe(1)
+		}
+	})
+
+	it("keeps text a tracked change inside a filled-in field deletes as deleted text", async () => {
+		const result =
+			'<w:r><w:t>old</w:t></w:r><w:del w:id="7" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+
+		const opened = await open({ body: `<w:p>${field("FORMCHECKBOX", CHECK, result, false)}</w:p>${p("tail")}` }, "Ann Lee")
+
+		fill(opened.session, { type: "control.check" })
+
+		const xml = part(await save(opened), "word/document.xml")
+
+		expect(xml).toContain('<w:checked w:val="1"/>')
+		expect(xml).toContain(result)
 	})
 })
 
