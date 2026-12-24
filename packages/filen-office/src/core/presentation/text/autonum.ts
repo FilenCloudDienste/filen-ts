@@ -255,22 +255,23 @@ export class AutonumberCounters {
 	private readonly schemes: string[] = new Array<string>(9).fill("")
 	private readonly starts = new Int32Array(9)
 
+	// The number a paragraph at `level` with automatic numbering would get, counting none.
+	peek(level: number, scheme: string, startAt: number): number {
+		const at = clampLevel(level)
+
+		// A different scheme or start at the same level starts a new run (PowerPoint renumbers from startAt).
+		return this.values[at] === 0 || this.schemes[at] !== scheme || this.starts[at] !== startAt ? startAt : (this.values[at] ?? startAt)
+	}
+
 	// A paragraph at `level` with automatic numbering: its number.
 	next(level: number, scheme: string, startAt: number): number {
 		const at = clampLevel(level)
+		const value = this.peek(at, scheme, startAt)
 
 		this.endDeeper(at)
-
-		// A different scheme or start at the same level starts a new run (PowerPoint renumbers from startAt).
-		if (this.values[at] === 0 || this.schemes[at] !== scheme || this.starts[at] !== startAt) {
-			this.values[at] = startAt
-			this.schemes[at] = scheme
-			this.starts[at] = startAt
-		}
-
-		const value = this.values[at] ?? startAt
-
 		this.values[at] = value + 1
+		this.schemes[at] = scheme
+		this.starts[at] = startAt
 
 		return value
 	}

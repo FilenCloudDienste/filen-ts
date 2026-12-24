@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest"
+import type { Run, RunProps } from "@filen/office/core/presentation"
 import { cssColor, cssFontFamily, cssFontSize, pastedHtml } from "@/features/presentation/lib/pastedHtml"
 
 // Another app's HTML pasted on a slide: formatted text with the slide's theme or the source's own formatting, and a
@@ -11,6 +12,10 @@ function text(html: string, keep: "destination" | "source" = "destination") {
 	if (pasted?.kind !== "text") throw new Error(`not text: ${JSON.stringify(pasted)}`)
 
 	return pasted.paragraphs
+}
+
+function look(run: Run | undefined): RunProps | undefined {
+	return run === undefined || run.kind === "opaque" ? undefined : run.rPr
 }
 
 describe("pasted HTML", () => {
@@ -59,6 +64,46 @@ describe("pasted HTML", () => {
 					highlight: { kind: "srgb", rgb: "FFFF00" }
 				}
 			}
+		])
+	})
+
+	it("keeps a superscript or subscript a CSS reset lifts by its offset, and what is inside it", () => {
+		const reset = "font-size:12px;line-height:0;position:relative;vertical-align:baseline"
+		const html = `<p>10<sup style="${reset};top:-0.5em">2</sup> H<sub style="${reset};bottom:-0.25em">2</sub>O<sup><a style="vertical-align:baseline">1</a></sup></p>`
+		const runs = [
+			{ kind: "r", text: "10", rPr: {} },
+			{ kind: "r", text: "2", rPr: { baseline: 30_000 } },
+			{ kind: "r", text: " H", rPr: {} },
+			{ kind: "r", text: "2", rPr: { baseline: -25_000 } },
+			{ kind: "r", text: "O", rPr: {} },
+			{ kind: "r", text: "1", rPr: { baseline: 30_000 } }
+		]
+
+		expect(text(html)[0]?.runs).toEqual(runs)
+		// The text around it has no size: its own is all that is known.
+		expect(text(html, "source")[0]?.runs[1]).toEqual({ kind: "r", text: "2", rPr: { baseline: 30_000, sz: 900 } })
+	})
+
+	it("leaves a raised run the size of the text around it, not its already reduced one", () => {
+		const sizes = (html: string) => text(html, "source")[0]?.runs.map(run => [look(run)?.sz, look(run)?.baseline])
+
+		expect(sizes('<p style="font-size:11pt">x<span style="font-size:0.6em;vertical-align:super">2</span></p>')).toEqual([
+			[1100, undefined],
+			[1100, 30_000]
+		])
+		expect(sizes('<p style="font-size:12pt">x<sub style="font-size:75%;vertical-align:baseline">2</sub></p>')).toEqual([
+			[1200, undefined],
+			[1200, -25_000]
+		])
+		expect(sizes('<p style="font-size:12pt"><sup><a style="font-size:9pt">1</a></sup></p>')).toEqual([[1200, 30_000]])
+		// Its full size on itself, or a larger one, is kept.
+		expect(sizes('<p>x<sup style="font-size:14pt">2</sup></p>')).toEqual([
+			[undefined, undefined],
+			[1400, 30_000]
+		])
+		expect(sizes('<p style="font-size:12pt">x<sup style="font-size:24pt">2</sup></p>')).toEqual([
+			[1200, undefined],
+			[2400, 30_000]
 		])
 	})
 
@@ -112,6 +157,142 @@ describe("pasted HTML", () => {
 			["c", { lvl: 2, marL: 1_028_700, indent: -342_900, bullet: { kind: "autoNum", scheme: "arabicPeriod" } }],
 			["d", { marL: 342_900, indent: -342_900, bullet: { kind: "char", char: "•" } }]
 		])
+	})
+
+	describe("list items", () => {
+		// Each paragraph as its text, level, marker (its start with a number) and hanging indent.
+		const items = (html: string) =>
+			text(html).map(({ pPr, runs }) => {
+				const bullet = pPr.bullet
+				const marker =
+					bullet?.kind === "autoNum" ? `#${String(bullet.startAt ?? 1)}` : bullet?.kind === "char" ? bullet.char : bullet?.kind
+
+				return [runs.map(run => (run.kind === "r" ? run.text : "")).join(""), pPr.lvl ?? 0, marker, pPr.indent]
+			})
+		const HANG = -342_900
+
+		it("marks an item's first paragraph only, the next item's number going on from it", () => {
+			expect(items("<ol><li><p>One</p><p>Detail</p></li><li><p>Two</p><pre>npm i</pre></li></ol>")).toEqual([
+				["One", 0, "#1", HANG],
+				["Detail", 0, "none", 0],
+				["Two", 0, "#2", HANG],
+				["npm i", 0, "none", 0]
+			])
+			expect(items("<ul><li><p>A</p><p>detail</p></li><li>B</li></ul>")).toEqual([
+				["A", 0, "•", HANG],
+				["detail", 0, "none", 0],
+				["B", 0, "•", HANG]
+			])
+			expect(text("<ul><li><p>A</p><p style='text-align:center'>d</p></li></ul>")[1]?.pPr).toEqual({
+				algn: "ctr",
+				marL: 342_900,
+				indent: 0,
+				bullet: { kind: "none" }
+			})
+		})
+
+		it("shares one start among the items after an unnumbered paragraph", () => {
+			expect(items("<ol><li>a<p>d</p></li><li>b</li><li>c</li></ol>").map(item => item[2])).toEqual(["#1", "none", "#2", "#2"])
+			expect(items('<ol start="3"><li>a</li><li>b<p>d</p></li><li>c</li><li>e</li></ol>').map(item => item[2])).toEqual([
+				"#3",
+				"#3",
+				"none",
+				"#5",
+				"#5"
+			])
+			expect(items('<ol start="32767"><li>a<p>d</p></li><li>b</li></ol>').map(item => item[2])).toEqual(["#32767", "none", "#32767"])
+		})
+
+		it("goes on past a deeper list, but not past text after it", () => {
+			expect(items("<ol><li>a<ol><li>n<p>d</p></li><li>m</li></ol></li><li>b</li></ol>")).toEqual([
+				["a", 0, "#1", HANG],
+				["n", 1, "#1", HANG],
+				["d", 1, "none", 0],
+				["m", 1, "#2", HANG],
+				["b", 0, "#1", HANG]
+			])
+			expect(items("<ol><li>a<ul><li>n</li></ul>after</li><li>b</li></ol>")).toEqual([
+				["a", 0, "#1", HANG],
+				["n", 1, "•", HANG],
+				["after", 0, "none", 0],
+				["b", 0, "#2", HANG]
+			])
+		})
+
+		it("numbers on past a list too deep for a level of its own", () => {
+			const deep = `${"<ul><li>u".repeat(8)}<ol><li>a<ul><li>n</li></ul></li><li>b</li></ol>${"</li></ul>".repeat(8)}`
+
+			expect(items(deep).slice(8)).toEqual([
+				["a", 8, "#1", HANG],
+				["n", 8, "•", HANG],
+				["b", 8, "#2", HANG]
+			])
+		})
+
+		it("counts only the items that show a number", () => {
+			expect(items("<ol><li><ul><li>n</li></ul></li><li>\n</li><li>a<p>d</p></li><li>b</li></ol>").map(item => item[2])).toEqual([
+				"•",
+				"#1",
+				"none",
+				"#2"
+			])
+			// An empty first line leaves the marker to the item's text.
+			expect(items("<ol><li>x</li><li><p>&nbsp;</p><p>a</p></li><li>b</li></ol>").map(item => item[2])).toEqual([
+				"#1",
+				"#1",
+				"#1",
+				"#1"
+			])
+			// It has its run's start: another one would split the run.
+			expect(items("<ol><li>x<p>d</p></li><li>a</li><li><p>&nbsp;</p><p>b</p></li><li>c</li></ol>").map(item => item[2])).toEqual([
+				"#1",
+				"none",
+				"#2",
+				"#2",
+				"#2",
+				"#2"
+			])
+			expect(items("<ol><li>x<p>d</p></li><li><p>&nbsp;</p><p>b</p></li><li>c</li></ol>").map(item => item[2])).toEqual([
+				"#1",
+				"none",
+				"#2",
+				"#2",
+				"#2"
+			])
+		})
+
+		it("marks one line of a table in an item", () => {
+			const table = "<table><tr><td><p>1</p><p>2</p></td><td>b</td></tr><tr><td>c</td></tr></table>"
+
+			expect(items(`<ol><li>${table}</li><li>x</li></ol>`)).toEqual([
+				["1 2\tb", 0, "#1", HANG],
+				["c", 0, "none", 0],
+				["x", 0, "#2", HANG]
+			])
+		})
+
+		it("reads an item's own style and alignment, and its list's", () => {
+			const html =
+				'<ul style="font-weight:400;color:rgb(0,0,0);text-align:right"><li style="font-weight:600;color:rgb(204,0,0);text-align:center">x</li><li>y</li></ul>'
+			const bullet = { marL: 342_900, indent: -342_900, bullet: { kind: "char", char: "•" } }
+
+			expect(text(html)).toEqual([
+				{ pPr: { algn: "ctr", ...bullet }, runs: [{ kind: "r", text: "x", rPr: { b: true } }] },
+				{ pPr: { algn: "r", ...bullet }, runs: [{ kind: "r", text: "y", rPr: { b: false } }] }
+			])
+			expect(look(text(html, "source")[0]?.runs[0])).toEqual({
+				b: true,
+				fill: { kind: "solid", color: { kind: "srgb", rgb: "CC0000" } }
+			})
+		})
+
+		it("leaves out an item that is not shown", () => {
+			expect(items('<ol><li>a<p>d</p></li><li style="display:none">h</li><li hidden>h</li><li>b</li></ol>')).toEqual([
+				["a", 0, "#1", HANG],
+				["d", 0, "none", 0],
+				["b", 0, "#2", HANG]
+			])
+		})
 	})
 
 	it("makes Word's list paragraphs list items, without the bullet Word writes as text", () => {
@@ -228,11 +409,78 @@ describe("pasted HTML", () => {
 		])
 	})
 
+	it("gives a table's cells the formatting of the table, its sections and rows", () => {
+		const html =
+			'<table style="font-family:Arial;font-size:10pt;color:rgb(1,2,3)"><tbody style="font-style:italic"><tr style="font-weight:bold"><td>a</td><td style="font-weight:normal">b</td></tr><tr><td>c</td></tr></tbody></table>'
+		const cells = (keep: "destination" | "source") => {
+			const pasted = pastedHtml(html, keep)
+
+			return pasted?.kind === "table" ? pasted.rows.flat().flatMap(cell => cell.paragraphs.flatMap(({ runs }) => runs.map(look))) : []
+		}
+		const font = { sz: 1000, latin: { typeface: "Arial" }, fill: { kind: "solid", color: { kind: "srgb", rgb: "010203" } } }
+
+		expect(cells("destination")).toEqual([{ b: true, i: true }, { b: false, i: true }, { i: true }])
+		expect(cells("source")).toEqual([
+			{ ...font, b: true, i: true },
+			{ ...font, b: false, i: true },
+			{ ...font, i: true }
+		])
+		// Among other text, the same.
+		expect(text(`<p>i</p>${html}`, "source").slice(1)).toMatchObject([
+			{
+				runs: [
+					{ text: "a\t", rPr: { ...font, b: true, i: true } },
+					{ text: "b", rPr: { ...font, b: false, i: true } }
+				]
+			},
+			{ runs: [{ text: "c", rPr: { ...font, i: true } }] }
+		])
+	})
+
+	it("leaves a table's normal weight to the slide's table style, unless it undoes a bold", () => {
+		const cell = (html: string) => {
+			const pasted = pastedHtml(html, "destination")
+
+			return pasted?.kind === "table" ? look(pasted.rows[0]?.[0]?.paragraphs[0]?.runs[0]) : undefined
+		}
+
+		expect(cell('<table style="font-weight:400;font-style:normal"><tr style="font-weight:400"><td>a</td></tr></table>')).toEqual({})
+		expect(cell('<table style="font-weight:bold"><tr style="font-weight:400"><td>a</td></tr></table>')).toEqual({ b: false })
+		expect(look(text('<p>i</p><table style="font-weight:400"><tr><td>a</td></tr></table>')[1]?.runs[0])).toEqual({})
+	})
+
+	it("keeps a table's caption", () => {
+		const table = '<table style="font-weight:bold"><caption>Cap <i>tion</i></caption><tr><td>a</td></tr></table>'
+		const lines = (html: string) => text(html).map(paragraph => paragraph.runs.map(run => (run.kind === "r" ? run.text : "")).join(""))
+
+		expect(pastedHtml(table, "destination")).toMatchObject({
+			kind: "table",
+			caption: [
+				{
+					runs: [
+						{ text: "Cap ", rPr: { b: true } },
+						{ text: "tion", rPr: { b: true, i: true } }
+					]
+				}
+			],
+			rows: [[{ paragraphs: [{ runs: [{ text: "a" }] }] }]]
+		})
+		expect(lines(`<p>i</p>${table}`)).toEqual(["i", "Cap tion", "a"])
+		// Past the insertable size, and without cells: text.
+		expect(lines(`<table><caption>Cap</caption>${"<tr><td>a</td></tr>".repeat(100)}</table>`).slice(0, 2)).toEqual(["Cap", "a"])
+		expect(lines("<table><caption>Cap</caption></table>")).toEqual(["Cap"])
+
+		for (const caption of ["<caption> &nbsp; </caption>", '<caption style="display:none">x</caption>'])
+			expect(pastedHtml(`<table>${caption}<tr><td>a</td></tr></table>`, "destination")).not.toHaveProperty("caption")
+	})
+
 	it("reads CSS colours, sizes and families", () => {
 		expect(cssColor("rgb(1, 2, 255)")).toBe("0102FF")
 		expect(cssColor("#abc")).toBe("AABBCC")
 		expect(cssColor("rgba(0, 0, 0, 0)")).toBeUndefined()
 		expect(cssColor("transparent")).toBeUndefined()
+		expect(cssColor("currentcolor")).toBeUndefined()
+		expect(["darkred", "magenta", "Cyan", "rebeccapurple"].map(cssColor)).toEqual(["8B0000", "FF00FF", "00FFFF", "663399"])
 		expect(cssFontSize("16px", undefined)).toBe(1200)
 		expect(cssFontSize("150%", 2000)).toBe(3000)
 		expect(cssFontSize("2em", undefined)).toBeUndefined()

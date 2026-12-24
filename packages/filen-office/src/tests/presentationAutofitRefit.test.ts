@@ -13,8 +13,8 @@ import { editHarness, shapeById } from "./presentationEditFixtures"
 import { FakeMeasurer, testFont } from "./textFixtures"
 
 // Autofit refitted as a body is edited, as PowerPoint does: a normAutofit body's fontScale and lnSpcReduction found
-// anew from fontScale 1 (so deleted text grows it back), a spAutoFit shape's box sized to its text with its top edge
-// kept, both in the step of the text, undone with it.
+// anew from fontScale 1 (so deleted text grows it back), a spAutoFit shape's box sized to its text with the edge
+// it is anchored to kept, both in the step of the text, undone with it.
 
 const CONTEXT: BodyContext = { listStyles: [], bodyPr: [], fonts: { color: () => rgba("000000"), typeface: typeface => typeface } }
 
@@ -80,6 +80,14 @@ describe("spAutoFit box", () => {
 		expect(spAutoFitXfrm(base, "horz", box, 150)).toEqual({ ...base, cy: 952_500 + 50 * 9525 })
 		expect(spAutoFitXfrm(base, "horz", box, 60)).toEqual({ ...base, cy: 952_500 - 40 * 9525 })
 		expect(spAutoFitXfrm(base, "horz", box, 100.2)).toBeUndefined()
+	})
+
+	it("grows from the edge its text is anchored to", () => {
+		const grow = 50 * 9525
+
+		expect(spAutoFitXfrm(base, "horz", box, 150, 1, "b")).toEqual({ ...base, y: base.y - grow, cy: base.cy + grow })
+		expect(spAutoFitXfrm(base, "horz", box, 150, 1, "ctr")).toEqual({ ...base, y: base.y - grow / 2, cy: base.cy + grow })
+		expect(spAutoFitXfrm(base, "vert", box, 150, 1, "b")).toEqual({ ...base, cx: base.cx + grow })
 	})
 
 	it("keeps the rotated top edge where it is", () => {
@@ -191,6 +199,21 @@ describe("autofit in the edit step", () => {
 		await h.undo()
 		expect(shape().xfrm).toEqual(before)
 		expect(shape().text?.paragraphs.length).toBe(1)
+	})
+
+	it("keeps the bottom edge of a shape with its text at the bottom", async () => {
+		const h = await editHarness(deck('<a:bodyPr anchor="b"><a:spAutoFit/></a:bodyPr>'), { emit: emitPptx } as never, services())
+		const slide = await h.slide(0)
+		const target = { slide: slide.ref, id: 3 }
+		const shape = (): ShapeNode => shapeById(slide.shapes, 3) as ShapeNode
+		const before = { ...(shape().xfrm as Xfrm) }
+
+		expect((await h.command({ family: "text", kind: "setText", target, body: typed(6, shape()) })).ok).toBe(true)
+
+		const grown = shape().xfrm as Xfrm
+
+		expect(grown.cy).toBeGreaterThan(before.cy)
+		expect(grown.y + grown.cy).toBe(before.y + before.cy)
 	})
 
 	it("starts a step of its own when a burst first resizes the box", async () => {

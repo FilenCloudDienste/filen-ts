@@ -4,6 +4,7 @@ import {
 	clipPartNames,
 	clipPlainText,
 	importSlidesOp,
+	insertTextBoxOp,
 	pasteShapesOp,
 	pasteSlidesOps,
 	xmlSafeText,
@@ -216,8 +217,9 @@ export function plainParagraphs(text: string): Paragraph[] {
 		})
 }
 
-// A text box insert (insertTextBoxOp) holding `paragraphs`, each over the box's own paragraph properties.
-export function pastedParagraphsOp(op: DeckOp, paragraphs: readonly Paragraph[]): DeckOp {
+// A text box insert (insertTextBoxOp) holding `paragraphs`, each over the box's own paragraph properties; anchored at
+// the bottom ("b"), text past the box's height runs up.
+export function pastedParagraphsOp(op: DeckOp, paragraphs: readonly Paragraph[], anchor?: "b"): DeckOp {
 	if (op.family !== "shape" || op.kind !== "insert" || op.shape.text === undefined || paragraphs.length === 0) return op
 
 	const body = op.shape.text
@@ -229,6 +231,7 @@ export function pastedParagraphsOp(op: DeckOp, paragraphs: readonly Paragraph[])
 			...op.shape,
 			text: {
 				...body,
+				...(anchor === undefined ? {} : { bodyPr: { ...body.bodyPr, anchor } }),
 				paragraphs: paragraphs.map(paragraph => ({ ...first, ...paragraph, pPr: { ...first.pPr, ...paragraph.pPr } }))
 			}
 		}
@@ -240,7 +243,19 @@ export function pastedTextOp(op: DeckOp, text: string): DeckOp {
 	return pastedParagraphsOp(op, plainParagraphs(text))
 }
 
-// A table insert (insertTableOp, of the pasted table's size) holding the pasted cells and their merges.
+// A new one-line text box's height, PowerPoint's, and what each further line of its 18 pt text adds (EMU).
+const CAPTION_HEIGHT = 369_332
+const CAPTION_LINE = 277_892
+
+// A caption's box holds the lines its paragraphs and breaks make; lines that wrap run up from it.
+function captionHeight(caption: readonly Paragraph[]): number {
+	const lines = caption.reduce((sum, { runs }) => sum + 1 + runs.filter(run => run.kind === "br").length, 0)
+
+	return CAPTION_HEIGHT + Math.max(0, lines - 1) * CAPTION_LINE
+}
+
+// A table insert (insertTableOp, of the pasted table's size) holding the pasted cells and their merges; with a caption,
+// one step inserting it above the table too.
 export function pastedTableOp(op: DeckOp, table: Extract<PastedHtml, { kind: "table" }>): DeckOp {
 	if (op.family !== "shape" || op.kind !== "insert" || op.shape.frame?.kind !== "table") return op
 
@@ -269,7 +284,27 @@ export function pastedTableOp(op: DeckOp, table: Extract<PastedHtml, { kind: "ta
 		})
 	}))
 
-	return { ...op, shape: { ...op.shape, frame: { ...op.shape.frame, table: { ...model, rows } } } }
+	const filled = { ...op, shape: { ...op.shape, frame: { ...op.shape.frame, table: { ...model, rows } } } }
+	const box = op.shape.xfrm
+
+	if (table.caption === undefined || box === undefined) return filled
+
+	// The table moves down only where the caption would leave the slide.
+	const height = captionHeight(table.caption)
+	const top = Math.max(height, box.y)
+	const caption = insertTextBoxOp(
+		// A new table has a table style in every format but ODP.
+		{ size: { cx: box.cx, cy: box.cy }, format: model.styleId === undefined ? "odp" : "pptx" },
+		op.slide,
+		op.shape.id + 1,
+		{ ...box, y: top - height, cy: height }
+	)
+
+	return {
+		family: "batch",
+		kind: "batch",
+		ops: [{ ...filled, shape: { ...filled.shape, xfrm: { ...box, y: top } } }, pastedParagraphsOp(caption, table.caption, "b")]
+	}
 }
 
 // How Paste Special can paste what the clipboard holds: the app's own clip (or another app's HTML) with the slide's

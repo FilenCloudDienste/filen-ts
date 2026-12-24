@@ -306,6 +306,74 @@ describe("the presentation clipboard", () => {
 		expect(rows[1]?.cells[1]?.text.paragraphs).toHaveLength(1)
 	})
 
+	it("puts a pasted table's caption in a text box above it, as one step", () => {
+		const caption = [{ pPr: {}, runs: [{ kind: "r" as const, text: "Cap", rPr: { i: true } }] }]
+
+		for (const format of ["pptx", "odp"] as const) {
+			// As many rows as a paste takes: the table alone is taller than the slide.
+			for (const count of [1, 17, 75]) {
+				const base = insertTableOp({ size: { cx: 12_192_000, cy: 6_858_000 }, format }, SLIDE, count, 2, 8)
+
+				if (base?.family !== "shape" || base.kind !== "insert") throw new Error("no table")
+
+				const op = pastedTableOp(base, { kind: "table", rows: [[{ paragraphs: [] }, { paragraphs: [] }]], caption })
+				const [table, box] = op.family === "batch" ? op.ops : []
+
+				if (table?.family !== "shape" || table.kind !== "insert" || box?.family !== "shape" || box.kind !== "insert")
+					throw new Error("not two inserts")
+
+				const [at, above] = [table.shape.xfrm, box.shape.xfrm]
+
+				if (at === undefined || above === undefined) throw new Error("no boxes")
+
+				expect(box).toMatchObject({
+					slide: SLIDE,
+					shape: { id: 9, txBox: true, text: { bodyPr: { anchor: "b" }, paragraphs: caption } }
+				})
+				expect(box.shape.props?.fill).toBe(format === "odp" ? "none" : undefined)
+				expect(above.y).toBeGreaterThanOrEqual(0)
+				expect(above.y + above.cy).toBe(at.y)
+				expect([above.x, above.cx]).toEqual([at.x, at.cx])
+				// A table with room above it stays where it goes without a caption.
+				if (count === 1) expect(at).toEqual(base.shape.xfrm)
+			}
+		}
+	})
+
+	it("makes a pasted caption's box as tall as the lines it holds", () => {
+		const run = (text: string) => ({ kind: "r" as const, text, rPr: {} })
+		const heights = [
+			[{ pPr: {}, runs: [run("A")] }],
+			[{ pPr: {}, runs: [run("A"), { kind: "br" as const, rPr: {} }, run("B")] }],
+			[
+				{ pPr: {}, runs: [run("A"), { kind: "br" as const, rPr: {} }, run("B")] },
+				{ pPr: {}, runs: [run("C")] }
+			]
+		].map(caption => {
+			// Taller than the slide: the table starts right under the caption.
+			const base = insertTableOp({ size: { cx: 12_192_000, cy: 6_858_000 }, format: "pptx" }, SLIDE, 20, 2, 8)
+
+			if (base === undefined) throw new Error("no table")
+
+			const op = pastedTableOp(base, { kind: "table", rows: [], caption })
+			const [table, box] = op.family === "batch" ? op.ops : []
+
+			if (table?.family !== "shape" || table.kind !== "insert" || box?.family !== "shape" || box.kind !== "insert")
+				throw new Error("not two inserts")
+
+			expect(box.shape.xfrm?.y).toBe(0)
+			expect(table.shape.xfrm?.y).toBe(box.shape.xfrm?.cy)
+
+			return box.shape.xfrm?.cy ?? 0
+		})
+		const [one = 0, two = 0, three = 0] = heights
+
+		// PowerPoint's one-line text box, then a line of 18 pt text each.
+		expect(one).toBe(369_332)
+		expect(two - one).toBeGreaterThanOrEqual(274_320)
+		expect(three - two).toBe(two - one)
+	})
+
 	it("offers the paste choices what the clipboard holds allows", () => {
 		const png = new File([new Uint8Array([1])], "image", { type: "image/png" })
 

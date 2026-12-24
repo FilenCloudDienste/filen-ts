@@ -464,6 +464,7 @@ describe("safeClipboardHtml with structure", () => {
 			"FF8000",
 			undefined
 		])
+		expect([cssColor("DarkRed"), cssColor("cyan")]).toEqual(["8B0000", "00FFFF"])
 		expect([cssSize("11pt"), cssSize("16px"), cssSize("1.2em")]).toEqual([22, 24, undefined])
 		expect([cssFont("'Times New Roman', serif"), cssFont("sans-serif"), cssFont('"a;b"')]).toEqual([
 			"Times New Roman",

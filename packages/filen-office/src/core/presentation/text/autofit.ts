@@ -87,7 +87,8 @@ const GROWTH_TOLERANCE = EMU_PER_PX / 2
 
 // The box of a spAutoFit shape sized to its text: the text box (`box`, px, insets excluded, turned as layoutBody
 // takes it) grown or shrunk by what the laid-out text needs past it, along the text's height (the shape's width for
-// turned text), its top edge as the text reads kept where it is (turned with the shape's rotation and flips).
+// turned text), the edge its text is anchored to kept where it is, or its centre for centred text (as the text reads,
+// turned with the shape's rotation and flips); justified text is anchored at the top.
 // `scale`: the shape's EMU per slide EMU along that axis (a group's child space). Undefined when nothing changes,
 // and for stacked WordArt (its height is the column, not a line count).
 export function spAutoFitXfrm(
@@ -95,7 +96,8 @@ export function spAutoFitXfrm(
 	vertical: string,
 	box: { readonly width: number; readonly height: number },
 	needed: number,
-	scale = 1
+	scale = 1,
+	anchor: ResolvedBody["bodyPr"]["anchor"] = "t"
 ): Xfrm | undefined {
 	if (vertical === "wordArtVert" || vertical === "wordArtVertRtl") return undefined
 
@@ -106,10 +108,11 @@ export function spAutoFitXfrm(
 
 	if (Math.abs(delta) < GROWTH_TOLERANCE * scale) return undefined
 
-	// The growth's direction in the shape's own frame: down for horizontal text, away from the page's top otherwise
-	// (a page turned 90° clockwise has its top on the right).
-	let dx = turn === 90 ? -1 : turn === 270 ? 1 : 0
-	let dy = turn === 0 ? 1 : 0
+	// The growth's direction in the shape's own frame: away from the anchored edge (0: both ways alike). The page's top
+	// is the shape's for horizontal text; a page turned 90° clockwise has it on the right.
+	const away = anchor === "b" ? -1 : anchor === "ctr" ? 0 : 1
+	let dx = turn === 90 ? -away : turn === 270 ? away : 0
+	let dy = turn === 0 ? away : 0
 
 	if (xfrm.flipH) dx = -dx
 	if (xfrm.flipV) dy = -dy

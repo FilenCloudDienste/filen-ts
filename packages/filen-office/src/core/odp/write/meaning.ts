@@ -2,6 +2,7 @@ import { INSERTED_PREFIX } from "../../presentation/inserted"
 import { digestOf, sameDigest } from "../../presentation/edit/changes"
 import type {
 	Action,
+	Bullet,
 	EffectList,
 	FrameRef,
 	Geometry,
@@ -18,7 +19,7 @@ import type {
 	Xfrm
 } from "../../presentation/model"
 import { odfCustomCommands } from "../../odf/presetShapes"
-import { bulletSize, jumpIndex } from "./emit/text"
+import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
 import { IDENTITY, canonicalBox, compose, groupAffine, lineEnds, placed, type Affine } from "./emit/shape"
 import { connectorRoute, isStraightConnector } from "./emit/connector"
 import { isRefused } from "../../presentation/refusal"
@@ -31,6 +32,7 @@ import { isRefused } from "../../presentation/refusal"
 //     line by its ends, a routed connector by its route (its outline drawn on the page);
 //   - what the session leaves to inheritance (an undefined property group, bullet, margin or indent of a paragraph)
 //     against whatever the file inherits;
+//   - a numbered paragraph's start by the number it shows (a run that goes on in another list starts there at its number);
 //   - adjacent runs of the same properties as one, an empty paragraph's bullet, the autofit scale DrawingML caches
 //     (ODF shrinks text as it lays it out);
 //   - what names a picture's image (a registry id in the session, an entry once written; the zip holds it) and a
@@ -188,7 +190,8 @@ function runsOf(runs: readonly Run[]): unknown[] {
 // Paragraph fields a list level fills in: left to inheritance in the session, the file's level decides them.
 const LEVEL_FIELDS: readonly (keyof ParaProps)[] = ["bullet", "buClr", "buSz", "buFont", "marL", "indent"]
 
-function paragraphDiffers(expected: Paragraph, read: Paragraph): string | undefined {
+// `sameNumber`: whether both show the same number.
+function paragraphDiffers(expected: Paragraph, read: Paragraph, sameNumber: () => boolean): string | undefined {
 	const want: Record<string, unknown> = { ...expected.pPr }
 	const got: Record<string, unknown> = { ...read.pPr }
 
@@ -203,6 +206,18 @@ function paragraphDiffers(expected: Paragraph, read: Paragraph): string | undefi
 	for (const key of LEVEL_FIELDS) {
 		if (want[key] === undefined) delete got[key]
 	}
+
+	const numbered = want["bullet"] as Bullet | undefined
+	const readNumbered = got["bullet"] as Bullet | undefined
+
+	if (
+		numbered?.kind === "autoNum" &&
+		readNumbered?.kind === "autoNum" &&
+		numbered.scheme === readNumbered.scheme &&
+		numbered.startAt !== readNumbered.startAt &&
+		sameNumber()
+	)
+		got["bullet"] = numbered
 
 	// An empty paragraph shows no bullet.
 	if (expected.runs.length === 0) {
@@ -265,8 +280,24 @@ function bodyDiffers(expected: TextBody, read: TextBody | undefined): string | u
 		return empty(expectedParagraphs) && empty(readParagraphs) ? undefined : "paragraphs"
 	}
 
+	let numbers: { readonly want: (number | undefined)[]; readonly got: (number | undefined)[] } | undefined
+
 	for (let k = 0; k < expectedParagraphs.length; k++) {
-		const differs = paragraphDiffers(expectedParagraphs[k] as Paragraph, readParagraphs[k] as Paragraph)
+		const differs = paragraphDiffers(expectedParagraphs[k] as Paragraph, readParagraphs[k] as Paragraph, () => {
+			// A bullet the session leaves to inheritance counts alike on both sides.
+			numbers ??= {
+				want: paragraphNumbers(expectedParagraphs),
+				got: paragraphNumbers(
+					readParagraphs.map((paragraph, at) => {
+						const wanted = expectedParagraphs[at]
+
+						return wanted !== undefined && wanted.pPr.bullet === undefined ? wanted : paragraph
+					})
+				)
+			}
+
+			return numbers.want[k] === numbers.got[k]
+		})
 
 		if (differs !== undefined) return `paragraph ${String(k)} ${differs}`
 	}

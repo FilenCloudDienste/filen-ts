@@ -132,6 +132,15 @@ describe("clipboard HTML reading", () => {
 		expect(at(parsed, 1, 1).format).toBeNull()
 	})
 
+	it("reads a colour by any CSS name", () => {
+		const parsed = table(
+			'<table><tr><td style="color:DarkRed;background-color:cyan">a</td><td style="color:windowtext">b</td></tr></table>'
+		)
+
+		expect(at(parsed, 0, 0).format).toMatchObject({ color: 0x8b0000, fill: 0x00ffff })
+		expect(at(parsed, 0, 1).format?.color).toBeUndefined()
+	})
+
 	it("skips scripts, comments and nested tables' structure, and lays out row spans", () => {
 		const parsed = table(
 			"<table><tr><td rowspan=2>a<script>alert(1)</script><!-- <td>x</td> --></td><td>b<table><tr><td>in</td></tr></table></td></tr><tr><td>c</td></tr></table>"

@@ -856,6 +856,9 @@ export function readTextBody(
 				? (parent?.style ?? scope.listStyle)
 				: (context.sheet.listStyle(named, fragment.scope) ?? MISSING_LIST_STYLE)
 		const frame: ListFrame = { level: (parent?.level ?? 0) + 1, style }
+		// An item's start counts on through the items after it, which share it (as a:buAutoNum@startAt is shared), up to a
+		// paragraph without a number, which ends the run.
+		let start: number | undefined
 
 		for (let item = document.firstChildElement(node); item >= 0; item = document.nextSiblingElement(item)) {
 			const itemName = fragment.name(item)
@@ -865,11 +868,16 @@ export function readTextBody(
 			const startValue = Number(fragment.attributes(item).get("text:start-value") ?? "NaN")
 			let first = itemName === "text:list-item"
 
+			if (first && Number.isInteger(startValue)) start = startValue
+
 			for (let child = document.firstChildElement(item); child >= 0; child = document.nextSiblingElement(child)) {
 				const childName = fragment.name(child)
 
 				if (childName === "text:p" || childName === "text:h") {
-					paragraph(child, frame, first, Number.isInteger(startValue) ? startValue : undefined)
+					paragraph(child, frame, first, start)
+
+					if (!first) start = undefined
+
 					first = false
 				} else if (childName === "text:list") {
 					list(child, frame, depth + 1)

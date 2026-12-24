@@ -10,20 +10,26 @@ import {
 	type Run,
 	type RunProps
 } from "@filen/office/core/presentation"
+import { presetColorLower } from "@filen/office/core/drawingml"
 
 // Another app's HTML (a word processor, a browser, a spreadsheet) as slide text, the way PowerPoint pastes it. Kept in
-// both modes: paragraphs, line breaks, tabs, lists (bullets and numbering by nesting level, Word's list paragraphs
-// too), alignment, bold, italic,
-// underline, strikethrough, superscript and subscript, and http/https/mailto links. "source" (Keep Source Formatting)
-// also keeps the font, its size, the text colour and highlight; "destination" (Use Destination Theme) leaves those to
-// the slide. HTML that is one table (a spreadsheet's cells, a document's table) is a table; a table among other
-// content becomes lines of tab-separated cells. Inline styles are read; style sheets and classes are not.
+// both modes: paragraphs, line breaks, tabs, lists (bullets and numbering by nesting level, an item's first paragraph
+// having the marker; Word's list paragraphs too), alignment, bold, italic, underline, strikethrough, superscript and
+// subscript, and http/https/mailto links. "source" (Keep Source Formatting) also keeps the font, its size, the text
+// colour and highlight; "destination" (Use Destination Theme) leaves those to the slide. HTML that is one table (a
+// spreadsheet's cells, a document's table) is a table, its caption apart from its cells; a table among other content
+// becomes lines of tab-separated cells, its caption one before them. Inline styles are read; style sheets and classes
+// are not.
 
 export type PasteFormatting = "destination" | "source"
 
 export type PastedHtml =
 	| { readonly kind: "text"; readonly paragraphs: readonly Paragraph[] }
-	| { readonly kind: "table"; readonly rows: readonly (readonly PastedCell[])[] }
+	| {
+			readonly kind: "table"
+			readonly rows: readonly (readonly PastedCell[])[]
+			readonly caption?: readonly Paragraph[]
+	  }
 
 export interface PastedCell {
 	readonly paragraphs: readonly Paragraph[]
@@ -99,27 +105,6 @@ const GENERIC_FAMILIES = new Set([
 	"inherit",
 	"initial"
 ])
-// CSS's basic colour keywords (a browser normalizes the rest to rgb() in element.style).
-const NAMED_COLORS: ReadonlyMap<string, string> = new Map([
-	["black", "000000"],
-	["silver", "C0C0C0"],
-	["gray", "808080"],
-	["grey", "808080"],
-	["white", "FFFFFF"],
-	["maroon", "800000"],
-	["red", "FF0000"],
-	["purple", "800080"],
-	["fuchsia", "FF00FF"],
-	["green", "008000"],
-	["lime", "00FF00"],
-	["olive", "808000"],
-	["yellow", "FFFF00"],
-	["navy", "000080"],
-	["blue", "0000FF"],
-	["teal", "008080"],
-	["aqua", "00FFFF"],
-	["orange", "FFA500"]
-])
 
 // A CSS colour as six hex digits; undefined for a transparent, partly transparent or unread one.
 export function cssColor(value: string): string | undefined {
@@ -127,7 +112,8 @@ export function cssColor(value: string): string | undefined {
 
 	if (text === "") return undefined
 
-	const named = NAMED_COLORS.get(text)
+	// element.style keeps a colour's name; DrawingML's names are CSS's but for this one.
+	const named = text === "rebeccapurple" ? "663399" : presetColorLower(text)
 
 	if (named !== undefined) return named
 
@@ -203,8 +189,26 @@ interface Inline {
 	readonly pre: boolean
 }
 
+// A numbered list as it is read. Its paragraphs share one start (a paragraph with another start begins a run of its
+// own, ECMA-376 §21.1.2.4.1); an unnumbered one at its level or above ends the run.
+interface NumberedList {
+	readonly level: number
+	readonly scheme: string
+	startAt: number
+	// The number of its next item.
+	next: number
+	broken: boolean
+}
+
+interface ListItem {
+	readonly list: NumberedList | undefined
+	// A paragraph of it has its bullet or number: the ones after it have none.
+	marked: boolean
+}
+
 interface Block {
 	readonly pPr: ParaProps
+	readonly item?: ListItem
 }
 
 function solid(rgb: string): ColorModel {
@@ -251,7 +255,6 @@ function inlineOf(element: HTMLElement, inherited: Inline, keep: PasteFormatting
 
 	if (vertical === "super") set({ baseline: SUPERSCRIPT })
 	else if (vertical === "sub") set({ baseline: SUBSCRIPT })
-	else if (vertical === "baseline") rPr = without(rPr, ["baseline"])
 
 	if (tag === "A") {
 		const href = presentationHref(element.getAttribute("href") ?? "")
@@ -262,7 +265,8 @@ function inlineOf(element: HTMLElement, inherited: Inline, keep: PasteFormatting
 	if (keep === "source") {
 		const sz = cssFontSize(style.fontSize, rPr.sz)
 
-		if (sz !== undefined) set({ sz })
+		// A superscript or subscript is drawn smaller than its size: the source's own reduction would shrink it twice.
+		if (sz !== undefined && (rPr.baseline === undefined || inherited.rPr.sz === undefined || sz >= inherited.rPr.sz)) set({ sz })
 
 		const family = cssFontFamily(style.fontFamily) ?? (tag === "FONT" ? cssFontFamily(element.getAttribute("face") ?? "") : undefined)
 
@@ -281,6 +285,15 @@ function inlineOf(element: HTMLElement, inherited: Inline, keep: PasteFormatting
 	const pre = tag === "PRE" || (whiteSpace === "" ? inherited.pre : whiteSpace.startsWith("pre") || whiteSpace === "break-spaces")
 
 	return rPr === inherited.rPr && pre === inherited.pre ? inherited : { rPr, pre }
+}
+
+// What a table, its section or row adds for its cells. A normal weight or style that undoes nothing stays unset: it
+// would turn off the bold of the slide's table style.
+function tablePartInline(element: HTMLElement, inherited: Inline, keep: PasteFormatting): Inline {
+	const own = inlineOf(element, inherited, keep)
+	const idle = (["b", "i"] as const).filter(key => own.rPr[key] === false && inherited.rPr[key] === undefined)
+
+	return idle.length === 0 ? own : { ...own, rPr: without(own.rPr, idle) }
 }
 
 function alignOf(element: HTMLElement): ParaProps["algn"] | undefined {
@@ -311,8 +324,10 @@ function sameRunProps(a: RunProps, b: RunProps): boolean {
 // Paragraphs built as the tree is walked: text joins the open paragraph, a block boundary closes it.
 class ParagraphBuilder {
 	readonly paragraphs: Paragraph[] = []
+	// The numbered lists being read, the innermost last.
+	readonly lists: NumberedList[] = []
 	private runs: Run[] | undefined
-	private pPr: ParaProps = {}
+	private block: Block = { pPr: {} }
 	// The open paragraph ends in collapsible white space (a following space is dropped).
 	private trailingSpace = true
 	// A block that held only non-breaking spaces: an empty line, as Word marks one.
@@ -336,7 +351,7 @@ class ParagraphBuilder {
 
 		if (!inline.pre && /^ +$/u.test(text) && this.runs === undefined) {
 			this.blank = true
-			this.pPr = block.pPr
+			this.block = block
 
 			return
 		}
@@ -374,9 +389,9 @@ class ParagraphBuilder {
 
 			if (last?.kind === "r" && last.text.endsWith(" ")) runs[runs.length - 1] = { ...last, text: last.text.replace(/ +$/u, "") }
 
-			this.paragraphs.push({ pPr: this.pPr, runs: runs.filter(run => run.kind !== "r" || run.text !== "") })
+			this.add(runs.filter(run => run.kind !== "r" || run.text !== ""))
 		} else if (this.blank) {
-			this.paragraphs.push({ pPr: this.pPr, runs: [] })
+			this.add([])
 		}
 
 		this.runs = undefined
@@ -384,10 +399,44 @@ class ParagraphBuilder {
 		this.trailingSpace = true
 	}
 
+	// A finished paragraph; in a list item, the first with text has its marker.
+	private add(runs: Run[]): void {
+		const { item } = this.block
+		const shown = runs.length > 0
+		let pPr = this.block.pPr
+		let numbered: NumberedList | undefined
+
+		if (item?.marked === true) pPr = { ...pPr, indent: 0, bullet: { kind: "none" } }
+		else if (item !== undefined && shown) {
+			item.marked = true
+			numbered = item.list
+		} else if (item?.list !== undefined) {
+			// An empty line before the item's text: the start of the run it is in, which another start would split.
+			const { scheme, broken, next, startAt } = item.list
+
+			pPr = { ...pPr, bullet: autoNumber(scheme, broken ? next : startAt) }
+		}
+
+		if (numbered !== undefined) {
+			if (numbered.broken) numbered.startAt = numbered.next
+
+			numbered.broken = false
+			numbered.next++
+			pPr = { ...pPr, bullet: autoNumber(numbered.scheme, numbered.startAt) }
+		}
+
+		// A numbered paragraph without text shows no number and ends no run.
+		if (shown || pPr.bullet?.kind !== "autoNum") {
+			for (const list of this.lists) if (list !== numbered && list.level >= (pPr.lvl ?? 0)) list.broken = true
+		}
+
+		this.paragraphs.push({ pPr, runs })
+	}
+
 	private open(block: Block): Run[] {
 		if (this.runs === undefined) {
 			this.runs = []
-			this.pPr = block.pPr
+			this.block = block
 		}
 
 		return this.runs
@@ -558,25 +607,21 @@ function wordNumbering(state: Walk, level: number, numbering: Numbering | undefi
 	return { scheme: numbering.scheme, ...(startAt === undefined ? {} : { value: startAt }) }
 }
 
+function autoNumber(scheme: string, startAt: number | undefined): NonNullable<ParaProps["bullet"]> {
+	return { kind: "autoNum", scheme, ...(startAt === undefined || startAt <= 1 ? {} : { startAt: Math.min(MAX_START, startAt) }) }
+}
+
 // A list paragraph's properties at `level`: PowerPoint's bullet, or its numbering in `numbering`'s scheme from its
 // value, with its hanging indent.
 function listPPr(base: ParaProps, level: number, numbering: Numbering | undefined): ParaProps {
 	const lvl = Math.min(MAX_LEVEL, level)
-	const startAt = numbering?.value
 
 	return {
 		...base,
 		...(lvl === 0 ? {} : { lvl }),
 		marL: (lvl + 1) * LIST_INDENT,
 		indent: -LIST_INDENT,
-		bullet:
-			numbering === undefined
-				? DEFAULT_BULLET
-				: {
-						kind: "autoNum",
-						scheme: numbering.scheme,
-						...(startAt === undefined || startAt <= 1 ? {} : { startAt: Math.min(MAX_START, startAt) })
-					}
+		bullet: numbering === undefined ? DEFAULT_BULLET : autoNumber(numbering.scheme, numbering.value)
 	}
 }
 
@@ -632,16 +677,17 @@ function walk(node: Node, inline: Inline, block: Block, level: number, state: Wa
 		return
 	}
 
-	const own = inlineOf(element, inline, state.keep)
-
 	if (tag === "TABLE") {
+		const table = tablePartInline(element, inline, state.keep)
+
 		state.out.close()
+		walkCaption(element, table, block, level, state)
 
-		for (const row of tableRows(element)) {
-			row.forEach((cell, k) => {
-				if (k > 0) state.out.tab(own, block)
+		for (const row of tableRows(element, table, state.keep)) {
+			row.cells.forEach((cell, k) => {
+				if (k > 0) state.out.tab(row.inline, block)
 
-				walkCellFlat(cell, own, block, level, state)
+				walkCellFlat(cell, row.inline, block, level, state)
 			})
 			state.out.close()
 		}
@@ -649,29 +695,42 @@ function walk(node: Node, inline: Inline, block: Block, level: number, state: Wa
 		return
 	}
 
+	const own = inlineOf(element, inline, state.keep)
+
 	if (tag === "UL" || tag === "OL") {
 		state.out.close()
 
 		const start = Number.parseInt(element.getAttribute("start") ?? "", 10)
-		// Every item shares the list's start: one with another start would begin a run of its own.
-		const numbering =
-			tag === "OL" ? { ...listNumbering(element), ...(Number.isInteger(start) && start > 1 ? { value: start } : {}) } : undefined
+		const first = Number.isInteger(start) && start > 1 ? start : 1
+		const numbering = tag === "OL" ? { ...listNumbering(element), value: first } : undefined
+		const list: NumberedList | undefined =
+			numbering === undefined
+				? undefined
+				: { level: Math.min(MAX_LEVEL, level), scheme: numbering.scheme, startAt: first, next: first, broken: false }
+		const outer = aligned(block, element)
+		const pPr = listPPr(outer.pPr, level, numbering)
 
 		state.word.clear()
 
-		for (const child of element.childNodes) {
-			const item = child.nodeType === Node.ELEMENT_NODE && (child as HTMLElement).tagName.toUpperCase() === "LI"
+		if (list !== undefined) state.out.lists.push(list)
 
+		for (const child of element.childNodes) {
 			// A list directly in a list (as Google Docs nests them) is the next level's, through the list branch.
-			if (!item) {
-				walk(child, own, block, level + 1, state)
+			if (!(child instanceof HTMLElement) || child.tagName.toUpperCase() !== "LI") {
+				walk(child, own, outer, level + 1, state)
 				continue
 			}
 
-			walkChildren(child, own, { pPr: listPPr(block.pPr, level, numbering) }, level + 1, state, true)
+			if (hidden(child) || msoIgnored(child)) continue
+
+			const item = aligned({ pPr, item: { list, marked: false } }, child)
+
+			walkChildren(child, inlineOf(child, own, state.keep), item, level + 1, state, true)
 		}
 
 		state.out.close()
+
+		if (list !== undefined) state.out.lists.pop()
 
 		return
 	}
@@ -682,16 +741,22 @@ function walk(node: Node, inline: Inline, block: Block, level: number, state: Wa
 		return
 	}
 
-	const algn = alignOf(element)
 	const word = msoListItem(element)
 
 	// A paragraph that is no list item ends Word's runs.
 	if (word === undefined && tag !== "LI" && tag !== "TD" && tag !== "TH") state.word.clear()
 
-	const base = word === undefined ? block.pPr : listPPr(block.pPr, word.level, wordNumbering(state, word.level, word.numbering))
-	const inner: Block = algn === undefined ? (base === block.pPr ? block : { pPr: base }) : { pPr: { ...base, algn } }
+	const inner: Block =
+		word === undefined ? block : { pPr: listPPr(block.pPr, word.level, wordNumbering(state, word.level, word.numbering)) }
 
-	walkChildren(element, own, inner, level, state, true)
+	walkChildren(element, own, aligned(inner, element), level, state, true)
+}
+
+// The block with the element's own alignment, where it has one.
+function aligned(block: Block, element: HTMLElement): Block {
+	const algn = alignOf(element)
+
+	return algn === undefined ? block : { ...block, pPr: { ...block.pPr, algn } }
 }
 
 function walkChildren(node: Node, inline: Inline, block: Block, level: number, state: Walk, isBlock: boolean): void {
@@ -706,7 +771,8 @@ function walkChildren(node: Node, inline: Inline, block: Block, level: number, s
 function walkCellFlat(cell: HTMLElement, inline: Inline, block: Block, level: number, state: Walk): void {
 	const flat = new ParagraphBuilder()
 
-	walkChildren(cell, inlineOf(cell, inline, state.keep), block, level, { keep: state.keep, out: flat, word: new Map() }, true)
+	// Only its runs are read: the block's list item stays the line's to mark.
+	walkChildren(cell, inlineOf(cell, inline, state.keep), { pPr: {} }, level, { keep: state.keep, out: flat, word: new Map() }, true)
 	flat.paragraphs.forEach((paragraph, k) => {
 		if (k > 0) state.out.text(" ", inline, block)
 
@@ -717,22 +783,32 @@ function walkCellFlat(cell: HTMLElement, inline: Inline, block: Block, level: nu
 	})
 }
 
-// A table's rows of cells (its own rows only: a nested table's are its cells' content).
-function tableRows(table: HTMLElement): HTMLElement[][] {
-	const rows: HTMLElement[][] = []
-	const visit = (parent: Element): void => {
-		for (const child of parent.children) {
-			const tag = child.tagName.toUpperCase()
+interface TableRow {
+	readonly cells: readonly HTMLElement[]
+	// The formatting its cells inherit from the table, its section and it.
+	readonly inline: Inline
+}
 
-			if (tag === "TR")
-				rows.push([...child.children].filter((cell): cell is HTMLElement => /^T[DH]$/u.test(cell.tagName.toUpperCase())))
-			else if (tag === "THEAD" || tag === "TBODY" || tag === "TFOOT") visit(child)
-		}
+// A table's rows (its own only: a nested table's are its cells' content), `inline` its own formatting.
+function* tableRows(parent: HTMLElement, inline: Inline, keep: PasteFormatting): Generator<TableRow> {
+	for (const child of parent.children) {
+		if (!(child instanceof HTMLElement)) continue
+
+		const tag = child.tagName.toUpperCase()
+
+		if (tag === "TR") {
+			yield {
+				cells: [...child.children].filter((cell): cell is HTMLElement => /^T[DH]$/u.test(cell.tagName.toUpperCase())),
+				inline: tablePartInline(child, inline, keep)
+			}
+		} else if (tag === "THEAD" || tag === "TBODY" || tag === "TFOOT")
+			yield* tableRows(child, tablePartInline(child, inline, keep), keep)
 	}
+}
 
-	visit(table)
-
-	return rows
+// A table's caption as the paragraphs before its rows.
+function walkCaption(table: HTMLElement, inline: Inline, block: Block, level: number, state: Walk): void {
+	for (const child of table.children) if (child.tagName.toUpperCase() === "CAPTION") walk(child, inline, block, level, state)
 }
 
 // The one table the HTML holds, when nothing but white space is around it.
@@ -778,28 +854,28 @@ function spanOf(cell: HTMLElement, attribute: "colspan" | "rowspan"): number {
 // The table as a grid of cells: spans as gridSpan/rowSpan on the first cell and merged cells after it. Undefined past
 // the insertable size, or for a table without cells.
 function pastedTable(table: HTMLElement, keep: PasteFormatting): PastedHtml | undefined {
-	const rows = tableRows(table)
+	const own = tablePartInline(table, { rPr: {}, pre: false }, keep)
+	const rows: TableRow[] = []
 
 	// Past the insertable size before any cell is converted (the HTML then pastes as text).
-	if (rows.length > MAX_INSERT_ROWS) return undefined
-
-	for (const row of rows) {
+	for (const row of tableRows(table, own, keep)) {
 		let width = 0
 
-		for (const cell of row) width += spanOf(cell, "colspan")
+		for (const cell of row.cells) width += spanOf(cell, "colspan")
 
-		if (width > MAX_INSERT_COLS) return undefined
+		if (width > MAX_INSERT_COLS || rows.length === MAX_INSERT_ROWS) return undefined
+
+		rows.push(row)
 	}
 
 	const grid: (PastedCell | undefined)[][] = []
-	const inline: Inline = { rPr: {}, pre: false }
 
-	for (const [r, row] of rows.entries()) {
+	for (const [r, { cells, inline }] of rows.entries()) {
 		grid[r] ??= []
 
 		let c = 0
 
-		for (const cell of row) {
+		for (const cell of cells) {
 			const line = grid[r] ?? []
 
 			while (line[c] !== undefined) c++
@@ -807,16 +883,8 @@ function pastedTable(table: HTMLElement, keep: PasteFormatting): PastedHtml | un
 			const colSpan = spanOf(cell, "colspan")
 			const rowSpan = Math.min(spanOf(cell, "rowspan"), rows.length - r)
 			const out = new ParagraphBuilder()
-			const algn = alignOf(cell)
 
-			walkChildren(
-				cell,
-				inlineOf(cell, inline, keep),
-				{ pPr: algn === undefined ? {} : { algn } },
-				0,
-				{ keep, out, word: new Map() },
-				true
-			)
+			walkChildren(cell, inlineOf(cell, inline, keep), aligned({ pPr: {} }, cell), 0, { keep, out, word: new Map() }, true)
 
 			for (let dr = 0; dr < rowSpan; dr++) {
 				const target = (grid[r + dr] ??= [])
@@ -842,10 +910,24 @@ function pastedTable(table: HTMLElement, keep: PasteFormatting): PastedHtml | un
 
 	if (grid.length === 0 || cols === 0 || grid.length > MAX_INSERT_ROWS || cols > MAX_INSERT_COLS) return undefined
 
+	const caption = new ParagraphBuilder()
+
+	walkCaption(table, own, { pPr: {} }, 0, { keep, out: caption, word: new Map() })
+
+	const captioned = framed(caption.paragraphs)
+
 	return {
 		kind: "table",
+		...(captioned.length === 0 ? {} : { caption: captioned }),
 		rows: grid.map(line => Array.from({ length: cols }, (_, c) => line[c] ?? { paragraphs: [] }))
 	}
+}
+
+// Without the empty lines before and after: the HTML's framing, not the text's.
+function framed(paragraphs: readonly Paragraph[]): readonly Paragraph[] {
+	const shown = (paragraph: Paragraph): boolean => paragraph.runs.length > 0
+
+	return paragraphs.slice(paragraphs.findIndex(shown), paragraphs.findLastIndex(shown) + 1)
 }
 
 // The slide content another app's HTML pastes as; undefined when it holds no text.
@@ -863,11 +945,7 @@ export function pastedHtml(html: string, keep: PasteFormatting): PastedHtml | un
 
 	walkChildren(body, { rPr: {}, pre: false }, { pPr: {} }, 0, { keep, out, word: new Map() }, true)
 
-	const paragraphs = out.paragraphs
-
-	// Leading and trailing empty lines are the HTML's framing, not the text's.
-	while (paragraphs.length > 0 && paragraphs[0]?.runs.length === 0) paragraphs.shift()
-	while (paragraphs.length > 0 && paragraphs[paragraphs.length - 1]?.runs.length === 0) paragraphs.pop()
+	const paragraphs = framed(out.paragraphs)
 
 	return paragraphs.length === 0 ? undefined : { kind: "text", paragraphs }
 }

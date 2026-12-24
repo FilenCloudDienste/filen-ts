@@ -13,6 +13,7 @@ import {
 	type SlideRef,
 	type TextBody
 } from "../../../presentation/model"
+import { AutonumberCounters } from "../../../presentation/text/autonum"
 import { Namespaces, NodeKind, encodeUtf8, escapeAttribute, escapeText, parseXml } from "../../../xml/index"
 import { NEAR_NUMBERINGS, NUMBERING_ALIASES, ODF_NUMBERINGS, embeddedListStyle, levelProps, paraPropsOf, runPropsOf } from "../../read/text"
 import type { Fragment } from "../../read/context"
@@ -644,24 +645,102 @@ interface Entry {
 	readonly depth: number
 	// The paragraph starts a list item (its bullet shows); false: a list header (no bullet).
 	readonly item: boolean
+	readonly number: number | undefined
+}
+
+function hasText(paragraph: Paragraph): boolean {
+	return paragraph.runs.some(run => run.kind === "br" || run.text !== "")
+}
+
+// The number each numbered paragraph shows (one without text shows none: the one the next has); a paragraph without a
+// number of its own ends the runs at its level.
+export function paragraphNumbers(paragraphs: readonly Paragraph[]): (number | undefined)[] {
+	const counters = new AutonumberCounters()
+
+	return paragraphs.map(paragraph => {
+		const { bullet, lvl = 0 } = paragraph.pPr
+
+		if (bullet?.kind !== "autoNum") {
+			counters.skip(lvl)
+
+			return undefined
+		}
+
+		const { scheme, startAt = 1 } = bullet
+
+		return hasText(paragraph) ? counters.next(lvl, scheme, startAt) : counters.peek(lvl, scheme, startAt)
+	})
 }
 
 function entriesOf(scope: TextWriteScope, body: TextBody): Entry[] {
-	return body.paragraphs.map(paragraph => {
+	const numbers = paragraphNumbers(body.paragraphs)
+
+	return body.paragraphs.map((paragraph, index) => {
 		const pPr = paragraph.pPr
 		const lvl = pPr.lvl ?? 0
 		const bulleted = pPr.bullet !== undefined && pPr.bullet.kind !== "none"
+		const number = numbers[index]
 
-		if (pPr.bullet === undefined && scope.outline) return { paragraph, depth: lvl + 1, item: true }
-		if (!bulleted && lvl === 0) return { paragraph, depth: 0, item: false }
+		if (pPr.bullet === undefined && scope.outline) return { paragraph, depth: lvl + 1, item: true, number }
+		if (!bulleted && lvl === 0) return { paragraph, depth: 0, item: false, number }
 
-		return { paragraph, depth: lvl + 1, item: bulleted }
+		return { paragraph, depth: lvl + 1, item: bulleted, number }
 	})
+}
+
+// The numbers a written body's items get without a start of their own, as its markup is made: in LibreOffice, and in the
+// app reading the file. Both count over all of the body's lists. LibreOffice counts on past an unnumbered paragraph, a
+// paragraph outside lists and the start of another list, and counts an item without text; a paragraph at a shallower
+// depth and one of another numbering at the same depth start its count again (Outliner::ImplGetNumbering).
+class WrittenNumbers {
+	private readonly read = new AutonumberCounters()
+	// By depth: the numbering LibreOffice counts in and its next number, "unknown" after a list whose style is not
+	// written here.
+	private readonly counts: ({ readonly scheme: string; readonly next: number } | "unknown" | undefined)[] = []
+
+	// The number LibreOffice gives an item without a start; undefined: not known.
+	inLibreOffice(depth: number, scheme: string): number | undefined {
+		const count = this.counts[depth]
+
+		if (count === "unknown") return undefined
+
+		return count?.scheme === scheme ? count.next : 1
+	}
+
+	// The number the app reads for an item without a start, `start` being the one its list's items share.
+	inApp(depth: number, scheme: string, start: number | undefined): number {
+		return this.read.peek(depth - 1, scheme, start ?? 1)
+	}
+
+	// An item LibreOffice shows as `shown`.
+	numbered(depth: number, scheme: string, start: number | undefined, shown: number, text: boolean): void {
+		this.counts.length = Math.min(this.counts.length, depth + 1)
+		this.counts[depth] = { scheme, next: shown + 1 }
+
+		if (text) this.read.next(depth - 1, scheme, start ?? 1)
+	}
+
+	// A list paragraph without a number, in a list of `bullet` at its depth (undefined: not known).
+	unnumbered(depth: number, bullet: Bullet | undefined): void {
+		const count = this.counts[depth]
+
+		this.counts.length = Math.min(this.counts.length, depth + 1)
+
+		if (bullet === undefined) this.counts[depth] = "unknown"
+		else if (count !== "unknown" && (bullet.kind !== "autoNum" || bullet.scheme !== count?.scheme)) this.counts[depth] = undefined
+
+		this.read.skip(depth - 1)
+	}
+
+	outside(): void {
+		this.read.skip(0)
+	}
 }
 
 // A body's paragraphs as markup: paragraphs outside lists, and runs of list paragraphs as text:list nesting.
 export function textMarkup(scope: TextWriteScope, body: TextBody): string | Refused {
 	const entries = entriesOf(scope, body)
+	const numbers = new WrittenNumbers()
 	let out = ""
 	let index = 0
 
@@ -676,6 +755,7 @@ export function textMarkup(scope: TextWriteScope, body: TextBody): string | Refu
 			if (header !== undefined) {
 				out += header.markup
 				index = header.next
+				numbers.unnumbered(1, undefined)
 
 				continue
 			}
@@ -686,11 +766,12 @@ export function textMarkup(scope: TextWriteScope, body: TextBody): string | Refu
 
 			out += markup
 			index++
+			numbers.outside()
 
 			continue
 		}
 
-		const list = listMarkup(scope, entries, index)
+		const list = listMarkup(scope, entries, index, numbers)
 
 		if (isRefused(list)) return list
 
@@ -941,11 +1022,30 @@ function runEnd(entries: readonly Entry[], from: number, inherited: boolean): nu
 	return Math.max(end, from + 1)
 }
 
+// Whether the run right after the one of the item at `at` starts at that item's number. The app reads two such runs of
+// one start as one, so the item cannot have its number as a start of its own.
+function startsAgain(entries: readonly Entry[], at: number): boolean {
+	const { depth, number, paragraph } = entries[at] as Entry
+	const own = paragraph.pPr.bullet
+
+	for (let index = at + 1; index < entries.length; index++) {
+		const later = entries[index] as Entry
+		const bullet = later.paragraph.pPr.bullet
+
+		if (later.depth > depth) continue
+		if (later.depth < depth || own?.kind !== "autoNum" || bullet?.kind !== "autoNum" || bullet.scheme !== own.scheme) return false
+		if ((bullet.startAt ?? 1) !== (own.startAt ?? 1)) return bullet.startAt === number
+	}
+
+	return false
+}
+
 // One run of list paragraphs as one text:list, under a generated list style unless every bullet is inherited.
 function listMarkup(
 	scope: TextWriteScope,
 	entries: readonly Entry[],
-	from: number
+	from: number,
+	numbers: WrittenNumbers
 ): { readonly markup: string; readonly next: number } | Refused {
 	const inherited = entries[from]?.paragraph.pPr.bullet === undefined
 	const end = runEnd(entries, from, inherited)
@@ -968,9 +1068,10 @@ function listMarkup(
 		style = scope.styles.list(markup)
 	}
 
-	// Each open list: whether an item is open (a paragraph without a bullet continues it) and whether it has a child yet
-	// (a list header comes first, §5.3.3).
-	const stack: { itemOpen: boolean; children: boolean }[] = []
+	// Each open list: whether an item is open (a paragraph without a bullet continues it), whether it has a child yet
+	// (a list header comes first, §5.3.3) and the start its items share as the reader has it: the last written, up to an
+	// unnumbered paragraph.
+	const stack: { itemOpen: boolean; children: boolean; start: number | undefined }[] = []
 	let out = ""
 	const closeTop = (): void => {
 		const top = stack[stack.length - 1]
@@ -1013,7 +1114,7 @@ function listMarkup(
 			if (top !== undefined) top.children = true
 
 			out += stack.length === 0 && style !== undefined ? `<text:list text:style-name="${escapeAttribute(style)}">` : "<text:list>"
-			stack.push({ itemOpen: false, children: false })
+			stack.push({ itemOpen: false, children: false, start: undefined })
 		}
 
 		const startAt = pPr.bullet?.kind === "autoNum" ? pPr.bullet.startAt : undefined
@@ -1035,9 +1136,38 @@ function listMarkup(
 		if (isRefused(paragraph)) return paragraph
 
 		const top = stack[stack.length - 1]
+		const bullet = pPr.bullet
 
 		if (entry.item) {
-			out += `<text:list-item${startAt === undefined ? "" : ` text:start-value="${String(startAt)}"`}>${paragraph}`
+			let start = ""
+
+			// LibreOffice starts its count anew at every item with a text:start-value: one is written only where a run
+			// with a start of its own begins, or where the number shown would be another without it.
+			if (bullet?.kind === "autoNum" && entry.number !== undefined) {
+				const { depth, number } = entry
+				const counted = numbers.inLibreOffice(depth, bullet.scheme)
+				let shown = counted ?? number
+
+				if (
+					(startAt !== undefined && top?.start === undefined) ||
+					numbers.inApp(depth, bullet.scheme, top?.start) !== number ||
+					counted !== number
+				) {
+					// Where its number cannot be its start, the app's own reading comes before LibreOffice's count.
+					const value = startsAgain(entries, index) ? startAt : number
+
+					if (value !== undefined) {
+						start = ` text:start-value="${String(value)}"`
+						shown = value
+
+						if (top !== undefined) top.start = value
+					}
+				}
+
+				numbers.numbered(depth, bullet.scheme, top?.start, shown, hasText(entry.paragraph))
+			} else numbers.unnumbered(entry.depth, bullet)
+
+			out += `<text:list-item${start}>${paragraph}`
 
 			if (top !== undefined) {
 				top.itemOpen = true
@@ -1045,7 +1175,11 @@ function listMarkup(
 			}
 		} else if (continues) {
 			out += paragraph
+			numbers.unnumbered(entry.depth, levels.get(entry.depth)?.bullet)
+
+			if (top !== undefined) top.start = undefined
 		} else {
+			numbers.unnumbered(entry.depth, levels.get(entry.depth)?.bullet)
 			out += `<text:list-header>${paragraph}</text:list-header>`
 
 			if (top !== undefined) top.children = true

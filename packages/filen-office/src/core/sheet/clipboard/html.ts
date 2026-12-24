@@ -8,6 +8,7 @@ import {
 	type SheetHorizontalAlign,
 	type SheetRenderStyle
 } from "../protocol"
+import { presetColorLower } from "../../drawingml/presetColors"
 import { numFmtProblem, unwritableText } from "../numfmt/edit"
 import type { SheetBorderLineInput } from "../style/borders"
 import { libreOfficeNumber, type LibreOfficeNumber } from "./libreOffice"
@@ -487,29 +488,6 @@ function unquote(value: string): string {
 		: trimmed
 }
 
-const NAMED_COLORS: Readonly<Record<string, number>> = {
-	black: 0x000000,
-	white: 0xffffff,
-	red: 0xff0000,
-	lime: 0x00ff00,
-	green: 0x008000,
-	blue: 0x0000ff,
-	yellow: 0xffff00,
-	cyan: 0x00ffff,
-	aqua: 0x00ffff,
-	magenta: 0xff00ff,
-	fuchsia: 0xff00ff,
-	gray: 0x808080,
-	grey: 0x808080,
-	silver: 0xc0c0c0,
-	maroon: 0x800000,
-	olive: 0x808000,
-	navy: 0x000080,
-	purple: 0x800080,
-	teal: 0x008080,
-	orange: 0xffa500
-}
-
 // A CSS colour as 0xRRGGBB; null for one that means "automatic" or that does not read (Excel's windowtext, a
 // transparent or translucent one).
 export function cssColor(value: string): number | null {
@@ -537,7 +515,9 @@ export function cssColor(value: string): number | null {
 		return ((r ?? 0) << 16) | ((g ?? 0) << 8) | (b ?? 0)
 	}
 
-	return lookup(NAMED_COLORS, text) ?? null
+	const named = presetColorLower(text)
+
+	return named === undefined ? null : Number.parseInt(named, 16)
 }
 
 // A CSS length in points; null when it does not read.

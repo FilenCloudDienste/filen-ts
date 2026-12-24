@@ -138,7 +138,8 @@ export async function autofitOp(session: EngineSession, op: DeckOp, slicing: Sli
 	if (xfrm === undefined) return op
 
 	const needed = layoutBody(resolved, found.box, found.environment, found.options).height
-	const next = spAutoFitXfrm(xfrm, bodyPr.vertical, found.box, needed, childScale(node.shapes, at.parent, turnOf(bodyPr.vertical) !== 0))
+	const scale = childScale(node.shapes, at.parent, turnOf(bodyPr.vertical) !== 0)
+	const next = spAutoFitXfrm(xfrm, bodyPr.vertical, found.box, needed, scale, bodyPr.anchor)
 
 	return next === undefined
 		? op

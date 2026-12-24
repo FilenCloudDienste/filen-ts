@@ -28,6 +28,7 @@ import { linkTargetRefusal, linkTargetUri } from "../../../core/docx/edit/comman
 import { MAX_TABLE_COLUMNS, MAX_TABLE_ROWS } from "../../../core/docx/edit/commands/tables"
 import { MAX_HALF_POINTS } from "../../../core/docx/edit/commands/formatting"
 import { canonicalStyleName, headingLevelOfName } from "../../../core/docx/styles/styles"
+import { presetColorLower } from "../../../core/drawingml/presetColors"
 
 // The clipboard of the editing views (the paged editor's input sink, the reflowed view): what a copy writes
 // (structure and formatting as HTML, and text as Word copies it), how a paste is read (HTML rebuilt from its text,
@@ -861,29 +862,6 @@ const MSO_LIST_IGNORE = /mso-list\s*:\s*ignore/i
 const NUMBER_TEXT = /^\s*\(?[0-9A-Za-z]{1,6}[.)]\s*$/
 const MARK_TAGS = ["b", "i", "u", "s"] as const
 const HEADING_TAG = /^h([1-6])$/
-// CSS colour keywords (CSS Color Module Level 4 §6.1, the basic colours and orange).
-const NAMED_COLORS: Readonly<Record<string, string>> = {
-	black: "000000",
-	silver: "C0C0C0",
-	gray: "808080",
-	grey: "808080",
-	white: "FFFFFF",
-	maroon: "800000",
-	red: "FF0000",
-	purple: "800080",
-	fuchsia: "FF00FF",
-	magenta: "FF00FF",
-	green: "008000",
-	lime: "00FF00",
-	olive: "808000",
-	yellow: "FFFF00",
-	navy: "000080",
-	blue: "0000FF",
-	teal: "008080",
-	aqua: "00FFFF",
-	cyan: "00FFFF",
-	orange: "FFA500"
-}
 // Generic CSS font families and system keywords: no font name.
 const GENERIC_FONTS: ReadonlySet<string> = new Set([
 	"serif",
@@ -963,13 +941,13 @@ function hex(value: number): string {
 	return value.toString(16).toUpperCase().padStart(2, "0")
 }
 
-// A CSS colour as RRGGBB: hex, rgb()/rgba() and the basic keywords; undefined for anything else or a transparent one.
+// A CSS colour as RRGGBB: hex, rgb()/rgba() and the colour names; undefined for anything else or a transparent one.
 export function cssColor(value: string): string | undefined {
 	const css = value.trim().toLowerCase()
 
 	if (css.length === 0 || css.length > 64) return undefined
 
-	const named = NAMED_COLORS[css]
+	const named = presetColorLower(css)
 
 	if (named !== undefined) return named
 
