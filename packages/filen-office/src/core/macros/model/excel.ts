@@ -15,7 +15,7 @@ import {
 import { functionSupport } from "../../sheet/functions/catalogue"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
 import { formulaTranslator, sheetNameNeedsQuotes, singleReference } from "../../sheet/refs/formulaRefs"
-import { MAX_RESIZE_TARGETS } from "../../sheet/sizes/sizes"
+import { MAX_RESIZE_TARGETS, clampSize } from "../../sheet/sizes/sizes"
 import type { MacroBridgeClient, MacroCellView } from "../bridge/client"
 import { sanitizeDisplay } from "../display"
 import {
@@ -3031,7 +3031,8 @@ class Range extends ExcelObject {
 		return this.host.command(ctx, { type, sheet: this.sheet, axis, spans: spansOf(this.areas, axis) })
 	}
 
-	// RowHeight (points) or ColumnWidth (characters) as axis.resize pixels.
+	// RowHeight (points) or ColumnWidth (characters) as axis.resize pixels, within the sizes a sheet has: 255 characters
+	// and their padding are past the widest column, and a height under half a pixel rounds to none.
 	private resizeAxis(ctx: MacroNativeContext, axis: SheetAxis, size: number): MacroNativeResult {
 		const max = axis === "rows" ? MAX_ROW_HEIGHT_POINTS : MAX_COLUMN_WIDTH_CHARS
 
@@ -3059,7 +3060,7 @@ class Range extends ExcelObject {
 
 		const indices = new Uint32Array(count)
 		const sizes = new Float32Array(count)
-		const pixels = axis === "rows" ? rowHeightPixels(size) : columnWidthPixels(size)
+		const pixels = clampSize(axis, axis === "rows" ? rowHeightPixels(size) : columnWidthPixels(size))
 		let at = 0
 
 		for (const span of spans) {

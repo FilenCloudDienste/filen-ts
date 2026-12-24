@@ -50,8 +50,13 @@ export const MACRO_SIGNATURE_LIMITS = Object.freeze({
 	derNesting: 64
 })
 
-// The same-origin inspection worker: terminated after this, whatever it is doing.
+// The same-origin inspection worker: terminated after this, whatever it is doing. The time it waits for a part of a
+// document read through a range port is not counted.
 export const MACRO_INSPECTION_KILL_MS = 10_000
+
+// An inspection through a range port as a whole, its reads included. A read that stalls fails earlier, at the range
+// reader's own limit.
+export const MACRO_INSPECTION_TOTAL_MS = 300_000
 
 // One run in the sandbox.
 export const MACRO_RUN_LIMITS = Object.freeze({

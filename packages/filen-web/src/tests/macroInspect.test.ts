@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
-import { MACRO_INSPECTION_KILL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
+import { MACRO_INSPECTION_KILL_MS, MACRO_INSPECTION_TOTAL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
 import { BASIC_EVENT_LIMIT } from "@filen/office/core/macros/basic/odf"
 import { XLM_LIMITS } from "@filen/office/core/macros/xlm"
-import { DEFAULT_ZIP_LIMITS } from "@filen/office/core/opc"
+import { crc32, DEFAULT_ZIP_LIMITS } from "@filen/office/core/opc"
 import {
 	MACRO_INSPECT_FAILURES,
 	MacroInspectionSchema,
 	inspectMacrosInWorker,
 	parseMacroInspectReply
 } from "@/features/office/macros/inspect"
+import { exposeRangePort } from "@/lib/media/rangePort"
 import { runPreviewDisposers } from "@/lib/workers/previewDisposers"
 
 vi.mock("@/workers/macroInspect.worker.ts?worker", () => ({ default: vi.fn() }))
@@ -443,6 +444,51 @@ describe("macroInspect.worker", () => {
 })
 
 describe("an inspection through a range port", () => {
+	const ports: MessagePort[] = []
+
+	afterEach(() => {
+		runPreviewDisposers()
+		vi.useRealTimers()
+
+		for (const port of ports.splice(0)) port.close()
+	})
+
+	function startRange(options: { signal?: AbortSignal } = {}): { worker: FakeWorker; result: Promise<MacroInspection> } {
+		const worker = new FakeWorker()
+		const { port1, port2 } = new MessageChannel()
+
+		ports.push(port1, port2)
+
+		const result = inspectMacrosInWorker(
+			{ kind: "range", port: port1, size: 4096 },
+			{ ...options, createWorker: () => worker as unknown as Worker }
+		)
+
+		return { worker, result }
+	}
+
+	// The inspection worker over a served port: every message it posts, up to its reply.
+	async function runWorker(read: () => Promise<Uint8Array>, damaged = false): Promise<unknown[]> {
+		const scope = new EventTarget() as EventTarget & { postMessage: (data: unknown) => void }
+		const posted: unknown[] = []
+		const { port1, port2 } = new MessageChannel()
+
+		ports.push(port1, port2)
+		exposeRangePort(port1, read, new AbortController(), (bytes, crc) => crc32(bytes, crc) + (damaged ? 1 : 0))
+		scope.postMessage = data => {
+			posted.push(data)
+		}
+		vi.stubGlobal("self", scope)
+		vi.resetModules()
+		await import("@/workers/macroInspect.worker")
+		scope.dispatchEvent(new MessageEvent("message", { data: { kind: "range", port: port2, size: 4 } }))
+		await vi.waitFor(() => {
+			expect(posted.some(message => typeof message === "object" && message !== null && "ok" in message)).toBe(true)
+		})
+
+		return posted
+	}
+
 	it("hands the port and the size to the worker, the port transferred", () => {
 		const worker = new FakeWorker()
 		const { port1 } = new MessageChannel()
@@ -454,5 +500,128 @@ describe("an inspection through a range port", () => {
 		expect(worker.transfers).toEqual([[port1]])
 		worker.reply({ ok: false, error: "x" })
 		port1.close()
+	})
+
+	it("does not count a pending read against the kill timer", async () => {
+		vi.useFakeTimers()
+
+		const { worker, result } = startRange()
+
+		worker.reply({ read: "start" })
+		await vi.advanceTimersByTimeAsync(MACRO_INSPECTION_KILL_MS * 1.5)
+		expect(worker.terminated).toBe(0)
+
+		worker.reply({ read: "end" })
+		worker.reply({ ok: true, inspection: PROJECT })
+		await expect(result).resolves.toEqual(PROJECT)
+		expect(worker.terminated).toBe(1)
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("adds up the time between reads and kills a parser stuck after one", async () => {
+		vi.useFakeTimers()
+
+		const { worker, result } = startRange()
+
+		for (let i = 0; i < 3; i++) {
+			await vi.advanceTimersByTimeAsync(3000)
+			worker.reply({ read: "start" })
+			await vi.advanceTimersByTimeAsync(20_000)
+			worker.reply({ read: "end" })
+		}
+
+		await vi.advanceTimersByTimeAsync(MACRO_INSPECTION_KILL_MS - 9001)
+		expect(worker.terminated).toBe(0)
+		await vi.advanceTimersByTimeAsync(1)
+		expect(worker.terminated).toBe(1)
+		await expect(result).resolves.toEqual(unreadable(MACRO_INSPECT_FAILURES.timeout))
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("resumes the kill timer only once every read has ended", async () => {
+		vi.useFakeTimers()
+
+		const { worker, result } = startRange()
+
+		worker.reply({ read: "start" })
+		worker.reply({ read: "start" })
+		worker.reply({ read: "end" })
+		await vi.advanceTimersByTimeAsync(MACRO_INSPECTION_KILL_MS)
+		expect(worker.terminated).toBe(0)
+
+		worker.reply({ read: "end" })
+		await vi.advanceTimersByTimeAsync(MACRO_INSPECTION_KILL_MS)
+		expect(worker.terminated).toBe(1)
+		await expect(result).resolves.toEqual(unreadable(MACRO_INSPECT_FAILURES.timeout))
+	})
+
+	it("ends an inspection whose reads never do at the total limit", async () => {
+		vi.useFakeTimers()
+
+		const { worker, result } = startRange()
+
+		worker.reply({ read: "start" })
+		await vi.advanceTimersByTimeAsync(MACRO_INSPECTION_TOTAL_MS - 1)
+		expect(worker.terminated).toBe(0)
+		await vi.advanceTimersByTimeAsync(1)
+		expect(worker.terminated).toBe(1)
+		await expect(result).resolves.toEqual(unreadable(MACRO_INSPECT_FAILURES.timeout))
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("ends on abort and at sign-out while a read is pending", async () => {
+		vi.useFakeTimers()
+
+		const controller = new AbortController()
+		const aborted = startRange({ signal: controller.signal })
+		const signedOut = startRange()
+
+		aborted.worker.reply({ read: "start" })
+		signedOut.worker.reply({ read: "start" })
+		controller.abort()
+		await expect(aborted.result).rejects.toMatchObject({ name: "AbortError" })
+		runPreviewDisposers()
+		await expect(signedOut.result).rejects.toMatchObject({ name: "AbortError" })
+		expect(aborted.worker.terminated).toBe(1)
+		expect(signedOut.worker.terminated).toBe(1)
+		expect(vi.getTimerCount()).toBe(0)
+	})
+
+	it("reports a malformed notice, or one in an inspection of bytes, as an invalid result", async () => {
+		for (const notice of [{ read: "pause" }, { read: "start", extra: 1 }]) {
+			const { worker, result } = startRange()
+
+			worker.reply(notice)
+			await expect(result).resolves.toEqual(unreadable(MACRO_INSPECT_FAILURES.invalid))
+		}
+
+		const bytes = start()
+
+		bytes.worker.reply({ read: "start" })
+		await expect(bytes.result).resolves.toEqual(unreadable(MACRO_INSPECT_FAILURES.invalid))
+	})
+
+	it("tells the page when each of the worker's reads starts and ends", async () => {
+		const pending = Promise.withResolvers<Uint8Array>()
+		const run = runWorker(() => pending.promise)
+
+		pending.resolve(new Uint8Array([1, 2, 3, 4]))
+
+		const posted = await run
+		const notices = posted.slice(0, -1)
+
+		expect(notices.length).toBeGreaterThan(0)
+		expect(notices).toEqual(notices.map((_, i) => ({ read: i % 2 === 0 ? "start" : "end" })))
+		expect(notices.length % 2).toBe(0)
+		expect(parseMacroInspectReply(posted.at(-1))).toEqual({ kind: "none", xlm: { kind: "none" } })
+	})
+
+	it("ends a read that failed or arrived damaged before it reports the failure", async () => {
+		for (const posted of [
+			await runWorker(() => Promise.reject(new Error("offline"))),
+			await runWorker(() => Promise.resolve(new Uint8Array([1, 2, 3, 4])), true)
+		]) {
+			expect(posted).toEqual([{ read: "start" }, { read: "end" }, { ok: false, error: expect.any(String) as string }])
+		}
 	})
 })

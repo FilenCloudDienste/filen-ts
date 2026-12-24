@@ -3,20 +3,25 @@ import { inspectMacros } from "@filen/office/dom/macros/inspect"
 import { crc32, type ByteSource } from "@filen/office/core/opc"
 import { Integer, ObjectIdentifier, OctetString, Sequence, fromBER } from "asn1js"
 import { ExtKeyUsage, RSAPublicKey } from "pkijs"
-import type { MacroInspectReply } from "@/features/office/macros/inspect"
+import type { MacroInspectNotice, MacroInspectReply } from "@/features/office/macros/inspect"
 import { rangePortReader } from "@/lib/media/rangePort"
 
 // The macro inspection worker: one throwaway worker per inspection. It parses
 // the document's macro project, lists its modules, checks for stomping and verifies its signatures from the raw bytes,
 // and never executes any of it: nothing here reaches the interpreter (core/macros/lang). The page terminates it after
 // its one reply, and after MACRO_INSPECTION_KILL_MS whatever it is doing, so a parser stuck on hostile bytes cannot
-// outlive its budget (features/office/macros/inspect.ts). Only the first message is served.
+// outlive its budget (features/office/macros/inspect.ts). The time spent waiting for a range of the document is not
+// counted, so the page is told when each read starts and ends. Only the first message is served.
 
 // The DER classes the signature check reads with: the asn1js and pkijs @filen/office's CMS parser uses, imported
 // here so that only this worker bundles them.
 const DER = { asn1js: { Integer, ObjectIdentifier, OctetString, Sequence, fromBER }, pkijs: { ExtKeyUsage, RSAPublicKey } }
 
 let served = false
+
+function notify(read: MacroInspectNotice["read"]): void {
+	self.postMessage({ read } satisfies MacroInspectNotice)
+}
 
 // A document read through a range port: every read checked against the CRC-32 the serving side computed, so the
 // project digest consent binds to is over the file's own bytes. The worker's termination ends the reads.
@@ -29,7 +34,12 @@ function rangeSource(port: MessagePort, size: number): ByteSource {
 		async read(offset, length) {
 			if (offset < 0 || length < 0 || offset + length > size) throw new RangeError("Read outside the document")
 
-			const read = await reader.readChecked(offset, offset + length, 0, signal)
+			notify("start")
+
+			// The end is told before anything looks at the bytes: the page's budget runs again from there.
+			const read = await reader.readChecked(offset, offset + length, 0, signal).finally(() => {
+				notify("end")
+			})
 
 			if (read.bytes.length !== length || crc32(read.bytes, 0) !== read.crc)
 				throw new Error("a range of the document arrived damaged")

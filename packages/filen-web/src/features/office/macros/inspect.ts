@@ -1,6 +1,6 @@
 import { type } from "arktype"
 import type { MacroInspection } from "@filen/office/dom/macros/inspect"
-import { MACRO_INSPECTION_KILL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
+import { MACRO_INSPECTION_KILL_MS, MACRO_INSPECTION_TOTAL_MS, MACRO_PROJECT_LIMITS } from "@filen/office/core/macros/limits"
 import { BASIC_EVENT_LIMIT } from "@filen/office/core/macros/basic/odf"
 import { XLM_LIMITS } from "@filen/office/core/macros/xlm"
 import { DEFAULT_ZIP_LIMITS } from "@filen/office/core/opc"
@@ -12,7 +12,9 @@ import { registerPreviewDisposer } from "@/lib/workers/previewDisposers"
 // The page side of macro inspection. Every inspection gets its own throwaway
 // same-origin worker (workers/macroInspect.worker.ts) that parses the project and verifies its signatures and never
 // executes code. The worker is terminated after its one reply, after MACRO_INSPECTION_KILL_MS whatever it is doing,
-// on abort and at sign-out, so a parser stuck on hostile bytes holds neither the CPU nor the document's bytes.
+// on abort and at sign-out, so a parser stuck on hostile bytes holds neither the CPU nor the document's bytes. For a
+// document read through a range port, the time the worker waits for its reads (downloads) does not count towards that
+// limit; MACRO_INSPECTION_TOTAL_MS bounds them.
 //
 // The reply is validated with arktype before anything reads it (undeclared keys rejected at every level). An inspection
 // that times out, fails or answers with something malformed reports the project as unreadable, never as "no macros":
@@ -20,6 +22,11 @@ import { registerPreviewDisposer } from "@/lib/workers/previewDisposers"
 
 // What the worker posts, once.
 export type MacroInspectReply = { readonly ok: true; readonly inspection: MacroInspection } | { readonly ok: false; readonly error: string }
+
+// What the worker posts before its reply, around every read of a range input.
+export interface MacroInspectNotice {
+	readonly read: "start" | "end"
+}
 
 // The fixed reasons of an inspection that produced no result. They are ours, never document data.
 export const MACRO_INSPECT_FAILURES = Object.freeze({
@@ -143,6 +150,7 @@ export const MacroInspectionSchema = type({ "+": "reject", kind: "'none'", xlm: 
 		xlm: XlmRead
 	})
 
+const NoticeSchema = type({ "+": "reject", read: "'start' | 'end'" })
 const ReplySchema = type({ "+": "reject", ok: "true", inspection: "unknown" }).or({ "+": "reject", ok: "false", error: Text })
 
 // The validated value is assignable to the core type: a schema that drifts from it fails the typecheck here.
@@ -216,7 +224,12 @@ export function inspectMacrosInWorker(input: MacroInspectInput, options: Inspect
 
 	return new Promise<MacroInspection>((resolve, reject) => {
 		const worker = options.createWorker?.() ?? new MacroInspectWorker({ name: "macro-inspect" })
+		const ranged = !(input instanceof Uint8Array)
 		let settled = false
+		let pendingReads = 0
+		// What is left of the kill budget at `resumedAt`, the last time the worker had no read pending.
+		let budget = MACRO_INSPECTION_KILL_MS
+		let resumedAt = performance.now()
 
 		// Ends the inspection once: the worker is terminated whatever the outcome, and every hook is released.
 		const finish = (outcome: { readonly value: MacroInspection } | { readonly error: Error }): void => {
@@ -225,7 +238,8 @@ export function inspectMacrosInWorker(input: MacroInspectInput, options: Inspect
 			}
 
 			settled = true
-			clearTimeout(timer)
+			clearTimeout(killTimer)
+			clearTimeout(totalTimer)
 			unregister()
 			signal?.removeEventListener("abort", onAbort)
 			worker.removeEventListener("message", onMessage)
@@ -240,10 +254,31 @@ export function inspectMacrosInWorker(input: MacroInspectInput, options: Inspect
 			}
 		}
 
-		const onMessage = (event: MessageEvent<unknown>): void => {
-			if (!settled) {
-				finish({ value: parseMacroInspectReply(event.data) })
+		// The budget carries over from read to read, so no number of reads gives a parser more time.
+		const onNotice = ({ read }: MacroInspectNotice): void => {
+			if (read === "start") {
+				if (pendingReads++ === 0) {
+					clearTimeout(killTimer)
+					budget -= performance.now() - resumedAt
+				}
+			} else if (pendingReads > 0 && --pendingReads === 0) {
+				resumedAt = performance.now()
+				killTimer = setTimeout(onTimeout, budget, MACRO_INSPECTION_KILL_MS)
 			}
+		}
+
+		const onMessage = (event: MessageEvent<unknown>): void => {
+			if (settled) {
+				return
+			}
+
+			if (ranged && NoticeSchema.allows(event.data)) {
+				onNotice(event.data)
+
+				return
+			}
+
+			finish({ value: parseMacroInspectReply(event.data) })
 		}
 
 		const onError = (event: Event): void => {
@@ -266,10 +301,13 @@ export function inspectMacrosInWorker(input: MacroInspectInput, options: Inspect
 			finish({ error: abortError("The macro inspection was aborted") })
 		}
 
-		const timer = setTimeout(() => {
-			log.warn("macros", `inspection stopped after ${String(MACRO_INSPECTION_KILL_MS)} ms`)
+		const onTimeout = (limit: number): void => {
+			log.warn("macros", `inspection stopped at its limit of ${String(limit)} ms`)
 			finish({ value: unreadable(MACRO_INSPECT_FAILURES.timeout) })
-		}, MACRO_INSPECTION_KILL_MS)
+		}
+
+		let killTimer = setTimeout(onTimeout, budget, MACRO_INSPECTION_KILL_MS)
+		const totalTimer = ranged ? setTimeout(onTimeout, MACRO_INSPECTION_TOTAL_MS, MACRO_INSPECTION_TOTAL_MS) : undefined
 
 		const unregister = registerPreviewDisposer("macro-inspect", () => {
 			finish({ error: abortError("The macro inspection was released at sign-out") })
@@ -281,7 +319,7 @@ export function inspectMacrosInWorker(input: MacroInspectInput, options: Inspect
 		signal?.addEventListener("abort", onAbort, { once: true })
 
 		try {
-			if (!(input instanceof Uint8Array)) {
+			if (ranged) {
 				worker.postMessage({ kind: "range", port: input.port, size: input.size }, [input.port])
 			} else if (options.transfer === true) {
 				worker.postMessage(input, [input.buffer])

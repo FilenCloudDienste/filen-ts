@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { MACRO_CELL } from "../../core/macros/bridge/protocol"
 import { bgrToRgb, columnWidthPixels, emuToPoints, pointsToEmu, rgbToBgr, rowHeightPixels } from "../../core/macros/model/common"
 import { EXCEL_PALETTE, MACRO_EXCEL_INTRINSICS } from "../../core/macros/model/constants"
+import { MAX_COL_WIDTH, MAX_ROW_HEIGHT, MIN_SIZE } from "../../core/sheet/sizes/sizes"
 import { excelHarness, FakeSheetHost } from "./fixtures/fakeSheetHost"
 
 // The Excel object model against an in-memory page that answers the bridge protocol.
@@ -374,6 +375,24 @@ describe("excel model: formats, BGR colours and units", () => {
 		expect(errorOf("Rows(1).RowHeight = 410").number).toBe(1004)
 		expect(errorOf("Columns(1).ColumnWidth = 0").number).toBe(438)
 		expect(errorOf("Rows.RowHeight = 12").number).toBe(1004)
+	})
+
+	it("keeps RowHeight and ColumnWidth within the sizes a sheet has, at both ends", () => {
+		const page = new FakeSheetHost()
+
+		lines(
+			["Columns(1).ColumnWidth = 255", "Columns(1).ColumnWidth = 0.1", "Rows(1).RowHeight = 409", "Rows(1).RowHeight = 0.25"].join(
+				"\n"
+			),
+			page
+		)
+
+		expect(page.commands.map(c => (c.type === "axis.resize" ? [c.axis, [...c.sizes]] : undefined))).toEqual([
+			["cols", [MAX_COL_WIDTH]],
+			["cols", [MIN_SIZE]],
+			["rows", [MAX_ROW_HEIGHT]],
+			["rows", [MIN_SIZE]]
+		])
 	})
 })
 

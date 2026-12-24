@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { type DeckOp, type ShapeRef, slideRef, type TextBody, type Xfrm } from "@filen/office/core/presentation"
 import { MACRO_CELL, type MacroReply } from "@filen/office/core/macros/bridge/protocol"
 import { MACRO_BRIDGE_LIMITS, MACRO_RUN_LIMITS } from "@filen/office/core/macros/limits"
-import { SHEET_MAX_FORMULA_TEXT } from "@filen/office/core/sheet"
+import { clampSize, MAX_COL_WIDTH, MAX_ROW_HEIGHT, MIN_SIZE, SHEET_MAX_FORMULA_TEXT } from "@filen/office/core/sheet"
 import {
 	buildMacroDeckOp,
 	MacroBridge,
@@ -533,6 +533,39 @@ describe("macro bridge: written formulas", () => {
 		function preview(formula: string) {
 			return { op: "sheet.query", query: { type: "formulaPreview", sheet: 1, formula } }
 		}
+	})
+})
+
+describe("macro bridge: resizes", () => {
+	const resize = (axis: "rows" | "cols", size: number) => ({
+		op: "sheet.command",
+		command: { type: "axis.resize", sheet: 1, axis, indices: Uint32Array.of(0), sizes: Float32Array.of(size) }
+	})
+
+	it.each([
+		["cols", MAX_COL_WIDTH],
+		["cols", MIN_SIZE],
+		["rows", MAX_ROW_HEIGHT],
+		["rows", MIN_SIZE]
+	] as const)("serves a resize of %s to %d, a limit the object model keeps to", async (axis, size) => {
+		const { bridge, fake } = sheetBridge()
+
+		// The model's own clamp of any size a macro may set.
+		expect(clampSize(axis, size === MIN_SIZE ? 0 : size + 5)).toBe(size)
+		expect(await bridge.serve(resize(axis, size), SIGNAL)).toMatchObject({ outcome: "ok" })
+		expect(fake.calls).toHaveLength(1)
+	})
+
+	it.each([
+		["cols", 0],
+		["cols", MAX_COL_WIDTH + 5],
+		["rows", 0],
+		["rows", MAX_ROW_HEIGHT + 5]
+	] as const)("ends the run on a resize of %s to %d", async (axis, size) => {
+		const { bridge, fake } = sheetBridge()
+
+		expectProtocol(await bridge.serve(resize(axis, size), SIGNAL))
+		expect(fake.calls).toHaveLength(0)
 	})
 })
 

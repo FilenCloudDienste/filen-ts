@@ -4,6 +4,7 @@ import {
 	MACRO_DISPLAY_CAPS,
 	MACRO_HEAP_LIMITS,
 	MACRO_INSPECTION_KILL_MS,
+	MACRO_INSPECTION_TOTAL_MS,
 	MACRO_LEDGER_COSTS,
 	MACRO_PARSE_LIMITS,
 	MACRO_PROJECT_LIMITS,
@@ -53,8 +54,9 @@ describe("macro limits", () => {
 		})
 	})
 
-	it("pins the inspection worker kill timer", () => {
+	it("pins the inspection worker kill timers", () => {
 		expect(MACRO_INSPECTION_KILL_MS).toBe(10_000)
+		expect(MACRO_INSPECTION_TOTAL_MS).toBe(300_000)
 	})
 
 	it("pins the run budgets", () => {

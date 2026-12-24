@@ -1255,8 +1255,8 @@ export class MacroBridge {
 			case "axis.resize": {
 				const { indices, sizes, axis } = command
 				const limit = axisLimit(axis)
-				// A pixel size the model's largest point or character size rounds to, with room for that rounding.
-				const largest = AXIS_MAX_PX[axis] + 1
+				// The model clamps every size to the sheet's own limits.
+				const largest = AXIS_MAX_PX[axis]
 
 				if (indices.length === 0 || indices.length > MAX_RESIZE_TARGETS || sizes.length !== indices.length) {
 					return violation("a resize whose sizes do not agree")
