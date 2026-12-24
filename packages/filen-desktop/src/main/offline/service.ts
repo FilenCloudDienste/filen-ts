@@ -12,7 +12,14 @@ import type {
 	DesktopTransferStart
 } from "@filen/shared/desktop"
 import { CHANNELS } from "../../shared/channels.ts"
-import type { FromNative, NativeOpArgs, NativeOpResult, OfflineOp } from "../../shared/nativeProtocol.ts"
+import {
+	type FromNative,
+	hostBatches,
+	markItemSdkLength,
+	type NativeOpArgs,
+	type NativeOpResult,
+	type OfflineOp
+} from "../../shared/nativeProtocol.ts"
 import { offlineFilePath } from "../../shared/offlineLayout.ts"
 import { serialQueue } from "../../shared/serial.ts"
 import { type AtomicFile, codedError, errorCode } from "../atomicFile.ts"
@@ -391,9 +398,10 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 
 		pendingMarks++
 
-		let result: DesktopOfflineResult<null>
+		// Rows of the calls the host took, one list per call.
+		const taken: string[][] = []
 		let before: boolean
-		let error: DesktopTransferError
+		let error: DesktopTransferError | null = null
 
 		try {
 			before = await hasItems(userId, epoch)
@@ -422,20 +430,36 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 				id: rows.ids[index] ?? ""
 			}))
 
-			result = await supervisor.callOffline("offlineMark", { items: marked }, userId)
+			// One call (more only past the protocol's limits), all or nothing: a failed one ends every row, and what earlier
+			// ones marked is cancelled.
+			for (const items of hostBatches(marked, markItemSdkLength)) {
+				if (epoch !== signOuts) {
+					return UNAUTHENTICATED
+				}
 
-			if (result.ok) {
-				rows.acked()
+				const ids = items.map(item => item.id)
+				const result = await supervisor.callOffline("offlineMark", { items }, userId)
 
-				return { ok: true, value: { status: "started", ids: rows.ids } }
+				if (result.ok) {
+					rows.acked(ids)
+					taken.push(ids)
+
+					continue
+				}
+
+				error = result.error
+				rows.failed(error)
+
+				// Timed out: the host may have marked them still.
+				for (const part of error.code === "timeout" ? [...taken, ids] : taken) {
+					void supervisor.callOfflineIfRunning("offlineCancel", { ids: part }, userId).then(warnFailed("offlineCancel"))
+				}
+
+				break
 			}
 
-			error = result.error
-			rows.failed(error)
-
-			if (error.code === "timeout") {
-				// The host may have marked them still.
-				void supervisor.callOfflineIfRunning("offlineCancel", { ids: rows.ids }, userId).then(warnFailed("offlineCancel"))
+			if (error === null) {
+				return { ok: true, value: { status: "started", ids: rows.ids } }
 			}
 		} finally {
 			pendingMarks--
@@ -444,7 +468,8 @@ export function createOfflineService(deps: OfflineServiceDeps): OfflineService {
 		log.warn(`offline: mark failed: ${error.code}`)
 
 		if (epoch === signOuts) {
-			const known = mirror?.userId === userId ? mirror.status.items > 0 : before
+			// What the host took it holds until it handled the cancel; its next round says what is left.
+			const known = taken.length > 0 || (mirror?.userId === userId ? mirror.status.items > 0 : before)
 
 			await storeAndEnsure(userId, known || pendingMarks > 0)
 		}

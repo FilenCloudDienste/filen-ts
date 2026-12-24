@@ -65,7 +65,8 @@ function kindOf(error: DesktopTransferError): string | undefined {
 		case "timeout":
 		case "invalidItem":
 		case "unknown":
-			return error.kind ?? "Internal"
+			// The host's binding spells this one kind differently from the page's.
+			return error.kind === "Io" ? "IO" : (error.kind ?? "Internal")
 		default:
 			return undefined
 	}

@@ -45,7 +45,8 @@ export interface OfflineSchedulerDeps {
 	// Never expected to reject; a rejection counts as done.
 	run(job: OfflineJob, signal: AbortSignal): Promise<"done" | "offline">
 	// Whether running `by` makes `job` redundant. Must be acyclic: no job may cover, directly or through others, a job
-	// that covers it, or placing one would requeue the other without end.
+	// that covers it, or placing one would requeue the other without end. A mark covers nothing and only an unmark covers
+	// one: marks are queued by the thousand, so neither is asked.
 	covers(by: OfflineJob, job: OfflineJob): boolean
 	onBusy(busy: boolean): void
 	now(): number
@@ -118,6 +119,9 @@ interface Running {
 
 export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineScheduler {
 	const queue: Queued[] = []
+	// The keys in `queue`, and its unmarks: queueing many jobs does not search it for each.
+	const queuedKeys = new Set<string>()
+	const unmarks = new Set<Queued>()
 	const pending = new Map<string, Pending>()
 	// The entry (queued or running) whose `absorbed` holds each key: a key is held by one entry at most, and never while
 	// a job of that key is queued on its own.
@@ -136,9 +140,32 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 
 	const deadlineOf = (entry: Pending): number => Math.min(entry.lastAt + OFFLINE_DEBOUNCE_MS, entry.firstAt + OFFLINE_DEBOUNCE_MAX_MS)
 
-	const indexOfKey = (key: string): number => queue.findIndex(entry => entry.key === key)
+	const indexOfKey = (key: string): number => (queuedKeys.has(key) ? queue.findIndex(entry => entry.key === key) : -1)
 
-	const coveringEntry = (job: OfflineJob): Queued | undefined => queue.find(entry => deps.covers(entry.job, job))
+	function coveringEntry(job: OfflineJob): Queued | undefined {
+		for (const entry of job.t === "mark" ? unmarks : queue) {
+			if (deps.covers(entry.job, job)) {
+				return entry
+			}
+		}
+
+		return undefined
+	}
+
+	function insertAt(index: number, entry: Queued): void {
+		queue.splice(index, 0, entry)
+		queuedKeys.add(entry.key)
+
+		if (entry.job.t === "unmark") {
+			unmarks.add(entry)
+		}
+	}
+
+	// `entry` left `queue`.
+	function forget(entry: Queued): void {
+		queuedKeys.delete(entry.key)
+		unmarks.delete(entry)
+	}
 
 	// The debounce runs on a monotonic clock; deps.now() (wall time) only for the arms, whose lastAt is stored.
 	const clock = (): number => performance.now()
@@ -215,17 +242,19 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			const [entry] = queue.splice(existing, 1)
 
 			if (entry !== undefined) {
+				forget(entry)
 				merged = mergeJobs(entry.job, merged)
 				urgent = urgent || entry.urgent
 				held.push(...release(entry))
 			}
 		}
 
-		for (let i = queue.length - 1; i >= 0; i--) {
+		for (let i = merged.t === "mark" ? -1 : queue.length - 1; i >= 0; i--) {
 			const entry = queue[i]
 
 			if (entry !== undefined && !entry.urgent && deps.covers(merged, entry.job)) {
 				queue.splice(i, 1)
+				forget(entry)
 				held.push(entry.job, ...release(entry))
 
 				if (i < index) {
@@ -247,7 +276,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			}
 		}
 
-		queue.splice(Math.min(Math.max(index, 0), queue.length), 0, placed)
+		insertAt(Math.min(Math.max(index, 0), queue.length), placed)
 
 		for (const other of orphans) {
 			queueBack(other)
@@ -361,6 +390,7 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 		}
 
 		queue.splice(index, 1)
+		forget(next)
 		resumed = false
 
 		const controller = new AbortController()
@@ -508,25 +538,30 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 				dropped.set(key, kept === undefined ? job : mergeJobs(kept, job))
 			}
 
-			for (let i = 0; i < queue.length;) {
-				const entry = queue[i]
+			let left = 0
 
-				if (entry !== undefined && predicate(entry.job)) {
-					queue.splice(i, 1)
-					take(entry.job)
+			for (const entry of queue) {
+				if (!predicate(entry.job)) {
+					queue[left] = entry
+					left += 1
 
-					// What it covered no longer runs through it: dropped too when it matches, else queued on its own.
-					for (const absorbed of release(entry)) {
-						if (predicate(absorbed)) {
-							take(absorbed)
-						} else {
-							orphans.push(absorbed)
-						}
+					continue
+				}
+
+				forget(entry)
+				take(entry.job)
+
+				// What it covered no longer runs through it: dropped too when it matches, else queued on its own.
+				for (const absorbed of release(entry)) {
+					if (predicate(absorbed)) {
+						take(absorbed)
+					} else {
+						orphans.push(absorbed)
 					}
-				} else {
-					i += 1
 				}
 			}
+
+			queue.length = left
 
 			for (const [key, entry] of pending) {
 				if (predicate(entry.job)) {
@@ -591,6 +626,8 @@ export function createOfflineScheduler(deps: OfflineSchedulerDeps): OfflineSched
 			debounceTimer = clearArm(debounceTimer)
 			pending.clear()
 			queue.length = 0
+			queuedKeys.clear()
+			unmarks.clear()
 			holders.clear()
 
 			const current = running

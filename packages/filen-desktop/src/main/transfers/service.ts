@@ -3,6 +3,7 @@ import path from "node:path"
 import type { OpenDialogOptions, SaveDialogOptions } from "electron"
 import {
 	DESKTOP_OFFLINE_UUID_RE,
+	desktopIdParts,
 	type DesktopDownloadDirectoryChoice,
 	type DesktopPrefs,
 	type DesktopRetryStart,
@@ -24,14 +25,13 @@ import { localCollisionKey, localName, type LocalPlatform } from "@filen/shared/
 import { CHANNELS, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
 import {
 	type FromNative,
+	hostBatches,
 	type NativeTransferEvent,
 	type NativeTransferSpec,
 	type NativeTreeEntry,
-	sdkValuesFit,
 	specSdkLength,
 	stagingName,
 	TEXT_MAX,
-	TRANSFER_SDK_MAX_LENGTH,
 	UUID_STEM
 } from "../../shared/nativeProtocol.ts"
 import type { NativeSupervisor } from "../native/supervisor.ts"
@@ -105,10 +105,11 @@ export interface ExternalRowSpec {
 
 // Rows another service runs on the host: direction "download", one group per call, revealable false; shown,
 // progressed and settled from host events like the host's own; never paused (setPaused leaves them out before it
-// pushes); a cancel goes to `cancel`. `acked`: the host took them; `failed`: it did not, which ends them.
+// pushes); a cancel goes to `cancel`. `acked`: the host took them, or only `ids` of them; `failed`: it did not take
+// them all, which ends every one.
 export interface ExternalRows {
 	ids: string[]
-	acked(): void
+	acked(ids?: readonly string[]): void
 	failed(error: DesktopTransferError): void
 }
 
@@ -323,36 +324,6 @@ function offlineDirOf(ref: DesktopSdkRef): { ref: OfflineDirRef; uuid: string } 
 	}
 }
 
-// Specs in host calls of at most the protocol's SDK size each (usually one). Every start already carries at most
-// TRANSFER_ITEMS_MAX specs (the IPC caps items and ids; a listing caps its entries); a retry can still join items of
-// several starts past the size.
-function batches(specs: readonly NativeTransferSpec[]): NativeTransferSpec[][] {
-	if (sdkValuesFit(specs, specSdkLength)) {
-		return [[...specs]]
-	}
-
-	const result: NativeTransferSpec[][] = []
-	let batch: NativeTransferSpec[] = []
-	let length = 0
-
-	for (const spec of specs) {
-		const size = specSdkLength(spec)
-
-		if (batch.length > 0 && length + size > TRANSFER_SDK_MAX_LENGTH) {
-			result.push(batch)
-			batch = []
-			length = 0
-		}
-
-		batch.push(spec)
-		length += size
-	}
-
-	result.push(batch)
-
-	return result
-}
-
 export function createTransfersService(deps: TransfersServiceDeps): TransfersService {
 	const { supervisor, dialogs, fs, journal, log } = deps
 	const local = localPlatformOf(deps.platform)
@@ -548,17 +519,19 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	}
 
 	function sendIfRunning(op: "transfersCancel" | "transfersPause", byUser: Map<string, string[]>, paused?: boolean): void {
-		for (const [userId, ids] of byUser) {
-			const sent =
-				op === "transfersCancel"
-					? supervisor.callTransfersIfRunning(op, { ids }, userId)
-					: supervisor.callTransfersIfRunning(op, { ids, paused: paused === true }, userId)
+		for (const [userId, all] of byUser) {
+			for (const ids of desktopIdParts(all)) {
+				const sent =
+					op === "transfersCancel"
+						? supervisor.callTransfersIfRunning(op, { ids }, userId)
+						: supervisor.callTransfersIfRunning(op, { ids, paused: paused === true }, userId)
 
-			void sent.then(result => {
-				if (!result.ok && result.error.code !== "hostUnavailable") {
-					log.warn(`transfers: ${op} failed: ${result.error.code}`)
-				}
-			})
+				void sent.then(result => {
+					if (!result.ok && result.error.code !== "hostUnavailable") {
+						log.warn(`transfers: ${op} failed: ${result.error.code}`)
+					}
+				})
+			}
 		}
 	}
 
@@ -615,7 +588,7 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 	}
 
 	// Records the rows, journals their staging, shows them, then hands them to the host in one call (more only past the
-	// protocol's size). All or nothing: a failed call ends its rows and the later ones here and cancels the rows earlier
+	// protocol's limits). All or nothing: a failed call ends its rows and the later ones here and cancels the rows earlier
 	// calls started (the host settles those). `epoch`: the sign-out count when the action began; `into`: where they go,
 	// for the log.
 	async function begin(
@@ -640,7 +613,10 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 		let failure: DesktopTransferError | null = null
 		const acked: Row[] = []
 
-		for (const batch of batches(planned.map(item => item.spec))) {
+		for (const batch of hostBatches(
+			planned.map(item => item.spec),
+			specSdkLength
+		)) {
 			// A sign-out ended every row.
 			if (epoch !== signOuts) {
 				return UNAUTHENTICATED
@@ -1124,11 +1100,11 @@ export function createTransfersService(deps: TransfersServiceDeps): TransfersSer
 
 			return {
 				ids: own.map(row => row.transfer.id),
-				acked: () => {
+				acked: ids => {
 					const generation = supervisor.generation()
 					const cancelled: string[] = []
 
-					for (const row of live()) {
+					for (const row of ids === undefined ? live() : ids.flatMap(id => rows.get(id) ?? [])) {
 						row.generation = generation
 
 						if (row.cancelled) {

@@ -232,6 +232,8 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 	const runs = new Set<Run>()
 	// Unmark jobs that empty the store's directories once they ran (removeAll).
 	const sweepAfter = new WeakSet<OfflineJob>()
+	// The uuids of each unmark job: covers() asks once per queued job.
+	const unmarkSets = new WeakMap<OfflineJob, Set<string>>()
 	// Aborted by a store reset: the reconcile passes running.
 	const stoppers = new Set<AbortController>()
 	// The socket listener (separate from the notifier's), registered while an item exists; `active` once its counters
@@ -1411,7 +1413,9 @@ export function createOfflineEngine(deps: OfflineEngineDeps): OfflineEngine {
 			return false
 		}
 
-		const wanted = new Set(by.uuids)
+		const wanted = unmarkSets.get(by) ?? new Set(by.uuids)
+
+		unmarkSets.set(by, wanted)
 
 		switch (job.t) {
 			case "mark": {

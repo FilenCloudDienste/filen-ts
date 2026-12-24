@@ -1,7 +1,9 @@
 import { type } from "arktype"
-import { CHANNELS, type DragCall, dragChannel } from "../../shared/channels.ts"
+import type { DesktopDownloadItem } from "@filen/shared/desktop"
+import { CHANNELS, type DragCall, dragChannel, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
+import { sdkValuesFit } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
-import { downloadItemsSchema } from "../transfers/ipc.ts"
+import { downloadItemSchema } from "../transfers/ipc.ts"
 import { DRAG_IMAGE_MAX_BYTES, DRAG_IMAGE_MAX_HEIGHT, DRAG_IMAGE_MAX_SCALE, DRAG_IMAGE_MAX_WIDTH, dragImageFits } from "./image.ts"
 import type { DragOutService } from "./service.ts"
 
@@ -14,15 +16,21 @@ const imageSchema = type({
 	"+": "reject"
 }).narrow((image, ctx) => dragImageFits(image) || ctx.mustBe("a PNG no larger than its size"))
 
+// Takes the value alone, like the host's specsFit, so a passing check stays fast.
+function itemsFit(items: DesktopDownloadItem[]): boolean {
+	return sdkValuesFit(items, item => item.ref.value.length)
+}
+
+// As much as the host lists in one call (transfersListTree).
+const itemsSchema = downloadItemSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX).narrow(itemsFit)
+
 // Ids are the service's own (randomUUID); which sender may use one, the sessions decide.
 const idSchema = type("string.uuid")
 
 const call = checkedCalls<DragOutService>("drag")
 
 const CALLS: Record<DragCall, CheckedCall<DragOutService>> = {
-	prepare: call(type([{ items: downloadItemsSchema, "+": "reject" }]), (service, page, [request]) =>
-		service.prepare(page, request.items)
-	),
+	prepare: call(type([{ items: itemsSchema, "+": "reject" }]), (service, page, [request]) => service.prepare(page, request.items)),
 	begin: call(type([{ id: idSchema, image: imageSchema, "+": "reject" }]), (service, page, [request]) =>
 		service.begin(page, request.id, request.image)
 	),

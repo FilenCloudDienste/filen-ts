@@ -41,11 +41,13 @@ let scheduler: OfflineScheduler
 let runs: Run[]
 let busy: boolean[]
 let auto: Outcome | null
+let coverChecks: number
 
 function setup(): void {
 	runs = []
 	busy = []
 	auto = null
+	coverChecks = 0
 	scheduler = createOfflineScheduler({
 		run: (job, signal) =>
 			new Promise<Outcome>(resolve => {
@@ -55,7 +57,11 @@ function setup(): void {
 					resolve(auto)
 				}
 			}),
-		covers,
+		covers: (by, job) => {
+			coverChecks += 1
+
+			return covers(by, job)
+		},
 		onBusy: value => busy.push(value),
 		now: () => Date.now()
 	})
@@ -240,6 +246,58 @@ describe("offline scheduler", () => {
 		await settle(1)
 
 		expect(keys()).toEqual(["verify", "own"])
+	})
+
+	test("queueing marks does not compare each with the whole queue", async () => {
+		const count = 2_000
+
+		scheduler.now({ t: "verify" })
+		scheduler.now({ t: "own" })
+
+		for (let i = 0; i < count; i++) {
+			scheduler.now({ t: "mark", rowId: `m${i}` })
+		}
+
+		expect(coverChecks).toBeLessThan(count)
+
+		auto = "done"
+		await settle(0)
+
+		expect(keys()).toEqual(["verify", "own", ...Array.from({ length: count }, (_, i) => `mark:m${i}`)])
+	})
+
+	test("a mark a waiting unmark covers is not queued", async () => {
+		scheduler.now({ t: "mark", rowId: "a" })
+		scheduler.first({ t: "unmark", uuids: ["b"] })
+		scheduler.now({ t: "mark", rowId: "b" })
+		scheduler.now({ t: "mark", rowId: "c" })
+		await settle(0)
+		// Once that unmark ran, it covers nothing.
+		scheduler.now({ t: "mark", rowId: "b" })
+		auto = "done"
+		await settle(1)
+
+		expect(keys()).toEqual(["mark:a", expect.stringMatching(/^unmark:/), "mark:c", "mark:b"])
+	})
+
+	test("a dropped mark can be queued again", async () => {
+		scheduler.now({ t: "verify" })
+
+		for (const rowId of ["1", "2", "3", "4"]) {
+			scheduler.now({ t: "mark", rowId })
+		}
+
+		expect(scheduler.drop(job => job.t === "mark" && (job.rowId === "1" || job.rowId === "3"))).toEqual([
+			{ t: "mark", rowId: "1" },
+			{ t: "mark", rowId: "3" }
+		])
+
+		scheduler.now({ t: "mark", rowId: "1" })
+		scheduler.now({ t: "mark", rowId: "2" })
+		auto = "done"
+		await settle(0)
+
+		expect(keys()).toEqual(["verify", "mark:2", "mark:4", "mark:1"])
 	})
 
 	test("first runs before queued jobs and aborts the running pass", async () => {

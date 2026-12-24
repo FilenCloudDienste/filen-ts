@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { AtomicFile } from "../main/atomicFile.ts"
 import { createOfflineService } from "../main/offline/service.ts"
 import type { ExternalRowSpec, ExternalRows } from "../main/transfers/service.ts"
-import { CHANNELS } from "../shared/channels.ts"
+import { CHANNELS, TRANSFER_ITEMS_MAX } from "../shared/channels.ts"
 import type { NativeOfflineMessage, NativeOpArgs, NativeOpResult, OfflineOp } from "../shared/nativeProtocol.ts"
 import { offlineFilePath } from "../shared/offlineLayout.ts"
 
@@ -220,6 +220,59 @@ describe("offline service: mark", () => {
 
 		expect(supervisor.callOfflineIfRunning).toHaveBeenCalledWith("offlineCancel", { ids: ["row-0", "row-1"] }, "1")
 	})
+
+	it("a mark of more items than one host call takes goes in several, its rows acked with each", async () => {
+		const { service, supervisor, external } = setup()
+		const items = Array.from({ length: TRANSFER_ITEMS_MAX + 1 }, () => ITEMS[0] as DesktopOfflineMarkItem)
+		const result = await service.mark(items)
+		const rows = external[0]?.rows
+		const ids = rows?.ids ?? []
+
+		expect(result).toEqual({ ok: true, value: { status: "started", ids } })
+		expect(external).toHaveLength(1)
+		expect(
+			supervisor.callOffline.mock.calls.map(([op, args]) => [op, (args as { items: { id: string }[] }).items.map(item => item.id)])
+		).toEqual([
+			["offlineMark", ids.slice(0, TRANSFER_ITEMS_MAX)],
+			["offlineMark", ids.slice(TRANSFER_ITEMS_MAX)]
+		])
+		expect(vi.mocked(rows?.acked)?.mock.calls).toEqual([[ids.slice(0, TRANSFER_ITEMS_MAX)], [ids.slice(TRANSFER_ITEMS_MAX)]])
+	})
+
+	it("a mark whose SDK values pass 16 MiB goes in several host calls", async () => {
+		const { service, supervisor } = setup()
+		const item = { ...(ITEMS[0] as DesktopOfflineMarkItem), ref: { variant: "AnyFile.File" as const, value: "x".repeat(8000) } }
+
+		await service.mark(Array.from({ length: 2500 }, () => item))
+
+		expect(supervisor.callOffline.mock.calls.length).toBeGreaterThan(1)
+	})
+
+	it.each(["unknown", "timeout"] as const)(
+		"a later part failing with %s fails the whole mark and cancels what the host took",
+		async code => {
+			const { service, answers, external, supervisor, stored } = setup()
+			let calls = 0
+
+			answers.offlineMark = () => Promise.resolve(++calls === 1 ? { ok: true, value: null } : { ok: false, error: { code } })
+
+			const items = Array.from({ length: 2 * TRANSFER_ITEMS_MAX + 1 }, () => ITEMS[0] as DesktopOfflineMarkItem)
+
+			expect(await service.mark(items)).toEqual({ ok: false, error: { code } })
+
+			const rows = external[0]?.rows
+			const ids = rows?.ids ?? []
+			const parts = [ids.slice(0, TRANSFER_ITEMS_MAX), ids.slice(TRANSFER_ITEMS_MAX, 2 * TRANSFER_ITEMS_MAX)]
+
+			expect(calls).toBe(2)
+			expect(rows?.failed).toHaveBeenCalledExactlyOnceWith({ code })
+			expect(supervisor.callOfflineIfRunning.mock.calls).toEqual(
+				parts.slice(0, code === "timeout" ? 2 : 1).map(part => ["offlineCancel", { ids: part }, "1"])
+			)
+			// The host holds the first part until it handled the cancel; its next round says what is left.
+			expect(stored()).toEqual({ version: 1, hasItems: true })
+		}
+	)
 
 	it("mark without a signed-in user starts nothing", async () => {
 		const { service, transfers, supervisor } = setup({ userId: null })

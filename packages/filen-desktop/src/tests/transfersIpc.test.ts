@@ -4,13 +4,14 @@ import type { IpcEvent } from "../main/pages.ts"
 import { fakeIpc } from "./ipcFakes.ts"
 import { registerTransfersIpc } from "../main/transfers/ipc.ts"
 import type { TransfersService } from "../main/transfers/service.ts"
-import { CHANNELS, TRANSFERS_CALLS, type TransfersCall, transfersChannel } from "../shared/channels.ts"
+import { CHANNELS, PAGE_ITEMS_MAX, PAGE_SDK_MAX_LENGTH, TRANSFERS_CALLS, type TransfersCall, transfersChannel } from "../shared/channels.ts"
 import { wasmFile } from "./nativeFakes.ts"
 
 const APP = "filen://app/"
 const ID = "0d3c6b1e-8f4a-4c2d-9b7e-5a1f3e2d4c6b"
 const FILE_REF = { variant: "AnyFile.File", value: stringifyEnvelope(wasmFile(ID, 10n)) }
 const ITEM = { kind: "file", ref: FILE_REF, name: "a.txt", size: 10 }
+const LONG_ITEM = { ...ITEM, ref: { ...FILE_REF, value: "x".repeat(8192) } }
 
 function setup(senderUrl = APP) {
 	const { ipc, handlers, listeners } = fakeIpc()
@@ -83,7 +84,7 @@ describe("transfers ipc", () => {
 		await expect(
 			invoke(
 				"download",
-				Array.from({ length: 10_001 }, () => ITEM)
+				Array.from({ length: PAGE_ITEMS_MAX + 1 }, () => ITEM)
 			)
 		).rejects.toThrow(refused)
 		await expect(invoke("download", [{ ...ITEM, name: "x".repeat(1025) }])).rejects.toThrow(refused)
@@ -95,12 +96,27 @@ describe("transfers ipc", () => {
 		await expect(
 			invoke(
 				"download",
-				Array.from({ length: 2100 }, () => ({ ...ITEM, ref: { ...FILE_REF, value: "x".repeat(8192) } }))
+				Array.from({ length: PAGE_SDK_MAX_LENGTH / 8192 + 1 }, () => LONG_ITEM)
 			)
 		).rejects.toThrow(refused)
 		await expect(invoke("download", [])).rejects.toThrow(refused)
 		await expect(invoke("download", [ITEM], { ask: true, extra: 1 })).rejects.toThrow(refused)
 		expect(service.startDownload).not.toHaveBeenCalled()
+	})
+
+	it("download takes more items, and more SDK values, than one host call", async () => {
+		const { invoke, service } = setup()
+
+		await invoke(
+			"download",
+			Array.from({ length: 10_001 }, () => ITEM)
+		)
+		await invoke(
+			"download",
+			Array.from({ length: 2100 }, () => LONG_ITEM)
+		)
+
+		expect(service.startDownload).toHaveBeenCalledTimes(2)
 	})
 
 	it("offers no upload or pick-upload call", () => {

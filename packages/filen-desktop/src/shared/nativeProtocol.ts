@@ -908,14 +908,38 @@ export function specSdkLength(spec: NativeTransferSpec): number {
 }
 
 // One call's SDK values together, from the lengths already checked: no second walk.
-export function sdkValuesFit<T>(items: readonly T[], length: (item: T) => number): boolean {
+export function sdkValuesFit<T>(items: readonly T[], length: (item: T) => number, max = TRANSFER_SDK_MAX_LENGTH): boolean {
 	let total = 0
 
 	for (const item of items) {
 		total += length(item)
 	}
 
-	return total <= TRANSFER_SDK_MAX_LENGTH
+	return total <= max
+}
+
+// Items in host calls of at most TRANSFER_ITEMS_MAX items and TRANSFER_SDK_MAX_LENGTH of SDK values each (usually one).
+export function hostBatches<T>(items: readonly T[], length: (item: T) => number): T[][] {
+	const result: T[][] = []
+	let batch: T[] = []
+	let total = 0
+
+	for (const item of items) {
+		const size = length(item)
+
+		if (batch.length === TRANSFER_ITEMS_MAX || (batch.length > 0 && total + size > TRANSFER_SDK_MAX_LENGTH)) {
+			result.push(batch)
+			batch = []
+			total = 0
+		}
+
+		batch.push(item)
+		total += size
+	}
+
+	result.push(batch)
+
+	return result
 }
 
 // segments: raw remote names, the dragged item's name first. listIndex: the file's index in the held listing, null
@@ -1030,9 +1054,13 @@ export const markItemSchema = pinned<DesktopOfflineMarkItem>()(
 	type({ ...markItemFields, uuid: storeUuidSchema }).narrow(markItemVariantValid)
 )
 
+export function markItemSdkLength(item: { ref: DesktopSdkRef; parent: DesktopSdkRef | null }): number {
+	return item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length)
+}
+
 // Takes the value alone, as specsFit does.
 function markItemsFit(args: { items: { ref: DesktopSdkRef; parent: DesktopSdkRef | null }[] }): boolean {
-	return sdkValuesFit(args.items, item => item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length))
+	return sdkValuesFit(args.items, markItemSdkLength)
 }
 
 // Takes the item alone, as specsFit does.

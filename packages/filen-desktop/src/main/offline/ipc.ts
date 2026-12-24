@@ -1,19 +1,26 @@
 import { type } from "arktype"
 import { DESKTOP_OFFLINE_SEARCH_MAX, DESKTOP_OFFLINE_UUID_RE, type DesktopOfflineMarkItem, OFFLINE_QUERY_MAX } from "@filen/shared/desktop"
-import { CHANNELS, type OfflineCall, offlineChannel, TRANSFER_ITEMS_MAX } from "../../shared/channels.ts"
-import { markItemSchema, offlineSearchWithinSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
+import {
+	CHANNELS,
+	type OfflineCall,
+	offlineChannel,
+	PAGE_ITEMS_MAX,
+	PAGE_SDK_MAX_LENGTH,
+	TRANSFER_ITEMS_MAX
+} from "../../shared/channels.ts"
+import { markItemSchema, markItemSdkLength, offlineSearchWithinSchema, sdkValuesFit } from "../../shared/nativeProtocol.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import type { OfflineService } from "./service.ts"
 
-// What one call may carry, as the host's own limits: TRANSFER_ITEMS_MAX items or uuids, SDK values of 16 MiB together.
-// An empty list is answered by the service without the host.
+// What one call may carry: a mark PAGE_ITEMS_MAX items, SDK values of PAGE_SDK_MAX_LENGTH together (the service splits it
+// for the host); the other calls TRANSFER_ITEMS_MAX uuids. An empty list is answered by the service without the host.
 
 // The value alone, like the host's markItemsFit, so a passing check stays fast.
 function markItemsFit(items: DesktopOfflineMarkItem[]): boolean {
-	return sdkValuesFit(items, item => item.ref.value.length + (item.parent === null ? 0 : item.parent.value.length))
+	return sdkValuesFit(items, markItemSdkLength, PAGE_SDK_MAX_LENGTH)
 }
 
-const markItemsSchema = markItemSchema.array().atMostLength(TRANSFER_ITEMS_MAX).narrow(markItemsFit)
+const markItemsSchema = markItemSchema.array().atMostLength(PAGE_ITEMS_MAX).narrow(markItemsFit)
 
 const uuidSchema = type(DESKTOP_OFFLINE_UUID_RE)
 

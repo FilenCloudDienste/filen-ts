@@ -1,25 +1,33 @@
 import { type } from "arktype"
 import type { DesktopDownloadItem, DesktopTransferKind, DesktopUploadParent } from "@filen/shared/desktop"
-import { CHANNELS, TRANSFER_ITEMS_MAX, type TransfersCall, transfersChannel } from "../../shared/channels.ts"
+import {
+	CHANNELS,
+	PAGE_ITEMS_MAX,
+	PAGE_SDK_MAX_LENGTH,
+	TRANSFER_ITEMS_MAX,
+	type TransfersCall,
+	transfersChannel
+} from "../../shared/channels.ts"
 import { countSchema, sdkRefSchema, sdkValuesFit, transferIdSchema } from "../../shared/nativeProtocol.ts"
 import { pinned } from "../../shared/schema.ts"
 import { type CheckedCall, checkedCalls, type IpcMain, pageOf, registerCalls } from "../pages.ts"
 import type { TransfersService } from "./service.ts"
 
-// What one call may carry, as the host's own limits: TRANSFER_ITEMS_MAX items, SDK values of 16 MiB together.
+// What one call may carry: a download PAGE_ITEMS_MAX items, SDK values of PAGE_SDK_MAX_LENGTH together (the service splits
+// it for the host); the other calls TRANSFER_ITEMS_MAX ids.
 const kindSchema = pinned<DesktopTransferKind>()(type("'file' | 'directory'"))
 
-const itemSchema = pinned<DesktopDownloadItem>()(
+// Also what a drag-out prepare carries.
+export const downloadItemSchema = pinned<DesktopDownloadItem>()(
 	type({ kind: kindSchema, ref: sdkRefSchema, name: "0 < string <= 1024", size: countSchema, "+": "reject" })
 )
 
-// SDK values of at most 16 MiB together; the value alone, like the host's specsFit, so a passing check stays fast.
+// Takes the value alone, like the host's specsFit, so a passing check stays fast.
 function downloadItemsFit(items: DesktopDownloadItem[]): boolean {
-	return sdkValuesFit(items, item => item.ref.value.length)
+	return sdkValuesFit(items, item => item.ref.value.length, PAGE_SDK_MAX_LENGTH)
 }
 
-// Also what a drag-out prepare carries.
-export const downloadItemsSchema = itemSchema.array().moreThanLength(0).atMostLength(TRANSFER_ITEMS_MAX).narrow(downloadItemsFit)
+const downloadItemsSchema = downloadItemSchema.array().moreThanLength(0).atMostLength(PAGE_ITEMS_MAX).narrow(downloadItemsFit)
 
 // Also what an open-in-app "Upload to Filen…" carries.
 export const uploadParentSchema = pinned<DesktopUploadParent>()(type({ uuid: "string.uuid", ref: sdkRefSchema, "+": "reject" }))

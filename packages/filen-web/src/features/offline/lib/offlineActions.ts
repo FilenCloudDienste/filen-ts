@@ -1,6 +1,7 @@
 import { toast } from "sonner"
 import { driveItemName } from "@filen/shared"
 import {
+	desktopIdParts,
 	markItemVariantValid,
 	type DesktopOffline,
 	type DesktopOfflineMarkItem,
@@ -340,7 +341,7 @@ export function runOfflineAction(id: "makeOffline" | "removeOffline", items: rea
 // Removes the marked items `uuids` and their copies. Local only, so it runs offline too.
 export async function unmarkOffline(uuids: readonly string[]): Promise<void> {
 	if (uuids.length > 0) {
-		await runStoreCall(offline => offline.unmark([...uuids]), false)
+		await runStoreCall(offline => inParts(uuids, part => offline.unmark(part)), false)
 	}
 }
 
@@ -352,13 +353,29 @@ export async function removeAllOffline(): Promise<void> {
 // Re-checks the marked items `uuids` (the Offline section's Retry). Needs the network.
 export async function retryOffline(uuids: readonly string[]): Promise<void> {
 	if (uuids.length > 0) {
-		await runStoreCall(offline => offline.retry([...uuids]), true)
+		await runStoreCall(offline => inParts(uuids, part => offline.retry(part)), true)
 	}
 }
 
 // Re-checks every marked item (the Offline section's Sync now). Needs the network.
 export async function syncOfflineNow(): Promise<void> {
 	await runStoreCall(offline => offline.syncNow(), true)
+}
+
+// `uuids` in as many calls as they take, up to the first that fails.
+async function inParts(
+	uuids: readonly string[],
+	call: (part: string[]) => Promise<DesktopOfflineResult<null>>
+): Promise<DesktopOfflineResult<null>> {
+	for (const part of desktopIdParts(uuids)) {
+		const result = await call(part)
+
+		if (!result.ok) {
+			return result
+		}
+	}
+
+	return { ok: true, value: null }
 }
 
 // One store call, its failure toasted. `network`: refused while offline.

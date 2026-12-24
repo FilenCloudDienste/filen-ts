@@ -90,6 +90,21 @@ describe("drag ipc", () => {
 		expect(service.release).not.toHaveBeenCalled()
 	})
 
+	it("refuses more items, or more SDK values, than the host lists in one call", async () => {
+		const service = fakeService()
+		const { invoke, event } = setup(service as unknown as DragOutService)
+		const many = Array.from({ length: 10_000 }, () => ITEM)
+		const long = { ...ITEM, ref: { ...ITEM.ref, value: "x".repeat(8192) } }
+
+		await invoke("prepare", event(3), { items: many })
+		await expect(invoke("prepare", event(3), { items: [...many, ITEM] })).rejects.toThrow("invalid drag payload")
+		await expect(invoke("prepare", event(3), { items: Array.from({ length: 2100 }, () => long) })).rejects.toThrow(
+			"invalid drag payload"
+		)
+
+		expect(service.prepare).toHaveBeenCalledOnce()
+	})
+
 	it("refuses an oversized image", async () => {
 		const service = fakeService()
 		const { invoke, event } = setup(service as unknown as DragOutService)

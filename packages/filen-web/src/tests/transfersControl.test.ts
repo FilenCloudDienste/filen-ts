@@ -20,6 +20,7 @@ const { desktopTransfers } = vi.hoisted(() => ({ desktopTransfers: { cancel: vi.
 
 vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ transfers: desktopTransfers }) }))
 
+import { DESKTOP_CALL_IDS_MAX } from "@filen/shared/desktop"
 import {
 	cancelUploadRuns,
 	cancelActiveTransfers,
@@ -519,6 +520,21 @@ describe("native transfers", () => {
 		expect(sdkCancel.mock.calls).toEqual([["w1"]])
 		expect(sdkPause.mock.calls).toEqual([["w1"]])
 		expect(useTransfersStore.getState().transfers.every(transfer => transfer.paused)).toBe(true)
+	})
+
+	it("more native rows than one call takes cancel and pause in several", () => {
+		const ids = Array.from({ length: DESKTOP_CALL_IDS_MAX + 1 }, (_, n) => `n${String(n)}`)
+		const parts = [ids.slice(0, DESKTOP_CALL_IDS_MAX), ids.slice(DESKTOP_CALL_IDS_MAX)]
+
+		useTransfersStore.setState({
+			transfers: ids.map(id => makeTransfer({ id, direction: "download", status: "downloading", native: true }))
+		})
+
+		cancelTransfers(ids)
+		setTransfersPaused(ids, true)
+
+		expect(desktopTransfers.cancel.mock.calls).toEqual(parts.map(part => [part]))
+		expect(desktopTransfers.setPaused.mock.calls).toEqual(parts.map(part => [part, true]))
 	})
 
 	it("an offline-store row cancels through the bridge but never pauses", () => {

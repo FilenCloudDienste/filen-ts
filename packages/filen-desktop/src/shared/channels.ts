@@ -1,13 +1,14 @@
-import type {
-	DesktopAssistant,
-	DesktopDrag,
-	DesktopFileProvider,
-	DesktopMounts,
-	DesktopOffline,
-	DesktopOpenInApp,
-	DesktopSessionRead,
-	DesktopSync,
-	DesktopTransfers
+import {
+	DESKTOP_CALL_IDS_MAX,
+	type DesktopAssistant,
+	type DesktopDrag,
+	type DesktopFileProvider,
+	type DesktopMounts,
+	type DesktopOffline,
+	type DesktopOpenInApp,
+	type DesktopSessionRead,
+	type DesktopSync,
+	type DesktopTransfers
 } from "@filen/shared/desktop"
 
 // IPC channel names shared by main and the preload; the renderer never sees them.
@@ -182,8 +183,14 @@ export const TRANSFERS_CALLS = [
 
 export type TransfersCall = (typeof TRANSFERS_CALLS)[number]
 
-// Items or ids one transfers call (and one host transfers op) may carry.
-export const TRANSFER_ITEMS_MAX = 10_000
+// Items or ids one host transfers or offline op may carry, and ids one call of the page.
+export const TRANSFER_ITEMS_MAX = DESKTOP_CALL_IDS_MAX
+
+// Items one download or mark of the page may carry, and their SDK values together: a whole selection, which main hands
+// to the host in as many ops as it needs.
+export const PAGE_ITEMS_MAX = 250_000
+
+export const PAGE_SDK_MAX_LENGTH = 256 * 1024 ** 2
 
 export function transfersChannel(call: TransfersCall): string {
 	return `transfers:call:${call}`

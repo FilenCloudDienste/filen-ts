@@ -75,6 +75,7 @@ import { parseEnvelope } from "@filen/shared/session"
 import { ubrnOf } from "@filen/shared/sdkShapes"
 import { applyNativeEvent, startNativeTransfersFeed, uploadParent } from "@/features/transfers/lib/nativeTransfers"
 import { nativeTransfersAvailable, startNativeDownloads } from "@/features/transfers/lib/nativeHost"
+import { errorLabel } from "@/lib/i18n/errorLabel"
 import { downloadItemOf, errorDtoOf, uploadParentOf } from "@/features/transfers/lib/nativeTransfers.logic"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { mockSharedFile, mockSharedRootDir } from "@/tests/fixtures/sdk"
@@ -437,13 +438,20 @@ describe("native transfers feed", () => {
 describe("errorDtoOf", () => {
 	it("labels local failures in the page's words and keeps SDK kinds", () => {
 		expect(errorDtoOf({ code: "interrupted" }).message).toBe("Stopped because the desktop app's background process quit.")
-		expect(errorDtoOf({ code: "unknown", kind: "Io", message: "boom" })).toEqual({
+		expect(errorDtoOf({ code: "unknown", kind: "Reqwest", message: "boom" })).toEqual({
 			species: "plain",
-			kind: "Io",
+			kind: "Reqwest",
 			label: "boom",
 			message: "boom"
 		})
 		expect(errorDtoOf({ code: "storageFull" }).kind).toBe("MaxStorageReached")
+	})
+
+	it("names the host's Io kind as the page does, so its text is translated", () => {
+		const dto = errorDtoOf({ code: "unknown", kind: "Io", message: "Device not configured (os error 6)" })
+
+		expect(dto.kind).toBe("IO")
+		expect(errorLabel(dto)).toBe("Could not read or write a file on this device.")
 	})
 })
 

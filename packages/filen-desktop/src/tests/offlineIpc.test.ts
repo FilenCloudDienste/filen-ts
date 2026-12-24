@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { registerOfflineIpc } from "../main/offline/ipc.ts"
 import type { OfflineService } from "../main/offline/service.ts"
 import type { IpcEvent } from "../main/pages.ts"
-import { CHANNELS, OFFLINE_CALLS, type OfflineCall, offlineChannel } from "../shared/channels.ts"
+import { CHANNELS, OFFLINE_CALLS, type OfflineCall, offlineChannel, PAGE_ITEMS_MAX, PAGE_SDK_MAX_LENGTH } from "../shared/channels.ts"
 import { fakeIpc } from "./ipcFakes.ts"
 
 const APP = "filen://app/"
@@ -11,6 +11,7 @@ const FILE_REF = { variant: "AnyFile.File", value: '{"uuid":"x"}' }
 const DIR_REF = { variant: "AnyDirWithContext.Normal.Dir", value: '{"uuid":"y"}' }
 const SHARED_DIR_REF = { variant: "AnyDirWithContext.Shared.Dir", value: '{"uuid":"s"}' }
 const ITEM = { uuid: "4f8e2c1a-3b5d-4e6f-8a9b-0c1d2e3f4a5b", kind: "file", ref: FILE_REF, name: "a.txt", size: 10, parent: null }
+const LONG_ITEM = { ...ITEM, ref: { ...FILE_REF, value: "x".repeat(8192) } }
 const REFUSED = "invalid offline payload"
 
 function setup(senderUrl = APP) {
@@ -96,19 +97,34 @@ describe("offline ipc", () => {
 		await expect(
 			invoke(
 				"mark",
-				Array.from({ length: 10_001 }, () => ITEM)
+				Array.from({ length: PAGE_ITEMS_MAX + 1 }, () => ITEM)
 			)
 		).rejects.toThrow(REFUSED)
-		// SDK values of more than 16 MiB together.
+		// SDK values past what one page call takes together.
 		await expect(
 			invoke(
 				"mark",
-				Array.from({ length: 2100 }, () => ({ ...ITEM, ref: { ...FILE_REF, value: "x".repeat(8192) } }))
+				Array.from({ length: PAGE_SDK_MAX_LENGTH / 8192 + 1 }, () => LONG_ITEM)
 			)
 		).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", ITEM)).rejects.toThrow(REFUSED)
 		await expect(invoke("mark", [ITEM], 1)).rejects.toThrow(REFUSED)
 		expect(service.mark).not.toHaveBeenCalled()
+	})
+
+	it("mark takes more items, and more SDK values, than one host call", async () => {
+		const { invoke, service } = setup()
+
+		await invoke(
+			"mark",
+			Array.from({ length: 10_001 }, () => ITEM)
+		)
+		await invoke(
+			"mark",
+			Array.from({ length: 2100 }, () => LONG_ITEM)
+		)
+
+		expect(service.mark).toHaveBeenCalledTimes(2)
 	})
 
 	it("unmark refuses non-uuids", async () => {

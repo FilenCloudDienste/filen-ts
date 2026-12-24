@@ -1279,6 +1279,33 @@ describe("transfers service: reveal, open, uploads, directory pref", () => {
 		expect(service.active()).toBe(0)
 	})
 
+	it("more items than one host call takes start behind one dialog, and a failed second call cancels every started row", async () => {
+		const { service, answers, dialogs, supervisor, startCalls } = setup()
+		const items = Array.from({ length: 2 * TRANSFER_ITEMS_MAX + 1 }, (_, n) => ({ ...fileItem(), name: `${String(n)}.txt` }))
+		let calls = 0
+
+		started(
+			await service.startDownload({ items: items.slice(0, TRANSFER_ITEMS_MAX + 1), destination: { kind: "prefs" }, origin: "page" })
+		)
+
+		expect(dialogs.open).toHaveBeenCalledOnce()
+		expect(startCalls().map(call => call.specs.length)).toEqual([TRANSFER_ITEMS_MAX, 1])
+
+		supervisor.callTransfers.mockClear()
+		answers.transfersStart = () => Promise.resolve(++calls < 3 ? { ok: true, value: null } : { ok: false, error: { code: "unknown" } })
+
+		expect(await service.startDownload({ items, destination: { kind: "prefs" }, origin: "page" })).toEqual({
+			ok: false,
+			error: { code: "unknown" }
+		})
+		// The host takes as many ids in one cancel.
+		expect(supervisor.callTransfersIfRunning.mock.calls).toEqual(
+			startCalls()
+				.slice(0, 2)
+				.map(call => ["transfersCancel", { ids: call.specs.map(spec => spec.id) }, "1"])
+		)
+	})
+
 	it("logs an upload's start and its settle with the local path", async () => {
 		const { service, log, disk, host } = setup()
 		const local = path.resolve("up", "a.txt")
@@ -1641,6 +1668,20 @@ describe("transfers service: external rows", () => {
 			["transfersPause", { ids: [own], paused: true }, "1"],
 			["transfersCancel", { ids: [own] }, "1"]
 		])
+	})
+
+	it("external rows are acked in parts, each a host exit then interrupts", () => {
+		const { service, page, sent } = setup()
+		const external = service.startExternal({ userId: "1", origin: "offline", rows: ROWS, cancel: vi.fn() })
+		const [file = "", dir = ""] = external.ids
+
+		service.subscribe(page, true)
+		service.hostChanged({ state: "running" }, 1)
+		external.acked([file])
+		service.hostChanged({ state: "off" }, 1)
+
+		expect(sent.at(-1)).toEqual([{ t: "settled", id: file, outcome: "error", error: { code: "interrupted" } }])
+		expect(service.list().map(row => row.id)).toEqual([dir])
 	})
 
 	it("a failed external start ends its rows with the error", () => {

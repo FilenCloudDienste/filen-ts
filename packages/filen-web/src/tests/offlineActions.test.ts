@@ -1,13 +1,14 @@
 // What the item and bulk menus mark for the desktop app's offline store, and how a mark's failure shows.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient, onlineManager } from "@tanstack/react-query"
-import type { DesktopOfflineMarkItem } from "@filen/shared/desktop"
+import { DESKTOP_CALL_IDS_MAX, type DesktopOfflineMarkItem } from "@filen/shared/desktop"
 import { stringifyEnvelope } from "@filen/shared/session"
 import type { UuidStr } from "@filen/sdk-rs"
 
 const mocks = vi.hoisted(() => ({
 	mark: vi.fn(),
 	unmark: vi.fn(),
+	retry: vi.fn(),
 	toastError: vi.fn(),
 	marks: { files: new Set<string>(), directories: new Set<string>(), roots: new Set<string>() },
 	getFile: vi.fn(),
@@ -18,7 +19,7 @@ vi.mock("@/lib/sdk/client", () => ({ sdkApi: { getFile: mocks.getFile, getDirect
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn(), dismiss: vi.fn() } }))
-vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ offline: { mark: mocks.mark, unmark: mocks.unmark } }) }))
+vi.mock("@/lib/desktop", () => ({ desktopBridge: () => ({ offline: { mark: mocks.mark, unmark: mocks.unmark, retry: mocks.retry } }) }))
 vi.mock("@/features/offline/lib/offlineStore", () => ({ offlineMarks: () => mocks.marks }))
 
 import "@/lib/i18n"
@@ -31,6 +32,7 @@ import {
 	offlineMarkItemOf,
 	offlineMarkLookup,
 	offlineMarkState,
+	retryOffline,
 	runOfflineAction,
 	unmarkOffline
 } from "@/features/offline/lib/offlineActions"
@@ -323,6 +325,26 @@ describe("markOffline / unmarkOffline", () => {
 
 		expect(mocks.mark).not.toHaveBeenCalled()
 		expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
+	})
+
+	it("more items than one call takes are removed or re-checked in several, up to the first failure", async () => {
+		const uuids = Array.from({ length: 2 * DESKTOP_CALL_IDS_MAX + 1 }, (_, n) => String(n))
+		const parts = [
+			uuids.slice(0, DESKTOP_CALL_IDS_MAX),
+			uuids.slice(DESKTOP_CALL_IDS_MAX, 2 * DESKTOP_CALL_IDS_MAX),
+			uuids.slice(2 * DESKTOP_CALL_IDS_MAX)
+		]
+
+		await unmarkOffline(uuids)
+
+		expect(mocks.unmark.mock.calls).toEqual(parts.map(part => [part]))
+		expect(mocks.toastError).not.toHaveBeenCalled()
+
+		mocks.retry.mockResolvedValueOnce({ ok: true, value: null }).mockResolvedValue({ ok: false, error: { code: "localFull" } })
+		await retryOffline(uuids)
+
+		expect(mocks.retry.mock.calls).toEqual(parts.slice(0, 2).map(part => [part]))
+		expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith("The disk is full.", expect.anything())
 	})
 
 	it("a removal runs offline and shows its failure", async () => {

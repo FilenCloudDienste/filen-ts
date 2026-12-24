@@ -1529,6 +1529,20 @@ export type DesktopDownloadDirectoryChoice = { status: "canceled" } | { status: 
 // "hostDown": the host failed, so no turn can be had until it runs again (the page then caps its own client).
 export type DesktopFileTurn = "held" | "released" | "unsupported" | "hostDown"
 
+// Ids or uuids one call of `transfers` or `offline` takes; more go in several.
+export const DESKTOP_CALL_IDS_MAX = 10_000
+
+// `ids` in parts of one call each.
+export function desktopIdParts(ids: readonly string[]): string[][] {
+	const parts: string[][] = []
+
+	for (let at = 0; at < ids.length; at += DESKTOP_CALL_IDS_MAX) {
+		parts.push(ids.slice(at, at + DESKTOP_CALL_IDS_MAX))
+	}
+
+	return parts
+}
+
 export interface DesktopTransfers {
 	// To the download directory pref when set, else a save dialog (one file) or a directory picker. `ask`: always the
 	// directory picker ("Download to…").

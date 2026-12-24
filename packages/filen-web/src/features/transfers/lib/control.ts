@@ -1,4 +1,5 @@
 import { isJobRunning } from "@filen/shared"
+import { desktopIdParts } from "@filen/shared/desktop"
 import { sdkApi } from "@/lib/sdk/client"
 import { desktopBridge } from "@/lib/desktop"
 import { cancelSwDownload, notePickedFileCancel, notePickedFilePaused } from "@/features/drive/lib/saveDownload"
@@ -67,8 +68,8 @@ export function requestJobCancel(jobId: string, mode: JobStopMode): void {
 // worker-side abort. The in-flight runUpload/runDownload catch does the actual store settle+remove once
 // the worker call rejects with "Cancelled"; this only triggers that rejection. A directory upload's row
 // stops its whole run: marked first, so none of its files starts, then its files in flight abort through the
-// run's one stop (sdk.worker.ts's uploadFile). The desktop app's native transfers stop in its host, all in one call;
-// their rows end through its events.
+// run's one stop (sdk.worker.ts's uploadFile). The desktop app's native transfers stop in its host, in as few calls as it
+// takes; their rows end through its events.
 export function cancelTransfers(ids: readonly string[]): void {
 	const { transfers, cancelUploadBatches } = useTransfersStore.getState()
 	const runs = new Set<string>()
@@ -84,8 +85,8 @@ export function cancelTransfers(ids: readonly string[]): void {
 		}
 	}
 
-	if (native.length > 0) {
-		desktopBridge()?.transfers.cancel(native)
+	for (const part of desktopIdParts(native)) {
+		desktopBridge()?.transfers.cancel(part)
 	}
 
 	if (runs.size > 0) {
@@ -182,8 +183,8 @@ export function setTransfersPaused(ids: readonly string[], paused: boolean): voi
 		eligible.add(id)
 	}
 
-	if (native.length > 0) {
-		desktopBridge()?.transfers.setPaused(native, paused)
+	for (const part of desktopIdParts(native)) {
+		desktopBridge()?.transfers.setPaused(part, paused)
 	}
 
 	// Nothing eligible leaves the store untouched, so its subscribers hear nothing.
