@@ -114,6 +114,16 @@ export function insertSheetBefore(model: SheetGridModel, name: string): Promise<
 	return addSheetAndShow(model, index < 0 ? { type: "sheet.add", name } : { type: "sheet.add", name, index })
 }
 
+// How far the tab bar scrolls to show all of a tab, both as laid out now: 0 when it does. A tab wider than the bar
+// shows its start.
+export function revealDelta(bar: { left: number; right: number }, tab: { left: number; right: number }): number {
+	if (tab.left < bar.left) {
+		return tab.left - bar.left
+	}
+
+	return tab.right > bar.right ? Math.min(tab.right - bar.right, tab.left - bar.left) : 0
+}
+
 // Where a tab dragged over the bar would land: before or after the tab `sheet`.
 export interface TabDrop {
 	readonly sheet: SheetId

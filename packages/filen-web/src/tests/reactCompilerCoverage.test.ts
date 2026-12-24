@@ -988,6 +988,7 @@ describe("React Compiler coverage of the spreadsheet grid and its shell", () => 
 		["src/features/spreadsheet/hooks/useGridFields.ts", "useGridFields"],
 		["src/features/spreadsheet/toolbar/ribbonRelay.ts", "useRibbonRelay"],
 		["src/features/spreadsheet/tabs/sheetTabs.tsx", "SheetTabs"],
+		["src/features/spreadsheet/tabs/useTabInView.ts", "useTabInView"],
 		["src/features/spreadsheet/components/sheetStatusBar.tsx", "SheetStatusBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "SheetFormulaBar"],
 		["src/features/spreadsheet/components/sheetFormulaBar.tsx", "NameBox"],

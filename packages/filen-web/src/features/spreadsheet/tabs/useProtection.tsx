@@ -6,6 +6,7 @@ import { sheetPasswordCheck, type SheetPasswordHash } from "@filen/office/core/x
 import { hashProtectionPassword, verifyProtectionPassword } from "@filen/office/dom"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { log } from "@/lib/log"
+import { useKeptWhileClosing } from "@/lib/useKeptWhileClosing"
 import { DocxPasswordPrompt, type PasswordVerdict } from "@/features/preview/components/docxPasswordPrompt"
 import { ProtectDialog, type ProtectRequest } from "@/features/spreadsheet/tabs/protectDialog"
 
@@ -57,6 +58,9 @@ export function useProtection(model: SheetGridModel): {
 	const [protecting, setProtecting] = useState<ProtectionTarget | null>(null)
 	const [unprotecting, setUnprotecting] = useState<{ target: ProtectionTarget; hash: SheetPasswordHash } | null>(null)
 	const [pending, setPending] = useState(false)
+	// Each dialog keeps its target's words through its exit animation; what it runs reads the live state.
+	const { kept: shownProtecting } = useKeptWhileClosing(protecting)
+	const { kept: shownUnprotecting } = useKeptWhileClosing(unprotecting?.target ?? null)
 
 	function send(command: SheetCommand): Promise<void> {
 		void model.intent()
@@ -138,7 +142,7 @@ export function useProtection(model: SheetGridModel): {
 			<ProtectDialog
 				open={protecting !== null}
 				pending={pending}
-				workbook={protecting === "workbook"}
+				workbook={shownProtecting === "workbook"}
 				onOpenChange={open => {
 					if (!open) {
 						setProtecting(null)
@@ -162,7 +166,7 @@ export function useProtection(model: SheetGridModel): {
 			/>
 			<DocxPasswordPrompt
 				open={unprotecting !== null}
-				title={t(unprotecting?.target === "workbook" ? "previewSheetUnprotectWorkbookTitle" : "previewSheetUnprotectTitle")}
+				title={t(shownUnprotecting === "workbook" ? "previewSheetUnprotectWorkbookTitle" : "previewSheetUnprotectTitle")}
 				body={t("previewSheetUnprotectBody")}
 				wrongMessage={t("previewSheetWrongPassword")}
 				label={t("previewSheetUnprotectPassword")}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { webcrypto } from "node:crypto"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { SheetCommand } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
@@ -675,5 +675,297 @@ describe("the sheet tabs grouped", () => {
 			expect(shownName(model)).toBe("Three")
 		})
 		expect(model.getSnapshot().group).toEqual([])
+	})
+})
+
+// jsdom lays nothing out: tabs 100 wide in a bar 300 wide, the active one 20 wider by its menu button.
+describe("the active sheet's tab", () => {
+	const TAB = 100
+	const MENU = 20
+	const BAR = 300
+
+	beforeEach(() => {
+		vi.stubGlobal("crypto", webcrypto)
+		vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+			const list = this.closest("[role=tablist]")
+
+			if (list === null) {
+				return new DOMRect()
+			}
+
+			if (this === list) {
+				return new DOMRect(50, 0, BAR, 28)
+			}
+
+			const wrappers = [...list.children]
+			const index = wrappers.findIndex(wrapper => wrapper.contains(this))
+			const active = wrappers.findIndex(wrapper => wrapper.querySelector("[aria-selected=true]") !== null)
+			const left = 50 - list.scrollLeft + index * TAB + (index > active ? MENU : 0)
+
+			return new DOMRect(left, 0, TAB + (index === active && this === wrappers[index] ? MENU : 0), 28)
+		})
+		vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(BAR)
+		vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+			return Math.max(BAR, this.children.length * TAB + MENU)
+		})
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+		vi.restoreAllMocks()
+	})
+
+	async function openedWith(count: number, active = 0): Promise<SheetGridModel> {
+		const model = await openGrid(
+			await workbook(Array.from({ length: count }, (_, index) => ({ name: `S${String(index + 1)}`, rows: [["a"]] }))),
+			"xlsx"
+		)
+
+		model.setSheet(model.getSnapshot().sheets[active]?.id ?? 0)
+
+		return model
+	}
+
+	function id(model: SheetGridModel, index: number): number {
+		return model.getSnapshot().sheets[index]?.id ?? 0
+	}
+
+	// A pointer's click on a tab, its sheet shown once the entry being typed is dealt with.
+	async function click(name: string, detail = 1): Promise<void> {
+		await act(async () => {
+			fireEvent.click(screen.getByRole("tab", { name }), { detail })
+			await vi.advanceTimersByTimeAsync(0)
+		})
+		expect(screen.getByRole("tab", { name }).getAttribute("aria-selected")).toBe("true")
+	}
+
+	function bar(): HTMLElement {
+		return screen.getByRole("tablist")
+	}
+
+	it("is in view, its menu button too, when the workbook opens on a far sheet", async () => {
+		show(await openedWith(8, 7))
+		expect(bar().scrollLeft).toBe(8 * TAB + MENU - BAR)
+	})
+
+	it("comes into view when another sheet is shown, without taking focus, and only as far as it must", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		expect(bar().scrollLeft).toBe(0)
+
+		act(() => {
+			model.setSheet(id(model, 5))
+		})
+		expect(bar().scrollLeft).toBe(6 * TAB + MENU - BAR)
+		expect(document.activeElement).toBe(document.body)
+
+		// In view already.
+		act(() => {
+			model.setSheet(id(model, 4))
+		})
+		expect(bar().scrollLeft).toBe(6 * TAB + MENU - BAR)
+
+		act(() => {
+			model.setSheet(id(model, 1))
+		})
+		expect(bar().scrollLeft).toBe(TAB)
+	})
+
+	it("comes into view for a sheet added from the bar", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		fireEvent.click(screen.getByRole("button", { name: /add sheet|previewSpreadsheetAddSheet/i }))
+		await waitFor(() => {
+			expect(names(model)).toHaveLength(9)
+			expect(model.getSnapshot().sheet).toBe(id(model, 8))
+		})
+		expect(bar().scrollLeft).toBe(9 * TAB + MENU - BAR)
+	})
+
+	it("comes into view once a sheet shown before its tab is there gets one", async () => {
+		const model = await openedWith(8)
+		const last = id(model, 7)
+
+		await act(async () => {
+			await model.command({ type: "sheet.state", sheet: last, state: "hidden" })
+		})
+		show(model)
+		act(() => {
+			model.setSheet(last)
+		})
+		expect(bar().scrollLeft).toBe(0)
+
+		await act(async () => {
+			await model.command({ type: "sheet.state", sheet: last, state: "visible" })
+		})
+		expect(bar().scrollLeft).toBe(8 * TAB + MENU - BAR)
+	})
+
+	it("is followed when its sheet moves, and leaves the user's scrolling alone on a rename", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		await act(async () => {
+			await model.command({ type: "sheet.move", sheet: id(model, 0), to: 7 })
+		})
+		expect(names(model)[7]).toBe("S1")
+		expect(bar().scrollLeft).toBe(8 * TAB + MENU - BAR)
+
+		bar().scrollLeft = 0
+		await act(async () => {
+			await model.command({ type: "sheet.rename", sheet: id(model, 7), name: "Renamed" })
+		})
+		expect(screen.getByRole("tab", { name: "Renamed" })).toBeTruthy()
+		expect(bar().scrollLeft).toBe(0)
+	})
+
+	it("stays where the user scrolled away from it while sheets before it go", async () => {
+		const model = await openedWith(10, 9)
+
+		show(model)
+		bar().scrollLeft = 0
+
+		for (const name of ["S2", "S3"]) {
+			tabMenu(name)
+			await choose("previewSheetHide")
+			await waitFor(() => {
+				expect(names(model)).not.toContain(name)
+			})
+			expect(bar().scrollLeft).toBe(0)
+		}
+
+		// Moved itself, it is followed.
+		await act(async () => {
+			await model.command({ type: "sheet.move", sheet: id(model, 9), to: 8 })
+		})
+		expect(bar().scrollLeft).toBe(7 * TAB + MENU - BAR)
+	})
+
+	it("stays in view when the sheet shown before it is hidden from under it", async () => {
+		const model = await openedWith(12, 2)
+
+		show(model)
+		bar().scrollLeft = 500
+		act(() => {
+			requestSheetTab(model, "hide")
+		})
+		await waitFor(() => {
+			expect(names(model)).toHaveLength(11)
+		})
+		expect(model.getSnapshot().sheet).toBe(id(model, 3))
+		expect(bar().scrollLeft).toBe(2 * TAB)
+	})
+
+	it("comes into view after a click only once a second click could no longer make it a double click", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		vi.useFakeTimers()
+		await click("S3")
+		act(() => {
+			vi.advanceTimersByTime(400)
+		})
+		expect(bar().scrollLeft).toBe(0)
+
+		act(() => {
+			vi.advanceTimersByTime(200)
+		})
+		expect(bar().scrollLeft).toBe(3 * TAB + MENU - BAR)
+	})
+
+	it("comes into view at once when another sheet is shown right after a click, or a key presses its tab", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		vi.useFakeTimers()
+		await click("S3")
+		act(() => {
+			model.setSheet(id(model, 5))
+		})
+		expect(bar().scrollLeft).toBe(6 * TAB + MENU - BAR)
+
+		await click("S8", 0)
+		expect(bar().scrollLeft).toBe(8 * TAB + MENU - BAR)
+	})
+
+	it("does not take back a scroll made right after the click", async () => {
+		const model = await openedWith(8)
+
+		show(model)
+		vi.useFakeTimers()
+		await click("S3")
+		bar().scrollLeft = 400
+		act(() => {
+			vi.advanceTimersByTime(1000)
+		})
+		expect(bar().scrollLeft).toBe(400)
+	})
+})
+
+describe("the protection dialogs closing", () => {
+	beforeEach(() => {
+		vi.stubGlobal("crypto", webcrypto)
+
+		// An exit animation that never ends holds the closing dialog on screen.
+		const never = new Promise<never>(() => undefined)
+
+		Object.defineProperty(Element.prototype, "getAnimations", {
+			configurable: true,
+			value: () => [{ finished: never, pending: false, playState: "running" }]
+		})
+	})
+
+	afterEach(() => {
+		Reflect.deleteProperty(Element.prototype, "getAnimations")
+	})
+
+	async function closing(): Promise<HTMLElement> {
+		return await waitFor(() => {
+			const dialog = document.querySelector<HTMLElement>("[role=dialog][data-closed]")
+
+			if (dialog === null) {
+				throw new Error("no dialog is closing")
+			}
+
+			return dialog
+		})
+	}
+
+	function heading(dialog: HTMLElement): string {
+		return dialog.querySelector("h2")?.textContent ?? ""
+	}
+
+	it("keep Protect workbook's words, with no sheet actions to allow", async () => {
+		show(await opened())
+		tabMenu("One")
+		await choose("previewSheetProtectWorkbook")
+		await screen.findByLabelText(label("previewSheetProtectPassword"))
+		fireEvent.click(screen.getByRole("button", { name: /cancel$/i }))
+
+		const dialog = await closing()
+
+		expect(heading(dialog)).toMatch(label("previewSheetProtectWorkbookTitle"))
+		expect(dialog.querySelectorAll("input[type=checkbox]")).toHaveLength(0)
+	})
+
+	it("keep Unprotect workbook's title", async () => {
+		const model = await opened()
+
+		void model.intent()
+		await model.command({
+			type: "workbook.protect",
+			structure: true,
+			windows: false,
+			hash: { algorithmName: "SHA-512", hashValue: `${"A".repeat(86)}==`, saltValue: "AAAAAAAAAAAAAAAAAAAAAA==", spinCount: 1 }
+		})
+		show(model)
+		await settled()
+		tabMenu("One")
+		await choose("previewSheetUnprotectWorkbook")
+		await screen.findByLabelText(label("previewSheetUnprotectPassword"))
+		fireEvent.click(screen.getByRole("button", { name: /cancel$/i }))
+		expect(heading(await closing())).toMatch(label("previewSheetUnprotectWorkbookTitle"))
 	})
 })

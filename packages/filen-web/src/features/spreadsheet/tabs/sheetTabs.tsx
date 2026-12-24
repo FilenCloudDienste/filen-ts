@@ -1,5 +1,5 @@
 import { isImeKeydown } from "@filen/shared/keymap"
-import { useEffect, useState, type ComponentType, type DragEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ComponentType, type DragEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { CheckIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
@@ -47,6 +47,7 @@ import {
 	type TabDrop
 } from "@/features/spreadsheet/tabs/sheetTabs.logic"
 import { useProtection } from "@/features/spreadsheet/tabs/useProtection"
+import { useTabInView } from "@/features/spreadsheet/tabs/useTabInView"
 import { useSheetTabRequests } from "@/features/spreadsheet/tabs/tabRequests"
 import { workbookStructureLocks } from "@/features/spreadsheet/lib/modelStore"
 
@@ -125,6 +126,8 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 		0,
 		shown.findIndex(sheet => sheet.id === grid.sheet)
 	)
+	const tabListRef = useRef<HTMLDivElement | null>(null)
+	const tabClicked = useTabInView(tabListRef, shown, grid.sheet)
 	const locked = useStructureLocked(grid, canEdit)
 	const structure = canEdit && !locked
 	const protection = useProtection(model)
@@ -454,6 +457,7 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 				</TooltipIconButton>
 			) : null}
 			<div
+				ref={tabListRef}
 				role="tablist"
 				aria-label={t("previewSpreadsheetSheets")}
 				className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
@@ -590,6 +594,11 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 												}
 											}}
 											onClick={event => {
+												// A key's press counts no clicks.
+												if (event.detail > 0) {
+													tabClicked(sheet.id)
+												}
+
 												clickTab(sheet.id, event)
 											}}
 											onDoubleClick={() => {
