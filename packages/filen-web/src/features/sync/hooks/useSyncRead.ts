@@ -17,8 +17,9 @@ export interface SyncRead<T> {
 }
 
 // One sync read (held deletions, a dry run, the ignore rules) for as long as the component shows it. `key` names
-// what is read; a new key reads again, null reads nothing. Held in the component only: the shell is the source.
-export function useSyncRead<T>(key: string | null, load: () => Promise<DesktopSyncResult<T>>): SyncRead<T> {
+// what is read; a new key starts over, null reads nothing. A new `version` of the same reads it again, showing the old
+// data until it lands; a failure drops it. Held in the component only: the shell is the source.
+export function useSyncRead<T>(key: string | null, load: () => Promise<DesktopSyncResult<T>>, version = ""): SyncRead<T> {
 	const [state, setState] = useState<ReadState<T>>({ key, data: undefined, error: null, generation: 0 })
 
 	// Reset in render (react.dev's "adjusting state when a prop changes"), not an effect.
@@ -54,7 +55,7 @@ export function useSyncRead<T>(key: string | null, load: () => Promise<DesktopSy
 		return () => {
 			cancelled = true
 		}
-	}, [key, generation])
+	}, [key, version, generation])
 
 	return {
 		data: state.data,

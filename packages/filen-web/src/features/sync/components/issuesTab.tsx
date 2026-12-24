@@ -181,20 +181,35 @@ function ResolveAll({
 	)
 }
 
-// Conflicts a page at a time, each with the resolutions that can clear it, and all of them at once. The list reads
-// again when the count changes; a resolved row hides at once, before the overview catches up.
+// A listed conflict with the number of the read that listed it.
+type ListedConflict = DesktopSyncHeldConflict & { read: number }
+
+// Conflicts a page at a time, each with the resolutions that can clear it, and all of them at once. The list is read
+// again in place when the count changes; a resolved row hides at once, before the overview catches up.
 function ConflictsSection({ pairId, count }: { pairId: string; count: number }) {
 	const { t } = useTranslation("sync")
-	const key = `${pairId}:${String(count)}`
-	const paged = usePagedEntries<DesktopSyncHeldConflict>(key, (offset, limit) => syncApi().conflicts(pairId, offset, limit))
-	const resolved = useHidden(key)
+	// Counts the reads started.
+	const reads = useRef(0)
+	const paged = usePagedEntries<ListedConflict>(
+		pairId,
+		async (offset, limit) => {
+			const read = ++reads.current
+			const result = await syncApi().conflicts(pairId, offset, limit)
+
+			return result.ok
+				? { ok: true, value: { ...result.value, entries: result.value.entries.map(conflict => ({ ...conflict, read })) } }
+				: result
+		},
+		String(count)
+	)
+	// Each resolved path with the last read started by then: that one and those before it may still list the path, one
+	// started later lists it only when it conflicts again.
+	const [resolved, setResolved] = useState<ReadonlyMap<string, number>>(() => new Map())
 	const [resolving, setResolving] = useState<string | null>(null)
 	const [resolvingAll, setResolvingAll] = useState(false)
-	const shown = paged.entries.filter(conflict => !resolved.hidden.has(conflict.relPath))
+	const shown = paged.entries.filter(conflict => conflict.read > (resolved.get(conflict.relPath) ?? 0))
 
 	async function resolve(relPath: string, resolution: DesktopSyncResolution): Promise<void> {
-		const readKey = key
-
 		setResolving(relPath)
 
 		const done = await runSyncAction(() => syncApi().resolveConflict(pairId, relPath, resolution))
@@ -202,7 +217,9 @@ function ConflictsSection({ pairId, count }: { pairId: string; count: number }) 
 		setResolving(null)
 
 		if (done !== null) {
-			resolved.hide(readKey, relPath)
+			const read = reads.current
+
+			setResolved(previous => new Map(previous).set(relPath, read))
 
 			const message = conflictResolvedToast(resolution, done.value)
 
@@ -325,21 +342,25 @@ type HeldDecision = keyof typeof HELD_DECISIONS
 
 // The deletions the last pass held back, and the approval or restoration of exactly those (the shell's pass token).
 // A paused pair runs no pass, so the decision waits for the resume and the same list stays. `outcome`: what became of the
-// last decision on what is still held, when it was not carried out whole.
+// last decision on what is still held, when it was not carried out whole. Read again in place after each pass, which can
+// hold as many for another reason, or others, under another token.
 function HeldSection({
 	pairId,
 	count,
 	paused,
+	lastSyncedAt,
 	outcome
 }: {
 	pairId: string
 	count: number
 	paused: boolean
+	lastSyncedAt: number | null
 	outcome: DesktopSyncDeletionDecision | null
 }) {
 	const { t } = useTranslation(["sync", "common"])
-	const read = useSyncRead(`${pairId}:${String(count)}`, () => syncApi().heldDeletions(pairId))
-	const [confirming, setConfirming] = useState(false)
+	const read = useSyncRead(`${pairId}:${String(count)}`, () => syncApi().heldDeletions(pairId), String(lastSyncedAt))
+	// The token of the deletions being confirmed; null while no confirmation is open.
+	const [confirming, setConfirming] = useState<string | null>(null)
 	// Kept while the dialog closes, so its text stays.
 	const [choice, setChoice] = useState<HeldDecision>("approve")
 	const [deciding, setDeciding] = useState(false)
@@ -348,17 +369,28 @@ function HeldSection({
 	const held = read.data
 	const token = held?.passToken ?? null
 	const waiting = token !== null && decided?.token === token ? decided.decision : null
+
+	// Other deletions than the ones confirmed are held now, or none are known: the confirmation closes, as it would decide
+	// on what it was not opened for.
+	if (confirming !== null && confirming !== token) {
+		setConfirming(null)
+	}
+
 	const empty = token === null || held === undefined || held.total === 0 || waiting !== null
 
+	// Decides on the deletions confirmed, never on newer ones: a closing dialog still takes clicks, and by then
+	// `confirming` is null.
 	async function decide(decision: HeldDecision): Promise<void> {
-		if (token === null) {
+		const confirmed = confirming
+
+		if (confirmed === null) {
 			return
 		}
 
 		setDeciding(true)
 
 		const done = await runSyncAction(() =>
-			decision === "approve" ? syncApi().approveDeletions(pairId, token) : syncApi().restoreDeletions(pairId, token)
+			decision === "approve" ? syncApi().approveDeletions(pairId, confirmed) : syncApi().restoreDeletions(pairId, confirmed)
 		)
 
 		setDeciding(false)
@@ -367,12 +399,12 @@ function HeldSection({
 			return
 		}
 
-		setConfirming(false)
+		setConfirming(null)
 
 		const notes = HELD_DECISIONS[decision]
 
 		if (paused) {
-			setDecided({ token, decision })
+			setDecided({ token: confirmed, decision })
 			toast.info(t(notes.paused))
 
 			return
@@ -410,7 +442,7 @@ function HeldSection({
 						disabled={empty || !canRestoreHeld(held.reason)}
 						onClick={() => {
 							setChoice("restore")
-							setConfirming(true)
+							setConfirming(token)
 						}}
 					>
 						{t("heldRestore")}
@@ -420,7 +452,7 @@ function HeldSection({
 						disabled={empty}
 						onClick={() => {
 							setChoice("approve")
-							setConfirming(true)
+							setConfirming(token)
 						}}
 					>
 						{t("heldApprove")}
@@ -428,14 +460,16 @@ function HeldSection({
 				</SettingsBlock>
 			</SettingsGroup>
 			<ConfirmDialog
-				open={confirming}
+				open={confirming !== null}
 				pending={deciding}
 				title={t(HELD_DECISIONS[choice].title)}
 				body={t(HELD_DECISIONS[choice].body, { count: held?.total ?? 0 })}
 				confirmLabel={t(HELD_DECISIONS[choice].label)}
 				cancelLabel={t("common:cancel")}
 				destructive={HELD_DECISIONS[choice].destructive}
-				onOpenChange={setConfirming}
+				onOpenChange={open => {
+					setConfirming(open ? token : null)
+				}}
 				onConfirm={() => {
 					void decide(choice)
 				}}
@@ -812,6 +846,7 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 			) : null}
 			{issues.conflicts > 0 ? (
 				<ConflictsSection
+					key={pairId}
 					pairId={pairId}
 					count={issues.conflicts}
 				/>
@@ -821,6 +856,7 @@ export function IssuesTab({ pairId }: { pairId: string }) {
 					pairId={pairId}
 					count={issues.heldDeletions}
 					paused={issues.paused}
+					lastSyncedAt={issues.lastSyncedAt}
 					outcome={issues.deletionDecision}
 				/>
 			) : null}

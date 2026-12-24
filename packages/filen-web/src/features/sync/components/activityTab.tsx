@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next"
 import { useShallow } from "zustand/shallow"
 import { ArrowDownIcon, ArrowUpIcon, CircleAlertIcon, CircleCheckIcon, HistoryIcon, TriangleAlertIcon } from "lucide-react"
 import type { DesktopSyncActivity, DesktopSyncActivityKind } from "@filen/shared/desktop"
-import { cn, formatBytes } from "@filen/shared"
+import { cn, formatBytesFixed } from "@filen/shared"
 import { log } from "@/lib/log"
 import { formatRelativeTime } from "@/lib/relativeTime"
 import { useNowMinute } from "@/lib/useNowMinute"
@@ -72,6 +72,9 @@ function NowSyncing({ pairId }: { pairId: string }) {
 			<ul className="flex flex-col">
 				{transfers.map(transfer => {
 					const Icon = transfer.direction === "upload" ? ArrowUpIcon : ArrowDownIcon
+					const figures = `${formatBytesFixed(transfer.bytes)} / ${formatBytesFixed(transfer.total)}`
+					const detail =
+						transfer.retry === undefined ? figures : `${tTransfers(retryStatusLabelKey(transfer.retry))} · ${figures}`
 
 					return (
 						<li
@@ -82,21 +85,25 @@ function NowSyncing({ pairId }: { pairId: string }) {
 								relPath={transfer.relPath}
 								directory={false}
 							/>
-							<span
-								title={transfer.relPath}
-								className="min-w-0 flex-1 truncate"
-							>
-								{pathBasename(transfer.relPath)}
-							</span>
+							<div className="flex min-w-0 flex-1 flex-col">
+								<span
+									title={transfer.relPath}
+									className="truncate"
+								>
+									{pathBasename(transfer.relPath)}
+								</span>
+								<span
+									title={detail}
+									className="truncate text-xs text-muted-foreground tabular-nums"
+								>
+									{detail}
+								</span>
+							</div>
 							<span className={PARENT_COLUMN_CLASS}>{pathParent(transfer.relPath)}</span>
 							<Icon
 								aria-hidden="true"
 								className={cn("size-3.5 shrink-0", transfer.retry === undefined ? "text-primary" : "text-muted-foreground")}
 							/>
-							<span className={TRAILING_COLUMN_CLASS}>
-								{transfer.retry === undefined ? null : `${tTransfers(retryStatusLabelKey(transfer.retry))} · `}
-								{`${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}`}
-							</span>
 						</li>
 					)
 				})}
