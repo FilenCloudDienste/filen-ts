@@ -12,7 +12,8 @@ export interface FontExtents {
 
 export interface TextMeasurer {
 	// Whether measure() honours kerning: false. Without it (WebKit's canvas always kerns) unkerned widths
-	// are summed per character, which equals the font's advance widths.
+	// are summed per character, which equals the font's advance widths unless the text shapes in context:
+	// joining scripts, marks and emoji sequences are measured as whole runs within the sum.
 	readonly kerningControl: boolean
 	// Advance widths in px of texts[0, count) drawn with `font` (CSS font shorthand), written to widths.
 	measure(font: string, kerning: boolean, texts: readonly string[], count: number, widths: Float64Array): void
@@ -144,7 +145,8 @@ export class MeasureCache {
 	private readonly fontIds = new Map<string, number>()
 	private fontNames: string[] = []
 	private fontKerning: boolean[] = []
-	// Per font: sum per-character widths instead of measuring whole strings.
+	// Per font: sum the widths of single characters and shaped runs instead of measuring whole strings
+	// (see runEnd).
 	private fontSummed: boolean[] = []
 
 	// Lookups try the current generation, then the previous one (hits are promoted); a full current
@@ -164,7 +166,7 @@ export class MeasureCache {
 	private readonly singleWidth = new Float64Array(1)
 
 	// After request() returns NaN: the queue position whose width result() reports after flush(), or -1
-	// when the width needs another request() after the flush (already queued, or summed per character).
+	// when the width needs another request() after the flush (already queued, or a sum).
 	ticket = -1
 
 	// `limit` caps the cached strings per generation.
@@ -216,16 +218,19 @@ export class MeasureCache {
 	}
 
 	// Width of text[start, end) measured now and not cached, for prefixes probed while fitting or hit
-	// testing. Per-character sums still use the character cache.
+	// testing. Sums still use the cache for all but a shaped run at the end, which may be cut short. They
+	// add up to the widths request() gives the words of the range.
 	measure(font: number, text: string, start: number, end: number): number {
 		if (start >= end) return 0
-		if (this.fontSummed[font] === true) return this.width(font, text, start, end)
+		if (this.fontSummed[font] !== true) return this.probe(font, text, start, end)
 
-		this.single[0] = text.slice(start, end)
-		this.measurer.measure(this.fontNames[font] ?? "", this.fontKerning[font] ?? true, this.single, 1, this.singleWidth)
-		this.single[0] = ""
+		let last = start
 
-		return this.singleWidth[0] ?? 0
+		for (let next = runEnd(text, start, end); next < end; next = runEnd(text, next, end)) last = next
+
+		if (end - last === 1) return this.width(font, text, start, end)
+
+		return this.width(font, text, start, last) + this.probe(font, text, last, end)
 	}
 
 	// Width of text[start, end), or NaN with what is missing queued for flush() (see `ticket`).
@@ -233,15 +238,17 @@ export class MeasureCache {
 		this.ticket = -1
 
 		if (start >= end) return 0
-		if (this.fontSummed[font] !== true) return this.lookupOrQueue(font, text, start, end)
+
+		let next = this.fontSummed[font] === true ? runEnd(text, start, end) : end
+
+		if (next === end) return this.lookupOrQueue(font, text, start, end)
 
 		let sum = 0
 
-		for (let i = start; i < end;) {
-			const step = i + 1 < end && isLead(text.charCodeAt(i)) && isTrail(text.charCodeAt(i + 1)) ? 2 : 1
-
-			sum += this.lookupOrQueue(font, text, i, i + step)
-			i += step
+		for (let at = start; at < end; at = next) {
+			next = runEnd(text, at, end)
+			// A run too long for the cache would be missing again after the flush.
+			sum += next - at > MAX_CACHED_LENGTH ? this.probe(font, text, at, next) : this.lookupOrQueue(font, text, at, next)
 		}
 
 		this.ticket = -1
@@ -312,6 +319,15 @@ export class MeasureCache {
 	clear(): void {
 		this.current = new Generation(1024)
 		this.previous = null
+	}
+
+	// Measures text[start, end) as one string, past the cache.
+	private probe(font: number, text: string, start: number, end: number): number {
+		this.single[0] = text.slice(start, end)
+		this.measurer.measure(this.fontNames[font] ?? "", this.fontKerning[font] ?? true, this.single, 1, this.singleWidth)
+		this.single[0] = ""
+
+		return this.singleWidth[0] ?? 0
 	}
 
 	private rotate(): void {
@@ -387,10 +403,53 @@ export class MeasureCache {
 	}
 }
 
-function isLead(unit: number): boolean {
-	return unit >= 0xd800 && unit < 0xdc00
+// End of the run at `start` that has to be measured as one string: a single character, or characters that may
+// join, stack or combine, with the character before them (a mark or skin tone changes it). Spaces never belong
+// to a longer run, so nothing is measured across words.
+function runEnd(text: string, start: number, end: number): number {
+	let unit = text.charCodeAt(start)
+	let next = start + 1
+
+	if (unit === 0x20) return next
+
+	while (next < end) {
+		const joined = unit === 0x200d
+
+		unit = text.charCodeAt(next)
+
+		if (unit === 0x20 || (!joined && standsAlone(unit))) break
+
+		next++
+	}
+
+	return next
 }
 
-function isTrail(unit: number): boolean {
-	return unit >= 0xdc00 && unit < 0xe000
+// Whether a character is as wide in any text as alone, unless a mark or joiner follows. Only scripts known to be
+// so; marks, joiners and surrogates (emoji sequences) are left out.
+function standsAlone(unit: number): boolean {
+	if (unit < 0x300) return true
+	// Greek and Cyrillic, without U+0483-0489 (marks).
+	if (unit < 0x530) return unit >= 0x370 && (unit < 0x483 || unit > 0x489)
+	// Hebrew letters, without points; Georgian; Ethiopic, without U+135D-135F (marks).
+	if (unit < 0x1e00) {
+		return (
+			(unit >= 0x5d0 && unit <= 0x5f4) ||
+			(unit >= 0x10a0 && unit <= 0x10ff) ||
+			(unit >= 0x1200 && unit <= 0x139f && (unit < 0x135d || unit > 0x135f)) ||
+			(unit >= 0x1c90 && unit <= 0x1cbf)
+		)
+	}
+	// Latin and Greek extended; punctuation to symbols, without U+200C and U+200D (joiners) and U+20D0-20FF (marks).
+	if (unit < 0x2c00) return unit !== 0x200c && unit !== 0x200d && (unit < 0x20d0 || unit > 0x20ff)
+	// CJK and kana, without U+302A-302F (tone marks) and U+3099 and U+309A (voicing marks).
+	if (unit < 0xa000) return unit >= 0x2e80 && (unit < 0x302a || unit > 0x302f) && unit !== 0x3099 && unit !== 0x309a
+
+	// Hangul syllables; CJK compatibility ideographs; vertical, small, full and half width forms.
+	return (
+		(unit >= 0xac00 && unit <= 0xd7a3) ||
+		(unit >= 0xf900 && unit <= 0xfaff) ||
+		(unit >= 0xfe30 && unit <= 0xfe6f) ||
+		(unit >= 0xff00 && unit <= 0xffef)
+	)
 }

@@ -168,22 +168,33 @@ export class Exclusions {
 		return next
 	}
 
-	// Where a line break with `clear` continues: below every obstacle at or below `y` on that side of the
-	// column's middle.
+	// Where a line break with `clear` continues: the first position at or below `y` that lies beside no obstacle on
+	// that side of the column's middle. An obstacle that starts further down may still narrow the line there;
+	// obstacles outside the column [minX, maxX) do not count.
 	clearance(y: number, side: ClearSide, minX: number, maxX: number): number {
 		const middle = (minX + maxX) / 2
 		let out = y
 
-		for (let k = 0; k < this.count; k++) {
-			const at = k * 4
-			const bottom = this.rects[at + 3] ?? 0
+		// Moving below one obstacle may reach another. The bands of a tightly wrapped object touch: the next one's
+		// top is the last one's bottom.
+		for (let moved = true; moved;) {
+			moved = false
 
-			if (bottom <= y || (this.rects[at + 1] ?? 0) > y) continue
+			for (let k = 0; k < this.count; k++) {
+				const at = k * 4
+				const left = this.rects[at] ?? 0
+				const right = this.rects[at + 2] ?? 0
+				const bottom = this.rects[at + 3] ?? 0
 
-			const center = ((this.rects[at] ?? 0) + (this.rects[at + 2] ?? 0)) / 2
-			const onSide = side === ClearSide.ALL || (side === ClearSide.LEFT ? center < middle : center >= middle)
+				if (bottom <= out || (this.rects[at + 1] ?? 0) > out || left >= maxX || right <= minX) continue
 
-			if (onSide) out = Math.max(out, bottom)
+				const center = (left + right) / 2
+
+				if (side !== ClearSide.ALL && center < middle !== (side === ClearSide.LEFT)) continue
+
+				out = bottom
+				moved = true
+			}
 		}
 
 		return out

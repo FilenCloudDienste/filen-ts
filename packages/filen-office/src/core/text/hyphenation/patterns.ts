@@ -10,6 +10,8 @@ const DOT = 0x2e
 const CACHE_LIMIT = 8192
 
 export class HyphenationPatterns {
+	// Whether a pattern matches an apostrophe; without one, a word ends there for these patterns (as in TeX).
+	readonly apostrophes: boolean
 	// Children of node n: edges [first[n], first[n] + count[n]), sorted by edgeChar.
 	private readonly first: Int32Array
 	private readonly count: Uint16Array
@@ -26,6 +28,8 @@ export class HyphenationPatterns {
 	// `patterns` and `exceptions`: space-separated, as TeX's \patterns and \hyphenation take them (exceptions with
 	// hyphens at their breaks).
 	constructor(patterns: string, exceptions = "") {
+		this.apostrophes = /['’]/.test(patterns)
+
 		const keys: string[] = []
 		const values: Uint8Array[] = []
 		let letters = 0

@@ -302,6 +302,41 @@ describe("the text hyphenator", () => {
 
 		expect(marked(h, new TextHyphenator(library), "hyphenation's", english)).toBe("hy-phen-ation's")
 	})
+
+	it("ends the word at an apostrophe in languages whose patterns have none", async () => {
+		const library = await loaded("en-US", "en-GB", "ga")
+		const h = harness()
+		const english = h.style({ language: hyphenationLanguage("en-US") })
+		const british = h.style({ language: hyphenationLanguage("en-GB") })
+		const irish = h.style({ language: hyphenationLanguage("ga") })
+		const hyphenator = new TextHyphenator(library)
+
+		expect(marked(h, hyphenator, "government’s defendant's client’s", english)).toBe("gov-ern-ment’s de-fen-dant's client’s")
+		expect(marked(h, hyphenator, "isn’t doesn't o’clock O’Connor", english)).toBe("isn’t doesn't o’clock O’Con-nor")
+		expect(marked(h, hyphenator, "isn’t government’s", british)).toBe("isn’t gov-ern-ment’s")
+		expect(marked(h, hyphenator, "d’fhoilsigh", irish)).toBe("d’fhoil-sigh")
+		// The shortest word counts the letters between apostrophes; digits and soft hyphens leave all of it whole.
+		expect(marked(h, new TextHyphenator(library, { minWord: 11 }), "government’s hyphenation’s", english)).toBe(
+			"government’s hy-phen-ation’s"
+		)
+		expect(marked(h, hyphenator, "hyphenation’s3 hyphena­tion’s", english)).toBe("hyphenation’s3 hyphena­tion’s")
+		expect(marked(h, new TextHyphenator(library, { caps: false }), "HYPHENATION’S", english)).toBe("HYPHENATION’S")
+	})
+
+	it("matches across an apostrophe in languages whose patterns have one", async () => {
+		const library = await loaded("en-US", "fr", "it", "uk")
+		const h = harness()
+		const hyphenator = new TextHyphenator(library)
+		const mark = (tag: string, text: string): string => marked(h, hyphenator, text, h.style({ language: hyphenationLanguage(tag) }))
+
+		expect([mark("fr", "l’université aujourd'hui"), mark("it", "dell’università"), mark("uk", "комп’ютер")]).toEqual([
+			"l’uni-ver-si-té au-jour-d'hui",
+			"del-l’u-ni-ver-si-tà",
+			"ком-п’ю-тер"
+		])
+		expect(library.patterns(hyphenationLanguage("en-US"))?.apostrophes).toBe(false)
+		expect(library.patterns(hyphenationLanguage("fr"))?.apostrophes).toBe(true)
+	})
 })
 
 describe("line breaking at hyphenation points", () => {

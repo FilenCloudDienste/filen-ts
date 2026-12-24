@@ -10,7 +10,8 @@ import type { HyphenationLibrary } from "./library"
 // Automatic hyphenation of a paragraph's words, each in its language (StyleTable.language at its first character),
 // by the bundled TeX patterns. Word and LibreOffice hyphenate with their own lexicons, so breaks are correct for the
 // language but not always the ones they choose. A word is a run of letters (with their marks, and apostrophes
-// between letters); words with digits or a soft hyphen (whose breaks are the author's) are left whole.
+// between letters); words with digits or a soft hyphen (whose breaks are the author's) are left whole. Where the
+// language's patterns know no apostrophe, the letters on each side of one are hyphenated as words of their own.
 
 export interface HyphenationRules {
 	// The fewest characters kept before and after a break, at least the patterns' own and 2. Default 2.
@@ -62,6 +63,7 @@ export class TextHyphenator implements Hyphenator {
 			let skip = false
 			let upper = false
 			let lower = false
+			let apostrophe = false
 
 			for (;;) {
 				const k = kind(table, text, i)
@@ -75,6 +77,8 @@ export class TextHyphenator implements Hyphenator {
 					skip = true
 				} else if (k === APOSTROPHE) {
 					if (kind(table, text, i + 1) !== LETTER) break
+
+					apostrophe = true
 				} else if (k !== MARK) {
 					break
 				}
@@ -96,24 +100,47 @@ export class TextHyphenator implements Hyphenator {
 			if (language === 0 || !this.library.request(language)) continue
 
 			const patterns = this.library.patterns(language)
-			const word = text.slice(start, i).toLowerCase()
 
-			// Case mapping that changes the length (a dotted capital I) leaves offsets unmatched.
-			if (patterns === null || word.length !== i - start) continue
+			if (patterns === null) continue
 
 			const entry = HYPHENATION_LANGUAGES[language - 1]
 			const left = Math.max(this.left, entry?.left ?? 0)
-			const last = word.length - Math.max(this.right, entry?.right ?? 0)
+			const right = Math.max(this.right, entry?.right ?? 0)
+			const split = apostrophe && !patterns.apostrophes
 
-			for (const at of patterns.breaks(word)) {
-				if (at < left || at > last) continue
+			for (let from = start, to: number; from < i; from = to + 1) {
+				to = split ? partEnd(text, from, i) : i
 
-				const offset = start + at
+				if (to - from < this.minWord) continue
 
-				if (breaks[offset] === BREAK_NONE && kind(table, text, offset) === LETTER) breaks[offset] = BREAK_HYPHEN
+				const word = text.slice(from, to).toLowerCase()
+
+				// Case mapping that changes the length (a dotted capital I) leaves offsets unmatched.
+				if (word.length !== to - from) continue
+
+				for (const at of patterns.breaks(word)) {
+					if (at < left || at > word.length - right) continue
+
+					const offset = from + at
+
+					if (breaks[offset] === BREAK_NONE && kind(table, text, offset) === LETTER) breaks[offset] = BREAK_HYPHEN
+				}
 			}
 		}
 	}
+}
+
+function isApostrophe(unit: number): boolean {
+	return unit === 0x27 || unit === 0x2019
+}
+
+// Where the letters from `from` end: the next apostrophe before `end`, or `end`.
+function partEnd(text: string, from: number, end: number): number {
+	let to = from
+
+	while (to < end && !isApostrophe(text.charCodeAt(to))) to++
+
+	return to
 }
 
 function isHigh(unit: number): boolean {
@@ -137,7 +164,7 @@ function kind(table: ReturnType<typeof wordBreakTable>, text: string, i: number)
 
 	const unit = text.charCodeAt(i)
 
-	if (unit === 0x27 || unit === 0x2019) return APOSTROPHE
+	if (isApostrophe(unit)) return APOSTROPHE
 	if (unit === 0xad) return SOFT_HYPHEN
 	if (unit < 0x80) {
 		if ((unit >= 0x61 && unit <= 0x7a) || (unit >= 0x41 && unit <= 0x5a)) return LETTER
