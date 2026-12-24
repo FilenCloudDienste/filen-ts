@@ -111,4 +111,37 @@ describe("docx saves after saves", () => {
 		expect(part).toBeDefined()
 		expect(readBacksKept(part as NonNullable<typeof part>)).toBe(2)
 	})
+
+	it("takes a read-back again only for a paragraph under the same namespaces", async () => {
+		const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+		const table = (uri: string): string =>
+			`<w:tbl xmlns:x="${uri}"><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>` +
+			'<w:p><w:hyperlink x:id="rIdL"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p></w:tc></w:tr></w:tbl>'
+		const opened = await openSpec({
+			body: table(R) + table("urn:example:x") + p("After"),
+			relationships: [{ id: "rIdL", type: "hyperlink", target: "https://e.example/", external: true }]
+		})
+		const session = new DocxEditorSession(opened.context)
+		const texts = (): number[] => {
+			const found: number[] = []
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.isText && (node.text ?? "").endsWith("Link")) found.push(pos)
+			})
+
+			return found
+		}
+		const part = opened.context.model.parts[0] as NonNullable<(typeof opened.context.model.parts)[0]>
+
+		// The same markup in both tables: a link in the first alone.
+		for (const [index, kept] of [1, 2].entries()) {
+			expect(session.dispatch(session.state.tr.insertText("x", (texts()[index] ?? -1) + 1))).toBe(true)
+			await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [session] })
+			session.markSaved()
+			expect(readBacksKept(part)).toBe(kept)
+		}
+
+		await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [session] })
+		expect(readBacksKept(part)).toBe(2)
+	})
 })

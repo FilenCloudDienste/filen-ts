@@ -117,6 +117,29 @@ describe("link targets", () => {
 		expect(rels).toContain('Target="http://example.com/a%09b" TargetMode="External"')
 	})
 
+	// The control as a character reference is part of the target; written as itself it would read back as a space.
+	it.each(["https://e.example/a&#10;", "https://e.example/a&#13;&#10;b", "https://e.example/a&#9;b"])(
+		"edits the paragraph of a file's link to %s, its relationship kept",
+		async target => {
+			const opened = await openBytes(
+				buildDocx({
+					body: '<w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:hyperlink r:id="rIdL"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>',
+					relationships: [{ id: "rIdL", type: "hyperlink", target, external: true }]
+				})
+			)
+			const session = new DocxEditorSession(opened.context, { proof: writerProof(opened.context) })
+
+			expect(session.dispatch(session.state.tr.insertText("x", 1))).toBe(true)
+
+			const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [session] })
+			const pkg = await OpcPackage.open(bytesSource(result.bytes as Uint8Array))
+
+			expect(result.changedParts).toEqual(["word/document.xml"])
+			expect(new TextDecoder().decode(await pkg.read("word/document.xml"))).toContain('xBefore </w:t></w:r><w:hyperlink r:id="rIdL">')
+			expect(await pkg.read("word/_rels/document.xml.rels")).toEqual(await opened.pkg.opc.read("word/_rels/document.xml.rels"))
+		}
+	)
+
 	// A link's existing target stays whatever its scheme: one the file holds unencoded (a raw space) is the same
 	// target as its encoded form.
 	it.each([

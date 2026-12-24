@@ -11,6 +11,7 @@ import {
 	joinBytes,
 	type ContentTypes,
 	type PartBytes,
+	type Relationship,
 	type Relationships,
 	type SliceClock,
 	type Slicing
@@ -22,6 +23,7 @@ import {
 	assertWellFormedSliced,
 	decodeUtf8,
 	encodeUtf8,
+	escapeAttribute,
 	parseXml,
 	parseXmlSliced,
 	type Namespaces,
@@ -807,6 +809,12 @@ function factHooks(checks: readonly DocxCheck[]): FactHooks {
 	return hooks
 }
 
+function isNotesPart(part: StoryPart): boolean {
+	const local = part.document.localName(part.document.documentElement())
+
+	return local === "footnotes" || local === "endnotes"
+}
+
 // The source bytes a rewritten story replaced: its container, or none where a new container went in.
 // `inPackage`: whether the original package has the part.
 function storyRange(name: string, part: StoryPart, story: StoryChange, inPackage: boolean): { readonly from: number; readonly to: number } {
@@ -1025,6 +1033,36 @@ export async function verifyDocxParts(input: VerifyPartsInput, slicing?: Slicing
 			return out
 		}
 	}
+	// Whether `relationship` to a part the package never held is the original's: of `source`, or where the save adds
+	// that part, of the one it was copied from (its story part's, or for a part a copy of a story owns, one of the
+	// same type and bytes). A notes part may have it from the other one, a note converted, under an id of its own.
+	const missingInSource = async (source: string, relationship: Relationship): Promise<boolean> => {
+		const has = (relationships: Relationships): boolean => relationships.byId(relationship.id)?.partName === relationship.partName
+		const key = partKey(source)
+		const story = storyParts.get(key)
+
+		if (!added.has(key) && has(await original.relationships(source))) return true
+		if (story !== undefined && isNotesPart(story)) {
+			const same = (other: Relationship): boolean =>
+				!other.external && other.type === relationship.type && other.partName === relationship.partName
+
+			for (const part of model.parts)
+				if (partKey(part.name) !== key && isNotesPart(part) && (await original.relationships(part.name)).all.some(same)) return true
+		}
+
+		if (!added.has(key)) return false
+		if (story !== undefined) return has(story.relationships)
+
+		const bytes = await joinBytes(byKey.get(key)?.bytes ?? new Uint8Array())
+		const type = types.typeOf(source)
+
+		for (const entry of original.opc.entries()) {
+			if (entry.uncompressedSize !== bytes.length || originalTypes.typeOf(entry.name) !== type) continue
+			if (has(await original.relationships(entry.name)) && sameBytes(await original.opc.read(entry.name), bytes)) return true
+		}
+
+		return false
+	}
 	let stylesDocument: XmlDocument | undefined
 	let numberingDocument: XmlDocument | undefined
 	let numberingName: string | undefined
@@ -1043,10 +1081,9 @@ export async function verifyDocxParts(input: VerifyPartsInput, slicing?: Slicing
 
 			parseChecked(name, relsBytes)
 
-			const source = name.replace(/_rels\/([^/]+)\.rels$/, "$1")
+			// The package's own (_rels/.rels) have no source part: "".
+			const source = name.replace(/_rels\/([^/]*)\.rels$/, "$1")
 			const relationships = parseRelationships(relsBytes, source)
-			// Read only when a target is missing: the source's own relationships of the part.
-			let sourceRelationships: Promise<Relationships> | undefined
 
 			for (const relationship of relationships.all) {
 				const target = relationship.partName
@@ -1054,11 +1091,7 @@ export async function verifyDocxParts(input: VerifyPartsInput, slicing?: Slicing
 				if (relationship.external || target === undefined || exists(target)) continue
 
 				// One the source already had, to a part the package never held, is kept as it was.
-				if (original.has(name) && !original.has(target)) {
-					sourceRelationships ??= original.relationships(source)
-
-					if ((await sourceRelationships).byId(relationship.id)?.partName === target) continue
-				}
+				if (!original.has(target) && (await missingInSource(source, relationship))) continue
 
 				fail("relationship", `${name}: ${relationship.id} points at a missing part`)
 			}
@@ -1418,6 +1451,7 @@ function lastDescendant(document: XmlDocument, node: number): number {
 // The rewritten paragraphs of one part, as written (the skeleton's markup) and as the editor holds them.
 interface Rewritten {
 	readonly part: StoryPart
+	// With the namespaces declared between the part's root and the paragraph on its own start tag (scopedMarkup).
 	readonly markup: Uint8Array[]
 	readonly nodes: Node[]
 	// Per node, whether it is written with its section break (see sectionWritten).
@@ -1638,6 +1672,107 @@ function sameAsSource(original: Node | undefined, node: Node): boolean {
 	return Object.keys(original.attrs).every(attr => attr === "before" || original.attrs[attr] === node.attrs[attr])
 }
 
+// A paragraph of a written story: a source paragraph (`item`) in a copy, or a new w:p (`element` of the skeleton).
+interface WrittenParagraph {
+	readonly element: number
+	readonly item: number
+}
+
+// A locked block of the editor's story: its source paragraphs, the first the story's paragraph number `at`.
+interface LockedBlock {
+	readonly at: number
+	readonly item: number
+	readonly items: readonly number[]
+}
+
+// How many w:p elements (outside other ones) the bytes of locked block `item` hold, in every branch of an
+// mc:AlternateContent, when the written `element` is the first of them in a copy of those very bytes; else 0.
+function lockedBlockWritten(part: StoryPart, item: number, written: XmlDocument, element: number): number {
+	const document = part.document
+	const from = part.start(item)
+	const to = part.byteEnd(item)
+	let first = -1
+	let count = 0
+	let skipTo = from
+
+	for (let node = nodeAt(document, from); node < document.count && document.start(node) < to; node++) {
+		if (document.start(node) < skipTo || document.kinds[node] !== NodeKind.Element) continue
+		if (part.reader.group(node) !== Ns.W || document.localName(node) !== "p") continue
+
+		if (first < 0) first = node
+
+		count++
+		skipTo = document.end(node)
+	}
+
+	if (first < 0) return 0
+
+	const start = written.start(element) - (document.start(first) - from)
+
+	if (start < 0 || start + to - from > written.bytes.length) return 0
+
+	return equalBytes(document.bytes, from, written.bytes, start, to - from) ? count : 0
+}
+
+// The paragraphs a story was written with, a locked block written with the container holding it (new markup, as a
+// text box was rewritten in that container) standing for its source paragraphs as a copy of it does, when it is
+// its source bytes. One that is not stays as `found`.
+async function lockedBlocksWritten(
+	part: StoryPart,
+	locked: readonly LockedBlock[],
+	written: XmlDocument,
+	found: readonly WrittenParagraph[],
+	clock: SliceClock | undefined
+): Promise<WrittenParagraph[]> {
+	const out: WrittenParagraph[] = []
+	let next = 0
+
+	for (const block of locked) {
+		while (out.length < block.at && next < found.length) out.push(found[next++] as WrittenParagraph)
+
+		const element = found[next]?.element ?? -1
+		const count = element < 0 ? 0 : lockedBlockWritten(part, block.item, written, element)
+
+		if (count > 0) {
+			for (const item of block.items) out.push({ element: -1, item })
+
+			next += count
+		}
+
+		if (clock?.due === true) await clock.pause()
+	}
+
+	while (next < found.length) out.push(found[next++] as WrittenParagraph)
+
+	return out
+}
+
+// The markup of written paragraph `element`, as it reads under the part's root alone: what the elements between
+// them bind otherwise than the root (`rootScope`) is declared on the paragraph, unless it declares it itself.
+function scopedMarkup(written: XmlDocument, namespaces: Namespaces, rootScope: ReadonlyMap<string, string>, element: number): Uint8Array {
+	const start = written.start(element)
+	const end = written.end(element)
+	const scope = namespaces.inScope(written.parent(element))
+
+	// The same map where nothing below the root declares a namespace around the paragraph.
+	if (scope === rootScope) return written.bytes.subarray(start, end)
+
+	const own = namespaces.declarations().get(element)
+	let declared = ""
+
+	for (const [prefix, uri] of scope) {
+		if ((rootScope.get(prefix) ?? "") === uri || own?.has(prefix) === true) continue
+
+		declared += ` xmlns${prefix === "" ? "" : `:${prefix}`}="${escapeAttribute(uri)}"`
+	}
+
+	if (declared === "") return written.bytes.subarray(start, end)
+
+	const name = start + 1 + encodeUtf8(written.name(element)).length
+
+	return join([written.bytes.subarray(start, name), encodeUtf8(declared), written.bytes.subarray(name, end)])
+}
+
 // Every story's paragraphs, in order: the editor's (a locked block stands for the source paragraphs in its
 // bytes) against the written story's (each copy for the source paragraphs in it, each new w:p as rewritten).
 // A copied paragraph must be the editor's paragraph there, unchanged; a rewritten one is read back below.
@@ -1650,6 +1785,7 @@ async function checkParagraphs(
 	clock: SliceClock | undefined
 ): Promise<void> {
 	const reader = partReader(written)
+	const rootScope = reader.namespaces.inScope(written.documentElement())
 	const rewritten: Rewritten = { part, markup: [], nodes: [], sections: [] }
 	let container = written.firstChildElement(written.documentElement())
 
@@ -1657,6 +1793,8 @@ async function checkParagraphs(
 		if (container < 0) fail("content", `${name}: a rewritten story is missing`)
 
 		const expected: { readonly node: Node | null; readonly item: number; readonly cell: boolean; readonly section: boolean }[] = []
+		// Locked blocks: where their source paragraphs, `items`, stand in `expected`.
+		const locked: LockedBlock[] = []
 		// Table cells holding the blocks visited, by their end position.
 		const cells: number[] = []
 
@@ -1680,6 +1818,7 @@ async function checkParagraphs(
 				const items: number[] = []
 
 				sourceParagraphs(part, part.start(item), part.byteEnd(item), items)
+				locked.push({ at: expected.length, item, items })
 
 				for (const paragraph of items)
 					expected.push({
@@ -1711,7 +1850,7 @@ async function checkParagraphs(
 
 		await walk(story.doc, 0)
 
-		const actual: { readonly element: number; readonly item: number }[] = []
+		const found: WrittenParagraph[] = []
 		const trusted = story.output.trusted
 		const end = written.end(container)
 		let copy = 0
@@ -1734,16 +1873,19 @@ async function checkParagraphs(
 
 				await sourceParagraphsSliced(part, trusted[copy * 4 + 2] ?? 0, trusted[copy * 4 + 3] ?? 0, items, clock)
 
-				for (const item of items) actual.push({ element: -1, item })
+				for (const item of items) found.push({ element: -1, item })
 
 				copy++
 			} else if (reader.group(node) === Ns.W && written.localName(node) === "p") {
-				actual.push({ element: node, item: -1 })
+				found.push({ element: node, item: -1 })
 				skipTo = written.end(node)
 			}
 		}
 
 		if (copy * 4 !== trusted.length) fail("content", `${name}: the copies of a story do not add up`)
+
+		const actual = locked.length === 0 ? found : await lockedBlocksWritten(part, locked, written, found, clock)
+
 		if (actual.length !== expected.length) {
 			fail("content", `${name}: a story was written with ${actual.length} paragraphs, the editor has ${expected.length}`)
 		}
@@ -1773,7 +1915,7 @@ async function checkParagraphs(
 			} else {
 				if (editor.node === null) fail("content", `${name}: a locked block was rewritten`)
 
-				rewritten.markup.push(written.bytes.subarray(written.start(paragraph.element), written.end(paragraph.element)))
+				rewritten.markup.push(scopedMarkup(written, reader.namespaces, rootScope, paragraph.element))
 				rewritten.nodes.push(editor.node)
 				rewritten.sections.push(editor.section)
 			}
@@ -2004,7 +2146,7 @@ async function readBackBatch(
 				relationships.all
 					.map(
 						relationship =>
-							`<Relationship Id="${escape(relationship.id)}" Type="${escape(relationship.type)}" Target="${escape(relationship.target)}"${relationship.external ? ' TargetMode="External"' : ""}/>`
+							`<Relationship Id="${escapeAttribute(relationship.id)}" Type="${escapeAttribute(relationship.type)}" Target="${escapeAttribute(relationship.target)}"${relationship.external ? ' TargetMode="External"' : ""}/>`
 					)
 					.join("") +
 				"</Relationships>"
@@ -2039,10 +2181,6 @@ async function readBackBatch(
 
 		return actual
 	})
-}
-
-function escape(value: string): string {
-	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")
 }
 
 export { verifyDocxZip } from "./zip"

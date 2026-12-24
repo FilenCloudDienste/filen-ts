@@ -1468,6 +1468,223 @@ describe("docx save verifier: copies and namespaces declared below the root", ()
 	})
 })
 
+// A rewritten paragraph is read back with the namespaces in scope where it was written, not the root's alone.
+describe("docx save verifier: rewritten paragraphs under namespaces declared below the root", () => {
+	const URI = "http://schemas.openxmlformats.org"
+	const ROOT = `xmlns:w="${URI}/wordprocessingml/2006/main"`
+	const R = `xmlns:r="${URI}/officeDocument/2006/relationships"`
+	const DRAWING = `xmlns:wp="${URI}/drawingml/2006/wordprocessingDrawing" xmlns:a="${URI}/drawingml/2006/main" xmlns:pic="${URI}/drawingml/2006/picture"`
+	const link = (prefix = "r", id = "rIdL"): string =>
+		`<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:hyperlink ${prefix}:id="${id}"><w:r><w:t>Link</w:t></w:r></w:hyperlink></w:p>`
+	const PICTURE =
+		'<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="90" name="P"/><a:graphic>' +
+		`<a:graphicData uri="${URI}/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="90" name="P"/><pic:cNvPicPr/></pic:nvPicPr>` +
+		'<pic:blipFill><a:blip r:embed="rIdGone"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/>' +
+		'<a:ext cx="914400" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>' +
+		"</wp:inline></w:drawing></w:r></w:p>"
+	const table = (declared: string, inner: string): string =>
+		`<w:tbl ${declared}><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${inner}</w:tc></w:tr></w:tbl>`
+	const documentOf = (root: string, onBody: string, inner: string): Promise<Opened & { bytes: Uint8Array }> =>
+		opened({
+			document: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${root}><w:body ${onBody}>${inner}</w:body></w:document>`,
+			...PARTS,
+			relationships: [
+				...PARTS.relationships,
+				{ id: "rIdL", type: "hyperlink", target: "https://e.example/", external: true },
+				{ id: "rIdM", type: "hyperlink", target: "https://m.example/", external: true }
+			]
+		})
+	// Types into the `nth` text "See ".
+	const typeInto = (edit: DocxEditorSession, nth = 0): void => {
+		const found: number[] = []
+
+		edit.state.doc.descendants((node, pos) => {
+			if (node.isText && node.text === "See ") found.push(pos + 1)
+		})
+		expect(edit.dispatch(edit.state.tr.insertText("x", found[nth] ?? -1))).toBe(true)
+	}
+
+	it.each([
+		["a link, on w:body", ROOT, R, link()],
+		["a picture, on w:body", ROOT, `${R} ${DRAWING}`, PICTURE],
+		["a link, on its table", ROOT, "", table(R, link()) + p("after")],
+		[
+			"a link, on its content control",
+			ROOT,
+			"",
+			`<w:sdt ${R}><w:sdtPr><w:id w:val="5"/></w:sdtPr><w:sdtContent>${link()}</w:sdtContent></w:sdt>`
+		],
+		["a link whose prefix the root binds otherwise", `${ROOT} xmlns:r="urn:example:r"`, R, link()],
+		["a link whose table's declaration it repeats", ROOT, "", table(R, link().replace("<w:p>", `<w:p ${R}>`)) + p("after")]
+	])("saves an edited paragraph holding %s", async (_name, root, onBody, inner) => {
+		const document = await documentOf(root, onBody, inner)
+		const edit = session(document)
+
+		typeInto(edit)
+
+		const written = await read((await save(document, edit)).bytes, "word/document.xml")
+
+		expect(written).toBe((await read(document.bytes, "word/document.xml")).replace("See ", "Sxee "))
+	})
+
+	it("saves a field spanning paragraphs under them", async () => {
+		const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+		const start = link().replace("<w:p>", `<w:p>${char("begin")}<w:r><w:instrText> TOC </w:instrText></w:r>${char("separate")}`)
+		const end = link("r", "rIdM").replace("</w:p>", `${char("end")}</w:p>`)
+		const document = await documentOf(ROOT, "", table(R, start + end) + p("after"))
+		const edit = session(document)
+
+		expect(edit.state.doc.textBetween(0, edit.state.doc.content.size, "|")).toContain("See Link|See Link")
+		typeInto(edit, 1)
+		typeInto(edit, 0)
+
+		const xml = await read((await save(document, edit)).bytes, "word/document.xml")
+
+		expect(xml.match(/Sxee /g)).toHaveLength(2)
+	})
+
+	// The root binds x to something else, which is what the paragraph's names read as outside its table.
+	it("refuses a rewritten paragraph out of the scope that bound its names", async () => {
+		const document = await documentOf(
+			`${ROOT} xmlns:x="urn:example:x"`,
+			"",
+			table(R.replace("xmlns:r", "xmlns:x"), link("x")) + p("after")
+		)
+		const edit = session(document, false)
+
+		typeInto(edit)
+
+		const moved = edit.state.doc.child(0).child(0).child(0).child(0)
+
+		edit.dispatch(edit.state.tr.insert(edit.state.doc.content.size, moved))
+		expect(edit.state.doc.lastChild?.textContent).toBe("Sxee Link")
+
+		const changes = await serializeDocx({ pkg: document.pkg, context: document.context, sessions: [edit] })
+		const check = (written: DocxChanges): Promise<void> =>
+			verifyDocxParts({ original: document.pkg, context: document.context, changes: written })
+		// The writer binds the relationship's name on the hyperlink itself; written as in the table, it means nothing here.
+		const unbound = async (bytes: PartBytes): Promise<Uint8Array> => {
+			const xml = decoder.decode(await joinBytes(bytes))
+			const own = /<w:hyperlink xmlns:(\w+)="[^"]+" \1:id="[^"]+">/
+
+			expect(xml).toMatch(own)
+
+			return encodeUtf8(xml.replace(own, '<w:hyperlink x:id="rIdL">'))
+		}
+
+		await expect(check(changes)).resolves.toBeUndefined()
+		await expect(
+			check({
+				...changes,
+				replace: await Promise.all(
+					changes.replace.map(async part =>
+						part.name === "word/document.xml" ? { ...part, bytes: await unbound(part.bytes) } : part
+					)
+				),
+				stories: await Promise.all(
+					changes.stories.map(async story => ({
+						...story,
+						output: { ...story.output, bytes: await unbound(story.output.bytes) }
+					}))
+				)
+			})
+		).rejects.toMatchObject({ reason: "content", message: expect.stringContaining("reads back differently") as unknown })
+	})
+})
+
+// A part the save adds with a copy of another's markup keeps the relationships of its template.
+describe("docx save verifier: relationships of an added part", () => {
+	const HEADER = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+	const RELS = (target: string): Uint8Array =>
+		encodeUtf8(
+			'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+				`<Relationship Id="rIdI" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${target}"/></Relationships>`
+		)
+
+	// The header as `changes` write it.
+	const written = async (changes: DocxChanges): Promise<Uint8Array> =>
+		joinBytes(changes.replace.find(change => change.name === "word/header1.xml")?.bytes ?? new Uint8Array())
+
+	// Gate 2 on a header added as a copy of the file's, its one relationship written to `target`, `removed` taken out.
+	async function added(target: string, removed: string[] = []): Promise<void> {
+		const document = await opened({
+			body: `${p("Body")}<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>`,
+			relationships: [...PARTS.relationships, { id: "rIdH", type: "header", target: "header1.xml" }],
+			parts: [
+				...PARTS.parts,
+				{ name: "word/header1.xml", contentType: HEADER, data: `<w:hdr ${NAMESPACES}>${p("Header")}</w:hdr>` },
+				{ name: "word/_rels/header1.xml.rels", data: RELS("media/gone.png") },
+				{ name: "word/media/kept.png", contentType: "image/png", data: "png" }
+			]
+		})
+		const source = document.context.model.parts.find(part => part.name === "word/header1.xml")
+
+		if (source === undefined) throw new Error("No header part")
+
+		const story = document.context.model.stories.find(entry => entry.part === document.context.model.parts.indexOf(source))
+
+		if (story === undefined) throw new Error("No header story")
+
+		const header = new DocxEditorSession(document.context, { story })
+
+		expect(header.dispatch(header.state.tr.insertText("x", 1))).toBe(true)
+
+		const changes = await serializeDocx({
+			pkg: document.pkg,
+			context: document.context,
+			sessions: [header]
+		})
+		const change = changes.stories[0]
+
+		if (change === undefined) throw new Error("No story change")
+
+		const part = Object.create(source, { name: { value: "word/header2.xml" } }) as typeof source
+		const types = decoder.decode(await document.pkg.opc.read("[Content_Types].xml"))
+
+		await verifyDocxParts({
+			original: document.pkg,
+			context: document.context,
+			changes: {
+				...changes,
+				replace: [
+					{
+						name: "[Content_Types].xml",
+						bytes: encodeUtf8(
+							types.replace("</Types>", `<Override PartName="/word/header2.xml" ContentType="${HEADER}"/></Types>`)
+						)
+					}
+				],
+				add: [
+					{ name: "word/header2.xml", bytes: await written(changes) },
+					{ name: "word/_rels/header2.xml.rels", bytes: RELS(target) }
+				],
+				remove: removed,
+				stories: [
+					{
+						...change,
+						part,
+						range: {
+							from: source.document.start(source.document.documentElement()),
+							to: source.document.end(source.document.documentElement())
+						}
+					}
+				]
+			},
+			checks: []
+		})
+	}
+
+	it("keeps one whose target the package never held, as in the part it was copied from", async () => {
+		await expect(added("media/gone.png")).resolves.toBeUndefined()
+	})
+
+	it("refuses one to another missing part, and one whose target the save removed", async () => {
+		await expect(added("media/other.png")).rejects.toMatchObject({ reason: "relationship" })
+		await expect(added("media/kept.png")).resolves.toBeUndefined()
+		await expect(added("media/kept.png", ["word/media/kept.png"])).rejects.toMatchObject({ reason: "relationship" })
+	})
+})
+
 // Gate 2 counts the range ends a rewritten story lost by walking only the source between its copies.
 describe("docx save verifier: comment range ends", () => {
 	const COUNT = 200
