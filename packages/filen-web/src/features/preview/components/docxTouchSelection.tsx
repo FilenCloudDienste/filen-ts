@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import type { ClientPoint, DocxEditorHandle } from "@filen/office/react/docx/editor"
 import { cn } from "@filen/shared"
@@ -11,6 +11,9 @@ import { cn } from "@filen/shared"
 const MENU_GAP = 10
 const EDGE = 8
 const HANDLE_SIZE = 22
+const MENU_HEIGHT = 36
+// The menu starts this far left of the selection's end it is placed at.
+const MENU_LEAD = 80
 
 interface Placed {
 	// The selection it was read for.
@@ -30,6 +33,7 @@ function samePlaced(a: Placed | null, b: Placed | null): boolean {
 		a === b ||
 		(a !== null &&
 			b !== null &&
+			a.key === b.key &&
 			samePoint(a.start, b.start) &&
 			samePoint(a.end, b.end) &&
 			a.box.left === b.box.left &&
@@ -39,6 +43,29 @@ function samePlaced(a: Placed | null, b: Placed | null): boolean {
 	)
 }
 
+// Whether the selection runs through the box though neither end is in it: it starts above the box or in line with it,
+// and ends below or in line. An end that is not drawn (Select all) is the story's: the body's lies below, any other
+// story's near its start.
+function crosses({ start, end, box }: Placed, inBody: boolean): boolean {
+	if (start === undefined || start.y - start.height > box.top + box.height) {
+		return false
+	}
+
+	if (end === undefined) {
+		return inBody || start.y >= box.top
+	}
+
+	if (end.y < box.top) {
+		return false
+	}
+
+	// In one line, both ends may be off the same side.
+	const oneLine = Math.abs(end.y - start.y) < Math.min(start.height, end.height) / 2
+	const right = box.left + box.width
+
+	return !oneLine || (Math.min(start.x, end.x) <= right && Math.max(start.x, end.x) >= box.left)
+}
+
 export interface TouchMenuActions {
 	cut: (() => void) | null
 	copy: (() => void) | null
@@ -46,10 +73,64 @@ export interface TouchMenuActions {
 	selectAll: () => void
 }
 
+interface TouchMenuItem {
+	key: string
+	label: string
+	run: (() => void) | null
+}
+
+// The menu inside a box `boxWidth` wide: as wide as its labels, which differ by language, and scrolling sideways
+// where they do not fit.
+function TouchMenu({ items, x, top, boxWidth }: { items: TouchMenuItem[]; x: number; top: number; boxWidth: number }) {
+	const { t } = useTranslation("common")
+	const menuRef = useRef<HTMLDivElement>(null)
+	const [width, setWidth] = useState(0)
+	const labels = items.map(item => item.label).join("\n")
+
+	// The labels' own width: `scrollWidth` holds it whatever the box cuts the menu to.
+	useLayoutEffect(() => {
+		setWidth(menuRef.current?.scrollWidth ?? 0)
+	}, [labels])
+
+	return (
+		<div
+			ref={menuRef}
+			role="menu"
+			aria-label={t("selectionActionsLabel")}
+			data-preview-surface
+			className="pointer-events-auto absolute flex h-9 w-max [scrollbar-width:none] items-center overflow-x-auto overflow-y-hidden rounded-xl bg-popover text-xs text-popover-foreground shadow-md ring-1 ring-foreground/10 [&::-webkit-scrollbar]:hidden"
+			style={{
+				left: Math.max(EDGE, Math.min(x - MENU_LEAD, boxWidth - width - EDGE)),
+				top,
+				maxWidth: Math.max(0, boxWidth - 2 * EDGE)
+			}}
+			// Pressing the menu keeps the editor's focus and selection.
+			onPointerDown={event => {
+				event.preventDefault()
+			}}
+		>
+			{items.map((item, index) => (
+				<button
+					key={item.key}
+					type="button"
+					role="menuitem"
+					className={cn("h-full shrink-0 px-3 whitespace-nowrap active:bg-accent", index > 0 && "border-l border-border")}
+					onClick={() => {
+						item.run?.()
+					}}
+				>
+					{item.label}
+				</button>
+			))}
+		</div>
+	)
+}
+
 export function DocxTouchSelection({
 	handleRef,
 	container,
 	shown,
+	inBody,
 	selectionKey,
 	actions
 }: {
@@ -58,11 +139,13 @@ export function DocxTouchSelection({
 	container: HTMLElement | null
 	// The selection was made by touch and holds text.
 	shown: boolean
+	// The body is edited, not a header, footer, note or text box.
+	inBody: boolean
 	// Changes whenever the selection moves (its ends may move on screen).
 	selectionKey: string
 	actions: TouchMenuActions
 }) {
-	const { t } = useTranslation(["preview", "common"])
+	const { t } = useTranslation("preview")
 	const [placed, setPlaced] = useState<Placed | null>(null)
 	const [dragging, setDragging] = useState<"start" | "end" | null>(null)
 	const dragOffset = useRef(0)
@@ -93,7 +176,12 @@ export function DocxTouchSelection({
 				box: { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
 			}
 
-			setPlaced(previous => (samePlaced(previous, next) ? previous : next))
+			setPlaced(previous => {
+				// The dragged handle stays where it was while its end is not drawn.
+				const kept = dragging === null ? next : { ...next, [dragging]: next[dragging] ?? previous?.[dragging] }
+
+				return samePlaced(previous, kept) ? previous : kept
+			})
 		}
 		const schedule = (): void => {
 			if (frame === 0) {
@@ -115,11 +203,12 @@ export function DocxTouchSelection({
 				cancelAnimationFrame(frame)
 			}
 		}
-	}, [shown, container, handleRef, selectionKey])
+	}, [shown, container, handleRef, selectionKey, dragging])
 
 	// Until the ends of a new selection were read, nothing (rather than the last selection's), except while a
-	// handle is dragged: unmounting it would end its pointer capture, and the drag with it.
-	if (!shown || placed === null || (placed.key !== selectionKey && dragging === null)) {
+	// handle is dragged: unmounting it would end its pointer capture, and the drag with it. It also stays while the
+	// selection is empty, as it is when the handle crosses the other end.
+	if (placed === null || (dragging === null && (!shown || placed.key !== selectionKey))) {
 		return null
 	}
 
@@ -135,6 +224,8 @@ export function DocxTouchSelection({
 		event.preventDefault()
 		event.stopPropagation()
 		event.currentTarget.setPointerCapture(event.pointerId)
+		// A drag whose release was never seen would leave its fixed end to this one.
+		handleRef.current?.endSelectionDrag()
 		// The finger holds the drop under the line; the end follows the line's middle above it.
 		dragOffset.current = point.y - point.height / 2 - event.clientY
 		setDragging(end)
@@ -146,7 +237,12 @@ export function DocxTouchSelection({
 
 		handleRef.current?.dragSelectionEnd(end, event.clientX, event.clientY + dragOffset.current)
 	}
-	const onUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+	// Runs again as the capture is lost after a release.
+	const onUp = (end: "start" | "end") => (event: ReactPointerEvent<HTMLDivElement>) => {
+		if (dragging !== end) {
+			return
+		}
+
 		if (event.currentTarget.hasPointerCapture(event.pointerId)) {
 			event.currentTarget.releasePointerCapture(event.pointerId)
 		}
@@ -158,7 +254,7 @@ export function DocxTouchSelection({
 	const handles = (["start", "end"] as const).map(end => {
 		const point = placed[end]
 
-		if (!inside(point)) {
+		if (point === undefined || (dragging !== end && (!shown || !inside(point)))) {
 			return null
 		}
 
@@ -176,8 +272,9 @@ export function DocxTouchSelection({
 				}}
 				onPointerDown={onDown(end, point)}
 				onPointerMove={onMove(end)}
-				onPointerUp={onUp}
-				onPointerCancel={onUp}
+				onPointerUp={onUp(end)}
+				onPointerCancel={onUp(end)}
+				onLostPointerCapture={onUp(end)}
 			>
 				{/* The stem runs up along the line; the drop hangs under it, pointing at the selection. */}
 				<span
@@ -196,8 +293,15 @@ export function DocxTouchSelection({
 		)
 	})
 
-	// Above the selection's first line, or below its last when there is no room above.
-	const anchor = inside(placed.start) ? placed.start : inside(placed.end) ? placed.end : undefined
+	// Above the selection's first line, below its last when there is no room above, or above its last when there is none
+	// below either, kept inside the box.
+	const anchor = inside(placed.start)
+		? placed.start
+		: inside(placed.end)
+			? placed.end
+			: crosses(placed, inBody)
+				? placed.start
+				: undefined
 	const items = [
 		{ key: "cut", label: t("previewDocxCut"), run: actions.cut },
 		{ key: "copy", label: t("previewDocxCopy"), run: actions.copy },
@@ -207,37 +311,26 @@ export function DocxTouchSelection({
 	let menu = null
 
 	if (anchor !== undefined && dragging === null) {
-		const above = anchor.y - anchor.height - box.top - MENU_GAP
-		const below = (placed.end?.y ?? anchor.y) - box.top + HANDLE_SIZE + MENU_GAP
-		const top = above >= 44 ? above - 36 : below
-		const left = Math.min(Math.max(EDGE, anchor.x - box.left - 80), Math.max(EDGE, box.width - 280))
+		const over = (point: ClientPoint): number => point.y - point.height - box.top - MENU_GAP - MENU_HEIGHT
+		const lowest = box.height - MENU_HEIGHT - EDGE
+		let top = over(anchor)
+
+		if (top < EDGE) {
+			top = (placed.end?.y ?? anchor.y) - box.top + HANDLE_SIZE + MENU_GAP
+
+			// Kept inside the box, it would cover the end's handle there.
+			if (top > lowest && inside(placed.end)) {
+				top = over(placed.end)
+			}
+		}
 
 		menu = (
-			<div
-				role="menu"
-				aria-label={t("common:selectionActionsLabel")}
-				data-preview-surface
-				className="pointer-events-auto absolute flex h-9 items-center overflow-hidden rounded-xl bg-popover text-xs text-popover-foreground shadow-md ring-1 ring-foreground/10"
-				style={{ left, top }}
-				// Pressing the menu keeps the editor's focus and selection.
-				onPointerDown={event => {
-					event.preventDefault()
-				}}
-			>
-				{items.map((item, index) => (
-					<button
-						key={item.key}
-						type="button"
-						role="menuitem"
-						className={cn("h-full px-3 whitespace-nowrap active:bg-accent", index > 0 && "border-l border-border")}
-						onClick={() => {
-							item.run?.()
-						}}
-					>
-						{item.label}
-					</button>
-				))}
-			</div>
+			<TouchMenu
+				items={items}
+				x={anchor.x - box.left}
+				top={Math.max(EDGE, Math.min(top, lowest))}
+				boxWidth={box.width}
+			/>
 		)
 	}
 
