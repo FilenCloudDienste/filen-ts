@@ -11,6 +11,7 @@ import {
 	setTabStop,
 	textBoxForm,
 	textBoxPatch,
+	withTypedTabStop,
 	type TabStop
 } from "@/features/presentation/components/ribbon/textDialogs.logic"
 
@@ -50,7 +51,28 @@ describe("the Paragraph dialog", () => {
 		})
 		expect(paragraphForm([{ lnSpc: { pts: 1800 } }], "cm")).toMatchObject({ rule: "exactly", at: "18" })
 		expect(paragraphForm([{ lnSpc: { pct: 90_000 } }], "cm")).toMatchObject({ rule: "multiple", at: "0.9" })
-		expect(paragraphForm([{}], "cm")).toMatchObject({ before: "", special: "none", rule: "", tabs: [], tabsMixed: false })
+		expect(paragraphForm([{}], "cm")).toMatchObject({
+			before: "",
+			special: "none",
+			spaceBefore: "0",
+			spaceAfter: "0",
+			rule: "single",
+			tabs: [],
+			tabsMixed: false
+		})
+	})
+
+	it("shows spacing nothing sets as drawn, single and 0 pt, and empty only where the paragraphs draw it differently", () => {
+		const drawn = { spaceBefore: "0", spaceAfter: "0", rule: "single", at: "" }
+
+		expect(paragraphForm([{}, { spcBef: { pct: 0 }, spcAft: { pts: 0 }, lnSpc: { pct: 100_000 } }], "in")).toMatchObject(drawn)
+		expect(paragraphForm([{}, { spcBef: { pts: 600 }, spcAft: { pct: 20_000 }, lnSpc: { pct: 200_000 } }], "in")).toMatchObject({
+			spaceBefore: "",
+			spaceAfter: "",
+			rule: "",
+			at: ""
+		})
+		expect(paragraphForm([], "in")).toMatchObject({ spaceBefore: "", spaceAfter: "", rule: "", at: "" })
 	})
 
 	it("leaves a field empty where the paragraphs differ", () => {
@@ -118,6 +140,23 @@ describe("the Paragraph dialog", () => {
 		const full = Array.from({ length: MAX_TAB_STOPS }, (_, k) => ({ pos: (k + 1) * 1000, algn: "l" as const }))
 
 		expect(setTabStop(full, "5", "l", "in")).toBeNull()
+	})
+
+	it("counts a tab position typed but not set yet as a stop, null for one it cannot set", () => {
+		const form = paragraphForm([{ tabs: [{ pos: INCH, algn: "l" }] }], "in")
+		const typed = withTypedTabStop(form, "2", "r", "in")
+
+		expect(typed === null ? null : paragraphPatch(form, typed, "in")).toEqual({
+			props: {},
+			tabs: { set: [{ pos: 2 * INCH, algn: "r" }], clear: [] }
+		})
+		expect(withTypedTabStop(form, " ", "r", "in")).toBe(form)
+		expect(withTypedTabStop(form, "x", "l", "in")).toBeNull()
+
+		// The stop there already: nothing changes.
+		const same = withTypedTabStop(form, "1", "l", "in")
+
+		expect(same === null ? null : paragraphPatch(form, same, "in")).toEqual({ props: {} })
 	})
 
 	it("edits tab stops per paragraph, never replacing stops the dialog did not show", () => {

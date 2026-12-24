@@ -15,7 +15,7 @@ import {
 	type Xfrm
 } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender, TextSeed } from "@filen/office/dom/presentation"
-import { AllSelection, EditorState } from "prosemirror-state"
+import { AllSelection, EditorState, TextSelection } from "prosemirror-state"
 import {
 	bodyToDoc,
 	createShapeSelection,
@@ -122,6 +122,8 @@ function mount(options: {
 	readonly shapeBodyPr?: Readonly<Record<number, TextBody["bodyPr"]>>
 	// The first paragraph's a:pPr of a shape's body by shape id (none: an empty one).
 	readonly shapePPr?: Readonly<Record<number, ParaProps>>
+	// What the shapes' list styles give level 0 (none: nothing).
+	readonly shapeChain?: ParaProps
 }): Mounted {
 	const selection = createShapeSelection()
 	const text: TextEditing = createTextEditing()
@@ -151,7 +153,7 @@ function mount(options: {
 					bodyPr: options.shapeBodyPr?.[shape.id] ?? BODY.bodyPr,
 					paragraphs: BODY.paragraphs.map(item => ({ ...item, pPr: options.shapePPr?.[shape.id] ?? item.pPr }))
 				},
-				chain: [],
+				chain: options.shapeChain === undefined ? [] : [options.shapeChain],
 				resolved: [{ pPr: {}, runs: [{}] }],
 				page: {},
 				layout: {},
@@ -224,6 +226,24 @@ async function openParagraph(): Promise<HTMLElement> {
 	})
 
 	return screen.findByRole("dialog")
+}
+
+// The first paragraph as a command run on the open body leaves it, with a caret at `caret` (else everything selected).
+function ran(command: TextCommand | undefined, caret?: number): { readonly pPr: ParaProps; readonly runs: unknown[] } {
+	const { doc } = bodyToDoc(BODY)
+	const base = EditorState.create({ doc })
+	let state = base.apply(base.tr.setSelection(caret === undefined ? new AllSelection(doc) : TextSelection.create(doc, caret)))
+
+	command?.(state, tr => {
+		state = state.apply(tr)
+	})
+
+	const paragraph = state.doc.child(0)
+
+	return {
+		pPr: paragraph.attrs["pPr"] as ParaProps,
+		runs: paragraph.children.map(node => ({ text: node.text, rPr: node.marks[0]?.attrs["rPr"] as unknown }))
+	}
 }
 
 describe("presentation Home text groups", () => {
@@ -488,6 +508,159 @@ describe("presentation Home text groups", () => {
 		fireEvent.click(within(commands()).getByRole("button", { name: "More text formats" }))
 		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Small caps" }))
 		expect(mounted.runs).toHaveLength(1)
+	})
+
+	it("sets character spacing Normal over an inherited spacing", async () => {
+		const mounted = mount({ selected: [2], shapeChain: { defRPr: { spc: -150 } } })
+
+		fireEvent.click(within(commands()).getByRole("button", { name: "More text formats" }))
+
+		const spacing = await screen.findByRole("group", { name: "Character spacing" })
+
+		fireEvent.click(within(spacing).getByRole("menuitemradio", { name: "Normal" }))
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(1)
+		})
+		expect(mounted.ops[0]).toMatchObject({ body: { paragraphs: [{ runs: [{ rPr: { spc: 0 } }] }] } })
+	})
+
+	it("turns right-to-left off where every paragraph shows it, its own or inherited, else on for all the shapes selected", async () => {
+		const on = { rtl: true }
+
+		for (const [options, rtl] of [
+			[{ selected: [2], shapePPr: { 2: on } }, [false]],
+			[{ selected: [2], shapeChain: on }, [false]],
+			[{ selected: [2, 3], shapePPr: { 2: on } }, [true, true]],
+			[{ selected: [2, 3], shapePPr: { 2: on, 3: on } }, [false, false]]
+		] as const) {
+			const mounted = mount({ roles: ["placeholder", "shape"], ...options })
+
+			fireEvent.click(within(commands()).getByRole("button", { name: "Right-to-left text" }))
+			await waitFor(() => {
+				expect(mounted.ops).toHaveLength(1)
+			})
+
+			const sent = mounted.ops[0] as unknown as { readonly body: TextBody; readonly ops?: readonly { readonly body: TextBody }[] }
+
+			expect((sent.ops ?? [sent]).map(op => op.body.paragraphs[0]?.pPr.rtl)).toEqual(rtl)
+			cleanup()
+		}
+	})
+
+	it("toggles right-to-left on the open body", async () => {
+		for (const [paragraph, rtl] of [
+			[{}, true],
+			[{ rtl: true }, false]
+		] as const) {
+			const mounted = mount({ body: { run: {}, paragraph } })
+
+			fireEvent.click(within(commands()).getByRole("button", { name: "Right-to-left text" }))
+			await waitFor(() => {
+				expect(mounted.runs).toHaveLength(1)
+			})
+			expect(ran(mounted.runs[0]).pPr.rtl).toBe(rtl)
+			cleanup()
+		}
+	})
+
+	it("gives focus back to where it was after a menu's command or a font picked", async () => {
+		mount({ body: { run: {}, paragraph: {} } })
+
+		const text = document.body.appendChild(document.createElement("div"))
+
+		text.tabIndex = 0
+
+		for (const [trigger, open, role, name] of [
+			["button", "Underline style", "menuitemradio", "Double"],
+			["button", "More text formats", "menuitemradio", "Small caps"],
+			["button", "Line spacing", "menuitemradio", "2"],
+			["button", "Columns", "menuitemradio", "2 columns"],
+			["combobox", "Font", "option", "Arial"]
+		] as const) {
+			text.focus()
+			fireEvent.click(within(commands()).getByRole(trigger, { name: open }))
+
+			const item = await screen.findByRole(role, { name })
+
+			fireEvent.pointerDown(item, { pointerType: "mouse", button: 0 })
+			fireEvent.click(item)
+
+			// A menu of choices stays open for another one.
+			if (role === "menuitemradio") fireEvent.keyDown(item, { key: "Escape" })
+
+			await waitFor(() => {
+				expect(screen.queryByRole(role, { name })).toBeNull()
+				expect(document.activeElement, open).toBe(text)
+			})
+		}
+
+		text.remove()
+	})
+
+	it("sets a tab position typed but not set yet on Apply, and says one it cannot set", async () => {
+		const mounted = mount({ body: { run: {}, paragraph: {} } })
+		const dialog = await openParagraph()
+		const position = within(dialog).getByLabelText("Tab stop position (in)")
+		const apply = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Apply" })
+
+		fireEvent.change(position, { target: { value: "x" } })
+		expect(apply.disabled).toBe(true)
+		expect(
+			within(dialog)
+				.getAllByRole("alert")
+				.map(alert => alert.textContent)
+		).toEqual(["Enter a valid position; a paragraph holds at most 32 tab stops."])
+
+		fireEvent.change(position, { target: { value: "2" } })
+		expect(within(dialog).queryByRole("alert")).toBeNull()
+		fireEvent.click(apply)
+		await waitFor(() => {
+			expect(mounted.runs).toHaveLength(1)
+		})
+		expect(ran(mounted.runs[0]).pPr.tabs).toEqual([{ pos: 2 * 914_400, algn: "l" }])
+	})
+
+	it("takes a refused tab position once clearing a stop makes room for it", async () => {
+		const tabs = Array.from({ length: 32 }, (_, index) => ({ pos: (index + 1) * 914_400, algn: "l" as const }))
+
+		mount({ body: { run: {}, paragraph: { tabs } } })
+
+		const dialog = await openParagraph()
+
+		fireEvent.change(within(dialog).getByLabelText("Tab stop position (in)"), { target: { value: "0.5" } })
+		fireEvent.click(within(dialog).getByRole("button", { name: "Set" }))
+		expect(within(dialog).getByRole("alert")).toBeTruthy()
+
+		const [clear] = within(dialog).getAllByRole("button", { name: "Clear" })
+
+		if (clear === undefined) throw new Error("no tab stop to clear")
+
+		fireEvent.click(clear)
+		expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Apply" }).disabled).toBe(false)
+		expect(within(dialog).queryByRole("alert")).toBeNull()
+	})
+
+	it("links a slide by its number where nothing is selected", async () => {
+		const mounted = mount({ body: { run: {} } })
+
+		fireEvent.click(within(commands()).getByRole("button", { name: "Link" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Link" })
+
+		fireEvent.click(within(dialog).getByRole("combobox", { name: "Link to" }))
+
+		const slide = await screen.findByRole("option", { name: "Slide in this presentation" })
+
+		fireEvent.pointerDown(slide, { pointerType: "mouse", button: 0 })
+		fireEvent.click(slide)
+		await act(async () => {
+			fireEvent.click(within(dialog).getByRole("button", { name: "Apply" }))
+			await Promise.resolve()
+		})
+		expect(ran(mounted.runs[0], 6).runs).toMatchObject([
+			{ text: "Title" },
+			{ text: "Slide 1", rPr: { hlinkClick: { kind: "slide", slide: ref } } }
+		])
 	})
 
 	it("links to http, https or mailto addresses and to slides only", async () => {

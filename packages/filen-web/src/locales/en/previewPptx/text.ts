@@ -123,7 +123,7 @@ export const previewPptxText = {
 	/** Presentation editor — button and dialog: a link on the selected text */
 	previewPptxTextLink: "Link",
 	/** Presentation editor — link dialog description */
-	previewPptxTextLinkDescription: "Link the selected text to a web address or to a slide in this presentation.",
+	previewPptxTextLinkDescription: "Link to a web address or to a slide in this presentation.",
 	/** Presentation editor — link dialog: what the link goes to */
 	previewPptxTextLinkKind: "Link to",
 	/** Presentation editor — link dialog choice */

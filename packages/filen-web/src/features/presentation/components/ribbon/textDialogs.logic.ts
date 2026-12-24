@@ -70,12 +70,18 @@ function decimal(text: string): number {
 	return trimmed === "" ? Number.NaN : Number(trimmed.replace(",", "."))
 }
 
+// Points; "" for a share of the text's height. Nothing set draws none.
 function pointsText(spacing: ParaProps["spcBef"]): string {
-	return spacing !== undefined && "pts" in spacing ? String(spacing.pts / 100) : ""
+	if (spacing === undefined) return "0"
+	if ("pts" in spacing) return String(spacing.pts / 100)
+
+	return spacing.pct === 0 ? "0" : ""
 }
 
-function ruleOf(spacing: ParaProps["lnSpc"]): { readonly rule: LineRule | ""; readonly at: string } {
-	if (spacing === undefined) return { rule: "", at: "" }
+// Nothing set draws single spacing.
+const SINGLE: NonNullable<ParaProps["lnSpc"]> = { pct: 100_000 }
+
+function ruleOf(spacing: NonNullable<ParaProps["lnSpc"]>): { readonly rule: LineRule; readonly at: string } {
 	if ("pts" in spacing) return { rule: "exactly", at: String(spacing.pts / 100) }
 	if (spacing.pct === 100_000) return { rule: "single", at: "" }
 	if (spacing.pct === 150_000) return { rule: "onePointFive", at: "" }
@@ -112,9 +118,9 @@ export function paragraphForm(paragraphs: readonly ParaProps[], unit: DocxLength
 	const marL = agreed(paragraphs, paragraph => paragraph.marL, Object.is)
 	const special = agreed(paragraphs, paragraph => specialOf(paragraph.indent), Object.is)
 	const by = agreed(paragraphs, paragraph => Math.abs(paragraph.indent ?? 0), Object.is)
-	const spcBef = agreed(paragraphs, paragraph => paragraph.spcBef, sameJson)
-	const spcAft = agreed(paragraphs, paragraph => paragraph.spcAft, sameJson)
-	const lnSpc = agreed(paragraphs, paragraph => paragraph.lnSpc, sameJson)
+	const spcBef = agreed(paragraphs, paragraph => pointsText(paragraph.spcBef), Object.is)
+	const spcAft = agreed(paragraphs, paragraph => pointsText(paragraph.spcAft), Object.is)
+	const lnSpc = agreed(paragraphs, paragraph => paragraph.lnSpc ?? SINGLE, sameJson)
 	const defTabSz = agreed(paragraphs, paragraph => paragraph.defTabSz, Object.is)
 	const tabs = agreed(paragraphs, paragraph => paragraph.tabs ?? [], sameTabs)
 	const line = lnSpc === undefined ? { rule: "" as const, at: "" } : ruleOf(lnSpc.value)
@@ -123,8 +129,8 @@ export function paragraphForm(paragraphs: readonly ParaProps[], unit: DocxLength
 		before: lengthText(marL?.value, unit),
 		special: special?.value ?? "",
 		by: special === undefined || special.value === "none" || by === undefined ? "" : lengthText(by.value, unit),
-		spaceBefore: pointsText(spcBef?.value),
-		spaceAfter: pointsText(spcAft?.value),
+		spaceBefore: spcBef?.value ?? "",
+		spaceAfter: spcAft?.value ?? "",
 		rule: line.rule,
 		at: line.at,
 		defaultTab: lengthText(defTabSz?.value, unit),
@@ -242,6 +248,15 @@ export function setTabStop(tabs: readonly TabStop[], text: string, algn: TabAlig
 	if (rest.length >= MAX_TAB_STOPS) return null
 
 	return [...rest, { pos, algn }].sort((a, b) => a.pos - b.pos)
+}
+
+// The form with a tab position typed but not set yet, which Apply sets as Set does; null when it cannot be set.
+export function withTypedTabStop(form: ParagraphForm, text: string, algn: TabAlign, unit: DocxLengthUnit): ParagraphForm | null {
+	if (text.trim() === "") return form
+
+	const tabs = setTabStop(form.tabs, text, algn, unit)
+
+	return tabs === null ? null : { ...form, tabs }
 }
 
 export function tabPositionText(tab: TabStop, unit: DocxLengthUnit): string {

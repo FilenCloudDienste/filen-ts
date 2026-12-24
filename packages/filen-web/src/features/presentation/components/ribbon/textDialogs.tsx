@@ -23,6 +23,7 @@ import {
 	tabPositionText,
 	textBoxForm,
 	textBoxPatch,
+	withTypedTabStop,
 	type AutofitChoice,
 	type LineRule,
 	type ParagraphForm,
@@ -129,7 +130,10 @@ function ParagraphFields({ target, held, onClose }: { target: TextTarget; held: 
 	const [tabAt, setTabAt] = useState("")
 	const [tabAlign, setTabAlign] = useState<TabAlign>("l")
 	const [tabRefused, setTabRefused] = useState(false)
-	const patch = paragraphPatch(initial, form, unit)
+	const typed = withTypedTabStop(form, tabAt, tabAlign, unit)
+	// Set on an empty position is refused too, which Apply is not.
+	const tabInvalid = typed === null || (tabRefused && tabAt.trim() === "")
+	const patch = typed === null ? null : paragraphPatch(initial, typed, unit)
 	const change = (next: Partial<ParagraphForm>): void => {
 		setForm({ ...form, ...next })
 	}
@@ -280,7 +284,7 @@ function ParagraphFields({ target, held, onClose }: { target: TextTarget; held: 
 						<TextField
 							label={t("previewDocxTabPosition", { unit })}
 							value={tabAt}
-							invalid={tabRefused}
+							invalid={tabInvalid}
 							onChange={value => {
 								setTabAt(value)
 								setTabRefused(false)
@@ -311,9 +315,9 @@ function ParagraphFields({ target, held, onClose }: { target: TextTarget; held: 
 							{t("previewDocxTabSet")}
 						</Button>
 					</div>
-					{tabRefused ? <FieldError>{t("previewPptxTextTabInvalid")}</FieldError> : null}
+					{tabInvalid ? <FieldError>{t("previewPptxTextTabInvalid")}</FieldError> : null}
 				</div>
-				{patch === null ? <FieldError>{t("previewDocxInvalidNumber")}</FieldError> : null}
+				{typed !== null && patch === null ? <FieldError>{t("previewDocxInvalidNumber")}</FieldError> : null}
 			</FieldGroup>
 		</FormDialog>
 	)

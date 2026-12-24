@@ -431,8 +431,9 @@ function linkAround($pos: ResolvedPos, link: Action): { readonly from: number; r
 
 // A link on the selected text (the whole link a caret is in, as caretRunProps shows it; else the word around it): a URL
 // (http, https or mailto; stored as the save proof's classifier reads it, presentationHref) or a slide; undefined
-// removes it. A run whose link is drawn in its own colour keeps that.
-export function setHyperlink(link: Action | undefined, defaults: TextDefaults = NO_DEFAULTS): TextCommand {
+// removes it. At a caret in neither, the link is inserted, reading `text` (a URL without one: its address). A run whose
+// link is drawn in its own colour keeps that.
+export function setHyperlink(link: Action | undefined, defaults: TextDefaults = NO_DEFAULTS, text?: string): TextCommand {
 	const action = link === undefined ? undefined : linkable(link)
 
 	if (action === null) return () => false
@@ -458,10 +459,35 @@ export function setHyperlink(link: Action | undefined, defaults: TextDefaults = 
 				return true
 			}
 
-			if (wordAround($from) === undefined) return false
+			if (wordAround($from) === undefined) {
+				if (action !== undefined) return insertLink(action, text ?? (action.kind === "url" ? action.href : ""))(state, dispatch)
+				// A link only the next typing has goes from there.
+				if (current === undefined) return false
+			}
 		}
 
 		return mapRunProps(defaults, map)(state, dispatch)
+	}
+}
+
+// `link` at the caret, reading `text`, in the caret's formatting; what is typed after it is no part of it.
+function insertLink(link: Action, text: string): TextCommand {
+	return (state, dispatch) => {
+		if (text === "") return false
+
+		if (dispatch !== undefined) {
+			const { hlinkClick: _old, ...rPr } = caretRunProps(state)
+			const linked = presentationTextSchema.text(text, [RUN_MARK.create({ rPr: { ...rPr, hlinkClick: link } })])
+
+			dispatch(
+				state.tr
+					.replaceSelectionWith(linked, false)
+					.setStoredMarks([RUN_MARK.create({ rPr })])
+					.scrollIntoView()
+			)
+		}
+
+		return true
 	}
 }
 

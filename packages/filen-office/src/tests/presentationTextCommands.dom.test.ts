@@ -7,6 +7,7 @@ import {
 	horizontalMove,
 	insertLineBreak,
 	pastedSlice,
+	selectAllIn,
 	selectionRunProps,
 	setBullet,
 	setHyperlink,
@@ -23,8 +24,8 @@ import {
 	type TextCommand,
 	type TextDefaults
 } from "../core/presentation/edit/commands/text"
-import type { TextBody } from "../core/presentation/model"
-import { bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
+import { slideRef, type TextBody } from "../core/presentation/model"
+import { RUN_MARK, bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
 import { safeClipboardHtml } from "../react/docx/edit/clipboard"
 
 // The ribbon's and the keyboard's text commands over the editing schema: run properties on a selection (the word
@@ -386,6 +387,59 @@ describe("presentation text commands", () => {
 		const linked = run(setHyperlink({ kind: "url", href: "https://example.com" }), stored)
 
 		expect(body(linked).paragraphs[0]?.runs.map(each => (each.kind === "r" ? each.text : each.kind))).toEqual(["Hello", " world"])
+	})
+
+	it("a caret in no word and no link gets the address, or the slide's given text, as a link of its own", () => {
+		const link = { kind: "url" as const, href: "https://filen.io" }
+		const set = setHyperlink({ kind: "url", href: " https://filen.io " })
+
+		// At a word's end, in the caret's formatting; what is typed next is no part of the link.
+		const start = state(BODY, 6)
+		const inserted = run(set, start)
+		const typed = inserted.apply(inserted.tr.insertText("!"))
+
+		expect(inserted.selection.from).toBe(6 + link.href.length)
+		expect(body(typed).paragraphs[0]?.runs).toEqual([
+			{ kind: "r", text: "Hello", rPr: { lang: "en-GB" } },
+			{ kind: "r", text: link.href, rPr: { lang: "en-GB", hlinkClick: link } },
+			{ kind: "r", text: "! world", rPr: { lang: "en-GB" } }
+		])
+
+		// In an empty paragraph, whose mark holds no link.
+		const empty = state(BODY, 22)
+
+		expect(empty.selection.$from.parent.content.size).toBe(0)
+		expect(body(run(set, empty)).paragraphs[2]).toMatchObject({
+			runs: [{ kind: "r", text: link.href, rPr: { sz: 2000, hlinkClick: link } }],
+			endRPr: { sz: 2000 }
+		})
+
+		const slide = { kind: "slide" as const, slide: slideRef(257) }
+
+		expect(body(run(setHyperlink(slide, undefined, "Slide 2"), empty)).paragraphs[2]?.runs).toEqual([
+			{ kind: "r", text: "Slide 2", rPr: { sz: 2000, hlinkClick: slide } }
+		])
+		expect(setHyperlink(slide)(empty)).toBe(false)
+		expect(setHyperlink({ kind: "url", href: "javascript:alert(1)" })(empty)).toBe(false)
+		expect(setHyperlink(undefined)(empty)).toBe(false)
+	})
+
+	it("a link given to a selected shape without text puts no text in it", () => {
+		const source: TextBody = { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [] }] }
+		const linked = run(setHyperlink({ kind: "url", href: "https://filen.io" }), selectAllIn(state(source)))
+
+		expect(body(linked, source).paragraphs[0]?.runs).toEqual([])
+	})
+
+	it("removes a link only the next typing would have", () => {
+		const start = state(BODY, 6)
+		const rPr = { lang: "en-GB", hlinkClick: { kind: "url" as const, href: "https://filen.io" } }
+		const stored = start.apply(start.tr.setStoredMarks([RUN_MARK.create({ rPr })]))
+		const removed = run(setHyperlink(undefined), stored)
+
+		expect(selectionRunProps(stored, BOLD_TITLE).hlinkClick).toBeDefined()
+		expect(selectionRunProps(removed, BOLD_TITLE).hlinkClick).toBeUndefined()
+		expect(removed.doc.eq(start.doc)).toBe(true)
 	})
 
 	it("reads the selection's shown format where the runs agree", () => {

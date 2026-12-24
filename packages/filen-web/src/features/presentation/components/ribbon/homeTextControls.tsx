@@ -239,6 +239,8 @@ function FontPicker({ target }: { target: TextTarget }) {
 			onOpenChange={focus.opened}
 			onOpenChangeComplete={focus.settled}
 			onValueChange={next => {
+				focus.kept()
+
 				if (typeof next === "string" && next !== MIXED)
 					target.apply(defaults => setRunProps({ latin: { typeface: next } }, defaults))
 			}}
@@ -305,6 +307,8 @@ function SizePicker({ target }: { target: TextTarget }) {
 			onOpenChange={focus.opened}
 			onOpenChangeComplete={focus.settled}
 			onValueChange={next => {
+				focus.kept()
+
 				if (typeof next === "string" && next !== MIXED) target.apply(defaults => setRunProps({ sz: Number(next) }, defaults))
 			}}
 		>
@@ -353,7 +357,7 @@ function UnderlineMenu({ target }: { target: TextTarget }) {
 				<DropdownMenuRadioGroup
 					value={target.run.u ?? ""}
 					onValueChange={value => {
-						focus.ran()
+						focus.kept()
 						target.apply(defaults => setRunProps({ u: value as NonNullable<RunProps["u"]> }, defaults))
 					}}
 				>
@@ -390,7 +394,7 @@ function MoreFormatsMenu({ target }: { target: TextTarget }) {
 				<DropdownMenuCheckboxItem
 					checked={target.run.strike === "dblStrike"}
 					onCheckedChange={() => {
-						focus.ran()
+						focus.kept()
 						target.apply(defaults => toggleStrike(defaults, "dblStrike"))
 					}}
 				>
@@ -400,7 +404,7 @@ function MoreFormatsMenu({ target }: { target: TextTarget }) {
 				<DropdownMenuRadioGroup
 					value={target.run.cap ?? "none"}
 					onValueChange={value => {
-						focus.ran()
+						focus.kept()
 						target.apply(defaults => setRunProps({ cap: value as NonNullable<RunProps["cap"]> }, defaults))
 					}}
 				>
@@ -418,11 +422,8 @@ function MoreFormatsMenu({ target }: { target: TextTarget }) {
 				<DropdownMenuRadioGroup
 					value={String(spc)}
 					onValueChange={value => {
-						focus.ran()
-
-						const next = Number(value)
-
-						target.apply(defaults => setRunProps({ spc: next === 0 ? null : next }, defaults))
+						focus.kept()
+						target.apply(defaults => setRunProps({ spc: Number(value) }, defaults))
 					}}
 				>
 					<DropdownMenuLabel>{t("previewPptxTextCharacterSpacing")}</DropdownMenuLabel>
@@ -589,7 +590,7 @@ function ListMenu({ target, kind }: { target: TextTarget; kind: "bullets" | "num
 				>
 					<DropdownMenuItem
 						onClick={() => {
-							focus.ran()
+							focus.kept()
 							target.apply(defaults => setParaProps({ bullet: { kind: "none" } }, defaults))
 						}}
 					>
@@ -601,7 +602,7 @@ function ListMenu({ target, kind }: { target: TextTarget; kind: "bullets" | "num
 							key={item.key}
 							className={cn(shown !== undefined && JSON.stringify(shown) === JSON.stringify(item.bullet) && "bg-accent")}
 							onClick={() => {
-								focus.ran()
+								focus.kept()
 								target.apply(defaults => setBullet(item.bullet, defaults, item.font))
 							}}
 						>
@@ -642,7 +643,7 @@ function LineSpacingMenu({ target }: { target: TextTarget }) {
 				<DropdownMenuRadioGroup
 					value={value}
 					onValueChange={next => {
-						focus.ran()
+						focus.kept()
 						target.apply(defaults => setParaProps({ lnSpc: { pct: Math.round(Number(next) * 100_000) } }, defaults))
 					}}
 				>
@@ -700,7 +701,7 @@ function BodyMenu<V extends string | number>({
 				<DropdownMenuRadioGroup
 					value={value === undefined ? "" : String(value)}
 					onValueChange={next => {
-						focus.ran()
+						focus.kept()
 
 						const item = items.find(entry => String(entry.value) === next)
 
@@ -730,6 +731,12 @@ function LinkDialog({ target, editor, onClose }: { target: TextTarget; editor: T
 	const urlId = useId()
 	const action = linkOfChoice(kind, url, slide, editor.info)
 	const invalid = kind === "url" && url.trim() !== "" && action === null
+	const slides = editor.info.slides.map((entry, index) => ({
+		value: String(entry.ref),
+		label: t("previewPptxActionSlideNumber", { number: index + 1 })
+	}))
+	// What a link inserted at a bare caret reads (an address reads as itself).
+	const text = kind === "slide" ? slides.find(entry => entry.value === slide)?.label : undefined
 
 	return (
 		<FormDialog
@@ -746,7 +753,7 @@ function LinkDialog({ target, editor, onClose }: { target: TextTarget; editor: T
 			onSubmit={event => {
 				event.preventDefault()
 
-				if (action !== null) target.apply(defaults => setHyperlink(action, defaults))
+				if (action !== null) target.apply(defaults => setHyperlink(action, defaults, text))
 
 				onClose()
 			}}
@@ -780,10 +787,7 @@ function LinkDialog({ target, editor, onClose }: { target: TextTarget; editor: T
 				<DocxChoiceField
 					label={t("previewPptxTextLinkSlide")}
 					value={slide}
-					items={editor.info.slides.map((entry, index) => ({
-						value: String(entry.ref),
-						label: t("previewPptxActionSlideNumber", { number: index + 1 })
-					}))}
+					items={slides}
 					onChange={setSlide}
 				/>
 			)}
@@ -859,6 +863,12 @@ function ParagraphControls({ target, editor }: { target: TextTarget; editor: Tex
 	const bodyPr = target.bodyPr
 	const disabled = !target.enabled
 	const para = (patch: ParaPatch) => (defaults: TextDefaults) => setParaProps(patch, defaults)
+	// Off where every paragraph shows it, else on: one direction for all the shapes selected, written over an inherited one.
+	const toggleRightToLeft = async (): Promise<void> => {
+		const paragraphs = await target.readParagraphs()
+
+		target.apply(para({ rtl: !paragraphs.every(shown => shown.rtl === true) }))
+	}
 
 	return (
 		<>
@@ -905,7 +915,7 @@ function ParagraphControls({ target, editor }: { target: TextTarget; editor: Tex
 				pressed={paragraph.rtl === true}
 				disabled={disabled}
 				onClick={() => {
-					target.apply(para({ rtl: paragraph.rtl === true ? null : true }))
+					void toggleRightToLeft()
 				}}
 			/>
 			<BodyMenu
