@@ -15,11 +15,13 @@ export interface EarlierVersionsWarningProps {
 	item: DriveItem
 	open: boolean
 	onOpenChange: (open: boolean) => void
+	// Runs once the deletion is confirmed: false keeps every version (what reads one of them could not let go of it).
+	beforeDelete: () => Promise<boolean>
 }
 
 // After an in-place save whose changes removed content (redaction, deleted pages, ...): the earlier versions still
 // hold it. Offers deleting them, confirmed first like the versions panel's Delete all (permanent, irreversible).
-export function EarlierVersionsWarning({ item, open, onOpenChange }: EarlierVersionsWarningProps) {
+export function EarlierVersionsWarning({ item, open, onOpenChange, beforeDelete }: EarlierVersionsWarningProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const isOnline = useIsOnline()
 	const [confirming, setConfirming] = useState(false)
@@ -39,7 +41,7 @@ export function EarlierVersionsWarning({ item, open, onOpenChange }: EarlierVers
 		}
 
 		setPending(true)
-		const done = await deleteEarlierVersions(item)
+		const done = (await beforeDelete()) && (await deleteEarlierVersions(item))
 		setPending(false)
 		setConfirming(false)
 

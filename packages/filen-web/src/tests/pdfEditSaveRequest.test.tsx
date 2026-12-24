@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { StrictMode, useEffect } from "react"
-import { act, render, renderHook, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react"
 import "@/lib/i18n"
 import type { PdfEditSessionModel } from "@filen/office/react/pdfedit"
 import type { PdfEditPhase } from "@/features/pdf/session/swap"
@@ -11,14 +11,16 @@ import type { PdfToolSaveOutcome } from "@/features/pdf/tools/registry"
 import type { PdfSigningRequest } from "@/features/pdf/signing/signDocument"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { PresentationSaveEdits } from "@/features/drive/lib/previewSave.logic"
-import { linkedFileItem } from "@/tests/fixtures/sdk"
+import { linkedFileItem, ownedFileItem } from "@/tests/fixtures/sdk"
+import { testUuid } from "@/tests/support/uuid"
 import { toast } from "sonner"
 
 // The viewer's editing hook as a tool's save request goes through it: the overlay's Save refused before the save
 // itself (a flatten that fails, a hold taken during a tool's step) still ends the request, a signing save skips the
 // flatten, and the viewer going away releases the second PDFs held for inserting after the editor closed. Changes the
 // document does not hold yet count as unsaved, a flatten the document refuses is no part of a save, and a signing the
-// document has no memory for opens the editor again on the saved file.
+// document has no memory for opens the editor again on the saved file. Deleting the earlier versions a save offers moves
+// the editor off the version it still reads first, and holds changes until the offer is answered.
 
 vi.mock("@/features/pdf/save/remoteChange", () => ({
 	checkRemoteHead: vi.fn(() => Promise.reject(new Error("offline")))
@@ -26,6 +28,7 @@ vi.mock("@/features/pdf/save/remoteChange", () => ({
 
 vi.mock("@/features/pdf/session/engineWorker", { spy: true })
 vi.mock("@/features/pdf/save/pdfSave", { spy: true })
+vi.mock("@/features/pdf/save/earlierVersions", () => ({ deleteEarlierVersions: vi.fn(() => Promise.resolve(true)) }))
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),
@@ -48,6 +51,7 @@ const { PdfPagesController } = await import("@/features/pdf/pages/pagesControlle
 const { checkRemoteHead } = await import("@/features/pdf/save/remoteChange")
 const { savePdfVersion } = await import("@/features/pdf/save/pdfSave")
 const { openPdfEngine } = await import("@/features/pdf/session/engineWorker")
+const { deleteEarlierVersions } = await import("@/features/pdf/save/earlierVersions")
 
 const STATE = {
 	revision: 1,
@@ -568,6 +572,352 @@ describe("signing a saved document whose editor is still on the file before that
 		expect(dispatched).toEqual([])
 		expect(error).toHaveBeenCalledTimes(1)
 		rendered.unmount()
+	})
+})
+
+describe("deleting the earlier versions a save offers", () => {
+	const SAVED = ownedFileItem("contract.pdf", "application/pdf", { uuid: testUuid("saved") })
+
+	// The viewer with its dialogs, after a save that removed content and offers deleting the earlier versions; a change
+	// was made during that save. `order`: engines opened on a file, versions deleted, and what ran on which engine.
+	async function offered(readsReplaced: boolean) {
+		const order: string[] = []
+		const view: { current: ReturnType<typeof usePdfEdit> | null } = { current: null }
+		const onSave = vi.fn(() => false)
+		const host = { writable: true, onDirtyChange: () => undefined, saveRef: { current: null }, onSave }
+		const item = ownedFileItem("contract.pdf", "application/pdf")
+
+		// Under the viewer, as what binds its save source for the overlay is.
+		function Binding({ current }: { current: ReturnType<typeof usePdfEdit> }) {
+			useEffect(() => {
+				view.current = current
+			})
+
+			return null
+		}
+
+		function Viewer() {
+			const current = usePdfEdit(item, "authed", host)
+
+			return (
+				<>
+					<Binding current={current} />
+					{current.dialogs}
+				</>
+			)
+		}
+
+		const rendered = render(<Viewer />)
+		const now = () => {
+			if (view.current === null) throw new Error("no viewer")
+
+			return view.current
+		}
+		const engine = {
+			client: {
+				call: (op: string) => Promise.resolve(op === "state" ? { ...STATE, dirty: false } : null),
+				queued: () => ({ promise: Promise.resolve(null), cancel: () => undefined })
+			},
+			opened: { status: "open", access: "none", document: { encryption: "None" } },
+			close: () => Promise.resolve({ heapBytes: 0 })
+		} as unknown as PdfEngine
+
+		vi.mocked(openPdfEngine).mockImplementation(({ file }) => {
+			order.push(`open ${(file as { uuid: string }).uuid}`)
+
+			return Promise.resolve(engine)
+		})
+		vi.mocked(deleteEarlierVersions).mockImplementation(file => {
+			order.push(`delete ${file.data.uuid}`)
+
+			return Promise.resolve(true)
+		})
+
+		const old = fakeSession(undefined, { dirty: false }).session
+
+		editing(now().swap, old)
+		vi.mocked(checkRemoteHead).mockResolvedValueOnce({ kind: "current" })
+		vi.mocked(savePdfVersion).mockImplementationOnce(deps => {
+			const release = deps.hold()
+
+			return Promise.resolve({
+				commit: (saved: DriveItem) => {
+					deps.onEarlierVersions?.(saved, readsReplaced)
+					release()
+
+					return Promise.resolve({ dirty: false })
+				}
+			} as unknown as PresentationSaveEdits)
+		})
+		await act(async () => {
+			const edits = await now().saveSource?.({ auto: false })
+
+			now().toolContext.edit(session => {
+				order.push(session === old ? "change on the old file" : "change on the saved file")
+
+				return Promise.resolve()
+			})
+			await edits?.commit(SAVED)
+		})
+
+		return { order, now, rendered, onSave }
+	}
+
+	const press = (name: string): Promise<void> =>
+		act(async () => {
+			// The topmost dialog's button.
+			const button = screen.getAllByRole("button", { name }).at(-1)
+
+			if (button === undefined) throw new Error(`no ${name} button`)
+
+			fireEvent.click(button)
+			await new Promise(resolve => setTimeout(resolve, 5))
+		})
+	const confirm = async (): Promise<void> => {
+		await press("Delete earlier versions")
+		await press("Delete earlier versions")
+	}
+
+	it("opens the editor on the saved version first, once, and keeps a change made during the save", async () => {
+		const info = vi.spyOn(toast, "info").mockReturnValue("id")
+		const { order, now, rendered } = await offered(true)
+
+		// Held, though the save itself ended.
+		expect(order).toEqual([])
+		expect(now().phase).toMatchObject({ kind: "editing", saving: true })
+		expect(now().history).toMatchObject({ saving: false, canSave: false, canUndo: false })
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file"])
+		expect(info).toHaveBeenCalledTimes(1)
+		expect(now().phase).toMatchObject({ kind: "editing", saving: false, respawned: true })
+		rendered.unmount()
+	})
+
+	it("leaves the editor and its history as they are when the offer is closed", async () => {
+		const { order, now, rendered } = await offered(true)
+
+		await press("Close")
+		expect(order).toEqual(["change on the old file"])
+		expect(now().phase).toMatchObject({ kind: "editing", saving: false, respawned: false })
+		rendered.unmount()
+	})
+
+	it("opens nothing again when the save already moved the editor", async () => {
+		const { order, rendered } = await offered(false)
+
+		expect(order).toEqual(["change on the old file"])
+		await confirm()
+		expect(order).toEqual(["change on the old file", `delete ${SAVED.data.uuid}`])
+		rendered.unmount()
+	})
+
+	it("deletes nothing while the saved version does not open, keeps the change, and tries again when asked again", async () => {
+		const error = vi.spyOn(toast, "error").mockReturnValue("id")
+
+		vi.spyOn(toast, "info").mockReturnValue("id")
+
+		const { order, now, rendered } = await offered(true)
+
+		vi.mocked(openPdfEngine).mockRejectedValueOnce(new Error("offline"))
+		await confirm()
+		expect(order).toEqual([])
+		expect(error).toHaveBeenCalledTimes(1)
+		expect(now().phase.kind).toBe("reopenFailed")
+
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file"])
+		rendered.unmount()
+	})
+
+	it("does not open the saved version a second time when the versions could not be read at first", async () => {
+		vi.spyOn(toast, "info").mockReturnValue("id")
+
+		const { order, rendered } = await offered(true)
+
+		vi.mocked(deleteEarlierVersions).mockResolvedValueOnce(false)
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`])
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file"])
+		rendered.unmount()
+	})
+
+	it("deletes once confirmed while the editor already opens the saved version again", async () => {
+		const info = vi.spyOn(toast, "info").mockReturnValue("id")
+
+		vi.spyOn(toast, "error").mockReturnValue("id")
+
+		const { order, now, rendered } = await offered(true)
+
+		vi.mocked(openPdfEngine).mockRejectedValueOnce(new Error("offline"))
+		await confirm()
+		expect(now().phase.kind).toBe("reopenFailed")
+
+		// A tool's view asks for the session: the editor tries again by itself.
+		const open = vi.mocked(openPdfEngine).getMockImplementation()
+		let start: () => void = () => undefined
+
+		vi.mocked(openPdfEngine).mockImplementationOnce(
+			options =>
+				new Promise((resolve, reject) => {
+					start = () => {
+						open?.(options).then(resolve, reject)
+					}
+				})
+		)
+		act(() => {
+			now().toolContext.edit(() => Promise.resolve(), undefined, "read")
+		})
+		expect(now().phase.kind).toBe("starting")
+
+		await confirm()
+		expect(order).toEqual([])
+		await act(async () => {
+			start()
+			await new Promise(resolve => setTimeout(resolve, 5))
+		})
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file"])
+		expect(info).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+
+	it("opens nothing again when a tool already had the saved version opened after a failure", async () => {
+		vi.spyOn(toast, "info").mockReturnValue("id")
+		vi.spyOn(toast, "error").mockReturnValue("id")
+
+		const { order, now, rendered } = await offered(true)
+
+		vi.mocked(openPdfEngine).mockRejectedValueOnce(new Error("offline"))
+		await confirm()
+		await act(async () => {
+			now().toolContext.edit(() => Promise.resolve(), undefined, "read")
+			await new Promise(resolve => setTimeout(resolve, 5))
+		})
+		expect(now().phase).toMatchObject({ kind: "editing", saving: true })
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file"])
+		rendered.unmount()
+	})
+
+	// A Save asked for while the offer is open, and the overlay's Save running the viewer's save source again.
+	async function savedMeanwhile(auto: boolean) {
+		const mounted = await offered(true)
+
+		mounted.onSave.mockImplementation(() => {
+			void mounted
+				.now()
+				.saveSource?.({ auto: false })
+				.catch(() => undefined)
+
+			return true
+		})
+		vi.mocked(checkRemoteHead).mockResolvedValue({ kind: "current" })
+		vi.mocked(savePdfVersion).mockImplementation(() => {
+			mounted.order.push("save")
+
+			return Promise.reject(new Error("offline"))
+		})
+
+		const source = mounted.now().saveSource
+
+		if (auto) await expect(source?.({ auto })).resolves.toBeNull()
+		else await expect(source?.({ auto })).rejects.toMatchObject({ silent: true })
+
+		expect(mounted.onSave).not.toHaveBeenCalled()
+
+		return mounted
+	}
+
+	it("runs a Save asked for while the offer is open once it was answered, on the saved version", async () => {
+		vi.spyOn(toast, "info").mockReturnValue("id")
+
+		const { order, rendered, onSave } = await savedMeanwhile(false)
+
+		await confirm()
+		expect(order).toEqual([`open ${SAVED.data.uuid}`, `delete ${SAVED.data.uuid}`, "change on the saved file", "save"])
+		expect(onSave).toHaveBeenCalledTimes(1)
+		rendered.unmount()
+	})
+
+	it("runs that Save once when the offer is closed instead, and never one nobody asked for", async () => {
+		const asked = await savedMeanwhile(false)
+
+		await press("Close")
+		expect(asked.order).toEqual(["change on the old file", "save"])
+		expect(asked.onSave).toHaveBeenCalledTimes(1)
+		asked.rendered.unmount()
+
+		const auto = await savedMeanwhile(true)
+
+		await press("Close")
+		expect(auto.order).toEqual(["change on the old file"])
+		expect(auto.onSave).not.toHaveBeenCalled()
+		auto.rendered.unmount()
+	})
+
+	// The confirmed deletion with the saved version still opening; `opened` ends the opening.
+	async function opening() {
+		const mounted = await offered(true)
+		let opened: (engine: PdfEngine) => void = () => undefined
+		let poison: () => void = () => undefined
+
+		vi.mocked(openPdfEngine).mockImplementationOnce(({ onPoisoned }) => {
+			poison = () => {
+				onPoisoned?.("trap")
+			}
+
+			return new Promise(resolve => {
+				opened = resolve
+			})
+		})
+		await confirm()
+		expect(mounted.order).toEqual([])
+
+		const close = vi.fn(() => Promise.resolve({ heapBytes: 0 }))
+
+		return {
+			...mounted,
+			close,
+			poison: () => {
+				poison()
+			},
+			opened: () =>
+				act(async () => {
+					opened({ close } as unknown as PdfEngine)
+					await new Promise(resolve => setTimeout(resolve, 5))
+				})
+		}
+	}
+
+	it("still deletes once confirmed when the viewer closes while the saved version opens", async () => {
+		const error = vi.spyOn(toast, "error").mockReturnValue("id")
+		const { order, rendered, opened, close } = await opening()
+
+		rendered.unmount()
+		await opened()
+		expect(close).toHaveBeenCalledTimes(1)
+		expect(order).toEqual([`delete ${SAVED.data.uuid}`])
+		expect(error).not.toHaveBeenCalled()
+	})
+
+	it("still deletes once confirmed when the engine is poisoned while the saved version opens", async () => {
+		const { order, now, rendered, opened, poison } = await opening()
+
+		act(poison)
+		await opened()
+		expect(now().phase.kind).toBe("poisoned")
+		expect(order).toEqual([`delete ${SAVED.data.uuid}`])
+		rendered.unmount()
+	})
+
+	it("ends its hold with the viewer, nothing deleted", async () => {
+		const { order, now, rendered } = await offered(true)
+		const { swap } = now()
+
+		rendered.unmount()
+		expect(swap.getSnapshot().kind).toBe("view")
+		expect(swap.waiting()).toBe(false)
+		expect(order).toEqual([])
 	})
 })
 

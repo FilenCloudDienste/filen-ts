@@ -69,8 +69,9 @@ export interface PdfSaveDeps {
 	readonly onProtected?: (password: string | undefined) => void
 	// A new version was written whose changes since the last save removed content (deleted pages, redacted, cropped-away
 	// or replaced content), and the account keeps earlier versions (they still hold it): the user is offered deleting
-	// them.
-	readonly onEarlierVersions?: (saved: DriveItem) => void
+	// them. `readsReplaced`: the session still reads the file the save replaced, so it moves to `saved` before that one is
+	// deleted. Called under the save's hold (one taken here keeps changes waiting past the save).
+	readonly onEarlierVersions?: (saved: DriveItem, readsReplaced: boolean) => void
 }
 
 // A redacted file that failed the redaction check: nothing was uploaded. `failure` says what remained.
@@ -203,10 +204,16 @@ export async function serveHeldOutput(
 	return { buffer, port: channel.port2, length: size }
 }
 
+// Sessions whose history a save started again on the file it wrote: the document and that history are the engine's own
+// from then on, and nothing of them is read from the drive.
+const offDrive = new WeakSet<PdfEditSessionModel>()
+
 async function end(deps: PdfSaveDeps, outcome: "saved" | "copied" | "failed", next: PdfAfterSave): Promise<PdfSaveEnded> {
 	const ended = await deps.engine.client.call("saveEnd", { outcome, next })
 
 	deps.session.saved(ended)
+
+	if (ended.history === "reset") offDrive.add(deps.session)
 
 	return ended
 }
@@ -332,12 +339,14 @@ async function commitVersion(
 	// The file opens with its new passwords from now on (a respawn reads it with them).
 	if (begun.protection.kind !== "keep") deps.onProtected?.(openingPassword(begun.protection, undefined))
 
-	if ((!keepsOld && next === "continue") || adoptsByRespawn || deps.needsRespawn(ended.heapBytes)) {
+	const respawns = (!keepsOld && next === "continue") || adoptsByRespawn || deps.needsRespawn(ended.heapBytes)
+
+	if (respawns) {
 		if (await deps.respawn(saved)) deps.onHistoryReset()
 	} else if (ended.history === "reset") deps.onHistoryReset()
 
 	// Earlier versions still hold what this one removed.
-	if (begun.removesContent && keepsOld) deps.onEarlierVersions?.(saved)
+	if (begun.removesContent && keepsOld) deps.onEarlierVersions?.(saved, !respawns && !offDrive.has(deps.session))
 
 	return { dirty: deps.session.getSnapshot().state.dirty }
 }

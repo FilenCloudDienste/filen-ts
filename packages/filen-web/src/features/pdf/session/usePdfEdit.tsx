@@ -199,7 +199,14 @@ export function usePdfEdit(
 	// A save about to invalidate signatures, asking first.
 	const [invalidation, setInvalidation] = useState<{ readonly count: number; readonly answer: (confirmed: boolean) => void } | null>(null)
 	// The version an in-place save that removed content just wrote (its earlier versions still hold that content).
-	const [earlier, setEarlier] = useState<DriveItem | null>(null)
+	// `reader`: the session still reading one of them; `release` ends the hold taken for that.
+	const [earlier, setEarlier] = useState<{
+		readonly saved: DriveItem
+		readonly reader: PdfEditSessionModel | null
+		readonly release: () => void
+	} | null>(null)
+	// A Save asked for during that hold: it runs once the offer was answered.
+	const saveOnceAnswered = useRef(false)
 	// Extracted pages open as a new document over this one: unsaved until the draft is saved.
 	const openDraft = useSyncExternalStore(pages.subscribe, () => pages.getSnapshot().draft)
 	// The draft's Save as copy under way.
@@ -208,6 +215,15 @@ export function usePdfEdit(
 	// The save a tool asked for, taken by the next Save the overlay runs.
 	const saveRequest = useRef<PdfSaveRequest | null>(null)
 	const onDirtyChange = host?.onDirtyChange
+	const onSave = host?.onSave
+	const answered = earlier === null && !saving
+
+	useEffect(() => {
+		if (!answered || !saveOnceAnswered.current) return
+
+		saveOnceAnswered.current = false
+		onSave?.()
+	}, [answered, onSave])
 
 	useEffect(() => {
 		onDirtyChange?.(dirty || waiting || openDraft !== null)
@@ -322,8 +338,13 @@ export function usePdfEdit(
 					onProtected: password => {
 						swap.setPassword(password)
 					},
-					onEarlierVersions: saved => {
-						setEarlier(saved)
+					onEarlierVersions: (saved, readsReplaced) => {
+						// Changes wait until the offer is answered: made on the replaced file, they would go with its session.
+						setEarlier(
+							readsReplaced
+								? { saved, reader: current.session, release: swap.hold() }
+								: { saved, reader: null, release: () => undefined }
+						)
 					},
 					askRemote: () =>
 						new Promise(resolve => {
@@ -422,6 +443,14 @@ export function usePdfEdit(
 		return Promise.reject(error)
 	}
 
+	// A Save while another one holds the document: refused quietly. One the user asked for while the earlier versions'
+	// question holds it is not lost: it runs once that is answered.
+	const refusedWhileHeld = (): Promise<never> => {
+		if (earlier !== null && saveRequest.current === null) saveOnceAnswered.current = true
+
+		return refusedBeforeSave(new SaveRefusedError("previewPdfSaveFailed", { silent: true }), true)
+	}
+
 	// The overlay's Save on `live`. With "Flatten annotations" chosen the annotations are drawn in first, except for a
 	// signing save (signBegin needs the placed signature as the last step). A failed flatten ends a parked request.
 	const versionSave = (live: PdfEditSessionModel | null): Promise<PresentationSaveEdits> => {
@@ -516,6 +545,33 @@ export function usePdfEdit(
 			.finally(release)
 	}
 
+	// `reader` off the file the save of `saved` replaced, before that file is deleted. False when the saved one did not
+	// open (nothing is deleted then); asked again, it is tried again.
+	const leaveReplaced = async (saved: DriveItem, reader: PdfEditSessionModel): Promise<boolean> => {
+		const before = swap.getSnapshot()
+
+		// Any other opening is on the saved file: one under way is waited for, one that failed tried again.
+		if (before.kind === "editing" && before.session === reader) await respawnOn(narrowToAnyFile(saved))
+		else {
+			if (before.kind === "reopenFailed") swap.retry()
+
+			await swap.started()
+		}
+
+		const left = swap.getSnapshot()
+
+		if (left.kind === "reopenFailed") {
+			toast.error(t("previewPdfReopenFailed"))
+
+			return false
+		}
+
+		if (left.kind === "editing" && left !== before) toast.info(t("previewPdfHistoryReset"))
+
+		// Closed or stopped meanwhile, nothing reads the replaced file either.
+		return true
+	}
+
 	// The signatures a verifier cross-checks its reading of the editor's file against: pdf.js's (read before the swap)
 	// while the engine reads the file pdf.js read; once it reads one a save here wrote, the engine's own reading of it.
 	const expectedSignatures = (): Promise<readonly PdfSignatureFieldHint[] | null> => {
@@ -567,7 +623,8 @@ export function usePdfEdit(
 					dirty: dirty || draft !== undefined,
 					canUndo: snapshot.state.canUndo && snapshot.pending === 0 && !saving,
 					canRedo: snapshot.state.canRedo && snapshot.pending === 0 && !saving,
-					saving: saving || draftSaving,
+					// Held for the earlier versions' question, the save itself is over.
+					saving: (saving && earlier === null) || draftSaving,
 					canSave:
 						draft === undefined ? dirty && online && host?.writable === true && !saving : online && !saving && !draftSaving,
 					undo: () => {
@@ -778,17 +835,12 @@ export function usePdfEdit(
 		history,
 		// The overlay's Save streams through this while the editor has the document (never an autosave: PDFs save only
 		// when asked); with "Flatten annotations" chosen, they are drawn into the pages first (one undo step).
-		// One save at a time: another asked for while one holds the document is refused quietly.
+		// One save at a time (refusedWhileHeld).
 		saveSource:
 			draft !== undefined
 				? null
 				: phase.kind === "editing"
-					? options =>
-							options.auto
-								? Promise.resolve(null)
-								: saving
-									? refusedBeforeSave(new SaveRefusedError("previewPdfSaveFailed", { silent: true }), true)
-									: versionSave(session)
+					? options => (options.auto ? Promise.resolve(null) : saving ? refusedWhileHeld() : versionSave(session))
 					: // A Save while the editor starts (text typed into a field starts it) runs once it has the document.
 						phase.kind === "starting"
 						? options =>
@@ -846,11 +898,17 @@ export function usePdfEdit(
 				/>
 				{earlier === null ? null : (
 					<EarlierVersionsWarning
-						item={earlier}
+						item={earlier.saved}
 						open
 						onOpenChange={open => {
-							if (!open) setEarlier(null)
+							if (open) return
+
+							setEarlier(null)
+							earlier.release()
 						}}
+						beforeDelete={() =>
+							earlier.reader === null ? Promise.resolve(true) : leaveReplaced(earlier.saved, earlier.reader)
+						}
 					/>
 				)}
 				{protect.dialog}

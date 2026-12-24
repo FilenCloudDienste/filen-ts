@@ -213,6 +213,58 @@ describe("every PDF save ends", () => {
 		expect(calls.held).toBe(0)
 	})
 
+	it("says whether the session still reads the replaced file as earlier versions are offered for deletion, under its hold", async () => {
+		const begun: PdfSaveBegun = { ...WRITTEN, removesContent: true }
+		const offered = async (history: "kept" | "reset", needsRespawn: boolean, opens = true) => {
+			const calls: Calls = { ops: [], held: 0 }
+			const heldThen: number[] = []
+			const onEarlierVersions = vi.fn(() => {
+				heldThen.push(calls.held)
+			})
+			const deps = {
+				...saveDeps(calls, { upload: Promise.resolve({ uploaded: true }), begun, history }),
+				needsRespawn: () => needsRespawn,
+				onEarlierVersions
+			}
+
+			deps.respawn.mockResolvedValue(opens)
+			await (await savePdfVersion(deps, ITEM)).commit(ITEM)
+			expect(heldThen).toEqual([1])
+
+			return onEarlierVersions.mock.calls[0]
+		}
+
+		expect(await offered("kept", false)).toEqual([ITEM, true])
+		// On the written file, moved to a fresh engine by the save itself, or without one.
+		expect(await offered("reset", false)).toEqual([ITEM, false])
+		expect(await offered("kept", true)).toEqual([ITEM, false])
+		expect(await offered("kept", true, false)).toEqual([ITEM, false])
+	})
+
+	it("reads no replaced file any more once a save of the session started its history again on the written one", async () => {
+		const begun: PdfSaveBegun = { ...WRITTEN, removesContent: true }
+		const reads: boolean[] = []
+		const save = async (session: PdfEditSessionModel, history: "kept" | "reset"): Promise<void> => {
+			const deps = {
+				...saveDeps({ ops: [], held: 0 }, { upload: Promise.resolve({ uploaded: true }), begun, history }),
+				session,
+				onEarlierVersions: (_saved: DriveItem, readsReplaced: boolean) => {
+					reads.push(readsReplaced)
+				}
+			}
+
+			await (await savePdfVersion(deps, ITEM)).commit(ITEM)
+		}
+		const { session } = saveDeps({ ops: [], held: 0 })
+
+		await save(session, "kept")
+		await save(session, "reset")
+		await save(session, "kept")
+		// Another session, on a fresh engine, reads its file.
+		await save(saveDeps({ ops: [], held: 0 }).session, "kept")
+		expect(reads).toEqual([true, false, false, true])
+	})
+
 	it("moves a save a signing follows to a fresh engine when the file is too large to open in place", async () => {
 		const begun: PdfSaveBegun = { ...WRITTEN, size: PDF_ADOPT_MAX_BYTES + 1 }
 		const large = (adopt: boolean, history: "kept" | "reset" = "kept") => {
