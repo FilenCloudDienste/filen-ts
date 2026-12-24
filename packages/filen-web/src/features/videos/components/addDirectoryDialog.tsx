@@ -204,6 +204,7 @@ export function AddDirectoryDialog({ replacing }: { replacing: string[] }) {
 				<PickerBreadcrumb
 					pathStack={pathStack}
 					names={namesQuery.data}
+					disabled={busy}
 					onRoot={() => {
 						setStep(BROWSE)
 						goRoot()

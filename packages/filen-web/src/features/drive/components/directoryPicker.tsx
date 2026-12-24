@@ -26,9 +26,11 @@ export interface PickerBreadcrumbProps {
 	names: Record<string, string> | undefined
 	onRoot: () => void
 	onJump: (index: number) => void
+	// Holds the picker where it is, while it works on the open directory.
+	disabled?: boolean
 }
 
-export function PickerBreadcrumb({ pathStack, names, onRoot, onJump }: PickerBreadcrumbProps) {
+export function PickerBreadcrumb({ pathStack, names, onRoot, onJump, disabled }: PickerBreadcrumbProps) {
 	const { t } = useTranslation("drive")
 
 	return (
@@ -38,11 +40,12 @@ export function PickerBreadcrumb({ pathStack, names, onRoot, onJump }: PickerBre
 		>
 			<button
 				type="button"
-				disabled={pathStack.length === 0}
+				disabled={disabled === true || pathStack.length === 0}
 				onClick={onRoot}
 				className={cn(
 					"shrink-0",
-					pathStack.length === 0 ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground hover:underline"
+					pathStack.length === 0 ? "font-medium text-foreground" : "text-muted-foreground",
+					disabled !== true && pathStack.length > 0 && "hover:text-foreground hover:underline"
 				)}
 			>
 				{t("driveMyDrive")}
@@ -58,13 +61,14 @@ export function PickerBreadcrumb({ pathStack, names, onRoot, onJump }: PickerBre
 						/>
 						<button
 							type="button"
-							disabled={isLast}
+							disabled={disabled === true || isLast}
 							onClick={() => {
 								onJump(index)
 							}}
 							className={cn(
 								"min-w-0 shrink-0 truncate",
-								isLast ? "font-medium text-foreground" : "text-muted-foreground hover:text-foreground hover:underline"
+								isLast ? "font-medium text-foreground" : "text-muted-foreground",
+								disabled !== true && !isLast && "hover:text-foreground hover:underline"
 							)}
 						>
 							{names?.[uuid] ?? uuid}

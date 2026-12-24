@@ -102,27 +102,29 @@ export interface PhotoSearchEntry {
 }
 
 // Per item object: a favorite or rename patch replaces only the photos it touches, so the rest keep
-// their entries. A folder rename re-walks the listing, which replaces every item anyway.
-const entryCache = new WeakMap<PhotoItem, PhotoSearchEntry>()
+// their entries. A renamed or moved folder leaves its photos' objects as they are (the query shares equal
+// items across walks), so an entry holds only for the folder path it was built from.
+const entryCache = new WeakMap<PhotoItem, { folder: string; entry: PhotoSearchEntry }>()
 
 export function photoSearchEntry(item: PhotoItem, folders: Readonly<Record<string, string>>): PhotoSearchEntry {
+	const folder = folders[item.data.parent] ?? ""
 	const cached = entryCache.get(item)
 
-	if (cached !== undefined) {
-		return cached
+	if (cached?.folder === folder) {
+		return cached.entry
 	}
 
 	const date = new Date(captureTimestamp(item))
 	const category = previewType(item)
 	const entry: PhotoSearchEntry = {
-		text: normalizeSearchText(`${item.data.decryptedMeta?.name ?? ""}\n${folders[item.data.parent] ?? ""}`),
+		text: normalizeSearchText(`${item.data.decryptedMeta?.name ?? ""}\n${folder}`),
 		year: date.getFullYear(),
 		month: date.getMonth(),
 		day: date.getDate(),
 		kind: category === "video" ? "video" : category === "rawImage" ? "rawImage" : "image"
 	}
 
-	entryCache.set(item, entry)
+	entryCache.set(item, { folder, entry })
 
 	return entry
 }

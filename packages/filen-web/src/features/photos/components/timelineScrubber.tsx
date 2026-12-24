@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react"
+import { useEffect, useRef, useState, type PointerEvent, type WheelEvent } from "react"
 import { KEEP_SELECTION_PROPS } from "@/features/drive/lib/clickAway.logic"
 import { cn } from "@filen/shared"
 import { formatTimelineMonthName, timelineHeaderAt, timelineYearMarks, type PhotosTimeline } from "@/features/photos/lib/timeline"
@@ -9,14 +9,25 @@ const LABEL_MIN_GAP_PX = 18
 const TRACK_INSET_PX = 12
 // How long the month pill stays up after the last scroll event.
 const SCROLL_PILL_LINGER_MS = 900
+// How far from the handle's centre a finger still grabs it: a 44px target.
+const HANDLE_TOUCH_REACH_PX = 22
+// A wheel step reported in lines, as pixels.
+const WHEEL_LINE_PX = 16
+
+// A finger on the rail: on the handle, `grab` is how far below the handle's centre it landed; anywhere else it pans
+// the grid, and `y` is the finger's position the grid has scrolled up to.
+type RailTouch = { pointerId: number; kind: "handle"; grab: number } | { pointerId: number; kind: "pan"; y: number }
 
 // Stands in for the grid's scrollbar (hidden while this rail is shown): a track spanning the whole
 // scroll range, a tick where each year begins, and a handle at the current position. While the grid
 // scrolls, or the rail is hovered or dragged, a pill beside the handle (or the pointer) names the
-// month there. A press or drag jumps. Mouse and pen only; keyboard users keep the grid's own keys and
-// the scroll container's Page Up/Down, and touch keeps native scrolling.
+// month there. A mouse or pen press or drag jumps. A finger drags the handle from where it grabbed it and
+// pans the grid from anywhere else, so a swipe that starts here never jumps, and the wheel scrolls the
+// grid: the rail sits beside the scroll container, where neither reaches it natively. Keyboard users keep
+// the grid's own keys and the scroll container's Page Up/Down.
 export function TimelineScrubber({ timeline, scrollElement }: { timeline: PhotosTimeline; scrollElement: HTMLDivElement }) {
 	const railRef = useRef<HTMLDivElement>(null)
+	const touchRef = useRef<RailTouch | null>(null)
 	const [railHeight, setRailHeight] = useState(0)
 	const [scrollTop, setScrollTop] = useState(scrollElement.scrollTop)
 	const [viewportHeight, setViewportHeight] = useState(scrollElement.clientHeight)
@@ -106,25 +117,92 @@ export function TimelineScrubber({ timeline, scrollElement }: { timeline: Photos
 		scrollElement.scrollTo({ top: offsetAtY(y) })
 	}
 
+	function startTouch(event: PointerEvent<HTMLDivElement>): void {
+		const y = yWithin(event)
+		const grab = y - railY(scrollElement.scrollTop)
+		const onHandle = Math.abs(grab) <= HANDLE_TOUCH_REACH_PX
+
+		touchRef.current = onHandle ? { pointerId: event.pointerId, kind: "handle", grab } : { pointerId: event.pointerId, kind: "pan", y }
+		setDragging(onHandle)
+		// A finger has no hover for the pill to follow.
+		setPointerY(null)
+	}
+
+	function moveTouch(event: PointerEvent<HTMLDivElement>): void {
+		const touch = touchRef.current
+
+		if (touch?.pointerId !== event.pointerId) {
+			return
+		}
+
+		if (touch.kind === "handle") {
+			jumpTo(yWithin(event) - touch.grab)
+		} else {
+			const y = yWithin(event)
+			const before = scrollElement.scrollTop
+
+			scrollElement.scrollBy({ top: touch.y - y })
+
+			// A fraction the grid rounded off counts towards the next move. A pan past the grid's end does not, or the
+			// way back would first have to undo it.
+			const scrolledTo = touch.y - (scrollElement.scrollTop - before)
+
+			touchRef.current = { ...touch, y: Math.abs(scrolledTo - y) < 1 ? scrolledTo : y }
+		}
+	}
+
+	function endPointer(event: PointerEvent<HTMLDivElement>): void {
+		if (event.pointerType === "touch") {
+			if (touchRef.current?.pointerId !== event.pointerId) {
+				return
+			}
+
+			touchRef.current = null
+		}
+
+		setDragging(false)
+	}
+
+	function scrollByWheel(event: WheelEvent<HTMLDivElement>): void {
+		// A pinch or a browser zoom.
+		if (event.ctrlKey) {
+			return
+		}
+
+		const unit = event.deltaMode === 1 ? WHEEL_LINE_PX : event.deltaMode === 2 ? scrollElement.clientHeight : 1
+
+		scrollElement.scrollBy({ top: event.deltaY * unit })
+	}
+
 	return (
 		<div
 			ref={railRef}
 			aria-hidden="true"
 			{...KEEP_SELECTION_PROPS}
 			className="group relative w-14 shrink-0 cursor-pointer touch-none select-none"
+			onWheel={scrollByWheel}
 			onPointerDown={event => {
-				if (event.pointerType === "touch" || event.button !== 0) {
+				if (event.button !== 0 || !event.isPrimary) {
 					return
 				}
 
 				event.preventDefault()
 				event.currentTarget.setPointerCapture(event.pointerId)
+
+				if (event.pointerType === "touch") {
+					startTouch(event)
+
+					return
+				}
+
 				setDragging(true)
 				setPointerY(yWithin(event))
 				jumpTo(yWithin(event))
 			}}
 			onPointerMove={event => {
 				if (event.pointerType === "touch") {
+					moveTouch(event)
+
 					return
 				}
 
@@ -134,11 +212,9 @@ export function TimelineScrubber({ timeline, scrollElement }: { timeline: Photos
 					jumpTo(yWithin(event))
 				}
 			}}
-			onPointerUp={() => {
-				setDragging(false)
-			}}
-			onPointerCancel={() => {
-				setDragging(false)
+			onPointerUp={endPointer}
+			onPointerCancel={event => {
+				endPointer(event)
 				setPointerY(null)
 			}}
 			onPointerLeave={() => {

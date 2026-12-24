@@ -159,6 +159,7 @@ export function DirectoryChooserDialog({ roots, readOnly, onClose }: DirectoryCh
 				<PickerBreadcrumb
 					pathStack={pathStack}
 					names={namesQuery.data}
+					disabled={busy}
 					onRoot={() => {
 						setStep(BROWSE)
 						goRoot()

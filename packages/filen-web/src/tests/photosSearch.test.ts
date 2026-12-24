@@ -102,6 +102,15 @@ describe("filterPhotos", () => {
 		expect(uuidsFor({ query: "italy" })).toEqual(["beach"])
 	})
 
+	it("follows a directory renamed or moved around the same photos", () => {
+		const search = (query: string, folder: string): PhotoItem[] =>
+			filterPhotos(PHOTOS, { [ROME]: folder }, { ...EMPTY_PHOTOS_FILTER, query }, MONTHS).items
+
+		expect(search("rome", "Italy/Rome")).toEqual([BEACH])
+		expect(search("paris", "France/Paris")).toEqual([BEACH])
+		expect(search("rome", "France/Paris")).toEqual([])
+	})
+
 	it("matches capture dates by year, month and day", () => {
 		expect(uuidsFor({ query: "2023" })).toEqual(["beach", "clip"])
 		expect(uuidsFor({ query: "july 2023" })).toEqual(["beach", "clip"])
