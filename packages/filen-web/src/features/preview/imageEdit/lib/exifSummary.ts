@@ -237,12 +237,19 @@ function trimmedNumber(value: number, digits: number): string {
 	return String(Number(value.toFixed(digits)))
 }
 
+// Make and model, or the model alone where it starts with the make or with one of its words ("NIKON CORPORATION",
+// "NIKON D850").
 export function cameraLabel(make: string | null, model: string | null): string | null {
-	if (model === null) {
-		return make
+	if (make === null || model === null) {
+		return model ?? make
 	}
 
-	return make === null || model.toLowerCase().startsWith(make.toLowerCase()) ? model : `${make} ${model}`
+	const maker = make.toLowerCase()
+	const name = model.toLowerCase()
+	const brand = /^[a-z0-9]+/.exec(name)?.[0]
+	const repeated = name.startsWith(maker) || (brand !== undefined && maker.split(/[^a-z0-9]+/).includes(brand))
+
+	return repeated ? model : `${make} ${model}`
 }
 
 // "f/1.8"
@@ -250,9 +257,16 @@ export function formatFNumber(value: number): string {
 	return `f/${trimmedNumber(value, 1)}`
 }
 
-// "1/120 s" below a second, "2 s" or "2.5 s" from one up.
+// "1/120 s" up to a quarter second and for a slower speed that is such a fraction ("1/2 s"), else "0.8 s", "2 s" or
+// "2.5 s".
 export function formatExposure(seconds: number): string {
-	return seconds >= 1 ? `${trimmedNumber(seconds, 1)} s` : `1/${String(Math.round(1 / seconds))} s`
+	if (seconds >= 1) {
+		return `${trimmedNumber(seconds, 1)} s`
+	}
+
+	const n = Math.round(1 / seconds)
+
+	return seconds <= 0.25 || (n >= 2 && Math.abs(1 / seconds - n) < 0.05) ? `1/${String(n)} s` : `${trimmedNumber(seconds, 2)} s`
 }
 
 // "26 mm", or "4.2 mm (35 mm: 26 mm)" with a 35 mm equivalent that differs.

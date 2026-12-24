@@ -222,6 +222,26 @@ describe("display", () => {
 		expect(formatFocalLength(26, null)).toBe("26 mm")
 	})
 
+	it("shows an exposure below a second as a fraction only where the fraction is the exposure", () => {
+		const shown: [number, string][] = [
+			[8 / 10, "0.8 s"],
+			[10 / 13, "0.77 s"],
+			[6 / 10, "0.6 s"],
+			[5 / 10, "1/2 s"],
+			[4 / 10, "0.4 s"],
+			[1 / 3, "1/3 s"],
+			[3 / 10, "0.3 s"],
+			[0.26, "0.26 s"],
+			[1 / 4, "1/4 s"],
+			[1 / 5, "1/5 s"],
+			[249999 / 250000, "1 s"]
+		]
+
+		for (const [seconds, text] of shown) {
+			expect(formatExposure(seconds)).toBe(text)
+		}
+	})
+
 	it("formats coordinates with hemispheres", () => {
 		expect(formatCoordinates(52.52, 13.405)).toBe("52.5200° N, 13.4050° E")
 		expect(formatCoordinates(-33.8688, -151.2093)).toBe("33.8688° S, 151.2093° W")
@@ -232,5 +252,16 @@ describe("display", () => {
 		expect(cameraLabel("FUJIFILM", "X-T5")).toBe("FUJIFILM X-T5")
 		expect(cameraLabel(null, "iPhone 15")).toBe("iPhone 15")
 		expect(cameraLabel("Apple", null)).toBe("Apple")
+	})
+
+	it("drops a make whose brand the model already starts with", () => {
+		expect(cameraLabel("NIKON CORPORATION", "NIKON D850")).toBe("NIKON D850")
+		expect(cameraLabel("PENTAX Corporation", "PENTAX K10D")).toBe("PENTAX K10D")
+		expect(cameraLabel("Leica Camera AG", "LEICA Q2")).toBe("LEICA Q2")
+		expect(cameraLabel("EASTMAN KODAK COMPANY", "KODAK EASYSHARE Z612")).toBe("KODAK EASYSHARE Z612")
+		expect(cameraLabel("LG Electronics", "LG-H870")).toBe("LG-H870")
+		expect(cameraLabel("HP", "HPx100")).toBe("HPx100")
+		expect(cameraLabel("NIKON CORPORATION", "COOLPIX P900")).toBe("NIKON CORPORATION COOLPIX P900")
+		expect(cameraLabel("NIKON CORPORATION", "NIKONOS")).toBe("NIKON CORPORATION NIKONOS")
 	})
 })

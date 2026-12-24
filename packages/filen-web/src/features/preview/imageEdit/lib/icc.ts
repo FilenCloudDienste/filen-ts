@@ -39,14 +39,29 @@ export function isWideGamutIcc(icc: Uint8Array | null): boolean {
 	return false
 }
 
-// The same answer for a PNG's raw iCCP chunk data (PNG §11.3.3.3): a 1-79 byte name, its terminator, compression
-// method 0, then the profile as a zlib stream. Inflated for the check only; anything malformed or past the cap is
-// not wide gamut.
+// The same answer for a PNG's raw iCCP chunk data. Anything malformed or past the cap is not wide gamut.
 export async function isWideGamutPngIccp(data: Uint8Array, maxBytes = MAX_PNG_ICC_BYTES): Promise<boolean> {
+	return isWideGamutIcc(await inflateIccp(data, maxBytes))
+}
+
+// Whether a raw profile describes other than RGB values (ICC.1 §7.2.6, the header's data colour space at byte 16): a
+// CMYK or greyscale picture's. It fits no pixels the editor decodes or writes, which are always RGB.
+export function isNonRgbIcc(icc: Uint8Array | null): boolean {
+	return icc !== null && readTag(icc, 36) === "acsp" && readTag(icc, 16) !== "RGB "
+}
+
+// The same answer for a PNG's raw iCCP chunk data.
+export async function isNonRgbPngIccp(data: Uint8Array): Promise<boolean> {
+	return isNonRgbIcc(await inflateIccp(data, MAX_PNG_ICC_BYTES))
+}
+
+// The profile in a PNG's raw iCCP chunk data (PNG §11.3.3.3): a 1-79 byte name, its terminator, compression method 0,
+// then the profile as a zlib stream. Inflated for a check only; null when malformed or past `maxBytes`.
+async function inflateIccp(data: Uint8Array, maxBytes: number): Promise<Uint8Array | null> {
 	const nameEnd = data.indexOf(0)
 
 	if (nameEnd < 1 || nameEnd > 79 || data[nameEnd + 1] !== 0) {
-		return false
+		return null
 	}
 
 	try {
@@ -66,7 +81,7 @@ export async function isWideGamutPngIccp(data: Uint8Array, maxBytes = MAX_PNG_IC
 			if (total > maxBytes) {
 				await reader.cancel()
 
-				return false
+				return null
 			}
 
 			chunks.push(value)
@@ -80,9 +95,9 @@ export async function isWideGamutPngIccp(data: Uint8Array, maxBytes = MAX_PNG_IC
 			at += chunk.byteLength
 		}
 
-		return isWideGamutIcc(profile)
+		return profile
 	} catch {
-		return false
+		return null
 	}
 }
 

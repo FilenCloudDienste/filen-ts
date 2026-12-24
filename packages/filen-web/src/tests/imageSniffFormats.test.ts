@@ -789,4 +789,43 @@ describe("sniffImage WebP heads", () => {
 			needsTail: false
 		})
 	})
+
+	// An extended file: VP8X, an ICC profile, then an image chunk of a million bytes.
+	function extendedFile(flags: number, type: string, fields: Bytes): Uint8Array {
+		const start = webpFile("VP8X", vp8xFields(flags, 5000, 4000), 10)
+		const rest = new Bytes().ascii("ICCP").u32(4, true).u8(1, 2, 3, 4).ascii(type).u32(1_000_000, true)
+		const chunks = rest.build()
+		const file = new Uint8Array(start.length + chunks.length + 1_000_000)
+
+		file.set(start)
+		file.set(chunks, start.length)
+		file.set(fields.build(), start.length + chunks.length)
+
+		return file
+	}
+
+	it("tells an extended lossless file from a lossy one when the head is cut inside the image chunk", () => {
+		const head = (file: Uint8Array): Uint8Array => file.subarray(0, HEAD_BYTES)
+		const lossless = extendedFile(0x20, "VP8L", vp8lFields(5000, 4000, false))
+		const translucent = extendedFile(0x20, "VP8L", vp8lFields(5000, 4000, true))
+		const lossy = extendedFile(0x20, "VP8 ", vp8Fields(5000, 4000))
+		const animated = extendedFile(0x22, "VP8L", vp8lFields(5000, 4000, false))
+
+		for (const file of [lossless, translucent, lossy, animated]) {
+			expect(sniffImage(head(file), file.length)).toEqual(sniffImage(file, file.length))
+		}
+
+		expect(sniffImage(head(lossless), lossless.length)).toMatchObject({ webpLossless: true, hasAlpha: false })
+		expect(sniffImage(head(translucent), translucent.length)).toMatchObject({ webpLossless: true, hasAlpha: true })
+		expect(sniffImage(head(lossy), lossy.length)).toMatchObject({ webpLossless: false })
+		expect(sniffImage(head(animated), animated.length)).toMatchObject({ webpLossless: false, animated: true })
+	})
+
+	it("claims nothing of an image chunk whose header the head cuts off", () => {
+		const file = extendedFile(0x20, "VP8L", vp8lFields(5000, 4000, false))
+
+		// RIFF header, VP8X and ICCP end at 42; the image chunk's header at 50.
+		expect(sniffImage(file.subarray(0, 49), file.length)).toMatchObject({ webpLossless: false })
+		expect(sniffImage(file.subarray(0, 50), file.length)).toMatchObject({ webpLossless: true })
+	})
 })

@@ -51,10 +51,12 @@ export function exportForTarget(
 		})
 	}
 
+	// PNG takes no quality. A WebP states none, so it gets that of a JPEG whose own is unknown; the encoder keeps a
+	// lossless one lossless.
 	return session
 		.export(
 			recipe,
-			{ mime: target.mime, quality: target.mime === "image/jpeg" ? exportJpegQuality(info) : 1 },
+			{ mime: target.mime, quality: target.mime === "image/png" ? 1 : exportJpegQuality(info) },
 			{ exif: info.exif, icc: info.icc, hasAlpha: info.hasAlpha, webpLossless: info.webpLossless }
 		)
 		.then(blob => ({ blob, geometryOnly: null }))

@@ -1,6 +1,6 @@
 import { deflateSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
-import { isWideGamutIcc, isWideGamutPngIccp } from "@/features/preview/imageEdit/lib/icc"
+import { isNonRgbIcc, isNonRgbPngIccp, isWideGamutIcc, isWideGamutPngIccp } from "@/features/preview/imageEdit/lib/icc"
 
 // A minimal profile: 128-byte header with "acsp" at 36, a one-entry tag table, and an rXYZ XYZType.
 function profile(redX: number): Uint8Array {
@@ -59,5 +59,40 @@ describe("isWideGamutPngIccp", () => {
 
 		wrongMethod[11] = 1
 		expect(await isWideGamutPngIccp(wrongMethod)).toBe(false)
+	})
+})
+
+// The header alone, of data colour space `space`.
+function header(space: string): Uint8Array {
+	const bytes = new Uint8Array(128)
+
+	bytes.set(
+		Array.from(space, c => c.charCodeAt(0)),
+		16
+	)
+	bytes.set([0x61, 0x63, 0x73, 0x70], 36)
+
+	return bytes
+}
+
+describe("isNonRgbIcc", () => {
+	it("reads the header's data colour space", () => {
+		expect(isNonRgbIcc(header("RGB "))).toBe(false)
+		expect(isNonRgbIcc(header("CMYK"))).toBe(true)
+		expect(isNonRgbIcc(header("GRAY"))).toBe(true)
+	})
+
+	it("answers false for anything that is not a raw profile", () => {
+		expect(isNonRgbIcc(null)).toBe(false)
+		expect(isNonRgbIcc(new Uint8Array(200))).toBe(false)
+		expect(isNonRgbIcc(header("CMYK").subarray(0, 39))).toBe(false)
+	})
+})
+
+describe("isNonRgbPngIccp", () => {
+	it("inflates the iCCP stream and reads the profile inside", async () => {
+		expect(await isNonRgbPngIccp(iccp(deflateSync(header("GRAY")), "Gray"))).toBe(true)
+		expect(await isNonRgbPngIccp(iccp(deflateSync(header("RGB ")), "sRGB"))).toBe(false)
+		expect(await isNonRgbPngIccp(iccp(Uint8Array.from([0x78, 0x9c, 1, 2, 3])))).toBe(false)
 	})
 })

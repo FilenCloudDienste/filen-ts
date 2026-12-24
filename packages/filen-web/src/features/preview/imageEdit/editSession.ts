@@ -1,4 +1,4 @@
-import { driveItemName } from "@filen/shared"
+import { driveItemName, isAbortError } from "@filen/shared"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { heldImageCap, imageDecodeFor, imageMupdfFormat } from "@/features/drive/lib/preview.logic"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
@@ -7,6 +7,7 @@ import { getPreviewBytes, loadPreviewBytes } from "@/features/preview/lib/previe
 import { sniffImage } from "@/features/preview/lib/imageSniff/sniffImage"
 import { isEditableSource, matchesExtension, saveTargets } from "@/features/preview/imageEdit/lib/targets"
 import { heifExif, heifIcc } from "@/features/preview/imageEdit/lib/heifMeta"
+import { isNonRgbIcc, isNonRgbPngIccp } from "@/features/preview/imageEdit/lib/icc"
 import { openEditSession } from "@/features/preview/imageEdit/renderClient"
 import type { EditCapabilities, EditSession, ImageEditSource, SaveTarget, SourceInfo, SourceMime } from "@/features/preview/imageEdit/types"
 import { sdkApi } from "@/lib/sdk/client"
@@ -93,16 +94,45 @@ function headBytes(item: DriveItem, signal: AbortSignal): Promise<Uint8Array> {
 }
 
 // The viewer's decoded <img>, as a bitmap of the pixels as stored: no colour conversion (the editor works in the
-// source's own space and carries its profile), orientation applied (the sniffed size is upright), alpha
-// unpremultiplied. Null when the element has nothing decoded to give.
-async function bitmapOf(image: HTMLImageElement | null): Promise<ImageBitmap | null> {
+// source's own space and carries its profile) unless `convert`, orientation applied (the sniffed size is upright),
+// alpha unpremultiplied. Null when the element has nothing decoded to give.
+async function bitmapOf(image: HTMLImageElement | null, convert: boolean, hasAlpha: boolean): Promise<ImageBitmap | null> {
 	if (image === null || !image.complete || image.naturalWidth === 0) {
 		return null
 	}
 
 	await image.decode()
 
+	if (convert) {
+		return await srgbBitmap(image, hasAlpha)
+	}
+
 	return await createImageBitmap(image, { colorSpaceConversion: "none", imageOrientation: "from-image", premultiplyAlpha: "none" })
+}
+
+// A picture whose profile is not RGB (CMYK, greyscale), converted to the sRGB pixels a viewer shows. Drawn on a canvas,
+// which gives plain sRGB: a bitmap decoded with its profile applied still reads back raw in WebKit, and in Chromium once
+// it is cropped.
+async function srgbBitmap(picture: HTMLImageElement | Blob, hasAlpha: boolean): Promise<ImageBitmap> {
+	const decoded = await createImageBitmap(picture, { imageOrientation: "from-image" })
+
+	try {
+		const canvas = new OffscreenCanvas(decoded.width, decoded.height)
+		const ctx = canvas.getContext("2d")
+
+		if (ctx === null) {
+			throw new Error("2D canvas unavailable")
+		}
+
+		ctx.drawImage(decoded, 0, 0)
+
+		// A canvas hands its own bitmap over premultiplied, where the editor takes straight alpha.
+		return hasAlpha
+			? await createImageBitmap(canvas, { colorSpaceConversion: "none", premultiplyAlpha: "none" })
+			: canvas.transferToImageBitmap()
+	} finally {
+		decoded.close()
+	}
 }
 
 function heldBlob(bytes: Uint8Array, mime: SourceMime): Blob {
@@ -111,19 +141,28 @@ function heldBlob(bytes: Uint8Array, mime: SourceMime): Blob {
 
 async function sourceFor(
 	item: DriveItem,
-	info: SourceInfo,
+	sniffed: SourceInfo,
 	held: Uint8Array | undefined,
 	image: HTMLImageElement | null,
 	cacheScope: string | null,
 	signal: AbortSignal
 ): Promise<{ source: ImageEditSource; info: SourceInfo; buffered: boolean }> {
+	// The profile a raw source carries has to fit the RGB pixels a save writes.
+	const convert = await (sniffed.mime === "image/png" && sniffed.icc !== null ? isNonRgbPngIccp(sniffed.icc) : isNonRgbIcc(sniffed.icc))
+	const info = convert ? { ...sniffed, icc: null } : sniffed
+	const fromBytes = async (bytes: Uint8Array): Promise<ImageEditSource> => {
+		const blob = heldBlob(bytes, info.mime)
+
+		return convert ? { kind: "bitmap", bitmap: await srgbBitmap(blob, info.hasAlpha) } : { kind: "blob", blob }
+	}
+
 	if (held !== undefined) {
-		return { source: { kind: "blob", blob: heldBlob(held, info.mime) }, info, buffered: true }
+		return { source: await fromBytes(held), info, buffered: true }
 	}
 
 	// Never a picture shown at another size than its own.
 	const whole = image !== null && image.naturalWidth === info.width && image.naturalHeight === info.height
-	const bitmap = await bitmapOf(whole ? image : null).catch((e: unknown) => {
+	const bitmap = await bitmapOf(whole ? image : null, convert, info.hasAlpha).catch((e: unknown) => {
 		log.warn("image-edit", "taking the shown image's pixels failed; reading the file instead", e)
 
 		return null
@@ -133,9 +172,7 @@ async function sourceFor(
 		return { source: { kind: "bitmap", bitmap }, info, buffered: false }
 	}
 
-	const bytes = await wholeBytes(item, cacheScope, signal)
-
-	return { source: { kind: "blob", blob: heldBlob(bytes, info.mime) }, info, buffered: true }
+	return { source: await fromBytes(await wholeBytes(item, cacheScope, signal)), info, buffered: true }
 }
 
 async function heicSource(
@@ -386,7 +423,8 @@ export async function enterImageEdit(args: {
 	signal: AbortSignal
 }): Promise<EnterImageEditOutcome> {
 	return await enter(args.item, args.frozenUuid, args.cacheScope, args.image, args.page ?? null, args.signal).catch((e: unknown) => {
-		if (args.signal.aborted) {
+		// An AbortError without the signal: sign-out ended the render worker.
+		if (args.signal.aborted || isAbortError(e)) {
 			return { status: "cancelled" as const }
 		}
 

@@ -343,7 +343,7 @@ function sniffWebp(head: Uint8Array, totalSize: number): SourceInfo | null {
 		exif: Uint8Array | null
 	} = { alpha: header.alpha, animated: false, lossless: header.type === CHUNK_VP8L, icc: null, exif: null }
 	// The walk visits whole chunks only: an extended file's VP8L, ALPH, ANIM, ICCP and EXIF.
-	walkWebpChunks(head, chunk => {
+	const stop = walkWebpChunks(head, chunk => {
 		switch (chunk.type) {
 			case CHUNK_VP8L: {
 				found.lossless = true
@@ -380,6 +380,16 @@ function sniffWebp(head: Uint8Array, totalSize: number): SourceInfo | null {
 
 		return true
 	})
+
+	const view = viewOf(head)
+
+	// The image chunk of a large extended file runs past a head: its header still says whether it is lossless.
+	if (stop + 8 <= head.length && view.getUint32(stop) === CHUNK_VP8L) {
+		const size = view.getUint32(stop + 4, true)
+
+		found.lossless = true
+		found.alpha ||= vp8lHasAlpha(head, { type: CHUNK_VP8L, start: stop, data: stop + 8, size, end: head.length })
+	}
 
 	const { width, height } = header
 	const { exif } = found
