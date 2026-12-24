@@ -5,9 +5,10 @@ import { displayLongSide } from "@/lib/pixelBudget"
 
 // What a preview already loaded this session, so stepping back to a pager slot (or saving a public file
 // that is showing inline) does not fetch it again. Memory only, never persisted. Keys carry the access
-// scope and the item uuid: a content change rotates the uuid, so a stale entry is never read again, it
-// just ages out. Nothing here owns an object URL — viewers mint and revoke their own — so evicting an
-// entry only drops the reference.
+// scope and the item uuid: a content change rotates the uuid, so a stale entry is never read again. The
+// overlay's own saves drop the replaced version's bytes (forgetPreviewBytes); any other stale entry ages
+// out. Nothing here owns an object URL — viewers mint and revoke their own — so evicting an entry only
+// drops the reference.
 
 // The current slot plus a neighbour either side for back-and-forth stepping.
 const MAX_ENTRIES = 4
@@ -179,6 +180,14 @@ export function takePreviewBytes(scope: string | null, uuid: string): Uint8Array
 	const entry = loaded.take(bytesKey(scope, uuid))
 
 	return entry !== undefined && entry.value instanceof Uint8Array && entry.value.byteLength === entry.size ? entry.value : undefined
+}
+
+// Drops the bytes of a version a save replaced: every save of a document that stays open would otherwise leave another
+// whole copy of the file here. A viewer still holding the buffer keeps it.
+export function forgetPreviewBytes(scope: string | null, uuid: string): void {
+	if (scope !== null) {
+		loaded.delete(bytesKey(scope, uuid))
+	}
 }
 
 // One whole-buffer load per key at a time, started by a preview or a buffered public Download and joined

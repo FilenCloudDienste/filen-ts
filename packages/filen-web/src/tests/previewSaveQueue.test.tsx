@@ -14,7 +14,10 @@ vi.mock("@/features/drive/lib/actions", () => ({ currentRootUuid: () => "root" }
 vi.mock("@/features/drive/lib/clipboardSync", () => ({ followClipboardItem: () => undefined }))
 vi.mock("@/features/drive/queries/drive", () => ({ driveListingQueryUpdate: () => undefined }))
 vi.mock("@/features/photos/queries/photos", () => ({ splicePhotoSave: () => undefined }))
-vi.mock("@/features/preview/lib/previewCache", () => ({ loadPreviewBytes: () => Promise.resolve() }))
+vi.mock("@/features/preview/lib/previewCache", () => ({
+	forgetPreviewBytes: () => undefined,
+	loadPreviewBytes: () => Promise.resolve()
+}))
 vi.mock("@/features/preview/lib/ownSaves", () => ({ recordOwnSave: () => undefined }))
 vi.mock("@/features/preview/lib/imageSave", () => ({
 	seedSavedImage: () => Promise.resolve(),
@@ -29,7 +32,10 @@ import type { DriveItem } from "@/features/drive/lib/item"
 import type { usePreviewRemoteChanges } from "@/features/preview/hooks/usePreviewRemoteChanges"
 import { usePreviewSave } from "@/features/preview/hooks/usePreviewSave"
 
-const ITEM = { data: { uuid: "file" } } as unknown as DriveItem
+const ITEM = {
+	type: "file",
+	data: { uuid: "file", timestamp: 1_700_000_000_000n, decryptedMeta: { created: 1_600_000_000_000n } }
+} as unknown as DriveItem
 const SAVED = { data: { uuid: "saved" } } as unknown as DriveItem
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {

@@ -5,8 +5,9 @@ import type { PreviewKey } from "@/lib/i18n"
 // A spreadsheet's bytes as edited, for the overlay to store.
 export interface SpreadsheetSnapshot {
 	bytes: Uint8Array
-	// Marks the snapshot saved: call once it is stored.
-	commit: () => void
+	// Marks the snapshot saved: call once it is stored. Resolves once the viewer shows what is still unsaved, also for
+	// a session closed meanwhile.
+	commit: () => Promise<void>
 }
 
 // What the viewer hands the overlay to save with. `auto`: an idle autosave, not a save the user asked for.

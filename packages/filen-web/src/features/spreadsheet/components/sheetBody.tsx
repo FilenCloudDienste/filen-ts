@@ -455,14 +455,13 @@ export function SheetBody({
 
 		return {
 			bytes: result.bytes,
-			commit: () => {
+			commit: () =>
 				handle.session.markSaved(result.version).then(
 					state => {
 						model.apply({ state, patches: [], invalidated: [], layouts: [] })
 					},
 					() => undefined
 				)
-			}
 		}
 	}
 

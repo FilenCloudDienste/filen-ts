@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import { onlineManager } from "@tanstack/react-query"
 import type { DriveItem } from "@/features/drive/lib/item"
 import {
+	editedSaveTimes,
 	isUnresolvableParentError,
 	presentationSaveRefusalKey,
 	runPreviewSave,
@@ -21,7 +22,7 @@ import type { ImageEditState } from "@/features/preview/imageEdit/editSession"
 import type { ImageExportSource, SaveTarget } from "@/features/preview/imageEdit/types"
 import { seedSavedImage, writeImageCopy, writeImageInPlace } from "@/features/preview/lib/imageSave"
 import { recordOwnSave } from "@/features/preview/lib/ownSaves"
-import { loadPreviewBytes } from "@/features/preview/lib/previewCache"
+import { forgetPreviewBytes, loadPreviewBytes } from "@/features/preview/lib/previewCache"
 import type { TextBuffer } from "@/features/preview/lib/textFile"
 import { dropPreviewBuffer } from "@/features/preview/store/usePreviewUnsavedGuard"
 import type { VideoEditorCommands } from "@/features/preview/videoEdit/components/videoEditor"
@@ -33,8 +34,14 @@ import type { ErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { useLatestRef } from "@/lib/useLatestRef"
 
-// What a save uploads (PreviewOverlay's readSaveEdits).
-export type PreviewSaveEdits = { bytes: Uint8Array; commit: (() => void) | null; encoding?: string } | PresentationSaveEdits
+// What a save uploads (PreviewOverlay's readSaveEdits). `commit`: marks the edits saved once they are stored, null for
+// a text editor. A promise (a spreadsheet, whose session is in a worker) settles once the editor reports what is unsaved.
+export type PreviewSaveEdits = { bytes: Uint8Array; commit: (() => void | Promise<void>) | null; encoding?: string } | PresentationSaveEdits
+
+// A new version's times: the file's own creation time, modified now.
+function timesOfSave(item: DriveItem): ReturnType<typeof editedSaveTimes> {
+	return editedSaveTimes(item, Date.now())
+}
 
 interface UsePreviewSaveParams {
 	cacheScope: string | null
@@ -285,15 +292,14 @@ export function usePreviewSave({
 
 		const outcome = await runPreviewSave(
 			{
-				uploadFileBytes: (parentUuid, data, name, mime) => sdkApi.uploadFileBytes(parentUuid, data, name, mime),
+				uploadFileBytes: (parentUuid, data, name, mime, options) => sdkApi.uploadFileBytes(parentUuid, data, name, mime, options),
 				patchListing: driveListingQueryUpdate,
 				rootUuid: currentRootUuid()
 			},
-			{ item: targetItem, content }
+			{ item: targetItem, content, times: timesOfSave(targetItem) }
 		)
 
 		phase("uploaded", { status: outcome.status })
-		setSaving(false)
 
 		if (outcome.status === "error") {
 			saveFailed(outcome.dto, targetRawItem.data.uuid)
@@ -301,10 +307,21 @@ export function usePreviewSave({
 			return false
 		}
 
+		// First, so the new entry takes the replaced one's room, not a neighbouring file's.
+		forgetPreviewBytes(cacheScope, targetItem.data.uuid)
 		void loadPreviewBytes(cacheScope, outcome.item.data.uuid, saved.byteLength, () => Promise.resolve(saved))
 		// A spreadsheet stays mounted (keyed by its document, see bodyKey) and reports its own dirty bit:
-		// edits made during the upload are still unsaved.
-		edits.commit?.()
+		// edits made during the upload are still unsaved. The save ends only once it did, so a save or a close asked for
+		// meanwhile never sees the edits just stored as unsaved.
+		const marked = edits.commit?.()
+
+		if (marked !== undefined) {
+			await marked.catch((e: unknown) => {
+				log.error("preview", "marking the edits saved failed", e)
+			})
+		}
+
+		setSaving(false)
 
 		// Text saved in a codepage: the version it made reads in that codepage.
 		if (edits.encoding !== undefined) {
@@ -396,6 +413,8 @@ export function usePreviewSave({
 
 			return false
 		}
+
+		forgetPreviewBytes(cacheScope, targetItem.data.uuid)
 
 		// A slot shown from its held bytes reopens on the saved version from memory; a streamed one streams it.
 		if (state.buffered && written.blob !== null) {
@@ -500,15 +519,16 @@ export function usePreviewSave({
 		const upload = runPreviewSave(
 			{
 				uploadFileBytes: (parentUuid, data, name, mime) => sdkApi.uploadFileBytes(parentUuid, data, name, mime),
-				uploadFileFromPort: (parentUuid, port, name, mime, size) => sdkApi.uploadFileFromPort(parentUuid, name, mime, port, size),
+				uploadFileFromPort: (parentUuid, port, name, mime, options) =>
+					sdkApi.uploadFileFromPort(parentUuid, name, mime, port, options),
 				patchListing: driveListingQueryUpdate,
 				rootUuid: currentRootUuid()
 			},
 			{
 				item: targetItem,
-				// A PDF knows its file's exact size before the upload, and keeps the original's creation time.
+				// A PDF knows its file's exact size before the upload.
 				content: { port: edits.port, ...(edits.size === undefined ? {} : { size: edits.size }) },
-				...(edits.times === undefined ? {} : { times: edits.times })
+				times: edits.times ?? timesOfSave(targetItem)
 			}
 		)
 		const result = await edits.result.catch((e: unknown) => {

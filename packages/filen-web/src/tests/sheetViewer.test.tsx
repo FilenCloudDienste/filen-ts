@@ -149,12 +149,9 @@ describe("the spreadsheet viewer", () => {
 		expect(await cellOf(snapshot.bytes, "xlsx", 3, 1)).toMatchObject({ text: "800" })
 		expect(await cellOf(snapshot.bytes, "xlsx", 4, 1)).toEqual({ text: "1600", input: "=B4*2" })
 
-		act(() => {
-			snapshot.commit()
-		})
-		await waitFor(() => {
-			expect(dirty).toHaveBeenLastCalledWith(false)
-		})
+		// Clean once commit resolved: the overlay ends its save then.
+		await act(() => snapshot.commit())
+		expect(dirty).toHaveBeenLastCalledWith(false)
 	}, 30_000)
 
 	it("opens a password-protected workbook with its password and saves it sealed", async () => {
