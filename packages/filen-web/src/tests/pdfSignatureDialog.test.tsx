@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { createElement } from "react"
+import { createElement, useSyncExternalStore } from "react"
 import { act, fireEvent, render, screen } from "@testing-library/react"
 import type { SavedPdfSignature } from "@filen/shared/pdfSignatures"
 import type { PdfSignatureImage, PdfSignatureRole, PdfVisualSignature } from "@filen/office/core/pdfedit/visualSignature"
@@ -20,6 +20,7 @@ function emptyView(): SavedSignaturesView {
 
 const hooks = vi.hoisted(() => ({
 	view: emptyView(),
+	viewListeners: new Set<() => void>(),
 	online: true,
 	save: vi.fn<(role: PdfSignatureRole, signature: PdfVisualSignature, style?: string) => Promise<unknown>>(),
 	typed: vi.fn<(text: string, style: string) => Promise<PdfSignatureImage | null>>(),
@@ -29,7 +30,17 @@ const hooks = vi.hoisted(() => ({
 }))
 
 vi.mock("@/features/pdf/fillSign/savedSignatures", () => ({
-	useSavedSignatures: () => hooks.view,
+	useSavedSignatures: () =>
+		useSyncExternalStore(
+			listener => {
+				hooks.viewListeners.add(listener)
+
+				return () => {
+					hooks.viewListeners.delete(listener)
+				}
+			},
+			() => hooks.view
+		),
 	loadSavedSignatures: () => Promise.resolve(),
 	savedSignatures: { save: hooks.save },
 	savedVisualSignature: (saved: SavedPdfSignature) => ({ ...saved.data, fromSaved: saved.id })
@@ -93,6 +104,15 @@ function draw(points: readonly (readonly [number, number])[]): void {
 	for (const [x, y] of rest) fireEvent.pointerMove(pad, { pointerId: 1, pointerType: "pen", clientX: x, clientY: y })
 
 	fireEvent.pointerUp(pad, { pointerId: 1, pointerType: "pen" })
+}
+
+// The saved signatures arriving (their file read, or a change from another device) while the dialog is open.
+function arrive(signatures: readonly SavedPdfSignature[]): void {
+	act(() => {
+		hooks.view = { ...emptyView(), signatures }
+
+		for (const listener of hooks.viewListeners) listener()
+	})
 }
 
 const place = (): HTMLElement => screen.getByRole("button", { name: EN.previewPdfSignaturePlace })
@@ -417,5 +437,122 @@ describe("SignatureDialog", () => {
 
 		expect(screen.getByRole("tab", { name: EN.previewPdfSignatureDraw })).toBeTruthy()
 		expect(screen.getByLabelText(EN.previewPdfSignatureSaveForReuse)).toHaveProperty("disabled", true)
+	})
+})
+
+describe("SignatureDialog while the saved signatures load", () => {
+	const saved: SavedPdfSignature = {
+		id: "one",
+		role: "signature",
+		at: 1,
+		data: { kind: "image", width: 10, height: 5, png: "AAAA", style: "ms-madi" }
+	}
+	const savedButton = (): HTMLElement | null => screen.queryByRole("button", { name: "Saved signature 1" })
+
+	it("selects the newest saved signature when nothing was started", () => {
+		open()
+		arrive([saved])
+
+		expect(savedButton()?.getAttribute("aria-pressed")).toBe("true")
+		expect(screen.queryByRole("tab")).toBeNull()
+	})
+
+	it("keeps the pad and the stroke in progress, shows the saved row once it ends, and places the drawing", async () => {
+		const { onPlace } = open()
+		const pad = screen.getByRole("img", { name: EN.previewPdfSignaturePad })
+
+		fireEvent.pointerDown(pad, { pointerId: 1, pointerType: "pen", button: 0, clientX: 10, clientY: 10 })
+		arrive([saved])
+
+		expect(pad.isConnected).toBe(true)
+		// The row would move the pad under the pen.
+		expect(savedButton()).toBeNull()
+
+		fireEvent.pointerMove(pad, { pointerId: 1, pointerType: "pen", clientX: 60, clientY: 40 })
+		fireEvent.pointerUp(pad, { pointerId: 1, pointerType: "pen" })
+
+		expect(pad.isConnected).toBe(true)
+		expect(pad.dataset["strokes"]).toBe("1")
+		expect(savedButton()?.getAttribute("aria-pressed")).toBe("false")
+		expect(screen.getByRole("button", { name: EN.previewPdfSignatureNew }).getAttribute("aria-pressed")).toBe("true")
+
+		fireEvent.click(place())
+		await settle()
+
+		expect(onPlace).toHaveBeenCalledWith(expect.objectContaining({ kind: "strokes" }))
+	})
+
+	it("leaves the row in place when the last saved signature goes during a stroke", () => {
+		hooks.view = { ...emptyView(), signatures: [saved] }
+		open()
+		fireEvent.click(screen.getByRole("button", { name: EN.previewPdfSignatureNew }))
+
+		const pad = screen.getByRole("img", { name: EN.previewPdfSignaturePad })
+
+		fireEvent.pointerDown(pad, { pointerId: 1, pointerType: "pen", button: 0, clientX: 10, clientY: 10 })
+		arrive([])
+		expect(savedButton()).not.toBeNull()
+
+		fireEvent.pointerUp(pad, { pointerId: 1, pointerType: "pen" })
+		expect(savedButton()).toBeNull()
+	})
+
+	it("shows the saved row when the pad is left during a stroke", () => {
+		open()
+		fireEvent.pointerDown(screen.getByRole("img", { name: EN.previewPdfSignaturePad }), {
+			pointerId: 1,
+			pointerType: "touch",
+			clientX: 10,
+			clientY: 10
+		})
+		fireEvent.click(screen.getByRole("tab", { name: EN.previewPdfSignatureType }))
+		arrive([saved])
+
+		expect(savedButton()?.getAttribute("aria-pressed")).toBe("false")
+	})
+
+	it("keeps the typed name and the style it is shown in", async () => {
+		const { onPlace } = open("signature", "Jane")
+
+		fireEvent.click(screen.getByRole("tab", { name: EN.previewPdfSignatureType }))
+		await settle()
+
+		const input = screen.getByLabelText(EN.previewPdfSignatureTypeLabel)
+
+		fireEvent.change(input, { target: { value: "Jane Doe" } })
+		arrive([saved])
+
+		expect(input.isConnected).toBe(true)
+		expect(input).toHaveProperty("value", "Jane Doe")
+		expect(screen.getByRole("radio", { name: EN.previewPdfSignatureStyleFlowing }).getAttribute("aria-checked")).toBe("true")
+
+		fireEvent.click(place())
+		await settle()
+
+		expect(hooks.typed).toHaveBeenCalledWith("Jane Doe", "dancing-script")
+		expect(onPlace).toHaveBeenCalledWith(typedImage)
+	})
+
+	it("keeps the file input while the picker is open; the input is no tab stop of its own", async () => {
+		const { onPlace } = open()
+
+		fireEvent.click(screen.getByRole("tab", { name: EN.previewPdfSignatureImage }))
+
+		const input = fileInput()
+		const opened = vi.spyOn(input, "click")
+
+		fireEvent.click(screen.getByRole("button", { name: EN.previewPdfSignatureChooseImage }))
+		expect(opened).toHaveBeenCalledTimes(1)
+		expect(input.hidden).toBe(true)
+
+		arrive([saved])
+		expect(input.isConnected).toBe(true)
+
+		fireEvent.change(input, { target: { files: [new File(["png"], "signature.png")] } })
+		await settle()
+		fireEvent.click(place())
+		await settle()
+
+		expect(onPlace).toHaveBeenCalledWith(pickedImage)
 	})
 })

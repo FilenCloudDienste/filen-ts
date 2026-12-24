@@ -111,14 +111,19 @@ function SignatureDialogBody({
 	const id = useId()
 	const saved = useSavedSignatures()
 	const online = useIsOnline()
-	const list = role === "signature" ? saved.signatures : saved.initials
+	// The saved entries as they were when the stroke in progress began, shown until it ends: a row that comes or goes
+	// moves the pad under the pen.
+	const [heldList, setHeldList] = useState<readonly SavedPdfSignature[] | null>(null)
+	const list = heldList ?? (role === "signature" ? saved.signatures : saved.initials)
 	const [picked, setPicked] = useState<string | null>(null)
+	// Set by New and by any work on a new signature, which the saved ones may arrive in the middle of.
 	const [chosenNew, setChosenNew] = useState(false)
 	const [tab, setTab] = useState<SignatureTab>("draw")
 	const [history] = useState(() => createHistory<Strokes>([]))
 	const [strokes, setStrokes] = useState<Strokes>([])
 	const [typed, setTyped] = useState(() => (role === "initials" ? initialsOf(defaultName ?? "") : (defaultName ?? "").trim()))
-	// The style picked on the Type tab; until then the one the newest saved typed signature was drawn in.
+	// The style picked on the Type tab, or shown when the text was first edited; until then the one the newest saved typed
+	// signature was drawn in.
 	const [pickedStyle, setPickedStyle] = useState<SignatureStyle | null>(null)
 	const style = pickedStyle ?? rememberedSignatureStyle(list)
 	// What the loaded faces cover: every style's own, and the fallback once a typed character needed it.
@@ -292,6 +297,7 @@ function SignatureDialogBody({
 								onClick={() => {
 									setPicked(item.id)
 									setChosenNew(false)
+									setHeldList(null)
 								}}
 							/>
 						))}
@@ -314,7 +320,11 @@ function SignatureDialogBody({
 				<Tabs
 					value={tab}
 					onValueChange={(value: unknown) => {
-						if (value === "draw" || value === "type" || value === "image") setTab(value)
+						if (value !== "draw" && value !== "type" && value !== "image") return
+
+						setTab(value)
+						setChosenNew(true)
+						setHeldList(null)
 					}}
 				>
 					<TabsList className="w-full">
@@ -330,7 +340,12 @@ function SignatureDialogBody({
 							strokes={strokes}
 							label={t("previewPdfSignaturePad")}
 							hint={t("previewPdfSignaturePadHint")}
+							onStart={() => {
+								setChosenNew(true)
+								setHeldList(list)
+							}}
 							onStroke={stroke => {
+								setHeldList(null)
 								pushStrokes([...strokes, stroke])
 							}}
 						/>
@@ -370,12 +385,17 @@ function SignatureDialogBody({
 							maxLength={role === "signature" ? 80 : 8}
 							onChange={event => {
 								setTyped(event.target.value)
+								setPickedStyle(style)
+								setChosenNew(true)
 							}}
 						/>
 						<SignatureStylePicker
 							text={typed}
 							value={style}
-							onChange={setPickedStyle}
+							onChange={next => {
+								setPickedStyle(next)
+								setChosenNew(true)
+							}}
 						/>
 						{fontsFailed && !fontsReady ? (
 							<div
@@ -404,7 +424,7 @@ function SignatureDialogBody({
 							id={`${id}-file`}
 							type="file"
 							accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif,.hif"
-							className="sr-only"
+							hidden
 							onChange={event => {
 								const file = event.target.files?.[0]
 
@@ -419,6 +439,7 @@ function SignatureDialogBody({
 									type="button"
 									variant="outline"
 									onClick={() => {
+										setChosenNew(true)
 										document.getElementById(`${id}-file`)?.click()
 									}}
 								>

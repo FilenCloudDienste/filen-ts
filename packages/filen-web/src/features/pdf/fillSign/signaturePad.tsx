@@ -11,6 +11,8 @@ export const SIGNATURE_LINE_PX = 2.5
 
 export interface SignaturePadProps {
 	strokes: readonly (readonly number[])[]
+	// A press: a stroke is in progress until `onStroke`.
+	onStart: () => void
 	onStroke: (stroke: number[]) => void
 	label: string
 	hint: string
@@ -74,7 +76,7 @@ function capture(canvas: HTMLCanvasElement, pointerId: number): void {
 	}
 }
 
-export function SignaturePad({ strokes, onStroke, label, hint }: SignaturePadProps) {
+export function SignaturePad({ strokes, onStart, onStroke, label, hint }: SignaturePadProps) {
 	const canvasRef = useRef<HTMLCanvasElement>(null)
 	const liveRef = useRef<LiveStroke | null>(null)
 	const strokesRef = useRef(strokes)
@@ -138,6 +140,7 @@ export function SignaturePad({ strokes, onStroke, label, hint }: SignaturePadPro
 					capture(canvas, event.pointerId)
 					liveRef.current = { pointerId: event.pointerId, left: rect.left, top: rect.top, points: [] }
 					extend(canvas, liveRef.current, event.clientX - rect.left, event.clientY - rect.top)
+					onStart()
 				}}
 				onPointerMove={event => {
 					const live = liveRef.current
