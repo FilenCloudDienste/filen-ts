@@ -431,6 +431,18 @@ describe("drive socket handlers — additions", () => {
 		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([testUuid("dir")])
 	})
 
+	it.each([
+		["fileRestore", () => driveEvt({ type: "fileRestore", file: mockFile() })],
+		["folderRestore", () => driveEvt({ type: "folderRestore", dir: mockDir() })]
+	])("%s marks the Shared by me root stale: the server restored the shares", (_label, buildEvent) => {
+		const sharedOutRoot = driveListingQueryKey({ variant: "sharedOut", uuid: null })
+
+		testQueryClient.setQueryData(sharedOutRoot, [])
+		handleDriveEvent(buildEvent())
+
+		expect(testQueryClient.getQueryState(sharedOutRoot)?.isInvalidated).toBe(true)
+	})
+
 	it("folderRestore splices into the NEW parent the payload carries, not the listing it came from", () => {
 		seedListing(PARENT_A, [narrowItem(mockDir())])
 		seedListing(PARENT_B, [])

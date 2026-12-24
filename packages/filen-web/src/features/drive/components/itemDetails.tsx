@@ -1,7 +1,8 @@
 import { useState, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "@tanstack/react-router"
-import { useQueries, useQuery } from "@tanstack/react-query"
+import { useQueries, useQuery, type FetchStatus } from "@tanstack/react-query"
+import type { Dir } from "@filen/sdk-rs"
 import { cn, driveItemName, formatBytes } from "@filen/shared"
 import { CopyIcon, LinkIcon, StarIcon, UserPlusIcon, XIcon } from "lucide-react"
 import {
@@ -10,6 +11,7 @@ import {
 	getSharerIdentity,
 	hasOwnLocation,
 	isDirectoryItem,
+	narrowItem,
 	type DriveItem,
 	type SharedRootDriveItem
 } from "@/features/drive/lib/item"
@@ -31,12 +33,13 @@ import { driveSelectionActions } from "@/features/drive/lib/selectionActions"
 import { useOfflineMarks } from "@/features/offline/lib/offlineStore"
 import { readImageDetails } from "@/features/drive/lib/imageDetails"
 import { imageDetailsQueryKey } from "@/features/drive/lib/imageDetails.logic"
-import { useCachedAncestors } from "@/features/drive/hooks/useCachedAncestors"
+import { useCachedAncestors, type CachedAncestor } from "@/features/drive/hooks/useCachedAncestors"
 import { useFileKindVerdict } from "@/features/drive/hooks/useFileKindVerdict"
 import {
 	directorySizeQueryOptions,
 	driveItemLinkStatusQueryOptions,
 	driveListingQueryOptions,
+	listingRowsVerified,
 	useDirectorySizeQuery,
 	useFileVersionsQuery,
 	useItemInfoQuery,
@@ -74,9 +77,9 @@ import { isDesktopApp } from "@/lib/desktop"
 // The dialogs the details open from their sections.
 export type ItemDetailsDialog = "link" | "share" | "versions"
 
-// A link's status changes only through this account's writes (which patch the entry) or another device: a few
-// minutes of reuse spares a read per item looked at.
-const LINK_STATUS_STALE_MS = 5 * 60 * 1000
+// An item's public link and recipients change only through this account's writes (which patch or mark their entries) or
+// another device, with no event: a few minutes of reuse spares a read per item looked at.
+const SHARING_STALE_MS = 5 * 60 * 1000
 
 // The newest previous versions listed; the versions dialog has them all.
 const VERSIONS_SHOWN = 5
@@ -128,11 +131,28 @@ function Section({ title, action, children }: { title: string; action?: ReactNod
 	)
 }
 
-function LoadingRow() {
-	return (
+// What a query without data shows: a spinner, or, paused, that the app is offline. Held back (`remoteReady`), it is idle
+// and still spins.
+function LoadingRow({ fetchStatus }: { fetchStatus: FetchStatus }) {
+	const { t } = useTranslation("common")
+
+	return fetchStatus === "paused" ? (
+		<p className="text-sm text-muted-foreground">{t("unavailableOffline")}</p>
+	) : (
 		<div className="flex h-10 items-center justify-center">
 			<Spinner className="size-4 text-muted-foreground" />
 		</div>
+	)
+}
+
+// The same as an InfoRow's value.
+function LoadingValue({ fetchStatus }: { fetchStatus: FetchStatus }) {
+	const { t } = useTranslation("common")
+
+	return fetchStatus === "paused" ? (
+		<span className="text-muted-foreground">{t("unavailableOffline")}</span>
+	) : (
+		<Spinner className="ml-auto size-4 text-muted-foreground" />
 	)
 }
 
@@ -155,7 +175,7 @@ function ManageButton({ onClick }: { onClick: () => void }) {
 // whose role never got spread on — toAnyDirWithContext throws) omits the rows, same as any absent data.
 // `enabled` false holds the read back: a cached size still shows.
 function DirectorySizeRows({ item, enabled }: { item: DirectorySizeItem; enabled: boolean }) {
-	const { t } = useTranslation(["drive", "common"])
+	const { t } = useTranslation("drive")
 	const sizeQuery = useDirectorySizeQuery(item, { enabled })
 
 	if (sizeQuery.status === "success") {
@@ -170,11 +190,7 @@ function DirectorySizeRows({ item, enabled }: { item: DirectorySizeItem; enabled
 
 	return sizeQuery.status === "pending" ? (
 		<InfoRow label={t("driveInfoSize")}>
-			{sizeQuery.fetchStatus === "paused" ? (
-				<span className="text-muted-foreground">{t("common:unavailableOffline")}</span>
-			) : (
-				<Spinner className="ml-auto size-4 text-muted-foreground" />
-			)}
+			<LoadingValue fetchStatus={sizeQuery.fetchStatus} />
 		</InfoRow>
 	) : null
 }
@@ -224,6 +240,10 @@ function ItemHero({
 	)
 }
 
+function ancestorName(ancestor: CachedAncestor | Dir): string {
+	return "name" in ancestor ? ancestor.name : driveItemName(narrowItem(ancestor))
+}
+
 // The general card in filen-mobile's order. The Location path (the cached listings where current, else getItemInfo) and
 // a directory's recursive size are off for trash (`remoteInfoEnabled`: a trashed item's ancestry has nothing navigable
 // to walk, and the worker's calls stall rather than reject on it). An item outside the user's own tree has no Location.
@@ -267,9 +287,9 @@ function GeneralRows({
 	const remoteLoading = locatable && location === undefined && infoQuery.status === "pending"
 	const path = location?.path ?? null
 	const ancestors = location?.ancestors ?? []
-	// An item at the drive root resolves an empty path string — the root label instead; a trailing slash (get_item_path
-	// ends every directory segment with one) is trimmed for display only, never from the uuid-based navigation target.
-	const pathLabel = path === "" ? t("driveMyDrive") : (path?.replace(/\/$/, "") ?? "")
+	// The directory the item is in, so not `path`, which ends with the item itself and only says the location is known. Nor
+	// cut from it: a name can hold a slash.
+	const locationLabel = ancestors.length === 0 ? t("driveMyDrive") : ancestors.map(ancestorName).join("/")
 
 	return (
 		<Card>
@@ -320,10 +340,10 @@ function GeneralRows({
 							className="text-foreground hover:underline"
 							onClick={onNavigate}
 						>
-							{pathLabel}
+							{locationLabel}
 						</Link>
 					) : (
-						<Spinner className="ml-auto size-4 text-muted-foreground" />
+						<LoadingValue fetchStatus={infoQuery.fetchStatus} />
 					)}
 				</InfoRow>
 			) : null}
@@ -427,7 +447,7 @@ function PhotoSection({ item, remoteReady }: { item: DriveItem; remoteReady: boo
 // The public link's status (the link dialog's own entry), with copy and the dialog to manage it.
 function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; remoteReady: boolean; onOpenDialog: OpenDialog }) {
 	const { t } = useTranslation("drive")
-	const query = useQuery({ ...driveItemLinkStatusQueryOptions(item), enabled: remoteReady, staleTime: LINK_STATUS_STALE_MS })
+	const query = useQuery({ ...driveItemLinkStatusQueryOptions(item), enabled: remoteReady, staleTime: SHARING_STALE_MS })
 	// Copy link reads the same entry again: a failure of that, which its toast says, keeps the link it failed to refresh.
 	const error = blockingQueryError(query)
 
@@ -443,7 +463,7 @@ function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; rem
 			{error !== null ? (
 				<p className="text-sm text-destructive">{errorLabel(error)}</p>
 			) : query.data === undefined ? (
-				<LoadingRow />
+				<LoadingRow fetchStatus={query.fetchStatus} />
 			) : query.data === null ? (
 				<p className="text-sm text-muted-foreground">{t("driveDetailsLinkOff")}</p>
 			) : (
@@ -467,13 +487,17 @@ function LinkSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; rem
 	)
 }
 
-// Who the item is shared with, from the Shared by me root listing (one read serves every item; no socket event covers
-// shares, so it reads again on every mount and focus, and after a share), each recipient removable. The share picker
-// adds more.
+// Who the item is shared with, from the Shared by me root listing, each recipient removable. The share picker adds more.
+// One read of the session serves every item for a while. A share or a restore marks the listing stale; a mark made before
+// a reload is lost, so rows restored from disk are read again first.
 function SharedWithSection({ item, remoteReady, onOpenDialog }: { item: DriveItem; remoteReady: boolean; onOpenDialog: OpenDialog }) {
 	const { t } = useTranslation(["drive", "common"])
 	const isOnline = useIsOnline()
-	const query = useQuery({ ...driveListingQueryOptions("sharedOut", null), enabled: remoteReady })
+	const query = useQuery({
+		...driveListingQueryOptions("sharedOut", null),
+		enabled: remoteReady,
+		staleTime: () => (listingRowsVerified("sharedOut", null) ? SHARING_STALE_MS : 0)
+	})
 	const [removing, setRemoving] = useState<SharedRootDriveItem | null>(null)
 	const [pending, setPending] = useState(false)
 	const recipients = query.data === undefined ? [] : recipientsOf(query.data, item.data.uuid)
@@ -509,7 +533,7 @@ function SharedWithSection({ item, remoteReady, onOpenDialog }: { item: DriveIte
 			}
 		>
 			{query.status === "pending" ? (
-				<LoadingRow />
+				<LoadingRow fetchStatus={query.fetchStatus} />
 			) : query.status === "error" ? (
 				<p className="text-sm text-destructive">{errorLabel(query.error)}</p>
 			) : recipients.length === 0 ? (
@@ -568,7 +592,7 @@ function VersionsList({ file }: { file: FileItem }) {
 	const query = useFileVersionsQuery(file.data)
 
 	if (query.status === "pending") {
-		return <LoadingRow />
+		return <LoadingRow fetchStatus={query.fetchStatus} />
 	}
 
 	if (query.status === "error") {

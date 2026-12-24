@@ -746,6 +746,66 @@ describe("restoreItems", () => {
 		expect(testQueryClient.getQueryCache().find({ queryKey: driveListing(OTHER_PARENT_UUID), exact: true })).toBeUndefined()
 	})
 
+	// The server restores the shares, while trashing took the row out of the cached listing.
+	it("marks a cached Shared by me root stale without reading it, and never creates one", async () => {
+		const sharedOutRoot = driveListingQueryKey({ variant: "sharedOut", uuid: null })
+		const items = [fileItem({ uuid: testUuid("f") }), fileItem({ uuid: testUuid("g") })]
+		restoreFile.mockImplementation((file: File) => Promise.resolve(mockFile({ uuid: file.uuid })))
+
+		await restoreItems(items)
+		expect(testQueryClient.getQueryState(sharedOutRoot)).toBeUndefined()
+
+		testQueryClient.setQueryData(sharedOutRoot, [])
+		await restoreItems(items)
+
+		expect(testQueryClient.getQueryState(sharedOutRoot)?.isInvalidated).toBe(true)
+		expect(testQueryClient.getQueryState(sharedOutRoot)?.fetchStatus).toBe("idle")
+	})
+
+	// The server restores the shares of its contents after its answer, so a read soon after may miss them.
+	it("marks the Shared by me root stale once more a while after the last directory restored, not after a file", async () => {
+		vi.useFakeTimers()
+
+		try {
+			const sharedOutRoot = driveListingQueryKey({ variant: "sharedOut", uuid: null })
+			const invalidated = (): boolean | undefined => testQueryClient.getQueryState(sharedOutRoot)?.isInvalidated
+			const readAgain = (): void => {
+				testQueryClient.setQueryData(sharedOutRoot, [])
+			}
+
+			restoreFile.mockImplementation((file: File) => Promise.resolve(mockFile({ uuid: file.uuid })))
+			restoreDirectory.mockImplementation((dir: Dir) => Promise.resolve(mockDir({ uuid: dir.uuid })))
+
+			readAgain()
+			await restoreItems([fileItem({ uuid: testUuid("f") })])
+			readAgain()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(invalidated()).toBe(false)
+
+			await restoreItems([dirItem({ uuid: testUuid("d1") })])
+			await vi.advanceTimersByTimeAsync(20_000)
+			await restoreItems([dirItem({ uuid: testUuid("d2") })])
+			readAgain()
+			await vi.advanceTimersByTimeAsync(20_000)
+			expect(invalidated()).toBe(false)
+
+			await vi.advanceTimersByTimeAsync(10_000)
+			expect(invalidated()).toBe(true)
+
+			readAgain()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(invalidated()).toBe(false)
+
+			await restoreItems([dirItem({ uuid: testUuid("d1") })])
+			readAgain()
+			discardListingPatches()
+			await vi.advanceTimersByTimeAsync(60_000)
+			expect(invalidated()).toBe(false)
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+
 	it("restores a file via restoreFile, not restoreDirectory", async () => {
 		const item = fileItem({ uuid: testUuid("f") })
 		restoreFile.mockResolvedValueOnce(mockFile({ uuid: testUuid("f"), parent: OTHER_PARENT_UUID }))

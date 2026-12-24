@@ -122,14 +122,16 @@ function listingId(variant: DriveVariant, uuid: string | null): string {
 // mark overlaps may predate the change behind it, so none of those count.
 const listingsReadThisSession = new Set<string>()
 let listingStaleMarks = 0
-// Listings any read landed for this session, socket or not.
+// Listings a read landed for this session, socket or not; a shared one only while nothing marked it stale during its
+// latest read.
 const listingsFetchedThisSession = new Set<string>()
 
 // Whether a listing's rows can be trusted to name each file's current version. A socket-synced listing's
 // can once read this session under a live socket, every change since patched in; any other listing's once
-// a read landed this session, as it rereads on every mount and focus. A listing restored from disk and not
-// yet read cannot: a row of it may name a version since replaced (a save made just before a reload, or on
-// another device).
+// a read landed this session, as its page rereads on every mount and focus. A shared one whose latest read a
+// stale mark overlapped cannot: that read may predate the change behind it. Nor can a listing restored from
+// disk and not yet read: a row of it may name a version since replaced (a save made just before a reload, or
+// on another device).
 export function listingRowsVerified(variant: DriveVariant, uuid: string | null): boolean {
 	const id = listingId(variant, uuid)
 
@@ -266,11 +268,20 @@ export function driveListingQueryOptions(variant: DriveVariant, uuid: string | n
 		queryKey: driveListingQueryKey({ variant, uuid }),
 		queryFn: async (): Promise<DriveItem[]> => {
 			if (variant === "sharedIn" || variant === "sharedOut") {
-				const { items, dropped } = await readApplyingPatches({ variant, uuid }, () => fetchSharedListing(variant, uuid, path))
+				const { items, marked, dropped } = await readApplyingPatches({ variant, uuid }, () =>
+					fetchSharedListing(variant, uuid, path)
+				)
 
 				// The read that replaced it records its own.
 				if (!dropped) {
-					listingsFetchedThisSession.add(listingId(variant, uuid))
+					const id = listingId(variant, uuid)
+
+					// One marked meanwhile lands as fresh, though it may miss the share behind the mark.
+					if (marked) {
+						listingsFetchedThisSession.delete(id)
+					} else {
+						listingsFetchedThisSession.add(id)
+					}
 				}
 
 				return items
@@ -1144,6 +1155,8 @@ export function discardListingPatches(): void {
 		createFlushTimer = undefined
 	}
 
+	clearTimeout(restoredContentsTimer)
+
 	queuedCreates = new Map()
 	queuedRecents = new Map()
 	queuedPatches = []
@@ -1188,6 +1201,25 @@ export function markDriveListingStale(uuid: string | null): void {
 // A flat listing reads on every mount and focus anyway, so this only stops it counting as current.
 export function markFlatListingStale(variant: FlatListingKind): void {
 	markPatchedListingStale({ variant, uuid: null })
+}
+
+// The Shared by me root, for shares made or restored: no patch can add their rows.
+export function markSharedOutRootStale(): void {
+	markPatchedListingStale({ variant: "sharedOut", uuid: null })
+}
+
+// How long the server may take to restore the shares of a restored directory's contents.
+const RESTORED_CONTENTS_DELAY_MS = 30_000
+
+let restoredContentsTimer: ReturnType<typeof setTimeout> | undefined
+
+// Marks the Shared by me root for a restored directory: at once for its own shares, and again a while after the last of
+// a burst, as the server restores those of its contents after its answer, with no event.
+export function markSharedOutRootStaleAfterDirectoryRestore(): void {
+	markSharedOutRootStale()
+	clearTimeout(restoredContentsTimer)
+
+	restoredContentsTimer = setTimeout(markSharedOutRootStale, RESTORED_CONTENTS_DELAY_MS)
 }
 
 // One flat listing re-read if mounted, else marked stale.

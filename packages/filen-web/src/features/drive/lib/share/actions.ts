@@ -2,7 +2,7 @@ import * as Comlink from "comlink"
 import type { Contact } from "@filen/sdk-rs"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
-import { batchListingPatches, driveListingQueryKey, rootListingQueryUpdate } from "@/features/drive/queries/drive"
+import { batchListingPatches, driveListingQueryKey, markSharedOutRootStale, rootListingQueryUpdate } from "@/features/drive/queries/drive"
 import { asDirectoryOrFile, isSharedRootDriveItem, type DriveItem } from "@/features/drive/lib/item"
 import { driveRowKey } from "@/features/drive/lib/rowKey"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
@@ -79,6 +79,8 @@ export async function shareItems(
 	// names-cache invalidation: invalidateQueries resolves even when the refetch it triggers fails (the
 	// query's own error state absorbs that), so it must not gate this helper's own success resolution.
 	if (sharesSent > 0) {
+		// The invalidation alone restarts no read under way that nothing observes, and that one may predate the shares.
+		markSharedOutRootStale()
 		void queryClient.invalidateQueries({ queryKey: driveListingQueryKey({ variant: "sharedOut", uuid: null }) })
 	}
 

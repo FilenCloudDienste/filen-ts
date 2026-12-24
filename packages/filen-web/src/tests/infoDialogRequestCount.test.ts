@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest"
 import { createElement, type ReactNode } from "react"
 import { act, render, renderHook, screen, waitFor } from "@testing-library/react"
 import type { Dir, DirSizeResponse, File } from "@filen/sdk-rs"
-import { formatBytes } from "@filen/shared"
+import { driveItemName, formatBytes } from "@filen/shared"
 import "@/lib/i18n"
 
 const { getItemInfo, getDirSize } = vi.hoisted(() => ({
@@ -72,7 +72,15 @@ function mockFile(label: string): File {
 
 const SIZE: DirSizeResponse = { size: 5_242_880n, files: 7n, dirs: 2n }
 const FRESHER_SIZE: DirSizeResponse = { size: 10_485_760n, files: 9n, dirs: 2n }
-const PATH = { path: "Documents/Projects/", ancestors: [] }
+
+// getItemInfo's answer for an item in Documents/Projects: its path ends with the item's own name, a directory's with a
+// slash.
+function pathOf(item: DriveItem): { path: string; ancestors: Dir[] } {
+	return {
+		path: `Documents/Projects/${driveItemName(item)}${item.type === "directory" ? "/" : ""}`,
+		ancestors: [mockDir("Documents"), mockDir("Projects")]
+	}
+}
 
 // Every test uses its own directory uuid: the query cache outlives a test.
 let dirCounter = 0
@@ -114,7 +122,7 @@ describe("InfoDialog request count", () => {
 		await listViewResolves(item)
 		expect(getDirSize).toHaveBeenCalledTimes(1)
 
-		getItemInfo.mockResolvedValueOnce(PATH)
+		getItemInfo.mockResolvedValueOnce(pathOf(item))
 		await openInfo(item)
 
 		expect(getDirSize).toHaveBeenCalledTimes(1)
@@ -127,7 +135,7 @@ describe("InfoDialog request count", () => {
 	it("fetches the size once when none is cached", async () => {
 		const item = nextDir()
 		getDirSize.mockResolvedValueOnce(SIZE)
-		getItemInfo.mockResolvedValueOnce(PATH)
+		getItemInfo.mockResolvedValueOnce(pathOf(item))
 
 		await openInfo(item)
 
@@ -144,7 +152,7 @@ describe("InfoDialog request count", () => {
 		void queryClient.invalidateQueries({ queryKey: directorySizeQueryKey(item.data.uuid) })
 
 		getDirSize.mockResolvedValueOnce(FRESHER_SIZE)
-		getItemInfo.mockResolvedValueOnce(PATH)
+		getItemInfo.mockResolvedValueOnce(pathOf(item))
 		await openInfo(item)
 
 		expect(getDirSize).toHaveBeenCalledTimes(2)
@@ -158,7 +166,7 @@ describe("InfoDialog request count", () => {
 		})
 
 		getDirSize.mockResolvedValueOnce(FRESHER_SIZE)
-		getItemInfo.mockResolvedValueOnce(PATH)
+		getItemInfo.mockResolvedValueOnce(pathOf(item))
 		await openInfo(item)
 
 		expect(getDirSize).toHaveBeenCalledTimes(1)
@@ -167,7 +175,7 @@ describe("InfoDialog request count", () => {
 
 	it("never reads a size for a file", async () => {
 		const item = narrowItem(mockFile("file1"))
-		getItemInfo.mockResolvedValueOnce(PATH)
+		getItemInfo.mockResolvedValueOnce(pathOf(item))
 
 		await openInfo(item)
 

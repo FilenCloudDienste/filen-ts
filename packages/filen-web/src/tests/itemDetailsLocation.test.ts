@@ -87,6 +87,15 @@ function sharedRootInner(label: string): SharedRootDir["inner"] {
 	return { uuid: testUuid(label), color: "default", timestamp: 0n, meta: { type: "decoded", data: { name: label } } }
 }
 
+// getItemInfo's answer for an item below directories of these names: its path ends with the item's own name.
+function answerBelow(item: string, ...names: string[]): { path: string; ancestors: Dir[] } {
+	return { path: [...names, item].join("/"), ancestors: names.map((name, index) => dir(name, names[index - 1] ?? "root")) }
+}
+
+function splat(...labels: string[]): string {
+	return labels.map(testUuid).join("/")
+}
+
 // Read under the live socket, so the listing is current.
 async function seed(uuid: string | null, dirs: Dir[]): Promise<void> {
 	listDirectory.mockResolvedValueOnce({ dirs, files: [] })
@@ -114,7 +123,7 @@ async function openInfo(item: DriveItem, variant: DriveVariant = "drive"): Promi
 	await settle()
 }
 
-// Where the Location link reading `text` leads: a root item's reads like the title.
+// Where the Location link reading `text` leads.
 function location(text: string): string | undefined {
 	return screen.queryAllByText(text).find(element => element.dataset["splat"] !== undefined)?.dataset["splat"]
 }
@@ -124,7 +133,7 @@ beforeEach(async () => {
 	listDirectory.mockReset()
 	getItemInfo.mockReset()
 	getDirSize.mockClear()
-	getItemInfo.mockResolvedValue({ path: "from/the/server/", ancestors: [] })
+	getItemInfo.mockResolvedValue(answerBelow("report.pdf", "from", "the", "server"))
 	queryClient.clear()
 	queryClient.setQueryData(DRIVE_ROOT_UUID_QUERY_KEY, ROOT)
 	await seed(null, [dir("a", "root"), dir("c", "root")])
@@ -137,17 +146,17 @@ afterEach(() => {
 })
 
 describe("details location", () => {
-	it("takes a cached chain without a request, in the walk's own format", async () => {
+	it("names the directories a cached chain holds, without a request", async () => {
 		await openInfo(file("report", "b"))
 
-		expect(location("a/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("a/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 		expect(getItemInfo).not.toHaveBeenCalled()
 	})
 
 	it("resolves an item at the drive root without a request", async () => {
 		await openInfo(file("report", "root"))
 
-		expect(location("report.pdf")).toBe("")
+		expect(location("Cloud Drive")).toBe("")
 		expect(getItemInfo).not.toHaveBeenCalled()
 	})
 
@@ -155,14 +164,44 @@ describe("details location", () => {
 		onlineManager.setOnline(false)
 		await openInfo(file("report", "b"))
 
-		expect(location("a/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("a/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 	})
 
 	it("asks once when a link is missing, never taking it for the root", async () => {
 		await openInfo(file("report", "unlisted"))
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
-		expect(location("from/the/server")).toBe("")
+		expect(location("from/the/server")).toBe(splat("from", "the", "server"))
+	})
+
+	it("names the drive root for an item the server finds there", async () => {
+		getItemInfo.mockResolvedValue(answerBelow("report.pdf"))
+		await openInfo(file("report", "unlisted"))
+
+		expect(getItemInfo).toHaveBeenCalledTimes(1)
+		expect(location("Cloud Drive")).toBe("")
+	})
+
+	it("shows no location where the server's walk fails, never the drive root", async () => {
+		getItemInfo.mockResolvedValue({ path: null, ancestors: [] })
+		await openInfo(file("report", "unlisted"))
+
+		expect(getItemInfo).toHaveBeenCalledTimes(1)
+		expect(screen.queryByText("Location")).toBeNull()
+	})
+
+	it("keeps a slash in a directory's name", async () => {
+		getItemInfo.mockResolvedValue(answerBelow("report.pdf", "in/out"))
+		await openInfo(file("report", "unlisted"))
+
+		expect(location("in/out")).toBe(splat("in/out"))
+	})
+
+	it("offline, says so where neither a listing nor an earlier answer knows", async () => {
+		onlineManager.setOnline(false)
+		await openInfo(file("report", "unlisted"))
+
+		expect(screen.getByText("Location").nextElementSibling?.textContent).toBe("Unavailable offline")
 	})
 
 	it("asks once when an ancestor's name is unreadable", async () => {
@@ -181,12 +220,12 @@ describe("details location", () => {
 		await openInfo(file("report", "b"))
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
-		expect(location("old name/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("old name/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 
 		answer.resolve({ path: "elsewhere/a/b/report.pdf", ancestors: [dir("e", "root", "elsewhere"), dir("a", "e"), dir("b", "a")] })
 		await settle()
 
-		expect(location("elsewhere/a/b/report.pdf")).toBe(`${testUuid("e")}/${testUuid("a")}/${testUuid("b")}`)
+		expect(location("elsewhere/a/b")).toBe(`${testUuid("e")}/${testUuid("a")}/${testUuid("b")}`)
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
 	})
 
@@ -194,28 +233,28 @@ describe("details location", () => {
 		getItemInfo.mockResolvedValue({ path: "new name/report.pdf", ancestors: [dir("a", "root", "new name")] })
 		await seedOutdated(null, [dir("a", "root", "old name")])
 		await openInfo(file("report", "a"))
-		expect(location("new name/report.pdf")).toBe(testUuid("a"))
+		expect(location("new name")).toBe(testUuid("a"))
 
 		act(() => {
 			driveListingQueryUpdate(null, { type: "upsert", items: [narrowItem(dir("unrelated", "root"))] })
 		})
 		await settle()
 
-		expect(location("new name/report.pdf")).toBe(testUuid("a"))
+		expect(location("new name")).toBe(testUuid("a"))
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
 	})
 
 	it("keeps the server's answer when patches complete an outdated chain after it", async () => {
 		await seedOutdated(null, [])
 		await openInfo(file("report", "a"))
-		expect(location("from/the/server")).toBe("")
+		expect(location("from/the/server")).toBe(splat("from", "the", "server"))
 
 		act(() => {
 			driveListingQueryUpdate(null, { type: "upsert", items: [narrowItem(dir("a", "root"))] })
 		})
 		await settle()
 
-		expect(location("from/the/server")).toBe("")
+		expect(location("from/the/server")).toBe(splat("from", "the", "server"))
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
 	})
 
@@ -225,13 +264,13 @@ describe("details location", () => {
 		await openInfo(file("report", "b"))
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
-		expect(location("a/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("a/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 	})
 
 	it("offline, prefers a chain that was current until the listings went stale over an answer before it", async () => {
 		const item = file("report", "b")
 
-		queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), { path: "older/answer", ancestors: [] })
+		queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), answerBelow("report.pdf", "older", "answer"))
 		await openInfo(item)
 		act(() => {
 			onlineManager.setOnline(false)
@@ -239,7 +278,7 @@ describe("details location", () => {
 		})
 		await settle()
 
-		expect(location("a/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("a/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 	})
 
 	it("names a directory as its parent's current listing does, not as an outdated flat listing", async () => {
@@ -250,7 +289,7 @@ describe("details location", () => {
 		await seed(testUuid("a"), [dir("b", "a")])
 		await openInfo(file("report", "b"))
 
-		expect(location("a/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("a/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 		expect(getItemInfo).not.toHaveBeenCalled()
 	})
 
@@ -264,7 +303,7 @@ describe("details location", () => {
 		await settle()
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
-		expect(location("from/the/server")).toBe("")
+		expect(location("from/the/server")).toBe(splat("from", "the", "server"))
 	})
 
 	it("offline, shows whichever was read last: the cached chain or an earlier answer", async () => {
@@ -272,17 +311,17 @@ describe("details location", () => {
 
 		await seedOutdated(null, [dir("a", "root", "old name")])
 		onlineManager.setOnline(false)
-		queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), { path: "older/answer", ancestors: [] }, { updatedAt: 500 })
+		queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), answerBelow("report.pdf", "older", "answer"), { updatedAt: 500 })
 		await openInfo(item)
 
-		expect(location("old name/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+		expect(location("old name/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 
 		act(() => {
-			queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), { path: "newer/answer", ancestors: [] }, { updatedAt: 2_000 })
+			queryClient.setQueryData(itemInfoQueryKey(item.data.uuid), answerBelow("report.pdf", "newer", "answer"), { updatedAt: 2_000 })
 		})
 		await settle()
 
-		expect(location("newer/answer")).toBe("")
+		expect(location("newer/answer")).toBe(splat("newer", "answer"))
 	})
 
 	it.each([
@@ -337,7 +376,7 @@ describe("details location", () => {
 		)
 
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
-		expect(location("from/the/server")).toBe("")
+		expect(location("from/the/server")).toBe(splat("from", "the", "server"))
 	})
 
 	it("follows an ancestor's rename and move while open", async () => {
@@ -347,7 +386,7 @@ describe("details location", () => {
 			driveListingQueryUpdateGlobal({ type: "replace", uuid: testUuid("a"), replace: () => narrowItem(dir("a", "root", "renamed")) })
 		})
 		await waitFor(() => {
-			expect(location("renamed/b/report.pdf")).toBe(`${testUuid("a")}/${testUuid("b")}`)
+			expect(location("renamed/b")).toBe(`${testUuid("a")}/${testUuid("b")}`)
 		})
 
 		await seed(testUuid("c"), [])
@@ -356,7 +395,7 @@ describe("details location", () => {
 			driveListingQueryUpdate(testUuid("c"), { type: "upsert", items: [narrowItem(dir("b", "c"))] })
 		})
 		await waitFor(() => {
-			expect(location("c/b/report.pdf")).toBe(`${testUuid("c")}/${testUuid("b")}`)
+			expect(location("c/b")).toBe(`${testUuid("c")}/${testUuid("b")}`)
 		})
 		expect(getItemInfo).not.toHaveBeenCalled()
 	})
@@ -382,7 +421,7 @@ describe("details location", () => {
 			await seed(testUuid("c"), [dir("b", "c")])
 		})
 		await waitFor(() => {
-			expect(location("c/b/report.pdf")).toBe(`${testUuid("c")}/${testUuid("b")}`)
+			expect(location("c/b")).toBe(`${testUuid("c")}/${testUuid("b")}`)
 		})
 		expect(getItemInfo).toHaveBeenCalledTimes(1)
 	})

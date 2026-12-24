@@ -28,7 +28,7 @@ vi.mock("@/lib/sdk/client", () => ({
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
 import { queryClient as testQueryClient } from "@/queries/client"
-import { driveListingQueryKey, driveListingQueryOptions } from "@/features/drive/queries/drive"
+import { driveListingQueryKey, driveListingQueryOptions, listingRowsVerified } from "@/features/drive/queries/drive"
 import { shareItems, unshareItems } from "@/features/drive/lib/share/actions"
 import type { ShareProgress } from "@/features/drive/lib/share/progress.logic"
 import { mockDirItem, mockFileItem, mockSharedFile, mockSharedRootDir, receiverRole } from "@/tests/fixtures/sdk"
@@ -295,6 +295,20 @@ describe("shareItems", () => {
 
 		expect(outcome.succeeded).toEqual([])
 		expect(invalidateSpy).toHaveBeenCalledExactlyOnceWith({ queryKey: sharedOutRoot() })
+	})
+
+	// Nothing observes it, so the invalidation doesn't restart it, and its result would clear the mark.
+	it("a root read under way, which may predate the share, no longer vouches for the listing", async () => {
+		const read = Promise.withResolvers<SharedRootDirsAndFiles>()
+		listSharedOutRoot.mockReturnValueOnce(read.promise)
+		shareFile.mockResolvedValueOnce(undefined)
+		const reading = testQueryClient.query(driveListingQueryOptions("sharedOut", null))
+
+		await shareItems([mockFileItem({ uuid: testUuid("f") })], [mockContact("alice")], noop)
+		read.resolve({ dirs: [], files: [] })
+		await reading
+
+		expect(listingRowsVerified("sharedOut", null)).toBe(false)
 	})
 
 	it("does NOT invalidate when every file failed (nothing changed server-side)", async () => {

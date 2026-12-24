@@ -34,8 +34,20 @@ import { formatItemSize } from "@/features/drive/lib/format"
 import { InfoDialog } from "@/features/drive/components/infoDialog"
 import { testUuid } from "@/tests/support/uuid"
 
-const LONG_PATH = "Projects/2026/Clients/Acme Corporation International/Quarterly Reports/Final Drafts/"
+const DIRECTORIES = ["Projects", "2026", "Clients", "Acme Corporation International", "Quarterly Reports", "Final Drafts"]
+const LONG_PATH = DIRECTORIES.join("/")
 const LONG_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+function mockDir(name: string): Dir {
+	return {
+		uuid: testUuid(name),
+		parent: testUuid("parent"),
+		color: "default",
+		timestamp: 1_700_000_000_000n,
+		favorited: false,
+		meta: { type: "decoded", data: { name } }
+	}
+}
 
 function mockFile(): File {
 	return {
@@ -69,7 +81,7 @@ function valueCell(text: string): HTMLElement {
 
 describe("InfoDialog long values", () => {
 	it("wraps the full path and MIME type instead of truncating them, short rows stay on one line", async () => {
-		getItemInfo.mockResolvedValueOnce({ path: LONG_PATH, ancestors: [] })
+		getItemInfo.mockResolvedValueOnce({ path: `${LONG_PATH}/deck.pptx`, ancestors: DIRECTORIES.map(mockDir) })
 		const item = narrowItem(mockFile())
 
 		render(createElement(InfoDialog, { item, variant: "drive", onClose: vi.fn() }), {
@@ -80,11 +92,11 @@ describe("InfoDialog long values", () => {
 			await new Promise(resolve => setTimeout(resolve, 0))
 		})
 		await waitFor(() => {
-			expect(screen.getByText(LONG_PATH.replace(/\/$/, ""))).toBeTruthy()
+			expect(screen.getByText(LONG_PATH)).toBeTruthy()
 		})
 
-		const pathCell = valueCell(LONG_PATH.replace(/\/$/, ""))
-		expect(pathCell.textContent).toBe(LONG_PATH.replace(/\/$/, ""))
+		const pathCell = valueCell(LONG_PATH)
+		expect(pathCell.textContent).toBe(LONG_PATH)
 		expect(pathCell.classList.contains("truncate")).toBe(false)
 		expect(pathCell.classList.contains("break-words")).toBe(true)
 

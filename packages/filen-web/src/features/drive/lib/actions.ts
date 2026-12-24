@@ -23,6 +23,8 @@ import {
 	rootListingQueryUpdate,
 	markDriveListingStale,
 	markFlatListingStale,
+	markSharedOutRootStale,
+	markSharedOutRootStaleAfterDirectoryRestore,
 	normalizeParentUuid,
 	type DriveItemLinkStatus,
 	type DriveListingParams
@@ -326,9 +328,13 @@ export function patchRestoredItem(restored: DriveItem, rootUuid: string): { item
 		markDriveListingStale(parentUuid)
 	}
 
-	// A route naming the directory, or one below it, was told it is in the trash.
+	// The server restores the shares too, while the trashing took the row out of the cached root.
 	if (resolved.item.type === "directory") {
+		markSharedOutRootStaleAfterDirectoryRestore()
+		// A route naming the directory, or one below it, was told it is in the trash.
 		invalidateDirectoryRoutesAfterRestore()
+	} else {
+		markSharedOutRootStale()
 	}
 
 	return resolved
