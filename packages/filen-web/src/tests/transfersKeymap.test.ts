@@ -68,6 +68,11 @@ describe("TRANSFERS_ACTIONS", () => {
 		expect(TRANSFERS_ACTIONS.find(def => def.id === "transfers.clearFinished")?.defaultCombo).toBe("")
 	})
 
+	// The delete key of a Mac laptop sends Backspace.
+	it("cancel or remove the focused row with Delete and Backspace", () => {
+		expect(TRANSFERS_ACTIONS.find(def => def.id === "transfers.rowCancel")?.defaultCombo).toBe("delete,backspace")
+	})
+
 	it("resolve to their defaults, and to a user's override", async () => {
 		const { registerAction, comboFor, setUserCombo } = await freshRegistry()
 
@@ -120,6 +125,16 @@ describe("transferRowCommands", () => {
 	it("removes a finished transfer, and opens where it landed when that is known", () => {
 		expect([...transferRowCommands(transfer({ status: "done", item: ITEM }), undefined)].sort()).toEqual(["remove", "reveal"])
 		expect([...transferRowCommands(transfer({ status: "error" }), undefined)]).toEqual(["remove"])
+	})
+
+	it("reveals a finished download the desktop app saved, never one it can't show", () => {
+		const kept = transfer({ direction: "download", status: "done", native: true })
+		const saved: Transfer = { ...kept, revealable: true }
+
+		expect([...transferRowCommands(saved, undefined)].sort()).toEqual(["remove", "reveal"])
+		expect([...transferRowCommands({ ...saved, status: "completedWithErrors" }, undefined)].sort()).toEqual(["remove", "reveal"])
+		expect([...transferRowCommands(kept, undefined)]).toEqual(["remove"])
+		expect([...transferRowCommands({ ...saved, status: "error" }, undefined)]).toEqual(["remove"])
 	})
 
 	it("reveals only a landed transfer's item", () => {

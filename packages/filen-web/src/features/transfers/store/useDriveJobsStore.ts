@@ -19,7 +19,10 @@ export interface DriveJobsStore {
 	removeMany: (ids: ReadonlySet<string>) => void
 	// The job the cancel prompt is open for, whichever surface asked (card or transfers row).
 	cancelPromptId: string | null
-	setCancelPromptId: (id: string | null) => void
+	// Whether the job's focused transfers row asked, which takes the focus back (rowPromptFocus). Kept through the
+	// close, where it is read.
+	cancelPromptFromRow: boolean
+	setCancelPromptId: (id: string | null, fromRow?: boolean) => void
 	// The extract the password prompt is open for.
 	passwordPromptId: string | null
 	setPasswordPromptId: (id: string | null) => void
@@ -87,8 +90,9 @@ export const useDriveJobsStore = create<DriveJobsStore>(set => ({
 		})
 	},
 	cancelPromptId: null,
-	setCancelPromptId: id => {
-		set({ cancelPromptId: id })
+	cancelPromptFromRow: false,
+	setCancelPromptId: (id, fromRow) => {
+		set(id === null ? { cancelPromptId: null } : { cancelPromptId: id, cancelPromptFromRow: fromRow === true })
 	},
 	passwordPromptId: null,
 	setPasswordPromptId: id => {

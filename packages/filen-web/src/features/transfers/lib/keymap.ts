@@ -5,7 +5,8 @@ import type { ActionDef } from "@/lib/keymap/registry"
 // pick, is Firefox's web console.
 //
 // The row commands act on the focused row of the list only (ref-scoped, and only when the row itself has focus, so a
-// row button keeps its own Space and Enter); arrows, Home and End move between the rows.
+// row button keeps its own Space and Enter); arrows, Home and End move between the rows. Cancel takes Backspace too, which
+// the delete key of a Mac laptop sends.
 export const TRANSFERS_ACTIONS: readonly ActionDef[] = [
 	{
 		id: "transfers.togglePauseAll",
@@ -29,7 +30,7 @@ export const TRANSFERS_ACTIONS: readonly ActionDef[] = [
 	},
 	{
 		id: "transfers.rowCancel",
-		defaultCombo: "delete",
+		defaultCombo: "delete,backspace",
 		scope: "transfers",
 		descriptionKey: "transfers:transfersCommandRowCancel",
 		hintKey: "transfers:transfersHintRow"

@@ -211,6 +211,27 @@ describe("TransferRow — archive jobs", () => {
 		expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy()
 	})
 
+	it("says so for an archive entry's download too, whose row holds the wait itself", () => {
+		render(
+			<TransferRow
+				transfer={{
+					...copyRow("notes.txt"),
+					direction: "download",
+					status: "downloading",
+					bytesTransferred: 0,
+					waitingForSlot: true
+				}}
+				group={TRANSFER_GROUP.queued}
+				onRequestCancel={vi.fn()}
+				onShowInDirectory={vi.fn()}
+				tabStop={false}
+			/>
+		)
+
+		expect(screen.getByText(transfers.transfersStatusWaitingForSlot)).toBeTruthy()
+		expect(screen.getByRole("progressbar").getAttribute("aria-valuetext")).toBe(transfers.transfersStatusWaitingForSlot)
+	})
+
 	it("reopens the job's card from any kind's row, named by its kind", () => {
 		useDriveJobsStore.setState({ jobs: { job: compressJob() } })
 

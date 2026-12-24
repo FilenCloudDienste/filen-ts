@@ -19,8 +19,6 @@ import {
 	XIcon,
 	type LucideIcon
 } from "lucide-react"
-import { toast } from "sonner"
-import type { DesktopTransferResult } from "@filen/shared/desktop"
 import { formatBytes, formatBytesFixed, isJobRunning, isWaitingForArchiveSlot, cn, type TransferRetryState } from "@filen/shared"
 import {
 	isActiveTransfer,
@@ -39,14 +37,13 @@ import {
 	offersNativeReveal,
 	retryStatusLabelKey
 } from "@/features/transfers/components/transferRow.logic"
-import { errorDtoOf } from "@/features/transfers/lib/nativeTransfers.logic"
-import { desktopBridge } from "@/lib/desktop"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { setTransferPaused } from "@/features/transfers/lib/control"
 import { canRetry, canUploadAgain } from "@/features/transfers/lib/retry"
 import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
 import { openVideoExport } from "@/features/preview/videoEdit/keptExport"
 import { showJobToast } from "@/features/transfers/lib/jobToast"
+import { revealNative } from "@/features/transfers/lib/nativeReveal"
 import { pruneSettledDriveJobs } from "@/features/drive/lib/driveJobs"
 import { jobRevealItem } from "@/features/drive/lib/driveJobs.logic"
 import { useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
@@ -235,21 +232,6 @@ export const TRANSFER_ROW_CLASS = "flex items-center gap-3 rounded-xl px-3 py-2 
 
 const ROW_ACTION_CLASS = "text-muted-foreground hover:text-foreground"
 
-// Show or open a download the desktop app saved; a failure (the file moved or was deleted) says why.
-function revealNative(action: "reveal" | "open", id: string): void {
-	const transfers = desktopBridge()?.transfers
-
-	if (transfers === undefined) {
-		return
-	}
-
-	void (action === "reveal" ? transfers.reveal(id) : transfers.open(id)).then((result: DesktopTransferResult<null>) => {
-		if (!result.ok) {
-			toast.error(errorLabel(errorDtoOf(result.error)))
-		}
-	})
-}
-
 // One transfer: the glyph, the item's name over a single line of details, and its controls. An active
 // row reads "312 MiB of 842 MiB · 37% · 4.2 MB/s · 2:05 left" (or "Paused · …"); a finished one says
 // what happened, "Uploaded · 6 MiB", or in red why it failed. Active rows pause/resume and cancel (the
@@ -271,11 +253,13 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 
 		return job !== undefined && !isJobRunning(job)
 	})
-	const waiting = useDriveJobsStore(state => {
+	const jobWaiting = useDriveJobsStore(state => {
 		const job = isJob ? state.jobs[transfer.id] : undefined
 
 		return job !== undefined && isWaitingForArchiveSlot(job)
 	})
+	// An archive entry's download holds its wait itself.
+	const waiting = jobWaiting || transfer.waitingForSlot === true
 	// Where the SDK holds it on the network: a drive job's off its job.
 	const jobRetry = useDriveJobsStore(state => (isJob ? (state.jobs[transfer.id]?.retryState ?? null) : null))
 	const retry = active ? (transfer.retryState ?? jobRetry) : null
@@ -311,7 +295,7 @@ export function TransferRow({ transfer, group, onRequestCancel, onShowInDirector
 		details = [t("transfersStatusMovingToTrash")]
 	} else if (active && transfer.paused) {
 		details = [t("transfersStatusPaused"), formatBytesFixed(transfer.bytesTransferred)]
-	} else if (active && (waiting || transfer.waitingForSlot === true)) {
+	} else if (active && waiting) {
 		details = [t("transfersStatusWaitingForSlot")]
 	} else if (runFiles?.scanning === true) {
 		details = [t("transfersRowScanning", { count: runFiles.files }), formatBytesFixed(runFiles.bytes)]

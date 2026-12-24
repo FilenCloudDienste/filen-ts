@@ -41,6 +41,20 @@ describe("useDriveJobsStore", () => {
 		expect(useDriveJobsStore.getState().reportJobId).toBe("b")
 	})
 
+	// Read once the prompt has closed, to give the focus back.
+	it("remembers through the close whether a transfers row's key opened the stop prompt", () => {
+		const { setCancelPromptId } = useDriveJobsStore.getState()
+
+		setCancelPromptId("a", true)
+		setCancelPromptId(null)
+
+		expect(useDriveJobsStore.getState()).toMatchObject({ cancelPromptId: null, cancelPromptFromRow: true })
+
+		setCancelPromptId("a")
+
+		expect(useDriveJobsStore.getState().cancelPromptFromRow).toBe(false)
+	})
+
 	it("keeps an open report when a settled job is put back under its id", () => {
 		const { put, setReportJobId } = useDriveJobsStore.getState()
 		const settled: CopyJob = { ...createCopyJob("a", DESTINATION, 1), outcome: { status: "done" } }

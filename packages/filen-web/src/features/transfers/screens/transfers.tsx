@@ -34,6 +34,7 @@ import { cancelTransfer, cancelTransfers, cancelUploadRuns, setTransferPaused, s
 import {
 	focusedTransferId,
 	landedRevealItem,
+	rowPromptFocus,
 	TRANSFER_ROW_ATTRIBUTE,
 	transferRowCommands,
 	type TransferRowCommand
@@ -55,7 +56,8 @@ import {
 } from "@/features/transfers/lib/externalTransfers.logic"
 import { useSyncStore } from "@/features/sync/lib/syncStore"
 import { useMountsStats, useMountsStore } from "@/features/mounts/lib/mountsStore"
-import { percentFormat, runningPercentFraction } from "@/features/transfers/components/transferRow.logic"
+import { offersNativeReveal, percentFormat, runningPercentFraction } from "@/features/transfers/components/transferRow.logic"
+import { revealNative } from "@/features/transfers/lib/nativeReveal"
 import { defaultRevealDeps, runOpenContainingDirectory } from "@/features/drive/lib/reveal"
 import type { DriveItem } from "@/features/drive/lib/item"
 import { Button } from "@/components/ui/button"
@@ -131,14 +133,29 @@ export function TransfersScreen() {
 	const browserPartialHint = t("transfersBrowserKeptPartialHint")
 	const cancelAllLeavesPartial = cancelAllLeavesBrowserPartial(transfers, endedJobs)
 
+	// Whether a row itself held focus as either prompt below was asked for.
+	const promptFromRowRef = useRef(false)
+
+	function promptFinalFocus(): HTMLElement | true {
+		return rowPromptFocus(promptFromRowRef.current)
+	}
+
 	// A drive job asks in its own prompt, which knows what each kind leaves behind.
 	function requestRowCancel(transfer: Transfer): void {
+		const fromRow = focusedTransferId(document.activeElement) !== null
+
 		if (isDriveJobDirection(transfer.direction)) {
-			useDriveJobsStore.getState().setCancelPromptId(transfer.id)
+			useDriveJobsStore.getState().setCancelPromptId(transfer.id, fromRow)
 			return
 		}
 
+		promptFromRowRef.current = fromRow
 		setCancelTargetId(transfer.id)
+	}
+
+	function requestCancelAll(): void {
+		promptFromRowRef.current = focusedTransferId(document.activeElement) !== null
+		setCancelAllConfirmOpen(true)
 	}
 
 	function handleShowInDirectory(item: DriveItem): void {
@@ -182,7 +199,7 @@ export function TransfersScreen() {
 		event => {
 			if (cancellable.length > 0) {
 				event.preventDefault()
-				setCancelAllConfirmOpen(true)
+				requestCancelAll()
 			}
 		},
 		OUTSIDE_OVERLAYS,
@@ -238,9 +255,7 @@ export function TransfersScreen() {
 						label={t("transfersScreenCancelAll")}
 						disabled={cancellable.length === 0}
 						shortcut={<Kbd action="transfers.cancelAll" />}
-						onClick={() => {
-							setCancelAllConfirmOpen(true)
-						}}
+						onClick={requestCancelAll}
 					>
 						<XIcon />
 					</TooltipIconButton>
@@ -298,6 +313,7 @@ export function TransfersScreen() {
 				cancelLabel={t("transfersCancelDialogDismiss")}
 				destructive
 				onOpenChange={setCancelAllConfirmOpen}
+				finalFocus={promptFinalFocus}
 				onConfirm={() => {
 					cancelUploadRuns()
 					cancelTransfers(cancellable)
@@ -305,10 +321,9 @@ export function TransfersScreen() {
 				}}
 			/>
 			{/* Single-row cancel — one shared dialog for whichever row's Cancel button was last clicked
-			(see cancelTargetId's own comment above for why this lives here, not inside TransferRow). Body
-			text reads `cancelTarget?.name` defensively (exactOptionalPropertyTypes-safe fallback to "") —
-			it's never actually shown with an empty name in practice, since `open` is only ever true while
-			`cancelTarget` is a real, still-active transfer. */}
+			(see cancelTargetId's own comment above for why this lives here, not inside TransferRow). The
+			target is already cleared while it closes: ConfirmDialog keeps the words it last showed open, so the
+			empty name is not seen. */}
 			<ConfirmDialog
 				open={cancelConfirmOpen}
 				pending={false}
@@ -332,6 +347,7 @@ export function TransfersScreen() {
 
 					setCancelTargetId(null)
 				}}
+				finalFocus={promptFinalFocus}
 			/>
 		</>
 	)
@@ -345,6 +361,10 @@ function withHint(body: string, hint: string | null): string {
 // any dialog or menu.
 const ROW_KEYS: Options = {
 	ignoreEventWhen: event => ignoredUnderOverlays(event) || focusedTransferId(event.target) === null
+}
+
+function nothingFocused(): boolean {
+	return document.activeElement === null || document.activeElement === document.body
 }
 
 // Laid-out heights the virtualizer counts in: a section heading, and a row plus the gap after it. A row
@@ -428,17 +448,36 @@ function TransfersList({
 	const [cursor, setCursor] = useState<TrackedCursor>({ id: null, index: 0 })
 	const cursorIndex = resolveCursorIndex(cursor.id, rowIds, cursor.index)
 	const tabStopId = rowIds[cursorIndex]
+
+	// Set during render as the row moves: one that stays mounted keeps its focus, so no focus event tells its new index.
+	if (cursor.id !== null && cursor.id === tabStopId && cursor.index !== cursorIndex) {
+		setCursor({ id: cursor.id, index: cursorIndex })
+	}
+
 	// A row the cursor moved to that the virtualizer has yet to mount, focused once it has.
 	const pendingFocusRef = useRef<string | null>(null)
+
+	// The row that itself holds focus, at its index as of the last commit: a commit that unmounts it leaves focus on the
+	// body, where no row key is heard.
+	const focusedRowRef = useRef<{ id: string; index: number } | null>(null)
+	// The row the user's own pause or resume key moves in the next commit, at its index in the virtualizer's run before
+	// that: past the desktop app's rows, its index among the page's own stays the same.
+	const ownMoveRef = useRef<{ id: string; runIndex: number | undefined } | null>(null)
+
+	function mountedRow(id: string | undefined): HTMLElement | null {
+		return id === undefined || scrollElement === null
+			? null
+			: scrollElement.querySelector<HTMLElement>(`[${TRANSFER_ROW_ATTRIBUTE}="${CSS.escape(id)}"]`)
+	}
 
 	function focusPending(): void {
 		const id = pendingFocusRef.current
 
-		if (id === null || scrollElement === null) {
+		if (id === null) {
 			return
 		}
 
-		const row = scrollElement.querySelector<HTMLElement>(`[${TRANSFER_ROW_ATTRIBUTE}="${CSS.escape(id)}"]`)
+		const row = mountedRow(id)
 
 		if (row !== null) {
 			pendingFocusRef.current = null
@@ -446,7 +485,66 @@ function TransfersList({
 		}
 	}
 
-	useLayoutEffect(focusPending)
+	// The view follows a row its own key moved.
+	function followOwnMove(): void {
+		const ownMove = ownMoveRef.current
+
+		if (ownMove === null) {
+			return
+		}
+
+		ownMoveRef.current = null
+
+		const runIndex = rowRunIndex[rowIds.indexOf(ownMove.id)]
+
+		if (runIndex === undefined || runIndex === ownMove.runIndex) {
+			return
+		}
+
+		if (nothingFocused()) {
+			pendingFocusRef.current = ownMove.id
+		}
+
+		virtualList.handle.scrollToIndex(runIndex)
+		focusPending()
+	}
+
+	// Gives focus back when this commit took it from the focused row: to that row where it stands now, else to the one in
+	// its former place, never scrolling. A row merely scrolled out of view has neither mounted, and is forgotten.
+	function keepRowFocus(): void {
+		const focused = focusedRowRef.current
+
+		if (focused === null) {
+			return
+		}
+
+		if (focusedTransferId(document.activeElement) === focused.id) {
+			if (rowIds[focused.index] !== focused.id) {
+				focused.index = rowIds.indexOf(focused.id)
+			}
+
+			return
+		}
+
+		focusedRowRef.current = null
+
+		if (pendingFocusRef.current === null && nothingFocused()) {
+			const row = mountedRow(focused.id) ?? mountedRow(rowIds[clampListboxIndex(focused.index, rowIds.length)])
+			const id = focusedTransferId(row)
+
+			if (row !== null && id !== null) {
+				row.focus({ preventScroll: true })
+				// Not left to the focus event, which waits for the window's own focus.
+				focusedRowRef.current = { id, index: rowIds.indexOf(id) }
+			}
+		}
+	}
+
+	useLayoutEffect(() => {
+		focusPending()
+		followOwnMove()
+		keepRowFocus()
+	})
 
 	function moveCursorTo(index: number): void {
 		const id = rowIds[index]
@@ -482,7 +580,16 @@ function TransfersList({
 		const index = id === null ? -1 : rowIds.indexOf(id)
 
 		if (id !== null && index !== -1) {
+			focusedRowRef.current = { id, index }
 			setCursor(previous => movedCursor(previous, id, index))
+		}
+	}
+
+	// Not when the window or tab lost focus, which leaves the row the active element. React hears no blur of an element
+	// its own commit removes.
+	function handleBlur(event: ReactFocusEvent<HTMLDivElement>): void {
+		if (document.activeElement !== event.target) {
+			focusedRowRef.current = null
 		}
 	}
 
@@ -501,10 +608,12 @@ function TransfersList({
 			const row = focusedRow(event)
 
 			if (row?.commands.has("pause") === true) {
+				ownMoveRef.current = { id: row.transfer.id, runIndex: rowRunIndex[rowIds.indexOf(row.transfer.id)] }
 				setTransferPaused(row.transfer.id, !row.transfer.paused)
 			}
 		},
-		ROW_KEYS
+		ROW_KEYS,
+		[rowIds, rowRunIndex]
 	)
 	const cancelRef = useAction(
 		"transfers.rowCancel",
@@ -533,20 +642,34 @@ function TransfersList({
 		ROW_KEYS,
 		[rowIds, onRequestCancel]
 	)
-	// The item's path is read from the server: offline, as its button, not at all.
+	// A file the desktop app saved shows from its local path; an item's path is read from the server, so offline, as its
+	// button, not at all.
+	const showsNatively = !isOnline && rows.some(row => row.id === tabStopId && !isExternalRow(row) && offersNativeReveal(row))
 	const revealRef = useAction(
 		"transfers.rowShowInDirectory",
 		event => {
 			const row = focusedRow(event)
-			const item = row?.commands.has("reveal") === true ? landedRevealItem(row.transfer, getDriveJob(row.transfer.id)) : null
+
+			if (row?.commands.has("reveal") !== true) {
+				return
+			}
+
+			if (offersNativeReveal(row.transfer)) {
+				event.preventDefault()
+				revealNative("reveal", row.transfer.id)
+
+				return
+			}
+
+			const item = isOnline ? landedRevealItem(row.transfer, getDriveJob(row.transfer.id)) : null
 
 			if (item !== null) {
 				event.preventDefault()
 				onShowInDirectory(item)
 			}
 		},
-		{ ...ROW_KEYS, enabled: isOnline },
-		[onShowInDirectory]
+		{ ...ROW_KEYS, enabled: isOnline || showsNatively },
+		[isOnline, onShowInDirectory]
 	)
 	const detailsRef = useAction(
 		"transfers.rowDetails",
@@ -583,6 +706,7 @@ function TransfersList({
 			ref={setScroller}
 			onKeyDown={handleKeyDown}
 			onFocus={handleFocus}
+			onBlur={handleBlur}
 			// The rows' offsetParent, so their offsets (useGroupMoves) do not move as it scrolls.
 			className="relative flex-1 scrollbar-gutter-stable overflow-y-auto px-2 pb-4"
 		>
