@@ -124,6 +124,51 @@ describe("macro built-ins: searching and replacing", () => {
 		expect(first('Len(Replace(String(200000, "a"), String(1000, "a") & "b", "x"))').trim()).toBe("200000")
 		expect(performance.now() - started).toBeLessThan(5000)
 	})
+
+	it("walks every match of a long text within the instruction budget", () => {
+		const forward = (needle: string, compare: number): string =>
+			`p = InStr(1, s, "${needle}", ${compare})\nDo While p > 0\n    n = n + 1\n    p = InStr(p + 1, s, "${needle}", ${compare})\nLoop`
+		const backward = (needle: string, compare: number): string =>
+			`p = InStrRev(s, "${needle}", -1, ${compare})\nDo While p > 1\n    n = n + 1\n    p = InStrRev(s, "${needle}", p - 1, ${compare})\nLoop`
+
+		for (const loop of [
+			forward("the", 0),
+			forward("THE", 1),
+			forward("quick brown", 0),
+			backward("the", 0),
+			backward("THE", 1),
+			backward("quick brown", 0)
+		]) {
+			const result = run(
+				`Dim s As String, p As Long, n As Long\ns = Replace(Space(10000), " ", "and the quick brown ")\n${loop}\nDebug.Print Len(s); n`
+			)
+
+			expect(result.outcome, loop).toBe("done")
+			expect(result.output.trim(), loop).toBe("200000  10000")
+		}
+	})
+
+	it("finds a match wherever it lies in the text", () => {
+		const body = (needle: string, compare: number): string =>
+			[
+				"Dim s As String, i As Long, misses As Long",
+				"For i = 1 To 500",
+				`    s = String(i - 1, "a") & "${needle}" & String(500 - i, "a")`,
+				`    If InStr(1, s, "${needle}", ${compare}) <> i Then misses = misses + 1`,
+				`    If InStrRev(s, "${needle}", -1, ${compare}) <> i Then misses = misses + 1`,
+				`    If InStr(i + 1, s, "${needle}", ${compare}) <> 0 Then misses = misses + 1`,
+				`    If InStrRev(s, "${needle}", i + ${needle.length - 2}, ${compare}) <> 0 Then misses = misses + 1`,
+				"Next",
+				"Debug.Print misses"
+			].join("\n")
+
+		for (const needle of ["ba", "aab", "baa", "aaaaaaaaab", "baaaaaaaaa"]) {
+			const unique = needle.replace("b", "bcb")
+
+			expect(printed(body(unique, 0)), unique).toEqual([" 0 "])
+			expect(printed(body(unique, 1)), unique).toEqual([" 0 "])
+		}
+	})
 })
 
 describe("macro built-ins: case, comparison and characters", () => {
@@ -177,6 +222,14 @@ describe("macro built-ins: case, comparison and characters", () => {
 			['TypeName(Val("&HFFFF"))', "Integer"],
 			['Val("&H10000")', "65536"],
 			['Val("&O17")', "15"],
+			['Val("&HFFFF&")', "65535"],
+			['Val("&H8000&")', "32768"],
+			['TypeName(Val("&H8000&"))', "Long"],
+			['Val("&H" & Hex(40000) & "&")', "40000"],
+			['Val("&O177777&")', "65535"],
+			['Val("&H7FFFFFFF&")', "2147483647"],
+			['Val("&HFFFFFFFF&")', "-1"],
+			['Val("&H&")', "0"],
 			['Val("1.5e2")', "150"],
 			['Val("1d2")', "100"],
 			['Val("2e")', "2"],
@@ -235,6 +288,37 @@ describe("macro built-ins: Format", () => {
 			['Format(Null, "0;0;0;\\n\\o\\n\\e")', "none"],
 			['Format("abc", "\\x0")', "abc"],
 			['Format(5, "\\m\\i\\n 0")', "min 5"]
+		])
+	})
+
+	it("shows an underscore as written", () => {
+		check([
+			['Format(#1/2/2020 3:04:05 AM#, "yyyymmdd_hhnnss")', "20200102_030405"],
+			['Format(#1/2/2020 3:04:05 AM#, "yyyymmdd_hhmmss")', "20200102_030405"],
+			['Format(#1/2/2020#, "yyyy_mm_dd")', "2020_01_02"],
+			['Format(#1/2/2020#, "yyyy\\_mm\\_dd")', "2020_01_02"],
+			['Format(12, "000_000")', "000_012"],
+			['Format(-12, "0_;(0)")', "(12)"]
+		])
+	})
+
+	it("shows a time to the nearest second, as CStr, Day and Second do", () => {
+		check([
+			['Format(#1/1/2020 11:59:59 PM# + 0.7 / 86400, "yyyy-mm-dd hh:nn:ss")', "2020-01-02 00:00:00"],
+			['Format(#1/1/2020 11:59:59 PM# + 0.7 / 86400, "Short Date")', "1/2/2020"],
+			["Day(#1/1/2020 11:59:59 PM# + 0.7 / 86400)", "2"],
+			['Format(#1/1/2020 11:59:59 PM# + 0.3 / 86400, "yyyy-mm-dd hh:nn:ss")', "2020-01-01 23:59:59"],
+			['Format(#12/31/2020 11:59:59 PM# + 0.7 / 86400, "q yyyy")', "1 2021"],
+			['Format(#10:29:59 AM# + 0.7 / 86400, "hh:nn")', "10:30"],
+			['Format(#10:29:59 AM# + 0.7 / 86400, "Short Time")', "10:30"],
+			['Format(1 / 7, "hh:nn:ss")', "03:25:43"],
+			['Format(-1 / 7, "hh:nn:ss")', "03:25:43"],
+			// Decimals of a second and elapsed times show the value itself.
+			['Format(#10:29:59 AM# + 0.7 / 86400, "hh:nn:ss.000")', "10:29:59.700"],
+			['Format(1.5 + 0.7 / 86400, "[h]:nn:ss.0")', "36:00:00.7"],
+			// The section is picked by the value itself, and the last half second stays within the range.
+			['Format(0.7 / 86400, "[<0.00001]\\n\\o;ss")', "no"],
+			['Format(#12/31/9999 11:59:59 PM# + 0.7 / 86400, "yyyy-mm-dd hh:nn:ss")', "9999-12-31 23:59:59"]
 		])
 	})
 

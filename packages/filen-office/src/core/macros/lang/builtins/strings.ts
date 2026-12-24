@@ -1,4 +1,4 @@
-import { formatValue } from "../../../sheet/numfmt"
+import { formatValue, numFmt } from "../../../sheet/numfmt"
 import { ISO_1900 } from "../../../sheet/numfmt/date"
 import { CP1252_HIGH } from "../../../text/codepage"
 import type { MacroTypeDesc } from "../bytecode"
@@ -70,7 +70,8 @@ import {
 // Every argument is attacker data up to MACRO_HEAP_LIMITS.stringChars long:
 // - Searches are linear: KMP over code units (folded for text comparison); only a needle of at most SHORT_NEEDLE
 //   units in binary comparison uses the engine's search, whose work is then at most that many steps per character.
-//   The work is charged before each search.
+//   The work is charged before it is done: InStr and InStrRev charge chunk by chunk, so a loop over every match pays
+//   for what it scans; the others charge the whole text once.
 // - A result's length is computed before it is built and charged (error 7 over the per-value cap): Replace and Split
 //   count their matches in a first pass.
 // - Case mapping is per UTF-16 code unit, so a result never grows (VBA keeps the length too).
@@ -81,6 +82,10 @@ import {
 // Needles this short (binary comparison) are searched with the engine's indexOf: at most this many steps per
 // character in the worst case.
 const SHORT_NEEDLE = 8
+
+// Characters InStr and InStrRev charge and scan at a time: the first chunk, doubled for each next one up to the last.
+const SEARCH_CHUNK_MIN = 64
+const SEARCH_CHUNK_MAX = 65_536
 
 // The longest format code Format accepts.
 const FORMAT_CODE_CHARS = 1024
@@ -195,6 +200,8 @@ class Matcher {
 	private readonly fold: Uint16Array | undefined
 	private readonly units: Uint16Array
 	private readonly fail: Int32Array
+	// Needle units matched where the last scan stopped: the next chunk of the same search goes on from there.
+	private matched = 0
 
 	constructor(ctx: MacroNativeContext, needle: string, compareText: boolean, reverse: boolean) {
 		const m = needle.length
@@ -264,35 +271,61 @@ class Matcher {
 			return text.indexOf(this.needle, from)
 		}
 
+		this.matched = 0
+
 		return this.scan(text, from, text.length)
 	}
 
-	// The last occurrence that ends at or before end, or -1.
-	last(text: string, end: number): number {
-		const m = this.length
+	// The first occurrence in text[from, to), or (reverse) the last one, or -1. Charges what it scans.
+	search(ctx: MacroNativeContext, text: string, from: number, to: number): number {
+		const span = to - from
+		let chunk = SEARCH_CHUNK_MIN
 
-		if (m === 0) {
-			return end
+		this.matched = 0
+
+		for (let done = 0; done < span;) {
+			const size = Math.min(chunk, span - done)
+
+			ctx.chargeSteps(this.cost(size))
+
+			const start = this.reverse ? to - done - size : from + done
+			const at = this.short ? this.window(text, start, start + size, from, to) : this.scan(text, start, start + size)
+
+			if (at >= 0) {
+				return at
+			}
+
+			done += size
+			chunk = Math.min(2 * chunk, SEARCH_CHUNK_MAX)
 		}
 
-		if (end < m) {
-			return -1
-		}
-
-		if (this.short) {
-			return text.lastIndexOf(this.needle, end - m)
-		}
-
-		return this.scan(text, 0, end)
+		return -1
 	}
 
-	// KMP over text[from, to), forward from from or (reverse) backward from to.
+	// A short needle's occurrence in text[from, to) that starts, or (reverse) ends, on a character of the chunk
+	// [start, end). Searched in a slice: indexOf and lastIndexOf take no bound for where they stop.
+	private window(text: string, start: number, end: number, from: number, to: number): number {
+		const overlap = this.length - 1
+
+		if (this.reverse) {
+			const first = Math.max(from, start - overlap)
+			const at = text.slice(first, end).lastIndexOf(this.needle)
+
+			return at < 0 ? -1 : first + at
+		}
+
+		const at = text.slice(start, Math.min(to, end + overlap)).indexOf(this.needle)
+
+		return at < 0 ? -1 : start + at
+	}
+
+	// KMP over text[from, to), forward from from or (reverse) backward from to, with matched units already found.
 	private scan(text: string, from: number, to: number): number {
 		const m = this.length
 		const units = this.units
 		const fail = this.fail
 		const span = to - from
-		let j = 0
+		let j = this.matched
 
 		for (let i = 0; i < span; i++) {
 			const c = this.unit(text, this.reverse ? to - 1 - i : from + i)
@@ -309,6 +342,8 @@ class Matcher {
 				return this.reverse ? to - 1 - i : from + i - m + 1
 			}
 		}
+
+		this.matched = j
 
 		return -1
 	}
@@ -538,9 +573,7 @@ function instr(ctx: MacroNativeContext, raw: readonly MacroValue[], names: Macro
 
 	const matcher = new Matcher(ctx, pattern, compareText, false)
 
-	ctx.chargeSteps(matcher.cost(text.length - start + 1))
-
-	return numberValue(matcher.next(text, start - 1) + 1, "long")
+	return numberValue(matcher.search(ctx, text, start - 1, text.length) + 1, "long")
 }
 
 function instrRev(ctx: MacroNativeContext, args: MacroArgs): MacroScalar {
@@ -576,9 +609,7 @@ function instrRev(ctx: MacroNativeContext, args: MacroArgs): MacroScalar {
 
 	const matcher = new Matcher(ctx, needle.text, compareText, true)
 
-	ctx.chargeSteps(matcher.cost(start))
-
-	return numberValue(matcher.last(text, start) + 1, "long")
+	return numberValue(matcher.search(ctx, text, 0, start) + 1, "long")
 }
 
 // Replace(expression, find, replace[, start[, count[, compare]]]): the result starts at start, as in VBA.
@@ -797,7 +828,8 @@ function isDigit(code: number): boolean {
 // Digits Val keeps of each part of a decimal number; more integer digits than this overflow a Double anyway.
 const VAL_DIGITS = 400
 
-// Val(string): the leading number of the text, blanks ignored anywhere; &H and &O give an Integer or a Long.
+// Val(string): the leading number of the text, blanks ignored anywhere; &H and &O give an Integer, or a Long above
+// &HFFFF or with the suffix &.
 function val(ctx: MacroNativeContext, text: string): MacroScalar {
 	ctx.chargeSteps(text.length)
 
@@ -842,7 +874,7 @@ function val(ctx: MacroNativeContext, text: string): MacroScalar {
 			i++
 		}
 
-		if (value <= 0xffff) {
+		if (value <= 0xffff && peek() !== 0x26) {
 			return numberValue(value > 0x7fff ? value - 0x10000 : value, "integer")
 		}
 
@@ -1191,8 +1223,12 @@ function translate(code: string): NumberCode {
 				i = end
 				continue
 			}
-			case 0x5c:
 			case 0x5f:
+				// numfmt's "_" shows a space for the next character; VBA has no such token.
+				text += "\\_"
+				i++
+				continue
+			case 0x5c:
 			case 0x2a:
 				text += code.slice(i, i + 2)
 				i += 2
@@ -1555,7 +1591,18 @@ function formatNumber(ctx: MacroNativeContext, value: number, code: string, firs
 	ctx.chargeSteps(numfmt.length + bound)
 	ctx.allocString(bound)
 
-	return sign + formatValue(x, numfmt, { date1904: ISO_1900 }).text
+	const compiled = numFmt(numfmt)
+
+	// numfmt cuts a clock's seconds down where VBA shows the nearest one. Not with decimals of a second, nor for an
+	// elapsed time, which numfmt rounds.
+	if (section?.date === true && !section.elapsed && compiled.sections[0]?.subsecond === 0) {
+		const rounded = Math.round(x * 86_400) / 86_400
+
+		// The last half second of the date range would round out of it.
+		x = isOleDate(rounded) ? rounded : x
+	}
+
+	return sign + formatValue(x, compiled, { date1904: ISO_1900 }).text
 }
 
 // One section as numfmt code: parts filled in from the value's date parts (when given; placeholders otherwise), its
