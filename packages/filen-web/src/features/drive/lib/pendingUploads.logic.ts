@@ -340,6 +340,18 @@ export function pendingFailedCount(state: PendingUploadsState, parentUuid: strin
 	return countUnits(state, parentUuid).failed
 }
 
+// The running units into the directory. A directory run counts from its start, before its walk found a file and
+// for as long as a tree without any takes.
+export function pendingRunningUnits(state: PendingUploadsState, parentUuid: string | null): number {
+	return countUnits(state, parentUuid).running
+}
+
+// What a group's running line counts: its files and drive jobs, or its units while it has no file to count.
+// Zero once nothing runs.
+export function pendingRunningCount(figures: Pick<PendingGroupFigures, "files" | "jobs">, units: number): number {
+	return figures.files === 0 ? units : figures.files + figures.jobs
+}
+
 export interface PendingGroupProgress {
 	percent: number
 	etaSeconds: number | null
@@ -469,8 +481,8 @@ function runningJobsInto(state: PendingUploadsState, parentUuid: string | null):
 }
 
 // What a row's Cancel confirm names: the upload's or directory's name, or for the summary how many files
-// still upload and drive jobs still run, and what those jobs leave. Null once there is nothing left to
-// cancel, which closes the confirm.
+// still upload and drive jobs still run, and what those jobs leave. Both are zero while only directory runs
+// without files are left. Null once there is nothing left to cancel, which closes the confirm.
 export function pendingCancelSubject(
 	state: PendingUploadsState,
 	key: PendingRowKey,
@@ -494,7 +506,7 @@ export function pendingCancelSubject(
 		case "uploading": {
 			const { files, jobs } = pendingSummaryFigures(state, parentUuid)
 
-			return files > 0 || jobs > 0 ? { files, jobs, ...runningJobsInto(state, parentUuid) } : null
+			return files > 0 || pendingRunningUnits(state, parentUuid) > 0 ? { files, jobs, ...runningJobsInto(state, parentUuid) } : null
 		}
 		default:
 			return null

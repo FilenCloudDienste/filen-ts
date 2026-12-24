@@ -531,6 +531,17 @@ describe("pendingCancelSubject", () => {
 		expect(pendingCancelSubject(store(), "upload:a", DIR)).toBeNull()
 		expect(pendingCancelSubject(store(), "directory:tree", DIR)).toBeNull()
 	})
+
+	it("has the summary's confirm stand while directory runs without files are left, and close with the last", () => {
+		directoryRun("tree-1", "A")
+		directoryRun("tree-2", "B")
+
+		expect(pendingCancelSubject(store(), "uploading", DIR)).toEqual({ files: 0, jobs: 0, kept: null, archives: 0 })
+
+		store().cancelUploadBatches(new Set(["tree-1", "tree-2"]))
+
+		expect(pendingCancelSubject(store(), "uploading", DIR)).toBeNull()
+	})
 })
 
 describe("store — removeMany and removeUploadBatches", () => {

@@ -1,9 +1,8 @@
-import { useRef, useState, type DragEvent, type ReactNode } from "react"
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import { UploadIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { isFileDrag, uploadDroppedFiles } from "@/features/drive/lib/uploadDrop"
-import { enterDragDepth, leaveDragDepth } from "@/features/drive/components/uploadDropzone.logic"
 import { useUploadDropTargetStore } from "@/features/drive/store/useUploadDropTargetStore"
 import { cachedDirectoryName } from "@/features/drive/queries/drive"
 
@@ -23,29 +22,62 @@ export interface UploadDropzoneProps {
 // FileSystemDirectoryEntry) goes through the tree-walking directory-upload path; a plain files-only
 // drop keeps using the flat startUploads path unchanged.
 //
-// The highlight uses a depth counter (uploadDropzone.logic.ts) rather than a plain dragover/
-// dragleave boolean: dragenter/dragleave bubble up from every descendant the cursor crosses, and a
-// naive boolean would flicker the highlight off each time it passes over a row inside the zone.
+// The highlight follows the element the drag entered last, since every descendant the cursor crosses
+// sends its own enter and leave. The browser enters the next element before it leaves the previous one,
+// so only a leave of the last entered one leaves the zone. Counting enters and leaves would not do: an
+// element removed under the cursor (a directory the drag sprang open) never sends its leave.
 //
 // A drop outside every zone is cancelled page-wide by src/lib/dropGuard.ts, mounted at the root.
 export function UploadDropzone({ parentUuid, disabled: disabledProp, children }: UploadDropzoneProps) {
 	// Not a destructuring default, which the React Compiler cannot lower.
 	const disabled = disabledProp ?? false
 	const { t } = useTranslation("drive")
-	const [dragDepth, setDragDepth] = useState(0)
-	const active = !disabled && dragDepth > 0
+	// Followed while disabled too, which only hides the overlay: a drag can leave while a listing loads.
+	const [over, setOver] = useState(false)
+	const active = !disabled && over
+	const lastEnteredRef = useRef<EventTarget | null>(null)
+	const zoneRef = useRef<HTMLDivElement>(null)
 	const targetName = useUploadDropTargetStore(state => state.target?.name ?? null)
 	// The bottom strip always takes a drop for the directory on screen, which rows could otherwise cover
 	// entirely when it holds nothing but directories.
 	const [overStrip, setOverStrip] = useState(false)
 	const stripRef = useRef<HTMLDivElement>(null)
 
+	function clearDrag(): void {
+		lastEnteredRef.current = null
+		setOver(false)
+		setOverStrip(false)
+	}
+
+	// A drag that goes straight from a removed element to outside the zone sends the zone no leave.
+	useEffect(() => {
+		if (!over) {
+			return
+		}
+
+		function onEnterAnywhere(event: Event): void {
+			if (event.target instanceof Node && zoneRef.current?.contains(event.target) === true) {
+				return
+			}
+
+			lastEnteredRef.current = null
+			setOver(false)
+			setOverStrip(false)
+		}
+
+		window.addEventListener("dragenter", onEnterAnywhere, true)
+
+		return () => {
+			window.removeEventListener("dragenter", onEnterAnywhere, true)
+		}
+	}, [over])
+
 	// Only files dragged in from the operating system are an upload. Drive items drag on pointer events
 	// (pointerDrag.ts), never as HTML5 drags, and any other HTML5 drag (selected text, a link) is no
 	// upload either: bow out entirely so no upload hint overlay shows and no drop starts an upload.
 	// Returning WITHOUT preventDefault also leaves the browser rejecting this zone as a drop target for
 	// it, so such a drop on blank listing space is a harmless no-op.
-	// Enters and leaves are counted in the capture phase: a directory inside claims a file drag of its own
+	// Enters and leaves are read in the capture phase: a directory inside claims a file drag of its own
 	// (useDriveDropTarget) and stops it from bubbling, yet the overlay stays up over it, naming it.
 	function handleDragEnter(event: DragEvent<HTMLDivElement>): void {
 		if (!isFileDrag(event.dataTransfer)) {
@@ -54,11 +86,12 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 
 		event.preventDefault()
 
-		if (disabled) {
-			return
-		}
+		// The browser's own target: React's is the parent element where a browser targets a text node.
+		const target = event.nativeEvent.target
 
-		setDragDepth(enterDragDepth)
+		lastEnteredRef.current = target
+		setOver(true)
+		setOverStrip(target instanceof Node && stripRef.current?.contains(target) === true)
 	}
 
 	function handleDragOver(event: DragEvent<HTMLDivElement>): void {
@@ -67,20 +100,14 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 		}
 
 		// Required for onDrop to fire at all (the browser default rejects the element as a drop
-		// target) — no state change here, dragenter/dragleave alone drive the depth counter.
+		// target) — no state change here, dragenter/dragleave alone drive the overlay.
 		event.preventDefault()
 	}
 
 	function handleDragLeave(event: DragEvent<HTMLDivElement>): void {
-		if (!isFileDrag(event.dataTransfer)) {
-			return
+		if (isFileDrag(event.dataTransfer) && event.nativeEvent.target === lastEnteredRef.current) {
+			clearDrag()
 		}
-
-		if (disabled) {
-			return
-		}
-
-		setDragDepth(leaveDragDepth)
 	}
 
 	function handleDrop(event: DragEvent<HTMLDivElement>): void {
@@ -89,8 +116,7 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 		}
 
 		event.preventDefault()
-		setDragDepth(0)
-		setOverStrip(false)
+		clearDrag()
 
 		if (disabled) {
 			return
@@ -108,6 +134,7 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 
 	return (
 		<div
+			ref={zoneRef}
 			className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
 			onDragEnterCapture={handleDragEnter}
 			onDragOver={handleDragOver}
@@ -120,8 +147,7 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 					return
 				}
 
-				setDragDepth(0)
-				setOverStrip(false)
+				clearDrag()
 			}}
 			onDrop={handleDrop}
 		>
@@ -137,18 +163,11 @@ export function UploadDropzone({ parentUuid, disabled: disabledProp, children }:
 							{targetName === null ? t("driveUploadDropHint") : t("driveUploadDropHintInto", { name: targetName })}
 						</span>
 					</div>
-					{/* Not a directory row, so a drop here falls through to this zone's own upload. Its content
-					    ignores the pointer so the strip's own enter/leave pair up. */}
+					{/* Not a directory row, so a drop here falls through to this zone's own upload. */}
 					<div
 						ref={stripRef}
-						onDragEnter={() => {
-							setOverStrip(true)
-						}}
-						onDragLeave={() => {
-							setOverStrip(false)
-						}}
 						className={cn(
-							"pointer-events-auto flex h-11 shrink-0 items-center justify-center gap-2 border-t-2 border-dashed border-primary bg-background/95 px-4 transition-colors *:pointer-events-none",
+							"pointer-events-auto flex h-11 shrink-0 items-center justify-center gap-2 border-t-2 border-dashed border-primary bg-background/95 px-4 transition-colors",
 							overStrip && "bg-primary/15"
 						)}
 					>

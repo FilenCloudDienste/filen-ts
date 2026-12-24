@@ -3,12 +3,12 @@ import { useTranslation } from "react-i18next"
 import { singleOrCountKey } from "@/lib/i18n"
 import { useShallow } from "zustand/shallow"
 import { ArrowUpIcon, FilesIcon, XIcon } from "lucide-react"
-import { cn, formatBytesFixed, isWaitingForArchiveSlot } from "@filen/shared"
+import { cn, formatBytesFixed, isJobRunning, isWaitingForArchiveSlot, type TransferRetryState } from "@filen/shared"
 import { isDriveJobDirection, transferById, useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 import { useDriveJobsStore } from "@/features/transfers/store/useDriveJobsStore"
 import { activeStatusLabelKey, retryStatusLabelKey, transferProgress } from "@/features/transfers/components/transferRow.logic"
 import { TransferIcon } from "@/features/transfers/components/transferIcon"
-import { useRunningDetails, useTransferRate, type RunningDetails } from "@/features/transfers/hooks/useTransferFigures"
+import { useRunningDetails, useTransferRate, type RunningDetails, type RunningFigures } from "@/features/transfers/hooks/useTransferFigures"
 import { orderAttributes, useGroupMoves } from "@/features/transfers/hooks/useGroupMoves"
 import { TRANSFER_GROUP, waitingJobIds, type TransferGroup } from "@/features/transfers/lib/order"
 import {
@@ -22,6 +22,8 @@ import {
 	pendingRowGroup,
 	pendingRowOrderId,
 	pendingRunFigures,
+	pendingRunningCount,
+	pendingRunningUnits,
 	pendingSummaryFigures,
 	pendingSummarySamples,
 	pendingUploadRowKeys,
@@ -80,7 +82,14 @@ export function PendingUploads({ parentUuid, viewMode, columns, blockRef }: Pend
 	const groups = useTransfersStore(useShallow(state => keys.map(key => pendingRowGroup(state, key, waitingJobs))))
 	const listRef = useRef<HTMLUListElement>(null)
 	// The row whose Cancel is being confirmed, kept here: a row that settles unmounts, and its confirm with it.
-	const [cancelKey, setCancelKey] = useState<PendingRowKey | null>(null)
+	const [cancelling, setCancelling] = useState<{ key: PendingRowKey; parentUuid: string | null } | null>(null)
+
+	// Cleared during render once its row is gone or another directory is on screen: the confirm closes with it,
+	// and a later summary row, which has the same key, does not reopen it.
+	if (cancelling !== null && (cancelling.parentUuid !== parentUuid || !keys.includes(cancelling.key))) {
+		setCancelling(null)
+	}
+
 	const running = keys.some(key => !key.startsWith("failed"))
 	const failed = keys.some(key => key.startsWith("failed"))
 
@@ -102,7 +111,7 @@ export function PendingUploads({ parentUuid, viewMode, columns, blockRef }: Pend
 		if (kind === "job") {
 			useDriveJobsStore.getState().setCancelPromptId(id)
 		} else {
-			setCancelKey(key)
+			setCancelling({ key, parentUuid })
 		}
 	}
 
@@ -151,9 +160,9 @@ export function PendingUploads({ parentUuid, viewMode, columns, blockRef }: Pend
 			</ul>
 			<PendingCancelDialog
 				parentUuid={parentUuid}
-				rowKey={cancelKey !== null && keys.includes(cancelKey) ? cancelKey : null}
+				rowKey={cancelling?.key ?? null}
 				onClose={() => {
-					setCancelKey(null)
+					setCancelling(null)
 				}}
 			/>
 		</div>
@@ -197,9 +206,59 @@ function failedLine(text: string): RunningDetails {
 	return { full: text, percent: null, medium: text, short: text }
 }
 
+// A state leading its figures, and standing alone where they are cut short.
+function statusLine(status: string, figures?: string): RunningDetails {
+	return { full: figures === undefined ? status : [status, figures].join(" · "), percent: status, medium: status, short: status }
+}
+
+interface UnitState {
+	failed: boolean
+	error: ErrorDTO | undefined
+	paused: boolean
+	// Nothing to measure yet: what it is doing instead.
+	waiting: RunningDetails | null
+	// Held on the network.
+	retry: TransferRetryState | null
+	running: RunningFigures
+}
+
+// One unit's line, its states in the order of the transfers screen's rows.
+function useUnitDetails(): (unit: UnitState) => RunningDetails {
+	const { t } = useTranslation("transfers")
+	const runningDetails = useRunningDetails()
+	const failedDetails = useFailedDetails()
+
+	return ({ failed, error, paused, waiting, retry, running }) => {
+		if (failed) {
+			return failedLine(failedDetails(error))
+		}
+
+		if (paused) {
+			return statusLine(t("transfersStatusPaused"), formatBytesFixed(running.transferred))
+		}
+
+		if (waiting !== null) {
+			return waiting
+		}
+
+		const details = runningDetails(running)
+
+		return retry === null ? details : statusLine(t(retryStatusLabelKey(retry)), details.full)
+	}
+}
+
+interface PendingSummary {
+	figures: PendingGroupFigures
+	// What runs (pendingRunningCount), zero once nothing does.
+	count: number
+	details: RunningDetails
+	percent: number
+}
+
 // The summary's figures, speed and progress, shared by its row and the pinned bar.
-function usePendingSummary(parentUuid: string | null): { figures: PendingGroupFigures; details: RunningDetails; percent: number } {
+function usePendingSummary(parentUuid: string | null): PendingSummary {
 	const figures = useTransfersStore(useShallow(state => pendingSummaryFigures(state, parentUuid)))
+	const units = useTransfersStore(state => pendingRunningUnits(state, parentUuid))
 	const samples = useTransfersStore(useShallow(state => pendingSummarySamples(state, parentUuid)))
 	const jobIds = useTransfersStore(useShallow(state => pendingJobIds(state, parentUuid)))
 	const jobSpeed = useDriveJobsStore(state => pendingJobSpeed(state.jobs, jobIds))
@@ -209,19 +268,20 @@ function usePendingSummary(parentUuid: string | null): { figures: PendingGroupFi
 
 	return {
 		figures,
+		count: pendingRunningCount(figures, units),
 		percent,
 		details: runningDetails({ transferred: figures.transferred, size: figures.bytes, percent, etaSeconds, bytesPerSecond: speed })
 	}
 }
 
-// Uploads only name their files; with drive jobs in, the count is of transfers.
-function useSummaryLabel(): (figures: PendingGroupFigures) => string {
+// Uploads only name their files; with drive jobs in, or no file to count, the count is of transfers.
+function useSummaryLabel(): (summary: PendingSummary) => string {
 	const { t } = useTranslation("drive")
 
-	return figures =>
-		figures.jobs === 0
-			? t("drivePendingUploadsUploading", { count: figures.files })
-			: t("drivePendingTransfersRunning", { count: figures.files + figures.jobs })
+	return ({ figures, count }) =>
+		figures.jobs === 0 && figures.files > 0
+			? t("drivePendingUploadsUploading", { count })
+			: t("drivePendingTransfersRunning", { count })
 }
 
 function RowButton({ label, onClick }: { label: string; onClick: () => void }) {
@@ -290,44 +350,33 @@ function PendingTransferCell({
 
 		return job !== undefined && isWaitingForArchiveSlot(job)
 	})
-	const runningDetails = useRunningDetails()
-	const failedDetails = useFailedDetails()
+	// A drive job's off its job.
+	const jobRetry = useDriveJobsStore(state => {
+		const job = isDriveJobDirection(transfer.direction) ? state.jobs[transfer.id] : undefined
+
+		return job !== undefined && isJobRunning(job) ? job.retryState : null
+	})
+	const unitDetails = useUnitDetails()
 	const progress = transferProgress(transfer)
-	let details: RunningDetails
-
-	if (failed) {
-		details = failedLine(failedDetails(transfer.error))
-	} else if (transfer.paused) {
-		const paused = t("transfersStatusPaused")
-
-		details = {
-			full: [paused, formatBytesFixed(transfer.bytesTransferred)].join(" · "),
-			percent: paused,
-			medium: paused,
-			short: paused
-		}
-	} else if (transfer.size === 0 || waiting) {
-		// Nothing to measure yet (a job still scanning, or queued for the page's one archive slot): say what
-		// it is doing.
-		const status = t(activeStatusLabelKey(transfer.direction, false, waiting))
-
-		details = { full: status, percent: status, medium: status, short: status }
-	} else {
-		details = runningDetails({
+	const retry = transfer.retryState ?? jobRetry
+	const details = unitDetails({
+		failed,
+		error: transfer.error,
+		paused: transfer.paused,
+		// A job still scanning, or queued for the page's one archive slot.
+		waiting:
+			waiting || (transfer.size === 0 && retry === null)
+				? statusLine(t(activeStatusLabelKey(transfer.direction, false, waiting)))
+				: null,
+		retry,
+		running: {
 			transferred: transfer.bytesTransferred,
 			size: transfer.size,
 			percent: progress,
 			etaSeconds: rate?.etaSeconds ?? null,
 			bytesPerSecond: rate?.bytesPerSecond ?? null
-		})
-
-		// Held on the network: the state leads the figures, and stands alone where they are cut short.
-		if (transfer.retryState !== undefined) {
-			const status = t(retryStatusLabelKey(transfer.retryState))
-
-			details = { full: [status, details.full].join(" · "), percent: status, medium: status, short: status }
 		}
-	}
+	})
 
 	return (
 		<PendingCell
@@ -356,23 +405,22 @@ function PendingDirectoryRow({ rowKey, group, viewMode, onCancel, onDismiss }: R
 	const error = useTransfersStore(state => state.uploadBatches[id]?.error)
 	const samples = useTransfersStore(state => state.batchSpeedSamples[id])
 	const scanning = useTransfersStore(state => state.uploadBatches[id]?.scanning === true)
-	const runningDetails = useRunningDetails()
-	const failedDetails = useFailedDetails()
+	// Pausing and the network hold the run's own row; primitives, so its progress re-renders nothing here.
+	const paused = useTransfersStore(state => transferById(state.transfers, id)?.paused === true)
+	const retry = useTransfersStore(state => transferById(state.transfers, id)?.retryState ?? null)
+	const unitDetails = useUnitDetails()
 	const failed = kind === "failedDirectory"
 	const speed = samples === undefined ? 0 : pendingGroupSpeed([samples])
 	const { percent, etaSeconds } = pendingGroupProgress(figures, speed)
-	let details: RunningDetails
-
-	if (failed) {
-		details = failedLine(failedDetails(error))
-	} else if (scanning) {
-		// Still being walked: what it found so far, and nothing to measure yet.
-		const status = t("transfersRowScanning", { count: figures.files })
-
-		details = { full: [status, formatBytesFixed(figures.bytes)].join(" · "), percent: status, medium: status, short: status }
-	} else {
-		details = runningDetails({ transferred: figures.transferred, size: figures.bytes, percent, etaSeconds, bytesPerSecond: speed })
-	}
+	const details = unitDetails({
+		failed,
+		error,
+		paused,
+		// Still being walked: what it found so far.
+		waiting: scanning ? statusLine(t("transfersRowScanning", { count: figures.files }), formatBytesFixed(figures.bytes)) : null,
+		retry,
+		running: { transferred: figures.transferred, size: figures.bytes, percent, etaSeconds, bytesPerSecond: speed }
+	})
 
 	return (
 		<PendingCell
@@ -406,7 +454,7 @@ function PendingDirectoryRow({ rowKey, group, viewMode, onCancel, onDismiss }: R
 
 function PendingSummaryRow({ rowKey, group, parentUuid, viewMode, onCancel }: RowProps) {
 	const { t } = useTranslation("transfers")
-	const { figures, details, percent } = usePendingSummary(parentUuid)
+	const summary = usePendingSummary(parentUuid)
 	const summaryLabel = useSummaryLabel()
 
 	return (
@@ -418,9 +466,9 @@ function PendingSummaryRow({ rowKey, group, parentUuid, viewMode, onCancel }: Ro
 					className={cn(className, "text-muted-foreground")}
 				/>
 			)}
-			name={summaryLabel(figures)}
-			details={details}
-			progress={percent}
+			name={summaryLabel(summary)}
+			details={summary.details}
+			progress={summary.percent}
 			failed={false}
 			order={orderAttributes(pendingRowOrderId(rowKey), group)}
 			action={
@@ -570,10 +618,10 @@ function PendingCell({
 // press brings them back. Running transfers first; with none, the failed count.
 export function PendingUploadsBar({ parentUuid, onShow }: { parentUuid: string | null; onShow: () => void }) {
 	const { t } = useTranslation("drive")
-	const { figures, details, percent } = usePendingSummary(parentUuid)
+	const summary = usePendingSummary(parentUuid)
 	const failedCount = useTransfersStore(state => pendingFailedCount(state, parentUuid))
 	const summaryLabel = useSummaryLabel()
-	const running = figures.files + figures.jobs > 0
+	const running = summary.count > 0
 
 	return (
 		<button
@@ -584,8 +632,8 @@ export function PendingUploadsBar({ parentUuid, onShow }: { parentUuid: string |
 		>
 			{running ? (
 				<ProgressFill
-					progress={percent}
-					label={summaryLabel(figures)}
+					progress={summary.percent}
+					label={summaryLabel(summary)}
 					axis="x"
 				/>
 			) : null}
@@ -594,9 +642,11 @@ export function PendingUploadsBar({ parentUuid, onShow }: { parentUuid: string |
 				className="size-3.5 shrink-0 text-muted-foreground"
 			/>
 			<span className={cn("min-w-0 flex-1 truncate text-left", !running && "text-destructive")}>
-				{running ? summaryLabel(figures) : t("drivePendingUploadsFailed", { count: failedCount })}
+				{running ? summaryLabel(summary) : t("drivePendingUploadsFailed", { count: failedCount })}
 			</span>
-			{running ? <span className="hidden shrink-0 truncate text-muted-foreground tabular-nums sm:block">{details.full}</span> : null}
+			{running ? (
+				<span className="hidden shrink-0 truncate text-muted-foreground tabular-nums sm:block">{summary.details.full}</span>
+			) : null}
 		</button>
 	)
 }
@@ -620,6 +670,7 @@ function PendingCancelDialog({
 }) {
 	const { t } = useTranslation(["transfers", "drive"])
 	const subject = useTransfersStore(useShallow(state => (rowKey === null ? null : pendingCancelSubject(state, rowKey, parentUuid))))
+	const units = useTransfersStore(state => (rowKey === null ? 0 : pendingRunningUnits(state, parentUuid)))
 	let title: string = t("transfersRowCancelConfirmTitle")
 	let body = ""
 
@@ -628,10 +679,10 @@ function PendingCancelDialog({
 	} else if (subject !== null) {
 		title = t("drive:drivePendingUploadsCancelAllTitle")
 		body =
-			subject.jobs === 0
+			subject.jobs === 0 && subject.files > 0
 				? t("drive:drivePendingUploadsCancelAllBody", { count: subject.files })
 				: [
-						t("drive:drivePendingTransfersCancelAllBody", { count: subject.files + subject.jobs }),
+						t("drive:drivePendingTransfersCancelAllBody", { count: pendingRunningCount(subject, units) }),
 						subject.kept === null ? null : t(KEPT_KEYS[subject.kept]),
 						subject.archives === 0
 							? null

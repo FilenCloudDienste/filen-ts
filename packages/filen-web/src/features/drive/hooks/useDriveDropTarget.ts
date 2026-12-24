@@ -82,10 +82,10 @@ export function useDriveDropTarget({
 	const [mode, setMode] = useState<DragDropMode>("move")
 	const [upload, setUpload] = useState(false)
 	// dragenter/dragleave bubble from every descendant the cursor crosses — a depth counter keeps the
-	// hover steady across inner elements (same reason as uploadDropzone.logic.ts). Two counts: every
-	// enter of a file drag this target takes part in, and the enters it CLAIMED (stopped, so an enclosing
-	// target never saw them). A leave is stopped only while a claimed enter is outstanding, so whatever
-	// encloses this target always sees enters and leaves in pairs, whichever way validity flips between.
+	// hover steady across inner elements. Two counts: every enter of a file drag this target takes part in,
+	// and the enters it CLAIMED (stopped, so an enclosing target never saw them). A leave is stopped only
+	// while a claimed enter is outstanding, so whatever encloses this target always sees enters and leaves
+	// in pairs, whichever way validity flips between.
 	const depthRef = useRef(0)
 	const claimedDepthRef = useRef(0)
 	// This target's identity to the page's one spring-load timer (springLoad.ts).
