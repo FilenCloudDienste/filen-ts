@@ -138,7 +138,7 @@ export interface TranscodeVideoParams {
 	decode: (range: TimeRange) => AsyncIterable<DecodedFrame>
 	ranges: readonly TimeRange[]
 	speed: number
-	// Frames closer together than this on the output timeline are dropped (a speed-up keeps the source's rate).
+	// A speed-up drops the frames above this rate; at normal speed or slower every frame is kept.
 	maxFrameRate: number
 	stage: FrameStage
 	output: VideoSampleSource
@@ -149,31 +149,68 @@ export interface TranscodeVideoParams {
 
 const EPSILON = 0.000_5
 
+// How much of a frame interval early a frame still counts as due: takes up timestamp rounding, and stays clear of the
+// frames of a 2× to 4× speed-up capped at the source's own rate, which lie at least a quarter interval apart.
+const EARLY_FRACTION = 1 / 8
+
+// How far off its due time, in frame intervals, a frame still counts as on time.
+const ON_TIME_FRACTION = 1 / 20
+
+// Thins frames out to a rate: one is due each interval, counted on from the last due time, not from the last kept
+// frame, so a source slightly above the rate loses only what exceeds it. A frame that is on time restarts the count:
+// where every nth frame comes at almost the rate (29.97 fps at 2× capped at 30), the small difference would otherwise
+// add up to an uneven step.
+class FramePacer {
+	private readonly interval: number
+	private due = Number.NEGATIVE_INFINITY
+
+	public constructor(maxFrameRate: number) {
+		this.interval = 1 / maxFrameRate
+	}
+
+	public take(time: number): boolean {
+		if (time < this.due - this.interval * EARLY_FRACTION) {
+			return false
+		}
+
+		const late = time - this.due
+		const onTime = Math.abs(late) < this.interval * ON_TIME_FRACTION
+
+		// After a gap the count starts over as well: the intervals nothing came in are not made up for.
+		this.due = (onTime || late >= this.interval ? time : this.due) + this.interval
+
+		return true
+	}
+}
+
 export async function transcodeVideo(params: TranscodeVideoParams): Promise<{ frames: number; dropped: number }> {
 	const { ranges, speed, stage, output, gate, lane, signal } = params
-	const minGap = 1 / params.maxFrameRate - EPSILON
+	const pacer = speed > 1 ? new FramePacer(params.maxFrameRate) : null
 	let offset = 0
-	let last = Number.NEGATIVE_INFINITY
 	let frames = 0
 	let dropped = 0
 
 	for (const range of ranges) {
 		const end = offset + (range.end - range.start) / speed
+		let first = true
 
 		for await (const decoded of params.decode(range)) {
 			throwIfCancelled(signal)
 
 			// The frame showing at the range's start begins there; frames at or past its end belong to what was cut. The
-			// rate is judged on the unclamped times, so that first frame never crowds out the next.
+			// rate is judged on the unclamped times, so that first frame never crowds out the next; it is always kept, or
+			// the previous range's picture would stay up.
 			const unclamped = offset + (decoded.timestamp - range.start) / speed
 			const time = Math.max(offset, unclamped)
 
-			if (decoded.timestamp >= range.end - EPSILON || unclamped - last < minGap) {
+			if (decoded.timestamp >= range.end - EPSILON || (pacer?.take(unclamped) === false && !first)) {
 				decoded.close()
 				dropped++
 
 				continue
 			}
+
+			first = false
 
 			const frame = await stage(decoded.take(), time)
 			const duration = Math.max(EPSILON, Math.min(decoded.duration / speed, end - time))
@@ -188,7 +225,6 @@ export async function transcodeVideo(params: TranscodeVideoParams): Promise<{ fr
 				frame.close()
 			}
 
-			last = unclamped
 			frames++
 		}
 

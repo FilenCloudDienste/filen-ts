@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { AudioSample, type AudioSampleSource, type VideoSample, type VideoSampleSource } from "mediabunny"
-import { outputGeometry } from "@/features/preview/videoEdit/lib/plan"
+import { maxTranscodeFrameRate, outputGeometry, transcodeFrameRate } from "@/features/preview/videoEdit/lib/plan"
 import {
 	decodedAudioFormat,
 	gainFactor,
@@ -233,6 +233,75 @@ function recordingVideoOutput(): { output: VideoSampleSource; samples: { timesta
 	}
 }
 
+// A source with frames at exactly these times.
+function decodedTimes(times: readonly number[]): (range: TimeRange) => AsyncIterable<DecodedFrame> {
+	return async function* (range) {
+		// As VideoSampleSink.samples: from the frame showing at the start, up to the end.
+		const first = Math.max(
+			0,
+			times.findLastIndex(time => time <= range.start)
+		)
+
+		for (let index = first; index < times.length; index++) {
+			const time = times[index] ?? 0
+
+			if (time >= range.end) {
+				return
+			}
+
+			await Promise.resolve()
+
+			const decoded = frame(time)
+
+			yield {
+				timestamp: time,
+				duration: (times[index + 1] ?? time + 1 / 30) - time,
+				take: () => decoded,
+				close: () => {
+					decoded.close()
+				}
+			}
+		}
+	}
+}
+
+// Evenly spaced frames, their times rounded to whole milliseconds as Matroska stores them.
+function millisecondTimes(fps: number, count: number): number[] {
+	return Array.from({ length: count }, (_, index) => Math.round((index / fps) * 1000) / 1000)
+}
+
+async function transcodedTimes(params: {
+	times: readonly number[]
+	ranges: readonly TimeRange[]
+	speed: number
+	maxFrameRate: number
+}): Promise<{ timestamps: number[]; dropped: number }> {
+	const { output, samples } = recordingVideoOutput()
+	const gate = new InterleaveGate(1)
+
+	gate.addLane("video")
+
+	const { dropped } = await transcodeVideo({
+		decode: decodedTimes(params.times),
+		ranges: params.ranges,
+		speed: params.speed,
+		maxFrameRate: params.maxFrameRate,
+		stage: decodedFrame => Promise.resolve(decodedFrame),
+		output,
+		gate,
+		lane: "video",
+		signal: new AbortController().signal
+	})
+
+	expect(FakeVideoFrame.made.every(made => made.closed)).toBe(true)
+
+	return { timestamps: samples.map(sample => sample.timestamp), dropped }
+}
+
+function longestGap(times: readonly number[]): number {
+	return times.reduce((longest, time, index) => (index === 0 ? longest : Math.max(longest, time - (times[index - 1] ?? time))), 0)
+}
+
 describe("transcodeVideo", () => {
 	it("lays the kept ranges end to end and closes every frame", async () => {
 		const { output, samples } = recordingVideoOutput()
@@ -286,6 +355,147 @@ describe("transcodeVideo", () => {
 		expect(samples[1]?.timestamp).toBeCloseTo(1 / 30)
 		expect(samples.at(-1)?.timestamp).toBeLessThan(1)
 		expect(FakeVideoFrame.made.every(made => made.closed)).toBe(true)
+	})
+
+	it.each([
+		[60, 1],
+		[24_000 / 1001, 1],
+		[60, 0.5],
+		[30, 0.5]
+	])("keeps every frame of %f fps in millisecond timestamps at %f× speed", async (fps, speed) => {
+		const times = millisecondTimes(fps, 600)
+		const { timestamps, dropped } = await transcodedTimes({
+			times,
+			ranges: [{ start: 0, end: 600 / fps }],
+			speed,
+			maxFrameRate: transcodeFrameRate(sourceInfo({ frameRate: fps }), speed)
+		})
+
+		expect(dropped).toBe(0)
+		expect(timestamps).toEqual(times.map(time => time / speed))
+	})
+
+	it("keeps every frame of a variable frame rate source at normal speed", async () => {
+		// Five seconds at 5 fps, then two at 60.
+		const times = [...Array.from({ length: 25 }, (_, index) => index / 5), ...Array.from({ length: 120 }, (_, index) => 5 + index / 60)]
+		const { timestamps, dropped } = await transcodedTimes({ times, ranges: [{ start: 0, end: 7 }], speed: 1, maxFrameRate: 5 })
+
+		expect(dropped).toBe(0)
+		expect(timestamps).toEqual(times)
+	})
+
+	it.each([1, 2])("starts a later range with the frame showing there at %i× speed", async speed => {
+		// A still picture from 2 s to 9 s: the second range starts inside it.
+		const times = [0, 0.5, 1, 1.5, 1.99, 2, 9, 9.5]
+		const { timestamps } = await transcodedTimes({
+			times,
+			ranges: [
+				{ start: 0, end: 2 },
+				{ start: 6, end: 10 }
+			],
+			speed,
+			maxFrameRate: 30
+		})
+
+		expect(timestamps).toEqual([0, 0.5, 1, 1.5, 1.99, 2, 5, 5.5].map(time => time / speed))
+	})
+
+	it("only drops what exceeds the cap at a small speed-up", async () => {
+		const { timestamps, dropped } = await transcodedTimes({
+			times: Array.from({ length: 300 }, (_, index) => index / 30),
+			ranges: [{ start: 0, end: 10 }],
+			speed: 1.25,
+			maxFrameRate: 30
+		})
+
+		// 37.5 fps down to 30 over 8 s of output.
+		expect(timestamps.length).toBe(240)
+		expect(dropped).toBe(60)
+		expect(longestGap(timestamps)).toBeLessThan(0.054)
+	})
+
+	it.each([2, 4])("drops evenly at %i× speed with millisecond timestamps", async speed => {
+		const { timestamps } = await transcodedTimes({
+			times: millisecondTimes(60, 600),
+			ranges: [{ start: 0, end: 10 }],
+			speed,
+			maxFrameRate: 60
+		})
+
+		expect(timestamps.length).toBe(600 / speed)
+		expect(longestGap(timestamps)).toBeLessThan(1 / 60 + 0.001)
+	})
+
+	it.each([
+		[24_000 / 1001, 2],
+		[24, 2],
+		[24, 3],
+		[24, 4],
+		[25, 2],
+		[25, 3],
+		[25, 4],
+		[30_000 / 1001, 2],
+		[30_000 / 1001, 3],
+		[30_000 / 1001, 4]
+	])("keeps an even cadence for %f fps at %i× speed", async (fps, speed) => {
+		const { timestamps } = await transcodedTimes({
+			times: Array.from({ length: 3600 }, (_, index) => index / fps),
+			ranges: [{ start: 0, end: 3600 / fps }],
+			speed,
+			maxFrameRate: maxTranscodeFrameRate(sourceInfo({ frameRate: fps }), speed)
+		})
+
+		// Every second, third or fourth frame: the source's own rate.
+		expect(timestamps.length).toBe(3600 / speed)
+		expect(longestGap(timestamps)).toBeCloseTo(1 / fps, 6)
+	})
+
+	it.each([2, 4])("keeps an even cadence at %i× speed when the measured rate is slightly off", async speed => {
+		const times = millisecondTimes(60, 7200)
+		// As measured over the first 256 frames: 59.995 fps.
+		const measured = 256 / (times[256] ?? 0)
+		const { timestamps } = await transcodedTimes({
+			times,
+			ranges: [{ start: 0, end: 120 }],
+			speed,
+			maxFrameRate: maxTranscodeFrameRate(sourceInfo({ frameRate: measured }), speed)
+		})
+
+		expect(timestamps.length).toBe(7200 / speed)
+		expect(longestGap(timestamps)).toBeLessThan(1 / 60 + 0.001)
+	})
+
+	it("holds the cap across the joins of a sped-up edit", async () => {
+		const { timestamps } = await transcodedTimes({
+			times: Array.from({ length: 600 }, (_, index) => index / 60),
+			ranges: [
+				{ start: 0, end: 2.51 },
+				{ start: 4.005, end: 6 },
+				{ start: 7, end: 10 }
+			],
+			speed: 2,
+			maxFrameRate: 60
+		})
+		const outputDuration = (2.51 + 1.995 + 3) / 2
+
+		// One extra frame per join at most: the one showing where the range starts.
+		expect(timestamps.length).toBeLessThanOrEqual(Math.ceil(outputDuration * 60) + 2)
+		expect(timestamps.length).toBeGreaterThanOrEqual(Math.floor(outputDuration * 60) - 2)
+		expect(timestamps.every((time, index) => index === 0 || time > (timestamps[index - 1] ?? 0))).toBe(true)
+	})
+
+	it("does not hold a sped-up variable frame rate source to its low average", async () => {
+		// The first frames average 5 fps, the rest runs at 30.
+		const times = [...Array.from({ length: 25 }, (_, index) => index / 5), ...Array.from({ length: 150 }, (_, index) => 5 + index / 30)]
+		const { timestamps } = await transcodedTimes({
+			times,
+			ranges: [{ start: 0, end: 10 }],
+			speed: 2,
+			maxFrameRate: maxTranscodeFrameRate(sourceInfo({ frameRate: 5 }), 2)
+		})
+
+		// 25 slow frames at 10 fps, then 150 at 60 fps halved.
+		expect(timestamps.length).toBe(100)
 	})
 
 	it("stops on cancel", async () => {

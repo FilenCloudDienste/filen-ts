@@ -11,6 +11,7 @@ import {
 	exportBlockers,
 	IOS_GOP_BYTE_CAP,
 	keptAudioTracks,
+	maxTranscodeFrameRate,
 	levelMaxFrameRate,
 	outputGeometry,
 	planExport,
@@ -18,10 +19,12 @@ import {
 	sourceToOutputTime,
 	transcodeBitrate,
 	transcodeFrameRate,
+	transcodeVideoBitrate,
 	unavailableOptions,
 	videoCodecId
 } from "@/features/preview/videoEdit/lib/plan"
 import { containerMime, inPlaceVideoContainerByName, videoSaveTargets } from "@/features/preview/videoEdit/lib/targets"
+import type { VideoSourceInfo } from "@/features/preview/videoEdit/types"
 import { ALL_ENCODERS, FIREFOX_DESKTOP, NO_WEBCODECS, recipeFor, sourceInfo } from "@/tests/support/videoEditRecipe"
 
 const KEYS = Float64Array.from([0, 2, 4, 6, 8, 10])
@@ -266,6 +269,28 @@ describe("planExport modes", () => {
 		expect(plan.mode).toBe("transcode")
 		expect(plan.transcodeReasons).toContain(reason)
 		expect(plan.snapped).toEqual([])
+	})
+
+	it("copies a cut of an odd-sized source and trims it to even sides only when it is encoded anyway", () => {
+		const odd = sourceInfo({
+			width: 1279,
+			height: 719,
+			codedWidth: 1279,
+			codedHeight: 719,
+			videoCodec: "vp09.00.31.08",
+			container: "webm",
+			audio: [{ number: 1, codec: "opus", channels: 2, language: null }]
+		})
+		const cut = recipeFor(60, { keep: [{ start: 4, end: 20 }] })
+
+		expect(planExport(cut, odd, ALL_ENCODERS)).toMatchObject({ mode: "copy", transcodeReasons: [] })
+		expect(exportBlockers(cut, odd, NO_WEBCODECS)).toEqual([])
+
+		const filtered = { ...cut, filter: "vivid" } as const
+
+		expect(planExport(filtered, odd, ALL_ENCODERS)).toMatchObject({ mode: "transcode", transcodeReasons: ["adjust"] })
+		expect(outputGeometry(filtered, odd)).toMatchObject({ width: 1278, height: 718 })
+		expect(planExport({ ...cut, crop: { x: 0, y: 0, width: 640, height: 360 } }, odd, ALL_ENCODERS).transcodeReasons).toEqual(["crop"])
 	})
 
 	it("copies a recipe whose only text box was cleared: it draws nothing", () => {
@@ -577,6 +602,50 @@ describe("planExport estimates", () => {
 		expect(hevc).toBeLessThan(avc)
 		expect(transcodeFrameRate(sourceInfo(), 4)).toBe(30)
 		expect(transcodeFrameRate(sourceInfo(), 0.5)).toBe(15)
+	})
+
+	it("caps a speed-up at the source's rate, never below 30 fps", () => {
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 60 }), 2)).toBe(60)
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 5 }), 2)).toBe(30)
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 0 }), 2)).toBe(30)
+	})
+
+	it("caps a whole-number speed-up of a 24 or 25 fps source at its own rate", () => {
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 24 }), 2)).toBe(24)
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 25 }), 4)).toBe(25)
+		// 30 fps from a 24 fps source at 1.25×: nothing to thin out.
+		expect(maxTranscodeFrameRate(sourceInfo({ frameRate: 24 }), 1.25)).toBe(30)
+	})
+
+	it("does not starve a source whose first frames are slower than the rest", () => {
+		const bitrate = (overrides: Partial<VideoSourceInfo>, quality: "high" | "low", speed = 1): number => {
+			const source = sourceInfo(overrides)
+			const recipe = recipeFor(60, { speed, output: { resolution: "original", quality } })
+
+			return transcodeVideoBitrate(recipe, source, outputGeometry(recipe, source), "avc", transcodeFrameRate(source, speed))
+		}
+		const steady = { frameRate: 30, bytes: 60_000_000 }
+		const slowStart = { frameRate: 5, bytes: 60_000_000 }
+
+		// 8 Mbit/s spent on what looks like 5 fps: modelled as 30 fps.
+		expect(bitrate(slowStart, "high")).toBe(bitrate(steady, "high"))
+		expect(bitrate(slowStart, "high", 0.5)).toBe(bitrate(steady, "high", 0.5))
+		expect(bitrate(slowStart, "low")).toBe(bitrate(steady, "low"))
+		// A film rate is taken as measured.
+		expect(bitrate({ ...steady, frameRate: 24 }, "low")).toBe(Math.round(1920 * 1080 * 24 * 0.045))
+	})
+
+	it("keeps a steady low frame rate source's re-encode in proportion to what it spent", () => {
+		// A 1.5 Mbit/s screen recording at 10 fps.
+		const source = sourceInfo({ frameRate: 10, bytes: 11_250_000, audio: [] })
+		const bitrate = (quality: "high" | "low"): number => {
+			const recipe = recipeFor(60, { output: { resolution: "original", quality } })
+
+			return transcodeVideoBitrate(recipe, source, outputGeometry(recipe, source), "avc", 10)
+		}
+
+		expect(bitrate("low")).toBe(Math.round(1920 * 1080 * 10 * 0.045))
+		expect(bitrate("high")).toBe(1_800_000)
 	})
 
 	it("halves the output of a 2× speed-up", () => {

@@ -60,12 +60,35 @@ const CONTAINER_OVERHEAD = 1.01
 const NET_BYTES_PER_SECOND = 8_000_000
 const CODEC_PIXELS_PER_SECOND = 120_000_000
 
-// The output's frame rate cap on the transcode path: frames beyond it are dropped (a 4× speed-up of 30 fps plays at
-// 30 fps, not 120).
-export function transcodeFrameRate(source: VideoSourceInfo, speed: number): number {
-	const base = source.frameRate > 0 ? source.frameRate : 30
+// Film and PAL rates: a source averaging one of these is taken to run at it. Below them the average may only describe a
+// slow start (it covers the first frames), so nothing is limited to it.
+const FILM_FRAME_RATE_MIN = 23.5
+const FILM_FRAME_RATE_MAX = 25.5
+// The rate assumed for a source whose own is unknown or not to be trusted.
+const FALLBACK_FRAME_RATE = 30
 
-	return Math.min(base * speed, Math.max(base, 30))
+function averageFrameRate(source: VideoSourceInfo): number {
+	return source.frameRate > 0 ? source.frameRate : FALLBACK_FRAME_RATE
+}
+
+// The output's frame rate cap for a speed-up on the transcode path: frames beyond it are dropped (a 4× speed-up of
+// 30 fps plays at 30 fps, not 120). Never below 30, except for a film rate at a whole-number speed: 48 fps thinned to
+// 30 is uneven, thinned to 24 it is every second frame.
+export function maxTranscodeFrameRate(source: VideoSourceInfo, speed: number): number {
+	const average = averageFrameRate(source)
+
+	if (Number.isInteger(speed) && average >= FILM_FRAME_RATE_MIN && average <= FILM_FRAME_RATE_MAX) {
+		return average
+	}
+
+	return Math.max(average, FALLBACK_FRAME_RATE)
+}
+
+// The frame rate the transcode path's bitrate and estimates are modelled with.
+export function transcodeFrameRate(source: VideoSourceInfo, speed: number): number {
+	const average = averageFrameRate(source)
+
+	return Math.min(average * speed, Math.max(average, FALLBACK_FRAME_RATE))
 }
 
 export interface OutputGeometry {
@@ -77,8 +100,10 @@ export interface OutputGeometry {
 	// The source's coded frame size (before its pixel aspect ratio and rotation).
 	codedWidth: number
 	codedHeight: number
+	// The recipe's crop leaves out part of the picture (one within a pixel of the whole frame does not count).
+	cropped: boolean
 	// The crop in CODED pixels (before the pixel aspect ratio and rotation), even: a VideoFrame visibleRect. Null for
-	// the whole frame.
+	// the whole frame; set without `cropped` when an odd-sized source is trimmed to even sides for the encoder.
 	codedCrop: VideoCrop | null
 	// The same rectangle in the unrotated frame's square pixels (what a decoded VideoFrame's display size measures):
 	// the GPU pass's crop. Null exactly when codedCrop is.
@@ -214,6 +239,7 @@ export function outputGeometry(recipe: VideoEditRecipe, source: VideoSourceInfo)
 		scaled: scale < 1,
 		codedWidth: frame.codedWidth,
 		codedHeight: frame.codedHeight,
+		cropped: !whole,
 		codedCrop,
 		squareCrop,
 		squareWidth: frame.squareWidth,
@@ -490,21 +516,35 @@ export function transcodeBitrate(params: {
 // The video bitrate a transcode of `recipe` encodes at, from the source's own video bitrate (its audio's share taken
 // out). The plan's estimate and the export worker's encoder both read it, so the size shown is the size written.
 export function transcodeVideoBitrate(
-	recipe: Pick<VideoEditRecipe, "output">,
+	recipe: Pick<VideoEditRecipe, "output" | "speed">,
 	source: VideoSourceInfo,
 	geometry: Pick<OutputGeometry, "width" | "height">,
 	codec: string,
 	frameRate: number
 ): number {
-	return transcodeBitrate({
-		width: geometry.width,
-		height: geometry.height,
-		frameRate,
-		quality: recipe.output.quality,
-		codec,
-		sourceVideoBitrate: sourceVideoBitrate(source),
-		sourcePixels: source.width * source.height
-	})
+	const { quality } = recipe.output
+	const spent = sourceVideoBitrate(source)
+	const target = (rate: number, sourceBitrate: number | null): number =>
+		transcodeBitrate({
+			width: geometry.width,
+			height: geometry.height,
+			frameRate: rate,
+			quality,
+			codec,
+			sourceVideoBitrate: sourceBitrate,
+			sourcePixels: source.width * source.height
+		})
+	const measured = target(frameRate, spent)
+
+	if (spent === null || averageFrameRate(source) >= FILM_FRAME_RATE_MIN) {
+		return measured
+	}
+
+	// A low average may hide faster stretches, whose frames are all kept: allow for the usual rate as far as the source's
+	// bitrate suggests it. The quality's share of that bitrate keeps the presets of a steadily slow source apart.
+	const share = BITS_PER_PIXEL[quality] / BITS_PER_PIXEL.high
+
+	return Math.max(measured, target(FALLBACK_FRAME_RATE * Math.min(recipe.speed, 1), spent * share))
 }
 
 export function aacBitrate(channels: number): number {
@@ -631,7 +671,7 @@ function analyse(
 	const blockers: ExportBlocker[] = []
 
 	// What forces every frame through decode and encode.
-	if (geometry.codedCrop !== null) reasons.push("crop")
+	if (geometry.cropped) reasons.push("crop")
 	if (recipe.flipH || recipe.flipV) reasons.push("flip")
 	if (geometry.scaled) reasons.push("resize")
 	if (recipe.output.quality !== "high") reasons.push("quality")
