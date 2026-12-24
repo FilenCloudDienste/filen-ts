@@ -24,7 +24,7 @@ function fakeModel(): SheetGridModel {
 
 function renderCondition({
 	kind = "text",
-	first = "equals",
+	first,
 	second,
 	criteria = null
 }: {
@@ -44,7 +44,7 @@ function renderCondition({
 				col: 2,
 				header: "Amount",
 				kind,
-				first,
+				...(first !== undefined && { first }),
 				...(second !== undefined && { second }),
 				criteria
 			}}
@@ -202,7 +202,6 @@ describe("the Custom filter dialog", () => {
 	it("reads stored conditions back into both rows", () => {
 		renderCondition({
 			kind: "number",
-			first: "equals",
 			criteria: {
 				kind: "custom",
 				and: false,
@@ -218,6 +217,72 @@ describe("the Custom filter dialog", () => {
 		expect(shown(OPERATOR_2)).toBe(preview.previewSheetFilterOpLessOrEqual)
 		expect(field(VALUE_2).value).toBe("9")
 		expect(screen.getByRole("radio", { name: preview.previewSheetFilterOr }).getAttribute("aria-checked")).toBe("true")
+	})
+})
+
+describe("the Custom filter dialog on a filtered column", () => {
+	const either: SheetFilterCriteria = {
+		kind: "custom",
+		and: false,
+		conditions: [
+			{ operator: "greaterThanOrEqual", value: "5" },
+			{ operator: "lessThanOrEqual", value: "10" }
+		]
+	}
+
+	function joined(name: string): string | null {
+		return screen.getByRole("radio", { name }).getAttribute("aria-checked")
+	}
+
+	it("opens on the condition picked, not on another one stored", () => {
+		renderCondition({
+			kind: "number",
+			first: "greaterOrEqual",
+			second: "lessOrEqual",
+			criteria: { kind: "custom", and: false, conditions: [{ operator: "greaterThan", value: "5" }] }
+		})
+
+		expect(shown(OPERATOR_1)).toBe(preview.previewSheetFilterOpGreaterOrEqual)
+		expect(field(VALUE_1).value).toBe("")
+		expect(shown(OPERATOR_2)).toBe(preview.previewSheetFilterOpLessOrEqual)
+		expect(field(VALUE_2).value).toBe("")
+		expect(joined(preview.previewSheetFilterAnd)).toBe("true")
+	})
+
+	it("does not take a pair joined by Or for Between, nor its first half for one condition", () => {
+		renderCondition({ kind: "number", first: "greaterOrEqual", second: "lessOrEqual", criteria: either })
+		expect(field(VALUE_1).value).toBe("")
+		expect(joined(preview.previewSheetFilterAnd)).toBe("true")
+		cleanup()
+
+		renderCondition({ kind: "number", first: "greaterOrEqual", criteria: either })
+		expect(field(VALUE_1).value).toBe("")
+		expect(shown(OPERATOR_2)).toBe(preview.previewSheetFilterOpNone)
+	})
+
+	it("keeps the stored values where the condition picked is the one stored", () => {
+		renderCondition({
+			kind: "text",
+			first: "contains",
+			criteria: { kind: "custom", and: false, conditions: [{ operator: "equal", value: "*app*" }] }
+		})
+		expect(shown(OPERATOR_1)).toBe(preview.previewSheetFilterOpContains)
+		expect(field(VALUE_1).value).toBe("app")
+		cleanup()
+
+		renderCondition({ kind: "number", first: "greaterOrEqual", second: "lessOrEqual", criteria: { ...either, and: true } })
+		expect(field(VALUE_1).value).toBe("5")
+		expect(field(VALUE_2).value).toBe("10")
+	})
+
+	it("names the column once", () => {
+		const sentence = preview.previewSheetFilterShowRowsWhere.replace("{{name}}", "Amount")
+
+		for (const kind of ["text", "number", "date"] as const) {
+			renderCondition({ kind, first: "equals" })
+			expect(screen.getAllByText(sentence)).toHaveLength(1)
+			cleanup()
+		}
 	})
 })
 

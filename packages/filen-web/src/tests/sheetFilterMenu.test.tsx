@@ -181,6 +181,77 @@ describe("the filter menu", () => {
 		})
 	})
 
+	it("applies with Enter in the search exactly where OK does", async () => {
+		const { run, opened } = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		const search = screen.getByRole("textbox", { name: preview.previewSheetFilterSearch })
+
+		// No match, then a match that is not checked: OK is off and Enter does nothing.
+		for (const value of ["zzz", "pear"]) {
+			fireEvent.change(search, { target: { value } })
+			expect(screen.getByRole("button", { name: preview.previewSheetFilterApply })).toHaveProperty("disabled", true)
+			fireEvent.keyDown(search, { key: "Enter" })
+		}
+
+		expect(run).not.toHaveBeenCalled()
+		expect(opened()).not.toBeNull()
+
+		fireEvent.change(search, { target: { value: "app" } })
+		fireEvent.keyDown(search, { key: "Enter" })
+		expect(run).toHaveBeenCalledExactlyOnceWith({
+			type: "filter.column",
+			sheet: 2,
+			row: 0,
+			col: 1,
+			criteria: { kind: "values", values: ["apple"], blank: false, dates: [] }
+		})
+		expect(opened()).toBeNull()
+	})
+
+	it("leaves the Enter that ends an IME composition to the input method", async () => {
+		const { run, opened } = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		const search = screen.getByRole("textbox", { name: preview.previewSheetFilterSearch })
+
+		fireEvent.change(search, { target: { value: "app" } })
+		fireEvent.keyDown(search, { key: "Enter", isComposing: true })
+		// Safari's comes after the composition ended.
+		fireEvent.keyDown(search, { key: "Enter", keyCode: 229 })
+		expect(run).not.toHaveBeenCalled()
+		expect(opened()).not.toBeNull()
+	})
+
+	it("opens Custom filter without a condition picked, and the other items with theirs", async () => {
+		const custom = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFilterText }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: preview.previewSheetFilterCustom }))
+		expect(custom.opened()).toEqual({ type: "condition", row: 0, col: 1, header: "Fruit", kind: "text", criteria: VALUES.criteria })
+		cleanup()
+
+		const equals = show()
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		fireEvent.click(screen.getByRole("button", { name: preview.previewSheetFilterText }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: preview.previewSheetFilterEquals }))
+		expect(equals.opened()).toMatchObject({ type: "condition", first: "equals" })
+	})
+
 	it("shows a search's matches from the top of the list, wherever it was scrolled", async () => {
 		show()
 

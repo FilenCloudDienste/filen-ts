@@ -2,9 +2,10 @@ import { useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ArrowDownAZIcon, ArrowDownZAIcon, FilterIcon, FilterXIcon, RefreshCwIcon } from "lucide-react"
-import type { SheetCommand, SheetFilterCriteria, SheetId } from "@filen/office/core/sheet"
+import { CellFlag, type SheetCommand, type SheetFilterCriteria, type SheetId, type SheetRange } from "@filen/office/core/sheet"
 import {
 	FILTER_BUTTONS_LAYER,
+	entryInput,
 	entryText,
 	filterButtonAt,
 	inFilterButton,
@@ -21,9 +22,9 @@ import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheet
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { FilterConditionDialog, FilterTop10Dialog } from "@/features/spreadsheet/data/filterDialogs"
 import { FilterMenu } from "@/features/spreadsheet/data/filterMenu"
-import { clearFilters, openCustomSort, quickSort, reapplyFilters, toggleFilter } from "@/features/spreadsheet/data/sortCommands"
+import { clearFilters, openCustomSort, quickSort, reapplyFilters, sortRange, toggleFilter } from "@/features/spreadsheet/data/sortCommands"
 import { SortDialog } from "@/features/spreadsheet/data/sortDialog"
-import { clearTarget, filterAt, isFiltered, valueCriteria } from "@/features/spreadsheet/data/sortFilter.logic"
+import { clearTarget, filterAt, headerCellKind, isFiltered, valueCriteria } from "@/features/spreadsheet/data/sortFilter.logic"
 import { setSortFilterOpen, useSortFilterOpen } from "@/features/spreadsheet/data/sortFilterState"
 import { useLatestRef } from "@/lib/useLatestRef"
 
@@ -46,6 +47,137 @@ function cellText(model: SheetGridModel, sheet: SheetId, row: number, col: numbe
 	const found = version < 0 ? null : model.entry(sheet, row, col)
 
 	return found === null ? "" : entryText(found.tile, found.entry)
+}
+
+// Runs commands in order as one undo step; one refused takes back those before it.
+async function runAsOne(model: SheetGridModel, commands: readonly SheetCommand[]): Promise<void> {
+	void model.intent()
+
+	if (!(await model.group("begin")).ok) return
+
+	let done = false
+
+	try {
+		for (const command of commands) {
+			if (!(await model.command(command)).ok) return
+		}
+
+		done = true
+	} finally {
+		await model.group(done ? "commit" : "rollback")
+	}
+}
+
+function overlap(a: SheetRange, b: SheetRange): boolean {
+	return a.startRow <= b.endRow && b.startRow <= a.endRow && a.startCol <= b.endCol && b.startCol <= a.endCol
+}
+
+// Whether every row of the range holds a value or a formula (one that shows no text included) in the range's columns.
+async function rowsFilled(model: SheetGridModel, sheet: SheetId, range: SheetRange): Promise<boolean> {
+	const cell = await model.loadRange(sheet, range)
+
+	function filled(row: number): boolean {
+		for (let col = range.startCol; col <= range.endCol; col++) {
+			const found = cell(row, col)
+
+			if (found === null) continue
+
+			const flags = found.tile.flags[found.entry] ?? 0
+
+			if (
+				(flags & CellFlag.FORMULA) !== 0 ||
+				entryInput(found.tile, found.entry) !== "" ||
+				headerCellKind(flags, entryText(found.tile, found.entry)) !== "empty"
+			) {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	for (let row = range.startRow; row <= range.endRow; row++) if (!filled(row)) return false
+
+	return true
+}
+
+// Whether the cell is in the data rows below the range's header: it holds something, or it is a gap in a row and under
+// a header that do. A new filter by any other cell would show nothing, or everything.
+async function inList(model: SheetGridModel, sheet: SheetId, range: SheetRange, row: number, col: number): Promise<boolean> {
+	if (row <= range.startRow) return false
+
+	const cell: SheetRange = { startRow: row, startCol: col, endRow: row, endCol: col }
+
+	return (
+		(await rowsFilled(model, sheet, cell)) ||
+		((await rowsFilled(model, sheet, { ...cell, startRow: range.startRow, endRow: range.startRow })) &&
+			(await rowsFilled(model, sheet, { ...range, startRow: row, endRow: row })))
+	)
+}
+
+// Filters by a cell no filter holds: its table with the table's buttons on, the sheet's own filter when the cell is in
+// the rows directly below it, else a new filter on the cell's data in place of the sheet's own (a sheet has one). A cell
+// in no data row is refused, the sheet's filter kept. False when the selection is several ranges.
+async function filterOutside(model: SheetGridModel, row: number, col: number, criteria: SheetFilterCriteria): Promise<boolean> {
+	const { sheet, layout } = model.getSnapshot()
+	const column: SheetCommand = { type: "filter.column", sheet, row, col, criteria }
+	const tables = layout?.extensions?.tables?.tables ?? []
+
+	if (tables.some(({ range }) => overlap(range, { startRow: row, endRow: row, startCol: col, endCol: col }))) {
+		await runAsOne(model, [{ type: "table.filter", sheet, row, col, show: true }, column])
+
+		return true
+	}
+
+	const own = layout?.extensions?.filters?.ranges.find(range => range.table === null)?.range
+
+	if (own === undefined) {
+		if (!(await toggleFilter(model))) return false
+
+		void model.intent()
+		void model.command(column)
+
+		return true
+	}
+
+	// Read before anything else: the user may move on meanwhile.
+	const target = await sortRange(model)
+	const below: SheetRange = { ...own, startRow: own.endRow + 1, endRow: row }
+
+	if (row > own.endRow && col >= own.startCol && col <= own.endCol && !tables.some(table => overlap(table.range, below))) {
+		const region = await model.session.query("dataRegion", { sheet, row, col })
+		// Every row the region grew over holds something in the region's columns. Where those are the filter's, only the
+		// active row (the region starts there, empty or not) is left to read, however long the list.
+		const within = region.startCol >= own.startCol && region.endCol <= own.endCol
+
+		if (region.startRow <= own.endRow && (await rowsFilled(model, sheet, within ? { ...below, startRow: row } : below))) {
+			void model.intent()
+			// Named by its header: the session finds the filter by the range it has, then grows it over the rows below.
+			void model.command({ ...column, row: own.startRow })
+
+			return true
+		}
+	}
+
+	if (target === null) return false
+
+	if (!(await inList(model, sheet, target.range, row, col))) {
+		// Refused, as no filter holds the cell: the sheet's own stays.
+		void model.intent()
+		void model.command(column)
+
+		return true
+	}
+
+	const active = { row, col }
+
+	await runAsOne(model, [
+		{ type: "filter.toggle", sheet, range: own, active },
+		{ type: "filter.toggle", sheet, range: target.range, active },
+		column
+	])
+
+	return true
 }
 
 export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }: SheetSortFilterOptions): SheetBodyExtension {
@@ -97,11 +229,18 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 			by === "color" ? { kind: "color", cell: true, color: fill ?? null } : valueCriteria(snapshot.active.text)
 
 		if (filterAt(snapshot.layout, row, col) === null) {
-			if (!(await toggleFilter(model))) {
-				oneRange(false)
+			let done: boolean
 
+			try {
+				done = await filterOutside(model, row, col, criteria)
+			} catch {
+				// The cells it needs cannot be read (the grid shows why the sheet does not answer): the filter stays.
 				return
 			}
+
+			oneRange(done)
+
+			return
 		}
 
 		void model.intent()

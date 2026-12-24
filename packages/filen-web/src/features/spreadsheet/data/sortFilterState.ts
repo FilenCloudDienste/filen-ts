@@ -16,7 +16,8 @@ export type SortFilterOpen =
 			readonly col: number
 			readonly header: string
 			readonly kind: FilterKind
-			readonly first: DialogOperator
+			// The condition picked (two for "between"); none opens on the column's stored conditions.
+			readonly first?: DialogOperator
 			readonly second?: DialogOperator
 			readonly criteria: SheetFilterCriteria | null
 	  }

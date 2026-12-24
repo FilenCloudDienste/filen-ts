@@ -1,6 +1,6 @@
 import { useId, useState } from "react"
 import { useTranslation } from "react-i18next"
-import type { SheetCommand, SheetFilterCriteria } from "@filen/office/core/sheet"
+import type { SheetCommand, SheetFilterCriteria, SheetLocale } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { FormDialog } from "@/components/dialogs/formDialog"
 import { Input } from "@/components/ui/input"
@@ -34,6 +34,18 @@ function operatorsFor(kind: FilterKind): readonly DialogOperator[] {
 type ConditionOpen = Extract<SortFilterOpen, { type: "condition" }>
 type Top10Open = Extract<SortFilterOpen, { type: "top10" }>
 
+// The column's stored conditions, where the dialog opens on them: no condition was picked, or the ones picked are those
+// stored.
+function keptConditions(open: ConditionOpen, date1904: boolean, locale: SheetLocale): ReturnType<typeof dialogConditions> {
+	const stored = dialogConditions(open.criteria, open.kind, date1904, locale)
+
+	if (stored === null || open.first === undefined) return stored
+
+	const [first, second] = stored.conditions
+
+	return first?.operator === open.first && second?.operator === open.second && (second === undefined || stored.and) ? stored : null
+}
+
 export function FilterConditionDialog({
 	model,
 	open,
@@ -49,8 +61,8 @@ export function FilterConditionDialog({
 	const id = useId()
 	// Numbers are typed as in the cells: in the locale the session reads entries in.
 	const [locale] = useState(() => sheetLocaleOf(regionalLanguage()))
-	const kept = dialogConditions(open.criteria, open.kind, date1904, locale)
-	const [first, setFirst] = useState<DialogCondition>(kept?.conditions[0] ?? { operator: open.first, value: "" })
+	const kept = keptConditions(open, date1904, locale)
+	const [first, setFirst] = useState<DialogCondition>(kept?.conditions[0] ?? { operator: open.first ?? "equals", value: "" })
 	const [second, setSecond] = useState<DialogCondition | null>(
 		kept === null ? (open.second === undefined ? null : { operator: open.second, value: "" }) : (kept.conditions[1] ?? null)
 	)
@@ -125,9 +137,7 @@ export function FilterConditionDialog({
 			open
 			pending={false}
 			title={t("previewSheetFilterCustomTitle")}
-			description={
-				open.kind === "text" ? t("previewSheetFilterWildcards") : t("previewSheetFilterShowRowsWhere", { name: open.header })
-			}
+			description={open.kind === "text" ? t("previewSheetFilterWildcards") : undefined}
 			submitLabel={t("previewSheetFilterApply")}
 			cancelLabel={t("common:cancel")}
 			canSubmit={criteria !== null}

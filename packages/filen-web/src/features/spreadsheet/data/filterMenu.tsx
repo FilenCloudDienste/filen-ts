@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from "rea
 import { useTranslation } from "react-i18next"
 import { ArrowDownAZIcon, ArrowDownZAIcon, ChevronDownIcon, ChevronRightIcon, FilterXIcon, SearchIcon } from "lucide-react"
 import type { SheetCommand, SheetDynamicFilter, SheetFilterRange, SheetFilterValues, SheetSessionApi } from "@filen/office/core/sheet"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { filterButtonRect, type SheetGridHandle, type SheetGridModel } from "@filen/office/react/sheet"
 import { Button } from "@/components/ui/button"
 import {
@@ -162,6 +163,7 @@ export function FilterMenu({
 	const someChecked = shown.some(index => checked.has(index)) || (blankRow && blankChecked)
 	const labels = sortKeys(kind)
 	const filtered = isFiltered(range, col)
+	const canApply = canEdit && someChecked
 
 	function sort(descending: boolean, by?: LookPick): void {
 		run({
@@ -474,7 +476,6 @@ export function FilterMenu({
 									col,
 									header,
 									kind,
-									first: "equals",
 									criteria: ready?.criteria ?? null
 								})
 							}}
@@ -505,7 +506,7 @@ export function FilterMenu({
 									if (listRef.current !== null) listRef.current.scrollTop = 0
 								}}
 								onKeyDown={event => {
-									if (event.key === "Enter" && canEdit) {
+									if (event.key === "Enter" && canApply && !isImeKeydown(event.nativeEvent)) {
 										event.preventDefault()
 										apply()
 									}
@@ -545,7 +546,7 @@ export function FilterMenu({
 							<Button
 								type="button"
 								size="sm"
-								disabled={!canEdit || !someChecked}
+								disabled={!canApply}
 								onClick={apply}
 							>
 								{t("previewSheetFilterApply")}
