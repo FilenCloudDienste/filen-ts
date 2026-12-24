@@ -76,6 +76,14 @@ vi.mock("@/features/notes/notesOffline", () => ({
 		clearForLogout: vi.fn()
 	}
 }))
+
+// The outbox reaches native modules through its base class.
+vi.mock("@/features/notes/components/sync", () => ({
+	sync: {
+		discardInflight: vi.fn(async () => true)
+	}
+}))
+
 vi.mock("@/features/notes/queries/useNotesQuery", async () => ({
 	notesQueryUpdate: mockNotesWithContentQueryUpdate,
 	fetchData: mockFetchData,
@@ -124,6 +132,7 @@ vi.mock("@filen/sdk-rs", () => ({
 
 import { handleNoteEvent, type NoteSocketEvent } from "@/features/notes/socketHandlers"
 import { NoteEvent_Tags, SocketEvent_Tags } from "@filen/sdk-rs"
+import { removeQueryEverywhere } from "@/queries/client"
 import { socketEvent } from "@/tests/fixtures/socketEvents"
 
 // ---------------------------------------------------------------------------
@@ -197,6 +206,12 @@ describe("handleNoteEvent — selectedNotes ghost purge on Deleted", () => {
 
 		expect(result).toHaveLength(1)
 		expect(result[0]).toMatchObject({ uuid: "uuid-keep" })
+	})
+
+	it("drops the deleted note's cached history versions", async () => {
+		await handleNoteEvent({ event: makeDeletedEvent("uuid-gone") })
+
+		expect(removeQueryEverywhere).toHaveBeenCalledWith(["useNoteHistoryQuery", { uuid: "uuid-gone" }])
 	})
 
 	it("select-all on the live set after a remote delete excludes the deleted note", async () => {

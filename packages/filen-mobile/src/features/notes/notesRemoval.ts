@@ -1,4 +1,5 @@
 import { noteContentQueryKey } from "@/features/notes/queries/useNoteContent.query"
+import { noteHistoryQueryKey } from "@/features/notes/queries/useNoteHistory.query"
 import { removeQueryEverywhere } from "@/queries/client"
 import { notesQueryUpdate } from "@/features/notes/queries/useNotesQuery"
 import useNotesStore from "@/features/notes/store/useNotes.store"
@@ -22,6 +23,8 @@ export function dropNoteLocally(uuid: string, { deferListRemoval }: { deferListR
 		// silent no-op and this note's decrypted body survived in memory and on disk. This also drops
 		// the persisted row, which removeQueries alone would leave behind.
 		removeQueryEverywhere(noteContentQueryKey({ uuid }))
+		// Holds the full content of every version.
+		removeQueryEverywhere(noteHistoryQueryKey({ uuid }))
 	}
 
 	const route = `/note/${uuid}`

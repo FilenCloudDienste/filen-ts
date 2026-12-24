@@ -20,6 +20,7 @@ vi.mock("react-native", async () => {
 vi.mock("@/constants", async () => await import("@/tests/mocks/constants"))
 vi.mock("@/lib/utils", () => ({}))
 vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+vi.mock("@/lib/i18n", async () => await import("@/tests/mocks/i18n"))
 
 // The persister's clear() reaches removeByPrefixRange, which the shared kv mock doesn't carry — the
 // in-memory buffer is what this suite asserts on, so the SQLite side just needs to not throw.
@@ -63,6 +64,7 @@ import queryClient, {
 	QUERY_CLIENT_PERSISTER_PREFIX
 } from "@/queries/client"
 import { noteContentQueryKey } from "@/features/notes/queries/useNoteContent.query"
+import { noteHistoryQueryKey } from "@/features/notes/queries/useNoteHistory.query"
 
 beforeEach(() => {
 	queryClient.clear()
@@ -108,6 +110,20 @@ describe("removeQueryEverywhere", () => {
 		queryClient.setQueryData(queryKey, "body")
 		removeQueryEverywhere(queryKey)
 
+		expect(queryClientPersisterKv.getItem(storageKey)).toBeNull()
+	})
+
+	// The literal key is what installed versions wrote their history rows under.
+	it("removes a note's history versions and their persisted row", () => {
+		const queryKey = ["useNoteHistoryQuery", { uuid: "note-a" }]
+		const storageKey = persistedQueryStorageKey(queryKey)
+
+		queryClient.setQueryData(queryKey, [{ id: 1n, content: "old body" }])
+		queryClientPersisterKv.setItem(storageKey, { some: "persisted row" })
+
+		removeQueryEverywhere(noteHistoryQueryKey({ uuid: "note-a" }))
+
+		expect(queryClient.getQueryData(queryKey)).toBeUndefined()
 		expect(queryClientPersisterKv.getItem(storageKey)).toBeNull()
 	})
 

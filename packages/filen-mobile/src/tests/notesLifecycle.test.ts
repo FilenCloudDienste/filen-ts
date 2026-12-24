@@ -9,14 +9,26 @@ const {
 	mockRemoveQueryEverywhere,
 	mockNotesWithContentQueryUpdate,
 	mockNoteContentQueryUpdate,
-	mockDiscardInflight
-} = vi.hoisted(() => ({
-	mockGetSdkClients: vi.fn(),
-	mockNotesWithContentQueryUpdate: vi.fn(),
-	mockNoteContentQueryUpdate: vi.fn(),
-	mockRemoveQueryEverywhere: vi.fn(),
-	mockDiscardInflight: vi.fn().mockResolvedValue(true)
-}))
+	mockDiscardInflight,
+	mockCurrentUserId,
+	mockNotesQueryGet,
+	cachedQueries,
+	mockQueryGet
+} = vi.hoisted(() => {
+	const cachedQueries = new Map<string, unknown>()
+
+	return {
+		mockGetSdkClients: vi.fn(),
+		mockNotesWithContentQueryUpdate: vi.fn(),
+		mockNoteContentQueryUpdate: vi.fn(),
+		mockRemoveQueryEverywhere: vi.fn(),
+		mockDiscardInflight: vi.fn().mockResolvedValue(true),
+		mockCurrentUserId: vi.fn((): bigint | null => null),
+		mockNotesQueryGet: vi.fn((): unknown[] | undefined => undefined),
+		cachedQueries,
+		mockQueryGet: vi.fn((key: unknown[]) => cachedQueries.get(JSON.stringify(key)))
+	}
+})
 
 // ---------------------------------------------------------------------------
 // Module mocks
@@ -24,12 +36,16 @@ const {
 
 vi.mock("@/lib/auth", () => ({
 	default: {
-		getSdkClients: mockGetSdkClients
+		getSdkClients: mockGetSdkClients,
+		currentUserId: mockCurrentUserId
 	}
 }))
 
+vi.mock("@/lib/logger", async () => await import("@/tests/mocks/logger"))
+
 vi.mock("@/features/notes/queries/useNotesQuery", async () => ({
 	notesQueryUpdate: mockNotesWithContentQueryUpdate,
+	notesQueryGet: mockNotesQueryGet,
 	...(await import("@/tests/mocks/notesQueryWriters")).notesQueryWriters(mockNotesWithContentQueryUpdate)
 }))
 
@@ -42,7 +58,13 @@ vi.mock("@/features/notes/queries/useNoteContent.query", () => ({
 // free of native modules. Deleting a note now genuinely drops its cached body (the old
 // `updater: () => undefined` form was a no-op: query-core bails when an updater yields undefined).
 vi.mock("@/queries/client", () => ({
-	removeQueryEverywhere: mockRemoveQueryEverywhere
+	removeQueryEverywhere: mockRemoveQueryEverywhere,
+	queryUpdater: {
+		get: mockQueryGet,
+		set: (key: unknown[], updater: (prev: unknown) => unknown) => {
+			cachedQueries.set(JSON.stringify(key), updater(mockQueryGet(key)))
+		}
+	}
 }))
 
 vi.mock("@/features/notes/components/sync", () => ({
@@ -94,11 +116,12 @@ vi.mock("@filen/shared", async () => ({
 
 import { restoreFromHistory, deleteNote } from "@/features/notes/notesLifecycle"
 import { leave } from "@/features/notes/notesParticipants"
-import { type NoteHistory } from "@/types"
+import { type Note, type NoteHistory } from "@/types"
 import { type NoteType } from "@filen/sdk-rs"
 import useNotesStore from "@/features/notes/store/useNotes.store"
 import { makeNote, makeSdkNote } from "@/tests/fixtures/notes"
 import useAppStore from "@/stores/useApp.store"
+import useSocketStore from "@/stores/useSocket.store"
 
 // ---------------------------------------------------------------------------
 // Factory helpers
@@ -113,6 +136,8 @@ function makeHistory(overrides: Partial<NoteHistory> = {}): NoteHistory {
 		...overrides
 	} as unknown as NoteHistory
 }
+
+const HISTORY_KEY = JSON.stringify(["useNoteHistoryQuery", { uuid: "note-uuid-1" }])
 
 function makeMockSdkClient(overrides: Record<string, unknown> = {}) {
 	return {
@@ -131,6 +156,14 @@ describe("restoreFromHistory", () => {
 		mockNotesWithContentQueryUpdate.mockReset()
 		mockNoteContentQueryUpdate.mockReset()
 		mockDiscardInflight.mockClear()
+		mockCurrentUserId.mockReset().mockReturnValue(null)
+		mockNotesQueryGet.mockReset()
+		cachedQueries.clear()
+	})
+
+	afterEach(() => {
+		useSocketStore.getState().setState("disconnected")
+		vi.useRealTimers()
 	})
 
 	it("calls authedSdkClient.restoreNoteFromHistory with the note and history args", async () => {
@@ -171,9 +204,13 @@ describe("restoreFromHistory", () => {
 	})
 
 	it("changes only the version's own fields of the cached note", async () => {
-		const restored = { preview: "old text", editedTimestamp: 3000n, lastEditorId: 7n, noteType: "md" as unknown as NoteType }
+		vi.useFakeTimers({ now: 9000 })
+
+		const restored = { preview: "old text", lastEditorId: 7n, noteType: "md" as unknown as NoteType }
 		const sdkClient = makeMockSdkClient({
-			restoreNoteFromHistory: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Old", ...restored }))
+			restoreNoteFromHistory: vi
+				.fn()
+				.mockResolvedValue(makeSdkNote("note-uuid-1", { title: "Old", editedTimestamp: 3000n, ...restored }))
 		})
 		mockGetSdkClients.mockResolvedValue({ authedSdkClient: sdkClient })
 
@@ -184,7 +221,196 @@ describe("restoreFromHistory", () => {
 		const callArgs = mockNotesWithContentQueryUpdate.mock.calls[0]
 		if (!callArgs) throw new Error("expected a call")
 
-		expect(callArgs[0].updater([live])).toEqual([{ ...live, ...restored }])
+		expect(callArgs[0].updater([live])).toEqual([{ ...live, ...restored, editedTimestamp: 9000n }])
+	})
+
+	it("dates the listed and the returned note to the restore, not to the restored version", async () => {
+		vi.useFakeTimers({ now: 9000 })
+
+		mockGetSdkClients.mockResolvedValue({
+			authedSdkClient: makeMockSdkClient({
+				restoreNoteFromHistory: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1", { editedTimestamp: 3000n }))
+			})
+		})
+
+		const note = makeNote({ uuid: "note-uuid-1" })
+		const result = await restoreFromHistory({ note, history: makeHistory({ editedTimestamp: 3000n }) })
+		const [listed] = mockNotesWithContentQueryUpdate.mock.calls[0]?.[0].updater([note]) ?? []
+
+		expect(result.editedTimestamp).toBe(9000n)
+		expect(listed.editedTimestamp).toBe(9000n)
+	})
+
+	// The list the patches of a restore leave behind, `during` being what the socket did to it before the response.
+	async function listedAfterRestore({ listed, during }: { listed: Note; during?: (listed: Note) => Note }) {
+		let list = [listed]
+
+		mockNotesQueryGet.mockImplementation(() => list)
+		mockNotesWithContentQueryUpdate.mockImplementation(({ updater }: { updater: (prev: Note[]) => Note[] }) => {
+			list = updater(list)
+		})
+		mockGetSdkClients.mockResolvedValue({
+			authedSdkClient: makeMockSdkClient({
+				restoreNoteFromHistory: vi.fn(async () => {
+					list = during ? list.map(during) : list
+
+					return makeSdkNote("note-uuid-1", {
+						preview: "old text",
+						noteType: "md" as unknown as NoteType,
+						lastEditorId: 7n,
+						editedTimestamp: 3000n
+					})
+				})
+			})
+		})
+
+		const restored = await restoreFromHistory({ note: listed, history: makeHistory({ editedTimestamp: 3000n }) })
+
+		return { restored, row: list[0] }
+	}
+
+	it("keeps the server's date when the restore's event beat its response, on a clock ahead of the server's", async () => {
+		vi.useFakeTimers({ now: 900_000 })
+		useSocketStore.getState().setState("connected")
+
+		const echoed = { preview: "old text", editedTimestamp: 6000n }
+		const { restored, row } = await listedAfterRestore({
+			listed: makeNote({ uuid: "note-uuid-1", preview: "new text", editedTimestamp: 5000n }),
+			during: live => ({ ...live, ...echoed })
+		})
+
+		expect(row).toMatchObject(echoed)
+		expect(restored.editedTimestamp).toBe(6000n)
+	})
+
+	it("does not bring the restored version's preview back over an edit made elsewhere right after it", async () => {
+		useSocketStore.getState().setState("connected")
+
+		const edited = { preview: "typed elsewhere", editedTimestamp: 7000n }
+		const { row } = await listedAfterRestore({
+			listed: makeNote({ uuid: "note-uuid-1", preview: "new text", editedTimestamp: 5000n }),
+			during: live => ({ ...live, ...edited })
+		})
+
+		expect(row).toMatchObject(edited)
+	})
+
+	it("stays behind the server's clock while the socket is up, so the restore's event and later edits still apply", async () => {
+		vi.useFakeTimers({ now: 900_000 })
+		useSocketStore.getState().setState("connected")
+
+		const { row } = await listedAfterRestore({
+			listed: makeNote({ uuid: "note-uuid-1", preview: "new text", editedTimestamp: 5000n })
+		})
+
+		expect(row).toMatchObject({ preview: "old text", editedTimestamp: 5001n })
+	})
+
+	it.each([
+		{ clock: "ahead of", now: 900_000, stamp: 900_000n },
+		{ clock: "behind", now: 4000, stamp: 6001n }
+	])(
+		"brings the version's type and preview over an earlier push's late response while the socket is down, on a clock $clock the server's",
+		async ({ now, stamp }) => {
+			vi.useFakeTimers({ now })
+
+			const { restored, row } = await listedAfterRestore({
+				listed: makeNote({ uuid: "note-uuid-1", preview: "new text", editedTimestamp: 5000n }),
+				during: live => ({ ...live, preview: "pushed text", editedTimestamp: 6000n })
+			})
+
+			expect(row).toMatchObject({ preview: "old text", noteType: "md", lastEditorId: 7n, editedTimestamp: stamp })
+			expect(restored.editedTimestamp).toBe(stamp)
+		}
+	)
+
+	it("leaves a list read under way alone when it holds a newer state than the restore, with the socket down", async () => {
+		await listedAfterRestore({
+			listed: makeNote({ uuid: "note-uuid-1", preview: "new text", editedTimestamp: 5000n }),
+			during: live => ({ ...live, preview: "pushed text", editedTimestamp: 6000n })
+		})
+
+		const later = makeNote({ uuid: "note-uuid-1", preview: "typed elsewhere", editedTimestamp: 8000n })
+
+		expect(mockNotesWithContentQueryUpdate.mock.calls[0]?.[0].updater([later])).toEqual([later])
+	})
+
+	it("makes the restored version the newest row of a cached history", async () => {
+		vi.useFakeTimers({ now: 9000 })
+
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient() })
+		mockCurrentUserId.mockReturnValue(7n)
+
+		const newest = makeHistory({ id: 43n, editedTimestamp: 5000n, editorId: 1n, content: "new" })
+		const old = makeHistory({ id: 42n, editedTimestamp: 3000n, editorId: 1n, content: "old" })
+
+		cachedQueries.set(HISTORY_KEY, [newest, old])
+
+		await restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1" }), history: old })
+
+		expect(cachedQueries.get(HISTORY_KEY)).toEqual([newest, { ...old, editedTimestamp: 9000n, editorId: 7n }])
+	})
+
+	it("puts the restored version on top even when this device's clock is behind the newest version", async () => {
+		vi.useFakeTimers({ now: 4000 })
+
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient() })
+
+		const newest = makeHistory({ id: 43n, editedTimestamp: 5000n, editorId: 1n })
+		const old = makeHistory({ id: 42n, editedTimestamp: 3000n, editorId: 1n })
+
+		cachedQueries.set(HISTORY_KEY, [newest, old])
+
+		await restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1" }), history: old })
+
+		// The user is unknown here, so the version keeps its editor.
+		expect(cachedQueries.get(HISTORY_KEY)).toEqual([newest, { ...old, editedTimestamp: 5001n }])
+	})
+
+	it("writes no history when none is cached", async () => {
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient() })
+
+		await restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1" }), history: makeHistory() })
+
+		expect(cachedQueries.size).toBe(0)
+	})
+
+	it("leaves the cached history alone when the restore fails", async () => {
+		mockGetSdkClients.mockResolvedValue({
+			authedSdkClient: makeMockSdkClient({
+				restoreNoteFromHistory: vi.fn().mockRejectedValue(new Error("network"))
+			})
+		})
+
+		const versions = [makeHistory({ id: 43n, editedTimestamp: 5000n }), makeHistory()]
+
+		cachedQueries.set(HISTORY_KEY, versions)
+
+		await expect(restoreFromHistory({ note: makeNote(), history: makeHistory() })).rejects.toThrow("network")
+
+		expect(cachedQueries.get(HISTORY_KEY)).toBe(versions)
+	})
+
+	it("still restores the note when the cached history cannot be patched", async () => {
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient() })
+		mockQueryGet.mockImplementationOnce(() => {
+			throw new Error("cache")
+		})
+
+		await expect(
+			restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1" }), history: makeHistory({ content: "restored" }) })
+		).resolves.toMatchObject({ uuid: "note-uuid-1" })
+
+		expect(mockNoteContentQueryUpdate).toHaveBeenCalledTimes(1)
+		expect(mockDiscardInflight).toHaveBeenCalledTimes(1)
+	})
+
+	it("drops the unsynced edits before the restored content reseeds the editor, which prefers them as its seed", async () => {
+		mockGetSdkClients.mockResolvedValue({ authedSdkClient: makeMockSdkClient() })
+
+		await restoreFromHistory({ note: makeNote({ uuid: "note-uuid-1" }), history: makeHistory({ content: "restored" }) })
+
+		expect(mockDiscardInflight).toHaveBeenCalledBefore(mockNoteContentQueryUpdate)
 	})
 
 	it("updater leaves entries with non-matching uuids unchanged", async () => {
@@ -370,6 +596,53 @@ describe("deleteNote selection purge", () => {
 		vi.advanceTimersByTime(3000)
 
 		expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("cached bodies of a removed note", () => {
+	beforeEach(() => {
+		vi.useFakeTimers()
+		mockGetSdkClients.mockReset()
+		mockNotesWithContentQueryUpdate.mockReset()
+		mockRemoveQueryEverywhere.mockReset()
+		mockGetSdkClients.mockResolvedValue({
+			authedSdkClient: {
+				deleteNote: vi.fn().mockResolvedValue(undefined),
+				removeNoteParticipant: vi.fn().mockResolvedValue(makeSdkNote("note-uuid-1")),
+				toStringified: vi.fn().mockResolvedValue({ userId: 1n })
+			}
+		})
+	})
+
+	afterEach(() => {
+		useAppStore.getState().setPathname("/")
+		vi.clearAllTimers()
+		vi.useRealTimers()
+	})
+
+	it.each([
+		["deleting", () => deleteNote({ note: makeNote({ uuid: "note-uuid-1", trash: true }) })],
+		["leaving", () => leave({ note: makeNote({ uuid: "note-uuid-1" }) })]
+	])("%s drops the content and every history version, after the note left the list", async (_, remove) => {
+		await remove()
+
+		expect(mockRemoveQueryEverywhere.mock.calls).toEqual([
+			[["useNoteContentQuery", { uuid: "note-uuid-1" }]],
+			[["useNoteHistoryQuery", { uuid: "note-uuid-1" }]]
+		])
+		expect(mockNotesWithContentQueryUpdate).toHaveBeenCalledBefore(mockRemoveQueryEverywhere)
+	})
+
+	it("keeps both while the note is still open in its editor", async () => {
+		useAppStore.getState().setPathname("/note/note-uuid-1")
+
+		await deleteNote({ note: makeNote({ uuid: "note-uuid-1", trash: true }) })
+
+		expect(mockRemoveQueryEverywhere).not.toHaveBeenCalled()
+
+		vi.advanceTimersByTime(3000)
+
+		expect(mockRemoveQueryEverywhere).toHaveBeenCalledTimes(2)
 	})
 })
 
