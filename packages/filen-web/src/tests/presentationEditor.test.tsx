@@ -1235,6 +1235,8 @@ describe("presentation editor views", () => {
 		const title = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Slide 3 title" })
 		const body = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Slide 2 text" })
 
+		// The fields mount outside act: their effects, which report what is typed, run now.
+		await act(() => Promise.resolve())
 		title.focus()
 		expect(unsaved()).toBe(false)
 		fireEvent.input(title, { target: { value: "Closing" } })
