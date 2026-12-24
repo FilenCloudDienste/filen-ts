@@ -7,7 +7,8 @@ import "@/lib/i18n"
 import { DeckNotes } from "@/features/presentation/components/deckChrome"
 import { preview } from "@/locales/en/preview"
 
-// The deck's strip says the deck carries macros from the deck's own fact, unless the macro banner says so already.
+// The deck's strip says the deck carries macros from the deck's own fact, unless the macro banner says so already. It does not
+// say whether they run: the banner that follows once they are read offers that.
 
 afterEach(cleanup)
 
@@ -19,7 +20,7 @@ describe("the deck's macro note", () => {
 	it("is shown for a deck with macros and no banner", () => {
 		const { container } = render(<DeckNotes deck={deck(true)} />)
 
-		expect(container.textContent).toContain(preview.previewPptxMacros)
+		expect(container.textContent).toContain(preview.previewOfficeMacroNote)
 	})
 
 	it("is left to the banner, and absent for a deck without macros", () => {

@@ -18,7 +18,7 @@ export function DeckNotes({
 	const [dismissed, setDismissed] = useState(false)
 	const notes: string[] = [
 		...(deck.info?.gate ?? []).map(reason => t(GATE_KEYS[reason])),
-		...(deck.info?.macros === true && !macroBanner ? [t("previewPptxMacros")] : []),
+		...(deck.info?.macros === true && !macroBanner ? [t("previewOfficeMacroNote")] : []),
 		...deck.notices.flatMap(notice => (notice.kind === "linkedFile" ? [t("previewPptxLinkedFile")] : [])),
 		...(extra ?? [])
 	]

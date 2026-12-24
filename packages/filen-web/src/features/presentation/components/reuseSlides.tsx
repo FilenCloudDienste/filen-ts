@@ -83,9 +83,12 @@ async function sourceSpec(
 	return { spec: { kind: "range", port: port2, size: Number(file.size), checked: true }, format }
 }
 
+// Tells each tile when it comes near the list's view.
+type NearList = Pick<CardObserver, "observe">
+
 type Phase =
 	| { readonly kind: "opening" }
-	| { readonly kind: "open"; readonly deck: SlideSourceDeck; readonly thumbs: SlideThumbs; readonly near: CardObserver | undefined }
+	| { readonly kind: "open"; readonly deck: SlideSourceDeck; readonly thumbs: SlideThumbs; readonly near: NearList | undefined }
 	| { readonly kind: "failed"; readonly key: PreviewKey }
 
 export function ReuseSlidesDialog({ source, onClose }: { source: ReuseSource; onClose: () => void }) {
@@ -108,8 +111,19 @@ export function ReuseSlidesDialog({ source, onClose }: { source: ReuseSource; on
 		const thumbs = new SlideThumbs(refs => {
 			return deck?.client.thumbnails(refs, THUMB_WIDTH)
 		})
-		const near =
-			typeof IntersectionObserver === "function" ? new CardObserver({ root: null, rootMargin: THUMB_AHEAD, threshold: 0 }) : undefined
+		// Made with the list as its root as the first tile is watched: the list scrolls by itself, so it would clip a margin
+		// around the page.
+		let observer: CardObserver | undefined
+		const near: NearList | undefined =
+			typeof IntersectionObserver === "function"
+				? {
+						observe: (tile, listener) => {
+							observer ??= new CardObserver({ root: tile.closest("ul"), rootMargin: THUMB_AHEAD, threshold: 0 })
+
+							return observer.observe(tile, listener)
+						}
+					}
+				: undefined
 		const onEvent = (event: PresentationEvent): void => {
 			if (event.type !== "thumbs") return
 
@@ -160,7 +174,7 @@ export function ReuseSlidesDialog({ source, onClose }: { source: ReuseSource; on
 		return () => {
 			lifetime.abort()
 			deck?.close()
-			near?.disconnect()
+			observer?.disconnect()
 			thumbs.close()
 		}
 	}, [source, name, target])
@@ -315,7 +329,8 @@ function ReuseThumb({
 	height
 }: {
 	thumbs: SlideThumbs
-	near: CardObserver | undefined
+	// Undefined: nothing can tell, every thumbnail is asked for.
+	near: NearList | undefined
 	slide: SlideRef
 	height: number
 }) {

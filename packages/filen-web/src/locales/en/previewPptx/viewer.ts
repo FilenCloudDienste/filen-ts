@@ -73,8 +73,6 @@ export const previewPptxViewer = {
 	previewPptxReadOnlyWriteProtected: "Read-only: this presentation needs a password to be changed.",
 	/** Presentation viewer — read-only note: part of the deck is damaged, so it is not edited */
 	previewPptxReadOnlyMalformed: "Read-only: part of this presentation is damaged.",
-	/** Presentation viewer — note: the deck carries macros, which are kept in the file but never run */
-	previewPptxMacros: "This presentation contains macros. They're kept in the file but never run.",
 	/** Presentation viewer — note: a picture, sound or video is linked from outside the file and is not loaded */
 	previewPptxLinkedFile: "Linked files outside this presentation aren't loaded.",
 	/** Presentation viewer — note: a slide action (run a program, a macro, open a local file) was clicked and is not run */
