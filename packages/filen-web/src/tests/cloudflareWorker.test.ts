@@ -45,6 +45,30 @@ describe("the production Worker", () => {
 		expect(await response.text()).toBe("index for /")
 	})
 
+	it("answers a public link with index.html for a client that sends neither Sec-Fetch-Mode nor text/html", async () => {
+		for (const path of ["/f/deadbeef-0000-4000-8000-0123456789ab", "/d/deadbeef-0000-4000-8000-0123456789ab"]) {
+			for (const headers of [{ Accept: "*/*" }, {}]) {
+				const { env: bindings } = env()
+				const response = await worker.fetch(new Request(`https://app.example${path}`, { headers }), bindings)
+
+				expect(response.status).toBe(200)
+				expect(await response.text()).toBe("index for /")
+			}
+		}
+	})
+
+	it("gives a public link requested as anything but a page a 404", async () => {
+		const { env: bindings, fetch } = env()
+
+		for (const init of [{ headers: { "Sec-Fetch-Mode": "cors", Accept: "*/*" } }, { method: "POST" }]) {
+			const response = await worker.fetch(new Request("https://app.example/f/deadbeef-0000-4000-8000-0123456789ab", init), bindings)
+
+			expect(response.status).toBe(404)
+		}
+
+		expect(fetch).not.toHaveBeenCalled()
+	})
+
 	it("gives a missing script or worker file a real 404, never index.html", async () => {
 		const { env: bindings, fetch } = env()
 

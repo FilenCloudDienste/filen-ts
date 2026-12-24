@@ -1,5 +1,5 @@
 import { test, expect } from "./fixtures"
-import { CSP_VIOLATION_PATTERN, trackConsoleErrors } from "./helpers/csp"
+import { isCspViolation, trackConsoleErrors } from "./helpers/csp"
 import { BOOT_SETTLE_TIMEOUT_MS, bootToSignIn } from "./helpers/listing"
 
 // SDK-free: asserts the shell design system + typed i18n catalog render on the pre-auth sign-in
@@ -21,7 +21,7 @@ test.describe("shell", { tag: "@no-sdk" }, () => {
 		await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible()
 		await expect(page.getByRole("button", { name: "Forgot password?", exact: true })).toBeVisible()
 
-		const cspViolations = consoleErrors.filter(message => CSP_VIOLATION_PATTERN.test(message))
+		const cspViolations = consoleErrors.filter(isCspViolation)
 
 		expect(cspViolations, cspViolations.join("\n")).toEqual([])
 		expect(consoleErrors, consoleErrors.join("\n")).toEqual([])

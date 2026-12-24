@@ -9,6 +9,7 @@ import { trackCspViolations } from "./helpers/csp"
 import { egestFileOf, observeEgest, trackForeignRequests, type EgestObserver } from "./helpers/requests"
 import { closeLinkDialog, createLink, openLinkDialog } from "./helpers/publicLinks"
 import { PDF_BYTES } from "./helpers/fixtureBytes"
+import { WORKER_WEBGL } from "./helpers/workerWebgl"
 import {
 	EPSI_WIDTH,
 	HUGE_PNG_SIZE,
@@ -296,7 +297,7 @@ test("a PDF stamp takes a TIFF's and a QOI's picture from Filen, and is never of
 	expect(cspViolations).toEqual([])
 })
 
-test("a QOI is edited from the pool's decode and saved as a PNG copy beside it", async ({ page }) => {
+test("a QOI is edited from the pool's decode and saved as a PNG copy beside it", async ({ page, browserName }) => {
 	test.slow()
 
 	const cspViolations = trackCspViolations(page)
@@ -317,6 +318,7 @@ test("a QOI is edited from the pool's decode and saved as a PNG copy beside it",
 		await expect(save.or(refused)).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
 
 		if (await refused.isVisible()) {
+			expect(WORKER_WEBGL[browserName], "the editor must open where a worker has WebGL 2").toBe(false)
 			test.info().annotations.push({ type: "skip-leg", description: "no WebGL 2 in a worker: the editor does not run here" })
 			await page.keyboard.press("Escape")
 

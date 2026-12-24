@@ -36,15 +36,20 @@ const WELL_KNOWN: Readonly<Record<string, string>> = {
 		'[{"relation":["delegate_permission/common.get_login_creds"],"target":{"namespace":"android_app","package_name":"io.filen.app","sha256_cert_fingerprints":["2C:90:DF:59:1A:39:E0:8A:AD:E9:4F:72:80:D1:92:D3:34:47:F0:1E:1E:12:75:19:82:B8:AE:C3:F9:0F:AD:AB"]}}]'
 }
 
-// A navigation, by its Sec-Fetch-Mode; a browser that sends none (Safari before 16.4) by asking for HTML.
-function isPageLoad(request: Request): boolean {
+// A navigation, by its Sec-Fetch-Mode. Without that header: a browser asking for HTML (Safari before 16.4), or any request
+// for a public link, since link-preview fetchers and plain HTTP clients send Accept: */* or none.
+function isPageLoad(request: Request, pathname: string): boolean {
 	if (request.method !== "GET" && request.method !== "HEAD") {
 		return false
 	}
 
 	const mode = request.headers.get("Sec-Fetch-Mode")
 
-	return mode === null ? (request.headers.get("Accept") ?? "").includes("text/html") : mode === "navigate"
+	if (mode !== null) {
+		return mode === "navigate"
+	}
+
+	return (request.headers.get("Accept") ?? "").includes("text/html") || pathname.startsWith("/f/") || pathname.startsWith("/d/")
 }
 
 export default {
@@ -64,7 +69,7 @@ export default {
 		}
 
 		// "/" resolves to index.html, and _headers still applies because the asset binding answers it.
-		if (isPageLoad(request)) {
+		if (isPageLoad(request, pathname)) {
 			return env.ASSETS.fetch(new Request(new URL("/", request.url), { method: request.method, headers: request.headers }))
 		}
 
