@@ -338,7 +338,8 @@ export function ImageEditPanel(props: EditPanelProps) {
 							step={0.5}
 							neutral={0}
 							scale={{ step: 5, major: 15 }}
-							format={value => t("previewImageEditDegrees", { degrees: Math.round(value * 10) / 10 })}
+							// + 0: a flip negates the angle, and Intl writes a negative zero as "-0".
+							format={value => t("previewImageEditDegrees", { degrees: Math.round(value * 10) / 10 + 0 })}
 							onChange={props.onStraighten}
 							onReset={() => {
 								props.onStraighten(0)

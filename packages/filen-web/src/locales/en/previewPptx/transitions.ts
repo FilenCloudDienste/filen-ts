@@ -175,10 +175,10 @@ export const previewPptxTransitions = {
 	previewPptxTransitionOptionIsInverted: "Inverted",
 	/** Effect options — the slide bounces as it lands */
 	previewPptxTransitionOptionHasBounce: "With Bounce",
-	/** Effect options — the effect runs from the right instead of the left */
-	previewPptxTransitionOptionInvX: "From Right",
-	/** Effect options — the effect runs from the bottom instead of the top */
-	previewPptxTransitionOptionInvY: "From Bottom",
+	/** Effect options — the effect is mirrored left to right: it runs towards the opposite side of its default */
+	previewPptxTransitionOptionInvX: "Mirror left to right",
+	/** Effect options — the effect is mirrored top to bottom: it runs up where its default runs down, and the other way round */
+	previewPptxTransitionOptionInvY: "Mirror top to bottom",
 	/** Effect options — direction: from the right (moves left) */
 	previewPptxTransitionDirL: "From Right",
 	/** Effect options — direction: from the bottom (moves up) */

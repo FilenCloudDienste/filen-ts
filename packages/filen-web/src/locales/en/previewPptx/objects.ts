@@ -488,7 +488,7 @@ export const previewPptxObjects = {
 	/** Presentation editor — Shape Format menu: the outline's thickness */
 	previewPptxShapeOutlineWeight: "Weight",
 	/** Presentation editor — an outline thickness in points, e.g. "1.5 pt" */
-	previewPptxShapeOutlinePoints: "{{points}} pt",
+	previewPptxShapeOutlinePoints: "{{points, number}} pt",
 	/** Presentation editor — Shape Fill menu: open Format Shape at its fill (gradient, picture, pattern, transparency) */
 	previewPptxShapeMoreFill: "More fill options…",
 	/** Presentation editor — Shape Outline menu: open Format Shape at its line */

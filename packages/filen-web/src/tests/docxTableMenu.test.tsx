@@ -267,7 +267,7 @@ describe("the Table tab's Border Painter", () => {
 				borders={{ pen, onPen, painter: { on: false, onChange } }}
 			/>
 		)
-		const painter = screen.getByRole("button", { name: "Border Painter" })
+		const painter = screen.getByRole("button", { name: "Border painter" })
 
 		expect(painter.getAttribute("aria-pressed")).toBe("false")
 		fireEvent.click(painter)
@@ -279,8 +279,8 @@ describe("the Table tab's Border Painter", () => {
 				borders={{ pen, onPen, painter: { on: true, onChange } }}
 			/>
 		)
-		expect(screen.getByRole("button", { name: "Border Painter" }).getAttribute("aria-pressed")).toBe("true")
-		fireEvent.click(screen.getByRole("button", { name: "Border Painter" }))
+		expect(screen.getByRole("button", { name: "Border painter" }).getAttribute("aria-pressed")).toBe("true")
+		fireEvent.click(screen.getByRole("button", { name: "Border painter" }))
 		expect(onChange).toHaveBeenLastCalledWith(false)
 
 		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
@@ -296,7 +296,7 @@ describe("the Table tab's Border Painter", () => {
 
 	it("is not offered where the view cannot point at cell edges", () => {
 		renderGroups(snapshot(TABLE))
-		expect(screen.queryByRole("button", { name: "Border Painter" })).toBeNull()
+		expect(screen.queryByRole("button", { name: "Border painter" })).toBeNull()
 	})
 })
 

@@ -674,6 +674,20 @@ describe("ImageEditor", () => {
 		expect(lastRendered(session).geometry).toMatchObject({ angle: 0, crop: { x: 0, y: 0, width: 1, height: 1 } })
 	})
 
+	it("reads a straighten angle of zero without a sign once the picture is flipped", async () => {
+		const { session } = mount()
+
+		await waitFor(() => {
+			expect(session.render).toHaveBeenCalled()
+		})
+
+		fireEvent.click(screen.getByRole("tab", { name: "Crop" }))
+		fireEvent.click(screen.getByRole("button", { name: "Flip horizontally" }))
+
+		expect(slider("Straighten").getAttribute("aria-valuetext")).toBe("0°")
+		expect(screen.getByText("0°")).toBeTruthy()
+	})
+
 	it("draws a pen stroke on release only and erases it by a click", async () => {
 		const { session } = mount()
 

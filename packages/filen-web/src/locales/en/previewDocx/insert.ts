@@ -36,9 +36,9 @@ export const previewDocxInsert = {
 	/** Docx editor — error toast: the file is not a picture Word can show */
 	previewDocxPictureFormat: "This file isn't a picture Word documents can show. Use a PNG, JPEG, GIF, BMP, TIFF, SVG or WebP picture.",
 	/** Docx editor — error toast: an HEIC/HEIF picture (iPhone photos) was not inserted, Word cannot show it */
-	previewDocxPictureHeic: "HEIC pictures can't be shown in Word documents. Convert it to JPEG or PNG first.",
+	previewDocxPictureHeic: "HEIC pictures can't be shown in Word documents. Convert the picture to JPEG or PNG first.",
 	/** Docx editor — error toast: an AVIF picture was not inserted, Word cannot show it */
-	previewDocxPictureAvif: "AVIF pictures can't be shown in Word documents. Convert it to JPEG or PNG first.",
+	previewDocxPictureAvif: "AVIF pictures can't be shown in Word documents. Convert the picture to JPEG or PNG first.",
 	/** Docx editor — error toast: the picture's data is damaged */
 	previewDocxPictureCorrupt: "This picture couldn't be read. It may be damaged.",
 	/** Docx editor — error toast: the document holds as many new pictures as it can until it is saved */
@@ -98,7 +98,7 @@ export const previewDocxInsert = {
 	/** Docx editor — Insert tab menu: the preset shapes gallery */
 	previewDocxInsertShapes: "Shapes",
 	/** Docx editor — Insert tab button and command: a text box (asks for its text) */
-	previewDocxInsertTextBox: "Text Box",
+	previewDocxInsertTextBox: "Text box",
 	/** Docx editor — Insert tab button: WordArt, large decorative text (asks for its text) */
 	previewDocxInsertWordArt: "WordArt",
 	/** Docx editor — text box and WordArt dialog description */

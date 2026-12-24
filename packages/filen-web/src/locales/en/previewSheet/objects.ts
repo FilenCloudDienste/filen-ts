@@ -44,9 +44,9 @@ export const previewSheetObjects = {
 	/** Toast — the file is not a picture a workbook shows */
 	previewSheetObjectFormat: "This file isn't an image a workbook can show. Use a PNG, JPEG, GIF, BMP, TIFF, SVG or WebP image.",
 	/** Toast — HEIC pictures are refused by name */
-	previewSheetObjectHeic: "HEIC images can't be shown in a workbook. Convert it to JPEG or PNG first.",
+	previewSheetObjectHeic: "HEIC images can't be shown in a workbook. Convert the image to JPEG or PNG first.",
 	/** Toast — AVIF pictures are refused by name */
-	previewSheetObjectAvif: "AVIF images can't be shown in a workbook. Convert it to JPEG or PNG first.",
+	previewSheetObjectAvif: "AVIF images can't be shown in a workbook. Convert the image to JPEG or PNG first.",
 	/** Toast — the picture's bytes do not read */
 	previewSheetObjectCorrupt: "This image couldn't be read. It may be damaged.",
 	/** Toast — reading, converting or inserting the picture failed */

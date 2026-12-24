@@ -86,6 +86,50 @@ describe("useSlideTransition", () => {
 	})
 })
 
+describe("Transitions effect options", () => {
+	it("name a preset's X and Y inversion as mirroring, not as a side the default may already run from", async () => {
+		const ops: DeckOp[] = []
+		const shown = { kind: "peelOff", namespace: "p15", options: {}, advance: { onClick: true } }
+		const editor = {
+			info: { editable: true },
+			render,
+			session: { timegraph: () => Promise.resolve({ source: { transition: shown } }) },
+			command: (op: DeckOp) => {
+				ops.push(op)
+
+				return Promise.resolve({ ok: true, revision: ops.length, dirty: true })
+			}
+		} as unknown as PresentationRibbonEditor
+		const scope = {
+			editor: { selection: [ref], document: { slides: [{ ref }], renders: new Map() } }
+		} as unknown as PresentationEditorScope
+		const group = transitionsGroups({ editable: true, phone: false, selection: new Set(), t: i18n.t.bind(i18n), editor }).find(
+			entry => entry.id === "effectOptions"
+		)
+
+		mount(
+			<PresentationEditorContext value={scope}>
+				<RibbonToolbar label="Commands">{group?.content}</RibbonToolbar>
+			</PresentationEditorContext>
+		)
+
+		const trigger = screen.getByRole("button", { name: "Effect Options" })
+
+		await waitFor(() => {
+			expect(trigger.hasAttribute("disabled")).toBe(false)
+		})
+		fireEvent.click(trigger)
+
+		const mirrored = await screen.findByRole("menuitemcheckbox", { name: "Mirror left to right" })
+
+		expect(screen.getByRole("menuitemcheckbox", { name: "Mirror top to bottom" })).toBeTruthy()
+		fireEvent.click(mirrored)
+		expect(ops).toMatchObject([
+			{ family: "transition", kind: "patch", slides: [ref], patch: { options: { kind: "peelOff", values: { invX: true } } } }
+		])
+	})
+})
+
 describe("Transitions timing fields", () => {
 	// Two slides selected, the one in view advancing after 4567 ms, which its field shows as 4.57.
 	async function timing(): Promise<{ ops: DeckOp[]; after: HTMLInputElement }> {

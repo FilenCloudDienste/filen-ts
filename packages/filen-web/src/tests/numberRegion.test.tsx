@@ -46,6 +46,14 @@ describe("numbers in catalog strings", () => {
 		expect(i18n.t("videos:videosGridCount", { count: 1 })).not.toContain("1,0")
 	})
 
+	it("write fractional points and degrees with the region's decimal sign", async () => {
+		const { i18n } = await import("@/lib/i18n")
+
+		expect(i18n.t("preview:previewDocxTableBorderPoints", { points: 0.25 })).toBe("0,25 pt")
+		expect(i18n.t("preview:previewPptxShapeOutlinePoints", { points: 2.25 })).toBe("2,25 pt")
+		expect(i18n.t("preview:previewImageEditDegrees", { degrees: -2.5 })).toBe("-2,5°")
+	})
+
 	it("build no formatter per number shown", async () => {
 		const { i18n } = await import("@/lib/i18n")
 

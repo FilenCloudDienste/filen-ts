@@ -230,13 +230,13 @@ export const previewDocxTable = {
 	/** Docx editor — formula dialog submit */
 	previewDocxTableFormulaAction: "Insert",
 	/** Docx editor — Table tab toggle: while on, clicking a table cell's edge on the pages draws the chosen border style, width and colour on it */
-	previewDocxTableBorderPainter: "Border Painter",
+	previewDocxTableBorderPainter: "Border painter",
 	/** Docx editor — Table tab menu: the style of borders the Borders menu draws */
 	previewDocxTableBorderStyle: "Border style",
 	/** Docx editor — Table tab menu: the width of borders the Borders menu draws */
 	previewDocxTableBorderWidth: "Border width",
 	/** Docx editor — border width option; {{points}} is a number of points */
-	previewDocxTableBorderPoints: "{{points}} pt",
+	previewDocxTableBorderPoints: "{{points, number}} pt",
 	/** Docx editor — Table tab colour picker: the colour of borders the Borders menu draws */
 	previewDocxTableBorderColor: "Border color",
 	/** Docx editor — border colour option */

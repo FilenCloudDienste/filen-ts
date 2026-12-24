@@ -25,8 +25,8 @@ export const previewSheetViewer = {
 	previewSheetLastSheet: "A workbook needs at least one visible sheet.",
 	/** Toast — merged cells are in the way of the change */
 	previewSheetMerged: "Merged cells are in the way of that change.",
-	/** Toast — the change would move or cut through a pivot table */
-	previewSheetPivot: "That would change a pivot table, which can't be edited here.",
+	/** Toast — the change was refused: it would cut through a pivot table, or take away the data it reads or what a slicer or chart needs from it */
+	previewSheetPivot: "That would cut through or break a pivot table, so it wasn't done.",
 	/** Toast — the workbook holds as many cell formats as Excel allows */
 	previewSheetStyleLimit: "This workbook can't hold any more cell formats.",
 	/** Toast — the file's format can't hold the change */

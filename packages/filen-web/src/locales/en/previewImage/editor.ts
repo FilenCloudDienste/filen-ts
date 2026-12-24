@@ -73,7 +73,7 @@ export const previewImageEditor = {
 	/** Crop tab — slider tilting the image by a few degrees to level a horizon */
 	previewImageEditStraighten: "Straighten",
 	/** Crop tab — the straighten angle read out; {{degrees}} is a number, may be negative */
-	previewImageEditDegrees: "{{degrees}}°",
+	previewImageEditDegrees: "{{degrees, number}}°",
 	/** Crop tab — button turning the image a quarter turn counter-clockwise */
 	previewImageEditRotateLeft: "Rotate left",
 	/** Crop tab — button mirroring the image left to right */
