@@ -15,12 +15,12 @@ import {
 import { decodeUtf8, encodeUtf8, escapeAttribute, utf8Named } from "../../xml/index"
 import type { OdsSource, OdsTableSource } from "../source"
 import { SheetView } from "./sheet"
-import { TagKind, TagStream, tagAttributes, type StreamHandler } from "./stream"
+import { replaceAttribute, TagKind, TagStream, tagAttributes, type StreamHandler } from "./stream"
 import { OdsStyleWriter } from "./styles"
 import { NO_NEW_TABLE, TableWriter, type NewTable, type TableContext } from "./table"
 import { NO_FEATURES, type SheetFeatures } from "./features"
 import type { ScopeNames } from "./names"
-import { nameKey } from "../features"
+import { nameKey, targetRange } from "../features"
 import { ADDRESS_ATTRIBUTES, patchAttributes, type Shifter } from "../unheld"
 import { movedAttribute, movedTarget } from "./conditions"
 import { OdsSheet, sourceTableOf } from "../workbook"
@@ -109,6 +109,15 @@ const WRITTEN: readonly (readonly [string, string])[] = [
 ]
 const FILEN: readonly [string, string] = ["filen", OdfNs.filen]
 
+// A sheet's database range as an edit leaves it ("" for none), and one for a filter now on other cells (null for none).
+export interface EditedRange {
+	readonly range: string
+	readonly added: string | null
+}
+
+// LibreOffice's name for a sheet's autofilter range the user gave none, a number after it.
+export const ANONYMOUS_RANGE = "__Anonymous_Sheet_DB__"
+
 export interface ContentPlan {
 	readonly source: OdsSource
 	readonly document: XlsxDocument
@@ -123,9 +132,14 @@ export interface ContentPlan {
 	readonly features?: ReadonlyMap<number, SheetFeatures>
 	// Defined names an edit changed, by scope (null: the workbook's, else the sheet's id).
 	readonly names?: ReadonlyMap<number | null, ScopeNames>
-	// AutoFilters an edit changed: each changed sheet's database range (null: none any more) by the name its sheet had
-	// in the source, and those of sheets that had none.
-	readonly filters?: { readonly replaced: ReadonlyMap<string, string | null>; readonly added: readonly string[] }
+	// AutoFilters an edit changed: by the name its sheet had in the source, what gives each changed sheet's database
+	// range as it is now, null for a deleted sheet's; the ranges of sheets that had none; and what moves a range the
+	// model does not hold with the cells.
+	readonly filters?: {
+		readonly replaced: ReadonlyMap<string, ((element: string) => EditedRange) | null>
+		readonly added: readonly string[]
+		readonly moved: (element: string, shifter: Shifter) => string
+	}
 	// Days from 1970-01-01 to the null date.
 	readonly nullDate: number
 	// Slices for the work before the stream (the styles every table will name).
@@ -383,6 +397,12 @@ export class ContentWriter implements StreamHandler {
 
 				return at < 0 || at >= sourceRows
 			}
+			// A fresh row among these, -1 for none.
+			const freshIn = (first: number, last: number): number => {
+				const inserted = rowAxis === null ? first : rowAxis.nextNew(first)
+
+				return inserted <= last ? inserted : fresh(last) ? last : -1
+			}
 			const markedRows = new Set(view.marked)
 			const rows = new Set<number>([...view.marked, ...(this.plan.features?.get(entry.id)?.rows ?? [])])
 			const added = source === null ? this.plan.newTables?.get(entry.id) : undefined
@@ -401,22 +421,30 @@ export class ContentWriter implements StreamHandler {
 				}
 			}
 
+			// A run's rows are alike: one the source has none of stands for all of them, wherever in it they went in.
 			for (const run of model.rowRuns ?? []) {
-				if (allRows || fresh(run.first)) rows.add(run.first)
-				if (allRows || fresh(run.last)) rows.add(run.last)
+				if (allRows) rows.add(run.first)
+
+				const row = freshIn(run.first, run.last)
+
+				if (row >= 0) rows.add(row)
 			}
 
 			model.styleRuns?.forEach(
 				{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 },
 				(startRow, _c, endRow, _e, xf) => {
-					if (allRows || fresh(startRow) || fresh(endRow) || endRow >= movedFrom) styles.cell(xf)
+					if (allRows || freshIn(startRow, endRow) >= 0 || endRow >= movedFrom) styles.cell(xf)
 				}
 			)
 
-			// Rows inserted, past the source's, or of a new sheet: written whole, a row without properties at the
-			// sheet's default height.
+			// Rows inserted, past the source's, of a new sheet, or the ones a table without any is given: written whole, a
+			// row without properties at the sheet's default height.
 			const plainFresh =
-				rowAxis === null || !rowAxis.identity || view.store.rowExtent > sourceRows || (model.styleRuns?.rowExtent ?? 0) > sourceRows
+				rowAxis === null ||
+				sourceRows === 0 ||
+				!rowAxis.identity ||
+				view.store.rowExtent > sourceRows ||
+				(model.styleRuns?.rowExtent ?? 0) > sourceRows
 
 			if (plainFresh) styles.row(view.height({ heightPt: Number.NaN, flags: 0 }), false, false)
 
@@ -488,6 +516,8 @@ export class ContentWriter implements StreamHandler {
 		const inner = open.endsWith("/>") ? "" : element.slice(open.length, element.lastIndexOf("<"))
 		const seen = new Set<string>()
 		const out: string[] = []
+		// Where new filters' ranges are in `out`.
+		const added: number[] = []
 
 		for (const child of topElements(inner)) {
 			const tag = openingTag(child)
@@ -502,9 +532,12 @@ export class ContentWriter implements StreamHandler {
 			) {
 				seen.add(sheet)
 
-				const replacement = filters.replaced.get(sheet)
+				const edited = filters.replaced.get(sheet)?.(child)
 
-				if (replacement !== null && replacement !== undefined) out.push(replacement)
+				if (edited !== undefined && edited.range !== "") out.push(edited.range)
+
+				// In its place: a sheet's filter is the first of its ranges with buttons.
+				if (edited !== undefined && edited.added !== null) added.push(out.push(edited.added) - 1)
 
 				continue
 			}
@@ -512,17 +545,23 @@ export class ContentWriter implements StreamHandler {
 			if (sheet !== undefined && attributes.get("table:display-filter-buttons") === "true") seen.add(sheet)
 
 			out.push(
-				this.databaseRanges.has(attributes.get("table:name") ?? "")
-					? this.moved(child, (local, value, shifter) =>
-							local === "target-range-address" || local === "condition-source-range-address"
-								? shifter.address(value)
-								: undefined
-						)
+				this.shifter !== null && filters !== undefined && this.databaseRanges.has(attributes.get("table:name") ?? "")
+					? filters.moved(child, this.shifter)
 					: child
 			)
 		}
 
-		appendAll(out, filters?.added ?? [])
+		for (const range of filters?.added ?? []) added.push(out.push(range) - 1)
+
+		if (added.length > 0) {
+			const taken = new Set(added)
+			const names = new Set(
+				out.flatMap((range, index) => (taken.has(index) ? [] : [tagAttributes(encodeTag(openingTag(range))).get("table:name")]))
+			)
+
+			for (const index of added) out[index] = unusedName(out[index] ?? "", names)
+		}
+
 		this.replacedWhole()
 		this.ownStructure(out.length === 0 ? "" : `<table:database-ranges>${out.join("")}</table:database-ranges>`)
 		this.filtersDone = true
@@ -1296,13 +1335,14 @@ export class ContentWriter implements StreamHandler {
 
 		const original = decodeUtf8(this.stream.bytes(start, end))
 
-		if (empty && tag.endsWith("/>")) tag = `${tag.slice(0, -2)}>`
+		// A table closed in its own tag is written open, its end tag with what it holds.
+		if (empty) tag = `${tag.slice(0, -2)}>`
 
 		if (tag === original) this.emit(this.stream.bytes(start, end).slice())
 		else this.ownStructure(tag)
 
 		// What stays allowed under protection (LibreOffice's loext:table-protection, its first child).
-		if (protectionChanged && !empty) this.ownStructure(protectionChild(model.protection, this.plan.source.prefixes))
+		if (protectionChanged) this.ownStructure(protectionChild(model.protection, this.plan.source.prefixes))
 
 		this.copyFrom = end
 		this.table = {
@@ -1323,7 +1363,7 @@ export class ContentWriter implements StreamHandler {
 		}
 
 		if (source !== null) writer.sourceColumns = source.columns
-		if (empty) this.closeTable(this.table, end, end)
+		if (empty) this.closeTable(this.table, end, end, "</table:table>")
 	}
 
 	private inTable(table: TableState, name: number, start: number, end: number, empty: boolean, depth: number): void {
@@ -1592,7 +1632,8 @@ export class ContentWriter implements StreamHandler {
 		this.copyFrom = end
 	}
 
-	private closeTable(table: TableState, start: number, end: number): void {
+	// `endTag`: the table's end tag where the source has none to copy.
+	private closeTable(table: TableState, start: number, end: number, endTag = ""): void {
 		const writer = table.writer
 
 		if (writer === null) {
@@ -1619,6 +1660,7 @@ export class ContentWriter implements StreamHandler {
 			this.ownStructure(conditions)
 		}
 
+		this.ownStructure(endTag)
 		this.flush(end)
 		this.table = null
 		this.endSlot(table.slot)
@@ -1780,66 +1822,30 @@ function encodeTag(tag: string): Uint8Array {
 	return new TextEncoder().encode(tag)
 }
 
-// The sheet a table:target-range-address names ("Sheet1.A1:Sheet1.D9", "'My sheet'.A1:..."), undefined for none.
+// A new filter's range under a name no range has yet.
+function unusedName(range: string, names: Set<string | undefined>): string {
+	const tag = openingTag(range)
+	const own = tagAttributes(encodeTag(tag)).get("table:name")
+	let name = own
+
+	for (let n = 0; names.has(name); n++) name = `${ANONYMOUS_RANGE}${n}`
+
+	names.add(name)
+
+	if (name === own) return range
+
+	const renamed = patchAttributes(
+		tag,
+		prefix => prefix === "table",
+		local => (local === "name" ? name : undefined)
+	)
+
+	return `${renamed ?? tag}${range.slice(tag.length)}`
+}
+
+// The sheet a table:target-range-address names, undefined for none: as the reader finds a filter's.
 function rangeSheet(address: string): string | undefined {
-	const first = address.trim().split(/[:\s]/)[0] ?? ""
-	const text = first.replace(/^\$/, "")
-
-	if (text.startsWith("'")) {
-		const close = text.indexOf("'.", 1)
-
-		return close < 0 ? undefined : text.slice(1, close).replaceAll("''", "'")
-	}
-
-	const dot = text.lastIndexOf(".")
-
-	return dot <= 0 ? undefined : text.slice(0, dot)
+	return targetRange(address)?.sheet
 }
 
-function isSpace(code: number): boolean {
-	return code === 32 || code === 9 || code === 10 || code === 13
-}
-
-// A start tag with attribute `name` set to `value` (undefined: removed), every other byte as it was. The tag's
-// attributes are scanned (either quote, space around "=") so a value holding the name or a ">" is never taken for it.
-export function replaceAttribute(tag: string, name: string, value: string | undefined): string {
-	const close = tag.endsWith("/>") ? "/>" : ">"
-	let without = tag
-	let i = 1
-
-	while (i < tag.length && !isSpace(tag.charCodeAt(i)) && tag[i] !== "/" && tag[i] !== ">") i++
-
-	while (i < tag.length) {
-		const spaceStart = i
-
-		while (i < tag.length && isSpace(tag.charCodeAt(i))) i++
-
-		if (i >= tag.length || tag[i] === "/" || tag[i] === ">") break
-
-		const nameStart = i
-
-		while (i < tag.length && tag[i] !== "=" && !isSpace(tag.charCodeAt(i))) i++
-
-		const same = i - nameStart === name.length && tag.startsWith(name, nameStart)
-
-		while (i < tag.length && tag[i] !== '"' && tag[i] !== "'") i++
-
-		const valueEnd = i < tag.length ? tag.indexOf(tag.charAt(i), i + 1) : -1
-
-		if (valueEnd < 0) break
-
-		i = valueEnd + 1
-
-		if (same) {
-			without = `${tag.slice(0, spaceStart)}${tag.slice(i)}`
-
-			break
-		}
-	}
-
-	if (value === undefined) return without
-
-	return `${without.slice(0, without.length - close.length)} ${name}="${escapeAttribute(value)}"${close}`
-}
-
-export { tagAttributes }
+export { replaceAttribute, tagAttributes }

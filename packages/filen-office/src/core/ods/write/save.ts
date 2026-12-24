@@ -10,7 +10,8 @@ import { NULL_DATE_1899, NULL_DATE_1904 } from "../read/values"
 import { odsSource, type OdsSource } from "../source"
 import { verifyOds } from "../verify"
 import { CellRefused } from "./cells"
-import { ContentRefused, ContentWriter } from "./content"
+import { ANONYMOUS_RANGE, ContentRefused, ContentWriter, openingTag, type ContentPlan, type EditedRange } from "./content"
+import { editedRange, movedRange, movedSources } from "./ranges"
 import { StreamError } from "./stream"
 import { OdsStyleWriter, StyleRefused, StyleUnplanned } from "./styles"
 import { ChartRefused, writeOdsCharts } from "../charts/write"
@@ -24,7 +25,7 @@ import type { NewTable } from "./table"
 import { NameRefused, namesPlan, scopeSheetName } from "./names"
 import { proveSpan } from "./span"
 import { hasMarkedRows } from "./sheet"
-import { shifterOf } from "../unheld"
+import { shifterOf, type UnheldItem } from "../unheld"
 import { OdsSheet, sourceTableOf } from "../workbook"
 import { SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { emptySettings, sameView, writeSettings, type SheetViewState } from "./settings"
@@ -50,11 +51,14 @@ export interface OdsSaveOptions {
 
 const CONTENT = "content.xml"
 
-// The autoFilters an edit changed (or a rename or a moved row or column moved): each as its database range now.
-function filterPlan(document: XlsxDocument, source: OdsSource): { replaced: Map<string, string | null>; added: string[] } {
-	const replaced = new Map<string, string | null>()
+// The autoFilters an edit changed (or a rename or a moved row or column moved): each as its database range now. `kept`
+// takes the ranges the write leaves without their filter.
+function filterPlan(document: XlsxDocument, source: OdsSource): Required<ContentPlan>["filters"] & { readonly kept: UnheldItem[] } {
+	const replaced = new Map<string, ((element: string) => EditedRange) | null>()
 	const added: string[] = []
+	const kept: UnheldItem[] = []
 	const workbook = document.workbook
+	const shifter = shifterOf(workbook, source.tables)
 
 	workbook.sheets.forEach((entry, position) => {
 		const model = entry.model
@@ -65,18 +69,35 @@ function filterPlan(document: XlsxDocument, source: OdsSource): { replaced: Map<
 		const current = currentSection(workbook, model, "autoFilter")
 		const moved = model instanceof OdsSheet && (!model.rowAxis.identity || !model.colAxis.identity)
 
-		if (current === null && own !== null && own.name === entry.name && !moved) return
+		const filtered = own !== null && sectionText(own.sections, "autoFilter") !== ""
+
+		if (current === null && own !== null && own.name === entry.name && !moved) {
+			if (filtered && shifter.changed) replaced.set(own.name, element => ({ range: movedSources(element, shifter), added: null }))
+
+			return
+		}
 
 		const markup = current ?? sectionText(model.sections, "autoFilter")
-		const range = filterRange(markup, entry.name, `__Anonymous_Sheet_DB__${String(position)}`)
-		const before = own === null ? "" : sectionText(own.sections, "autoFilter")
+		const now = filterRange(markup, entry.name, `${ANONYMOUS_RANGE}${String(position)}`)
 
-		if (own !== null && before !== "") replaced.set(own.name, range)
-		else if (range !== null) added.push(range)
+		if (filtered && model instanceof OdsSheet) {
+			// The source's section declares its namespace, one written for a filter turned on does not.
+			const fresh = !openingTag(markup).includes(" xmlns=")
+			const edit = { table: own, model, sheet: entry.name, now, fresh, shifter }
+
+			replaced.set(own.name, element => editedRange(element, edit, kept))
+		} else if (now !== null) added.push(now)
 	})
 
-	return { replaced, added }
+	// A deleted sheet's filter goes with it.
+	const left = new Set(workbook.sheets.map(entry => sourceTableOf(source, entry)))
+
+	for (const table of source.tables)
+		if (!left.has(table) && sectionText(table.sections, "autoFilter") !== "") replaced.set(table.name, null)
+
+	return { replaced, added, moved: movedRange, kept }
 }
+
 const SETTINGS = "settings.xml"
 
 // settings.xml where a sheet's view, the active sheet, the headers shown or the calculation mode changed (renamed sheets keep theirs), null
@@ -455,7 +476,8 @@ export async function saveOds(document: XlsxDocument, options: OdsSaveOptions = 
 						options.inflate,
 						clock,
 						drawings.ends,
-						new Set(conditions.sheets.keys())
+						new Set(conditions.sheets.keys()),
+						filters.kept
 					)
 
 					if (!proof.ok)

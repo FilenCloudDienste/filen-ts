@@ -3,6 +3,9 @@ import { odsProof } from "../core/ods/write/save"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
+import { Shifter } from "../core/ods/unheld"
+import { SourceAxis } from "../core/ods/write/axis"
+import { movedRange } from "../core/ods/write/ranges"
 import type { SheetCommand, SheetProtectedAction } from "../core/sheet/protocol"
 import type { SheetStore } from "../core/xlsx/model/store"
 import { inThreadSheetHost } from "../dom/sheet/host"
@@ -13,9 +16,11 @@ import { IMMEDIATE } from "./sheetSessionFixtures"
 // deleted (repeated rows and cells split around them), sheets added, renamed, moved, duplicated and deleted, formats
 // and sizes written as automatic styles.
 
-async function open(parts: OdsParts) {
+const open = (parts: OdsParts) => openBytes(odsBytes(parts))
+
+async function openBytes(bytes: Uint8Array) {
 	const host = inThreadSheetHost()
-	const result = await host.open(odsBytes(parts), { kind: "ods", slicing: IMMEDIATE, settings: { author: "Test" } }, () => undefined)
+	const result = await host.open(bytes, { kind: "ods", slicing: IMMEDIATE, settings: { author: "Test" } }, () => undefined)
 
 	if (result.kind !== "opened") throw new Error(result.kind === "failed" ? result.message : result.kind)
 
@@ -127,6 +132,61 @@ describe("ODS structure edits", () => {
 		back = await readBack(await saved(session))
 
 		expect(back.rows(0)).toEqual([["b", "c"], ["2"], ["2"], ["2"], ["#REF!"]])
+		session.close()
+	})
+
+	it("inserts rows among blank ones of a height no style of the source gives", async () => {
+		const columns = '<table:table-column table:number-columns-repeated="4"/>'
+		const automatic =
+			'<style:style style:name="ro2" style:family="table-row"><style:table-row-properties style:row-height="30pt" style:use-optimal-row-height="false"/></style:style>'
+		const blank = (attributes: string): string =>
+			`<table:table-row${attributes}><table:table-cell table:number-columns-repeated="4"/></table:table-row>`
+		const rows =
+			blank("") +
+			blank(' table:number-rows-repeated="2"') +
+			blank(' table:style-name="ro2" table:number-rows-repeated="4"') +
+			`<table:table-row table:style-name="ro2">${cell("x")}</table:table-row>`
+
+		for (const edits of [
+			[
+				["delete", 2, 2],
+				["insert", 1, 1]
+			],
+			[["insert", 1, 1]],
+			[
+				["insert", 1, 2],
+				["delete", 1, 1],
+				["insert", 5, 1]
+			]
+		] as const) {
+			const { session, sheets } = await open({ automatic, body: table("S", columns + rows) })
+			const sheet = sheets[0] ?? 0
+
+			for (const [edit, at, count] of edits)
+				await run(session, { type: `axis.${edit}`, sheet, axis: "rows", at, count } as SheetCommand)
+
+			const back = await readBack(await saved(session))
+
+			expect(back.rows(0).flat()).toEqual(["x"])
+			session.close()
+		}
+	})
+
+	it("deletes rows of the sheet's commonest height when only a style that starts a page gives it", async () => {
+		const automatic =
+			'<style:style style:name="brk" style:family="table-row"><style:table-row-properties style:row-height="30pt" style:use-optimal-row-height="false" fo:break-before="page"/></style:style>'
+		const row = (style: string, value: string): string => `<table:table-row${style}>${cell(value)}</table:table-row>`
+		const rows =
+			["a", "b", "c"].map(value => row("", value)).join("") +
+			["d", "e", "f", "g"].map(value => row(' table:style-name="brk"', value)).join("")
+		const { session, sheets } = await open({
+			automatic,
+			body: table("S", '<table:table-column table:number-columns-repeated="4"/>' + rows)
+		})
+
+		await run(session, { type: "axis.delete", sheet: sheets[0] ?? 0, axis: "rows", at: 3, count: 2 })
+
+		expect((await readBack(await saved(session))).rows(0).flat()).toEqual(["a", "b", "c", "f", "g"])
 		session.close()
 	})
 
@@ -560,4 +620,557 @@ describe("ODS autoFilters", () => {
 		expect(odsContent(await saved(session))).not.toContain("table:database-range ")
 		session.close()
 	})
+
+	const range = (name: string, address: string, inner = "", attributes = ""): string =>
+		`<table:database-range table:name="${name}" table:target-range-address="${address}"${attributes} table:display-filter-buttons="true">${inner}</table:database-range>`
+	const ranges = (...list: string[]): string => `<table:database-ranges>${list.join("")}</table:database-ranges>`
+	const condition = (field: number, operator: string, value: string): string =>
+		`<table:filter-condition table:field-number="${field}" table:value="${value}" table:operator="${operator}"/>`
+	const and = (...conditions: string[]): string =>
+		`<table:filter><table:filter-and>${conditions.join("")}</table:filter-and></table:filter>`
+	const written = async (session: Session): Promise<string> =>
+		/<table:database-ranges>.*<\/table:database-ranges>/.exec(odsContent(await saved(session)))?.[0] ?? ""
+	const toggle = (sheet: number, endCol: number, row = 0): SheetCommand => ({
+		type: "filter.toggle",
+		sheet,
+		range: { startRow: row, startCol: 0, endRow: row + 4, endCol },
+		active: { row, col: 0 }
+	})
+	const values = (sheet: number, col: number, value: string): SheetCommand => ({
+		type: "filter.column",
+		sheet,
+		row: 0,
+		col,
+		criteria: { kind: "values", values: [value], blank: false, dates: [] }
+	})
+	const insert = (sheet: number, axis: "rows" | "cols", at: number): SheetCommand => ({ type: "axis.insert", sheet, axis, at, count: 1 })
+	const remove = (sheet: number, axis: "rows" | "cols", at: number, count = 1): SheetCommand => ({
+		type: "axis.delete",
+		sheet,
+		axis,
+		at,
+		count
+	})
+
+	describe("of a deleted sheet", () => {
+		const TWO = {
+			body:
+				table("A", "", GRID) +
+				table("B", "", GRID) +
+				ranges(range("__Anonymous_Sheet_DB__0", "A.A1:A.B5"), range("__Anonymous_Sheet_DB__1", "B.A1:B.B5"))
+		}
+		const ONLY_B = ranges(range("__Anonymous_Sheet_DB__1", "B.A1:B.B5"))
+
+		it("goes with it, the others staying", async () => {
+			const { session, sheets } = await open(TWO)
+
+			await run(session, { type: "sheet.delete", sheet: sheets[0] ?? 0 })
+
+			expect(await written(session)).toBe(ONLY_B)
+			session.close()
+		})
+
+		it("goes with it where a new, a renamed or a copied sheet takes its place", async () => {
+			const added = await open(TWO)
+
+			await run(added.session, { type: "sheet.delete", sheet: added.sheets[0] ?? 0 })
+			await run(added.session, { type: "sheet.add", index: 0, name: "A" })
+
+			expect(await written(added.session)).toBe(ONLY_B)
+			added.session.close()
+
+			const renamed = await open(TWO)
+
+			await run(renamed.session, { type: "sheet.delete", sheet: renamed.sheets[0] ?? 0 })
+			await run(renamed.session, { type: "sheet.rename", sheet: renamed.sheets[1] ?? 0, name: "A" })
+
+			expect(await written(renamed.session)).toBe(ranges(range("__Anonymous_Sheet_DB__1", "A.A1:A.B5")))
+			renamed.session.close()
+
+			const copied = await open(TWO)
+
+			await run(copied.session, { type: "sheet.duplicate", sheet: copied.sheets[0] ?? 0, name: "C" })
+			await run(copied.session, { type: "sheet.delete", sheet: copied.sheets[0] ?? 0 })
+
+			const text = await written(copied.session)
+
+			expect(text).toContain('table:target-range-address="C.A1:C.B5"')
+			expect(text).toContain('table:target-range-address="B.A1:B.B5"')
+			expect(text).not.toContain("A.A1:A.B5")
+			copied.session.close()
+		})
+
+		it("goes with it, or follows its edits, whatever its name", async () => {
+			for (const name of ["My sheet", "It's x", "It'.x", "a:b"]) {
+				const quoted = `&apos;${name.replaceAll("'", "&apos;&apos;")}&apos;`
+				const body =
+					table(name.replaceAll("'", "&apos;"), "", GRID) +
+					table("B", "", GRID) +
+					ranges(range("Sales", `${quoted}.A1:${quoted}.B5`), range("__Anonymous_Sheet_DB__1", "B.A1:B.B5"))
+				const now = (address: string, inner = ""): string =>
+					ranges(range("Sales", address, inner), range("__Anonymous_Sheet_DB__1", "B.A1:B.B5"))
+				const edits: readonly (readonly [(sheet: number) => SheetCommand, string])[] = [
+					[sheet => ({ type: "sheet.delete", sheet }), ONLY_B],
+					[sheet => ({ type: "sheet.rename", sheet, name: "New" }), now("&apos;New&apos;.A1:&apos;New&apos;.B5")],
+					[sheet => insert(sheet, "rows", 0), now(`${quoted}.A2:${quoted}.B6`)],
+					[
+						sheet => values(sheet, 0, "x"),
+						now(`${quoted}.A1:${quoted}.B5`, `<table:filter>${condition(0, "=", "x")}</table:filter>`)
+					],
+					[
+						sheet => toggle(sheet, 1),
+						ranges(
+							`<table:database-range table:name="Sales" table:target-range-address="${quoted}.A1:${quoted}.B5"></table:database-range>`,
+							range("__Anonymous_Sheet_DB__1", "B.A1:B.B5")
+						)
+					]
+				]
+
+				for (const [command, expected] of edits) {
+					const { session, sheets } = await open({ body })
+
+					await run(session, command(sheets[0] ?? 0))
+					expect((await written(session)).replaceAll("'", "&apos;"), name).toBe(expected)
+					session.close()
+				}
+			}
+		})
+
+		it("goes with it, or follows its edits, where an unquoted name takes more than LibreOffice leaves unquoted", async () => {
+			for (const name of ["a#b", "a.b"]) {
+				const body = table(name, "", GRID) + table("B", "", GRID) + ranges(range("Sales", `${name}.A1:${name}.B5`))
+				const now = (address: string): RegExp => new RegExp(`table:target-range-address="${address.replaceAll(".", "\\.")}"`)
+				const quoted = (first: string, last: string): string =>
+					`(?:'|&apos;)${name}(?:'|&apos;).${first}:(?:'|&apos;)${name}(?:'|&apos;).${last}`
+
+				for (const [command, expected] of [
+					[sheet => ({ type: "sheet.delete", sheet }), /^$/],
+					[
+						sheet => ({ type: "sheet.rename", sheet, name: "New" }),
+						now("(?:'|&apos;)?New(?:'|&apos;)?.A1:(?:'|&apos;)?New(?:'|&apos;)?.B5")
+					],
+					[sheet => insert(sheet, "rows", 0), now(quoted("A2", "B6"))]
+				] as readonly (readonly [(sheet: number) => SheetCommand, RegExp])[]) {
+					const { session, sheets } = await open({ body })
+
+					await run(session, command(sheets[0] ?? 0))
+					expect(await written(session), name).toMatch(expected)
+					session.close()
+				}
+			}
+		})
+
+		it("comes back with it on undo", async () => {
+			const { session, sheets } = await open(TWO)
+
+			await run(session, { type: "sheet.delete", sheet: sheets[0] ?? 0 })
+			await session.undo()
+
+			expect(await written(session)).toBe(TWO.body.slice(TWO.body.indexOf("<table:database-ranges>")))
+			session.close()
+		})
+	})
+
+	describe("on a range the source gives more than the model holds", () => {
+		const SORT = (field: number): string =>
+			`<table:sort><table:sort-by table:field-number="${field}" table:order="descending"/></table:sort>`
+		const SUBTOTALS = (group: number, field: number): string =>
+			`<table:subtotal-rules><table:subtotal-rule table:group-by-field-number="${group}"><table:subtotal-field table:field-number="${field}" table:function="sum"/></table:subtotal-rule></table:subtotal-rules>`
+		const HEADER = ' table:contains-header="false"'
+		const sales = (address: string, inner: string): string => range("Sales", address, inner, HEADER)
+		const SALES = { body: table("S", "", GRID) + ranges(sales("S.A1:S.B5", `${SORT(1)}${SUBTOTALS(0, 1)}`)) }
+		const edited = async (parts: OdsParts, ...commands: ((sheet: number) => SheetCommand)[]): Promise<string> => {
+			const { session, sheets } = await open(parts)
+
+			for (const command of commands) await run(session, command(sheets[0] ?? 0))
+
+			const text = await written(session)
+
+			session.close()
+
+			return text
+		}
+
+		it("keeps its name, sort and subtotals with rows moved, a rename or other criteria", async () => {
+			const kept = `${SORT(1)}${SUBTOTALS(0, 1)}`
+
+			expect(await edited(SALES, sheet => insert(sheet, "rows", 20))).toBe(ranges(sales("S.A1:S.B5", kept)))
+			expect(await edited(SALES, sheet => insert(sheet, "rows", 0))).toBe(ranges(sales("S.A2:S.B6", kept)))
+			expect(await edited(SALES, sheet => ({ type: "sheet.rename", sheet, name: "My T" }))).toBe(
+				ranges(sales("&apos;My T&apos;.A1:&apos;My T&apos;.B5", kept))
+			)
+			expect(await edited(SALES, sheet => values(sheet, 0, "x"))).toBe(
+				ranges(sales("S.A1:S.B5", `<table:filter>${condition(0, "=", "x")}</table:filter>${kept}`))
+			)
+		})
+
+		it("moves the columns it names by position, one deleted leaving with what names it", async () => {
+			expect(await edited(SALES, sheet => insert(sheet, "cols", 1))).toBe(ranges(sales("S.A1:S.C5", `${SORT(2)}${SUBTOTALS(0, 2)}`)))
+			expect(await edited(SALES, sheet => remove(sheet, "cols", 1))).toBe(ranges(sales("S.A1:S.A5", "")))
+			expect(await edited(SALES, sheet => remove(sheet, "cols", 0))).toBe(ranges(sales("S.A1:S.A5", SORT(0))))
+		})
+
+		it("moves the rows a range of records in columns sorts by", async () => {
+			const byRow = (address: string, field: number): string => range("Sales", address, SORT(field), ' table:orientation="column"')
+
+			expect(await edited({ body: table("S", "", GRID) + ranges(byRow("S.A1:S.B5", 2)) }, sheet => insert(sheet, "rows", 1))).toBe(
+				ranges(byRow("S.A1:S.B6", 3))
+			)
+		})
+
+		it("keeps a named range without buttons or criteria once its filter is off, an anonymous one going", async () => {
+			const filter = `<table:filter>${condition(0, "top values", "1")}</table:filter>`
+			const body = table("S", "", GRID) + ranges(sales("S.A1:S.B5", `${filter}${SORT(1)}`))
+			const off = `<table:database-range table:name="Sales" table:target-range-address="S.A2:S.B6"${HEADER}>${SORT(1)}</table:database-range>`
+
+			expect(
+				await edited(
+					{ body },
+					sheet => insert(sheet, "rows", 0),
+					sheet => toggle(sheet, 1, 1)
+				)
+			).toBe(ranges(off))
+			expect(await edited({ body: body.replace("Sales", "__Anonymous_Sheet_DB__3") }, sheet => toggle(sheet, 1))).toBe("")
+		})
+
+		it("leaves a named range on its cells when the filter is put on others", async () => {
+			expect(
+				await edited(
+					SALES,
+					sheet => toggle(sheet, 1),
+					sheet => toggle(sheet, 2)
+				)
+			).toBe(
+				ranges(
+					`<table:database-range table:name="Sales" table:target-range-address="S.A1:S.B5"${HEADER}>${SORT(1)}${SUBTOTALS(0, 1)}</table:database-range>`,
+					range("__Anonymous_Sheet_DB__0", "S.A1:S.C5")
+				)
+			)
+		})
+
+		it("puts a filter on other cells before the sheet's later ranges with buttons", async () => {
+			const body = (first: string): string => table("S", "", GRID) + ranges(first, range("Two", "S.C1:S.D5"))
+			const off = '<table:database-range table:name="Sales" table:target-range-address="S.A1:S.A5"></table:database-range>'
+			const on = (sheet: number): SheetCommand => toggle(sheet, 0)
+
+			for (const [endCol, address] of [
+				[1, "S.A1:S.B5"],
+				[2, "S.A1:S.C5"]
+			] as const) {
+				const now = range("__Anonymous_Sheet_DB__0", address)
+
+				expect(await edited({ body: body(range("Sales", "S.A1:S.A5")) }, on, sheet => toggle(sheet, endCol))).toBe(
+					ranges(off, now, range("Two", "S.C1:S.D5"))
+				)
+				expect(
+					await edited({ body: body(range("__Anonymous_Sheet_DB__0", "S.A1:S.A5")) }, on, sheet => toggle(sheet, endCol))
+				).toBe(ranges(now, range("Two", "S.C1:S.D5")))
+			}
+		})
+
+		it("takes nothing of an anonymous range for a filter turned on since", async () => {
+			const filter = `<table:filter>${condition(1, "top values", "2")}</table:filter>`
+			const anonymous = (address: string, inner: string, attributes = ""): string =>
+				ranges(range("__Anonymous_Sheet_DB__0", address, inner, attributes))
+			const source = { body: table("S", "", GRID) + anonymous("S.A1:S.B5", `${filter}${SORT(1)}`, HEADER) }
+
+			expect(
+				await edited(
+					source,
+					sheet => toggle(sheet, 1),
+					sheet => toggle(sheet, 1, 10)
+				)
+			).toBe(anonymous("S.A11:S.B15", ""))
+			expect(
+				await edited(
+					source,
+					sheet => toggle(sheet, 1),
+					sheet => toggle(sheet, 1),
+					sheet => values(sheet, 0, "x"),
+					sheet => insert(sheet, "rows", 0)
+				)
+			).toBe(anonymous("S.A2:S.B6", `<table:filter>${condition(0, "=", "x")}</table:filter>`))
+		})
+
+		it("gives a named range its buttons back, not its criteria", async () => {
+			const filter = `<table:filter>${condition(1, "top values", "2")}</table:filter>`
+
+			expect(
+				await edited(
+					{ body: table("S", "", GRID) + ranges(sales("S.A1:S.B5", `${filter}${SORT(1)}`)) },
+					sheet => toggle(sheet, 1),
+					sheet => toggle(sheet, 1)
+				)
+			).toBe(ranges(sales("S.A1:S.B5", SORT(1))))
+		})
+
+		it("lets a named range go whose cells were shifted within rows, its filter off", async () => {
+			const at = (body: string): OdsParts => ({ body: table("S", "", GRID) + ranges(body) })
+			const off =
+				(startCol: number) =>
+				(sheet: number): SheetCommand => ({
+					type: "filter.toggle",
+					sheet,
+					range: { startRow: 0, startCol, endRow: 4, endCol: startCol + 1 },
+					active: { row: 0, col: startCol }
+				})
+			const shift =
+				(startRow: number) =>
+				(sheet: number): SheetCommand => ({
+					type: "cells.shift",
+					sheet,
+					range: { startRow, startCol: 0, endRow: startRow + 9, endCol: 0 },
+					edit: "delete",
+					axis: "cols"
+				})
+			const parts = at(sales("S.B1:S.C5", SORT(1)))
+			const named = (inner: string): string =>
+				`<table:database-range table:name="Sales" table:target-range-address="S.B1:S.C5"${HEADER}>${inner}</table:database-range>`
+
+			expect(await edited(parts, shift(0))).toBe(ranges(sales("S.A1:S.B5", SORT(1))))
+			expect(await edited(parts, shift(0), off(0))).toBe("")
+			expect(await edited(parts, off(1), shift(0))).toBe("")
+			expect(await edited(parts, off(1), shift(0), off(1))).toBe(ranges(range("__Anonymous_Sheet_DB__0", "S.B1:S.C5")))
+			expect(await edited(parts, off(1), shift(5))).toBe(ranges(named(SORT(1))))
+		})
+
+		it("lets the rows and columns of a named range move once its filter was off when saved", async () => {
+			const { session, sheets } = await open(SALES)
+
+			await run(session, toggle(sheets[0] ?? 0, 1))
+
+			const first = await saved(session)
+
+			session.close()
+
+			const plain = (address: string, inner: string): string =>
+				ranges(
+					`<table:database-range table:name="Sales" table:target-range-address="${address}"${HEADER}>${inner}</table:database-range>`
+				)
+
+			for (const [command, expected] of [
+				[(sheet: number) => insert(sheet, "rows", 2), plain("S.A1:S.B6", `${SORT(1)}${SUBTOTALS(0, 1)}`)],
+				[(sheet: number) => remove(sheet, "rows", 2), plain("S.A1:S.B4", `${SORT(1)}${SUBTOTALS(0, 1)}`)],
+				[(sheet: number) => insert(sheet, "cols", 1), plain("S.A1:S.C5", `${SORT(2)}${SUBTOTALS(0, 2)}`)],
+				[(sheet: number) => remove(sheet, "cols", 0), plain("S.A1:S.A5", SORT(0))]
+			] as const) {
+				const again = await openBytes(first)
+
+				await run(again.session, command(again.sheets[0] ?? 0))
+				expect(await written(again.session)).toBe(expected)
+				again.session.close()
+			}
+		})
+
+		it("moves what a range without buttons names by position", () => {
+			const plain = (address: string, inner: string, attributes = ""): string =>
+				`<table:database-range table:name="Sales" table:target-range-address="${address}"${attributes}>${inner}</table:database-range>`
+			const at = (axis: "rows" | "cols", type: "insert" | "delete", index: number): Shifter => {
+				const same = SourceAxis.identity(1000)
+
+				return new Shifter(
+					new Map([
+						["S", { name: "S", rows: same, cols: same, [axis]: same.shifted({ axis, type, at: index, count: 1 }, axis, 1000) }]
+					])
+				)
+			}
+			const both = plain("S.A1:S.B5", `${SORT(1)}${SUBTOTALS(0, 1)}`)
+			const records = ' table:orientation="column"'
+
+			expect(movedRange(both, at("cols", "insert", 1))).toBe(plain("S.A1:S.C5", `${SORT(2)}${SUBTOTALS(0, 2)}`))
+			expect(movedRange(both, at("cols", "delete", 0))).toBe(plain("S.A1:S.A5", SORT(0)))
+			expect(movedRange(both, at("rows", "insert", 1))).toBe(plain("S.A1:S.B6", `${SORT(1)}${SUBTOTALS(0, 1)}`))
+			expect(movedRange(plain("S.A1:S.B5", SORT(2), records), at("rows", "insert", 1))).toBe(plain("S.A1:S.B6", SORT(3), records))
+			expect(movedRange(both, at("cols", "insert", 9))).toBe(both)
+			expect(
+				movedRange('<table:database-range table:name="Sales" table:target-range-address="S.A1:S.B5"/>', at("rows", "insert", 0))
+			).toBe('<table:database-range table:name="Sales" table:target-range-address="S.A2:S.B6"/>')
+		})
+
+		it("lets a named range deleted whole go", async () => {
+			expect(await edited(SALES, sheet => remove(sheet, "rows", 0, 5))).toBe("")
+		})
+
+		it("gives a new filter a name no range has", async () => {
+			const { session, sheets } = await open({
+				body: table("A", "", GRID) + table("B", "", GRID) + ranges(range("__Anonymous_Sheet_DB__1", "A.A1:A.B5"))
+			})
+
+			await run(session, toggle(sheets[1] ?? 0, 1))
+
+			expect(await written(session)).toBe(
+				ranges(range("__Anonymous_Sheet_DB__1", "A.A1:A.B5"), range("__Anonymous_Sheet_DB__0", "B.A1:B.B5"))
+			)
+			session.close()
+		})
+	})
+
+	describe("with conditions the model does not hold", () => {
+		const UNREAD = condition(1, "top values", "2")
+		const body = (filter: string, grid: string): OdsParts => ({
+			body: table("S", "", grid) + ranges(range("__Anonymous_Sheet_DB__0", "S.A1:S.C5", filter))
+		})
+		const after = (filter: string, ...commands: ((sheet: number) => SheetCommand)[]): Promise<string> =>
+			afterOn(GRID, filter, ...commands)
+		const afterOn = async (grid: string, filter: string, ...commands: ((sheet: number) => SheetCommand)[]): Promise<string> => {
+			const { session, sheets } = await open(body(filter, grid))
+
+			for (const command of commands) await run(session, command(sheets[0] ?? 0))
+
+			const text = await written(session)
+
+			session.close()
+
+			return /<table:filter[ >].*<\/table:filter>/.exec(text)?.[0] ?? ""
+		}
+
+		it("keeps them with rows and columns moved", async () => {
+			const filter = `<table:filter>${UNREAD}</table:filter>`
+
+			expect(await after(filter, sheet => insert(sheet, "rows", 2))).toBe(filter)
+			expect(await after(filter, sheet => insert(sheet, "cols", 1))).toBe(
+				`<table:filter>${condition(2, "top values", "2")}</table:filter>`
+			)
+			expect(await after(filter, sheet => remove(sheet, "cols", 1))).toBe("")
+		})
+
+		it("drops them once the filter is cleared, with no criteria or none of its rows hidden left", async () => {
+			const clear = (sheet: number): SheetCommand => ({ type: "filter.clear", sheet, row: 0, col: 0 })
+			const only = `<table:filter>${UNREAD}</table:filter>`
+			const hidden = GRID.replace(
+				"<table:table-row table:number-rows-repeated",
+				'<table:table-row table:visibility="filter" table:number-rows-repeated'
+			)
+
+			expect(await after(and(condition(0, "=", "1"), UNREAD), clear)).toBe("")
+			expect(await afterOn(hidden, only, sheet => insert(sheet, "rows", 2))).toBe(only)
+			expect(await afterOn(hidden, only, clear)).toBe("")
+
+			const hide =
+				(row: number) =>
+				(sheet: number): SheetCommand => ({
+					type: "axis.hide",
+					sheet,
+					axis: "rows",
+					spans: [{ start: row, end: row }],
+					hidden: true
+				})
+
+			// Rows hidden by hand since, one of the filter's own among them.
+			expect(await afterOn(hidden, only, hide(4))).toBe(only)
+			expect(await afterOn(hidden, only, clear, hide(4))).toBe("")
+			expect(await afterOn(hidden, only, clear, hide(2))).toBe("")
+			expect(
+				await afterOn(
+					hidden,
+					only,
+					sheet => insert(sheet, "rows", 2),
+					sheet => remove(sheet, "rows", 1),
+					hide(4)
+				)
+			).toBe(only)
+			expect(
+				await afterOn(
+					hidden,
+					only,
+					sheet => values(sheet, 0, "1"),
+					sheet => ({ type: "filter.column", sheet, row: 0, col: 0, criteria: null })
+				)
+			).toBe("")
+		})
+
+		it("moves the cells of another sheet their values are read from", async () => {
+			const from = (source: string): string =>
+				range("Sales", "S.A1:S.C5", `<table:filter table:condition-source="cell-range"${source}>${UNREAD}</table:filter>`)
+			const address = (row: number): string => ` table:condition-source-range-address="T.A${row}:T.B${row + 1}"`
+			const parts = { body: table("S", "", GRID) + table("T", "", GRID) + ranges(from(address(1))) }
+			const moved = await open(parts)
+
+			await run(moved.session, insert(moved.sheets[1] ?? 0, "rows", 0))
+			expect(await written(moved.session)).toBe(ranges(from(address(2))))
+			moved.session.close()
+
+			const deleted = await open(parts)
+
+			await run(deleted.session, { type: "sheet.delete", sheet: deleted.sheets[1] ?? 0 })
+			expect(await written(deleted.session)).toBe(ranges(from("")))
+			deleted.session.close()
+		})
+
+		it("moves the cells their values are read from", async () => {
+			const from = (row: number): string =>
+				`<table:filter table:condition-source="cell-range" table:condition-source-range-address="S.D${row}:S.D${row + 1}">${UNREAD}</table:filter>`
+
+			expect(await after(from(1), sheet => insert(sheet, "rows", 0))).toBe(from(2))
+			expect(await after(from(1), sheet => remove(sheet, "rows", 0, 2))).toBe(
+				`<table:filter table:condition-source="cell-range">${UNREAD}</table:filter>`
+			)
+		})
+
+		it("keeps those joined by and on other columns when one column's change", async () => {
+			const read = condition(0, "=", "1")
+
+			expect(await after(and(read, UNREAD), sheet => values(sheet, 0, "x"))).toBe(and(condition(0, "=", "x"), UNREAD))
+			expect(await after(and(read, UNREAD), sheet => values(sheet, 1, "2"))).toBe(and(read, condition(1, "=", "2")))
+			expect(
+				await after(
+					and(read, UNREAD),
+					sheet => values(sheet, 2, "c"),
+					sheet => insert(sheet, "cols", 0)
+				)
+			).toBe(and(read, condition(2, "=", "c"), UNREAD))
+		})
+
+		it("keeps nested ones while none is deleted", async () => {
+			const either = (a: number, b: number): string =>
+				`<table:filter-or>${condition(a, "=", "a")}${condition(b, "=", "b")}</table:filter-or>`
+
+			expect(await after(and(condition(0, "=", "1"), either(1, 2)), sheet => insert(sheet, "cols", 1))).toBe(
+				and(condition(0, "=", "1"), either(2, 3))
+			)
+			expect(await after(and(condition(0, "=", "1"), either(1, 2)), sheet => remove(sheet, "cols", 2))).toBe("")
+			expect(await after(and(condition(0, "=", "1"), either(1, 2)), sheet => values(sheet, 0, "x"))).toBe(
+				`<table:filter>${condition(0, "=", "x")}</table:filter>`
+			)
+
+			// A group of and inside one of and, which the reader takes for nested too.
+			const inner = `<table:filter-and>${condition(1, "=", "1")}${UNREAD}</table:filter-and>`
+
+			expect(await after(and(condition(0, "=", "1"), inner), sheet => values(sheet, 2, "c"))).toBe(
+				`<table:filter>${condition(2, "=", "c")}</table:filter>`
+			)
+		})
+	})
+})
+
+describe("ODS tables without rows", () => {
+	const FORMS: readonly (readonly [string, string])[] = [
+		["closed in its own tag", '<table:table table:name="Empty"/>'],
+		["empty", '<table:table table:name="Empty"></table:table>'],
+		["of columns only", '<table:table table:name="Empty"><table:table-column table:number-columns-repeated="3"/></table:table>']
+	]
+	const EDITS: readonly (readonly [string, (data: number, empty: number) => SheetCommand])[] = [
+		["a cell of the other sheet", data => set(data, 0, 0, "9")],
+		["a cell of its own", (_, empty) => set(empty, 1, 1, "9")],
+		["a rename", (_, empty) => ({ type: "sheet.rename", sheet: empty, name: "T" })],
+		["a rename of the other sheet", data => ({ type: "sheet.rename", sheet: data, name: "T" })],
+		["a tab colour", (_, empty) => ({ type: "sheet.tabColor", sheet: empty, color: 0xff0000 })],
+		["a move", (_, empty) => ({ type: "sheet.move", sheet: empty, to: 0 })],
+		["hiding", (_, empty) => ({ type: "sheet.state", sheet: empty, state: "hidden" })],
+		["protection", (_, empty) => ({ type: "sheet.protect", sheet: empty, allows: ["selectLockedCells", "insertRows"] })],
+		["a new sheet", () => ({ type: "sheet.add", index: 2, name: "New" })],
+		["the other sheet deleted", data => ({ type: "sheet.delete", sheet: data })],
+		["its own deletion", (_, empty) => ({ type: "sheet.delete", sheet: empty })]
+	]
+
+	for (const [form, markup] of FORMS)
+		it.each(EDITS)(`saves %s with one ${form}`, async (_, command) => {
+			const { session, sheets } = await open({ body: table("S", "", GRID) + markup })
+
+			await run(session, command(sheets[0] ?? 0, sheets[1] ?? 0))
+
+			// The save's own proof compares every sheet read back with the model.
+			await saved(session)
+			session.close()
+		})
 })

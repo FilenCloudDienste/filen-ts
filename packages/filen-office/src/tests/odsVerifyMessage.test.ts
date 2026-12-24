@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "../core/opc/index"
+import * as reader from "../core/ods/open"
 import { verifyOds } from "../core/ods/verify"
+import { MAX_WORKBOOK_CELLS } from "../core/sheet/cellBudget"
+import { workbookReadLimits } from "../core/xlsx/read/limits"
 import { odsBytes, odsDocument, openOdsFixture, table } from "./odsFixtures"
+
+vi.mock(import("../core/ods/open"), { spy: true })
 
 // A save the verification refuses answers a message hosts log: it names where and what kind of difference, never
 // what a cell holds; the two sides are on detail.
@@ -81,5 +86,19 @@ describe("an ODS verification refusal", () => {
 
 		expect(proof.message).toBe("References kept outside the cells read back otherwise")
 		expect(proof.detail).toContain(OTHER)
+	})
+})
+
+describe("an ODS verification", () => {
+	it("reads the save back with the most cells any platform opens, whatever the workbook was opened with", async () => {
+		const body = { body: table("Sheet1", row("<table:table-cell/>")) }
+		const document = odsDocument(await openOdsFixture(body))
+
+		await document.readyAllSheets()
+		vi.mocked(reader.openOds).mockClear()
+
+		expect(await verifyOds(document, bytesSource(odsBytes(body)))).toEqual({ ok: true })
+		expect(reader.openOds).toHaveBeenCalledOnce()
+		expect(vi.mocked(reader.openOds).mock.lastCall?.[1]?.readLimits).toEqual(workbookReadLimits(MAX_WORKBOOK_CELLS))
 	})
 })

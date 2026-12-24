@@ -5,6 +5,8 @@ import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../sheet/protocol"
 import { cellName } from "../sheet/refs/cellRef"
 import { XlsxDocument } from "../xlsx/edit/document"
 import { ColFlag, RowFlag, type XlsxSheetModel } from "../xlsx/model/types"
+import { MAX_WORKBOOK_CELLS } from "../sheet/cellBudget"
+import { workbookReadLimits } from "../xlsx/read/limits"
 import { openOds } from "./open"
 import { sameContent, Value } from "./write/cells"
 import { sameShown } from "./write/dataStyle"
@@ -16,7 +18,7 @@ import { currentConditions, sameConditions } from "./write/conditions"
 import { sameView } from "./write/settings"
 import { printRanges } from "./write/content"
 import { odsSource } from "./source"
-import { cellPrint, unheldDifference } from "./unheld"
+import { cellPrint, unheldDifference, type UnheldItem } from "./unheld"
 import { sourceTableOf } from "./workbook"
 import type { SheetStyles } from "../sheet/style/resolve"
 import { runSliced, type SliceClock } from "../slicing"
@@ -260,9 +262,16 @@ export async function verifyOds(
 	// Shapes' end cells the save placed anew (shapeEndKey).
 	shapeEnds?: ReadonlySet<string>,
 	// Sheets whose conditional formats the save wrote anew.
-	conditionsWritten?: ReadonlySet<number>
+	conditionsWritten?: ReadonlySet<number>,
+	// Database ranges the save left without their filter, as the source has them: the model holds them no more.
+	keptRanges: readonly UnheldItem[] = []
 ): Promise<OdsProof> {
-	const opened = await openOds(written, { ...(inflate !== undefined && { inflate }), ...(clock !== undefined && { slicing: clock }) })
+	const opened = await openOds(written, {
+		// The save's own bytes, of a model already held: whatever the platform's budget, or that the edits outgrew it.
+		readLimits: workbookReadLimits(MAX_WORKBOOK_CELLS),
+		...(inflate !== undefined && { inflate }),
+		...(clock !== undefined && { slicing: clock })
+	})
 
 	if (!opened.ok) return { ok: false, message: `The save does not open: ${opened.reason}`, detail: opened.message }
 
@@ -362,7 +371,7 @@ export async function verifyOds(
 	if (sourceA !== undefined && sourceB !== undefined) {
 		const stale = unheldDifference(
 			document.workbook,
-			sourceA,
+			{ tables: sourceA.tables, unheld: { ...sourceA.unheld, items: [...sourceA.unheld.items, ...keptRanges] } },
 			sourceB,
 			(sheet, row, col) =>
 				cellPrint(document.workbook.sheets.find(entry => entry.name === sheet)?.model, document.workbook.sharedStrings, row, col),
