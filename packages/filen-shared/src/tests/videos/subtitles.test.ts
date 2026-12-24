@@ -22,26 +22,12 @@ import {
 	subtitleFormatFromExtension,
 	type CueStore
 } from "@filen/shared/videos"
+import { rng } from "./mulberry32"
 
 function mustParse(store: CueStore | null): CueStore {
 	expect(store).not.toBeNull()
 
 	return store as CueStore
-}
-
-function seeded(seed: number): () => number {
-	let state = seed >>> 0
-
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0
-
-		let t = state
-
-		t = Math.imul(t ^ (t >>> 15), t | 1)
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-	}
 }
 
 describe("parseSubtitleTimestamp", () => {
@@ -258,7 +244,7 @@ describe("cue store", () => {
 	})
 
 	it("never has more than MAX_CONCURRENT_CUES active, and shows every kept cue from its start", () => {
-		const random = seeded(11)
+		const random = rng(11)
 
 		for (let round = 0; round < 20; round++) {
 			const b = new CueBuilder()
@@ -283,7 +269,7 @@ describe("cue store", () => {
 	})
 
 	it("stays bounded and fast when MAX_SUBTITLE_CUES cues all overlap", () => {
-		const random = seeded(3)
+		const random = rng(3)
 
 		for (const shape of ["same start", "random"] as const) {
 			const b = new CueBuilder()
@@ -310,7 +296,7 @@ describe("cue store", () => {
 	})
 
 	it("finds the same active cues as a full scan, over runs that ended and runs that didn't", () => {
-		const random = seeded(7)
+		const random = rng(7)
 
 		for (let round = 0; round < 20; round++) {
 			const b = new CueBuilder()
@@ -839,7 +825,7 @@ describe("robustness", () => {
 	]
 
 	it("never throws on random token soup", () => {
-		const rand = seeded(1234)
+		const rand = rng(1234)
 
 		for (let round = 0; round < 400; round++) {
 			let input = ""
@@ -856,7 +842,7 @@ describe("robustness", () => {
 	})
 
 	it("never throws on random bytes-as-text", () => {
-		const rand = seeded(99)
+		const rand = rng(99)
 
 		for (let round = 0; round < 100; round++) {
 			let input = ""

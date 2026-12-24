@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { SheetRange } from "../core/sheet/protocol"
 import { arrayRangeOwners, arrayRangesOverlap, insideArrayRanges } from "../core/xlsx/edit/cells"
+import { rng } from "./mulberry32"
 
 // The range holding each written cell, by a scan of every range per cell.
 function scanOwners(ranges: readonly SheetRange[], rows: ArrayLike<number>, cols: ArrayLike<number>, skip?: Uint8Array): number[] {
@@ -14,20 +15,9 @@ function scanOwners(ranges: readonly SheetRange[], rows: ArrayLike<number>, cols
 	})
 }
 
-// A deterministic pseudo-random sequence, so a failure reproduces.
-function random(seed: number): () => number {
-	let state = seed
-
-	return () => {
-		state = (state * 1103515245 + 12345) % 2147483648
-
-		return state / 2147483648
-	}
-}
-
 describe("arrayRangeOwners", () => {
 	it("matches a scan for tall, wide, square and single-cell ranges, duplicates, misses and skipped cells", () => {
-		const next = random(7)
+		const next = rng(7)
 		// Separate ranges: a grid of 8 x 8 blocks, each holding one range of a random shape inside it.
 		const ranges: SheetRange[] = []
 
@@ -129,7 +119,7 @@ describe("overlapping array ranges", () => {
 	})
 
 	it("matches a pairwise check and a scan for random ranges that may overlap", () => {
-		const next = random(11)
+		const next = rng(11)
 
 		for (let round = 0; round < 40; round++) {
 			const ranges: SheetRange[] = Array.from({ length: 1 + Math.floor(next() * 12) }, () => {

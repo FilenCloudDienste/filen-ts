@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine, type EngineCell, type EngineSheet } from "../core/sheet/formula/index"
 import { engineCellFormula } from "../core/sheet/refs/formulaRefs"
+import { rng } from "./mulberry32"
 
 type Typed = string | number | boolean | null
 
@@ -29,17 +30,6 @@ function results(engine: FormulaEngine, rows: Typed[][]): Record<string, unknown
 	)
 
 	return out
-}
-
-// A seeded generator, so a failure repeats.
-function random(seed: number): () => number {
-	let state = seed
-
-	return () => {
-		state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
-
-		return state / 2_147_483_648
-	}
 }
 
 const ROWS = 80
@@ -76,7 +66,7 @@ describe("criteria functions keeping their results and ranges", () => {
 	it("give what a fresh engine gives after every edit: typed, cleared, recalculated to an error", () => {
 		const rows = sheet()
 		const engine = build(rows)
-		const next = random(7)
+		const next = rng(7)
 
 		try {
 			expect(results(engine, rows)).toEqual(results(build(rows), rows))

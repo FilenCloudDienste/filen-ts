@@ -6,14 +6,19 @@ function shared(a: string, b: string): number {
 	return Math.sign(comparePartsNumeric(getNameParts(a), getNameParts(b)))
 }
 
-// Deterministic, so a failure reproduces.
+// Deterministic (mulberry32), so a failure reproduces.
 function random(seed: number): () => number {
-	let state = seed
+	let state = seed >>> 0
 
 	return () => {
-		state = (state * 1103515245 + 12345) % 2147483648
+		state = (state + 0x6d2b79f5) >>> 0
 
-		return state / 2147483648
+		let t = state
+
+		t = Math.imul(t ^ (t >>> 15), t | 1)
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
 	}
 }
 

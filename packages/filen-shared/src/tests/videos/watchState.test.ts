@@ -36,6 +36,7 @@ import {
 	type Stamp,
 	type WatchStateDoc
 } from "@filen/shared/videos"
+import { rng } from "./mulberry32"
 
 const NOW = Date.UTC(2026, 9, 9)
 const DAY = 86_400_000
@@ -88,22 +89,6 @@ function parsed(value: unknown) {
 	}
 
 	return result
-}
-
-// Small seeded PRNG (mulberry32) so property runs are reproducible.
-function prng(seed: number): () => number {
-	let state = seed >>> 0
-
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0
-
-		let t = state
-
-		t = Math.imul(t ^ (t >>> 15), t | 1)
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-	}
 }
 
 describe("hybrid logical clock", () => {
@@ -445,7 +430,7 @@ describe("parseWatchState", () => {
 	})
 
 	it("survives random garbage", () => {
-		const random = prng(7)
+		const random = rng(7)
 		const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)] as T
 		const garbage = (depth: number): unknown => {
 			const kind = Math.floor(random() * (depth > 3 ? 5 : 7))
@@ -673,7 +658,7 @@ describe("mergeWatchState", () => {
 	})
 
 	describe("properties over seeded random documents", () => {
-		const random = prng(0x5eed)
+		const random = rng(0x5eed)
 		const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)] as T
 		const STAMPS = [1, 2, 3, 5, 8]
 		const DEVICES = ["a", "b", "c"]
@@ -1305,7 +1290,7 @@ describe("register writes", () => {
 	})
 
 	it("produces only registers the parser accepts, whatever the inputs", () => {
-		const random = prng(99)
+		const random = rng(99)
 		const HOSTILE = [
 			Number.NaN,
 			Infinity,
@@ -1894,7 +1879,7 @@ describe("compactWatchState", () => {
 	})
 
 	it("converges when replicas that finish, rewatch and unmark videos compact in any order", () => {
-		const random = prng(7)
+		const random = rng(7)
 		const limits = {
 			limitBytes: 1500,
 			hardLimitBytes: 3000
@@ -2242,7 +2227,7 @@ describe("compactWatchState", () => {
 	})
 
 	it("converges across replicas flushing in any order and settles without oscillating", () => {
-		const random = prng(42)
+		const random = rng(42)
 		const limits = {
 			limitBytes: 1500,
 			hardLimitBytes: 3000

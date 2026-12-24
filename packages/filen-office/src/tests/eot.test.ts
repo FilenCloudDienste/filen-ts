@@ -6,6 +6,7 @@ import { ctfToTtf, decodeEot, decodeMtx, embeddedFontData, isEot, lzcompDecompre
 import { FontError } from "../core/fonts/errors"
 import { readSfnt } from "../core/fonts/sfnt"
 import { corpusFonts } from "./embeddedFontFixtures"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 
 const ARIMO = join(import.meta.dirname, "..", "..", "assets", "fonts", "arimo", "Arimo-Regular.ttf.gz")
@@ -365,26 +366,45 @@ describe("Embedded OpenType", () => {
 	})
 
 	it("ends on hostile compressed bytes with a typed refusal", () => {
-		let seed = 7
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
+		const draw = rng(7)
+		// Random bytes. A block's length field is its 24 bits after the run-length flag: left random, nearly every block
+		// is refused for its size or ends early, so most rounds clear its high bits and mask its third byte.
+		const hostile = (size: number, whole: boolean, mask: number): Uint8Array => {
+			const block = Uint8Array.from({ length: size }, () => Math.floor(draw() * 256))
 
-			return seed & 255
-		}
-
-		for (let k = 0; k < 50; k++) {
-			const block = Uint8Array.from({ length: 64 + k * 13 }, random)
-
-			try {
-				lzcompDecompress(block, 3, 100_000, 1 << 20)
-			} catch (error) {
-				expect(error).toBeInstanceOf(FontError)
+			if (!whole) {
+				block[0] = (block[0] ?? 0) & 0x80
+				block[1] = 0
+				block[2] = (block[2] ?? 0) & mask
 			}
 
-			const mtx = concat(bytes(3, 0, 0x10, 0, 0, 0, 30, 0, 0, 50), Uint8Array.from({ length: 80 }, random))
+			return block
+		}
+		let decoded = 0
+		let tooLarge = 0
+
+		for (let k = 0; k < 50; k++) {
+			const whole = k % 5 === 0
+
+			try {
+				lzcompDecompress(hostile(64 + k * 13, whole, 0xff), 3, 100_000, 1 << 20)
+				decoded++
+			} catch (error) {
+				expect(error).toBeInstanceOf(FontError)
+
+				if (error instanceof FontError && error.code === "tooLarge") tooLarge++
+			}
+
+			// Three blocks, short enough that some fonts decode all of them and reach the font behind.
+			const blocks = [20, 20, 40].map(size => hostile(size, whole, 0x0f))
+			const mtx = concat(bytes(3, 0, 0x10, 0, 0, 0, 30, 0, 0, 50), ...blocks)
 
 			expect(() => decodeMtx(mtx)).toThrow(FontError)
 		}
+
+		// The bytes got past the size check, and were refused by it too.
+		expect(decoded).toBeGreaterThan(0)
+		expect(tooLarge).toBeGreaterThan(0)
 	})
 })
 

@@ -14,6 +14,7 @@ import { chordIdentity, codeOfToken, parseCombo, usCharacterOf, type Chord } fro
 import { DOCX_KEYS, docxKeyBindings, docxKeyDefault, docxKeyFor, type KeyLike } from "../core/docx/paged/keys"
 import { NUMBERING_PART, RICH, STYLES_PART, sessionOf } from "./docxEditFixtures"
 import { p } from "./docxSynthetic"
+import { rng } from "./mulberry32"
 
 const STYLES = STYLES_PART(
 	'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
@@ -459,12 +460,8 @@ describe("docx editor commands", () => {
 	it("counts an extended selection the same as a fresh one", async () => {
 		const session = await sessionOf(RICH)
 		const size = session.state.doc.content.size
-		let seed = 7
-		const next = (n: number): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed % n
-		}
+		const draw = rng(7)
+		const next = (n: number): number => Math.floor(draw() * n)
 
 		for (let round = 0; round < 60; round++) {
 			const state = session.state

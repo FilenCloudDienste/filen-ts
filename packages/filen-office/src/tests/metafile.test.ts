@@ -26,6 +26,7 @@ import {
 	wmfFontParams,
 	wmfTextParams
 } from "./metafileFixtures"
+import { rng } from "./mulberry32"
 
 function close(actual: ArrayLike<number>, expected: readonly number[], digits: number = 2): void {
 	expect(Array.from(actual).map(value => Number(value.toFixed(digits)))).toEqual(expected.map(value => Number(value.toFixed(digits))))
@@ -452,12 +453,7 @@ describe("metafile robustness", () => {
 				.plus([plusFill(0xff112233)])
 				.build()
 		]
-		let seed = 12345
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed / 0x7fffffff
-		}
+		const random = rng(12345)
 
 		for (const source of sources) {
 			for (let cut = 0; cut < source.length; cut += 7) expect(() => convertMetafile(source.subarray(0, cut))).not.toThrow()

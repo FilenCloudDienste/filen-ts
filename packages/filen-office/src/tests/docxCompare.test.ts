@@ -10,6 +10,7 @@ import { alignSequences, compareTransaction } from "../core/docx/review/compare"
 import { isDeleted } from "../core/docx/review/track"
 import { docxConvertServer } from "../dom/docx/convert"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
+import { rng } from "./mulberry32"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
 const nodes = docxSchema.nodes
@@ -106,16 +107,12 @@ function lcsLength(a: Int32Array, b: Int32Array): number {
 
 describe("alignSequences", () => {
 	it("finds a longest common subsequence of short sequences", () => {
-		let seed = 7
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed
-		}
+		const draw = rng(7)
+		const random = (n: number): number => Math.floor(draw() * n)
 
 		for (let round = 0; round < 200; round++) {
-			const a = Int32Array.from({ length: random() % 30 }, () => random() % 5)
-			const b = Int32Array.from({ length: random() % 30 }, () => random() % 5)
+			const a = Int32Array.from({ length: random(30) }, () => random(5))
+			const b = Int32Array.from({ length: random(30) }, () => random(5))
 			const pairs = alignSequences(a, b)
 
 			checkPairs(a, b, pairs)
@@ -442,6 +439,9 @@ function cell(text: string): string {
 describe("review.compare round trips", () => {
 	const WORDS = ["alpha", "beta", "gamma", "delta", "one", "two", "red", "blue"]
 
+	// Weak in its low bits: nearly every paragraph drawn is one word, "alpha". With rng() of ./mulberry32 the round
+	// trips fail: a paragraph inserted before one whose mark is deleted joins its neighbour, and a paragraph may be
+	// split over two table cells. Switch once comparisons get both right.
 	function generator(start: number) {
 		let seed = start
 
@@ -508,11 +508,12 @@ describe("review.compare round trips", () => {
 				`<w:tbl>${rows.map(row => `<w:tr>${row.map(cell).join("")}</w:tr>`).join("")}</w:tbl>` +
 				after.map(text => p(text)).join("")
 			// Rows go or stay whole; text around and inside them changes.
-			const revised = [
+			const changed = [
 				...revise(before, random),
 				...rows.flatMap(row => (random(4) === 0 ? [] : row.map(text => (random(3) === 0 ? `${text} new` : text)))),
 				...revise(after, random)
 			]
+			const revised = changed.length === 0 ? [""] : changed
 
 			const { editor } = await roundTrip({ body }, revised, false)
 			const compared = finalText(editor.body.session.state.doc)

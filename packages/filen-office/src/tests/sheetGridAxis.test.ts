@@ -4,6 +4,7 @@ import { axisPositions } from "../core/xlsx/drawings/geometry"
 import { axisEntry, createGridAxis, shownIndex } from "../react/sheet/axis"
 import { MAX_SCROLL_PX, SCROLL_MARGIN_PX, domExtent, toDom, toVirtual } from "../react/sheet/scroll"
 import { bodyTotal, edgeAt, gridView, hitAxis, leadReveal, paneScreen, revealOffset, screenOf } from "../react/sheet/view"
+import { rng } from "./mulberry32"
 
 // The grid's geometry: axes over sparse size exceptions, scaled scrolling past the browsers' element-size caps, and
 // the panes of one scroll position.
@@ -61,12 +62,7 @@ function layout(rows: SheetAxisLayout, cols: SheetAxisLayout, pane: SheetLayout[
 
 describe("grid axes", () => {
 	it("answers offsets, sizes and hit positions as walking every index does, hidden and resized ones included", () => {
-		let seed = 7
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) % 2 ** 31
-
-			return seed / 2 ** 31
-		}
+		const random = rng(7)
 
 		for (let round = 0; round < 40; round++) {
 			const count = 1 + Math.floor(random() * 300)
@@ -114,12 +110,7 @@ describe("grid axes", () => {
 	})
 
 	it("answers runs of alike indices as walking every index does, a drag's overrides cutting into them", () => {
-		let seed = 11
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) % 2 ** 31
-
-			return seed / 2 ** 31
-		}
+		const random = rng(11)
 
 		for (let round = 0; round < 60; round++) {
 			const count = 1 + Math.floor(random() * 300)

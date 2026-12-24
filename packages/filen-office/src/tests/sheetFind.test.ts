@@ -2,6 +2,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { findMatcher, foldText } from "../core/sheet/find/match"
 import { CellFlag, type SheetQueryResult, type SheetSessionApi } from "../core/sheet/protocol"
+import { rng } from "./mulberry32"
 import { buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 import { openAnnotated } from "./sheetNotesFixtures"
@@ -95,12 +96,8 @@ describe("find matching", () => {
 
 	it("agrees with a reference reading of the wildcards on random patterns and texts", () => {
 		const letters = "ab*?~"
-		let seed = 7
-		const random = (n: number): number => {
-			seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
-
-			return seed % n
-		}
+		const draw = rng(7)
+		const random = (n: number): number => Math.floor(draw() * n)
 		const pick = (length: number, from: string): string => Array.from({ length }, () => from.charAt(random(from.length))).join("")
 		// The reference: the pattern as a regular expression (test-only; the matcher itself never builds one).
 		const reference = (pattern: string, whole: boolean): RegExp => {

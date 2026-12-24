@@ -12,6 +12,7 @@ import {
 } from "@filen/office/core/fonts"
 import { ASSETS, bundledFaceTable, readManifest } from "../scripts/fontTables"
 import { buildSfnt, sfntFromWoff2 } from "../scripts/woff2Tables"
+import { rng } from "./mulberry32"
 
 function asset(file: string): Uint8Array {
 	return new Uint8Array(readFileSync(`${ASSETS}${file}`))
@@ -391,12 +392,7 @@ describe("malformed fonts", () => {
 
 	it("never fails with anything but a FontError on truncated or damaged real fonts", () => {
 		const original = sfntOf("carlito/Carlito-Regular.woff2")
-		let seed = 1
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed / 0x7fffffff
-		}
+		const random = rng(1)
 
 		const exercise = (bytes: Uint8Array): void => {
 			try {

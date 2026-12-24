@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest"
 import { parse, HTMLElement, TextNode } from "node-html-better-parser"
 import { checklistParser, decodeHtmlEntities, parseChecklistOrBlank } from "@filen/shared"
 import { budget } from "@filen/shared/tooling/testBudget"
+import { rng } from "./videos/mulberry32"
 
 // The rows node-html-better-parser itself reads from the note as stored, on notes it reads quickly.
 function asStored(html: string): [boolean, string][] {
@@ -326,13 +327,7 @@ describe("ChecklistParser — rows read as node-html-better-parser reads the not
 			"<ol>",
 			"</div>"
 		]
-		let seed = 1
-
-		function random(): number {
-			seed = (seed * 1103515245 + 12345) % 2147483648
-
-			return seed / 2147483648
-		}
+		const random = rng(1)
 
 		for (let note = 0; note < 2000; note++) {
 			let html = ""

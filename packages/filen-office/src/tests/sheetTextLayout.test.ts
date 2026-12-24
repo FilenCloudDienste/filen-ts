@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { SheetRenderStyle } from "../core/sheet/protocol"
 import { layoutText, TextMeasurer, type LayoutOptions, type TextLine } from "../react/sheet/paint/text"
+import { rng } from "./mulberry32"
 import { RecordingCanvas, fontPx } from "./sheetGridCanvas"
 
 // Widths that differ per character, so a break point cannot be guessed from a count.
@@ -80,12 +81,8 @@ describe("sheet text layout of a word longer than the line", () => {
 		for (const text of others) measurer.width(font, text)
 
 		// Pseudo-random letters, so no line's text repeats another's.
-		let seed = 1
-		const word = Array.from({ length: 32767 }, () => {
-			seed = (seed * 1103515245 + 12345) % 2147483648
-
-			return String.fromCharCode(97 + (seed % 26))
-		}).join("")
+		const draw = rng(1)
+		const word = Array.from({ length: 32767 }, () => String.fromCharCode(97 + Math.floor(draw() * 26))).join("")
 		const before = canvas.measured
 		const lines = layoutText(measurer, word, null, STYLE, options(120))
 		const calls = canvas.measured - before

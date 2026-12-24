@@ -9,6 +9,7 @@ import {
 	sortNoteHistory
 } from "@filen/shared"
 import { budget } from "@filen/shared/tooling/testBudget"
+import { rng } from "./videos/mulberry32"
 
 vi.mock("node-html-better-parser", async importOriginal => {
 	const actual = await importOriginal<typeof import("node-html-better-parser")>()
@@ -355,12 +356,8 @@ describe("createNotePreviewFromContentText matches the whole-segment preview", (
 	})
 
 	it("random markup mixes", () => {
-		let seed = 42
-		const next = (max: number) => {
-			seed = (seed * 1103515245 + 12345) % 2147483648
-
-			return seed % max
-		}
+		const draw = rng(42)
+		const next = (max: number) => Math.floor(draw() * max)
 		const pieces = [
 			"<p>",
 			"</p>",

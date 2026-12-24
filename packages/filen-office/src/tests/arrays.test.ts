@@ -1,21 +1,12 @@
 import { describe, expect, it } from "vitest"
 import { appendAll, fromCharCodes, fromCodePoints, maxOf, minOf, spliceAll } from "../core/arrays"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 
 // The helpers for content-sized input do what the spread call they replace does, and take more items than a call
 // takes arguments.
 
 const MANY = 300_000
-
-function random(seed: number): () => number {
-	let state = seed
-
-	return () => {
-		state = (state * 1_103_515_245 + 12_345) >>> 0
-
-		return state / 0x1_0000_0000
-	}
-}
 
 describe("appendAll", () => {
 	it("appends in order, more items than a call takes", () => {
@@ -42,7 +33,7 @@ describe("appendAll onto itself", () => {
 
 describe("spliceAll", () => {
 	it("is splice with the items spread, for any start and count", () => {
-		const next = random(7)
+		const next = rng(7)
 
 		for (let run = 0; run < 2000; run++) {
 			const length = Math.floor(next() * 8)

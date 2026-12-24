@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { movedShapes } from "../core/presentation/edit/changes"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 
 // The length of a longest common subsequence, by the full table (small inputs only).
@@ -54,13 +55,8 @@ describe("movedShapes", () => {
 	})
 
 	it("moves as few shapes as a longest common subsequence allows", () => {
-		let seed = 7
-
-		const random = (limit: number): number => {
-			seed = (seed * 1103515245 + 12345) % 2147483648
-
-			return seed % limit
-		}
+		const draw = rng(7)
+		const random = (limit: number): number => Math.floor(draw() * limit)
 
 		for (let round = 0; round < 300; round++) {
 			const saved = Array.from({ length: random(30) }, (_, i) => i + 1)

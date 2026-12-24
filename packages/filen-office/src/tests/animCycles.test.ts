@@ -3,6 +3,7 @@ import type { TimeCondition, TimeNode } from "../core/anim/model"
 import { compile, instantiate } from "../core/anim/timegraph"
 import { PresentationError } from "../core/presentation/model"
 import { BUDGETS, TimingBuilder, animatedSlide, layersOf, shape } from "./animFixtures"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 
 // Node conditions (tn begin/end references) that form a cycle: SMIL 3.0 §5.4.5 ignores the change notice that reaches
@@ -139,13 +140,7 @@ describe("timegraph node-condition cycles", () => {
 	})
 
 	it("plays or refuses random begin/end reference graphs, never overflowing or running on", { timeout: budget(120_000) }, () => {
-		let seed = 0x5eed
-
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed / 0x7fffffff
-		}
+		const random = rng(0x5eed)
 		const pick = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length)] as T
 		let worst = 0
 		const outcomes = new Map<string, number>()

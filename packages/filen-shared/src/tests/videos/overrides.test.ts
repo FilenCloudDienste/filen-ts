@@ -15,6 +15,7 @@ import {
 	type LibraryScanInput
 } from "@filen/shared/videos"
 import { fixtureInput, summarize, type FixtureRoot } from "./libraryFixture"
+import { rng } from "./mulberry32"
 
 function corrected(
 	roots: readonly FixtureRoot[],
@@ -297,7 +298,7 @@ describe("applyLibraryOverrides: corrections against the classification", () => 
 				.sort()
 		}
 		const expected = grouping()
-		let seed = 7
+		const draw = rng(7)
 
 		for (let round = 0; round < 12; round++) {
 			const shuffled = (input: LibraryScanInput): LibraryScanInput => {
@@ -306,8 +307,7 @@ describe("applyLibraryOverrides: corrections against the classification", () => 
 
 				for (const list of [files, dirs] as unknown[][]) {
 					for (let i = list.length - 1; i > 0; i--) {
-						seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
-						const j = seed % (i + 1)
+						const j = Math.floor(draw() * (i + 1))
 						const swap = list[i]
 
 						list[i] = list[j]

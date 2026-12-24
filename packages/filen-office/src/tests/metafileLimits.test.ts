@@ -10,6 +10,7 @@ import { convertSvm } from "../core/metafile/svm"
 import { CORPUS_DIR as CORPUS } from "./corpusDir"
 import { ByteWriter, EmfBuilder, WmfBuilder, plusHeader, plusRecord } from "./metafileFixtures"
 import { liveHeapNow } from "./liveHeap"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 
 // Adversarial input: each case must end quickly with bounded memory (playback stops at a limit and keeps
@@ -365,12 +366,7 @@ function seeds(): Uint8Array[] {
 describe.skipIf(!existsSync(CORPUS))("metafile fuzzing over corpus seeds", () => {
 	it("converts mutated corpus metafiles without failing, quickly and within memory", { timeout: budget(600_000) }, () => {
 		const corpus = seeds()
-		let seed = 99
-		const random = (): number => {
-			seed = (seed * 1103515245 + 12345) & 0x7fffffff
-
-			return seed / 0x7fffffff
-		}
+		const random = rng(99)
 		const failures: string[] = []
 		let worst = 0
 		let worstHeap = 0

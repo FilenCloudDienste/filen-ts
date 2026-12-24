@@ -3,6 +3,7 @@ import type { Touch } from "../core/presentation/edit/apply"
 import { DeckHistory, opBytesOf, touchKey, type Fingerprint } from "../core/presentation/edit/history"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef } from "../core/presentation/model"
+import { rng } from "./mulberry32"
 import { budget, cpuMs } from "./timing"
 import { editDeck, editHarness } from "./presentationEditFixtures"
 
@@ -134,12 +135,8 @@ describe("deck history dirty bytes", () => {
 	})
 
 	it("returns to zero after random edits, undos and saves are undone back to the save", () => {
-		let seed = 7
-		const random = (n: number): number => {
-			seed = (seed * 1103515245 + 12345) % 2147483648
-
-			return seed % n
-		}
+		const draw = rng(7)
+		const random = (n: number): number => Math.floor(draw() * n)
 
 		for (let run = 0; run < 50; run++) {
 			const toy = new Toy()

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { comparePdfText, PDF_COMPARE_MAX_CHANGES, PDF_COMPARE_SNIPPET_CHARS } from "../../core/pdfedit/compare"
+import { rng } from "../mulberry32"
 
 const words = (text: string): number => (text.length === 0 ? 0 : text.split(" ").length)
 
@@ -70,12 +71,7 @@ describe("comparePdfText", () => {
 	})
 
 	it("keeps every word once: kept words plus removed are the old text, plus added the new", () => {
-		let seed = 7
-		const random = (): number => {
-			seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
-
-			return seed / 2_147_483_648
-		}
+		const random = rng(7)
 
 		for (let round = 0; round < 200; round++) {
 			const vocabulary = 2 + Math.floor(random() * 12)
