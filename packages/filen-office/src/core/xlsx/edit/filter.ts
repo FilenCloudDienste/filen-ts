@@ -468,12 +468,20 @@ function readValue(document: XlsxDocument, model: XlsxSheetModel, row: number, c
 	out.text = ""
 	out.pending = false
 
-	if (kind === CellKind.EMPTY && store.formula(slot) >= 0) {
-		const shown = document.shownResults.get(model.id)?.get(cellKeyOf(row, col))
+	const formula = store.formula(slot) >= 0
+	const shown = formula ? document.shownResults.get(model.id)?.get(cellKeyOf(row, col)) : undefined
 
-		if (shown === undefined || shown.value === null) {
+	if (formula && kind === CellKind.EMPTY && (shown === undefined || shown.value === null)) {
+		out.type = SortType.BLANK
+		out.pending = true
+
+		return out
+	}
+
+	// A result the file does not store, or one calculated again on open, shown in place of the file's.
+	if (shown !== undefined && (kind === CellKind.EMPTY || shown.recalculated === true)) {
+		if (shown.value === null) {
 			out.type = SortType.BLANK
-			out.pending = true
 
 			return out
 		}

@@ -5,6 +5,7 @@ import { Relationships, type Relationship } from "../../opc/relationships"
 import { sliceClock, type Slicing } from "../../slicing"
 import type { SheetId, SheetRefusal } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
+import { reportNameLooks } from "../../sheet/cf/xlsx"
 import { renameSheetInFormula } from "../../sheet/refs/formulaRefs"
 import { XmlEditor, decodeUtf8, encodeUtf8, parseXml, utf8Part } from "../../xml/index"
 import { ChangeLog } from "../model/changes"
@@ -844,6 +845,7 @@ export async function duplicateSheet(
 
 		document.structureChanged()
 		sink.sheets()
+		reportNameLooks(document, sink)
 	}
 	// The copy put into the live engine in place where the workbook's order has it, its cells and names given: what that
 	// recalculates elsewhere (INDIRECT naming it, 3-D spans across it) logged the first time an engine did, put back from
@@ -911,6 +913,7 @@ export async function duplicateSheet(
 
 			reportLogged(log, sink, "content")
 			sink.sheets()
+			reportNameLooks(document, sink)
 		},
 		redo: async sink => {
 			forward(sink)

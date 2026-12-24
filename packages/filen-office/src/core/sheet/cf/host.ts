@@ -1,8 +1,11 @@
-import type { SheetId, SheetRange } from "../protocol"
+import type { SheetId, SheetLocale, SheetRange } from "../protocol"
 import type { SheetReadContext } from "../registry"
 import type { SheetStore } from "../../xlsx/model/store"
 import { CellKind, FormulaKind, SLOT_BLOCK, type XlsxSheetModel } from "../../xlsx/model/types"
 import { cellKeyOf } from "../../xlsx/edit/history"
+import { EN_US_LOCALE, textNumberParser } from "../input/locale"
+import { textDateParser } from "../formula/textDates"
+import type { NumFmtLocale } from "../numfmt/locale"
 import { dateSerial, isoSerial } from "../numfmt/date"
 import { sliceClock } from "../../slicing"
 import type { XlsxDocument } from "../../xlsx/edit/document"
@@ -92,7 +95,8 @@ async function buildEngine(context: SheetReadContext<XlsxDocument>): Promise<voi
 	else engineFailures.delete(document)
 }
 
-// A model's cell value at a slot, or of a formula cell whose result the session shows without storing it.
+// A model's cell value at a slot as the session shows it: of a formula cell also a result it does not store, and one
+// calculated again on open in place of the file's (XlsxDocument shownValue).
 export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: number, col: number, slot: number): Scalar {
 	const store = model.store as SheetStore
 	const block = store.blocks[Math.floor(slot / SLOT_BLOCK)]
@@ -102,6 +106,13 @@ export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: nu
 
 	const kind = (block.kinds[at] ?? 0) as CellKind
 	const value = block.values[at] ?? 0
+
+	if ((block.formulas?.[at] ?? -1) >= 0) {
+		const shown = document.shownResults.get(model.id)?.get(cellKeyOf(row, col))
+
+		if (shown !== undefined && (kind === CellKind.EMPTY || shown.recalculated === true))
+			return shown.error && shown.value !== null ? FormulaError.of(String(shown.value)) : shown.value
+	}
 
 	switch (kind) {
 		case CellKind.NUMBER:
@@ -120,21 +131,51 @@ export function slotValue(document: XlsxDocument, model: XlsxSheetModel, row: nu
 
 			return Number.isNaN(serial) ? text : serial
 		}
-		default: {
-			if ((block.formulas?.[at] ?? -1) < 0) return null
+		default:
+			return null
+	}
+}
 
-			const shown = document.shownResults.get(model.id)?.get(cellKeyOf(row, col))
+// Text as a number where a formula needs one, as the workbook's engine reads it in the locale (formula/functions/plugin.ts
+// adjustToExcel): a number, then a date or time (one without a year in the clock's).
+export function textNumbers(
+	locale: SheetLocale = EN_US_LOCALE,
+	clock: () => number = Date.now,
+	date1904 = false
+): (text: string) => number | null {
+	const number = textNumberParser(locale)
+	const dateTime = textDateParser(locale, clock)
 
-			if (shown === undefined || shown.value === null) return null
-			if (shown.error) return FormulaError.of(String(shown.value))
+	return text => {
+		const read = number(text)
 
-			return shown.value
-		}
+		if (read !== undefined) return read
+		// Words, most of what a column of text holds.
+		if (!/\d/u.test(text)) return null
+
+		const parts = dateTime(text)
+
+		if (parts === undefined) return null
+
+		const time = "hours" in parts ? (parts.hours * 3600 + parts.minutes * 60 + parts.seconds) / 86_400 : 0
+
+		if (!("year" in parts)) return time
+
+		// The day Excel's 1900 system alone has.
+		if (parts.year === 1900 && parts.month === 2 && parts.day === 29) return date1904 ? null : 60 + time
+
+		const serial = dateSerial(parts.year, parts.month, parts.day, date1904)
+
+		return serial < 0 ? null : serial + time
 	}
 }
 
 export class DocumentFormulaHost implements FormulaHost {
 	private readonly document: XlsxDocument
+	// The reading of text (numberOfText) in the locale it was made for.
+	private texts: { readonly locale: SheetLocale | undefined; readonly read: (text: string) => number | null } | null = null
+	// Set while a tile is built (FormulaHost.refused).
+	refused: Set<string> | undefined
 
 	constructor(document: XlsxDocument) {
 		this.document = document
@@ -146,6 +187,34 @@ export class DocumentFormulaHost implements FormulaHost {
 
 	get openDocument(): boolean {
 		return this.document.workbook.format === "ods"
+	}
+
+	get numberOfText(): (text: string) => number | null {
+		const { locale } = this.document.settings
+
+		if (this.texts === null || this.texts.locale !== locale) {
+			const shown = this.numFmtLocale
+
+			// The month names shown, which an OpenDocument session's settings leave out (XlsxDocument entrySettings).
+			this.texts = {
+				locale,
+				read: textNumbers(
+					locale === undefined || shown === undefined ? locale : { ...locale, numFmt: shown },
+					() => this.clock(),
+					this.document.date1904
+				)
+			}
+		}
+
+		return this.texts.read
+	}
+
+	get numFmtLocale(): NumFmtLocale | undefined {
+		return this.document.numFmtLocale
+	}
+
+	private clock(): number {
+		return this.document.settings.clock?.() ?? Date.now()
 	}
 
 	// A sheet that is not parsed yet cannot be read (its rules wait for it: SheetFeature.ready).
@@ -217,7 +286,7 @@ export class DocumentFormulaHost implements FormulaHost {
 
 	// The session's clock, in local time as Excel's TODAY() is.
 	now(): number {
-		const ms = this.document.settings.clock?.() ?? Date.now()
+		const ms = this.clock()
 		const local = ms - new Date(ms).getTimezoneOffset() * 60_000
 
 		return dateSerial(1970, 1, 1, this.document.date1904) + local / DAY_MS

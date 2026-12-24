@@ -291,6 +291,31 @@ const FRUIT: Fixture = {
 }
 
 describe("filter commands", () => {
+	it("judges a volatile formula on the result the cell shows, not the one the file stores", async () => {
+		const row = (r: number, value: number, stored: number): string =>
+			`<row r="${String(r)}"><c r="A${String(r)}"><v>${String(value)}</v></c><c r="B${String(r)}"><f>A${String(r)}+0*TODAY()</f><v>${String(stored)}</v></c></row>`
+		const { session, info } = await open({
+			sheets: [
+				{
+					name: "Data",
+					body: `<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>${row(2, -4, 3)}${row(3, 5, -2)}${row(4, -20, -20)}</sheetData><autoFilter ref="A1:B4"/>`
+				}
+			]
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+
+		ok(
+			await session.command({
+				type: "filter.column",
+				sheet,
+				row: 0,
+				col: 1,
+				criteria: { kind: "custom", and: true, conditions: [{ operator: "lessThan", value: "0" }] }
+			})
+		)
+		expect(hiddenRows(await session.layout(sheet))).toEqual([2])
+	})
+
 	it("puts a filter on a range, hides the rows a column's criteria fail, and takes it all back", async () => {
 		const opened = await open(FRUIT)
 		const sheet = opened.info.sheets[0]!.id

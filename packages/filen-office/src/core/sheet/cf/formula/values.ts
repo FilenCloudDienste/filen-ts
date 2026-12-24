@@ -62,19 +62,25 @@ export interface FormulaRef {
 	readonly endCol: number
 }
 
-export interface FormulaArray {
-	readonly kind: "array"
+export interface ArrayShape {
 	readonly rows: number
 	readonly cols: number
-	// Row-major: the cells of the top-left `stored` rows and columns (all of them without `stored`).
+	// The top-left part an array stores (all of it without `stored`). A reference's array holds what the sheet holds; every
+	// cell past it is `fill` (blank, or what an operation made of a blank), so a whole column costs what it holds.
+	readonly stored?: { readonly rows: number; readonly cols: number } | undefined
+}
+
+export interface FormulaArray extends ArrayShape {
+	readonly kind: "array"
+	// Row-major: the cells of the stored part.
 	readonly values: readonly Scalar[]
-	// A reference's array holds what the sheet holds; every cell past it is `fill` (blank, or what an operation made
-	// of a blank), so a whole column costs what it holds.
-	readonly stored?: { readonly rows: number; readonly cols: number }
-	readonly fill?: Scalar
+	readonly fill?: Scalar | undefined
 }
 
 export type FormulaValue = Scalar | FormulaRef | FormulaArray
+
+// The most cells one array stores.
+export const MAX_ARRAY_CELLS = 1_000_000
 
 // A formula the evaluator cannot calculate as Excel would (a function it lacks, a structured reference, a name it
 // cannot resolve to something it reads): the rule is not applied, never guessed.
@@ -82,6 +88,14 @@ export class Unsupported extends Error {
 	constructor(what: string) {
 		super(`Not calculated here: ${what}`)
 		this.name = "Unsupported"
+	}
+}
+
+// A formula whose functions read ranges too often (FormulaEvaluator.walked): the workbook's engine is not asked either.
+export class TooMuchWork extends Unsupported {
+	constructor() {
+		super("a formula that reads ranges too often")
+		this.name = "TooMuchWork"
 	}
 }
 
@@ -101,11 +115,11 @@ export function refCols(ref: FormulaRef): number {
 	return ref.endCol - ref.startCol + 1
 }
 
-export function storedRows(array: FormulaArray): number {
+export function storedRows(array: ArrayShape): number {
 	return array.stored?.rows ?? array.rows
 }
 
-export function storedCols(array: FormulaArray): number {
+export function storedCols(array: ArrayShape): number {
 	return array.stored?.cols ?? array.cols
 }
 
@@ -118,6 +132,41 @@ export function arrayAt(array: FormulaArray, row: number, col: number): Scalar {
 	if (array.stored === undefined) return array.values[row * array.cols + col] ?? null
 
 	return row < array.stored.rows && col < array.stored.cols ? (array.values[row * array.stored.cols + col] ?? null) : (array.fill ?? null)
+}
+
+// An array calculated from others when its cells are asked for. Of a rule's result only the top-left cell is, which `top`
+// calculates alone: COUNTIF($A$1:$A$9,A1:A9)>1 costs a cell what COUNTIF($A$1:$A$9,A1)>1 does.
+export class DerivedArray implements FormulaArray {
+	readonly kind = "array"
+	readonly rows: number
+	readonly cols: number
+	readonly stored: ArrayShape["stored"]
+	private readonly top: () => Scalar
+	private readonly all: () => { readonly values: readonly Scalar[]; readonly fill?: Scalar }
+	private topValue: Scalar | undefined
+	private held: { readonly values: readonly Scalar[]; readonly fill?: Scalar } | undefined
+
+	constructor({ rows, cols, stored }: ArrayShape, top: () => Scalar, all: DerivedArray["all"]) {
+		this.rows = rows
+		this.cols = cols
+		this.stored = stored
+		this.top = top
+		this.all = all
+	}
+
+	get first(): Scalar {
+		if (this.topValue === undefined) this.topValue = this.held === undefined ? this.top() : arrayAt(this, 0, 0)
+
+		return this.topValue
+	}
+
+	get values(): readonly Scalar[] {
+		return (this.held ??= this.all()).values
+	}
+
+	get fill(): Scalar | undefined {
+		return this.stored === undefined ? undefined : (this.held ??= this.all()).fill
+	}
 }
 
 // Every cell of an array, row-major; Unsupported past `max` cells.
@@ -133,8 +182,15 @@ export function denseValues(array: FormulaArray, max: number): readonly Scalar[]
 }
 
 // Excel's own text of a number: up to 15 significant digits, no exponent between 1e-9 and 1e15 (what "&" and
-// the text functions see; support.microsoft.com "Excel specifications and limits": 15 digits of precision).
-export function numberText(value: number): string {
+// the text functions see; support.microsoft.com "Excel specifications and limits": 15 digits of precision), with
+// `decimal` for its decimal point.
+export function numberText(value: number, decimal = "."): string {
+	const text = pointText(value)
+
+	return decimal === "." ? text : text.replace(".", decimal)
+}
+
+function pointText(value: number): string {
 	if (value === 0) return "0"
 	if (!Number.isFinite(value)) return "#NUM!"
 
@@ -156,19 +212,20 @@ export function numberText(value: number): string {
 	return `${trimmed}E${power < 0 ? "-" : "+"}${String(Math.abs(power)).padStart(2, "0")}`
 }
 
-// A value as text (the text functions' and "&"'s view). Errors pass through.
-export function toText(value: Scalar): string | FormulaError {
+// A value as text (the text functions' and "&"'s view), a number with `decimal` for its decimal point. Errors pass through.
+export function toText(value: Scalar, decimal = "."): string | FormulaError {
 	if (value instanceof FormulaError) return value
 	if (value === null) return ""
 	if (typeof value === "boolean") return value ? "TRUE" : "FALSE"
-	if (typeof value === "number") return numberText(value)
+	if (typeof value === "number") return numberText(value, decimal)
 
 	return value
 }
 
 const NUMERIC = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*%?\s*$/u
 
-// Text read as a number where arithmetic needs one ("5" + 1); dates and times typed as text are not read here.
+// Text read as a plain number, in no locale. Grouped numbers, dates and times held as text are read where a formula needs
+// a number alone (FormulaHost.numberOfText).
 export function textNumber(text: string): number | null {
 	if (!NUMERIC.test(text)) return null
 
@@ -206,6 +263,10 @@ export function toBoolean(value: Scalar): boolean | FormulaError {
 	return FormulaError.VALUE
 }
 
+// Text in the order the workbook's engine has it (its collatorFromConfig, as formula/formulaEngine.ts configures it):
+// without case, an accented letter beside its own.
+const COLLATOR = new Intl.Collator("en", { sensitivity: "accent", caseFirst: "lower", ignorePunctuation: false })
+
 function typeRank(value: number | string | boolean): number {
 	return typeof value === "number" ? 0 : typeof value === "string" ? 1 : 2
 }
@@ -230,7 +291,17 @@ export function compareValues(a: Exclude<Scalar, FormulaError>, b: Exclude<Scala
 	const x = (left as string).toUpperCase()
 	const y = (right as string).toUpperCase()
 
-	return x === y ? 0 : x < y ? -1 : 1
+	if (x === y) return 0
+
+	// Texts the collation cannot tell apart (composed and decomposed accents) still differ.
+	return COLLATOR.compare(left as string, right as string) || (x < y ? -1 : 1)
+}
+
+// Whether compareValues finds two values equal, no text's order told for it.
+export function equalValues(a: Exclude<Scalar, FormulaError>, b: Exclude<Scalar, FormulaError>): boolean {
+	if (typeof a === "string" && typeof b === "string") return a === b || a.toUpperCase() === b.toUpperCase()
+
+	return compareValues(a, b) === 0
 }
 
 // Two numbers compared to Excel's precision, 15 significant digits ("Excel specifications and limits"), so 0.1+0.2

@@ -1,4 +1,5 @@
 import { partKey } from "../../opc/partNames"
+import { reportNameLooks } from "../../sheet/cf/xlsx"
 import { SHEET_MAX_COLS, type SheetColorInput, type SheetId, type SheetState } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetHandled } from "../../sheet/registry"
 import { ChangeLog } from "../model/changes"
@@ -202,7 +203,7 @@ async function inPlace(
 	return document.syncEngine(before, all, log, sink, moved, store)
 }
 
-function reportPlan(plan: RefPlan, sink: SheetChangeSink, log: CellLog): void {
+function reportPlan(document: XlsxDocument, plan: RefPlan, sink: SheetChangeSink, log: CellLog): void {
 	for (const [sheet] of plan.formulaCells) {
 		const bounds = cellBounds(planCellsOf(plan, sheet))
 
@@ -211,6 +212,7 @@ function reportPlan(plan: RefPlan, sink: SheetChangeSink, log: CellLog): void {
 
 	reportLogged(log, sink, "content")
 	sink.sheets()
+	reportNameLooks(document, sink)
 }
 
 // The tab shown after the sheet at `index` goes or hides: the next visible one, else the one before.
@@ -316,7 +318,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 	// logs it.
 	let logged = document.engine !== null
 
-	reportPlan(plan, changes, log)
+	reportPlan(document, plan, changes, log)
 
 	return {
 		bytes: plan.bytes + log.bytes,
@@ -355,7 +357,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 				!logged,
 				worksheet ? new Map([[sheet, document.sheetCells(sheet)]]) : new Map()
 			)
-			reportPlan(plan, sink, log)
+			reportPlan(document, plan, sink, log)
 		},
 		redo: async sink => {
 			forward()
@@ -368,7 +370,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 				logged = true
 			}
 
-			reportPlan(plan, sink, log)
+			reportPlan(document, plan, sink, log)
 		}
 	}
 }
@@ -421,7 +423,7 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 	if (await inPlace(document, plan, namesBefore, log, changes, moved, true)) log.seal((s, r, c) => document.state(s, r, c))
 	else if (plan.formulaCells.size > 0 || names.size > 0) await rebuildEngine(document, plan, names, log, changes)
 
-	reportPlan(plan, changes, log)
+	reportPlan(document, plan, changes, log)
 
 	return {
 		bytes: plan.bytes + log.bytes,
@@ -430,14 +432,14 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 			order("before")
 			plan.revert()
 			await inPlace(document, plan, namesAfter, null, sink, moved, false)
-			reportPlan(plan, sink, log)
+			reportPlan(document, plan, sink, log)
 		},
 		redo: async sink => {
 			plan.apply()
 			order("after")
 			log.restore(document.restoreCell, "after")
 			await inPlace(document, plan, namesBefore, null, sink, moved, false)
-			reportPlan(plan, sink, log)
+			reportPlan(document, plan, sink, log)
 		}
 	}
 }

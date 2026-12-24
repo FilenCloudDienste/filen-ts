@@ -1,4 +1,15 @@
-import { CellFlag, TILE_COLS, TILE_ROWS, type SheetBorderLine, type SheetId, type SheetRange, type SheetRenderStyle } from "../protocol"
+import {
+	CellFlag,
+	SHEET_MAX_COLS,
+	SHEET_MAX_ROWS,
+	TILE_COLS,
+	TILE_ROWS,
+	type SheetBorderLine,
+	type SheetId,
+	type SheetLocale,
+	type SheetRange,
+	type SheetRenderStyle
+} from "../protocol"
 import { defineSheetFeature, type SheetChangeSink, type SheetReadContext, type SheetTileBuilder } from "../registry"
 import { runSliced, sliceClock, type Slicing } from "../../slicing"
 import { formatNumberInto, formatTextInto, numFmt, NumFmtOutput, type NumFmtOptions } from "../numfmt/format"
@@ -59,9 +70,15 @@ interface DocumentState {
 	readonly formats: SectionCache<SheetConditionalFormats | null>
 	// Each sheet's formats as last built: their statistics stand in for the ones an edit rewrote until those are read.
 	readonly last: Map<SheetId, SheetConditionalFormats>
+	// The locale the rules' kept results were calculated in: text dates and numbers read in it.
+	locale: SheetLocale | undefined
+	// What was too much work for a tile (FormulaHost.refused) at a version of the workbook.
+	refused: { readonly version: number; readonly formulas: Set<string> }
 }
 
 const states = new WeakMap<XlsxDocument, DocumentState>()
+
+const WHOLE_SHEET: SheetRange = { startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }
 
 function stateOf(document: XlsxDocument): DocumentState {
 	let state = states.get(document)
@@ -72,6 +89,8 @@ function stateOf(document: XlsxDocument): DocumentState {
 		const created: DocumentState = {
 			host,
 			last,
+			locale: document.settings.locale,
+			refused: { version: -1, formulas: new Set() },
 			formats: new SectionCache(["conditionalFormatting", "extLst"], ([sections = [], ext = []], model) => {
 				const blocks = readConditionalFormats(sections, ext.length === 0 ? null : ext.join(""), document.workbook.styles.dxfs)
 
@@ -97,6 +116,15 @@ function stateOf(document: XlsxDocument): DocumentState {
 
 		state = created
 		states.set(document, created)
+	}
+
+	const { locale } = document.settings
+
+	if (state.locale !== locale) {
+		state.locale = locale
+		state.formats.forEach(formats => {
+			for (const rule of formats?.rulesOn(WHOLE_SHEET) ?? []) rule.constants = []
+		})
 	}
 
 	return state
@@ -159,8 +187,9 @@ export function lookFill(document: XlsxDocument, look: CfLook): number | null | 
 	return style.fill ?? null
 }
 
-// Every sheet's rules that may read a defined name, reported to be drawn again: a name changed where no cell reads it
-// changes no cell. Rules of sheets not shown yet are read with the names as they then are.
+// Every sheet's rules that may read a defined name or a sheet named in text (INDIRECT), reported to be drawn again: a
+// name changed where no cell reads it, or a sheet added, deleted, copied or renamed, changes no cell. Rules of sheets not
+// shown yet are read with the names as they then are.
 export function reportNameLooks(document: XlsxDocument, changes: SheetChangeSink): void {
 	states.get(document)?.formats.forEach((formats, sheet) => {
 		for (const range of formats?.lookRanges(rule => rule.reads === null) ?? []) changes.look(sheet, range)
@@ -565,19 +594,41 @@ export function conditionalTile(context: SheetReadContext<XlsxDocument>, tile: S
 	const looks = new TileLook(document, model, tile)
 	const rightToLeft = model.view.rightToLeft
 
-	formats.pass(() => {
-		for (let index = 0; index < covered.length; index++) {
-			if (covered[index] === 0) continue
+	const state = stateOf(document)
 
-			const row = range.startRow + Math.floor(index / TILE_COLS)
-			const col = range.startCol + (index % TILE_COLS)
-			const slot = store.locate(row, col)
-			const value = slot < 0 ? null : slotValue(document, model, row, col, slot)
-			const look = formats.look(rules, covers, index, value, row, col, looks.rgb, rightToLeft)
+	if (state.refused.version !== context.version) state.refused = { version: context.version, formulas: new Set() }
 
-			if (look !== null) looks.apply(row, col, value, look)
-		}
-	})
+	const { host, refused } = state
+	const found: { readonly row: number; readonly col: number; readonly value: Scalar; readonly look: CfLook }[] = []
+	let known: number
+
+	host.refused = refused.formulas
+
+	try {
+		// Again without a formula given up on part of the way: its rule is on none of the tile's cells, not on some.
+		do {
+			known = refused.formulas.size
+			found.length = 0
+
+			formats.pass(() => {
+				for (let index = 0; index < covered.length && refused.formulas.size === known; index++) {
+					if (covered[index] === 0) continue
+
+					const row = range.startRow + Math.floor(index / TILE_COLS)
+					const col = range.startCol + (index % TILE_COLS)
+					const slot = store.locate(row, col)
+					const value = slot < 0 ? null : slotValue(document, model, row, col, slot)
+					const look = formats.look(rules, covers, index, value, row, col, looks.rgb, rightToLeft)
+
+					if (look !== null) found.push({ row, col, value, look })
+				}
+			})
+		} while (refused.formulas.size > known)
+	} finally {
+		host.refused = undefined
+	}
+
+	for (const { row, col, value, look } of found) looks.apply(row, col, value, look)
 
 	looks.layers.finish(tile)
 }

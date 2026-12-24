@@ -661,6 +661,9 @@ function listItems(document: XlsxDocument, sheet: SheetId, range: string | null)
 
 	try {
 		value = new FormulaEvaluator(hostOf(document)).calculate(formulaOf(range), { sheet, anchorRow: 0, anchorCol: 0, row: 0, col: 0 })
+
+		// An array's cells are calculated when first read.
+		if (isArray(value)) arrayAt(value, 0, 0)
 	} catch {
 		return []
 	}

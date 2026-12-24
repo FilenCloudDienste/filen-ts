@@ -1,7 +1,7 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../protocol"
 import { columnIndex } from "../../refs/cellRef"
 import { CELL, COLUMN, ROW, isWordChar, readWord } from "../../refs/scan"
-import { FormulaError, Unsupported, type Scalar } from "./values"
+import { FormulaError, Unsupported, type FormulaValue, type Scalar } from "./values"
 
 // A rule's formula (as the file stores it: en-US syntax, "," between arguments, no "=") read into a tree once,
 // then evaluated for every cell of the rule's range. A reference keeps its relative parts as written: evaluated
@@ -34,6 +34,8 @@ export type FormulaNode =
 	| { readonly kind: "binary"; readonly op: BinaryOperator; readonly left: FormulaNode; readonly right: FormulaNode }
 	// An omitted argument (IF(A1,,1)).
 	| { readonly kind: "missing" }
+	// An argument evaluated already, handed on to a function (functions.ts lifted); never parsed.
+	| { readonly kind: "given"; readonly value: FormulaValue }
 
 export type BinaryOperator = "+" | "-" | "*" | "/" | "^" | "&" | "=" | "<>" | "<" | ">" | "<=" | ">=" | ":"
 

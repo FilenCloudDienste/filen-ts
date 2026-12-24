@@ -1,23 +1,30 @@
-import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../protocol"
+import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, TILE_COLS, TILE_ROWS, type SheetId } from "../../protocol"
 import { sheetFunction } from "../../functions/catalogue"
+import type { NumFmtLocale } from "../../numfmt/locale"
 import { isOpenDocumentCall } from "../../refs/formulaRefs"
 import type { EntryCell } from "../engine"
-import { FUNCTIONS, power, refKey, type FunctionContext } from "./functions"
+import { FUNCTIONS, power, refKey, type FunctionContext, type SheetFunction } from "./functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./syntax"
 import {
+	DerivedArray,
 	FormulaError,
+	MAX_ARRAY_CELLS,
+	TooMuchWork,
 	Unsupported,
 	arrayAt,
 	compareNumbers,
 	compareValues,
+	equalValues,
 	isArray,
 	isRef,
 	refCols,
 	refRows,
 	storedCols,
 	storedRows,
+	textNumber,
 	toNumber,
 	toText,
+	type ArrayShape,
 	type FormulaArray,
 	type FormulaRef,
 	type FormulaValue,
@@ -44,6 +51,15 @@ export interface FormulaHost {
 	today(): number
 	now(): number
 	readonly date1904: boolean
+	// Text as the number arithmetic takes it for in the workbook's locale (grouped numbers, dates and times, as the
+	// engine reads them), null for text that is none; without it only plain numbers read (values.ts textNumber).
+	readonly numberOfText?: ((text: string) => number | null) | undefined
+	// What "&", TEXT and the text functions write numbers and dates in, so that numberOfText reads them back; en-US's
+	// without it.
+	readonly numFmtLocale?: NumFmtLocale | undefined
+	// What `calculate` gave up on as too much work (walked), not tried again while it is in it: a formula on one tile. What
+	// it walks differs from tile to tile, by the cells its rule covers there and by the branches it takes.
+	readonly refused?: Set<string> | undefined
 	// Whether the workbook is an OpenDocument spreadsheet, whose own calls (isOpenDocumentCall) its engine calculates.
 	readonly openDocument?: boolean
 	// The formula (as written for the position's anchor) calculated by the workbook's own engine, where this evaluator
@@ -62,11 +78,29 @@ export interface FormulaPosition {
 	readonly col: number
 }
 
-const MAX_ARRAY_CELLS = 1_000_000
 // The most cells of arrays one pass keeps (FormulaEvaluator.pass).
 const MAX_KEPT_CELLS = 1_000_000
-// What kept holds for a use asked for once.
+// The most cells a formula's functions calculated for each cell of an array (FormulaEvaluator.lift) may walk for the cells
+// of one tile.
+const MAX_WALKED_CELLS = 10_000_000
+// The most texts whose reading as a number a pass keeps (FormulaEvaluator.numberOf).
+const MAX_KEPT_TEXTS = 200_000
+// What calculating a function for one cell of an array costs in cells walked, beside those it walks: reading its arguments
+// takes about as long, so that giving up takes a like time whatever the work is.
+const LIFTED_CELL = 10
+// What kept holds for a use asked for once, by one that named no criteria.
 const ASKED = Symbol("asked")
+// And for one whose value was past what a pass keeps.
+const REFUSED = Symbol("refused")
+
+// What kept holds for a use asked for by one set of criteria alone.
+class AskedBy {
+	readonly key: string
+
+	constructor(key: string) {
+		this.key = key
+	}
+}
 export const MAX_NAME_DEPTH = 8
 
 function wrap(value: number, size: number): number {
@@ -84,8 +118,17 @@ export class FormulaEvaluator implements FunctionContext {
 	// its cell, not held to the pass's end.
 	private made: Map<string, Map<string, unknown>> | null = null
 	private madeOf: WeakMap<object, Map<string, unknown>> | null = null
-	// The cells of the arrays a pass keeps, bounded by MAX_KEPT_CELLS.
+	// The cells of the arrays (and what else counts them: kept's `cells`) a pass keeps, bounded by MAX_KEPT_CELLS.
 	private keptCells = 0
+	// Within a pass: the texts read as numbers (numberOf).
+	private texts: Map<string, number | null> | null = null
+	lifting = false
+	// What the lifted functions of the formula under way walked for the tile's cells (walked), and of the others so far.
+	private walkedCells = 0
+	private walkedBefore = new Map<string, number>()
+	// The tile of the cell calculated last (calculate).
+	private tileRow = -1
+	private tileCol = -1
 
 	constructor(host: FormulaHost) {
 		this.host = host
@@ -99,20 +142,26 @@ export class FormulaEvaluator implements FunctionContext {
 
 		this.made = new Map()
 		this.madeOf = new WeakMap()
+		this.texts = new Map()
 		this.keptCells = 0
+		this.walkedCells = 0
+		this.walkedBefore = new Map()
 
 		try {
 			return work()
 		} finally {
 			this.made = null
 			this.madeOf = null
+			this.texts = null
 		}
 	}
 
 	// What `build` makes of `owner` (refKey of a reference, an array) for `use`, kept for the rest of a pass once a second
 	// cell asks for it (a range only one cell reads, a relative one, is never kept); undefined until then, and outside
-	// a pass.
-	kept<T>(owner: object | string, use: string, build: () => T): T | undefined {
+	// a pass. `cells`: how many cells the value holds, for one that grows with the range: past what a pass keeps it serves
+	// the cell that built it, and undefined is given from then on. `by`: who asks; asked by the same alone, it is not
+	// built (the criteria functions keep the result of a set of criteria itself).
+	kept<T>(owner: object | string, use: string, build: () => T, cells?: (value: T) => number, by?: string): T | undefined {
 		const made = this.made
 		const madeOf = this.madeOf
 
@@ -130,18 +179,48 @@ export class FormulaEvaluator implements FunctionContext {
 		const known = uses.get(use)
 
 		if (known === undefined) {
-			uses.set(use, ASKED)
+			uses.set(use, by === undefined ? ASKED : new AskedBy(by))
 
 			return undefined
 		}
 
-		if (known !== ASKED) return known as T
+		if (known === REFUSED || (known instanceof AskedBy && known.key === by)) return undefined
+		if (known !== ASKED && !(known instanceof AskedBy)) return known as T
 
 		const value = build()
+		const held = cells?.(value) ?? 0
 
-		uses.set(use, value)
+		if (this.keptCells + held > MAX_KEPT_CELLS) uses.set(use, REFUSED)
+		else {
+			this.keptCells += held
+			uses.set(use, value)
+		}
 
 		return value
+	}
+
+	// Runs `work`, a function calculated for each cell of an array, as one pass: the ranges it reads for every cell are read
+	// once (a host that substitutes a cell holds still for it too).
+	private lift<T>(work: () => T): T {
+		if (this.lifting) return work()
+
+		this.lifting = true
+
+		try {
+			return this.pass(work)
+		} finally {
+			this.lifting = false
+		}
+	}
+
+	// Counts cells a function read one by one for its result: many times over, for each cell of an array, only to a bound
+	// for all the cells of a tile (built in one turn).
+	walked(cells: number): void {
+		if (!this.lifting) return
+
+		this.walkedCells += cells
+
+		if (this.walkedCells > MAX_WALKED_CELLS) throw new TooMuchWork()
 	}
 
 	// The formula's value for one cell. Throws Unsupported when it cannot be calculated here.
@@ -161,25 +240,79 @@ export class FormulaEvaluator implements FunctionContext {
 	// A formula as written evaluated here, or by the host's engine where this evaluator cannot calculate it (a function it
 	// lacks, syntax it does not read); throws Unsupported when neither can.
 	calculate(formula: string, position: FormulaPosition): FormulaValue {
+		const tileRow = Math.floor(position.row / TILE_ROWS)
+		const tileCol = Math.floor(position.col / TILE_COLS)
+		const refused = this.host.refused
+		const onTile = (): string =>
+			[position.sheet, tileRow, tileCol, position.anchorRow, position.anchorCol].map(String).join(":") + ` ${formula}`
+
+		if (refused !== undefined && refused.size > 0 && refused.has(onTile())) throw new TooMuchWork()
+
+		// A pass over many tiles' cells (a filter's, down its column) gives up on what a tile's gives up on alone.
+		if (tileRow !== this.tileRow || tileCol !== this.tileCol) {
+			this.tileRow = tileRow
+			this.tileCol = tileCol
+			this.walkedBefore.clear()
+		}
+
+		const walkedBefore = this.walkedBefore
+		const outer = this.walkedCells
+
+		this.walkedCells = walkedBefore.get(formula) ?? 0
+
 		try {
-			return this.evaluate(formula, position)
+			const value = this.evaluate(formula, position)
+
+			// The cell the caller reads, calculated where giving up is told.
+			if (isArray(value)) this.scalar(value)
+
+			return value
 		} catch (error) {
-			if (!(error instanceof Unsupported)) throw error
+			if (error instanceof TooMuchWork) refused?.add(onTile())
+			if (!(error instanceof Unsupported) || error instanceof TooMuchWork) throw error
 
 			const value = this.host.calculate?.(formula, position)
 
 			if (value === undefined) throw error
 
 			return value
+		} finally {
+			if (this.walkedCells > 0) walkedBefore.set(formula, this.walkedCells)
+
+			this.walkedCells = outer
 		}
 	}
 
 	// The top-left scalar of a value (a reference is read).
 	scalar(value: FormulaValue): Scalar {
 		if (isRef(value)) return this.host.value(value.sheet, value.startRow, value.startCol)
-		if (isArray(value)) return arrayAt(value, 0, 0)
+		if (isArray(value)) return value instanceof DerivedArray ? value.first : arrayAt(value, 0, 0)
 
 		return value
+	}
+
+	// A value as the number arithmetic takes it for, text read in the host's locale.
+	number(value: Scalar): number | FormulaError {
+		if (typeof value !== "string") return toNumber(value)
+
+		return (this.host.numberOfText === undefined ? textNumber(value) : this.host.numberOfText(value)) ?? FormulaError.VALUE
+	}
+
+	numberOf(text: string): number | null {
+		const known = this.texts?.get(text)
+
+		if (known !== undefined) return known
+
+		const number = textNumber(text) ?? this.host.numberOfText?.(text) ?? null
+
+		if (this.texts !== null && this.texts.size < MAX_KEPT_TEXTS) this.texts.set(text, number)
+
+		return number
+	}
+
+	// A value as text, a number with the host's decimal point.
+	text(value: Scalar): string | FormulaError {
+		return toText(value, this.host.numFmtLocale?.decimal)
 	}
 
 	area(ref: AreaRef): FormulaRef {
@@ -227,12 +360,26 @@ export class FormulaEvaluator implements FunctionContext {
 		return array
 	}
 
-	private read(value: FormulaRef): FormulaArray {
+	// The shape of a value's array (array), nothing of a reference read.
+	private shape(value: FormulaValue): ArrayShape {
+		if (isArray(value)) return value
+		if (!isRef(value)) return { rows: 1, cols: 1 }
+
 		const extent = this.host.extent(value.sheet)
-		const fullRows = refRows(value)
-		const fullCols = refCols(value)
-		const rows = Math.max(0, Math.min(fullRows, extent.rows - value.startRow))
-		const cols = Math.max(0, Math.min(fullCols, extent.cols - value.startCol))
+		const rows = refRows(value)
+		const cols = refCols(value)
+		const stored = {
+			rows: Math.max(0, Math.min(rows, extent.rows - value.startRow)),
+			cols: Math.max(0, Math.min(cols, extent.cols - value.startCol))
+		}
+
+		return stored.rows === rows && stored.cols === cols ? { rows, cols } : { rows, cols, stored }
+	}
+
+	private read(value: FormulaRef): FormulaArray {
+		const shape = this.shape(value)
+		const rows = storedRows(shape)
+		const cols = storedCols(shape)
 
 		if (rows * cols > MAX_ARRAY_CELLS) throw new Unsupported("a range too large to read as an array")
 
@@ -243,9 +390,7 @@ export class FormulaEvaluator implements FunctionContext {
 				values[(row - value.startRow) * cols + (col - value.startCol)] = cell
 			})
 
-		return rows === fullRows && cols === fullCols
-			? { kind: "array", rows, cols, values }
-			: { kind: "array", rows: fullRows, cols: fullCols, values, stored: { rows, cols }, fill: null }
+		return shape.stored === undefined ? { kind: "array", ...shape, values } : { kind: "array", ...shape, values, fill: null }
 	}
 
 	node(node: FormulaNode): FormulaValue {
@@ -254,6 +399,8 @@ export class FormulaEvaluator implements FunctionContext {
 				return node.value
 			case "missing":
 				return null
+			case "given":
+				return node.value
 			case "array":
 				return { kind: "array", rows: node.rows, cols: node.cols, values: node.values }
 			case "area":
@@ -263,7 +410,7 @@ export class FormulaEvaluator implements FunctionContext {
 			case "call": {
 				const fn = FUNCTIONS.get(node.name)
 
-				if (fn !== undefined) return fn(this, node.args)
+				if (fn !== undefined) return this.call(node, fn)
 
 				// A name that is no worksheet function is #NAME? in Excel; a real one this evaluator lacks is not guessed.
 				if (sheetFunction(node.name) === undefined && !(this.host.openDocument === true && isOpenDocumentCall(node.name)))
@@ -277,20 +424,36 @@ export class FormulaEvaluator implements FunctionContext {
 				return node.op === "+"
 					? operand
 					: this.map1(operand, value => {
-							const number = toNumber(value)
+							const number = this.number(value)
 
 							return number instanceof FormulaError ? number : -number
 						})
 			}
 			case "percent":
 				return this.map1(this.node(node.operand), value => {
-					const number = toNumber(value)
+					const number = this.number(value)
 
 					return number instanceof FormulaError ? number : number / 100
 				})
 			case "binary":
 				return this.binary(node.op, node.left, node.right)
 		}
+	}
+
+	// A call's value; in a pass, one that reads nothing of the cell's own is kept.
+	private call(node: FormulaNode & { readonly kind: "call" }, fn: SheetFunction): FormulaValue {
+		if (this.made !== null && node.args.length > 0 && sameEverywhere(node)) {
+			const known = this.kept(
+				node,
+				`sheet ${String(this.position.sheet)}`,
+				() => fn(this, node.args),
+				value => (isArray(value) ? storedRows(value) * storedCols(value) : 0)
+			)
+
+			if (known !== undefined) return known
+		}
+
+		return fn(this, node.args)
 	}
 
 	private name(sheetName: string | null, name: string): FormulaValue {
@@ -343,25 +506,23 @@ export class FormulaEvaluator implements FunctionContext {
 		const left = this.node(leftNode)
 		const right = this.node(rightNode)
 
-		return this.map2(left, right, (a, b) => operate(op, a, b))
+		return this.map2(left, right, (a, b) => operate(this, op, a, b))
 	}
 
 	map1(value: FormulaValue, apply: (value: Scalar) => Scalar): FormulaValue {
 		if (!isRef(value) && !isArray(value)) return apply(value)
 		if (isRef(value) && refRows(value) === 1 && refCols(value) === 1) return apply(this.scalar(value))
 
-		const array = this.array(value)
+		return new DerivedArray(
+			this.shape(value),
+			() => apply(this.scalar(value)),
+			() => {
+				const array = this.array(value)
+				const values = array.values.map(item => apply(item))
 
-		return array.stored === undefined
-			? { kind: "array", rows: array.rows, cols: array.cols, values: array.values.map(apply) }
-			: {
-					kind: "array",
-					rows: array.rows,
-					cols: array.cols,
-					values: array.values.map(apply),
-					stored: array.stored,
-					fill: apply(array.fill ?? null)
-				}
+				return array.stored === undefined ? { values } : { values, fill: apply(array.fill ?? null) }
+			}
+		)
 	}
 
 	// Two values combined cell by cell, a single row or column repeated against the other side (array formulas).
@@ -371,55 +532,164 @@ export class FormulaEvaluator implements FunctionContext {
 
 		if (leftScalar && rightScalar) return apply(this.scalar(left), this.scalar(right))
 
-		const a = this.array(left)
-		const b = this.array(right)
-		const rows = a.rows === 1 ? b.rows : b.rows === 1 ? a.rows : Math.min(a.rows, b.rows)
-		const cols = a.cols === 1 ? b.cols : b.cols === 1 ? a.cols : Math.min(a.cols, b.cols)
-		// The part where either side holds something; past it both are their fills. A row or column repeated against a
-		// longer side differs along it, so that side is stored whole.
-		let keepRows = 0
-		let keepCols = 0
+		const shape = spread([this.shape(left), this.shape(right)])
+		const { rows, cols, stored } = shape
 
-		for (const side of [a, b]) {
-			if (side.rows === 1 && side.cols === 1) continue
+		return new DerivedArray(
+			shape,
+			() => apply(this.scalar(left), this.scalar(right)),
+			() => {
+				assertSize(shape)
 
-			keepRows = Math.max(keepRows, side.rows === 1 ? (side.cols > 1 ? rows : 1) : storedRows(side))
-			keepCols = Math.max(keepCols, side.cols === 1 ? (side.rows > 1 ? cols : 1) : storedCols(side))
+				const a = this.array(left)
+				const b = this.array(right)
+				const at = (row: number, col: number): Scalar =>
+					apply(
+						arrayAt(a, a.rows === 1 ? 0 : row, a.cols === 1 ? 0 : col),
+						arrayAt(b, b.rows === 1 ? 0 : row, b.cols === 1 ? 0 : col)
+					)
+
+				return cellsOf(rows, cols, stored, at)
+			}
+		)
+	}
+
+	// Any number of values combined as map2 combines two; `cells` is one array, filled anew for each cell. `lifts`: `apply`
+	// calculates a function.
+	mapAll(given: readonly FormulaValue[], apply: (cells: readonly Scalar[]) => Scalar, lifts = false): FormulaArray {
+		const shape = spread(given.map(value => this.shape(value)))
+		const { rows, cols, stored } = shape
+		const cells: Scalar[] = given.map(() => null)
+		const all = (): { readonly values: readonly Scalar[]; readonly fill?: Scalar } => {
+			const sides = given.map(value => this.array(value))
+
+			return cellsOf(rows, cols, stored, (row, col) => {
+				sides.forEach((side, k) => {
+					cells[k] = arrayAt(side, side.rows === 1 ? 0 : row, side.cols === 1 ? 0 : col)
+				})
+
+				return apply(cells)
+			})
 		}
 
-		keepRows = Math.min(rows, Math.max(1, keepRows))
-		keepCols = Math.min(cols, Math.max(1, keepCols))
+		return new DerivedArray(
+			shape,
+			() => {
+				given.forEach((value, k) => {
+					cells[k] = this.scalar(value)
+				})
 
-		if (keepRows * keepCols > MAX_ARRAY_CELLS) throw new Unsupported("an array too large")
+				return apply(cells)
+			},
+			() => {
+				assertSize(shape)
 
-		const values: Scalar[] = []
+				if (!lifts) return all()
 
-		for (let r = 0; r < keepRows; r++)
-			for (let c = 0; c < keepCols; c++)
-				values.push(
-					apply(arrayAt(a, a.rows === 1 ? 0 : r, a.cols === 1 ? 0 : c), arrayAt(b, b.rows === 1 ? 0 : r, b.cols === 1 ? 0 : c))
-				)
+				return this.lift(() => {
+					this.walked(storedRows(shape) * storedCols(shape) * LIFTED_CELL)
 
-		if (keepRows === rows && keepCols === cols) return { kind: "array", rows, cols, values }
-
-		// Past the kept part, each side is its fill (or its one value).
-		const fill = apply(
-			arrayAt(a, a.rows === 1 ? 0 : rows - 1, a.cols === 1 ? 0 : cols - 1),
-			arrayAt(b, b.rows === 1 ? 0 : rows - 1, b.cols === 1 ? 0 : cols - 1)
+					return all()
+				})
+			}
 		)
-
-		return { kind: "array", rows, cols, values, stored: { rows: keepRows, cols: keepCols }, fill }
 	}
 }
 
-function operate(op: string, a: Scalar, b: Scalar): Scalar {
+// An array past what one stores is not calculated, but for its top-left cell (DerivedArray).
+function assertSize(shape: ArrayShape): void {
+	if (storedRows(shape) * storedCols(shape) > MAX_ARRAY_CELLS) throw new Unsupported("an array too large")
+}
+
+// The stored cells of an array and its fill, each by `at`.
+function cellsOf(
+	rows: number,
+	cols: number,
+	stored: ArrayShape["stored"],
+	at: (row: number, col: number) => Scalar
+): { readonly values: readonly Scalar[]; readonly fill?: Scalar } {
+	const keepRows = stored?.rows ?? rows
+	const keepCols = stored?.cols ?? cols
+	const values: Scalar[] = new Array<Scalar>(keepRows * keepCols)
+
+	for (let r = 0; r < keepRows; r++) for (let c = 0; c < keepCols; c++) values[r * keepCols + c] = at(r, c)
+
+	// Past the stored part every side is its fill (or its one value).
+	return stored === undefined ? { values } : { values, fill: at(rows - 1, cols - 1) }
+}
+
+// Whether a node has one value for every cell of a sheet, told by its syntax: only absolute references, no position read.
+// A name, whose formula may change, is taken for one that has not.
+const everywhere = new WeakMap<FormulaNode, boolean>()
+
+function sameEverywhere(node: FormulaNode): boolean {
+	switch (node.kind) {
+		case "value":
+		case "missing":
+		case "array":
+			return true
+		case "area":
+			return node.ref.startRowAbs && node.ref.startColAbs && node.ref.endRowAbs && node.ref.endColAbs
+		case "unary":
+		case "percent":
+			return sameEverywhere(node.operand)
+		case "binary":
+			return sameEverywhere(node.left) && sameEverywhere(node.right)
+		case "call": {
+			let same = everywhere.get(node)
+
+			if (same === undefined) {
+				same =
+					!(node.args.length === 0 && (node.name === "ROW" || node.name === "COLUMN")) &&
+					// Its text may name a formula of relative references.
+					node.name !== "INDIRECT" &&
+					node.args.every(sameEverywhere)
+				everywhere.set(node, same)
+			}
+
+			return same
+		}
+		default:
+			return false
+	}
+}
+
+// The shape of arrays combined cell by cell, a single row or column repeated against the others, and the part of it
+// where any of them holds something: past it all are their fills. A row or column repeated against a longer side differs
+// along it, so that side is stored whole.
+function spread(sides: readonly ArrayShape[]): ArrayShape {
+	let rows = 1
+	let cols = 1
+
+	for (const side of sides) {
+		if (side.rows !== 1) rows = rows === 1 ? side.rows : Math.min(rows, side.rows)
+		if (side.cols !== 1) cols = cols === 1 ? side.cols : Math.min(cols, side.cols)
+	}
+
+	let keepRows = 0
+	let keepCols = 0
+
+	for (const side of sides) {
+		if (side.rows === 1 && side.cols === 1) continue
+
+		keepRows = Math.max(keepRows, side.rows === 1 ? (side.cols > 1 ? rows : 1) : storedRows(side))
+		keepCols = Math.max(keepCols, side.cols === 1 ? (side.rows > 1 ? cols : 1) : storedCols(side))
+	}
+
+	keepRows = Math.min(rows, Math.max(1, keepRows))
+	keepCols = Math.min(cols, Math.max(1, keepCols))
+
+	return keepRows === rows && keepCols === cols ? { rows, cols } : { rows, cols, stored: { rows: keepRows, cols: keepCols } }
+}
+
+function operate(context: FunctionContext, op: string, a: Scalar, b: Scalar): Scalar {
 	if (a instanceof FormulaError) return a
 	if (b instanceof FormulaError) return b
 
 	switch (op) {
 		case "&": {
-			const x = toText(a)
-			const y = toText(b)
+			const x = context.text(a)
+			const y = context.text(b)
 
 			if (x instanceof FormulaError) return x
 			if (y instanceof FormulaError) return y
@@ -428,9 +698,9 @@ function operate(op: string, a: Scalar, b: Scalar): Scalar {
 			return x.length + y.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : x + y
 		}
 		case "=":
-			return compareValues(a, b) === 0
+			return equalValues(a, b)
 		case "<>":
-			return compareValues(a, b) !== 0
+			return !equalValues(a, b)
 		case "<":
 			return compareValues(a, b) < 0
 		case ">":
@@ -441,8 +711,8 @@ function operate(op: string, a: Scalar, b: Scalar): Scalar {
 			return compareValues(a, b) >= 0
 	}
 
-	const x = toNumber(a)
-	const y = toNumber(b)
+	const x = context.number(a)
+	const y = context.number(b)
 
 	if (x instanceof FormulaError) return x
 	if (y instanceof FormulaError) return y

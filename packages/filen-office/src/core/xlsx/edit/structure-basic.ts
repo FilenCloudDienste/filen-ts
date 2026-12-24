@@ -10,6 +10,7 @@ import {
 	type SheetRange,
 	type SheetRefusal
 } from "../../sheet/protocol"
+import { reportNameLooks } from "../../sheet/cf/xlsx"
 import { defaultColWidth } from "../../sheet/sizes/sizes"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
 import type { AxisEdit } from "../../sheet/model/edits"
@@ -713,6 +714,7 @@ export async function addSheet(
 		}
 
 		sink.sheets()
+		reportNameLooks(document, sink)
 	}
 
 	await added(changes)
@@ -740,6 +742,7 @@ export async function addSheet(
 
 			reportLogged(log, sink, "content")
 			sink.sheets()
+			reportNameLooks(document, sink)
 		},
 		redo: async sink => {
 			workbook.changes.readdRelationship(workbook.workbookPart, relationship)
@@ -843,6 +846,7 @@ export async function renameSheet(
 		}
 
 		sink.sheets()
+		reportNameLooks(document, sink)
 	}
 
 	await apply("after", changes)

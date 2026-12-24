@@ -7,10 +7,13 @@ import { columnName } from "../../refs/cellRef"
 import type { FormulaHost, FormulaPosition } from "./evaluate"
 import { parseFormula, type FormulaNode } from "./syntax"
 import {
+	DerivedArray,
 	FormulaError,
+	MAX_ARRAY_CELLS,
 	Unsupported,
 	arrayAt,
 	compareValues,
+	equalValues,
 	denseValues,
 	isArray,
 	isRef,
@@ -19,10 +22,7 @@ import {
 	storedCols,
 	storedRows,
 	tailCells,
-	textNumber,
 	toBoolean,
-	toNumber,
-	toText,
 	type FormulaArray,
 	type FormulaRef,
 	type FormulaValue,
@@ -50,13 +50,29 @@ export interface FunctionContext {
 	scalar(value: FormulaValue): Scalar
 	array(value: FormulaValue): FormulaArray
 	// Within a pass (FormulaEvaluator.pass), what `build` makes of `owner` (refKey of a reference, an array) for `use`,
-	// once a second cell asks for it; undefined otherwise (the caller works without it).
-	kept<T>(owner: object | string, use: string, build: () => T): T | undefined
+	// once a second cell asks for it; undefined otherwise (the caller works without it). `cells`: how many cells it holds,
+	// for what grows with the range. `by`: who asks (a set of criteria): a second cell asking by the same does not count.
+	kept<T>(owner: object | string, use: string, build: () => T, cells?: (value: T) => number, by?: string): T | undefined
+	// Whether a function is calculated for each cell of an array now (mapAll's `lifts`).
+	readonly lifting: boolean
+	// Counts the cells walked for one result: Unsupported past what the cells of arrays may walk together for the cells of
+	// one tile.
+	walked(cells: number): void
+	// A value as the number arithmetic takes it for, text read in the workbook's locale.
+	number(value: Scalar): number | FormulaError
+	// Text as the number the criteria's equalities take it for, a cell's and a criterion's alike: a number as the file has
+	// it, else as the workbook's locale reads it. Null for text that is none. A pass reads each text once.
+	numberOf(text: string): number | null
+	// A value as text, a number written so that `number` reads it back.
+	text(value: Scalar): string | FormulaError
 	map1(value: FormulaValue, apply: (value: Scalar) => Scalar): FormulaValue
 	map2(left: FormulaValue, right: FormulaValue, apply: (a: Scalar, b: Scalar) => Scalar): FormulaValue
+	// Any number of values combined as map2 combines two (`cells` is one array, filled anew for each cell). `lifts`: `apply`
+	// calculates a function, which reads for all the cells what each of them reads once (FormulaEvaluator.lift).
+	mapAll(values: readonly FormulaValue[], apply: (cells: readonly Scalar[]) => Scalar, lifts?: boolean): FormulaArray
 }
 
-type Fn = (context: FunctionContext, args: readonly FormulaNode[]) => FormulaValue
+export type SheetFunction = (context: FunctionContext, args: readonly FormulaNode[]) => FormulaValue
 
 // A reference as a key of what a pass keeps of it.
 export function refKey(ref: FormulaRef): string {
@@ -80,86 +96,339 @@ function scalarArg(context: FunctionContext, args: readonly FormulaNode[], index
 function numberArg(context: FunctionContext, args: readonly FormulaNode[], index: number, fallback?: number): number | FormulaError {
 	if (fallback !== undefined && (args[index] === undefined || args[index]?.kind === "missing")) return fallback
 
-	return toNumber(scalarArg(context, args, index))
+	return context.number(scalarArg(context, args, index))
 }
 
 function textArg(context: FunctionContext, args: readonly FormulaNode[], index: number): string | FormulaError {
-	return toText(scalarArg(context, args, index))
+	return context.text(scalarArg(context, args, index))
 }
 
-// A function of one value applied to each value of an array argument.
-function unaryFn(apply: (value: Scalar) => Scalar): Fn {
-	return (context, args) => {
-		arity(args, 1, 1)
+// Whether a value is several cells.
+function several(value: FormulaValue): value is FormulaRef | FormulaArray {
+	return isRef(value) ? refRows(value) > 1 || refCols(value) > 1 : isArray(value) && (value.rows > 1 || value.cols > 1)
+}
 
-		return context.map1(arg(context, args, 0), apply)
+// Whether a node gives one value for every cell, told by its syntax: what most arguments are, asked before any is
+// evaluated.
+function single(node: FormulaNode): boolean {
+	switch (node.kind) {
+		case "value":
+		case "missing":
+			return true
+		case "area": {
+			const { ref } = node
+
+			return (
+				ref.startRow === ref.endRow &&
+				ref.startCol === ref.endCol &&
+				ref.startRowAbs === ref.endRowAbs &&
+				ref.startColAbs === ref.endColAbs
+			)
+		}
+		case "unary":
+		case "percent":
+			return single(node.operand)
+		case "binary":
+			return node.op !== ":" && single(node.left) && single(node.right)
+		default:
+			return false
 	}
 }
 
-function numberFn(apply: (value: number) => Scalar): Fn {
-	return unaryFn(value => {
-		const number = toNumber(value)
+// Which of a function's arguments, by index.
+type Which = (index: number) => boolean
 
-		return number instanceof FormulaError ? number : apply(number)
+const every: Which = () => true
+const none: Which = () => false
+const odd: Which = index => index % 2 === 1
+const evenPastFirst: Which = index => index > 0 && index % 2 === 0
+const at = (...indexes: readonly number[]): Which => {
+	return index => indexes.includes(index)
+}
+
+// A function whose arguments at `singles` take one value: given several cells there, it is calculated for each, as array
+// formulas do. Its arguments at `along`, which it applies itself to each cell of an array, then go cell by cell with
+// them; the others (a range, a table) stay whole, read once for all the cells.
+function lifted(singles: Which, fn: SheetFunction, along: Which = none): SheetFunction {
+	return (context, args) => {
+		let given: FormulaNode[] | null = null
+		let many = false
+
+		for (let index = 0; index < args.length; index++) {
+			const node = args[index]
+
+			if (node === undefined || !singles(index) || single(node)) continue
+
+			const value = context.node(node)
+
+			given ??= args.slice()
+			given[index] = { kind: "given", value }
+			many ||= several(value)
+		}
+
+		if (given === null) return fn(context, args)
+		if (!many) return fn(context, given)
+
+		const each: number[] = []
+		const values: FormulaValue[] = []
+		const nodes = given.map((node, index): FormulaNode => {
+			if (node.kind === "missing") return node
+
+			const value = context.node(node)
+
+			if (singles(index) || along(index)) {
+				each.push(index)
+				values.push(value)
+			}
+
+			return { kind: "given", value }
+		})
+
+		return context.mapAll(
+			values,
+			cells => {
+				each.forEach((index, k) => {
+					nodes[index] = { kind: "value", value: cells[k] ?? null }
+				})
+
+				return context.scalar(fn(context, nodes))
+			},
+			true
+		)
+	}
+}
+
+// IF for one condition: the branch it chooses alone is evaluated, and stays a reference when it is one. For several, each
+// cell's from both.
+function choose(context: FunctionContext, condition: FormulaValue, yes: () => FormulaValue, no: () => FormulaValue): FormulaValue {
+	if (!several(condition)) {
+		const truth = toBoolean(context.scalar(condition))
+
+		return truth instanceof FormulaError ? truth : truth ? yes() : no()
+	}
+
+	return context.mapAll([condition, yes(), no()], ([value = null, chosen = null, other = null]) => {
+		const truth = toBoolean(value)
+
+		return truth instanceof FormulaError ? truth : ((truth ? chosen : other) ?? 0)
 	})
+}
+
+// IFS from its condition at `index` on.
+function firstTrue(context: FunctionContext, args: readonly FormulaNode[], index: number): FormulaValue {
+	if (index >= args.length) return FormulaError.NA
+
+	return choose(
+		context,
+		arg(context, args, index),
+		() => arg(context, args, index + 1),
+		() => firstTrue(context, args, index + 2)
+	)
+}
+
+// ROW and COLUMN: of several rows (columns), the number of each. Of more than an array holds only the first is given.
+function numbered(first: number, count: number, rows: boolean): FormulaValue {
+	if (count === 1) return first
+	if (count > MAX_ARRAY_CELLS)
+		return new DerivedArray(
+			rows ? { rows: count, cols: 1 } : { rows: 1, cols: count },
+			() => first,
+			() => {
+				throw new Unsupported("the numbers of a whole column's rows")
+			}
+		)
+
+	const values = Array.from({ length: count }, (_, k) => first + k)
+
+	return rows ? { kind: "array", rows: count, cols: 1, values } : { kind: "array", rows: 1, cols: count, values }
+}
+
+// A function of one value applied to each value of an array argument.
+function unaryFn(apply: (value: Scalar, context: FunctionContext) => Scalar): SheetFunction {
+	return (context, args) => {
+		arity(args, 1, 1)
+
+		return context.map1(arg(context, args, 0), value => apply(value, context))
+	}
+}
+
+function numberFn(apply: (value: number) => Scalar): SheetFunction {
+	return (context, args) => {
+		arity(args, 1, 1)
+
+		return context.map1(arg(context, args, 0), value => {
+			const number = context.number(value)
+
+			return number instanceof FormulaError ? number : apply(number)
+		})
+	}
 }
 
 // --- Aggregates ---
 
+// What the aggregates need of a reference's cells, kept for a pass: the sum, count, least and greatest of its numbers,
+// how many cells hold anything, and the first error.
+interface Totals {
+	sum: number
+	count: number
+	min: number
+	max: number
+	filled: number
+	error: FormulaError | null
+}
+
+function noTotals(): Totals {
+	return { sum: 0, count: 0, min: Number.POSITIVE_INFINITY, max: Number.NEGATIVE_INFINITY, filled: 0, error: null }
+}
+
+function addNumber(totals: Totals, value: number, times: number): void {
+	totals.sum += value * times
+	totals.count += times
+
+	if (value < totals.min) totals.min = value
+	if (value > totals.max) totals.max = value
+}
+
+// The most cells of a reference read anew each time: keeping what so few hold costs more than reading them.
+const FEW_CELLS = 8
+
+function isSmall(ref: FormulaRef): boolean {
+	return refRows(ref) * refCols(ref) <= FEW_CELLS
+}
+
+function keptTotals(context: FunctionContext, ref: FormulaRef): Totals | undefined {
+	if (isSmall(ref)) return undefined
+
+	return context.kept(refKey(ref), "totals", () => {
+		const totals = noTotals()
+
+		context.host.forEach(ref, (_row, _col, cell) => {
+			if (cell !== null) totals.filled++
+			if (typeof cell === "number") addNumber(totals, cell, 1)
+			else if (cell instanceof FormulaError) totals.error ??= cell
+		})
+
+		return totals
+	})
+}
+
 // The numbers of the arguments as Excel's SUM family reads them: in a reference or array only numbers count;
-// given directly, logicals and numeric text count too. The first error stops it.
-function numbers(context: FunctionContext, args: readonly FormulaNode[], visit: (value: number) => void): FormulaError | null {
+// given directly, logicals and numeric text count too. The first error stops it. A number an array holds past what it
+// stores is given once, with how often it is there. `take`: a reference's kept totals taken in place of its numbers, or
+// refused (false).
+function numbers(
+	context: FunctionContext,
+	args: readonly FormulaNode[],
+	visit: (value: number, times: number) => void,
+	take?: (totals: Totals) => boolean
+): FormulaError | null {
 	for (const node of args) {
 		if (node.kind === "missing") continue
 
 		const value = context.node(node)
 
 		if (isRef(value)) {
+			const known = take === undefined ? undefined : keptTotals(context, value)
+
+			if (known !== undefined) {
+				if (known.error !== null) return known.error
+				if (take?.(known) === true) continue
+			}
+
 			let error: FormulaError | null = null
 
 			context.host.forEach(value, (_row, _col, cell) => {
 				if (error !== null) return
 				if (cell instanceof FormulaError) error = cell
-				else if (typeof cell === "number") visit(cell)
+				else if (typeof cell === "number") visit(cell, 1)
 			})
 
 			if (error !== null) return error
 		} else if (isArray(value)) {
 			for (const item of value.values) {
 				if (item instanceof FormulaError) return item
-				if (typeof item === "number") visit(item)
+				if (typeof item === "number") visit(item, 1)
 			}
 
 			const fill = value.fill ?? null
 			const tail = tailCells(value)
 
 			if (tail > 0 && fill instanceof FormulaError) return fill
-
-			if (tail > 0 && typeof fill === "number") {
-				if (tail > MAX_TAIL) throw new Unsupported("an array too large")
-
-				for (let i = 0; i < tail; i++) visit(fill)
-			}
+			if (tail > 0 && typeof fill === "number") visit(fill, tail)
 		} else {
-			const number = toNumber(value)
+			const number = context.number(value)
 
 			if (number instanceof FormulaError) return number
 
-			visit(number)
+			visit(number, 1)
 		}
 	}
 
 	return null
 }
 
-function collect(context: FunctionContext, args: readonly FormulaNode[]): number[] | FormulaError {
-	const list: number[] = []
-	const error = numbers(context, args, value => list.push(value))
+// The totals of the arguments' numbers. `sums`: their sum is asked for, which adds them up in their order: a range's
+// kept sum is only the running one where nothing came before it.
+function totalled(context: FunctionContext, args: readonly FormulaNode[], sums: boolean): Totals | FormulaError {
+	const totals = noTotals()
+	const error = numbers(
+		context,
+		args,
+		(value, times) => {
+			addNumber(totals, value, times)
+		},
+		known => {
+			if (sums && totals.count > 0) return false
 
-	return error ?? list
+			totals.sum += known.sum
+			totals.count += known.count
+			totals.min = Math.min(totals.min, known.min)
+			totals.max = Math.max(totals.max, known.max)
+
+			return true
+		}
+	)
+
+	return error ?? totals
 }
 
-// `keyed`: the criterion's keys (Criterion.equal, unequal), counted from the reference's kept counts in a pass.
+// The arguments' numbers, least first; one reference's or array's kept for a pass (an array's let go with it, which its
+// cells are not counted for). Not to be changed.
+function ascending(context: FunctionContext, args: readonly FormulaNode[]): readonly number[] | FormulaError {
+	const collect = (nodes: readonly FormulaNode[]): number[] | FormulaError => {
+		const list: number[] = []
+		const error = numbers(context, nodes, (value, times) => {
+			if (times > MAX_TAIL) throw new Unsupported("an array too large")
+
+			for (let k = 0; k < times; k++) list.push(value)
+		})
+
+		context.walked(list.length * SLOW_TEST)
+
+		return error ?? list.sort((a, b) => a - b)
+	}
+	const only = args.length === 1 ? args[0] : undefined
+
+	if (only === undefined || only.kind === "missing") return collect(args)
+
+	const value = context.node(only)
+	const nodes: FormulaNode[] = [{ kind: "given", value }]
+	let known: readonly number[] | FormulaError | undefined
+
+	if (isArray(value)) known = context.kept(value, "ascending", () => collect(nodes))
+	else if (isRef(value) && !isSmall(value))
+		known = context.kept(
+			refKey(value),
+			"ascending",
+			() => collect(nodes),
+			list => (list instanceof FormulaError ? 0 : list.length)
+		)
+
+	return known ?? collect(nodes)
+}
+
+// `keyed`: the criterion's keys (Criterion.equal, unequal), counted from the reference's kept counts in a pass, or its
+// order (Criterion.order), found in the kept values of its type.
 function counted(context: FunctionContext, value: FormulaValue, test: (value: Scalar) => boolean, keyed?: Criterion): number {
 	if (isRef(value)) {
 		const keys = keyed?.equal ?? keyed?.unequal
@@ -173,6 +442,10 @@ function counted(context: FunctionContext, value: FormulaValue, test: (value: Sc
 			return keyed?.equal === undefined ? refRows(value) * refCols(value) - count : count
 		}
 
+		const ordered = keyed?.order === undefined ? undefined : countOrdered(context, value, keyed.order)
+
+		if (ordered !== undefined) return ordered
+
 		let count = 0
 		let stored = 0
 
@@ -182,16 +455,20 @@ function counted(context: FunctionContext, value: FormulaValue, test: (value: Sc
 			if (test(cell)) count++
 		})
 
+		context.walked(stored * (keyed?.slow === true ? SLOW_TEST : 1))
+
 		// Blank cells the reference holds beyond the stored ones.
 		return test(null) ? count + refRows(value) * refCols(value) - stored : count
 	}
 
 	const array = context.array(value)
 
+	context.walked(array.values.length)
+
 	return array.values.filter(test).length + (tailCells(array) > 0 && test(array.fill ?? null) ? tailCells(array) : 0)
 }
 
-// The most cells past an array's stored part an aggregate visits one by one.
+// The most cells past an array's stored part a function visits one by one.
 const MAX_TAIL = 1_048_576
 
 // A vector's cells for a lookup: a blank rest past what it stores is left out (a blank never matches).
@@ -207,21 +484,81 @@ interface Criterion {
 	readonly equal?: readonly string[]
 	// A plain inequality's: it matches every cell, blanks included, but those with one of them.
 	readonly unequal?: readonly string[]
+	// An order's operator and operand: it matches values of the operand's type alone.
+	readonly order?: Order
+	// Whether a test costs more than comparing two numbers (SLOW_TEST).
+	readonly slow?: boolean
 }
+
+interface Order {
+	readonly op: string
+	readonly operand: number | string
+}
+
+// What testing a value by its text's order or a pattern, and sorting it, costs in tests of a number (walked).
+const SLOW_TEST = 5
+// What a criterion costs in cells walked, beside those it is tested on, where its function is calculated for each cell of
+// an array: reading it and finding what is kept for its range.
+const LIFTED_CRITERION = 20
 
 // The keys a stored value is counted under for the criteria's plain equalities: its type and value (text without case),
 // and text that reads as a number under that number too (a numeric criterion's text matches it).
-function equalKeys(value: Scalar, add: (key: string) => void): void {
+function equalKeys(context: FunctionContext, value: Scalar, add: (key: string) => void): void {
 	if (value instanceof FormulaError) add(`e${String(value.code)}`)
 	else if (typeof value === "number") add(`n${String(value)}`)
 	else if (typeof value === "boolean") add(`b${String(value)}`)
 	else if (typeof value === "string") {
-		const number = textNumber(value)
+		const number = context.numberOf(value)
 
 		add(`s${value.toUpperCase()}`)
 
 		if (number !== null) add(`t${String(number)}`)
 	}
+}
+
+// In a pass, how many of a reference's cells an order holds for: by binary search among its numbers or its texts, kept in
+// order once a second criterion asks.
+function countOrdered(context: FunctionContext, ref: FormulaRef, { op, operand }: Order): number | undefined {
+	if (isSmall(ref)) return undefined
+
+	const type = typeof operand
+	const values = context.kept(
+		refKey(ref),
+		`in order ${type}`,
+		() => {
+			const list: (number | string)[] = []
+
+			context.host.forEach(ref, (_row, _col, value) => {
+				if (typeof value === type) list.push(value as number | string)
+			})
+
+			return type === "number" ? (list as number[]).sort((a, b) => a - b) : list.sort(compareValues)
+		},
+		list => list.length,
+		`${op}${String(operand)}`
+	)
+
+	if (values === undefined) return undefined
+
+	const past = op === "<=" || op === ">"
+	let low = 0
+	let high = values.length
+
+	// The first value not before the operand, or past it.
+	while (low < high) {
+		const middle = (low + high) >> 1
+		const order = orderOf(values[middle] as number | string, operand)
+
+		if (past ? order <= 0 : order < 0) low = middle + 1
+		else high = middle
+	}
+
+	return op === "<" || op === "<=" ? low : values.length - low
+}
+
+// A value to an order's operand of its type.
+function orderOf(value: number | string, operand: number | string): number {
+	return typeof value === "number" && typeof operand === "number" ? value - operand : compareValues(value, operand)
 }
 
 // How many stored cells of a reference have each equality key.
@@ -232,7 +569,7 @@ function equalCounts(context: FunctionContext, ref: FormulaRef): Map<string, num
 	}
 
 	context.host.forEach(ref, (_row, _col, value) => {
-		equalKeys(value, add)
+		equalKeys(context, value, add)
 	})
 
 	return counts
@@ -244,29 +581,54 @@ function wildcard(pattern: string): WildcardMatcher | null {
 	return /[*?~]/u.test(pattern) ? wildcardMatcher(pattern, false) : null
 }
 
-export function criterion(raw: Scalar): Criterion {
+// A number's equality in the criteria: itself, and text that reads as it.
+function numberCriterion(context: FunctionContext, number: number): { matches(value: Scalar): boolean; readonly keys: readonly string[] } {
+	return {
+		matches: value => (typeof value === "string" ? context.numberOf(value) : value) === number,
+		keys: [`n${String(number)}`, `t${String(number)}`]
+	}
+}
+
+// The error a criterion names ("#N/A"); null for any other text that starts so.
+function namedError(operand: string): FormulaError | null {
+	if (!operand.startsWith("#")) return null
+
+	const error = FormulaError.of(operand)
+
+	return error.code === operand.trim().toUpperCase() ? error : null
+}
+
+function criterion(context: FunctionContext, raw: Scalar): Criterion {
+	if (context.lifting) context.walked(LIFTED_CRITERION)
+
 	if (raw instanceof FormulaError)
 		return { test: value => value instanceof FormulaError && value.code === raw.code, equal: [`e${String(raw.code)}`] }
-	if (raw === null) return { test: value => value === 0, equal: ["n0"] }
-	if (typeof raw === "number") return { test: value => typeof value === "number" && value === raw, equal: [`n${String(raw)}`] }
+
+	// A blank criterion is 0.
+	if (raw === null || typeof raw === "number") {
+		const { matches, keys } = numberCriterion(context, raw ?? 0)
+
+		return { test: matches, equal: keys }
+	}
+
 	if (typeof raw === "boolean") return { test: value => value === raw, equal: [`b${String(raw)}`] }
 
 	const match = /^(<=|>=|<>|<|>|=)?([\s\S]*)$/u.exec(raw)
 	const op = match?.[1] ?? ""
 	const operand = match?.[2] ?? ""
-	const number = textNumber(operand)
 	const upper = operand.toUpperCase()
+	const number = context.numberOf(operand)
 	const logical = upper === "TRUE" ? true : upper === "FALSE" ? false : null
-	const error = operand.startsWith("#") ? FormulaError.of(operand) : null
+	const error = namedError(operand)
 
 	if (op === "" || op === "=") {
 		if (operand === "") return { test: value => value === null || (op === "=" ? false : value === "") }
-		if (number !== null)
-			return {
-				test: value =>
-					(typeof value === "number" && value === number) || (typeof value === "string" && textNumber(value) === number),
-				equal: [`n${String(number)}`, `t${String(number)}`]
-			}
+		if (number !== null) {
+			const { matches, keys } = numberCriterion(context, number)
+
+			return { test: matches, equal: keys }
+		}
+
 		if (logical !== null) return { test: value => value === logical, equal: [`b${String(logical)}`] }
 		if (error !== null)
 			return { test: value => value instanceof FormulaError && value.code === error.code, equal: [`e${String(error.code)}`] }
@@ -275,27 +637,34 @@ export function criterion(raw: Scalar): Criterion {
 
 		if (pattern === null) return { test: value => typeof value === "string" && value.toUpperCase() === upper, equal: [`s${upper}`] }
 
-		return { test: value => typeof value === "string" && pattern.test(value, true) }
+		return { test: value => typeof value === "string" && pattern.test(value, true), slow: true }
 	}
 
 	if (op === "<>") {
 		if (operand === "") return { test: value => value !== null && value !== "" }
-		if (number !== null) return { test: value => !(typeof value === "number" && value === number), unequal: [`n${String(number)}`] }
+		if (number !== null) {
+			const { matches, keys } = numberCriterion(context, number)
+
+			return { test: value => !matches(value), unequal: keys }
+		}
+
 		if (logical !== null) return { test: value => value !== logical, unequal: [`b${String(logical)}`] }
+		if (error !== null)
+			return { test: value => !(value instanceof FormulaError && value.code === error.code), unequal: [`e${String(error.code)}`] }
 
 		const pattern = wildcard(operand)
 
 		if (pattern === null)
 			return { test: value => !(typeof value === "string" && value.toUpperCase() === upper), unequal: [`s${upper}`] }
 
-		return { test: value => !(typeof value === "string" && pattern.test(value, true)) }
+		return { test: value => !(typeof value === "string" && pattern.test(value, true)), slow: true }
 	}
 
 	const compare = (order: number): boolean => (op === "<" ? order < 0 : op === ">" ? order > 0 : op === "<=" ? order <= 0 : order >= 0)
 
-	if (number !== null) return { test: value => typeof value === "number" && compare(value - number) }
+	if (number !== null) return { test: value => typeof value === "number" && compare(value - number), order: { op, operand: number } }
 
-	return { test: value => typeof value === "string" && compare(compareValues(value, operand)) }
+	return { test: value => typeof value === "string" && compare(compareValues(value, operand)), order: { op, operand }, slow: true }
 }
 
 // One criteria pair over its range, by position in it (row-major): the stored cells that pass, and when a blank passes,
@@ -306,13 +675,23 @@ interface CriteriaPair {
 	readonly blanks: { readonly stored: ReadonlySet<number>; readonly size: number } | null
 }
 
-// The criteria pairs (range, criterion, range, criterion...), or #VALUE! when a range is no reference or differs from
-// `shape`.
-function criteriaPairs(context: FunctionContext, pairs: readonly FormulaNode[], shape: FormulaRef | null): CriteriaPair[] | FormulaError {
-	const list: CriteriaPair[] = []
+// A range and what its cells are to meet.
+interface Criteria {
+	readonly range: FormulaRef
+	readonly rows: number
+	readonly cols: number
+	readonly criterion: Criterion
+	// The criterion's value as text, its type included.
+	readonly key: string
+}
 
-	for (let k = 0; k + 1 < pairs.length; k += 2) {
-		const range = context.node(pairs[k] as FormulaNode)
+// The criteria given (range, criterion, range, criterion...), or #VALUE! when a range is no reference or differs from
+// `shape`.
+function criteriaGiven(context: FunctionContext, nodes: readonly FormulaNode[], shape: FormulaRef | null): Criteria[] | FormulaError {
+	const list: Criteria[] = []
+
+	for (let k = 0; k + 1 < nodes.length; k += 2) {
+		const range = context.node(nodes[k] as FormulaNode)
 
 		if (!isRef(range)) return FormulaError.VALUE
 
@@ -321,22 +700,140 @@ function criteriaPairs(context: FunctionContext, pairs: readonly FormulaNode[], 
 
 		if (shape !== null && (refRows(shape) !== rows || refCols(shape) !== cols)) return FormulaError.VALUE
 
-		const test = criterion(context.scalar(context.node(pairs[k + 1] as FormulaNode)))
+		const raw = context.scalar(context.node(nodes[k + 1] as FormulaNode))
+
+		list.push({
+			range,
+			rows,
+			cols,
+			criterion: criterion(context, raw),
+			key: raw instanceof FormulaError ? raw.code : JSON.stringify(raw)
+		})
+	}
+
+	return list
+}
+
+// Each criteria read over its whole range.
+function criteriaPairs(context: FunctionContext, given: readonly Criteria[]): CriteriaPair[] {
+	return given.map(({ range, rows, cols, criterion: test }) => {
 		const matches = new Set<number>()
 		const stored = test.test(null) ? new Set<number>() : null
+		let read = 0
 
 		context.host.forEach(range, (row, col, value) => {
 			const index = (row - range.startRow) * cols + (col - range.startCol)
 
+			read++
 			stored?.add(index)
 
 			if (test.test(value)) matches.add(index)
 		})
 
-		list.push({ matches, blanks: stored === null ? null : { stored, size: rows * cols } })
+		context.walked(read * (test.slow === true ? SLOW_TEST : 1))
+
+		return { matches, blanks: stored === null ? null : { stored, size: rows * cols } }
+	})
+}
+
+// Where a range's stored cells with each equality key (equalKeys) are, by position in it, ascending: a number alone where
+// there is one.
+type Positions = ReadonlyMap<string, number | readonly number[]>
+
+// `by`: the set of criteria asked for (criteriaKey), whose result alone is kept while no other is.
+function keptPositions(context: FunctionContext, { range, cols }: Criteria, by: string): Positions | undefined {
+	if (isSmall(range)) return undefined
+
+	let entries = 0
+
+	return context.kept(
+		refKey(range),
+		"positions",
+		() => {
+			const positions = new Map<string, number | number[]>()
+			let index = 0
+			const add = (key: string): void => {
+				const known = positions.get(key)
+
+				entries++
+
+				if (known === undefined) positions.set(key, index)
+				else if (typeof known === "number") positions.set(key, [known, index])
+				else known.push(index)
+			}
+
+			context.host.forEach(range, (row, col, value) => {
+				index = (row - range.startRow) * cols + (col - range.startCol)
+				equalKeys(context, value, add)
+			})
+
+			return positions
+		},
+		() => entries,
+		by
+	)
+}
+
+// The positions with any of a criterion's keys, ascending: a number's keys are held by different cells (equalKeys).
+function positionsOf(positions: Positions, keys: readonly string[]): readonly number[] {
+	const found = keys.map(key => positions.get(key) ?? []).filter(list => typeof list === "number" || list.length > 0)
+	const only = found.length === 1 ? found[0] : undefined
+
+	return typeof only === "object" ? only : found.flat().sort((a, b) => a - b)
+}
+
+// In a pass, the positions where all criteria hold, ascending: of the plain equalities whose ranges' positions are kept
+// the one with the fewest, the others tested there alone. Null when there is none.
+function keptMatches(context: FunctionContext, given: readonly Criteria[]): number[] | null {
+	let fewest: readonly number[] | null = null
+	let from: Criteria | null = null
+	const by = criteriaKey(given)
+
+	for (const one of given) {
+		const { equal } = one.criterion
+		const positions = equal === undefined ? undefined : keptPositions(context, one, by)
+
+		if (equal === undefined || positions === undefined) continue
+
+		const own = positionsOf(positions, equal)
+
+		if (fewest === null || own.length < fewest.length) {
+			fewest = own
+			from = one
+		}
 	}
 
-	return list
+	if (fewest === null) return null
+
+	context.walked(fewest.length * given.length * (given.some(one => one.criterion.slow === true) ? SLOW_TEST : 1))
+
+	return fewest.filter(index =>
+		given.every(one => {
+			if (one === from) return true
+
+			const row = Math.floor(index / one.cols)
+
+			return row < one.rows && one.criterion.test(valueAt(context, one.range, one.cols, index))
+		})
+	)
+}
+
+// A set of criteria's values as a key.
+function criteriaKey(given: readonly Criteria[]): string {
+	return given.map(one => one.key).join()
+}
+
+// The value at a position of a reference `cols` columns wide.
+function valueAt(context: FunctionContext, ref: FormulaRef, cols: number, index: number): Scalar {
+	return context.host.value(ref.sheet, ref.startRow + Math.floor(index / cols), ref.startCol + (index % cols))
+}
+
+// `build`'s result for the criteria and `use` (what is made of them), kept for a pass: the cells of one row ask for the
+// same.
+function criteriaResult<T>(context: FunctionContext, use: string, given: readonly Criteria[], build: () => T): T {
+	if (context.lifting || given.every(one => isSmall(one.range))) return build()
+
+	return context.kept(`${use} ${given.map(one => refKey(one.range)).join()}`, criteriaKey(given), build) ?? build()
 }
 
 // Whether every pair holds at a position: a stored cell that passes, or a blank one where blanks pass.
@@ -390,19 +887,94 @@ function countPassing(pairs: readonly CriteriaPair[]): number {
 	return count + size - storedInside
 }
 
-function sumAt(context: FunctionContext, range: FormulaRef, pairs: readonly CriteriaPair[]): { sum: number; count: number } {
-	const cols = refCols(range)
-	let sum = 0
-	let count = 0
+// How many positions meet the criteria (COUNTIFS).
+function countMeeting(context: FunctionContext, given: readonly Criteria[]): number {
+	return criteriaResult(context, "count", given, () => {
+		const only = given.length === 1 ? given[0] : undefined
+		const ordered = only?.criterion.order === undefined ? undefined : countOrdered(context, only.range, only.criterion.order)
 
-	context.host.forEach(range, (row, col, value) => {
-		if (typeof value === "number" && passes(pairs, (row - range.startRow) * cols + (col - range.startCol))) {
-			sum += value
-			count++
-		}
+		return ordered ?? keptMatches(context, given)?.length ?? countPassing(criteriaPairs(context, given))
 	})
+}
 
-	return { sum, count }
+// The sum and count of the numbers of `range` where the criteria hold, or the first error there (SUMIF and friends).
+function sumMeeting(
+	context: FunctionContext,
+	range: FormulaRef,
+	given: readonly Criteria[]
+): { readonly sum: number; readonly count: number } | FormulaError {
+	const cols = refCols(range)
+
+	return criteriaResult(context, `sum ${refKey(range)}`, given, () => {
+		let sum = 0
+		let count = 0
+		let error: FormulaError | null = null
+		const add = (value: Scalar): void => {
+			if (value instanceof FormulaError) error ??= value
+			else if (typeof value === "number") {
+				sum += value
+				count++
+			}
+		}
+		const matches = keptMatches(context, given)
+
+		if (matches !== null) for (const index of matches) add(valueAt(context, range, cols, index))
+		else {
+			const pairs = criteriaPairs(context, given)
+			let read = 0
+
+			context.host.forEach(range, (row, col, value) => {
+				read++
+
+				if (typeof value !== "number" && !(value instanceof FormulaError)) return
+				if (passes(pairs, (row - range.startRow) * cols + (col - range.startCol))) add(value)
+			})
+			context.walked(read)
+		}
+
+		return error ?? { sum, count }
+	})
+}
+
+// SUMIF and AVERAGEIF (range, criterion, sum range).
+function sumIf(context: FunctionContext, args: readonly FormulaNode[]): { readonly sum: number; readonly count: number } | FormulaError {
+	arity(args, 2, 3)
+
+	const range = reference(context, args, 0)
+
+	if (range === null) return FormulaError.VALUE
+
+	const given = criteriaGiven(context, args.slice(0, 2), null)
+	const target = args.length < 3 ? range : reference(context, args, 2)
+
+	if (given instanceof FormulaError) return given
+	if (target === null) return FormulaError.VALUE
+
+	// The sum range takes the criteria range's size from its own top-left cell (support.microsoft.com "SUMIF").
+	return sumMeeting(
+		context,
+		{ ...target, endRow: target.startRow + refRows(range) - 1, endCol: target.startCol + refCols(range) - 1 },
+		given
+	)
+}
+
+// SUMIFS and AVERAGEIFS (sum range, range, criterion...).
+function sumIfs(context: FunctionContext, args: readonly FormulaNode[]): { readonly sum: number; readonly count: number } | FormulaError {
+	const target = reference(context, args, 0)
+
+	if (target === null) return FormulaError.VALUE
+
+	const given = criteriaGiven(context, args.slice(1), target)
+
+	return given instanceof FormulaError ? given : sumMeeting(context, target, given)
+}
+
+function sumOf(added: { readonly sum: number; readonly count: number } | FormulaError): number | FormulaError {
+	return added instanceof FormulaError ? added : added.sum
+}
+
+function averageOf(added: { readonly sum: number; readonly count: number } | FormulaError): number | FormulaError {
+	return added instanceof FormulaError ? added : added.count === 0 ? FormulaError.DIV0 : added.sum / added.count
 }
 
 // --- Lookup ---
@@ -434,15 +1006,18 @@ function firstIndexes(values: readonly Scalar[]): Map<string, number> {
 }
 
 function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: Scalar, mode: number): number {
-	if (key instanceof FormulaError) return -1
+	// Neither an error nor a blank matches anything.
+	if (key instanceof FormulaError || key === null) return -1
 
 	if (mode === 0) {
 		const pattern = typeof key === "string" ? wildcard(key) : null
 
 		// In a pass, the many cells looking a key up in the same values find it by the first index of each.
-		const firsts = pattern === null && key !== null ? context.kept(values, "firsts", () => firstIndexes(values)) : undefined
+		const firsts = pattern === null ? context.kept(values, "firsts", () => firstIndexes(values)) : undefined
 
-		if (firsts !== undefined && key !== null) return firsts.get(exactKey(key)) ?? -1
+		if (firsts !== undefined) return firsts.get(exactKey(key)) ?? -1
+
+		context.walked(values.length)
 
 		for (let i = 0; i < values.length; i++) {
 			const value = values[i] ?? null
@@ -451,7 +1026,7 @@ function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: S
 			if (
 				pattern !== null
 					? typeof value === "string" && pattern.test(value, true)
-					: typeof value === typeof key && compareValues(value, key) === 0
+					: typeof value === typeof key && equalValues(value, key)
 			)
 				return i
 		}
@@ -459,16 +1034,27 @@ function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: S
 		return -1
 	}
 
-	// Sorted ascending (1) or descending (-1): the last value not past the key, by binary search as Excel does.
+	// Sorted ascending (1) or descending (-1): the last value not past the key, by binary search over the values of the
+	// key's type alone, the others left out, as the workbook's engine searches (formula/wholeRanges.ts approximate).
+	const comparable = (index: number): Exclude<Scalar, FormulaError> => {
+		const value = values[index] ?? null
+
+		return value instanceof FormulaError || typeof value !== typeof key ? null : value
+	}
 	let low = 0
 	let high = values.length - 1
 	let found = -1
+	let exact = false
 
 	while (low <= high) {
 		const middle = (low + high) >> 1
-		const value = values[middle] ?? null
+		let index = middle
+		let value = comparable(index)
 
-		if (value === null || value instanceof FormulaError || typeof value !== typeof key) {
+		// The first comparable value from the middle on; none: what is left is below it.
+		while (value === null && index < high) value = comparable(++index)
+
+		if (value === null) {
 			high = middle - 1
 
 			continue
@@ -476,12 +1062,14 @@ function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: S
 
 		const order = compareValues(value, key)
 
-		if (mode > 0 ? order <= 0 : order >= 0) {
-			found = middle
-			low = middle + 1
-		} else {
-			high = middle - 1
-		}
+		if (order === 0) {
+			found = index
+			exact = true
+			low = index + 1
+		} else if (mode > 0 ? order < 0 : order > 0) {
+			if (!exact) found = index
+			low = index + 1
+		} else high = middle - 1
 	}
 
 	return found
@@ -533,32 +1121,47 @@ function round(value: number, digits: number, mode: "half" | "down" | "up"): num
 	return (Math.sign(value) * rounded) / factor
 }
 
-function median(list: number[]): number | FormulaError {
+function median(list: readonly number[]): number | FormulaError {
 	if (list.length === 0) return FormulaError.NUM
-
-	list.sort((a, b) => a - b)
 
 	const middle = list.length >> 1
 
 	return list.length % 2 === 1 ? (list[middle] ?? 0) : ((list[middle - 1] ?? 0) + (list[middle] ?? 0)) / 2
 }
 
-function nth(context: FunctionContext, args: readonly FormulaNode[], largest: boolean): FormulaValue {
-	arity(args, 2, 2)
+function nth(largest: boolean): SheetFunction {
+	return lifted(at(1), (context, args) => {
+		arity(args, 2, 2)
 
-	const list = collect(context, args.slice(0, 1))
-	const k = numberArg(context, args, 1)
+		const list = ascending(context, args.slice(0, 1))
+		const k = numberArg(context, args, 1)
 
-	if (list instanceof FormulaError) return list
-	if (k instanceof FormulaError) return k
+		if (list instanceof FormulaError) return list
+		if (k instanceof FormulaError) return k
 
-	const index = Math.ceil(k) - 1
+		const index = Math.ceil(k) - 1
 
-	if (index < 0 || index >= list.length) return FormulaError.NUM
+		if (index < 0 || index >= list.length) return FormulaError.NUM
 
-	list.sort((a, b) => (largest ? b - a : a - b))
+		return list[largest ? list.length - 1 - index : index] ?? FormulaError.NUM
+	})
+}
 
-	return list[index] ?? FormulaError.NUM
+// The text in upper case with its places kept: a letter whose upper case is longer ("ß") stays as it is.
+function upperInPlace(text: string): string {
+	const upper = text.toUpperCase()
+
+	if (upper.length === text.length) return upper
+
+	let out = ""
+
+	for (const char of text) {
+		const own = char.toUpperCase()
+
+		out += own.length === char.length ? own : char
+	}
+
+	return out
 }
 
 // CLEAN: the text without the first 32 (non-printing) characters of the 7-bit ASCII code.
@@ -586,9 +1189,9 @@ function proper(text: string): string {
 	return out
 }
 
-function textFn(apply: (text: string) => Scalar): Fn {
-	return unaryFn(value => {
-		const text = toText(value)
+function textFn(apply: (text: string) => Scalar): SheetFunction {
+	return unaryFn((value, context) => {
+		const text = context.text(value)
 
 		if (text instanceof FormulaError) return text
 
@@ -599,7 +1202,7 @@ function textFn(apply: (text: string) => Scalar): Fn {
 	})
 }
 
-function isFn(test: (value: Scalar) => boolean): Fn {
+function isFn(test: (value: Scalar) => boolean): SheetFunction {
 	return (context, args) => {
 		arity(args, 1, 1)
 
@@ -608,6 +1211,11 @@ function isFn(test: (value: Scalar) => boolean): Fn {
 		// A reference to one cell tests that cell; to many, each (array formula).
 		return context.map1(value, test)
 	}
+}
+
+// N and T: of a reference its first cell alone, of an array each value.
+function firstOrEach(context: FunctionContext, value: FormulaValue, apply: (value: Scalar) => Scalar): FormulaValue {
+	return isRef(value) ? apply(context.scalar(value)) : context.map1(value, apply)
 }
 
 function reference(context: FunctionContext, args: readonly FormulaNode[], index: number): FormulaRef | null {
@@ -675,8 +1283,8 @@ function lookupVector(array: FormulaArray, index: number, byRows: boolean): Scal
 	return Array.from({ length: whole ? array.cols : storedCols(array) }, (_, c) => arrayAt(array, index, c))
 }
 
-function vhlookup(byRows: boolean): Fn {
-	return (context, args) => {
+function vhlookup(byRows: boolean): SheetFunction {
+	return lifted(at(0, 2, 3), (context, args) => {
 		arity(args, 3, 4)
 
 		const key = scalarArg(context, args, 0)
@@ -691,35 +1299,34 @@ function vhlookup(byRows: boolean): Fn {
 
 		// The table read once, and in a pass each vector of it made once.
 		const array = context.array(table)
-		const vector = (at: number): Scalar[] | FormulaError =>
-			context.kept(array, `${byRows ? "col" : "row"} ${String(at)}`, () => lookupVector(array, at, byRows)) ??
-			lookupVector(array, at, byRows)
+		const vector = (line: number): Scalar[] | FormulaError =>
+			context.kept(array, `${byRows ? "col" : "row"} ${String(line)}`, () => lookupVector(array, line, byRows)) ??
+			lookupVector(array, line, byRows)
 		const keys = vector(0)
 		const results = vector(Math.trunc(index) - 1)
 
 		if (keys instanceof FormulaError) return keys
 		if (results instanceof FormulaError) return results
 
-		const at = lookupIndex(context, keys, key, approximate ? 1 : 0)
+		const found = lookupIndex(context, keys, key, approximate ? 1 : 0)
 
-		return at < 0 ? FormulaError.NA : (results[at] ?? null)
-	}
+		return found < 0 ? FormulaError.NA : (results[found] ?? null)
+	})
 }
 
-export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
+export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, SheetFunction>([
 	// --- Logical ---
 	[
 		"IF",
 		(context, args) => {
 			arity(args, 1, 3)
 
-			const condition = scalarArg(context, args, 0)
-			const truth = toBoolean(condition)
-
-			if (truth instanceof FormulaError) return truth
-			if (truth) return args.length < 2 ? true : (arg(context, args, 1) ?? 0)
-
-			return args.length < 3 ? false : (arg(context, args, 2) ?? 0)
+			return choose(
+				context,
+				arg(context, args, 0),
+				() => (args.length < 2 ? true : (arg(context, args, 1) ?? 0)),
+				() => (args.length < 3 ? false : (arg(context, args, 2) ?? 0))
+			)
 		}
 	],
 	[
@@ -727,14 +1334,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 		(context, args) => {
 			if (args.length < 2 || args.length % 2 !== 0) throw new Unsupported("IFS arguments")
 
-			for (let k = 0; k < args.length; k += 2) {
-				const truth = toBoolean(scalarArg(context, args, k))
-
-				if (truth instanceof FormulaError) return truth
-				if (truth) return arg(context, args, k + 1)
-			}
-
-			return FormulaError.NA
+			return firstTrue(context, args, 0)
 		}
 	],
 	["AND", (context, args) => logicalFold(context, args, (acc, value) => acc && value, true)],
@@ -770,17 +1370,21 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	],
 	[
 		"CHOOSE",
-		(context, args) => {
-			if (args.length < 2) throw new Unsupported("CHOOSE arguments")
+		lifted(
+			at(0),
+			(context, args) => {
+				if (args.length < 2) throw new Unsupported("CHOOSE arguments")
 
-			const index = numberArg(context, args, 0)
+				const index = numberArg(context, args, 0)
 
-			if (index instanceof FormulaError) return index
+				if (index instanceof FormulaError) return index
 
-			const at = Math.trunc(index)
+				const at = Math.trunc(index)
 
-			return at < 1 || at >= args.length ? FormulaError.VALUE : arg(context, args, at)
-		}
+				return at < 1 || at >= args.length ? FormulaError.VALUE : arg(context, args, at)
+			},
+			index => index > 0
+		)
 	],
 	// --- Information ---
 	["ISBLANK", isFn(value => value === null)],
@@ -807,9 +1411,9 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 		(context, args) => {
 			arity(args, 1, 1)
 
-			const value = scalarArg(context, args, 0)
-
-			return typeof value === "number" || value instanceof FormulaError ? value : typeof value === "boolean" ? (value ? 1 : 0) : 0
+			return firstOrEach(context, arg(context, args, 0), value =>
+				typeof value === "number" || value instanceof FormulaError ? value : value === true ? 1 : 0
+			)
 		}
 	],
 	[
@@ -817,9 +1421,9 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 		(context, args) => {
 			arity(args, 1, 1)
 
-			const value = scalarArg(context, args, 0)
-
-			return typeof value === "string" || value instanceof FormulaError ? value : ""
+			return firstOrEach(context, arg(context, args, 0), value =>
+				typeof value === "string" || value instanceof FormulaError ? value : ""
+			)
 		}
 	],
 	// --- Text ---
@@ -831,41 +1435,49 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	["CLEAN", textFn(clean)],
 	[
 		"LEFT",
-		(context, args) => {
-			arity(args, 1, 2)
+		lifted(
+			at(1),
+			(context, args) => {
+				arity(args, 1, 2)
 
-			const count = numberArg(context, args, 1, 1)
+				const count = numberArg(context, args, 1, 1)
 
-			if (count instanceof FormulaError) return count
-			if (count < 0) return FormulaError.VALUE
+				if (count instanceof FormulaError) return count
+				if (count < 0) return FormulaError.VALUE
 
-			return context.map1(arg(context, args, 0), value => {
-				const text = toText(value)
+				return context.map1(arg(context, args, 0), value => {
+					const text = context.text(value)
 
-				return text instanceof FormulaError ? text : text.slice(0, Math.trunc(count))
-			})
-		}
+					return text instanceof FormulaError ? text : text.slice(0, Math.trunc(count))
+				})
+			},
+			at(0)
+		)
 	],
 	[
 		"RIGHT",
-		(context, args) => {
-			arity(args, 1, 2)
+		lifted(
+			at(1),
+			(context, args) => {
+				arity(args, 1, 2)
 
-			const count = numberArg(context, args, 1, 1)
+				const count = numberArg(context, args, 1, 1)
 
-			if (count instanceof FormulaError) return count
-			if (count < 0) return FormulaError.VALUE
+				if (count instanceof FormulaError) return count
+				if (count < 0) return FormulaError.VALUE
 
-			return context.map1(arg(context, args, 0), value => {
-				const text = toText(value)
+				return context.map1(arg(context, args, 0), value => {
+					const text = context.text(value)
 
-				return text instanceof FormulaError ? text : Math.trunc(count) === 0 ? "" : text.slice(-Math.trunc(count))
-			})
-		}
+					return text instanceof FormulaError ? text : Math.trunc(count) === 0 ? "" : text.slice(-Math.trunc(count))
+				})
+			},
+			at(0)
+		)
 	],
 	[
 		"MID",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 3, 3)
 
 			const text = textArg(context, args, 0)
@@ -878,57 +1490,65 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (start < 1 || count < 0) return FormulaError.VALUE
 
 			return text.slice(Math.trunc(start) - 1, Math.trunc(start) - 1 + Math.trunc(count))
-		}
+		})
 	],
 	[
 		"SEARCH",
-		(context, args) => {
-			arity(args, 2, 3)
+		lifted(
+			at(0, 2),
+			(context, args) => {
+				arity(args, 2, 3)
 
-			const find = textArg(context, args, 0)
-			const start = numberArg(context, args, 2, 1)
+				const find = textArg(context, args, 0)
+				const start = numberArg(context, args, 2, 1)
 
-			if (find instanceof FormulaError) return find
-			if (start instanceof FormulaError) return start
+				if (find instanceof FormulaError) return find
+				if (start instanceof FormulaError) return start
 
-			const pattern = wildcard(find)
-			const needle = find.toUpperCase()
+				const pattern = wildcard(find)
+				const needle = upperInPlace(find)
 
-			return context.map1(arg(context, args, 1), value => {
-				const text = toText(value)
+				return context.map1(arg(context, args, 1), value => {
+					const text = context.text(value)
 
-				if (text instanceof FormulaError) return text
-				if (start < 1 || start > text.length + 1) return FormulaError.VALUE
+					if (text instanceof FormulaError) return text
+					if (start < 1 || start > text.length + 1) return FormulaError.VALUE
 
-				const from = Math.trunc(start) - 1
-				const at = pattern === null ? text.toUpperCase().indexOf(needle, from) : pattern.search(text, from)
+					const from = Math.trunc(start) - 1
+					const at = pattern === null ? upperInPlace(text).indexOf(needle, from) : pattern.search(text, from)
 
-				return at < 0 ? FormulaError.VALUE : at + 1
-			})
-		}
+					return at < 0 ? FormulaError.VALUE : at + 1
+				})
+			},
+			at(1)
+		)
 	],
 	[
 		"FIND",
-		(context, args) => {
-			arity(args, 2, 3)
+		lifted(
+			at(0, 2),
+			(context, args) => {
+				arity(args, 2, 3)
 
-			const find = textArg(context, args, 0)
-			const start = numberArg(context, args, 2, 1)
+				const find = textArg(context, args, 0)
+				const start = numberArg(context, args, 2, 1)
 
-			if (find instanceof FormulaError) return find
-			if (start instanceof FormulaError) return start
+				if (find instanceof FormulaError) return find
+				if (start instanceof FormulaError) return start
 
-			return context.map1(arg(context, args, 1), value => {
-				const text = toText(value)
+				return context.map1(arg(context, args, 1), value => {
+					const text = context.text(value)
 
-				if (text instanceof FormulaError) return text
-				if (start < 1 || start > text.length + 1) return FormulaError.VALUE
+					if (text instanceof FormulaError) return text
+					if (start < 1 || start > text.length + 1) return FormulaError.VALUE
 
-				const at = text.indexOf(find, Math.trunc(start) - 1)
+					const at = text.indexOf(find, Math.trunc(start) - 1)
 
-				return at < 0 ? FormulaError.VALUE : at + 1
-			})
-		}
+					return at < 0 ? FormulaError.VALUE : at + 1
+				})
+			},
+			at(1)
+		)
 	],
 	[
 		"EXACT",
@@ -936,8 +1556,8 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			arity(args, 2, 2)
 
 			return context.map2(arg(context, args, 0), arg(context, args, 1), (a, b) => {
-				const x = toText(a)
-				const y = toText(b)
+				const x = context.text(a)
+				const y = context.text(b)
 
 				return x instanceof FormulaError ? x : y instanceof FormulaError ? y : x === y
 			})
@@ -945,7 +1565,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	],
 	[
 		"CONCATENATE",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			let text = ""
 
 			for (let k = 0; k < args.length; k++) {
@@ -958,7 +1578,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			}
 
 			return text
-		}
+		})
 	],
 	[
 		"CONCAT",
@@ -967,7 +1587,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 			for (const node of args) {
 				for (const value of denseValues(context.array(context.node(node)), MAX_TAIL)) {
-					const part = toText(value)
+					const part = context.text(value)
 
 					if (part instanceof FormulaError) return part
 					if (text.length + part.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
@@ -981,7 +1601,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	],
 	[
 		"SUBSTITUTE",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 3, 4)
 
 			const text = textArg(context, args, 0)
@@ -1024,11 +1644,11 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (text.length - from.length + to.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 			return text.slice(0, at) + to + text.slice(at + from.length)
-		}
+		})
 	],
 	[
 		"REPT",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 2)
 
 			const text = textArg(context, args, 0)
@@ -1039,12 +1659,22 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (count < 0 || text.length * Math.trunc(count) > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 			return text.repeat(Math.trunc(count))
+		})
+	],
+	[
+		"VALUE",
+		(context, args) => {
+			arity(args, 1, 1)
+
+			// Text and numbers alone are read (a blank and a logical are not text that is a number).
+			return context.map1(arg(context, args, 0), value =>
+				value === null || typeof value === "boolean" ? FormulaError.VALUE : context.number(value)
+			)
 		}
 	],
-	["VALUE", textFn(text => textNumber(text) ?? FormulaError.VALUE)],
 	[
 		"TEXT",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 2)
 
 			const value = scalarArg(context, args, 0)
@@ -1053,8 +1683,8 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (value instanceof FormulaError) return value
 			if (code instanceof FormulaError) return code
 
-			const number = typeof value === "number" ? value : typeof value === "string" ? textNumber(value) : null
-			const shown = number ?? (value === null ? 0 : (toText(value) as string))
+			const number = typeof value === "boolean" ? FormulaError.VALUE : context.number(value)
+			const shown = number instanceof FormulaError ? (context.text(value) as string) : number
 			const format = numFmt(code)
 
 			// Each "@" of the text section repeats the text: past the cap #VALUE! before the text is built.
@@ -1066,10 +1696,13 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 				}
 			}
 
-			const text = formatValue(shown, format, { date1904: context.host.date1904 }).text
+			const text = formatValue(shown, format, {
+				date1904: context.host.date1904,
+				...(context.host.numFmtLocale !== undefined && { locale: context.host.numFmtLocale })
+			}).text
 
 			return text.length > SHEET_MAX_CELL_TEXT ? FormulaError.VALUE : text
-		}
+		})
 	],
 	["CHAR", numberFn(value => (value >= 1 && value <= 255 ? String.fromCharCode(Math.trunc(value)) : FormulaError.VALUE))],
 	["CODE", textFn(text => (text === "" ? FormulaError.VALUE : text.charCodeAt(0)))],
@@ -1077,44 +1710,39 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	[
 		"SUM",
 		(context, args) => {
-			let sum = 0
+			const totals = totalled(context, args, true)
 
-			return numbers(context, args, value => (sum += value)) ?? sum
+			return totals instanceof FormulaError ? totals : totals.sum
 		}
 	],
 	[
 		"AVERAGE",
 		(context, args) => {
-			let sum = 0
-			let count = 0
-			const error = numbers(context, args, value => {
-				sum += value
-				count++
-			})
+			const totals = totalled(context, args, true)
 
-			return error ?? (count === 0 ? FormulaError.DIV0 : sum / count)
+			return totals instanceof FormulaError ? totals : totals.count === 0 ? FormulaError.DIV0 : totals.sum / totals.count
 		}
 	],
 	[
 		"MIN",
 		(context, args) => {
-			let min = Number.POSITIVE_INFINITY
+			const totals = totalled(context, args, false)
 
-			return numbers(context, args, value => (min = Math.min(min, value))) ?? (min === Number.POSITIVE_INFINITY ? 0 : min)
+			return totals instanceof FormulaError ? totals : totals.count === 0 ? 0 : totals.min
 		}
 	],
 	[
 		"MAX",
 		(context, args) => {
-			let max = Number.NEGATIVE_INFINITY
+			const totals = totalled(context, args, false)
 
-			return numbers(context, args, value => (max = Math.max(max, value))) ?? (max === Number.NEGATIVE_INFINITY ? 0 : max)
+			return totals instanceof FormulaError ? totals : totals.count === 0 ? 0 : totals.max
 		}
 	],
 	[
 		"MEDIAN",
 		(context, args) => {
-			const list = collect(context, args)
+			const list = ascending(context, args)
 
 			return list instanceof FormulaError ? list : median(list)
 		}
@@ -1124,7 +1752,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 		(context, args) => {
 			let product = 1
 
-			return numbers(context, args, value => (product *= value)) ?? product
+			return numbers(context, args, (value, times) => (product *= value ** times)) ?? product
 		}
 	],
 	[
@@ -1135,17 +1763,16 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			for (const node of args) {
 				const value = context.node(node)
 
-				if (isRef(value)) context.host.forEach(value, (_row, _col, cell) => typeof cell === "number" && count++)
-				else if (isArray(value))
+				if (isRef(value)) {
+					const known = keptTotals(context, value)
+
+					if (known !== undefined) count += known.count
+					else context.host.forEach(value, (_row, _col, cell) => typeof cell === "number" && count++)
+				} else if (isArray(value))
 					count +=
 						value.values.filter(item => typeof item === "number").length +
 						(typeof value.fill === "number" ? tailCells(value) : 0)
-				else if (
-					typeof value === "number" ||
-					typeof value === "boolean" ||
-					(typeof value === "string" && textNumber(value) !== null)
-				)
-					count++
+				else if (value !== null && typeof context.number(value) === "number") count++
 			}
 
 			return count
@@ -1161,8 +1788,12 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 				const value = context.node(node)
 
-				if (isRef(value)) context.host.forEach(value, (_row, _col, cell) => cell !== null && count++)
-				else if (isArray(value))
+				if (isRef(value)) {
+					const known = keptTotals(context, value)
+
+					if (known !== undefined) count += known.filled
+					else context.host.forEach(value, (_row, _col, cell) => cell !== null && count++)
+				} else if (isArray(value))
 					count += value.values.filter(item => item !== null).length + ((value.fill ?? null) !== null ? tailCells(value) : 0)
 				else count++
 			}
@@ -1228,16 +1859,16 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			return sum
 		}
 	],
-	["LARGE", (context, args) => nth(context, args, true)],
-	["SMALL", (context, args) => nth(context, args, false)],
+	["LARGE", nth(true)],
+	["SMALL", nth(false)],
 	[
 		"MOD",
 		(context, args) => {
 			arity(args, 2, 2)
 
 			return context.map2(arg(context, args, 0), arg(context, args, 1), (a, b) => {
-				const x = toNumber(a)
-				const y = toNumber(b)
+				const x = context.number(a)
+				const y = context.number(b)
 
 				if (x instanceof FormulaError) return x
 				if (y instanceof FormulaError) return y
@@ -1253,7 +1884,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	["SQRT", numberFn(value => (value < 0 ? FormulaError.NUM : Math.sqrt(value)))],
 	[
 		"POWER",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 2)
 
 			const x = numberArg(context, args, 0)
@@ -1263,29 +1894,33 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (y instanceof FormulaError) return y
 
 			return power(x, y)
-		}
+		})
 	],
-	...(["ROUND", "ROUNDDOWN", "ROUNDUP"] as const).map((name): [string, Fn] => [
+	...(["ROUND", "ROUNDDOWN", "ROUNDUP"] as const).map((name): [string, SheetFunction] => [
 		name,
-		(context, args) => {
-			arity(args, 1, 2)
+		lifted(
+			at(1),
+			(context, args) => {
+				arity(args, 1, 2)
 
-			const digits = numberArg(context, args, 1, 0)
+				const digits = numberArg(context, args, 1, 0)
 
-			if (digits instanceof FormulaError) return digits
+				if (digits instanceof FormulaError) return digits
 
-			return context.map1(arg(context, args, 0), value => {
-				const number = toNumber(value)
+				return context.map1(arg(context, args, 0), value => {
+					const number = context.number(value)
 
-				return number instanceof FormulaError
-					? number
-					: round(number, digits, name === "ROUND" ? "half" : name === "ROUNDDOWN" ? "down" : "up")
-			})
-		}
+					return number instanceof FormulaError
+						? number
+						: round(number, digits, name === "ROUND" ? "half" : name === "ROUNDDOWN" ? "down" : "up")
+				})
+			},
+			at(0)
+		)
 	]),
-	...(["FLOOR", "CEILING"] as const).map((name): [string, Fn] => [
+	...(["FLOOR", "CEILING"] as const).map((name): [string, SheetFunction] => [
 		name,
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 1, 2)
 
 			const value = numberArg(context, args, 0)
@@ -1300,107 +1935,48 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			const whole = Number(units.toPrecision(15))
 
 			return (name === "FLOOR" ? Math.floor(whole) : Math.ceil(whole)) * step
-		}
+		})
 	]),
 	[
 		"COUNTIF",
-		(context, args) => {
+		lifted(at(1), (context, args) => {
 			arity(args, 2, 2)
 
 			const range = arg(context, args, 0)
-			const test = criterion(scalarArg(context, args, 1))
+			const test = criterion(context, scalarArg(context, args, 1))
 
 			if (!isRef(range) && !isArray(range)) return FormulaError.VALUE
 
 			return counted(context, range, value => test.test(value), test)
-		}
+		})
 	],
 	[
 		"COUNTIFS",
-		(context, args) => {
+		lifted(odd, (context, args) => {
 			if (args.length < 2 || args.length % 2 !== 0) throw new Unsupported("COUNTIFS arguments")
 
-			const pairs = criteriaPairs(context, args, null)
+			const given = criteriaGiven(context, args, null)
 
-			return pairs instanceof FormulaError ? pairs : countPassing(pairs)
-		}
+			return given instanceof FormulaError ? given : countMeeting(context, given)
+		})
 	],
-	[
-		"SUMIF",
-		(context, args) => {
-			arity(args, 2, 3)
-
-			const range = reference(context, args, 0)
-
-			if (range === null) return FormulaError.VALUE
-
-			const pairs = criteriaPairs(context, args.slice(0, 2), null)
-			const target = args.length < 3 ? range : reference(context, args, 2)
-
-			if (pairs instanceof FormulaError) return pairs
-			if (target === null) return FormulaError.VALUE
-
-			// The sum range takes the criteria range's size from its own top-left cell (support.microsoft.com "SUMIF").
-			const sized = { ...target, endRow: target.startRow + refRows(range) - 1, endCol: target.startCol + refCols(range) - 1 }
-
-			return sumAt(context, sized, pairs).sum
-		}
-	],
+	["SUMIF", lifted(at(1), (context, args) => sumOf(sumIf(context, args)))],
 	[
 		"SUMIFS",
-		(context, args) => {
+		lifted(evenPastFirst, (context, args) => {
 			if (args.length < 3 || args.length % 2 !== 1) throw new Unsupported("SUMIFS arguments")
 
-			const target = reference(context, args, 0)
-
-			if (target === null) return FormulaError.VALUE
-
-			const pairs = criteriaPairs(context, args.slice(1), target)
-
-			return pairs instanceof FormulaError ? pairs : sumAt(context, target, pairs).sum
-		}
+			return sumOf(sumIfs(context, args))
+		})
 	],
-	[
-		"AVERAGEIF",
-		(context, args) => {
-			arity(args, 2, 3)
-
-			const range = reference(context, args, 0)
-
-			if (range === null) return FormulaError.VALUE
-
-			const pairs = criteriaPairs(context, args.slice(0, 2), null)
-			const target = args.length < 3 ? range : reference(context, args, 2)
-
-			if (pairs instanceof FormulaError) return pairs
-			if (target === null) return FormulaError.VALUE
-
-			const { sum, count } = sumAt(
-				context,
-				{ ...target, endRow: target.startRow + refRows(range) - 1, endCol: target.startCol + refCols(range) - 1 },
-				pairs
-			)
-
-			return count === 0 ? FormulaError.DIV0 : sum / count
-		}
-	],
+	["AVERAGEIF", lifted(at(1), (context, args) => averageOf(sumIf(context, args)))],
 	[
 		"AVERAGEIFS",
-		(context, args) => {
+		lifted(evenPastFirst, (context, args) => {
 			if (args.length < 3 || args.length % 2 !== 1) throw new Unsupported("AVERAGEIFS arguments")
 
-			const target = reference(context, args, 0)
-
-			if (target === null) return FormulaError.VALUE
-
-			const pairs = criteriaPairs(context, args.slice(1), target)
-
-			if (pairs instanceof FormulaError) return pairs
-
-			const { sum, count } = sumAt(context, target, pairs)
-
-			return count === 0 ? FormulaError.DIV0 : sum / count
-		}
+			return averageOf(sumIfs(context, args))
+		})
 	],
 	// --- Lookup and reference ---
 	[
@@ -1412,7 +1988,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 			const ref = reference(context, args, 0)
 
-			return ref === null ? FormulaError.VALUE : ref.startRow + 1
+			return ref === null ? FormulaError.VALUE : numbered(ref.startRow + 1, refRows(ref), true)
 		}
 	],
 	[
@@ -1424,7 +2000,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 
 			const ref = reference(context, args, 0)
 
-			return ref === null ? FormulaError.VALUE : ref.startCol + 1
+			return ref === null ? FormulaError.VALUE : numbered(ref.startCol + 1, refCols(ref), false)
 		}
 	],
 	[
@@ -1492,7 +2068,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	],
 	[
 		"MATCH",
-		(context, args) => {
+		lifted(at(0, 2), (context, args) => {
 			arity(args, 2, 3)
 
 			const key = scalarArg(context, args, 0)
@@ -1513,7 +2089,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			)
 
 			return at < 0 ? FormulaError.NA : at + 1
-		}
+		})
 	],
 	["VLOOKUP", vhlookup(true)],
 	["HLOOKUP", vhlookup(false)],
@@ -1604,6 +2180,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			}
 
 			if (node.kind !== "area" && node.kind !== "name" && !(node.kind === "binary" && node.op === ":")) return FormulaError.REF
+			if (namesMissingSheet(context, node)) return FormulaError.REF
 
 			// The text is read as written: its references are where it says (relative ones taken from A1).
 			const value = context.node(absolute(node))
@@ -1613,7 +2190,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	],
 	[
 		"ADDRESS",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 5)
 
 			const row = numberArg(context, args, 0)
@@ -1650,14 +2227,14 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (sheet.length + quotes + 3 + address.length > SHEET_MAX_CELL_TEXT) return FormulaError.VALUE
 
 			return `'${quotes === 0 ? sheet : sheet.replace(/'/gu, "''")}'!${address}`
-		}
+		})
 	],
 	// --- Dates and times ---
 	["TODAY", context => context.host.today()],
 	["NOW", context => context.host.now()],
 	[
 		"DATE",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 3, 3)
 
 			const year = numberArg(context, args, 0)
@@ -1669,15 +2246,15 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (day instanceof FormulaError) return day
 
 			return makeDate(context, year, month, day)
-		}
+		})
 	],
-	...(["YEAR", "MONTH", "DAY"] as const).map((name): [string, Fn] => [
+	...(["YEAR", "MONTH", "DAY"] as const).map((name): [string, SheetFunction] => [
 		name,
 		(context, args) => {
 			arity(args, 1, 1)
 
 			return context.map1(arg(context, args, 0), value => {
-				const serial = toNumber(value)
+				const serial = context.number(value)
 
 				if (serial instanceof FormulaError) return serial
 
@@ -1691,7 +2268,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	]),
 	[
 		"WEEKDAY",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 1, 2)
 
 			const serial = numberArg(context, args, 0)
@@ -1725,11 +2302,11 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 				default:
 					return FormulaError.NUM
 			}
-		}
+		})
 	],
-	...(["EDATE", "EOMONTH"] as const).map((name): [string, Fn] => [
+	...(["EDATE", "EOMONTH"] as const).map((name): [string, SheetFunction] => [
 		name,
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 2)
 
 			const serial = numberArg(context, args, 0)
@@ -1739,9 +2316,9 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (months instanceof FormulaError) return months
 
 			return addMonths(context, serial, months, name === "EOMONTH")
-		}
+		})
 	]),
-	...(["HOUR", "MINUTE", "SECOND"] as const).map((name): [string, Fn] => [
+	...(["HOUR", "MINUTE", "SECOND"] as const).map((name): [string, SheetFunction] => [
 		name,
 		numberFn(value => {
 			if (value < 0) return FormulaError.NUM
@@ -1753,7 +2330,7 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 	]),
 	[
 		"TIME",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 3, 3)
 
 			const hour = numberArg(context, args, 0)
@@ -1767,11 +2344,11 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			const total = Math.trunc(hour) * 3600 + Math.trunc(minute) * 60 + Math.trunc(second)
 
 			return total < 0 ? FormulaError.NUM : (total % 86_400) / 86_400
-		}
+		})
 	],
 	[
 		"DAYS",
-		(context, args) => {
+		lifted(every, (context, args) => {
 			arity(args, 2, 2)
 
 			const end = numberArg(context, args, 0)
@@ -1781,9 +2358,18 @@ export const FUNCTIONS: ReadonlyMap<string, Fn> = new Map<string, Fn>([
 			if (start instanceof FormulaError) return start
 
 			return Math.floor(end) - Math.floor(start)
-		}
+		})
 	]
 ])
+
+// Whether a reference or name is on a sheet the workbook does not have.
+function namesMissingSheet(context: FunctionContext, node: FormulaNode): boolean {
+	if (node.kind === "binary") return namesMissingSheet(context, node.left) || namesMissingSheet(context, node.right)
+
+	const sheet = node.kind === "area" ? node.ref.sheet : node.kind === "name" ? node.sheet : null
+
+	return sheet !== null && context.host.sheetByName(sheet) === null
+}
 
 // A reference as INDIRECT reads it: every part absolute.
 function absolute(node: FormulaNode): FormulaNode {
