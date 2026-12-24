@@ -109,6 +109,11 @@ export function useRailReorder(order: readonly RailEntryId[], onReorder: (next: 
 					return
 				}
 
+				// A press in a group's flyout: portalled out of the slot, yet it bubbles here through the React tree.
+				if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) {
+					return
+				}
+
 				cleanupRef.current?.()
 				gestureRef.current = { from: index, startY: event.clientY, pitch: measurePitch(event.currentTarget), dragging: false }
 

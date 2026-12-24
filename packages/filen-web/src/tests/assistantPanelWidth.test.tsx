@@ -81,6 +81,7 @@ describe("AssistantSidePanel width cap", () => {
 
 		expect(panel().style.width).toBe("409px")
 		expect(separator().getAttribute("aria-valuenow")).toBe("409")
+		expect(separator().getAttribute("aria-valuemax")).toBe("409")
 	})
 
 	it("uses the saved width once the viewport has room for it", () => {
@@ -94,6 +95,7 @@ describe("AssistantSidePanel width cap", () => {
 
 		expect(panel().style.width).toBe("520px")
 		expect(separator().getAttribute("aria-valuenow")).toBe("520")
+		expect(separator().getAttribute("aria-valuemax")).toBe("520")
 	})
 
 	it("shrinks on the first key press from the visible width", async () => {

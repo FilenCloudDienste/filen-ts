@@ -90,6 +90,15 @@ describe("SidebarResizeHandle", () => {
 		})
 	})
 
+	// Without it the browser takes a touch drag over as a pan and cancels it.
+	it("keeps touch drags to itself", () => {
+		expect(separator().className.split(" ")).toContain("touch-none")
+	})
+
+	it("reports the range its module may be resized in", () => {
+		expect(separator().getAttribute("aria-valuemax")).toBe(String(SIDEBAR_WIDTH_MAX))
+	})
+
 	it("sits after the panel on its trailing edge", () => {
 		expect(separator().className).toContain("left-full")
 		expect(separator().className).not.toContain("right-full")

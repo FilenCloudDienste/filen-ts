@@ -77,6 +77,31 @@ test.describe("narrow viewport", () => {
 		await expect(page.getByRole("complementary")).toHaveCount(0)
 	})
 
+	test("picking what is already open closes the drawer too", async ({ page }) => {
+		await gotoSettings(page)
+
+		const drawerTrigger = page.getByRole("button", { name: "Open navigation", exact: true })
+
+		await drawerTrigger.click()
+		await expect(page.getByRole("link", { name: "Account", exact: true })).toBeVisible()
+		await openSettingsSection(page, "Account")
+		await expect(page.getByRole("dialog")).toHaveCount(0)
+
+		await drawerTrigger.click()
+		await openSettingsSection(page, "Appearance")
+		await expect(page.getByRole("dialog")).toHaveCount(0)
+
+		// A search result on the page already open: it rings a row there, which the drawer would cover.
+		await drawerTrigger.click()
+		await page.getByRole("combobox", { name: "Search settings", exact: true }).fill("theme")
+		await page
+			.getByRole("option", { name: /^Theme/ })
+			.first()
+			.click()
+		await expect(page.getByRole("dialog")).toHaveCount(0)
+		await expect(page).toHaveURL(/\/settings\/appearance$/)
+	})
+
 	test("the drive Name column survives 390px and the secondary columns return at desktop", async ({ page }) => {
 		await bootTo(page)
 

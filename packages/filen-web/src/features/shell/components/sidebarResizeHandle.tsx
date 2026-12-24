@@ -1,6 +1,6 @@
 import { cn } from "@filen/shared"
 import { type ResizableSidebarHandle } from "@/features/shell/hooks/useResizableSidebar"
-import { SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN } from "@/features/shell/lib/sidebarWidth"
+import { SIDEBAR_WIDTH_MIN } from "@/features/shell/lib/sidebarWidth"
 
 interface SidebarResizeHandleProps {
 	ariaLabel: string
@@ -27,7 +27,7 @@ export function SidebarResizeHandle({ ariaLabel, handle, className }: SidebarRes
 			aria-label={ariaLabel}
 			aria-valuenow={handle.width}
 			aria-valuemin={SIDEBAR_WIDTH_MIN}
-			aria-valuemax={SIDEBAR_WIDTH_MAX}
+			aria-valuemax={handle.max}
 			tabIndex={0}
 			onPointerDown={handle.onPointerDown}
 			onPointerMove={handle.onPointerMove}
@@ -37,7 +37,8 @@ export function SidebarResizeHandle({ ariaLabel, handle, className }: SidebarRes
 			onKeyUp={handle.onKeyUp}
 			onBlur={handle.onBlur}
 			className={cn(
-				"absolute inset-y-0 hidden w-2 cursor-col-resize outline-none app-region-no-drag md:block",
+				// touch-none keeps the browser from taking a touch drag over as a pan, which cancels it.
+				"absolute inset-y-0 hidden w-2 cursor-col-resize touch-none outline-none app-region-no-drag md:block",
 				handle.edge === "leading" ? "right-full" : "left-full",
 				"after:absolute after:inset-y-0 after:left-1/2 after:w-1 after:-translate-x-1/2 after:rounded-full after:transition-colors hover:after:bg-border focus-visible:after:bg-ring/50",
 				className

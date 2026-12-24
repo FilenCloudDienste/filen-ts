@@ -181,15 +181,15 @@ export function AppShell() {
 			}
 		}
 
-		// The history primitive, not a router event: the router's onBeforeNavigate is never emitted for
-		// link navigations in the mounted app (its only emit site runs when history has no subscribers).
-		// History fires on every push/replace/pop, which also covers the contacts panel's search-param-only
-		// navigations and browser back/forward; closing an already-closed drawer is a no-op.
-		const unsubscribeHistory = router.history.subscribe(close)
+		// Every navigation starts a load: a push, a replace, back/forward (the mounted router loads on each history
+		// event) and also one to the location already open, which never reaches history, so picking the open chat, note
+		// or settings page closes the drawer too. A click a row takes as a selection navigates nowhere and keeps it
+		// open. Closing an already-closed drawer (the loads during boot) is a no-op.
+		const unsubscribeLoad = router.subscribe("onBeforeLoad", close)
 		const unsubscribeViewport = subscribeToLayoutBreakpoint(close)
 
 		return () => {
-			unsubscribeHistory()
+			unsubscribeLoad()
 			unsubscribeViewport()
 		}
 	}, [router])
