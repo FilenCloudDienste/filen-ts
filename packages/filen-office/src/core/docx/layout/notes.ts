@@ -6,9 +6,10 @@ import type { NotePositionProps } from "../props/types"
 import { NOTE_SEPARATOR_WIDTH, type NoteNumbers, type PageValues, type StoryContext } from "./content"
 import { ref, refPart } from "./edits"
 import { numberText } from "./fields"
-import type { TextLayout } from "../../text/index"
+import { LINE_INTS, LineInt, type TextLayout } from "../../text/index"
 import type { Engine, FootnoteSink, PageFrame, Sideways } from "./flow"
-import { PageGraphic, Layer, PageOutput, Region, SourceFlag } from "./output"
+import { PageGraphic, Layer, PageOutput, Region, SOURCE_INTS, SourceFlag, SourceInt } from "./output"
+import type { CharGrid } from "./styles"
 import { EPSILON, points } from "./units"
 
 // Note numbering (w:footnotePr / w:endnotePr in settings, overridden per section; where notes go is the
@@ -231,6 +232,13 @@ interface LaidNote {
 	readonly numbered: boolean
 	// The reference mark it shows.
 	readonly mark: string
+	// The document grid it was laid out on.
+	readonly grid: NoteGrid
+}
+
+interface NoteGrid {
+	readonly pitch: number
+	readonly chars: CharGrid | null
 }
 
 const NO_STORIES: readonly number[] = []
@@ -258,6 +266,18 @@ export interface PlacedNote {
 	readonly frame?: PageFrame | undefined
 	// Left for the next page: the reference mark it shows (numbered where its reference was built).
 	readonly mark?: string | undefined
+	// Left for the next page, or continued there: the document grid it was laid out on.
+	readonly grid?: NoteGrid | undefined
+	// Continued: the width `from` and `height` are measured at, and the text its next line starts with, by which it goes
+	// on in a column of another width.
+	readonly width?: number | undefined
+	readonly next?: LineText | undefined
+}
+
+// The text a line starts with: its paragraph's item, and the offset in the paragraph.
+interface LineText {
+	readonly item: number
+	readonly text: number
 }
 
 // The footnote area of the page being laid out.
@@ -271,7 +291,7 @@ export class FootnoteArea implements FootnoteSink {
 	private columns = 1
 	private step = 0
 	private rtl = false
-	// The index of the last note, started on this page but too long to end here, or -1.
+	// The index of the note started on this page but too long to end here (notes after it go to the next page), or -1.
 	private splitAt = -1
 	private readonly engine: Engine
 	private readonly notes: PlacedNote[] = []
@@ -333,13 +353,10 @@ export class FootnoteArea implements FootnoteSink {
 		return this.referencedStories.length === 0 ? NO_STORIES : [...new Set(this.referencedStories)]
 	}
 
-	// Notes that start on this page.
+	// How many notes the page refers to so far, in all its columns: one referred to again (a repeated header row, a
+	// sideways cell measured again) counts once, and one continued or left from the last page is not the page's own.
 	get count(): number {
-		let count = 0
-
-		for (const note of this.notes) if (note.from === 0) count++
-
-		return count
+		return this.referenced.length
 	}
 
 	// Layout restarts: notes are laid out again as they now read and are numbered (one laid out and left for the
@@ -378,6 +395,11 @@ export class FootnoteArea implements FootnoteSink {
 			for (const [story, laid] of this.cache)
 				if (laid.numbered && !this.carry.some(note => note.story === story && note.from > 0)) this.cache.delete(story)
 
+		// Separators and notes laid out on the grid of a section before are laid out on this one's; one left for this
+		// page or continued here keeps the grid it was measured on.
+		for (const [story, laid] of this.cache)
+			if (!this.onGrid(laid.grid) && !this.carry.some(note => note.story === story)) this.cache.delete(story)
+
 		this.width = width
 		this.values = values
 		this.frame = frame
@@ -406,11 +428,29 @@ export class FootnoteArea implements FootnoteSink {
 		this.notes.length = 0
 		this.sum = 0
 
-		for (const note of this.carry) this.notes.push(note)
+		for (const note of this.carry) this.notes.push(this.atWidth(note))
 
 		this.carry = []
 		this.splitAt = -1
 		this.sum = this.stack(this.continuationHeight)
+	}
+
+	// A continued note as the area's width lays it out: from the line holding the text that comes next, which may begin
+	// with some of what was shown before.
+	private atWidth(note: PlacedNote): PlacedNote {
+		const { next, width } = note
+
+		if (note.from === 0 || next === undefined || width === undefined || Math.abs(width - this.width) <= EPSILON) return note
+
+		const { output, height } = this.laid(note.story, note)
+		const line = lineHolding(output, next)
+
+		if (line < 0) return note
+
+		// Past 0, as a continued note's is, also from its first line on.
+		const from = Math.max(output.text.lineTop(line), EPSILON / 2)
+
+		return { ...note, from, height: height - from, width: this.width }
 	}
 
 	// The room the notes take at the bottom of the text area: what they need, or more where keepAtLeast said.
@@ -444,7 +484,7 @@ export class FootnoteArea implements FootnoteSink {
 		let offset = 0
 
 		for (const note of this.notes) {
-			const text = this.laid(note.story, note.from > 0 ? note : undefined).output.text
+			const text = this.laid(note.story, note).output.text
 
 			offset = cutsOf(cuts, text, note.from, note.from + note.height, offset)
 		}
@@ -496,8 +536,10 @@ export class FootnoteArea implements FootnoteSink {
 
 		this.notes.length = notes
 
-		if (this.splitAt >= notes) this.splitAt = -1
+		// A split note still there takes the room it took, not its whole height.
+		if (this.splitAt >= 0 && this.splitAt < notes) return
 
+		this.splitAt = -1
 		this.sum = this.stack()
 	}
 
@@ -510,9 +552,19 @@ export class FootnoteArea implements FootnoteSink {
 
 		if (this.notes.some(note => note.story === story && note.from === 0)) return true
 
-		if (this.splitAt >= 0) return force
+		const split = this.splitAt >= 0
+
+		if (split && !force) return false
 
 		const laid = this.laid(story)
+
+		// The page is full, but the first line of the next column (or cell) stays: its note goes to the next page,
+		// after the split one's rest.
+		if (split) {
+			this.notes.push({ story, from: 0, height: laid.height })
+
+			return true
+		}
 
 		if (this.columns > 1) return this.addInColumns(story, laid, lineBottom, limit, force)
 
@@ -569,8 +621,15 @@ export class FootnoteArea implements FootnoteSink {
 		return true
 	}
 
-	// `from`: a note continued from an earlier page, laid out as it was there (layout restarted since).
-	private laid(story: number, from?: PlacedNote): LaidNote {
+	// Whether notes laid out now are laid out on `grid`.
+	private onGrid(grid: NoteGrid): boolean {
+		return grid.pitch === this.engine.gridPitch && grid.chars?.key === this.engine.content.charGrid?.key
+	}
+
+	// `placed`: the note on the page; one continued from an earlier page is laid out as it was there (layout restarted
+	// since), and one left for this page on the grid it was measured on.
+	private laid(story: number, placed?: PlacedNote): LaidNote {
+		const from = placed !== undefined && placed.from > 0 ? placed : undefined
 		let laid = this.cache.get(story)
 
 		// Numbered again since (per-page numbers of a paragraph moved to the next page, forgetPageRefs).
@@ -584,6 +643,8 @@ export class FootnoteArea implements FootnoteSink {
 			const part = root === undefined ? undefined : engine.model.parts[root.part]
 			const output = new PageOutput()
 			const mark = engine.notes.marks.get(story) ?? ""
+			const current: NoteGrid = { pitch: engine.gridPitch, chars: engine.content.charGrid }
+			const grid = placed?.grid ?? current
 			let height = 0
 
 			if (root !== undefined && part !== undefined && frame !== undefined) {
@@ -599,6 +660,8 @@ export class FootnoteArea implements FootnoteSink {
 				const trailing = engine.tuning.noteTrailingSpace
 				const separator = root.noteType === "separator" || root.noteType === "continuationSeparator"
 
+				engine.gridPitch = grid.pitch
+				engine.content.charGrid = grid.chars
 				height = engine.layoutBox(
 					context,
 					Region.FOOTNOTE,
@@ -612,6 +675,8 @@ export class FootnoteArea implements FootnoteSink {
 					null,
 					this.sideways
 				)
+				engine.gridPitch = current.pitch
+				engine.content.charGrid = current.chars
 			}
 
 			let numbered = false
@@ -619,7 +684,7 @@ export class FootnoteArea implements FootnoteSink {
 			for (let source = 0; source < output.sourceCount && !numbered; source++)
 				numbered = (output.sourceFlags(source) & SourceFlag.PAGE_FIELDS) !== 0
 
-			laid = { output, height, values, frame, numbered, mark }
+			laid = { output, height, values, frame, numbered, mark, grid }
 			this.cache.set(story, laid)
 
 			// Laid out with stand-ins for fonts still loading: the page is laid out again once they loaded (they
@@ -666,7 +731,7 @@ export class FootnoteArea implements FootnoteSink {
 		let column = 0
 
 		for (const note of this.notes) {
-			const laid = this.laid(note.story, note.from > 0 ? note : undefined)
+			const laid = this.laid(note.story, note)
 			let from = note.from
 
 			for (;;) {
@@ -692,7 +757,8 @@ export class FootnoteArea implements FootnoteSink {
 
 				y = columnBottom
 
-				if (cut >= laid.height - EPSILON) {
+				// Done, or only the space after its last line is left: that does not go on to the next page.
+				if (cut >= laid.height - EPSILON || !lineAfter(laid.output, cut)) {
 					this.cache.delete(note.story)
 
 					break
@@ -714,7 +780,10 @@ export class FootnoteArea implements FootnoteSink {
 					height: laid.height - from,
 					values: laid.values,
 					frame: laid.frame,
-					mark: laid.mark
+					mark: laid.mark,
+					grid: laid.grid,
+					width: this.width,
+					next: lineText(laid.output, from)
 				})
 
 				break
@@ -768,6 +837,53 @@ export class FootnoteArea implements FootnoteSink {
 
 		return Math.max(from, cut)
 	}
+}
+
+function itemOfLine(output: PageOutput, line: number): number {
+	const source = output.text.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? -1
+
+	return output.sourceInts[source * SOURCE_INTS + SourceInt.ITEM] ?? -1
+}
+
+// The text the first line at or below `from` starts with.
+function lineText(output: PageOutput, from: number): LineText | undefined {
+	const { text } = output
+
+	for (let line = 0; line < text.lineCount; line++) {
+		if (text.lineTop(line) < from - EPSILON) continue
+
+		const i = line * LINE_INTS
+
+		return { item: itemOfLine(output, line), text: text.lineInts[i + LineInt.TEXT_START] ?? 0 }
+	}
+
+	return undefined
+}
+
+// The line holding that text, or -1.
+function lineHolding(output: PageOutput, at: LineText): number {
+	const { text } = output
+	let found = -1
+
+	for (let line = 0; line < text.lineCount; line++) {
+		const i = line * LINE_INTS
+
+		if (itemOfLine(output, line) !== at.item) continue
+		if (found >= 0 && (text.lineInts[i + LineInt.TEXT_START] ?? 0) > at.text) break
+
+		found = line
+	}
+
+	return found
+}
+
+// Whether a line of the note starts at or below `from`.
+function lineAfter(output: PageOutput, from: number): boolean {
+	const text = output.text
+
+	for (let line = 0; line < text.lineCount; line++) if (text.lineTop(line) >= from - EPSILON) return true
+
+	return false
 }
 
 // Appends where a note's content [from, end) set at `offset` may break between columns (its lines' tops, then

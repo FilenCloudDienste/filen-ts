@@ -1,7 +1,7 @@
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { OpcPackage, bytesSource } from "@filen/office/core/opc"
-import type { DocxPackage } from "@filen/office/core/docx"
+import { Region, type DocumentLayout, type DocxPackage } from "@filen/office/core/docx"
 import { docxSchema, freshSlice, type DocxEditContext, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { DocxSaveError, saveDocx } from "@filen/office/core/docx/write"
@@ -12,6 +12,7 @@ import { docxNotes, noteReferences } from "../core/docx/stories/notes"
 import { openBytes } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pngHeader } from "./fuzz/ops/drawings"
+import { layOut, pageLines, type LineInfo } from "./layoutFixtures"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 const decoder = new TextDecoder()
@@ -944,5 +945,186 @@ describe("docx notes inserted beside tracked changes and links", () => {
 		expect(reference(opened.editor)).toEqual(["content_control"])
 		expect(await read(await saved(opened), "word/document.xml")).toMatch(/<w:sdtContent>.*footnoteReference.*<\/w:sdtContent>/)
 		opened.editor.dispose()
+	})
+})
+
+describe("docx footnotes after one that runs over the page", () => {
+	const lines = (count: number): string => Array.from({ length: count }, (_, k) => p(`line ${String(k + 1)}`)).join("")
+	const referring = (text: string, id: number): string => `<w:r><w:t>${text}</w:t></w:r>${REFERENCE("footnote", String(id))}`
+	const paragraph = (content: string): string => `<w:p>${content}</w:p>`
+	const noteOf = (id: number, count: number): string =>
+		`<w:footnote w:id="${String(id)}"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> note${String(id)}</w:t></w:r></w:p>${lines(count - 1)}</w:footnote>`
+	const section = (columns: number, extra = ""): string =>
+		`<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:cols w:num="${String(columns)}" w:space="720"/>${extra}</w:sectPr>`
+	const settings = (extra = ""): string => `<w:footnotePr>${extra}<w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>`
+	const FOOTNOTES = SEPARATORS("footnote") + noteOf(1, 31) + noteOf(2, 2) + noteOf(3, 1)
+	const body = (result: DocumentLayout, page: number): LineInfo[] => pageLines(result, page).filter(line => line.region === Region.BODY)
+	// The first line of each note, by page.
+	const started = (result: DocumentLayout): string[] =>
+		result.pages.flatMap((_, page) =>
+			pageLines(result, page)
+				.filter(line => line.region === Region.FOOTNOTE && line.text.includes("note"))
+				.map(line => `${String(page + 1)}: ${line.text}`)
+		)
+
+	for (const columns of [1, 2]) {
+		const spanning = section(2, `<w15:footnoteColumns w:val="${String(columns)}"/>`)
+
+		it(`carries the note of the next column's first line to the next page (w15:footnoteColumns ${String(columns)})`, async () => {
+			const result = await layOut(
+				buildDocx({
+					body: lines(50) + paragraph(referring("one", 1)) + paragraph(referring("two", 2)) + lines(150) + spanning,
+					footnotes: FOOTNOTES,
+					settings: settings()
+				})
+			)
+
+			expect(body(result, 0).find(line => line.text === "two2")).toMatchObject({ x: 432, top: 96 })
+			expect(started(result)).toEqual(["1: 1 note1", "2: 2 note2"])
+		})
+
+		it(`keeps the columns when a note refused after it moves its line on (w15:footnoteColumns ${String(columns)})`, async () => {
+			const result = await layOut(
+				buildDocx({
+					body:
+						lines(50) +
+						paragraph(referring("one", 1)) +
+						paragraph(
+							`${referring("two", 2)}<w:r><w:br/></w:r>${referring("three", 3)}<w:r><w:br/><w:t>four</w:t><w:br/><w:t>five</w:t></w:r>`
+						) +
+						lines(150) +
+						spanning,
+					footnotes: FOOTNOTES,
+					settings: settings()
+				})
+			)
+			const first = body(result, 0)
+
+			// The first column still ends with the first reference, right above the notes.
+			expect(first.filter(line => line.x < 300).map(line => line.text)).toHaveLength(51)
+			expect(first.filter(line => line.x < 300).at(-1)?.text).toBe("one1")
+			expect(first.filter(line => line.x > 300).map(line => line.text.trim())).toEqual(["two2"])
+			expect(started(result)).toEqual(["1: 1 note1", "2: 2 note2", "2: 3 note3"])
+		})
+	}
+
+	it("carries the note of a later cell's first line to the next page", async () => {
+		const cell = (content: string): string => `<w:tc><w:tcPr><w:tcW w:w="4680" w:type="dxa"/></w:tcPr>${content}</w:tc>`
+		const result = await layOut(
+			buildDocx({
+				body:
+					'<w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4680"/><w:gridCol w:w="4680"/></w:tblGrid><w:tr>' +
+					cell(lines(40) + paragraph(referring("one", 1))) +
+					cell(paragraph(referring("two", 2))) +
+					"</w:tr></w:tbl>" +
+					lines(90) +
+					section(1),
+				footnotes: FOOTNOTES,
+				settings: settings()
+			})
+		)
+
+		expect(started(result)).toEqual(["1: 1 note1", "2: 2 note2"])
+	})
+
+	it("numbers the next page's notes from its own first one when numbering restarts on each page", async () => {
+		const result = await layOut(
+			buildDocx({
+				body:
+					lines(50) +
+					paragraph(referring("one", 1)) +
+					paragraph(referring("two", 2)) +
+					lines(65) +
+					paragraph(referring("three", 3)) +
+					lines(90) +
+					section(2, '<w15:footnoteColumns w:val="1"/>'),
+				footnotes: FOOTNOTES,
+				settings: settings('<w:numRestart w:val="eachPage"/>')
+			})
+		)
+
+		expect(started(result)).toEqual(["1: 1 note1", "2: 2 note2", "2: 1 note3"])
+		expect(body(result, 1).some(line => line.text === "three1")).toBe(true)
+	})
+
+	describe("numbered on each page, each column with its own notes", () => {
+		const cell = (content: string): string => `<w:tc><w:tcPr><w:tcW w:w="2160" w:type="dxa"/></w:tcPr>${content}</w:tc>`
+		const row = (first: string, second: string): string =>
+			'<w:tbl><w:tblPr><w:tblW w:w="4320" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="2160"/><w:gridCol w:w="2160"/></w:tblGrid><w:tr>' +
+			`${cell(first)}${cell(second)}</w:tr></w:tbl>`
+		const one = paragraph(referring("one", 1))
+		const two = paragraph(referring("two", 2))
+		const three = paragraph(referring("three", 3))
+		const numbered = async (content: string, footnotes: string): Promise<{ references: string[]; notes: string[] }> => {
+			const result = await layOut(
+				buildDocx({
+					body: content + section(2),
+					footnotes: SEPARATORS("footnote") + footnotes,
+					settings: settings('<w:numRestart w:val="eachPage"/>')
+				})
+			)
+
+			return {
+				references: result.pages.flatMap((_, page) =>
+					body(result, page)
+						.map(line => line.text)
+						.filter(text => /^(one|two|three)/.test(text))
+				),
+				notes: started(result)
+			}
+		}
+
+		it("numbers on in the next column and restarts on the next page", async () => {
+			expect(await numbered(one + lines(53) + two + lines(53) + three, noteOf(1, 1) + noteOf(2, 1) + noteOf(3, 1))).toEqual({
+				references: ["one1", "two2", "three1"],
+				notes: ["1: 1 note1", "1: 2 note2", "2: 1 note3"]
+			})
+		})
+
+		it("counts a note left whole for the next column", async () => {
+			expect(await numbered(row(one + lines(45), two) + lines(5) + three, noteOf(1, 11) + noteOf(2, 2) + noteOf(3, 1))).toEqual({
+				references: ["one1", "two2", "three3"],
+				notes: ["1: 1 note1", "1: 2 note2", "1: 3 note3"]
+			})
+		})
+
+		it("counts a note left for the next column by one that runs over", async () => {
+			expect(await numbered(row(lines(40) + one, two) + lines(5) + three, noteOf(1, 31) + noteOf(2, 2) + noteOf(3, 1))).toEqual({
+				references: ["one1", "two2", "three3"],
+				notes: ["1: 1 note1", "1: 2 note2", "1: 3 note3"]
+			})
+		})
+
+		it("counts the note of a header row repeated in the next column once", async () => {
+			const table = (rows: number): string =>
+				'<w:tbl><w:tblPr><w:tblW w:w="4320" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4320"/></w:tblGrid>' +
+				`<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell(one)}</w:tr>` +
+				Array.from({ length: rows }, (_, k) => `<w:tr>${cell(p(`row ${String(k + 1)}`))}</w:tr>`).join("") +
+				"</w:tbl>"
+
+			expect(await numbered(table(60) + two + three, noteOf(1, 1) + noteOf(2, 1) + noteOf(3, 1))).toEqual({
+				references: ["one1", "one1", "two2", "three3"],
+				notes: ["1: 1 note1", "1: 1 note1", "1: 2 note2", "1: 3 note3"]
+			})
+		})
+	})
+
+	it("counts the notes of sideways cells once when numbering restarts on each page", async () => {
+		const cell = (content: string): string =>
+			`<w:tc><w:tcPr><w:tcW w:w="1000" w:type="dxa"/><w:textDirection w:val="btLr"/></w:tcPr>${content}</w:tc>`
+		const result = await layOut(
+			buildDocx({
+				body:
+					'<w:tbl><w:tblPr><w:tblW w:w="2000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="1000"/></w:tblGrid>' +
+					`<w:tr>${cell(paragraph(referring("one", 1)))}${cell(paragraph(referring("two", 2)))}</w:tr></w:tbl>` +
+					paragraph(referring("three", 3)) +
+					section(1),
+				footnotes: SEPARATORS("footnote") + noteOf(1, 1) + noteOf(2, 1) + noteOf(3, 1),
+				settings: settings('<w:numRestart w:val="eachPage"/>')
+			})
+		)
+
+		expect(started(result)).toEqual(["1: 1 note1", "1: 2 note2", "1: 3 note3"])
+		expect(body(result, 0).some(line => line.text === "three3")).toBe(true)
 	})
 })
