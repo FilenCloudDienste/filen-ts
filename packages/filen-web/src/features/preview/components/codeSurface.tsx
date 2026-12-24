@@ -12,6 +12,7 @@ import { setCodeViewSettings, useCodeViewSettings } from "@/features/preview/lib
 import { codeViewKey, codeViewSettingsChange } from "@/features/preview/lib/codeViewKeys.logic"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
 import { isImeKeydown } from "@filen/shared/keymap"
+import { affordableGrammar } from "@/features/preview/lib/markdownNesting"
 import { usePreviewDownload } from "@/features/preview/lib/accessMode"
 import { encodingShortName, type TextBuffer, type TextFile } from "@/features/preview/lib/textFile"
 import type { TextEncodingControls } from "@/features/preview/hooks/usePreviewTextFile"
@@ -73,7 +74,11 @@ export function CodeSurface({
 }: CodeSurfaceProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const settings = useCodeViewSettings()
-	const [language, setLanguage] = useState<CodeLanguageId | "">(() => (isCodeLanguageId(tag) ? tag : ""))
+	const [language, setLanguage] = useState<CodeLanguageId | "">(() => {
+		const grammar = affordableGrammar(tag, file.text)
+
+		return isCodeLanguageId(grammar) ? grammar : ""
+	})
 	const [indent, setIndent] = useState<CodeIndent>(() => detectIndent(file.text))
 	const [chrome] = useState(() => new CodeChrome({ settings, language, indent }))
 	const [dirty, setDirty] = useState(false)

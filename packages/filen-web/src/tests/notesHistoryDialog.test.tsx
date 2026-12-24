@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 // A note edited for years keeps hundreds of versions: the history list mounts a window of them, and the oldest one
-// stays reachable and previewable.
+// stays reachable and previewable. A failed read offers another try, a version that cannot be rendered stays inside the
+// dialog, and only who may edit the note may restore one.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 import { createElement } from "react"
@@ -11,7 +12,9 @@ import { stubElementSize } from "@/tests/stubElementSize"
 
 const COUNT = 300
 
-const { history } = vi.hoisted(() => ({
+const { state, refetch, history } = vi.hoisted(() => ({
+	state: { query: null as null | { status: "error"; error: unknown; isFetching: boolean }, throws: false },
+	refetch: vi.fn(() => Promise.resolve()),
 	history: Array.from({ length: 300 }, (_, index): NoteHistory => ({
 		id: BigInt(index + 1),
 		preview: `version ${String(index)}`,
@@ -23,15 +26,24 @@ const { history } = vi.hoisted(() => ({
 }))
 
 vi.mock("@/features/notes/queries/notes", () => ({ useLiveNote: (note: Note) => note }))
-vi.mock("@/features/notes/queries/noteHistory", () => ({ useNoteHistoryQuery: () => ({ status: "success", data: history }) }))
+vi.mock("@/features/notes/queries/noteHistory", () => ({
+	useNoteHistoryQuery: () => ({ ...(state.query ?? { status: "success", data: history }), refetch })
+}))
+vi.mock("@/queries/account", () => ({ useAccountSelect: (select: (info: { id: bigint }) => unknown) => select({ id: 1n }) }))
 vi.mock("@/features/notes/lib/history", () => ({ restoreNoteFromHistory: vi.fn() }))
 vi.mock("@/features/notes/components/reader/noteReaderByType", () => ({
-	NoteReaderByType: ({ content }: { content: string }) => createElement("p", null, content)
+	NoteReaderByType: ({ content }: { content: string }) => {
+		if (state.throws) {
+			throw new RangeError("Maximum call stack size exceeded")
+		}
+
+		return createElement("p", null, content)
+	}
 }))
 
 import { HistoryDialog } from "@/features/notes/components/historyDialog"
 
-const note = { uuid: "11111111-1111-1111-1111-111111111111", noteType: "text" } as unknown as Note
+const note = { uuid: "11111111-1111-1111-1111-111111111111", noteType: "text", ownerId: 1n, participants: [] } as unknown as Note
 
 let restoreSize: () => void = () => undefined
 const offsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight")
@@ -50,7 +62,21 @@ afterAll(() => {
 	}
 })
 
-afterEach(cleanup)
+afterEach(() => {
+	cleanup()
+	state.query = null
+	state.throws = false
+})
+
+function viewFirst(): void {
+	const first = screen.getAllByRole("listitem")[0]
+
+	if (first === undefined) {
+		throw new Error("no rows")
+	}
+
+	fireEvent.click(within(first).getByRole("button", { name: "View" }))
+}
 
 describe("HistoryDialog with many versions", () => {
 	it("mounts a window of the versions, each placed among all of them", () => {
@@ -104,5 +130,64 @@ describe("HistoryDialog with many versions", () => {
 
 		expect(screen.getByText("Restore this version?")).toBeTruthy()
 		expect(screen.getByText(/stays in the history/)).toBeTruthy()
+	})
+})
+
+describe("HistoryDialog restore access", () => {
+	const shared = (permissionsWrite: boolean) =>
+		({ ...note, ownerId: 2n, participants: [{ userId: 1n, isOwner: false, permissionsWrite }] }) as unknown as Note
+
+	it("lets a participant who can only view read versions, not restore them", () => {
+		render(createElement(HistoryDialog, { note: shared(false), onClose: vi.fn() }))
+
+		expect(screen.queryByRole("button", { name: "Restore" })).toBeNull()
+
+		viewFirst()
+
+		expect(screen.getByText("content 0")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Restore" })).toBeNull()
+	})
+
+	it("offers restore to a participant who can edit", () => {
+		render(createElement(HistoryDialog, { note: shared(true), onClose: vi.fn() }))
+
+		expect(screen.getAllByRole("button", { name: "Restore" }).length).toBeGreaterThan(0)
+
+		viewFirst()
+
+		expect(screen.getByRole("button", { name: "Restore" })).toBeTruthy()
+	})
+})
+
+describe("HistoryDialog failures", () => {
+	it("says why the versions could not be read and reads them again on Try again", () => {
+		state.query = { status: "error", error: new Error("Gateway down"), isFetching: false }
+		render(createElement(HistoryDialog, { note, onClose: vi.fn() }))
+
+		expect(screen.getByRole("alert").textContent).toContain("Couldn't load history")
+
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+
+		expect(refetch).toHaveBeenCalledTimes(1)
+	})
+
+	it("disables Try again while a read runs", () => {
+		state.query = { status: "error", error: new Error("Gateway down"), isFetching: true }
+		render(createElement(HistoryDialog, { note, onClose: vi.fn() }))
+
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: "Try again" }).disabled).toBe(true)
+	})
+
+	it("contains a version that cannot be rendered, with the way back to the list", () => {
+		vi.spyOn(console, "error").mockImplementation(() => undefined)
+		state.throws = true
+		render(createElement(HistoryDialog, { note, onClose: vi.fn() }))
+		viewFirst()
+
+		expect(screen.getByRole("alert").textContent).toContain("This note couldn't be displayed.")
+
+		fireEvent.click(screen.getByRole("button", { name: "Back to list" }))
+
+		expect(screen.getAllByRole("listitem").length).toBeGreaterThan(0)
 	})
 })

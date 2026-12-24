@@ -6,6 +6,7 @@ import { IN_EDITORS, OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { CodeMirrorSource } from "@/features/preview/components/codeMirrorSource"
 import { useCodeMirrorTransformHost } from "@/features/preview/lib/codeMirrorTransformHost"
 import { SelectionTransformRoot } from "@/features/assistant/transform/selectionTransform"
+import { NoteRenderBoundary } from "@/features/notes/components/noteRenderBoundary"
 import { usePublishNoteDocument } from "@/features/notes/hooks/usePublishNoteDocument"
 import { MarkdownRenderer } from "@/features/preview/components/markdownRenderer"
 import { MarkdownViewSwitch } from "@/features/preview/components/markdownViewSwitch"
@@ -135,10 +136,13 @@ export function NoteMarkdownEditor({ note, controller }: { note: Note; controlle
 			</div>
 			{choice.read ? (
 				<div className="min-h-0 flex-1">
-					<MarkdownRenderer
-						text={readValue}
-						alt={note.title ?? ""}
-					/>
+					{/* Its own boundary: the editor and the view switch outlive a note Read cannot render. */}
+					<NoteRenderBoundary key={readValue}>
+						<MarkdownRenderer
+							text={readValue}
+							alt={note.title ?? ""}
+						/>
+					</NoteRenderBoundary>
 				</div>
 			) : null}
 		</div>

@@ -2,6 +2,7 @@ import { type MouseEvent, type ReactNode } from "react"
 import { cn } from "@filen/shared"
 import { MarkdownView, type MarkdownComponents, type MarkdownExtensions, type MarkdownUrlTransform } from "@filen/office/react/markdown"
 import { markdownUrlTransform } from "@/features/preview/components/markdownViewer.logic"
+import { markdownNestsTooDeep } from "@/features/preview/lib/markdownNesting"
 import { useTrustedLinkGate } from "@/lib/trustedLinks/useTrustedLinkGate"
 
 // Shared rendered-markdown surface: file preview, the notes reader and editor preview, and the assistant's
@@ -105,12 +106,16 @@ function MarkdownBody({
 			onClick={onClick}
 			onAuxClick={onAuxClick}
 		>
-			<MarkdownView
-				text={text}
-				components={components}
-				urlTransform={urlTransform ?? markdownUrlTransform}
-				extensions={extensions}
-			/>
+			{markdownNestsTooDeep(text) ? (
+				<pre className="font-mono text-sm break-words whitespace-pre-wrap">{text}</pre>
+			) : (
+				<MarkdownView
+					text={text}
+					components={components}
+					urlTransform={urlTransform ?? markdownUrlTransform}
+					extensions={extensions}
+				/>
+			)}
 		</div>
 	)
 }

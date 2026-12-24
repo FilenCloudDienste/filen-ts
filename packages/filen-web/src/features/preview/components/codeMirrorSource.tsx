@@ -4,6 +4,7 @@ import { EditorView } from "@codemirror/view"
 import { codeEditorSetup, codeFillParent, codeReadOnly, codeTheme } from "@filen/office/dom/code"
 import { CodeEditor } from "@filen/office/react/code"
 import { languageExtensionFor, useEditorKeymap, type EditorKeymapCommands } from "@/features/preview/lib/codeMirrorShared"
+import { affordableGrammar } from "@/features/preview/lib/markdownNesting"
 import type { Unencodable } from "@filen/shared/textEncoding"
 import { encodeTextFile, lineBreak, writeTextFile, type TextBuffer, type TextFileFormat } from "@/features/preview/lib/textFile"
 import { lineBreaksField, otherLineBreaks, type LineBreaks } from "@/features/preview/lib/lineBreaks"
@@ -136,7 +137,9 @@ export function CodeMirrorSource({
 	const changed = changedProp === true
 	const editable = editableProp ?? false
 	const onDirtyChange = onDirtyChangeProp ?? noopDirtyChange
-	const languageExtension = languageExtensionFor(tag)
+	const [seed] = useState(text)
+	// A host's command bar brings its own.
+	const languageExtension = chrome === undefined ? languageExtensionFor(affordableGrammar(tag, seed)) : null
 	// Find, replace and (in markdown) formatting, on the user's own shortcuts.
 	const editorKeymap = useEditorKeymap(tag === "markdown", chrome?.keymap)
 	const [lock] = useState(emptyCompartment)
@@ -144,7 +147,6 @@ export function CodeMirrorSource({
 	// Holds the change listener, installed once the view exists (handleCreateEditor).
 	const [changes] = useState(emptyCompartment)
 	const viewRef = useRef<EditorView | null>(null)
-	const [seed] = useState(text)
 	// The file's line breaks other than its own ending, mapped through every edit so a save keeps them (lineBreaks.ts).
 	const [breaks] = useState(() => (format === undefined ? null : lineBreaksField(otherLineBreaks(seed, lineBreak(format.lineEnding)))))
 	// The doc the view was created with, which dirty compares against.

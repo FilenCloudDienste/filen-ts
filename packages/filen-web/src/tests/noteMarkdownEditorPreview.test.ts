@@ -11,12 +11,13 @@ import type { Note } from "@filen/sdk-rs"
 import type { NoteEditorController } from "@/features/notes/hooks/useNoteEditor"
 import "@/lib/i18n"
 
-const { renderedPreviews, actions, actionOptions, overlayGuard, LIVE } = vi.hoisted(() => ({
+const { renderedPreviews, actions, actionOptions, overlayGuard, LIVE, broken } = vi.hoisted(() => ({
 	renderedPreviews: [] as string[],
 	actions: new Map<string, (event: KeyboardEvent) => void>(),
 	actionOptions: new Map<string, unknown>(),
 	overlayGuard: () => true,
-	LIVE: { live: true }
+	LIVE: { live: true },
+	broken: { throws: false }
 }))
 
 vi.mock("@/lib/storage/adapter", () => ({
@@ -42,6 +43,10 @@ vi.mock("@/features/preview/hooks/useLivePreview", () => ({
 
 vi.mock("@/features/preview/components/markdownRenderer", () => ({
 	MarkdownRenderer: ({ text }: { text: string }) => {
+		if (broken.throws) {
+			throw new RangeError("Maximum call stack size exceeded")
+		}
+
 		renderedPreviews.push(text)
 
 		return createElement("output", null, text)
@@ -117,6 +122,7 @@ function press(action: string): void {
 beforeEach(() => {
 	renderedPreviews.length = 0
 	onChange.mockClear()
+	broken.throws = false
 	setMarkdownView({ edit: "live", read: false })
 	headerSlot = document.body.appendChild(document.createElement("header"))
 })
@@ -203,6 +209,31 @@ describe("NoteMarkdownEditor — views", () => {
 
 		expect(screen.getByRole("status").textContent).toBe("# seed")
 		expect(editor().dataset["live"]).toBe("off")
+	})
+})
+
+describe("NoteMarkdownEditor — a note Read cannot render", () => {
+	it("keeps the editor and the view switch, and reads again once the text is fixed", () => {
+		vi.spyOn(console, "error").mockImplementation(() => undefined)
+		setMarkdownView({ edit: "source", read: true })
+		broken.throws = true
+		renderEditor()
+
+		const before = editor()
+
+		expect(screen.getByRole("alert").textContent).toContain("This note couldn't be displayed.")
+
+		fireEvent.click(screen.getByRole("button", { name: "Read" }))
+
+		expect(screen.queryByRole("alert")).toBeNull()
+		expect(editor()).toBe(before)
+		expect(editor().closest(".hidden")).toBeNull()
+
+		type("# fixed")
+		broken.throws = false
+		fireEvent.click(screen.getByRole("button", { name: "Read" }))
+
+		expect(screen.getByRole("status").textContent).toBe("# fixed")
 	})
 })
 

@@ -108,6 +108,22 @@ describe("the preview's markdown", () => {
 	})
 })
 
+describe("markdown its parser would freeze on", () => {
+	it("shows its source", () => {
+		const text = `${">".repeat(20_000)} deep`
+		const { container } = render(
+			<MarkdownRenderer
+				text={text}
+				alt="note"
+			/>,
+			{ wrapper: queryClientWrapper(createTestQueryClient()) }
+		)
+
+		expect(container.querySelector("blockquote")).toBeNull()
+		expect(screen.getByRole("document", { name: "note" }).textContent).toBe(text)
+	})
+})
+
 describe("previewMarkdownUrlTransform", () => {
 	it("keeps a data: image source, and links only by the link policy", () => {
 		expect(previewMarkdownUrlTransform("data:image/png;base64,AA==", "src")).toBe("data:image/png;base64,AA==")

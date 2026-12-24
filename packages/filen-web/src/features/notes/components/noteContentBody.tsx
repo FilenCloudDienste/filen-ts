@@ -5,10 +5,14 @@ import { NoteTextCodeEditor } from "@/features/notes/components/noteTextCodeEdit
 import { NoteMarkdownEditor } from "@/features/notes/components/noteMarkdownEditor"
 import { RichTextEditor } from "@/features/notes/components/editor/richTextEditor"
 import { ChecklistEditor } from "@/features/notes/components/editor/checklistEditor"
+import { NoteRenderBoundary } from "@/features/notes/components/noteRenderBoundary"
 import { NoteReaderByType } from "@/features/notes/components/reader/noteReaderByType"
+import { noteContentQueryKey } from "@/features/notes/queries/noteContent"
+import { queryClient } from "@/queries/client"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { PendingState } from "@/components/pendingState"
 import { CannotDecryptState } from "@/components/cannotDecryptState"
+import { Button } from "@/components/ui/button"
 
 // Per-type dispatch, once the editor controller has a seed to render. `noteType` is the wasm STRING
 // union (never the uniffi enum object) — exhaustive over its 5 members so a future variant fails to
@@ -92,7 +96,7 @@ export function NoteContentBody({
 }) {
 	// Not a destructuring default, which the React Compiler cannot lower.
 	const hideCompletedChecklist = hideCompletedChecklistProp ?? false
-	const { t } = useTranslation("notes")
+	const { t } = useTranslation(["notes", "common"])
 	const controller = useNoteEditor(note, currentUserId)
 
 	if (controller.status === "pending") {
@@ -110,14 +114,32 @@ export function NoteContentBody({
 
 	if (controller.status === "error") {
 		return (
-			<div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 p-8 text-center">
-				<p className="text-sm font-medium">{t("notesContentLoadError")}</p>
-				{controller.errorDto !== undefined ? (
-					<p className="text-sm text-muted-foreground">{errorLabel(controller.errorDto)}</p>
-				) : null}
+			<div
+				role="alert"
+				className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center"
+			>
+				<div className="flex flex-col gap-1">
+					<p className="text-sm font-medium">{t("notesContentLoadError")}</p>
+					{controller.errorDto !== undefined ? (
+						<p className="text-sm text-muted-foreground">{errorLabel(controller.errorDto)}</p>
+					) : null}
+				</div>
+				<Button
+					size="sm"
+					variant="outline"
+					disabled={controller.fetchStatus === "fetching"}
+					onClick={() => {
+						void queryClient.refetchQueries({ queryKey: noteContentQueryKey(note.uuid), exact: true })
+					}}
+				>
+					{t("common:tryAgain")}
+				</Button>
 			</div>
 		)
 	}
+
+	// Text and code share one editor, which keeps its text, undo history and scroll position when one becomes the other.
+	const surface = note.noteType === "code" ? "text" : note.noteType
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col">
@@ -129,11 +151,13 @@ export function NoteContentBody({
 					{t("noteSizeLimitReached")}
 				</p>
 			) : null}
-			<BodyByType
-				note={note}
-				controller={controller}
-				hideCompletedChecklist={hideCompletedChecklist}
-			/>
+			<NoteRenderBoundary key={`${surface}:${controller.remountKey}`}>
+				<BodyByType
+					note={note}
+					controller={controller}
+					hideCompletedChecklist={hideCompletedChecklist}
+				/>
+			</NoteRenderBoundary>
 		</div>
 	)
 }

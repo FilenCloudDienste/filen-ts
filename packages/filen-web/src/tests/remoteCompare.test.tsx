@@ -2,6 +2,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { cleanup, render, waitFor } from "@testing-library/react"
+import { EditorState, type Extension } from "@codemirror/state"
+import { language } from "@codemirror/language"
 import type { File } from "@filen/sdk-rs"
 import "@/lib/i18n"
 import { testUuid } from "@/tests/support/uuid"
@@ -10,7 +12,8 @@ import { testUuid } from "@/tests/support/uuid"
 // the newer version's decoded text does not, so the mark never shows as a change; the newer version is read as Unicode
 // where it is, else in the codepage the file was read in, else as the detector guesses.
 
-const { compared, theirsBytes, guessed } = vi.hoisted(() => ({
+const { compared, grammars, theirsBytes, guessed } = vi.hoisted(() => ({
+	grammars: [] as boolean[],
 	compared: [] as { theirs: string; mine: string }[],
 	theirsBytes: { current: new Uint8Array(0) },
 	guessed: { current: 0 }
@@ -18,8 +21,9 @@ const { compared, theirsBytes, guessed } = vi.hoisted(() => ({
 
 vi.mock("@filen/office/dom/code", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/dom/code")>("@filen/office/dom/code")),
-	mountCodeCompare: ({ theirs, mine }: { theirs: string; mine: string }) => {
+	mountCodeCompare: ({ theirs, mine, extensions }: { theirs: string; mine: string; extensions: Extension }) => {
 		compared.push({ theirs, mine })
+		grammars.push(EditorState.create({ extensions }).facet(language) !== null)
 
 		return () => undefined
 	}
@@ -47,12 +51,13 @@ beforeEach(() => {
 	vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }))
 })
 
-const { RemoteFileCompare } = await import("@/features/preview/components/remoteCompare")
+const { RemoteCompare, RemoteFileCompare } = await import("@/features/preview/components/remoteCompare")
 const { narrowItem } = await import("@/features/drive/lib/item")
 
 afterEach(() => {
 	cleanup()
 	compared.length = 0
+	grammars.length = 0
 	guessed.current = 0
 })
 
@@ -72,6 +77,23 @@ const THEIRS = narrowItem({
 
 // "При" in windows-1251.
 const CYRILLIC = Uint8Array.of(0xcf, 0xf0, 0xe8)
+
+describe("RemoteCompare", () => {
+	it.each([
+		["reads ordinary markdown with its grammar", "- a", true],
+		["leaves markdown its parser would freeze on plain", `${"- ".repeat(5000)}x`, false]
+	])("%s", (_, text, grammar) => {
+		render(
+			<RemoteCompare
+				theirs={{ status: "ready", text }}
+				mine="- b"
+				tag="markdown"
+			/>
+		)
+
+		expect(grammars).toEqual([grammar])
+	})
+})
 
 describe("RemoteFileCompare", () => {
 	it("compares a UTF-16 file with a mark without the mark", async () => {

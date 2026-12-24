@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { codeLanguageIdFor, highlightCodeRuns, mountCodeHighlightStyle, type CodeRun } from "@filen/office/dom/code"
 import { scheduleIdle } from "@filen/shared/dom/scheduleIdle"
 import { useNearViewport } from "@/lib/useNearViewport"
+import { affordableGrammar } from "@/features/preview/lib/markdownNesting"
 import { FENCE_MAX_CHARS, FENCE_MAX_LINES, FenceBudgetContext, type FenceBudget } from "@/features/preview/lib/fenceBudget"
 
 // Code highlighted as the editor would (a markdown file's fences, a notebook's cells): a block is highlighted once it
@@ -99,7 +100,8 @@ export function HighlightedFence({ language, text, className }: { language: stri
 	const [highlight, setHighlight] = useState<Highlight | null>(null)
 	// The text this fence has charged its budget for, held until it charges for another or unmounts.
 	const charged = useRef<{ budget: FenceBudget; text: string } | null>(null)
-	const id = codeLanguageIdFor(language)
+	const named = codeLanguageIdFor(language)
+	const id = named === null || affordableGrammar(named, text) === "" ? null : named
 	const current = highlight?.text === text && highlight.id === id ? highlight : null
 
 	useEffect(() => {

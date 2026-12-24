@@ -3,6 +3,7 @@
 import { createElement, createRef, type ComponentProps } from "react"
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { language } from "@codemirror/language"
 import { EditorView, runScopeHandlers } from "@codemirror/view"
 import "@/lib/i18n"
 import type { MarkdownBar } from "@/features/preview/components/codeCommandBar"
@@ -293,6 +294,16 @@ describe("the text and code command bar", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Indentation" }))
 		fireEvent.click(await screen.findByRole("menuitemradio", { name: "Tabs" }))
 		expect(await screen.findByText("Tabs")).toBeTruthy()
+	})
+
+	it.each([
+		["opens ordinary markdown with its grammar", "- a", "Markdown"],
+		["opens markdown its parser would freeze on as plain text", `${"- ".repeat(5000)}x`, "Plain text"]
+	])("%s", (_, text, name) => {
+		const view = mount(text, { tag: "markdown" })
+
+		expect(screen.getByText(name)).toBeTruthy()
+		expect(view.state.facet(language) !== null).toBe(name === "Markdown")
 	})
 
 	it("tells a CRLF file with a byte order mark, and saves it as it was", async () => {

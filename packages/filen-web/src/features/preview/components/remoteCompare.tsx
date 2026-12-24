@@ -6,6 +6,7 @@ import { type DriveItem } from "@/features/drive/lib/item"
 import { readTextFileDetected } from "@/features/preview/lib/encodingGuess"
 import { codeMirrorLanguageFor, itemTypeExtension } from "@/features/drive/lib/preview.logic"
 import { languageExtensionFor, useCodePhrases } from "@/features/preview/lib/codeMirrorShared"
+import { affordableGrammar } from "@/features/preview/lib/markdownNesting"
 import { usePreviewBytes } from "@/features/preview/hooks/usePreviewBytes"
 import { LoadingState } from "@/components/loadingState"
 import { isNarrowViewport } from "@/features/shell/lib/breakpoints"
@@ -37,7 +38,7 @@ export function RemoteCompare({
 	const theirsText = theirs.status === "ready" ? theirs.text : null
 	// The edits as a save writes them may begin with the file's byte order mark, which theirs (decoded) does not.
 	const mine = mineText.startsWith("\uFEFF") ? mineText.slice(1) : mineText
-	const language = languageExtensionFor(tag)
+	const language = languageExtensionFor(affordableGrammar(tag, mine, theirsText ?? ""))
 	const phrases = useCodePhrases()
 	const hostRef = useRef<HTMLDivElement>(null)
 	// Side by side needs the width; a narrow window gets one column with both versions interleaved.

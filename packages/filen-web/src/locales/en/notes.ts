@@ -131,6 +131,8 @@ export const notes = {
 	notesSelectPromptDescription: "Choose a note from the list, or create a new one.",
 	/** Editor card — title shown when the selected note's content fails to load; the body is the failing query's own errorLabel */
 	notesContentLoadError: "Couldn't load note content",
+	/** Editor card, history dialog — shown with a Try again button in place of a note (or its rendered markdown) that failed to render */
+	notesRenderError: "This note couldn't be displayed.",
 
 	// ── Read-only content renderers ─────────────────────────────────────────────
 	/** Checklist reader — centered muted state for a checklist note with no items yet */
@@ -344,14 +346,8 @@ export const notes = {
 	noteParticipantCanEdit: "Can edit",
 	/** Participants panel — permission option and read-only label: the participant may only read the note */
 	noteParticipantCanView: "Can view",
-	/** Participants panel — accessible label on a row's permission select; {{name}} = the participant's display name */
+	/** Participants panel — accessible label on the permission choices in a row's actions menu; {{name}} = the participant's display name */
 	noteParticipantPermissionLabel: "Permission for {{name}}",
-	/** Participants panel — tooltip and accessible label on a row's remove button; {{name}} = the participant's display name */
-	noteParticipantRemoveAction: "Remove {{name}}",
-	/** Participants panel — tooltip and accessible label on a row's block button; {{name}} = the participant's display name */
-	noteParticipantBlockAction: "Block {{name}}",
-	/** Participants panel — tooltip and accessible label on a row's unblock button; {{name}} = the participant's display name */
-	noteParticipantUnblockAction: "Unblock {{name}}",
 	/** Participants panel — remove confirm dialog body; {{email}} = the participant's email */
 	noteParticipantRemoveDialogBody: "{{email}} will lose access to this note.",
 	/** Add-participants sub-view — body above the contact list */

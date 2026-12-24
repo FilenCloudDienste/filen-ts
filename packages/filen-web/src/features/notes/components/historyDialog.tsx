@@ -2,13 +2,16 @@ import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 import { ArrowLeftIcon, HistoryIcon, RotateCcwIcon } from "lucide-react"
-import type { Note, NoteHistory } from "@filen/sdk-rs"
+import type { Note, NoteHistory, UserInfo } from "@filen/sdk-rs"
 import { sortNoteHistory } from "@filen/shared"
 import { useLiveNote } from "@/features/notes/queries/notes"
 import { useNoteHistoryQuery } from "@/features/notes/queries/noteHistory"
 import { restoreNoteFromHistory } from "@/features/notes/lib/history"
+import { hasNoteWriteAccess } from "@/features/notes/lib/sort"
 import { noteTypeIcon } from "@/features/notes/lib/icon.logic"
+import { NoteRenderBoundary } from "@/features/notes/components/noteRenderBoundary"
 import { NoteReaderByType } from "@/features/notes/components/reader/noteReaderByType"
+import { useAccountSelect } from "@/queries/account"
 import { formatDateTime } from "@/lib/formatDate"
 import { errorLabel } from "@/lib/i18n/errorLabel"
 import { useIsOnline } from "@/lib/useIsOnline"
@@ -26,14 +29,18 @@ import { DialogListRows } from "@/components/dialogListRows"
 // A row's two lines (20px and 16px) in its py-2.
 const HISTORY_ROW_HEIGHT = 52
 
+function selectAccountId(info: UserInfo): bigint {
+	return info.id
+}
+
 export interface HistoryDialogProps {
 	note: Note
 	onClose: () => void
 }
 
 // Version-history panel — mounted-when-active by the surface's dialog host, open to every participant:
-// history is view-open, restore is not further gated by this dialog — the SDK itself
-// is the authority on write access. List view first; selecting a row swaps to a read-only preview of
+// the server serves the versions to all of them but restores one only for a participant
+// with write access, so nobody else is offered it. List view first; selecting a row swaps to a read-only preview of
 // that version (NoteReaderByType, the same dispatch the live editor's own trashed/non-writable branch
 // uses) rather than a second nested dialog — one panel, two "pages", mirrors versionsDialog.tsx's own
 // list+nested-confirm shape but adds this extra preview page since a note version, unlike a file
@@ -43,6 +50,7 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 	const isOnline = useIsOnline()
 	const note = useLiveNote(initialNote)
 	const historyQuery = useNoteHistoryQuery(note)
+	const writable = hasNoteWriteAccess(note, useAccountSelect(selectAccountId))
 
 	const [previewing, setPreviewing] = useState<NoteHistory | null>(null)
 	const [confirmingRestore, setConfirmingRestore] = useState<NoteHistory | null>(null)
@@ -85,25 +93,29 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 						<ArrowLeftIcon aria-hidden="true" />
 						{t("noteHistoryBackToList")}
 					</Button>
-					<Button
-						size="sm"
-						className="ml-auto"
-						disabled={pending || !isOnline}
-						title={!isOnline ? t("common:offlineActionDisabled") : undefined}
-						onClick={() => {
-							setConfirmingRestore(history)
-						}}
-					>
-						<RotateCcwIcon aria-hidden="true" />
-						{t("noteHistoryRestoreAction")}
-					</Button>
+					{writable ? (
+						<Button
+							size="sm"
+							className="ml-auto"
+							disabled={pending || !isOnline}
+							title={!isOnline ? t("common:offlineActionDisabled") : undefined}
+							onClick={() => {
+								setConfirmingRestore(history)
+							}}
+						>
+							<RotateCcwIcon aria-hidden="true" />
+							{t("noteHistoryRestoreAction")}
+						</Button>
+					) : null}
 				</div>
 				<div className={`min-h-0 flex-1 overflow-hidden rounded-xl ${SURFACE_RING}`}>
 					{history.content !== undefined ? (
-						<NoteReaderByType
-							note={{ ...note, noteType: history.noteType }}
-							content={history.content}
-						/>
+						<NoteRenderBoundary key={history.id.toString()}>
+							<NoteReaderByType
+								note={{ ...note, noteType: history.noteType }}
+								content={history.content}
+							/>
+						</NoteRenderBoundary>
 					) : (
 						<div className="flex size-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
 							{t("noteHistoryPreviewUnavailable")}
@@ -130,9 +142,20 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 				<EmptyMessage
 					className="p-6"
 					icon={HistoryIcon}
+					role="alert"
 					title={t("noteHistoryLoadError")}
+					description={errorLabel(historyQuery.error)}
 				>
-					<p className="text-center text-sm text-muted-foreground">{errorLabel(historyQuery.error)}</p>
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={historyQuery.isFetching}
+						onClick={() => {
+							void historyQuery.refetch()
+						}}
+					>
+						{t("common:tryAgain")}
+					</Button>
 				</EmptyMessage>
 			)
 		}
@@ -174,16 +197,18 @@ export function HistoryDialog({ note: initialNote, onClose }: HistoryDialogProps
 							>
 								{t("noteHistoryViewAction")}
 							</Button>
-							<TooltipIconButton
-								disabled={pending || !isOnline}
-								label={t("noteHistoryRestoreAction")}
-								title={!isOnline ? t("common:offlineActionDisabled") : undefined}
-								onClick={() => {
-									setConfirmingRestore(history)
-								}}
-							>
-								<RotateCcwIcon aria-hidden="true" />
-							</TooltipIconButton>
+							{writable ? (
+								<TooltipIconButton
+									disabled={pending || !isOnline}
+									label={t("noteHistoryRestoreAction")}
+									title={!isOnline ? t("common:offlineActionDisabled") : undefined}
+									onClick={() => {
+										setConfirmingRestore(history)
+									}}
+								>
+									<RotateCcwIcon aria-hidden="true" />
+								</TooltipIconButton>
+							) : null}
 						</div>
 					)
 				}}

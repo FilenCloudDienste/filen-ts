@@ -75,6 +75,30 @@ function stubCrossings(): (near: boolean) => void {
 }
 
 describe("HighlightedFence", () => {
+	it("leaves markdown nested too deep to parse plain, and highlights the next fence", async () => {
+		const nested = `${"- ".repeat(500)}x`
+
+		render(
+			<FenceBudgetContext value={{ lines: 0, chars: 0 }}>
+				<HighlightedFence
+					language="md"
+					text={nested}
+					className=""
+				/>
+				<HighlightedFence
+					language="python"
+					text="def f(): pass"
+					className=""
+				/>
+			</FenceBudgetContext>
+		)
+
+		await vi.waitFor(() => {
+			expect(vi.mocked(highlightCodeRuns).mock.calls).toEqual([["def f(): pass", "python"]])
+		})
+		expect(screen.getByText(nested)).toBeTruthy()
+	})
+
 	it("highlights and charges the budget once although the fence comes near again", async () => {
 		const cross = stubCrossings()
 		const budget: FenceBudget = { lines: 0, chars: 0 }
