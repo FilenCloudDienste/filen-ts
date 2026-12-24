@@ -1,5 +1,5 @@
 import type { MarkupItem } from "@/features/preview/imageEdit/types"
-import { hasLayer, rasterizeMarkup } from "@/features/preview/imageEdit/worker/markup"
+import { hasLayer, markupFontGeneration, rasterizeMarkup } from "@/features/preview/imageEdit/worker/markup"
 import {
 	createPrograms,
 	deletePrograms,
@@ -553,7 +553,7 @@ export class Renderer {
 		let markup: Matrix3 | null = null
 
 		if (frame.markup.length > 0) {
-			const key = JSON.stringify([frame.markup, frame.outputToSource, width, height])
+			const key = JSON.stringify([frame.markup, frame.outputToSource, width, height, markupFontGeneration()])
 
 			if (key !== this.previewMarkupKey) {
 				this.rasterize(frame.markup, invertMatrix3(frame.outputToSource), fit, width, height)

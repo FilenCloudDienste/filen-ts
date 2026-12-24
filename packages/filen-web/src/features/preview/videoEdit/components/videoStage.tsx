@@ -72,6 +72,7 @@ export interface VideoStageProps {
 }
 
 interface TextDrag {
+	pointerId: number
 	id: string
 	pointerX: number
 	pointerY: number
@@ -173,10 +174,18 @@ export function VideoStage(props: VideoStageProps) {
 			return
 		}
 
+		const live = textDrag.current
+
+		// Another pointer's drag goes on; one whose box is gone was never ended.
+		if (live !== null && live.pointerId !== event.pointerId && live.element.isConnected) {
+			return
+		}
+
 		event.preventDefault()
 		event.currentTarget.setPointerCapture(event.pointerId)
 		event.currentTarget.focus()
 		textDrag.current = {
+			pointerId: event.pointerId,
 			id: text.id,
 			pointerX: event.clientX,
 			pointerY: event.clientY,
@@ -195,7 +204,7 @@ export function VideoStage(props: VideoStageProps) {
 	const textPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		const drag = textDrag.current
 
-		if (drag === null) {
+		if (drag?.pointerId !== event.pointerId) {
 			return
 		}
 
@@ -214,11 +223,11 @@ export function VideoStage(props: VideoStageProps) {
 	const textPointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		const drag = textDrag.current
 
-		textDrag.current = null
-
-		if (drag === null) {
+		if (drag?.pointerId !== event.pointerId) {
 			return
 		}
+
+		textDrag.current = null
 
 		if (event.currentTarget.hasPointerCapture(event.pointerId)) {
 			event.currentTarget.releasePointerCapture(event.pointerId)
@@ -235,14 +244,14 @@ export function VideoStage(props: VideoStageProps) {
 
 	// A drag the browser cancelled (a system gesture, palm rejection, rotation) or whose capture was lost: the box goes
 	// back to its recipe position, which never changed, so React would not rewrite it.
-	const textDragLost = (): void => {
+	const textDragLost = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		const drag = textDrag.current
 
-		textDrag.current = null
-
-		if (drag === null) {
+		if (drag?.pointerId !== event.pointerId) {
 			return
 		}
+
+		textDrag.current = null
 
 		drag.element.style.left = `${String(drag.x * 100)}%`
 		drag.element.style.top = `${String(drag.y * 100)}%`

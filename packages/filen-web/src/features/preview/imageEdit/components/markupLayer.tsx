@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next"
 import type { MarkupColor, MarkupItem } from "@/features/preview/imageEdit/types"
 import { inBox, strokeHit, textBox, type Box } from "@/features/preview/imageEdit/components/editorGeometry"
 import {
+	drawArrow,
 	HIGHLIGHTER_ALPHA,
 	measureMarkupText,
 	strokeWidth,
@@ -27,6 +28,8 @@ interface TextDraft {
 }
 
 interface Stroke {
+	// The pointer drawing it: a second finger or the side of a hand on the surface is not part of it.
+	pointerId: number
 	tool: "pen" | "highlighter" | "arrow"
 	// Screen px, for the live line.
 	screen: number[]
@@ -34,17 +37,6 @@ interface Stroke {
 	source: number[]
 	width: number
 	context: CanvasRenderingContext2D | null
-}
-
-function drawArrowHead(context: CanvasRenderingContext2D, fromX: number, fromY: number, toX: number, toY: number, width: number): void {
-	const angle = Math.atan2(toY - fromY, toX - fromX)
-	const length = Math.max(width * 4, 10)
-
-	context.beginPath()
-	context.moveTo(toX - length * Math.cos(angle - Math.PI / 6), toY - length * Math.sin(angle - Math.PI / 6))
-	context.lineTo(toX, toY)
-	context.lineTo(toX - length * Math.cos(angle + Math.PI / 6), toY - length * Math.sin(angle + Math.PI / 6))
-	context.stroke()
 }
 
 function newId(): string {
@@ -144,6 +136,8 @@ export function MarkupLayer(props: {
 
 	const startEditing = (next: TextDraft): void => {
 		editingRef.current = next.id
+		// A tap beside the last field, or the window losing focus, removes it before its composition ends.
+		composingRef.current = false
 		setDraft(next)
 		props.onEditingChange(next.id)
 	}
@@ -192,6 +186,12 @@ export function MarkupLayer(props: {
 		if (event.button !== 0 || event.target !== event.currentTarget) {
 			return
 		}
+
+		if (stroke.current !== null && stroke.current.pointerId !== event.pointerId) {
+			return
+		}
+
+		stroke.current = null
 
 		const box = event.currentTarget.getBoundingClientRect()
 		const [x, y] = local(event, box)
@@ -255,6 +255,7 @@ export function MarkupLayer(props: {
 				context.lineCap = "round"
 				context.lineJoin = "round"
 				context.strokeStyle = props.color
+				context.fillStyle = props.color
 				context.lineWidth = Math.max(1, width * props.mapping.scale)
 				canvas.style.opacity = props.tool === "highlighter" ? String(HIGHLIGHTER_ALPHA) : "1"
 			}
@@ -262,14 +263,14 @@ export function MarkupLayer(props: {
 
 		const [sx, sy] = props.mapping.toSource(x, y)
 
-		stroke.current = { tool: props.tool, screen: [x, y], source: [sx, sy], width, context }
+		stroke.current = { pointerId: event.pointerId, tool: props.tool, screen: [x, y], source: [sx, sy], width, context }
 	}
 
 	const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		const current = stroke.current
 		const box = boxRef.current
 
-		if (current === null || box === null) {
+		if (current?.pointerId !== event.pointerId || box === null) {
 			return
 		}
 
@@ -284,15 +285,8 @@ export function MarkupLayer(props: {
 			current.screen.push(x, y)
 
 			if (context !== null) {
-				const fromX = current.screen[0] ?? x
-				const fromY = current.screen[1] ?? y
-
 				context.clearRect(0, 0, box.width, box.height)
-				context.beginPath()
-				context.moveTo(fromX, fromY)
-				context.lineTo(x, y)
-				context.stroke()
-				drawArrowHead(context, fromX, fromY, x, y, context.lineWidth)
+				drawArrow(context, [current.screen[0] ?? x, current.screen[1] ?? y], [x, y], context.lineWidth)
 			}
 
 			return
@@ -333,15 +327,15 @@ export function MarkupLayer(props: {
 		const current = stroke.current
 		const box = boxRef.current
 
+		if (current?.pointerId !== event.pointerId) {
+			return
+		}
+
 		stroke.current = null
 		boxRef.current = null
 
 		if (event.currentTarget.hasPointerCapture(event.pointerId)) {
 			event.currentTarget.releasePointerCapture(event.pointerId)
-		}
-
-		if (current === null) {
-			return
 		}
 
 		current.context?.clearRect(0, 0, box?.width ?? 0, box?.height ?? 0)
@@ -381,10 +375,11 @@ export function MarkupLayer(props: {
 			return
 		}
 
-		// A tap draws a dot.
-		const points = current.source.length === 2 ? [...current.source, ...current.source] : current.source
-
-		props.onCommit([...props.markup, { kind: current.tool, id: newId(), color: props.color, width: current.width, points }], undefined)
+		// A tap is one point, drawn as a dot.
+		props.onCommit(
+			[...props.markup, { kind: current.tool, id: newId(), color: props.color, width: current.width, points: current.source }],
+			undefined
+		)
 	}
 
 	const editingAnchor = draft === null ? null : props.mapping.toScreen(draft.at[0], draft.at[1])
@@ -403,6 +398,9 @@ export function MarkupLayer(props: {
 				endStroke(event, true)
 			}}
 			onPointerCancel={event => {
+				endStroke(event, false)
+			}}
+			onLostPointerCapture={event => {
 				endStroke(event, false)
 			}}
 		>

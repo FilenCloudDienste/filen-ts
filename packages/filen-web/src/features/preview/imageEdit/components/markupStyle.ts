@@ -48,6 +48,9 @@ export function textSize(width: MarkupWidth, longerSide: number): number {
 export const MARKUP_FONT_FAMILY = "Inter Variable"
 export const MARKUP_TEXT_WEIGHT = 600
 export const MARKUP_TEXT_LINE_HEIGHT = 1.2
+// Where CSS puts the baseline in that line box, in em from its top: the face's ascent and descent (1984 and 494 of
+// 2048 units) centred in it. Fixed, not measured, so it holds for every subset and while a fallback draws.
+export const MARKUP_TEXT_BASELINE = (MARKUP_TEXT_LINE_HEIGHT + (1984 - 494) / 2048) / 2
 
 export function markupFontSpec(px: number): string {
 	return `${String(MARKUP_TEXT_WEIGHT)} ${String(px)}px "${MARKUP_FONT_FAMILY}", sans-serif`
@@ -71,6 +74,39 @@ export function measureMarkupText(text: string, px: number): number {
 	measureContext.font = markupFontSpec(px)
 
 	return measureContext.measureText(text).width
+}
+
+type PathContext = Pick<CanvasRenderingContext2D, "beginPath" | "moveTo" | "lineTo" | "closePath" | "stroke" | "fill">
+
+// An arrow in the context's own stroke and fill, `width` its line width: the live drawing and the render worker's.
+export function drawArrow(ctx: PathContext, from: readonly [number, number], to: readonly [number, number], width: number): void {
+	const [x0, y0] = from
+	const [x1, y1] = to
+	const length = Math.hypot(x1 - x0, y1 - y0)
+
+	if (length === 0) {
+		return
+	}
+
+	const ux = (x1 - x0) / length
+	const uy = (y1 - y0) / length
+	// Head length and half-width in the stroke's widths, the shaft stopping where the head begins.
+	const head = Math.min(length, width * 4)
+	const half = width * 2.5
+	const bx = x1 - ux * head
+	const by = y1 - uy * head
+
+	ctx.beginPath()
+	ctx.moveTo(x0, y0)
+	ctx.lineTo(bx, by)
+	ctx.stroke()
+
+	ctx.beginPath()
+	ctx.moveTo(x1, y1)
+	ctx.lineTo(bx - uy * half, by + ux * half)
+	ctx.lineTo(bx + uy * half, by - ux * half)
+	ctx.closePath()
+	ctx.fill()
 }
 
 // Mapping between the frame (screen px from the picture's top left) and the upright source's pixels.

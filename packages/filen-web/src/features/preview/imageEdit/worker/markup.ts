@@ -7,7 +7,13 @@ import interLatinExt from "@fontsource-variable/inter/files/inter-latin-ext-wght
 import interLatin from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url"
 import type { MarkupItem } from "@/features/preview/imageEdit/types"
 import { matrixScale, multiplyMatrix3, transformPoint, type Matrix3 } from "@/features/preview/imageEdit/lib/recipe"
-import { MARKUP_FONT_FAMILY, MARKUP_TEXT_LINE_HEIGHT, markupFontSpec } from "@/features/preview/imageEdit/components/markupStyle"
+import {
+	drawArrow,
+	MARKUP_FONT_FAMILY,
+	MARKUP_TEXT_BASELINE,
+	MARKUP_TEXT_LINE_HEIGHT,
+	markupFontSpec
+} from "@/features/preview/imageEdit/components/markupStyle"
 
 // Markup rasterised on a 2D canvas for the GPU passes to composite. Strokes and arrows are drawn in SOURCE pixel
 // space through the full source→canvas map (turns, flips, straighten and zoom included), so widths scale with
@@ -38,16 +44,25 @@ const INTER_FACES: readonly (readonly [string, string])[] = [
 // Workers expose a FontFaceSet as `self.fonts` (CSS Font Loading §2.4); an engine without it draws text in its
 // default sans-serif.
 const scope: { fonts?: FontFaceSet } = globalThis
-let facesAdded = false
+const faces: FontFace[] = []
+// Redraws the preview; set while its text misses a face.
+let onFaceSettled: (() => void) | null = null
 
 function workerFonts(): FontFaceSet | null {
 	const fonts = scope.fonts ?? null
 
-	if (fonts !== null && !facesAdded) {
-		facesAdded = true
+	if (fonts !== null && faces.length === 0) {
+		const settled = (): void => {
+			onFaceSettled?.()
+		}
 
 		for (const [url, unicodeRange] of INTER_FACES) {
-			fonts.add(new FontFace(MARKUP_FONT_FAMILY, `url(${url}) format("woff2")`, { weight: "100 900", unicodeRange }))
+			const face = new FontFace(MARKUP_FONT_FAMILY, `url(${url}) format("woff2")`, { weight: "100 900", unicodeRange })
+
+			// Follows the face's load however late it settles, without starting one.
+			void face.loaded.then(settled, settled)
+			faces.push(face)
+			fonts.add(face)
 		}
 	}
 
@@ -66,29 +81,79 @@ function textItems(items: readonly MarkupItem[]): string {
 	return text
 }
 
-// Whether every face the markup's text needs is loaded; when not, starts the loads and calls `onLoaded` once
-// they land, so the preview redraws with the real glyphs.
-export function markupFontsReady(items: readonly MarkupItem[], onLoaded: () => void): boolean {
+// How many faces have settled. Chromium keeps resolving a font string to the faces loaded when it was first used, so text
+// is drawn under a new string once another face is in, and a preview raster from before is stale.
+export function markupFontGeneration(): number {
+	return faces.filter(({ status }) => status === "loaded" || status === "error").length
+}
+
+// WebKit leaves a worker's face pending for good when its request is answered with an HTTP error; an export waits for no
+// face longer than this.
+const FACE_WAIT_LIMIT_MS = 10_000
+
+interface FaceLoad {
+	text: string
+	// An export waited for it up to the limit: later ones don't.
+	overdue: boolean
+	done: Promise<unknown>
+}
+
+// The faces last asked for. Kept once settled: after a failed load the check stays false on every frame.
+let faceLoad: FaceLoad | null = null
+
+// The load of the faces the markup's text still misses, or null when none is missing.
+function missingFaces(items: readonly MarkupItem[]): FaceLoad | null {
 	const text = textItems(items)
 	const fonts = text.length === 0 ? null : workerFonts()
 
 	if (fonts === null || fonts.check(markupFontSpec(16), text)) {
+		return null
+	}
+
+	if (faceLoad?.text !== text) {
+		faceLoad = {
+			text,
+			overdue: false,
+			// One failed face rejects at once; the others may still land.
+			done: fonts.load(markupFontSpec(16), text).catch(() => fonts.ready)
+		}
+	}
+
+	return faceLoad
+}
+
+// Whether every face the markup's text needs is loaded; when not, starts the loads and calls `onSettled` as each one
+// settles, so the preview redraws with the real glyphs. Faces that failed are not asked for again: text falls back.
+export function markupFontsReady(items: readonly MarkupItem[], onSettled: () => void): boolean {
+	if (missingFaces(items) === null) {
 		return true
 	}
 
-	void fonts.load(markupFontSpec(16), text).then(onLoaded, () => undefined)
+	onFaceSettled = onSettled
 
 	return false
 }
 
-// Resolves once the markup's text faces are loaded (or failed to load: text then falls back).
+// Resolves once the markup's text faces are loaded, or failed to load or took too long: text then falls back.
 export async function loadMarkupFonts(items: readonly MarkupItem[]): Promise<void> {
-	const text = textItems(items)
-	const fonts = text.length === 0 ? null : workerFonts()
+	const load = missingFaces(items)
 
-	if (fonts !== null) {
-		await fonts.load(markupFontSpec(16), text).catch(() => undefined)
+	if (load === null || load.overdue) {
+		return
 	}
+
+	let timer: ReturnType<typeof setTimeout> | undefined
+
+	await Promise.race([
+		load.done,
+		new Promise<void>(resolve => {
+			timer = setTimeout(() => {
+				load.overdue = true
+				resolve()
+			}, FACE_WAIT_LIMIT_MS)
+		})
+	])
+	clearTimeout(timer)
 }
 
 export function hasLayer(items: readonly MarkupItem[], layer: "ink" | "highlight"): boolean {
@@ -123,36 +188,6 @@ function strokePath(ctx: OffscreenCanvasRenderingContext2D, points: readonly num
 	ctx.stroke()
 }
 
-function drawArrow(ctx: OffscreenCanvasRenderingContext2D, item: Extract<MarkupItem, { kind: "arrow" }>): void {
-	const [x0, y0] = item.from
-	const [x1, y1] = item.to
-	const length = Math.hypot(x1 - x0, y1 - y0)
-
-	if (length === 0) {
-		return
-	}
-
-	const ux = (x1 - x0) / length
-	const uy = (y1 - y0) / length
-	// Head length and half-width in the stroke's widths, the shaft stopping where the head begins.
-	const head = Math.min(length, item.width * 4)
-	const half = item.width * 2.5
-	const bx = x1 - ux * head
-	const by = y1 - uy * head
-
-	ctx.beginPath()
-	ctx.moveTo(x0, y0)
-	ctx.lineTo(bx, by)
-	ctx.stroke()
-
-	ctx.beginPath()
-	ctx.moveTo(x1, y1)
-	ctx.lineTo(bx - uy * half, by + ux * half)
-	ctx.lineTo(bx + uy * half, by - ux * half)
-	ctx.closePath()
-	ctx.fill()
-}
-
 // Draws one layer of `items` onto `ctx` (cleared first): "highlight" takes the highlighter strokes, "ink"
 // everything else, in order. `sourceToOutput` maps upright source pixels to output pixels; `outputToCanvas`
 // places output pixels on this canvas (a tile's offset, or the preview's fit).
@@ -166,6 +201,7 @@ export function rasterizeMarkup(
 	const toCanvas = multiplyMatrix3(outputToCanvas, sourceToOutput)
 	// The output is a similarity of the source (turns, flips, one zoom): its lengths scale by this.
 	const zoom = matrixScale(sourceToOutput)
+	const generation = markupFontGeneration()
 
 	ctx.setTransform(1, 0, 0, 1, 0, 0)
 	ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height)
@@ -185,14 +221,15 @@ export function rasterizeMarkup(
 			const px = item.size * zoom
 
 			setTransform(ctx, outputToCanvas)
-			ctx.font = markupFontSpec(px)
+			// The generation as a last family no text falls back to.
+			ctx.font = `${markupFontSpec(px)}, "markup-${String(generation)}"`
 			ctx.textAlign = "left"
-			ctx.textBaseline = "top"
+			ctx.textBaseline = "alphabetic"
 
 			const lines = item.text.split("\n")
 
 			for (let i = 0; i < lines.length; i++) {
-				ctx.fillText(lines[i] ?? "", x, y + i * px * MARKUP_TEXT_LINE_HEIGHT)
+				ctx.fillText(lines[i] ?? "", x, y + (i * MARKUP_TEXT_LINE_HEIGHT + MARKUP_TEXT_BASELINE) * px)
 			}
 
 			continue
@@ -202,7 +239,7 @@ export function rasterizeMarkup(
 		ctx.lineWidth = item.width
 
 		if (item.kind === "arrow") {
-			drawArrow(ctx, item)
+			drawArrow(ctx, item.from, item.to, item.width)
 		} else {
 			strokePath(ctx, item.points)
 		}

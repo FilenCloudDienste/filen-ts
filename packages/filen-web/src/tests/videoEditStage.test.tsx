@@ -16,6 +16,7 @@ import {
 	TEXT_PAD_X,
 	TEXT_PAD_Y
 } from "@/features/preview/videoEdit/gl/textRaster.logic"
+import type { StageMode } from "@/features/preview/videoEdit/lib/recipe"
 import { recipeFor, sourceInfo } from "@/tests/support/videoEditRecipe"
 
 // The video editor's stage in its Text tab: the draggable boxes are the only preview of text there, so they wear the
@@ -58,13 +59,13 @@ function renderStage(settledOutputTime: number) {
 	const onMoveText = vi.fn()
 	const frames = { request: vi.fn(), clear: vi.fn() } as unknown as FrameRequests
 
-	render(
+	const stage = (mode: StageMode) => (
 		<VideoStage
 			item={{ type: "file", data: { uuid: "video-1" } } as unknown as DriveItem}
 			positionKey="video-1"
 			info={sourceInfo()}
 			recipe={recipeFor(60, { text: [BLACK] })}
-			mode="text"
+			mode={mode}
 			aspect="free"
 			paused
 			settledTime={settledOutputTime}
@@ -79,8 +80,15 @@ function renderStage(settledOutputTime: number) {
 			onMoveText={onMoveText}
 		/>
 	)
+	const view = render(stage("text"))
 
-	return { onMoveText, box: screen.getByRole("button", { name: "Text: Caption" }) }
+	return {
+		onMoveText,
+		box: screen.getByRole("button", { name: "Text: Caption" }),
+		rerender: (mode: StageMode) => {
+			view.rerender(stage(mode))
+		}
+	}
 }
 
 beforeEach(() => {
@@ -144,4 +152,49 @@ describe("VideoStage text boxes", () => {
 			expect(onMoveText).not.toHaveBeenCalled()
 		})
 	}
+
+	it("keeps a drag to the pointer that began it, and takes another once that one's box is gone", () => {
+		const { box, onMoveText, rerender } = renderStage(3)
+
+		act(() => {
+			fireEvent.pointerDown(box, { button: 0, pointerId: 1, clientX: 100, clientY: 100 })
+			fireEvent.pointerMove(box, { pointerId: 1, clientX: 260, clientY: 100 })
+		})
+
+		const dragged = box.style.left
+
+		act(() => {
+			fireEvent.pointerDown(box, { button: 0, pointerId: 2, clientX: 900, clientY: 500 })
+			fireEvent.pointerMove(box, { pointerId: 2, clientX: 700, clientY: 500 })
+			fireEvent.pointerUp(box, { pointerId: 2, clientX: 700, clientY: 500 })
+			fireEvent.pointerCancel(box, { pointerId: 3 })
+		})
+
+		expect(box.style.left).toBe(dragged)
+		expect(onMoveText).not.toHaveBeenCalled()
+
+		act(() => {
+			fireEvent.pointerUp(box, { pointerId: 1, clientX: 260, clientY: 100 })
+		})
+
+		expect(onMoveText).toHaveBeenCalledTimes(1)
+		expect(onMoveText.mock.calls[0]?.[1]).toBeCloseTo(0.35)
+
+		// The tab changes under a finger still on the box, which then gets neither its release nor its lost capture.
+		act(() => {
+			fireEvent.pointerDown(box, { button: 0, pointerId: 4, clientX: 100, clientY: 100 })
+		})
+		rerender("result")
+		rerender("text")
+
+		const again = screen.getByRole("button", { name: "Text: Caption" })
+
+		act(() => {
+			fireEvent.pointerDown(again, { button: 0, pointerId: 5, clientX: 100, clientY: 100 })
+			fireEvent.pointerMove(again, { pointerId: 5, clientX: 260, clientY: 100 })
+			fireEvent.pointerUp(again, { pointerId: 5, clientX: 260, clientY: 100 })
+		})
+
+		expect(onMoveText).toHaveBeenCalledTimes(2)
+	})
 })

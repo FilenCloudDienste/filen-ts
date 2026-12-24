@@ -118,10 +118,23 @@ export function CropOverlay(props: {
 	const { t } = useTranslation("preview")
 	const rectRef = useRef<HTMLDivElement | null>(null)
 	const shadeRef = useRef<HTMLDivElement | null>(null)
-	const drag = useRef<{ handle: CropHandle; pointerX: number; pointerY: number; width: number; height: number; crop: Crop } | null>(null)
+	// A drag belongs to the pointer that began it, whatever else touches the frame.
+	const drag = useRef<{
+		pointerId: number
+		handle: CropHandle
+		pointerX: number
+		pointerY: number
+		width: number
+		height: number
+		crop: Crop
+	} | null>(null)
 
 	const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
 		if (event.button !== 0 || !(event.target instanceof HTMLElement)) {
+			return
+		}
+
+		if (drag.current !== null && drag.current.pointerId !== event.pointerId) {
 			return
 		}
 
@@ -138,6 +151,7 @@ export function CropOverlay(props: {
 		const box = event.currentTarget.getBoundingClientRect()
 
 		drag.current = {
+			pointerId: event.pointerId,
 			handle: handle as CropHandle,
 			pointerX: event.clientX,
 			pointerY: event.clientY,
@@ -151,7 +165,7 @@ export function CropOverlay(props: {
 	const draft = (event: ReactPointerEvent<HTMLDivElement>): Crop | null => {
 		const current = drag.current
 
-		if (current === null || current.width <= 0 || current.height <= 0) {
+		if (current?.pointerId !== event.pointerId || current.width <= 0 || current.height <= 0) {
 			return null
 		}
 
@@ -174,6 +188,10 @@ export function CropOverlay(props: {
 	}
 
 	const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>): void => {
+		if (drag.current?.pointerId !== event.pointerId) {
+			return
+		}
+
 		const next = draft(event)
 
 		drag.current = null
@@ -192,6 +210,10 @@ export function CropOverlay(props: {
 	}
 
 	const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>): void => {
+		if (drag.current?.pointerId !== event.pointerId) {
+			return
+		}
+
 		drag.current = null
 		setAdjusting(rectRef.current, false)
 
@@ -224,6 +246,12 @@ export function CropOverlay(props: {
 			onPointerMove={handlePointerMove}
 			onPointerUp={handlePointerUp}
 			onPointerCancel={handlePointerCancel}
+			onLostPointerCapture={event => {
+				// Not a handle's own touch capture, which passes to the frame as the drag begins.
+				if (event.target === event.currentTarget) {
+					handlePointerCancel(event)
+				}
+			}}
 		>
 			{/* The shade outside the crop is the frame's own spread shadow, clipped to the picture. */}
 			<div className="pointer-events-none absolute inset-0 overflow-hidden">
