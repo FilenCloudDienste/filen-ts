@@ -18,6 +18,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { InputDialog } from "@/components/dialogs/inputDialog"
 import { SettingsRow } from "@/features/settings/components/settingsLayout"
+import { TwoFactorPrompt } from "@/features/settings/components/security/twoFactorPrompt"
 
 interface TwoFactorRowProps {
 	accountQuery: AccountQuerySuccess
@@ -26,6 +27,15 @@ interface TwoFactorRowProps {
 // Module scope, not an inline arrow: useBlocker's registration effect lists shouldBlockFn in its deps.
 const blockEveryNavigation: ShouldBlockFn = () => true
 
+// Keeps the page while mounted: a Back gesture or a closing tab would drop the row's state, the only copy
+// of the recovery key. A component rather than hooks in the row, so an idle row registers no blocker.
+function RecoveryKeyHold() {
+	useBlocker({ shouldBlockFn: blockEveryNavigation, enableBeforeUnload: false, withResolver: false })
+	useEffect(() => holdUnload(), [])
+
+	return null
+}
+
 interface RecoveryKeyPanelProps {
 	recoveryKey: string
 	onClose: () => void
@@ -33,17 +43,14 @@ interface RecoveryKeyPanelProps {
 
 // The 2FA recovery key (the account's ONE-TIME backup code — distinct from the exportMasterKeys
 // artifact, see the naming law in locales/en/auth.ts) is shown here exactly once, straight from
-// enable2FA's return value, and lives ONLY in this component's state — it is never persisted,
+// enable2FA's return value, and lives ONLY in TwoFactorRow's state — it is never persisted,
 // logged, or refetched. It can only be dismissed via the explicit "I've saved it" confirm; every
 // other dismissal route is blocked (pendingGuardedOpenChange with `!saved` as pending) so a stray
-// Escape or outside-click can never lose it before the user has acknowledged saving it. Navigation is
-// held the same way: a Back gesture or a closing tab would unmount it just as surely.
+// Escape or outside-click can never lose it before the user has acknowledged saving it. RecoveryKeyHold
+// holds navigation the same way.
 function RecoveryKeyPanel({ recoveryKey, onClose }: RecoveryKeyPanelProps) {
 	const { t } = useTranslation("auth")
 	const [saved, setSaved] = useState(false)
-
-	useBlocker({ shouldBlockFn: blockEveryNavigation, enableBeforeUnload: false, withResolver: false })
-	useEffect(() => holdUnload(), [])
 
 	const handleOpenChange = pendingGuardedOpenChange(!saved, next => {
 		if (!next) {
@@ -116,8 +123,8 @@ function RecoveryKeyPanel({ recoveryKey, onClose }: RecoveryKeyPanelProps) {
 // branch, `twoFactorKey` (string | undefined — undefined once enabled, or transiently before the
 // server has issued one) gates whether the setup step can open at all. Enable is setup dialog (QR +
 // secret) → code prompt → one-time recovery key; each step closes before the next opens, so no
-// dialog is ever stacked on another. Disable is the destructive path: a confirm, then a code prompt;
-// enable has no destructive confirm (turning security ON needs no "are you sure").
+// dialog is ever stacked on another. Disable is the destructive path: a confirm, then a code or
+// recovery-key prompt; enable has no destructive confirm (turning security ON needs no "are you sure").
 function TwoFactorRow({ accountQuery }: TwoFactorRowProps) {
 	const { t } = useTranslation(["auth", "settings", "common"])
 	const isOnline = useIsOnline()
@@ -164,10 +171,10 @@ function TwoFactorRow({ accountQuery }: TwoFactorRowProps) {
 		}
 	}
 
-	async function handleDisableSubmit(code: string): Promise<void> {
+	async function handleDisableSubmit(codeOrRecoveryKey: string): Promise<void> {
 		setDisablePending(true)
 		try {
-			await sdkApi.disable2FA(code)
+			await sdkApi.disable2FA(codeOrRecoveryKey)
 			setDisableCodeOpen(false)
 			toast.success(t("settings:settingsTwoFactorDisabledSuccess"))
 			// The row flips at once; the read is still needed, since disabling issues a new setup key that
@@ -295,23 +302,19 @@ function TwoFactorRow({ accountQuery }: TwoFactorRowProps) {
 					setDisableCodeOpen(true)
 				}}
 			/>
-			<InputDialog
+			<TwoFactorPrompt
 				open={disableCodeOpen}
 				pending={disablePending}
-				title={t("twoFactorEnterCodeTitle")}
 				body={t("twoFactorEnterCodeBody")}
-				label={t("twoFactorCode")}
-				inputMode="numeric"
-				autoComplete="one-time-code"
-				maxLength={6}
 				submitLabel={t("twoFactorDisableSubmit")}
-				validate={value => value.trim().length > 0}
 				onOpenChange={setDisableCodeOpen}
-				onSubmit={code => {
-					void handleDisableSubmit(code)
+				onSubmit={codeOrRecoveryKey => {
+					void handleDisableSubmit(codeOrRecoveryKey)
 				}}
 			/>
 
+			{/* From the request on: the server turns 2FA on before its answer brings the key. */}
+			{(enablePending || recoveryKey !== null) && <RecoveryKeyHold />}
 			{recoveryKey !== null && (
 				<RecoveryKeyPanel
 					recoveryKey={recoveryKey}

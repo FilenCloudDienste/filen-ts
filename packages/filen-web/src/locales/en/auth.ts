@@ -63,11 +63,11 @@ export const auth = {
 	twoFactorBody: "Enter the code from your authenticator app to finish signing in.",
 	/** Shared field label for an authenticator-code input: login two-factor step, enabling/disabling two-factor authentication, and confirming account deletion */
 	twoFactorCode: "Authenticator code",
-	/** Login two-factor step — link that switches the code field to accept a recovery key instead */
+	/** Login two-factor step, disabling two-factor authentication, and confirming account deletion — link or button that switches the code field to accept a recovery key instead */
 	twoFactorUseRecoveryKey: "Use your recovery key instead",
-	/** Login two-factor step — field label after switching to recovery-key mode (the two-factor backup code, never the exported master keys) */
+	/** Login two-factor step, disabling two-factor authentication, and confirming account deletion — field label after switching to recovery-key mode (the two-factor backup code, never the exported master keys) */
 	twoFactorRecoveryKeyInput: "Recovery key",
-	/** Login two-factor step — link that switches the recovery-key field back to the authenticator code */
+	/** Login two-factor step, disabling two-factor authentication, and confirming account deletion — link or button that switches the recovery-key field back to the authenticator code */
 	twoFactorUseCode: "Use authenticator code",
 	/** Login two-factor step — inline error shown when the submitted code or recovery key is rejected */
 	twoFactorWrongCode: "Incorrect code. Please try again.",
@@ -258,6 +258,8 @@ export const auth = {
 	twoFactorEnterCodeTitle: "Enter two-factor code",
 	/** Two-factor code-entry step body, shared by the enable, disable, and delete-account confirmation flows */
 	twoFactorEnterCodeBody: "Open your authenticator app and enter the six-digit code",
+	/** Disable-two-factor and delete-account confirmation flows — body shown instead of the code instruction after switching to recovery-key mode (the two-factor backup code, never the exported master keys) */
+	twoFactorEnterRecoveryKeyBody: "Enter the recovery key you saved when you enabled two-factor authentication",
 	/** Enable-two-factor flow — button revealing the QR/secret step, and the code-entry dialog's submit button that confirms setup and enables two-factor authentication */
 	twoFactorEnableSubmit: "Enable",
 	/** Enable-two-factor flow — button that copies the raw secret (the QR's underlying value) to the clipboard, for authenticator apps that accept manual entry instead of scanning */

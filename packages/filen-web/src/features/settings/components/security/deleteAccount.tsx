@@ -12,15 +12,15 @@ import {
 } from "@/features/settings/components/security/deleteAccount.logic"
 import { Button } from "@/components/ui/button"
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
-import { InputDialog } from "@/components/dialogs/inputDialog"
 import { SettingsRow } from "@/features/settings/components/settingsLayout"
+import { TwoFactorPrompt } from "@/features/settings/components/security/twoFactorPrompt"
 
 interface DeleteAccountRowProps {
 	accountQuery: AccountQuerySuccess
 }
 
 // Two destructive confirms, then — only when the account has two-factor authentication enabled —
-// a code prompt (advanceDeleteAccountChain, deleteAccount.logic.ts owns the pure transition).
+// a code or recovery-key prompt (advanceDeleteAccountChain, deleteAccount.logic.ts owns the pure transition).
 // deleteAccount() only REQUESTS deletion: the server emails a confirmation link and actual deletion
 // completes on filen.io (homepage-owned, mirroring how registration confirmation and reset
 // completion are also email-link-driven flows this app does not own a route for). This row never
@@ -49,10 +49,10 @@ function DeleteAccountRow({ accountQuery }: DeleteAccountRowProps) {
 		}
 	}
 
-	async function runDelete(code: string | undefined): Promise<void> {
+	async function runDelete(codeOrRecoveryKey: string | undefined): Promise<void> {
 		setPending(true)
 		try {
-			await sdkApi.deleteAccount(code)
+			await sdkApi.deleteAccount(codeOrRecoveryKey)
 			setChainStage(null)
 			toast.success(t("deleteAccountConfirmationSent"))
 		} catch (e) {
@@ -115,24 +115,18 @@ function DeleteAccountRow({ accountQuery }: DeleteAccountRowProps) {
 					handleStageOutcome("stage2", true)
 				}}
 			/>
-			<InputDialog
+			<TwoFactorPrompt
 				open={chainStage === "code"}
 				pending={pending}
-				title={t("twoFactorEnterCodeTitle")}
 				body={t("deleteAccountTwoFactorPrompt")}
-				label={t("twoFactorCode")}
-				inputMode="numeric"
-				autoComplete="one-time-code"
-				maxLength={6}
 				submitLabel={t("deleteAccountSubmit")}
-				validate={value => value.trim().length > 0}
 				onOpenChange={open => {
 					if (!open) {
 						setChainStage(null)
 					}
 				}}
-				onSubmit={code => {
-					void runDelete(code)
+				onSubmit={codeOrRecoveryKey => {
+					void runDelete(codeOrRecoveryKey)
 				}}
 			/>
 		</SettingsRow>

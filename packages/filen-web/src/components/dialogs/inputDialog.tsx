@@ -177,11 +177,13 @@ function InputDialog({
 						{error !== null ? <FieldError id="input-dialog-error">{error}</FieldError> : null}
 						{warning !== null ? <FieldDescription id="input-dialog-warning">{warning}</FieldDescription> : null}
 					</Field>
-					<DialogFooter>
+					{/* Two labels may be wider than the dialog together, or one alone on a phone. */}
+					<DialogFooter className={secondaryAction === undefined ? undefined : "sm:flex-wrap"}>
 						{secondaryAction === undefined ? null : (
 							<Button
 								type="button"
 								variant="outline"
+								className="h-auto min-h-8 max-w-full py-1 whitespace-normal"
 								disabled={pending}
 								onClick={secondaryAction.onClick}
 							>
