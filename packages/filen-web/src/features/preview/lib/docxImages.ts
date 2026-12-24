@@ -1,6 +1,6 @@
 import { attemptEncode } from "@/features/drive/lib/thumbGenerators.logic"
-import { prepareSvgThumb } from "@filen/shared/svgThumb"
-import type { PictureCodecs, PictureSource } from "@/features/preview/lib/docxImages.logic"
+import { prepareSvgAtSize } from "@filen/shared/svgThumb"
+import { svgFallbackSize, type PictureCodecs, type PictureSource } from "@/features/preview/lib/docxImages.logic"
 import { driveItemName } from "@filen/shared"
 import { narrowToAnyFile } from "@/features/drive/lib/download"
 import type { DriveItem } from "@/features/drive/lib/item"
@@ -8,7 +8,8 @@ import { runOp } from "@/lib/actions/outcome"
 import { sdkApi } from "@/lib/sdk/client"
 
 // The browser's side of the DOCX picture pipeline (docxImages.logic.ts): WebP decoded and written as PNG, an
-// SVG drawn to the PNG Word shows in its place. Pictures are drawn at their own size, never scaled down.
+// SVG drawn to the PNG Word shows in its place. Pictures are drawn at their own size, an SVG over the pixel limit as
+// large as that allows.
 
 async function canvasPng(width: number, height: number, draw: (context: OffscreenCanvasRenderingContext2D) => void): Promise<Uint8Array> {
 	const canvas = new OffscreenCanvas(width, height)
@@ -44,9 +45,9 @@ async function webpToPng(bytes: Uint8Array, signal: AbortSignal): Promise<Uint8A
 }
 
 // Only ever through an <img>: the SVG spec's secure mode runs no script and fetches nothing, so the markup is
-// never sanitised (prepareSvgThumb refuses the entity bombs that mode does not cover).
+// never sanitised (prepareSvgAtSize refuses the entity bombs that mode does not cover).
 async function svgToPng(bytes: Uint8Array, size: { width: number; height: number }, signal: AbortSignal): Promise<Uint8Array> {
-	const prepared = prepareSvgThumb(new TextDecoder().decode(bytes), Math.max(size.width, size.height))
+	const prepared = prepareSvgAtSize(new TextDecoder().decode(bytes), svgFallbackSize(size.width, size.height), size)
 
 	if (prepared.type === "rejected") {
 		throw new Error(`svg refused: ${prepared.reason}`)

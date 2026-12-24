@@ -1,11 +1,11 @@
 import { readSvgProlog } from "./svgProlog"
 
-// Readies an untrusted SVG document for rasterising into a thumbnail. The security boundary is not
-// here: the markup is only ever loaded as an <img>, where the SVG spec's secure mode runs no script,
-// fires no event handler and fetches no external resource. This module only refuses what that mode
-// does not cover (an entity-expansion bomb in the DOCTYPE, which the XML parser would expand before
-// rendering starts) and stamps a thumbnail-sized width and height on the root, which every engine
-// needs to draw the image crisply and Firefox needs to draw it at all.
+// Readies an untrusted SVG document for rasterising, into a thumbnail or the PNG of an inserted picture.
+// The security boundary is not here: the markup is only ever loaded as an <img>, where the SVG spec's
+// secure mode runs no script, fires no event handler and fetches no external resource. This module only
+// refuses what that mode does not cover (an entity-expansion bomb in the DOCTYPE, which the XML parser
+// would expand before rendering starts) and stamps the wanted width and height on the root, which every
+// engine needs to draw the image crisply and Firefox needs to draw it at all.
 //
 // Only the prolog and the root start tag are read, and the rest only searched for entity references when
 // the DOCTYPE declares any: the browser parses the document once, for the <img>, and a second DOM parse
@@ -100,9 +100,21 @@ function expandsTooFar(text: string, from: number, maxEntityLength: number): boo
 	return expansion > MAX_ENTITY_EXPANSION
 }
 
-// `maxDim` is the long side of the result: a vector scales up losslessly, so a 16px icon renders at
-// thumbnail size rather than as a speck.
-export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
+interface SvgSize {
+	readonly width: number
+	readonly height: number
+}
+
+interface SvgRoot {
+	readonly type: "root"
+	readonly start: number
+	readonly end: number
+	readonly selfClosing: boolean
+	readonly attributes: string
+}
+
+// The root start tag of a document that is safe to draw.
+function readSvgRoot(text: string): SvgRoot | Extract<SvgThumbSource, { type: "rejected" }> {
 	const prolog = readSvgProlog(text)
 
 	if (prolog === "unsafe") {
@@ -132,10 +144,59 @@ export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
 	}
 
 	const selfClosing = text.charAt(tagEnd - 1) === "/"
-	const attributes = text.slice(rootStart + 4, selfClosing ? tagEnd - 1 : tagEnd)
-	const viewBox = viewBoxSize(attribute(attributes, "viewBox"))
-	const declaredWidth = absoluteLength(attribute(attributes, "width"))
-	const declaredHeight = absoluteLength(attribute(attributes, "height"))
+
+	return {
+		type: "root",
+		start: rootStart,
+		end: tagEnd,
+		selfClosing,
+		attributes: text.slice(rootStart + 4, selfClosing ? tagEnd - 1 : tagEnd)
+	}
+}
+
+// The document with `size` on its root, and a viewBox of `viewBox` when given: it replaces an unusable one, as a second
+// viewBox attribute would make the document malformed.
+function stampSvgRoot(text: string, root: SvgRoot, size: SvgSize, viewBox: SvgSize | undefined): SvgThumbSource {
+	const { width, height } = size
+	const replaced =
+		viewBox === undefined
+			? /(^|\s)(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')/g
+			: /(^|\s)(?:width|height|viewBox)\s*=\s*(?:"[^"]*"|'[^']*')/g
+	let rootAttributes = root.attributes.replace(replaced, "$1").trimEnd()
+
+	rootAttributes += ` width="${String(width)}" height="${String(height)}"`
+
+	if (viewBox !== undefined) {
+		rootAttributes += ` viewBox="0 0 ${String(viewBox.width)} ${String(viewBox.height)}"`
+	}
+
+	// Loaded as image/svg+xml, a root outside the SVG namespace renders as bare XML, which is nothing.
+	if (attribute(root.attributes, "xmlns") === undefined) {
+		rootAttributes += ` xmlns="${SVG_NS}"`
+	}
+
+	const mark = text.startsWith(BYTE_ORDER_MARK) ? "" : BYTE_ORDER_MARK
+
+	return {
+		type: "ok",
+		markup: `${mark}${text.slice(0, root.start)}<svg${rootAttributes.startsWith(" ") ? "" : " "}${rootAttributes}${root.selfClosing ? "/" : ""}${text.slice(root.end)}`,
+		width,
+		height
+	}
+}
+
+// `maxDim` is the long side of the result: a vector scales up losslessly, so a 16px icon renders at
+// thumbnail size rather than as a speck.
+export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
+	const root = readSvgRoot(text)
+
+	if (root.type === "rejected") {
+		return root
+	}
+
+	const viewBox = viewBoxSize(attribute(root.attributes, "viewBox"))
+	const declaredWidth = absoluteLength(attribute(root.attributes, "width"))
+	const declaredHeight = absoluteLength(attribute(root.attributes, "height"))
 	// Without a viewBox, a changed width and height would only resize the viewport around a drawing
 	// that stays at its own scale; one derived from the declared size scales the drawing with it.
 	const derivedViewBox =
@@ -144,33 +205,22 @@ export function prepareSvgThumb(text: string, maxDim: number): SvgThumbSource {
 			: undefined
 	const extent = viewBox ?? derivedViewBox
 	const aspect = extent === undefined ? 1 : extent.width / extent.height
-	const width = Math.max(1, Math.round(aspect >= 1 ? maxDim : maxDim * aspect))
-	const height = Math.max(1, Math.round(aspect >= 1 ? maxDim / aspect : maxDim))
-
-	// A derived viewBox replaces an unusable one: a second viewBox attribute would make the document malformed.
-	const replaced =
-		derivedViewBox === undefined
-			? /(^|\s)(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')/g
-			: /(^|\s)(?:width|height|viewBox)\s*=\s*(?:"[^"]*"|'[^']*')/g
-	let rootAttributes = attributes.replace(replaced, "$1").trimEnd()
-
-	rootAttributes += ` width="${String(width)}" height="${String(height)}"`
-
-	if (derivedViewBox !== undefined) {
-		rootAttributes += ` viewBox="0 0 ${String(derivedViewBox.width)} ${String(derivedViewBox.height)}"`
+	const size = {
+		width: Math.max(1, Math.round(aspect >= 1 ? maxDim : maxDim * aspect)),
+		height: Math.max(1, Math.round(aspect >= 1 ? maxDim / aspect : maxDim))
 	}
 
-	// Loaded as image/svg+xml, a root outside the SVG namespace renders as bare XML, which is nothing.
-	if (attribute(attributes, "xmlns") === undefined) {
-		rootAttributes += ` xmlns="${SVG_NS}"`
+	return stampSvgRoot(text, root, size, derivedViewBox)
+}
+
+// The document drawn at exactly `size`: its own viewBox is fitted into it as its preserveAspectRatio says, one without
+// a usable viewBox gets one of `natural`, the size it has in a browser.
+export function prepareSvgAtSize(text: string, size: SvgSize, natural: SvgSize): SvgThumbSource {
+	const root = readSvgRoot(text)
+
+	if (root.type === "rejected") {
+		return root
 	}
 
-	const mark = text.startsWith(BYTE_ORDER_MARK) ? "" : BYTE_ORDER_MARK
-
-	return {
-		type: "ok",
-		markup: `${mark}${text.slice(0, rootStart)}<svg${rootAttributes.startsWith(" ") ? "" : " "}${rootAttributes}${selfClosing ? "/" : ""}${text.slice(tagEnd)}`,
-		width,
-		height
-	}
+	return stampSvgRoot(text, root, size, viewBoxSize(attribute(root.attributes, "viewBox")) === undefined ? natural : undefined)
 }

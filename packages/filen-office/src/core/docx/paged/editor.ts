@@ -1528,17 +1528,8 @@ export class PagedEditor {
 
 		if (this.suspendedValue) {
 			// No layout reads the story's view meanwhile: it takes the edits at once when needed (keepUp), the
-			// writing of edited blocks for layout off the keystroke.
-			const last = this.behind[this.behind.length - 1]
-
-			if (last?.story === story) last.pending = foldTransactions(last.pending, transactions) ?? last.pending
-			else {
-				const pending = foldTransactions(undefined, transactions)
-
-				if (pending !== undefined) this.behind.push({ story, pending })
-			}
-
-			if (this.behind.length >= MAX_BEHIND) this.keepUp()
+			// writing of edited blocks for layout off the keystroke. A moved caret leaves nothing to take.
+			if (transactions.some(tr => tr.docChanged)) this.fallBehind(story, transactions)
 		} else {
 			const change = story.edits.applyAll(transactions)
 
@@ -1596,6 +1587,19 @@ export class PagedEditor {
 		const tr = state.tr.setSelection(TextSelection.create(state.doc, selection.empty ? target : selection.anchor, target))
 
 		story.session.dispatch(tr.setMeta("addToHistory", false))
+	}
+
+	private fallBehind(story: EditedStory, transactions: readonly Transaction[]): void {
+		const last = this.behind[this.behind.length - 1]
+
+		if (last?.story === story) last.pending = foldTransactions(last.pending, transactions) ?? last.pending
+		else {
+			const pending = foldTransactions(undefined, transactions)
+
+			if (pending !== undefined) this.behind.push({ story, pending })
+		}
+
+		if (this.behind.length >= MAX_BEHIND) this.keepUp()
 	}
 
 	// Brings every story's layout view (StoryEdits: its blocks as layout knows them) up to its session's

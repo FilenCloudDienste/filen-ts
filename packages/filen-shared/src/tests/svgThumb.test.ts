@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { prepareSvgThumb, type SvgThumbSource } from "@filen/shared/svgThumb"
+import { prepareSvgAtSize, prepareSvgThumb, type SvgThumbSource } from "@filen/shared/svgThumb"
 
 const MAX = 384
 
@@ -80,6 +80,61 @@ describe("prepareSvgThumb — sizing", () => {
 
 	it("keeps a self-closing root self-closing", () => {
 		expect(prepared('<svg viewBox="0 0 1 1"/>').markup.endsWith("/>")).toBe(true)
+	})
+})
+
+describe("prepareSvgAtSize", () => {
+	function atSize(text: string, size: { width: number; height: number }, natural = size): string {
+		const result = prepareSvgAtSize(text, size, natural)
+
+		if (result.type !== "ok") {
+			throw new Error(`expected a prepared svg, got ${result.reason}`)
+		}
+
+		expect({ width: result.width, height: result.height }).toEqual(size)
+
+		return rootTag(result.markup)
+	}
+
+	it("takes the size asked for whatever the viewBox's aspect, which stays as it is with its alignment", () => {
+		const tag = atSize('<svg width="400" height="100" viewBox="0 0 100 100" preserveAspectRatio="xMinYMin meet"/>', {
+			width: 400,
+			height: 100
+		})
+
+		expect(tag).toContain('width="400" height="100"')
+		expect(tag.match(/width=/g)).toHaveLength(1)
+		expect(tag.match(/viewBox=/g)).toHaveLength(1)
+		expect(tag).toContain('viewBox="0 0 100 100"')
+		expect(tag).toContain('preserveAspectRatio="xMinYMin meet"')
+	})
+
+	it("gives a drawing without a viewBox one of its natural size, whatever units it is declared in", () => {
+		expect(atSize('<svg width="100mm" height="50mm"/>', { width: 378, height: 189 })).toContain('viewBox="0 0 378 189"')
+		expect(atSize("<svg/>", { width: 300, height: 150 })).toContain('viewBox="0 0 300 150"')
+	})
+
+	it("scales a drawing without a viewBox down whole", () => {
+		const tag = atSize('<svg width="10000" height="8000"/>', { width: 5000, height: 4000 }, { width: 10_000, height: 8000 })
+
+		expect(tag).toContain('width="5000" height="4000"')
+		expect(tag).toContain('viewBox="0 0 10000 8000"')
+	})
+
+	it("replaces an unusable viewBox rather than adding a second", () => {
+		const tag = atSize('<svg viewBox="0 0 0 0" width="40" height="20"/>', { width: 40, height: 20 })
+
+		expect(tag.match(/viewBox=/g)).toHaveLength(1)
+		expect(tag).toContain('viewBox="0 0 40 20"')
+	})
+
+	it("refuses what a thumbnail refuses", () => {
+		const size = { width: 10, height: 10 }
+		const bomb = '<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;">]><svg>&b;</svg>'
+
+		expect(prepareSvgAtSize(bomb, size, size)).toEqual({ type: "rejected", reason: "unsupported" })
+		expect(prepareSvgAtSize("<html></html>", size, size)).toEqual({ type: "rejected", reason: "unsupported" })
+		expect(prepareSvgAtSize('<svg viewBox="0 0 1 1', size, size)).toEqual({ type: "rejected", reason: "corrupt" })
 	})
 })
 

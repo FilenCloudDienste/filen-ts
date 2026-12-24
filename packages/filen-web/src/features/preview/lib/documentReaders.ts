@@ -1,7 +1,7 @@
 import { docxPageText } from "@filen/office/dom/docx"
 import type { DocxDocument } from "@filen/office/react/docx"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
-import { plainText } from "@filen/office/react/docx/editor"
+import { plainText, storyText } from "@filen/office/react/docx/editor"
 import type { DocumentText, UnitReader } from "@/lib/activeDocument"
 import { DocumentTextBuilder, unitRange } from "@/lib/documentText"
 import type { PagerRowView } from "@/features/preview/workers/textPager.worker"
@@ -66,17 +66,27 @@ export function docxDocumentReader(document: DocxDocument): UnitReader {
 
 // A Word document being edited, its body only (no headers, footers or notes), read from the editor's own state by page:
 // each page the paragraphs it shows, a paragraph running on from the page before counted there only, list numbers as
-// the pages draw them. Pages not laid out yet end a read to the last page as cut short.
+// the pages draw them. Pages not laid out yet end a read to the last page as cut short. Without pages to go by (none laid
+// out yet, or resting while Mobile view shows, unfinished or behind the edits), the body is one unit.
 export function docxEditDocumentReader(editor: PagedEditor): UnitReader {
+	const paged = (): boolean => editor.pageCount > 0 && (!editor.suspended || editor.settled)
+
 	return {
-		units: () => Promise.resolve(editor.pageCount),
+		units: () => Promise.resolve(paged() ? editor.pageCount : 1),
 		text: (range, signal, maxChars) => {
 			signal.throwIfAborted()
 
 			const builder = new DocumentTextBuilder(maxChars)
+			const body = editor.body
+
+			if (!paged()) {
+				builder.add("page 1", storyText(editor, body.session))
+
+				return Promise.resolve(builder.result())
+			}
+
 			const pages = editor.pageCount
 			const span = unitRange(range, pages)
-			const body = editor.body
 			const doc = body.session.state.doc
 			// Where the pages read so far end: a paragraph across a page break is the earlier page's.
 			let read = 0

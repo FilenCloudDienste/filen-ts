@@ -3,7 +3,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook } from "@testing-library/react"
 import type { Dir, File as SdkFile, UuidStr } from "@filen/sdk-rs"
-import { MAX_IMAGE_BYTES, NO_REVIEW, NO_VALUES, type DocxEditorCommand, type DocxEditorSnapshot } from "@filen/office/core/docx/edit"
+import {
+	MAX_IMAGE_BYTES,
+	MAX_IMAGE_PIXELS,
+	NO_REVIEW,
+	NO_VALUES,
+	type DocxEditorCommand,
+	type DocxEditorSnapshot
+} from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
@@ -228,6 +235,63 @@ describe("preparePicture", () => {
 		expect(used.svgToPng).toHaveBeenCalledWith(svg, { width: 120, height: 80 }, expect.any(AbortSignal))
 		expect(prepared.ok && prepared.value.info.format).toBe("svg")
 		expect(prepared.ok && prepared.value.fallback?.length).toBeGreaterThan(0)
+	})
+
+	it("draws an SVG's PNG in the size of its frame, whatever its viewBox, and within the pixel limit", async () => {
+		const { BROWSER_PICTURE_CODECS } =
+			await vi.importActual<typeof import("@/features/preview/lib/docxImages")>("@/features/preview/lib/docxImages")
+		const markups: Promise<string>[] = []
+
+		vi.stubGlobal(
+			"Image",
+			class {
+				src = ""
+				decode = () => Promise.resolve()
+			}
+		)
+		vi.stubGlobal(
+			"OffscreenCanvas",
+			class {
+				readonly width: number
+				readonly height: number
+
+				constructor(width: number, height: number) {
+					this.width = width
+					this.height = height
+				}
+
+				getContext = () => ({ drawImage: vi.fn() })
+				convertToBlob = () =>
+					Promise.resolve(new Blob([png(this.width, this.height) as Uint8Array<ArrayBuffer>], { type: "image/png" }))
+			}
+		)
+
+		const createUrl = vi.spyOn(URL, "createObjectURL").mockImplementation(blob => {
+			markups.push((blob as Blob).text())
+
+			return "blob:svg"
+		})
+
+		try {
+			for (const { root, width, height, viewBox } of [
+				{ root: 'width="400" height="100" viewBox="0 0 100 100"', width: 400, height: 100, viewBox: "0 0 100 100" },
+				{ root: 'width="100mm" height="50mm"', width: 378, height: 189, viewBox: "0 0 378 189" },
+				{ root: "", width: 300, height: 150, viewBox: "0 0 300 150" },
+				{ root: 'width="12000" height="100" viewBox="0 0 24 24"', width: 12_000, height: 100, viewBox: "0 0 24 24" },
+				{ root: 'width="10000" height="8000"', width: 5000, height: 4000, viewBox: "0 0 10000 8000" }
+			]) {
+				const svg = new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" ${root}></svg>`)
+				const prepared = await preparePicture(source(svg), BROWSER_PICTURE_CODECS, signal())
+				const fallback = prepared.ok ? prepared.value.fallback : undefined
+
+				expect(fallback).toEqual(png(width, height))
+				expect(width * height).toBeLessThanOrEqual(MAX_IMAGE_PIXELS)
+				expect(await markups.at(-1)).toContain(`viewBox="${viewBox}"`)
+			}
+		} finally {
+			createUrl.mockRestore()
+			vi.unstubAllGlobals()
+		}
 	})
 
 	it("draws an SVG's PNG within the pixel limit", () => {

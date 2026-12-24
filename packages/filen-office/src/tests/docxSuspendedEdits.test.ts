@@ -63,6 +63,24 @@ describe("edits while the pages rest", () => {
 		editor.dispose()
 	})
 
+	it("stays settled through a moved caret, which changes nothing layout shows", async () => {
+		const { editor } = await pagedEditor(readBytes(`${FIXTURES}01-plain.docx`))
+		const session = editor.body.session
+
+		await settleAll(editor)
+		editor.suspend()
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 5)))
+		expect(editor.settled).toBe(true)
+
+		session.dispatch(session.state.tr.insertText("x", 3))
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 6)))
+		expect(editor.settled).toBe(false)
+		editor.resume()
+		expect(editor.body.edits.document).toBe(session.state.doc)
+		await settleAll(editor)
+		editor.dispose()
+	})
+
 	it("keeps a story's applies as one change however many there are, so little is held meanwhile", async () => {
 		const { editor } = await pagedEditor(readBytes(`${FIXTURES}01-plain.docx`))
 		const session = editor.body.session

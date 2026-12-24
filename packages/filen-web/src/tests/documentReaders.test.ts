@@ -22,7 +22,8 @@ import { EditorState, TextSelection } from "prosemirror-state"
 
 // The editor's plain text over the body (its marker first), here over a string standing for the body.
 vi.mock("@filen/office/react/docx/editor", () => ({
-	plainText: (doc: string, from: number, to: number, marker: (pos: number) => string) => marker(from) + doc.slice(from, to)
+	plainText: (doc: string, from: number, to: number, marker: (pos: number) => string) => marker(from) + doc.slice(from, to),
+	storyText: (_editor: unknown, session: { state: { doc: string } }) => `1.\t${session.state.doc}`
 }))
 
 // The readers the viewers publish as the open document: each reads its engine's held state for the units asked for,
@@ -246,6 +247,49 @@ describe("the Word document editor's reader", () => {
 		const read = await docxEditDocumentReader(editor(false)).text({ from: 3, to: 3 }, signal(), 100)
 
 		expect(read).toEqual({ text: "", units: [{ label: "page 3", start: 0 }], truncated: true })
+	})
+
+	it("reads the whole body as one unit before the first page is laid out", async () => {
+		const reader = docxEditDocumentReader(Object.assign(editor(false), { pageCount: 0 }))
+
+		expect(await reader.units()).toBe(1)
+		expect(await reader.text({ from: 1, to: 5 }, signal(), 100)).toEqual({
+			text: "1.\tAAAABBBBCCCC",
+			units: [{ label: "page 1", start: 0 }],
+			truncated: false
+		})
+	})
+
+	it("reads by page while the pages rest as laid out, the body whole once an edit leaves them behind", async () => {
+		const resting = Object.assign(editor(true), { suspended: true })
+		const reader = docxEditDocumentReader(resting)
+
+		expect(await reader.units()).toBe(3)
+		expect(await reader.text({ from: 2, to: 2 }, signal(), 100)).toEqual({
+			text: "AABBBB",
+			units: [{ label: "page 2", start: 0 }],
+			truncated: false
+		})
+
+		Object.assign(resting, { settled: false })
+		expect(await reader.units()).toBe(1)
+		expect((await reader.text({ from: 2, to: 2 }, signal(), 100)).text).toBe("1.\tAAAABBBBCCCC")
+	})
+
+	it("reads the whole body, not pages behind the edits, while the pages rest", async () => {
+		const resting = editor(false)
+		const reader = docxEditDocumentReader(resting)
+
+		expect(await reader.units()).toBe(3)
+		// Mobile view turned on after the reader was published.
+		Object.assign(resting, { suspended: true })
+		expect(await reader.units()).toBe(1)
+		expect((await reader.text({ from: 3, to: 3 }, signal(), 100)).text).toBe("1.\tAAAABBBBCCCC")
+		expect(await reader.text({ from: 1, to: 1 }, signal(), 6)).toEqual({
+			text: "1.\tAAA",
+			units: [{ label: "page 1", start: 0 }],
+			truncated: true
+		})
 	})
 })
 

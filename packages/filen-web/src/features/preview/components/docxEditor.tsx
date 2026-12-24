@@ -3040,6 +3040,7 @@ export function DocxEditView({
 				pages={pages}
 				selection={transformHost}
 				editable={!readOnly}
+				reflow={reflow}
 			/>
 			<DocxWordCountDialog
 				editor={editor}

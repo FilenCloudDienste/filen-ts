@@ -35,5 +35,6 @@ export async function runDocxTemplateAction(item: DriveItem, action: DocxTemplat
 		return { status: "error", dto: null }
 	}
 
-	return await uploadConvertedCopy(item, retyped.bytes, retyped.extension)
+	// Already of that kind: `bytes` itself, the buffer the open document may still read, which the upload would take.
+	return await uploadConvertedCopy(item, retyped.unchanged ? retyped.bytes.slice() : retyped.bytes, retyped.extension)
 }

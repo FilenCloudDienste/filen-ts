@@ -167,6 +167,7 @@ export function sourceKind(source: Pick<PictureSource, "name" | "type">): "heic"
 // What draws and encodes pictures (a browser's canvas; stand-ins in tests).
 export interface PictureCodecs {
 	webpToPng(bytes: Uint8Array, signal: AbortSignal): Promise<Uint8Array>
+	// `size`: the SVG's own; the PNG takes svgFallbackSize of it.
 	svgToPng(bytes: Uint8Array, size: { width: number; height: number }, signal: AbortSignal): Promise<Uint8Array>
 }
 
@@ -264,7 +265,7 @@ export async function preparePicture(
 			return { ok: true, value: { bytes, info: info.value, ...named, ...(animated ? { animated: true } : {}) } }
 		}
 
-		const fallback = await codecs.svgToPng(bytes, svgFallbackSize(info.value.width, info.value.height), signal)
+		const fallback = await codecs.svgToPng(bytes, { width: info.value.width, height: info.value.height }, signal)
 
 		signal.throwIfAborted()
 

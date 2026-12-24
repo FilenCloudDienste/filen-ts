@@ -77,6 +77,34 @@ describe("runDocxTemplateAction", () => {
 		expect(partText(state.uploads[0]?.bytes ?? new Uint8Array(), "mimetype")).toBe("application/vnd.oasis.opendocument.text-template")
 	})
 
+	it("leaves the file's own bytes usable when they already are of the kind asked for", async () => {
+		const { retypePackage } = await import("@filen/office/core/templates")
+		const report = await blankDocx({ locale: "en-US" })
+		const template = (await retypePackage(report, "template"))?.bytes ?? new Uint8Array()
+
+		for (const { name, bytes, action, extension } of [
+			{ name: "Report.docx", bytes: template, action: "asTemplate", extension: "dotx" },
+			{ name: "Letter.dotx", bytes: report, action: "fromTemplate", extension: "docx" }
+		] as const) {
+			const length = bytes.length
+
+			// The preview's buffer, which the open editor reads the package from on every save.
+			state.file = bytes
+			state.uploads.length = 0
+
+			const outcome = await runDocxTemplateAction(ownedFileItem(name, "application/octet-stream"), action)
+			const uploaded = state.uploads[0]?.bytes ?? new Uint8Array()
+
+			expect(outcome.status).toBe("saved")
+			expect(state.uploads.map(upload => upload.extension)).toEqual([extension])
+
+			// The upload hands its buffer to the SDK worker.
+			structuredClone(uploaded.buffer, { transfer: [uploaded.buffer as ArrayBuffer] })
+			expect(length).toBeGreaterThan(0)
+			expect(state.file.length).toBe(length)
+		}
+	})
+
 	it("uploads nothing for a file that is not a package (a password-protected one)", async () => {
 		state.file = new Uint8Array([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
 

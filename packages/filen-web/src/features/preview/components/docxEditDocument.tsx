@@ -12,12 +12,15 @@ export function DocxEditDocument({
 	editor,
 	pages,
 	selection,
-	editable
+	editable,
+	reflow
 }: {
 	editor: PagedEditor | undefined
 	pages: DocxPageStore
 	selection: SelectionReader
 	editable: boolean
+	// Mobile view shows: no page is in view.
+	reflow: boolean
 }) {
 	const { page, count } = useSyncExternalStore(pages.subscribe, pages.get)
 	const selectionChanged = usePublishPreviewDocument(
@@ -25,7 +28,7 @@ export function DocxEditDocument({
 			? null
 			: {
 					kind: "docx",
-					position: { page: Math.min(page + 1, Math.max(count, 1)), pages: count },
+					position: reflow || count === 0 ? {} : { page: Math.min(page + 1, count), pages: count },
 					selection,
 					editable,
 					reader: docxEditDocumentReader(editor)
