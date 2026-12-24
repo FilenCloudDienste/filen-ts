@@ -5,9 +5,10 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import i18n from "i18next"
 import type { PdfOutlineItem } from "@filen/office/dom/pdf"
 import type { PdfDomDocument } from "@filen/office/react/pdf"
+import { PageViewport } from "@filen/office/react/pdfedit"
 import { PDF_UNRESTRICTED, PDF_UNSIGNED, toolAvailability } from "@filen/office/core/pdfedit"
 import { typedLinkUrl } from "@filen/shared/linkPolicy"
-import { LinkPanel } from "@/features/pdf/links/linkTool"
+import { LinkOverlay, LinkPanel } from "@/features/pdf/links/linkTool"
 import {
 	LINK_BOOKMARK_LIMIT,
 	linkBookmarkChoices,
@@ -210,6 +211,62 @@ describe("link dialog", () => {
 			rect: [10, 20, 130, 44],
 			destination: { kind: "bookmark", path: [1400], was: "Section 1400" }
 		})
+	})
+})
+
+describe("link surface before the editor has the document", () => {
+	it("draws a link in the editor's page space on a page with its own /Rotate, and shows and moves the page's links there", async () => {
+		const link = {
+			page: 0,
+			id: 7,
+			rect: [300, 100, 400, 120] as const,
+			target: { kind: "uri" as const, uri: "https://filen.io" },
+			locked: false
+		}
+		const dispatch = vi.fn(() => Promise.resolve({}))
+		const session = {
+			dispatch,
+			subscribe: () => () => undefined,
+			getSnapshot: () => ({ state: { revision: 1 } }),
+			engine: { call: () => Promise.resolve([{ page: 0, links: [link] }]) }
+		}
+		const context = {
+			editable: true,
+			swap: { subscribe: () => () => undefined, getSnapshot: () => ({ kind: "view" }) },
+			edit: (change: (current: unknown) => Promise<unknown>) => {
+				void change(session)
+			}
+		} as unknown as PdfToolContext
+
+		render(
+			<LinkOverlay
+				context={context}
+				page={0}
+				viewport={new PageViewport({ viewBox: [0, 0, 600, 800], scale: 1, rotation: 90 })}
+				widgets={null}
+				editing={false}
+				document={{ getPage: () => Promise.resolve({ rotate: 90 }) } as unknown as PdfDomDocument}
+				variant={null}
+			/>
+		)
+
+		const surface = await screen.findByRole("group")
+		const shown = await screen.findByRole("button")
+
+		Reflect.set(surface, "setPointerCapture", () => undefined)
+		Reflect.set(shown, "setPointerCapture", () => undefined)
+		expect([shown.style.left, shown.style.top, shown.style.width, shown.style.height]).toEqual(["300px", "100px", "100px", "20px"])
+
+		// Kept on the page as it is shown: 800 wide, 600 high.
+		fireEvent.pointerDown(shown, { clientX: 310, clientY: 110, button: 0 })
+		fireEvent.pointerMove(shown, { clientX: 910, clientY: 130 })
+		fireEvent.pointerUp(shown, { clientX: 910, clientY: 130 })
+		expect(dispatch).toHaveBeenCalledWith("links.set", { page: 0, id: 7, rect: [700, 120, 800, 140] })
+
+		fireEvent.pointerDown(surface, { clientX: 100, clientY: 50, button: 0 })
+		fireEvent.pointerMove(surface, { clientX: 260, clientY: 90 })
+		fireEvent.pointerUp(surface, { clientX: 260, clientY: 90 })
+		expect(linkEditing.get()).toEqual({ kind: "new", page: 0, rect: [100, 50, 260, 90] })
 	})
 })
 

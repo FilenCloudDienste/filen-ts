@@ -1,6 +1,6 @@
 import * as mupdf from "mupdf"
 import { test, expect } from "./fixtures"
-import { LIVE_WRITE_TIMEOUT_MS, uploadFiles, withScratchDirectory } from "./helpers/listing"
+import { LIVE_WRITE_TIMEOUT_MS, setDesktopViewport, setTallListingViewport, uploadFiles, withScratchDirectory } from "./helpers/listing"
 import { trackCspViolations } from "./helpers/csp"
 import { pdfSyntax } from "./helpers/pdfBytes"
 import { closePreview, downloaded, ENGINE_TIMEOUT_MS, openPdf, PDF_MIME, pdfjsRead, protectTab, textPdf } from "./helpers/pdfProtect"
@@ -19,13 +19,27 @@ const PAGES = [
 	["Classified again on page two", "Public line two"]
 ] as const
 
+// In a window of a usual size: the listing's tall one has room for a panel that would not fit anywhere else.
 async function findAndMark(page: import("@playwright/test").Page, dialog: import("@playwright/test").Locator): Promise<void> {
+	await setDesktopViewport(page)
 	await protectTab(dialog)
 	await dialog.getByRole("button", { name: preview.previewPdfRedactFind }).click()
 	await dialog.getByLabel(preview.previewPdfFindRedactTermLabel).fill(SECRET)
-	await dialog.getByRole("button", { name: preview.previewPdfFindRedactSearch }).click()
+
+	const search = dialog.getByRole("button", { name: preview.previewPdfFindRedactSearch })
+	const mark = dialog.getByRole("button", { name: "Mark 2 matches for redaction" })
+
+	await search.click()
 	await expect(dialog.getByText("2 matches", { exact: true })).toBeVisible({ timeout: ENGINE_TIMEOUT_MS })
-	await dialog.getByRole("button", { name: "Mark 2 matches for redaction" }).click()
+
+	// On a phone the whole sheet scrolls: every step is within reach.
+	await page.setViewportSize({ width: 390, height: 844 })
+
+	for (const control of [search, dialog.getByRole("checkbox", { name: new RegExp(SECRET, "u") }).last(), mark])
+		await control.click({ trial: true })
+
+	await setDesktopViewport(page)
+	await mark.click()
 	await expect(dialog.getByRole("heading", { name: "Marked for redaction (2)" })).toBeVisible({ timeout: ENGINE_TIMEOUT_MS })
 	await dialog.getByRole("button", { name: preview.previewPdfRedactApply }).click()
 	await expect(page.getByRole("dialog", { name: preview.previewPdfRedactApplyTitle })).toBeVisible()
@@ -72,6 +86,7 @@ test("finds, marks and applies redactions into a verified redacted copy", async 
 		expect(originalText.status === "open" && originalText.text.includes(SECRET)).toBe(true)
 
 		await closePreview(page)
+		await setTallListingViewport(page)
 
 		const redactedDialog = await openPdf(page, listbox, copy)
 		const bytes = new Uint8Array(await downloaded(page, redactedDialog))

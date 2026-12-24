@@ -60,6 +60,8 @@ export const previewPdfRedaction = {
 	previewPdfFindRedactNoResults: "No matches.",
 	/** Shown when the search itself failed (an error, not an empty result); the document may still contain the terms */
 	previewPdfFindRedactFailed: "The search couldn't be completed, so matches may be missing. Try again.",
+	/** Shown above the new results when the document changed between the search and marking its matches (a page deleted, an undo, …): the search ran again, nothing is marked yet */
+	previewPdfFindRedactChanged: "The document changed since the search, so nothing was marked. Check the new results before marking them.",
 	/** Checkbox selecting or clearing every match in the results */
 	previewPdfFindRedactSelectAll: "Select all",
 	/** Button marking the selected matches for redaction */

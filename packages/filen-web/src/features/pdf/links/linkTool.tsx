@@ -22,6 +22,8 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { pageSpace, viewBox, type PageSpace } from "@/features/pdf/annotations/pageSpace.logic"
+import { usePageRotate } from "@/features/pdf/annotations/usePageRotate"
 import {
 	LINK_KINDS,
 	LINK_SIZE,
@@ -34,7 +36,6 @@ import {
 	type LinkForm,
 	type LinkKind
 } from "@/features/pdf/links/linkTool.logic"
-import { pageSpaceBox, toBoxStyle, toPageSpace } from "@/features/pdf/redact/redactOverlay.logic"
 import { useToolSession } from "@/features/pdf/session/useToolSession"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolOverlayProps, PdfToolPanelProps } from "@/features/pdf/tools/registry"
@@ -63,10 +64,10 @@ function useRevision(session: PdfEditSessionModel | null): number {
 	return useSyncExternalStore(session?.subscribe ?? noSubscription, () => session?.getSnapshot().state.revision ?? -1)
 }
 
-function pagePoint(event: PointerEvent<HTMLElement>, surface: HTMLElement, props: PdfToolOverlayProps): readonly [number, number] {
+function pagePoint(event: PointerEvent<HTMLElement>, surface: HTMLElement, space: PageSpace): readonly [number, number] {
 	const box = surface.getBoundingClientRect()
 
-	return toPageSpace(props.viewport, event.clientX - box.left, event.clientY - box.top)
+	return space.toPage(event.clientX - box.left, event.clientY - box.top)
 }
 
 interface Moving {
@@ -77,6 +78,19 @@ interface Moving {
 }
 
 export function LinkOverlay(props: PdfToolOverlayProps) {
+	const rotate = usePageRotate(props.document, props.page)
+
+	if (rotate === null) return null
+
+	return (
+		<LinkSurface
+			{...props}
+			space={pageSpace(props.viewport, rotate)}
+		/>
+	)
+}
+
+function LinkSurface({ space, ...props }: PdfToolOverlayProps & { readonly space: PageSpace }) {
 	const { t } = useTranslation("preview")
 	const { session, stale } = useToolSession(props.context)
 	const revision = useRevision(session)
@@ -87,7 +101,7 @@ export function LinkOverlay(props: PdfToolOverlayProps) {
 	// A drag that moved a link ends in a click the browser still sends: it must not open the dialog.
 	const swallowClick = useRef(false)
 	const hintId = useId()
-	const box = pageSpaceBox(props.viewport)
+	const { box } = space
 	const links = read?.page === props.page ? read.links : []
 	const lost = useEffectEvent(() => {
 		stale()
@@ -120,7 +134,7 @@ export function LinkOverlay(props: PdfToolOverlayProps) {
 	const step = (event: PointerEvent<HTMLDivElement>, type: ToolPointer["type"]): void => {
 		const next = rectToolPointer(
 			state,
-			{ type, page: props.page, box, point: pagePoint(event, event.currentTarget, props), shift: event.shiftKey },
+			{ type, page: props.page, box, point: pagePoint(event, event.currentTarget, space), shift: event.shiftKey },
 			LINK_SIZE
 		)
 
@@ -204,19 +218,19 @@ export function LinkOverlay(props: PdfToolOverlayProps) {
 								? "absolute cursor-not-allowed border border-dashed border-muted-foreground/60"
 								: "absolute cursor-move border-2 border-dashed border-primary bg-primary/10 outline-none hover:bg-primary/20 focus-visible:ring-3 focus-visible:ring-ring/50"
 						}
-						style={toBoxStyle(props.viewport, shown)}
+						style={viewBox(space, shown)}
 						onPointerDown={event => {
 							event.stopPropagation()
 
 							if (event.button !== 0 || link.locked || !props.context.editable || surface.current === null) return
 
 							event.currentTarget.setPointerCapture(event.pointerId)
-							setMoving({ id: link.id, from: pagePoint(event, surface.current, props), rect: link.rect, moved: false })
+							setMoving({ id: link.id, from: pagePoint(event, surface.current, space), rect: link.rect, moved: false })
 						}}
 						onPointerMove={event => {
 							if (moving?.id !== link.id || surface.current === null) return
 
-							const [x, y] = pagePoint(event, surface.current, props)
+							const [x, y] = pagePoint(event, surface.current, space)
 							const dx = x - moving.from[0]
 							const dy = y - moving.from[1]
 
@@ -264,7 +278,7 @@ export function LinkOverlay(props: PdfToolOverlayProps) {
 			{draft === null ? null : (
 				<div
 					className="pointer-events-none absolute border-2 border-dashed border-primary bg-primary/10"
-					style={toBoxStyle(props.viewport, draft.rect)}
+					style={viewBox(space, draft.rect)}
 				/>
 			)}
 			<span

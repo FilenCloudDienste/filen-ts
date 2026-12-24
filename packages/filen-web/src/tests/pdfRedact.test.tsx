@@ -26,7 +26,9 @@ const { FindRedactPanel } = await import("@/features/pdf/redact/findRedactPanel"
 const { RedactionMarksList } = await import("@/features/pdf/redact/redactionMarksList")
 const { ApplyRedactionsDialog } = await import("@/features/pdf/redact/applyRedactionsDialog")
 const { applyRedactions, findForRedaction, rememberSearch } = await import("@/features/pdf/redact/redactFlow")
-const { RedactAreaPanel } = await import("@/features/pdf/redact/redactPanel")
+const { RedactAreaPanel, RedactFindPanel } = await import("@/features/pdf/redact/redactPanel")
+const { RedactAreaOverlay } = await import("@/features/pdf/redact/redactOverlay")
+const { PageViewport } = await import("@filen/office/react/pdfedit")
 const { addTerm, failureReason, findQuery, markLabel, redactedCopyName } = await import("@/features/pdf/redact/redaction.logic")
 
 const suffix = (number: number): string => (number <= 1 ? "redacted" : `redacted ${String(number)}`)
@@ -40,6 +42,14 @@ const finding = (id: string, page: number, text: string): RedactionFinding => ({
 })
 
 const mark = (id: number, kind: RedactionMark["kind"], page = 0): RedactionMark => ({ id, page, kind, rect: [0, 0, 10, 10], quads: [] })
+
+function first(elements: readonly HTMLElement[]): HTMLElement {
+	const [element] = elements
+
+	if (element === undefined) throw new Error("no element")
+
+	return element
+}
 
 // jsdom lays nothing out, and the results' virtualizer renders no rows into a viewport of no size: every element
 // reports a 440px client height (ten rows) until restored.
@@ -399,18 +409,45 @@ describe("redaction controls", () => {
 })
 
 // An editor session keeping its history as labels (dispatch adds one, undo and redo move it), its marks, the
-// searches its engine ran and how many reads of the marks asked for their text (the panel's).
-function historySession(options: { history?: string[]; marks?: RedactionMark[]; failing?: boolean } = {}) {
+// searches its engine ran and how many reads of the marks asked for their text (the panel's), with the pages each asked
+// for. Every change makes a new document revision touching no page; `change` makes one touching `pages`, and `gate`
+// (awaited by every read of the marks) holds reads back.
+function historySession(
+	options: { history?: string[]; marks?: RedactionMark[]; failing?: boolean; found?: () => RedactionFinding[] } = {}
+) {
 	const history = [...(options.history ?? [])]
 	const redo: string[] = []
 	const finds: RedactionQuery[] = []
-	const textReads = { count: 0 }
+	const textReads: { count: number; pages: (readonly number[] | undefined)[] } = { count: 0, pages: [] }
+	const dispatched: [string, unknown][] = []
+	const reads = { gate: Promise.resolve(), fail: false }
 	const listeners = new Set<() => void>()
-	let snapshot = { state: { revision: 1, undoLabel: history.at(-1) ?? null, tagged: false } }
-	const changed = (): void => {
-		snapshot = { state: { revision: snapshot.state.revision + 1, undoLabel: history.at(-1) ?? null, tagged: false } }
-
+	let snapshot = {
+		state: { revision: 1, undoLabel: history.at(-1) ?? null, tagged: false, pageCount: 10 },
+		document: {},
+		touched: [] as readonly number[],
+		pending: 0
+	}
+	const tell = (): void => {
 		for (const listener of listeners) listener()
+	}
+	const changed = (touched: readonly number[] = [], pageCount = snapshot.state.pageCount): void => {
+		snapshot = {
+			...snapshot,
+			state: { revision: snapshot.state.revision + 1, undoLabel: history.at(-1) ?? null, tagged: false, pageCount },
+			document: {},
+			touched
+		}
+		tell()
+	}
+	const setPending = (pending: number): void => {
+		snapshot = { ...snapshot, pending }
+		tell()
+	}
+	// A save ended and kept the history: a new revision of the same document.
+	const saved = (): void => {
+		snapshot = { ...snapshot, state: { ...snapshot.state, revision: snapshot.state.revision + 1 } }
+		tell()
 	}
 	const session = {
 		getSnapshot: () => snapshot,
@@ -421,8 +458,9 @@ function historySession(options: { history?: string[]; marks?: RedactionMark[]; 
 				listeners.delete(listener)
 			}
 		},
-		dispatch: (command: string) => {
+		dispatch: (command: string, args: unknown) => {
 			history.push(command)
+			dispatched.push([command, args])
 			redo.length = 0
 			changed()
 
@@ -449,23 +487,29 @@ function historySession(options: { history?: string[]; marks?: RedactionMark[]; 
 			return Promise.resolve({})
 		},
 		engine: {
-			call: (op: string, args: { query?: RedactionQuery; text?: boolean }) => {
+			call: (op: string, args: { query?: RedactionQuery; text?: boolean; pages?: readonly number[] }) => {
 				if (options.failing === true) return Promise.reject(new Error("engine trap"))
 
 				if (op === "redactMarks") {
-					if (args.text === true) textReads.count++
+					if (args.text === true) {
+						textReads.count++
+						textReads.pages.push(args.pages)
+					}
 
-					return Promise.resolve(options.marks ?? [mark(1, "area", 0)])
+					const read = (options.marks ?? [mark(1, "area", 0)]).filter(entry => args.pages?.includes(entry.page) ?? true)
+					const { fail } = reads
+
+					return reads.gate.then(() => (fail ? Promise.reject(new Error("engine closed")) : read))
 				}
 
 				if (op === "redactFind" && args.query !== undefined) finds.push(args.query)
 
-				return Promise.resolve([])
+				return Promise.resolve(options.found?.() ?? [])
 			}
 		}
 	} as unknown as PdfEditSessionModel
 
-	return { session, history, finds, textReads }
+	return { session, history, finds, textReads, dispatched, reads, changed, setPending, saved }
 }
 
 function toolContext(session: PdfEditSessionModel, save: (session: PdfEditSessionModel) => Promise<PdfToolSaveOutcome>): PdfToolContext {
@@ -473,6 +517,7 @@ function toolContext(session: PdfEditSessionModel, save: (session: PdfEditSessio
 		edit: (change: (current: PdfEditSessionModel) => Promise<unknown>) => {
 			void change(session)
 		},
+		swap: { subscribe: () => () => undefined, getSnapshot: () => ({ kind: "view" }) },
 		finish: vi.fn(),
 		host: {
 			fileName: "contract.pdf",
@@ -628,6 +673,53 @@ describe("the marks list in the panel", () => {
 		view.unmount()
 	})
 
+	it("follows the editor to the session a save opened, without a read that failed", async () => {
+		const held = historySession({ marks: [] })
+		const fresh = historySession({ marks: [mark(1, "area", 3)] })
+		const listeners = new Set<() => void>()
+		let session = held.session
+		const swap = {
+			subscribe: (listener: () => void) => {
+				listeners.add(listener)
+
+				return () => {
+					listeners.delete(listener)
+				}
+			},
+			getSnapshot: () => ({ kind: "editing", session })
+		}
+		const context = {
+			...toolContext(held.session, () => Promise.resolve({ status: "cancelled" })),
+			swap
+		} as unknown as PdfToolContext
+		const view = render(
+			<RedactAreaPanel
+				context={context}
+				document={{} as PdfDomDocument}
+				active
+				phone={false}
+			/>
+		)
+		const apply = (): HTMLButtonElement => screen.getByRole<HTMLButtonElement>("button", { name: "previewPdfRedactApply" })
+
+		await waitFor(() => {
+			expect(held.textReads.count).toBe(1)
+		})
+		expect(apply().disabled).toBe(true)
+		act(() => {
+			session = fresh.session
+
+			for (const listener of listeners) listener()
+		})
+		await waitFor(() => {
+			expect(apply().disabled).toBe(false)
+		})
+		expect(fresh.textReads.pages).toEqual([undefined])
+		expect(held.textReads.count).toBe(1)
+		view.unmount()
+		expect(listeners.size).toBe(0)
+	})
+
 	it("shows a mark's page when its row is chosen", async () => {
 		const viewport = sizedViewport()
 
@@ -651,6 +743,437 @@ describe("the marks list in the panel", () => {
 		expect(show).toHaveBeenCalledWith(2)
 		view.unmount()
 		viewport.restore()
+	})
+})
+
+describe("the marks list after a change", () => {
+	const names = (): (string | null)[] => screen.queryAllByRole("listitem").map(row => row.querySelector("span")?.textContent ?? null)
+	const text = (value: string): string => `previewPdfRedactMarkText ${JSON.stringify({ page: 0, term: "", text: value })}`
+	const textMark = (id: number, page: number, value: string): RedactionMark => ({ ...mark(id, "text", page), text: value })
+
+	async function open(marks: RedactionMark[]) {
+		const viewport = sizedViewport()
+		const held = historySession({ marks })
+		const view = render(
+			<RedactAreaPanel
+				context={toolContext(held.session, () => Promise.resolve({ status: "cancelled" }))}
+				document={{} as PdfDomDocument}
+				active
+				phone={false}
+			/>
+		)
+
+		await waitFor(() => {
+			expect(names()).toHaveLength(marks.length)
+		})
+		expect(held.textReads.pages).toEqual([undefined])
+
+		return {
+			...held,
+			close: () => {
+				view.unmount()
+				viewport.restore()
+			}
+		}
+	}
+
+	it("reads again only the pages the change touched, in document order", async () => {
+		const marks = [textMark(1, 0, "a"), textMark(2, 3, "b"), textMark(3, 3, "c"), textMark(4, 7, "d")]
+		const { changed, textReads, close } = await open(marks)
+
+		marks.splice(1, 1, textMark(9, 3, "new"))
+		act(() => {
+			changed([3])
+		})
+		await waitFor(() => {
+			expect(names()).toEqual([text("a"), text("new"), text("c"), text("d")])
+		})
+		expect(textReads.pages).toEqual([undefined, [3]])
+		close()
+	})
+
+	it("loses no page of changes made in one go or while a read is under way", async () => {
+		const marks = [textMark(1, 0, "a"), textMark(2, 3, "b"), textMark(3, 7, "c")]
+		const { changed, reads, textReads, close } = await open(marks)
+		let release = (): void => undefined
+
+		reads.gate = new Promise(resolve => {
+			release = resolve
+		})
+		act(() => {
+			marks.splice(0, 1)
+			changed([0])
+			marks.splice(0, 1)
+			changed([3])
+			changed([7])
+		})
+		expect(textReads.pages).toEqual([undefined, [0]])
+		await act(async () => {
+			release()
+			await reads.gate
+		})
+		await waitFor(() => {
+			expect(names()).toEqual([text("c")])
+		})
+		expect(textReads.pages).toEqual([undefined, [0], [3, 7]])
+		close()
+	})
+
+	it("reads everything once pages were removed", async () => {
+		const marks = [textMark(1, 1, "a"), textMark(2, 9, "b")]
+		const { changed, textReads, close } = await open(marks)
+
+		marks.splice(0, 2, textMark(1, 0, "a"))
+		act(() => {
+			changed([0, 1, 2, 3, 4, 5, 6, 7, 8], 9)
+		})
+		await waitFor(() => {
+			expect(names()).toEqual([text("a")])
+		})
+		expect(textReads.pages).toEqual([undefined, undefined])
+		close()
+	})
+
+	it("reads everything with the change after a read that failed", async () => {
+		const marks = [textMark(1, 0, "a"), textMark(2, 3, "b")]
+		const { changed, reads, textReads, close } = await open(marks)
+
+		reads.fail = true
+		marks.splice(1, 1)
+		await act(async () => {
+			changed([3])
+			await Promise.resolve()
+		})
+		reads.fail = false
+		expect(names()).toHaveLength(2)
+		act(() => {
+			changed([5])
+		})
+		await waitFor(() => {
+			expect(names()).toEqual([text("a")])
+		})
+		expect(textReads.pages).toEqual([undefined, [3], undefined])
+		close()
+	})
+
+	it("reads everything once a save the read was refused for has ended", async () => {
+		const marks = [textMark(1, 0, "a"), textMark(2, 3, "b")]
+		const { changed, saved, setPending, reads, textReads, close } = await open(marks)
+
+		reads.fail = true
+		marks.splice(1, 1)
+		await act(async () => {
+			changed([3])
+			await Promise.resolve()
+		})
+		reads.fail = false
+		// Nothing is tried again before the save has ended.
+		act(() => {
+			setPending(1)
+			setPending(0)
+		})
+		expect(textReads.pages).toEqual([undefined, [3]])
+		expect(names()).toHaveLength(2)
+		act(() => {
+			saved()
+		})
+		await waitFor(() => {
+			expect(names()).toEqual([text("a")])
+		})
+		expect(textReads.pages).toEqual([undefined, [3], undefined])
+		close()
+	})
+
+	it("reads nothing for a change to come, a save or a revision that touched no page", async () => {
+		const { changed, saved, setPending, textReads, close } = await open([textMark(1, 0, "a")])
+
+		act(() => {
+			setPending(1)
+			setPending(0)
+			saved()
+			changed([])
+		})
+		await new Promise(resolve => setTimeout(resolve, 5))
+		expect(textReads.count).toBe(1)
+		close()
+	})
+})
+
+// The panel over a session whose engine finds what `found` returns now, searched for "Ada" once.
+async function searched(found: () => RedactionFinding[]) {
+	const viewport = sizedViewport()
+	const scrolled = vi.fn()
+
+	Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: scrolled })
+
+	const held = historySession({ marks: [], found })
+	// What the panel's changes run on; `queue` holds them back while set.
+	const state: { session: PdfEditSessionModel; queue: (() => void)[] | null } = { session: held.session, queue: null }
+	const kinds: (string | undefined)[] = []
+	const context = {
+		...toolContext(held.session, () => Promise.resolve({ status: "cancelled" })),
+		edit: (change: (current: PdfEditSessionModel) => Promise<unknown>, _dropped?: () => void, kind?: string) => {
+			const run = (): void => {
+				void change(state.session)
+			}
+
+			kinds.push(kind)
+
+			if (state.queue === null) run()
+			else state.queue.push(run)
+		}
+	} as unknown as PdfToolContext
+	const view = render(
+		<RedactFindPanel
+			context={context}
+			document={{} as PdfDomDocument}
+			active
+			phone={false}
+		/>
+	)
+
+	fireEvent.change(await screen.findByLabelText("previewPdfFindRedactTermLabel"), { target: { value: "Ada" } })
+	fireEvent.click(screen.getByRole("button", { name: "previewPdfFindRedactSearch" }))
+	await screen.findByText(/^previewPdfFindRedactResults/)
+
+	return {
+		...held,
+		state,
+		kinds,
+		scrolled,
+		marked: () => held.dispatched.filter(([command]) => command === "redact.markFindings").map(([, args]) => args),
+		close: () => {
+			view.unmount()
+			viewport.restore()
+			Reflect.deleteProperty(Element.prototype, "scrollIntoView")
+		}
+	}
+}
+
+describe("marking the results of a search", () => {
+	const markButton = (count: number): HTMLElement =>
+		screen.getByRole("button", { name: `previewPdfFindRedactMark ${JSON.stringify({ count })}` })
+	const args = (...findings: RedactionFinding[]): unknown => ({
+		findings: findings.map(({ page, quads }) => ({ page, quads }))
+	})
+
+	it("marks the chosen results of an unchanged document as they are, without another search", async () => {
+		const results = [finding("2:0", 2, "Ada"), finding("4:0", 4, "Ada")]
+		const { finds, kinds, marked, scrolled, close } = await searched(() => results)
+
+		expect(scrolled).toHaveBeenCalled()
+		fireEvent.click(first(screen.getAllByRole("checkbox", { name: /^Ada/ })))
+		fireEvent.click(markButton(1))
+		await waitFor(() => {
+			expect(marked()).toEqual([args(finding("4:0", 4, "Ada"))])
+		})
+		expect(finds).toHaveLength(1)
+		// The search leaves the document as it is; marking does not.
+		expect(kinds.slice(-2)).toEqual(["read", undefined])
+		expect(screen.queryByText(/^previewPdfFindRedactResults/)).toBeNull()
+		close()
+	})
+
+	it("marks nothing when pages moved since the search, and shows the results as they are now", async () => {
+		let results = [finding("2:0", 2, "Ada"), finding("4:0", 4, "Ada")]
+		const { changed, marked, finds, close } = await searched(() => results)
+
+		results = [finding("1:0", 1, "Ada"), finding("3:0", 3, "Ada"), finding("3:1", 3, "Ada")]
+		act(() => {
+			changed([0, 1, 2, 3, 4, 5, 6, 7, 8], 9)
+		})
+		fireEvent.click(markButton(2))
+		expect(await screen.findByText("previewPdfFindRedactChanged")).toBeTruthy()
+		expect(screen.getByText(/previewPdfFindRedactResults/).textContent).toContain('{"count":3}')
+		expect(marked()).toEqual([])
+		expect(finds).toHaveLength(2)
+
+		// The new results are of this revision: marked as they are, the message gone.
+		fireEvent.click(markButton(3))
+		await waitFor(() => {
+			expect(marked()).toEqual([args(...results)])
+		})
+		expect(finds).toHaveLength(2)
+		expect(screen.queryByText("previewPdfFindRedactChanged")).toBeNull()
+		close()
+	})
+
+	it("keeps the choice over a change that moved nothing found", async () => {
+		const results = [finding("2:0", 2, "Ada"), finding("4:0", 4, "Ada"), finding("4:1", 4, "Ada L.")]
+		const { changed, marked, finds, close } = await searched(() => results)
+
+		fireEvent.click(first(screen.getAllByRole("checkbox", { name: /^Ada/ })))
+		act(() => {
+			changed([2])
+		})
+		fireEvent.click(markButton(2))
+		await waitFor(() => {
+			expect(marked()).toEqual([args(...results.slice(1))])
+		})
+		expect(finds).toHaveLength(2)
+		expect(screen.queryByText("previewPdfFindRedactChanged")).toBeNull()
+		close()
+	})
+
+	it("does not carry a choice over between pages with the same findings, which may have changed places unseen", async () => {
+		// A letterhead: the same text at the same place of every page.
+		const results = [finding("0:0", 0, "Ada"), finding("1:0", 1, "Ada"), finding("2:0", 2, "Ada")]
+		const { changed, marked, close } = await searched(() => results)
+
+		fireEvent.click(first(screen.getAllByRole("checkbox", { name: /^Ada/ })))
+		act(() => {
+			changed([0, 1, 2])
+		})
+		fireEvent.click(markButton(2))
+		expect(await screen.findByText("previewPdfFindRedactChanged")).toBeTruthy()
+		expect(marked()).toEqual([])
+
+		// With every one of them chosen it makes no difference.
+		act(() => {
+			changed([0, 1, 2])
+		})
+		fireEvent.click(markButton(3))
+		await waitFor(() => {
+			expect(marked()).toEqual([args(...results)])
+		})
+		close()
+	})
+
+	it("sees a page change still ahead of it when Mark was pressed, and another session", async () => {
+		let results = [finding("2:0", 2, "Ada")]
+		const { state, changed, marked, close } = await searched(() => results)
+
+		state.queue = []
+		fireEvent.click(markButton(1))
+		results = [finding("1:0", 1, "Ada")]
+		changed([0, 1, 2], 9)
+		await act(async () => {
+			for (const run of state.queue?.splice(0) ?? []) run()
+
+			state.queue = null
+			await Promise.resolve()
+		})
+		expect(await screen.findByText("previewPdfFindRedactChanged")).toBeTruthy()
+		expect(marked()).toEqual([])
+
+		// A save reopened the file on a fresh engine, its revisions counted from the start again.
+		const fresh = historySession({ found: () => [finding("5:0", 5, "Ada")] })
+
+		state.session = fresh.session
+		fireEvent.click(markButton(1))
+		await waitFor(() => {
+			expect(fresh.finds).toHaveLength(1)
+		})
+		expect(await screen.findByText("previewPdfFindRedactChanged")).toBeTruthy()
+		expect(fresh.dispatched).toEqual([])
+		close()
+	})
+
+	it("offers no marking while a change is on its way, and marks nothing over an undo sent meanwhile", async () => {
+		const { state, setPending, marked, finds, close } = await searched(() => [finding("2:0", 2, "Ada")])
+
+		act(() => {
+			setPending(1)
+		})
+		expect(markButton(1)).toHaveProperty("disabled", true)
+		act(() => {
+			setPending(0)
+		})
+		expect(markButton(1)).toHaveProperty("disabled", false)
+
+		state.queue = []
+		fireEvent.click(markButton(1))
+		await act(async () => {
+			setPending(1)
+
+			for (const run of state.queue?.splice(0) ?? []) run()
+
+			await Promise.resolve()
+		})
+		expect(await screen.findByText("previewPdfFindRedactChanged")).toBeTruthy()
+		expect(finds).toHaveLength(2)
+		expect(marked()).toEqual([])
+		close()
+	})
+})
+
+describe("find & redact's fields", () => {
+	it("search on Enter in an empty field: no disabled button of theirs submits", () => {
+		const onSearch = vi.fn()
+
+		render(
+			<FindRedactPanel
+				findings={null}
+				searching={false}
+				failed={false}
+				onSearch={onSearch}
+				onMark={vi.fn()}
+				onClose={vi.fn()}
+			/>
+		)
+
+		const field = screen.getByLabelText<HTMLInputElement>("previewPdfFindRedactTermLabel")
+		const form = field.form
+
+		// Enter submits a form of one text field unless its submit button is disabled.
+		expect(form?.querySelectorAll("input")).toHaveLength(1)
+		expect([...(form?.querySelectorAll("button") ?? [])].filter(button => button.type === "submit" && button.disabled)).toEqual([])
+		fireEvent.change(field, { target: { value: "Ada" } })
+		fireEvent.click(first(screen.getAllByRole("button", { name: "previewPdfFindRedactAddTerm" })))
+		expect(field.value).toBe("")
+		fireEvent.submit(field)
+		expect(onSearch).toHaveBeenCalledWith(
+			expect.objectContaining({ terms: [{ text: "Ada", matchCase: false, wholeWord: false }] }),
+			expect.anything()
+		)
+	})
+})
+
+describe("an area drawn before the editor has the document", () => {
+	// A 600 × 800 page as pdf.js draws it: its /Rotate in the viewport, the view box unrotated.
+	it.each([0, 90, 180, 270])("is marked where it was drawn on a page with /Rotate %i", async rotate => {
+		const dispatch = vi.fn(() => Promise.resolve({}))
+		const context = {
+			swap: {},
+			edit: (change: (session: unknown) => Promise<unknown>) => {
+				void change({ dispatch })
+			}
+		} as unknown as PdfToolContext
+
+		render(
+			<RedactAreaOverlay
+				context={context}
+				page={2}
+				viewport={new PageViewport({ viewBox: [0, 0, 600, 800], scale: 2, rotation: rotate })}
+				widgets={null}
+				editing={false}
+				document={{ getPage: () => Promise.resolve({ rotate }) } as unknown as PdfDomDocument}
+				variant={null}
+			/>
+		)
+
+		const surface = await screen.findByRole("group")
+
+		Reflect.set(surface, "setPointerCapture", () => undefined)
+		fireEvent.pointerDown(surface, { clientX: 200, clientY: 100, button: 0 })
+		fireEvent.pointerMove(surface, { clientX: 520, clientY: 180 })
+
+		const draft = surface.querySelector<HTMLElement>("div")
+
+		expect([draft?.style.left, draft?.style.top, draft?.style.width, draft?.style.height]).toEqual(["200px", "100px", "320px", "80px"])
+		fireEvent.pointerUp(surface, { clientX: 520, clientY: 180 })
+		// The same place in the editor's page space, which the page's rotation is part of.
+		expect(dispatch).toHaveBeenLastCalledWith("redact.markArea", { page: 2, rect: [100, 50, 260, 90] })
+
+		// From the keyboard: its centre is the shown page's.
+		const [width, height] = rotate % 180 === 0 ? [600, 800] : [800, 600]
+
+		fireEvent.keyDown(surface, { key: "Enter" })
+		fireEvent.keyDown(surface, { key: "Enter" })
+		expect(dispatch).toHaveBeenLastCalledWith("redact.markArea", {
+			page: 2,
+			rect: [width / 2 - 80, height / 2 - 20, width / 2 + 80, height / 2 + 20]
+		})
 	})
 })
 

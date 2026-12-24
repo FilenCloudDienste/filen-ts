@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useId, useState, type KeyboardEvent, type PointerEvent } from "react"
 import { useTranslation } from "react-i18next"
-import type { PdfQuad } from "@filen/office/core/pdfedit/annotations"
+import type { PdfQuad, PdfRect } from "@filen/office/core/pdfedit/annotations"
 import type { PdfTextGeometryLine } from "@filen/office/dom/pdfedit"
 import {
 	markupPointer,
@@ -16,15 +16,17 @@ import {
 	type ToolPointer
 } from "@filen/office/react/pdfedit/tools"
 import { rectPosition } from "@filen/office/react/pdfedit"
+import { pageSpace, viewBox, type PageSpace } from "@/features/pdf/annotations/pageSpace.logic"
+import { usePageRotate } from "@/features/pdf/annotations/usePageRotate"
 import { useToolSession } from "@/features/pdf/session/useToolSession"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolOverlayProps } from "@/features/pdf/tools/registry"
-import { pageSpaceBox, toBoxStyle, toPageSpace, type PageRect } from "@/features/pdf/redact/redactOverlay.logic"
 
 // What the Area and Text redaction tools draw over a page while they are active. Area: drag a rectangle (or, with the
 // page focused, Enter places one at its centre, the arrows move it (Shift ×10), Alt with the arrows resizes it, Enter
 // marks it, Escape cancels). Text: drag over the page's text; the characters between the two points are marked. A
-// mark is a Redact annotation the page then shows; nothing is removed until the marks are applied.
+// mark is a Redact annotation the page then shows; nothing is removed until the marks are applied. An area drawn before
+// the editor has the document is marked once it does: both work in page space, whichever engine draws the page.
 
 // An area mark's size when placed by a click or from the keyboard, in points.
 const AREA_SIZE = { width: 160, height: 40 }
@@ -37,35 +39,52 @@ function isToolKey(key: string): key is ToolKeyName {
 
 const DRAFT = "pointer-events-none absolute border-2 border-destructive bg-destructive/20"
 
-function pointer(event: PointerEvent<HTMLDivElement>, type: ToolPointer["type"], props: PdfToolOverlayProps): ToolPointer {
+interface SpaceProps extends PdfToolOverlayProps {
+	readonly space: PageSpace
+}
+
+function pointer(event: PointerEvent<HTMLDivElement>, type: ToolPointer["type"], { page, space }: SpaceProps): ToolPointer {
 	const box = event.currentTarget.getBoundingClientRect()
 
 	return {
 		type,
-		page: props.page,
-		box: pageSpaceBox(props.viewport),
-		point: toPageSpace(props.viewport, event.clientX - box.left, event.clientY - box.top),
+		page,
+		box: space.box,
+		point: space.toPage(event.clientX - box.left, event.clientY - box.top),
 		shift: event.shiftKey
 	}
 }
 
-function Draft({ props, rect }: { props: PdfToolOverlayProps; rect: PageRect }) {
+function Draft({ space, rect }: { space: PageSpace; rect: PdfRect }) {
 	return (
 		<div
 			className={DRAFT}
-			style={toBoxStyle(props.viewport, rect)}
+			style={viewBox(space, rect)}
 		/>
 	)
 }
 
 export function RedactAreaOverlay(props: PdfToolOverlayProps) {
+	const rotate = usePageRotate(props.document, props.page)
+
+	if (rotate === null) return null
+
+	return (
+		<AreaSurface
+			{...props}
+			space={pageSpace(props.viewport, rotate)}
+		/>
+	)
+}
+
+function AreaSurface(props: SpaceProps) {
 	const { t } = useTranslation("preview")
 	const [state, setState] = useState<RectToolState>(RECT_TOOL_IDLE)
 	const hintId = useId()
 	const draft = rectToolDraft(state)
-	const box = pageSpaceBox(props.viewport)
+	const { box } = props.space
 
-	const mark = (rect: PageRect): void => {
+	const mark = (rect: PdfRect): void => {
 		props.context.edit(session => session.dispatch("redact.markArea", { page: props.page, rect }))
 	}
 
@@ -122,7 +141,7 @@ export function RedactAreaOverlay(props: PdfToolOverlayProps) {
 		>
 			{draft === null ? null : (
 				<Draft
-					props={props}
+					space={props.space}
 					rect={draft.rect}
 				/>
 			)}
@@ -137,6 +156,19 @@ export function RedactAreaOverlay(props: PdfToolOverlayProps) {
 }
 
 export function RedactTextOverlay(props: PdfToolOverlayProps) {
+	const rotate = usePageRotate(props.document, props.page)
+
+	if (rotate === null) return null
+
+	return (
+		<TextSurface
+			{...props}
+			space={pageSpace(props.viewport, rotate)}
+		/>
+	)
+}
+
+function TextSurface(props: SpaceProps) {
 	const { t } = useTranslation("preview")
 	const { session, stale } = useToolSession(props.context)
 	const [lines, setLines] = useState<{ readonly page: number; readonly lines: readonly PdfTextGeometryLine[] } | null>(null)
@@ -208,7 +240,7 @@ export function RedactTextOverlay(props: PdfToolOverlayProps) {
 				<Draft
 					// One drag's quads never reorder.
 					key={index}
-					props={props}
+					space={props.space}
 					rect={[Math.min(quad[0], quad[4]), Math.min(quad[1], quad[3]), Math.max(quad[2], quad[6]), Math.max(quad[5], quad[7])]}
 				/>
 			))}

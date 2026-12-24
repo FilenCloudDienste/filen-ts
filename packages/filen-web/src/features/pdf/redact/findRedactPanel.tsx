@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useId, useState, type Ref } from "react"
 import { useTranslation } from "react-i18next"
 import { useVirtualList } from "@/lib/virtualList"
 import { XIcon } from "lucide-react"
@@ -27,6 +27,12 @@ export interface FindRedactPanelProps {
 	searching: boolean
 	// The last search failed: said so (its findings are null), never shown as no matches.
 	failed: boolean
+	// The document changed since the results that were to be marked: nothing was, and `findings` are the new ones.
+	changed?: boolean | undefined
+	// Nothing may be marked now (the document is changing).
+	markDisabled?: boolean | undefined
+	// The search's outcome below the form (its status and results).
+	outcomeRef?: Ref<HTMLDivElement> | undefined
 	onSearch: (query: RedactionQuery, form: FindRedactForm) => void
 	onMark: (findings: readonly RedactionFinding[]) => void
 	onClose: () => void
@@ -55,7 +61,17 @@ const PRESET_LABELS: Readonly<
 const ROW_HEIGHT = 44
 const OVERSCAN = 10
 
-export function FindRedactPanel({ findings, searching, failed, onSearch, onMark, onClose }: FindRedactPanelProps) {
+export function FindRedactPanel({
+	findings,
+	searching,
+	failed,
+	changed,
+	markDisabled,
+	outcomeRef,
+	onSearch,
+	onMark,
+	onClose
+}: FindRedactPanelProps) {
 	const { t } = useTranslation("preview")
 	const id = useId()
 	const [form, setForm] = useState<FindRedactForm>(DEFAULT_FIND_FORM)
@@ -95,7 +111,7 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 	return (
 		<section
 			aria-labelledby={`${id}-title`}
-			className="flex h-full min-h-0 flex-col gap-3 p-3"
+			className="flex flex-col gap-3 p-3"
 		>
 			<header className="flex items-center justify-between gap-2">
 				<h2
@@ -188,45 +204,51 @@ export function FindRedactPanel({ findings, searching, failed, onSearch, onMark,
 			>
 				{searching ? t("previewPdfFindRedactSearching") : t("previewPdfFindRedactSearch")}
 			</Button>
-			{/* Mounted empty, so the outcome of each search is announced when it is set. */}
-			<p
-				role="status"
-				className={failed ? "text-sm text-destructive" : "text-sm empty:hidden"}
+			<div
+				ref={outcomeRef}
+				className="flex flex-col gap-3"
 			>
-				{failed
-					? t("previewPdfFindRedactFailed")
-					: findings === null
-						? ""
-						: results.length === 0
-							? t("previewPdfFindRedactNoResults")
-							: t("previewPdfFindRedactResults", { count: results.length })}
-			</p>
-			{findings === null || results.length === 0 ? null : (
-				<div className="flex min-h-0 flex-1 flex-col gap-2">
-					<Option
-						id={`${id}-all`}
-						checked={unselected.size === 0}
-						label={t("previewPdfFindRedactSelectAll")}
-						onChange={on => {
-							setUnselected(on ? new Set() : new Set(results.map(finding => finding.id)))
-						}}
-					/>
-					<FindingRows
-						id={id}
-						findings={results}
-						unselected={unselected}
-						onToggle={toggle}
-					/>
-					<Button
-						disabled={chosenCount === 0}
-						onClick={() => {
-							onMark(results.filter(finding => !unselected.has(finding.id)))
-						}}
-					>
-						{t("previewPdfFindRedactMark", { count: chosenCount })}
-					</Button>
+				{/* Mounted empty, so the outcome of each search is announced when it is set. */}
+				<div
+					role="status"
+					className={failed ? "text-sm text-destructive" : "flex flex-col gap-1 text-sm empty:hidden"}
+				>
+					{changed === true ? <p className="text-destructive">{t("previewPdfFindRedactChanged")}</p> : null}
+					{failed
+						? t("previewPdfFindRedactFailed")
+						: findings === null
+							? ""
+							: results.length === 0
+								? t("previewPdfFindRedactNoResults")
+								: t("previewPdfFindRedactResults", { count: results.length })}
 				</div>
-			)}
+				{findings === null || results.length === 0 ? null : (
+					<div className="flex flex-col gap-2">
+						<Option
+							id={`${id}-all`}
+							checked={unselected.size === 0}
+							label={t("previewPdfFindRedactSelectAll")}
+							onChange={on => {
+								setUnselected(on ? new Set() : new Set(results.map(finding => finding.id)))
+							}}
+						/>
+						<FindingRows
+							id={id}
+							findings={results}
+							unselected={unselected}
+							onToggle={toggle}
+						/>
+						<Button
+							disabled={chosenCount === 0 || markDisabled === true}
+							onClick={() => {
+								onMark(results.filter(finding => !unselected.has(finding.id)))
+							}}
+						>
+							{t("previewPdfFindRedactMark", { count: chosenCount })}
+						</Button>
+					</div>
+				)}
+			</div>
 		</section>
 	)
 }
@@ -284,10 +306,12 @@ function ItemsField({
 						onTyped(event.target.value)
 					}}
 				/>
+				{/* Not the form's submit button: a disabled one would keep Enter in the empty field from submitting. */}
 				<Button
-					type="submit"
+					type="button"
 					variant="outline"
 					disabled={typed.trim().length === 0}
+					onClick={onAdd}
 				>
 					{t("previewPdfFindRedactAddTerm")}
 				</Button>
@@ -325,7 +349,8 @@ function ItemsField({
 	)
 }
 
-// The results as a window over fixed-height rows. Its own component, so a scroll step re-renders only this.
+// The results as a window over fixed-height rows, in a scroller of bounded height (the form around it scrolls with its
+// content, so an unbounded one would mount every row). Its own component, so a scroll step re-renders only this.
 function FindingRows({
 	id,
 	findings,
@@ -349,7 +374,7 @@ function FindingRows({
 	return (
 		<div
 			ref={setScrollElement}
-			className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto"
+			className="max-h-48 shrink-0 scrollbar-gutter-stable overflow-y-auto sm:max-h-64"
 		>
 			<ul
 				className="relative w-full"

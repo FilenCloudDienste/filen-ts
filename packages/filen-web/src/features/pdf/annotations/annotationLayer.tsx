@@ -88,6 +88,7 @@ import {
 	type PageSpace
 } from "@/features/pdf/annotations/pageSpace.logic"
 import { editShown } from "@/features/pdf/annotations/shownEdit"
+import { usePageRotate } from "@/features/pdf/annotations/usePageRotate"
 import { useAnnouncement } from "@/features/pdf/tools/liveRegion"
 import type { PdfToolContext, PdfToolOverlayProps } from "@/features/pdf/tools/registry"
 import "@filen/office/css/pdfedit.css"
@@ -109,33 +110,6 @@ type PointerType = ToolPointer["type"]
 
 interface LayerProps extends PdfToolOverlayProps {
 	readonly mode: AnnotationMode
-}
-
-// The page's own /Rotate (pdf.js pages report it; the editor's pages carry it already), read once per page object.
-function usePageRotate(document: PdfToolOverlayProps["document"], page: number): number | null {
-	const engine = isMupdfDocument(document)
-	const [read, setRead] = useState<{ readonly document: unknown; readonly page: number; readonly rotate: number } | null>(null)
-
-	useEffect(() => {
-		if (engine) return
-
-		let live = true
-
-		void document.getPage(page + 1).then(
-			proxy => {
-				if (live) setRead({ document, page, rotate: proxy.rotate })
-			},
-			() => undefined
-		)
-
-		return () => {
-			live = false
-		}
-	}, [document, page, engine])
-
-	if (engine) return 0
-
-	return read?.document === document && read.page === page ? read.rotate : null
 }
 
 // The viewer's annotations of the page (before the swap).
@@ -654,7 +628,11 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 								: await session.dispatch("annotations.inkStroke", { page: commit.page, id: target, stroke: commit.points })
 						const id = result.created?.id ?? target
 
-						if (id !== null) store.setInk({ page: commit.page, id, revision: result.state.revision })
+						// Put on another page than the one it was drawn on (the pages moved meanwhile): no stroke joins it, others
+						// waiting still name the pages from before.
+						const joinable = (result.created?.page ?? commit.page) === commit.page
+
+						if (id !== null) store.setInk(joinable ? { page: commit.page, id, revision: result.state.revision } : null)
 
 						return result
 					})
@@ -1159,7 +1137,7 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 							? {
 									downloadLabel: t("previewPdfAnnotAttachmentDownloadAny"),
 									onDownload: () => {
-										context.edit(session =>
+										const download = (session: PdfEditSessionModel) =>
 											downloadAttachmentTold(
 												session,
 												{ kind: "annotation", ref: { page: selected.page, id: selected.id } },
@@ -1168,7 +1146,9 @@ function AnnotationLayer({ context, page, document, variant, mode, space }: Laye
 													missing: t("previewPdfAnnotAttachmentMissing")
 												}
 											)
-										)
+
+										// The swap follows the pages for changes only, not for reads.
+										context.edit(context.pages?.follow(download) ?? download, undefined, "read")
 									}
 								}
 							: {})}

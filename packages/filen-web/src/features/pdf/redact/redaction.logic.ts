@@ -177,6 +177,65 @@ export function markedFindings(findings: readonly RedactionFinding[], marks: rea
 	return marked
 }
 
+// Whether two answers of one query are the same: every finding on the same page, with the same text in the same place.
+export function sameFindings(a: readonly RedactionFinding[], b: readonly RedactionFinding[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every((finding, index) => {
+			const other = b[index]
+
+			return (
+				other !== undefined &&
+				finding.page === other.page &&
+				finding.text === other.text &&
+				finding.quads.length === other.quads.length &&
+				finding.quads.every((quad, at) => {
+					const against = other.quads[at]
+
+					return against !== undefined && quad.every((value, corner) => value === against[corner])
+				})
+			)
+		})
+	)
+}
+
+// Whether a choice among `findings` still says which ones are meant when the same query answers the same again. Pages
+// whose findings are all alike (a letterhead's) may have changed places without a difference in the answer: they have to
+// have the same ones chosen.
+export function choiceCarriesOver(findings: readonly RedactionFinding[], chosen: readonly RedactionFinding[]): boolean {
+	if (chosen.length === findings.length) return true
+
+	const ids = new Set(chosen.map(finding => finding.id))
+	const pages = new Map<number, { found: string; choice: string }>()
+
+	for (const { id, page, text, quads } of findings) {
+		const held = pages.get(page) ?? { found: "", choice: "" }
+
+		held.found += JSON.stringify([text, quads])
+		held.choice += ids.has(id) ? "1" : "0"
+		pages.set(page, held)
+	}
+
+	const choices = new Map<string, string>()
+
+	for (const { found, choice } of pages.values()) {
+		if ((choices.get(found) ?? choice) !== choice) return false
+
+		choices.set(found, choice)
+	}
+
+	return true
+}
+
+// The held marks with those of `pages` read again, in document order (a page's own keep the order they were read in).
+export function mergePageMarks(
+	held: readonly RedactionMark[],
+	pages: ReadonlySet<number>,
+	read: readonly RedactionMark[]
+): readonly RedactionMark[] {
+	return [...held.filter(mark => !pages.has(mark.page)), ...read].sort((a, b) => a.page - b.page)
+}
+
 // The pages with pending marks, in order (each is one Apply step).
 export function markedPages(marks: readonly RedactionMark[]): number[] {
 	return [...new Set(marks.map(mark => mark.page))].sort((a, b) => a - b)

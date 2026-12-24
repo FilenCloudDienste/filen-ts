@@ -18,6 +18,8 @@ export interface RedactionMarksListProps {
 	onRemove: (mark: RedactionMark) => void
 	onApply: () => void
 	disabled?: boolean | undefined
+	// Takes the height of its content, the rows a few lines at most, instead of all the height it is given.
+	compact?: boolean | undefined
 }
 
 // The mark removed from its ✕ and where it was: focus moves on once the list no longer has it.
@@ -29,7 +31,7 @@ interface Removal {
 	note: (mark: RemovedMark) => void
 }
 
-export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disabled }: RedactionMarksListProps) {
+export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disabled, compact }: RedactionMarksListProps) {
 	const { t } = useTranslation("preview")
 	const id = useId()
 	const headingRef = useRef<HTMLHeadingElement | null>(null)
@@ -52,7 +54,7 @@ export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disable
 	return (
 		<section
 			aria-labelledby={`${id}-title`}
-			className="flex h-full min-h-0 flex-col gap-2 p-3"
+			className={`flex flex-col gap-2 p-3 ${compact === true ? "shrink-0" : "h-full min-h-0"}`}
 		>
 			<h2
 				ref={headingRef}
@@ -70,6 +72,7 @@ export function RedactionMarksList({ marks, onSelect, onRemove, onApply, disable
 					onSelect={onSelect}
 					onRemove={onRemove}
 					disabled={disabled}
+					compact={compact === true}
 					removal={removal}
 				/>
 			)}
@@ -94,12 +97,14 @@ function MarkRows({
 	onSelect,
 	onRemove,
 	disabled,
+	compact,
 	removal
 }: {
 	marks: readonly RedactionMark[]
 	onSelect: ((mark: RedactionMark) => void) | undefined
 	onRemove: (mark: RedactionMark) => void
 	disabled: boolean | undefined
+	compact: boolean
 	removal: Removal
 }) {
 	const { t } = useTranslation("preview")
@@ -139,7 +144,7 @@ function MarkRows({
 	return (
 		<div
 			ref={setScrollElement}
-			className="min-h-0 flex-1 scrollbar-gutter-stable overflow-y-auto"
+			className={`scrollbar-gutter-stable overflow-y-auto ${compact ? "max-h-[min(9rem,20dvh)] shrink-0" : "min-h-0 flex-1"}`}
 		>
 			<ul
 				className="relative w-full"
