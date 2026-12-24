@@ -29,7 +29,7 @@ export interface ClipboardStamp {
 	readonly missed: number
 }
 
-// A cut whose paste is moving. Changes keep reaching its items, so what failed to move comes back as it
+// A cut whose paste is moving. Changes keep reaching its items, so what didn't move comes back as it
 // now is, and not at all once it's gone.
 export interface CutPaste {
 	readonly items: readonly DriveItem[]
@@ -44,7 +44,7 @@ interface DriveClipboardState {
 	// `current` false for items events may not have kept current though the socket is up: their paste looks
 	// them up first.
 	set: (entry: DriveClipboardEntry, current?: boolean) => void
-	// Also forgets the cuts being pasted: what they fail to move stays off the clipboard.
+	// Also forgets the cuts being pasted: what they don't move stays off the clipboard.
 	clear: () => void
 	// Applies a change to the items held here: the entry's, and those of the cuts being pasted. The state
 	// stays as it is when none of them changed.
@@ -54,9 +54,9 @@ interface DriveClipboardState {
 	// that change. Returns how many left, or null, applying nothing, once the clipboard holds another entry.
 	applyRecheck: (found: ReadonlyMap<DriveItem, DriveItem | null>, checked: ClipboardStamp, begunIn: number) => number | null
 	// A pasted cut leaves the clipboard as it starts moving, so a second paste can't move the same items
-	// again; what failed to move comes back, unless something else was copied or cut meanwhile.
+	// again; what didn't move comes back, unless something else was copied or cut meanwhile.
 	takeCut: () => CutPaste | null
-	restoreCut: (paste: CutPaste, failed: readonly DriveItem[]) => void
+	restoreCut: (paste: CutPaste, unmoved: readonly DriveItem[]) => void
 }
 
 const NOTHING_CUT: ReadonlySet<string> = new Set()
@@ -279,20 +279,20 @@ export const useDriveClipboardStore = create<DriveClipboardState>((set, get) => 
 
 		return paste
 	},
-	restoreCut: (paste, failed) => {
+	restoreCut: (paste, unmoved) => {
 		if (!cutPastes.delete(paste)) {
 			return
 		}
 
 		heldKeys = null
 
-		const failedItems = new Set(failed)
+		const unmovedItems = new Set(unmoved)
 		const items: DriveItem[] = []
 
 		for (const [index, item] of paste.items.entries()) {
 			const now = paste.current[index]
 
-			if (failedItems.has(item) && now !== undefined && now !== null) {
+			if (unmovedItems.has(item) && now !== undefined && now !== null) {
 				items.push(now)
 			}
 		}

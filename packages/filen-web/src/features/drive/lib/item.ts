@@ -480,6 +480,19 @@ export function withDirMeta(row: DriveItem, meta: DirMeta): DriveItem {
 	}
 }
 
+// The item under another name, as a rename the server made left it. Undecryptable metadata holds no name to change.
+export function withName(item: DriveItem, name: string): DriveItem {
+	const base = asDirectoryOrFile(item)
+
+	if (base.data.meta.type !== "decoded") {
+		return item
+	}
+
+	return base.type === "directory"
+		? withDirMeta(item, { type: "decoded", data: { ...base.data.meta.data, name } })
+		: withFileMeta(item, { type: "decoded", data: { ...base.data.meta.data, name } })
+}
+
 export function withFavorited(row: DriveItem, favorited: boolean): DriveItem {
 	return row.data.favorited === favorited ? row : withData(row, data => ({ ...data, favorited }))
 }

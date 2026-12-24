@@ -9,7 +9,8 @@ import { QueryClient } from "@tanstack/react-query"
 import type { File, UuidStr } from "@filen/sdk-rs"
 import "@/lib/i18n"
 
-const { moveItems, toast } = vi.hoisted(() => ({
+const { moveItems, toast, listing } = vi.hoisted(() => ({
+	listing: { query: {} as { status: string; data?: unknown[]; error?: unknown } },
 	moveItems: vi.fn(),
 	toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() })
 }))
@@ -26,7 +27,7 @@ vi.mock("@/features/drive/hooks/useDirectoryPicker", () => ({
 	useDirectoryPicker: () => ({
 		pathStack: [DOCS],
 		targetUuid: DOCS,
-		listingQuery: { status: "success", data: [] },
+		listingQuery: listing.query,
 		items: [],
 		namesQuery: { data: { [DOCS]: "Docs" } },
 		descend: vi.fn(),
@@ -38,6 +39,7 @@ vi.mock("@/features/drive/hooks/useDirectoryPicker", () => ({
 vi.mock("@/features/drive/components/newDirectory", () => ({ NewDirectoryDialog: () => null }))
 
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
 
 const DOCS = "docs-0000-0000-0000-000000000000"
@@ -60,10 +62,43 @@ function file(name: string): DriveItem {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	listing.query = { status: "success", data: [] }
 })
 
 afterEach(() => {
 	cleanup()
+})
+
+describe("MoveTargetDialog confirm", () => {
+	function isConfirmDisabled(): boolean {
+		render(createElement(MoveTargetDialog, { items: [file("a.txt")], onClose: vi.fn() }))
+
+		return screen.getByRole("button", { name: "Move here" }).hasAttribute("disabled")
+	}
+
+	it("stays usable when a re-read of a listing it holds fails", () => {
+		listing.query = { status: "error", data: [], error: new Error("network down") }
+
+		expect(isConfirmDisabled()).toBe(false)
+	})
+
+	it("is off without a listing", () => {
+		listing.query = { status: "error", error: new Error("network down") }
+
+		expect(isConfirmDisabled()).toBe(true)
+	})
+
+	it("is off once the open directory is gone", () => {
+		listing.query = { status: "error", data: [], error: new ErrorWithDTO(plainErrorDTO("Directory not found.", "FolderNotFound")) }
+
+		expect(isConfirmDisabled()).toBe(true)
+	})
+
+	it("is off once the open directory no longer resolves in the worker", () => {
+		listing.query = { status: "error", data: [], error: new ErrorWithDTO(plainErrorDTO(`directory not found: ${DOCS}`)) }
+
+		expect(isConfirmDisabled()).toBe(true)
+	})
 })
 
 describe("MoveTargetDialog moving", () => {

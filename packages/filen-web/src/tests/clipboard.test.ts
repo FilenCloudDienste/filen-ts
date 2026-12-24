@@ -178,6 +178,20 @@ describe("drive clipboard", () => {
 		expect(entry()).toEqual({ mode: "copy", items: [DOCS] })
 	})
 
+	it("keeps a cut's items left out at a name conflict, as they were cut", async () => {
+		cutToClipboard([DOCS, PHOTOS])
+
+		// Photos skipped, then the prompt dismissed before anything moved.
+		performMove.mockResolvedValue({ succeeded: [DOCS], failed: [] })
+		await pasteClipboard(DESTINATION)
+		expect(entry()).toEqual({ mode: "cut", items: [PHOTOS] })
+
+		performMove.mockResolvedValue({ succeeded: [], failed: [] })
+		await pasteClipboard(DESTINATION)
+		expect(entry()).toEqual({ mode: "cut", items: [PHOTOS] })
+		expect([...useDriveClipboardStore.getState().cutUuids]).toEqual([PHOTOS.data.uuid])
+	})
+
 	it("names the cut items for dimming, and nothing for a copy", () => {
 		cutToClipboard([DOCS])
 

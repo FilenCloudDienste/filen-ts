@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import type { Dir, File } from "@filen/sdk-rs"
+import type { Dir, File, SharingRole } from "@filen/sdk-rs"
 import { narrowItem } from "@/features/drive/lib/item"
 import { testUuid } from "@/tests/support/uuid"
+import { mockDir, mockSharedRootDir, receiverRole, sharerRole } from "@/tests/fixtures/sdk"
 
 const ROOT = testUuid("root")
 
@@ -43,6 +44,23 @@ function file(name: string) {
 	} as unknown as File)
 }
 
+function sharedRootDir(label: string, name: string, sharingRole: SharingRole) {
+	return narrowItem(
+		mockSharedRootDir({
+			inner: { uuid: testUuid(label), color: "default", timestamp: 0n, meta: { type: "decoded", data: { name } } },
+			sharingRole
+		})
+	)
+}
+
+function nestedSharedDir(label: string, name: string, sharingRole: SharingRole) {
+	return narrowItem({
+		inner: mockDir({ uuid: testUuid(label), meta: { type: "decoded", data: { name } } }),
+		sharedTag: true,
+		sharingRole
+	})
+}
+
 describe("isRootDotFilenItem", () => {
 	it("matches the .filen directory directly under the drive root, in any case", () => {
 		expect(isRootDotFilenItem(dir("a", ".filen"))).toBe(true)
@@ -60,6 +78,29 @@ describe("isRootDotFilenItem", () => {
 		expect(isRootDotFilenItem(dir("moved", "settings", testUuid("docs")))).toBe(true)
 
 		known.uuid = null
+	})
+
+	it("matches the user's own from Shared by me, by name only while its uuid is unknown", () => {
+		const receiver = receiverRole(7, "friend@filen.io")
+
+		expect(isRootDotFilenItem(sharedRootDir("own", ".filen", receiver))).toBe(true)
+		expect(isRootDotFilenItem(sharedRootDir("docs", "Docs", receiver))).toBe(false)
+		expect(isRootDotFilenItem(nestedSharedDir("nested", ".filen", receiver))).toBe(false)
+
+		known.uuid = testUuid("own")
+
+		expect(isRootDotFilenItem(sharedRootDir("own", ".filen", receiver))).toBe(true)
+		expect(isRootDotFilenItem(nestedSharedDir("own", ".filen", receiver))).toBe(true)
+		expect(isRootDotFilenItem(sharedRootDir("other", ".filen", receiver))).toBe(false)
+
+		known.uuid = null
+	})
+
+	it("ignores another user's .filen shared with the user", () => {
+		const sharer = sharerRole(7, "friend@filen.io")
+
+		expect(isRootDotFilenItem(sharedRootDir("theirs", ".filen", sharer))).toBe(false)
+		expect(isRootDotFilenItem(nestedSharedDir("theirs", ".filen", sharer))).toBe(false)
 	})
 
 	it("ignores a nested .filen, a file named .filen and other directories", () => {

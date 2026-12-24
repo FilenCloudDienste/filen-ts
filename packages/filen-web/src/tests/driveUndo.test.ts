@@ -34,6 +34,7 @@ import { DRIVE_TRASH, driveActivity } from "@/features/drive/lib/activity"
 import { moveActivity } from "@/features/drive/lib/dnd"
 import { moveItemsBack, undoTrash } from "@/features/drive/lib/undo"
 import { runBulkActivity } from "@/lib/activity/activity"
+import { receiverRow } from "@/tests/fixtures/sdk"
 
 const ROOT = "root-0000-0000-0000-000000000000"
 const HOME = "home-0000-0000-0000-000000000000"
@@ -135,6 +136,31 @@ describe("move undo", () => {
 
 		await runBulkActivity(moveActivity([file("a", ROOT)], { uuid: null, name: "Cloud Drive" }))
 
+		expect(toast.success.mock.lastCall?.[1]?.action).toBeUndefined()
+	})
+
+	it("offers nothing for the whole run when one item replaced a file", async () => {
+		const items = [file("a", HOME), file("b", HOME)]
+		const replaced = new Set([items[1]?.data.uuid ?? ""])
+		moveItems.mockImplementation(allSucceed)
+
+		await runBulkActivity(moveActivity(items, { uuid: DOCS, name: "Docs" }, { renames: new Map(), replaced }))
+
+		expect(toast.success.mock.lastCall?.[0]).toBe("Moved 2 items to Docs")
+		expect(toast.success.mock.lastCall?.[1]?.action).toBeUndefined()
+
+		// A run none of the replacing items is in (a Try again of the others) can still be undone.
+		await runBulkActivity(moveActivity(items.slice(0, 1), { uuid: DOCS, name: "Docs" }, { renames: new Map(), replaced }))
+
+		expect(toast.success.mock.lastCall?.[1]?.action).toMatchObject({ label: "Undo" })
+	})
+
+	it("offers nothing for a Shared by me root row, whose parent is unknown", async () => {
+		moveItems.mockImplementation(allSucceed)
+
+		await runBulkActivity(moveActivity([receiverRow(7)], { uuid: DOCS, name: "Docs" }))
+
+		expect(toast.success).toHaveBeenCalledOnce()
 		expect(toast.success.mock.lastCall?.[1]?.action).toBeUndefined()
 	})
 

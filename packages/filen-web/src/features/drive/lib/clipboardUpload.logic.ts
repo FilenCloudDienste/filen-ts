@@ -95,11 +95,14 @@ export function namePastedFiles(files: readonly File[], stems: PastedFileStems, 
 }
 
 // The keys the browser itself turns into a paste event: mod+v (with or without Shift) and Shift+Insert. Any other key
-// a user bound to Paste fires no paste event, so the shortcut pastes on its own.
-export function isNativePasteKey(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): boolean {
+// a user bound to Paste fires no paste event, so the shortcut pastes on its own. Where the layout prints no basic Latin
+// letter on the V key (Cyrillic, Greek, Arabic), browsers take mod with that key itself.
+export function isNativePasteKey(event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): boolean {
 	if (event.altKey) {
 		return false
 	}
 
-	return (event.key.toLowerCase() === "v" && (event.ctrlKey || event.metaKey)) || (event.key === "Insert" && event.shiftKey)
+	const isPasteLetter = event.key.toLowerCase() === "v" || (event.code === "KeyV" && !/^[a-z]$/i.test(event.key))
+
+	return (isPasteLetter && (event.ctrlKey || event.metaKey)) || (event.key === "Insert" && event.shiftKey)
 }

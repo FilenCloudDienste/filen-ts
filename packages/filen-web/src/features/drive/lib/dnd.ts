@@ -4,7 +4,7 @@ import { i18n } from "@/lib/i18n"
 import { canDragVariant, assembleDragPayload } from "@/features/drive/lib/dnd.logic"
 import { pressPointerDrag } from "@/features/drive/lib/pointerDrag"
 import { moveItems } from "@/features/drive/lib/actions"
-import { resolveMoveConflicts } from "@/features/drive/lib/moveConflicts"
+import { resolveMoveConflicts, type ResolvedMove } from "@/features/drive/lib/moveConflicts"
 import { confirmDotFilenOperation, includesRootDotFilen } from "@/features/drive/lib/dotFilenGuard"
 import { type BulkOutcome } from "@/lib/actions/bulk"
 import { runBulkActivity, type BulkActivitySpec } from "@/lib/activity/activity"
@@ -130,8 +130,14 @@ function pressDragSource(event: PointerEvent<HTMLElement>, resolve: () => readon
 // is read from the store once the press becomes a drag, each item as `current` (the listing's reconciled
 // selection) now has it: a move re-encrypts the passed item's name for the destination's shares and
 // links. Pointer-only affordance (mouse and pen; touch long-presses to select) — the accessible move
-// route stays the item menu's "Move" action (opens the destination picker).
-export function buildDragSourceProps(item: DriveItem, variant: DriveVariant, current: DriveItem[]): DragSourceProps | undefined {
+// route stays the item menu's "Move" action (opens the destination picker). `onSelected`: the drag selected
+// just this item; no click follows it to move the listing's cursor and range anchor here.
+export function buildDragSourceProps(
+	item: DriveItem,
+	variant: DriveVariant,
+	current: DriveItem[],
+	onSelected?: () => void
+): DragSourceProps | undefined {
 	if (!canDragVariant(variant)) {
 		return undefined
 	}
@@ -145,6 +151,7 @@ export function buildDragSourceProps(item: DriveItem, variant: DriveVariant, cur
 				// Dragging an unselected item selects just it, so the drag and the visible selection agree.
 				if (!selectedUuids.has(item.data.uuid)) {
 					useDriveStore.getState().setSelectedItems([item])
+					onSelected?.()
 				}
 
 				return assembleDragPayload(item, selectedUuids, selectedItems)
@@ -168,15 +175,15 @@ export function buildTreeDragSourceProps(resolveItem: () => DriveItem | undefine
 	}
 }
 
-// A move of items into a directory as an activity, named by where they go. `renames`: the names conflicts gave
-// (resolveMoveConflicts). Its Undo moves them back.
+// A move of items into a directory as an activity, named by where they go. `resolved`: what the conflict step gave
+// (resolveMoveConflicts). Its Undo moves them back, under the names they had.
 export function moveActivity(
 	items: readonly DriveItem[],
 	destination: CopyDestination,
-	renames?: ReadonlyMap<string, string>
+	resolved?: Pick<ResolvedMove, "renames" | "replaced">
 ): BulkActivitySpec<DriveItem> {
-	return driveActivity(items, DRIVE_MOVE, (targets, onSettled) => moveItems(targets, destination.uuid, onSettled, renames), {
-		undo: moved => undoMove(moved, destination.uuid),
+	return driveActivity(items, DRIVE_MOVE, (targets, onSettled) => moveItems(targets, destination.uuid, onSettled, resolved?.renames), {
+		undo: moved => undoMove(moved, destination.uuid, resolved),
 		// A destination whose name isn't cached (a tree level never listed) still reads as a sentence.
 		values: { destination: destination.name === "" ? i18n.t("drive:driveMoveDestinationFallback") : destination.name }
 	})
@@ -201,5 +208,5 @@ export async function performMove(
 		return { succeeded: [], failed: [] }
 	}
 
-	return await runBulkActivity(moveActivity(resolved.items, destination, resolved.renames))
+	return await runBulkActivity(moveActivity(resolved.items, destination, resolved))
 }

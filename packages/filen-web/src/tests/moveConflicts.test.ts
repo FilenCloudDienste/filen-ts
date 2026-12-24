@@ -72,7 +72,7 @@ describe("resolveMoveConflicts", () => {
 			["a.txt", "file"],
 			["docs", "directory"]
 		])
-		expect(resolved).toEqual({ items: [a], renames: new Map() })
+		expect(resolved).toEqual({ items: [a], renames: new Map(), replaced: new Set([a.data.uuid]) })
 	})
 
 	it("keeps both under a name free in the destination and in the item's own directory", async () => {
@@ -83,6 +83,22 @@ describe("resolveMoveConflicts", () => {
 
 		expect(resolved.items).toEqual([a])
 		expect(resolved.renames.get(a.data.uuid)).toBe("a (2).txt")
+	})
+
+	it("reports both items of one batch when one replaces the other, and none kept beside it or skipped", async () => {
+		const items = [file("a.txt", SOURCE), file("a.txt", testUuid("move-other-source")), file("b.txt", SOURCE)]
+		const [first, second] = items
+
+		const replacing = await resolveMoveConflicts(items, DESTINATION, deps([], { choices: ["replace"], nested: "replace" }).value)
+
+		expect(replacing.items).toEqual(items)
+		expect(replacing.replaced).toEqual(new Set([first?.data.uuid, second?.data.uuid]))
+
+		for (const choice of ["keepBoth", "skip"] as const) {
+			const resolved = await resolveMoveConflicts(items, DESTINATION, deps([], { choices: [choice], nested: "replace" }).value)
+
+			expect(resolved).not.toHaveProperty("replaced")
+		}
 	})
 
 	it("leaves an item already in the destination unasked", async () => {

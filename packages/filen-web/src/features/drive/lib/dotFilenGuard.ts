@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react"
-import { driveItemName, isDotFilenName, isRootDotFilen, type SourceDisposalKind } from "@filen/shared"
-import type { DriveItem } from "@/features/drive/lib/item"
+import { driveItemName, isDotFilenName, isRootDotFilen, shareRoleKind, type SourceDisposalKind } from "@filen/shared"
+import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
 import { driveRootUuidGet } from "@/queries/driveRoot"
 import { knownDotFilenUuid } from "@/lib/dotFilen"
 
@@ -11,17 +11,28 @@ import { knownDotFilenUuid } from "@/lib/dotFilen"
 export type DotFilenOperation = "trash" | "delete" | "move" | "rename"
 
 // By the uuid the resolver holds, else by name and place. A trashed directory's parent reads "trash" (where it came
-// from is lost), so any trashed `.filen` counts: guarding a nested one too is the cheaper mistake.
+// from is lost), so any trashed `.filen` counts: guarding a nested one too is the cheaper mistake. So does any the user
+// shared out while no uuid is known, whose row at the Shared by me root names no parent either.
 export function isRootDotFilenItem(item: DriveItem): boolean {
-	if (item.type !== "directory") {
+	if (!isDirectoryItem(item)) {
 		return false
 	}
 
-	if (item.data.uuid === knownDotFilenUuid()) {
+	const knownUuid = knownDotFilenUuid()
+
+	if (item.data.uuid === knownUuid) {
 		return true
 	}
 
 	const name = driveItemName(item)
+
+	if (item.type === "sharedRootDirectory") {
+		return knownUuid === null && shareRoleKind(item.data.sharingRole) === "receiver" && isDotFilenName(name)
+	}
+
+	if (item.type === "sharedDirectory") {
+		return false
+	}
 
 	return item.data.parent === "trash"
 		? isDotFilenName(name)

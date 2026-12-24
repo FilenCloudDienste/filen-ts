@@ -125,12 +125,20 @@ describe("namePastedFiles", () => {
 })
 
 describe("isNativePasteKey", () => {
-	const none = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }
+	const none = { code: "", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false }
 
 	it("holds for mod+v, with or without Shift, and Shift+Insert", () => {
 		expect(isNativePasteKey({ ...none, key: "v", ctrlKey: true })).toBe(true)
 		expect(isNativePasteKey({ ...none, key: "V", metaKey: true, shiftKey: true })).toBe(true)
 		expect(isNativePasteKey({ ...none, key: "Insert", shiftKey: true })).toBe(true)
+	})
+
+	it("holds for mod with the V key of a layout that prints no Latin letter on it", () => {
+		expect(isNativePasteKey({ ...none, key: "м", code: "KeyV", ctrlKey: true })).toBe(true)
+		expect(isNativePasteKey({ ...none, key: "М", code: "KeyV", ctrlKey: true, shiftKey: true })).toBe(true)
+		expect(isNativePasteKey({ ...none, key: "м", code: "KeyV" })).toBe(false)
+		expect(isNativePasteKey({ ...none, key: "k", code: "KeyV", ctrlKey: true })).toBe(false)
+		expect(isNativePasteKey({ ...none, key: "ь", code: "KeyM", ctrlKey: true })).toBe(false)
 	})
 
 	it("fails for any other binding", () => {

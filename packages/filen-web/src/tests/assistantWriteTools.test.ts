@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
+import { toast } from "sonner"
 import type { RegisteredRouter } from "@tanstack/react-router"
 import type { Dir, File, Note, UserInfo } from "@filen/sdk-rs"
 import { assistantToolByName, COPY_STARTED_NOTE, parseToolInput, type AssistantToolFailure } from "@filen/shared/assistant"
@@ -334,6 +335,9 @@ describe("the assistant's writes", () => {
 			expect(askNameConflicts).toHaveBeenCalledOnce()
 			expect(sdk.renameFile).not.toHaveBeenCalled()
 			expect(sdk.moveFile).toHaveBeenCalledOnce()
+			// Nothing brings the replaced file back.
+			expect(vi.mocked(toast.success).mock.lastCall?.[0]).toBe("Moved Invoice.pdf to Docs")
+			expect(vi.mocked(toast.success).mock.lastCall?.[1]).not.toHaveProperty("action")
 		})
 
 		it("reports the name an item kept beside the other one was given", async () => {

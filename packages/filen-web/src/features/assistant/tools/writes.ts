@@ -503,9 +503,7 @@ export const moveItemsTool: ToolAdapter = async (input, scope) => {
 		)
 	}
 
-	const outcome = await runBulkActivity(
-		moveActivity(resolved.items, { uuid: destination.uuid, name: destination.name }, resolved.renames)
-	)
+	const outcome = await runBulkActivity(moveActivity(resolved.items, { uuid: destination.uuid, name: destination.name }, resolved))
 	const { failed } = bulkResult(outcome, driveName)
 	const moving = new Set(resolved.items.map(item => item.data.uuid))
 	const skipped = items

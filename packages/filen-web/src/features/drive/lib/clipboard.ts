@@ -62,8 +62,8 @@ export function cutToClipboard(items: readonly DriveItem[]): void {
 	toast.success(i18n.t("drive:driveClipboardCutToast", { count: items.length }))
 }
 
-// A copy's clipboard entry stays for further pastes; a cut's is used up by the paste, keeping only
-// what failed to move.
+// A copy's clipboard entry stays for further pastes; a cut's item is used up only by being moved, so what failed to
+// move or was left out at a name conflict (skipped, the prompt dismissed) stays cut.
 export async function pasteClipboard(destination: CopyDestination): Promise<void> {
 	const store = useDriveClipboardStore.getState()
 	const entry = store.entry
@@ -92,9 +92,11 @@ export async function pasteClipboard(destination: CopyDestination): Promise<void
 	// The cut confirmed above, unless another took its place meanwhile.
 	const outcome = await performMove(paste.items, destination, paste.items === entry.items)
 
+	const moved = new Set(outcome.succeeded)
+
 	useDriveClipboardStore.getState().restoreCut(
 		paste,
-		outcome.failed.map(failure => failure.item)
+		paste.items.filter(item => !moved.has(item))
 	)
 }
 

@@ -95,8 +95,8 @@ function renderClipboard(overrides: Partial<UseDriveClipboardParams> = {}) {
 }
 
 // mod resolves to Ctrl off macOS, which is what jsdom reports.
-function press(target: Element, key: "c" | "x" | "v"): Event {
-	const event = createEvent.keyDown(target, { key, code: `Key${key.toUpperCase()}`, ctrlKey: true })
+function press(target: Element, key: "c" | "x" | "v", printed: string = key): Event {
+	const event = createEvent.keyDown(target, { key: printed, code: `Key${key.toUpperCase()}`, ctrlKey: true })
 
 	fireEvent(target, event)
 
@@ -187,6 +187,18 @@ describe("useDriveClipboard", () => {
 		expect(entries).toEqual([])
 		expect(parent).toBe(DEST)
 
+		await wait(300)
+		expect(pasteClipboard).not.toHaveBeenCalled()
+	})
+
+	it("leaves the paste event to the browser on a layout that prints no Latin letter on the V key", async () => {
+		useDriveClipboardStore.getState().set({ mode: "copy", items: [REPORT] })
+		renderClipboard({ selectedItems: [] })
+
+		expect(press(row(), "v", "м").defaultPrevented).toBe(false)
+		expect(pasteEvent(row(), [new File(["png"], "image.png", { type: "image/png" })]).defaultPrevented).toBe(true)
+
+		expect(uploadFileSet).toHaveBeenCalledOnce()
 		await wait(300)
 		expect(pasteClipboard).not.toHaveBeenCalled()
 	})

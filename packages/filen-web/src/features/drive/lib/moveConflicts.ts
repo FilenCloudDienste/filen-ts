@@ -18,6 +18,8 @@ export interface ResolvedMove {
 	items: DriveItem[]
 	// By uuid: the name an item moves under (Keep both).
 	renames: Map<string, string>
+	// The uuids of the items whose move makes one file the other's version (Replace). Absent when none does.
+	replaced?: ReadonlySet<string>
 }
 
 export interface MoveConflictDeps {
@@ -79,6 +81,12 @@ export async function resolveMoveConflicts(
 	}
 
 	const names = resolveNames({ candidates, held: taken, conflicts, answer })
+	// Every item moving under a replaced name, not only the one asked about: the moves run at once, so of two items of
+	// one batch either may end up as the other's version.
+	const replacedNames = new Set(
+		conflicts.flatMap((conflict, position) => (answer?.choices[position] === "replace" ? [nameCollisionKey(conflict.name)] : []))
+	)
+	const replaced = new Set<string>()
 	const moving: DriveItem[] = []
 	const renames = new Map<string, string>()
 
@@ -91,10 +99,12 @@ export async function resolveMoveConflicts(
 
 		if (name.action === "rename") {
 			renames.set(item.data.uuid, name.name)
+		} else if (replacedNames.has(nameCollisionKey(name.name))) {
+			replaced.add(item.data.uuid)
 		}
 
 		moving.push(item)
 	}
 
-	return { items: moving, renames }
+	return { items: moving, renames, ...(replaced.size > 0 ? { replaced } : {}) }
 }

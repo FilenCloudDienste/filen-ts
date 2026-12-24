@@ -8,6 +8,7 @@ import { runBulkActivity } from "@/lib/activity/activity"
 import { startCopyWithCard } from "@/features/transfers/lib/copyToast"
 import { type CopyDestination } from "@/features/drive/lib/copy.logic"
 import type { JobDestination } from "@filen/shared"
+import { destinationListingError } from "@/features/drive/lib/listingError"
 import { useIsOnline } from "@/lib/useIsOnline"
 import { pendingGuardedOpenChange } from "@/components/dialogs/dismissal.logic"
 import { isCopyConfirmDisabled, isMoveConfirmDisabled, isMoveRowDisabled } from "@/features/drive/components/moveTargetDialog.logic"
@@ -134,7 +135,7 @@ export function MoveTargetDialog(props: MoveTargetDialogProps) {
 			return
 		}
 
-		const outcome = await runBulkActivity({ ...moveActivity(resolved.items, destination, resolved.renames), showRunning: false })
+		const outcome = await runBulkActivity({ ...moveActivity(resolved.items, destination, resolved), showRunning: false })
 
 		setPending(false)
 
@@ -200,7 +201,8 @@ export function MoveTargetDialog(props: MoveTargetDialogProps) {
 							pending ||
 							newDirectory.pending ||
 							confirmOfflineGated ||
-							listingQuery.status !== "success" ||
+							listingQuery.data === undefined ||
+							destinationListingError(listingQuery) !== null ||
 							(mode === "copy" || mode === "pick"
 								? isCopyConfirmDisabled(pathStack, items)
 								: isMoveConfirmDisabled(pathStack, items, listingQuery.data))
