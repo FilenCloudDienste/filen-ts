@@ -15,7 +15,7 @@ import { RangeStatistics, type RangeTotals, valueKey } from "./statistics"
 // to highlight information"; ECMA-376 Part 1 §18.3.1.10): every rule whose condition holds applies, the lower
 // priority number first winning each property, until a rule with stopIfTrue holds. Statistics over a rule's range
 // (top 10, average, duplicates, the scales' minimum and maximum) are kept per band of rows, and an edit reads again
-// only the bands it touched (statistics.ts).
+// only the bands it touched (statistics.ts). An OpenDocument sheet's are applied as LibreOffice does (firstMatch).
 
 // What the rules that hold give one cell.
 export interface CfLook {
@@ -127,15 +127,10 @@ const FORMULA_TYPES: ReadonlySet<string> = new Set([
 	"timePeriod"
 ])
 
-const STATISTIC_TYPES: ReadonlySet<string> = new Set([
-	"top10",
-	"aboveAverage",
-	"uniqueValues",
-	"duplicateValues",
-	"colorScale",
-	"dataBar",
-	"iconSet"
-])
+// Rules showing where a value lies in its range; the others give a style where they hold.
+const SCALED_TYPES: ReadonlySet<string> = new Set(["colorScale", "dataBar", "iconSet"])
+
+const STATISTIC_TYPES: ReadonlySet<string> = new Set(["top10", "aboveAverage", "uniqueValues", "duplicateValues", ...SCALED_TYPES])
 
 // Bands of a rule's statistics read at once when asked for; more are read later, sliced.
 const SYNC_BANDS = 2
@@ -432,6 +427,10 @@ export class SheetConditionalFormats {
 	readonly rules: readonly PreparedRule[]
 	private readonly evaluator: FormulaEvaluator
 	private readonly host: FormulaHost
+	// Of the rules naming a style only the first that holds on a cell applies, over all its formats and even where that
+	// style sets nothing; one naming none is passed over; colour scales, data bars and icon sets apply beside it, a
+	// scale's colour over its fill (LibreOffice).
+	private readonly firstMatch: boolean
 	// Statistics by ranges key: rules over the same cells share them.
 	private readonly statistics = new Map<string, RangeStatistics>()
 	// warm() is under way: rules waiting for their statistics are left out of tiles until it is done.
@@ -448,9 +447,16 @@ export class SheetConditionalFormats {
 
 	// `previous`: the formats this sheet had before an edit rewrote them; their statistics stand in until these are
 	// read (a structure edit then shows the last known ranks, not none).
-	constructor(sheet: SheetId, blocks: readonly CfBlock[], host: FormulaHost, previous: SheetConditionalFormats | null = null) {
+	constructor(
+		sheet: SheetId,
+		blocks: readonly CfBlock[],
+		host: FormulaHost,
+		previous: SheetConditionalFormats | null = null,
+		firstMatch = false
+	) {
 		this.sheet = sheet
 		this.host = host
+		this.firstMatch = firstMatch
 		this.evaluator = new FormulaEvaluator(host)
 
 		const list: PreparedRule[] = []
@@ -874,7 +880,8 @@ export class SheetConditionalFormats {
 					}
 				}
 
-				if (look.fill === null && undecided?.fill !== true) look.fill = { kind: "solid", rgb }
+				if ((look.fill === null || (this.firstMatch && look.fill.kind === "dxf")) && undecided?.fill !== true)
+					look.fill = { kind: "solid", rgb }
 
 				return true
 			}
@@ -1110,14 +1117,22 @@ export class SheetConditionalFormats {
 	): CfLook | null {
 		let look: CfLook | null = null
 		let undecided: Undecided | null = null
+		// Where only the first style applies: a rule held, or may hold but is not known here; no later one is read.
+		let styled = false
 
 		for (let i = 0; i < rules.length; i++) {
 			const rule = rules[i] as PreparedRule
 
 			if (covers[i]?.[cell] !== 1) continue
+
+			const styles = this.firstMatch && !SCALED_TYPES.has(rule.rule.type)
+
+			if (styles && (styled || rule.rule.dxf === null)) continue
+
 			// Nothing is known of its statistics yet: the tile is patched once they are read.
 			if (STATISTIC_TYPES.has(rule.rule.type) && !this.available(rule)) {
 				if (status !== undefined) status.undecided = true
+				if (styles) styled = true
 
 				continue
 			}
@@ -1146,6 +1161,12 @@ export class SheetConditionalFormats {
 				if (status !== undefined) status.undecided = true
 				if (rule.rule.stopIfTrue) break
 
+				if (styles) {
+					styled = true
+
+					continue
+				}
+
 				undecided ??= {
 					font: new Set(),
 					fill: false,
@@ -1158,11 +1179,14 @@ export class SheetConditionalFormats {
 					icon: false
 				}
 				this.undecide(rule.rule, undecided)
+				// The scale's colour would be over a style's fill.
+				if (this.firstMatch && undecided.fill && look?.fill?.kind === "dxf") look.fill = null
 
 				continue
 			}
 
 			if (holds) look = next
+			if (holds && styles) styled = true
 			if (holds && rule.rule.stopIfTrue) break
 		}
 

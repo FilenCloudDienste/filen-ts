@@ -81,7 +81,13 @@ function stateOf(document: XlsxDocument): DocumentState {
 					return null
 				}
 
-				const formats = new SheetConditionalFormats(model.id, blocks, host, last.get(model.id) ?? null)
+				const formats = new SheetConditionalFormats(
+					model.id,
+					blocks,
+					host,
+					last.get(model.id) ?? null,
+					document.workbook.format === "ods"
+				)
 
 				last.set(model.id, formats)
 
