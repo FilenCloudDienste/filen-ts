@@ -3,7 +3,9 @@ import { convertText } from "../core/convert/text/index"
 import { bytesSource, ZipArchive } from "../core/opc/index"
 import { decodeUtf8 } from "../core/xml/index"
 import { TextSelection } from "prosemirror-state"
-import { editOdt, saveOdt } from "./odtWriteFixtures"
+import { freshSlice } from "../core/docx/edit/invariants/core"
+import { sourceCopies } from "../core/docx/edit/session"
+import { editOdt, paragraphAt, saveOdt, zipPartText } from "./odtWriteFixtures"
 import { pageLines, type LineInfo } from "./layoutFixtures"
 import { odtBytes, odtLayout, partText, translated, type OdtParts } from "./odtFixtures"
 
@@ -282,5 +284,39 @@ describe("a padded ODT paragraph edited", () => {
 
 		expect(content.match(/fo:padding(?:-top)?="(?:0\.5in|36pt)"/gu)?.length ?? 0).toBeGreaterThan(0)
 		expect(content).not.toMatch(/fo:padding-top="0/u)
+	})
+
+	// Fractional points, and more than ST_PointMeasure holds.
+	it.each([
+		["0.049cm", "1.4pt"],
+		["0.5in", "36pt"]
+	])("saves with its padding of %s kept beside a border: copied, and with a border taken off", async (padding, written) => {
+		const editing = await editOdt(
+			odtBytes({
+				automatic: `<style:style style:name="P1" style:family="paragraph"><style:paragraph-properties fo:border="0.06pt solid #000000" fo:padding="${padding}"/></style:style>`,
+				body
+			})
+		)
+		const { session } = editing
+		const contentOf = async (): Promise<string> => zipPartText((await saveOdt(editing)).bytes)
+		const at = paragraphAt(editing, 1)
+		const end = at + (session.state.doc.nodeAt(at)?.nodeSize ?? 0)
+		const part = session.story.part.index
+
+		expect(
+			session.dispatch(
+				session.state.tr.replace(end, end, freshSlice(session.state.doc.slice(at, end), sourceCopies(session.context), part, part))
+			)
+		).toBe(true)
+		expect(await contentOf()).toContain(["bottom", "left", "right", "top"].map(side => `fo:padding-${side}="${written}"`).join(" "))
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at + 2)))
+		expect(editing.editor.execute({ type: "paragraph.borders", top: null })).toBe(true)
+
+		const content = await contentOf()
+
+		expect(content).toContain(`fo:padding-bottom="${written}" fo:padding-left="${written}" fo:padding-right="${written}"/>`)
+		expect(content).not.toContain("fo:border-top")
+		expect(content.match(/One padded/g)).toHaveLength(2)
 	})
 })

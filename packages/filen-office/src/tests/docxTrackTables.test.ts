@@ -8,11 +8,12 @@ import { encodeUtf8, parseXml } from "@filen/office/core/xml"
 import { DocxDocBuilder, DocxEditorSession, docxSchema, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { DocxVerifyError, saveDocx, type CheckInput } from "@filen/office/core/docx/write"
 import { freshSlice } from "../core/docx/edit/invariants/core"
+import { sourceCopies } from "../core/docx/edit/session"
 import { resolveChanges, storyReviewIndex, type ReviewScope } from "../core/docx/review/accept"
 import { ReviewIndex, ReviewKind } from "../core/docx/review/index"
 import { tableChecks } from "../core/docx/write/checks/tables"
 import { CORPUS_DIR } from "./corpusDir"
-import { openBytes } from "./docxEditFixtures"
+import { openBytes, openSpec } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { SCHEMA_ARCHIVE, XMLLINT, schemaDirectory, validityErrors } from "./fuzz/harness"
 import { editedLayout, pageDigest, savedDigest, type EditedLayout } from "./pagedFixtures"
@@ -411,6 +412,109 @@ describe("tracked table property changes", () => {
 		expect(pageDigest(layout.layout)).toEqual(await savedDigest(bytes))
 		expect(xml.match(/<w:tcPrChange /g)?.length).toBe(1)
 		expect(xml.match(/<w:tblPrChange /g)?.length).toBe(1)
+	})
+
+	describe("copies of a table whose own tracked changes were rejected", () => {
+		const CHANGE_STAMP = 'w:id="1" w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		// Everything changed since: the grid from 2000 + 3000, the width from 5555, centred from right with a border.
+		const REVISED =
+			'<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/><w:jc w:val="right"/><w:tblBorders><w:top w:val="double" w:sz="4" w:space="0" w:color="FF0000"/></w:tblBorders>' +
+			`<w:tblPrChange ${CHANGE_STAMP}><w:tblPr><w:tblW w:w="5555" w:type="dxa"/><w:jc w:val="center"/></w:tblPr></w:tblPrChange></w:tblPr>` +
+			'<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="5000"/>' +
+			'<w:tblGridChange w:id="2"><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid></w:tblGridChange></w:tblGrid>' +
+			`<w:tr><w:trPr><w:trHeight w:val="700"/><w:tblHeader/><w:trPrChange ${CHANGE_STAMP}><w:trPr><w:trHeight w:val="300"/></w:trPr></w:trPrChange></w:trPr>` +
+			tc(
+				"a1",
+				`${W(4000)}<w:shd w:val="clear" w:color="auto" w:fill="FFCC00"/><w:tcPrChange ${CHANGE_STAMP}><w:tcPr>${W(2000)}<w:shd w:val="clear" w:color="auto" w:fill="00CC00"/></w:tcPr></w:tcPrChange>`
+			) +
+			tc("b1", `${W(5000)}<w:tcPrChange ${CHANGE_STAMP}><w:tcPr>${W(3000)}</w:tcPr></w:tcPrChange>`) +
+			"</w:tr></w:tbl>"
+		const RESTORED =
+			'<w:tbl><w:tblPr><w:tblW w:w="5555" w:type="dxa"/><w:jc w:val="center"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>' +
+			`<w:tr><w:trPr><w:trHeight w:val="300"/></w:trPr>${tc("a1", `${W(2000)}<w:shd w:val="clear" w:color="auto" w:fill="00CC00"/>`)}${tc("b1", W(3000))}</w:tr></w:tbl>`.replaceAll(
+				' xml:space="preserve"',
+				""
+			)
+		// (A copy's text is written without the source's xml:space.)
+		const tables = (xml: string): string[] => xml.replaceAll(' xml:space="preserve"', "").match(/<w:tbl>.*?<\/w:tbl>/gs) ?? []
+
+		async function rejected(): Promise<{ body: DocxEditorSession; header: DocxEditorSession; save: () => Promise<OpcPackage> }> {
+			const opened = await openSpec({
+				body: `${REVISED}${p("End")}<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>`,
+				headers: { rIdH: p("Head") }
+			})
+			const story = opened.context.model.stories.find(entry => entry.kind === "header")
+
+			if (story === undefined) throw new Error("no header")
+
+			const body = new DocxEditorSession(opened.context)
+			const header = new DocxEditorSession(opened.context, { story })
+			const outcome = resolveChanges(body, storyReviewIndex(body), { all: true }, false)
+
+			expect(outcome.tr !== null && body.dispatch(outcome.tr)).toBe(true)
+
+			return {
+				body,
+				header,
+				save: async () =>
+					OpcPackage.open(
+						bytesSource(
+							(await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [body, header] })).bytes as Uint8Array
+						)
+					)
+			}
+		}
+
+		const slice = (body: DocxEditorSession, target: DocxEditorSession) =>
+			freshSlice(
+				body.state.doc.slice(0, firstTable(body.state.doc).nodeSize),
+				sourceCopies(body.context),
+				body.story.part.index,
+				target.story.part.index
+			)
+		const pasteAt = (session: DocxEditorSession, text: string, content: ReturnType<typeof slice>): void => {
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, textPos(session.state.doc, text))))
+			expect(session.dispatch(session.state.tr.replaceSelection(content))).toBe(true)
+		}
+
+		it("keep the properties the rejection restored: copied, cut and copied again", async () => {
+			const { body, save } = await rejected()
+
+			pasteAt(body, "End", slice(body, body))
+			expect(tables(decoder.decode(await (await save()).read("word/document.xml")))).toEqual([RESTORED, RESTORED])
+
+			// The copy alone, then a copy of it alone.
+			for (let k = 0; k < 2; k++) {
+				const content = slice(body, body)
+
+				expect(body.dispatch(body.state.tr.delete(0, firstTable(body.state.doc).nodeSize))).toBe(true)
+
+				if (k === 1) pasteAt(body, "End", content)
+
+				expect(tables(decoder.decode(await (await save()).read("word/document.xml")))).toEqual([RESTORED])
+			}
+		})
+
+		it("keep them in another part", async () => {
+			const { body, header, save } = await rejected()
+
+			pasteAt(header, "Head", slice(body, header))
+			expect(tables(decoder.decode(await (await save()).read("word/header1.xml")))).toEqual([RESTORED])
+		})
+
+		it("keep them in the second half of a split", async () => {
+			const { body, save } = await rejected()
+
+			select(body, "b1")
+			expect(body.execute({ type: "table.row.insertBelow" })).toBe(true)
+			expect(body.execute({ type: "table.split" })).toBe(true)
+
+			const xml = tables(decoder.decode(await (await save()).read("word/document.xml")))
+			const tblPr = /<w:tblPr>.*?<\/w:tblGrid>/.exec(RESTORED)?.[0] ?? ""
+
+			expect(xml).toHaveLength(2)
+			for (const table of xml) expect(table).toContain(tblPr)
+		})
 	})
 
 	it("rejects a tracked change of a cell merged or split since: the width of the columns it spans then", async () => {

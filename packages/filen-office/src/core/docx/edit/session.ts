@@ -2,7 +2,7 @@ import type { Mark, Node } from "prosemirror-model"
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { closeHistory, history, isHistoryTransaction, redo, redoDepth, undo, undoDepth } from "prosemirror-history"
 import { ReplaceStep } from "prosemirror-transform"
-import { Item, type Story } from "../model/index"
+import { Item, type Story, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
 import { CAP_TEXT_RSID } from "../../odt/dropCap"
 import { drawingStory } from "../model/story"
@@ -52,7 +52,17 @@ import { noteFieldCopy } from "./invariants/forms"
 import { legacyCopyState } from "../forms/controls"
 import { copiedEquation, equationRunStyles } from "../math/edit"
 import { sessionGone, sessionMade } from "../forms/sessions"
-import { sourceCellProps, sourceRowProps } from "./tables/map"
+import {
+	cellOverrides,
+	propertySource,
+	rowOverrides,
+	sourceCellProps,
+	sourceRowProps,
+	sourceTableGrid,
+	sourceTableProps,
+	type RowCopy,
+	type TableCopy
+} from "./tables/map"
 import { forgetValues } from "./snapshot/formats"
 import { conservativeProof, lockBlocks, proveBlocks, type BlockProof, type BlockStart } from "./proof"
 import { MarkChanges, MarkSetChanges } from "./marks"
@@ -400,6 +410,15 @@ const LEFT_OUT: Readonly<Record<CopiedElement, ReadonlySet<string>>> = {
 	control: new Set(["id"])
 }
 
+// Property element `element` as it was before the tracked change it holds (w:tblPrChange, ...), itself without one.
+function elementBefore(part: StoryPart, element: number): number {
+	const local = part.document.localName(element)
+	const change = part.reader.child(element, Ns.W, `${local}Change`)
+	const before = change < 0 ? -1 : part.reader.child(change, Ns.W, local)
+
+	return before < 0 ? element : before
+}
+
 // What copies pasted into a document's stories keep that only their source's part holds (freshSlice, the
 // invariants): a legacy form field's w:ffData; of another part's table, row, cell or content control its
 // property element as data, and of a row or cell the properties its overrides carry (fill, vertical alignment,
@@ -424,14 +443,15 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 		},
 		props(node, index) {
 			const part = partOf(index)
-			const own = node.attrs["src"] as number
 
-			if (part === undefined || own < 0 || own >= part.count) return undefined
+			if (part === undefined) return undefined
+
+			const own = propertySource(part, node, node.type === nodes.table_cell ? Item.Cell : Item.Row)
+
+			if (own === NO_SOURCE) return undefined
 
 			if (node.type === nodes.table_cell) {
-				if (part.kinds[own] !== Item.Cell) return undefined
-
-				const props = sourceCellProps(part, context.store, own, false)
+				const props = sourceCellProps(part, context.store, own, cellOverrides(node).source === "rejected")
 				const fill = props.shading?.fill?.val
 				const vAlign = props.vAlign === "both" ? undefined : props.vAlign
 
@@ -443,9 +463,7 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 				}
 			}
 
-			if (part.kinds[own] !== Item.Row) return undefined
-
-			const props = sourceRowProps(part, context.store, own, false)
+			const props = sourceRowProps(part, context.store, own, rowOverrides(node).source === "rejected")
 
 			return {
 				...(props.header === true ? { header: true } : {}),
@@ -455,15 +473,17 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 		},
 		width(node, index) {
 			const part = partOf(index)
-			const own = node.attrs["src"] as number
+			const own = part === undefined ? NO_SOURCE : propertySource(part, node, Item.Cell)
+			const overrides = cellOverrides(node)
 
-			if (part === undefined || own < 0 || own >= part.count || part.kinds[own] !== Item.Cell) return undefined
+			// One sized by its content since has no width.
+			if (part === undefined || own === NO_SOURCE || overrides.autoWidth === true) return undefined
 
-			const width = sourceCellProps(part, context.store, own, false).width
+			const width = sourceCellProps(part, context.store, own, overrides.source === "rejected").width
 
 			return width?.type === "dxa" && width.value > 0 ? width.value : undefined
 		},
-		properties(kind, item, index) {
+		properties(kind, item, index, rejected) {
 			const part = partOf(index)
 
 			if (part === undefined || item < 0 || item >= part.count || part.kinds[item] !== COPIED_KINDS[kind]) return undefined
@@ -481,7 +501,30 @@ export function sourceCopies(context: DocxEditContext): SourceCopies {
 			if (element === undefined || element < 0) return undefined
 
 			// A control's copy keeps its binding: Word keeps a mapped control mapped wherever it is pasted.
-			return elementData(part, element, LEFT_OUT[kind])
+			const data = elementData(part, rejected ? elementBefore(part, element) : element, LEFT_OUT[kind])
+
+			if (kind === "table") {
+				return {
+					...data,
+					props: sourceTableProps(part, context.store, item, rejected),
+					grid: sourceTableGrid(part, item, rejected)
+				} satisfies TableCopy
+			}
+
+			if (kind === "row") {
+				const { header, height, cantSplit } = sourceRowProps(part, context.store, item, rejected)
+
+				return {
+					...data,
+					props: {
+						...(header === undefined ? {} : { header }),
+						...(height === undefined ? {} : { height }),
+						...(cantSplit === undefined ? {} : { cantSplit })
+					}
+				} satisfies RowCopy
+			}
+
+			return data
 		},
 		paragraph(node, index) {
 			const part = partOf(index)

@@ -1,7 +1,15 @@
 import type { Mark, Node } from "prosemirror-model"
 import { Item, Revision, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
-import type { PropsStore, TableCellProps, TableLook, TableProps, TableRowProps } from "../../props/index"
+import {
+	EMPTY_ROW,
+	EMPTY_TABLE,
+	type PropsStore,
+	type TableCellProps,
+	type TableLook,
+	type TableProps,
+	type TableRowProps
+} from "../../props/index"
 import type { DocxThemeColor } from "../commands/formatting"
 import type { DocxCellBorder, DocxCellTextDirection, DocxCellVAlign, DocxTableAlign } from "../commands/tables"
 import type { ElementData } from "../copies"
@@ -28,12 +36,23 @@ export interface TrackStamp {
 // w:tcPrChange, w:cellMerge) once accepted (the records go) or rejected (the properties before them are back).
 export type SourceResolution = "accepted" | "rejected"
 
+// The w:tblPr of another part's table and the w:trPr of another part's row as a copy keeps them: as data, and as
+// read there; of a table, the grid they go with too.
+export interface TableCopy extends ElementData {
+	readonly props: TableProps
+	readonly grid: readonly number[]
+}
+
+export interface RowCopy extends ElementData {
+	readonly props: TableRowProps
+}
+
 // What table commands set on a table (its `props`): absent keys are as the source has them.
 export interface TableOverrides {
 	// A source table (item of the story's part) whose properties a new table starts from (a copy of it).
 	readonly from?: number
 	// The w:tblPr of another part's table a copy of it starts from.
-	readonly copy?: ElementData
+	readonly copy?: TableCopy
 	readonly align?: DocxTableAlign
 	// w:tblW: twips for "dxa", fiftieths of a percent for "pct".
 	readonly width?: { readonly value: number; readonly type: "dxa" | "pct" | "auto" }
@@ -89,7 +108,7 @@ export interface RowOverrides {
 	// A source row (item of the story's part) whose properties a new row starts from.
 	readonly from?: number
 	// The w:trPr of another part's row a copy of it starts from.
-	readonly copy?: ElementData
+	readonly copy?: RowCopy
 	readonly header?: boolean
 	readonly gridBefore?: number
 	readonly gridAfter?: number
@@ -258,25 +277,51 @@ export function sourceCellProps(part: StoryPart, store: PropsStore, item: number
 	return rejected ? (props.change?.previous ?? props) : props
 }
 
-// The grid a source w:tblGridChange holds (the grid before it), or undefined.
-export function previousGrid(part: StoryPart, change: number | undefined): number[] | undefined {
-	if (change === undefined || change < 0) return undefined
+// The properties a table or row starts from, without what its overrides set: its source's (its own, or the one it was
+// modelled on), else those another part's was copied with.
+export function baseTableProps(part: StoryPart, store: PropsStore, table: Node): TableProps {
+	const item = propertySource(part, table, Item.Table)
+	const overrides = tableOverrides(table)
 
+	return item === NO_SOURCE
+		? (overrides.copy?.props ?? EMPTY_TABLE)
+		: sourceTableProps(part, store, item, overrides.source === "rejected")
+}
+
+export function baseRowProps(part: StoryPart, store: PropsStore, row: Node): TableRowProps {
+	const item = propertySource(part, row, Item.Row)
+	const overrides = rowOverrides(row)
+
+	return item === NO_SOURCE ? (overrides.copy?.props ?? EMPTY_ROW) : sourceRowProps(part, store, item, overrides.source === "rejected")
+}
+
+// The w:gridCol widths of a source w:tblGrid (-1: none).
+export function gridWidths(part: StoryPart, tblGrid: number): number[] {
 	const reader = part.reader
 	const document = part.document
+	const out: number[] = []
 
-	for (let child = document.firstChildElement(change); child >= 0; child = document.nextSiblingElement(child)) {
-		if (!reader.is(child, Ns.W, "tblGrid")) continue
+	if (tblGrid < 0) return out
 
-		const out: number[] = []
+	for (let col = document.firstChildElement(tblGrid); col >= 0; col = document.nextSiblingElement(col))
+		if (reader.is(col, Ns.W, "gridCol")) out.push(reader.int(col, Ns.W, "w", 0))
 
-		for (let col = document.firstChildElement(child); col >= 0; col = document.nextSiblingElement(col))
-			if (reader.is(col, Ns.W, "gridCol")) out.push(reader.int(col, Ns.W, "w", 0))
+	return out
+}
 
-		return out
-	}
+// The grid a source w:tblGridChange holds (the grid before it), or undefined.
+export function previousGrid(part: StoryPart, change: number | undefined): number[] | undefined {
+	const before = change === undefined || change < 0 ? -1 : part.reader.child(change, Ns.W, "tblGrid")
 
-	return undefined
+	return before < 0 ? undefined : gridWidths(part, before)
+}
+
+// The grid of source table `item` as the editor holds it: the file's, or with its tracked change rejected, the one
+// before it.
+export function sourceTableGrid(part: StoryPart, item: number, rejected: boolean): readonly number[] {
+	const before = rejected ? previousGrid(part, sourceChanges(part, item).get(Revision.TableGrid)) : undefined
+
+	return before ?? gridWidths(part, part.tables.tblGrid[part.aux[item] ?? -1] ?? -1)
 }
 
 // ---- grids ----------------------------------------------------------------------------------------------

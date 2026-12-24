@@ -16,15 +16,7 @@ import { MAIN, dataAttr } from "../copies"
 import { colorKey } from "../formats"
 import { NO_SOURCE, type ColorAttrs } from "../schema"
 import { marginTwips } from "../../styles/cellMargins"
-import {
-	cellOverrides,
-	propertySource,
-	rowOverrides,
-	sourceRowProps,
-	sourceTableProps,
-	tableOverrides,
-	type TableRect
-} from "../tables/map"
+import { baseRowProps, cellOverrides, propertySource, rowOverrides, sourceTableProps, tableOverrides, type TableRect } from "../tables/map"
 import { tableMargins } from "../tables/margins"
 import { canMerge, canSplit, tableAt, tableLook, type TableAt } from "../tables/ops"
 import type { SnapshotInput } from "./index"
@@ -270,19 +262,18 @@ function selectedValues(at: TableAt, part: StoryPart, store: PropsStore): Pick<D
 	return { vAlign: vAlign ?? null, shading: shading ?? null, textDirection: textDirection ?? "lrTb" }
 }
 
-// The first selected row's height and break: what commands set, else its (or its model's) w:trPr.
+// The first selected row's height and break: what commands set, else its (or its model's, or a copy's) w:trPr.
 function rowValues(at: TableAt, part: StoryPart, store: PropsStore): Pick<DocxTableContext, "rowHeight" | "rowHeightRule" | "rowBreaks"> {
 	const row = at.map.row(at.cells.top).node
 	const overrides = rowOverrides(row)
-	const source = propertySource(part, row, Item.Row)
-	const props = source === NO_SOURCE ? undefined : sourceRowProps(part, store, source, overrides.source === "rejected")
-	const height = overrides.height === undefined ? props?.height : (overrides.height ?? undefined)
+	const props = baseRowProps(part, store, row)
+	const height = overrides.height === undefined ? props.height : (overrides.height ?? undefined)
 	const rule = height === undefined || height.rule === "auto" || height.value <= 0 ? "auto" : height.rule
 
 	return {
 		rowHeight: rule === "auto" ? 0 : (height?.value ?? 0),
 		rowHeightRule: rule,
-		rowBreaks: !(overrides.cantSplit ?? props?.cantSplit ?? false)
+		rowBreaks: !(overrides.cantSplit ?? props.cantSplit ?? false)
 	}
 }
 

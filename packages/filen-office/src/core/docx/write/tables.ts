@@ -2,14 +2,17 @@ import type { Node } from "prosemirror-model"
 import { NodeKind, decodeUtf8 } from "../../xml/index"
 import { NO_SOURCE, NO_WRAPPERS, docxSchema, endsWithTable, type WrapperList } from "../edit/schema"
 import {
+	baseRowProps,
+	baseTableProps,
 	cellOverrides,
+	gridWidths,
 	previousGrid,
 	propertySource,
 	rowGrid,
 	rowOverrides,
 	sourceCellProps,
 	sourceChanges,
-	sourceRowProps,
+	sourceTableGrid,
 	sourceTableProps,
 	tableMap,
 	tableOverrides,
@@ -162,21 +165,6 @@ function unlessEmpty(element: string): string {
 
 function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 	return a === b || (a.length === b.length && a.every((value, k) => value === b[k]))
-}
-
-// The w:gridCol widths of a source w:tblGrid.
-function sourceGrid(w: StoryWriting, tblGrid: number): readonly number[] {
-	if (tblGrid < 0) return []
-
-	const reader = w.part.reader
-	const document = w.part.document
-	const out: number[] = []
-
-	for (let child = document.firstChildElement(tblGrid); child >= 0; child = document.nextSiblingElement(child)) {
-		if (reader.is(child, Ns.W, "gridCol")) out.push(reader.int(child, Ns.W, "w", 0))
-	}
-
-	return out
 }
 
 // A w:tblGrid of `grid`, with the w:tblGridChange of a grid change recorded while tracking.
@@ -500,17 +488,32 @@ function checkRecord(
 	checkKeys(value.change.props, known, `${what} property`)
 }
 
-// The children of the properties of another part's table, row or cell a copy keeps (its overrides' `copy`), as
-// markup of this part by local name.
-function copiedProperties(w: StoryWriting, data: ElementData | undefined): Map<string, string> {
-	return data === undefined ? new Map() : dataChildren(w.part, w.names.w, data)
-}
-
 // CT_OnOff children of w:trPr and w:tcPr. The Open XML SDK takes only "on"/"off" for most of them (Office's
 // ST_OnOffOnly), while Word writes neither (ECMA-376 Part 1 §22.9.2.7, MS-OI29500 2.1.1744): what every reader
 // takes is a bare element for on, and no element for off (each is off by default).
 const SWITCHES: ReadonlySet<string> = new Set(["cantSplit", "tblHeader", "hidden", "noWrap", "tcFitText", "hideMark"])
 const OFF: ReadonlySet<string> = new Set(["0", "false", "off"])
+
+// Switch `local` of value `value` as a bare element, or "" when it is off.
+function switchMarkup(w: StoryWriting, local: string, value: string): string {
+	return OFF.has(value) ? "" : w.names.empty(local)
+}
+
+// The children of the properties of another part's table, row or cell a copy keeps (its overrides' `copy`), as
+// markup of this part by local name, its switches without a value.
+function copiedProperties(w: StoryWriting, data: ElementData | undefined): Map<string, string> {
+	if (data === undefined) return new Map()
+
+	const out = dataChildren(w.part, w.names.w, data)
+
+	for (const child of data.children) {
+		const value = child.uri === MAIN && SWITCHES.has(child.name) ? dataAttr(child, "val") : undefined
+
+		if (value !== undefined) out.set(child.name, switchMarkup(w, child.name, value))
+	}
+
+	return out
+}
 
 // What a row or cell made from a source one changes in the source's property element (`container`) to write
 // only what its schema allows (`order`): WordprocessingML children it does not have go, and a switch with a
@@ -539,7 +542,7 @@ function schemaFixes(w: StoryWriting, container: number, order: readonly string[
 
 		const value = reader.attr(child, Ns.W, "val")
 
-		if (value !== undefined) changes.set(local, OFF.has(value) ? "" : w.names.empty(local))
+		if (value !== undefined) changes.set(local, switchMarkup(w, local, value))
 	}
 }
 
@@ -715,13 +718,6 @@ function tableProperties(
 	return changes
 }
 
-// The style of copied w:tblPr `data`.
-function dataStyle(data: ElementData): string | undefined {
-	const style = data.children.find(child => child.name === "tblStyle" && child.uri === "w")
-
-	return style === undefined ? undefined : dataAttr(style, "val")
-}
-
 // The w:tblW Word gives a table without one.
 function autoWidth(w: StoryWriting): string {
 	return w.names.empty("tblW", [
@@ -768,16 +764,20 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 		const model = propertySource(part, node, Item.Table)
 
 		if (model === NO_SOURCE) {
-			// A copy of another part's table starts from its properties.
+			// A copy of another part's table starts from its properties, which go with the grid it was copied with: one
+			// widened for its rows only (fittedGrid) is no edit.
 			const copied = overrides.copy
+			const props = baseTableProps(part, store, node)
+			const baseGrid =
+				copied === undefined ? [] : sameNumbers(node.attrs["grid"] as readonly number[], copied.grid) ? grid : copied.grid
 			const changes = tableProperties(
 				w,
 				node,
 				-1,
 				copiedProperties(w, copied),
-				copied === undefined ? null : (dataStyle(copied) ?? null),
-				store.table(document, -1),
-				[],
+				props.styleId ?? null,
+				props,
+				baseGrid,
 				grid,
 				copied === undefined
 			)
@@ -788,12 +788,14 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 				`<${names.el("tbl")}>${freshContainer(names, "tblPr", changes, TABLE_PROPERTIES)}${gridMarkup(w, grid, overrides.gridChange)}`
 			)
 		} else {
-			// A new table modelled on a source one (a copy): that table's properties without its tracked change.
+			// A new table modelled on a source one (a copy): that table's properties without its tracked change, as
+			// resolving it left them.
 			const modelRow = part.aux[model] ?? -1
 			const modelPr = part.tables.tblPr[modelRow] ?? -1
-			const props = sourceTableProps(part, store, model, false)
-			const modelGrid = sourceGrid(w, part.tables.tblGrid[modelRow] ?? -1)
-			const changes = tableProperties(w, node, modelPr, new Map(), props.styleId ?? null, props, modelGrid, grid, false)
+			const props = baseTableProps(part, store, node)
+			const modelGrid = sourceTableGrid(part, model, overrides.source === "rejected")
+			const base = resolvedChanges(w, modelPr, "tblPrChange", "tblPr", overrides.source, [])
+			const changes = tableProperties(w, node, modelPr, base, props.styleId ?? null, props, modelGrid, grid, false)
 
 			out.text(`<${names.el("tbl")}>`)
 
@@ -826,7 +828,7 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 	const props = sourceTableProps(part, store, item, rejected)
 	const sourceStyle = rejected || original === undefined ? (props.styleId ?? null) : (original.attrs["styleId"] as string | null)
 	const written = fittedGrid(tableMap(node, part, store), original === undefined ? undefined : tableMap(original, part, store))
-	const fileGrid = (original?.attrs["grid"] as readonly number[] | undefined) ?? sourceGrid(w, tblGrid)
+	const fileGrid = (original?.attrs["grid"] as readonly number[] | undefined) ?? gridWidths(part, tblGrid)
 	const gridRecord = sourceChanges(part, item).get(Revision.TableGrid)
 	// The grid the properties go with: the one before the source's change once that was rejected.
 	const baseGrid = (rejected ? previousGrid(part, gridRecord) : undefined) ?? fileGrid
@@ -971,10 +973,7 @@ function* writeRow(w: StoryWriting, out: Out, node: Node, grid: readonly number[
 	const trPr = modelRow < 0 ? -1 : (part.rows.trPr[modelRow] ?? -1)
 	const tblPrEx = modelRow < 0 ? -1 : (part.rows.tblPrEx[modelRow] ?? -1)
 	const resolution = overrides.source
-	const props =
-		model === NO_SOURCE
-			? w.env.context.store.row(document, -1)
-			: sourceRowProps(part, w.env.context.store, model, resolution === "rejected")
+	const props = baseRowProps(part, w.env.context.store, node)
 
 	checkKeys(overrides, ROW_KEYS, "row")
 	checkStamp(overrides.ins)

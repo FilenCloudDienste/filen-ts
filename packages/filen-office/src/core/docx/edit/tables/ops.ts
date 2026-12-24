@@ -40,6 +40,8 @@ import {
 	cellOverrides,
 	ownItem,
 	previousGrid,
+	baseRowProps,
+	baseTableProps,
 	propertySource,
 	rowGrid,
 	rowOverrides,
@@ -1566,17 +1568,9 @@ function regrid(
 	return finish(caretIn(tr, cellPos(at.anchor.row, at.anchor.index) + 2))
 }
 
-// The table's preferred width (w:tblW) as an edit left it or the source has it.
+// The table's preferred width (w:tblW) as an edit left it or the source (or a copy) has it.
 function tableWidth(part: StoryPart, store: PropsStore, table: Node): { readonly value: number; readonly type: string } | undefined {
-	const overrides = tableOverrides(table)
-
-	if (overrides.width !== undefined) return overrides.width
-
-	const src = propertySource(part, table, Item.Table)
-
-	if (src === NO_SOURCE) return undefined
-
-	return sourceTableProps(part, store, src, overrides.source === "rejected").width
+	return tableOverrides(table).width ?? baseTableProps(part, store, table).width
 }
 
 // Grid column `index` to `twips`, the column right of it giving or taking the difference (a border drag);
@@ -2361,14 +2355,13 @@ export function distributeRows(
 	return patchRows(state, context, part, at, { height: { value: each, rule: "atLeast" } }, top, bottom)
 }
 
-// A row's own height (twips): an edit's, else its source's; undefined when as tall as its content.
+// A row's own height (twips): an edit's, else its source's (or a copy's); undefined when as tall as its content.
 function rowHeightOf(part: StoryPart, store: PropsStore, row: Node): number | undefined {
 	const overrides = rowOverrides(row)
 
 	if (overrides.height !== undefined) return overrides.height?.value
 
-	const source = propertySource(part, row, Item.Row)
-	const height = source === NO_SOURCE ? undefined : sourceRowProps(part, store, source, overrides.source === "rejected").height
+	const height = baseRowProps(part, store, row).height
 
 	return height === undefined || height.rule === "auto" || height.value <= 0 ? undefined : height.value
 }
@@ -2604,7 +2597,7 @@ export function splitTable(state: EditorState, context: DocxEditContext, part: S
 	const overrides = tableOverrides(table)
 	const src = propertySource(part, table, Item.Table)
 	const own = withoutKeys(overrides, ["change", "gridChange", "source", "from"])
-	const props = src === NO_SOURCE ? own : { ...own, from: src }
+	const props = src === NO_SOURCE ? own : { ...own, from: src, ...(overrides.source === undefined ? {} : { source: overrides.source }) }
 	const first = table.type.create({ ...table.attrs, end: NO_MARKERS }, Fragment.fromArray(above), table.marks)
 	const second = table.type.create(
 		{ ...table.attrs, src: NO_SOURCE, before: NO_MARKERS, props: Object.keys(props).length === 0 ? null : props },

@@ -21,7 +21,8 @@ export class DocxWriteError extends Error {
 }
 
 // Checks of the values the writer emits, against their ECMA-376 simple types: a value outside its type
-// refuses the save rather than reaching the file.
+// refuses the save rather than reaching the file. A paragraph's indents, spacing, border size and border space
+// may be a source's own (in a copy, or beside an edited value) and are written as read; commands check theirs.
 
 const INT32 = 2 ** 31
 
@@ -76,14 +77,15 @@ export function color(what: string, value: ColorAttrs | null, themes: ReadonlySe
 	optionalInteger(`${what} shade`, value.themeShade, 0, 255)
 }
 
-// CT_Ind: start/end are signed twips, hanging/firstLine unsigned twips, the *Chars forms decimal numbers.
+// CT_Ind: twips (hanging/firstLine unsigned, though a source may hold negative ones), the *Chars forms decimal
+// numbers.
 export function indent(value: IndentAttrs | null): void {
 	if (value === null) return
 
 	optionalInteger("w:ind start", value.start)
 	optionalInteger("w:ind end", value.end)
-	optionalInteger("w:ind hanging", value.hanging, 0)
-	optionalInteger("w:ind firstLine", value.firstLine, 0)
+	optionalInteger("w:ind hanging", value.hanging)
+	optionalInteger("w:ind firstLine", value.firstLine)
 	optionalInteger("w:ind startChars", value.startChars)
 	optionalInteger("w:ind endChars", value.endChars)
 	optionalInteger("w:ind hangingChars", value.hangingChars)
@@ -92,7 +94,8 @@ export function indent(value: IndentAttrs | null): void {
 
 const BORDER_SIDES = ["top", "start", "bottom", "end", "between", "bar"] as const
 
-// CT_PBdr: each side a CT_Border (ST_Border style, eighths of a point, 0-31 points of space, a colour).
+// CT_PBdr: each side a CT_Border (ST_Border style, eighths of a point, points of space, a colour). Size and space
+// are unsigned and the space 0-31 whole points, though a source may hold any number and an ODT translation fractions.
 export function paragraphBorders(value: ParagraphBordersProps | null): void {
 	if (value === null) return
 
@@ -102,8 +105,9 @@ export function paragraphBorders(value: ParagraphBordersProps | null): void {
 		if (border === undefined) continue
 
 		name(`w:pBdr ${side}`, border.style)
-		optionalInteger(`w:pBdr ${side} sz`, border.size, 0)
-		optionalInteger(`w:pBdr ${side} space`, border.space, 0, 31)
+		optionalInteger(`w:pBdr ${side} sz`, border.size)
+		if (border.space !== undefined && !Number.isFinite(border.space)) invalid(`w:pBdr ${side} space`, border.space)
+
 		color(
 			`w:pBdr ${side} color`,
 			{
@@ -143,12 +147,13 @@ export function shading(value: ShadingProps | null): void {
 
 const LINE_RULES: ReadonlySet<string> = new Set(["auto", "exact", "atLeast"])
 
-// CT_Spacing: before/after unsigned twips, line signed twips (240ths of a line for auto), *Lines decimal numbers.
+// CT_Spacing: before/after twips (unsigned, though a source may hold negative ones), line signed twips (240ths of a
+// line for auto), *Lines decimal numbers.
 export function spacing(value: SpacingAttrs | null): void {
 	if (value === null) return
 
-	optionalInteger("w:spacing before", value.before, 0)
-	optionalInteger("w:spacing after", value.after, 0)
+	optionalInteger("w:spacing before", value.before)
+	optionalInteger("w:spacing after", value.after)
 	optionalInteger("w:spacing beforeLines", value.beforeLines)
 	optionalInteger("w:spacing afterLines", value.afterLines)
 	optionalInteger("w:spacing line", value.line)

@@ -651,8 +651,9 @@ export interface SourceCopies {
 	readonly width: (node: Node, part: number) => number | undefined
 	// The property element of source item `item` of part `part` (a table's w:tblPr, a row's w:trPr, a cell's
 	// w:tcPr, a content control's w:sdtPr) as a copy into another part keeps it (its `copy`, a control's
-	// `properties`): without what the copy has of its own (tracked changes, its id, span and merge).
-	readonly properties: (kind: CopiedElement, item: number, part: number) => ElementData | undefined
+	// `properties`): without what the copy has of its own (tracked changes, its id, span and merge). `rejected`: as
+	// before the source's own tracked change.
+	readonly properties: (kind: CopiedElement, item: number, part: number, rejected: boolean) => ElementData | undefined
 	// What a new copy of paragraph `node` of part `part` keeps of it that no attribute holds (its `copy`).
 	readonly paragraph: (node: Node, part: number | undefined) => ParagraphCopy | undefined
 }
@@ -770,7 +771,7 @@ function freshNode(node: Node, keep?: KeptMarkers): Node | null {
 	if (type === nodes.sdt) attrs["state"] = copiedControl(node, keep)
 	if (type === nodes.table_cell && attrs["colwidth"] === null && foreignCopy(sourcePart(node, keep), keep)) {
 		const part = sourcePart(node, keep)
-		const width = part === undefined || node.attrs["src"] === NO_SOURCE ? undefined : keep?.copies?.width(node, part)
+		const width = part === undefined ? undefined : keep?.copies?.width(node, part)
 
 		if (width !== undefined) attrs["colwidth"] = width
 	}
@@ -797,19 +798,19 @@ function paragraphCopy(node: Node, keep: KeptMarkers | undefined, nodeMarks: rea
 }
 
 // The `props` of a copy of a table: no change record of its own (the original keeps it); a copy of a table of
-// the same part is modelled on it (its properties: w:tblBorders, w:tblLayout, ...), as rows and cells are; one
-// into another part keeps them as data (`copy`).
+// the same part is modelled on it (its properties: w:tblBorders, w:tblLayout, ..., as resolving the source's own
+// change left them), as rows and cells are; one into another part keeps them as data (`copy`).
 function copiedTableProps(table: Node, keep: KeptMarkers | undefined): Record<string, unknown> | null {
 	const value = (table.attrs["props"] ?? {}) as Record<string, unknown>
-	const { change: _change, gridChange: _grid, source: _source, from, ...props } = value
+	const { change: _change, gridChange: _grid, source, from, ...props } = value
 	const own = table.attrs["src"] as number
 	const model = typeof from === "number" ? from : own
 	const origin = sourcePart(table, keep)
 	let next: Record<string, unknown> = props
 
-	if (model !== NO_SOURCE && !foreignCopy(origin, keep)) next = { ...props, from: model }
+	if (model !== NO_SOURCE && !foreignCopy(origin, keep)) next = { ...props, from: model, ...(source === undefined ? {} : { source }) }
 	else if (model !== NO_SOURCE) {
-		const data = origin === undefined ? undefined : keep?.copies?.properties("table", model, origin)
+		const data = origin === undefined ? undefined : keep?.copies?.properties("table", model, origin, source === "rejected")
 
 		if (data !== undefined) next = { ...props, copy: data }
 	}
@@ -871,7 +872,7 @@ function copiedState(
 	if (typeof model !== "number" || keep?.target === undefined) return undefined
 	if (!foreignCopy(origin, keep)) return { ...state, copy: model, id }
 
-	const data = origin === undefined ? undefined : keep.copies?.properties("control", model, origin)
+	const data = origin === undefined ? undefined : keep.copies?.properties("control", model, origin, false)
 	const { copy: _copy, ...rest } = state ?? {}
 
 	return data === undefined ? undefined : { ...rest, properties: data, id }
@@ -904,8 +905,8 @@ function untracked(value: Readonly<Record<string, unknown>>): Record<string, unk
 // A copy of a source row or cell keeps its properties (w:trPr, w:tcPr: grid offsets, widths, heights, fill) as a
 // new row or cell modelled on the source one (its overrides' `from`, which the writer and the table map read),
 // with no tracked insertion or deletion of its own: its marks, or undefined for other nodes. A copy into another
-// part has no source in that part: it keeps its overrides, the properties its source had as data (`copy`) and
-// those of them the editor reads as overrides (SourceCopies.props).
+// part has no source in that part: it keeps its overrides, the properties its source had as data (`copy`, as
+// resolving the source's own change left them) and those of them the editor reads as overrides (SourceCopies.props).
 function modelledOn(node: Node, keep: KeptMarkers | undefined): readonly Mark[] | undefined {
 	const type = propsType(node)
 	const src = node.attrs["src"] as number | undefined
@@ -918,9 +919,9 @@ function modelledOn(node: Node, keep: KeptMarkers | undefined): readonly Mark[] 
 
 	if (foreignCopy(origin, keep)) {
 		const part = from === NO_SOURCE ? undefined : origin
-		const { from: _from, ...own } = rest
-		const data =
-			part === undefined ? undefined : keep?.copies?.properties(type === docxSchema.marks.row_props ? "row" : "cell", from, part)
+		const { from: _from, source, ...own } = rest
+		const kind = type === docxSchema.marks.row_props ? "row" : "cell"
+		const data = part === undefined ? undefined : keep?.copies?.properties(kind, from, part, source === "rejected")
 		const read = part === undefined ? undefined : keep?.copies?.props(node, part)
 		// The data holds a cell's fill and alignment as they are (a theme fill too).
 		const { shading: _shading, vAlign: _vAlign, ...structural } = read ?? {}

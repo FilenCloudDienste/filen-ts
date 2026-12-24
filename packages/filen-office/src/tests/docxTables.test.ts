@@ -1129,6 +1129,199 @@ describe("table commands", () => {
 		expect(xml.match(/w:fill="DDDDDD" w:themeFill="accent1" w:themeFillTint="33"\/><w:vAlign w:val="center"\/>/g)).toHaveLength(7)
 	})
 
+	describe("edits of a copy of another part's table", () => {
+		const ROW = '<w:cantSplit/><w:trHeight w:val="700"/><w:tblHeader/>'
+		const cells = (...texts: string[]): string[] => texts.map(text => tc(text, W(3000)))
+
+		// `table`, the body's first block once `edit` ran, pasted into the header, the selection in x1, and the header
+		// as saved.
+		async function pasted(
+			table: string,
+			edit: (body: DocxEditorSession) => void = () => undefined
+		): Promise<{ header: DocxEditorSession; save: () => Promise<string> }> {
+			const opened = await openSpec({
+				body: table + p("End") + '<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+				headers: { rIdH: p("Head") }
+			})
+			const story = opened.context.model.stories.find(entry => entry.kind === "header")
+
+			if (story === undefined) throw new Error("no header")
+
+			const body = new DocxEditorSession(opened.context)
+			const header = new DocxEditorSession(opened.context, { story })
+
+			edit(body)
+
+			const copied = body.state.doc.slice(0, body.state.doc.child(0).nodeSize)
+
+			header.dispatch(header.state.tr.setSelection(TextSelection.create(header.state.doc, textPos(header.state.doc, "Head"))))
+			header.dispatch(
+				header.state.tr.replaceSelection(
+					freshSlice(copied, sourceCopies(opened.context), body.story.part.index, header.story.part.index)
+				)
+			)
+			select(header, "x1")
+
+			return {
+				header,
+				save: async () =>
+					partXml(
+						(await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [body, header] })).bytes as Uint8Array,
+						"word/header1.xml"
+					)
+			}
+		}
+
+		it("takes the row properties it was copied with off", async () => {
+			const { header, save } = await pasted(tbl([3000, 3000], [tr(cells("x1", "y1"), ROW), tr(cells("x2", "y2"))]))
+
+			expect(header.snapshot().context.table).toMatchObject({
+				headerRow: true,
+				rowHeight: 700,
+				rowHeightRule: "atLeast",
+				rowBreaks: false
+			})
+			expect(await save()).toContain(`<w:trPr>${ROW}</w:trPr>`)
+
+			for (const command of [
+				{ type: "table.row.header" },
+				{ type: "table.row.height", twips: 0, rule: "auto" },
+				{ type: "table.row.allowBreak", allow: true }
+			] as DocxEditorCommand[])
+				expect(header.execute(command), command.type).toBe(true)
+
+			expect(header.snapshot().context.table).toMatchObject({
+				headerRow: false,
+				rowHeight: 0,
+				rowHeightRule: "auto",
+				rowBreaks: true
+			})
+			expect(await save()).not.toMatch(/<w:trPr>/)
+		})
+
+		it("records the row properties it was copied with while tracking", async () => {
+			const { header, save } = await pasted(tbl([3000], [tr(cells("x1"), ROW), tr(cells("x2"))]))
+
+			header.context.review.tracking = true
+			header.context.identity.author = "Ann Author"
+
+			for (const command of [
+				{ type: "table.row.header" },
+				{ type: "table.row.height", twips: 0, rule: "auto" },
+				{ type: "table.row.allowBreak", allow: true }
+			] as DocxEditorCommand[])
+				expect(header.execute(command), command.type).toBe(true)
+
+			expect(await save()).toMatch(
+				/<w:trPr><w:trPrChange [^>]*><w:trPr><w:cantSplit\/><w:trHeight w:val="700"\/><w:tblHeader\/><\/w:trPr><\/w:trPrChange><\/w:trPr>/
+			)
+		})
+
+		it("reads a copied switch that is off as off", async () => {
+			const { header } = await pasted(
+				tbl(
+					[3000],
+					[tr(cells("x1"), '<w:cantSplit w:val="0"/><w:trHeight w:val="700" w:hRule="auto"/><w:tblHeader w:val="false"/>')]
+				)
+			)
+
+			expect(header.snapshot().context.table).toMatchObject({
+				headerRow: false,
+				rowHeight: 0,
+				rowHeightRule: "auto",
+				rowBreaks: true
+			})
+		})
+
+		it("writes a copied switch that is on without a value, one that is off not at all", async () => {
+			const { header, save } = await pasted(
+				tbl(
+					[3000],
+					[
+						tr(
+							[tc("x1", `${W(3000)}<w:noWrap w:val="on"/><w:hideMark w:val="0"/>`)],
+							'<w:cantSplit w:val="1"/><w:tblHeader w:val="true"/><w:hidden w:val="false"/>'
+						)
+					]
+				)
+			)
+			const rowProps = "<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>"
+			const cellProps = `<w:tcPr>${W(3000)}<w:noWrap/></w:tcPr>`
+
+			for (const rows of [1, 2]) {
+				const xml = await save()
+
+				expect(xml.match(/<w:trPr>.*?<\/w:trPr>/g)).toEqual(Array(rows).fill(rowProps))
+				expect(xml.match(/<w:tcPr>.*?<\/w:tcPr>/g)).toEqual(Array(rows).fill(cellProps))
+
+				// A row modelled on the copy too.
+				if (rows === 1) expect(header.execute({ type: "table.row.insertBelow" })).toBe(true)
+			}
+		})
+
+		it("keeps the cell widths and row offsets of a copy of a copy", async () => {
+			const table = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="500"/><w:gridCol w:w="3000"/><w:gridCol w:w="700"/></w:tblGrid>${tr(cells("x1"), '<w:gridBefore w:val="1"/><w:gridAfter w:val="1"/><w:tblHeader/>')}</w:tbl>`
+			const { header, save } = await pasted(table, body => {
+				const { doc } = body.state
+				const size = doc.child(0).nodeSize
+				const part = body.story.part.index
+
+				expect(
+					body.dispatch(
+						body.state.tr.replaceWith(0, size, freshSlice(doc.slice(0, size), sourceCopies(body.context), part, part).content)
+					)
+				).toBe(true)
+			})
+
+			expect(header.snapshot().context.table?.headerRow).toBe(true)
+
+			const xml = await save()
+
+			expect(xml).toContain('<w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/><w:tblHeader/></w:trPr>')
+			expect(xml).toContain(`<w:tcPr>${W(3000)}</w:tcPr>`)
+		})
+
+		it("leaves cells sized by their content so", async () => {
+			const { save } = await pasted(tbl([3000, 3000], [tr(cells("x1", "y1"))]), body => {
+				select(body, "x1")
+				expect(body.execute({ type: "table.autoFit", mode: "contents" })).toBe(true)
+			})
+
+			expect((await save()).match(/<w:tcW [^>]*>/g)).toEqual(Array(2).fill('<w:tcW w:w="0" w:type="auto"/>'))
+		})
+
+		it("shares the heights rows were copied with out over them", async () => {
+			const height = (twips: number): string => `<w:trHeight w:val="${twips}"/>`
+			const { header, save } = await pasted(tbl([3000], [tr(cells("x1"), height(700)), tr(cells("x2"), height(300))]))
+
+			expect(header.execute({ type: "table.distributeRows" })).toBe(true)
+			expect((await save()).match(/<w:trHeight w:val="500"\/>/g)).toHaveLength(2)
+		})
+
+		it("changes its width with its columns only", async () => {
+			const table = (width: string): string => tbl([3000, 3000], [tr(cells("x1", "y1"))], `<w:tblW ${width}/>`)
+
+			// A width that is not the columns' stays as it is in a copy nobody resized.
+			for (const width of ['w:w="5000" w:type="dxa"', 'w:w="2500" w:type="pct"'])
+				expect(await (await pasted(table(width))).save()).toContain(`<w:tblW ${width}/>`)
+
+			for (const [width, resized] of [
+				['w:w="5000" w:type="dxa"', 'w:w="9000" w:type="dxa"'],
+				['w:w="2500" w:type="pct"', 'w:w="3750" w:type="pct"'],
+				['w:w="0" w:type="auto"', 'w:w="0" w:type="auto"']
+			] as const) {
+				const { header, save } = await pasted(table(width))
+
+				expect(header.execute({ type: "table.column.width", index: 1, twips: 6000 })).toBe(true)
+
+				const xml = await save()
+
+				expect(xml).toContain(`<w:tblW ${resized}/>`)
+				expect(xml).toContain('<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="6000"/></w:tblGrid>')
+			}
+		})
+	})
+
 	it("has the fuzz's tracked table commands leave the track switch as it was", async () => {
 		const session = new DocxEditorSession((await openBytes(docx(GRID3))).context)
 		const op = tableOps.find(entry => entry.name === "tableTracked")

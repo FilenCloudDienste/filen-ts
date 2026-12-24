@@ -901,6 +901,52 @@ describe("docx editing invariants", () => {
 		})
 	}
 
+	it.each([
+		["w:ind", '<w:ind w:left="360" w:hanging="-360"/>', { type: "paragraph.indent", start: 720 }, 'w:hanging="-360"'],
+		["w:ind", '<w:ind w:left="360" w:firstLine="-360"/>', { type: "paragraph.indent", start: 720 }, 'w:firstLine="-360"'],
+		["w:spacing", '<w:spacing w:before="-20" w:after="100"/>', { type: "paragraph.spacing", after: 200 }, 'w:before="-20"'],
+		["w:spacing", '<w:spacing w:before="100" w:after="-20"/>', { type: "paragraph.spacing", before: 200 }, 'w:after="-20"'],
+		[
+			"w:pBdr",
+			'<w:pBdr><w:top w:val="single" w:sz="4" w:space="40" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:space="40" w:color="000000"/></w:pBdr>',
+			{ type: "paragraph.borders", bottom: null },
+			'<w:top w:val="single" w:sz="4" w:space="40" w:color="000000"/>'
+		],
+		[
+			"w:pBdr",
+			'<w:pBdr><w:top w:val="single" w:sz="4" w:space="-4" w:color="000000"/><w:bottom w:val="single" w:sz="4" w:space="-4" w:color="000000"/></w:pBdr>',
+			{ type: "paragraph.borders", bottom: null },
+			'<w:top w:val="single" w:sz="4" w:space="-4" w:color="000000"/>'
+		],
+		[
+			"w:pBdr",
+			'<w:pBdr><w:top w:val="single" w:sz="-4" w:space="1" w:color="000000"/><w:bottom w:val="single" w:sz="-4" w:space="1" w:color="000000"/></w:pBdr>',
+			{ type: "paragraph.borders", bottom: null },
+			'<w:top w:val="single" w:sz="-4" w:space="1" w:color="000000"/>'
+		]
+	] as const)(
+		"saves a source's own %s values outside their schema type in a copy and beside an edited one: %s",
+		async (_, pPr, command, kept) => {
+			const opened = await openSpec({ body: `<w:p><w:pPr>${pPr}</w:pPr><w:r><w:t>Own</w:t></w:r></w:p>${p("End")}` })
+			const save = async (session: DocxEditorSession): Promise<string> => {
+				const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [session] })
+
+				return new TextDecoder().decode(unzipSync(result.bytes as Uint8Array)["word/document.xml"])
+			}
+			const session = new DocxEditorSession(opened.context)
+			const size = session.state.doc.child(0).nodeSize
+			const part = session.story.part.index
+			const copied = freshSlice(session.state.doc.slice(0, size), sourceCopies(opened.context), part, part)
+
+			expect(session.dispatch(session.state.tr.replace(size, size, copied))).toBe(true)
+			expect((await save(session)).split(kept)).toHaveLength(3)
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 2)))
+			expect(session.execute(command)).toBe(true)
+			expect((await save(session)).split(kept)).toHaveLength(3)
+		}
+	)
+
 	it("models a table converted into a note of the other kind on its own properties, not on that part's table", async () => {
 		const table = (color: string, fill: string): string =>
 			`<w:tbl><w:tblPr><w:tblW w:w="6000" w:type="dxa"/><w:tblBorders><w:top w:val="double" w:sz="4" w:space="0" w:color="${color}"/></w:tblBorders></w:tblPr>` +
