@@ -10,7 +10,7 @@ import type { DriveItem } from "@/features/drive/lib/item"
 // The header's favorite star (shown where the menu offers Favorite, toggling in place and following a toggle made
 // elsewhere) and its position among the paged files.
 
-const harness = vi.hoisted(() => ({ toggled: [] as string[] }))
+const harness = vi.hoisted(() => ({ toggled: [] as string[], narrow: false }))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() } }))
@@ -20,6 +20,7 @@ vi.mock("@tanstack/react-router", () => ({
 	useRouterState: () => "/drive"
 }))
 vi.mock("@/lib/useIsOnline", () => ({ useIsOnline: () => true }))
+vi.mock("@/features/shell/hooks/useIsNarrowViewport", () => ({ useIsNarrowViewport: () => harness.narrow }))
 vi.mock("@/features/presentation/components/presentationViewer", () => ({ PresentationViewer: () => null }))
 vi.mock("@/features/drive/lib/favorite", async () => {
 	const { withFavorited } = await vi.importActual<typeof import("@/features/drive/lib/item")>("@/features/drive/lib/item")
@@ -44,7 +45,7 @@ registerAllActions()
 
 const UUID: File["uuid"] = "11111111-1111-1111-1111-111111111111"
 
-function deck(uuid: File["uuid"] = UUID): DriveItem {
+function deck(uuid: File["uuid"] = UUID, name = "deck.pptx"): DriveItem {
 	return narrowItem({
 		uuid,
 		stableUUID: undefined,
@@ -59,7 +60,7 @@ function deck(uuid: File["uuid"] = UUID): DriveItem {
 		meta: {
 			type: "decoded",
 			data: {
-				name: "deck.pptx",
+				name,
 				mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 				modified: 1_700_000_000_000n,
 				size: 1_024n,
@@ -73,6 +74,7 @@ function deck(uuid: File["uuid"] = UUID): DriveItem {
 afterEach(() => {
 	cleanup()
 	harness.toggled = []
+	harness.narrow = false
 })
 
 function shown(variant: "drive" | "sharedIn", items: DriveItem[] = [deck()], index = 0): void {
@@ -129,6 +131,22 @@ describe("PreviewOverlay — favorite star", () => {
 		shown("drive")
 		await screen.findByRole("button", { name: "Favorite" })
 		expect(screen.queryByText(/\d+ \/ \d+/)).toBeNull()
+	})
+
+	it("keeps a shorter end of a long name in view where the header is narrow", async () => {
+		const tail = async (): Promise<string | null | undefined> => {
+			shown("drive", [deck(UUID, "Quarterly results of the northern region.pptx")])
+
+			const title = await screen.findByRole("heading", { name: "Quarterly results of the northern region.pptx" })
+
+			return [...title.querySelectorAll('[aria-hidden="true"]')].at(-1)?.textContent
+		}
+
+		expect(await tail()).toBe("hern region.pptx")
+
+		cleanup()
+		harness.narrow = true
+		expect(await tail()).toBe("ion.pptx")
 	})
 
 	it("is not offered where the menu offers no Favorite", async () => {

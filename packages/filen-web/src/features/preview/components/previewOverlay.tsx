@@ -27,7 +27,6 @@ import {
 	isTextCategory,
 	ownsWritableFile,
 	SaveRefusedError,
-	type PresentationSaveEdits,
 	type PresentationSaveSource
 } from "@/features/drive/lib/previewSave.logic"
 import { followClipboardItem } from "@/features/drive/lib/clipboardSync"
@@ -79,6 +78,7 @@ import {
 	editedCopySuffix,
 	imageSaveLabelKey,
 	saveFormat,
+	savesInViewer,
 	slotEditable,
 	slotPin,
 	type SlotPin,
@@ -94,7 +94,7 @@ import {
 } from "@/features/preview/components/previewOverlay.logic"
 import { IMAGE_EDITOR_ACTIONS, PREVIEW_OVERLAY_ACTIONS, type PreviewOverlayAction } from "@/features/preview/lib/keymap"
 import { imageOverlayKey } from "@/features/preview/imageEdit/lib/keys"
-import { isImeKeydown, matchesCombo } from "@filen/shared/keymap"
+import { combosOverlap, isImeKeydown, matchesCombo } from "@filen/shared/keymap"
 import { comboFor, isRecordingCombo, useBindings, type ActionDef } from "@/lib/keymap/registry"
 import { bindingOf } from "@/lib/keymap/bindingOf"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
@@ -113,7 +113,7 @@ import { reconcilePreviewSources, subscribePreviewReconcile, type PreviewReconci
 import { usePreviewRemoteChanges, type PreviewEdits } from "@/features/preview/hooks/usePreviewRemoteChanges"
 import { usePreviewItemMenu } from "@/features/preview/hooks/usePreviewItemMenu"
 import { usePreviewDismissal } from "@/features/preview/hooks/usePreviewDismissal"
-import { usePreviewSave } from "@/features/preview/hooks/usePreviewSave"
+import { usePreviewSave, type PreviewSaveEdits } from "@/features/preview/hooks/usePreviewSave"
 import { usePreviewEditSessions } from "@/features/preview/hooks/usePreviewEditSessions"
 import { usePreviewPagerFocus } from "@/features/preview/hooks/usePreviewPagerFocus"
 import { RemoteChangeDialog } from "@/features/preview/components/remoteChangeDialog"
@@ -131,6 +131,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { dialogLayerOf, isAnyMenuOpen, isOverlayOpenBesides } from "@/lib/keymap/dialogGuard"
 import { PreviewAssistantPane } from "@/features/assistant/components/assistantPanel"
 import { PreviewAssistantToggle } from "@/features/assistant/components/assistantToggle"
+import { useIsNarrowViewport } from "@/features/shell/hooks/useIsNarrowViewport"
 import { isDesktopApp, type WindowLayerSurface } from "@/lib/desktop"
 import { useWindowLayer } from "@/lib/useWindowLayer"
 import { useCoverBackgroundOnceShown } from "@/lib/coveredBackground"
@@ -139,6 +140,8 @@ const IS_MAC = isMacPlatform()
 
 const VIEW_SURFACE: WindowLayerSurface = { background: "--background", dark: false }
 const EDIT_SURFACE: WindowLayerSurface = { background: "--canvas", dark: true }
+// saveFormat of a PowerPoint 97–2003 deck.
+const LEGACY_DECK_FORMAT = "presentation:ppt"
 // The two actions an Escape the dialog dismisses on may be: closing, and leaving the image editor.
 const CLOSE: ActionDef | undefined = PREVIEW_OVERLAY_ACTIONS.find(def => def.id === "preview.close")
 const IMAGE_CANCEL: ActionDef | undefined = IMAGE_EDITOR_ACTIONS.find(def => def.id === "preview.imageCancel")
@@ -654,6 +657,7 @@ export function PreviewOverlay({
 	function exitImageEdit(): void {
 		setEditState(null)
 		dropPreviewBuffer(contentRef)
+		remote.editsGone()
 	}
 
 	// The header's Cancel, Escape and Back in edit mode: asks first over unsaved edits.
@@ -694,6 +698,7 @@ export function PreviewOverlay({
 	function exitVideoEdit(): void {
 		videoMode.exit()
 		dropPreviewBuffer(contentRef)
+		remote.editsGone()
 	}
 
 	// The editor's Cancel, Escape and Back: asks first over unsaved edits; never while an export runs in the editor
@@ -705,12 +710,20 @@ export function PreviewOverlay({
 	}
 
 	// A video export started from the slot on screen: what it saved is shown (a new version) or noted (a copy) when it
-	// ends, wherever the user is by then, and versions saved elsewhere meanwhile are judged against it.
+	// ends, wherever the user is by then. Versions saved elsewhere meanwhile are held for an in-place export only: a copy
+	// makes no version of the slot's file.
 	function videoSaveStarted(target: VideoSaveTarget): (saved: DriveItem | null) => void {
 		const item = driveItem
 		const frozenUuid = rawDriveItem?.data.uuid
 
-		remote.saveStarted()
+		// The editor is only open on a file.
+		if (item === undefined || frozenUuid === undefined) {
+			return () => undefined
+		}
+
+		if (target === "inPlace") {
+			remote.saveStarted(frozenUuid)
+		}
 
 		return saved => {
 			if (!mountedRef.current) {
@@ -723,22 +736,18 @@ export function PreviewOverlay({
 		}
 	}
 
-	function videoSaveSettled(
-		saved: DriveItem | null,
-		target: VideoSaveTarget,
-		item: DriveItem | undefined,
-		frozenUuid: string | undefined
-	): void {
-		if (saved === null || item === undefined || frozenUuid === undefined) {
-			remote.saveSettled(null)
+	function videoSaveSettled(saved: DriveItem | null, target: VideoSaveTarget, item: DriveItem, frozenUuid: string): void {
+		if (target === "copy") {
+			if (saved !== null) {
+				recordOwnSave(saved.data.uuid)
+				splicePhotoSave(item.data.uuid, saved, "beside")
+			}
 
 			return
 		}
 
-		if (target === "copy") {
-			recordOwnSave(saved.data.uuid)
-			splicePhotoSave(item.data.uuid, saved, "beside")
-			remote.saveSettled(null)
+		if (saved === null) {
+			remote.saveSettled(null, frozenUuid)
 
 			return
 		}
@@ -746,7 +755,7 @@ export function PreviewOverlay({
 		commitSaved(frozenUuid, saved, true)
 		followClipboardItem(saved, item.data.uuid)
 		splicePhotoSave(item.data.uuid, saved, "replace")
-		remote.saveSettled(saved)
+		remote.saveSettled(saved, frozenUuid)
 	}
 
 	// A still of the video beside it, named as an edited copy ("clip (edited).jpg").
@@ -862,10 +871,7 @@ export function PreviewOverlay({
 	// What a save uploads, and for a spreadsheet the call that marks that version saved once it landed; for a deck,
 	// the save its session streams; for text, the encoding the bytes are in. Text its encoding cannot hold is refused:
 	// with `explain` the editor's dialog says why (silently here), else the refusal carries the reason.
-	async function readSaveEdits(
-		auto: boolean,
-		explain: boolean
-	): Promise<{ bytes: Uint8Array; commit: (() => void) | null; encoding?: string } | PresentationSaveEdits | null> {
+	async function readSaveEdits(auto: boolean, explain: boolean): Promise<PreviewSaveEdits | null> {
 		if (presentationRef.current !== null) {
 			return await presentationRef.current({ auto })
 		}
@@ -1031,9 +1037,12 @@ export function PreviewOverlay({
 	const bindings = useBindings()
 	const menuTriggerRef = useRef<HTMLButtonElement | null>(null)
 
-	// Mod+S downloads a file that cannot be edited, as the listings' key does; an editable one (and the image editor) is
-	// preview.save's. Taken in this layer only, never under a dialog over it, and always kept from the browser's Save
-	// Page As, as the save is.
+	const saveKeySaves = savesInViewer(editable, pin?.category)
+
+	// Mod+S downloads a file, as the listings' key does, unless it saves: a file edited in the viewer, a legacy deck (its
+	// save writes a .pptx) and an open editor are preview.save's. A Download key of its own downloads those files too.
+	// Taken in this layer only, never under a dialog over it, and always kept from the browser's Save Page As, as the
+	// save is.
 	useAction(
 		"preview.download",
 		keyboardEvent => {
@@ -1046,11 +1055,12 @@ export function PreviewOverlay({
 
 			keyboardEvent.preventDefault()
 
-			// A legacy deck's save key saves it as .pptx instead (preview.save); any other Download key still downloads it.
 			if (
-				editable ||
 				anyEditing ||
-				(legacySaveRef.current !== null && matchesCombo(keyboardEvent, comboFor("preview.save"), isMacPlatform())) ||
+				enteringEdit ||
+				videoMode.entering ||
+				((saveKeySaves || legacySaveRef.current !== null) &&
+					matchesCombo(keyboardEvent, comboFor("preview.save"), isMacPlatform())) ||
 				keyboardEvent.repeat ||
 				isAnyMenuOpen() ||
 				driveItem === undefined ||
@@ -1063,7 +1073,7 @@ export function PreviewOverlay({
 			void startDownloads([driveItem])
 		},
 		IN_EDITORS_AND_FIELDS,
-		[editable, anyEditing, driveItem, downloadable, variant]
+		[saveKeySaves, anyEditing, enteringEdit, videoMode.entering, driveItem, downloadable, variant]
 	)
 
 	// Opens the file made for the slot mounted as `mount`, as things stand once it is ready. Edits or a save begun while
@@ -1381,6 +1391,10 @@ export function PreviewOverlay({
 				void startDownloads([driveItem])
 			}
 		: null
+	// Named on the button only where it downloads: not while it is the save key of a file it saves (preview.download above).
+	const downloadKeySaves =
+		(saveKeySaves || (pin?.format === LEGACY_DECK_FORMAT && canSaveCopyBeside(driveItem, variant))) &&
+		combosOverlap(bindings["preview.save"] ?? "", bindings["preview.download"] ?? "", IS_MAC)
 	// The header's star, where the menu offers Favorite/Unfavorite. Its state is the slot's own override, so a toggle
 	// shows at once.
 	const favoriteEntry = isLinkedEmbedItem(driveItem)
@@ -1541,7 +1555,7 @@ export function PreviewOverlay({
 										</TooltipIconButton>
 									) : null}
 									{items.length > 1 ? (
-										<span className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums">
+										<span className="shrink-0 px-1 text-xs text-muted-foreground tabular-nums max-sm:sr-only">
 											{t("previewPosition", { current: index + 1, total: items.length })}
 										</span>
 									) : null}
@@ -1578,8 +1592,10 @@ export function PreviewOverlay({
 											<PlayIcon />
 										</TooltipIconButton>
 									) : null}
+									{/* At phone width in the ⋯ menu only, the position for assistive tech only: the name needs the room. */}
 									{favoriteEntry !== undefined ? (
 										<TooltipIconButton
+											className="max-sm:hidden"
 											label={t(
 												driveItem.data.favorited ? "drive:driveActionUnfavorite" : "drive:driveActionFavorite"
 											)}
@@ -1596,7 +1612,7 @@ export function PreviewOverlay({
 									{download !== null ? (
 										<TooltipIconButton
 											label={t("previewDownloadAction")}
-											shortcut={<Kbd action="preview.download" />}
+											shortcut={downloadKeySaves ? undefined : <Kbd action="preview.download" />}
 											onClick={download}
 										>
 											<DownloadIcon />
@@ -1896,13 +1912,16 @@ export function PreviewOverlay({
 
 // Middle-ish ellipsis for a long filename: the head truncates with a CSS ellipsis while the tail
 // (typically the extension) always stays visible, rather than the browser's default end-truncation
-// swallowing it. Also carries the dialog's required accessible title.
+// swallowing it. Also carries the dialog's required accessible title. A narrow header has room for a
+// shorter tail only; whatever still does not fit is clipped, never drawn over the buttons.
 function PreviewName({ name }: { name: string }) {
+	const narrow = useIsNarrowViewport()
+
 	return (
-		<DialogPrimitive.Title className="flex min-w-0 flex-1 font-heading text-sm font-medium">
+		<DialogPrimitive.Title className="flex min-w-0 flex-1 overflow-hidden font-heading text-sm font-medium">
 			<SplitTitle
 				text={name}
-				tailLength={16}
+				tailLength={narrow ? 8 : 16}
 			/>
 		</DialogPrimitive.Title>
 	)

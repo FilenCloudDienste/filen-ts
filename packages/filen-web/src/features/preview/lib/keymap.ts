@@ -83,9 +83,9 @@ export const COMIC_VIEWER_ACTIONS: readonly Def<ComicViewerAction>[] = [
 
 // The preview overlay's own keys, for the file on screen (previewOverlay.tsx): paging between the files, closing, and
 // the header's download and item menu, with Finder's and Explorer's keys for those: F2 renames, Delete (Cmd+Backspace
-// on a Mac) trashes, Alt+Enter (Cmd+I on a Mac) shows the info, Shift+F10 opens the menu. Mod+S downloads a file that
-// cannot be edited, as in the listings; one that can is saved (preview.save). Off a Mac the desktop app also closes the
-// preview on Ctrl+W, which no window menu takes there.
+// on a Mac) trashes, Alt+Enter (Cmd+I on a Mac) shows the info, Shift+F10 opens the menu. Mod+S downloads the file, as in
+// the listings, unless preview.save saves it on that key (a file edited in the viewer, an open editor). Off a Mac the
+// desktop app also closes the preview on Ctrl+W, which no window menu takes there.
 export type PreviewOverlayAction =
 	| "preview.prev"
 	| "preview.next"

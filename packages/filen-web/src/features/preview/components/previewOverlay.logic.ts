@@ -344,6 +344,12 @@ export function slotPin(item: DriveItem, variant: DriveVariant, asText: boolean,
 	return { category: previewType(item), format: saveFormat(item), editable: slotEditable(item, variant, pdfEditMaxBytes) }
 }
 
+// Whether preview.save saves the file on screen: one edited in the viewer itself. A picture or a video is only viewed
+// there; its editor saves it.
+export function savesInViewer(editable: boolean, category: PreviewCategory | undefined): boolean {
+	return editable && category !== "image" && category !== "video"
+}
+
 // What remounts the body. A spreadsheet, and a Word document opened for editing, follow their document (see
 // documentKeys), so the user's own save keeps the editor; every other viewer follows the version shown, and a
 // saved text file reopens on what was uploaded. By the pinned renderer, so a rename never remounts.

@@ -89,12 +89,32 @@ interface SlotIndex {
 	byStable: Map<string, number>
 }
 
-// A trash, delete or move that reached the file on screen while the overlay's own save was in flight.
-// `hostKnows`: the pager heard of it too (a socket event), and drops a slot it knows by that uuid itself.
+// A trash, delete or move that reached the edited file on screen while the overlay's own save was in flight. The pager
+// dropped nothing for it: it keeps the slot holding unsaved edits (previewProtectedUuid).
 interface HeldLeaving {
 	uuid: string
 	moved: DriveItem | null
-	hostKnows: boolean
+}
+
+// A slot whose file is being saved: the saves in flight (two can overlap), what each that settled made, and what
+// arrived about the file meanwhile, judged once the last one settles. `editsGone`: the editor that held the edits closed
+// since (a copy landed, a discard).
+interface SlotSaves {
+	inFlight: number
+	landed: DriveItem[]
+	held: PreviewRevision[]
+	heldLeaving: HeldLeaving[]
+	editsGone: boolean
+}
+
+// What the user kept their edits over: another version of the file (`theirs`, as it stands since), or its deletion. `over`
+// is the uuid the slot showed then: once it shows another file (a save, a newer version), or that one is the file's
+// current version again (forgetKeptOver), this no longer applies. `gone`:
+// what the slot would go on to show was trashed or deleted.
+interface KeptMine {
+	over: string
+	theirs: DriveItem | null
+	gone: boolean
 }
 
 // Everything the socket-driven handlers below reach, all of it stable across renders: they run from a
@@ -103,15 +123,12 @@ interface RemoteChangeContext {
 	latest: RefObject<OverlaySnapshot>
 	savedRef: RefObject<ReadonlyMap<string, DriveItem>>
 	slots: RefObject<SlotIndex | null>
-	// Per slot, the revision the user chose to keep their edits over, so it is not asked about twice.
-	keptOver: RefObject<Map<string, string>>
-	// The overlay's own saves in flight (an export can carry on in the background while another file saves).
-	saving: RefObject<number>
-	held: RefObject<PreviewRevision[]>
-	heldLeaving: RefObject<HeldLeaving[]>
-	// Slots (frozen uuid → the gone file's uuid) kept on screen for their unsaved edits: the pager, which
-	// skipped removing them while dirty, drops them once the user leaves them.
-	keptGone: RefObject<Map<string, string>>
+	// Per slot (frozen uuid), what the user kept their edits over, so it is not asked about twice, and is applied once the
+	// edits are gone (answerKept).
+	kept: RefObject<Map<string, KeptMine>>
+	// The overlay's own saves in flight, per slot (frozen uuid): an export can carry on in the background while the user
+	// goes on to other files, whose changes never wait for it.
+	saves: RefObject<Map<string, SlotSaves>>
 	// Displayed uuids this overlay is trashing or deleting, moving, or restoring a version of: their echoes
 	// are the user's own doing, never a change made elsewhere.
 	ownChanges: RefObject<Map<string, OwnChangeKind>>
@@ -192,6 +209,16 @@ function revisedSlot(ctx: RemoteChangeContext, revision: PreviewRevision): numbe
 	})
 }
 
+// The version `uuid` is current: what the user kept their edits over it for is not, any more. A version restore puts the
+// version's own uuid back, which a slot that moved on meanwhile would else show the outdated answer for.
+function forgetKeptOver(ctx: RemoteChangeContext, uuid: string): void {
+	for (const [frozenUuid, kept] of ctx.kept.current) {
+		if (kept.over === uuid) {
+			ctx.kept.current.delete(frozenUuid)
+		}
+	}
+}
+
 // `sourceIndex`: the slot, when the caller already matched it.
 function handleRevision(
 	ctx: RemoteChangeContext,
@@ -202,18 +229,22 @@ function handleRevision(
 	const latest = ctx.latest.current
 	const slot = sourceIndex === undefined ? null : displayedOf(ctx, latest.items[sourceIndex])
 
+	// Also when no slot takes it: the one showing that version already needs no telling.
+	forgetKeptOver(ctx, revision.item.data.uuid)
+
 	if (slot === null) {
 		return
 	}
 
+	const saves = ctx.saves.current.get(slot.frozenUuid)
 	// A version the user restored here is shown unannounced; over unsaved edits it still asks, as
 	// taking it would drop them.
 	const ownRestore = revision.previousUuid !== undefined && takeOwnChange(ctx, revision.previousUuid, "restore")
 	const decision = decideRevision({
 		current: sourceIndex === latest.index,
 		dirty: isDirty(),
-		saving: ctx.saving.current > 0,
-		keptOver: ctx.keptOver.current.get(slot.frozenUuid),
+		saving: saves !== undefined,
+		keptOver: ctx.kept.current.get(slot.frozenUuid)?.theirs?.data.uuid,
 		revisionUuid: revision.item.data.uuid
 	})
 
@@ -221,7 +252,7 @@ function handleRevision(
 		case "ignore":
 			return
 		case "hold":
-			ctx.held.current.push(revision)
+			saves?.held.push(revision)
 
 			return
 		case "ask":
@@ -242,8 +273,10 @@ function handleRevision(
 
 // A trash, delete or move of a file the preview shows. The pager drops such a slot itself, except the one
 // holding unsaved edits (previewProtectedUuid), and a slot whose uuid a save here rotated, which it knows
-// by its frozen uuid only; `hostKnows` false (found gone after a reconnect) means it dropped nothing.
-function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem | null, hostKnows: boolean): void {
+// by its frozen uuid only; `hostKnows` false (found gone after a reconnect, or held during a save) means it
+// dropped nothing. `editorOpen`: the slot's editor still holds what it held, even if that reads clean (undone,
+// or a cell entry on its way into the session), so the slot is not dropped while on screen.
+function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem | null, hostKnows: boolean, editorOpen = false): void {
 	const latest = ctx.latest.current
 	const sourceIndex = slotIndex(ctx).byUuid.get(uuid)
 	const slot = sourceIndex === undefined ? null : displayedOf(ctx, latest.items[sourceIndex])
@@ -252,12 +285,14 @@ function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem 
 		return
 	}
 
-	const edited = sourceIndex === latest.index && isDirty()
+	const dirty = isDirty()
+	const edited = sourceIndex === latest.index && (dirty || editorOpen)
+	const saves = ctx.saves.current.get(slot.frozenUuid)
 
 	// Judged once the save settles: a save that lands made a new file there, and one that failed still
 	// holds the edits this asks about. Asking now would let a Discard drop the slot under the upload.
-	if (edited && ctx.saving.current > 0) {
-		ctx.heldLeaving.current.push({ uuid, moved, hostKnows })
+	if (edited && saves !== undefined) {
+		saves.heldLeaving.push({ uuid, moved })
 
 		return
 	}
@@ -267,8 +302,10 @@ function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem 
 	if (edited) {
 		if (moved === null) {
 			// The user's own trash or delete removes the slot once it returns (onItemRemoved).
-			if (!own) {
+			if (!own && dirty) {
 				ctx.setPrompt({ kind: "deleted", frozenUuid: slot.frozenUuid })
+			} else if (!own) {
+				ctx.kept.current.set(slot.frozenUuid, { over: uuid, theirs: null, gone: true })
 			}
 		} else {
 			// Same uuid, so the editor stays mounted; a save now lands in the new directory.
@@ -287,6 +324,60 @@ function handleLeaving(ctx: RemoteChangeContext, uuid: string, moved: DriveItem 
 	}
 }
 
+// Answers a question nothing of the user's is at stake in any more, as the change would have been without edits: the
+// newer version is shown, and a file that is gone leaves the pager.
+function showAsked(ctx: RemoteChangeContext, asked: RemoteChangePrompt): void {
+	const latest = ctx.latest.current
+
+	ctx.setPrompt(null)
+
+	if (asked.kind === "deleted") {
+		latest.onItemRemoved(asked.frozenUuid)
+
+		return
+	}
+
+	latest.commitSaved(asked.frozenUuid, asked.theirs)
+	toast(i18n.t("preview:previewUpdatedElsewhere"))
+}
+
+// The same for what the user kept their edits over, once those edits went: exported to a copy, discarded, or left behind
+// with the slot. Not while edits made since are on screen.
+function answerKept(ctx: RemoteChangeContext, frozenUuid: string): void {
+	const latest = ctx.latest.current
+	const kept = ctx.kept.current.get(frozenUuid)
+	const onScreen = latest.items[latest.index]?.data.uuid === frozenUuid
+
+	if (kept === undefined || (onScreen && isDirty())) {
+		return
+	}
+
+	ctx.kept.current.delete(frozenUuid)
+
+	if (displayedUuid(ctx, frozenUuid) !== kept.over) {
+		return
+	}
+
+	if (kept.gone) {
+		latest.onItemRemoved(frozenUuid)
+	} else if (kept.theirs !== null) {
+		latest.commitSaved(frozenUuid, kept.theirs)
+
+		if (onScreen) {
+			toast(i18n.t("preview:previewUpdatedElsewhere"))
+		}
+	}
+}
+
+// Follows a version the user kept their edits over, which no slot shows: it is shown as it stands by then.
+function updateKept(ctx: RemoteChangeContext, uuid: string, update: (theirs: DriveItem) => Partial<KeptMine>): void {
+	for (const [frozenUuid, kept] of ctx.kept.current) {
+		if (kept.theirs?.data.uuid === uuid) {
+			ctx.kept.current.set(frozenUuid, { ...kept, ...update(kept.theirs) })
+		}
+	}
+}
+
 // A rename reaches the pager's frozen items (reconcilePreviewSources), but a slot a save or a newer
 // version re-pointed shows its override, which is patched here, or a later save would upload under the
 // old name as a new file. The owned-file arm only, like the pager's own patch.
@@ -296,6 +387,8 @@ function handleFileMeta(ctx: RemoteChangeContext, uuid: string, meta: FileMeta):
 			ctx.latest.current.commitSaved(frozenUuid, narrowItem({ ...item.data, meta }))
 		}
 	}
+
+	updateKept(ctx, uuid, theirs => (theirs.type === "file" ? { theirs: narrowItem({ ...theirs.data, meta }) } : {}))
 }
 
 // The same for a favorite toggled elsewhere: a slot's own override (a save, a toggle here) would hide the pager's patch.
@@ -305,6 +398,8 @@ function handleFavorited(ctx: RemoteChangeContext, uuid: string, favorited: bool
 			ctx.latest.current.commitSaved(frozenUuid, withFavorited(item, favorited))
 		}
 	}
+
+	updateKept(ctx, uuid, theirs => ({ theirs: withFavorited(theirs, favorited) }))
 }
 
 // Where a slot's file is looked up, if anywhere. In My Drive: its directory's listing, after each reconnect
@@ -408,7 +503,13 @@ async function checkCurrentSlot(ctx: RemoteChangeContext): Promise<void> {
 
 	if (found.data.uuid !== uuid) {
 		handleRevision(ctx, { item: found }, false, slotIndex(ctx).byUuid.get(uuid))
-	} else if (foundFile.type === "file" && driveItemName(found) !== driveItemName(displayed)) {
+
+		return
+	}
+
+	forgetKeptOver(ctx, uuid)
+
+	if (foundFile.type === "file" && driveItemName(found) !== driveItemName(displayed)) {
 		// Reaches the pager and this overlay's overrides alike.
 		emitPreviewFileMetaChanged(uuid, foundFile.data.meta)
 	}
@@ -422,21 +523,27 @@ function handleEvent(ctx: RemoteChangeContext, event: PreviewReconcileEvent): vo
 			break
 		case "removed":
 			handleLeaving(ctx, event.uuid, null, true)
+			updateKept(ctx, event.uuid, () => ({ gone: true }))
 
 			break
 		case "moved":
 			handleLeaving(ctx, event.item.data.uuid, event.item, true)
+			updateKept(ctx, event.item.data.uuid, () => ({ theirs: event.item }))
 
 			break
 		case "restored":
 			// The file whose deletion is being asked about, or held until a save settles, is back.
-			ctx.heldLeaving.current = ctx.heldLeaving.current.filter(held => held.moved !== null || held.uuid !== event.uuid)
+			for (const saves of ctx.saves.current.values()) {
+				saves.heldLeaving = saves.heldLeaving.filter(held => held.moved !== null || held.uuid !== event.uuid)
+			}
 
-			for (const [frozenUuid, goneUuid] of ctx.keptGone.current) {
-				if (goneUuid === event.uuid) {
-					ctx.keptGone.current.delete(frozenUuid)
+			for (const [frozenUuid, kept] of ctx.kept.current) {
+				if (kept.theirs === null && kept.over === event.uuid) {
+					ctx.kept.current.delete(frozenUuid)
 				}
 			}
+
+			updateKept(ctx, event.uuid, () => ({ gone: false }))
 
 			ctx.setPrompt(prev => (prev?.kind === "deleted" && displayedUuid(ctx, prev.frozenUuid) === event.uuid ? null : prev))
 
@@ -644,13 +751,12 @@ export function usePreviewRemoteChanges({
 	const [pending, setPending] = useState(false)
 	// The same, for a second click landing before the render that disables the button.
 	const pendingRef = useRef(false)
-	const keptOver = useRef(new Map<string, string>())
-	const saving = useRef(0)
-	// What the saves that settled while others still ran made, judged together once the last one settles.
-	const landed = useRef<DriveItem[]>([])
-	const held = useRef<PreviewRevision[]>([])
-	const heldLeaving = useRef<HeldLeaving[]>([])
-	const keptGone = useRef(new Map<string, string>())
+	// The edits went (editsGone) while they were being written as a new file.
+	const goneRef = useRef(false)
+	const kept = useRef(new Map<string, KeptMine>())
+	const saves = useRef(new Map<string, SlotSaves>())
+	// The slot of the save on screen (a save started without a slot), which runs one at a time.
+	const savingSlot = useRef<string | null>(null)
 	const ownChanges = useRef(new Map<string, OwnChangeKind>())
 	const slots = useRef<SlotIndex | null>(null)
 	const reconnects = useRef(0)
@@ -660,11 +766,8 @@ export function usePreviewRemoteChanges({
 		latest,
 		savedRef,
 		slots,
-		keptOver,
-		saving,
-		held,
-		heldLeaving,
-		keptGone,
+		kept,
+		saves,
 		ownChanges,
 		reconnects,
 		checkedAt,
@@ -695,17 +798,15 @@ export function usePreviewRemoteChanges({
 			handleEvent(ctx, event)
 		})
 		// A question asked right after a save of a spreadsheet, whose edits during that save then turned
-		// out saved too: nothing of the user's is at stake, so the newer version is shown instead.
+		// out saved too: nothing of the user's is at stake, so the newer version is shown instead. No other
+		// question goes with the bit: a cell entry reads clean from the moment the question takes its focus
+		// until the session has it.
 		const unsubscribeDirty = usePreviewUnsavedGuardStore.subscribe((state, prev) => {
 			const asked = ctx.promptRef.current
 
-			if (!prev.dirty || state.dirty || asked?.kind !== "revised" || asked.afterSave !== true) {
-				return
+			if (prev.dirty && !state.dirty && asked?.kind === "revised" && asked.afterSave === true) {
+				showAsked(ctx, asked)
 			}
-
-			ctx.setPrompt(null)
-			ctx.latest.current.commitSaved(asked.frozenUuid, asked.theirs)
-			toast(i18n.t("preview:previewUpdatedElsewhere"))
 		})
 
 		return () => {
@@ -722,64 +823,125 @@ export function usePreviewRemoteChanges({
 		}
 	}, [ctx, currentFrozenUuid])
 
-	// A gone file kept on screen leaves the pager once the user steps away from it (with unsaved edits,
-	// only through the discard prompt), after the render that steps, so the pager keeps the slot the user
-	// went to. Never while it stays on screen: an undo back to the saved text reads as clean too, and must
-	// not drop the slot and its redo history. A slot that shows another file by then (saved as a new one)
-	// stays.
+	// What the user kept their edits over is applied once they step away from the slot (with unsaved edits, only through
+	// the discard prompt), after the render that steps, so the pager keeps the slot the user went to: a gone file leaves
+	// the pager, a newer version is shown when they come back. Never while it stays on screen with its editor: an undo
+	// back to the saved text reads as clean too, and must not drop the slot and its redo history. Under a save still in
+	// flight it waits for that save's end.
 	useEffect(() => {
-		for (const [frozenUuid, goneUuid] of keptGone.current) {
+		for (const frozenUuid of [...kept.current.keys()]) {
 			if (frozenUuid === currentFrozenUuid) {
 				continue
 			}
 
-			keptGone.current.delete(frozenUuid)
+			const running = saves.current.get(frozenUuid)
 
-			if (displayedUuid(ctx, frozenUuid) === goneUuid) {
-				latest.current.onItemRemoved(frozenUuid)
+			if (running === undefined) {
+				answerKept(ctx, frozenUuid)
+			} else {
+				running.editsGone = true
 			}
 		}
 	}, [ctx, currentFrozenUuid])
 
-	// Every saveStarted is matched by exactly one saveSettled.
-	function saveStarted(): void {
-		saving.current++
-	}
-
-	// `savedItem` is what the save made, null when it failed. Call it after the overlay has shown
-	// `savedItem` (and cleared its dirty bit, where the save left nothing unsaved), so what arrived during
-	// the save is judged against both. What arrived is held until the last save in flight settles.
-	function saveSettled(savedItem: DriveItem | null): void {
-		saving.current = Math.max(0, saving.current - 1)
-
-		if (savedItem !== null) {
-			recordOwnSave(savedItem.data.uuid)
-			landed.current.push(savedItem)
+	// Every saveStarted is matched by exactly one saveSettled for the same slot (frozen uuid). Without one, both are the
+	// save of the slot on screen as it started.
+	function saveStarted(frozenUuid?: string): void {
+		if (frozenUuid === undefined) {
+			savingSlot.current = currentFrozenUuid
 		}
 
-		if (saving.current > 0) {
+		const slot = frozenUuid ?? currentFrozenUuid
+
+		if (slot === null) {
 			return
 		}
 
-		const settled = settleHeldAcrossSaves(held.current, landed.current)
-		const leaving = heldLeaving.current
+		const running = saves.current.get(slot)
 
-		held.current = []
-		heldLeaving.current = []
-		landed.current = []
+		if (running === undefined) {
+			saves.current.set(slot, { inFlight: 1, landed: [], held: [], heldLeaving: [], editsGone: false })
+		} else {
+			running.inFlight++
+		}
+	}
+
+	// `savedItem` is what the save made, null when it made no version of the slot's file (it failed, or wrote a copy).
+	// Call it after the overlay has shown `savedItem` (and cleared its dirty bit, where the save left nothing unsaved),
+	// so what arrived during the save is judged against both. What arrived about the slot's file is held until its last
+	// save in flight settles.
+	function saveSettled(savedItem: DriveItem | null, frozenUuid?: string): void {
+		if (savedItem !== null) {
+			recordOwnSave(savedItem.data.uuid)
+		}
+
+		const slot = frozenUuid ?? savingSlot.current
+		const running = slot === null ? undefined : saves.current.get(slot)
+
+		if (slot === null || running === undefined) {
+			return
+		}
+
+		running.inFlight--
+
+		if (savedItem !== null) {
+			running.landed.push(savedItem)
+		}
+
+		if (running.inFlight > 0) {
+			return
+		}
+
+		saves.current.delete(slot)
+
+		const settled = settleHeldAcrossSaves(running.held, running.landed)
 
 		if (settled.replaced) {
 			toast(t("previewSaveReplacedNewer"))
 		}
 
-		for (const { revision, afterSave } of settled.newer) {
-			handleRevision(ctx, revision, afterSave)
+		for (const revision of settled.newer) {
+			handleRevision(ctx, revision, running.landed.length > 0)
 		}
 
 		// Against the saved version these no longer match a slot: the file they name is not what it shows.
-		for (const event of leaving) {
-			handleLeaving(ctx, event.uuid, event.moved, event.hostKnows)
+		for (const event of running.heldLeaving) {
+			handleLeaving(ctx, event.uuid, event.moved, false, !running.editsGone)
 		}
+
+		if (running.editsGone) {
+			answerKept(ctx, slot)
+		}
+	}
+
+	// The edits on screen went with their editor: exported to a copy, or discarded. A question about them is answered,
+	// unless they are being written as a new file from it, which answers it as it ends, and what they were kept over is
+	// applied. What a save still in flight holds is judged without them, and what they were kept over waits for its end.
+	function editsGone(): void {
+		const asked = promptRef.current
+		const { items: shown, index: at } = latest.current
+		const slot = shown[at]?.data.uuid ?? ""
+		const running = saves.current.get(slot)
+
+		if (running !== undefined) {
+			running.editsGone = true
+		}
+
+		if (asked === null) {
+			if (running === undefined) {
+				answerKept(ctx, slot)
+			}
+
+			return
+		}
+
+		if (pendingRef.current) {
+			goneRef.current = true
+
+			return
+		}
+
+		showAsked(ctx, asked)
 	}
 
 	function slotItem(frozenUuid: string): DriveItem | undefined {
@@ -789,10 +951,12 @@ export function usePreviewRemoteChanges({
 	}
 
 	function keepMine(): void {
-		if (prompt?.kind === "revised") {
-			keptOver.current.set(prompt.frozenUuid, prompt.theirs.data.uuid)
-		} else if (prompt?.kind === "deleted") {
-			keptGone.current.set(prompt.frozenUuid, displayedUuid(ctx, prompt.frozenUuid))
+		if (prompt !== null) {
+			kept.current.set(prompt.frozenUuid, {
+				over: displayedUuid(ctx, prompt.frozenUuid),
+				theirs: prompt.kind === "revised" ? prompt.theirs : null,
+				gone: prompt.kind === "deleted"
+			})
 		}
 
 		setPrompt(null)
@@ -849,10 +1013,17 @@ export function usePreviewRemoteChanges({
 			return null
 		})
 
+		const gone = goneRef.current
+
 		pendingRef.current = false
+		goneRef.current = false
 		setPending(false)
 
 		if (outcome === null) {
+			if (gone) {
+				editsGone()
+			}
+
 			return
 		}
 
@@ -893,6 +1064,7 @@ export function usePreviewRemoteChanges({
 		pending,
 		saveStarted,
 		saveSettled,
+		editsGone,
 		keepMine,
 		loadTheirs,
 		discardMine,

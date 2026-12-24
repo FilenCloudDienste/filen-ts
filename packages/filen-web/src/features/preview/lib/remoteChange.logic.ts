@@ -35,14 +35,13 @@ function lineageOf(item: DriveItem): string {
 	return item.type === "file" ? (item.data.stableUUID ?? item.data.uuid) : item.data.uuid
 }
 
-// settleHeldRevisions once every save that overlapped has settled (an export carrying on in the background while
-// another file is saved, say): each file's held revisions are sorted by that file's own saves, its last echo
-// splitting them, the other saves' echoes dropped as the user's own. A file no save landed for keeps them all, as
-// newer. `afterSave` per revision: a save of its file landed.
+// settleHeldRevisions once the last save in flight of one slot has settled, as two saves of the same file can overlap:
+// what was held is sorted by the saves that landed, the last of their echoes splitting it, the earlier ones dropped as
+// the user's own. With no save landed, all of it is newer.
 export function settleHeldAcrossSaves(
 	held: readonly PreviewRevision[],
 	saved: readonly DriveItem[]
-): { replaced: boolean; newer: { revision: PreviewRevision; afterSave: boolean }[] } {
+): { replaced: boolean; newer: PreviewRevision[] } {
 	const savedByLineage = new Map<string, Set<string>>()
 
 	for (const item of saved) {
@@ -54,7 +53,7 @@ export function settleHeldAcrossSaves(
 	}
 
 	let replaced = false
-	const newer: { revision: PreviewRevision; afterSave: boolean }[] = []
+	const newer: PreviewRevision[] = []
 	const lastEcho = new Map<string, number>()
 
 	held.forEach((revision, index) => {
@@ -70,7 +69,7 @@ export function settleHeldAcrossSaves(
 		const own = savedByLineage.get(lineage)
 
 		if (own === undefined) {
-			newer.push({ revision, afterSave: false })
+			newer.push(revision)
 
 			return
 		}
@@ -88,7 +87,7 @@ export function settleHeldAcrossSaves(
 			return
 		}
 
-		newer.push({ revision, afterSave: true })
+		newer.push(revision)
 	})
 
 	return { replaced, newer }

@@ -2,7 +2,8 @@ import { test, expect } from "./fixtures"
 import { openArchive, openCompressDialog } from "./helpers/archive"
 import { trackCspViolations } from "./helpers/csp"
 import { FIXTURE_FILES, openFixtureRows } from "./helpers/fixtures"
-import { bootTo, openTransfers, waitForListingSettled } from "./helpers/listing"
+import { boxOf } from "./helpers/geometry"
+import { bootTo, LAZY_VIEWER_TIMEOUT_MS, openTransfers, waitForListingSettled } from "./helpers/listing"
 import { gotoSettings, openSettingsSection } from "./helpers/settings"
 
 // The narrow-viewport shell contract: below the layout breakpoint no module sidebar sits in the shell
@@ -132,6 +133,48 @@ test.describe("narrow viewport", () => {
 			// a font metric that differs between the local and CI Chromium builds can leave a fraction of
 			// the last one's box outside a viewport it demonstrably fits.
 			await expect(button).toBeInViewport({ ratio: 0.99 })
+		}
+	})
+
+	// A picture among others has the fullest header: Edit, the pager, the slideshow, Download, the menu and Close, and
+	// where the device can run the assistant (as here, not on a phone) its toggle, which leaves 32px to the name at 320px.
+	test("the preview header's name never runs under its buttons, which all fit", async ({ page }) => {
+		const [name] = FIXTURE_FILES["preview-image"]
+
+		await bootTo(page)
+
+		const { listbox } = await openFixtureRows(page, "preview-image")
+
+		await listbox.getByRole("option", { name }).dblclick()
+
+		const preview = page.getByRole("dialog", { name, exact: true })
+		const edit = preview.getByRole("button", { name: "Edit", exact: true })
+
+		await expect(edit).toBeVisible({ timeout: LAZY_VIEWER_TIMEOUT_MS })
+
+		for (const width of [430, 390, 360, 320]) {
+			await page.setViewportSize({ width, height: 844 })
+
+			for (const label of ["Edit", "Previous file", "Next file", "Slideshow", "Download", "More actions", "Close"]) {
+				await expect(preview.getByRole("button", { name: label, exact: true })).toBeInViewport({ ratio: 1 })
+			}
+
+			// In the menu instead.
+			await expect(preview.getByRole("button", { name: "Favorite", exact: true })).toBeHidden()
+
+			// The heading clips what does not fit, so its own box is what must end before the buttons.
+			const heading = preview.getByRole("heading", { name, exact: true })
+			const title = await boxOf(heading)
+			const buttonsStart = (await boxOf(edit)).x
+
+			expect(title.width).toBeGreaterThan(0)
+			expect(title.x + title.width).toBeLessThanOrEqual(buttonsStart)
+
+			if (width >= 360) {
+				const tail = await boxOf(heading.locator('[aria-hidden="true"]').last())
+
+				expect(tail.x + tail.width).toBeLessThanOrEqual(buttonsStart)
+			}
 		}
 	})
 

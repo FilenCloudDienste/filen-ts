@@ -336,6 +336,100 @@ describe("usePreviewRemoteChanges", () => {
 		expect(onItemRemoved).not.toHaveBeenCalled()
 	})
 
+	it.each([
+		[
+			"trashed",
+			() => {
+				emitPreviewItemRemoved(testUuid("a"))
+			}
+		],
+		[
+			"moved",
+			() => {
+				emitPreviewItemMoved(file("a", { parent: testUuid("elsewhere") }))
+			}
+		]
+	])("drops a file %s elsewhere while its edits were saved as a copy, once their editor closed", (_, leave) => {
+		const { hook, commitSaved, onItemRemoved } = setup()
+
+		hook.result.current.saveStarted()
+		act(leave)
+		expect(onItemRemoved).not.toHaveBeenCalled()
+
+		// As the image editor ends a copy that landed.
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(commitSaved).not.toHaveBeenCalled()
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
+	})
+
+	it("drops a file trashed elsewhere during its export once that failed, its editor closed or left meanwhile", () => {
+		const { hook, onItemRemoved } = setup()
+
+		hook.result.current.saveStarted(testUuid("a"))
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		// Continue in background, then on to the next file, edited there.
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+		hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+		act(() => {
+			setPreviewDirty(true)
+			hook.result.current.saveSettled(null, testUuid("a"))
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
+	})
+
+	it("keeps a file trashed elsewhere during a save that failed while its open editor reads clean, until the user steps away", () => {
+		const { hook, onItemRemoved } = setup()
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(onItemRemoved).not.toHaveBeenCalled()
+
+		hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
+	})
+
+	it("follows a move held during a save that failed while its open editor reads clean", () => {
+		const { hook, commitSaved, onItemRemoved } = setup()
+		const moved = file("a", { parent: testUuid("elsewhere") })
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewItemMoved(moved)
+		})
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(commitSaved).toHaveBeenCalledExactlyOnceWith(testUuid("a"), moved)
+		expect(onItemRemoved).not.toHaveBeenCalled()
+	})
+
 	it("forgets a held trash when the file is restored before the save settles", () => {
 		const { hook } = setup()
 
@@ -377,14 +471,22 @@ describe("usePreviewRemoteChanges", () => {
 		expect(toast).toHaveBeenCalledWith("preview:previewUpdatedElsewhere")
 	})
 
-	it("holds what arrives until every overlapping save settled: an export in the background, then a text save", () => {
+	// The video's export (a) carries on as a transfer; the user goes on to the text file (b), whose own changes are judged
+	// as they come.
+	function setupBehindExport() {
 		const items = [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })]
-		const { hook, commitSaved } = setup(items)
+		const context = setup(items)
+
+		context.hook.result.current.saveStarted(testUuid("a"))
+		context.hook.rerender({ items, index: 1 })
+
+		return context
+	}
+
+	it("asks at once about another file's version while an export runs in the background, its own saves settled alone", () => {
+		const { hook, commitSaved } = setupBehindExport()
 		const b1 = file("b1", { stableUUID: "other" as File["stableUUID"] })
 
-		// The video's export carries on as a transfer; the user goes on to the text file and saves it.
-		hook.result.current.saveStarted()
-		hook.rerender({ items, index: 1 })
 		hook.result.current.saveStarted()
 
 		act(() => {
@@ -393,20 +495,111 @@ describe("usePreviewRemoteChanges", () => {
 			hook.result.current.saveSettled(b1)
 		})
 
-		// The export still runs: a version of the text saved elsewhere now waits for it.
+		// The text save's own echo is the user's.
+		expect(hook.result.current.prompt).toBeNull()
+
+		// The export still runs: a version of the text saved elsewhere is asked about all the same.
 		act(() => {
 			emitPreviewFileRevised({ item: file("b2", { stableUUID: "other" as File["stableUUID"] }) })
 		})
 
-		expect(hook.result.current.prompt).toBeNull()
-
-		act(() => {
-			hook.result.current.saveSettled(file("a1"))
+		expect(hook.result.current.prompt).toEqual({
+			kind: "revised",
+			frozenUuid: testUuid("b"),
+			theirs: file("b2", { stableUUID: "other" as File["stableUUID"] })
 		})
 
-		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", afterSave: true, theirs: { data: { uuid: testUuid("b2") } } })
-		// The text save's own echo is the user's, never reported as a version it went over.
+		act(() => {
+			hook.result.current.saveSettled(file("a1"), testUuid("a"))
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised", theirs: { data: { uuid: testUuid("b2") } } })
 		expect(toast).not.toHaveBeenCalledWith("previewSaveReplacedNewer")
+	})
+
+	it("tells at once that a save went over a newer version, though an export of another file still runs", () => {
+		const { hook, commitSaved } = setupBehindExport()
+		const b2 = file("b2", { stableUUID: "other" as File["stableUUID"] })
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("b1", { stableUUID: "other" as File["stableUUID"] }) })
+			commitSaved(testUuid("b"), b2)
+			hook.result.current.saveSettled(b2)
+		})
+
+		expect(toast).toHaveBeenCalledWith("previewSaveReplacedNewer")
+	})
+
+	it("shows a clean file's newer version at once while an export of another file runs", () => {
+		setPreviewDirty(false)
+		const { commitSaved } = setupBehindExport()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("b-theirs", { stableUUID: "other" as File["stableUUID"] }) })
+		})
+
+		expect(commitSaved.mock.lastCall?.[0]).toBe(testUuid("b"))
+		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("b-theirs"))
+		expect(toast).toHaveBeenCalledWith("preview:previewUpdatedElsewhere")
+	})
+
+	it("asks at once about an edited file trashed elsewhere while an export of another file runs", () => {
+		const { hook } = setupBehindExport()
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("b"))
+		})
+
+		expect(hook.result.current.prompt).toEqual({ kind: "deleted", frozenUuid: testUuid("b") })
+	})
+
+	it("keeps what an export's own slot holds until that export ends, whatever else is saved meanwhile", () => {
+		const { hook, commitSaved } = setup()
+
+		hook.result.current.saveStarted(testUuid("a"))
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("theirs") })
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+		hook.result.current.saveStarted()
+
+		act(() => {
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+		expect(hook.result.current.prompt).toBeNull()
+
+		// The export failed: the version saved elsewhere stands.
+		act(() => {
+			hook.result.current.saveSettled(null, testUuid("a"))
+		})
+
+		expect(commitSaved.mock.lastCall?.[0]).toBe(testUuid("a"))
+		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("theirs"))
+	})
+
+	it("settles the overlay's own save on the slot it started on, though another is on screen by then", () => {
+		const items = [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })]
+		const { hook, commitSaved } = setup(items)
+
+		hook.result.current.saveStarted()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("theirs") })
+		})
+		hook.rerender({ items, index: 1 })
+
+		act(() => {
+			hook.result.current.saveSettled(null)
+		})
+
+		expect(commitSaved.mock.lastCall?.[0]).toBe(testUuid("a"))
+		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("theirs"))
 	})
 
 	it("settles held versions against each file's own save when two saves overlap", () => {
@@ -480,6 +673,72 @@ describe("usePreviewRemoteChanges", () => {
 		})
 
 		expect(runPreviewSave).toHaveBeenCalledTimes(1)
+	})
+
+	it("keeps asking while an open entry reads clean on its way into the session", () => {
+		const { hook, commitSaved } = setup()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("theirs") })
+		})
+		act(() => {
+			setPreviewDirty(false)
+		})
+		act(() => {
+			setPreviewDirty(true)
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised" })
+		expect(commitSaved).not.toHaveBeenCalled()
+	})
+
+	it("drops a file gone elsewhere unasked once the edits asked about went with their editor", () => {
+		const { hook, onItemRemoved } = setup()
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		expect(hook.result.current.prompt).toMatchObject({ kind: "deleted" })
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(onItemRemoved).toHaveBeenCalledWith(testUuid("a"))
+	})
+
+	it("shows the newer version unasked once the edits asked about went with their editor, but not under their upload as a new file", async () => {
+		const { hook, commitSaved } = setup()
+		const upload = Promise.withResolvers<{ status: "error"; dto: null }>()
+
+		runPreviewSave.mockReturnValue(upload.promise)
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("theirs") })
+		})
+
+		let written: Promise<void> = Promise.resolve()
+
+		act(() => {
+			written = hook.result.current.saveMineAsNewFile()
+		})
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+
+		expect(hook.result.current.prompt).toMatchObject({ kind: "revised" })
+		expect(commitSaved).not.toHaveBeenCalled()
+
+		await act(async () => {
+			upload.resolve({ status: "error", dto: null })
+			await written
+		})
+
+		expect(hook.result.current.prompt).toBeNull()
+		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("theirs"))
+		expect(toast).toHaveBeenCalledWith("preview:previewUpdatedElsewhere")
 	})
 
 	it("after a reconnect, applies a rename made meanwhile to the pager", async () => {
@@ -926,6 +1185,220 @@ describe("usePreviewRemoteChanges", () => {
 		})
 
 		expect(onItemRemoved).not.toHaveBeenCalled()
+	})
+
+	// "Keep mine", or a video's "Save mine as new", answers the question; the edits it kept go with their editor later.
+	it("drops a deleted file kept on screen once the edits it was kept for went with their editor", () => {
+		const { hook, onItemRemoved } = setup()
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
+	})
+
+	it("shows the version edits were kept over once they went with their editor, as it stands by then", () => {
+		const { hook, savedRef, commitSaved } = setup()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a1") })
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		act(() => {
+			emitPreviewFileMetaChanged(testUuid("a1"), meta("renamed.txt"))
+			emitPreviewItemMoved(file("a1", { parent: testUuid("elsewhere"), meta: meta("renamed.txt") }))
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+
+		const shown = savedRef.current.get(testUuid("a"))
+
+		expect(shown?.data.uuid).toBe(testUuid("a1"))
+		expect(shown?.data.parent).toBe(testUuid("elsewhere"))
+		expect(nameOf(shown)).toBe("renamed.txt")
+		expect(toast).toHaveBeenCalledExactlyOnceWith("preview:previewUpdatedElsewhere")
+	})
+
+	it("drops the slot once its edits went when the version they were kept over was trashed meanwhile, unless it was restored", () => {
+		for (const restored of [false, true]) {
+			const { hook, commitSaved, onItemRemoved } = setup()
+
+			setPreviewDirty(true)
+			act(() => {
+				emitPreviewFileRevised({ item: file("a1") })
+			})
+			act(() => {
+				hook.result.current.keepMine()
+			})
+			act(() => {
+				emitPreviewItemRemoved(testUuid("a1"))
+
+				if (restored) {
+					emitPreviewItemRestored(testUuid("a1"))
+				}
+			})
+			act(() => {
+				setPreviewDirty(false)
+				hook.result.current.editsGone()
+			})
+
+			expect(onItemRemoved).toHaveBeenCalledTimes(restored ? 0 : 1)
+			expect(commitSaved).toHaveBeenCalledTimes(restored ? 1 : 0)
+			hook.unmount()
+		}
+	})
+
+	it("applies what edits were kept over only once the save their editor left behind ended without a new version", () => {
+		for (const landed of [false, true]) {
+			const { hook, savedRef, commitSaved, onItemRemoved } = setup()
+
+			setPreviewDirty(true)
+			act(() => {
+				emitPreviewFileRevised({ item: file("a1") })
+			})
+			act(() => {
+				hook.result.current.keepMine()
+			})
+			hook.result.current.saveStarted()
+			act(() => {
+				setPreviewDirty(false)
+				hook.result.current.editsGone()
+			})
+
+			expect(commitSaved).not.toHaveBeenCalled()
+
+			act(() => {
+				if (landed) {
+					commitSaved(testUuid("a"), file("mine"))
+				}
+
+				hook.result.current.saveSettled(landed ? file("mine") : null)
+			})
+
+			expect(savedRef.current.get(testUuid("a"))?.data.uuid).toBe(testUuid(landed ? "mine" : "a1"))
+			expect(onItemRemoved).not.toHaveBeenCalled()
+			hook.unmount()
+		}
+	})
+
+	it("shows the version edits were kept over, unannounced, once the user stepped away from them, not on an undo", () => {
+		const { hook, savedRef, commitSaved } = setup()
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a1") })
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		act(() => {
+			setPreviewDirty(false)
+		})
+
+		expect(commitSaved).not.toHaveBeenCalled()
+
+		hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+
+		expect(savedRef.current.get(testUuid("a"))?.data.uuid).toBe(testUuid("a1"))
+		expect(toast).not.toHaveBeenCalled()
+	})
+
+	// A version restore puts the version's own uuid back.
+	it.each([
+		["a newer version, saved over and restored here", "revised", "here"],
+		["its deletion, saved over and restored here", "deleted", "here"],
+		["a newer version, restored elsewhere", "revised", "elsewhere"],
+		["a newer version, restored while the socket was down", "revised", "unheard"]
+	])("keeps showing the version edits were kept on over %s", async (_, over, restored) => {
+		const { hook, savedRef, commitSaved, onItemRemoved } = setup()
+		const other = file("b", { stableUUID: "other" as File["stableUUID"] })
+		const shown = (): string => savedRef.current.get(testUuid("a"))?.data.uuid ?? testUuid("a")
+
+		act(() => {
+			if (over === "revised") {
+				emitPreviewFileRevised({ item: file("a1") })
+			} else {
+				emitPreviewItemRemoved(testUuid("a"))
+			}
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+
+		if (restored === "here") {
+			act(() => {
+				hook.result.current.saveStarted()
+			})
+			act(() => {
+				commitSaved(testUuid("a"), file("a2"))
+				setPreviewDirty(false)
+				hook.result.current.saveSettled(file("a2"))
+			})
+			act(() => {
+				emitPreviewFileRevised({ item: file("a"), previousUuid: testUuid("a2") })
+			})
+		} else if (restored === "elsewhere") {
+			act(() => {
+				emitPreviewFileRevised({ item: file("a"), previousUuid: testUuid("a1") })
+			})
+		} else {
+			serveListing([file("a"), other])
+			act(() => {
+				emitPreviewResync()
+			})
+			await flush()
+		}
+
+		expect(shown()).toBe(testUuid("a"))
+
+		toast.mockClear()
+		act(() => {
+			setPreviewDirty(false)
+			hook.result.current.editsGone()
+		})
+		hook.rerender({ items: [file("a"), other], index: 1 })
+
+		expect(shown()).toBe(testUuid("a"))
+		expect(toast).not.toHaveBeenCalled()
+		expect(onItemRemoved).not.toHaveBeenCalled()
+	})
+
+	it("keeps a deleted file whose edits are still being saved in the pager when the user steps away, until that fails", () => {
+		const { hook, onItemRemoved } = setup()
+
+		act(() => {
+			emitPreviewItemRemoved(testUuid("a"))
+		})
+		act(() => {
+			hook.result.current.keepMine()
+		})
+		hook.result.current.saveStarted(testUuid("a"))
+		act(() => {
+			setPreviewDirty(false)
+			hook.rerender({ items: [file("a"), file("b", { stableUUID: "other" as File["stableUUID"] })], index: 1 })
+		})
+
+		expect(onItemRemoved).not.toHaveBeenCalled()
+
+		act(() => {
+			hook.result.current.saveSettled(null, testUuid("a"))
+		})
+
+		expect(onItemRemoved).toHaveBeenCalledExactlyOnceWith(testUuid("a"))
 	})
 
 	// The editor refused to write its edits (a character the file's encoding cannot hold): its own reason, once, and no
