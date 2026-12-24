@@ -176,6 +176,7 @@ export function MoveTargetDialog(props: MoveTargetDialogProps) {
 					/>
 				) : null}
 				<PickerListShell
+					directory={targetUuid}
 					listingQuery={listingQuery}
 					noResults={filter.trim().length > 0}
 					filteredOutMessage={rows.length > 0 ? t("driveTreeMenuNoDirectories") : undefined}

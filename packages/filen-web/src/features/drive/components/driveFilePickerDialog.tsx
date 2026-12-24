@@ -14,6 +14,8 @@ import { LIST_DIALOG_CLASS } from "@/components/dialogs/listDialog"
 // row picks at once. Rows the caller does not accept are left out; undecryptable ones are disabled.
 
 export interface DriveFilePickerListProps {
+	// The directory listed; null for the root.
+	directory: string | null
 	listingQuery: UseQueryResult<DriveItem[]>
 	rows: readonly DriveItem[]
 	// The files offered (directories always are); every file when absent.
@@ -24,12 +26,13 @@ export interface DriveFilePickerListProps {
 	onPick: (file: DriveItem) => void
 }
 
-export function DriveFilePickerList({ listingQuery, rows, accept, pending, onDescend, onPick }: DriveFilePickerListProps) {
+export function DriveFilePickerList({ directory, listingQuery, rows, accept, pending, onDescend, onPick }: DriveFilePickerListProps) {
 	const { t } = useTranslation("drive")
 	const shown = accept === undefined ? rows : rows.filter(item => item.type === "directory" || accept(item))
 
 	return (
 		<PickerListShell
+			directory={directory}
 			listingQuery={listingQuery}
 			filteredOutMessage={rows.length > 0 ? t("drivePickerNoMatchingFiles") : undefined}
 			count={shown.length}
@@ -79,7 +82,7 @@ export interface DriveFilePickerDialogProps {
 
 // Closing it while a pick is under way cancels that pick.
 export function DriveFilePickerDialog({ title, description, accept, onPick, onClose }: DriveFilePickerDialogProps) {
-	const { pathStack, listingQuery, items, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
+	const { pathStack, targetUuid, listingQuery, items, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
 	const [pending, setPending] = useState<string | null>(null)
 	const pickRef = useRef<AbortController | null>(null)
 
@@ -126,6 +129,7 @@ export function DriveFilePickerDialog({ title, description, accept, onPick, onCl
 					onJump={goTo}
 				/>
 				<DriveFilePickerList
+					directory={targetUuid}
 					listingQuery={listingQuery}
 					rows={items}
 					accept={accept}

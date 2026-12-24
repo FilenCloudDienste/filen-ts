@@ -55,6 +55,7 @@ function Harness(props: UsePickerNewDirectoryParams) {
 	return (
 		<>
 			<PickerListShell
+				directory={props.picker.targetUuid}
 				listingQuery={props.picker.listingQuery}
 				count={0}
 				rowKey={String}

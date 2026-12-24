@@ -25,7 +25,7 @@ export interface AttachDriveDialogProps {
 // carries a public link reuses it (attachExistingDriveItem's own get-then-create) rather than erroring.
 export function AttachDriveDialog({ onClose, onAttached }: AttachDriveDialogProps) {
 	const { t } = useTranslation("chats")
-	const { pathStack, listingQuery, items: rows, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
+	const { pathStack, targetUuid, listingQuery, items: rows, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
 	const [attachingUuid, setAttachingUuid] = useState<string | null>(null)
 
 	const handleOpenChange = pendingGuardedOpenChange(attachingUuid !== null, next => {
@@ -73,6 +73,7 @@ export function AttachDriveDialog({ onClose, onAttached }: AttachDriveDialogProp
 				/>
 				<p className="text-xs text-muted-foreground">{t("chatAttachDriveDialogHint")}</p>
 				<DriveFilePickerList
+					directory={targetUuid}
 					listingQuery={listingQuery}
 					rows={rows}
 					pending={attachingUuid}

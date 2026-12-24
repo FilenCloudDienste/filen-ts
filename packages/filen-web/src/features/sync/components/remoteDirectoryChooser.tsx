@@ -20,7 +20,7 @@ export function RemoteDirectoryChooser({
 	leading?: PickerLeading | undefined
 }) {
 	const { t } = useTranslation(["sync", "drive"])
-	const { pathStack, listingQuery, items, namesQuery, descend, goRoot, goTo } = picker
+	const { pathStack, targetUuid, listingQuery, items, namesQuery, descend, goRoot, goTo } = picker
 	const [filter, setFilter] = useDirectoryPickerFilter(pathStack)
 	const atDriveRoot = pathStack.length === 0
 	const directories = items.filter(item => item.type === "directory" && !isHiddenRemoteRow(driveItemName(item), atDriveRoot))
@@ -43,6 +43,7 @@ export function RemoteDirectoryChooser({
 				/>
 			) : null}
 			<PickerListShell
+				directory={targetUuid}
 				listingQuery={listingQuery}
 				noResults={filter.trim().length > 0}
 				filteredOutMessage={items.length > 0 ? t("drive:driveTreeMenuNoDirectories") : undefined}

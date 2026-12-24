@@ -178,6 +178,7 @@ export function DirectoryChooserDialog({ roots, readOnly, onClose }: DirectoryCh
 					/>
 				) : null}
 				<PickerListShell
+					directory={targetUuid}
 					listingQuery={listingQuery}
 					noResults={filter.trim().length > 0}
 					filteredOutMessage={items.length > 0 ? t("drive:driveTreeMenuNoDirectories") : undefined}

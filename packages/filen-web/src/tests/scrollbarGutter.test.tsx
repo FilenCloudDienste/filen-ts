@@ -31,7 +31,9 @@ describe("the stable scrollbar gutter", () => {
 
 	it("is reserved by the drive pickers' list", () => {
 		const listingQuery = { status: "success", data: [] } as unknown as UseQueryResult<DriveItem[]>
-		const { container } = render(createElement(PickerListShell, { listingQuery, count: 0, rowKey: String, renderRow: () => null }))
+		const { container } = render(
+			createElement(PickerListShell, { directory: null, listingQuery, count: 0, rowKey: String, renderRow: () => null })
+		)
 
 		expect(container.firstElementChild?.classList.contains(GUTTER)).toBe(true)
 	})

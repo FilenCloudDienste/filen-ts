@@ -86,7 +86,7 @@ function AddTrackRow({ item, alreadyAdded, selected, disabled, alreadyAddedLabel
 export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracksDialogProps) {
 	const { t } = useTranslation(["audio", "drive", "common"])
 	const isOnline = useIsOnline()
-	const { pathStack, listingQuery, items: rows, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
+	const { pathStack, targetUuid, listingQuery, items: rows, namesQuery, descend, goRoot, goTo } = useDirectoryPicker()
 	const [filter, setFilter] = useDirectoryPickerFilter(pathStack)
 	const [selected, setSelected] = useState<Map<string, DriveItem>>(new Map())
 	const [pending, setPending] = useState(false)
@@ -213,6 +213,7 @@ export function AddPlaylistTracksDialog({ playlist, onClose }: AddPlaylistTracks
 					/>
 				) : null}
 				<PickerListShell
+					directory={targetUuid}
 					listingQuery={listingQuery}
 					noResults={filter.trim().length > 0}
 					filteredOutMessage={rows.length > 0 ? t("drive:drivePickerNoMatchingFiles") : undefined}

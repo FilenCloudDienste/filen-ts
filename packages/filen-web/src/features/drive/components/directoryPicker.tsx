@@ -1,9 +1,10 @@
-import { Fragment, useState, type ReactNode } from "react"
+import { Fragment, useRef, useState, type MouseEvent, type ReactNode } from "react"
 import { useTranslation } from "react-i18next"
 import type { UseQueryResult } from "@tanstack/react-query"
 import { useVirtualList } from "@/lib/virtualList"
 import { ChevronRightIcon, FolderOpenIcon } from "lucide-react"
 import type { DriveItem } from "@/features/drive/lib/item"
+import { clickPointerType } from "@/features/drive/lib/listbox"
 import { destinationListingError } from "@/features/drive/lib/listingError"
 import { cn, driveItemName } from "@filen/shared"
 import { DirectoryGlyph } from "@/features/drive/components/itemIcon"
@@ -87,6 +88,8 @@ export const PICKER_LIST_PADDING = 8
 const PICKER_OVERSCAN = 8
 
 export interface PickerListShellProps {
+	// The directory listed (null for the root): each one opens at its top.
+	directory: string | null
 	listingQuery: UseQueryResult<DriveItem[]>
 	// An active filter matched nothing: show the no-results state instead of the empty-directory one.
 	noResults?: boolean
@@ -106,12 +109,23 @@ export interface PickerLeading {
 	height: number
 }
 
-export function PickerListShell({ listingQuery, noResults, filteredOutMessage, count, rowKey, renderRow, leading }: PickerListShellProps) {
+export function PickerListShell({
+	directory,
+	listingQuery,
+	noResults,
+	filteredOutMessage,
+	count,
+	rowKey,
+	renderRow,
+	leading
+}: PickerListShellProps) {
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const error = destinationListingError(listingQuery)
 
 	return (
+		// Keyed, so a directory that is already listed starts a new scroll box instead of taking over the last offset.
 		<div
+			key={directory ?? "root"}
 			ref={setScrollElement}
 			className={`flex scrollbar-gutter-stable flex-col overflow-y-auto rounded-xl ${SURFACE_RING} ${LIST_DIALOG_BODY_CLASS}`}
 		>
@@ -217,19 +231,69 @@ export interface PickerDirectoryRowProps {
 	onDescend: (uuid: string) => void
 }
 
-// Single click only focuses; double-click or Enter descends, leaving the current directory as the pick.
+// A tap pressed this soon after one that descended is the second of a double tap.
+const DOUBLE_TAP_MS = 350
+
+let lastTapDescendAt = -Infinity
+
+// Whether a tap pressed at `pressedAt` and clicking at `clickedAt` descends. The second tap of a double tap can land on
+// a row of the directory the first one opened and must not open another level. Its click cannot tell: iOS reports detail
+// 1 for every tap. The time is kept outside the row, which the first tap replaces.
+function tapDescends(pressedAt: number, clickedAt: number): boolean {
+	if (pressedAt - lastTapDescendAt < DOUBLE_TAP_MS) {
+		return false
+	}
+
+	lastTapDescendAt = clickedAt
+
+	return true
+}
+
+// Space reports detail 0. A screen reader's activation does too, except in Firefox: detail 1, no pointerdown and an
+// empty pointer type.
+function isPointerless(event: MouseEvent): boolean {
+	return event.detail === 0 || ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "")
+}
+
+// A mouse click only focuses; a double-click or Enter descends, leaving the current directory as the pick. A tap
+// descends at once, and so does a click without a pointer (Space, a screen reader).
 export function PickerDirectoryRow({ directory, disabled, hint, onDescend }: PickerDirectoryRowProps) {
+	// The last press on the row: a click does not report its own pointer type reliably everywhere.
+	const pressRef = useRef<{ pointerType: string; at: number } | null>(null)
+
+	function isTouch(event: MouseEvent): boolean {
+		return (pressRef.current?.pointerType ?? clickPointerType(event.nativeEvent)) === "touch"
+	}
+
+	function clickDescends(event: MouseEvent): boolean {
+		if (isPointerless(event)) {
+			return true
+		}
+
+		return event.detail === 1 && isTouch(event) && tapDescends(pressRef.current?.at ?? event.timeStamp, event.timeStamp)
+	}
+
 	return (
 		<button
 			type="button"
 			disabled={disabled}
-			onDoubleClick={() => {
-				if (!disabled) {
+			onPointerDown={event => {
+				pressRef.current = { pointerType: event.pointerType, at: event.timeStamp }
+			}}
+			onClick={event => {
+				if (!disabled && clickDescends(event)) {
+					onDescend(directory.data.uuid)
+				}
+			}}
+			// A touch double click is a double tap, whose first tap already descended.
+			onDoubleClick={event => {
+				if (!disabled && !isTouch(event)) {
 					onDescend(directory.data.uuid)
 				}
 			}}
 			onKeyDown={event => {
 				if (event.key === "Enter" && !disabled) {
+					// Or the button would click as well.
 					event.preventDefault()
 					onDescend(directory.data.uuid)
 				}
