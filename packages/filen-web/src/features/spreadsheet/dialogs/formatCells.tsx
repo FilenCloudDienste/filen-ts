@@ -46,6 +46,7 @@ import {
 	HORIZONTAL_ALIGNS,
 	MAX_INDENT,
 	VERTICAL_ALIGNS,
+	wholeIndent,
 	type SheetSwatch
 } from "@/features/spreadsheet/toolbar/toolbar.logic"
 import { sheetLocaleOf } from "@/features/spreadsheet/formulaBar/sheetLocale"
@@ -612,7 +613,7 @@ function AlignmentTab({ look, onLook }: TabProps) {
 			<NumberField
 				id="format-cells-indent"
 				label={t("previewSheetFormatIndent")}
-				value={look.indent}
+				value={wholeIndent(look.indent)}
 				min={0}
 				max={MAX_INDENT}
 				onValue={indent => {

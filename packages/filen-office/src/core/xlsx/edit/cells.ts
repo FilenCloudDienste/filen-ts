@@ -37,6 +37,7 @@ import type { NumFmt } from "../../sheet/numfmt/parse"
 import { encodeXstring, type XlsxDocument } from "./document"
 import type { RecalculatedCell } from "../../sheet/formula/index"
 import { ENGINE_SLICE, StyleLimitError, cellStep, clearFormats, reportLogged, typedXf } from "./format"
+import { joinedRuns, paragraphRuns } from "./formatRuns"
 import { sliceClock, type SliceClock, type Slicing } from "../../slicing"
 import { ABSENT, CellLog, type CellState } from "./history"
 import { typedSpills } from "./spill"
@@ -689,13 +690,17 @@ export async function spliceText(
 				: ABSENT
 	} else {
 		const strings = document.workbook.sharedStrings
-		const runs =
+		const spliced =
 			existing.kind === CellKind.SHARED_STRING
 				? splicedRuns(strings.runs(existing.value) ?? [], text.length, from - shift, to - shift, replacement)
 				: null
 		let value: number
 
-		if (runs !== null && runs.length > 0) {
+		if (spliced !== null && spliced.length > 0) {
+			// As the file saved reads back: runs left beside one in their font join it, and in an OpenDocument cell a line
+			// end goes to the run before it.
+			const runs = document.workbook.format === "ods" ? paragraphRuns(spliced) : joinedRuns(spliced)
+
 			value = strings.append(encodeXstring(next), runs)
 			document.workbook.changes.sharedStringsAppended()
 		} else value = sharedString(document, next)

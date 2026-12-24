@@ -198,6 +198,7 @@ export interface ColorChoice {
 export interface CellLook {
 	readonly align: SheetHorizontalAlign | "general"
 	readonly valign: SheetVerticalAlign
+	// Levels, a part of one too (an OpenDocument margin).
 	readonly indent: number
 	// Counter-clockwise, -90 to 90.
 	readonly degrees: number

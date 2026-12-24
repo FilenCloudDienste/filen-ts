@@ -99,6 +99,17 @@ describe("spreadsheet toolbar", () => {
 		expect(indentPatch({ indent: 15, align: "left" }, 1)).toBeNull()
 	})
 
+	it("steps an indent that is no whole level (an OpenDocument margin) to the next one", () => {
+		expect(indentPatch({ indent: 1.575, align: "left" }, 1)).toEqual({ indent: 2 })
+		expect(indentPatch({ indent: 1.575, align: "left" }, -1)).toEqual({ indent: 1 })
+		expect(indentPatch({ indent: 0.751, align: "left" }, -1)).toEqual({ indent: 0 })
+		// 0.353 cm and 0.352 cm: a level as LibreOffice writes one, so a step is seen.
+		expect(indentPatch({ indent: 1.001, align: "left" }, -1)).toEqual({ indent: 0 })
+		expect(indentPatch({ indent: 0.998, align: "left" }, 1)).toEqual({ indent: 2 })
+		// Past Excel's most levels, one more takes none away.
+		expect(indentPatch({ indent: 15.5, align: "left" }, 1)).toBeNull()
+	})
+
 	it("turns the text to an angle, and back to horizontal when it is picked again", () => {
 		expect(ORIENTATIONS.map(orientation => orientation.rotation)).toEqual([45, 135, 255, 90, 180])
 		expect(rotationPatch(0, 45)).toEqual({ rotation: 45 })

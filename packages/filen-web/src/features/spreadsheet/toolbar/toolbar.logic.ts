@@ -332,12 +332,22 @@ export function valignPatch(valign: SheetVerticalAlign): SheetFormatPatch {
 // Excel's most indent levels.
 export const MAX_INDENT = 15
 
-// Increase or Decrease Indent: a level more or less; an indent needs an alignment that takes one, so General and
+// How close to a whole level an indent counts as one (an OpenDocument margin of 0.353 cm is 1.001 levels).
+const INDENT_TOLERANCE = 0.05
+
+// An indent as a whole number of levels, one that indents never as none.
+export function wholeIndent(indent: number): number {
+	return indent > 0 ? Math.max(1, Math.round(indent)) : 0
+}
+
+// Increase or Decrease Indent: to the next whole level; an indent needs an alignment that takes one, so General and
 // the centred ones become left as in Excel. Null when there is no level to take away.
 export function indentPatch(format: Pick<ActiveFormat, "indent" | "align">, delta: 1 | -1): SheetFormatPatch | null {
-	const indent = Math.min(MAX_INDENT, Math.max(0, format.indent + delta))
+	const nearest = Math.round(format.indent)
+	const from = Math.abs(format.indent - nearest) < INDENT_TOLERANCE ? nearest : format.indent
+	const indent = delta > 0 ? Math.min(MAX_INDENT, Math.floor(from) + 1) : Math.max(0, Math.ceil(from) - 1)
 
-	if (indent === format.indent) {
+	if (delta > 0 ? indent <= from : indent >= from) {
 		return null
 	}
 

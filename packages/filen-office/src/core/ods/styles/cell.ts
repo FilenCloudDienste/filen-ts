@@ -16,6 +16,19 @@ import type { OdsIssues } from "../issues"
 const DEFAULT_FONT = "Liberation Sans"
 const DEFAULT_SIZE = 10
 
+// An indent level's margin in points: LibreOffice's indent step.
+const INDENT_POINTS = 10
+
+// A margin as indent levels, to 1/1000 of a level: indentPoints of a level reads back as that level.
+function indentLevel(points: number): number {
+	return Math.round((points / INDENT_POINTS) * 1000) / 1000
+}
+
+// The margin of `level` indent levels, in points.
+export function indentPoints(level: number): number {
+	return Math.round(level * 1000) / (1000 / INDENT_POINTS)
+}
+
 export interface OdsColumnStyle {
 	// Pixels, NaN for none.
 	readonly widthPx: number
@@ -106,7 +119,38 @@ function borderEdge(value: string | undefined, lineWidth: string | undefined): X
 	return color === undefined ? { style } : { style, color: { argb: color } }
 }
 
+// Whether a style's text is struck through, by the nearest style of its chain that says: LibreOffice turns the line off
+// by its type alone (style:text-line-through-type="none"), over a parent's line too.
+function struck(style: ResolvedOdfStyle): boolean {
+	for (let k = style.chain.length - 1; k >= 0; k--) {
+		const text = style.chain[k]?.properties.get("text")?.attributes
+		const line = text?.get("style:text-line-through-style")
+
+		if (line === "none" || text?.get("style:text-line-through-type") === "none") return false
+		if (line !== undefined) return true
+	}
+
+	return false
+}
+
+// A span's colour, by the nearest style of its chain that says: style:use-window-font-color is the automatic
+// one, whatever fo:color says beside it.
+function spanColor(style: ResolvedOdfStyle): number | "auto" | undefined {
+	for (let k = style.chain.length - 1; k >= 0; k--) {
+		const text = style.chain[k]?.properties.get("text")?.attributes
+		const color = argb(text?.get("fo:color"))
+
+		if (text?.get("style:use-window-font-color") === "true") return "auto"
+		if (color !== undefined) return color
+	}
+
+	return undefined
+}
+
 function horizontal(paragraph: OdfProperties, cell: OdfProperties): SheetHorizontalAlign | "general" | undefined {
+	// LibreOffice writes a repeated content's fo:text-align too ("start"), and reads the content repeated over both it
+	// and the source.
+	if (cell.attributes.get("style:repeat-content") === "true") return "fill"
 	if (cell.attributes.get("style:text-align-source") === "value-type") return undefined
 
 	switch (paragraph.attributes.get("fo:text-align")) {
@@ -121,7 +165,7 @@ function horizontal(paragraph: OdfProperties, cell: OdfProperties): SheetHorizon
 		case "justify":
 			return "justify"
 		default:
-			return cell.attributes.get("style:repeat-content") === "true" ? "fill" : undefined
+			return undefined
 	}
 }
 
@@ -240,52 +284,68 @@ export class OdsCellStyles {
 		return this.resolver.resolve("table-cell", name, "content")
 	}
 
-	font(style: ResolvedOdfStyle): XlsxFont {
-		return this.fontOf(style.properties("text"))
-	}
-
-	fontOf(text: OdfProperties): XlsxFont {
+	// `span`: a text style's, where what its own styles turn off is kept as such (bold: false) rather than left out.
+	font(style: ResolvedOdfStyle, span = false): XlsxFont {
+		const text = style.properties("text")
+		const defaults = this.sheet.defaults.get("text")
+		const sets = (attribute: string): boolean =>
+			span && style.chain.some(link => link !== defaults && link.properties.get("text")?.attributes.has(attribute) === true)
 		const face = text.attributes.get("style:font-name")
 		const family = (face === undefined ? undefined : this.sheet.fontFaces.get(face)?.family) ?? text.attributes.get("fo:font-family")
 		const size = parseLength(text.attributes.get("fo:font-size"))
 		const weight = text.attributes.get("fo:font-weight")
 		const position = text.attributes.get("style:text-position")
 		const underline = text.attributes.get("style:text-underline-style")
-		const strike = text.attributes.get("style:text-line-through-style")
-		const color = argb(text.attributes.get("fo:color"))
+		const slant = text.attributes.get("fo:font-style")
+		const shadow = text.attributes.get("fo:text-shadow")
+		const color = span ? spanColor(style) : argb(text.attributes.get("fo:color"))
 		const font: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = {
 			name: family?.replace(/^['"]|['"]$/g, "") ?? DEFAULT_FONT,
 			size: size ?? DEFAULT_SIZE
 		}
 
 		if (weight === "bold" || Number(weight) >= 600) font.bold = true
-		if (text.attributes.get("fo:font-style") === "italic" || text.attributes.get("fo:font-style") === "oblique") font.italic = true
+		else if (sets("fo:font-weight")) font.bold = false
+
+		if (slant === "italic" || slant === "oblique") font.italic = true
+		else if (sets("fo:font-style")) font.italic = false
+
 		if (underline !== undefined && underline !== "none") {
 			font.underline = text.attributes.get("style:text-underline-type") === "double" ? "double" : "single"
-		}
-		if (strike !== undefined && strike !== "none") font.strike = true
-		if (color !== undefined) font.color = { argb: color }
+		} else if (sets("style:text-underline-style")) font.underline = "none"
+
+		if (struck(style)) font.strike = true
+		else if (sets("style:text-line-through-style") || sets("style:text-line-through-type")) font.strike = false
+
+		if (color !== undefined) font.color = color === "auto" ? { auto: true } : { argb: color }
+
 		if (text.attributes.get("style:text-outline") === "true") font.outline = true
-		if (text.attributes.get("fo:text-shadow") !== undefined && text.attributes.get("fo:text-shadow") !== "none") font.shadow = true
+		else if (sets("style:text-outline")) font.outline = false
+
+		if (shadow !== undefined && shadow !== "none") font.shadow = true
+		else if (sets("fo:text-shadow")) font.shadow = false
+
 		if (position !== undefined) {
 			const first = position.trim().split(/\s+/)[0] ?? ""
 
 			if (first === "super" || (first.endsWith("%") && Number(first.slice(0, -1)) > 0)) font.vertAlign = "superscript"
 			else if (first === "sub" || (first.endsWith("%") && Number(first.slice(0, -1)) < 0)) font.vertAlign = "subscript"
+			else if (sets("style:text-position")) font.vertAlign = "baseline"
 		}
 
 		return font
 	}
 
 	// A text style's own properties (family text, a span's) as a run font: only what it sets, the cell's font
-	// giving the rest.
+	// giving the rest. What the style or an ancestor turns off is false, "none" or the automatic colour, for the cell's
+	// not to show.
 	textFont(name: string): XlsxFont {
 		let font = this.textFonts.get(name)
 
 		if (font === undefined) {
-			const properties = this.resolver.resolve("text", name, "content").properties("text")
-			const full = this.fontOf(properties)
-			const own: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = { ...full }
+			const style = this.resolver.resolve("text", name, "content")
+			const properties = style.properties("text")
+			const own: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = this.font(style, true)
 
 			if (!properties.attributes.has("style:font-name") && !properties.attributes.has("fo:font-family")) delete own.name
 			if (!properties.attributes.has("fo:font-size")) delete own.size
@@ -352,8 +412,7 @@ export class OdsCellStyles {
 			else if (degrees !== 0) this.issues.add("rotation", undefined, String(degrees))
 		}
 
-		// An indent level is three widths of the default font's digit (about 3 × 7 px).
-		if (indent !== undefined && indent > 0) out.indent = Math.max(1, Math.round(pointsToPixels(indent) / 21))
+		if (indent !== undefined && indentLevel(indent) > 0) out.indent = indentLevel(indent)
 		if (cell.attributes.get("style:writing-mode") === "rl-tb" || paragraph.attributes.get("style:writing-mode") === "rl-tb") {
 			out.readingOrder = 2
 		}

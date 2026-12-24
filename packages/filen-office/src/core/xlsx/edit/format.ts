@@ -8,6 +8,7 @@ import { runSliced, sliceClock, type SliceClock, type Slicing } from "../../slic
 import { AxisChange, partialAxis, restoreAxisChange, wholeAxis, wholeAxisTargets, type PositionedPatch } from "./formatAxes"
 import { CellLog, cellKeyOf } from "./history"
 import { fittedRows } from "./formatHeights"
+import { patchedParts, RunPatcher } from "./formatRuns"
 import type { EngineCell, RecalculatedCell } from "../../sheet/formula/formulaEngine"
 import type { SheetChangeSink, SheetEditStep, SheetHandled } from "../../sheet/registry"
 
@@ -456,7 +457,8 @@ function areaOf(range: SheetRange): number {
 }
 
 // Puts every logged cell of a format edit back as `which` side has it, through one batch (see planSteps): such an
-// edit changed styles only, so the cells' contents, formulas and shown results are the same on both sides.
+// edit changed styles only (and rich text's fonts), so the cells' texts, formulas and shown results are the same on
+// both sides.
 function restoreStyles(store: SheetStore, log: CellLog, which: "before" | "after"): void {
 	const states = which === "before" ? log.before : log.after
 	const cells: CellWrite[] = []
@@ -506,16 +508,18 @@ export interface FormatPlanEntry {
 // Runs a format edit range by range, each seeing what the ones before it did: whole columns and rows through their
 // axes (formatAxes.ts), other ranges cell by cell. Refused, with nothing changed, past the edit's cell budget or the
 // workbook's style limit.
-// `fitRows`: the edit may change font sizes, so the rows it touched fit their fonts again (formatHeights.ts).
+// `fitRows`: the edit may change font sizes, so the rows it touched fit their fonts again (formatHeights.ts). `runs`:
+// what the fonts of rich text take besides what changes of their cell's (formatRuns.ts).
 export function formatPlan(
 	document: XlsxDocument,
 	sheet: SheetId,
 	entries: readonly FormatPlanEntry[],
 	changes: SheetChangeSink,
 	slicing?: Slicing,
-	fitRows = false
+	fitRows = false,
+	runs = new RunPatcher(document, new Set())
 ): Promise<SheetHandled> {
-	return runSliced(planSteps(document, sheet, entries, changes, fitRows), slicing === undefined ? undefined : sliceClock(slicing))
+	return runSliced(planSteps(document, sheet, entries, changes, fitRows, runs), slicing === undefined ? undefined : sliceClock(slicing))
 }
 
 // Cells written between the host's turns are counted in these.
@@ -528,7 +532,8 @@ function* planSteps(
 	sheet: SheetId,
 	entries: readonly FormatPlanEntry[],
 	changes: SheetChangeSink,
-	fitRows: boolean
+	fitRows: boolean,
+	runs: RunPatcher
 ): Generator<void, SheetHandled> {
 	const model = document.model(sheet)
 
@@ -540,8 +545,8 @@ function* planSteps(
 	const looked: SheetRange[] = []
 	let budget = SHEET_MAX_EDIT_CELLS
 	let written = 0
-	// A format changes cells' styles only (and adds or drops cells without content): written to the store in
-	// batches, so a block is rebuilt once per batch rather than once per cell it gains.
+	// A format changes cells' styles only (and rich text's fonts, and adds or drops cells without content): written to
+	// the store in batches, so a block is rebuilt once per batch rather than once per cell it gains.
 	const pending: CellWrite[] = []
 	const flush = (): void => {
 		if (pending.length === 0) return
@@ -643,6 +648,40 @@ function* planSteps(
 		if (error instanceof StyleLimitError) return refuse("styleLimit")
 
 		throw error
+	}
+
+	// Rich text's own fonts, once its cells have their formats.
+	if (document.workbook.sharedStrings.hasRich) {
+		let seen = 0
+
+		for (const { range, existing } of entries) {
+			// A neighbour's border is no font.
+			if (existing === true) continue
+
+			for (let row = range.startRow; row <= Math.min(range.endRow, store.rowExtent - 1); row += BLOCK_ROWS) {
+				const band = { ...range, startRow: row, endRow: Math.min(range.endRow, row + BLOCK_ROWS - 1) }
+
+				store.forEachCell(band, (at, col, slot) => {
+					seen++
+
+					if (store.kind(slot) !== CellKind.SHARED_STRING || store.formula(slot) >= 0) return
+
+					const style = store.style(slot)
+					const value = runs.string(store.value(slot), log.before[log.indexOf(sheet, at, col)]?.style ?? style, style)
+
+					if (value === store.value(slot)) return
+
+					log.touch(sheet, at, col, () => document.state(sheet, at, col), true)
+					pending.push({ row: at, col, kind: CellKind.SHARED_STRING, value, style, formula: -1, origin: -1 })
+				})
+				flush()
+
+				if (seen >= CELLS_PER_BATCH) {
+					seen = 0
+					yield
+				}
+			}
+		}
 	}
 
 	if (log.size === 0 && !axes.changed) return null
@@ -786,7 +825,8 @@ export function applyFormat(
 		ranges.map(range => ({ range, patch: patchCell })),
 		changes,
 		slicing,
-		patch.size !== undefined
+		patch.size !== undefined,
+		new RunPatcher(document, patchedParts(patch))
 	)
 }
 

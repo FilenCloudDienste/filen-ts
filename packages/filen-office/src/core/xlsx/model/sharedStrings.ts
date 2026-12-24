@@ -85,6 +85,11 @@ export class SharedStrings implements XlsxSharedStrings {
 		)
 	}
 
+	// Whether any entry has runs.
+	get hasRich(): boolean {
+		return this.richSource.indexes.length > 0 || this.appendedRuns.size > 0
+	}
+
 	isRich(index: number): boolean {
 		return index < this.sourceLength ? this.richSlot(index) >= 0 : this.appendedRuns.has(index)
 	}

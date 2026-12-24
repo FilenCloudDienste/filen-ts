@@ -148,7 +148,21 @@ export interface TextLine {
 	readonly px: number
 }
 
-// A run of the text: from `start` (UTF-16) to the next run's start, in `style` merged over the cell's.
+// A run's look over its cell's, less what the run turns off of the cell's format. What the cell shows in its place (a
+// conditional format's colour) stays.
+export function runStyle(cell: SheetRenderStyle, run: SheetRenderStyle): SheetRenderStyle {
+	const { off, ...own } = run
+
+	if (off === undefined) return { ...cell, ...own }
+
+	const under: { -readonly [K in keyof SheetRenderStyle]: SheetRenderStyle[K] } = { ...cell }
+
+	for (const key of Object.keys(off) as (keyof typeof off)[]) if (under[key] === off[key]) delete under[key]
+
+	return { ...under, ...own }
+}
+
+// A run of the text: from `start` (UTF-16) to the next run's start, in `style` over the cell's (runStyle).
 export interface TextRun {
 	readonly start: number
 	readonly style: SheetRenderStyle
@@ -166,7 +180,7 @@ function pieces(text: string, runs: readonly TextRun[] | null, cell: SheetRender
 		const run = runs[i] as TextRun
 		const end = i + 1 < runs.length ? (runs[i + 1]?.start ?? text.length) : text.length
 
-		if (end > run.start) out.push({ text: text.slice(run.start, end), style: { ...cell, ...run.style } })
+		if (end > run.start) out.push({ text: text.slice(run.start, end), style: runStyle(cell, run.style) })
 	}
 
 	return out

@@ -56,7 +56,7 @@ import type {} from "../../../core/sheet/session"
 import type {} from "../../../core/xlsx/hyperlinks/feature"
 import { anchorBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
-import { DEFAULT_POINTS, textFont } from "../paint/text"
+import { DEFAULT_POINTS, runStyle, textFont } from "../paint/text"
 import { entryInput, entryRuns, entryText } from "../tiles"
 import type { AxisView, GridView } from "../view"
 import { PdfCanvas, PdfShapeCache, canvasFont, canvasText } from "./pdfCanvas"
@@ -742,7 +742,7 @@ class SheetPdfExport {
 				const runs = ((tile.flags[entry] ?? 0) & CellFlag.RICH) === 0 ? null : entryRuns(tile, entry)
 
 				for (let k = 1; runs !== null && k < runs.length; k += 2)
-					this.shapes.get(canvasText(text), request({ ...style, ...model.style(runs[k] ?? 0) }), loads)
+					this.shapes.get(canvasText(text), request(runStyle(style, model.style(runs[k] ?? 0))), loads)
 			}
 		}
 

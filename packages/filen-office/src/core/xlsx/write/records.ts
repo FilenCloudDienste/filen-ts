@@ -378,7 +378,9 @@ function alignmentMarkup(alignment: XlsxAlignment | undefined, prefix: string): 
 	if (alignment.vertical !== undefined) markup += attr("vertical", alignment.vertical)
 	if (alignment.textRotation !== undefined) markup += attr("textRotation", alignment.textRotation)
 	if (alignment.wrapText !== undefined) markup += attr("wrapText", alignment.wrapText ? 1 : 0)
-	if (alignment.indent !== undefined) markup += attr("indent", alignment.indent)
+	// Whole levels (§18.8.1 indent is an unsigned int); an OpenDocument margin may be a part of one.
+	if (alignment.indent !== undefined)
+		markup += attr("indent", alignment.indent > 0 ? Math.max(1, Math.round(alignment.indent)) : alignment.indent)
 	if (alignment.relativeIndent !== undefined) markup += attr("relativeIndent", alignment.relativeIndent)
 	if (alignment.justifyLastLine !== undefined) markup += attr("justifyLastLine", alignment.justifyLastLine ? 1 : 0)
 	if (alignment.shrinkToFit !== undefined) markup += attr("shrinkToFit", alignment.shrinkToFit ? 1 : 0)

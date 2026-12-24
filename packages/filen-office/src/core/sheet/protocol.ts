@@ -294,6 +294,8 @@ export interface SheetRenderStyle {
 	readonly strike?: boolean
 	readonly underline?: SheetUnderline
 	readonly script?: "superscript" | "subscript"
+	// A rich text run's only: what its cell's format gives and the run does not show (a plain word in a bold cell).
+	readonly off?: Pick<SheetRenderStyle, "bold" | "italic" | "strike" | "underline" | "script" | "color">
 	readonly color?: SheetRgb
 	// A solid background, or a gradient's average.
 	readonly fill?: SheetRgb

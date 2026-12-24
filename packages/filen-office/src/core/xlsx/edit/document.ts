@@ -192,6 +192,8 @@ export interface XlsxFormatWriter {
 	// Why an edit just made cannot be written (SheetSessionDocument.checkEdit), null when it can.
 	// Before each edit runs (SheetSessionDocument.beginEdit).
 	begin?(document: XlsxDocument, command: SheetCommand): void
+	// A copy was made of cells as they are now (XlsxDocument.clip).
+	copied?(document: XlsxDocument, clip: XlsxClip): void
 	// The edit checked last was refused and undone (SheetSessionDocument.editUndone).
 	refused?(document: XlsxDocument): void
 	check?(document: XlsxDocument, touched: ReadonlyMap<SheetId, readonly SheetRange[]>, command: SheetCommand): SheetRefusal | null
@@ -211,6 +213,9 @@ const LEGACY_KINDS: ReadonlySet<SheetFileKind> = new Set(["xls", "xlt", "xlsb"])
 export function isLegacyKind(kind: SheetFileKind): boolean {
 	return LEGACY_KINDS.has(kind)
 }
+
+// What a rich text run may leave out of its cell's look (SheetRenderStyle.off).
+const RUN_LOOK = ["bold", "italic", "strike", "underline", "script", "color"] as const
 
 // What a formula the engine does not calculate shows when its file stored no result for it.
 const NAME_ERROR = "#NAME?"
@@ -1173,9 +1178,10 @@ export class XlsxDocument {
 		return index
 	}
 
-	// The runs of a rich shared string in a cell of format `xf`: each run's start in the shown text and its look (the
-	// cell's, with the run's own font in place of the cell's: a run's properties are its whole font, §18.4.7).
-	// Null for plain text.
+	// The runs of a rich shared string in a cell of format `xf`: each run's start in the shown text and its look, laid
+	// over the cell's when drawn. In SpreadsheetML a run's properties are its whole font (§18.4.7): the cell's effects and
+	// colour it lacks are off. An OpenDocument span takes from the cell what it does not set (ODF 1.3 Part 3 §16.2): only
+	// those it turns off are. A number format's colour (`color`) shows in every run without one. Null for plain text.
 	richRuns(index: number, xf: number, color: number): { readonly starts: readonly number[]; readonly styles: readonly number[] } | null {
 		const strings = this.workbook.sharedStrings
 
@@ -1198,7 +1204,7 @@ export class XlsxDocument {
 
 		for (const run of runs) {
 			starts.push(offset)
-			styles.push(run.font === null ? this.interner.intern(cell) : this.interner.intern(this.withFont(cell, run.font)))
+			styles.push(run.font === null ? this.interner.intern(cell) : this.interner.intern(this.withFont(cell, run.font, color >= 0)))
 			offset += decodeXstring(run.text).length
 		}
 
@@ -1211,7 +1217,7 @@ export class XlsxDocument {
 		return result
 	}
 
-	private withFont(cell: SheetRenderStyle, font: XlsxFont): SheetRenderStyle {
+	private withFont(cell: SheetRenderStyle, font: XlsxFont, coloured: boolean): SheetRenderStyle {
 		const {
 			font: _font,
 			size: _size,
@@ -1243,6 +1249,17 @@ export class XlsxDocument {
 		const rgb = this.styles.color(font.color)
 
 		if (rgb >= 0 && font.color?.auto !== true) style.color = rgb
+
+		const whole = this.workbook.format !== "ods"
+		const off = RUN_LOOK.filter(
+			key =>
+				cell[key] !== undefined &&
+				style[key] === undefined &&
+				(whole || (key === "script" ? font.vertAlign : font[key]) !== undefined) &&
+				!(coloured && key === "color")
+		)
+
+		if (off.length > 0) style.off = Object.fromEntries(off.map(key => [key, cell[key]]))
 
 		return style
 	}
@@ -5766,6 +5783,12 @@ export class XlsxDocument {
 			formulaHidden: this.styles.formulaHidden(view.xf),
 			fill: this.styles.fill(view.xf)
 		}
+	}
+
+	// A copy the session made, its latest from now on.
+	holdCopy(clip: XlsxClip): void {
+		this.clip = clip
+		this.writer?.copied?.(this, clip)
 	}
 
 	// Results stored from now on may follow from the edit; and whether the format's writer can hold what it does (an

@@ -3,7 +3,7 @@ import type { SheetBorderLine, SheetRenderStyle } from "../../sheet/protocol"
 import type { SheetStyles } from "../../sheet/style/resolve"
 import type { XlsxFont } from "../../xlsx/model/types"
 import { escapeAttribute } from "../../xml/index"
-import type { OdsCellStyles } from "../styles/cell"
+import { indentPoints, type OdsCellStyles } from "../styles/cell"
 import { dataStyles, readBack, sameShown } from "./dataStyle"
 
 // The automatic styles a save adds to content.xml (ODF 1.3 Part 3 §16.2): a cell format, a row height, a column
@@ -150,10 +150,14 @@ interface TextLook {
 	readonly bold?: boolean
 	readonly italic?: boolean
 	readonly strike?: boolean
+	// "none" and "baseline": turned off for a run in a cell with it, as bold, italic and strike are by false.
 	readonly underline?: string
-	readonly script?: "superscript" | "subscript"
-	// 0xRRGGBB.
-	readonly color?: number
+	readonly script?: "superscript" | "subscript" | "baseline"
+	// A run's only.
+	readonly outline?: boolean
+	readonly shadow?: boolean
+	// 0xRRGGBB, or for a run the automatic colour in a cell with another.
+	readonly color?: number | "auto"
 }
 
 function renderLook(style: SheetRenderStyle): TextLook {
@@ -170,7 +174,7 @@ function renderLook(style: SheetRenderStyle): TextLook {
 }
 
 function fontLook(font: XlsxFont, styles: SheetStyles): TextLook {
-	const color = font.color === undefined || font.color.auto === true ? -1 : styles.color(font.color)
+	const color = font.color === undefined ? -1 : font.color.auto === true ? "auto" : styles.color(font.color)
 
 	return {
 		...(font.name !== undefined && { name: font.name }),
@@ -178,9 +182,11 @@ function fontLook(font: XlsxFont, styles: SheetStyles): TextLook {
 		...(font.bold !== undefined && { bold: font.bold }),
 		...(font.italic !== undefined && { italic: font.italic }),
 		...(font.strike !== undefined && { strike: font.strike }),
-		...(font.underline !== undefined && font.underline !== "none" && { underline: font.underline }),
-		...((font.vertAlign === "superscript" || font.vertAlign === "subscript") && { script: font.vertAlign }),
-		...(color >= 0 && { color })
+		...(font.underline !== undefined && { underline: font.underline }),
+		...(font.vertAlign !== undefined && { script: font.vertAlign }),
+		...(font.outline !== undefined && { outline: font.outline }),
+		...(font.shadow !== undefined && { shadow: font.shadow }),
+		...((color === "auto" || color >= 0) && { color })
 	}
 }
 
@@ -191,8 +197,9 @@ function textProperties(look: TextLook, whole: boolean, face: (family: string) =
 
 	if (underline === "singleAccounting" || underline === "doubleAccounting") throw new StyleRefused("an accounting underline")
 
-	const underlined = underline !== undefined
-	const set = (on: boolean | undefined, value: string, off: string): string | undefined => (on === true ? value : whole ? off : undefined)
+	const underlined = underline === undefined ? undefined : underline !== "none"
+	const set = (on: boolean | undefined, value: string, off: string): string | undefined =>
+		on === true ? value : whole || on === false ? off : undefined
 
 	return [
 		"style:text-properties",
@@ -203,14 +210,23 @@ function textProperties(look: TextLook, whole: boolean, face: (family: string) =
 			["fo:font-style", set(look.italic, "italic", "normal")],
 			["style:text-underline-style", set(underlined, "solid", "none")],
 			["style:text-underline-type", underline === "double" ? "double" : undefined],
-			["style:text-underline-width", underlined ? "auto" : undefined],
-			["style:text-underline-color", underlined ? "font-color" : undefined],
+			["style:text-underline-width", underlined === true ? "auto" : undefined],
+			["style:text-underline-color", underlined === true ? "font-color" : undefined],
 			["style:text-line-through-style", set(look.strike, "solid", "none")],
 			[
 				"style:text-position",
-				look.script === "superscript" ? "super 58%" : look.script === "subscript" ? "sub 58%" : whole ? "0% 100%" : undefined
+				look.script === "superscript"
+					? "super 58%"
+					: look.script === "subscript"
+						? "sub 58%"
+						: whole || look.script === "baseline"
+							? "0% 100%"
+							: undefined
 			],
-			["fo:color", look.color === undefined ? undefined : hex(look.color)]
+			["style:text-outline", look.outline === undefined ? undefined : String(look.outline)],
+			["fo:text-shadow", look.shadow === undefined ? undefined : look.shadow ? "1pt 1pt" : "none"],
+			["style:use-window-font-color", look.color === "auto" ? "true" : undefined],
+			["fo:color", look.color === undefined || look.color === "auto" ? undefined : hex(look.color)]
 		]
 	]
 }
@@ -280,7 +296,7 @@ function cellStyleParts(styles: SheetStyles, xf: number, face: (family: string) 
 							? "justify"
 							: undefined
 		],
-		["fo:margin-left", render.indent === undefined ? undefined : points(render.indent * 15.75)]
+		["fo:margin-left", render.indent === undefined ? undefined : points(indentPoints(render.indent))]
 	]
 
 	return [
@@ -518,7 +534,7 @@ export class OdsStyleWriter {
 
 			if ("refused" in written) throw new StyleRefused(`the number format ${code} (${written.refused})`)
 
-			// What the save's verification reads back must show as the code did ("?" blanks have no attribute), the file
+			// What the save's verification reads back must show as the code did (not every "?" blank has an attribute), the file
 			// read back with the default palette.
 			if (!sameShown(code, readBack(written.styles, name), { palette }, {}))
 				throw new StyleRefused(`the number format ${code} (read back)`)

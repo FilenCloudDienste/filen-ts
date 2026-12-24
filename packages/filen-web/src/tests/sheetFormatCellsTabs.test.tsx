@@ -280,4 +280,35 @@ describe("the dialog", () => {
 			expect(applied).toEqual([{ indent: 0, rotation: 0 }])
 		})
 	})
+
+	it("shows an indent that is no whole level as one, and sends it only when changed", () => {
+		const applied: SheetFormatPatch[] = []
+
+		render(
+			<FormatCellsDialog
+				open
+				numFmt="0.00"
+				sample={null}
+				date1904={false}
+				look={{ ...PLAIN, align: "left", indent: 1.575 }}
+				theme={[]}
+				onOpenChange={() => undefined}
+				onApply={patch => {
+					applied.push(patch)
+				}}
+			/>
+		)
+
+		fireEvent.click(screen.getByRole("tab", { name: "Alignment" }))
+
+		const field = screen.getByLabelText<HTMLInputElement>("Indent")
+
+		expect(field.value).toBe("2")
+		fireEvent.click(screen.getByRole("switch", { name: "Wrap text" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		fireEvent.change(field, { target: { value: "3" } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+		expect(applied).toEqual([{ wrap: true }, { wrap: true, indent: 3 }])
+	})
 })

@@ -1,8 +1,10 @@
 import { spliceAll } from "../../arrays"
 import { NO_MACRO_FACTS } from "../../macros/types"
+import type { SliceClock } from "../../slicing"
 import { BytePieces, OpcPackage, bytesSource, memorySink, parseRelationships, writeZip, type ByteChunks } from "../../opc/index"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { encodeUtf8, escapeAttribute, escapeText, decodeUtf8 } from "../../xml/index"
+import { nativeDeflate, nativeDeflateChunks } from "../../docx/write/zip"
 import { XlsxParts } from "../../xlsx/package/parts"
 import { ChangeLog } from "../../xlsx/model/changes"
 import { XlsxWorkbook } from "../../xlsx/model/workbook"
@@ -13,6 +15,7 @@ import {
 	RowFlag,
 	rowRunAt,
 	type XlsxColRange,
+	type XlsxFont,
 	type XlsxRowRun,
 	type XlsxSheetModel,
 	type XlsxStyleTable,
@@ -20,6 +23,7 @@ import {
 } from "../../xlsx/model/types"
 import { saveXlsx } from "../../xlsx/write/save"
 import { stylesExtent, STYLES_CONTENT_TYPE, writeStyles } from "../../xlsx/write/styles"
+import { SharedStrings } from "../../xlsx/model/sharedStrings"
 import { StyleTable } from "../../xlsx/model/styles"
 import { XlsxDocument } from "../../xlsx/edit/document"
 import { RenderStyleTable } from "../../sheet/session"
@@ -35,7 +39,7 @@ import { callsOpenDocumentOnly } from "../formula/toXlsx"
 import { odsSource, type OdsSource } from "../source"
 import type { OdsIssue } from "../issues"
 import { SheetLossyReport, type SheetLossyKind } from "./report"
-import { abortClock, aborted, Aborted, showsDate, type SheetConversion, type SheetConvertOptions } from "./types"
+import { abortClock, aborted, Aborted, showsDate, showsWeekday, type SheetConversion, type SheetConvertOptions } from "./types"
 
 // An OpenDocument spreadsheet as a SpreadsheetML workbook: the reader's model (formulas already in Excel's grammar,
 // those it could not take holding their cached results) written by the xlsx writer as a package of its own, every
@@ -61,6 +65,8 @@ const RUN_CELL_BUDGET = 1 << 20
 const RUN_ROW_BUDGET = 1 << 20
 // Cells set in one store write.
 const WRITE_BATCH = 1 << 14
+// Parts whose format is compressed already.
+const COMPRESSED_MEDIA = /\.(?:png|jpe?g|gif|webp|mp3|m4a|aac|ogg|oga|flac|wma|mp4|m4v|mov|webm|ogv|avi|mkv|mpe?g|wmv)$/iu
 
 // What each kind of reader issue is lost as.
 const ISSUE_KINDS: Readonly<Record<OdsIssue["kind"], SheetLossyKind | null>> = {
@@ -132,7 +138,8 @@ function reportIssues(
 
 // Dates before 1900-03-01: OpenDocument counts from 1899-12-30, the 1900 date system counts a 1900-02-29 that was
 // not (ECMA-376 Part 1 §18.17.4.1), so their serials are a day lower in SpreadsheetML. Earlier than its day 1 a
-// date has no serial there: such cells are reported, their numbers kept. The 1904 date system has no such day
+// date has no serial there: such cells are reported, their numbers kept. A weekday's name needs no shift, as both
+// systems give it to a serial alike, but is not shown below 0 either. The 1904 date system has no such day
 // (§18.17.4.2): its serials are OpenDocument's from a 1904-01-01 null date, and only a date before that is reported.
 function shiftEarlyDates(
 	model: XlsxSheetModel,
@@ -143,6 +150,7 @@ function shiftEarlyDates(
 ): void {
 	const memo = new Map<string, boolean>()
 	const xfs = new Map<number, boolean>()
+	const weekdays = new Map<number, boolean>()
 	const writes: CellWrite[] = []
 
 	for (const block of model.store.blocks) {
@@ -160,7 +168,16 @@ function shiftEarlyDates(
 				let date = xfs.get(xf)
 
 				if (date === undefined) xfs.set(xf, (date = showsDate(codeOf(xf), memo)))
-				if (!date) continue
+				if (!date) {
+					if (value >= 0) continue
+
+					let weekday = weekdays.get(xf)
+
+					if (weekday === undefined) weekdays.set(xf, (weekday = showsWeekday(codeOf(xf))))
+					if (weekday) report.note("other", sheet)
+
+					continue
+				}
 
 				if (date1904) {
 					report.note("other", sheet)
@@ -179,6 +196,64 @@ function shiftEarlyDates(
 					col: block.cols[k] ?? 0,
 					kind: CellKind.NUMBER,
 					value: value - 1,
+					style: xf,
+					formula: block.formulas?.[k] ?? -1,
+					origin: -1
+				})
+			}
+		}
+	}
+
+	;(model.store as SheetStore).setCells(writes)
+}
+
+// A run's font of an OpenDocument span (what the span sets) as SpreadsheetML has one: whole (ECMA-376 Part 1 §18.4.7),
+// the cell's font giving the rest, what the span turns off left out.
+function wholeFont(cell: XlsxFont, run: XlsxFont): XlsxFont {
+	const font: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = { ...cell, ...run }
+
+	for (const effect of ["bold", "italic", "strike", "outline", "shadow"] as const) if (font[effect] === false) delete font[effect]
+
+	if (font.color?.auto === true) delete font.color
+	if (font.underline === "none") delete font.underline
+	if (font.vertAlign === "baseline") delete font.vertAlign
+
+	return font
+}
+
+// The sheet's rich strings moved to `strings`, their runs' fonts whole. A string is one per format of the cells holding
+// it (`known`: by format and source string), whose fonts its runs show.
+function completeRuns(model: XlsxSheetModel, ods: XlsxWorkbook, strings: SharedStrings, known: Map<string, number>): void {
+	const { fonts, cellXfs } = ods.styles
+	const writes: CellWrite[] = []
+
+	for (const block of model.store.blocks) {
+		for (let index = 0; index < block.rowCount; index++) {
+			const end = block.rowStarts[index + 1] ?? 0
+
+			for (let k = block.rowStarts[index] ?? 0; k < end; k++) {
+				if (block.kinds[k] !== CellKind.SHARED_STRING) continue
+
+				const value = block.values[k] ?? 0
+				const xf = block.styles[k] ?? 0
+				const key = `${String(xf)}:${String(value)}`
+				let whole = known.get(key)
+
+				if (whole === undefined) {
+					const cell = fonts[cellXfs[xf]?.fontId ?? 0] ?? {}
+
+					whole = strings.append(
+						ods.sharedStrings.text(value),
+						ods.sharedStrings.runs(value)?.map(run => (run.font === null ? run : { ...run, font: wholeFont(cell, run.font) }))
+					)
+					known.set(key, whole)
+				}
+
+				writes.push({
+					row: block.firstRow + (block.rows[index] ?? 0),
+					col: block.cols[k] ?? 0,
+					kind: CellKind.SHARED_STRING,
+					value: whole,
 					style: xf,
 					formula: block.formulas?.[k] ?? -1,
 					origin: -1
@@ -394,12 +469,16 @@ function placeStyleRuns(
 
 	if (rowStyles.size > 0) {
 		const rows: RowProperties[] = []
+		// Read before the store holds the rows: a run's row it holds is no longer the run's.
+		const rowRuns = model.rowRuns
 
 		for (const [row, style] of rowStyles) {
 			const block = store.blocks[store.blockOf(row)]
 			const index = block === undefined || row < block.firstRow ? -1 : block.rowIndex(row)
-			const flags = block !== undefined && index >= 0 ? (block.rowFlags[index] ?? 0) : 0
-			const height = block !== undefined && index >= 0 ? (block.rowHeights[index] ?? Number.NaN) : Number.NaN
+			const stored = block !== undefined && index >= 0
+			const run = stored ? undefined : rowRunAt(rowRuns, row)
+			const flags = stored ? (block.rowFlags[index] ?? 0) : (run?.flags ?? 0)
+			const height = stored ? (block.rowHeights[index] ?? Number.NaN) : (run?.heightPt ?? Number.NaN)
 
 			rows.push({ row, height, style, flags: flags | RowFlag.CUSTOM_FORMAT })
 		}
@@ -829,13 +908,28 @@ function noteDrawings(parts: Map<string, Uint8Array>, overrides: string[], workb
 	})
 }
 
-async function zipped(parts: ReadonlyMap<string, Uint8Array>): Promise<Uint8Array> {
+// The parts as a package: the save copies those it does not rewrite as they are compressed here.
+async function zipped(parts: ReadonlyMap<string, Uint8Array>, clock: SliceClock | undefined): Promise<Uint8Array> {
 	const sink = memorySink()
+	const deflate = nativeDeflate()
+	const deflateChunks = nativeDeflateChunks()
 
 	await writeZip(
-		{ items: [...parts].map(([name, bytes]) => ({ kind: "data" as const, name, bytes: BytePieces.of([bytes]), compress: false })) },
+		{
+			items: [...parts].map(([name, bytes]) => ({
+				kind: "data" as const,
+				name,
+				bytes: BytePieces.of([bytes]),
+				compress: !COMPRESSED_MEDIA.test(name)
+			}))
+		},
 		null,
-		sink
+		sink,
+		{
+			...(deflate !== undefined && { deflate }),
+			...(deflateChunks !== undefined && { deflateChunks }),
+			...(clock !== undefined && { slicing: clock })
+		}
 	)
 
 	return sink.bytes()
@@ -938,6 +1032,8 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 	const rowBudget: RunBudget = { left: RUN_ROW_BUDGET }
 	const probe = new XlsxDocument(ods, new RenderStyleTable(), { kind: "ods" })
 	const styles = ods.styles
+	const sharedStrings = SharedStrings.empty(() => null)
+	const rich = new Map<string, number>()
 
 	for (const entry of ods.sheets) {
 		const model = entry.model
@@ -951,6 +1047,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 			return { ok: false, reason: "tooLarge", message: `${entry.name} has more formatted rows than a conversion lays out` }
 		if (!placeRowRuns(model, rowBudget))
 			return { ok: false, reason: "tooLarge", message: `${entry.name} has more rows of their own than a conversion lays out` }
+		completeRuns(model, ods, sharedStrings, rich)
 		shiftEarlyDates(model, xf => probe.styles.numFmtCode(xf), entry.name, report, ods.date1904)
 
 		// Content hidden on a protected sheet (style:cell-protect="hidden-and-protected", ODF 1.3 Part 3 §20.253):
@@ -1049,7 +1146,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 		indexedColors: odsStyles.indexedColors === null ? null : [...odsStyles.indexedColors]
 	})
 
-	const opc = await OpcPackage.open(bytesSource(await zipped(parts)))
+	const opc = await OpcPackage.open(bytesSource(await zipped(parts, clock)))
 	const xlsxParts = new XlsxParts(opc, await opc.contentTypes())
 	const finalChanges = new ChangeLog(name => xlsxParts.loadedRelationships(name))
 	const final = new XlsxWorkbook({
@@ -1062,7 +1159,7 @@ export async function odsToXlsx(source: Uint8Array, options: SheetConvertOptions
 		sheets: ods.sheets,
 		definedNames: ods.definedNames,
 		styles: written,
-		sharedStrings: ods.sharedStrings,
+		sharedStrings,
 		theme: null,
 		date1904: ods.date1904,
 		calc: ods.calc,
