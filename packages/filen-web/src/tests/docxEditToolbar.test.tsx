@@ -657,6 +657,30 @@ describe("DocxEditToolbar list libraries", () => {
 		expect(onInputDone).toHaveBeenCalledWith(5)
 	})
 
+	it("states the indent limit in centimetres too, as the fields may be in them", async () => {
+		const language = vi.spyOn(navigator, "language", "get").mockReturnValue("de-DE")
+
+		render(
+			<DocxListDefineDialog
+				inputRequest={{ type: "list.define", detail: "multilevel", nonce: 8 }}
+				requestInput={vi.fn()}
+				onInputDone={vi.fn()}
+				execute={vi.fn()}
+				media={{ addMedia: vi.fn(), releaseMedia: vi.fn() }}
+				editor={undefined}
+				pictures
+			/>
+		)
+
+		const indent = await screen.findByLabelText("Text indent (cm)")
+
+		fireEvent.change(indent, { target: { value: "56" } })
+		expect(screen.getByText(/indents up to 22 inches \(55\.88 cm\)\.$/u)).toBeTruthy()
+		fireEvent.change(indent, { target: { value: "55.88" } })
+		expect(screen.queryByText(/indents up to 22 inches/u)).toBeNull()
+		language.mockRestore()
+	})
+
 	it("defines a bullet from its dialog's characters, and refuses more than one", async () => {
 		const execute = vi.fn()
 

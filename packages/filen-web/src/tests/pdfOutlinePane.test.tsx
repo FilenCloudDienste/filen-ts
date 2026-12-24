@@ -253,6 +253,34 @@ describe("PdfOutlinePane", () => {
 		expect(run).toHaveBeenLastCalledWith("outline.add", { parent: [], index: 3, title: "Appendix", page: 6 })
 	})
 
+	it("points a bookmark to the page shown from its menu, without going anywhere", async () => {
+		mockViewportHeight(element => element.getAttribute("role") === "tree", 280)
+
+		const run = vi.fn()
+		const onGo = vi.fn()
+
+		render(
+			<PdfOutlinePane
+				document={DOCUMENT}
+				outline={[
+					{ title: "Part", depth: 0, dest: [0], index: 0 },
+					{ title: "Next", depth: 0, dest: [2], index: 1 }
+				]}
+				page={7}
+				onGo={onGo}
+				editor={{ run }}
+			/>
+		)
+		await settle()
+
+		fireEvent.contextMenu(screen.getByRole("treeitem", { name: /Next/u }))
+		await settle()
+		fireEvent.click(screen.getByRole("menuitem", { name: "Point to current page" }))
+		await settle()
+		expect(run).toHaveBeenCalledExactlyOnceWith("outline.setPage", { path: [1], was: "Next", page: 6 })
+		expect(onGo).not.toHaveBeenCalled()
+	})
+
 	it("offers adding the first bookmark of a document without any", async () => {
 		const run = vi.fn()
 

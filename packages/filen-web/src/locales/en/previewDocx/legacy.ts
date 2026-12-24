@@ -63,8 +63,8 @@ export const previewDocxLegacy = {
 	previewDocxSaveAsDocxNoPassword: "Its editing restrictions are kept without their password: anyone can lift them in the copy.",
 	/** Docx viewer — the Save as .docx confirm dialog, added when the document has macros (a VBA project) the copy cannot hold */
 	previewDocxSaveAsDocxNoMacros: "The copy has no macros.",
-	/** Docx viewer — the Save as .docx confirm dialog, added when a template's AutoText entries are not carried over */
-	previewDocxSaveAsDocxNoAutoText: "It doesn't keep the template's AutoText entries.",
+	/** Docx viewer — the Save as .docx confirm dialog, added when a template's AutoText entries are not carried over; name the copy, as the sentence before is about the original */
+	previewDocxSaveAsDocxNoAutoText: "The copy doesn't keep the template's AutoText entries.",
 	/** Docx viewer — toast after Save as .docx; {{name}} is the new file's name */
 	previewDocxSavedAsDocx: "Saved as {{name}}",
 	/** Docx viewer — toast when Save as .docx failed */

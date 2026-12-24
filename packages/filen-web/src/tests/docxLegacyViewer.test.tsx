@@ -213,7 +213,20 @@ describe("a Word 97–2003 document in the docx viewer", () => {
 			within(screen.getByRole("dialog", { name: "Word 97–2003 document" })).getByRole("button", { name: "Save as .docx" })
 		)
 		expect(await screen.findByText(/The copy has no macros\./u)).toBeTruthy()
-		expect(screen.getByText(/It doesn't keep the template's AutoText entries\./u)).toBeTruthy()
+		expect(screen.getByText(/The copy doesn't keep the template's AutoText entries\./u)).toBeTruthy()
+	})
+
+	it("names the copy as what loses a template's AutoText, right after saying the file stays as it is", async () => {
+		const { document } = convertedDocument()
+
+		legacyOpen.mockResolvedValue({
+			kind: "converted",
+			document: { ...document, notConverted: [{ kind: "autoText", count: 1 }] }
+		})
+		render(viewer({ canSaveCopy: true }))
+
+		fireEvent.click(await screen.findByRole("button", { name: "Save as .docx" }))
+		expect(await screen.findByText(/This file stays as it is\. The copy doesn't keep the template's AutoText entries\.$/u)).toBeTruthy()
 	})
 
 	it("saves a copy of the package as .docx beside the file and shows it", async () => {

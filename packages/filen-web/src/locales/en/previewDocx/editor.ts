@@ -196,7 +196,8 @@ export const previewDocxEditor = {
 	/** Docx editor — list definition dialog heading of the sample markers */
 	previewDocxDefinePreview: "Preview",
 	/** Docx editor — list definition dialog error when a field holds a value no list can take */
-	previewDocxDefineInvalid: "Check the fields: a number needs a start from 0 to 32767, text without %, and indents up to 22 inches.",
+	previewDocxDefineInvalid:
+		"Check the fields: a number needs a start from 0 to 32767, text without %, and indents up to 22 inches (55.88 cm).",
 	/** Docx editor — number style: a bullet instead of a number */
 	previewDocxListFormatBullet: "Bullet",
 	/** Docx editor — number style: 1, 2, 3 */

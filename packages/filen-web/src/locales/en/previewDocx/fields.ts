@@ -359,8 +359,8 @@ export const previewDocxFields = {
 	previewDocxRecipientsInvalid: "This file can't be used as a recipient list.",
 	/** Docx editor — select recipients dialog: no list chosen yet */
 	previewDocxRecipientsNone: "No recipient list selected.",
-	/** Docx editor — select recipients dialog: how many recipients and fields the list has */
-	previewDocxRecipientsLoaded: "{{records}} recipients, {{fields}} fields.",
+	/** Docx editor — select recipients dialog: how many recipients and fields the list has; either number can be 1, so keep a form that reads right for any count ("Recipients: 1, fields: 1.") */
+	previewDocxRecipientsLoaded: "Recipients: {{records}}, fields: {{fields}}.",
 	/** Docx editor — select recipients dialog: lets go of the list */
 	previewDocxRecipientsRemove: "Remove list",
 	/** Docx editor — mail merge dialogs: closes the dialog */

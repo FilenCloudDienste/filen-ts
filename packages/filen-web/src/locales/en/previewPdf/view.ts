@@ -49,8 +49,8 @@ export const previewPdfView = {
 	previewPdfOutlineRenameTitle: "Rename bookmark",
 	/** PDF editor — body of the Rename bookmark dialog */
 	previewPdfOutlineRenameBody: "The bookmark keeps its place and the page it goes to.",
-	/** PDF editor — outline context menu item: the bookmark goes to the page shown instead */
-	previewPdfOutlineSetPage: "Go to current page",
+	/** PDF editor — outline context menu item: changes the bookmark's target to the page shown; an edit of the bookmark, it does not navigate */
+	previewPdfOutlineSetPage: "Point to current page",
 	/** PDF editor — outline context menu item: moves the bookmark above the one before it */
 	previewPdfOutlineMoveUp: "Move up",
 	/** PDF editor — outline context menu item: moves the bookmark below the one after it */

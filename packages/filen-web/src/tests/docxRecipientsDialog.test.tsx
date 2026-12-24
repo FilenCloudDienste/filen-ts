@@ -85,7 +85,7 @@ describe("DocxRecipientsDialog", () => {
 
 		pick(bytes)
 
-		expect(await screen.findByText("1 recipients, 1 fields.")).toBeTruthy()
+		expect(await screen.findByText("Recipients: 1, fields: 1.")).toBeTruthy()
 		expect(run.mock.calls.map(call => call[0])).toEqual([{ type: "merge.recipients", text }])
 	})
 
