@@ -20,6 +20,8 @@ export interface TextBoxEditing {
 	readonly text: string
 	// The box being edited; absent for a new one.
 	readonly id?: number
+	// The text an existing box opened with.
+	readonly opened?: string
 	// A new callout's anchor (the spot its leader points at).
 	readonly anchor?: PdfPoint
 }
@@ -110,14 +112,20 @@ function inside(rect: PdfRect, point: PdfPoint): boolean {
 	return point[0] >= rect[0] && point[0] <= rect[2] && point[1] >= rect[1] && point[1] <= rect[3]
 }
 
-// Ends the edit: its text committed when there is any (an existing box also when emptied: the host deletes it), or
-// dropped.
+// The text box editor hands back "\n" for any line ending.
+function sameText(a: string, b: string): boolean {
+	return a === b || a.replace(/\r\n?/gu, "\n") === b.replace(/\r\n?/gu, "\n")
+}
+
+// Ends the edit: its text committed when there is any, or dropped. An existing box is committed when its text changed,
+// also when emptied (the host deletes it); one left as it opened, or that opened blank and still is, stays as it is.
 export function textBoxFinish(state: TextBoxState): ToolStep<TextBoxState, TextBoxCommit> {
 	const editing = state.editing
 
 	if (editing === null) return { state }
 
-	const keep = editing.text.trim() !== "" || editing.id !== undefined
+	const { text, opened } = editing
+	const keep = opened === undefined ? text.trim() !== "" : !sameText(text, opened) && (text.trim() !== "" || opened.trim() !== "")
 
 	return {
 		state: TEXT_BOX_IDLE,
@@ -126,7 +134,7 @@ export function textBoxFinish(state: TextBoxState): ToolStep<TextBoxState, TextB
 					commit: {
 						page: editing.page,
 						rect: editing.rect,
-						text: editing.text,
+						text,
 						...(editing.id === undefined ? {} : { id: editing.id }),
 						...(editing.anchor === undefined ? {} : { anchor: editing.anchor })
 					}
@@ -147,7 +155,7 @@ export function textBoxDropped(before: TextBoxState, step: ToolStep<TextBoxState
 
 // Starts editing an existing box (a double click on it with the select tool).
 export function textBoxEdit(page: number, id: number, rect: PdfRect, text: string): TextBoxState {
-	return { ...TEXT_BOX_IDLE, editing: { page, rect, text, id } }
+	return { ...TEXT_BOX_IDLE, editing: { page, rect, text, id, opened: text } }
 }
 
 // One pointer event of a callout's placement (nothing picked up, nothing being edited).

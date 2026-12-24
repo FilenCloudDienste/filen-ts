@@ -242,6 +242,28 @@ describe("text box", () => {
 		})
 	})
 
+	it("leaves an existing box alone when its text did not change", () => {
+		const rect = [1, 1, 50, 20] as const
+		const opened = textBoxEdit(2, 7, rect, "one\rtwo")
+		const kept = { state: TEXT_BOX_IDLE }
+
+		expect(textBoxFinish(opened)).toEqual(kept)
+		expect(textBoxPointer(opened, pointer("down", [500, 500]), NO_ANNOTATIONS)).toEqual(kept)
+		// The editor's own line endings are not a change; anything typed is.
+		expect(textBoxFinish(textBoxInput(opened, "one\ntwo"))).toEqual(kept)
+		expect(textBoxFinish(textBoxInput(textBoxInput(opened, "one\ntwo!"), "one\ntwo"))).toEqual(kept)
+		expect(textBoxFinish(textBoxInput(opened, "one\ntwo ")).commit).toEqual({ page: 2, rect, text: "one\ntwo ", id: 7 })
+	})
+
+	it("never hands over a box that opened blank for deletion; text typed into it commits", () => {
+		const blank = textBoxEdit(2, 7, [1, 1, 50, 20], "")
+
+		expect(textBoxFinish(blank)).toEqual({ state: TEXT_BOX_IDLE })
+		expect(textBoxFinish(textBoxInput(blank, " \n"))).toEqual({ state: TEXT_BOX_IDLE })
+		expect(textBoxFinish(textBoxInput(blank, "x")).commit?.text).toBe("x")
+		expect(textBoxFinish(textBoxInput(textBoxEdit(2, 7, [1, 1, 50, 20], "old"), " ")).commit?.text).toBe(" ")
+	})
+
 	it("shows the default box from the press, following the pointer, and places it where it was shown", () => {
 		let state: TextBoxState = textBoxPointer(TEXT_BOX_IDLE, pointer("down", [300, 300]), NO_ANNOTATIONS).state
 

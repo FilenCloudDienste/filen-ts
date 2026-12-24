@@ -48,7 +48,8 @@ function pair(values: unknown[]): PdfPoint {
 // `pageRotate`: the page's own /Rotate as the document reports it (0 for the editor's pages, which carry it already).
 export function pageSpace(viewport: PdfViewport, pageRotate: number): PageSpace {
 	const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = viewport.viewBox
-	const page = new PageViewport({ viewBox: [x0, y0, x1, y1], scale: 1, rotation: turn(pageRotate) })
+	// MuPDF's page space counts the page's /UserUnit in; pdf.js's `scale` leaves it out (the editor's viewports have 1).
+	const page = new PageViewport({ viewBox: [x0, y0, x1, y1], scale: viewport.userUnit, rotation: turn(pageRotate) })
 	const fromUser = (x: number, y: number): PdfPoint => pair(page.convertToViewportPoint(x, y))
 
 	return {
@@ -155,7 +156,8 @@ export function viewerAnnotationInfos(annotations: readonly unknown[], page: num
 			// Dates and replies are read once the editor has the document (the Comments panel).
 			created: null,
 			modified: null,
-			text: text(get("contentsObj")),
+			// As the editor reads it: the rich text's when /Contents is empty.
+			text: text(get("contentsObj")) || text(get("richText")),
 			replyTo: null,
 			geometry: RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
 			locked: typeof flags === "number" && (flags & (READ_ONLY | LOCKED)) !== 0
