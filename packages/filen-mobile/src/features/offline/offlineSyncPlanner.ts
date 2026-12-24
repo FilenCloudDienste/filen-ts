@@ -116,6 +116,20 @@ function pushMove(ops: TreeOp[], simulated: Map<string, string>, uuid: string, f
 	rewriteMover(simulated, uuid, from, to, isDirectory)
 }
 
+// Where the entry at `path` ends up when only the directories in `dirTargets` (current path → new
+// path) move: its nearest ancestor among them carries it along; without one it stays.
+function projectThroughAncestor(path: string, dirTargets: Map<string, string>): string {
+	for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
+		const target = dirTargets.get(path.slice(0, end))
+
+		if (target !== undefined) {
+			return `${target}${path.slice(end)}`
+		}
+	}
+
+	return path
+}
+
 // Replays the full two-phase move plan for a candidate mover set on a COPY of the simulated map
 // and returns every uuid's FINAL path (non-movers ride along via the prefix rewrites). Used by
 // the degraded-pass deferral check to know where kept entries will actually sit when phase 2
@@ -193,52 +207,44 @@ export function planTreeReconcile({
 		}
 	}
 
-	// Reduction pass: find EXPLICIT movers — entries whose path change is not already explained by a
-	// moving ancestor directory. Processing shallowest-local-first and rewriting a scratch map after
-	// each prospective dir move collapses "10k children of a renamed dir" into one explicit mover.
-	const explicit: string[] = []
-	const candidates: string[] = []
-	// Depth + kind per candidate, computed once — the sort below would otherwise recompute
-	// depth O(n log n) times.
-	const candidateDepths = new Map<string, number>()
-	const candidateIsDir = new Map<string, boolean>()
+	// Reduction pass: find EXPLICIT movers — entries that would NOT end up at their remote path by
+	// riding along inside their nearest kept ancestor directory. "10k children of a renamed dir"
+	// collapse into one explicit mover, while an entry whose own path is unchanged still counts when
+	// the directory holding it goes elsewhere.
+	let explicit: string[] = []
+	let hasDirMover = false
 
 	for (const [uuid, p] of simulated) {
 		const r = remote.get(uuid)
 
 		if (r !== undefined && r.path !== p) {
-			candidates.push(uuid)
-			candidateDepths.set(uuid, pathSegmentDepth(p))
-			candidateIsDir.set(uuid, r.isDirectory)
+			explicit.push(uuid)
+			hasDirMover ||= r.isDirectory
 		}
 	}
 
-	if (candidates.length > 0) {
-		candidates.sort((a, b) => {
-			const depthDiff = (candidateDepths.get(a) as number) - (candidateDepths.get(b) as number)
+	// Nothing rides anywhere unless a kept directory changes its path, so fixed-point and file-only
+	// passes are done here.
+	if (hasDirMover) {
+		// Current path → remote path of every kept directory.
+		const keptDirTargets = new Map<string, string>()
 
-			if (depthDiff !== 0) {
-				return depthDiff
+		for (const [uuid, p] of simulated) {
+			const r = remote.get(uuid)
+
+			if (r?.isDirectory === true) {
+				keptDirTargets.set(p, r.path)
 			}
+		}
 
-			// Dirs before files at equal depth so their rewrites apply first.
-			return (candidateIsDir.get(a) === true ? 0 : 1) - (candidateIsDir.get(b) === true ? 0 : 1)
-		})
+		explicit = []
 
-		// The scratch copy of the whole map is only needed once there is anything to reduce —
-		// fixed-point passes (zero candidates) skip it entirely.
-		const scratch = new Map(simulated)
+		for (const [uuid, p] of simulated) {
+			const r = remote.get(uuid)
 
-		for (const uuid of candidates) {
-			const current = scratch.get(uuid)
-			const want = remote.get(uuid)?.path
-
-			if (current === undefined || want === undefined || current === want) {
-				continue
+			if (r !== undefined && r.path !== projectThroughAncestor(p, keptDirTargets)) {
+				explicit.push(uuid)
 			}
-
-			explicit.push(uuid)
-			rewriteMover(scratch, uuid, current, want, candidateIsDir.get(uuid) === true)
 		}
 	}
 
@@ -255,16 +261,6 @@ export function planTreeReconcile({
 
 	if (!allowDeletes && explicit.length > 0) {
 		movers = [...explicit]
-
-		let hasDirMover = false
-
-		for (const uuid of movers) {
-			if (candidateIsDir.get(uuid) === true) {
-				hasDirMover = true
-
-				break
-			}
-		}
 
 		if (!hasDirMover) {
 			// File-only movers: nobody rides along, so every non-mover's projected final path IS
@@ -343,6 +339,19 @@ export function planTreeReconcile({
 				if (!deferredThisRound) {
 					break
 				}
+			}
+
+			// An entry already at its remote path is a mover only because a directory around it
+			// moves. If that directory was deferred, leave the entry alone instead of cycling it
+			// through a temp on every degraded pass.
+			if (deferredMoves.length > 0 && movers.length > 0) {
+				const finalPaths = simulateMoves(
+					simulated,
+					movers.filter(uuid => simulated.get(uuid) !== remote.get(uuid)?.path),
+					remote
+				)
+
+				movers = movers.filter(uuid => finalPaths.get(uuid) !== simulated.get(uuid))
 			}
 		}
 	}

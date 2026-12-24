@@ -5,7 +5,8 @@ import {
 	isSyncTmpName,
 	uuidFromSyncTmpName,
 	type RemoteTreeEntry,
-	type LocalTreeEntry
+	type LocalTreeEntry,
+	type TreeOp
 } from "@/features/offline/offlineSyncPlanner"
 
 function remote(entries: [string, string, boolean?][]): Map<string, RemoteTreeEntry> {
@@ -19,6 +20,140 @@ function local(entries: [string, string, boolean?, boolean?][]): LocalTreeEntry[
 		isDirectory: isDirectory ?? false,
 		existsOnDisk: existsOnDisk ?? true
 	}))
+}
+
+const RANDOM_TREES = 5000
+
+function pathsOf(tree: Map<string, RemoteTreeEntry>): Map<string, string> {
+	return new Map([...tree].map(([uuid, { path }]) => [uuid, path]))
+}
+
+function sorted(paths: Map<string, string>): [string, string][] {
+	return [...paths].sort(([a], [b]) => (a < b ? -1 : 1))
+}
+
+// Runs the ops on a simulated disk the way the executor does: a move never overwrites and carries
+// the whole subtree, a directory delete is recursive. Returns uuid → resulting path.
+function replay(ops: TreeOp[], localTree: LocalTreeEntry[]): Map<string, string> {
+	const disk = new Map(localTree.map(({ uuid, path }) => [uuid, path]))
+
+	for (const op of ops) {
+		const source = op.type === "move" ? op.from : op.path
+
+		if (disk.get(op.uuid) !== source) {
+			throw new Error(`${op.type} of ${op.uuid} expects it at ${source}, it is at ${disk.get(op.uuid)}`)
+		}
+
+		if (op.type === "move" && [...disk.values()].includes(op.to)) {
+			throw new Error(`move of ${op.uuid} overwrites ${op.to}`)
+		}
+
+		for (const [uuid, path] of [...disk]) {
+			if (path !== source && !path.startsWith(`${source}/`)) {
+				continue
+			}
+
+			if (op.type === "move") {
+				disk.set(uuid, `${op.to}${path.slice(source.length)}`)
+			} else {
+				disk.delete(uuid)
+			}
+		}
+	}
+
+	return disk
+}
+
+function seededRandom(seed: number): () => number {
+	let state = seed
+
+	return () => {
+		state = (state + 0x6d2b79f5) | 0
+
+		let t = Math.imul(state ^ (state >>> 15), 1 | state)
+
+		t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+	}
+}
+
+type TreeNode = { uuid: string; name: string; parent: TreeNode | null; isDirectory: boolean }
+
+// A small tree with few distinct names (so paths get reused by other entries), and the same tree
+// after some random remote edits.
+function randomTreePair(random: () => number): { localTree: LocalTreeEntry[]; remoteTree: Map<string, RemoteTreeEntry> } {
+	const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)] as T
+	let nodes: TreeNode[] = []
+	let created = 0
+
+	const pathOf = (node: TreeNode): string => `${node.parent ? pathOf(node.parent) : ""}/${node.name}`
+	const isInside = (node: TreeNode | null, ancestor: TreeNode): boolean =>
+		node !== null && (node === ancestor || isInside(node.parent, ancestor))
+	const isFree = (parent: TreeNode | null, name: string): boolean => !nodes.some(node => node.parent === parent && node.name === name)
+	const pickName = (isDirectory: boolean): string => pick(isDirectory ? ["a", "b", "c"] : ["x.txt", "y.txt"])
+	const pickParent = (): TreeNode | null => pick([null, ...nodes.filter(node => node.isDirectory)])
+
+	const create = (): void => {
+		const isDirectory = random() < 0.5
+		const name = pickName(isDirectory)
+		const parent = pickParent()
+
+		if (isFree(parent, name)) {
+			nodes.push({ uuid: `u${created++}`, name, parent, isDirectory })
+		}
+	}
+
+	const edit = (): void => {
+		const node = pick(nodes)
+		const kind = random()
+
+		if (kind < 0.3) {
+			const parent = pickParent()
+
+			if (!isInside(parent, node) && isFree(parent, node.name)) {
+				node.parent = parent
+			}
+		} else if (kind < 0.5) {
+			const name = pickName(node.isDirectory)
+
+			if (isFree(node.parent, name)) {
+				node.name = name
+			}
+		} else if (kind < 0.8) {
+			// Two entries of one kind trade places.
+			const other = pick(nodes.filter(({ isDirectory }) => isDirectory === node.isDirectory))
+
+			if (!isInside(node, other) && !isInside(other, node)) {
+				;[node.name, other.name] = [other.name, node.name]
+				;[node.parent, other.parent] = [other.parent, node.parent]
+			}
+		} else if (kind < 0.9) {
+			nodes = nodes.filter(candidate => !isInside(candidate, node))
+		} else {
+			create()
+		}
+	}
+
+	while (nodes.length < 8) {
+		create()
+	}
+
+	const localTree = nodes.map(node => ({
+		uuid: node.uuid,
+		path: pathOf(node),
+		isDirectory: node.isDirectory,
+		existsOnDisk: true
+	}))
+
+	for (let edits = 1 + Math.floor(random() * 6); edits > 0 && nodes.length > 0; edits--) {
+		edit()
+	}
+
+	return {
+		localTree,
+		remoteTree: new Map(nodes.map(node => [node.uuid, { uuid: node.uuid, path: pathOf(node), isDirectory: node.isDirectory }]))
+	}
 }
 
 describe("planTreeReconcile", () => {
@@ -393,6 +528,142 @@ describe("planTreeReconcile", () => {
 				{ type: "move", uuid: "f3", from: tmpPathForUuid("f3"), to: "/free.txt", isDirectory: false }
 			])
 			expect(plan.deferredMoves).toEqual(["f1"])
+		})
+	})
+
+	// A kept entry that changed parents while the directories around it were renamed: its own path can
+	// stay the same (or match by chance) although the directory holding its bytes moves elsewhere.
+	describe("places kept entries whose holding directory moves away from them", () => {
+		it("moves an entry whose path is unchanged but whose directory was renamed and replaced", () => {
+			const remoteTree = remote([
+				["a", "/Old", true],
+				["b", "/Current", true],
+				["x", "/Current/x.txt"],
+				["y", "/Old/y.txt"]
+			])
+			const localTree = local([
+				["a", "/Current", true],
+				["b", "/New", true],
+				["x", "/Current/x.txt"],
+				["y", "/Current/y.txt"]
+			])
+			const plan = planTreeReconcile({ remote: remoteTree, local: localTree, allowDeletes: true })
+
+			expect(plan.ops).toEqual([
+				{ type: "move", uuid: "x", from: "/Current/x.txt", to: tmpPathForUuid("x"), isDirectory: false },
+				{ type: "move", uuid: "a", from: "/Current", to: tmpPathForUuid("a"), isDirectory: true },
+				{ type: "move", uuid: "b", from: "/New", to: tmpPathForUuid("b"), isDirectory: true },
+				{ type: "move", uuid: "a", from: tmpPathForUuid("a"), to: "/Old", isDirectory: true },
+				{ type: "move", uuid: "b", from: tmpPathForUuid("b"), to: "/Current", isDirectory: true },
+				{ type: "move", uuid: "x", from: tmpPathForUuid("x"), to: "/Current/x.txt", isDirectory: false }
+			])
+			expect(replay(plan.ops, localTree)).toEqual(pathsOf(remoteTree))
+			expect(plan.finalPaths).toEqual(pathsOf(remoteTree))
+		})
+
+		it("moves an entry between two directories of a rename chain", () => {
+			const remoteTree = remote([
+				["a", "/B", true],
+				["b", "/C", true],
+				["x", "/C/x.txt"]
+			])
+			const localTree = local([
+				["a", "/A", true],
+				["b", "/B", true],
+				["x", "/A/x.txt"]
+			])
+			const plan = planTreeReconcile({ remote: remoteTree, local: localTree, allowDeletes: true })
+
+			expect(replay(plan.ops, localTree)).toEqual(pathsOf(remoteTree))
+			expect(plan.finalPaths).toEqual(pathsOf(remoteTree))
+		})
+
+		it("keeps same-named files apart when their directories swap names around them", () => {
+			const remoteTree = remote([
+				["a", "/B", true],
+				["b", "/A", true],
+				["x", "/A/r.txt"],
+				["z", "/B/r.txt"]
+			])
+			const localTree = local([
+				["a", "/A", true],
+				["b", "/B", true],
+				["x", "/A/r.txt"],
+				["z", "/B/r.txt"]
+			])
+			const plan = planTreeReconcile({ remote: remoteTree, local: localTree, allowDeletes: true })
+
+			expect(replay(plan.ops, localTree)).toEqual(pathsOf(remoteTree))
+			expect(plan.finalPaths).toEqual(pathsOf(remoteTree))
+		})
+
+		it("plans nothing for such an entry while the directories around it are deferred", () => {
+			const plan = planTreeReconcile({
+				remote: remote([
+					["a", "/Old", true],
+					["b", "/Current", true],
+					["x", "/Current/x.txt"]
+				]),
+				local: local([
+					["a", "/Current", true],
+					["b", "/New", true],
+					["x", "/Current/x.txt"],
+					["o", "/Old", true]
+				]),
+				allowDeletes: false
+			})
+
+			expect(plan.ops).toEqual([])
+			expect(plan.deferredMoves.sort()).toEqual(["a", "b"])
+			expect(plan.finalPaths.get("x")).toBe("/Current/x.txt")
+		})
+
+		it("puts every kept entry at its remote path for random moves, renames, deletes and creates", () => {
+			const random = seededRandom(1)
+
+			for (let i = 0; i < RANDOM_TREES; i++) {
+				const { localTree, remoteTree } = randomTreePair(random)
+				const plan = planTreeReconcile({ remote: remoteTree, local: localTree, allowDeletes: true })
+				const localUuids = new Set(localTree.map(entry => entry.uuid))
+				const expected = new Map([...pathsOf(remoteTree)].filter(([uuid]) => localUuids.has(uuid)))
+
+				expect(plan.deferredMoves).toEqual([])
+				expect(sorted(replay(plan.ops, localTree))).toEqual(sorted(expected))
+				expect(sorted(plan.finalPaths)).toEqual(sorted(expected))
+			}
+		})
+
+		it("never overwrites or loses an entry on a degraded listing, and reports where each one ends up", () => {
+			const random = seededRandom(2)
+			let deferringPasses = 0
+
+			for (let i = 0; i < RANDOM_TREES; i++) {
+				const { localTree, remoteTree } = randomTreePair(random)
+
+				for (const uuid of [...remoteTree.keys()]) {
+					if (random() < 0.15) {
+						remoteTree.delete(uuid)
+					}
+				}
+
+				const plan = planTreeReconcile({ remote: remoteTree, local: localTree, allowDeletes: false })
+				const disk = replay(plan.ops, localTree)
+
+				expect(disk.size).toBe(localTree.length)
+				expect(sorted(plan.finalPaths)).toEqual(sorted(disk))
+
+				if (plan.deferredMoves.length > 0) {
+					deferringPasses++
+
+					continue
+				}
+
+				for (const [uuid, path] of disk) {
+					expect(remoteTree.get(uuid)?.path ?? path).toBe(path)
+				}
+			}
+
+			expect(deferringPasses).toBeGreaterThan(0)
 		})
 	})
 })
