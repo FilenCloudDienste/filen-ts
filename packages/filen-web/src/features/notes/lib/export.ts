@@ -1,4 +1,5 @@
 import type { Note } from "@filen/sdk-rs"
+import { localName } from "@filen/shared/localName"
 import JSZip from "jszip"
 import { toast } from "sonner"
 import { i18n } from "@/lib/i18n"
@@ -54,7 +55,11 @@ export async function exportAllNotes(notes: readonly Note[]): Promise<ExportAllO
 	}
 
 	const fallbackTitle = i18n.t("notes:noteUntitled")
-	const filenames = dedupeExportNames(exportable.map(note => exportFilename(note.title, note.noteType, fallbackTitle)))
+	// A browser cleans a single download's name for its OS; nothing cleans the entries inside an archive, which may be
+	// extracted on any OS, and win32 is the strictest.
+	const filenames = dedupeExportNames(
+		exportable.map(note => localName(exportFilename(note.title, note.noteType, fallbackTitle), "win32"))
+	)
 	let written = 0
 
 	try {

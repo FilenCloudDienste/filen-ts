@@ -1,4 +1,4 @@
-import { extensionStart } from "@filen/shared"
+import { keepBothName } from "@filen/shared/localName"
 import { checklistToMarkdown } from "@/features/notes/lib/checklistMarkdown"
 import type { NoteType } from "@filen/sdk-rs"
 import { extensionOf, codeMirrorLanguageFor } from "@/features/drive/lib/preview.logic"
@@ -86,11 +86,12 @@ export function exportMimeType(filename: string): string {
 }
 
 // name -> deduplicated name, suffixing " (2)", " (3)", ... BEFORE the extension on every repeat past
-// the first (Finder/Explorer's own convention) — used by exportAllNotes so two notes that faithfully
-// export to the identical file name (same sanitized title + type) don't silently clobber each other
-// inside the zip. Every EMITTED name is reserved under its NFC + lower-cased key, and every name (first
-// occurrences included) is checked against it: a generated "Foo (2)" never collides with a real note
-// titled "Foo (2)", and "Todo" / "todo" stay apart after extraction on case-insensitive file systems.
+// the first (Finder/Explorer's own convention), the base cut to keep it within 255 bytes — used by
+// exportAllNotes so two notes that faithfully export to the identical file name (same sanitized
+// title + type) don't silently clobber each other inside the zip. Every EMITTED name is reserved under
+// its NFC + lower-cased key, and every name (first occurrences included) is checked against it: a
+// generated "Foo (2)" never collides with a real note titled "Foo (2)", and "Todo" / "todo" stay apart
+// after extraction on case-insensitive file systems.
 // Order-preserving and pure: same input array always yields the same output array.
 export function dedupeExportNames(names: readonly string[]): string[] {
 	const emitted = new Set<string>()
@@ -106,16 +107,13 @@ export function dedupeExportNames(names: readonly string[]): string[] {
 			return name
 		}
 
-		const dot = extensionStart(name)
-		const base = dot === -1 ? name : name.slice(0, dot)
-		const ext = dot === -1 ? "" : name.slice(dot)
 		let suffix = nextSuffix.get(key) ?? 2
-		let candidate = `${base} (${String(suffix)})${ext}`
+		let candidate = keepBothName(name, suffix, "file")
 		let candidateKey = candidate.normalize("NFC").toLowerCase()
 
 		while (emitted.has(candidateKey)) {
 			suffix += 1
-			candidate = `${base} (${String(suffix)})${ext}`
+			candidate = keepBothName(name, suffix, "file")
 			candidateKey = candidate.normalize("NFC").toLowerCase()
 		}
 

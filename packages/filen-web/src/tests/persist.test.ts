@@ -450,4 +450,40 @@ describe("per-query persister (Map-backed fake kv)", () => {
 		expect(fakeStore.has(quotaKey)).toBe(true)
 		expect(target.getQueryData(["drive", "quota"])).toEqual({ usedBytes: 123456789012345678n })
 	})
+
+	it("deletes the rows of a query that no longer persists, never restoring them", async () => {
+		const { notesKey } = await seedTwoQueries()
+		const historyKey = ["notes", "history", { uuid: "n1" }]
+		const [rowKey, row] = persistedRow(historyKey, [{ id: 1n, content: "old version" }])
+		const [contentRowKey, contentRow] = persistedRow(["notes", "content", { uuid: "n1" }], "body")
+
+		fakeStore.set(rowKey, row)
+		fakeStore.set(contentRowKey, contentRow)
+
+		const target = new QueryClient()
+
+		await restorePersistedQueries(target)
+
+		expect(fakeStore.has(rowKey)).toBe(false)
+		expect(target.getQueryData(historyKey)).toBeUndefined()
+		expect(fakeStore.has(notesKey)).toBe(true)
+		expect(target.getQueryData(["notes", "list"])).toEqual([{ uuid: "n1", size: 42n }])
+		expect(target.getQueryData(["notes", "content", { uuid: "n1" }])).toBe("body")
+	})
+
+	it("restores the rest when deleting such a row fails", async () => {
+		await seedTwoQueries()
+
+		const historyKey = ["notes", "history", { uuid: "n1" }]
+
+		fakeStore.set(...persistedRow(historyKey, []))
+		vi.spyOn(fakeApi, "kvDelete").mockRejectedValue(new Error("disk"))
+
+		const target = new QueryClient()
+
+		await restorePersistedQueries(target)
+
+		expect(target.getQueryData(historyKey)).toBeUndefined()
+		expect(target.getQueryData(["drive", "quota"])).toEqual({ usedBytes: 123456789012345678n })
+	})
 })

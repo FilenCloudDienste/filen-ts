@@ -57,6 +57,12 @@ export const PERSIST_MAX_AGE = 86400 * 365 * 1000 * 10
 // installed createPersister.ts) — so rows live at `<PERSIST_PREFIX>-<queryHash>`.
 const KV_KEY_PREFIX = `${PERSIST_PREFIX}-`
 
+// Rows of queries that persisted in released versions and no longer do (noDiskPersister), by the start of their
+// row key. Deleted unrestored on every boot, since a tab or desktop app on an older build can write one again.
+const RETIRED_KEY_PREFIXES: readonly string[] = [
+	`${KV_KEY_PREFIX}["notes","history",` // every version's full text
+]
+
 // Every kv read is arktype-validated. This checks the OUTER `PersistedQuery` wrapper only —
 // `state`'s internals are TanStack-owned and the library already self-defends on them (a row whose
 // `state.dataUpdatedAt` is missing/falsy is treated as expired and removed; `setQueryData` bails
@@ -206,8 +212,8 @@ export function noDiskPersister<T, K extends QueryKey>(queryFn: QueryFunction<T,
 // Boot-time restore-all (called once, after storage init): `setQueryData`s each fresh, current-buster
 // `<PERSIST_PREFIX>-*` row back into `client` (the library's documented restore mechanism for this API —
 // mobile's hand-rolled equivalent walks its buffer the same way). Expired/busted/corrupt rows are deleted as it
-// walks, and so are a retired version's rows, which is also why no separate `persisterGc` pass exists: every
-// boot IS the gc pass. Never rejects — a failed restore means an empty cache and real fetches, never a blocked
+// walks, and so are the rows of a retired version or query, which is also why no separate `persisterGc` pass
+// exists: every boot IS the gc pass. Never rejects — a failed restore means an empty cache and real fetches, never a blocked
 // boot.
 // The rows arrive a page per message (one message for the whole family would be one huge structured clone, on a
 // follower tab relayed through the leader tab's main thread), and each page goes through the library's own
@@ -233,7 +239,7 @@ export async function restorePersistedQueries(client: QueryClient): Promise<void
 			const retired: string[] = []
 
 			for (const row of rows) {
-				if (row[0].startsWith(KV_KEY_PREFIX)) {
+				if (row[0].startsWith(KV_KEY_PREFIX) && !RETIRED_KEY_PREFIXES.some(prefix => row[0].startsWith(prefix))) {
 					current.push(row)
 				} else {
 					retired.push(row[0])

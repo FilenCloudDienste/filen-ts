@@ -196,6 +196,12 @@ describe("dedupeExportNames — collision suffixing", () => {
 		expect(dedupeExportNames(["Café.txt", "Café.txt"])).toEqual(["Café.txt", "Café (2).txt"])
 	})
 
+	it("shortens the base so a suffixed name stays within 255 bytes", () => {
+		const name = `${"a".repeat(251)}.txt`
+
+		expect(dedupeExportNames([name, name])).toEqual([name, `${"a".repeat(247)} (2).txt`])
+	})
+
 	it("returns a fresh array, same length as the input, empty input stays empty", () => {
 		const input: string[] = []
 		expect(dedupeExportNames(input)).toEqual([])
