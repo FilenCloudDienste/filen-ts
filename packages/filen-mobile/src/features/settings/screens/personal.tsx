@@ -17,9 +17,17 @@ import DismissStack from "@/components/dismissStack"
 import { actionSheet } from "@/providers/actionSheet.provider"
 import { useTranslation } from "react-i18next"
 import useIsOnline from "@/hooks/useIsOnline"
+import useUnsavedChangesGuard from "@/hooks/useUnsavedChangesGuard"
 import logger from "@/lib/logger"
 
+type PersonalInfo = Awaited<ReturnType<typeof fetchData>>["personal"]
+
 type StringFieldKey = "firstName" | "lastName" | "companyName" | "vatId" | "street" | "streetNumber" | "city" | "postalCode"
+
+// An unset field and an empty one are the same.
+function isPersonalModified(personal: PersonalInfo, saved: PersonalInfo): boolean {
+	return (Object.keys(personal) as (keyof PersonalInfo)[]).some(key => (personal[key] ?? "") !== (saved[key] ?? ""))
+}
 
 function Personal() {
 	const { personal: personalSerialized } = useLocalSearchParams<{
@@ -27,11 +35,49 @@ function Personal() {
 	}>()
 	const { t } = useTranslation()
 	const textBlue500 = useResolveClassNames("text-blue-500")
-	const [personal, setPersonal] = useState<Awaited<ReturnType<typeof fetchData>>["personal"] | null>(
-		deserializeRouteParam<Awaited<ReturnType<typeof fetchData>>["personal"]>(personalSerialized)
-	)
-	const [modified, setModified] = useState<boolean>(false)
+	const [personal, setPersonal] = useState<PersonalInfo | null>(deserializeRouteParam<PersonalInfo>(personalSerialized))
+	const [saved, setSaved] = useState<PersonalInfo | null>(personal)
+	const modified = personal !== null && saved !== null && isPersonalModified(personal, saved)
 	const isOnline = useIsOnline()
+
+	const save = async (): Promise<boolean> => {
+		if (!personal) {
+			return false
+		}
+
+		const result = await runWithLoading(async () => {
+			const { authedSdkClient } = await auth.getSdkClients()
+
+			await authedSdkClient.updatePersonalInfo(personal)
+		})
+
+		if (!result.success) {
+			logger.error("settings", "updatePersonalInfo failed", { error: result.error })
+			alerts.error(result.error)
+
+			return false
+		}
+
+		// The Account screen seeds this route from the cache; stale fields would be resent on the next save.
+		accountQueryPatch({ personal })
+		setSaved(personal)
+
+		// The server stores its own normalized VAT ID; the next mount reads it.
+		if (typeof personal.vatId === "string") {
+			markAccountStale()
+		}
+
+		return true
+	}
+
+	useUnsavedChangesGuard({
+		dirty: modified,
+		message: t("unsaved_changes_leave_message"),
+		canSave: isOnline,
+		save,
+		clear: () => setSaved(personal),
+		logTag: "settings"
+	})
 
 	if (!personal) {
 		return <DismissStack />
@@ -62,7 +108,6 @@ function Personal() {
 					return
 				}
 
-				setModified(true)
 				setPersonal(prev => {
 					if (!prev) {
 						return prev
@@ -100,26 +145,7 @@ function Personal() {
 							props: {
 								accessibilityLabel: t("save"),
 								onPress: async () => {
-									const result = await runWithLoading(async () => {
-										const { authedSdkClient } = await auth.getSdkClients()
-
-										await authedSdkClient.updatePersonalInfo(personal)
-									})
-
-									if (!result.success) {
-										logger.error("settings", "updatePersonalInfo failed", { error: result.error })
-										alerts.error(result.error)
-
-										return
-									}
-
-									// The Account screen seeds this route from the cache; stale fields would be resent on the next save.
-									accountQueryPatch({ personal })
-
-									// The server stores its own normalized VAT ID; the next mount reads it.
-									if (typeof personal.vatId === "string") {
-										markAccountStale()
-									}
+									await save()
 								}
 							}
 						}
@@ -179,7 +205,6 @@ function Personal() {
 										buttons: COUNTRIES.map(country => ({
 											title: country,
 											onPress: () => {
-												setModified(true)
 												setPersonal(prev => {
 													if (!prev) {
 														return prev

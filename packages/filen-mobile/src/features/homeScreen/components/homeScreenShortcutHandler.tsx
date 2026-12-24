@@ -9,8 +9,8 @@ import alerts from "@/lib/alerts"
 import { t } from "@/lib/i18n"
 import logger from "@/lib/logger"
 import { isUnlockedForeground, onUnlockedForegroundChange } from "@/lib/unlockedForeground"
+import { hasUnsavedEdits } from "@/lib/unsavedEdits"
 import useAppStore from "@/stores/useApp.store"
-import useDrivePreviewStore from "@/stores/useDrivePreview.store"
 import { BIOMETRIC_SECURE_STORE_KEY } from "@/features/settings/biometric"
 import { PRIVACY_SCREEN_ENABLED_SECURE_STORE_KEY } from "@/features/settings/privacyScreen"
 import homeScreenShortcuts from "@/features/homeScreen/homeScreenShortcuts"
@@ -50,10 +50,10 @@ const HomeScreenShortcutHandler = () => {
 		const rootStack = () => navigation.getRootState()?.routes[0]?.state
 
 		const leaveToTabs = async (tab?: "drive"): Promise<boolean> => {
-			// A preview with unsaved edits asks whether to save them before it closes. The shortcut does not raise
-			// that question: whatever came between it and the answer (another tap, a lock) could leave the user
-			// without the item after discarding their edits. It is dropped, and says why.
-			if (!isAtTabs(useAppStore.getState().pathname) && useDrivePreviewStore.getState().hasUnsavedEdits) {
+			// A preview or settings screen with unsaved edits asks whether to save them before it closes. The shortcut
+			// does not raise that question: whatever came between it and the answer (another tap, a lock) could leave
+			// the user without the item after discarding their edits. It is dropped, and says why.
+			if (!isAtTabs(useAppStore.getState().pathname) && hasUnsavedEdits()) {
 				alerts.normal(t("home_screen_unsaved_edits"))
 
 				return false

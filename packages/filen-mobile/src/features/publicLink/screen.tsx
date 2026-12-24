@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import useDriveItemPublicLinkStatusQuery, { publicLinkUrlFromStatus } from "@/features/drive/queries/useDriveItemPublicLinkStatus.query"
 import Button from "@/components/ui/button"
 import useIsOnline from "@/hooks/useIsOnline"
+import useUnsavedChangesGuard from "@/hooks/useUnsavedChangesGuard"
 import drive from "@/features/drive/drive"
 import { runWithLoading } from "@/components/ui/fullScreenLoadingModal"
 import alerts from "@/lib/alerts"
@@ -49,6 +50,33 @@ const EXPIRATION_OPTIONS = [
 	{ value: PublicLinkExpiration.ThirtyDays, labelKey: "thirty_days" }
 ] as const satisfies readonly { value: PublicLinkExpiration; labelKey: keyof typeof en }[]
 
+function isPasswordSet(password: PasswordState | undefined): boolean {
+	return password !== undefined && password.tag !== PasswordState_Tags.None
+}
+
+// The edits that differ from the link, or null when none does.
+function unsavedEdits(edited: PublicLinkEdits | null, link: Required<PublicLinkEdits> | null): PublicLinkEdits | null {
+	if (!edited || !link) {
+		return null
+	}
+
+	const edits: PublicLinkEdits = {}
+
+	if (edited.password !== undefined && (isPasswordSet(edited.password) || isPasswordSet(link.password))) {
+		edits.password = edited.password
+	}
+
+	if (edited.expiration !== undefined && edited.expiration !== link.expiration) {
+		edits.expiration = edited.expiration
+	}
+
+	if (edited.downloadable !== undefined && edited.downloadable !== link.downloadable) {
+		edits.downloadable = edited.downloadable
+	}
+
+	return Object.keys(edits).length > 0 ? edits : null
+}
+
 function PublicLink() {
 	const { t } = useTranslation()
 	const { item: itemSerialized } = useLocalSearchParams<{
@@ -78,14 +106,73 @@ function PublicLink() {
 
 	const userIsSubbed = isAccountSubscribed(accountQuery)
 
-	// Only read inside the loaded-link branch, so the fallback is unreachable
-	const serverDownloadable = publicLinkStatusQuery.data
-		? publicLinkStatusQuery.data.type === "file"
-			? publicLinkStatusQuery.data.status.downloadable
-			: publicLinkStatusQuery.data.status.enableDownload
-		: false
+	const link: Required<PublicLinkEdits> | null = publicLinkStatusQuery.data
+		? {
+				password: publicLinkStatusQuery.data.status.password,
+				expiration: publicLinkStatusQuery.data.status.expiration,
+				downloadable:
+					publicLinkStatusQuery.data.type === "file"
+						? publicLinkStatusQuery.data.status.downloadable
+						: publicLinkStatusQuery.data.status.enableDownload
+			}
+		: null
 
-	const currentExpiration = edited?.expiration ?? publicLinkStatusQuery.data?.status.expiration
+	const edits = unsavedEdits(edited, link)
+	const currentExpiration = edited?.expiration ?? link?.expiration
+	// Only read inside the loaded-link branch, so the fallback is unreachable
+	const currentDownloadable = edited?.downloadable ?? link?.downloadable ?? false
+	const hasPassword = isPasswordSet(edited?.password ?? link?.password)
+
+	const saveEdits = async (): Promise<boolean> => {
+		if (!edits || !itemParsed) {
+			return false
+		}
+
+		const result = await runWithLoading(async () => {
+			const status = await linkStatusForWrite(publicLinkStatusQuery)
+
+			if (!status) {
+				throw new Error(i18n.t("error_generic"))
+			}
+
+			if (itemParsed.type !== status.type) {
+				throw new Error(i18n.t("error_generic"))
+			}
+
+			return await drive.updatePublicLink({
+				item: itemParsed,
+				held: status,
+				edits
+			})
+		})
+
+		if (!result.success) {
+			logger.error("publicLink", "failed to update public link settings", { error: result.error, uuid: itemParsed.data.uuid })
+			alerts.error(result.error)
+
+			return false
+		}
+
+		setEdited(null)
+
+		// Nothing was written; the screen now shows what the server has.
+		if (result.data === "gone") {
+			alerts.error(t("public_link_gone_elsewhere"))
+		} else if (result.data === "replaced") {
+			alerts.error(t("public_link_replaced_elsewhere"))
+		}
+
+		return result.data === "updated"
+	}
+
+	useUnsavedChangesGuard({
+		dirty: edits !== null,
+		message: t("unsaved_changes_leave_message"),
+		canSave: isOnline,
+		save: saveEdits,
+		clear: () => setEdited(null),
+		logTag: "publicLink"
+	})
 
 	if (!itemParsed || (itemParsed.type !== "file" && itemParsed.type !== "directory")) {
 		return <DismissStack />
@@ -102,8 +189,12 @@ function PublicLink() {
 				icon="close"
 				onDismiss={goBackIfPossible}
 				rightItems={
-					publicLinkStatusQuery.status === "success" && publicLinkStatusQuery.data !== null && userIsSubbed
-						? edited && isOnline
+					// Offline, unsaved edits can be neither saved nor shared: the link does not have them yet.
+					publicLinkStatusQuery.status === "success" &&
+					publicLinkStatusQuery.data !== null &&
+					userIsSubbed &&
+					(!edits || isOnline)
+						? edits
 							? [
 									{
 										type: "button",
@@ -115,39 +206,7 @@ function PublicLink() {
 										props: {
 											accessibilityLabel: t("save"),
 											onPress: async () => {
-												const result = await runWithLoading(async () => {
-													const status = await linkStatusForWrite(publicLinkStatusQuery)
-
-													if (!status) {
-														throw new Error(i18n.t("error_generic"))
-													}
-
-													if (itemParsed.type !== status.type) {
-														throw new Error(i18n.t("error_generic"))
-													}
-
-													return await drive.updatePublicLink({
-														item: itemParsed,
-														held: status,
-														edits: edited
-													})
-												})
-
-												if (!result.success) {
-													logger.error("publicLink", "failed to update public link settings", { error: result.error, uuid: itemParsed.data.uuid })
-													alerts.error(result.error)
-
-													return
-												}
-
-												setEdited(null)
-
-												// Nothing was written; the screen now shows what the server has.
-												if (result.data === "gone") {
-													alerts.error(t("public_link_gone_elsewhere"))
-												} else if (result.data === "replaced") {
-													alerts.error(t("public_link_replaced_elsewhere"))
-												}
+												await saveEdits()
 											}
 										}
 									}
@@ -271,17 +330,11 @@ function PublicLink() {
 												{
 													icon: "lock-closed-outline",
 													title: t("password"),
+													subTitle: hasPassword ? "********" : undefined,
 													rightItem: {
 														type: "custom",
 														value: (
 															<View className="flex-row items-center gap-4 bg-transparent">
-																{(publicLinkStatusQuery.data.status.password.tag !==
-																	PasswordState_Tags.None ||
-																	(edited &&
-																		edited.password &&
-																		edited.password.tag !== PasswordState_Tags.None)) && (
-																	<Text className="text-muted-foreground text-sm">********</Text>
-																)}
 																<PressableOpacity
 																	onPress={async () => {
 																		const newPassword = await inputPrompt(
@@ -307,6 +360,18 @@ function PublicLink() {
 																>
 																	<Text className="text-blue-500 text-base">{t("edit")}</Text>
 																</PressableOpacity>
+																{hasPassword && (
+																	<PressableOpacity
+																		onPress={() => {
+																			setEdited(prev => ({
+																				...(prev ?? {}),
+																				password: PasswordState.None.new()
+																			}))
+																		}}
+																	>
+																		<Text className="text-red-500 text-base">{t("remove")}</Text>
+																	</PressableOpacity>
+																)}
 															</View>
 														)
 													}
@@ -350,11 +415,11 @@ function PublicLink() {
 													title: t("downloadable"),
 													rightItem: {
 														type: "switch",
-														value: edited?.downloadable ?? serverDownloadable,
+														value: currentDownloadable,
 														onValueChange: async () => {
 															setEdited(prev => ({
 																...(prev ?? {}),
-																downloadable: !(prev?.downloadable ?? serverDownloadable)
+																downloadable: !(prev?.downloadable ?? currentDownloadable)
 															}))
 														}
 													}

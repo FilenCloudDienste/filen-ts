@@ -80,6 +80,8 @@ export const common = {
 	save: "Save",
 	/** Generic destructive action: discard unsaved changes */
 	discard: "Discard changes",
+	/** Body of the unsaved-changes alert on a settings screen; the buttons are Save (only while online) / Discard changes / Cancel */
+	unsaved_changes_leave_message: "Your changes have not been saved. They will be lost if you leave without saving.",
 	/** Generic action: duplicate an item */
 	duplicate: "Duplicate",
 	/** Generic action: move an item to another location */

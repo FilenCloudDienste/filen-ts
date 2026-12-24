@@ -8,7 +8,6 @@ const m = vi.hoisted(() => ({
 	dispatch: vi.fn(),
 	hideLabels: vi.fn(async () => undefined),
 	unlocked: true,
-	unsavedEdits: false,
 	toast: vi.fn(),
 	onChange: () => {}
 }))
@@ -42,7 +41,6 @@ vi.mock("@/lib/unlockedForeground", () => ({
 }))
 vi.mock("@/features/homeScreen/homeScreenOpen", () => ({ openHomeScreenTarget: m.open }))
 vi.mock("@/features/homeScreen/homeScreenShortcuts", () => ({ default: { hideLabels: m.hideLabels } }))
-vi.mock("@/stores/useDrivePreview.store", () => ({ default: { getState: () => ({ hasUnsavedEdits: m.unsavedEdits }) } }))
 
 import { AppState, type AppStateStatus } from "react-native"
 import * as native from "@/modules/filen-home-screen"
@@ -50,6 +48,7 @@ import events from "@/lib/events"
 import HomeScreenShortcutHandler, { LEAVE_TO_TABS_TIMEOUT_MS } from "@/features/homeScreen/components/homeScreenShortcutHandler"
 import { TAP_TTL_MS } from "@/features/homeScreen/homeScreenTarget"
 import useAppStore from "@/stores/useApp.store"
+import { holdUnsavedEdits } from "@/lib/unsavedEdits"
 
 const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
@@ -65,7 +64,6 @@ beforeEach(() => {
 	vi.clearAllMocks()
 	vi.mocked(native.takeTap).mockReset().mockReturnValue(null)
 	m.unlocked = true
-	m.unsavedEdits = false
 	m.client = { userId: 1n }
 	useAppStore.setState({ pathname: "/tabs/drive" })
 })
@@ -179,13 +177,16 @@ describe("HomeScreenShortcutHandler", () => {
 			await expect(left).resolves.toBe(true)
 		})
 
-		it("drops the shortcut, without closing it, over a preview with unsaved edits", async () => {
-			useAppStore.setState({ pathname: "/drivePreview" })
-			m.unsavedEdits = true
+		it.each(["/drivePreview", "/account/personal"])("drops the shortcut, without closing it, over %s with unsaved edits", async pathname => {
+			const release = holdUnsavedEdits()
+
+			useAppStore.setState({ pathname })
 
 			await expect(leave()).resolves.toBe(false)
 			expect(m.dispatch).not.toHaveBeenCalled()
 			expect(m.toast).toHaveBeenCalledWith("home_screen_unsaved_edits")
+
+			release()
 		})
 
 		it("gives up on a screen that does not close", async () => {
