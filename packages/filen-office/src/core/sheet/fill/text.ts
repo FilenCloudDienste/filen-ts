@@ -10,10 +10,12 @@ import { flashWrites } from "./flash"
 
 // Fill over a text file: each target takes its source's text as it is, or a number or text of its own. A field that
 // reads as a plain number in the session's locale is a number, written back with the locale's decimal point (where
-// that is U+066B, which the locale also reads as ".", the one the target's source field used); a text file has no
-// dates, so a series by dates counts in 1900-system serials.
+// that is U+066B, which the locale also reads as ".", the one the target's source field used) and an integer's zero
+// padding (007, 008 give 009); a text file has no dates, so a series by dates counts in 1900-system serials.
 
 const ARABIC_POINT = "\u066b"
+// An integer written with leading zeros, its digits captured.
+const PADDED = /^[-+]?(0\d+)$/
 
 function read(document: TextSheetDocument, locale: SheetLocale | undefined, row: number, col: number): FillSourceCell {
 	const text = document.text(row, col)
@@ -22,7 +24,18 @@ function read(document: TextSheetDocument, locale: SheetLocale | undefined, row:
 
 	const value = textFieldNumber(text, locale)
 
-	return value === null ? { kind: "text", text } : { kind: "number", value, temporal: "none" }
+	if (value === null) return { kind: "text", text }
+
+	const width = PADDED.exec(text)?.[1]?.length
+
+	return width === undefined ? { kind: "number", value, temporal: "none" } : { kind: "number", value, temporal: "none", width }
+}
+
+// `text`, a number as written, its digits padded with zeros to `width` where it is an integer.
+function padded(text: string, width: number): string {
+	const digits = text.startsWith("-") ? text.slice(1) : text
+
+	return /^\d+$/.test(digits) ? `${text.slice(0, text.length - digits.length)}${digits.padStart(width, "0")}` : text
 }
 
 const parts: DateParts = { year: 0, month: 0, day: 0, weekday: 0 }
@@ -55,7 +68,10 @@ function writeTexts(
 			: value.kind === "number"
 				? // A field holds the text itself: round off a series' binary residue (0.1 + 0.1 * 2) as General would show it.
 					// An integer carries none, and rounding it would cut a 16-digit one.
-					textFieldText(Number.isInteger(value.value) ? value.value : Number(value.value.toPrecision(15)), point(i))
+					padded(
+						textFieldText(Number.isInteger(value.value) ? value.value : Number(value.value.toPrecision(15)), point(i)),
+						value.width ?? 0
+					)
 				: value.text
 	)
 

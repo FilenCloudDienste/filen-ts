@@ -121,6 +121,17 @@ describe("the fill handle", () => {
 		expect(fill(["Item 1", "Item 1"], 2)).toEqual(["Item 1", "Item 1"])
 	})
 
+	it("keeps the widest padding of the source, whichever cell is read first", () => {
+		expect(fill(["INV-100", "INV-099"], 3, "auto", true)).toEqual(["INV-098", "INV-097", "INV-096"])
+		expect(fill(["INV-10", "INV-09"], 2)).toEqual(["INV-08", "INV-07"])
+		expect(fill(["Item 09", "Item 10"], 1)).toEqual(["Item 11"])
+		expect(fill(["10 a", "09 a"], 1, "auto", true)).toEqual(["08 a"])
+		// No cell padded: none is.
+		expect(fill(["INV-101", "INV-100"], 1, "auto", true)).toEqual(["INV-99"])
+		// Position by position, each cell its own.
+		expect(fill(["A-09", "A-5", "A-7"], 3)).toEqual(["A-10", "A-6", "A-8"])
+	})
+
 	it("steps an ordinal starting text (Excel's documented 1st Period → 2nd Period)", () => {
 		expect(fill(["1st Period"], 3)).toEqual(["2nd Period", "3rd Period", "4th Period"])
 		expect(fill(["11th Day"], 2)).toEqual(["12th Day", "13th Day"])
@@ -270,6 +281,59 @@ describe("the Series dialog", () => {
 		expect(series([2], 4, { type: "growth", step: -2 })).toEqual([null, "-4", "8", "-16"])
 		// A later value is overwritten.
 		expect(series([1, 5], 3, { step: 2 })).toEqual([null, "3", "5"])
+	})
+
+	it("reaches a stop value binary rounding puts a step just past, writing the stop itself", () => {
+		const exact = (start: number, length: number, options: Partial<SeriesOptions>): (number | null)[] =>
+			seriesLine(
+				cells([start, ...new Array<null>(length - 1).fill(null)]),
+				{ type: "linear", dateUnit: "day", step: 1, stop: null, trend: false, ...options },
+				CALENDAR
+			).map(write => (write?.value.kind === "number" ? write.value.value : null))
+
+		expect(series([0], 8, { step: 0.1, stop: 0.6 })).toEqual([null, "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", null])
+		expect(exact(0, 5, { step: 0.1, stop: 0.3 })).toEqual([null, 0.1, 0.2, 0.3, null])
+		expect(series([0.6], 5, { step: -0.1, stop: 0.3 })).toEqual([null, "0.5", "0.4", "0.3", null])
+		// Down or up to 0, where the residue has digits of its own.
+		expect(exact(0.6, 8, { step: -0.1, stop: 0 }).slice(5)).toEqual([0.09999999999999998, 0, null])
+		expect(exact(-0.3, 5, { step: 0.1, stop: 0 }).slice(3)).toEqual([0, null])
+		// Large numbers by small steps, and whole ones past the 15 digits.
+		expect(exact(10_000_000.01, 5, { step: 0.01, stop: 10_000_000.04 }).slice(3)).toEqual([10_000_000.04, null])
+		expect(exact(9007199254740985, 5, { stop: 9007199254740987 })).toEqual([null, 9007199254740986, 9007199254740987, null, null])
+		expect(exact(1, 4, { type: "growth", step: 1.1, stop: 1.21 })).toEqual([null, 1.1, 1.21, null])
+		expect(exact(1e15 + 1, 3, { type: "growth", step: 3, stop: 3e15 + 1 })).toEqual([null, null, null])
+		expect(exact(45306, 5, { type: "date", step: 0.1, stop: 45306.3 }).slice(3)).toEqual([45306.3, null])
+		// A stop between two steps.
+		expect(series([0], 8, { step: 0.1, stop: 0.55 }).slice(5)).toEqual(["0.5", null, null])
+
+		for (const step of [0.1, 0.05, 0.01, 0.2, 0.25, 0.7])
+			for (let first = -20; first <= 20; first++)
+				for (let count = 1; count <= 20; count++) {
+					const start = Number((first * step).toFixed(2))
+					const stop = Number(((first + count) * step).toFixed(2))
+
+					expect(exact(start, count + 2, { step, stop }).slice(count)).toEqual([stop, null])
+				}
+	})
+
+	it("reaches a trend's stop value", () => {
+		expect(series([0, 0.1, 0.2], 8, { trend: true, stop: 0.6 }).slice(5)).toEqual(["0.5", "0.6", null])
+		expect(series([0.3, 0.2], 5, { trend: true, stop: 0 }).slice(2)).toEqual(["0.1", "0", null])
+		expect(series([1, 3], 6, { type: "growth", trend: true, stop: 81 }).slice(2)).toEqual(["9", "27", "81", null])
+	})
+
+	it("steps a number in text to its stop value without binary residue", () => {
+		expect(series(["Item 0"], 8, { step: 0.1, stop: 0.6 })).toEqual([
+			null,
+			"Item 0.1",
+			"Item 0.2",
+			"Item 0.3",
+			"Item 0.4",
+			"Item 0.5",
+			"Item 0.6",
+			null
+		])
+		expect(series(["Item 10"], 101, { step: -0.1 }).slice(98)).toEqual(["Item 0.2", "Item 0.1", "Item 0"])
 	})
 
 	it("steps text with a number in a linear series and leaves other text alone", () => {

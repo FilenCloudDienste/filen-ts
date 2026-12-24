@@ -3,9 +3,11 @@ import type { SheetRange } from "../protocol"
 // Flash Fill (Excel's Data > Flash Fill, Ctrl+E): a column's typed examples read as a pattern over the texts beside
 // them, and the column's empty cells filled by it. A pattern is a run of parts, each a fixed text or a piece of one
 // source column's text: whole, a run of its words, numbers, alphanumeric or non-space tokens (counted from either
-// end), or one token's first character, as typed or in lower, upper or proper case. The pattern taken is the
-// cheapest one every example agrees with: pieces before fixed text, letters and digits typed as fixed text costing
-// the most, so "John Smith" → "J. Smith" reads as an initial, ". " and the last word.
+// end), one token's first character, or a stretch of so many characters inside one, as typed or in lower, upper or
+// proper case. The pattern taken is the cheapest one every example agrees with: pieces before fixed text, letters and
+// digits typed as fixed text costing the most, so "John Smith" → "J. Smith" reads as an initial, ". " and the last
+// word. A stretch is read only where two examples show it to differ ("20240115" → "2024-01-15"), and a pattern that
+// would make up part of a word or number is refused rather than filled (certain).
 
 declare module "../protocol" {
 	interface SheetCommandMap {
@@ -39,13 +41,16 @@ interface Token {
 }
 
 // A piece of a source text: whole (`kind` 0), tokens `from` to `to` of a class (1; negative counts from the end, -1
-// the last), or one token's first character (2).
+// the last), one token's first character (2), or a token's characters `offset` to `end` (3; negative counts from its
+// end, an `end` of 0 being it).
 interface FlashPiece {
 	readonly col: number
-	readonly kind: 0 | 1 | 2
+	readonly kind: 0 | 1 | 2 | 3
 	readonly cls: TokenClass
 	readonly from: number
 	readonly to: number
+	readonly offset?: number
+	readonly end?: number
 	readonly casing: Casing
 }
 
@@ -102,7 +107,20 @@ function at(tokens: readonly Token[], index: number): Token | undefined {
 	return tokens[index < 0 ? tokens.length + index : index]
 }
 
-// The piece's text out of `inputs`, or null where it has none (too few tokens).
+// The token's characters (code points) `offset` to `end`, or null where it is too short for them.
+function stretchOf(token: string, offset: number, end: number): string | null {
+	const chars = /[\ud800-\udfff]/.test(token) ? Array.from(token) : token
+	const from = offset < 0 ? chars.length + offset : offset
+	const to = offset < 0 ? chars.length + end : end
+
+	if (from < 0 || to > chars.length) return null
+
+	const cut = chars.slice(from, to)
+
+	return typeof cut === "string" ? cut : cut.join("")
+}
+
+// The piece's text out of `inputs`, or null where it has none (too few tokens, one too short).
 function pieceText(piece: FlashPiece, inputs: readonly string[], cache: Map<string, Token[]> = new Map()): string | null {
 	const text = inputs[piece.col] ?? ""
 
@@ -116,6 +134,12 @@ function pieceText(piece: FlashPiece, inputs: readonly string[], cache: Map<stri
 
 	if (first === undefined) return null
 	if (piece.kind === 2) return cased(charAt(text, first.start), piece.casing)
+
+	if (piece.kind === 3) {
+		const stretch = stretchOf(text.slice(first.start, first.end), piece.offset ?? 0, piece.end ?? 0)
+
+		return stretch === null ? null : cased(stretch, piece.casing)
+	}
 
 	const last = at(tokens, piece.to)
 
@@ -145,6 +169,34 @@ export function applyFlash(parts: readonly FlashPart[], inputs: readonly string[
 	return out
 }
 
+// The pairs of pieces reading the same characters of a token of the row, neither the whole of it.
+function sharedCuts(parts: readonly FlashPart[], inputs: readonly string[], cache: Map<string, Token[]>): string[] {
+	const cuts: { readonly col: number; readonly start: number; readonly end: number }[] = []
+	const pairs: string[] = []
+
+	for (const part of parts) {
+		if ("text" in part || part.piece.kind < 2) continue
+
+		const { col, kind, cls, from, offset = 0, end = 0 } = part.piece
+		const text = inputs[col] ?? ""
+		const token = at(tokensOf(text, cls, cache), from)
+
+		if (token === undefined) continue
+
+		const chars = Array.from(text.slice(token.start, token.end))
+		const base = offset < 0 ? chars.length : 0
+		const start = token.start + chars.slice(0, base + offset).join("").length
+		const cut = { col, start, end: start + chars.slice(base + offset, kind === 2 ? 1 : base + end).join("").length }
+
+		cuts.forEach((other, k) => {
+			if (other.col === col && other.start < cut.end && cut.start < other.end) pairs.push(`${String(k)},${String(cuts.length)}`)
+		})
+		cuts.push(cut)
+	}
+
+	return pairs
+}
+
 function isWordChar(char: string): boolean {
 	return /[\p{L}\p{N}]/u.test(char)
 }
@@ -162,6 +214,11 @@ function indexCost(index: number): number {
 const MAX_CANDIDATES = 50_000
 const MAX_EDGES = 100_000
 const MAX_STEPS = 1_000_000
+// Stretches are read up to limits of their own, past which the search goes on without the rest: pieces in all, pieces
+// of one token, and placements on the lead's output.
+const MAX_STRETCHES = 10_000
+const MAX_TOKEN_STRETCHES = 2_000
+const MAX_STRETCH_EDGES = 50_000
 
 // What is left of the limits above and MAX_STATES. One budget is spent by every search one fill makes (each round
 // over a growing set of examples, and the retry without a header), so the fill as a whole stays within them.
@@ -170,10 +227,19 @@ interface FlashBudget {
 	edges: number
 	states: number
 	steps: number
+	stretches: number
+	stretchEdges: number
 }
 
 function flashBudget(): FlashBudget {
-	return { candidates: MAX_CANDIDATES, edges: MAX_EDGES, states: MAX_STATES, steps: MAX_STEPS }
+	return {
+		candidates: MAX_CANDIDATES,
+		edges: MAX_EDGES,
+		states: MAX_STATES,
+		steps: MAX_STEPS,
+		stretches: MAX_STRETCHES,
+		stretchEdges: MAX_STRETCH_EDGES
+	}
 }
 
 type PieceShape = Omit<FlashPiece, "casing">
@@ -221,13 +287,15 @@ function rawOf(piece: PieceShape, text: string, sets: Token[][]): string | null 
 
 	if (first === undefined) return null
 	if (piece.kind === 2) return charAt(text, first.start)
+	if (piece.kind === 3) return stretchOf(text.slice(first.start, first.end), piece.offset ?? 0, piece.end ?? 0)
 
 	const last = at(tokens, piece.to)
 
 	return last === undefined || last.end < first.start ? null : text.slice(first.start, last.end)
 }
 
-function flashContext(lead: FlashExample, budget: FlashBudget): FlashContext | null {
+// `stretches`: whether stretches are read too.
+function flashContext(lead: FlashExample, budget: FlashBudget, stretches: boolean): FlashContext | null {
 	const lowerOutput = lead.output.toLowerCase()
 	const pieces: PieceShape[] = []
 	const costs: number[] = []
@@ -248,6 +316,35 @@ function flashContext(lead: FlashExample, budget: FlashBudget): FlashContext | n
 		costs.push(cost)
 
 		return --budget.candidates >= 0
+	}
+	// The stretches of a token, short of the whole and of its first character: one reaching either end of it before the
+	// same text inside, counted from the end it reaches.
+	const addStretches = (shape: Pick<PieceShape, "col" | "cls">, froms: readonly number[], token: string): void => {
+		const { length } = Array.from(token)
+		let left = MAX_TOKEN_STRETCHES
+
+		for (let offset = 0; offset < length; offset++)
+			for (let end = offset === 0 ? 2 : offset + 1; end <= length; end++) {
+				const raw = stretchOf(token, offset, end)
+
+				if (end - offset === length || raw === null || !held(raw)) break
+
+				const inner = offset > 0 && end < length ? 0.05 : 0
+
+				for (const from of froms)
+					for (const base of [0, length]) {
+						if (--left < 0 || --budget.stretches < 0) return
+
+						pieces.push({ ...shape, kind: 3, from, to: from, offset: offset - base, end: end - base })
+						costs.push(
+							1.5 +
+								2 * indexCost(from) +
+								shape.cls * 0.01 +
+								inner +
+								((base === 0) === (offset > 0 && end === length) ? 0.1 : 0)
+						)
+					}
+			}
 	}
 
 	for (let col = 0; col < lead.inputs.length; col++) {
@@ -280,6 +377,8 @@ function flashContext(lead: FlashExample, budget: FlashBudget): FlashContext | n
 						for (const to of [j, j - count])
 							if (!add({ col, kind: 1, cls, from, to }, base + indexCost(from) + indexCost(to))) return null
 				}
+
+				if (stretches && cls !== 3) addStretches({ col, cls }, [i, i - count], text.slice(first.start, first.end))
 			}
 		}
 	}
@@ -321,7 +420,7 @@ interface Open {
 export function flashPattern(examples: readonly FlashExample[]): FlashPart[] | null {
 	const lead = examples[0]
 	const budget = flashBudget()
-	const context = lead === undefined ? null : flashContext(lead, budget)
+	const context = lead === undefined ? null : flashContext(lead, budget, examples.length > 1)
 
 	return context === null ? null : search(context, examples, budget)
 }
@@ -348,6 +447,7 @@ function search(context: FlashContext, examples: readonly FlashExample[], budget
 	for (let piece = 0; piece < context.pieces.length; piece++) {
 		let signature = ""
 		let usable = true
+		let differs = false
 
 		for (const raws of exampleRaws) {
 			const raw = raws[piece]
@@ -357,6 +457,8 @@ function search(context: FlashContext, examples: readonly FlashExample[], budget
 
 				break
 			}
+
+			differs ||= raw.toLowerCase() !== exampleRaws[0]?.[piece]?.toLowerCase()
 
 			let id = ids.get(raw)
 
@@ -368,7 +470,7 @@ function search(context: FlashContext, examples: readonly FlashExample[], budget
 			signature += `${String(id)},`
 		}
 
-		if (!usable) continue
+		if (!usable || (!differs && context.pieces[piece]?.kind === 3)) continue
 
 		const other = kept.get(signature)
 
@@ -393,7 +495,10 @@ function search(context: FlashContext, examples: readonly FlashExample[], budget
 
 			for (const casing of CASINGS) {
 				if (cased(raw, casing) !== stretch) continue
-				if (--budget.edges < 0) return null
+
+				if (context.pieces[chosen[index] as number]?.kind === 3) {
+					if (--budget.stretchEdges < 0) continue
+				} else if (--budget.edges < 0) return null
 
 				byStart[start]?.push(index * 4 + casing)
 			}
@@ -542,6 +647,157 @@ function merged(parts: readonly FlashPart[]): FlashPart[] {
 	return out
 }
 
+// 0 for none, 1 a digit, 2 a letter, 3 a capital.
+function charClass(char: string): number {
+	return /\p{N}/u.test(char) ? 1 : /\p{Lu}/u.test(char) ? 3 : /\p{L}/u.test(char) ? 2 : 0
+}
+
+// Whether the character at `place` runs on from the one before: a digit from a digit, a letter from a letter (a capital
+// after a small letter starts a word: "userJS").
+function runsOn(text: string, place: number): boolean {
+	const before = place === 0 ? 0 : charClass(text.charAt(place - 1))
+	const found = charClass(text.charAt(place))
+
+	return before !== 0 && found !== 0 && (before === 1) === (found === 1) && !(before === 2 && found === 3)
+}
+
+// Whether `run`, letters or digits of a fixed text, may be a further part of what `parts` read of the example's source
+// `col`. Digits may where a number there holds them, short ones only where the number is not read whole ("1000" →
+// "1000 x 100") and something else of the source is ("15.01.2024" → "15.01.24"). A letter, or three and more, may where
+// they start a word not read ("John Smith" → "J.S.", "15 January" → "15-Jan"), others where the source goes on with them
+// from an initial or stretch in `beside` ("ab" → "a-b"): held elsewhere they are a coincidence ("Kate Schmidt" →
+// "kschmidt@t-online.de").
+function mayBeRead(run: string, parts: readonly FlashPart[], beside: readonly FlashPart[], example: FlashExample, col: number): boolean {
+	const text = example.inputs[col] ?? ""
+	const lower = run.toLowerCase()
+	const cache = new Map<string, Token[]>()
+	const pieces = parts.flatMap(part => {
+		if (!("piece" in part) || part.piece.col !== col) return []
+
+		const { piece } = part
+		const tokens = piece.kind === 0 ? [{ start: 0, end: text.length }] : tokensOf(text, piece.cls, cache)
+		const first = at(tokens, piece.from)
+		const last = at(tokens, piece.to)
+
+		return first === undefined || last === undefined ? [] : [{ part, piece, start: first.start, end: last.end }]
+	})
+	const over = (start: number, end: number): typeof pieces => pieces.filter(read => read.start < end && read.end > start)
+
+	if (charClass(run) === 1)
+		return Array.from(text.matchAll(/\p{N}+/gu)).some(({ 0: number, index }) => {
+			if (!number.includes(run)) return false
+
+			const read = over(index, index + number.length)
+
+			if (read.length === 0)
+				return number.replace(/^0+(?=.)/u, "") === run || number === run || run.length >= (pieces.length > 0 ? 2 : 3)
+
+			return run.length > 3 || read.some(({ piece }) => piece.kind > 1)
+		})
+
+	const initial = charAt(run, 0) === run
+
+	if (
+		(initial || run.length > 2) &&
+		Array.from(text.matchAll(/\p{L}+/gu)).some(
+			({ 0: word, index }) =>
+				(initial ? charAt(word, 0).toLowerCase() === lower : word.toLowerCase().startsWith(lower)) &&
+				over(index, index + word.length).length === 0
+		)
+	)
+		return true
+
+	return pieces.some(({ part, piece, start, end }) => {
+		if (piece.kind < 2 || !beside.includes(part)) return false
+
+		const chars = Array.from(text.slice(start, end).toLowerCase())
+		const offset = piece.offset ?? 0
+		const base = offset < 0 ? chars.length : 0
+		const before = chars.slice(0, base + offset).join("")
+		const after = chars.slice(base + (piece.end ?? 1)).join("")
+
+		return before.endsWith(lower) || after.startsWith(lower)
+	})
+}
+
+// Whether the examples tell what `parts` reads from what is typed. A first character the same in all of them does not
+// where fixed letters or digits run on from it ("Berlin" → "Ber", "100" → "119"), nor where it ends a word of fixed
+// letters ("Spain" → "ES"), nor the same digit read over and over ("4111…4444" → "4444"). Neither does one character
+// inside a token nothing else is read of, or a fixed text that may be read too in every example (mayBeRead). All are
+// let through where each row of `inputs` holds the same text there ("20240115" → "2024-01-15", every row of 2024). A
+// pattern of fixed text alone reads nothing.
+function certain(parts: readonly FlashPart[], examples: readonly FlashExample[], inputs: readonly (readonly string[])[]): boolean {
+	const lead = examples[0]
+	const pieces = parts.flatMap(part => ("piece" in part ? [part.piece] : []))
+	let end = 0
+
+	if (lead === undefined || pieces.length === 0) return false
+
+	const kept = (run: string, col: number): boolean => {
+		const place = lead.inputs[col]?.indexOf(run) ?? -1
+
+		return place >= 0 && inputs.every(texts => texts[col]?.startsWith(run, place) === true)
+	}
+
+	return parts.every((part, i) => {
+		const start = end
+
+		if ("text" in part) {
+			end += part.text.length
+
+			// A digit of a word ("v2") is typed.
+			const runs = (part.text.match(/[\p{L}\p{N}]+/gu) ?? []).flatMap(word =>
+				(word.match(/\p{L}+|\p{N}+/gu) ?? []).filter(run => run === word || charClass(run) !== 1 || run.length > 1)
+			)
+
+			return runs.every((run, k) => {
+				const beside = [k === 0 ? parts[i - 1] : undefined, k === runs.length - 1 ? parts[i + 1] : undefined].filter(
+					other => other !== undefined
+				)
+
+				return lead.inputs.every(
+					(_, col) => examples.some(example => !mayBeRead(run, parts, beside, example, col)) || kept(run, col)
+				)
+			})
+		}
+
+		const { piece } = part
+		const text = pieceText(piece, lead.inputs) ?? ""
+
+		end += text.length
+
+		if (piece.kind < 2) return true
+		if (piece.kind === 3)
+			return (
+				(piece.end ?? 0) - (piece.offset ?? 0) > 1 ||
+				pieces.some(other => other !== piece && other.kind > 1 && other.col === piece.col)
+			)
+
+		if (examples.some(example => pieceText(piece, example.inputs) !== text)) return true
+
+		const before = parts[i - 1]
+		const next = parts[i + 1]
+		const digit = charClass(text) === 1
+		const cut = next !== undefined && "text" in next && runsOn(lead.output, end)
+		const ends =
+			before !== undefined &&
+			runsOn(lead.output, start) &&
+			("text" in before
+				? digit || next === undefined || "text" in next
+				: digit && before.piece.kind === 2 && before.piece.col === piece.col && before.piece.from === piece.from)
+
+		if (!cut && !ends) return true
+
+		let from = start
+		let to = end
+
+		while (runsOn(lead.output, from)) from--
+		while (runsOn(lead.output, to)) to++
+
+		return kept(lead.output.slice(from, to), piece.col)
+	})
+}
+
 // The examples the search starts from, and the most it takes: one more each time its pattern gets another wrong.
 const FIRST_SEARCHED = 2
 const MAX_SEARCHED = 8
@@ -552,7 +808,7 @@ const MAX_SEARCHED = 8
 // example's texts for them are read once for all the searches.
 function agreedPattern(examples: readonly FlashExample[], budget: FlashBudget): FlashPart[] | null {
 	const lead = examples[0]
-	const context = lead === undefined ? null : flashContext(lead, budget)
+	const context = lead === undefined ? null : flashContext(lead, budget, examples.length > 1)
 
 	if (context === null) return null
 
@@ -578,11 +834,39 @@ function agreedPattern(examples: readonly FlashExample[], budget: FlashBudget): 
 	}
 }
 
+// Whether `rest`, the pattern of the examples below the first, is to be taken over `parts`, that of all: a header short
+// for its source's ("Customer" as "Cust") makes `parts` read stretches of what the rows read whole. Such a pattern
+// types no letters or digits, and does more than copy the source: a word may be as short as the stretch ("London" →
+// "Lon", "Rom" → "Rom"). Where `parts` puts single characters together it may read initials too, each of another token.
+function belowHeader(parts: readonly FlashPart[], rest: readonly FlashPart[]): boolean {
+	const single = parts.some(part => "piece" in part && part.piece.kind === 3 && (part.piece.end ?? 0) - (part.piece.offset ?? 0) === 1)
+	const initials = new Set<string>()
+	const [first] = rest
+
+	return (
+		rest.every(part => {
+			if ("text" in part) return !isWordChar(part.text)
+
+			const { kind, col, cls, from } = part.piece
+			const key = `${String(col)},${String(cls)},${String(from)}`
+
+			if (kind !== 2) return kind < 2
+			if (!single || initials.has(key)) return false
+
+			initials.add(key)
+
+			return true
+		}) && !(rest.length === 1 && first !== undefined && "piece" in first && first.piece.kind === 0 && first.piece.casing === 0)
+	)
+}
+
 // What Flash Fill writes: the cells and their texts. `text(row, col)` gives a cell as it shows; `blank(row)`, where
 // given, whether the column's cell in `row` holds nothing (no value, no formula), as only those are filled: a formula
 // showing "" is neither an example nor filled. The examples are the column's filled cells; when they make no pattern
-// and the range's first row is one of them, it is taken as a header and left out. Rows whose sources make nothing
-// (a piece missing) are left empty, as Excel leaves them.
+// and the range's first row is one of them, or that row makes them read stretches (belowHeader), it is taken as a
+// header and left out. Rows whose sources make nothing
+// (a piece missing) are left empty, as Excel leaves them, and so are those too short for two pieces of one token the
+// examples hold apart ("5551234567" → "(555) 123-4567" beside a number of nine digits).
 export function flashWrites(
 	range: SheetRange,
 	col: number,
@@ -612,22 +896,41 @@ export function flashWrites(
 	if (examples.length === 0 || targets.length === 0) return null
 
 	const budget = flashBudget()
-	let parts = agreedPattern(
-		examples.map(entry => entry.example),
-		budget
-	)
+	let shown = examples.map(entry => entry.example)
+	let parts = agreedPattern(shown, budget)
 
-	if (parts === null && examples[0]?.row === range.startRow && examples.length > 1)
-		parts = agreedPattern(
-			examples.slice(1).map(entry => entry.example),
-			budget
-		)
+	if (
+		shown.length > 1 &&
+		examples[0]?.row === range.startRow &&
+		(parts === null || parts.some(part => "piece" in part && part.piece.kind === 3))
+	) {
+		const below = shown.slice(1)
+		const rest = agreedPattern(below, budget)
+
+		if (parts === null || (rest !== null && belowHeader(parts, rest))) {
+			shown = below
+			parts = rest
+		}
+	}
 
 	if (parts === null) return null
+
+	const known = [...shown, ...targets].map(row => row.inputs)
+
+	if (!certain(parts, shown, known)) return null
 
 	const cache = new Map<string, Token[]>()
 	const rows: number[] = []
 	const texts: string[] = []
+	const cuts = parts.filter(part => "piece" in part && part.piece.kind > 1)
+	const shared = new Set<string>()
+
+	if (cuts.length > 1)
+		for (const { inputs } of shown) {
+			cache.clear()
+
+			for (const pair of sharedCuts(cuts, inputs, cache)) shared.add(pair)
+		}
 
 	for (const target of targets) {
 		cache.clear()
@@ -635,6 +938,7 @@ export function flashWrites(
 		const out = applyFlash(parts, target.inputs, cache)
 
 		if (out === null || out === "") continue
+		if (cuts.length > 1 && sharedCuts(cuts, target.inputs, cache).some(pair => !shared.has(pair))) continue
 
 		rows.push(target.row)
 		texts.push(out)

@@ -21,7 +21,8 @@ export type FillTemporal = "none" | "date" | "time"
 
 export type FillSourceCell =
 	| { readonly kind: "empty" }
-	| { readonly kind: "number"; readonly value: number; readonly temporal: FillTemporal }
+	// `width`: the digits of a text file's integer written with leading zeros.
+	| { readonly kind: "number"; readonly value: number; readonly temporal: FillTemporal; readonly width?: number }
 	| { readonly kind: "text"; readonly text: string }
 	| { readonly kind: "formula" }
 	// A boolean or an error: copied.
@@ -31,12 +32,30 @@ export type FillSourceCell =
 // value of its own, formatted as that source cell.
 export type FillValue =
 	| { readonly kind: "copy" }
-	| { readonly kind: "number"; readonly value: number }
+	// `width` pads an integer's digits with zeros, in a text file.
+	| { readonly kind: "number"; readonly value: number; readonly width?: number }
 	| { readonly kind: "text"; readonly text: string }
 
 export type FillMode = "auto" | "alternate"
 
 const COPY: FillValue = { kind: "copy" }
+
+function numberValue(value: number, width: number | undefined): FillValue {
+	return width === undefined ? { kind: "number", value } : { kind: "number", value, width }
+}
+
+// The widest zero-padded integer of a line of numbers; none where one of them is not an integer.
+function paddedWidth(cells: readonly FillSourceCell[]): number | undefined {
+	let width: number | undefined
+
+	for (const cell of cells) {
+		if (cell.kind !== "number") continue
+		if (!Number.isInteger(cell.value)) return undefined
+		if (cell.width !== undefined && cell.width > (width ?? 0)) width = cell.width
+	}
+
+	return width
+}
 
 // Excel's built-in lists ("Create or delete a custom list for sorting and filling data"), the short ones first so a
 // word in both ("May") steps through its own kind.
@@ -351,6 +370,7 @@ export function fillSeries(
 
 	if (source.every(cell => cell.kind === "number")) {
 		const values = source.map(cell => (cell.kind === "number" ? cell.value : 0))
+		const width = paddedWidth(source)
 
 		if (n === 1) {
 			const temporal = source[0]?.kind === "number" ? source[0].temporal : "none"
@@ -359,7 +379,7 @@ export function fillSeries(
 			const first = values[0] ?? 0
 			const step = temporal === "time" ? unit / 24 : unit
 
-			return extends_ ? k => ({ kind: "number", value: first + step * (k + 1) }) : () => COPY
+			return extends_ ? k => numberValue(first + step * (k + 1), width) : () => COPY
 		}
 
 		if (mode === "alternate") return () => COPY
@@ -374,7 +394,7 @@ export function fillSeries(
 
 		const line = linear(values)
 
-		return k => ({ kind: "number", value: line(n + k) })
+		return k => numberValue(line(n + k), width)
 	}
 
 	if (mode === "alternate") return () => COPY
@@ -423,8 +443,14 @@ export function fillSeries(
 
 			if (step !== null) {
 				const start = values[0] ?? 0
+				// The widest padding of the source, read from either end ("INV-099", "INV-100" filled up gives "INV-098").
+				let width = 0
 
-				return k => ({ kind: "text", text: textWithNumber(first, start + step * (n + k)) })
+				for (const number of numbers) if (number !== null && number.width > width) width = number.width
+
+				const like = { ...first, width }
+
+				return k => ({ kind: "text", text: textWithNumber(like, start + step * (n + k)) })
 			}
 		}
 	}
@@ -440,7 +466,7 @@ export function fillSeries(
 		const round = Math.floor(k / n) + 1
 		const cell = source[position]
 
-		if (cell?.kind === "number") return { kind: "number", value: cell.value + unit * round }
+		if (cell?.kind === "number") return numberValue(cell.value + unit * round, cell.width)
 
 		const atQuarter = parsedQuarters[position]
 
@@ -514,6 +540,29 @@ function nextWeekday(calendar: FillCalendar, serial: number, step: number): numb
 	return day
 }
 
+// How far binary rounding may leave a value of a series stepping by `step` from the stop value it stands for.
+function stopSlack(step: number, stop: number): number {
+	const size = Math.abs(step)
+
+	return Math.min(size * 1e-9 + Math.abs(stop) * 4 * Number.EPSILON, size / 4)
+}
+
+// The same for a growth series, as a part of the stop value.
+const GROWTH_SLACK = 1e-12
+
+// `value`, `over` past `stop` (negative: before it), as a series writes it: the stop itself within `slack` of it;
+// null past it. Whole numbers carry no residue.
+function stopped(value: number, over: number, stop: number, slack: number): number | null {
+	if (Number.isInteger(value) && Number.isInteger(stop)) return over > 0 ? null : value
+
+	return over > slack ? null : Math.abs(value - stop) <= slack ? stop : value
+}
+
+// A sum of numbers no larger than `scale` without its binary residue (1 - 0.1 * 9 as 0.1), for writing as text.
+function rounded(value: number, scale: number): number {
+	return Number.isInteger(value) ? value : Number(value.toFixed(Math.min(Math.max(14 - Math.floor(Math.log10(scale)), 0), 100)))
+}
+
 // The values the Series dialog (Home > Fill > Series) writes along one line, by index; null leaves a cell as it is.
 // Linear, growth and date series start from the line's first cell (a number, or for a linear series text with a
 // number, as LibreOffice steps it) and stop before the first value past `stop`; a date series by months keeps the
@@ -546,33 +595,43 @@ export function seriesLine(
 	}
 
 	const growth = type === "growth"
-	const past = (value: number): boolean => {
-		if (!Number.isFinite(value)) return true
-		if (stop === null) return false
-		if (growth) return Math.abs(step) >= 1 ? Math.abs(value) > Math.abs(stop) : Math.abs(value) < Math.abs(stop)
+	// What the series writes for `value`, or null where it ends.
+	const bounded = (value: number): number | null => {
+		if (!Number.isFinite(value)) return null
+		if (stop === null) return value
 
-		return step > 0 ? value > stop : step < 0 ? value < stop : false
+		if (growth) {
+			const over = Math.abs(value) - Math.abs(stop)
+
+			return stopped(value, Math.abs(step) >= 1 ? over : -over, stop, Math.abs(stop) * GROWTH_SLACK)
+		}
+
+		return step === 0 ? value : stopped(value, step > 0 ? value - stop : stop - value, stop, stopSlack(step, stop))
 	}
+	let lead = 0
+
+	while (lead < length && cells[lead]?.kind === "number") lead++
+
+	const numbers = cells.slice(0, lead)
 
 	if (options.trend && type !== "date") {
-		let lead = 0
-
-		while (lead < length && cells[lead]?.kind === "number") lead++
-
-		const values = cells.slice(0, lead).map(cell => (cell.kind === "number" ? cell.value : 0))
+		const values = numbers.map(cell => (cell.kind === "number" ? cell.value : 0))
 
 		if (lead >= 2) {
 			if (growth && values.some(value => value <= 0)) return out
 
 			const line = linear(growth ? values.map(Math.log) : values)
-			const rising = line(1) >= line(0)
+			const slope = line(1) - line(0)
+			const width = paddedWidth(numbers)
+			const slack = stop === null ? 0 : growth ? Math.abs(stop) * GROWTH_SLACK : stopSlack(slope, stop)
 
 			for (let i = 0; i < length; i++) {
-				const value = growth ? Math.exp(line(i)) : line(i)
+				const fitted = growth ? Math.exp(line(i)) : line(i)
+				const value = i < lead || stop === null ? fitted : stopped(fitted, slope >= 0 ? fitted - stop : stop - fitted, stop, slack)
 
-				if (!Number.isFinite(value) || (i >= lead && stop !== null && (rising ? value > stop : value < stop))) break
+				if (value === null || !Number.isFinite(value)) break
 
-				out[i] = { value: { kind: "number", value }, source: Math.min(i, lead - 1) }
+				out[i] = { value: numberValue(value, width), source: Math.min(i, lead - 1) }
 			}
 
 			return out
@@ -587,11 +646,13 @@ export function seriesLine(
 		if (number === null) return out
 
 		for (let i = 1; i < length; i++) {
-			const value = number.value + step * i
+			const value = bounded(number.value + step * i)
 
-			if (past(value)) break
+			if (value === null) break
 
-			out[i] = { value: { kind: "text", text: textWithNumber(number, value) }, source: 0 }
+			const text = textWithNumber(number, rounded(value, Math.max(number.value, Math.abs(step * i))))
+
+			out[i] = { value: { kind: "text", text }, source: 0 }
 		}
 
 		return out
@@ -600,21 +661,25 @@ export function seriesLine(
 	if (first?.kind !== "number") return out
 
 	const start = first.value
+	// A series by dates writes serials: never padded.
+	const width = type === "date" || !Number.isInteger(step) ? undefined : paddedWidth(numbers)
 	let previous = start
 
 	for (let i = 1; i < length; i++) {
-		let value: number
+		let next: number
 
-		if (type === "linear") value = start + step * i
-		else if (growth) value = start * step ** i
-		else if (options.dateUnit === "day") value = start + step * i
-		else if (options.dateUnit === "weekday") value = nextWeekday(calendar, previous, Math.trunc(step))
-		else if (options.dateUnit === "month") value = addMonths(calendar, start, Math.trunc(step) * i, "clamp")
-		else value = addMonths(calendar, start, Math.trunc(step) * i * 12, "carry")
+		if (type === "linear") next = start + step * i
+		else if (growth) next = start * step ** i
+		else if (options.dateUnit === "day") next = start + step * i
+		else if (options.dateUnit === "weekday") next = nextWeekday(calendar, previous, Math.trunc(step))
+		else if (options.dateUnit === "month") next = addMonths(calendar, start, Math.trunc(step) * i, "clamp")
+		else next = addMonths(calendar, start, Math.trunc(step) * i * 12, "carry")
 
-		if (past(value) || (type === "date" && (value < 0 || value > calendar.maxSerial))) break
+		const value = bounded(next)
 
-		out[i] = { value: { kind: "number", value }, source: 0 }
+		if (value === null || (type === "date" && (value < 0 || value > calendar.maxSerial))) break
+
+		out[i] = { value: numberValue(value, width), source: 0 }
 		previous = value
 	}
 

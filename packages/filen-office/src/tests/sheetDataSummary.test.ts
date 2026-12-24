@@ -140,6 +140,470 @@ describe("Flash Fill patterns", () => {
 		expect(writes).toEqual({ rows: [2], texts: ["\u{20BB7}.太."] })
 	})
 
+	// The rest of column A filled by the examples typed beside its first rows.
+	const flashed = (rows: readonly (readonly string[])[]): string[] | null =>
+		flashWrites(
+			{ startRow: 0, endRow: rows.length - 1, startCol: 0, endCol: (rows[0]?.length ?? 1) - 1 },
+			(rows[0]?.length ?? 1) - 1,
+			(row, col) => rows[row]?.[col] ?? ""
+		)?.texts ?? null
+
+	it.each([
+		["20240115", "2024-01-15", "19991231", "1999-12-31", "20230704", "2023-07-04"],
+		["20240115", "15.01.2024", "19991231", "31.12.1999", "20230704", "04.07.2023"],
+		["20240115", "15", "19991231", "31", "20230704", "04"],
+		["5551234567", "(555) 123-4567", "2129876543", "(212) 987-6543", "4155550123", "(415) 555-0123"],
+		["5555551234", "(555) 555-1234", "2129876543", "(212) 987-6543", "4155550123", "(415) 555-0123"],
+		["4111222233334444", "4444", "5500111122223333", "3333", "4000000000001234", "1234"],
+		["1000000000", "0000", "5550001111", "1111", "1234567890", "7890"],
+		["4111111111111111", "**** 1111", "5500111122223333", "**** 3333", "4000000000001234", "**** 1234"],
+		["Berlin", "Ber", "Munich", "Mun", "Paris", "Par"],
+		["Berlin", "BER", "Munich", "MUN", "Paris", "PAR"],
+		["Berlin 10115", "Ber 10115", "Munich 80331", "Mun 80331", "Paris 75001", "Par 75001"],
+		["John Smith", "jsmi", "Mary Jones", "mjon", "Bob Hill", "bhil"],
+		["London", "don", "Paris", "ris", "Vienna", "nna"],
+		["123456785", "12345678-5", "987654323", "98765432-3", "555666777", "55566677-7"],
+		["9783161484100", "978-3-16-148410-0", "9781402894626", "978-1-40-289462-6", "9780306406157", "978-0-30-640615-7"],
+		["1234", "123-4", "5678", "567-8", "9012", "901-2"],
+		["12", "1 2", "34", "3 4", "56", "5 6"],
+		["ab", "a-b", "cd", "c-d", "ef", "e-f"],
+		["\u{20BB7}田太郎", "\u{20BB7}田", "\u{20BB8}山花子", "\u{20BB8}山", "\u{20BB9}川次郎", "\u{20BB9}川"]
+	])("reads a stretch of a word or number from two examples: %s as %s", (first, firstOut, second, secondOut, third, thirdOut) => {
+		// One example may as well hold typed text: the rest would be made up.
+		expect(
+			flashed([
+				[first, firstOut],
+				[second, ""]
+			])
+		).toBeNull()
+		expect(
+			flashed([
+				[first, firstOut],
+				[second, secondOut],
+				[third, ""]
+			])
+		).toEqual([thirdOut])
+		expect(
+			flashed([
+				["Source", "Header"],
+				[first, firstOut],
+				[second, secondOut],
+				[third, ""]
+			])
+		).toEqual([thirdOut])
+	})
+
+	it("leaves a row too short for the stretch empty", () => {
+		expect(
+			flashed([
+				["20240115", "0115"],
+				["19991231", "1231"],
+				["199", ""],
+				["20230704", ""]
+			])
+		).toEqual(["0704"])
+	})
+
+	it("leaves a row empty where two stretches the examples hold apart would share characters", () => {
+		expect(
+			flashed([
+				["5551234567", "(555) 123-4567"],
+				["2129876543", "(212) 987-6543"],
+				["212987654", ""],
+				["4155550123", ""]
+			])
+		).toEqual(["(415) 555-0123"])
+		expect(
+			flashed([
+				["1200", "1,200"],
+				["2500", "2,500"],
+				["900", ""],
+				["3100", ""]
+			])
+		).toEqual(["3,100"])
+	})
+
+	it("reads the letters of a code deep in a long text, not as many characters of it", () => {
+		const row = (name: string, code: string, city: string, out: string): string[] => [
+			`Order confirmed for customer ${name} with article ${code} shipped from ${city} by standard parcel service`,
+			out
+		]
+
+		expect(
+			flashed([
+				["Message", "Article"],
+				row("Smith", "AB12", "Berlin", "AB"),
+				row("Jones", "CD34", "Munich", "CD"),
+				row("Hill", "EFG56", "Hamburg", ""),
+				row("Lee", "H7", "Paris", "")
+			])
+		).toEqual(["EFG", "H"])
+	})
+
+	it.each([
+		["15.01.2024", "15.01.24", "31.12.1999", "31.12.99", "04.07.2023", "04.07.23"],
+		["2024-01-15", "15/01/24", "1999-12-31", "31/12/99", "2023-07-04", "04/07/23"],
+		["2023-2024", "2023/24", "1999-2000", "1999/00", "2010-2011", "2010/11"],
+		["15 January 2024", "15-Jan-2024", "31 December 1999", "31-Dec-1999", "4 July 2023", "4-Jul-2023"],
+		["London UK", "UK-Lon", "Paris FR", "FR-Par", "Madrid ES", "ES-Mad"]
+	])("asks for a second example where a number or word is cut short: %s as %s", (first, firstOut, second, secondOut, third, thirdOut) => {
+		expect(
+			flashed([
+				["Date", "Short"],
+				[first, firstOut],
+				[second, ""]
+			])
+		).toBeNull()
+		expect(
+			flashed([
+				[first, firstOut],
+				[second, secondOut],
+				[third, ""]
+			])
+		).toEqual([thirdOut])
+	})
+
+	it("refuses a number typed without its leading zeros", () => {
+		expect(
+			flashed([
+				["2024-01-05", "5.1.2024"],
+				["1999-12-31", ""]
+			])
+		).toBeNull()
+	})
+
+	it("refuses a stretch the examples do not show to change", () => {
+		const rows = [
+			["20240115", "2024-01-15"],
+			["20240120", "2024-01-20"]
+		]
+
+		expect(flashed([...rows, ["19991231", ""]])).toBeNull()
+		expect(flashed([...rows, ["20230704", "2023-07-04"], ["19991231", ""]])).toEqual(["1999-12-31"])
+		// Every row holds the same year in the same place.
+		expect(flashed([rows[0] ?? [], ["20240220", "2024-02-20"], ["20241105", ""]])).toEqual(["2024-11-05"])
+		expect(flashed([rows[0] ?? [], ["20240220", ""], ["20241105", ""]])).toBeNull()
+		expect(
+			flashed([
+				["20240115", "15/01/2024"],
+				["20240120", "20/01/2024"],
+				["19991231", ""]
+			])
+		).toBeNull()
+	})
+
+	it.each([
+		["100", "119"],
+		["100", "110"],
+		["50", "55"],
+		["Berlin", "Bern"],
+		["Spain", "ES"],
+		["Berlin", "yes"],
+		["John 5551234567", "John 4567"]
+	])("refuses a pattern that makes up part of a word or number, or reads nothing: %s as %s", (input, output) => {
+		expect(
+			flashed([
+				[input, output],
+				["250", ""]
+			])
+		).toBeNull()
+		expect(
+			flashed([
+				["Net", "Gross"],
+				[input, output],
+				["250", ""]
+			])
+		).toBeNull()
+	})
+
+	it("takes no header off examples that all show one text", () => {
+		expect(
+			flashed([
+				["1", "A", "2"],
+				["2", "B", "2"],
+				["3", "C", ""]
+			])
+		).toBeNull()
+		expect(
+			flashed([
+				["2023-05-01", "2024"],
+				["2024-01-05", "2024"],
+				["2022-02-02", ""]
+			])
+		).toBeNull()
+	})
+
+	it.each([
+		[
+			["John Smith", "001", "EMPJS001"],
+			["Mary Jones", "002", "EMPMJ002"],
+			["Ann Lee", "003", "EMPAL003"]
+		],
+		[
+			["Berlin", "10115", "DEB10115"],
+			["Munich", "80331", "DEM80331"],
+			["Hamburg", "20095", "DEH20095"]
+		],
+		[
+			["John Smith", "1234", "userjs1234"],
+			["Mary Jones", "5678", "usermj5678"],
+			["Ann Lee", "9012", "useral9012"]
+		],
+		[
+			["John Smith", "xjsmith"],
+			["Mary Jones", "xmjones"],
+			["Bob Hill", "xbhill"]
+		],
+		[
+			["John", "Smith", "admjsmith"],
+			["Mary", "Jones", "admmjones"],
+			["Bob", "Hill", "admbhill"]
+		],
+		[
+			["Tim Schulz", "tschulz GmbH"],
+			["Jesse Hill", "jhill GmbH"],
+			["John Osborne", "josborne GmbH"]
+		],
+		[
+			["John Smith", "userJS"],
+			["Mary Jones", "userMJ"],
+			["Bob Hill", "userBH"]
+		],
+		[
+			["John Smith", "jsmith@example.com"],
+			["Mary Jones", "mjones@example.com"],
+			["Bob Hill", "bhill@example.com"]
+		],
+		[
+			["10 20", "12"],
+			["30 40", "34"],
+			["50 60", "56"]
+		],
+		[
+			["Berlin", "Berliner"],
+			["Munich", "Municher"],
+			["Paris", "Pariser"]
+		],
+		[
+			["100", "100.00"],
+			["200", "200.00"],
+			["250", "250.00"]
+		],
+		[
+			["Item 125", "Item 125 v2"],
+			["Item 347", "Item 347 v2"],
+			["Item 518", "Item 518 v2"]
+		],
+		[
+			["Item", "1019", "Item 19% VAT"],
+			["Chair", "2500", "Chair 19% VAT"],
+			["Desk", "1900", "Desk 19% VAT"]
+		],
+		[
+			["Widget", "1200.00", "Widget (20% off)"],
+			["Gadget", "2500.00", "Gadget (20% off)"],
+			["Desk", "10.00", "Desk (20% off)"]
+		]
+	])("reads initials beside fixed text and keeps what is typed, from one example or two: %s", (first, second, third) => {
+		const blank = (row: readonly string[]): string[] => [...row.slice(0, -1), ""]
+
+		expect(flashed([first, blank(second), blank(third)])).toEqual([second.at(-1), third.at(-1)])
+		expect(flashed([first, second, blank(third)])).toEqual([third.at(-1)])
+	})
+
+	it.each([
+		[
+			["John Smith", "smithjx"],
+			["Mary Jones", "jonesmx"],
+			["Bob Hill", "hillbx"]
+		],
+		[
+			["John Smith", "XJS"],
+			["Mary Jones", "XMJ"],
+			["Ann Lee", "XAL"]
+		],
+		[
+			["Berlin", "DEB"],
+			["Munich", "DEM"],
+			["Hamburg", "DEH"]
+		],
+		[
+			["Berlin", "10115", "DEB-10115"],
+			["Munich", "80331", "DEM-80331"],
+			["Hamburg", "20095", "DEH-20095"]
+		],
+		[
+			["Mary Smith", "mary@x.com"],
+			["Ann Lee", "ann@x.com"],
+			["Bob Hill", "bob@x.com"]
+		]
+	])("reads initials run on with fixed letters once two examples show them: %s", (first, second, third) => {
+		expect(flashed([first, second, [...third.slice(0, -1), ""]])).toEqual([third.at(-1)])
+	})
+
+	it.each([
+		[
+			["Kate Schmidt", "kschmidt@t-online.de"],
+			["Martin Weber", "mweber@t-online.de"],
+			["Anna Braun", "abraun@t-online.de"]
+		],
+		[
+			["Steven Weber", "sweber@t-online.de"],
+			["Stefan Klein", "sklein@t-online.de"],
+			["Anna Braun", "abraun@t-online.de"]
+		],
+		[
+			["John Smith", "jsmith@acme.it"],
+			["Mary Smith", "msmith@acme.it"],
+			["Bob Hill", "bhill@acme.it"]
+		],
+		[
+			["Anna Schneider", "a.schneider@firma.de"],
+			["Heide Klein", "h.klein@firma.de"],
+			["Bob Jones", "b.jones@firma.de"]
+		],
+		[
+			["Tom Smith", "T. Smith (m)"],
+			["Emma Miller", "E. Miller (m)"],
+			["Bob Hill", "B. Hill (m)"]
+		],
+		[
+			["Martin Smith", "M. Smith in Berlin"],
+			["Colin Jones", "C. Jones in Berlin"],
+			["Bob Hill", "B. Hill in Berlin"]
+		],
+		[
+			["1000", "1000 x 100"],
+			["2100", "2100 x 100"],
+			["2500", "2500 x 100"]
+		],
+		[
+			["1000", "1000/100"],
+			["3100", "3100/100"],
+			["2500", "2500/100"]
+		]
+	])("keeps typed text the source happens to hold: %s", (first, second, third) => {
+		const rest = [
+			[second[0] ?? "", ""],
+			[third[0] ?? "", ""]
+		]
+
+		expect(flashed([first, ...rest])).toEqual([second[1], third[1]])
+		expect(flashed([["Source", "Target"], first, ...rest])).toEqual([second[1], third[1]])
+		expect(flashed([first, second, [third[0] ?? "", ""]])).toEqual([third[1]])
+	})
+
+	it("keeps a typed digit two examples' numbers happen to hold", () => {
+		expect(
+			flashed([
+				["Berlin 10115", "B-10115-1"],
+				["Munich 80331", "M-80331-1"],
+				["Kiel 24103", ""]
+			])
+		).toEqual(["K-24103-1"])
+	})
+
+	it.each([
+		["123", "1-3"],
+		["abc", "a-b"],
+		["20240115", "20240115 (2024)"],
+		["Berlin 20240115", "B 15"],
+		["John Smith", "J.S."],
+		["John Smith", "J.S. (it)"],
+		["John Smith", "Smith, J."],
+		["John Smith", "john.s@example.com"]
+	])("refuses typed text that may be a further part of what is read: %s as %s", (input, output) => {
+		expect(
+			flashed([
+				[input, output],
+				["Munich 19991231", ""]
+			])
+		).toBeNull()
+	})
+
+	it.each([
+		["Username", "User", "john.smith", "john", "mary.jones", "mary", "robert.q", "robert"],
+		["Filename", "File", "Plan.docx", "Plan", "Text.pdf", "Text", "Budget.pdf", "Budget"],
+		["Customer", "Cust", "Acme Corp", "Acme", "Bolt Inc", "Bolt", "Globex Inc", "Globex"],
+		["Description", "Desc", "Blue shirt", "Blue", "Pink scarf", "Pink", "Yellow hat", "Yellow"],
+		["Nachname", "Name", "Anna Beck", "Beck", "Otto Kern", "Kern", "Max Schneider", "Schneider"],
+		["Lastname", "Name", "Smith, John", "John", "Hill, Mary", "Mary", "Jones, Robert", "Robert"],
+		["Telefon", "Tel", "030 123456", "030", "040 654321", "040", "0211 99999", "0211"],
+		["Datetime", "Time", "2024 1030", "1030", "2024 1145", "1145", "2024 930", "930"]
+	])(
+		"reads no stretch off a header that shortens its neighbour: %s as %s",
+		(header, short, first, firstOut, second, secondOut, third, thirdOut) => {
+			expect(
+				flashed([
+					[header, short],
+					[first, firstOut],
+					[third, ""]
+				])
+			).toEqual([thirdOut])
+			expect(
+				flashed([
+					[header, short],
+					[first, firstOut],
+					[second, secondOut],
+					[third, ""]
+				])
+			).toEqual([thirdOut])
+		}
+	)
+
+	it.each([
+		["Fullname", "Fu", "Michael Fischer", "MF", "Eva Kern", "EK"],
+		["Department", "De", "Mary Lee", "ML", "John Hill", "JH"],
+		["Telephone", "Te", "John Miller", "JM", "Eva Kern", "EK"]
+	])("reads initials below a two-letter header: %s as %s", (header, short, first, firstOut, second, secondOut) => {
+		expect(
+			flashed([
+				[header, short],
+				[first, firstOut],
+				[second, ""]
+			])
+		).toEqual([secondOut])
+	})
+
+	it("still reads both characters of a pair the second example repeats", () => {
+		expect(
+			flashed([
+				["12", "1 2"],
+				["33", "3 3"],
+				["56", ""]
+			])
+		).toEqual(["5 6"])
+	})
+
+	it("still reads a stretch the second example fills whole", () => {
+		expect(
+			flashed([
+				["London", "Lon"],
+				["Rom", "Rom"],
+				["Paris", ""]
+			])
+		).toEqual(["Par"])
+	})
+
+	it("still takes a long token out of a text", () => {
+		const token = (seed: number): string => Array.from({ length: 192 }, (_, k) => ((k * k * seed + k) % 16).toString(16)).join("")
+
+		expect(
+			flashed([
+				[`id ${token(7)}`, token(7)],
+				[`id ${token(5)}`, token(5)],
+				[`id ${token(3)}`, ""]
+			])
+		).toEqual([token(3)])
+		expect(
+			flashed([
+				[`${token(7)} 20240115`, "2024-01-15"],
+				[`${token(5)} 19991231`, "1999-12-31"],
+				[`${token(3)} 20230704`, ""]
+			])
+		).toEqual(["2023-07-04"])
+	})
+
 	it("finds no pattern in examples that disagree", () => {
 		expect(flashPattern([example(["abc"], "x"), example(["abc"], "y")])).toBeNull()
 	})

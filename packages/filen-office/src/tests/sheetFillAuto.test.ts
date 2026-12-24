@@ -201,6 +201,29 @@ describe("fill.auto", () => {
 		}
 	})
 
+	it("keeps the zero padding of a text file's integers", async () => {
+		const filled = async (body: string, source: [number, number], target: [number, number], mode?: "alternate"): Promise<string[]> => {
+			const { session } = await openKeys(body)
+			const range = ([startRow, endRow]: [number, number]): SheetRange => ({ startRow, startCol: 0, endRow, endCol: 0 })
+
+			expect((await auto(session, range(source), range(target), mode)).ok).toBe(true)
+
+			return texts(session, column(target[1] + 1))
+		}
+
+		expect(await filled("007\n008\n", [0, 1], [0, 3])).toEqual(["007", "008", "009", "010"])
+		expect(await filled("098\n099\n", [0, 1], [0, 3])).toEqual(["098", "099", "100", "101"])
+		expect(await filled("01\n", [0, 0], [0, 2], "alternate")).toEqual(["01", "02", "03"])
+		expect(await filled("x\nx\n09\n10\n", [2, 3], [0, 3])).toEqual(["07", "08", "09", "10"])
+		expect(await filled("001\n000\n", [0, 1], [0, 2])).toEqual(["001", "000", "-001"])
+		// Position by position, each field its own padding.
+		expect(await filled("007\nabc\n5\n", [0, 2], [0, 5])).toEqual(["007", "abc", "5", "008", "abc", "6"])
+		// Not an integer, or not padded.
+		expect(await filled("0.5\n1.5\n", [0, 1], [0, 2])).toEqual(["0.5", "1.5", "2.5"])
+		expect(await filled("00.5\n01.5\n", [0, 1], [0, 2])).toEqual(["00.5", "01.5", "2.5"])
+		expect(await filled("0\n1\n", [0, 1], [0, 2])).toEqual(["0", "1", "2"])
+	})
+
 	it("reads and writes a text file's numbers in the session's locale, leaving grouped and percent fields text", async () => {
 		const { session } = await openKeys("1,5;1.234,5;1.234,5;5%\n2,5;1.234,5;x;6%\n")
 
@@ -324,6 +347,24 @@ describe("fill.series", () => {
 
 		expect(result.ok && result.change.patches.length === 0).toBe(true)
 		expect(await texts(session, column(3))).toEqual(["x", "7", ""])
+	})
+
+	it("keeps the zero padding of a text file's integers, but not in dates' serials or by a broken step", async () => {
+		const filled = async (body: string, options: Partial<SeriesRequest>): Promise<string[]> => {
+			const { session } = await openKeys(body)
+			const range = { startRow: 0, startCol: 0, endRow: 3, endCol: 0 }
+
+			await session.command({ type: "fill.series", sheet: 0, range, orientation: "cols", options: { ...LINEAR, ...options } })
+
+			return texts(session, column(4))
+		}
+
+		expect(await filled("007\n", { stop: "9" })).toEqual(["007", "008", "009", ""])
+		expect(await filled("007\n008\n", { trend: true })).toEqual(["007", "008", "009", "010"])
+		expect(await filled("007\n008\n", { type: "autoFill" })).toEqual(["007", "008", "009", "010"])
+		expect(await filled("05\n", { type: "growth", step: 4 })).toEqual(["05", "20", "80", "320"])
+		expect(await filled("07\n", { step: 0.5 })).toEqual(["07", "7.5", "8", "8.5"])
+		expect(await filled("007\n", { type: "date" })).toEqual(["007", "8", "9", "10"])
 	})
 
 	it("reads a text file's stop value and fields in the session's locale", async () => {
