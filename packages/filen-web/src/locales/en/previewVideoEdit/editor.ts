@@ -96,8 +96,11 @@ export const previewVideoEditor = {
 	previewVideoEditSelectionIn: "In",
 	/** Video editor, Trim tab — end of the selection */
 	previewVideoEditSelectionOut: "Out",
-	/** Video editor, Trim tab — explains how to select: drag on the timeline, mark with I and O, or click a part after splitting */
-	previewVideoEditSelectionHint: "Drag across the timeline, or mark the start and end with I and O, to select a section.",
+	/** Video editor, Trim tab — explains how to select: drag on the timeline, or press the keys that mark the selection's start and end; {{start}} and {{end}} are those keys, e.g. I and O */
+	previewVideoEditSelectionHintKeys:
+		"Drag across the timeline, or mark the start and end with {{start}} and {{end}}, to select a section.",
+	/** Video editor, Trim tab — the same hint when the user has no key for one of the two (Settings → Keyboard) */
+	previewVideoEditSelectionHintNoKeys: "Drag across the timeline to select a section.",
 	/** Video editor, Trim tab — forget the selection */
 	previewVideoEditClearSelection: "Clear selection",
 	/** Video editor, Trim tab — the list of sections cut out of the video */

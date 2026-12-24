@@ -10,6 +10,7 @@ import type { Transfer, TransfersStore } from "@/features/transfers/store/useTra
 import type { EncodeCapabilities } from "@/lib/media/playback/capabilities.logic"
 import type { ActionOutcome } from "@/lib/actions/outcome"
 import { log } from "@/lib/log"
+import { RANGE_OUTAGE_TIMEOUT_MS } from "@/lib/media/rangePort"
 import { asErrorDTO, ErrorWithDTO, plainErrorDTO } from "@/lib/sdk/errors"
 import { exportBlockers, planExport, plannedRanges, sourceToOutputTime, type PlanContext } from "@/features/preview/videoEdit/lib/plan"
 import { containerMime, videoSaveTargets } from "@/features/preview/videoEdit/lib/targets"
@@ -45,6 +46,15 @@ const HEARTBEAT_LOST_MS = 30_000
 // No progress for this long (and the row free to move) is a stall: an export that will not finish. Progress is output
 // written while exporting, then the upload's bytes once the export committed.
 export const EXPORT_STALL_MS = 120_000
+
+// The same while a read of the original is pending: the SDK holds it through an outage the page may not see (its
+// network interface stays up), and fails it itself well before this.
+const SOURCE_STALL_MS = RANGE_OUTAGE_TIMEOUT_MS
+
+// The same while the upload has bytes to send. The SDK fails it itself, but over fetch only once a chunk went unanswered
+// for its whole deadline, which grows with the chunk transfers allowed at once (about 110 minutes at the most of them)
+// and may start up to 15 minutes into the outage. It reports a wait only from its second retry on.
+const UPLOAD_STALL_MS = 150 * 60_000
 
 // How long a worker asked to stop may take to answer before it is given up. It is shared with the other exports running,
 // which end with it.
@@ -89,7 +99,8 @@ export interface VideoSaveDeps {
 	isPaused: (transferId: string) => boolean
 	// The transfer row's upload waits for its turn among the desktop host's files at once (never in a browser).
 	waitingForTurn: (transferId: string) => boolean
-	// The SDK holds the transfer row's upload on the network (offline, or sending a failed request again).
+	// The SDK holds the export's transfers on the network: there is none, or the transfer row's upload is sending a
+	// failed request again.
 	waitingForNetwork: (transferId: string) => boolean
 	// The bytes the transfer row's upload has sent so far.
 	uploadedBytes: (transferId: string) => number
@@ -255,6 +266,10 @@ interface Liveness {
 	written: number
 	seconds: number
 	uploaded: number
+	// A read of the original waits for its bytes.
+	sourcePending: boolean
+	// The output waits for the upload to take more of it.
+	uploadPending: boolean
 	// The export handed over its whole output; only the upload is left.
 	committed: boolean
 	// The worker's answer is in: it beats no more.
@@ -389,6 +404,8 @@ async function runSave(
 		written: -1,
 		seconds: -1,
 		uploaded: -1,
+		sourcePending: false,
+		uploadPending: false,
 		committed: false,
 		answered: false,
 		stoppedAt: null
@@ -423,6 +440,17 @@ async function runSave(
 					liveness.seconds = progress.outputSeconds
 					liveness.lastAdvance = now
 				}
+
+				const sourcePending = progress.sourcePending === true
+				const uploadPending = progress.uploadPending === true
+
+				// The transfer moved again: the export gets a full window to make something of it.
+				if ((liveness.sourcePending && !sourcePending) || (liveness.uploadPending && !uploadPending)) {
+					liveness.lastAdvance = now
+				}
+
+				liveness.sourcePending = sourcePending
+				liveness.uploadPending = uploadPending
 
 				if (progress.phase === "committed" && !liveness.committed) {
 					liveness.committed = true
@@ -530,11 +558,13 @@ async function runSave(
 					return
 				}
 
-				// Every byte is up: the upload is finishing the file, which gets as long as the worker waits for it. Bounded
-				// here too, since the worker's own wait ends without ending the upload.
-				if (uploaded >= liveness.written) {
-					stallMs = SAVE_PORT_SETTLE_MS
-				}
+				// Once every byte is up, the upload is finishing the file, which gets as long as the worker waits for it.
+				// Bounded here too, since the worker's own wait ends without ending the upload.
+				stallMs = uploaded >= liveness.written ? SAVE_PORT_SETTLE_MS : UPLOAD_STALL_MS
+			} else if (liveness.uploadPending) {
+				stallMs = UPLOAD_STALL_MS
+			} else if (liveness.sourcePending) {
+				stallMs = SOURCE_STALL_MS
 			}
 
 			if (now - liveness.lastAdvance > stallMs) {

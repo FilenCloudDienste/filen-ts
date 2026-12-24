@@ -173,9 +173,19 @@ const CLOSE_REPLY_TIMEOUT_MS = 1000
 // A port whose pending reads have all gone unanswered for this long has lost its server (a port closed
 // without notice, which only some engines report). Measured from the last read that came back rather than
 // from each read's start, so it is a lack of progress, not a slow read: reads in flight together share the
-// bandwidth, and a long read is no more suspect than a short one. The SDK retries transient failures well
-// within it.
+// bandwidth, and a long read is no more suspect than a short one. An outage the SDK rides out can take far
+// longer: a reader that shows someone a file fails then, one that must not says so (outlastsOutages).
 export const RANGE_READ_TIMEOUT_MS = 60_000
+
+// The same limit for a reader that outlasts outages and cannot tell a dead server from a waiting one: past the
+// 15 minutes without progress after which the SDK fails a read itself.
+export const RANGE_OUTAGE_TIMEOUT_MS = 20 * 60_000
+
+export interface RangePortReaderOptions {
+	// Pending reads wait for as long as the server lives, however long the SDK holds them on the network. Only a
+	// reader without the server's life lock still gives up, after RANGE_OUTAGE_TIMEOUT_MS.
+	outlastsOutages?: boolean
+}
 
 // Shuts down the serving side of a port its reader never read through (rangePortReader's close() without making a
 // reader, whose life locks a port nobody reads would only set up to let go of). The port is closed here either way.
@@ -194,6 +204,8 @@ export interface RangePortReader {
 	readRange: AbortableReadRange
 	// The bytes with the CRC-32 the server computed over them, continued from `crc` (a port served with a checksum).
 	readChecked(start: number, end: number, crc: number, signal: AbortSignal): Promise<{ bytes: Uint8Array; crc: number }>
+	// Whether a read is waiting for its answer.
+	isReading(): boolean
 	// Called once if the serving side goes away (not after this side's own close()).
 	onLost(callback: () => void): void
 	close(): void
@@ -204,9 +216,10 @@ function isClosedNotice(data: unknown): boolean {
 }
 
 // The reading end of a port served by exposeRangePort. Every read settles: with the bytes, when its
-// signal aborts, when the server closes, or once the port has made no progress for RANGE_READ_TIMEOUT_MS.
+// signal aborts, when the server closes, or once the port has made no progress for RANGE_READ_TIMEOUT_MS
+// (`options` for a reader that waits longer).
 // A server that goes away tears this end down too (its port, proxy and reader lock), as close() does.
-export function rangePortReader(port: MessagePort): RangePortReader {
+export function rangePortReader(port: MessagePort, options: RangePortReaderOptions = {}): RangePortReader {
 	const remote = Comlink.wrap<RangePortApi>(port)
 	// Each pending read's failure, by its id.
 	const pending = new Map<number, (error: Error) => void>()
@@ -216,13 +229,16 @@ export function rangePortReader(port: MessagePort): RangePortReader {
 	let closing = false
 	let tornDown = false
 	let stall: ReturnType<typeof setTimeout> | undefined
+	const outlastsOutages = options.outlastsOutages === true
+	// Null: no limit.
+	let stallMs: number | null = outlastsOutages ? RANGE_OUTAGE_TIMEOUT_MS : RANGE_READ_TIMEOUT_MS
 	// This side's own lock, held until the reader is done, tells the server the reader is still there.
 	const readerDone = Promise.withResolvers<undefined>()
 	// Re-armed by every read that comes back; with nothing pending there is nothing to wait on.
 	const armStall = () => {
 		clearTimeout(stall)
 		stall =
-			pending.size === 0
+			pending.size === 0 || stallMs === null
 				? undefined
 				: setTimeout(() => {
 						stall = undefined
@@ -231,7 +247,7 @@ export function rangePortReader(port: MessagePort): RangePortReader {
 							void remote.cancel(id).catch(() => undefined)
 							fail(new Error("range read timed out"))
 						}
-					}, RANGE_READ_TIMEOUT_MS)
+					}, stallMs)
 	}
 	const teardown = () => {
 		if (tornDown) {
@@ -293,13 +309,21 @@ export function rangePortReader(port: MessagePort): RangePortReader {
 			})
 		void readerHeld.promise
 			.then(() => (gone ? false : remote.holdLife(lifeLock, readerLock)))
-			.then(held =>
-				held
-					? navigator.locks.request(lifeLock, () => {
-							lose()
-						})
-					: undefined
-			)
+			.then(held => {
+				if (!held) {
+					return
+				}
+
+				// The lock tells a dead server from here on; a limit already running goes with it.
+				if (outlastsOutages) {
+					stallMs = null
+					armStall()
+				}
+
+				return navigator.locks.request(lifeLock, () => {
+					lose()
+				})
+			})
 			.catch(() => undefined)
 	}
 
@@ -361,6 +385,7 @@ export function rangePortReader(port: MessagePort): RangePortReader {
 	return {
 		readRange: (start, end, signal) => pendingRead(signal, id => remote.read(start, end, id)),
 		readChecked: (start, end, crc, signal) => pendingRead(signal, id => remote.readChecked(start, end, crc, id)),
+		isReading: () => pending.size > 0,
 		onLost: callback => {
 			lostCallbacks.push(callback)
 		},

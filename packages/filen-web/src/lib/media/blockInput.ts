@@ -26,7 +26,8 @@ const STREAM_READ_BYTES = 2 * BLOCK_BYTES
 // - edit: the video editor's preview: seeks like playback (frames at the playhead, keyframe stills) with no
 //   stream to keep fed, so it reads one block ahead only; the same headroom for revisited header blocks.
 // - export: one pass start to end; long runs and a deep read-ahead keep the encoder fed, and nothing behind
-//   the reader is read again, so little more than the read-ahead stays resident.
+//   the reader is read again, so little more than the read-ahead stays resident. Its reads wait out a network
+//   outage as any transfer does: a failed one ends the export.
 // - analysis: an audio track's head and tail windows, read once each in the background; no read-ahead, so not a
 //   byte past either window is downloaded.
 export type BlockInputProfile = "playback" | "audio" | "analysis" | "edit" | "export"
@@ -60,7 +61,7 @@ export interface BlockInputOptions {
 // One mediabunny Input over the file a range port serves, read through a block cache (the only cache: the
 // demuxer's own would hold a second copy). A failed read rejects with SourceReadError; an aborted one as aborted.
 export function openBlockInput(port: MessagePort, size: number, profile: BlockInputProfile, options: BlockInputOptions = {}): BlockInput {
-	const reader = rangePortReader(port)
+	const reader = rangePortReader(port, { outlastsOutages: profile === "export" })
 	const cache = new BlockCache(
 		size,
 		(start, end, signal) =>

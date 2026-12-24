@@ -727,7 +727,8 @@ describe("startVideoSave", () => {
 			expect(h.uploads[0]?.bytes).toBe(3 * 1024 * 1024)
 		})
 
-		for (let index = 0; index < 8; index++) {
+		// For longer than the SDK may take to fail it.
+		for (let index = 0; index < 460; index++) {
 			h.clock.now += 20_000
 			h.exporter.progress?.({ outputSeconds: 3, outputDuration: 3, bytesWritten: 3 * 1024 * 1024, phase: "committed" })
 			h.clock.tick?.()
@@ -911,11 +912,107 @@ describe("a row that makes no progress by design", () => {
 
 		// Back online: a full stall window starts then.
 		offline = false
-		ticks(h, 2 * MINUTE, phase)
+		ticks(h, (phase === "exporting" ? 2 : 150) * MINUTE, phase)
 
 		expect(h.exporter.cancels).toBe(0)
 
 		ticks(h, 2, phase)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+	})
+
+	it("calls no stall while a read of the source rides out an outage only the SDK sees", async () => {
+		const h = harness({ exporterOptions: { hang: true } })
+		const handle = save(h)
+		const beats = (count: number, sourcePending: boolean): void => {
+			for (let index = 0; index < count; index++) {
+				h.clock.now += 5_000
+				h.exporter.progress?.({ outputSeconds: 1, outputDuration: 3, bytesWritten: 5, phase: "exporting", sourcePending })
+				h.clock.tick?.()
+			}
+		}
+
+		await watched(h)
+		beats(16 * MINUTE, true)
+
+		expect(h.exporter.cancels).toBe(0)
+
+		// The read came back: a full stall window starts then.
+		beats(2 * MINUTE, false)
+
+		expect(h.exporter.cancels).toBe(0)
+
+		beats(2, false)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+	})
+
+	it("calls no stall while the export waits for an upload stuck in an outage only the SDK sees", async () => {
+		const h = harness({ exporterOptions: { hang: true }, uploadedBytes: () => 5 })
+		const handle = save(h)
+		const beats = (count: number, uploadPending: boolean): void => {
+			for (let index = 0; index < count; index++) {
+				h.clock.now += 5_000
+				h.exporter.progress?.({ outputSeconds: 1, outputDuration: 3, bytesWritten: 10, phase: "exporting", uploadPending })
+				h.clock.tick?.()
+			}
+		}
+
+		await watched(h)
+		beats(120 * MINUTE, true)
+
+		expect(h.exporter.cancels).toBe(0)
+
+		// The upload took bytes again: a full stall window starts then.
+		beats(2 * MINUTE, false)
+
+		expect(h.exporter.cancels).toBe(0)
+
+		beats(2, false)
+
+		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
+	})
+
+	it("lets a committed upload with bytes left ride out an outage only the SDK sees", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({ uploadGate: gate.promise, uploadedBytes: () => 1000, rowCancels: true })
+		const handle = save(h)
+
+		await committed(h)
+		ticks(h, 120 * MINUTE, "committed")
+
+		expect(h.exporter.cancels).toBe(0)
+		expect(h.deps.cancelTransfer).not.toHaveBeenCalled()
+
+		gate.resolve(undefined)
+
+		expect(await handle.done).toMatchObject({ status: "done", item: { data: { uuid: SAVED } } })
+	})
+
+	it("holds a source read left over from the export for nothing once it committed", async () => {
+		const gate = Promise.withResolvers<undefined>()
+		const h = harness({
+			uploadGate: gate.promise,
+			cancelTransfer: () => {
+				gate.reject(new Error("cancelled"))
+			}
+		})
+		const handle = save(h)
+
+		await committed(h)
+
+		// Every byte is up: the file's finishing alone is waited for.
+		for (let index = 0; index < 11 * MINUTE; index++) {
+			h.clock.now += 5_000
+			h.exporter.progress?.({
+				outputSeconds: 3,
+				outputDuration: 3,
+				bytesWritten: 3 * 1024 * 1024,
+				phase: "committed",
+				sourcePending: true
+			})
+			h.clock.tick?.()
+		}
 
 		expect(await handle.done).toEqual({ status: "error", code: "stalled" })
 	})

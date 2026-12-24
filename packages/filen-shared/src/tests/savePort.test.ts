@@ -167,6 +167,37 @@ describe("save port pull protocol", () => {
 		expect(await reader.read()).toBeUndefined()
 	})
 
+	it("says that a write waits while the reader asks for nothing, and only then", async () => {
+		const ends = channel()
+		const writer = savePortWriter(ends.writerEnd)
+
+		expect(writer.waiting).toBe(false)
+
+		const written = writer.write(pattern(MiB, 1))
+
+		expect(writer.waiting).toBe(true)
+
+		const reader = savePortReader(ends.readerEnd)
+		const read = reader.read()
+
+		await written
+
+		expect(writer.waiting).toBe(false)
+		expect((await read)?.length).toBe(MiB)
+
+		// Every request the reader makes unread is used up: the next write waits, until the save ends.
+		const blocked = writer.write(pattern(2 * SAVE_PORT_IN_FLIGHT * MiB, 2))
+
+		await settle()
+
+		expect(writer.waiting).toBe(true)
+
+		writer.abort("cancelled")
+		await expect(blocked).rejects.toBeInstanceOf(SavePortAbortedError)
+
+		expect(writer.waiting).toBe(false)
+	})
+
 	it("ends the upload without a file when the writer aborts, before or after the last byte", async () => {
 		for (const late of [false, true]) {
 			const { writerEnd, readerEnd } = channel()

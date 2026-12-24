@@ -6,22 +6,27 @@ import { SOURCE_READ_ERROR } from "@/lib/media/remuxTypes"
 const port = vi.hoisted(() => ({
 	requests: [] as [number, number][],
 	fail: false,
-	closed: 0
+	closed: 0,
+	options: undefined as unknown
 }))
 
 vi.mock("@/lib/media/rangePort", () => ({
-	rangePortReader: () => ({
-		readRange: (start: number, end: number) => {
-			port.requests.push([start, end])
+	rangePortReader: (_port: unknown, options: unknown) => {
+		port.options = options
 
-			return port.fail ? Promise.reject(new Error("offline")) : Promise.resolve(new Uint8Array(end - start).fill(7))
-		},
-		readChecked: vi.fn(),
-		onLost: vi.fn(),
-		close: () => {
-			port.closed++
+		return {
+			readRange: (start: number, end: number) => {
+				port.requests.push([start, end])
+
+				return port.fail ? Promise.reject(new Error("offline")) : Promise.resolve(new Uint8Array(end - start).fill(7))
+			},
+			readChecked: vi.fn(),
+			onLost: vi.fn(),
+			close: () => {
+				port.closed++
+			}
 		}
-	})
+	}
 }))
 
 const { BLOCK_INPUT_PROFILES, openBlockInput } = await import("@/lib/media/blockInput")
@@ -65,6 +70,14 @@ describe("openBlockInput", () => {
 		])
 
 		opened.close()
+	})
+
+	it("waits out an outage only for an export", () => {
+		for (const profile of ["playback", "audio", "analysis", "edit", "export"] as const) {
+			openBlockInput(fakePort, SIZE, profile).close()
+
+			expect(port.options).toEqual({ outlastsOutages: profile === "export" })
+		}
 	})
 
 	it("hands every fresh block to onBlock", async () => {

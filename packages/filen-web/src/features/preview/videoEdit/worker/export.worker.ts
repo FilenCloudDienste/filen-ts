@@ -99,11 +99,14 @@ const api: ExportWorkerApi = {
 	async startExport(args: StartExportArgs, onProgress: (progress: ExportWorkerProgress) => unknown): Promise<ExportWorkerResult> {
 		const controller = new AbortController()
 		const writer = savePortWriter(args.output)
+		const block = openBlockInput(args.source, args.size, "export")
 		// The latest the engine reported; the heartbeat sends it on, from before the input is read until the upload
 		// answered (a slow uplink, or a paused transfer, may take long after the muxer finished).
 		const latest: ExportWorkerProgress = { outputSeconds: 0, outputDuration: 0, bytesWritten: 0, phase: "exporting" }
 		const beat = (): void => {
 			latest.bytesWritten = writer.sent
+			latest.sourcePending = block.reader.isReading()
+			latest.uploadPending = writer.waiting
 
 			void Promise.resolve(onProgress({ ...latest })).catch(() => undefined)
 		}
@@ -111,7 +114,6 @@ const api: ExportWorkerApi = {
 
 		beat()
 
-		const block = openBlockInput(args.source, args.size, "export")
 		const target = appendOnlyTarget(writer)
 
 		running.set(args.exportId, controller)

@@ -16,6 +16,7 @@ import { waitingForFileTurn } from "@/features/desktop/lib/fileTurns"
 import { playbackCapabilities } from "@/lib/media/playback/capabilities"
 import { createScreenWakeLock } from "@/lib/media/wakeLock"
 import { sdkApi } from "@/lib/sdk/client"
+import { sdkNetworkIsOnline } from "@/lib/sdk/sdkNetwork"
 import { accountQueryGet } from "@/queries/account"
 
 // startVideoSave's collaborators as the app has them.
@@ -43,7 +44,9 @@ export function videoSaveDeps(): VideoSaveDeps {
 		transfers: useTransfersStore.getState(),
 		isPaused: id => transferById(useTransfersStore.getState().transfers, id)?.paused === true,
 		waitingForTurn: waitingForFileTurn,
-		waitingForNetwork: id => transferById(useTransfersStore.getState().transfers, id)?.retryState !== undefined,
+		// The row hears of its upload alone, not of the reads of the original.
+		waitingForNetwork: id =>
+			!sdkNetworkIsOnline() || transferById(useTransfersStore.getState().transfers, id)?.retryState !== undefined,
 		uploadedBytes: id => transferById(useTransfersStore.getState().transfers, id)?.bytesTransferred ?? 0,
 		// Never control.ts's, which hands a cancel of this row to the save (transferStops.ts).
 		cancelTransfer: id => {

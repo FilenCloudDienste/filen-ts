@@ -138,6 +138,8 @@ export interface SavePortSink {
 export interface SavePortWriter extends SavePortSink {
 	// Bytes sent so far.
 	readonly sent: number
+	// A write waits for the reader to ask for bytes: the upload holds the producer up.
+	readonly waiting: boolean
 	// Tells the reading side now that bytes will follow (one "alive"): the page opens the upload only then.
 	announce(): void
 	// Ends the upload with the file it received (after close()).
@@ -156,7 +158,7 @@ export interface SavePortWriter extends SavePortSink {
 export const SAVE_PORT_SETTLE_MS = 10 * 60_000
 
 // How often an open writer tells the reader it is alive: well inside the reader's stall, so a writer that is working
-// (each step of its work bounded on its own: a range read gives up after a minute without progress) is never taken
+// (each step of its work bounded on its own: a range read ends with its server or the SDK's own retries) is never taken
 // for one that went away, which posts nothing.
 export const SAVE_PORT_ALIVE_MS = 20_000
 
@@ -263,6 +265,9 @@ export function savePortWriter(
 	const writer: SavePortWriter = {
 		get sent() {
 			return sent
+		},
+		get waiting() {
+			return ended === undefined && wake !== undefined
 		},
 		aborted: abortedBy.promise,
 		uploaded: uploadedBy.promise,

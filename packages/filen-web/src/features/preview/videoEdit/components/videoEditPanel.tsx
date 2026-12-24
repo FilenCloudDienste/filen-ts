@@ -17,6 +17,7 @@ import {
 	Undo2Icon
 } from "lucide-react"
 import { cn } from "@filen/shared"
+import { parseCombo } from "@filen/shared/keymap"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
@@ -51,6 +52,9 @@ import { formatTimecode } from "@/features/preview/videoEdit/lib/timeline.logic"
 import type { EditFeature } from "@/features/preview/videoEdit/lib/availability"
 import { TimecodeField } from "@/features/preview/videoEdit/components/timecodeField"
 import type { NamespaceKey } from "@/lib/i18n"
+import { chordText } from "@/lib/keymap/keyText"
+import { useKeyboardLayout } from "@/lib/keymap/layout"
+import { useComboFor } from "@/lib/keymap/registry"
 import { trackLanguageName } from "@/features/videos/lib/player/trackLabels.logic"
 
 type PreviewKey = NamespaceKey<"preview">
@@ -121,6 +125,22 @@ function SwitchRow(props: { label: string; checked: boolean; disabled?: boolean 
 				onCheckedChange={props.onChange}
 			/>
 		</label>
+	)
+}
+
+// How to select a section, with the keys that mark its ends as the user bound them (none unless both have one).
+function SelectionHint() {
+	const { t } = useTranslation("preview")
+	const start = parseCombo(useComboFor("preview.videoSetIn"))[0]
+	const end = parseCombo(useComboFor("preview.videoSetOut"))[0]
+	const layout = useKeyboardLayout()
+
+	return (
+		<p className="text-xs text-muted-foreground">
+			{start === undefined || end === undefined
+				? t("previewVideoEditSelectionHintNoKeys")
+				: t("previewVideoEditSelectionHintKeys", { start: chordText(start, layout), end: chordText(end, layout) })}
+		</p>
 	)
 }
 
@@ -252,7 +272,7 @@ export function VideoEditPanel(props: VideoEditPanelProps) {
 						</div>
 						<Section label={t("previewVideoEditSelection")}>
 							{props.selection === null ? (
-								<p className="text-xs text-muted-foreground">{t("previewVideoEditSelectionHint")}</p>
+								<SelectionHint />
 							) : (
 								<>
 									<div className="grid grid-cols-2 gap-2">

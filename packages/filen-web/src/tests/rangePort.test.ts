@@ -2,11 +2,13 @@ import * as Comlink from "comlink"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
 	exposeRangePort,
+	RANGE_OUTAGE_TIMEOUT_MS,
 	RANGE_PORT_IDLE_MS,
 	RANGE_READ_TIMEOUT_MS,
 	RangePortClosedError,
 	rangePortReader,
-	type RangePortApi
+	type RangePortApi,
+	type RangePortReaderOptions
 } from "@/lib/media/rangePort"
 
 const channels: MessageChannel[] = []
@@ -18,16 +20,17 @@ afterEach(() => {
 	}
 
 	vi.useRealTimers()
+	vi.unstubAllGlobals()
 })
 
-function setUp(read: (start: number, end: number, signal: AbortSignal) => Promise<Uint8Array>) {
+function setUp(read: (start: number, end: number, signal: AbortSignal) => Promise<Uint8Array>, options?: RangePortReaderOptions) {
 	const channel = new MessageChannel()
 	const lifetime = new AbortController()
 
 	channels.push(channel)
 	exposeRangePort(channel.port1, read, lifetime)
 
-	return { reader: rangePortReader(channel.port2), lifetime }
+	return { reader: rangePortReader(channel.port2, options), lifetime }
 }
 
 function never(signal: AbortSignal, aborted?: () => void): Promise<Uint8Array> {
@@ -156,6 +159,47 @@ describe("range port", () => {
 		vi.advanceTimersByTime(RANGE_READ_TIMEOUT_MS - 1_000)
 		answers[1]?.()
 		await expect(second).resolves.toHaveLength(2)
+	})
+
+	it("waits out an outage with a live server when asked to, a read made before the server's lock is held included", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		const answer = Promise.withResolvers<Uint8Array>()
+		const { reader } = setUp(() => answer.promise, { outlastsOutages: true })
+		const settled = vi.fn()
+		const read = reader.readRange(0, 1, new AbortController().signal)
+
+		void read.then(settled, settled)
+		expect(reader.isReading()).toBe(true)
+
+		for (let turn = 0; turn < 20; turn++) {
+			await new Promise(resolve => setImmediate(resolve))
+		}
+
+		vi.advanceTimersByTime(RANGE_OUTAGE_TIMEOUT_MS * 4)
+		await new Promise(resolve => setImmediate(resolve))
+		expect(settled).not.toHaveBeenCalled()
+
+		answer.resolve(new Uint8Array(1))
+		await expect(read).resolves.toHaveLength(1)
+		expect(reader.isReading()).toBe(false)
+	})
+
+	it("still gives up on a read when it cannot tell a dead server, but only past an outage the server rides out", async () => {
+		vi.stubGlobal("navigator", {})
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+		const { reader } = setUp((_start, _end, signal) => never(signal), { outlastsOutages: true })
+		const settled = vi.fn()
+		const read = reader.readRange(0, 1, new AbortController().signal)
+
+		void read.then(settled, settled)
+		vi.advanceTimersByTime(RANGE_OUTAGE_TIMEOUT_MS - 1)
+		await new Promise(resolve => setImmediate(resolve))
+		expect(settled).not.toHaveBeenCalled()
+
+		vi.advanceTimersByTime(1)
+		await expect(read).rejects.toThrow("timed out")
 	})
 
 	it("releases its reader lock once the serving side goes away", async () => {

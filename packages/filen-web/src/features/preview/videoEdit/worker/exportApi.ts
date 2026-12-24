@@ -41,6 +41,10 @@ export interface ExportWorkerProgress {
 	bytesWritten: number
 	// "committed": the muxer finished and every byte was handed over; only the upload is left to finish.
 	phase: "exporting" | "committed"
+	// A read of the original waits for its bytes, for as long as the SDK holds it on the network.
+	sourcePending?: boolean
+	// The output waits for the upload to take more of it.
+	uploadPending?: boolean
 }
 
 // Why an export refused to run (or stopped) for reasons of its input, not a fault: the editor words them.
