@@ -77,6 +77,61 @@ export async function digestRanges(
 	return new Map(await Promise.all(digests.map(async ([name, digest]) => [name, await digest.digest()] as const)))
 }
 
+export interface DigestRequest {
+	readonly name: PdfDigestName
+	// Ascending.
+	readonly ranges: readonly (readonly [number, number])[]
+}
+
+// Hashes what each request names while reading the source once, up to where the last range ends. The digests are
+// created without a length, so all of them stream. A failed read (or an abort) ends the pass: the requests whose ranges
+// were read by then have their digest, the others have none.
+export async function digestInOnePass<T extends DigestRequest>(
+	source: PdfByteSource,
+	requests: readonly T[],
+	createDigest: PdfDigestFactory,
+	signal?: { readonly aborted: boolean }
+): Promise<Map<T, Uint8Array>> {
+	const done = new Map<T, Uint8Array>()
+
+	try {
+		const open = await Promise.all(
+			requests.map(async request => ({
+				request,
+				digest: await createDigest(request.name),
+				end: Math.max(0, ...request.ranges.map(([start, length]) => start + length))
+			}))
+		)
+		let at = 0
+
+		// Runs stop at every end, so that a read past it cannot fail what is complete there.
+		for (const end of [...new Set(open.map(item => item.end))].sort((a, b) => a - b)) {
+			while (at < end) {
+				if (signal?.aborted === true) throw new PdfSourceError()
+
+				const run = await readExactly(source, at, Math.min(DIGEST_RUN_BYTES, end - at))
+
+				for (const { request, digest } of open) {
+					for (const [start, length] of request.ranges) {
+						const from = Math.max(at, start)
+						const to = Math.min(at + run.length, start + length)
+
+						if (from < to) digest.update(run.subarray(from - at, to - at))
+					}
+				}
+
+				at += run.length
+			}
+
+			for (const item of open) if (item.end === end) done.set(item.request, await item.digest.digest())
+		}
+	} catch {
+		// What is not in `done` could not be read.
+	}
+
+	return done
+}
+
 export async function digestBytes(bytes: Uint8Array, name: PdfDigestName, createDigest: PdfDigestFactory): Promise<Uint8Array> {
 	const digest = await createDigest(name, bytes.length)
 

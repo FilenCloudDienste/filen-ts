@@ -3,11 +3,17 @@ import {
 	changeAllowed,
 	checkContents,
 	checkIntegrity,
+	contentsDigest,
+	digestInOnePass,
 	onlyWhitespace,
+	PdfSourceError,
 	readExactly,
 	readXrefChain,
 	signatureKind,
 	signedEnd,
+	signedRanges,
+	type DigestRequest,
+	type IntegrityResult,
 	type PdfByteSource,
 	type PdfCertificationLevel,
 	type PdfChange,
@@ -20,15 +26,16 @@ import {
 	type XrefSection
 } from "../../core/pdfsign"
 import { parsePdfDate } from "../pdf/outline"
+import { ONE_SHOT_BYTES } from "./digest"
 import {
 	at,
+	byteRangeOf,
 	collectFields,
 	deref,
 	fieldType,
 	locksOf,
 	name,
 	num,
-	numberArray,
 	ref,
 	signatureEnd,
 	signatureFieldHints,
@@ -57,9 +64,13 @@ export interface VerifyPdfSignaturesOptions extends PdfCryptoDeps {
 	readonly expectedFields?: readonly PdfSignatureFieldHint[] | null
 	readonly signal?: { readonly aborted: boolean }
 	readonly now?: number
+	// Several signatures whose signed bytes end past this are hashed in one read of the file.
+	readonly sharedDigestBytes?: number
 }
 
 const MAX_CHANGED_OBJECTS = 100_000
+// Signatures hashed in one read: each holds its decoded /Contents (up to 1 MiB) until all are checked.
+const MAX_SHARED_DIGESTS = 32
 const TRAILING_CHECK_BYTES = 64 * 1024
 // /I: the indices of a choice field's chosen options, written with its /V.
 const FORM_KEYS = new Set(["V", "I", "AS", "AP", "M"])
@@ -680,6 +691,68 @@ function blankInfo(field: SignatureField, overrides: Partial<PdfSignatureInfo>):
 	}
 }
 
+function integrityOf(field: SignatureField, source: PdfByteSource, chain: XrefChain): Promise<IntegrityResult> {
+	return checkIntegrity(source, chain, { byteRange: byteRangeOf(field) ?? [], dictionaryNum: field.valueNum ?? field.num })
+}
+
+interface SharedDigestRequest extends DigestRequest {
+	readonly field: SignatureField
+	readonly integrity: IntegrityResult
+}
+
+interface SharedDigest {
+	readonly integrity: IntegrityResult
+	// Null: the bytes could not be read.
+	readonly digest: Uint8Array | null
+}
+
+// The digests of several signatures over a large file, made in one read: each signs nearly the same bytes, and a file
+// past the reader's cache would be fetched again for every one. A signature without an entry is checked by itself: a
+// small file stays cached, and hashing it natively is faster.
+async function sharedDigests(
+	ordered: readonly SignatureField[],
+	source: PdfByteSource,
+	chain: XrefChain,
+	options: VerifyPdfSignaturesOptions
+): Promise<Map<SignatureField, SharedDigest>> {
+	const threshold = options.sharedDigestBytes ?? ONE_SHOT_BYTES
+
+	if (ordered.length < 2 || source.length <= threshold) return new Map()
+
+	const requests: SharedDigestRequest[] = []
+	let largest = 0
+
+	// The last ones sign the most bytes.
+	for (const field of ordered.slice(-MAX_SHARED_DIGESTS)) {
+		const kind = signatureKind(name(ref(field.value, "SubFilter")))
+
+		if (kind !== "signature" && kind !== "timestamp") continue
+
+		try {
+			const integrity = await integrityOf(field, source, chain)
+
+			if (!integrity.ok) continue
+
+			const digest = contentsDigest(integrity.der, kind)
+
+			if (digest === null) continue
+
+			requests.push({ field, integrity, name: digest, ranges: signedRanges(integrity.range) })
+			largest = Math.max(largest, signedEnd(integrity.range))
+		} catch {
+			// Checking it by itself reports why.
+		}
+	}
+
+	if (requests.length < 2 || largest <= threshold) return new Map()
+
+	const digests = await digestInOnePass(source, requests, options.createDigest, options.signal)
+
+	return new Map(
+		requests.map(request => [request.field, { integrity: request.integrity, digest: digests.get(request) ?? null }] as const)
+	)
+}
+
 export async function verifyPdfSignatures(
 	document: PDFDocument,
 	source: PdfByteSource,
@@ -722,6 +795,7 @@ export async function verifyPdfSignatures(
 	const ordered = signedOrder(signatureFields, source.length)
 	const certification = documentCertification(document, ordered[0], source.length, options)
 	const history = document.validateChangeHistory()
+	const shared = await sharedDigests(ordered, source, xref, options)
 	const locks: PdfFieldLock[] = []
 	const results = new Map<SignatureField, PdfSignatureInfo>()
 
@@ -733,6 +807,7 @@ export async function verifyPdfSignatures(
 		try {
 			info = await verifyOne(field, document, source, xref, {
 				options,
+				shared: shared.get(field),
 				certification: field === ordered[0] ? certification : null,
 				documentCertification: certification,
 				locks: [...locks],
@@ -749,13 +824,14 @@ export async function verifyPdfSignatures(
 
 	return {
 		signatures: signatureFields.map(field => results.get(field) ?? blankInfo(field, { unverifiableReason: "readFailed" })),
-		revisions: xref.sections.length,
+		revisions: xref.revisions,
 		dss
 	}
 }
 
 interface VerifyContext {
 	readonly options: VerifyPdfSignaturesOptions
+	readonly shared: SharedDigest | undefined
 	readonly certification: PdfCertificationLevel | null
 	readonly documentCertification: PdfCertificationLevel | null
 	readonly locks: readonly PdfFieldLock[]
@@ -771,22 +847,22 @@ async function verifyOne(
 	chain: XrefChain,
 	context: VerifyContext
 ): Promise<PdfSignatureInfo> {
-	const { options } = context
-	const subFilter = name(ref(field.value, "SubFilter"))
-	const kind = signatureKind(subFilter)
+	const { options, shared } = context
+	const kind = signatureKind(name(ref(field.value, "SubFilter")))
 	const claimed = text(ref(field.value, "M"))
 	const claimedTime = parsePdfDate(claimed)?.getTime() ?? null
 	const base = { certification: context.certification, claimedTime }
 
 	if (kind !== "signature" && kind !== "timestamp") return blankInfo(field, { ...base, state: "invalid", invalidReason: kind })
 
-	const byteRange = numberArray(ref(field.value, "ByteRange")) ?? []
-	const integrity = await checkIntegrity(source, chain, { byteRange, dictionaryNum: field.valueNum ?? field.num })
+	if (shared?.digest === null) throw new PdfSourceError()
+
+	const integrity = shared?.integrity ?? (await integrityOf(field, source, chain))
 
 	if (!integrity.ok) return blankInfo(field, { ...base, kind, state: "invalid", invalidReason: integrity.reason })
 
 	const end = signedEnd(integrity.range)
-	const contents = await checkContents(source, integrity.range, integrity.der, kind, options, options.signal)
+	const contents = await checkContents(source, integrity.range, integrity.der, kind, options, options.signal, shared?.digest)
 	const located = { ...base, kind, signedLength: end, revision: integrity.revision }
 
 	if (contents.state === "invalid") {

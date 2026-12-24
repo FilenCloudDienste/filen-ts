@@ -121,3 +121,26 @@ export async function verifySigned(bytes: Uint8Array, password?: string): Promis
 
 	return report
 }
+
+// A one-page linearized file: the first page's cross-reference table at the front, its /Prev the main table at the end.
+export function linearizedPdf(): Uint8Array {
+	const header = "%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"
+	const linearization = (length: number): string =>
+		`1 0 obj\n<< /Linearized 1 /L ${String(length).padStart(10, "0")} /H [0 0] /O 4 /E 9 /N 1 /T 9 >>\nendobj\n`
+	const catalog = "3 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+	const page = "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>\nendobj\n"
+	const pages = "2 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n"
+	const row = (offset: number): string => `${String(offset).padStart(10, "0")} 00000 n \n`
+	const firstTable = (catalogAt: number, pageAt: number, prev: number): string =>
+		`xref\n1 1\n${row(header.length)}3 2\n${row(catalogAt)}${row(pageAt)}trailer\n<< /Size 5 /Root 3 0 R /Prev ${String(prev).padStart(10, "0")} >>\nstartxref\n0\n%%EOF\n`
+	const firstTableAt = header.length + linearization(0).length
+	const catalogAt = firstTableAt + firstTable(0, 0, 0).length
+	const pageAt = catalogAt + catalog.length
+	const pagesAt = pageAt + page.length
+	const mainTableAt = pagesAt + pages.length
+	const main = `xref\n0 1\n0000000000 65535 f \n2 1\n${row(pagesAt)}trailer\n<< /Size 5 >>\nstartxref\n${String(firstTableAt)}\n%%EOF\n`
+	const length = mainTableAt + main.length
+	const text = [header, linearization(length), firstTable(catalogAt, pageAt, mainTableAt), catalog, page, pages, main].join("")
+
+	return Uint8Array.from(text, char => char.charCodeAt(0))
+}

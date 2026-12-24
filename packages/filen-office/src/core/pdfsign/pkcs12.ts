@@ -8,6 +8,8 @@ import {
 	ContentInfo,
 	EncryptedContentInfo,
 	EncryptedData,
+	PBES2Params,
+	PBKDF2Params,
 	PFX,
 	PKCS8ShroudedKeyBag,
 	PrivateKeyInfo,
@@ -74,6 +76,7 @@ export interface ImportPkcs12Options {
 
 const OIDS = {
 	pbes2: "1.2.840.113549.1.5.13",
+	pbkdf2: "1.2.840.113549.1.5.12",
 	data: "1.2.840.113549.1.7.1",
 	encryptedData: "1.2.840.113549.1.7.6",
 	keyBag: "1.2.840.113549.1.12.10.1.1",
@@ -90,6 +93,17 @@ const LEGACY_PBE = new Map<string, { readonly keyBytes: number; readonly cipher:
 	["1.2.840.113549.1.12.1.5", { keyBytes: 16, cipher: "RC2", rc2Bits: 128 }],
 	["1.2.840.113549.1.12.1.6", { keyBytes: 5, cipher: "RC2", rc2Bits: 40 }]
 ])
+
+// What pkijs decrypts of PBES2: AES-CBC (128, 192, 256) under a key derived with HMAC-SHA1, SHA-256, SHA-384 or SHA-512.
+// Chromium's WebCrypto refuses 192-bit keys.
+const PBES2_CIPHERS = new Set(["2.16.840.1.101.3.4.1.2", "2.16.840.1.101.3.4.1.22", "2.16.840.1.101.3.4.1.42"])
+const PBKDF2_PRFS = new Set(["1.2.840.113549.2.7", "1.2.840.113549.2.9", "1.2.840.113549.2.10", "1.2.840.113549.2.11"])
+
+interface ContainerPassword {
+	readonly text: string
+	// Whether the container's MAC verified with it.
+	readonly proven: boolean
+}
 
 // Bags and nesting a container may have: real ones hold a key and a few certificates.
 const MAX_BAGS = 256
@@ -203,19 +217,38 @@ function legacyDecrypt(
 	return fromBinary(output)
 }
 
-// Decrypts with each encoding of the password in turn; a wrong one fails on the padding or on parsing what came out.
+// Whether PBES2 parameters name algorithms that can be decrypted here: with any other, every password would fail.
+function pbes2Supported(algorithm: AlgorithmIdentifier): boolean {
+	try {
+		const { keyDerivationFunc, encryptionScheme } = new PBES2Params({ schema: algorithm.algorithmParams })
+
+		if (keyDerivationFunc.algorithmId !== OIDS.pbkdf2 || !PBES2_CIPHERS.has(encryptionScheme.algorithmId)) return false
+
+		const { prf } = new PBKDF2Params({ schema: keyDerivationFunc.algorithmParams })
+
+		// Absent: HMAC-SHA1.
+		return prf === undefined || PBKDF2_PRFS.has(prf.algorithmId)
+	} catch {
+		return false
+	}
+}
+
+// Decrypts with each encoding of the password in turn; a wrong one fails on the padding or on parsing what came out. When
+// the MAC proved the password, a PBES2 failure is not its fault (a key size WebCrypto refuses, for one).
 async function decryptContent<T>(
 	algorithm: AlgorithmIdentifier,
 	data: asn1js.OctetString,
-	password: string,
+	password: ContainerPassword,
 	legacy: PdfLegacyCiphers | null,
 	parse: (bytes: Uint8Array<ArrayBuffer>) => T
 ): Promise<T> {
 	if (algorithm.algorithmId === OIDS.pbes2) {
+		if (!pbes2Supported(algorithm)) return fail("malformed")
+
 		const engine = getCrypto(true)
 		const info = new EncryptedContentInfo({ contentType: OIDS.data, contentEncryptionAlgorithm: algorithm, encryptedContent: data })
 
-		for (const encoded of pbes2Passwords(password)) {
+		for (const encoded of pbes2Passwords(password.text)) {
 			let plain: Uint8Array<ArrayBuffer>
 
 			try {
@@ -231,7 +264,7 @@ async function decryptContent<T>(
 			}
 		}
 
-		return fail("password")
+		return fail(password.proven ? "malformed" : "password")
 	}
 
 	if (!LEGACY_PBE.has(algorithm.algorithmId)) return fail("malformed")
@@ -239,7 +272,7 @@ async function decryptContent<T>(
 
 	const encrypted = encryptedBytes(data)
 
-	for (const candidate of legacyPasswords(password)) {
+	for (const candidate of legacyPasswords(password.text)) {
 		let plain: Uint8Array<ArrayBuffer>
 
 		try {
@@ -283,7 +316,7 @@ function checkedPkcs8(bytes: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
 
 async function collectBags(
 	bags: readonly SafeBag[],
-	password: string,
+	password: ContainerPassword,
 	legacy: PdfLegacyCiphers | null,
 	keys: KeyEntry[],
 	certificates: CertificateEntry[],
@@ -309,7 +342,7 @@ async function collectBags(
 	}
 }
 
-async function readContainer(bytes: Uint8Array, password: string, legacy: PdfLegacyCiphers | null) {
+async function readContainer(bytes: Uint8Array, text: string, legacy: PdfLegacyCiphers | null) {
 	let pfx: PFX
 
 	try {
@@ -318,11 +351,13 @@ async function readContainer(bytes: Uint8Array, password: string, legacy: PdfLeg
 		return fail("malformed")
 	}
 
+	const password: ContainerPassword = { text, proven: pfx.macData !== undefined }
+
 	try {
 		// The MAC proves the password before anything is decrypted (pkijs takes it as UTF-8 and derives the BMPString).
 		await pfx.parseInternalValues({
-			password: ownedBytes(new TextEncoder().encode(password)).buffer,
-			checkIntegrity: pfx.macData !== undefined
+			password: ownedBytes(new TextEncoder().encode(text)).buffer,
+			checkIntegrity: password.proven
 		})
 	} catch (error) {
 		return fail(error instanceof Error && /integrity/i.test(error.message) ? "password" : "malformed")

@@ -127,6 +127,9 @@ p12("rsa1024", ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024"])
 p12("legacy-rc2", RSA2048, { extra: ["-legacy"] })
 p12("legacy-3des", RSA2048, { extra: TRIPLE_DES })
 p12("legacy-3des-p256", curve("P-256"), { extra: TRIPLE_DES })
+// PBES2 with a cipher only some browsers' WebCrypto has, and with one none has.
+p12("pbes2-aes192", RSA2048, { extra: ["-keypbe", "aes-192-cbc", "-certpbe", "aes-192-cbc"] })
+p12("pbes2-3des", RSA2048, { extra: ["-keypbe", "des-ede3-cbc", "-certpbe", "des-ede3-cbc"] })
 p12("unicode", RSA2048, { password: P12_UNICODE_PASSWORD })
 p12("unicode-3des", RSA2048, { password: P12_UNICODE_PASSWORD, extra: TRIPLE_DES })
 

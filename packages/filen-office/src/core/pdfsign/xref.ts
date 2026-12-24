@@ -20,6 +20,8 @@ export interface XrefSection {
 export interface XrefChain {
 	// Newest first.
 	readonly sections: readonly XrefSection[]
+	// Revisions of the file: one per section, but a linearized file's two tables are one revision.
+	readonly revisions: number
 	// Offset the file's final startxref points at.
 	readonly startxref: number
 }
@@ -100,7 +102,16 @@ export async function readXrefChain(source: PdfByteSource): Promise<XrefChain | 
 		next = parsed.prev
 	}
 
-	return { sections, startxref: found.offset }
+	return { sections, revisions: countRevisions(sections), startxref: found.offset }
+}
+
+// A linearized file's first-page table comes before the main one its /Prev points to; an incremental save's /Prev
+// always points back.
+function countRevisions(sections: readonly XrefSection[]): number {
+	const oldest = sections.at(-1)
+	const newer = sections.at(-2)
+
+	return oldest !== undefined && newer !== undefined && oldest.offset > newer.offset ? sections.length - 1 : sections.length
 }
 
 // The newest entry for an object.

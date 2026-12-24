@@ -12,6 +12,7 @@ import {
 	type PdfSignatureInfo
 } from "../core/pdfsign"
 import { pdfSignatureFields } from "../dom/pdf/signatureFields"
+import { linearizedPdf } from "./pdfSignCreateFixtures"
 import { signedFixture as fixture, verifyBytes } from "./pdfSignFixtures"
 
 vi.mock("fflate", async importOriginal => {
@@ -136,6 +137,17 @@ describe("readXrefChain", () => {
 		expect(new TextDecoder().decode(bytes)).toContain("/XRef")
 		expect(chain?.sections).toHaveLength(1)
 		expect([...(chain?.sections[0]?.entries.values() ?? [])].some(entry => entry.type === 2)).toBe(true)
+	})
+
+	it("counts a linearized file's two tables as one revision", async () => {
+		const linearized = linearizedPdf()
+		const incremental = fixture("approval-filled.pdf")
+		const chain = await readXrefChain(source(linearized))
+
+		expect(chain?.sections).toHaveLength(2)
+		expect(chain?.revisions).toBe(1)
+		expect(new mupdf.PDFDocument(linearized).countVersions()).toBe(1)
+		expect((await readXrefChain(source(incremental)))?.revisions).toBe(3)
 	})
 
 	it("returns null for a file without startxref", async () => {

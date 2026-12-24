@@ -8,6 +8,7 @@ import {
 	signingTime,
 	verifyCms,
 	verifyTimestampToken,
+	type ParsedCms,
 	type PdfCryptoDeps
 } from "./cms"
 import { digestBytes, digestRanges, readExactly, type PdfByteSource } from "./source"
@@ -63,7 +64,7 @@ export async function checkIntegrity(source: PdfByteSource, chain: XrefChain, lo
 		return { ok: false, reason: "dictionaryChanged" }
 	}
 
-	return { ok: true, range, der, later, revision: chain.sections.length - later.length }
+	return { ok: true, range, der, later, revision: Math.max(1, chain.revisions - later.length) }
 }
 
 // The dictionary's object starts before the gap and has not ended at it ("N G obj ... /Contents <gap"), and no later
@@ -118,19 +119,44 @@ export function signatureKind(subFilter: string | null): "signature" | "timestam
 	return "unsupportedSubFilter"
 }
 
-// Streams the signed ranges through the signer's digest and verifies the CMS signature (or timestamp token).
+// The two runs of bytes a signature covers.
+export function signedRanges(range: ByteRange): readonly (readonly [number, number])[] {
+	return [
+		[range[0], range[1]],
+		[range[2], range[3]]
+	]
+}
+
+function detached(cms: ParsedCms): boolean {
+	return cms.contentType === OID.data && cms.content === null
+}
+
+// The digest of the signed bytes checkContents needs; null when it decides without one.
+export function contentsDigest(der: Uint8Array, kind: "signature" | "timestamp"): PdfDigestName | null {
+	if (kind === "timestamp") {
+		const token = parseTimestampToken(der)
+
+		return "ok" in token ? null : token.imprintDigest
+	}
+
+	const parsed = parseCms(der)
+
+	return parsed.ok && detached(parsed.cms) && parsed.cms.digest !== "weak" ? parsed.cms.digest : null
+}
+
+// Streams the signed ranges through the signer's digest, unless the caller has it (`signed`: contentsDigest's over
+// signedRanges), and verifies the CMS signature (or timestamp token).
 export async function checkContents(
 	source: PdfByteSource,
 	range: ByteRange,
 	der: Uint8Array,
 	kind: "signature" | "timestamp",
 	deps: PdfCryptoDeps,
-	signal?: { readonly aborted: boolean }
+	signal?: { readonly aborted: boolean },
+	signed?: Uint8Array
 ): Promise<ContentsResult> {
-	const ranges: readonly (readonly [number, number])[] = [
-		[range[0], range[1]],
-		[range[2], range[3]]
-	]
+	const digestSigned = async (name: PdfDigestName): Promise<Uint8Array> =>
+		signed ?? (await digestRanges(source, signedRanges(range), [name], deps.createDigest, signal)).get(name) ?? new Uint8Array(0)
 
 	if (kind === "timestamp") {
 		const token = parseTimestampToken(der)
@@ -142,8 +168,7 @@ export async function checkContents(
 
 		const signerCert = token.cms.signerCertificate
 		const signer = signerCert === null ? null : certificateInfo(signerCert)
-		const digests = await digestRanges(source, ranges, [token.imprintDigest], deps.createDigest, signal)
-		const verdict = await verifyTimestampToken(token, digests.get(token.imprintDigest) ?? new Uint8Array(0), deps)
+		const verdict = await verifyTimestampToken(token, await digestSigned(token.imprintDigest), deps)
 		const digest = token.cms.digest === "weak" ? null : token.cms.digest
 
 		if (!verdict.ok)
@@ -174,12 +199,11 @@ export async function checkContents(
 	const signer = signerCert === null ? null : certificateInfo(signerCert)
 	const digest = cms.digest === "weak" ? null : cms.digest
 
-	if (cms.contentType !== OID.data || cms.content !== null) return { state: "invalid", reason: "notDetached", signer, digest }
+	if (!detached(cms)) return { state: "invalid", reason: "notDetached", signer, digest }
 	if (cms.digest === "weak") return { state: "invalid", reason: "weakDigest", signer, digest }
 	if (cms.digest === null) return { state: "unverifiable", signer, digest }
 
-	const digests = await digestRanges(source, ranges, [cms.digest], deps.createDigest, signal)
-	const verdict = await verifyCms(cms, digests.get(cms.digest) ?? new Uint8Array(0), deps)
+	const verdict = await verifyCms(cms, await digestSigned(cms.digest), deps)
 
 	if (!verdict.ok)
 		return verdict.state === "invalid"

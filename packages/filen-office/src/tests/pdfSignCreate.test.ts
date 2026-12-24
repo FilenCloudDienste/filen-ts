@@ -1,4 +1,6 @@
+import { webcrypto } from "node:crypto"
 import * as mupdf from "mupdf"
+import { PFX } from "pkijs"
 import { describe, expect, it, vi } from "vitest"
 import {
 	BYTE_RANGE_SENTINEL,
@@ -6,6 +8,7 @@ import {
 	PdfPlaceholderError,
 	buildPdfCms,
 	certificateInfo,
+	importPkcs12,
 	locatePlaceholder,
 	patchByteRange,
 	patchContents,
@@ -117,6 +120,44 @@ describe("PKCS#12 import", () => {
 		})()
 
 		expect(notP12).toBe("malformed")
+	})
+
+	it("tells a PBES2 cipher it cannot decrypt from a wrong password", async () => {
+		expect(await importFailure("pbes2-3des")).toBe("malformed")
+		expect(await importFailure("pbes2-3des", "wrong")).toBe("password")
+	})
+
+	it("does not blame a password the MAC proved for a key size the browser refuses", async () => {
+		expect(await importFailure("pbes2-aes192")).toBe("imported")
+
+		const deriveKey = webcrypto.subtle.deriveKey.bind(webcrypto.subtle)
+		// As Chromium's WebCrypto.
+		const spy = vi.spyOn(webcrypto.subtle, "deriveKey").mockImplementation((...args) => {
+			const derived = args[2]
+
+			return typeof derived === "object" && "length" in derived && derived.length === 192
+				? Promise.reject(new DOMException("192-bit AES keys are not supported", "OperationError"))
+				: deriveKey(...args)
+		})
+
+		try {
+			expect(await importFailure("pbes2-aes192")).toBe("malformed")
+			expect(await importFailure("pbes2-aes192", "wrong")).toBe("password")
+			expect(await importFailure("rsa2048")).toBe("imported")
+		} finally {
+			spy.mockRestore()
+		}
+	})
+
+	it("reports a wrong password for a container without a MAC", async () => {
+		const { authSafe, macData } = PFX.fromBER(p12Fixture("rsa2048").slice().buffer)
+
+		expect(macData).toBeDefined()
+
+		const bytes = new Uint8Array(new PFX({ authSafe }).toSchema().toBER())
+
+		await expect(importPkcs12(bytes, "fixture-password", { subtle: signingSubtle })).resolves.toBeDefined()
+		await expect(importPkcs12(bytes, "wrong", { subtle: signingSubtle })).rejects.toMatchObject({ reason: "password" })
 	})
 
 	it("needs node-forge only for legacy containers", async () => {

@@ -1,6 +1,6 @@
 import { createHash, webcrypto } from "node:crypto"
 import { describe, expect, it, vi } from "vitest"
-import { DIGEST_RUN_BYTES, digestRanges, type PdfDigestName } from "../core/pdfsign"
+import { DIGEST_RUN_BYTES, digestInOnePass, digestRanges, type PdfDigestName } from "../core/pdfsign"
 import { ONE_SHOT_BYTES, createPdfDigest, pdfDigestFactory, type PdfDigestSubtle } from "../dom/pdfedit/digest"
 
 const NAMES: readonly PdfDigestName[] = ["SHA-256", "SHA-384", "SHA-512"]
@@ -143,5 +143,83 @@ describe("digestRanges", () => {
 			["SHA-256", nodeDigest("SHA-256", signed)],
 			["SHA-512", nodeDigest("SHA-512", signed)]
 		])
+	})
+})
+
+describe("digestInOnePass", () => {
+	const file = new Uint8Array(2 * DIGEST_RUN_BYTES + 500).map((_, i) => i % 251)
+	// Signed prefixes of the file, each with its own gap; the first ends inside a run, the last's gap spans two runs.
+	const requests = [
+		{ name: "SHA-256", byteRange: [0, 100, 160, 1000] },
+		{ name: "SHA-512", byteRange: [0, DIGEST_RUN_BYTES - 20, DIGEST_RUN_BYTES + 20, 300] },
+		{ name: "SHA-256", byteRange: [0, 2 * DIGEST_RUN_BYTES - 7, 2 * DIGEST_RUN_BYTES + 9, 400] }
+	] as const
+	const ranges = requests.map(({ name, byteRange: [start, length, start2, length2] }) => ({
+		name,
+		ranges: [[start, length] as const, [start2, length2] as const]
+	}))
+	const expected = requests.map(({ name, byteRange: [, length, start2, length2] }) =>
+		nodeDigest(name, new Uint8Array([...file.subarray(0, length), ...file.subarray(start2, start2 + length2)]))
+	)
+	const countingSource = (failFrom = Infinity) => {
+		const reads: [number, number][] = []
+
+		return {
+			reads,
+			length: file.length,
+			read: (offset: number, length: number) => {
+				reads.push([offset, length])
+
+				return offset + length > failFrom
+					? Promise.reject(new Error("offline"))
+					: Promise.resolve(file.slice(offset, offset + length))
+			}
+		}
+	}
+
+	it("reads each byte once, hashes each request's own ranges and streams every digest", async () => {
+		const source = countingSource()
+		const factory = vi.fn(pdfDigestFactory(countingSubtle()))
+		const digests = await digestInOnePass(source, ranges, factory)
+		let at = 0
+
+		for (const [offset, length] of source.reads) {
+			expect(offset).toBe(at)
+			expect(length).toBeLessThanOrEqual(DIGEST_RUN_BYTES)
+
+			at += length
+		}
+
+		expect(at).toBe(2 * DIGEST_RUN_BYTES + 409)
+		expect(ranges.map(request => hex(digests.get(request) ?? new Uint8Array(0)))).toEqual(expected)
+		expect(factory.mock.calls).toEqual([["SHA-256"], ["SHA-512"], ["SHA-256"]])
+	})
+
+	it("keeps the digests complete before a failed read", async () => {
+		const source = countingSource(DIGEST_RUN_BYTES + 321)
+		const digests = await digestInOnePass(source, ranges, createPdfDigest)
+
+		expect(ranges.map(request => hex(digests.get(request) ?? new Uint8Array(0)))).toEqual([expected[0], expected[1], ""])
+	})
+
+	it("stops between runs once aborted", async () => {
+		const source = countingSource()
+		const signal = { aborted: false }
+		const digests = await digestInOnePass(
+			{
+				length: source.length,
+				read: (offset, length) => {
+					signal.aborted = true
+
+					return source.read(offset, length)
+				}
+			},
+			ranges,
+			createPdfDigest,
+			signal
+		)
+
+		expect(source.reads).toHaveLength(1)
+		expect([...digests.keys()]).toEqual([ranges[0]])
 	})
 })

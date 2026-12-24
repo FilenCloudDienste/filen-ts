@@ -66,7 +66,8 @@ export function num(object: PDFObject): number | null {
 	return object.isIndirect() ? object.asIndirect() : null
 }
 
-export function numberArray(object: PDFObject): number[] | null {
+// MuPDF reads numbers back as 32-bit floats, which round integers past 2^24: `exact` parses those from their text.
+export function numberArray(object: PDFObject, exact = false): number[] | null {
 	const resolved = deref(object)
 
 	if (!resolved.isArray()) return null
@@ -78,7 +79,7 @@ export function numberArray(object: PDFObject): number[] | null {
 
 		if (!item.isNumber()) return null
 
-		out.push(item.asNumber())
+		out.push(exact && item.isInteger() ? Number(item.toString()) : item.asNumber())
 	}
 
 	return out
@@ -264,9 +265,14 @@ export function certificationOf(document: PDFDocument, first: SignatureField | u
 	return null
 }
 
+// A signature's /ByteRange as written (file offsets, so exact).
+export function byteRangeOf(signature: SignatureField): number[] | null {
+	return numberArray(ref(signature.value, "ByteRange"), true)
+}
+
 // Where a signature's signed bytes end, or null when its ByteRange cannot be read.
 export function signatureEnd(signature: SignatureField): number | null {
-	const range = numberArray(ref(signature.value, "ByteRange"))
+	const range = byteRangeOf(signature)
 
 	return range?.length === 4 ? signedEnd([range[0] ?? 0, range[1] ?? 0, range[2] ?? 0, range[3] ?? 0]) : null
 }
@@ -325,7 +331,7 @@ export function signatureFieldHints(fields: readonly SignatureField[], length: n
 	const hints: PdfSignatureFieldHint[] = []
 
 	for (const field of fields) {
-		const range = numberArray(ref(field.value, "ByteRange"))
+		const range = byteRangeOf(field)
 		const contents = deref(ref(field.value, "Contents"))
 
 		if (range?.length !== 4 || range.some(value => !Number.isSafeInteger(value) || value < 0)) continue

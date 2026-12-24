@@ -8,7 +8,7 @@ import { pdfSignatureFields } from "../dom/pdf/signatureFields"
 import { verifyPdfSignatures } from "../dom/pdfedit/verify"
 import { PdfEngineRefusal } from "../dom/pdfedit/context"
 import { startEngine, stopEngines } from "./pdfedit/harness"
-import { loadIdentity, signBytes } from "./pdfSignCreateFixtures"
+import { linearizedPdf, loadIdentity, signBytes, verifySigned } from "./pdfSignCreateFixtures"
 import { nodeSubtle, signedFixture as fixture, verifyBytes, withIndefiniteContents } from "./pdfSignFixtures"
 import { budget } from "./timing"
 
@@ -274,6 +274,26 @@ describe("verifyPdfSignatures", () => {
 		expect(second).toMatchObject({ field: "Signature2", state: "unchanged", algorithm: "ECDSA P-256", revision: 4 })
 	})
 
+	it("counts a linearized file's revisions as MuPDF does", async () => {
+		const identity = await loadIdentity("p256")
+		const signed = await signBytes(linearizedPdf(), identity)
+		const twice = await signBytes(signed, identity, { placement: { kind: "rect", page: 0, rect: [20, 20, 200, 80] } })
+
+		for (const [bytes, revisions] of [
+			[signed, [2]],
+			[twice, [2, 3]]
+		] as const) {
+			const document = new mupdf.PDFDocument(bytes.slice())
+			const report = await verifySigned(bytes)
+
+			expect(document.wasRepaired()).toBe(false)
+			expect(report.revisions).toBe(document.countVersions())
+			expect(report.signatures.map(signature => signature.revision)).toEqual(revisions)
+
+			document.destroy()
+		}
+	})
+
 	it("opens the signed revision as a byte prefix that verifies unchanged", async () => {
 		const bytes = fixture("approval-content-changed.pdf")
 		const { signedLength } = await only("approval-content-changed.pdf")
@@ -334,6 +354,180 @@ describe("verifyPdfSignatures", () => {
 
 			expect(report.signatures.every(signature => signature.unverifiableReason !== "parserMismatch")).toBe(true)
 		}
+	)
+})
+
+describe("the digests of several signatures", () => {
+	const pdfs = readdirSync(new URL("fixtures/pdfsign/", import.meta.url)).filter(name => name.endsWith(".pdf"))
+
+	// Verifies `bytes`, with every range asked of the source and every digest created.
+	async function traced(bytes: Uint8Array, options: { readonly sharedDigestBytes?: number; readonly failPast?: number } = {}) {
+		const document = new mupdf.PDFDocument(bytes.slice())
+		const reads: [number, number][] = []
+		const digests: (number | undefined)[] = []
+		// How many reads came before each digest.
+		const readsBefore: number[] = []
+		const report = await verifyPdfSignatures(
+			document,
+			{
+				length: bytes.length,
+				read: (offset, length) => {
+					reads.push([offset, length])
+
+					// Fails once the signed bytes are being hashed.
+					return digests.length > 0 && offset + length > (options.failPast ?? Infinity)
+						? Promise.reject(new Error("offline"))
+						: Promise.resolve(bytes.slice(offset, offset + length))
+				}
+			},
+			{
+				subtle: nodeSubtle,
+				createDigest: (name, length) => {
+					digests.push(length)
+					readsBefore.push(reads.length)
+
+					return createPdfDigest(name, length)
+				},
+				openRevision: length => new mupdf.PDFDocument(bytes.slice(0, length)),
+				now: Date.UTC(2026, 6, 1),
+				...(options.sharedDigestBytes === undefined ? {} : { sharedDigestBytes: options.sharedDigestBytes })
+			}
+		)
+
+		document.destroy()
+
+		const covering = (at: number, list: readonly [number, number][]): number =>
+			list.filter(([offset, length]) => offset <= at && at < offset + length).length
+
+		return {
+			report,
+			digests,
+			readsOf: (at: number) => covering(at, reads),
+			readsOfBeforeDigests: (at: number) => readsBefore.map(count => covering(at, reads.slice(0, count)))
+		}
+	}
+
+	// approval-rsa.pdf with `count` signature fields more, all with its signature dictionary as their value.
+	function sharedValue(count: number): Uint8Array {
+		const document = new mupdf.PDFDocument(fixture("approval-rsa.pdf"))
+		const fields = document.getTrailer().get("Root", "AcroForm", "Fields")
+		const value = fields.get(0, "V")
+
+		for (let i = 0; i < count; i++) {
+			const field = document.newDictionary()
+
+			field.put("FT", document.newName("Sig"))
+			field.put("T", document.newString(`Copy${String(i)}`))
+			field.put("V", value)
+			fields.push(document.addObject(field))
+		}
+
+		const bytes = document.saveToBuffer("incremental").asUint8Array().slice()
+
+		document.destroy()
+
+		return bytes
+	}
+
+	it("reads the signed bytes once for all of them past the threshold, once each below it", async () => {
+		const bytes = fixture("two-signatures.pdf")
+		const each = await traced(bytes)
+		const shared = await traced(bytes, { sharedDigestBytes: 0 })
+
+		// A byte near the start, which only the digests read.
+		expect(each.readsOf(20)).toBe(2)
+		expect(each.digests.every(length => length !== undefined)).toBe(true)
+		expect(shared.readsOf(20)).toBe(1)
+		expect(shared.digests).toEqual([undefined, undefined])
+		expect(shared.report).toEqual(each.report)
+	})
+
+	it.each(pdfs)("reports the same for %s either way", async name => {
+		const bytes = fixture(name)
+
+		expect((await traced(bytes, { sharedDigestBytes: 0 })).report).toEqual((await traced(bytes)).report)
+	})
+
+	it("keeps a signature whose bytes were read before a read failed", async () => {
+		const bytes = fixture("two-signatures.pdf")
+		const { report } = await traced(bytes)
+		const failed = await traced(bytes, { sharedDigestBytes: 0, failPast: report.signatures[0]?.signedLength ?? 0 })
+
+		expect(failed.report.signatures[0]).toEqual(report.signatures[0])
+		expect(failed.report.signatures[1]).toMatchObject({ state: "unverifiable", unverifiableReason: "readFailed" })
+	})
+
+	it("reads a small file's signatures one after the other, so that no two /Contents are held at once", async () => {
+		const bytes = sharedValue(3)
+		const { report, digests, readsOfBeforeDigests } = await traced(bytes)
+		const gap = Number(/\/ByteRange\s*\[\s*0\s+(\d+)/.exec(new TextDecoder("latin1").decode(bytes))?.[1])
+
+		expect(report.signatures.map(signature => signature.signer?.commonName)).toEqual(Array(4).fill("rsa2048 signer"))
+		expect(digests).toHaveLength(4)
+		// The file's tail, read for its cross-reference table, covers the gap once.
+		expect(readsOfBeforeDigests(gap + 1)).toEqual([2, 3, 4, 5])
+	})
+
+	it(
+		"bounds how many signatures share a read",
+		async () => {
+			const bytes = sharedValue(32)
+			const each = await traced(bytes)
+			const shared = await traced(bytes, { sharedDigestBytes: 0 })
+
+			expect(shared.digests.filter(length => length === undefined)).toHaveLength(32)
+			expect(shared.digests).toHaveLength(33)
+			expect(shared.report).toEqual(each.report)
+		},
+		budget(20_000)
+	)
+
+	it("hashes nothing for a signature refused by its format", async () => {
+		const identity = await loadIdentity("p256")
+		const sign = (bytes: Uint8Array, y: number) =>
+			signBytes(bytes, identity, { placement: { kind: "rect", page: 0, rect: [320, y, 520, y + 60] } })
+		const { report, digests } = await traced(await sign(await sign(fixture("sha1.pdf"), 100), 200), { sharedDigestBytes: 0 })
+
+		expect(report.signatures.map(signature => signature.invalidReason ?? signature.state)).toEqual([
+			"weakDigest",
+			"changed",
+			"unchanged"
+		])
+		expect(digests).toEqual([undefined, undefined])
+	})
+
+	it(
+		"verifies signatures past 16 MiB, where a 32-bit float rounds their offsets",
+		async () => {
+			const identity = await loadIdentity("rsa2048")
+			const padding = 17 * 1024 * 1024
+			const document = new mupdf.PDFDocument(fixture("unsigned.pdf"))
+
+			document.findPage(0).put("Padding", document.addRawStream(new Uint8Array(padding), document.newDictionary()))
+
+			const unsigned = document.saveToBuffer("").asUint8Array().slice()
+
+			document.destroy()
+
+			const gapOf = (bytes: Uint8Array): number =>
+				Number(/\/ByteRange\s*\[\s*0\s+(\d+)/.exec(new TextDecoder("latin1").decode(bytes.subarray(padding)))?.[1])
+			let signed = await signBytes(unsigned, identity)
+
+			// Odd: no 32-bit float past 2^24 is.
+			if (gapOf(signed) % 2 === 0) signed = await signBytes(new Uint8Array(await new Blob([unsigned, "\n"]).arrayBuffer()), identity)
+
+			expect(gapOf(signed)).toBeGreaterThan(2 ** 24)
+			expect(gapOf(signed) % 2).toBe(1)
+
+			const bytes = await signBytes(signed, identity, { placement: { kind: "rect", page: 0, rect: [20, 20, 200, 80] } })
+
+			expect((await verifySigned(bytes)).signatures.map(signature => [signature.state, signature.unverifiableReason])).toEqual([
+				["changed", null],
+				["unchanged", null]
+			])
+			expect((await traced(bytes)).readsOf(8 * 1024 * 1024)).toBe(1)
+		},
+		budget(60_000)
 	)
 })
 
