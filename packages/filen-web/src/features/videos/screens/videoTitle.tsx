@@ -145,8 +145,6 @@ export function VideoTitleScreen({ titleId }: { titleId: string }) {
 		)
 	}
 
-	const series = seriesQuery.data ?? []
-
 	return (
 		<div
 			ref={setScroller}
@@ -155,9 +153,9 @@ export function VideoTitleScreen({ titleId }: { titleId: string }) {
 				rememberScroll(scrollKey, event.currentTarget.scrollTop)
 			}}
 		>
-			{detail.kind === "series" ? (
-				// The episode lists window their rows over this scroller.
-				<TitleScrollContext value={scroller}>
+			{/* The episode lists window their rows over this scroller, and stills load near what it shows. */}
+			<TitleScrollContext value={scroller}>
+				{detail.kind === "series" ? (
 					<SeriesDetail
 						key={detail.title.id}
 						detail={detail}
@@ -165,26 +163,27 @@ export function VideoTitleScreen({ titleId }: { titleId: string }) {
 						onBack={back}
 						onEdit={setEditing}
 					/>
-				</TitleScrollContext>
-			) : (
-				<MovieDetail
-					key={detail.title.id}
-					detail={detail}
-					headerMode={headerMode}
-					onBack={back}
-					onEdit={() => {
-						setEditing(titleSubject(detail))
-					}}
-					onSetAs={kind => {
-						setAs(detail, kind)
-					}}
-				/>
-			)}
+				) : (
+					<MovieDetail
+						key={detail.title.id}
+						detail={detail}
+						headerMode={headerMode}
+						onBack={back}
+						onEdit={() => {
+							setEditing(titleSubject(detail))
+						}}
+						onSetAs={kind => {
+							setAs(detail, kind)
+						}}
+					/>
+				)}
+			</TitleScrollContext>
 			{editing === null ? null : (
 				<CorrectionsDialog
 					key={editing.key}
 					subject={editing}
-					series={series}
+					series={seriesQuery.data ?? null}
+					pageSeries={detail.kind === "series" ? detail.title : null}
 					onClose={() => {
 						setEditing(null)
 					}}

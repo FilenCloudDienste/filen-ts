@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useContext, useEffect, useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { Link } from "@tanstack/react-router"
 import type { ExtraType } from "@filen/shared/videos"
@@ -6,6 +6,7 @@ import { cn } from "@filen/shared"
 import { useVideoArt } from "@/features/videos/hooks/useVideoArt"
 import { CardObserver } from "@/features/videos/lib/cardObserver"
 import { extrasShelf } from "@/features/videos/lib/titleDetail.logic"
+import { TitleScrollContext } from "@/features/videos/lib/titleScroll"
 import { ArtImage } from "@/features/videos/components/videoCard"
 import type { VideoExtraView } from "@/workers/videoIndex/view.logic"
 import type { VideosKey } from "@/lib/i18n"
@@ -90,11 +91,30 @@ function ExtraCard({ titleId, extra, observer }: { titleId: string; extra: Video
 
 export function ExtrasShelf({ titleId, extras, headingId }: { titleId: string; extras: readonly VideoExtraView[]; headingId: string }) {
 	const { t } = useTranslation("videos")
+	const page = useContext(TitleScrollContext)
+	const [section, setSection] = useState<HTMLElement | null>(null)
 	const [scroller, setScroller] = useState<HTMLUListElement | null>(null)
-	// Stills within a screen of the visible part, either way.
+	const [near, setNear] = useState(false)
+
+	// The shelf within half a screen of the page's visible part.
+	useEffect(() => {
+		if (page === null || section === null) {
+			return
+		}
+
+		const pageObserver = new CardObserver({ root: page, rootMargin: "50% 0px", threshold: 0 })
+
+		pageObserver.observe(section, setNear)
+
+		return () => {
+			pageObserver.disconnect()
+		}
+	}, [page, section])
+
+	// Its stills within half a shelf of what it shows: the shelf clips them, so it is their root.
 	const observer = useMemo(
-		() => (scroller === null ? null : new CardObserver({ root: null, rootMargin: "50% 50%", threshold: 0 })),
-		[scroller]
+		() => (scroller === null || !near ? null : new CardObserver({ root: scroller, rootMargin: "0px 50%", threshold: 0 })),
+		[scroller, near]
 	)
 
 	useEffect(() => {
@@ -111,6 +131,7 @@ export function ExtrasShelf({ titleId, extras, headingId }: { titleId: string; e
 
 	return (
 		<section
+			ref={setSection}
 			aria-labelledby={headingId}
 			className="flex flex-col gap-3"
 		>

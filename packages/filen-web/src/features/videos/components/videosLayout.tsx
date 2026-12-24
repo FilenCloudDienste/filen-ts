@@ -1,10 +1,11 @@
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
 import { Outlet, useNavigate, useRouterState } from "@tanstack/react-router"
 import { log } from "@/lib/log"
 import { OUTSIDE_OVERLAYS, useAction } from "@/lib/keymap/useAction"
 import { pathIsUnder } from "@/features/shell/lib/appShell.logic"
 import { useVideoLibrary } from "@/features/videos/queries/library"
 import { watchState } from "@/features/videos/lib/watchState"
+import { WatchStateOpenedContext } from "@/features/videos/lib/watchStateOpened"
 import { useVideoLibraryView } from "@/features/videos/hooks/useVideoLibraryView"
 import { showsVideosTabs, videosSection } from "@/features/videos/lib/libraryView.logic"
 import { closeVideosDialogs } from "@/features/videos/store/useVideosDialogStore"
@@ -19,6 +20,7 @@ export function VideosLayout() {
 	const { configQuery, roots } = useVideoLibraryView()
 	const section = videosSection(pathname)
 	const navigate = useNavigate()
+	const [watchOpened, setWatchOpened] = useState(false)
 
 	useVideoLibrary()
 
@@ -42,9 +44,14 @@ export function VideosLayout() {
 	)
 
 	useEffect(() => {
-		watchState.open().catch((e: unknown) => {
-			log.warn("videos.watchState", "opening the watch state failed", e)
-		})
+		watchState
+			.open()
+			.catch((e: unknown) => {
+				log.warn("videos.watchState", "opening the watch state failed", e)
+			})
+			.finally(() => {
+				setWatchOpened(true)
+			})
 
 		return closeVideosDialogs
 	}, [])
@@ -58,7 +65,9 @@ export function VideosLayout() {
 				/>
 			)}
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-				<Outlet />
+				<WatchStateOpenedContext value={watchOpened}>
+					<Outlet />
+				</WatchStateOpenedContext>
 			</div>
 			{showsVideosTabs({ pathname, hasLibrary: roots.length > 0 }) ? <VideosTabs /> : null}
 			<VideosDialogsHost />

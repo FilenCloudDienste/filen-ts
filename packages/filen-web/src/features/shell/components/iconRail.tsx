@@ -57,6 +57,7 @@ import { useSyncAggregate } from "@/features/sync/lib/syncStore"
 import { useMountsAggregate } from "@/features/mounts/lib/mountsStore"
 import { useTheme } from "@/providers/themeProvider"
 import { log } from "@/lib/log"
+import { useOverflowsY } from "@/lib/useOverflowsY"
 import { desktopBridge, desktopPlatform } from "@/lib/desktop"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
@@ -574,31 +575,6 @@ function RouteAction({ id, go }: (typeof ROUTE_ACTIONS)[number]): null {
 	useNavigateAction(id, go)
 
 	return null
-}
-
-// Whether the element's content is taller than its box. The box is sized to its content until it is capped, so
-// a resize catches every flip but one: an entry added while the content exactly fills the cap, which
-// `contentCount` covers.
-function useOverflowsY(element: HTMLElement | null, contentCount: number): boolean {
-	const [overflows, setOverflows] = useState(false)
-
-	useEffect(() => {
-		if (!element) {
-			return
-		}
-
-		const observer = new ResizeObserver(() => {
-			setOverflows(element.scrollHeight > element.clientHeight)
-		})
-
-		observer.observe(element)
-
-		return () => {
-			observer.disconnect()
-		}
-	}, [element, contentCount])
-
-	return overflows
 }
 
 export function IconRail() {

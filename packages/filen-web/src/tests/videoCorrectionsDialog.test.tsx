@@ -40,7 +40,15 @@ const MOVIE: Subject = {
 	autoMergedRoots: 1
 }
 
-function renderDialog(subject: Subject = MOVIE) {
+const EPISODE: Subject = {
+	...MOVIE,
+	key: "s:ep",
+	original: { ...MOVIE.original, kind: "episode", title: "Pilot", year: 0, season: 1, episode: 1, episodeEnd: 1, seriesKey: "d:own" }
+}
+
+type DialogProps = Partial<Pick<Parameters<typeof CorrectionsDialog>[0], "series" | "pageSeries">>
+
+function renderDialog(subject: Subject = MOVIE, props: DialogProps = {}) {
 	const onClose = vi.fn()
 	const onMoved = vi.fn()
 
@@ -50,6 +58,7 @@ function renderDialog(subject: Subject = MOVIE) {
 			series={[{ id: "show", title: "Show" }]}
 			onClose={onClose}
 			onMoved={onMoved}
+			{...props}
 		/>
 	)
 
@@ -195,6 +204,64 @@ describe("CorrectionsDialog", () => {
 			"d:p1": { mergeInto: "d:show" },
 			"d:p2": { mergeInto: "d:show" }
 		})
+	})
+
+	it("names the series an episode is shown in when its own was merged into it, and stores nothing for picking it", async () => {
+		editLibraryConfig.mockReset()
+
+		const { onClose } = renderDialog(EPISODE, {
+			series: [
+				{ id: "show", title: "Show" },
+				{ id: "other", title: "Other" }
+			],
+			pageSeries: { id: "show", title: "Show" }
+		})
+		const combobox = () => screen.getByRole("combobox", { name: "Series" })
+
+		expect(combobox().textContent).toContain("Show")
+		fireEvent.click(combobox())
+		expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["Show", "Other"])
+		choose(screen.getByRole("option", { name: "Other" }))
+		await waitFor(() => {
+			expect(combobox().textContent).toContain("Other")
+		})
+		fireEvent.click(combobox())
+		choose(await screen.findByRole("option", { name: "Show" }))
+		await waitFor(() => {
+			expect(combobox().textContent).toContain("Show")
+		})
+		save()
+
+		expect(onClose).toHaveBeenCalledOnce()
+		expect(editLibraryConfig).not.toHaveBeenCalled()
+	})
+
+	it("names a hidden show for its episode, listed once", async () => {
+		renderDialog(EPISODE, { pageSeries: { id: "own", title: "Own" } })
+
+		const combobox = screen.getByRole("combobox", { name: "Series" })
+
+		expect(combobox.textContent).toContain("Own")
+		fireEvent.click(combobox)
+		expect((await screen.findAllByRole("option")).map(option => option.textContent)).toEqual(["Own", "Show"])
+	})
+
+	it("asks for the series of an episode shown as a movie whose own isn't listed, once the list is there", async () => {
+		config.doc = withLibraryOverride({
+			doc: emptyLibraryConfig(),
+			key: "s:ep",
+			override: { kind: "movie" },
+			stamp: { t: 1, d: "w" },
+			at: 1
+		})
+		renderDialog(EPISODE)
+		await showAs("Episode")
+		expect(screen.getByRole("combobox", { name: "Series" }).textContent).toContain("Choose a series")
+		cleanup()
+
+		renderDialog(EPISODE, { series: null })
+		await showAs("Episode")
+		expect(screen.getByRole("combobox", { name: "Series" }).textContent).not.toContain("Choose a series")
 	})
 
 	it("follows a reset title to the id it has now, and an episode to its series", async () => {

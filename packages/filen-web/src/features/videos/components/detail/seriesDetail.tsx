@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
+import { useContext, useDeferredValue, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { toast } from "sonner"
@@ -30,6 +30,8 @@ import {
 	type SeriesButton
 } from "@/features/videos/lib/titleDetail.logic"
 import { episodeSubject, titleSubject, type CorrectionSubject } from "@/features/videos/lib/corrections.logic"
+import { TitleScrollContext } from "@/features/videos/lib/titleScroll"
+import { WatchStateOpenedContext } from "@/features/videos/lib/watchStateOpened"
 import { useLastSeasonQuery, useNfoQuery, rememberSeason } from "@/features/videos/queries/detail"
 import { useIsNarrowViewport } from "@/features/shell/hooks/useIsNarrowViewport"
 import { DetailHeader } from "@/features/videos/components/detail/detailHeader"
@@ -86,6 +88,7 @@ function EpisodeRow({
 	remainingSec,
 	play,
 	observer,
+	onMark,
 	onEdit
 }: {
 	seriesId: string
@@ -97,6 +100,8 @@ function EpisodeRow({
 	// The version Play opens.
 	play: string | null
 	observer: CardObserver | null
+	// Before the episode is marked.
+	onMark: () => void
 	onEdit: (subject: CorrectionSubject) => void
 }) {
 	const { t } = useTranslation("videos")
@@ -287,6 +292,7 @@ function EpisodeRow({
 						{unsupported ? null : played ? (
 							<DropdownMenuItem
 								onClick={() => {
+									onMark()
 									report(watchState.markUnwatched({ stableUuids: keys }))
 								}}
 							>
@@ -295,6 +301,7 @@ function EpisodeRow({
 						) : (
 							<DropdownMenuItem
 								onClick={() => {
+									onMark()
 									report(watchState.markWatched({ stableUuids: keys }))
 								}}
 							>
@@ -325,12 +332,14 @@ function EpisodeList({
 	season,
 	entries,
 	observer,
+	onMark,
 	onEdit
 }: {
 	detail: SeriesDetailData
 	season: VideoSeasonView
 	entries: ReadonlyMap<string, HomeEntry>
 	observer: CardObserver | null
+	onMark: () => void
 	onEdit: (subject: CorrectionSubject) => void
 }) {
 	const episodes = season.episodes
@@ -362,6 +371,7 @@ function EpisodeList({
 						remainingSec={watch.remainingSec}
 						play={watch.stableUuid}
 						observer={observer}
+						onMark={onMark}
 						onEdit={onEdit}
 					/>
 				)
@@ -426,21 +436,38 @@ export function SeriesDetail({
 	const panelId = useId()
 	const specialsId = useId()
 	const narrow = useIsNarrowViewport()
-	const { index, entries } = useTitleWatch(detail)
+	const { index, entries, loaded } = useTitleWatch(detail)
 	const title = detail.title
 	const layout = seasonLayout(detail.seasons)
 	const action = selectSeriesPrimaryAction({ index, seriesId: title.id })
 	const button = seriesButton(action)
+	const playPart =
+		button === null
+			? undefined
+			: detail.seasons
+					.flatMap(item => item.episodes)
+					.flatMap(episode => episode.versions)
+					.find(version => version.parts[0]?.file.stableUuid === button.stableUuid)?.parts[0]
+	const unplayable = playPart?.unsupported === true ? playPart : null
 	const lastSeason = useLastSeasonQuery(title.id)
 	const [picked, setPicked] = useState<number | null>(null)
 	const [specialsOpen, setSpecialsOpen] = useState(false)
-	const [listElement, setListElement] = useState<HTMLDivElement | null>(null)
+	const scroller = useContext(TitleScrollContext)
+	const opened = useContext(WatchStateOpenedContext)
+	const shownSeason = useRef<number | null>(null)
 	const tabRefs = useRef(new Map<number, HTMLButtonElement>())
 	const regularNumbers = layout.regular.map(season => season.number)
 	const current =
 		picked !== null && regularNumbers.includes(picked)
 			? picked
 			: defaultSeason({ regular: regularNumbers, action, lastViewed: lastSeason.data ?? null })
+
+	// The season the page opened on stays while episodes are marked, here or on another device: Next Up only chooses it,
+	// once what other devices saved has been read.
+	if (picked === null && loaded && opened && !lastSeason.isPending && current !== null) {
+		setPicked(current)
+	}
+
 	// The season last viewed is a local read: the list waits for it rather than jump from another season.
 	const season = lastSeason.isPending ? null : (layout.regular.find(item => item.number === current) ?? null)
 	// A season switch mounts the new season's rows: rendered in the background, so the tabs answer at once however
@@ -455,8 +482,8 @@ export function SeriesDetail({
 	const episodeCount = counted.reduce((sum, item) => sum + item.episodes.length, 0)
 	// Rows within half a screen of the visible part may read stored art and runtimes.
 	const observer = useMemo(
-		() => (listElement === null ? null : new CardObserver({ root: null, rootMargin: "50% 0px", threshold: 0 })),
-		[listElement]
+		() => (scroller === null ? null : new CardObserver({ root: scroller, rootMargin: "50% 0px", threshold: 0 })),
+		[scroller]
 	)
 
 	useEffect(() => {
@@ -464,6 +491,18 @@ export function SeriesDetail({
 			observer?.disconnect()
 		}
 	}, [observer])
+
+	useEffect(() => {
+		shownSeason.current = season?.number ?? null
+	}, [season])
+
+	// A mark holds the season shown even before the watch state has opened; it isn't one the user picked, so not stored.
+	// Read from a ref, so the function stays the same and a render of the page leaves the mounted rows alone.
+	function holdSeason(): void {
+		if (shownSeason.current !== null) {
+			setPicked(shownSeason.current)
+		}
+	}
 
 	function pick(number: number): void {
 		setPicked(number)
@@ -558,6 +597,7 @@ export function SeriesDetail({
 					<div className="flex flex-wrap items-center gap-2">
 						{button === null ? null : (
 							<Button
+								disabled={unplayable !== null}
 								onClick={() => {
 									void navigate({
 										to: "/videos/watch/$uuid",
@@ -573,10 +613,11 @@ export function SeriesDetail({
 								{buttonLabel(button, t)}
 							</Button>
 						)}
-						{allKeys.length === 0 ? null : (
+						{allKeys.length === 0 || title.unsupported ? null : (
 							<Button
 								variant="outline"
 								onClick={() => {
+									holdSeason()
 									report(
 										allWatched
 											? watchState.markUnwatched({ stableUuids: allKeys })
@@ -591,10 +632,12 @@ export function SeriesDetail({
 					</div>
 				}
 			/>
-			<div
-				ref={setListElement}
-				className="flex flex-col gap-4 px-4 pb-10 md:px-6"
-			>
+			<div className="flex flex-col gap-4 px-4 pb-10 md:px-6">
+				{unplayable === null ? null : (
+					<p className="text-sm text-muted-foreground">
+						{t("videosCardUnsupported", { container: unplayable.container.toUpperCase() })}
+					</p>
+				)}
 				{season === null ? null : (
 					<div className="flex min-h-8 items-center gap-2">
 						{selector === "tabs" ? (
@@ -673,42 +716,45 @@ export function SeriesDetail({
 						) : (
 							<p className="min-w-0 flex-1 text-sm font-medium">{t("playerSeason", { number: season.number })}</p>
 						)}
-						<DropdownMenu>
-							<Tooltip>
-								<TooltipTrigger
-									render={
-										<DropdownMenuTrigger
-											render={
-												<Button
-													variant="ghost"
-													size="icon"
-													aria-label={t("detailSeasonMenu", { number: season.number })}
-												>
-													<MoreHorizontalIcon />
-												</Button>
-											}
-										/>
-									}
-								/>
-								<TooltipContent>{t("detailSeasonMenu", { number: season.number })}</TooltipContent>
-							</Tooltip>
-							<DropdownMenuContent align="end">
-								<DropdownMenuItem
-									onClick={() => {
-										const keys = seasonKeys(season)
+						{title.unsupported ? null : (
+							<DropdownMenu>
+								<Tooltip>
+									<TooltipTrigger
+										render={
+											<DropdownMenuTrigger
+												render={
+													<Button
+														variant="ghost"
+														size="icon"
+														aria-label={t("detailSeasonMenu", { number: season.number })}
+													>
+														<MoreHorizontalIcon />
+													</Button>
+												}
+											/>
+										}
+									/>
+									<TooltipContent>{t("detailSeasonMenu", { number: season.number })}</TooltipContent>
+								</Tooltip>
+								<DropdownMenuContent align="end">
+									<DropdownMenuItem
+										onClick={() => {
+											const keys = seasonKeys(season)
 
-										report(
-											seasonWatched
-												? watchState.markUnwatched({ stableUuids: keys })
-												: watchState.markWatched({ stableUuids: keys })
-										)
-									}}
-								>
-									{seasonWatched ? null : <CheckIcon />}
-									{seasonWatched ? t("detailMarkSeasonUnwatched") : t("detailMarkSeasonWatched")}
-								</DropdownMenuItem>
-							</DropdownMenuContent>
-						</DropdownMenu>
+											holdSeason()
+											report(
+												seasonWatched
+													? watchState.markUnwatched({ stableUuids: keys })
+													: watchState.markWatched({ stableUuids: keys })
+											)
+										}}
+									>
+										{seasonWatched ? null : <CheckIcon />}
+										{seasonWatched ? t("detailMarkSeasonUnwatched") : t("detailMarkSeasonWatched")}
+									</DropdownMenuItem>
+								</DropdownMenuContent>
+							</DropdownMenu>
+						)}
 					</div>
 				)}
 				<Separator />
@@ -724,6 +770,7 @@ export function SeriesDetail({
 							season={listSeason}
 							entries={entries}
 							observer={observer}
+							onMark={holdSeason}
 							onEdit={onEdit}
 						/>
 					</div>
@@ -734,6 +781,7 @@ export function SeriesDetail({
 						season={layout.specials}
 						entries={entries}
 						observer={observer}
+						onMark={holdSeason}
 						onEdit={onEdit}
 					/>
 				) : (
@@ -760,6 +808,7 @@ export function SeriesDetail({
 									season={layout.specials}
 									entries={entries}
 									observer={observer}
+									onMark={holdSeason}
 									onEdit={onEdit}
 								/>
 							) : null}

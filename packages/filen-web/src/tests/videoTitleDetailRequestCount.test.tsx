@@ -166,7 +166,11 @@ function intersect(which: (options: IntersectionObserverInit | undefined) => boo
 }
 
 const isVisibleObserver = (options: IntersectionObserverInit | undefined) => options?.threshold === 0.5
-const isShelfObserver = (options: IntersectionObserverInit | undefined) => options?.rootMargin === "50% 50%"
+// The page's scroller, for whether the shelf is near, and the shelf itself, for which of its stills are.
+const isShelfObserver = (options: IntersectionObserverInit | undefined) =>
+	options?.root instanceof HTMLDivElement && options.rootMargin === "50% 0px"
+const isStillObserver = (options: IntersectionObserverInit | undefined) =>
+	options?.root instanceof HTMLUListElement && options.rootMargin === "0px 50%"
 
 function ref(name: string): VideoFileRef {
 	return { stableUuid: `${name}-s`, uuid: `${name}-u`, name, size: 1_000 }
@@ -345,7 +349,17 @@ describe("title page request counts", () => {
 
 		// The shelf comes near: its stills are looked up (worker calls, local reads), still no listing.
 		act(() => {
+			intersect(isStillObserver)
+		})
+		await flush()
+
+		expect(sdkApi.videoItemArt).not.toHaveBeenCalled()
+
+		act(() => {
 			intersect(isShelfObserver)
+		})
+		act(() => {
+			intersect(isStillObserver)
 		})
 		await flush()
 

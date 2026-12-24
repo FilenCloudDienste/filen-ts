@@ -20,5 +20,5 @@ export function useTitleWatch(detail: VideoTitleDetail) {
 		durationOf: probedDuration
 	})
 
-	return { index, entries: entriesByStableUuid(index), doc: watch.doc }
+	return { index, entries: entriesByStableUuid(index), doc: watch.doc, loaded: watch.loaded }
 }

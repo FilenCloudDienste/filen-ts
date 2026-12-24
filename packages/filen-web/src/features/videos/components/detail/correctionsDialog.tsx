@@ -96,15 +96,48 @@ export function OptionSelect({
 	)
 }
 
+// The series to pick from. The one the item has now (`current`, a key) may not be listed: merged into another, hidden,
+// or left without episodes. On a series' page that page's series stands for it, named once; elsewhere nothing knows
+// its title. An entry keeps `current` as its value, so leaving it as it is stores nothing.
+function seriesChoices({
+	series,
+	pageSeries,
+	current,
+	unknown
+}: {
+	series: readonly SeriesChoice[] | null
+	pageSeries: SeriesChoice | null | undefined
+	current: string
+	unknown: string
+}): Option[] {
+	if (series === null) {
+		return []
+	}
+
+	const options = series.map(item => ({ value: `d:${item.id}`, label: item.title }))
+
+	if (current === NEW_SERIES || options.some(option => option.value === current)) {
+		return options
+	}
+
+	const entry = { value: current, label: pageSeries?.title ?? unknown }
+	const listed = pageSeries ? options.findIndex(option => option.value === `d:${pageSeries.id}`) : -1
+
+	return listed === -1 ? [entry, ...options] : options.with(listed, entry)
+}
+
 export function CorrectionsDialog({
 	subject,
 	series,
+	pageSeries,
 	onClose,
 	onMoved
 }: {
 	subject: CorrectionSubject
-	// Series an item can join or a series can be merged into.
-	series: readonly SeriesChoice[]
+	// Series an item can join or a series can be merged into; null until they are known.
+	series: readonly SeriesChoice[] | null
+	// The series whose page the dialog is on, which its episodes are shown in.
+	pageSeries?: SeriesChoice | null
 	onClose: () => void
 	// The subject is shown as another title now (`id`): the page follows it.
 	onMoved: (id: string) => void
@@ -128,6 +161,7 @@ export function CorrectionsDialog({
 	const isSeries = subject.original.kind === "series"
 	const isEpisode = subject.original.kind === "episode"
 	const [draft, setDraft] = useState<CorrectionDraft>(() => draftFor(subject, current))
+	const [initialSeries] = useState(draft.series)
 	const [mergeTarget, setMergeTarget] = useState<string>("")
 	const [pending, setPending] = useState(false)
 	// Problems show once a save was tried, not while the fields are still being filled in.
@@ -136,16 +170,23 @@ export function CorrectionsDialog({
 	const shown = attempted ? errors : []
 	const episodeInvalid = shown.includes("season") || shown.includes("episode")
 	const episodeErrorId = `${ids.episode}-error`
-	const others = series.filter(item => !isSeries || item.id !== subject.seriesId)
+	const others = (series ?? []).filter(item => !isSeries || item.id !== subject.seriesId)
 	const kindOptions: Option[] = [
 		{ value: "movie", label: t("detailKindMovie") },
 		{ value: "episode", label: t("detailKindEpisode") },
 		{ value: "other", label: t("detailKindOther") }
 	]
-	const seriesOptions: Option[] = [
-		...(isEpisode ? [] : [{ value: NEW_SERIES, label: t("detailNewSeries", { title: subject.original.title }) }]),
-		...series.map(item => ({ value: `d:${item.id}`, label: item.title }))
-	]
+	const seriesOptions = seriesChoices({
+		series,
+		pageSeries,
+		current: initialSeries,
+		unknown: t("detailMergeChoose")
+	})
+
+	if (!isEpisode) {
+		seriesOptions.unshift({ value: NEW_SERIES, label: t("detailNewSeries", { title: subject.original.title }) })
+	}
+
 	const mergeOptions: Option[] = others.map(item => ({ value: item.id, label: item.title }))
 	const splittable = isSeries && canSplit({ doc, subject })
 
