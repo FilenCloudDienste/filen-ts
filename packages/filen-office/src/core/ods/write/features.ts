@@ -199,8 +199,9 @@ function readLinks(
 const IN_PLACE = (row: number, col: number): readonly [number, number] => [row, col]
 
 // A place in the workbook ("Sheet 2!A1", a name) as LibreOffice writes it after "#" ("Sheet 2.A1").
+// A place whose cells were deleted ("Sheet 2!#REF!") keeps its error whole ("Sheet 2.#REF!").
 function placeHref(location: string): string {
-	const bang = location.lastIndexOf("!")
+	const bang = /(?:^|!)#REF!$/.test(location) ? location.length - "!#REF!".length : location.lastIndexOf("!")
 
 	if (bang < 0) return encodeURI(location)
 

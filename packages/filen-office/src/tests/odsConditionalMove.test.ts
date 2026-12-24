@@ -301,3 +301,42 @@ describe("ODS conditional formats moved with the cells", () => {
 		session.close()
 	})
 })
+
+describe("ODS cells shifted, then rows deleted above them", () => {
+	const text = (value: string): string => `<table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell>`
+	const filled = 'table:style-name="ceA" table:number-columns-repeated="2"/></table:table-row>'
+	const parts: OdsParts = {
+		automatic:
+			'<style:style style:name="ceA" style:family="table-cell" style:parent-style-name="Default"><style:table-cell-properties fo:background-color="#ff0000"/></style:style>',
+		body: table(
+			"S",
+			Array.from({ length: 6 }, (_, k) => `<table:table-row>${text(`r${k}`)}${text("x")}</table:table-row>`).join("") +
+				`<table:table-row table:number-rows-repeated="8"><table:table-cell ${filled}<table:table-row>${text("end")}</table:table-row>`
+		)
+	}
+
+	for (const axis of ["rows", "cols"] as const)
+		for (const [at, count] of [
+			[1, 1],
+			[1, 3],
+			[4, 4]
+		] as const)
+			it(`writes the formats where they are now (${axis}, ${count} deleted at ${at})`, async () => {
+				const { session, sheet } = await open(parts)
+
+				await ok(session, {
+					type: "cells.shift",
+					sheet,
+					range: { startRow: 6, startCol: 0, endRow: 6, endCol: 0 },
+					edit: "insert",
+					axis
+				})
+				await ok(session, { type: "axis.delete", sheet, axis: "rows", at, count })
+				// The whole file's proof (odsProof.whole) compares every format.
+				expect(await saved(session)).toContain("end")
+
+				await session.undo()
+				await saved(session)
+				session.close()
+			})
+})

@@ -263,12 +263,14 @@ function linkTarget(href: string): { location: string } | { external: string } |
 			return undefined
 		}
 
-		// "#Sheet2.A1" and "#Sheet2!A1" name a cell; anything else is a name or a range of the workbook.
+		// "#Sheet2.A1" and "#Sheet2!A1" name a cell, "#Sheet2.#REF!" a deleted one; anything else is a name or a range
+		// of the workbook.
 		const dot = place.lastIndexOf(".")
 		const bang = place.lastIndexOf("!")
+		const dead = dot > 0 && place.slice(dot + 1) === "#REF!"
 
-		if (bang > 0) return { location: place }
-		if (dot > 0 && /^\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?$/.test(place.slice(dot + 1))) {
+		if (bang > 0 && !dead) return { location: place }
+		if (dead || (dot > 0 && /^\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?$/.test(place.slice(dot + 1)))) {
 			const sheet = place
 				.slice(0, dot)
 				.replace(/^\$/, "")

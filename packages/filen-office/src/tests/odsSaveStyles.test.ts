@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { strFromU8, unzipSync } from "fflate"
 import type { SheetCommand } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
-import { odsBytes, odsContent, table, type OdsParts } from "./odsFixtures"
+import { ODS_NS, odsBytes, odsContent, table, type OdsParts } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 
 // The automatic styles an ODS save adds: only those the content names, the same ones again on the next save of the
@@ -275,4 +275,32 @@ describe("the names of the automatic styles an ODS save adds", () => {
 		expect(undefinedNames(saved.bytes)).toEqual([])
 		expect(tried).toBeLessThan(count * 100)
 	})
+})
+
+describe("a sheet's style with attributes of a namespace not read", () => {
+	const foreign = (style: string, properties: string): Uint8Array =>
+		odsBytes({
+			namespaces: `${ODS_NS} xmlns:gnm="http://www.gnumeric.org/odf-extension/1.0"`,
+			automatic: `<style:style style:name="ta1" style:family="table"${style}><style:table-properties table:display="true" style:writing-mode="lr-tb"${properties}/></style:style>`,
+			body: table("One", ROWS, "", ' table:style-name="ta1"') + table("Two", ROWS)
+		})
+
+	for (const [place, bytes] of [
+		["its properties", foreign("", ' gnm:display-formulas="false"')],
+		["the style", foreign(' gnm:kept="1"', "")]
+	] as const)
+		it(`is written again without those on ${place}`, async () => {
+			const coloured = odsContent(await save(bytes, sheet => [{ type: "sheet.tabColor", sheet, color: 0xff0000 }]))
+
+			expect(coloured).toContain('table:tab-color="#ff0000"')
+			expect(coloured).not.toContain("{http")
+
+			const { session, sheet } = await open(await save(bytes, first => [{ type: "sheet.state", sheet: first, state: "hidden" }]))
+
+			expect((await session.command(set(sheet, 0, 0, "9"))).ok).toBe(true)
+			expect(odsContent(await save(bytes, first => [{ type: "sheet.state", sheet: first, state: "hidden" }]))).toContain(
+				'table:display="false"'
+			)
+			session.close()
+		})
 })

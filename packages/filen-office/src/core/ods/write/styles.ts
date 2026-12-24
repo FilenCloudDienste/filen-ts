@@ -71,8 +71,10 @@ function border(line: SheetBorderLine | undefined): string {
 
 type Attributes = readonly (readonly [string, string | undefined])[]
 
+// The attributes written: those with a value, less a source's in a namespace not read ("{uri}local"), which the
+// writer has no prefix for.
 function present(list: Attributes): (readonly [string, string])[] {
-	return list.filter((entry): entry is readonly [string, string] => entry[1] !== undefined)
+	return list.filter((entry): entry is readonly [string, string] => entry[1] !== undefined && !entry[0].startsWith("{"))
 }
 
 function attributes(list: Attributes): string {

@@ -305,6 +305,8 @@ function spanGate(document: XlsxDocument, source: OdsSource, writer: ContentWrit
 		if (table === undefined || tableWriter === undefined || model === null) return false
 		if (table.rows > 0 && tableWriter.sourceRowsSeen === 0) return false
 		if (tableWriter.spanRows?.length === 0 && hasMarkedRows(model)) return false
+		// A changed merge or other feature on a row that was not written again.
+		if (!tableWriter.featuresSpanned) return false
 
 		const features = tableWriter.features
 

@@ -90,7 +90,13 @@ export class OdsSheet extends XlsxSheet {
 	shiftSource(shift: AxisShift): { readonly apply: () => void; readonly revert: () => void } | null {
 		const before = { rowAxis: this.rowAxis, colAxis: this.colAxis, movedFrom: this.movedFrom }
 		const band = shift.band
-		const moved = band === undefined ? this.movedFrom : Math.min(this.movedFrom, shift.axis === "rows" ? shift.at : band.start)
+		let moved = this.movedFrom
+
+		if (band !== undefined) moved = Math.min(moved, shift.axis === "rows" ? shift.at : band.start)
+		// Rows deleted above take those rows up with them.
+		else if (shift.axis === "rows" && shift.type === "delete" && shift.at < moved && moved < SHEET_MAX_ROWS)
+			moved = Math.max(shift.at, moved - shift.count)
+
 		const after = {
 			rowAxis: this.rowAxis.shifted(shift, "rows", SHEET_MAX_ROWS),
 			colAxis: this.colAxis.shifted(shift, "cols", SHEET_MAX_COLS),

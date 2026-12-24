@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
+import { odsProof } from "../core/ods/write/save"
 import type { SheetCommand } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { ODS_NS, odsBytes, odsContent, odsDocument, shownRows, table, type OdsParts } from "./odsFixtures"
@@ -546,5 +547,198 @@ describe("an ODS save of a block of linked cells", () => {
 		expect(links).toEqual([url, url, null, null, url, url, url, url])
 		back.session.close()
 		session.close()
+	})
+})
+
+describe("an ODS save of an edit inside a repeated run of empty rows", () => {
+	const style = (name: string, height: string): string =>
+		`<style:style style:name="${name}" style:family="table-row"><style:table-row-properties style:row-height="${height}" style:use-optimal-row-height="true"/></style:style>`
+	const end = (label: string): string =>
+		`<table:table-row table:style-name="ro1"><table:table-cell office:value-type="string"><text:p>${label}</text:p></table:table-cell><table:table-cell/></table:table-row>`
+	const empty = (attributes: string): string =>
+		`<table:table-row ${attributes}><table:table-cell table:number-columns-repeated="2"/></table:table-row>`
+	// Rows 2 to 11 are one element, of a height or a visibility the rest of the sheet does not have.
+	const parts = (run: string): OdsParts => ({
+		automatic: style("ro1", "0.2in") + style("ro2", "0.35in"),
+		body: table(
+			"One",
+			end("first") +
+				empty(`${run} table:number-rows-repeated="10"`) +
+				end("last") +
+				empty('table:style-name="ro1" table:number-rows-repeated="1000"')
+		)
+	})
+	const rule = {
+		type: "whole",
+		operator: "between",
+		value1: "1",
+		value2: "5",
+		allowBlank: true,
+		inCellDropdown: true,
+		showInputMessage: false,
+		promptTitle: "",
+		prompt: "",
+		showErrorMessage: true,
+		errorStyle: "stop",
+		errorTitle: "",
+		error: ""
+	} as const
+	const range = (row: number) => ({ startRow: row, startCol: 0, endRow: row, endCol: 1 })
+	type Session = Awaited<ReturnType<typeof open>>["session"]
+	// Each row's size and flags, however the runs holding them are cut.
+	const heights = async (session: Session, sheet: number): Promise<(readonly [number, number])[]> => {
+		const { rows: axis } = await session.layout(sheet)
+		const out = Array.from({ length: 14 }, (): readonly [number, number] => [axis.defaultSize, 0])
+
+		axis.indices.forEach((first, k) => {
+			for (let row = first; row < Math.min(out.length, first + (axis.counts?.[k] ?? 1)); row++)
+				out[row] = [axis.sizes[k] ?? 0, axis.flags[k] ?? 0]
+		})
+
+		return out
+	}
+	const edits: readonly (readonly [
+		string,
+		(sheet: number, row: number) => SheetCommand,
+		(session: Session, sheet: number, row: number) => Promise<unknown>,
+		(row: number) => unknown
+	])[] = [
+		[
+			"note",
+			(sheet, row) => ({ type: "note.set", sheet, row, col: 0, text: "A note" }),
+			async (session, sheet, row) => (await session.query("note.get", { sheet, row, col: 0 }))?.text,
+			() => "A note"
+		],
+		[
+			"validation",
+			(sheet, row) => ({ type: "validation.set", sheet, ranges: [range(row)], rule }),
+			async (session, sheet, row) => (await session.query("validation.rule", { sheet, row, col: 1 }))?.value2,
+			() => "5"
+		],
+		[
+			"link",
+			(sheet, row) => ({
+				type: "link.set",
+				sheet,
+				ranges: [{ ...range(row), endCol: 0 }],
+				target: { url: "https://example.com/" },
+				text: "x"
+			}),
+			async (session, sheet, row) => (await session.query("link.get", { sheet, row, col: 0 }))?.url,
+			() => "https://example.com/"
+		],
+		[
+			"merge",
+			(sheet, row) => ({ type: "merge.cells", sheet, ranges: [range(row)], mode: "merge" }),
+			async (session, sheet) => [...(await session.layout(sheet)).merges],
+			row => [row, 0, row, 1]
+		]
+	]
+
+	for (const [kind, run] of [
+		["taller", 'table:style-name="ro2"'],
+		["hidden", 'table:style-name="ro1" table:visibility="collapse"']
+	] as const)
+		for (const [name, edit, read, expected] of edits)
+			it(`keeps a ${name} on a middle and the last row of a ${kind} run`, async () => {
+				for (const whole of [false, true])
+					for (const row of [5, 10]) {
+						const { session, sheet } = await open(parts(run))
+
+						expect((await session.command(edit(sheet, row))).ok).toBe(true)
+
+						odsProof.whole = whole
+
+						const written = await saved(session).finally(() => {
+							odsProof.whole = false
+						})
+						const back = await open(written)
+
+						expect(await heights(back.session, back.sheet)).toEqual(await heights(session, sheet))
+						expect(await read(back.session, back.sheet, row)).toEqual(expected(row))
+						back.session.close()
+						session.close()
+					}
+			})
+})
+
+describe("an ODS save of a link whose target is deleted", () => {
+	const link = (href: string): string =>
+		table(
+			"A",
+			`<table:table-row><table:table-cell office:value-type="string"><text:p><text:a xlink:href="${href}" xlink:type="simple">go</text:a></text:p></table:table-cell></table:table-row>`
+		)
+	const target = (name: string): string =>
+		table(
+			name,
+			["1", "2", "3"]
+				.map(
+					value =>
+						`<table:table-row><table:table-cell office:value-type="string"><text:p>${value}</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>q</text:p></table:table-cell></table:table-row>`
+				)
+				.join("")
+		)
+	const rowsDeleted =
+		(count: number) =>
+		(sheet: number): SheetCommand => ({ type: "axis.delete", sheet, axis: "rows", at: 0, count })
+	const columnDeleted = (sheet: number): SheetCommand => ({ type: "axis.delete", sheet, axis: "cols", at: 0, count: 1 })
+	const cellDeleted = (sheet: number): SheetCommand => ({
+		type: "cells.shift",
+		sheet,
+		range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+		edit: "delete",
+		axis: "rows"
+	})
+
+	async function savedLink(href: string, name: string, edits: (first: number, second: number) => readonly SheetCommand[]) {
+		const { session, sheet } = await open({ body: link(href) + target(name) })
+
+		for (const edit of edits(sheet, sheet + 1)) expect((await session.command(edit)).ok).toBe(true)
+
+		const written = await saved(session)
+		const back = await open(written)
+		const read = await back.session.query("link.get", { sheet: back.sheet, row: 0, col: 0 })
+
+		// What was read back takes a further edit and saves again.
+		expect((await back.session.command(set(back.sheet, 0, 1, "more"))).ok).toBe(true)
+
+		const again = odsContent(await saved(back.session))
+
+		back.session.close()
+		session.close()
+
+		return { hrefs: [odsContent(written), again].map(xml => /xlink:href="([^"]*)"/.exec(xml)?.[1]), location: read?.location }
+	}
+
+	for (const [label, href, name, edit, written, location] of [
+		["row", "#B.A1", "B", rowsDeleted(1), "#B.#REF!", "'B'!#REF!"],
+		["column", "#B.A1", "B", columnDeleted, "#B.#REF!", "'B'!#REF!"],
+		["cell", "#B.A1", "B", cellDeleted, "#B.#REF!", "'B'!#REF!"],
+		["whole range", "#B.A1:B2", "B", rowsDeleted(2), "#B.#REF!", "'B'!#REF!"],
+		["row on a sheet of a quoted name", "#'My B'.A1", "My B", rowsDeleted(1), "#My%20B.#REF!", "'My B'!#REF!"]
+	] as const)
+		it(`writes the dead place of a deleted ${label} and reads it back`, async () => {
+			const found = await savedLink(href, name, (_first, second) => [edit(second)])
+
+			expect(found.hrefs).toEqual([written, written])
+			expect(found.location).toBe(location)
+		})
+
+	it("keeps a dead place the file already holds when its cell is written again", async () => {
+		for (const href of ["#B.#REF!", "##REF!"]) {
+			const found = await savedLink(href, "B", first => [
+				{ type: "note.set", sheet: first, row: 0, col: 0, text: "A note" },
+				{ type: "axis.insert", sheet: first, axis: "cols", at: 1, count: 1 }
+			])
+
+			expect(found.hrefs).toEqual([href, href])
+		}
+	})
+
+	it("saves once the sheet of a dead place is deleted too", async () => {
+		const found = await savedLink("#B.A1", "B", (_first, second) => [rowsDeleted(1)(second), { type: "sheet.delete", sheet: second }])
+
+		expect(found.hrefs).toEqual(["##REF.#REF!", "##REF.#REF!"])
+		expect(found.location).toBe("'#REF'!#REF!")
 	})
 })

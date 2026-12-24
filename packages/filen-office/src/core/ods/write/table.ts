@@ -633,6 +633,15 @@ export class TableWriter {
 		return sortedIn(this.featureRowsSorted, from, to)
 	}
 
+	// Whether spanRows holds every row of features: the save's proof of the rows written alone sees each change.
+	get featuresSpanned(): boolean {
+		let held = 0
+
+		for (const { target, count } of this.spanRows ?? []) held += this.featureRowsIn(target, target + count).length
+
+		return held === this.features.rows.size
+	}
+
 	private sourceProps(tag: Uint8Array, outline: number): SourceRowProps {
 		const attributes = tagAttributes(tag)
 		const style = this.context.cellStyles.row(attributes.get("table:style-name"))
@@ -851,7 +860,8 @@ export class TableWriter {
 					add({ kind: "rewrite", target: next, count: 1 })
 					row = next + 1
 				} else if (nextRun !== undefined && this.view.storeRowsIn(next, next + 1).length === 0) {
-					plain(Math.min(stop, nextRun.last + 1))
+					// Left to the next one's plain(): rows inside the run may be special too.
+					continue
 				} else {
 					if (this.sameProps(props, next)) add({ kind: "copy", count: 1 })
 					else add({ kind: "props", count: 1, first: next, props: this.view.rowProps(next) })
