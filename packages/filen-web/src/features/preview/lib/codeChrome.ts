@@ -51,7 +51,7 @@ export const CODE_INDENTS: readonly CodeIndent[] = ["tabs", 2, 4, 8]
 const INDENT_PROBE_LINES = 2000
 
 // How the file indents: tabs when more indented lines start with one, else the most common step between the
-// indents of neighbouring lines (2 when nothing tells).
+// indents of neighbouring lines (2 when nothing tells). One space aligns a block comment's lines: not an indent.
 export function detectIndent(text: string): CodeIndent {
 	let tabs = 0
 	let spaces = 0
@@ -79,7 +79,7 @@ export function detectIndent(text: string): CodeIndent {
 
 			// Blank lines say nothing.
 			if (start + width < end && text.charCodeAt(start + width) !== 13) {
-				if (width > 0) {
+				if (width > 1) {
 					spaces++
 				}
 

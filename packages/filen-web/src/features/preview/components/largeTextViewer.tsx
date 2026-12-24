@@ -165,7 +165,7 @@ function LargeTextReader({ reading, alt, publishes }: { reading: TextPagerReadin
 
 		// The first match at or after the view's top is shown as soon as the search reaches it.
 		let shown = false
-		const from = position.get()
+		const from = position.top()
 		const id = startScan("search")
 		// A report that arrives after the result would put back an earlier count.
 		const progress = settleGuard((at: number, count: number, first: number) => {
@@ -174,12 +174,15 @@ function LargeTextReader({ reading, alt, publishes }: { reading: TextPagerReadin
 			}
 
 			scanned(id, at)
-			setFind(previous => ({ ...previous, count, active: !shown && first !== -1 ? first : previous.active }))
 
-			if (!shown && first !== -1) {
-				shown = true
-				showMatch(first, seq)
-			}
+			// Settled before the update is queued: its updater may run only after `shown` is set.
+			const landed = !shown && first !== -1
+
+			if (landed) shown = true
+
+			setFind(previous => ({ ...previous, count, active: landed ? first : previous.active }))
+
+			if (landed) showMatch(first, seq)
 		})
 
 		void pager

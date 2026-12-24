@@ -236,6 +236,122 @@ describe("LargeTextRows", () => {
 		expect(position.get()).toBeGreaterThan(released)
 	})
 
+	it("stays put while two fingers move, and does not fling when they lift", async () => {
+		const position = positionStore()
+
+		render(
+			<LargeTextRows
+				reading={reading()}
+				alt="big.log"
+				fontSize={13}
+				pattern={null}
+				jump={null}
+				linesVersion={0}
+				position={position}
+			/>
+		)
+
+		const scroller = screen.getByRole("document", { name: "big.log" })
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		const first = { pointerType: "touch", pointerId: 1, isPrimary: true }
+		const second = { pointerType: "touch", pointerId: 2, isPrimary: false }
+		const before = position.get()
+
+		fireEvent.pointerDown(scroller, { ...first, clientY: 500 })
+		fireEvent.pointerDown(scroller, { ...second, clientY: 200 })
+
+		for (let step = 1; step <= 5; step++) {
+			fireEvent.pointerMove(scroller, { ...first, clientY: 500 - step * 4 })
+			fireEvent.pointerMove(scroller, { ...second, clientY: 200 - step * 4 })
+			expect(position.get()).toBe(before)
+		}
+
+		fireEvent.pointerUp(scroller, { ...first, clientY: 480 })
+		fireEvent.pointerUp(scroller, { ...second, clientY: 180 })
+		await act(async () => {
+			await new Promise(resolve => setTimeout(resolve, 100))
+		})
+		expect(position.get()).toBe(before)
+	})
+
+	it("follows a new touch only, also after one whose end it never saw", async () => {
+		const position = positionStore()
+
+		render(
+			<LargeTextRows
+				reading={reading()}
+				alt="big.log"
+				fontSize={13}
+				pattern={null}
+				jump={null}
+				linesVersion={0}
+				position={position}
+			/>
+		)
+
+		const scroller = screen.getByRole("document", { name: "big.log" })
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		const lost = { pointerType: "touch", pointerId: 1, isPrimary: true }
+		const next = { pointerType: "touch", pointerId: 2, isPrimary: true }
+		const before = position.get()
+
+		fireEvent.pointerDown(scroller, { ...lost, clientY: 100 })
+		fireEvent.pointerDown(scroller, { ...next, clientY: 500 })
+		fireEvent.pointerMove(scroller, { ...next, clientY: 460 })
+		// Two rows of 20 px.
+		expect(position.get()).toBe(before + 400)
+
+		// Neither moves nor ends the other touch's drag.
+		fireEvent.pointerMove(scroller, { ...lost, clientY: 0 })
+		fireEvent.pointerUp(scroller, { ...lost, clientY: 0 })
+		fireEvent.pointerCancel(scroller, { ...lost, clientY: 0 })
+		expect(position.get()).toBe(before + 400)
+
+		fireEvent.pointerMove(scroller, { ...next, clientY: 440 })
+		expect(position.get()).toBe(before + 600)
+	})
+
+	it("undoes a vertical scroll of its own box, keeping the rows and the sideways scroll", async () => {
+		const position = positionStore()
+
+		render(
+			<LargeTextRows
+				reading={reading()}
+				alt="big.log"
+				fontSize={13}
+				pattern={null}
+				jump={null}
+				linesVersion={0}
+				position={position}
+			/>
+		)
+
+		const scroller = screen.getByRole("document", { name: "big.log" })
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		const before = position.get()
+		const shown = scroller.textContent
+
+		scroller.scrollLeft = 30
+		scroller.scrollTop = 40
+		fireEvent.scroll(scroller)
+		expect(scroller.scrollTop).toBe(0)
+		expect(scroller.scrollLeft).toBe(30)
+		expect(position.get()).toBe(before)
+		expect(scroller.textContent).toBe(shown)
+	})
+
 	it("asks for rows above and below the view a scrollbar drag lands on, after a locate overtook the one before", async () => {
 		// Ten rows from the located offset: neither file end is held, so the view wants rows either side.
 		const rowsAt = (offset: number): PagerRowView[] =>

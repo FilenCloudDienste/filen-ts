@@ -125,6 +125,7 @@ beforeAll(async () => {
 
 afterEach(() => {
 	cleanup()
+	vi.restoreAllMocks()
 	scans.count = Promise.withResolvers()
 	scans.lineStart = Promise.withResolvers()
 	scans.search = Promise.withResolvers()
@@ -276,6 +277,53 @@ describe("LargeTextViewer", () => {
 		})
 		expect(screen.getByText("1/4")).toBeTruthy()
 		expect(screen.queryByText(/^Searching/)).toBeNull()
+	})
+
+	it("counts from the match its search jumped to while still reading", async () => {
+		const match = vi.spyOn(remote, "match")
+
+		await renderViewer()
+		await screen.findByText("first line")
+		fireEvent.click(screen.getByRole("button", { name: "Find" }))
+		fireEvent.change(await screen.findByRole("searchbox", { name: "Find" }), { target: { value: "line" } })
+		await screen.findByText(/^Searching/, undefined, { timeout: 2000 })
+
+		await act(async () => {
+			scans.searchProgress?.(MIB, 3, 2)
+			await Promise.resolve()
+		})
+		expect(screen.getByText("3/3+")).toBeTruthy()
+
+		await act(async () => {
+			scans.search.resolve({ lines: 2, complete: true, frontier: 100, end: "done", count: 5, first: 2 })
+			await Promise.resolve()
+		})
+		expect(await screen.findByText("3/5")).toBeTruthy()
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: "Next match" }))
+			await Promise.resolve()
+		})
+		expect(screen.getByText("4/5")).toBeTruthy()
+		expect(match.mock.calls).toEqual([[2], [3]])
+	})
+
+	it("searches from the first row shown while the file's end shows", async () => {
+		const top = SIZE - 23
+		const search = vi.spyOn(remote, "search")
+
+		vi.spyOn(remote, "locate").mockResolvedValue({
+			rows: [row(top, "first line", null), row(top + 11, "second line", null)],
+			focus: 0,
+			column: 0
+		})
+		await renderViewer()
+		expect(await screen.findByText("100%")).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("button", { name: "Find" }))
+		fireEvent.change(await screen.findByRole("searchbox", { name: "Find" }), { target: { value: "line" } })
+		await screen.findByText(/^Searching/, undefined, { timeout: 2000 })
+		expect(search).toHaveBeenCalledWith("line", false, top, expect.anything())
 	})
 
 	it("guesses a legacy file's encoding once, from the first block's copy", async () => {

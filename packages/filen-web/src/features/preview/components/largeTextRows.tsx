@@ -7,7 +7,8 @@ import {
 	useSyncExternalStore,
 	type KeyboardEvent,
 	type PointerEvent,
-	type ReactNode
+	type ReactNode,
+	type UIEvent
 } from "react"
 import { useTranslation } from "react-i18next"
 import type { TextPagerReading } from "@/features/preview/hooks/useTextPagerSession"
@@ -135,8 +136,8 @@ export function LargeTextRows({
 	const fetching = useRef<{ before: number | null; after: number | null }>({ before: null, after: null })
 	// A scrollbar drag asks for one position at a time; the latest asked meanwhile follows.
 	const seeking = useRef<{ busy: boolean; next: number | null }>({ busy: false, next: null })
-	// A touch drag's last point and its speed, then the fling it leaves behind.
-	const touch = useRef<{ y: number; time: number; speed: number } | null>(null)
+	// A touch drag's pointer, last point and speed, then the fling it leaves behind.
+	const touch = useRef<{ id: number; y: number; time: number; speed: number } | null>(null)
 	const fling = useRef<number | null>(null)
 	const scrollerId = useId()
 	const grab = useRef<number | null>(null)
@@ -297,7 +298,7 @@ export function LargeTextRows({
 	const publish = useEffectEvent((current: ViewState) => {
 		const first = current.rows[current.top]
 
-		if (first !== undefined) position.set(showsEnd(current, bounds) ? size : first.start)
+		if (first !== undefined) position.set(showsEnd(current, bounds) ? size : first.start, first.start)
 	})
 
 	useEffect(() => {
@@ -437,20 +438,30 @@ export function LargeTextRows({
 
 		if (event.type === "pointerdown") {
 			stopFling()
-			touch.current = { y: event.clientY, time: now, speed: 0 }
-		} else if (event.type === "pointermove" && last !== null) {
+			// A second finger ends the drag: two of them (a pinch) scroll nothing. A primary touch is the only one down, so
+			// a drag still held then is one whose end was never seen.
+			touch.current = last === null || event.isPrimary ? { id: event.pointerId, y: event.clientY, time: now, speed: 0 } : null
+		} else if (last?.id !== event.pointerId) {
+			return
+		} else if (event.type === "pointermove") {
 			const delta = last.y - event.clientY
 			const elapsed = Math.max(1, now - last.time)
 
 			scrollBy(delta)
 			// Smoothed over the last moves, so one jittery sample does not set the fling.
-			touch.current = { y: event.clientY, time: now, speed: last.speed * 0.2 + (delta / elapsed) * 0.8 }
+			touch.current = { id: last.id, y: event.clientY, time: now, speed: last.speed * 0.2 + (delta / elapsed) * 0.8 }
 		} else {
 			touch.current = null
 
 			// A drag that ended moving flings; one that paused first does not.
-			if (event.type === "pointerup" && last !== null && now - last.time < 100) startFling(last.speed)
+			if (event.type === "pointerup" && now - last.time < 100) startFling(last.speed)
 		}
+	}
+
+	// The rows scroll by `view` only, but WebKit scrolls the box itself when a mouse drag leaves it, hiding its first
+	// rows. Undone, not turned into scrolling: a held drag would run on and drop the rows a selection started in.
+	const onScroll = (event: UIEvent<HTMLDivElement>): void => {
+		if (event.currentTarget.scrollTop !== 0) event.currentTarget.scrollTop = 0
 	}
 
 	const fraction = drag ?? (size === 0 ? 0 : Math.min(1, at / size))
@@ -527,6 +538,7 @@ export function LargeTextRows({
 				onPointerMove={onTouch}
 				onPointerUp={onTouch}
 				onPointerCancel={onTouch}
+				onScroll={onScroll}
 			>
 				<div
 					className="w-max min-w-full"

@@ -126,20 +126,26 @@ export function nextLine(row: WindowRow): number | null {
 	return row.line === null ? null : row.line + (row.breaks ? 1 : 0)
 }
 
-// The view's position for the status (its first row's offset, the file's size once its end shows).
+// The view's position for the status (its first row's offset, the file's size once its end shows), and the first row's
+// offset itself, which nothing renders from: a change of it alone tells no listener.
 export interface PositionStore {
 	readonly get: () => number
-	readonly set: (offset: number) => void
+	readonly top: () => number
+	readonly set: (offset: number, top?: number) => void
 	readonly subscribe: (listener: () => void) => () => void
 }
 
 export function positionStore(): PositionStore {
 	let value = 0
+	let first = 0
 	const listeners = new Set<() => void>()
 
 	return {
 		get: () => value,
-		set: offset => {
+		top: () => first,
+		set: (offset, top = offset) => {
+			first = top
+
 			if (offset !== value) {
 				value = offset
 

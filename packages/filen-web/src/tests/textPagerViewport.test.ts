@@ -115,6 +115,23 @@ describe("textPager viewport", () => {
 		expect([calls, store.get()]).toEqual([1, 20])
 	})
 
+	it("keeps the top row's offset without telling its listeners", () => {
+		const store = positionStore()
+		let calls = 0
+
+		store.subscribe(() => {
+			calls++
+		})
+		store.set(100, 60)
+		expect([calls, store.get(), store.top()]).toEqual([1, 100, 60])
+
+		store.set(100, 70)
+		expect([calls, store.get(), store.top()]).toEqual([1, 100, 70])
+
+		store.set(50)
+		expect([calls, store.get(), store.top()]).toEqual([2, 50, 50])
+	})
+
 	it("numbers rows from the first one's line, within the counted prefix only, keeping the rows", () => {
 		const held = [
 			{ start: 0, end: 10, breaks: false, line: null },
