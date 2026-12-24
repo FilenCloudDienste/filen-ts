@@ -110,4 +110,21 @@ describe("told failures", () => {
 
 		expect(downloadBlob).toHaveBeenCalledWith("b.txt", expect.any(Blob))
 	})
+
+	it("tells the attachments written directly in one page apart", async () => {
+		const at = (inline: number) => ({ kind: "annotation", ref: { page: 0, id: 0 }, inline }) as const
+		const call = (op: string) =>
+			Promise.resolve(
+				op === "attachment"
+					? new Uint8Array([1])
+					: [
+							{ source: at(0), name: "a.txt", size: 1 },
+							{ source: at(1), name: "b.txt", size: 1 }
+						]
+			)
+
+		await downloadAttachmentTold({ engine: { call } } as unknown as PdfEditSessionModel, at(1), WORDS)
+
+		expect(downloadBlob).toHaveBeenCalledWith("b.txt", expect.any(Blob))
+	})
 })

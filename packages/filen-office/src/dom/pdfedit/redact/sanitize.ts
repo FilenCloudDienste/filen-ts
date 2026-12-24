@@ -1,4 +1,5 @@
 import type * as Mupdf from "mupdf"
+import { referenceAnnotations } from "../annotations/shared"
 import { removeHiddenContent, type OcVisibility } from "./content"
 
 // Sanitize, the optional last step of applying redactions (one journal operation): the document information
@@ -192,6 +193,8 @@ export function sanitizeForRedaction(document: Mupdf.PDFDocument): number[] {
 	const done = new Set<number>()
 
 	for (let index = 0; index < document.countPages(); index++) {
+		referenceAnnotations(document, index)
+
 		const page = document.loadPage(index)
 		let changed = removeHiddenContent(document, page, visible, done)
 

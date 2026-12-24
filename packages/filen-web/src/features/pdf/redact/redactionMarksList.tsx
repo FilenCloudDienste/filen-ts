@@ -6,6 +6,7 @@ import { XIcon } from "lucide-react"
 import type { RedactionMark } from "@filen/office/core/pdfedit/redactVerify"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { EXPLAINED_DISABLED_CLASS } from "@/components/ui/tooltipIconButton"
 import { markLabel } from "@/features/pdf/redact/redaction.logic"
 
 // "Marked for redaction (n)": every pending mark in document order, each removable with ✕ (nothing is redacted until
@@ -114,7 +115,12 @@ function MarkRows({
 		getScrollElement: () => scrollElement,
 		estimateSize: () => MARK_ROW_HEIGHT,
 		overscan: OVERSCAN,
-		getItemKey: index => marks[index]?.id ?? index
+		getItemKey: index => {
+			const id = marks[index]?.id ?? 0
+
+			// A mark written directly in its page has no object number (0).
+			return id === 0 ? -1 - index : id
+		}
 	})
 
 	// The ✕ of the mark now at `index`, once the virtualizer has its row mounted.
@@ -190,7 +196,9 @@ function MarkRows({
 											size="icon-sm"
 											data-mark-remove=""
 											aria-label={removeLabel}
-											disabled={disabled === true}
+											className={EXPLAINED_DISABLED_CLASS}
+											disabled={disabled === true || mark.id === 0}
+											focusableWhenDisabled={mark.id === 0}
 											onClick={() => {
 												removal.note({ id: mark.id, index })
 												onRemove(mark)

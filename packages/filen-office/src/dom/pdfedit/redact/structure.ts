@@ -28,6 +28,9 @@ export function numberTreeGet(node: Mupdf.PDFObject, key: number, depth = 0): Mu
 
 	for (let index = 0; index < kids.length; index++) {
 		const kid = kids.get(index)
+
+		if (!kid.isDictionary()) continue
+
 		const limits = kid.get("Limits")
 
 		if (limits.isArray() && (key < limits.get(0).asNumber() || key > limits.get(1).asNumber())) continue
@@ -298,7 +301,7 @@ export function userNames(document: Mupdf.PDFDocument): UserNames {
 			.findPage(index)
 			.get("Annots")
 			.forEach(annotation => {
-				if (annotation.get("Subtype").asName() === "Widget" && first(annotation)) widget(annotation)
+				if (annotation.isDictionary() && annotation.get("Subtype").asName() === "Widget" && first(annotation)) widget(annotation)
 			})
 	}
 

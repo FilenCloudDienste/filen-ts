@@ -14,12 +14,14 @@ import {
 	appearanceFontName,
 	colorOf,
 	dateOf,
+	findAnnotation,
 	isLocked,
 	loadPage,
 	NOT_COMMENTABLE,
 	POINT_TYPES,
 	RECT_TYPES,
 	rectOf,
+	redactionQuads,
 	textOf
 } from "./shared"
 
@@ -84,7 +86,7 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 		modified: markup ? dateOf(() => annotation.getModificationDate()) : null,
 		text: plainTextOf(annotation),
 		replyTo: referenced(object, "IRT"),
-		geometry: RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
+		geometry: redactionQuads(annotation).length > 0 ? null : RECT_TYPES.has(type) ? "rect" : POINT_TYPES.has(type) ? "points" : null,
 		locked: isLocked(annotation),
 		...(anchor === null ? {} : { anchor }),
 		...(font === null ? {} : { font })
@@ -92,7 +94,8 @@ function infoOf(annotation: PDFAnnotation, page: number): PdfAnnotationInfo {
 }
 
 // The annotations drawn on page `index`, in drawing order (the last is on top): every annotation except popups, links
-// (listLinks) and replies or review states (readCommentThreads). Widgets are not annotations here (forms own them).
+// (listLinks), replies or review states (readCommentThreads) and those without an id (annotationId). Widgets are not
+// annotations here (forms own them).
 export function listAnnotations(document: PDFDocument, index: number): PdfAnnotationInfo[] {
 	const page = loadPage(document, index)
 	const out: PdfAnnotationInfo[] = []
@@ -100,7 +103,8 @@ export function listAnnotations(document: PDFDocument, index: number): PdfAnnota
 	for (const annotation of page.getAnnotations()) {
 		const type = annotation.getType()
 
-		if (type === "Popup" || type === "Link" || annotation.getObject().get("IRT").isIndirect()) continue
+		if (type === "Popup" || type === "Link" || annotationId(annotation) === 0 || annotation.getObject().get("IRT").isIndirect())
+			continue
 
 		out.push(infoOf(annotation, index))
 	}
@@ -110,9 +114,9 @@ export function listAnnotations(document: PDFDocument, index: number): PdfAnnota
 
 // One annotation's info, or null when it is gone.
 export function readAnnotation(document: PDFDocument, page: number, id: number): PdfAnnotationInfo | null {
-	for (const annotation of loadPage(document, page).getAnnotations()) if (annotationId(annotation) === id) return infoOf(annotation, page)
+	const annotation = findAnnotation(loadPage(document, page), id)
 
-	return null
+	return annotation === null ? null : infoOf(annotation, page)
 }
 
 interface Entry {
@@ -120,6 +124,8 @@ interface Entry {
 	readonly id: number
 	readonly parent: number | null
 	readonly state: PdfReviewState | null
+	// Whether it carries a state of any model.
+	readonly stateful: boolean
 }
 
 function commentOf(entry: Entry): PdfComment {
@@ -145,8 +151,9 @@ function stateOf(object: PDFObject): PdfReviewState | null {
 
 // The comment threads of the given pages (every page when omitted), page by page in drawing order. A thread's root is
 // a sticky note, or any other markup annotation with a note or with replies; replies to replies join their root's
-// thread; review states (Review state model) set the thread's state, the latest by modification date winning. Replies
-// whose root is on another page or gone are dropped (no viewer can show them).
+// thread; review states (Review state model) set the thread's state, the latest by modification date winning. A state
+// of another model (Marked) or an unknown one is neither. Replies whose root is on another page or gone are dropped (no
+// viewer can show them), and annotations without an id (annotationId) are left out.
 export function readCommentThreads(document: PDFDocument, pages?: Iterable<number>): PdfCommentThread[] {
 	const out: PdfCommentThread[] = []
 
@@ -162,9 +169,15 @@ export function readCommentThreads(document: PDFDocument, pages?: Iterable<numbe
 			const id = annotationId(annotation)
 
 			// A group member (RT /Group) is part of its parent's appearance, not a reply.
-			if (textOf(object.get("RT")) === "Group") continue
+			if (id === 0 || textOf(object.get("RT")) === "Group") continue
 
-			entries.set(id, { annotation, id, parent: referenced(object, "IRT"), state: stateOf(object) })
+			entries.set(id, {
+				annotation,
+				id,
+				parent: referenced(object, "IRT"),
+				state: stateOf(object),
+				stateful: !object.get("StateModel").isNull()
+			})
 		}
 
 		const rootOf = (entry: Entry): number | null => {
@@ -197,7 +210,7 @@ export function readCommentThreads(document: PDFDocument, pages?: Iterable<numbe
 				const known = states.get(root)
 
 				if (known === undefined || at >= known.at) states.set(root, { state: entry.state, at })
-			} else {
+			} else if (!entry.stateful) {
 				const list = replies.get(root) ?? []
 
 				list.push(entry)

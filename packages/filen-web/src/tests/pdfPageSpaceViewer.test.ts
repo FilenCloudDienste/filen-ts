@@ -60,6 +60,15 @@ describe("page space over pdf.js's viewport", () => {
 	})
 })
 
+describe("the viewer's redaction marks", () => {
+	it("are selected but never moved, as pdf.js reports no quads that tell a mark over text", async () => {
+		const page = await pageOf("", "/Subtype/Redact/Rect[50 700 100 750]")
+		const space = pageSpace(page.getViewport({ scale: 1 }), page.rotate)
+
+		expect(viewerAnnotationInfos(await page.getAnnotations(), 0, space)).toMatchObject([{ id: 4, type: "Redact", geometry: null }])
+	})
+})
+
 describe("the viewer's annotation text", () => {
 	const RICH = '/RC(<body xmlns="http://www.w3.org/1999/xhtml"><p>Bold <b>red</b></p><p>blue</p></body>)'
 

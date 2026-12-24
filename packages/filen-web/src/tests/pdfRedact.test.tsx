@@ -289,6 +289,31 @@ describe("redaction controls", () => {
 		viewport.restore()
 	})
 
+	it("lists marks written directly in their page, whose removal no command can name, without removing them", () => {
+		const viewport = sizedViewport()
+		const consoleError = vi.spyOn(console, "error")
+		const onRemove = vi.fn()
+
+		render(
+			<RedactionMarksList
+				marks={[mark(0, "area", 0), mark(0, "area", 1), mark(7, "area", 2)]}
+				onRemove={onRemove}
+				onApply={vi.fn()}
+			/>
+		)
+
+		const buttons = screen.getAllByRole("button", { name: /^previewPdfRedactRemoveMark/ })
+
+		for (const button of buttons) fireEvent.click(button)
+
+		expect(buttons.map(button => button.getAttribute("aria-disabled"))).toEqual(["true", "true", null])
+		expect(onRemove.mock.calls).toEqual([[mark(7, "area", 2)]])
+		// Every row has a key of its own.
+		expect(consoleError).not.toHaveBeenCalled()
+		consoleError.mockRestore()
+		viewport.restore()
+	})
+
 	it("moves focus to the mark in a removed one's place, then the one before, then the heading", () => {
 		const viewport = sizedViewport()
 

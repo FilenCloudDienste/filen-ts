@@ -1,4 +1,5 @@
 import type * as Mupdf from "mupdf"
+import { findAnnotation, redactionQuads } from "../annotations/shared"
 import {
 	quadBounds,
 	rectUnion,
@@ -66,7 +67,7 @@ function covers(outer: RedactRect, inner: RedactRect): boolean {
 
 export function markOf(page: Mupdf.PDFPage, index: number, annotation: Mupdf.PDFAnnotation): RedactionMark {
 	const rect = annotation.getRect()
-	const quads = annotation.hasQuadPoints() ? annotation.getQuadPoints() : []
+	const quads = redactionQuads(annotation)
 	const kind: RedactionMarkKind = quads.length > 0 ? "text" : covers(rect, pageBox(page)) ? "page" : "area"
 
 	return { id: annotation.getObject().asIndirect(), page: index, kind, rect, quads }
@@ -96,9 +97,9 @@ export function listRedactionMarks(document: Mupdf.PDFDocument): RedactionMark[]
 
 // Removes the mark `id` from `page`. Returns whether it was there. Touches `page` only.
 export function removeRedactionMark(page: Mupdf.PDFPage, id: number): boolean {
-	const annotation = page.getAnnotations().find(candidate => isRedaction(candidate) && candidate.getObject().asIndirect() === id)
+	const annotation = findAnnotation(page, id)
 
-	if (annotation === undefined) return false
+	if (annotation === null || !isRedaction(annotation)) return false
 
 	page.deleteAnnotation(annotation)
 

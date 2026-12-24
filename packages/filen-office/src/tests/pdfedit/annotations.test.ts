@@ -610,6 +610,58 @@ describe("comments", () => {
 		expect(document.loadPage(0).getAnnotations()[0]?.getObject().get("RC").isNull()).toBe(true)
 	})
 
+	it("takes a state of another model as neither a reply nor a review state", () => {
+		const document = open()
+		const markup = (annotation: mupdf.PDFAnnotation, author: string, contents = ""): mupdf.PDFObject => {
+			annotation.setAuthor(author)
+
+			if (contents !== "") annotation.setContents(contents)
+
+			return annotation.getObject()
+		}
+		const child = (parent: mupdf.PDFObject, contents: string, state?: readonly [model: string, name: string]): mupdf.PDFObject => {
+			const object = markup(document.loadPage(0).createAnnotation("Text"), "Bo", contents)
+
+			object.put("IRT", parent)
+
+			if (state !== undefined) {
+				object.put("StateModel", document.newString(state[0]))
+				object.put("State", document.newString(state[1]))
+			}
+
+			return object
+		}
+
+		run(document, "Comments", () => {
+			const page = document.loadPage(0)
+			const highlight = page.createAnnotation("Highlight")
+
+			highlight.setQuadPoints(pageTextQuads(document))
+			child(markup(highlight, AUTHOR), "Marked set by Bo", ["Marked", "Marked"])
+
+			const note = markup(page.createAnnotation("Text"), AUTHOR, "note")
+			const marked = child(note, "Marked set by Bo", ["Marked", "Marked"])
+
+			child(marked, "Accepted set by Bo", ["Review", "Accepted"])
+			child(child(note, "Unmarked set by Bo", ["Marked", "Unmarked"]), "a real reply")
+			child(note, "Odd set by Bo", ["Review", "Odd"])
+
+			// A state model without a parent hides no note.
+			markup(page.createAnnotation("Text"), "Cy", "alone").put("StateModel", document.newString("Marked"))
+		})
+
+		expect(
+			readCommentThreads(open(save(document))).map(thread => [
+				thread.root.text,
+				thread.replies.map(reply => reply.text),
+				thread.state
+			])
+		).toEqual([
+			["note", ["a real reply"], "Accepted"],
+			["alone", [], "None"]
+		])
+	})
+
 	it("refuses comments on links", () => {
 		const document = open()
 
@@ -620,6 +672,88 @@ describe("comments", () => {
 		expect(() => addReply(document, { page: 0, id: link.asIndirect() }, { text: "x", author: AUTHOR, now: NOW })).toThrow(
 			PdfAnnotationError
 		)
+	})
+})
+
+describe("annotations written inline in /Annots", () => {
+	// Around an indirect text box: two inline ones, an inline reply to it and two inline file attachments.
+	function inlinePdf(): Uint8Array {
+		const document = open()
+
+		run(document, "Annotations", () => {
+			const annots = document.newArray()
+			const inline = (entries: Record<string, unknown>): void => {
+				const object = document.newDictionary()
+
+				object.put("Type", document.newName("Annot"))
+
+				for (const [key, value] of Object.entries(entries)) object.put(key, value)
+
+				annots.push(object)
+			}
+			const box = (contents: string, y: number): Record<string, unknown> => ({
+				Subtype: "FreeText",
+				Rect: [100, y, 200, y + 30],
+				Contents: document.newString(contents),
+				T: document.newString(AUTHOR),
+				DA: document.newString("/Helv 12 Tf 0 g")
+			})
+
+			inline(box("first", 100))
+
+			const indirect = document.addObject({ Type: "Annot", ...box("indirect", 200) })
+
+			annots.push(indirect)
+			inline({ Subtype: "Text", Rect: [100, 200, 120, 220], IRT: indirect, Contents: document.newString("reply") })
+			inline(box("second", 300))
+
+			for (const [index, name] of ["a.txt", "b.txt"].entries())
+				inline({
+					Subtype: "FileAttachment",
+					Rect: [10, 10 + index * 30, 30, 30 + index * 30],
+					FS: document.addEmbeddedFile(name, "text/plain", new Uint8Array([index + 1]), NOW, NOW)
+				})
+
+			document.loadPage(0).getObject().put("Annots", annots)
+		})
+
+		return save(document)
+	}
+
+	it("lists none of them as an annotation and never takes the missing object number as an id", () => {
+		const document = open(inlinePdf())
+		const entries = (): string => document.loadPage(0).getObject().get("Annots").toString()
+		const before = entries()
+		const none = { page: 0, id: 0 }
+
+		expect(document.loadPage(0).getAnnotations()).toHaveLength(6)
+		expect(listAnnotations(document, 0).map(info => info.text)).toEqual(["indirect"])
+		expect(readCommentThreads(document).map(thread => [thread.root.text, thread.replies])).toEqual([["indirect", []]])
+		expect(readAnnotation(document, 0, 0)).toBeNull()
+
+		run(document, "Nothing", () => {
+			for (const change of [
+				() => deleteAnnotation(document, none),
+				() => moveAnnotation(document, none, 0, 100, LATER),
+				() => setAnnotationText(document, none, "EDIT", LATER),
+				() => addReply(document, none, { text: "reply", author: AUTHOR, now: LATER }),
+				() => readAttachment(document, { kind: "annotation", ref: none })
+			])
+				expect(change).toThrow(PdfAnnotationError)
+		})
+
+		expect(entries()).toBe(before)
+	})
+
+	it("still hands out the files of the ones that attach one, each its own", () => {
+		const document = open(inlinePdf())
+		const files = listAnnotationAttachments(document, 0)
+
+		expect(files.map(file => [file.name, file.source, readAttachment(document, file.source)])).toEqual([
+			["a.txt", { kind: "annotation", ref: { page: 0, id: 0 }, inline: 0 }, new Uint8Array([1])],
+			["b.txt", { kind: "annotation", ref: { page: 0, id: 0 }, inline: 1 }, new Uint8Array([2])]
+		])
+		expect(() => readAttachment(document, { kind: "annotation", ref: { page: 0, id: 0 }, inline: 2 })).toThrow(PdfAnnotationError)
 	})
 })
 
@@ -650,6 +784,28 @@ describe("flattening, links and attachments", () => {
 			{ page: 0, rect: [10, 60, 50, 90], target: { kind: "page", page: 1 }, locked: false },
 			{ page: 0, rect: [10, 100, 50, 130], target: { kind: "uri", uri: "mailto:ann@example.com" }, locked: false }
 		])
+	})
+
+	it("lists the links beside a null entry and a reference to a missing object", () => {
+		const document = open()
+
+		run(document, "Links", () => {
+			const annots = document.newArray()
+
+			annots.push(document.newNull())
+			annots.push(document.newIndirect(document.countObjects() + 100))
+			annots.push(
+				document.addObject({
+					Type: "Annot",
+					Subtype: "Link",
+					Rect: [10, 10, 50, 40],
+					A: { S: "URI", URI: document.newString("https://example.com/a") }
+				})
+			)
+			document.findPage(0).put("Annots", annots)
+		})
+
+		expect(listLinks(document, 0).map(link => link.target)).toEqual([{ kind: "uri", uri: "https://example.com/a" }])
 	})
 
 	it("keeps link targets after links it cannot list (a direct dict, a malformed rect)", () => {
@@ -810,6 +966,44 @@ describe("flattening, links and attachments", () => {
 		expect(readAttachment(reopened, only(documentFiles).source)).toEqual(contents)
 		expect(readAttachment(reopened, only(pageFiles).source)).toEqual(new Uint8Array([1, 2, 3]))
 		expect(readAttachment(reopened, { kind: "document", key: "missing" })).toBeNull()
+	})
+
+	it("lists files without /Params, and those beside a file attachment without /FS", () => {
+		const document = open()
+		const embedded = (name: string, byte: number, params: boolean): mupdf.PDFObject => {
+			const spec = document.addEmbeddedFile(name, "text/plain", new Uint8Array([byte]), NOW, NOW)
+
+			if (!params) spec.get("EF", "F").delete("Params")
+
+			return spec
+		}
+		const attach = (spec: mupdf.PDFObject | null): void => {
+			const annotation = document.loadPage(0).createAnnotation("FileAttachment")
+
+			annotation.setRect([10, 10, 30, 30])
+
+			if (spec !== null) annotation.setFileSpec(spec)
+		}
+
+		run(document, "Attach", () => {
+			document.insertEmbeddedFile("bare.txt", embedded("bare.txt", 1, false))
+			document.insertEmbeddedFile("good.txt", embedded("good.txt", 2, true))
+			attach(null)
+			attach(embedded("bare.bin", 3, false))
+			attach(embedded("good.bin", 4, true))
+		})
+
+		const reopened = open(save(document))
+		const files = [...listDocumentAttachments(reopened), ...listAnnotationAttachments(reopened, 0)]
+		const empty = reopened.loadPage(0).getAnnotations()[0]?.getObject().asIndirect() ?? -1
+
+		expect(files.map(file => [file.name, file.size, readAttachment(reopened, file.source)])).toEqual([
+			["bare.txt", null, new Uint8Array([1])],
+			["good.txt", 1, new Uint8Array([2])],
+			["bare.bin", null, new Uint8Array([3])],
+			["good.bin", 1, new Uint8Array([4])]
+		])
+		expect(readAttachment(reopened, { kind: "annotation", ref: { page: 0, id: empty } })).toBeNull()
 	})
 
 	it("lists attachment names without bidi, format or control characters", () => {

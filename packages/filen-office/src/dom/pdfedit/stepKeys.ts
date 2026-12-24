@@ -27,7 +27,10 @@ function annots(document: Mupdf.PDFDocument, page: number): Mupdf.PDFObject | nu
 	return array.isArray() ? array : null
 }
 
+// A null entry (what a save leaves of a reference to a missing object) has no name, and answers no read.
 function nameOf(entry: Mupdf.PDFObject): string | null {
+	if (entry.isNull()) return null
+
 	const name = entry.get("NM")
 
 	return name.isString() ? name.asString() : null

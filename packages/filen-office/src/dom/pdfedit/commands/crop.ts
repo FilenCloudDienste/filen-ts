@@ -1,6 +1,7 @@
 import type * as Mupdf from "mupdf"
 import type { CropMargins } from "../../../core/pdfedit/crop"
 import type { RedactionMark } from "../../../core/pdfedit/redactVerify"
+import { referenceAnnotations } from "../annotations/shared"
 import { cropPages, cropPagesToContent, outsideCropRects } from "../pages/index"
 import { applyPageRedactions, markArea, markText, pageRedactionMarks, removeRedactionMark } from "../redact/index"
 import { recordRedaction, type RedactedRegions } from "./redact"
@@ -59,6 +60,8 @@ function removeOutside(
 
 	for (const [index, rects] of outsideCropRects(document, pages, margins)) {
 		if (rects.length === 0) continue
+
+		referenceAnnotations(document, index)
 
 		let page = document.loadPage(index)
 		const pending: RedactionMark[] = pageRedactionMarks(page, index)

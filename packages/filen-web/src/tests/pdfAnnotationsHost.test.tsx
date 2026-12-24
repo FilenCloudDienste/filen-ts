@@ -291,6 +291,25 @@ describe("the attachments dialog", () => {
 		expect(screen.queryByText(LOADING)).toBeNull()
 	})
 
+	it("offers no removal of a file attachment written directly in its page, which no command can name", async () => {
+		const attached = (name: string, id: number, inline?: number): PdfAttachmentInfo => ({
+			name,
+			size: 1,
+			source: { kind: "annotation", ref: { page: 0, id }, ...(inline === undefined ? {} : { inline }) }
+		})
+		const { store } = host(editing(() => Promise.resolve([attached("a.txt", 7), attached("b.txt", 0, 0), attached("c.txt", 0, 1)])))
+
+		act(() => {
+			store.openAttachments(true)
+		})
+		await screen.findByText("c.txt")
+
+		expect(screen.getAllByRole("button", { name: /^Download/ })).toHaveLength(3)
+		expect(screen.getAllByRole("button", { name: /^Remove/ }).map(button => button.getAttribute("aria-label"))).toEqual([
+			"Remove a.txt"
+		])
+	})
+
 	it("keeps its list while it closes", async () => {
 		// Closing lasts as long as the dialog's own animation.
 		vi.spyOn(HTMLElement.prototype, "getAnimations").mockImplementation(() => [

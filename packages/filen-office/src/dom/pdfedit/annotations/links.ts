@@ -1,4 +1,4 @@
-import type { Link, PDFDocument, PDFObject, PDFPage } from "mupdf"
+import type { Link, PDFAnnotation, PDFDocument, PDFObject, PDFPage } from "mupdf"
 import { classifyLink } from "@filen/shared/linkPolicy"
 import {
 	attachmentDisplayName,
@@ -10,6 +10,7 @@ import {
 	type PdfRect
 } from "../../../core/pdfedit/annotations"
 import { invertMatrix, transformPoint, type PdfMatrix } from "../../../core/pdfedit/matrix"
+import { at, deref } from "../fields"
 import { OutlineEditError, outlineItemDest, pageDest } from "../pages/outline"
 import {
 	annotationId,
@@ -52,6 +53,10 @@ function linkEntries(page: PDFPage): LinkEntry[] {
 		if (!entry.isIndirect()) continue
 
 		const object = entry.resolve()
+
+		// A reference to a missing object.
+		if (!object.isDictionary()) continue
+
 		const subtype = object.get("Subtype")
 
 		if (subtype.isName() && subtype.asName() === "Link") out.push({ id: entry.asIndirect(), object })
@@ -372,8 +377,7 @@ export function deleteLink(document: PDFDocument, ref: PdfAnnotationRef): number
 
 // An embedded file's size from its stream's /Params /Size, when the writer recorded it.
 function sizeOf(spec: PDFObject): number | null {
-	const stream = spec.get("EF").get("F")
-	const size = stream.isNull() ? stream : stream.get("Params").get("Size")
+	const size = at(spec, "EF", "F", "Params", "Size")
 
 	return size.isInteger() && size.asNumber() >= 0 ? size.asNumber() : null
 }
@@ -395,7 +399,7 @@ export function listDocumentAttachments(document: PDFDocument): PdfAttachmentInf
 	const out: PdfAttachmentInfo[] = []
 
 	for (const [key, spec] of Object.entries(document.getEmbeddedFiles())) {
-		const resolved = spec.resolve()
+		const resolved = deref(spec)
 
 		if (document.isEmbeddedFile(resolved))
 			out.push({ name: nameOf(resolved, key), size: sizeOf(resolved), source: { kind: "document", key } })
@@ -404,25 +408,42 @@ export function listDocumentAttachments(document: PDFDocument): PdfAttachmentInf
 	return out
 }
 
-// The file attachment annotations of page `index`.
+// The file attachment annotations of page `index`; one without a file is left out.
 export function listAnnotationAttachments(document: PDFDocument, index: number): PdfAttachmentInfo[] {
 	const out: PdfAttachmentInfo[] = []
+	let inline = 0
 
 	for (const annotation of loadPage(document, index).getAnnotations()) {
-		if (annotation.getType() !== "FileAttachment" || !annotation.hasFilespec()) continue
+		if (annotation.getType() !== "FileAttachment") continue
 
-		const spec = annotation.getFileSpec().resolve()
+		const id = annotationId(annotation)
+		const place = id === 0 ? { inline: inline++ } : {}
 
-		if (document.isEmbeddedFile(spec)) {
+		if (!annotation.hasFilespec()) continue
+
+		const spec = deref(annotation.getFileSpec())
+
+		if (!spec.isNull() && document.isEmbeddedFile(spec)) {
 			out.push({
 				name: nameOf(spec, "attachment"),
 				size: sizeOf(spec),
-				source: { kind: "annotation", ref: { page: index, id: annotationId(annotation) } }
+				source: { kind: "annotation", ref: { page: index, id }, ...place }
 			})
 		}
 	}
 
 	return out
+}
+
+// The page's file attachment written inline at `place` among those (PdfAttachmentInfo's `inline`).
+function requireInlineAttachment(document: PDFDocument, page: number, place: number): PDFAnnotation {
+	const annotation = loadPage(document, page)
+		.getAnnotations()
+		.filter(candidate => annotationId(candidate) === 0 && candidate.getType() === "FileAttachment")[place]
+
+	if (annotation === undefined) throw new PdfAnnotationError("notFound", `no inline attachment ${String(place)} on page ${String(page)}`)
+
+	return annotation
 }
 
 // An attachment's bytes, copied out of the engine heap (to transfer), or null when it is gone or empty.
@@ -432,13 +453,15 @@ export function readAttachment(document: PDFDocument, source: PdfAttachmentInfo[
 	if (source.kind === "document") {
 		spec = document.getEmbeddedFiles()[source.key]?.resolve()
 	} else {
-		const ref: PdfAnnotationRef = source.ref
-		const { annotation } = requireAnnotation(document, ref)
+		const annotation =
+			source.inline === undefined
+				? requireAnnotation(document, source.ref).annotation
+				: requireInlineAttachment(document, source.ref.page, source.inline)
 
-		spec = annotation.getType() === "FileAttachment" && annotation.hasFilespec() ? annotation.getFileSpec().resolve() : undefined
+		spec = annotation.getType() === "FileAttachment" && annotation.hasFilespec() ? deref(annotation.getFileSpec()) : undefined
 	}
 
-	if (spec === undefined || !document.isEmbeddedFile(spec)) return null
+	if (spec === undefined || spec.isNull() || !document.isEmbeddedFile(spec)) return null
 
 	const contents = document.getEmbeddedFileContents(spec)
 

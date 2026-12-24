@@ -50,6 +50,7 @@ import {
 	type PdfAnnotationStyle,
 	type PdfCreated
 } from "../annotations/index"
+import { refuseTextRedaction } from "../annotations/shared"
 import { parseXfdf, XFDF_MAX_BYTES, XfdfError, type XfdfAnnotation } from "../../../core/pdfedit/xfdf"
 import { isTextFont, needsTextLayout } from "../../../core/pdfedit/textFonts"
 import {
@@ -701,9 +702,11 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 				: { ...ref, dx: args["dx"], dy: args["dy"] }
 		},
 		run: (context, args) =>
-			guarded(context, () =>
-				laidOut(context, args, undefined, () => moveAnnotation(context.document, args, args.dx, args.dy, context.now()))
-			)
+			guarded(context, () => {
+				refuseTextRedaction(context.document, args)
+
+				return laidOut(context, args, undefined, () => moveAnnotation(context.document, args, args.dx, args.dy, context.now()))
+			})
 	},
 	"annotations.resize": {
 		tool: "annotate",
@@ -716,9 +719,11 @@ export const ANNOTATION_COMMANDS: PdfCommandTable<PdfAnnotationCommands> = {
 			return ref === null || box === null || !isRecord(args) ? null : withLayout(args, { ...ref, rect: box })
 		},
 		run: (context, args) =>
-			guarded(context, () =>
-				laidOut(context, args, args.layout, () => resizeAnnotation(context.document, args, args.rect, context.now()))
-			)
+			guarded(context, () => {
+				refuseTextRedaction(context.document, args)
+
+				return laidOut(context, args, args.layout, () => resizeAnnotation(context.document, args, args.rect, context.now()))
+			})
 	},
 	"annotations.anchor": {
 		tool: "annotate",

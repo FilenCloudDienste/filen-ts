@@ -1,4 +1,4 @@
-import type { PDFAnnotation, PDFDocument, PDFObject, PDFPage } from "mupdf"
+import type { PDFAnnotation, PDFDocument, PDFObject, PDFPage, Quad } from "mupdf"
 import { normalizeRect, rgbOf, type PdfAnnotationRef, type PdfRect, type PdfRgb } from "../../../core/pdfedit/annotations"
 
 // What every annotation function shares: finding an annotation by its ref, stamping who changed it and when, and the
@@ -81,12 +81,16 @@ export function loadPage(document: PDFDocument, index: number): PDFPage {
 	return page
 }
 
+// The annotation's object number, 0 for one written inline in /Annots: every inline annotation has it, so it names
+// none. They are drawn, but not listed (only a file attachment's file is) and never a command's target.
 export function annotationId(annotation: PDFAnnotation): number {
 	return annotation.getObject().asIndirect()
 }
 
 // The annotation `ref` names, or null.
 export function findAnnotation(page: PDFPage, id: number): PDFAnnotation | null {
+	if (id === 0) return null
+
 	for (const annotation of page.getAnnotations()) if (annotationId(annotation) === id) return annotation
 
 	return null
@@ -99,6 +103,35 @@ export function requireAnnotation(document: PDFDocument, ref: PdfAnnotationRef):
 	if (annotation === null) throw new PdfAnnotationError("notFound", `no annotation ${String(ref.id)} on page ${String(ref.page)}`)
 
 	return { page, annotation }
+}
+
+// Gives the annotations written inline in page `index`'s /Annots objects of their own (links are removed as they are).
+// MuPDF looks an inline annotation it deletes up by its value, so one it drew an appearance for keeps its entry in the
+// file. Whatever removes annotations for good calls this before it loads the page, as an open page keeps the annotations
+// it read.
+export function referenceAnnotations(document: PDFDocument, index: number): void {
+	const annots = document.findPage(index).get("Annots")
+
+	if (!annots.isArray()) return
+
+	for (let at = 0; at < annots.length; at++) {
+		const entry = annots.get(at)
+
+		if (!entry.isIndirect() && entry.isDictionary() && textOf(entry.get("Subtype")) !== "Link")
+			annots.put(at, document.addObject(entry))
+	}
+}
+
+// The quads of a redaction mark over text; empty for an area or page mark (only a rect) and for any other annotation.
+// MuPDF derives such a mark's rect from its quads, so setting the rect changes nothing.
+export function redactionQuads(annotation: PDFAnnotation): Quad[] {
+	return annotation.getType() === "Redact" ? annotation.getQuadPoints() : []
+}
+
+// Refuses a redaction mark over text: it follows its text, as a text markup does.
+export function refuseTextRedaction(document: PDFDocument, ref: PdfAnnotationRef): void {
+	if (redactionQuads(requireAnnotation(document, ref).annotation).length > 0)
+		throw new PdfAnnotationError("unsupported", "a redaction mark over text can't be moved or resized")
 }
 
 // Popups are not in MuPDF's annotation list: they are found and removed through the page's /Annots array.
@@ -125,11 +158,13 @@ export function popupsOf(page: PDFPage, owners: ReadonlySet<number>): Set<number
 
 	for (let index = 0; index < annots.length; index++) {
 		const entry = annots.get(index)
+
+		// A null entry answers no read.
+		if (!entry.isIndirect() || textOf(entry.get("Subtype")) !== "Popup") continue
+
 		const parent = entry.get("Parent")
 
-		if (entry.isIndirect() && textOf(entry.get("Subtype")) === "Popup" && parent.isIndirect() && owners.has(parent.asIndirect())) {
-			out.add(entry.asIndirect())
-		}
+		if (parent.isIndirect() && owners.has(parent.asIndirect())) out.add(entry.asIndirect())
 	}
 
 	return out

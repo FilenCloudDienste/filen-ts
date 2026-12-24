@@ -55,6 +55,25 @@ function lockedPdf(): Uint8Array {
 	return bytes
 }
 
+// A one-page PDF with `entries` as its page's /Annots, saved with the entries as they are.
+function annotsPdf(entries: (document: mupdf.PDFDocument) => readonly mupdf.PDFObject[]): Uint8Array {
+	const document = mupdf.Document.openDocument(makePdf({ pages: 1 }), "application/pdf").asPDF()
+
+	if (document === null) throw new Error("not a PDF")
+
+	const annots = document.newArray()
+
+	for (const entry of entries(document)) annots.push(entry)
+
+	document.findPage(0).put("Annots", annots)
+
+	const bytes = document.saveToBuffer("compress").asUint8Array().slice()
+
+	document.destroy()
+
+	return bytes
+}
+
 function png(): Uint8Array {
 	const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, 20, 10], false)
 
@@ -312,6 +331,124 @@ describe("annotation commands in the engine", () => {
 			expect(await annotations(engine.client)).toEqual([])
 			await engine.client.call("undo", {})
 			expect(await annotations(engine.client)).toHaveLength(1)
+		},
+		TIMEOUT
+	)
+
+	it(
+		"moves, edits and deletes beside a null entry, and after a save made one of a reference to a missing object",
+		async () => {
+			const source = annotsPdf(document => [
+				document.newNull(),
+				document.newIndirect(document.countObjects() + 100),
+				document.addObject({
+					Type: "Annot",
+					Subtype: "Square",
+					Rect: [100, 700, 200, 750],
+					T: document.newString(AUTHOR)
+				})
+			])
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const change = async (): Promise<void> => {
+				const id = (await annotations(engine.client))[0]?.id ?? -1
+
+				await engine.client.call("dispatch", { command: "annotations.move", args: { page: 0, id, dx: 10, dy: 0 } })
+				await engine.client.call("dispatch", { command: "annotations.text", args: { page: 0, id, text: "Noted" } })
+				expect(await annotations(engine.client)).toMatchObject([{ id, text: "Noted" }])
+				await engine.client.call("dispatch", { command: "annotations.delete", args: { page: 0, id } })
+				expect(await annotations(engine.client)).toEqual([])
+				await engine.client.call("undo", {})
+				await engine.client.call("redo", {})
+				expect(await annotations(engine.client)).toEqual([])
+				await engine.client.call("undo", {})
+				expect(await annotations(engine.client)).toHaveLength(1)
+			}
+
+			await change()
+
+			const begun = await engine.client.call("saveBegin", {
+				inputBytes: source.length,
+				memory: PDF_DESKTOP_MEMORY,
+				invalidateConfirmed: false
+			})
+
+			if (begun.status !== "written") throw new Error("refused")
+
+			const { bytes } = await upload(engine.client)
+			const written = mupdf.Document.openDocument(bytes, "application/pdf").asPDF()
+
+			expect(written?.findPage(0).get("Annots", 1).isNull()).toBe(true)
+			await engine.client.call("saveEnd", { outcome: "saved", next: "continue" })
+			await change()
+		},
+		TIMEOUT
+	)
+
+	it(
+		"refuses to move or resize a mark over text, and still moves an area mark and deletes both",
+		async () => {
+			const engine = startEngine(makePdf({ pages: 1 }))
+
+			await engine.open()
+			await engine.client.call("dispatch", {
+				command: "redact.markText",
+				args: { page: 0, quads: [[100, 100, 200, 100, 100, 120, 200, 120]] }
+			})
+			await engine.client.call("dispatch", { command: "redact.markArea", args: { page: 0, rect: [300, 300, 400, 350] } })
+
+			const [text, area] = await annotations(engine.client)
+
+			expect([text?.geometry, area?.geometry]).toEqual([null, "rect"])
+
+			const move = (id = -1) => engine.client.call("dispatch", { command: "annotations.move", args: { page: 0, id, dx: 50, dy: 50 } })
+			const resize = (id = -1) =>
+				engine.client.call("dispatch", { command: "annotations.resize", args: { page: 0, id, rect: [0, 0, 300, 300] } })
+
+			await expect(move(text?.id)).rejects.toMatchObject({ failure: "badRequest" })
+			await expect(resize(text?.id)).rejects.toMatchObject({ failure: "badRequest" })
+			expect((await engine.client.call("state", {})).undoLabel).toBe("redact.markArea")
+			await move(area?.id)
+			expect((await annotations(engine.client))[1]?.rect).toEqual([350, 350, 450, 400])
+			await resize(area?.id)
+			expect((await annotations(engine.client))[1]?.rect).toEqual([0, 0, 300, 300])
+
+			for (const id of [text?.id, area?.id])
+				await engine.client.call("dispatch", { command: "annotations.delete", args: { page: 0, id: id ?? -1 } })
+
+			expect(await annotations(engine.client)).toEqual([])
+		},
+		TIMEOUT
+	)
+
+	it(
+		"sets a pending mark written inline aside while a crop removes what lies outside it",
+		async () => {
+			const engine = startEngine(
+				annotsPdf(document => {
+					const mark = document.newDictionary()
+
+					mark.put("Type", document.newName("Annot"))
+					mark.put("Subtype", document.newName("Redact"))
+					// Over the page's text.
+					mark.put("Rect", [60, 700, 200, 750])
+					mark.put("QuadPoints", [60, 750, 200, 750, 60, 700, 200, 700])
+
+					return [mark]
+				})
+			)
+
+			await engine.open()
+			await engine.client.call("dispatch", {
+				command: "crop.removeOutside",
+				args: { pages: [0], margins: { left: 20, top: 20, right: 20, bottom: 20 } }
+			})
+			expect((await annotations(engine.client)).map(info => info.type)).toEqual(["Redact"])
+			expect(await engine.client.call("redactMarks", { text: true })).toMatchObject([
+				{ kind: "text", text: expect.stringContaining("Page 1") }
+			])
 		},
 		TIMEOUT
 	)

@@ -1,5 +1,6 @@
 import type * as Mupdf from "mupdf"
 import { matchedTerm, matchTerm, streamReadings, type RedactionTerm } from "../../../core/pdfedit/redactVerify"
+import { referenceAnnotations } from "../annotations/shared"
 import { clearField, removeAnnotationTree } from "./apply"
 import { appearanceStreams } from "./content"
 import { appearanceStates, isUserNameValue, STATE_KEYS, userNames } from "./structure"
@@ -165,6 +166,8 @@ export function scrubTermsForRedaction(document: Mupdf.PDFDocument, terms: reado
 	const contents = new Set<number>()
 
 	for (let index = 0; index < document.countPages(); index++) {
+		referenceAnnotations(document, index)
+
 		const page = document.loadPage(index)
 		const object = page.getObject()
 		const parts = object.get("Contents")
@@ -194,19 +197,19 @@ export function scrubTermsForRedaction(document: Mupdf.PDFDocument, terms: reado
 		}
 
 		// Annotations already removed with an earlier one's replies.
-		const removed = new Set<number>()
+		const removed = new Set<Mupdf.PDFAnnotation>()
 
 		// A copy: deleting an annotation splices MuPDF's cached list.
 		for (const annotation of [...page.getAnnotations()]) {
 			// A removed annotation no longer answers getType.
-			if (removed.has(annotation.getObject().asIndirect())) continue
+			if (removed.has(annotation)) continue
 
 			const type = annotation.getType()
 
 			if (type === "Redact" || type === "Popup") continue
 			if (!mentions(annotation.getObject(), terms, ["Contents", "RC", "T", "Subj", "NM", "A"])) continue
 
-			for (const number of removeAnnotationTree(document, page, annotation)) removed.add(number)
+			for (const other of removeAnnotationTree(document, page, annotation)) removed.add(other)
 
 			pages.add(index)
 		}

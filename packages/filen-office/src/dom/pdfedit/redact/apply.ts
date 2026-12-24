@@ -1,5 +1,6 @@
 import type * as Mupdf from "mupdf"
 import { coveredWords, quadBounds, rectsOverlap, type RedactionRegion, type RedactRect } from "../../../core/pdfedit/redactVerify"
+import { referenceAnnotations } from "../annotations/shared"
 import { lazyPages } from "../fields"
 import type { MupdfModule } from "../protocol"
 import { changedSections, markedSections, removeAlternates, removeShadings, stripSectionText } from "./content"
@@ -47,7 +48,8 @@ export function clearField(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject)
 			for (let index = 0; index < kids.length; index++) {
 				const kid = kids.get(index)
 
-				if (kid.asIndirect() === widget.asIndirect() || kid.get("AP").isNull()) continue
+				// A null entry answers no read.
+				if (!kid.isDictionary() || kid.asIndirect() === widget.asIndirect() || kid.get("AP").isNull()) continue
 
 				kid.delete("AP")
 
@@ -87,7 +89,13 @@ function detachWidget(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject): voi
 	const parent = widget.get("Parent")
 
 	if (parent.isDictionary() && remove(parent.get("Kids"), number)) {
-		if (parent.get("Kids").length === 0) detachWidget(document, parent)
+		let left = false
+
+		parent.get("Kids").forEach(kid => {
+			if (kid.isDictionary()) left = true
+		})
+
+		if (!left) detachWidget(document, parent)
 
 		return
 	}
@@ -95,36 +103,47 @@ function detachWidget(document: Mupdf.PDFDocument, widget: Mupdf.PDFObject): voi
 	remove(document.getTrailer().get("Root", "AcroForm", "Fields"), number)
 }
 
-// Removes an annotation with its popup and replies (and theirs). Returns the object numbers removed.
-export function removeAnnotationTree(document: Mupdf.PDFDocument, page: Mupdf.PDFPage, root: Mupdf.PDFAnnotation): ReadonlySet<number> {
+// Removes an annotation of the page's list with its popup and replies (and theirs). Returns the annotations removed.
+export function removeAnnotationTree(
+	document: Mupdf.PDFDocument,
+	page: Mupdf.PDFPage,
+	root: Mupdf.PDFAnnotation
+): ReadonlySet<Mupdf.PDFAnnotation> {
 	// A copy: deleting an annotation splices MuPDF's cached list.
 	const annotations = [...page.getAnnotations()]
-	const doomed = new Set<number>([root.getObject().asIndirect()])
+	const doomed = new Set<Mupdf.PDFAnnotation>()
+	// Their object numbers. An annotation written inline in /Annots has none (0), so nothing refers to it.
+	const numbers = new Set<number>()
+	const doom = (annotation: Mupdf.PDFAnnotation): void => {
+		const number = annotation.getObject().asIndirect()
+
+		doomed.add(annotation)
+
+		if (number !== 0) numbers.add(number)
+	}
+
+	doom(root)
 
 	for (let grew = true; grew;) {
 		grew = false
 
 		for (const annotation of annotations) {
+			if (doomed.has(annotation)) continue
+
 			const object = annotation.getObject()
-			const number = object.asIndirect()
-
-			if (doomed.has(number)) continue
-
 			const parent = object.get("Parent").asIndirect() || object.get("IRT").asIndirect()
 
-			if (doomed.has(parent)) {
-				doomed.add(number)
+			if (numbers.has(parent)) {
+				doom(annotation)
 				grew = true
 			}
 		}
 	}
 
 	for (const annotation of annotations) {
-		const object = annotation.getObject()
+		if (!doomed.has(annotation)) continue
 
-		if (!doomed.has(object.asIndirect())) continue
-
-		stripObjectStructText(document, object)
+		stripObjectStructText(document, annotation.getObject())
 		page.deleteAnnotation(annotation)
 	}
 
@@ -157,18 +176,18 @@ function removeOverlying(
 
 	if (options.removeAnnotations) {
 		// Annotations already removed with an earlier one's replies.
-		const removed = new Set<number>()
+		const removed = new Set<Mupdf.PDFAnnotation>()
 
 		for (const annotation of [...page.getAnnotations()]) {
 			// A removed annotation no longer answers getType.
-			if (removed.has(annotation.getObject().asIndirect())) continue
+			if (removed.has(annotation)) continue
 
 			const type = annotation.getType()
 
 			if (type === "Redact" || type === "Popup") continue
 			if (!overlapsAny(annotation.getBounds(), regions)) continue
 
-			for (const number of removeAnnotationTree(document, page, annotation)) removed.add(number)
+			for (const other of removeAnnotationTree(document, page, annotation)) removed.add(other)
 		}
 	}
 
@@ -183,6 +202,8 @@ export function applyPageRedactions(
 	pageIndex: number,
 	options: ApplyRedactionOptions
 ): AppliedRedactions {
+	referenceAnnotations(document, pageIndex)
+
 	const page = document.loadPage(pageIndex)
 	const marks = page.getAnnotations().filter(isRedaction)
 

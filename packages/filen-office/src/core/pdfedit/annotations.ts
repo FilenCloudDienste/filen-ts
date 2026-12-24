@@ -213,11 +213,14 @@ export type PdfLinkDestination =
 	| { readonly kind: "bookmark"; readonly path: readonly number[]; readonly was: string }
 
 // An embedded file, offered only as bytes to download (never opened inline). `source`: the document's EmbeddedFiles
-// name tree, or a FileAttachment annotation (with its ref).
+// name tree, or a FileAttachment annotation (with its ref). One written inline in /Annots has no object number: its id is
+// 0, `inline` is its place among the page's inline ones, and no command takes it.
 export interface PdfAttachmentInfo {
 	readonly name: string
 	readonly size: number | null
-	readonly source: { readonly kind: "document"; readonly key: string } | { readonly kind: "annotation"; readonly ref: PdfAnnotationRef }
+	readonly source:
+		| { readonly kind: "document"; readonly key: string }
+		| { readonly kind: "annotation"; readonly ref: PdfAnnotationRef; readonly inline?: number }
 }
 
 // Control (Cc), format (Cf: bidi overrides and isolates, zero-width joiners, soft hyphens, tag characters, …) and line or

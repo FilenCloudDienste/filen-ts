@@ -93,7 +93,8 @@ export function pageLayerStyle(space: PageSpace): { width: string; height: strin
 // pdf.js's annotation flags (ISO 32000-2 table 167): read-only and locked.
 const READ_ONLY = 1 << 6
 const LOCKED = 1 << 7
-const RECT_TYPES = new Set(["FreeText", "Square", "Circle", "Stamp", "Text", "Redact", "Caret"])
+// Redaction marks are left out: a mark over text can't move, and pdf.js reports no quads that tell it from an area mark.
+const RECT_TYPES = new Set(["FreeText", "Square", "Circle", "Stamp", "Text", "Caret"])
 const POINT_TYPES = new Set(["Ink", "Line", "Polygon", "PolyLine"])
 // Not annotations the tools select (links and widgets have their own layers; popups belong to their parents).
 const SKIPPED = new Set(["Popup", "Link", "Widget"])

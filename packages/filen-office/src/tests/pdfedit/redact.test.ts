@@ -702,6 +702,183 @@ describe("scrubbing terms outside the pages", () => {
 	})
 })
 
+describe("entries of /Annots without an object of their own", () => {
+	// A page whose /Annots holds a null, a reference to a missing object and `notes` inline notes, then an indirect one.
+	function inlinePdf(notes: readonly { readonly y: number; readonly contents: string }[]): Uint8Array {
+		const document = open(makePdf({ pages: 1 }))
+		const annots = document.newArray()
+		const note = (y: number, contents: string): Record<string, unknown> => ({
+			Type: "Annot",
+			Subtype: "Text",
+			Rect: [100, y, 120, y + 20],
+			Contents: document.newString(contents)
+		})
+
+		annots.push(document.newNull())
+		annots.push(document.newIndirect(document.countObjects() + 100))
+
+		for (const { y, contents } of notes) {
+			const object = document.newDictionary()
+
+			for (const [key, value] of Object.entries(note(y, contents))) object.put(key, value)
+
+			annots.push(object)
+		}
+
+		annots.push(document.addObject(note(100, "indirect")))
+		document.findPage(0).put("Annots", annots)
+
+		const bytes = document.saveToBuffer("compress").asUint8Array().slice()
+
+		document.destroy()
+
+		return bytes
+	}
+
+	const contentsOf = (document: mupdf.PDFDocument): string[] =>
+		document
+			.loadPage(0)
+			.getAnnotations()
+			.map(annotation => annotation.getContents())
+
+	it("removes only the inline annotation over a mark, and applies the mark", () => {
+		const document = open(
+			inlinePdf([
+				{ y: 720, contents: "covered" },
+				{ y: 400, contents: "apart" }
+			])
+		)
+
+		const page = document.loadPage(0)
+
+		// The page's text "Page 1" and the note over it.
+		markArea(page, [60, 90, 200, 140])
+		page.destroy()
+
+		const applied = applyAllRedactions(mupdf, document, { removeAnnotations: true })
+		const saved = open(save(document))
+
+		expect(applied.regions).toHaveLength(1)
+		expect(contentsOf(saved)).toEqual(["apart", "indirect"])
+		expect(saved.loadPage(0).toStructuredText("preserve-whitespace").asText()).not.toContain("Page 1")
+	})
+
+	it("scrubs a term from every inline annotation that mentions it, and from no other", () => {
+		const document = open(
+			inlinePdf([
+				{ y: 720, contents: "a secret" },
+				{ y: 400, contents: "apart" },
+				{ y: 300, contents: "secret again" }
+			])
+		)
+
+		scrubTermsForRedaction(document, [{ text: "secret", matchCase: false, wholeWord: false }])
+		expect(contentsOf(open(save(document)))).toEqual(["apart", "indirect"])
+	})
+
+	it("consumes an inline mark, and sanitizes an inline file attachment away", () => {
+		const document = open(
+			inlinePdf([
+				{ y: 720, contents: "mark" },
+				{ y: 400, contents: "file" }
+			])
+		)
+		const annots = document.findPage(0).get("Annots")
+
+		annots.get(2).put("Subtype", document.newName("Redact"))
+		annots.get(3).put("Subtype", document.newName("FileAttachment"))
+		expect(applyAllRedactions(mupdf, document, { removeAnnotations: true }).regions).toHaveLength(1)
+		sanitizeForRedaction(document)
+
+		const saved = open(save(document))
+
+		expect(contentsOf(saved)).toEqual(["indirect"])
+		expect(listRedactionMarks(saved)).toEqual([])
+	})
+
+	it("removes a mark by its id only, never the first inline one", () => {
+		const document = open(inlinePdf([{ y: 400, contents: "mark" }]))
+
+		document.findPage(0).get("Annots", 2).put("Subtype", document.newName("Redact"))
+
+		const page = document.loadPage(0)
+
+		expect(removeRedactionMark(page, 0)).toBe(false)
+		expect(pageRedactionMarks(page, 0)).toHaveLength(1)
+	})
+})
+
+describe("null entries a full save makes of references to missing objects", () => {
+	// A text field whose /Kids holds a null, then its widget on the page and one on no page, both showing "Secret".
+	function fieldPdf(): Uint8Array {
+		const document = open(makePdf({ pages: 1 }))
+		const field = document.addObject({ FT: "Tx", T: document.newString("who"), V: document.newString("Secret") })
+		const widget = (y: number): mupdf.PDFObject =>
+			document.addObject({
+				Type: "Annot",
+				Subtype: "Widget",
+				Rect: [72, y, 300, y + 20],
+				Parent: field,
+				AP: { N: document.addStream("/Tx BMC (Secret) Tj EMC", { Type: "XObject", Subtype: "Form", BBox: [0, 0, 228, 20] }) }
+			})
+		const shown = widget(400)
+
+		field.put("Kids", [document.newNull(), shown, widget(300)])
+		document.findPage(0).put("Annots", [shown])
+		document
+			.getTrailer()
+			.get("Root")
+			.put("AcroForm", { Fields: [field] })
+
+		return document.saveToBuffer("compress").asUint8Array().slice()
+	}
+
+	const fields = (document: mupdf.PDFDocument): mupdf.PDFObject => document.getTrailer().get("Root", "AcroForm", "Fields")
+
+	it("scrubs a field whose /Kids holds one", () => {
+		const document = open(fieldPdf())
+
+		expect(fields(document).get(0, "Kids", 0).isNull()).toBe(true)
+		expect(scrubTermsForRedaction(document, [SECRET_TERM])).toEqual([0])
+
+		const field = fields(open(save(document))).get(0)
+
+		expect(field.get("V").isNull()).toBe(true)
+		expect(field.get("Kids", 1, "AP").isNull()).toBe(true)
+		expect(field.get("Kids", 2, "AP").isNull()).toBe(true)
+	})
+
+	it("redacts a widget beside one, and removes a field left without widgets", () => {
+		const document = open(fieldPdf())
+		const kids = fields(document).get(0, "Kids")
+		const page = document.loadPage(0)
+
+		kids.delete(2)
+		markArea(page, page.getWidgets()[0]?.getBounds() ?? [0, 0, 0, 0])
+		page.destroy()
+		expect(applyAllRedactions(mupdf, document, { removeAnnotations: true }).regions).toHaveLength(1)
+
+		const saved = open(save(document))
+
+		expect(saved.loadPage(0).getWidgets()).toEqual([])
+		expect(fields(saved).length).toBe(0)
+	})
+
+	it("strips the tags' text of a file whose parent tree holds one", () => {
+		const document = open(fixture("tagged"))
+		const tree = document.getTrailer().get("Root", "StructTreeRoot")
+		const parents = tree.get("ParentTree")
+		const element = parents.get("Nums").get(1).get(0)
+
+		element.put("ActualText", document.newString(SECRET))
+		tree.put("ParentTree", { Kids: [document.newNull(), document.addObject({ Nums: parents.get("Nums") })] })
+		markFindings(document, findRedactions(document, { terms: [SECRET_TERM], presets: [] }))
+
+		expect(applyAllRedactions(mupdf, document, { removeAnnotations: true }).regions.length).toBeGreaterThan(0)
+		expect(element.get("ActualText").isNull()).toBe(true)
+	})
+})
+
 describe("the verifier catches incomplete redactions", () => {
 	it("fails a file without pages, or without a page a mark was on", () => {
 		const empty = new mupdf.PDFDocument()

@@ -134,8 +134,11 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 	// Attachments change only where the file may be edited and the document allows it (the engine refuses otherwise).
 	const tools = context.snapshot?.state.tools ?? null
 	const canAttach = context.editable && (tools?.content ?? null) === null
+	// One written directly in its page can only be downloaded.
 	const canRemove = (source: PdfAttachmentInfo["source"]): boolean =>
-		context.editable && (tools?.[source.kind === "document" ? "content" : "annotate"] ?? null) === null
+		context.editable &&
+		(source.kind === "document" || source.inline === undefined) &&
+		(tools?.[source.kind === "document" ? "content" : "annotate"] ?? null) === null
 
 	return (
 		<>
@@ -267,7 +270,7 @@ export function PdfAnnotationsHost({ context, phone }: PdfToolPanelProps) {
 									key={
 										entry.source.kind === "document"
 											? `d:${entry.source.key}`
-											: `a:${String(entry.source.ref.page)}:${String(entry.source.ref.id)}`
+											: `a:${String(entry.source.ref.page)}:${String(entry.source.ref.id)}:${String(entry.source.inline)}`
 									}
 									className="flex items-center gap-2 text-sm"
 								>

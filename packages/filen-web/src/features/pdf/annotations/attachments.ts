@@ -14,13 +14,16 @@ import { toast } from "sonner"
 // file attachment annotations on a page.
 
 // The entry of `list` for `source`. An annotation is looked for on its page first, then by its object number alone (its
-// page may have moved since `source` was taken). One written directly in its page has no number (0): its page tells it
-// from the others.
+// page may have moved since `source` was taken). One written directly in its page has no number (0): its page and its
+// place there tell it from the others.
 function entryOf(list: readonly PdfAttachmentInfo[], source: PdfAttachmentInfo["source"]): PdfAttachmentInfo | undefined {
 	if (source.kind === "document") return list.find(entry => entry.source.kind === "document" && entry.source.key === source.key)
 
+	const { inline } = source
 	const { page, id } = source.ref
-	const numbered = list.filter(entry => entry.source.kind === "annotation" && entry.source.ref.id === id)
+	const numbered = list.filter(
+		entry => entry.source.kind === "annotation" && entry.source.ref.id === id && entry.source.inline === inline
+	)
 
 	return (
 		numbered.find(entry => entry.source.kind === "annotation" && entry.source.ref.page === page) ?? (id === 0 ? undefined : numbered[0])
