@@ -66,6 +66,24 @@ function leafChar(node: Node): string {
 	}
 }
 
+// Inline atoms that show nothing (range and comment markers, Word's bookkeeping). A field's characters are not among
+// them: they bound the field, and no match runs across one.
+const ZERO_WIDTH: ReadonlySet<Node["type"]> = new Set([nodes.marker, nodes.comment_ref, nodes.proof_err, nodes.rendered_break])
+
+// With the u flag neither matches half of a character outside the BMP.
+const END_OBJECTS = /^[\uDFF0-\uDFFF]+|[\uDFF0-\uDFFF]+$/gu
+const UNMATCHED = /\uDFFF/u
+
+// The text between two positions of one paragraph for findQuery(): leafChar's stand-ins, without the inline objects
+// at either end (they would narrow the search to this place; objects alone read as ""), and without atoms of zero
+// width (paragraphText still holds them, so a match cannot run across one yet). Undefined when it holds an inline
+// object no query matches.
+export function findText(doc: Node, from: number, to: number): string | undefined {
+	const text = doc.textBetween(from, to, undefined, node => (ZERO_WIDTH.has(node.type) ? "" : leafChar(node))).replace(END_OBJECTS, "")
+
+	return UNMATCHED.test(text) ? undefined : text
+}
+
 // Paragraph text by node (nodes are immutable: an edited paragraph is a new node), shared by every search.
 const texts = new WeakMap<Node, NfcText>()
 

@@ -18,9 +18,9 @@ import {
 	type PagedEditor
 } from "@filen/office/core/docx/paged"
 import { DocxChoiceField, DocxPickRows } from "@/features/preview/components/docxFields"
-import { findSeed } from "@/features/preview/components/docxEditorFind.logic"
+import { selectedText } from "@/features/preview/components/docxEditorFind.logic"
 import { FormDialog } from "@/components/dialogs/formDialog"
-import { Field, FieldLabel } from "@/components/ui/field"
+import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import type { PreviewKey } from "@/lib/i18n"
@@ -95,6 +95,7 @@ export function DocxCaptionDialog({ editor, enabled, run, close }: DocxReference
 		excludeLabel,
 		text: text.trim() === "" ? "" : `${separator}${text.trim()}`
 	}
+	const labelRefused = custom.trim() !== "" && usableLabels([custom.trim()]).length === 0
 	const valid = enabled("caption.insert") && parseDocxEditorCommand(command) !== undefined
 	const preview = `${excludeLabel ? "" : `${chosen} `}${CAPTION_FIRST[format]}${command.text}`
 
@@ -144,16 +145,18 @@ export function DocxCaptionDialog({ editor, enabled, run, close }: DocxReference
 				items={labels.map(item => ({ value: item, label: item }))}
 				onChange={setLabel}
 			/>
-			<Field>
+			<Field data-invalid={labelRefused ? true : undefined}>
 				<FieldLabel htmlFor={customId}>{t("previewDocxCaptionNewLabel")}</FieldLabel>
 				<Input
 					id={customId}
 					value={custom}
 					maxLength={40}
+					aria-invalid={labelRefused ? true : undefined}
 					onChange={event => {
 						setCustom(event.target.value)
 					}}
 				/>
+				{labelRefused ? <FieldError>{t("previewDocxCaptionLabelInvalid")}</FieldError> : null}
 			</Field>
 			<DocxChoiceField
 				label={t("previewDocxCaptionSeparator")}
@@ -424,10 +427,47 @@ export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxRe
 
 // The selection's text as an entry: without the characters an XE field's code uses.
 function entrySeed(editor: PagedEditor): string {
-	return (findSeed(editor.session) ?? "")
+	return (selectedText(editor.session) ?? "")
 		.replace(/["\\:]/g, "")
 		.trim()
 		.slice(0, 255)
+}
+
+// One text of an index entry, saying what it can't hold.
+function IndexTextField({
+	label,
+	value,
+	maxLength,
+	autoFocus,
+	onChange
+}: {
+	label: string
+	value: string
+	maxLength: number
+	autoFocus?: boolean
+	onChange: (value: string) => void
+}) {
+	const { t } = useTranslation("preview")
+	const id = useId()
+	const entry = value.trim()
+	const refused = entry !== "" && parseDocxEditorCommand({ type: "index.mark", entry }) === undefined
+
+	return (
+		<Field data-invalid={refused ? true : undefined}>
+			<FieldLabel htmlFor={id}>{label}</FieldLabel>
+			<Input
+				id={id}
+				value={value}
+				autoFocus={autoFocus}
+				maxLength={maxLength}
+				aria-invalid={refused ? true : undefined}
+				onChange={event => {
+					onChange(event.target.value)
+				}}
+			/>
+			{refused ? <FieldError>{t("previewDocxIndexTextInvalid")}</FieldError> : null}
+		</Field>
+	)
 }
 
 export function DocxIndexEntryDialog({ editor, enabled, run, close }: DocxReferenceDialogProps) {
@@ -437,9 +477,6 @@ export function DocxIndexEntryDialog({ editor, enabled, run, close }: DocxRefere
 	const [see, setSee] = useState("")
 	const [bold, setBold] = useState(false)
 	const [italic, setItalic] = useState(false)
-	const entryId = useId()
-	const subentryId = useId()
-	const seeId = useId()
 	const boldId = useId()
 	const italicId = useId()
 	const command = {
@@ -474,40 +511,25 @@ export function DocxIndexEntryDialog({ editor, enabled, run, close }: DocxRefere
 				})
 			}}
 		>
-			<Field>
-				<FieldLabel htmlFor={entryId}>{t("previewDocxIndexEntry")}</FieldLabel>
-				<Input
-					id={entryId}
-					value={entry}
-					autoFocus
-					maxLength={255}
-					onChange={event => {
-						setEntry(event.target.value)
-					}}
-				/>
-			</Field>
-			<Field>
-				<FieldLabel htmlFor={subentryId}>{t("previewDocxIndexSubentry")}</FieldLabel>
-				<Input
-					id={subentryId}
-					value={subentry}
-					maxLength={255}
-					onChange={event => {
-						setSubentry(event.target.value)
-					}}
-				/>
-			</Field>
-			<Field>
-				<FieldLabel htmlFor={seeId}>{t("previewDocxIndexSee")}</FieldLabel>
-				<Input
-					id={seeId}
-					value={see}
-					maxLength={240}
-					onChange={event => {
-						setSee(event.target.value)
-					}}
-				/>
-			</Field>
+			<IndexTextField
+				label={t("previewDocxIndexEntry")}
+				value={entry}
+				autoFocus
+				maxLength={255}
+				onChange={setEntry}
+			/>
+			<IndexTextField
+				label={t("previewDocxIndexSubentry")}
+				value={subentry}
+				maxLength={255}
+				onChange={setSubentry}
+			/>
+			<IndexTextField
+				label={t("previewDocxIndexSee")}
+				value={see}
+				maxLength={240}
+				onChange={setSee}
+			/>
 			<Field orientation="horizontal">
 				<FieldLabel htmlFor={boldId}>{t("previewDocxIndexBold")}</FieldLabel>
 				<Switch

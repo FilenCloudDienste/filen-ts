@@ -1,5 +1,5 @@
 import type { EditorState } from "prosemirror-state"
-import { findPattern, type DocxFindSyntax } from "@filen/office/core/docx/edit"
+import { findPattern, findQuery, findText, type DocxFindSyntax } from "@filen/office/core/docx/edit"
 import { clampZoom } from "@filen/office/dom/docx"
 
 // The editor's find state, how Find seeds from the selection, and Ctrl/Cmd+wheel zoom steps.
@@ -42,10 +42,12 @@ export function findQueryInvalid(find: Pick<FindState, "query" | "caseSensitive"
 // The longest selection Find takes as its query (Word's Find what holds 255 characters).
 export const FIND_SEED_MAX = 255
 
-// The selection's text as a query for Find: a selection within one paragraph, up to FIND_SEED_MAX characters;
-// undefined for an empty, longer or multi-paragraph one (Find keeps its last query then, as Word does). Takes
-// the editor, not its state: a callback reading the state would change with every keystroke.
-export function findSeed(editor: { readonly state: EditorState }): string | undefined {
+// The selection's text by `read`: of a selection within one paragraph, up to FIND_SEED_MAX characters. Takes the
+// editor, not its state: a callback reading the state would change with every keystroke.
+function shortSelection(
+	editor: { readonly state: EditorState },
+	read: (doc: EditorState["doc"], from: number, to: number) => string | undefined
+): string | undefined {
 	const { doc, selection } = editor.state
 	const { from, to } = selection
 
@@ -59,15 +61,37 @@ export function findSeed(editor: { readonly state: EditorState }): string | unde
 		return undefined
 	}
 
-	const text = doc.textBetween(from, to)
+	const text = read(doc, from, to)
 
-	return text.length === 0 || text.length > FIND_SEED_MAX ? undefined : text
+	return text === undefined || text.length === 0 || text.length > FIND_SEED_MAX ? undefined : text
+}
+
+// What Find is seeded with from the selection (openedFind, seededFind): its text as Find reads it (tabs, breaks and
+// notes as their FindChar stand-ins; a note or graphic at either end left out), not a query yet. Undefined for an
+// empty, longer or multi-paragraph selection, one of objects alone (a picture clicked) or one holding what no query of
+// `syntax` matches: Find keeps its last query then, as Word does.
+export function findSeed(editor: { readonly state: EditorState }, syntax: DocxFindSyntax = "literal"): string | undefined {
+	const seed = shortSelection(editor, findText)
+
+	return seed === undefined || findQuery(seed, syntax) === undefined ? undefined : seed
+}
+
+// The selection's plain text, what is not text left out; undefined for an empty, longer or multi-paragraph one.
+export function selectedText(editor: { readonly state: EditorState }): string | undefined {
+	return shortSelection(editor, (doc, from, to) => doc.textBetween(from, to))
+}
+
+// A new search for `seed` in the syntax the find keeps, from the caret; nothing where it is searched already.
+export function seededQuery(previous: FindState, seed: string | undefined): Pick<FindState, "query" | "active"> | undefined {
+	const query = seed === undefined ? undefined : findQuery(seed, previous.syntax)
+
+	return query === undefined || query === previous.query ? undefined : { query, active: -1 }
 }
 
 // Find opened (Ctrl+F, Ctrl+H): the query and its options kept from the last search this session, or the
 // selection's text when `seed` is given (a new search then, from the caret).
 export function openedFind(previous: FindState, replace: boolean, seed: string | undefined): FindState {
-	const seeded = seed !== undefined && seed !== previous.query ? { query: seed, active: -1 } : {}
+	const seeded = seededQuery(previous, seed)
 
 	return previous.open
 		? { ...previous, ...seeded, replace: previous.replace || replace, focus: previous.focus + 1 }

@@ -4,10 +4,13 @@ import { describe, expect, it } from "vitest"
 import {
 	DocxEditorSession,
 	FindChar,
+	docxSchema,
 	findInStory,
 	findPattern,
+	findQuery,
 	findSpecialCode,
 	findSpansParagraphs,
+	findText,
 	matchHolds,
 	replaceAll,
 	replaceMatches,
@@ -160,6 +163,52 @@ describe("find with special characters", () => {
 		expect(covered(doc, "a^tb^lc")).toEqual(["a\tb\nc"])
 		expect(covered(doc, "\\tb\\n", { syntax: "regex" })).toEqual(["\tb\n"])
 		expect(findInStory(doc, "ab")).toEqual([])
+	})
+
+	it("writes the query that finds a stretch of a document as it is", async () => {
+		const session = await sessionOf({ body: `<w:p>${run("a^2")}${TAB}${run("(b)")}${BREAK}${run("c")}</w:p>` })
+		const doc = session.state.doc
+		const text = findText(doc, 2, 9) ?? ""
+
+		expect(text).toBe("^2\t(b)\n")
+		expect(findQuery(text)).toBe("^^2^t(b)^l")
+		expect(findQuery(text, "wildcards")).toBe("^^2^t\\(b\\)^l")
+		expect(findQuery(text, "regex")).toBe("\\^2\\t\\(b\\)\\n")
+
+		for (const syntax of ["literal", "wildcards", "regex"] as const) {
+			expect(findInStory(doc, findQuery(text, syntax) ?? "", { syntax })).toEqual([{ from: 2, to: 9 }])
+		}
+	})
+
+	it("has no query for an inline object nothing matches, and reads none at an end", async () => {
+		const field = '<w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple>'
+		const session = await sessionOf({ body: `<w:p>${run("a")}${field}${run("b")}</w:p>` })
+
+		expect(findText(session.state.doc, 1, 2)).toBe("a")
+		expect(findText(session.state.doc, 1, 3)).toBe("a")
+		expect(findText(session.state.doc, 2, 3)).toBe("")
+		expect(findText(session.state.doc, 2, 4)).toBe("b")
+		expect(findText(session.state.doc, 1, 4)).toBeUndefined()
+		expect(findQuery(`a${FindChar.other}`)).toBeUndefined()
+		expect(findQuery(FindChar.graphic)).toBe("^g")
+		expect(findQuery(FindChar.graphic, "regex")).toBeUndefined()
+	})
+
+	it("reads marks of zero width as nothing, but has no query across a character of a field", () => {
+		const { doc: root, paragraph, field_char, proof_err } = docxSchema.nodes
+		const doc = root.create(null, [
+			paragraph.create(null, [
+				docxSchema.text("a"),
+				proof_err.create(),
+				docxSchema.text("b"),
+				field_char.create(),
+				docxSchema.text("c")
+			])
+		])
+
+		expect(findText(doc, 1, 4)).toBe("ab")
+		expect(findText(doc, 1, 6)).toBeUndefined()
+		expect(findInStory(doc, "bc")).toEqual([])
 	})
 
 	it("finds paragraph marks between paragraphs of one container, and never past a table", async () => {

@@ -476,12 +476,18 @@ export function DocxFindField({
 }) {
 	const { t } = useTranslation("preview")
 	const [text, setText] = useState(find.query)
-	// A query set from outside the field (Find seeded from the selection while open) replaces what it holds.
+	// A query set from outside the field (Find seeded from the selection while open) replaces what it holds. One the
+	// field asked for does not: a find may publish it only with its answer, once more has been typed.
 	const [givenQuery, setGivenQuery] = useState(find.query)
+	const [askedQuery, setAskedQuery] = useState<string | null>(null)
 
 	if (givenQuery !== find.query) {
 		setGivenQuery(find.query)
-		setText(find.query)
+
+		if (askedQuery !== find.query) {
+			setText(find.query)
+			setAskedQuery(null)
+		}
 	}
 
 	const [replacement, setReplacement] = useState("")
@@ -548,6 +554,8 @@ export function DocxFindField({
 			clearTimeout(timer.current)
 			timer.current = null
 		}
+
+		setAskedQuery(query)
 
 		if (syntax === undefined) {
 			find.search(query, caseSensitive, wholeWord)
@@ -704,8 +712,8 @@ export function DocxFindField({
 						}
 
 						timer.current = setTimeout(() => {
-							timer.current = null
-							find.search(query, find.caseSensitive, find.wholeWord)
+							// What the field holds by now: a query set from outside may have replaced what was typed.
+							search(inputRef.current?.value ?? query, find.caseSensitive, find.wholeWord)
 						}, FIND_DEBOUNCE_MS)
 					}}
 					onKeyDown={event => {

@@ -165,6 +165,8 @@ export const previewDocxFields = {
 	previewDocxCaptionLabel: "Label",
 	/** Docx editor — caption dialog: a label of your own instead of the chosen one */
 	previewDocxCaptionNewLabel: "New label",
+	/** Docx editor — caption dialog: error under the new label when it holds characters a label can't */
+	previewDocxCaptionLabelInvalid: "A label starts with a letter and holds letters, digits and spaces, 40 at most.",
 	/** Docx editor — caption dialog: what goes between the number and the caption text */
 	previewDocxCaptionSeparator: "Separator",
 	/** Docx editor — caption separator: a colon */
@@ -255,6 +257,8 @@ export const previewDocxFields = {
 	previewDocxIndexSubentry: "Subentry",
 	/** Docx editor — mark index entry dialog: refer to another entry instead of a page ("See …") */
 	previewDocxIndexSee: "Cross-reference (See …)",
+	/** Docx editor — mark index entry dialog: error under an entry, subentry or cross-reference holding a character it can't */
+	previewDocxIndexTextInvalid: "An entry can't contain a colon, a quotation mark or a backslash.",
 	/** Docx editor — mark index entry dialog: the page number is bold */
 	previewDocxIndexBold: "Bold page number",
 	/** Docx editor — mark index entry dialog: the page number is italic */

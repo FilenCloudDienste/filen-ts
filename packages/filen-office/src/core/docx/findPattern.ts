@@ -423,6 +423,44 @@ export function findSpansParagraphs(pattern: RegExp): boolean {
 	return spanning.has(pattern)
 }
 
+// How a query writes a stand-in: with Word's special characters, or in a regular expression (which has none for an
+// inline object: it matches none).
+const WORD_QUERY: ReadonlyMap<string, string> = new Map([
+	...["t", "l", "m", "n", "~", "-", "^"].map((key): [string, string] => [CARET_CHARS[key] ?? "", `^${key}`]),
+	[FindChar.footnote, "^f"],
+	[FindChar.endnote, "^e"],
+	[FindChar.graphic, "^g"]
+])
+const REGEX_QUERY: ReadonlyMap<string, string> = new Map([
+	[FindChar.tab, "\\t"],
+	[FindChar.lineBreak, "\\n"],
+	[FindChar.pageBreak, "\\f"],
+	[FindChar.columnBreak, "\\x0E"],
+	[FindChar.softHyphen, "\\xAD"]
+])
+// What a wildcard query reads as more than itself (outside a set).
+const WILDCARDS = "\\?*@<>[]{}()"
+const OBJECT_CHAR = new RegExp(OBJECT, "u")
+
+// The query that finds `text` (as searched text holds it: FindChar stand-ins for what is not a character) as it
+// is; undefined when `syntax` has none for an inline object in it.
+export function findQuery(text: string, syntax: DocxFindSyntax = "literal"): string | undefined {
+	const codes = syntax === "regex" ? REGEX_QUERY : WORD_QUERY
+	let query = ""
+
+	// By code point: half of a character outside the BMP can equal an object's stand-in.
+	for (const char of text) {
+		const code = codes.get(char)
+
+		if (code !== undefined) query += code
+		else if (OBJECT_CHAR.test(char)) return undefined
+		else if (syntax === "regex") query += escapeChar(char)
+		else query += syntax === "wildcards" && WILDCARDS.includes(char) ? `\\${char}` : char
+	}
+
+	return query
+}
+
 // A replacement: text (FindChar stand-ins for breaks and tabs) and groups of the match to insert (0: all of it).
 export type ReplacementPiece = string | number
 

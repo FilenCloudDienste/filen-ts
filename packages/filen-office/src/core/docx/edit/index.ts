@@ -308,6 +308,7 @@ export {
 	findInStories,
 	findInStory,
 	findPattern,
+	findText,
 	matchHolds,
 	replaceAll,
 	replaceMatches,
@@ -321,6 +322,7 @@ export {
 export {
 	FIND_SPECIALS,
 	FindChar,
+	findQuery,
 	findSpecialCode,
 	findSpansParagraphs,
 	replacementPieces,

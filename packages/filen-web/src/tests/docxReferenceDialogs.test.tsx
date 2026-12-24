@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { createElement } from "react"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
-import { DocxCrossReferenceDialog, DocxIndexEntryDialog } from "@/features/preview/components/docxReferenceDialogs"
+import { DocxCaptionDialog, DocxCrossReferenceDialog, DocxIndexEntryDialog } from "@/features/preview/components/docxReferenceDialogs"
 import { stubElementSize } from "@/tests/stubElementSize"
 
 const targets = vi.hoisted(() => ({
@@ -158,5 +158,53 @@ describe("References dialogs", () => {
 		fireEvent.change(input, { target: { value: "Fruit" } })
 		fireEvent.submit(formOf(input))
 		expect(run).toHaveBeenCalledWith({ type: "index.mark", entry: "Fruit" })
+	})
+
+	it("says why a new caption label is refused, on its own field", () => {
+		const run = vi.fn(() => true)
+
+		render(createElement(DocxCaptionDialog, { editor, enabled: () => true, run, close: () => undefined }))
+
+		const input = screen.getByRole("textbox", { name: "previewDocxCaptionNewLabel" })
+
+		expect(screen.queryByRole("alert")).toBeNull()
+
+		for (const label of ["Fig.", "1st"]) {
+			fireEvent.change(input, { target: { value: label } })
+			expect(screen.getByRole("alert").textContent).toBe("previewDocxCaptionLabelInvalid")
+			expect(input.getAttribute("aria-invalid")).toBe("true")
+			expect(input.closest("[data-invalid]")).not.toBeNull()
+		}
+
+		// Cleared or only spaces: the label chosen is used.
+		for (const label of ["Plate", " ", ""]) {
+			fireEvent.change(input, { target: { value: label } })
+			expect(screen.queryByRole("alert")).toBeNull()
+			expect(input.getAttribute("aria-invalid")).toBeNull()
+		}
+
+		expect(run).not.toHaveBeenCalled()
+	})
+
+	it("says why an index entry is refused on the field that holds it", () => {
+		render(createElement(DocxIndexEntryDialog, { editor, enabled: () => true, run: () => true, close: () => undefined }))
+
+		const inputs = ["previewDocxIndexEntry", "previewDocxIndexSubentry", "previewDocxIndexSee"].map(name =>
+			screen.getByRole("textbox", { name })
+		)
+		const invalid = (): boolean[] => inputs.map(input => input.getAttribute("aria-invalid") === "true")
+
+		// An empty main entry says nothing, and is not blamed on a field that is right.
+		expect(screen.queryByRole("alert")).toBeNull()
+
+		inputs.forEach((input, index) => {
+			fireEvent.change(input, { target: { value: "Python: history" } })
+			expect(screen.getByRole("alert").textContent).toBe("previewDocxIndexTextInvalid")
+			expect(invalid()).toEqual(inputs.map((_, other) => other === index))
+			fireEvent.change(input, { target: { value: "Python" } })
+			expect(screen.queryByRole("alert")).toBeNull()
+			fireEvent.change(input, { target: { value: "" } })
+			expect(screen.queryByRole("alert")).toBeNull()
+		})
 	})
 })

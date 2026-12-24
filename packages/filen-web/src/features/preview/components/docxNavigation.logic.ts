@@ -3,7 +3,7 @@ import type { StoryMatch } from "@filen/office/core/docx/edit"
 import type { StoryKind } from "@filen/office/core/docx"
 import type { PreviewKey } from "@/lib/i18n"
 import { outlineSectionEnd, type DocxOutline, type DocxOutlineEntry } from "@filen/office/core/docx/paged"
-import type { FindState } from "@/features/preview/components/docxEditorFind.logic"
+import { seededQuery, type FindState } from "@/features/preview/components/docxEditorFind.logic"
 
 // Word's Navigation pane (View ▸ Navigation Pane, Ctrl+F): its tabs, the Headings tab's tree (collapsed headings
 // hide their subheadings) and drag targets, and the Results tab's text around each match.
@@ -27,7 +27,9 @@ export function openedNavigation(previous: DocxNavigationState, search: boolean)
 // The find searched from the pane's box (the find bar stays as it is): the selection's text when given (a new search,
 // from the caret), else the last search.
 export function seededFind(previous: FindState, seed: string | undefined): FindState {
-	return seed === undefined || seed === previous.query ? previous : { ...previous, query: seed, active: -1 }
+	const seeded = seededQuery(previous, seed)
+
+	return seeded === undefined ? previous : { ...previous, ...seeded }
 }
 
 // A heading as the tree shows it.
