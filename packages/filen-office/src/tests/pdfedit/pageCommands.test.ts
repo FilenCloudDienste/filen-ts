@@ -12,6 +12,7 @@ import { markArea, markText, pageRedactionMarks } from "../../dom/pdfedit/redact
 import { PDF_UNSIGNED } from "../../core/pdfedit/signaturePolicy"
 import type { RedactionManifest, RedactionVerdict } from "../../core/pdfedit/redactVerify"
 import { budget } from "../timing"
+import { makePdf } from "./fixtures"
 import { serveBytes, startEngine, stopEngines, upload, verifier } from "./harness"
 import { pdfjsTexts } from "./pdfjsFixtures"
 import { makeMarginsPdf, makeOrganisedPdf, makeOtherPdf } from "./pageFixtures"
@@ -633,6 +634,47 @@ describe("page commands", () => {
 			await expect(
 				unlocked.client.call("extractBegin", { pages: [7], protect: true, inputBytes: 1, memory: PDF_DESKTOP_MEMORY })
 			).rejects.toMatchObject({ failure: "badRequest" })
+		},
+		TIMEOUT
+	)
+
+	it(
+		"reads only the shown pages' widgets after a page operation, not every page that moved",
+		async () => {
+			const PAGES = 40
+			const BLOCK = 16 * 1024
+			// Each page's image between the page objects, as in a scan.
+			const source = makePdf({ pages: PAGES, imageBytes: 6 * BLOCK })
+			const engine = startEngine(source, { blockBytes: BLOCK, readAhead: 0 })
+
+			await engine.open()
+			await engine.client.call("widgets", { pages: [0, 1] })
+
+			const insert = (args: { readonly pages?: readonly number[] }) =>
+				engine.client.call("dispatch", { command: "pages.insertBlank", args: { at: 1, count: 1 }, ...args })
+			const read = engine.stats.bytesRead
+
+			await expect(insert({ pages: Array.from({ length: 33 }, () => 0) })).rejects.toMatchObject({ failure: "badRequest" })
+			expect((await engine.client.call("state", {})).pageCount).toBe(PAGES)
+
+			const inserted = await insert({ pages: [0, 1, 2, 2] })
+
+			// Every page that moved draws anew.
+			expect(inserted.pages).toEqual(Array.from({ length: PAGES }, (_, index) => index + 1))
+			expect(inserted.widgets.map(entry => entry.page)).toEqual([1, 2])
+
+			// More pages than are ever shown, and none named: none read.
+			expect((await insert({})).widgets).toEqual([])
+			// Few pages: only the shown ones when the page names them, else all.
+			expect((await engine.client.call("undo", {})).pages).toHaveLength(PAGES + 1)
+
+			const rotate = (args: { readonly pages?: readonly number[] }) =>
+				engine.client.call("dispatch", { command: "pages.rotate", args: { pages: [0, 1], degrees: 90 }, ...args })
+
+			expect((await rotate({ pages: [1] })).widgets.map(entry => entry.page)).toEqual([1])
+			expect((await rotate({ pages: [] })).widgets).toEqual([])
+			expect((await rotate({})).widgets.map(entry => entry.page)).toEqual([0, 1])
+			expect(engine.stats.bytesRead - read).toBeLessThan(source.length / 4)
 		},
 		TIMEOUT
 	)

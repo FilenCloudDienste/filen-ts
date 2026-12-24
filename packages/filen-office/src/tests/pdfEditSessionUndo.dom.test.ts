@@ -66,6 +66,24 @@ describe("PdfEditSessionModel undo and redo", () => {
 		expect(stepPages(call, "widgets")).toEqual([[3, 4]])
 	})
 
+	it("names the pages shown with a command and a dropped signature, none too", async () => {
+		const { model, call } = session()
+
+		await model.dispatch("pages.insertBlank", { at: 1, count: 1 })
+		model.want([3, 4])
+		await settle()
+		await model.dispatch("pages.insertBlank", { at: 1, count: 1 })
+		await model.discardSignature()
+
+		expect(stepPages(call, "dispatch")).toEqual([[], [3, 4]])
+		expect(stepPages(call, "signDiscard")).toEqual([[3, 4]])
+
+		// A touched page left out is read again when it shows.
+		model.want([5])
+		await settle()
+		expect(stepPages(call, "widgets")).toEqual([[3, 4], [5]])
+	})
+
 	it("names only the latest pages read, and a page past them is read again when it shows", async () => {
 		const { model, call } = session()
 		const visited = Array.from({ length: PDF_STEP_WIDGET_PAGES + 2 }, (_, index) => index)

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import type { PdfCommandResult, PdfEditState } from "../core/pdfedit/state"
+import type { PdfCommandResult, PdfEditState, PdfWidgetSummary } from "../core/pdfedit/state"
 import { MupdfPdfDocument, type PdfEditEngine } from "../react/pdfedit/mupdfDocument"
 import { PdfEditSessionModel } from "../react/pdfedit/session"
 import { TEXT_LAYOUT_STALE, type PdfTextLayout } from "../dom/pdfedit/annotations/textAppearance"
@@ -27,7 +27,7 @@ describe("PdfEditSessionModel.dispatch", () => {
 
 		await model.dispatch("pages.insertImage", { at: 0, bytes }, undefined, [bytes.buffer])
 
-		expect(call).toHaveBeenCalledWith("dispatch", { command: "pages.insertImage", args: { at: 0, bytes } }, [bytes.buffer])
+		expect(call).toHaveBeenCalledWith("dispatch", { command: "pages.insertImage", args: { at: 0, bytes }, pages: [] }, [bytes.buffer])
 	})
 
 	it("sends no transfer list when none is given", async () => {
@@ -69,7 +69,7 @@ describe("PdfEditSessionModel.dispatchText", () => {
 
 		await expect(model.dispatchText("annotations.text", ARGS)).resolves.toBe(RESULT)
 		expect(call.mock.calls.map(([op]) => op)).toEqual(["annotationTextPrepare", "dispatch", "annotationTextPrepare", "dispatch"])
-		expect(call).toHaveBeenNthCalledWith(4, "dispatch", { command: "annotations.text", args: { ...ARGS, layout: second } }, [
+		expect(call).toHaveBeenNthCalledWith(4, "dispatch", { command: "annotations.text", args: { ...ARGS, layout: second }, pages: [] }, [
 			second.bytes.buffer
 		])
 	})
@@ -94,7 +94,102 @@ describe("PdfEditSessionModel.dispatchText", () => {
 
 		await model.dispatchText("annotations.importXfdf", { xfdf }, [xfdf.buffer])
 
-		expect(call).toHaveBeenLastCalledWith("dispatch", { command: "annotations.importXfdf", args: { xfdf } }, [xfdf.buffer])
+		expect(call).toHaveBeenLastCalledWith("dispatch", { command: "annotations.importXfdf", args: { xfdf }, pages: [] }, [xfdf.buffer])
+	})
+})
+
+describe("PdfEditSessionModel gestures", () => {
+	const PAGES = 40
+	const text = (page: number, value: string) => ({ page, widgets: [{ id: page, value } as unknown as PdfWidgetSummary] })
+	const state = (revision: number, dirty: boolean) => ({ ...STATE, pageCount: PAGES, revision, dirty }) as PdfEditState
+
+	// An engine whose steps touch their page and the last one, until one is refused and all of them are taken back.
+	function gestureSession() {
+		const refused = new PdfEngineError("badRequest", "forms.invalidValue")
+		let revision = 1
+		let gone = false
+		const call = vi.fn((op: string, args: { readonly args?: { readonly value?: string }; readonly pages?: readonly number[] }) => {
+			if (op === "state") return gone ? Promise.reject(new Error("closed")) : Promise.resolve(state(revision, false))
+			if (op === "widgets") return Promise.resolve((args.pages ?? []).map(page => text(page, "")))
+
+			revision++
+
+			if (args.args?.value === "bad") return Promise.reject(refused)
+
+			return Promise.resolve({ pages: [0, 39], state: state(revision, true), widgets: [text(0, "Ada"), text(39, "Sum")] })
+		})
+		const engine = { call, queued: vi.fn() } as unknown as PdfEditEngine
+		const document = MupdfPdfDocument.open(engine, {
+			pageCount: PAGES,
+			tileSize: 256,
+			facts: { info: null, permissions: null, signatures: null, outline: null }
+		})
+		const model = new PdfEditSessionModel(engine, document, state(1, false))
+		const step = (value: string, final: boolean, id = "fill") =>
+			model.dispatch("forms.setField", { page: 0, widget: 0, value } as never, { id, final })
+
+		return {
+			model,
+			step,
+			refused,
+			ops: () => call.mock.calls.map(([op]) => op),
+			lastPages: () => call.mock.lastCall?.[1].pages,
+			close: () => {
+				gone = true
+			}
+		}
+	}
+
+	it("shows the document as it was when a later step of a gesture is refused", async () => {
+		const { model, step, refused, ops, lastPages } = gestureSession()
+
+		model.want([0, 5])
+		await new Promise(resolve => setTimeout(resolve, 0))
+		await step("Ada", false)
+		expect(model.getSnapshot()).toMatchObject({ state: { dirty: true }, pending: 0 })
+
+		const shown = model.getSnapshot().document
+		const pending: number[] = []
+
+		model.subscribe(() => {
+			pending.push(model.getSnapshot().pending)
+		})
+
+		await expect(step("bad", true)).rejects.toBe(refused)
+		expect(ops()).toEqual(["widgets", "dispatch", "dispatch", "state", "widgets"])
+		expect(lastPages()).toEqual([0, 39])
+
+		const after = model.getSnapshot()
+
+		expect(after).toMatchObject({ state: { dirty: false, revision: 3 }, pending: 0, touched: [0, 39] })
+		expect(after.document).not.toBe(shown)
+		expect(after.widgets.get(0)).toEqual(text(0, "").widgets)
+		expect(after.widgets.get(39)).toEqual(text(39, "").widgets)
+		// Pending until the page shows it.
+		expect(pending).toEqual([1, 0])
+	})
+
+	it("reads nothing more for a refusal that took nothing back", async () => {
+		const { model, step, refused, ops } = gestureSession()
+
+		await expect(step("bad", false)).rejects.toBe(refused)
+		await step("Ada", true)
+		// A new gesture, and a single command.
+		await expect(step("bad", true)).rejects.toBe(refused)
+		await step("Ada", false)
+		await expect(step("bad", true, "other")).rejects.toBe(refused)
+		await expect(model.dispatch("forms.setField", { value: "bad" } as never)).rejects.toBe(refused)
+		expect(new Set(ops())).toEqual(new Set(["dispatch"]))
+		expect(model.getSnapshot().pending).toBe(0)
+	})
+
+	it("passes the refusal on when the engine no longer answers", async () => {
+		const { model, step, refused, close } = gestureSession()
+
+		await step("Ada", false)
+		close()
+		await expect(step("bad", true)).rejects.toBe(refused)
+		expect(model.getSnapshot().pending).toBe(0)
 	})
 })
 

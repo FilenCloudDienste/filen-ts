@@ -40,6 +40,8 @@ export interface LoggedStep {
 	// Per dispatch, the annotations it worked on and made, by name (stepKeys.ts): its arguments' object numbers do not
 	// hold when it runs again.
 	readonly keys: readonly PdfStepKey[]
+	// Per dispatch, when it first ran (ms since the epoch): run again, it writes the same dates.
+	readonly times: readonly number[]
 	// What its dispatches added to the document (PdfCommand.bytes).
 	readonly bytes: number
 }
@@ -50,7 +52,19 @@ export interface PdfDispatched {
 	readonly label: string
 	readonly args: unknown
 	readonly key: PdfStepKey
+	readonly time: number
 	readonly bytes: number
+}
+
+// The operation still open (a gesture continues it).
+interface OpenOperation {
+	// Its gesture's id.
+	readonly id: string | null
+	readonly step: LoggedStep
+	// The journal position before it.
+	readonly before: number
+	// The pages its dispatches so far touched.
+	readonly pages: Set<number>
 }
 
 // A lifetime the engine ends itself (an AbortSignal's shape, without the DOM).
@@ -84,6 +98,9 @@ export interface HeldOutput {
 	// It redacted, changed the protection or invalidated signatures: once it becomes the file, the session starts again
 	// on it.
 	readonly resets: boolean
+	// Appended to the document's own file, which MuPDF then takes the output for: a save that does not become the
+	// drive's file still goes on on the output. A signing save never sets it (signDiscard rebuilds the document).
+	readonly spent?: boolean
 }
 
 // Runs one logged step on `document` as one journal operation.
@@ -101,6 +118,9 @@ export class PdfEditSession {
 	// The steps after `applied` were undone through the journal since its last write, which can redo them.
 	journalRedo = false
 	output: HeldOutput | null = null
+	// The output of an incremental save that did not become the drive's file, while the document reads it (its `source`,
+	// neither its `heap` nor its `base`).
+	private dropped: Mupdf.Buffer | null = null
 	// The last save rewrote the file and the document went on on the one it read before (its history kept): the drive
 	// holds the rewrite, so nothing may be appended to the document's own file (an incremental save would bring back
 	// what the rewrite left out).
@@ -124,8 +144,7 @@ export class PdfEditSession {
 	readonly memory: PdfMemoryProfile
 	fileBytes: number
 	private pages: Map<number, number> | null = null
-	// The operation still open (a gesture continues it): its gesture id, its step, and the journal position before it.
-	private open: { readonly id: string | null; readonly step: LoggedStep; readonly before: number } | null = null
+	private open: OpenOperation | null = null
 
 	constructor(
 		document: Mupdf.PDFDocument,
@@ -157,14 +176,20 @@ export class PdfEditSession {
 	begin(document: Mupdf.PDFDocument, dispatched: PdfDispatched, gesture: string | null): void {
 		if (this.open !== null && (gesture === null || this.open.id !== gesture)) this.endOpen(document)
 
-		const { tool, label, args, key, bytes } = dispatched
+		const { tool, label, args, key, time, bytes } = dispatched
 
 		if (this.open !== null) {
 			const { step } = this.open
 
 			this.open = {
 				...this.open,
-				step: { ...step, args: [...step.args, args], keys: [...step.keys, key], bytes: step.bytes + bytes }
+				step: {
+					...step,
+					args: [...step.args, args],
+					keys: [...step.keys, key],
+					times: [...step.times, time],
+					bytes: step.bytes + bytes
+				}
 			}
 
 			return
@@ -174,22 +199,34 @@ export class PdfEditSession {
 		const before = document.getJournal().position
 
 		document.beginOperation(label)
-		this.open = { id: gesture, step: { tool, label, args: [args], keys: [key], bytes }, before }
+		this.open = { id: gesture, step: { tool, label, args: [args], keys: [key], times: [time], bytes }, before, pages: new Set() }
 	}
 
-	// The command ran: its operation ends, unless a gesture continues it (`final` false).
-	finish(document: Mupdf.PDFDocument, final: boolean): void {
-		if (final) this.endOpen(document)
-		else this.revision++
+	// The command ran and touched `pages`: its operation ends, unless a gesture continues it (`final` false).
+	finish(document: Mupdf.PDFDocument, final: boolean, pages: readonly number[]): void {
+		if (final) {
+			this.endOpen(document)
+
+			return
+		}
+
+		for (const page of pages) this.open?.pages.add(page)
+
+		this.revision++
 	}
 
-	// The command failed: its operation (with a gesture's earlier steps) is rolled back.
-	fail(document: Mupdf.PDFDocument): void {
-		if (this.open === null) return
+	// The command failed: its operation (with a gesture's earlier steps) is rolled back. The pages those steps touched,
+	// null when there were none.
+	fail(document: Mupdf.PDFDocument): readonly number[] | null {
+		const open = this.open
+
+		if (open === null) return null
 
 		this.open = null
 		document.abandonOperation()
 		this.revision++
+
+		return open.step.args.length > 1 ? [...open.pages] : null
 	}
 
 	// Runs `change` in an operation abandoned after it: the document, its history and the revision stay as they were.
@@ -363,8 +400,21 @@ export class PdfEditSession {
 		this.form = formState(document)
 	}
 
-	// Drops a held save (the document closes).
+	// The document closes: what it holds in the heap beside its `heap` and `base` goes.
 	close(): void {
+		this.dropOutput()
+		this.readOn(null)
+	}
+
+	// The document reads another file from here on: `dropped`, the output of a save that did not become the drive's
+	// file, or (null) one held elsewhere. The one it read before goes.
+	readOn(dropped: Mupdf.Buffer | null): void {
+		this.dropped?.destroy()
+		this.dropped = dropped
+	}
+
+	// Drops a held save.
+	dropOutput(): void {
 		const output = this.output
 
 		this.output = null

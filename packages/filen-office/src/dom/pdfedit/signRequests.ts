@@ -6,7 +6,7 @@ import { redactsContent } from "./commands/redact"
 import { pendingSignature } from "./commands/sign"
 import { PdfEngineRefusal, type PdfEngineContext } from "./context"
 import { createPdfDigest } from "./digest"
-import { changed, editing, freeForSave, idle, rebuild, type Editing } from "./editRequests"
+import { changed, changedAll, editing, freeForSave, idle, rebuild, shownPages, writeDocument, type Editing } from "./editRequests"
 import type { PdfSignAnswer, PdfSignPort } from "./protocol"
 import type { PdfRequestHandler } from "./requests"
 import { PdfSignRefusal, signPdfDocument, type PdfSignedRevision } from "./sign"
@@ -157,7 +157,7 @@ export const SIGN_REQUESTS: Handlers = {
 
 		try {
 			if (rewrite) {
-				const written = document.saveToBuffer(composeWriteOptions(PDF_FULL_SAVE_OPTIONS, { encrypt: "keep" }))
+				const written = writeDocument(document, composeWriteOptions(PDF_FULL_SAVE_OPTIONS, { encrypt: "keep" }))
 
 				try {
 					const opened = openWritten(context, written, edit.password)
@@ -211,9 +211,10 @@ export const SIGN_REQUESTS: Handlers = {
 			}
 		}
 	},
-	signDiscard: context => {
+	signDiscard: (context, { pages }) => {
 		const open = editing(context)
 		const { edit } = open
+		const shown = shownPages(pages)
 
 		idle(edit)
 		edit.endOpen(open.document)
@@ -227,13 +228,6 @@ export const SIGN_REQUESTS: Handlers = {
 		edit.log.length = edit.applied
 		edit.pagesChanged()
 
-		const after = editing(context)
-
-		return {
-			value: changed(
-				after,
-				Array.from({ length: after.document.countPages() }, (_, index) => index)
-			)
-		}
+		return { value: changedAll(editing(context), shown) }
 	}
 }

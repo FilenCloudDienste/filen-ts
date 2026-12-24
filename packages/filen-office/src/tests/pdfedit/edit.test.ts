@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { PDF_DESKTOP_MEMORY } from "../../core/pdfedit"
@@ -6,6 +6,7 @@ import type { PdfEngineClient } from "../../dom/pdfedit/client"
 import type { PdfSaveCheck, PdfSaveExpectation } from "../../dom/pdfedit/protocol"
 import { makeFormPdf } from "./fixtures"
 import { startEngine, stopEngines, upload, verifier } from "./harness"
+import { localEdit } from "./localEdit"
 import { signedFixture } from "../pdfSignFixtures"
 import { pdfSignatureFields } from "../../dom/pdf/signatureFields"
 import { budget } from "../timing"
@@ -224,6 +225,69 @@ describe("editing a form in the engine", () => {
 		},
 		TIMEOUT
 	)
+
+	it(
+		"takes back a gesture whose later step is refused: the pages its steps drew are drawn as before it",
+		async () => {
+			const source = makeFormPdf()
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const draw = async (page: number): Promise<unknown> => {
+				const { bitmap } = await engine.client.call("render", {
+					page,
+					scale: 0.5,
+					rotation: 0,
+					tile: [0, 0, 298, 421],
+					priority: "visible"
+				})
+
+				return (bitmap as unknown as { rgba: Uint8ClampedArray }).rgba
+			}
+			const before = [await draw(0), await draw(1)]
+			const step = async (key: string, value: unknown, final: boolean) =>
+				engine.client.call("dispatch", {
+					command: "forms.setField",
+					args: { page: 0, widget: (await widget(engine.client, key)).id, value },
+					op: { id: "fill", final }
+				})
+
+			await step("name", { kind: "text", text: "Ada" }, false)
+			// The page of the group's other button is drawn anew too.
+			expect((await step("choiceA", { kind: "radio" }, false)).pages).toEqual([0, 1])
+			expect(await draw(0)).not.toEqual(before[0])
+			await draw(1)
+
+			await expect(step("fixed", { kind: "text", text: "x" }, true)).rejects.toMatchObject({ failure: "notAllowed" })
+
+			expect(await engine.client.call("state", {})).toMatchObject({ dirty: false, canUndo: false })
+			expect(await draw(0)).toEqual(before[0])
+			expect(await draw(1)).toEqual(before[1])
+		},
+		TIMEOUT
+	)
+
+	it(
+		"reads the form again when a gesture that changed its fields is taken back",
+		async () => {
+			const engine = startEngine(makeFormPdf())
+
+			await engine.open()
+
+			const remove = async (key: string, final: boolean) =>
+				engine.client.call("dispatch", {
+					command: "forms.deleteField",
+					args: { page: 0, widget: key === "" ? 9999 : (await widget(engine.client, key)).id },
+					op: { id: "remove", final }
+				})
+
+			expect((await remove("name", false)).state.form.fields).toBe(4)
+			await expect(remove("", true)).rejects.toMatchObject({ failure: "badRequest" })
+			expect((await engine.client.call("state", {})).form.fields).toBe(5)
+		},
+		TIMEOUT
+	)
 })
 
 describe("saving an edited document", () => {
@@ -345,6 +409,111 @@ describe("saving an edited document", () => {
 		},
 		TIMEOUT
 	)
+
+	it(
+		"saves a form drawn after an undo, a gesture taken back in between or not",
+		async () => {
+			for (const refused of [false, true]) {
+				const source = makeFormPdf()
+				const engine = startEngine(source)
+
+				await engine.open()
+
+				const name = await widget(engine.client, "name")
+				const fixed = await widget(engine.client, "fixed")
+				const set = async (id: number, text: string, final: boolean) => {
+					await engine.client.call("dispatch", {
+						command: "forms.setField",
+						args: { page: 0, widget: id, value: { kind: "text", text } },
+						op: { id: "fill", final }
+					})
+					// The page has fields without an appearance (the combo box, the read-only one): drawn, they get one.
+					await engine.client.call("render", { page: 0, scale: 0.5, rotation: 0, tile: [0, 0, 298, 421], priority: "visible" })
+				}
+
+				await set(name.id, "Typo", true)
+				await engine.client.call("undo", {})
+
+				if (refused) {
+					await set(name.id, "Gone", false)
+					await expect(set(fixed.id, "x", true)).rejects.toMatchObject({ failure: "notAllowed" })
+				}
+
+				for (const value of ["Hello", "Again"]) {
+					await set(name.id, value, true)
+
+					const begun = await engine.client.call("saveBegin", {
+						inputBytes: source.length,
+						memory: PDF_DESKTOP_MEMORY,
+						invalidateConfirmed: false
+					})
+
+					if (begun.status !== "written") throw new Error("refused")
+
+					expect(
+						await checkInVerifier(engine.client, begun.size, { pageCount: 2, versions: begun.versions, encryption: "None" })
+					).toEqual({ ok: true })
+					expect(await pdfjsFieldValues((await upload(engine.client)).bytes)).toMatchObject({ name: value })
+					await engine.client.call("saveEnd", { outcome: "saved", next: "continue" })
+					expect((await widget(engine.client, "name")).id).toBe(name.id)
+				}
+			}
+		},
+		TIMEOUT
+	)
+
+	it("writes a document it cannot pack into object streams with its objects on their own", async () => {
+		const source = makeFormPdf()
+		const { call, open } = localEdit(source)
+		const field = (await call("widgets", { pages: [0] }))[0]?.widgets.find(entry => entry.field === "name")
+
+		await call("dispatch", {
+			command: "forms.setField",
+			args: { page: 0, widget: field?.id, value: { kind: "text", text: "Hello" } }
+		})
+
+		const writes = vi.spyOn(mupdf.PDFDocument.prototype, "saveToBuffer").mockImplementationOnce(() => {
+			throw new Error("cannot find object in xref (28 0 R)")
+		})
+		const begun = await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+		const packed = writes.mock.calls[0]?.[0]
+
+		// The same write, but for the object streams.
+		expect(packed).toMatchObject({ objstms: "yes", garbage: "yes", encrypt: "keep" })
+		expect(writes.mock.calls.slice(1)).toEqual([[{ ...(packed as Record<string, unknown>), objstms: "no" }]])
+		expect(begun).toMatchObject({ status: "written", versions: 1 })
+
+		const written = open()?.edit?.output?.buffer.asUint8Array().slice() ?? new Uint8Array()
+
+		expect(await pdfjsFieldValues(written)).toMatchObject({ name: "Hello" })
+		expect((await call("saveEnd", { outcome: "saved", next: "continue" })).state).toMatchObject({ dirty: false, canUndo: true })
+		await call("close", {})
+	})
+
+	it.each([
+		["a full write that left the heap untrustworthy", false, "malloc (1024 bytes) failed"],
+		["an incremental write", true, "cannot find object in xref (28 0 R)"]
+	])("passes on the failure of %s, written once", async (_name, signed, message) => {
+		const source = signed ? signedFixture("approval-rsa.pdf") : makeFormPdf()
+		const { call, open } = localEdit(source)
+		const field = (await call("widgets", { pages: [0] }))[0]?.widgets.find(entry => entry.type === "text")
+
+		await call("dispatch", {
+			command: "forms.setField",
+			args: { page: 0, widget: field?.id, value: { kind: "text", text: "Hello" } }
+		})
+
+		const writes = vi.spyOn(mupdf.PDFDocument.prototype, "saveToBuffer").mockImplementation(() => {
+			throw new Error(message)
+		})
+
+		await expect(
+			call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+		).rejects.toThrow(message)
+		expect(writes).toHaveBeenCalledTimes(1)
+		expect(open()?.edit?.output).toBeNull()
+		await call("close", {})
+	})
 
 	it(
 		"goes on on the written file opened in place, with a new history",
@@ -573,4 +742,179 @@ describe("saving an edited document", () => {
 		},
 		TIMEOUT
 	)
+
+	it.each([
+		["failed", false],
+		["failed", true],
+		["copied", false],
+		["copied", true]
+	] as const)(
+		"saves a signed document's changes after a save that did not become its file (%s, a change in between: %s)",
+		async (outcome, more) => {
+			const source = signedFixture("approval-rsa.pdf")
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const field = await textField(engine.client)
+			const set = async (text: string) =>
+				engine.client.call("dispatch", {
+					command: "forms.setField",
+					args: { page: 0, widget: field.id, value: { kind: "text", text } }
+				})
+			const save = async (): Promise<Uint8Array> => {
+				const begun = await engine.client.call("saveBegin", {
+					inputBytes: source.length,
+					memory: PDF_DESKTOP_MEMORY,
+					invalidateConfirmed: false
+				})
+
+				if (begun.status !== "written") throw new Error("refused")
+
+				expect(begun.plan.mode).toBe("incremental")
+				expect(
+					await checkInVerifier(engine.client, begun.size, { pageCount: 1, versions: begun.versions, encryption: "None" })
+				).toEqual({ ok: true })
+
+				return (await upload(engine.client)).bytes
+			}
+
+			await set("one")
+
+			// Twice: each dropped save is appended to the one before.
+			for (let round = 0; round < 2; round++) {
+				await save()
+
+				if (more) await expect(set("busy")).rejects.toMatchObject({ failure: "badRequest" })
+
+				const ended = await engine.client.call("saveEnd", { outcome, next: "continue" })
+
+				expect(ended).toMatchObject({ history: "kept", state: { dirty: true, canUndo: true, ownFile: false, fileBehind: false } })
+				// The page's ids still name the same fields.
+				expect(await textField(engine.client)).toMatchObject({ id: field.id, value: round === 0 || !more ? "one" : "more 0" })
+
+				if (more) await set(`more ${String(round)}`)
+			}
+
+			// The drive's file is still the one opened.
+			const drive = await engine.client.call("signatureHints", {})
+			const unsaved = await engine.client.call("verifySignatures", { fields: drive })
+
+			expect(unsaved.signatures.map(signature => signature.changes)).toEqual([null])
+
+			const value = more ? "more 1" : "one"
+			const bytes = await save()
+
+			expect(bytes.subarray(0, source.length)).toEqual(source)
+			expect(await pdfjsFieldValues(bytes)).toMatchObject({ [field.field]: value })
+
+			const check = startEngine(bytes)
+
+			await check.open()
+
+			const report = await check.client.call("verifySignatures", { fields: await check.client.call("signatureHints", {}) })
+
+			expect(report.signatures.map(signature => [signature.state, signature.changes?.allowed])).toEqual([["changed", true]])
+			expect((await engine.client.call("saveEnd", { outcome: "saved", next: "continue" })).state).toMatchObject({
+				dirty: false,
+				ownFile: true
+			})
+
+			// Back past every save, to the file as opened, and forward again.
+			for (let step = 0; step < (more ? 3 : 1); step++) await engine.client.call("undo", {})
+
+			expect(await textField(engine.client)).toMatchObject({ value: "" })
+			expect(await engine.client.call("state", {})).toMatchObject({ canUndo: false, dirty: true })
+			await engine.client.call("redo", {})
+			expect((await textField(engine.client)).value).toBe("one")
+			await save()
+		},
+		TIMEOUT
+	)
+
+	it("holds one dropped save at a time in the heap, until the document reads another file", async () => {
+		const source = signedFixture("approval-rsa.pdf")
+		const { call, open } = localEdit(source)
+		const pages = await call("widgets", { pages: [0] })
+		const field = pages[0]?.widgets.find(entry => entry.type === "text")
+
+		await call("dispatch", {
+			command: "forms.setField",
+			args: { page: 0, widget: field?.id, value: { kind: "text", text: "one" } }
+		})
+
+		const file = open()?.base
+		const dropSave = async (): Promise<mupdf.Buffer> => {
+			await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+
+			const buffer = open()?.edit?.output?.buffer
+
+			if (buffer === undefined) throw new Error("no output")
+
+			await call("saveEnd", { outcome: "failed", next: "continue" })
+			expect(open()).toMatchObject({ source: buffer, heap: file, base: file })
+
+			return buffer
+		}
+
+		const first = await dropSave()
+
+		expect(first.pointer).not.toBe(0)
+
+		const second = await dropSave()
+
+		expect([first.pointer, second.pointer === 0]).toEqual([0, false])
+
+		// The rebuild reads the file the history starts at.
+		await call("undo", {})
+		expect(second.pointer).toBe(0)
+		expect(file?.pointer).not.toBe(0)
+		await call("redo", {})
+
+		const third = await dropSave()
+
+		await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+		await call("saveEnd", { outcome: "saved", next: "continue" })
+		expect(third.pointer).toBe(0)
+
+		await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+		await call("saveEnd", { outcome: "copied", next: "continue" })
+
+		const last = open()?.source
+
+		await call("close", {})
+		expect([last?.pointer, file?.pointer]).toEqual([0, 0])
+	})
+
+	it("ends a dropped save on a rebuilt document when its output does not open", async () => {
+		const source = signedFixture("approval-rsa.pdf")
+		const { call, open } = localEdit(source)
+		const text = async () => (await call("widgets", { pages: [0] }))[0]?.widgets.find(entry => entry.type === "text")
+
+		await call("dispatch", {
+			command: "forms.setField",
+			args: { page: 0, widget: (await text())?.id, value: { kind: "text", text: "one" } }
+		})
+		await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+
+		const buffer = open()?.edit?.output?.buffer
+
+		vi.spyOn(mupdf.Document, "openDocument").mockImplementationOnce(() => {
+			throw new Error("damaged")
+		})
+		expect((await call("saveEnd", { outcome: "failed", next: "continue" })).state).toMatchObject({ dirty: true, canUndo: true })
+		expect(buffer?.pointer).toBe(0)
+		expect((await text())?.value).toBe("one")
+
+		const begun = await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+		const written = open()?.edit?.output?.buffer.asUint8Array().slice() ?? new Uint8Array()
+
+		expect(begun).toMatchObject({ status: "written", versions: 3 })
+		expect(written.subarray(0, source.length)).toEqual(source)
+		expect(Object.values(await pdfjsFieldValues(written))).toContain("one")
+		await call("saveEnd", { outcome: "copied", next: "continue" })
+		await call("undo", {})
+		expect((await text())?.value).toBe("")
+		await call("close", {})
+	})
 })

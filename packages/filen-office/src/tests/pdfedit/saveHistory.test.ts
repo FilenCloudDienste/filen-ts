@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import { PDF_DESKTOP_MEMORY } from "../../core/pdfedit"
 import type { PdfEngineClient } from "../../dom/pdfedit/client"
 import { makeFormPdf, makePdf } from "./fixtures"
 import { startEngine, stopEngines, upload } from "./harness"
+import { localEdit } from "./localEdit"
 import { budget } from "../timing"
 
 // A save writes the document in memory: the object numbers the page holds (widget and annotation ids) stay valid
@@ -186,4 +187,80 @@ describe("the history across a save", () => {
 		},
 		TIMEOUT
 	)
+
+	it.each(["forms.setField", "forms.reset"] as const)(
+		"replays a form step made before a page change on the pages of the file the history starts at (%s)",
+		async command => {
+			const source = makeFormPdf()
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const radio = async (page: number) =>
+				(await engine.client.call("widgets", { pages: [page] }))[0]?.widgets.find(widget => widget.type === "radio")
+
+			// The group's other button is on the second page.
+			await engine.client.call("dispatch", {
+				command: "forms.setField",
+				args: { page: 0, widget: (await radio(0))?.id, value: { kind: "radio" } }
+			})
+
+			if (command === "forms.reset") await engine.client.call("dispatch", { command, args: {} })
+
+			await engine.client.call("dispatch", { command: "pages.insertBlank", args: { at: 0, count: 1 } })
+			// Read before a save: where every page is.
+			expect((await engine.client.call("requiredFields", {})).count).toBe(0)
+			await save(engine.client, source.length)
+
+			expect((await engine.client.call("undo", {})).state).toMatchObject({ pageCount: 2, undoLabel: command, canRedo: true })
+			expect((await radio(0))?.value).toBe(command === "forms.reset" ? "Off" : "A")
+			expect((await radio(1))?.value).toBe(command === "forms.reset" ? "Off" : "A")
+			await engine.client.call("redo", {})
+			expect((await engine.client.call("state", {})).pageCount).toBe(3)
+		},
+		TIMEOUT
+	)
+
+	it("keeps the dates of the steps it runs again, each of a gesture's", async () => {
+		vi.useFakeTimers({ toFake: ["Date"] })
+
+		try {
+			const source = makePdf({ pages: 1 })
+			const { call } = localEdit(source)
+			const at = (second: number) => {
+				vi.setSystemTime(Date.UTC(2026, 0, 2, 3, 4, second))
+			}
+			const note = (x: number, final: boolean) =>
+				call("dispatch", {
+					command: "annotations.shape",
+					args: { page: 0, author: "Ann", kind: "Square", rect: [x, 100, x + 50, 150] },
+					op: { id: "notes", final }
+				})
+			const dates = async () =>
+				(await call("annotations", { pages: [0] }))[0]?.annotations.map(({ created, modified }) => [created, modified])
+
+			at(1)
+			await note(100, false)
+			at(5)
+			await note(200, true)
+			at(9)
+			await note(300, true)
+
+			const made = await dates()
+
+			expect(new Set(made?.flat()).size).toBe(3)
+
+			await call("saveBegin", { inputBytes: source.length, memory: PDF_DESKTOP_MEMORY, invalidateConfirmed: false })
+			await call("saveEnd", { outcome: "saved", next: "continue" })
+			at(30)
+			await call("undo", {})
+			expect(await dates()).toEqual(made?.slice(0, 2))
+			at(40)
+			await call("redo", {})
+			expect(await dates()).toEqual(made)
+			await call("close", {})
+		} finally {
+			vi.useRealTimers()
+		}
+	})
 })

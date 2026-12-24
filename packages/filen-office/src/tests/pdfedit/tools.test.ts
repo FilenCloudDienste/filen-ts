@@ -1,5 +1,5 @@
 import { MessageChannel } from "node:worker_threads"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import * as mupdf from "mupdf"
 import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs"
 import { PDF_DESKTOP_MEMORY } from "../../core/pdfedit"
@@ -12,9 +12,11 @@ import type { PdfSignPort } from "../../dom/pdfedit/protocol"
 import { narrowTarget, newTextFrame } from "../../dom/pdfedit/textEdit/target"
 import { pdfSignatureFields } from "../../dom/pdf/signatureFields"
 import { makeFormPdf, makePdf } from "./fixtures"
-import { startEngine, stopEngines, upload } from "./harness"
+import { startEngine, stopEngines, upload, verifier } from "./harness"
+import { localEdit } from "./localEdit"
 import { scannedPdf, textPage } from "./ocrFixtures"
 import { LATIN_CONTENT, LINE, makeDocument, save, SECOND } from "./textEditFixtures"
+import { signedFixture } from "../pdfSignFixtures"
 import { loadIdentity, signingSubtle, verifySigned } from "../pdfSignCreateFixtures"
 import { budget } from "../timing"
 
@@ -589,6 +591,108 @@ describe("signing with a certificate in the engine", () => {
 			const values = await pdfjsValues(signed)
 
 			expect(values["name"]).toBe("Ada")
+		},
+		TIMEOUT
+	)
+
+	it("signs a rewrite it cannot pack into object streams, its objects on their own", async () => {
+		const identity = await loadIdentity("p256")
+		const source = makeFormPdf()
+		const { call, open } = localEdit(source)
+		const name = (await call("widgets", { pages: [0] }))[0]?.widgets.find(widget => widget.field === "name")
+
+		await call("dispatch", {
+			command: "forms.setField",
+			args: { page: 0, widget: name?.id, value: { kind: "text", text: "Ada" } }
+		})
+		await call("dispatch", { command: "sign.addField", args: fieldArgs(identity, 0, [320, 100, 520, 160]) })
+
+		const writes = vi.spyOn(mupdf.PDFDocument.prototype, "saveToBuffer").mockImplementationOnce(() => {
+			throw new Error("cannot find object in xref (28 0 R)")
+		})
+		const begun = await call("signBegin", {
+			inputBytes: source.length,
+			memory: PDF_DESKTOP_MEMORY,
+			digest: identity.scheme.digest,
+			signer: signerPort(identity)
+		})
+
+		// The rewrite, twice, then the signature's revision.
+		expect(writes.mock.calls).toMatchObject([[{ objstms: "yes" }], [{ objstms: "no" }], ["incremental"]])
+		expect(begun).toMatchObject({ status: "written", versions: 2 })
+
+		const signed = open()?.edit?.output?.buffer.asUint8Array().slice() ?? new Uint8Array()
+
+		expect((await verifySigned(signed)).signatures.map(signature => signature.state)).toEqual(["unchanged"])
+		expect((await pdfjsValues(signed))["name"]).toBe("Ada")
+		await call("close", {})
+	})
+
+	it(
+		"goes on with a signed document after a signing save it did not keep",
+		async () => {
+			const identity = await loadIdentity("p256")
+			const source = signedFixture("approval-rsa.pdf")
+			const engine = startEngine(source)
+
+			await engine.open()
+
+			const widgets = async () => (await engine.client.call("widgets", { pages: [0] }))[0]?.widgets ?? []
+			const fields = await widgets()
+			const save = async (outcome: "saved" | "failed"): Promise<Uint8Array> => {
+				const begun = await engine.client.call("saveBegin", {
+					inputBytes: source.length,
+					memory: PDF_DESKTOP_MEMORY,
+					invalidateConfirmed: false
+				})
+
+				if (begun.status !== "written") throw new Error("refused")
+
+				const check = await verifier(engine.client, begun.size)
+
+				expect(await check.call("checkSaved", { pageCount: 1, versions: begun.versions, encryption: "None" })).toEqual({ ok: true })
+				check.terminate()
+
+				const { bytes } = await upload(engine.client)
+
+				await engine.client.call("saveEnd", { outcome, next: "continue" })
+
+				return bytes
+			}
+
+			await engine.client.call("dispatch", {
+				command: "forms.setField",
+				args: {
+					page: 0,
+					widget: fields.find(widget => widget.type === "text")?.id,
+					value: { kind: "text", text: "Ada" }
+				}
+			})
+
+			// A dropped save first: the signature is appended to what it wrote.
+			const unsaved = await save("failed")
+
+			await engine.client.call("dispatch", { command: "sign.addField", args: fieldArgs(identity, 0, [320, 100, 520, 160]) })
+
+			const { bytes: signed } = await signSave(engine.client, identity, source.length)
+
+			expect(signed.subarray(0, unsaved.length)).toEqual(unsaved)
+			expect((await verifySigned(signed)).signatures.map(signature => signature.state)).toEqual(["changed", "unchanged"])
+			await engine.client.call("saveEnd", { outcome: "failed", next: "continue" })
+
+			const discarded = await engine.client.call("signDiscard", { pages: [0] })
+
+			expect(discarded).toMatchObject({ pages: [0], state: { dirty: true, canRedo: false, undoLabel: "forms.setField" } })
+			// The shown page's widgets, the placed one gone.
+			expect(discarded.widgets.map(entry => [entry.page, entry.widgets.length])).toEqual([[0, fields.length]])
+
+			const saved = await save("saved")
+
+			expect(saved.subarray(0, source.length)).toEqual(source)
+			expect(Object.values(await pdfjsValues(saved))).toContain("Ada")
+			expect((await verifySigned(saved)).signatures.map(signature => [signature.state, signature.changes?.allowed])).toEqual([
+				["changed", true]
+			])
 		},
 		TIMEOUT
 	)

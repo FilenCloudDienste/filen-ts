@@ -192,9 +192,16 @@ export interface PdfEngineOps {
 	widgets: { readonly args: { readonly pages: readonly number[] }; readonly value: readonly PdfPageWidgets[] }
 	// The document's outline as it now is, shaped as pdf.js's getOutline (pages/outline.ts readOutline).
 	editOutline: { readonly args: Record<string, never>; readonly value: readonly PdfEditOutlineNode[] }
-	// One command (commands/index.ts) as one journal operation.
+	// One command (commands/index.ts) as one journal operation. `pages`: the ones the page shows (at most
+	// PDF_STEP_WIDGET_PAGES). A page operation, which moves every page after it, and any command that touches more pages
+	// than that answer the widgets of the touched pages among them only.
 	dispatch: {
-		readonly args: { readonly command: string; readonly args: unknown; readonly op?: PdfCommandOp }
+		readonly args: {
+			readonly command: string
+			readonly args: unknown
+			readonly op?: PdfCommandOp
+			readonly pages?: readonly number[]
+		}
 		readonly value: PdfCommandResult
 	}
 	// The form's required fields still empty (the warning on save): how many, and the first in page order.
@@ -218,7 +225,8 @@ export interface PdfEngineOps {
 	// made the file.
 	writeOutput: { readonly args: { readonly port: unknown }; readonly value: { readonly uploaded: boolean } }
 	// Ends a save: the upload made the file a new version of the document's file ("saved"), a new file beside it
-	// ("copied"), or nothing ("failed"). The held output is dropped, or adopted as the document after "saved".
+	// ("copied"), or nothing ("failed"). The held output is dropped, or adopted as the document: after "saved", and after
+	// an incremental save, which the engine goes on on whatever became of it (its changes stay unsaved unless "saved").
 	saveEnd: { readonly args: { readonly outcome: PdfSaveOutcome; readonly next: PdfAfterSave }; readonly value: PdfSaveEnded }
 	// A second document held open for inserting its pages (pages/sources.ts), and its release.
 	attachSource: {
@@ -368,8 +376,8 @@ export interface PdfEngineOps {
 	// The signing save: the placed signature (sign.addField) signed as the last step of a save, held like saveBegin's
 	// output (serveOutput, writeOutput, saveEnd follow). The CMS is asked for on `signer`.
 	signBegin: { readonly args: PdfSignBeginArgs; readonly value: PdfSignBegun }
-	// A placed signature that was not signed or not kept: its step goes, with the redo of it.
-	signDiscard: { readonly args: Record<string, never>; readonly value: PdfCommandResult }
+	// A placed signature that was not signed or not kept: its step goes, with the redo of it. Answered like an undo.
+	signDiscard: { readonly args: { readonly pages?: readonly number[] }; readonly value: PdfCommandResult }
 }
 
 // `tile`: device pixels of the page at `scale` (its display space × scale), what the bitmap shows.
@@ -567,5 +575,5 @@ export function isToPdfEngine(data: unknown): data is ToPdfEngine {
 // The compiled MuPDF module handed to a starting engine worker (posted before anything else).
 export const PDF_ENGINE_WASM = "filen.pdfEngine.wasm"
 
-// The most pages an undo or redo answers widgets for: those the page shows, not every page it ever read.
+// The most pages a change of the whole document (an undo, a page operation) answers widgets for: those the page shows, not every page it ever read.
 export const PDF_STEP_WIDGET_PAGES = 32

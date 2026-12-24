@@ -34,6 +34,8 @@ export class PdfEditSessionModel {
 	private snapshot: PdfEditSnapshot
 	// A command that can change the outline ran: an undo or redo may change it too.
 	private outlineChanged = false
+	// The gesture whose steps so far were applied, and the pages they touched.
+	private gesture: { readonly id: string; readonly pages: Set<number> } | null = null
 	private readonly listeners = new Set<() => void>()
 	// Pages whose widgets were asked for (answered or not).
 	private readonly asked = new Set<number>()
@@ -114,12 +116,17 @@ export class PdfEditSessionModel {
 		this.held.add(page)
 	}
 
-	// The pages an undo or redo answers widgets for: the latest read or shown; the others are read again when they show.
+	// The pages a change of the whole document answers widgets for: the latest read or shown; the others are read again when they show.
 	private shown(): number[] {
 		return Array.from(this.held).slice(-PDF_STEP_WIDGET_PAGES)
 	}
 
-	private async run(call: () => Promise<PdfCommandResult>, outline: boolean): Promise<PdfCommandResult> {
+	// `refused`: what to show after a change that failed, null when nothing changed.
+	private async run(
+		call: () => Promise<PdfCommandResult>,
+		outline: boolean,
+		refused?: () => Promise<PdfCommandResult | null>
+	): Promise<PdfCommandResult> {
 		this.pending(1)
 
 		let result: PdfCommandResult
@@ -127,7 +134,10 @@ export class PdfEditSessionModel {
 		try {
 			result = await call()
 		} catch (error) {
-			this.pending(-1)
+			const after = refused === undefined ? null : await refused()
+
+			if (after === null) this.pending(-1)
+			else this.apply(after, outline)
 
 			throw error
 		}
@@ -150,7 +160,53 @@ export class PdfEditSessionModel {
 
 		if (outline) this.outlineChanged = true
 
-		return this.run(() => this.engine.call("dispatch", { command, args, ...(op === undefined ? {} : { op }) }, transfer), outline)
+		const send = (): Promise<PdfCommandResult> =>
+			this.engine.call("dispatch", { command, args, ...(op === undefined ? {} : { op }), pages: this.shown() }, transfer)
+
+		return op === undefined
+			? this.run(send, outline)
+			: this.run(
+					() => this.step(op, send),
+					outline,
+					() => this.rolledBack(op)
+				)
+	}
+
+	// A gesture's step, its touched pages kept while the gesture goes on.
+	private async step(op: PdfCommandOp, send: () => Promise<PdfCommandResult>): Promise<PdfCommandResult> {
+		const result = await send()
+
+		if (op.final) {
+			this.gesture = null
+
+			return result
+		}
+
+		if (this.gesture?.id !== op.id) this.gesture = { id: op.id, pages: new Set() }
+
+		for (const page of result.pages) this.gesture.pages.add(page)
+
+		return result
+	}
+
+	// A refused step takes its gesture's earlier ones back: the pages they touched as the engine now has them. Null when
+	// there were none, or the engine does not answer.
+	private async rolledBack(op: PdfCommandOp): Promise<PdfCommandResult | null> {
+		const { gesture } = this
+
+		if (gesture?.id !== op.id) return null
+
+		this.gesture = null
+
+		const held = this.shown().filter(page => gesture.pages.has(page))
+
+		try {
+			const [state, widgets] = await Promise.all([this.engine.call("state", {}), this.engine.call("widgets", { pages: held })])
+
+			return { pages: [...gesture.pages], state, widgets }
+		} catch {
+			return null
+		}
 	}
 
 	// A command that makes or changes text boxes, their text laid out first where embedded fonts draw it
@@ -203,7 +259,7 @@ export class PdfEditSessionModel {
 
 	// A placed certificate signature that was not signed or not kept goes (signDiscard).
 	discardSignature(): Promise<PdfCommandResult> {
-		return this.run(() => this.engine.call("signDiscard", {}), false)
+		return this.run(() => this.engine.call("signDiscard", { pages: this.shown() }), false)
 	}
 
 	// The widgets of these pages, read once each (batched). A view calls it whenever its page shows: a held page is not
