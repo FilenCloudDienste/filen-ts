@@ -4,8 +4,8 @@ import { run } from "@filen/shared"
 import { withSystemPresentation } from "@/lib/systemPresentation"
 import logger from "@/lib/logger"
 
-// How long after returning to the foreground a still-pending shareAsync is considered
-// abandoned. Android's chooser runs as a separate activity and can fail to deliver its
+// Android only: how long after returning to the foreground a still-pending shareAsync is
+// considered abandoned. The chooser runs as a separate activity and can fail to deliver its
 // activity result back to the app (issue #77) — expo-sharing's promise then never settles,
 // which would leave the presentation coordinator suppressed (privacy cover off, biometric
 // re-lock disabled) and the caller's cleanup unreached for the rest of the process. A
@@ -14,13 +14,27 @@ import logger from "@/lib/logger"
 export const SHARE_SETTLE_GRACE_MS = 1500
 
 /**
- * shareAsync raced against a foreground-return watchdog so a dropped activity result can
- * never hang the wrapper. Watchdog settles by RESOLVING — the module's own "result
+ * shareAsync, on Android raced against a foreground-return watchdog so a dropped activity
+ * result can never hang the wrapper. Watchdog settles by RESOLVING — the module's own "result
  * received" behavior resolves null too; from the user's point of view the share completed
  * or was dismissed. The native module's stale-request latch is handled separately by the
- * expo-sharing patch; this guard exists so no share can wedge the JS side regardless.
+ * expo-sharing patch; this guard exists so no Android share can wedge the JS side regardless.
+ *
+ * iOS awaits shareAsync alone: the sheet is presented inside the app and stays open across
+ * inactive → active, so a foreground return says nothing about it, and settling early would
+ * delete the file it still refers to. Its completion handler resolves on every dismissal.
+ * While the sheet is open the presentation coordinator stays active, as for every picker: after
+ * an absence longer than lockAfter the biometric re-lock happens when the sheet is dismissed,
+ * not on return. Accepted residual: a sheet UIKit never presents leaves the promise pending and
+ * the presentation active until the process ends. The caller's cleanup never runs, the biometric
+ * re-lock stays suppressed, the privacy cover no longer shows while the app is merely inactive
+ * (a backgrounded app is still covered), and incoming shares keep waiting.
  */
 function shareAsyncWithSettleWatchdog(uri: string, options: Sharing.SharingOptions): Promise<void> {
+	if (Platform.OS !== "android") {
+		return Sharing.shareAsync(uri, options)
+	}
+
 	return new Promise<void>((resolve, reject) => {
 		let settled = false
 		let graceTimer: ReturnType<typeof setTimeout> | null = null

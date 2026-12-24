@@ -141,6 +141,50 @@ describe("shareTmpFile", () => {
 	})
 })
 
+// iOS presents the share sheet inside the app, so it stays open across inactive → active.
+describe("shareTmpFile — iOS sheet open across an app interruption", () => {
+	beforeEach(() => {
+		vi.useFakeTimers()
+		appStateHandlers.clear()
+		Platform.OS = "ios"
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it("keeps the file until the sheet is dismissed", async () => {
+		let dismissSheet: () => void = () => {}
+
+		mockShareAsync.mockReset().mockReturnValue(
+			new Promise<void>(resolve => {
+				dismissSheet = resolve
+			})
+		)
+
+		const cleanup = vi.fn()
+		const promise = shareTmpFile({ uri: "file:///tmp/a.txt", name: "a.txt", cleanup })
+
+		await vi.advanceTimersByTimeAsync(100)
+
+		expect(mockShareAsync).toHaveBeenCalledTimes(1)
+
+		emitAppState("inactive")
+		emitAppState("active")
+
+		await vi.advanceTimersByTimeAsync(SHARE_SETTLE_GRACE_MS * 10)
+
+		expect(cleanup).not.toHaveBeenCalled()
+
+		dismissSheet()
+
+		const result = await promise
+
+		expect(result.success).toBe(true)
+		expect(cleanup).toHaveBeenCalledTimes(1)
+	})
+})
+
 // The chooser's activity result can be dropped on Android (issue #77): expo-sharing's promise
 // then never settles, which would hang the wrapper — cleanup unreached, presentation
 // coordination (privacy cover / biometric re-lock) suppressed for the rest of the process.
@@ -149,6 +193,7 @@ describe("shareTmpFile — settle watchdog (dropped activity result)", () => {
 		vi.useFakeTimers()
 		appStateHandlers.clear()
 		vi.mocked(logger.warn).mockClear()
+		Platform.OS = "android"
 		// Never settles — the wedged-module scenario.
 		mockShareAsync.mockReset().mockReturnValue(new Promise<void>(() => {}))
 	})

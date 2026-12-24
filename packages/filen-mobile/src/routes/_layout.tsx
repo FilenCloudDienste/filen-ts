@@ -181,6 +181,10 @@ const RootLayout = () => {
 					>
 						<NotifierWrapper useRNScreensOverlay={true}>
 							<QueryClientProvider client={queryClient}>
+								{/* Outside ActionSheetProvider: on Android its sheet is a later sibling of everything inside
+								  * the provider and would cover the lock. Before it, so the lock state is published ahead
+								  * of every consumer's effects; the overlay's z-index paints it on top. */}
+								{isAuthed && <Biometric />}
 								<ActionSheetProvider>
 									<View className="flex-1 bg-background">
 										{/* Offline banner for the UNAUTHED surface (login / register / public link) —
@@ -190,12 +194,7 @@ const RootLayout = () => {
 										<OfflineBanner />
 										{/* App-switcher/background privacy cover (app-wide React FullWindowOverlay — see PrivacyScreen). */}
 										<PrivacyScreen />
-										{isAuthed && (
-											<Fragment>
-												<Biometric />
-												<AccountReminders />
-											</Fragment>
-										)}
+										{isAuthed && <AccountReminders />}
 										<Stack
 											screenOptions={{
 												headerShown: false,

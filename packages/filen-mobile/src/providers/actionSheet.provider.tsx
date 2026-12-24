@@ -7,6 +7,7 @@ import { useResolveClassNames } from "@/hooks/useResolveClassNames"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { BackHandler, useWindowDimensions, Platform } from "react-native"
 import { actionSheetNeedsTopInset } from "@/providers/actionSheetLayout"
+import useAppStore from "@/stores/useApp.store"
 import { t } from "@/lib/i18n"
 
 export type ShowActionSheetOptions = {
@@ -113,6 +114,12 @@ const ActionSheetProviderInner = ({ children }: { children: React.ReactNode }) =
 						visibleRef.current = false
 
 						if (!wasVisible) {
+							return
+						}
+
+						// The sheet stays mounted under the app lock, where a screen reader can still reach it.
+						// null (signed out or not published yet) is not locked.
+						if (useAppStore.getState().biometricUnlocked === false) {
 							return
 						}
 
