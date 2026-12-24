@@ -1,17 +1,31 @@
 import { refuseOffline } from "@/lib/refuseOffline"
-import { isDirectoryRunRow, useTransfersStore, type FailedDirectory, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import {
+	isDirectoryRunRow,
+	transferById,
+	useTransfersStore,
+	type FailedDirectory,
+	type Transfer
+} from "@/features/transfers/store/useTransfersStore"
 
 // Running a failed transfer again, from what its row kept (Transfer.retry): the user's own request, so no retry
-// policy of the SDK's is repeated here. A retried row leaves the list; the new run adds its own. Imports nothing that
-// starts a transfer, so the upload runners can offer it (retryActions.ts starts them for a row).
+// policy of the SDK's is repeated here. A retried row leaves the list in the tick its new run adds its own, and stays
+// when that run never starts (no storage left, a dismissed prompt or save picker). Imports nothing that starts a
+// transfer, so the upload runners can offer it (retryActions.ts starts them for a row).
 
-export type StartFileUploads = (files: File[], parentUuid: string | null) => void
-export type StartDirectoryUploads = (directories: FailedDirectory[]) => void
-
-// What the failed directory rows among `rows` retry, together: they end in one summary.
-export function failedDirectoriesOf(rows: readonly Transfer[]): FailedDirectory[] {
-	return rows.flatMap(row => (row.retry?.kind === "directory" ? row.retry.directories : []))
+// A file to upload and the directory it goes into, null for the root.
+export interface UploadTarget {
+	file: File
+	parentUuid: string | null
 }
+
+// What a new run tells of the rows it re-runs, by their index in what it was given (all of them without): `taken` once it
+// holds them or has nothing of them left to run, false once it refused them.
+export type RetrySettle = (taken: boolean, indexes?: readonly number[]) => void
+export type StartFileUploads = (uploads: UploadTarget[], settle: RetrySettle) => Promise<void>
+export type StartDirectoryUploads = (directories: FailedDirectory[], settle: RetrySettle) => Promise<void>
+
+// Failed rows whose new run has neither taken nor refused them yet. They still show Retry, which must not start them twice.
+const pending = new Set<string>()
 
 // A failed offline-store row retries through the store by its item (nativeTransfers.ts's retryOfflineRows).
 export function canRetry(transfer: Transfer): boolean {
@@ -31,51 +45,95 @@ export function canUploadAgain(transfer: Transfer): boolean {
 	)
 }
 
-// Re-runs the retryable file rows into the directory each went to, one run per directory, and takes them, the failed
-// directories' and the download rows out of the list. Returns the other rows among them, for the caller to start (a
-// native row leaves the list once main re-issued it, a video export's with its new run).
-export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploads): Transfer[] {
-	const uploads = new Map<string | null, File[]>()
-	const others: Transfer[] = []
-	const retried = new Set<string>()
+// The rows a retry may start now.
+export function startableRows(rows: readonly Transfer[]): Transfer[] {
+	return rows.filter(row => canRetry(row) && !pending.has(row.id))
+}
+
+// Starts a new run for failed `rows` (startableRows), holding off any other retry of each until the run took or refused
+// it, or ended. `start` runs synchronously: a save picker needs the click.
+export async function runRetry(rows: readonly Transfer[], start: (settle: RetrySettle) => Promise<void>): Promise<void> {
+	const open = new Set(rows.map(row => row.id))
+
+	function release(ids: Iterable<string>): void {
+		for (const id of ids) {
+			if (open.delete(id)) {
+				pending.delete(id)
+			}
+		}
+	}
+
+	for (const id of open) {
+		pending.add(id)
+	}
+
+	try {
+		await start((taken, indexes) => {
+			const settled = indexes === undefined ? rows : indexes.flatMap(index => rows[index] ?? [])
+
+			release(settled.map(row => row.id))
+
+			if (taken) {
+				removeRetried(settled)
+			}
+		})
+	} finally {
+		release(open)
+	}
+}
+
+// Takes rows a new run holds out of the list. Directories that failed onto a running upload's last row since it was
+// retried (failRunDirectory) stay on it.
+function removeRetried(rows: readonly Transfer[]): void {
+	const store = useTransfersStore.getState()
+	const gone = new Set<string>()
 
 	for (const row of rows) {
-		if (row.status !== "error" || row.retry === undefined) {
-			continue
-		}
+		const current = transferById(store.transfers, row.id)?.retry
 
-		if (row.retry.kind === "native" || row.retry.kind === "videoExport") {
-			others.push(row)
+		if (row.retry?.kind === "directory" && current?.kind === "directory" && current.directories.length > row.retry.directories.length) {
+			const directories = current.directories.slice(row.retry.directories.length)
 
-			continue
-		}
-
-		retried.add(row.id)
-
-		if (row.retry.kind !== "upload") {
-			others.push(row)
-
-			continue
-		}
-
-		const files = uploads.get(row.parentUuid)
-
-		if (files === undefined) {
-			uploads.set(row.parentUuid, [row.retry.file])
+			store.setRetry(row.id, { ...current, directories })
+			store.setSize(
+				row.id,
+				directories.reduce((sum, directory) => sum + directory.files.reduce((bytes, entry) => bytes + entry.file.size, 0), 0)
+			)
 		} else {
-			files.push(row.retry.file)
+			gone.add(row.id)
 		}
 	}
 
-	if (retried.size > 0) {
-		useTransfersStore.getState().removeMany(retried)
+	if (gone.size > 0) {
+		store.removeMany(gone)
+	}
+}
+
+// Re-runs the retryable upload rows: the files together, each into the directory it went to, and the failed directories
+// together. Either ends in one summary.
+export function retryUploadRows(rows: readonly Transfer[], start: StartFileUploads, startDirectories?: StartDirectoryUploads): void {
+	const fileRows: Transfer[] = []
+	const uploads: UploadTarget[] = []
+	const directoryRows: Transfer[] = []
+	const directories: FailedDirectory[] = []
+
+	for (const row of startableRows(rows)) {
+		if (row.retry?.kind === "directory") {
+			directoryRows.push(row)
+			directories.push(...row.retry.directories)
+		} else if (row.retry?.kind === "upload") {
+			fileRows.push(row)
+			uploads.push({ file: row.retry.file, parentUuid: row.parentUuid })
+		}
 	}
 
-	for (const [parentUuid, files] of uploads) {
-		start(files, parentUuid)
+	if (uploads.length > 0) {
+		void runRetry(fileRows, settle => start(uploads, settle))
 	}
 
-	return others
+	if (directories.length > 0 && startDirectories !== undefined) {
+		void runRetry(directoryRows, settle => startDirectories(directories, settle))
+	}
 }
 
 // The summary toast's "Retry failed" for the upload runs `batchIds`: the retryable failed rows they left, read again
@@ -98,14 +156,8 @@ export function retryFailedRuns(
 	}
 
 	return () => {
-		if (refuseOffline()) {
-			return
-		}
-
-		const directories = failedDirectoriesOf(retryUploadRows(failedRows(), start))
-
-		if (directories.length > 0) {
-			startDirectories?.(directories)
+		if (!refuseOffline()) {
+			retryUploadRows(failedRows(), start, startDirectories)
 		}
 	}
 }

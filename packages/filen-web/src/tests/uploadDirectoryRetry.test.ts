@@ -245,6 +245,45 @@ describe("a directory that could not be created", () => {
 		expect(createDirectory).not.toHaveBeenCalled()
 	})
 
+	it("keeps the row of a directory whose retry does not fit, from the summary and from the row", async () => {
+		failOnce(INVALID, "a")
+		await run(tree(["a"], ["a/x.txt"]))
+
+		const kept = failedDirectoryRows()
+
+		queryClient.setQueryData(ACCOUNT_QUERY_KEY, { storageUsed: 0n, maxStorage: 1n })
+		getUserInfo.mockResolvedValue(testUserInfo({ storageUsed: 0n, maxStorage: 1n }))
+
+		for (const retry of [
+			clickRetry,
+			() => {
+				retryTransfers(kept)
+			}
+		]) {
+			useReminderStore.getState().closeStorageFull()
+			retry()
+			await vi.waitFor(() => {
+				expect(useReminderStore.getState().storageFullRequested).toBe(true)
+			})
+		}
+
+		expect(kept).toHaveLength(1)
+		expect(failedDirectoryRows()).toEqual(kept)
+		expect(createDirectory).not.toHaveBeenCalled()
+
+		// Refused twice, it still runs once there is room.
+		queryClient.setQueryData(ACCOUNT_QUERY_KEY, { storageUsed: 0n, maxStorage: 1n << 40n })
+		await vi.waitFor(() => {
+			retryTransfers(kept)
+
+			expect(createDirectory).toHaveBeenCalledOnce()
+		})
+		await settled()
+
+		expect(uploads()).toEqual([`${at("a")}/x.txt`])
+		expect(failedDirectoryRows()).toEqual([])
+	})
+
 	it("leaves no row of a cancelled run", async () => {
 		createDirectory.mockImplementation(() => {
 			useTransfersStore.getState().cancelUploadBatches(new Set(Object.keys(useTransfersStore.getState().uploadBatches)))

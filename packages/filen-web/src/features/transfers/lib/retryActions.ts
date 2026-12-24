@@ -1,20 +1,15 @@
 import { refuseOffline } from "@/lib/refuseOffline"
-import { startUploads } from "@/features/drive/lib/upload"
+import { startUploads, startUploadsInto } from "@/features/drive/lib/upload"
 import { retryDirectoryUploads } from "@/features/drive/lib/uploadDirectory"
 import { startDownloads } from "@/features/drive/lib/download"
 import { retryVideoExport } from "@/features/preview/videoEdit/keptExport"
 import { retryNativeTransfers, retryOfflineRows } from "@/features/transfers/lib/nativeTransfers"
-import { failedDirectoriesOf, retryUploadRows } from "@/features/transfers/lib/retry"
+import { retryUploadRows, runRetry, startableRows } from "@/features/transfers/lib/retry"
 import { useTransfersStore, type RetryOrigin, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 // A transfer row's Retry and Upload again (transferRow.tsx), starting uploads as the upload menu does: from the page.
-// `origin` is how the re-run started (lib/autoRestart.ts).
 
-function startFileUploads(files: File[], parentUuid: string | null, origin?: RetryOrigin): void {
-	void (origin === undefined ? startUploads(files, parentUuid) : startUploads(files, parentUuid, origin))
-}
-
-// Re-runs the rows that can be: their uploads into the directory each went to, the directories that failed whole and
+// Re-runs the rows that can be: their uploads, each into the directory it went to, the directories that failed whole and
 // the desktop app's native rows (through main) in one call each, and each download and video export as it was asked for.
 // `origin` is how the re-run started (lib/autoRestart.ts); a manual Retry passes none, so its run may restart once.
 export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin): void {
@@ -22,39 +17,51 @@ export function retryTransfers(rows: readonly Transfer[], origin?: RetryOrigin):
 		return
 	}
 
-	const native: Transfer[] = []
-	const others = retryUploadRows(rows, (files, parentUuid) => {
-		startFileUploads(files, parentUuid, origin)
-	})
+	// Restarted once, whatever comes of it: a row its new run refuses waits for the user.
+	if (origin?.autoRestarted === true) {
+		useTransfersStore.getState().clearNetworkFailed(new Set(rows.map(row => row.id)))
+	}
 
-	for (const row of others) {
-		if (row.retry?.kind === "download") {
-			void (origin === undefined ? startDownloads(row.retry.items) : startDownloads(row.retry.items, origin))
-		} else if (row.retry?.kind === "native") {
-			native.push(row)
-		} else if (row.retry?.kind === "videoExport") {
-			retryVideoExport(row.retry.request, row.id)
+	const startable = startableRows(rows)
+
+	retryUploadRows(
+		startable,
+		(uploads, settle) => startUploadsInto(uploads, origin, settle),
+		(directories, settle) =>
+			retryDirectoryUploads(directories, origin, () => {
+				settle(true)
+			})
+	)
+
+	for (const row of startable) {
+		const { retry } = row
+
+		if (retry?.kind === "download") {
+			void runRetry([row], settle =>
+				startDownloads(retry.items, origin, () => {
+					settle(true)
+				})
+			)
+		} else if (retry?.kind === "videoExport") {
+			// Takes the row out itself, and puts it back when the run fails without one of its own.
+			retryVideoExport(retry.request, row.id)
 		}
 	}
 
-	const directories = failedDirectoriesOf(others)
-
-	if (directories.length > 0) {
-		void retryDirectoryUploads(directories, origin)
-	}
+	const native = startable.filter(row => row.retry?.kind === "native")
 
 	if (native.length > 0) {
-		void retryNativeTransfers(native, origin)
+		void runRetry(native, () => retryNativeTransfers(native, origin))
 	}
 
-	const offline = rows.filter(row => row.status === "error" && row.offlineItem !== undefined)
+	const offline = startable.filter(row => row.offlineItem !== undefined)
 
 	if (offline.length > 0) {
-		void retryOfflineRows(offline)
+		void runRetry(offline, () => retryOfflineRows(offline))
 	}
 }
 
-// "Upload again": the file picker, aimed at the failed row's directory; a pick replaces the row.
+// "Upload again": the file picker, aimed at the failed row's directory; a pick whose upload starts replaces the row.
 export function uploadAgain(row: Transfer): void {
 	if (refuseOffline()) {
 		return
@@ -81,8 +88,11 @@ export function uploadAgain(row: Transfer): void {
 			done()
 
 			if (files.length > 0) {
-				useTransfersStore.getState().remove(row.id)
-				startFileUploads(files, parentUuid)
+				void startUploads(files, parentUuid, taken => {
+					if (taken) {
+						useTransfersStore.getState().remove(row.id)
+					}
+				})
 			}
 		},
 		{ once: true }

@@ -1,11 +1,11 @@
 import type { File as SdkFile } from "@filen/sdk-rs"
 import { refuseOffline } from "@/lib/refuseOffline"
 import { hashKey } from "@tanstack/react-query"
-import { sumBytes } from "@filen/shared"
+import { extensionStart, fileStem, sumBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { runOp, type VoidActionOutcome } from "@/lib/actions/outcome"
 import { toastSummary } from "@/lib/actions/bulkToast"
-import { retryFailedRuns } from "@/features/transfers/lib/retry"
+import { retryFailedRuns, type RetrySettle, type UploadTarget } from "@/features/transfers/lib/retry"
 import { toastTransferStarted } from "@/features/transfers/lib/transferStartToast"
 import { openProgressChannel } from "@/features/transfers/lib/progressChannel"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
@@ -27,6 +27,7 @@ import {
 	type FailedDirectory,
 	type RetryOrigin,
 	type Transfer,
+	type TransferRetry,
 	type TransfersStore,
 	type UploadBatchRef,
 	type UploadBatchTotals
@@ -44,9 +45,16 @@ import { warmUploadThumbnail } from "@/features/drive/lib/thumbGenerators"
 import { holdUploadEchoes } from "@/features/drive/lib/uploadEchoes"
 import { addAccountStorageUsed, ensureUploadQuota } from "@/features/drive/lib/quota"
 import { claimUploadName } from "@/features/drive/lib/uploadClaims"
-import { claimUnconvertedName, findNameConflicts, namesHeldIn, resolveNames, withClaims } from "@/features/drive/lib/nameConflicts"
+import {
+	claimUnconvertedName,
+	findNameConflicts,
+	namesHeldIn,
+	resolveNames,
+	withClaims,
+	type HeldNames
+} from "@/features/drive/lib/nameConflicts"
 import { askNameConflicts } from "@/features/drive/lib/nameConflictAsk"
-import { fileNamed, namedForUpload } from "@/features/drive/lib/uploadNames"
+import { fileNamed, pickedUploadFiles } from "@/features/drive/lib/uploadNames"
 
 // Injected collaborators so a single upload attempt is unit-testable without a worker or a query
 // client — mirrors runCreateDirectory's shape (features/drive/lib/createDirectory.ts). `store` needs `remove`
@@ -137,6 +145,8 @@ export async function runUpload(
 		counted?: number
 		name?: string
 		row?: Omit<Transfer, "paused">
+		// What a failure is retried from when that is not `file`: a converted HEIC's original (heicRetryFile).
+		source?: File | undefined
 		// Plain files of one batch share it (startUploads).
 		quotaStop?: QuotaStop
 		// How a re-run started (retryActions.ts), kept on its failed row's payload.
@@ -151,6 +161,7 @@ export async function runUpload(
 
 	const row = args.row ?? uploadRow(file, parentUuid, batch)
 	const { id } = row
+	const retry: TransferRetry = { kind: "upload", file: args.source ?? file, ...args.origin }
 
 	if (args.row === undefined) {
 		deps.store.add(row, args.counted)
@@ -162,7 +173,7 @@ export async function runUpload(
 	if (stop?.refusal !== undefined) {
 		logTransferFailure(id, stop.refusal)
 		deps.store.settle(id, "error", stop.refusal)
-		deps.store.setRetry?.(id, { kind: "upload", file, ...args.origin })
+		deps.store.setRetry?.(id, retry)
 
 		return { status: "error", dto: stop.refusal }
 	}
@@ -178,9 +189,7 @@ export async function runUpload(
 
 			const failure = quotaStopFailure(deps, stop, asErrorDTO(e))
 
-			return settleTransferFailure(deps.store, id, failure, { kind: "upload", file, ...args.origin })
-				? { status: "cancelled" }
-				: { status: "error", dto: failure }
+			return settleTransferFailure(deps.store, id, failure, retry) ? { status: "cancelled" } : { status: "error", dto: failure }
 		}
 
 		stop?.inFlight.delete(id)
@@ -241,11 +250,13 @@ async function runRunFileUpload(
 		batch: UploadBatchRef
 		counted?: number
 		name?: string
+		source?: File | undefined
 		quotaStop?: QuotaStop
 		origin?: RetryOrigin | undefined
 	}
 ): Promise<UploadOutcome> {
 	const { parentUuid, file, batch } = args
+	const source = args.source ?? file
 	const id = crypto.randomUUID()
 	const stop = args.quotaStop
 
@@ -253,7 +264,7 @@ async function runRunFileUpload(
 
 	if (stop?.refusal !== undefined) {
 		logTransferFailure(id, stop.refusal)
-		deps.store.settleRunFile(id, "error", stop.refusal, { name: args.name ?? file.name, parentUuid, file })
+		deps.store.settleRunFile(id, "error", stop.refusal, { name: args.name ?? file.name, parentUuid, file: source })
 
 		return { status: "error", dto: stop.refusal }
 	}
@@ -279,7 +290,7 @@ async function runRunFileUpload(
 			deps.store.settleRunFile(id, "error", dto, {
 				name: args.name ?? file.name,
 				parentUuid,
-				file,
+				file: source,
 				...(networkFailedAt === undefined ? {} : { networkFailedAt })
 			})
 
@@ -511,36 +522,102 @@ export function withPreparedName(file: File, prepared: File, names: UploadNames)
 		: withUploadName(prepared, names.rename)
 }
 
-// One file of a batch: the names it uploads under, and the release of their claims (uploadClaims.ts).
+// What a failed upload of a HEIC file to convert is retried from: `file` as picked, disk-backed, never the JPEG made of
+// it, which is held in memory. Under a name that converts to the one its conflict gave it, so that a retry asks nothing.
+export function heicRetryFile(file: File, rename: UploadRename | undefined): File {
+	return rename === undefined ? file : fileNamed(file, `${fileStem(rename.to)}${file.name.slice(extensionStart(file.name))}`)
+}
+
+// One file of a run: its index in the picks, the directory it goes into, the names it uploads under, and the release of
+// their claims (uploadClaims.ts).
 interface PlannedUpload extends UploadNames {
+	pick: number
+	parentUuid: string | null
 	file: File
 	release: () => void
 }
 
-// Uploads picked or dropped files into `parentUuid`. Their names are checked first against what the directory holds
+// Uploads picked or dropped files into `parentUuid` (startUploadsInto).
+export function startUploads(picked: File[], parentUuid: string | null, settle?: RetrySettle): Promise<void> {
+	return startUploadsInto(
+		picked.map(file => ({ file, parentUuid })),
+		undefined,
+		settle
+	)
+}
+
+// Uploads files, each into its own directory, as one run. Their names are checked first against what each directory holds
 // (its listing from the cache, read once when none is current) and what other uploads of this tab are about to create
 // there, and against each other: the files clashing with nothing start at once, the others once the user answered the
-// conflict prompt for them (Replace makes a new version, Keep both a numbered name, Skip leaves one out). Without a
-// listing to check against (none held, none readable) every file starts as picked. Offline, nothing starts. A name the
-// SDK refuses uploads under its encoded form, and the OS's junk is left out (uploadNames.ts). `origin` is how a re-run
-// started (retryActions.ts).
-export async function startUploads(picked: File[], parentUuid: string | null, origin?: RetryOrigin): Promise<void> {
+// conflict prompts for them, one per directory (Replace makes a new version, Keep both a numbered name, Skip leaves one
+// out). Without a listing to check against (none held, none readable) a directory's files start as picked. Offline,
+// nothing starts. A name the SDK refuses uploads under its encoded form, and the OS's junk is left out (uploadNames.ts).
+// `origin` is how a re-run started (retryActions.ts), and `settle` hears which picks the upload took: those that start,
+// the junk and the ones the user skipped; files that do not fit and a dismissed prompt refuse theirs.
+export async function startUploadsInto(picked: readonly UploadTarget[], origin?: RetryOrigin, settle?: RetrySettle): Promise<void> {
 	if (picked.length === 0 || refuseOffline()) {
 		return
 	}
 
-	// The names, the conversion preference and the target's names are read together.
-	const [files, convertHeic, held] = await Promise.all([
-		namedForUpload(picked),
-		heicUploadConversionEnabled(defaultHeicUploadDeps, picked),
-		namesHeldIn(parentUuid)
-	])
+	const pickedFiles = picked.map(({ file }) => file)
 
-	if (files.length === 0) {
-		return
+	// The names, the conversion preference and the targets' names are read together.
+	const [named, convertHeic, targets] = await Promise.all([
+		pickedUploadFiles(pickedFiles),
+		heicUploadConversionEnabled(defaultHeicUploadDeps, pickedFiles),
+		Promise.all(
+			[...new Set(picked.map(({ parentUuid }) => parentUuid))].map(async parentUuid => ({
+				parentUuid,
+				held: await namesHeldIn(parentUuid)
+			}))
+		)
+	])
+	const filesInto = new Map<string | null, PickedFile[]>(targets.map(({ parentUuid }) => [parentUuid, []]))
+	const junk: number[] = []
+
+	for (const [pick, { parentUuid }] of picked.entries()) {
+		const file = named[pick]
+
+		if (file === undefined) {
+			junk.push(pick)
+		} else {
+			filesInto.get(parentUuid)?.push({ pick, file })
+		}
 	}
 
-	const candidates = files.map(file => ({
+	if (junk.length > 0) {
+		settle?.(true, junk)
+	}
+
+	const plans = targets.map(({ parentUuid, held }) => planUploads(filesInto.get(parentUuid) ?? [], parentUuid, held, convertHeic, settle))
+
+	await Promise.all([
+		uploadPlanned(
+			plans.flatMap(plan => plan.clean),
+			convertHeic,
+			origin,
+			settle
+		),
+		Promise.all(plans.map(plan => plan.answered())).then(answered => uploadPlanned(answered.flat(), convertHeic, origin, settle))
+	])
+}
+
+// A picked file under its upload name, and its index in the picks.
+interface PickedFile {
+	pick: number
+	file: File
+}
+
+// Checks the files that go into one directory against the names it holds, and claims theirs. `clean` clash with nothing;
+// `answered` asks about the others and gives those that upload, `settle` hearing of the skipped ones.
+function planUploads(
+	files: readonly PickedFile[],
+	parentUuid: string | null,
+	held: HeldNames | null,
+	convertHeic: boolean,
+	settle: RetrySettle | undefined
+): { clean: PlannedUpload[]; answered: () => Promise<PlannedUpload[]> } {
+	const candidates = files.map(({ file }) => ({
 		name: convertHeic && isHeicUploadCandidate(file) ? renameToJpg(file.name) : file.name,
 		isDirectory: false
 	}))
@@ -550,14 +627,16 @@ export async function startUploads(picked: File[], parentUuid: string | null, or
 	const conflicting = new Set(conflicts.map(conflict => conflict.index))
 	const clean: PlannedUpload[] = []
 
-	const plan = (file: File, release: () => void, rename?: UploadRename): PlannedUpload => {
+	const plan = ({ pick, file }: PickedFile, release: () => void, rename?: UploadRename): PlannedUpload => {
 		if (!convertHeic || !isHeicUploadCandidate(file)) {
-			return { file, rename, release }
+			return { pick, parentUuid, file, rename, release }
 		}
 
 		const unconverted = claimUnconvertedName(held, parentUuid, file.name, rename !== undefined)
 
 		return {
+			pick,
+			parentUuid,
 			file,
 			rename,
 			unconverted: unconverted.name,
@@ -568,92 +647,152 @@ export async function startUploads(picked: File[], parentUuid: string | null, or
 		}
 	}
 
-	for (const [index, file] of files.entries()) {
+	for (const [index, picked] of files.entries()) {
 		const release = releases[index]
 
 		if (release !== undefined && !conflicting.has(index)) {
-			clean.push(plan(file, release))
+			clean.push(plan(picked, release))
 		}
 	}
 
-	const resolved = async (): Promise<void> => {
+	const answered = async (): Promise<PlannedUpload[]> => {
 		if (held === null || conflicts.length === 0) {
-			return
+			return []
 		}
 
 		const answer = await askNameConflicts({ operation: "upload", parentUuid, conflicts })
 		const names = resolveNames({ candidates, held, conflicts, answer })
 		const planned: PlannedUpload[] = []
+		const skipped: number[] = []
 
 		for (const { index } of conflicts) {
-			const file = files[index]
+			const picked = files[index]
 			const candidate = candidates[index]
 			const release = releases[index]
 			const name = names[index]
 
-			if (file === undefined || candidate === undefined || release === undefined || name === undefined) {
+			if (picked === undefined || candidate === undefined || release === undefined || name === undefined) {
 				continue
 			}
 
 			if (name.action === "skip") {
+				skipped.push(picked.pick)
 				release()
 			} else if (name.action === "rename") {
 				release()
-				planned.push(plan(file, claimUploadName(parentUuid, name.name, "file"), { from: candidate.name, to: name.name }))
+				planned.push(plan(picked, claimUploadName(parentUuid, name.name, "file"), { from: candidate.name, to: name.name }))
 			} else {
-				planned.push(plan(file, release))
+				planned.push(plan(picked, release))
 			}
 		}
 
-		await uploadBatch(planned, parentUuid, convertHeic, origin)
+		if (skipped.length > 0) {
+			settle?.(answer !== null, skipped)
+		}
+
+		return planned
 	}
 
-	await Promise.all([uploadBatch(clean, parentUuid, convertHeic, origin), resolved()])
+	return { clean, answered }
+}
+
+// The files of a run that go into one directory, whose listing shows them as a run of its own.
+interface DirectoryUploads {
+	parentUuid: string | null
+	batch: UploadBatchRef
+	totals: UploadBatchTotals
+	// `row`: undefined for a file to convert first, whose row comes with its upload.
+	uploads: { entry: PlannedUpload; file: File; row: Omit<Transfer, "paused"> | undefined }[]
 }
 
 // Fan out every file in parallel — no JS queue/semaphore: the SDK's own Tower layer throttles actual
 // upload concurrency (CLAUDE.md rule: never reimplement concurrency/retry limits in JS). Each file is
 // fully independent (its own transfer row, its own outcome), so one failing upload never blocks or
-// cancels the rest. The rows of the files that need no conversion land in one store write. Ends in one
-// summary toast. Each file's claim is released once it settled.
-async function uploadBatch(
+// cancels the rest. The rows of the files that need no conversion land in one store write. However many
+// directories they go into: one quota check, one toast at the start and one summary toast.
+async function uploadPlanned(
 	planned: readonly PlannedUpload[],
-	parentUuid: string | null,
 	convertHeic: boolean,
-	origin: RetryOrigin | undefined
+	origin: RetryOrigin | undefined,
+	settle: RetrySettle | undefined
 ): Promise<void> {
 	if (planned.length === 0) {
 		return
 	}
 
+	const picks = planned.map(entry => entry.pick)
 	const files = planned.map(entry => withUploadName(entry.file, entry.rename))
-	const bytes = sumBytes(files.map(file => file.size))
 
 	// The whole selection or nothing: a partial start would leave an arbitrary subset uploaded. Sized
 	// before HEIC conversion, so the server stays the judge of a near-exact fit.
-	if (!(await ensureUploadQuota(bytes))) {
+	if (!(await ensureUploadQuota(sumBytes(files.map(file => file.size))))) {
 		for (const entry of planned) {
 			entry.release()
 		}
 
+		settle?.(false, picks)
+
 		return
 	}
 
-	const batch = newUploadBatchRef(parentUuid)
+	const directories = new Map<string | null, DirectoryUploads>()
 
-	uploadBatchControl.start(batch, { files: files.length, bytes: Number(bytes) })
-	toastTransferStarted({ direction: "upload", name: files[0]?.name ?? "", count: files.length, noun: "files" })
+	for (const [index, entry] of planned.entries()) {
+		const { parentUuid } = entry
+		const file = files[index] ?? entry.file
+		const directory = directories.get(parentUuid) ?? {
+			parentUuid,
+			batch: newUploadBatchRef(parentUuid),
+			totals: { files: 0, bytes: 0 },
+			uploads: []
+		}
 
-	const rows = files.map(file => (convertHeic && isHeicUploadCandidate(file) ? undefined : uploadRow(file, parentUuid, batch)))
+		directories.set(parentUuid, directory)
+		directory.totals.files += 1
+		directory.totals.bytes += file.size
+		directory.uploads.push({
+			entry,
+			file,
+			row: convertHeic && isHeicUploadCandidate(file) ? undefined : uploadRow(file, parentUuid, directory.batch)
+		})
+	}
+
+	const runs = [...directories.values()]
 	const quotaStop = newQuotaStop()
 
-	useTransfersStore.getState().addMany(rows.filter(row => row !== undefined))
+	useTransfersStore.getState().startUploadBatches(runs.map(run => ({ ref: run.batch, totals: run.totals })))
+	settle?.(true, picks)
+	toastTransferStarted({ direction: "upload", name: files[0]?.name ?? "", count: files.length, noun: "files" })
+	useTransfersStore.getState().addMany(runs.flatMap(run => run.uploads.flatMap(({ row }) => row ?? [])))
 
+	const outcomes = (await Promise.all(runs.map(run => uploadDirectoryFiles(run, convertHeic, quotaStop, origin)))).flat()
+	const succeeded = outcomes.filter(outcome => outcome.status === "success").length
+	const failed = outcomes.filter(outcome => outcome.status === "error").length
+
+	toastSummary(
+		succeeded,
+		failed,
+		{
+			complete: "transfers:transfersUploadSummaryComplete",
+			withFailures: "transfers:transfersUploadSummaryCompleteWithFailures"
+		},
+		{ retry: failed > 0 ? retryFailedRuns(new Set(runs.map(run => run.batch.id)), startUploadsAgain) : undefined }
+	)
+
+	if (quotaStop.refusal !== undefined) {
+		reactToStorageRefusal()
+	}
+}
+
+// Uploads one directory's files and ends its run. Each file's claim is released once it settled.
+async function uploadDirectoryFiles(
+	{ parentUuid, batch, uploads }: DirectoryUploads,
+	convertHeic: boolean,
+	quotaStop: QuotaStop,
+	origin: RetryOrigin | undefined
+): Promise<UploadOutcome[]> {
 	const outcomes = await Promise.all(
-		files.map(async (file, index): Promise<UploadOutcome> => {
-			const row = rows[index]
-			const entry = planned[index]
-
+		uploads.map(async ({ entry, file, row }): Promise<UploadOutcome> => {
 			try {
 				if (row !== undefined) {
 					return await runUpload(defaultUploadDeps, { parentUuid, file, batch, row, quotaStop, origin })
@@ -671,9 +810,10 @@ async function uploadBatch(
 
 						return await runUpload(defaultUploadDeps, {
 							parentUuid,
-							file: withPreparedName(file, prepared, entry ?? {}),
+							file: withPreparedName(file, prepared, entry),
 							batch,
 							counted: file.size,
+							source: heicRetryFile(file, entry.rename),
 							quotaStop,
 							origin
 						})
@@ -681,37 +821,23 @@ async function uploadBatch(
 					() => uploadBatchControl.isCancelled(batch.id) || quotaStop.refusal !== undefined
 				)
 			} finally {
-				entry?.release()
+				entry.release()
 			}
 		})
 	)
 
 	uploadBatchControl.end(batch.id)
-	const succeeded = outcomes.filter(outcome => outcome.status === "success").length
-	const failed = outcomes.filter(outcome => outcome.status === "error").length
 
-	if (succeeded > 0) {
+	if (outcomes.some(outcome => outcome.status === "success")) {
 		defaultUploadDeps.invalidateDirectorySizes?.(parentUuid)
 	}
 
-	toastSummary(
-		succeeded,
-		failed,
-		{
-			complete: "transfers:transfersUploadSummaryComplete",
-			withFailures: "transfers:transfersUploadSummaryCompleteWithFailures"
-		},
-		{ retry: failed > 0 ? retryFailedRuns(new Set([batch.id]), startUploadsAgain) : undefined }
-	)
-
-	if (quotaStop.refusal !== undefined) {
-		reactToStorageRefusal()
-	}
+	return outcomes
 }
 
-// A summary's Retry failed: the failed files into the directory each went to, as a new run.
-export function startUploadsAgain(files: File[], parentUuid: string | null): void {
-	void startUploads(files, parentUuid)
+// A summary's Retry failed: the failed files, each into the directory it went to, as a new run.
+export function startUploadsAgain(uploads: UploadTarget[], settle: RetrySettle): Promise<void> {
+	return startUploadsInto(uploads, undefined, settle)
 }
 
 // Once per batch or run the server refused for storage, after it ended: one account read (the figure the

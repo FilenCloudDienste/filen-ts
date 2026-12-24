@@ -40,18 +40,18 @@ export function fileNamed(file: File, name: string): File {
 	return name === file.name ? file : new File([file], name, { type: file.type, lastModified: file.lastModified })
 }
 
-// Picked files under their upload names, the OS's junk left out.
-export async function namedForUpload(files: File[]): Promise<File[]> {
+// Each picked file under its upload name, undefined for the OS's junk.
+export async function pickedUploadFiles(files: File[]): Promise<(File | undefined)[]> {
 	const resolved = await uploadNames(files.map(file => file.name))
-	const named: File[] = []
 
-	for (const [index, file] of files.entries()) {
+	return files.map((file, index) => {
 		const result = resolved[index]
 
-		if (result?.kind !== "skip") {
-			named.push(result?.kind === "name" ? fileNamed(file, result.name) : file)
-		}
-	}
+		return result?.kind === "skip" ? undefined : result?.kind === "name" ? fileNamed(file, result.name) : file
+	})
+}
 
-	return named
+// Picked files under their upload names, the OS's junk left out.
+export async function namedForUpload(files: File[]): Promise<File[]> {
+	return (await pickedUploadFiles(files)).filter(file => file !== undefined)
 }

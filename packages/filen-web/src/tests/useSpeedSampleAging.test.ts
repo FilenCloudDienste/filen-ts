@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook } from "@testing-library/react"
-import { useSpeedSampleAging, useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
+import { useSpeedSampleAging, useTransfersAggregate, useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
 
 function uploading(id: string): Transfer {
 	return {
@@ -60,5 +60,40 @@ describe("useSpeedSampleAging", () => {
 		expect(useTransfersStore.getState().rowSpeedSamples).toEqual({})
 		expect(useTransfersStore.getState().speedSamples).toEqual([])
 		expect(vi.getTimerCount()).toBe(0)
+	})
+})
+
+describe("useTransfersAggregate", () => {
+	it("renders once per store write while a transfer is stalled, though every read of the clock differs", () => {
+		let now = 10_000
+		let renders = 0
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now++)
+
+		useTransfersStore.setState({
+			transfers: [{ ...uploading("a"), bytesTransferred: 200 }],
+			speedSamples: [
+				{ timestamp: 1_000, totalBytes: 0 },
+				{ timestamp: 5_000, totalBytes: 200 }
+			]
+		})
+
+		const { result } = renderHook(() => {
+			renders++
+
+			return useTransfersAggregate()
+		})
+
+		expect(renders).toBe(1)
+		expect(result.current).toMatchObject({ activeCount: 1, percent: 20 })
+		expect(result.current.speed).toBeGreaterThan(0)
+
+		act(() => {
+			useTransfersStore.getState().add(uploading("b"))
+		})
+
+		expect(renders).toBe(2)
+		expect(result.current).toMatchObject({ activeCount: 2, percent: 10 })
+
+		clock.mockRestore()
 	})
 })

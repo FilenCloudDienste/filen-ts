@@ -9,7 +9,7 @@ import { toastTransferStarted } from "@/features/transfers/lib/transferStartToas
 import { i18n } from "@/lib/i18n"
 import { log } from "@/lib/log"
 import { toastSummary } from "@/lib/actions/bulkToast"
-import { retryFailedRuns } from "@/features/transfers/lib/retry"
+import { retryFailedRuns, type RetrySettle } from "@/features/transfers/lib/retry"
 import { sdkApi } from "@/lib/sdk/client"
 import { runCreateDirectory, type CreateDirectoryDeps } from "@/features/drive/lib/createDirectory"
 import type { DriveItem } from "@/features/drive/lib/item"
@@ -40,6 +40,7 @@ import {
 	runUpload,
 	defaultUploadDeps,
 	discardUploadRuns,
+	heicRetryFile,
 	newUploadBatchRef,
 	startUploadsAgain,
 	uploadBatchControl,
@@ -794,7 +795,7 @@ async function uploadTree(
 					return "error"
 				}
 
-				const convert = await convertHeic
+				const convert = (await convertHeic) && isHeicUploadName(file.name)
 				const names: UploadNames = { rename, unconverted }
 				const releases: (() => void)[] = []
 				// A HEIC file the policy leaves out if it goes up unconverted.
@@ -802,8 +803,7 @@ async function uploadTree(
 
 				// A top-level file's name was settled with its conflict, before the run.
 				if (dirnameOf(relPath) !== null) {
-					const converting = convert && isHeicUploadName(file.name)
-					const planned = converting ? renameToJpg(file.name) : file.name
+					const planned = convert ? renameToJpg(file.name) : file.name
 					const policy = answeredPolicy(relPath) ?? "replace"
 					const decision = nestedFileDecision(parent, planned, policy)
 
@@ -816,7 +816,7 @@ async function uploadTree(
 					names.rename = decision.name === planned ? undefined : { from: planned, to: decision.name }
 					releases.push(claimUploadName(parent.uuid, decision.name, "file"))
 
-					if (converting) {
+					if (convert) {
 						const own = nestedUnconvertedDecision(parent, file.name, names.rename !== undefined, policy)
 
 						if (own.action === "skip") {
@@ -852,6 +852,7 @@ async function uploadTree(
 									file: withPreparedName(file, prepared, names),
 									batch: run,
 									name: pickedPath(relPath),
+									source: convert ? heicRetryFile(file, names.rename) : undefined,
 									quotaStop,
 									origin: args.origin,
 									...(run === undefined ? {} : { counted: file.size })
@@ -926,7 +927,12 @@ export const defaultDirectoryUploadDeps: RunDirectoryUploadDeps = {
 // Runs failed directories again (retryActions.ts, a summary's Retry failed), each into the directory it was to go into and
 // under the name decided for it then: nothing is asked again. The directory may exist by now (its create landed and only
 // the answer was lost, or it was made since), so unless its files replace anyway it is listed first, as a merge.
-export async function retryDirectoryUploads(directories: readonly FailedDirectory[], origin?: RetryOrigin): Promise<void> {
+// `onStart`: right before its rows appear, never when it is refused.
+export async function retryDirectoryUploads(
+	directories: readonly FailedDirectory[],
+	origin?: RetryOrigin,
+	onStart?: () => void
+): Promise<void> {
 	if (directories.length === 0 || refuseOffline()) {
 		return
 	}
@@ -942,6 +948,7 @@ export async function retryDirectoryUploads(directories: readonly FailedDirector
 	const releases = directories.map(directory => claimUploadName(directory.parentUuid, directory.name, "directory"))
 
 	try {
+		onStart?.()
 		await runDirectoryUploads(defaultDirectoryUploadDeps, retryTrees(directories, origin))
 	} finally {
 		for (const release of releases) {
@@ -950,8 +957,10 @@ export async function retryDirectoryUploads(directories: readonly FailedDirector
 	}
 }
 
-function startDirectoriesAgain(directories: FailedDirectory[]): void {
-	void retryDirectoryUploads(directories)
+function startDirectoriesAgain(directories: FailedDirectory[], settle: RetrySettle): Promise<void> {
+	return retryDirectoryUploads(directories, undefined, () => {
+		settle(true)
+	})
 }
 
 // One tree per parent, so that two directories naming one remote directory share it as they did in their first run.

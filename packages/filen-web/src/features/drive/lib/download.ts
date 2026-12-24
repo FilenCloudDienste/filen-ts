@@ -63,10 +63,11 @@ export interface RunDownloadDeps {
 // leaving a finished entry behind (mobile parity: an aborted transfer has no history). Never throws;
 // LABEL-FIRST via runOp/asErrorDTO, mirroring runUpload. No listing patch — downloads don't mutate
 // the drive.
-// `origin` is how a re-run started (retryActions.ts), kept on its failed row's payload.
+// `origin` is how a re-run started (retryActions.ts), kept on its failed row's payload; `onStart` runs right before the
+// row is added, never when nothing starts.
 export async function runDownload(
 	deps: RunDownloadDeps,
-	args: { item: DriveItem; origin?: RetryOrigin | undefined }
+	args: { item: DriveItem; origin?: RetryOrigin | undefined; onStart?: (() => void) | undefined }
 ): Promise<DownloadOutcome> {
 	const { item } = args
 
@@ -91,6 +92,7 @@ export async function runDownload(
 		return { status: "error", dto: asErrorDTO(e) }
 	}
 
+	args.onStart?.()
 	deps.store.add({
 		id,
 		direction: "download",
@@ -214,7 +216,8 @@ export function nativeDownloadRefusedOffline(items: readonly DriveItem[]): boole
 // row it creates is already the signal that a download started and finished.
 // On desktop the native host downloads to a real directory, never as a zip; a lone file the preview holds whole still
 // saves from those bytes here (nothing crosses to the host).
-export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): Promise<void> {
+// `onStart` runs once the download has a place to save to (runDownload), on desktop once the host took it.
+export async function startDownloads(items: DriveItem[], origin?: RetryOrigin, onStart?: () => void): Promise<void> {
 	if (items.length === 0) {
 		return
 	}
@@ -228,13 +231,15 @@ export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): 
 	}
 
 	if (nativeTransfersAvailable() && !held) {
-		await (origin === undefined ? startNativeDownloads(items) : startNativeDownloads(items, { origin }))
+		await (origin === undefined && onStart === undefined
+			? startNativeDownloads(items)
+			: startNativeDownloads(items, { origin, onStart }))
 
 		return
 	}
 
 	if (needsZip(items)) {
-		await startZipDownload(items, origin)
+		await (onStart === undefined ? startZipDownload(items, origin) : startZipDownload(items, origin, onStart))
 
 		return
 	}
@@ -245,7 +250,7 @@ export async function startDownloads(items: DriveItem[], origin?: RetryOrigin): 
 		return
 	}
 
-	const outcome = await runDownload(defaultDownloadDeps, { item, origin })
+	const outcome = await runDownload(defaultDownloadDeps, { item, origin, onStart })
 
 	if (outcome.status === "error") {
 		toastDownloadFailed(driveItemName(item), outcome)

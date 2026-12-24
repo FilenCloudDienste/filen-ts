@@ -89,11 +89,11 @@ export interface Transfer {
 	retryState?: TransferRetryState
 }
 
-// What a failed transfer re-runs from: the browser File an upload read (a handle, never its bytes, unless the page
-// made them, a converted HEIC) into the row's parentUuid, the directories a directory upload failed on, the items a
-// download saved, (`native`) the desktop app's row id, whose source main kept, or (`videoExport`) a video edit's save as
-// it was asked for, which never restarts by itself (a whole re-encode). `autoRestarted` marks the run
-// lib/autoRestart.ts started, which is not restarted
+// What a failed transfer re-runs from: the picked browser File of an upload (a handle, never its bytes: a converted
+// HEIC's original) into the row's parentUuid, the directories a directory upload failed on, the items a download saved,
+// (`native`) the desktop app's row id, whose source main kept, or (`videoExport`) a video edit's save as it was asked
+// for, which never restarts by itself (a whole re-encode). `autoRestarted` marks the run lib/autoRestart.ts started,
+// which is not restarted
 // again; it rides on the row's own payload, never on the shared File or DriveItem (query-cache objects a later,
 // unrelated transfer of the same item would inherit it from).
 export type TransferRetry =
@@ -178,6 +178,11 @@ export type TerminalStatus = "done" | "error" | "cancelled" | "completedWithErro
 // "uploading"` sentinel so every active status counts identically.
 export function isActiveTransfer(status: Transfer["status"]): boolean {
 	return status === "uploading" || status === "downloading" || status === "copying" || status === "compressing" || status === "extracting"
+}
+
+// Failed, wholly or in part.
+function isFailedTransfer(status: Transfer["status"]): boolean {
+	return status === "error" || status === "completedWithErrors"
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +286,7 @@ function accountTotals(index: TransfersIndex, transfer: Transfer, sign: 1 | -1):
 			index.activeSize += sign * transfer.size
 			index.activeTransferred += sign * transfer.bytesTransferred
 		}
-	} else if (transfer.status === "error" || transfer.status === "completedWithErrors") {
+	} else if (isFailedTransfer(transfer.status)) {
 		index.failedCount += sign
 	}
 }
@@ -458,19 +463,34 @@ class RowsDraft {
 		return removed
 	}
 
-	// Drops the oldest finished rows once their count exceeds MAX_FINISHED_TRANSFERS and returns their ids. Active
-	// rows are never dropped. Rows are insertion-ordered (append() adds at the end), so position is start order: the
-	// first `excess` finished rows met walking forward are the oldest.
+	// Drops the oldest finished rows past MAX_FINISHED_TRANSFERS and the oldest failed ones past MAX_FAILED_TRANSFERS, each
+	// counted apart, and returns their ids. Active rows are never dropped, and a run's own row, which sums up its
+	// failures, only once no single failure is left.
 	capFinished(): string[] {
-		const finished = this.rows.length - (this.copy?.index ?? transfersIndexOf(this.source)).activeCount
-		const excess = finished - MAX_FINISHED_TRANSFERS
+		const { activeCount, failedCount } = this.copy?.index ?? transfersIndexOf(this.source)
+		const excess = this.rows.length - activeCount - failedCount - MAX_FINISHED_TRANSFERS
+		const failedExcess = failedCount - MAX_FAILED_TRANSFERS
+		const dropped = this.dropOldest(excess, status => !isActiveTransfer(status) && !isFailedTransfer(status))
 
-		if (excess <= 0) {
+		if (failedExcess <= 0) {
+			return dropped
+		}
+
+		const failures = this.dropOldest(failedExcess, status => status === "error")
+		const runs = this.dropOldest(failedExcess - failures.length, status => status === "completedWithErrors")
+
+		return [...dropped, ...failures, ...runs]
+	}
+
+	// Rows are insertion-ordered (append() adds at the end), so position is start order: the first `count` rows of a
+	// matching status met walking forward are the oldest.
+	private dropOldest(count: number, matches: (status: Transfer["status"]) => boolean): string[] {
+		if (count <= 0) {
 			return []
 		}
 
-		if (excess === 1) {
-			const position = this.rows.findIndex(transfer => !isActiveTransfer(transfer.status))
+		if (count === 1) {
+			const position = this.rows.findIndex(transfer => matches(transfer.status))
 			const removed = position === -1 ? undefined : this.removeAt(position)
 
 			return removed === undefined ? [] : [removed.id]
@@ -479,11 +499,11 @@ class RowsDraft {
 		const dropped = new Set<string>()
 
 		for (const transfer of this.rows) {
-			if (dropped.size === excess) {
+			if (dropped.size === count) {
 				break
 			}
 
-			if (!isActiveTransfer(transfer.status)) {
+			if (matches(transfer.status)) {
 				dropped.add(transfer.id)
 			}
 		}
@@ -521,12 +541,15 @@ export function hasActiveDriveJobs(transfers: readonly Transfer[]): boolean {
 }
 
 // The failed directories of one run that get a row each; the last row then stands for every further one, so a tree
-// failing by the hundred neither floods the history nor loses its retries to MAX_FINISHED_TRANSFERS.
+// failing by the hundred does not flood the history.
 const MAX_RUN_DIRECTORY_ROWS = 50
 
-// Finished (non-active) rows kept in history; capFinished drops the oldest past it. Mirrors mobile's
-// MAX_FINISHED_TRANSFERS.
+// Finished rows that did not fail kept in history; capFinished drops the oldest past it.
 const MAX_FINISHED_TRANSFERS = 200
+
+// Failed rows kept: they name what is missing and hold what a retry runs from, so only a bound on the list, which each
+// further failure copies. Below the 10,000 rows the desktop app's main process retries in one call.
+const MAX_FAILED_TRANSFERS = 5_000
 
 // One (timestamp, totalBytes) sample — the raw material for the rolling-window speed below. For the
 // aggregate, totalBytes counts every byte moved since the window last emptied, never the live sum over
@@ -659,6 +682,8 @@ export interface TransfersStore {
 	// Starts a run sized at `totals`, or sizes one started while its directory was still being walked
 	// (`scanning`). A directory run gets its row.
 	startUploadBatch: (ref: UploadBatchRef, totals?: UploadBatchTotals, options?: { scanning: boolean }) => void
+	// startUploadBatch for many new runs of plain files, in one update.
+	startUploadBatches: (runs: readonly { ref: UploadBatchRef; totals: UploadBatchTotals }[]) => void
 	// What the walks of scanning runs found so far, by run id, in one update.
 	updateUploadBatchScans: (found: ReadonlyMap<string, UploadBatchTotals>) => void
 	// Items a directory run could not start: a directory it failed to create and everything under it.
@@ -909,6 +934,10 @@ function setPausedManyState(state: TransfersData, ids: ReadonlySet<string>, paus
 	return draft.changed ? draft.result() : state
 }
 
+function newUploadBatch(ref: UploadBatchRef, { files, bytes }: UploadBatchTotals): UploadBatch {
+	return { ref, running: true, cancelled: false, files, bytes, settledFiles: 0, transferred: 0, failedBytes: 0, failed: 0 }
+}
+
 function startUploadBatchState(
 	state: TransfersData,
 	ref: UploadBatchRef,
@@ -917,7 +946,7 @@ function startUploadBatchState(
 ): Partial<TransfersData> {
 	const prev = state.uploadBatches[ref.id]
 	const batch: UploadBatch = {
-		...(prev ?? { ref, running: true, cancelled: false, settledFiles: 0, transferred: 0, failedBytes: 0, failed: 0 }),
+		...(prev ?? newUploadBatch(ref, totals)),
 		files: totals.files,
 		bytes: totals.bytes
 	}
@@ -1542,6 +1571,14 @@ export const useTransfersStore = create<TransfersStore>((set, get) => ({
 	startUploadBatch: (ref, totals = { files: 0, bytes: 0 }, options) => {
 		set(state => startUploadBatchState(state, ref, totals, options?.scanning === true))
 	},
+	startUploadBatches: runs => {
+		set(state => ({
+			uploadBatches: {
+				...state.uploadBatches,
+				...Object.fromEntries(runs.map(({ ref, totals }) => [ref.id, newUploadBatch(ref, totals)]))
+			}
+		}))
+	},
 	updateUploadBatchScans: found => {
 		set(state => {
 			const uploadBatches = { ...state.uploadBatches }
@@ -1887,23 +1924,25 @@ export function computeTransfersAggregate(
 	transfers: readonly Transfer[],
 	speedSamples: readonly SpeedSample[] = []
 ): { activeCount: number; percent: number; speed: number } {
-	const index = transfersIndexOf(transfers)
-
-	return {
-		activeCount: index.activeCount,
-		percent: clampedRatio(index.activeTransferred, index.activeSize, 100),
-		speed: computeTransfersSpeed(speedSamples)
-	}
+	return { ...activeProgress(transfers), speed: computeTransfersSpeed(speedSamples) }
 }
 
-// Selector hook, not a plain accessor — React-Compiler standing constraint: a component reads this
-// store through a selector hook returning primitives/stable refs, never `.getState()` in render.
-// useShallow keeps the returned object's IDENTITY stable across renders where neither field actually
-// changed (mirrors directoryListing.tsx's own useShallow(state => state.selectedItems)), since
-// computeTransfersAggregate otherwise returns a brand-new object on every store update. `percent` is
-// 0-100, ready to feed straight into a progress bar — not a 0..1 ratio.
+function activeProgress(transfers: readonly Transfer[]): { activeCount: number; percent: number } {
+	const index = transfersIndexOf(transfers)
+
+	return { activeCount: index.activeCount, percent: clampedRatio(index.activeTransferred, index.activeSize, 100) }
+}
+
+// computeTransfersAggregate for a component. The store selector gives the speed's samples, not the speed: the speed reads
+// the clock, so a stalled one would differ on every read and render again without end. It moves as a sample arrives or
+// ages out (useSpeedSampleAging). useShallow keeps the selected object's identity while none of its fields changed.
+// `percent` is 0-100, ready to feed straight into a progress bar.
 export function useTransfersAggregate(): { activeCount: number; percent: number; speed: number } {
-	return useTransfersStore(useShallow(state => computeTransfersAggregate(state.transfers, state.speedSamples)))
+	const { activeCount, percent, speedSamples } = useTransfersStore(
+		useShallow(state => ({ ...activeProgress(state.transfers), speedSamples: state.speedSamples }))
+	)
+
+	return { activeCount, percent, speed: computeTransfersSpeed(speedSamples) }
 }
 
 // Boolean-collapsed, so a progress tick re-renders a subscriber only on the has/has-not edge.

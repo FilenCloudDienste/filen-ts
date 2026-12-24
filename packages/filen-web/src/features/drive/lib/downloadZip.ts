@@ -47,7 +47,13 @@ export interface RunZipDownloadDeps {
 // runOp/asErrorDTO.
 export async function runZipDownload(
 	deps: RunZipDownloadDeps,
-	args: { items: DriveItem[]; suggestedName: string; origin?: RetryOrigin | undefined }
+	args: {
+		items: DriveItem[]
+		suggestedName: string
+		origin?: RetryOrigin | undefined
+		// Right before the row is added, never when nothing starts.
+		onStart?: (() => void) | undefined
+	}
 ): Promise<DownloadOutcome> {
 	const { items, suggestedName } = args
 	const id = crypto.randomUUID()
@@ -63,6 +69,7 @@ export async function runZipDownload(
 		return { status: "error", dto: asErrorDTO(e) }
 	}
 
+	args.onStart?.()
 	deps.store.add({
 		id,
 		direction: "download",
@@ -155,14 +162,14 @@ function resolveSuggestedZipName(items: DriveItem[]): string {
 // VoidActionOutcome, so a picker-cancel is indistinguishable from a real completed zip here too — this
 // never claims success on the toast, the transfer row (the browser's download manager on the sw path)
 // is already that signal.
-// `origin` is how a re-run started (retryActions.ts).
-export async function startZipDownload(items: DriveItem[], origin?: RetryOrigin): Promise<void> {
+// `origin` is how a re-run started (retryActions.ts), `onStart` runDownload's own (download.ts).
+export async function startZipDownload(items: DriveItem[], origin?: RetryOrigin, onStart?: () => void): Promise<void> {
 	if (items.length === 0) {
 		return
 	}
 
 	const suggestedName = resolveSuggestedZipName(items)
-	const outcome = await runZipDownload(defaultZipDownloadDeps, { items, suggestedName, origin })
+	const outcome = await runZipDownload(defaultZipDownloadDeps, { items, suggestedName, origin, onStart })
 
 	if (outcome.status === "error") {
 		toastDownloadFailed(suggestedName, outcome)

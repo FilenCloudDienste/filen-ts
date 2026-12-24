@@ -66,9 +66,10 @@ export function toastNativeFailure(error: DesktopTransferError): void {
 
 // `ask`: always main's directory picker ("Download to…").
 // `origin`: an auto-restart's re-run (lib/autoRestart.ts), whose rows are not restarted again.
+// `onStart`: main took the download, neither refusing it nor canceled in its picker.
 export async function startNativeDownloads(
 	items: DriveItem[],
-	options?: { ask?: boolean | undefined; origin?: RetryOrigin | undefined }
+	options?: { ask?: boolean | undefined; origin?: RetryOrigin | undefined; onStart?: (() => void) | undefined }
 ): Promise<void> {
 	const bridge = desktopBridge()
 	const [first] = items
@@ -84,6 +85,10 @@ export async function startNativeDownloads(
 			toastNativeFailure(result.error)
 
 			return
+		}
+
+		if (result.value.status === "started") {
+			options?.onStart?.()
 		}
 
 		if (result.value.status === "started" && options?.origin?.autoRestarted === true) {

@@ -309,6 +309,82 @@ describe("settle", () => {
 		expect(ids).toEqual(["active", ...finished.slice(6).map(transfer => transfer.id), "settling"])
 		expect(Object.keys(state.rowSpeedSamples)).toEqual(["finished-6"])
 	})
+
+	it("keeps failed rows and what they retry from, whether they fail before or after the rest finished", () => {
+		const store = useTransfersStore.getState()
+		const retry = { kind: "upload", file: new File(["x"], "x") } as const
+		const ids = Array.from({ length: 500 }, (_, i) => `f${String(i)}`)
+
+		store.addMany(ids.map(id => makeTransfer({ id, status: "uploading" })))
+		store.settle("f3", "error", sdkDto("Boom"))
+		store.setRetry("f3", retry)
+
+		for (const id of ids.filter(id => id !== "f0" && id !== "f3")) {
+			store.settle(id, "done")
+		}
+
+		// The front row fails last: its own settle must not drop it before its payload lands.
+		store.settle("f0", "error", sdkDto("Boom"))
+		store.setRetry("f0", retry, 7)
+
+		const { transfers } = useTransfersStore.getState()
+
+		expect(transfers.filter(transfer => transfer.status === "error")).toMatchObject([
+			{ id: "f0", retry, networkFailedAt: 7 },
+			{ id: "f3", retry }
+		])
+		expect(transfers.filter(transfer => transfer.status === "done").map(transfer => transfer.id)).toEqual(ids.slice(300))
+	})
+
+	it("keeps more failures than finished rows, and drops only finished rows for a finished one", () => {
+		const failed = Array.from({ length: 300 }, (_, i) => makeTransfer({ id: `failed-${String(i)}`, status: "error" }))
+		const done = Array.from({ length: 200 }, (_, i) => makeTransfer({ id: `done-${String(i)}`, status: "done" }))
+
+		useTransfersStore.setState({ transfers: [...failed, ...done, makeTransfer({ id: "late" })] })
+		useTransfersStore.getState().settle("late", "done")
+
+		expect(useTransfersStore.getState().transfers.map(transfer => transfer.id)).toEqual([
+			...failed.map(transfer => transfer.id),
+			...done.slice(1).map(transfer => transfer.id),
+			"late"
+		])
+	})
+
+	it("bounds the failures far higher, dropping the oldest file's before a run's own row", () => {
+		const run = makeTransfer({ id: "run", status: "completedWithErrors" })
+		const failed = Array.from({ length: 4_999 }, (_, i) => makeTransfer({ id: `failed-${String(i)}`, status: "error" }))
+
+		useTransfersStore.setState({ transfers: [run, ...failed, makeTransfer({ id: "late" })] })
+		useTransfersStore.getState().settle("late", "error", sdkDto("Boom"))
+
+		const ids = useTransfersStore.getState().transfers.map(transfer => transfer.id)
+
+		expect(ids).toHaveLength(5_000)
+		expect(ids.slice(0, 2)).toEqual(["run", "failed-1"])
+		expect(ids.at(-1)).toBe("late")
+		expect(transfersIndexOf(useTransfersStore.getState().transfers).failedCount).toBe(5_000)
+	})
+
+	it("keeps every failed file of a directory run, and the run's own row", () => {
+		const store = useTransfersStore.getState()
+		const file = new File(["x"], "x")
+
+		store.startUploadBatch({ id: "dir-run", parentUuid: null, directoryName: "dir" }, { files: 300, bytes: 300 })
+
+		for (let i = 0; i < 300; i++) {
+			const id = `f${String(i)}`
+
+			store.startRunFile({ id, batchId: "dir-run", size: 1, counted: 1 })
+			store.settleRunFile(id, "error", sdkDto("Boom"), { name: `dir/${id}`, parentUuid: null, file })
+		}
+
+		store.endUploadBatch("dir-run")
+
+		const { transfers } = useTransfersStore.getState()
+
+		expect(transfers[0]).toMatchObject({ id: "dir-run", status: "completedWithErrors", failedItems: 300 })
+		expect(transfers.filter(transfer => transfer.retry?.kind === "upload")).toHaveLength(300)
+	})
 })
 
 describe("remove", () => {

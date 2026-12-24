@@ -13,17 +13,37 @@ import { identityVideoRecipe } from "@/features/preview/videoEdit/lib/recipe"
 import { FAKE_INFO } from "@/tests/support/fakeVideoEditClient"
 import "@/lib/i18n"
 
-const { startUploads, startDownloads, retryDirectoryUploads, retryVideoExport, nativeAvailable, toast } = vi.hoisted(() => ({
-	retryDirectoryUploads: vi.fn(() => Promise.resolve()),
-	retryVideoExport: vi.fn(),
-	startUploads: vi.fn(() => Promise.resolve()),
-	startDownloads: vi.fn(() => Promise.resolve()),
-	nativeAvailable: vi.fn(() => false),
-	toast: { success: vi.fn(), error: vi.fn<(title: string, options?: ExternalToast) => void>() }
-}))
+// Each runner takes what it is given at once, as the real ones do when nothing stops the new run.
+const { startUploads, startUploadsInto, startDownloads, retryDirectoryUploads, retryVideoExport, nativeAvailable, toast } = vi.hoisted(
+	() => ({
+		retryVideoExport: vi.fn(),
+		retryDirectoryUploads: vi.fn((_directories: unknown, _origin?: unknown, onStart?: () => void) => {
+			onStart?.()
+
+			return Promise.resolve()
+		}),
+		startUploads: vi.fn((_files: File[], _parentUuid: string | null, settle?: RetrySettle) => {
+			settle?.(true)
+
+			return Promise.resolve()
+		}),
+		startUploadsInto: vi.fn((_uploads: UploadTarget[], _origin?: unknown, settle?: RetrySettle) => {
+			settle?.(true)
+
+			return Promise.resolve()
+		}),
+		startDownloads: vi.fn((_items: unknown, _origin?: unknown, onStart?: () => void) => {
+			onStart?.()
+
+			return Promise.resolve()
+		}),
+		nativeAvailable: vi.fn(() => false),
+		toast: { success: vi.fn(), error: vi.fn<(title: string, options?: ExternalToast) => void>() }
+	})
+)
 
 vi.mock("sonner", () => ({ toast }))
-vi.mock("@/features/drive/lib/upload", () => ({ startUploads }))
+vi.mock("@/features/drive/lib/upload", () => ({ startUploads, startUploadsInto }))
 // The real nativeTransfers loads this; its module scope reads the upload module's deps, which the mock above leaves out.
 vi.mock("@/features/drive/lib/uploadDirectory", () => ({ startDirectoryUpload: vi.fn(), retryDirectoryUploads }))
 vi.mock("@/features/drive/lib/download", () => ({ startDownloads }))
@@ -31,7 +51,15 @@ vi.mock("@/features/preview/videoEdit/keptExport", () => ({ retryVideoExport }))
 vi.mock("@/features/transfers/lib/nativeHost", () => ({ nativeTransfersAvailable: nativeAvailable }))
 
 import { useTransfersStore, type FailedDirectory, type Transfer } from "@/features/transfers/store/useTransfersStore"
-import { canRetry, canUploadAgain, retryFailedRuns } from "@/features/transfers/lib/retry"
+import {
+	canRetry,
+	canUploadAgain,
+	retryFailedRuns,
+	runRetry,
+	startableRows,
+	type RetrySettle,
+	type UploadTarget
+} from "@/features/transfers/lib/retry"
 import { retryTransfers, uploadAgain } from "@/features/transfers/lib/retryActions"
 import { settleTransferFailure } from "@/features/transfers/lib/settle"
 import { toastSummary } from "@/lib/actions/bulkToast"
@@ -109,7 +137,7 @@ afterEach(() => {
 })
 
 describe("retryTransfers", () => {
-	it("re-runs only the failed rows that hold their source, one upload per directory, and drops their rows", () => {
+	it("re-runs only the failed rows that hold their source, in one upload into the directory of each, and drops their rows", () => {
 		const a = file("a")
 		const b = file("b")
 		const c = file("c")
@@ -124,10 +152,15 @@ describe("retryTransfers", () => {
 
 		retryTransfers(rows)
 
-		expect(startUploads.mock.calls).toEqual([
-			[[a, c], PARENT],
-			[[b], OTHER]
-		])
+		expect(startUploadsInto).toHaveBeenCalledExactlyOnceWith(
+			[
+				{ file: a, parentUuid: PARENT },
+				{ file: b, parentUuid: OTHER },
+				{ file: c, parentUuid: PARENT }
+			],
+			undefined,
+			expect.any(Function)
+		)
 		expect(ids()).toEqual(["gone", "done"])
 	})
 
@@ -137,8 +170,8 @@ describe("retryTransfers", () => {
 
 		retryTransfers([row])
 
-		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM])
-		expect(startUploads).not.toHaveBeenCalled()
+		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], undefined, expect.any(Function))
+		expect(startUploadsInto).not.toHaveBeenCalled()
 		expect(ids()).toEqual([])
 	})
 
@@ -149,7 +182,7 @@ describe("retryTransfers", () => {
 
 		retryTransfers(rows)
 
-		expect(startUploads.mock.calls).toEqual([[[a], PARENT]])
+		expect(startUploadsInto.mock.calls.map(([uploads]) => uploads)).toEqual([[{ file: a, parentUuid: PARENT }]])
 		expect(retryVideoExport).toHaveBeenCalledExactlyOnceWith(EXPORT, "export")
 	})
 
@@ -163,8 +196,12 @@ describe("retryTransfers", () => {
 
 		retryTransfers(rows, { autoRestarted: true })
 
-		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
-		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { autoRestarted: true })
+		expect(startUploadsInto).toHaveBeenCalledExactlyOnceWith(
+			[{ file: a, parentUuid: PARENT }],
+			{ autoRestarted: true },
+			expect.any(Function)
+		)
+		expect(startDownloads).toHaveBeenCalledExactlyOnceWith([ITEM], { autoRestarted: true }, expect.any(Function))
 	})
 
 	it("re-runs every failed directory in one start, its origin with it, beside the failed files", () => {
@@ -178,19 +215,148 @@ describe("retryTransfers", () => {
 
 		retryTransfers(rows, { autoRestarted: true })
 
-		expect(retryDirectoryUploads).toHaveBeenCalledExactlyOnceWith([x, y, z], { autoRestarted: true })
-		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
+		expect(retryDirectoryUploads).toHaveBeenCalledExactlyOnceWith([x, y, z], { autoRestarted: true }, expect.any(Function))
+		expect(startUploadsInto).toHaveBeenCalledExactlyOnceWith(
+			[{ file: a, parentUuid: PARENT }],
+			{ autoRestarted: true },
+			expect.any(Function)
+		)
 		expect(ids()).toEqual([])
 	})
 
-	it("retries a failed upload on desktop through startUploads, carrying the auto-restart origin", () => {
+	it("retries a failed upload on desktop through the page's own upload, carrying the auto-restart origin", () => {
 		nativeAvailable.mockReturnValue(true)
 		const a = file("a.txt")
 		useTransfersStore.setState({ transfers: [failedUpload("a", PARENT, a)] })
 
 		retryTransfers(useTransfersStore.getState().transfers, { autoRestarted: true })
 
-		expect(startUploads).toHaveBeenCalledExactlyOnceWith([a], PARENT, { autoRestarted: true })
+		expect(startUploadsInto).toHaveBeenCalledExactlyOnceWith(
+			[{ file: a, parentUuid: PARENT }],
+			{ autoRestarted: true },
+			expect.any(Function)
+		)
+	})
+})
+
+// Until its new run took it, a row stays: the run may still be refused.
+describe("a retry that is still being decided", () => {
+	it("drops only the rows its run took, by their place in what it was given", async () => {
+		const run = Promise.withResolvers<undefined>()
+		let settle: RetrySettle = () => undefined
+
+		startUploadsInto.mockImplementationOnce((_uploads, _origin, given) => {
+			settle = given ?? settle
+
+			return run.promise
+		})
+
+		const same = file("same.txt")
+		const last = file("c")
+		const rows = [failedUpload("a", PARENT, same), failedUpload("b", PARENT, same), failedUpload("c", PARENT, last)]
+		useTransfersStore.setState({ transfers: rows })
+
+		retryTransfers(rows)
+		expect(ids()).toEqual(["a", "b", "c"])
+
+		settle(true, [1])
+		expect(ids()).toEqual(["a", "c"])
+
+		// Refused: it can be retried at once, while the run still goes on with the others.
+		settle(false, [2])
+		retryTransfers(useTransfersStore.getState().transfers)
+
+		expect(startUploadsInto.mock.lastCall?.[0]).toEqual([{ file: last, parentUuid: PARENT }])
+		expect(startUploadsInto).toHaveBeenCalledTimes(2)
+		expect(ids()).toEqual(["a"])
+
+		run.resolve(undefined)
+		await run.promise
+	})
+
+	it("starts a row once, however it is retried, until the run ends without having taken it", async () => {
+		const run = Promise.withResolvers<undefined>()
+
+		startUploadsInto.mockReturnValueOnce(run.promise)
+		useTransfersStore.setState({ transfers: [failedUpload("a", PARENT, file("a"))] })
+
+		const rows = useTransfersStore.getState().transfers
+		const start = vi.fn(() => Promise.resolve())
+
+		retryTransfers(rows)
+		retryTransfers(rows)
+		retryTransfers(rows, { autoRestarted: true })
+		retryFailedRuns(new Set([RUN.id]), start)?.()
+
+		expect(startUploadsInto).toHaveBeenCalledOnce()
+		expect(start).not.toHaveBeenCalled()
+
+		run.resolve(undefined)
+		await vi.waitFor(() => {
+			retryTransfers(rows)
+
+			expect(startUploadsInto).toHaveBeenCalledTimes(2)
+		})
+		expect(ids()).toEqual([])
+	})
+
+	it("can be retried again after its run threw", async () => {
+		const run = Promise.withResolvers<undefined>()
+		const start = vi.fn(() => run.promise)
+		const row = failedUpload("a", PARENT, file("a"))
+		const failure = new Error("broke")
+		const ended = runRetry([row], start)
+
+		expect(startableRows([row])).toEqual([])
+
+		run.reject(failure)
+
+		await expect(ended).rejects.toBe(failure)
+		expect(startableRows([row])).toEqual([row])
+	})
+
+	it("starts a download at once, within the click, and keeps its row when nothing started", async () => {
+		const row = makeTransfer({ id: "dl", direction: "download", status: "error", retry: { kind: "download", items: [ITEM] } })
+
+		startDownloads.mockImplementationOnce(() => Promise.resolve())
+		useTransfersStore.setState({ transfers: [row] })
+		retryTransfers([row])
+
+		expect(startDownloads).toHaveBeenCalledOnce()
+
+		await vi.waitFor(() => {
+			expect(startableRows([row])).toEqual([row])
+		})
+		expect(useTransfersStore.getState().transfers).toEqual([row])
+	})
+
+	it("restarts a refused row by itself only once", () => {
+		startUploadsInto.mockImplementationOnce(() => Promise.resolve())
+
+		const row = { ...failedUpload("a", PARENT, file("a")), networkFailedAt: 1 }
+		useTransfersStore.setState({ transfers: [row] })
+
+		retryTransfers([row], { autoRestarted: true })
+
+		expect(ids()).toEqual(["a"])
+		expect(useTransfersStore.getState().transfers[0]?.networkFailedAt).toBeUndefined()
+		expect(useTransfersStore.getState().transfers[0]?.retry).toBe(row.retry)
+	})
+
+	it("keeps the directories that failed onto a row after it was retried", () => {
+		const [x, late] = [failedDirectory("x"), { ...failedDirectory("late"), files: [{ file: file("f"), relPath: "f" }] }]
+		const row = failedDirectoryRow("d", [x])
+
+		retryDirectoryUploads.mockImplementationOnce((_directories, _origin, onStart) => {
+			useTransfersStore.setState({ transfers: [{ ...row, retry: { kind: "directory", directories: [x, late] } }] })
+			onStart?.()
+
+			return Promise.resolve()
+		})
+		useTransfersStore.setState({ transfers: [row] })
+		retryTransfers([row])
+
+		expect(useTransfersStore.getState().transfers).toMatchObject([{ id: "d", size: 1, retry: { directories: [late] } }])
 	})
 })
 
@@ -201,6 +367,34 @@ describe("uploadAgain", () => {
 		uploadAgain(failedUpload("a", PARENT, undefined))
 
 		expect(inputClick).toHaveBeenCalledTimes(1)
+	})
+
+	it("replaces the row once the picked file's upload starts, never for one that was refused", () => {
+		const row = failedUpload("a", PARENT, undefined)
+		const picked = file("again.txt")
+
+		function pick(): void {
+			uploadAgain(row)
+
+			const input = document.querySelector("input")
+
+			Object.defineProperty(input, "files", { value: [picked] })
+			input?.dispatchEvent(new Event("change"))
+		}
+
+		useTransfersStore.setState({ transfers: [row] })
+		startUploads.mockImplementationOnce((_files, _parentUuid, settle) => {
+			settle?.(false)
+
+			return Promise.resolve()
+		})
+
+		pick()
+		expect(ids()).toEqual(["a"])
+
+		pick()
+		expect(startUploads.mock.lastCall?.slice(0, 2)).toEqual([[picked], PARENT])
+		expect(ids()).toEqual([])
 	})
 })
 
@@ -215,13 +409,17 @@ describe("retryFailedRuns", () => {
 			]
 		})
 
-		const start = vi.fn()
+		const start = vi.fn((_uploads: UploadTarget[], settle: RetrySettle) => {
+			settle(true)
+
+			return Promise.resolve()
+		})
 		const retry = retryFailedRuns(new Set([RUN.id]), start)
 
 		useTransfersStore.getState().remove("removed")
 		retry?.()
 
-		expect(start).toHaveBeenCalledExactlyOnceWith([a], PARENT)
+		expect(start).toHaveBeenCalledExactlyOnceWith([{ file: a, parentUuid: PARENT }], expect.any(Function))
 		expect(ids()).toEqual(["other-run"])
 	})
 
@@ -230,11 +428,15 @@ describe("retryFailedRuns", () => {
 		useTransfersStore.setState({ transfers: [failedDirectoryRow("d", [x])] })
 
 		const start = vi.fn()
-		const startDirectories = vi.fn()
+		const startDirectories = vi.fn((_directories: FailedDirectory[], settle: RetrySettle) => {
+			settle(true)
+
+			return Promise.resolve()
+		})
 
 		retryFailedRuns(new Set([RUN.id]), start, startDirectories)?.()
 
-		expect(startDirectories).toHaveBeenCalledExactlyOnceWith([x])
+		expect(startDirectories).toHaveBeenCalledExactlyOnceWith([x], expect.any(Function))
 		expect(start).not.toHaveBeenCalled()
 		expect(ids()).toEqual([])
 	})
@@ -247,10 +449,10 @@ describe("retryFailedRuns", () => {
 })
 
 describe("what a row offers", () => {
-	it("Retry with a source, Upload again for an upload without one, nothing for a directory run's row", () => {
+	it("Retry with a source, Upload again for a native upload without one, nothing for a directory run's row", () => {
 		expect(canRetry(failedUpload("a", PARENT, file("a")))).toBe(true)
 		expect(canUploadAgain({ ...failedUpload("a", PARENT, undefined), native: true })).toBe(true)
-		expect(canUploadAgain(failedUpload("run-a", PARENT, undefined))).toBe(false)
+		expect(canUploadAgain({ ...failedUpload("run-a", PARENT, undefined), native: true })).toBe(false)
 		expect(canRetry(makeTransfer({ status: "done", retry: { kind: "upload", file: file("a") } }))).toBe(false)
 	})
 
@@ -322,7 +524,7 @@ describe("offline", () => {
 		retryTransfers([row, download])
 
 		expect(toast.error).toHaveBeenCalledExactlyOnceWith("Unavailable while offline")
-		expect(startUploads).not.toHaveBeenCalled()
+		expect(startUploadsInto).not.toHaveBeenCalled()
 		expect(startDownloads).not.toHaveBeenCalled()
 		expect(ids()).toEqual(["a", "dl"])
 	})
