@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import type { AnyFile } from "@filen/sdk-rs"
 import type { ByteOrigin, EntryAccessKind } from "@/lib/sdk/byteOrigin"
@@ -10,14 +10,24 @@ import "@/lib/i18n"
 // enough) from one Blob; one the browser cannot play names its codecs from a probe of its stream's head, or of the Blob
 // it plays. A tracker module decodes through the synthesizer's stream.
 
-type StreamResult = { status: "success"; url: string; refetch: () => void } | { status: "error"; refetch: () => void }
+type StreamResult = { status: "success"; url: string; refetch: () => void } | { status: "pending" | "error"; refetch: () => void }
 
-const { readOriginProbe, streamUrl, downloadOriginBytes, cancelPreviewDownload, openDecodedAudioStream } = vi.hoisted(() => ({
+const {
+	readOriginProbe,
+	streamUrl,
+	downloadOriginBytes,
+	cancelPreviewDownload,
+	openDecodedAudioStream,
+	holdPreviewStreamAlive,
+	releaseStreamHold
+} = vi.hoisted(() => ({
 	readOriginProbe: vi.fn((): Promise<null> => Promise.resolve(null)),
 	streamUrl: vi.fn((): StreamResult => ({ status: "success", url: "/sw/entry", refetch: () => undefined })),
 	downloadOriginBytes: vi.fn(() => Promise.resolve(new Uint8Array([1, 2, 3]))),
 	cancelPreviewDownload: vi.fn(() => Promise.resolve()),
-	openDecodedAudioStream: vi.fn(() => Promise.resolve({ url: "/sw/pcm", info: { id: "pcm" }, release: vi.fn() }))
+	openDecodedAudioStream: vi.fn(() => Promise.resolve({ url: "/sw/pcm", info: { id: "pcm" }, release: vi.fn() })),
+	holdPreviewStreamAlive: vi.fn<() => () => void>(),
+	releaseStreamHold: vi.fn<() => void>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({ sdkApi: { readOriginProbe, downloadOriginBytes, cancelPreviewDownload } }))
@@ -29,7 +39,7 @@ vi.mock("@/lib/media/playback/audioStream", async importOriginal => ({
 vi.mock("@/features/preview/lib/previewStream", async importOriginal => ({
 	...(await importOriginal<typeof import("@/features/preview/lib/previewStream")>()),
 	isMediaStreamAvailable: () => true,
-	holdPreviewStreamAlive: () => () => undefined
+	holdPreviewStreamAlive
 }))
 
 const holdPageWhilePlaying = vi.hoisted(() => vi.fn<(media: HTMLMediaElement | null) => void>())
@@ -50,6 +60,16 @@ beforeAll(() => {
 	URL.createObjectURL = vi.fn(() => "blob:entry")
 	URL.revokeObjectURL = vi.fn()
 })
+
+beforeEach(() => {
+	holdPreviewStreamAlive.mockImplementation(() => releaseStreamHold)
+})
+
+// The element gives up with a MediaError of `code`.
+function failElement(element: HTMLElement, code: number): void {
+	Object.defineProperty(element, "error", { value: { code }, configurable: true })
+	fireEvent.error(element)
+}
 
 function showOrigin(origin: ByteOrigin, name = "clip.mp4", category: "video" | "audio" = "video", size = 1000) {
 	return render(
@@ -91,6 +111,16 @@ describe("entry media", () => {
 		expect(holdPageWhilePlaying).toHaveBeenLastCalledWith(screen.getByLabelText("clip.mp4"))
 	})
 
+	it("keeps the service worker alive while a streamed entry's player is mounted", () => {
+		const { unmount } = show("mapped")
+
+		expect(holdPreviewStreamAlive).toHaveBeenCalledOnce()
+		expect(releaseStreamHold).not.toHaveBeenCalled()
+
+		unmount()
+		expect(releaseStreamHold).toHaveBeenCalledOnce()
+	})
+
 	it("says under a seekable entry's player that a seek may pause", () => {
 		show("seekable")
 
@@ -102,7 +132,7 @@ describe("entry media", () => {
 
 		const { origin, unmount } = show("mapped")
 
-		fireEvent.error(screen.getByLabelText("clip.mp4"))
+		failElement(screen.getByLabelText("clip.mp4"), 3)
 		await vi.waitFor(() => {
 			expect(readOriginProbe).toHaveBeenCalledWith(origin, "authed", "card", expect.any(String))
 		})
@@ -116,8 +146,107 @@ describe("entry media", () => {
 	it("names the format a streamed entry the browser cannot play holds", async () => {
 		show("mapped")
 
-		fireEvent.error(screen.getByLabelText("clip.mp4"))
+		failElement(screen.getByLabelText("clip.mp4"), 3)
 		expect(await screen.findByText(/format/i)).toBeTruthy()
+	})
+
+	it("offers Retry for a stream that broke, naming no format, and registers it again", async () => {
+		const refetch = vi.fn()
+
+		streamUrl.mockImplementation(() => ({ status: "success", url: "/sw/entry", refetch }))
+		show("mapped")
+
+		failElement(screen.getByLabelText("clip.mp4"), 2)
+		fireEvent.click(await screen.findByRole("button", { name: "Try again" }))
+
+		expect(refetch).toHaveBeenCalledOnce()
+		expect(readOriginProbe).not.toHaveBeenCalled()
+	})
+
+	describe("a stream that broke at 0:42", () => {
+		const entry = (index: number, name: string) => (
+			<PreviewByteOriginProvider origin={entryLeaseOrigin("lease", ARCHIVE.uuid, false, index, 1000, "mapped")}>
+				<MediaViewer
+					item={archiveEntryItem(ARCHIVE.uuid, index, name, 1000, Number.NaN)}
+					category="video"
+					alt={name}
+				/>
+			</PreviewByteOriginProvider>
+		)
+
+		// Broken and retried: the stream is being registered again, and `settle` ends that with `result`.
+		async function retryBroken(playing: boolean) {
+			const refetch = (): void => {
+				streamUrl.mockImplementation(() => ({ status: "pending", refetch }))
+			}
+
+			streamUrl.mockImplementation(() => ({ status: "success", url: "/sw/entry", refetch }))
+
+			const { rerender } = render(entry(3, "clip.mp4"))
+			const video = screen.getByLabelText<HTMLVideoElement>("clip.mp4")
+
+			Object.defineProperty(video, "paused", { value: !playing })
+			video.currentTime = 42
+			failElement(video, 2)
+			fireEvent.click(await screen.findByRole("button", { name: "Try again" }))
+			expect(screen.queryByLabelText("clip.mp4")).toBeNull()
+
+			return {
+				rerender,
+				settle: (result: StreamResult) => {
+					streamUrl.mockImplementation(() => result)
+					rerender(entry(3, "clip.mp4"))
+				}
+			}
+		}
+
+		it("goes on from there on Retry, and starts another entry at its beginning", async () => {
+			const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve())
+			const { rerender, settle } = await retryBroken(true)
+
+			settle({ status: "success", url: "/sw/again", refetch: () => undefined })
+
+			const retried = screen.getByLabelText<HTMLVideoElement>("clip.mp4")
+
+			expect(retried.getAttribute("src")).toBe("/sw/again")
+			expect(retried.currentTime).toBe(42)
+			expect(play).toHaveBeenCalledOnce()
+
+			rerender(entry(4, "other.mp4"))
+			expect(screen.getByLabelText<HTMLVideoElement>("other.mp4").currentTime).toBe(0)
+			expect(play).toHaveBeenCalledOnce()
+		})
+
+		it("goes on from there, paused as it was, in a buffer when it cannot be registered again", async () => {
+			const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve())
+			const { settle } = await retryBroken(false)
+
+			settle({ status: "error", refetch: () => undefined })
+
+			const buffered = await screen.findByLabelText<HTMLVideoElement>("clip.mp4")
+
+			expect(buffered.getAttribute("src")).toBe("blob:entry")
+			expect(buffered.currentTime).toBe(42)
+			expect(play).not.toHaveBeenCalled()
+		})
+	})
+
+	it("reads the stream to tell a source that is gone from a format, once", async () => {
+		const read = vi.fn(() => Promise.resolve(new Response(null, { status: 404 })))
+
+		vi.stubGlobal("fetch", read)
+		show("mapped")
+
+		const element = screen.getByLabelText("clip.mp4")
+
+		failElement(element, 4)
+		fireEvent.error(element)
+
+		expect(await screen.findByText("This file couldn't be played.")).toBeTruthy()
+		expect(read).toHaveBeenCalledOnce()
+		expect(read).toHaveBeenCalledWith("/sw/entry", expect.anything())
+		expect(readOriginProbe).not.toHaveBeenCalled()
+		vi.unstubAllGlobals()
 	})
 
 	it("plays an entry read only whole from one Blob, kept out of the preview cache, and probes that Blob", async () => {
@@ -179,5 +308,38 @@ describe("entry media", () => {
 		expect((openDecodedAudioStream.mock.calls[0] as unknown[] | undefined)?.[0]).toHaveProperty("synth")
 		expect((await screen.findByLabelText("song.mod")).getAttribute("src")).toBe("/sw/pcm")
 		expect(downloadOriginBytes).not.toHaveBeenCalled()
+	})
+
+	it("goes on from where a tracker module's stream broke on Retry, and starts another module at its beginning", async () => {
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve())
+		const origin = entryLeaseOrigin("lease", ARCHIVE.uuid, false, 3, 1000, "whole")
+		const song = (index: number, name: string) => (
+			<PreviewByteOriginProvider origin={origin}>
+				<MediaViewer
+					item={archiveEntryItem(ARCHIVE.uuid, index, name, 1000, Number.NaN)}
+					category="audio"
+					alt={name}
+				/>
+			</PreviewByteOriginProvider>
+		)
+		const { rerender } = render(song(3, "song.mod"))
+		const audio = await screen.findByLabelText<HTMLAudioElement>("song.mod")
+
+		Object.defineProperty(audio, "paused", { value: false })
+		audio.currentTime = 42
+		fireEvent.error(audio)
+		fireEvent.click(await screen.findByRole("button", { name: "Try again" }))
+
+		expect((await screen.findByLabelText<HTMLAudioElement>("song.mod")).currentTime).toBe(42)
+		expect(play).toHaveBeenCalledOnce()
+		expect(openDecodedAudioStream).toHaveBeenCalledTimes(2)
+
+		rerender(song(4, "other.mod"))
+
+		await vi.waitFor(() => {
+			expect(openDecodedAudioStream).toHaveBeenCalledTimes(3)
+		})
+		expect((await screen.findByLabelText<HTMLAudioElement>("other.mod")).currentTime).toBe(0)
+		expect(play).toHaveBeenCalledOnce()
 	})
 })

@@ -247,7 +247,10 @@ describe("audio preview failures", () => {
 	it("offers Retry for a lost source and goes on from where the element was", async () => {
 		const { fireEvent, screen } = await import("@testing-library/react")
 
+		const dispose = vi.fn()
+
 		mocks.openRemuxSession.mockClear()
+		mocks.openRemuxSession.mockResolvedValueOnce({ attach: mocks.attach, dispose })
 		render(createElement(MediaViewer, { item: linkedFileItem("track.mp3"), category: "audio", alt: "a" }))
 
 		await waitFor(() => {
@@ -266,12 +269,16 @@ describe("audio preview failures", () => {
 		act(() => {
 			mocks.openRemuxSession.mock.calls[0]?.[0].onFailure("source", "lost")
 		})
+		// What it had buffered must not play on behind the failure.
+		expect(dispose).toHaveBeenCalledOnce()
 		fireEvent.click(await screen.findByRole("button", { name: "Try again" }))
 
 		await waitFor(() => {
 			expect(mocks.openRemuxSession).toHaveBeenCalledTimes(2)
 		})
 		expect(mocks.openRemuxSession.mock.calls[1]?.[0]).toMatchObject({ startTime: 42 })
+		expect(dispose).toHaveBeenCalledOnce()
+		expect(mocks.sdkApi.cancelPreviewDownload).toHaveBeenCalledOnce()
 	})
 })
 

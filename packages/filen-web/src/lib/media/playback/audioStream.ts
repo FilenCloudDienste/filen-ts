@@ -170,6 +170,10 @@ export function audioMediaSource(params: { file: AnyFile; access: "authed" | "an
 			}
 		},
 		dispose: () => {
+			if (disposed()) {
+				return
+			}
+
 			lifetime.abort()
 			session?.dispose()
 

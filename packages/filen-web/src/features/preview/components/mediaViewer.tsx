@@ -15,6 +15,7 @@ import {
 	useProvidedPreviewOrigin,
 	usePreviewDownloadable
 } from "@/features/preview/lib/accessMode"
+import { FROM_START, mediaResumeOf, resumeMedia, type MediaResume } from "@/features/preview/lib/mediaResume"
 import { allowedMediaContentType } from "@/features/preview/lib/mediaType"
 import { holdPreviewStreamAlive, isMediaStreamAvailable } from "@/features/preview/lib/previewStream"
 import { usePreviewStreamUrl } from "@/features/preview/hooks/usePreviewStreamUrl"
@@ -86,14 +87,6 @@ export function PreviewAudioElement({
 	)
 }
 
-// Where audio that moves from one stream to another goes on from.
-interface AudioResume {
-	time: number
-	play: boolean
-}
-
-const FROM_START: AudioResume = { time: 0, play: false }
-
 // The file as it is, through the service worker's range route, as a signed-in page with a worker plays it. A
 // stream that cannot be registered or breaks hands over to MediaSource (onStreamFailed); a format the browser
 // cannot decode hands over to the decoded stream (onFormatFailed).
@@ -108,8 +101,8 @@ function StreamedAudio({
 	alt: string
 	contentType: string
 	// Where the stream stood, so the next route goes on from there.
-	onStreamFailed: (resume: AudioResume) => void
-	onFormatFailed: (resume: AudioResume) => void
+	onStreamFailed: (resume: MediaResume) => void
+	onFormatFailed: (resume: MediaResume) => void
 }) {
 	const result = usePreviewStreamUrl(item, driveItemName(item), contentType)
 	const [audio, setAudio] = useState<HTMLAudioElement | null>(null)
@@ -137,7 +130,7 @@ function StreamedAudio({
 				onError={element => {
 					// Reads the file's first block to tell a format failure from a broken stream.
 					const blocks = new BlockSource(Number(asDirectoryOrFile(item).data.size), urlReadRange(result.url))
-					const resume = { time: element.currentTime, play: !element.paused }
+					const resume = mediaResumeOf(element)
 
 					reportMediaFailure(element, blocks, kind => {
 						if (kind === "other") {
@@ -165,9 +158,9 @@ function DecodedAudio({
 }: {
 	item: DriveItem
 	alt: string
-	resume: AudioResume
+	resume: MediaResume
 	synth: AudioSynthKind | undefined
-	onStreamFailed: (resume: AudioResume) => void
+	onStreamFailed: (resume: MediaResume) => void
 	// An archive's entry: decoded from its origin, not from a drive file.
 	origin?: ByteOrigin | undefined
 }) {
@@ -239,17 +232,13 @@ function DecodedAudio({
 				onElement={element => {
 					setAudio(element)
 
-					if (element !== null && !resumed.current && (resume.time > 0 || resume.play)) {
+					if (element !== null && !resumed.current) {
 						resumed.current = true
-						element.currentTime = resume.time
-
-						if (resume.play) {
-							void element.play().catch(() => undefined)
-						}
+						resumeMedia(element, resume)
 					}
 				}}
 				onError={element => {
-					onStreamFailed({ time: element.currentTime, play: !element.paused })
+					onStreamFailed(mediaResumeOf(element))
 				}}
 			/>
 		</div>
@@ -259,13 +248,13 @@ function DecodedAudio({
 // Streamed through MediaSource: the remux worker reads the file's ranges from the SDK worker (an
 // unauthenticated client for a public link), so this plays with no service worker at all and never
 // holds more of the file than its buffer window.
-function MediaSourceAudio({ item, alt, resume: initialResume }: { item: DriveItem; alt: string; resume: AudioResume }) {
+function MediaSourceAudio({ item, alt, resume: initialResume }: { item: DriveItem; alt: string; resume: MediaResume }) {
 	const access = usePreviewAccessMode()
 	const [audio, setAudio] = useState<HTMLAudioElement | null>(null)
 	const [failure, setFailure] = useState<MediaFailureKind | null>(null)
 	// Where a retry goes on from: the start, then wherever the element last really was.
 	const [resume, setResume] = useState(initialResume)
-	const lastPosition = useRef<AudioResume>(initialResume)
+	const lastPosition = useRef<MediaResume>(initialResume)
 	const [file] = useState(() => narrowToAnyFile(item))
 
 	useEffect(() => {
@@ -282,6 +271,8 @@ function MediaSourceAudio({ item, alt, resume: initialResume }: { item: DriveIte
 				onFailure: kind => {
 					failed = true
 					setFailure(kind)
+					// The element is hidden now: what it had buffered would play on with no controls.
+					media.dispose()
 				}
 			})
 			.then(() => {
@@ -303,7 +294,7 @@ function MediaSourceAudio({ item, alt, resume: initialResume }: { item: DriveIte
 				onElement={setAudio}
 				onTimeUpdate={element => {
 					if (element.readyState >= HTMLMediaElement.HAVE_METADATA && !element.seeking) {
-						lastPosition.current = { time: element.currentTime, play: !element.paused }
+						lastPosition.current = mediaResumeOf(element)
 					}
 				}}
 			/>
@@ -336,9 +327,9 @@ function hasMediaSource(): boolean {
 // alone: where it breaks, Retry opens it again ("failed"); without a service worker it cannot stream.
 type AudioStage =
 	| { kind: "stream" }
-	| { kind: "decoded"; resume: AudioResume }
-	| { kind: "mediaSource"; resume: AudioResume }
-	| { kind: "failed"; resume: AudioResume }
+	| { kind: "decoded"; resume: MediaResume }
+	| { kind: "mediaSource"; resume: MediaResume }
+	| { kind: "failed"; resume: MediaResume }
 	| { kind: "cannotStream" }
 
 // With a service worker: what the browser plays natively (AIFF, CAF, ALAC in Safari) plays as it is through
@@ -358,7 +349,7 @@ function PreviewAudio({ item, alt }: { item: DriveItem; alt: string }) {
 			? { kind: "stream" }
 			: { kind: "decoded", resume: FROM_START }
 	})
-	const toMediaSource = (resume: AudioResume): void => {
+	const toMediaSource = (resume: MediaResume): void => {
 		setStage(previous =>
 			previous.kind === "mediaSource" || previous.kind === "failed"
 				? previous
@@ -421,9 +412,10 @@ function PreviewAudio({ item, alt }: { item: DriveItem; alt: string }) {
 }
 
 // A synthesizer's audio from a provided origin: decoded through the service worker's route, from the origin's range
-// port (an archive's entry, read by range or from its one checked read). Retry opens it again.
+// port (an archive's entry, read by range or from its one checked read). Retry opens it again where it broke.
 function ProvidedSynthAudio({ item, alt, origin, synth }: { item: DriveItem; alt: string; origin: ByteOrigin; synth: AudioSynthKind }) {
-	const [failed, setFailed] = useState<AudioResume | null>(null)
+	const [failed, setFailed] = useState<MediaResume | null>(null)
+	const [resume, setResume] = useState(FROM_START)
 	const [attempt, setAttempt] = useState(0)
 
 	if (!isMediaStreamAvailable()) {
@@ -434,6 +426,7 @@ function ProvidedSynthAudio({ item, alt, origin, synth }: { item: DriveItem; alt
 		return (
 			<MediaPlaybackFailure
 				onRetry={() => {
+					setResume(failed)
 					setFailed(null)
 					setAttempt(attempt + 1)
 				}}
@@ -446,7 +439,7 @@ function ProvidedSynthAudio({ item, alt, origin, synth }: { item: DriveItem; alt
 			key={attempt}
 			item={item}
 			alt={alt}
-			resume={FROM_START}
+			resume={resume}
 			synth={synth}
 			origin={origin}
 			onStreamFailed={setFailed}
@@ -466,6 +459,7 @@ export function MediaViewer({ item, category, alt }: MediaViewerProps) {
 	if (provided !== null && synth !== undefined) {
 		return (
 			<ProvidedSynthAudio
+				key={item.data.uuid}
 				item={item}
 				alt={alt}
 				origin={provided}
@@ -477,6 +471,7 @@ export function MediaViewer({ item, category, alt }: MediaViewerProps) {
 	if (provided !== null) {
 		return (
 			<EntryMedia
+				key={item.data.uuid}
 				item={item}
 				category={category}
 				alt={alt}
