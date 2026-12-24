@@ -27,9 +27,13 @@ vi.mock("@/lib/systemPresentation", () => ({
 	withSystemPresentation: vi.fn(async (fn: () => unknown) => await fn())
 }))
 
+import { fs } from "@/tests/mocks/expoFileSystem"
 import alerts from "@/lib/alerts"
+import logger from "@/lib/logger"
 import { pickMedia, pickedAssetName, requireMediaPermissions } from "@/lib/mediaPicker"
 import type { ImagePickerAsset } from "expo-image-picker"
+
+const PICKS = "file:///cache/filen-tmp/document-picks"
 
 function asset(overrides: Partial<ImagePickerAsset>): ImagePickerAsset {
 	return {
@@ -42,6 +46,7 @@ function asset(overrides: Partial<ImagePickerAsset>): ImagePickerAsset {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	fs.clear()
 	mockHasPermissions.mockResolvedValue(true)
 })
 
@@ -69,7 +74,7 @@ describe("pickMedia", () => {
 
 		mockLaunchLibrary.mockResolvedValue({ canceled: false, assets: picked })
 
-		expect(await pickMedia({ source: "library" })).toBe(picked)
+		expect(await pickMedia({ source: "library" })).toEqual(picked)
 		expect(mockHasPermissions).toHaveBeenCalledWith(expect.objectContaining({ needCamera: false }))
 		expect(mockLaunchCamera).not.toHaveBeenCalled()
 	})
@@ -81,6 +86,45 @@ describe("pickMedia", () => {
 
 		expect(mockHasPermissions).toHaveBeenCalledWith(expect.objectContaining({ needCamera: true }))
 		expect(mockLaunchLibrary).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		["library", mockLaunchLibrary],
+		["camera", mockLaunchCamera]
+	] as const)("moves %s assets out of the picker's cache directory, keeping their extension and metadata", async (source, launch) => {
+		const picked = [
+			asset({ uri: "file:///cache/ImagePicker/a.heic", fileName: "IMG_1.HEIC", mimeType: "image/heic" }),
+			asset({ uri: "file:///cache/ImagePicker/b.mov", fileName: null, mimeType: "video/quicktime" })
+		]
+
+		fs.set("file:///cache/ImagePicker/a.heic", new Uint8Array([1]))
+		fs.set("file:///cache/ImagePicker/b.mov", new Uint8Array([2]))
+		launch.mockResolvedValue({ canceled: false, assets: picked })
+
+		const assets = (await pickMedia({ source })) ?? []
+		const uris = assets.map(({ uri }) => uri)
+
+		expect(uris).toEqual([
+			expect.stringMatching(new RegExp(`^${PICKS}/[^/]+\\.heic$`)),
+			expect.stringMatching(new RegExp(`^${PICKS}/[^/]+\\.mov$`))
+		])
+		expect(uris.map(uri => fs.get(uri))).toEqual([new Uint8Array([1]), new Uint8Array([2])])
+		expect([...fs.keys()].some(uri => uri.startsWith("file:///cache/ImagePicker/"))).toBe(false)
+		expect(assets).toEqual(picked.map((original, index) => ({ ...original, uri: uris[index] })))
+	})
+
+	it("returns an asset that can't be moved where it is, and the others moved", async () => {
+		const missing = asset({ uri: "file:///cache/ImagePicker/gone.jpg" })
+
+		fs.set("file:///cache/ImagePicker/a.jpg", new Uint8Array([1]))
+		mockLaunchLibrary.mockResolvedValue({ canceled: false, assets: [missing, asset({ uri: "file:///cache/ImagePicker/a.jpg" })] })
+
+		const assets = await pickMedia({ source: "library" })
+
+		expect(assets?.[0]).toEqual(missing)
+		expect(assets?.[1]?.uri.startsWith(`${PICKS}/`)).toBe(true)
+		expect(logger.error).toHaveBeenCalledTimes(1)
+		expect(alerts.error).not.toHaveBeenCalled()
 	})
 
 	it("returns null on cancel without alerting", async () => {
