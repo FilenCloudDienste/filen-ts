@@ -11,6 +11,7 @@ vi.mock("@/lib/fileCache", () => {
 			get,
 			// Routes through get() so tests stub one function.
 			getWithSource: async (params: unknown) => ({ file: await get(params), source: "download" }),
+			touch: async () => {},
 			has: vi.fn().mockResolvedValue(false)
 		}
 	}

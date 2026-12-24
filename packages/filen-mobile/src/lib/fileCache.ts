@@ -268,6 +268,40 @@ export class FileCache extends DiskCache {
 		return await this.downloads.run(cacheItemId(item), signal, shared => this.fill(item, shared))
 	}
 
+	// Marks an entry as used without reading it, for callers that hold its path already. Best effort: a missing
+	// or unreadable entry is left as it is, and nothing is thrown.
+	public async touch(item: CacheItem): Promise<void> {
+		if (item.type === "drive" && !isFileItem(item.data)) {
+			return
+		}
+
+		const touched = await run(async defer => {
+			await this.clearBarrier.enter()
+
+			defer(() => {
+				this.clearBarrier.leave()
+			})
+
+			defer(await this.keyMutexes.acquire(cacheItemId(item)))
+
+			const { metadata: metadataFile } = this.getFiles(item, { ensureParentDirectory: false })
+
+			if (!metadataFile.exists || metadataFile.size === 0) {
+				return
+			}
+
+			const metadata = deserialize(await metadataFile.text()) as Metadata | null
+
+			if (metadata && metadataMatchesItem(metadata, item)) {
+				this.refreshSidecar(metadataFile, metadata)
+			}
+		})
+
+		if (!touched.success) {
+			logger.warn("fileCache", "touch failed", { uuid: cacheItemId(item), error: touched.error })
+		}
+	}
+
 	private async fill(item: CacheItem, signal: AbortSignal): Promise<FileCacheResult> {
 		return await runOrThrow(async defer => {
 			await this.clearBarrier.enter()
@@ -285,6 +319,8 @@ export class FileCache extends DiskCache {
 					const metadata = deserialize(await metadataFile.text()) as Metadata
 
 					if (metadata && Object.keys(metadata).length > 0 && metadataMatchesItem(metadata, item)) {
+						this.refreshSidecar(metadataFile, metadata)
+
 						return {
 							file,
 							source: "fileCache" as const

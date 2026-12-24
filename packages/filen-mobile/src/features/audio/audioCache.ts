@@ -239,6 +239,13 @@ export class AudioCache extends DiskCache {
 		return await this.loads.run(cacheId, signal, shared => this.load(item, name, cacheId, shared))
 	}
 
+	// One whose cover file is gone still expires, since only a new parse brings the cover back.
+	private refreshUsedSidecar(metadataFile: FileSystem.File, metadata: NonNullable<Metadata>): void {
+		if (isMetadataServable(metadata)) {
+			this.refreshSidecar(metadataFile, metadata)
+		}
+	}
+
 	private async load(item: CacheItem, name: string, cacheId: string, signal: AbortSignal): Promise<AudioLoadResult> {
 		const stats: AudioLoadStats = {
 			cacheHit: "fileCache",
@@ -267,16 +274,10 @@ export class AudioCache extends DiskCache {
 			const { audio, metadata: metadataFile } = this.getFiles(item)
 
 			if (audio.exists && metadataFile.exists && metadataFile.size > 0) {
-				try {
-					const metadata = parseMetadata(await metadataFile.text())
+				let cached: Metadata = null
 
-					if (hasMetadata(metadata)) {
-						return {
-							audio,
-							metadata,
-							stats
-						}
-					}
+				try {
+					cached = parseMetadata(await metadataFile.text())
 				} catch (e) {
 					logger.error("audioCache", "corrupt metadata sidecar deleted", {
 						uuid: cacheId,
@@ -285,6 +286,21 @@ export class AudioCache extends DiskCache {
 
 					if (metadataFile.exists) {
 						metadataFile.delete()
+					}
+				}
+
+				if (hasMetadata(cached)) {
+					this.refreshUsedSidecar(metadataFile, cached)
+
+					await fileCache.touch(item)
+
+					// A gc may have deleted the bytes before the touch: download them again below.
+					if (audio.exists) {
+						return {
+							audio,
+							metadata: cached,
+							stats
+						}
 					}
 				}
 			}
@@ -431,7 +447,9 @@ export class AudioCache extends DiskCache {
 					} else if (metadataFile.exists && metadataFile.size > 0) {
 						metadata = parseMetadata(await metadataFile.text())
 
-						if (!hasMetadata(metadata)) {
+						if (hasMetadata(metadata)) {
+							this.refreshUsedSidecar(metadataFile, metadata)
+						} else {
 							metadata = null
 						}
 					}

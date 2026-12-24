@@ -6,7 +6,9 @@ import { xxHash32 } from "js-xxhash"
 import type { CacheItem } from "@/types"
 import { ClearBarrier } from "@/lib/clearBarrier"
 import { ensureDirectory, resetDirectory, sumLocalDirectoryFileBytes } from "@/lib/fsUtils"
-import { GC_DEBOUNCE_MS } from "@/lib/cacheGc"
+import { serialize } from "@/lib/serializer"
+import { atomicWrite } from "@/lib/fsAtomic"
+import { GC_AGE_MS, GC_DEBOUNCE_MS } from "@/lib/cacheGc"
 import logger from "@/lib/logger"
 
 // Disk-cache key of an item: a drive item's uuid, an external item's url hash.
@@ -116,6 +118,25 @@ export abstract class DiskCache {
 	// the cache marked idle.
 	protected noteWrite(): void {
 		this.writeEpoch++
+	}
+
+	// Restarts the TTL of an entry in use, so gc does not delete a file that is open. Entries younger than
+	// half the TTL are left alone: repeat hits write nothing. Call with the entry's key mutex held.
+	// Never throws, a hit stays a hit when the write fails.
+	protected refreshSidecar(sidecar: FileSystem.File, metadata: { cachedAt: number }): void {
+		const now = Date.now()
+
+		if (now - metadata.cachedAt < GC_AGE_MS / 2) {
+			return
+		}
+
+		this.noteWrite()
+
+		try {
+			atomicWrite(sidecar, serialize({ ...metadata, cachedAt: now }))
+		} catch (e) {
+			logger.warn(this.tag, "sidecar refresh failed", { file: sidecar.name, error: e })
+		}
 	}
 
 	protected abstract runGc(age?: number): Promise<number | null>

@@ -1541,6 +1541,93 @@ describe("FileCache", () => {
 			expect(fs.has(dir)).toBe(false)
 		})
 
+		describe("entries in use", () => {
+			const HOUR_MS = 60 * 60 * 1000
+
+			function writeAged(uuid: string, ageMs: number): { item: CacheItem; sidecarUri: string; cachedAt: number } {
+				const item = wrapDrive(makeFileItem(uuid, "aged.txt"))
+				const sidecarUri = `${BASE_DIR}/${uuid}/${uuid}.filenmeta`
+				const cachedAt = Date.now() - ageMs
+
+				writeFile(uuid, "aged.txt")
+				fs.set(sidecarUri, new Uint8Array(new TextEncoder().encode(serialize({ ...item, cachedAt }))))
+
+				return { item, sidecarUri, cachedAt }
+			}
+
+			function readSidecar(uri: string): Metadata {
+				return deserialize(new TextDecoder().decode(fs.get(uri) as Uint8Array)) as Metadata
+			}
+
+			it("keeps an expired entry that was read, deletes one that was not", async () => {
+				const cache = await createFileCache()
+				const read = writeAged("read-uuid", 25 * HOUR_MS)
+
+				writeAged("unread-uuid", 25 * HOUR_MS)
+
+				await cache.get({ item: read.item })
+				await cache.gc()
+
+				expect(fs.has(`${BASE_DIR}/read-uuid/read-uuid.txt`)).toBe(true)
+				expect(fs.has(`${BASE_DIR}/unread-uuid`)).toBe(false)
+			})
+
+			it("keeps an expired entry that was touched, with its metadata unchanged", async () => {
+				const cache = await createFileCache()
+				const { item, sidecarUri, cachedAt } = writeAged("touched-uuid", 25 * HOUR_MS)
+				const before = readSidecar(sidecarUri)
+
+				await cache.touch(item)
+				await cache.gc()
+
+				expect(fs.has(`${BASE_DIR}/touched-uuid/touched-uuid.txt`)).toBe(true)
+
+				const after = readSidecar(sidecarUri)
+
+				expect(after.cachedAt).toBeGreaterThan(cachedAt)
+				expect({ ...after, cachedAt: 0 }).toEqual({ ...before, cachedAt: 0 })
+			})
+
+			it("writes nothing for an entry younger than half the TTL", async () => {
+				const cache = await createFileCache()
+				const { item, sidecarUri, cachedAt } = writeAged("young-uuid", 11 * HOUR_MS)
+
+				await cache.get({ item })
+				await cache.touch(item)
+
+				expect(readSidecar(sidecarUri).cachedAt).toBe(cachedAt)
+			})
+
+			it("touch of an item without an entry leaves nothing behind", async () => {
+				const cache = await createFileCache()
+
+				await cache.touch(wrapDrive(makeFileItem("absent-uuid", "absent.txt")))
+				await cache.touch(wrapDrive(makeDirItem("dir-uuid", "dir")))
+
+				expect(fs.has(`${BASE_DIR}/absent-uuid`)).toBe(false)
+				expect(fs.has(`${BASE_DIR}/dir-uuid`)).toBe(false)
+			})
+
+			it("a failed refresh still serves the hit and keeps the entry", async () => {
+				const cache = await createFileCache()
+				const { item, sidecarUri, cachedAt } = writeAged("full-disk-uuid", 25 * HOUR_MS)
+				const writeSpy = vi.spyOn(File.prototype, "writeSync").mockImplementation(() => {
+					throw new Error("ENOSPC")
+				})
+
+				try {
+					expect((await cache.getWithSource({ item })).source).toBe("fileCache")
+					await cache.touch(item)
+
+					expect(writeSpy).toHaveBeenCalledTimes(2)
+				} finally {
+					writeSpy.mockRestore()
+				}
+
+				expect(readSidecar(sidecarUri).cachedAt).toBe(cachedAt)
+			})
+		})
+
 		it("has()'s torn-sidecar self-heal counts as a write for the next pass", async () => {
 			const cache = await createFileCache()
 			const uuid = "torn-uuid"
