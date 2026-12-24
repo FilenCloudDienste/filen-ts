@@ -53,12 +53,12 @@ export function breakLinkRefusalKey(refusal: SheetRefusal, kind: SheetFileKind):
 export function useSheetExternalLinks({ grid, kind, canEdit, text }: SheetExternalLinksOptions): SheetBodyExtension {
 	const { t } = useTranslation(["preview", "common"])
 	const model = grid.model
-	// The links (null: closed; undefined: open, being read).
-	const [links, setLinks] = useState<readonly SheetExternalLink[] | null | undefined>(null)
+	// The dialog opens by a flag of its own: the links it lists (null: being read) stay through its exit animation.
+	const [open, setOpen] = useState(false)
+	const [links, setLinks] = useState<readonly SheetExternalLink[] | null>(null)
 	const [selected, setSelected] = useState<string | null>(null)
 	const [breaking, setBreaking] = useState<SheetExternalLink | null>(null)
 	const [pending, setPending] = useState(false)
-	const open = links !== null
 	const version = grid.state.version
 
 	// Read again after every change the session reports (a link broken, an undo).
@@ -110,7 +110,8 @@ export function useSheetExternalLinks({ grid, kind, canEdit, text }: SheetExtern
 	const manager = (
 		<Dialog
 			open={open}
-			onOpenChange={next => {
+			onOpenChange={setOpen}
+			onOpenChangeComplete={next => {
 				if (!next) setLinks(null)
 			}}
 		>
@@ -131,7 +132,7 @@ export function useSheetExternalLinks({ grid, kind, canEdit, text }: SheetExtern
 						aria-label={t("previewSheetLinksTitle")}
 						className="max-h-72 overflow-y-auto"
 					>
-						{links === undefined ? null : links === null || links.length === 0 ? (
+						{links === null ? null : links.length === 0 ? (
 							<p className="px-3 py-6 text-center text-sm text-muted-foreground">{t("previewSheetLinksEmpty")}</p>
 						) : (
 							links.map(link => {
@@ -185,7 +186,7 @@ export function useSheetExternalLinks({ grid, kind, canEdit, text }: SheetExtern
 					<Button
 						variant="outline"
 						onClick={() => {
-							setLinks(null)
+							setOpen(false)
 						}}
 					>
 						{t("previewSheetLinksClose")}
@@ -226,7 +227,8 @@ export function useSheetExternalLinks({ grid, kind, canEdit, text }: SheetExtern
 		ribbon: {
 			editLinks: () => {
 				setSelected(null)
-				setLinks(undefined)
+				setLinks(null)
+				setOpen(true)
 			}
 		}
 	}

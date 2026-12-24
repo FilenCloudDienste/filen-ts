@@ -116,6 +116,39 @@ describe("name box", () => {
 		}
 	})
 
+	it("reads a name's relative references from the active cell, as the Name Manager shows them", () => {
+		// Data!A1:A10 and Data!$B1 as typed at D5, kept as read from A1.
+		const relative: NameBoxDefinedNames = [
+			{ name: "Total", sheet: null, formula: "Data!XFB1048573:XFB6" },
+			{ name: "Mixed", sheet: null, formula: "=Data!$B1048573" },
+			{ name: "Alias", sheet: null, formula: "Total" },
+			{ name: "Fixed", sheet: null, formula: "Data!$B$2:$B$9" }
+		]
+		const at = (input: string, row: number, col: number) => {
+			const target = parseNameBox(input)
+
+			return target === null ? null : resolveNameBox(target, 2, sheets, relative, { row, col })
+		}
+
+		expect(at("Total", 4, 3)).toEqual({ sheet: 1, range: { startRow: 0, startCol: 0, endRow: 9, endCol: 0 } })
+		expect(at("Total", 5, 4)).toEqual({ sheet: 1, range: { startRow: 1, startCol: 1, endRow: 10, endCol: 1 } })
+		expect(at("Mixed", 4, 3)).toEqual({ sheet: 1, range: { startRow: 0, startCol: 1, endRow: 0, endCol: 1 } })
+		expect(at("Alias", 4, 3)).toEqual(at("Total", 4, 3))
+		expect(at("Fixed", 4, 3)).toEqual({ sheet: 1, range: { startRow: 1, startCol: 1, endRow: 8, endCol: 1 } })
+		// A reference typed into the box is no name's: it stays where it says.
+		expect(at("A1", 4, 3)).toEqual({ sheet: 2, range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 } })
+	})
+
+	it("reads a built-in name's references as written, as printing does", () => {
+		const area: NameBoxDefinedNames = [{ name: "_xlnm.Print_Area", sheet: 1, formula: "Data!A1:C10" }]
+		const target = parseNameBox("Print_Area")
+
+		expect(target === null ? null : resolveNameBox(target, 1, sheets, area, { row: 4, col: 3 })).toEqual({
+			sheet: 1,
+			range: { startRow: 0, startCol: 0, endRow: 9, endCol: 2 }
+		})
+	})
+
 	it("lists the names a sheet can go to, sorted, its own hiding the workbook's", () => {
 		expect(nameBoxNames(1, sheets, names)).toEqual(["Alias", "Print_Area", "Totals", "Whole"])
 		expect(nameBoxNames(2, sheets, names)).toEqual(["Alias", "Other", "Totals", "Whole"])

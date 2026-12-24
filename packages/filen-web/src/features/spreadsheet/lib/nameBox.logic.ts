@@ -3,6 +3,7 @@ import {
 	SHEET_MAX_ROWS,
 	cellName,
 	columnIndex,
+	definedNameAt,
 	definedNameProblem,
 	shownDefinedName,
 	type SheetId,
@@ -30,6 +31,14 @@ export interface NameBoxPlace {
 	readonly sheet: SheetId
 	readonly range: SheetRange
 }
+
+interface NameBoxCell {
+	readonly row: number
+	readonly col: number
+}
+
+// The cell a file keeps names' relative references as read from: A1.
+const FILE_CELL: NameBoxCell = { row: 0, col: 0 }
 
 const CELL = /^\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$/
 const COLUMN = /^\$?([A-Za-z]{1,3})$/
@@ -214,6 +223,7 @@ function resolve(
 	own: SheetId,
 	sheets: readonly SheetSummary[],
 	names: NameIndex,
+	active: NameBoxCell,
 	depth: number
 ): NameBoxPlace | null {
 	let scope = own
@@ -244,26 +254,28 @@ function resolve(
 		return null
 	}
 
-	const formula = defined.formula.trim()
+	const formula = definedNameAt(defined, active.row, active.col).trim()
 	const refers = parseNameBox(formula.startsWith("=") ? formula.slice(1) : formula)
 
-	return refers === null ? null : resolve(refers, defined.sheet ?? scope, sheets, names, depth + 1)
+	return refers === null ? null : resolve(refers, defined.sheet ?? scope, sheets, names, active, depth + 1)
 }
 
 // Where a target goes from sheet `own`: its sheet found whatever its case (a worksheet; a chartsheet's or a missing
 // sheet's is nowhere), a name looked up as Excel does (the sheet's own, then the workbook's) and followed to one area
-// of a worksheet. null for nowhere.
+// of a worksheet, its relative references read from the active cell. null for nowhere.
 export function resolveNameBox(
 	target: NameBoxTarget,
 	own: SheetId,
 	sheets: readonly SheetSummary[],
-	names: NameBoxDefinedNames
+	names: NameBoxDefinedNames,
+	active: NameBoxCell = FILE_CELL
 ): NameBoxPlace | null {
-	return resolve(target, own, sheets, nameIndex(names), 0)
+	return resolve(target, own, sheets, nameIndex(names), active, 0)
 }
 
 // The names the box's list offers on sheet `own`, sorted as Excel sorts them: the workbook's and the sheet's own (which
-// hides a workbook name it shares), those that name one area of a worksheet.
+// hides a workbook name it shares), those that name one area of a worksheet (whatever the active cell: moving a
+// relative reference keeps it an area).
 export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], names: NameBoxDefinedNames): string[] {
 	const index = nameIndex(names)
 	const listed = new Map<string, string>()
@@ -276,7 +288,7 @@ export function nameBoxNames(own: SheetId, sheets: readonly SheetSummary[], name
 		const name = shownDefinedName(entry.name)
 		const key = name.toUpperCase()
 
-		if (!listed.has(key) && resolve({ kind: "name", sheet: null, name }, own, sheets, index, 0) !== null) {
+		if (!listed.has(key) && resolve({ kind: "name", sheet: null, name }, own, sheets, index, FILE_CELL, 0) !== null) {
 			listed.set(key, name)
 		}
 	}

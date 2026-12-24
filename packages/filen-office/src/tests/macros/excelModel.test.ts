@@ -981,6 +981,34 @@ describe("excel model: Workbook name, Application.Run, Shapes, Names and sizes",
 		expect(errorOf('ThisWorkbook.Names("Total").RefersTo = "=A1"', page).number).toBe(438)
 	})
 
+	it("reads a name's relative references from the active cell", () => {
+		const page = new FakeSheetHost()
+
+		// Sheet1!A1:A10 as typed at D5, kept as read from A1.
+		page.names.push({ name: "Total", refersTo: "=Sheet1!XFB1048573:XFB6", visible: true })
+
+		expect(
+			lines(
+				[
+					'Set n = ThisWorkbook.Names("Total")',
+					'Range("D5").Select',
+					"Debug.Print n.RefersTo; n.Value; n; n.RefersToRange.Address",
+					'Range("E6").Select',
+					"Debug.Print n.RefersTo; n.RefersToRange.Address"
+				].join("\n"),
+				page
+			)
+		).toEqual(["=Sheet1!A1:A10=Sheet1!A1:A10=Sheet1!A1:A10$A$1:$A$10", "=Sheet1!B2:B11$B$2:$B$11"])
+	})
+
+	it("reads a built-in name's references as written, whatever cell is active", () => {
+		const page = new FakeSheetHost()
+
+		page.names.push({ name: "_xlnm.Print_Area", refersTo: "=Sheet1!A1:C10", visible: true })
+
+		expect(lines('Range("D5").Select\nDebug.Print ThisWorkbook.Names("_xlnm.Print_Area").RefersTo', page)).toEqual(["=Sheet1!A1:C10"])
+	})
+
 	it("reads RowHeight and ColumnWidth back, Null when they differ", () => {
 		const page = new FakeSheetHost()
 

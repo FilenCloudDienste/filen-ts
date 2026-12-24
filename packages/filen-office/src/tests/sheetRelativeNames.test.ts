@@ -1,7 +1,15 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import type { SheetCommandResult, SheetSessionApi, SheetTile } from "../core/sheet/protocol"
-import { holdsRelativeReference, positionedNames, relativeNameAt } from "../core/sheet/refs/formulaRefs"
+import {
+	absoluteReferences,
+	definedNameAt,
+	holdsRelativeReference,
+	positionedNames,
+	qualifyReferences,
+	readsBeforeFirstCell,
+	relativeNameAt
+} from "../core/sheet/refs/formulaRefs"
 import { FormulaShift } from "../core/xlsx/refs/formulas"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { buildXlsx } from "./oracles/sheet/synthetic"
@@ -39,6 +47,58 @@ describe("relative name references", () => {
 		expect(relativeNameAt("S!A:A", 9, 2)).toBe("S!C:C")
 		expect(relativeNameAt("S!1:1", 9, 2)).toBe("S!10:10")
 		expect(relativeNameAt("'My data'!A1", 1, 1)).toBe("'My data'!B2")
+	})
+
+	it.each([
+		["$A$1:$A$2", "'My data'!$A$1:$A$2"],
+		["A1,$B:$B,3:4", "'My data'!A1,'My data'!$B:$B,'My data'!3:4"],
+		["OFFSET($A$1,0,0,COUNTA(Other!$A:$A),1)", "OFFSET('My data'!$A$1,0,0,COUNTA(Other!$A:$A),1)"],
+		["_xlfn.ANCHORARRAY($A$1)", "_xlfn.ANCHORARRAY('My data'!$A$1)"],
+		["Other!A1+'Two words'!B2+Jan:Mar!C3", "Other!A1+'Two words'!B2+Jan:Mar!C3"],
+		["[1]S!A1+'[2]My data'!A1", "[1]S!A1+'[2]My data'!A1"],
+		["!A1+!$B$2:$B$3", "!A1+!$B$2:$B$3"],
+		["#REF!$A$1", "#REF!$A$1"],
+		['"A1!"&LOG10(5)&Table1[A1]&Rates*0.2', '"A1!"&LOG10(5)&Table1[A1]&Rates*0.2'],
+		['"!"&A1', "\"!\"&'My data'!A1"],
+		["_xlfn.LAMBDA(x,x+1)", "_xlfn.LAMBDA(x,x+1)"]
+	])("gives only the references without a sheet one: %s", (formula, qualified) => {
+		expect(qualifyReferences(formula, "My data")).toBe(qualified)
+	})
+
+	it("reads a built-in name's references as written, any other name's from the cell", () => {
+		expect(definedNameAt({ name: "Total", formula: "S!A1:$B2" }, 2, 1)).toBe("S!B3:$B4")
+		expect(definedNameAt({ name: "Print_Area", formula: "S!A1" }, 2, 1)).toBe("S!B3")
+
+		for (const name of ["_xlnm.Print_Area", "_XLNM.Print_Titles", "_xlnm.Criteria"]) {
+			expect(definedNameAt({ name, formula: "S!A1:$B2" }, 2, 1)).toBe("S!A1:$B2")
+		}
+	})
+
+	it.each([
+		["'My data'!A1:$C10", "'My data'!$A$1:$C$10"],
+		["S!A:B,S!1:2,S!D5", "S!$A:$B,S!$1:$2,S!$D$5"],
+		["OFFSET(S!A1,0,0,COUNTA(S!$A:$A),1)", "OFFSET(S!$A$1,0,0,COUNTA(S!$A:$A),1)"],
+		["[1]S!A1", "[1]S!A1"],
+		["S!$A$1", "S!$A$1"]
+	])("makes references absolute: %s", (formula, absolute) => {
+		expect(absoluteReferences(formula)).toBe(absolute)
+	})
+
+	it.each([
+		["S!B2:B10", false],
+		["S!A1:A1048576", false],
+		["S!A:B", false],
+		["S!$XFD$1048576", false],
+		["S!$XFC1:$XFD9", false],
+		["[1]S!XFD1", false],
+		// B2:B10, $A$1:B2, B$2:B$10 and B:B as typed at D5 or D20.
+		["S!XFC1048574:XFC6", true],
+		["S!XFC1048559:XFC1048567", true],
+		["S!$A$1:XFC1048574", true],
+		["S!XFC$2:XFC$10", true],
+		["S!XFC:XFC", true]
+	])("%s refers to cells before the first row or column: %s", (formula, before) => {
+		expect(readsBeforeFirstCell(formula)).toBe(before)
 	})
 
 	it("spells names in place: a reference bare, anything else in parentheses, through names read in turn", () => {

@@ -2,6 +2,7 @@ import { functionPrefix, functionSupport, functionVolatility, sheetFunction } fr
 import { columnIndex, columnName } from "./cellRef"
 import { CELL, COLUMN, ROW, isWordChar, readWord, skipQuoted } from "./scan"
 import type { AxisEdit } from "../model/edits"
+import { builtInName } from "../definedNames"
 import { MAX_COLUMNS, MAX_ROWS } from "../model/model"
 import {
 	ANCHOR_FUNCTION,
@@ -1518,6 +1519,60 @@ export function relativeNameAt(formula: string, rows: number, cols: number): str
 			}
 		}
 	})
+}
+
+// A defined name's formula as the cell `rows`, `cols` reads it. What reads a built-in name (a print area, print titles,
+// a filter's criteria) does so from no cell: its references are where they say.
+export function definedNameAt(name: { readonly name: string; readonly formula: string }, rows: number, cols: number): string {
+	return builtInName(name.name) ? name.formula : relativeNameAt(name.formula, rows, cols)
+}
+
+// The formula with each reference into this workbook absolute.
+export function absoluteReferences(formula: string): string {
+	return render(formulaParts(formula), ref =>
+		ref.external || ref.area === null || !relativeArea(ref.area)
+			? undefined
+			: { ...ref, area: { ...ref.area, startRowAbs: true, startColAbs: true, endRowAbs: true, endColAbs: true } }
+	)
+}
+
+// Whether a defined name, read from A1, starts at a cell above the sheet's first row or left of its first column:
+// relativeNameAt keeps such an offset as a row or column counted back from the grid's end (its far half).
+export function readsBeforeFirstCell(formula: string): boolean {
+	const before = (start: number, startAbs: boolean, end: number, endAbs: boolean, limit: number): boolean =>
+		startAbs ? !endAbs && end >= limit / 2 : start >= limit / 2
+
+	return formulaParts(formula).some(part => {
+		if (typeof part === "string" || part.ref.external || part.ref.area === null) return false
+
+		const area = part.ref.area
+
+		return (
+			(area.kind !== "cols" && before(area.startRow, area.startRowAbs, area.endRow, area.endRowAbs, MAX_ROWS)) ||
+			(area.kind !== "rows" && before(area.startCol, area.startColAbs, area.endCol, area.endColAbs, MAX_COLUMNS))
+		)
+	})
+}
+
+// The formula with each reference that names no sheet given one, as Excel completes what is typed for a defined name.
+// One after "!" stays: !A1 is a cell of the sheet the name is used on, #REF!A1 one of a deleted sheet.
+export function qualifyReferences(formula: string, sheet: string): string {
+	let text = ""
+
+	for (const part of formulaParts(formula)) {
+		if (typeof part === "string") {
+			text += part
+
+			continue
+		}
+
+		const { ref } = part
+		const bare = !ref.external && ref.sheet === null && ref.area !== null && !text.endsWith("!")
+
+		text += (bare ? sheetPrefix(sheet) : part.prefix) + part.areaText
+	}
+
+	return text
 }
 
 // Past this many names read through one another, a name is taken to read itself.

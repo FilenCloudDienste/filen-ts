@@ -17,6 +17,7 @@ vi.mock("sonner", () => ({ toast: { error: toastError } }))
 
 afterEach(() => {
 	cleanup()
+	Reflect.deleteProperty(Element.prototype, "getAnimations")
 	toastError.mockClear()
 })
 
@@ -182,5 +183,32 @@ describe("Edit Links", () => {
 		})
 
 		expect(screen.getByText(preview.previewSheetLinksEmpty)).toBeTruthy()
+	})
+	it("keeps the links listed while the dialog closes", async () => {
+		const { View } = harness([LINK], true)
+
+		render(<View text={false} />)
+		await act(async () => {
+			fireEvent.click(screen.getByText("open links"))
+			await Promise.resolve()
+		})
+
+		// An exit animation that never ends holds the closing dialog on screen.
+		Object.defineProperty(Element.prototype, "getAnimations", {
+			configurable: true,
+			value: () => [{ finished: new Promise<never>(() => undefined), pending: false, playState: "running" }]
+		})
+
+		const [button] = screen.getAllByRole("button", { name: preview.previewSheetLinksClose })
+
+		if (button === undefined) throw new Error("no close button")
+
+		fireEvent.click(button)
+
+		const popup = screen.getByText(preview.previewSheetLinksTitle).closest("[data-slot=dialog-content]")
+
+		expect(popup?.hasAttribute("data-closed")).toBe(true)
+		expect(screen.getByText(LINK.source ?? "")).toBeTruthy()
+		expect(screen.queryByText(preview.previewSheetLinksEmpty)).toBeNull()
 	})
 })

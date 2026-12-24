@@ -1,5 +1,5 @@
 import type { SheetId, SheetRange } from "../../sheet/protocol"
-import { sheetNameNeedsQuotes } from "../../sheet/refs/formulaRefs"
+import { definedNameAt, sheetNameNeedsQuotes } from "../../sheet/refs/formulaRefs"
 import type { XlsxSheetEntry, XlsxWorkbookModel } from "../model/types"
 import { parseRangeRef } from "../write/text"
 
@@ -11,6 +11,14 @@ export interface LinkPlace {
 	readonly sheet: SheetId
 	readonly range: SheetRange
 }
+
+interface LinkCell {
+	readonly row: number
+	readonly col: number
+}
+
+// The cell a file keeps names' relative references as read from: A1.
+const FILE_CELL: LinkCell = { row: 0, col: 0 }
 
 // The last "!" outside a quoted sheet name, -1 for none.
 function sheetSeparator(text: string): number {
@@ -37,8 +45,9 @@ function reference(text: string): SheetRange | null {
 	return parseRangeRef(text.trim().replaceAll("$", "")) ?? null
 }
 
-export function resolvePlace(workbook: XlsxWorkbookModel, own: SheetId, location: string): LinkPlace | null {
-	const place = resolveReference(workbook, own, location)
+// A name's relative references read from `cell`, the link's.
+export function resolvePlace(workbook: XlsxWorkbookModel, own: SheetId, location: string, cell: LinkCell = FILE_CELL): LinkPlace | null {
+	const place = resolveReference(workbook, own, location, cell)
 
 	if (place !== null) return place
 
@@ -74,8 +83,14 @@ export function sheetLocation(workbook: XlsxWorkbookModel, name: string): string
 	return `${sheetNameNeedsQuotes(name) ? `'${name.replaceAll("'", "''")}'` : name}!A1`
 }
 
-// A reference or a defined name, never a sheet's name alone.
-export function resolveReference(workbook: XlsxWorkbookModel, own: SheetId, location: string, depth = 0): LinkPlace | null {
+// A reference or a defined name (its relative references read from `cell`), never a sheet's name alone.
+export function resolveReference(
+	workbook: XlsxWorkbookModel,
+	own: SheetId,
+	location: string,
+	cell: LinkCell = FILE_CELL,
+	depth = 0
+): LinkPlace | null {
 	let text = location.trim()
 
 	if (text.startsWith("#")) text = text.slice(1)
@@ -100,7 +115,9 @@ export function resolveReference(workbook: XlsxWorkbookModel, own: SheetId, loca
 		workbook.definedNames.find(name => name.sheet === own && name.name.toUpperCase() === upper) ??
 		workbook.definedNames.find(name => name.sheet === null && name.name.toUpperCase() === upper)
 
-	return defined === undefined ? null : resolveReference(workbook, defined.sheet ?? own, defined.formula, depth + 1)
+	return defined === undefined
+		? null
+		: resolveReference(workbook, defined.sheet ?? own, definedNameAt(defined, cell.row, cell.col), cell, depth + 1)
 }
 
 // A HYPERLINK formula's arguments as written: up to its first two, split at top-level commas (strings, parentheses

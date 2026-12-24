@@ -20,8 +20,9 @@ import {
 	nameRows,
 	selectionReference,
 	shownRefersTo,
+	submittedFormula,
 	submittedName,
-	typedRefersTo,
+	type NameBase,
 	type NameRow
 } from "@/features/spreadsheet/names/names.logic"
 
@@ -42,6 +43,8 @@ interface NameForm {
 	readonly name: string
 	readonly scope: string
 	readonly refersTo: string
+	// What refersTo is read from: the cell it was first shown for.
+	readonly base: NameBase
 }
 
 interface LabelForm {
@@ -52,6 +55,7 @@ interface LabelForm {
 }
 
 const WORKBOOK = "workbook"
+const NO_BASE: NameBase = { sheet: "", row: 0, col: 0 }
 
 const LABELS: readonly {
 	readonly side: keyof LabelForm
@@ -68,16 +72,20 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 	const id = useId()
 	const locale = sheetLocaleOf(useRegionalLanguage())
 	const model = grid.model
-	// The Name Manager's names (null: closed, undefined: open, being read).
-	const [listed, setListed] = useState<readonly NameRow[] | null | undefined>(null)
+	// Each dialog opens by a flag of its own: what it shows stays through its exit animation.
+	const [managerOpen, setManagerOpen] = useState(false)
+	// The Name Manager's names (null: being read) and what their references are shown from.
+	const [listed, setListed] = useState<readonly NameRow[] | null>(null)
+	const [listBase, setListBase] = useState(NO_BASE)
 	const [selectedKey, setSelectedKey] = useState<string | null>(null)
+	const [formOpen, setFormOpen] = useState(false)
 	const [form, setForm] = useState<NameForm | null>(null)
 	const [deleting, setDeleting] = useState<NameRow | null>(null)
+	const [labelsOpen, setLabelsOpen] = useState(false)
 	const [labels, setLabels] = useState<LabelForm | null>(null)
 	const [pending, setPending] = useState(false)
 	// Counts this view's own edits of the names: one that changes no cell may leave the session's version as it was.
 	const [edits, setEdits] = useState(0)
-	const managerOpen = listed !== null
 	const version = grid.state.version
 	const offered = !text
 	const selected = listed?.find(row => row.key === selectedKey)
@@ -107,21 +115,38 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 		}
 	}, [model, managerOpen, version, edits])
 
-	function newForm(): NameForm {
+	function currentBase(): NameBase {
 		const { sheet, sheets, selection } = model.getSnapshot()
-		const name = sheets.find(entry => entry.id === sheet)?.name ?? ""
 
-		return { editing: null, name: "", scope: WORKBOOK, refersTo: `=${selectionReference(name, selection.ranges)}` }
+		return {
+			sheet: sheets.find(entry => entry.id === sheet)?.name ?? "",
+			row: selection.active.row,
+			col: selection.active.col
+		}
+	}
+
+	function openForm(next: NameForm): void {
+		setForm(next)
+		setFormOpen(true)
+	}
+
+	function openNewForm(): void {
+		const base = currentBase()
+		const refersTo = `=${selectionReference(base.sheet, model.getSnapshot().selection.ranges)}`
+
+		openForm({ editing: null, name: "", scope: WORKBOOK, refersTo, base })
 	}
 
 	function open(request: NameDialogRequest): void {
 		if (!offered) return
 
 		if (request === "manager") {
-			setListed(undefined)
+			setListed(null)
+			setListBase(currentBase())
 			setSelectedKey(null)
+			setManagerOpen(true)
 		} else if (request === "define") {
-			if (canEdit) setForm(newForm())
+			if (canEdit) openNewForm()
 		} else if (canEdit) {
 			const range = model.getSnapshot().selection.ranges.at(-1)
 
@@ -131,6 +156,7 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 			const cols = range.endCol > range.startCol
 
 			setLabels({ top: rows, left: cols && !rows, bottom: false, right: false })
+			setLabelsOpen(true)
 		}
 	}
 
@@ -168,15 +194,17 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 	async function submitForm(state: NameForm): Promise<void> {
 		const scope = state.scope === WORKBOOK ? null : Number(state.scope)
 		const editing = state.editing
+		const name = submittedName(state.name, editing)
+		const scopeName = model.getSnapshot().sheets.find(entry => entry.id === scope)?.name ?? null
 		const done = await run({
 			type: "names.define",
-			name: submittedName(state.name, editing),
+			name,
 			scope,
-			formula: typedRefersTo(state.refersTo, locale),
+			formula: submittedFormula(name, state.refersTo, editing, locale, state.base, scopeName),
 			...(editing !== null && { replaces: { name: editing.name, scope: editing.sheet } })
 		})
 
-		if (done) setForm(null)
+		if (done) setFormOpen(false)
 	}
 
 	async function submitLabels(state: LabelForm): Promise<void> {
@@ -185,22 +213,24 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 
 		if (range === undefined) return
 
-		if (await run({ type: "names.fromSelection", sheet, range, ...state })) setLabels(null)
+		if (await run({ type: "names.fromSelection", sheet, range, ...state })) setLabelsOpen(false)
 	}
 
 	const editRow = (row: NameRow): void => {
-		setForm({
+		openForm({
 			editing: row.entry,
 			name: row.name,
 			scope: row.entry.sheet === null ? WORKBOOK : String(row.entry.sheet),
-			refersTo: shownRefersTo(row.entry.formula, locale)
+			refersTo: shownRefersTo(row.entry, locale, listBase),
+			base: listBase
 		})
 	}
 
 	const manager = (
 		<Dialog
 			open={managerOpen}
-			onOpenChange={next => {
+			onOpenChange={setManagerOpen}
+			onOpenChangeComplete={next => {
 				if (!next) setListed(null)
 			}}
 		>
@@ -214,9 +244,7 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 						variant="outline"
 						size="sm"
 						disabled={!canEdit}
-						onClick={() => {
-							setForm(newForm())
-						}}
+						onClick={openNewForm}
 					>
 						{t("previewSheetNamesNew")}
 					</Button>
@@ -248,9 +276,10 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 						<span>{t("previewSheetNamesColumnScope")}</span>
 					</div>
 					<NameList
-						rows={listed ?? null}
+						rows={listed}
 						selectedKey={selectedKey}
 						locale={locale}
+						base={listBase}
 						canEdit={canEdit}
 						onSelect={row => {
 							setSelectedKey(row.key)
@@ -265,7 +294,7 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 					<Button
 						variant="outline"
 						onClick={() => {
-							setListed(null)
+							setManagerOpen(false)
 						}}
 					>
 						{t("previewSheetNamesClose")}
@@ -277,19 +306,17 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 
 	const nameDialog = (
 		<FormDialog
-			open={form !== null}
+			open={formOpen}
 			pending={pending}
 			title={t(form?.editing === null ? "previewSheetNamesNewTitle" : "previewSheetNamesEditTitle")}
 			submitLabel={t("previewSheetNamesSave")}
 			cancelLabel={t("common:cancel")}
-			canSubmit={form !== null && form.name.trim() !== "" && form.refersTo.trim() !== ""}
-			onOpenChange={next => {
-				if (!next) setForm(null)
-			}}
+			canSubmit={formOpen && form !== null && form.name.trim() !== "" && form.refersTo.trim() !== ""}
+			onOpenChange={setFormOpen}
 			onSubmit={event => {
 				event.preventDefault()
 
-				if (form !== null) void submitForm(form)
+				if (formOpen && form !== null) void submitForm(form)
 			}}
 		>
 			<Field>
@@ -355,20 +382,18 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 
 	const labelsDialog = (
 		<FormDialog
-			open={labels !== null}
+			open={labelsOpen}
 			pending={pending}
 			title={t("previewSheetNamesFromSelectionTitle")}
 			description={t("previewSheetNamesFromSelectionBody")}
 			submitLabel={t("previewSheetNamesCreate")}
 			cancelLabel={t("common:cancel")}
-			canSubmit={labels !== null && (labels.top || labels.left || labels.bottom || labels.right)}
-			onOpenChange={next => {
-				if (!next) setLabels(null)
-			}}
+			canSubmit={labelsOpen && labels !== null && (labels.top || labels.left || labels.bottom || labels.right)}
+			onOpenChange={setLabelsOpen}
 			onSubmit={event => {
 				event.preventDefault()
 
-				if (labels !== null) void submitLabels(labels)
+				if (labelsOpen && labels !== null) void submitLabels(labels)
 			}}
 		>
 			<div className="grid gap-3 sm:grid-cols-2">
@@ -421,15 +446,7 @@ export function useSheetNames({ grid, canEdit, text }: SheetNamesOptions): Sheet
 	return {
 		id: "names",
 		menuItems:
-			offered && canEdit ? (
-				<ContextMenuItem
-					onClick={() => {
-						setForm(newForm())
-					}}
-				>
-					{t("previewSheetNamesDefineMenu")}
-				</ContextMenuItem>
-			) : undefined,
+			offered && canEdit ? <ContextMenuItem onClick={openNewForm}>{t("previewSheetNamesDefineMenu")}</ContextMenuItem> : undefined,
 		dialogs: (
 			<>
 				{manager}

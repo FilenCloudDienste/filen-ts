@@ -106,6 +106,65 @@ describe("hyperlinks", () => {
 		session.close()
 	})
 
+	it("reads a name's relative references from the link's cell", async () => {
+		// Total and Site as typed at D5 for A1:A10 and A1: a file keeps them as read from A1.
+		const { session, sheets } = await openAnnotated(
+			buildFixture({
+				sheets: [
+					{
+						name: "Data",
+						body:
+							'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>https://example.com/one</t></is></c></row>' +
+							'<row r="2"><c r="B2" t="inlineStr"><is><t>https://example.com/two</t></is></c></row>' +
+							'<row r="5"><c r="D5" t="str"><f>HYPERLINK("#Total","go")</f><v>go</v></c><c r="E5" t="str"><f>HYPERLINK("#Fixed","go")</f><v>go</v></c></row>' +
+							'<row r="6"><c r="E6" t="str"><f>HYPERLINK(Site,"go")</f><v>go</v></c></row></sheetData>' +
+							'<hyperlinks><hyperlink ref="D6:E7" location="Again"/></hyperlinks>'
+					}
+				],
+				workbookTail:
+					'<definedNames><definedName name="Again">Total</definedName><definedName name="Fixed">Data!$A$1:$A$10</definedName>' +
+					'<definedName name="Site">Data!XFB1048573</definedName><definedName name="Total">Data!XFB1048573:XFB6</definedName></definedNames>'
+			})
+		)
+		const sheet = sheets[0] ?? 0
+		const place = async (row: number, col: number) => (await session.query("link.get", { sheet, row, col }))?.place
+
+		expect(await place(4, 3)).toEqual({ sheet, range: range(0, 0, 9, 0) })
+		expect(await place(4, 4)).toEqual({ sheet, range: range(0, 0, 9, 0) })
+		// Through a name that names another, from the cell of the link's range asked about.
+		expect(await place(5, 3)).toEqual({ sheet, range: range(1, 0, 10, 0) })
+		expect(await place(6, 4)).toEqual({ sheet, range: range(2, 1, 11, 1) })
+
+		changeOf(await session.command({ type: "link.remove", sheet, ranges: [range(5, 4)] }))
+		expect(await session.query("link.get", { sheet, row: 5, col: 4 })).toMatchObject({ url: "https://example.com/two", formula: true })
+
+		changeOf(await session.command({ type: "link.set", sheet, ranges: [range(5, 5)], target: { location: "Total" } }))
+		expect(await place(5, 5)).toEqual({ sheet, range: range(1, 2, 10, 2) })
+		session.close()
+	})
+
+	it("reads a built-in name's references where they say, whatever the link's cell", async () => {
+		const { session, sheets } = await openAnnotated(
+			buildFixture({
+				sheets: [
+					{
+						name: "Data",
+						body:
+							'<sheetData><row r="5"><c r="E5" t="str"><f>HYPERLINK("#_xlnm.Print_Area","go")</f><v>go</v></c></row></sheetData>' +
+							'<hyperlinks><hyperlink ref="D5" location="_xlnm.Print_Area"/></hyperlinks>'
+					}
+				],
+				workbookTail: '<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">Data!A1:C10</definedName></definedNames>'
+			})
+		)
+		const sheet = sheets[0] ?? 0
+
+		for (const col of [3, 4])
+			expect((await session.query("link.get", { sheet, row: 4, col }))?.place).toEqual({ sheet, range: range(0, 0, 9, 2) })
+
+		session.close()
+	})
+
 	it("refuses targets the shared link policy blocks", async () => {
 		const { session, sheets } = await openAnnotated(LINKS)
 		const sheet = sheets[1] ?? 0

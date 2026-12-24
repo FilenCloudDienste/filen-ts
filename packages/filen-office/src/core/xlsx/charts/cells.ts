@@ -1,6 +1,7 @@
 import { slotValue } from "../../sheet/cf/host"
 import { FormulaError } from "../../sheet/cf/formula/values"
 import { SHEET_MAX_COLS, type SheetId } from "../../sheet/protocol"
+import { readsBeforeFirstCell } from "../../sheet/refs/formulaRefs"
 import type { XlsxDocument } from "../edit/document"
 import type { SheetStore } from "../model/store"
 import { ColFlag, RowFlag, rowRunAt, type XlsxColRange, type XlsxSheetModel } from "../model/types"
@@ -146,6 +147,8 @@ export function hiddenSignature(model: XlsxSheetModel): number {
 	return (hash >>> 0) + count * 0x1_0000_0000
 }
 
+// The defined names charts read. A chart is no cell: a name's relative references are read as the file keeps them, from
+// A1. A name whose cells are off the sheet there reads nothing, so the chart keeps its cached values.
 export function chartNames(document: XlsxDocument): ChartNameLookup {
 	return (name, sheet) => {
 		const upper = name.toUpperCase()
@@ -154,7 +157,9 @@ export function chartNames(document: XlsxDocument): ChartNameLookup {
 		const local = own === undefined ? undefined : names.find(entry => entry.sheet === own && entry.name.toUpperCase() === upper)
 		const global = names.find(entry => entry.sheet === null && entry.name.toUpperCase() === upper)
 
-		return (local ?? global)?.formula
+		const formula = (local ?? global)?.formula
+
+		return formula === undefined || readsBeforeFirstCell(formula) ? undefined : formula
 	}
 }
 

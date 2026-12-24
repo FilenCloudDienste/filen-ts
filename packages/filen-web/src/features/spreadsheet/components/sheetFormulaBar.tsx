@@ -142,8 +142,8 @@ function NameBox({
 	}
 
 	function goTo(target: NameBoxTarget | null, known: NameBoxDefinedNames): void {
-		const { sheet, sheets, layout } = model.getSnapshot()
-		const place = target === null ? null : resolveNameBox(target, sheet, sheets, known)
+		const { sheet, sheets, layout, selection } = model.getSnapshot()
+		const place = target === null ? null : resolveNameBox(target, sheet, sheets, known, selection.active)
 
 		// A new name typed over a selection defines it as the selection, as Excel's Name Box does.
 		if (

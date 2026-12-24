@@ -190,7 +190,7 @@ function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number,
 	let target = stringLiteral(first)
 
 	if (target === null) {
-		const place = /^[A-Za-z$'_]/.test(first) ? resolveReference(document.workbook, model.id, first) : null
+		const place = /^[A-Za-z$'_]/.test(first) ? resolveReference(document.workbook, model.id, first, { row, col }) : null
 
 		if (place !== null && place.range.startRow === place.range.endRow && place.range.startCol === place.range.endCol)
 			target = document.cellView(place.sheet, place.range.startRow, place.range.startCol).text
@@ -204,7 +204,7 @@ function formulaLink(document: XlsxDocument, model: XlsxSheetModel, row: number,
 	return {
 		url: internal ? null : target.trim(),
 		location: internal ? target.trim().slice(1) : null,
-		place: internal ? resolvePlace(document.workbook, model.id, target) : null,
+		place: internal ? resolvePlace(document.workbook, model.id, target, { row, col }) : null,
 		tooltip: null,
 		display: null,
 		range: null,
@@ -230,7 +230,7 @@ async function linkAtCell(document: XlsxDocument, cell: SheetCell): Promise<Shee
 	return {
 		url: relationship?.target ?? null,
 		location: link.location,
-		place: link.location === null ? null : resolvePlace(document.workbook, cell.sheet, link.location),
+		place: link.location === null ? null : resolvePlace(document.workbook, cell.sheet, link.location, cell),
 		tooltip: link.tooltip,
 		display: link.display,
 		range: link.range,

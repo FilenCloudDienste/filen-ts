@@ -57,10 +57,14 @@ export {
 	type Selection
 } from "./refs/cellRef"
 export {
+	absoluteReferences,
+	definedNameAt,
 	engineCellFormula,
 	engineFormula,
 	formulaTranslator,
+	qualifyReferences,
 	referenceText,
+	relativeNameAt,
 	renameNameInFormula,
 	renameSheetInFormula,
 	rewriteFormula,
@@ -294,6 +298,7 @@ export type { SheetCalcMode, SheetCalculation } from "../xlsx/edit/calculation"
 export {
 	BUILT_IN_NAME_PREFIX,
 	MAX_DEFINED_NAME,
+	builtInName,
 	definedNameProblem,
 	nameFromLabel,
 	sameDefinedName,

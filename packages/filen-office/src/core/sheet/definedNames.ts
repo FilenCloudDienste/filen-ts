@@ -25,11 +25,16 @@ export type DefinedNameProblem =
 	// A built-in name's prefix.
 	| "reserved"
 
+// Whether a name has the prefix of the built-in ones, whatever its case.
+export function builtInName(name: string): boolean {
+	return name.toLowerCase().startsWith(BUILT_IN_NAME_PREFIX)
+}
+
 // What is wrong with `name` as a new defined name's; null when nothing is.
 export function definedNameProblem(name: string): DefinedNameProblem | null {
 	if (name === "") return "empty"
 	if (name.length > MAX_DEFINED_NAME) return "tooLong"
-	if (name.toLowerCase().startsWith(BUILT_IN_NAME_PREFIX.toLowerCase())) return "reserved"
+	if (builtInName(name)) return "reserved"
 	if (!NAME.test(name)) return "invalid"
 	if (CELL_SHAPED.test(name) || R1C1_SHAPED.test(name) || /^(?:TRUE|FALSE)$/i.test(name)) return "reference"
 

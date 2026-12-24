@@ -2,7 +2,7 @@ import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import type { SheetLocale } from "@filen/office/core/sheet"
 import { cn } from "@filen/shared"
-import { shownRefersTo, type NameRow } from "@/features/spreadsheet/names/names.logic"
+import { shownRefersTo, type NameBase, type NameRow } from "@/features/spreadsheet/names/names.logic"
 import { useVirtualList } from "@/lib/virtualList"
 
 const ROW_HEIGHT = 32
@@ -14,6 +14,7 @@ export interface NameListProps {
 	rows: readonly NameRow[] | null
 	selectedKey: string | null
 	locale: SheetLocale
+	base: NameBase
 	canEdit: boolean
 	onSelect: (row: NameRow) => void
 	onEdit: (row: NameRow) => void
@@ -22,7 +23,7 @@ export interface NameListProps {
 
 // The Name Manager's names as a window over fixed-height rows: a workbook of thousands of names draws (and localizes
 // the formula of) only the rows in view.
-export function NameList({ rows, selectedKey, locale, canEdit, onSelect, onEdit, onDelete }: NameListProps) {
+export function NameList({ rows, selectedKey, locale, base, canEdit, onSelect, onEdit, onDelete }: NameListProps) {
 	const { t } = useTranslation("preview")
 	const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null)
 	const shown = rows ?? NO_ROWS
@@ -82,7 +83,7 @@ export function NameList({ rows, selectedKey, locale, canEdit, onSelect, onEdit,
 								}}
 							>
 								<span className="truncate">{row.name}</span>
-								<span className="truncate font-mono text-xs leading-5">{shownRefersTo(row.entry.formula, locale)}</span>
+								<span className="truncate font-mono text-xs leading-5">{shownRefersTo(row.entry, locale, base)}</span>
 								<span className="truncate">{row.scope ?? t("previewSheetNamesScopeWorkbook")}</span>
 							</div>
 						)

@@ -382,6 +382,40 @@ describe("chart caches as Excel writes them", () => {
 		session.close()
 	})
 
+	it("reads a name's relative references as from A1, and keeps the caches of one that is off the sheet there", async () => {
+		const chart = barChart([{ ...SOLD, val: "[0]!Sales" }])
+		const open = async (sales: string) =>
+			openCharts({
+				...chartFixture(chart),
+				workbookTail: `<definedNames><definedName name="Sales">${sales}</definedName></definedNames>`
+			})
+		const plain = await open("Data!B2:B4")
+
+		changeOf(await plain.session.command({ type: "cells.set", sheet: plain.sheets[0] ?? 0, cells: cells([[3, 1, "99"]]) }))
+		expect(partText((await save(plain.session)).bytes, CHART_PART)).toMatch(/\[0\]!Sales<\/c:f><c:numCache>.*<c:v>99<\/c:v>/)
+		plain.session.close()
+
+		// Pointed at B2:B4 as typed at D20, whose text is as read from A1.
+		const moved = await open("Data!$B$2:$B$4")
+		const first = await moved.session.query("chart.render", request)
+
+		changeOf(
+			await moved.session.command({
+				type: "names.define",
+				name: "Sales",
+				scope: null,
+				formula: "Data!XFC1048559:XFC1048561",
+				replaces: { name: "Sales", scope: null }
+			})
+		)
+
+		const redrawn = await moved.session.query("chart.render", request)
+
+		expect(redrawn.kind === "drawing" && redrawn.drawing).toEqual(first.kind === "drawing" && first.drawing)
+		expect(partText((await save(moved.session)).bytes, CHART_PART)).toBe(partText(moved.bytes, CHART_PART))
+		moved.session.close()
+	})
+
 	it("keeps caches whose numbers Excel wrote with 17 significant digits", () => {
 		const chart = barChart([SOLD]).replace("<c:v>3</c:v>", "<c:v>0.10000000000000001</c:v>")
 

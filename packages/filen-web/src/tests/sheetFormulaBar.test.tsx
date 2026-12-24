@@ -261,6 +261,31 @@ describe("the name box", () => {
 		})
 	})
 
+	it("goes to a relative name as read from the active cell", async () => {
+		await openSheetViewer(
+			await writeXlsx({
+				sheets: [
+					{
+						name: "Data",
+						rows: [
+							["one", "two"],
+							["three", "four"]
+						]
+					}
+				],
+				// The cell above and to the left.
+				namedRanges: [{ name: "Corner", range: "Data!XFD1048576" }]
+			}),
+			{ name: "relative.xlsx", documentKey: "relative" }
+		)
+		await goTo("C3")
+		enter("Corner")
+		await waitFor(() => {
+			expect(nameBox().value).toBe("B2")
+			expect(bar().value).toBe("four")
+		})
+	})
+
 	it("works out the names it offers once as it takes focus, not again per key typed nor while blurred", async () => {
 		await openSheetViewer(
 			await writeXlsx({

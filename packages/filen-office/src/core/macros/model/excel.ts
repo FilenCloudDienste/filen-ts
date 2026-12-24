@@ -14,7 +14,7 @@ import {
 } from "../../sheet/protocol"
 import { functionSupport } from "../../sheet/functions/catalogue"
 import { columnIndex, columnName } from "../../sheet/refs/cellRef"
-import { formulaTranslator, sheetNameNeedsQuotes, singleReference } from "../../sheet/refs/formulaRefs"
+import { definedNameAt, formulaTranslator, sheetNameNeedsQuotes, singleReference } from "../../sheet/refs/formulaRefs"
 import { MAX_RESIZE_TARGETS, clampSize } from "../../sheet/sizes/sizes"
 import type { MacroBridgeClient, MacroCellView } from "../bridge/client"
 import { sanitizeDisplay } from "../display"
@@ -2238,7 +2238,8 @@ class Names extends ExcelObject {
 	}
 }
 
-// A defined name, read only: Name, RefersTo (en-US), Value, Visible, and RefersToRange when it refers to cells.
+// A defined name, read only: Name, RefersTo (en-US), Value, Visible, and RefersToRange when it refers to cells. Its
+// relative references read from the active cell, as in Excel.
 class Name extends ExcelObject {
 	readonly className = "Name"
 	private readonly entry: NameEntry
@@ -2252,6 +2253,22 @@ class Name extends ExcelObject {
 		return objectCost(1)
 	}
 
+	// The page sends the file's text, whose relative references are as read from A1.
+	private refersTo(ctx: MacroNativeContext): string {
+		const text = this.entry.refersTo
+		const cell = this.host.activeCell
+
+		if (cell === undefined) {
+			return text
+		}
+
+		ctx.chargeSteps(text.length)
+
+		const read = definedNameAt({ name: this.entry.name, formula: text }, cell.row, cell.col)
+
+		return read === text ? text : detachText(read)
+	}
+
 	protected get(ctx: MacroNativeContext, name: string, args: readonly MacroValue[]): MacroNativeResult {
 		const entry = this.entry
 
@@ -2261,15 +2278,16 @@ class Name extends ExcelObject {
 			case "":
 			case "name":
 			case "namelocal":
-				return name === "" ? stringValue(entry.refersTo) : stringValue(entry.name)
+				return stringValue(name === "" ? this.refersTo(ctx) : entry.name)
 			case "refersto":
 			case "referstolocal":
 			case "value":
-				return stringValue(entry.refersTo)
+				return stringValue(this.refersTo(ctx))
 			case "visible":
 				return booleanValue(entry.visible)
 			case "referstorange": {
-				const text = entry.refersTo.startsWith("=") ? entry.refersTo.slice(1) : entry.refersTo
+				const refersTo = this.refersTo(ctx)
+				const text = refersTo.startsWith("=") ? refersTo.slice(1) : refersTo
 				const ref = parseReference(ctx, text)
 
 				return ref === undefined || ref.sheet === null
