@@ -9,7 +9,7 @@ import type { XlsxWorkbookModel } from "../../xlsx/model/types"
 import { odsSource, type OdsSource } from "../source"
 import { ContentRefused, missingDeclarations } from "./content"
 import { saveOds } from "./save"
-import { odsEditBegins, odsEditRefusal } from "./check"
+import { odsCopied, odsEditBegins, odsEditRefusal } from "./check"
 import { misbound, reboundBelowRoot } from "../read/scan"
 
 // Why an OpenDocument workbook can never be saved here, known at open: content past what is materialised (a repeat
@@ -65,10 +65,11 @@ async function sealedSave(saved: WriterSave, sealed: OdsSealed): Promise<WriterS
 export function odsWriter(workbook: XlsxWorkbookModel, inflate: InflateHook | undefined, sealed?: OdsSealed): XlsxFormatWriter {
 	return {
 		viewOnly: viewOnly(odsSource(workbook)),
-		begin: document => {
+		begin: (document, command) => {
 			document.workbook.changes.beginJournal?.()
-			odsEditBegins(document)
+			odsEditBegins(document, command)
 		},
+		copied: odsCopied,
 		refused: document => document.workbook.changes.forgetJournal?.(),
 		check: (document, touched, command) => odsEditRefusal(document, touched, command),
 		save: async (document, options) => {

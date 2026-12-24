@@ -48,7 +48,7 @@ export interface OdsUnheld {
 	readonly items: readonly UnheldItem[]
 	// The formulas the engine's grammar did not take, as written.
 	readonly formulas: ReadonlySet<string>
-	// Per table, the first rows of the row elements holding items.
+	// Per table, the first rows of the row elements holding items; none while `opaque`.
 	readonly rows: ReadonlyMap<string, ReadonlySet<number>>
 	// Why no row or column may move on any sheet (tracked changes, form controls bound to cells, rules a validation
 	// cannot show, more of these than are followed), null for none.
@@ -56,6 +56,8 @@ export interface OdsUnheld {
 	// Tables on which no row or column may move nor the name change, with why (detective marks, linked cell ranges,
 	// scenarios, a print range kept as written).
 	readonly pinned: ReadonlyMap<string, string>
+	// Tables with formulas past what is followed: which of their cells hold one is not known.
+	readonly unfollowed?: ReadonlySet<string>
 }
 
 export const NO_UNHELD: OdsUnheld = { items: [], formulas: new Set(), rows: new Map(), opaque: null, pinned: new Map() }
@@ -70,19 +72,41 @@ export class UnheldCollector {
 	private readonly rows = new Map<string, Set<number>>()
 	private readonly pinned = new Map<string, string>()
 	private opaque: string | null = null
+	private unfollowed: Set<string> | null = null
 	private text = 0
 
 	add(item: UnheldItem): void {
-		if (this.opaque !== null) return
+		// Moves nowhere: only which cells hold a formula still matters, as an edit may copy or move those.
+		if (this.opaque !== null && item.kind !== "formula") return
 
-		this.text += item.text.length + item.key.length
-
-		if (this.items.length >= MAX_ITEMS || this.text > MAX_TEXT) {
-			this.makeOpaque("references")
+		if (this.unfollowed !== null) {
+			this.unfollowed.add(item.sheet)
 
 			return
 		}
 
+		if (this.full(item)) {
+			this.makeOpaque("references")
+
+			if (item.kind !== "formula") return
+
+			if (this.full(item)) {
+				this.unfollowed = new Set([...this.items.map(held => held.sheet), item.sheet])
+				this.clear()
+
+				return
+			}
+		}
+
+		this.keep(item)
+	}
+
+	private full(item: UnheldItem): boolean {
+		return this.items.length >= MAX_ITEMS || this.text + item.text.length + item.key.length > MAX_TEXT
+	}
+
+	private keep(item: UnheldItem): void {
+		this.text += item.text.length + item.key.length
 		this.items.push(item)
 
 		if (item.kind === "formula") this.formulas.add(item.text)
@@ -94,6 +118,13 @@ export class UnheldCollector {
 
 			rows.add(item.row)
 		}
+	}
+
+	private clear(): void {
+		this.items.length = 0
+		this.formulas.clear()
+		this.rows.clear()
+		this.text = 0
 	}
 
 	cell(kind: "formula" | "shapeEnd", sheet: string, row: number, rows: number, col: number, cols: number, text: string): void {
@@ -109,16 +140,29 @@ export class UnheldCollector {
 	}
 
 	makeOpaque(reason: string): void {
-		this.opaque ??= reason
-		this.items.length = 0
-		this.formulas.clear()
-		this.rows.clear()
+		if (this.opaque !== null) return
+
+		this.opaque = reason
+
+		const formulas = this.items.filter(item => item.kind === "formula")
+
+		this.clear()
+
+		for (const item of formulas) this.keep(item)
 	}
 
 	result(): OdsUnheld {
 		if (this.items.length === 0 && this.opaque === null && this.pinned.size === 0) return NO_UNHELD
 
-		return { items: this.items, formulas: this.formulas, rows: this.rows, opaque: this.opaque, pinned: this.pinned }
+		return {
+			items: this.items,
+			formulas: this.formulas,
+			// Nothing in them moves where no edit may move anything: a save has none to follow or compare.
+			rows: this.opaque === null ? this.rows : new Map(),
+			opaque: this.opaque,
+			pinned: this.pinned,
+			...(this.unfollowed !== null && { unfollowed: this.unfollowed })
+		}
 	}
 }
 
@@ -639,6 +683,16 @@ export function movedText(item: UnheldItem, shifter: Shifter): string | null {
 	}
 }
 
+// Whether an item went with a sheet deleted: a cell's, or a name of the sheet's own.
+export function deletedWithSheet(item: UnheldItem, tables: readonly { readonly name: string }[], shifter: Shifter): boolean {
+	if (item.row >= 0) return shifter.moves.get(item.sheet) === null
+
+	const [kind, scope = ""] = item.key.split("\u0000")
+	const table = kind === "name" && scope !== "" ? tables[Number(scope)] : undefined
+
+	return table !== undefined && shifter.moves.get(table.name) === null
+}
+
 // --- The proof ---
 
 function shownKey(key: string): string {
@@ -690,6 +744,8 @@ export function unheldDifference(
 
 	for (const item of before.unheld.items) {
 		if (item.row < 0) {
+			if (deletedWithSheet(item, before.tables, shifter)) continue
+
 			const text = movedText(item, shifter)
 
 			if (text === null) return `${shownKey(item.key)}: not moved`

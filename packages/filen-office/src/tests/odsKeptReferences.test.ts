@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { odsProof } from "../core/ods/write/save"
 import type { SheetCommand, SheetCommandResult } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
-import { unheldDifference, type OdsUnheld, type UnheldItem } from "../core/ods/unheld"
+import { UnheldCollector, unheldDifference, type OdsUnheld, type UnheldItem } from "../core/ods/unheld"
 import { SourceAxis } from "../core/ods/write/axis"
 import { ChangeLog } from "../core/xlsx/model/changes"
 import { odsBytes, table, type OdsParts } from "./odsFixtures"
@@ -248,6 +248,684 @@ describe("ODS cells holding a formula the model does not carry, edited otherwise
 	})
 })
 
+describe("ODS formulas held as their results beside what no edit moves", () => {
+	const row = (value: string, formula: string): string => `<table:table-row>${cell(value)}${kept(formula)}</table:table-row>`
+	const FORMULAS = ["of:=FORMULA([.D1])", "of:=FORMULA([.D2])", "of:=FORMULA([.D3])"]
+	const rows = [row("3", FORMULAS[0] ?? ""), row("1", FORMULAS[1] ?? ""), row("2", FORMULAS[2] ?? "")].join("")
+	const FORM =
+		'<office:forms form:automatic-focus="false"><form:form form:name="F"><form:checkbox form:id="c" form:linked-cell="S.F1"/></form:form></office:forms>'
+	const RULE =
+		'<table:content-validations><table:content-validation table:name="v" table:condition="of:is-true-formula(FORMULA([.A1])=1)" table:base-cell-address="S.A1"/></table:content-validations>'
+	const VALIDATED = '<table:table-row><table:table-cell table:content-validation-name="v"/></table:table-row>'
+	const range = { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }
+	const sort = (sheet: number, of = range): SheetCommand => ({
+		type: "sort.apply",
+		sheet,
+		range: of,
+		orientation: "rows",
+		header: false,
+		caseSensitive: false,
+		keys: [{ index: 0, descending: false }]
+	})
+
+	for (const [label, body] of [
+		["tracked changes", '<table:tracked-changes table:track-changes="false"/>' + sheet(rows)],
+		["a control bound to a cell", table("S", `${COLUMNS}${rows}`, FORM)],
+		["a validation it cannot show", RULE + sheet(rows + VALIDATED)]
+	] as const) {
+		it(`refuses moving or copying one beside ${label}`, async () => {
+			const { session, sheets } = await open({ body })
+			const s = sheets[0] ?? 0
+			const copied = await session.query("copy", { sheet: s, range: { ...range, startCol: 1 }, cut: false })
+
+			if ("refused" in copied) throw new Error("copy refused")
+
+			for (const command of [
+				sort(s),
+				{ type: "fill.copy", sheet: s, ranges: [{ startRow: 2, startCol: 1, endRow: 5, endCol: 1 }], direction: "down" },
+				{ type: "data.removeDuplicates", sheet: s, range, columns: [1], header: false },
+				{ type: "clipboard.paste", sheet: s, at: { row: 9, col: 0 }, text: copied.text, clip: copied.clip }
+			] as SheetCommand[]) {
+				const result = await run(session, command)
+
+				expect([command.type, result.ok ? "ok" : result.refusal]).toEqual([
+					command.type,
+					{ reason: "formula", detail: "keptFormula" }
+				])
+			}
+
+			await ok(session, { type: "cells.set", sheet: s, cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["9"] } })
+
+			const xml = await saved(session)
+
+			for (const formula of FORMULAS) expect(formulas(xml)).toContain(formula)
+			session.close()
+		})
+	}
+
+	it("sorts, fills and pastes the cells of such a document that hold none", async () => {
+		const { session, sheets } = await open({ body: '<table:tracked-changes table:track-changes="false"/>' + sheet(rows) })
+		const s = sheets[0] ?? 0
+
+		await ok(session, sort(s, { ...range, endCol: 0 }))
+		await ok(session, { type: "fill.copy", sheet: s, ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }], direction: "down" })
+		await ok(session, { type: "clipboard.paste", sheet: s, at: { row: 9, col: 0 }, text: "7" })
+
+		expect(formulas(await saved(session))).toEqual(FORMULAS)
+		session.close()
+	})
+
+	for (const [label, body] of [
+		["beside tracked changes", '<table:tracked-changes table:track-changes="false"/>' + sheet(rows)],
+		["in a document whose cells may move", sheet(rows)]
+	] as const)
+		it(`replaces one by what is pasted or filled over it ${label}`, async () => {
+			const { session, sheets } = await open({ body })
+			const s = sheets[0] ?? 0
+			const at = (row: number) => ({ row, col: 1 })
+			const special = { paste: "values", operation: "none", skipBlanks: false, transpose: false } as const
+			const added = await run(session, {
+				type: "clipboard.paste",
+				sheet: s,
+				at: at(0),
+				text: "7",
+				special: { ...special, operation: "add" }
+			})
+
+			// Added to, its result would be what is kept of it.
+			expect(added.ok ? "ok" : added.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+
+			await ok(session, { type: "clipboard.paste", sheet: s, at: at(0), text: "7" })
+			await ok(session, { type: "clipboard.paste", sheet: s, at: at(0), text: "8" })
+			await ok(session, { type: "clipboard.paste", sheet: s, at: at(1), text: "9", special })
+
+			expect(formulas(await saved(session))).toEqual([FORMULAS[2]])
+
+			await ok(session, { type: "fill.copy", sheet: s, ranges: [{ ...range, startCol: 1 }], direction: "down" })
+
+			const xml = await saved(session)
+
+			expect(formulas(xml)).toEqual([])
+			expect(xml.match(/<text:p>8<\/text:p>/g)).toHaveLength(3)
+			session.close()
+		})
+
+	for (const [label, body] of [
+		["beside tracked changes", '<table:tracked-changes table:track-changes="false"/>' + sheet(rows)],
+		["in a document whose cells may move", sheet(rows)]
+	] as const) {
+		it(`copies, sorts and adds to their cells once values are typed over them ${label}`, async () => {
+			const { session, sheets } = await open({ body })
+			const s = sheets[0] ?? 0
+			const type = (...inputs: string[]): Promise<void> =>
+				ok(session, {
+					type: "cells.set",
+					sheet: s,
+					cells: { rows: Uint32Array.from(inputs, (_, k) => k), cols: Uint16Array.from(inputs, () => 1), inputs }
+				})
+			const added = { paste: "values", operation: "add", skipBlanks: false, transpose: false } as const
+			const first = { startRow: 0, startCol: 1, endRow: 0, endCol: 1 }
+			const paste = async (of: typeof range, row: number): Promise<void> => {
+				const copied = await session.query("copy", { sheet: s, range: of, cut: false })
+
+				if ("refused" in copied) throw new Error("copy refused")
+
+				await ok(session, { type: "clipboard.paste", sheet: s, at: { row, col: 0 }, text: copied.text, clip: copied.clip })
+			}
+
+			await type("44")
+			await paste(first, 9)
+			await ok(session, { type: "clipboard.paste", sheet: s, at: { row: 0, col: 1 }, text: "7", special: added })
+
+			// The cells below it hold theirs still.
+			const mixed = await run(session, sort(s))
+
+			expect(mixed.ok ? "ok" : mixed.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			await ok(session, sort(s, { ...range, endRow: 0 }))
+
+			await type("9", "8", "8")
+			await paste(range, 10)
+			await ok(session, sort(s))
+			await ok(session, { type: "data.removeDuplicates", sheet: s, range, columns: [1], header: false })
+
+			const xml = await saved(session)
+
+			expect(formulas(xml)).toEqual([])
+			expect(xml).toContain("<text:p>44</text:p>")
+			session.close()
+		})
+
+		// A copy holds what its cells did when it was made, whatever was done or undone since.
+		it(`refuses pasting a copy of one after its cell was typed over ${label}`, async () => {
+			const { session, sheets } = await open({ body })
+			const s = sheets[0] ?? 0
+			const entry: SheetCommand = {
+				type: "cells.set",
+				sheet: s,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(1), inputs: ["5"] }
+			}
+			const copy = async (): Promise<SheetCommand> => {
+				const copied = await session.query("copy", { sheet: s, range: { ...range, startCol: 1, endRow: 0 }, cut: false })
+
+				if ("refused" in copied) throw new Error("copy refused")
+
+				return { type: "clipboard.paste", sheet: s, at: { row: 9, col: 0 }, text: copied.text, clip: copied.clip }
+			}
+			const refused = async (command: SheetCommand): Promise<void> => {
+				const result = await run(session, command)
+
+				expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			}
+			const typedAfter = await copy()
+
+			await ok(session, entry)
+			await refused(typedAfter)
+
+			const typedBefore = await copy()
+
+			await session.undo()
+			await ok(session, typedBefore)
+			await session.undo()
+
+			await ok(session, entry)
+			await session.undo()
+
+			const redoneAfter = await copy()
+
+			await session.redo()
+			await refused(redoneAfter)
+			session.close()
+		})
+	}
+
+	it("refuses pasting a copy of one after an undo or a redo moved its cell", async () => {
+		const { session, sheets } = await open({ body: sheet(row("1", FORMULAS[0] ?? "")) })
+		const s = sheets[0] ?? 0
+		const insertion: SheetCommand = { type: "axis.insert", sheet: s, axis: "rows", at: 0, count: 1 }
+		const copy = async (at: number): Promise<SheetCommand> => {
+			const copied = await session.query("copy", {
+				sheet: s,
+				range: { startRow: at, startCol: 1, endRow: at, endCol: 1 },
+				cut: false
+			})
+
+			if ("refused" in copied) throw new Error("copy refused")
+
+			return { type: "clipboard.paste", sheet: s, at: { row: 9, col: 0 }, text: copied.text, clip: copied.clip }
+		}
+		const refused = async (command: SheetCommand): Promise<void> => {
+			const result = await run(session, command)
+
+			expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+		}
+
+		await ok(session, insertion)
+
+		const undone = await copy(1)
+
+		await session.undo()
+		await refused(undone)
+
+		const redone = await copy(0)
+
+		await session.redo()
+		await refused(redone)
+
+		// Its cell once the copied one is elsewhere.
+		const beside = await copy(0)
+
+		await session.undo()
+		await ok(session, beside)
+		session.close()
+	})
+
+	it("refuses a sort bringing the result of one back to its cell once that was typed over", async () => {
+		const { session, sheets } = await open({
+			body: sheet(
+				row("1", FORMULAS[0] ?? "") + `<table:table-row>${cell("2")}${kept("").replace(' table:formula=""', "")}</table:table-row>`
+			)
+		})
+		const s = sheets[0] ?? 0
+		const type = (value: string): SheetCommand => ({
+			type: "cells.set",
+			sheet: s,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(1), inputs: [value] }
+		})
+		const descending: SheetCommand = {
+			...sort(s),
+			range: { ...range, endRow: 1 },
+			keys: [{ index: 0, descending: true }]
+		} as SheetCommand
+
+		await ok(session, type("7"))
+
+		const result = await run(session, descending)
+
+		expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+		expect(formulas(await saved(session))).toEqual([])
+
+		await ok(session, { type: "cells.set", sheet: s, cells: { rows: Uint32Array.of(1), cols: Uint16Array.of(1), inputs: ["6"] } })
+		await ok(session, descending)
+		expect(formulas(await saved(session))).toEqual([])
+		session.close()
+	})
+
+	// Past 256 ranges a change is told as one box over them all.
+	describe("among formulas recalculated on both sides of them", () => {
+		const COUNT = 300
+		const calculated = (formula: string): string =>
+			`<table:table-cell table:formula="of:=${formula}" office:value-type="float" office:value="0"><text:p>0</text:p></table:table-cell>`
+		const line = (n: number, held: string): string =>
+			`<table:table-row>${cell(String(COUNT - n))}${cell(String(n))}${calculated(`[.A${n}]*3`)}${held}${calculated(`[.A${n}]*2`)}</table:table-row>`
+		const body = sheet(
+			Array.from({ length: COUNT }, (_, k) => line(k + 1, k === 100 ? kept("of:=FORMULA([.A1])") : "<table:table-cell/>")).join("")
+		)
+		const list = { startRow: 0, startCol: 0, endRow: COUNT - 1, endCol: 1 }
+
+		it("sorts and adds to the cells beside one", async () => {
+			const { session, sheets } = await open({ body })
+			const s = sheets[0] ?? 0
+			const add = (row: number, col: number, text: string): Promise<SheetCommandResult> =>
+				run(session, {
+					type: "clipboard.paste",
+					sheet: s,
+					at: { row, col },
+					text,
+					special: { paste: "values", operation: "add", skipBlanks: false, transpose: false }
+				})
+
+			await ok(session, sort(s, list))
+			await ok(session, { type: "data.removeDuplicates", sheet: s, range: list, columns: [1], header: false })
+
+			const beside = await add(0, 0, Array.from({ length: COUNT }, () => "5").join("\n"))
+
+			expect(beside.ok ? "ok" : beside.refusal).toBe("ok")
+
+			const onto = await add(100, 3, "5")
+
+			expect(onto.ok ? "ok" : onto.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			expect(formulas(await saved(session))).toContain("of:=FORMULA([.A1])")
+			session.close()
+		})
+
+		it("sorts below one in the header, and refuses a sort that would move it", async () => {
+			const outside = (n: number): string => calculated(`[.A${n === 1 ? 3 : n}]*7`) + "<table:table-cell/>" + calculated(`[.A${n}]*9`)
+			const { session, sheets } = await open({
+				body: sheet(
+					Array.from({ length: COUNT }, (_, k) =>
+						line(k + 1, k === 0 ? kept("of:=FORMULA([.A9])") : "<table:table-cell/>").replace(
+							"</table:table-row>",
+							`${outside(k + 1)}</table:table-row>`
+						)
+					).join("")
+				)
+			})
+			const s = sheets[0] ?? 0
+			const whole = { ...list, endCol: 4 }
+
+			await ok(session, { ...sort(s, whole), header: true } as SheetCommand)
+
+			const moving = await run(session, sort(s, whole))
+
+			expect(moving.ok ? "ok" : moving.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			expect(formulas(await saved(session))).toContain("of:=FORMULA([.A9])")
+			session.close()
+		})
+	})
+
+	it("tells a copy of their results from one of what was typed over them, whatever they hold", async () => {
+		const results: readonly (readonly [string, string, string])[] = [
+			["number", 'office:value-type="percentage" office:value="0.5"><text:p>50%</text:p>', "0.25"],
+			["text", 'office:value-type="string"><text:p>a "b"</text:p><text:p>007</text:p>', "a"],
+			["text like a number", 'office:value-type="string"><text:p>007</text:p>', "7"],
+			["boolean", 'office:value-type="boolean" office:boolean-value="true"><text:p>TRUE</text:p>', "'TRUE"],
+			["error", 'office:value-type="string" office:string-value="" calcext:value-type="error"><text:p>#N/A</text:p>', "'#N/A"],
+			["empty text", 'office:value-type="string"><text:p></text:p>', "x"]
+		]
+
+		for (const [label, attributes, typed] of results) {
+			const held = `<table:table-cell table:formula="of:=FORMULA([.D1])" ${attributes}</table:table-cell>`
+			const { session, sheets } = await open({ body: sheet(`<table:table-row>${held}${cell("1")}</table:table-row>`) })
+			const s = sheets[0] ?? 0
+			const paste = async (): Promise<unknown> => {
+				const copied = await session.query("copy", {
+					sheet: s,
+					range: { startRow: 0, startCol: 0, endRow: 0, endCol: 1 },
+					cut: false
+				})
+
+				if ("refused" in copied) throw new Error("copy refused")
+
+				const result = await run(session, {
+					type: "clipboard.paste",
+					sheet: s,
+					at: { row: 4, col: 0 },
+					text: copied.text,
+					clip: copied.clip
+				})
+
+				return result.ok ? "ok" : result.refusal
+			}
+
+			expect([label, await paste()]).toEqual([label, { reason: "formula", detail: "keptFormula" }])
+			await ok(session, {
+				type: "cells.set",
+				sheet: s,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: [typed] }
+			})
+			expect([label, await paste()]).toEqual([label, "ok"])
+			session.close()
+		}
+	})
+
+	it("removes duplicates below one, whose row stays where it is", async () => {
+		const { session, sheets } = await open({
+			body: sheet(
+				row("1", FORMULAS[0] ?? "") +
+					`<table:table-row>${cell("2")}</table:table-row><table:table-row>${cell("2")}</table:table-row>`
+			)
+		})
+
+		await ok(session, { type: "data.removeDuplicates", sheet: sheets[0] ?? 0, range, columns: [0], header: false })
+		expect(formulas(await saved(session))).toEqual([FORMULAS[0]])
+		session.close()
+	})
+
+	// Past the bound which cells hold one is not known, so nothing may move or copy cells there.
+	it("tells only the sheets that held more than it follows, and none for a bound other addresses reached", () => {
+		const many = (kind: "formula" | "shapeEnd"): UnheldCollector => {
+			const collector = new UnheldCollector()
+
+			collector.cell("formula", "T", 0, 1, 0, 1, "of:=FORMULA([.A1])")
+
+			for (let k = 0; k < 20_000; k++) collector.cell(kind, "S", k, 1, 0, 1, "S.A1")
+
+			return collector
+		}
+		const formulasPast = many("formula").result()
+
+		expect([...(formulasPast.unfollowed ?? [])].sort()).toEqual(["S", "T"])
+		expect([formulasPast.items.length, formulasPast.formulas.size, formulasPast.opaque]).toEqual([0, 0, "references"])
+
+		const shapesPast = many("shapeEnd").result()
+
+		expect(shapesPast.unfollowed).toBeUndefined()
+		expect(shapesPast.items.map(item => item.sheet)).toEqual(["T"])
+		// No edit there moves a row's addresses, so a save has none to follow or compare.
+		expect(shapesPast.rows.size).toBe(0)
+		expect(shapesPast.opaque).toBe("references")
+	})
+
+	it("refuses sorting and filling where it follows no more of them, and still pastes from elsewhere", { timeout: 30_000 }, async () => {
+		const { session, sheets } = await open({
+			body:
+				sheet(rows + row("4", "of:=FORMULA([.D1])").repeat(20_000)) + sheet(`<table:table-row>${cell("1")}</table:table-row>`, "T")
+		})
+		const [s = 0, t = 1] = sheets
+
+		for (const command of [
+			sort(s),
+			{ type: "fill.copy", sheet: s, ranges: [{ startRow: 0, startCol: 1, endRow: 3, endCol: 1 }], direction: "down" }
+		] as SheetCommand[]) {
+			const result = await run(session, command)
+
+			expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+		}
+
+		await ok(session, { type: "clipboard.paste", sheet: s, at: { row: 0, col: 5 }, text: "7" })
+		await ok(session, { type: "fill.copy", sheet: t, ranges: [{ startRow: 0, startCol: 0, endRow: 3, endCol: 0 }], direction: "down" })
+		session.close()
+	})
+})
+
+describe("ODS fills reading a formula held as its result", () => {
+	const FORMULA = "of:=FORMULA([.F9])"
+	const repeated = (attribute: string): string => kept(FORMULA).replace("<table:table-cell ", `<table:table-cell ${attribute} `)
+	const single = `<table:table-row>${kept(FORMULA)}<table:table-cell/></table:table-row>`
+	const wide = `<table:table-row>${repeated('table:number-columns-repeated="2"')}</table:table-row>`
+	const tall = `<table:table-row table:number-rows-repeated="2">${kept(FORMULA)}<table:table-cell/></table:table-row>`
+	const box = (startRow: number, startCol: number, endRow: number, endCol: number) => ({ startRow, startCol, endRow, endCol })
+	const copy = (range: ReturnType<typeof box>, direction: "down" | "right" | "up" | "left") => ({
+		type: "fill.copy",
+		ranges: [range],
+		direction
+	})
+	const auto = (source: ReturnType<typeof box>, target: ReturnType<typeof box>) => ({ type: "fill.auto", source, target, mode: "auto" })
+
+	for (const [label, body, command] of [
+		["down from the second row it repeats over", tall, copy(box(1, 0, 3, 0), "down")],
+		["right from the second row it repeats over", tall, copy(box(1, 0, 1, 2), "right")],
+		["down from the second column it repeats over", wide, copy(box(0, 1, 2, 1), "down")],
+		["down into the one row under it", single, copy(box(1, 0, 1, 0), "down")],
+		["right into the one column beside it", single, copy(box(0, 1, 0, 1), "right")],
+		["up into the one row over it", `<table:table-row><table:table-cell/></table:table-row>${single}`, copy(box(0, 0, 0, 0), "up")],
+		["with the handle", single, auto(box(0, 0, 0, 0), box(0, 0, 2, 0))],
+		["with the handle from the second row it repeats over", tall, auto(box(1, 0, 1, 0), box(1, 0, 1, 2))],
+		[
+			"with the Series dialog",
+			single,
+			{
+				type: "fill.series",
+				range: box(0, 0, 2, 0),
+				orientation: "cols",
+				options: { type: "autoFill", dateUnit: "day", trend: false, step: 1, stop: null }
+			}
+		]
+	] as const)
+		it(`refuses a fill ${label}`, async () => {
+			const { session, sheets } = await open({ body: sheet(body) })
+			const result = await run(session, { ...command, sheet: sheets[0] ?? 0 } as SheetCommand)
+
+			expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			session.close()
+		})
+
+	const result = (formula: string, value: number): string =>
+		`<table:table-cell table:formula="${formula}" office:value-type="float" office:value="${value}"><text:p>${value}</text:p></table:table-cell>`
+	const line = (type: "linear" | "growth", trend: boolean, stop: string | null = null) =>
+		({ type: "fill.series", orientation: "cols", options: { type, dateUnit: "day", trend, step: 1, stop } }) as const
+
+	// A trend writes over the cells it reads, so those are judged by what they held before.
+	for (const type of ["linear", "growth"] as const)
+		it(`refuses a ${type} trend through their results`, async () => {
+			const texts = ["of:=FORMULA([.F1])", "of:=FORMULA([.F2])", "of:=FORMULA([.F3])"]
+			const { session, sheets } = await open({
+				body: sheet([1, 2, 6].map((value, i) => `<table:table-row>${result(texts[i] ?? "", value)}</table:table-row>`).join(""))
+			})
+			const trend = await run(session, { ...line(type, true), sheet: sheets[0] ?? 0, range: box(0, 0, 4, 0) } as SheetCommand)
+
+			expect(trend.ok ? "ok" : trend.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+			expect(formulas(await saved(session))).toEqual(texts)
+			session.close()
+		})
+
+	it("judges a series without a trend by the first cell of each line", async () => {
+		const start = `<table:table-row>${cell("1")}</table:table-row>`
+		const gap = '<table:table-row table:number-rows-repeated="5"><table:table-cell/></table:table-row>'
+		const { session, sheets } = await open({ body: sheet(start + gap + single) })
+		const sheetId = sheets[0] ?? 0
+
+		await ok(session, { ...line("linear", false, "3"), sheet: sheetId, range: box(0, 0, 6, 0) } as SheetCommand)
+
+		const xml = await saved(session)
+
+		expect(formulas(xml)).toEqual([FORMULA])
+		expect(xml).toContain("<text:p>3</text:p>")
+
+		for (const [orientation, range] of [
+			["cols", box(6, 0, 8, 1)],
+			["rows", box(5, 0, 7, 2)]
+		] as const) {
+			const refused = await run(session, { ...line("linear", false), orientation, sheet: sheetId, range } as SheetCommand)
+
+			expect(refused.ok ? "ok" : refused.refusal).toEqual({ reason: "formula", detail: "keptFormula" })
+		}
+
+		session.close()
+	})
+
+	it("fills from other cells, and from its cell once that holds a value", async () => {
+		const { session, sheets } = await open({ body: sheet(single + DATA) })
+		const s = sheets[0] ?? 0
+
+		await ok(session, { ...copy(box(2, 2, 2, 2), "down"), sheet: s } as SheetCommand)
+		await ok(session, { ...auto(box(1, 2, 1, 2), box(1, 2, 1, 4)), sheet: s } as SheetCommand)
+		await ok(session, { type: "cells.set", sheet: s, cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["8"] } })
+		await ok(session, { ...auto(box(0, 0, 0, 0), box(0, 0, 2, 0)), sheet: s } as SheetCommand)
+
+		expect(formulas(await saved(session))).toEqual([])
+		session.close()
+	})
+})
+
+describe("ODS #NULL! results of formulas the model does not carry", () => {
+	const nulled = (formula: string, text: string): string =>
+		`<table:table-cell table:formula="${formula}" office:value-type="float" office:value="0" calcext:value-type="error"><text:p>${text}</text:p></table:table-cell>`
+	const body = sheet(
+		`<table:table-row>${nulled("of:=FORMULA([.C5])", "#NULL!")}<table:table-cell/>${kept("of:=FORMULA([.C6])")}</table:table-row>${DATA}`
+	)
+	const A1 = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+
+	it("formats the cell of one, wherever it moved, and keeps its formula", async () => {
+		const { session, sheets } = await open({ body })
+		const s = sheets[0] ?? 0
+
+		await ok(session, { type: "format.apply", sheet: s, ranges: [A1], patch: { bold: true } })
+		await ok(session, { type: "axis.insert", sheet: s, axis: "rows", at: 0, count: 1 })
+		await ok(session, { type: "format.apply", sheet: s, ranges: [{ ...A1, startRow: 1, endRow: 1 }], patch: { italic: true } })
+
+		expect(formulas(await saved(session))).toEqual(["of:=FORMULA([.C6])", "of:=FORMULA([.C7])"])
+		session.close()
+	})
+
+	it("formats cells of more of them than it follows, and still refuses the error entered", { timeout: 30_000 }, async () => {
+		const formula = "of:=FORMULA([.C5])"
+		const block = { ...A1, endRow: 20_099 }
+		const { session, sheets } = await open({
+			body: sheet(`<table:table-row>${nulled(formula, "Err:523")}<table:table-cell/></table:table-row>`.repeat(20_100))
+		})
+		const s = sheets[0] ?? 0
+		const copied = await session.query("copy", { sheet: s, range: { ...A1, startCol: 1, endCol: 1 }, cut: false })
+
+		if ("refused" in copied) throw new Error("copy refused")
+
+		await ok(session, { type: "format.apply", sheet: s, ranges: [block], patch: { bold: true } })
+		await ok(session, { type: "note.set", sheet: s, row: 0, col: 0, text: "hi" })
+		await ok(session, {
+			type: "clipboard.paste",
+			sheet: s,
+			at: { row: 1, col: 0 },
+			text: copied.text,
+			clip: copied.clip,
+			special: { paste: "formats", operation: "none", skipBlanks: false, transpose: false }
+		})
+
+		const entered = await run(session, {
+			type: "cells.set",
+			sheet: s,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(1), inputs: ["#NULL!"] }
+		})
+
+		expect(entered.ok ? "ok" : entered.refusal).toEqual({ reason: "unsupported", detail: "errorValue" })
+		expect(formulas(await saved(session))).toHaveLength(20_100)
+		session.close()
+	})
+
+	it("refuses #NULL! typed over one with another result, and where there is none", async () => {
+		const { session, sheets } = await open({ body })
+
+		for (const [row, col] of [
+			[0, 2],
+			[0, 1]
+		] as const) {
+			const result = await run(session, {
+				type: "cells.set",
+				sheet: sheets[0] ?? 0,
+				cells: { rows: Uint32Array.of(row), cols: Uint16Array.of(col), inputs: ["#NULL!"] }
+			})
+
+			expect(result.ok ? "ok" : result.refusal).toEqual({ reason: "unsupported", detail: "errorValue" })
+		}
+
+		expect(formulas(await saved(session))).toEqual(["of:=FORMULA([.C5])", "of:=FORMULA([.C6])"])
+		session.close()
+	})
+})
+
+describe("ODS sheets deleted with names of their own the model does not carry", () => {
+	const names = (...entries: readonly (readonly [string, string])[]): string =>
+		`<table:named-expressions>${entries
+			.map(([name, text]) =>
+				text.startsWith("of:")
+					? `<table:named-expression table:name="${name}" table:base-cell-address="$S.$A$1" table:expression="${text}"/>`
+					: `<table:named-range table:name="${name}" table:base-cell-address="$S.$A$1" table:cell-range-address="${text}"/>`
+			)
+			.join("")}</table:named-expressions>`
+	const named = (sheetName: string, ...entries: readonly (readonly [string, string])[]): string =>
+		table(sheetName, DATA + names(...entries), COLUMNS)
+	const FAR = "of:=[&apos;file:///x/y.ods&apos;#$Sheet1.$A$1]"
+
+	for (const [label, text] of [
+		["another file", FAR],
+		["a dead range", "$T.$A$#REF!:.$B$#REF!"],
+		["the sheet itself", "of:=FORMULA([$T.$A$1])"]
+	] as const)
+		it(`saves once a sheet whose own name reads ${label} is deleted`, async () => {
+			const { session, sheets } = await open({
+				body: sheet(DATA) + named("T", ["Own", text]) + named("U", ["Own", FAR]) + names(["Far", FAR])
+			})
+			const [s = 0, t = 1] = sheets
+
+			await ok(session, { type: "sheet.delete", sheet: t })
+
+			const xml = await saved(session)
+
+			expect(xml.match(/table:name="Own"/g)).toHaveLength(1)
+			expect(xml.match(/table:name="Far"/g)).toHaveLength(1)
+
+			// What went with the sheet names no cell a cut may leave behind.
+			const cut = await session.query("copy", { sheet: s, range: { startRow: 0, startCol: 2, endRow: 0, endCol: 2 }, cut: true })
+
+			if ("refused" in cut) throw new Error("copy refused")
+
+			await ok(session, { type: "clipboard.paste", sheet: s, at: { row: 0, col: 4 }, text: cut.text, clip: cut.clip })
+			await saved(session)
+			session.close()
+		})
+
+	it("keeps comparing the workbook's names once the first sheet is deleted", () => {
+		const unheld = (items: UnheldItem[]): OdsUnheld => ({
+			items,
+			formulas: new Set(),
+			rows: new Map(),
+			opaque: null,
+			pinned: new Map()
+		})
+		const name = (scope: string): UnheldItem => ({
+			kind: "name",
+			sheet: "",
+			row: -1,
+			rows: 0,
+			col: -1,
+			cols: 0,
+			key: `name\u0000${scope}\u0000FAR\u0000expression`,
+			text: "of:=['file:///x/y.ods'#$Sheet1.$A$1]"
+		})
+		const tables = [
+			{ id: 0, name: "S" },
+			{ id: 1, name: "T" }
+		]
+		const now = {
+			sheets: [{ id: 1, name: "T", model: { rowAxis: SourceAxis.identity(1_048_576), colAxis: SourceAxis.identity(16_384) } }]
+		}
+		const after = { tables: [{ id: 0, name: "T" }], unheld: unheld([]) }
+
+		expect(unheldDifference(now, { tables, unheld: unheld([name("0")]) }, after)).toBeNull()
+		expect(unheldDifference(now, { tables, unheld: unheld([name("")]) }, after)).toMatch(/reads nothing/)
+		expect(unheldDifference(now, { tables, unheld: unheld([name("1")]) }, after)).toMatch(/reads nothing/)
+	})
+})
+
 describe("ODS rows formatted to the grid's last column", () => {
 	for (const declared of ["4", "1024"])
 		for (const [label, range] of [
@@ -323,19 +1001,31 @@ describe("ODS ranges outside the cells", () => {
 		session.close()
 	})
 
-	it("moves a database range whose sort names its columns only whole, refusing a column inserted inside it", async () => {
+	it("moves a database range and the columns its sort names, one with a filter only whole", async () => {
 		const sorted =
 			'<table:database-ranges><table:database-range table:name="Sorted" table:target-range-address="S.A1:S.C6"><table:sort><table:sort-by table:field-number="2"/></table:sort></table:database-range></table:database-ranges>'
 		const { session, sheets } = await open(ranges(sorted))
 		const s = sheets[0] ?? 0
-		const inside = await run(session, { type: "axis.insert", sheet: s, axis: "cols", at: 1, count: 1 })
 
-		expect(inside.ok ? "ok" : inside.refusal).toEqual({ reason: "unsupported", detail: "keptReferences" })
-
+		await ok(session, { type: "axis.insert", sheet: s, axis: "cols", at: 1, count: 1 })
 		await ok(session, { type: "axis.insert", sheet: s, axis: "rows", at: 0, count: 1 })
 
-		expect(await saved(session)).toContain('table:target-range-address="S.A2:S.C7"')
+		const xml = await saved(session)
+
+		expect(xml).toContain('table:target-range-address="S.A2:S.D7"')
+		expect(xml).toContain('<table:sort-by table:field-number="3"/>')
 		session.close()
+
+		const filter =
+			'<table:filter><table:filter-condition table:field-number="2" table:operator="=" table:value="x"/></table:filter><table:sort>'
+		const filtered = await open(ranges(sorted.replace("<table:sort>", filter)))
+		const on = filtered.sheets[0] ?? 0
+		const inside = await run(filtered.session, { type: "axis.insert", sheet: on, axis: "cols", at: 1, count: 1 })
+
+		expect(inside.ok ? "ok" : inside.refusal).toEqual({ reason: "unsupported", detail: "keptReferences" })
+		await ok(filtered.session, { type: "axis.insert", sheet: on, axis: "rows", at: 0, count: 1 })
+		expect(await saved(filtered.session)).toContain('table:target-range-address="S.A2:S.C7"')
+		filtered.session.close()
 	})
 
 	it("moves a named expression the engine does not take, refusing one relative to where it is used", async () => {

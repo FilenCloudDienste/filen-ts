@@ -97,7 +97,7 @@ function heldOperand(document: XlsxDocument, sheet: SheetId, row: number, col: n
 }
 
 // The clip row copied from sheet row `row` (a filtered copy holds its visible rows only); -1 when the copy left it out.
-function clipRowOf(held: XlsxClip, row: number): number {
+export function clipRowOf(held: XlsxClip, row: number): number {
 	const { range, sourceRows } = held.grid
 
 	if (sourceRows === undefined) return row >= range.startRow && row <= range.endRow ? row - range.startRow : -1

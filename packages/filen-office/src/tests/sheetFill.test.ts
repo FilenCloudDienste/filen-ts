@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { XlsxDocument } from "../core/xlsx/edit/document"
-import { entryCells, fillPlan } from "../core/sheet/fill/fill"
+import { entryCells, fillPlan, fillSources, visibleFillPlan } from "../core/sheet/fill/fill"
 import {
 	CellFlag,
 	SHEET_MAX_COLS,
@@ -53,6 +53,30 @@ describe("the fill plan", () => {
 
 	it("refuses more cells than one edit takes", () => {
 		expect(fillPlan([{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: 0 }], "down")).toBe("tooLarge")
+	})
+
+	it("names the lines it copies from, past the rows a filter hides", () => {
+		const ranges = [
+			{ startRow: 4, startCol: 1, endRow: 8, endCol: 2 },
+			{ startRow: 3, startCol: 4, endRow: 3, endCol: 4 }
+		]
+
+		for (const hidden of [[], [{ first: 4, last: 5 }], [{ first: 5, last: 8 }], [{ first: 3, last: 8 }]])
+			for (const direction of ["down", "right", "up", "left"] as const) {
+				const plan = visibleFillPlan(ranges, direction, hidden)
+				const lines = fillSources(ranges, direction, hidden)
+				const read =
+					plan === null || plan === "tooLarge" ? [] : [...plan.sourceRows].map((row, i) => [row, plan.sourceCols[i] ?? -1])
+
+				for (const [row = -1, col = -1] of read)
+					expect(
+						lines.some(line => row >= line.startRow && row <= line.endRow && col >= line.startCol && col <= line.endCol)
+					).toBe(true)
+
+				// One line of each range, no more.
+				for (const line of lines)
+					expect(direction === "down" || direction === "up" ? line.endRow - line.startRow : line.endCol - line.startCol).toBe(0)
+			}
 	})
 })
 

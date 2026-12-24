@@ -93,7 +93,7 @@ export async function copyCells(
 	// A copy of filtered data takes its visible rows only; a cut moves the whole range, hidden rows too, as Excel's does.
 	const clip = await clipOf(document, sheet, range, cut, document.nextClip++, !cut)
 
-	document.clip = clip
+	document.holdCopy(clip)
 
 	return { clip: clip.id, text: withText ? clip.grid.tsv : "" }
 }

@@ -181,6 +181,61 @@ describe("an ODS save", () => {
 		session.close()
 	})
 
+	it("refuses #NULL! where the document declares calcext too, typed or pasted, and takes text other errors are", async () => {
+		const { session, sheet } = await open({ body: table("One", "", ROWS) })
+
+		for (const command of [
+			set(sheet, 1, 1, "#NULL!"),
+			{ type: "clipboard.paste", sheet, at: { row: 1, col: 1 }, text: "#NULL!" }
+		] as SheetCommand[]) {
+			const result = await session.command(command)
+
+			expect(result.ok ? null : result.refusal).toEqual({ reason: "unsupported", detail: "errorValue" })
+		}
+
+		expect((await session.command(set(sheet, 1, 1, "#SPILL!"))).ok).toBe(true)
+		expect((await session.command(set(sheet, 1, 2, "#CALC!"))).ok).toBe(true)
+		expect((await rows(await saved(session)))[1]).toEqual(["7", "#SPILL!", "#CALC!"])
+		session.close()
+	})
+
+	for (const [label, text] of [
+		["a vertical tab", "Title\u000bSub"],
+		["a bell", "a\u0007b"],
+		["U+FFFE", "a\ufffeb"],
+		["an unpaired surrogate", "a\ud83db"]
+	] as const)
+		it(`refuses text with ${label} inside a word, and saves without it`, async () => {
+			const { session, sheet } = await open({ body: table("One", "", ROWS) })
+
+			for (const command of [
+				set(sheet, 1, 1, text),
+				{ type: "clipboard.paste", sheet, at: { row: 1, col: 1 }, text }
+			] as SheetCommand[]) {
+				const result = await session.command(command)
+
+				expect(result.ok ? null : result.refusal?.reason).toBe("encoding")
+			}
+
+			await session.command(set(sheet, 1, 1, "a\u{1f600}b"))
+
+			expect((await rows(await saved(session)))[1]).toEqual(["7", "a\u{1f600}b"])
+			session.close()
+		})
+
+	it("writes a carriage return in a cell's text as a line end, and a formula's as it is", async () => {
+		const { session, sheet } = await open({ body: table("One", "", ROWS) })
+
+		expect((await session.command(set(sheet, 1, 1, "a\r\nb\rc"))).ok).toBe(true)
+		expect((await session.command(set(sheet, 2, 1, '="a"&CHAR(13)&"b"'))).ok).toBe(true)
+
+		const xml = odsContent(await saved(session))
+
+		expect(xml).toContain("<text:p>a</text:p><text:p>b</text:p><text:p>c</text:p>")
+		expect(xml).toContain('office:string-value="a&#13;b"')
+		session.close()
+	})
+
 	it("keeps a frame anchored to a cell written again once, its image inside it", async () => {
 		const frame =
 			'<draw:frame draw:name="Image 1" svg:width="1cm" svg:height="1cm" svg:x="0cm" svg:y="0cm"><draw:image xlink:href="Pictures/a.png" xlink:type="simple"><text:p/></draw:image></draw:frame>'
@@ -740,5 +795,125 @@ describe("an ODS save of a link whose target is deleted", () => {
 
 		expect(found.hrefs).toEqual(["##REF.#REF!", "##REF.#REF!"])
 		expect(found.location).toBe("'#REF'!#REF!")
+	})
+})
+
+describe("an ODS edit formatting whole columns and rows", () => {
+	const EMPTY = table("One", "<table:table-row><table:table-cell/></table:table-row>", "<table:table-column/>")
+	const DATA = table("One", "", ROWS)
+	const COLUMN = { startRow: 0, startCol: 4, endRow: 1_048_575, endCol: 4 }
+	const TARGETS = [
+		["a cell", DATA, { startRow: 5, startCol: 4, endRow: 5, endCol: 4 }],
+		["an empty column", DATA, COLUMN],
+		["an empty row", DATA, { startRow: 6, startCol: 0, endRow: 6, endCol: 16_383 }],
+		["empty rows", DATA, { startRow: 6, startCol: 0, endRow: 8, endCol: 16_383 }],
+		["an empty sheet", EMPTY, { startRow: 0, startCol: 0, endRow: 1_048_575, endCol: 16_383 }]
+	] as const
+	const PATCHES = [
+		["centred across cells", { align: "centerContinuous" }],
+		["distributed", { align: "distributed" }],
+		["justified vertically", { valign: "justify" }],
+		["underlined for accounting", { underline: "singleAccounting" }],
+		["patterned", { pattern: { type: "darkGray", color: null, background: null } }],
+		["given a number format no data style says", { numFmt: ";;;" }]
+	] as const
+
+	for (const [target, body, range] of TARGETS)
+		for (const [look, patch] of PATCHES)
+			it(`refuses ${target} ${look}, and saves without it`, async () => {
+				const { session, sheet } = await open({ body })
+				const result = await session.command({ type: "format.apply", sheet, ranges: [range], patch } as SheetCommand)
+
+				expect(result.ok ? "ok" : result.refusal?.reason).toBe("unsupported")
+				expect((await session.command(set(sheet, 1, 0, "3"))).ok).toBe(true)
+				expect((await session.save()).ok).toBe(true)
+				session.close()
+			})
+
+	it("refuses a hair border around a whole row", async () => {
+		const { session, sheet } = await open({ body: DATA })
+		const line = { style: "hair" }
+		const result = await session.command({
+			type: "format.borders",
+			sheet,
+			ranges: [{ startRow: 6, startCol: 0, endRow: 6, endCol: 16_383 }],
+			edges: { top: line, bottom: line }
+		} as SheetCommand)
+
+		expect(result.ok ? "ok" : result.refusal?.reason).toBe("unsupported")
+		expect((await session.save()).ok).toBe(true)
+		session.close()
+	})
+
+	it("still takes formats a style says on them", async () => {
+		for (const [target, body, range] of TARGETS) {
+			const { session, sheet } = await open({ body })
+			const result = await session.command({ type: "format.apply", sheet, ranges: [range], patch: { bold: true } })
+
+			expect([target, result.ok, await session.save().then(save => (save.ok ? "saved" : save))]).toEqual([target, true, "saved"])
+			session.close()
+		}
+	})
+})
+
+describe("an ODS edit protecting a sheet without loext", () => {
+	const strict = ODS_NS.split(" ")
+		.filter(declaration => !declaration.startsWith("xmlns:loext="))
+		.join(" ")
+	const protection = '<table:table-protection table:select-protected-cells="false" table:select-unprotected-cells="true"/>'
+
+	it("refuses taking away what every protected sheet then allows", async () => {
+		const { session, sheet } = await open({ namespaces: strict, body: table("One", "", ROWS) })
+
+		for (const allows of [[], ["selectLockedCells"], ["selectUnlockedCells"]] as const) {
+			const result = await session.command({ type: "sheet.protect", sheet, allows })
+
+			expect(result.ok ? null : result.refusal).toEqual({ reason: "unsupported", detail: "protectionAllows" })
+		}
+
+		expect((await session.command({ type: "sheet.protect", sheet, allows: ["selectLockedCells", "selectUnlockedCells"] })).ok).toBe(
+			true
+		)
+		expect((await session.save()).ok).toBe(true)
+		session.close()
+	})
+
+	// Written anew for its key alone, its table:table-protection goes too and nothing takes its place.
+	for (const [label, before, hash] of [
+		["without the password it had", ' table:protection-key="AAAA"', undefined],
+		["under a password it had not", "", { hashValue: "AAAA", algorithmName: "http://www.w3.org/2000/09/xmldsig#sha1" }]
+	] as const)
+		it(`refuses protecting a sheet as before ${label}`, async () => {
+			const body = table("One", "", protection + ROWS).replace("<table:table ", `<table:table table:protected="true"${before} `)
+			const { session, sheet } = await open({ namespaces: strict, body })
+
+			expect((await session.command({ type: "sheet.unprotect", sheet })).ok).toBe(true)
+
+			const result = await session.command({
+				type: "sheet.protect",
+				sheet,
+				allows: ["selectUnlockedCells"],
+				...(hash !== undefined && { hash })
+			})
+
+			expect(result.ok ? null : result.refusal).toEqual({ reason: "unsupported", detail: "protectionAllows" })
+			expect((await session.save()).ok).toBe(true)
+			session.close()
+		})
+
+	it("edits beside a sheet the file protects so already", async () => {
+		const body =
+			table("One", "", protection + ROWS).replace("<table:table ", '<table:table table:protected="true" ') + table("Two", "", ROWS)
+		const { session } = await open({ namespaces: strict, body })
+		const [one = 0, two = 1] = (await session.command({ type: "sheet.rename", sheet: 1, name: "Zwei" })).ok ? [0, 1] : []
+
+		expect((await session.command(set(two, 0, 1, "hello"))).ok).toBe(true)
+
+		const written = await saved(session)
+
+		expect(odsContent(written)).toContain(protection)
+		expect((await session.command({ type: "sheet.unprotect", sheet: one })).ok).toBe(true)
+		expect((await session.save()).ok).toBe(true)
+		session.close()
 	})
 })

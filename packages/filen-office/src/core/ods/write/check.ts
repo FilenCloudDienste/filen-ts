@@ -1,14 +1,24 @@
-import type { SheetCommand, SheetId, SheetRange, SheetRefusal } from "../../sheet/protocol"
+import {
+	SHEET_MAX_COLS,
+	SHEET_MAX_ROWS,
+	type SheetCommand,
+	type SheetCommandOf,
+	type SheetId,
+	type SheetRange,
+	type SheetRefusal
+} from "../../sheet/protocol"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import type { SheetStore } from "../../xlsx/model/store"
+import { filteredOutRows } from "../../xlsx/edit/filter"
+import { fillSources } from "../../sheet/fill/fill"
 import { decodeUtf8 } from "../../xml/index"
 import { odsChartsRefusal } from "../charts/write"
 import { odsDrawingsRefusal } from "../drawings/write"
 import { openFormula } from "../formula/toOf"
 import { odsSource, type OdsSource } from "../source"
-import { movedText, namedBoxes, shifterOf, type OdsUnheld, type Shifter } from "../unheld"
+import { cellPrint, deletedWithSheet, movedText, namedBoxes, shifterOf, type OdsUnheld, type Shifter, type UnheldItem } from "../unheld"
 import { conditionsRefusal } from "./conditions"
-import { CellRefused, declaresCalcext, paragraphText, STRICT_ERRORS, storeValue, Value } from "./cells"
+import { CellRefused, lineEnds, STRICT_ERRORS, storeValue, Value, type CellValue } from "./cells"
 import { OdsStyleWriter, StyleRefused } from "./styles"
 import { printRanges, PROTECTION_ALLOWS } from "./content"
 import { sheetValidations, ValidationRefused } from "./validations"
@@ -17,8 +27,19 @@ import { filterRange, FilterRefused } from "./filters"
 import { NameRefused, namesPlan, scopeSheetName } from "./names"
 import { OdfNs } from "../../odf/namespaces"
 import { partMark, sheetMark, workbookMark } from "../../xlsx/model/changes"
-import { RowFlag, rowRunAt, type XlsxDefinedName, type XlsxProtectionHash } from "../../xlsx/model/types"
+import {
+	RowFlag,
+	rowRunAt,
+	type XlsxDefinedName,
+	type XlsxProtectionHash,
+	type XlsxSheetModel,
+	type XlsxSheetProtection
+} from "../../xlsx/model/types"
 import { rowState } from "../../xlsx/edit/history"
+import type { XlsxClip } from "../../xlsx/edit/clipboard"
+import { clipRowOf } from "../../xlsx/edit/pasteSpecial"
+import { parseTsv } from "../../sheet/clipboard/tsv"
+import { cellKey } from "../../sheet/model/model"
 
 // Whether the OpenDocument writer can hold what an edit just did, asked once the edit ran (and undone at once when
 // it cannot): what it changed is among what the writer writes, and each cell it touched has a formula OpenFormula
@@ -66,7 +87,6 @@ interface Known {
 	readonly formulas: Map<string, boolean>
 	readonly styles: Map<number, string | null>
 	writer: OdsStyleWriter
-	readonly calcext: boolean
 }
 
 const known = new WeakMap<XlsxDocument, Known>()
@@ -223,12 +243,21 @@ export function odsEditRefusal(
 
 			if (refusal !== null) return refusal
 
-			// Beyond selecting cells, what stays allowed is LibreOffice's own attributes, which only some actions have.
-			const extra = [...protection.allows].filter(action => action !== "selectLockedCells" && action !== "selectUnlockedCells")
+			// What stays allowed is LibreOffice's own attributes, which only some actions have: without them, selecting
+			// cells and nothing else. As the source has it, its key included, it stays as written.
+			const allowed = (sheet: XlsxSheetProtection): string => [...sheet.allows].sort().join()
+			const held = source.tables.find(table => table.id === entry.id)?.protection ?? null
+			const asWritten =
+				held !== null &&
+				allowed(protection) === allowed(held) &&
+				(protection.hash.hashValue ?? "") === (held.hash.hashValue ?? "") &&
+				(protection.hash.algorithmName ?? "") === (held.hash.algorithmName ?? "")
 
 			if (
-				extra.some(action => !PROTECTION_ALLOWS.has(action)) ||
-				(extra.length > 0 && ![...source.prefixes.values()].includes(OdfNs.loext))
+				!asWritten &&
+				([...source.prefixes.values()].includes(OdfNs.loext)
+					? [...protection.allows].some(action => !PROTECTION_ALLOWS.has(action))
+					: allowed(protection) !== "selectLockedCells,selectUnlockedCells")
 			)
 				return unsupported("protectionAllows")
 		}
@@ -289,8 +318,7 @@ export function odsEditRefusal(
 		state = {
 			formulas: new Map(),
 			styles: new Map(),
-			writer: new OdsStyleWriter(source.styles, document.styles),
-			calcext: declaresCalcext(source.prefixes)
+			writer: new OdsStyleWriter(source.styles, document.styles)
 		}
 		known.set(document, state)
 	}
@@ -301,46 +329,403 @@ export function odsEditRefusal(
 		if (model === null) continue
 
 		const store = model.store as SheetStore
+		// An error there may be a formula's kept result, and this edit entered none.
+		const keepsErrors =
+			command !== undefined &&
+			source.unheld.unfollowed !== undefined &&
+			source.tables.some(table => table.id === sheet && source.unheld.unfollowed?.has(table.name) === true) &&
+			!entersContents(command)
 
 		for (const range of ranges) {
 			let refusal: SheetRefusal | null = null
 
-			store.forEachCell(range, (_row, _col, slot) => {
+			store.forEachCell(range, (row, col, slot) => {
 				if (refusal !== null) return
 
 				refusal = cellRefusal(document, source, store, slot, state)
+
+				if (refusal === ERROR_VALUE && (keepsErrors || holdsKeptResult(document, source, shifter, sheet, row, col))) refusal = null
 			})
 
 			if (refusal !== null) return refusal
+		}
+
+		const columnsSet =
+			journal === null ? changes.sheets.get(sheet)?.sections.has("cols") === true : journal.has(sheetMark(sheet, "cols"))
+		const axes = axisRefusal(document, source, model, ranges, columnsSet, state)
+
+		if (axes !== null) return axes
+	}
+
+	return null
+}
+
+// The formats of whole columns this edit set, and of the rows whose whole width it did: their cells without one of
+// their own have none in the store.
+function axisRefusal(
+	document: XlsxDocument,
+	source: OdsSource,
+	model: XlsxSheetModel,
+	ranges: readonly SheetRange[],
+	columnsSet: boolean,
+	state: Known
+): SheetRefusal | null {
+	if (columnsSet)
+		for (const range of model.cols) {
+			const refused = range.style > 0 ? styleRefusal(document, source, range.style, state) : null
+
+			if (refused !== null) return unsupported(refused)
+		}
+
+	const store = model.store as SheetStore
+
+	for (const range of ranges) {
+		if (range.endCol < SHEET_MAX_COLS - 1) continue
+
+		for (let b = Math.max(0, store.blockOf(range.startRow)); b < store.blocks.length; b++) {
+			const block = store.blocks[b]
+
+			if (block === undefined || block.firstRow > range.endRow) break
+
+			for (let i = 0; i < block.rowCount; i++) {
+				const row = block.firstRow + (block.rows[i] ?? 0)
+
+				if (row < range.startRow || row > range.endRow || ((block.rowFlags[i] ?? 0) & RowFlag.CUSTOM_FORMAT) === 0) continue
+
+				const refused = styleRefusal(document, source, Math.max(0, block.rowStyles[i] ?? 0), state)
+
+				if (refused !== null) return unsupported(refused)
+			}
 		}
 	}
 
 	return null
 }
 
-// Edits that move cells within a sheet, cells and all (a formula the model holds only the result of would land
-// elsewhere as that result).
-const MOVING: ReadonlySet<string> = new Set(["sort.apply", "data.removeDuplicates", "clipboard.paste", "clipboard.pasteHtml", "fill.copy"])
+// Whether an edit may enter something into cells; any other leaves what they hold.
+function entersContents(command: SheetCommand): boolean {
+	switch (command.type) {
+		case "clipboard.paste":
+			return command.special === undefined || !["formats", "comments", "validation", "columnWidths"].includes(command.special.paste)
+		case "cells.clear":
+			return false
+		case "link.set":
+			return command.text !== undefined
+		default:
+			return !/^(?:axis|cellStyle|conditionalFormat|format|link|merge|note|thread|validation)\./.test(command.type)
+	}
+}
 
-// The session's latest copy as it was before the edit under way ran (a paste moves a cut's to where it went).
-const clips = new WeakMap<
-	XlsxDocument,
-	{ readonly id: number; readonly sheet: SheetId; readonly range: SheetRange; readonly cut: boolean; readonly tsv: string } | null
->()
+// What only the cells before the edit under way tell.
+interface Begun {
+	// The session's latest copy (a paste moves a cut's to where it went), and whether it holds a formula's result alone.
+	readonly clip: {
+		readonly id: number
+		readonly sheet: SheetId
+		readonly range: SheetRange
+		readonly cut: boolean
+		readonly tsv: string
+		readonly kept: boolean
+	} | null
+	// Whether a fill reads a cell holding a formula's result alone (a trend writes over the cells it reads).
+	readonly fillsKept: boolean
+	// The cells holding one among those the edit may move, or combine with what is pasted.
+	readonly results: readonly SheetRange[]
+}
 
-export function odsEditBegins(document: XlsxDocument): void {
-	const clip = document.clip
+const begun = new WeakMap<XlsxDocument, Begun>()
+// Whether a copy holds a formula's result alone, told when it is made: edits, undo and redo may move its cells after.
+const clipsKept = new WeakMap<XlsxClip, boolean>()
 
-	clips.set(
-		document,
-		clip === null ? null : { id: clip.id, sheet: clip.sheet, range: clip.grid.range, cut: clip.grid.cut, tsv: clip.grid.tsv }
+// Whether the source has formulas of which the model holds only the results.
+function keepsFormulas(source: OdsSource): boolean {
+	return source.unheld.formulas.size > 0 || source.unheld.unfollowed !== undefined
+}
+
+function clipKept(source: OdsSource, shifter: Shifter, clip: XlsxClip): boolean {
+	return keptResults(source, shifter, clip.sheet, [clip.grid.range], clipHolds(clip)).length > 0
+}
+
+export function odsCopied(document: XlsxDocument, clip: XlsxClip): void {
+	const source = odsSource(document.workbook)
+
+	if (source !== undefined && keepsFormulas(source))
+		clipsKept.set(clip, clipKept(source, shifterOf(document.workbook, source.tables), clip))
+}
+
+// The cells in the ranges of a sheet holding the result of such a formula now (`known`: only those told to).
+function heldNow(
+	document: XlsxDocument,
+	source: OdsSource,
+	shifter: Shifter,
+	sheet: SheetId,
+	ranges: readonly SheetRange[],
+	known = false
+): SheetRange[] {
+	const model = document.model(sheet)
+
+	return keptResults(
+		source,
+		shifter,
+		sheet,
+		ranges,
+		(row, col, cached) => cellPrint(model, document.workbook.sharedStrings, row, col) === cached,
+		known
 	)
 }
 
-const lineEnds = (text: string): string => text.replace(/\r\n?/g, "\n")
+function cellCount(ranges: readonly SheetRange[]): number {
+	return ranges.reduce((count, range) => count + (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1), 0)
+}
+
+function reorders(command: SheetCommand): command is SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.removeDuplicates"> {
+	return command.type === "sort.apply" || command.type === "data.removeDuplicates"
+}
+
+// The cells such a command may move: a header stays.
+function movable(command: SheetCommandOf<"sort.apply"> | SheetCommandOf<"data.removeDuplicates">): SheetRange {
+	const { range, header } = command
+
+	if (!header) return range
+
+	return command.type === "sort.apply" && command.orientation === "cols"
+		? { ...range, startCol: range.startCol + 1 }
+		: { ...range, startRow: range.startRow + 1 }
+}
+
+export function odsEditBegins(document: XlsxDocument, command: SheetCommand): void {
+	const { clip } = document
+	const source = odsSource(document.workbook)
+	let kept = false
+	let fillsKept = false
+	let results: readonly SheetRange[] = []
+
+	if (source !== undefined && keepsFormulas(source)) {
+		let known: Shifter | undefined
+		const shifter = (): Shifter => (known ??= shifterOf(document.workbook, source.tables))
+		const heldIn = (sheet: SheetId, ranges: readonly SheetRange[]): SheetRange[] => heldNow(document, source, shifter(), sheet, ranges)
+
+		if (clip !== null) {
+			// Not told yet: one a cut left where it was pasted.
+			kept = clipsKept.get(clip) ?? clipKept(source, shifter(), clip)
+			clipsKept.set(clip, kept)
+		}
+
+		const reads = fillReads(document, command)
+
+		fillsKept = reads !== null && heldIn(reads.sheet, reads.ranges).length > 0
+
+		if (reorders(command)) results = heldIn(command.sheet, [movable(command)])
+		else if (command.type === "clipboard.paste" && combines(command))
+			results = heldIn(command.sheet, [{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }])
+	}
+
+	begun.set(document, {
+		clip:
+			clip === null ? null : { id: clip.id, sheet: clip.sheet, range: clip.grid.range, cut: clip.grid.cut, tsv: clip.grid.tsv, kept },
+		fillsKept,
+		results
+	})
+}
+
+// Whether a paste combines the cells it lands on with what it pastes: one pasted over is replaced, as an entry does.
+function combines({ special }: SheetCommandOf<"clipboard.paste">): boolean {
+	return (
+		special !== undefined &&
+		special.operation !== "none" &&
+		(special.paste === "all" || special.paste === "formulas" || special.paste === "values")
+	)
+}
+
+const KEPT_FORMULA: SheetRefusal = { reason: "formula", detail: "keptFormula" }
 
 function intersects(a: SheetRange, b: SheetRange): boolean {
 	return a.startRow <= b.endRow && b.startRow <= a.endRow && a.startCol <= b.endCol && b.startCol <= a.endCol
+}
+
+// A kept formula's cells as they are now, null once none is left.
+function keptBox(item: UnheldItem, shifter: Shifter): SheetRange | null {
+	const move = shifter.moves.get(item.sheet)
+
+	if (move === null || move === undefined) return null
+
+	const ends = (axis: typeof move.rows, first: number, count: number): readonly [number, number] => {
+		const from = axis.nextKept(first)
+		const to = axis.previousKept(first + count - 1)
+
+		return from < 0 || to < from ? [0, -1] : [axis.target(from), axis.target(to)]
+	}
+	const [startRow, endRow] = ends(move.rows, item.row, item.rows)
+	const [startCol, endCol] = ends(move.cols, item.col, item.cols)
+
+	return endRow < startRow || endCol < startCol ? null : { startRow, startCol, endRow, endCol }
+}
+
+// The cells in the ranges of a sheet that hold the result alone of a formula still (`holds` it at a cell), not a value
+// entered since; those of which that is not known too, unless only `known` ones are asked for.
+function keptResults(
+	source: OdsSource,
+	shifter: Shifter,
+	sheet: SheetId,
+	ranges: readonly SheetRange[],
+	holds: (row: number, col: number, cached: string) => boolean,
+	known = false
+): SheetRange[] {
+	const table = source.tables.find(candidate => candidate.id === sheet)
+	const found: SheetRange[] = []
+
+	if (table === undefined) return found
+	if (source.unheld.unfollowed?.has(table.name) === true) return known ? [] : [...ranges]
+
+	for (const item of source.unheld.items) {
+		if (item.kind !== "formula" || item.sheet !== table.name || (known && item.cached === undefined)) continue
+
+		const box = keptBox(item, shifter)
+
+		if (box === null) continue
+
+		for (const range of ranges) {
+			if (!intersects(box, range)) continue
+
+			const startCol = Math.max(box.startCol, range.startCol)
+			const endCol = Math.min(box.endCol, range.endCol)
+
+			for (let row = Math.max(box.startRow, range.startRow); row <= Math.min(box.endRow, range.endRow); row++)
+				for (let col = startCol; col <= endCol; col++) {
+					if (item.cached !== undefined && !holds(row, col, item.cached)) continue
+
+					const from = col
+
+					while (col < endCol && (item.cached === undefined || holds(row, col + 1, item.cached))) col++
+
+					const last = found.at(-1)
+
+					if (last !== undefined && last.endRow === row - 1 && last.startCol === from && last.endCol === col)
+						found[found.length - 1] = { ...last, endRow: row }
+					else found.push({ startRow: row, startCol: from, endRow: row, endCol: col })
+				}
+		}
+	}
+
+	return found
+}
+
+// Whether a copy's cell (at its place in the sheet) holds a cellPrint, as clipOf keeps each kind of value: the cells
+// themselves may have been edited, undone or redone since.
+function clipHolds(clip: XlsxClip): (row: number, col: number, cached: string) => boolean {
+	let fields: string[][] | undefined
+
+	return (row, col, cached) => {
+		const [value, number, text] = JSON.parse(cached) as [CellValue["value"], number, string]
+		const clipRow = clipRowOf(clip, row)
+
+		if (clipRow < 0) return false
+
+		const clipCol = col - clip.grid.range.startCol
+		const key = cellKey(clipRow, clipCol)
+		const entry = clip.grid.inputs.get(key)
+
+		if (value === Value.NUMBER) return clip.values.get(key) === number && entry?.startsWith("=") !== true
+		if (clip.values.has(key)) return false
+
+		// Text is quoted where it would read as something else: as a boolean or an error, say.
+		const quoted = value !== Value.BOOLEAN && value !== Value.ERROR && entry?.startsWith("'") === true
+		const shown = quoted ? entry.slice(1) : (entry ?? (fields ??= parseTsv(clip.grid.tsv))[clipRow]?.[clipCol] ?? "")
+
+		return lineEnds(shown) === (value === Value.BOOLEAN ? (number === 0 ? "FALSE" : "TRUE") : text)
+	}
+}
+
+// The cells a fill copies or continues; null for any other command.
+function fillReads(
+	document: XlsxDocument,
+	command: SheetCommand
+): { readonly sheet: SheetId; readonly ranges: readonly SheetRange[] } | null {
+	switch (command.type) {
+		case "fill.copy": {
+			const model = document.model(command.sheet)
+
+			return {
+				sheet: command.sheet,
+				ranges: model === null ? [] : fillSources(command.ranges, command.direction, filteredOutRows(document, model))
+			}
+		}
+		case "fill.auto":
+			return { sheet: command.sheet, ranges: [command.source] }
+		case "fill.series": {
+			const { sheet, range, options } = command
+
+			// Without a trend a series starts from each line's first cell and reads no other (seriesLine).
+			if (options.type !== "autoFill" && (!options.trend || options.type === "date"))
+				return {
+					sheet,
+					ranges: [command.orientation === "cols" ? { ...range, endRow: range.startRow } : { ...range, endCol: range.startCol }]
+				}
+
+			return { sheet, ranges: [range] }
+		}
+		default:
+			return null
+	}
+}
+
+// Each source's kept formulas by their cell, and those repeated over several by their table.
+const keptCells = new WeakMap<
+	OdsUnheld,
+	{ readonly cells: ReadonlyMap<string, UnheldItem>; readonly repeated: ReadonlyMap<string, readonly UnheldItem[]> }
+>()
+
+// Whether a cell holds the result of a formula the model does not carry: written with that formula (cellMarkup).
+function holdsKeptResult(document: XlsxDocument, source: OdsSource, shifter: Shifter, sheet: SheetId, row: number, col: number): boolean {
+	const unheld = source.unheld
+	const table = source.tables.find(candidate => candidate.id === sheet)
+	const move = table === undefined ? undefined : shifter.moves.get(table.name)
+
+	if (table === undefined || move === null || move === undefined || unheld.formulas.size === 0) return false
+
+	let known = keptCells.get(unheld)
+
+	if (known === undefined) {
+		const cells = new Map<string, UnheldItem>()
+		const repeated = new Map<string, UnheldItem[]>()
+
+		for (const item of unheld.items) {
+			if (item.kind !== "formula") continue
+
+			if (item.rows === 1 && item.cols === 1) {
+				cells.set(`${item.sheet}\u0000${item.row}\u0000${item.col}`, item)
+
+				continue
+			}
+
+			const list = repeated.get(item.sheet)
+
+			if (list === undefined) repeated.set(item.sheet, [item])
+			else list.push(item)
+		}
+
+		known = { cells, repeated }
+		keptCells.set(unheld, known)
+	}
+
+	const fromRow = move.rows.source(row)
+	const fromCol = move.cols.source(col)
+
+	if (fromRow < 0 || fromCol < 0) return false
+
+	const item =
+		known.cells.get(`${table.name}\u0000${fromRow}\u0000${fromCol}`) ??
+		known.repeated
+			.get(table.name)
+			?.find(
+				candidate =>
+					fromRow >= candidate.row &&
+					fromRow < candidate.row + candidate.rows &&
+					fromCol >= candidate.col &&
+					fromCol < candidate.col + candidate.cols
+			)
+
+	return item?.cached !== undefined && cellPrint(document.model(sheet), document.workbook.sharedStrings, row, col) === item.cached
 }
 
 // What the last structure verdict was given for: each table's sheet name and axes now.
@@ -377,7 +762,7 @@ function unheldRefusal(
 
 	// A paste of the session's own copy: from where it was copied (the paste handler takes it so, ownClip). A values
 	// paste writes results and moves nothing; Paste Special moves nothing either, its entries pasted from the copy.
-	const clip = clips.get(document) ?? null
+	const { clip, fillsKept, results } = begun.get(document) ?? { clip: null, fillsKept: false, results: [] }
 	const special = command?.type === "clipboard.paste" ? command.special : undefined
 	const pasted =
 		((command?.type === "clipboard.paste" &&
@@ -386,6 +771,7 @@ function unheldRefusal(
 			command?.type === "clipboard.pasteHtml") &&
 		clip !== null &&
 		command.clip === clip.id &&
+		document.workbook.sheet(clip.sheet) !== undefined &&
 		lineEnds(command.text ?? clip.tsv) === lineEnds(clip.tsv)
 			? clip
 			: null
@@ -394,27 +780,15 @@ function unheldRefusal(
 		const sheetName = document.workbook.sheets.find(entry => entry.id === pasted.sheet)?.name
 
 		// A formula the model holds only the result of would be pasted as that result.
-		for (const item of unheld.items) {
-			if (item.kind !== "formula") continue
-
-			const move = shifter.moves.get(item.sheet)
-
-			if (move === null || move === undefined || move.name !== sheetName) continue
-
-			const row = move.rows.target(item.row)
-			const col = move.cols.target(item.col)
-
-			if (
-				row >= 0 &&
-				col >= 0 &&
-				intersects(pasted.range, { startRow: row, startCol: col, endRow: row + item.rows - 1, endCol: col + item.cols - 1 })
-			)
-				return { reason: "formula", detail: "keptFormula" }
-		}
+		if (pasted.kept) return KEPT_FORMULA
 
 		// A cut moves its cells: what names them outside the model would name where they were.
 		if (pasted.cut && special === undefined) {
+			if (unheld.opaque !== null) return { reason: "unsupported", detail: unheld.opaque }
+
 			for (const item of unheld.items) {
+				if (deletedWithSheet(item, source.tables, shifter)) continue
+
 				const boxes = namedBoxes(item, shifter)
 
 				if (boxes === null) return keptReferences
@@ -422,8 +796,6 @@ function unheldRefusal(
 				for (const box of boxes)
 					if ((box.sheet === "" || box.sheet === sheetName) && intersects(box, pasted.range)) return keptReferences
 			}
-
-			if (unheld.opaque !== null) return { reason: "unsupported", detail: unheld.opaque }
 
 			for (const [name, move] of shifter.moves) {
 				const reason = unheld.pinned.get(name)
@@ -433,46 +805,31 @@ function unheldRefusal(
 		}
 	}
 
-	// A fill copies its first row or column over the rest: a formula there would be copied as its result.
-	if (command?.type === "fill.copy" && unheld.formulas.size > 0) {
-		const table = source.tables.find(candidate => candidate.id === command.sheet)
-		const move = table === undefined ? undefined : shifter.moves.get(table.name)
+	// A fill copies or continues what it reads: a formula there would be taken as its result.
+	if (fillsKept) return KEPT_FORMULA
 
-		if (move !== null && move !== undefined)
-			for (const item of unheld.items) {
-				if (item.kind !== "formula" || item.sheet !== table?.name) continue
+	// Cells moved within a sheet, or combined with what is pasted: a formula there would become its result. The ranges
+	// touched may take in more than the edit changed (past 256 one box over them all): a cell beside those a paste
+	// combined with holds its result still.
+	if (command !== undefined && "sheet" in command) {
+		const ranges = touched.get(command.sheet) ?? []
+		const within = (cells: SheetRange): boolean => ranges.some(range => intersects(cells, range))
+		const met = results.filter(within)
 
-				const row = move.rows.target(item.row)
-				const col = move.cols.target(item.col)
+		if (
+			met.length > 0 &&
+			(reorders(command) || cellCount(heldNow(document, source, shifter, command.sheet, met, true)) < cellCount(met))
+		)
+			return KEPT_FORMULA
 
-				if (
-					row >= 0 &&
-					col >= 0 &&
-					command.ranges.some(range => intersects(range, { startRow: row, startCol: col, endRow: row, endCol: col }))
-				)
-					return { reason: "formula", detail: "keptFormula" }
-			}
-	}
-
-	if (type !== undefined && MOVING.has(type) && unheld.formulas.size > 0) {
-		for (const item of unheld.items) {
-			if (item.kind !== "formula") continue
-
-			const table = source.tables.find(candidate => candidate.name === item.sheet)
-			const move = shifter.moves.get(item.sheet)
-			const ranges = table === undefined ? undefined : touched.get(table.id)
-
-			if (ranges === undefined || move === null || move === undefined) continue
-
-			const row = move.rows.target(item.row)
-			const col = move.cols.target(item.col)
-
-			if (row < 0 || col < 0) continue
-
-			for (const range of ranges)
-				if (range.startRow < row + item.rows && range.endRow >= row && range.startCol < col + item.cols && range.endCol >= col)
-					return { reason: "formula", detail: "keptFormula" }
-		}
+		// A value equal to a formula's result, moved to the cell where that was typed over: a save would write the formula
+		// again.
+		if (
+			reorders(command) &&
+			keepsFormulas(source) &&
+			heldNow(document, source, shifter, command.sheet, [movable(command)]).some(within)
+		)
+			return KEPT_FORMULA
 	}
 
 	if (!shifter.changed) return null
@@ -483,7 +840,7 @@ function unheldRefusal(
 	if (last !== undefined && last.state.length === state.length && last.state.every((value, index) => value === state[index]))
 		return last.refusal
 
-	const refusal = structureRefusal(unheld, shifter)
+	const refusal = structureRefusal(unheld, source.tables, shifter)
 
 	verdicts.set(document, { state, refusal })
 
@@ -519,7 +876,7 @@ function conditionsVerdict(
 	return conditionsRefusal(document, source, shifter)
 }
 
-function structureRefusal(unheld: OdsUnheld, shifter: Shifter): SheetRefusal | null {
+function structureRefusal(unheld: OdsUnheld, tables: OdsSource["tables"], shifter: Shifter): SheetRefusal | null {
 	const refused = (detail: string): SheetRefusal => ({ reason: "unsupported", detail })
 
 	if (unheld.opaque !== null) return refused(unheld.opaque)
@@ -533,10 +890,12 @@ function structureRefusal(unheld: OdsUnheld, shifter: Shifter): SheetRefusal | n
 	}
 
 	for (const item of unheld.items) {
+		// Its sheet deleted, or its cell: it goes with it.
+		if (deletedWithSheet(item, tables, shifter)) continue
+
 		if (item.row >= 0) {
 			const move = shifter.moves.get(item.sheet)
 
-			// Its cell deleted (or its sheet): it goes with it.
 			if (move === null || move === undefined || move.rows.nextKept(item.row) < 0) continue
 			if (move.rows.previousKept(item.row + item.rows - 1) < item.row) continue
 			if (move.cols.nextKept(item.col) < 0 || move.cols.previousKept(item.col + item.cols - 1) < item.col) continue
@@ -546,6 +905,36 @@ function structureRefusal(unheld: OdsUnheld, shifter: Shifter): SheetRefusal | n
 	}
 
 	return null
+}
+
+// A character a paragraph cannot hold (escapeText would put another in its place), and a carriage return where
+// paragraphText refuses one: starting a word, in a formula's result (storeValue makes any other a line end).
+const UNWRITABLE_TEXT = /[^\t\n\r -\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]|(?:^|[\t\n ])\r/u
+
+// An error constant is written as a formula of that error alone, which only STRICT_ERRORS have.
+const ERROR_VALUE = unsupported("errorValue")
+
+// What of a format no style can say, null for one that can be written.
+function styleRefusal(document: XlsxDocument, source: OdsSource, xf: number, state: Known): string | null {
+	let style = state.styles.get(xf)
+
+	if (style === undefined) {
+		style = null
+
+		if (state.writer.written >= STYLE_WRITER_BOUND) state.writer = new OdsStyleWriter(source.styles, document.styles)
+
+		try {
+			state.writer.cell(xf)
+		} catch (error) {
+			if (!(error instanceof StyleRefused)) throw error
+
+			style = error.property
+		}
+
+		state.styles.set(xf, style)
+	}
+
+	return style
 }
 
 function cellRefusal(document: XlsxDocument, source: OdsSource, store: SheetStore, slot: number, state: Known): SheetRefusal | null {
@@ -558,10 +947,6 @@ function cellRefusal(document: XlsxDocument, source: OdsSource, store: SheetStor
 
 		throw error
 	}
-
-	// Only LibreOffice's calcext:value-type says a value is an error; a strict document has no way to.
-	if (cell.value === Value.ERROR && (cell.formula === null || cell.formula === "") && !state.calcext && !STRICT_ERRORS.has(cell.text))
-		return unsupported("errorValue")
 
 	if (cell.formula !== null) {
 		let writable = state.formulas.get(cell.formula)
@@ -577,33 +962,14 @@ function cellRefusal(document: XlsxDocument, source: OdsSource, store: SheetStor
 		if (!writable) return { reason: "formula", detail: "openFormula" }
 	}
 
-	let style = state.styles.get(cell.xf)
-
-	if (style === undefined) {
-		style = null
-
-		if (state.writer.written >= STYLE_WRITER_BOUND) state.writer = new OdsStyleWriter(source.styles, document.styles)
-
-		try {
-			state.writer.cell(cell.xf)
-		} catch (error) {
-			if (!(error instanceof StyleRefused)) throw error
-
-			style = error.property
-		}
-
-		state.styles.set(cell.xf, style)
-	}
+	const style = styleRefusal(document, source, cell.xf, state)
 
 	if (style !== null) return unsupported(style)
 
-	try {
-		if (cell.text !== "") paragraphText(cell.text)
-	} catch (error) {
-		if (error instanceof CellRefused) return { reason: "encoding", detail: error.detail }
+	if (UNWRITABLE_TEXT.test(cell.text)) return { reason: "encoding", detail: "a control character" }
 
-		throw error
-	}
-
-	return null
+	// Last: the caller lets it pass where the cell keeps the source's formula.
+	return cell.value === Value.ERROR && (cell.formula === null || cell.formula === "") && !STRICT_ERRORS.has(cell.text)
+		? ERROR_VALUE
+		: null
 }

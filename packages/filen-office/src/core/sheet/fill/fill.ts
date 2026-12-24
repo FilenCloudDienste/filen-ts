@@ -55,6 +55,27 @@ export interface FillPlan {
 	readonly ranges: readonly SheetRange[]
 }
 
+// A range as a fill takes it, its source line included: one line deep, the line before it is the source; null where
+// there is none.
+function filledRange(range: SheetRange, direction: FillDirection): SheetRange | null {
+	const vertical = direction === "down" || direction === "up"
+	let { startRow, startCol, endRow, endCol } = range
+
+	if (endRow < startRow || endCol < startCol) return null
+
+	if (vertical && startRow === endRow) {
+		if (direction === "down" ? startRow === 0 : endRow === SHEET_MAX_ROWS - 1) return null
+		if (direction === "down") startRow--
+		else endRow++
+	} else if (!vertical && startCol === endCol) {
+		if (direction === "right" ? startCol === 0 : endCol === SHEET_MAX_COLS - 1) return null
+		if (direction === "right") startCol--
+		else endCol++
+	}
+
+	return { startRow, startCol, endRow, endCol }
+}
+
 // What a fill writes, or "tooLarge" past the cells one edit takes; null when it writes nothing.
 export function fillPlan(ranges: readonly SheetRange[], direction: FillDirection): FillPlan | "tooLarge" | null {
 	const vertical = direction === "down" || direction === "up"
@@ -62,28 +83,18 @@ export function fillPlan(ranges: readonly SheetRange[], direction: FillDirection
 	let count = 0
 
 	for (const range of ranges) {
-		let { startRow, startCol, endRow, endCol } = range
+		const taken = filledRange(range, direction)
 
-		if (endRow < startRow || endCol < startCol) continue
+		if (taken === null) continue
 
-		// One line deep: the line before it is the source.
-		if (vertical && startRow === endRow) {
-			if (direction === "down" ? startRow === 0 : endRow === SHEET_MAX_ROWS - 1) continue
-			if (direction === "down") startRow--
-			else endRow++
-		} else if (!vertical && startCol === endCol) {
-			if (direction === "right" ? startCol === 0 : endCol === SHEET_MAX_COLS - 1) continue
-			if (direction === "right") startCol--
-			else endCol++
-		}
-
+		const { startRow, startCol, endRow, endCol } = taken
 		const cells = (endRow - startRow + 1) * (endCol - startCol + 1) - (vertical ? endCol - startCol + 1 : endRow - startRow + 1)
 
 		count += cells
 
 		if (count > SHEET_MAX_EDIT_CELLS) return "tooLarge"
 
-		filled.push({ startRow, startCol, endRow, endCol })
+		filled.push(taken)
 	}
 
 	if (count === 0) return null
@@ -114,14 +125,9 @@ export function fillPlan(ranges: readonly SheetRange[], direction: FillDirection
 	return { rows, cols, sourceRows, sourceCols, ranges: filled }
 }
 
-// fillPlan on a filtered sheet (`hidden`: visibleRows.ts): each range from its first visible row to its last, the
-// visible rows taking the source as Excel fills filtered data, the hidden ones left as they are.
-export function visibleFillPlan(
-	ranges: readonly SheetRange[],
-	direction: FillDirection,
-	hidden: readonly RowSpan[]
-): FillPlan | "tooLarge" | null {
-	if (hidden.length === 0) return fillPlan(ranges, direction)
+// The ranges from their first visible row to their last.
+function visibleExtents(ranges: readonly SheetRange[], hidden: readonly RowSpan[]): readonly SheetRange[] {
+	if (hidden.length === 0) return ranges
 
 	const trimmed: SheetRange[] = []
 
@@ -133,7 +139,35 @@ export function visibleFillPlan(
 		if (first !== undefined && last !== undefined) trimmed.push({ ...range, startRow: first.startRow, endRow: last.endRow })
 	}
 
-	return visiblePlan(fillPlan(trimmed, direction), hidden)
+	return trimmed
+}
+
+// The row or column visibleFillPlan copies each range from.
+export function fillSources(ranges: readonly SheetRange[], direction: FillDirection, hidden: readonly RowSpan[]): SheetRange[] {
+	const sources: SheetRange[] = []
+
+	for (const range of visibleExtents(ranges, hidden)) {
+		const taken = filledRange(range, direction)
+
+		if (taken === null) continue
+
+		if (direction === "down") sources.push({ ...taken, endRow: taken.startRow })
+		else if (direction === "up") sources.push({ ...taken, startRow: taken.endRow })
+		else if (direction === "right") sources.push({ ...taken, endCol: taken.startCol })
+		else sources.push({ ...taken, startCol: taken.endCol })
+	}
+
+	return sources
+}
+
+// fillPlan on a filtered sheet (`hidden`: visibleRows.ts): each range from its first visible row to its last, the
+// visible rows taking the source as Excel fills filtered data, the hidden ones left as they are.
+export function visibleFillPlan(
+	ranges: readonly SheetRange[],
+	direction: FillDirection,
+	hidden: readonly RowSpan[]
+): FillPlan | "tooLarge" | null {
+	return visiblePlan(fillPlan(visibleExtents(ranges, hidden), direction), hidden)
 }
 
 // The indices of the entries whose target row `hidden` leaves visible: null when every one is.

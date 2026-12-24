@@ -57,6 +57,11 @@ function plainRuns(runs: readonly XlsxRichRun[] | null): boolean {
 	return runs === null || runs.every(run => run.font === null)
 }
 
+// Text a cell holds, its line ends as paragraphs read back (a carriage return is no line end to them).
+export function lineEnds(text: string): string {
+	return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text
+}
+
 // The value a store slot holds, with `shown` a result the session shows for a formula the file keeps none of. `marks`:
 // the document can mark which matrices are dynamic arrays (CellParts.calcext).
 export function storeValue(
@@ -114,20 +119,23 @@ export function storeValue(
 			const text = decodeXstring(shared.text(raw))
 
 			return plainRuns(runs)
-				? { value: Value.TEXT, number: 0, text, runs: null, xf, formula, matrix }
+				? { value: Value.TEXT, number: 0, text: formula === null ? lineEnds(text) : text, runs: null, xf, formula, matrix }
 				: {
 						value: Value.RICH,
 						number: 0,
-						text,
-						runs: (runs ?? []).map(run => ({ ...run, text: decodeXstring(run.text) })),
+						text: lineEnds(text),
+						runs: (runs ?? []).map(run => ({ ...run, text: lineEnds(decodeXstring(run.text)) })),
 						xf,
 						formula,
 						matrix
 					}
 		}
 		case CellKind.INLINE_STRING:
-		case CellKind.FORMULA_STRING:
-			return { value: Value.TEXT, number: 0, text: decodeXstring(store.strings.text(raw)), runs: null, xf, formula, matrix }
+		case CellKind.FORMULA_STRING: {
+			const text = decodeXstring(store.strings.text(raw))
+
+			return { value: Value.TEXT, number: 0, text: formula === null ? lineEnds(text) : text, runs: null, xf, formula, matrix }
+		}
 		case CellKind.ERROR:
 			return { value: Value.ERROR, number: 0, text: store.strings.text(raw), runs: null, xf, formula, matrix }
 		case CellKind.EMPTY:
