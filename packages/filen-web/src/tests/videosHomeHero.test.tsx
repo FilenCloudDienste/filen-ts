@@ -56,6 +56,41 @@ describe("HomeHero", () => {
 		view.unmount()
 	})
 
+	it("takes a resumed movie's runtime and Ends at from its card, not from its first file's probe", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+		vi.setSystemTime(new Date(2026, 9, 9, 20, 0, 30))
+		probeGet.mockResolvedValue({ probe: { durationSec: 3720, video: null, audio: [] } })
+
+		// 1h 20m into a 2h 5m movie in two files, the first 1h 2m long.
+		const hero = {
+			...HERO,
+			card: { play: "stable", item: { uuid: "file" }, resumeSec: 4800, progress: 4800 / 7500 }
+		} as unknown as HeroModel
+		const view = render(createElement(HomeHero, { hero, onShown: () => undefined }))
+
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(0)
+		})
+
+		expect(view.getByText(/^Ends at /).textContent).toBe(`Ends at ${formatClockTime(new Date(2026, 9, 9, 20, 45).getTime())}`)
+		expect(view.getByText(/^2020/).textContent).toContain("2h 5m")
+		view.unmount()
+	})
+
+	it("names a cropped picture by its nominal height where the name gives none", async () => {
+		probeGet.mockResolvedValue({ probe: { durationSec: null, video: { w: 1920, h: 800, transfer: "sdr" }, audio: [] } })
+
+		const hero = { ...HERO, title: { ...HERO.title, height: 0 } }
+		const view = render(createElement(HomeHero, { hero, onShown: () => undefined }))
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(view.getByText("2020 · 1080p")).toBeTruthy()
+		view.unmount()
+	})
+
 	it("shows no Ends at while the duration is unknown", async () => {
 		probeGet.mockResolvedValue(null)
 

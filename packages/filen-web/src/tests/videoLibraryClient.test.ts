@@ -30,6 +30,8 @@ const { sdkApi, listener, watch, probes, kvEntriesJsonInSlices } = vi.hoisted(()
 		videoIndexSetWriter: vi.fn(() => Promise.resolve()),
 		videoIndexSetOverrides: vi.fn(() => Promise.resolve()),
 		videoIndexConfigure: vi.fn(() => Promise.resolve(false)),
+		videoIndexCheck: vi.fn(() => Promise.resolve()),
+		listVideoRoot: vi.fn(() => Promise.resolve(null)),
 		videoCatalogSetWatch: vi.fn<(update: WatchUpdate) => Promise<void>>(() => Promise.resolve()),
 		videoCatalogSetFacts: vi.fn<(update: FactsUpdate) => Promise<FactsResult>>(() =>
 			Promise.resolve({ changed: true, affectsWatch: false })
@@ -83,6 +85,7 @@ vi.mock("@/features/videos/lib/probeService", () => ({
 
 import { queryClient } from "@/queries/client"
 import { VIDEO_CATALOG_KEY_PREFIX, VIDEO_TITLE_DETAIL_KEY_PREFIX, videoLibrary } from "@/features/videos/lib/index"
+import { LIBRARY_CONFIG_QUERY_KEY, resetLibraryConfig, setLibraryAccount, type LibraryConfigState } from "@/features/videos/lib/library"
 
 function setWatch(items: Record<string, ItemRec>, ceiling?: number): void {
 	watch.snapshot = { ...watch.snapshot, doc: { ...watch.snapshot.doc, items }, lastPlayedCeilingMs: ceiling }
@@ -92,14 +95,14 @@ function setWatch(items: Record<string, ItemRec>, ceiling?: number): void {
 	}
 }
 
-function record(durationSec: number, h: number): ProbeRecord {
+function record(durationSec: number, h: number, w = 0): ProbeRecord {
 	return {
 		probe: {
 			v: 1,
 			container: "mkv",
 			durationSec,
 			index: "cues",
-			video: { codec: null, fourcc: "", codecString: null, w: 0, h, par: 1, rotation: 0, bitDepth: null, transfer: "sdr" },
+			video: { codec: null, fourcc: "", codecString: null, w, h, par: 1, rotation: 0, bitDepth: null, transfer: "sdr" },
 			audio: [],
 			subs: [],
 			chapters: [],
@@ -254,6 +257,24 @@ describe("video library client", () => {
 		expect(kvEntriesJsonInSlices).toHaveBeenCalledTimes(2)
 	})
 
+	it("hands a cropped or portrait picture's nominal height over, also from a record without a width", async () => {
+		const { probe, ...rest } = record(4, 720)
+
+		serveRows([
+			["videos.v1.probe.scope", record(1, 800, 1920)],
+			["videos.v1.probe.portrait", record(2, 1920, 1080)],
+			["videos.v1.probe.uhd", record(3, 1608, 3840)],
+			["videos.v1.probe.old", { ...rest, probe: { ...probe, video: { h: 720 } } }],
+			["videos.v1.probe.audio", { ...rest, probe: { ...probe, video: null } }]
+		])
+		await videoLibrary.loadProbeFacts()
+
+		expect(sdkApi.videoCatalogSetFacts.mock.calls[0]?.[0]).toMatchObject({
+			uuids: ["scope", "portrait", "uhd", "old", "audio"],
+			heights: [1080, 1080, 2160, 720, 0]
+		})
+	})
+
 	it("hands many stored facts over in parts, the screens refetching once after the last", async () => {
 		const rows = Array.from({ length: 9000 }, (_, index) => [`videos.v1.probe.p${String(index)}`, record(index, 1080)] as const)
 		const key = [...VIDEO_CATALOG_KEY_PREFIX, "home"]
@@ -310,5 +331,33 @@ describe("video library client", () => {
 		vi.useRealTimers()
 
 		expect([invalidated(byTitle), invalidated(byRuntime), invalidated(by4k), invalidated(home)]).toEqual([true, true, true, true])
+	})
+
+	it("walks each root once on Retry: the check that applying the configuration starts, no rescan after it", async () => {
+		setLibraryAccount("account")
+		queryClient.setQueryData(LIBRARY_CONFIG_QUERY_KEY, {
+			account: "account",
+			doc: emptyLibraryConfig(),
+			dirUuid: null,
+			headUuid: null,
+			watermark: null
+		} satisfies LibraryConfigState)
+
+		try {
+			sdkApi.videoIndexConfigure.mockResolvedValueOnce(true)
+			await videoLibrary.retry(["a", "b"])
+
+			expect(sdkApi.videoIndexCheck).toHaveBeenCalledTimes(1)
+			expect(sdkApi.listVideoRoot).not.toHaveBeenCalled()
+
+			// Their walks started just before the click: they are left to finish.
+			await videoLibrary.retry(["a", "b"])
+
+			expect(sdkApi.videoIndexCheck).toHaveBeenCalledTimes(1)
+			expect(sdkApi.listVideoRoot).not.toHaveBeenCalled()
+		} finally {
+			resetLibraryConfig()
+			queryClient.removeQueries({ queryKey: LIBRARY_CONFIG_QUERY_KEY })
+		}
 	})
 })

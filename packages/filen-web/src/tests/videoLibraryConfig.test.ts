@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
 	LIBRARY_CONFIG_FILE_NAME,
+	activeLibraryOverrides,
 	activeLibraryRoots,
 	emptyLibraryConfig,
+	withLibraryOverride,
 	withLibraryRoot,
+	withoutLibraryRoot,
 	type LibraryConfigDoc
 } from "@filen/shared/videos"
 import type { Dir, File, FileVersion } from "@filen/sdk-rs"
@@ -126,6 +129,51 @@ describe("library config", () => {
 		expect(activeLibraryRoots(remoteDoc()).map(root => root.dirUuid)).toEqual(["root"])
 		expect(saved.headUuid).toBe(head()?.uuid)
 		expect(libraryConfigNeedsRead()).toBe(false)
+	})
+
+	it("an edit after a cached open wins over stamps from a device whose clock runs ahead", async () => {
+		const ahead = Date.now() + 5 * 60_000
+		const stamp = { t: ahead * 1000, d: "z" }
+
+		put(
+			encode(
+				withLibraryOverride({
+					doc: withLibraryRoot({ doc: emptyLibraryConfig(), dirUuid: "root", type: "auto", enabled: true, stamp, now: ahead }),
+					key: "movie",
+					override: { title: "Old" },
+					stamp,
+					at: ahead
+				})
+			)
+		)
+
+		const read = await ensureLibraryConfig(eventId)
+
+		// The next page load: the cached copy, nothing changed in the drive since.
+		resetLibraryConfig()
+		setLibraryAccount(ACCOUNT)
+		queryClient.setQueryData(LIBRARY_CONFIG_QUERY_KEY, read)
+		sdkApi.downloadFileBytes.mockClear()
+		await ensureLibraryConfig(eventId)
+
+		expect(sdkApi.downloadFileBytes).not.toHaveBeenCalled()
+
+		await updateLibraryConfig((doc, edit) =>
+			withLibraryOverride({
+				doc: withLibraryRoot({ doc, dirUuid: "root", type: "auto", enabled: false, stamp: edit, now: Date.now() }),
+				key: "movie",
+				override: { title: "New" },
+				stamp: edit,
+				at: Date.now()
+			})
+		)
+
+		expect(activeLibraryRoots(remoteDoc()).map(root => root.enabled)).toEqual([false])
+		expect(activeLibraryOverrides(remoteDoc())["movie"]).toMatchObject({ title: "New" })
+
+		await updateLibraryConfig((doc, edit) => withoutLibraryRoot({ doc, dirUuid: "root", stamp: edit, at: Date.now() }))
+
+		expect(activeLibraryRoots(remoteDoc())).toEqual([])
 	})
 
 	it("an own echo arriving after the upload resolves is not a remote change either", async () => {

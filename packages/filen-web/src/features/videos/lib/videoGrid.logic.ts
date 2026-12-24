@@ -56,6 +56,7 @@ export function inGridSource(title: VideoTitleView, source: GridSource): boolean
 // What a probe told of a file, where the name said nothing.
 export interface ProbeFacts {
 	durationSec: number | null
+	// The picture's nominal height (nominalHeight), 0 when unknown.
 	height: number
 }
 
@@ -92,6 +93,23 @@ export function titleHeight(title: VideoTitleView, facts: ReadonlyMap<string, Pr
 	const probed = primaryFacts(title, facts)?.height ?? 0
 
 	return probed > 0 ? probed : null
+}
+
+// The height a probed picture goes by: 1080 for a 1920x800 scope film or a 1080x1920 portrait clip, whose own height
+// says nothing of its resolution. In qualityOf's buckets; 0 when the size is unknown, a missing side left to the other.
+export function nominalHeight({ w, h }: { w: number; h: number }): number {
+	const long = Math.max(w, h)
+	const short = w > 0 ? Math.min(w, h) : h
+
+	if (long >= 3200 || short >= 1440) {
+		return 2160
+	}
+
+	if (long >= 1800 || short >= 1000) {
+		return 1080
+	}
+
+	return long >= 1200 || short >= 700 ? 720 : short
 }
 
 export function qualityOf(height: number): Exclude<GridQuality, "all"> {

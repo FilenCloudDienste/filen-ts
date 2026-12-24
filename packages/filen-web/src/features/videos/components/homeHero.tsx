@@ -9,7 +9,7 @@ import type { ProbeRecord } from "@/features/videos/lib/probeService.logic"
 import type { HeroModel } from "@/features/videos/lib/homeRows.logic"
 import { neutralTone } from "@/features/videos/lib/videoCard.logic"
 import { ArtImage } from "@/features/videos/components/videoCard"
-import { qualityLabel } from "@/features/videos/lib/videoGrid.logic"
+import { nominalHeight, qualityLabel } from "@/features/videos/lib/videoGrid.logic"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { formatClockTime } from "@/lib/formatDate"
 import { useNowMinute } from "@/lib/useNowMinute"
@@ -74,8 +74,11 @@ export function HomeHero({ hero, onShown }: { hero: HeroModel; onShown: (titleId
 	}, [onShown, titleId])
 
 	const resumeSec = card?.resumeSec ?? 0
-	const duration = probe?.durationSec ?? null
-	const height = title.height > 0 ? title.height : (probe?.video?.h ?? 0)
+	const progress = card?.progress ?? 0
+	// A resume point's own total, which covers every file of a movie in several; the probe reads the first one's.
+	const duration = resumeSec > 0 && progress > 0 ? resumeSec / progress : (probe?.durationSec ?? null)
+	const video = probe?.video ?? null
+	const height = title.height > 0 ? title.height : video === null ? 0 : nominalHeight(video)
 	const channels = probe?.audio.find(track => track.def)?.ch ?? probe?.audio[0]?.ch ?? null
 	const meta: string[] = []
 
@@ -99,7 +102,7 @@ export function HomeHero({ hero, onShown }: { hero: HeroModel; onShown: (titleId
 		meta.push(quality)
 	}
 
-	if (probe?.video?.transfer === "pq" || probe?.video?.transfer === "hlg") {
+	if (video?.transfer === "pq" || video?.transfer === "hlg") {
 		meta.push(t("videosHomeHdr"))
 	}
 

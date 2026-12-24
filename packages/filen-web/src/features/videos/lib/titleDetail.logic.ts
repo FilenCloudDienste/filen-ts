@@ -8,7 +8,7 @@ import {
 	type VideoProbe
 } from "@filen/shared/videos"
 import type { TFunction } from "i18next"
-import { qualityLabel } from "@/features/videos/lib/videoGrid.logic"
+import { nominalHeight, qualityLabel } from "@/features/videos/lib/videoGrid.logic"
 import type {
 	VideoExtraView,
 	VideoHomeItem,
@@ -83,7 +83,8 @@ export function detailSlots({
 	const badges: string[] = []
 
 	if (probe !== null) {
-		const quality = qualityLabel(probe.video?.h ?? height)
+		const probedHeight = probe.video === null ? 0 : nominalHeight(probe.video)
+		const quality = qualityLabel(probedHeight > 0 ? probedHeight : height)
 
 		if (quality.length > 0) {
 			badges.push(quality)
@@ -388,7 +389,8 @@ function homeItem(
 					size: first.file.size,
 					label: version.label,
 					unsupported: first.unsupported,
-					folder: ""
+					folder: "",
+					...(version.parts.length > 1 ? { stacked: true } : {})
 				}
 			]
 }

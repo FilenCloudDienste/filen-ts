@@ -32,7 +32,7 @@ import type { ArtFile } from "@/features/videos/lib/artwork"
 import type { ArtCandidate } from "@/features/videos/lib/artwork.logic"
 import type { ArtSlotCode } from "@/features/videos/lib/artStore.logic"
 import type { VideoKindCounts } from "@/features/videos/lib/libraryView.logic"
-import { needsProbeFacts } from "@/features/videos/lib/videoGrid.logic"
+import { needsProbeFacts, nominalHeight, type ProbeFacts } from "@/features/videos/lib/videoGrid.logic"
 import { PROBE_KV_PREFIX, type ProbeRecord } from "@/features/videos/lib/probeService.logic"
 import { probeService } from "@/features/videos/lib/probeService"
 import { holdRecordStores } from "@/features/videos/lib/recordStore.logic"
@@ -107,16 +107,18 @@ export interface VideoArtCandidates {
 // The watch-state records last handed to the worker, by key.
 type SentWatch = Readonly<Record<string, ItemRec>>
 
-// The two fields of a stored probe record the facts read: validating whole records (tracks, chapters) would cost
+// The fields of a stored probe record the facts read: validating whole records (tracks, chapters) would cost
 // most of a 20k-record load.
 const probeFactsSchema = type({
-	probe: type({ v: "1", durationSec: "number | null", video: type({ h: "number" }).or("null") }).or("null")
+	probe: type({ v: "1", durationSec: "number | null", video: type({ "w?": "number", h: "number" }).or("null") }).or("null")
 })
 
-function factsOf(record: Pick<ProbeRecord, "probe"> | typeof probeFactsSchema.infer): { durationSec: number | null; height: number } {
+function factsOf(record: Pick<ProbeRecord, "probe"> | typeof probeFactsSchema.infer): ProbeFacts {
+	const video = record.probe?.video ?? null
+
 	return {
 		durationSec: record.probe?.durationSec ?? null,
-		height: record.probe?.video?.h ?? 0
+		height: video === null ? 0 : nominalHeight({ w: video.w ?? 0, h: video.h })
 	}
 }
 
@@ -504,17 +506,19 @@ class VideoLibraryClient {
 	}
 
 	// Roots whose scan never started (applying the configuration or the first check failed): the configuration is
-	// applied again and they are walked now.
+	// applied again, and the check that starts walks them now. A walk already under way is left to finish.
 	public async retry(rootUuids: readonly string[]): Promise<void> {
 		const config = cachedLibraryConfig()
 
-		if (config !== undefined) {
-			await (
-				await this.configure(config.doc)
-			).scanned
+		if (config === undefined) {
+			await Promise.all(rootUuids.map(uuid => this.rescan(uuid)))
+
+			return
 		}
 
-		await Promise.all(rootUuids.map(uuid => this.rescan(uuid)))
+		await (
+			await this.configure(config.doc)
+		).scanned
 	}
 
 	// Stops showing a root's scan; the index keeps what it had.

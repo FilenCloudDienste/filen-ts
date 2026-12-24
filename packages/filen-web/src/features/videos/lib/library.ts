@@ -469,6 +469,8 @@ export function updateLibraryConfig(edit: (doc: LibraryConfigDoc, stamp: Stamp) 
 		const current = libraryConfigNeedsRead() || known === undefined ? await readAndReconcile(currentTo) : known
 
 		lastRemote ??= current.doc
+		// A cached document was never observed by this session's clock, and may hold stamps ahead of it.
+		observe(current.doc)
 
 		const next = edit(current.doc, nextStamp())
 

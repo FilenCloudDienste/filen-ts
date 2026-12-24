@@ -9,9 +9,10 @@ export const SEARCH_DEBOUNCE_MS = 50
 export const SEARCH_GROUP_LIMIT = 48
 
 const MARKS = /\p{M}+/gu
-const SEPARATORS = /[^\p{L}\p{N}]+/u
+// A run of letters and digits, kept whole across an apostrophe inside it.
+const WORDS = /[\p{L}\p{N}]+(?:'[\p{L}\p{N}]+)*/gu
 
-// Letters NFKD leaves whole, spelled the way a keyboard without them would type them.
+// Letters and apostrophes NFKD leaves whole, spelled the way a keyboard without them would type them.
 const FOLDS: Readonly<Record<string, string>> = {
 	ø: "o",
 	ß: "ss",
@@ -23,7 +24,9 @@ const FOLDS: Readonly<Record<string, string>> = {
 	þ: "th",
 	ı: "i",
 	ħ: "h",
-	ŧ: "t"
+	ŧ: "t",
+	"\u2019": "'",
+	"\u02bc": "'"
 }
 const FOLDED = new RegExp(`[${Object.keys(FOLDS).join("")}]`, "gu")
 
@@ -36,12 +39,20 @@ export function normalizeSearchText(text: string): string {
 		.replace(FOLDED, letter => FOLDS[letter] ?? letter)
 }
 
-export function searchTokens(text: string): string[] {
-	return splitTokens(normalizeSearchText(text))
+// The ways a word may be written, each as its tokens: whole and, with an apostrophe inside, without it ("oceans" for
+// "ocean's") or split at it ("l avventura" for "l'avventura"). A title holds the tokens of all of them; a query's word
+// matches when every token of one of them does.
+type WordSpellings = readonly [readonly [string], ...(readonly string[])[]]
+
+function wordSpellings(text: string): WordSpellings[] {
+	return (normalizeSearchText(text).match(WORDS) ?? []).map(word =>
+		word.includes("'") ? [[word.replaceAll("'", "")], word.split("'")] : [[word]]
+	)
 }
 
-function splitTokens(normalized: string): string[] {
-	return normalized.split(SEPARATORS).filter(token => token.length > 0)
+// The words as single tokens, an apostrophe inside one left out: what names and whole queries are compared as.
+function joinedTokens(words: readonly WordSpellings[]): string {
+	return words.map(([[joined]]) => joined).join(" ")
 }
 
 // Scripts written without spaces between words: one token is a whole phrase there.
@@ -51,10 +62,9 @@ const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script
 // each of them and right after each of them, so a query word from the middle of "千と千尋の神隠し" or "報告書Archive"
 // still starts one. Folded like the query (normalizeSearchText) before the script test and the split.
 function indexTokens(text: string): string[] {
-	const normalized = normalizeSearchText(text)
-	const tokens = splitTokens(normalized)
+	const tokens = wordSpellings(text).flat(2)
 
-	if (!UNSPACED.test(normalized)) {
+	if (!tokens.some(token => UNSPACED.test(token))) {
 		return tokens
 	}
 
@@ -182,7 +192,7 @@ export function* buildVideoSearchIndexSteps({
 			group: title.kind === "movie" ? "movies" : title.kind === "series" ? "shows" : "other",
 			title,
 			item: null,
-			name: searchTokens(title.title).join(" ")
+			name: joinedTokens(wordSpellings(title.title))
 		})
 	}
 
@@ -220,7 +230,7 @@ export function* buildVideoSearchIndexSteps({
 			group: "episodes",
 			title,
 			item,
-			name: searchTokens(item.episodeTitle).join(" ")
+			name: joinedTokens(wordSpellings(item.episodeTitle))
 		}
 
 		byGroup.set(item.group, entry)
@@ -274,6 +284,24 @@ function prefixMatches(index: VideoSearchIndex, prefix: string): Set<number> {
 	return out
 }
 
+function intersection(a: ReadonlySet<number>, b: ReadonlySet<number>): Set<number> {
+	return new Set([...a].filter(entry => b.has(entry)))
+}
+
+// Entries a query's word matches in any of its spellings.
+function wordMatches(index: VideoSearchIndex, word: WordSpellings): Set<number> {
+	const [[joined], ...split] = word
+	const out = prefixMatches(index, joined)
+
+	for (const tokens of split) {
+		for (const entry of tokens.map(token => prefixMatches(index, token)).reduce(intersection)) {
+			out.add(entry)
+		}
+	}
+
+	return out
+}
+
 export interface SearchResultGroup {
 	kind: SearchGroupKind
 	results: { title: VideoTitleView; item: VideoHomeItem | null }[]
@@ -282,7 +310,7 @@ export interface SearchResultGroup {
 
 const GROUP_ORDER: readonly SearchGroupKind[] = ["movies", "shows", "episodes", "other"]
 
-// Every query token must start a token of the entry (in unspaced scripts, a suffix of one: indexTokens). Names the
+// Every query word must start a token of the entry (in unspaced scripts, a suffix of one: indexTokens). Names the
 // whole query starts rank first, then by name.
 export function searchVideos({
 	index,
@@ -293,27 +321,25 @@ export function searchVideos({
 	query: string
 	limit?: number
 }): SearchResultGroup[] {
-	const tokens = searchTokens(query)
+	const words = wordSpellings(query)
+	// Longest word first: usually the narrowest set to intersect the others with.
+	const [first, ...rest] = [...words].sort(([[a]], [[b]]) => b.length - a.length)
 
-	if (tokens.length === 0) {
+	if (first === undefined) {
 		return []
 	}
 
-	// Longest token first: usually the narrowest set to intersect the others with.
-	const [first, ...rest] = [...tokens].sort((a, b) => b.length - a.length)
-	let matched = prefixMatches(index, first ?? "")
+	let matched = wordMatches(index, first)
 
-	for (const token of rest) {
-		const found = prefixMatches(index, token)
-
-		matched = new Set([...matched].filter(entry => found.has(entry)))
+	for (const word of rest) {
+		matched = intersection(matched, wordMatches(index, word))
 
 		if (matched.size === 0) {
 			return []
 		}
 	}
 
-	const whole = tokens.join(" ")
+	const whole = joinedTokens(words)
 	const groups = new Map<SearchGroupKind, SearchEntry[]>()
 
 	for (const position of matched) {
@@ -365,7 +391,7 @@ export function titleSearchTokens(titles: readonly VideoTitleView[]): Map<string
 	return new Map(titles.map(title => [title.id, indexTokens(`${title.title} ${title.year > 0 ? String(title.year) : ""}`)]))
 }
 
-// The titles every query token starts a token (or indexed suffix) of, in their order.
+// The titles every query word starts a token (or indexed suffix) of, in their order.
 export function filterTitlesByQuery({
 	titles,
 	query,
@@ -375,7 +401,7 @@ export function filterTitlesByQuery({
 	query: string
 	tokens: ReadonlyMap<string, readonly string[]>
 }): VideoTitleView[] {
-	const wanted = searchTokens(query)
+	const wanted = wordSpellings(query)
 
 	if (wanted.length === 0) {
 		return [...titles]
@@ -384,6 +410,6 @@ export function filterTitlesByQuery({
 	return titles.filter(title => {
 		const own = tokens.get(title.id) ?? []
 
-		return wanted.every(prefix => own.some(token => token.startsWith(prefix)))
+		return wanted.every(word => word.some(prefixes => prefixes.every(prefix => own.some(token => token.startsWith(prefix)))))
 	})
 }

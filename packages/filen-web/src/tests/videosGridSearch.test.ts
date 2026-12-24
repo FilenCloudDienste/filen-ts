@@ -7,6 +7,8 @@ import {
 	gridPrefsSchema,
 	gridView,
 	needsProbeFacts,
+	nominalHeight,
+	qualityLabel,
 	qualityOf,
 	inGridSource,
 	type GridPrefs,
@@ -85,6 +87,29 @@ describe("library grid sort and filters", () => {
 		expect(ids(view("720").titles)).toEqual(["Arrival"])
 		expect(view("sd").coverage).toEqual({ kind: "quality", known: 3, total: 3 })
 		expect(qualityOf(576)).toBe("sd")
+	})
+
+	it.each([
+		[1920, 1080, "1080p"],
+		[1920, 800, "1080p"],
+		[1440, 1080, "1080p"],
+		[1080, 1920, "1080p"],
+		[2560, 1080, "1080p"],
+		[1280, 534, "720p"],
+		[960, 720, "720p"],
+		[720, 1280, "720p"],
+		[3840, 1608, "4K"],
+		[2560, 1440, "4K"],
+		[1024, 576, ""],
+		[0, 1080, "1080p"],
+		[1920, 0, "1080p"],
+		[0, 0, ""]
+	])("names a %ix%i picture %j", (w, h, label) => {
+		expect(qualityLabel(nominalHeight({ w, h }))).toBe(label)
+	})
+
+	it("keeps an unknown picture size unknown", () => {
+		expect(nominalHeight({ w: 0, h: 0 })).toBe(0)
 	})
 
 	it("filters by watch state and directory", () => {
@@ -210,6 +235,63 @@ describe("library search", () => {
 		expect(found("rchive")).toEqual([])
 		expect(ids(filterTitlesByQuery({ titles, query: "神隠し", tokens: titleSearchTokens(titles) }))).toEqual(["千と千尋の神隠し"])
 		expect(ids(filterTitlesByQuery({ titles, query: "書archive", tokens: titleSearchTokens(titles) }))).toEqual(["報告書Archive"])
+	})
+
+	it("finds a title whichever way its apostrophe is written, left out or split", () => {
+		const titles = [
+			title("Schindler's List"),
+			title("Oceans Eleven"),
+			title("Ocean\u2019s Twelve"),
+			title("Ocean\u02bcs Thirteen"),
+			title("L'avventura"),
+			title("L Atalante"),
+			title("Don t Look Up"),
+			title("Rock 'n' Roll"),
+			title("Lost Highway")
+		]
+		const index = buildVideoSearchIndex({ titles, items: [] })
+		const tokens = titleSearchTokens(titles)
+		const found = (query: string) => {
+			const page = searchVideos({ index, query }).flatMap(group => group.results.map(result => result.title.id))
+
+			expect(ids(filterTitlesByQuery({ titles, query, tokens })).sort()).toEqual([...page].sort())
+
+			return page
+		}
+
+		for (const query of [
+			"schindlers list",
+			"schindler's list",
+			"schindler\u2019s list",
+			"schindler s list",
+			"schindler",
+			"schindler'"
+		]) {
+			expect(found(query)).toEqual(["Schindler's List"])
+		}
+
+		expect(found("ocean's eleven")).toEqual(["Oceans Eleven"])
+		expect(found("ocean\u02bcs eleven")).toEqual(["Oceans Eleven"])
+		expect(found("oceans twelve")).toEqual(["Ocean\u2019s Twelve"])
+		expect(found("ocean's thirteen")).toEqual(["Ocean\u02bcs Thirteen"])
+		expect(found("lavventura")).toEqual(["L'avventura"])
+		expect(found("avventura")).toEqual(["L'avventura"])
+		expect(found("l'atalante")).toEqual(["L Atalante"])
+		expect(found("don't look up")).toEqual(["Don t Look Up"])
+		expect(found("rock'n'roll")).toEqual(["Rock 'n' Roll"])
+		// Every part has to match, not just one.
+		expect(found("lost's")).toEqual([])
+	})
+
+	it("ranks a whole-query match first with or without the apostrophe, and keeps unspaced-script suffixes", () => {
+		const titles = [title("Eleven Oceans"), title("Ocean's Eleven"), title("千尋's 神隠し")]
+		const index = buildVideoSearchIndex({ titles, items: [] })
+		const found = (query: string) => searchVideos({ index, query })[0]?.results.map(result => result.title.id)
+
+		expect(found("oceans eleven")).toEqual(["Ocean's Eleven", "Eleven Oceans"])
+		expect(found("ocean's eleven")).toEqual(["Ocean's Eleven", "Eleven Oceans"])
+		expect(found("尋")).toEqual(["千尋's 神隠し"])
+		expect(found("尋s")).toEqual(["千尋's 神隠し"])
 	})
 
 	it("needs every token and finds nothing for an empty query", () => {

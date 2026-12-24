@@ -21,7 +21,7 @@ vi.mock("@/lib/storage/adapter", () => ({
 import { defaultAudioIndex } from "@/features/videos/lib/player/audioChoice.logic"
 import { resolveSubtitleChoice, type PlayerSubtitleTrack } from "@/features/videos/lib/player/subtitles.logic"
 import { NFO_MAX_BYTES, readNfo } from "@/features/videos/lib/nfoReader"
-import { countedSeasons, detailHeaderMode, seasonLayout, timeLeftText } from "@/features/videos/lib/titleDetail.logic"
+import { countedSeasons, detailHeaderMode, detailSlots, seasonLayout, timeLeftText } from "@/features/videos/lib/titleDetail.logic"
 import { artCandidates, probeLandscapeCover } from "@/features/videos/lib/artwork.logic"
 import type { VideoSeasonView } from "@/workers/videoIndex/view.logic"
 import { title } from "@/tests/support/videoHome"
@@ -39,6 +39,23 @@ afterEach(() => {
 })
 
 describe("title page", () => {
+	it.each([
+		// A scope film named 1080p, a cropped 720p and a portrait clip.
+		[1920, 800, 1080, ["1080p"]],
+		[1280, 534, 0, ["720p"]],
+		[1080, 1920, 0, ["1080p"]],
+		[3840, 1608, 0, ["4K"]],
+		// The probe found the track but not its size: what the name says.
+		[0, 0, 1080, ["1080p"]]
+	])("badges a %ix%i picture (name height %i) by its nominal height", (w, h, height, badges) => {
+		const probe = { durationSec: null, video: { w, h, transfer: "sdr" }, audio: [], subs: [] } as unknown as VideoProbe
+
+		expect(detailSlots({ probe, part: null, height, nfoRuntimeMinutes: null, resumeSec: 0, now: 0 }).badges).toEqual({
+			state: "ready",
+			value: badges
+		})
+	})
+
 	it("starts on the audio track the player would: a natively playable track over a default one needing conversion", () => {
 		const probe = { audio: [audio("ac3", "eng", true), audio("aac", "eng", false)] }
 
