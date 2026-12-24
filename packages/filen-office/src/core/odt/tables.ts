@@ -32,6 +32,9 @@ function insertPageBreak(markup: string): string {
 	const contentStart = at + "<w:p>".length
 
 	if (pPr === contentStart) {
+		// It breaks the page itself.
+		if (markup.slice(pPr, markup.indexOf("</w:pPr>", pPr)).includes("<w:pageBreakBefore/>")) return markup
+
 		const styleEnd = markup.startsWith("<w:pStyle", pPr + 7) ? markup.indexOf("/>", pPr) + 2 : pPr + 7
 
 		return `${markup.slice(0, styleEnd)}<w:pageBreakBefore/>${markup.slice(styleEnd)}`

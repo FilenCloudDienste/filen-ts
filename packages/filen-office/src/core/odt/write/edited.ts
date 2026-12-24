@@ -4,6 +4,7 @@ import { capBefore, isAttachedCap } from "../dropCap"
 import { OdtWriteRefusal } from "./emit"
 import {
 	canonicalElement,
+	childNamed,
 	DEFAULT_NOTES,
 	DEFAULT_NUMBERING,
 	noteNumberingOf,
@@ -32,6 +33,8 @@ export const IGNORED_PARTS = new Set([
 const STORY_PART = /^word\/(header|footer)\d+\.xml$|^word\/_rels\/(header|footer)\d+\.xml\.rels$/u
 const MEDIA_FOLDER = "word/media/"
 const NOTE_PARTS = new Set(["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"])
+// Their links and pictures: read with them (partRelationships).
+const NOTE_RELS = new Set([...NOTE_PARTS].map(relsPartOf))
 // Parts of comments' threads, states and durable ids: removed with the last comment.
 const COMMENT_PARTS = new Set(["word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"])
 
@@ -99,8 +102,38 @@ function blocksOf(document: XmlDocument, container: number): { blocks: number[];
 	return { blocks, section }
 }
 
-export function relationshipsOf(bytes: Uint8Array | undefined): Map<string, { target: string; external: boolean; type: string }> {
-	const out = new Map<string, { target: string; external: boolean; type: string }>()
+export type Relationships = Map<string, { target: string; external: boolean; type: string }>
+
+export function relsPartOf(part: string): string {
+	return part.replace(/^word\//u, "word/_rels/") + ".rels"
+}
+
+// The relationships of each part (by its name): its own over the document's, where the translation keeps every part's
+// (an edit's new link or picture in a header or note is in that part's own). `partOf`: a part's bytes.
+export function partRelationships(
+	document: Relationships,
+	partOf: (name: string) => Uint8Array | undefined
+): (part: string | undefined) => Relationships {
+	const byPart = new Map<string, Relationships>()
+
+	return part => {
+		if (part === undefined || part === BODY_PART) return document
+
+		let known = byPart.get(part)
+
+		if (known === undefined) {
+			const own = partOf(relsPartOf(part))
+
+			known = own === undefined ? document : new Map([...document, ...relationshipsOf(own)])
+			byPart.set(part, known)
+		}
+
+		return known
+	}
+}
+
+export function relationshipsOf(bytes: Uint8Array | undefined): Relationships {
+	const out: Relationships = new Map()
 
 	if (bytes === undefined) return out
 
@@ -116,6 +149,13 @@ export function relationshipsOf(bytes: Uint8Array | undefined): Map<string, { ta
 	}
 
 	return out
+}
+
+// The section breaks among a body's blocks.
+function endsSection(document: XmlDocument, block: number): boolean {
+	const pPr = document.localName(block) === "p" ? childNamed(document, block, "pPr") : -1
+
+	return pPr >= 0 && childNamed(document, pPr, "sectPr") >= 0
 }
 
 // An on/off property of settings (CT_OnOff: no w:val is on).
@@ -273,6 +313,9 @@ export interface WriteMode {
 	readonly prove: boolean
 	// Units rewritten though their blocks are unchanged (a reading that differed).
 	readonly forced: ReadonlySet<number>
+	// The numbered lists in the cells of an edited table are written anew, edited or not, and no kept list's start tag is
+	// changed: for a save that did not read back otherwise.
+	readonly plainLists: boolean
 }
 
 export interface WriteResult {
@@ -284,6 +327,8 @@ export interface WriteResult {
 	// Units that could not be written (Gate 1 only), with why; single blocks likewise.
 	readonly failed: Map<number, string>
 	readonly failedBlocks: Map<number, string>
+	// And paragraphs in table cells, by translated node.
+	readonly failedParagraphs: Map<number, string>
 	readonly pictures: ReadonlyMap<string, Uint8Array>
 	readonly pictureParts: ReadonlyMap<string, string>
 	readonly contentChanged: boolean
@@ -298,8 +343,9 @@ export class EditedDocument {
 	readonly eBlocks: number[]
 	readonly tSection: number
 	readonly eSection: number
-	readonly tRels: Map<string, { target: string; external: boolean; type: string }>
-	readonly eRels: Map<string, { target: string; external: boolean; type: string }>
+	readonly tRels: Relationships
+	readonly eRels: Relationships
+	private readonly ePartRels: (part: string | undefined) => Relationships
 	readonly dirtyNotes = new Set<string>()
 	readonly dirtyComments = new Set<string>()
 	readonly eNotes: Record<"footnote" | "endnote", Map<string, { node: number; bytes: Uint8Array }>>
@@ -313,8 +359,15 @@ export class EditedDocument {
 	readonly changedStyles = new Map<string, { before: number; after: number }>()
 	// Edited blocks written though their bytes are as they were (a paragraph a section now starts at).
 	readonly forced = new Set<number>()
+	// Those of them a bookmark started before them starts at now.
+	readonly bookmarked = new Set<number>()
 	// Edited paragraphs that start a page style (a new section): the master page to name, "" for none.
 	readonly masters = new Map<number, string>()
+	// Those that restart the page numbering there (style:page-number): the number, or "auto" for none.
+	readonly pageNumbers = new Map<number, string>()
+	// Translated blocks that started a section the edit joined to the one before (its break removed): the edited block
+	// written from one starts no page style for it (OdtWrite.unstart); whether it restarted the page numbering.
+	readonly unstarted = new Map<number, boolean>()
 	// The meaning of the edited body (verify's, kept across writes).
 	expected: { blocks: string[]; sections: string[] } | undefined
 	// The edit switched tracking changes on (or off); undefined when it left it.
@@ -334,6 +387,11 @@ export class EditedDocument {
 		this.eIndexes ??= new Map(this.eBlocks.map((node, k) => [node, k]))
 
 		return this.eIndexes.get(block) ?? -1
+	}
+
+	// The relationships of the edited part `document` is.
+	relsOf(document: XmlDocument): Relationships {
+		return this.ePartRels(this.plan.editedName(document))
 	}
 
 	tIndex(block: number): number {
@@ -372,7 +430,10 @@ export class EditedDocument {
 
 			if (local === "bookmarkStart") started = true
 			else if (local === "p" || local === "tbl") {
-				if (started) this.forced.add(child)
+				if (started) {
+					this.forced.add(child)
+					this.bookmarked.add(child)
+				}
 
 				started = false
 			}
@@ -380,6 +441,7 @@ export class EditedDocument {
 
 		this.tRels = relationshipsOf(plan.translation.parts.get(RELS_PART) as Uint8Array | undefined)
 		this.eRels = relationshipsOf(plan.edits.parts.get(RELS_PART) ?? (plan.translation.parts.get(RELS_PART) as Uint8Array | undefined))
+		this.ePartRels = partRelationships(this.eRels, name => plan.editedPart(name))
 		this.checkParts()
 		this.checkNotes()
 
@@ -431,9 +493,14 @@ export class EditedDocument {
 	private checkParts(): void {
 		const plan = this.plan
 
+		// A header's or footer's part goes with the last section showing it, where a section was joined to another (one may
+		// have been added since): the proof tells what each still shows.
+		const broken = this.tBlocks.some(block => endsSection(this.tBody, block))
+
 		// A picture's part goes with its last drawing: the package's entry likewise (releasedPictures).
 		for (const name of plan.edits.removed ?? []) {
-			if (!NOTE_PARTS.has(name) && !COMMENT_PARTS.has(name) && !name.startsWith(MEDIA_FOLDER))
+			if (broken && STORY_PART.test(name)) continue
+			if (!NOTE_PARTS.has(name) && !NOTE_RELS.has(name) && !COMMENT_PARTS.has(name) && !name.startsWith(MEDIA_FOLDER))
 				throw new OdtWriteRefusal("part", `the edit removed ${name}`)
 		}
 
@@ -444,7 +511,7 @@ export class EditedDocument {
 
 			if (before instanceof Uint8Array && equalBytes(before, bytes)) continue
 
-			if (STORY_PART.test(name) || name.startsWith(MEDIA_FOLDER)) continue
+			if (STORY_PART.test(name) || NOTE_RELS.has(name) || name.startsWith(MEDIA_FOLDER)) continue
 			if (name === "word/styles.xml") this.checkStyles()
 			else if (name === "word/numbering.xml") this.checkNumbering()
 			else if (name === "word/settings.xml") this.checkSettings()

@@ -206,8 +206,9 @@ export function runChildText(document: XmlDocument, at: number): string {
 	}
 }
 
-// The characters of a WordprocessingML paragraph as the ODT writer walks it (OdfEmitter.content and run).
-export function wmlText(document: XmlDocument, paragraph: number): string {
+// The characters of a WordprocessingML paragraph as the ODT writer walks it (OdfEmitter.content and run); `comments`:
+// one for each comment's start too.
+export function wmlText(document: XmlDocument, paragraph: number, comments = true): string {
 	let out = ""
 	const content = (node: number): void => {
 		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
@@ -219,8 +220,10 @@ export function wmlText(document: XmlDocument, paragraph: number): string {
 				case "ins":
 					content(at)
 					break
-				case "fldSimple":
 				case "commentRangeStart":
+					if (comments) out += OBJECT
+					break
+				case "fldSimple":
 				case "oMath":
 					out += OBJECT
 					break

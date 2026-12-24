@@ -1,5 +1,6 @@
 import { parseLength, type OdfListLevel, type OdfListStyle, type OdfStyleResolver, type OdfStyleSheet, type StyleScope } from "../odf/index"
 import { fontFamily, runProperties, type Attributes, type PropsSink } from "./props"
+import type { NumberingStyle } from "./types"
 import { esc, REL, twips } from "./wml"
 import { NUMBER_FORMATS } from "./numberFormats"
 import { LATIN_CAPITAL_SEQUENCE, LATIN_SMALL_SEQUENCE, libreOfficeFormat } from "../docx/numbering/libreoffice"
@@ -101,6 +102,8 @@ interface ListInstance {
 	num: number
 	// A bit per level (ilvl) whose restart at its start value no paragraph of this instance has numbered yet.
 	pending: number
+	// NumberingStyle.shared.
+	shared: boolean
 }
 
 // A level's text:start-value, a whole number of at least 0 (default 1).
@@ -118,7 +121,7 @@ export class Lists {
 	// Each w:abstractNum's level start values, by ilvl.
 	private readonly starts: number[][] = []
 	// Each w:num's list style (the outline style's name is "\u0000outline").
-	readonly numStyles = new Map<number, { readonly style: string; readonly scope: StyleScope }>()
+	readonly numStyles = new Map<number, NumberingStyle>()
 	// The last list opened, by its style (text:continue-numbering), and instances by xml:id (text:continue-list).
 	private last: { readonly key: string; readonly instance: ListInstance } | undefined
 	private readonly byId = new Map<string, ListInstance>()
@@ -167,6 +170,10 @@ export class Lists {
 		if (instance === undefined && continueList === undefined && continueNumbering && this.last?.key === key)
 			instance = this.last.instance
 		if (instance === undefined) instance = this.newInstance(list, style, scope, sink)
+		else if (!instance.shared && (instance.style !== style || instance.scope !== scope)) {
+			instance.shared = true
+			this.numStyles.set(instance.num, { style: instance.style, scope: instance.scope, shared: true })
+		}
 
 		this.last = { key, instance }
 
@@ -201,7 +208,7 @@ export class Lists {
 			instance.abstract,
 			`${this.overrides(instance.abstract, instance.pending & ((1 << ilvl) - 1))}<w:lvlOverride w:ilvl="${ilvl}"><w:startOverride w:val="${start}"/></w:lvlOverride>${this.overrides(instance.abstract, instance.pending & ~((2 << ilvl) - 1))}`
 		)
-		this.numStyles.set(instance.num, { style: instance.style, scope: instance.scope })
+		this.numStyles.set(instance.num, { style: instance.style, scope: instance.scope, shared: instance.shared })
 	}
 
 	// A numbered paragraph's w:numPr at `ilvl` of the instance.
@@ -240,9 +247,9 @@ export class Lists {
 		const pending = known === undefined ? 0 : ALL_LEVELS
 		const num = this.addNum(abstract, this.overrides(abstract, pending))
 
-		this.numStyles.set(num, { style, scope })
+		this.numStyles.set(num, { style, scope, shared: false })
 
-		return { style, scope, abstract, num, pending }
+		return { style, scope, abstract, num, pending, shared: false }
 	}
 
 	// Start overrides of the levels in `mask` at their start values.

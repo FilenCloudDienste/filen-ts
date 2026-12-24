@@ -30,6 +30,7 @@ import {
 } from "./meaning"
 import { mapText, OBJECT, runChildText, wmlText, type SourceText, type TextMapping } from "./sourceText"
 import { ByteKeyMap } from "./byteKeys"
+import type { CellSource } from "./cells"
 import { effectiveTable, gridSpan, type EffectiveTable } from "./tables"
 import { withoutTableSpacing, type SpacingShift } from "./tableSpacing"
 import { capBefore, isAttachedCap, isLoneCap, startsWithText, type DropCap } from "../dropCap"
@@ -565,17 +566,27 @@ export interface EmitContext {
 	// The ODF paragraph (character) style a style id names; undefined when the document has none by that id.
 	paragraphStyle(id: string): string | undefined
 	characterStyle(id: string): string | undefined
-	// Relationship targets of the part being written: a hyperlink's URL, a picture's package path.
-	hyperlink(id: string): string | undefined
+	// A hyperlink's URL, by its relationship id in the part `document` is.
+	hyperlink(id: string, document: XmlDocument): string | undefined
 	// A tracked change recorded in text:tracked-changes (Part 3 §5.5): its id.
 	change(kind: "insertion" | "deletion" | "format-change", author: string, date: string | undefined, deleted: string): string
 	// A new or changed drawing (a picture, a shape, a text box) as a frame or a custom shape (drawings.ts), `text`
 	// writing a text box's blocks; refuses what ODF cannot show as it does.
 	picture(document: XmlDocument, drawing: number, text: (blocks: readonly number[]) => string): string
+	// What a table cell written anew keeps of its source cell, and a table's name in the source.
+	cellSource?(document: XmlDocument, cell: number): CellSource | undefined
+	tableName?(document: XmlDocument, table: number): string | undefined
+	// For a drawing a frame anchored to the page shows, which stands before the paragraph's element and not in it:
+	// whether it stays as the source has it, and what takes its markup where not (undefined: any other drawing).
+	pageAnchor?(document: XmlDocument, drawing: number): { readonly kept: boolean; take(markup: string): void } | undefined
 	list(numId: string): ListTarget | undefined
 	// The master page a paragraph starts (a section break before it): its name, "" for none; undefined when the
 	// paragraph's own says.
 	masterOf(document: XmlDocument, paragraph: number): string | undefined
+	// Whether a paragraph style, or one it comes from, names a master page.
+	readonly namesMaster?: (style: string | undefined) => boolean
+	// The page number it restarts the numbering at with it, "auto" for none; undefined when its own says.
+	pageNumberOf?: (document: XmlDocument, paragraph: number) => string | undefined
 	// The indents a w:num's level gives (its definition's w:lvl pPr), and the value it restarts the level at
 	// (w:lvlOverride w:startOverride), which a new text:list may start at by itself; one that goes on (`continued`)
 	// does not.
@@ -597,6 +608,10 @@ export interface EmitContext {
 	precedingList?: (document: XmlDocument, paragraph: number) => string | undefined
 	// The w:num whose count a list starting at a paragraph of the body goes on with (undefined: none, or not the body's).
 	continuedList?: (document: XmlDocument, paragraph: number) => string | undefined
+	// Whether lists of other styles continue a w:num (text:continue-numbering may not then: lists.ts).
+	readonly sharedList?: (numId: string) => boolean
+	// Whether a list starting at a paragraph of the body says text:continue-numbering though it starts anew, as its source.
+	restatesList?: (document: XmlDocument, paragraph: number) => boolean
 	note(kind: "footnote" | "endnote", id: string): { readonly document: XmlDocument; readonly node: number } | undefined
 	comment(id: string): { readonly document: XmlDocument; readonly node: number } | undefined
 	// The atom key of a drawing, footnote or comment as the edited part has it.
@@ -829,7 +844,7 @@ function paragraphMarkup(paragraph: ReadonlyMap<string, string>, tabs: string, o
 }
 
 // A style element read from the source as markup; undefined when a name is in no namespace the writer declares.
-function elementMarkup(element: OdfElement): string | undefined {
+export function elementMarkup(element: OdfElement): string | undefined {
 	if (element.name.startsWith("{")) return undefined
 
 	let out = `<${element.name}`
@@ -1059,7 +1074,7 @@ export class OdfEmitter {
 				// what shows.
 				if (continued === undefined || from !== numbering.numId) this.fresh.set(numbering.numId, continued !== undefined)
 
-				out += `<text:list${this.context.declarations} text:style-name="${esc(numbering.target.style)}"${ListIds.markup(mark)}${continued ?? ""}>`
+				out += `<text:list${this.context.declarations} text:style-name="${esc(numbering.target.style)}"${ListIds.markup(mark)}${continued ?? (this.context.restatesList?.(document, node) === true ? ' text:continue-numbering="true"' : "")}>`
 				out += "<text:list-item><text:list>".repeat(depth - 1)
 				out += this.item(numbering.numId, numbering.ilvl)
 				list = { numId: numbering.numId, target: numbering.target, depth }
@@ -1115,11 +1130,15 @@ export class OdfEmitter {
 	// continued; otherwise text:continue-list names the list continued (§19.785), one this emitter wrote. Undefined where
 	// neither can.
 	private continuation(numId: string, preceding: string | undefined): string | undefined {
-		if (preceding === numId) return ' text:continue-numbering="true"'
+		const near = preceding === numId
+
+		if (near && this.context.sharedList?.(numId) !== true) return ' text:continue-numbering="true"'
 
 		const id = this.context.continuesLists ? this.listIdOf(numId) : undefined
 
-		return id === undefined ? undefined : ` text:continue-list="${esc(id)}"`
+		if (id !== undefined) return ` text:continue-list="${esc(id)}"`
+
+		return near ? ' text:continue-numbering="true"' : undefined
 	}
 
 	private numbering(document: XmlDocument, paragraph: number): { numId: string; ilvl: number; target: ListTarget } | undefined {
@@ -1196,10 +1215,17 @@ export class OdfEmitter {
 		// A paragraph starting a page style (its source style names a master page, Part 3 §19.501) keeps starting it.
 		const sourceStyle = source?.styleName === undefined ? undefined : context.sheet.style("paragraph", source.styleName, context.scope)
 		const capNode = capBefore(document, node)
+		const styleId = direct.get("pStyle")?.attributes.get("val")
 		const master =
 			(capNode >= 0 ? context.masterOf(document, capNode) : undefined) ??
 			context.masterOf(document, node) ??
-			(sourceStyle?.attributes.get("style:master-page-name") || undefined)
+			(sourceStyle?.attributes.get("style:master-page-name") || undefined) ??
+			// A new paragraph starts no page style, though its common style names one.
+			(source === undefined &&
+			context.namesMaster?.(styleId === undefined ? context.mapper.defaultParagraphStyle : context.paragraphStyle(styleId)) === true
+				? ""
+				: undefined)
+		const pageNumber = (capNode >= 0 ? context.pageNumberOf?.(document, capNode) : undefined) ?? context.pageNumberOf?.(document, node)
 		// A paragraph whose style's tab stops would show elsewhere (they count from another indent) takes a style of
 		// its own that keeps them in place.
 		const found =
@@ -1214,7 +1240,6 @@ export class OdfEmitter {
 		const cap = capNode
 		const dropCap = cap >= 0 ? this.dropCapOf(document, cap, node) : undefined
 		const shown = (styleName: string | undefined): DropCap | undefined => context.mapper.paragraph(styleName, context.scope).dropCap
-		const styleId = direct.get("pStyle")?.attributes.get("val")
 		const takes =
 			found?.styleName ??
 			source?.styleName ??
@@ -1261,7 +1286,8 @@ export class OdfEmitter {
 					mark,
 					source,
 					master,
-					override
+					override,
+					pageNumber
 				)
 
 				if (cacheKey !== undefined) {
@@ -1463,7 +1489,8 @@ export class OdfEmitter {
 		mark: Props,
 		source: ParagraphSource | undefined,
 		master?: string,
-		dropCap?: string
+		dropCap?: string,
+		pageNumber?: string
 	): { name: string; styling: ParagraphStyling } {
 		const context = this.context
 		const styleId = direct.get("pStyle")?.attributes.get("val")
@@ -1615,8 +1642,11 @@ export class OdfEmitter {
 
 		if (parent !== undefined) attributes.set("style:parent-style-name", parent)
 
-		if (master === "") attributes.delete("style:master-page-name")
+		// None: said so where a style it comes from names one.
+		if (master === "" && context.namesMaster?.(parent) !== true) attributes.delete("style:master-page-name")
 		else if (master !== undefined) attributes.set("style:master-page-name", master)
+
+		if (pageNumber !== undefined) paragraph.set("style:page-number", pageNumber)
 
 		for (const [name, value] of paragraphText) {
 			if (value === undefined) text.delete(name)
@@ -1758,7 +1788,7 @@ export class OdfEmitter {
 
 					const id = document.attribute(at, "r:id")
 					const anchor = document.attribute(at, "w:anchor")
-					const href = id !== undefined ? this.context.hyperlink(id) : anchor !== undefined ? `#${anchor}` : undefined
+					const href = id !== undefined ? this.context.hyperlink(id, document) : anchor !== undefined ? `#${anchor}` : undefined
 
 					if (href === undefined) this.refuse("link", "a link without a target")
 
@@ -2496,6 +2526,19 @@ export class OdfEmitter {
 					state.trimLeading = false
 					break
 				case "drawing": {
+					const anchor = this.context.pageAnchor?.(document, at)
+
+					if (anchor !== undefined) {
+						state.offset++
+
+						if (!anchor.kept)
+							anchor.take(
+								this.textBox(document, at) ?? this.context.picture(document, at, blocks => this.blocks(document, blocks))
+							)
+
+						break
+					}
+
 					const atom = this.context.atoms.take(this.context.drawingKey(document, at))
 
 					// Inside the run's span: a frame in a span takes its text properties (Part 3 §6.1.7).
@@ -2984,13 +3027,17 @@ export class OdfEmitter {
 
 		// A table that starts a page style (a section break before it).
 		const master = context.masterOf(document, table)
+		const pageNumber = context.pageNumberOf?.(document, table)
+
+		if (pageNumber !== undefined) properties += ` style:page-number="${esc(pageNumber)}"`
+
 		const tableStyle = context.registry.style(
 			"table",
 			"Table",
 			master === undefined || master === "" ? "" : ` style:master-page-name="${esc(master)}"`,
 			`<style:table-properties${properties}/>`
 		)
-		let out = `<table:table${context.declarations} table:name="${esc(context.registry.name("Table", true))}" table:style-name="${esc(tableStyle)}">`
+		let out = `<table:table${context.declarations} table:name="${esc(context.tableName?.(document, table) ?? context.registry.name("Table", true))}" table:style-name="${esc(tableStyle)}">`
 
 		for (const column of effective.grid) {
 			const columnStyle = context.registry.style(
@@ -3182,7 +3229,9 @@ export class OdfEmitter {
 				}
 			}
 
-			out += this.cellMarkup(document, cell.node, this.cellStyle(cell.props), cell.span, rows)
+			const dataStyle = this.context.cellSource?.(document, cell.node)?.dataStyle
+
+			out += this.cellMarkup(document, cell.node, this.cellStyle(cell.props, dataStyle), cell.span, rows)
 		}
 
 		return `${out}</table:table-row>`
@@ -3215,7 +3264,10 @@ export class OdfEmitter {
 	// Cell styles by the effective cell properties (effectiveTable shares one Props among the cells that show alike).
 	private readonly cellStyles = new WeakMap<Props, string>()
 
-	cellStyle(props: Props): string {
+	// `dataStyle`: the number format of the value the cell holds.
+	cellStyle(props: Props, dataStyle?: string): string {
+		if (dataStyle !== undefined) return this.newCellStyle(props, dataStyle)
+
 		let name = this.cellStyles.get(props)
 
 		if (name === undefined) {
@@ -3226,7 +3278,7 @@ export class OdfEmitter {
 		return name
 	}
 
-	private newCellStyle(props: Props): string {
+	private newCellStyle(props: Props, dataStyle?: string): string {
 		const attributes = new Map<string, string>()
 
 		for (const [local, value] of props) {
@@ -3286,7 +3338,7 @@ export class OdfEmitter {
 		return this.context.registry.style(
 			"table-cell",
 			"TableCell",
-			"",
+			dataStyle === undefined ? "" : ` style:data-style-name="${esc(dataStyle)}"`,
 			attributes.size === 0 ? "" : `<style:table-cell-properties${sortedAttributes(attributes)}/>`
 		)
 	}
@@ -3310,7 +3362,12 @@ export class OdfEmitter {
 
 		slot?.(start.length)
 
-		return `${start} office:value-type="string">${this.blocks(document, blocks)}</table:table-cell>${"<table:covered-table-cell/>".repeat(span - 1)}`
+		return `${start}${this.cellValue(document, cell)}>${this.blocks(document, blocks)}</table:table-cell>${"<table:covered-table-cell/>".repeat(span - 1)}`
+	}
+
+	// A cell's value attributes: its source cell's, else those of text.
+	private cellValue(document: XmlDocument, cell: number): string {
+		return this.context.cellSource?.(document, cell)?.attributes ?? ' office:value-type="string"'
 	}
 
 	// A table row written anew: cells by their properties (`cellStyle`), spans as covered cells.
@@ -3348,7 +3405,14 @@ export class OdfEmitter {
 			props.delete("vMerge")
 			props.delete("tcW")
 
-			const style = styles.cell(propsKey(props)) ?? this.cellStyle(props)
+			const look = propsKey(props)
+			const source = this.context.cellSource?.(document, cell)
+			const style =
+				source === undefined
+					? (styles.cell(look) ?? this.cellStyle(props))
+					: source.look === look
+						? (source.style ?? "")
+						: this.cellStyle(props, source.dataStyle)
 
 			if (merge !== undefined && merge.attributes.get("val") !== "restart") {
 				out += "<table:covered-table-cell/>".repeat(span)
@@ -3364,7 +3428,7 @@ export class OdfEmitter {
 				if (document.localName(at) !== "tcPr") blocks.push(at)
 			}
 
-			out += `<table:table-cell table:style-name="${esc(style)}"${span > 1 ? ` table:number-columns-spanned="${span}"` : ""}${rows > 1 ? ` table:number-rows-spanned="${rows}"` : ""} office:value-type="string">${this.blocks(document, blocks)}</table:table-cell>`
+			out += `<table:table-cell table:style-name="${esc(style)}"${span > 1 ? ` table:number-columns-spanned="${span}"` : ""}${rows > 1 ? ` table:number-rows-spanned="${rows}"` : ""}${this.cellValue(document, cell)}>${this.blocks(document, blocks)}</table:table-cell>`
 			out += "<table:covered-table-cell/>".repeat(span - 1)
 			column += span
 		}

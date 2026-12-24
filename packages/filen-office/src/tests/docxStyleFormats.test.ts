@@ -9,7 +9,7 @@ import { bytesSource } from "@filen/office/core/opc"
 import { readRtf } from "../core/rtf/index"
 import { RtfWriteRefusal } from "../core/rtf/write/out"
 import { odtBytes } from "./odtFixtures"
-import { editOdt, saveOdt } from "./odtWriteFixtures"
+import { editOdt, saveOdt, zipPartText } from "./odtWriteFixtures"
 import { editRtf, latin1, saveRtf } from "./rtfWriteFixtures"
 
 // Style definitions edited in files saved in their own format: an RTF file keeps its own styles (its body states
@@ -197,5 +197,123 @@ describe("style definitions in ODT", () => {
 		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Lead"))?.color).toBe("2F5496")
 		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Sub"))?.color).toBeNull()
 		expect(docxStyleValues(reopened.editor, idOf(reopened.editor, "Callout"))?.color).toBeNull()
+	})
+
+	describe("the style a style is based on and the next paragraph's", () => {
+		const LINKED = `${STYLES}<style:style style:name="Mine" style:family="paragraph" style:parent-style-name="Standard" style:next-style-name="Lead"/><style:style style:name="Other" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties fo:text-align="center"/></style:style>`
+		const styleTag = async (definition: object): Promise<string> => {
+			const editing = await editOdt(
+				odtBytes({
+					styles: LINKED,
+					body: '<text:p text:style-name="Mine">First paragraph</text:p><text:p>Second paragraph</text:p>'
+				})
+			)
+
+			expect(await run(editing.editor, { type: "style.modify", styleId: idOf(editing.editor, "Mine"), definition })).toBe(true)
+
+			const { bytes } = await saveOdt(editing)
+
+			return /<style:style [^>]*style:name="Mine"[^>]*>/u.exec(await zipPartText(bytes, "styles.xml"))?.[0] ?? ""
+		}
+
+		it.each([
+			[{ next: "Other" }, ["Standard", "Other"]],
+			[{ next: null }, ["Standard", undefined]],
+			[{ basedOn: "Other" }, ["Other", "Lead"]],
+			[{ basedOn: null }, [undefined, "Lead"]],
+			[{ basedOn: "Lead", next: "Other", bold: true }, ["Lead", "Other"]]
+		])("change to %o", async (definition, [parent, next]) => {
+			const tag = await styleTag(definition)
+
+			expect(/style:parent-style-name="([^"]*)"/u.exec(tag)?.[1]).toBe(parent)
+			expect(/style:next-style-name="([^"]*)"/u.exec(tag)?.[1]).toBe(next)
+		})
+		it("are matched by namespace, not by prefix", async () => {
+			const editing = await editOdt(
+				odtBytes({
+					styles: `${STYLES}<s:style xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0" s:name="Mine" s:family="paragraph" s:parent-style-name="Standard"/>`,
+					body: '<text:p text:style-name="Mine">First paragraph</text:p>'
+				})
+			)
+
+			expect(
+				await run(editing.editor, {
+					type: "style.modify",
+					styleId: idOf(editing.editor, "Mine"),
+					definition: { basedOn: idOf(editing.editor, "Lead"), next: idOf(editing.editor, "Lead") }
+				})
+			).toBe(true)
+
+			const tag = /<s:style [^>]*>/u.exec(await zipPartText((await saveOdt(editing)).bytes, "styles.xml"))?.[0]
+
+			expect(tag).toContain('s:parent-style-name="Lead"')
+			expect(tag?.match(/parent-style-name/gu)).toHaveLength(1)
+			expect(tag).toMatch(/ [a-z]+:next-style-name="Lead"/u)
+		})
+		it("name styles made in the same edit, one naming the other and back", async () => {
+			const editing = await editOdt(
+				odtBytes({ styles: LINKED, body: "<text:p>First paragraph</text:p><text:p>Second paragraph</text:p>" })
+			)
+
+			selectFirst(editing.editor)
+
+			for (const name of ["Ping", "Pong"])
+				expect(await run(editing.editor, { type: "style.create", kind: "paragraph", name, definition: { basedOn: "Mine" } })).toBe(
+					true
+				)
+
+			const ping = idOf(editing.editor, "Ping")
+			const pong = idOf(editing.editor, "Pong")
+
+			expect(await run(editing.editor, { type: "style.modify", styleId: ping, definition: { next: pong } })).toBe(true)
+			expect(await run(editing.editor, { type: "style.modify", styleId: pong, definition: { next: ping } })).toBe(true)
+			expect(await run(editing.editor, { type: "style.modify", styleId: "Mine", definition: { next: pong } })).toBe(true)
+
+			const reopened = await editOdt((await saveOdt(editing)).bytes)
+			const nextOf = (name: string): string | null | undefined => {
+				const next = docxStyleValues(reopened.editor, idOf(reopened.editor, name))?.next
+
+				return next === undefined || next === null
+					? next
+					: docxStyleList(reopened.editor).entries.find(entry => entry.id === next)?.name
+			}
+
+			expect(nextOf("Ping")).toBe("Pong")
+			expect(nextOf("Pong")).toBe("Ping")
+			expect(nextOf("Mine")).toBe("Pong")
+		})
+	})
+
+	it("declares a new style's font in styles.xml, where the style is", async () => {
+		for (const automatic of [
+			"",
+			'<style:style style:name="T1" style:family="text"><style:text-properties style:font-name="Mono"/></style:style>'
+		]) {
+			const editing = await editOdt(
+				odtBytes({ styles: STYLES, automatic, body: "<text:p>First paragraph</text:p><text:p>Second paragraph</text:p>" })
+			)
+
+			// The family as direct formatting too: declared in content.xml only.
+			if (automatic !== "") {
+				editing.editor.dispatch(editing.editor.state.tr.setSelection(TextSelection.create(editing.editor.state.doc, 20, 24)))
+				expect(await run(editing.editor, { type: "font.family", family: "Courier New" })).toBe(true)
+			}
+
+			selectFirst(editing.editor)
+			expect(
+				await run(editing.editor, { type: "style.create", kind: "paragraph", name: "Code", definition: { font: "Courier New" } })
+			).toBe(true)
+
+			const { bytes } = await saveOdt(editing)
+			const styles = await zipPartText(bytes, "styles.xml")
+			const face = /<style:style [^>]*style:name="Code"[^>]*><style:text-properties[^>]* style:font-name="([^"]+)"/u.exec(styles)?.[1]
+
+			expect(face).toBeDefined()
+			expect(styles).toMatch(
+				new RegExp(`<style:font-face [^>]*style:name="${face}"[^>]*svg:font-family="[^"]*Courier New[^"]*"`, "u")
+			)
+
+			if (automatic === "") expect(await zipPartText(bytes)).not.toContain("Courier")
+		}
 	})
 })

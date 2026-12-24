@@ -47,7 +47,7 @@ export type DocxToOdtLossyKind =
 	| "math"
 	// A content control, kept as its content.
 	| "contentControl"
-	// A tracked change other than inserted or deleted text, or one in a header or footer (shown as accepted).
+	// A tracked change other than inserted or deleted text.
 	| "trackedChange"
 	// A comment's replies or done state (ODF 1.3 annotations record neither).
 	| "commentThread"

@@ -332,6 +332,48 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 		)
 	})
 
+	it("records a header's tracked changes in the header, each master page's copy under ids of its own", async () => {
+		const section =
+			'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>'
+		const change = (kind: string, id: number, run: string): string =>
+			`<w:${kind} w:id="${id}" w:author="Ann" w:date="2024-01-02T03:04:05Z"><w:r>${run}</w:r></w:${kind}>`
+		const source = buildDocx(
+			spec(
+				`<w:p><w:pPr>${section}</w:pPr>${change("ins", 5, "<w:t>typed</w:t>")}</w:p>${p("Second")}${section.replace("11906", "12240")}`,
+				{
+					headers: {
+						rIdH: `<w:p><w:r><w:t>Head</w:t></w:r>${change("ins", 6, "<w:t>added</w:t>")}${change("del", 7, '<w:rPr><w:color w:val="00FF00"/></w:rPr><w:delText>gone</w:delText>')}</w:p>`
+					}
+				}
+			)
+		)
+		const converted = await convertText(source, "docx", "odt")
+
+		if (!converted.ok) throw new Error(converted.refusal.message)
+
+		const parts = await odtParts(converted.bytes)
+		const content = decodeUtf8(parts.get("content.xml") ?? new Uint8Array())
+		const styles = decodeUtf8(parts.get("styles.xml") ?? new Uint8Array())
+		const headers = [...styles.matchAll(/<style:header>(.*?)<\/style:header>/gu)].map(match => match[1] ?? "")
+		const ids = [...`${content}${styles}`.matchAll(/<text:changed-region xml:id="([^"]+)"/gu)].map(match => match[1])
+
+		expect(headers).toHaveLength(2)
+
+		for (const header of headers) {
+			expect(header).toMatch(
+				/^<text:tracked-changes><text:changed-region [^>]*><text:insertion>.*<text:deletion>.*gone.*<\/text:tracked-changes><text:p/u
+			)
+
+			const style = /<text:span text:style-name="([^"]+)">gone/u.exec(header)?.[1]
+
+			expect(styles).toContain(`style:name="${style}"`)
+		}
+
+		expect(content.match(/<text:changed-region/gu)).toHaveLength(1)
+		expect(new Set(ids).size).toBe(5)
+		expect(await readBack(converted.bytes)).toContain("typed")
+	})
+
 	it("keeps an automatic style only a tracked deletion names, and none no markup names", async () => {
 		const { parts } = await converted(
 			spec(

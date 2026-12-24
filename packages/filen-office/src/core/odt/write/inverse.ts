@@ -106,7 +106,13 @@ export function runAttributes(local: string, value: PropertyValue, fonts: FontFa
 		case "smallCaps":
 			return [["fo:font-variant", on(value) ? "small-caps" : "normal"]]
 		case "strike":
-			return [["style:text-line-through-style", on(value) ? "solid" : "none"]]
+			// The type too: LibreOffice states "none" for it beside a style of "none", which a paragraph's style may hold.
+			return on(value)
+				? [
+						["style:text-line-through-style", "solid"],
+						["style:text-line-through-type", "single"]
+					]
+				: [["style:text-line-through-style", "none"]]
 		case "dstrike":
 			return on(value)
 				? [

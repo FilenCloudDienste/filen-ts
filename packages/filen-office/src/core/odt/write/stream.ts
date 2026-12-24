@@ -17,6 +17,21 @@ export interface Replacement {
 	segment?: number
 }
 
+// Sorts replacements as they are applied: by where they start, an insertion before what is replaced from there on.
+export function inOrder(replacements: Replacement[]): readonly Replacement[] {
+	replacements.sort((a, b) => a.start - b.start || a.end - a.start - (b.end - b.start))
+
+	let at = 0
+
+	for (const replacement of replacements) {
+		if (replacement.start < at) throw new OdtWriteRefusal("internal", "overlapping rewrites")
+
+		at = replacement.end
+	}
+
+	return replacements
+}
+
 // One stream (content.xml, styles.xml) as written: its bytes, what replaces spans of them, its new automatic styles.
 export class Stream {
 	readonly bytes: Uint8Array
@@ -131,20 +146,21 @@ export class Stream {
 		})
 		const styles = this.registry.markup.length === 0 ? "" : this.registry.used(all.map(replacement => replacement.text))
 
-		if (styles !== "") {
-			all.push({
-				start: this.automatic.at,
-				end: this.automatic.end,
-				text: `${this.automatic.open}${styles}${this.automatic.close}`,
-				segment: -1
-			})
-		}
-
+		// Before the styles: in a stream with neither, both go in at one place, the faces first (Part 3 §3.1.3.2).
 		if (this.newFaces.length > 0) {
 			all.push({
 				start: this.fontFaces.at,
 				end: this.fontFaces.end,
 				text: `${this.fontFaces.open}${this.newFaces.join("")}${this.fontFaces.close}`,
+				segment: -1
+			})
+		}
+
+		if (styles !== "") {
+			all.push({
+				start: this.automatic.at,
+				end: this.automatic.end,
+				text: `${this.automatic.open}${styles}${this.automatic.close}`,
 				segment: -1
 			})
 		}
@@ -182,15 +198,10 @@ export class Stream {
 	output(all: Replacement[] = this.all()): BytePieces | undefined {
 		if (all.length === 0) return undefined
 
-		// Stable by start: an insertion at a position comes before a replacement starting there.
-		all.sort((a, b) => a.start - b.start || a.end - a.start - (b.end - b.start))
-
 		const pieces: Uint8Array[] = []
 		let at = 0
 
-		for (const replacement of all) {
-			if (replacement.start < at) throw new OdtWriteRefusal("internal", "overlapping rewrites")
-
+		for (const replacement of inOrder(all)) {
 			pieces.push(this.bytes.subarray(at, replacement.start), encodeUtf8(replacement.text))
 			at = replacement.end
 		}

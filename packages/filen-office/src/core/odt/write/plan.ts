@@ -467,6 +467,22 @@ export class OdtPlan {
 		return document
 	}
 
+	// A part as the edit has it.
+	editedPart(name: string): Uint8Array | undefined {
+		if (this.edits.removed?.includes(name) === true) return undefined
+
+		const part = this.edits.parts.get(name) ?? this.translation.parts.get(name)
+
+		return part instanceof Uint8Array ? part : undefined
+	}
+
+	// The part editedXml gave `document` for.
+	editedName(document: XmlDocument): string | undefined {
+		for (const parts of [this.edited, this.translated]) for (const [name, part] of parts) if (part === document) return name
+
+		return undefined
+	}
+
 	editedXml(name: string): XmlDocument | undefined {
 		if (this.edits.removed?.includes(name) === true) return undefined
 

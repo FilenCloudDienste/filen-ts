@@ -8,7 +8,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { decodeUtf8, encodeUtf8 } from "@filen/office/core/xml"
 import { bytesSource, ZipArchive } from "@filen/office/core/opc"
 import { odtBytes } from "./odtFixtures"
-import { editOdt, saveOdt } from "./odtWriteFixtures"
+import { editOdt, paragraphAt, saveOdt } from "./odtWriteFixtures"
 import { paragraphs } from "./rtfWriteFixtures"
 import { budget, cpuMs } from "./timing"
 
@@ -23,6 +23,8 @@ const MANY = 60_000
 const PROVE_MS = 3000
 const LISTED = 10_000
 const LIST_MS = 2500
+// Rows of four cells in one table.
+const ROWS = 3000
 
 function turns(): {
 	turns: { signal: { aborted: boolean }; slicing: { sliceMs: number; now: () => number; pause: () => Promise<void> } }
@@ -153,6 +155,41 @@ describe("ODT writer on many blocks", () => {
 
 		expect(proof.locked).toHaveLength(0)
 		expect(cpuMs() - started).toBeLessThan(budget(PROVE_MS))
+	})
+
+	it("proves the cells of a long table, and saves one typed into and a row in it", { timeout: 120_000 }, async () => {
+		const row = (k: number): string =>
+			`<table:table-row>${[0, 1, 2, 3].map(column => `<table:table-cell office:value-type="float" office:value="${k * column}"><text:p>${k * column}</text:p></table:table-cell>`).join("")}</table:table-row>`
+		const editing = await editOdt(
+			odtBytes({
+				body: `<table:table table:name="T"><table:table-column table:number-columns-repeated="4"/>${Array.from({ length: ROWS }, (_unused, k) => row(k)).join("")}</table:table><text:p>After</text:p>`
+			}),
+			{ prove: false }
+		)
+		const proving = turns()
+		let started = cpuMs()
+		const proof = await proveOdt(editing.source, proving.turns)
+		const proveMs = cpuMs() - started
+		const proveLongest = proving.longest()
+
+		expect(proof.locked).toHaveLength(0)
+		// Each cell's paragraph was written and read back.
+		expect(proof.written).toBeGreaterThanOrEqual(ROWS * 4)
+
+		editing.session.dispatch(editing.session.state.tr.insertText("9", paragraphAt(editing, ROWS * 2) + 1))
+		editing.session.dispatch(
+			editing.session.state.tr.setSelection(TextSelection.create(editing.session.state.doc, paragraphAt(editing, ROWS * 2) + 1))
+		)
+		expect(await editing.editor.execute({ type: "table.row.insertBelow" })).toBe(true)
+		started = cpuMs()
+
+		const content = await contentOf((await saveOdt(editing)).bytes)
+		const saveMs = cpuMs() - started
+
+		console.log(`prove ${proveMs.toFixed(0)} ms (${proveLongest.toFixed(0)} ms), save ${saveMs.toFixed(0)} ms`)
+		expect(content.match(/<table:table-row>/gu)).toHaveLength(ROWS + 1)
+		expect(proveMs).toBeLessThan(budget(3000))
+		expect(saveMs).toBeLessThan(budget(3000))
 	})
 
 	it("puts thousands of paragraphs in a list without walking the blocks before each", { timeout: 120_000 }, async () => {

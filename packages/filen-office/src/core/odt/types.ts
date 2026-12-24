@@ -1,4 +1,4 @@
-import type { OdfFacts, OdfEncryption, OdfOpenFailure } from "../odf/index"
+import type { OdfFacts, OdfEncryption, OdfOpenFailure, StyleScope } from "../odf/index"
 import type { LinkedPart } from "../opc/package"
 
 // What a translated block approximates or leaves out. A block with any of these is shown as LibreOffice would
@@ -82,6 +82,14 @@ export interface OdtOrigin {
 
 export type OdtOpenFailure = OdfOpenFailure | "malformed"
 
+// The list style a w:num is an instance of; `shared`: lists of other styles continue it (text:continue-list), so that
+// text:continue-numbering, which goes by the style, may not.
+export interface NumberingStyle {
+	readonly style: string
+	readonly scope: StyleScope
+	readonly shared: boolean
+}
+
 export interface OdtTranslation {
 	// The WordprocessingML package's parts by zip entry name; pictures stay in the ODF archive until read.
 	readonly parts: ReadonlyMap<string, Uint8Array | LinkedPart>
@@ -95,7 +103,7 @@ export interface OdtTranslation {
 	// Embedded objects shown from a replacement or as a placeholder, by kind.
 	readonly objects: ReadonlyMap<string, number>
 	// Each w:num's ODF list style and the stream naming it (the outline style is "\u0000outline").
-	readonly numbering: ReadonlyMap<number, { readonly style: string; readonly scope: "styles" | "content" }>
+	readonly numbering: ReadonlyMap<number, NumberingStyle>
 	// Picture parts by the package entry they hold.
 	readonly media: ReadonlyMap<string, string>
 	// The own sizes (points) of the pictures `media` names that say theirs, by package entry (frames.ts pictureSize).

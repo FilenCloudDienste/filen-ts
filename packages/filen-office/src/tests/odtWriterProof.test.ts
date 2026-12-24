@@ -1,11 +1,12 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import type { OdtSource } from "../core/odt/write/source"
 import { OdtWriteRefusal, proveOdt, proveOdtWritten, writeOdt, type OdtEdits, type OdtWritten } from "../core/odt/write/writer"
-import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
+import { OdfEmitter } from "../core/odt/write/emit"
+import { NodeKind, decodeUtf8, encodeUtf8, parseXml } from "../core/xml/index"
 import { rng, type Rand } from "./fuzz/config"
 import { odtBytes, type OdtParts } from "./odtFixtures"
-import { odtSource } from "./odtWriteFixtures"
+import { editOdt, odtSource, paragraphAt, saveOdt, zipPartText } from "./odtWriteFixtures"
 import { cpuMs } from "./timing"
 
 const STYLES =
@@ -203,6 +204,21 @@ describe("ODT writer span proof", () => {
 		}
 	})
 
+	it("leaves many changed blocks apart to the whole file's proof, each window costing the styles part twice", async () => {
+		const source = await odtSource(styled(80))
+		const xml = body(source)
+		const proofOf = async (changed: number): Promise<string | undefined> => {
+			let next = xml
+
+			for (let k = 0; k < changed; k++) next = typed(next, k * 2, "Typed ") ?? next
+
+			return (await writeOdt(source, edited(next))).proof
+		}
+
+		expect(await proofOf(3)).toBe("span")
+		expect(await proofOf(40)).toBe("whole")
+	})
+
 	it("agrees with the whole file's proof on random edits", { timeout: 120_000 }, async () => {
 		const source = await odtSource(odtBytes(MIXED))
 		const xml = body(source)
@@ -331,3 +347,102 @@ function randomEdit(xml: string, rand: Rand): string | undefined {
 
 	return run < 0 || run > block.end ? undefined : `${xml.slice(0, run)}<w:r><w:rPr><w:b/></w:rPr>${xml.slice(run + "<w:r>".length)}`
 }
+
+describe("Gate 1 and table cells", () => {
+	const table = (cells: string): string =>
+		`<text:p>Before</text:p><table:table table:name="T"><table:table-column table:number-columns-repeated="2"/>${cells}</table:table><text:p>After</text:p>`
+	const row = (...cells: string[]): string =>
+		`<table:table-row>${cells.map(cell => `<table:table-cell office:value-type="string">${cell}</table:table-cell>`).join("")}</table:table-row>`
+	const plain = (text: string): string => `<text:p>${text}</text:p>`
+	// Two shapes in a group, one of an outline of its own: written anew, which the writer refuses.
+	const SHAPES =
+		'<text:p>Shapes<draw:g draw:name="G"><draw:path svg:width="1cm" svg:height="1cm" svg:viewBox="0 0 10 10" svg:d="M0 0L10 10L5 2Z"/><draw:rect svg:width="1cm" svg:height="1cm" svg:x="2cm"/></draw:g></text:p>'
+	// What Gate 1 locks, as text.
+	const lockedText = async (bytes: Uint8Array): Promise<string[]> => {
+		const source = await odtSource(bytes)
+		const document = parseXml(source.translation.parts.get("word/document.xml") as Uint8Array)
+		const offsets = new Set((await proveOdt(source)).locked.map(block => block.offset))
+		const out: string[] = []
+
+		for (let node = 0; node < document.count; node++)
+			if (document.kinds[node] === NodeKind.Element && offsets.has(document.start(node)))
+				out.push(`${document.localName(node)}:${document.textContent(node).replace(/\d/gu, "")}`)
+
+		return out
+	}
+
+	it("locks nothing of a table the writer writes back, header rows, spans and repeated rows in it", async () => {
+		const rows =
+			`<table:table-header-rows>${row(plain("h1"), plain("h2"))}</table:table-header-rows>` +
+			'<table:table-row><table:table-cell table:number-rows-spanned="2"><text:p>tall</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>' +
+			"<table:table-row><table:covered-table-cell/><table:table-cell/></table:table-row>" +
+			'<table:table-row table:number-rows-repeated="3"><table:table-cell table:number-columns-repeated="2"><text:p>same</text:p></table:table-cell></table:table-row>'
+
+		expect(await lockedText(odtBytes({ styles: STYLES, body: table(rows) }))).toEqual([])
+	})
+
+	it("writes every cell, the thread given back between the rows", async () => {
+		const ROWS = 200
+		const source = await odtSource(
+			odtBytes({
+				styles: STYLES,
+				body: table(Array.from({ length: ROWS }, (_unused, k) => row(plain(`a${k}`), plain(`b${k}`))).join(""))
+			})
+		)
+		let pauses = 0
+		const proof = await proveOdt(source, {
+			signal: { aborted: false },
+			// Due whenever it is asked.
+			slicing: {
+				sliceMs: 0,
+				now: () => performance.now(),
+				pause: () => {
+					pauses++
+
+					return Promise.resolve()
+				}
+			}
+		})
+
+		expect(proof.written).toBeGreaterThanOrEqual(ROWS * 2)
+		expect(pauses).toBeGreaterThan(ROWS)
+	})
+
+	it("locks the paragraph of a cell the writer refuses, the table's others left", async () => {
+		const bytes = odtBytes({ styles: STYLES, body: table(row(plain("a") + SHAPES, plain("b")) + row(plain("c"), plain("d"))) })
+
+		expect(await lockedText(bytes)).toEqual(["p:Shapes"])
+
+		const e = await editOdt(bytes)
+		const inCells: string[] = []
+
+		e.session.state.doc.descendants((node, _pos, parent) => {
+			if (parent?.type.name === "table_cell") inCells.push(node.type.name)
+
+			return true
+		})
+		expect(inCells).toEqual(["paragraph", "locked_block", "paragraph", "paragraph", "paragraph"])
+
+		// The paragraphs beside it, in its cell and in others, are typed into and saved.
+		for (const index of [1, 2, 3]) e.session.dispatch(e.session.state.tr.insertText("Z", paragraphAt(e, index) + 1))
+
+		const xml = await zipPartText((await saveOdt(e)).bytes)
+
+		expect(xml).toContain("<text:p>Za</text:p><text:p>Shapes<draw:g")
+		expect(xml).toContain("<text:p>Zb</text:p>")
+		expect(xml).toContain("<text:p>Zc</text:p>")
+	})
+
+	it("locks the paragraph of a cell that reads back otherwise, nested tables' too", async () => {
+		const write = OdfEmitter.prototype.paragraph
+
+		vi.spyOn(OdfEmitter.prototype, "paragraph").mockImplementation(function (this: OdfEmitter, ...args) {
+			return write.apply(this, args).replace(">odd", ">even")
+		})
+
+		const nested = `<table:table table:name="N"><table:table-column/><table:table-row><table:table-cell>${plain("odd in it")}</table:table-cell></table:table-row></table:table>`
+		const body = table(row(plain("odd one"), plain("b")) + row(plain("c") + nested, plain("d")))
+
+		expect(await lockedText(odtBytes({ styles: STYLES, body }))).toEqual(["p:odd one", "p:odd in it"])
+	})
+})

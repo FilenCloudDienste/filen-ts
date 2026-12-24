@@ -462,8 +462,8 @@ export interface MeaningParts {
 	readonly footnotes: XmlDocument | undefined
 	readonly endnotes: XmlDocument | undefined
 	readonly comments: XmlDocument | undefined
-	// Relationship id of the part being read -> what it names (an external target, a media part's content key).
-	readonly target: (id: string) => string
+	// Relationship id in the part `document` is -> what it names (an external target, a media part's content key).
+	readonly target: (id: string, document: XmlDocument) => string
 	// A header or footer part's relationship id -> the meaning of its blocks.
 	readonly story?: (id: string) => string
 	// For an edit: the body it started from, which has the custom marks its notes had (customMarks).
@@ -477,7 +477,13 @@ export interface MeaningParts {
 	readonly blank?: (id: string) => boolean
 	// What each block's meaning is kept as (a digest of it: a long document's meanings are compared, not read).
 	readonly compact?: (text: string) => string
+	// Takes the meanings of the body's tables in parts.
+	readonly tables?: TableMeanings
 }
+
+// Each table of the body, by its index among the body's blocks: its paragraphs, those of nested tables too, in order,
+// and all it is besides.
+export type TableMeanings = Map<number, { readonly frame: string; readonly paragraphs: readonly string[] }>
 
 // What an even pages' header or footer showing nothing means (see blankStory): none named, or a blank one.
 export const BLANK_STORY = "blank"
@@ -586,11 +592,13 @@ const PAGE_PROPERTIES = new Set(["headerReference", "footerReference", "pgSz", "
 function sectionText(document: XmlDocument, node: number, parts: MeaningParts, inherited: Map<string, string>): string {
 	const out: string[] = []
 	let continuous = false
+	let titled = false
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
 
 		if (local === "type" && document.attribute(child, "w:val") === "continuous") continuous = true
+		if (local === "titlePg") titled = !["0", "false", "off"].includes(document.attribute(child, "w:val") ?? "true")
 	}
 
 	// A header or footer a section does not name is the previous section's (ECMA-376 Part 1 §17.10.5).
@@ -605,8 +613,11 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 		}
 	}
 
-	const headed = [...inherited.keys()].some(key => key.startsWith("headerReference"))
-	const footed = [...inherited.keys()].some(key => key.startsWith("footerReference"))
+	// A first page's headers and footers show only under w:titlePg (§17.10.6), even pages' only under
+	// w:evenAndOddHeaders (in settings).
+	const shows = (key: string): boolean => (key.endsWith(":first") ? titled : !key.endsWith(":even") || parts.evenAndOdd !== false)
+	const headed = [...inherited.keys()].some(key => key.startsWith("headerReference") && shows(key))
+	const footed = [...inherited.keys()].some(key => key.startsWith("footerReference") && shows(key))
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		const local = document.localName(child)
@@ -643,10 +654,7 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 	out.push(notesKey(sectionNotes(document, node, parts.notes ?? DEFAULT_NOTES, text => out.push(text))))
 
 	if (!continuous) {
-		for (const [key, story] of inherited) {
-			// Even pages' headers and footers show only under w:evenAndOddHeaders (in settings).
-			if (parts.evenAndOdd !== false || !key.endsWith(":even")) out.push(`${key}:${story}`)
-		}
+		for (const [key, story] of inherited) if (shows(key)) out.push(`${key}:${story}`)
 
 		// Under it, even pages a section names no header or footer for show an empty one.
 		if (parts.evenAndOdd === true) {
@@ -658,6 +666,16 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 	}
 
 	return out.sort().join("")
+}
+
+// A merged cell's properties but for the merge itself.
+function mergedLook(props: Props): string {
+	const look: Props = new Map(props)
+
+	look.delete("vMerge")
+	look.delete("gridSpan")
+
+	return propsText(look)
 }
 
 // The meanings of a story's blocks, with what numbering and notes they refer to resolved.
@@ -764,7 +782,14 @@ export class Meaning {
 
 			if (section >= 0) sections.push(compact(`${blocks.length - 1}§${sectionText(document, section, this.parts, inherited)}`))
 		} else if (local === "tbl") {
+			const tables = this.storyDepth === 0 ? this.parts.tables : undefined
+			const cells = { frame: "", paragraphs: [] as string[] }
+
+			this.cells = tables === undefined ? undefined : cells
+			tables?.set(blocks.length, cells)
 			blocks.push(compact(this.table(document, child)))
+			this.cells = undefined
+			cells.frame = compact(cells.frame)
 		} else if (local === "sectPr") {
 			sections.push(compact(`-1§${sectionText(document, child, this.parts, inherited)}`))
 		} else if (local === "bookmarkStart") {
@@ -777,10 +802,16 @@ export class Meaning {
 		}
 	}
 
+	// How deep in other stories than the body's the reading is, and the table of the body being read in parts.
+	private storyDepth = 0
+	private cells: { frame: string; readonly paragraphs: string[] } | undefined = undefined
+
 	// A story's blocks and sections as one list. One met in a drop cap's letters (a comment, a note) is not theirs.
 	story(document: XmlDocument, container: number): string[] {
-		const { capRun, loneCap, counts, restarted } = this
+		const { capRun, loneCap, counts, restarted, cells } = this
 
+		this.storyDepth++
+		this.cells = undefined
 		this.capRun = false
 		this.loneCap = false
 		// Each numbers on its own.
@@ -792,6 +823,8 @@ export class Meaning {
 
 			return [...blocks, ...sections]
 		} finally {
+			this.storyDepth--
+			this.cells = cells
 			this.capRun = capRun
 			this.loneCap = loneCap
 			this.counts = counts
@@ -1000,7 +1033,7 @@ export class Meaning {
 			if (local === "hyperlink") {
 				const id = document.attribute(child, "r:id")
 				const anchor = document.attribute(child, "w:anchor")
-				const key = `link(${id === undefined ? "" : this.parts.target(id)}#${anchor ?? ""})`
+				const key = `link(${id === undefined ? "" : this.parts.target(id, document)}#${anchor ?? ""})`
 
 				this.content(document, child, `${wrapper}/${key}`, base, out)
 			} else if (local === "fldSimple") {
@@ -1235,9 +1268,10 @@ export class Meaning {
 
 	// A drawing as its markup without the ids that only number drawings, relationships as their targets.
 	private drawing(document: XmlDocument, node: number): string {
+		const target = (id: string): string => this.parts.target(id, document)
 		const picture =
-			inlinePicture(document, node, this.parts.target) ??
-			drawingLook(document, node, this.parts.target, content => this.story(document, content).join("\u0002"))
+			inlinePicture(document, node, target) ??
+			drawingLook(document, node, target, content => this.story(document, content).join("\u0002"))
 
 		if (picture !== undefined) return picture
 
@@ -1254,7 +1288,7 @@ export class Meaning {
 
 				out.push(
 					name === "r:embed" || name === "r:link" || name === "r:id"
-						? `${name}=${this.parts.target(attribute.value)}`
+						? `${name}=${target(attribute.value)}`
 						: `${name}=${attribute.value}`
 				)
 			}
@@ -1280,20 +1314,46 @@ export class Meaning {
 
 	private table(document: XmlDocument, table: number): string {
 		const effective = effectiveTable(document, table, this.chains)
-		let out = `T${tableProperties(effective)}${this.chains.conditional(effective.tblPr.get("tblStyle")?.attributes.get("val")) ? " conditional" : ""}`
+		let out = ""
+		const add = (text: string): void => {
+			out += text
+
+			if (this.cells !== undefined) this.cells.frame += text
+		}
+
+		add(
+			`T${tableProperties(effective)}${this.chains.conditional(effective.tblPr.get("tblStyle")?.attributes.get("val")) ? " conditional" : ""}`
+		)
+
+		// The look of the cell each column's vertical merge starts at.
+		const merged = new Map<number, string>()
 
 		for (const row of effective.rows) {
-			out += `|R${propsText(row.trPr)}`
+			add(`|R${propsText(row.trPr)}`)
 
 			for (const cell of row.cells) {
-				out += `C${propsText(cell.props)}`
+				const props = cell.props.get("vMerge") === undefined ? undefined : mergedLook(cell.props)
+
+				if (props !== undefined && cell.props.get("vMerge")?.attributes.get("val") !== "restart") {
+					// A cell the one above goes on in looks as that one does, as ODF has it (table:covered-table-cell), whether it
+					// repeats its look or states none of its own.
+					add(`Cmerged${cell.span}${cell.plain || props === merged.get(cell.column) ? "" : props}`)
+				} else {
+					add(`C${propsText(cell.props)}`)
+
+					if (props !== undefined) merged.set(cell.column, props)
+				}
 
 				for (let inner = document.firstChildElement(cell.node); inner >= 0; inner = document.nextSiblingElement(inner)) {
 					const innerName = document.localName(inner)
 
-					if (innerName === "p") out += `{${this.paragraph(document, inner)}}`
-					else if (innerName === "tbl") out += `{${this.table(document, inner)}}`
-					else if (innerName !== "tcPr" && !SKIPPED.has(innerName)) out += canonicalElement(document, inner)
+					if (innerName === "p") {
+						const paragraph = this.paragraph(document, inner)
+
+						out += `{${paragraph}}`
+						this.cells?.paragraphs.push((this.parts.compact ?? String)(paragraph))
+					} else if (innerName === "tbl") out += `{${this.table(document, inner)}}`
+					else if (innerName !== "tcPr" && !SKIPPED.has(innerName)) add(canonicalElement(document, inner))
 				}
 			}
 		}

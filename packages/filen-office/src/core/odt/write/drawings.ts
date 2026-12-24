@@ -42,6 +42,9 @@ export interface OdfDrawingHost {
 	text(blocks: readonly number[]): string
 	// The draw:marker of a line end type (ST_LineEndType): its name.
 	marker(type: string): string
+	// For a drawing anchored to the page (a child of office:text before the paragraph it shows in): the page's number
+	// (text:anchor-page-number, Part 3 §19.753), "" for none stated.
+	readonly page?: string | undefined
 }
 
 function childElement(document: XmlDocument, node: number, local: string): number {
@@ -477,6 +480,7 @@ const RELATIVE_V: Readonly<Record<string, string>> = {
 	paragraph: "paragraph",
 	line: "line"
 }
+const PAGE_AREAS: ReadonlySet<string> = new Set(["page", "page-content", "page-start-margin", "page-end-margin"])
 const ALIGN_H: ReadonlySet<string> = new Set(["left", "right", "center", "inside", "outside"])
 const ALIGN_V: Readonly<Record<string, string>> = { top: "top", center: "middle", bottom: "bottom" }
 const WRAP_SIDES: Readonly<Record<string, string>> = { bothSides: "parallel", left: "left", right: "right" }
@@ -495,8 +499,20 @@ interface Frame {
 	readonly properties: (readonly [string, string | undefined])[]
 }
 
-// Where a drawing of `cx` × `cy` EMU turned `rot` sits: as a character, or anchored as its wp:anchor says.
-function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, rot: number): Frame {
+// Whether a drawing is placed from its page alone: one ODF may anchor to it (text:anchor-type "page").
+export function placedOnPage(document: XmlDocument, drawing: number): boolean {
+	const holder = holderOf(document, drawing)
+
+	if (holder === undefined || holder.inline) return false
+
+	const { h, v, simple } = anchoredOf(document, holder.node)
+
+	return !simple && PAGE_AREAS.has(RELATIVE_H[h.relative] ?? "") && PAGE_AREAS.has(RELATIVE_V[v.relative] ?? "")
+}
+
+// Where a drawing of `cx` × `cy` EMU turned `rot` sits: as a character, or anchored as its wp:anchor says (`page`: to
+// the page, OdfDrawingHost.page).
+function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, rot: number, page: string | undefined): Frame {
 	const place = holder.inline ? undefined : anchoredOf(document, holder.node)
 	const properties: (readonly [string, string | undefined])[] = []
 	let anchorType = "as-char"
@@ -516,7 +532,7 @@ function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, 
 		if (place.wrap !== "wrapNone" && place.wrap !== "wrapTopAndBottom" && WRAP_SIDES[place.side] === undefined)
 			refuse("a drawing wrapped on its wider side")
 
-		anchorType = h === "char" || v === "line" ? "char" : "paragraph"
+		anchorType = page !== undefined ? "page" : h === "char" || v === "line" ? "char" : "paragraph"
 		x = place.h.offset ?? 0
 		y = place.v.offset ?? 0
 
@@ -539,6 +555,10 @@ function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, 
 	}
 
 	const z = place === undefined ? 0 : Math.max(0, Math.round(place.z) - 2)
+	const anchored: readonly (readonly [string, string | undefined])[] = [
+		["text:anchor-type", anchorType],
+		["text:anchor-page-number", anchorType === "page" && page !== "" ? page : undefined]
+	]
 
 	if (rot === 0) {
 		const at: (readonly [string, string | undefined])[] =
@@ -549,7 +569,7 @@ function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, 
 						["svg:y", points(y)]
 					]
 
-		return { place: attributes([["text:anchor-type", anchorType], ...at]), turn: "", z, properties }
+		return { place: attributes([...anchored, ...at]), turn: "", z, properties }
 	}
 
 	// Turned about its centre (§19.228 draw:transform): the unturned box's corner where the turn takes it.
@@ -558,7 +578,7 @@ function frameOf(document: XmlDocument, holder: Holder, cx: number, cy: number, 
 	const ty = y + cy / 2 - ((cx / 2) * Math.sin(theta) + (cy / 2) * Math.cos(theta))
 
 	return {
-		place: attributes([["text:anchor-type", anchorType]]),
+		place: attributes(anchored),
 		turn: attributes([["draw:transform", `rotate (${String(-theta)}) translate (${points(tx)} ${points(ty)})`]]),
 		z,
 		properties
@@ -681,7 +701,7 @@ function picture(document: XmlDocument, holder: Holder, data: number, desc: Desc
 		])
 	}
 
-	const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot)
+	const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot, host.page)
 	const style = host.graphicStyle(attributes([...properties, ...frame.properties]))
 
 	return `<draw:frame${host.declarations} draw:style-name="${esc(style)}" draw:name="${esc(host.name("Image"))}"${frame.place} svg:width="${points(holder.cx)}" svg:height="${points(holder.cy)}"${frame.turn} draw:z-index="${String(frame.z)}"><draw:image xlink:href="${esc(href)}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>${desc.frame}</draw:frame>`
@@ -717,7 +737,7 @@ function shape(document: XmlDocument, holder: Holder, data: number, desc: Descri
 		)
 			refuse("a text box's outline ODF's frames do not draw")
 
-		const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot)
+		const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot, host.page)
 		const properties: (readonly [string, string | undefined])[] = [
 			...fillProperties(fill),
 			["fo:border", outline === "none" ? "none" : `${points(outline.width)} solid ${color(outline)}`],
@@ -744,7 +764,7 @@ function shape(document: XmlDocument, holder: Holder, data: number, desc: Descri
 
 	// ODF mirrors a custom shape after its turn, DrawingML before: under one mirror the turn reads the other way.
 	const rot = turn.flipH !== turn.flipV && turn.rot !== 0 ? FULL_TURN - turn.rot : turn.rot
-	const frame = frameOf(document, holder, holder.cx, holder.cy, rot)
+	const frame = frameOf(document, holder, holder.cx, holder.cy, rot, host.page)
 	const properties: (readonly [string, string | undefined])[] = [
 		...fillProperties(fill),
 		...strokeProperties(outline, host),

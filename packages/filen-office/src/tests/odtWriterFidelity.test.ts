@@ -1,3 +1,4 @@
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { TextSelection } from "prosemirror-state"
 import { ZipArchive, bytesSource } from "@filen/office/core/opc"
@@ -8,6 +9,7 @@ import { odtBytes, translated, type OdtParts } from "./odtFixtures"
 import { editOdt, odtEditsOf, paragraphAt, zipPartText } from "./odtWriteFixtures"
 import { PNG } from "./rtfWriteFixtures"
 import { splitParagraph } from "../core/docx/paged/index"
+import { blankOdt } from "../core/templates/odt"
 
 // Each expectation states what a correct save does.
 
@@ -314,6 +316,21 @@ describe("ODT writer fidelity", () => {
 		expect(await reasons('style:font-weight-asian="bold"')).toBe(1)
 		expect(await reasons('fo:font-weight="bold" style:font-weight-asian="bold" fo:hyphenate="false"')).toBeUndefined()
 	})
+	it("striking text through in a paragraph whose style states no line's type (LibreOffice's form of none) shows", async () => {
+		const bytes = await save(
+			{
+				automatic:
+					'<style:style style:name="P1" style:family="paragraph" style:parent-style-name="Standard"><style:text-properties style:text-line-through-style="none" style:text-line-through-type="none"/></style:style>',
+				body: '<text:p text:style-name="P1">Start end</text:p>'
+			},
+			async e => {
+				select(e, paragraphAt(e, 0) + 1, paragraphAt(e, 0) + 6)
+				expect(await e.editor.execute({ type: "format.strike" })).toBe(true)
+			}
+		)
+
+		expect(await zipPartText(bytes)).toContain('style:text-line-through-style="solid" style:text-line-through-type="single"')
+	})
 	it("bolding writes the East Asian weight too (ECMA-376 Part 1 §17.3.2.1: w:b is not complex-script only)", async () => {
 		const bytes = await save({ body: "<text:p>Start 漢字かな end</text:p>" }, async e => {
 			const at = paragraphAt(e, 0) + 1
@@ -322,6 +339,74 @@ describe("ODT writer fidelity", () => {
 			await e.editor.execute({ type: "format.bold" })
 		})
 		expect(await zipPartText(bytes)).toMatch(/<style:text-properties[^>]*fo:font-weight="bold"[^>]*style:font-weight-asian="bold"/u)
+	})
+	describe("a paragraph after a list whose second half goes on with the list's numbering", () => {
+		const LS =
+			'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:text-indent="-0.635cm" fo:margin-left="1.27cm"/></style:list-level-properties></text:list-level-style-number></text:list-style>'
+		const continues =
+			(paragraph: number, split: number, typed?: string) =>
+			async (e: Editing): Promise<void> => {
+				if (typed !== undefined) typeAt(paragraph, 10, typed)(e)
+
+				select(e, paragraphAt(e, paragraph) + 1 + split)
+
+				const tr = splitParagraph(e.session.state, e.session.formats)
+
+				if (tr === null) throw new Error("no split")
+
+				e.session.dispatch(tr)
+				typeAt(paragraph + 1, 0, "more ")(e)
+				select(e, paragraphAt(e, paragraph + 1) + 2)
+				expect(await e.editor.execute({ type: "list.numbered" })).toBe(true)
+				expect(await e.editor.execute({ type: "list.continue" } as never)).toBe(true)
+			}
+		const NUMBERED = `<text:list text:style-name="L1">${["one", "two"].map(x => `<text:list-item><text:p>${x}</text:p></text:list-item>`).join("")}</text:list>`
+		const continued = async (split: number, typed?: string): Promise<string> =>
+			zipPartText(await save({ automatic: LS, body: `${NUMBERED}<text:p>alpha beta</text:p>` }, continues(2, split, typed)))
+
+		it("split in the middle", async () => {
+			expect(await continued(6)).toMatch(
+				/<text:list [^>]*text:continue-numbering="true"[^>]*><text:list-item><text:p[^>]*>more beta<\/text:p>/u
+			)
+		})
+		it("typed in, then Enter at its end", async () => {
+			expect(await continued(11, "s")).toMatch(
+				/<text:list [^>]*text:continue-numbering="true"[^>]*><text:list-item><text:p[^>]*>more <\/text:p>|<text:list [^>]*text:continue-numbering="true"[^>]*><text:list-item><text:p[^>]*>more<text:s\/><\/text:p>/u
+			)
+		})
+		// text:continue-list is ODF 1.2's: the list before the bullets has no name to go on from here.
+		it("split in the middle after a bullet list, in an ODF 1.1 document: refused, saying so", async () => {
+			const bullets =
+				'<text:list-style style:name="L2"><text:list-level-style-bullet text:level="1" text:bullet-char="•"/></text:list-style>'
+			const parts = unzipSync(
+				odtBytes({
+					styles: STYLES,
+					automatic: LS + bullets,
+					body: `${NUMBERED}<text:list text:style-name="L2"><text:list-item><text:p>dot</text:p></text:list-item></text:list><text:p>alpha beta</text:p>`
+				})
+			)
+
+			parts["content.xml"] = strToU8(
+				strFromU8(parts["content.xml"] ?? new Uint8Array()).replace('office:version="1.3"', 'office:version="1.1"')
+			)
+			await expect(save(zipSync(parts), continues(3, 6))).rejects.toThrow(/in an ODF 1\.0 or 1\.1 document/u)
+		})
+	})
+	it("a new document's first new font is declared before its automatic styles (ODF 1.3 Part 3 §3.1.3.2)", async () => {
+		const xml = await zipPartText(
+			await save(await blankOdt({ locale: "en-GB" }), async e => {
+				typeAt(0, 0, "Georgia")(e)
+
+				const at = paragraphAt(e, 0) + 1
+
+				select(e, at, at + 7)
+				expect(await e.editor.execute({ type: "font.family", family: "Georgia" } as never)).toBe(true)
+			})
+		)
+
+		expect(xml).toMatch(
+			/<office:font-face-decls><style:font-face [^>]*svg:font-family="Georgia"[^>]*\/><\/office:font-face-decls><office:automatic-styles>/u
+		)
 	})
 	it("splitting an overlined span keeps the overline on both halves", async () => {
 		const bytes = await save(

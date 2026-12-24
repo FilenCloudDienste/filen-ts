@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { TextSelection } from "prosemirror-state"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
+import { bytesSource } from "@filen/office/core/opc"
+import { decodeUtf8 } from "@filen/office/core/xml"
+import { splitParagraph } from "../core/docx/paged/index"
+import { translateOdt } from "../core/odt/index"
 import { writeOdt } from "../core/odt/write/writer"
 import { paragraphAttributes } from "../core/odt/write/inverse"
 import { documentXml, odtBytes, type OdtParts } from "./odtFixtures"
@@ -219,5 +223,469 @@ describe("ODT writer: page styles and sections", () => {
 		const masters = [...content.matchAll(/style:master-page-name="([^"]+)"/gu)].map(match => match[1])
 
 		expect(new Set(masters).size).toBeGreaterThanOrEqual(2)
+	})
+
+	describe("a block put before the first one of a page style", () => {
+		const PAGE_STYLES: OdtParts = {
+			styles: `${STYLES}<style:style style:name="Cover" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Wide"/>`,
+			stylesAutomatic: `${LAYOUT("pm1", "2cm")}${LAYOUT("pm2", "2cm").replace('"21cm" fo:page-height="29.7cm"', '"29.7cm" fo:page-height="21cm"')}`,
+			masters:
+				'<style:master-page style:name="Standard" style:page-layout-name="pm1"/><style:master-page style:name="Wide" style:page-layout-name="pm2"/>',
+			automatic: [
+				["Same", 'style:master-page-name="Standard"', ""],
+				["Wide1", 'style:master-page-name="Wide"', ""],
+				["Fifth", 'style:master-page-name="Wide"', '<style:paragraph-properties style:page-number="5"/>']
+			]
+				.map(
+					([name, master, properties]) =>
+						`<style:style style:name="${name}" style:family="paragraph" style:parent-style-name="Standard" ${master}>${properties}</style:style>`
+				)
+				.join(""),
+			body: ""
+		}
+		const first = (style: string): string => `<text:p text:style-name="${style}">Zero</text:p><text:p>One</text:p>`
+		// Enter at the start of paragraph `index`, then a title typed before it.
+		const title =
+			(index: number): Edit =>
+			e => {
+				const at = paragraphAt(e, index) + 1
+
+				e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, at)))
+
+				const split = splitParagraph(e.session.state, e.session.formats)
+
+				if (split === null) throw new Error("no split")
+
+				e.session.dispatch(split)
+				e.session.dispatch(e.session.state.tr.insertText("Title", at))
+			}
+		// Each section's page width and page number, and each paragraph's text, those with a page break marked.
+		const shown = (xml: string): string =>
+			[...xml.matchAll(/<w:p>.*?<\/w:p>|<w:p\/>|<w:sectPr>.*?<\/w:sectPr>/gu)]
+				.map(([part]) => {
+					const text = [...part.matchAll(/<w:t(?: [^>]*)?>([^<]*)/gu)].map(run => run[1]).join("")
+					const number = /<w:pgNumType [^>]*w:start="(\d+)"/u.exec(part)?.[1]
+					const width = /<w:pgSz [^>]*w:w="(\d+)"/u.exec(part)?.[1]
+
+					return `${text}${part.includes("<w:pageBreakBefore") ? "^" : ""}${width === undefined ? "" : `[${width}${number === undefined ? "" : ` from ${number}`}]`}`
+				})
+				.join("|")
+
+		it.each<[string, string, Edit, string]>([
+			["a paragraph, a page style of its own", first("Wide1"), title(0), "Title|Zero|One|[16838]"],
+			["a paragraph, the default page style by name", first("Same"), title(0), "Title|Zero|One|[11906]"],
+			["a paragraph, a page style its common style names", first("Cover"), title(0), "Title|Zero|One|[16838]"],
+			["a paragraph, page numbers starting anew", first("Fifth"), title(0), "Title|Zero|One|[16838 from 5]"],
+			[
+				"a table",
+				first("Wide1"),
+				async e => {
+					e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, paragraphAt(e, 0) + 1)))
+					await e.editor.execute({ type: "table.insert", rows: 1, cols: 1 } as DocxEditorCommand)
+				},
+				"|Zero|One|[16838]"
+			],
+			["a paragraph, further on", `<text:p>Before</text:p>${first("Wide1")}`, title(1), "Before[11906]|Title|Zero|One|[16838]"],
+			[
+				"a paragraph, the pages set up too",
+				first("Wide1"),
+				async e => {
+					await title(0)(e)
+					await PAGE(e)
+				},
+				"Title|Zero|One|[16838]"
+			],
+			[
+				"a paragraph, a section break after it",
+				first("Fifth"),
+				async e => {
+					await title(0)(e)
+					await caret(1, { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand)(e)
+				},
+				"Title|Z[16838 from 5]|ero|One|[16838]"
+			]
+		])("stays on its pages: %s", async (_name, body, edit, expected) => {
+			const e = await editOdt(odtBytes({ ...PAGE_STYLES, body }))
+
+			await edit(e)
+
+			const read = await translateOdt(bytesSource((await writeOdt(e.source, await odtEditsOf(e))).bytes))
+
+			if (!read.ok) throw new Error(read.message)
+
+			expect(shown(decodeUtf8(read.translation.parts.get("word/document.xml") as Uint8Array))).toBe(expected)
+		})
+	})
+
+	it("keeps a removed first paragraph's bookmark and page style at the paragraph after it", async () => {
+		const { content } = await save(
+			{
+				...TITLED,
+				body: '<text:p text:style-name="P1"><text:bookmark-start text:name="Top"/>Opening</text:p><text:p>Two</text:p><text:p>Th<text:bookmark-end text:name="Top"/>ree</text:p>'
+			},
+			e => {
+				const at = paragraphAt(e, 0)
+
+				e.session.dispatch(e.session.state.tr.delete(at, at + (e.session.state.doc.nodeAt(at)?.nodeSize ?? 0)))
+			}
+		)
+
+		const style = /<text:p text:style-name="([^"]+)"><text:bookmark-start text:name="Top"\/>Two/u.exec(content)?.[1]
+
+		expect(content).toMatch(new RegExp(`<style:style style:name="${style}"[^>]*style:master-page-name="First_20_Page"`, "u"))
+	})
+
+	describe("page columns a page setup leaves alone", () => {
+		const columned = (columns: string): OdtParts => ({
+			styles: STYLES,
+			stylesAutomatic: `<style:page-layout style:name="pm1"><style:page-layout-properties fo:page-width="21cm" fo:page-height="29.7cm" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm">${columns}</style:page-layout-properties></style:page-layout>`,
+			body: "<text:p>One</text:p><text:p>Two</text:p><text:p>Three</text:p>"
+		})
+		const setup = (margins: Record<string, number>): Edit => caret(0, { type: "page.setup", margins } as DocxEditorCommand)
+		const LINED =
+			'<style:columns fo:column-count="2" fo:column-gap="0.5cm"><style:column-sep style:width="0.1cm" style:color="#ff0000" style:height="50%" style:vertical-align="middle"/></style:columns>'
+		const UNEQUAL =
+			'<style:columns fo:column-count="2"><style:column style:rel-width="3000*" fo:start-indent="0cm" fo:end-indent="0.25cm"/><style:column style:rel-width="6000*" fo:start-indent="0.25cm" fo:end-indent="0cm"/></style:columns>'
+
+		it.each([{ left: 1080 }, { top: 1440 }])("keep the look of their line: %o", async margins => {
+			expect((await save(columned(LINED), setup(margins))).styles).toContain(LINED)
+		})
+		it.each([{ left: 1080 }, { top: 1440 }])("of unequal widths keep their shares: %o", async margins => {
+			expect((await save(columned(UNEQUAL), setup(margins))).styles).toContain(UNEQUAL)
+		})
+		it("keep the look of their line on the pages of a section split off", async () => {
+			const { styles } = await save(
+				columned(LINED),
+				caret(1, { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand),
+				setup({ left: 1080 })
+			)
+
+			expect(styles.split(LINED)).toHaveLength(3)
+		})
+	})
+
+	describe("a section break deleted", () => {
+		const PAGES = (same: boolean): OdtParts => ({
+			styles: STYLES,
+			stylesAutomatic: [
+				["pm1", "21cm", "29.7cm"],
+				["pm2", "29.7cm", "21cm"],
+				["pm3", "14.8cm", "21cm"]
+			]
+				.map(
+					([name, width, height]) =>
+						`<style:page-layout style:name="${name}"><style:page-layout-properties fo:page-width="${same ? "21cm" : width}" fo:page-height="${same ? "29.7cm" : height}" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm"/></style:page-layout>`
+				)
+				.join(""),
+			masters: ["Standard", "Second", "Third"]
+				.map((name, k) => `<style:master-page style:name="${name}" style:page-layout-name="pm${k + 1}"/>`)
+				.join(""),
+			automatic:
+				'<style:style style:name="S2" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Second"/>' +
+				'<style:style style:name="S3" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Third"/>' +
+				'<style:style style:name="S2h" style:family="paragraph" style:parent-style-name="Heading" style:master-page-name="Second"/>' +
+				'<style:style style:name="T2" style:family="table" style:master-page-name="Second"><style:table-properties style:width="10cm" table:align="left"/></style:style>',
+			body: ""
+		})
+		const table = (style: string, text: string): string =>
+			`<table:table table:name="${text}"${style}><table:table-column/><table:table-row><table:table-cell office:value-type="string"><text:p>${text}</text:p></table:table-cell></table:table-row></table:table>`
+		const second = (text: string): string => `<text:p text:style-name="S2">${text}</text:p>`
+		const p = (text: string): string => (text === "" ? "<text:p/>" : `<text:p>${text}</text:p>`)
+		const deleteBreak =
+			(index: number): Edit =>
+			async e => {
+				const at = paragraphAt(e, index) + 1
+
+				e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, at)))
+				expect(await e.editor.execute({ type: "section.deleteBreak" } as DocxEditorCommand)).toBe(true)
+			}
+		const enter =
+			(index: number, offset: number): Edit =>
+			e => {
+				const at = paragraphAt(e, index) + 1 + offset
+
+				e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, at)))
+
+				const split = splitParagraph(e.session.state, e.session.formats)
+
+				if (split === null) throw new Error("no split")
+
+				e.session.dispatch(split)
+			}
+		// The page sizes of the saved file's sections, and its text.
+		const saved = async (same: boolean, body: string, edits: Edit[]): Promise<{ widths: string[]; text: string }> => {
+			const e = await editOdt(
+				odtBytes({ ...PAGES(same), styles: `${STYLES}<style:style style:name="Heading" style:family="paragraph"/>`, body })
+			)
+
+			for (const edit of edits) await edit(e)
+
+			const read = await translateOdt(bytesSource((await writeOdt(e.source, await odtEditsOf(e))).bytes))
+
+			if (!read.ok) throw new Error(read.message)
+
+			const xml = decodeUtf8(read.translation.parts.get("word/document.xml") as Uint8Array)
+
+			return {
+				widths: [...xml.matchAll(/<w:pgSz [^>]*w:w="(\d+)"/gu)].map(match => match[1] ?? ""),
+				text: [...xml.matchAll(/<w:p>.*?<\/w:p>|<w:p\/>/gu)]
+					.map(paragraph => [...paragraph[0].matchAll(/<w:t(?: [^>]*)?>([^<]*)/gu)].map(run => run[1]).join(""))
+					.join("|")
+			}
+		}
+		const A4 = "11906"
+		const WIDE = "16838"
+		const SMALL = "8391"
+		const cases: readonly [string, string, Edit[], string[], string][] = [
+			["text | text", p("One") + p("Two") + second("Three") + p("Four"), [deleteBreak(0)], [WIDE], "One|TwoThree|Four"],
+			["one paragraph | text", p("Two") + second("Three") + p("Four"), [deleteBreak(0)], [WIDE], "TwoThree|Four"],
+			["empty | text", p("One") + p("") + second("Three") + p("Four"), [deleteBreak(0)], [WIDE], "One|Three|Four"],
+			[
+				"text | heading",
+				p("One") + p("Two") + '<text:p text:style-name="S2h">Three</text:p>' + p("Four"),
+				[deleteBreak(0)],
+				[WIDE],
+				"One|TwoThree|Four"
+			],
+			[
+				"empty | empty, another empty one before",
+				p("One") + p("") + p("Two") + p("") + second("") + p("Five"),
+				[deleteBreak(0)],
+				[WIDE],
+				"One||Two||Five"
+			],
+			[
+				"text | table",
+				p("One") + p("Two") + table(' table:style-name="T2"', "Cell") + p("Four"),
+				[deleteBreak(0)],
+				[WIDE],
+				"One|Two|Cell|Four"
+			],
+			[
+				"table first | text",
+				table("", "Cell") + p("Two") + second("Three") + p("Four"),
+				[deleteBreak(1)],
+				[WIDE],
+				"Cell|TwoThree|Four"
+			],
+			[
+				"one paragraph between two breaks, the later deleted",
+				p("One") + p("Two") + second("Three") + '<text:p text:style-name="S3">Four</text:p>' + p("Five"),
+				[deleteBreak(2)],
+				[A4, SMALL],
+				"One|Two|ThreeFour|Five"
+			],
+			[
+				"both of two breaks",
+				p("One") + p("Two") + second("Three") + p("Four") + '<text:p text:style-name="S3">Five</text:p>' + p("Six"),
+				[deleteBreak(0), deleteBreak(0)],
+				[SMALL],
+				"One|TwoThree|FourFive|Six"
+			],
+			[
+				"the first of two breaks",
+				p("One") + p("Two") + second("Three") + p("Four") + '<text:p text:style-name="S3">Five</text:p>' + p("Six"),
+				[deleteBreak(0)],
+				[WIDE, SMALL],
+				"One|TwoThree|Four|Five|Six"
+			],
+			[
+				"text | text, a paragraph split before it",
+				p("One two") + p("Two") + second("Three") + p("Four"),
+				[enter(0, 3), deleteBreak(0)],
+				[WIDE],
+				"One| two|TwoThree|Four"
+			]
+		]
+
+		it.each(cases)("%s, the pages set up apart", async (_name, body, edits, widths, text) => {
+			expect(await saved(false, body, edits)).toEqual({ widths, text })
+		})
+		it.each(cases)("%s, the pages set up alike", async (_name, body, edits, widths, text) => {
+			expect(await saved(true, body, edits)).toEqual({ widths: widths.map(() => A4), text })
+		})
+		describe("on page styles of their own", () => {
+			const layout = (name: string, width: string, spacing = ""): string =>
+				`<style:page-layout style:name="${name}"><style:page-layout-properties fo:page-width="${width}" fo:page-height="25cm" fo:margin-top="2cm" fo:margin-bottom="2cm" fo:margin-left="2cm" fo:margin-right="2cm"/>${spacing}</style:page-layout>`
+			const head = (kind: string, text: string): string =>
+				text === "" ? "" : `<style:${kind}><text:p>${text}</text:p></style:${kind}>`
+			// The header and footer texts of the first and the second page style.
+			const styled = (first: string, later: string, footer = "", spacing = "", number = ""): OdtParts => ({
+				...PAGES(false),
+				stylesAutomatic: `${layout("pm1", "21cm", spacing)}${layout("pm2", "15cm")}`,
+				masters:
+					`<style:master-page style:name="Standard" style:page-layout-name="pm1">${head("header", first)}${head("footer", footer)}</style:master-page>` +
+					`<style:master-page style:name="Second" style:page-layout-name="pm2">${head("header", later)}</style:master-page>`,
+				automatic: `<style:style style:name="S2" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Second">${number}</style:style>`,
+				body: p("Title") + p("By me") + second("Chapter") + p("Text")
+			})
+			const SPACED =
+				'<style:header-style><style:header-footer-properties fo:min-height="0.6cm" fo:margin-bottom="0.5cm"/></style:header-style>'
+			const joined = async (parts: OdtParts, ...more: Edit[]): Promise<{ document: string; stories: string; content: string }> => {
+				const e = await editOdt(odtBytes(parts))
+
+				await deleteBreak(0)(e)
+				for (const edit of more) await edit(e)
+
+				const { bytes } = await writeOdt(e.source, await odtEditsOf(e))
+				const read = await translateOdt(bytesSource(bytes))
+
+				if (!read.ok) throw new Error(read.message)
+
+				const part = (name: string): string => decodeUtf8(read.translation.parts.get(name) as Uint8Array)
+
+				return {
+					document: part("word/document.xml"),
+					stories: [...read.translation.parts.keys()]
+						.filter(name => /^word\/(?:header|footer)\d+\.xml$/u.test(name))
+						.map(name => part(name).replace(/<[^>]*>/gu, ""))
+						.join("|"),
+					content: await zipPartText(bytes)
+				}
+			}
+
+			it.each([
+				["the same header", "Head", "Head", "", "Head"],
+				["headers of their own", "First", "Then", "", "Then"],
+				["a header on the later only", "", "Then", "", "Then"],
+				["a header on the first only", "First", "", "", "First"],
+				["a header and a footer on the first only", "First", "", "Foot", "First|Foot"],
+				["a footer on the first, a header on the later", "", "Then", "Foot", "Then|Foot"]
+			])("%s", async (_name, first, second, footer, stories) => {
+				for (const spacing of ["", SPACED]) {
+					const saved = await joined(styled(first, second, footer, spacing))
+
+					expect(saved.document.match(/<w:pgSz [^>]*>/gu)).toEqual([expect.stringContaining('w:w="8504"')])
+					expect(saved.stories).toBe(stories)
+				}
+			})
+			// The break taken out and put after another paragraph: before or after it, in either order.
+			it.each([
+				["no headers", "", ""],
+				["the same header", "Head", "Head"],
+				["headers of their own", "First", "Then"],
+				["a header on the later only", "", "Then"],
+				["a header on the first only", "First", ""]
+			])("moved, with %s", async (_name, first, second) => {
+				const parts = styled(first, second)
+				const insert =
+					(index: number, place: "start" | "inside" | "end"): Edit =>
+					async e => {
+						const from = paragraphAt(e, index) + 1
+						const size = e.session.state.doc.nodeAt(from - 1)?.content.size ?? 0
+						const at = from + (place === "start" ? 0 : place === "inside" ? 2 : size)
+
+						e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, at)))
+						expect(
+							await e.editor.execute({ type: "insert.sectionBreak", kind: "nextPage" } as unknown as DocxEditorCommand)
+						).toBe(true)
+					}
+
+				for (const place of ["start", "inside", "end"] as const)
+					for (const [name, edits] of [
+						["deleted, then put before", [deleteBreak(0), insert(0, place)]],
+						["deleted, then put after", [deleteBreak(0), insert(2, place)]],
+						["put before, then deleted", [insert(0, place), deleteBreak(1)]],
+						["put after, then deleted", [insert(3, place), deleteBreak(0)]]
+					] as const) {
+						const e = await editOdt(odtBytes(parts))
+
+						for (const edit of edits) await edit(e)
+
+						const edited = await odtEditsOf(e)
+						const written = await writeOdt(e.source, edited).catch((error: unknown) => {
+							throw new Error(`${name} at the ${place}: ${String(error)}`)
+						})
+						const read = await translateOdt(bytesSource(written.bytes))
+
+						if (!read.ok) throw new Error(read.message)
+
+						const pages = (bytes: Uint8Array | undefined): string[] =>
+							decodeUtf8(bytes ?? new Uint8Array())
+								.split("</w:sectPr>")
+								.map(part =>
+									[...part.matchAll(/<w:t(?: [^>]*)?>([^<]*)|<w:pgSz [^>]*w:w="(\d+)"/gu)]
+										.map(match => match[1] ?? match[2])
+										.join("")
+								)
+
+						expect(pages(read.translation.parts.get("word/document.xml") as Uint8Array), `${name} at the ${place}`).toEqual(
+							pages(edited.parts.get("word/document.xml"))
+						)
+					}
+			})
+			it("with the pages set up anew in the same edit", async () => {
+				for (const [first, second] of [
+					["First", "Then"],
+					["First", ""]
+				] as const) {
+					const saved = await joined(
+						styled(first, second),
+						caret(0, { type: "page.setup", margins: { left: 1080 } } as DocxEditorCommand)
+					)
+
+					expect(saved.document).toContain('w:left="1080"')
+					expect(saved.stories).toBe(second === "" ? first : second)
+				}
+			})
+			it("the later one's page numbers starting anew", async () => {
+				const saved = await joined(styled("First", "Then", "", "", '<style:paragraph-properties style:page-number="3"/>'))
+
+				expect(saved.document.match(/<w:pgNumType [^>]*>/gu)).toEqual(['<w:pgNumType w:start="3"/>'])
+				expect(saved.content).toContain('style:page-number="3"')
+			})
+			it("the first one's page numbers starting anew", async () => {
+				const parts = styled("", "")
+				const saved = await joined({
+					...parts,
+					automatic: `${parts.automatic ?? ""}<style:style style:name="S1" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Standard"><style:paragraph-properties style:page-number="7"/></style:style>`,
+					body: parts.body.replace("<text:p>Title", '<text:p text:style-name="S1">Title')
+				})
+
+				expect(saved.document).not.toContain("w:pgNumType")
+			})
+			it("a title page chain before a page style without a title page", async () => {
+				for (const second of ["Then", ""]) {
+					const parts = styled("Every", second)
+					const saved = await joined({
+						...parts,
+						masters: `${parts.masters ?? ""}<style:master-page style:name="First" style:page-layout-name="pm1" style:next-style-name="Standard">${head("header", "Title head")}</style:master-page>`,
+						automatic: `${parts.automatic ?? ""}<style:style style:name="S1" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="First"/>`,
+						body: parts.body.replace("<text:p>Title", '<text:p text:style-name="S1">Title')
+					})
+
+					expect(saved.document).not.toContain("w:titlePg")
+					expect(saved.stories).toBe(second === "" ? "Every" : second)
+				}
+			})
+			it("the second of three, and two of them", async () => {
+				const parts = styled("First", "Then")
+				const three = {
+					...parts,
+					masters: `${parts.masters ?? ""}<style:master-page style:name="Third" style:page-layout-name="pm1">${head("header", "Last")}</style:master-page>`,
+					automatic: `${parts.automatic ?? ""}<style:style style:name="S3" style:family="paragraph" style:parent-style-name="Standard" style:master-page-name="Third"/>`,
+					body: `${parts.body}<text:p text:style-name="S3">End</text:p><text:p>Fin</text:p>`
+				}
+				const e = await editOdt(odtBytes(three))
+
+				await deleteBreak(2)(e)
+				await expect(odtEditsOf(e).then(edits => writeOdt(e.source, edits))).resolves.toBeDefined()
+				expect((await joined(three, deleteBreak(0))).stories).toBe("Last")
+			})
+		})
+		it("the editor made, once it is saved and opened again", async () => {
+			const e = await editOdt(odtBytes({ ...PAGES(false), body: p("One") + p("Two") + p("Three") }))
+
+			await caret(1, { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand)(e)
+
+			const again = await editOdt((await writeOdt(e.source, await odtEditsOf(e))).bytes)
+
+			await deleteBreak(0)(again)
+
+			const content = await zipPartText((await writeOdt(again.source, await odtEditsOf(again))).bytes)
+
+			expect(content).toContain("Three")
+			expect(content.match(/<text:p[ >]/gu)).toHaveLength(3)
+		})
 	})
 })

@@ -1,15 +1,17 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it, vi } from "vitest"
+import type { Node } from "prosemirror-model"
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { ZipArchive, bytesSource, type PartBytes } from "@filen/office/core/opc"
 import { decodeUtf8, parseXml } from "@filen/office/core/xml"
+import { splitParagraph } from "../core/docx/paged/index"
 import { translateOdt } from "../core/odt/index"
 import { blipEffects } from "../core/odt/write/drawings"
 import { releasedPictures } from "../core/odt/write/pictures"
 import { OdtWriteRefusal, proveOdtWritten, writeOdt } from "../core/odt/write/writer"
 import { exifJpeg, odtBytes, type OdtParts } from "./odtFixtures"
-import { editOdt, odtEditsOf, odtSource, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { editOdt, firstText, odtEditsOf, odtSource, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 import { PNG, paragraphs } from "./rtfWriteFixtures"
 import { RtfAborted, jobOf } from "../core/rtf/turns"
 
@@ -760,5 +762,232 @@ describe("ODT writer: pictures the written content names", () => {
 
 		await expect(releasedPictures(await archived(), content, undefined, job)).rejects.toThrow(RtfAborted)
 		expect(pauses).toBe(3)
+	})
+})
+
+describe("ODT writer: frames anchored to the page", () => {
+	const frame = (name: string, x: number, page = ""): string =>
+		`<draw:frame draw:style-name="fr1" draw:name="${name}" text:anchor-type="page"${page} svg:x="${x}cm" svg:y="2cm" svg:width="3cm" svg:height="2cm" draw:z-index="0"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+	const box = (text: string): string =>
+		`<draw:frame draw:style-name="fr1" draw:name="Box" text:anchor-type="page" svg:x="1cm" svg:y="2cm" svg:width="4cm" svg:height="2cm" draw:z-index="0"><draw:text-box><text:p>${text}</text:p></draw:text-box></draw:frame>`
+	const parts = (frames: string, rest = "<text:p>First words</text:p><text:p>Second</text:p>"): OdtParts => ({
+		automatic:
+			'<style:style style:name="fr1" style:family="graphic"><style:graphic-properties style:wrap="none" style:horizontal-pos="from-left" style:horizontal-rel="page" style:vertical-pos="from-top" style:vertical-rel="page"/></style:style>',
+		body: `<text:sequence-decls><text:sequence-decl text:display-outline-level="0" text:name="Table"/></text:sequence-decls>${frames}${rest}`,
+		extra: [{ name: "Pictures/a.png", data: PNG }]
+	})
+	const selectNth = (opened: OdtEditing, nth: number): void => {
+		const found: number[] = []
+
+		opened.session.state.doc.descendants((node, pos) => {
+			if (node.type.name === "drawing") found.push(pos)
+
+			return true
+		})
+		opened.session.dispatch(opened.session.state.tr.setSelection(NodeSelection.create(opened.session.state.doc, found[nth] ?? -1)))
+	}
+	const text = (content: string): string => content.slice(content.indexOf("<office:text>")).replace(/ xmlns:\w+="[^"]*"/gu, "")
+	const drawings = (xml: string): number => xml.split("<w:drawing>").length - 1
+	const deleteNth = (opened: OdtEditing, nth: number): void => {
+		selectNth(opened, nth)
+		opened.session.dispatch(opened.session.state.tr.deleteSelection())
+	}
+
+	it.each([
+		["moved", { type: "drawing.position", x: 720_000, y: 1_440_000 }],
+		["resized", { type: "drawing.resize", cx: 720_000, cy: 720_000 }],
+		["described", { type: "drawing.altText", text: "A dot" }]
+	])("one %s stays on its page, once", async (_name, command) => {
+		for (const [frames, nth, page] of [
+			[frame("A", 1), 0, ""],
+			[frame("A", 1) + frame("B", 9) + frame("C", 1), 1, ""],
+			[frame("A", 1, ' text:anchor-page-number="2"'), 0, ' text:anchor-page-number="2"']
+		] as const) {
+			const opened = await editing(parts(frames))
+
+			selectNth(opened, nth)
+			await run(opened, command as DocxEditorCommand)
+
+			const { content, document } = await saved(opened)
+			const written = text(content)
+			const count = frames.split("<draw:frame").length - 1
+
+			expect(drawings(document)).toBe(count)
+			expect(written.match(/<draw:frame [^>]*text:anchor-type="page"/gu)).toHaveLength(count)
+			expect(written).toMatch(/<\/text:sequence-decls>(<draw:frame [^>]*>.*?<\/draw:frame>)+<text:p/u)
+			expect(written).toContain(`text:anchor-type="page"${page}`)
+		}
+	})
+
+	it("one deleted goes, the others stay; the only one takes its picture along", async () => {
+		const opened = await editing(parts(frame("A", 1) + frame("B", 1) + frame("C", 9)))
+
+		deleteNth(opened, 0)
+
+		const left = await saved(opened)
+
+		expect(drawings(left.document)).toBe(2)
+		expect(left.content).toContain('draw:name="C"')
+
+		const alone = await editing(parts(frame("A", 1)))
+
+		deleteNth(alone, 0)
+
+		const none = await saved(alone)
+
+		expect(none.content).not.toContain("<draw:frame")
+		expect(none.content).toContain("<text:sequence-decls>")
+	})
+
+	it("one goes with its paragraph, and stays when that is split before it, or text comes after it", async () => {
+		const gone = await editing(parts(frame("A", 1)))
+
+		gone.session.dispatch(gone.session.state.tr.delete(paragraphAt(gone, 0), paragraphAt(gone, 1)))
+		expect((await saved(gone)).content).not.toContain("<draw:frame")
+
+		for (const typed of ["", "More "]) {
+			const split = await editing(parts(frame("A", 1)))
+
+			split.session.dispatch(
+				split.session.state.tr.setSelection(TextSelection.create(split.session.state.doc, paragraphAt(split, 0) + 1))
+			)
+
+			const tr = splitParagraph(split.session.state, split.session.formats)
+
+			if (tr === null) throw new Error("no split")
+
+			split.session.dispatch(tr)
+
+			if (typed !== "") split.session.dispatch(split.session.state.tr.insertText(typed, paragraphAt(split, 2) - 1))
+
+			const { document } = await saved(split)
+
+			expect(drawings(document)).toBe(1)
+			expect(document.indexOf("<w:drawing>")).toBeGreaterThan(document.indexOf("</w:p>"))
+		}
+	})
+
+	it("one moved into another paragraph is anchored there", async () => {
+		const opened = await editing(parts(frame("A", 1)))
+		let drawing: Node | undefined
+
+		opened.session.state.doc.descendants(node => {
+			if (node.type.name === "drawing") drawing = node
+
+			return true
+		})
+		deleteNth(opened, 0)
+
+		if (drawing === undefined) throw new Error("nothing to move")
+
+		opened.session.dispatch(opened.session.state.tr.insert(paragraphAt(opened, 1) + 1, drawing))
+
+		const { content, document } = await saved(opened)
+
+		expect(drawings(document)).toBe(1)
+		expect(text(content)).toMatch(/<text:p[^>]*>First words<\/text:p><text:p[^>]*><draw:frame [^>]*text:anchor-type="paragraph"/u)
+	})
+
+	it("a text box typed into keeps its frame, and one moved its place on the page", async () => {
+		const opened = await editing(parts(box("Inside") + frame("B", 9)))
+		const edits = await odtEditsOf(opened)
+		const xml = decodeUtf8(opened.source.translation.parts.get("word/document.xml") as Uint8Array)
+		const typed = new Map([...edits.parts, ["word/document.xml", new TextEncoder().encode(xml.replace(">Inside<", ">Inside, more<"))]])
+		const written = text(await zipPartText((await writeOdt(opened.source, { parts: typed })).bytes))
+
+		expect(written).toMatch(
+			/<draw:frame draw:style-name="fr1" draw:name="Box" [^>]*><draw:text-box><text:p>Inside, more<\/text:p><\/draw:text-box><\/draw:frame><draw:frame [^>]*draw:name="B"/u
+		)
+
+		selectNth(opened, 0)
+		await run(opened, { type: "drawing.position", x: 720_000, y: 1_440_000 } as unknown as DocxEditorCommand)
+		expect(text((await saved(opened)).content)).toMatch(/<draw:frame [^>]*text:anchor-type="page"[^>]*><draw:text-box>/u)
+	})
+
+	it("a picture before a text box is read beside it, and each saves moved, deleted and with text typed after them", async () => {
+		const frames = frame("A", 9) + box("Inside")
+		const opened = await editing(parts(frames))
+		const translated = decodeUtf8(opened.source.translation.parts.get("word/document.xml") as Uint8Array)
+
+		expect(translated.match(/<w:txbxContent>.*?<\/w:txbxContent>/su)?.[0]).toContain("Inside")
+		expect(translated.match(/<w:txbxContent>.*?<\/w:txbxContent>/su)?.[0]).not.toContain("<w:drawing>")
+
+		for (const nth of [0, 1]) {
+			const moved = await editing(parts(frames))
+
+			selectNth(moved, nth)
+			await run(moved, { type: "drawing.position", x: 720_000, y: 1_440_000 } as unknown as DocxEditorCommand)
+
+			const { content, document } = await saved(moved)
+
+			expect(drawings(document)).toBe(2)
+			expect(text(content).match(/<draw:frame [^>]*text:anchor-type="page"/gu)).toHaveLength(2)
+
+			const deleted = await editing(parts(frames))
+
+			deleteNth(deleted, nth)
+
+			const left = text((await saved(deleted)).content)
+
+			expect(left.match(/<draw:frame /gu)).toHaveLength(1)
+			expect(left).toContain(nth === 0 ? 'draw:name="Box"' : 'draw:name="A"')
+		}
+
+		const typed = await editing(parts(frames))
+
+		typed.session.dispatch(typed.session.state.tr.insertText("Typed ", firstText(typed.session.state.doc)))
+
+		const { content } = await saved(typed)
+
+		expect(text(content)).toContain(`${frames}<text:p>Typed First words</text:p>`)
+
+		// Before them, where the caret goes first.
+		const first = await editing(parts(frames))
+
+		first.session.dispatch(first.session.state.tr.insertText("Typed ", paragraphAt(first, 0) + 1))
+		expect(drawings((await saved(first)).document)).toBe(2)
+	})
+
+	it("those before a table save with a paragraph more in its first cell, or a row above", async () => {
+		const table =
+			'<table:table table:name="T"><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell><text:p>a1</text:p></table:table-cell><table:table-cell><text:p>b1</text:p></table:table-cell></table:table-row></table:table><text:p>After</text:p>'
+
+		for (const row of [false, true]) {
+			const opened = await editing(parts(frame("A", 1) + frame("B", 9), table))
+
+			opened.session.dispatch(
+				opened.session.state.tr.setSelection(TextSelection.create(opened.session.state.doc, paragraphAt(opened, 0) + 1))
+			)
+
+			if (row) await run(opened, { type: "table.row.insertAbove" })
+			else {
+				const tr = splitParagraph(opened.session.state, opened.session.formats)
+
+				if (tr === null) throw new Error("no split")
+
+				opened.session.dispatch(tr)
+			}
+
+			const { content, document } = await saved(opened)
+
+			expect(drawings(document)).toBe(2)
+			expect(content).toContain('table:name="T"')
+		}
+	})
+
+	it("those before a paragraph whose list the edit changed stay before it", async () => {
+		const opened = await editing(parts(frame("A", 1), "<text:p>First words</text:p><text:p>Second</text:p>"))
+
+		opened.session.dispatch(
+			opened.session.state.tr.setSelection(
+				TextSelection.create(opened.session.state.doc, paragraphAt(opened, 0) + 3, paragraphAt(opened, 1) + 2)
+			)
+		)
+		await run(opened, { type: "list.bullet" })
+
+		const { content, document } = await saved(opened)
+
+		expect(drawings(document)).toBe(1)
+		expect(text(content)).toMatch(/<draw:frame [^>]*text:anchor-type="page".*<\/draw:frame><text:list /u)
 	})
 })

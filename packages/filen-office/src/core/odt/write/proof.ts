@@ -8,11 +8,21 @@ import { RtfAborted, turn, type RtfJob } from "../../rtf/turns"
 import { assertWellFormed, assertWellFormedSliced, decodeUtf8, encodeUtf8, parseXml, type Slicing, type XmlDocument } from "../../xml/index"
 import { translateOdt } from "../translate"
 import { OdtWriteRefusal } from "./emit"
-import { blankStory, Meaning } from "./meaning"
+import { blankStory, Meaning, type TableMeanings } from "./meaning"
 import { runMeaning, translateRun, type SpanFrame } from "./span"
 import type { OdtSource } from "./source"
 import { BODY_PART, OdtPlan, type Segment } from "./plan"
-import { bodyOf, EditedDocument, equalBytes, relationshipsOf, RELS_PART, settingsOf, type WriteResult } from "./edited"
+import {
+	bodyOf,
+	EditedDocument,
+	equalBytes,
+	partRelationships,
+	relationshipsOf,
+	RELS_PART,
+	settingsOf,
+	type Relationships,
+	type WriteResult
+} from "./edited"
 import { META, savedMeta, THUMBNAIL, withoutThumbnail } from "./package"
 
 // The proof of a save: the written file translated again and compared with what the edit made.
@@ -33,13 +43,25 @@ function digestOf(text: string): string {
 }
 
 // The meaning of a translation's body blocks and sections, and of the edit's (`source`: the body it started from).
+// `bytes`: a part of it, `rels` the document's relationships.
 async function meaningOf(
-	parts: (name: string) => XmlDocument | undefined,
-	rels: Map<string, { target: string; external: boolean; type: string }>,
+	read: (name: string) => XmlDocument | undefined,
+	bytes: (name: string) => Uint8Array | undefined,
+	rels: Relationships,
 	media: (part: string) => string,
 	job: RtfJob | undefined,
-	source?: XmlDocument
+	source?: XmlDocument,
+	tables?: TableMeanings
 ): Promise<{ blocks: string[]; sections: string[] }> {
+	const names = new Map<XmlDocument, string>()
+	const parts = (name: string): XmlDocument | undefined => {
+		const document = read(name)
+
+		if (document !== undefined) names.set(document, name)
+
+		return document
+	}
+	const relsOf = partRelationships(rels, bytes)
 	const body = parts(BODY_PART)
 
 	if (body === undefined) return { blocks: [], sections: [] }
@@ -53,8 +75,8 @@ async function meaningOf(
 
 		return relationship === undefined ? undefined : parts(`word/${relationship.target}`)
 	}
-	const target = (id: string): string => {
-		const relationship = rels.get(id)
+	const target = (id: string, document: XmlDocument): string => {
+		const relationship = relsOf(names.get(document)).get(id)
 
 		if (relationship === undefined) return `?${id}`
 		if (relationship.external) return `url:${relationship.target}`
@@ -72,6 +94,7 @@ async function meaningOf(
 		target,
 		compact: digestOf,
 		...(source === undefined ? {} : { source }),
+		...(tables === undefined ? {} : { tables }),
 		...(settings === undefined ? {} : { evenAndOdd: settings.evenAndOdd, notes: settings.notes }),
 		story: id => {
 			const known = stories.get(id)
@@ -99,42 +122,48 @@ async function meaningOf(
 		}
 	})
 
-	const read = await meaning.bodyIn(body, bodyOf(body), job === undefined ? undefined : async () => (job.due() ? turn(job) : undefined))
+	const meant = await meaning.bodyIn(body, bodyOf(body), job === undefined ? undefined : async () => (job.due() ? turn(job) : undefined))
 
 	// Mirror margins are the whole document's: read with its sections.
-	return settings?.mirror === true ? { blocks: read.blocks, sections: [...read.sections, "mirrorMargins"] } : read
+	return settings?.mirror === true ? { blocks: meant.blocks, sections: [...meant.sections, "mirrorMargins"] } : meant
 }
 
-// What the edit means (verify's expectation); the same from one write to the next.
+// What the edit means (verify's expectation); the same from one write to the next. `tables` takes its tables' cells.
 export async function expectedOf(
 	plan: OdtPlan,
 	doc: EditedDocument,
 	result: WriteResult,
-	job: RtfJob | undefined
+	job: RtfJob | undefined,
+	tables?: TableMeanings
 ): Promise<{ blocks: string[]; sections: string[] }> {
 	doc.expected ??= await meaningOf(
 		name => plan.editedXml(name),
+		name => plan.editedPart(name),
 		doc.eRels,
 		part => plan.translation.media.get(part) ?? result.pictureParts.get(part) ?? part,
 		job,
-		doc.tBody
+		doc.tBody,
+		tables
 	)
 
 	return doc.expected
 }
 
 // Compares the written file's reading with the edit, segment by segment. Units whose kept bytes read differently
-// come back to be rewritten; a rewritten segment that reads differently refuses (or, in Gate 1, locks).
+// come back to be rewritten; a rewritten segment that reads differently refuses (or, in Gate 1, locks). `tables`: the
+// edit's tables' cells, to tell which paragraphs of one read differently (wrongParagraphs, by block).
 export async function verify(
 	expected: { readonly blocks: readonly string[]; readonly sections: readonly string[] },
 	result: WriteResult,
 	packaged: Uint8Array,
 	source: ZipArchive,
-	job: RtfJob | undefined
+	job: RtfJob | undefined,
+	tables?: TableMeanings
 ): Promise<{
 	readonly again: Set<number>
 	readonly wrong: Set<number>
 	readonly wrongBlocks: Set<number>
+	readonly wrongParagraphs: ReadonlyMap<number, readonly number[]>
 	readonly message: string | undefined
 	readonly detail: string | undefined
 }> {
@@ -154,13 +183,18 @@ export async function verify(
 
 	const reread = read.translation
 	const rereadDocs = new Map<string, XmlDocument>()
+	const rereadBytes = (name: string): Uint8Array | undefined => {
+		const part = reread.parts.get(name)
+
+		return part instanceof Uint8Array ? part : undefined
+	}
 	const rereadPart = (name: string): XmlDocument | undefined => {
 		let document = rereadDocs.get(name)
 
 		if (document === undefined) {
-			const part = reread.parts.get(name)
+			const part = rereadBytes(name)
 
-			if (!(part instanceof Uint8Array)) return undefined
+			if (part === undefined) return undefined
 
 			document = parseXml(part)
 			rereadDocs.set(name, document)
@@ -170,11 +204,15 @@ export async function verify(
 	}
 	await turn(job)
 
+	const readTables: TableMeanings | undefined = tables === undefined ? undefined : new Map()
 	const actual = await meaningOf(
 		rereadPart,
-		relationshipsOf(reread.parts.get(RELS_PART) as Uint8Array | undefined),
+		rereadBytes,
+		relationshipsOf(rereadBytes(RELS_PART)),
 		part => reread.media.get(part) ?? part,
-		job
+		job,
+		undefined,
+		readTables
 	)
 
 	await turn(job)
@@ -182,6 +220,7 @@ export async function verify(
 	const again = new Set<number>()
 	const wrong = new Set<number>()
 	const wrongBlocks = new Set<number>()
+	const wrongParagraphs = new Map<number, readonly number[]>()
 	const wholeUnits = new Set<number>()
 	let message: string | undefined
 	let detail: string | undefined
@@ -236,7 +275,18 @@ export async function verify(
 		else if (want.length === got.length && segment.from >= 0) {
 			// Block by block where they pair (Gate 1 locks only the blocks that read differently).
 			want.forEach((block, k) => {
-				if (block !== got[k]) wrongBlocks.add(segment.from + k)
+				if (block === got[k]) return
+
+				wrongBlocks.add(segment.from + k)
+
+				const cells = tables?.get(segment.from + k)
+				const read = readTables?.get(range.from + k)
+
+				if (cells === undefined || cells.frame !== read?.frame || cells.paragraphs.length !== read.paragraphs.length) return
+
+				const paragraphs = cells.paragraphs.flatMap((text, index) => (text === read.paragraphs[index] ? [] : [index]))
+
+				if (paragraphs.length > 0) wrongParagraphs.set(segment.from + k, paragraphs)
 			})
 
 			for (const unit of units) wrong.add(unit)
@@ -279,7 +329,7 @@ export async function verify(
 	// A unit whose blocks did not pair locks whole: its blocks then stand for the unit.
 	for (const unit of wholeUnits) wrongBlocks.add(-1 - unit)
 
-	return { again, wrong, wrongBlocks, message, detail }
+	return { again, wrong, wrongBlocks, wrongParagraphs, message, detail }
 }
 
 // Where a block reads back differently, never what it reads as: the message is logged, and a block's reading is a

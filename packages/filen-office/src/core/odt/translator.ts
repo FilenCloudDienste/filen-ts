@@ -845,11 +845,11 @@ export class Translator implements PropsSink {
 			case "draw:measure":
 			case "dr3d:scene":
 				// Frames anchored to the page sit in the body: the next paragraph carries them.
-				this.pendingAnchors.push(this.frames.translate(node, "page"))
+				this.pageFrame(node)
 				break
 			case "draw:control":
 				// A push button bound to a Basic procedure is drawn; another control is not.
-				if (this.frames.drawsControl(node)) this.pendingAnchors.push(this.frames.translate(node, "page"))
+				if (this.frames.drawsControl(node)) this.pageFrame(node)
 				else this.lossy("unknownElement")
 				break
 			case "text:change": {
@@ -894,6 +894,14 @@ export class Translator implements PropsSink {
 					this.blocks(node, flow, list)
 				}
 		}
+	}
+
+	// Those waiting before it are the next paragraph's, not those of a text box's own.
+	private pageFrame(node: number): void {
+		const waiting = this.pendingAnchors.splice(0)
+		const markup = this.frames.translate(node, "page")
+
+		this.pendingAnchors.unshift(...waiting, markup)
 	}
 
 	private list(node: number, flow: Flow, outer: ListContext | undefined): void {

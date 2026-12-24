@@ -355,7 +355,7 @@ class Converter {
 	private readonly drawings = new OdtDrawings()
 	// Formula objects written, by lowered formula id.
 	private readonly formulaPaths = new Map<string, string>()
-	// Tracked changes' regions as written (text:tracked-changes), and those whose blocks are still being written.
+	// The body's tracked changes' regions as written (text:tracked-changes), and those of the blocks being written.
 	private readonly changes: Uint8Array[] = []
 	private pendingChanges: { readonly open: string; readonly deleted: string; readonly close: string }[] = []
 	private readonly lowered = new Map<string, XmlDocument>()
@@ -695,6 +695,12 @@ class Converter {
 					markup =
 						document === undefined ? "" : this.blocks(stylesStream, document, children(document, document.documentElement()))
 
+					// Its tracked changes are recorded in it (the body's are written by now), its styles being this stream's.
+					if (this.pendingChanges.length > 0) {
+						markup = `<text:tracked-changes>${this.pendingChanges.map(({ open, deleted, close }) => `${open}${deleted}${close}`).join("")}</text:tracked-changes>${markup}`
+						this.pendingChanges = []
+					}
+
 					if (!/ (?:xml:id|office:name)="/u.test(markup)) copies.set(part, markup)
 				}
 
@@ -705,7 +711,6 @@ class Converter {
 		}
 
 		await turn(this.job)
-		this.flushChanges(content.registry, referenced)
 
 		// Whether changes are tracked (w:trackRevisions, or forced by the editing restriction): Part 3 §5.5.1.
 		const trackedChanges =

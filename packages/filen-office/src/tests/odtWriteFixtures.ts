@@ -123,6 +123,35 @@ export function paragraphAt(editing: OdtEditing, index: number, options: { reado
 	return found
 }
 
+// Enters the document's story `kind` ("header", "footer", "footnote"...; the `nth` of them), its caret at the start of its
+// first text (a footer begins with a paragraph for its spacing).
+export function enterStory(editing: OdtEditing, kind: string, nth = 0): void {
+	const { editor } = editing
+	const stories = editor.edits.model.stories
+		.map((story, index) => ({ story, index }))
+		.filter(({ story }) => story.kind === kind && (story.noteType === undefined || story.noteType === "normal"))
+	const index = stories[nth]?.index
+
+	if (index === undefined || !editor.enterStory(index, -1)) throw new Error(`no ${kind}`)
+
+	editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, firstText(editor.state.doc))))
+}
+
+// The position of a document's first text.
+export function firstText(doc: Node): number {
+	let found = -1
+
+	doc.descendants((node, pos) => {
+		if (found < 0 && node.isText) found = pos
+
+		return found < 0
+	})
+
+	if (found < 0) throw new Error("no text")
+
+	return found
+}
+
 // A part of a saved package as text.
 export async function zipPartText(bytes: Uint8Array, name = "content.xml"): Promise<string> {
 	const archive = await ZipArchive.open(bytesSource(bytes))
