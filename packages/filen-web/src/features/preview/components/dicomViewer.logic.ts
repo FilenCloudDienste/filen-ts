@@ -55,8 +55,9 @@ export function windowFigure(value: number): string {
 }
 
 // Frame requests to the worker, one in flight: a newer request replaces one still waiting, so a dragged slider or a
-// held key decodes only the frames it settles on. `onOutcome` hears each frame shown, or why not.
-export function frameRequester<Outcome>(show: (frame: number) => Promise<Outcome>, onOutcome: (frame: number, outcome: Outcome) => void) {
+// held key decodes only the frames it settles on. Null drops the one waiting. `onFailed` hears of a request the worker
+// never answered, unless a newer one is waiting.
+export function frameRequester(show: (frame: number) => Promise<unknown>, onFailed: () => void): (frame: number | null) => void {
 	let waiting: number | null = null
 	let busy = false
 
@@ -68,20 +69,64 @@ export function frameRequester<Outcome>(show: (frame: number) => Promise<Outcome
 		waiting = null
 		busy = true
 		show(frame).then(
-			outcome => {
+			() => {
 				busy = false
-				onOutcome(frame, outcome)
 				pump()
 			},
 			() => {
 				busy = false
-				pump()
+
+				if (waiting === null) onFailed()
+				else pump()
 			}
 		)
 	}
 
-	return (frame: number): void => {
+	return frame => {
 		waiting = frame
 		pump()
+	}
+}
+
+export interface FrameStepper {
+	// The frame a step counts from: the one asked for until the worker shows it, else the one shown.
+	readonly at: () => number
+	readonly show: (frame: number) => void
+	// A status arrived with `frame` shown (or failed).
+	readonly shown: (frame: number) => void
+	// Playback starts from the frame shown: a request still waiting would pause it.
+	readonly play: () => void
+}
+
+// The frame asked for, kept until its status arrives: show() resolves a few animation frames before that.
+// `onWanted` hears it change, null once nothing is asked for.
+export function frameStepper(show: (frame: number) => Promise<unknown>, onWanted: (frame: number | null) => void): FrameStepper {
+	let wanted: number | null = null
+	let current = 0
+
+	const want = (frame: number | null): void => {
+		wanted = frame
+		onWanted(frame)
+	}
+
+	const request = frameRequester(show, () => {
+		want(null)
+	})
+
+	return {
+		at: () => wanted ?? current,
+		show: frame => {
+			want(frame)
+			request(frame)
+		},
+		shown: frame => {
+			current = frame
+
+			if (wanted === frame) want(null)
+		},
+		play: () => {
+			want(null)
+			request(null)
+		}
 	}
 }

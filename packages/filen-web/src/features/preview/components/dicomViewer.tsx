@@ -40,7 +40,7 @@ import { DICOM_WHOLE_MAX_BYTES } from "@/features/preview/lib/dicom/transferSynt
 import { dicomViewerKey, stepFrame } from "@/features/preview/lib/dicom/keys.logic"
 import type { DicomInfo, DicomOpenFailure, DicomOpenResult, DicomStatus, FrameFailure } from "@/features/preview/lib/dicom/protocol"
 import {
-	frameRequester,
+	frameStepper,
 	presetOf,
 	windowFigure,
 	windowPresets,
@@ -216,13 +216,17 @@ function Summary({ info }: { info: DicomInfo }) {
 
 function Scrubber({
 	info,
-	status,
+	frame,
+	playing,
 	onFrame,
+	onStep,
 	onPlay
 }: {
 	info: DicomInfo
-	status: DicomStatus
+	frame: number
+	playing: boolean
 	onFrame: (frame: number) => void
+	onStep: (by: -1 | 1) => void
 	onPlay: (on: boolean) => void
 }) {
 	const { t } = useTranslation("preview")
@@ -233,9 +237,9 @@ function Scrubber({
 			<TooltipIconButton
 				label={t("previewDicomPreviousFrame")}
 				shortcut={<Kbd action="preview.dicomPreviousFrame" />}
-				disabled={status.frame <= 0}
+				disabled={frame <= 0}
 				onClick={() => {
-					onFrame(status.frame - 1)
+					onStep(-1)
 				}}
 			>
 				<SkipBackIcon />
@@ -243,21 +247,21 @@ function Scrubber({
 			<TooltipIconButton
 				label={t("previewDicomNextFrame")}
 				shortcut={<Kbd action="preview.dicomNextFrame" />}
-				disabled={status.frame >= last}
+				disabled={frame >= last}
 				onClick={() => {
-					onFrame(status.frame + 1)
+					onStep(1)
 				}}
 			>
 				<SkipForwardIcon />
 			</TooltipIconButton>
 			<TooltipIconButton
-				label={t(status.playing ? "previewDicomPause" : "previewDicomPlay")}
-				pressed={status.playing}
+				label={t(playing ? "previewDicomPause" : "previewDicomPlay")}
+				pressed={playing}
 				onClick={() => {
-					onPlay(!status.playing)
+					onPlay(!playing)
 				}}
 			>
-				{status.playing ? <PauseIcon /> : <PlayIcon />}
+				{playing ? <PauseIcon /> : <PlayIcon />}
 			</TooltipIconButton>
 			<Slider
 				aria-label={t("previewDicomFrameSlider")}
@@ -265,16 +269,16 @@ function Scrubber({
 				min={0}
 				max={last}
 				step={1}
-				value={status.frame}
-				getAriaValueText={() => t("previewDicomFrame", { frame: status.frame + 1, count: info.frames })}
+				value={frame}
+				getAriaValueText={() => t("previewDicomFrame", { frame: frame + 1, count: info.frames })}
 				onValueChange={next => {
-					const frame = typeof next === "number" ? next : next[0]
+					const target = typeof next === "number" ? next : next[0]
 
-					if (frame !== undefined) onFrame(frame)
+					if (target !== undefined) onFrame(target)
 				}}
 			/>
 			<span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-				{t("previewDicomFrame", { frame: status.frame + 1, count: info.frames })}
+				{t("previewDicomFrame", { frame: frame + 1, count: info.frames })}
 			</span>
 		</div>
 	)
@@ -333,7 +337,7 @@ function DicomImage({
 	generation: number
 	onReload: () => void
 }) {
-	const { t } = useTranslation("preview")
+	const { t } = useTranslation(["preview", "common"])
 	const [status, setStatus] = useState<DicomStatus>({
 		frame: 0,
 		window: null,
@@ -342,29 +346,26 @@ function DicomImage({
 		failure: null,
 		reduced: false
 	})
+	// The frame asked for and not shown yet: the scrubber follows it, the readout and notices the status.
+	const [wanted, setWanted] = useState<number | null>(null)
 	const [invert, setInvert] = useState(false)
 	const [tags, setTags] = useState(false)
 	// A single frame that could not be shown: its card, or the file's tags from it.
 	const [tagsOnly, setTagsOnly] = useState(false)
 	const hostRef = useRef<HTMLDivElement>(null)
-	const [request] = useState(() =>
-		frameRequester(
-			frame => owned.run(remote => remote.show(frame)),
-			() => undefined
-		)
-	)
+	const [stepper] = useState(() => frameStepper(frame => owned.run(remote => remote.show(frame)), setWanted))
 	const bindings = useBindings()
-	const latest = useLatestRef({ status, bindings, frames: info.frames, request })
+	const latest = useLatestRef({ bindings, frames: info.frames, stepper })
 
 	useEffect(() => {
-		request(0)
-	}, [request])
+		stepper.show(0)
+	}, [stepper])
 
 	// Page Down and Page Up for the preview layer this image is in, ahead of the overlay's own keys.
 	useEffect(() => {
 		const listener = (event: KeyboardEvent): void => {
 			const host = hostRef.current
-			const { status: now, bindings: combos, frames, request: show } = latest.current
+			const { bindings: combos, frames, stepper: steps } = latest.current
 
 			if (
 				host === null ||
@@ -382,7 +383,7 @@ function DicomImage({
 			if (action === undefined) return
 
 			event.preventDefault()
-			show(stepFrame(now.frame, frames, action))
+			steps.show(stepFrame(steps.at(), frames, action))
 		}
 
 		document.addEventListener("keydown", listener, true)
@@ -409,18 +410,27 @@ function DicomImage({
 				item={item}
 				message={t(FRAME_MESSAGES[status.failure])}
 				secondary={
-					<TagsButton
-						onClick={() => {
-							setTagsOnly(true)
-						}}
-					/>
+					status.failure === "unreadable" ? (
+						<Button
+							variant="outline"
+							onClick={onReload}
+						>
+							{t("common:tryAgain")}
+						</Button>
+					) : (
+						<TagsButton
+							onClick={() => {
+								setTagsOnly(true)
+							}}
+						/>
+					)
 				}
 			/>
 		)
 	}
 
 	const showFrame = (frame: number): void => {
-		request(Math.min(info.frames - 1, Math.max(0, frame)))
+		stepper.show(Math.min(info.frames - 1, Math.max(0, frame)))
 	}
 
 	return (
@@ -437,7 +447,10 @@ function DicomImage({
 					connect={port => {
 						void owned.run(remote => remote.attach(Comlink.transfer(port, [port])))
 					}}
-					onStatus={setStatus}
+					onStatus={next => {
+						stepper.shown(next.frame)
+						setStatus(next)
+					}}
 					onReload={onReload}
 					notice={
 						status.failure !== null || status.reduced ? (
@@ -459,9 +472,15 @@ function DicomImage({
 							{info.frames > 1 ? (
 								<Scrubber
 									info={info}
-									status={status}
+									frame={wanted ?? status.frame}
+									playing={status.playing}
 									onFrame={showFrame}
+									onStep={by => {
+										showFrame(stepper.at() + by)
+									}}
 									onPlay={on => {
+										if (on) stepper.play()
+
 										void owned.run(remote => remote.play(on)).catch(() => undefined)
 									}}
 								/>

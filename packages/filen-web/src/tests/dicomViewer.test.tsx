@@ -133,6 +133,8 @@ const INFO: DicomInfo = {
 	hounsfield: true
 }
 
+const FRAME: DicomStatus = { frame: 0, window: null, atDefault: true, playing: false, failure: null, reduced: false }
+
 // The tag list's virtualizer sizes its viewport off layout, which jsdom leaves 0 (no rows at all).
 beforeAll(() => {
 	Object.defineProperty(HTMLElement.prototype, "clientHeight", {
@@ -310,6 +312,136 @@ describe("DicomViewer", () => {
 		expect(remote.play).toHaveBeenCalledWith(true)
 	})
 
+	it("steps from the frame asked for while an earlier one is still loading", async () => {
+		const pending: (() => void)[] = []
+
+		renderViewer({ info: { ...INFO, frames: 9 }, failure: null })
+		await screen.findByText("1 / 9")
+		await vi.waitFor(() => {
+			expect(remote.show).toHaveBeenCalledWith(0)
+		})
+		await act(async () => {
+			await Promise.resolve()
+		})
+		remote.show.mockClear()
+		remote.show.mockImplementation(
+			() =>
+				new Promise(resolve => {
+					pending.push(() => {
+						resolve("ok")
+					})
+				})
+		)
+
+		try {
+			const next = screen.getByRole("button", { name: "Next frame" })
+			const slider = screen.getByLabelText("Frame")
+
+			// Both presses before a render.
+			act(() => {
+				for (let i = 0; i < 2; i++) {
+					next.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown", code: "PageDown", bubbles: true, cancelable: true }))
+				}
+			})
+			act(() => {
+				next.click()
+				next.click()
+			})
+			expect(remote.show.mock.calls).toEqual([[1]])
+			expect(slider.getAttribute("aria-valuenow")).toBe("4")
+			expect(slider.getAttribute("aria-valuetext")).toBe("5 / 9")
+			expect(screen.getByText("5 / 9")).toBeTruthy()
+
+			// The first lands: the scrubber stays on the frame asked for, also once that one resolved without its status.
+			await act(async () => {
+				pending.shift()?.()
+				await Promise.resolve()
+			})
+			act(() => {
+				shellStatus.push({ ...FRAME, frame: 1 })
+			})
+			expect(remote.show.mock.calls).toEqual([[1], [4]])
+			expect(screen.getByText("5 / 9")).toBeTruthy()
+			await act(async () => {
+				pending.shift()?.()
+				await Promise.resolve()
+			})
+			expect(screen.getByText("5 / 9")).toBeTruthy()
+
+			// Its status hands the scrubber back to the worker's, failed or not.
+			act(() => {
+				shellStatus.push({ ...FRAME, frame: 4, failure: "damaged" })
+			})
+			expect(screen.getByText("5 / 9")).toBeTruthy()
+			act(() => {
+				shellStatus.push({ ...FRAME, frame: 5, playing: true })
+			})
+			expect(screen.getByText("6 / 9")).toBeTruthy()
+
+			// Play drops a request still waiting: it would pause the playback.
+			act(() => {
+				shellStatus.push({ ...FRAME, frame: 5 })
+			})
+			remote.show.mockClear()
+			fireEvent.click(next)
+			fireEvent.click(next)
+			expect(screen.getByText("8 / 9")).toBeTruthy()
+			fireEvent.click(screen.getByRole("button", { name: "Play" }))
+			expect(screen.getByText("6 / 9")).toBeTruthy()
+			await act(async () => {
+				pending.shift()?.()
+				await Promise.resolve()
+			})
+			expect(remote.show.mock.calls).toEqual([[6]])
+		} finally {
+			remote.show.mockReset()
+			remote.show.mockImplementation(() => Promise.resolve("ok"))
+		}
+	})
+
+	it("asks for the frame on screen again when the slider is dragged away and back", async () => {
+		let land: () => void = () => undefined
+
+		renderViewer({ info: { ...INFO, frames: 9 }, failure: null })
+		await screen.findByText("1 / 9")
+		await act(async () => {
+			await Promise.resolve()
+		})
+		remote.show.mockClear()
+		remote.show.mockImplementationOnce(
+			() =>
+				new Promise(resolve => {
+					land = () => {
+						resolve("ok")
+					}
+				})
+		)
+
+		const slider = screen.getByLabelText("Frame")
+
+		fireEvent.change(slider, { target: { value: "6" } })
+		expect(screen.getByText("7 / 9")).toBeTruthy()
+		fireEvent.change(slider, { target: { value: "0" } })
+		expect(screen.getByText("1 / 9")).toBeTruthy()
+		await act(async () => {
+			land()
+			await Promise.resolve()
+		})
+		expect(remote.show.mock.calls).toEqual([[6], [0]])
+	})
+
+	it("goes back to the frame shown when the one asked for could not be requested", async () => {
+		renderViewer({ info: { ...INFO, frames: 3 }, failure: null })
+		await screen.findByText("1 / 3")
+		await act(async () => {
+			await Promise.resolve()
+		})
+		remote.show.mockImplementationOnce(() => Promise.reject(new Error("the worker is gone")))
+		fireEvent.click(screen.getByRole("button", { name: "Next frame" }))
+		expect(screen.getByText("2 / 3")).toBeTruthy()
+		expect(await screen.findByText("1 / 3")).toBeTruthy()
+	})
+
 	it("shows a frame that failed as a notice on a multi-frame image, as a card with the tags on a single frame", async () => {
 		renderViewer({ info: INFO, failure: null })
 		await screen.findByText("CT · 3×2")
@@ -318,12 +450,39 @@ describe("DicomViewer", () => {
 			shellStatus.push({ frame: 0, window: null, atDefault: true, playing: false, failure: "mismatch", reduced: false })
 		})
 		expect(screen.getByText("Pixel data doesn't match its header.")).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
 
 		// The file's tags are still a button away, and the card one more.
 		fireEvent.click(screen.getByRole("button", { name: "Tags" }))
 		expect(await screen.findByText("Patient's Name")).toBeTruthy()
 		fireEvent.click(screen.getByRole("button", { name: "Image" }))
 		expect(await screen.findByText("Pixel data doesn't match its header.")).toBeTruthy()
+	})
+
+	it("offers Try again, which opens the file in a new worker, when a single frame could not be read", async () => {
+		const first = worker.owned
+		const reopen = vi.fn(() => Promise.resolve<DicomOpenResult>({ info: INFO, failure: null }))
+
+		renderViewer({ info: INFO, failure: null })
+		await screen.findByText("CT · 3×2")
+		act(() => {
+			shellStatus.push({ ...FRAME, failure: "unreadable" })
+		})
+		expect(screen.getByText("This frame couldn't be shown.")).toBeTruthy()
+		// The card holds one action beside Download.
+		expect(screen.queryByRole("button", { name: "Tags" })).toBeNull()
+
+		try {
+			worker.owned = { run: call => Promise.resolve(call({ ...remote, open: reopen })) }
+			worker.generation = 2
+			fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+			expect(await screen.findByText("CT · 3×2")).toBeTruthy()
+			expect(reopen).toHaveBeenCalledTimes(1)
+			expect(screen.queryByText("This frame couldn't be shown.")).toBeNull()
+		} finally {
+			worker.owned = first
+			worker.generation = 1
+		}
 	})
 
 	it.each([

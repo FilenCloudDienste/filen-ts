@@ -401,6 +401,38 @@ describe("the view, keys and presets", () => {
 		await Promise.resolve()
 		expect(shown).toEqual([1, 3])
 	})
+
+	it("says when a request failed with none newer waiting, and drops the waiting one for null", async () => {
+		const shown: number[] = []
+		const pending: (() => void)[] = []
+		const failed = vi.fn()
+		const request = frameRequester(
+			frame =>
+				new Promise<string>((_resolve, reject) => {
+					shown.push(frame)
+					pending.push(() => {
+						reject(new Error("the worker is gone"))
+					})
+				}),
+			failed
+		)
+		const fail = async (): Promise<void> => {
+			pending.shift()?.()
+			await Promise.resolve()
+			await Promise.resolve()
+		}
+
+		request(1)
+		request(2)
+		await fail()
+		expect(failed).not.toHaveBeenCalled()
+		expect(shown).toEqual([1, 2])
+		request(3)
+		request(null)
+		await fail()
+		expect(failed).toHaveBeenCalledTimes(1)
+		expect(shown).toEqual([1, 2])
+	})
 })
 
 describe("the frame cache and budget", () => {
