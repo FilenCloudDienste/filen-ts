@@ -1,8 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import type { Transition } from "../core/anim/model"
+import type { TransitionPatch } from "../core/anim/presets/transitions/patch"
 import { compileSource, instantiate } from "../core/anim/timegraph"
 import { DrawingList, IDENTITY, ItemKind } from "../core/drawingml/index"
 import { bytesSource } from "../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
+import { applyOp } from "../core/presentation/edit/apply"
+import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef, type ShapeNode, type SlideNode } from "../core/presentation/model"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
 import { drawingDataOf as compactDrawing, type DrawingData } from "../core/drawingml/data"
@@ -29,6 +33,7 @@ import { HmtxMeasurer, nodeFontAssets, nodeFontHost } from "./layoutFixtures"
 import { odpBytes, page } from "./odpFixtures"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
+import { context as applyContext } from "./showSettingsFixtures"
 
 // The worker's side of the show: the layers a slide's timing animates (paragraph ranges split so each target covers
 // whole layers, character targets on the whole shape), how they nest, the slide drawn as z-ordered bitmaps (static
@@ -683,6 +688,64 @@ describe("showCapability", () => {
 
 		odp.deck.nodes.set(ref, { ...node, transition: { kind: "morph", namespace: "morph", options: {}, advance: { onClick: true } } })
 		expect((await showCapability.timegraph(context, ref)).source?.morph).toHaveLength(1)
+	})
+
+	it("plays an edited transition of the file with its new advance and duration, not those of the file's Fallback", async () => {
+		const mc = (choice: string): string =>
+			'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+			'<mc:Choice xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" Requires="p14">' +
+			`<p:transition spd="slow" advTm="5000" p14:dur="4000">${choice}</p:transition></mc:Choice>` +
+			'<mc:Fallback><p:transition spd="slow" advTm="5000"><p:dissolve/></p:transition></mc:Fallback></mc:AlternateContent>'
+
+		// One of the catalog's, and one it does not have.
+		for (const choice of ['<p14:vortex dir="r"/>', "<p14:unheard/>"]) {
+			const { context, ref, close } = await harness(
+				buildPptx({ slides: [{ shapes: sp(2, "Title", undefined, ""), after: mc(choice) }] })
+			)
+			const played = async (): Promise<Transition | undefined> => (await showCapability.timegraph(context, ref)).source?.transition
+			const change = (patch: TransitionPatch): readonly DeckOp[] => {
+				const applied = applyOp(context.session.deck, { family: "transition", kind: "patch", slides: [ref], patch }, applyContext)
+
+				if (applied.kind !== "applied") throw new Error(String(applied.detail))
+
+				return applied.inverse.ops
+			}
+
+			try {
+				const before = await played()
+
+				expect(before).toMatchObject({ kind: "dissolve", durationMs: 1000, advance: { onClick: true, afterMs: 5000 } })
+
+				const undo = change({ afterMs: 1000 })
+
+				expect((await played())?.advance).toEqual({ onClick: true, afterMs: 1000 })
+
+				change({ afterMs: "none" })
+				expect((await played())?.advance).toEqual({ onClick: true })
+
+				change({ onClick: false })
+				expect((await played())?.advance).toEqual({ onClick: false })
+
+				change({ durationMs: 2000 })
+				expect((await played())?.durationMs).toBe(2000)
+
+				for (const op of undo) expect(applyOp(context.session.deck, op, applyContext)).toMatchObject({ kind: "applied" })
+
+				expect(await played()).toEqual(before)
+
+				// Rehearse Timings keeps the file's Fallback, with the new time.
+				expect(
+					applyOp(
+						context.session.deck,
+						{ family: "transition", kind: "setAdvance", timings: [{ slide: ref, afterMs: 700 }] },
+						applyContext
+					)
+				).toMatchObject({ kind: "applied" })
+				expect(await played()).toEqual({ ...before, advance: { onClick: true, afterMs: 700 } })
+			} finally {
+				close()
+			}
+		}
 	})
 
 	it("refuses a stage width outside what it draws", async () => {

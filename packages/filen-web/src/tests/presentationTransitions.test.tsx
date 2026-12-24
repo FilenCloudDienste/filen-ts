@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render as mount, renderHook, screen, waitFor } from "@testing-library/react"
 import i18n from "i18next"
 import type { Transition } from "@filen/office/core/anim"
-import { slideRef, type DeckOp } from "@filen/office/core/presentation"
+import { slideRef, type DeckOp, type SlideRef } from "@filen/office/core/presentation"
 import type { PresentationSessionApi, SlideRender } from "@filen/office/dom/presentation"
 import { RibbonToolbar } from "@/features/office/components/ribbon/ribbonToolbar"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
@@ -164,6 +164,195 @@ describe("Transitions timing fields", () => {
 		act(() => {
 			after.blur()
 		})
-		expect(ops).toMatchObject([{ family: "transition", kind: "set", transition: { advance: { onClick: true, afterMs: 5000 } } }])
+		expect(ops).toEqual([{ family: "transition", kind: "patch", slides: [ref, slideRef(2)], patch: { afterMs: 5000 } }])
+	})
+})
+
+describe("the Transitions tab on several slides", () => {
+	const other = slideRef(2)
+
+	function tab(shown: Transition | undefined, selection: readonly SlideRef[] = [ref, other]) {
+		const ops: DeckOp[] = []
+		const commands: ((ok: boolean) => void)[] = []
+		const answers: ((now: Transition | undefined) => void)[] = []
+		const session = {
+			timegraph: vi.fn(
+				() =>
+					new Promise(resolve => {
+						answers.push(now => {
+							resolve({ source: now === undefined ? {} : { transition: now } })
+						})
+					})
+			)
+		}
+		const scope = {
+			editor: { selection, document: { slides: [ref, other].map(slide => ({ ref: slide })), renders: new Map() } }
+		} as unknown as PresentationEditorScope
+		const view = (revision: number) => {
+			const editor = {
+				info: { editable: true },
+				render: { ref, revision },
+				session,
+				command: (op: DeckOp) => {
+					ops.push(op)
+
+					return new Promise(resolve => {
+						commands.push(ok => {
+							resolve(ok ? { ok, revision: ops.length, dirty: true } : { ok, refusal: "unsupported" })
+						})
+					})
+				}
+			} as unknown as PresentationRibbonEditor
+
+			return (
+				<PresentationEditorContext value={scope}>
+					{transitionsGroups({ editable: true, phone: false, selection: new Set(), t: i18n.t.bind(i18n), editor }).map(group => (
+						<div key={group.id}>{group.content}</div>
+					))}
+				</PresentationEditorContext>
+			)
+		}
+		const mounted = mount(view(0))
+		const settle = async (run: () => void): Promise<void> => {
+			await act(async () => {
+				run()
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+		}
+
+		return {
+			ops,
+			session,
+			start: () => settle(() => answers.at(-1)?.(shown)),
+			answer: (now: Transition | undefined) => settle(() => answers.at(-1)?.(now)),
+			command: (at: number, ok = true) => settle(() => commands[at]?.(ok)),
+			revision: (revision: number) =>
+				settle(() => {
+					mounted.rerender(view(revision))
+				})
+		}
+	}
+
+	const field = (name: string): HTMLInputElement => screen.getByRole<HTMLInputElement>("textbox", { name })
+	const type = (name: string, value: string): void => {
+		act(() => {
+			field(name).focus()
+		})
+		fireEvent.change(field(name), { target: { value } })
+		fireEvent.keyDown(field(name), { key: "Enter" })
+	}
+	const pick = async (menu: string, item: string): Promise<void> => {
+		fireEvent.click(screen.getByRole("button", { name: menu }))
+		fireEvent.click(await screen.findByRole("menuitemradio", { name: item }))
+	}
+	const timed: Transition = { ...transition("fade"), durationMs: 700, advance: { onClick: true, afterMs: 2000 } }
+
+	it("sends only the field changed, so each slide keeps the rest of its own", async () => {
+		const deck = tab(undefined)
+
+		await deck.start()
+
+		// Its input, where a browser's click ends: happy-dom's label clicks it again before the switch prevents that.
+		const input = screen.getByRole("switch", { name: "On Mouse Click" }).closest("label")?.control
+
+		fireEvent.click(input ?? document.body)
+		fireEvent.click(screen.getByRole("switch", { name: "After (s)" }))
+
+		expect(deck.ops).toEqual([
+			{ family: "transition", kind: "patch", slides: [ref, other], patch: { onClick: false } },
+			{ family: "transition", kind: "patch", slides: [ref, other], patch: { afterMs: 0 } }
+		])
+	})
+
+	it("puts the shown slide's transition on the others when it is picked again, and None off them", async () => {
+		const deck = tab(timed)
+
+		await deck.start()
+		await pick("Transition", "Fade")
+		expect(deck.ops).toEqual([
+			{
+				family: "transition",
+				kind: "patch",
+				slides: [ref, other],
+				patch: { effect: { kind: "fade", namespace: "p", options: {}, durationMs: 700 } }
+			}
+		])
+
+		cleanup()
+
+		const bare = tab(undefined)
+
+		await bare.start()
+		await pick("Transition", "None")
+		expect(bare.ops).toEqual([{ family: "transition", kind: "set", slides: [ref, other], transition: undefined }])
+		cleanup()
+
+		const alone = tab(timed, [ref])
+
+		await alone.start()
+		await pick("Transition", "Fade")
+		expect(alone.ops).toEqual([])
+	})
+
+	it("gives an option to the slides with the effect it is of", async () => {
+		const deck = tab(transition("push"))
+
+		await deck.start()
+		await pick("Effect Options", "From Top")
+		expect(deck.ops).toEqual([
+			{
+				family: "transition",
+				kind: "patch",
+				slides: [ref, other],
+				patch: { options: { kind: "push", namespace: "p", values: { dir: "d" } } }
+			}
+		])
+	})
+
+	it("keeps the field in use enabled and focused while the slide is read again, and shows its answer", async () => {
+		const deck = tab(timed)
+
+		await deck.start()
+		type("Duration (s)", "2")
+		act(() => {
+			field("After (s)").focus()
+		})
+		await deck.command(0)
+		await deck.revision(1)
+
+		expect(field("After (s)").disabled).toBe(false)
+		expect(document.activeElement).toBe(field("After (s)"))
+		expect(field("Duration (s)").value).toBe("2")
+
+		await deck.answer({ ...timed, durationMs: 1990 })
+		expect(field("Duration (s)").value).toBe("1.99")
+	})
+
+	it("shows a change at once, through a render that comes before the last one is answered", async () => {
+		const deck = tab(timed)
+
+		await deck.start()
+		type("Duration (s)", "2")
+		type("Duration (s)", "3")
+		await deck.command(0)
+		await deck.revision(1)
+		// The first change's render is older than what is shown: nothing is asked for it yet.
+		expect(deck.session.timegraph).toHaveBeenCalledTimes(1)
+		expect(field("Duration (s)").value).toBe("3")
+
+		await deck.command(1)
+		expect(deck.session.timegraph).toHaveBeenCalledTimes(2)
+		expect(field("Duration (s)").value).toBe("3")
+	})
+
+	it("takes a refused change back", async () => {
+		const deck = tab(timed)
+
+		await deck.start()
+		type("Duration (s)", "2")
+		expect(field("Duration (s)").value).toBe("2")
+		await deck.command(0, false)
+		await deck.answer(timed)
+		expect(field("Duration (s)").value).toBe("0.7")
 	})
 })

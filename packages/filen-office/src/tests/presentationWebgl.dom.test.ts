@@ -117,9 +117,14 @@ describe("particle transition options (MS-PPTX §2.3.3 defaults)", () => {
 		})
 	})
 
-	it("ripples from the centre, or the corner its dir names", () => {
-		expect(particleShape(transition("ripple", "p14"), 16 / 9)?.dir).toEqual([0.5, 0.5])
-		expect(particleShape(transition("ripple", "p14", { dir: "rd" }), 16 / 9)?.dir).toEqual([1, 1])
+	it("ripples from the centre, or the way its dir names from the opposite corner", () => {
+		const from = (options?: Record<string, string>) => particleShape(transition("ripple", "p14", options), 16 / 9)?.dir
+
+		expect(from()).toEqual([0.5, 0.5])
+		expect(from({ dir: "lu" })).toEqual([1, 1])
+		expect(from({ dir: "ru" })).toEqual([0, 1])
+		expect(from({ dir: "ld" })).toEqual([1, 0])
+		expect(from({ dir: "rd" })).toEqual([0, 0])
 	})
 
 	it("shreds strips in by default, rectangles out on request", () => {

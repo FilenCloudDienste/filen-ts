@@ -48,17 +48,18 @@ function way(dir: string): [number, number] {
 	}
 }
 
-// ST_TransitionCornerAndCenterDirectionType: the corner the ripple starts from.
+// ST_TransitionCornerAndCenterDirectionType is the way the ripple moves (MS-PPTX §2.3.3.23), so it starts at the
+// opposite corner.
 function origin(dir: string): [number, number] {
 	switch (dir) {
 		case "lu":
-			return [0, 0]
-		case "ru":
-			return [1, 0]
-		case "ld":
-			return [0, 1]
-		case "rd":
 			return [1, 1]
+		case "ru":
+			return [0, 1]
+		case "ld":
+			return [1, 0]
+		case "rd":
+			return [0, 0]
 		default:
 			return [0.5, 0.5]
 	}

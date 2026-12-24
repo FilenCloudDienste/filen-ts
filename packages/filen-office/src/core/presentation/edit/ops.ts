@@ -1,6 +1,7 @@
 import type { ChartEditType, SheetChartEdit } from "../../xlsx/charts/edit"
 import type { ChartGrouping } from "../../xlsx/charts/model"
 import type { Behavior, TimeNode, TimingTree, Transition } from "../../anim/model"
+import type { TransitionPatch } from "../../anim/presets/transitions/patch"
 import type { ApplyContext } from "./apply"
 import type { JumpRewrite } from "./integrity"
 import type {
@@ -495,6 +496,17 @@ export type TextOp =
 				readonly match?: readonly [number, number, number]
 			}[]
 	  }
+	// The text colour a Shape Styles pick gives a shape with its fill, a colour set on a run kept. Pptx: the colour of
+	// its p:style's a:fontRef, the shape's other style references kept (one without a p:style gets one that names nothing
+	// else). ODP, whose shapes have no style references: the runs and paragraph marks holding one of the colours
+	// `replaces` (sRGB: a new shape's white, the ones the styles set).
+	| {
+			readonly family: "text"
+			readonly kind: "setStyleColor"
+			readonly target: ShapeRef
+			readonly color: ColorModel
+			readonly replaces: readonly string[]
+	  }
 
 export interface CellRange {
 	readonly row: number
@@ -787,6 +799,15 @@ export type TransitionOp =
 			readonly family: "transition"
 			readonly kind: "setAdvance"
 			readonly timings: readonly { readonly slide: SlideRef; readonly afterMs: number }[]
+	  }
+	// Some fields of each slide's own transition changed, the rest of it kept (a timing, a sound, an option or a gallery
+	// pick for several slides). `media` as for `set`.
+	| {
+			readonly family: "transition"
+			readonly kind: "patch"
+			readonly slides: readonly SlideRef[]
+			readonly patch: TransitionPatch
+			readonly media?: InsertedMedia
 	  }
 
 export type MotionPathOp = {

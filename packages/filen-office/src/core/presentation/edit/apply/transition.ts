@@ -1,5 +1,6 @@
 import type { Transition } from "../../../anim/model"
 import { transitionPreset } from "../../../anim/presets/transitions/catalog"
+import { patchTransition } from "../../../anim/presets/transitions/patch"
 import { refused, type Deck, type Refused, type SlideNode, type SlideRef } from "../../model"
 import { odpWrittenTransition } from "../../../odp/write/emit/transition"
 import { insertedMediaContent, insertedMediaId, insertedMediaWritten } from "./media"
@@ -36,14 +37,22 @@ function finite(value: number | undefined, max: number): boolean {
 
 const WAV: ReadonlySet<string> = new Set(["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"])
 
+function invalidEffect(effect: Pick<Transition, "kind" | "namespace" | "durationMs">): string | undefined {
+	if (transitionPreset(effect.kind, effect.namespace) === undefined) return `transition ${effect.namespace}:${effect.kind}`
+
+	return finite(effect.durationMs, MAX_DURATION_MS) ? undefined : "transition duration"
+}
+
 function invalid(transition: Transition, deck: Deck, media: SetTransition["media"], holdsMedia: boolean): string | undefined {
-	if (transitionPreset(transition.kind, transition.namespace) === undefined)
-		return `transition ${transition.namespace}:${transition.kind}`
-	if (!finite(transition.durationMs, MAX_DURATION_MS)) return "transition duration"
+	const effect = invalidEffect(transition)
+
+	if (effect !== undefined) return effect
 	if (!finite(transition.advance.afterMs, MAX_AFTER_MS)) return "transition advance time"
 
-	const sound = transition.sound
+	return invalidSound(transition.sound, deck, media, holdsMedia)
+}
 
+function invalidSound(sound: Transition["sound"], deck: Deck, media: SetTransition["media"], holdsMedia: boolean): string | undefined {
 	if (sound?.kind !== "embedded") return undefined
 
 	const id = insertedMediaId(sound.part)
@@ -71,6 +80,20 @@ function authored(transition: Transition): Transition {
 
 type SetTransition = Extract<TransitionOp, { kind: "set" }>
 type SetAdvance = Extract<TransitionOp, { kind: "setAdvance" }>
+type PatchTransition = Extract<TransitionOp, { kind: "patch" }>
+
+// Transitions with fields changed in the session: the bytes of the file's element no longer say them (a `src` still
+// names it when the file's fallback is read through it), and the inverse takes the rest, the file's own, unchecked.
+const CHANGED = new WeakSet<Transition>()
+
+// A slide's transition changed, held as an ODP page's will be once saved (emit/transition.ts).
+function putChanged(deck: Deck, node: SlideNode, next: Transition): void {
+	const held = deck.format === "odp" ? odpWrittenTransition(next) : next
+
+	CHANGED.add(held)
+	node.transition = held
+	node.revision++
+}
 
 // The slides of `refs`, or why one is none.
 function slideNodes(deck: Deck, refs: readonly SlideRef[]): SlideNode[] | Refused {
@@ -102,9 +125,10 @@ function priorTransitions(
 
 	for (const node of nodes) {
 		const prior = node.transition
+		const changed = prior !== undefined && CHANGED.has(prior)
 		let raw = odp ? pageMarkup(node, reading) : prior === undefined ? undefined : RAWS.get(prior)
 
-		if (!odp && raw === undefined && prior?.src !== undefined) {
+		if (!odp && !changed && raw === undefined && prior?.src !== undefined) {
 			const source = heldBytes(context, prior.src)
 
 			if (!(source instanceof Uint8Array)) return source
@@ -117,7 +141,8 @@ function priorTransitions(
 			kind: "set",
 			slides: [node.ref],
 			transition: prior,
-			...(raw === undefined ? {} : { raws: [raw] })
+			// One with no bytes to go back to is still taken as it was.
+			...(raw === undefined && !changed ? {} : { raws: [raw] })
 		})
 		bytes += 64 + (raw?.length ?? 0)
 	}
@@ -159,16 +184,56 @@ function applyAdvance(deck: Deck, op: SetAdvance, context: ApplyContext): ApplyR
 				? { kind: "cut", namespace: "p", options: {}, advance: { onClick: true, afterMs } }
 				: { ...prior, options: { ...prior.options }, advance: { onClick: prior.advance.onClick, afterMs } }
 
-		node.transition = deck.format === "odp" ? odpWrittenTransition(next) : next
-		node.revision++
+		putChanged(deck, node, next)
 	})
+
+	return { kind: "applied", inverse, op }
+}
+
+// Fields of each slide's own transition changed (patchTransition); only what the patch gives is checked, so a slide
+// keeps a kind of the file's own the catalog does not have. Slides it changes nothing on are left alone.
+function applyPatch(deck: Deck, op: PatchTransition, context: ApplyContext): ApplyResult<TransitionOp> {
+	const { effect, durationMs, afterMs, sound } = op.patch
+	const reason =
+		(effect === undefined ? undefined : invalidEffect(effect)) ??
+		(finite(durationMs, MAX_DURATION_MS) ? undefined : "transition duration") ??
+		(afterMs === "none" || finite(afterMs, MAX_AFTER_MS) ? undefined : "transition advance time") ??
+		(sound === undefined || sound === "none" ? undefined : invalidSound(sound, deck, op.media, context.holdsMedia !== false))
+
+	if (reason !== undefined) return refused("unsupported", reason)
+
+	const nodes = slideNodes(deck, op.slides)
+
+	if (!Array.isArray(nodes)) return nodes
+
+	const changing = nodes.flatMap(node => {
+		const next = patchTransition(node.transition, op.patch)
+
+		return next === undefined || next === node.transition ? [] : [{ node, next }]
+	})
+	const inverse = priorTransitions(
+		deck,
+		changing.map(({ node }) => node),
+		context
+	)
+
+	if (!("ops" in inverse)) return inverse
+
+	for (const { node, next } of changing) putChanged(deck, node, next)
 
 	return { kind: "applied", inverse, op }
 }
 
 export const applyTransition: ApplyFamily<TransitionOp> = {
 	apply(deck, op, context) {
-		return op.kind === "setAdvance" ? applyAdvance(deck, op, context) : applySet(deck, op, context)
+		switch (op.kind) {
+			case "setAdvance":
+				return applyAdvance(deck, op, context)
+			case "patch":
+				return applyPatch(deck, op, context)
+			case "set":
+				return applySet(deck, op, context)
+		}
 	},
 	touches(op) {
 		const slides = op.kind === "setAdvance" ? op.timings.map(timing => timing.slide) : op.slides

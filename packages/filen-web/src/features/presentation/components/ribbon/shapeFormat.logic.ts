@@ -13,6 +13,7 @@ import {
 	type ShapePropsEdit,
 	type SlideRef
 } from "@filen/office/core/presentation"
+import type { SlideShape } from "@filen/office/react/presentation"
 import { STANDARD_PRESENTATION_SWATCHES, type PresentationSwatch } from "@/features/presentation/components/design/design.logic"
 import type { PreviewKey } from "@/lib/i18n"
 
@@ -293,6 +294,7 @@ export const EFFECT_KINDS: Readonly<Record<EffectFamily, readonly Effect["kind"]
 }
 
 const BLACK: ColorModel = { kind: "srgb", rgb: "000000" }
+const WHITE: ColorModel = { kind: "srgb", rgb: "FFFFFF" }
 
 // PowerPoint's shadow presets: the direction (degrees) its offset goes, the box corner it is aligned to.
 const OFFSETS = [
@@ -410,19 +412,19 @@ export const STYLE_VARIANTS: readonly { readonly value: StyleVariant; readonly l
 	{ value: "intense", label: "previewPptxShapeStyleIntense" }
 ]
 
-const STYLE_LINE_EMU = EMU_PER_PT
+function styleLine(color: ColorModel): LineProps {
+	return { w: EMU_PER_PT, fill: { kind: "solid", color } }
+}
 
 // A style of the gallery: its colour (a theme colour) on the background colour, as fill, line and effects.
 export function shapeStyle(variant: StyleVariant, color: PresentationSwatch, background: PresentationSwatch, odp: boolean): ShapePropsEdit {
-	const line = (model: ColorModel): LineProps => ({ w: STYLE_LINE_EMU, fill: { kind: "solid", color: model } })
-
 	switch (variant) {
 		case "outline":
-			return { fill: { kind: "solid", color: background.model }, ln: line(color.model), effects: { effects: [] } }
+			return { fill: { kind: "solid", color: background.model }, ln: styleLine(color.model), effects: { effects: [] } }
 		case "fill":
 			return {
 				fill: { kind: "solid", color: color.model },
-				ln: line(withMods(color, [{ name: "lumMod", value: 50_000 }], odp)),
+				ln: styleLine(withMods(color, [{ name: "lumMod", value: 50_000 }], odp)),
 				effects: { effects: [] }
 			}
 		case "light":
@@ -438,7 +440,7 @@ export function shapeStyle(variant: StyleVariant, color: PresentationSwatch, bac
 						odp
 					)
 				},
-				ln: line(color.model),
+				ln: styleLine(color.model),
 				effects: { effects: [] }
 			}
 		case "intense": {
@@ -469,6 +471,61 @@ export function shapeStyle(variant: StyleVariant, color: PresentationSwatch, bac
 			}
 		}
 	}
+}
+
+// The text colour that reads on a style's fill, whatever the colour map makes of the background and text colours: the
+// background's own pair on it, dark on a light tint, light on a colour (the background colour on the text colour).
+function styleTextColor(variant: StyleVariant, color: PresentationSwatch, theme: StyleTheme, odp: boolean): ColorModel {
+	switch (variant) {
+		case "outline":
+			return theme.text.model
+		case "light":
+			return odp ? BLACK : { kind: "scheme", slot: "dk1" }
+		case "fill":
+		case "intense":
+			return color.key === theme.text.key ? theme.background.model : odp ? WHITE : { kind: "scheme", slot: "lt1" }
+	}
+}
+
+// The background and text colours of the theme a style is drawn with.
+export interface StyleTheme {
+	readonly background: PresentationSwatch
+	readonly text: PresentationSwatch
+}
+
+// A gallery pick on the selected shapes, one step: each shape's fill, line, effects and text colour (a placeholder's
+// text has no style colour to set); a line, which has no fill, its colour and weight, with its dash and arrowheads kept,
+// and its effects.
+export function styleOp(
+	slide: SlideRef,
+	shapes: readonly Pick<SlideShape, "id" | "line" | "body">[],
+	variant: StyleVariant,
+	color: PresentationSwatch,
+	theme: StyleTheme,
+	odp: boolean
+): DeckOp | undefined {
+	const props = shapeStyle(variant, color, theme.background, odp)
+	const text = styleTextColor(variant, color, theme, odp)
+	const replaces = odp ? ["FFFFFF", "000000", theme.background.rgb, theme.text.rgb] : []
+
+	return oneStep(
+		shapes.flatMap(({ id, line: isLine, body }): DeckOp[] => {
+			const target = { slide, id }
+
+			if (isLine === true)
+				return [
+					{ family: "shape", kind: "patchLine", target, line: styleLine(color.model) },
+					{ family: "shape", kind: "setProps", target, props: { effects: props.effects } }
+				]
+
+			return [
+				{ family: "shape", kind: "setProps", target, props },
+				...(body === "shape" || body === "textBox"
+					? [{ family: "text", kind: "setStyleColor", target, color: text, replaces } as const]
+					: [])
+			]
+		})
+	)[0]
 }
 
 // --- Ops ---

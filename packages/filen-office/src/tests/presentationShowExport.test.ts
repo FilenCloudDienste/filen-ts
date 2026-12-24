@@ -3,6 +3,7 @@ import type { Transition } from "../core/anim/model"
 import { transitionFrame } from "../core/anim/transitions"
 import { bytesSource, ZipArchive } from "../core/opc/index"
 import { GIF_TRAILER, gifFrame, gifHeader, gifLzw, gifPalette } from "../core/presentation/gif"
+import { applyOp } from "../core/presentation/edit/apply"
 import type { Paragraph, RunProps, TextBody } from "../core/presentation/model"
 import { handoutsRtfHead, handoutsRtfSlide, handoutsRtfTail, outlineRtf } from "../core/presentation/rtfExport"
 import { MAX_TRANSITION_MS, showTransition, slideFrames, slideShowTiming } from "../core/presentation/showVideo"
@@ -18,6 +19,7 @@ import { JPEG_32x24 } from "./pdfWriteFixtures"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { installTestRealm, jobSession, openDeck } from "./presentationExportFixtures"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { context as applyContext } from "./showSettingsFixtures"
 
 // A deck as a video, an animated GIF, an outline and handouts in RTF: the frame plan (transitions sampled, slides at
 // rest), the GIF encoder (palette, LZW, file structure), the RTF writers (read back by the RTF reader) and the jobs run
@@ -565,6 +567,21 @@ describe("show export jobs", () => {
 
 			expect(timings.map(timing => timing?.transition?.kind)).toEqual(["dissolve", "circle", "flash"])
 			expect(timings.map(timing => timing?.afterMs)).toEqual([0, 4000, undefined])
+
+			const refs = context.session.deck.slides
+
+			expect(
+				applyOp(
+					context.session.deck,
+					{ family: "transition", kind: "patch", slides: refs, patch: { afterMs: 2000, durationMs: 2500 } },
+					applyContext
+				)
+			).toMatchObject({ kind: "applied" })
+
+			const edited = await Promise.all(refs.map(ref => reader.session.slideTiming?.(ref)))
+
+			expect(edited.map(timing => timing?.transition?.durationMs)).toEqual([2500, 2500, 2500])
+			expect(edited.map(timing => timing?.afterMs)).toEqual([2000, 2000, 2000])
 		} finally {
 			reader.close()
 		}

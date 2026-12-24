@@ -52,8 +52,8 @@ import {
 	offersEffect,
 	pickedSwatch,
 	propsOp,
-	shapeStyle,
 	softEdgeEffect,
+	styleOp,
 	styleSwatch,
 	type EffectFamily,
 	type EffectPreset
@@ -63,9 +63,9 @@ import type { PresentationGroups, PresentationRibbonEditor } from "@/features/pr
 import { wordArtGroups } from "@/features/presentation/components/ribbon/wordArt"
 import type { PreviewKey } from "@/lib/i18n"
 
-// The Shape Format tab: Shape Styles (theme-coloured fill, line and effect sets), the fill and the outline (theme and
-// standard colours, weight, dashes, arrowheads, More Options in Format Shape), Shape Effects (shadow, glow, soft
-// edges, reflection) of the selected shapes, one step for all of them, and their size. An outline pick changes that
+// The Shape Format tab: Shape Styles (theme-coloured fill, line, effect and text colour sets), the fill and the outline
+// (theme and standard colours, weight, dashes, arrowheads, More Options in Format Shape), Shape Effects (shadow, glow,
+// soft edges, reflection) of the selected shapes, one step for all of them, and their size. An outline pick changes that
 // field of each shape's line and keeps the rest; an effect pick replaces the effects of its kind and keeps the others.
 // Theme colours are written as scheme colours (a theme change recolours them); ODP takes sRGB and only an outer
 // shadow of the effects.
@@ -301,14 +301,14 @@ export function EffectsControl({
 	const { odp, base } = useThemeColors(editor)
 	const accents = base.filter(swatch => swatch.key.startsWith("theme:accent"))
 	const run = (family: EffectFamily, effect: Parameters<typeof effectsOp>[3]): void => {
-		focus.ran()
+		focus.kept()
 
 		const op = slide === undefined ? undefined : effectsOp(slide, ids, family, effect)
 
 		if (op !== undefined) void editor.command(op)
 	}
 	const runBevel = (prst: Parameters<typeof bevelOp>[2]): void => {
-		focus.ran()
+		focus.kept()
 
 		const op = slide === undefined ? undefined : bevelOp(slide, ids, prst)
 
@@ -450,9 +450,12 @@ export function EffectsControl({
 function StylesControl({ editor }: { editor: PresentationRibbonEditor }) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
-	const { slide, ids } = useFormatTargets(editor)
+	const state = useShapeSelection(editor.selection)
+	const shapes = selectedShapes(editor.render, state).filter(formats)
+	const slide = editor.render?.ref
 	const { odp, base } = useThemeColors(editor)
 	const background = base.find(swatch => swatch.key === "theme:bg1")
+	const text = base.find(swatch => swatch.key === "theme:tx1")
 	const colors = base.filter(swatch => swatch.key !== "theme:bg1")
 
 	return (
@@ -460,14 +463,14 @@ function StylesControl({ editor }: { editor: PresentationRibbonEditor }) {
 			<RibbonMenuTrigger
 				label={t("previewPptxShapeStyleGallery")}
 				icon={<PaletteIcon />}
-				disabled={slide === undefined || ids.length === 0 || background === undefined}
+				disabled={slide === undefined || shapes.length === 0 || background === undefined || text === undefined}
 			/>
 			<DropdownMenuContent
 				finalFocus={focus.finalFocus}
 				data-preview-surface
 				className="w-auto max-w-[calc(100vw-2rem)]"
 			>
-				{background === undefined
+				{background === undefined || text === undefined
 					? null
 					: STYLE_VARIANTS.map(variant => (
 							<DropdownMenuGroup key={variant.value}>
@@ -485,12 +488,12 @@ function StylesControl({ editor }: { editor: PresentationRibbonEditor }) {
 												})}
 												className="justify-center p-1"
 												onClick={() => {
-													focus.ran()
+													focus.kept()
 
 													const op =
 														slide === undefined
 															? undefined
-															: propsOp(slide, ids, shapeStyle(variant.value, color, background, odp))
+															: styleOp(slide, shapes, variant.value, color, { background, text }, odp)
 
 													if (op !== undefined) void editor.command(op)
 												}}
@@ -558,7 +561,7 @@ function EditShapeControl({ editor }: { editor: PresentationRibbonEditor }) {
 												title={label}
 												className="size-8 justify-center p-0"
 												onClick={() => {
-													focus.ran()
+													focus.kept()
 
 													const op =
 														slide === undefined

@@ -65,6 +65,7 @@ export {
 	type TransitionOptionSpec,
 	type TransitionPreset
 } from "./presets/transitions/catalog"
+export { patchTransition, type TransitionPatch } from "./presets/transitions/patch"
 export {
 	BookmarkCursor,
 	bookmarkProblem,

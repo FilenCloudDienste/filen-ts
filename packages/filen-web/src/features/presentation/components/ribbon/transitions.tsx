@@ -5,6 +5,7 @@ import type { TFunction } from "i18next"
 import { ArrowRightLeftIcon, CopyCheckIcon, PlayIcon, SlidersHorizontalIcon, SquareIcon, TimerIcon, Volume2Icon } from "lucide-react"
 import {
 	durationOf,
+	patchTransition,
 	presetTransition,
 	TRANSITION_PRESETS,
 	transitionOption,
@@ -12,9 +13,10 @@ import {
 	type Transition,
 	type TransitionGroup,
 	type TransitionOptionSpec,
+	type TransitionPatch,
 	type TransitionPreset
 } from "@filen/office/core/anim"
-import type { SlideRef } from "@filen/office/core/presentation"
+import type { DeckOp, SlideRef } from "@filen/office/core/presentation"
 import type { PresentationSessionApi } from "@filen/office/dom/presentation"
 import {
 	DropdownMenu,
@@ -33,13 +35,15 @@ import { RibbonButton, RibbonMenuTrigger } from "@/features/office/components/ri
 import { animationPane, useAnimationPane } from "@/features/presentation/components/ribbon/animations"
 import type { PresentationGroups, PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { usePresentationEditor } from "@/features/presentation/hooks/usePresentationSession"
+import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import type { PreviewKey } from "@/lib/i18n"
 import { noop } from "@/lib/utils"
 
 // The presentation ribbon's Transitions tab: the transition into the selected slides (every ECMA, PowerPoint 2010 and
 // 2013 transition and Morph, core/anim's catalog), its effect options, duration, sound and advance, and Apply To All.
 // The slide's transition is read from the worker's timegraph source of the slide in view (the file's own, or the one
-// the player draws in its place). Every change is one transition op over the rail's selection.
+// the player draws in its place). Every change is one transition op over the rail's selection: a field changed is
+// patched into each slide's own transition, and the slide in view shows it at once.
 
 // ---- the slide's transition --------------------------------------------------------------------------------------
 
@@ -68,11 +72,27 @@ const IDLE: SlideTransitionState = {
 function createTransitionState(session: TransitionSession) {
 	let state = IDLE
 	let token = 0
+	// The changes sent for the slide shown and not answered yet, and whether a render came or one was refused meanwhile.
+	let sent = { count: 0, owed: false }
 	const listeners = new Set<() => void>()
 	const set = (next: Partial<SlideTransitionState>): void => {
 		state = { ...state, ...next }
 
 		for (const listener of listeners) listener()
+	}
+	const ask = (slide: SlideRef): void => {
+		const mine = ++token
+
+		void session.timegraph(slide).then(
+			graph => {
+				const played = graph.source?.transition
+
+				if (mine === token) set({ transition: graph.source?.authored ?? played, played, loaded: true, failed: false })
+			},
+			() => {
+				if (mine === token) set({ failed: true, loaded: true, transition: undefined, played: undefined })
+			}
+		)
 	}
 
 	return {
@@ -84,29 +104,53 @@ function createTransitionState(session: TransitionSession) {
 			}
 		},
 		getSnapshot: (): SlideTransitionState => state,
-		// The slide's transition at `revision` of its render, asked once per revision.
+		// The slide's transition at `revision` of its render, asked once per revision. A new revision of the same slide
+		// keeps what is shown until its answer (its controls stay enabled, so the one in use keeps the focus); while
+		// changes are on their way the answer would be older than what is shown, so it is asked after the last of them.
 		request: (slide: SlideRef, revision: number): void => {
 			if (state.slide === slide && state.revision === revision) return
 
-			const mine = ++token
+			if (state.slide === slide) {
+				set({ revision })
 
-			set({
-				slide,
-				revision,
-				loaded: false,
-				failed: false,
-				...(state.slide === slide ? {} : { transition: undefined, played: undefined })
-			})
-			void session.timegraph(slide).then(
-				graph => {
-					const played = graph.source?.transition
+				if (sent.count > 0) {
+					sent.owed = true
 
-					if (mine === token) set({ transition: graph.source?.authored ?? played, played, loaded: true })
-				},
-				() => {
-					if (mine === token) set({ failed: true, loaded: true, transition: undefined, played: undefined })
+					return
 				}
-			)
+			} else {
+				sent = { count: 0, owed: false }
+				set({ slide, revision, loaded: false, failed: false, transition: undefined, played: undefined })
+			}
+
+			ask(slide)
+		},
+		// Shows what a change just sent makes of the slide's transition, so the next change builds on it. Returns what
+		// its answer runs: a refused one is taken back by asking the worker again.
+		assume: (slide: SlideRef, change: (transition: Transition | undefined) => Transition | undefined): ((ok: boolean) => void) => {
+			if (state.slide !== slide || !state.loaded) return noop
+
+			const mine = sent
+			const { transition: prior, played } = state
+			const next = change(prior)
+
+			// Nothing to show, and an answer on its way still holds.
+			if (next === prior) return noop
+
+			mine.count++
+			token++
+			// A kind the player does not draw keeps its fallback until the answer names the new one.
+			set({ transition: next, played: next?.kind === prior?.kind && played?.kind !== prior?.kind ? played : next })
+
+			return ok => {
+				mine.count--
+
+				if (!ok) mine.owed = true
+				if (mine !== sent || mine.count > 0 || !mine.owed) return
+
+				mine.owed = false
+				ask(slide)
+			}
 		}
 	}
 }
@@ -206,24 +250,56 @@ function useTargets(): { readonly selected: readonly SlideRef[]; readonly all: r
 	return { selected: editor?.selection ?? [], all: editor?.document.slides.map(slide => slide.ref) ?? [] }
 }
 
-function setTransition(editor: PresentationRibbonEditor, slides: readonly SlideRef[], transition: Transition | undefined): void {
+// Sends a change of `slides`, shown at once when the slide in view is one of them.
+function send(
+	editor: PresentationRibbonEditor,
+	slides: readonly SlideRef[],
+	op: DeckOp,
+	change: (transition: Transition | undefined) => Transition | undefined
+): void {
 	if (slides.length === 0) return
 
-	void editor.command({ family: "transition", kind: "set", slides, transition })
+	const slide = editor.render?.ref
+	const answered = slide !== undefined && slides.includes(slide) ? storeOf(editor.session).assume(slide, change) : noop
+
+	void editor.command(op).then(
+		result => {
+			answered(result.ok)
+		},
+		() => {
+			answered(false)
+		}
+	)
 }
 
-// A transition with its own options changed: the source's SMIL names (an ODP's) no longer say it.
-function withOptions(transition: Transition, options: Transition["options"]): Transition {
-	const own: Record<string, string | number | boolean> = {}
-
-	for (const [name, value] of Object.entries(transition.options)) if (!name.startsWith("smil")) own[name] = value
-
-	return { ...transition, options: { ...own, ...options } }
+function setTransition(editor: PresentationRibbonEditor, slides: readonly SlideRef[], transition: Transition | undefined): void {
+	send(editor, slides, { family: "transition", kind: "set", slides, transition }, () => transition)
 }
 
-// The transition a timing control changes: the slide's, or an instant cut when it has none.
-function base(transition: Transition | undefined): Transition {
-	return transition ?? { kind: "cut", namespace: "p", options: {}, advance: { onClick: true } }
+// Fields changed on each slide's own transition, the rest of it kept. `media`: the sound just registered.
+function patch(
+	editor: PresentationRibbonEditor,
+	slides: readonly SlideRef[],
+	fields: TransitionPatch,
+	media?: Extract<DeckOp, { family: "transition"; kind: "patch" }>["media"]
+): void {
+	send(
+		editor,
+		slides,
+		{ family: "transition", kind: "patch", slides, patch: fields, ...(media === undefined ? {} : { media }) },
+		transition => patchTransition(transition, fields)
+	)
+}
+
+// What a gallery pick puts on a slide: the kind, its options and its duration.
+function effectOf({ kind, namespace, options, durationMs, speed }: Transition): NonNullable<TransitionPatch["effect"]> {
+	return {
+		kind,
+		namespace,
+		options,
+		...(durationMs === undefined ? {} : { durationMs }),
+		...(speed === undefined ? {} : { speed })
+	}
 }
 
 function seconds(ms: number): string {
@@ -240,6 +316,7 @@ function parseSeconds(text: string, max: number): number | undefined {
 
 function GalleryControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
 	const state = useSlideTransition(editor)
 	const { selected } = useTargets()
 	const current = state.transition
@@ -248,7 +325,7 @@ function GalleryControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const fallback = current !== undefined && state.played !== undefined && state.played.kind !== current.kind ? state.played : undefined
 
 	return (
-		<DropdownMenu>
+		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
 				label={t("previewPptxTransitionsGallery")}
 				text={transitionName(t, current)}
@@ -256,6 +333,7 @@ function GalleryControls({ editor }: { editor: PresentationRibbonEditor }) {
 				disabled={disabled}
 			/>
 			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
 				data-preview-surface
 				// A list long enough to scroll is reachable by keyboard as itself (WCAG 2.1.1).
 				tabIndex={0}
@@ -271,7 +349,10 @@ function GalleryControls({ editor }: { editor: PresentationRibbonEditor }) {
 				<DropdownMenuRadioGroup
 					value={value}
 					onValueChange={(next: string) => {
-						if (next === value) return
+						focus.kept()
+
+						// The one the slide in view has is still a choice for the other slides selected.
+						if (next === value && selected.length < 2) return
 						if (next === "none") {
 							setTransition(editor, selected, undefined)
 
@@ -282,13 +363,8 @@ function GalleryControls({ editor }: { editor: PresentationRibbonEditor }) {
 
 						if (entry === undefined) return
 
-						// A new kind keeps the slide's advance and sound.
-						const fresh = presetTransition(entry)
-
-						setTransition(editor, selected, {
-							...fresh,
-							advance: current?.advance ?? fresh.advance,
-							...(current?.sound === undefined ? {} : { sound: current.sound })
+						patch(editor, selected, {
+							effect: effectOf(next === value && current !== undefined ? current : presetTransition(entry))
 						})
 					}}
 				>
@@ -367,21 +443,28 @@ function PreviewButton({ editor }: { editor: PresentationRibbonEditor }) {
 
 function OptionControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
 	const state = useSlideTransition(editor)
 	const { selected } = useTargets()
 	const current = state.transition
 	const specs = current === undefined ? [] : (transitionPreset(current.kind, current.namespace)?.options ?? [])
 	const disabled = !editor.info.editable || current === undefined || !state.loaded
+	const setOption = ({ kind, namespace }: Transition, name: string, value: string | boolean): void => {
+		patch(editor, selected, { options: { kind, namespace, values: { [name]: value } } })
+	}
 
 	return (
-		<DropdownMenu>
+		<DropdownMenu onOpenChange={focus.opened}>
 			<RibbonMenuTrigger
 				label={t("previewPptxTransitionsOptions")}
 				text={t("previewPptxTransitionsOptions")}
 				icon={<SlidersHorizontalIcon />}
 				disabled={disabled}
 			/>
-			<DropdownMenuContent data-preview-surface>
+			<DropdownMenuContent
+				finalFocus={focus.finalFocus}
+				data-preview-surface
+			>
 				{current === undefined || specs.length === 0 ? (
 					<DropdownMenuGroup>
 						<DropdownMenuLabel className="font-normal text-muted-foreground">
@@ -403,8 +486,9 @@ function OptionControls({ editor }: { editor: PresentationRibbonEditor }) {
 										<DropdownMenuRadioGroup
 											value={typeof value === "string" ? value : spec.default}
 											onValueChange={(next: string) => {
-												if (next !== value)
-													setTransition(editor, selected, withOptions(current, { [spec.name]: next }))
+												focus.kept()
+
+												if (next !== value || selected.length > 1) setOption(current, spec.name, next)
 											}}
 										>
 											{spec.values.map(option => (
@@ -422,7 +506,8 @@ function OptionControls({ editor }: { editor: PresentationRibbonEditor }) {
 									<DropdownMenuCheckboxItem
 										checked={value === true}
 										onCheckedChange={(checked: boolean) => {
-											setTransition(editor, selected, withOptions(current, { [spec.name]: checked }))
+											focus.kept()
+											setOption(current, spec.name, checked)
 										}}
 									>
 										{t(OPTION_KEYS[spec.name] ?? "previewPptxTransitionOptionThruBlk")}
@@ -524,6 +609,7 @@ async function isWav(file: File): Promise<boolean> {
 
 function SoundMenu({ editor, state }: { editor: PresentationRibbonEditor; state: SlideTransitionState }) {
 	const { t } = useTranslation("preview")
+	const focus = useCommandMenuFocus()
 	const { selected } = useTargets()
 	const input = useRef<HTMLInputElement>(null)
 	const current = state.transition
@@ -553,16 +639,12 @@ function SoundMenu({ editor, state }: { editor: PresentationRibbonEditor; state:
 			return
 		}
 
-		void editor.command({
-			family: "transition",
-			kind: "set",
-			slides: selected,
-			transition: {
-				...base(current),
-				sound: { kind: "embedded", part: `inserted:${String(registered.id)}`, name: file.name, loop: false }
-			},
-			media: registered
-		})
+		patch(
+			editor,
+			selected,
+			{ sound: { kind: "embedded", part: `inserted:${String(registered.id)}`, name: file.name, loop: false } },
+			registered
+		)
 	}
 
 	return (
@@ -582,28 +664,27 @@ function SoundMenu({ editor, state }: { editor: PresentationRibbonEditor; state:
 					if (file !== undefined && selected.length > 0) void insert(file)
 				}}
 			/>
-			<DropdownMenu>
+			<DropdownMenu onOpenChange={focus.opened}>
 				<RibbonMenuTrigger
 					label={t("previewPptxTransitionsSound")}
 					text={t("previewPptxTransitionsSound")}
 					icon={<Volume2Icon />}
 					disabled={disabled}
 				/>
-				<DropdownMenuContent data-preview-surface>
+				<DropdownMenuContent
+					finalFocus={focus.finalFocus}
+					data-preview-surface
+				>
 					<DropdownMenuRadioGroup
 						value={value}
 						onValueChange={(next: string) => {
-							if (next === value) return
+							focus.kept()
 
-							const transition = base(current)
-							const rest: Transition = { ...transition }
+							if (next === value && (current === undefined || selected.length < 2)) return
 
-							delete rest.sound
-							setTransition(
-								editor,
-								selected,
-								next === "none" ? rest : next === "stop" ? { ...rest, sound: { kind: "stop" } } : transition
-							)
+							patch(editor, selected, {
+								sound: next === "none" ? "none" : next === "stop" ? { kind: "stop" } : (sound ?? "none")
+							})
 						}}
 					>
 						<DropdownMenuRadioItem
@@ -642,7 +723,8 @@ function SoundMenu({ editor, state }: { editor: PresentationRibbonEditor; state:
 						<DropdownMenuCheckboxItem
 							checked={sound.loop}
 							onCheckedChange={(loop: boolean) => {
-								if (current !== undefined) setTransition(editor, selected, { ...current, sound: { ...sound, loop } })
+								focus.kept()
+								patch(editor, selected, { loop })
 							}}
 						>
 							{t("previewPptxTransitionsSoundLoop")}
@@ -663,9 +745,6 @@ function TimingControls({ editor }: { editor: PresentationRibbonEditor }) {
 	const disabled = !editor.info.editable || !state.loaded
 	const advance = current?.advance ?? { onClick: true }
 	const after = advance.afterMs
-	const setAdvance = (next: Transition["advance"]): void => {
-		setTransition(editor, selected, { ...base(current), advance: next })
-	}
 
 	return (
 		<>
@@ -675,13 +754,7 @@ function TimingControls({ editor }: { editor: PresentationRibbonEditor }) {
 				max={MAX_SECONDS}
 				disabled={disabled || current === undefined || current.kind === "cut"}
 				onCommit={ms => {
-					if (current === undefined) return
-
-					// The spd follows the duration.
-					const next: Transition = { ...current, durationMs: ms }
-
-					delete next.speed
-					setTransition(editor, selected, next)
+					patch(editor, selected, { durationMs: ms })
 				}}
 			/>
 			<SoundMenu
@@ -697,7 +770,7 @@ function TimingControls({ editor }: { editor: PresentationRibbonEditor }) {
 					checked={advance.onClick}
 					disabled={disabled}
 					onCheckedChange={(onClick: boolean) => {
-						setAdvance({ ...advance, onClick })
+						patch(editor, selected, { onClick })
 					}}
 				/>
 				<span>{t("previewPptxTransitionsOnClick")}</span>
@@ -708,7 +781,7 @@ function TimingControls({ editor }: { editor: PresentationRibbonEditor }) {
 				disabled={disabled}
 				className="shrink-0"
 				onCheckedChange={(on: boolean) => {
-					setAdvance(on ? { onClick: advance.onClick, afterMs: after ?? 0 } : { onClick: advance.onClick })
+					patch(editor, selected, { afterMs: on ? (after ?? 0) : "none" })
 				}}
 			/>
 			<SecondsField
@@ -717,7 +790,7 @@ function TimingControls({ editor }: { editor: PresentationRibbonEditor }) {
 				max={MAX_AFTER_SECONDS}
 				disabled={disabled}
 				onCommit={ms => {
-					setAdvance({ ...advance, afterMs: ms })
+					patch(editor, selected, { afterMs: ms })
 				}}
 			/>
 			<RibbonButton

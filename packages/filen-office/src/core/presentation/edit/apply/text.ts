@@ -4,8 +4,10 @@ import {
 	type Deck,
 	type Paragraph,
 	type Refused,
+	type RunProps,
 	type ShapeNode,
 	type ShapeRef,
+	type ShapeStyleRefs,
 	type SlideNode,
 	type SourceRef,
 	type TextBody
@@ -14,7 +16,7 @@ import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../
 import { cloneModel, digestOf, findShape, sameDigest } from "../changes"
 import { matcherOf, replaceInBody } from "../find"
 import type { DeckOp, OpOf, TextOp } from "../ops"
-import { moveLock, type SourceReading } from "./shape"
+import { applyShape, moveLock, type SourceReading } from "./shape"
 import { withGluedEnds } from "./connectors"
 import { applyTable, replaceInFrame } from "./table"
 import { remapParagraphs } from "./timing"
@@ -32,11 +34,12 @@ import { passesOn, withLevelStyles } from "../levelStyle"
 // the live paragraph with the same content, or dropped (the paragraph is written from the model); content kept as
 // source with a stale ref cannot be written and refuses the op. setAutofitResult writes the worker's autofit result
 // (normAutofit's fontScale and lnSpcReduction, spAutoFit's height). replace replaces a query in several bodies as one
-// step (edit/find.ts).
+// step (edit/find.ts). setStyleColor is a setStyle (pptx) or a setText (ODP) of what the shape holds with its colour.
 
 type SetText = OpOf<"text"> & { kind: "setText" }
 type SetAutofit = OpOf<"text"> & { kind: "setAutofitResult" }
 type Replace = OpOf<"text"> & { kind: "replace" }
+type SetStyleColor = OpOf<"text"> & { kind: "setStyleColor" }
 
 const AUTOFIT_UNIT = 100_000
 
@@ -540,6 +543,53 @@ function replace(deck: Deck, op: Replace, context: ApplyContext): ApplyResult<Re
 	return { kind: "applied", inverse: { ops: inverse.ops, bytes: inverse.bytes + heldBytes }, op: { ...op, targets: applied } }
 }
 
+// Style references that name no style and no font: the shape draws as it did without them.
+const NO_STYLE: ShapeStyleRefs = { ln: { idx: 0 }, fill: { idx: 0 }, effect: { idx: 0 }, font: { idx: "none" } }
+
+function setStyleColor(deck: Deck, op: SetStyleColor, context: ApplyContext): ApplyResult<SetStyleColor> {
+	const { target, color } = op
+	const found = editable(deck, target)
+
+	if (isRefused(found)) return found
+	// A placeholder's text takes no colour from a p:style (text/resolve.ts).
+	if (found.shape.ph !== undefined) return refused("unsupported", "a style's text colour on a placeholder")
+
+	if (deck.format !== "odp") {
+		const style = found.shape.style ?? NO_STYLE
+		const result = applyShape.apply(
+			deck,
+			{ family: "shape", kind: "setStyle", target, style: { ...style, font: { ...style.font, color } } },
+			context
+		)
+
+		return isRefused(result) ? result : { kind: "applied", inverse: result.inverse, op }
+	}
+
+	const text = found.shape.text
+	let recoloured = false
+	const recolour = (rPr: RunProps): RunProps => {
+		const fill = rPr.fill
+
+		if (fill === undefined || fill === "none" || fill.kind !== "solid" || fill.color.kind !== "srgb") return rPr
+		if (fill.color.mods !== undefined || !op.replaces.includes(fill.color.rgb.toUpperCase())) return rPr
+
+		recoloured = true
+
+		return { ...rPr, fill: { kind: "solid", color } }
+	}
+	const paragraphs = (text?.paragraphs ?? []).map(paragraph => ({
+		...paragraph,
+		runs: paragraph.runs.map(run => (run.kind === "opaque" ? run : { ...run, rPr: recolour(run.rPr) })),
+		...(paragraph.endRPr === undefined ? {} : { endRPr: recolour(paragraph.endRPr) })
+	}))
+
+	if (text === undefined || !recoloured) return { kind: "applied", inverse: inverseOf([]), op }
+
+	const result = setText(deck, { family: "text", kind: "setText", target, body: { ...text, paragraphs }, asIs: true }, context)
+
+	return isRefused(result) ? result : { kind: "applied", inverse: result.inverse, op }
+}
+
 function isTable(deck: Deck, target: ShapeRef): boolean {
 	const node = deck.nodes.get(target.slide)
 
@@ -567,6 +617,8 @@ export const applyText: ApplyFamily<TextOp> = {
 			}
 			case "replace":
 				return replace(deck, op, context)
+			case "setStyleColor":
+				return setStyleColor(deck, op, context)
 		}
 	},
 	touches: op => {
@@ -590,6 +642,11 @@ export const applyText: ApplyFamily<TextOp> = {
 						? ({ kind: "slide", slide: entry.target.slide, dirt: { kind: "slidePart", part: "attributes" } } as const)
 						: textTouch(entry.target)
 				)
+			case "setStyleColor":
+				return [
+					{ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "props", group: "style" } },
+					textTouch(op.target)
+				]
 		}
 	}
 }

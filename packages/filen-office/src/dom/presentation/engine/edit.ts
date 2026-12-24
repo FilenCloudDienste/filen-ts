@@ -1672,13 +1672,14 @@ function predictedTouches(deck: Deck, op: DeckOp): Touch[] {
 
 	// A content op on a shape backed by source is undone by replacing the shape (its node).
 	if (
-		op.family === "shape" &&
-		(op.kind === "setProps" ||
-			op.kind === "patchLine" ||
-			op.kind === "patchEffects" ||
-			op.kind === "setStyle" ||
-			op.kind === "setAlt" ||
-			op.kind === "setAction")
+		(op.family === "shape" &&
+			(op.kind === "setProps" ||
+				op.kind === "patchLine" ||
+				op.kind === "patchEffects" ||
+				op.kind === "setStyle" ||
+				op.kind === "setAlt" ||
+				op.kind === "setAction")) ||
+		(op.family === "text" && op.kind === "setStyleColor")
 	) {
 		out.push({ kind: "shape", slide: op.target.slide, shape: op.target.id, dirt: { kind: "node" } })
 	}

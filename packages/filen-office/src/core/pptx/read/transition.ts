@@ -144,8 +144,9 @@ export function transitionAt(document: XmlDocument, node: number): Transition | 
 }
 
 // The mc:Fallback transition of a slide's transition as the file holds it (what an application without the Choice
-// draws), read from the slide's current document at `epoch`; undefined when the transition is not an
-// AlternateContent of that document (one authored in the session, or one with a bare p:transition).
+// draws), read from the slide's current document at `epoch`, with the slide's own advance, and its duration once that
+// is no longer the Choice's; undefined when the transition is not an AlternateContent of that document (one authored
+// in the session, or one with a bare p:transition).
 export function fileFallback(transition: Transition, document: XmlDocument, epoch: number): Transition | undefined {
 	const src = transition.src
 
@@ -156,7 +157,21 @@ export function fileFallback(transition: Transition, document: XmlDocument, epoc
 	if (!r.is(src.node, G.MC, "AlternateContent")) return undefined
 
 	for (let child = r.first(src.node); child >= 0; child = r.next(child)) {
-		if (r.is(child, G.MC, "Fallback")) return transitionAt(document, r.child(child, G.P, "transition"))
+		if (!r.is(child, G.MC, "Fallback")) continue
+
+		const fallback = transitionAt(document, r.child(child, G.P, "transition"))
+
+		if (fallback === undefined) return undefined
+
+		const branch = r.alternate(src.node)
+		const chosen = branch < 0 ? undefined : transitionAt(document, r.child(branch, G.P, "transition"))
+		const { durationMs } = transition
+
+		return {
+			...fallback,
+			...(durationMs === undefined || durationMs === chosen?.durationMs ? {} : { durationMs }),
+			advance: transition.advance
+		}
 	}
 
 	return undefined
