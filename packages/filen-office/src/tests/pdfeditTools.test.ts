@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { PdfAnnotationInfo, PdfPoint, PdfRect } from "../core/pdfedit/annotations"
 import { INK_IDLE, inkPointer, smoothStroke, type InkState } from "../react/pdfedit/tools/ink"
 import { markupPointer, markupTool, quadsFromLines, type PdfTextLine } from "../react/pdfedit/tools/markup"
-import { dragRect, placementKey, rectPosition, startPlacement } from "../react/pdfedit/tools/placement"
+import { dragRect, placementKey, rectPosition, startPlacement, type RectSize } from "../react/pdfedit/tools/placement"
 import {
 	RECT_TOOL_IDLE,
 	rectToolKey,
@@ -58,6 +58,10 @@ function info(id: number, rect: PdfRect, extra: Partial<PdfAnnotationInfo> = {})
 	}
 }
 
+function expectRect(actual: PdfRect, expected: PdfRect): void {
+	for (const side of [0, 1, 2, 3] as const) expect(actual[side]).toBeCloseTo(expected[side], 6)
+}
+
 describe("keyboard placement", () => {
 	it("places at the page centre, moves, resizes and commits", () => {
 		let placement = startPlacement(PAGE, { width: 100, height: 50 })
@@ -99,6 +103,25 @@ describe("keyboard placement", () => {
 		expect(placement.rect).toEqual([500, 750, 600, 800])
 	})
 
+	it("stops an Alt-resize with a locked aspect at the page edge and at the minimum size, keeping the aspect", () => {
+		const size = { width: 100, height: 50, aspect: 2, lockAspect: true }
+		const resized = (at: PdfPoint, key: "ArrowRight" | "ArrowDown" | "ArrowLeft" | "ArrowUp", times: number): PdfRect => {
+			let placement = startPlacement(PAGE, size, at)
+
+			for (let press = 0; press < times; press++)
+				placement = placementKey(placement, { key, shift: true, alt: true }).state ?? placement
+
+			return placement.rect
+		}
+
+		// 20 points left to the right of it, then 10 below it.
+		expect(resized([530, 100], "ArrowRight", 5)).toEqual([480, 75, 600, 135])
+		expect(resized([530, 100], "ArrowDown", 5)).toEqual([480, 75, 600, 135])
+		expect(resized([100, 765], "ArrowRight", 5)).toEqual([50, 740, 170, 800])
+		expect(resized([100, 100], "ArrowLeft", 20)).toEqual([50, 75, 58, 79])
+		expect(resized([100, 100], "ArrowUp", 20)).toEqual([50, 75, 58, 79])
+	})
+
 	it("announces the position the manual y-up conversion did", () => {
 		const rect: PdfRect = [260.4, 374.2, 360.4, 425.2]
 		const [x0, y0, x1, y1] = rect
@@ -134,6 +157,69 @@ describe("rect tools", () => {
 		)
 
 		expect(click.commit).toEqual({ page: 2, rect: [80, 90, 120, 110] })
+	})
+
+	it("keeps a constrained drag on the page, from its anchor and in its aspect, and places it as shown", () => {
+		const dragged = (size: RectSize, from: PdfPoint, to: PdfPoint): PdfRect => {
+			const moved = rectToolPointer(
+				rectToolPointer(RECT_TOOL_IDLE, pointer("down", from), size).state,
+				pointer("move", to, true),
+				size
+			).state
+			const shown = moved.drag?.rect ?? [0, 0, 0, 0]
+			const placed = rectToolPointer(moved, pointer("up", to, true), size).commit?.rect ?? [0, 0, 0, 0]
+
+			expectRect(placed, shown)
+
+			return shown
+		}
+		const stamp: RectSize = { width: 150, height: 45, aspect: 10 / 3, lockAspect: true }
+		const shape: RectSize = { width: 120, height: 80 }
+
+		// Towards each edge the drag asks for more than the room left.
+		expectRect(dragged(stamp, [100, 100], [200, 350]), [100, 100, 600, 250])
+		expectRect(dragged(stamp, [500, 100], [400, 350]), [0, 100, 500, 250])
+		expectRect(dragged(shape, [550, 100], [560, 220]), [550, 100, 600, 150])
+		expectRect(dragged(shape, [100, 780], [200, 790]), [100, 780, 120, 800])
+		expectRect(dragged(shape, [100, 20], [200, 10]), [100, 0, 120, 20])
+
+		// Straight along the edge the anchor lies on: to the side with room.
+		expectRect(dragged(shape, [600, 100], [600, 200]), [500, 100, 600, 200])
+		expectRect(dragged(shape, [100, 800], [200, 800]), [100, 700, 200, 800])
+		expectRect(dragged(shape, [300, 100], [300, 200]), [300, 100, 400, 200])
+
+		// Short of the edge it stays on the side it grew to, however far the drag goes, as with a sideways point of drag.
+		expectRect(dragged(stamp, [400, 100], [400, 150]), [400, 100, 400 + 500 / 3, 150])
+		expectRect(dragged(stamp, [400, 100], [400, 250]), [400, 100, 600, 160])
+		expectRect(dragged(stamp, [400, 100], [401, 250]), [400, 100, 600, 160])
+		expectRect(dragged(shape, [100, 750], [300, 750]), [100, 750, 150, 800])
+
+		// The minimum size keeps the aspect too, moved inside where the room is shorter.
+		expectRect(dragged(stamp, [100, 100], [104, 100]), [100, 100, 100 + 40 / 3, 104])
+		expectRect(dragged(shape, [599, 100], [600, 150]), [596, 100, 600, 104])
+	})
+
+	it("keeps a keyboard placement while the pointer hovers or lets go without a press, and drops it on a press", () => {
+		const size = { width: 40, height: 20 }
+		const placing = rectToolKey(RECT_TOOL_IDLE, { key: "Enter" }, PAGE, size).state
+
+		for (const type of ["move", "up", "cancel"] as const) {
+			expect(rectToolPointer(placing, pointer(type, [10, 10]), size)).toEqual({ state: placing })
+			expect(rectToolPointer(placing, pointer(type, [10, 10]), size).state).toBe(placing)
+		}
+
+		expect(rectToolPointer(placing, pointer("down", [10, 10]), size).state.placement).toBeNull()
+
+		for (const kind of ["Square", "Circle"] as const) {
+			const idle = shapeTool(kind)
+			const shape = shapeKey(idle, { key: "Enter" }, PAGE).state
+
+			expect(shape.placement).not.toBeNull()
+			expect(shapePointer(shape, pointer("move", [10, 10])).state).toBe(shape)
+			expect(shapePointer(shape, pointer("up", [10, 10])).state).toBe(shape)
+			expect(shapePointer(idle, pointer("move", [10, 10])).state).toBe(idle)
+			expect(shapePointer(shape, pointer("down", [10, 10])).state.placement).toBeNull()
+		}
 	})
 
 	it("places from the keyboard", () => {
@@ -193,6 +279,29 @@ describe("rect tools", () => {
 		const keyed = shapeKey(shapeKey(shapeTool("Line"), { key: "Enter" }, PAGE).state, { key: "Enter" }, PAGE)
 
 		expect(keyed.commit).toEqual({ kind: "Line", page: 2, from: [240, 360], to: [360, 440] })
+	})
+
+	it("shortens a snapped line at the page edge, keeping its direction", () => {
+		const drawn = (from: PdfPoint, to: PdfPoint): PdfPoint => {
+			const line = shapePointer(shapePointer(shapeTool("Line"), pointer("down", from)).state, pointer("move", to, true)).state
+			const commit = shapePointer(line, pointer("up", to, true)).commit
+
+			if (commit?.kind !== "Line") throw new Error("no line")
+
+			return commit.to
+		}
+		const expectPoint = (actual: PdfPoint, expected: PdfPoint): void => {
+			expect(actual[0]).toBeCloseTo(expected[0], 6)
+			expect(actual[1]).toBeCloseTo(expected[1], 6)
+		}
+
+		expectPoint(drawn([500, 100], [590, 250]), [600, 200])
+		expectPoint(drawn([100, 100], [10, 250]), [0, 200])
+		expectPoint(drawn([100, 700], [250, 790]), [200, 800])
+		// Along the edges, where the snapped direction's rounding leaves the page.
+		expectPoint(drawn([590, 800], [10, 800]), [10, 800])
+		expectPoint(drawn([0, 790], [0, 10]), [0, 10])
+		expectPoint(drawn([600, 10], [600, 790]), [600, 790])
 	})
 
 	it("sizes stamps by their aspect", () => {

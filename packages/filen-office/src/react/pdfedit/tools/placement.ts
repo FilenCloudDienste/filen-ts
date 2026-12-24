@@ -47,6 +47,12 @@ export function startPlacement(target: ToolPage, size: RectSize, at?: PdfPoint):
 	}
 }
 
+// The width a rect of the kept `aspect` gets when `width` is asked for: capped to the room both sides have, but never
+// so small that either side is under the minimum size.
+function aspectWidth(width: number, aspect: number, roomX: number, roomY: number): number {
+	return Math.max(TOOL_MIN_SIZE * Math.max(1, aspect), Math.min(width, roomX, roomY * aspect))
+}
+
 // One key on a keyboard placement: the moved/resized placement, null when cancelled, or the rect to commit.
 export function placementKey(placement: Placement, key: ToolKey): ToolStep<Placement | null, PdfRect> {
 	if (key.key === "Escape") return { state: null }
@@ -62,8 +68,10 @@ export function placementKey(placement: Placement, key: ToolKey): ToolStep<Place
 	let height = Math.max(TOOL_MIN_SIZE, y1 - y0 + dy)
 
 	if (placement.aspect !== undefined) {
-		if (dx !== 0) height = width / placement.aspect
-		else width = height * placement.aspect
+		const wanted = dx !== 0 ? width : height * placement.aspect
+
+		width = aspectWidth(wanted, placement.aspect, placement.box[2] - x0, placement.box[3] - y0)
+		height = width / placement.aspect
 	}
 
 	// The top left corner stays; an edge grown past the page is clipped to it.
@@ -93,17 +101,40 @@ export interface RectDrag {
 	readonly dragged: boolean
 }
 
-// The rect from `anchor` to `point`, a square or the kept aspect while constrained.
-export function dragRect(anchor: PdfPoint, point: PdfPoint, constrain: boolean, aspect: number | undefined): PdfRect {
+const UNBOUNDED: PdfRect = [-Infinity, -Infinity, Infinity, Infinity]
+
+// The direction (1 or -1) a side runs in from `start`, and the room it has there: the way it is dragged, or for a side
+// not dragged at all forwards, unless `start` lies at the far edge. Never by the size asked for: the side would turn
+// over in the middle of a drag.
+function sideRoom(start: number, delta: number, low: number, high: number): readonly [direction: number, room: number] {
+	const back = start - low
+	const forwards = high - start
+	const direction = Math.sign(delta) || (forwards < TOOL_MIN_SIZE && back > forwards ? -1 : 1)
+
+	return [direction, direction > 0 ? forwards : back]
+}
+
+// The rect from `anchor` to `point`, a square or the kept aspect while constrained. A constrained rect reaches as far
+// as `box` lets it, and is never under the minimum size (moved inside `box` where the room is shorter than that).
+export function dragRect(
+	anchor: PdfPoint,
+	point: PdfPoint,
+	constrain: boolean,
+	aspect: number | undefined,
+	box: PdfRect = UNBOUNDED
+): PdfRect {
 	if (!constrain) return normalizeRect([anchor[0], anchor[1], point[0], point[1]])
 
 	const dx = point[0] - anchor[0]
 	const dy = point[1] - anchor[1]
 	const ratio = aspect ?? 1
-	const width = Math.max(Math.abs(dx), Math.abs(dy) * ratio)
+	const wanted = Math.max(Math.abs(dx), Math.abs(dy) * ratio)
+	const [directionX, roomX] = sideRoom(anchor[0], dx, box[0], box[2])
+	const [directionY, roomY] = sideRoom(anchor[1], dy, box[1], box[3])
+	const width = aspectWidth(wanted, ratio, roomX, roomY)
 	const height = width / ratio
 
-	return normalizeRect([anchor[0], anchor[1], anchor[0] + Math.sign(dx || 1) * width, anchor[1] + Math.sign(dy || 1) * height])
+	return clampRect(normalizeRect([anchor[0], anchor[1], anchor[0] + directionX * width, anchor[1] + directionY * height]), box)
 }
 
 // One pointer event of a rect drag (`drag` null before the press). Until the pointer passes the click slop, the rect is
@@ -131,7 +162,7 @@ export function rectDragPointer(
 					...drag,
 					dragged,
 					rect: dragged
-						? dragRect(drag.anchor, point, event.shift === true || size.lockAspect === true, size.aspect)
+						? dragRect(drag.anchor, point, event.shift === true || size.lockAspect === true, size.aspect, box)
 						: centredRect(point, size.width, size.height, box)
 				}
 			}

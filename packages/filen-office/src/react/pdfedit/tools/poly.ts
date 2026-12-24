@@ -1,6 +1,6 @@
 import { PDF_MAX_VERTICES, type PdfPoint } from "../../../core/pdfedit/annotations"
 import { placementKey, startPlacement, type Placement } from "./placement"
-import { snapAngle } from "./rectTools"
+import { snapAngleInside } from "./rectTools"
 import { clampPoint, distance, TOOL_CLICK_SLOP, type ToolKey, type ToolPage, type ToolPointer, type ToolStep } from "./types"
 
 // The vertex tools: polygons, clouds, polylines and the perimeter and area measurements. Each click adds a vertex (Shift
@@ -51,7 +51,7 @@ function vertexAt(path: PolyPath | null, event: ToolPointer): PdfPoint {
 	const point = clampPoint(event.point, event.box)
 	const last = path?.points[path.points.length - 1]
 
-	return event.shift === true && last !== undefined ? clampPoint(snapAngle(last, point), event.box) : point
+	return event.shift === true && last !== undefined ? snapAngleInside(last, point, event.box) : point
 }
 
 // `slop`: how near (points) a click must land to a vertex to finish or close on it.

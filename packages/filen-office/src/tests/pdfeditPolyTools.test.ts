@@ -89,6 +89,22 @@ describe("the vertex tool", () => {
 		expect(polyPointer(state, pointer("up", [10, 10], false, 3)).state).toBe(state)
 	})
 
+	it("shortens a snapped edge at the page edge, keeping its direction", () => {
+		const start = click(polyTool(false), [500, 100]).state
+		const hover = polyPointer(start, pointer("move", [590, 250], true)).state.path?.hover
+		const vertex = click(start, [590, 250], true).state.path?.points[1]
+
+		for (const point of [hover, vertex]) {
+			expect(point?.[0]).toBeCloseTo(600, 6)
+			expect(point?.[1]).toBeCloseTo(200, 6)
+		}
+
+		const along = click(click(polyTool(false), [590, 800]).state, [10, 800], true).state.path?.points[1]
+
+		expect(along?.[0]).toBeCloseTo(10, 6)
+		expect(along?.[1]).toBeCloseTo(800, 6)
+	})
+
 	it("takes Enter to finish, Backspace to drop a vertex and Escape to drop the path", () => {
 		let state = click(click(polyTool(false), [100, 100]).state, [200, 100]).state
 		const dropped = polyKey(state, { key: "Backspace" }, PAGE).state

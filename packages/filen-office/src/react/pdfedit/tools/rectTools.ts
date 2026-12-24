@@ -17,8 +17,11 @@ export interface RectPlaced {
 	readonly rect: PdfRect
 }
 
-// One pointer event: a drag or a click places a rect of `size` (a keyboard placement in progress is dropped).
+// One pointer event: a drag or a click places a rect of `size` (its press drops a keyboard placement in progress).
 export function rectToolPointer(state: RectToolState, event: ToolPointer, size: RectSize): ToolStep<RectToolState, RectPlaced> {
+	// A hover, or the release of a press the tool did not take: nothing changes.
+	if (state.drag === null && event.type !== "down") return { state }
+
 	const step = rectDragPointer(state.drag, event, size)
 
 	return { state: { drag: step.state, placement: null }, ...(step.commit === undefined ? {} : { commit: step.commit }) }
@@ -90,6 +93,24 @@ export function snapAngle(from: PdfPoint, to: PdfPoint): PdfPoint {
 	return [from[0] + Math.cos(angle) * length, from[1] + Math.sin(angle) * length]
 }
 
+// An axis moving less than this along a snapped line is rounding: the line runs along the other one.
+const SNAP_EPSILON = 1e-6
+
+// `to` snapped like snapAngle, the line shortened along its direction to end inside `box`.
+export function snapAngleInside(from: PdfPoint, to: PdfPoint, box: PdfRect): PdfPoint {
+	const snapped = snapAngle(from, to)
+	const dx = snapped[0] - from[0]
+	const dy = snapped[1] - from[1]
+	const part = Math.min(1, partInside(from[0], dx, box[0], box[2]), partInside(from[1], dy, box[1], box[3]))
+
+	return clampPoint([from[0] + dx * part, from[1] + dy * part], box)
+}
+
+// How much of `delta` from `start` reaches the edge it runs to.
+function partInside(start: number, delta: number, low: number, high: number): number {
+	return Math.abs(delta) < SNAP_EPSILON ? 1 : ((delta > 0 ? high : low) - start) / delta
+}
+
 function shapeCommit(kind: ShapeKind, placed: RectPlaced): ShapeCommit {
 	return kind === "Line"
 		? { kind, page: placed.page, from: [placed.rect[0], placed.rect[1]], to: [placed.rect[2], placed.rect[3]] }
@@ -100,6 +121,8 @@ function shapeCommit(kind: ShapeKind, placed: RectPlaced): ShapeCommit {
 export function shapePointer(state: ShapeState, event: ToolPointer, clickPlaces = true): ToolStep<ShapeState, ShapeCommit> {
 	if (state.kind !== "Line") {
 		const step = rectToolPointer(state, event, SHAPE_SIZE)
+
+		if (step.state === state) return { state }
 
 		return {
 			state: { ...state, ...step.state },
@@ -116,7 +139,7 @@ export function shapePointer(state: ShapeState, event: ToolPointer, clickPlaces 
 		case "move": {
 			if (line === null || line.page !== event.page) return { state }
 
-			const to = clampPoint(event.shift === true ? snapAngle(line.from, point) : point, event.box)
+			const to = event.shift === true ? snapAngleInside(line.from, point, event.box) : point
 
 			return { state: { ...state, line: { ...line, to, dragged: line.dragged || distance(line.from, point) > TOOL_CLICK_SLOP } } }
 		}
