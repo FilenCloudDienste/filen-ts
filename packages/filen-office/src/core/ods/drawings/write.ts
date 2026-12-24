@@ -13,6 +13,7 @@ import { clonedFrom } from "../../xlsx/edit/sheetCopy"
 import type { XlsxSheetEntry } from "../../xlsx/model/types"
 import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import type { OdsChartSource, OdsDrawingSource } from "../charts/read"
+import { copiedObject } from "../charts/write"
 import { chartObject } from "../convert/chart"
 import { EMU_PER_PT } from "../convert/shapes"
 import { ofSheetName } from "../formula/toOf"
@@ -211,8 +212,8 @@ interface Added {
 	readonly kind: "picture" | "chart"
 	readonly object: DrawingObjectRecord
 	readonly target: string
-	// A copy's chart whose source chart is anchored to a cell: in its cell too.
-	readonly inCell?: boolean
+	// The file's chart a copy's is one of, in its cell too where that one is anchored to a cell.
+	readonly origin?: OdsChartSource | undefined
 }
 
 // The source object a drawing's object is (its chart by relationship, its picture by image and id, its shape by id),
@@ -525,7 +526,15 @@ function addedFrame(
 					points(Math.max(0, box.cy))
 				)
 
-	if (written === null || written.lost) refuse("a chart the file cannot hold whole")
+	// Data of its own, which a new object does not hold, stays in the object the chart is a copy of.
+	const content =
+		bytes !== null && added.origin?.ownData === true
+			? copiedObject(source, added.origin, bytes)
+			: written === null || written.lost
+				? null
+				: encodeUtf8(written.content)
+
+	if (content === null) refuse("a chart the file cannot hold whole")
 
 	const object = freePath(
 		files.taken,
@@ -533,10 +542,10 @@ function addedFrame(
 		path => holds(`${path}/content.xml`) || holds(`${path}/`)
 	)
 
-	files.add.push({ name: `${object}/content.xml`, bytes: encodeUtf8(written.content) })
+	files.add.push({ name: `${object}/content.xml`, bytes: content })
 	files.manifest.push({ path: `${object}/`, mediaType: CHART_MEDIA_TYPE }, { path: `${object}/content.xml`, mediaType: "text/xml" })
 
-	return frameMarkup(z, added.object.name, box, points, objectMarkup(written.ranges, object), added.object.alt, attributes)
+	return frameMarkup(z, added.object.name, box, points, objectMarkup(written?.ranges ?? "", object), added.object.alt, attributes)
 }
 
 interface Axes {
@@ -813,7 +822,7 @@ function copyPlan(
 
 		if (chart !== undefined && chart.refusal !== null) refuse(`a chart the file cannot hold whole (${chart.refusal})`)
 
-		return chart?.place.kind === "cell" ? { ...match, inCell: true } : match
+		return { ...match, origin: chart }
 	})
 
 	return { record, origin, found, added: found.filter(isAdded) }
@@ -866,7 +875,7 @@ function copyWritten(
 
 		if (isAdded(found)) {
 			const placement: Placement =
-				found.inCell === true
+				found.origin?.place.kind === "cell"
 					? placementOf(document, entry, object.anchor)
 					: { kind: "page", box: boxOn(document, entry, object.anchor) }
 

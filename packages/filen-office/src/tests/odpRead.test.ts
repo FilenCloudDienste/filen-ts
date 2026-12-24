@@ -423,6 +423,85 @@ describe("ODP reader", () => {
 		expect(xml).toContain('<c:pt idx="2"><c:v>14</c:v></c:pt>')
 	})
 
+	it("reads a chart's title, names and x values from its own table, as the chart editor writes its references too", async () => {
+		const row = (...cells: readonly string[]): string => `<table:table-row>${cells.join("")}</table:table-row>`
+		const number = (value: number): string => `<table:table-cell office:value-type="float" office:value="${String(value)}"/>`
+
+		for (const own of ["local-table", "'local-table'"]) {
+			const chart =
+				'<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:chart><chart:chart chart:class="chart:scatter">' +
+				"<chart:title><text:p>Sales<text:line-break/>2026</text:p></chart:title>" +
+				`<chart:plot-area><chart:series chart:values-cell-range-address="${own}.B2:${own}.B3" chart:label-cell-address="${own}.B1"><chart:domain table:cell-range-address="${own}.A2:${own}.A3"/></chart:series></chart:plot-area>` +
+				`<table:table table:name="local-table"><table:table-rows>${row("<table:table-cell/>", "<table:table-cell><text:p>Net<text:s/><text:span>a</text:span> b</text:p></table:table-cell>")}${row(number(100), number(1))}${row(number(200), number(2))}</table:table-rows></table:table></chart:chart></office:chart></office:body></office:document-content>`
+			const opened = await openOdpFixture({
+				extra: [{ name: "Object 1/content.xml", data: new TextEncoder().encode(chart), mediaType: "text/xml" }],
+				manifestEntries:
+					'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>',
+				body: page('<draw:frame svg:width="8cm" svg:height="6cm"><draw:object xlink:href="./Object 1"/></draw:frame>')
+			})
+
+			await slideOf(opened, 0)
+
+			const xml = new TextDecoder().decode(opened.parts.document("/Object 1/chart.xml")?.bytes)
+			const texts = (element: string): string[] =>
+				[...(new RegExp(`<c:${element}>.*?</c:${element}>`, "u").exec(xml)?.[0] ?? "").matchAll(/<c:v>([^<]*)<\/c:v>/gu)].map(
+					([, value = ""]) => value
+				)
+
+			expect(xml).toContain("<a:p><a:r><a:t>Sales</a:t></a:r></a:p><a:p><a:r><a:t>2026</a:t></a:r></a:p>")
+			expect(texts("ser")).toEqual(["Net a b", "100", "200", "1", "2"])
+			expect(xml.includes("'local-table'!$B$2:$B$3")).toBe(own.startsWith("'"))
+		}
+	})
+
+	it("gives each series of a combined chart its own values where their classes alternate", async () => {
+		const series = (column: string, chartClass: string): string =>
+			`<chart:series chart:label-cell-address="local-table.$${column}$1" chart:values-cell-range-address="local-table.$${column}$2:.$${column}$2" chart:class="chart:${chartClass}"/>`
+		const row = (cells: string): string => `<table:table-row><table:table-cell/>${cells}</table:table-row>`
+		const chart =
+			'<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:chart><chart:chart chart:class="chart:bar">' +
+			`<chart:plot-area>${series("B", "bar")}${series("C", "line")}${series("D", "bar")}</chart:plot-area>` +
+			`<table:table table:name="local-table"><table:table-rows>${row(["Sales", "Target", "Costs"].map(name => `<table:table-cell><text:p>${name}</text:p></table:table-cell>`).join(""))}${row([11, 21, 31].map(value => `<table:table-cell office:value-type="float" office:value="${String(value)}"/>`).join(""))}</table:table-rows></table:table></chart:chart></office:chart></office:body></office:document-content>`
+		const opened = await openOdpFixture({
+			extra: [{ name: "Object 1/content.xml", data: new TextEncoder().encode(chart), mediaType: "text/xml" }],
+			manifestEntries:
+				'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>',
+			body: page('<draw:frame svg:width="8cm" svg:height="6cm"><draw:object xlink:href="./Object 1"/></draw:frame>')
+		})
+
+		await slideOf(opened, 0)
+
+		const xml = new TextDecoder().decode(opened.parts.document("/Object 1/chart.xml")?.bytes)
+		const plot = (kind: string): (string | undefined)[][] =>
+			[
+				...(new RegExp(`<c:${kind}>.*</c:${kind}>`, "u").exec(xml)?.[0] ?? "").matchAll(
+					/<c:tx><c:v>([^<]*)<\/c:v><\/c:tx>.*?<c:val>.*?<c:v>([^<]*)<\/c:v>/gu
+				)
+			].map(([, ...found]) => found)
+
+		expect(plot("barChart")).toEqual([
+			["Sales", "11"],
+			["Costs", "31"]
+		])
+		expect(plot("lineChart")).toEqual([["Target", "21"]])
+	})
+
+	it("shows the picture of a chart whose series repeat more of its table's text than one may take", async () => {
+		const chart =
+			'<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:chart><chart:chart chart:class="chart:bar">' +
+			`<chart:plot-area>${'<chart:series chart:class="chart:bar"/>'.repeat(250)}</chart:plot-area>` +
+			`<table:table table:name="local-table"><table:table-header-columns><table:table-column/></table:table-header-columns><table:table-rows><table:table-row><table:table-cell><text:p>${"x".repeat(3_000_000)}</text:p></table:table-cell></table:table-row></table:table-rows></table:table></chart:chart></office:chart></office:body></office:document-content>`
+		const opened = await openOdpFixture({
+			extra: [{ name: "Object 1/content.xml", data: new TextEncoder().encode(chart), mediaType: "text/xml" }],
+			manifestEntries:
+				'<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>',
+			body: page('<draw:frame svg:width="8cm" svg:height="6cm"><draw:object xlink:href="./Object 1"/></draw:frame>')
+		})
+
+		expect((await slideOf(opened, 0)).shapes[0]?.frame?.kind).not.toBe("chart")
+		expect(opened.parts.document("/Object 1/chart.xml")).toBeUndefined()
+	})
+
 	it("reads notes pages, comments, custom shows and the show settings", async () => {
 		const opened = await openOdpFixture({
 			body:

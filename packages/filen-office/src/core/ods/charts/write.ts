@@ -6,13 +6,13 @@ import { canonicalAttributes, elementName } from "../../odf/tree"
 import { singleReference } from "../../sheet/refs/formulaRefs"
 import { cellName } from "../../sheet/refs/cellRef"
 import { chartBook } from "../../xlsx/charts/book"
-import { readChartInfo, type ChartInfo, type ChartPlotInfo, type ChartType } from "../../xlsx/charts/model"
+import { readChartInfo, type ChartInfo, type ChartPlotInfo, type ChartSeriesInfo, type ChartType } from "../../xlsx/charts/model"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { Namespaces, XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
 import { odsSource, type OdsSource } from "../source"
 import { addressBoxes } from "../unheld"
 import { ofSheetName } from "../formula/toOf"
-import { ODF_LEGENDS, chartOf, labelProperties, translateChart, type OdsChartSource } from "./read"
+import { ODF_LEGENDS, chartOf, chartReference, labelProperties, translateChart, translateObjectChart, type OdsChartSource } from "./read"
 
 // What a save writes of the charts an edit changed. A chart the editor changed is its object's content.xml patched
 // where the chart part now differs from what was read (title, legend, plot type and grouping, axes, series and their
@@ -279,6 +279,87 @@ const CLASS_OF: Readonly<Record<ChartType, string | null>> = {
 	other: null
 }
 
+// The class a series of the chart names: the series of a ring are circles, as LibreOffice writes and draws them.
+function seriesClass(type: ChartType): string | null {
+	return type === "doughnut" ? "chart:circle" : CLASS_OF[type]
+}
+
+// The x ranges of a scatter chart's series as the object says them: each series' own (chart:domain, §11.9), else the
+// first one before it, else the x axis' categories. `sources`: per series now, the one it was (-1: added). Called for
+// each series now, in their order, what it returns makes the k-th read its x range: an added one's element starts with
+// the markup given.
+function scatterDomains(
+	object: ObjectMarkup,
+	xAxis: number | undefined,
+	elements: readonly number[],
+	was: readonly ChartSeriesInfo[],
+	now: readonly ChartSeriesInfo[],
+	sources: readonly number[],
+	address: (ref: string) => string
+): (k: number) => string {
+	const rangeOf = (node: number): string | undefined => (node < 0 ? undefined : attribute(object, node, "table:cell-range-address"))
+	const key = (range: string | undefined): string | null => (range === undefined ? null : (bare(chartReference(range)) ?? range))
+	const nodes = elements.map(element => all(object, element, "chart:domain").find(candidate => rangeOf(candidate) !== undefined) ?? -1)
+	const categories = xAxis === undefined ? -1 : first(object, xAxis, "chart:categories")
+	const changed = (k: number): boolean => {
+		const before = was[sources[k] ?? -1]
+
+		return before === undefined || bare(before.categories) !== bare(now[k]?.categories)
+	}
+	const typed = (k: number): string | undefined => {
+		const ref = now[k]?.categories ?? null
+
+		return ref === null ? undefined : address(ref)
+	}
+	let axis = rangeOf(categories)
+	// The range each series had, whoever named it.
+	let named: string | undefined
+	const held = nodes.map(node => {
+		const own = rangeOf(node)
+
+		named ??= own
+
+		return own ?? named ?? axis
+	})
+	// The axis' range moves with the series that read it, where they all read one range now.
+	const readers = sources.flatMap((source, k) => (axis !== undefined && source >= 0 && key(held[source]) === key(axis) ? [k] : []))
+
+	if (readers.length > 0 && readers.every(changed) && new Set(readers.map(k => key(typed(k)))).size === 1) {
+		axis = typed(readers[0] ?? -1)
+
+		if (axis === undefined) object.editor.remove(categories)
+		else set(object, categories, "table:cell-range-address", axis)
+	}
+
+	// The first range a series now names.
+	let shared: string | undefined
+
+	return k => {
+		const source = sources[k] ?? -1
+		const range = changed(k) ? typed(k) : held[source]
+		const node = nodes[source] ?? -1
+
+		if (node >= 0) {
+			if (range === undefined) object.editor.remove(node)
+			else if (key(range) !== key(rangeOf(node))) set(object, node, "table:cell-range-address", range)
+
+			shared ??= range
+
+			return ""
+		}
+
+		if (range === undefined || key(range) === key(shared ?? axis)) return ""
+
+		const markup = `<chart:domain table:cell-range-address="${escapeAttribute(range)}"/>`
+
+		shared ??= range
+
+		if (source >= 0) object.editor.prepend(elements[source] ?? -1, markup)
+
+		return markup
+	}
+}
+
 function sheetOf(ref: string | null): string | null {
 	if (ref === null) return null
 
@@ -326,15 +407,17 @@ function patch(object: ObjectMarkup, was: ChartInfo, now: ChartInfo, ownSheet: s
 		refuse("a chart of more than one plot")
 	if (nowPlot.threeD !== wasPlot.threeD) refuse("a three-dimensional chart")
 
+	// The class of the series kept below, when the chart's kind changed. One that goes is left alone: an edit inside what
+	// is removed would overlap the removal.
+	let keptClass: string | undefined
+
 	if (nowPlot.type !== wasPlot.type || nowPlot.grouping !== wasPlot.grouping) {
 		const chartClass = CLASS_OF[nowPlot.type]
 
 		if (chartClass === null) refuse(`a ${nowPlot.type} chart`)
 
 		set(object, chart, "chart:class", chartClass)
-
-		for (const series of all(object, plotArea, "chart:series"))
-			if (attribute(object, series, "chart:class") !== undefined) set(object, series, "chart:class", chartClass)
+		keptClass = seriesClass(nowPlot.type) ?? chartClass
 
 		restyle(
 			object,
@@ -351,11 +434,13 @@ function patch(object: ObjectMarkup, was: ChartInfo, now: ChartInfo, ownSheet: s
 	const wasSeries = wasPlot.series
 	const nowSeries = nowPlot.series
 
-	if (new Set(nowSeries.map(series => bare(series.categories))).size > 1) refuse("series with categories of their own")
+	const scatter = wasPlot.type === "scatter" && nowPlot.type === "scatter"
+
+	if (!scatter && new Set(nowSeries.map(series => bare(series.categories))).size > 1) refuse("series with categories of their own")
 
 	const categories = nowSeries[0]?.categories ?? null
 
-	if (nowSeries.length > 0 && bare(categories) !== bare(wasSeries[0]?.categories)) {
+	if (!scatter && nowSeries.length > 0 && bare(categories) !== bare(wasSeries[0]?.categories)) {
 		if (nowPlot.type === "scatter") refuse("scatter x values")
 		if (xAxis === undefined) refuse("categories without an axis")
 
@@ -374,30 +459,56 @@ function patch(object: ObjectMarkup, was: ChartInfo, now: ChartInfo, ownSheet: s
 	const elements = all(object, plotArea, "chart:series")
 
 	if (elements.length !== wasSeries.length) refuse("series the object does not hold")
+	// X values of the chart's own table, which no reference shows missing: another type labels by the table's first column.
+	if (
+		wasPlot.type === "scatter" &&
+		!scatter &&
+		wasSeries.some(series => series.categories === null) &&
+		elements.some(element => first(object, element, "chart:domain") >= 0)
+	)
+		refuse("scatter x values")
 
 	let cursor = 0
-	const kept = new Set<number>()
-	const added: string[] = []
+	const sources: number[] = []
 
 	for (const series of nowSeries) {
-		if (series.values === null) refuse("a series without cells")
-
 		let source = -1
 
 		for (let k = cursor; k < wasSeries.length && source < 0; k++) if (wasSeries[k]?.idx === series.idx) source = k
 
-		if (source < 0 && added.length === 0 && nowSeries.length === wasSeries.length) source = cursor
+		// By place while one is left: a removal and an addition keep the count.
+		if (source < 0 && cursor < wasSeries.length && !sources.includes(-1) && nowSeries.length === wasSeries.length) source = cursor
+		if (source >= 0) cursor = source + 1
 
+		sources.push(source)
+	}
+
+	const writeDomain = scatter ? scatterDomains(object, xAxis, elements, wasSeries, nowSeries, sources, address) : undefined
+	const kept = new Set(sources)
+	const added: string[] = []
+
+	for (const [k, series] of nowSeries.entries()) {
+		const source = sources[k] ?? -1
+		const node = elements[source] ?? -1
 		const before = source < 0 ? undefined : wasSeries[source]
 
+		// Values of the chart's own table stay where they are; those a series reads there by its place, only while it keeps it.
+		if (
+			series.values === null &&
+			(before === undefined ||
+				before.values !== null ||
+				(source !== k && attribute(object, node, "chart:values-cell-range-address") === undefined))
+		)
+			refuse("a series without cells")
 		if (series.nameRef === null && series.name !== "" && before?.name !== series.name) refuse("a series named by text of its own")
 
-		const values = address(series.values)
+		const values = series.values === null ? undefined : address(series.values)
 		const label = series.nameRef === null ? undefined : address(series.nameRef)
+		const domain = writeDomain?.(k) ?? ""
 
 		if (source < 0) {
 			added.push(
-				`<chart:series chart:values-cell-range-address="${escapeAttribute(values)}"${label === undefined ? "" : ` chart:label-cell-address="${escapeAttribute(label)}"`} chart:class="${CLASS_OF[nowPlot.type] ?? "chart:bar"}"/>`
+				`<chart:series chart:values-cell-range-address="${escapeAttribute(values ?? "")}"${label === undefined ? "" : ` chart:label-cell-address="${escapeAttribute(label)}"`} chart:class="${seriesClass(nowPlot.type) ?? "chart:bar"}"${domain === "" ? "/>" : `>${domain}</chart:series>`}`
 			)
 
 			if (series.labels !== null) refuse("labels on a new series")
@@ -406,14 +517,14 @@ function patch(object: ObjectMarkup, was: ChartInfo, now: ChartInfo, ownSheet: s
 		}
 
 		if (added.length > 0) refuse("series moved")
-
-		const node = elements[source] ?? -1
-
-		cursor = source + 1
-		kept.add(source)
+		if (keptClass !== undefined && attribute(object, node, "chart:class") !== undefined) set(object, node, "chart:class", keptClass)
 
 		if (bare(before?.values) !== bare(series.values)) set(object, node, "chart:values-cell-range-address", values)
-		if (bare(before?.nameRef) !== bare(series.nameRef)) set(object, node, "chart:label-cell-address", label)
+		if (bare(before?.nameRef) !== bare(series.nameRef) || (series.nameRef === null && before?.name !== series.name)) {
+			set(object, node, "chart:label-cell-address", label)
+			// A name written as text (LibreOffice's) goes with the one it was.
+			set(object, node, "loext:label-string", undefined)
+		}
 		if (!sameJson(before?.labels ?? wasPlot.labels, series.labels ?? nowPlot.labels))
 			restyle(object, node, new Map(labelProperties(series.labels ?? nowPlot.labels)))
 	}
@@ -596,8 +707,10 @@ function movedPlotArea(current: string, pairs: readonly [Box, Box][], ownSheet: 
 	return out.join(" ")
 }
 
-// The object's content.xml with the chart edited as `now` says, proved by reading it back.
-export function patchObject(bytes: Uint8Array, was: ChartInfo, now: ChartInfo, ownSheet: string): Uint8Array {
+// The object's content.xml with the chart edited as `now` says, proved by reading it back. `sheets`: the sheets (upper
+// case) of the workbook it was read in, which reads the object's own table as literals; none given, its references to
+// the table are read as such (a presentation's object).
+export function patchObject(bytes: Uint8Array, was: ChartInfo, now: ChartInfo, ownSheet: string, sheets?: ReadonlySet<string>): Uint8Array {
 	const object = objectMarkup(bytes)
 
 	patch(object, was, now, ownSheet)
@@ -607,7 +720,13 @@ export function patchObject(bytes: Uint8Array, was: ChartInfo, now: ChartInfo, o
 
 	if (chart === null) refuse("the written object does not read")
 
-	const translated = translateChart(chart.chart, chart.styles)
+	const translated =
+		sheets === undefined
+			? translateChart(chart.chart, chart.styles)
+			: translateObjectChart(chart.chart, chart.styles, written.length, sheets)
+
+	if (translated === undefined) refuse("the written object does not read")
+
 	const back = readChartInfo(parseXml(encodeUtf8(translated.markup)))
 
 	if (back === null || translated.refusal !== null || !sameJson(shown(back), shown(now))) refuse("the chart reads back otherwise")
@@ -646,6 +765,36 @@ function proved<T>(known: Proof<T> | undefined, now: Uint8Array, ownSheet: strin
 	}
 }
 
+// The object's content.xml with its chart as the part `now` shows it, null when it shows it already.
+function objectAs(source: OdsSource, chart: OdsChartSource, read: Uint8Array, now: Uint8Array, ownSheet: string): Uint8Array | null {
+	const was = infoOf(read)
+	const edited = infoOf(now)
+
+	if (!sameLook(was, edited)) refuse("a series' colours, lines, trendlines or error bars, or the chart style")
+	if (sameJson(shown(was), shown(edited))) return null
+	if (chart.refusal !== null) refuse(chart.refusal)
+
+	const sheets = new Set(source.tables.map(table => table.name.toUpperCase()))
+
+	return patchObject(chart.content, was, edited, ownSheet, sheets)
+}
+
+// The content.xml of an object of its own for the copy `now` of a chart, all its object holds with it (its own table);
+// null for one the object does not take.
+export function copiedObject(source: OdsSource, chart: OdsChartSource, now: Uint8Array): Uint8Array | null {
+	const read = source.parts.get(chart.part)
+
+	if (read === undefined) return null
+
+	try {
+		return objectAs(source, chart, read, now, source.tables[chart.table]?.name ?? "") ?? chart.content
+	} catch (error) {
+		if (error instanceof ChartRefused) return null
+
+		throw error
+	}
+}
+
 // The object's content.xml for a chart as it now is, null when it needs no writing.
 function chartObject(source: OdsSource, chart: OdsChartSource, now: Uint8Array | null): Uint8Array | null {
 	const read = source.parts.get(chart.part)
@@ -658,16 +807,7 @@ function chartObject(source: OdsSource, chart: OdsChartSource, now: Uint8Array |
 		chartProofs.get(chart),
 		now,
 		ownSheet,
-		() => {
-			const was = infoOf(read)
-			const edited = infoOf(now)
-
-			if (!sameLook(was, edited)) refuse("a series' colours, lines, trendlines or error bars, or the chart style")
-			if (sameJson(shown(was), shown(edited))) return null
-			if (chart.refusal !== null) refuse(chart.refusal)
-
-			return patchObject(chart.content, was, edited, ownSheet)
-		},
+		() => objectAs(source, chart, read, now, ownSheet),
 		proof => chartProofs.set(chart, proof)
 	)
 }

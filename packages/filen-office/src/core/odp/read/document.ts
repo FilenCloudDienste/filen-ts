@@ -1,13 +1,5 @@
 import { chartOf, translateChart } from "../../ods/charts/read"
-import {
-	NO_PROPERTIES,
-	OdfPackage,
-	OdfStyleSheet,
-	parseLength,
-	type OdfElement,
-	type OdfMasterPage,
-	type OdfProperties
-} from "../../odf/index"
+import { NO_PROPERTIES, OdfPackage, OdfStyleSheet, parseLength, type OdfMasterPage, type OdfProperties } from "../../odf/index"
 import { readContentPrologueSliced, readContentPrologue } from "../../odf/prologue"
 import { PRESENTATION_ZIP_LIMITS } from "../../opc/mediaPolicy"
 import { Relationships, ZipError, partKey, type ByteSource, type Slicing, type ZipEntry } from "../../opc/index"
@@ -31,7 +23,8 @@ import {
 } from "../../presentation/model"
 import { tooLarge } from "../../presentation/refusal"
 import { Namespaces, NodeKind, XmlError, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
-import { MAX_CELLS, MAX_POINTS, MAX_SERIES } from "../localTable"
+import { refreshChartCaches } from "../../xlsx/charts/cache"
+import { editedTable, withLocalTable } from "../localTable"
 import { Fragment, OdpContext, type TableTemplate } from "./context"
 import { FORMULA_MEDIA_TYPE } from "../../convert/text/odtMath"
 import { baseFontSize, mathmlFormula, type FormulaMath } from "../../math/mathml"
@@ -849,16 +842,22 @@ export class OdpParts {
 				// The chart reads its own table (§11.1 local-table) as literals: the spreadsheet converter's cell
 				// references have no sheet to point at here. What it cannot carry (a trend line, a secondary axis) is
 				// left out of the drawing and counted; the object keeps it. A table past its bounds is not drawn, nor one
-				// whose names and categories take more text than the object holds.
+				// whose names and categories take more text than the object holds, or than translateChart repeats.
 				const local = found === null ? undefined : withLocalTable(found.chart, entry.uncompressedSize)
-				const result = found === null || local === undefined ? undefined : translateChart(local, found.styles)
+				const cells = found === null || local === undefined ? undefined : editedTable(found.chart)
+				const result =
+					found === null || local === undefined
+						? undefined
+						: translateChart(cells === undefined ? local : found.chart, found.styles)
 
 				if (result !== undefined) {
-					translated = parseXml(encodeUtf8(result.markup))
+					const markup = encodeUtf8(result.markup)
+
+					translated = parseXml(cells === undefined ? markup : refreshChartCaches(markup, cells).bytes)
 					if (result.refusal !== null) this.approximatedCharts++
 				}
 			} catch (error) {
-				if (!(error instanceof XmlError) && !(error instanceof ZipError)) throw error
+				if (!(error instanceof XmlError) && !(error instanceof ZipError) && !(error instanceof RangeError)) throw error
 			}
 		}
 
@@ -1543,223 +1542,6 @@ function transitionFilter(fragment: Fragment, root: number): ReadonlyMap<string,
 
 	return search(root, 0)
 }
-
-type LocalCell = { readonly text: string; readonly value: number | null }
-
-// A chart's own table (§11.1 local-table) as a grid: header rows first, cells by column (repeats expanded, each
-// repeat the one cell object: nothing writes to a grid's cells). Undefined past MAX_CELLS cells.
-function localGrid(table: OdfElement): (readonly LocalCell[])[] | undefined {
-	const grid: LocalCell[][] = []
-	let count = 0
-	const rowsOf = (container: OdfElement | undefined): boolean => {
-		for (const row of container?.children ?? []) {
-			if (row.name !== "table:table-row" || grid.length >= MAX_POINTS) continue
-
-			const cells: LocalCell[] = []
-
-			for (const cell of row.children) {
-				if (cells.length >= 1000) break
-				if (cell.name !== "table:table-cell" && cell.name !== "table:covered-table-cell") continue
-
-				const repeat = Math.min(1000, Math.max(1, Number(cell.attributes.get("table:number-columns-repeated") ?? "1") || 1))
-				const raw = cell.attributes.get("office:value")
-				const value = raw === undefined || !Number.isFinite(Number(raw)) ? null : Number(raw)
-				const shared: LocalCell = {
-					text: cell.children.map(child => (child.name === "text:p" ? elementTextOf(child) : "")).join("\n"),
-					value
-				}
-
-				for (let k = 0; k < repeat && cells.length < 1000; k++) cells.push(shared)
-			}
-
-			count += cells.length
-
-			if (count > MAX_CELLS) return false
-
-			grid.push(cells)
-		}
-
-		return true
-	}
-
-	if (!rowsOf(table.children.find(child => child.name === "table:table-header-rows"))) return undefined
-	if (!rowsOf(table.children.find(child => child.name === "table:table-rows"))) return undefined
-
-	for (const child of table.children) if (child.name === "table:table-row" && !rowsOf({ ...table, children: [child] })) return undefined
-
-	return grid
-}
-
-function elementTextOf(element: OdfElement): string {
-	return element.text + element.children.map(elementTextOf).join("")
-}
-
-type LocalRange = { readonly r1: number; readonly c1: number; readonly r2: number; readonly c2: number }
-
-// "local-table.$B$2:.$D$2" as its corners (top left, bottom right); undefined for any other reference.
-function localRange(address: string | undefined): LocalRange | undefined {
-	const match = /^\s*local-table\.\$?([A-Z]{1,3})\$?(\d+)(?::\s*(?:local-table)?\.\$?([A-Z]{1,3})\$?(\d+))?\s*$/u.exec(address ?? "")
-
-	if (match === null) return undefined
-
-	const column = (letters: string): number => [...letters].reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1
-	// A grid holds at most MAX_POINTS rows: a row past them (a number of any length) is one past the grid's last.
-	const row = (digits: string): number => Math.min(MAX_POINTS, Number(digits) - 1)
-	const c1 = column(match[1] ?? "A")
-	const r1 = row(match[2] ?? "1")
-	const c2 = match[3] === undefined ? c1 : column(match[3])
-	const r2 = match[4] === undefined ? r1 : row(match[4])
-
-	return { r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2) }
-}
-
-// How many cells a range gives (localCells' length) without listing them.
-function rangeSize(range: LocalRange | undefined): number {
-	return range === undefined ? 0 : Math.min(MAX_POINTS, (range.r2 - range.r1 + 1) * (range.c2 - range.c1 + 1))
-}
-
-// A range's cell positions in reading order, at most MAX_POINTS; undefined for no range.
-function localCells(range: LocalRange | undefined): [number, number][] | undefined {
-	if (range === undefined) return undefined
-
-	const out: [number, number][] = []
-
-	for (let r = range.r1; r <= range.r2 && out.length < MAX_POINTS; r++)
-		for (let c = range.c1; c <= range.c2 && out.length < MAX_POINTS; c++) out.push([r, c])
-
-	return out
-}
-
-function named(name: string, attributes: ReadonlyMap<string, string>, children: readonly OdfElement[], text = ""): OdfElement {
-	return { name, attributes, children, text }
-}
-
-function tableCell(text: string, value: number | null): OdfElement {
-	return named(
-		"table:table-cell",
-		new Map(
-			value === null
-				? [["office:value-type", "string"]]
-				: [
-						["office:value-type", "float"],
-						["office:value", String(value)]
-					]
-		),
-		[named("text:p", new Map(), [], text)]
-	)
-}
-
-// The chart with its series, names and categories taken out of its own table whatever their layout (series in rows
-// or columns, §19.15 chart:values-cell-range-address), laid out again as the chart converter reads a table without
-// references: the categories in the first column, one column per series, the names in a header row. Undefined for
-// a table past the writer's bounds (MAX_SERIES series, MAX_CELLS cells) or names and categories of more than
-// `maxText` characters (a repeated cell's text read once per repeat), which the object's picture stands for.
-function withLocalTable(chart: OdfElement, maxText: number): OdfElement | undefined {
-	const table = chart.children.find(child => child.name === "table:table")
-	const plot = chart.children.find(child => child.name === "chart:plot-area")
-
-	if (table === undefined || plot === undefined) return chart
-
-	const series = plot.children.filter(child => child.name === "chart:series")
-
-	if (series.length > MAX_SERIES) return undefined
-
-	const valueRanges = series.map(item => localRange(item.attributes.get("chart:values-cell-range-address")))
-	const labelRanges = series.map(item => localRange(item.attributes.get("chart:label-cell-address")))
-	const categoryRange = localRange(
-		plot.children
-			.find(child => child.name === "chart:axis" && child.attributes.get("chart:dimension") === "x")
-			?.children.find(child => child.name === "chart:categories")
-			?.attributes.get("table:cell-range-address")
-	)
-	const firstRange = valueRanges[0]
-	// The rows the table is laid out with, sized from the references before any cell is read.
-	let length = rangeSize(categoryRange ?? firstRange)
-
-	for (const range of valueRanges) length = Math.max(length, rangeSize(range))
-
-	if (series.length === 0 || length === 0 || valueRanges.every(range => range === undefined)) return chart
-	// The writer's rule (core/odp/write/chartObject.ts): a header row and a category column around the values.
-	if ((length + 1) * (series.length + 1) > MAX_CELLS) return undefined
-
-	const grid = localGrid(table)
-
-	if (grid === undefined) return undefined
-
-	const at = ([row, column]: [number, number]): LocalCell | undefined => grid[row]?.[column]
-	// The texts names and categories take, counted before any is joined or laid out (a name's cells with the space
-	// that joins them), the count stopping past `maxText`.
-	let text = 0
-	const texts = (cells: readonly [number, number][], joined: number): string[] => {
-		const out: string[] = []
-
-		for (const cell of cells) {
-			if (text > maxText) break
-
-			const value = at(cell)?.text ?? ""
-
-			text += value.length + joined
-			out.push(value)
-		}
-
-		return out
-	}
-	const names = labelRanges.map(range => (range === undefined ? [] : texts(localCells(range) ?? [], 1)))
-	// Without categories, a series' cells are labelled by the first column (series in columns) or the first row
-	// (series in rows) of the table.
-	const firstCells = localCells(firstRange) ?? []
-	const vertical = firstCells.length < 2 || firstCells[0]?.[1] === firstCells[1]?.[1]
-	const categories = texts(
-		localCells(categoryRange) ?? firstCells.map(([row, column]): [number, number] => (vertical ? [row, 0] : [0, column])),
-		0
-	)
-
-	if (text > maxText) return undefined
-
-	const columns = valueRanges.map((range, index) => ({
-		values: (localCells(range) ?? []).map(cell => at(cell)?.value ?? null),
-		name: names[index]?.join(" ") ?? ""
-	}))
-
-	const strip = (element: OdfElement): OdfElement => {
-		const attributes = new Map(
-			[...element.attributes].filter(([name, value]) => !(LOCAL_REFERENCES.has(name) && /^\s*local-table\./u.test(value)))
-		)
-
-		return named(element.name, attributes, element.children.map(strip), element.text)
-	}
-	const header = named("table:table-header-rows", new Map(), [
-		named("table:table-row", new Map(), [tableCell("", null), ...columns.map(column => tableCell(column.name, null))])
-	])
-	const rows = named(
-		"table:table-rows",
-		new Map(),
-		Array.from({ length }, (_, row) =>
-			named("table:table-row", new Map(), [
-				tableCell(categories[row] ?? String(row + 1), null),
-				...columns.map(column => tableCell("", column.values[row] ?? null))
-			])
-		)
-	)
-	const rebuilt = named("table:table", table.attributes, [
-		named("table:table-header-columns", new Map(), [named("table:table-column", new Map(), [])]),
-		header,
-		rows
-	])
-
-	return named(
-		chart.name,
-		chart.attributes,
-		chart.children.map(child => (child === table ? rebuilt : strip(child))),
-		chart.text
-	)
-}
-
-const LOCAL_REFERENCES: ReadonlySet<string> = new Set([
-	"chart:values-cell-range-address",
-	"chart:label-cell-address",
-	"table:cell-range-address"
-])
 
 function replaceChart(shapes: ShapeNode[], part: string, object: string): void {
 	for (const shape of shapes) {

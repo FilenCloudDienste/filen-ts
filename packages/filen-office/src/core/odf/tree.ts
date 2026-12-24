@@ -9,6 +9,9 @@ export interface OdfElement {
 	readonly children: readonly OdfElement[]
 	// Character data directly inside the element, concatenated (number:text, text:bullet-char content).
 	readonly text: string
+	// The character data and child elements in document order, only for an element holding both; without it `text` and
+	// `children` say all there is. A copy given other children leaves it out.
+	readonly content?: readonly (string | OdfElement)[] | undefined
 }
 
 // Elements nested deeper are refused: style parts are shallow, and recursion depth stays bounded.
@@ -89,12 +92,32 @@ export function readElement(
 		else if (kind === NodeKind.Text || kind === NodeKind.CData) text += document.text(child)
 	}
 
-	return {
-		name: elementName(document, namespaces, node),
-		attributes: canonicalAttributes(document, namespaces, node, eventNames),
-		children,
-		text
+	const name = elementName(document, namespaces, node)
+	const attributes = canonicalAttributes(document, namespaces, node, eventNames)
+	// White space between the elements of markup laid out over lines is no text, but in a paragraph it is.
+	const mixed = children.length > 0 && text !== "" && (name.startsWith("text:") || text.trim() !== "")
+
+	return mixed
+		? { name, attributes, children, text, content: mixedContent(document, node, children) }
+		: { name, attributes, children, text }
+}
+
+function mixedContent(document: XmlDocument, node: number, children: readonly OdfElement[]): (string | OdfElement)[] {
+	const out: (string | OdfElement)[] = []
+	let index = 0
+
+	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
+		const kind = document.kind(child)
+
+		if (kind === NodeKind.Text || kind === NodeKind.CData) out.push(document.text(child))
+		else if (kind === NodeKind.Element) {
+			const element = children[index++]
+
+			if (element !== undefined) out.push(element)
+		}
 	}
+
+	return out
 }
 
 export function childNamed(element: OdfElement, name: string): OdfElement | undefined {

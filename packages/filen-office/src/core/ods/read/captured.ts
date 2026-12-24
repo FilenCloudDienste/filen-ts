@@ -142,12 +142,44 @@ export function capturedText(
 	return lines.join("\n")
 }
 
+// The most spaces one text:s of a shape or chart stands for: their text is never written back as text:s, a short run
+// is enough to show.
+const SHOWN_SPACE_RUN = 1024
+
+// The text of a paragraph in document order: text:s, text:tab and text:line-break as the characters they stand for,
+// other inline elements by their text. `flat`: a line end in the character data is white space (§6.1.2), so only
+// text:line-break breaks a line.
+export function paragraphText(paragraph: OdfElement, flat = false): string {
+	const parts: string[] = []
+	const walk = (node: OdfElement): void => {
+		for (const piece of node.content ?? [node.text, ...node.children]) {
+			if (typeof piece === "string") parts.push(flat ? piece.replace(/[ \t\r\n]+/g, run => (/[\r\n]/.test(run) ? " " : run)) : piece)
+			else if (piece.name === "text:s") parts.push(" ".repeat(spaceCount(piece.attributes.get("text:c"), SHOWN_SPACE_RUN)))
+			else if (piece.name === "text:tab") parts.push("\t")
+			else if (piece.name === "text:line-break") parts.push("\n")
+			else walk(piece)
+		}
+	}
+
+	walk(paragraph)
+
+	return parts.join("")
+}
+
+// The text of an element's paragraphs (text:p, text:h), each on a line of its own.
+export function elementText(element: OdfElement): string {
+	return element.children
+		.filter(child => child.name === "text:p" || child.name === "text:h")
+		.map(child => paragraphText(child))
+		.join("\n")
+}
+
 // Validations captured between yields.
 const VALIDATIONS_PER_STEP = 256
 
 // table:content-validations parsed once, in steps: the element, and each validation's help and error messages (by
-// table:name) as their text in document order (capturedText): the element tree keeps an element's character data
-// apart from its children, which loses where a text:s was.
+// table:name) as their text in document order (capturedText): read from the markup, against the budget
+// all of them share.
 export function* capturedValidationsSteps(
 	markup: Uint8Array,
 	prefixes: ReadonlyMap<string, string>

@@ -11,7 +11,8 @@ import { EMU_PER_PT } from "../convert/shapes"
 import { rangeAddress } from "../formula/toXlsx"
 import type { OdsIssues } from "../issues"
 import type { SliceClock } from "../../slicing"
-import { parseCaptured, spaceCount } from "../read/captured"
+import { withOwnData } from "../../odp/localTable"
+import { elementText, parseCaptured } from "../read/captured"
 import type { OdsCellFrame } from "../read/content"
 import { OdsReadError } from "../read/errors"
 import { altOf, formButtons, translateDrawing, type OdsDrawingBox, type OdsFormButton } from "../drawings/read"
@@ -72,6 +73,8 @@ export interface OdsChartSource {
 	readonly content: Uint8Array
 	// Why it is never written back (a construct the translation does not carry), null when it can be.
 	readonly refusal: string | null
+	// Whether it reads data of its own table, which its part holds as literals.
+	readonly ownData: boolean
 }
 
 // Where a picture or shape came from: its element and the object it became.
@@ -140,7 +143,8 @@ const CHART_CONTENT = "application/vnd.openxmlformats-officedocument.drawingml.c
 // Chart objects one workbook shows, and the bytes one object may take: past them the rest are left out (an issue).
 const MAX_CHARTS = 1024
 const MAX_OBJECT_BYTES = 16 * 1024 * 1024
-// The objects' content one workbook reads, all told (each object once, however many frames show it).
+// The objects' content one workbook reads, or their charts' markup where that is more, all told (each object once,
+// however many frames show it).
 export const MAX_CHART_BYTES = 64 * 1024 * 1024
 const MAX_POINT_STYLES = 4096
 // Pictures and shapes one workbook shows: past them the rest are left out (an issue).
@@ -183,36 +187,6 @@ export function child(element: OdfElement | undefined, name: string): OdfElement
 
 export function children(element: OdfElement | undefined, name: string): OdfElement[] {
 	return element === undefined ? [] : element.children.filter(candidate => candidate.name === name)
-}
-
-// The most spaces one text:s of a chart stands for.
-const CHART_SPACE_RUN = 1024
-
-// The text of an element, paragraphs on lines of their own (text:p, text:h), text:s and text:tab as themselves.
-export function elementText(element: OdfElement): string {
-	const lines: string[] = []
-	const walk = (node: OdfElement, into: string[]): void => {
-		into.push(node.text)
-
-		for (const inner of node.children) {
-			// Chart text is never written back as text:s: a short run is enough to show.
-			if (inner.name === "text:s") into.push(" ".repeat(spaceCount(inner.attributes.get("text:c"), CHART_SPACE_RUN)))
-			else if (inner.name === "text:tab") into.push("\t")
-			else if (inner.name === "text:line-break") into.push("\n")
-			else walk(inner, into)
-		}
-	}
-
-	for (const paragraph of element.children) {
-		if (paragraph.name !== "text:p" && paragraph.name !== "text:h") continue
-
-		const parts: string[] = []
-
-		walk(paragraph, parts)
-		lines.push(parts.join(""))
-	}
-
-	return lines.join("\n")
 }
 
 // A cell range address of a chart (table:cell-range-address, chart:values-cell-range-address; §19.587) as an
@@ -259,13 +233,26 @@ export const CLASSES: ReadonlyMap<string, Plot> = new Map([
 
 interface Series {
 	readonly element: OdfElement
+	// Its place among the chart's series, which is that of its column in the chart's own table.
+	readonly place: number
 	readonly plot: Plot
+	// Where a scatter series' x values are (chart:domain, §11.9): its own, else the first one a series before it has, as
+	// LibreOffice leaves out a repeated one and reads it.
+	readonly domain: OdfElement | undefined
 }
+
+// The refusal of a chart whose values are its own table's: nothing its object does not keep, so another edit of it
+// can still be written (translateObjectChart).
+const OWN_VALUES = "values without cells"
 
 export interface Translated {
 	readonly markup: string
 	readonly refusal: string | null
 	readonly issues: readonly string[]
+}
+
+interface TranslatedObject extends Translated {
+	readonly ownData: boolean
 }
 
 function solidFill(color: string): string {
@@ -353,8 +340,23 @@ function title(element: OdfElement | undefined): string {
 // A chart's own data (table:table "local-table", §11.1): header row, rows, whether a first column labels them.
 interface LocalTable {
 	readonly header: readonly string[]
-	readonly rows: readonly (readonly { readonly text: string; readonly number: number | null }[])[]
+	readonly rows: readonly (readonly LocalCell[])[]
 	readonly labelColumn: boolean
+}
+
+interface LocalCell {
+	readonly text: string
+	readonly number: number | null
+}
+
+function numberOf(cell: OdfElement): number | null {
+	const value = cell.attributes.get("office:value")
+
+	return value === undefined || !Number.isFinite(Number(value)) ? null : Number(value)
+}
+
+function cellOf(cell: OdfElement): LocalCell {
+	return { text: elementText(cell), number: numberOf(cell) }
 }
 
 function localTable(chart: OdfElement): LocalTable | null {
@@ -362,16 +364,11 @@ function localTable(chart: OdfElement): LocalTable | null {
 
 	if (table === undefined) return null
 
-	const rowsOf = (container: OdfElement | undefined): { text: string; number: number | null }[][] =>
-		children(container, "table:table-row").map(row =>
-			children(row, "table:table-cell").map(cell => {
-				const value = cell.attributes.get("office:value")
-
-				return { text: elementText(cell), number: value === undefined || !Number.isFinite(Number(value)) ? null : Number(value) }
-			})
-		)
+	const rowsOf = (container: OdfElement | undefined): LocalCell[][] =>
+		children(container, "table:table-row").map(row => children(row, "table:table-cell").map(cellOf))
 	const header = rowsOf(child(table, "table:table-header-rows"))[0]?.map(cell => cell.text) ?? []
-	const rows = rowsOf(child(table, "table:table-rows"))
+	// Excel writes the rows after the header straight under the table.
+	const rows = [...rowsOf(child(table, "table:table-rows")), ...rowsOf(table)]
 
 	return { header, rows, labelColumn: child(table, "table:table-header-columns") !== undefined }
 }
@@ -384,6 +381,28 @@ function literal(values: readonly (string | number | null)[], numeric: boolean):
 	return numeric
 		? `<c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="${values.length}"/>${points}</c:numLit>`
 		: `<c:strLit><c:ptCount val="${values.length}"/>${points}</c:strLit>`
+}
+
+// The categories cells of a chart's own table hold; a scatter chart's x values where they are numbers.
+function ownCategories(cells: readonly (LocalCell | undefined)[], scatter: boolean): string {
+	const numbers = scatter ? cells.map(cell => cell?.number ?? null) : []
+
+	return numbers.some(value => value !== null)
+		? literal(numbers, true)
+		: literal(
+				cells.map(cell => cell?.text ?? ""),
+				false
+			)
+}
+
+// The name a series gives itself (loext:label-string, LibreOffice's: a string literal, its quotes doubled); undefined
+// for none or anything else.
+function labelString(series: OdfElement): string | undefined {
+	const written = series.attributes.get("loext:label-string") ?? ""
+	// No pattern: one over a name of any length overflows the matcher's stack.
+	const parts = written.length > 1 && written.startsWith('"') && written.endsWith('"') ? written.slice(1, -1).split('""') : undefined
+
+	return parts?.some(part => part.includes('"')) === false ? parts.join('"') : undefined
 }
 
 // chart:legend-position (§19.11) as c:legendPos (§21.2.3.24).
@@ -536,7 +555,8 @@ function chartSpace(body: string): string {
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<c:chartSpace xmlns:c="${C}" xmlns:a="${A}" xmlns:r="${R}"><c:date1904 val="0"/><c:roundedCorners val="0"/><c:chart>${body}</c:chart></c:chartSpace>`
 }
 
-// A chart:chart as a c:chartSpace (§21.2.2.29), with why it cannot be written back.
+// A chart:chart as a c:chartSpace (§21.2.2.29), with why it cannot be written back. Throws a RangeError for one whose
+// own categories or x values take more than MAX_CHART_BYTES, repeated with each series.
 export function translateChart(chart: OdfElement, styles: ChartStyles): Translated {
 	const issues: string[] = []
 	let refusal: string | null = null
@@ -581,7 +601,8 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 	const xAxis = axes.find(axis => axis.attributes.get("chart:dimension") === "x" && axis.attributes.get("chart:name") !== "secondary-x")
 	const yAxis = axes.find(axis => axis.attributes.get("chart:dimension") === "y" && axis.attributes.get("chart:name") !== "secondary-y")
 	const local = localTable(chart)
-	const categoriesAddress = child(xAxis, "chart:categories")?.attributes.get("table:cell-range-address")
+	const categoriesElement = child(xAxis, "chart:categories")
+	const categoriesAddress = categoriesElement?.attributes.get("table:cell-range-address")
 	const categories = chartReference(categoriesAddress)
 
 	if (categoriesAddress !== undefined && categories === null) {
@@ -591,8 +612,18 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 
 	if (axes.some(axis => axis.attributes.get("chart:name")?.startsWith("secondary") === true)) refuse("secondary axis")
 
-	const series: Series[] = children(plotArea, "chart:series").map(element => {
-		const own = CLASSES.get(element.attributes.get("chart:class") ?? chartClass)
+	let firstDomain: OdfElement | undefined
+	let ownValues = false
+	const series: Series[] = children(plotArea, "chart:series").map((element, place) => {
+		const named = CLASSES.get(element.attributes.get("chart:class") ?? chartClass)
+		// The series of a ring are circles, as LibreOffice writes them; earlier versions of this app wrote rings.
+		const own = named === "pie" && basePlot === "doughnut" ? "doughnut" : named
+		// With an address, or the cells of the chart's own table it stood for (withLocalTable).
+		const domain = children(element, "chart:domain").find(
+			candidate => candidate.attributes.has("table:cell-range-address") || candidate.children.length > 0
+		)
+
+		firstDomain ??= domain
 
 		if (own === undefined) {
 			issues.push(`series class ${element.attributes.get("chart:class") ?? ""}`)
@@ -605,7 +636,7 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 			refuse("trend line")
 		}
 
-		return { element, plot: own ?? basePlot }
+		return { element, place, plot: own ?? basePlot, domain: domain ?? firstDomain }
 	})
 	// Plots in the order their first series comes, each with its series.
 	const plots: { plot: Plot; series: Series[] }[] = []
@@ -622,12 +653,39 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 
 	const grouping = (plot: Plot): string => (stacked ? "stacked" : percent ? "percentStacked" : plot === "bar" ? "clustered" : "standard")
 	let seriesIndex = 0
+	// The x values of the chart's own table, each range's read once and written with every series that has it.
+	const heldDomains = new Map<OdfElement, string>()
+	let domainsSize = 0
+	const ownDomain = (domain: OdfElement): string => {
+		const markup = heldDomains.get(domain) ?? literal(domain.children.map(numberOf), true)
+
+		heldDomains.set(domain, markup)
+		domainsSize += markup.length
+
+		if (domainsSize > MAX_CHART_BYTES) throw new RangeError("x values past the limit")
+
+		return markup
+	}
 	const plotMarkup = plots.map(({ plot, series: list }) => {
 		const scatter = plot === "scatter"
 		const pieLike = plot === "pie" || plot === "doughnut"
 		const line = plot === "line" || plot === "scatter" || plot === "radar"
+		let held: string | undefined
+		// The categories of the chart's own table, read once and written with every series.
+		const heldCategories = (): string => {
+			held ??= ownCategories(
+				categoriesElement !== undefined && categoriesElement.children.length > 0
+					? categoriesElement.children.map(cellOf)
+					: (local?.rows ?? []).map(row => row[0]),
+				scatter
+			)
+
+			if (held.length * series.length > MAX_CHART_BYTES) throw new RangeError("categories past the limit")
+
+			return held
+		}
 		const seriesMarkup = list
-			.map(({ element }) => {
+			.map(({ element, place, domain }) => {
 				const index = seriesIndex++
 				const chartProps = styleOf(element, styles.chart)
 				const graphic = styleOf(element, styles.graphic)
@@ -635,35 +693,46 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 				const labelAddress = element.attributes.get("chart:label-cell-address")
 				const values = chartReference(valuesAddress)
 				const name = chartReference(labelAddress)
-				const column = local === null ? -1 : (local.labelColumn ? 1 : 0) + index
+				const column = local === null ? -1 : (local.labelColumn ? 1 : 0) + place
 
-				if (valuesAddress !== undefined && values === null) issues.push(`values ${valuesAddress}`)
-				if (values === null) refuse("values without cells")
+				if (values === null) {
+					if (valuesAddress === undefined) ownValues = true
+					else {
+						issues.push(`values ${valuesAddress}`)
+						refuse("values")
+					}
+				}
+
 				if (labelAddress !== undefined && name === null) refuse("series name")
 
-				const domain = children(element, "chart:domain")[0]?.attributes.get("table:cell-range-address")
-				const domainRef = scatter && domain !== undefined ? chartReference(domain) : null
-				const header = local?.header[column]
+				const domainRef = scatter ? chartReference(domain?.attributes.get("table:cell-range-address")) : null
+				// A scatter chart reading cells has the copies of its x ranges among the table's columns, each before its
+				// values: the header there names another column.
+				const text = labelString(element) ?? (scatter && values !== null ? undefined : local?.header[column])
 				const tx =
 					name !== null
 						? `<c:tx><c:strRef><c:f>${escapeText(name)}</c:f></c:strRef></c:tx>`
-						: header !== undefined && header !== ""
-							? `<c:tx><c:v>${escapeText(header)}</c:v></c:tx>`
+						: text !== undefined && text !== ""
+							? `<c:tx><c:v>${escapeText(text)}</c:v></c:tx>`
 							: ""
 				const valueSource =
 					values !== null
 						? `<c:numRef><c:f>${escapeText(values)}</c:f></c:numRef>`
 						: literal(local === null ? [] : local.rows.map(row => row[column]?.number ?? null), true)
 				const categorySource = (scatter ? domainRef : null) ?? categories
-				const localCategories = local === null || !local.labelColumn ? null : local.rows.map(row => row[0]?.text ?? "")
+				// The table labels a series it holds, and any where its cells were the categories (withLocalTable).
+				const labelled = categoriesAddress === undefined && (values === null || categoriesElement !== undefined)
 				const cat =
 					categorySource !== null
 						? scatter
 							? `<c:numRef><c:f>${escapeText(categorySource)}</c:f></c:numRef>`
 							: `<c:strRef><c:f>${escapeText(categorySource)}</c:f></c:strRef>`
-						: localCategories !== null && categoriesAddress === undefined && values === null
-							? literal(localCategories, false)
-							: ""
+						: scatter && domain !== undefined && domain.children.length > 0
+							? ownDomain(domain)
+							: (categoriesElement !== undefined && categoriesElement.children.length > 0) ||
+								  (local !== null && local.labelColumn && labelled)
+								? heldCategories()
+								: ""
 				let out = `<c:ser><c:idx val="${index}"/><c:order val="${index}"/>${tx}${shapeProperties(graphic, line)}`
 
 				if (plot === "bar") out += '<c:invertIfNegative val="0"/>'
@@ -732,7 +801,35 @@ export function translateChart(chart: OdfElement, styles: ChartStyles): Translat
 		(legend === undefined ? "" : `<c:legend><c:legendPos val="${LEGENDS.get(legendAt) ?? "r"}"/><c:overlay val="0"/></c:legend>`) +
 		`<c:plotVisOnly val="${plotProps.get("chart:include-hidden-cells") === "true" ? 0 : 1}"/><c:dispBlanksAs val="${BLANKS.get(plotProps.get("chart:treat-empty-cells") ?? "") ?? "gap"}"/>`
 
-	return { markup: chartSpace(body), refusal, issues }
+	return { markup: chartSpace(body), refusal: refusal ?? (ownValues ? OWN_VALUES : null), issues }
+}
+
+// A sheet's chart translated, what it reads from its own table as literals (withOwnData; `sheets`: the workbook's
+// sheets, upper case), which its object keeps through an edit of anything else. Undefined for own data past the bounds
+// or that does not read.
+export function translateObjectChart(
+	chart: OdfElement,
+	styles: ChartStyles,
+	maxText: number,
+	sheets: ReadonlySet<string>
+): TranslatedObject | undefined {
+	const own = withOwnData(chart, maxText, sheets)
+
+	if (own === undefined) return undefined
+
+	let translated: Translated
+
+	try {
+		translated = translateChart(own, styles)
+	} catch (error) {
+		if (error instanceof RangeError) return undefined
+
+		throw error
+	}
+
+	const ownValues = translated.refusal === OWN_VALUES
+
+	return { ...translated, refusal: ownValues ? null : translated.refusal, ownData: ownValues || own !== chart }
 }
 
 // --- Objects and frames ---
@@ -878,7 +975,7 @@ export async function objectChart(
 
 // An object as read: its chart and translation (null when it holds none), or why it was not read.
 type ObjectOutcome =
-	| { readonly kind: "chart"; readonly content: Uint8Array; readonly translated: Translated; readonly markup: Uint8Array }
+	| { readonly kind: "chart"; readonly content: Uint8Array; readonly translated: TranslatedObject; readonly markup: Uint8Array }
 	| { readonly kind: "none" }
 	| { readonly kind: "unread" }
 	| { readonly kind: "overBudget" }
@@ -899,6 +996,7 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 	const pictures = new Map<string, string>()
 	const archive = input.odf.archive
 	const has = (path: string): boolean => archive.get(path) !== undefined
+	const sheetNames = new Set(input.tables.map(table => table.name.toUpperCase()))
 	let bytes = 0
 	let count = 0
 	let shown = 0
@@ -924,7 +1022,12 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 
 		if (found === null) return { kind: "none" }
 
-		const translated = translateChart(found.chart, found.styles)
+		const translated = translateObjectChart(found.chart, found.styles, found.content.length, sheetNames)
+
+		if (translated === undefined) return { kind: "unread" }
+
+		// Cells and x values repeated by reference take more than the content they are read from.
+		bytes += Math.max(0, translated.markup.length - size)
 
 		return { kind: "chart", content: found.content, translated, markup: encoder.encode(translated.markup) }
 	}
@@ -1133,7 +1236,8 @@ export async function readOdsCharts(input: OdsChartInput): Promise<OdsChartParts
 				relationship: id,
 				shapes: table.shapes,
 				content: found.content,
-				refusal: translated.refusal
+				refusal: translated.refusal,
+				ownData: translated.ownData
 			})
 		}
 

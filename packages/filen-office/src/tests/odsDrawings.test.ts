@@ -11,6 +11,7 @@ import { ODS_NS, odsBytes, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 import { settle } from "./sheetNotesFixtures"
 import { PNG } from "./sheetDrawingsFixtures"
+import { budget, cpuMs } from "./timing"
 
 // Pictures, text boxes and shapes of an OpenDocument spreadsheet: drawn as the sheet's objects, moved, deleted and
 // added in a session and written back to the package, and carried into a SpreadsheetML conversion.
@@ -1002,4 +1003,47 @@ describe("ODS LibreOffice Basic bindings", () => {
 		expect(drawing.match(/<xdr:sp macro="" textlink="">/g)).toHaveLength(2)
 		expect(() => parseXml(new TextEncoder().encode(drawing))).not.toThrow()
 	})
+})
+
+describe("ODS shape text", () => {
+	const shape = (paragraphs: string): string => SHAPE.replace("<text:p>Hello</text:p>", paragraphs)
+	const box = (paragraphs: string): string => TEXT_BOX.replace("<text:p>Remember</text:p>", paragraphs)
+
+	// The drawing's paragraphs as text, a line break as "|".
+	async function textOf(shapes: string): Promise<string[]> {
+		const converted = await odsToXlsx(workbook(shapes))
+
+		if (!converted.ok) throw new Error(converted.message)
+
+		return [...entry(converted.bytes, "xl/drawings/drawing1.xml").matchAll(/<a:p>(.*?)<\/a:p>/gsu)].map(([, paragraph = ""]) =>
+			paragraph.replace(/<a:br>.*?<\/a:br>/gsu, "|").replace(/<[^>]+>/gu, "")
+		)
+	}
+
+	it("reads a paragraph in document order, its line breaks as breaks", async () => {
+		const paragraphs =
+			"<text:p>Total <text:span>net</text:span> amount</text:p>" +
+			"<text:p>line one<text:line-break/>line two</text:p>" +
+			'<text:p>a<text:s text:c="2"/>b</text:p>' +
+			'<text:p>See <text:a xlink:href="https://example.com">the <text:span>site</text:span></text:a> now</text:p>' +
+			"<text:p><text:span>one</text:span> <text:span>two<text:line-break/></text:span>three</text:p>"
+		const expected = ["Total net amount", "line one|line two", "a  b", "See the site now", "one two|three"]
+
+		expect(await textOf(shape(paragraphs))).toEqual(expected)
+		expect(await textOf(box(paragraphs))).toEqual(expected)
+	})
+
+	it("reads a line end in the markup as white space", async () => {
+		expect(await textOf(shape("<text:p>one\n\t\ttwo</text:p>"))).toEqual(["one two"])
+		expect(await textOf(shape("<text:p>one \t \n two  three</text:p>"))).toEqual(["one two  three"])
+	})
+
+	it("reads a long run of spaces in linear time", async () => {
+		const spaces = " ".repeat(200_000)
+		const bytes = shape(`<text:p>a${spaces}b</text:p>`)
+		const start = cpuMs()
+
+		expect(await textOf(bytes)).toEqual([`a${spaces}b`])
+		expect(cpuMs() - start).toBeLessThan(budget(2000))
+	}, 60_000)
 })

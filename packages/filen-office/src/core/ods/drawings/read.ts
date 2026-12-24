@@ -7,7 +7,7 @@ import { presetOfOdfType } from "../../odf/presetShapes"
 import { CONTENT_TYPES } from "../../xlsx/drawings/mediaTypes"
 import { escapeAttribute, escapeText } from "../../xml/index"
 import { EMU_PER_PT } from "../convert/shapes"
-import { spaceCount } from "../read/captured"
+import { paragraphText } from "../read/captured"
 
 // Pictures, text boxes and shapes of a sheet (ODF 1.3 Part 3 §10.4.4 draw:image in a draw:frame, §10.4.5
 // draw:text-box, §10.3 draw:rect, draw:ellipse, draw:line, §10.6.1 draw:custom-shape) as the objects of its DrawingML
@@ -196,25 +196,6 @@ function lineOf(graphic: Graphic, fallback: string | undefined): string {
 	return `<a:ln w="${String(w)}">${solid(hex, alpha(graphic("svg:stroke-opacity")))}${dash}</a:ln>`
 }
 
-// A paragraph's text: text:s and text:tab as themselves, a line break as one.
-function paragraphText(paragraph: OdfElement): string {
-	const parts: string[] = []
-	const walk = (node: OdfElement): void => {
-		parts.push(node.text)
-
-		for (const inner of node.children) {
-			if (inner.name === "text:s") parts.push(" ".repeat(spaceCount(inner.attributes.get("text:c"), 1024)))
-			else if (inner.name === "text:tab") parts.push("\t")
-			else if (inner.name === "text:line-break") parts.push("\n")
-			else walk(inner)
-		}
-	}
-
-	walk(paragraph)
-
-	return parts.join("")
-}
-
 // Containers of paragraphs a text box or shape holds them in (§5.3 text:list and its items, nested; §5.4
 // text:section), walked through. The tree is bounded in depth (readElement), so the walk is too.
 const PARAGRAPH_CONTAINERS: ReadonlySet<string> = new Set(["text:list", "text:list-item", "text:list-header", "text:section"])
@@ -230,9 +211,12 @@ function paragraphsOf(element: OdfElement, out: OdfElement[] = []): OdfElement[]
 
 // An object's paragraphs as a txBody (§21.1.2.1.1); "" when it holds none.
 function textBody(element: OdfElement, resolver: OdfStyleResolver | undefined, text: Graphic, align: string, anchor: string): string {
-	const paragraphs = paragraphsOf(element)
+	const paragraphs = paragraphsOf(element).map(paragraph => ({
+		style: paragraph.attributes.get("text:style-name"),
+		text: paragraphText(paragraph, true)
+	}))
 
-	if (paragraphs.length === 0 || paragraphs.every(paragraph => paragraphText(paragraph) === "")) return ""
+	if (paragraphs.every(paragraph => paragraph.text === "")) return ""
 
 	const size = parseLength(text("fo:font-size"))
 	const fill = color(text("fo:color"))
@@ -243,13 +227,12 @@ function textBody(element: OdfElement, resolver: OdfStyleResolver | undefined, t
 		`${fill === undefined ? "" : solid(fill)}</a:rPr>`
 	const body = paragraphs
 		.map(paragraph => {
-			const own = resolver
-				?.resolve("paragraph", paragraph.attributes.get("text:style-name"), "content")
-				.get("paragraph", "fo:text-align")
+			const own = resolver?.resolve("paragraph", paragraph.style, "content").get("paragraph", "fo:text-align")
 			const algn = (own === undefined ? undefined : TEXT_ALIGN[own]) ?? (own === undefined ? align : "l")
-			const value = paragraphText(paragraph)
+			// A run a line, a:br (§21.1.2.2.1) between them.
+			const lines = paragraph.text.split("\n").map(line => (line === "" ? "" : `<a:r>${run}<a:t>${escapeText(line)}</a:t></a:r>`))
 
-			return `<a:p><a:pPr algn="${algn}"/>${value === "" ? "" : `<a:r>${run}<a:t>${escapeText(value)}</a:t></a:r>`}</a:p>`
+			return `<a:p><a:pPr algn="${algn}"/>${lines.join(`<a:br>${run}</a:br>`)}</a:p>`
 		})
 		.join("")
 
