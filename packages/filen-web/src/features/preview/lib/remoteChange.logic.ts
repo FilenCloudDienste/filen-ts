@@ -1,5 +1,5 @@
 import { isRevisionOf as isRevisionOfIdentity, settleHeldRevisions as settleHeld, type RevisionIdentity } from "@filen/shared"
-import type { DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 
 // The preview's side of @filen/shared's remote-change rules (remoteChange.ts): how an open preview answers
 // a newer version of one of its files saved elsewhere. The drive socket announces every new version as a
@@ -13,13 +13,16 @@ export interface PreviewRevision {
 }
 
 function identityOf(item: DriveItem): RevisionIdentity {
-	return { uuid: item.data.uuid, stableUuid: item.type === "file" ? item.data.stableUUID : undefined }
+	const base = asDirectoryOrFile(item)
+
+	return { uuid: base.data.uuid, stableUuid: base.type === "file" ? base.data.stableUUID : undefined }
 }
 
-// Whether `revision` is a newer version of the file `displayed` shows.
+// Whether `revision` is a newer version of the file `displayed` shows. A Shared by me row has no stable id and
+// matches by the replaced uuid alone.
 export function isRevisionOf(displayed: DriveItem, revision: PreviewRevision): boolean {
 	return (
-		displayed.type === "file" &&
+		asDirectoryOrFile(displayed).type === "file" &&
 		isRevisionOfIdentity(identityOf(displayed), { ...identityOf(revision.item), previousUuid: revision.previousUuid })
 	)
 }

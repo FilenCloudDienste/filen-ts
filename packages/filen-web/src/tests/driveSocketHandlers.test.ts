@@ -1,14 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { QueryClient } from "@tanstack/react-query"
 import type { Dir, File, FileMeta, NormalDirsAndFiles, SharedRootDir, SocketEvent, UserInfo, UuidStr } from "@filen/sdk-rs"
 
 // The real sdk client module imports a Vite `?worker`, unresolvable under node vitest — the drive handler
 // pulls it in transitively through queries/drive + lib/actions, so it's mocked down to the listing read
 // (the handler only ever runs cache patchers, never a worker op; the colour tests read their source
-// listings). Mirrors driveActions.test's mock boundary.
-const { listDirectory } = vi.hoisted(() => ({ listDirectory: vi.fn<(target: unknown) => Promise<NormalDirsAndFiles>>() }))
+// listings) and the version delete, which must not follow a restore. Mirrors driveActions.test's mock boundary.
+const { listDirectory, deleteFileVersionOp } = vi.hoisted(() => ({
+	listDirectory: vi.fn<(target: unknown) => Promise<NormalDirsAndFiles>>(),
+	deleteFileVersionOp: vi.fn<() => Promise<void>>()
+}))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { listDirectory } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { listDirectory, deleteFileVersionOp } }))
 
 vi.mock("@/queries/client", () => ({ queryClient: new QueryClient() }))
 
@@ -24,10 +27,14 @@ import {
 	driveListingQueryKey,
 	driveListingQueryOptions,
 	driveListingQueryUpdateGlobal,
-	flushListingCreates
+	flushListingCreates,
+	queueListingCreate
 } from "@/features/drive/queries/drive"
-import { insertIntoTrashListing } from "@/features/drive/lib/actions"
-import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { deleteVersion, insertIntoTrashListing } from "@/features/drive/lib/actions"
+import { reroutedRoute, subscribeBranchChanges } from "@/features/drive/lib/branchChanges"
+import { asListed } from "@/features/drive/lib/clipboardRecheck"
+import { cachedOwnParents } from "@/features/drive/lib/ownAncestry"
+import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { useDriveStore } from "@/features/drive/store/useDriveStore"
 import {
 	applyItemDeleted,
@@ -41,7 +48,7 @@ import {
 import { socketAuthenticated } from "@/lib/sdk/socketSession"
 import { holdUploadEchoes } from "@/features/drive/lib/uploadEchoes"
 import { useTransfersStore, type Transfer } from "@/features/transfers/store/useTransfersStore"
-import { subscribePreviewReconcile, type PreviewReconcileEvent } from "@/features/preview/lib/previewReconcile"
+import { replayUnlandedPreviewEvents, subscribePreviewReconcile, type PreviewReconcileEvent } from "@/features/preview/lib/previewReconcile"
 import { testUuid } from "@/tests/support/uuid"
 import { mockSharedFile, mockSharedRootDir, receiverRole } from "@/tests/fixtures/sdk"
 
@@ -179,7 +186,8 @@ beforeEach(() => {
 	vi.clearAllMocks()
 })
 
-// Creates land per parent once their window closes (queueListingCreate); these tests read at once.
+// Creates land per parent once their window closes (queueListingCreate), and so does what follows an event within
+// its window (batchSocketEventPatches); these tests read at once.
 function handleCreated(inner: Extract<SocketEvent, { type: "drive" }>["inner"]): void {
 	handleDriveEvent(driveEvt(inner))
 	flushListingCreates()
@@ -254,6 +262,111 @@ describe("drive socket handlers — additions", () => {
 		flushListingCreates()
 
 		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([testUuid("file")])
+	})
+
+	// Two uploads of one name: the second replaced the first's file on the server.
+	function secondVersionOf(replaced: Extract<SocketEvent, { type: "drive" }>["inner"], secondEchoLate: boolean): void {
+		const first = holdUploadEchoes(PARENT_A, "report.pdf")
+		const second = holdUploadEchoes(PARENT_A, "report.pdf")
+		const [v1, v2] = [mockFile(), mockFile({ uuid: NEW_FILE })]
+
+		handleDriveEvent(driveEvt({ type: "fileNew", file: v1 }))
+		queueListingCreate(PARENT_A, narrowItem(v1))
+		first()
+		handleDriveEvent(driveEvt(replaced))
+
+		if (!secondEchoLate) {
+			handleDriveEvent(driveEvt({ type: "fileNew", file: v2 }))
+		}
+
+		queueListingCreate(PARENT_A, narrowItem(v2))
+		second()
+
+		if (secondEchoLate) {
+			handleDriveEvent(driveEvt({ type: "fileNew", file: v2 }))
+		}
+
+		flushListingCreates()
+	}
+
+	it.each([
+		["archived", { type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE }, false],
+		[
+			"archived, the second echo late",
+			{ type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE },
+			true
+		],
+		["replaced without versioning", { type: "fileTrash", uuid: testUuid("file"), stableUUID: RETIRED_STABLE, newUUID: NEW_FILE }, false]
+	] as const)("an echo held for a version since replaced never lands: %s", (_label, replaced, secondEchoLate) => {
+		seedListing(PARENT_A, [])
+		seedRecents([])
+		secondVersionOf(replaced, secondEchoLate)
+
+		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([NEW_FILE])
+		expect(getRecents()?.map(i => i.data.uuid)).toEqual([NEW_FILE])
+	})
+
+	it("an echo held for a version since replaced never wins, whichever upload's result arrives first", () => {
+		seedListing(PARENT_A, [])
+
+		const first = holdUploadEchoes(PARENT_A, "report.pdf")
+		const second = holdUploadEchoes(PARENT_A, "report.pdf")
+		const [v1, v2] = [mockFile(), mockFile({ uuid: NEW_FILE })]
+
+		handleDriveEvent(driveEvt({ type: "fileNew", file: v1 }))
+		handleDriveEvent(driveEvt({ type: "fileArchived", uuid: v1.uuid, stableUUID: STABLE_FILE, newUUID: NEW_FILE }))
+		handleDriveEvent(driveEvt({ type: "fileNew", file: v2 }))
+		queueListingCreate(PARENT_A, narrowItem(v2))
+		second()
+		queueListingCreate(PARENT_A, narrowItem(v1))
+		first()
+		flushListingCreates()
+
+		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([NEW_FILE])
+	})
+
+	it.each([
+		["trashed", { type: "fileTrash", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: undefined }],
+		["deleted", { type: "fileDeletedPermanent", uuid: testUuid("file"), stableUUID: STABLE_FILE }],
+		["moved", { type: "fileMove", file: mockFile({ parent: PARENT_B }) }],
+		[
+			"superseded by a restored version",
+			{ type: "fileArchiveRestored", currentUuid: testUuid("file"), file: mockFile({ uuid: NEW_FILE }) }
+		]
+	] as const)("a held echo of a file since %s never brings it back", (_label, gone) => {
+		seedListing(PARENT_A, [])
+
+		const release = holdUploadEchoes(PARENT_A, "report.pdf")
+
+		handleDriveEvent(driveEvt({ type: "fileNew", file: mockFile() }))
+		handleDriveEvent(driveEvt(gone))
+		release()
+		flushListingCreates()
+
+		expect(getListing(PARENT_A).map(i => i.data.uuid)).not.toContain(testUuid("file"))
+	})
+
+	it("a held echo lands with the name and favorite its file got meanwhile", () => {
+		seedListing(PARENT_A, [])
+
+		const release = holdUploadEchoes(PARENT_A, "report.pdf")
+
+		handleDriveEvent(driveEvt({ type: "fileNew", file: mockFile() }))
+		handleDriveEvent(
+			driveEvt({
+				type: "fileMetadataChanged",
+				uuid: testUuid("file"),
+				metadata: {
+					type: "decoded",
+					data: { name: "renamed.pdf", mime: "application/pdf", modified: 1n, size: 1n, key: "k", version: 2 }
+				}
+			})
+		)
+		handleDriveEvent(driveEvt({ type: "itemFavorite", item: { type: "file", ...mockFile({ favorited: true }) } }))
+		release()
+		flushListingCreates()
+
+		expect(getListing(PARENT_A).map(i => [i.data.decryptedMeta?.name, i.data.favorited])).toEqual([["renamed.pdf", true]])
 	})
 
 	it("fileNew into the root is held by an upload into the null-keyed root", () => {
@@ -427,7 +540,7 @@ describe("drive socket handlers — favorites rejoin", () => {
 	it("an edited favorite's successor replaces it in Favorites", () => {
 		seedFavorites([narrowItem(mockFile({ favorited: true }))])
 		handleDriveEvent(driveEvt({ type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE }))
-		handleDriveEvent(driveEvt({ type: "fileNew", file: mockFile({ uuid: NEW_FILE, favorited: true }) }))
+		handleCreated({ type: "fileNew", file: mockFile({ uuid: NEW_FILE, favorited: true }) })
 
 		expect(getFavorites()?.map(i => i.data.uuid)).toEqual([NEW_FILE])
 	})
@@ -439,6 +552,108 @@ describe("drive socket handlers — favorites rejoin", () => {
 		)
 
 		expect(getFavorites()?.map(i => i.data.uuid)).toEqual([testUuid("file")])
+	})
+
+	// The payload carries the flag the restored version had when it was superseded.
+	it.each([true, false])("fileArchiveRestored keeps the favorite (%s) of the row it replaces over the payload's", favorited => {
+		const current = narrowItem(mockFile({ uuid: testUuid("old-current"), favorited }))
+		seedListing(PARENT_A, [current])
+		seedFavorites(favorited ? [current] : [])
+
+		const revised: boolean[] = []
+		const unsubscribe = subscribePreviewReconcile(event => {
+			if (event.type === "revised") {
+				revised.push(event.revision.item.data.favorited)
+			}
+		})
+
+		handleDriveEvent(
+			driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old-current"), file: mockFile({ favorited: !favorited }) })
+		)
+		unsubscribe()
+
+		expect(getListing(PARENT_A).map(i => [i.data.uuid, i.data.favorited])).toEqual([[testUuid("file"), favorited]])
+		expect(getFavorites()?.map(i => i.data.uuid)).toEqual(favorited ? [testUuid("file")] : [])
+		expect(revised).toEqual([favorited])
+	})
+
+	it("fileArchiveRestored keeps the favorite of the row this client's own restore already put there", () => {
+		seedListing(PARENT_A, [narrowItem(mockFile({ favorited: true }))])
+		handleDriveEvent(driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old-current"), file: mockFile() }))
+
+		expect(getListing(PARENT_A).map(i => i.data.favorited)).toEqual([true])
+	})
+
+	it("fileArchiveRestored swaps the restored version into Recents, once, and adds no file Recents didn't list", () => {
+		const other = narrowItem(mockFile({ uuid: testUuid("other") }))
+		const superseded = narrowItem(mockFile({ uuid: testUuid("old-current") }))
+		const restored = driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old-current"), file: mockFile() })
+
+		seedRecents([superseded, other])
+		handleDriveEvent(restored)
+		handleCreated(restored.inner)
+		expect(getRecents()?.map(i => i.data.uuid)).toEqual([testUuid("file"), testUuid("other")])
+
+		seedRecents([other])
+		handleCreated(restored.inner)
+		expect(getRecents()).toEqual([other])
+	})
+
+	// The guard on deleting a version reads the listing for the file's live one.
+	it("a version restored elsewhere within an open window can't be deleted from then on", async () => {
+		const current = narrowItem(mockFile({ uuid: testUuid("old-current") }))
+		const file = asDirectoryOrFile(current)
+
+		if (file.type !== "file") {
+			throw new Error("not a file")
+		}
+
+		seedListing(PARENT_A, [current])
+		handleDriveEvent(driveEvt({ type: "folderColorChanged", uuid: testUuid("dir"), color: "blue" }))
+		handleDriveEvent(driveEvt({ type: "folderColorChanged", uuid: testUuid("dir"), color: "green" }))
+		handleDriveEvent(driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old-current"), file: mockFile() }))
+
+		const { bucket, region, chunks, size, timestamp, uuid, meta } = mockFile()
+		const outcome = await deleteVersion(file, {
+			bucket,
+			region,
+			chunks,
+			size,
+			timestamp,
+			uuid,
+			metadata: meta,
+			stableUUID: STABLE_FILE
+		})
+
+		expect(outcome.status).toBe("error")
+		expect(deleteFileVersionOp).not.toHaveBeenCalled()
+	})
+
+	it("versions restored and replaced within one window leave only the last in Recents", () => {
+		seedRecents([narrowItem(mockFile({ uuid: testUuid("v3") }))])
+		handleDriveEvent(driveEvt({ type: "folderColorChanged", uuid: testUuid("dir"), color: "blue" }))
+		handleDriveEvent(driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("v3"), file: mockFile({ uuid: testUuid("v1") }) }))
+		handleDriveEvent(driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("v1"), file: mockFile({ uuid: testUuid("v2") }) }))
+		flushListingCreates()
+
+		expect(getRecents()?.map(i => i.data.uuid)).toEqual([testUuid("v2")])
+	})
+
+	it("a Recents read under way when versions are restored returns the last one", async () => {
+		const pending = Promise.withResolvers<NormalDirsAndFiles>()
+
+		listDirectory.mockReturnValueOnce(pending.promise)
+
+		const read = testQueryClient.query(driveListingQueryOptions("recents", null))
+
+		handleDriveEvent(
+			driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("old-current"), file: mockFile({ uuid: testUuid("v1") }) })
+		)
+		handleDriveEvent(driveEvt({ type: "fileArchiveRestored", currentUuid: testUuid("v1"), file: mockFile() }))
+		pending.resolve({ dirs: [], files: [mockFile({ uuid: testUuid("old-current") })] })
+		await read
+
+		expect(getRecents()?.map(i => i.data.uuid)).toEqual([testUuid("file")])
 	})
 
 	it("a new file joins Recents", () => {
@@ -795,6 +1010,61 @@ describe("drive socket handlers — batched creates", () => {
 		expect(getRecents()).toHaveLength(20)
 	})
 
+	// An action on many files elsewhere sends an event per file.
+	it("a burst of trashes, moves, new files and replaced versions writes a listing twice", () => {
+		const labels = Array.from({ length: 40 }, (_, i) => `file${String(i)}`)
+		const numbered = (label: string, overrides: Partial<File> = {}): File =>
+			mockFile({
+				uuid: testUuid(label),
+				meta: {
+					type: "decoded",
+					data: { name: `${label}.pdf`, mime: "application/pdf", modified: 1n, size: 1n, key: "k", version: 2 }
+				},
+				...overrides
+			})
+		seedListing(
+			PARENT_A,
+			labels.map(label => narrowItem(numbered(label)))
+		)
+		seedListing(PARENT_B, [])
+		seedTrash([])
+		const write = vi.spyOn(testQueryClient, "setQueryData")
+
+		for (const [index, label] of labels.entries()) {
+			const uuid = testUuid(label)
+
+			switch (index % 4) {
+				case 0:
+					handleDriveEvent(driveEvt({ type: "fileTrash", uuid, stableUUID: STABLE_FILE, newUUID: undefined }))
+					break
+				case 1:
+					handleDriveEvent(driveEvt({ type: "fileMove", file: numbered(label, { parent: PARENT_B }) }))
+					break
+				case 2:
+					handleDriveEvent(driveEvt({ type: "fileNew", file: numbered(label, { uuid: testUuid(`${label}-v2`) }) }))
+					handleDriveEvent(driveEvt({ type: "fileArchived", uuid, stableUUID: STABLE_FILE, newUUID: testUuid(`${label}-v2`) }))
+					break
+				default:
+					break
+			}
+		}
+
+		// The first event's: the listing left, and the trash.
+		expect(write).toHaveBeenCalledTimes(2)
+
+		flushListingCreates()
+
+		// One more of each, and the moves' destination.
+		expect(write).toHaveBeenCalledTimes(5)
+
+		const pick = (rest: number, suffix = ""): string[] =>
+			labels.filter((_, index) => index % 4 === rest).map(label => testUuid(`${label}${suffix}`))
+
+		expect(getTrash()?.map(i => i.data.uuid)).toEqual(pick(0))
+		expect(getListing(PARENT_B).map(i => i.data.uuid)).toEqual(pick(1))
+		expect(new Set(getListing(PARENT_A).map(i => i.data.uuid))).toEqual(new Set([...pick(2, "-v2"), ...pick(3)]))
+	})
+
 	// The queued row is what the trash insert is read from, and the trash must not be undone later.
 	it("a trash right after a create moves the new row into the trash for good", () => {
 		seedListing(PARENT_A, [])
@@ -806,6 +1076,99 @@ describe("drive socket handlers — batched creates", () => {
 
 		expect(getListing(PARENT_A)).toEqual([])
 		expect(getTrash()?.map(i => i.data.uuid)).toEqual([testUuid("file")])
+	})
+})
+
+// What is read once, or taken from a row on screen, while changes to the listings still wait for their window.
+describe("drive socket handlers — a listing read behind queued changes", () => {
+	const named = (label: string, parent: UuidStr): Dir =>
+		mockDir({ uuid: testUuid(label), parent, meta: { type: "decoded", data: { name: label } } })
+
+	// The routes the directory open at `path` is sent to, and whether each found its listings in step already.
+	function followRoute(path: string[]): { path: string[]; listed: boolean }[] {
+		const routes: { path: string[]; listed: boolean }[] = []
+
+		onTestFinished(
+			subscribeBranchChanges(change => {
+				const next = reroutedRoute("drive", path, change, cachedOwnParents)
+
+				if (next !== null) {
+					const [uuid] = next.path.slice(-1)
+
+					routes.push({
+						path: next.path,
+						listed: getListing(next.path.at(-2) ?? null).some(row => row.data.uuid === uuid)
+					})
+				}
+			})
+		)
+
+		return routes
+	}
+
+	it("a directory created elsewhere and the open one moved into it at once gives the route both", () => {
+		seedRootUuid()
+		seedListing(null, [narrowItem(named("open", ROOT_UUID))])
+		const routes = followRoute([testUuid("open")])
+
+		handleDriveEvent(driveEvt({ type: "folderSubCreated", dir: named("created", ROOT_UUID) }))
+		handleDriveEvent(driveEvt({ type: "folderMove", dir: named("open", testUuid("created")) }))
+
+		expect(routes.map(route => route.path)).toEqual([[testUuid("created"), testUuid("open")]])
+	})
+
+	it("the open directory's new parent, itself moved within the window, gives its new place", () => {
+		seedRootUuid()
+		seedListing(
+			null,
+			["open", "parent", "above", "other"].map(label => narrowItem(named(label, ROOT_UUID)))
+		)
+		seedListing(testUuid("above"), [])
+		seedListing(testUuid("parent"), [])
+		const routes = followRoute([testUuid("open")])
+
+		handleDriveEvent(driveEvt({ type: "folderMove", dir: named("other", testUuid("above")) }))
+		handleDriveEvent(driveEvt({ type: "folderMove", dir: named("parent", testUuid("above")) }))
+		handleDriveEvent(driveEvt({ type: "folderMove", dir: named("open", testUuid("parent")) }))
+
+		expect(routes).toEqual([{ path: [testUuid("above"), testUuid("parent"), testUuid("open")], listed: true }])
+	})
+
+	it("a copy of a row whose replacement is queued is looked up before its paste", async () => {
+		socketAuthenticated()
+		listDirectory.mockResolvedValueOnce({ dirs: [], files: [mockFile()] })
+		await testQueryClient.query(driveListingQueryOptions("drive", PARENT_A))
+		const [row] = getListing(PARENT_A)
+
+		if (row === undefined) {
+			throw new Error("no row")
+		}
+
+		expect(asListed([row]).current).toBe(true)
+
+		handleDriveEvent(driveEvt({ type: "folderSubCreated", dir: mockDir() }))
+		handleDriveEvent(driveEvt({ type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE }))
+		handleDriveEvent(driveEvt({ type: "fileNew", file: mockFile({ uuid: NEW_FILE }) }))
+
+		expect(asListed([row]).current).toBe(false)
+	})
+
+	it("a preview opened before a queued change lands is told of it, one opened after is not", () => {
+		seedListing(PARENT_A, [narrowItem(mockFile())])
+
+		handleDriveEvent(driveEvt({ type: "folderSubCreated", dir: mockDir() }))
+		handleDriveEvent(driveEvt({ type: "fileArchived", uuid: testUuid("file"), stableUUID: STABLE_FILE, newUUID: NEW_FILE }))
+		handleDriveEvent(driveEvt({ type: "fileNew", file: mockFile({ uuid: NEW_FILE }) }))
+
+		const events: PreviewReconcileEvent[] = []
+		onTestFinished(subscribePreviewReconcile(event => events.push(event)))
+
+		replayUnlandedPreviewEvents()
+		expect(events.map(event => (event.type === "revised" ? event.revision.item.data.uuid : event.type))).toEqual([NEW_FILE])
+
+		flushListingCreates()
+		replayUnlandedPreviewEvents()
+		expect(events).toHaveLength(1)
 	})
 })
 
@@ -906,7 +1269,7 @@ describe("drive socket handlers — directory colour on move and restore", () =>
 		expect(colorOf(getTrash(), testUuid("dir"))).toBe("red")
 		expect(flatInvalidated("trash")).toBe(true)
 
-		handleDriveEvent(driveEvt({ type: "folderRestore", dir: mockDir({ parent: PARENT_B }) }))
+		handleCreated({ type: "folderRestore", dir: mockDir({ parent: PARENT_B }) })
 
 		expect(colorOf(getListing(PARENT_B), testUuid("dir"))).toBe("default")
 		expect(isInvalidated(PARENT_B)).toBe(true)
@@ -924,7 +1287,7 @@ describe("drive socket handlers — directory colour on move and restore", () =>
 		expect(colorOf(getTrash(), testUuid("dir"))).toBe("blue")
 		expect(flatInvalidated("trash")).toBe(false)
 
-		handleDriveEvent(driveEvt({ type: "folderRestore", dir: mockDir({ parent: PARENT_B }) }))
+		handleCreated({ type: "folderRestore", dir: mockDir({ parent: PARENT_B }) })
 
 		expect(colorOf(getListing(PARENT_B), testUuid("dir"))).toBe("blue")
 		expect(isInvalidated(PARENT_B)).toBe(false)
@@ -972,7 +1335,7 @@ describe("drive socket handlers — directory colour on move and restore", () =>
 		expect(colorOf(getFavorites(), testUuid("dir"))).toBe("blue")
 
 		await readListing("drive", PARENT_A, [])
-		handleDriveEvent(driveEvt({ type: "folderMove", dir: mockDir({ parent: PARENT_A, favorited: true }) }))
+		handleCreated({ type: "folderMove", dir: mockDir({ parent: PARENT_A, favorited: true }) })
 
 		expect(colorOf(getListing(PARENT_A), testUuid("dir"))).toBe("blue")
 		expect(isInvalidated(PARENT_A)).toBe(false)
@@ -1320,6 +1683,27 @@ describe("drive socket handlers — trash-empty + unhandled", () => {
 
 		expect(getListing(PARENT_A).length).toBe(1)
 		expect(logWarn).toHaveBeenCalled()
+	})
+})
+
+describe("drive socket handlers — a drop with changes still queued", () => {
+	it("lands them before the reads that follow, never over what those return", async () => {
+		seedListing(PARENT_A, [])
+		seedListing(PARENT_B, [narrowItem(mockFile({ parent: PARENT_B }))])
+
+		handleDriveEvent(driveEvt({ type: "folderColorChanged", uuid: testUuid("dir"), color: "blue" }))
+		handleDriveEvent(driveEvt({ type: "fileMove", file: mockFile() }))
+		handleDriveReconnecting()
+
+		expect(getListing(PARENT_A).map(i => i.data.uuid)).toEqual([testUuid("file")])
+
+		// Trashed elsewhere during the gap.
+		listDirectory.mockResolvedValueOnce({ dirs: [], files: [] })
+		handleDriveAuthSuccess()
+		await testQueryClient.query({ ...driveListingQueryOptions("drive", PARENT_A), staleTime: 0 })
+		flushListingCreates()
+
+		expect(getListing(PARENT_A)).toEqual([])
 	})
 })
 

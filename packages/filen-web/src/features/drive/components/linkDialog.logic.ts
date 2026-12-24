@@ -71,26 +71,34 @@ function resolvePassword(current: PasswordState, edit: PasswordEdit | undefined)
 export function buildLinkUpdate(current: DriveItemLinkStatus, edits: LinkFormEdits): DriveItemLinkStatus {
 	const password = resolvePassword(current.status.password, edits.password)
 	const expiration = edits.expiration ?? current.status.expiration
+	// The server sets the expiry anew only when the expiration changes, so the reported one ends with it.
+	const expiryKept = expiration === current.status.expiration
 
 	if (current.type === "directory") {
+		const { expiresAt, ...status } = current.status
+
 		return {
 			type: "directory",
 			status: {
-				...current.status,
+				...status,
+				...(expiryKept && expiresAt !== undefined ? { expiresAt } : {}),
 				password,
 				expiration,
-				enableDownload: edits.downloadEnabled ?? current.status.enableDownload
+				enableDownload: edits.downloadEnabled ?? status.enableDownload
 			}
 		}
 	}
 
+	const { expiresAt, ...status } = current.status
+
 	return {
 		type: "file",
 		status: {
-			...current.status,
+			...status,
+			...(expiryKept && expiresAt !== undefined ? { expiresAt } : {}),
 			password,
 			expiration,
-			downloadable: edits.downloadEnabled ?? current.status.downloadable
+			downloadable: edits.downloadEnabled ?? status.downloadable
 		}
 	}
 }

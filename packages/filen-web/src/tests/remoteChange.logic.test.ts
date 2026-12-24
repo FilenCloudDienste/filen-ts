@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { File, StableUuid, UuidStr } from "@filen/sdk-rs"
+import type { File, SharingRole, StableUuid, UuidStr } from "@filen/sdk-rs"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { isRevisionOf, settleHeldRevisions } from "@/features/preview/lib/remoteChange.logic"
 
@@ -10,8 +10,8 @@ function testUuid(label: string): UuidStr {
 const LINEAGE: StableUuid = testUuid("lineage")
 
 // null: listed without a lineage id (a default parameter would swallow an explicit undefined).
-function file(label: string, stableUUID: StableUuid | null = LINEAGE): DriveItem {
-	const data: File = {
+function data(label: string, stableUUID: StableUuid | null = LINEAGE): File {
+	return {
 		uuid: testUuid(label),
 		stableUUID: stableUUID ?? undefined,
 		parent: testUuid("parent"),
@@ -24,8 +24,10 @@ function file(label: string, stableUUID: StableUuid | null = LINEAGE): DriveItem
 		canMakeThumbnail: false,
 		meta: { type: "decoded", data: { name: "notes.md", mime: "text/markdown", modified: 1n, size: 10n, key: "k", version: 2 } }
 	}
+}
 
-	return narrowItem(data)
+function file(label: string, stableUUID: StableUuid | null = LINEAGE): DriveItem {
+	return narrowItem(data(label, stableUUID))
 }
 
 // The rules themselves are covered in @filen/shared (remoteChange.test.ts); these pin the DriveItem mapping.
@@ -42,6 +44,32 @@ describe("isRevisionOf", () => {
 	it("falls back to the replaced uuid for a file listed without a lineage id", () => {
 		expect(isRevisionOf(file("v1", null), { item: file("v2", null), previousUuid: testUuid("v1") })).toBe(true)
 		expect(isRevisionOf(file("v1", null), { item: file("v2", null) })).toBe(false)
+	})
+
+	it("follows a version restore from a Shared by me row, which has no lineage id", () => {
+		const { uuid, size, region, bucket, timestamp, chunks, canMakeThumbnail, meta } = data("v1", null)
+		const sharingRole: SharingRole = { type: "receiver", id: 7n, email: "bob@filen.io" }
+		const root = narrowItem({
+			uuid,
+			size,
+			region,
+			bucket,
+			timestamp,
+			chunks,
+			canMakeThumbnail,
+			meta,
+			sharedTag: true,
+			sharingRole
+		})
+		const nested = narrowItem({ ...data("v1", null), sharingRole })
+
+		expect([root.type, nested.type]).toEqual(["sharedRootFile", "sharedFile"])
+
+		for (const shown of [root, nested]) {
+			expect(isRevisionOf(shown, { item: file("v2"), previousUuid: testUuid("v1") })).toBe(true)
+			expect(isRevisionOf(shown, { item: file("v2"), previousUuid: testUuid("other") })).toBe(false)
+			expect(isRevisionOf(shown, { item: file("v2") })).toBe(false)
+		}
 	})
 })
 

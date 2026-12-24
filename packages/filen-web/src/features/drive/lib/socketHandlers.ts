@@ -2,11 +2,14 @@ import type { SocketEvent, NonRootItemTagged } from "@filen/sdk-rs"
 import { registerSocketHandler } from "@/lib/sdk/socket"
 import { log } from "@/lib/log"
 import {
+	batchSocketEventPatches,
 	driveListingQueryUpdate,
 	driveListingQueryUpdateGlobal,
 	findOwnedListingItem,
 	flatListingQueryUpdate,
-	flushListingCreatesOutsideBatch,
+	flushListingCreates,
+	onceListingPatchesLand,
+	invalidateDirectoryName,
 	invalidateDriveListings,
 	invalidateFlatListing,
 	markListingsStale,
@@ -43,10 +46,11 @@ import {
 	emitPreviewItemMoved,
 	emitPreviewItemRemoved,
 	emitPreviewItemRestored,
-	emitPreviewResync
+	emitPreviewResync,
+	keepPreviewEventsUntil
 } from "@/features/preview/lib/previewReconcile"
 import { emitBranchChange } from "@/features/drive/lib/branchChanges"
-import { holdUploadEcho } from "@/features/drive/lib/uploadEchoes"
+import { dropHeldEcho, holdUploadEcho, updateHeldEcho } from "@/features/drive/lib/uploadEchoes"
 
 // The realtime DRIVE event handlers — a faithful port of filen-mobile's drive socketHandlers.ts
 // SEMANTICS onto the wasm surface (flat discriminated `event.inner.type`), registered on the generic
@@ -91,6 +95,8 @@ export function registerDriveSocketHandlers(): () => void {
 let sawReconnecting = false
 
 export function markDriveEventsMissed(): void {
+	// What was received before the gap lands first: over a read made after it, it would bring back what left meanwhile.
+	flushListingCreates()
 	markListingsStale()
 
 	markPhotosListingStale()
@@ -164,10 +170,6 @@ function narrowFavoriteItem(item: NonRootItemTagged): DriveItem | undefined {
 			return undefined
 	}
 }
-
-// Batched per parent listing (queueListingCreate). Every other event applies the queue first, so none
-// lands before a create it follows.
-const BATCHED_CREATE_EVENT_TYPES: ReadonlySet<DriveSocketEvent["inner"]["type"]> = new Set(["fileNew", "folderSubCreated"])
 
 // Drive events that can add, remove or rename a photo; photosEventScope then narrows each to the part
 // of the tree it touched, so a change outside the photos root skips the recursive refetch.
@@ -277,17 +279,20 @@ const ACCOUNT_STORAGE_EVENT_TYPES: ReadonlySet<DriveSocketEvent["inner"]["type"]
 export function applyItemTrashed(uuid: string, kind: "file" | "directory"): void {
 	useDriveStore.getState().removeFromSelection([uuid])
 
-	// The echo of this client's own trash still queued carries the SDK's post-trash row already, so
-	// neither the lookup (which would land the queue) nor an insert is needed, and the trash keeps it.
-	const ownTrashQueued = queuedTrashHolds(uuid)
-	const trashed = ownTrashQueued ? undefined : findOwnedListingItem(uuid)
+	dropHeldEcho(uuid)
+
+	// The echo of this client's own trash still queued carries the SDK's post-trash row already, and a
+	// re-delivered event finds the first one's row queued, so neither the lookup (which would land the queue)
+	// nor an insert is needed, and the trash keeps it.
+	const trashQueued = queuedTrashHolds(uuid)
+	const trashed = trashQueued ? undefined : findOwnedListingItem(uuid)
 
 	// The trash insert below replaces a same-uuid row itself, and leaves the listing untouched when it
 	// already holds this very row (the echo of this client's own trash), so the trash is not removed
 	// from first.
 	driveListingQueryUpdateGlobal(
 		{ type: "remove", uuid },
-		trashed === undefined && !ownTrashQueued ? undefined : ({ variant }) => variant !== "trash"
+		trashed === undefined && !trashQueued ? undefined : ({ variant }) => variant !== "trash"
 	)
 
 	if (trashed !== undefined) {
@@ -308,17 +313,33 @@ export function applyItemTrashed(uuid: string, kind: "file" | "directory"): void
 // preview (advance to a neighbour, or close once it was the only slot).
 export function applyItemDeleted(uuid: string): void {
 	useDriveStore.getState().removeFromSelection([uuid])
+	dropHeldEcho(uuid)
 	driveListingQueryUpdateGlobal({ type: "remove", uuid })
 	emitPreviewItemRemoved(uuid)
 }
 
+// The version a restore puts back takes the place of the one it supersedes, as the server's recents would list it. One
+// update, as a replacement that a read under way gathers with later changes to the restored uuid would escape them; a
+// file Recents didn't list stays out of it.
+function patchRestoredVersionInRecents(item: DriveItem, supersededUuid: string): void {
+	flatListingQueryUpdate("recents", rows =>
+		rows.some(row => row.data.uuid === supersededUuid)
+			? rows.filter(row => row.data.uuid !== item.data.uuid).map(row => (row.data.uuid === supersededUuid ? item : row))
+			: rows
+	)
+}
+
 export function handleDriveEvent(event: DriveSocketEvent): void {
+	batchSocketEventPatches(() => {
+		keepPreviewEventsUntil(onceListingPatchesLand, () => {
+			applyDriveEvent(event)
+		})
+	})
+}
+
+function applyDriveEvent(event: DriveSocketEvent): void {
 	const inner = event.inner
 	const rootUuid = currentRootUuid()
-
-	if (!BATCHED_CREATE_EVENT_TYPES.has(inner.type)) {
-		flushListingCreatesOutsideBatch()
-	}
 
 	if (PHOTOS_INVALIDATING_EVENT_TYPES.has(inner.type) && !cannotChangePhotos(inner)) {
 		invalidatePhotosListing(photosEventScope(inner))
@@ -366,14 +387,25 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 		}
 
 		case "fileArchiveRestored": {
-			const item = narrowItem(inner.file)
+			const restored = narrowItem(inner.file)
+			// A restore never changes the favorite, while the payload carries the flag the version had when it was
+			// superseded: the row it replaces has the right one, or the restored row where a restore made here landed first.
+			const row = findOwnedListingItem(inner.currentUuid) ?? findOwnedListingItem(restored.data.uuid)
+			const item = row === undefined ? restored : withFavorited(restored, row.item.data.favorited)
+
+			dropHeldEcho(inner.currentUuid)
 
 			// A version restore rotates the file's uuid: drop both the restored uuid (if a stale copy lingers)
 			// and the superseded current uuid, then splice the fresh file into its parent.
-			driveListingQueryUpdateGlobal({ type: "remove", uuid: item.data.uuid })
-			driveListingQueryUpdateGlobal({ type: "remove", uuid: inner.currentUuid })
+			for (const uuid of [item.data.uuid, inner.currentUuid]) {
+				driveListingQueryUpdateGlobal({ type: "remove", uuid }, ({ variant }) => variant !== "recents")
+			}
+
+			patchRestoredVersionInRecents(item, inner.currentUuid)
 			driveListingQueryUpdate(normalizeParentUuid(inner.file.parent, rootUuid), { type: "upsert", items: [item] })
 			rejoinFavorites(item, true)
+			// Never waits for the window: a version delete reads the listing to spare the file's live version.
+			flushListingCreates()
 			// A preview open on the superseded uuid moves to the restored file, asking first over unsaved edits.
 			emitPreviewFileRevised({ item, previousUuid: inner.currentUuid })
 
@@ -400,6 +432,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 		case "fileMove": {
 			const item = narrowItem(inner.file)
 
+			dropHeldEcho(item.data.uuid)
 			// The File carries its NEW parent; web keeps no item cache to look up the OLD parent, so the patch
 			// fans out to wherever the row was cached.
 			patchMovedItem(item, rootUuid)
@@ -428,6 +461,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 			// preview would yank that file out from under the user mid-save.
 			if (inner.type === "fileTrash" && inner.newUUID !== undefined) {
 				useDriveStore.getState().removeFromSelection([inner.uuid])
+				dropHeldEcho(inner.uuid)
 				driveListingQueryUpdateGlobal({ type: "remove", uuid: inner.uuid })
 
 				break
@@ -445,6 +479,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 			// pager); the successor's fileNew is what moves the preview on to the new version. Only the
 			// LISTING drops the superseded row; its fileNew replacement splices in beside it.
 			useDriveStore.getState().removeFromSelection([inner.uuid])
+			dropHeldEcho(inner.uuid)
 			driveListingQueryUpdateGlobal({ type: "remove", uuid: inner.uuid })
 
 			// Without a successor the lineage is retired (another file moved in over it): the preview drops the
@@ -478,6 +513,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 				uuid: inner.uuid,
 				replace: row => withFileMeta(row, inner.metadata)
 			})
+			updateHeldEcho(inner.uuid, row => withFileMeta(row, inner.metadata))
 			// A preview open on this file re-derives its header title from the fresh meta (rename).
 			emitPreviewFileMetaChanged(inner.uuid, inner.metadata)
 
@@ -490,6 +526,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 				uuid: inner.uuid,
 				replace: row => withDirMeta(row, inner.meta)
 			})
+			invalidateDirectoryName(inner.uuid)
 			emitPreviewFolderMetaChanged(inner.uuid, inner.meta)
 
 			break
@@ -520,6 +557,7 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 						return item.type === "directory" ? withColor(flagged, item.data.color) : flagged
 					}
 				})
+				updateHeldEcho(item.data.uuid, row => withFavorited(row, item.data.favorited))
 				// …plus the Favorites root's own membership add/remove, which a replace-only fan-out can never
 				// do (mobile does both arms too). The payload item carries its NEW favorited flag and the
 				// server's colour.
@@ -544,7 +582,9 @@ export function handleDriveEvent(event: DriveSocketEvent): void {
 		case "deleteVersioned": {
 			// Account-wide bulk operations with no per-item payload — a blanket cache wipe from an ambiguous
 			// signal would be riskier than re-reading the listings (mobile leaves these unhandled).
+			// What is queued lands first: over the new reads it would bring back what is gone.
 			log.warn("socket", "drive event not cache-patched", inner.type)
+			flushListingCreates()
 			invalidateDriveListings()
 
 			break

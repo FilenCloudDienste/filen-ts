@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { renderHook, waitFor } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { act, renderHook, waitFor } from "@testing-library/react"
+import { onlineManager } from "@tanstack/react-query"
 import type { Dir, NormalDirsAndFiles, SharedDir, SharingRole, UuidStr } from "@filen/sdk-rs"
 import { InFlight } from "@filen/shared"
 import type { ListDirectoryTarget } from "@/workers/sdk.worker"
@@ -20,8 +21,16 @@ import { queryClient } from "@/queries/client"
 import { queryClientWrapper } from "@/tests/testQueryClient"
 import { cacheDirs, clearDirectoryCache, getCachedDir, getCachedName } from "@/features/drive/lib/cache"
 import { lookupDirectoryName } from "@/features/drive/lib/directoryName"
-import { useDirectoryListingQuery, useDirectoryNamesQuery } from "@/features/drive/queries/drive"
+import {
+	discardListingPatches,
+	driveListingQueryKey,
+	useDirectoryListingQuery,
+	useDirectoryNamesQuery
+} from "@/features/drive/queries/drive"
+import { narrowItem } from "@/features/drive/lib/item"
+import { handleDriveEvent } from "@/features/drive/lib/socketHandlers"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
+import { socketAuthenticated } from "@/lib/sdk/socketSession"
 import { testUuid } from "@/tests/support/uuid"
 import { sharerRole } from "@/tests/fixtures/sdk"
 
@@ -123,6 +132,8 @@ function renderDriveRoute(initial: string[], variant: DriveVariant = "drive") {
 
 beforeEach(() => {
 	vi.clearAllMocks()
+	// A listing read under the live socket is the one whose names count.
+	socketAuthenticated()
 	clearDirectoryCache()
 	ownedDirs = new InFlight()
 
@@ -160,6 +171,74 @@ beforeEach(() => {
 		cacheDirs(dirs)
 
 		return { dirs, files: [] }
+	})
+})
+
+afterEach(() => {
+	onlineManager.setOnline(true)
+	discardListingPatches()
+})
+
+function renameElsewhere(uuid: string, name: string): void {
+	const renamed: Dir = { ...mockDir(uuid, ROOT), meta: { type: "decoded", data: { name } } }
+
+	tree.set(uuid, renamed)
+	// The worker's cache follows the event before the page hears of it.
+	cacheDirs([renamed])
+	handleDriveEvent({
+		type: "drive",
+		inner: { type: "folderMetadataChanged", uuid: renamed.uuid, meta: renamed.meta },
+		driveMessageId: 0n
+	})
+}
+
+describe("breadcrumb names: a rename made elsewhere", () => {
+	it("reaches a crumb on screen, its parent listing cached or not", async () => {
+		const uuids = makeChain(3)
+		const [first = "", second = ""] = uuids
+		const { result, unmount } = renderDriveRoute(uuids)
+
+		await waitFor(() => {
+			expect(result.current.names.data).toEqual(namesOf(uuids))
+		})
+
+		queryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: first }), [narrowItem(mockDir(second, first))])
+
+		act(() => {
+			renameElsewhere(first, "Uncached parent")
+			// Waits in the first event's window; the crumb reads again once the listing has the new name.
+			renameElsewhere(second, "Cached parent")
+		})
+
+		await waitFor(() => {
+			expect(result.current.names.data).toMatchObject({ [first]: "Uncached parent", [second]: "Cached parent" })
+		})
+
+		unmount()
+	})
+})
+
+describe("breadcrumb names offline", () => {
+	it("a directory opened for the first time is named by its cached listing row, beside its ancestors", async () => {
+		const uuids = makeChain(3)
+		const { result, rerender, unmount } = renderDriveRoute(uuids.slice(0, 2))
+
+		await waitFor(() => {
+			expect(result.current.names.status).toBe("success")
+			expect(result.current.listing.status).toBe("success")
+		})
+
+		const lookups = resolveDirectoryName.mock.calls.length
+
+		act(() => {
+			onlineManager.setOnline(false)
+		})
+		rerender({ uuids })
+
+		expect(result.current.names.data).toEqual(namesOf(uuids))
+		expect(resolveDirectoryName).toHaveBeenCalledTimes(lookups)
+
+		unmount()
 	})
 })
 

@@ -248,7 +248,8 @@ export function isDirectoryGoneError(dto: ErrorDTO): boolean {
 }
 
 // A recursive listing of an own-drive directory failed because the directory is deleted or in the trash: the worker
-// could not resolve it, or held it from before (its directory cache follows no event) and the server refused it.
+// could not resolve it, or held it from before (its directory cache follows no trash, move or delete made elsewhere)
+// and the server refused it.
 export function isOwnDirectoryGoneError(dto: ErrorDTO): boolean {
 	return (
 		dto.kind === "FolderNotFound" ||

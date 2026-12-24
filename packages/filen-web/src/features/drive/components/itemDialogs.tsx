@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
-import { type DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, type DriveItem } from "@/features/drive/lib/item"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
 import type { ParentNaming } from "@/features/drive/lib/archiveTargets"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
@@ -100,13 +100,17 @@ export function ItemDialog({
 					onClose={onClose}
 				/>
 			)
-		case "versions":
-			return item.type === "file" ? (
+		case "versions": {
+			// A Shared by me file too.
+			const base = asDirectoryOrFile(item)
+
+			return base.type === "file" ? (
 				<VersionsDialog
-					file={item}
+					file={base}
 					onClose={onClose}
 				/>
 			) : null
+		}
 		case "info":
 			return (
 				<InfoDialog

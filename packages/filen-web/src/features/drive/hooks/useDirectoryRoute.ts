@@ -1,21 +1,20 @@
 import { useEffect } from "react"
 import { useQuery } from "@tanstack/react-query"
 import type { DirectoryRouteState } from "@/features/drive/lib/directoryRoute"
+import { DIRECTORY_ROUTE_QUERY_KEY } from "@/features/drive/lib/directoryRouteChecks"
 import { subscribeBranchChanges } from "@/features/drive/lib/branchChanges"
 import type { DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { driveListingQueryKey } from "@/features/drive/queries/drive"
 import { queryClient } from "@/queries/client"
+import { noDiskPersister } from "@/queries/persist"
 import { sdkApi } from "@/lib/sdk/client"
 
 // What a route's chain names: lib/directoryRoute.ts's verdicts, and for Shared by me a directory that is still in the
 // user's drive but no longer under that share.
 export type DirectoryRouteVerdict = DirectoryRouteState | { kind: "unshared" }
 
-// Every route check; a restore re-runs them, as its directory may be on any of them.
-export function invalidateDirectoryRoutes(): void {
-	void queryClient.invalidateQueries({ queryKey: ["drive", "route"] })
-}
+export { invalidateDirectoryRoutes } from "@/features/drive/lib/directoryRouteChecks"
 
 // Whether the cached My Drive listings already show the chain: each directory a row of the listing before it (the
 // root's for the first). A click-through's always is, so it is never asked again; no listing holds a trashed directory.
@@ -46,7 +45,7 @@ export function useDirectoryRoute(
 	const checked =
 		path.length > 0 && ((variant === "drive" && (listingGone || !chainCached(path))) || (variant === "sharedOut" && listingGone))
 	const query = useQuery({
-		queryKey: ["drive", "route", variant, key, listingGone],
+		queryKey: [...DIRECTORY_ROUTE_QUERY_KEY, variant, key, listingGone],
 		queryFn: async (): Promise<DirectoryRouteVerdict> => {
 			const state: DirectoryRouteState = await sdkApi.resolveDirectoryRoute(key.split("/"), listingGone)
 
@@ -55,11 +54,16 @@ export function useDirectoryRoute(
 		enabled: checked,
 		// The worker answers from its cache first, so this runs offline too.
 		networkMode: "always",
-		staleTime: Infinity,
+		// Nothing tells of a restore or move made while the app was closed or the socket down, so a verdict that keeps the
+		// directory from being listed is asked again on every mount and focus, and none is kept on disk. One that holds
+		// ends with its directory's listing failing.
+		staleTime: ({ state }) => (state.data?.kind === "ok" ? Infinity : 0),
+		persister: noDiskPersister,
 		retry: false
 	})
 
-	// A restore or move of a directory on the chain (here or elsewhere) reads it again.
+	// A move or trash of a directory on the chain (here or elsewhere) reads it again; a restore reads them all
+	// (invalidateDirectoryRoutesAfterRestore).
 	useEffect(() => {
 		if ((variant !== "drive" && variant !== "sharedOut") || key === "") {
 			return
@@ -69,14 +73,27 @@ export function useDirectoryRoute(
 
 		return subscribeBranchChanges(change => {
 			if (onPath.has(change.uuid)) {
-				void queryClient.invalidateQueries({ queryKey: ["drive", "route", variant, key] })
+				void queryClient.invalidateQueries({ queryKey: [...DIRECTORY_ROUTE_QUERY_KEY, variant, key] })
 			}
 		})
 	}, [variant, key])
 
-	if (!checked || query.status === "error") {
+	if (!checked) {
 		return null
 	}
 
-	return query.data
+	const verdict = query.data
+
+	// A held chain is followed only once it is asked again: the directory may be back, and two chains held for each other
+	// would send the route back and forth.
+	if (verdict?.kind === "moved" && query.isFetching) {
+		return undefined
+	}
+
+	// Asked again without an answer (offline), any other verdict stands.
+	if (query.status === "error") {
+		return verdict === undefined || verdict.kind === "moved" ? null : verdict
+	}
+
+	return verdict
 }

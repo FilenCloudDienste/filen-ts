@@ -1,7 +1,7 @@
 // Whole-statement `import type` (not the usual inline `type` keyword — see queries/drive.ts): the
 // inline form doesn't reliably elide under vitest for this package, and a non-elided import drags
 // in the wasm-bindgen worker glue (references `self`, undefined under Node).
-import type { Dir, AnySharedDir, SharingRole } from "@filen/sdk-rs"
+import type { Dir, DirMeta, AnySharedDir, SharingRole } from "@filen/sdk-rs"
 
 // In-memory only — persistence is deferred. Imported into sdk.worker.ts (the only place that calls
 // listDir/createDir/getDirOptional), so population and cache-first reads live right next to the SDK
@@ -15,6 +15,8 @@ const namesByUuid = new Map<string, string>()
 // Directories found by name hash (findDirUuid), of which only the uuid and parent are known: enough for
 // classifyUnderRoot, and for a uuid-only parent (workers/parentDir.ts). A cached Dir supersedes its entry.
 const foundParentsByUuid = new Map<string, string>()
+// The directories cached since renames were last missed; undefined while none were (every cached name then counts).
+let cachedSinceMissedRenames: Set<string> | undefined
 
 // The raw shared-dir handle plus the role under which it was reached — the two arguments
 // listSharedDir needs. A nested shared listing (browsing into a shared directory by uuid) resolves
@@ -38,6 +40,21 @@ export function getCachedDir(uuid: string): Dir | undefined {
 
 export function getCachedName(uuid: string): string | undefined {
 	return namesByUuid.get(uuid)
+}
+
+// Events were lost (a socket gap, one that could not be read), any of which may have been a rename: a cached name is a
+// fallback until its directory is read again. The directories stay cached, as they answer for parents too.
+export function markNamesUnverified(): void {
+	cachedSinceMissedRenames = new Set()
+}
+
+export function isNameUnverified(uuid: string): boolean {
+	return cachedSinceMissedRenames !== undefined && !cachedSinceMissedRenames.has(uuid)
+}
+
+// The server was asked for the directory and had none to cache: its last name stands.
+export function markNameVerified(uuid: string): void {
+	cachedSinceMissedRenames?.add(uuid)
 }
 
 export function cacheFoundDir(uuid: string, parent: string): void {
@@ -98,18 +115,27 @@ export function isOutsideRoot(dirUuids: readonly string[], rootUuid: string, dri
 // Upserts every dir into both maps — the population point for every Dir the worker sees: listings,
 // creates, renames/moves/trashes/restores, item paths and resolveOwnedDir's cold getDirOptional
 // fallback. A found directory's uuid-only entry gives way to the Dir. A dir whose meta isn't decodable updates the Dir map only; any name
-// cached for it earlier is left in place rather than clobbered with nothing — the name can only
-// become stale if decryption itself regresses mid-session, and a stale-but-real name is a better
+// cached for it earlier is left in place rather than clobbered with nothing: a stale-but-real name is a better
 // fallback than reverting the UI to a raw uuid.
 export function cacheDirs(dirs: readonly Dir[]): void {
 	for (const dir of dirs) {
 		dirsByUuid.set(dir.uuid, dir)
 		foundParentsByUuid.delete(dir.uuid)
+		cachedSinceMissedRenames?.add(dir.uuid)
 
 		const name = extractName(dir)
 		if (name !== undefined) {
 			namesByUuid.set(dir.uuid, name)
 		}
+	}
+}
+
+// A rename made elsewhere, for a directory already held. Metadata that can't be read leaves it as it is.
+export function cacheRenamedDir(uuid: string, meta: DirMeta): void {
+	const held = dirsByUuid.get(uuid)
+
+	if (held !== undefined && meta.type === "decoded") {
+		cacheDirs([{ ...held, meta }])
 	}
 }
 
@@ -137,6 +163,7 @@ export function clearDirectoryCache(): void {
 	namesByUuid.clear()
 	foundParentsByUuid.clear()
 	sharedDirContextByUuid.clear()
+	cachedSinceMissedRenames = undefined
 }
 
 // Removes a batch of uuids from both maps — the delete-side counterpart to cacheDirs. Exported for
@@ -148,5 +175,6 @@ export function evictDirs(uuids: readonly string[]): void {
 		dirsByUuid.delete(uuid)
 		namesByUuid.delete(uuid)
 		foundParentsByUuid.delete(uuid)
+		cachedSinceMissedRenames?.delete(uuid)
 	}
 }

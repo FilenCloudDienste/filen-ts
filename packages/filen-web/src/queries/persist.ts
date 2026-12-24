@@ -60,7 +60,8 @@ const KV_KEY_PREFIX = `${PERSIST_PREFIX}-`
 // Rows of queries that persisted in released versions and no longer do (noDiskPersister), by the start of their
 // row key. Deleted unrestored on every boot, since a tab or desktop app on an older build can write one again.
 const RETIRED_KEY_PREFIXES: readonly string[] = [
-	`${KV_KEY_PREFIX}["notes","history",` // every version's full text
+	`${KV_KEY_PREFIX}["notes","history",`, // every version's full text
+	`${KV_KEY_PREFIX}["drive","route",` // whether a directory is in the trash, gone or moved, true only when asked
 ]
 
 // Every kv read is arktype-validated. This checks the OUTER `PersistedQuery` wrapper only —

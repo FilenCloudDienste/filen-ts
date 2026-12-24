@@ -17,6 +17,9 @@ import {
 	driveItemLinkStatusQueryUpdate,
 	fetchDriveItemLinkStatus,
 	driveItemLinkStatusQueryKey,
+	driveListingQueryKey,
+	findCachedListingItem,
+	rootListingQueryUpdate,
 	markDriveListingStale,
 	markFlatListingStale,
 	normalizeParentUuid,
@@ -38,6 +41,8 @@ import { asErrorDTO, ErrorWithDTO, plainErrorDTO, type ErrorDTO } from "@/lib/sd
 import { runBulk, runBulkOutcomes, type BulkOutcome, type BulkProgress } from "@/lib/actions/bulk"
 import { attemptOp, runOp, type ActionOutcome as GenericActionOutcome, type VoidActionOutcome } from "@/lib/actions/outcome"
 import { emitBranchChange } from "@/features/drive/lib/branchChanges"
+import { invalidateDirectoryRoutesAfterRestore } from "@/features/drive/lib/directoryRouteChecks"
+import { buildLinkUpdate, type LinkFormEdits } from "@/features/drive/components/linkDialog.logic"
 import { runCreateDirectory } from "@/features/drive/lib/createDirectory"
 
 export type { VoidActionOutcome }
@@ -109,14 +114,16 @@ export async function renameItems(
 	names: ReadonlyMap<string, string>,
 	onSettled?: BulkProgress
 ): Promise<BulkOutcome<DriveItem>> {
-	const outcome = await runBulkOutcomes(
-		items,
-		async item => {
-			const name = names.get(item.data.uuid)
+	const outcome = await batchListingPatches(() =>
+		runBulkOutcomes(
+			items,
+			async item => {
+				const name = names.get(item.data.uuid)
 
-			return name === undefined ? { status: "error", dto: plainErrorDTO("No new name") } : await renameAndPatch(item, name)
-		},
-		onSettled
+				return name === undefined ? { status: "error", dto: plainErrorDTO("No new name") } : await renameAndPatch(item, name)
+			},
+			onSettled
+		)
 	)
 
 	if (outcome.succeeded.length > 0) {
@@ -317,6 +324,11 @@ export function patchRestoredItem(restored: DriveItem, rootUuid: string): { item
 		markDriveListingStale(parentUuid)
 	}
 
+	// A route naming the directory, or one below it, was told it is in the trash.
+	if (resolved.item.type === "directory") {
+		invalidateDirectoryRoutesAfterRestore()
+	}
+
 	return resolved
 }
 
@@ -411,6 +423,8 @@ function applyFavoritePatch(favorited: boolean, result: DriveItem): void {
 	followClipboardItem(result)
 }
 
+// The row's own flag decides, as it did the label clicked. A Shared by me root's row doesn't know a favorite set before:
+// marking it once more changes nothing.
 export async function toggleFavorite(item: DriveItem): Promise<ActionOutcome> {
 	const nextFavorited = !item.data.favorited
 
@@ -478,12 +492,19 @@ export async function restoreVersion(file: FileItem, version: FileVersion): Prom
 	// has no name to match against — so the stale uuid is dropped explicitly as well.
 	const updated = narrowItem(restored)
 	const oldUuid = file.data.uuid
+	// The result's parent: a Shared by me root names itself as its own.
 	driveListingQueryUpdate(
-		normalizeParentUuid(file.data.parent, currentRootUuid()),
+		normalizeParentUuid(updated.data.parent, currentRootUuid()),
 		prev => removeByUuid(upsertDriveItem(prev, updated), oldUuid),
 		{ writeNow: true }
 	)
 	followClipboardItem(updated, oldUuid)
+
+	// The Shared by me root can't take the result (its rows carry the share), so it reads again without the old uuid.
+	if (cachedListing("sharedOut", null)?.some(row => row.data.uuid === oldUuid) === true) {
+		rootListingQueryUpdate("sharedOut", { type: "remove", uuid: oldUuid })
+		void queryClient.invalidateQueries({ queryKey: driveListingQueryKey({ variant: "sharedOut", uuid: null }), exact: true })
+	}
 
 	return { status: "success", item: updated }
 }
@@ -495,10 +516,15 @@ export async function restoreVersion(file: FileItem, version: FileVersion): Prom
 // this guard is the same rule enforced again at the library boundary so no future caller can reach
 // the live-blob delete by skipping the UI (defense-in-depth). A `file` read before another device saved
 // the file again holds a superseded uuid, so the version is also live when the file's directory listing,
-// once refetched, holds it as a row.
+// once refetched, holds it as a row. For a Shared by me row (no stable id) any cached listing holding it counts: the
+// root's names no directory, and a nested one's is often held as its shared listing only.
 function isLiveVersion(file: FileItem, version: FileVersion): boolean {
 	if (version.uuid === file.data.uuid) {
 		return true
+	}
+
+	if (file.data.stableUUID === undefined) {
+		return findCachedListingItem(version.uuid) !== undefined
 	}
 
 	const siblings = cachedListing("drive", normalizeParentUuid(file.data.parent, currentRootUuid()))
@@ -569,14 +595,39 @@ export async function createLink(item: DriveItem, onProgress: (progress: Directo
 	return { status: "success", link }
 }
 
-// `next` carries the merged object (see linkDialog.logic.ts's buildLinkUpdate) — the item/link type
-// pairing is re-verified here rather than trusted blindly, since the two are independently-typed
-// parameters the type system can't itself correlate.
-export async function updateLink(item: DriveItem, next: DriveItemLinkStatus): Promise<LinkActionOutcome> {
+// `gone`: the link was disabled elsewhere; `replaced`: another one took its place. Nothing was written for either.
+export type LinkUpdateOutcome = LinkActionOutcome | { status: "gone" } | { status: "replaced" }
+
+// Writes `edits` onto the link as the server now has it, read first: a write carries every field and enables a file's
+// link, so one built on `held` would undo a password set elsewhere or publish a link disabled there again. The item/link
+// type pairing is verified here, since the type system can't correlate independently-typed parameters.
+export async function updateLink(item: DriveItem, held: DriveItemLinkStatus, edits: LinkFormEdits): Promise<LinkUpdateOutcome> {
 	const base = asDirectoryOrFile(item)
 	let link: DriveItemLinkStatus
 
 	try {
+		if (base.type !== held.type) {
+			throw new Error("Item/link type mismatch")
+		}
+
+		const current = await currentLinkStatus(item, held)
+
+		if (current === null) {
+			await patchLinkStatus(item, null)
+			flatListingQueryUpdate("links", { type: "remove", uuid: item.data.uuid })
+
+			return { status: "gone" }
+		}
+
+		// A directory has the one link whatever its uuid, and its edit can't publish it again.
+		if (current.type === "file" && !sameFileLink(held, current)) {
+			await patchLinkStatus(item, current)
+
+			return { status: "replaced" }
+		}
+
+		const next = buildLinkUpdate(current, edits)
+
 		if (base.type === "directory" && next.type === "directory") {
 			link = { type: "directory", status: await runOp(sdkApi.updateDirectoryLink(base.data, next.status)) }
 		} else if (base.type === "file" && next.type === "file") {
@@ -588,9 +639,37 @@ export async function updateLink(item: DriveItem, next: DriveItemLinkStatus): Pr
 		return { status: "error", dto: asErrorDTO(e) }
 	}
 
-	driveItemLinkStatusQueryUpdate(item.data.uuid, link)
+	// The server sets a changed expiration's expiry, which the write doesn't return. Without the read the dialog shows none.
+	if (link.status.expiration !== "never" && link.status.expiresAt === undefined) {
+		link = (await fetchDriveItemLinkStatus(item).catch(() => null)) ?? link
+	}
+
+	await patchLinkStatus(item, link)
 
 	return { status: "success", link }
+}
+
+// The link as the server now has it. One that expired since `held` was read is still there to be edited (and renewed),
+// but the read's second request finds it no more: `held` stands for it. A disabled link never gets that far.
+async function currentLinkStatus(item: DriveItem, held: DriveItemLinkStatus): Promise<DriveItemLinkStatus | null> {
+	try {
+		return await fetchDriveItemLinkStatus(item)
+	} catch (e) {
+		const { expiresAt } = held.status
+
+		if (expiresAt !== undefined && Number(expiresAt) <= Date.now() && asErrorDTO(e).serverCode === "public_link_not_found") {
+			return held
+		}
+
+		throw e
+	}
+}
+
+// The status as just read or written. A read of the dialog's own still under way may be older, and would land over it.
+async function patchLinkStatus(item: DriveItem, status: DriveItemLinkStatus | null): Promise<void> {
+	await queryClient.cancelQueries({ queryKey: driveItemLinkStatusQueryKey(item.data.uuid), exact: true })
+
+	driveItemLinkStatusQueryUpdate(item.data.uuid, status)
 }
 
 // Asymmetric args (verified against the installed .d.ts, see sdk.worker.ts's own comment on this):

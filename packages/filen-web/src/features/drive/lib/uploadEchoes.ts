@@ -18,7 +18,7 @@ interface HeldEcho {
 
 interface Hold {
 	uploads: number
-	readonly echoes: HeldEcho[]
+	echoes: HeldEcho[]
 }
 
 const holds = new Map<string, Hold>()
@@ -70,4 +70,28 @@ export function holdUploadEcho(parentUuid: string | null, item: DriveItem, recen
 	hold.echoes.push({ parentUuid, item, recent })
 
 	return true
+}
+
+// A later event about a file whose echo is still held, as when another upload of its name replaced it: `update` gives
+// the row the echo lands with, or undefined where the file left its directory, so its echo never brings it back.
+export function updateHeldEcho(uuid: string, update: (item: DriveItem) => DriveItem | undefined): void {
+	for (const hold of holds.values()) {
+		if (!hold.echoes.some(echo => echo.item.data.uuid === uuid)) {
+			continue
+		}
+
+		hold.echoes = hold.echoes.flatMap(echo => {
+			if (echo.item.data.uuid !== uuid) {
+				return [echo]
+			}
+
+			const item = update(echo.item)
+
+			return item === undefined ? [] : [{ ...echo, item }]
+		})
+	}
+}
+
+export function dropHeldEcho(uuid: string): void {
+	updateHeldEcho(uuid, () => undefined)
 }

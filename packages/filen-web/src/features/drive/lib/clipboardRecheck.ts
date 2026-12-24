@@ -164,6 +164,9 @@ function cachedDriveListing(uuid: string | null): CachedListing | undefined {
 // current listing no longer has it: the paste looks those up first. Only My Drive's listings know whether
 // they're current; an item from anywhere else is as current as that view.
 export function asListed(items: readonly DriveItem[]): { items: DriveItem[]; current: boolean } {
+	// An event whose change still waits to land was offered to the clipboard before these items were on it.
+	flushListingCreates()
+
 	const rootUuid = currentRootUuid()
 	const listings = new Map<string, CachedListing | undefined>()
 	let current = true

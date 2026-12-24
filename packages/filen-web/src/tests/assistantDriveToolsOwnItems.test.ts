@@ -28,7 +28,7 @@ vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), err
 import { queryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
 import { CONTACTS_QUERY_KEY } from "@/features/contacts/queries/contacts"
-import { driveListingQueryKey } from "@/features/drive/queries/drive"
+import { discardListingPatches, driveListingQueryKey } from "@/features/drive/queries/drive"
 import { patchMovedItem } from "@/features/drive/lib/actions"
 import { handleDriveEvent } from "@/features/drive/lib/socketHandlers"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
@@ -105,6 +105,7 @@ function json(outcome: CallOutcome): Record<string, unknown> {
 beforeEach(() => {
 	vi.clearAllMocks()
 	queryClient.clear()
+	discardListingPatches()
 	clearPreviewCache()
 	queryClient.setQueryData<Partial<UserInfo>>(ACCOUNT_QUERY_KEY, { id: 1n, rootDirUuid: ROOT })
 	queryClient.setQueryData(CONTACTS_QUERY_KEY, { contacts: [], blocked: [] })

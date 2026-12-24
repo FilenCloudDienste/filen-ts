@@ -126,6 +126,7 @@ import { log, type LogEntry } from "@/lib/log"
 import { PROGRESS_THROTTLE_MS, throttle } from "@filen/shared/throttle"
 import {
 	cacheDirs,
+	cacheRenamedDir,
 	cacheSharedDirContext,
 	classifyUnderRoot,
 	clearDirectoryCache,
@@ -134,7 +135,10 @@ import {
 	getCachedDir,
 	getCachedName,
 	getSharedDirContext,
+	isNameUnverified,
 	isOutsideRoot,
+	markNamesUnverified,
+	markNameVerified,
 	type SharedDirContext
 } from "@/features/drive/lib/cache"
 import { resolveDirectoryRoute, type DirectoryRouteState } from "@/features/drive/lib/directoryRoute"
@@ -1491,6 +1495,7 @@ function cacheSharedRootContexts(dirs: readonly SharedRootDir[]): void {
 // session can never be joined by the next one.
 interface ClientLookups {
 	ownedDirs: InFlight<string, Dir | undefined>
+	ownedFiles: InFlight<string, File | undefined>
 	sharedIn: SharedPathInFlight
 	sharedOut: SharedPathInFlight
 }
@@ -1500,7 +1505,12 @@ function lookupsFor(c: Client): ClientLookups {
 	let lookups = lookupsByClient.get(c)
 
 	if (lookups === undefined) {
-		lookups = { ownedDirs: new InFlight(), sharedIn: createSharedPathInFlight(), sharedOut: createSharedPathInFlight() }
+		lookups = {
+			ownedDirs: new InFlight(),
+			ownedFiles: new InFlight(),
+			sharedIn: createSharedPathInFlight(),
+			sharedOut: createSharedPathInFlight()
+		}
 		lookupsByClient.set(c, lookups)
 	}
 
@@ -1511,19 +1521,15 @@ function lookupsFor(c: Client): ClientLookups {
 // create, upload, copy and move parent not found by name): concurrent asks for the same cold uuid share one getDirOptional. A
 // malformed uuid (a hand-edited URL) is simply not found: the SDK would reject it as a conversion
 // failure, which reads as a generic error instead of the not-found path.
-async function resolveOwnedDir(c: Client, uuid: string): Promise<Dir | undefined> {
-	if (!isUuid(uuid)) {
-		return undefined
-	}
-
+function resolveOwnedDir(c: Client, uuid: string): Promise<Dir | undefined> {
 	const cached = getCachedDir(uuid)
 
-	if (cached !== undefined) {
-		return cached
-	}
+	return cached !== undefined ? Promise.resolve(cached) : readOwnedDir(c, uuid)
+}
 
+function readOwnedDir(c: Client, uuid: string): Promise<Dir | undefined> {
 	return lookupsFor(c).ownedDirs.coalesce(uuid, async () => {
-		const dir = await c.getDirOptional(uuid)
+		const dir = isUuid(uuid) ? await c.getDirOptional(uuid) : undefined
 
 		if (dir !== undefined) {
 			cacheDirs([dir])
@@ -1531,6 +1537,29 @@ async function resolveOwnedDir(c: Client, uuid: string): Promise<Dir | undefined
 
 		return dir
 	})
+}
+
+// The user's own file behind a Shared by me row: the SDK's shared listings name no stable id, without which it refuses a
+// file for every drive operation. The lookup only answers for the caller's own files, so a file someone else shared or
+// a linked one stays refused. `inTrash`: the file is expected there (a restore), where it is gone for anything else.
+async function ownedFile(c: Client, file: File, inTrash = false): Promise<File> {
+	if (file.stableUUID !== undefined) {
+		return file
+	}
+
+	const { uuid } = file
+	const own = await lookupsFor(c).ownedFiles.coalesce(uuid, async () => (isUuid(uuid) ? await c.getFileOptional(uuid) : undefined))
+
+	if (own === undefined || (own.parent === "trash" && !inTrash)) {
+		const error = new Error(`file not found: ${uuid}`)
+
+		// Its name crosses to the page as the error's kind, which has a text (locales/en/errors.ts).
+		error.name = "FileNotFound"
+
+		throw error
+	}
+
+	return own
 }
 
 function resolveParentDir(c: Client, uuid: string): Promise<AnyNormalDir | undefined> {
@@ -2367,8 +2396,8 @@ const api = {
 		setSdkNetworkOnline(online)
 	},
 	// ── Transfer control ─────────────────────────────────────────────────────
-	// A directory upload's run: one stop and pause for all of its files, opened before the first of them so
-	// a pause made meanwhile holds. releaseJob frees it once the run ended.
+	// A directory upload's run or a drive job (copy, compress, extract): one stop and pause for all of its calls,
+	// opened before the first of them so one made meanwhile holds. releaseJob frees it once the run or job ended.
 	openTransferRun(runId: string): void {
 		jobControls(runId)
 	},
@@ -2748,8 +2777,9 @@ const api = {
 		cacheDirs([renamed])
 		return renamed
 	},
-	renameFile(file: File, name: string): Promise<File> {
-		return requireClient().updateFileMetadata(file, { name })
+	async renameFile(file: File, name: string): Promise<File> {
+		const c = requireClient()
+		return c.updateFileMetadata(await ownedFile(c, file), { name })
 	},
 	// ── Move ─────────────────────────────────────────────────────────────────
 	async moveDirectory(dir: Dir, newParentUuid: string | null): Promise<Dir> {
@@ -2761,8 +2791,8 @@ const api = {
 	},
 	async moveFile(file: File, newParentUuid: string | null): Promise<File> {
 		const c = requireClient()
-		const parent = await resolveNormalDirParent(c, newParentUuid)
-		return c.moveFile(file, parent)
+		const [own, parent] = await Promise.all([ownedFile(c, file), resolveNormalDirParent(c, newParentUuid)])
+		return c.moveFile(own, parent)
 	},
 	// ── Trash / restore (uuid preserved both ways) ──────────────────────────────
 	async trashDirectory(dir: Dir): Promise<Dir> {
@@ -2771,8 +2801,9 @@ const api = {
 		cacheDirs([trashed])
 		return trashed
 	},
-	trashFile(file: File): Promise<File> {
-		return requireClient().trashFile(file)
+	async trashFile(file: File): Promise<File> {
+		const c = requireClient()
+		return c.trashFile(await ownedFile(c, file))
 	},
 	async restoreDirectory(dir: Dir): Promise<Dir> {
 		const c = requireClient()
@@ -2780,8 +2811,9 @@ const api = {
 		cacheDirs([restored])
 		return restored
 	},
-	restoreFile(file: File): Promise<File> {
-		return requireClient().restoreFile(file)
+	async restoreFile(file: File): Promise<File> {
+		const c = requireClient()
+		return c.restoreFile(await ownedFile(c, file, true))
 	},
 	// ── Permanent delete ─────────────────────────────────────────────────────
 	async deleteDirectoryPermanently(dir: Dir): Promise<void> {
@@ -2807,7 +2839,7 @@ const api = {
 	// ── Favorite / color ─────────────────────────────────────────────────────
 	async setFavorited(item: Dir | File, favorited: boolean): Promise<NonRootNormalItemTagged> {
 		const c = requireClient()
-		const result = await c.setFavorite(item, favorited)
+		const result = await c.setFavorite("chunks" in item ? await ownedFile(c, item) : item, favorited)
 		if (result.type === "dir") {
 			cacheDirs([result])
 		}
@@ -2820,13 +2852,15 @@ const api = {
 		return colored
 	},
 	// ── File versions ────────────────────────────────────────────────────────
-	listFileVersionsOp(file: File): Promise<FileVersion[]> {
-		return requireClient().listFileVersions(file)
+	async listFileVersionsOp(file: File): Promise<FileVersion[]> {
+		const c = requireClient()
+		return c.listFileVersions(await ownedFile(c, file))
 	},
 	// Rotates the file's uuid (a content change, like an upload) — the caller patches its cached
 	// listing like a move (drop the old uuid, insert this result), not a plain in-place update.
-	restoreFileVersionOp(file: File, version: FileVersion): Promise<File> {
-		return requireClient().restoreFileVersion(file, version)
+	async restoreFileVersionOp(file: File, version: FileVersion): Promise<File> {
+		const c = requireClient()
+		return c.restoreFileVersion(await ownedFile(c, file), version)
 	},
 	deleteFileVersionOp(version: FileVersion): Promise<void> {
 		return requireClient().deleteFileVersion(version)
@@ -2871,8 +2905,9 @@ const api = {
 	getDirectoryLinkStatus(dir: Dir): Promise<DirPublicLinkRW | undefined> {
 		return requireClient().getDirLinkStatus(dir)
 	},
-	getFileLinkStatus(file: File): Promise<FilePublicLink | undefined> {
-		return requireClient().getFileLinkStatus(file)
+	async getFileLinkStatus(file: File): Promise<FilePublicLink | undefined> {
+		const c = requireClient()
+		return c.getFileLinkStatus(await ownedFile(c, file))
 	},
 	// Two phases, both Comlink proxies throttled worker-side: the listing's bytes, then the items linked
 	// ((0, total) once the listing is in, then after each). finish() posts the last of each before returning.
@@ -2899,22 +2934,25 @@ const api = {
 			items.finish()
 		}
 	},
-	createFileLink(file: File): Promise<FilePublicLink> {
-		return requireClient().publicLinkFile(file)
+	async createFileLink(file: File): Promise<FilePublicLink> {
+		const c = requireClient()
+		return c.publicLinkFile(await ownedFile(c, file))
 	},
 	updateDirectoryLink(dir: Dir, link: DirPublicLinkRW): Promise<DirPublicLinkRW> {
 		return requireClient().updateDirLink(dir, link)
 	},
-	updateFileLink(file: File, link: FilePublicLink): Promise<FilePublicLink> {
-		return requireClient().updateFileLink(file, link)
+	async updateFileLink(file: File, link: FilePublicLink): Promise<FilePublicLink> {
+		const c = requireClient()
+		return c.updateFileLink(await ownedFile(c, file), link)
 	},
 	// Asymmetric args (verified against the installed .d.ts): removing a Dir link only needs the dir
 	// itself, but removing a File link also needs the live link object.
 	removeDirectoryLink(dir: Dir): Promise<void> {
 		return requireClient().removeDirLink(dir)
 	},
-	removeFileLink(file: File, link: FilePublicLink): Promise<void> {
-		return requireClient().removeFileLink(file, link)
+	async removeFileLink(file: File, link: FilePublicLink): Promise<void> {
+		const c = requireClient()
+		await c.removeFileLink(await ownedFile(c, file), link)
 	},
 	// ── Public-link viewer (UNAUTHENTICATED) ─────────────────────────────────
 	// The anon-capable surface behind the /f/ /d/ routes, which must work with NO session. Every method
@@ -3163,8 +3201,14 @@ const api = {
 		return await lookupDirectoryName(
 			{
 				getCachedName,
+				isNameUnverified,
 				lookupOwnedName: async ownedUuid => {
-					await resolveOwnedDir(c, ownedUuid)
+					if (isNameUnverified(ownedUuid)) {
+						await readOwnedDir(c, ownedUuid)
+						markNameVerified(ownedUuid)
+					} else {
+						await resolveOwnedDir(c, ownedUuid)
+					}
 
 					return getCachedName(ownedUuid)
 				},
@@ -3427,7 +3471,8 @@ const api = {
 		}
 	},
 	async shareFile(file: File, contact: Contact): Promise<void> {
-		await requireClient().shareFile(file, contact)
+		const c = requireClient()
+		await c.shareFile(await ownedFile(c, file), contact)
 	},
 	// Shared-root listings return the raw SDK result (the query narrows + context-tags, mirroring
 	// listDirectory) and cache each returned dir's share context so a nested listing by uuid resolves.
@@ -3903,6 +3948,8 @@ const api = {
 
 		freeSocketListener()
 
+		let sawReconnecting = false
+
 		socketListener = await c.addEventListener(event => {
 			// The worker's own consumers first: a walk begun before a drive event can't be shared after it, and
 			// the Videos index patches itself before the main thread hears of the event.
@@ -3913,6 +3960,22 @@ const api = {
 				event.type === "authSuccess"
 			) {
 				walkCoordinator.invalidate()
+			}
+
+			// The directory names too, before a breadcrumb the event refreshes asks for one. The authSuccess that ends a
+			// gap marks them again: a name looked up during it may have changed since. A session's first ends none.
+			if (event.type === "drive" && event.inner.type === "folderMetadataChanged") {
+				cacheRenamedDir(event.inner.uuid, event.inner.meta)
+			} else if (
+				event.type === "driveMalformed" ||
+				event.type === "reconnecting" ||
+				(event.type === "authSuccess" && sawReconnecting)
+			) {
+				markNamesUnverified()
+			}
+
+			if (event.type === "reconnecting" || event.type === "authSuccess") {
+				sawReconnecting = event.type === "reconnecting"
 			}
 
 			videoIndex.onSocketEvent(event)

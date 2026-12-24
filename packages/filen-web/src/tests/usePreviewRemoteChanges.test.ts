@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { act, renderHook } from "@testing-library/react"
 import { QueryClient } from "@tanstack/react-query"
 import type { File, FileMeta, SharingRole } from "@filen/sdk-rs"
@@ -53,7 +53,8 @@ const { narrowItem } = await import("@/features/drive/lib/item")
 const { emitPreviewFileMetaChanged, emitPreviewFileRevised, emitPreviewItemMoved, emitPreviewItemRemoved } =
 	await import("@/features/preview/lib/previewReconcile")
 const { setPreviewDirty, usePreviewUnsavedGuardStore } = await import("@/features/preview/store/usePreviewUnsavedGuard")
-const { emitPreviewItemRestored, emitPreviewResync, subscribePreviewReconcile } = await import("@/features/preview/lib/previewReconcile")
+const { emitPreviewItemRestored, emitPreviewResync, keepPreviewEventsUntil, subscribePreviewReconcile } =
+	await import("@/features/preview/lib/previewReconcile")
 const { driveListingQueryOptions } = await import("@/features/drive/queries/drive")
 const { clearPreviewCache, getPreviewBytes } = await import("@/features/preview/lib/previewCache")
 const { queryClient } = await import("@/queries/client")
@@ -179,6 +180,27 @@ beforeEach(() => {
 })
 
 describe("usePreviewRemoteChanges", () => {
+	it("opened on a row whose newer version is still queued for its listing, shows that version", () => {
+		setPreviewDirty(false)
+		let land: () => void = () => undefined
+
+		keepPreviewEventsUntil(
+			done => {
+				land = done
+			},
+			() => {
+				emitPreviewFileRevised({ item: file("a1") })
+			}
+		)
+		onTestFinished(() => {
+			land()
+		})
+
+		const { commitSaved } = setup()
+
+		expect(commitSaved).toHaveBeenCalledExactlyOnceWith(testUuid("a"), file("a1"))
+	})
+
 	it("saving mine as a new file follows the newest revision that arrived during the upload", async () => {
 		const { hook, commitSaved } = setup()
 		const upload = Promise.withResolvers<{ status: "success"; item: DriveItem }>()
@@ -281,6 +303,20 @@ describe("usePreviewRemoteChanges", () => {
 
 		expect(commitSaved.mock.lastCall?.[0]).toBe(testUuid("a"))
 		expect(commitSaved.mock.lastCall?.[1].data.uuid).toBe(testUuid("a-restored"))
+		expect(toast).not.toHaveBeenCalled()
+	})
+
+	it("shows the user's own version restore of a Shared by me file, whose row has no lineage id", () => {
+		setPreviewDirty(false)
+		const { hook, commitSaved } = setup([sharedFile("a", { stableUUID: undefined })], 0, undefined, "sharedOut")
+
+		hook.result.current.expectOwnChange(testUuid("a"), "restore")
+
+		act(() => {
+			emitPreviewFileRevised({ item: file("a-restored"), previousUuid: testUuid("a") })
+		})
+
+		expect(commitSaved).toHaveBeenCalledExactlyOnceWith(testUuid("a"), file("a-restored"))
 		expect(toast).not.toHaveBeenCalled()
 	})
 

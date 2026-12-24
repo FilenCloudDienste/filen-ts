@@ -906,6 +906,10 @@ export const drive = {
 	driveLinkNoLinkTitle: "No public link",
 	/** Public-link dialog — empty-state description under driveLinkNoLinkTitle */
 	driveLinkNoLinkDescription: "Anyone with the link can access this item.",
+	/** Public-link dialog — error toast: a change found the link disabled on another device; nothing was saved */
+	driveLinkGoneElsewhere: "This link was disabled on another device, so your changes were not saved.",
+	/** Public-link dialog — error toast: a change found the link replaced by a new one on another device; the dialog now shows the new link */
+	driveLinkReplacedElsewhere: "This link was replaced on another device, so your changes were not saved. Its current settings are shown.",
 	/** Public-link dialog — muted note under driveLinkNoLinkDescription: the key rides the URL fragment */
 	driveLinkEncryptionNote: "End-to-end encrypted: the key after # in the link never reaches Filen's servers.",
 	/** Public-link dialog — muted line under the expiration select; {{date}} = the link's actual expiry date and time */

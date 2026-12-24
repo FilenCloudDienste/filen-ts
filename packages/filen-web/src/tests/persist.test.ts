@@ -471,6 +471,23 @@ describe("per-query persister (Map-backed fake kv)", () => {
 		expect(target.getQueryData(["notes", "content", { uuid: "n1" }])).toBe("body")
 	})
 
+	it("deletes a stored route check, and none of the drive's other rows", async () => {
+		const routeKey = ["drive", "route", "drive", "a/b", false]
+		const namesKey = ["drive", "names", "drive", "a"]
+		const [routeRowKey, routeRow] = persistedRow(routeKey, { kind: "trashed" })
+
+		fakeStore.set(routeRowKey, routeRow)
+		fakeStore.set(...persistedRow(namesKey, "A"))
+
+		const target = new QueryClient()
+
+		await restorePersistedQueries(target)
+
+		expect(fakeStore.has(routeRowKey)).toBe(false)
+		expect(target.getQueryData(routeKey)).toBeUndefined()
+		expect(target.getQueryData(namesKey)).toBe("A")
+	})
+
 	it("restores the rest when deleting such a row fails", async () => {
 		await seedTwoQueries()
 

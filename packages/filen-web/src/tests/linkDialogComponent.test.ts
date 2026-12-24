@@ -43,6 +43,7 @@ vi.mock("@/features/drive/queries/drive", async importOriginal => ({
 	useDriveItemLinkStatusQuery: () => ({ status: "success", data: linkState.current })
 }))
 
+import { toast } from "sonner"
 import { narrowItem } from "@/features/drive/lib/item"
 import { LinkDialog } from "@/features/drive/components/linkDialog"
 import { formatDateTime } from "@/lib/formatDate"
@@ -111,10 +112,20 @@ describe("LinkDialog", () => {
 
 		await savePassword(" secret ")
 
-		const [item, update] = updateLink.mock.calls[0] as [unknown, { status: { password: unknown } }]
+		expect(updateLink).toHaveBeenCalledExactlyOnceWith(FILE, linkState.current, { password: { kind: "new", plaintext: " secret " } })
+	})
 
-		expect(item).toBe(FILE)
-		expect(update.status.password).toEqual({ type: "known", data: " secret " })
+	it.each([
+		["gone", "This link was disabled on another device, so your changes were not saved."],
+		["replaced", "This link was replaced on another device, so your changes were not saved. Its current settings are shown."]
+	])("says that the link is %s and keeps the typed password", async (status, message) => {
+		updateLink.mockResolvedValueOnce({ status })
+		renderDialog()
+
+		await savePassword("correct horse battery staple")
+
+		expect(toast.error).toHaveBeenCalledExactlyOnceWith(message)
+		expect(screen.getByLabelText<HTMLInputElement>("Password").value).toBe("correct horse battery staple")
 	})
 
 	it("keeps Save disabled for a whitespace-only password", () => {
@@ -224,9 +235,7 @@ describe("LinkDialog details", () => {
 			await Promise.resolve()
 		})
 
-		const [, update] = updateLink.mock.calls[0] as [unknown, { status: { password: unknown } }]
-
-		expect(update.status.password).toEqual({ type: "none" })
+		expect(updateLink).toHaveBeenCalledExactlyOnceWith(FILE, linkState.current, { password: { kind: "cleared" } })
 	})
 })
 

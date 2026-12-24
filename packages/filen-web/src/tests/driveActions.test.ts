@@ -7,11 +7,12 @@ import type {
 	FilePublicLink,
 	FileVersion,
 	NormalDirsAndFiles,
+	SharedFile,
 	SharedRootDir,
 	UserInfo,
 	UuidStr
 } from "@filen/sdk-rs"
-import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
+import { asDirectoryOrFile, narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import type { ErrorDTO } from "@/lib/sdk/errors"
 
 // The real sdk client module imports a Vite `?worker`, unresolvable under node vitest — mock it down
@@ -112,7 +113,8 @@ import {
 	driveItemLinkStatusQueryKey,
 	driveListingQueryKey,
 	driveListingQueryOptions,
-	driveNamesQueryKey
+	driveNamesQueryKey,
+	type DriveItemLinkStatus
 } from "@/features/drive/queries/drive"
 import {
 	createLink,
@@ -125,6 +127,7 @@ import {
 	moveItems,
 	patchFavoritesListing,
 	renameItem,
+	renameItems,
 	restoreItems,
 	restoreVersion,
 	setColor,
@@ -253,6 +256,10 @@ function sdkDto(kind: string): ErrorDTO {
 	return { species: "sdk", kind, message: `${kind} message`, label: `${kind} label` }
 }
 
+function linkNotFoundDto(): ErrorDTO {
+	return { ...sdkDto("Server"), serverCode: "public_link_not_found" }
+}
+
 function driveListing(uuid: string | null) {
 	return driveListingQueryKey({ variant: "drive", uuid })
 }
@@ -268,6 +275,33 @@ function favoritesListing() {
 function linksListing() {
 	return driveListingQueryKey({ variant: "links", uuid: null })
 }
+
+describe("renameItems", () => {
+	it("writes a listing once for all of its renamed items", async () => {
+		const uuids = [testUuid("a"), testUuid("b"), testUuid("c")]
+		const items = uuids.map(uuid => dirItem({ uuid }))
+		testQueryClient.setQueryData(driveListing(OTHER_PARENT_UUID), items)
+		renameDirectory.mockImplementation((dir: Dir, name: string) =>
+			Promise.resolve({ ...dir, meta: { type: "decoded" as const, data: { name } } })
+		)
+		let writes = 0
+		onTestFinished(
+			testQueryClient.getQueryCache().subscribe(event => {
+				if (event.type === "updated" && event.action.type === "success") {
+					writes++
+				}
+			})
+		)
+
+		const outcome = await renameItems(items, new Map(uuids.map((uuid, index) => [uuid, `New ${String(index)}`])))
+
+		expect(outcome.succeeded).toHaveLength(3)
+		expect(
+			testQueryClient.getQueryData<DriveItem[]>(driveListing(OTHER_PARENT_UUID))?.map(item => item.data.decryptedMeta?.name)
+		).toEqual(["New 0", "New 1", "New 2"])
+		expect(writes).toBe(1)
+	})
+})
 
 describe("renameItem", () => {
 	it("renames a directory, upserts the patched listing (root-normalized), and invalidates the names cache", async () => {
@@ -1292,6 +1326,78 @@ describe("restoreVersion", () => {
 	})
 })
 
+// A file shared out on its own, as VersionsDialog holds it: its row names itself as its parent and has no stable id.
+function sharedOutRoot(uuid: UuidStr): { row: DriveItem; file: FileItem } {
+	const { size, region, bucket, timestamp, chunks, canMakeThumbnail, meta } = mockFile()
+	const raw: SharedFile = {
+		uuid,
+		size,
+		region,
+		bucket,
+		timestamp,
+		chunks,
+		canMakeThumbnail,
+		meta,
+		sharedTag: true,
+		sharingRole: receiverRole(7, "bob@filen.io")
+	}
+	const row = narrowItem(raw)
+	const base = asDirectoryOrFile(row)
+
+	if (base.type !== "file") {
+		throw new Error("expected a file arm")
+	}
+
+	return { row, file: base }
+}
+
+describe("versions of a file shared out on its own", () => {
+	const sharedOutListing = driveListingQueryKey({ variant: "sharedOut", uuid: null })
+
+	it("restoring one patches the directory the file is in, and the Shared by me root reads again without the old uuid", async () => {
+		seedRootUuid()
+		const { row, file } = sharedOutRoot(testUuid("old"))
+		const own = fileItem({ uuid: testUuid("old") })
+		testQueryClient.setQueryData(sharedOutListing, [row])
+		testQueryClient.setQueryData(driveListing(OTHER_PARENT_UUID), [own])
+		restoreFileVersionOp.mockResolvedValueOnce(mockFile({ uuid: testUuid("new") }))
+
+		expect((await restoreVersion(file, mockVersion())).status).toBe("success")
+
+		expect(testQueryClient.getQueryData<DriveItem[]>(driveListing(OTHER_PARENT_UUID))?.map(i => i.data.uuid)).toEqual([testUuid("new")])
+		expect(testQueryClient.getQueryData(sharedOutListing)).toEqual([])
+		expect(testQueryClient.getQueryState(sharedOutListing)?.isInvalidated).toBe(true)
+	})
+
+	it("refuses to delete the version a cached listing holds as the file itself", async () => {
+		const { file } = sharedOutRoot(testUuid("old"))
+		testQueryClient.setQueryData(driveListing(OTHER_PARENT_UUID), [fileItem({ uuid: testUuid("saved-since") })])
+		deleteFileVersionOp.mockResolvedValue(undefined)
+
+		expect((await deleteVersion(file, mockVersion({ uuid: testUuid("saved-since") }))).status).toBe("error")
+		expect(deleteFileVersionOp).not.toHaveBeenCalled()
+		expect((await deleteVersion(file, mockVersion())).status).toBe("success")
+	})
+
+	// Its row names the shared-out directory, whose own drive listing may never have been read.
+	it("refuses the same for a file inside a shared-out directory", async () => {
+		const role = receiverRole(7, "bob@filen.io")
+		const nested = asDirectoryOrFile(narrowItem({ ...mockFile({ uuid: testUuid("old") }), sharingRole: role }))
+		if (nested.type !== "file") {
+			throw new Error("expected a file arm")
+		}
+		seedRootUuid()
+		testQueryClient.setQueryData(driveListingQueryKey({ variant: "sharedOut", uuid: OTHER_PARENT_UUID }), [
+			narrowItem({ ...mockFile({ uuid: testUuid("saved-since") }), sharingRole: role })
+		])
+		deleteFileVersionOp.mockResolvedValue(undefined)
+
+		expect((await deleteVersion(nested, mockVersion({ uuid: testUuid("saved-since") }))).status).toBe("error")
+		expect(deleteFileVersionOp).not.toHaveBeenCalled()
+		expect((await deleteVersion(nested, mockVersion())).status).toBe("success")
+	})
+})
+
 describe("deleteVersion", () => {
 	it("calls deleteFileVersionOp with only the version, and leaves every listing untouched", async () => {
 		const file = fileItem({ uuid: testUuid("f"), parent: OTHER_PARENT_UUID })
@@ -1493,46 +1599,185 @@ describe("createLink", () => {
 })
 
 describe("updateLink", () => {
-	it("directory: calls updateDirectoryLink with the merged status and patches the cache", async () => {
+	it("directory: writes the edits onto the link as it now is, a password set elsewhere included", async () => {
 		const dir = dirItem({ uuid: testUuid("a") })
-		const merged = mockDirLink({ expiration: "7d" })
-		updateDirectoryLink.mockResolvedValueOnce(merged)
+		const current = mockDirLink({ password: { type: "hashed", data: "hash" }, enableDownload: false })
+		const written = { ...current, expiration: "never" as const, enableDownload: true }
+		getDirectoryLinkStatus.mockResolvedValueOnce(current)
+		updateDirectoryLink.mockResolvedValueOnce(written)
 
-		const outcome = await updateLink(dir, { type: "directory", status: merged })
+		const outcome = await updateLink(dir, { type: "directory", status: mockDirLink() }, { downloadEnabled: true })
 
-		expect(outcome).toEqual({ status: "success", link: { type: "directory", status: merged } })
-		expect(updateDirectoryLink).toHaveBeenCalledExactlyOnceWith(dir.data, merged)
-		expect(testQueryClient.getQueryData(driveItemLinkStatusQueryKey(testUuid("a")))).toEqual({ type: "directory", status: merged })
+		expect(outcome).toEqual({ status: "success", link: { type: "directory", status: written } })
+		expect(updateDirectoryLink).toHaveBeenCalledExactlyOnceWith(dir.data, written)
+		expect(getDirectoryLinkStatus).toHaveBeenCalledOnce()
+		expect(testQueryClient.getQueryData(driveItemLinkStatusQueryKey(testUuid("a")))).toEqual({ type: "directory", status: written })
 	})
 
-	it("file: calls updateFileLink, not updateDirectoryLink", async () => {
+	it("file: writes the edits onto the link as it now is, not updateDirectoryLink", async () => {
 		const file = fileItem({ uuid: testUuid("f") })
-		const merged = mockFileLink({ downloadable: false })
-		updateFileLink.mockResolvedValueOnce(merged)
+		const current = mockFileLink({ password: { type: "hashed", data: "hash" } })
+		const written = { ...current, downloadable: false }
+		getFileLinkStatus.mockResolvedValueOnce(current)
+		updateFileLink.mockResolvedValueOnce(written)
 
-		const outcome = await updateLink(file, { type: "file", status: merged })
+		const outcome = await updateLink(file, { type: "file", status: mockFileLink() }, { downloadEnabled: false })
 
-		expect(outcome).toEqual({ status: "success", link: { type: "file", status: merged } })
-		expect(updateFileLink).toHaveBeenCalledExactlyOnceWith(file.data, merged)
+		expect(outcome).toEqual({ status: "success", link: { type: "file", status: written } })
+		expect(updateFileLink).toHaveBeenCalledExactlyOnceWith(file.data, written)
 		expect(updateDirectoryLink).not.toHaveBeenCalled()
+	})
+
+	it.each(["directory", "file"] as const)("%s: a link disabled elsewhere is not published again", async type => {
+		const item = type === "directory" ? dirItem({ uuid: testUuid("a") }) : fileItem({ uuid: testUuid("a") })
+		const held: DriveItemLinkStatus =
+			type === "directory" ? { type: "directory", status: mockDirLink() } : { type: "file", status: mockFileLink() }
+		const key = driveItemLinkStatusQueryKey(testUuid("a"))
+		testQueryClient.setQueryData(key, held)
+		testQueryClient.setQueryData(linksListing(), [item])
+		getDirectoryLinkStatus.mockResolvedValue(undefined)
+		getFileLinkStatus.mockResolvedValue(undefined)
+
+		expect(await updateLink(item, held, { expiration: "1d" })).toEqual({ status: "gone" })
+		expect(updateDirectoryLink).not.toHaveBeenCalled()
+		expect(updateFileLink).not.toHaveBeenCalled()
+		expect(testQueryClient.getQueryData(key)).toBeNull()
+		expect(testQueryClient.getQueryData(linksListing())).toEqual([])
+	})
+
+	it("file: leaves a link that took the held one's place alone, and shows it", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const current = mockFileLink({ linkUuid: testUuid("other-link") })
+		getFileLinkStatus.mockResolvedValueOnce(current)
+
+		expect(await updateLink(file, { type: "file", status: mockFileLink() }, { expiration: "1d" })).toEqual({ status: "replaced" })
+		expect(updateFileLink).not.toHaveBeenCalled()
+		expect(testQueryClient.getQueryData(driveItemLinkStatusQueryKey(testUuid("f")))).toEqual({ type: "file", status: current })
+	})
+
+	it("reads the expiry the server set for a changed expiration, which the write doesn't return", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const current = mockFileLink({ expiration: "1h", expiresAt: 1n })
+		const fresh = mockFileLink({ expiration: "30d", expiresAt: 30n })
+		getFileLinkStatus.mockResolvedValueOnce(current).mockResolvedValueOnce(fresh)
+		updateFileLink.mockImplementationOnce((_file: File, link: FilePublicLink) => Promise.resolve(link))
+
+		const outcome = await updateLink(file, { type: "file", status: current }, { expiration: "30d" })
+
+		expect(updateFileLink.mock.calls[0]?.[1]).toEqual(mockFileLink({ expiration: "30d" }))
+		expect(outcome).toEqual({ status: "success", link: { type: "file", status: fresh } })
+		expect(testQueryClient.getQueryData(driveItemLinkStatusQueryKey(testUuid("f")))).toEqual({ type: "file", status: fresh })
+	})
+
+	it("shows no expiry, rather than a failure, when reading it fails", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const current = mockFileLink({ expiration: "1h", expiresAt: 1n })
+		const written = mockFileLink({ expiration: "30d" })
+		const key = driveItemLinkStatusQueryKey(testUuid("f"))
+		getFileLinkStatus.mockResolvedValueOnce(current).mockRejectedValueOnce(sdkDto("Reqwest"))
+		updateFileLink.mockImplementationOnce((_file: File, link: FilePublicLink) => Promise.resolve(link))
+
+		const outcome = await updateLink(file, { type: "file", status: current }, { expiration: "30d" })
+
+		expect(outcome).toEqual({ status: "success", link: { type: "file", status: written } })
+		expect(testQueryClient.getQueryState(key)).toMatchObject({ status: "success", data: { type: "file", status: written } })
+	})
+
+	it("reads no expiry again for an edit that keeps it, nor for a link that never expires", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const current = mockFileLink({ expiration: "1h", expiresAt: 1n })
+		getFileLinkStatus.mockResolvedValue(current)
+		updateFileLink.mockImplementation((_file: File, link: FilePublicLink) => Promise.resolve(link))
+
+		await updateLink(file, { type: "file", status: current }, { downloadEnabled: false })
+		await updateLink(file, { type: "file", status: current }, { expiration: "never" })
+
+		expect(getFileLinkStatus).toHaveBeenCalledTimes(2)
+	})
+
+	// The server's link lookup finds no expired link, so its status can't be read any more, only written.
+	it("directory: a link that expired since it was read is renewed as it was held", async () => {
+		const dir = dirItem({ uuid: testUuid("a") })
+		const held = mockDirLink({ expiration: "1h", expiresAt: 1n })
+		const renewed = mockDirLink({ expiration: "30d", expiresAt: 30n })
+		getDirectoryLinkStatus.mockRejectedValueOnce(linkNotFoundDto()).mockResolvedValueOnce(renewed)
+		updateDirectoryLink.mockImplementationOnce((_dir: Dir, link: DirPublicLinkRW) => Promise.resolve(link))
+
+		const outcome = await updateLink(dir, { type: "directory", status: held }, { expiration: "30d" })
+
+		expect(updateDirectoryLink).toHaveBeenCalledExactlyOnceWith(dir.data, mockDirLink({ expiration: "30d" }))
+		expect(outcome).toEqual({ status: "success", link: { type: "directory", status: renewed } })
+	})
+
+	it("file: a link that expired since it was read is renewed as it was held", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const held = mockFileLink({ expiration: "1h", expiresAt: 1n })
+		const renewed = mockFileLink({ expiration: "30d", expiresAt: 30n })
+		getFileLinkStatus.mockRejectedValueOnce(linkNotFoundDto()).mockResolvedValueOnce(renewed)
+		updateFileLink.mockImplementationOnce((_file: File, link: FilePublicLink) => Promise.resolve(link))
+
+		const outcome = await updateLink(file, { type: "file", status: held }, { expiration: "30d" })
+
+		expect(updateFileLink).toHaveBeenCalledExactlyOnceWith(file.data, mockFileLink({ expiration: "30d" }))
+		expect(outcome).toEqual({ status: "success", link: { type: "file", status: renewed } })
+	})
+
+	it("writes nothing from the held status when the link hasn't expired, or the read failed for another reason", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const live = mockFileLink({ expiration: "1h", expiresAt: BigInt(Date.now() + 60_000) })
+		const expired = mockFileLink({ expiration: "1h", expiresAt: 1n })
+		getFileLinkStatus.mockRejectedValueOnce(linkNotFoundDto()).mockRejectedValueOnce(sdkDto("Reqwest"))
+
+		expect((await updateLink(file, { type: "file", status: live }, { expiration: "30d" })).status).toBe("error")
+		expect((await updateLink(file, { type: "file", status: expired }, { expiration: "30d" })).status).toBe("error")
+		expect(updateFileLink).not.toHaveBeenCalled()
+	})
+
+	it("a status read still under way when the write lands doesn't undo it", async () => {
+		const file = fileItem({ uuid: testUuid("f") })
+		const current = mockFileLink()
+		const key = driveItemLinkStatusQueryKey(testUuid("f"))
+		let landLate = (_status: unknown): void => undefined
+		testQueryClient.setQueryData(key, { type: "file", status: current })
+		const late = testQueryClient.query({
+			queryKey: key,
+			queryFn: () =>
+				new Promise(resolve => {
+					landLate = resolve
+				}),
+			staleTime: 0
+		})
+		getFileLinkStatus.mockResolvedValueOnce(current)
+		updateFileLink.mockImplementationOnce((_file: File, link: FilePublicLink) => Promise.resolve(link))
+
+		await updateLink(file, { type: "file", status: current }, { downloadEnabled: false })
+		landLate({ type: "file", status: current })
+		await late
+
+		expect(testQueryClient.getQueryData(key)).toEqual({ type: "file", status: { ...current, downloadable: false } })
 	})
 
 	it("an item/link type mismatch is refused as an error without calling either worker op", async () => {
 		const dir = dirItem({ uuid: testUuid("a") })
 
-		const outcome = await updateLink(dir, { type: "file", status: mockFileLink() })
+		const outcome = await updateLink(dir, { type: "file", status: mockFileLink() }, {})
 
 		expect(outcome.status).toBe("error")
 		expect(updateDirectoryLink).not.toHaveBeenCalled()
 		expect(updateFileLink).not.toHaveBeenCalled()
 	})
 
-	it("returns an error outcome without patching the cache on rejection", async () => {
+	it.each(["read", "write"])("returns an error outcome without patching the cache when the %s is rejected", async step => {
 		const dir = dirItem({ uuid: testUuid("a") })
 		const dto = sdkDto("NotFound")
-		updateDirectoryLink.mockRejectedValueOnce(dto)
+		if (step === "read") {
+			getDirectoryLinkStatus.mockRejectedValueOnce(dto)
+		} else {
+			getDirectoryLinkStatus.mockResolvedValueOnce(mockDirLink())
+			updateDirectoryLink.mockRejectedValueOnce(dto)
+		}
 
-		const outcome = await updateLink(dir, { type: "directory", status: mockDirLink() })
+		const outcome = await updateLink(dir, { type: "directory", status: mockDirLink() }, {})
 
 		expect(outcome).toEqual({ status: "error", dto })
 		expect(testQueryClient.getQueryData(driveItemLinkStatusQueryKey(testUuid("a")))).toBeUndefined()

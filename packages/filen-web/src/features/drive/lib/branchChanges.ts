@@ -1,5 +1,6 @@
 import { type ParentLookup } from "@filen/shared"
 import { type DriveVariant } from "@/features/drive/lib/preferences"
+import { flushListingCreates } from "@/features/drive/queries/drive"
 import { createListenerSet } from "@/lib/listenerSet"
 
 // A directory that left its place: moved (here, from the sidebar tree, or on another device) or trashed.
@@ -53,6 +54,10 @@ export function reroutedPath(path: readonly string[], change: BranchChange, read
 	if (change.type === "trashed") {
 		return path.slice(0, index)
 	}
+
+	// The route is worked out once, and the page it opens checks its chain against the same listings: the move itself and
+	// the changes before it land first.
+	flushListingCreates()
 
 	const parentChain = change.parentUuid === null ? [] : ownChain(change.parentUuid, readParents())
 	const next = [...(parentChain ?? []), ...path.slice(index)]

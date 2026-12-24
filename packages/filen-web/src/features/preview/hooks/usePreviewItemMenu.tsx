@@ -1,11 +1,12 @@
 import { useState, type ReactNode, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import type { DriveItem } from "@/features/drive/lib/item"
+import { withFavorited, withNameOf, type DriveItem } from "@/features/drive/lib/item"
 import type { DriveVariant } from "@/features/drive/lib/preferences"
 import { renameItem, trashItems, deleteItemsPermanently, disableLinks } from "@/features/drive/lib/actions"
 import { unshareItems } from "@/features/drive/lib/share/actions"
 import { DRIVE_DELETE_PERMANENTLY, DRIVE_DISABLE_LINK, DRIVE_TRASH, DRIVE_UNSHARE, driveActivity } from "@/features/drive/lib/activity"
+import { stillInTrash } from "@/features/drive/lib/stillInTrash"
 import type { ParentNaming } from "@/features/drive/lib/archiveTargets"
 import type { DriveActionDialogKind } from "@/features/drive/lib/selectionActions"
 import { MoveTargetDialog } from "@/features/drive/components/moveTargetDialog"
@@ -33,10 +34,10 @@ async function asOwnRemoval<T>(
 	}
 }
 
+// The secondary dialog an entry opened, on the slot (frozen uuid) it was opened for.
 interface MenuDialog {
 	kind: DriveActionDialogKind
-	// The frozen uuid of the slot it was opened on.
-	slot: string | undefined
+	frozenUuid: string
 	// Where its destination picker (move, copy, extract to) opens: the tree menu level whose More… opened it.
 	startPath: readonly string[] | undefined
 }
@@ -81,26 +82,39 @@ export function usePreviewItemMenu({
 	// overlay, Open as text only to a surface that opens items (this header menu has its item open already), and
 	// the restore dialog only for several items.
 	const [menuDialog, setMenuDialog] = useState<MenuDialog | null>(null)
-	const [menuPending, setMenuPending] = useState(false)
-	// The header item menu's dropdown. A save closes it and holds it shut (its trigger disabled, as its keys are):
-	// the save writes by the item it read, so a rename, move or trash meanwhile would see the upload re-create the file.
-	const [menuOpen, setMenuOpen] = useState(false)
+	// The slot whose own confirmed run (rename, unshare, link removal, delete) is under way.
+	const [pendingUuid, setPendingUuid] = useState<string | null>(null)
+	// The slot the header item menu's dropdown is open on. A save closes it and holds it shut (its trigger disabled, as
+	// its keys are): the save writes by the item it read, so a rename, move or trash meanwhile would see the upload
+	// re-create the file.
+	const [menuOpenUuid, setMenuOpenUuid] = useState<string | null>(null)
+	const shownUuid = rawDriveItem?.data.uuid ?? null
+	const menuDialogKind = menuDialog?.kind ?? null
+	const menuPending = pendingUuid !== null && pendingUuid === shownUuid
+	const menuOpen = menuOpenUuid !== null
 
-	if (saving && menuOpen) {
-		setMenuOpen(false)
-	}
-
-	const slot = rawDriveItem?.data.uuid
-
-	// Its slot left the pager (a trash still running as it opened, or a removal elsewhere): it would act on the file now
-	// in its place. A confirmed run settles first and closes its own.
-	if (menuDialog !== null && !menuPending && menuDialog.slot !== slot) {
+	// Both close with their slot. A change made elsewhere (a trash, move, delete or restore) can put the neighbour on
+	// screen under them, and what was asked about the file that left must never run on it.
+	if (menuDialog !== null && menuDialog.frozenUuid !== shownUuid) {
 		setMenuDialog(null)
 	}
 
-	// The dialog this render shows, never one opened since (a run of a dialog already gone settles late).
+	if (menuOpenUuid !== null && (saving || menuOpenUuid !== shownUuid)) {
+		setMenuOpenUuid(null)
+	}
+
+	function setMenuOpen(open: boolean): void {
+		setMenuOpenUuid(open ? shownUuid : null)
+	}
+
+	// Closes the dialog of the slot this render showed: a run that settles after that slot left finds the dialog gone,
+	// or another slot's, which stays.
 	function closeMenuDialog(): void {
-		setMenuDialog(open => (open === menuDialog ? null : open))
+		setMenuDialog(prev => (prev?.frozenUuid === shownUuid ? null : prev))
+	}
+
+	function endPending(): void {
+		setPendingUuid(prev => (prev === shownUuid ? null : prev))
 	}
 
 	// Header item-menu action handlers — every one below only ever runs against `driveItem`/`rawDriveItem`
@@ -115,24 +129,25 @@ export function usePreviewItemMenu({
 			return
 		}
 
-		setMenuPending(true)
+		setPendingUuid(shownUuid)
 		const outcome = await renameItem(driveItem, value.trim())
-		setMenuPending(false)
+		endPending()
 
 		if (outcome.status === "error") {
 			toast.error(errorLabel(outcome.dto))
 			return
 		}
 
-		commitSaved(rawDriveItem.data.uuid, outcome.item)
+		// Onto the row, not in its place: a shared row's result is the plain own file, without its share.
+		commitSaved(rawDriveItem.data.uuid, withNameOf(driveItem, outcome.item))
 		closeMenuDialog()
 	}
 
 	// The menu's confirm dialog shows the run, so only its result toasts.
 	async function runMenuActivity(spec: BulkActivitySpec<DriveItem>): Promise<void> {
-		setMenuPending(true)
+		setPendingUuid(shownUuid)
 		await runBulkActivity({ ...spec, showRunning: false })
-		setMenuPending(false)
+		endPending()
 		closeMenuDialog()
 	}
 
@@ -199,11 +214,11 @@ export function usePreviewItemMenu({
 	// PreviewOverlayProps' own doc comment on onFavoriteToggled for why a photos-opened overlay needs it
 	// and a drive-opened one doesn't.
 	function handleMenuFavoriteToggled(item: DriveItem): void {
-		if (rawDriveItem === undefined) {
+		if (driveItem === undefined || rawDriveItem === undefined) {
 			return
 		}
 
-		commitSaved(rawDriveItem.data.uuid, item)
+		commitSaved(rawDriveItem.data.uuid, withFavorited(driveItem, item.data.favorited))
 		onFavoriteToggled?.(item)
 	}
 
@@ -325,6 +340,12 @@ export function usePreviewItemMenu({
 							}
 						}}
 						onConfirm={() => {
+							if (stillInTrash([driveItem], variant).length === 0) {
+								closeMenuDialog()
+
+								return
+							}
+
 							void removeCurrentItem(deleteItemsPermanently, DRIVE_DELETE_PERMANENTLY)
 						}}
 					/>
@@ -353,11 +374,13 @@ export function usePreviewItemMenu({
 			return
 		}
 
-		setMenuDialog({ kind, slot, startPath })
+		if (shownUuid !== null) {
+			setMenuDialog({ kind, frozenUuid: shownUuid, startPath })
+		}
 	}
 
 	return {
-		menuDialogKind: menuDialog?.kind ?? null,
+		menuDialogKind,
 		openMenuDialog,
 		menuOpen,
 		setMenuOpen,

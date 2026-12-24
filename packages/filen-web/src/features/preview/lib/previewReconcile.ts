@@ -48,6 +48,32 @@ export const subscribePreviewReconcile = listeners.subscribe
 
 const emit = listeners.emit
 
+// What was emitted while the listing changes of the same socket events still wait to land (queries/drive.ts).
+let unlanded: PreviewReconcileEvent[] = []
+
+// Runs one socket event's handler, keeping what it emits until `onceLanded` runs its callback.
+export function keepPreviewEventsUntil(onceLanded: (landed: () => void) => void, run: () => void): void {
+	const unsubscribe = listeners.subscribe(event => {
+		unlanded.push(event)
+	})
+
+	try {
+		run()
+	} finally {
+		unsubscribe()
+		onceLanded(() => {
+			unlanded = []
+		})
+	}
+}
+
+// For a preview that just opened: its rows came from listings the kept events have not reached.
+export function replayUnlandedPreviewEvents(): void {
+	for (const event of [...unlanded]) {
+		emit(event)
+	}
+}
+
 export function emitPreviewItemRemoved(uuid: string): void {
 	emit({ type: "removed", uuid })
 }

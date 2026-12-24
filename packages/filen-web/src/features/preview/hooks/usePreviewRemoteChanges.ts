@@ -25,7 +25,12 @@ import {
 	normalizeParentUuid,
 	type DriveListingParams
 } from "@/features/drive/queries/drive"
-import { emitPreviewFileMetaChanged, subscribePreviewReconcile, type PreviewReconcileEvent } from "@/features/preview/lib/previewReconcile"
+import {
+	emitPreviewFileMetaChanged,
+	replayUnlandedPreviewEvents,
+	subscribePreviewReconcile,
+	type PreviewReconcileEvent
+} from "@/features/preview/lib/previewReconcile"
 import type { FileMeta } from "@filen/sdk-rs"
 import { isRevisionOf, settleHeldAcrossSaves, type PreviewRevision } from "@/features/preview/lib/remoteChange.logic"
 import { usePreviewCacheScope } from "@/features/preview/lib/accessMode"
@@ -808,6 +813,8 @@ export function usePreviewRemoteChanges({
 				showAsked(ctx, asked)
 			}
 		})
+
+		replayUnlandedPreviewEvents()
 
 		return () => {
 			unsubscribe()

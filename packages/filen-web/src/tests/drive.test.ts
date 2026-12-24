@@ -118,6 +118,7 @@ import {
 	flatListingQueryUpdate,
 	flushListingCreates,
 	batchListingPatches,
+	batchSocketEventPatches,
 	isDriveListingCurrent,
 	itemInfoQueryKey,
 	itemPathQueryKey,
@@ -311,17 +312,21 @@ describe("directoryNameScope", () => {
 })
 
 // A three-level chain a/b/c: each listing holds the next directory, exactly what a click-through
-// leaves in the cache.
-function seedOwnedChain(a: UuidStr, b: UuidStr, c: UuidStr): void {
-	testQueryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: null }), [
-		narrowItem(mockDir({ uuid: a, meta: { type: "decoded", data: { name: "A" } } }))
-	])
-	testQueryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: a }), [
-		narrowItem(mockDir({ uuid: b, parent: a, meta: { type: "decoded", data: { name: "B" } } }))
-	])
-	testQueryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: b }), [
-		narrowItem(mockDir({ uuid: c, parent: b, meta: { type: "decoded", data: { name: "C" } } }))
-	])
+// leaves in the cache: read under the live socket, so every event since has reached its rows.
+async function seedOwnedChain(a: UuidStr, b: UuidStr, c: UuidStr): Promise<void> {
+	socketAuthenticated()
+
+	for (const [parent, uuid, name] of [
+		[null, a, "A"],
+		[a, b, "B"],
+		[b, c, "C"]
+	] as const) {
+		listDirectory.mockResolvedValueOnce({ dirs: [mockDir({ uuid, meta: { type: "decoded", data: { name } } })], files: [] })
+
+		await testQueryClient.query(driveListingQueryOptions("drive", parent))
+	}
+
+	vi.clearAllMocks()
 }
 
 // The same chain reached through Shared with me, built by the real fetchSharedListing so the cached
@@ -353,9 +358,9 @@ async function seedSharedInChain(a: UuidStr, b: UuidStr, c: UuidStr): Promise<vo
 }
 
 describe("cachedDirectoryName", () => {
-	it("reads a directory's decrypted name off any cached listing", () => {
+	it("reads a directory's decrypted name off any cached listing", async () => {
 		const [a, b, c] = [testUuid("a"), testUuid("b"), testUuid("c")]
-		seedOwnedChain(a, b, c)
+		await seedOwnedChain(a, b, c)
 
 		expect(cachedDirectoryName(c)).toBe("C")
 	})
@@ -377,7 +382,7 @@ describe("cachedDirectoryName", () => {
 describe("fetchDirectoryName", () => {
 	it("owned click-through: every crumb resolves from cached listings with no worker call", async () => {
 		const [a, b, c] = [testUuid("a"), testUuid("b"), testUuid("c")]
-		seedOwnedChain(a, b, c)
+		await seedOwnedChain(a, b, c)
 
 		const names = await Promise.all([
 			fetchDirectoryName("drive", [a]),
@@ -388,6 +393,33 @@ describe("fetchDirectoryName", () => {
 		expect(names).toEqual(["A", "B", "C"])
 		expect(resolveDirectoryName).not.toHaveBeenCalled()
 		expect(listDirectory).not.toHaveBeenCalled()
+	})
+
+	// Restored from disk or left stale by a socket drop, a row may predate a rename made elsewhere.
+	it("a name only an outdated listing holds is asked for, and stands in where the worker has none", async () => {
+		const dir = testUuid("renamed")
+		const outdated = narrowItem(mockDir({ uuid: dir, meta: { type: "decoded", data: { name: "Old" } } }))
+		testQueryClient.setQueryData(driveListingQueryKey({ variant: "drive", uuid: "restored" }), [outdated])
+
+		resolveDirectoryName.mockResolvedValueOnce("New")
+		await expect(fetchDirectoryName("drive", [dir])).resolves.toBe("New")
+
+		resolveDirectoryName.mockResolvedValueOnce(null)
+		await expect(fetchDirectoryName("drive", [dir])).resolves.toBe("Old")
+
+		resolveDirectoryName.mockRejectedValueOnce(new Error("network"))
+		await expect(fetchDirectoryName("drive", [dir])).resolves.toBe("Old")
+	})
+
+	it("looks past an outdated listing, cached first, for the current one holding the name", async () => {
+		const [a, b, c] = [testUuid("a"), testUuid("b"), testUuid("c")]
+		testQueryClient.setQueryData(driveListingQueryKey({ variant: "favorites", uuid: null }), [
+			narrowItem(mockDir({ uuid: c, meta: { type: "decoded", data: { name: "Old C" } } }))
+		])
+		await seedOwnedChain(a, b, c)
+
+		await expect(fetchDirectoryName("drive", [a, b, c])).resolves.toBe("C")
+		expect(resolveDirectoryName).not.toHaveBeenCalled()
 	})
 
 	it("shared-in click-through: every crumb resolves from cached shared listings with no worker call", async () => {
@@ -435,7 +467,7 @@ describe("fetchDirectoryName", () => {
 
 	it("a partially warm path only asks the worker for the crumb no listing holds", async () => {
 		const [a, b, c] = [testUuid("a"), testUuid("b"), testUuid("c")]
-		seedOwnedChain(a, b, c)
+		await seedOwnedChain(a, b, c)
 		const deeper = testUuid("d")
 		resolveDirectoryName.mockResolvedValueOnce("D")
 
@@ -463,7 +495,7 @@ describe("fetchDirectoryName", () => {
 describe("destinationDirectoryName", () => {
 	it("prefers a cached listing row, which socket renames keep current", async () => {
 		const [a, b, c] = [testUuid("a"), testUuid("b"), testUuid("c")]
-		seedOwnedChain(a, b, c)
+		await seedOwnedChain(a, b, c)
 		testQueryClient.setQueryData(driveNamesQueryKey("drive", c), "Old C")
 
 		await expect(destinationDirectoryName("drive", [a, b, c])).resolves.toBe("C")
@@ -1242,7 +1274,7 @@ describe("queueListingCreate", () => {
 		vi.advanceTimersByTime(LISTING_CREATE_FLUSH_MS)
 
 		expect(write).toHaveBeenCalledOnce()
-		expect(uuids("parent")).toEqual([a.data.uuid, b.data.uuid])
+		expect(uuids("parent")?.sort()).toEqual([a.data.uuid, b.data.uuid].sort())
 	})
 
 	it("replaces a same-name row the way a single upsert does", () => {
@@ -1392,6 +1424,15 @@ describe("findOwnedListingItem", () => {
 		queueListingCreate("parent", narrowItem(mockDir({ uuid: wanted })))
 
 		expect(findOwnedListingItem(wanted)?.item.data.uuid).toBe(wanted)
+	})
+
+	it("lands the queue only for a row it names", () => {
+		const key = driveListingQueryKey({ variant: "drive", uuid: "parent" })
+		testQueryClient.setQueryData(key, [narrowItem(mockDir({ uuid: wanted, parent: testUuid("elsewhere") }))])
+		queueListingCreate("parent", narrowItem(mockFile({ uuid: testUuid("other") })))
+
+		expect(findOwnedListingItem(wanted)?.item.data.uuid).toBe(wanted)
+		expect(testQueryClient.getQueryData(key)).toHaveLength(1)
 	})
 
 	it("a flat listing marked stale, before or during its read, stops counting as current until a clean read", async () => {
@@ -1644,6 +1685,121 @@ describe("batchListingPatches", () => {
 		})
 
 		expect(testQueryClient.getQueryData(drive)).toEqual([])
+	})
+})
+
+describe("batchSocketEventPatches", () => {
+	const key = driveListingQueryKey({ variant: "drive", uuid: "parent" })
+
+	function seed(...labels: string[]): DriveItem[] {
+		const rows = labels.map(label => narrowItem(mockFile({ uuid: testUuid(label) })))
+
+		testQueryClient.setQueryData(key, rows)
+
+		return rows
+	}
+
+	function remove(row: DriveItem | undefined): void {
+		batchSocketEventPatches(() => {
+			driveListingQueryUpdateGlobal({ type: "remove", uuid: row?.data.uuid ?? "" })
+		})
+	}
+
+	it("lands the first event at once, and a burst's others once per window until one brings nothing", () => {
+		vi.useFakeTimers()
+
+		const rows = seed("a", "b", "c", "d", "e")
+		const write = vi.spyOn(testQueryClient, "setQueryData")
+
+		remove(rows[0])
+		expect(testQueryClient.getQueryData(key)).toEqual(rows.slice(1))
+
+		remove(rows[1])
+		remove(rows[2])
+		expect(write).toHaveBeenCalledOnce()
+
+		vi.advanceTimersByTime(LISTING_CREATE_FLUSH_MS)
+		expect(testQueryClient.getQueryData(key)).toEqual(rows.slice(3))
+
+		remove(rows[3])
+		expect(write).toHaveBeenCalledTimes(2)
+
+		vi.advanceTimersByTime(LISTING_CREATE_FLUSH_MS * 2)
+		expect(testQueryClient.getQueryData(key)).toEqual(rows.slice(4))
+
+		remove(rows[4])
+		expect(testQueryClient.getQueryData(key)).toEqual([])
+		expect(write).toHaveBeenCalledTimes(4)
+	})
+
+	it("lands what waits ahead of this client's own next patch, which never waits", () => {
+		const rows = seed("a", "b", "c")
+
+		remove(rows[0])
+		remove(rows[1])
+		driveListingQueryUpdateGlobal({ type: "remove", uuid: rows[2]?.data.uuid ?? "" })
+
+		expect(testQueryClient.getQueryData(key)).toEqual([])
+	})
+
+	it("keeps a listing stale when a read began and settled before a patch that marked it landed", async () => {
+		socketAuthenticated()
+		seed("a", "b")
+		batchSocketEventPatches(() => {
+			driveListingQueryUpdateGlobal({ type: "remove", uuid: testUuid("a") })
+		})
+
+		batchSocketEventPatches(() => {
+			driveListingQueryUpdate("parent", { type: "upsert", items: [narrowItem(mockDir())] })
+			markDriveListingStale("parent")
+		})
+		listDirectory.mockResolvedValueOnce({ dirs: [mockDir({ color: "blue" })], files: [] })
+		await testQueryClient.query(driveListingQueryOptions("drive", "parent"))
+
+		expect(isDriveListingCurrent("parent")).toBe(true)
+
+		flushListingCreates()
+
+		expect(isDriveListingCurrent("parent")).toBe(false)
+	})
+})
+
+describe("structural sharing of a listing", () => {
+	const key = driveListingQueryKey({ variant: "drive", uuid: "parent" })
+
+	it("keeps every other row the same object when one is removed, on a listing nothing observes", () => {
+		const rows = ["a", "b", "c"].map(label => narrowItem(mockFile({ uuid: testUuid(label) })))
+		testQueryClient.setQueryData(key, rows)
+
+		driveListingQueryUpdateGlobal({ type: "remove", uuid: testUuid("a") })
+
+		const left = testQueryClient.getQueryData<DriveItem[]>(key)
+
+		expect(left?.[0]).toBe(rows[1])
+		expect(left?.[1]).toBe(rows[2])
+	})
+
+	it("keeps the listing itself when a read returns the same rows", () => {
+		const rows = [narrowItem(mockDir()), narrowItem(mockFile())]
+		testQueryClient.setQueryData(key, rows)
+		testQueryClient.setQueryData(key, [narrowItem(mockDir()), narrowItem(mockFile())])
+
+		expect(testQueryClient.getQueryData(key)).toBe(rows)
+	})
+
+	it("tells the rows of one item shared with several receivers apart", () => {
+		const shared = testUuid("shared")
+		const rows = [1, 2, 3].map(id =>
+			narrowItem({ ...mockSharedRootDir(shared), sharingRole: receiverRole(id, `${String(id)}@filen.io`) })
+		)
+		const root = driveListingQueryKey({ variant: "sharedOut", uuid: null })
+		testQueryClient.setQueryData(root, rows)
+		testQueryClient.setQueryData(root, rows.slice(1))
+
+		const left = testQueryClient.getQueryData<DriveItem[]>(root)
+
+		expect(left?.[0]).toBe(rows[1])
+		expect(left?.[1]).toBe(rows[2])
 	})
 })
 

@@ -10,7 +10,6 @@ import { useDriveItemLinkStatusQuery, type DriveItemLinkStatus } from "@/feature
 import { isProAccount } from "@filen/shared"
 import { useAccountQuery } from "@/queries/account"
 import {
-	buildLinkUpdate,
 	buildPublicLinkUrl,
 	readLinkForm,
 	resolveLinkHeroInfo,
@@ -148,18 +147,26 @@ export function LinkDialog({ item, onClose }: LinkDialogProps) {
 		// into the config-form branch via that query's own observer, nothing further to do here.
 	}
 
-	// Resolves whether the write landed, so a caller holding user input keeps it on failure.
+	// Resolves whether the write landed, so a caller holding user input keeps it on failure. updateLink leaves the link
+	// as it now is in the status cache, a changed one included.
 	async function handleUpdate(current: DriveItemLinkStatus, edits: LinkFormEdits): Promise<boolean> {
 		setPending(true)
-		const outcome = await updateLink(item, buildLinkUpdate(current, edits))
+		const outcome = await updateLink(item, current, edits)
 		setPending(false)
 
-		if (outcome.status === "error") {
-			toast.error(errorLabel(outcome.dto))
-			return false
+		switch (outcome.status) {
+			case "success":
+				return true
+			case "error":
+				toast.error(errorLabel(outcome.dto))
+				return false
+			case "gone":
+				toast.error(t("driveLinkGoneElsewhere"))
+				return false
+			case "replaced":
+				toast.error(t("driveLinkReplacedElsewhere"))
+				return false
 		}
-
-		return true
 	}
 
 	async function handleSavePassword(current: DriveItemLinkStatus): Promise<void> {

@@ -22,6 +22,7 @@ import {
 	cachedDirectoryTreeChildren,
 	driveListingQueryKey,
 	driveListingQueryUpdate,
+	driveListingQueryUpdateGlobal,
 	useDirectoryListingQuery,
 	useDirectoryTreeChildrenQuery,
 	useDirectoryTreeLevelsQuery
@@ -171,6 +172,31 @@ describe("useDirectoryTreeChildrenQuery shares the drive listing's cache entry",
 			expect(result.current.data?.map(child => child.name)).toEqual(["Alpha", "Beta", "Zeta"])
 		})
 		expect(listDirectory).toHaveBeenCalledTimes(1)
+	})
+})
+
+describe("a listing's row sharing beside the tree's own projection", () => {
+	it("keeps the tree readable and every other row the same object when a directory is removed", async () => {
+		const { result } = renderTreeAndListing(null)
+
+		await waitFor(() => {
+			expect(result.current.tree.data?.map(child => child.name)).toEqual(["Alpha", "Zeta"])
+			expect(result.current.listing.data).toHaveLength(3)
+		})
+
+		const before = result.current
+
+		act(() => {
+			driveListingQueryUpdateGlobal({ type: "remove", uuid: testUuid("zeta") })
+		})
+
+		await waitFor(() => {
+			expect(result.current.tree.data?.map(child => child.name)).toEqual(["Alpha"])
+		})
+		expect(result.current.tree.status).toBe("success")
+		expect(result.current.tree.data?.[0]).toBe(before.tree.data?.[0])
+		expect(result.current.listing.data?.[0]).toBe(before.listing.data?.[1])
+		expect(result.current.listing.data?.[1]).toBe(before.listing.data?.[2])
 	})
 })
 

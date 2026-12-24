@@ -1,10 +1,11 @@
-import { useQueries, useQuery, type Query, type UseQueryResult } from "@tanstack/react-query"
+import { replaceEqualDeep, useQueries, useQuery, type Query, type UseQueryResult } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
 import { createPatchedQueryWriter } from "@/queries/persistPatched"
-import { cachedQueriesWithPrefix, cachedQuery, setQueryDataKeepInvalidated } from "@/queries/patch"
+import { cachedQueriesWithPrefix, cachedQuery, invalidateCached, setQueryDataKeepInvalidated } from "@/queries/patch"
+import { shareRows } from "@/queries/shareRows"
 // Whole-statement `import type` here too — sdk.worker.ts's own top-level code pulls in
 // @filen/sdk-rs as a real value import, same elision hazard as above.
 import type { ListDirectoryTarget, ItemInfoResult } from "@/workers/sdk.worker"
@@ -42,6 +43,7 @@ import {
 	type DriveViewMode
 } from "@/features/drive/lib/preferences"
 import { type DriveSortBy } from "@/features/drive/lib/sort"
+import { driveRowKey } from "@/features/drive/lib/rowKey"
 import { getHeicUploadConvertPreference } from "@/features/drive/lib/heicUpload"
 import { useDriveRootUuidQuery } from "@/queries/driveRoot"
 
@@ -56,6 +58,25 @@ export const DRIVE_LISTING_KEY_PREFIX = ["drive", "listing"] as const
 export function driveListingQueryKey(params: DriveListingParams) {
 	return [...DRIVE_LISTING_KEY_PREFIX, params] as const
 }
+
+function isListingRows(data: unknown): data is DriveItem[] {
+	if (!Array.isArray(data)) {
+		return false
+	}
+
+	const [first] = data as object[]
+
+	return first === undefined || "data" in first
+}
+
+// Rows keep their identity whatever comes or goes around them (shareRows). query-core shares an observer's `select`
+// output through the same function, and the sidebar tree's holds no rows.
+function shareListing(prev: unknown, next: unknown): unknown {
+	return isListingRows(prev) && isListingRows(next) ? shareRows(prev, next, driveRowKey) : replaceEqualDeep(prev, next)
+}
+
+// By key prefix rather than in the query options: a listing restored at boot is patched before anything observes it.
+queryClient.setQueryDefaults(DRIVE_LISTING_KEY_PREFIX, { structuralSharing: shareListing })
 
 // Root only applies to the "drive" variant (client.root() has no equivalent for the flat listings);
 // recents/favorites/trash/links are always their own flat listing regardless of how the caller got
@@ -866,7 +887,7 @@ export function patchedListingsWritten(): boolean {
 // every listing holding one of them each time. While one runs, every patch queues with the creates, in
 // order, and lands in one write per listing per window (batchListingPatches).
 let queuedPatches: Patch[] = []
-// The rows the queued patches name, and how many edit whole listings instead. An upsert also makes way for a
+// The rows the queued patches and creates name, and how many edit whole listings instead. An upsert also makes way for a
 // same-name row, which only ever drops a duplicate.
 const queuedRowUuids = new Set<string>()
 // The rows the queued patches append to the trash and no later one removes from it: a trash echo of one of
@@ -874,6 +895,8 @@ const queuedRowUuids = new Set<string>()
 const queuedTrashAppends = new Set<string>()
 let queuedListingEdits = 0
 let listingBatches = 0
+// Run once the queued patches landed (onceListingPatchesLand).
+let queuedFollowUps: (() => void)[] = []
 
 const TRASH_LISTING: DriveListingParams = { variant: "trash", uuid: null }
 
@@ -930,7 +953,7 @@ function submitPatch(patch: Patch): void {
 
 		queuePatch(patch)
 
-		createFlushTimer ??= setTimeout(flushListingCreates, LISTING_CREATE_FLUSH_MS)
+		openFlushWindow()
 
 		return
 	}
@@ -939,15 +962,16 @@ function submitPatch(patch: Patch): void {
 	applyPatches([patch])
 }
 
-// A socket event's entry flush, which a batch skips: submitPatch already lands the creates queued before a
-// patch ahead of it, and a bulk action's own echoes would otherwise flush the batch once per item.
-export function flushListingCreatesOutsideBatch(): void {
-	if (listingBatches === 0) {
-		flushListingCreates()
+// Runs `followUp` after the patches queued so far, at once when none are.
+export function onceListingPatchesLand(followUp: () => void): void {
+	if (queuedPatches.length > 0) {
+		queuedFollowUps.push(followUp)
+	} else {
+		followUp()
 	}
 }
 
-// Whether a queued patch already appends this row to the trash: this client's own trash, not yet landed.
+// Whether a queued patch already appends this row to the trash, by a trash made here or an earlier event.
 export function queuedTrashHolds(uuid: string): boolean {
 	return queuedTrashAppends.has(uuid)
 }
@@ -962,6 +986,26 @@ export async function batchListingPatches<T>(run: () => Promise<T>): Promise<T> 
 		listingBatches--
 
 		flushListingCreates()
+	}
+}
+
+// Runs one socket event's handler with its listing patches landing together: an action on many files elsewhere sends
+// an event per file, each of which would rewrite and re-render the whole listing. With no window open they land at
+// once and open one; within a window they wait for its end.
+export function batchSocketEventPatches(run: () => void): void {
+	const waits = createFlushTimer !== undefined
+
+	listingBatches++
+
+	try {
+		run()
+	} finally {
+		listingBatches--
+
+		if (!waits && listingBatches === 0 && queuedPatches.length > 0) {
+			flushListingCreates()
+			openFlushWindow()
+		}
 	}
 }
 
@@ -998,11 +1042,25 @@ export const LISTING_CREATE_FLUSH_MS = 250
 
 // A copy or a many-file upload creates items by the thousand, each reported by the job and again by its
 // socket echo, and every splice rewrites, re-sorts and re-renders the whole parent listing. Queued per
-// parent and by uuid, they land in one write per listing per window. Every other listing patch applies
-// the queue first, so nothing it removes, moves or edits comes back after it.
+// parent and by uuid, they land in one write per listing per window. Every other listing patch lands after
+// the creates queued before it, so nothing it removes, moves or edits comes back after it.
 let queuedCreates = new Map<string | null, Map<string, DriveItem>>()
 let queuedRecents = new Map<string, DriveItem>()
 let createFlushTimer: ReturnType<typeof setTimeout> | undefined
+
+function openFlushWindow(): void {
+	createFlushTimer ??= setTimeout(closeFlushWindow, LISTING_CREATE_FLUSH_MS)
+}
+
+// Another window follows one that landed something, so a burst never writes a listing twice per window.
+function closeFlushWindow(): void {
+	createFlushTimer = undefined
+
+	if (queuedPatches.length > 0 || queuedCreates.size > 0) {
+		flushListingCreates()
+		openFlushWindow()
+	}
+}
 
 // `recent`: a new file that also joins Recents.
 export function queueListingCreate(parentUuid: string | null, item: DriveItem, options?: { recent: boolean }): void {
@@ -1014,13 +1072,16 @@ export function queueListingCreate(parentUuid: string | null, item: DriveItem, o
 		queuedCreates.set(parentUuid, byUuid)
 	}
 
+	// Last again when queued twice: of two rows sharing a name, the later one lands.
+	byUuid.delete(item.data.uuid)
 	byUuid.set(item.data.uuid, item)
+	queuedRowUuids.add(item.data.uuid)
 
 	if (options?.recent === true) {
 		queuedRecents.set(item.data.uuid, item)
 	}
 
-	createFlushTimer ??= setTimeout(flushListingCreates, LISTING_CREATE_FLUSH_MS)
+	openFlushWindow()
 }
 
 function takeQueuedCreates(): Patch[] {
@@ -1059,13 +1120,19 @@ export function flushListingCreates(): void {
 
 	// A create still queued came after every queued patch.
 	const patches = [...queuedPatches, ...takeQueuedCreates()]
+	const followUps = queuedFollowUps
 
 	queuedPatches = []
+	queuedFollowUps = []
 	queuedRowUuids.clear()
 	queuedTrashAppends.clear()
 	queuedListingEdits = 0
 
 	applyPatches(patches)
+
+	for (const followUp of followUps) {
+		followUp()
+	}
 }
 
 // Logout: the queued creates and patches, the changes kept for reads under way, which listings were read and
@@ -1080,6 +1147,7 @@ export function discardListingPatches(): void {
 	queuedCreates = new Map()
 	queuedRecents = new Map()
 	queuedPatches = []
+	queuedFollowUps = []
 	queuedRowUuids.clear()
 	queuedTrashAppends.clear()
 	queuedListingEdits = 0
@@ -1091,7 +1159,18 @@ export function discardListingPatches(): void {
 
 // For a patch that can't carry its whole change (a directory row whose colour no current listing holds):
 // the listing reads again on its next mount or focus, and a read under way, which gets the patch through
-// its replay, doesn't count as current.
+// its replay, doesn't count as current. A patch still queued may land on a read that began and settled
+// meanwhile, so the listing is marked again once it did.
+function markPatchedListingStale(params: DriveListingParams): void {
+	markListingStale(params)
+
+	if (queuedPatches.length > 0) {
+		queuedFollowUps.push(() => {
+			markListingStale(params)
+		})
+	}
+}
+
 function markListingStale(params: DriveListingParams): void {
 	const reads = listingReads.get(listingId(params.variant, params.uuid))
 
@@ -1103,12 +1182,12 @@ function markListingStale(params: DriveListingParams): void {
 }
 
 export function markDriveListingStale(uuid: string | null): void {
-	markListingStale({ variant: "drive", uuid })
+	markPatchedListingStale({ variant: "drive", uuid })
 }
 
 // A flat listing reads on every mount and focus anyway, so this only stops it counting as current.
 export function markFlatListingStale(variant: FlatListingKind): void {
-	markListingStale({ variant, uuid: null })
+	markPatchedListingStale({ variant, uuid: null })
 }
 
 // One flat listing re-read if mounted, else marked stale.
@@ -1175,10 +1254,9 @@ export function findCachedListingItem(uuid: string): DriveItem | undefined {
 // live socket and not marked stale since, so every change to the row has reached it. Otherwise as any
 // cached listing holds it, which may be outdated: a listing restored from disk, read while the socket was
 // down or left stale by a drop may have missed a change. Owned only: a shared row is never current, and
-// only an owned row can join this account's trash. Queued creates land first, so a new row is found, and so
-// do queued patches that may touch the row.
+// only an owned row can join this account's trash. The queue lands first when it creates or may touch the row.
 export function findOwnedListingItem(uuid: string): { item: DriveItem; current: boolean } | undefined {
-	if (queuedCreates.size > 0 || queuedListingEdits > 0 || queuedRowUuids.has(uuid)) {
+	if (queuedListingEdits > 0 || queuedRowUuids.has(uuid)) {
 		flushListingCreates()
 	}
 
@@ -1225,7 +1303,9 @@ export function normalizeParentUuid(parentUuid: string | null, rootUuid: string)
 // features/drive/lib/navigate.ts's splatToUuids), so only each crumb's DISPLAY NAME is resolved — no
 // getItemPath walk. The resolution path follows the route: every non-shared variant browses owned
 // directories, the two shared variants their own share tree.
-export type DirectoryNameScope = "drive" | "sharedIn" | "sharedOut"
+const DIRECTORY_NAME_SCOPES = ["drive", "sharedIn", "sharedOut"] as const
+
+export type DirectoryNameScope = (typeof DIRECTORY_NAME_SCOPES)[number]
 
 export function directoryNameScope(variant: DriveVariant): DirectoryNameScope {
 	return variant === "sharedIn" || variant === "sharedOut" ? variant : "drive"
@@ -1250,6 +1330,33 @@ export function cachedDirectoryName(uuid: string): string | undefined {
 	return item.data.decryptedMeta?.name
 }
 
+// The same, only as a current listing holds it.
+function currentDirectoryName(uuid: string): string | undefined {
+	for (const query of cachedQueriesWithPrefix(DRIVE_LISTING_KEY_PREFIX)) {
+		if (!isCurrentListing(query, (query.queryKey as ReturnType<typeof driveListingQueryKey>)[2])) {
+			continue
+		}
+
+		const row = (query.state.data as DriveItem[] | undefined)?.find(item => item.data.uuid === uuid)
+
+		if (row !== undefined && isDirectoryItem(row) && row.data.decryptedMeta !== null) {
+			return row.data.decryptedMeta.name
+		}
+	}
+
+	return undefined
+}
+
+// For a rename made elsewhere: a crumb on screen reads its name again once the listings carry the new one, any other
+// on its next mount.
+export function invalidateDirectoryName(uuid: string): void {
+	onceListingPatchesLand(() => {
+		for (const scope of DIRECTORY_NAME_SCOPES) {
+			invalidateCached(driveNamesQueryKey(scope, uuid))
+		}
+	})
+}
+
 // Every directory name the cached listings and breadcrumb entries hold, in one pass: for a caller naming
 // many directories at once, where cachedDirectoryName would scan the listings per uuid. No requests.
 export function cachedDirectoryNames(): Map<string, string> {
@@ -1263,7 +1370,7 @@ export function cachedDirectoryNames(): Map<string, string> {
 		}
 	}
 
-	// Listing rows win: socket renames patch listings, not the breadcrumb entries.
+	// Listing rows win: a rename patches them, while a breadcrumb entry nothing shows keeps the old name until read.
 	for (const query of cachedQueriesWithPrefix(DRIVE_LISTING_KEY_PREFIX)) {
 		for (const item of (query.state.data as DriveItem[] | undefined) ?? []) {
 			const name = isDirectoryItem(item) ? item.data.decryptedMeta?.name : undefined
@@ -1280,7 +1387,9 @@ export function cachedDirectoryNames(): Map<string, string> {
 // `path` is the crumb's ancestor chain, the crumb itself last. Cached listings first, so a
 // click-through never reaches the worker; otherwise one worker call, which is itself cache-first and
 // only then asks the SDK: owned lookup for an owned directory, the share walk (hinted with `path`) for
-// a shared one. null means unresolvable and renders as the raw uuid.
+// a shared one. An owned directory's name only counts from a current listing: any other (restored from disk,
+// left stale by a socket drop) may predate a rename and only answers where the worker can't. null means
+// unresolvable and renders as the raw uuid.
 export async function fetchDirectoryName(scope: DirectoryNameScope, path: readonly string[]): Promise<string | null> {
 	const uuid = path.at(-1)
 
@@ -1288,19 +1397,33 @@ export async function fetchDirectoryName(scope: DirectoryNameScope, path: readon
 		return null
 	}
 
-	const cached = cachedDirectoryName(uuid)
-
-	if (cached !== undefined) {
-		return cached
+	if (scope !== "drive") {
+		return cachedDirectoryName(uuid) ?? sdkApi.resolveDirectoryName(uuid, { variant: scope, path: [...path] })
 	}
 
-	return scope === "drive" ? sdkApi.resolveDirectoryName(uuid) : sdkApi.resolveDirectoryName(uuid, { variant: scope, path: [...path] })
+	const current = currentDirectoryName(uuid)
+
+	if (current !== undefined) {
+		return current
+	}
+
+	try {
+		return (await sdkApi.resolveDirectoryName(uuid)) ?? cachedDirectoryName(uuid) ?? null
+	} catch (e) {
+		const cached = cachedDirectoryName(uuid)
+
+		if (cached === undefined) {
+			throw e
+		}
+
+		return cached
+	}
 }
 
 // A paste destination's name, for its copy card. A directory opened by a deep link or a reveal often has
 // no cached parent listing, so its name may only be in the breadcrumb's entry, which this reads, or joins
-// while it still resolves, instead of asking again. A cached listing row still wins: socket renames patch
-// listings, not the breadcrumb.
+// while it still resolves, instead of asking again. A cached listing row still wins: a rename patches it, while
+// an entry nothing shows keeps the old name until read.
 export async function destinationDirectoryName(scope: DirectoryNameScope, path: readonly string[]): Promise<string | null> {
 	const uuid = path.at(-1)
 
@@ -1357,14 +1480,16 @@ export function combineDirectoryNames(uuids: readonly string[], results: readonl
 }
 
 // Default staleTime on purpose: a remount refetch re-reads the listings rename and socket events keep
-// current, and it costs no request while they hold the name.
+// current, and it costs no request while they hold the name. A name a cached listing holds shows meanwhile, and
+// offline, where the read waits for the network.
 export function useDirectoryNamesQuery(uuids: string[], variant: DriveVariant = "drive"): DirectoryNamesResult {
 	const scope = directoryNameScope(variant)
 
 	return useQueries({
 		queries: uuids.map((uuid, index) => ({
 			queryKey: driveNamesQueryKey(scope, uuid),
-			queryFn: () => fetchDirectoryName(scope, uuids.slice(0, index + 1))
+			queryFn: () => fetchDirectoryName(scope, uuids.slice(0, index + 1)),
+			placeholderData: () => cachedDirectoryName(uuid)
 		})),
 		combine: results => combineDirectoryNames(uuids, results)
 	})

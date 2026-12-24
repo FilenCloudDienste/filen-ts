@@ -221,6 +221,18 @@ describe("buildLinkUpdate — password resolution", () => {
 	})
 })
 
+// The server sets the expiry anew when the expiration changes and keeps it otherwise.
+describe("buildLinkUpdate — reported expiry", () => {
+	it.each([
+		["directory", dirStatus({ expiration: "1h", expiresAt: 5n })],
+		["file", fileStatus({ expiration: "1h", expiresAt: 5n })]
+	] as const)("%s: ends with a changed expiration and stays with an unchanged one", (_type, current) => {
+		expect(buildLinkUpdate(current, { expiration: "30d" }).status).not.toHaveProperty("expiresAt")
+		expect(buildLinkUpdate(current, { expiration: "1h" }).status.expiresAt).toBe(5n)
+		expect(buildLinkUpdate(current, { downloadEnabled: false }).status.expiresAt).toBe(5n)
+	})
+})
+
 describe("buildLinkUpdate — passthrough fields", () => {
 	it("directory: linkUuid, linkKey, linkKeyVersion, and salt survive an unrelated edit", () => {
 		const current = dirStatus({ linkUuid: testUuid("stable"), linkKey: "stable-key", linkKeyVersion: 3, salt: "stable-salt" })
