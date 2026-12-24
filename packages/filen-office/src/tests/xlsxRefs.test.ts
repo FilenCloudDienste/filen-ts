@@ -3,13 +3,13 @@ import { FormulaShift } from "../core/xlsx/refs/formulas"
 import { planMove } from "../core/xlsx/refs/move"
 import { pivotSource, slicerSource } from "../core/xlsx/refs/parts"
 import { encodeUtf8 } from "../core/xml/index"
-import { REF_CONSTRUCTS, planRefEdit, shiftEdges, shiftVmlAnchor, specifierColumns } from "../core/xlsx/refs/index"
+import { REF_CONSTRUCTS, planRefEdit, shiftEdges, shiftVmlAnchor, specifierColumns, type RefEdit } from "../core/xlsx/refs/index"
 import { rewriteStructured } from "../core/xlsx/refs/structured"
 import { MC, R, TYPES, X14, XM, cols, covered, edited, refused, relationship, rels, rows, sheetBody } from "./xlsxRefsFixtures"
 import { buildFixture, openWorkbook, parts, saved, type Fixture } from "./xlsxWriteFixtures"
 import { quotedSheetName } from "../core/sheet/index"
-import type { SheetCommandResult } from "../core/sheet/protocol"
-import { openFixture, savedBytes } from "./sheetSessionFixtures"
+import type { SheetCommand, SheetCommandResult } from "../core/sheet/protocol"
+import { cells, changeOf, openFixture, savedBytes, type OpenedFixture } from "./sheetSessionFixtures"
 
 // The reference catalogue: every construct that refers to cells, moved by row and column inserts and deletes and
 // by sheet deletes, renames and moves as Excel moves it, each saved through the gate and reverted to the source's
@@ -723,6 +723,138 @@ describe("tables", () => {
 
 		expect(await refused(withQuery, cols("delete", 1, 1), "queryTables")).toEqual({ reason: "structureLocked", detail: "queryTables" })
 	})
+
+	describe("deleted whole, then undone", () => {
+		const TABLE = "xl/tables/table1.xml"
+		// T1 (A3:B5) in the file, its rows, columns or cells deleted whole.
+		const inFile: Fixture = {
+			sheets: [
+				{
+					name: "Data",
+					body:
+						'<sheetData><row r="1"><c r="D1"><v>9</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>K</t></is></c><c r="B3" t="inlineStr"><is><t>V</t></is></c></row>' +
+						'<row r="4"><c r="A4"><v>1</v></c><c r="B4"><v>2</v></c></row><row r="5"><c r="A5"><v>3</v></c><c r="B5"><v>4</v></c></row></sheetData>' +
+						'<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+					rels: relationship("rId1", "table", "../tables/table1.xml")
+				}
+			],
+			parts: {
+				[TABLE]: {
+					text: tableXml("A3:B5", ['<tableColumn id="1" name="K"/>', '<tableColumn id="2" name="V"/>']),
+					type: TYPES.table
+				}
+			}
+		}
+		// The table lies at `top` when deleted.
+		const deletions = (sheet: number, top: number): SheetCommand[] => [
+			{ type: "axis.delete", sheet, axis: "rows", at: top, count: 3 },
+			{ type: "axis.delete", sheet, axis: "cols", at: 0, count: 2 },
+			{
+				type: "cells.shift",
+				sheet,
+				range: { startRow: top, startCol: 0, endRow: top + 2, endCol: 1 },
+				edit: "delete",
+				axis: "rows"
+			}
+		]
+		const run = async (opened: OpenedFixture, command: SheetCommand): Promise<void> => {
+			changeOf(await opened.session.command(command))
+		}
+		const names = async (opened: OpenedFixture): Promise<string[]> => {
+			const layout = await opened.session.layout(opened.info.sheets[0]!.id)
+
+			return (layout.extensions?.tables?.tables ?? []).map(table => table.name)
+		}
+		// The saved package before the delete, after its undo, after the redo and after another undo.
+		const undone = async (opened: OpenedFixture, command: SheetCommand): Promise<Record<string, string>> => {
+			const before = parts(await savedBytes(opened.session))
+			const [name] = await names(opened)
+
+			await run(opened, command)
+			expect(parts(await savedBytes(opened.session))[TABLE]).toBeUndefined()
+			changeOf(await opened.session.undo())
+			expect(await names(opened)).toEqual([name])
+			expect(parts(await savedBytes(opened.session))).toEqual(before)
+			changeOf(await opened.session.redo())
+			expect(parts(await savedBytes(opened.session))[TABLE]).toBeUndefined()
+			changeOf(await opened.session.undo())
+			expect(parts(await savedBytes(opened.session))).toEqual(before)
+
+			return before
+		}
+
+		it("are as the file has them when no edit wrote them", async () => {
+			for (const k of [0, 1, 2]) {
+				const opened = await openFixture(inFile)
+				const files = await undone(opened, deletions(opened.info.sheets[0]!.id, 2)[k]!)
+
+				expect(files[TABLE]).toBe(inFile.parts?.[TABLE]?.text)
+
+				const result = await opened.session.save()
+
+				expect(result.ok && result.changedParts).toEqual([])
+				opened.session.close()
+			}
+		})
+
+		it("lie where an earlier edit moved them", async () => {
+			for (const k of [0, 1, 2]) {
+				const opened = await openFixture(inFile)
+				const sheet = opened.info.sheets[0]!.id
+
+				await run(opened, { type: "axis.insert", sheet, axis: "rows", at: 0, count: 2 })
+
+				const files = await undone(opened, deletions(sheet, 4)[k]!)
+
+				expect(files[TABLE]).toContain('ref="A5:B7"')
+				opened.session.close()
+			}
+		})
+
+		it("keep the style an earlier edit gave them", async () => {
+			const opened = await openFixture(inFile)
+			const sheet = opened.info.sheets[0]!.id
+
+			await run(opened, { type: "table.style", sheet, row: 2, col: 0, style: "TableStyleDark3" })
+
+			const files = await undone(opened, deletions(sheet, 2)[0]!)
+
+			expect(files[TABLE]).toContain('tableStyleInfo name="TableStyleDark3"')
+			opened.session.close()
+		})
+
+		it("come back, with their relationship, when the session made them", async () => {
+			for (const k of [0, 1, 2]) {
+				const opened = await openFixture(sheetBody("<sheetData/>"))
+				const sheet = opened.info.sheets[0]!.id
+
+				await run(opened, {
+					type: "cells.set",
+					sheet,
+					cells: cells([
+						[2, 0, "K"],
+						[2, 1, "V"],
+						[3, 0, "1"],
+						[4, 1, "2"],
+						[9, 3, "x"]
+					])
+				})
+				await run(opened, { type: "table.create", sheet, range: { startRow: 2, startCol: 0, endRow: 4, endCol: 1 }, header: true })
+
+				const files = await undone(opened, deletions(sheet, 2)[k]!)
+
+				expect(files[TABLE]).toContain('ref="A3:B5"')
+				expect(files["xl/worksheets/_rels/sheet1.xml.rels"]).toContain("table1.xml")
+
+				// Back past the table's creation, and forward again.
+				changeOf(await opened.session.undo())
+				expect(parts(await savedBytes(opened.session))[TABLE]).toBeUndefined()
+				changeOf(await opened.session.redo())
+				expect(parts(await savedBytes(opened.session))).toEqual(files)
+				opened.session.close()
+			}
+		})
+	})
 })
 
 describe("a table part read by every reader alike", () => {
@@ -1030,6 +1162,53 @@ describe("pivots, slicers, timelines", () => {
 			// A chart of another sheet's table of that name: the table goes.
 			await edited(chart("[Book1.xlsx]Data!P1"), rows("delete", 0, 10, 1), ["pivotTables"])
 
+			// The sheet renamed, the chart names it as it is now, spelled as before, and still refuses.
+			const names: [before: string, name: string, after: string][] = [
+				["[Book1.xlsx]Pivot!P1", "New", "[Book1.xlsx]New!P1"],
+				["[Book1.xlsx]Pivot!P1", "R&D's sums", "[Book1.xlsx]R&amp;D's sums!P1"],
+				["'[Book1.xlsx]Pivot'!P1", "Bob's", "'[Book1.xlsx]Bob''s'!P1"],
+				["[Book1.xlsx]'pivot'!P1", "New", "[Book1.xlsx]'New'!P1"],
+				["Pivot!P1", "New", "New!P1"]
+			]
+
+			for (const [before, name, after] of names) {
+				const renamed = await edited(chart(before), { kind: "renameSheet", sheet: 1, name }, ["pivotSources"])
+
+				expect(renamed.files["xl/charts/chart1.xml"]).toBe(chart(after).parts?.["xl/charts/chart1.xml"]?.text)
+
+				const workbook = await openWorkbook(buildFixture(chart(before)))
+				const rename = await planRefEdit(workbook, { kind: "renameSheet", sheet: 1, name })
+
+				if (!rename.ok) throw new Error(JSON.stringify(rename.refusal))
+
+				rename.plan.apply()
+				workbook.sheets[1]!.name = name
+				expect(await planRefEdit(workbook, rows("delete", 0, 10, 1))).toEqual({
+					ok: false,
+					refusal: { reason: "pivot", detail: "pivotTables: chart" }
+				})
+			}
+
+			// Charts of another sheet's table, of a table alone, and other names in a chart stay as written.
+			for (const name of ["[Pivot.xlsx]Data!P1", "Pivot!P1!P1", "P1"]) {
+				const other = await edited(chart(name), { kind: "renameSheet", sheet: 1, name: "New" })
+
+				expect(other.files["xl/charts/chart1.xml"]).toBe(chart(name).parts?.["xl/charts/chart1.xml"]?.text)
+			}
+
+			const trendline = chart("[Book1.xlsx]Pivot!P1")
+			const text = (trendline.parts?.["xl/charts/chart1.xml"]?.text ?? "").replace(
+				"<c:chart/>",
+				"<c:chart><c:trendline><c:name>Pivot!P1</c:name></c:trendline></c:chart>"
+			)
+			const kept = await edited(
+				{ ...trendline, parts: { ...trendline.parts, "xl/charts/chart1.xml": { text, type: TYPES.chart } } },
+				{ kind: "renameSheet", sheet: 1, name: "New" }
+			)
+
+			expect(kept.files["xl/charts/chart1.xml"]).toContain("<c:name>[Book1.xlsx]New!P1</c:name>")
+			expect(kept.files["xl/charts/chart1.xml"]).toContain("<c:trendline><c:name>Pivot!P1</c:name></c:trendline>")
+
 			const slicer = (table: string): Fixture => ({
 				...wired(cache("A1:B5", "Data"), true),
 				parts: {
@@ -1051,6 +1230,115 @@ describe("pivots, slicers, timelines", () => {
 		const { files } = await edited(pivot, { kind: "renameSheet", sheet: 0, name: "Source" }, ["pivotSources"])
 
 		expect(files["xl/pivotCache/pivotCacheDefinition1.xml"]).toContain('<worksheetSource ref="A1:B5" sheet="Source"/>')
+	})
+
+	describe("a pivot cache over several consolidation ranges", () => {
+		const CACHE = "xl/pivotCache/pivotCacheDefinition1.xml"
+		const sets = (...items: string[]) =>
+			`<rangeSets count="${String(items.length)}">${items.map(item => `<rangeSet i1="0" ${item}/>`).join("")}</rangeSets>`
+		const consolidation = (...items: string[]): Fixture => ({
+			...pivot,
+			workbookTail: '<definedNames><definedName name="Rates">Data!$A$1:$B$5</definedName></definedNames>',
+			parts: {
+				...pivot.parts,
+				[CACHE]: {
+					text: `${DECLARATION}<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><cacheSource type="consolidation"><consolidation><pages count="1"><page count="1"><pageItem name="Data"/></page></pages>${sets(...items)}</consolidation></cacheSource><cacheFields count="0"/></pivotCacheDefinition>`,
+					type: TYPES.pivotCache
+				}
+			}
+		})
+		// Two ranges on Data, one on Pivot, one of another workbook, one by name.
+		const several = (first: string, second: string, sheet = "Data", name = "Rates") => [
+			`ref="${first}" sheet="${sheet}"`,
+			'ref="F1:G5" sheet="Pivot"',
+			'ref="A1:B5" sheet="Data" r:id="rId1"',
+			`name="${name}"`,
+			`i2="1" ref="${second}" sheet="${sheet}"`
+		]
+		const fixture = consolidation(...several("A1:B5", "D3:E9"))
+
+		it("moves, grows and shrinks each with its own sheet's cells", async () => {
+			const cases: [RefEdit, string[]][] = [
+				[rows("insert", 0, 2), several("A3:B7", "D5:E11")],
+				[rows("insert", 2), several("A1:B6", "D4:E10")],
+				[rows("insert", 5), several("A1:B5", "D3:E10")],
+				[rows("delete", 1, 2), several("A1:B3", "D2:E7")],
+				[cols("insert", 1), several("A1:C5", "E3:F9")]
+			]
+
+			for (const [edit, after] of cases) {
+				const { files } = await edited(fixture, edit, ["pivotSources"])
+
+				expect(files[CACHE], JSON.stringify(edit)).toContain(sets(...after))
+			}
+
+			await edited(fixture, rows("insert", 20), [])
+		})
+
+		it("follows a renamed sheet and a renamed name", async () => {
+			const sheet = await edited(fixture, { kind: "renameSheet", sheet: 0, name: "R&D" }, ["pivotSources"])
+
+			expect(sheet.files[CACHE]).toContain(sets(...several("A1:B5", "D3:E9", "R&amp;D")))
+
+			const name = await edited(fixture, { kind: "renameName", sheet: 0, scope: null, from: "rates", to: "Prices" }, ["pivotSources"])
+
+			expect(name.files[CACHE]).toContain(sets(...several("A1:B5", "D3:E9", "Data", "Prices")))
+		})
+
+		it("refuses what would delete one, move part of one or delete its sheet, but another workbook's", async () => {
+			const band = (at: number, start: number, end: number): RefEdit => ({
+				kind: "axis",
+				sheet: 0,
+				shift: { type: "insert", axis: "rows", at, count: 1, band: { start, end } }
+			})
+
+			expect(await refused(fixture, rows("delete", 0, 5))).toEqual({ reason: "pivot", detail: "pivotSources" })
+			expect(await refused(fixture, cols("delete", 3, 2))).toEqual({ reason: "pivot", detail: "pivotSources" })
+			expect(await refused(fixture, band(0, 1, 2))).toEqual({ reason: "pivot", detail: "pivotSources" })
+			expect(await refused(fixture, { kind: "deleteSheet", sheet: 0 })).toEqual({
+				reason: "pivot",
+				detail: "pivotSources: sheet deleted"
+			})
+
+			const { files } = await edited(consolidation('ref="A1:B5" sheet="Data" r:id="rId1"'), { kind: "deleteSheet", sheet: 0 })
+
+			expect(files[CACHE]).toContain(sets('ref="A1:B5" sheet="Data" r:id="rId1"'))
+		})
+
+		it("is not cut whole, but in part and in another workbook", async () => {
+			const cut = async (item: string, endRow: number) => {
+				const workbook = await openWorkbook(buildFixture(consolidation(item, 'ref="F1:G5" sheet="Pivot"')))
+
+				for (const { id } of workbook.sheets) await workbook.load(id)
+
+				return planMove(workbook, {
+					sheet: "Data",
+					range: { startRow: 0, startCol: 0, endRow, endCol: 1 },
+					to: "Data",
+					destination: { startRow: 20, startCol: 0, endRow: 20 + endRow, endCol: 1 }
+				})
+			}
+
+			expect(await cut('ref="A1:B5" sheet="Data"', 4)).toEqual({ ok: false, refusal: { reason: "pivot", detail: "pivotSources" } })
+			expect((await cut('ref="A1:B5" sheet="Data"', 3)).ok).toBe(true)
+			expect((await cut('ref="A1:B5" sheet="Data" r:id="rId1"', 4)).ok).toBe(true)
+		})
+
+		it("refuses to delete a table one names or to make it a range", async () => {
+			const base = tables(tableXml("A1:C3", COLUMNS))
+			const named: Fixture = {
+				...base,
+				parts: { ...base.parts, [CACHE]: consolidation('name="t1"').parts?.[CACHE] ?? { text: "", type: "" } }
+			}
+
+			expect(await refused(named, rows("delete", 0, 3))).toEqual({ reason: "pivot", detail: "pivotSources: table deleted" })
+
+			const { session } = await openFixture(named)
+			const result = await session.command({ type: "table.toRange", sheet: 0, row: 1, col: 0 })
+
+			expect(result.ok ? result : result.refusal).toEqual({ reason: "pivot" })
+			session.close()
+		})
 	})
 
 	it("read a pivot cache's and a slicer's source from the part's head", () => {
@@ -1079,7 +1367,8 @@ describe("pivots, slicers, timelines", () => {
 			ref: { startRow: 2, startCol: 2, endRow: 2, endCol: 2 },
 			name: null
 		})
-		// Consolidation and external sources, and a worksheetSource outside cacheSource, are not cell sources.
+		// An external source and a worksheetSource outside cacheSource are no source of cells; a consolidation's ranges are
+		// read by pivotRangeSets.
 		expect(pivotSource(head('<cacheSource type="external" connectionId="1"/><worksheetSource sheet="Data"/>'), "p")).toBeNull()
 		expect(
 			pivotSource(head('<cacheSource type="consolidation"><consolidation><rangeSets count="0"/></consolidation></cacheSource>'), "p")
@@ -1251,6 +1540,39 @@ describe("workbook parts", () => {
 		const { files } = await edited(fixture, rows("insert", 0, 1), ["connections"])
 
 		expect(files["xl/connections.xml"]).toContain('cell="&apos;R&amp;D&apos;!$B$4"')
+	})
+
+	it("leaves rich values, their styles, every signature of the macro project and custom ribbons as they are", async () => {
+		for (const [type, part = "xl/part.xml"] of [
+			["application/vnd.ms-excel.rdrichvalue+xml"],
+			["application/vnd.ms-excel.richvaluerel+xml"],
+			["application/vnd.ms-excel.richStyles+xml"],
+			["application/vnd.ms-office.vbaProjectSignature"],
+			["application/vnd.ms-office.vbaProjectSignatureAgile"],
+			["application/vnd.ms-office.vbaProjectSignatureV3"],
+			["application/xml", "customUI/customUI14.xml"],
+			["application/xml", "userCustomization/customUI.xml"]
+		] as const) {
+			// A picture placed in a cell: an error cell with value metadata.
+			const fixture: Fixture = {
+				...sheetBody('<sheetData><row r="1"><c r="A1" t="e" vm="1"><v>#VALUE!</v></c></row></sheetData>'),
+				parts: { [part]: { text: "<part>Data!A1</part>", type } }
+			}
+			const { files, sheet } = await edited(fixture, rows("insert", 0))
+
+			expect(sheet, type).toMatch(/<c r="A2"[^>]* vm="1"/)
+			expect(files[part], type).toBe("<part>Data!A1</part>")
+			await edited(fixture, { kind: "renameSheet", sheet: 0, name: "New" })
+
+			const workbook = await openWorkbook(buildFixture(fixture))
+
+			await workbook.load(0)
+
+			const cell = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+			const destination = { startRow: 2, startCol: 2, endRow: 2, endCol: 2 }
+
+			expect((await planMove(workbook, { sheet: "Data", range: cell, to: "Data", destination })).ok, type).toBe(true)
+		}
 	})
 
 	it("refuses parts it does not know and shared workbook revisions", async () => {

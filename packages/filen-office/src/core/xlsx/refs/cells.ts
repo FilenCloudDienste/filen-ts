@@ -5,7 +5,7 @@ import { cellName } from "../../sheet/refs/cellRef"
 import { CellKind, FormulaKind, type XlsxFormula, type XlsxFormulaTable, type XlsxSheetModel } from "../model/types"
 import { axisLimit, inBand, shiftCell, shiftRange, splits, straddles, type AxisShift } from "./axis"
 import { refuse, type RefConstruct } from "./catalogue"
-import type { FormulaShift } from "./formulas"
+import { FormulaShift } from "./formulas"
 import { parseRef } from "./sqref"
 
 // Cell formulas of one sheet after a structure edit: what each formula id becomes, and the cells whose rows must
@@ -23,6 +23,10 @@ export interface SheetFormulaPlan {
 	readonly changes: readonly FormulaChange[]
 	// Cells (after the edit) whose rows are written again: rows, cols.
 	readonly cells: readonly number[]
+	// Shared children (after the edit) whose own record stays while the formula they read as changes: rows, cols. Those
+	// a deletion's inverse insert gives their formula back are in `restored` instead.
+	readonly children: readonly number[]
+	readonly restored: readonly number[]
 }
 
 interface Member {
@@ -57,6 +61,8 @@ function refsOf(text: string): FormulaRef[] {
 	return refs
 }
 
+const OFFSET_CALL = /OFFSET\s*\(/i
+
 type Side = "before" | "after" | "split"
 
 function side(low: number, high: number, shift: AxisShift, absolute: boolean): Side {
@@ -75,9 +81,13 @@ export class SheetFormulas {
 	private readonly formulas: FormulaShift
 	// Set when the edit moves this sheet's cells.
 	private readonly shift: AxisShift | null
+	// Of a deletion: the insert that undoes it.
+	private readonly inverse: FormulaShift | null
 	private readonly touch: (construct: RefConstruct) => void
 	private readonly changes: FormulaChange[] = []
 	private readonly cells: number[] = []
+	private readonly children: number[] = []
+	private readonly restored: number[] = []
 
 	constructor(
 		sheet: XlsxSheetModel,
@@ -91,6 +101,13 @@ export class SheetFormulas {
 		this.formulas = formulas
 		this.shift = shift
 		this.touch = touch
+
+		const op = formulas.op
+
+		this.inverse =
+			op.kind === "axis" && op.shift.type === "delete" && op.shift.band === undefined
+				? new FormulaShift({ ...op, shift: { ...op.shift, type: "insert" } })
+				: null
 	}
 
 	plan(): SheetFormulaPlan {
@@ -99,7 +116,7 @@ export class SheetFormulas {
 		const groups = new Map<number, Member[]>()
 		const masters = new Map<number, Member>()
 
-		if (table.length === 0) return { changes: [], cells: [] }
+		if (table.length === 0) return { changes: [], cells: [], children: [], restored: [] }
 
 		for (const block of store.blocks) {
 			const ids = block.formulas
@@ -154,7 +171,7 @@ export class SheetFormulas {
 			}
 		}
 
-		return { changes: this.changes, cells: this.cells }
+		return { changes: this.changes, cells: this.cells, children: this.children, restored: this.restored }
 	}
 
 	private moved(member: Member): { row: number; col: number } | null {
@@ -180,6 +197,13 @@ export class SheetFormulas {
 		this.touch("formulas")
 		this.changes.push({ id: member.id, before, after })
 		this.cells.push(at.row, at.col)
+	}
+
+	// Where the shared children go whose formula the edit changes so: one reading a deleted cell, or a range cut at an
+	// edge, does not get it back from the inverse insert. Nor may one with an OFFSET, which the engine resolves as it
+	// parses: to a cell the text does not name.
+	private childrenOf(before: string, after: string): number[] {
+		return !OFFSET_CALL.test(before) && this.inverse?.shift(after, this.own) === before ? this.restored : this.children
 	}
 
 	private shiftedRange(range: SheetRange | null, what: string): SheetRange | null {
@@ -273,7 +297,7 @@ export class SheetFormulas {
 
 		if (!this.formulas.mayChange(formula.text, this.own) && this.shift === null) return
 
-		const uniform = this.uniform(formula.text, anchor, master, children)
+		const uniform = this.uniform(formula.text, master, children)
 
 		if (uniform) {
 			const text = this.formulas.shift(formula.text, this.own)
@@ -283,15 +307,27 @@ export class SheetFormulas {
 			if (at === null || ref === null) return
 			if (text !== formula.text || ref !== anchor) this.record(master, withMasterAt({ ...formula, text, ref }, at), "sharedFormulas")
 
+			// Every member reads its own text changed as the master's is.
+			if (text !== formula.text) {
+				const list = this.childrenOf(formula.text, text)
+
+				for (const child of children) {
+					const to = this.moved(child)
+
+					if (to !== null) list.push(to.row, to.col)
+				}
+			}
+
 			return
 		}
 
 		// Each member as its own formula after the edit, then the group kept for those the master still reads as.
 		const members = [master, ...children]
 		const after = members.map(member => {
-			const text = member === master ? formula.text : table.expanded(member.id, member.row, member.col)
+			const before = member === master ? formula.text : table.expanded(member.id, member.row, member.col)
+			const text = this.formulas.shift(before, this.own)
 
-			return { member, at: this.moved(member), text: this.formulas.shift(text, this.own) }
+			return { member, at: this.moved(member), before, text }
 		})
 		const head = after[0]
 
@@ -346,6 +382,7 @@ export class SheetFormulas {
 		}
 
 		for (const entry of own) this.record(entry.member, normal(table.formula(entry.member.id), entry.text), "sharedFormulas")
+		for (const { at, before, text } of kept) if (at !== null && text !== before) this.childrenOf(before, text).push(at.row, at.col)
 
 		this.record(
 			master,
@@ -354,9 +391,10 @@ export class SheetFormulas {
 		)
 	}
 
-	// Whether the edit moves every member's references alike, so the master's text moved is right for all. Cells
-	// shifted in a band move members and references by where each lies: each member is read on its own.
-	private uniform(text: string, anchor: SheetRange, master: Member, children: readonly Member[]): boolean {
+	// Whether the edit moves every member's references alike, so the master's text moved is right for all: members are
+	// measured from the master, whose own cell its text is written for (any cell of the group). Cells shifted in a band
+	// move members and references by where each lies: each member is read on its own.
+	private uniform(text: string, master: Member, children: readonly Member[]): boolean {
 		const shift = this.formulas.op.kind === "axis" ? this.formulas.op.shift : null
 
 		if (shift === null) return true
@@ -364,17 +402,16 @@ export class SheetFormulas {
 
 		const target = this.formulas.op.kind === "axis" ? this.formulas.op.target : ""
 		const rows = shift.axis === "rows"
-		let low = rows ? master.row - anchor.startRow : master.col - anchor.startCol
-		let high = low
+		const base = rows ? master.row : master.col
+		let low = 0
+		let high = 0
 
 		for (const child of children) {
-			const offset = rows ? child.row - anchor.startRow : child.col - anchor.startCol
+			const offset = (rows ? child.row : child.col) - base
 
 			low = Math.min(low, offset)
 			high = Math.max(high, offset)
 		}
-
-		const base = rows ? anchor.startRow : anchor.startCol
 
 		if (this.shift !== null && side(base + low, base + high, shift, false) === "split") return false
 

@@ -41,7 +41,7 @@ export const REF_CATALOGUE = {
 	threadedComments: "Threaded comment references (dropped with their cells)",
 	formControls: "Form control properties: linked cell, input range",
 	pivotSources:
-		"Pivot cache worksheet sources: moved, grown and shrunk like a reference (refused when deleted whole or moved in part), renamed with the sheet",
+		"Pivot cache worksheet sources and consolidation ranges: moved, grown and shrunk like a reference (refused when deleted whole or moved in part), renamed with the sheet, as is the sheet of the pivot table a chart reads",
 	pivotTables:
 		"Pivot table locations: moved whole, with their report filters; a table deleted whole goes, with the cache only it reads (refused when the edit would insert into, delete part of or move part of one, or a slicer, timeline or pivot chart reads the table deleted)",
 	slicerSources: "Slicer sources (table columns, pivot tables): an edit that would remove one is refused",

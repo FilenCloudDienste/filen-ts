@@ -9,7 +9,7 @@ import type { RecalculatedCell } from "../../sheet/formula/formulaEngine"
 import type { XlsxDocument } from "./document"
 import { reportLogged, xlsxColor } from "./format"
 import { CellLog, cellState } from "./history"
-import { cellBounds, planBytes, planCellsOf } from "./structure-basic"
+import { cellBounds, engineBeforeOrder, planCellsOf } from "./structure-basic"
 import { setSheetView } from "./structure-view"
 
 // Sheets deleted, moved, hidden and shown, and their tab colours (sheet duplication: sheetCopy.ts). A delete or a
@@ -177,8 +177,8 @@ export async function rebuildEngine(
 // The edit given to the live engine in place: `sheets` changes its sheets (what that recalculates, null when it could
 // not), then it takes the workbook's names as they now are (`before` them as the engine holds them), and the formulas
 // the plan rewrote, those naming a changed name and `cells` are given again, what all that recalculates stored
-// (logged; without a log, an undo or redo, nothing: its log puts back what the edit changed). False without a live
-// engine, or where any of it could not be done (the engine dropped then).
+// (logged) or, with `store` false (an undo or redo whose log has put back what the edit changed), not. False without a
+// live engine, or where any of it could not be done (the engine dropped then).
 async function inPlace(
 	document: XlsxDocument,
 	plan: RefPlan,
@@ -186,6 +186,7 @@ async function inPlace(
 	log: CellLog | null,
 	sink: SheetChangeSink,
 	sheets: () => RecalculatedCell[] | null | Promise<RecalculatedCell[] | null>,
+	store: boolean,
 	cells: ReadonlyMap<SheetId, readonly { row: number; col: number }[]> = new Map()
 ): Promise<boolean> {
 	if (document.engine === null) return false
@@ -198,7 +199,7 @@ async function inPlace(
 
 	for (const [sheet] of plan.formulaCells) all.set(sheet, [...(all.get(sheet) ?? []), ...planCellsOf(plan, sheet)])
 
-	return document.syncEngine(before, all, log, sink, moved, log !== null)
+	return document.syncEngine(before, all, log, sink, moved, store)
 }
 
 function reportPlan(plan: RefPlan, sink: SheetChangeSink, log: CellLog): void {
@@ -263,6 +264,8 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 
 	if (!document.allReady) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
 
+	await engineBeforeOrder(document, changes)
+
 	const planned = await planRefEdit(workbook, { kind: "deleteSheet", sheet })
 
 	if (!planned.ok) return { refused: planned.refusal }
@@ -306,13 +309,17 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 
 	const namesAfter = workbook.definedNames.slice()
 
-	if (await inPlace(document, plan, namesBefore, log, changes, removed)) log.seal((s, r, c) => document.state(s, r, c))
+	if (await inPlace(document, plan, namesBefore, log, changes, removed, true)) log.seal((s, r, c) => document.state(s, r, c))
 	else await rebuildEngine(document, plan, document.changedNames(namesBefore), log, changes)
+
+	// Without an engine the edit logs no results: undone under one built since, what that recalculates is stored, a redo
+	// logs it.
+	let logged = document.engine !== null
 
 	reportPlan(plan, changes, log)
 
 	return {
-		bytes: planBytes(plan) + log.bytes,
+		bytes: plan.bytes + log.bytes,
 		undo: async sink => {
 			log.restore(document.restoreCell, "before")
 			unselect()
@@ -335,7 +342,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 			await document.loadTables()
 
 			// The live engine (whichever: it may have been built since) takes the sheet back in place, its cells given
-			// again; the results the edit changed are back from the log.
+			// again; the results the edit changed are back from the log, if it had any.
 			const worksheet = entry.kind === "worksheet"
 
 			await inPlace(
@@ -345,6 +352,7 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 				null,
 				sink,
 				() => (worksheet ? document.insertEngineSheet(sheet) : []),
+				!logged,
 				worksheet ? new Map([[sheet, document.sheetCells(sheet)]]) : new Map()
 			)
 			reportPlan(plan, sink, log)
@@ -353,7 +361,13 @@ export async function deleteSheet(document: XlsxDocument, sheet: SheetId, change
 			forward()
 			await document.loadTables()
 			log.restore(document.restoreCell, "after")
-			await inPlace(document, plan, namesBefore, null, sink, removed)
+
+			if (logged) await inPlace(document, plan, namesBefore, null, sink, removed, false)
+			else if (await inPlace(document, plan, namesBefore, log, sink, removed, true)) {
+				log.seal((s, r, c) => document.state(s, r, c))
+				logged = true
+			}
+
 			reportPlan(plan, sink, log)
 		}
 	}
@@ -373,6 +387,8 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 	await document.readyAllSheets()
 
 	if (!document.allReady) return { refused: { reason: "structureLocked", detail: "unreadSheet" } }
+
+	await engineBeforeOrder(document, changes)
 
 	const planned = await planRefEdit(workbook, { kind: "moveSheet", sheet, to })
 
@@ -402,25 +418,25 @@ export async function moveSheet(document: XlsxDocument, sheet: SheetId, to: numb
 	const namesAfter = workbook.definedNames.slice()
 	const names = document.changedNames(namesBefore)
 
-	if (await inPlace(document, plan, namesBefore, log, changes, moved)) log.seal((s, r, c) => document.state(s, r, c))
+	if (await inPlace(document, plan, namesBefore, log, changes, moved, true)) log.seal((s, r, c) => document.state(s, r, c))
 	else if (plan.formulaCells.size > 0 || names.size > 0) await rebuildEngine(document, plan, names, log, changes)
 
 	reportPlan(plan, changes, log)
 
 	return {
-		bytes: planBytes(plan) + log.bytes,
+		bytes: plan.bytes + log.bytes,
 		undo: async sink => {
 			log.restore(document.restoreCell, "before")
 			order("before")
 			plan.revert()
-			await inPlace(document, plan, namesAfter, null, sink, moved)
+			await inPlace(document, plan, namesAfter, null, sink, moved, false)
 			reportPlan(plan, sink, log)
 		},
 		redo: async sink => {
 			plan.apply()
 			order("after")
-			await inPlace(document, plan, namesBefore, null, sink, moved)
 			log.restore(document.restoreCell, "after")
+			await inPlace(document, plan, namesBefore, null, sink, moved, false)
 			reportPlan(plan, sink, log)
 		}
 	}

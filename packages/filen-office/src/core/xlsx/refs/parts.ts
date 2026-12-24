@@ -42,17 +42,28 @@ export function rewriteDrawing(bytes: Uint8Array, job: RefJob, part: string): Ui
 	return edited.editor.changed ? edited.editor.serialize() : bytes
 }
 
-// Charts (c:f, c15:f, cx:f and c15 full references) and chart user shapes (textlink): workbook-wide formulas.
+// Charts (c:f, c15:f, cx:f and c15 full references) and chart user shapes (textlink): workbook-wide formulas; and the
+// sheet of the pivot table a chart reads, renamed.
 export function rewriteChart(bytes: Uint8Array, job: RefJob, part: string): Uint8Array {
 	if (!job.formulas.markupMayChange(decodeUtf8(bytes), null)) return bytes
 
 	const edited = editMarkup(bytes, `chart ${part}`)
 	const { document } = edited
+	const op = job.formulas.op
 
 	for (const node of descendants(document, document.documentElement())) {
 		const local = document.localName(node)
 
 		if (local === "f" || (local === "sqref" && document.prefix(node) !== "")) shiftFormulaText(edited, node, job, "chartFormulas", null)
+		else if (op.kind === "renameSheet" && local === "pivotSource") {
+			const name = childByLocal(document, node, "name")
+			const source = name < 0 ? null : readPivotName(document.textContent(name))
+
+			if (source?.sheet !== undefined && sameSheet(source.sheet, op.target)) {
+				job.touch("pivotSources")
+				edited.editor.setText(name, source.renamed(op.name))
+			}
+		}
 
 		shiftFormulaAttribute(edited, node, "textlink", job, "drawingTextLinks", null)
 	}
@@ -329,16 +340,36 @@ export function chartPivotSource(bytes: Uint8Array): { readonly sheet: string | 
 	if (match === null) return null
 
 	const full = unescapeMarkup(match[1] ?? "").trim()
-	const bang = full.lastIndexOf("!")
+	const source = readPivotName(full)
 
-	if (bang < 0) return { sheet: null, name: full }
+	return source === null ? { sheet: null, name: full } : { sheet: source.sheet, name: source.name }
+}
 
-	let sheet = full.slice(0, bang).replace(/^'?\[[^\]]*\]/, "")
+interface PivotName {
+	readonly sheet: string
+	readonly name: string
+	// The same text with the sheet under another name.
+	renamed(sheet: string): string
+}
 
-	if (sheet.startsWith("'")) sheet = sheet.slice(1)
-	if (sheet.endsWith("'")) sheet = sheet.slice(0, -1)
+// "[book]Sheet!Name", "'[book]Sheet'!Name" or "[book]'Sheet'!Name" (the book optional), null without a sheet. The book
+// is a file name, often a stale one; the sheet is quoted (its apostrophes doubled) or not, whatever its name.
+function readPivotName(text: string): PivotName | null {
+	const bang = text.lastIndexOf("!")
 
-	return { sheet: sheet.replaceAll("''", "'"), name: full.slice(bang + 1) }
+	if (bang < 0) return null
+
+	const head = text.slice(0, bang)
+	const open = /^\s*(?:'?\[[^\]]*\])?'?/.exec(head)?.[0] ?? ""
+	const quoted = head.length > open.length && head.endsWith("'")
+	const end = quoted ? bang - 1 : bang
+	const sheet = head.slice(open.length, end)
+
+	return {
+		sheet: quoted ? sheet.replaceAll("''", "'") : sheet,
+		name: text.slice(bang + 1),
+		renamed: to => open + (quoted ? to.replaceAll("'", "''") : to) + text.slice(end)
+	}
 }
 
 // Markup text or an attribute value with the predefined entities read.
@@ -558,6 +589,75 @@ export function renamePivotSourceName(bytes: Uint8Array, to: string, part: strin
 	const worksheet = source < 0 ? -1 : childByLocal(document, source, "worksheetSource")
 
 	if (worksheet >= 0 && document.attribute(worksheet, "name") !== undefined) editor.setAttribute(worksheet, "name", to)
+
+	return editor.changed ? editor.serialize() : bytes
+}
+
+// The ranges a consolidation's cache reads (rangeSet, §18.10.1.79), in order: one of another workbook (r:id) holds
+// nothing an edit here moves. Read from the start of the part, as pivotSource is.
+export function pivotRangeSets(bytes: Uint8Array, part: string): PivotSource[] {
+	const sets: PivotSource[] = []
+	let source = false
+
+	scanTags(bytes, `pivot cache ${part}`, (scanner, tag, end, depth) => {
+		const bytes = scanner.bytes
+		const tagName = nameEnd(bytes, tag + 1)
+
+		if (depth === 1) {
+			if (source) return true
+
+			source = localIs(bytes, tag + 1, tagName, "cacheSource")
+
+			return source && scanner.selfClosing
+		}
+
+		if (!source || !localIs(bytes, tag + 1, tagName, "rangeSet")) return false
+
+		let sheet: string | null = null
+		let ref: string | null = null
+		let name: string | null = null
+		let external = false
+
+		scanner.attributes(tag, end, (start, stop, valueStart, valueEnd) => {
+			if (bytesAre(bytes, start, stop, "sheet")) sheet = scanner.attributeValue(valueStart, valueEnd)
+			else if (bytesAre(bytes, start, stop, "ref")) ref = scanner.attributeValue(valueStart, valueEnd)
+			else if (bytesAre(bytes, start, stop, "name")) name = scanner.attributeValue(valueStart, valueEnd)
+			else if (localIs(bytes, start, stop, "id")) external = true
+		})
+
+		sets.push(external ? { sheet: null, ref: null, name: null } : { sheet, ref: ref === null ? null : parseRef(ref), name })
+
+		return false
+	})
+
+	return sets
+}
+
+// The consolidation's ranges as the edit leaves them: `after` for `before` (pivotRangeSets), one by one.
+export function setPivotRangeSets(
+	bytes: Uint8Array,
+	before: readonly PivotSource[],
+	after: readonly PivotSource[],
+	part: string
+): Uint8Array {
+	const edited = editMarkup(bytes, `pivot cache ${part}`)
+	const { document, editor } = edited
+	const source = childByLocal(document, document.documentElement(), "cacheSource")
+	let k = 0
+
+	for (const node of source < 0 ? [] : descendants(document, source)) {
+		if (document.localName(node) !== "rangeSet") continue
+
+		const from = before[k]
+		const to = after[k]
+
+		k++
+
+		if (from === undefined || to === undefined) continue
+		if (to.ref !== null && to.ref !== from.ref) editor.setAttribute(node, "ref", rangeText(to.ref))
+		if (to.sheet !== null && to.sheet !== from.sheet) editor.setAttribute(node, "sheet", to.sheet)
+		if (to.name !== null && to.name !== from.name) editor.setAttribute(node, "name", to.name)
+	}
 
 	return editor.changed ? editor.serialize() : bytes
 }

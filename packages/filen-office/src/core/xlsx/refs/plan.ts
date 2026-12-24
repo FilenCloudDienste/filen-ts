@@ -18,12 +18,13 @@ import { ChangeLog } from "../model/changes"
 import { FormulaTable } from "../model/formulas"
 import type { RowBlock, SheetStore } from "../model/store"
 import { StoreSnapshot } from "../edit/history"
-import { axisLimit, shiftRange, type AxisShift } from "./axis"
+import { axisLimit, shiftRange, straddles, type AxisShift } from "./axis"
 import { RefRefused, refuse, type RefConstruct } from "./catalogue"
-import { SheetFormulas, sharedStringCells, type FormulaChange } from "./cells"
+import { SheetFormulas, sharedStringCells, type FormulaChange, type SheetFormulaPlan } from "./cells"
 import { FormulaShift, hasUnqualifiedArea, type FormulaOp } from "./formulas"
 import { childElements, descendants, editMarkup, shiftFormulaAttribute, type RefJob } from "./markup"
 import {
+	pivotRangeSets,
 	pivotSource,
 	renamePivotSource,
 	renamePivotSourceName,
@@ -36,6 +37,7 @@ import {
 	rewriteThreadedComments,
 	rewriteVml,
 	rewriteVolatileDependencies,
+	setPivotRangeSets,
 	setPivotSourceRef,
 	shiftPivotSource,
 	shiftPivotTable,
@@ -50,7 +52,7 @@ import { withoutCache } from "../pivot/parts"
 import { sheetAlone, sheetLocation } from "../hyperlinks/location"
 import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection, sectionKnown, viewsNamePivot } from "./sections"
 import { formatRef, parseRef } from "./sqref"
-import { liveRelationships, refState, type RefState } from "./state"
+import { linkTargets, liveRelationships, refState, type RefState } from "./state"
 import { readTable, rewriteTable, shiftTable, tableEdit, withoutTableParts, type TableInfo, type TableShift } from "./tables"
 import type { TableEdit } from "./structured"
 import { shiftCols, shiftMerges, shiftRowRuns, shiftView } from "./views"
@@ -74,14 +76,23 @@ export interface RefPlan {
 	readonly edit: RefEdit
 	// The constructs the edit changes.
 	readonly touched: ReadonlySet<RefConstruct>
-	// Cells whose formula changed, per sheet, as positions after the edit (rows, cols).
-	readonly formulaCells: ReadonlyMap<SheetId, readonly number[]>
+	// Cells whose formula changed, per sheet, as positions after the edit (rows, cols): the cells of a shared formula
+	// among them, each reading its own text.
+	readonly formulaCells: ReadonlyMap<SheetId, Uint32Array>
+	// Those of them whose formula the inverse of the edit may not give back by itself (one that read a deleted cell).
+	readonly lostFormulas: ReadonlyMap<SheetId, Uint32Array>
+	// What the plan holds to be undone.
+	readonly bytes: number
 	// Cells shifted in a band: the plan moves no cell (the caller does), and these header cells name the table
 	// columns the edit adds, each formatted as the cell at `styleFrom` (a column of the header row).
 	readonly headers: readonly TableHeader[]
 	apply(): void
 	revert(): void
 }
+
+// About what a plan holds, and each formula it changes: its record with the text before and after, and its cell.
+const PLAN_BYTES = 1024
+const CHANGE_BYTES = 96
 
 export interface TableHeader {
 	readonly row: number
@@ -166,6 +177,8 @@ const PLAIN_TYPES: ReadonlySet<string> = new Set([
 	"rdarray+xml",
 	"rdsupportingpropertybag+xml",
 	"rdsupportingpropertybagstructure+xml",
+	"richvaluerel+xml",
+	"richstyles+xml",
 	"featurepropertybag+xml",
 	"classificationlabels+xml",
 	"chartstyle+xml",
@@ -187,6 +200,8 @@ const PLAIN_TYPES: ReadonlySet<string> = new Set([
 	"printersettings",
 	"vbaproject",
 	"vbaprojectsignature",
+	"vbaprojectsignatureagile",
+	"vbaprojectsignaturev3",
 	"activex",
 	"oleobject",
 	"customproperty",
@@ -194,13 +209,16 @@ const PLAIN_TYPES: ReadonlySet<string> = new Set([
 	"taskpanes+xml"
 ])
 
-// Folders of binaries, media and embedded objects, and Office's "[trash]" of discarded parts.
+// Folders of binaries, media and embedded objects, custom ribbons (controls and the names of their callbacks), and
+// Office's "[trash]" of discarded parts.
 const PLAIN_FOLDERS = [
 	"/xl/media/",
 	"/xl/embeddings/",
 	"/xl/printersettings/",
 	"/xl/activex/",
 	"/customxml/",
+	"/customui/",
+	"/usercustomization/",
 	"/docprops/",
 	"/xl/theme/",
 	"/[trash]/"
@@ -435,7 +453,7 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 	// Drawings relate to their charts: a chart's owner is the drawing's sheet (for a rename or a delete it does not
 	// matter; charts hold qualified formulas).
 	const steps: Step[] = []
-	const formulaCells = new Map<SheetId, number[]>()
+	const formulaPlans = new Map<SheetId, SheetFormulaPlan>()
 	const tableEdits = new Map<string, TableEdit>()
 	const tables: TableInfo[] = []
 	const tableShifts = new Map<string, TableShift>()
@@ -490,6 +508,55 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 
 	// Pivot caches (sources moved with the edit), slicers and timelines.
 	const pivotSources: { part: OwnedPart; source: PivotSource; moved: SheetRange | null }[] = []
+	// The caches over consolidation ranges the edit changes: the ranges as read, and as the edit leaves them.
+	const pivotSets = new Map<OwnedPart, { readonly before: readonly PivotSource[]; readonly after: readonly PivotSource[] }>()
+	const checkSource = (source: PivotSource): void => {
+		if (source.name !== null && tableEdits.get(source.name.toUpperCase())?.deleted === true)
+			refuse("pivot", "pivotSources: table deleted")
+		if (deletedSheet !== null && source.sheet !== null && sameSheet(source.sheet, deletedSheet.name))
+			refuse("pivot", "pivotSources: sheet deleted")
+	}
+	const onTargetSheet = (source: PivotSource): boolean => source.sheet !== null && sameSheet(source.sheet, target.name)
+	// Whether a source is the defined name renamed (worksheetSource name, §18.10.1.99): a workbook name, or a sheet's own
+	// where the source names that sheet.
+	const readsRenamedName = (source: PivotSource): boolean => {
+		if (edit.kind !== "renameName" || source.name?.toUpperCase() !== edit.from.toUpperCase()) return false
+
+		const scope = edit.scope === null ? null : (workbook.sheet(edit.scope)?.name ?? null)
+
+		return scope === null ? source.sheet === null : source.sheet !== null && sameSheet(source.sheet, scope)
+	}
+	const movedRangeSet = (source: PivotSource): PivotSource => {
+		checkSource(source)
+
+		const ref = shift === null ? null : shiftPivotSource(source, target.name, shift, touch)
+
+		if (ref !== null) return { ...source, ref }
+		if (edit.kind === "renameSheet" && onTargetSheet(source)) return { ...source, sheet: edit.name }
+		if (edit.kind === "renameName" && readsRenamedName(source)) return { ...source, name: edit.to }
+
+		return source
+	}
+
+	// Cells shifted in a band below the last value of a source with rows to spare move no record: it stays as it is.
+	const pastRecords = (source: PivotSource): boolean => {
+		const { ref } = source
+
+		if (shift?.band === undefined || ref === null || !onTargetSheet(source) || !straddles(ref, shift)) return false
+
+		const startRow = shift.axis === "rows" ? shift.at : shift.band.start
+		const store = target.model?.store as SheetStore | undefined
+
+		if (store === undefined || startRow <= ref.startRow) return false
+
+		let held = false
+
+		store.forEachCell({ ...ref, startRow }, (_, __, slot) => {
+			held ||= store.kind(slot) !== CellKind.EMPTY || store.formula(slot) >= 0
+		})
+
+		return !held
+	}
 
 	for (const part of parts) {
 		if (part.kind !== "pivotCache" && part.kind !== "slicerCache" && part.kind !== "timelineCache") continue
@@ -502,14 +569,21 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		if (part.kind === "pivotCache") {
 			const source = pivotSource(bytes, part.name)
 
-			if (source === null) continue
+			if (source === null) {
+				const before = pivotRangeSets(bytes, part.name)
+				const after = before.map(movedRangeSet)
 
-			if (source.name !== null && tableEdits.get(source.name.toUpperCase())?.deleted === true)
-				refuse("pivot", "pivotSources: table deleted")
-			if (deletedSheet !== null && source.sheet !== null && sameSheet(source.sheet, deletedSheet.name))
-				refuse("pivot", "pivotSources: sheet deleted")
+				if (after.some((set, k) => set !== before[k])) pivotSets.set(part, { before, after })
 
-			pivotSources.push({ part, source, moved: shift === null ? null : shiftPivotSource(source, target.name, shift, touch) })
+				continue
+			}
+
+			checkSource(source)
+			pivotSources.push({
+				part,
+				source,
+				moved: shift === null || pastRecords(source) ? null : shiftPivotSource(source, target.name, shift, touch)
+			})
 
 			continue
 		}
@@ -548,6 +622,7 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 			shift: own,
 			formulas,
 			touch,
+			linkTargets: linkTargets(liveRelationships(workbook, entry.part, model.relationships.all)),
 			...(own !== null && pivotRemoval !== null && { removedPivots: pivotRemoval.relationships }),
 			...(workbook.format === "ods" && {
 				sheetLocation: (location: string) => {
@@ -560,7 +635,7 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 			})
 		}
 
-		planSheet(workbook, entry, model, job, steps, formulaCells, touch)
+		planSheet(workbook, entry, model, job, steps, formulaPlans, touch)
 	}
 
 	const headers: TableHeader[] = []
@@ -629,29 +704,27 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 				break
 			}
 			case "pivotCache": {
-				const found = pivotSources.find(candidate => candidate.part === part)
-				const moved = found?.moved ?? null
+				const sets = pivotSets.get(part)
 
-				if (moved !== null) rewrite = bytes => setPivotSourceRef(bytes, moved, part.name)
-
-				const sourceSheet = found?.source.sheet ?? null
-
-				if (edit.kind === "renameSheet" && sourceSheet !== null && sameSheet(sourceSheet, target.name)) {
+				if (sets !== undefined) {
 					touch("pivotSources")
-					rewrite = bytes => renamePivotSource(bytes, target.name, edit.name, part.name)
+					rewrite = bytes => setPivotRangeSets(bytes, sets.before, sets.after, part.name)
+
+					break
 				}
 
-				// A cache reading a defined name (worksheetSource name, §18.10.1.99): a workbook name, or a sheet's own
-				// where the source names that sheet.
-				const sourceName = found?.source.name ?? null
-				const scope = edit.kind === "renameName" && edit.scope !== null ? (workbook.sheet(edit.scope)?.name ?? null) : null
+				const found = pivotSources.find(candidate => candidate.part === part)
 
-				if (
-					edit.kind === "renameName" &&
-					sourceName !== null &&
-					sourceName.toUpperCase() === edit.from.toUpperCase() &&
-					(scope === null ? sourceSheet === null : sourceSheet !== null && sameSheet(sourceSheet, scope))
-				) {
+				if (found === undefined) break
+
+				const { source, moved } = found
+
+				if (moved !== null) {
+					rewrite = bytes => setPivotSourceRef(bytes, moved, part.name)
+				} else if (edit.kind === "renameSheet" && onTargetSheet(source)) {
+					touch("pivotSources")
+					rewrite = bytes => renamePivotSource(bytes, target.name, edit.name, part.name)
+				} else if (edit.kind === "renameName" && readsRenamedName(source)) {
 					touch("pivotSources")
 					rewrite = bytes => renamePivotSourceName(bytes, edit.to, part.name)
 				}
@@ -705,16 +778,33 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 	if (pivotRemoval !== null) steps.push(pivotRemoval.step)
 	if (removedTables.length > 0) planTableRemovals(workbook, removedTables, steps, touch)
 
-	if (shift !== null || formulaCells.size > 0) {
+	if (shift !== null || formulaPlans.size > 0) {
 		if ([...workbook.parts.parts()].some(part => subtype(part.contentType) === "calcchain+xml")) touch("calcChain")
 
 		steps.push({ apply: () => workbook.changes.formulasChanged(), revert: () => undefined })
+	}
+
+	const formulaCells = new Map<SheetId, Uint32Array>()
+	const lostFormulas = new Map<SheetId, Uint32Array>()
+	let bytes = PLAN_BYTES
+
+	for (const [id, { changes, cells, children, restored }] of formulaPlans) {
+		const all = new Uint32Array(cells.length + children.length + restored.length)
+
+		all.set(cells)
+		all.set(children, cells.length)
+		all.set(restored, cells.length + children.length)
+		formulaCells.set(id, all)
+		lostFormulas.set(id, all.subarray(0, cells.length + children.length))
+		bytes += changes.length * CHANGE_BYTES + all.byteLength
 	}
 
 	return {
 		edit,
 		touched,
 		formulaCells,
+		lostFormulas,
+		bytes,
 		headers,
 		apply: () => {
 			for (const step of steps) step.apply()
@@ -732,7 +822,7 @@ function planSheet(
 	model: XlsxSheetModel,
 	job: RefJob,
 	steps: Step[],
-	formulaCells: Map<SheetId, number[]>,
+	formulaPlans: Map<SheetId, SheetFormulaPlan>,
 	touch: (construct: RefConstruct) => void
 ): void {
 	const state = refState(workbook)
@@ -740,7 +830,7 @@ function planSheet(
 	const plan = new SheetFormulas(model, entry.name, job.formulas, shift, touch).plan()
 
 	if (plan.changes.length > 0) {
-		formulaCells.set(entry.id, [...plan.cells])
+		formulaPlans.set(entry.id, plan)
 		steps.push(formulaStep(workbook, model, plan.changes, plan.cells))
 	}
 
@@ -1219,6 +1309,40 @@ export function renamedName(name: XlsxDefinedName, to: string, formula: string):
 	}
 }
 
+// Parts and relationships (a source part's, by id) that go together. Reverted, each is again what it was before: an
+// earlier edit may have written or added it.
+function removalStep(
+	changes: XlsxWorkbookModel["changes"],
+	names: readonly string[],
+	relationships: readonly { readonly source: string; readonly id: string }[]
+): Step {
+	const parts = names.map(name => ({ name, write: changes.parts.get(name) }))
+	const links = relationships.map(({ source, id }) => ({
+		source,
+		id,
+		added: changes.relationships.get(source)?.added.find(relationship => relationship.id === id)
+	}))
+
+	return {
+		apply: () => {
+			for (const { name } of parts) changes.removePart(name)
+			for (const { source, id } of links) changes.removeRelationship(source, id)
+		},
+		revert: () => {
+			for (const { source, id, added } of links) {
+				if (added !== undefined) changes.readdRelationship(source, added)
+				else if (changes instanceof ChangeLog) changes.restoreRelationship(source, id)
+			}
+
+			for (const { name, write } of parts) {
+				if (write === undefined) changes.restorePart(name)
+				else if (write === null) changes.removePart(name)
+				else changes.writePart(name, write)
+			}
+		}
+	}
+}
+
 // Tables whose every row or column was deleted: their parts (and related parts) removed, the sheets' relationships
 // and tablePart entries with them, one tableParts step per sheet.
 function planTableRemovals(
@@ -1228,7 +1352,6 @@ function planTableRemovals(
 	touch: (construct: RefConstruct) => void
 ): void {
 	const state = refState(workbook)
-	const changes = workbook.changes
 
 	touch("tables")
 
@@ -1239,23 +1362,22 @@ function planTableRemovals(
 
 		const removed = tables.filter(table => table.sheet === sheet)
 		const relationships = new Set(removed.map(table => table.relationship))
-		const parts = removed.flatMap(table => [table.part, ...table.related])
+		const removal = removalStep(
+			workbook.changes,
+			removed.flatMap(table => [table.part, ...table.related]),
+			[...relationships].map(id => ({ source: model.part, id }))
+		)
 		const before = state.sectionMarkup(model, "tableParts")
 		const after = before.map(markup => withoutTableParts(markup, relationships))
 
 		steps.push({
 			apply: () => {
-				for (const part of parts) changes.removePart(part)
-				for (const relationship of relationships) changes.removeRelationship(model.part, relationship)
-
+				removal.apply()
 				state.setSection(model, "tableParts", after)
 			},
 			revert: () => {
 				state.setSection(model, "tableParts", before)
-
-				if (changes instanceof ChangeLog)
-					for (const relationship of relationships) changes.restoreRelationship(model.part, relationship)
-				for (const part of parts) changes.restorePart(part)
+				removal.revert()
 			}
 		})
 	}
@@ -1360,13 +1482,13 @@ async function planPivotRemoval(
 	const caches = new Set<string>()
 	// The parts that go, and the relationships: by source.
 	const partNames = removed.map(part => part.name)
-	const relationships: { readonly source: string; readonly relationship: Relationship }[] = []
+	const relationships: { readonly source: string; readonly id: string }[] = []
 
 	const sheetRelationships = new Set<string>()
 
 	for (const part of removed)
 		if (part.owner !== null && part.relationship !== null) {
-			relationships.push({ source: part.owner.part, relationship: part.relationship })
+			relationships.push({ source: part.owner.part, id: part.relationship.id })
 			sheetRelationships.add(part.relationship.id)
 		}
 
@@ -1387,7 +1509,7 @@ async function planPivotRemoval(
 		caches.add(key)
 		cachesAfter = entry.section
 		partNames.push(cache)
-		relationships.push({ source: workbook.workbookPart, relationship: fromWorkbook })
+		relationships.push({ source: workbook.workbookPart, id: fromWorkbook.id })
 
 		for (const relationship of records) if (relationship.partName !== undefined) partNames.push(relationship.partName)
 	}
@@ -1396,11 +1518,7 @@ async function planPivotRemoval(
 
 	if (caches.size > 0) touch("pivotSources")
 
-	// What each part and relationship was before (an earlier edit may have written or added it).
-	const previous = partNames.map(name => ({ name, write: changes.parts.get(name) }))
-	const added = relationships.map(
-		({ source, relationship }) => changes.relationships.get(source)?.added.some(candidate => candidate.id === relationship.id) === true
-	)
+	const removal = removalStep(changes, partNames, relationships)
 	const sheet = target.id
 	let restoreLists: () => void = () => undefined
 
@@ -1409,8 +1527,7 @@ async function planPivotRemoval(
 		relationships: sheetRelationships,
 		step: {
 			apply: () => {
-				for (const name of partNames) changes.removePart(name)
-				for (const { source, relationship } of relationships) changes.removeRelationship(source, relationship.id)
+				removal.apply()
 
 				if (cachesAfter !== cachesBefore) state.setWorkbookSection("pivotCaches", cachesAfter)
 
@@ -1421,16 +1538,7 @@ async function planPivotRemoval(
 
 				if (cachesAfter !== cachesBefore) state.setWorkbookSection("pivotCaches", cachesBefore)
 
-				relationships.forEach(({ source, relationship }, k) => {
-					if (added[k] === true) changes.readdRelationship(source, relationship)
-					else if (changes instanceof ChangeLog) changes.restoreRelationship(source, relationship.id)
-				})
-
-				for (const { name, write } of previous) {
-					if (write === undefined) changes.restorePart(name)
-					else if (write === null) changes.removePart(name)
-					else changes.writePart(name, write)
-				}
+				removal.revert()
 			}
 		}
 	}
