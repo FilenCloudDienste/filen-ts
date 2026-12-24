@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	DRIVE_SEARCH_KEY,
 	flattenSections,
@@ -114,6 +114,28 @@ describe("rankPalette", () => {
 		const many = Array.from({ length: 30 }, (_, index) => file(String(index), `Report ${String(index)}`))
 
 		expect(flattenSections(rankPalette(many, "report", { recent: [], driveSearch: false }))).toHaveLength(GROUP_LIMITS.files)
+	})
+
+	it("splits a location shared by many rows once", () => {
+		const items = ["클라우드 드라이브", "문서 내"].flatMap((detail, listing) =>
+			Array.from({ length: 50 }, (_, index) => ({
+				...file(`${String(listing)}-${String(index)}`, `Report ${String(index)}`),
+				detail
+			}))
+		)
+		const segment = vi.spyOn(Intl.Segmenter.prototype, "segment")
+
+		try {
+			const ranked = flattenSections(rankPalette(items, "report", { recent: [], driveSearch: false }))
+
+			expect(ranked).toHaveLength(GROUP_LIMITS.files)
+			expect(segment.mock.calls.map(([text]) => text)).toEqual(["클라우드 드라이브", "문서 내"])
+		} finally {
+			segment.mockRestore()
+		}
+
+		// Each row is still found by its own location.
+		expect(flattenSections(rankPalette(items, "문서", { recent: [], driveSearch: false }))[0]?.key).toBe("drive:1-0")
 	})
 
 	it("offers the hand-off to the drive search last among the files for typed words only", () => {

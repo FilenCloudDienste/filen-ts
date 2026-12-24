@@ -115,6 +115,40 @@ describe("PaletteBody", () => {
 		return screen.getByRole<HTMLInputElement>("combobox")
 	}
 
+	it("shows a query's matches from the top of the list, wherever it was scrolled", () => {
+		render(
+			<PaletteBody
+				items={ROWS}
+				onPick={vi.fn()}
+				onClose={vi.fn()}
+			/>
+		)
+
+		const list = screen.getByRole("listbox")
+
+		list.scrollTop = 200
+		fireEvent.change(box(), { target: { value: "theme" } })
+
+		expect(screen.getByRole("listbox")).toBe(list)
+		expect(list.scrollTop).toBe(0)
+	})
+
+	it("takes a new query while no list is shown", () => {
+		render(
+			<PaletteBody
+				items={[]}
+				onPick={vi.fn()}
+				onClose={vi.fn()}
+			/>
+		)
+
+		expect(screen.queryByRole("listbox")).toBeNull()
+
+		fireEvent.change(box(), { target: { value: "theme" } })
+
+		expect(screen.getAllByRole("option")).toHaveLength(1)
+	})
+
 	it("moves through the rows with the arrows and picks one with Enter", () => {
 		const onPick = vi.fn()
 

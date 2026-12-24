@@ -154,6 +154,7 @@ export function PaletteBody({ items, onPick, onClose }: PaletteBodyProps) {
 	const [query, setQuery] = useState("")
 	const [activeIndex, setActiveIndex] = useState(0)
 	const listboxId = useId()
+	const listRef = useRef<HTMLDivElement>(null)
 	const sections = rankPalette(items, query, { recent: paletteRecent(), driveSearch: true })
 	const rows = flattenSections(sections)
 	const active = Math.min(activeIndex, rows.length - 1)
@@ -220,6 +221,11 @@ export function PaletteBody({ items, onPick, onClose }: PaletteBodyProps) {
 				onChange={value => {
 					setQuery(value)
 					setActiveIndex(0)
+
+					// The matches start at the top of the list; none is shown while nothing matches.
+					if (listRef.current !== null) {
+						listRef.current.scrollTop = 0
+					}
 				}}
 				placeholder={t("commandPalettePlaceholder")}
 				ariaLabel={t("commandPalettePlaceholder")}
@@ -239,6 +245,7 @@ export function PaletteBody({ items, onPick, onClose }: PaletteBodyProps) {
 				</p>
 			) : (
 				<div
+					ref={listRef}
 					id={listboxId}
 					role="listbox"
 					aria-label={t("commandPaletteResults")}

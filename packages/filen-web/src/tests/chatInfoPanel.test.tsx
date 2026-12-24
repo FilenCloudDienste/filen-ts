@@ -423,6 +423,28 @@ describe("chat info panel — participant actions", () => {
 		expect(document.activeElement).toBe(within(panel).getByRole("button", { name: "Add participants" }))
 	})
 
+	it.each([{ isComposing: true }, { keyCode: 229 }])("keeps the add picker on an input method's own Escape (%o)", init => {
+		contacts.data = {
+			contacts: [mockContact({ uuid: testUuid("dave"), userId: 9n, email: "dave@x.io", nickName: "Dave" })],
+			blocked: []
+		}
+		renderThread()
+
+		const panel = openPanel()
+
+		fireEvent.click(within(panel).getByRole("button", { name: "Add participants" }))
+		fireEvent.click(within(panel).getByRole("option", { name: /Dave/ }))
+
+		const box = within(panel).getByRole<HTMLInputElement>("searchbox")
+
+		fireEvent.change(box, { target: { value: "dav" } })
+		fireEvent.keyDown(box, { key: "Escape", ...init })
+
+		expect(screen.queryByRole("complementary", { name: "Chat info" })).toBe(panel)
+		expect(box.value).toBe("dav")
+		expect(within(panel).getByRole("option", { name: /Dave/ }).getAttribute("aria-selected")).toBe("true")
+	})
+
 	it("leaves through the chat's own confirm (participant)", async () => {
 		const target = chat({ ownerId: 2n })
 

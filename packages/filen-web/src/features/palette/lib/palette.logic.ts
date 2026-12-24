@@ -1,4 +1,4 @@
-import { appHelpWords, searchTokens, type AppHelpEntry, type AppHelpWords } from "@filen/shared/assistant"
+import { searchTokens, type AppHelpEntry, type AppHelpWords } from "@filen/shared/assistant"
 import type { SettingsRoute } from "@/features/settings/lib/settingsSections"
 
 // The command palette's model: what a row is, where it leads, and how typed words rank the rows. Pure, so the ranking
@@ -62,7 +62,21 @@ export const RECENT_LIMIT = 8
 // nothing.
 const foldedWords = new WeakMap<PaletteItem, readonly AppHelpWords[]>()
 
-function wordsOf(item: PaletteItem): readonly AppHelpWords[] {
+// A description's folded words by its text: every row of a listing carries the same one.
+type FoldedDescriptions = Map<string, readonly string[]>
+
+function descriptionWords(description: string, folded: FoldedDescriptions): readonly string[] {
+	let words = folded.get(description)
+
+	if (words === undefined) {
+		words = searchTokens(description)
+		folded.set(description, words)
+	}
+
+	return words
+}
+
+function wordsOf(item: PaletteItem, descriptions: FoldedDescriptions): readonly AppHelpWords[] {
 	if (item.words !== undefined) {
 		return item.words
 	}
@@ -70,9 +84,10 @@ function wordsOf(item: PaletteItem): readonly AppHelpWords[] {
 	let words = foldedWords.get(item)
 
 	if (words === undefined) {
-		words = (item.texts ?? [{ title: item.title, description: item.detail ?? "" }]).map(text =>
-			appHelpWords(text.title, text.description)
-		)
+		words = (item.texts ?? [{ title: item.title, description: item.detail ?? "" }]).map(text => ({
+			title: searchTokens(text.title),
+			description: descriptionWords(text.description, descriptions)
+		}))
 		foldedWords.set(item, words)
 	}
 
@@ -99,10 +114,11 @@ function tokenScore(words: readonly string[], token: string): number {
 }
 
 // Every token must match the title or the description; a title match counts double. A row scores its best language.
-export function paletteScore(item: PaletteItem, tokens: readonly string[]): number {
+// `descriptions` is shared by the rows of one ranking.
+export function paletteScore(item: PaletteItem, tokens: readonly string[], descriptions: FoldedDescriptions = new Map()): number {
 	let best = 0
 
-	for (const language of wordsOf(item)) {
+	for (const language of wordsOf(item, descriptions)) {
 		let score = 0
 
 		for (const token of tokens) {
@@ -145,10 +161,11 @@ export function rankPalette(items: readonly PaletteItem[], query: string, option
 	}
 
 	const recentRank = new Map(options.recent.map((key, index) => [key, index]))
+	const descriptions: FoldedDescriptions = new Map()
 	const byGroup = new Map<PaletteItem["group"], { item: PaletteItem; score: number; index: number }[]>()
 
 	items.forEach((item, index) => {
-		const score = paletteScore(item, tokens)
+		const score = paletteScore(item, tokens, descriptions)
 
 		if (score === 0) {
 			return

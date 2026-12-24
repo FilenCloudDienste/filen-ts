@@ -1,5 +1,6 @@
 import type { KeyboardEvent } from "react"
 import { create, type StoreApi, type UseBoundStore } from "zustand"
+import { isImeKeydown } from "@filen/shared/keymap"
 import { isSidePanelNarrow } from "@/features/shell/lib/sidePanelLayout"
 import { toastSideObstructionRef } from "@/lib/toastClearance"
 
@@ -138,11 +139,13 @@ export function createSidePanelController({ panelId, returnFocusId }: { panelId:
 		return toastSideObstructionRef(element)
 	}
 
-	// Only for keys from the panel's own DOM: a row menu or a confirm is portalled out of it and closes itself first.
+	// Only for keys from the panel's own DOM: a row menu or a confirm is portalled out of it and closes itself first. An
+	// input method's Escape in one of its fields only cancels the composition.
 	function handleInlineKeyDown(event: KeyboardEvent<HTMLElement>): void {
 		if (
 			event.key !== "Escape" ||
 			event.defaultPrevented ||
+			isImeKeydown(event.nativeEvent) ||
 			!(event.target instanceof Node) ||
 			!event.currentTarget.contains(event.target)
 		) {
