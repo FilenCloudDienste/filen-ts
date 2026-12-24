@@ -23,6 +23,8 @@ export {
 	numberFormatPresets,
 	PERCENT_STYLE,
 	changedDecimals,
+	currencyLiteral,
+	currencySymbolOf,
 	numFmtCategory,
 	numFmtProblem,
 	type NumberFormatPreset,

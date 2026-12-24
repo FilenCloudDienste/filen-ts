@@ -147,6 +147,8 @@ export {
 	builtinFormatCode,
 	changedDecimals,
 	COMMA_STYLE,
+	currencyLiteral,
+	currencySymbolOf,
 	dateSerial,
 	EXCEL_BUILTIN_FORMATS,
 	formatGeneral,

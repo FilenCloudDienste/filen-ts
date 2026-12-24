@@ -212,4 +212,72 @@ describe("the dialog", () => {
 
 		expect(applied).toEqual([])
 	})
+
+	describe("the angle and indent fields", () => {
+		// The Alignment tab's fields and what Apply sent. A number input reports a lone "-" as "".
+		function renderAlignment(look: CellLook = PLAIN): {
+			degrees: HTMLInputElement
+			indent: HTMLInputElement
+			applied: SheetFormatPatch[]
+		} {
+			const applied: SheetFormatPatch[] = []
+
+			render(
+				<FormatCellsDialog
+					open
+					numFmt="0.00"
+					sample={null}
+					date1904={false}
+					look={look}
+					theme={[]}
+					onOpenChange={() => undefined}
+					onApply={patch => {
+						applied.push(patch)
+					}}
+				/>
+			)
+			fireEvent.click(screen.getByRole("tab", { name: "Alignment" }))
+
+			return {
+				degrees: screen.getByLabelText<HTMLInputElement>("Degrees"),
+				indent: screen.getByLabelText<HTMLInputElement>("Indent"),
+				applied
+			}
+		}
+
+		it("keep a minus sign while it is typed", () => {
+			const { degrees, applied } = renderAlignment()
+
+			fireEvent.change(degrees, { target: { value: "" } })
+			expect(degrees.value).toBe("")
+			fireEvent.change(degrees, { target: { value: "-45" } })
+			fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+			expect(applied).toEqual([{ rotation: 135 }])
+		})
+
+		it("apply the clamped number of an entry past the limit, without leaving the field", () => {
+			const { degrees, applied } = renderAlignment()
+
+			fireEvent.change(degrees, { target: { value: "-100" } })
+			fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+			expect(applied).toEqual([{ rotation: 180 }])
+		})
+
+		it("take an emptied field as 0 and show the number again on blur", () => {
+			const { degrees, indent, applied } = renderAlignment({ ...PLAIN, align: "left", indent: 3, degrees: 45 })
+
+			fireEvent.change(degrees, { target: { value: "" } })
+			fireEvent.blur(degrees)
+			expect(degrees.value).toBe("0")
+			fireEvent.change(indent, { target: { value: "99" } })
+			fireEvent.blur(indent)
+			expect(indent.value).toBe("15")
+			fireEvent.change(indent, { target: { value: "" } })
+			fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+			expect(applied).toEqual([{ indent: 0, rotation: 0 }])
+		})
+	})
 })

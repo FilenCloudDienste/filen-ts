@@ -1,4 +1,6 @@
 import {
+	currencyLiteral,
+	currencySymbolOf,
 	numFmt,
 	numFmtCategory,
 	type NumFmtCategory,
@@ -82,7 +84,7 @@ function withNegative(base: string, negative: number): string {
 }
 
 function quoted(symbol: string): string {
-	return symbol === "" ? "" : `"${symbol}"`
+	return symbol === "" ? "" : currencyLiteral(symbol)
 }
 
 // The code the options make.
@@ -117,28 +119,46 @@ export function codeOf(options: FormatOptions): string {
 	}
 }
 
+// The symbols the dialog offers: the common ones, after the cell's and the region's when those are not among them.
+export function symbolsOf(symbol: string, regionSymbol: string): readonly string[] {
+	return [...new Set([symbol, regionSymbol].filter(entry => !SYMBOLS.includes(entry))), ...SYMBOLS]
+}
+
+// Whether two codes differ only in spelling that shows the same: General's case, a currency in a bracket without a
+// language, an escaped parenthesis or currency sign, a quoted sign alone.
+function sameCode(a: string, b: string): boolean {
+	const plain = (code: string): string =>
+		/^\s*general\s*$/iu.test(code)
+			? "General"
+			: code
+					.replace(/\[\$([^\-\]"]+)\]/gu, (_, symbol: string) => currencyLiteral(symbol))
+					.replace(/\\([()\p{Sc}])|"(\p{Sc})"/gu, "$1$2")
+
+	return a === b || plain(a) === plain(b)
+}
+
 // The options a cell's code reads as: its category, and the decimals, separator, symbol and negative style its
-// first section shows.
-export function optionsOf(code: string): FormatOptions {
+// first section shows. A code those options do not make is a custom one, kept as it is. `regionSymbol` is the
+// currency offered where the code names none.
+export function optionsOf(code: string, regionSymbol = "$"): FormatOptions {
 	const category = numFmtCategory(code)
 	const format = numFmt(code)
 	const first = format.sections[0]
 	const negative = format.sections[1]
-	const symbol = SYMBOLS.find(entry => entry !== "" && code.includes(entry)) ?? (category === "accounting" ? "" : "$")
 	const red = /\[red\]/iu.test(code)
 	const parens = negative?.tokens.some(token => token.text === "(") === true
-	const type = TYPES[category]?.indexOf(code) ?? -1
-
-	return {
-		// A date, time or fraction not in its list stays as the code it is.
-		category: (category === "date" || category === "time" || category === "fraction") && type < 0 ? "custom" : category,
-		decimals: Math.min(MAX_DECIMALS, first?.fractionDigits ?? 2),
+	const options: FormatOptions = {
+		category,
+		// Two, as Excel starts with, where the code's category has no decimal places to read.
+		decimals: offers(category).decimals ? Math.min(MAX_DECIMALS, first?.fractionDigits ?? 2) : 2,
 		thousands: first?.grouping ?? false,
 		negative: (red ? 1 : 0) + (parens ? 2 : 0),
-		symbol,
-		type: Math.max(0, type),
+		symbol: currencySymbolOf(code, regionSymbol) ?? (category === "accounting" ? "" : regionSymbol),
+		type: Math.max(0, TYPES[category]?.indexOf(code) ?? 0),
 		code
 	}
+
+	return sameCode(codeOf(options), code) ? options : { ...options, category: "custom" }
 }
 
 // What a category offers: decimal places, the thousands separator, a symbol, negative styles, a type list.

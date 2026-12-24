@@ -1,3 +1,4 @@
+import { TERRITORY_CURRENCIES } from "../input/currencies.generated"
 import { numFmt } from "./format"
 import { MAX_NUMFMT_LENGTH, SectionKind, Tok, type NumFmt, type NumFmtSection } from "./parse"
 
@@ -27,12 +28,71 @@ const presetLists = new Map<string, readonly NumberFormatPreset[]>()
 
 // A currency symbol as a code holds it: quoted when it has a currency sign, as typed entries write it; in a [$...]
 // bracket when it is letters only ("CHF", "kr"), as Excel writes those, since quoted letters read as a unit.
-function currencyLiteral(symbol: string): string {
+export function currencyLiteral(symbol: string): string {
 	const bare = symbol.replace(/["\-\]]/gu, "")
 
 	if (bare === "") return '"$"'
 
 	return /\p{Sc}/u.test(bare) ? `"${bare}"` : `[$${bare}]`
+}
+
+// Currency symbols without a currency sign that do not read as a unit.
+const LETTER_SYMBOLS: ReadonlySet<string> = new Set([
+	"kr",
+	"kr.",
+	"zł",
+	"Kč",
+	"Ft",
+	"lei",
+	"Fr.",
+	"SFr.",
+	"лв.",
+	"руб.",
+	"р.",
+	"Rp",
+	"RM",
+	"S/"
+])
+
+function isCurrencyCode(text: string): boolean {
+	if (!/^[A-Z]{3}$/u.test(text)) return false
+
+	// Five letters a territory, the last three its currency.
+	for (let at = 2; at < TERRITORY_CURRENCIES.length; at += 5) if (TERRITORY_CURRENCIES.startsWith(text, at)) return true
+
+	return false
+}
+
+// The currency symbol a code names: what a [$...] bracket holds before its language ("[$CHF-807]"), else a text of
+// its own that is `regionSymbol` (the locale's), a known symbol in letters or an ISO 4217 code ("zł" quoted), else a
+// currency sign with its capitals ("GH₵", "$AU"). After the number only capitals before a dollar sign belong to it,
+// and none once the number is scaled ("M€" is millions). Undefined when the code names none.
+export function currencySymbolOf(code: string, regionSymbol = ""): string | undefined {
+	const bracket = /\[\$([^\-\]]+)/u.exec(code)?.[1]?.trim()
+
+	if (bracket !== undefined && bracket !== "") return bracket
+
+	for (const section of numFmt(code).sections) {
+		// The texts between the format characters; the first stands before the number.
+		const texts = section.tokens
+			.map(token => (token.kind === Tok.LITERAL ? token.text : "\0"))
+			.join("")
+			.split("\0")
+
+		for (const [index, text] of texts.entries()) {
+			const name = text.trim()
+
+			if (name === "") continue
+			if (name === regionSymbol || LETTER_SYMBOLS.has(name) || isCurrencyCode(name)) return name
+
+			const pattern = index === 0 ? /\p{Lu}*\p{Sc}\p{Lu}*/u : section.thousands > 0 ? /\p{Sc}/u : /\p{Lu}*\$|\p{Sc}/u
+			const sign = pattern.exec(name)?.[0]
+
+			if (sign !== undefined) return sign
+		}
+	}
+
+	return undefined
 }
 
 // The Number Format list of Excel's Home tab (en-US), in its order, its currency and accounting formats in `symbol`

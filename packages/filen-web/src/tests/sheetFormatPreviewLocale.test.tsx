@@ -62,6 +62,29 @@ describe("format previews in the regional format", () => {
 		expect(document.getElementById("format-cells-sample")?.textContent).toBe("1,234.50")
 	})
 
+	it("opens a currency cell in its own currency", () => {
+		setRegionalFormat("en-US")
+		renderDialog("[$CHF]#,##0.00", null)
+
+		expect(document.getElementById("format-cells-symbol")?.textContent).toContain("CHF")
+		expect(document.getElementById("format-cells-sample")?.textContent).toBe("CHF1,234.50")
+	})
+
+	it("starts Currency in the regional format's currency for a General cell", async () => {
+		setRegionalFormat("de-DE")
+		renderDialog("General", null)
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Category" }))
+
+		const option = await screen.findByRole("option", { name: "Currency" })
+
+		fireEvent.pointerDown(option)
+		fireEvent.click(option)
+
+		expect(document.getElementById("format-cells-symbol")?.textContent).toContain("€")
+		expect(document.getElementById("format-cells-sample")?.textContent).toBe("€1.234,50")
+	})
+
 	it("shows the Number Format menu's samples with the regional separators", async () => {
 		setRegionalFormat("de-DE")
 		render(

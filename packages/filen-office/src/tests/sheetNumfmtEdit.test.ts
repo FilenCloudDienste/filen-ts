@@ -5,6 +5,7 @@ import {
 	NUMFMT_EN_US,
 	builtinFormatCode,
 	changedDecimals,
+	currencySymbolOf,
 	fitGeneral,
 	formatGeneral,
 	generalWithin,
@@ -155,6 +156,41 @@ describe("number format categories", () => {
 		expect(numFmtCategory("[$€-407] #,##0.00")).toBe("currency")
 		expect(numFmtCategory('#,##0.00 "€"')).toBe("currency")
 		expect(numFmtCategory('"Total"')).toBe("custom")
+	})
+
+	it("reads the currency symbol a code names", () => {
+		for (const symbol of ["$", "€", "￥", "₺", "zł", "CHF", "kr", "R$"])
+			for (const { category, code } of numberFormatPresets(symbol))
+				expect(currencySymbolOf(code), code).toBe(category === "currency" || category === "accounting" ? symbol : undefined)
+
+		expect(currencySymbolOf("#,##0.00 [$€-407]")).toBe("€")
+		expect(currencySymbolOf("[$US$-409]#,##0")).toBe("US$")
+		expect(currencySymbolOf('#,##0.00 "€"')).toBe("€")
+		expect(currencySymbolOf('#,##0.0, "k€"')).toBe("€")
+		expect(currencySymbolOf("R$#,##0")).toBe("R$")
+		expect(currencySymbolOf('0.00" kg"')).toBeUndefined()
+	})
+
+	it("reads a symbol's capitals on either side of its sign, but not a scaled number's unit", () => {
+		for (const symbol of ["GH₵", "CN¥", "US$", "$US", "$AU", "£GB"])
+			for (const { category, code } of numberFormatPresets(symbol))
+				if (category === "currency" || category === "accounting") expect(currencySymbolOf(code), code).toBe(symbol)
+
+		expect(currencySymbolOf('#,##0.00\\ "$AU"', "$AU")).toBe("$AU")
+		expect(currencySymbolOf('#,##0.0,,"M€"')).toBe("€")
+		expect(currencySymbolOf('#,##0.0,,"M$"')).toBe("$")
+		expect(currencySymbolOf('"US$"#,##0,"K"')).toBe("US$")
+	})
+
+	it("reads a currency spelled in quoted letters, and no other unit", () => {
+		expect(currencySymbolOf('#,##0.00\\ "zł"')).toBe("zł")
+		expect(currencySymbolOf('"CHF"\\ #,##0.00')).toBe("CHF")
+		expect(currencySymbolOf('_-* #,##0.00\\ "kr"_-;\\-* #,##0.00\\ "kr"_-;_-* "-"??\\ "kr"_-;_-@_-')).toBe("kr")
+		expect(currencySymbolOf('#,##0.00"р."')).toBe("р.")
+		expect(currencySymbolOf('"R"#,##0.00', "R")).toBe("R")
+
+		for (const code of ['"R"#,##0.00', '#,##0,"K"', '0" PCS"', '0" HFC"', '0" kr/kg"', '"CHF 1"0'])
+			expect(currencySymbolOf(code), code).toBeUndefined()
 	})
 })
 

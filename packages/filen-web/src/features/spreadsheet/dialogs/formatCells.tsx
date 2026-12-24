@@ -26,13 +26,13 @@ import {
 	MAX_DEGREES,
 	NEGATIVE_STYLES,
 	PATTERNS,
-	SYMBOLS,
 	TYPES,
 	UNDERLINES,
 	codeOf,
 	lookPatch,
 	offers,
 	optionsOf,
+	symbolsOf,
 	withAlign,
 	withIndent,
 	type CellLook,
@@ -98,7 +98,11 @@ export function FormatCellsDialog(props: FormatCellsDialogProps) {
 // Mounted per opening, so it starts from the cell's code each time.
 function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpenChange, onApply }: FormatCellsDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
-	const [options, setOptions] = useState<FormatOptions>(() => optionsOf(numFmt))
+	const sheetLocale = sheetLocaleOf(useRegionalLanguage())
+	const regionSymbol = sheetLocale.currencies?.[0] ?? "$"
+	const [options, setOptions] = useState<FormatOptions>(() => optionsOf(numFmt, regionSymbol))
+	// Those of the opening: the cell's own symbol stays offered once another is chosen.
+	const [symbols] = useState(() => symbolsOf(options.symbol, regionSymbol))
 	// The number format is sent only once one of its options was touched.
 	const [numberTouched, setNumberTouched] = useState(false)
 	const [look, setLook] = useState<CellLook>(initial)
@@ -108,7 +112,7 @@ function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpe
 	const value = sample ?? DEFAULT_SAMPLE
 	// Shown in the regional format the grid shows cells in (separators, month and day names, date patterns), so the
 	// preview reads as the cell will; followed live.
-	const locale = sheetLocaleOf(useRegionalLanguage()).numFmt
+	const locale = sheetLocale.numFmt
 	const sampleOptions: NumFmtOptions = locale === undefined ? { date1904 } : { date1904, locale }
 	// A value through a code, or nothing for a code Excel would refuse.
 	const shown = (candidate: string, of = value): string =>
@@ -143,6 +147,8 @@ function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpe
 
 	return (
 		<form
+			// The fields clamp what is typed themselves; a half-typed number must not hold Enter back.
+			noValidate
 			onSubmit={handleSubmit}
 			className="flex flex-col gap-5"
 		>
@@ -223,7 +229,7 @@ function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpe
 							<Field>
 								<FieldLabel htmlFor="format-cells-symbol">{t("previewSheetFormatSymbol")}</FieldLabel>
 								<Select
-									items={SYMBOLS.map(symbol => ({
+									items={symbols.map(symbol => ({
 										value: symbol,
 										label: symbol === "" ? t("previewSheetFormatSymbolNone") : symbol
 									}))}
@@ -239,7 +245,7 @@ function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpe
 									</SelectTrigger>
 									<SelectContent data-preview-surface>
 										<SelectGroup>
-											{SYMBOLS.map(symbol => (
+											{symbols.map(symbol => (
 												<SelectItem
 													key={symbol}
 													value={symbol}
@@ -541,7 +547,8 @@ function SwitchField({
 	)
 }
 
-// A number field kept within min..max; an empty or unreadable entry is min (0).
+// A number field kept within min..max; an empty or unreadable entry is min (0). What is typed stays shown until the
+// field is left, so a minus sign is not replaced before its digits follow.
 function NumberField({
 	id,
 	label,
@@ -559,6 +566,8 @@ function NumberField({
 	disabled?: boolean
 	onValue: (value: number) => void
 }) {
+	const [draft, setDraft] = useState<string | null>(null)
+
 	return (
 		<Field>
 			<FieldLabel htmlFor={id}>{label}</FieldLabel>
@@ -568,11 +577,15 @@ function NumberField({
 				inputMode="numeric"
 				min={min}
 				max={max}
-				value={value}
+				value={draft ?? value}
 				disabled={disabled}
+				onBlur={() => {
+					setDraft(null)
+				}}
 				onChange={event => {
 					const next = Number.parseInt(event.target.value, 10)
 
+					setDraft(event.target.value)
 					onValue(Number.isFinite(next) ? Math.max(min, Math.min(max, next)) : Math.max(min, 0))
 				}}
 			/>

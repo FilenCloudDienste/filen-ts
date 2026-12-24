@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { CellFlag, formatValue, numFmtCategory } from "@filen/office/core/sheet"
-import { codeOf, optionsOf, TYPES, type FormatOptions } from "@/features/spreadsheet/dialogs/formatCells.logic"
+import { CellFlag, COMMA_STYLE, formatValue, numberFormatPresets, numFmtCategory } from "@filen/office/core/sheet"
+import { codeOf, optionsOf, symbolsOf, TYPES, type FormatOptions } from "@/features/spreadsheet/dialogs/formatCells.logic"
 import {
 	activeFormat,
 	alignPatch,
@@ -227,6 +227,80 @@ describe("Format Cells dialog", () => {
 			expect(codeOf(optionsOf(code)), code).toBe(code)
 
 		expect(optionsOf("yyyy").category).toBe("custom")
+	})
+
+	it("keeps a code its options cannot make as a custom one", () => {
+		for (const code of [
+			"#,##0.00 [$€-407]",
+			"[$£-809]#,##0.00",
+			'#,##0.00 "€"',
+			'0.00" kg"',
+			"00000",
+			'#,##0,"K"',
+			"#,##0.00%",
+			"#,##0.00;[Red]-#,##0.00",
+			"##0.0E+0",
+			"[Red]General",
+			'@" kg"',
+			`0.${"0".repeat(31)}`
+		]) {
+			expect(optionsOf(code).category, code).toBe("custom")
+			expect(codeOf(optionsOf(code)), code).toBe(code)
+		}
+	})
+
+	it("keeps the category of a code that only spells the same thing another way", () => {
+		expect(optionsOf("GENERAL").category).toBe("general")
+		expect(optionsOf('"$"#,##0.00_);\\("$"#,##0.00\\)')).toMatchObject({ category: "currency", decimals: 2, negative: 2, symbol: "$" })
+		expect(optionsOf("$#,##0.00")).toMatchObject({ category: "currency", symbol: "$" })
+		// As currency cells of an .ods file without a format of their own are read.
+		expect(optionsOf("[$$]#,##0.00")).toMatchObject({ category: "currency", decimals: 2, symbol: "$" })
+		expect(optionsOf("[$€]#,##0.00")).toMatchObject({ category: "currency", decimals: 2, symbol: "€" })
+		expect(optionsOf("[$US$]#,##0.00")).toMatchObject({ category: "currency", decimals: 2, symbol: "US$" })
+	})
+
+	it("reads the ribbon's currency and accounting codes back in their own currency", () => {
+		for (const symbol of ["$", "€", "₹", "CHF", "kr", "zł", "R$", "GH₵", "CN¥", "$US"])
+			for (const { category, code } of numberFormatPresets(symbol)) {
+				if (category !== "currency" && category !== "accounting") continue
+
+				expect(optionsOf(code), code).toMatchObject({ category, symbol, decimals: 2 })
+				expect(codeOf(optionsOf(code)), code).toBe(code)
+			}
+	})
+
+	it("stays in the code's currency when Currency is picked for a custom code", () => {
+		const currency = (code: string): string => codeOf({ ...optionsOf(code), category: "currency" })
+
+		expect(currency("#,##0.00 [$€-407]")).toBe('"€"#,##0.00')
+		expect(currency("[$CHF-807] #,##0.00")).toBe("[$CHF]#,##0.00")
+		expect(currency('#,##0.0 "€"')).toBe('"€"#,##0.0')
+		expect(currency('#,##0.00\\ "zł"')).toBe("[$zł]#,##0.00")
+		expect(currency('"CHF" #,##0.00')).toBe("[$CHF]#,##0.00")
+		expect(currency('_-* #,##0.00\\ "zł"_-;\\-* #,##0.00\\ "zł"_-;_-* "-"??\\ "zł"_-;_-@_-')).toBe("[$zł]#,##0.00")
+		expect(codeOf({ ...optionsOf('#,##0.00\\ "$AU"', "$AU"), category: "currency" })).toBe('"$AU"#,##0.00')
+	})
+
+	it("starts a category with two decimals in the region's currency unless the code names its own", () => {
+		for (const code of ["General", "m/d/yyyy", "@", "# ?/?", "[$-F400]h:mm:ss AM/PM", "[$-F800]dddd, mmmm dd, yyyy"]) {
+			const read = optionsOf(code, "€")
+
+			expect(codeOf({ ...read, category: "number" }), code).toBe("0.00")
+			expect(codeOf({ ...read, category: "currency" }), code).toBe('"€"#,##0.00')
+		}
+
+		expect(codeOf({ ...optionsOf("General", "CHF"), category: "currency" })).toBe("[$CHF]#,##0.00")
+		expect(codeOf({ ...optionsOf("General"), category: "currency" })).toBe('"$"#,##0.00')
+		expect(optionsOf('"$"#,##0.00', "€").symbol).toBe("$")
+		expect(optionsOf(COMMA_STYLE, "€")).toMatchObject({ category: "accounting", symbol: "" })
+
+		for (const code of ["0", "0%", "#,##0"]) expect(optionsOf(code).decimals, code).toBe(0)
+	})
+
+	it("offers the region's and the cell's currency beside the common ones, each once", () => {
+		expect(symbolsOf("$", "$")).toEqual(["$", "€", "£", "¥", ""])
+		expect(symbolsOf("CHF", "€")).toEqual(["CHF", "$", "€", "£", "¥", ""])
+		expect(symbolsOf("kr", "kr")).toEqual(["kr", "$", "€", "£", "¥", ""])
 	})
 
 	it("shows a sample of what the chosen code makes", () => {
