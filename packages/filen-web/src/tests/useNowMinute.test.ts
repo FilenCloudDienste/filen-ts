@@ -2,7 +2,7 @@
 
 import { describe, it, expect, afterEach, vi } from "vitest"
 import { renderHook, act, cleanup } from "@testing-library/react"
-import { minuteStamp, useNowMinute } from "@/lib/useNowMinute"
+import { minuteStamp, useLocalDay, useNowMinute } from "@/lib/useNowMinute"
 
 const MINUTE_MS = 60_000
 // A minute-aligned instant, so every expectation below reads as a plain offset from it.
@@ -95,5 +95,52 @@ describe("useNowMinute", () => {
 		unmount()
 
 		expect(vi.getTimerCount()).toBe(0)
+	})
+})
+
+describe("useLocalDay", () => {
+	// 25 October 2026 is 25 hours long in Berlin.
+	it("re-renders once per local calendar day, not once per minute", () => {
+		vi.stubEnv("TZ", "Europe/Berlin")
+		vi.useFakeTimers()
+		vi.setSystemTime(new Date(2026, 9, 24, 23, 57, 30))
+
+		try {
+			let renders = 0
+			const { result } = renderHook(() => {
+				renders++
+
+				return useLocalDay()
+			})
+
+			expect(result.current).toBe(new Date(2026, 9, 24).getTime())
+
+			act(() => {
+				vi.advanceTimersByTime(2 * MINUTE_MS)
+			})
+
+			expect(renders).toBe(1)
+
+			act(() => {
+				vi.advanceTimersByTime(MINUTE_MS)
+			})
+
+			expect(result.current).toBe(new Date(2026, 9, 25).getTime())
+			expect(renders).toBe(2)
+
+			act(() => {
+				vi.advanceTimersByTime(24 * 60 * MINUTE_MS)
+			})
+
+			expect(renders).toBe(2)
+
+			act(() => {
+				vi.advanceTimersByTime(60 * MINUTE_MS)
+			})
+
+			expect(result.current).toBe(new Date(2026, 9, 26).getTime())
+		} finally {
+			vi.unstubAllEnvs()
+		}
 	})
 })

@@ -25,6 +25,7 @@ import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu"
 import { UserAvatar } from "@/components/userAvatar"
 import { ThreadJumpContext } from "@/features/chats/components/thread/threadJump"
 import { useTouchLongPress } from "@/lib/useTouchLongPress"
+import { useLocalDay } from "@/lib/useNowMinute"
 
 // Compact reply reference above a reply's line: the quoted sender + a one-line snippet of the referenced
 // message (denormalized snapshot on message.replyTo). Undecryptable reference bodies (message undefined)
@@ -161,6 +162,7 @@ export function MessageRow({
 	flash
 }: MessageRowProps) {
 	const { t } = useTranslation(["chats", "common"])
+	const today = useLocalDay()
 	const undecryptable = message.message === undefined
 	const own = isOwnMessage(message, currentUserId)
 	const name = messageSenderName(message)
@@ -238,7 +240,7 @@ export function MessageRow({
 
 	// The run gap sits outside the highlighted row, so the highlight covers the message only.
 	const gapClassName = runStart ? "pt-3" : undefined
-	const sentLabel = runStart ? dayTimeLabel(t, message.sentTimestamp) : undefined
+	const sentLabel = runStart ? dayTimeLabel(t, message.sentTimestamp, today) : undefined
 
 	// Placed after every hook above (including the two useStates) — an earlier return would change hook
 	// order the moment "Show" flips this to false on a mounted row. Replaces the whole ContextMenu subtree:

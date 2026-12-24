@@ -9,8 +9,9 @@ export function dayNumber(date: Date): number {
 }
 
 // Which calendar day a timestamp falls on, relative to now: drives the thread time-header label (Today /
-// Yesterday / a localized date). Pure except for the `now` clock read, which is injectable for tests.
-export function dayKind(timestamp: bigint, now: number = Date.now()): "today" | "yesterday" | "other" {
+// Yesterday / a localized date). `now` (any instant of the current day) is required: a clock read in here would
+// be missing from the React Compiler's memo keys, so the label would freeze.
+export function dayKind(timestamp: bigint, now: number): "today" | "yesterday" | "other" {
 	const key = dayNumber(new Date(Number(timestamp)))
 	const today = new Date(now)
 

@@ -56,6 +56,7 @@ import { Kbd } from "@/lib/keymap/kbd"
 import { isRecordingCombo, useBindings } from "@/lib/keymap/registry"
 import { useEditorLayerKeys } from "@/lib/keymap/editorLayerKeys"
 import { imageEditorKey, type EditorImageAction } from "@/features/preview/imageEdit/lib/keys"
+import { isTextField } from "@/lib/domEvents"
 import { useLatestRef } from "@/lib/useLatestRef"
 import { log } from "@/lib/log"
 
@@ -92,11 +93,6 @@ const MARKUP_TOOL_OF: Readonly<Record<Extract<EditorImageAction, `preview.imageT
 	"preview.imageToolArrow": "arrow",
 	"preview.imageToolText": "text",
 	"preview.imageToolEraser": "eraser"
-}
-
-// A key in a text field is the field's own (its undo, its typing); a slider thumb's range input is not one.
-function isTextField(target: EventTarget | null): boolean {
-	return target instanceof Element && target.matches("input:not([type=range]), textarea, [contenteditable]")
 }
 
 interface Snapshot {

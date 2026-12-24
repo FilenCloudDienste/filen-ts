@@ -3,6 +3,7 @@ import type { BlockedContact, ChatMessage } from "@filen/sdk-rs"
 import {
 	announcementSubject,
 	buildThreadRows,
+	countForeignTail,
 	countNewTailMessages,
 	isScrollNearBottom,
 	isScrollNearTop,
@@ -457,6 +458,24 @@ describe("countNewTailMessages — real arrival vs. older-history prepend (lengt
 		const b = mockMessage()
 
 		expect(countNewTailMessages([a, b], [a, b])).toBe(0)
+	})
+})
+
+describe("countForeignTail", () => {
+	const own = mockMessage({ senderId: 1 })
+	const foreign = mockMessage({ senderId: 2 })
+
+	it("leaves own messages out of the arrived tail, and ignores what came before it", () => {
+		expect(countForeignTail([foreign, foreign, own, foreign], 3, 1n)).toBe(2)
+		expect(countForeignTail([foreign, own], 1, 1n)).toBe(0)
+	})
+
+	it("counts nothing without an arrival", () => {
+		expect(countForeignTail([foreign], 0, 1n)).toBe(0)
+	})
+
+	it("counts everything while the account is unresolved", () => {
+		expect(countForeignTail([own, foreign], 2, undefined)).toBe(2)
 	})
 })
 

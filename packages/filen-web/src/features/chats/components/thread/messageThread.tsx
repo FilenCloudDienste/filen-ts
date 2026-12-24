@@ -28,6 +28,7 @@ import {
 	toBottomUpRows,
 	estimateThreadRowSize,
 	isGroupChat,
+	countForeignTail,
 	countNewTailMessages,
 	isScrollNearBottom,
 	isScrollNearTop,
@@ -62,6 +63,8 @@ import {
 import { ConfirmDialog } from "@/components/dialogs/confirmDialog"
 import { isMessageActionOfflineGated, type MessageActionId } from "@/features/chats/components/thread/messageMenu.logic"
 import { useIsOnline } from "@/lib/useIsOnline"
+import { useLocalDay } from "@/lib/useNowMinute"
+import { isTextField } from "@/lib/domEvents"
 import { adjacentMessageIndex, edgeMessageIndex, inChatPane, MESSAGE_FOCUS_SELECTOR } from "@/features/chats/lib/keyboard.logic"
 import {
 	newestMatchInPage,
@@ -110,11 +113,14 @@ const scrollToOffsetFromBottom: ThreadVirtualizerOptions["scrollToFn"] = (offset
 // of the message it heads.
 function TimeHeader({ timestamp }: { timestamp: bigint }) {
 	const { t } = useTranslation("chats")
+	const today = useLocalDay()
 
 	return (
 		<div className="flex items-center gap-2 px-4 pt-3 pb-1">
 			<span className="h-px flex-1 bg-border" />
-			<span className="min-w-0 truncate text-xs leading-4 font-medium text-muted-foreground">{dayTimeLabel(t, timestamp)}</span>
+			<span className="min-w-0 truncate text-xs leading-4 font-medium text-muted-foreground">
+				{dayTimeLabel(t, timestamp, today)}
+			</span>
 			<span className="h-px flex-1 bg-border" />
 		</div>
 	)
@@ -151,7 +157,6 @@ function UnreadDivider({ chat }: { chat: Chat }) {
 							disabled={pending}
 							// The visible pill only says "New"; the name and tooltip also say what activating it does.
 							aria-label={t("chatUnreadDividerMarkRead")}
-							title={t("chatUnreadDividerMarkRead")}
 							onClick={() => {
 								void handleClick()
 							}}
@@ -285,8 +290,7 @@ function ScrollToBottomFab({ count, onClick }: { count: number; onClick: (pill: 
 }
 
 export interface ThreadListHandle {
-	// An own send snaps the view back to the newest message once its bubble lands (mobile parity), without
-	// badging or announcing it.
+	// An own send snaps the view back to the newest message once its bubble lands (mobile parity).
 	followOwnSend: () => void
 }
 
@@ -297,6 +301,8 @@ interface ThreadListProps {
 	labelledBy: string
 	// Ascending, as composed for the composer; `rows` is the same list bottom-up.
 	messages: readonly ChatMessage[]
+	// `messages` without the own sends still queued or failed: what arrivals are counted over.
+	confirmedMessages: readonly ChatMessage[]
 	rows: readonly ThreadRow[]
 	// The message rows' keys, and the newest one's (the roving focus's default), derived with the rows.
 	messageKeys: ReadonlySet<string>
@@ -327,6 +333,7 @@ function ThreadList({
 	chat,
 	labelledBy,
 	messages,
+	confirmedMessages,
 	rows,
 	messageKeys,
 	newestMessageKey,
@@ -353,10 +360,16 @@ function ThreadList({
 	const olderPageRef = useRef<Promise<OlderPage> | null>(null)
 	// The last older page failed: the notice at the top offers a retry, and scrolling no longer retries on its own.
 	const [olderFailed, setOlderFailed] = useState(false)
-	const hasMoreRef = useRef(true)
+	// Where history starts: the cursor whose older page came back empty. A cursor rather than a flag, as a resync that
+	// drops the older messages leaves history to load again above it. The ref is for the paging loop, whose closure
+	// outlives the render.
+	const [historyStart, setHistoryStart] = useState<bigint | null>(null)
+	const historyStartRef = useRef<bigint | null>(null)
+	const oldestLoaded = messages[0]
+	const historyLoaded = historyStart !== null && oldestLoaded !== undefined && oldestLoaded.sentTimestamp <= historyStart
 	const lastCursorRef = useRef<bigint | null>(null)
-	// Tells the arrival effect below that the next tail growth is our own send: no badge, no announcement.
-	const suppressNextArrivalRef = useRef(false)
+	// Bumped by a new jump and on unmount: a paging run started under an earlier value stops, with no outcome.
+	const pagingRunRef = useRef(0)
 	// The scroll-to-bottom pill's derived state (thread.logic.ts's pure reducer). `atBottom` doubles as
 	// "following the tail": it drives the virtualizer's anchoring and the snap below.
 	const [affordance, setAffordance] = useState(INITIAL_SCROLL_AFFORDANCE)
@@ -378,12 +391,13 @@ function ThreadList({
 	// The match the search is on; null follows the newest one.
 	const [searchCurrentUuid, setSearchCurrentUuid] = useState<string | null>(null)
 	const [searchingOlder, setSearchingOlder] = useState(false)
-	const [historyLoaded, setHistoryLoaded] = useState(false)
 	const searchInputRef = useRef<HTMLInputElement | null>(null)
 	const revealed = useRevealedBlockedMessages(state => state.revealed)
 	// The message a reply quote just jumped to.
 	const [flashUuid, setFlashUuid] = useState<string | null>(null)
 	const needle = searchOpen ? threadSearchNeedle(searchQuery) : ""
+	// The live needle, for a search of older history that finishes after it changed.
+	const needleRef = useRef(needle)
 	const matches = threadSearchMatches(messages, needle, blocked, revealed)
 	const matchSet = new Set(matches)
 	const currentMatch = searchCurrentUuid === null ? (matches[0] ?? null) : matchSet.has(searchCurrentUuid) ? searchCurrentUuid : null
@@ -425,7 +439,15 @@ function ThreadList({
 
 	useLayoutEffect(() => {
 		rowsRef.current = rows
+		needleRef.current = needle
 	})
+
+	useEffect(
+		() => () => {
+			pagingRunRef.current += 1
+		},
+		[]
+	)
 
 	// Brings the search's current match into view; focus stays in the search box.
 	useEffect(() => {
@@ -458,7 +480,6 @@ function ThreadList({
 		ref,
 		() => ({
 			followOwnSend: () => {
-				suppressNextArrivalRef.current = true
 				setAffordance(INITIAL_SCROLL_AFFORDANCE)
 			}
 		}),
@@ -467,32 +488,27 @@ function ThreadList({
 
 	// Grow the pill's count when messages land at the TAIL while the user is scrolled up (thread.logic.ts's
 	// reducer no-ops this while at bottom). Keyed off countNewTailMessages, not raw length growth: a
-	// loadOlderChatMessages prepend also grows `messages.length`, and that must NOT inflate this count.
+	// loadOlderChatMessages prepend also grows the list, and that must NOT inflate this count.
 	useEffect(() => {
-		const newTailCount = countNewTailMessages(prevMessagesRef.current, messages)
-		prevMessagesRef.current = messages
+		const newTailCount = countNewTailMessages(prevMessagesRef.current, confirmedMessages)
+		prevMessagesRef.current = confirmedMessages
 
 		if (newTailCount <= 0) {
 			return
 		}
 
-		if (suppressNextArrivalRef.current) {
-			suppressNextArrivalRef.current = false
-			return
-		}
-
 		// Whole-batch derivation (thread.logic.ts): a refetch can land several messages from several senders
 		// in one write, and self/blocked senders are dropped from both the count and the name there.
-		const subject = announcementSubject(messages, newTailCount, currentUserId, blocked)
+		const subject = announcementSubject(confirmedMessages, newTailCount, currentUserId, blocked)
 
 		if (subject !== null) {
 			setAnnouncement(prev => nextAnnouncement(prev, subject.count, subject.name))
 		}
 
-		// The pill's count deliberately still includes blocked arrivals — it names nobody, and splitting
-		// its count from the row list would make it lie about how far the thread has grown.
-		setAffordance(prev => nextScrollAffordanceState(prev, { kind: "messagesArrived", count: newTailCount }))
-	}, [messages, currentUserId, blocked])
+		const pillCount = countForeignTail(confirmedMessages, newTailCount, currentUserId)
+
+		setAffordance(prev => nextScrollAffordanceState(prev, { kind: "messagesArrived", count: pillCount }))
+	}, [confirmedMessages, currentUserId, blocked])
 
 	// A reader who is following but sits a few px above the bottom (or an own send from anywhere) would
 	// otherwise keep the new message just out of view. At offset 0 the layout already shows it, so the
@@ -745,9 +761,9 @@ function ThreadList({
 		ON_FOCUSED_MESSAGE
 	)
 
-	// One older page before `before`, or the one already loading. An empty page once history has ended.
+	// One older page before `before`, or the one already loading. An empty page once `before` is where history starts.
 	function loadOlderPage(before: bigint): Promise<OlderPage> {
-		if (!hasMoreRef.current) {
+		if (historyStartRef.current !== null && before <= historyStartRef.current) {
 			return Promise.resolve([])
 		}
 
@@ -776,8 +792,8 @@ function ThreadList({
 				lastCursorRef.current = null
 				setOlderFailed(true)
 			} else if (page.length === 0) {
-				hasMoreRef.current = false
-				setHistoryLoaded(true)
+				historyStartRef.current = before
+				setHistoryStart(before)
 			}
 
 			return page
@@ -801,15 +817,21 @@ function ThreadList({
 		await loadOlderPage(oldest.sentTimestamp)
 	}
 
-	// Pages older history in until `found` accepts a page, history ends or `maxPages` pages have loaded.
+	// Pages older history in until `found` accepts a page, history ends or `maxPages` pages have loaded. "cancelled" once
+	// `run` is no longer the current one (pagingRunRef).
 	async function pageOlderUntil(
 		found: (page: readonly ChatMessage[]) => boolean,
-		maxPages: number
-	): Promise<"found" | "notFound" | "failed"> {
+		maxPages: number,
+		run: number
+	): Promise<"found" | "notFound" | "failed" | "cancelled"> {
 		let cursor = messages[0]?.sentTimestamp
 
 		for (let pages = 0; pages < maxPages && cursor !== undefined; pages++) {
 			const page = await loadOlderPage(cursor)
+
+			if (pagingRunRef.current !== run) {
+				return "cancelled"
+			}
 
 			if (page === "failed") {
 				return "failed"
@@ -825,30 +847,40 @@ function ThreadList({
 		return "notFound"
 	}
 
-	// Focuses a loaded message and highlights it briefly. False when it is not loaded.
-	function revealMessage(uuid: string): boolean {
+	// Moves to a loaded message and highlights it briefly, focusing it with `focus`. False when it is not loaded.
+	function revealMessage(uuid: string, focus: boolean): boolean {
 		const index = rowsRef.current.findIndex(row => row.key === uuid)
 
 		if (index === -1) {
 			return false
 		}
 
-		focusMessageAt(index)
+		if (focus) {
+			focusMessageAt(index)
+		} else {
+			list.handle.scrollToIndex(index, { align: "center" })
+		}
+
 		setFlashUuid(uuid)
 
 		return true
 	}
 
 	// A reply quote's click: the quoted message, paging older history in toward it when it is not loaded yet. A page
-	// that fails shows the notice at the top instead.
+	// that fails shows the notice at the top instead. A text field the reader moved to while the pages loaded keeps the
+	// focus: their next keys would otherwise act on the message.
 	async function jumpToMessage(uuid: string): Promise<void> {
-		if (revealMessage(uuid)) {
+		const run = pagingRunRef.current + 1
+
+		pagingRunRef.current = run
+
+		if (revealMessage(uuid, true)) {
 			return
 		}
 
-		const outcome = await pageOlderUntil(page => page.some(entry => entry.uuid === uuid), JUMP_PAGES)
+		const outcome = await pageOlderUntil(page => page.some(entry => entry.uuid === uuid), JUMP_PAGES, run)
 
-		if (outcome === "failed") {
+		if (outcome === "failed" || outcome === "cancelled") {
 			return
 		}
 
@@ -860,7 +892,7 @@ function ThreadList({
 
 		// The page renders in on a later frame.
 		const attempt = (left: number): void => {
-			if (!revealMessage(uuid) && left > 1) {
+			if (pagingRunRef.current === run && !revealMessage(uuid, !isTextField(document.activeElement)) && left > 1) {
 				requestAnimationFrame(() => {
 					attempt(left - 1)
 				})
@@ -898,7 +930,8 @@ function ThreadList({
 		}
 	}
 
-	// Pages older history in until a page holds a match, and moves the search to the newest one there.
+	// Pages older history in until a page holds a match, and moves the search to the newest one there. Stops without
+	// one once the query changed or the search closed.
 	async function searchOlder(): Promise<void> {
 		if (searchingOlder || needle.length === 0) {
 			return
@@ -908,15 +941,23 @@ function ThreadList({
 
 		const hit: { message?: ChatMessage | undefined } = {}
 
-		await pageOlderUntil(page => {
-			hit.message = newestMatchInPage(page, needle, blocked)
+		await pageOlderUntil(
+			page => {
+				if (needleRef.current !== needle) {
+					return true
+				}
 
-			return hit.message !== undefined
-		}, SEARCH_OLDER_PAGES)
+				hit.message = newestMatchInPage(page, needle, blocked)
+
+				return hit.message !== undefined
+			},
+			SEARCH_OLDER_PAGES,
+			pagingRunRef.current
+		)
 
 		setSearchingOlder(false)
 
-		if (hit.message !== undefined) {
+		if (hit.message !== undefined && needleRef.current === needle) {
 			setSearchCurrentUuid(hit.message.uuid)
 		}
 	}
@@ -1180,6 +1221,7 @@ export function MessageThread({ chat }: { chat: Chat }) {
 	// uuids of uncommitted optimistic entries (queued or failed) — their uuid IS their inflightId, so the
 	// composer excludes them from the ArrowUp-edit target (an uncommitted send has no server uuid to edit).
 	const nonConfirmedUuids = new Set<string>([...queuedMessages, ...failedMessages].map(message => message.uuid))
+	const confirmedMessages = nonConfirmedUuids.size === 0 ? messages : messages.filter(message => !nonConfirmedUuids.has(message.uuid))
 	const dialogHost = useChatDialogHost()
 	const blockConfirm = useMessageBlockConfirm()
 	const threadListRef = useRef<ThreadListHandle | null>(null)
@@ -1285,6 +1327,7 @@ export function MessageThread({ chat }: { chat: Chat }) {
 					chat={chat}
 					labelledBy={titleId}
 					messages={messages}
+					confirmedMessages={confirmedMessages}
 					rows={rows}
 					messageKeys={messageKeys}
 					newestMessageKey={newestMessageKey}

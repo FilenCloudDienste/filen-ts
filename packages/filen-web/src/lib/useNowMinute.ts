@@ -13,3 +13,13 @@ const tick = createMinuteTick()
 export function useNowMinute(): number {
 	return useSyncExternalStore(tick.subscribe, tick.getSnapshot, tick.getSnapshot)
 }
+
+function localDay(): number {
+	return new Date().setHours(0, 0, 0, 0)
+}
+
+// The start of the current local day, on the same tick, for a label that names a day: its subscribers re-render once
+// a day.
+export function useLocalDay(): number {
+	return useSyncExternalStore(tick.subscribe, localDay, localDay)
+}

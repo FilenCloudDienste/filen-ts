@@ -185,6 +185,8 @@ export function isScrollNearTop(scrollTop: number, scrollHeight: number, clientH
 // prepend (loadOlderChatMessages grows the HEAD, leaving the tail untouched) — both grow `.length`.
 // Walking backward from `next`'s end to find `previous`'s last message pinpoints exactly how many rows
 // landed after it; a pure prepend finds it still last (0), a real arrival finds it short of the end (>0).
+// Both snapshots hold confirmed messages only: a queued or failed own send always sorts last, so an arrival
+// would never land after it.
 // Returns 0 (never guesses) when there's no prior snapshot or the prior last message is gone from `next`
 // (e.g. a delete) — those aren't "new arrivals" this affordance should badge.
 export function countNewTailMessages(previous: readonly ChatMessage[], next: readonly ChatMessage[]): number {
@@ -201,6 +203,23 @@ export function countNewTailMessages(previous: readonly ChatMessage[], next: rea
 	}
 
 	return 0
+}
+
+// How many of the arrived tail the scroll-to-bottom pill counts: own messages (a commit, or a send from another
+// device) are not news to the reader. Blocked senders do count: the pill names nobody, and leaving them out would
+// make it lie about how far the thread has grown.
+export function countForeignTail(messages: readonly ChatMessage[], newTailCount: number, currentUserId: bigint | undefined): number {
+	let count = 0
+
+	for (let i = Math.max(0, messages.length - newTailCount); i < messages.length; i++) {
+		const message = messages[i]
+
+		if (message !== undefined && !isOwnMessage(message, currentUserId)) {
+			count += 1
+		}
+	}
+
+	return count
 }
 
 // Scroll-to-bottom affordance state (the floating pill that appears once the user has scrolled up AND a

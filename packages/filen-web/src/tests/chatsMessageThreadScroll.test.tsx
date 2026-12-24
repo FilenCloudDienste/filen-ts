@@ -109,6 +109,7 @@ import { registerAllActions } from "@/lib/keymap/actions"
 import { liveActionIds } from "@/lib/keymap/liveActions"
 import { MessageThread } from "@/features/chats/components/thread/messageThread"
 import { RUN_CONTINUATION_ROW_ESTIMATE } from "@/features/chats/components/thread/thread.logic"
+import { useChatsInflightStore } from "@/features/chats/store/useChatsInflight"
 import { testUuid } from "@/tests/support/uuid"
 import { mockChatMessage, mockUndecryptableChat } from "@/tests/fixtures/sdk"
 
@@ -187,6 +188,8 @@ beforeEach(() => {
 	failedChats.clear()
 	refetchMessages.mockReset()
 	loadOlderChatMessages.mockReset()
+	toastError.mockReset()
+	useChatsInflightStore.setState({ inflightMessages: {}, inflightErrors: {} })
 	geometry.scrollHeight = 1000
 })
 
@@ -324,6 +327,126 @@ describe("MessageThread — following the tail", () => {
 	})
 })
 
+// Own sends that are queued or failed sort after every confirmed message, so they are never what an arrival is counted from.
+describe("MessageThread — arrivals around own unconfirmed sends", () => {
+	type SendState = "queued" | "failed"
+
+	function setUnconfirmed(open: Chat, state: SendState | null): void {
+		const own = { ...message("a", "mine", 250n, 7), inflightId: testUuid("mine") }
+
+		useChatsInflightStore.setState({
+			inflightMessages: state === "queued" ? { [open.uuid]: { chat: open, messages: [own] } } : {},
+			inflightErrors:
+				state === "failed"
+					? {
+							[own.inflightId]: {
+								error: { kind: "Server", message: "rejected" } as never,
+								permanentRejections: 3,
+								message: own
+							}
+						}
+					: {}
+		})
+	}
+
+	function logText(): string {
+		return screen.getByRole("log").textContent
+	}
+
+	it.each<SendState>(["queued", "failed"])("badges and announces an arrival while an own send is %s", state => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [message("a", "m1", 100n), message("a", "m2", 200n)])
+		setUnconfirmed(a, state)
+
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+
+		scrollTo(scrollContainer(), -400)
+		arrive(a, message("a", "m3", 300n), rerender)
+
+		expect(screen.getAllByTestId("message").map(row => row.textContent)).toEqual(["m1", "m2", "m3", "mine"])
+		expect(screen.getByText("1 new")).toBeTruthy()
+		expect(logText()).toBe("New message from Peer")
+	})
+
+	it("neither badges nor announces the commit of an own send after the reader scrolled up", () => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [message("a", "m1", 100n), message("a", "m2", 200n)])
+
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+
+		fireEvent.click(screen.getByText("Send"))
+		act(() => {
+			setUnconfirmed(a, "queued")
+		})
+		scrollTo(scrollContainer(), -400)
+		arrive(a, message("a", "m3", 300n), rerender)
+
+		expect(screen.getByText("1 new")).toBeTruthy()
+
+		act(() => {
+			setUnconfirmed(a, null)
+			arrive(a, message("a", "committed", 400n, 7), rerender)
+		})
+
+		expect(screen.getByText("1 new")).toBeTruthy()
+		expect(logText()).toBe("New message from Peer")
+
+		arrive(a, message("a", "m4", 500n), rerender)
+
+		expect(screen.getByText("2 new")).toBeTruthy()
+	})
+
+	it("announces the first reply in a conversation the reader opened with their own message", () => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [])
+
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+
+		fireEvent.click(screen.getByText("Send"))
+		act(() => {
+			setUnconfirmed(a, "queued")
+		})
+		act(() => {
+			setUnconfirmed(a, null)
+			arrive(a, message("a", "committed", 300n, 7), rerender)
+		})
+
+		expect(logText()).toBe("")
+
+		arrive(a, message("a", "reply", 400n), rerender)
+
+		expect(logText()).toBe("New message from Peer")
+	})
+})
+
+describe("MessageThread — time headers", () => {
+	it("moves a header from Today to Yesterday when the day changes under an open thread", () => {
+		vi.useFakeTimers()
+
+		try {
+			vi.setSystemTime(new Date(2026, 5, 14, 23, 59, 30))
+
+			const a = chat("a")
+			messagesByChat.set(a.uuid, [message("a", "m1", BigInt(new Date(2026, 5, 14, 22).getTime()))])
+
+			const { unmount } = render(createElement(MessageThread, { chat: a }))
+
+			expect(screen.getByText(/^Today/)).toBeTruthy()
+
+			act(() => {
+				vi.advanceTimersByTime(60_000)
+			})
+
+			expect(screen.queryByText(/^Today/)).toBeNull()
+			expect(screen.getByText(/^Yesterday/)).toBeTruthy()
+
+			unmount()
+		} finally {
+			vi.useRealTimers()
+		}
+	})
+})
+
 // scrollHeight 1000, clientHeight 300: the top edge sits at scrollTop -700.
 describe("MessageThread — loading older pages", () => {
 	it("pages in older history near the top only", async () => {
@@ -348,6 +471,47 @@ describe("MessageThread — loading older pages", () => {
 
 		expect(loadOlderChatMessages).toHaveBeenCalledTimes(1)
 		expect(loadOlderChatMessages.mock.calls[0]?.[1]).toBe(100n)
+	})
+
+	it("pages again after a resync replaced a history whose start had been reached", async () => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [message("a", "m1", 100n), message("a", "m2", 200n)])
+		loadOlderChatMessages.mockResolvedValue([])
+
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+		const el = scrollContainer()
+
+		async function scrollToTop(): Promise<void> {
+			await act(async () => {
+				scrollTo(el, -700)
+				await Promise.resolve()
+			})
+		}
+
+		await scrollToTop()
+		expect(loadOlderChatMessages.mock.calls.map(call => call[1])).toEqual([100n])
+
+		// The newest page after a long disconnect no longer reaches the cached messages, which are dropped.
+		messagesByChat.set(a.uuid, [message("a", "n1", 9_000n), message("a", "n2", 9_100n)])
+		rerender(createElement(MessageThread, { chat: { ...a } }))
+		pressModF(el)
+		fireEvent.change(screen.getByRole("textbox", { name: "Search this conversation" }), { target: { value: "n1" } })
+
+		expect(screen.getByRole("button", { name: "Search older messages" })).toBeTruthy()
+
+		loadOlderChatMessages.mockImplementationOnce(() => {
+			messagesByChat.set(a.uuid, [message("a", "m1", 100n), ...(messagesByChat.get(a.uuid) ?? [])])
+
+			return Promise.resolve([message("a", "m1", 100n)])
+		})
+		await scrollToTop()
+		expect(loadOlderChatMessages.mock.calls.map(call => call[1])).toEqual([100n, 9_000n])
+
+		// Back at the known start: nothing more is asked for.
+		rerender(createElement(MessageThread, { chat: { ...a } }))
+		await scrollToTop()
+		expect(loadOlderChatMessages).toHaveBeenCalledTimes(2)
+		expect(screen.queryByRole("button", { name: "Search older messages" })).toBeNull()
 	})
 
 	it("shows the spinner first in the DOM, where it sits on screen", () => {
@@ -474,7 +638,8 @@ describe("MessageThread — unread divider", () => {
 
 		expect(divider.textContent).toBe("New")
 		expect(divider.getAttribute("aria-label")).toMatch(/^New.*mark as read/i)
-		expect(divider.getAttribute("title")).toBe(divider.getAttribute("aria-label"))
+		// The app tooltip shows the same text: a native title would show it a second time.
+		expect(divider.hasAttribute("title")).toBe(false)
 	})
 })
 
@@ -742,7 +907,51 @@ describe("MessageThread — search in the conversation", () => {
 		expect(screen.getByText("2 of 2")).toBeTruthy()
 		expect(currentMatchText()).toBe("lunch yesterday")
 	})
+
+	it("drops a search of older history once the query changes, keeping the new query's match", async () => {
+		const a = chat("a")
+		messagesByChat.set(a.uuid, [textMessage("m2", "dinner", 200n), textMessage("m3", "lunch today", 300n)])
+
+		const pages = deferredPages()
+
+		render(createElement(MessageThread, { chat: a }))
+		const input = openSearch()
+
+		fireEvent.change(input, { target: { value: "lunch" } })
+		fireEvent.click(screen.getByRole("button", { name: "Search older messages" }))
+		fireEvent.change(input, { target: { value: "dinner" } })
+
+		expect(screen.getByText("1 of 1")).toBeTruthy()
+
+		await pages.resolve(0, [textMessage("m1", "lunch yesterday", 100n)])
+
+		expect(screen.getByText("1 of 1")).toBeTruthy()
+		expect(currentMatchText()).toBe("dinner")
+		// The abandoned query pages no further, and the new one may start its own search.
+		expect(loadOlderChatMessages).toHaveBeenCalledTimes(1)
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: "Search older messages" }).disabled).toBe(false)
+	})
 })
+
+// Older pages that land when the test says so.
+function deferredPages(): { resolve: (call: number, page: ChatMessage[]) => Promise<void> } {
+	const resolvers: ((page: ChatMessage[]) => void)[] = []
+
+	loadOlderChatMessages.mockImplementation(
+		() =>
+			new Promise<ChatMessage[]>(resolve => {
+				resolvers.push(resolve)
+			})
+	)
+
+	return {
+		resolve: (call, page) =>
+			act(async () => {
+				resolvers[call]?.(page)
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+	}
+}
 
 describe("MessageThread — reply quotes", () => {
 	function reply(label: string, to: ChatMessage, sentTimestamp: bigint): ChatMessage {
@@ -809,6 +1018,97 @@ describe("MessageThread — reply quotes", () => {
 		await waitFor(() => {
 			expect(toastError).toHaveBeenCalledWith("The original message isn't available")
 		})
+	})
+
+	it("stops paging, and stays silent, once another conversation is open", async () => {
+		const a = chat("a")
+		const b = chat("b")
+		const quoted = textMessage("gone", "deleted", 50n)
+		messagesByChat.set(a.uuid, [reply("m9", quoted, 900n)])
+		messagesByChat.set(b.uuid, [message("b", "b1", 100n)])
+
+		const pages = deferredPages()
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+
+		fireEvent.click(screen.getByRole("button", { name: "Go to the original message" }))
+		await pages.resolve(0, [textMessage("m8", "older", 800n)])
+
+		expect(loadOlderChatMessages).toHaveBeenCalledTimes(2)
+
+		rerender(createElement(MessageThread, { chat: b }))
+		await pages.resolve(1, [textMessage("m7", "older still", 700n)])
+		await pages.resolve(2, [])
+
+		expect(loadOlderChatMessages).toHaveBeenCalledTimes(2)
+		expect(toastError).not.toHaveBeenCalled()
+	})
+
+	it("lets a second quote's jump replace the first one's outcome", async () => {
+		const a = chat("a")
+		const first = textMessage("m1", "first question", 100n)
+		const loaded = textMessage("m2", "second question", 200n)
+		messagesByChat.set(a.uuid, [loaded, reply("m3", first, 300n), reply("m4", loaded, 400n)])
+
+		const pages = deferredPages()
+
+		render(createElement(MessageThread, { chat: a }))
+
+		const [toFirst, toLoaded] = screen.getAllByRole("button", { name: "Go to the original message" })
+
+		if (toFirst === undefined || toLoaded === undefined) {
+			throw new Error("quotes not rendered")
+		}
+
+		fireEvent.click(toFirst)
+		fireEvent.click(toLoaded)
+		await pages.resolve(0, [])
+
+		expect(document.activeElement).toBe(screen.getByText("second question"))
+		expect(toastError).not.toHaveBeenCalled()
+	})
+
+	it("ends a running search of older history when a quote is followed, leaving the search ready to run again", async () => {
+		const a = chat("a")
+		const loaded = textMessage("m2", "the question", 200n)
+		messagesByChat.set(a.uuid, [loaded, reply("m3", loaded, 300n)])
+
+		const pages = deferredPages()
+
+		render(createElement(MessageThread, { chat: a }))
+		pressModF(scrollContainer())
+		fireEvent.change(screen.getByRole("textbox", { name: "Search this conversation" }), { target: { value: "question" } })
+		fireEvent.click(screen.getByRole("button", { name: "Search older messages" }))
+		fireEvent.click(screen.getByRole("button", { name: "Go to the original message" }))
+		await pages.resolve(0, [textMessage("m1", "older", 100n)])
+
+		expect(loadOlderChatMessages).toHaveBeenCalledTimes(1)
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: "Search older messages" }).disabled).toBe(false)
+	})
+
+	it("highlights the message without taking the focus from a text field the reader moved to", async () => {
+		const a = chat("a")
+		const quoted = textMessage("m1", "the question", 100n)
+		messagesByChat.set(a.uuid, [reply("m2", quoted, 200n)])
+
+		const pages = deferredPages()
+		const { rerender } = render(createElement(MessageThread, { chat: a }))
+		const field = document.body.appendChild(document.createElement("textarea"))
+
+		try {
+			fireEvent.click(screen.getByRole("button", { name: "Go to the original message" }))
+			field.focus()
+			messagesByChat.set(a.uuid, [quoted, ...(messagesByChat.get(a.uuid) ?? [])])
+			await pages.resolve(0, [quoted])
+			rerender(createElement(MessageThread, { chat: { ...a } }))
+
+			await waitFor(() => {
+				expect(screen.getByText("the question").hasAttribute("data-flash")).toBe(true)
+			})
+
+			expect(document.activeElement).toBe(field)
+		} finally {
+			field.remove()
+		}
 	})
 })
 

@@ -6,6 +6,12 @@ export function stopRowPropagation(event: SyntheticEvent): void {
 	event.stopPropagation()
 }
 
+// Whether typing goes to `target`: its keys are its own, and moving the focus off it would send the next ones elsewhere.
+// A slider thumb's range input is not one.
+export function isTextField(target: EventTarget | null): boolean {
+	return target instanceof Element && target.matches("input:not([type=range]), textarea, [contenteditable]")
+}
+
 // What keeps the browser's own context menu inside a menu popup.
 const NATIVE_CONTEXT_MENU_TARGETS = "a[href], input, textarea, [contenteditable]:not([contenteditable='false'])"
 

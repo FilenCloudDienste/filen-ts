@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { describe, expect, it, vi } from "vitest"
-import { cleanup, render, screen, fireEvent, within, waitFor } from "@testing-library/react"
+import { act, cleanup, render, screen, fireEvent, within, waitFor } from "@testing-library/react"
 import { createElement } from "react"
 import { QueryClient } from "@tanstack/react-query"
 import { deriveBlockedUsers } from "@filen/shared"
@@ -95,6 +95,43 @@ describe("MessageRow action model", () => {
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }))
 
 		expect(dispatched()).toEqual(["copy"])
+	})
+})
+
+describe("MessageRow run time", () => {
+	it("names the day it was sent on, following the day while mounted", () => {
+		vi.useFakeTimers()
+
+		try {
+			vi.setSystemTime(new Date(2026, 5, 14, 23, 59, 30))
+			useMessageActions.mockReturnValue({ descriptors, runAction })
+
+			const { container, unmount } = render(
+				createElement(MessageRow, {
+					chat,
+					message: { ...message, sentTimestamp: BigInt(new Date(2026, 5, 14, 22).getTime()) },
+					runStart: true,
+					currentUserId: 1n,
+					ownAvatarUrl: undefined,
+					blocked: deriveBlockedUsers([]),
+					active: false,
+					actionsRef: null,
+					replying: false
+				})
+			)
+
+			expect(container.querySelector("time")?.title).toMatch(/^Today/)
+
+			act(() => {
+				vi.advanceTimersByTime(60_000)
+			})
+
+			expect(container.querySelector("time")?.title).toMatch(/^Yesterday/)
+
+			unmount()
+		} finally {
+			vi.useRealTimers()
+		}
 	})
 })
 
