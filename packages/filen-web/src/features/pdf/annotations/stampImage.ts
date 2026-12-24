@@ -3,6 +3,7 @@ import type { DriveItem } from "@/features/drive/lib/item"
 import { extensionOf, itemTypeExtension } from "@/features/drive/lib/preview.logic"
 import { IMAGE_FORMATS, type ImageDecode, type ImageFormat } from "@/features/preview/lib/imageFormat"
 import { sniffImage } from "@/features/preview/lib/imageSniff/sniffImage"
+import { heicColorSpace, rasterImageData } from "@/features/preview/lib/rasterCodecs/heicColor"
 import { decodeRasterRgba, displayRaster, RASTER_BYTES_PER_PIXEL } from "@/features/preview/lib/rasterDecode"
 import { deviceProfile } from "@/lib/deviceProfile"
 import { workerDecodePixels } from "@/lib/pixelBudget"
@@ -112,10 +113,11 @@ async function mupdfPage(
 
 // A HEIC picture as a bitmap whose long side is at most `maxSide`, never scaled up. The worker decodes it at full size
 // (orientation applied); the bitmap is made at the smaller size, so the page never holds a full-size bitmap beside that
-// frame, and the frame goes with this call.
+// frame, and the frame goes with this call. Its samples are in the file's own colour space, which the canvas it is drawn on
+// converts from.
 export async function fittedHeicBitmap(bytes: Uint8Array, maxSide: number): Promise<ImageBitmap> {
 	const decoded = await decodeRasterRgba("heic", bytes, Number.POSITIVE_INFINITY)
-	const frame = new ImageData(decoded.data, decoded.width, decoded.height)
+	const frame = rasterImageData(decoded, heicColorSpace(bytes))
 	const scale = maxSide / Math.max(decoded.width, decoded.height)
 
 	if (scale >= 1) return await createImageBitmap(frame)

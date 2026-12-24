@@ -15,6 +15,7 @@ import { runCreateDirectory, type CreateDirectoryDeps } from "@/features/drive/l
 import type { DriveItem } from "@/features/drive/lib/item"
 import { claimUploadName } from "@/features/drive/lib/uploadClaims"
 import {
+	claimUnconvertedName,
 	findNameConflicts,
 	namesHeldIn,
 	nestedPolicyOf,
@@ -27,6 +28,7 @@ import {
 	defaultDirectoryMergeDeps,
 	nestedDirectoryDecision,
 	nestedFileDecision,
+	nestedUnconvertedDecision,
 	RunDirectories,
 	type DirectoryMergeDeps,
 	type NestedDirectoryDecision,
@@ -41,8 +43,9 @@ import {
 	newUploadBatchRef,
 	startUploadsAgain,
 	uploadBatchControl,
-	withUploadName,
+	withPreparedName,
 	type RunUploadDeps,
+	type UploadNames,
 	type UploadRename,
 	type QuotaStop,
 	type UploadBatchControl,
@@ -112,12 +115,11 @@ function pickedPath(path: string): string {
 // carrying its directory-relative path) plus the unique sub-directory paths to recreate.
 // ---------------------------------------------------------------------------
 
-export interface CollectedFile {
+// `rename` and `unconverted`: a top-level file's names, as its check settled them.
+export interface CollectedFile extends UploadNames {
 	file: File
 	// Its first segment is its top-level entry's key (topLevelKey).
 	relPath: string
-	// A top-level file's name from its conflict (Keep both).
-	rename?: UploadRename | undefined
 }
 
 export interface CollectedDirectoryUpload {
@@ -768,7 +770,7 @@ async function uploadTree(
 	// Tower layer throttles real upload concurrency, never reimplemented here.
 	const [fileOutcomes] = await Promise.all([
 		Promise.all(
-			files.map(async ({ file: picked, relPath, rename }): Promise<UploadOutcome["status"] | "skipped"> => {
+			files.map(async ({ file: picked, relPath, rename, unconverted }): Promise<UploadOutcome["status"] | "skipped"> => {
 				const file = fileNamed(picked, remote(picked.name))
 				const run = fileRunOf(relPath)
 				const parent = await parentOf(relPath)
@@ -793,13 +795,17 @@ async function uploadTree(
 				}
 
 				const convert = await convertHeic
-				let uploadRename = rename
-				let release: (() => void) | undefined
+				const names: UploadNames = { rename, unconverted }
+				const releases: (() => void)[] = []
+				// A HEIC file the policy leaves out if it goes up unconverted.
+				let skipUnconverted = false
 
 				// A top-level file's name was settled with its conflict, before the run.
 				if (dirnameOf(relPath) !== null) {
-					const planned = convert && isHeicUploadName(file.name) ? renameToJpg(file.name) : file.name
-					const decision = nestedFileDecision(parent, planned, answeredPolicy(relPath) ?? "replace")
+					const converting = convert && isHeicUploadName(file.name)
+					const planned = converting ? renameToJpg(file.name) : file.name
+					const policy = answeredPolicy(relPath) ?? "replace"
+					const decision = nestedFileDecision(parent, planned, policy)
 
 					if (decision.action === "skip") {
 						skipFile(run, file.size)
@@ -807,8 +813,19 @@ async function uploadTree(
 						return "skipped"
 					}
 
-					uploadRename = decision.name === planned ? undefined : { from: planned, to: decision.name }
-					release = claimUploadName(parent.uuid, decision.name, "file")
+					names.rename = decision.name === planned ? undefined : { from: planned, to: decision.name }
+					releases.push(claimUploadName(parent.uuid, decision.name, "file"))
+
+					if (converting) {
+						const own = nestedUnconvertedDecision(parent, file.name, names.rename !== undefined, policy)
+
+						if (own.action === "skip") {
+							skipUnconverted = true
+						} else {
+							names.unconverted = own.name
+							releases.push(claimUploadName(parent.uuid, own.name, "file"))
+						}
+					}
 				}
 
 				try {
@@ -822,10 +839,17 @@ async function uploadTree(
 								return "cancelled"
 							}
 
+							// One left unconverted because its batch stopped is refused like the rest, not left out.
+							if (skipUnconverted && prepared === file && quotaStop.refusal === undefined) {
+								skipFile(run, file.size)
+
+								return "skipped"
+							}
+
 							return (
 								await runUpload(deps.upload, {
 									parentUuid: parent.uuid,
-									file: withUploadName(prepared, uploadRename),
+									file: withPreparedName(file, prepared, names),
 									batch: run,
 									name: pickedPath(relPath),
 									quotaStop,
@@ -837,7 +861,9 @@ async function uploadTree(
 						() => isCancelled(run) || quotaStop.refusal !== undefined
 					)
 				} finally {
-					release?.()
+					for (const release of releases) {
+						release()
+					}
 				}
 			})
 		),
@@ -1183,9 +1209,9 @@ function withoutTopLevel(collected: CollectedDirectoryUpload, keys: ReadonlySet<
 }
 
 // The collected tree under the names its top-level conflicts gave: a renamed directory's paths start with its new
-// name, a renamed file uploads under its new one.
+// name, a renamed file uploads under its new one, a HEIC file left unconverted under the one settled for that.
 function renameTopLevel(collected: CollectedDirectoryUpload, plan: TopLevelPlan): CollectedDirectoryUpload {
-	if (plan.directoryRenames.size === 0 && plan.fileRenames.size === 0) {
+	if (plan.directoryRenames.size === 0 && plan.fileRenames.size === 0 && plan.unconverted.size === 0) {
 		return collected
 	}
 
@@ -1199,9 +1225,9 @@ function renameTopLevel(collected: CollectedDirectoryUpload, plan: TopLevelPlan)
 	return {
 		dirs: collected.dirs.map(renamed),
 		files: collected.files.map(entry => {
-			const fileRename = topLevelOf(entry.relPath) === null ? plan.fileRenames.get(entry.relPath) : undefined
-
-			return fileRename === undefined ? { ...entry, relPath: renamed(entry.relPath) } : { ...entry, rename: fileRename }
+			return topLevelOf(entry.relPath) === null
+				? { ...entry, rename: plan.fileRenames.get(entry.relPath), unconverted: plan.unconverted.get(entry.relPath) }
+				: { ...entry, relPath: renamed(entry.relPath) }
 		}),
 		skipped: collected.skipped
 	}
@@ -1213,6 +1239,8 @@ interface TopLevelCandidate {
 	local: string
 	name: string
 	isDirectory: boolean
+	// The HEIC file's own name in the target.
+	heic?: string
 }
 
 // A drop's entries as dropped; a picked directory's one top-level directory (every file's path starts with it).
@@ -1244,6 +1272,8 @@ interface TopLevelPlan {
 	readonly skip: ReadonlySet<string>
 	readonly directoryRenames: ReadonlyMap<string, string>
 	readonly fileRenames: ReadonlyMap<string, UploadRename>
+	// A HEIC file's name if it goes up unconverted.
+	readonly unconverted: ReadonlyMap<string, string>
 	readonly merges: ReadonlyMap<string, DriveItem | undefined>
 	// Each merge's policy.
 	readonly nested: ReadonlyMap<string, NestedPolicy>
@@ -1264,10 +1294,11 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 	const convertHeic = named.some(entry => !entry.isDirectory && isHeicUploadName(entry.remote))
 		? await defaultHeicUploadDeps.readPreference().catch(() => false)
 		: false
-	const candidates: TopLevelCandidate[] = named.map(({ remote, ...entry }) => ({
-		...entry,
-		name: convertHeic && !entry.isDirectory && isHeicUploadName(remote) ? renameToJpg(remote) : remote
-	}))
+	const candidates: TopLevelCandidate[] = named.map(({ remote, ...entry }) =>
+		convertHeic && !entry.isDirectory && isHeicUploadName(remote)
+			? { ...entry, name: renameToJpg(remote), heic: remote }
+			: { ...entry, name: remote }
+	)
 	const held = await namesHeldIn(parentUuid)
 	// Synchronous from the claims read to the claims made: no other check can pass in between.
 	const conflicts = held === null ? [] : findNameConflicts(candidates, withClaims(held, parentUuid))
@@ -1275,8 +1306,26 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 	const skip = new Set<string>()
 	const directoryRenames = new Map<string, string>()
 	const fileRenames = new Map<string, UploadRename>()
+	const unconverted = new Map<string, string>()
 	const merges = new Map<string, DriveItem | undefined>()
 	const nested = new Map<string, NestedPolicy>()
+
+	const settleUnconverted = (candidate: TopLevelCandidate): void => {
+		if (candidate.heic !== undefined) {
+			const own = claimUnconvertedName(held, parentUuid, candidate.heic, fileRenames.has(candidate.local))
+
+			unconverted.set(candidate.local, own.name)
+			releases.push(own.release)
+		}
+	}
+
+	const conflicting = new Set(conflicts.map(conflict => conflict.index))
+
+	for (const [index, candidate] of candidates.entries()) {
+		if (!conflicting.has(index)) {
+			settleUnconverted(candidate)
+		}
+	}
 
 	if (held !== null && conflicts.length > 0) {
 		const answer = await askNameConflicts({ operation: "upload", parentUuid, conflicts })
@@ -1304,6 +1353,7 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 						directoryRenames.set(candidate.local, name.name)
 					} else {
 						fileRenames.set(candidate.local, { from: candidate.name, to: name.name })
+						settleUnconverted(candidate)
 					}
 
 					break
@@ -1316,6 +1366,8 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 
 					break
 				case "keep":
+					settleUnconverted(candidate)
+
 					break
 			}
 		}
@@ -1325,6 +1377,7 @@ async function planTopLevel(parentUuid: string | null, entries: { local: string;
 		skip,
 		directoryRenames,
 		fileRenames,
+		unconverted,
 		merges,
 		nested,
 		remoteNames,

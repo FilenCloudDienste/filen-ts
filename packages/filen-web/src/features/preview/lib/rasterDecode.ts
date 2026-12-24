@@ -2,7 +2,12 @@ import * as Comlink from "comlink"
 import RasterDecodeWorker from "@/features/preview/workers/rasterDecode.worker.ts?worker"
 import type { RasterDecodeWorkerApi } from "@/features/preview/workers/rasterDecode.worker"
 import type { DisplayedRaster } from "@/features/preview/lib/rasterCodecs/display"
-import { isRasterBudgetError, type DecodedRaster, type RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
+import {
+	isRasterBudgetError,
+	isTranslucentImageError,
+	type DecodedRaster,
+	type RasterFormat
+} from "@/features/preview/lib/rasterCodecs/raster"
 import { heifSize } from "@/features/preview/imageEdit/lib/heifMeta"
 import { statelessWorker, type WorkerHandle } from "@/lib/workers/ownedWorker"
 import type { IdleResource } from "@/lib/idleResource"
@@ -117,18 +122,30 @@ async function onWorker<T>(
 // Convert-on-upload's HEIC → JPEG (with the original's Exif and ICC), decoded and encoded off the main thread in the
 // workers above, so a multi-megapixel photo never blocks the tab. heicUpload.ts wires it as
 // defaultHeicUploadConvertDeps.transform: the result is the File an upload STORES once the user's preference is on.
-// Any failure surfaces as a plain rejected Error.
+// null: the picture has transparency, which a JPEG cannot hold, so it is not converted. Any failure surfaces as a plain
+// rejected Error.
 //
 // The caller's buffer is freshly read and never used again: it is transferred as is (and detached), sparing a second
 // full copy of the file.
-export async function transformHeicBytesOwned(bytes: Uint8Array): Promise<Blob> {
+export async function transformHeicBytesOwned(bytes: Uint8Array): Promise<Blob | null> {
 	// Read before the buffer is handed over (and detached).
 	const size = heifSize(bytes)
 
 	return await onWorker(
 		() => bytes,
 		undefined,
-		(remote, sent) => remote.transform(sent),
+		async (remote, sent) => {
+			try {
+				return await remote.transform(sent)
+			} catch (e) {
+				// Settled here, not a failure of the decode: the worker is kept unless its heap grew too large.
+				if (isTranslucentImageError(e)) {
+					return null
+				}
+
+				throw e
+			}
+		},
 		() => (size === null ? 0 : heapOf("heic", size.width, size.height))
 	)
 }

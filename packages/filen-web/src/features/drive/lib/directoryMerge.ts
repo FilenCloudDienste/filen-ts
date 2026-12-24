@@ -4,7 +4,7 @@ import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
 import { sdkApi } from "@/lib/sdk/client"
 import { narrowItem } from "@/features/drive/lib/item"
 import { cachedListing, isDriveListingCurrent } from "@/features/drive/queries/drive"
-import { heldNamesOf, withClaims, type HeldNames, type NestedPolicy } from "@/features/drive/lib/nameConflicts"
+import { heldNamesOf, unconvertedName, withClaims, type HeldNames, type NestedPolicy } from "@/features/drive/lib/nameConflicts"
 
 // The lazy recursive check of a directory upload merged into an existing directory. Only a local directory whose name
 // its remote parent already holds needs a listing of its own (one per merged directory, its files waiting only for
@@ -153,4 +153,18 @@ export function nestedFileDecision(parent: RunDirectory, name: string, policy: N
 	parent.allocated.add(nameCollisionKey(renamed))
 
 	return { action: "upload", name: renamed }
+}
+
+// The same for a HEIC file's own name, in case it goes up unconverted. `renamed`: its converted name was numbered, and
+// so is this one; otherwise the policy answers a clash of this name too.
+export function nestedUnconvertedDecision(parent: RunDirectory, name: string, renamed: boolean, policy: NestedPolicy): NestedFileDecision {
+	if (!renamed) {
+		return nestedFileDecision(parent, name, policy)
+	}
+
+	const free = unconvertedName(name, true, takenIn(parent))
+
+	parent.allocated.add(nameCollisionKey(free))
+
+	return { action: "upload", name: free }
 }

@@ -1,9 +1,9 @@
 import { onlineManager } from "@tanstack/react-query"
-import { driveItemName, nameCollisionKey, type HeldName as SharedHeldName } from "@filen/shared"
+import { driveItemName, driveKeepBothName, nameCollisionKey, type HeldName as SharedHeldName } from "@filen/shared"
 import { queryNow } from "@/queries/queryNow"
 import { isDirectoryItem, type DriveItem } from "@/features/drive/lib/item"
 import { cachedListing, driveListingQueryOptions, flushListingCreates } from "@/features/drive/queries/drive"
-import { claimParent, claimedUploadNames } from "@/features/drive/lib/uploadClaims"
+import { claimParent, claimUploadName, claimedUploadNames } from "@/features/drive/lib/uploadClaims"
 
 // Which names a directory holds, for the name conflicts of items written into it (uploads, moves); the conflicts and the
 // names the user's choices give them are @filen/shared's driveKeepBoth. A trashed item holds no name (the server only
@@ -76,4 +76,34 @@ export function withClaims(held: HeldNames, parentUuid: string | null): HeldName
 	}
 
 	return held
+}
+
+// A HEIC file converted on upload is checked under the name its JPEG gets. When it goes up unconverted after all (its
+// conversion failed, or a JPEG cannot hold it) it takes this name instead: `name`, its own, when `taken` does not hold
+// it, numbered otherwise, and numbered as well when its converted name was (`renamed`).
+export function unconvertedName(name: string, renamed: boolean, taken: { has: (key: string) => boolean }): string {
+	const own = nameCollisionKey(name)
+
+	return driveKeepBothName({
+		name,
+		isDirectory: false,
+		taken: renamed ? { has: key => key === own || taken.has(key) } : taken
+	})
+}
+
+// That name in `parentUuid`, free of what `held` and the uploads of this tab hold there by now, and claimed. Settled
+// with the converted one, before the conversion says which of the two is used. Added to `held` as well: files of the
+// same pick settle their names after the conflict prompt, when this one's upload may have ended and its claim be gone.
+export function claimUnconvertedName(
+	held: HeldNames | null,
+	parentUuid: string | null,
+	name: string,
+	renamed: boolean
+): { name: string; release: () => void } {
+	const claimed = claimedUploadNames(parentUuid)
+	const free = unconvertedName(name, renamed, { has: key => held?.has(key) === true || claimed?.has(key) === true })
+
+	held?.set(nameCollisionKey(free), { kind: "file" })
+
+	return { name: free, release: claimUploadName(parentUuid, free, "file") }
 }

@@ -2,6 +2,7 @@
 import * as Comlink from "comlink"
 import { Semaphore } from "@filen/shared"
 import { runHeicDecodeRgba, runHeicTransform, productionDeps } from "@/features/preview/lib/rasterCodecs/heic"
+import { heicColorSpace } from "@/features/preview/lib/rasterCodecs/heicColor"
 import { decodeRaster, displayBitmap, type DisplayedRaster } from "@/features/preview/lib/rasterCodecs/display"
 import type { DecodedRaster, RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
 
@@ -44,7 +45,8 @@ const api = {
 	// `maxPixels` pixels, transferred. Only the bitmap leaves the worker: no encode, and no second decode on the page.
 	display: (format: RasterFormat, bytes: Uint8Array, maxPixels: number, maxLongSide: number | null): Promise<DisplayedRaster> =>
 		locked(async () => {
-			const shown = await displayBitmap(await decodeWhole(format, bytes, maxPixels), maxLongSide, maxPixels)
+			const colorSpace = format === "heic" ? heicColorSpace(bytes) : "srgb"
+			const shown = await displayBitmap(await decodeWhole(format, bytes, maxPixels), maxLongSide, maxPixels, colorSpace)
 
 			return Comlink.transfer(shown, [shown.bitmap])
 		})

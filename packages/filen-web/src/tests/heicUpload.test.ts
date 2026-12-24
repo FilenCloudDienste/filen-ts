@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { log } from "@/lib/log"
 import {
 	HEIC_CONVERTED_BACKLOG,
 	heicUploadConversionEnabled,
@@ -150,6 +151,16 @@ describe("maybeConvertHeicUpload", () => {
 		const results = await Promise.all(["a", "b", "c"].map(name => maybeConvertHeicUpload(h.deps, mockFile(`${name}.heic`), true)))
 
 		expect(results.map(file => file.name)).toEqual(["a.heic", "b.heic", "c.jpg"])
+	})
+
+	it("uploads the original File when the transform declines it, logging no failure", async () => {
+		const h = harness()
+		const error = vi.spyOn(log, "error")
+		h.transform.mockResolvedValue(null)
+		const file = mockFile("logo.heic")
+
+		await expect(maybeConvertHeicUpload(h.deps, file, true)).resolves.toBe(file)
+		expect(error).not.toHaveBeenCalled()
 	})
 
 	it("falls back to the original File when the transform rejects — an upload must never be blocked by a failed opportunistic re-encode", async () => {

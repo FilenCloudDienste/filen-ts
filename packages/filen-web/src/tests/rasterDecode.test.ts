@@ -162,6 +162,20 @@ describe("transformHeicBytesOwned", () => {
 		expect(WorkerCtor).toHaveBeenCalledTimes(2)
 	})
 
+	it("answers null for a translucent image, keeping the worker", async () => {
+		const { transformHeicBytesOwned } = await freshModule()
+
+		transformMock.mockRejectedValueOnce(Object.assign(new Error("translucent"), { name: "TranslucentImageError" }))
+
+		await expect(transformHeicBytesOwned(new Uint8Array([1]))).resolves.toBeNull()
+
+		transformMock.mockResolvedValue(new Blob())
+
+		await expect(transformHeicBytesOwned(new Uint8Array([2]))).resolves.toBeInstanceOf(Blob)
+		expect(terminateMock).not.toHaveBeenCalled()
+		expect(WorkerCtor).toHaveBeenCalledOnce()
+	})
+
 	// The upload path reads each file fresh and never touches the buffer again, so no copy is made.
 	it("transfers an owned buffer as is, without copying it", async () => {
 		const { transformHeicBytesOwned } = await freshModule()

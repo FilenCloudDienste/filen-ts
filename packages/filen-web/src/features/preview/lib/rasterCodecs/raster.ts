@@ -31,3 +31,13 @@ export class RasterBudgetError extends Error {
 export function isRasterBudgetError(error: unknown): boolean {
 	return error instanceof Error && error.name === "RasterBudgetError"
 }
+
+// A picture with transparency that was to become a JPEG, which holds none: nothing failed, the decoder is as good as
+// before. Told apart by name as well.
+export class TranslucentImageError extends Error {
+	override readonly name = "TranslucentImageError"
+}
+
+export function isTranslucentImageError(error: unknown): boolean {
+	return error instanceof Error && error.name === "TranslucentImageError"
+}

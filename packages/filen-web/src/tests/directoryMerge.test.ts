@@ -12,7 +12,7 @@ import "@/lib/i18n"
 import { runDirectoryUpload, type RunDirectoryUploadDeps } from "@/features/drive/lib/uploadDirectory"
 import { heldNamesOf, type HeldNames, type NestedPolicy } from "@/features/drive/lib/nameConflicts"
 import { nestedDirectoryDecision, nestedFileDecision, type RunDirectory } from "@/features/drive/lib/directoryMerge"
-import { discardUploadClaims } from "@/features/drive/lib/uploadClaims"
+import { claimedUploadNames, discardUploadClaims } from "@/features/drive/lib/uploadClaims"
 import { narrowItem, type DriveItem } from "@/features/drive/lib/item"
 import { testUuid } from "@/tests/support/uuid"
 
@@ -226,6 +226,56 @@ describe("runDirectoryUpload merging into an existing directory", () => {
 		expect(h.create).toHaveBeenCalledTimes(1)
 		expect(h.listDirectory).toHaveBeenCalledWith(PHOTOS)
 		expect(h.upload).not.toHaveBeenCalled()
+	})
+})
+
+describe("runDirectoryUpload merging HEIC files that go up unconverted", () => {
+	async function mergeHeic(held: string[], policy: NestedPolicy, converted: Blob | null = null) {
+		const h = harness()
+		const skip = vi.fn<(id: string, count: number, bytes: number) => void>()
+
+		h.deps.heic = { convert: { transform: () => Promise.resolve(converted) }, readPreference: () => Promise.resolve(true) }
+		h.deps.batches = { start: vi.fn(), isCancelled: () => false, fail: vi.fn(), skip, created: vi.fn(), end: vi.fn() }
+		h.listDirectory.mockResolvedValue(heldNamesOf(held.map(name => item(sdkFile(name)))))
+
+		await runDirectoryUpload(h.deps, {
+			rootParentUuid: testUuid("root"),
+			dirs: ["Photos"],
+			files: [{ file: browserFile("logo.heic"), relPath: "Photos/logo.heic" }],
+			merges: new Map([["Photos", item(sdkDir("Photos", PHOTOS))]]),
+			nested: policy
+		})
+
+		expect(h.listDirectory).toHaveBeenCalledOnce()
+		// Every claim given back.
+		expect(claimedUploadNames(PHOTOS)).toBeUndefined()
+
+		return { names: h.upload.mock.calls.map(([, , file]) => file.name), skip }
+	}
+
+	it("answers a clash of the picked name with the merge's policy", async () => {
+		expect((await mergeHeic(["logo.heic"], "keepBoth")).names).toEqual(["logo (1).heic"])
+		expect((await mergeHeic(["logo.heic"], "replace")).names).toEqual(["logo.heic"])
+	})
+
+	it("leaves the file out under Skip, taking it off the run's totals", async () => {
+		const { names, skip } = await mergeHeic(["logo.heic"], "skip")
+
+		expect(names).toEqual([])
+		expect(skip).toHaveBeenCalledExactlyOnceWith(expect.any(String), 1, 4)
+	})
+
+	it("carries a number given for the converted name over", async () => {
+		expect((await mergeHeic(["logo.jpg"], "keepBoth")).names).toEqual(["logo (1).heic"])
+		expect((await mergeHeic(["logo.jpg", "logo (1).heic"], "keepBoth")).names).toEqual(["logo (2).heic"])
+	})
+
+	it("keeps the picked name when it is free", async () => {
+		expect((await mergeHeic([], "keepBoth")).names).toEqual(["logo.heic"])
+	})
+
+	it("uploads a converted file whatever holds its picked name", async () => {
+		expect((await mergeHeic(["logo.heic"], "skip", new Blob([new Uint8Array(1)]))).names).toEqual(["logo.jpg"])
 	})
 })
 

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import * as Comlink from "comlink"
 import type { HeicTransformDeps } from "@/features/preview/lib/rasterCodecs/heic"
 import { depsFor, fakeLib } from "@/tests/heicFakes"
+import { isTranslucentImageError } from "@/features/preview/lib/rasterCodecs/raster"
 import type { RasterDecodeWorkerApi } from "@/features/preview/workers/rasterDecode.worker"
 
 // rasterDecode.worker.ts can't be imported directly here: Comlink.expose(api) runs at module load against
@@ -80,6 +81,18 @@ describe("heic worker boundary — a real Comlink round trip over MessageChannel
 
 			expect(rejection).toBeInstanceOf(Error)
 			expect((rejection as Error).message).toBe("heic transform failed")
+		} finally {
+			close()
+		}
+	})
+
+	it("rejects a translucent HEIC with an error still told apart by its name", async () => {
+		const { remote, close } = await exposeOverChannel(depsFor(fakeLib({ alpha: 0 }).lib).deps)
+
+		try {
+			const rejection: unknown = await remote.transform(new Uint8Array([1, 2, 3])).catch((e: unknown) => e)
+
+			expect(isTranslucentImageError(rejection)).toBe(true)
 		} finally {
 			close()
 		}

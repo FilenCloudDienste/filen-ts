@@ -10,6 +10,7 @@ interface FakeImageTarget {
 interface FakeHeicImage {
 	get_width: () => number
 	get_height: () => number
+	has_alpha_channel?: () => boolean
 	display: (target: FakeImageTarget, callback: (result: unknown) => void) => void
 	free: () => void
 }
@@ -19,13 +20,21 @@ interface FakeHeicImage {
 // mirror libheif's own "decode failed" callback signal. Tracks free()/heif_context_free() calls so
 // decodeHeic's cleanup-on-every-path behavior (its finally block) is independently verifiable.
 export function fakeLib(
-	options: { width?: number; height?: number; displayResult?: unknown; decodeThrows?: unknown; imageCount?: number } = {}
+	options: {
+		width?: number
+		height?: number
+		displayResult?: unknown
+		decodeThrows?: unknown
+		imageCount?: number
+		// An image that has an alpha channel, every pixel of this alpha.
+		alpha?: number
+	} = {}
 ): {
 	lib: HeicDecoderModule
 	freeCalls: number[]
 	contextFreeCalls: unknown[]
 } {
-	const { width = 2, height = 2, decodeThrows, imageCount = 1 } = options
+	const { width = 2, height = 2, decodeThrows, imageCount = 1, alpha } = options
 	// A destructured default (`displayResult = {}`) would also fire for an explicit
 	// `{ displayResult: undefined }` — one of the exact failure signals under test — so presence is
 	// checked separately instead.
@@ -45,8 +54,16 @@ export function fakeLib(
 			return Array.from({ length: imageCount }, (_, index) => ({
 				get_width: () => width,
 				get_height: () => height,
+				...(alpha === undefined ? {} : { has_alpha_channel: () => true }),
 				display: (target: FakeImageTarget, callback: (result: unknown) => void) => {
 					target.data.fill(128)
+
+					if (alpha !== undefined) {
+						for (let i = 3; i < target.data.length; i += 4) {
+							target.data[i] = alpha
+						}
+					}
+
 					callback(displayResult)
 				},
 				free: () => {

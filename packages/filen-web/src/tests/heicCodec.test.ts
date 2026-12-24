@@ -199,6 +199,37 @@ describe("runHeicTransform — error mapping (never a throw-through)", () => {
 	})
 })
 
+// A JPEG holds no transparency, and a canvas encode would lay it on black.
+describe("runHeicTransform — transparency", () => {
+	it("refuses an image with a translucent pixel by name, encoding nothing and logging no failure", async () => {
+		const { runHeicTransform } = await freshModule()
+		const { lib, freeCalls, contextFreeCalls } = fakeLib({ alpha: 0 })
+		const encodeJpeg = vi.fn((): Promise<Blob> => Promise.resolve(new Blob(["jpeg"])))
+		const { deps } = depsFor(lib, encodeJpeg)
+
+		await expect(runHeicTransform(BYTES, deps)).rejects.toMatchObject({ name: "TranslucentImageError" })
+		expect(encodeJpeg).not.toHaveBeenCalled()
+		expect(errorSpy).not.toHaveBeenCalled()
+		expect(freeCalls).toEqual([0])
+		expect(contextFreeCalls).toHaveLength(1)
+	})
+
+	it("converts an image with an alpha channel whose every pixel is opaque", async () => {
+		const { runHeicTransform } = await freshModule()
+		const { deps } = depsFor(fakeLib({ alpha: 255 }).lib)
+
+		await expect(runHeicTransform(BYTES, deps)).resolves.toBeInstanceOf(Blob)
+	})
+
+	it("reads no alpha of an image without an alpha channel", async () => {
+		const { runHeicTransform } = await freshModule()
+		// The fake fills every byte, alpha included, with 128.
+		const { deps } = depsFor(fakeLib().lib)
+
+		await expect(runHeicTransform(BYTES, deps)).resolves.toBeInstanceOf(Blob)
+	})
+})
+
 // Convert-on-upload: a canvas encode carries no metadata, so the HEIC's own Exif and ICC are written back.
 describe("runHeicTransform — metadata", () => {
 	// What a canvas encoder hands back: a bare JFIF with no Exif or ICC of its own.

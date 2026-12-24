@@ -1,6 +1,7 @@
 import { decodeJxl } from "@/features/preview/lib/rasterCodecs/jxl"
 import { decodeQoi } from "@/features/preview/lib/rasterCodecs/qoi"
 import { decodeEpsi } from "@/features/preview/lib/rasterCodecs/epsi"
+import { rasterImageData } from "@/features/preview/lib/rasterCodecs/heicColor"
 import type { DecodedRaster, RasterFormat } from "@/features/preview/lib/rasterCodecs/raster"
 
 // The raster decode pool's display path: our own decoders' RGBA turned into a bitmap the page draws as it is, scaled
@@ -75,9 +76,14 @@ function drawnSmaller(full: ImageBitmap, width: number, height: number): ImageBi
 
 // The bitmap of `raster` with its long side at most `maxLongSide` (null: its own) and at most `maxPixels` pixels. The
 // RGBA is freed as soon as the bitmap holds its copy, not at the next collection, so a full frame and its bitmap
-// overlap only while the bitmap is made.
-export async function displayBitmap(raster: DecodedRaster, maxLongSide: number | null, maxPixels: number): Promise<DisplayedRaster> {
-	const image = new ImageData(raster.data, raster.width, raster.height)
+// overlap only while the bitmap is made. `colorSpace`: the one the samples are in.
+export async function displayBitmap(
+	raster: DecodedRaster,
+	maxLongSide: number | null,
+	maxPixels: number,
+	colorSpace: PredefinedColorSpace = "srgb"
+): Promise<DisplayedRaster> {
+	const image = rasterImageData(raster, colorSpace)
 	const long = fitLongSide(raster.width, raster.height, maxLongSide)
 	const size = fitArea(long.width, long.height, maxPixels)
 	const scaled = size.width !== raster.width || size.height !== raster.height

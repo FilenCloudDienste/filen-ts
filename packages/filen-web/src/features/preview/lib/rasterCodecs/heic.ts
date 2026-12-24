@@ -2,7 +2,13 @@ import initLibheifBundle from "libheif-js/libheif-wasm/libheif-bundle.mjs"
 import { log } from "@/lib/log"
 import { heifExif, heifIcc } from "@/features/preview/imageEdit/lib/heifMeta"
 import { buildJpeg } from "@/features/preview/imageEdit/lib/jpegMeta"
-import { isRasterBudgetError, RasterBudgetError } from "@/features/preview/lib/rasterCodecs/raster"
+import {
+	anyTranslucent,
+	isRasterBudgetError,
+	isTranslucentImageError,
+	RasterBudgetError,
+	TranslucentImageError
+} from "@/features/preview/lib/rasterCodecs/raster"
 
 // Pure decode (HEIC/HEIF bytes -> RGBA) + encode (RGBA -> JPEG Blob) logic, dependency-injected so
 // runHeicTransform below runs in node against a fake decoder (see heicCodec.test.ts) with no WASM and
@@ -188,6 +194,11 @@ async function decodeToJpeg(
 ): Promise<{ jpeg: Blob; width: number; height: number }> {
 	const decoded = await decodeHeic(bytes, lib, Number.POSITIVE_INFINITY)
 
+	// Only an image that names an alpha channel has its pixels read, and one that is opaque throughout still converts.
+	if (decoded.hasAlpha && anyTranslucent(decoded.data)) {
+		throw new TranslucentImageError("a JPEG holds no transparency")
+	}
+
 	return { jpeg: await encodeJpeg(decoded, JPEG_QUALITY), width: decoded.width, height: decoded.height }
 }
 
@@ -204,6 +215,9 @@ async function decodeToJpeg(
 // thumbnail dropped and PixelX/YDimension set to the frame's size; the ICC because libheif hands back the
 // samples in the file's own colour space (Display P3 on an iPhone), which no profile would read as sRGB. A
 // file with neither gets the encoder's JPEG as it is.
+//
+// An image with visible transparency is not converted, as the JPEG would show it on black: it rejects with a
+// TranslucentImageError, which crosses the worker boundary as itself.
 export async function runHeicTransform(bytes: Uint8Array, deps: HeicTransformDeps): Promise<Blob> {
 	try {
 		const lib = await getSharedDecoder(deps.getDecoder)
@@ -212,6 +226,10 @@ export async function runHeicTransform(bytes: Uint8Array, deps: HeicTransformDep
 
 		return meta === null ? converted.jpeg : await withMetadata(converted, meta)
 	} catch (e) {
+		if (isTranslucentImageError(e)) {
+			throw e
+		}
+
 		// Never a throw-through: a WASM abort/trap can reject with a bare string or some other non-Error
 		// shape. Logged here — the only place the raw detail is available — before normalizing to a real
 		// Error; the caller (imageViewer.tsx) maps any rejection to the same one labeled error state

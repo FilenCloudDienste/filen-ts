@@ -9,11 +9,13 @@ class FakeImageData {
 	readonly data: Uint8ClampedArray
 	readonly width: number
 	readonly height: number
+	readonly settings: ImageDataSettings | undefined
 
-	constructor(data: Uint8ClampedArray, width: number, height: number) {
+	constructor(data: Uint8ClampedArray, width: number, height: number, settings?: ImageDataSettings) {
 		this.data = data
 		this.width = width
 		this.height = height
+		this.settings = settings
 	}
 }
 
@@ -53,6 +55,13 @@ describe("displayBitmap", () => {
 		await displayBitmap(raster(40, 30), 100, 1200)
 
 		expect(createImageBitmap.mock.calls[0]?.[1]).toBeUndefined()
+	})
+
+	it("tags the frame with the colour space given, and leaves an sRGB one untagged", async () => {
+		await displayBitmap(raster(40, 30), null, 1200, "display-p3")
+		await displayBitmap(raster(40, 30), null, 1200)
+
+		expect(createImageBitmap.mock.calls.map(([image]) => image.settings)).toEqual([{ colorSpace: "display-p3" }, undefined])
 	})
 
 	it("frees the decoded RGBA once the bitmap is made", async () => {

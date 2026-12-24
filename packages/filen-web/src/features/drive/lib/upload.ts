@@ -44,7 +44,7 @@ import { warmUploadThumbnail } from "@/features/drive/lib/thumbGenerators"
 import { holdUploadEchoes } from "@/features/drive/lib/uploadEchoes"
 import { addAccountStorageUsed, ensureUploadQuota } from "@/features/drive/lib/quota"
 import { claimUploadName } from "@/features/drive/lib/uploadClaims"
-import { findNameConflicts, namesHeldIn, resolveNames, withClaims } from "@/features/drive/lib/nameConflicts"
+import { claimUnconvertedName, findNameConflicts, namesHeldIn, resolveNames, withClaims } from "@/features/drive/lib/nameConflicts"
 import { askNameConflicts } from "@/features/drive/lib/nameConflictAsk"
 import { fileNamed, namedForUpload } from "@/features/drive/lib/uploadNames"
 
@@ -491,17 +491,29 @@ export interface UploadRename {
 	to: string
 }
 
-// `file` under the name its conflict gave it, while it still carries the name its check planned: a HEIC file whose
-// conversion failed uploads as it is, its check having been for the converted name. Blob parts are referenced, never
-// copied.
-export function withUploadName(file: File, rename: UploadRename | undefined): File {
+// The names a file's check settled. `unconverted`: a HEIC file's in case it goes up as it is, its check having been for
+// the converted name (claimUnconvertedName).
+export interface UploadNames {
+	rename?: UploadRename | undefined
+	unconverted?: string | undefined
+}
+
+// `file` under the name its conflict gave it, once it carries the name its check planned (a HEIC file only when
+// converted). Blob parts are referenced, never copied.
+function withUploadName(file: File, rename: UploadRename | undefined): File {
 	return rename?.from === file.name ? fileNamed(file, rename.to) : file
 }
 
-// One file of a batch: the name it uploads under, and the release of its name's claim (uploadClaims.ts).
-interface PlannedUpload {
+// `prepared`, what withConvertedHeic made of `file`, under the name it uploads as.
+export function withPreparedName(file: File, prepared: File, names: UploadNames): File {
+	return names.unconverted !== undefined && prepared === file
+		? fileNamed(file, names.unconverted)
+		: withUploadName(prepared, names.rename)
+}
+
+// One file of a batch: the names it uploads under, and the release of their claims (uploadClaims.ts).
+interface PlannedUpload extends UploadNames {
 	file: File
-	rename?: UploadRename | undefined
 	release: () => void
 }
 
@@ -538,11 +550,29 @@ export async function startUploads(picked: File[], parentUuid: string | null, or
 	const conflicting = new Set(conflicts.map(conflict => conflict.index))
 	const clean: PlannedUpload[] = []
 
+	const plan = (file: File, release: () => void, rename?: UploadRename): PlannedUpload => {
+		if (!convertHeic || !isHeicUploadCandidate(file)) {
+			return { file, rename, release }
+		}
+
+		const unconverted = claimUnconvertedName(held, parentUuid, file.name, rename !== undefined)
+
+		return {
+			file,
+			rename,
+			unconverted: unconverted.name,
+			release: () => {
+				release()
+				unconverted.release()
+			}
+		}
+	}
+
 	for (const [index, file] of files.entries()) {
 		const release = releases[index]
 
 		if (release !== undefined && !conflicting.has(index)) {
-			clean.push({ file, release })
+			clean.push(plan(file, release))
 		}
 	}
 
@@ -569,13 +599,9 @@ export async function startUploads(picked: File[], parentUuid: string | null, or
 				release()
 			} else if (name.action === "rename") {
 				release()
-				planned.push({
-					file,
-					rename: { from: candidate.name, to: name.name },
-					release: claimUploadName(parentUuid, name.name, "file")
-				})
+				planned.push(plan(file, claimUploadName(parentUuid, name.name, "file"), { from: candidate.name, to: name.name }))
 			} else {
-				planned.push({ file, release })
+				planned.push(plan(file, release))
 			}
 		}
 
@@ -645,7 +671,7 @@ async function uploadBatch(
 
 						return await runUpload(defaultUploadDeps, {
 							parentUuid,
-							file: withUploadName(prepared, entry?.rename),
+							file: withPreparedName(file, prepared, entry ?? {}),
 							batch,
 							counted: file.size,
 							quotaStop,

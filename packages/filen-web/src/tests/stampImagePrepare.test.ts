@@ -2,6 +2,8 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { exifBlock, field, jpegWithExif, pngWithExif } from "@/tests/support/exifBytes"
+import { heif } from "@/tests/support/heifBytes"
+import { iccProfile } from "@/tests/support/iccBytes"
 
 // A stamp from a picture our own decoders read is scaled to the stamp's size in the worker: the page gets that bitmap,
 // never the full-resolution RGBA.
@@ -45,10 +47,12 @@ describe("prepareStampImage", () => {
 		)
 
 		vi.stubGlobal("createImageBitmap", createImageBitmap)
-		vi.stubGlobal("ImageData", vi.fn())
+		const ImageData = vi.fn()
+
+		vi.stubGlobal("ImageData", ImageData)
 		decodeRasterRgba.mockResolvedValue({ data: new Uint8ClampedArray(4), width, height })
 
-		return { createImageBitmap, close }
+		return { createImageBitmap, ImageData, close }
 	}
 
 	it("makes a HEIC's bitmap at the stamp's size, never full size", async () => {
@@ -76,6 +80,20 @@ describe("prepareStampImage", () => {
 
 			expect(createImageBitmap.mock.calls[0]?.[1]).toBeUndefined()
 			expect(image).toMatchObject({ width: 640, height: 480 })
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it("tags a Display P3 HEIC's samples as such, and an sRGB one's not", async () => {
+		const { ImageData } = stubHeic(640, 480)
+		const heic = (redX: number) => heif({ major: "heic", compatible: ["mif1", "heic"], primaryType: "hvc1", icc: iccProfile(redX) })
+
+		try {
+			await prepareStampImage(heic(0.5151), "photo.heic")
+			await prepareStampImage(heic(0.4361), "photo.heic")
+
+			expect(ImageData.mock.calls.map(args => args[3] as unknown)).toEqual([{ colorSpace: "display-p3" }, undefined])
 		} finally {
 			vi.unstubAllGlobals()
 		}

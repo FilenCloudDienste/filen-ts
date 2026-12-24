@@ -1,22 +1,7 @@
 import { deflateSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
 import { isNonRgbIcc, isNonRgbPngIccp, isWideGamutIcc, isWideGamutPngIccp } from "@/features/preview/imageEdit/lib/icc"
-
-// A minimal profile: 128-byte header with "acsp" at 36, a one-entry tag table, and an rXYZ XYZType.
-function profile(redX: number): Uint8Array {
-	const bytes = new Uint8Array(132 + 12 + 20)
-	const view = new DataView(bytes.buffer)
-
-	bytes.set([0x61, 0x63, 0x73, 0x70], 36)
-	view.setUint32(128, 1)
-	bytes.set([0x72, 0x58, 0x59, 0x5a], 132)
-	view.setUint32(136, 144)
-	view.setUint32(140, 20)
-	bytes.set([0x58, 0x59, 0x5a, 0x20], 144)
-	view.setInt32(152, Math.round(redX * 65536))
-
-	return bytes
-}
+import { iccProfile as profile } from "@/tests/support/iccBytes"
 
 describe("isWideGamutIcc", () => {
 	it("tells Display P3 and Adobe RGB from sRGB by the red primary", () => {
