@@ -1,8 +1,9 @@
-import type { SavePortReader } from "@filen/shared/savePort"
+import { SavePortAbortedError, type SavePortReader } from "@filen/shared/savePort"
 
 export interface SavePortStreamOptions {
-	// Called with the reader's failure (the writer aborted, the port stalled) before the stream errors: the upload's
-	// abort goes here, so an upload never takes an errored stream for its end and finalizes a truncated file.
+	// Called once with the reader's failure (the writer aborted, the port stalled) before the stream errors: the upload's
+	// abort goes here, so an upload never takes an errored stream for its end and finalizes a truncated file. It comes as
+	// the failure does, also while the upload waits for its turn and pulls nothing.
 	beforeError?: (error: unknown) => void
 }
 
@@ -11,15 +12,31 @@ export interface SavePortStreamOptions {
 // came transferred whole, so the stream takes it without a copy. The stream ends only when the writer committed; it
 // errors when the writer aborted or the port stalled (after `beforeError`), and cancelling it aborts the writer.
 export function savePortStream(reader: SavePortReader, options: SavePortStreamOptions = {}): ReadableStream<Uint8Array> {
+	let failed = false
+	const fail = (error: unknown): void => {
+		if (failed) return
+
+		failed = true
+		options.beforeError?.(error)
+	}
+
 	return new ReadableStream({
 		type: "bytes",
+		start(controller) {
+			void reader.lost.then(reason => {
+				const error = new SavePortAbortedError(reason)
+
+				fail(error)
+				controller.error(error)
+			})
+		},
 		async pull(controller) {
 			let chunk: Uint8Array | undefined
 
 			try {
 				chunk = await reader.read()
 			} catch (error) {
-				options.beforeError?.(error)
+				fail(error)
 
 				throw error
 			}

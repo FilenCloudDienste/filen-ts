@@ -94,6 +94,23 @@ describe("save port upload stream", () => {
 
 		await expect(read).rejects.toEqual(new SavePortAbortedError("refused"))
 
+		// Nobody reads yet, as an upload waiting for its turn: it hears of the failure at once, and only once.
+		const waiting = channel()
+		const early = savePortWriter(waiting.port1)
+		const heard: unknown[] = []
+		const told = Promise.withResolvers<undefined>()
+		const unread = savePortStream(savePortReader(waiting.port2), {
+			beforeError: error => {
+				heard.push(error)
+				told.resolve(undefined)
+			}
+		})
+
+		early.abort("failed")
+		await told.promise
+		await expect(readByob(unread)).rejects.toEqual(new SavePortAbortedError("failed"))
+		expect(heard).toEqual([new SavePortAbortedError("failed")])
+
 		const second = channel()
 		const other = savePortWriter(second.port1)
 		const stream = savePortStream(savePortReader(second.port2))

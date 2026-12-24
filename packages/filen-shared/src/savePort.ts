@@ -362,6 +362,9 @@ export interface SavePortReader {
 	settled(ok: boolean): void
 	// Bytes received so far.
 	readonly received: number
+	// Resolves with the reason as the writer aborts, goes quiet or sends what makes no file, whether or not anything is
+	// read (an upload waiting for its turn reads nothing); never for an abort() called here.
+	readonly lost: Promise<SavePortAbortReason>
 }
 
 export const SAVE_PORT_STALL_MS = 120_000
@@ -381,13 +384,18 @@ export function savePortReader(
 	}
 	let waiter: { resolve: () => void } | undefined
 	let stall: unknown
+	const lostBy = Promise.withResolvers<SavePortAbortReason>()
+	const lose = (reason: SavePortAbortReason): void => {
+		reader.abort(reason)
+		lostBy.resolve(reason)
+	}
 
 	const armStall = (): void => {
 		clearTimer(stall)
 		stall =
 			asked > 0 && state.kind === "open"
 				? setTimer(() => {
-						reader.abort("closed")
+						lose("closed")
 					}, stallMs)
 				: undefined
 	}
@@ -424,7 +432,7 @@ export function savePortReader(
 		switch (message[KEY]) {
 			case "chunk":
 				if (!(message.bytes instanceof Uint8Array) || message.bytes.length > SAVE_PORT_CHUNK || asked === 0) {
-					reader.abort("failed")
+					lose("failed")
 
 					return
 				}
@@ -443,7 +451,7 @@ export function savePortReader(
 			case "end":
 				// A size other than what arrived is a lost chunk: never a file.
 				if (message.size !== received) {
-					reader.abort("failed")
+					lose("failed")
 
 					return
 				}
@@ -453,13 +461,17 @@ export function savePortReader(
 				settle()
 
 				return
-			case "abort":
-				state = { kind: "aborted", reason: isAbortReason(message.reason) ? message.reason : "closed" }
+			case "abort": {
+				const reason = isAbortReason(message.reason) ? message.reason : "closed"
+
+				state = { kind: "aborted", reason }
 				queue.length = 0
 				port.postMessage({ [KEY]: "closed" } satisfies Ack)
 				stop()
+				lostBy.resolve(reason)
 
 				return
+			}
 		}
 	}
 
@@ -470,6 +482,7 @@ export function savePortReader(
 		get received() {
 			return received
 		},
+		lost: lostBy.promise,
 		async read() {
 			for (;;) {
 				if (state.kind === "aborted") throw new SavePortAbortedError(state.reason)

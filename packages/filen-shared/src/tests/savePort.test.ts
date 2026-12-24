@@ -247,6 +247,29 @@ describe("save port pull protocol", () => {
 		await expect(reader.read()).rejects.toEqual(new SavePortAbortedError("closed"))
 	})
 
+	it("tells of a writer that aborted or went quiet without a read, and of no abort of its own", async () => {
+		const failed = channel()
+		const writer = savePortWriter(failed.writerEnd)
+		const unread = savePortReader(failed.readerEnd)
+
+		writer.abort("failed")
+		expect(await unread.lost).toBe("failed")
+
+		const quiet = channel()
+
+		savePortWriter(quiet.writerEnd)
+		expect(await savePortReader(quiet.readerEnd, { stallMs: 30 }).lost).toBe("closed")
+
+		const given = channel()
+
+		savePortWriter(given.writerEnd)
+
+		const reader = savePortReader(given.readerEnd)
+
+		reader.abort("cancelled")
+		expect(await Promise.race([reader.lost, settle()])).toBeUndefined()
+	})
+
 	it("keeps the upload open while a live writer prepares for longer than the stall, then streams its bytes", async () => {
 		const { writerEnd, readerEnd } = channel()
 		const writer = savePortWriter(writerEnd, { aliveMs: 10 })
