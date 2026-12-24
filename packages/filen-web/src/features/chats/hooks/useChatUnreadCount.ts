@@ -1,22 +1,23 @@
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
 import { useChatMessages } from "@/features/chats/queries/chatMessages"
-import { chatLastFocus, isMessageUnread } from "@/features/chats/lib/unread.logic"
+import { chatLastFocus, chatUnreadProvablyZero, isMessageUnread } from "@/features/chats/lib/unread.logic"
 import type { BlockedUsers } from "@filen/shared"
 
 // Pure per-chat unread tally — the number of messages in `messages` that count as unread for `chat`
-// (isMessageUnread: newer than lastFocus, not ours, not from a blocked sender, chat not muted). Exported
-// bare so the derivation is unit-testable without a React render.
+// (isMessageUnread: newer than lastFocus, not ours, not from a blocked sender, chat not muted). A chat its row
+// proves read counts 0 whatever is cached: the resync does not read it, so a message deleted while the socket was
+// down can still be there. Exported bare so the derivation is unit-testable without a React render.
 export function countUnreadMessages(
 	messages: readonly ChatMessage[],
 	chat: Chat,
 	userId: bigint | undefined,
 	blocked: BlockedUsers
 ): number {
-	// Both prefilters mirror isMessageUnread's own rejections, skipping its per-message allocations.
-	if (userId === undefined || chat.muted) {
+	if (userId === undefined || chatUnreadProvablyZero(chat)) {
 		return 0
 	}
 
+	// Compared here first, as isMessageUnread would, to skip its per-message allocations.
 	const lastFocus = chatLastFocus(chat)
 	let count = 0
 

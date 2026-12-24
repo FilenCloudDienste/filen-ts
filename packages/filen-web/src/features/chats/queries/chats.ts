@@ -1,11 +1,12 @@
 import { CancelledError, focusManager, useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { chatLastFocus } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { currentSocketEpoch, socketLiveSince } from "@/lib/sdk/socketSession"
 import { queryClient } from "@/queries/client"
 import { queryNow } from "@/queries/queryNow"
 import { dropUnlistedContent, onReadLanded } from "@/queries/listReads"
 import { patchQuery, replaceOrAppend } from "@/queries/patch"
-import type { Chat } from "@filen/sdk-rs"
+import type { Chat, ChatMessage } from "@filen/sdk-rs"
 import type { chatMessagesQueryKey } from "@/features/chats/queries/chatMessages"
 import { getFocusedChat } from "@/features/chats/lib/focusedChat"
 import { useChatsInflightStore } from "@/features/chats/store/useChatsInflight"
@@ -221,6 +222,50 @@ export function chatsQueryMerge(chat: Chat, merge: (current: Chat) => Chat | nul
 	}
 
 	chatsQueryUpdate(prev => replaceOrAppend(prev, next, c => c.uuid === chat.uuid))
+}
+
+// Follows a change to a message onto the row that previews it; `patch` returns undefined when the row has no last
+// message any more. Writes nothing when no row does: every write cancels a list read in flight.
+export function chatsQueryPatchLastMessage(messageUuid: string, patch: (lastMessage: ChatMessage) => ChatMessage | undefined): void {
+	const row = chatsQueryGet()?.find(c => c.lastMessage?.uuid === messageUuid)
+
+	if (row?.lastMessage === undefined) {
+		return
+	}
+
+	const lastMessage = patch(row.lastMessage)
+
+	chatsQueryUpdate(prev =>
+		prev.map(c => {
+			if (c.uuid !== row.uuid) {
+				return c
+			}
+
+			const next = { ...c }
+
+			if (lastMessage !== undefined) {
+				next.lastMessage = lastMessage
+			} else {
+				Reflect.deleteProperty(next, "lastMessage")
+			}
+
+			return next
+		})
+	)
+}
+
+// The read position a server write returned. Only lastFocus is taken, onto the current row: a message that arrived
+// during the request stays the row's lastMessage. Never backwards: the SDK's value is the client time before the
+// request, and a message arriving in the open chat meanwhile may have moved the row past it. A chat removed meanwhile
+// stays removed.
+export function chatsQueryAdvanceFocus(refreshed: Chat): void {
+	const current = chatsQueryGet()?.find(c => c.uuid === refreshed.uuid)
+
+	if (current === undefined || chatLastFocus(refreshed) <= chatLastFocus(current)) {
+		return
+	}
+
+	chatsQueryUpdate(prev => prev.map(c => (c.uuid === refreshed.uuid ? { ...c, lastFocus: refreshed.lastFocus } : c)))
 }
 
 export function chatsQueryRemove(uuid: string): void {

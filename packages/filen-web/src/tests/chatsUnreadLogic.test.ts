@@ -19,8 +19,9 @@ import { deriveBlockedUsers, EMPTY_BLOCKED_USERS } from "@filen/shared"
 import { testUuid } from "@/tests/support/uuid"
 import { mockChat as fixtureChat, mockChatMessage } from "@/tests/fixtures/sdk"
 
+// With a last message newer than lastFocus, as the list serves a chat that has anything unread.
 function mockChat(overrides: Partial<Chat> = {}): Chat {
-	return fixtureChat({ lastFocus: 100n, ...overrides })
+	return fixtureChat({ lastFocus: 100n, lastMessage: mockMessage(), ...overrides })
 }
 
 function mockMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
@@ -136,6 +137,15 @@ describe("chatHasUnread with a blocked last-message sender", () => {
 })
 
 describe("countUnreadMessages", () => {
+	// The resync does not read a chat its row proves read, so a message deleted while the socket was down stays cached.
+	it("is zero when the row proves the chat read, whatever its cache still holds", () => {
+		const deleted = mockMessage({ sentTimestamp: 200n })
+
+		expect(
+			countUnreadMessages([deleted], mockChat({ lastMessage: mockMessage({ sentTimestamp: 100n }) }), SELF, EMPTY_BLOCKED_USERS)
+		).toBe(0)
+	})
+
 	it("counts exactly the unread messages, excluding own, old, and blocked senders", () => {
 		const chat = mockChat({ lastFocus: 100n })
 		const blocked = deriveBlockedUsers([{ userId: 3n, email: "b@x.io" }])

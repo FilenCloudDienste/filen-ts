@@ -1,7 +1,9 @@
 import type { Chat, ChatMessage } from "@filen/sdk-rs"
+import { notifyManager } from "@tanstack/react-query"
 import { sdkApi } from "@/lib/sdk/client"
-import { chatsQueryMerge } from "@/features/chats/queries/chats"
+import { chatsQueryPatchLastMessage } from "@/features/chats/queries/chats"
 import { chatMessagesQueryRemove, chatMessagesQueryUpsert } from "@/features/chats/queries/chatMessages"
+import { followDeletedMessage } from "@/features/chats/lib/deletedLastMessage"
 import { cancelOwnMessageEcho } from "@/features/chats/lib/parkedOwnMessages"
 import { attemptOp, type VoidActionOutcome } from "@/lib/actions/outcome"
 
@@ -23,26 +25,13 @@ export async function deleteMessage(chat: Chat, message: ChatMessage): Promise<V
 		return outcome
 	}
 
-	const updatedChat = outcome.item
-
-	// The row's preview changes only when the deleted message was its lastMessage; otherwise a newer one
-	// (perhaps arrived while the request was in flight) stays.
-	chatsQueryMerge(updatedChat, current => {
-		if (current.lastMessage?.uuid !== message.uuid) {
-			return null
-		}
-
-		const next = { ...current }
-
-		if (updatedChat.lastMessage !== undefined) {
-			next.lastMessage = updatedChat.lastMessage
-		} else {
-			Reflect.deleteProperty(next, "lastMessage")
-		}
-
-		return next
+	// One notify batch, so the thread and the row's preview render the delete together. The SDK reads what precedes the
+	// message only when it is the last one of the chat passed in; otherwise it returns that chat's own, which may have
+	// been deleted since.
+	notifyManager.batch(() => {
+		chatMessagesQueryRemove(chat.uuid, message.uuid)
+		followDeletedMessage(message.uuid, chat.lastMessage?.uuid === message.uuid ? outcome.item : undefined)
 	})
-	chatMessagesQueryRemove(chat.uuid, message.uuid)
 	// Deleting a message this client sent seconds ago: its own socket echo may still be parked (see
 	// parkedOwnMessages), holding a patch that would re-append what was just deleted. Not covered by the
 	// removal above — a parked echo is in no cache yet.
@@ -53,7 +42,7 @@ export async function deleteMessage(chat: Chat, message: ChatMessage): Promise<V
 
 // Sender-only (gate lives in messageMenu.logic — the entry is absent for a non-sender). editMessage
 // returns the re-encrypted ChatMessage (same uuid, edited=true); the returned message patches the
-// thread cache so the edited marker appears without waiting for the socket echo. Online-best-
+// thread cache, and the row's preview when it is the last one, without waiting for the socket echo. Online-best-
 // effort: a failure returns an error DTO and the caller (composer) restores the input for a retry.
 // Unchanged text is a no-op success: the SDK would still send it and mark the message edited.
 export async function editMessage(chat: Chat, message: ChatMessage, newMessage: string): Promise<VoidActionOutcome> {
@@ -70,6 +59,7 @@ export async function editMessage(chat: Chat, message: ChatMessage, newMessage: 
 	const updated = outcome.item
 
 	chatMessagesQueryUpsert(chat.uuid, updated)
+	chatsQueryPatchLastMessage(updated.uuid, () => updated)
 
 	return { status: "success" }
 }

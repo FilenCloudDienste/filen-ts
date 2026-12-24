@@ -61,6 +61,11 @@ export function buildOptimisticMessage({
 	}
 }
 
+// The copy of an unsent message the outbox leader paints into the thread's cache, rather than one the server holds.
+export function isOptimisticCopy(message: ChatMessage): boolean {
+	return "inflightId" in message
+}
+
 // Port of mobile's composeMessageList: the thread's render source, merging the confirmed message-query
 // cache with the still-pending + failed optimistic entries so those bubbles SURVIVE a query refetch
 // (the server doesn't know a pending send yet, so a refetch would otherwise drop it). Dedup is first-

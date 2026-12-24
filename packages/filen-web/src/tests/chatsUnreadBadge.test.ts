@@ -315,6 +315,32 @@ describe("rail unread badge", () => {
 		unmount()
 	})
 
+	it("drops the only unread message once a reconnect's list shows it was deleted meanwhile", async () => {
+		const read = peerMessage("a0", "a", 50n)
+		const unread = peerMessage("a1", "a", 150n)
+		listChats.mockResolvedValue([mockChat("a", unread)])
+		listMessagesBefore.mockResolvedValue([read, unread])
+
+		const { result, unmount } = renderBadge()
+		await drain()
+
+		expect(result.current).toBe(1)
+
+		// The row now proves the chat read, so the resync does not read its messages.
+		listChats.mockResolvedValue([mockChat("a", read)])
+		listMessagesBefore.mockClear()
+		socketDropped()
+		handleReconnecting()
+		socketAuthenticated()
+		handleAuthSuccess()
+		await drain()
+
+		expect(listMessagesBefore).not.toHaveBeenCalled()
+		expect(result.current).toBe(0)
+
+		unmount()
+	})
+
 	it("drops a message a socket delete removes", async () => {
 		const a1 = peerMessage("a1", "a", 150n)
 		const a2 = peerMessage("a2", "a", 200n)

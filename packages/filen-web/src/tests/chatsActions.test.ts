@@ -14,7 +14,9 @@ const {
 	updateLastChatFocusTimesNowOp,
 	addChatParticipantOp,
 	removeChatParticipantOp,
-	deleteMessageOp
+	deleteMessageOp,
+	editMessageOp,
+	listChatsOp
 } = vi.hoisted(() => ({
 	createChatOp: vi.fn(),
 	renameChatOp: vi.fn(),
@@ -25,7 +27,9 @@ const {
 	updateLastChatFocusTimesNowOp: vi.fn(),
 	addChatParticipantOp: vi.fn(),
 	removeChatParticipantOp: vi.fn(),
-	deleteMessageOp: vi.fn()
+	deleteMessageOp: vi.fn(),
+	editMessageOp: vi.fn(),
+	listChatsOp: vi.fn<() => Promise<Chat[]>>()
 }))
 
 vi.mock("@/lib/sdk/client", () => ({
@@ -39,7 +43,9 @@ vi.mock("@/lib/sdk/client", () => ({
 		updateLastChatFocusTimesNow: updateLastChatFocusTimesNowOp,
 		addChatParticipant: addChatParticipantOp,
 		removeChatParticipant: removeChatParticipantOp,
-		deleteMessage: deleteMessageOp
+		deleteMessage: deleteMessageOp,
+		editMessage: editMessageOp,
+		listChats: listChatsOp
 	}
 }))
 
@@ -55,7 +61,7 @@ import { CHATS_QUERY_KEY, chatsQueryGet, chatsQueryUpdate } from "@/features/cha
 import { chatMessagesQueryKey } from "@/features/chats/queries/chatMessages"
 import { createChat as createChatAction, renameChat, setChatMuted, leaveChat, deleteChat, markChatRead } from "@/features/chats/lib/actions"
 import { addChatParticipants, removeChatParticipant } from "@/features/chats/lib/participants"
-import { deleteMessage } from "@/features/chats/lib/messageActions"
+import { deleteMessage, editMessage } from "@/features/chats/lib/messageActions"
 import { mockPlainContact } from "@/tests/support/contactFixtures"
 import { testUuid } from "@/tests/support/uuid"
 import { mockChat as fixtureChat, mockChatMessage, mockChatParticipant as mockParticipant } from "@/tests/fixtures/sdk"
@@ -267,15 +273,15 @@ describe("markChatRead", () => {
 		expect(chatsQueryGet()).toEqual([refreshed])
 	})
 
-	it("appends the refreshed chat when the list has no row for it", async () => {
+	it("does not bring back a chat removed during the request", async () => {
 		const chat = mockChat({ lastFocus: 0n })
-		const refreshed = { ...chat, lastFocus: 1_000n }
-		updateLastChatFocusTimesNowOp.mockResolvedValueOnce([refreshed])
+		testQueryClient.setQueryData<Chat[]>(CHATS_QUERY_KEY, [])
+		updateLastChatFocusTimesNowOp.mockResolvedValueOnce([{ ...chat, lastFocus: 1_000n }])
 		markChatReadOp.mockResolvedValueOnce(undefined)
 
 		await markChatRead(chat)
 
-		expect(chatsQueryGet()).toEqual([refreshed])
+		expect(chatsQueryGet()).toEqual([])
 	})
 
 	it("writes no unread-side cache invalidation — the derived count self-corrects from the advanced lastFocus", async () => {
@@ -418,6 +424,30 @@ describe("action results keep a socket patch made during the request", () => {
 		expect(cachedRow()).toEqual({ ...chat, participants: [], lastMessage: newer, lastFocus: 500n })
 	})
 
+	it("editing the row's lastMessage updates its preview", async () => {
+		const chat = mockChat({ lastMessage: older })
+		const edited = { ...older, message: "after", edited: true, editedTimestamp: 9n }
+		editMessageOp.mockResolvedValueOnce(edited)
+		testQueryClient.setQueryData<Chat[]>(CHATS_QUERY_KEY, [chat])
+
+		await editMessage(chat, older, "after")
+
+		expect(cachedRow()).toEqual({ ...chat, lastMessage: edited })
+	})
+
+	it("editing a message that is no longer the row's lastMessage leaves the row alone", async () => {
+		const chat = mockChat({ lastMessage: older })
+		const request = deferred<ChatMessage>()
+		editMessageOp.mockReturnValueOnce(request.promise)
+
+		const settle = await withSocketPatch(chat, () => editMessage(chat, older, "after"))
+
+		request.resolve({ ...older, message: "after", edited: true })
+		await settle()
+
+		expect(cachedRow()).toEqual({ ...chat, lastMessage: newer, lastFocus: 500n })
+	})
+
 	it("deleting a message that is no longer the row's lastMessage leaves the row alone", async () => {
 		const chat = mockChat({ lastMessage: older })
 		const request = deferred<Chat>()
@@ -447,6 +477,24 @@ describe("action results keep a socket patch made during the request", () => {
 		await pending
 
 		expect(cachedRow()).toEqual({ ...chat, lastMessage: previous, lastFocus: 500n })
+	})
+
+	it("deleting with a snapshot of an earlier last message, itself deleted since, re-reads the list", async () => {
+		const deletedBefore = mockMessage("deleted-before", 300n)
+		const previous = mockMessage("previous", 50n)
+		const row = mockChat({ lastMessage: older })
+		const snapshot = { ...row, lastMessage: deletedBefore }
+		deleteMessageOp.mockResolvedValueOnce(snapshot)
+		listChatsOp.mockResolvedValueOnce([{ ...row, lastMessage: previous }])
+		testQueryClient.setQueryData<Chat[]>(CHATS_QUERY_KEY, [row])
+
+		await deleteMessage(snapshot, older)
+
+		expect(cachedRow()?.lastMessage).toEqual(older)
+		await vi.waitFor(() => {
+			expect(cachedRow()?.lastMessage).toEqual(previous)
+		})
+		expect(listChatsOp).toHaveBeenCalledTimes(1)
 	})
 
 	it("deleting the only message clears the row's preview", async () => {

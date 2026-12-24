@@ -47,6 +47,7 @@ import {
 	fetchMessagesForChat,
 	loadOlderChatMessages,
 	mergeNewestPage,
+	refreshNewestChatMessages,
 	useChatMessages
 } from "@/features/chats/queries/chatMessages"
 import { testUuid } from "@/tests/support/uuid"
@@ -210,12 +211,57 @@ describe("fetchChatMessages", () => {
 
 		const pagedIn = mockMessage({ uuid: testUuid("old"), sentTimestamp: 1n })
 		const newest = mockMessage({ uuid: testUuid("new"), sentTimestamp: 9n })
+		// The page load's first read of the thread: what precedes it in the cache then is a restored row, not paged in.
+		listMessagesBefore.mockResolvedValueOnce([newest])
+		await fetchChatMessages(chat.uuid)
 		testQueryClient.setQueryData(chatMessagesQueryKey(chat.uuid), [pagedIn, newest])
 		listMessagesBefore.mockResolvedValueOnce([newest])
 
 		const result = await fetchChatMessages(chat.uuid)
 
 		expect(result.map(m => m.uuid)).toEqual([pagedIn.uuid, newest.uuid])
+	})
+})
+
+describe("a message cached before a newest-page read that the page no longer holds", () => {
+	const chat = mockChat({ uuid: testUuid("a") })
+	const m1 = mockMessage({ uuid: testUuid("m1"), sentTimestamp: 1n })
+	const m2 = mockMessage({ uuid: testUuid("m2"), sentTimestamp: 2n })
+	const m3 = mockMessage({ uuid: testUuid("m3"), sentTimestamp: 3n })
+	const readers: [string, () => Promise<ChatMessage[] | undefined>][] = [
+		["fetchChatMessages", () => fetchChatMessages(chat.uuid)],
+		[
+			"refreshNewestChatMessages",
+			async () => {
+				await refreshNewestChatMessages(chat)
+
+				return chatMessagesQueryGet(chat.uuid)
+			}
+		]
+	]
+
+	beforeEach(() => {
+		testQueryClient.setQueryData(CHATS_QUERY_KEY, [chat])
+	})
+
+	it.each(readers)("%s drops the deleted newest message", async (_name, read) => {
+		testQueryClient.setQueryData(chatMessagesQueryKey(chat.uuid), [m1, m2, m3])
+		listMessagesBefore.mockResolvedValueOnce([m1, m2])
+
+		expect(await read()).toEqual([m1, m2])
+	})
+
+	it.each(readers)("%s keeps a message that arrived during the read, also past an empty page", async (_name, read) => {
+		for (const page of [[m1], []]) {
+			testQueryClient.setQueryData(chatMessagesQueryKey(chat.uuid), [m1, m2])
+			listMessagesBefore.mockImplementationOnce(() => {
+				testQueryClient.setQueryData(chatMessagesQueryKey(chat.uuid), [m1, m2, m3])
+
+				return Promise.resolve(page)
+			})
+
+			expect(await read()).toEqual([...page, m3])
+		}
 	})
 })
 
@@ -346,6 +392,15 @@ describe("chatMessagesQueryUpsert", () => {
 		chatMessagesQueryUpsert("chat-a", newer)
 
 		expect(chatMessagesQueryGet("chat-a")?.map(m => m.uuid)).toEqual([older.uuid, newer.uuid])
+	})
+
+	it("does not insert a message older than the slice, which would leave a gap below it", () => {
+		const cached = [mockMessage({ uuid: testUuid("newer"), sentTimestamp: 2n })]
+		testQueryClient.setQueryData(chatMessagesQueryKey("chat-a"), cached)
+
+		chatMessagesQueryUpsert("chat-a", mockMessage({ uuid: testUuid("older"), sentTimestamp: 1n }))
+
+		expect(chatMessagesQueryGet("chat-a")).toEqual(cached)
 	})
 
 	it("replaces an existing message in place by uuid (e.g. a later edit)", () => {

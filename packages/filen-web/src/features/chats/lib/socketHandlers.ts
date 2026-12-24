@@ -7,12 +7,20 @@ import { withoutKey } from "@/lib/utils"
 import { sdkApi } from "@/lib/sdk/client"
 import { queryClient } from "@/queries/client"
 import { removeQueriesAndPersisted } from "@/queries/persist"
-import { chatsQueryUpdate, chatsQueryUpsert, chatsQueryGet, chatsQueryRemove, markChatsListUnsynced } from "@/features/chats/queries/chats"
 import {
-	chatMessagesQueryUpdate,
+	chatsQueryUpdate,
+	chatsQueryUpsert,
+	chatsQueryGet,
+	chatsQueryRemove,
+	chatsQueryAdvanceFocus,
+	chatsQueryPatchLastMessage,
+	markChatsListUnsynced
+} from "@/features/chats/queries/chats"
+import {
 	chatMessagesQueryAppend,
 	chatMessagesQueryGet,
 	chatMessagesQueryKey,
+	chatMessagesQueryPatch,
 	markChatMessagesUnsynced
 } from "@/features/chats/queries/chatMessages"
 import { refetchChatsAndMessages } from "@/features/chats/lib/refetchChatsAndMessages"
@@ -31,6 +39,7 @@ import {
 	cancelOwnMessageEcho,
 	cancelOwnMessageEchoesForChat
 } from "@/features/chats/lib/parkedOwnMessages"
+import { followDeletedMessage } from "@/features/chats/lib/deletedLastMessage"
 import { sync } from "@/features/chats/lib/sync"
 
 // The realtime CHAT event handlers — a faithful port of filen-mobile's chats socketHandlers.ts semantics
@@ -112,19 +121,9 @@ function persistChatFocus(chatUuid: string): void {
 	sdkApi
 		.updateLastChatFocusTimesNow([chat])
 		.then(([refreshed]) => {
-			if (refreshed === undefined) {
-				return
+			if (refreshed !== undefined) {
+				chatsQueryAdvanceFocus(refreshed)
 			}
-
-			const current = chatsQueryGet()?.find(c => c.uuid === chatUuid)
-
-			// Only lastFocus is taken, onto the current row, and never backwards; a chat removed meanwhile
-			// stays removed.
-			if (current === undefined || chatLastFocus(refreshed) <= chatLastFocus(current)) {
-				return
-			}
-
-			chatsQueryUpdate(prev => prev.map(c => (c.uuid === chatUuid ? { ...c, lastFocus: refreshed.lastFocus } : c)))
 		})
 		.catch((e: unknown) => {
 			log.warn("socket", "persisting the open chat's read position failed", e)
@@ -197,14 +196,16 @@ export function handleChatEvent(event: TypedChatSocketEvent): void {
 				return
 			}
 
-			// An edit of a message whose own echo is still parked matches nothing in the cache below.
-			amendOwnMessageEcho(inner.uuid, { message: newContent, edited: true, editedTimestamp: inner.editedTimestamp })
+			const patch = { message: newContent, edited: true, editedTimestamp: inner.editedTimestamp }
 
-			chatMessagesQueryUpdate(inner.chat, prev =>
-				prev.map(m =>
-					m.uuid === inner.uuid ? { ...m, message: newContent, edited: true, editedTimestamp: inner.editedTimestamp } : m
-				)
-			)
+			// An edit of a message whose own echo is still parked matches nothing in the caches below.
+			amendOwnMessageEcho(inner.uuid, patch)
+
+			// One notify batch, so the thread and the row's preview render the edit together.
+			notifyManager.batch(() => {
+				chatMessagesQueryPatch(inner.chat, inner.uuid, m => ({ ...m, ...patch }))
+				chatsQueryPatchLastMessage(inner.uuid, m => ({ ...m, ...patch }))
+			})
 
 			return
 		}
@@ -214,17 +215,18 @@ export function handleChatEvent(event: TypedChatSocketEvent): void {
 			// is in no cache for the removal below to find and would re-appear when the park expires. The
 			// delete is authoritative — drop the parked patch.
 			const wasParked = cancelOwnMessageEcho(inner.uuid)
-			const chatUuid = findChatUuidForMessage(inner.uuid)
+			// A read chat's thread is often not cached, so its row can be all that shows the message.
+			const chatUuid = chatsQueryGet()?.find(c => c.lastMessage?.uuid === inner.uuid)?.uuid ?? findChatUuidForMessage(inner.uuid)
 
-			if (chatUuid === undefined) {
-				if (!wasParked) {
-					log.warn("socket", "chat messageDelete: message not in any cached thread", inner.uuid)
-				}
-
-				return
+			if (chatUuid === undefined && !wasParked) {
+				log.warn("socket", "chat messageDelete: message not in any cached thread", inner.uuid)
 			}
 
-			chatMessagesQueryUpdate(chatUuid, prev => prev.filter(m => m.uuid !== inner.uuid))
+			notifyManager.batch(() => {
+				// Also with no chat to name: a page being read may hold the message.
+				chatMessagesQueryPatch(chatUuid, inner.uuid, "delete")
+				followDeletedMessage(inner.uuid)
+			})
 
 			return
 		}
@@ -232,13 +234,7 @@ export function handleChatEvent(event: TypedChatSocketEvent): void {
 		case "messageEmbedDisabled": {
 			amendOwnMessageEcho(inner.uuid, { embedDisabled: true })
 
-			const chatUuid = findChatUuidForMessage(inner.uuid)
-
-			if (chatUuid === undefined) {
-				return
-			}
-
-			chatMessagesQueryUpdate(chatUuid, prev => prev.map(m => (m.uuid === inner.uuid ? { ...m, embedDisabled: true } : m)))
+			chatMessagesQueryPatch(findChatUuidForMessage(inner.uuid), inner.uuid, m => ({ ...m, embedDisabled: true }))
 
 			return
 		}
@@ -344,11 +340,13 @@ function handleMessageNew(msg: ChatMessage): void {
 					prev.some(m => m.uuid === msg.uuid) ? prev : [...prev, message].sort(compareMessagesForDisplay)
 				)
 
-				// Always refresh lastMessage/timestamp; for a FOREIGN message in the FOCUSED chat, advance
-				// lastFocus so the derived per-row unread stays false — unread accrues ONLY when the chat is
-				// not the open one — and schedule the write that tells the server.
+				// Always refresh lastMessage/timestamp; for a FOREIGN message in the FOCUSED chat, advance lastFocus so
+				// the derived per-row unread stays false — unread accrues ONLY when the chat is not the open one —
+				// and schedule the write that tells the server. An OWN message reads its chat wherever the user is by
+				// now and needs no write: the client that sent it writes the read position. In a follower tab that is
+				// the outbox's leader, so without this the chat stays unread in the very tab the reply was typed in.
 				const current = chatsQueryGet()?.find(c => c.uuid === msg.chat)
-				const advanceFocus = current !== undefined && !isOwn && focused && msg.sentTimestamp > chatLastFocus(current)
+				const advanceFocus = current !== undefined && (isOwn || focused) && msg.sentTimestamp > chatLastFocus(current)
 
 				chatsQueryUpdate(prev =>
 					prev.map(c =>
@@ -362,7 +360,7 @@ function handleMessageNew(msg: ChatMessage): void {
 					)
 				)
 
-				if (advanceFocus) {
+				if (advanceFocus && !isOwn) {
 					scheduleChatFocusPersist(msg.chat)
 				}
 

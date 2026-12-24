@@ -23,7 +23,7 @@ import { Sync, sync, enqueueChatMessage } from "@/features/chats/lib/sync"
 import { retryInflightMessage, removeInflightMessage } from "@/features/chats/lib/inflight"
 import { log } from "@/lib/log"
 import { chatMessagesQueryGet } from "@/features/chats/queries/chatMessages"
-import { chatsQueryGet, chatsQueryUpdate, chatsQueryUpsert } from "@/features/chats/queries/chats"
+import { chatsQueryGet, chatsQueryRemove, chatsQueryUpdate, chatsQueryUpsert } from "@/features/chats/queries/chats"
 import {
 	useChatsInflightStore,
 	dequeueInflightMessage,
@@ -304,6 +304,62 @@ describe("commit boundary — the durable dequeue lands BEFORE the best-effort h
 		expect(updateLastChatFocusTimesNow.mock.calls.map(([chats]) => chats.map(chat => chat.lastMessage?.uuid))).toEqual([["srv-m2"]])
 		expect(queue()["chat-a-a-a"]).toBeUndefined()
 		expect(kvStore.has("inflightChatMessages")).toBe(false)
+	})
+})
+
+// The server counts the chat read once a reply is sent; the row must say so too, or its badge and the thread's New
+// divider stay up with no "Mark as read" left to clear them.
+describe("read position after a send", () => {
+	const row = (): Chat | undefined => chatsQueryGet()?.[0]
+
+	async function send(): Promise<void> {
+		seed("chat-a-a-a", [optimistic("chat-a-a-a", "inf-1-1-1", 1n, "hi")])
+		sync.syncNow()
+		await tick()
+		await tick()
+	}
+
+	it("moves the cached row to the returned read position, taking nothing else", async () => {
+		chatsQueryUpsert({ ...outboxChat("chat-a-a-a"), name: "cached", lastFocus: 50n })
+		updateLastChatFocusTimesNow.mockImplementationOnce(chats =>
+			Promise.resolve(chats.map(chat => ({ ...chat, name: "sent snapshot", lastFocus: 900n })))
+		)
+
+		await send()
+
+		expect(row()).toMatchObject({ name: "cached", lastFocus: 900n, lastMessage: { uuid: "srv-1-1-1" } })
+	})
+
+	it("never moves it back", async () => {
+		chatsQueryUpsert({ ...outboxChat("chat-a-a-a"), lastFocus: 1_000n })
+		updateLastChatFocusTimesNow.mockImplementationOnce(chats => Promise.resolve(chats.map(chat => ({ ...chat, lastFocus: 900n }))))
+
+		await send()
+
+		expect(row()?.lastFocus).toBe(1_000n)
+	})
+
+	it("writes nothing for a chat removed meanwhile, nor after a logout", async () => {
+		for (const end of [
+			() => {
+				chatsQueryRemove("chat-a-a-a")
+			},
+			() => {
+				sync.cancel()
+				testQueryClient.clear()
+			}
+		]) {
+			const position = Promise.withResolvers<Chat[]>()
+			chatsQueryUpsert({ ...outboxChat("chat-a-a-a"), lastFocus: 50n })
+			updateLastChatFocusTimesNow.mockImplementationOnce(() => position.promise)
+
+			await send()
+			end()
+			position.resolve([{ ...outboxChat("chat-a-a-a"), lastFocus: 900n }])
+			await tick()
+
+			expect(chatsQueryGet() ?? []).toEqual([])
+		}
 	})
 })
 

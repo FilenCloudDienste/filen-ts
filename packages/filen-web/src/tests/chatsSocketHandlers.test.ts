@@ -3,14 +3,15 @@ import { QueryClient } from "@tanstack/react-query"
 import type { Chat, ChatMessage, ChatParticipant, ChatTypingType } from "@filen/sdk-rs"
 
 // sdkApi is mocked to the ops these paths call: the send-typing signal, the read-position write the open
-// chat's messageNew schedules, and the list read that write must survive.
-const { sendTypingSignal, updateLastChatFocusTimesNow, listChats } = vi.hoisted(() => ({
+// chat's messageNew schedules, the list read that write must survive, and the page read that syncs a thread.
+const { sendTypingSignal, updateLastChatFocusTimesNow, listChats, listMessagesBefore } = vi.hoisted(() => ({
+	listMessagesBefore: vi.fn<(chat: Chat, before: bigint) => Promise<ChatMessage[]>>(() => Promise.resolve([])),
 	sendTypingSignal: vi.fn<() => Promise<void>>(() => Promise.resolve()),
 	updateLastChatFocusTimesNow: vi.fn<(chats: Chat[]) => Promise<Chat[]>>(chats => Promise.resolve(chats)),
 	listChats: vi.fn<() => Promise<Chat[]>>(() => Promise.resolve([]))
 }))
 
-vi.mock("@/lib/sdk/client", () => ({ sdkApi: { sendTypingSignal, updateLastChatFocusTimesNow, listChats } }))
+vi.mock("@/lib/sdk/client", () => ({ sdkApi: { sendTypingSignal, updateLastChatFocusTimesNow, listChats, listMessagesBefore } }))
 
 // Purge is mocked so conversationDeleted's ordering is observable and the outbox's heavy deps stay out of
 // node.
@@ -33,7 +34,8 @@ vi.mock("@/features/chats/lib/refetchChatsAndMessages", () => ({ refetchChatsAnd
 import { queryClient as testQueryClient } from "@/queries/client"
 import { ACCOUNT_QUERY_KEY } from "@/queries/account"
 import { CHATS_QUERY_KEY, chatsQueryGet, chatsQueryFetch } from "@/features/chats/queries/chats"
-import { chatMessagesQueryKey, chatMessagesQueryGet } from "@/features/chats/queries/chatMessages"
+import { chatMessagesQueryKey, chatMessagesQueryGet, refreshNewestChatMessages } from "@/features/chats/queries/chatMessages"
+import { socketAuthenticated } from "@/lib/sdk/socketSession"
 import { chatHasUnread } from "@/features/chats/lib/unread.logic"
 import { useChatTypingStore } from "@/features/chats/store/useChatTyping"
 import { useSocketStatusStore } from "@/features/chats/store/useSocketStatus"
@@ -50,6 +52,7 @@ import {
 } from "@/features/chats/lib/socketHandlers"
 import { sync } from "@/features/chats/lib/sync"
 import { testUuid } from "@/tests/support/uuid"
+import { optimistic } from "@/tests/support/chatsOutbox"
 import { mockChatMessage, mockChatParticipant, mockUndecryptableChat } from "@/tests/fixtures/sdk"
 
 function makeChat(uuid: string, overrides: Partial<Chat> = {}): Chat {
@@ -498,6 +501,183 @@ describe("chat socket handlers — messages", () => {
 		handleChatEvent({ inner: { type: "messageEmbedDisabled", uuid: testUuid("m1") }, chatMessageId: 0n })
 
 		expect(getMessages("c1")[0]?.embedDisabled).toBe(true)
+	})
+})
+
+// The sidebar previews, searches and derives unread from the row's lastMessage, not from the thread.
+describe("chat socket handlers — the row's last message", () => {
+	const m1 = makeMessage("m1", "c1", { sentTimestamp: 100n })
+	const m2 = makeMessage("m2", "c1", { sentTimestamp: 200n })
+
+	function edit(uuid: string): void {
+		handleChatEvent({
+			inner: {
+				type: "messageEdited",
+				chat: testUuid("c1"),
+				uuid: testUuid(uuid),
+				newContent: { Decrypted: "after" },
+				editedTimestamp: 9n
+			},
+			chatMessageId: 0n
+		})
+	}
+
+	function remove(uuid: string): void {
+		handleChatEvent({ inner: { type: "messageDelete", uuid: testUuid(uuid) }, chatMessageId: 0n })
+	}
+
+	// A thread whose newest page was read under a live socket.
+	async function seedSyncedThread(messages: ChatMessage[]): Promise<void> {
+		const chat = makeChat("c1", { lastMessage: messages.at(-1) ?? m1 })
+
+		seedChats([chat])
+		socketAuthenticated()
+		listMessagesBefore.mockResolvedValueOnce(messages)
+		await refreshNewestChatMessages(chat)
+	}
+
+	async function settle(): Promise<void> {
+		await new Promise(resolve => setTimeout(resolve, 5))
+	}
+
+	it("messageEdited follows an edit of the last message onto the row, with or without a cached thread", () => {
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+
+		edit("m2")
+
+		expect(getChats()[0]?.lastMessage).toEqual({ ...m2, message: "after", edited: true, editedTimestamp: 9n })
+		expect(chatMessagesQueryGet(testUuid("c1"))).toBeUndefined()
+	})
+
+	it("messageEdited and messageDelete of an older message leave the list unwritten", () => {
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+		seedMessages("c1", [m1, m2])
+		const before = chatsQueryGet()
+
+		edit("m1")
+		remove("m1")
+
+		expect(chatsQueryGet()).toBe(before)
+		expect(getMessages("c1")).toEqual([m2])
+	})
+
+	it("messageDelete moves the row on to the newest message left in a synced thread, not to an unsent copy", async () => {
+		await seedSyncedThread([m1, m2])
+		seedMessages("c1", [m1, m2, optimistic(testUuid("c1"), testUuid("inflight"), 300n)])
+
+		remove("m2")
+
+		expect(getChats()[0]?.lastMessage).toEqual(m1)
+		await settle()
+		expect(listChats).not.toHaveBeenCalled()
+	})
+
+	it("messageDelete of a synced thread's only message leaves the row without one", async () => {
+		await seedSyncedThread([m1])
+
+		remove("m1")
+
+		expect(getChats()[0]).not.toHaveProperty("lastMessage")
+	})
+
+	it("messageDelete re-reads the list when no thread is cached, keeping the row's preview until then", async () => {
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+		listChats.mockResolvedValue([makeChat("c1", { lastMessage: m1 })])
+
+		remove("m2")
+
+		expect(getChats()[0]?.lastMessage).toEqual(m2)
+		await settle()
+		expect(getChats()[0]?.lastMessage).toEqual(m1)
+		expect(listChats).toHaveBeenCalledTimes(1)
+		expect(logWarn).not.toHaveBeenCalled()
+	})
+
+	it("messageDelete does not take a thread only socket messages filled for the whole chat", async () => {
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+		seedMessages("c1", [m2])
+		listChats.mockResolvedValue([makeChat("c1", { lastMessage: m1 })])
+
+		remove("m2")
+
+		expect(getMessages("c1")).toEqual([])
+		expect(getChats()[0]?.lastMessage).toEqual(m2)
+		await settle()
+		expect(getChats()[0]?.lastMessage).toEqual(m1)
+	})
+
+	it("a second delete that overtakes the re-read makes it read once more", async () => {
+		const first = Promise.withResolvers<Chat[]>()
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+		listChats
+			.mockImplementationOnce(() => first.promise)
+			.mockResolvedValue([makeChat("c1", { lastMessage: makeMessage("m0", "c1", { sentTimestamp: 50n }) })])
+
+		remove("m2")
+		await settle()
+		remove("m1")
+		first.resolve([makeChat("c1", { lastMessage: m1 })])
+		await settle()
+
+		expect(getChats()[0]?.lastMessage?.uuid).toBe(testUuid("m0"))
+		expect(listChats).toHaveBeenCalledTimes(2)
+	})
+
+	it("a failed re-read keeps the row as it is", async () => {
+		seedChats([makeChat("c1", { lastMessage: m2 })])
+		listChats.mockRejectedValue(new Error("offline"))
+
+		remove("m2")
+		await settle()
+
+		expect(getChats()[0]?.lastMessage).toEqual(m2)
+		expect(logWarn).toHaveBeenCalled()
+	})
+})
+
+// The outbox's leader writes the read position after a send, into its own cache only.
+describe("chat socket handlers — an own message reads its chat", () => {
+	it.each([true, false])("in a follower tab, with no write of its own (chat still open: %s)", open => {
+		vi.useFakeTimers()
+		const role = vi.spyOn(sync, "outboxRole", "get").mockReturnValue("follower")
+
+		try {
+			testQueryClient.setQueryData(ACCOUNT_QUERY_KEY, { id: 1n })
+			const unread = makeMessage("m1", "c1", { sentTimestamp: 200n })
+			seedChats([makeChat("c1", { lastFocus: 50n, lastMessage: unread })])
+			seedMessages("c1", [unread])
+			setFocusedChat(open ? testUuid("c1") : null)
+
+			handleChatEvent({
+				inner: { type: "messageNew", msg: makeMessage("m2", "c1", { senderId: 1, sentTimestamp: 300n }) },
+				chatMessageId: 0n
+			})
+			vi.runAllTimers()
+
+			expect(getChats()[0]?.lastFocus).toBe(300n)
+			expect(updateLastChatFocusTimesNow).not.toHaveBeenCalled()
+		} finally {
+			role.mockRestore()
+		}
+	})
+
+	it("never past a foreign message that came after it", () => {
+		vi.useFakeTimers()
+		testQueryClient.setQueryData(ACCOUNT_QUERY_KEY, { id: 1n })
+		seedChats([makeChat("c1", { lastFocus: 50n })])
+		seedMessages("c1", [])
+
+		handleChatEvent({
+			inner: { type: "messageNew", msg: makeMessage("m1", "c1", { senderId: 1, sentTimestamp: 200n }) },
+			chatMessageId: 0n
+		})
+		handleChatEvent({ inner: { type: "messageNew", msg: makeMessage("m2", "c1", { sentTimestamp: 300n }) }, chatMessageId: 0n })
+		vi.runAllTimers()
+
+		const [row] = getChats()
+
+		expect(row?.lastFocus).toBe(200n)
+		expect(row !== undefined && chatHasUnread(row, 1n)).toBe(true)
 	})
 })
 

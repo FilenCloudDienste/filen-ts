@@ -75,9 +75,11 @@ describe("refetchChatsAndMessages", () => {
 		const a = mockChat("a")
 		const pagedIn: ChatMessage = { ...mockMessage("old", "a"), sentTimestamp: 1n }
 		const newest = mockMessage("new", "a")
+		listChats.mockResolvedValue([a])
+		listMessagesBefore.mockResolvedValue([newest])
+		// The page load's first read of the thread: what precedes it in the cache then is a restored row, not paged in.
+		await refetchChatsAndMessages()
 		testQueryClient.setQueryData(["chats", "messages", { chatUuid: a.uuid }], [pagedIn, newest])
-		listChats.mockResolvedValueOnce([a])
-		listMessagesBefore.mockResolvedValueOnce([newest])
 
 		await refetchChatsAndMessages()
 

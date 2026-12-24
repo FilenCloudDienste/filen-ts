@@ -365,8 +365,7 @@ describe("chat list and message request counts", () => {
 		remounted.unmount()
 	})
 
-	// A page answered before the first message existed is empty, and an empty page replaces the slice: that
-	// read must not land over the append.
+	// A page answered before the first message existed is empty: that read must not land over the append.
 	it("an append to an empty thread during its read re-reads instead of letting the empty page erase it", async () => {
 		const m1 = threadMessage("m1", 10n)
 		const page = Promise.withResolvers<ChatMessage[]>()

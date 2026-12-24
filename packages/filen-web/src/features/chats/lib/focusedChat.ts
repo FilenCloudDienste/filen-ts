@@ -23,3 +23,9 @@ export function isChatFocused(uuid: string): boolean {
 
 	return typeof document === "undefined" || document.visibilityState === "visible"
 }
+
+// Whether the open thread (messageThread.tsx) is scrolled away from its newest message. Its scroller is bottom-anchored:
+// scrollTop is 0 at the bottom and negative above it.
+export function isOpenThreadScrolledUp(): boolean {
+	return typeof document !== "undefined" && (document.querySelector("[data-chat-thread]")?.scrollTop ?? 0) < 0
+}

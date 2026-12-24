@@ -17,7 +17,7 @@ import { asErrorDTO } from "@/lib/sdk/errors"
 import { kvGetJson, kvSetJson, kvDelete } from "@/lib/storage/adapter"
 import { signOutWritesHeld } from "@/lib/signOutPending"
 import { decodeOutboxPayload, type OutboxChannelTransport, type OutboxRole } from "@/lib/storage/outboxChannel"
-import { chatsQueryUpdate, chatsQueryGet, chatsQueryFetch } from "@/features/chats/queries/chats"
+import { chatsQueryUpdate, chatsQueryGet, chatsQueryFetch, chatsQueryAdvanceFocus } from "@/features/chats/queries/chats"
 import { chatMessagesQueryUpdate, chatMessagesQueryAppend } from "@/features/chats/queries/chatMessages"
 import { compareBySentTimestamp } from "@/features/chats/lib/sort"
 import { deleteDraft } from "@/features/chats/lib/drafts"
@@ -850,7 +850,13 @@ export class Sync {
 						if (lastCommitted !== undefined) {
 							void Promise.allSettled([
 								sdkApi.markChatRead(lastCommitted),
-								sdkApi.updateLastChatFocusTimesNow([lastCommitted])
+								// The row takes the read position the server now has, or its unread badge and the thread's New
+								// divider outlive the reply. Nothing after a logout, which wipes the cache.
+								sdkApi.updateLastChatFocusTimesNow([lastCommitted]).then(([refreshed]) => {
+									if (refreshed !== undefined && !isAborted(signal)) {
+										chatsQueryAdvanceFocus(refreshed)
+									}
+								})
 							])
 						}
 					}
