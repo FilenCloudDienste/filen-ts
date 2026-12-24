@@ -96,38 +96,43 @@ function StepRow({ step, animate }: { step: TranscriptStep; animate: boolean }) 
 	return (
 		<li
 			className={cn(
-				"flex min-w-0 items-center gap-2",
+				"flex min-w-0 items-start gap-2",
 				animate && "duration-200 motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-top-1"
 			)}
 		>
-			<StepGlyph step={step} />
-			<span className={cn("min-w-0 truncate", step.status === "active" || step.status === "waiting" ? "text-foreground" : "")}>
-				{label}
+			{/* One text line high, so the glyph stays on the first line when the text wraps. */}
+			<span className="flex h-5 shrink-0 items-center">
+				<StepGlyph step={step} />
 			</span>
-			{detail === null ? null : (
-				<span className={cn("shrink-0", failed ? "text-destructive" : "")}>
-					<span aria-hidden="true">· </span>
-					{detail}
+			<div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+				<span className={cn("max-w-full truncate", step.status === "active" || step.status === "waiting" ? "text-foreground" : "")}>
+					{label}
 				</span>
-			)}
-			{live === null ? null : (
-				<span className="shrink-0 tabular-nums">
-					<span aria-hidden="true">· </span>
-					{live}
-				</span>
-			)}
-			{progress === null ? null : (
-				<span
-					aria-hidden="true"
-					className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted"
-				>
+				{detail === null ? null : (
+					<span className={cn("max-w-full min-w-0", failed ? "text-destructive" : "")}>
+						<span aria-hidden="true">· </span>
+						{detail}
+					</span>
+				)}
+				{live === null ? null : (
+					<span className="max-w-full min-w-0 tabular-nums">
+						<span aria-hidden="true">· </span>
+						{live}
+					</span>
+				)}
+				{progress === null ? null : (
 					<span
-						className="block h-full w-full origin-left rounded-full bg-primary/70 motion-safe:transition-transform motion-safe:duration-200"
-						style={{ transform: `scaleX(${String(progress)})` }}
-					/>
-				</span>
-			)}
-			<span className="ml-auto shrink-0 pl-2 tabular-nums">
+						aria-hidden="true"
+						className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted"
+					>
+						<span
+							className="block h-full w-full origin-left rounded-full bg-primary/70 motion-safe:transition-transform motion-safe:duration-200"
+							style={{ transform: `scaleX(${String(progress)})` }}
+						/>
+					</span>
+				)}
+			</div>
+			<span className="shrink-0 pl-2 tabular-nums">
 				{step.status === "active" ? (
 					<LiveElapsed since={step.startedAt} />
 				) : ms !== null && ms >= SLOW_STEP_MS ? (

@@ -231,16 +231,18 @@ function WriteBody({ proposal }: { proposal: AssistantProposal }) {
 									aria-hidden="true"
 									className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
 								/>
-								<span className="min-w-0 wrap-anywhere">{target.name}</span>
-								{proposal.action === "restore" ? (
-									<span className="ml-auto shrink-0 pl-2 text-muted-foreground">
-										{proposalTargetKind(target.handle) === "note"
-											? t("assistantProposalRestoreToNotes")
-											: target.restoreTo === undefined
-												? t("assistantProposalRestoreToOriginal")
-												: t("assistantProposalRestoreToPath", { path: target.restoreTo })}
-									</span>
-								) : null}
+								<div className="flex min-w-0 flex-1 flex-col wrap-anywhere">
+									<span>{target.name}</span>
+									{proposal.action === "restore" ? (
+										<span className="text-muted-foreground">
+											{proposalTargetKind(target.handle) === "note"
+												? t("assistantProposalRestoreToNotes")
+												: target.restoreTo === undefined
+													? t("assistantProposalRestoreToOriginal")
+													: t("assistantProposalRestoreToPath", { path: target.restoreTo })}
+										</span>
+									) : null}
+								</div>
 							</li>
 						)
 					})}

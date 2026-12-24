@@ -147,6 +147,26 @@ describe("AssistantSteps", () => {
 		])
 	})
 
+	it("lets a long detail wrap below the label, with the glyph and duration outside the wrapping group", () => {
+		render(
+			<AssistantSteps
+				entry={entry([tool({ tool: "search_items", subject: "invoice", resultCount: 12, resultMore: true, endedAt: NOW + 4200 })])}
+			/>
+		)
+
+		const row = screen.getByRole("listitem")
+		const label = screen.getByText('Searching for "invoice"')
+		const group = label.parentElement
+		const detail = label.nextElementSibling
+
+		expect(group?.parentElement).toBe(row)
+		expect(group?.classList.contains("flex-wrap")).toBe(true)
+		expect(row.classList.contains("flex-wrap")).toBe(false)
+		expect(group?.textContent).toBe('Searching for "invoice"· 12 items, search incomplete')
+		expect(detail?.classList.contains("shrink-0")).toBe(false)
+		expect(row.lastElementChild?.textContent).toBe("4.2 s")
+	})
+
 	it("shows the prompt-reading bar only while part of the prompt is left", () => {
 		const { container, rerender } = render(
 			<AssistantSteps

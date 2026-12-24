@@ -194,6 +194,19 @@ describe("transcriptRows", () => {
 	})
 })
 
+describe("coverageKeys", () => {
+	// A read always starts a unit from its beginning, so one starting at the unit that was cut covers the same text again.
+	it.each([
+		{ from: 1, to: 0, units: 1, end: 1, restFrom: null },
+		{ from: 1, to: 0, units: 5, end: 5, restFrom: 2 },
+		{ from: 2, to: 1, units: 3, end: 3, restFrom: 3 },
+		{ from: 3, to: 2, units: 3, end: 3, restFrom: null },
+		{ from: 1, to: 2, units: 5, end: 5, restFrom: 3 }
+	])("starts the rest of $from to $to, up to $end, at $restFrom", ({ restFrom, ...range }) => {
+		expect(coverageKeys({ kind: "sheet", ...range }).restFrom).toBe(restFrom)
+	})
+})
+
 describe("toolActivityKey", () => {
 	// The runtime sends tool names only; a tool added to the shared registry without wording here would
 	// fall back to the generic line.

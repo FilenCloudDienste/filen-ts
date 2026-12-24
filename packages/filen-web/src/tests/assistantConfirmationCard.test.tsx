@@ -317,6 +317,26 @@ describe("restore card", () => {
 		).toEqual(["stray.pdfto its original directory", "Receiptsto /Docs/Work", "Packing listto Notes"])
 		expect(within(card).getByRole("button", { name: "Restore 3" })).toBeDefined()
 	})
+
+	it("stacks the name above its destination, so a long path never takes the name's width", () => {
+		renderCard({
+			id: "p4",
+			action: "restore",
+			targets: [{ handle: "f2", name: "Tax return 2025.pdf", restoreTo: "/Documents/Finance/Taxes/2025/Invoices" }],
+			destination: null,
+			text: {}
+		})
+
+		const name = screen.getByText("Tax return 2025.pdf")
+		const destination = screen.getByText("to /Documents/Finance/Taxes/2025/Invoices")
+
+		expect(name.nextElementSibling).toBe(destination)
+		expect(destination.classList.contains("shrink-0")).toBe(false)
+		expect(name.parentElement?.tagName).not.toBe("LI")
+		expect([...(name.parentElement?.classList ?? [])]).toEqual(
+			expect.arrayContaining(["flex-col", "min-w-0", "flex-1", "wrap-anywhere"])
+		)
+	})
 })
 
 describe("batch cards", () => {

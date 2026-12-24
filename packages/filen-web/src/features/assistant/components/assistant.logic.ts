@@ -74,17 +74,21 @@ const COVERED_KEYS: Readonly<
 }
 
 // "Covered pages 1–23 of 41.", and the message [Read the rest] sends: from the first unit not covered.
+// A read starts every unit from its beginning, so one that got through only part of its first unit goes on after that
+// unit; null when no unit is left.
 export function coverageKeys(coverage: AssistantDocumentCoverage): {
 	note: CoveredKey
 	rest: Exclude<ReadRestKey, "assistantReadRest">
-	restFrom: number
+	restFrom: number | null
 } {
 	const keys = COVERED_KEYS[UNIT_WORDS[coverage.kind]]
+	const partOfFirst = coverage.to < coverage.from
+	const restFrom = (partOfFirst ? coverage.from : coverage.to) + 1
 
 	return {
-		note: coverage.to < coverage.from ? keys.part : keys.range,
+		note: partOfFirst ? keys.part : keys.range,
 		rest: keys.rest,
-		restFrom: Math.max(coverage.from, coverage.to + 1)
+		restFrom: restFrom > coverage.end ? null : restFrom
 	}
 }
 

@@ -14,7 +14,7 @@ function useTurnBusy(): boolean {
 }
 
 // Under a reply whose document read covered only part of what it asked for: what it covered, and [Read the rest],
-// which asks for the pages after it as the next question.
+// which asks for the pages after it, if any, as the next question.
 function CoverageLine({ note }: { note: CoverageNote }) {
 	const { t } = useTranslation("assistant")
 	const busy = useTurnBusy()
@@ -24,7 +24,7 @@ function CoverageLine({ note }: { note: CoverageNote }) {
 	return (
 		<p className="flex flex-wrap items-baseline gap-x-2 text-xs leading-5 text-muted-foreground">
 			<span>{t(noteKey, { from: coverage.from, to: coverage.to, units: coverage.units })}</span>
-			{subject === null ? null : (
+			{subject === null || restFrom === null ? null : (
 				<button
 					type="button"
 					disabled={busy}
@@ -96,7 +96,7 @@ function ActionRow({ turnId, actions, reply }: { turnId: string; actions: TurnAc
 					size="xs"
 					variant="ghost"
 					disabled={busy}
-					className="min-w-0"
+					className="max-w-full min-w-0 shrink"
 					onClick={() => {
 						actOnAssistantReply(turnId, { action: "draft-reply" }, t("assistantActDraftReply"))
 					}}
