@@ -15,6 +15,7 @@ import type { DocxEditorSession } from "../edit/session"
 import { FieldCharType, Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
 import type { ParagraphProps } from "../props/index"
+import { bodySectionProps, sectionPropsAt, textColumnWidth } from "../stories/bodySection"
 import { hasStyleDefinition } from "../write/styles"
 import { seqIdentifier } from "./captions"
 import { bookmarkIndex, bookmarkNameTaken, hiddenBookmarkName, insertBookmark, type DocxBookmark } from "./bookmarks"
@@ -755,21 +756,19 @@ function tocIndent(level: number): { start: number } | null {
 }
 
 // The width of the text column of the section the table is in, in twips (where Word sets its right tab).
-function textWidth(session: DocxEditorSession, host: FieldHost, pos: number): number {
+function textWidth({ session, host, doc, pos }: TocBuildInput): number {
 	const context = session.context
+	const body = host.body.session
+	const part = body.story.part
 	const pages = host.pages
-	const page = pages?.page(pages.pageAt(session, pos) ?? 0)
-	const sections = context.model.sections
-	const section = sections[page?.section ?? sections.length - 1] ?? sections[sections.length - 1]
-	const body = context.model.body === undefined ? undefined : context.model.parts[context.model.body.part]
+	const kind = session.story.story.kind
 	const props =
-		section === undefined || section.sectPr < 0 || body === undefined
-			? context.resolver.section({})
-			: context.resolver.section(context.store.section(body.document, section.sectPr))
-	const columns = Math.max(1, props.columns.count)
-	const width = props.pageWidth - props.margins.left - props.margins.right - props.margins.gutter
+		body === session
+			? // Inside the block at `pos`: a section's first block starts where the section before it ends.
+				sectionPropsAt(context, part, doc, pos + 1)
+			: bodySectionProps(context, part, body.state.doc, pages?.page(pages.pageAt(session, pos) ?? 0)?.section)
 
-	return Math.max(720, Math.round((width - props.columns.space * (columns - 1)) / columns))
+	return Math.max(720, Math.round(textColumnWidth(context.resolver.section(props), kind === "header" || kind === "footer")))
 }
 
 export interface TocBuildInput {
@@ -777,7 +776,8 @@ export interface TocBuildInput {
 	readonly host: FieldHost
 	readonly instruction: string
 	readonly entries: readonly TocEntry[]
-	// Where the table goes (its section's text width sets the tab).
+	// Where the table goes in `doc`, the session's document as it is then (its section's text width sets the tab).
+	readonly doc: Node
 	readonly pos: number
 	readonly templates: ReadonlyMap<number, number>
 	// Range markers and comment references the old table held (inline at the new one's start), and the
@@ -802,7 +802,7 @@ export function buildToc(input: TocBuildInput): TocBuild {
 	const hyperlinkStyle = options.hyperlinks ? context.styles.byName("Hyperlink", "character")?.id : undefined
 	const names = new Set(bookmarkIndex(session.state.doc, session.story.part).list.map(bookmark => bookmark.name.toLowerCase()))
 	const bookmarks: { entry: TocEntry; name: string; id: string }[] = []
-	const width = textWidth(session, input.host, input.pos)
+	const width = textWidth(input)
 	const noProof = marks.no_proof.create({ value: true })
 	const webHidden = options.webHidden ? marks.web_hidden.create({ value: true }) : undefined
 	const specs: { level: number; content: Node[]; tab: boolean }[] = []

@@ -2,7 +2,7 @@ import type { Node as ProseMirrorNode } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
-import { docxSchema, type DocxEditContext } from "@filen/office/core/docx/edit"
+import { docxSchema, type DocxEditContext, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
 import type { DocxPackage } from "@filen/office/core/docx"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
@@ -116,6 +116,30 @@ function entries(doc: ProseMirrorNode, from: number, to: number): string[] {
 }
 
 describe("tables of contents", () => {
+	it("lists a heading's phonetic guide as its base text, and its emoji", async () => {
+		const run = (text: string) => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`
+		const ruby =
+			"<w:r><w:ruby><w:rubyPr/><w:rt><w:r><w:t>かんじ</w:t></w:r></w:rt><w:rubyBase><w:r><w:t>漢字</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+		const emoji =
+			'<w:r><mc:AlternateContent><mc:Choice Requires="w16se"><w16se:symEx w16se:font="Segoe UI Emoji" w16se:char="1F60A"/></mc:Choice><mc:Fallback><w:t>\u{1F60A}</w:t></mc:Fallback></mc:AlternateContent></w:r>'
+		const styled = (content: string) => `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>${content}</w:p>`
+		const { editor } = await open(
+			spec(p("Contents") + styled(run("A ") + ruby + run(" B")) + styled(ruby) + styled(run("Hi ") + emoji + run(" x")))
+		)
+		const session = editor.session
+
+		caretAt(editor, 1)
+		expect(await editor.execute({ type: "toc.insert", levels: 3, hyperlinks: true })).toBe(true)
+
+		const [region] = tocRegions(session)
+
+		expect(entries(session.state.doc, region?.from ?? 0, region?.to ?? 0)).toEqual([
+			"A 漢字 B\t[1]",
+			"漢字\t[1]",
+			"Hi \u{1F60A} x\t[1]"
+		])
+	})
+
 	it("bookmarks a heading in a content control showing its placeholder, the placeholder kept", async () => {
 		const control = (text: string): string =>
 			`<w:sdt><w:sdtPr><w:id w:val="7"/><w:temporary/><w:showingPlcHdr/></w:sdtPr><w:sdtContent>${heading(1, text)}</w:sdtContent></w:sdt>`
@@ -888,5 +912,47 @@ describe("tables of contents", () => {
 		expect(options.bookmark).toBe("Part")
 		expect(options.supported).toBe(true)
 		expect(tocOptions(parseFieldCode(" TOC \\f \\l 1-2 ")).supported).toBe(false)
+	})
+
+	it("sets the right tab for the page as it is set up now, in the table's own section", async () => {
+		const stops = async (setup: (editor: PagedEditor) => Promise<void>): Promise<(string | undefined)[]> => {
+			const opened = await open(spec(p("Contents") + heading(1, "Introduction")))
+			const { editor } = opened
+
+			caretAt(editor, 1)
+			await setup(editor)
+			expect(await editor.execute({ type: "toc.insert", levels: 3, hyperlinks: true })).toBe(true)
+			await settleAll(editor)
+
+			const document = await read(await save(opened), "word/document.xml")
+
+			return [...document.matchAll(/<w:tab w:val="right" w:leader="dot" w:pos="(\d+)"\/>/g)].map(match => match[1])
+		}
+		const run = async (editor: PagedEditor, command: DocxEditorCommand): Promise<void> => {
+			expect(await editor.execute(command)).toBe(true)
+			await settleAll(editor)
+		}
+		const letter: DocxEditorCommand = {
+			type: "page.setup",
+			size: { width: 12240, height: 15840 },
+			margins: { left: 1440, right: 1440 }
+		}
+		const landscape: DocxEditorCommand = { type: "page.setup", orientation: "landscape" }
+
+		expect(
+			await stops(async editor => {
+				await run(editor, letter)
+				await run(editor, landscape)
+			})
+		).toEqual(["12950"])
+		// At the start of the section after a break, whose page alone is turned.
+		expect(
+			await stops(async editor => {
+				await run(editor, letter)
+				caretAt(editor, find(editor.session.state.doc, "Introduction"))
+				await run(editor, { type: "insert.sectionBreak", kind: "nextPage" })
+				await run(editor, landscape)
+			})
+		).toEqual(["12950"])
 	})
 })

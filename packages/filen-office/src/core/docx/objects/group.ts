@@ -1,5 +1,5 @@
 import { closeHistory } from "prosemirror-history"
-import { Fragment, Slice, type Node } from "prosemirror-model"
+import { Fragment, Slice, type Node, type ResolvedPos } from "prosemirror-model"
 import {
 	NodeSelection,
 	Selection,
@@ -15,12 +15,27 @@ import { registerSelection } from "../edit/jsonIds"
 import { markCommand } from "../edit/invariants/index"
 import type { DocumentCommandContext } from "../edit/registry"
 import { NO_SOURCE, docxSchema } from "../edit/schema"
+import { cellOverrides, propertySource } from "../edit/tables/map"
 import { drawingStory } from "../model/story"
 import { memberInParent, readMemberXfrm } from "../../drawingml/memberTransform"
 import type { Xfrm } from "../../presentation/model"
+import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../../text/index"
+import { SOURCE_MARK_FLOATS, SourceMark } from "../layout/index"
+import {
+	TURN_INTS,
+	TurnFlag,
+	TurnInt,
+	textDirectionLeftToRight,
+	textDirectionTurn,
+	turnMatrixAt,
+	turnsOf,
+	unturnX,
+	unturnY
+} from "../layout/turns"
 import { Ns } from "../model/namespaces"
 import type { DrawingInfo } from "../model/drawings"
-import type { StoryPart } from "../model/index"
+import { Item, type StoryPart } from "../model/index"
+import { sectionPropsAt } from "../stories/bodySection"
 import {
 	EMU_PER_PX,
 	changedEdit,
@@ -40,7 +55,7 @@ import {
 	type DrawingEdit,
 	type DrawingState
 } from "./edit"
-import { drawingPageBoxes } from "./hits"
+import { drawingPageBoxes, placedObjects, positionIn, type PageBox } from "./hits"
 
 // Several floating drawings selected at once (shift and a press on each), and grouping them: the members become one
 // group (wpg:wgp, [MS-DOCX] 2.6.3) floating where they were on their page, each placed in the group's own space; the
@@ -155,6 +170,143 @@ export function toggledDrawing(state: EditorState, pos: number): Selection {
 	return drawingsSelection(state.doc, next) ?? TextSelection.create(state.doc, pos)
 }
 
+// ---- in table cells -------------------------------------------------------------------------------------------------
+
+// The frames of a page a drawing laid out in its table cell takes the cell for (ST_RelFromH, ST_RelFromV).
+const CELL_FRAMES: ReadonlySet<string> = new Set(["page", "margin"])
+
+// How far below a drawing's top the paragraph top it is aligned to lies, as a part of its height (ST_AlignV).
+const ALIGNED: Readonly<Record<string, number>> = { top: 0, center: 0.5, bottom: 1 }
+
+// Whether the lines of the sideways frame holding `$pos` follow each other left to right (tbLrV): layout mirrors the
+// frame across them (PageOutput.mirrorSince). `section`: the frame is its section's page, else a table cell's.
+function mirroredFrame(context: DocumentCommandContext, $pos: ResolvedPos, section: boolean): boolean {
+	const part = context.session.story.part
+	const store = context.context.store
+
+	if (section) return textDirectionLeftToRight(sectionPropsAt(context.context, part, $pos.doc, $pos.pos).textDirection)
+
+	for (let d = $pos.depth; d > 0; d--) {
+		const cell = $pos.node(d)
+
+		if (cell.type !== nodes.table_cell) continue
+
+		const source = propertySource(part, cell, Item.Cell)
+		const own = source === NO_SOURCE ? undefined : store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1)
+		const direction = cellOverrides(cell).textDirection ?? own?.textDirection
+
+		// The innermost sideways cell's.
+		if (textDirectionTurn(direction) !== 0) return textDirectionLeftToRight(direction)
+	}
+
+	return false
+}
+
+interface Placement {
+	// Offsets from the anchor's column and paragraph do not run as drawingPageBoxes gives boxes: they are along the turned
+	// page of a sideways section, or across a mirrored cell.
+	readonly turned: boolean
+	readonly inCell: boolean
+	// What places a new drawing of `cx` by `cy` at (x, y) of the page (EMUs, before a turn of its own).
+	at(x: number, y: number, cx: number, cy: number): Required<Pick<DrawingEdit, "relH" | "relV" | "posX" | "posY">>
+}
+
+function onPage(x: number, y: number): ReturnType<Placement["at"]> {
+	return { relH: "page", relV: "page", posX: x, posY: y }
+}
+
+// How a new drawing anchored at `pos` is placed where page `index` shows it, given as drawingPageBoxes gives a box: on
+// the page, or in a table from its cell's column and its paragraph. A new frame is laid out in its cell (layoutInCell),
+// where an offset from the page counts from the cell too.
+function placement(context: DocumentCommandContext, pos: number, index: number): Placement {
+	const editor = context.editor
+	const $pos = context.session.state.doc.resolve(pos)
+	const first = editor.geometry.locate($pos.start(), 1)
+	const lines = first === undefined ? undefined : editor.page(first.page)
+	const page = editor.page(index)
+
+	if (first === undefined || lines === undefined || page === undefined) return { turned: false, inCell: false, at: onPage }
+
+	const { lineFloats, lineInts, lineCount } = lines.text
+	const turn = turnsOf(lines.turnCount, lines.turnInts, lineCount, TurnInt.LINE_FROM)?.[first.line] ?? -1
+	// The drawings of a sideways section stand upright on its page; those of a sideways cell are given in its frame.
+	const sideways = turn >= 0 && ((lines.turnInts[turn * TURN_INTS + TurnInt.FLAGS] ?? 0) & TurnFlag.UPRIGHT_OBJECTS) !== 0
+	let inCell = false
+
+	for (let d = $pos.depth; d > 0 && !inCell; d--) inCell = $pos.node(d).type === nodes.table_cell
+
+	if (!inCell) return { turned: sideways, inCell, at: onPage }
+
+	const matrix = sideways ? turnMatrixAt(lines.turnFloats, lines.turnInts, turn) : undefined
+	const mirrored = turn >= 0 && mirroredFrame(context, $pos, sideways)
+	const inFrame = (at: PageBox): PageBox => {
+		if (matrix === undefined) return at
+
+		const x0 = unturnX(matrix, at.x, at.y)
+		const y0 = unturnY(matrix, at.x, at.y)
+		const x1 = unturnX(matrix, at.x + at.width, at.y + at.height)
+		const y1 = unturnY(matrix, at.x + at.width, at.y + at.height)
+
+		return { x: Math.min(x0, x1), y: Math.min(y0, y1), width: Math.abs(x1 - x0), height: Math.abs(y1 - y0) }
+	}
+	// How far down the frame a box starts, as layout has it (up to what mirroring moves everything by).
+	const startOf = (y: number, height: number): number => (mirrored ? -(y + height) : y)
+	const source = lineInts[first.line * LINE_INTS + LineInt.SOURCE] ?? -1
+	const start = lines.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.START] ?? Number.NaN
+	const left = Number.isFinite(start) ? start : editor.geometry.columnBox(lines, first.line).left
+	const line = first.line * LINE_FLOATS
+	// The line's own top, not the caret's: sideways text and its drawings are placed in a frame of their own.
+	const pushed = lines.sourceMarks[source * SOURCE_MARK_FLOATS + SourceMark.PUSHED] ?? Number.NaN
+	let top =
+		first.page === index
+			? startOf(lineFloats[line + LineFloat.TOP] ?? 0, lineFloats[line + LineFloat.HEIGHT] ?? 0) - (Number.isNaN(pushed) ? 0 : pushed)
+			: Infinity
+
+	// Drawings the text wraps around push its first line down, and one that may not overlap them moves down itself: the
+	// highest place any of them gives is the paragraph's top.
+	const objects = editor.layout.objects
+
+	for (const { id, box } of placedObjects(page, objects)) {
+		const spec = objects.floats[id]
+		const part = editor.edits.model.parts[objects.parts[id] ?? -1]
+
+		if (spec === undefined || part === undefined) continue
+		if (spec.verticalFrom !== "paragraph" && !(spec.layoutInCell && CELL_FRAMES.has(spec.verticalFrom))) continue
+
+		const own = inFrame(box)
+		const below = spec.verticalAlign === undefined ? -spec.verticalOffset : (ALIGNED[spec.verticalAlign] ?? Number.NaN) * own.height
+		const at = Number.isNaN(below) ? undefined : positionIn(editor.story, part, objects.items[id] ?? -1)
+
+		if (at !== undefined && at >= $pos.start() && at < $pos.end()) top = Math.min(top, startOf(own.y, own.height) + below)
+	}
+
+	if (top === Infinity) return { turned: false, inCell: false, at: onPage }
+
+	return {
+		turned: sideways || mirrored,
+		inCell,
+		at: (x, y, cx, cy) => {
+			const box = inFrame({ x: x / EMU_PER_PX, y: y / EMU_PER_PX, width: cx / EMU_PER_PX, height: cy / EMU_PER_PX })
+
+			return {
+				relH: "column",
+				relV: "paragraph",
+				posX: Math.round((box.x - left) * EMU_PER_PX),
+				posY: Math.round((startOf(box.y, box.height) - top) * EMU_PER_PX)
+			}
+		}
+	}
+}
+
+// Where the drawings at `positions` are drawn on one page: a header's or footer's, which every page showing it draws
+// (each where its own margins put it), on the page the first is edited on.
+function shownBoxes(context: DocumentCommandContext, positions: readonly number[]): ReturnType<typeof drawingPageBoxes> {
+	const editor = context.editor
+	const first = context.session.story.story.kind === "body" ? undefined : positions[0]
+
+	return drawingPageBoxes(editor, positions, first === undefined ? undefined : editor.geometry.locate(first)?.page)
+}
+
 // ---- grouping -----------------------------------------------------------------------------------------------------
 
 interface Member {
@@ -210,17 +362,17 @@ export function canGroup(context: DocumentCommandContext): boolean {
 	return membersOf(context) !== undefined
 }
 
-// The transaction grouping the drawings selected: one group where they are on their page (all on one page), floating
-// as the first of them does and anchored where it is, above them all; its members in their stacking order. Null when
-// they cannot be grouped or are not laid out.
+// The transaction grouping the drawings selected: one group where they are on their page (all on one page; placed from
+// its cell when anchored in a table), floating as the first of them does and anchored where it is, above them all; its
+// members in their stacking order. Null when they cannot be grouped or are not laid out.
 export function groupDrawings(context: DocumentCommandContext): Transaction | null {
 	const members = membersOf(context)
 
 	if (members === undefined) return null
 
 	const edit = context.context
-	const boxes = drawingPageBoxes(
-		context.editor,
+	const boxes = shownBoxes(
+		context,
 		members.map(member => member.pos)
 	)
 	const placed: { readonly member: Member; readonly x: number; readonly y: number; readonly cx: number; readonly cy: number }[] = []
@@ -246,7 +398,7 @@ export function groupDrawings(context: DocumentCommandContext): Transaction | nu
 	const width = Math.max(...placed.map(item => item.x + item.cx)) - left
 	const height = Math.max(...placed.map(item => item.y + item.cy)) - top
 
-	if (!(width >= 1 && height >= 1 && width <= MAX_EXTENT && height <= MAX_EXTENT)) return null
+	if (page === undefined || !(width >= 1 && height >= 1 && width <= MAX_EXTENT && height <= MAX_EXTENT)) return null
 
 	const first = members[0] as Member
 	const ordered = [...placed].sort((a, b) => a.member.z - b.member.z || a.member.pos - b.member.pos)
@@ -273,10 +425,7 @@ export function groupDrawings(context: DocumentCommandContext): Transaction | nu
 		cy: height,
 		docPr: edit.ids.next("docPr"),
 		wrap: drawingState(edit, first.node).wrap,
-		relH: "page" as const,
-		relV: "page" as const,
-		posX: left,
-		posY: top,
+		...placement(context, first.pos, page).at(left, top, width, height),
 		z: Math.min(Math.max(...members.map(member => member.z)), MAX_Z),
 		...(sourced ? { part: context.session.story.part.index } : {})
 	})
@@ -391,39 +540,39 @@ function ungroupMarkup(context: DocumentCommandContext, pos: number, groupNode: 
 	const edit = context.context
 	const state = context.session.state
 	const placed = group.state.posX !== undefined && group.state.posY !== undefined
-	let frame = group.frame
-	let relH = group.state.relH
-	let relV = group.state.relV
+	const { relH, relV } = group.state
+	const found = shownBoxes(context, [pos]).get(pos)
+	const place = found === undefined ? undefined : placement(context, pos, found.page)
 
-	// Aligned rather than placed: its members are placed on its page where it shows (a turn keeps its middle).
-	if (!placed) {
-		const found = drawingPageBoxes(context.editor, [pos]).get(pos)
+	if (!placed && place === undefined) return null
 
-		if (found === undefined) return null
-
-		frame = {
-			...frame,
-			x: Math.round((found.box.x + found.box.width / 2) * EMU_PER_PX - frame.cx / 2),
-			y: Math.round((found.box.y + found.box.height / 2) * EMU_PER_PX - frame.cy / 2)
-		}
-		relH = "page"
-		relV = "page"
-	}
-
+	// Aligned rather than placed: its members are placed where it shows (a turn keeps its middle). So are those of one
+	// whose offsets run turned, and of one placed on the page from a table cell: as new drawings they count from the cell.
+	const outOfCell = sourceDrawing(edit, groupNode)?.anchor?.layoutInCell === false && (CELL_FRAMES.has(relH) || CELL_FRAMES.has(relV))
+	const shown = place !== undefined && (!placed || place.turned || (outOfCell && place.inCell)) ? found : undefined
+	const frame: Xfrm =
+		shown === undefined
+			? group.frame
+			: {
+					...group.frame,
+					x: Math.round((shown.box.x + shown.box.width / 2) * EMU_PER_PX - group.frame.cx / 2),
+					y: Math.round((shown.box.y + shown.box.height / 2) * EMU_PER_PX - group.frame.cy / 2)
+				}
 	const z = drawingZ(edit, groupNode, group.state)
 	const out = group.members.map((member, k) => {
 		const box = memberInParent(frame, member.own, member.drawing.graphic === "group")
+		const x = Math.round(box.x)
+		const y = Math.round(box.y)
+		const cx = Math.min(Math.max(1, Math.round(box.cx)), MAX_EXTENT)
+		const cy = Math.min(Math.max(1, Math.round(box.cy)), MAX_EXTENT)
 		const overrides: DrawingEdit = Object.freeze({
 			member: member.element,
 			part: member.drawing.part,
 			docPr: edit.ids.next("docPr"),
 			wrap: group.state.wrap,
-			relH,
-			relV,
-			posX: Math.round(box.x),
-			posY: Math.round(box.y),
-			cx: Math.min(Math.max(1, Math.round(box.cx)), MAX_EXTENT),
-			cy: Math.min(Math.max(1, Math.round(box.cy)), MAX_EXTENT),
+			...(place === undefined || shown === undefined ? { relH, relV, posX: x, posY: y } : place.at(x, y, cx, cy)),
+			cx,
+			cy,
 			rot: degrees(box.rot),
 			flipH: box.flipH,
 			flipV: box.flipV,
@@ -464,8 +613,12 @@ export function ungroupDrawing(context: DocumentCommandContext): Transaction | n
 	const sx = group.cx / Math.max(1, own?.chCx ?? group.cx)
 	const sy = group.cy / Math.max(1, own?.chCy ?? group.cy)
 	const turn = (group.rot * Math.PI) / 180
-	const middleX = (group.posX ?? 0) + group.cx / 2
-	const middleY = (group.posY ?? 0) + group.cy / 2
+	const found = shownBoxes(context, [pos]).get(pos)
+	const place = found === undefined ? undefined : placement(context, pos, found.page)
+	// Where offsets run turned, its members are placed where it shows.
+	const shown = place?.turned === true ? found : undefined
+	const middleX = shown === undefined ? (group.posX ?? 0) + group.cx / 2 : (shown.box.x + shown.box.width / 2) * EMU_PER_PX
+	const middleY = shown === undefined ? (group.posY ?? 0) + group.cy / 2 : (shown.box.y + shown.box.height / 2) * EMU_PER_PX
 	const z = drawingZ(edit, groupNode, group)
 	const out = members.map((member, k) => {
 		const inner = drawingState(edit, member)
@@ -474,14 +627,13 @@ export function ungroupDrawing(context: DocumentCommandContext): Transaction | n
 		// The member's middle from the group's, turned with it.
 		const dx = ((inner.posX ?? 0) + inner.cx / 2) * sx - group.cx / 2
 		const dy = ((inner.posY ?? 0) + inner.cy / 2) * sy - group.cy / 2
-		const x = middleX + dx * Math.cos(turn) - dy * Math.sin(turn)
-		const y = middleY + dx * Math.sin(turn) + dy * Math.cos(turn)
+		const x = Math.round(middleX + dx * Math.cos(turn) - dy * Math.sin(turn) - cx / 2)
+		const y = Math.round(middleY + dx * Math.sin(turn) + dy * Math.cos(turn) - cy / 2)
 		const next = changedEdit(edit, member, {
 			wrap: group.wrap,
-			relH: group.relH,
-			relV: group.relV,
-			posX: Math.round(x - cx / 2),
-			posY: Math.round(y - cy / 2),
+			...(place === undefined || shown === undefined
+				? { relH: group.relH, relV: group.relV, posX: x, posY: y }
+				: place.at(x, y, cx, cy)),
 			cx,
 			cy,
 			...(inner.rotatable ? { rot: (inner.rot + group.rot) % 360 } : {}),

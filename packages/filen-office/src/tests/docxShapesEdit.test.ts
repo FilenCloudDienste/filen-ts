@@ -7,6 +7,7 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { parseXml } from "@filen/office/core/xml"
 import { drawingState } from "../core/docx/objects/edit"
+import { editHeader } from "../core/docx/stories/headers"
 import { openBytes } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -386,5 +387,85 @@ describe("docx drawing stacking order", () => {
 		select(editor, 1)
 		expect(await run(editor, { type: "drawing.wrap", mode: "inline" })).toBe(true)
 		expect(editor.snapshot().enabled["drawing.order"]).toBe(false)
+	})
+})
+
+describe("docx new objects after a page setup change", () => {
+	// A PNG header of a width x height picture.
+	const png = (width: number, height: number): Uint8Array => {
+		const out = new Uint8Array(33)
+		const view = new DataView(out.buffer)
+
+		out.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+		view.setUint32(16, width)
+		view.setUint32(20, height)
+		out.set([8, 6], 24)
+
+		return out
+	}
+	// The extent (inches) a picture of `width` x `height` pixels takes at `pos` after `commands`.
+	const inserted = async (commands: readonly DocxEditorCommand[], width: number, height: number, pos = 2): Promise<number[]> => {
+		const { editor } = await pagedEditor(docx(p("One") + p("Two")))
+
+		caret(editor, pos)
+
+		for (const command of commands) expect(await run(editor, command)).toBe(true)
+
+		expect(await run(editor, { type: "image.insert", media: editor.addMedia(png(width, height)) as number })).toBe(true)
+
+		const node = editor.session.state.doc.nodeAt(drawingPositions(editor.session.state.doc)[0] ?? -1)
+		const overrides = node?.attrs["overrides"] as { cx: number; cy: number }
+
+		return [overrides.cx, overrides.cy].map(value => Math.round((value / 914400) * 100) / 100)
+	}
+
+	it("fits a picture into the page as it is set up now", async () => {
+		const landscape: DocxEditorCommand = { type: "page.setup", orientation: "landscape" }
+		const columns: DocxEditorCommand = { type: "page.setup", columns: { count: 2, space: 720 } }
+
+		expect(await inserted([], 1500, 3000)).toEqual([4.5, 9])
+		expect(await inserted([landscape], 1500, 3000)).toEqual([3.25, 6.5])
+		expect(await inserted([landscape], 4000, 2000)).toEqual([9, 4.5])
+		expect(await inserted([columns], 4000, 2000)).toEqual([3, 1.5])
+	})
+
+	it("fits a picture in a header into the page's text, across its columns", async () => {
+		const { editor } = await pagedEditor(docx(p("One")))
+
+		caret(editor, 2)
+		expect(await run(editor, { type: "page.setup", columns: { count: 2, space: 720 } })).toBe(true)
+		expect(editHeader(editor, "header", 0)).toBe(true)
+		await settleAll(editor)
+		expect(await run(editor, { type: "image.insert", media: editor.addMedia(png(4000, 2000)) as number })).toBe(true)
+
+		const doc = editor.session.state.doc
+
+		expect(doc.nodeAt(drawingPositions(doc)[0] ?? -1)?.attrs["overrides"]).toMatchObject({ cx: 6.5 * 914400, cy: 3.25 * 914400 })
+		editor.dispose()
+	})
+
+	it("fits a picture into the section a break put it in, also where two share a page", async () => {
+		const split: DocxEditorCommand = { type: "insert.sectionBreak", kind: "continuous" }
+		const columns: DocxEditorCommand = { type: "page.setup", columns: { count: 2, space: 720 } }
+		const { editor } = await pagedEditor(docx(p("One") + p("Two")))
+
+		caret(editor, 2)
+		expect(await run(editor, split)).toBe(true)
+		expect(await run(editor, columns)).toBe(true)
+
+		const media = editor.addMedia(png(4000, 2000)) as number
+		const doc = editor.session.state.doc
+
+		// The caret is after the break, in the section of two columns; the start of the document is before it.
+		expect(await run(editor, { type: "image.insert", media })).toBe(true)
+		caret(editor, 1)
+		expect(await run(editor, { type: "image.insert", media })).toBe(true)
+		expect(editor.session.state.doc).not.toBe(doc)
+
+		const widths = drawingPositions(editor.session.state.doc).map(pos =>
+			((editor.session.state.doc.nodeAt(pos)?.attrs["overrides"] as { cx: number }).cx / 914400).toFixed(2)
+		)
+
+		expect(widths).toEqual(["6.50", "3.00"])
 	})
 })

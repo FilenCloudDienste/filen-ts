@@ -324,6 +324,7 @@ async function placeToc(
 		host,
 		instruction,
 		entries,
+		doc: tr.doc,
 		pos: at,
 		templates: region?.templates ?? new Map<number, number>(),
 		markers: tracked ? NO_MARKERS : (region?.markers ?? NO_MARKERS),

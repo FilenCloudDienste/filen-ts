@@ -6,20 +6,25 @@ import { docxSchema, type DocxEditorCommand } from "@filen/office/core/docx/edit
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { DrawingsSelection, drawingsSelection } from "../core/docx/objects/group"
+import { drawingPageBoxes } from "../core/docx/objects/hits"
+import { editHeader } from "../core/docx/stories/headers"
 import { openBytes } from "./docxEditFixtures"
-import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
+import { NAMESPACES, buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 const decoder = new TextDecoder()
 const nodes = docxSchema.nodes
 
-function docx(body: string): Uint8Array {
+// `section`: more of its properties, and `more` of its package.
+function docx(body: string, section = "", more: SyntheticDocx = {}): Uint8Array {
 	return buildDocx({
+		...more,
 		relationships: [{ id: "rIdImg", type: "image", target: "media/a.png" }],
 		parts: [{ name: "word/media/a.png", data: png(200, 100) }],
 		document:
 			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NAMESPACES}><w:body>${body}` +
-			'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>'
+			`<w:sectPr>${more.headers === undefined ? "" : '<w:headerReference w:type="default" r:id="rIdHeader"/>'}<w:pgSz w:w="12240" w:h="15840"/>` +
+			`<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="${more.settings === undefined ? "1440" : "2880"}" w:header="720" w:footer="720" w:gutter="0"/>${section}</w:sectPr></w:body></w:document>`
 	})
 }
 
@@ -139,6 +144,73 @@ function selectAll(editor: PagedEditor): void {
 	if (selection === undefined) throw new Error("no drawings")
 
 	editor.dispatch(editor.session.state.tr.setSelection(selection))
+}
+
+// The position of an anchor along an axis: `value` EMUs from `from`.
+function offset(axis: "H" | "V", from: string, value: number): string {
+	return `<wp:position${axis} relativeFrom="${from}"><wp:posOffset>${String(value)}</wp:posOffset></wp:position${axis}>`
+}
+
+// A table of one row of two cells, `content` in cell `index`.
+function inCell(index: number, content: string, tcPr = ""): string {
+	const cell = (inner: string, own = ""): string => `<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/>${own}</w:tcPr>${inner}</w:tc>`
+	const cells = [0, 1].map(k => (k === index ? cell(content, tcPr) : cell("<w:p/>")))
+
+	return (
+		'<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>' +
+		`<w:tr><w:trPr><w:trHeight w:val="3000" w:hRule="atLeast"/></w:trPr>${cells.join("")}</w:tr></w:tbl><w:p/>`
+	)
+}
+
+function textAfter(drawings: string, pPr = ""): string {
+	return `<w:p>${pPr}${drawings}<w:r><w:t>Text</w:t></w:r></w:p>`
+}
+
+// A shape placed on the page whatever cell it is in.
+function onPage(id: number, x: number, y: number): string {
+	return shape(id, x)
+		.replace('layoutInCell="1"', 'layoutInCell="0"')
+		.replace(offset("H", "column", x), offset("H", "page", x))
+		.replace(offset("V", "paragraph", 0), offset("V", "page", y))
+}
+
+// The boxes of the drawings of the story being edited (x, y, width, height), on `page` when given.
+function drawnBoxes(editor: PagedEditor, page?: number): number[][] {
+	const positions = drawingPositions(editor.session.state.doc)
+	const found = drawingPageBoxes(editor, positions, page)
+
+	return positions.map(pos => {
+		const box = found.get(pos)?.box
+
+		return box === undefined ? [] : [box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10)
+	})
+}
+
+function union(boxes: readonly (readonly number[])[]): number[] {
+	const x = Math.min(...boxes.map(([left = 0]) => left))
+	const y = Math.min(...boxes.map(([, top = 0]) => top))
+	const right = Math.max(...boxes.map(([left = 0, , width = 0]) => left + width))
+	const bottom = Math.max(...boxes.map(([, top = 0, , height = 0]) => top + height))
+
+	return [x, y, right - x, bottom - y].map(value => Math.round(value * 10) / 10)
+}
+
+// Groups the two drawings of the story being edited, as page `page` shows them, and takes the group apart again: they
+// stay where they are throughout, and the file lays out so.
+async function expectKeptInPlace(opened: Awaited<ReturnType<typeof pagedEditor>>, page?: number): Promise<void> {
+	const { editor } = opened
+	const boxes = drawnBoxes(editor, page)
+
+	expect(boxes.map(box => box.length)).toEqual([4, 4])
+	selectAll(editor)
+	expect(await run(editor, { type: "drawing.group" })).toBe(true)
+	expect(drawnBoxes(editor, page)).toEqual([union(boxes)])
+
+	const grouped = await saved(editor, opened)
+
+	expect(pageDigest(editor.layout)).toEqual(await savedDigest(grouped.bytes))
+	expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+	expect(drawnBoxes(editor, page)).toEqual(boxes)
 }
 
 describe("docx grouping drawings", () => {
@@ -449,6 +521,101 @@ describe("docx grouping drawings", () => {
 		selectAll(editor)
 		expect(await run(editor, { type: "drawing.group" })).toBe(true)
 		expect((await saved(editor, opened)).xml).toMatch(/<a:blip r:embed="rId\d+"\/><a:srcRect l="25000" r="25000"\/><a:stretch>/)
+	})
+
+	it("groups drawings anchored in a table cell where they are, and ungroups them there", async () => {
+		const lower = shape(2, 1100000).replace(offset("V", "paragraph", 0), offset("V", "paragraph", 200000))
+		const pair = shape(1, 0) + lower
+		const above = pair.replaceAll("<wp:wrapNone/>", "<wp:wrapTopAndBottom/>")
+		const cases: readonly (readonly [string, string?])[] = [
+			[inCell(0, textAfter(pair))],
+			[inCell(1, textAfter(pair))],
+			// Indented and spaced text, in the middle of its cell.
+			[
+				inCell(
+					1,
+					p("Above") + textAfter(pair, '<w:pPr><w:spacing w:before="240"/><w:ind w:left="400" w:firstLine="300"/></w:pPr>'),
+					'<w:vAlign w:val="center"/>'
+				)
+			],
+			// Text that starts below the drawings, those kept off one another too.
+			[inCell(1, textAfter(above))],
+			[inCell(1, textAfter(above.replaceAll('allowOverlap="1"', 'allowOverlap="0"')))],
+			// One aligned across its cell, the other along it.
+			[
+				inCell(
+					1,
+					textAfter(
+						shape(1, 0).replace(
+							offset("H", "column", 0),
+							'<wp:positionH relativeFrom="margin"><wp:align>right</wp:align></wp:positionH>'
+						) +
+							lower.replace(
+								offset("V", "paragraph", 200000),
+								'<wp:positionV relativeFrom="margin"><wp:align>top</wp:align></wp:positionV>'
+							)
+					)
+				)
+			],
+			// Placed on the page, whatever cell they are in.
+			[inCell(1, textAfter(onPage(1, 4000000, 1300000) + onPage(2, 5200000, 1500000)))],
+			// And with the text below them.
+			...["<wp:wrapTopAndBottom/>", '<wp:wrapSquare wrapText="bothSides"/>'].map(
+				wrap =>
+					[
+						inCell(1, textAfter((onPage(1, 4000000, 1080000) + onPage(2, 5200000, 1280000)).replaceAll("<wp:wrapNone/>", wrap)))
+					] as const
+			),
+			// Sideways text, of the cell and of the section.
+			...["btLr", "tbLrV"].map(value => [inCell(1, textAfter(pair), `<w:textDirection w:val="${value}"/>`)] as const),
+			...["tbRl", "btLr", "tbLrV"].flatMap(value =>
+				[pair, above].map(drawings => [inCell(1, textAfter(drawings)), `<w:textDirection w:val="${value}"/>`] as const)
+			)
+		]
+
+		for (const [body, section] of cases) {
+			const opened = await pagedEditor(docx(p("Before") + body, section))
+
+			await settleAll(opened.editor)
+			await expectKeptInPlace(opened)
+		}
+	})
+
+	it("groups drawings in a table of a header where the page it is edited from shows them", async () => {
+		const pages = p("One") + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>".repeat(2)
+		const cases = [
+			// Placed on the page, whatever cell they are in.
+			{ drawings: onPage(1, 4000000, 600000) + onPage(2, 5200000, 700000) },
+			// Pages whose cells stand elsewhere than on those beside them.
+			{ drawings: shape(1, 0) + shape(2, 1100000), settings: "<w:mirrorMargins/>" }
+		]
+
+		for (const { drawings, settings } of cases) {
+			const opened = await pagedEditor(
+				docx(pages, "", { headers: { rIdHeader: inCell(1, textAfter(drawings)) }, ...(settings === undefined ? {} : { settings }) })
+			)
+			const { editor } = opened
+
+			await settleAll(editor)
+			expect(editHeader(editor, "header", 2)).toBe(true)
+			await expectKeptInPlace(opened, 2)
+		}
+	})
+
+	it("groups drawings beside text a drawing of the paragraph before pushes down", async () => {
+		const wrapping = onPage(3, 4000000, 1300000).replaceAll("<wp:wrapNone/>", "<wp:wrapTopAndBottom/>")
+		const opened = await pagedEditor(
+			docx(p("Before") + inCell(1, textAfter(wrapping) + textAfter(onPage(1, 4000000, 2300000) + onPage(2, 5200000, 2500000))))
+		)
+		const { editor } = opened
+		const [pushing, ...boxes] = drawnBoxes(editor)
+		const selection = drawingsSelection(editor.session.state.doc, drawingPositions(editor.session.state.doc).slice(1))
+
+		if (selection === undefined) throw new Error("no selection")
+
+		editor.dispatch(editor.session.state.tr.setSelection(selection))
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+		expect(drawnBoxes(editor)).toEqual([pushing, union(boxes)])
 	})
 
 	it("refuses inline drawings, a single drawing, and deletes all of the drawings selected", async () => {

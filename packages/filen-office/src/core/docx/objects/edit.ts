@@ -26,6 +26,7 @@ import { paddedGrid } from "../edit/tables/ops"
 import { vmlAltText, type DrawingInfo } from "../model/drawings"
 import { Ns } from "../model/namespaces"
 import { drawingStory } from "../model/story"
+import { bodySectionProps, sectionPropsAt, textColumnWidth } from "../stories/bodySection"
 import { resolveSection } from "../styles/resolve"
 import type { StoryPart } from "../model/index"
 import { EMU_PER_INCH, naturalExtent, sniffImage, type DocxImageInfo, type DocxImageRefusal } from "./images"
@@ -317,16 +318,15 @@ function cropOf(part: StoryPart, fill: number): DocxCrop | undefined {
 
 function locksAspect(part: StoryPart, drawing: DrawingInfo): boolean {
 	const reader = part.reader
-
-	if (drawing.frame < 0) return false
-
-	const frameLocks = reader.descendant(reader.child(drawing.frame, Ns.WP, "cNvGraphicFramePr"), Ns.A, "graphicFrameLocks")
+	const frameLocks =
+		drawing.frame < 0 ? -1 : reader.descendant(reader.child(drawing.frame, Ns.WP, "cNvGraphicFramePr"), Ns.A, "graphicFrameLocks")
 
 	// xsd:boolean: "1" or "true" (some producers write words).
 	if (frameLocks >= 0 && reader.flag(frameLocks, Ns.None, "noChangeAspect")) return true
 
-	const graphic = MEMBER_TOPS.get(drawing) ?? drawing.graphicData
-	const picLocks = graphic < 0 ? -1 : reader.descendant(graphic, Ns.A, "picLocks")
+	// Only a picture has these of its own: those further down are of pictures in a shape's text or in a group.
+	const picture = drawing.graphic === "picture" ? graphicTop(part, drawing) : -1
+	const picLocks = picture < 0 ? -1 : reader.descendant(picture, Ns.A, "picLocks")
 
 	return picLocks >= 0 && reader.flag(picLocks, Ns.None, "noChangeAspect")
 }
@@ -369,6 +369,10 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 	const xfrm = part === undefined ? -1 : graphicTransform(part, drawing)
 	const sourceRot = part === undefined || xfrm < 0 ? 0 : normalizeDegrees(part.reader.int(xfrm, Ns.None, "rot", 0) / 60000)
 	const anchor = drawing.anchor
+	// Placed by wp:simplePos, on the page: its other offsets do not count.
+	const simple = anchor?.simplePos === true ? anchor : undefined
+	const horizontal = simple === undefined ? anchor?.horizontal : { relativeFrom: "page", align: undefined, offset: simple.simpleX }
+	const vertical = simple === undefined ? anchor?.vertical : { relativeFrom: "page", align: undefined, offset: simple.simpleY }
 	const fill = part === undefined ? -1 : pictureFill(part, drawing)
 	const crop = fill < 0 || part === undefined ? undefined : cropOf(part, fill)
 	const flipped = (name: string): boolean => part !== undefined && xfrm >= 0 && part.reader.flag(xfrm, Ns.None, name)
@@ -387,13 +391,10 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 			wrap: wrapOf(drawing),
 			cx: drawing.width,
 			cy: drawing.height,
-			posX:
-				anchor?.horizontal?.align === undefined
-					? (anchor?.horizontal?.offset ?? (anchor === undefined ? undefined : 0))
-					: undefined,
-			posY: anchor?.vertical?.align === undefined ? (anchor?.vertical?.offset ?? (anchor === undefined ? undefined : 0)) : undefined,
-			relH: RELATIVE_H.has(anchor?.horizontal?.relativeFrom ?? "") ? (anchor?.horizontal?.relativeFrom as DocxRelativeH) : "column",
-			relV: RELATIVE_V.has(anchor?.vertical?.relativeFrom ?? "") ? (anchor?.vertical?.relativeFrom as DocxRelativeV) : "paragraph",
+			posX: horizontal?.align === undefined ? (horizontal?.offset ?? (anchor === undefined ? undefined : 0)) : undefined,
+			posY: vertical?.align === undefined ? (vertical?.offset ?? (anchor === undefined ? undefined : 0)) : undefined,
+			relH: RELATIVE_H.has(horizontal?.relativeFrom ?? "") ? (horizontal?.relativeFrom as DocxRelativeH) : "column",
+			relV: RELATIVE_V.has(vertical?.relativeFrom ?? "") ? (vertical?.relativeFrom as DocxRelativeV) : "paragraph",
 			descr: part === undefined || drawing.docPr < 0 ? "" : (part.reader.attr(drawing.docPr, Ns.None, "descr") ?? ""),
 			rot: sourceRot,
 			resizable: known && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0,
@@ -469,7 +470,8 @@ export function drawingSignature(context: DocxEditContext, node: Node): string {
 		state.wrap === "inline" ? null : state.relH,
 		state.wrap === "inline" ? null : state.relV,
 		state.descr,
-		state.rot,
+		// As precise as a reader has it (sourceFacts).
+		normalizeDegrees(state.rot),
 		state.crop.left,
 		state.crop.top,
 		state.crop.right,
@@ -970,8 +972,6 @@ export function releaseUnusedMedia(context: DocxEditContext, states: readonly Ed
 export const EMU_PER_TWIP = EMU_PER_INCH / 1440
 // Layout px are 1/96 inch.
 export const EMU_PER_PX = EMU_PER_INCH / 96
-// Word's text width without a section to read (6.5 in).
-const DEFAULT_TEXT_WIDTH = 9360
 
 // Why the picture of handle `media` (and `fallback`, the PNG an SVG needs) cannot be inserted, or undefined.
 export function pictureRefusal(context: DocxEditContext, media: number, fallback: number | undefined): DocxImageRefusal | undefined {
@@ -1004,18 +1004,20 @@ export function canInsertPicture(state: EditorState): boolean {
 // in a table, and as high as the page's text.
 function availableBox(context: DocumentCommandContext, state: EditorState): { readonly width: number; readonly height: number } {
 	const session = context.session
-	const store = context.context.store
 	const $from = state.selection.$from
-	const model = context.context.model
 	const editor = context.editor
-	const caret = editor.geometry.locate(state.selection.head)
-	const page = caret === undefined ? undefined : editor.page(caret.page)
-	const section = model.sections[page?.section ?? -1] ?? model.sections[model.sections.length - 1]
-	const body = model.body === undefined ? undefined : model.parts[model.body.part]
+	const body = editor.body.session
+	const bodyPart = body.story.part
+	const bodyDoc = body.state.doc
+	const kind = session.story.story.kind
+	const caret = body === session ? undefined : editor.geometry.locate(state.selection.head)
+	// In another story, the section of the page the caret is on.
 	const props =
-		section === undefined || body === undefined || section.sectPr < 0 ? undefined : store.section(body.document, section.sectPr)
+		body === session
+			? sectionPropsAt(context.context, bodyPart, bodyDoc, state.selection.head)
+			: bodySectionProps(context.context, bodyPart, bodyDoc, caret === undefined ? undefined : editor.pageInfo(caret.page)?.section)
 	// As layout lays the page out: Word's defaults, the file's size held to Word's limits.
-	const setup = resolveSection(props ?? {})
+	const setup = resolveSection(props)
 	const margins = setup.margins
 	// A negative top or bottom margin is a fixed one: its size all the same.
 	const textHeight = setup.pageHeight - Math.abs(margins.top) - Math.abs(margins.bottom)
@@ -1024,7 +1026,7 @@ function availableBox(context: DocumentCommandContext, state: EditorState): { re
 	for (let d = $from.depth - 1; d >= 2; d--) {
 		if ($from.node(d).type !== nodes.table_cell) continue
 
-		const map = tableMap($from.node(d - 2), session.story.part, store)
+		const map = tableMap($from.node(d - 2), session.story.part, context.context.store)
 		const row = map.row($from.index(d - 2))
 		const index = $from.index(d - 1)
 		const start = row.starts[index] ?? 0
@@ -1040,13 +1042,10 @@ function availableBox(context: DocumentCommandContext, state: EditorState): { re
 		return { width: Math.max(1, Math.round(Math.max(width - margins, 288) * EMU_PER_TWIP)), height }
 	}
 
-	if (props === undefined) return { width: Math.round(DEFAULT_TEXT_WIDTH * EMU_PER_TWIP), height }
-
-	const columns = Math.max(1, setup.columns.count)
-	const text = setup.pageWidth - margins.left - margins.right - margins.gutter
-	const column = (text - setup.columns.space * (columns - 1)) / columns
-
-	return { width: Math.max(1, Math.round(Math.max(column, 288) * EMU_PER_TWIP)), height }
+	return {
+		width: Math.max(1, Math.round(Math.max(textColumnWidth(setup, kind === "header" || kind === "footer"), 288) * EMU_PER_TWIP)),
+		height
+	}
 }
 
 // Whether drawing `node` (selected) is a picture whose picture Change Picture can swap in place: one a command

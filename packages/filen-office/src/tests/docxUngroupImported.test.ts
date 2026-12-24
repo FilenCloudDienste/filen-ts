@@ -6,6 +6,7 @@ import { docxSchema, type DocxEditorCommand } from "@filen/office/core/docx/edit
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { DrawingsSelection, drawingsSelection } from "../core/docx/objects/group"
+import { drawingPageBoxes } from "../core/docx/objects/hits"
 import { openBytes } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx } from "./docxSynthetic"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
@@ -17,11 +18,12 @@ const decoder = new TextDecoder()
 const DRAWINGML = "http://schemas.openxmlformats.org/drawingml/2006/main"
 const nodes = docxSchema.nodes
 
-function docx(body: string): Uint8Array {
+// `section`: more of its properties.
+function docx(body: string, section = ""): Uint8Array {
 	return buildDocx({
 		document:
 			`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NAMESPACES}><w:body>${body}` +
-			'<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>'
+			`<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>${section}</w:sectPr></w:body></w:document>`
 	})
 }
 
@@ -51,6 +53,16 @@ function group(members: string, xfrm = "", locks = "", wrap = "anchor"): string 
 		'<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
 		'<wp:extent cx="1828800" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
 		`<wp:docPr id="1" name="Group 1"/><wp:cNvGraphicFramePr/>${graphic}</wp:anchor></w:drawing></w:r>`
+	)
+}
+
+// `content` in the second cell of a table's only row, after a paragraph.
+function inSecondCell(content: string): string {
+	const cell = (inner: string): string => `<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>${inner}</w:tc>`
+
+	return (
+		'<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>' +
+		`<w:tr>${cell("<w:p/>")}${cell(content)}</w:tr></w:tbl><w:p/>`
 	)
 }
 
@@ -274,5 +286,149 @@ describe("docx ungrouping a group of the source", () => {
 		const inline = await opened(group(MEMBERS, "", "", "inline"))
 
 		expect(inline.editor.canExecute("drawing.ungroup")).toBe(false)
+	})
+
+	it("saves a member turned by a fraction of a degree as it was turned", async () => {
+		// 15.5 and 359.8333 degrees.
+		for (const rot of ["930000", "21590000"]) {
+			const turned = member(11, 0, "FF0000").replace("<a:xfrm>", `<a:xfrm rot="${rot}">`)
+			const open = await opened(group(turned + member(12, 914400, "00FF00")))
+			const { editor } = open
+
+			expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+
+			const after = await saved(editor, open)
+
+			expect(after.xml).toContain(`<a:xfrm rot="${rot}">`)
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(after.bytes))
+		}
+	})
+
+	it("keeps the proportions of a picture locked to them, and those of a shape free", async () => {
+		const picture =
+			'<pic:pic><pic:nvPicPr><pic:cNvPr id="21" name="Photo"/><pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr></pic:nvPicPr>' +
+			'<pic:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>' +
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+		const open = await opened(group(picture + member(12, 914400, "00FF00")))
+		const { editor } = open
+		const locks = (): (boolean | undefined)[] =>
+			drawingPositions(editor.session.state.doc).map(pos => {
+				select(editor, [pos])
+
+				return editor.snapshot().context.drawing?.lockAspect
+			})
+
+		expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+		expect(locks()).toEqual([true, false])
+
+		const { xml } = await saved(editor, open)
+		const frames = xml.match(/<wp:cNvGraphicFramePr.*?<a:graphic[ >]/g) ?? []
+
+		expect(frames).toHaveLength(2)
+		expect(frames[0]).toMatch(/<a:graphicFrameLocks [^>]*noChangeAspect="1"\/>/)
+		expect(frames[1]).not.toContain("graphicFrameLocks")
+	})
+
+	it("keeps text boxes and groups free of the lock of a picture they hold", async () => {
+		const locked = '<pic:cNvPicPr><a:picLocks noChangeAspect="1"/></pic:cNvPicPr>'
+		const inline =
+			'<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="457200" cy="228600"/><wp:docPr id="31" name="Logo"/>' +
+			`<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="32" name="Logo"/>${locked}</pic:nvPicPr>` +
+			'<pic:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="457200" cy="228600"/></a:xfrm>' +
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+		const box = member(11, 0, "FF0000").replace(
+			"<wps:bodyPr/>",
+			`<wps:txbx><w:txbxContent>${inline}</w:txbxContent></wps:txbx><wps:bodyPr/>`
+		)
+		const picture =
+			`<pic:pic><pic:nvPicPr><pic:cNvPr id="21" name="Photo"/>${locked}</pic:nvPicPr>` +
+			'<pic:blipFill><a:blip/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>' +
+			'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
+		const inner =
+			'<wpg:grpSp><wpg:cNvPr id="22" name="Inner"/><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="914400" y="0"/><a:ext cx="914400" cy="457200"/><a:chOff x="0" y="0"/><a:chExt cx="914400" cy="457200"/></a:xfrm></wpg:grpSpPr>' +
+			`${picture}</wpg:grpSp>`
+
+		expect(box).toContain("txbxContent")
+
+		const open = await opened(group(box + inner))
+		const { editor } = open
+		const locks = (from: PagedEditor): (boolean | undefined)[] =>
+			drawingPositions(from.session.state.doc).map(pos => {
+				select(from, [pos])
+
+				return from.snapshot().context.drawing?.lockAspect
+			})
+
+		expect(locks(editor)).toEqual([false])
+		expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+		expect(locks(editor)).toEqual([false, false])
+
+		const after = await saved(editor, open)
+
+		expect(after.xml).not.toContain("graphicFrameLocks")
+		// Alike once read back.
+		expect(locks((await pagedEditor(after.bytes)).editor)).toEqual([false, false])
+	})
+
+	it("leaves the members of a group in a table cell or a sideways section where it showed them", async () => {
+		const offsetH = '<wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>'
+		const offsetV = '<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>'
+		const centred = '<wp:positionH relativeFrom="column"><wp:align>center</wp:align></wp:positionH>'
+		const source = group(MEMBERS)
+		const inCell = [
+			source.replace(offsetH, centred),
+			// The text starts below a group it does not stand beside.
+			source.replace(offsetH, centred).replace("<wp:wrapNone/>", "<wp:wrapTopAndBottom/>"),
+			source.replace(offsetV, '<wp:positionV relativeFrom="margin"><wp:align>top</wp:align></wp:positionV>'),
+			source
+				.replace(offsetH, centred)
+				.replace("<wp:wrapNone/>", "<wp:wrapTopAndBottom/>")
+				.replace('allowOverlap="1"', 'allowOverlap="0"'),
+			source
+				.replace(offsetV, '<wp:positionV relativeFrom="paragraph"><wp:align>center</wp:align></wp:positionV>')
+				.replace("<wp:wrapNone/>", "<wp:wrapTopAndBottom/>"),
+			// Placed on the page, whatever cell it is in.
+			source
+				.replace('layoutInCell="1"', 'layoutInCell="0"')
+				.replace(offsetH, '<wp:positionH relativeFrom="page"><wp:posOffset>3810000</wp:posOffset></wp:positionH>')
+				.replace(offsetV, '<wp:positionV relativeFrom="page"><wp:posOffset>2540000</wp:posOffset></wp:positionV>')
+		]
+		const paragraph = (drawn: string): string => `<w:p>${drawn}<w:r><w:t>Text</w:t></w:r></w:p>`
+		const cases: readonly (readonly [string, string?])[] = [
+			...inCell.map(drawn => [inSecondCell(paragraph(drawn))] as const),
+			// In a section whose text runs sideways, in a cell and out of one.
+			...["tbRl", "btLr", "tbLrV"].flatMap(value =>
+				[inSecondCell(paragraph(source)), paragraph(source)].map(body => [body, `<w:textDirection w:val="${value}"/>`] as const)
+			)
+		]
+
+		for (const [body, section] of cases) {
+			const open = await pagedEditor(docx(body, section))
+			const { editor } = open
+			const boxes = () => {
+				const positions = drawingPositions(editor.session.state.doc)
+				const found = drawingPageBoxes(editor, positions)
+
+				return positions.map(pos => found.get(pos)?.box)
+			}
+
+			await settleAll(editor)
+
+			const [whole] = boxes()
+
+			select(editor, drawingPositions(editor.session.state.doc))
+			expect(await run(editor, { type: "drawing.ungroup" })).toBe(true)
+
+			const [left, right] = boxes()
+
+			expect(left?.x).toBeCloseTo(whole?.x ?? Number.NaN, 2)
+			expect(left?.y).toBeCloseTo(whole?.y ?? Number.NaN, 2)
+			expect(right?.x).toBeCloseTo((whole?.x ?? Number.NaN) + 96, 2)
+			expect(right?.y).toBeCloseTo(whole?.y ?? Number.NaN, 2)
+
+			const after = await saved(editor, open)
+
+			expect(pageDigest(editor.layout)).toEqual(await savedDigest(after.bytes))
+		}
 	})
 })

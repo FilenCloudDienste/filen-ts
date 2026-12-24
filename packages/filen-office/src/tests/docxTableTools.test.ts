@@ -5,6 +5,7 @@ import { docxSchema, parseDocxEditorCommand, type DocxEditorCommand } from "@fil
 import { tableCellEdgeOf, type PagedEditor } from "@filen/office/core/docx/paged"
 import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic } from "@filen/office/core/docx"
 import { saveDocx } from "@filen/office/core/docx/write"
+import { editHeader } from "../core/docx/stories/headers"
 import { buildDocx, p } from "./docxSynthetic"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
@@ -305,6 +306,88 @@ describe("table tools", () => {
 		expect(after).not.toContain("Change ")
 		expect(after).toContain('<w:tcBorders><w:tl2br w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tcBorders>')
 		expect(after).toContain('w:lastRow="0"')
+		editor.dispose()
+	})
+
+	it("fits a new table into the page and the columns as they are set up now", async () => {
+		const grid = async (commands: readonly DocxEditorCommand[], text: string): Promise<unknown> => {
+			const { editor } = await pagedEditor(buildDocx({ body: p("One") + p("Two") }))
+
+			caretIn(editor, "Two")
+
+			for (const command of commands) {
+				expect(await run(editor, command)).toBe(true)
+				await settleAll(editor)
+			}
+
+			caretIn(editor, text)
+			expect(await run(editor, { type: "table.insert", rows: 1, cols: 2 })).toBe(true)
+
+			let found: unknown
+
+			editor.state.doc.descendants(node => {
+				if (node.type === nodes.table) found = node.attrs["grid"]
+
+				return found === undefined
+			})
+
+			return found
+		}
+		const letter: DocxEditorCommand = {
+			type: "page.setup",
+			size: { width: 12240, height: 15840 },
+			margins: { left: 1440, right: 1440 }
+		}
+		const columns: DocxEditorCommand = { type: "page.setup", columns: { count: 2, space: 720 } }
+		const split: DocxEditorCommand = { type: "insert.sectionBreak", kind: "nextPage" }
+
+		// The file gives no page size.
+		expect(await grid([], "Two")).toEqual([4680, 4680])
+		expect(await grid([columns], "Two")).toEqual([2160, 2160])
+		expect(await grid([letter], "Two")).toEqual([4680, 4680])
+		expect(await grid([letter, columns], "Two")).toEqual([2160, 2160])
+		expect(await grid([letter, { type: "page.setup", orientation: "landscape" }], "Two")).toEqual([6480, 6480])
+		// The columns are the second section's.
+		expect(await grid([letter, split, columns], "Two")).toEqual([2160, 2160])
+		expect(await grid([letter, split, columns], "One")).toEqual([4680, 4680])
+	})
+
+	it("fits a new table into the text of its header as the pages are set up now", async () => {
+		const references = (header: string): string =>
+			`<w:headerReference w:type="default" r:id="${header}"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:p><w:pPr><w:sectPr>${references("rId1st")}</w:sectPr></w:pPr><w:r><w:t>One</w:t></w:r></w:p>${p("Two")}<w:sectPr>${references("rId2nd")}</w:sectPr>`,
+				headers: { rId1st: p("First header"), rId2nd: p("Second header") }
+			})
+		)
+		const grid = async (): Promise<unknown> => {
+			expect(await run(editor, { type: "table.insert", rows: 1, cols: 2 })).toBe(true)
+
+			let found: unknown
+
+			editor.session.state.doc.descendants(node => {
+				if (node.type === nodes.table) found = node.attrs["grid"]
+
+				return found === undefined
+			})
+
+			return found
+		}
+
+		// The first section is on its side, in two columns, which its header lies across.
+		caretIn(editor, "One")
+		expect(await run(editor, { type: "page.setup", orientation: "landscape" })).toBe(true)
+		expect(await run(editor, { type: "page.setup", columns: { count: 2, space: 720 } })).toBe(true)
+		await settleAll(editor)
+
+		expect(editHeader(editor, "header", 0)).toBe(true)
+		expect(await grid()).toEqual([6480, 6480])
+
+		// The body's caret is in the first section still.
+		await settleAll(editor)
+		expect(editHeader(editor, "header", 1)).toBe(true)
+		expect(await grid()).toEqual([4680, 4680])
 		editor.dispose()
 	})
 })

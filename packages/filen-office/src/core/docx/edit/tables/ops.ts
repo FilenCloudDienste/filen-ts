@@ -2,10 +2,10 @@ import { appendAll } from "../../../arrays"
 import { Fragment, type ContentMatch, type Mark, type Node, type NodeType } from "prosemirror-model"
 import { closeHistory } from "prosemirror-history"
 import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
-import { Item, Revision, RevisionFlag, type Section, type StoryPart } from "../../model/index"
+import { Item, Revision, RevisionFlag, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
 import type { PropsStore, TableLook } from "../../props/index"
-import { resolveSection } from "../../styles/resolve"
+import { textWidthAt } from "../../stories/bodySection"
 import { formulaTextDate } from "../../../sheet/input/locale"
 import type { SheetLocale } from "../../../sheet/protocol"
 import { minuteDate, paragraphChange, type ParagraphChange } from "../../review/track"
@@ -82,8 +82,6 @@ const marks = docxSchema.marks
 
 // Grid column width when a table has no grid to go by (twips, 1").
 const DEFAULT_COLUMN = 1440
-// Text width when nothing says better (twips: Letter with 1" margins).
-const DEFAULT_TEXT_WIDTH = 9360
 
 // A command's transaction (it records its own tracked changes), an undo step of its own.
 function finish(tr: Transaction): Transaction {
@@ -556,26 +554,6 @@ function tablesAnywhere(type: NodeType): boolean {
 	return known
 }
 
-// The body section holding the caret: the one of the nearest top-level block at or before it that has a source;
-// undefined in other stories (headers, notes, text boxes: no single section) and before any such block.
-function caretSection(state: EditorState, context: DocxEditContext): Section | undefined {
-	const model = context.model
-	const doc = state.doc
-	const $from = state.selection.$from
-
-	if (model.body === undefined || doc.attrs["story"] !== model.body.index || $from.depth < 1) return undefined
-
-	for (let index = $from.index(0); index >= 0; index--) {
-		const src = doc.child(index).attrs["src"] as number | undefined
-
-		if (src === undefined || src === NO_SOURCE) continue
-
-		return model.sections.find(section => section.start <= src && src < section.end)
-	}
-
-	return undefined
-}
-
 // The width a new table fills: the enclosing cell's less its table's cell margins, else the section's text width
 // (twips).
 function availableWidth(state: EditorState, context: DocxEditContext, part: StoryPart, store: PropsStore): number {
@@ -595,24 +573,7 @@ function availableWidth(state: EditorState, context: DocxEditContext, part: Stor
 		return Math.max(1, width - tableCellMargins(part, context, $from.node(d - 2)))
 	}
 
-	const model = context.model
-	const body = model.body === undefined ? undefined : model.parts[model.body.part]
-	const section = caretSection(state, context) ?? model.sections[model.sections.length - 1]
-
-	if (body === undefined || section === undefined || section.sectPr < 0) return DEFAULT_TEXT_WIDTH
-
-	const props = store.section(body.document, section.sectPr)
-
-	if (props.pageSize?.width === undefined) return DEFAULT_TEXT_WIDTH
-
-	// As layout lays the page out: the file's size held to Word's limits.
-	const page = resolveSection(props)
-	const margins = page.margins
-	const columns = Math.max(1, page.columns.count)
-	const text = page.pageWidth - margins.left - margins.right - margins.gutter
-	const space = page.columns.space
-
-	return Math.max(1, Math.round((text - space * (columns - 1)) / columns))
+	return Math.max(1, Math.round(textWidthAt(context, state.doc, state.selection.from)))
 }
 
 // What a new table of `cols` equal columns at the selection gets: Table Grid where the document defines it (else
