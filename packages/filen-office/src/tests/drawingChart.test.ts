@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { computeScale, convertChart, formatNumber, scaleTicks, type ChartText } from "../core/drawingml/chart/index"
+import { paintDrawingCanvas } from "../core/drawingml/canvas"
 import { drawingTheme } from "../core/drawingml/color"
-import { DrawingList, ItemFloat, ItemInt, ItemKind, rgba, type DrawingText } from "../core/drawingml/displayList"
+import { drawingDataOf } from "../core/drawingml/data"
+import { DrawingList, IDENTITY, ItemFloat, ItemInt, ItemKind, rgba, type DrawingText } from "../core/drawingml/displayList"
 import type { PaintContext } from "../core/drawingml/fill"
 import { formatValue } from "../core/sheet/numfmt/index"
 import { parseXml } from "../core/xml/index"
+import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { budget, cpuMs } from "./timing"
 
 const SCHEME: Readonly<Record<string, string>> = {
@@ -788,6 +791,19 @@ describe("stock charts and crowded category axes", () => {
 		})
 
 		expect(rotations).toEqual(Array.from({ length: 12 }, () => -45))
+	})
+
+	it("paints a turned chart title turned once", () => {
+		const title =
+			'<c:title><c:tx><c:rich><a:bodyPr rot="-2700000"/><a:lstStyle/><a:p><a:r><a:t>Year</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
+		const plot = `<c:barChart><c:barDir val="col"/>${series(0, "S", [1, 2, 3], CATS)}<c:axId val="1"/><c:axId val="2"/></c:barChart>${AXES}`
+		const canvas = new RecordingCanvas()
+
+		paintDrawingCanvas(canvas, drawingDataOf(convert(plot, title).list), IDENTITY, { image: () => undefined })
+
+		const [a = 0, b = 0] = canvas.ops("fillText").find(call => call.args[0] === "Year")?.transform ?? []
+
+		expect((Math.atan2(b, a) * 180) / Math.PI).toBeCloseTo(-45, 3)
 	})
 
 	it("centres an axis title with no alignment written along its axis", () => {

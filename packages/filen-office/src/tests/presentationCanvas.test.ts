@@ -18,9 +18,11 @@ import {
 	multiply,
 	rgba,
 	type DrawingImage,
+	type DrawingText,
 	type ImageTile,
 	type Paint,
 	type Stroke,
+	type TextParagraph,
 	type TextRun
 } from "../core/drawingml/index"
 import { fixtureTextPage } from "./fixtures/presentation/textPage"
@@ -108,6 +110,7 @@ function shape(
 }
 
 const NO_IMAGES = { image: (): RecordedImage | undefined => undefined }
+const NO_SHADOW = "rgba(0, 0, 0, 0)"
 
 describe("canvas painter: paths", () => {
 	it("fills a solid path in the item's space placed by the caller's matrix", () => {
@@ -269,6 +272,34 @@ describe("canvas painter: paths", () => {
 		expect(gradient.stops[2]).toEqual([0.25, "#ff0000ff"])
 	})
 
+	it("mirrors a reflected metafile gradient on the odd periods counted from its origin", () => {
+		const stops = { offsets: new Float32Array([0, 1]), colors: new Uint32Array([rgba("FF0000"), rgba("0000FF")]) }
+		const gradient = (origin: number): RecordedGradient => {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(
+				ctx,
+				shape({ kind: "gradient", type: "linear", stops, matrix: [50, 0, 0, 50, origin, 0], spread: "reflect" }),
+				[1, 0, 0, 1, 0, 0],
+				NO_IMAGES
+			)
+
+			return ctx.ops("fillRect")[0]?.fill as RecordedGradient
+		}
+
+		// The box starts half a period before the origin: period -1 runs mirrored, period 0 forward.
+		expect(gradient(25).args).toEqual([-1, 0, 2, 0])
+		expect(gradient(25).stops.map(([, color]) => color)).toEqual([
+			"#0000ffff",
+			"#ff0000ff",
+			"#ff0000ff",
+			"#0000ffff",
+			"#0000ffff",
+			"#ff0000ff"
+		])
+		expect(gradient(0).stops.map(([, color]) => color)).toEqual(["#ff0000ff", "#0000ffff", "#0000ffff", "#ff0000ff"])
+	})
+
 	it("tiles a preset pattern from an 8x8 scratch canvas of its mask", () => {
 		const ctx = new RecordingCanvas()
 		const surfaces = recordingSurfaces()
@@ -341,6 +372,47 @@ describe("canvas painter: paths", () => {
 		}
 	})
 
+	it("draws a straight line's inner bands on its right-hand side alone", () => {
+		const list = new DrawingList()
+
+		list.width = 200
+		list.height = 100
+
+		const stroke = list.stroke({
+			...LINE,
+			width: 8,
+			dash: "solid",
+			compound: "thickThin",
+			paint: list.paint({ kind: "solid", color: rgba("FF0000") })
+		})
+
+		list.moveTo(10, 20)
+		list.lineTo(110, 20)
+		list.addItem(ItemKind.PATH, IDENTITY, 10, 20, 100, 0, 0, 0, -1, stroke, -1, -1, 0, 0)
+
+		const ctx = new RecordingCanvas()
+		const surfaces = recordingSurfaces()
+
+		paintDrawingCanvas(ctx, dataOf(list), IDENTITY, { ...NO_IMAGES, surface: surfaces.surface })
+
+		const calls = surfaces.made[0]?.calls ?? []
+		const clip = calls.findIndex(call => call.op === "clip")
+		const side = calls.slice(calls.map(call => call.op).lastIndexOf("beginPath", clip) + 1, clip)
+
+		// The strip under the line, cleared; then the inner bands stroked along the line itself.
+		expect(side.map(call => call.op)).toEqual(["moveTo", "lineTo", "lineTo", "lineTo", "closePath"])
+		expect(side.slice(0, 4).map(call => call.args[1])).toEqual([20, 20, 28, 28])
+		expect(calls[clip + 1]).toMatchObject({ op: "fill", composite: "destination-out" })
+		expect(calls.slice(clip + 2).map(call => [call.op, ...call.args])).toEqual([
+			["beginPath"],
+			["moveTo", 10, 20],
+			["lineTo", 110, 20],
+			["stroke"],
+			["stroke"],
+			["stroke"]
+		])
+	})
+
 	it("casts a shadow offset and blurred in drawing space", () => {
 		const ctx = new RecordingCanvas()
 
@@ -375,6 +447,97 @@ describe("canvas painter: paths", () => {
 		expect(item?.shadow[2]).toBe(0)
 		expect(item?.shadow[3]).toBe(0)
 		expect(ctx.depth).toBe(0)
+	})
+
+	it("casts one shadow under a filled and outlined shape, none of its outline's on its fill", () => {
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(
+			ctx,
+			shape({ kind: "solid", color: rgba("FFFFFF") }, { shadow: true, stroke: LINE }),
+			[2, 0, 0, 2, 0, 0],
+			NO_IMAGES
+		)
+
+		const drawn = ctx.calls.filter(call => call.op === "fill" || call.op === "stroke")
+
+		// The silhouette's fill and outline, far left of the canvas, then the item's own without a shadow.
+		expect(drawn.map(call => [call.op, call.shadow[0]])).toEqual([
+			["fill", "#00000080"],
+			["stroke", "#00000080"],
+			["fill", NO_SHADOW],
+			["stroke", NO_SHADOW]
+		])
+
+		const away = -(drawn[0]?.transform[4] ?? 0)
+
+		expect(away).toBeGreaterThan(200)
+		expect(drawn[0]?.shadow).toEqual(["#00000080", 8, away + 6, 4])
+		expect(drawn[2]?.transform).toEqual([2, 0, 0, 2, 0, 0])
+	})
+
+	it("casts an inset or compound outline's shadow from the outline itself, not from one pen across it", () => {
+		for (const line of [
+			{ ...LINE, dash: "solid", inset: true },
+			{ ...LINE, dash: "solid", compound: "dbl" }
+		] as const) {
+			const ctx = new RecordingCanvas()
+			const surfaces = recordingSurfaces()
+
+			paintDrawingCanvas(ctx, shape({ kind: "solid", color: rgba("FFFFFF") }, { shadow: true, stroke: line }), [2, 0, 0, 2, 0, 0], {
+				...NO_IMAGES,
+				surface: surfaces.surface
+			})
+
+			const drawn = ctx.calls.filter(call => ["fill", "stroke", "drawImage"].includes(call.op))
+			const [fill, outline, , own] = drawn
+
+			// Each outline is placed from the scratch canvas it is masked on: the shadow's left of the canvas, beside its fill.
+			expect(drawn.map(call => [call.op, call.shadow[0]])).toEqual([
+				["fill", "#00000080"],
+				["drawImage", "#00000080"],
+				["fill", NO_SHADOW],
+				["drawImage", NO_SHADOW]
+			])
+
+			const away = -(fill?.transform[4] ?? 0)
+
+			expect(outline?.shadow).toEqual(fill?.shadow)
+			expect(Number(outline?.args[5])).toBeCloseTo(Number(own?.args[5]) - away, 6)
+			expect(Number(outline?.args[5]) + Number(outline?.args[7])).toBeLessThanOrEqual(0)
+		}
+	})
+
+	it("keeps the direct shadow of a shape with only an outline, or a fill with no colour", () => {
+		for (const fill of [undefined, { kind: "solid", color: rgba("FFFFFF", 0) } as const]) {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, shape(fill, { shadow: true, stroke: LINE }), [2, 0, 0, 2, 0, 0], NO_IMAGES)
+
+			expect(ctx.ops("fill")).toHaveLength(0)
+			expect(ctx.ops("stroke").map(call => call.shadow)).toEqual([["#00000080", 8, 6, 4]])
+		}
+	})
+
+	it("casts the shadow of a fill it clips to the path outside that clip", () => {
+		const ctx = new RecordingCanvas()
+		const stops = { offsets: new Float32Array([0, 1]), colors: new Uint32Array([rgba("FFFFFF"), rgba("000000")]) }
+
+		paintDrawingCanvas(
+			ctx,
+			shape({ kind: "path", shape: "circle", stops, focus: { left: 0.5, top: 0.5, right: 0.5, bottom: 0.5 } }, { shadow: true }),
+			[1, 0, 0, 1, 0, 0],
+			NO_IMAGES
+		)
+
+		const [cast] = ctx.ops("fill")
+		const [area] = ctx.ops("fillRect")
+
+		expect(cast?.shadow[0]).toBe("#00000080")
+		expect(cast?.clips).toBe(0)
+		expect(cast?.transform[4]).toBeLessThan(-100)
+		expect(area?.clips).toBe(1)
+		expect(area?.shadow[0]).toBe(NO_SHADOW)
 	})
 
 	it("casts a shaped shadow's silhouette left of the canvas wherever the drawing is placed on it", () => {
@@ -462,6 +625,142 @@ describe("canvas painter: paths", () => {
 		expect(ctx.ops("clip").map(call => call.args[0])).toEqual(["nonzero", "evenodd"])
 		expect(ctx.ops("fill")).toHaveLength(1)
 	})
+
+	// The clips (rule, the rectangles' first points) an item under the clip `made` returns is drawn in, and its fills.
+	function clipped(make: (list: DrawingList) => number): { clips: unknown[]; fills: number } {
+		const list = new DrawingList()
+
+		list.width = 100
+		list.height = 100
+
+		const region = make(list)
+		const [command, coord] = rectangle(list, 0, 0, 100, 100)
+		const fill = list.paint({ kind: "solid", color: rgba("00FF00") })
+
+		list.setItemClip(list.addItem(ItemKind.PATH, IDENTITY, 0, 0, 100, 100, command, coord, fill, -1, -1, -1, 0, 0), region)
+
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(ctx, dataOf(list), [1, 0, 0, 1, 0, 0], NO_IMAGES)
+
+		const clips: unknown[] = []
+		let points: unknown[] = []
+
+		for (const call of ctx.calls) {
+			if (call.op === "beginPath") points = []
+			else if (call.op === "moveTo") points.push(call.args)
+			else if (call.op === "rect") points.push(call.args)
+			else if (call.op === "clip") clips.push([call.args[0], ...points])
+		}
+
+		return { clips, fills: ctx.ops("fill").length }
+	}
+
+	const plane = [-6400, -6400, 12800, 12800]
+	const box = (list: DrawingList, at: number, parent = -1): number => {
+		const [command, coord] = rectangle(list, at, at, 10, 10)
+
+		return list.clip(IDENTITY, command, coord, false, parent, 5)
+	}
+	const region = (list: DrawingList, add: number[], subtract: number[], parent = -1): number =>
+		list.clip(IDENTITY, 0, 0, false, parent, 0, { add, subtract })
+
+	it("cuts every rectangle out of a region that is itself a difference", () => {
+		const { clips, fills } = clipped(list => {
+			const inner = region(list, [box(list, 1)], [box(list, 2)])
+
+			return region(list, [inner], [box(list, 3)])
+		})
+
+		expect(clips).toEqual([
+			["nonzero", [1, 1]],
+			["evenodd", plane, [2, 2]],
+			["evenodd", plane, [3, 3]]
+		])
+		expect(fills).toBe(1)
+	})
+
+	it("intersects a region's added clip with that clip's parents, one they share with the region once", () => {
+		expect(
+			clipped(list => {
+				const frame = box(list, 1)
+
+				return region(list, [box(list, 3, box(list, 2, frame))], [box(list, 4, frame)], frame)
+			}).clips
+		).toEqual([
+			["nonzero", [1, 1]],
+			["nonzero", [2, 2]],
+			["nonzero", [3, 3]],
+			["evenodd", plane, [4, 4]]
+		])
+	})
+
+	it("leaves the opacity of a region's members out of it", () => {
+		const list = new DrawingList()
+		const [memberCommand, memberCoord] = rectangle(list, 0, 0, 10, 10)
+		const member = list.clip(IDENTITY, memberCommand, memberCoord, false, -1, 5, { opacity: 0.5 })
+		const outer = list.clip(IDENTITY, 0, 0, false, -1, 0, { add: [member], subtract: [], opacity: 0.25 })
+		const [command, coord] = rectangle(list, 0, 0, 100, 100)
+		const fill = list.paint({ kind: "solid", color: rgba("00FF00") })
+
+		list.setItemClip(list.addItem(ItemKind.PATH, IDENTITY, 0, 0, 100, 100, command, coord, fill, -1, -1, -1, 0, 0), outer)
+
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(ctx, dataOf(list), [1, 0, 0, 1, 0, 0], NO_IMAGES)
+
+		expect(ctx.ops("fill")[0]?.alpha).toBe(0.25)
+	})
+
+	it("hides what a region whose added clip is malformed or missing clips", () => {
+		const list = new DrawingList()
+		const [command, coord] = rectangle(list, 0, 0, 10, 10)
+		const fill = list.paint({ kind: "solid", color: rgba("000000") })
+
+		list.addItem(ItemKind.PATH, IDENTITY, 0, 0, 10, 10, command, coord, fill, -1, -1, -1, 0, 0, 5)
+
+		const plain = { matrix: [...IDENTITY], firstCommand: 0, commandCount: 5, firstCoord: 0, evenOdd: false }
+
+		for (const clips of [
+			[
+				{ ...plain, parent: 9 },
+				{ ...plain, parent: -1, add: [0] }
+			],
+			[
+				{ ...plain, parent: -1 },
+				{ ...plain, parent: -1, add: [1] }
+			]
+		]) {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, { ...dataOf(list), clips, itemClips: new Int32Array([1]) }, [1, 0, 0, 1, 0, 0], NO_IMAGES)
+
+			expect(ctx.ops("fill")).toHaveLength(0)
+			expect(ctx.depth).toBe(0)
+		}
+	})
+
+	it("bounds the clips regions nested in each other's members and parents add up to", () => {
+		const list = new DrawingList()
+		let first = box(list, 1)
+		let second = region(list, [first], [])
+
+		// Each region's member and parent are the two before it.
+		for (let k = 0; k < 60; k++) [first, second] = [second, region(list, [first], [], second)]
+
+		const last = second
+		const [command, coord] = rectangle(list, 0, 0, 10, 10)
+		const fill = list.paint({ kind: "solid", color: rgba("000000") })
+
+		list.setItemClip(list.addItem(ItemKind.PATH, IDENTITY, 0, 0, 10, 10, command, coord, fill, -1, -1, -1, 0, 0), last)
+
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(ctx, dataOf(list), [1, 0, 0, 1, 0, 0], NO_IMAGES)
+
+		expect(ctx.ops("clip").length).toBeLessThan(100)
+		expect(ctx.ops("fill")).toHaveLength(1)
+	})
 })
 
 describe("canvas painter: pictures", () => {
@@ -481,12 +780,17 @@ describe("canvas painter: pictures", () => {
 		...overrides
 	})
 
-	function pictureData(picture: DrawingImage): DrawingData {
+	function pictureData(picture: DrawingImage, options: { shadow?: boolean; clipped?: boolean } = {}): DrawingData {
 		const list = new DrawingList()
 
 		list.width = 200
 		list.height = 100
-		list.addItem(ItemKind.IMAGE, IDENTITY, 0, 0, 200, 100, list.commandCount, list.coordCount, -1, -1, list.image(picture), -1, 0, 0, 0)
+
+		const shadow = options.shadow === true ? list.shadow({ color: rgba("000000", 0.5), blur: 4, dx: 3, dy: 2, sx: 1, sy: 1 }) : -1
+		const [command, coord] = options.clipped === true ? rectangle(list, 0, 0, 200, 100) : [list.commandCount, list.coordCount]
+		const count = options.clipped === true ? 5 : 0
+
+		list.addItem(ItemKind.IMAGE, IDENTITY, 0, 0, 200, 100, command, coord, -1, -1, list.image(picture), shadow, 0, 0, count)
 
 		return dataOf(list)
 	}
@@ -520,6 +824,149 @@ describe("canvas painter: pictures", () => {
 
 		expect(ctx.ops("clip")).toHaveLength(1)
 		expect(ctx.ops("drawImage")[0]?.args).toEqual(["bitmap", 50, 0, 100, 100])
+	})
+
+	it("casts the shadow of a picture it clips outside that clip, at the picture's opacity", () => {
+		const outline = new RecordingCanvas()
+
+		paintDrawingCanvas(outline, pictureData(image({ format: "jpeg", alpha: 0.5 }), { shadow: true, clipped: true }), IDENTITY, {
+			image: () => decoded,
+			surface: recordingSurfaces().surface
+		})
+
+		const [cast] = outline.ops("fill")
+		const [own] = outline.ops("drawImage")
+
+		expect(cast).toMatchObject({ clips: 0, alpha: 0.5 })
+		expect(cast?.shadow[0]).toBe("#00000080")
+		expect(cast?.transform[4]).toBeLessThan(-200)
+		expect(own).toMatchObject({ clips: 1, alpha: 0.5 })
+		expect(own?.shadow[0]).toBe(NO_SHADOW)
+	})
+
+	it("casts the shadow of a padded picture from the part of it in its box, none from the padding", () => {
+		const cast = (crop: DrawingImage["crop"]): unknown => {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(ctx, pictureData(image({ crop }), { shadow: true }), IDENTITY, { image: () => decoded })
+
+			const [shadow, own] = ctx.ops("drawImage")
+
+			expect(ctx.ops("drawImage")).toHaveLength(2)
+			expect(ctx.ops("fillRect")).toHaveLength(0)
+			expect(shadow).toMatchObject({ clips: 0 })
+			expect(shadow?.shadow[0]).toBe("#00000080")
+			expect(shadow?.transform[4]).toBeLessThan(-199)
+			expect(own?.shadow[0]).toBe(NO_SHADOW)
+
+			return shadow?.args
+		}
+
+		expect(cast({ left: -0.5, top: 0, right: -0.5, bottom: 0 })).toEqual(["bitmap", 0, 0, 400, 200, 50, 0, 100, 100])
+		// Padded on the left, cropped on the right: a box of the source's -0.5..0.5.
+		expect(cast({ left: -0.5, top: 0, right: 0.5, bottom: 0 })).toEqual(["bitmap", 0, 0, 200, 200, 100, 0, 100, 100])
+	})
+
+	it("casts the shadow of a picture in a shape from the picture, whose transparency casts none", () => {
+		const ctx = new RecordingCanvas()
+		const surfaces = recordingSurfaces()
+
+		paintDrawingCanvas(ctx, pictureData(image({ alpha: 0.5 }), { shadow: true, clipped: true }), IDENTITY, {
+			image: () => decoded,
+			surface: surfaces.surface
+		})
+
+		const [cast, own] = ctx.ops("drawImage")
+
+		// The clipped picture on a scratch layer, which is placed left of the canvas with the shadow.
+		expect(surfaces.made[0]?.ops("drawImage").map(call => [call.args[0], call.clips, call.alpha])).toEqual([["bitmap", 1, 0.5]])
+		expect(ctx.ops("fill")).toHaveLength(0)
+		expect(cast).toMatchObject({ clips: 0, alpha: 1 })
+		expect(cast?.args[0]).toBe("surface0")
+		expect((cast?.args[5] as number) + (cast?.args[7] as number)).toBeLessThanOrEqual(0)
+		expect(cast?.shadow[0]).toBe("#00000080")
+		expect(own).toMatchObject({ clips: 1, alpha: 0.5 })
+		expect(own?.args[0]).toBe("bitmap")
+		expect(own?.shadow[0]).toBe(NO_SHADOW)
+	})
+
+	it("casts the shadow of a picture or see-through gradient fill from what it paints, its outline with it", () => {
+		const stops = { offsets: new Float32Array([0, 1]), colors: new Uint32Array([rgba("FFFFFF"), rgba("000000", 0)]) }
+		const focus = { left: 0.5, top: 0.5, right: 0.5, bottom: 0.5 }
+
+		for (const kind of ["image", "path"] as const) {
+			const list = new DrawingList()
+
+			list.width = 200
+			list.height = 100
+
+			const [command, coord] = rectangle(list, 0, 0, 200, 100)
+			const fill = list.paint(
+				kind === "path"
+					? { kind, shape: "circle", stops, focus }
+					: { kind, image: list.image(image()), stretch: undefined, tile: undefined }
+			)
+			const shadow = list.shadow({ color: rgba("000000", 0.5), blur: 4, dx: 3, dy: 2, sx: 1, sy: 1 })
+			const stroke = list.stroke({ ...LINE, paint: list.paint({ kind: "solid", color: rgba("FF0000") }) })
+
+			list.addItem(ItemKind.PATH, IDENTITY, 0, 0, 200, 100, command, coord, fill, stroke, -1, shadow, 0, 0)
+
+			const ctx = new RecordingCanvas()
+			const surfaces = recordingSurfaces()
+
+			paintDrawingCanvas(ctx, dataOf(list), IDENTITY, { image: () => decoded, surface: surfaces.surface })
+
+			const shadowed = ctx.calls.filter(
+				call => call.op !== "beginPath" && call.shadow[0] === "#00000080" && /^(fill|stroke|draw)/.test(call.op)
+			)
+
+			// One shadow, the layer's, of the clipped fill and the outline over it.
+			expect(shadowed.map(call => [call.op, call.args[0], call.clips])).toEqual([["drawImage", "surface0", 0]])
+			expect(surfaces.made[0]?.ops(kind === "path" ? "fillRect" : "drawImage").map(call => call.clips)).toEqual([1])
+			expect(surfaces.made[0]?.ops("stroke").map(call => call.clips)).toEqual([0])
+			expect(ctx.ops("stroke")).toHaveLength(1)
+			expect(ctx.depth).toBe(0)
+		}
+	})
+
+	it("casts no shadow from the part of a shape its opaque picture does not reach", () => {
+		for (const kind of ["item", "fill"] as const) {
+			for (const bottom of [100, 160]) {
+				const list = new DrawingList()
+
+				list.width = 200
+				list.height = 200
+
+				const [command, coord] = rectangle(list, 0, 0, 200, bottom)
+				const picture = list.image(image({ format: "jpeg" }))
+				const fill = kind === "fill" ? list.paint({ kind: "image", image: picture, stretch: undefined, tile: undefined }) : -1
+				const shadow = list.shadow({ color: rgba("000000", 0.5), blur: 4, dx: 3, dy: 2, sx: 1, sy: 1 })
+				const item = kind === "fill" ? ItemKind.PATH : ItemKind.IMAGE
+
+				list.addItem(item, IDENTITY, 0, 0, 200, 100, command, coord, fill, -1, kind === "fill" ? -1 : picture, shadow, 0, 0, 5)
+
+				const ctx = new RecordingCanvas()
+				const surfaces = recordingSurfaces()
+
+				paintDrawingCanvas(ctx, dataOf(list), IDENTITY, { image: () => decoded, surface: surfaces.surface })
+
+				const cast = ctx.calls.filter(call => call.shadow[0] === "#00000080" && /^(fill|draw)/.test(call.op))
+
+				// Past the picture's box, the shadow is the drawn picture's; within it, the shape's.
+				expect(cast.map(call => call.op)).toEqual([bottom > 100 ? "drawImage" : "fill"])
+				expect(surfaces.made.flatMap(made => made.ops("drawImage")).map(call => call.args[0])).toEqual(
+					bottom > 100 ? ["bitmap"] : []
+				)
+			}
+		}
+	})
+
+	it("casts an unclipped picture's shadow from the picture itself, drawn once", () => {
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(ctx, pictureData(image(), { shadow: true }), IDENTITY, { image: () => decoded })
+
+		expect(ctx.ops("drawImage").map(call => call.shadow)).toEqual([["#00000080", 4, 3, 2]])
 	})
 
 	it("draws the placeholder for a picture it cannot show", () => {
@@ -819,6 +1266,20 @@ describe("canvas painter: text pages", () => {
 		])
 	})
 
+	it("draws a run its layout did not kern without kerning", () => {
+		const page = fixtureTextPage(["Kerned"])
+		const kerning = (value: boolean): (string | undefined)[] => {
+			const ctx = new RecordingCanvas()
+
+			paintTextPageCanvas(ctx, { ...page, styles: page.styles.map(style => ({ ...style, kerning: value })) }, IDENTITY)
+
+			return ctx.ops("fillText").map(call => call.kerning)
+		}
+
+		expect(kerning(false)).toEqual(["none"])
+		expect(kerning(true)).toEqual(["normal"])
+	})
+
 	it("lists the fonts to load before painting", () => {
 		expect(canvasTextFonts(fixtureTextPage(["a", "b"], { decorated: [1] }))).toEqual([
 			'400 20px "fo-carlito", sans-serif',
@@ -841,6 +1302,151 @@ describe("canvas painter: text pages", () => {
 })
 
 describe("canvas painter: drawing text", () => {
+	const glyphRun: TextRun = {
+		text: "ABC",
+		size: 12,
+		bold: false,
+		italic: false,
+		underline: "none",
+		strike: "noStrike",
+		color: rgba("808080"),
+		font: "Arial",
+		baseline: 0,
+		caps: "none",
+		spacing: 0,
+		lineBreak: false
+	}
+
+	function textData(make: (list: DrawingList) => DrawingText, width = 100, height = 50): DrawingData {
+		const list = new DrawingList()
+
+		list.width = 100
+		list.height = 50
+
+		const text = list.text(make(list))
+
+		list.addItem(ItemKind.TEXT, IDENTITY, 0, 0, width, height, 0, 0, -1, -1, text, -1, 0, 0)
+
+		return dataOf(list)
+	}
+
+	it("fills text painted with a picture in the run's own colour, in a flat box too", () => {
+		const texture = (list: DrawingList): number =>
+			list.paint({
+				kind: "image",
+				image: list.image({
+					partName: "/ppt/media/image1.png",
+					format: "png",
+					handling: "native",
+					svgPartName: undefined,
+					crop: { left: 0, top: 0, right: 0, bottom: 0 },
+					alpha: 1,
+					grayscale: false,
+					biLevel: -1,
+					duotone: null,
+					brightness: 0,
+					contrast: 0,
+					colorChange: null
+				}),
+				stretch: undefined,
+				tile: undefined
+			})
+
+		for (const [width, height] of [
+			[100, 50],
+			[0, 0]
+		] as const) {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(
+				ctx,
+				textData(list => ({ kind: "glyphs", run: glyphRun, positions: null, anchor: "start", fill: texture(list) }), width, height),
+				IDENTITY,
+				NO_IMAGES
+			)
+
+			expect(ctx.ops("fillText").map(call => [call.args[0], call.fill])).toEqual([["ABC", "#808080ff"]])
+		}
+	})
+
+	it("draws each piece of rich text the way it reads, from its left edge", () => {
+		const paragraph: TextParagraph = {
+			align: "r",
+			level: 0,
+			marginLeft: 0,
+			indent: 0,
+			lineSpacing: 0,
+			spaceBefore: 0,
+			spaceAfter: 0,
+			rtl: true,
+			bullet: "",
+			bulletFont: "",
+			runs: [{ ...glyphRun, text: "abc \u05d0\u05d1\u05d2" }],
+			endSize: 12
+		}
+		const ctx = new RecordingCanvas()
+
+		paintDrawingCanvas(
+			ctx,
+			textData(() => ({
+				kind: "body",
+				body: {
+					vertical: "horz",
+					anchor: "t",
+					anchorCenter: false,
+					insets: { left: 0, top: 0, right: 0, bottom: 0 },
+					wrap: true,
+					autofit: "none",
+					fontScale: 1,
+					lineSpacingReduction: 0,
+					rotation: 0,
+					upright: false,
+					columns: 1,
+					columnSpacing: 0
+				},
+				paragraphs: [paragraph]
+			})),
+			IDENTITY,
+			NO_IMAGES
+		)
+
+		const texts = ctx.ops("fillText")
+
+		expect(texts.length).toBeGreaterThan(1)
+		expect(texts.every(call => call.align === "left")).toBe(true)
+		expect(texts.map(call => call.direction)).toEqual(texts.map(call => (/abc/u.test(String(call.args[0])) ? "ltr" : "rtl")))
+	})
+
+	it("draws the bars of positioned characters under them, whatever their anchor", () => {
+		const positions = new Float32Array([15, 45, 75])
+		const width = new RecordingCanvas().measureText("A").width
+
+		for (const [anchor, shift] of [
+			["start", 0],
+			["middle", width / 2],
+			["end", width]
+		] as const) {
+			const ctx = new RecordingCanvas()
+
+			paintDrawingCanvas(
+				ctx,
+				textData(() => ({
+					kind: "glyphs",
+					run: { ...glyphRun, underline: "dbl", strike: "dblStrike" },
+					positions,
+					anchor
+				})),
+				IDENTITY,
+				NO_IMAGES
+			)
+
+			expect(ctx.ops("fillText").map(call => call.args[1])).toEqual([15, 45, 75])
+			expect(ctx.ops("fillRect").map(call => [call.args[0], call.args[2]])).toEqual(
+				[15, 45, 75].flatMap(x => Array.from({ length: 4 }, () => [x - shift, width]))
+			)
+		}
+	})
+
 	it("sizes underline and strike bars to the measured width where the context spaces letters", () => {
 		const run: TextRun = {
 			text: "ABCD",

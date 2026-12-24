@@ -20,7 +20,7 @@ import {
 	type TextRun
 } from "../../../core/drawingml/index"
 import { patternMask } from "../../../core/drawingml/canvas"
-import { compoundBands, compoundMask, type MaskStroke } from "../../../core/drawingml/compoundLine"
+import { compoundBands, compoundMask, openLineSide, type MaskStroke } from "../../../core/drawingml/compoundLine"
 import { multiply, pathGradientCircle, type Stroke } from "../../../core/drawingml/displayList"
 import { lumTransfer } from "../../../core/drawingml/lum"
 import {
@@ -846,7 +846,7 @@ class Painter {
 			const both = this.el("g")
 
 			both.appendChild(clipped)
-			both.appendChild(this.outline(d, transform, stroke, f, (flags & ItemFlag.EVEN_ODD) !== 0))
+			both.appendChild(this.outline(d, transform, stroke, i, f, (flags & ItemFlag.EVEN_ODD) !== 0))
 
 			return both
 		}
@@ -869,7 +869,7 @@ class Painter {
 		}
 
 		// A masked outline would mask the fill with it: the two are drawn apart.
-		const outline = this.outline(d, transform, strokeIndex, f, (flags & ItemFlag.EVEN_ODD) !== 0)
+		const outline = this.outline(d, transform, strokeIndex, i, f, (flags & ItemFlag.EVEN_ODD) !== 0)
 
 		if (path.getAttribute("fill") === "none") return outline
 
@@ -884,8 +884,8 @@ class Painter {
 	// A path's outline alone. Compound lines and an inset pen stroke the full pen width under a mask that keeps
 	// only the bands of core/drawingml/compoundLine: a centred band is a white stroke as wide as its outer
 	// edge less a black one as wide as its inner; a band on one side of the path only is drawn twice, outside
-	// unclipped, then inside over a black fill clipped to the path's interior.
-	private outline(d: string, transform: string, strokeIndex: number, f: number, evenOdd: boolean): SVGPathElement {
+	// unclipped, then inside over a black fill clipped to the path's interior (a straight line's openLineSide).
+	private outline(d: string, transform: string, strokeIndex: number, i: number, f: number, evenOdd: boolean): SVGPathElement {
 		const path = this.el("path")
 		const [x, y, width, height] = this.box(f)
 		const stroke = strokeIndex < 0 ? undefined : this.data.strokes[strokeIndex]
@@ -939,13 +939,14 @@ class Painter {
 		bands(mask, radii.outer)
 
 		if (radii.inner !== null) {
+			const interior = this.lineSide(i, radii.pen) ?? d
 			const clipId = this.id("c")
 			const clipPath = this.el("clipPath")
 			const area = this.el("path")
 			const inside = this.el("g")
 			const black = this.el("path")
 
-			area.setAttribute("d", d)
+			area.setAttribute("d", interior)
 
 			if (evenOdd) area.setAttribute("clip-rule", "evenodd")
 
@@ -954,7 +955,7 @@ class Painter {
 			clipPath.appendChild(area)
 			this.defs().appendChild(clipPath)
 			inside.setAttribute("clip-path", `url(#${clipId})`)
-			black.setAttribute("d", d)
+			black.setAttribute("d", interior)
 			black.setAttribute("fill", "#000")
 			inside.appendChild(black)
 			bands(inside, radii.inner)
@@ -965,6 +966,25 @@ class Painter {
 		path.setAttribute("mask", `url(#${id})`)
 
 		return path
+	}
+
+	// The side of an item that is one straight line its inner bands are drawn on (openLineSide), as path data.
+	private lineSide(i: number, pen: number): string | undefined {
+		const { commands, coords, itemInts: ints } = this.data
+		const side = openLineSide(
+			commands,
+			coords,
+			index(ints[i + ItemInt.FIRST_COMMAND]),
+			index(ints[i + ItemInt.COMMAND_COUNT]),
+			index(ints[i + ItemInt.FIRST_COORD]),
+			pen
+		)
+
+		if (side === undefined) return undefined
+
+		const [x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = side
+
+		return `M${fmt(x0)} ${fmt(y0)}L${fmt(x1)} ${fmt(y1)}L${fmt(x2)} ${fmt(y2)}L${fmt(x3)} ${fmt(y3)}Z`
 	}
 
 	private applyPaint(element: SVGElement, slot: PaintSlot, paintIndex: number, width: number, height: number, modifier: number): boolean {
@@ -1923,6 +1943,14 @@ class Painter {
 
 				span.setAttribute("x", fmt(piece.x))
 				span.setAttribute("y", fmt(baseline - raise))
+
+				// An end anchor of right-to-left text is its left edge, where the piece is placed.
+				if (piece.rtl === true) {
+					span.setAttribute("direction", "rtl")
+					span.setAttribute("unicode-bidi", "embed")
+					span.setAttribute("text-anchor", "end")
+				}
+
 				span.textContent = piece.text
 				this.runStyle(span, run, scale)
 				this.runOutline(span, run, scale)

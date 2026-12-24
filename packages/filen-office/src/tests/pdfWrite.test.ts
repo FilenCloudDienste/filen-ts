@@ -289,6 +289,20 @@ describe("PDF writer", () => {
 		expect(text).toMatch(/\/SMask \d+ 0 R/)
 	})
 
+	it("passes a recoloured image over the pixel budget through unchanged where its bytes allow it", async () => {
+		const decoder = new TestDecoder()
+		const writer = await PdfWriter.create({ deterministic: true, deflate: null, decoder, maxImagePixels: 100 })
+		const transform = (rgba: Uint8Array): void => {
+			rgba.fill(0)
+		}
+		const large = (colorType: 2 | 6): Uint8Array =>
+			encodePng({ width: 20, height: 20, colorType, pixel: () => (colorType === 6 ? [1, 2, 3, 128] : [1, 2, 3]) })
+
+		await expect(writer.image({ data: large(2), key: "a", transform })).resolves.toMatchObject({ width: 20, height: 20 })
+		await expect(writer.image({ data: large(6), key: "b", transform })).rejects.toMatchObject({ reason: "imageTooLarge" })
+		expect(decoder.calls).toBe(0)
+	})
+
 	it("refuses an image whose header declares more pixels than the budget before decoding it, but passes a JPEG through", async () => {
 		const decoder = new TestDecoder()
 		const writer = await PdfWriter.create({ deterministic: true, deflate: null, decoder, maxImagePixels: 100 })

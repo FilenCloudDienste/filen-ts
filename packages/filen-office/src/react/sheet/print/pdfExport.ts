@@ -1,11 +1,12 @@
 import { elementEffectCounts, elementEffectSplits, type ItemRange } from "../../../core/drawingml/canvasEffects"
-import { grayRgba, paintDrawingPdf, pictureKey, pictureSource } from "../../../core/drawingml/pdf"
+import { grayPixels, grayRgba, paintDrawingPdf, pictureSource } from "../../../core/drawingml/pdf"
+import { recolors } from "../../../core/drawingml/paintShared"
 import type { DrawingImage } from "../../../core/drawingml/displayList"
 import type { Matrix } from "../../../core/pdfwrite/content"
 import type { PdfDeflate } from "../../../core/pdfwrite/deflate"
 import type { PdfFontAssets } from "../../../core/pdfwrite/fonts/assets"
 import { PdfFontSet, type PdfFontFaceRequest, type PdfShapedText } from "../../../core/pdfwrite/fonts/fontSet"
-import type { PdfImageDecoder } from "../../../core/pdfwrite/images"
+import type { PdfImageData, PdfImageDecoder } from "../../../core/pdfwrite/images"
 import type { PdfImage, PdfPage } from "../../../core/pdfwrite/page"
 import { pdfProtectionRefusal, type PdfProtection } from "../../../core/pdfwrite/crypto"
 import type { PdfAConformance } from "../../../core/pdfwrite/metadata"
@@ -277,7 +278,10 @@ class SheetPdfExport {
 	// The index of the current sheet's first page.
 	private sheetStart = 0
 	// Pictures already counted in missingImages (a part's name or key, or a carried bitmap's bytes).
-	private readonly failedImages = new Set<string | Uint8Array>()
+	private readonly failedImages = new Set<string | PdfImageData>()
+	// Keys of the pictures carried as bytes, and the last given.
+	private readonly byteKeys = new WeakMap<Uint8Array, string>()
+	private lastByteKey = 0
 	private missingImages = 0
 	private missingObjects = 0
 	private approximatedObjects = 0
@@ -1123,7 +1127,7 @@ class SheetPdfExport {
 
 	// A drawing's context on a page, its pictures held until page `until` (an index).
 	private drawingContext(page: PdfPage, gray: boolean, until: number): Parameters<typeof paintDrawingPdf>[0] {
-		return { page, fonts: this.fonts, image: (image, size) => this.image(image, size, until), defaultFamily: "Calibri", gray }
+		return { page, fonts: this.fonts, image: (image, size) => this.image(image, size, gray, until), defaultFamily: "Calibri", gray }
 	}
 
 	// The index of the last page that draws an object (`key`, at `box` on the sheet's whole `axes`), first drawn on
@@ -1204,18 +1208,36 @@ class SheetPdfExport {
 	}
 
 	// A drawing's picture drawn at `size` (PdfImageSource.size) on pages up to `until` (an index), embedded once per
-	// export at the pixels its largest drawn size needs: its own bytes (a metafile's bitmap), else its part (an SVG's
-	// raster fallback); undefined where it cannot be.
-	private async image(image: DrawingImage, size: PlacedSize | undefined, until: number): Promise<PdfImage | undefined> {
+	// export (in colour and as its grey apart) at the pixels its largest drawn size needs: its own bytes (a metafile's
+	// bitmap), else its part (an SVG's raster fallback); undefined where it cannot be.
+	private async image(image: DrawingImage, size: PlacedSize | undefined, gray: boolean, until: number): Promise<PdfImage | undefined> {
 		const writer = this.writer as PdfWriter
 		const partName = image.partName
 
-		if (image.bytes !== undefined) return await this.embed(writer, pictureSource(image, image.bytes, undefined, size), image.bytes)
+		if (image.bytes !== undefined) {
+			// The writer shares unchanged bytes by content, recoloured ones by key alone.
+			const key = gray || recolors(image) ? this.bytesKey(image.bytes) : undefined
+
+			return await this.embed(writer, pictureSource(image, image.bytes, key, size, gray))
+		}
+
 		if (partName === undefined || image.format === "svg") return undefined
 
 		const data = await this.mediaBytes(partName, until)
 
-		return data === null ? undefined : await this.embed(writer, pictureSource(image, data, partName, size), pictureKey(image, partName))
+		return data === null ? undefined : await this.embed(writer, pictureSource(image, data, partName, size, gray))
+	}
+
+	// The key of a picture's own bytes in this export.
+	private bytesKey(bytes: Uint8Array): string {
+		let key = this.byteKeys.get(bytes)
+
+		if (key === undefined) {
+			key = `bytes:${String(++this.lastByteKey)}`
+			this.byteKeys.set(bytes, key)
+		}
+
+		return key
 	}
 
 	// A picture part's bytes, asked once and held until page `until` (an index); null where the session has none.
@@ -1244,18 +1266,18 @@ class SheetPdfExport {
 		return bytes
 	}
 
-	// An image through the writer; one it refuses is counted once per picture (`identity`) and not drawn.
-	private async embed(writer: PdfWriter, source: PdfImageSource, identity: string | Uint8Array): Promise<PdfImage | undefined> {
+	// An image through the writer; one it refuses is counted once per picture (its key, else its bytes) and not drawn.
+	private async embed(writer: PdfWriter, source: PdfImageSource): Promise<PdfImage | undefined> {
 		try {
 			return await writer.image(source)
 		} catch {
-			this.failed(identity)
+			this.failed(source.key ?? source.data)
 
 			return undefined
 		}
 	}
 
-	private failed(identity: string | Uint8Array): void {
+	private failed(identity: string | PdfImageData): void {
 		if (this.failedImages.has(identity)) return
 
 		this.failedImages.add(identity)
@@ -1546,6 +1568,7 @@ class SheetPdfExport {
 				colorChange: null
 			},
 			page.placedSize(width, height),
+			gray,
 			until
 		)
 
@@ -1556,17 +1579,6 @@ class SheetPdfExport {
 // The page px per px of a placement: its larger scale.
 function scaleOf(matrix: Matrix): number {
 	return Math.max(Math.hypot(matrix[0], matrix[1]), Math.hypot(matrix[2], matrix[3]))
-}
-
-// Straight RGBA turned to its grey in place, as grayRgba turns a colour (a print in black and white).
-function grayPixels(rgba: Uint8Array): void {
-	for (let k = 0; k + 3 < rgba.length; k += 4) {
-		const y = Math.round(0.213 * (rgba[k] ?? 0) + 0.715 * (rgba[k + 1] ?? 0) + 0.072 * (rgba[k + 2] ?? 0))
-
-		rgba[k] = y
-		rgba[k + 1] = y
-		rgba[k + 2] = y
-	}
 }
 
 // The print as a PDF. Throws an AbortError when the signal aborts; refuses an empty print and one past the page cap.

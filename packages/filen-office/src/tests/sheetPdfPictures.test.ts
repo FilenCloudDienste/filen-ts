@@ -1,5 +1,8 @@
+import { inflateSync } from "node:zlib"
 import { describe, expect, it } from "vitest"
+import { DrawingList, IDENTITY, ItemKind } from "../core/drawingml/displayList"
 import { DEFAULT_PAGE_SETUP } from "../core/sheet/print/setup"
+import type { SheetHeaderImage } from "../core/sheet/print/xlsx"
 import type { SheetSessionApi } from "../core/sheet/protocol"
 import { exportSheetPdf, type SheetPdfRequest } from "../react/sheet/print/pdfExport"
 import { encodePng, inflatedStreams, latin1, ScalingDecoder } from "./pdfWriteFixtures"
@@ -76,6 +79,18 @@ function request(endRow: number, endCol: number): SheetPdfRequest {
 	}
 }
 
+// The first pixel of each RGB image of an uncompressed PDF, passed-through PNG rows inflated.
+function imagePixels(bytes: Uint8Array): number[][] {
+	const text = latin1(bytes)
+
+	return Array.from(text.matchAll(/<<[^>]*\/Subtype \/Image\b[\s\S]*?>>\nstream\n/g), match => {
+		const start = match.index + match[0].length
+		const data = bytes.subarray(start, text.indexOf("endstream", start))
+
+		return Array.from(match[0].includes("/FlateDecode") ? inflateSync(data).subarray(1, 4) : data.subarray(0, 3))
+	})
+}
+
 const LARGE = encodePng({ width: 1200, height: 900, colorType: 2, pixel: (x, y) => [x & 255, y & 255, 9] })
 
 describe("a sheet's pictures in its PDF", () => {
@@ -116,6 +131,115 @@ describe("a sheet's pictures in its PDF", () => {
 		expect(result.pages).toBe(2)
 		expect(result.missingImages).toBe(1)
 		expect(media()).toBe(1)
+		opened.close()
+	})
+
+	it("are grey on a sheet printed in black and white, and coloured on another of the same export", async () => {
+		const red = encodePng({ width: 4, height: 4, colorType: 2, pixel: () => [255, 0, 0] })
+		const duotone = picture(3, 4, 1, 6, 5).replace(
+			'<a:blip r:embed="rId1"/>',
+			'<a:blip r:embed="rId1"><a:duotone><a:srgbClr val="0000FF"/><a:srgbClr val="FFFF00"/></a:duotone></a:blip>'
+		)
+		const session = await workbook(red, picture(2, 1, 1, 3, 5), duotone)
+		const once = request(20, 8)
+		const [sheet] = once.sheets
+
+		if (sheet === undefined) throw new Error("no sheet")
+
+		const result = await exportSheetPdf(
+			{ ...once, sheets: [{ ...sheet, setup: { ...sheet.setup, blackAndWhite: true } }, sheet] },
+			{ session, assets: nodeFontAssets, deterministic: true, decoder: new ScalingDecoder(), deflate: null }
+		)
+
+		if (!result.ok) throw new Error(result.reason)
+
+		expect(result.missingImages).toBe(0)
+
+		const pixels = imagePixels(pdfBytes(result.output.parts))
+
+		expect(pixels).toHaveLength(4)
+		// The plain picture's red, then the duotone's blue-yellow blend, each as its grey; both in colour after.
+		expect(pixels[0]).toEqual([54, 54, 54])
+		expect(new Set(pixels[1]).size).toBe(1)
+		expect(pixels[2]).toEqual([255, 0, 0])
+		expect(new Set(pixels[3]).size).toBeGreaterThan(1)
+		session.close()
+	})
+
+	it("carried as bytes by a header are written once, grey, for every page printed in black and white", async () => {
+		const red = encodePng({ width: 4, height: 4, colorType: 2, pixel: () => [255, 0, 0] })
+		const opened = await workbook(red)
+		const list = new DrawingList()
+
+		list.width = 20
+		list.height = 20
+
+		const carried = list.image({
+			format: "png",
+			handling: "native",
+			svgPartName: undefined,
+			crop: { left: 0, top: 0, right: 0, bottom: 0 },
+			alpha: 1,
+			grayscale: false,
+			biLevel: -1,
+			duotone: null,
+			brightness: 0,
+			contrast: 0,
+			colorChange: null,
+			partName: undefined,
+			bytes: red
+		})
+
+		list.addItem(ItemKind.IMAGE, IDENTITY, 0, 0, 20, 20, 0, 0, -1, -1, carried, -1, 0, 0)
+
+		const { width, height, commands, coords, itemCount, itemFloats, itemInts, paints, strokes, images, texts, shadows } = list.compact()
+		const drawing = { width, height, commands, coords, itemCount, itemFloats, itemInts, paints, strokes, images, texts, shadows }
+		const headerImages: SheetHeaderImage[] = [
+			{ position: "LH", width: 20, height: 20, image: { kind: "drawing", drawing } },
+			{ position: "RH", width: 20, height: 20, image: { kind: "media", partName: "/xl/media/image1.png" } }
+		]
+		const session = new Proxy(opened, {
+			get(target, property) {
+				const value: unknown = Reflect.get(target, property, target)
+
+				if (property === "query")
+					return (...args: Parameters<SheetSessionApi["query"]>) =>
+						args[0] === "print.headerImages" ? Promise.resolve(headerImages) : target.query(...args)
+
+				return typeof value === "function" ? value.bind(target) : value
+			}
+		})
+		const plain = request(120, 4)
+		const [sheet] = plain.sheets
+
+		if (sheet === undefined) throw new Error("no sheet")
+
+		const { headerFooter } = sheet.setup
+		const result = await exportSheetPdf(
+			{
+				...plain,
+				sheets: [
+					{
+						...sheet,
+						setup: {
+							...sheet.setup,
+							blackAndWhite: true,
+							headerFooter: { ...headerFooter, odd: { ...headerFooter.odd, header: "&L&G&R&G" } }
+						}
+					}
+				]
+			},
+			{ session, assets: nodeFontAssets, deterministic: true, decoder: new ScalingDecoder(), deflate: null }
+		)
+
+		if (!result.ok) throw new Error(result.reason)
+
+		expect(result.pages).toBeGreaterThanOrEqual(2)
+		expect(result.missingImages).toBe(0)
+		expect(imagePixels(pdfBytes(result.output.parts))).toEqual([
+			[54, 54, 54],
+			[54, 54, 54]
+		])
 		opened.close()
 	})
 

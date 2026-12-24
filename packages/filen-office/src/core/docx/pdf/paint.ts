@@ -2,12 +2,12 @@ import { classifyLink } from "@filen/shared/linkPolicy"
 import {
 	SHAPE_CAPS,
 	SHAPE_HYPHEN,
-	SHAPE_SMALL_CAPS,
 	type PdfFontFaceRequest,
 	type PdfFontSet,
 	type PdfGlyphRun,
 	type PdfShapedText
 } from "../../pdfwrite/fonts/index"
+import { smallCapsPieces, type CapsPiece } from "../../pdfwrite/fonts/smallCaps"
 import {
 	DECORATION_FLOATS,
 	DECORATION_INTS,
@@ -24,7 +24,6 @@ import {
 	LINE_INTS,
 	LineFloat,
 	LineInt,
-	SMALL_CAPS_SCALE,
 	TATWEEL,
 	TabLeader,
 	kashidaPositions,
@@ -693,12 +692,6 @@ function clipTo(page: PdfPage, data: DocxPdfPage, clip: number): void {
 	page.rect(data.clipFloats[f] ?? 0, data.clipFloats[f + 1] ?? 0, data.clipFloats[f + 2] ?? 0, data.clipFloats[f + 3] ?? 0).clip()
 }
 
-const LOWER = /\p{Ll}/u
-
-function isLower(text: string, at: number): boolean {
-	return LOWER.test(text.charAt(at))
-}
-
 // The page's painter: one per page.
 export class DocxPagePainter {
 	private readonly context: PagePaintContext
@@ -1229,8 +1222,6 @@ export class DocxPagePainter {
 	// Shapes a fragment's text in `style`, small capitals split out, into placed glyphs (x from the fragment's
 	// start, before the fit to the layout's width; clusters are offsets in `text`).
 	private async shapeFragment(text: string, styleId: number, info: number): Promise<Placed[]> {
-		const start = 0
-		const end = text.length
 		const { fonts } = this.context
 		const style = this.context.doc.styles[styleId]
 		const request = this.context.requests[styleId]
@@ -1240,39 +1231,25 @@ export class DocxPagePainter {
 		const level = info >> FRAGMENT_LEVEL_SHIFT
 		const flags = ((info & FragmentFlag.CAPS) !== 0 ? SHAPE_CAPS : 0) | ((info & FragmentFlag.HYPHEN) !== 0 ? SHAPE_HYPHEN : 0)
 		const smallCaps = (info & FragmentFlag.SMALL_CAPS) !== 0
-		// Pieces of the fragment: [start, end, small] in logical order.
-		const pieces: [number, number, boolean][] = []
+		const pieces: CapsPiece[] = smallCaps && (level & 1) === 0 ? smallCapsPieces(text, 0, text.length) : []
 
-		if (smallCaps && (level & 1) === 0) {
-			for (let at = start; at < end;) {
-				const lower = isLower(text, at)
-				let next = at + 1
-
-				while (next < end && isLower(text, next) === lower) next++
-
-				pieces.push([at, next, lower])
-				at = next
-			}
-		}
-
-		if (pieces.length === 0) pieces.push([start, end, false])
+		if (pieces.length === 0) pieces.push({ from: 0, to: text.length, flags: 0, scale: 1 })
 
 		const placed: Placed[] = []
 		let x = 0
 
-		for (let p = 0; p < pieces.length; p++) {
-			const [from, to, small] = pieces[p] ?? [start, end, false]
-			const pieceFlags = (small ? SHAPE_SMALL_CAPS : 0) | (p === pieces.length - 1 ? flags : flags & ~SHAPE_HYPHEN)
+		for (const [p, { from, to, flags: capsFlags, scale }] of pieces.entries()) {
+			const pieceFlags = capsFlags | (p === pieces.length - 1 ? flags : flags & ~SHAPE_HYPHEN)
 			const pending = fonts.prepare(text, from, to, request, pieceFlags)
 
 			if (pending !== undefined) await pending
 
 			const shaped = fonts.shape(text, from, to, request, { level, flags: pieceFlags })
-			const size = small ? style.size * SMALL_CAPS_SCALE : style.size
+			const size = style.size * scale
 
 			for (const run of shaped.runs) {
 				for (let index = 0; index < run.glyphs.length; index++) {
-					const cluster = (run.clusters[index] ?? 0) + (from - start)
+					const cluster = (run.clusters[index] ?? 0) + from
 					const width = ((run.advances[index] ?? 0) * size) / 1000
 
 					placed.push({ run, index, size, x, width, cluster })

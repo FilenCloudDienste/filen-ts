@@ -11,7 +11,9 @@ import {
 	elementEffectsBounds,
 	elementEffectsSpan,
 	isOuterEffect,
+	paintedBox,
 	paintOuterEffects,
+	STROKE_SLACK,
 	type ItemRange,
 	type UndrawnEffect
 } from "../../core/drawingml/canvasEffects"
@@ -101,13 +103,14 @@ function slideOffset(matrix: Matrix, dx: number, dy: number): [number, number] {
 }
 
 // Draws what a layer's outer effects add under it (paintOuterEffects): `paint` draws the layer under an extra slide-px
-// matrix. A shadow's offset is in the layer's drawing space (`matrix` takes it to the slide), as the SVG compositor
-// filters the drawing; a reflection mirrors the layer about its bottom edge (`bottom`, slide y).
+// matrix, as `silhouettes` where only its shadow lands. A shadow's offset is in the layer's drawing space (`matrix`
+// takes it to the slide), as the SVG compositor filters the drawing; a reflection mirrors the layer about its bottom
+// edge (`bottom`, slide y).
 function paintEffects(
 	ctx: Canvas2DLike<RasterImage>,
 	effects: RenderEffects,
 	scale: number,
-	paint: (extra: Matrix) => void,
+	paint: (extra: Matrix, silhouettes: boolean) => void,
 	undrawn: Map<UndrawnEffect, number>,
 	bottom: number,
 	away: number,
@@ -126,11 +129,11 @@ function paintEffects(
 			away: () => away * scale
 		},
 		{
-			away: () => paint([1, 0, 0, 1, -away, 0]),
+			away: () => paint([1, 0, 0, 1, -away, 0], true),
 			mirrored: (distance, alpha) => {
 				ctx.save()
 				ctx.globalAlpha *= alpha
-				paint([1, 0, 0, -1, 0, 2 * bottom + distance])
+				paint([1, 0, 0, -1, 0, 2 * bottom + distance], false)
 				ctx.restore()
 			}
 		},
@@ -169,7 +172,7 @@ export function paintSlideCanvas(
 				ctx,
 				effects,
 				scale,
-				extra => paint(extra, layer.effectsOnText === true),
+				(extra, silhouettes) => paint(extra, layer.effectsOnText === true, layer.drawing, silhouettes),
 				undrawn,
 				layerBottom(layer),
 				away,
@@ -183,16 +186,17 @@ export function paintSlideCanvas(
 }
 
 // Paints a layer under `base` (slide px → device px) and an `extra` slide-px matrix: its drawing (or `drawing` in its
-// place), and its text when `text`. The effects are the drawing's, or its text's when the shape draws no fill or line
-// (effectsOnText).
+// place; its items' silhouettes for a copy whose shadow alone lands), and its text when `text`. The effects are the
+// drawing's, or its text's when the shape draws no fill or line (effectsOnText); a text clip moves with a far-off copy and
+// cuts the shadow it casts, so a clipped text casts none.
 function layerPainter(
 	ctx: Canvas2DLike<RasterImage>,
 	layer: EffectsLayer,
 	base: Matrix,
 	images: CanvasPaintContext<RasterImage>
-): (extra: Matrix, text?: boolean, drawing?: DrawingData) => void {
-	return (extra, text = true, drawing = layer.drawing) => {
-		paintDrawingCanvas(ctx, drawing, multiply(base, multiply(extra, layer.matrix)), images)
+): (extra: Matrix, text?: boolean, drawing?: DrawingData, silhouettes?: boolean) => void {
+	return (extra, text = true, drawing = layer.drawing, silhouettes = false) => {
+		paintDrawingCanvas(ctx, drawing, multiply(base, multiply(extra, layer.matrix)), images, { silhouettes })
 
 		if (text && layer.text !== undefined) {
 			const matrix = multiply(base, multiply(extra, layer.textMatrix ?? layer.matrix))
@@ -262,12 +266,10 @@ function grown(box: Box, by: number): Box {
 
 // How far a canvas blur of `radius` reaches: shadowBlur is a Gaussian of deviation radius / 2, three deviations out.
 const BLUR_REACH = 1.5
-// Strokes, caps and arrowheads past a drawing's box (slide px).
-const STROKE_SLACK = 4
 
-// What a layer covers (slide px): its drawing, and its text where its effects are drawn on it.
+// What a layer covers (slide px): what its drawing paints, and its text where its effects are drawn on it.
 function layerBox(layer: EffectsLayer): Box {
-	const drawing = mappedBox(layer.matrix, layer.drawing.width, layer.drawing.height)
+	const drawing = nestedBox(layer, paintedBox(layer.drawing))
 	const text = layer.text
 
 	return grown(
@@ -408,7 +410,16 @@ export async function rasterizeLayerEffects(
 		if (effects.length > 0) {
 			const plain = layer.drawing.shadows.length > 0 ? { ...layer.drawing, shadows: [] } : layer.drawing
 
-			paintEffects(ctx, effects, scale, extra => paint(extra, onText, plain), new Map(), layerBottom(layer), away, layer.matrix)
+			paintEffects(
+				ctx,
+				effects,
+				scale,
+				(extra, silhouettes) => paint(extra, onText, plain, silhouettes),
+				new Map(),
+				layerBottom(layer),
+				away,
+				layer.matrix
+			)
 		}
 
 		if (carried !== null) paint([1, 0, 0, 1, -away, 0], false, carried)

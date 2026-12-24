@@ -1016,7 +1016,13 @@ class ShapeWalker {
 		const text =
 			parsed === undefined
 				? list.text({ kind: "story", body, story: hosted ?? context.story?.(content) ?? content })
-				: list.text({ kind: "body", body, paragraphs: parsed.paragraphs, ...(warp === undefined ? {} : { warp }) })
+				: list.text({
+						kind: "body",
+						// The painters turn a body by its rotation, which the item's matrix carries already but for a txXfrm box.
+						body: textXfrm === undefined && body.rotation !== 0 ? { ...body, rotation: 0 } : body,
+						paragraphs: parsed.paragraphs,
+						...(warp === undefined ? {} : { warp })
+					})
 
 		if (
 			warp !== undefined &&

@@ -1,12 +1,15 @@
 import { ByteWriter } from "../pdfwrite/bytes"
 import { ContentBuilder, type Matrix } from "../pdfwrite/content"
 import type { PdfFontFaceRequest, PdfFontSet, PdfShapedText } from "../pdfwrite/fonts/fontSet"
+import { smallCapsPieces, type CapsPiece } from "../pdfwrite/fonts/smallCaps"
 import type { PdfGradient } from "../pdfwrite/shading"
 import type { PdfImageData } from "../pdfwrite/images"
 import type { PdfImage, PdfPage } from "../pdfwrite/page"
 import type { PdfImageSource, PlacedSize } from "../pdfwrite/writer"
+import { hasRightToLeft } from "../text/bidi"
 import type { ItemRange } from "./canvasEffects"
-import { closedCommands, commandBounds, compoundMask, type CompoundMask } from "./compoundLine"
+import { addedClip, clipSetOf, type ClipSet } from "./clipSet"
+import { closedCommands, commandBounds, compoundMask, openLineSide, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
 import {
 	ITEM_FILL_MODIFIER_MASK,
@@ -73,8 +76,8 @@ export type PdfDrawingData = Omit<DrawingData, "shadows" | "textFonts" | "runFon
 export interface PdfDrawingContext {
 	readonly page: PdfPage
 	readonly fonts: PdfFontSet
-	// The picture of a drawing image as drawn (recoloured: see pictureSource), written once per export (undefined:
-	// it does not draw). `size` is where it is about to be drawn (PdfImageSource.size), for pictureSource.
+	// The picture of a drawing image as drawn (recoloured, and grey where `gray` is: see pictureSource), written once
+	// per export (undefined: it does not draw). `size` is where it is about to be drawn (PdfImageSource.size), for pictureSource.
 	image(image: DrawingImage, size?: PlacedSize): Promise<PdfImage | undefined>
 	// The family text without a typeface of its own is drawn in.
 	readonly defaultFamily: string
@@ -82,31 +85,44 @@ export interface PdfDrawingContext {
 	readonly gray?: boolean
 }
 
-// A picture's dedupe key: its part (or other key) plus the recolouring it is drawn with.
-export function pictureKey(image: DrawingImage, key: string): string {
-	if (!recolors(image)) return key
+// A picture's dedupe key: its part (or other key) plus the recolouring it is drawn with (`gray` as pictureSource takes
+// it).
+export function pictureKey(image: DrawingImage, key: string, gray: boolean = false): string {
+	const base = gray ? `${key}|gray` : key
 
-	return `${key}|${image.grayscale ? 1 : 0}|${String(image.biLevel)}|${String(image.brightness)}|${String(image.contrast)}|${String(image.duotone)}|${String(image.colorChange)}`
+	if (!recolors(image)) return base
+
+	return `${base}|${image.grayscale ? 1 : 0}|${String(image.biLevel)}|${String(image.brightness)}|${String(image.contrast)}|${String(image.duotone)}|${String(image.colorChange)}`
 }
 
 // The image source for a drawing image's bytes: recoloured as the screen draws it (decoded, then written as pixels),
-// at most the pixels its drawn `size` needs.
-export function pictureSource(image: DrawingImage, data: PdfImageData, key: string | undefined, size?: PlacedSize): PdfImageSource {
+// at most the pixels its drawn `size` needs. `gray` turns what that gives to its grey (a sheet printed in black and
+// white).
+export function pictureSource(
+	image: DrawingImage,
+	data: PdfImageData,
+	key: string | undefined,
+	size?: PlacedSize,
+	gray: boolean = false
+): PdfImageSource {
 	const sized = size === undefined ? {} : { size }
+	const recolored = recolors(image)
 
-	if (!recolors(image)) return key === undefined ? { data, ...sized } : { data, key, ...sized }
+	if (!recolored && !gray) return key === undefined ? { data, ...sized } : { data, key, ...sized }
 
 	return {
 		data,
-		...(key === undefined ? {} : { key: pictureKey(image, key) }),
+		...(key === undefined ? {} : { key: pictureKey(image, key, gray) }),
 		...sized,
-		transform: rgba => recolorPixels(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), image)
+		transform: rgba => {
+			if (recolored) recolorPixels(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), image)
+			if (gray) grayPixels(rgba)
+		}
 	}
 }
 
 const MAX_ITEMS = 200_000
 const MAX_RUNS = 50_000
-const MAX_CLIP_CHAIN = 1024
 // Synthetic italic: the slant of a face drawn in place of an italic one.
 const FAUX_ITALIC = 0.21
 
@@ -120,13 +136,26 @@ export function grayRgba(color: number): number {
 	return rgbaFrom(y, y, y, color & 255)
 }
 
+// Straight RGBA turned to its grey in place, as grayRgba turns a colour.
+export function grayPixels(rgba: Uint8Array): void {
+	for (let k = 0; k + 3 < rgba.length; k += 4) {
+		const y = Math.round(0.213 * (rgba[k] ?? 0) + 0.715 * (rgba[k + 1] ?? 0) + 0.072 * (rgba[k + 2] ?? 0))
+
+		rgba[k] = y
+		rgba[k + 1] = y
+		rgba[k + 2] = y
+	}
+}
+
 function identity(m: Matrix): boolean {
 	return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0
 }
 
 class DrawingPainter {
 	private readonly runs: RunBudget = { left: MAX_RUNS }
-	private readonly chains = new Map<number, readonly number[] | undefined>()
+	private readonly clipSets = new Map<number, ClipSet | undefined>()
+	// Whether a run's lower case is drawn as smaller capitals, by run.
+	private readonly smallCaps = new WeakMap<TextRun, boolean>()
 
 	private readonly data: PdfDrawingData
 	private readonly context: PdfDrawingContext
@@ -176,12 +205,12 @@ class DrawingPainter {
 
 				if ((flags & ItemFlag.HIDDEN) !== 0) continue
 
-				const chain = this.clipChain(itemClips === null ? -1 : index(itemClips[item]))
+				const clips = this.clipSet(itemClips === null ? -1 : index(itemClips[item]))
 
 				// A malformed clip hides the item rather than showing what it would have clipped away.
-				if (chain === undefined) continue
+				if (clips === undefined) continue
 
-				await this.item(item, flags, chain)
+				await this.item(item, flags, clips)
 			}
 		} finally {
 			page.restoreState()
@@ -194,48 +223,24 @@ class DrawingPainter {
 		return Array.isArray(this.data.clips) ? this.data.clips : []
 	}
 
-	// A clip and its parents, outermost first; [] for none, undefined when malformed.
-	private clipChain(clipIndex: number): readonly number[] | undefined {
-		if (clipIndex < 0) return []
+	private clipSet(clipIndex: number): ClipSet | undefined {
+		if (this.clipSets.has(clipIndex)) return this.clipSets.get(clipIndex)
 
-		if (this.chains.has(clipIndex)) return this.chains.get(clipIndex)
+		const result = clipSetOf(this.clips(), clipIndex)
 
-		const clips = this.clips()
-		const chain: number[] = []
-		let at = clipIndex
-		let result: readonly number[] | undefined = undefined
-
-		while (at >= 0 && chain.length <= MAX_CLIP_CHAIN) {
-			const clip = clips[at]
-
-			if (clip === undefined || clip === null) break
-
-			chain.push(at)
-
-			const parent = index(clip.parent)
-
-			if (parent < 0) {
-				result = chain.reverse()
-				break
-			}
-
-			if (parent >= at) break
-
-			at = parent
-		}
-
-		this.chains.set(clipIndex, result)
+		this.clipSets.set(clipIndex, result)
 
 		return result
 	}
 
-	// Intersects the clip with clip `clipIndex` (in drawing space): its shapes unioned; a boolean region as its
-	// added clips' areas, the subtracted ones cut out even-odd (exact where they lie inside what is added and apart).
-	private applyClip(clipIndex: number): number {
+	// Intersects the clip with one clip of a set (in drawing space): its shapes unioned. A boolean region is its added
+	// clips' areas with the subtracted ones cut out even-odd (exact where they lie inside what is added and apart); one
+	// that adds a single clip, itself in the set, cuts each subtracted area out of the plane.
+	private applyClip(clipIndex: number): void {
 		const clip = this.clips()[clipIndex]
 		const page = this.page
 
-		if (clip === undefined) return 1
+		if (clip === undefined) return
 
 		let any = false
 		const shape = (m: ArrayLike<number>, first: number, count: number, coord: number): void => {
@@ -244,38 +249,54 @@ class DrawingPainter {
 			page.pathCommands(this.data.commands, this.data.coords, index(first), count, index(coord), matrixOf(m))
 			any = true
 		}
+		const shapes = (from: DrawingClip): void => {
+			shape(from.matrix, from.firstCommand, from.commandCount, from.firstCoord)
 
-		if (clip.add !== undefined) {
-			for (const member of [...clip.add, ...(clip.subtract ?? [])]) {
-				const other = this.clips()[member]
+			for (const extra of from.shapes ?? []) shape(extra.matrix, extra.firstCommand, extra.commandCount, extra.firstCoord)
+		}
+
+		if (addedClip(clip) !== undefined) {
+			const size = Math.max(clamp(this.data.width, 0, MAX_COORD, 0), clamp(this.data.height, 0, MAX_COORD, 0), 1) * 64
+
+			for (const member of clip.subtract ?? []) {
+				const other = member < clipIndex ? this.clips()[member] : undefined
 
 				if (other === undefined || other.add !== undefined) continue
 
-				shape(other.matrix, other.firstCommand, other.commandCount, other.firstCoord)
-
-				for (const extra of other.shapes ?? []) shape(extra.matrix, extra.firstCommand, extra.commandCount, extra.firstCoord)
+				page.rect(-size, -size, size * 2, size * 2)
+				shapes(other)
+				page.clip(true)
 			}
 
-			if (!any) page.rect(0, 0, 0, 0)
-
-			page.clip((clip.subtract?.length ?? 0) > 0)
-		} else {
-			shape(clip.matrix, clip.firstCommand, clip.commandCount, clip.firstCoord)
-
-			for (const extra of clip.shapes ?? []) shape(extra.matrix, extra.firstCommand, extra.commandCount, extra.firstCoord)
-
-			// A clip without commands hides everything it clips.
-			if (!any) page.rect(0, 0, 0, 0)
-
-			page.clip(clip.evenOdd && (clip.shapes?.length ?? 0) === 0)
+			return
 		}
 
-		return clip.opacity ?? 1
+		if (clip.add !== undefined) {
+			const members = (list: readonly number[]): void => {
+				for (const member of list) {
+					const other = this.clips()[member]
+
+					if (other !== undefined && other.add === undefined) shapes(other)
+				}
+			}
+
+			members(clip.add)
+
+			// Cut out of nothing, the subtracted shapes would show themselves.
+			if (any) members(clip.subtract ?? [])
+		} else {
+			shapes(clip)
+		}
+
+		// A clip without commands hides everything it clips.
+		if (!any) page.rect(0, 0, 0, 0)
+
+		page.clip(clip.add !== undefined ? (clip.subtract?.length ?? 0) > 0 : clip.evenOdd && (clip.shapes?.length ?? 0) === 0)
 	}
 
 	// --- Items ---
 
-	private async item(item: number, flags: number, chain: readonly number[]): Promise<void> {
+	private async item(item: number, flags: number, { clips, opacity }: ClipSet): Promise<void> {
 		const data = this.data
 		const page = this.page
 		const i = item * ITEM_INTS
@@ -285,9 +306,7 @@ class DrawingPainter {
 		page.saveState()
 
 		try {
-			let opacity = 1
-
-			for (const clip of chain) opacity *= this.applyClip(clip)
+			for (const clip of clips) this.applyClip(clip)
 
 			const blend = flags & ItemFlag.BLEND_MASK
 
@@ -360,6 +379,11 @@ class DrawingPainter {
 		return ((color & 0xffffff00) | Math.round((color & 255) * opacity)) >>> 0
 	}
 
+	// A mesh's corner colours as drawn.
+	private meshColors(colors: Uint32Array, opacity: number): Uint32Array {
+		return opacity >= 1 && this.context.gray !== true ? colors : colors.map(color => this.alpha(this.color(color), opacity))
+	}
+
 	private async pathItem(i: number, f: number, flags: number, opacity: number): Promise<void> {
 		const ints = this.data.itemInts
 		const page = this.page
@@ -375,9 +399,7 @@ class DrawingPainter {
 			if (solid === undefined && paint.kind === "shaded") {
 				// A plain mesh's outline is its triangles (a 3D scene's, a gradient triangle's), which the shading paints
 				// exactly: no clip path is written. One the writer refuses fills the outline in its mean colour.
-				const colors = opacity >= 1 ? paint.colors : paint.colors.map(color => this.alpha(color >>> 0, opacity))
-
-				if (!(await page.mesh({ points: paint.points, colors })) && this.hasPath(i)) {
+				if (!(await page.mesh({ points: paint.points, colors: this.meshColors(paint.colors, opacity) })) && this.hasPath(i)) {
 					page.fillColor(this.alpha(this.color(averageShade(paint.colors)), opacity))
 					this.path(i)
 					page.fill(evenOdd)
@@ -494,10 +516,8 @@ class DrawingPainter {
 				break
 			}
 			case "shaded": {
-				const colors = opacity >= 1 ? paint.colors : paint.colors.map(color => this.alpha(color >>> 0, opacity))
-
 				// A mesh the writer refuses (bounds that are no page geometry) shows its mean colour.
-				if (!(await page.mesh({ points: paint.points, colors })))
+				if (!(await page.mesh({ points: paint.points, colors: this.meshColors(paint.colors, opacity) })))
 					page.fillColor(this.alpha(this.color(averageShade(paint.colors)), opacity))
 						.rect(x, y, width, height)
 						.fill()
@@ -658,11 +678,24 @@ class DrawingPainter {
 		strokes(mask.outer)
 
 		if (mask.inner !== null) {
+			const side = openLineSide(commands, coords, first, count, coord, mask.pen)
+			const interior = (): void => {
+				if (side === undefined) {
+					outline()
+
+					return
+				}
+
+				const [x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = side
+
+				content.moveTo(x0, y0).lineTo(x1, y1).lineTo(x2, y2).lineTo(x3, y3).closePath()
+			}
+
 			content.saveState()
-			outline()
+			interior()
 			content.clip(evenOdd)
 			content.op("0 g")
-			outline()
+			interior()
 			content.fill(evenOdd)
 			strokes(mask.inner)
 			content.restoreState()
@@ -804,21 +837,33 @@ class DrawingPainter {
 		return fonts.shape(text, 0, text.length, request, { level: rtl ? 1 : 0, flags: 0, bidi: true })
 	}
 
-	// Draws shaped text with its pen at (x, y) on the baseline; the width drawn, px.
-	private show(
-		shaped: PdfShapedText,
-		text: string,
-		run: TextRun,
-		x: number,
-		y: number,
-		size: number,
-		opacity: number,
-		color?: number
-	): number {
+	// The pieces a body run's text (whitespace controls as spaces) is shaped in: one, or its small capitals apart. A run
+	// with right-to-left text stays whole, as its pieces do not follow each other left to right.
+	private capsPieces(text: string, run: TextRun): readonly CapsPiece[] {
+		let split = this.smallCaps.get(run)
+
+		if (split === undefined) {
+			split = run.caps === "small" && !hasRightToLeft(run.text, 0, run.text.length)
+			this.smallCaps.set(run, split)
+		}
+
+		return split ? smallCapsPieces(text, 0, text.length) : [{ from: 0, to: text.length, flags: 0, scale: 1 }]
+	}
+
+	// A body run's text (whitespace controls as spaces) shaped in its pieces, their faces loaded by prepare().
+	private shapeBody(text: string, run: TextRun, rtl: boolean): ShapedPiece[] {
+		const request = this.request(run)
+
+		return this.capsPieces(text, run).map(({ from, to, flags, scale }) => ({
+			shaped: this.context.fonts.shape(text, from, to, request, { level: rtl ? 1 : 0, flags, bidi: true }),
+			text: text.slice(from, to),
+			scale
+		}))
+	}
+
+	// Draws text shaped in pieces, set one after another, with its pen at (x, y) on the baseline.
+	private show(pieces: readonly ShapedPiece[], run: TextRun, x: number, y: number, size: number, opacity: number, color?: number): void {
 		const page = this.page
-		const letter = clamp(run.spacing, -100, 100, 0) * PX_PER_PT
-		const natural = (shaped.width * size) / 1000 + letter * text.length
-		const faux = shaped.runs[0]
 		const fill = this.alpha(this.color(color ?? run.color >>> 0), opacity)
 		// The glyph outline (a:rPr a:ln), its width scaled with the run's size as drawn.
 		const outline = typeof run.outline === "object" && run.outline !== null ? run.outline : undefined
@@ -826,26 +871,38 @@ class DrawingPainter {
 		const filled = (fill & 255) !== 0
 		const stroked = outline !== undefined && (stroke & 255) !== 0
 
-		if ((!filled && !stroked) || shaped.runs.length === 0) return natural
+		if ((!filled && !stroked) || pieces.every(({ shaped }) => shaped.runs.length === 0)) return
 
-		page.text(shaped.runs, {
-			x,
-			y,
-			size,
-			color: fill,
-			text,
-			...(letter !== 0 && { letterSpacing: letter }),
-			...(faux?.fauxItalic === true && { transform: [1, 0, -FAUX_ITALIC, 1] }),
-			...(stroked
-				? {
-						render: filled ? "fillStroke" : "stroke",
-						strokeColor: stroke,
-						strokeWidth: Math.max(0.1, (clamp(outline.width, 0, 100, 0.75) * size) / clamp(run.size, 1, 1000, 11))
-					}
-				: faux?.fauxBold === true && { render: "fillStroke", strokeWidth: size / 30 })
-		})
+		const letter = letterSpacing(run)
+		let natural = 0
 
-		if (!filled) return natural
+		for (const piece of pieces) {
+			const { runs } = piece.shaped
+			const faux = runs[0]
+			const pieceSize = size * piece.scale
+
+			if (runs.length > 0)
+				page.text(runs, {
+					x: x + natural,
+					y,
+					size: pieceSize,
+					color: fill,
+					text: piece.text,
+					...(letter !== 0 && { letterSpacing: letter }),
+					...(faux?.fauxItalic === true && { transform: [1, 0, -FAUX_ITALIC, 1] }),
+					...(stroked
+						? {
+								render: filled ? "fillStroke" : "stroke",
+								strokeColor: stroke,
+								strokeWidth: Math.max(0.1, (clamp(outline.width, 0, 100, 0.75) * size) / clamp(run.size, 1, 1000, 11))
+							}
+						: faux?.fauxBold === true && { render: "fillStroke", strokeWidth: pieceSize / 30 })
+				})
+
+			natural += pieceWidth(piece, size, letter)
+		}
+
+		if (!filled) return
 
 		const thickness = Math.max(0.5, size / 14)
 
@@ -864,8 +921,6 @@ class DrawingPainter {
 
 			if (run.strike === "dblStrike") page.rect(x, y - size * 0.3 - thickness * 2, natural, thickness).fill()
 		}
-
-		return natural
 	}
 
 	private async textItem(i: number, f: number, opacity: number): Promise<void> {
@@ -921,7 +976,7 @@ class DrawingPainter {
 				const width = (shaped.width * size) / 1000
 				const at = (positions[k] ?? 0) - (text.anchor === "middle" ? width / 2 : text.anchor === "end" ? width : 0)
 
-				this.show(shaped, character, run, at, 0, size, opacity, color)
+				this.show([{ shaped, text: character, scale: 1 }], run, at, 0, size, opacity, color)
 			}
 
 			return
@@ -931,8 +986,7 @@ class DrawingPainter {
 		const width = (shaped.width * size) / 1000
 
 		this.show(
-			shaped,
-			run.text,
+			[{ shaped, text: run.text, scale: 1 }],
 			run,
 			text.anchor === "middle" ? -width / 2 : text.anchor === "end" ? -width : 0,
 			0,
@@ -1000,7 +1054,7 @@ class DrawingPainter {
 			const lineWidth = (shaped.width * size) / 1000
 			const x = text.align === "middle" ? width / 2 - lineWidth / 2 : text.align === "end" ? width - lineWidth : 0
 
-			this.show(shaped, line, run, x, top + k * lineHeight + ascent, size, opacity, color)
+			this.show([{ shaped, text: line, scale: 1 }], run, x, top + k * lineHeight + ascent, size, opacity, color)
 		}
 
 		page.restoreState()
@@ -1010,7 +1064,6 @@ class DrawingPainter {
 	// and its vertical direction).
 	private async bodyItem(text: Extract<DrawingText, { kind: "body" }>, f: number, opacity: number): Promise<void> {
 		const body = text.body
-		const fonts = this.context.fonts
 
 		if (typeof body !== "object" || body === null || !Array.isArray(text.paragraphs)) return
 
@@ -1043,13 +1096,12 @@ class DrawingPainter {
 		}
 
 		const measure = (value: string, run: TextRun, px: number): number => {
-			const shown = spaced(value)
-			const letter = clamp(run.spacing, -100, 100, 0) * PX_PER_PT
+			const letter = letterSpacing(run)
+			let width = 0
 
-			return (
-				(fonts.shape(shown, 0, shown.length, this.request(run), { level: 0, flags: 0, bidi: true }).width * px) / 1000 +
-				letter * shown.length
-			)
+			for (const piece of this.shapeBody(spaced(value), run, false)) width += pieceWidth(piece, px, letter)
+
+			return width
 		}
 		const box = this.box(f)
 		const warped = warpedBody(body, text.paragraphs, text.warp, box, this.runs, measure)
@@ -1077,29 +1129,49 @@ class DrawingPainter {
 			page.rect(left, top, right - left, bottom - top).clip()
 		}
 
-		for (const { line, baseline, pieces } of lines) {
+		for (const { baseline, pieces } of lines) {
 			for (const piece of pieces) {
 				const run = piece.run
 				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
-				const shaped = await this.shape(piece.text, run, line.paragraph.rtl)
+				const shown = spaced(piece.text)
 
-				this.show(shaped, piece.text, run, piece.x, baseline - raise, runPx(run, scale), opacity)
+				await this.prepare(shown, run)
+				this.show(this.shapeBody(shown, run, piece.rtl === true), run, piece.x, baseline - raise, runPx(run, scale), opacity)
 			}
 		}
 
 		page.restoreState()
 	}
 
-	// Loads the faces `raw` needs in `run`'s font.
+	// Loads the faces `raw` needs in a body run's font.
 	private async prepare(raw: string, run: TextRun): Promise<void> {
 		const text = spaced(raw)
 
 		if (text === "") return
 
-		const pending = this.context.fonts.prepare(text, 0, text.length, this.request(run))
+		for (const { from, to, flags } of this.capsPieces(text, run)) {
+			const pending = this.context.fonts.prepare(text, from, to, this.request(run), flags)
 
-		if (pending !== undefined) await pending
+			if (pending !== undefined) await pending
+		}
 	}
+}
+
+// A stretch of a run's text and its glyphs, drawn at `scale` of the run's size.
+interface ShapedPiece {
+	readonly shaped: PdfShapedText
+	readonly text: string
+	readonly scale: number
+}
+
+// A piece's width in px at the run's size `px`, `letter` px of letter spacing included.
+function pieceWidth(piece: ShapedPiece, px: number, letter: number): number {
+	return (piece.shaped.width * px * piece.scale) / 1000 + letter * piece.text.length
+}
+
+// A run's letter spacing, px.
+function letterSpacing(run: TextRun): number {
+	return clamp(run.spacing, -100, 100, 0) * PX_PER_PT
 }
 
 // Whitespace controls show as spaces, as SVG text with xml:space="preserve" shows them.

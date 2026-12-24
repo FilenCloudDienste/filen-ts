@@ -27,7 +27,7 @@ function data(list: DrawingList): PdfDrawingData {
 	}
 }
 
-async function painted(colors: Uint32Array, ramp: boolean, copies = 1, points: Float32Array = POINTS): Promise<string> {
+async function painted(colors: Uint32Array, ramp: boolean, copies = 1, points: Float32Array = POINTS, gray = false): Promise<string> {
 	const list = new DrawingList()
 
 	list.width = 100
@@ -60,7 +60,7 @@ async function painted(colors: Uint32Array, ramp: boolean, copies = 1, points: F
 	const page = writer.beginPage(200, 200)
 
 	await paintDrawingPdf(
-		{ page, fonts, image: () => Promise.resolve(undefined), defaultFamily: "Calibri" },
+		{ page, fonts, image: () => Promise.resolve(undefined), defaultFamily: "Calibri", gray },
 		data(list),
 		[1, 0, 0, 1, 0, 0]
 	)
@@ -113,6 +113,20 @@ describe("Gouraud meshes in PDF", () => {
 		expect(text).toMatch(/\/BitsPerFlag 8/)
 		expect(text).toMatch(/\/Sh\d+ sh/)
 		expect(text).not.toMatch(/W n/)
+	})
+
+	it("paints a black-and-white drawing's mesh in the greys of its colours", async () => {
+		const text = await painted(COLORS, false, 1, POINTS, true)
+		const start = text.indexOf("stream\n", text.indexOf("/ShadingType 4")) + "stream\n".length
+		const bytes = Buffer.from(text.slice(start, start + 6 * 7), "latin1")
+		const corner = (index: number): number[] => Array.from(bytes.subarray(index * 7 + 4, index * 7 + 7))
+
+		expect([0, 1, 2, 3].map(corner)).toEqual([
+			[54, 54, 54],
+			[182, 182, 182],
+			[18, 18, 18],
+			[128, 128, 128]
+		])
 	})
 
 	it("applies a mesh's own transparency through its graphics state", async () => {

@@ -1,9 +1,23 @@
 import { describe, expect, it } from "vitest"
 import { drawingTheme, type DrawingTheme } from "../core/drawingml/color"
-import { DrawingList, ItemFlag, ItemFloat, ItemInt, ItemKind, rgba, rgbaAlpha, rgbaHex, type Paint } from "../core/drawingml/displayList"
+import {
+	DrawingList,
+	IDENTITY,
+	ItemFlag,
+	ItemFloat,
+	ItemInt,
+	ItemKind,
+	rgba,
+	rgbaAlpha,
+	rgbaHex,
+	type Paint
+} from "../core/drawingml/displayList"
+import { paintDrawingCanvas } from "../core/drawingml/canvas"
+import { drawingDataOf } from "../core/drawingml/data"
 import { convertGraphic, type ShapeContext } from "../core/drawingml/shape"
 import { convertSmartArt } from "../core/drawingml/smartart"
 import { parseXml, type XmlDocument } from "../core/xml/index"
+import { RecordingCanvas } from "./presentationCanvasRecorder"
 
 const NS = [
 	'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
@@ -596,6 +610,53 @@ describe("bodyPr rot and upright", () => {
 		expect(textItem(textShape(' flipV="1"', "rect", '<wps:bodyPr upright="1"/>')).turn).toBeCloseTo(0, 3)
 		// Upright plus its own rot turns by rot from the page.
 		expect(textItem(textShape(' rot="2700000"', "rect", '<wps:bodyPr upright="1" rot="1800000"/>')).turn).toBeCloseTo(30, 3)
+	})
+})
+
+describe("bodyPr rot of text the painters lay out", () => {
+	// How far the painted text is turned, degrees.
+	function paintedTurn(list: DrawingList): number {
+		const canvas = new RecordingCanvas()
+
+		paintDrawingCanvas(canvas, drawingDataOf(list), IDENTITY, { image: () => undefined })
+
+		const [a = 0, b = 0] = canvas.ops("fillText")[0]?.transform ?? []
+
+		return Math.round((Math.atan2(b, a) * 180) / Math.PI) + 0
+	}
+
+	function turned(xfrm: string, bodyPr: string): number {
+		return paintedTurn(
+			graphic(
+				`<dsp:sp><dsp:spPr><a:xfrm${xfrm}><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr>` +
+					`<dsp:txBody><a:bodyPr ${bodyPr}/><a:p><a:r><a:t>Hi</a:t></a:r></a:p></dsp:txBody></dsp:sp>`
+			).list
+		)
+	}
+
+	it("turns the text once", () => {
+		expect(turned("", "")).toBe(0)
+		expect(turned("", 'rot="5400000"')).toBe(90)
+		expect(turned("", 'rot="-2700000"')).toBe(-45)
+		// Turned back on a vertically flipped shape.
+		expect(turned(' flipV="1"', 'rot="10800000"')).toBe(0)
+		expect(turned(' rot="2700000"', 'upright="1" rot="1800000"')).toBe(30)
+	})
+
+	it("adds the turn of vertical text to it", () => {
+		expect(turned("", 'vert="vert"')).toBe(90)
+		expect(turned("", 'rot="-5400000" vert="vert"')).toBe(0)
+		expect(turned("", 'rot="2700000" vert="vert270"')).toBe(-45)
+	})
+
+	it("turns text in a dsp:txXfrm box once", () => {
+		const document = xml(
+			`<dsp:drawing ${NS}><dsp:spTree><dsp:grpSpPr/><dsp:sp modelId="{1}"><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr>` +
+				'<dsp:txBody><a:bodyPr rot="5400000"/><a:p><a:r><a:t>Hi</a:t></a:r></a:p></dsp:txBody>' +
+				'<dsp:txXfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>'
+		)
+
+		expect(paintedTurn(convertSmartArt(context(), document, 100 * EMU, 50 * EMU)?.list ?? new DrawingList())).toBe(90)
 	})
 })
 

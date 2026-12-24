@@ -89,7 +89,7 @@ export interface MaskStroke {
 
 // How every painter draws a compound or inset outline: the full pen (dashed as the line is) shown only where the
 // mask keeps it. `outer` strokes go down in order over the whole path; `inner`, for bands that differ on the two
-// sides, then go down clipped to the path's interior after clearing it.
+// sides, then go down clipped to the path's interior (a straight line's openLineSide) after clearing it.
 export interface CompoundMask {
 	readonly pen: number
 	readonly outer: readonly MaskStroke[]
@@ -127,6 +127,35 @@ export function closedCommands(commands: ArrayLike<number>, first: number, count
 	for (let k = first + 1; k < end; k++) if (commands[k] === PathCommand.MOVE && commands[k - 1] !== PathCommand.CLOSE) return false
 
 	return true
+}
+
+// What a straight line (exactly one move and one line) has for an interior: the four corners [x, y, ...] of the strip
+// along its right-hand side (y down), as a clockwise outline's interior lies, one edge on the line, `pen` deep and as
+// far past both ends. Undefined for any other path. Open paths of more points (bent connectors, arcs) are not covered:
+// their interior stays the area between them and the line closing them.
+export function openLineSide(
+	commands: ArrayLike<number>,
+	coords: ArrayLike<number>,
+	firstCommand: number,
+	commandCount: number,
+	firstCoord: number,
+	pen: number
+): readonly number[] | undefined {
+	if (commandCount !== 2 || firstCommand < 0 || firstCoord < 0) return undefined
+	if (commands[firstCommand] !== PathCommand.MOVE || commands[firstCommand + 1] !== PathCommand.LINE) return undefined
+
+	const x0 = coords[firstCoord] ?? Number.NaN
+	const y0 = coords[firstCoord + 1] ?? Number.NaN
+	const x1 = coords[firstCoord + 2] ?? Number.NaN
+	const y1 = coords[firstCoord + 3] ?? Number.NaN
+	const length = Math.hypot(x1 - x0, y1 - y0)
+
+	if (!(length > 0 && Number.isFinite(length))) return undefined
+
+	const dx = ((x1 - x0) / length) * pen
+	const dy = ((y1 - y0) / length) * pen
+
+	return [x0 - dx, y0 - dy, x1 + dx, y1 + dy, x1 + dx - dy, y1 + dy + dx, x0 - dx - dy, y0 - dy + dx]
 }
 
 // The bounds [minX, minY, maxX, maxY] of a command range's points and control points (which hold its curves);

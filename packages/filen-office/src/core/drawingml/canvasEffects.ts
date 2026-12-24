@@ -1,6 +1,16 @@
 import type { Canvas2DLike } from "./canvas"
 import type { DrawingData } from "./data"
-import { ITEM_FLOATS, ITEM_INTS, ItemFlag, ItemFloat, ItemInt, ItemKind, PATH_COMMAND_COORDS, type ElementEffects } from "./displayList"
+import {
+	ITEM_FLOATS,
+	ITEM_INTS,
+	ItemFlag,
+	ItemFloat,
+	ItemInt,
+	ItemKind,
+	PATH_COMMAND_COORDS,
+	PathCommand,
+	type ElementEffects
+} from "./displayList"
 import type { ShapeEffect } from "./fill"
 import { index, MAX_COORD } from "./paintShared"
 
@@ -19,8 +29,8 @@ const MAX_EXTENT = 4096
 
 // How far a canvas blur of `radius` reaches: shadowBlur is a Gaussian of deviation radius / 2, three deviations out.
 const BLUR_REACH = 1.5
-// Strokes, caps and arrowheads past an element's frame (px).
-const STROKE_SLACK = 4
+// Antialiasing, and what an element or drawing paints past its measured items (px).
+export const STROKE_SLACK = 4
 
 // The copies of the content its effects are cast from.
 export interface EffectCopies {
@@ -285,6 +295,8 @@ function carriesOuter(entry: ElementEffects | undefined): boolean {
 interface ElementEffectsIndex {
 	readonly runs: readonly ElementEffectRun[]
 	readonly splits: readonly number[]
+	// What each run's items paint (runBoxes).
+	readonly painted: readonly (EffectsBox | undefined)[]
 	// Of every run, made on first ask; null for none.
 	bounds?: EffectsBox | null
 	counts?: { readonly outer: number; readonly other: number }
@@ -305,7 +317,8 @@ function indexOf(data: DrawingData): ElementEffectsIndex {
 		if (run.start > 0 && run.start !== splits[splits.length - 1] && carriesOuter(entries[run.entry])) splits.push(run.start)
 	}
 
-	const made: ElementEffectsIndex = { runs, splits: mergedSplits(data, runs, splits) }
+	const painted = runs.some(run => carriesOuter(entries[run.entry])) ? runBoxes(data, runs) : []
+	const made: ElementEffectsIndex = { runs, painted, splits: mergedSplits(data, runs, painted, splits) }
 
 	indexes.set(data, made)
 
@@ -317,9 +330,68 @@ function overlaps(a: EffectsBox, b: EffectsBox): boolean {
 	return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }
 
-// Where an item's vectors can reach in drawing space: a path's coordinates (control points bound its curves) widened by
-// its stroke and joins, an image's box; undefined for a hidden item, null where it cannot be bounded (text, whose glyphs
-// may overflow its box, or malformed data).
+// How far a mitred outline's corners reach, in half widths: 1 / sin(θ / 2) of the sharpest angle θ whose miter is within
+// `limit` (a sharper one is bevelled); 1 for none.
+function miterReach(data: DrawingData, first: number, count: number, firstCoord: number, limit: number): number {
+	const { commands, coords } = data
+	let at = firstCoord
+	let reach = 1
+	// The subpath's start and first direction, the pen, and the direction it arrived in.
+	let [startX, startY, firstX, firstY, x, y, inX, inY] = [0, 0, 0, 0, 0, 0, 0, 0]
+	const join = (outX: number, outY: number): void => {
+		const length = Math.hypot(inX, inY) * Math.hypot(outX, outY)
+
+		if (!(length > 0)) return
+
+		const half = Math.sqrt(Math.max(0, (1 + (inX * outX + inY * outY) / length) / 2))
+
+		if (half * limit >= 1) reach = Math.max(reach, 1 / half)
+	}
+
+	for (let command = first; command < first + count; command++) {
+		const kind = commands[command] ?? -1
+		const needed = PATH_COMMAND_COORDS[kind] ?? 0
+
+		if (kind === PathCommand.MOVE) {
+			startX = x = coords[at] ?? 0
+			startY = y = coords[at + 1] ?? 0
+			firstX = firstY = inX = inY = 0
+		} else {
+			// The legs through a curve's control points: the first and last that go anywhere are its end tangents. A close
+			// is the leg back to the start, joined to the first direction.
+			const close = kind === PathCommand.CLOSE
+			let entered = false
+
+			for (let k = 0; k < (close ? 2 : needed); k += 2) {
+				const nextX = close ? startX : (coords[at + k] ?? 0)
+				const nextY = close ? startY : (coords[at + k + 1] ?? 0)
+				const dx = nextX - x
+				const dy = nextY - y
+
+				if (dx === 0 && dy === 0) continue
+
+				if (!entered) join(dx, dy)
+				if (firstX === 0 && firstY === 0) [firstX, firstY] = [dx, dy]
+
+				entered = true
+				;[x, y, inX, inY] = [nextX, nextY, dx, dy]
+			}
+
+			if (close) {
+				join(firstX, firstY)
+				firstX = firstY = inX = inY = 0
+			}
+		}
+
+		at += needed
+	}
+
+	return reach
+}
+
+// What an item's vectors paint in drawing space: a path's coordinates (control points bound its curves) widened by its
+// stroke, joins and caps included, an image's box; undefined for a hidden item, null where it cannot be bounded (text,
+// whose glyphs may overflow its box, or malformed data).
 function itemReach(data: DrawingData, item: number): EffectsBox | null | undefined {
 	const ints = data.itemInts
 	const floats = data.itemFloats
@@ -379,20 +451,87 @@ function itemReach(data: DrawingData, item: number): EffectsBox | null | undefin
 
 	const stroke = data.strokes[index(ints[i + ItemInt.STROKE])]
 	const width = stroke === undefined || stroke === null ? 0 : (extent(stroke.width, 0) ?? MAX_EXTENT)
-	// A miter join reaches its limit times the half width (a square cap half the width, within that).
-	const join = stroke?.join === "miter" ? Math.max(1, extent(stroke.miterLimit, 0) ?? MAX_EXTENT) : 1
+	const join =
+		stroke?.join === "miter" && kind === ItemKind.PATH
+			? miterReach(
+					data,
+					index(ints[i + ItemInt.FIRST_COMMAND]),
+					index(ints[i + ItemInt.COMMAND_COUNT]),
+					index(ints[i + ItemInt.FIRST_COORD]),
+					Math.max(1, extent(stroke.miterLimit, 0) ?? MAX_EXTENT)
+				)
+			: 1
 	const box = grown(
 		{ x: minX, y: minY, width: maxX - minX, height: maxY - minY },
-		(width / 2) * join * Math.SQRT2 * Math.max(Math.hypot(a, b), Math.hypot(c, d)) + STROKE_SLACK
+		(width / 2) * Math.max(join, stroke?.cap === "square" ? Math.SQRT2 : 1) * Math.max(Math.hypot(a, b), Math.hypot(c, d))
 	)
 
 	return Number.isFinite(box.x + box.y + box.width + box.height) ? box : null
 }
 
+// What an item adds to the box its effects are cast from: undefined where it cannot be bounded, or lies under a clip
+// (which holds it to its picture's frame); the frame around it stands for it then.
+function paintedReach(data: DrawingData, item: number): EffectsBox | undefined {
+	return index(data.itemClips?.[item]) >= 0 ? undefined : (itemReach(data, item) ?? undefined)
+}
+
+// What each run's items paint, its nested runs' among them; undefined where nothing of them is bounded. One pass over
+// the items: runs nest, and open in item order.
+function runBoxes(data: DrawingData, runs: readonly ElementEffectRun[]): (EffectsBox | undefined)[] {
+	const boxes: (EffectsBox | undefined)[] = runs.map(() => undefined)
+	const open: number[] = []
+	const add = (box: EffectsBox | undefined): void => {
+		const run = open[open.length - 1]
+
+		if (run !== undefined && box !== undefined) boxes[run] = union(boxes[run], box)
+	}
+	const close = (before: number): void => {
+		while (open.length > 0 && (runs[open[open.length - 1] ?? -1]?.end ?? 0) <= before) add(boxes[open.pop() ?? -1])
+	}
+	let next = 0
+
+	for (let item = runs[0]?.start ?? 0; next < runs.length || open.length > 0; item++) {
+		close(item)
+
+		while (runs[next]?.start === item) open.push(next++)
+
+		if (open.length > 0) add(paintedReach(data, item))
+	}
+
+	return boxes
+}
+
+const paintedBoxes = new WeakMap<DrawingData, EffectsBox>()
+
+// What a drawing paints, in its own space: its frame and what its items paint past it (a callout's tail, a thick line,
+// an arrowhead), measured once per drawing.
+export function paintedBox(data: DrawingData): EffectsBox {
+	const held = paintedBoxes.get(data)
+
+	if (held !== undefined) return held
+
+	let box: EffectsBox = { x: 0, y: 0, width: coord(data.width, 0) ?? 0, height: coord(data.height, 0) ?? 0 }
+
+	for (let item = 0, count = paintedItemCount(data); item < count; item++) {
+		const reach = paintedReach(data, item)
+
+		if (reach !== undefined) box = union(box, reach)
+	}
+
+	paintedBoxes.set(data, box)
+
+	return box
+}
+
 // The splits a PDF keeps of `splits`: one whose effects fall on none of the vectors drawn since the split kept before
 // it (or the drawing's start) joins that split's raster, drawn under those vectors as it would be over them. A group
 // whose shadows fall on nothing earlier needs one raster. One pass over the items.
-function mergedSplits(data: DrawingData, runs: readonly ElementEffectRun[], splits: readonly number[]): readonly number[] {
+function mergedSplits(
+	data: DrawingData,
+	runs: readonly ElementEffectRun[],
+	painted: readonly (EffectsBox | undefined)[],
+	splits: readonly number[]
+): readonly number[] {
 	if (splits.length === 0) return splits
 
 	const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
@@ -409,13 +548,13 @@ function mergedSplits(data: DrawingData, runs: readonly ElementEffectRun[], spli
 			const reach = itemReach(data, item)
 
 			if (reach === null) unbounded = true
-			else if (reach !== undefined) drawn = union(drawn, reach)
+			else if (reach !== undefined) drawn = union(drawn, grown(reach, STROKE_SLACK))
 		}
 
 		const [from, to] = runsIn(runs, { start: split, end: splits[k + 1] ?? count })
 		let effects: EffectsBox | undefined
 
-		for (let r = from; r < to; r++) effects = entryBounds(entries[runs[r]?.entry ?? -1], effects)
+		for (let r = from; r < to; r++) effects = entryBounds(entries[runs[r]?.entry ?? -1], painted[r], effects)
 
 		if (!unbounded && (drawn === undefined || effects === undefined || !overlaps(drawn, effects))) continue
 
@@ -480,7 +619,12 @@ export function elementEffectsSpan(data: DrawingData, items?: ItemRange): ItemRa
 	return end > start ? { start, end } : undefined
 }
 
-function entryBounds(entry: ElementEffects | undefined, box: EffectsBox | undefined): EffectsBox | undefined {
+// `box` with where an element's outer effects land: cast from its frame and what its items paint past it (`painted`).
+function entryBounds(
+	entry: ElementEffects | undefined,
+	painted: EffectsBox | undefined,
+	box: EffectsBox | undefined
+): EffectsBox | undefined {
 	if (typeof entry !== "object" || entry === null || !Array.isArray(entry.effects)) return box
 
 	const x = coord(entry.x, -MAX_COORD)
@@ -490,7 +634,8 @@ function entryBounds(entry: ElementEffects | undefined, box: EffectsBox | undefi
 
 	if (x === undefined || y === undefined || width === undefined || height === undefined) return box
 
-	const frame = grown({ x, y, width, height }, STROKE_SLACK)
+	const frame = { x, y, width, height }
+	const own = grown(painted === undefined ? frame : union(frame, painted), STROKE_SLACK)
 	let out = box
 
 	for (const effect of entry.effects as readonly ShapeEffect[]) {
@@ -502,20 +647,24 @@ function entryBounds(entry: ElementEffects | undefined, box: EffectsBox | undefi
 					out,
 					grown(
 						{
-							...frame,
-							x: frame.x + (extent(effect.dx, -MAX_EXTENT) ?? 0),
-							y: frame.y + (extent(effect.dy, -MAX_EXTENT) ?? 0)
+							...own,
+							x: own.x + (extent(effect.dx, -MAX_EXTENT) ?? 0),
+							y: own.y + (extent(effect.dy, -MAX_EXTENT) ?? 0)
 						},
 						(extent(effect.blur, 0) ?? 0) * BLUR_REACH
 					)
 				)
 				break
 			case "glow":
-				out = union(out, grown(frame, (extent(effect.radius, 0) ?? 0) * BLUR_REACH))
+				out = union(out, grown(own, (extent(effect.radius, 0) ?? 0) * BLUR_REACH))
 				break
 			case "reflection":
+				// Mirrored about the frame's bottom edge.
 				if (reflectionAlpha(effect) > 0)
-					out = union(out, { ...frame, y: y + height + (extent(effect.distance, -MAX_EXTENT) ?? 0) - STROKE_SLACK })
+					out = union(out, {
+						...own,
+						y: 2 * (y + height) + (extent(effect.distance, -MAX_EXTENT) ?? 0) - (own.y + own.height)
+					})
 				break
 			default:
 				break
@@ -525,20 +674,20 @@ function entryBounds(entry: ElementEffects | undefined, box: EffectsBox | undefi
 	return out
 }
 
-// Where the outer effects of a drawing's nested elements land, in drawing space; undefined for none. Each element's
-// frame (ElementEffects) stands for what it paints. Only the elements a painter opens a run of (an element with no
-// item drawn casts nothing); with `items`, the runs opening there.
+// Where the outer effects of a drawing's nested elements land, in drawing space, cast from each element's frame and what
+// its items paint past it; undefined for none. Only the elements a painter opens a run of (an element with no item drawn
+// casts nothing); with `items`, the runs opening there.
 export function elementEffectsBounds(data: DrawingData, items?: ItemRange): EffectsBox | undefined {
 	const index = indexOf(data)
 
 	if (items === undefined && index.bounds !== undefined) return index.bounds ?? undefined
 
 	const entries = Array.isArray(data.elementEffects) ? data.elementEffects : []
-	const runs = index.runs
+	const { runs, painted } = index
 	const [from, to] = runsIn(runs, items)
 	let box: EffectsBox | undefined
 
-	for (let k = from; k < to; k++) box = entryBounds(entries[runs[k]?.entry ?? -1], box)
+	for (let k = from; k < to; k++) box = entryBounds(entries[runs[k]?.entry ?? -1], painted[k], box)
 
 	if (items === undefined) index.bounds = box ?? null
 

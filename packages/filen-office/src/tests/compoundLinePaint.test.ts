@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { paintDrawingCanvas } from "../core/drawingml/canvas"
-import { closedCommands, commandBounds, compoundMask } from "../core/drawingml/compoundLine"
+import { closedCommands, commandBounds, compoundMask, openLineSide } from "../core/drawingml/compoundLine"
 import type { DrawingData } from "../core/drawingml/data"
 import { DrawingList, IDENTITY, ItemFlag, ItemKind, PathCommand, rgba, type Stroke } from "../core/drawingml/index"
 import { paintDrawingPdf, type PdfDrawingData } from "../core/drawingml/pdf"
@@ -110,6 +110,36 @@ describe("compound line masks", () => {
 		expect(closedCommands([], 0, 0)).toBe(false)
 		expect(commandBounds([MOVE, LINE, CLOSE], [5, 9, -3, 40], 0, 3, 0)).toEqual([-3, 9, 5, 40])
 		expect(commandBounds([CLOSE], [], 0, 1, 0)).toBeUndefined()
+	})
+
+	it("gives a straight line the area on its right-hand side, past both ends and its pen", () => {
+		const { MOVE, LINE, CLOSE } = PathCommand
+		const side = (coords: number[], commands: number[] = [MOVE, LINE], first = 0, coord = 0): readonly number[] | undefined =>
+			openLineSide(commands, coords, first, commands.length - first, coord, 8)
+
+		// Left to right: below the line, its upper edge on it.
+		const across = side([10, 20, 110, 20]) ?? []
+		const xs = across.filter((_, k) => k % 2 === 0)
+		const ys = across.filter((_, k) => k % 2 === 1)
+
+		expect(across).toHaveLength(8)
+		expect(Math.min(...ys)).toBe(20)
+		expect(Math.max(...ys)).toBeGreaterThanOrEqual(24)
+		expect(Math.min(...xs)).toBeLessThanOrEqual(6)
+		expect(Math.max(...xs)).toBeGreaterThanOrEqual(114)
+
+		// Right to left: above it. Downwards: left of it.
+		expect(Math.max(...(side([110, 20, 10, 20]) ?? []).filter((_, k) => k % 2 === 1))).toBe(20)
+		expect(Math.max(...(side([50, 0, 50, 40]) ?? []).filter((_, k) => k % 2 === 0))).toBe(50)
+		// Its place in the drawing's arrays.
+		expect(side([9, 9, 10, 20, 110, 20], [MOVE, MOVE, LINE], 1, 2)).toEqual(across)
+
+		expect(side([10, 20, 10, 20])).toBeUndefined()
+		expect(side([10, 20, Number.NaN, 20])).toBeUndefined()
+		expect(side([10, 20, 110])).toBeUndefined()
+		expect(side([10, 20, 110, 20], [MOVE, LINE, CLOSE])).toBeUndefined()
+		expect(side([10, 20, 110, 20, 110, 70], [MOVE, LINE, LINE])).toBeUndefined()
+		expect(side([10, 20, 110, 20, 110, 70, 0, 0], [MOVE, PathCommand.CUBIC])).toBeUndefined()
 	})
 })
 
@@ -331,5 +361,33 @@ describe("compound lines in PDF", () => {
 		const single = await pdfText(outlined(line({})))
 
 		expect(single).not.toContain("/SMask")
+	})
+
+	it("draws a straight line's bands on its two sides, not on both alike", async () => {
+		const list = new DrawingList()
+
+		list.width = 200
+		list.height = 100
+
+		const stroke = list.stroke({
+			...line({ compound: "thickThin", width: 8 }),
+			paint: list.paint({ kind: "solid", color: rgba("FF0000") })
+		})
+
+		list.moveTo(10, 20)
+		list.lineTo(110, 20)
+		list.addItem(ItemKind.PATH, IDENTITY, 10, 20, 100, 0, 0, 0, -1, stroke, -1, -1, 0, 0)
+
+		const text = await pdfText(drawingData(list))
+		// The thick band over the whole pen, then the lower side cleared and drawn again under a clip of its own.
+		const mask = /1 G\n8 w\n[^S]*S\nq\n([^W]*)W n\n0 g\n([^f]*)f\n1 G\n8 w\n[^S]*S\n0 G\n4 w/.exec(text)
+		const points = (path: string | undefined): number[][] =>
+			Array.from((path ?? "").matchAll(/(\S+) (\S+) [ml]\n/g), match => [Number(match[1]), Number(match[2])])
+		const side = points(mask?.[1])
+
+		expect(side).toHaveLength(4)
+		expect(points(mask?.[2])).toEqual(side)
+		expect(Math.min(...side.map(point => point[1] ?? 0))).toBe(20)
+		expect(Math.max(...side.map(point => point[1] ?? 0))).toBeGreaterThanOrEqual(24)
 	})
 })

@@ -15,7 +15,8 @@ import {
 } from "../text/displayList"
 import { TabLeader } from "../text/paragraph"
 import { paintedEffectRuns, paintedItemCount, paintOuterEffects, type ItemRange } from "./canvasEffects"
-import { closedCommands, commandBounds, compoundMask, type CompoundMask } from "./compoundLine"
+import { addedClip, clipSetOf, type ClipSet } from "./clipSet"
+import { closedCommands, commandBounds, compoundMask, openLineSide, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
 import {
 	ITEM_FILL_MODIFIER_MASK,
@@ -123,6 +124,7 @@ export interface Canvas2DLike<I = unknown> {
 	// Absent where the browser lacks the property (letter and word spacing are then placed by hand).
 	letterSpacing?: string | undefined
 	wordSpacing?: string | undefined
+	fontKerning?: string | undefined
 	fontVariantCaps?: string | undefined
 	shadowColor: string
 	shadowBlur: number
@@ -183,7 +185,6 @@ export interface CanvasTextFaces {
 const MAX_ITEMS = 200_000
 const MAX_DASHES = 32
 const MAX_RUNS = 50_000
-const MAX_CLIP_CHAIN = 1024
 // Items redrawn for element effects, in all.
 const MAX_EFFECT_COPIES = 200_000
 const MAX_CLIP_SHAPES = 4096
@@ -369,6 +370,40 @@ export { recolorPixels } from "./paintShared"
 
 type Box = readonly [number, number, number, number]
 
+// Whether a picture is padded by a negative crop (drawn clipped to its box).
+function paddedCrop(image: DrawingImage | null | undefined): boolean {
+	return image !== undefined && image !== null && insetOf(image.crop, -10, 1).some(side => side < 0)
+}
+
+// Whether every pixel of a decoded picture's box is opaque, by its encoding alone (its own opacity aside).
+function opaquePicture(image: DrawingImage): boolean {
+	return image.format === "jpeg" && (image.colorChange === null || image.colorChange === undefined) && !paddedCrop(image)
+}
+
+function opaqueStops(stops: GradientStops): boolean {
+	for (let k = 0; k < stopCount(stops); k++) if ((rgbaOf(stops.colors[k]) & 255) !== 255) return false
+
+	return true
+}
+
+// The one colour that stands for an area paint: a gradient's or mesh's mean, black for a picture.
+function meanColor(paint: Paint): string {
+	return canvasColor(
+		paint.kind === "path" || paint.kind === "gradient"
+			? averageColor(paint.stops)
+			: paint.kind === "shaded"
+				? averageShade(paint.colors)
+				: 0x000000ff
+	)
+}
+
+// How far past its path an outline paints at most: miter joins miterLimit half pens, an inset pen twice the width.
+function penReach(line: Stroke): number {
+	const pen = (clamp(line.width, 0, 10_000, 1) || 1) * (line.inset === true ? 2 : 1)
+
+	return (pen / 2) * Math.max(clamp(line.miterLimit, 1, 100, 8), Math.SQRT2) + 1
+}
+
 // Copies a raster's last column, last row and corner one pixel outwards on a larger (reused) scratch, so a filtered,
 // scaled draw of the used rect samples its edge colour there (as clamp-to-edge did on a surface of its own size).
 function edgeGutter<I extends CanvasSized>(surface: CanvasSurface<I>, rgba: Uint8Array, width: number, height: number): void {
@@ -398,12 +433,12 @@ function edgeGutter<I extends CanvasSized>(surface: CanvasSurface<I>, rgba: Uint
 
 class CanvasDrawingPainter<I extends CanvasSized> {
 	private readonly runs: RunBudget = { left: MAX_RUNS }
-	private readonly chains = new Map<number, readonly number[] | undefined>()
+	private readonly clipSets = new Map<number, ClipSet | undefined>()
 	private readonly patterns = new Map<number, CanvasPatternLike | null>()
-	// The scratch canvas masked outlines and meshes draw on, grown as they need (never tiles or recoloured pictures,
-	// which stay referenced).
+	// The scratch canvas masked outlines, meshes and clipped items' shadows draw on, grown as they need (never tiles or
+	// recoloured pictures, which stay referenced).
 	private scratchSurface: CanvasSurface<I> | undefined = undefined
-	// The context drawn on: a scratch layer's while a masked outline is drawn (maskedStroke).
+	// The context drawn on: a scratch layer's while an item is drawn on one (layered).
 	private ctx: Canvas2DLike<I>
 	private readonly data: DrawingData
 	private readonly context: CanvasPaintContext<I>
@@ -412,12 +447,13 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private base: Matrix
 	// The item being drawn: its local space → device.
 	private local: Matrix = IDENTITY_MATRIX
-	// A shadow's silhouette is being drawn (castShadow), or a far-off copy whose shadow alone lands.
-	private casting = false
+	// A shadow's silhouette is being drawn (castShadow), or a far-off copy whose shadow alone lands
+	// (PaintDrawingOptions.silhouettes, an element's shadow or glow).
+	private casting: boolean
 	// The opacity items are drawn at (the context's when painting starts, times a reflection's).
 	private alpha = 1
-	// Copies of an element's items are being drawn for its effects: without the items' own shadows.
-	private copying = false
+	// Copies of items are being drawn for effects around them: without the items' own shadows.
+	private copying: boolean
 	// Items left to redraw for element effects.
 	private copies = MAX_EFFECT_COPIES
 	// Only the nested elements' outer effects are drawn, not the items (PaintDrawingOptions.elementEffectsOnly), those
@@ -425,21 +461,16 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private readonly effectsOnly: boolean
 	private readonly effectItems: ItemRange | undefined
 
-	constructor(
-		ctx: Canvas2DLike<I>,
-		data: DrawingData,
-		base: Matrix,
-		context: CanvasPaintContext<I>,
-		effectsOnly: boolean,
-		effectItems?: ItemRange
-	) {
+	constructor(ctx: Canvas2DLike<I>, data: DrawingData, base: Matrix, context: CanvasPaintContext<I>, options: PaintDrawingOptions) {
 		this.ctx = ctx
 		this.data = data
 		this.base = base
 		this.context = context
 		this.recolored = recoloredOf(context)
-		this.effectsOnly = effectsOnly
-		this.effectItems = effectsOnly ? effectItems : undefined
+		this.effectsOnly = options.elementEffectsOnly === true
+		this.effectItems = this.effectsOnly ? options.elementEffectsItems : undefined
+		this.casting = options.silhouettes === true
+		this.copying = this.casting
 	}
 
 	private place(m: Matrix): void {
@@ -510,12 +541,12 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 		if ((flags & ItemFlag.HIDDEN) !== 0) return
 
-		const chain = this.clipChain(data.itemClips instanceof Int32Array ? index(data.itemClips[item]) : -1)
+		const clips = this.clipSet(data.itemClips instanceof Int32Array ? index(data.itemClips[item]) : -1)
 
 		// A malformed clip hides the item rather than showing what it would have clipped away.
-		if (chain === undefined) return
+		if (clips === undefined) return
 
-		this.item(item, flags, chain)
+		this.item(item, flags, clips)
 	}
 
 	// --- Element effects ---
@@ -533,6 +564,8 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		const base = this.base
 		const alpha = this.alpha
 		const local = this.local
+		const copying = this.copying
+		const casting = this.casting
 		const bottom = clamp(entry.y, -MAX_COORD, MAX_COORD, 0) + clamp(entry.height, 0, MAX_COORD, 0)
 		let away: number | undefined
 
@@ -543,7 +576,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			this.base = placed
 			this.alpha = opacity
 			this.copying = true
-			this.casting = offCanvas
+			this.casting = offCanvas || casting
 
 			try {
 				for (let item = start; item < end; item++) this.drawItem(item)
@@ -551,8 +584,8 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				this.base = base
 				this.alpha = alpha
 				this.local = local
-				this.copying = false
-				this.casting = false
+				this.copying = copying
+				this.casting = casting
 			}
 		}
 
@@ -563,9 +596,10 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				offset: (dx, dy) => [base[0] * dx + base[2] * dy, base[1] * dx + base[3] * dy],
 				blurScale: scaleOf(base),
 				// How far right the items reach on the device, measured only for a shadow or glow the copy budget still
-				// covers: no more work than the copy it places.
+				// covers: no more work than the copy it places. Under a far-off copy of the whole drawing a shadow lands off
+				// the canvas with it, so none is drawn.
 				away: () => {
-					if (end - start > this.copies) return undefined
+					if (casting || end - start > this.copies) return undefined
 
 					let reach = -Infinity
 
@@ -598,37 +632,12 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		return Array.isArray(this.data.clips) ? this.data.clips : []
 	}
 
-	// A clip and its parents, outermost first; [] for none, undefined when malformed.
-	private clipChain(clipIndex: number): readonly number[] | undefined {
-		if (clipIndex < 0) return []
+	private clipSet(clipIndex: number): ClipSet | undefined {
+		if (this.clipSets.has(clipIndex)) return this.clipSets.get(clipIndex)
 
-		if (this.chains.has(clipIndex)) return this.chains.get(clipIndex)
+		const result = clipSetOf(this.clips(), clipIndex)
 
-		const clips = this.clips()
-		const chain: number[] = []
-		let result: readonly number[] | undefined
-
-		for (let at = clipIndex; at >= 0 && chain.length <= MAX_CLIP_CHAIN;) {
-			const clip = clips[at]
-
-			if (clip === undefined || clip === null) break
-
-			chain.push(at)
-
-			const parent = index(clip.parent)
-
-			if (parent < 0) {
-				result = chain.reverse()
-				break
-			}
-
-			// Parents precede their children; anything else is malformed.
-			if (parent >= at) break
-
-			at = parent
-		}
-
-		this.chains.set(clipIndex, result)
+		this.clipSets.set(clipIndex, result)
 
 		return result
 	}
@@ -715,31 +724,35 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		return [-size, -size, size * 2, size * 2]
 	}
 
-	// Intersects the canvas clip with one clip level; its group opacity (applied to each item, as the PDF painter does).
-	private applyClip(clipIndex: number): number {
+	// Intersects the canvas clip with one clip of a set.
+	private applyClip(clipIndex: number): void {
 		const { ctx } = this
 		const clips = this.clips()
 		const clip = clips[clipIndex]
 
-		if (clip === undefined || clip === null) return 1
-
-		ctx.beginPath()
+		if (clip === undefined || clip === null) return
 
 		if (Array.isArray(clip.add)) {
-			// A boolean region: the union of the added clips' areas, then each subtracted area cut out of the plane.
-			let any = false
+			// A boolean region: the union of the added clips' areas (a single one is a clip of the set itself), then each
+			// subtracted area cut out of the plane. Of several added clips and the subtracted ones only the shapes count:
+			// their parents, and members that are regions themselves, would need a mask.
+			if (addedClip(clip) === undefined) {
+				let any = false
 
-			for (const member of clip.add.slice(0, MAX_CLIP_SHAPES)) {
-				const other = typeof member === "number" && member < clipIndex ? clips[member] : undefined
+				ctx.beginPath()
 
-				if (other !== undefined && other !== null && !Array.isArray(other.add) && this.clipShapes(other)) any = true
+				for (const member of clip.add.slice(0, MAX_CLIP_SHAPES)) {
+					const other = typeof member === "number" && member < clipIndex ? clips[member] : undefined
+
+					if (other !== undefined && other !== null && !Array.isArray(other.add) && this.clipShapes(other)) any = true
+				}
+
+				this.place(this.base)
+
+				if (!any) ctx.rect(0, 0, 0, 0)
+
+				ctx.clip("nonzero")
 			}
-
-			this.place(this.base)
-
-			if (!any) ctx.rect(0, 0, 0, 0)
-
-			ctx.clip("nonzero")
 
 			for (const member of Array.isArray(clip.subtract) ? clip.subtract.slice(0, MAX_CLIP_SHAPES) : []) {
 				const other = typeof member === "number" && member < clipIndex ? clips[member] : undefined
@@ -756,6 +769,8 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				ctx.clip("evenodd")
 			}
 		} else {
+			ctx.beginPath()
+
 			const any = this.clipShapes(clip)
 
 			this.place(this.base)
@@ -765,25 +780,24 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			ctx.clip(clip.evenOdd === true && (clip.shapes?.length ?? 0) === 0 ? "evenodd" : "nonzero")
 		}
-
-		return clamp(clip.opacity ?? 1, 0, 1, 1)
 	}
 
 	// --- Items ---
 
-	private item(item: number, flags: number, chain: readonly number[]): void {
+	private item(item: number, flags: number, { clips, opacity }: ClipSet): void {
 		const { ctx, data } = this
 		const i = item * ITEM_INTS
 		const f = item * ITEM_FLOATS
 
+		// The clips' group opacity, applied to each item as the PDF painter does.
+		if (opacity <= 0) return
+
 		ctx.save()
 
 		try {
-			let opacity = 1
-
-			for (const clip of chain) opacity *= this.applyClip(clip)
-
-			if (opacity <= 0) return
+			// A far-off copy's clips move with it and cut the shadow it casts: an item with clips casts none for the
+			// effects around it (its own shadow is drawn in place, see castShadow).
+			for (const clip of clips) this.applyClip(clip)
 
 			ctx.globalAlpha = opacity * this.alpha
 
@@ -809,10 +823,12 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			switch (data.itemInts[i + ItemInt.KIND]) {
 				case ItemKind.PATH:
-					this.pathItem(i, f, flags)
+					if (this.casting) this.pathSilhouette(i, f, flags)
+					else this.pathItem(i, f, flags)
 					break
 				case ItemKind.IMAGE:
-					this.imageItem(i, f)
+					if (this.casting) this.imageSilhouette(i, f)
+					else this.imageItem(i, f)
 					break
 				case ItemKind.TEXT:
 					this.textItem(i, f)
@@ -857,17 +873,22 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		if (shadow !== undefined) this.castWith(shadow, 0)
 	}
 
-	// A shadow with its own shape (scaled or skewed, Shadow.matrix) under a path or picture item: the item's silhouette
-	// drawn through that transform wholly left of the canvas (device x < 0, wherever the drawing is placed on it), its
-	// canvas shadow carried back onto it, so only the shadow lands; the item itself then draws without one. False when
-	// the item's shadow is a plain offset copy.
+	// A shadow the context cannot cast from the item's own draws, under a path or picture item: one with its own shape
+	// (scaled or skewed, Shadow.matrix), or of an item drawn in more than one draw or inside a clip (castsApart). The
+	// item's silhouette is drawn through the shadow's transform wholly left of the canvas (device x < 0, wherever the
+	// drawing is placed on it), its canvas shadow carried back onto it, so only the shadow lands; the item itself then
+	// draws without one. False when the item's own single draw casts it.
 	private castShadow(shadowIndex: number, i: number, f: number, flags: number): boolean {
 		const shadow = this.shadowAt(shadowIndex)
 		const kind = this.data.itemInts[i + ItemInt.KIND]
 
-		if (shadow === undefined || !Array.isArray(shadow.matrix) || (kind !== ItemKind.PATH && kind !== ItemKind.IMAGE)) return false
+		if (shadow === undefined || (kind !== ItemKind.PATH && kind !== ItemKind.IMAGE)) return false
 
-		const transform = matrixOf(shadow.matrix)
+		const shaped = Array.isArray(shadow.matrix)
+
+		if (!shaped && !this.castsApart(kind, i, f)) return false
+
+		const transform = shaped ? matrixOf(shadow.matrix) : IDENTITY_MATRIX
 
 		if (!transform.every(Number.isFinite)) return false
 
@@ -896,6 +917,30 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		}
 
 		return true
+	}
+
+	// Whether an item's own draws would cast its shadow wrong: inside a clip that cuts it off (a picture's shape or
+	// padding crop, an area paint), or the outline's onto the fill drawn before it.
+	private castsApart(kind: number, i: number, f: number): boolean {
+		const { data } = this
+		const ints = data.itemInts
+
+		if (kind === ItemKind.IMAGE)
+			return index(ints[i + ItemInt.COMMAND_COUNT]) > 0 || paddedCrop(data.images[index(ints[i + ItemInt.REF])])
+
+		const paint = data.paints[index(ints[i + ItemInt.FILL])]
+
+		if (paint === undefined || paint === null) return false
+
+		const [, , width, height] = this.box(f)
+
+		if (this.areaPaint(paint, !(width > 0 && height > 0))) return true
+
+		const line: Stroke | undefined = data.strokes[index(ints[i + ItemInt.STROKE])]
+		const outline = line === undefined || line === null ? undefined : data.paints[index(line.paint)]
+		const shows = (value: Paint): boolean => value.kind !== "solid" || (rgbaOf(value.color) & 255) !== 0
+
+		return outline !== undefined && outline !== null && shows(outline) && shows(paint)
 	}
 
 	// The device x (px) an item's silhouette reaches rightmost under `m` (its local space -> device): its path's points
@@ -949,7 +994,10 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		return Number.isFinite(total) ? total : undefined
 	}
 
-	// A path item's fill and outline as the shadow sees them: area paints (clipped to the path) fill solid.
+	// A path item's fill and outline as the shadow sees them. An area paint is clipped to the path, and a clip would cut
+	// the far-off copy away with its shadow: the item is cast from a scratch layer where the paint may leave pixels
+	// transparent, else (and without a scratch canvas) the path fills evenly. Fill and outline then cast a shadow each,
+	// so a translucent one is darker along the outline's inner half.
 	private pathSilhouette(i: number, f: number, flags: number): void {
 		const { ctx, data } = this
 		const ints = data.itemInts
@@ -957,6 +1005,17 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		const box = this.box(f)
 		const fill = index(ints[i + ItemInt.FILL])
 		const paint = fill < 0 ? undefined : data.paints[fill]
+		const stroke = index(ints[i + ItemInt.STROKE])
+		const line: Stroke | undefined = stroke < 0 ? undefined : data.strokes[stroke]
+
+		if (
+			paint !== undefined &&
+			paint !== null &&
+			this.areaPaint(paint, !(box[2] > 0 && box[3] > 0)) &&
+			!this.fillsEvenly(paint, i, box) &&
+			this.layered(i, line === undefined || line === null ? 0 : penReach(line), () => this.pathItem(i, f, flags))
+		)
+			return
 
 		if (!this.path(i)) return
 
@@ -964,39 +1023,97 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			const style = this.styleOf(fill, paint, box, flags & ITEM_FILL_MODIFIER_MASK)
 
 			if (style !== null) {
-				ctx.fillStyle = style === undefined ? canvasColor(0x000000ff) : style
+				const alpha = ctx.globalAlpha
+
+				ctx.fillStyle = style === undefined ? meanColor(paint) : style
+
+				if (style === undefined && paint.kind === "image")
+					ctx.globalAlpha = alpha * clamp(data.images[index(paint.image)]?.alpha, 0, 1, 1)
+
 				ctx.fill(rule)
+				ctx.globalAlpha = alpha
 			}
 		}
-
-		const stroke = index(ints[i + ItemInt.STROKE])
-		const line: Stroke | undefined = stroke < 0 ? undefined : data.strokes[stroke]
 
 		if (line !== undefined && line !== null) this.strokePath(line, box, i, rule)
 	}
 
-	// A picture item as the shadow sees it: the picture itself (its transparency casts none), or its clip shape solid.
+	// Whether an area paint leaves no pixel of its path less opaque than the rest, so an even fill casts its shadow. A
+	// picture paints the item's box alone.
+	private fillsEvenly(paint: Paint, i: number, box: Box): boolean {
+		switch (paint.kind) {
+			case "path":
+			case "gradient":
+				return opaqueStops(paint.stops)
+			case "image": {
+				const image = this.data.images[index(paint.image)]
+
+				return (
+					(paint.tile === undefined || paint.tile === null) &&
+					insetOf(paint.stretch, -10, 1).every(side => side <= 0) &&
+					this.showsEvenly(image) &&
+					this.pathInBox(i, box)
+				)
+			}
+			default:
+				return false
+		}
+	}
+
+	// Whether an item's path stays in its box (a callout's tail leaves it), up to a tenth of a pixel of rounding.
+	private pathInBox(i: number, [x, y, width, height]: Box): boolean {
+		const { data } = this
+		const ints = data.itemInts
+		const bounds = commandBounds(
+			data.commands,
+			data.coords,
+			index(ints[i + ItemInt.FIRST_COMMAND]),
+			index(ints[i + ItemInt.COMMAND_COUNT]),
+			index(ints[i + ItemInt.FIRST_COORD])
+		)
+
+		return (
+			bounds === undefined ||
+			(bounds[0] >= x - 0.1 && bounds[1] >= y - 0.1 && bounds[2] <= x + width + 0.1 && bounds[3] <= y + height + 0.1)
+		)
+	}
+
+	// Whether a picture shows no pixel of its box transparent: an opaque one, or its placeholder.
+	private showsEvenly(image: DrawingImage | null | undefined): boolean {
+		return image === undefined || image === null || this.context.image(image) === undefined || opaquePicture(image)
+	}
+
+	// A picture item as the shadow sees it: the picture itself (its transparency and padding cast none), one clipped to a
+	// shape from a scratch layer (pathSilhouette), or as that shape filled at the picture's opacity where the picture is
+	// opaque and covers it.
 	private imageSilhouette(i: number, f: number): void {
 		const { ctx, data } = this
-		const [x, y, width, height] = this.box(f)
+		const box = this.box(f)
+		const [x, y, width, height] = box
 
 		if (!(width > 0 && height > 0)) return
 
 		const image = data.images[index(data.itemInts[i + ItemInt.REF])]
-		const cropped = image !== undefined && image !== null && insetOf(image.crop, -10, 1).some(side => side < 0)
 
 		ctx.fillStyle = canvasColor(0x000000ff)
 
-		// A clip (the shape, or a padding crop's box) would cut the far-off copy away with its shadow.
 		if (index(data.itemInts[i + ItemInt.COMMAND_COUNT]) > 0) {
-			if (this.path(i)) ctx.fill("nonzero")
+			const evenly = this.showsEvenly(image) && this.pathInBox(i, box)
+
+			if ((!evenly && this.layered(i, 0, () => this.imageItem(i, f))) || !this.path(i)) return
+
+			const alpha = ctx.globalAlpha
+
+			ctx.globalAlpha = alpha * clamp(image?.alpha, 0, 1, 1)
+			ctx.fill("nonzero")
+			ctx.globalAlpha = alpha
 
 			return
 		}
 
 		this.place(this.local)
 
-		const decoded = image === undefined || image === null || cropped ? undefined : this.source(image, this.local, width, height)
+		const decoded = image === undefined || image === null ? undefined : this.source(image, this.local, width, height)
 
 		if (image === undefined || image === null || decoded === undefined) ctx.fillRect(x, y, width, height)
 		else this.pictureOn(ctx, decoded, image, x, y, width, height)
@@ -1061,6 +1178,22 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		if (line !== undefined && line !== null) this.strokePath(line, box, i, rule)
 	}
 
+	// Whether a paint is drawn over the item's area inside its path (paintArea) rather than as a fill style.
+	private areaPaint(paint: Paint, flat: boolean): boolean {
+		switch (paint.kind) {
+			case "path":
+				return !flat && stopCount(paint.stops) > 0
+			case "gradient":
+				return stopCount(paint.stops) > 0
+			case "image":
+				return !flat
+			case "shaded":
+				return this.context.surface !== undefined
+			default:
+				return false
+		}
+	}
+
 	// A paint as a fill or stroke style in the item's local space: a colour, a gradient or a pattern; null for one
 	// that draws nothing; undefined for an area paint drawn by paintArea.
 	private styleOf(paintIndex: number, paint: Paint, box: Box, modifier: number): unknown {
@@ -1085,7 +1218,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				return gradient
 			}
 			case "path":
-				return flat || stopCount(paint.stops) === 0 ? canvasColor(averageColor(paint.stops)) : undefined
+				return this.areaPaint(paint, flat) ? undefined : canvasColor(averageColor(paint.stops))
 			case "pattern": {
 				const foreground = rgbaOf(paint.foreground)
 				const background = rgbaOf(paint.background)
@@ -1097,14 +1230,14 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				return pattern ?? canvasColor(mixRgba(foreground, background, 0.5))
 			}
 			case "gradient":
-				return stopCount(paint.stops) === 0 ? null : undefined
 			case "image":
-				return flat ? null : undefined
+				return this.areaPaint(paint, flat) ? undefined : null
 			case "shaded":
-				return this.context.surface === undefined ? canvasColor(averageShade(paint.colors)) : undefined
+				return this.areaPaint(paint, flat) ? undefined : canvasColor(averageShade(paint.colors))
 		}
 	}
 
+	// Appends the stops of `periods` periods; `reflect` mirrors every other one: the odd ones (1), the even ones (-1).
 	private stops(gradient: CanvasGradientLike, stops: GradientStops, inner: number, periods: number, reflect: number): void {
 		const count = stopCount(stops)
 		const offsets: number[] = []
@@ -1116,7 +1249,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		}
 
 		for (let period = 0; period < periods; period++) {
-			const mirrored = reflect !== 0 && period % 2 === 1
+			const mirrored = reflect !== 0 && (period % 2 === 1) !== reflect < 0
 
 			for (let k = 0; k < count; k++) {
 				const at = mirrored ? count - 1 - k : k
@@ -1342,15 +1475,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		let style = this.styleOf(index(stroke.paint), paint, box, 0)
 
 		// Area paints outline in their mean colour.
-		if (style === undefined) {
-			style =
-				paint.kind === "path" || paint.kind === "gradient"
-					? canvasColor(averageColor(paint.stops))
-					: paint.kind === "shaded"
-						? canvasColor(averageShade(paint.colors))
-						: canvasColor(0x000000ff)
-		}
-
+		if (style === undefined) style = meanColor(paint)
 		if (style === null) return
 
 		const width = clamp(stroke.width, 0, 10_000, 1) || 1
@@ -1380,16 +1505,15 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				closedCommands(this.data.commands, index(ints[i + ItemInt.FIRST_COMMAND]), index(ints[i + ItemInt.COMMAND_COUNT]))
 		)
 
-		// A shadow's far-off silhouette outlines as one pen (the mask's scratch layer covers on-canvas bounds only).
-		if (mask !== undefined && !this.casting && this.maskedStroke(i, mask, dashList, rule)) return
+		if (mask !== undefined && this.maskedStroke(i, mask, dashList, rule)) return
 
 		ctx.stroke()
 	}
 
-	// A compound or inset outline: core/drawingml/compoundLine's mask, then the pen kept only where it is (source-in),
-	// on a scratch layer over the outline's device bounds, placed with the item's alpha, blend and shadow. False
-	// without a scratch canvas (the line is then drawn as one pen).
-	private maskedStroke(i: number, mask: CompoundMask, dashes: number[] | undefined, rule: "nonzero" | "evenodd"): boolean {
+	// Draws an item with `draw` on a scratch layer over its path's device bounds, `reach` past them in its local space,
+	// and places the layer with the context's alpha, blend and shadow. False, nothing drawn, without a scratch canvas or
+	// a path.
+	private layered(i: number, reach: number, draw: (layer: Canvas2DLike<I>) => void): boolean {
 		const { ctx, data } = this
 		const ints = data.itemInts
 		const bounds = commandBounds(
@@ -1403,8 +1527,6 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		if (bounds === undefined || this.context.surface === undefined) return false
 
 		const m = this.local
-		// Miter joins reach out miterLimit half pens, square caps √2.
-		const reach = (mask.pen / 2) * Math.max(ctx.miterLimit, Math.SQRT2) + 1
 		let left = Infinity
 		let top = Infinity
 		let right = -Infinity
@@ -1439,45 +1561,89 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		if (surface === undefined) return false
 
 		const layer = surface.context
-
-		// A reused scratch keeps the last outline's state and pixels.
-		layer.setTransform(1, 0, 0, 1, 0, 0)
-		layer.globalCompositeOperation = "source-over"
-		layer.globalAlpha = 1
-		layer.setLineDash([])
-		layer.shadowColor = "rgba(0, 0, 0, 0)"
-		layer.shadowBlur = 0
-		layer.shadowOffsetX = 0
-		layer.shadowOffsetY = 0
-		// One pixel past the used rect too: a scaled draw may filter in that neighbour, transparent as the old edge.
-		layer.clearRect(0, 0, Math.min(surface.canvas.width, pixelsWide + 1), Math.min(surface.canvas.height, pixelsHigh + 1))
 		const sx = pixelsWide / width
 		const sy = pixelsHigh / height
-		const layered = (strokes: CompoundMask["outer"]): void => {
-			for (const step of strokes) {
-				layer.globalCompositeOperation = step.keep ? "source-over" : "destination-out"
-				layer.lineWidth = step.width
-				layer.stroke()
-			}
-		}
+		const casting = this.casting
 
+		// A reused scratch keeps the last layer's pixels. One pixel past the used rect too: a scaled draw may filter in
+		// that neighbour, transparent as the old edge.
+		layer.clearRect(0, 0, Math.min(surface.canvas.width, pixelsWide + 1), Math.min(surface.canvas.height, pixelsHigh + 1))
+		layer.save()
 		this.ctx = layer
 		this.local = multiply([sx, 0, 0, sy, -left * sx, -top * sy], m)
+		this.casting = false
+		// A mesh or masked outline drawn on this layer needs a scratch of its own.
+		this.scratchSurface = undefined
 
 		try {
+			draw(layer)
+		} finally {
+			this.ctx = ctx
+			this.local = m
+			this.casting = casting
+			this.scratchSurface = surface
+			layer.restore()
+		}
+
+		ctx.setTransform(1, 0, 0, 1, 0, 0)
+		ctx.drawImage(surface.canvas, 0, 0, pixelsWide, pixelsHigh, left, top, width, height)
+
+		return true
+	}
+
+	// A compound or inset outline: core/drawingml/compoundLine's mask, then the pen kept only where it is (source-in),
+	// on a scratch layer. False without a scratch canvas (the line is then drawn as one pen).
+	private maskedStroke(i: number, mask: CompoundMask, dashes: number[] | undefined, rule: "nonzero" | "evenodd"): boolean {
+		const { ctx, data } = this
+		const ints = data.itemInts
+
+		// Miter joins reach out miterLimit half pens, square caps √2.
+		return this.layered(i, (mask.pen / 2) * Math.max(ctx.miterLimit, Math.SQRT2) + 1, layer => {
+			const bands = (strokes: CompoundMask["outer"]): void => {
+				for (const step of strokes) {
+					layer.globalCompositeOperation = step.keep ? "source-over" : "destination-out"
+					layer.lineWidth = step.width
+					layer.stroke()
+				}
+			}
+
 			this.path(i)
 			layer.lineCap = ctx.lineCap
 			layer.lineJoin = ctx.lineJoin
 			layer.miterLimit = ctx.miterLimit
 			layer.strokeStyle = "#000"
-			layered(mask.outer)
+			bands(mask.outer)
 
 			if (mask.inner !== null) {
+				const side = openLineSide(
+					data.commands,
+					data.coords,
+					index(ints[i + ItemInt.FIRST_COMMAND]),
+					index(ints[i + ItemInt.COMMAND_COUNT]),
+					index(ints[i + ItemInt.FIRST_COORD]),
+					mask.pen
+				)
+
 				layer.save()
+
+				if (side !== undefined) {
+					const [x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = side
+
+					layer.beginPath()
+					layer.moveTo(x0, y0)
+					layer.lineTo(x1, y1)
+					layer.lineTo(x2, y2)
+					layer.lineTo(x3, y3)
+					layer.closePath()
+				}
+
 				layer.clip(rule)
 				layer.globalCompositeOperation = "destination-out"
 				layer.fill(rule)
-				layered(mask.inner)
+
+				if (side !== undefined) this.path(i)
+
+				bands(mask.inner)
 				layer.restore()
 			}
 
@@ -1488,15 +1654,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			if (dashes !== undefined) layer.setLineDash(dashes)
 
 			layer.stroke()
-		} finally {
-			this.ctx = ctx
-			this.local = m
-		}
-
-		ctx.setTransform(1, 0, 0, 1, 0, 0)
-		ctx.drawImage(surface.canvas, 0, 0, pixelsWide, pixelsHigh, left, top, width, height)
-
-		return true
+		})
 	}
 
 	// --- Pictures ---
@@ -1607,10 +1765,31 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			const fullWidth = width / cropWidth
 			const fullHeight = height / cropHeight
 
-			ctx.beginPath()
-			ctx.rect(x, y, width, height)
-			ctx.clip()
-			ctx.drawImage(decoded, x - left * fullWidth, y - top * fullHeight, fullWidth, fullHeight)
+			if (this.casting) {
+				// The clip would cut a far-off copy's shadow away with it: only the part of the picture in the box is drawn.
+				const fromX = Math.max(left, 0)
+				const fromY = Math.max(top, 0)
+				const shownWidth = 1 - Math.max(right, 0) - fromX
+				const shownHeight = 1 - Math.max(bottom, 0) - fromY
+
+				if (shownWidth > 0 && shownHeight > 0)
+					ctx.drawImage(
+						decoded,
+						fromX * natural[0],
+						fromY * natural[1],
+						shownWidth * natural[0],
+						shownHeight * natural[1],
+						x + (fromX - left) * fullWidth,
+						y + (fromY - top) * fullHeight,
+						shownWidth * fullWidth,
+						shownHeight * fullHeight
+					)
+			} else {
+				ctx.beginPath()
+				ctx.rect(x, y, width, height)
+				ctx.clip()
+				ctx.drawImage(decoded, x - left * fullWidth, y - top * fullHeight, fullWidth, fullHeight)
+			}
 		}
 
 		ctx.restore()
@@ -1659,14 +1838,15 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		return `${run.italic === true ? "italic " : ""}${run.bold === true ? 700 : 400} ${px3(size)}px ${family}`
 	}
 
-	// A text's paint instead of its colour (in the item's local box), or the run's colour.
+	// A text's paint instead of its colour (in the item's local box), or the run's colour; a picture's is the run's
+	// colour, as in the PDF painter.
 	// `stretch`: the x scale the text is drawn under, which a linear gradient is mapped back out of so it lies
 	// over the item's box as it would unstretched.
 	private textStyle(run: TextRun, fill: number | undefined, f: number, stretch: number = 1): unknown {
 		const paintIndex = index(fill)
 		const paint = paintIndex < 0 ? undefined : this.data.paints[paintIndex]
 
-		if (paint !== undefined && paint !== null) {
+		if (paint !== undefined && paint !== null && paint.kind !== "image") {
 			const box = this.box(f)
 
 			if (stretch !== 1 && paint.kind === "linear" && box[2] > 0 && box[3] > 0 && stopCount(paint.stops) > 0) {
@@ -1686,15 +1866,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 			const style = this.styleOf(paintIndex, paint, box, 0)
 
-			if (style !== undefined) return style
-
-			return canvasColor(
-				paint.kind === "path" || paint.kind === "gradient"
-					? averageColor(paint.stops)
-					: paint.kind === "shaded"
-						? averageShade(paint.colors)
-						: 0
-			)
+			return style === undefined ? meanColor(paint) : style
 		}
 
 		const color = rgbaOf(run.color)
@@ -1714,17 +1886,18 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		ctx.fillText(text, x, y)
 
 		const thickness = Math.max(0.5, size / 14)
+		const left = ctx.textAlign === "center" ? x - width / 2 : ctx.textAlign === "right" ? x - width : x
 
 		if (typeof run.underline === "string" && run.underline !== "none") {
-			ctx.fillRect(x, y + size * 0.12, width, thickness)
+			ctx.fillRect(left, y + size * 0.12, width, thickness)
 
-			if (run.underline === "dbl") ctx.fillRect(x, y + size * 0.12 + thickness * 2, width, thickness)
+			if (run.underline === "dbl") ctx.fillRect(left, y + size * 0.12 + thickness * 2, width, thickness)
 		}
 
 		if (run.strike === "sngStrike" || run.strike === "dblStrike") {
-			ctx.fillRect(x, y - size * 0.3, width, thickness)
+			ctx.fillRect(left, y - size * 0.3, width, thickness)
 
-			if (run.strike === "dblStrike") ctx.fillRect(x, y - size * 0.3 - thickness * 2, width, thickness)
+			if (run.strike === "dblStrike") ctx.fillRect(left, y - size * 0.3 - thickness * 2, width, thickness)
 		}
 
 		return width
@@ -1945,6 +2118,10 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		for (const { baseline, pieces } of lines) {
 			for (const piece of pieces) {
 				const run = piece.run
+
+				// The way the piece reads, for its neutral characters; `x` is its left edge either way.
+				ctx.direction = piece.rtl === true ? "rtl" : "ltr"
+
 				const size = runPx(run, scale)
 				const raise = clamp(run.baseline, -1, 1, 0) * clamp(run.size, 1, 1000, 11) * PX_PER_PT * scale
 				const color = rgbaOf(run.color)
@@ -1964,6 +2141,11 @@ export interface PaintDrawingOptions {
 	// With elementEffectsOnly: only the elements whose effects open in these items (a PDF places each split's raster
 	// between the vectors drawn before and after it: elementEffectSplits).
 	readonly elementEffectsItems?: ItemRange
+	// The drawing is a copy placed off the canvas whose context shadow alone lands on it: paths and pictures as their
+	// silhouettes, not inside a clip of their own (which would cut that shadow off), and no item with the shadow it
+	// carries. An item under a clip of the drawing (DrawingData.itemClips), and a text that clips itself, still cast
+	// nothing: that clip moves with the copy.
+	readonly silhouettes?: boolean
 }
 
 // Paints `data` onto `ctx` through `matrix` (drawing px → the context's pixels, a b c d e f), its nested elements'
@@ -1976,7 +2158,7 @@ export function paintDrawingCanvas<I extends CanvasSized>(
 	images: CanvasPaintContext<I>,
 	options: PaintDrawingOptions = {}
 ): void {
-	new CanvasDrawingPainter(ctx, data, matrixOf(matrix), images, options.elementEffectsOnly === true, options.elementEffectsItems).paint()
+	new CanvasDrawingPainter(ctx, data, matrixOf(matrix), images, options).paint()
 }
 
 // Every image a drawing shows (picture fills and image items, hidden items skipped), once each, so the caller can
@@ -2315,6 +2497,9 @@ class CanvasTextPainter<I> {
 
 		ctx.font = font
 		ctx.direction = rtl ? "rtl" : "ltr"
+
+		// As the layout measured it.
+		if (ctx.fontKerning !== undefined) ctx.fontKerning = style?.kerning === false ? "none" : "normal"
 
 		// Scaled about the fragment's start, as CSS scaleX on a left-anchored span; effects place their copies under it.
 		const placed = scaleX !== 1 ? multiply(this.base, [scaleX, 0, 0, 1, x - scaleX * x, 0]) : this.base

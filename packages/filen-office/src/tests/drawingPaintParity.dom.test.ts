@@ -212,6 +212,26 @@ describe("compound and inset outlines", () => {
 		expect(thinThick.querySelector("mask g[clip-path] > path[stroke]")?.getAttribute("stroke-width")).toBe("8")
 	})
 
+	it("puts a straight line's thick and thin lines on its two sides", () => {
+		const target = list()
+		const black = target.paint({ kind: "solid", color: rgba("000000") })
+
+		shape(target, -1, stroke({ paint: black, compound: "thickThin", width: 8 }), false)
+
+		const svg = paintDrawing(data(target), context())
+		const group = svg.querySelector("mask g[clip-path]")
+		const area =
+			svg.querySelector(`clipPath[id="${group?.getAttribute("clip-path")?.slice(5, -1) ?? ""}"] > path`)?.getAttribute("d") ?? ""
+		const ys = Array.from(area.matchAll(/[ML](\S+) (-?[\d.]+)/g), match => Number(match[2]))
+
+		// The lower side of the line, not the line itself (which has no inside).
+		expect(ys).toHaveLength(4)
+		expect(Math.min(...ys)).toBe(0)
+		expect(Math.max(...ys)).toBeGreaterThanOrEqual(4)
+		expect(group?.querySelector("path[fill='#000']")?.getAttribute("d")).toBe(area)
+		expect(group?.querySelector("path[stroke]")?.getAttribute("d")).toBe("M0 0L40 0")
+	})
+
 	it("draws an inset pen inside a closed path only, and centres it on an open one", () => {
 		const target = list()
 		const black = target.paint({ kind: "solid", color: rgba("000000") })

@@ -586,6 +586,31 @@ describe("paintDrawing", () => {
 		expect(Number(texts[1]?.getAttribute("y"))).toBeGreaterThan(Number(texts[0]?.getAttribute("y")))
 	})
 
+	it("anchors right-to-left pieces by their left edge, and leaves the others alone", () => {
+		const target = list(400)
+
+		addText(target, [paragraph([run("שלום, "), run("abc", { bold: true }), run(" עולם.")], { rtl: true, align: "r" })])
+
+		const spans = Array.from(paintDrawing(data(target), context()).querySelectorAll("tspan"), span => ({
+			text: span.textContent ?? "",
+			x: Number(span.getAttribute("x")),
+			direction: span.getAttribute("direction"),
+			embed: span.getAttribute("unicode-bidi"),
+			anchor: span.getAttribute("text-anchor")
+		}))
+		const hebrew = spans.filter(({ text }) => /[\u0590-\u05ff]/.test(text))
+
+		expect(hebrew).toHaveLength(2)
+
+		for (const span of hebrew) expect(span).toMatchObject({ direction: "rtl", embed: "embed", anchor: "end" })
+
+		expect(spans.find(({ text }) => text === "abc")).toMatchObject({ direction: null, embed: null, anchor: null })
+		// The first logical word lies right of the last.
+		expect(hebrew.find(({ text }) => text.includes("שלום"))?.x ?? 0).toBeGreaterThan(
+			hebrew.find(({ text }) => text.includes("עולם"))?.x ?? 0
+		)
+	})
+
 	it("splits runs of one line into tspans, each at its measured place", () => {
 		const target = list()
 

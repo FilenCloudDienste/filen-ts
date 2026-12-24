@@ -144,7 +144,8 @@ export interface PdfImageSource {
 	// Smooth when scaled up (§8.9.5.3).
 	readonly interpolate?: boolean
 	// Changes the decoded pixels in place before they are written (a picture's recolouring). The image is then always
-	// decoded and shared by `key` alone (none: written each time); with no decoder for it, it is written unchanged.
+	// decoded and shared by `key` alone (none: written each time); with no decoder for it or more pixels than may be decoded,
+	// it is written unchanged.
 	readonly transform?: (rgba: Uint8Array) => void
 	// The largest size the upright picture is drawn at, in px (1/96 in) of the page after every transform (see
 	// PdfPage.placedSize): pixels beyond the writer's imageResolution for it are not kept. Without one, all are.
@@ -801,10 +802,11 @@ export class PdfWriter implements PdfObjectSink {
 
 		if (source.transform !== undefined) {
 			const held = key === undefined ? undefined : this.imagesByKey.get(key)
-			// A realm that cannot decode the picture draws it unchanged rather than not at all.
+			// A picture the realm cannot decode, or has too many pixels to, is drawn unchanged rather than not at all.
 			const write = (size: PlacedSize | undefined): Promise<PdfImage> =>
 				this.writeImage(sized(source, size), new ByteSource(source.data)).catch((error: unknown) => {
-					if (!(error instanceof PdfWriteError) || error.reason !== "imageUnsupported") throw error
+					if (!(error instanceof PdfWriteError) || (error.reason !== "imageUnsupported" && error.reason !== "imageTooLarge"))
+						throw error
 
 					return this.image(sized({ data: source.data, ...(source.format === undefined ? {} : { format: source.format }) }, size))
 				})

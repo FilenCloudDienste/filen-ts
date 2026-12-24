@@ -58,6 +58,9 @@ export interface Recorded {
 	readonly composite: string
 	readonly direction: string
 	readonly align: string
+	readonly kerning: string
+	// Clips in force.
+	readonly clips: number
 }
 
 interface State {
@@ -78,6 +81,7 @@ interface State {
 	direction: string
 	letterSpacing: string
 	wordSpacing: string
+	kerning: string
 	caps: string
 	clips: number
 }
@@ -101,6 +105,7 @@ function initial(): State {
 		direction: "inherit",
 		letterSpacing: "0px",
 		wordSpacing: "0px",
+		kerning: "auto",
 		caps: "normal",
 		clips: 0
 	}
@@ -150,7 +155,9 @@ export class RecordingCanvas implements Canvas2DLike<RecordedImage>, RecordedIma
 			shadow: [...s.shadow],
 			composite: s.composite,
 			direction: s.direction,
-			align: s.align
+			align: s.align,
+			kerning: s.kerning,
+			clips: s.clips
 		})
 	}
 
@@ -241,6 +248,12 @@ export class RecordingCanvas implements Canvas2DLike<RecordedImage>, RecordedIma
 	}
 	set wordSpacing(value: string | undefined) {
 		if (value !== undefined) this.state.wordSpacing = value
+	}
+	get fontKerning(): string {
+		return this.state.kerning
+	}
+	set fontKerning(value: string) {
+		this.state.kerning = value
 	}
 	get fontVariantCaps(): string {
 		return this.state.caps
