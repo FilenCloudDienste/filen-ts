@@ -1,7 +1,8 @@
 import type { Mark, MarkType, Node } from "prosemirror-model"
 import { redoDepth, undoDepth } from "prosemirror-history"
 import { NodeSelection, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
-import { LINE_FLOATS, LINE_INTS, LineFloat, LineInt, type HitTester } from "../../text/index"
+import type { Slicing } from "../../slicing"
+import { HitTester, LINE_FLOATS, LINE_INTS, LineFloat, LineInt, type StyleTable } from "../../text/index"
 import {
 	DOCX_EDITOR_COMMANDS,
 	DocxDocBuilder,
@@ -46,8 +47,9 @@ import { flushComposition } from "../review/track"
 import { bindAddedDrawings } from "../objects/edit"
 import { selectedDrawingPositions, toggledDrawing } from "../objects/group"
 import type { StoryTemplate } from "../stories/clone"
+import type { AnnotatedPages } from "./annotations"
 import { DocumentEdits, foldTransactions, StoryEdits, type PendingChange, type StoryChange, type TopEntry } from "./edits"
-import { PagedGeometry, type Affinity, type CaretBox, type HitResult, type PageRect } from "./geometry"
+import { PagedGeometry, type Affinity, type CaretBox, type HitResult, type PageRect, type PageSource } from "./geometry"
 import { DocumentHistory } from "./history"
 import { hitObject, type ObjectHit, type ObjectHitKind } from "./objects"
 import { PageIndex } from "./pages"
@@ -137,6 +139,9 @@ export const RESIDENT_MARGIN = 8
 // While suspended, the stories' views take what they applied at the latest once this many stories' runs of
 // applies wait (each keeps two documents).
 const MAX_BEHIND = 200
+// Times settlePages lays out again from the same page (a header whose height follows the page count may never rest).
+const MAX_PAGE_RUNS = 3
+const NO_PAGES: ReadonlyMap<number, readonly [number, number]> = new Map()
 // Marks of text a revision view hides.
 const HIDDEN_MARKS: Readonly<Partial<Record<RevisionView, readonly MarkType[]>>> = {
 	[RevisionView.Final]: [docxSchema.marks.deletion, docxSchema.marks.move_from],
@@ -206,6 +211,7 @@ export class PagedEditor {
 	// Paged layout is suspended (another surface shows the document): edits are kept up with but laid out
 	// only on resume, from the first page they changed.
 	private suspendedValue = false
+	private viewChangesValue = 0
 	private pendingPage: number | undefined = undefined
 	private revisionMarksValue: RevisionMarks = ALL_REVISION_MARKS
 	// Fields shown as their codes (Word's Alt+F9), and the fields switched the other way one by one (Shift+F9,
@@ -327,6 +333,38 @@ export class PagedEditor {
 
 	get activeRegion(): Region {
 		return this.active.region ?? Region.BODY
+	}
+
+	// `pages` of a layout apart from the editor's, with the stories as they show them (EditAnnotations over them), read
+	// at once. `styles`: that layout's. Nothing may have been edited since that layout began: positions are those of the
+	// document it was laid out from, and a block edited since is on none of its pages.
+	pagesApart(pages: readonly PageDisplayList[], styles: StyleTable): AnnotatedPages {
+		const tester = new HitTester(styles)
+		const source: PageSource = { page: at => pages[at] }
+		const geometries = new Map<number, PagedGeometry>()
+
+		return {
+			pageCount: pages.length,
+			pageInfo: at => pages[at],
+			storyOnPages: story => {
+				const edited = this.storyOf(story)
+
+				if (edited?.region === undefined) return undefined
+
+				let geometry = geometries.get(story)
+
+				if (geometry === undefined) {
+					const index = new PageIndex(edited.edits, edited.region, false)
+
+					for (const page of pages) index.index(page)
+
+					geometry = new PagedGeometry(edited.edits, index, source, tester, edited.region)
+					geometries.set(story, geometry)
+				}
+
+				return { session: edited.session, geometry }
+			}
+		}
 	}
 
 	// Every session (for saving): the body's and those of stories entered.
@@ -1150,6 +1188,8 @@ export class PagedEditor {
 
 		if (!this.edits.setView(view)) return false
 
+		this.viewChangesValue++
+
 		for (const story of this.stories.values()) if (story.region !== undefined) story.index.truncate(0)
 
 		this.changed.clear()
@@ -1168,6 +1208,11 @@ export class PagedEditor {
 
 	get view(): RevisionView {
 		return this.edits.view
+	}
+
+	// How often setView changed the view: each reads every story again, for which a layout apart from before has other parts.
+	get viewChanges(): number {
+		return this.viewChangesValue
 	}
 
 	// Shows every field as its code (Word's Alt+F9) or as its result, laid out again from the first page as
@@ -1435,6 +1480,82 @@ export class PagedEditor {
 		return new Promise((resolve, reject) => {
 			this.settledWaiters.push({ resolve, reject })
 		})
+	}
+
+	// whenSettled(), or once another surface shows the document (suspend): it waits for the resume then.
+	private async settledOrSuspended(): Promise<void> {
+		let stop: (() => void) | undefined
+		const suspended = new Promise<void>(resolve => {
+			const look = (): void => {
+				if (this.suspendedValue) resolve()
+			}
+
+			stop = this.subscribe(look)
+			look()
+		})
+
+		try {
+			await Promise.race([this.whenSettled(), suspended])
+		} finally {
+			stop?.()
+		}
+	}
+
+	// Brings every page up to date with the document for a reader of them all, those out of view too (their page numbers,
+	// counts, headers and footers otherwise wait to be shown, see refreshStale), a slice at a time. True in the turn they
+	// are; false when they cannot be (another surface shows the document meanwhile, or the editor closed). Rejects with a
+	// LayoutFailedError when layout fails.
+	async settlePages(slicing: Slicing): Promise<boolean> {
+		const layout = this.layout
+		const runs = new Map<number, number>()
+		let restless = false
+
+		while (!this.disposed) {
+			if (!this.settled) {
+				if (this.suspendedValue) return false
+
+				await this.settledOrSuspended()
+
+				continue
+			}
+
+			const last = layout.pages.length - 1
+
+			if (restless || ![...layout.stale].some(index => index <= last)) return true
+			if (this.suspendedValue) return false
+
+			const from = this.refreshStale(0, last, undefined, this.now() + slicing.sliceMs)
+
+			if (from < 0) await slicing.pause()
+			else {
+				const count = (runs.get(from) ?? 0) + 1
+
+				runs.set(from, count)
+				restless = count >= MAX_PAGE_RUNS
+			}
+		}
+
+		return false
+	}
+
+	// Brings layout's view of the stories up to their documents for a layout apart, the blocks an edit of most of the body
+	// left for the layout's slices included (LayoutEdits.pending). While suspended no layout writes those: they are
+	// written here, and the resume lays out from the first page, as the pages showing them are not told.
+	async catchUp(slicing: Slicing): Promise<void> {
+		this.keepUp()
+
+		while (!this.disposed && this.edits.pending()) {
+			if (this.suspendedValue) {
+				const until = slicing.now() + slicing.sliceMs
+
+				this.pendingPage = 0
+				this.edits.compact(NO_PAGES, () => slicing.now() >= until)
+				await slicing.pause()
+			} else if (this.settled || this.failure !== undefined) return
+			else await this.settledOrSuspended().catch(() => undefined)
+
+			this.keepUp()
+		}
 	}
 
 	// A layout run in the background (or the font load it waits for): one place hears what it throws
@@ -1809,39 +1930,50 @@ export class PagedEditor {
 		if (this.settledWaiters.length > 0 && this.settled) for (const waiter of this.settledWaiters.splice(0)) waiter.resolve()
 	}
 
-	// Pages in [first, last] showing outdated page numbers or counts are brought up to date.
-	private refreshStale(first: number, last: number, changed?: number[]): void {
+	// Pages in [first, last] showing outdated page numbers or counts are brought up to date, until the clock reaches
+	// `until` (one at least). The page layout runs again from when one needs more than that, else -1.
+	private refreshStale(first: number, last: number, changed?: number[], until = Infinity): number {
 		const layout = this.layout
 
-		if (!layout.final || layout.stale.size === 0) return
+		if (!layout.final || layout.stale.size === 0) return -1
 
 		const updated: number[] = changed ?? []
+		let restart: { readonly page: number; readonly result: "numbers" | "moved" } | undefined
 
 		for (let index = Math.max(0, first); index <= last; index++) {
 			if (!layout.stale.has(index)) continue
 
 			const result = layout.refresh(index)
 
-			if (result === "done") {
-				const page = layout.pages[index]
+			if (result !== "done") {
+				restart = { page: index, result }
 
-				if (page !== undefined) {
-					this.shown[index] = page
-					this.indexPage(page)
-					updated.push(index)
-				}
-			} else {
-				// The body shows page numbers too: laid out again from there; or a header or footer changed height:
-				// to the end (what its height does to the body is no state layout compares).
-				layout.beginEdit(index, result === "numbers" ? [] : undefined)
-				this.background(layout.continue())
-
-				return
+				break
 			}
+
+			const page = layout.pages[index]
+
+			if (page !== undefined) {
+				this.shown[index] = page
+				this.indexPage(page)
+				updated.push(index)
+			}
+
+			if (until !== Infinity && this.now() >= until) break
 		}
 
+		// Those brought up to date go out whatever comes of the next: a run does not announce them again.
 		if (changed === undefined && updated.length > 0)
 			this.emit({ type: "pages", changed: updated, count: this.shown.length, final: true })
+
+		if (restart === undefined) return -1
+
+		// The body shows page numbers too: laid out again from there; or a header or footer changed height: to the end
+		// (what its height does to the body is no state layout compares).
+		layout.beginEdit(restart.page, restart.result === "numbers" ? [] : undefined)
+		this.background(layout.continue())
+
+		return restart.page
 	}
 
 	private indexPage(page: PageDisplayList): void {

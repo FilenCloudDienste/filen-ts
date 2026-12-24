@@ -198,6 +198,9 @@ export class DocumentLayout {
 	readonly dirty = new Set<number>()
 	// Pages kept from an earlier layout whose page number or count fields show old values (see refresh).
 	readonly stale = new Set<number>()
+	// Counts the edits of headers and footers shown on pages: these come up to date one by one (refresh), which
+	// subscribers are not told.
+	storyRevision = 0
 	done: Promise<void> = Promise.resolve()
 	private readonly runStyles: RunStyles
 	private readonly listeners = new Set<(event: LayoutEvent) => void>()
@@ -437,7 +440,11 @@ export class DocumentLayout {
 	// A header, footer or other page story's text changed: the pages showing it become stale (refresh() lays
 	// them out again). Returns the first such page, or -1.
 	restory(story: number): number {
-		return this.driver?.restory(story) ?? -1
+		const first = this.driver?.restory(story) ?? -1
+
+		if (first >= 0) this.storyRevision++
+
+		return first
 	}
 
 	// The page layout restarts at for an edit to what page `page` shows: an earlier one when a keep-with-next
@@ -4506,10 +4513,13 @@ export class LayoutDriver {
 
 		// An edit's blocks left for the slices: the next of them, a slice after the pages laid out before.
 		if (this.catchUp && (through < 0 || through === Infinity)) {
+			const pending = (): boolean => paginator.edits?.pending?.() === true
+
 			this.catchUp = false
 
-			// Not all of them yet: the pages show what they did meanwhile.
-			if (!this.compact(through === Infinity ? Infinity : deadline) && paginator.edits?.pending?.() === true) {
+			// Not all of them yet: the pages show what they did meanwhile. (None once they were written elsewhere, for a
+			// layout apart: a merge is not to start in the middle of the run.)
+			if (pending() && !this.compact(through === Infinity ? Infinity : deadline) && pending()) {
 				this.catchUp = true
 
 				return "more"

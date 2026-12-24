@@ -8,6 +8,7 @@ import { ommlToMathTreeChecked } from "../../math/index"
 import { ByteKeyMap } from "../../odt/write/byteKeys"
 import { paragraphAttributes, runAttributes } from "../../odt/write/inverse"
 import { readProps, StyleChains, type Props } from "../../odt/write/meaning"
+import { percentEncoded, URI_CHARACTERS, uriEscapeAt, uriFragment } from "../../uri"
 import { encodeUtf8, escapeAttribute, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import { odfFieldKept, odfToc } from "./odtFields"
 import { formulaDrawing, formulaText, mathMarkup } from "./odtMath"
@@ -307,8 +308,6 @@ export class Lowering {
 	private paragraphs = 0
 	private scopes = 0
 	private readonly startedComments = new Set<string>()
-	// Whether tracked changes can stay tracked in the story (ODF records them in the body only).
-	private tracked = true
 	private readonly fonts = { face: (family: string) => family }
 
 	private readonly memos = new Map<string, ByteKeyMap<Memo>>()
@@ -402,7 +401,7 @@ export class Lowering {
 	// A part (styles, numbering) as the lowered stories have their markup: measures as numbers, language tags as
 	// BCP 47, only the prefixes the converter declares.
 	normalize(document: XmlDocument): XmlDocument {
-		this.reset(document, { relationship: () => undefined }, true)
+		this.reset(document, { relationship: () => undefined })
 
 		return parseXml(
 			encodeUtf8(
@@ -411,14 +410,13 @@ export class Lowering {
 		)
 	}
 
-	private reset(document: XmlDocument, links: PartLinks, tracked: boolean): void {
+	private reset(document: XmlDocument, links: PartLinks): void {
 		this.made = 0
 		this.document = document
 		this.links = links
 		this.fields = []
 		this.codeFields = 0
 		this.startedComments.clear()
-		this.tracked = tracked
 		this.pendingBreak = undefined
 		this.tocStart = undefined
 		this.tocEnd = undefined
@@ -435,7 +433,7 @@ export class Lowering {
 		document: XmlDocument,
 		links: PartLinks
 	): { readonly blocks: readonly number[]; readonly sections: readonly LoweredSection[] } {
-		this.reset(document, links, true)
+		this.reset(document, links)
 
 		const body = this.child(document.documentElement(), "body")
 		const blocks: number[] = []
@@ -532,9 +530,9 @@ export class Lowering {
 		return kind === undefined ? [] : [`<w:p><w:pPr>${this.breakBefore("", kind)}</w:pPr></w:p>`]
 	}
 
-	// A header's or footer's blocks (tracked changes there shown as accepted: ODF tracks the body only).
+	// A header's or footer's blocks (its tracked changes are recorded in it).
 	story(document: XmlDocument, links: PartLinks, root: "hdr" | "ftr"): string {
-		this.reset(document, links, false)
+		this.reset(document, links)
 		this.inNotes = true
 
 		const blocks: string[] = []
@@ -551,7 +549,7 @@ export class Lowering {
 
 	// The notes or comments part: each note's (comment's) blocks under its own element.
 	notes(document: XmlDocument, links: PartLinks, kind: "footnotes" | "endnotes" | "comments"): string {
-		this.reset(document, links, true)
+		this.reset(document, links)
 		this.inNotes = true
 
 		try {
@@ -690,13 +688,11 @@ export class Lowering {
 			if (text.trim() === "") continue
 
 			blocks.push(
-				this.tracked
-					? `<w:p><w:del${this.attributes(node)}><w:r><w:delText xml:space="preserve">${escapeText(text)}</w:delText></w:r></w:del></w:p>`
-					: ""
+				`<w:p><w:del${this.attributes(node)}><w:r><w:delText xml:space="preserve">${escapeText(text)}</w:delText></w:r></w:del></w:p>`
 			)
 		}
 
-		return blocks.filter(block => block !== "")
+		return blocks
 	}
 
 	private paragraph(node: number, out: string[], sectionEnd: (sectPr: string) => void): void {
@@ -1179,8 +1175,8 @@ export class Lowering {
 
 		// The anchor names a place in the target (ECMA-376 Part 1 §17.16.22): its fragment.
 		if (relationship !== undefined && relationship.external)
-			target = anchor === undefined ? relationship.target : `${relationship.target}#${fragment(anchor)}`
-		else if (anchor !== undefined) target = `#${fragment(anchor)}`
+			target = anchor === undefined ? relationship.target : `${relationship.target}#${uriFragment(anchor)}`
+		else if (anchor !== undefined) target = `#${uriFragment(anchor)}`
 
 		const linked = target === undefined || this.suppressed() ? undefined : this.linkId(target)
 
@@ -1197,15 +1193,6 @@ export class Lowering {
 
 	private change(node: number, kind: "ins" | "del", moved: boolean, state: ParagraphOut): void {
 		if (moved) this.lossy.add("trackedChange")
-
-		if (!this.tracked) {
-			// Shown as accepted where ODF cannot track it.
-			this.lossy.add("trackedChange")
-
-			if (kind === "ins") this.inline(node, state)
-
-			return
-		}
 
 		state.out += `<w:${kind}${this.attributes(node, ["w:author", "w:date", "w:id"])}>`
 		this.within(node, state)
@@ -2839,7 +2826,7 @@ export function fieldCode(instruction: string): string {
 // mark preceded by a backslash (ECMA-376 Part 1 §17.16.1).
 export function hyperlinkTarget(instruction: string): string | undefined {
 	const anchor = /\\l\s+"((?:[^"\\]|\\.)*)"|\\l\s+(\S+)/u.exec(instruction)
-	const place = anchor === null ? undefined : `#${fragment(unescapeField(anchor[1]) ?? anchor[2] ?? "")}`
+	const place = anchor === null ? undefined : `#${uriFragment(unescapeField(anchor[1]) ?? anchor[2] ?? "")}`
 	const url = /HYPERLINK\s+"((?:[^"\\]|\\.)*)"|HYPERLINK\s+(\S+)/iu.exec(instruction)
 	const found = unescapeField(url?.[1]) ?? url?.[2]
 	const target = found === undefined || found === "" || found.startsWith("\\") ? undefined : found
@@ -2850,26 +2837,6 @@ export function hyperlinkTarget(instruction: string): string | undefined {
 function unescapeField(text: string | undefined): string | undefined {
 	return text?.replace(/\\([\\"])/gu, "$1")
 }
-
-// A bookmark or anchor name as a URI fragment (RFC 3986 §3.5): every character but pchar, "/" and "?" percent-encoded
-// as UTF-8, "#" among them, and "%" but where it begins an escape already (§2.4).
-function fragment(name: string): string {
-	let out = ""
-	let at = 0
-
-	for (const char of name) {
-		if (URI_CHARACTERS.includes(char) || (char === "%" && /^[0-9A-Fa-f]{2}$/u.test(name.slice(at + 1, at + 3)))) out += char
-		else for (const byte of UTF8.encode(char)) out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`
-
-		at += char.length
-	}
-
-	return out
-}
-
-// Characters a URI holds as they are (RFC 3986 §2.2, §2.3), but "#" (one only) and "%" (an escape only).
-const URI_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?@!$&'()*+,;="
-const UTF8 = new TextEncoder()
 
 // A link target as a URI (RFC 3986), encoded the way LibreOffice encodes one: a Windows path as a file URI, every other character
 // percent-encoded as UTF-8 (RFC 3987 §3.1), a fragment's further "#" too; a relative reference whose first segment
@@ -2896,12 +2863,11 @@ export function linkUri(target: string): string | undefined {
 			URI_CHARACTERS.includes(char) ||
 			((char === "[" || char === "]") && at >= authority && at < authority + authorityLength) ||
 			(char === "#" && !fragment) ||
-			(char === "%" && /^[0-9A-Fa-f]{2}$/u.test(text.slice(at + 1, at + 3)))
+			uriEscapeAt(text, at)
 
 		if (char === "#") fragment = true
 
-		if (kept) out += char
-		else for (const byte of UTF8.encode(char)) out += `%${byte.toString(16).toUpperCase().padStart(2, "0")}`
+		out += kept ? char : percentEncoded(char)
 
 		at += char.length
 	}

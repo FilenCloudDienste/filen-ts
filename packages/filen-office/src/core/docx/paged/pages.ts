@@ -17,10 +17,12 @@ export class PageIndex {
 	// Entries the story's last edit replaced by others for the same blocks (see replace), to what replaced them.
 	private readonly aliases = new Map<TopEntry, TopEntry>()
 
-	constructor(story: StoryEdits, region: Region = Region.BODY) {
+	// `follows`: kept through the story's edits (else read before the next one, and let go).
+	constructor(story: StoryEdits, region: Region = Region.BODY, follows = true) {
 		this.story = story
 		this.region = region
-		story.watch(this)
+
+		if (follows) story.watch(this)
 	}
 
 	// An edit replaced entries by new ones for the same blocks, whose pages a relayout may keep (a table whose

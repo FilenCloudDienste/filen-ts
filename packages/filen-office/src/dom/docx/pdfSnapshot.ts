@@ -6,8 +6,11 @@ import {
 	SourceInt,
 	objectTurnsOf,
 	ref,
+	refItem,
+	refPart,
 	type DocumentLayout,
 	type DocxModel,
+	type LayoutEdits,
 	type PageDisplayList,
 	type PropertyResolver,
 	type PropsStore,
@@ -33,10 +36,19 @@ import { TrackedLook, type RunStyleInfo } from "../../core/docx/layout/styles"
 import { TextEffectTables } from "../../core/docx/layout/textEffects"
 import { symbolTable, type FontManager, type FontRequest, type FontSlot } from "../../core/fonts/index"
 import { LINE_FLOATS, LINE_INTS, LineInt } from "../../core/text/index"
-import { sliceClock, type Slicing } from "../../core/slicing"
+import { sliceClock, type SliceClock, type Slicing } from "../../core/slicing"
 import { pdfLanguage } from "../../core/docx/pdf/lang"
 import { coreProperties } from "../../core/opc/coreTitle"
-import { bookmarkIndex, paragraphLinks, paragraphOf, sourceLinkMap } from "./links"
+import { raceSignal } from "../encryption/turns"
+import {
+	bookmarkParagraph,
+	bookmarkPlaces,
+	bookmarkSpelling,
+	paragraphLinks,
+	paragraphOf,
+	sourceLinkMap,
+	type BookmarkPlace
+} from "./links"
 import type { DocxPdfMarkup } from "./annotate"
 import type { DocxMedia, DocxObjectData } from "./protocol"
 import { revisionAuthorRgb } from "../../core/docx/pdf/review"
@@ -54,6 +66,11 @@ export interface DocxPdfLive {
 	readonly resolver: PropertyResolver
 	readonly store: PropsStore
 	readonly view: RevisionView
+	// An editor's edits as laid out: which source blocks overlay parts stand for, the rows of edited tables, and what
+	// keeps the editor's own layout from merging overlays (it would move the pages) while they are read.
+	readonly edits?: Pick<LayoutEdits, "sourceBlock" | "rows" | "holdCompaction"> | undefined
+	// Brings an editor's layout up to date before its pages are read; absent: the layout's run under way ends first.
+	readonly settle?: (() => Promise<void>) | undefined
 	objects(ids: readonly number[]): Promise<readonly DocxObjectData[]>
 	// Called unbound: what reading needs is all it may hold (a snapshot's reader keeps it for the export).
 	readonly media: (partName: string) => Promise<DocxMedia | null>
@@ -285,26 +302,59 @@ function childrenOf(part: StoryPart, parent: number, kind: number): number[] {
 // skip, and what a row narrower than the widest leaves, as cells of their own), each with its span (w:gridSpan)
 // and the rows of its vertical merge (w:vMerge), and where each cell item sits among them.
 interface TableShape {
+	// By row and cell (refs).
 	readonly rows: ReadonlyMap<number, number>
 	readonly columns: readonly DocxPdfColumn[][]
 	readonly cells: ReadonlyMap<number, number>
 	readonly headers: readonly boolean[]
 }
 
+// Tables laid out with the rows of their own part.
 const tableShapes = new WeakMap<StoryPart, Map<number, TableShape>>()
 
-function tableShape(part: StoryPart, table: number, store: PropsStore): TableShape {
-	let shapes = tableShapes.get(part)
+function tableShape(context: RoleContext, part: StoryPart, table: number): TableShape {
+	const key = ref(part.index, table)
+	const edited = context.edits?.rows?.get(key)
+	let shapes = edited === undefined ? tableShapes.get(part) : context.shapes
 
 	if (shapes === undefined) {
 		shapes = new Map()
 		tableShapes.set(part, shapes)
 	}
 
-	const known = shapes.get(table)
+	let shape = shapes.get(key)
 
-	if (known !== undefined) return known
+	if (shape === undefined) {
+		shape = shapeOf(edited === undefined ? sourceRows(part, table) : editedRows(context.model, edited), context.store)
+		shapes.set(key, shape)
+	}
 
+	return shape
+}
+
+interface TableRow {
+	readonly part: StoryPart
+	readonly item: number
+}
+
+function sourceRows(part: StoryPart, table: number): TableRow[] {
+	return childrenOf(part, table, Item.Row).map(item => ({ part, item }))
+}
+
+// The rows of a table whose rows changed (LayoutEdits.rows), those not placed left out.
+function editedRows(model: DocxModel, refs: Float64Array): TableRow[] {
+	const out: TableRow[] = []
+
+	for (const value of refs) {
+		const part = Number.isNaN(value) ? undefined : model.parts[refPart(value)]
+
+		if (part !== undefined) out.push({ part, item: refItem(value) })
+	}
+
+	return out
+}
+
+function shapeOf(tableRows: readonly TableRow[], store: PropsStore): TableShape {
 	const rows = new Map<number, number>()
 	const cells = new Map<number, number>()
 	const columns: DocxPdfColumn[][] = []
@@ -312,7 +362,7 @@ function tableShape(part: StoryPart, table: number, store: PropsStore): TableSha
 	let width = 0
 	const starts: { column: number; grid: number; merge: "restart" | "continue" | undefined }[][] = []
 
-	for (const row of childrenOf(part, table, Item.Row)) {
+	for (const { part, item: row } of tableRows) {
 		const index = rows.size
 		const trPr = part.rows.trPr[part.aux[row] ?? -1] ?? -1
 		const rowProps = trPr >= 0 ? store.rowLook(part.document, trPr) : undefined
@@ -322,7 +372,7 @@ function tableShape(part: StoryPart, table: number, store: PropsStore): TableSha
 		const placed: { column: number; grid: number; merge: "restart" | "continue" | undefined }[] = []
 		let grid = 0
 
-		rows.set(row, index)
+		rows.set(ref(part.index, row), index)
 		headers.push(rowProps?.header === true)
 
 		if (before > 0) {
@@ -335,7 +385,7 @@ function tableShape(part: StoryPart, table: number, store: PropsStore): TableSha
 			const props = tcPr >= 0 ? store.cellLook(part.document, tcPr) : undefined
 			const span = Math.max(1, props?.gridSpan ?? 1)
 
-			cells.set(cell, own.length)
+			cells.set(ref(part.index, cell), own.length)
 			placed.push({ column: own.length, grid, merge: props?.vMerge })
 			own.push({ span, top: index, end: index })
 			grid += span
@@ -393,18 +443,35 @@ function tableShape(part: StoryPart, table: number, store: PropsStore): TableSha
 		if (missing > 0) own.push({ span: missing, top: index, end: index })
 	})
 
-	const shape = { rows, columns, cells, headers }
-
-	shapes.set(table, shape)
-
-	return shape
+	return { rows, columns, cells, headers }
 }
 
-// The table cells around a paragraph, outermost first.
-function cellsOf(part: StoryPart, partIndex: number, item: number, store: PropsStore): DocxPdfCell[] {
+// The table cells around a paragraph, outermost first. An edited block is laid out from an overlay part without what
+// surrounds it: from its top the climb goes on around the source block it stands for.
+function cellsOf(context: RoleContext, paragraphPart: StoryPart, paragraph: number): DocxPdfCell[] {
 	const out: DocxPdfCell[] = []
+	const { model, edits } = context
+	let part = paragraphPart
+	// The item of `part` the climb began at, inside the block that stands for a source block (if any).
+	let from = paragraph
+	const enter = (source: number): number => {
+		const next = source < 0 ? undefined : model.parts[refPart(source)]
 
-	for (let at = part.parent(item); at >= 0; at = part.parent(at)) {
+		if (next === undefined) return -1
+
+		part = next
+		from = refItem(source)
+
+		return part.parent(from)
+	}
+
+	for (let at = part.parent(from); ; at = part.parent(at)) {
+		if (at < 0) {
+			at = enter(edits?.sourceBlock?.(part.index, from) ?? -1)
+
+			if (at < 0) break
+		}
+
 		if (part.kinds[at] !== Item.Cell) continue
 
 		let row = part.parent(at)
@@ -417,16 +484,27 @@ function cellsOf(part: StoryPart, partIndex: number, item: number, store: PropsS
 
 		if (row < 0 || table < 0) continue
 
-		const shape = tableShape(part, table, store)
-		const index = shape.rows.get(row) ?? 0
+		const rowRef = ref(part.index, row)
+		const cellRef = ref(part.index, at)
+		// A row written again stands for its table itself (the overlay's own table only wraps it).
+		const source = edits?.sourceBlock?.(part.index, row) ?? -1
+
+		if (source >= 0 && source !== (edits?.sourceBlock?.(part.index, table) ?? -1)) {
+			enter(source)
+			table = from
+		}
+
+		const shape = tableShape(context, part, table)
+		const index = shape.rows.get(rowRef) ?? 0
 
 		out.push({
-			table: ref(partIndex, table),
+			table: ref(part.index, table),
 			row: index,
-			cell: shape.cells.get(at) ?? 0,
+			cell: shape.cells.get(cellRef) ?? 0,
 			header: shape.headers[index] === true,
 			columns: shape.columns[index] ?? []
 		})
+		at = table
 	}
 
 	return out.reverse()
@@ -436,6 +514,9 @@ interface RoleContext {
 	readonly model: DocxModel
 	readonly resolver: PropertyResolver
 	readonly store: PropsStore
+	readonly edits: DocxPdfLive["edits"]
+	// Tables whose rows edits changed, for one reading of the pages (the next edit gives them other rows).
+	readonly shapes: Map<number, TableShape>
 }
 
 function roleOf(context: RoleContext, page: PageDisplayList, source: number): { role: DocxPdfRole; key: string } {
@@ -459,7 +540,7 @@ function roleOf(context: RoleContext, page: PageDisplayList, source: number): { 
 	const row = part.paragraphRow(item)
 	const pPr = row < 0 ? -1 : (part.paragraphs.pPr[row] ?? -1)
 	const props = context.resolver.paragraph(context.store.paragraphLook(part.document, pPr)).props
-	const cells = cellsOf(part, partIndex, item, context.store)
+	const cells = cellsOf(context, part, item)
 	const outline = props.outlineLevel
 	const key = `${partIndex}:${item}`
 
@@ -527,19 +608,186 @@ function drawingImages(object: DocxPdfObject): string[] {
 	)
 }
 
+// How often the pages are read again for a layout that moved meanwhile; the last time in one go.
+const ATTEMPTS = 4
+
 export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapshotOptions): Promise<DocxPdfDocument> {
-	const { model, layout, fonts, resolver, store, view } = live
-	const signal = options.signal
-	const copy = options.copy === true
+	const release = live.edits?.holdCompaction?.()
+
+	try {
+		return await settledDocument(live, options)
+	} finally {
+		release?.()
+	}
+}
+
+async function settledDocument(live: DocxPdfLive, options: DocxPdfSnapshotOptions): Promise<DocxPdfDocument> {
+	const { layout } = live
 	const clock = options.slicing === undefined ? undefined : sliceClock(options.slicing)
 
-	await layout.done
+	for (let attempt = 1; ; attempt++) {
+		const last = attempt === ATTEMPTS
+
+		await upToDate(live, options.signal)
+
+		if (layout.cancelled || (last && !layout.final)) throw new DocxPdfSnapshotError("The document is not laid out")
+		if (!layout.final) continue
+
+		// An edit during a pause lays the live pages out again in place: what was read before no longer goes with what
+		// is read after. A final layout says nothing until then, but counts edited headers and footers apart (evicting
+		// and restoring pages is not announced).
+		const revision = layout.storyRevision
+		let moved = false
+		const unsubscribe = layout.subscribe(() => {
+			moved = true
+		})
+
+		try {
+			const document = await readDocument(live, options, clock, last ? undefined : () => moved || layout.storyRevision !== revision)
+
+			if (document !== undefined) return document
+		} finally {
+			unsubscribe()
+		}
+	}
+}
+
+// Waits for the layout to be final (for as long as it is suspended, or until the abort).
+async function upToDate(live: DocxPdfLive, signal: { readonly aborted: boolean } | undefined): Promise<void> {
+	const { layout } = live
 
 	checkAbort(signal)
 
-	if (layout.cancelled || !layout.final) throw new DocxPdfSnapshotError("The document is not laid out")
+	try {
+		await raceSignal(live.settle?.() ?? layout.done, signal)
+
+		// A run waiting for fonts, or one begun meanwhile.
+		if (!layout.final && !layout.cancelled) await raceSignal(layout.continue(), signal)
+	} finally {
+		checkAbort(signal)
+	}
+}
+
+// What the pages show, read in one state of the layout.
+interface ReadPages {
+	readonly pages: DocxPdfPage[]
+	readonly links: readonly DocxPdfLinkTarget[]
+	readonly objectIds: readonly number[]
+	readonly outline: readonly DocxPdfOutlineEntry[]
+	readonly destinations: ReadonlyMap<string, PageStart>
+	readonly markup: DocxPdfMarkup | undefined
+	readonly pageColor: string
+}
+
+interface PageStart {
+	readonly page: number
+	readonly y: number
+}
+
+// The document as the layout has it, or undefined once `moved` says that changed. Without `moved` the pages and the
+// objects on them are read without giving the host a turn: an edit drops the overlay part it writes again, with the
+// objects there. The styles the pages name by id stay as they are.
+async function readDocument(
+	live: DocxPdfLive,
+	options: DocxPdfSnapshotOptions,
+	clock: SliceClock | undefined,
+	moved: (() => boolean) | undefined
+): Promise<DocxPdfDocument | undefined> {
+	const { model, layout, fonts, resolver } = live
+	const signal = options.signal
+	const turns = moved === undefined ? undefined : clock
+	const read = await readPages(live, options, turns, moved)
+
+	checkAbort(signal)
+
+	if (read === undefined) return undefined
+
+	const { pages, links, outline, destinations, markup, pageColor } = read
+	const comments = markup?.comments ?? []
+	const objects = new Map<number, DocxPdfObject>()
+	const ids = read.objectIds
+	// Sliced, the objects are asked for a few at a time: building them may never give the host a turn on its own.
+	const step = turns === undefined ? ids.length : OBJECT_CHUNK
+
+	for (let at = 0; at < ids.length; at += step) {
+		// The last page gave the host its turn already.
+		if (at > 0 && turns?.due === true) await turns.pause()
+
+		for (const object of await live.objects(ids.slice(at, at + step))) objects.set(object.id, pdfObject(object))
+
+		checkAbort(signal)
+
+		if (moved?.() === true) return undefined
+	}
 
 	const { styles, faces, textEffects } = await stylesOf(layout, fonts, signal)
+
+	checkAbort(signal)
+
+	if (moved?.() === true) return undefined
+
+	// The pictures are read as the painter reaches their pages (writeDocxPdf), not all held at once.
+	const mediaPages = new Map<string, [number, number]>()
+
+	for (let index = 0; index < pages.length; index++) {
+		const page = pages[index]
+
+		if (page === undefined) continue
+
+		for (let o = 0; o < page.objectCount; o++) {
+			const object = objects.get(page.objectInts[o * OBJECT_INTS] ?? -1)
+
+			if (object === undefined) continue
+
+			for (const part of drawingImages(object)) {
+				const range = mediaPages.get(part)
+
+				if (range === undefined) mediaPages.set(part, [index, index])
+				else range[1] = index
+			}
+		}
+	}
+
+	// The document defaults' language, else the one its theme fonts are picked for (w:themeFontLang, §17.15.1.88).
+	const defaults = resolver.run(resolver.paragraph({}), {}).lang
+	const theme = model.settings.themeFontLanguages
+	const lang = [defaults.latin, defaults.eastAsia, defaults.bidi, theme?.latin, theme?.eastAsia, theme?.bidi]
+		.map(pdfLanguage)
+		.find(value => value !== undefined)
+	const core = await coreProperties(model.package.opc)
+
+	return {
+		pages,
+		...(pageColor === "" ? {} : { pageColor }),
+		styles,
+		faces,
+		decorations: layout.decorations.slice(),
+		links,
+		objects,
+		media: new Map(),
+		mediaPages,
+		readMedia: bytesReader(live.media),
+		destinations,
+		outline,
+		lang,
+		title: core.title ?? options.title,
+		properties: { author: core.author, subject: core.subject, keywords: core.keywords },
+		...(textEffects.paints.length === 0 ? {} : { paints: textEffects.paints, strokes: textEffects.strokes }),
+		...(comments.length === 0 ? {} : { comments }),
+		...(live.markup === undefined || markup === undefined || markup.bars.size === 0 ? {} : { changeBarColor: live.markup.barColor })
+	}
+}
+
+// The pages with what they hold, or undefined once `moved` (after a turn `clock` gave the host).
+async function readPages(
+	live: DocxPdfLive,
+	options: DocxPdfSnapshotOptions,
+	clock: SliceClock | undefined,
+	moved: (() => boolean) | undefined
+): Promise<ReadPages | undefined> {
+	const { model, layout, resolver, store, view, edits } = live
+	const signal = options.signal
+	const copy = options.copy === true
 	const links: DocxPdfLinkTarget[] = []
 	const linkKeys = new Map<string, number>()
 	const linkIndex = (target: DocxPdfLinkTarget): number => {
@@ -554,13 +802,13 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 
 		return index
 	}
-	const roleContext: RoleContext = { model, resolver, store }
+	const roleContext: RoleContext = { model, resolver, store, edits, shapes: new Map() }
 	const pages: DocxPdfPage[] = []
 	const objectIds = new Set<number>()
 	const outline: DocxPdfOutlineEntry[] = []
 	const headingsSeen = new Set<string>()
 	// Where each paragraph starts ("part:item" of its first line), for bookmarks.
-	const starts = new Map<string, { page: number; y: number }>()
+	const starts = new Map<string, PageStart>()
 	const markupReader = live.markup
 	// The pages the markup is placed on.
 	const markupPages: PageDisplayList[] | undefined = markupReader?.kind === "pages" ? [] : undefined
@@ -663,16 +911,13 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 		})
 
 		if (clock?.due === true) await clock.pause()
+		if (moved?.() === true) return undefined
 	}
 
 	objectIds.delete(-1)
 
 	const markup =
 		markupReader === undefined ? undefined : markupReader.kind === "pages" ? markupReader.read(markupPages ?? []) : markupReader.read()
-	const comments = markup?.comments ?? []
-
-	// Pages laid out again for the snapshot go now.
-	if (markupPages !== undefined) markupPages.length = 0
 
 	if (markup !== undefined && markup.bars.size > 0) {
 		for (let index = 0; index < pages.length; index++) {
@@ -683,88 +928,101 @@ export async function docxPdfSnapshot(live: DocxPdfLive, options: DocxPdfSnapsho
 		}
 	}
 
-	checkAbort(signal)
-
-	const objects = new Map<number, DocxPdfObject>()
-	const ids = [...objectIds]
-	// Sliced, the objects are asked for a few at a time: building them may never give the host a turn on its own.
-	const step = clock === undefined ? ids.length : OBJECT_CHUNK
-
-	for (let at = 0; at < ids.length; at += step) {
-		// The last page gave the host its turn already.
-		if (at > 0 && clock?.due === true) await clock.pause()
-
-		for (const object of await live.objects(ids.slice(at, at + step))) objects.set(object.id, pdfObject(object))
-
-		checkAbort(signal)
-	}
-
-	checkAbort(signal)
-
-	// The pictures are read as the painter reaches their pages (writeDocxPdf), not all held at once.
-	const mediaPages = new Map<string, [number, number]>()
-
-	for (let index = 0; index < pages.length; index++) {
-		const page = pages[index]
-
-		if (page === undefined) continue
-
-		for (let o = 0; o < page.objectCount; o++) {
-			const object = objects.get(page.objectInts[o * OBJECT_INTS] ?? -1)
-
-			if (object === undefined) continue
-
-			for (const part of drawingImages(object)) {
-				const range = mediaPages.get(part)
-
-				if (range === undefined) mediaPages.set(part, [index, index])
-				else range[1] = index
-			}
-		}
-	}
-
-	const destinations = new Map<string, { page: number; y: number }>()
-
-	for (const [name, target] of bookmarkIndex(model)) {
-		const part = model.parts[target.part]
-
-		if (part === undefined) continue
-
-		const start = starts.get(`${target.part}:${paragraphOf(part, target.item)}`)
-
-		if (start !== undefined) destinations.set(name, start)
-	}
-
-	// The document defaults' language, else the one its theme fonts are picked for (w:themeFontLang, §17.15.1.88).
-	const defaults = resolver.run(resolver.paragraph({}), {}).lang
-	const theme = model.settings.themeFontLanguages
-	const lang = [defaults.latin, defaults.eastAsia, defaults.bidi, theme?.latin, theme?.eastAsia, theme?.bidi]
-		.map(pdfLanguage)
-		.find(value => value !== undefined)
-	const core = await coreProperties(model.package.opc)
-
-	const pageColor = layout.pageColor()
+	const destinations = destinationsOf(model, starts, edits)
 
 	return {
 		pages,
-		...(pageColor === "" ? {} : { pageColor }),
-		styles,
-		faces,
-		decorations: layout.decorations.slice(),
-		links,
-		objects,
-		media: new Map(),
-		mediaPages,
-		readMedia: bytesReader(live.media),
-		destinations,
+		links: linkedAsSpelled(links, destinations),
+		objectIds: [...objectIds],
 		outline,
-		lang,
-		title: core.title ?? options.title,
-		properties: { author: core.author, subject: core.subject, keywords: core.keywords },
-		...(textEffects.paints.length === 0 ? {} : { paints: textEffects.paints, strokes: textEffects.strokes }),
-		...(comments.length === 0 ? {} : { comments }),
-		...(markupReader === undefined || markup === undefined || markup.bars.size === 0 ? {} : { changeBarColor: markupReader.barColor })
+		destinations,
+		markup,
+		pageColor: layout.pageColor()
 	}
+}
+
+// Where each bookmark's paragraph starts, for those laid out: of several of one name the first on a page (an edited
+// paragraph's in the overlay part it is laid out from).
+function destinationsOf(model: DocxModel, starts: ReadonlyMap<string, PageStart>, edits: DocxPdfLive["edits"]): Map<string, PageStart> {
+	const out = new Map<string, PageStart>()
+	const between: (readonly [name: string, place: BookmarkPlace, part: StoryPart])[] = []
+
+	for (const [name, place] of bookmarkPlaces(model)) {
+		const part = model.parts[place.part]
+
+		if (part === undefined || out.has(name)) continue
+
+		const start = starts.get(`${place.part}:${bookmarkParagraph(part, place.item)}`)
+
+		if (start !== undefined) out.set(name, start)
+		else between.push([name, place, part])
+	}
+
+	const replaced = between.length === 0 ? starts : replacedStarts(starts, edits)
+
+	// Between blocks, and the next paragraph is edited or not laid out.
+	for (const [name, place, part] of between) {
+		if (out.has(name) || paragraphOf(part, place.item) >= 0) continue
+
+		const startOf = (item: number): PageStart | undefined => {
+			const key = `${place.part}:${item}`
+
+			return starts.get(key) ?? replaced.get(key)
+		}
+		// Of a paragraph after the bookmark or a table around it: rows written again start there for the table alone.
+		const aroundOf = (paragraph: number): PageStart | undefined => {
+			let first: PageStart | undefined
+
+			for (let at = paragraph; at > place.item; at = part.parent(at)) first = firstStart(first, startOf(at))
+
+			return first
+		}
+		const next = aroundOf(bookmarkParagraph(part, place.item, paragraph => aroundOf(paragraph) !== undefined))
+		const nearest = bookmarkParagraph(part, place.item, paragraph => startOf(paragraph) !== undefined)
+		const start = next === undefined || nearest > place.item ? firstStart(next, startOf(nearest)) : next
+
+		if (start !== undefined) out.set(name, start)
+	}
+
+	return out
+}
+
+function firstStart(a: PageStart | undefined, b: PageStart | undefined): PageStart | undefined {
+	if (a === undefined || b === undefined) return a ?? b
+
+	return a.page < b.page || (a.page === b.page && a.y <= b.y) ? a : b
+}
+
+// Where the source blocks edited ones stand for start (a table, where the first of its rows written again does).
+function replacedStarts(starts: ReadonlyMap<string, PageStart>, edits: DocxPdfLive["edits"]): ReadonlyMap<string, PageStart> {
+	const out = new Map<string, PageStart>()
+
+	if (edits?.sourceBlock === undefined) return out
+
+	for (const [key, start] of starts) {
+		const at = key.indexOf(":")
+		let source = edits.sourceBlock(Number(key.slice(0, at)), Number(key.slice(at + 1)))
+
+		// A paragraph edited in a row written again stands for that row's, and the row for the table.
+		while (source >= 0) {
+			const sourceKey = `${refPart(source)}:${refItem(source)}`
+
+			if (!out.has(sourceKey)) out.set(sourceKey, start)
+
+			source = edits.sourceBlock(refPart(source), refItem(source))
+		}
+	}
+
+	return out
+}
+
+// The links with their bookmarks named as the destinations are.
+function linkedAsSpelled(links: readonly DocxPdfLinkTarget[], destinations: ReadonlyMap<string, PageStart>): DocxPdfLinkTarget[] {
+	const spelling = bookmarkSpelling(destinations.keys())
+
+	return links.map(link =>
+		link.kind === "internal" && link.anchor !== "_top" ? { kind: "internal", anchor: spelling(link.anchor) ?? link.anchor } : link
+	)
 }
 
 // The snapshot's picture reader: it outlives the snapshot's build (the painter reads as it goes), so it closes over

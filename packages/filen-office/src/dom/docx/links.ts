@@ -1,5 +1,7 @@
+import { classifyLink } from "@filen/shared/linkPolicy"
 import { hasSwitch, parseFieldCode } from "../../core/docx/fields/code"
 import { Item, RevisionView, SOURCE_MAP_INTS, type DocxModel, type StoryPart } from "../../core/docx/index"
+import { uriFragment } from "../../core/uri"
 import type { DocxLinkTarget } from "./protocol"
 
 // Hyperlinks of a laid-out paragraph as ranges of its text: w:hyperlink content, a HYPERLINK field's result
@@ -13,6 +15,30 @@ export interface LinkRange {
 	readonly start: number
 	readonly end: number
 	readonly target: DocxLinkTarget
+}
+
+// `target` with the place in it an anchor names as its fragment, unless it has one.
+function withFragment(target: string, anchor: string | undefined): string {
+	if (anchor === undefined || anchor.length === 0) return target
+
+	// As the link policy reads it: a space left at its end would stand inside the address.
+	const address = target.trim()
+	const hash = address.indexOf("#")
+
+	if (hash < 0) return `${address}#${uriFragment(anchor)}`
+
+	return hash === address.length - 1 ? address + uriFragment(anchor) : address
+}
+
+// A link naming an outside target, an anchor, or both: the anchor is then a place in that target (ECMA-376 Part 1
+// §17.16.22). Beside a target no link opens (another scheme, a relative path) it is tried as the document's own bookmark.
+function linkTarget(href: string | undefined, anchor: string | undefined, tooltip: string | undefined): DocxLinkTarget | undefined {
+	const place = anchor === "" ? undefined : anchor
+
+	if (href === undefined || href.length === 0 || (place !== undefined && classifyLink(href).kind !== "external"))
+		return place === undefined ? undefined : { kind: "internal", anchor: place, tooltip }
+
+	return { kind: "external", href: withFragment(href, place), tooltip }
 }
 
 const QUOTED = /"([^"]*)"|(\S+)/g
@@ -46,25 +72,17 @@ export function parseHyperlinkField(instruction: string): DocxLinkTarget | undef
 		pending = undefined
 	}
 
-	if (anchor !== undefined && anchor.length > 0) return { kind: "internal", anchor, tooltip }
-	if (href !== undefined && href.length > 0) return { kind: "external", href, tooltip }
-
-	return undefined
+	return linkTarget(href, anchor, tooltip)
 }
 
 function hyperlinkTarget(part: StoryPart, item: number): DocxLinkTarget | undefined {
 	const link = part.hyperlink(item)
 
-	if (link.anchor !== undefined && link.anchor.length > 0) return { kind: "internal", anchor: link.anchor, tooltip: link.tooltip }
-
 	// Only external relationships are links; an internal part target is never navigated to.
-	if (link.external && link.target !== undefined && link.target.length > 0) {
-		const href = link.docLocation === undefined || link.docLocation.length === 0 ? link.target : `${link.target}#${link.docLocation}`
+	const href = link.external ? link.target : undefined
+	const target = linkTarget(href, link.anchor, link.tooltip)
 
-		return { kind: "external", href, tooltip: link.tooltip }
-	}
-
-	return undefined
+	return target?.kind === "external" ? { ...target, href: withFragment(target.href, link.docLocation) } : target
 }
 
 // The text of a field's result (between its separate and end characters) as layout shows it.
@@ -309,23 +327,113 @@ export function paragraphLinks(part: StoryPart, paragraph: number, text: string,
 	return out
 }
 
-// Bookmark name -> where it starts, built once per model.
-export function bookmarkIndex(model: DocxModel): Map<string, { part: number; item: number }> {
-	const out = new Map<string, { part: number; item: number }>()
+export interface BookmarkPlace {
+	readonly part: number
+	readonly item: number
+}
 
-	model.parts.forEach((part: StoryPart | undefined, partIndex) => {
+// Every bookmark's name and where it starts, in part order. An edited block's bookmarks come again, later: in the
+// overlay part it is laid out from.
+export function* bookmarkPlaces(model: DocxModel): Generator<readonly [name: string, place: BookmarkPlace]> {
+	for (let index = 0; index < model.parts.length; index++) {
 		// An editing layout's model drops the parts edits replaced.
-		if (part === undefined) return
+		const part: StoryPart | undefined = model.parts[index]
+
+		if (part === undefined) continue
 
 		for (let row = 0; row < part.bookmarks.count; row++) {
 			const item = part.bookmarks.start[row] ?? -1
 			const name = part.bookmarkName(row)
 
-			if (item >= 0 && name !== undefined && !out.has(name)) out.set(name, { part: partIndex, item })
+			if (item >= 0 && name !== undefined) yield [name, { part: index, item }]
 		}
-	})
+	}
+}
+
+// Bookmark name -> where it starts, built once per model.
+export function bookmarkIndex(model: DocxModel): Map<string, BookmarkPlace> {
+	const out = new Map<string, BookmarkPlace>()
+
+	for (const [name, place] of bookmarkPlaces(model)) if (!out.has(name)) out.set(name, place)
 
 	return out
+}
+
+// How the document spells the bookmark an anchor names: Word's names match in any case (the first of several wins), an
+// OpenDocument text's may differ in case alone, so the exact name comes first.
+export function bookmarkSpelling(names: Iterable<string>): (anchor: string) => string | undefined {
+	const exact = new Set<string>()
+	const folded = new Map<string, string>()
+
+	for (const name of names) {
+		const key = name.toLowerCase()
+
+		exact.add(name)
+
+		if (!folded.has(key)) folded.set(key, name)
+	}
+
+	return anchor => (exact.has(anchor) ? anchor : folded.get(anchor.toLowerCase()))
+}
+
+// What `byName` holds for the bookmark an anchor names.
+export function bookmarkNamed<T>(byName: ReadonlyMap<string, T>, anchor: string): T | undefined {
+	return byName.get(anchor) ?? byName.get(bookmarkSpelling(byName.keys())(anchor) ?? anchor)
+}
+
+// Paragraphs looked at for a laid-out one past a bookmark: hidden ones are few in a row, a hostile file's not.
+const MAX_SKIPPED = 64
+
+// The first row of the part's paragraphs (in item order) at or after `item`.
+function paragraphRowFrom(part: StoryPart, item: number): number {
+	const items = part.paragraphs.item
+	let low = 0
+	let high = part.paragraphs.count
+
+	while (low < high) {
+		const middle = (low + high) >> 1
+
+		if ((items[middle] ?? 0) < item) low = middle + 1
+		else high = middle
+	}
+
+	return low
+}
+
+// The paragraph a link to the bookmark starting at `item` goes to, or -1: the one it is in; for one between blocks
+// (before a paragraph, a table or a content control, ECMA-376 Part 1 §17.13.6.2) the next in its story, at the
+// story's end the one before. `laidOut` prefers those it accepts.
+export function bookmarkParagraph(part: StoryPart, item: number, laidOut?: (paragraph: number) => boolean): number {
+	const around = paragraphOf(part, item)
+
+	if (around >= 0) return around
+
+	let story = item
+
+	for (let at = part.parent(item); at >= 0; at = part.parent(at)) story = at
+
+	const end = part.end(story)
+	const items = part.paragraphs.item
+	const after = (at: number): number => items[paragraphRowFrom(part, part.end(at))] ?? -1
+	const before = (at: number): number => {
+		let found = -1
+
+		// A text box's paragraph is part of the one that holds it.
+		for (let up = items[paragraphRowFrom(part, at) - 1] ?? -1; up >= 0; up = part.parent(up))
+			if (part.kinds[up] === Item.Paragraph) found = up
+
+		return found
+	}
+	let nearest = -1
+
+	for (const step of [after, before]) {
+		for (let at = step(item), seen = 0; at > story && at < end && seen < MAX_SKIPPED; at = step(at), seen++) {
+			if (laidOut?.(at) ?? true) return at
+			if (nearest < 0) nearest = at
+		}
+	}
+
+	return nearest
 }
 
 export { paragraphOf }

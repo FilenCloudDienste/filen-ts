@@ -15,7 +15,7 @@ import {
 } from "../../core/docx/edit/index"
 import type { DocumentLayout } from "../../core/docx/layout/document"
 import { DocumentEdits, PagedEditor, type PagedEditorOptions } from "../../core/docx/paged/index"
-import { EditAnnotations } from "../../core/docx/paged/annotations"
+import { EditAnnotations, type AnnotatedPages } from "../../core/docx/paged/annotations"
 import { allRevisionMarks, revisionShown } from "../../core/docx/layout/styles"
 import { mediaInUse, releaseUnusedMedia, settleMedia } from "../../core/docx/objects/edit"
 import { compositionMarked, flushComposition } from "../../core/docx/review/track"
@@ -32,6 +32,7 @@ import { changeBarRgb } from "../../core/docx/pdf/review"
 import type { DocxPdfLive } from "./pdfSnapshot"
 import type { DocxOpenOptions } from "./protocol"
 import { isSealedOfficeFile } from "../../core/encryption/index"
+import { raceSignal } from "../encryption/turns"
 import { PackageSealError, packageSealer, type PackageSealer } from "../encryption/seal"
 import { importOfficeKey, type AbortSignalLike, type OfficeKeyTransfer } from "../encryption/webCrypto"
 import { DocxClosedError, inThreadDocxZipper, type DocxSaveNotice, type DocxZipper, type DocxZipperFactory } from "./save"
@@ -151,10 +152,12 @@ export interface DocxEditingHost {
 	addMedia(chunks: Uint8Array | readonly Uint8Array[], info?: DocxMediaInfo): number | undefined
 	// Gives up a handle addMedia gave that no command will use (the user cancelled, say): its bytes go now.
 	releaseMedia(handle: number): void
-	// The document with its unsaved edits for PDF export (pdfSnapshot.ts). Without `markup`, in the Final view: the
-	// pages as laid out when they show that view, else laid out again apart. With it, the pages as shown, and their
-	// comments as notes where the review mode shows comments. Undefined before it opened or once closed.
-	pdfSource(signal?: { readonly aborted: boolean }, markup?: DocxMarkupMode): Promise<DocxPdfLive | undefined>
+	// The document with its unsaved edits for PDF export (pdfSnapshot.ts). Without `markup`, in the Final view; with it,
+	// in the view shown, its comments as notes where the review mode shows comments. The pages as laid out when they show
+	// that view, each brought up to date first; else (another view, or pages resting while another surface shows the
+	// document) laid out again apart. Waits for a document still opening. Undefined once closed. Rejects with an AbortError
+	// once `signal` aborts.
+	pdfSource(signal?: DocxAbortSignal, markup?: DocxMarkupMode): Promise<DocxPdfLive | undefined>
 }
 
 export interface DocxWritten {
@@ -218,9 +221,9 @@ function identityInitials(name: string | undefined, chosen: string | undefined):
 	return name === undefined || chosen === "" ? undefined : (chosen ?? authorInitials(name))
 }
 
-// Why a write given up (its signal) ended.
+// Why what was given up (its signal) ended.
 function abortError(): Error {
-	const error = new Error("The write was aborted")
+	const error = new Error("The operation was aborted")
 
 	error.name = "AbortError"
 
@@ -402,6 +405,9 @@ async function partXml(open: DocxEngineOpen, kind: string): Promise<XmlDocument 
 	}
 }
 
+// How often pages with markup are laid out apart for an editor edited meanwhile; from the last time on in one go.
+const APART_ATTEMPTS = 4
+
 export function inThreadEditingHost(
 	services: (options: DocxOpenOptions) => DocxEngineServices,
 	editing: DocxEditingOptions = {}
@@ -534,6 +540,71 @@ export function inThreadEditingHost(
 
 	// The open document's engine (one per editing host).
 	let liveEngine: DocxEngine | undefined
+
+	const pdfSource = async (
+		engine: DocxEngine,
+		editor: PagedEditor,
+		slicing: Slicing,
+		signal: DocxAbortSignal | undefined,
+		shown: DocxMarkupInfo | undefined,
+		attempt = 1
+	): Promise<DocxPdfLive | undefined> => {
+		const wanted = (): RevisionView => (shown === undefined ? RevisionView.Final : editor.view)
+		const marked = shown !== undefined && (shown.comments || shown.changeBars)
+
+		if (editor.view === wanted() && (await untilAborted(editor.settlePages(slicing), signal)) && editor.view === wanted()) {
+			const live = engine.pdfSource()
+
+			if (live === undefined) return undefined
+
+			return {
+				...live,
+				view: editor.view,
+				settle: pagesSettled(editor, slicing),
+				...(marked
+					? { markup: { kind: "placed", barColor: changeBarRgb(shown), read: () => editorPdfMarkup(editor, shown) } as const }
+					: {})
+			}
+		}
+
+		await untilAborted(editor.catchUp(slicing), signal)
+
+		const changes = editor.viewChanges
+		const edits = editor.editVersion
+		const marks = editor.revisionMarks
+		const apart = await engine.pdfApartSource({
+			view: wanted(),
+			signal,
+			marks,
+			...(marked ? { maps: true, whole: attempt >= APART_ATTEMPTS } : {})
+		})
+
+		throwIfAborted(signal)
+
+		if (apart === undefined || !marked) return apart
+
+		// The marks are placed with the stories as the editor has them now: pages from before an edit, another view or
+		// other marks, or the pages on screen resumed (which take edits), no longer go with them.
+		if (!editor.suspended || editor.viewChanges !== changes || editor.editVersion !== edits || editor.revisionMarks !== marks)
+			return pdfSource(engine, editor, slicing, signal, shown, attempt + 1)
+
+		const markup = editorPdfMarkup(editor, shown, editor.pagesApart([...apart.layout.shownPages()], apart.layout.styles))
+
+		return { ...apart, markup: { kind: "placed", barColor: changeBarRgb(shown), read: () => markup } }
+	}
+
+	// Without an editor: the engine's pages when they show the view asked for, else laid out again apart.
+	const unedited = async (
+		engine: DocxEngine,
+		signal: DocxAbortSignal | undefined,
+		shown: DocxMarkupInfo | undefined
+	): Promise<DocxPdfLive | undefined> => {
+		const live = engine.pdfSource(shown)
+
+		return live === undefined || shown !== undefined || live.view === RevisionView.Final
+			? live
+			: engine.pdfApartSource({ view: RevisionView.Final, signal })
+	}
 
 	const host: DocxHost = (source, listener, options = {}) => {
 		if (opened) throw new Error("An editing host opens one document")
@@ -751,23 +822,32 @@ export function inThreadEditingHost(
 		},
 		addMedia: (chunks, info) => current?.addMedia(chunks, info),
 		pdfSource: async (signal, markup) => {
-			const editor = current
+			// Still opening; rejected once closed or when the editor failed (the document is only viewed then).
+			if (liveEngine !== undefined && current === undefined) await untilAborted(editor, signal).catch(() => undefined)
 
-			if (markup === undefined)
-				return (await liveEngine?.pdfFinalSource((editor?.view ?? RevisionView.Final) === RevisionView.Final, signal)) ?? undefined
+			const engine = liveEngine
+			const shown = markup === undefined ? undefined : markupInfo(markup)
 
-			const live = liveEngine?.pdfSource()
+			if (engine === undefined) return undefined
 
-			if (live === undefined || editor === undefined) return live
+			throwIfAborted(signal)
 
-			const shown = markupInfo(markup)
+			if (current === undefined || writing === undefined) {
+				const live = await unedited(engine, signal, shown)
 
-			return {
-				...live,
-				view: editor.view,
-				...(shown.comments || shown.changeBars
-					? { markup: { kind: "placed", barColor: changeBarRgb(shown), read: () => editorPdfMarkup(editor, shown) } as const }
-					: {})
+				throwIfAborted(signal)
+
+				return live
+			}
+
+			const slicing = signal === undefined ? writing.slicing : abortableSlicing(writing.slicing, signal)
+
+			try {
+				return await pdfSource(engine, current, slicing, signal, shown)
+			} catch (error) {
+				if (error instanceof DocxClosedError) return undefined
+
+				throw error
 			}
 		},
 		releaseMedia(handle) {
@@ -788,18 +868,46 @@ export function inThreadEditingHost(
 	}
 }
 
-// What review mode `shown` marks of an editor's document, where its pages (all of them) have it now: its comments
-// as PDF notes (placed where they start; no range is boxed) and the bars beside changed lines (no comment boxed),
-// those Show Markup shows (the editor's revision marks).
-function editorPdfMarkup(editor: PagedEditor, shown: DocxMarkupInfo): DocxPdfMarkup {
-	const live = new EditAnnotations(editor)
+// `waiting`, or an AbortError as soon as `signal` aborts (it goes on then, unheard).
+async function untilAborted<T>(waiting: Promise<T>, signal: DocxAbortSignal | undefined): Promise<T> {
+	try {
+		return await raceSignal(waiting, signal)
+	} catch (error) {
+		throwIfAborted(signal)
+
+		throw error
+	}
+}
+
+// DocxPdfLive.settle of an editor's own pages in the revision view they show now (made here: it holds the editor alone).
+// Rejects once they show another: what it hides may not go out.
+function pagesSettled(editor: PagedEditor, slicing: Slicing): () => Promise<void> {
+	const view = editor.view
+	const checkView = (): void => {
+		if (editor.view !== view) throw new Error("The pages show another view of the tracked changes")
+	}
+
+	return async () => {
+		checkView()
+
+		if (!(await editor.settlePages(slicing))) throw new Error("The pages rest while another surface shows the document")
+
+		checkView()
+	}
+}
+
+// What review mode `shown` marks of an editor's document, where its pages (all of them; `pages`: those it was laid out
+// in apart) have it now: its comments as PDF notes (placed where they start; no range is boxed) and the bars beside
+// changed lines (no comment boxed), those Show Markup shows (the editor's revision marks).
+function editorPdfMarkup(editor: PagedEditor, shown: DocxMarkupInfo, pages: AnnotatedPages = editor): DocxPdfMarkup {
+	const live = new EditAnnotations(editor, pages)
 	const marks = editor.revisionMarks
 	const filter = allRevisionMarks(marks) ? undefined : marks
 
 	try {
 		const changes = shown.changeBars
 			? live.read(
-					Array.from({ length: editor.pageCount }, (_, page) => page),
+					Array.from({ length: pages.pageCount }, (_, page) => page),
 					{ comments: false }
 				)
 			: undefined

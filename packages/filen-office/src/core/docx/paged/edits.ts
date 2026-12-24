@@ -463,7 +463,7 @@ export class DocumentEdits implements LayoutEdits {
 	// have been idle first, and past how many parts a merge waits for that no longer and takes parts however far
 	// apart they show (input that never pauses still has them merged; tests lower them).
 	compaction: { parts: number; minimum: number; quietMs: number; cap: number } = { parts: 64, minimum: 4, quietMs: 750, cap: 96 }
-	// Saves under way (holdCompaction).
+	// Saves and other readers under way (holdCompaction).
 	private holds = 0
 	// The overlay count a merge last found nothing to do at.
 	private fruitless = -1
@@ -488,8 +488,8 @@ export class DocumentEdits implements LayoutEdits {
 		return this.holds > 0
 	}
 
-	// A save under way: no merge starts until the returned release (what the save reads stays as it is, and
-	// its slices have the CPU).
+	// A save, or a reader of all the pages, under way: no merge starts until the returned release (what it reads stays as
+	// it is, and its slices have the CPU).
 	holdCompaction(): () => void {
 		let held = true
 
@@ -898,9 +898,7 @@ export class DocumentEdits implements LayoutEdits {
 	}
 
 	memoKey(part: number, item: number): number {
-		const record = this.recordAt(part, item)
-
-		return record !== undefined && record.base >= 0 && record.item === item ? record.base : ref(part, item)
+		return memoKeyOf(this.recordAt(part, item), part, item)
 	}
 
 	sourceBlock(part: number, item: number): number {
@@ -908,30 +906,48 @@ export class DocumentEdits implements LayoutEdits {
 	}
 
 	sourcesWithin(part: number, start: number, end: number): boolean {
-		let refs = this.sourceRefs
+		return refsWithin(this.sources(), part, start, end)
+	}
 
-		if (refs === undefined) {
+	private sources(): Float64Array {
+		if (this.sourceRefs === undefined) {
 			const bases: number[] = []
 
 			for (const record of this.overlayRecords()) if (record.base >= 0) bases.push(record.base)
 
-			refs = Float64Array.from(bases).sort()
-			this.sourceRefs = refs
+			this.sourceRefs = Float64Array.from(bases).sort()
 		}
 
-		// The first source at or after the range's start.
-		const from = ref(part, start)
-		let low = 0
-		let high = refs.length
+		return this.sourceRefs
+	}
 
-		while (low < high) {
-			const middle = (low + high) >> 1
+	frozen(): { readonly model: DocxModel; readonly edits: LayoutEdits } {
+		const records = new Map(this.liveOverlays())
+		const bodyIndex = this.bodyIndex
+		const bodyParts = new Set(this.bodyParts)
+		const sources = this.sources()
+		const recordAt = (part: number, item: number): OverlayRecord | undefined => recordHolding(records.get(part) ?? NO_RECORDS, item)
 
-			if ((refs[middle] ?? 0) < from) low = middle + 1
-			else high = middle
+		return {
+			// Lists of its own: they keep the parts, drawings and stories this model drops.
+			model: this.model.derive().model,
+			edits: {
+				substitutes: new Map(this.substitutes),
+				body: this.body,
+				stories: new Map(this.stories),
+				// Rows written later are placed in these lists.
+				rows: new Map(Array.from(this.rows, ([table, rows]) => [table, rows.slice()])),
+				evenAndOddHeaders: this.evenAndOddHeaders,
+				mirrorMargins: this.mirrorMargins,
+				pageColor: this.pageColor,
+				footnotePosition: this.footnotePosition,
+				endnotePosition: this.endnotePosition,
+				bodyPart: part => part === bodyIndex || bodyParts.has(part),
+				memoKey: (part, item) => memoKeyOf(recordAt(part, item), part, item),
+				sourceBlock: (part, item) => recordAt(part, item)?.base ?? -1,
+				sourcesWithin: (part, start, end) => refsWithin(sources, part, start, end)
+			}
 		}
-
-		return low < refs.length && (refs[low] ?? 0) < ref(part, end)
 	}
 
 	bodyPart(part: number): boolean {
@@ -1218,17 +1234,9 @@ export class DocumentEdits implements LayoutEdits {
 
 		if (exact !== undefined) return exact
 
-		const records = compacted(overlay)
+		const record = recordHolding(compacted(overlay), item)
 
-		if (records.length === 0) return undefined
-
-		// A part's records are sibling blocks: the last starting at or before `item` is the only one that can hold
-		// it (none when it was dropped).
-		const record = records[recordIndex(records, item)]
-
-		return record !== undefined && !overlay.dropped.has(record) && record.item <= item && item < record.part.end(record.item)
-			? record
-			: undefined
+		return record !== undefined && !overlay.dropped.has(record) ? record : undefined
 	}
 
 	// Every block laid out from an overlay part.
@@ -3612,6 +3620,35 @@ function recordIndex(records: readonly OverlayRecord[], item: number): number {
 	}
 
 	return low
+}
+
+// The record of the block holding item `item`, or undefined: a part's records are sibling blocks, so the last starting
+// at or before it is the only one that can.
+function recordHolding(records: readonly OverlayRecord[], item: number): OverlayRecord | undefined {
+	const record = records[recordIndex(records, item)]
+
+	return record !== undefined && record.item <= item && item < record.part.end(record.item) ? record : undefined
+}
+
+// LayoutEdits.memoKey of item `item` of `part`, in the block of `record` (if any).
+function memoKeyOf(record: OverlayRecord | undefined, part: number, item: number): number {
+	return record !== undefined && record.base >= 0 && record.item === item ? record.base : ref(part, item)
+}
+
+// Whether one of `refs` (ascending) is among items [start, end) of `part`.
+function refsWithin(refs: Float64Array, part: number, start: number, end: number): boolean {
+	const from = ref(part, start)
+	let low = 0
+	let high = refs.length
+
+	while (low < high) {
+		const middle = (low + high) >> 1
+
+		if ((refs[middle] ?? 0) < from) low = middle + 1
+		else high = middle
+	}
+
+	return low < refs.length && (refs[low] ?? 0) < ref(part, end)
 }
 
 // Whether the source item list of two entries is the same.

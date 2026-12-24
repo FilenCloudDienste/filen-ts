@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { DocxEngine, type DocxEngineServices, type DocxWorkerLike } from "../dom/docx/index"
 import { exportDocxPdf, serveDocxPdfWorker } from "../dom/docx/pdf"
 import { DocxPdfExportError, docxPdfSnapshot, exportDocxPdfInWorker } from "../dom/docx/pdfClient"
+import { RevisionView } from "../core/docx/index"
 import { bytesSource } from "../core/opc/index"
 import { OPS as pdfjsOps } from "pdfjs-dist/legacy/build/pdf.mjs"
 import { buildDocx } from "./docxSynthetic"
@@ -232,7 +233,7 @@ describe("PDF export of a document", () => {
 			await engine.run()
 
 			const shown = engine.pdfSource()
-			const live = await engine.pdfFinalSource(false)
+			const live = await engine.pdfApartSource({ view: RevisionView.Final })
 
 			expect(shown?.layout.pages[0]?.sourceTexts.join("")).toContain("removed")
 			expect(live).toBeDefined()

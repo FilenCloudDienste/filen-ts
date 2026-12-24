@@ -1,5 +1,5 @@
 import type { Node } from "prosemirror-model"
-import { SOURCE_INTS, SourceInt, type RevisionAuthors } from "../layout/index"
+import { SOURCE_INTS, SourceInt, type PageDisplayList, type RevisionAuthors } from "../layout/index"
 import { modelAuthors } from "../layout/styles"
 import { equationChangeOf, storyHasTrackedEquations } from "../math/edit"
 import { MAX_COMMENT_CHARS, MAX_PREVIEW, MAX_RECTS, dateOf, preview } from "../model/comments"
@@ -113,6 +113,13 @@ interface Range {
 	readonly owner: number
 }
 
+// The pages annotations are placed on: the editor's own, or others showing its document (PagedEditor.pagesApart).
+export interface AnnotatedPages {
+	readonly pageCount: number
+	pageInfo(index: number): PageDisplayList | undefined
+	storyOnPages(story: number): { readonly session: DocxEditorSession; readonly geometry: PagedGeometry } | undefined
+}
+
 // The stories whose boxes can be found, with their geometry.
 interface Located {
 	readonly session: DocxEditorSession
@@ -187,6 +194,7 @@ function plainParagraphs(text: string): EditAnnotationRun[][] {
 
 export class EditAnnotations {
 	readonly editor: PagedEditor
+	private readonly pages: AnnotatedPages
 	private readonly store: DocxComments
 	private readonly listeners = new Set<() => void>()
 	private readonly stops: (() => void)[] = []
@@ -221,8 +229,9 @@ export class EditAnnotations {
 	private queued = false
 	private disposed = false
 
-	constructor(editor: PagedEditor) {
+	constructor(editor: PagedEditor, pages: AnnotatedPages = editor) {
 		this.editor = editor
+		this.pages = pages
 		this.store = docxComments(editor)
 		this.numbered = modelAuthors(editor.edits.model)
 		this.stops.push(
@@ -381,7 +390,7 @@ export class EditAnnotations {
 	// no range: what notes placed at the comments need.
 	readStarts(): EditAnnotationData {
 		const editor = this.editor
-		const located = this.located(Array.from({ length: editor.pageCount }, (_, page) => page))
+		const located = this.located(Array.from({ length: this.pages.pageCount }, (_, page) => page))
 		const { list: flat, order } = this.flatComments()
 		const starts: number[][] = flat.map(() => [])
 
@@ -532,7 +541,8 @@ export class EditAnnotations {
 	private located(pages: readonly number[]): Located[] {
 		const editor = this.editor
 		const bodyStory = editor.body.session.story.story.index
-		const out: Located[] = [{ session: editor.body.session, geometry: editor.body.geometry, story: bodyStory, pages }]
+		const own = (story: number, geometry: PagedGeometry): PagedGeometry => this.pages.storyOnPages(story)?.geometry ?? geometry
+		const out: Located[] = [{ session: editor.body.session, geometry: own(bodyStory, editor.body.geometry), story: bodyStory, pages }]
 		const others = new Map<
 			number,
 			{ readonly session: DocxEditorSession; readonly geometry: PagedGeometry; readonly pages: number[] }
@@ -540,7 +550,12 @@ export class EditAnnotations {
 		const skipped = new Set<number>([bodyStory])
 
 		if (editor.session !== editor.body.session) {
-			out.push({ session: editor.session, geometry: editor.geometry, story: editor.activeStory, pages })
+			out.push({
+				session: editor.session,
+				geometry: own(editor.activeStory, editor.geometry),
+				story: editor.activeStory,
+				pages
+			})
 			skipped.add(editor.activeStory)
 		}
 
@@ -555,7 +570,7 @@ export class EditAnnotations {
 				if (found === undefined) {
 					sessions ??= new Set(editor.sessions.map(session => session.story.story.index))
 
-					const on = sessions.has(story) || this.sourceReview(story) ? editor.storyOnPages(story) : undefined
+					const on = sessions.has(story) || this.sourceReview(story) ? this.pages.storyOnPages(story) : undefined
 
 					if (on === undefined) {
 						skipped.add(story)
@@ -579,7 +594,7 @@ export class EditAnnotations {
 	// The stories other than the body a page shows, from its sources (once per layout of the page; an evicted page
 	// keeps its sources).
 	private storiesOn(page: number): readonly number[] {
-		const list = this.editor.pageInfo(page)
+		const list = this.pages.pageInfo(page)
 
 		if (list === undefined) return []
 
@@ -644,7 +659,7 @@ export class EditAnnotations {
 	// What story `story` (not the body or the story being edited) shows on page `page`: each comment's boxes by
 	// id and each change with its boxes; read again only when the page was laid out again or the story changed.
 	private storyPage(story: Located, index: ReviewIndex, page: number): StoryPage {
-		const content = this.editor.pageInfo(page)?.content
+		const content = this.pages.pageInfo(page)?.content
 		const doc = story.session.state.doc
 		let kept = this.storyPages.get(story.geometry)
 
@@ -753,7 +768,7 @@ export class EditAnnotations {
 		}
 
 		for (const page of pages) {
-			const content = kept === undefined ? undefined : this.editor.pageInfo(page)?.content
+			const content = kept === undefined ? undefined : this.pages.pageInfo(page)?.content
 			const start = content === undefined ? undefined : geometry.pageRange(page)?.from
 
 			if (kept === undefined || content === undefined || start === undefined) {
@@ -804,7 +819,7 @@ export class EditAnnotations {
 		}
 
 		for (const page of pages) {
-			const content = this.editor.pageInfo(page)?.content
+			const content = this.pages.pageInfo(page)?.content
 			const cached = kept.get(page)
 			let found: readonly number[]
 

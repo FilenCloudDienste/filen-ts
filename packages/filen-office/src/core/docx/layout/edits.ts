@@ -2,6 +2,8 @@
 // as it will be saved and parsed again) in place of their source block, and the body's block order once
 // blocks were added, removed or moved. A ref packs a part index and an item of that part.
 
+import type { DocxModel } from "../model/index"
+
 export const REF_SPAN = 0x4000000
 
 export function ref(part: number, item: number): number {
@@ -63,6 +65,8 @@ export interface LayoutEdits {
 	// off meanwhile.
 	compactWait?(): number
 	compactHeld?(): boolean
+	// Holds merges off until the returned release.
+	holdCompaction?(): () => void
 	compact?(pages: ReadonlyMap<number, readonly [number, number]>, due: () => boolean): Compaction | undefined
 	// The parts of records merges and edits left readable (pages showed them), and their release: those of the
 	// parts no page shows (`shown`) go.
@@ -71,6 +75,9 @@ export interface LayoutEdits {
 	// Blocks an edit of most of the story left to be written in those slices (shown as they were meanwhile):
 	// the layout does not settle before they are.
 	pending?(): boolean
+	// The edits as they are now with the model they are laid out from, for a layout apart from the one that keeps them:
+	// later edits change nothing it reads and drop no part its pages name.
+	frozen?(): { readonly model: DocxModel; readonly edits: LayoutEdits }
 }
 
 // One merge of overlays (see LayoutEdits.compact).

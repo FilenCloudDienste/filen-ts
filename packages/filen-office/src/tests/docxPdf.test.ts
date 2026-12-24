@@ -205,6 +205,34 @@ describe("DOCX to PDF", () => {
 		expect(await pdf.getDestination("details")).not.toBeNull()
 	})
 
+	it("links a web address with its fragment, and a bookmark between blocks or named in another case", async () => {
+		const link = (attributes: string, text: string): string =>
+			`<w:p><w:hyperlink ${attributes}><w:r><w:t>${text}</w:t></w:r></w:hyperlink></w:p>`
+		const document = await snapshotOf(
+			buildDocx({
+				body:
+					link('r:id="rIdWeb" w:anchor="install"', "web") +
+					link('w:anchor="section2"', "other case") +
+					link('w:anchor="Loose"', "between blocks") +
+					'<w:p><w:bookmarkStart w:id="1" w:name="Section2"/><w:r><w:t>Section</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>' +
+					'<w:bookmarkStart w:id="2" w:name="Loose"/><w:bookmarkEnd w:id="2"/>' +
+					"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r></w:p>" +
+					paragraph("Shown"),
+				relationships: [{ id: "rIdWeb", type: "hyperlink", target: "https://e.example/docs", external: true }]
+			})
+		)
+		const pdf = await openPdf((await pdfOf(document)).bytes)
+		const links = (await (await pdf.getPage(1)).getAnnotations()).filter(annotation => annotation.subtype === "Link")
+
+		expect(links.map(annotation => (annotation.url as string | undefined) ?? (annotation.dest as unknown))).toEqual([
+			"https://e.example/docs#install",
+			"Section2",
+			"Loose"
+		])
+		expect([...document.destinations.keys()]).toEqual(["Section2", "Loose"])
+		expect(document.destinations.get("Loose")?.y).toBeGreaterThan(document.destinations.get("Section2")?.y ?? Infinity)
+	})
+
 	it("refuses links the link policy refuses instead of writing them", async () => {
 		const docx = buildDocx({
 			body: '<w:p><w:hyperlink r:id="rIdJs"><w:r><w:t>click</w:t></w:r></w:hyperlink></w:p>',

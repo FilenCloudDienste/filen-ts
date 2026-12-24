@@ -35,6 +35,8 @@ import {
 } from "../../core/docx/index"
 import type { StoryPart } from "../../core/docx/model/index"
 import { viewable } from "../../core/docx/objects/images"
+import type { ObjectTable } from "../../core/docx/layout/objects"
+import type { RevisionMarks } from "../../core/docx/layout/styles"
 import { pageObjects } from "../../core/docx/layout/turns"
 import { TextEffectTables } from "../../core/docx/layout/textEffects"
 import { drawingDataOf, type DrawingList } from "../../core/drawingml/index"
@@ -66,11 +68,13 @@ import { hasMacros } from "../../core/macros/types"
 import type { OdtDocxOpenResult, OdtTranslateOptions } from "../../core/odt/index"
 import { collectAnnotations, collectPdfMarkup } from "./annotate"
 import type { DocxPdfLive } from "./pdfSnapshot"
+import { DocxObjectCache } from "./objectCache"
+import type { DocxAbortSignal } from "./protection"
 import { parseDocxMarkupFilter, type DocxAnnotations, type DocxMarkupFilter, type DocxMarkupInfo } from "./annotations"
 import { changeBarRgb } from "../../core/docx/pdf/review"
 import { encryptedPackageVerdict } from "../encryption/sealedPackage"
 import { DocxFinder, type FindablePage } from "./find"
-import { bookmarkIndex, linkMapParagraph, paragraphLinks, paragraphOf, sourceLinkMap, type LinkRange } from "./links"
+import { bookmarkIndex, bookmarkNamed, bookmarkParagraph, linkMapParagraph, paragraphLinks, sourceLinkMap, type LinkRange } from "./links"
 import {
 	LINK_INTS,
 	type DocxErrorReason,
@@ -136,10 +140,13 @@ export interface DocxEngineOpen {
 	readonly resolver: PropertyResolver
 }
 
+// Edits the engine can also lay out apart from the pages shown (pdfApartSource).
+export type EngineEdits = LayoutEdits & Required<Pick<LayoutEdits, "frozen">>
+
 // Editing: the engine lays out `edits` over the model `prepare` derives, records the item maps positions
 // need, keeps the model, and hands the host what it built.
 export interface DocxEngineEditing {
-	prepare(model: DocxModel): { readonly model: DocxModel; readonly edits: LayoutEdits }
+	prepare(model: DocxModel): { readonly model: DocxModel; readonly edits: EngineEdits }
 	opened(open: DocxEngineOpen): void
 }
 
@@ -238,6 +245,27 @@ interface DrawingFonts {
 	readonly runFonts: ReadonlyMap<string, string>
 }
 
+// Where an object's id is looked up: a layout's table (each layout numbers its own) and the model laid out.
+interface ObjectSource {
+	readonly model: DocxModel
+	readonly table: ObjectTable
+	// The equations' run sizes as that layout sized them, by ref (sizeRecorder).
+	readonly mathSizes: ReadonlyMap<number, number>
+	readonly drawings: () => Promise<DocxDrawings>
+}
+
+// Records the run size of each equation a layout lays out in `mathSizes` (the renderer sizes MathML with it); sizes
+// nothing itself.
+function sizeRecorder(mathSizes: Map<number, number>): ObjectSizer {
+	return {
+		size(object) {
+			if (object.kind === ObjectKind.MATH) mathSizes.set(ref(object.part.index, object.item), object.fontSize)
+
+			return undefined
+		}
+	}
+}
+
 function drawingData(list: DrawingList, transfer: ArrayBuffer[], fonts?: DrawingFonts): DrawingData {
 	const data: DrawingData =
 		fonts === undefined ? drawingDataOf(list) : { ...drawingDataOf(list), textFonts: fonts.textFonts, runFonts: fonts.runFonts }
@@ -325,13 +353,13 @@ export class DocxEngine implements DocxSessionApi {
 	// Objects the shipped pages show; prepared before the model is released.
 	private readonly objectIds = new Set<number>()
 	// A viewer's objects, each built once (asked for or prepared by the release) and kept past the model.
-	private objectCache: Map<number, Promise<DocxObjectData>> | undefined = undefined
+	private objectCache: DocxObjectCache | undefined = undefined
 	private bookmarkLocations: Map<string, DocxLocation> | undefined = undefined
 	// Held with the model, for PDF export (pdfSource).
 	private resolver: PropertyResolver | undefined = undefined
 	private store: PropsStore | undefined = undefined
 	// An editor's edits the layout lays out (pdfSource lays them out again in the Final view).
-	private layoutEdits: LayoutEdits | undefined = undefined
+	private layoutEdits: EngineEdits | undefined = undefined
 	private annotationCache: DocxAnnotations | undefined = undefined
 	private readonly mathSizes = new Map<number, number>()
 	private readonly pendingFaces: DocxFontFace[] = []
@@ -370,7 +398,7 @@ export class DocxEngine implements DocxSessionApi {
 			options.view === "original" ? RevisionView.Original : options.view === "markup" ? RevisionView.Markup : RevisionView.Final
 		this.markupFilter = parseDocxMarkupFilter(options.markupFilter)
 		this.retain = options.retain === true || editing !== undefined
-		this.objectCache = this.retain ? undefined : new Map()
+		this.objectCache = this.retain ? undefined : new DocxObjectCache()
 		this.format = options.format ?? "docx"
 		this.chartText = options.chartText
 		this.editing = editing
@@ -521,15 +549,6 @@ export class DocxEngine implements DocxSessionApi {
 			[]
 		)
 
-		const mathSizes = this.mathSizes
-		const sizer: ObjectSizer = {
-			size(object) {
-				// Only the equation's run size is recorded (the renderer sizes MathML with it).
-				if (object.kind === ObjectKind.MATH) mathSizes.set(ref(object.part.index, object.item), object.fontSize)
-
-				return undefined
-			}
-		}
 		const prepared = this.editing?.prepare(model)
 
 		this.layoutModel = prepared?.model
@@ -537,7 +556,7 @@ export class DocxEngine implements DocxSessionApi {
 
 		const layout = layoutDocument(prepared?.model ?? model, resolver, fonts, services.measurer, {
 			store,
-			sizer,
+			sizer: sizeRecorder(this.mathSizes),
 			view: this.view,
 			...(this.markupFilter === undefined ? {} : { marks: this.markupFilter }),
 			signal: this.signal,
@@ -931,19 +950,25 @@ export class DocxEngine implements DocxSessionApi {
 		}
 	}
 
-	private drawingLayer(model: DocxModel): Promise<DocxDrawings> {
-		this.drawings ??= DocxDrawings.open(model, this.chartText === undefined ? {} : { chartText: this.chartText })
-
-		return this.drawings
+	private openDrawings(model: DocxModel): Promise<DocxDrawings> {
+		return DocxDrawings.open(model, this.chartText === undefined ? {} : { chartText: this.chartText })
 	}
 
-	// One object as the renderer draws it, from the live model.
-	private async objectData(id: number, transfer: ArrayBuffer[]): Promise<DocxObjectData> {
+	// The live model and the layout shown.
+	private shownObjects(): ObjectSource | undefined {
 		const model = this.layoutModel ?? this.model
 		const table = this.layout?.objects
 
-		if (model === undefined || table === undefined) return { kind: "placeholder", id, reason: "closed" }
+		return model === undefined || table === undefined
+			? undefined
+			: { model, table, mathSizes: this.mathSizes, drawings: () => (this.drawings ??= this.openDrawings(model)) }
+	}
 
+	// One object as the renderer draws it.
+	private async objectData(id: number, transfer: ArrayBuffer[], source = this.shownObjects()): Promise<DocxObjectData> {
+		if (source === undefined) return { kind: "placeholder", id, reason: "closed" }
+
+		const { model, table } = source
 		const kind = table.kinds[id]
 		const index = table.indices[id] ?? -1
 
@@ -952,7 +977,7 @@ export class DocxEngine implements DocxSessionApi {
 
 		if (kind === ObjectKind.PICTURE_BULLET) {
 			const bullet = table.bullets.get(id)
-			const result = bullet === undefined ? undefined : await (await this.drawingLayer(model)).pictureBullet(bullet)
+			const result = bullet === undefined ? undefined : await (await source.drawings()).pictureBullet(bullet)
 
 			if (result === undefined || result.kind !== "drawing") return { kind: "placeholder", id, reason: result?.reason ?? "missing" }
 
@@ -968,15 +993,15 @@ export class DocxEngine implements DocxSessionApi {
 			const part = table.parts[id] ?? -1
 			const item = table.items[id] ?? -1
 			const node = model.parts[part]?.node(item) ?? -1
-			const tree = node < 0 ? undefined : (await this.drawingLayer(model)).math(part, node, index, table.equationMarks(id))
+			const tree = node < 0 ? undefined : (await source.drawings()).math(part, node, index, table.equationMarks(id))
 
 			return tree === undefined
 				? { kind: "placeholder", id, reason: "math" }
-				: { kind: "math", id, tree, fontSize: this.mathSizes.get(ref(part, item)) ?? 14.667 }
+				: { kind: "math", id, tree, fontSize: source.mathSizes.get(ref(part, item)) ?? 14.667 }
 		}
 
 		if (kind === ObjectKind.DRAWING || kind === ObjectKind.VML) {
-			const drawings = await this.drawingLayer(model)
+			const drawings = await source.drawings()
 			const drawingInfo = kind === ObjectKind.DRAWING ? model.drawings[index] : undefined
 			const vmlInfo = kind === ObjectKind.VML ? model.vml[index] : undefined
 			const result =
@@ -1030,21 +1055,27 @@ export class DocxEngine implements DocxSessionApi {
 				continue
 			}
 
-			// Kept objects are cloned by the message, never transferred: the cache still needs them.
-			let kept = cache.get(id)
+			if (this.layout === undefined && !cache.has(id)) {
+				out.push({ kind: "placeholder", id, reason: this.closed ? "closed" : "missing" })
 
-			if (kept === undefined) {
-				if (this.layout === undefined) {
-					out.push({ kind: "placeholder", id, reason: this.closed ? "closed" : "missing" })
-
-					continue
-				}
-
-				kept = this.objectData(id, [])
-				cache.set(id, kept)
+				continue
 			}
 
-			out.push(await kept)
+			// Kept objects are cloned by the message, never transferred: the cache still needs them.
+			out.push(await cache.answer(id, () => this.objectData(id, [])))
+		}
+
+		return this.closed ? [] : out
+	}
+
+	// The objects of a layout apart from the one shown: never the kept ones.
+	private async objectsOf(source: ObjectSource, ids: readonly number[]): Promise<readonly DocxObjectData[]> {
+		const out: DocxObjectData[] = []
+
+		for (const id of ids) {
+			if (this.closed) return []
+
+			out.push(await this.objectData(id, [], source))
 		}
 
 		return this.closed ? [] : out
@@ -1119,12 +1150,14 @@ export class DocxEngine implements DocxSessionApi {
 	private bookmarkLocation(model: DocxModel, anchor: string, starts: Map<string, DocxLocation>): DocxLocation | null {
 		this.bookmarks ??= bookmarkIndex(model)
 
-		const target = this.bookmarks.get(anchor)
+		const target = bookmarkNamed(this.bookmarks, anchor)
 		const part = target === undefined ? undefined : model.parts[target.part]
 
 		if (target === undefined || part === undefined) return null
 
-		const key = `${target.part}:${paragraphOf(part, target.item)}`
+		// Pages still to come may show the paragraph nearest to a bookmark between blocks.
+		const laidOut = this.layout?.final === true ? (item: number): boolean => starts.has(`${target.part}:${item}`) : undefined
+		const key = `${target.part}:${bookmarkParagraph(part, target.item, laidOut)}`
 		const found = starts.get(key)
 
 		if (found === undefined || !Number.isNaN(found.y)) return found ?? null
@@ -1154,7 +1187,7 @@ export class DocxEngine implements DocxSessionApi {
 
 		const kept = this.bookmarkLocations
 
-		if (kept !== undefined) return this.closed ? null : (kept.get(anchor) ?? null)
+		if (kept !== undefined) return this.closed ? null : (bookmarkNamed(kept, anchor) ?? null)
 
 		const model = this.model
 		const layout = this.layout
@@ -1167,7 +1200,7 @@ export class DocxEngine implements DocxSessionApi {
 
 		await layout.done.catch(() => undefined)
 
-		if (this.bookmarkLocations !== undefined) return this.closed ? null : (this.bookmarkLocations.get(anchor) ?? null)
+		if (this.bookmarkLocations !== undefined) return this.closed ? null : (bookmarkNamed(this.bookmarkLocations, anchor) ?? null)
 
 		return this.closed || this.model === undefined ? null : this.bookmarkLocation(this.model, anchor, this.paragraphStarts(this.model))
 	}
@@ -1200,14 +1233,7 @@ export class DocxEngine implements DocxSessionApi {
 		let slice = (services.now ?? Date.now)()
 
 		for (const id of this.objectIds) {
-			let kept = cache.get(id)
-
-			if (kept === undefined) {
-				kept = this.objectData(id, [])
-				cache.set(id, kept)
-			}
-
-			await kept
+			await cache.prepare(id, () => this.objectData(id, []))
 
 			if (this.closed) return
 
@@ -1267,6 +1293,7 @@ export class DocxEngine implements DocxSessionApi {
 			resolver,
 			store,
 			view,
+			edits: this.layoutEdits,
 			objects: ids => this.objects(ids),
 			// The export reads the pictures as it paints their pages, and may outlive the engine and this layout: the
 			// reader holds only the package and the editor's media store, never the engine or a model.
@@ -1275,34 +1302,62 @@ export class DocxEngine implements DocxSessionApi {
 		}
 	}
 
-	// pdfSource in the Final view (the view a PDF shows): the layout as it is when it shows that view, else the
-	// document (an editor's edits included) laid out again apart in slices, the pages on screen untouched.
-	async pdfFinalSource(final: boolean, signal?: { readonly aborted: boolean }): Promise<DocxPdfLive | undefined> {
+	// pdfSource of the document (an editor's edits and styles as they are now) laid out again apart in view `view`, in
+	// slices (`whole`: in one go), the pages on screen untouched. `marks`: the tracked changes the Markup view marks;
+	// `maps`: the maps placing annotations needs are recorded. Undefined when `signal` aborted or the engine closed meanwhile.
+	async pdfApartSource(options: {
+		readonly view: RevisionView
+		readonly signal?: DocxAbortSignal | undefined
+		readonly marks?: RevisionMarks | undefined
+		readonly maps?: boolean
+		readonly whole?: boolean
+	}): Promise<DocxPdfLive | undefined> {
 		const live = this.pdfSource()
 
-		if (live === undefined || final) return live
+		if (live === undefined) return undefined
 
+		const { view, signal, marks } = options
 		const services = this.services
+		// The editor's layout goes on with its own: each merge and each block left for later is handed out once, and parts
+		// are released by the pages of the layout that asks.
+		const frozen = this.layoutEdits?.frozen()
+		const model = frozen?.model ?? live.model
+		const edits = frozen?.edits
+		// The editor gives its own other styles and lists in place.
+		const resolver = new PropertyResolver(live.resolver)
+		const mathSizes = new Map<number, number>()
 		const stop = { aborted: false }
-		const layout = layoutDocument(live.model, live.resolver, live.fonts, services.measurer, {
+		const layout = layoutDocument(model, resolver, live.fonts, services.measurer, {
 			store: live.store,
-			view: RevisionView.Final,
-			mapParagraph: linkMapParagraph(RevisionView.Final),
+			sizer: sizeRecorder(mathSizes),
+			view,
+			...(marks === undefined ? {} : { marks }),
+			...(options.maps === true ? { recordMaps: true } : { mapParagraph: linkMapParagraph(view) }),
 			signal: stop,
-			sliceMs: services.sliceMs ?? 12,
+			sliceMs: options.whole === true ? Infinity : (services.sliceMs ?? 12),
 			yield: async () => {
-				await services.yield()
+				if (options.whole !== true) await services.yield()
 
 				if (signal?.aborted === true || this.closed) stop.aborted = true
 			},
 			...(services.now === undefined ? {} : { now: services.now }),
 			...(services.hyphenation === undefined ? {} : { hyphenation: services.hyphenation }),
-			...(this.layoutEdits === undefined ? {} : { edits: this.layoutEdits })
+			...(edits === undefined ? {} : { edits })
 		})
 
 		await layout.done
 
-		return layout.cancelled ? undefined : { ...live, layout, view: RevisionView.Final }
+		if (layout.cancelled || signal?.aborted === true) return undefined
+
+		let drawings: Promise<DocxDrawings> | undefined
+		const source: ObjectSource = {
+			model,
+			table: layout.objects,
+			mathSizes,
+			drawings: () => (drawings ??= this.openDrawings(model))
+		}
+
+		return { ...live, model, layout, resolver, view, edits, objects: ids => this.objectsOf(source, ids) }
 	}
 
 	close(): void {
