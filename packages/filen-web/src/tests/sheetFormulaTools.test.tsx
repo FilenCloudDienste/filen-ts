@@ -3,6 +3,7 @@
 import { webcrypto } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { SheetSessionClosedError, type SheetKind } from "@filen/office/core/sheet"
 import type { SheetGridHandle, SheetGridModel } from "@filen/office/react/sheet"
 import type { SheetRibbonCommands } from "@/features/spreadsheet/components/sheetExtension"
 import { previewSheetFormula } from "@/locales/en/previewSheet/formula"
@@ -29,7 +30,7 @@ function label(key: FormulaKey): RegExp {
 
 type Tools = NonNullable<SheetRibbonCommands["formulaTools"]>
 
-function show(model: SheetGridModel, goTo: (cell: { row: number; col: number }) => void = () => undefined) {
+function show(model: SheetGridModel, goTo: (cell: { row: number; col: number }) => void = () => undefined, kind: SheetKind = "worksheet") {
 	const tools: { current: Tools | undefined; layers: number } = { current: undefined, layers: 0 }
 	const gridRef = { current: { goTo } as unknown as SheetGridHandle }
 
@@ -42,9 +43,29 @@ function show(model: SheetGridModel, goTo: (cell: { row: number; col: number }) 
 		return <>{extension.dialogs}</>
 	}
 
-	render(<GridHarness model={model}>{grid => <Tools grid={grid} />}</GridHarness>)
+	const { unmount } = render(
+		<GridHarness model={model}>
+			{grid => <Tools grid={{ ...grid, sheets: grid.sheets.map(sheet => ({ ...sheet, kind })) }} />}
+		</GridHarness>
+	)
 
-	return tools
+	return Object.assign(tools, { unmount })
+}
+
+function selectCell(model: SheetGridModel, row: number, col: number): void {
+	model.select({
+		active: { row, col },
+		anchor: { row, col },
+		focus: { row, col },
+		ranges: [{ startRow: row, startCol: col, endRow: row, endCol: col }]
+	})
+}
+
+async function run(tool: (() => void) | undefined): Promise<void> {
+	await act(async () => {
+		tool?.()
+		await new Promise(resolve => setTimeout(resolve, 50))
+	})
 }
 
 async function set(model: SheetGridModel, cells: readonly (readonly [number, number, string])[]): Promise<void> {
@@ -179,5 +200,199 @@ describe("the Formulas tab's tools", () => {
 			await new Promise(resolve => setTimeout(resolve, 50))
 		})
 		expect(goTo).toHaveBeenCalledWith({ row: 3, col: 1 })
+	})
+
+	it("says each time that a cell has nothing to trace, also beside another cell's arrows", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+
+		await set(model, [[0, 1, "=A1*2"]])
+
+		const tools = show(model)
+
+		selectCell(model, 3, 3)
+		await run(tools.current?.tracePrecedents)
+		await run(tools.current?.tracePrecedents)
+		expect(toasts).toEqual(["previewSheetTraceNoPrecedents", "previewSheetTraceNoPrecedents"])
+
+		// B1's arrows show: tracing it past its last level stays silent.
+		toasts.length = 0
+		selectCell(model, 0, 1)
+		await run(tools.current?.tracePrecedents)
+		await run(tools.current?.tracePrecedents)
+		await run(tools.current?.tracePrecedents)
+		expect(tools.current?.arrowsShown).toBe(true)
+		expect(toasts).toEqual([])
+
+		selectCell(model, 3, 3)
+		await run(tools.current?.tracePrecedents)
+		expect(tools.current?.arrowsShown).toBe(true)
+		expect(toasts).toEqual(["previewSheetTraceNoPrecedents"])
+	})
+
+	it("tells a trace that failed from one that found nothing, and asks again at the next click", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+
+		await set(model, [[0, 1, "=A1*2"]])
+
+		const tools = show(model)
+		const query = vi.spyOn(model.session, "query")
+
+		selectCell(model, 0, 1)
+		query.mockResolvedValueOnce({ refused: "unavailable" })
+		await run(tools.current?.tracePrecedents)
+		query.mockRejectedValueOnce(new Error("failed"))
+		await run(tools.current?.tracePrecedents)
+		expect(toasts).toEqual(["previewSheetAuditFailed", "previewSheetAuditFailed"])
+		expect(tools.current?.arrowsShown).toBe(false)
+
+		await run(tools.current?.tracePrecedents)
+		expect(tools.current?.arrowsShown).toBe(true)
+		expect(toasts).toHaveLength(2)
+	})
+
+	it("draws what a level answered before it failed, and goes on from the cell that failed", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+
+		// D1 reads A1, B1 and C1.
+		await set(model, [[0, 3, "=SUM(A1:C1)"]])
+
+		const tools = show(model)
+		const asked: number[] = []
+		const failing = { col: 1 }
+		const query = vi.spyOn(model.session, "query").mockImplementation((_, request) => {
+			const { sheet, row, col } = request as { sheet: number; row: number; col: number }
+
+			asked.push(col)
+
+			return Promise.resolve(
+				(col === failing.col
+					? { refused: "unavailable" }
+					: {
+							areas: col === 3 ? [{ sheet, startRow: row, startCol: 0, endRow: row, endCol: 2 }] : [],
+							more: false
+						}) as never
+			)
+		})
+
+		selectCell(model, 0, 3)
+		await run(tools.current?.tracePrecedents)
+		expect(tools.current?.arrowsShown).toBe(true)
+		expect(toasts).toEqual([])
+		await run(tools.current?.tracePrecedents)
+		expect(asked).toEqual([3, 0, 1])
+		expect(toasts).toEqual(["previewSheetAuditFailed"])
+		expect(tools.current?.arrowsShown).toBe(true)
+
+		failing.col = -1
+		await run(tools.current?.tracePrecedents)
+		expect(asked).toEqual([3, 0, 1, 1, 2])
+		expect(toasts).toHaveLength(1)
+		query.mockRestore()
+	})
+
+	it("reports no error check that failed as a sheet without errors", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+		const tools = show(model)
+		const query = vi.spyOn(model.session, "query")
+
+		query.mockRejectedValueOnce(new Error("failed"))
+		await run(tools.current?.errorChecking)
+		expect(toasts).toEqual(["previewSheetAuditFailed"])
+		await run(tools.current?.errorChecking)
+		expect(toasts).toEqual(["previewSheetAuditFailed", "previewSheetErrorCheckingNone"])
+	})
+
+	it("says nothing once the session closed or the spreadsheet is gone", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+		const tools = show(model)
+		const query = vi.spyOn(model.session, "query")
+
+		query.mockRejectedValueOnce(new SheetSessionClosedError())
+		await run(tools.current?.tracePrecedents)
+		query.mockRejectedValueOnce(new SheetSessionClosedError())
+		await run(tools.current?.errorChecking)
+		expect(toasts).toEqual([])
+
+		const { tracePrecedents, errorChecking } = tools.current ?? {}
+
+		await act(async () => {
+			query.mockRejectedValueOnce(new Error("failed"))
+			tracePrecedents?.()
+			errorChecking?.()
+			tools.unmount()
+			await new Promise(resolve => setTimeout(resolve, 50))
+		})
+		expect(toasts).toEqual([])
+	})
+
+	it("offers tracing and error checking on worksheets only", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+
+		for (const kind of ["worksheet", "chartsheet", "dialogsheet", "macrosheet"] as const) {
+			const tools = show(model, undefined, kind)
+			const offered = kind === "worksheet"
+
+			expect(tools.current?.tracePrecedents !== undefined, kind).toBe(offered)
+			expect(tools.current?.traceDependents !== undefined, kind).toBe(offered)
+			expect(tools.current?.errorChecking !== undefined, kind).toBe(offered)
+			tools.unmount()
+		}
+	})
+
+	it("moves through the function list with the arrow keys from one tab stop", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+
+		show(model)
+		act(() => {
+			requestInsertFunction(model)
+		})
+
+		const search = await screen.findByLabelText(label("previewSheetFunctionSearch"))
+		const stops = (): (string | null)[] =>
+			screen
+				.getAllByRole("option")
+				.filter(option => option.tabIndex === 0)
+				.map(option => option.textContent)
+		const press = (key: string): void => {
+			// Handled: the list does not scroll by itself as well.
+			expect(fireEvent.keyDown(document.activeElement ?? document.body, { key })).toBe(false)
+		}
+
+		fireEvent.change(search, { target: { value: "sum" } })
+
+		const names = screen.getAllByRole("option").map(option => option.textContent)
+
+		expect(names.slice(0, 3)).toEqual(["SUM", "SUMIF", "SUMIFS"])
+		expect(stops()).toEqual(["SUM"])
+
+		act(() => {
+			search.focus()
+		})
+		press("ArrowDown")
+		expect(document.activeElement?.textContent).toBe("SUM")
+
+		const at = (name: string | null | undefined): void => {
+			expect(document.activeElement?.textContent).toBe(name)
+			expect(document.activeElement?.getAttribute("aria-selected")).toBe("true")
+			expect(stops()).toEqual([name])
+		}
+
+		press("ArrowDown")
+		at("SUMIF")
+		press("End")
+		at(names.at(-1))
+		press("ArrowDown")
+		at(names.at(-1))
+		press("Home")
+		at("SUM")
+		press("ArrowUp")
+		at("SUM")
+		press("ArrowDown")
+		press("ArrowDown")
+		at("SUMIFS")
+		press("Enter")
+		await waitFor(() => {
+			expect(document.querySelector("[data-function-call]")?.textContent).toBe("=SUMIFS()")
+		})
 	})
 })

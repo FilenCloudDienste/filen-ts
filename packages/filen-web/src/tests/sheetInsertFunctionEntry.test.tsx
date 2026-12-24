@@ -113,4 +113,27 @@ describe("Insert Function during an entry", () => {
 		expect(model.getSnapshot().state.canUndo).toBe(false)
 		expect(model.holdsEntry()).toBe(false)
 	})
+
+	it("keeps the entry for the call when the function is chosen with the arrow keys", async () => {
+		const model = await openGrid(await workbook([{ name: "One", rows: [[1]] }]), "xlsx")
+		const bar = show(model)
+
+		await typeEntry(model, bar, "=1+")
+		act(() => {
+			requestInsertFunction(model)
+		})
+
+		const search = await screen.findByRole("textbox", { name: preview.previewSheetFunctionSearch })
+
+		// The entry goes while the dialog is open: the call is added to what it held.
+		act(() => {
+			model.cancelEditing()
+		})
+		fireEvent.change(search, { target: { value: "sum" } })
+		fireEvent.keyDown(search, { key: "ArrowDown" })
+		fireEvent.keyDown(screen.getByRole("option", { name: "SUM" }), { key: "ArrowDown" })
+		fireEvent.keyDown(screen.getByRole("option", { name: "SUMIF" }), { key: "Enter" })
+		fireEvent.click(await screen.findByRole("button", { name: preview.previewSheetInsertFunctionAction }))
+		expect(model.getSnapshot().editing?.text).toBe("=1+SUMIF()")
+	})
 })

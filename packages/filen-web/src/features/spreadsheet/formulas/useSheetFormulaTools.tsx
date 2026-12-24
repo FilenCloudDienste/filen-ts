@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, type RefObject } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
-import type { SheetTraceArea } from "@filen/office/core/sheet"
-import type { SheetGridHandle, SheetGridState, SheetShortcut } from "@filen/office/react/sheet"
+import { SheetSessionClosedError, type SheetTraceArea } from "@filen/office/core/sheet"
+import { cellsEditable, type SheetGridHandle, type SheetGridState, type SheetShortcut } from "@filen/office/react/sheet"
 import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import { sheetLocaleOf } from "@/features/spreadsheet/formulaBar/sheetLocale"
 import { registerInsertFunction, requestInsertFunction } from "@/features/spreadsheet/formulas/insertFunction.logic"
 import { InsertFunctionDialog, type InsertFunctionState } from "@/features/spreadsheet/formulas/insertFunctionDialog"
 import {
+	TRACE_FRONTIER,
 	cellKey,
 	mergeArrows,
 	traceLayer,
@@ -32,8 +33,16 @@ export interface SheetFormulaToolsOptions {
 interface TraceWalk {
 	// The cell the trace started at, and the workbook's version then: another active cell or an edit starts again.
 	readonly start: string
+	// The cells asked so far, those of the frontier that wait to be asked again among them.
 	readonly traced: Set<string>
 	frontier: SheetCellAt[]
+	// Whether any level had an arrow: past its last level the walk then stays silent.
+	found: boolean
+}
+
+// What a query that threw stands for. A closed session means the user left: nothing failed.
+function failureOf(error: unknown): "closed" | "failed" {
+	return error instanceof SheetSessionClosedError ? "closed" : "failed"
 }
 
 export function useSheetFormulaTools({ grid, gridRef, canEdit, text }: SheetFormulaToolsOptions): SheetBodyExtension {
@@ -46,6 +55,15 @@ export function useSheetFormulaTools({ grid, gridRef, canEdit, text }: SheetForm
 	const [drawn, setDrawn] = useState<{ readonly edits: number; readonly arrows: readonly TraceArrow[] }>({ edits: -1, arrows: [] })
 	const walks = useRef<{ precedents: TraceWalk | null; dependents: TraceWalk | null }>({ precedents: null, dependents: null })
 	const arrows = drawn.edits === grid.edits ? drawn.arrows : []
+	const mounted = useRef(false)
+
+	useEffect(() => {
+		mounted.current = true
+
+		return () => {
+			mounted.current = false
+		}
+	}, [])
 
 	useEffect(() => {
 		if (!canEdit) {
@@ -84,43 +102,62 @@ export function useSheetFormulaTools({ grid, gridRef, canEdit, text }: SheetForm
 		let walk = walks.current[direction]
 
 		if (walk?.start !== start) {
-			walk = { start, traced: new Set(), frontier: [active] }
+			walk = { start, traced: new Set(), frontier: [active], found: false }
 			walks.current[direction] = walk
 		}
 
+		const nothingFound = (): void => {
+			toast.info(t(direction === "precedents" ? "previewSheetTraceNoPrecedents" : "previewSheetTraceNoDependents"), {
+				id: "sheetTrace"
+			})
+		}
 		const asked = walk.frontier
 
 		if (asked.length === 0) {
+			if (!walk.found) {
+				nothingFound()
+			}
+
 			return
 		}
 
 		const answers: { cell: SheetCellAt; areas: readonly SheetTraceArea[] }[] = []
 
 		for (const cell of asked) {
-			walk.traced.add(cellKey(cell))
+			const result = await model.session.query("audit.trace", { ...cell, direction }).catch(failureOf)
 
-			const result = await model.session.query("audit.trace", { ...cell, direction }).catch(() => null)
+			if (result === "closed" || !mounted.current) {
+				return
+			}
 
-			if (result === null || "refused" in result) {
-				continue
+			// The workbook answers no other cell either.
+			if (result === "failed" || "refused" in result) {
+				break
 			}
 
 			answers.push({ cell, areas: result.areas })
 		}
 
-		const level = traceLevel(direction, answers, walk.traced)
-
-		walk.frontier = level.next
-
-		if (level.arrows.length === 0 && arrows.length === 0) {
-			toast.info(t(direction === "precedents" ? "previewSheetTraceNoPrecedents" : "previewSheetTraceNoDependents"), {
-				id: "sheetTrace"
-			})
-
-			return
+		for (const cell of asked) {
+			walk.traced.add(cellKey(cell))
 		}
 
-		setDrawn(current => ({ edits: at, arrows: mergeArrows(current.edits === at ? current.arrows : [], level.arrows) }))
+		const level = traceLevel(direction, answers, walk.traced)
+		// Asked again at the next click.
+		const unanswered = asked.slice(answers.length)
+
+		walk.frontier = [...unanswered, ...level.next].slice(0, TRACE_FRONTIER)
+
+		if (level.arrows.length > 0) {
+			walk.found = true
+			setDrawn(current => ({ edits: at, arrows: mergeArrows(current.edits === at ? current.arrows : [], level.arrows) }))
+		}
+
+		if (unanswered.length > 0) {
+			toast.error(t("previewSheetAuditFailed"), { id: "sheetTrace" })
+		} else if (!walk.found) {
+			nothingFound()
+		}
 	}
 
 	function removeArrows(): void {
@@ -132,7 +169,17 @@ export function useSheetFormulaTools({ grid, gridRef, canEdit, text }: SheetForm
 		const { sheet, selection } = model.getSnapshot()
 		const found = await model.session
 			.query("audit.nextError", { sheet, row: selection.active.row, col: selection.active.col })
-			.catch(() => null)
+			.catch(failureOf)
+
+		if (found === "closed" || !mounted.current) {
+			return
+		}
+
+		if (found === "failed") {
+			toast.error(t("previewSheetAuditFailed"), { id: "sheetErrorChecking" })
+
+			return
+		}
 
 		if (found === null) {
 			toast.info(t("previewSheetErrorCheckingNone"), { id: "sheetErrorChecking" })
@@ -147,24 +194,27 @@ export function useSheetFormulaTools({ grid, gridRef, canEdit, text }: SheetForm
 		requestInsertFunction(model)
 	}
 
+	// Only a worksheet's cells are calculated: the workbook refuses to trace any other sheet's.
+	const audits = !text && cellsEditable(grid)
+
 	const tools = {
 		insertFunction: canEdit ? insertFunction : undefined,
-		tracePrecedents: text
-			? undefined
-			: () => {
+		tracePrecedents: audits
+			? () => {
 					void trace("precedents")
-				},
-		traceDependents: text
-			? undefined
-			: () => {
+				}
+			: undefined,
+		traceDependents: audits
+			? () => {
 					void trace("dependents")
-				},
+				}
+			: undefined,
 		removeArrows: arrows.length > 0 ? removeArrows : undefined,
-		errorChecking: text
-			? undefined
-			: () => {
+		errorChecking: audits
+			? () => {
 					void errorChecking()
 				}
+			: undefined
 	}
 
 	return {

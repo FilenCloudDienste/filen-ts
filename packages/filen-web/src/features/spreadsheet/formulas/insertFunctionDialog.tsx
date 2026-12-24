@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react"
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowLeftIcon } from "lucide-react"
 import { cn } from "@filen/shared"
@@ -74,6 +74,7 @@ export function InsertFunctionDialog({
 	const [category, setCategory] = useState<FunctionCategory | "all">("all")
 	const [values, setValues] = useState<string[]>([])
 	const [preview, setPreview] = useState<{ readonly text: string; readonly error: boolean } | null>(null)
+	const list = useRef<HTMLDivElement>(null)
 	const separator = locale.argument
 	const entry = state?.step === "arguments" ? sheetFunction(state.name) : undefined
 	const listed = state?.step === "pick" ? listedFunctions(category, search) : []
@@ -143,6 +144,46 @@ export function InsertFunctionDialog({
 		setValues([])
 		setPreview(null)
 		onStateChange({ step: "arguments", name, fromPick: true, entry: state?.entry ?? null })
+	}
+
+	function focusOption(index: number): void {
+		list.current?.querySelectorAll<HTMLElement>("[role=option]")[index]?.focus()
+	}
+
+	// The list is one Tab stop, the chosen option: arrows, Home and End choose, Enter goes on to the arguments.
+	function listKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
+		if (chosen === undefined) {
+			return
+		}
+
+		if (event.key === "Enter") {
+			event.preventDefault()
+			toArguments(chosen.name)
+
+			return
+		}
+
+		const index = listed.indexOf(chosen)
+		const last = listed.length - 1
+		const next =
+			event.key === "ArrowDown"
+				? Math.min(index + 1, last)
+				: event.key === "ArrowUp"
+					? Math.max(index - 1, 0)
+					: event.key === "Home"
+						? 0
+						: event.key === "End"
+							? last
+							: null
+		const target = next === null ? undefined : listed[next]
+
+		if (next === null || target === undefined) {
+			return
+		}
+
+		event.preventDefault()
+		focusOption(next)
+		onStateChange({ step: "pick", chosen: target.name, entry: state?.entry ?? null })
 	}
 
 	function insert(): void {
@@ -286,6 +327,12 @@ export function InsertFunctionDialog({
 							onChange={event => {
 								setSearch(event.target.value)
 							}}
+							onKeyDown={event => {
+								if (event.key === "ArrowDown" && chosen !== undefined && !event.nativeEvent.isComposing) {
+									event.preventDefault()
+									focusOption(listed.indexOf(chosen))
+								}
+							}}
 						/>
 					</Field>
 					<Field>
@@ -318,9 +365,11 @@ export function InsertFunctionDialog({
 					</Field>
 				</div>
 				<div
+					ref={list}
 					role="listbox"
 					aria-label={t("previewSheetFunctionList")}
 					className="flex h-56 flex-col overflow-y-auto rounded-md border border-border p-1"
+					onKeyDown={listKeyDown}
 				>
 					{listed.length === 0 ? (
 						<p className="px-2 py-1.5 text-sm text-muted-foreground">{t("previewSheetFunctionNone")}</p>
@@ -331,6 +380,7 @@ export function InsertFunctionDialog({
 								type="button"
 								role="option"
 								aria-selected={item === chosen}
+								tabIndex={item === chosen ? 0 : -1}
 								className="shrink-0 rounded-sm px-2 py-1 text-left font-mono text-sm focus-ring aria-selected:bg-accent aria-selected:text-accent-foreground"
 								onClick={() => {
 									onStateChange({ step: "pick", chosen: item.name, entry: state?.entry ?? null })

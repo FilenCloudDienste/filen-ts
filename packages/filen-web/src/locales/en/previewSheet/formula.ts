@@ -110,6 +110,8 @@ export const previewSheetFormula = {
 	previewSheetTraceNoDependents: "No formula refers to this cell.",
 	/** Toast after Error Checking when no cell of the sheet holds an error */
 	previewSheetErrorCheckingNone: "No cells on this sheet hold an error.",
+	/** Toast after Trace Precedents, Trace Dependents or Error Checking when the workbook could not be read to answer (not that nothing was found) */
+	previewSheetAuditFailed: "This spreadsheet couldn't be checked.",
 	/** Spreadsheet status bar — shown while manual calculation leaves formulas waiting to be calculated */
 	previewSheetCalculateStatus: "Calculate"
 }
