@@ -218,6 +218,49 @@ describe("ODT writer fidelity", () => {
 		)
 		expect(await zipPartText(bytes)).toMatch(/<text:list-item text:start-value="7"><text:p>sev<\/text:p>/u)
 	})
+	describe("the second list of a list style, which starts anew by itself", () => {
+		const level = (n: number, start: string) =>
+			`<text:list-level-style-number text:level="${n}" style:num-format="1" style:num-suffix="."${start}><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:text-indent="-0.635cm" fo:margin-left="${n * 1.27}cm"/></style:list-level-properties></text:list-level-style-number>`
+		const style = (start = "") => `<text:list-style style:name="L1">${level(1, start)}${level(2, start)}</text:list-style>`
+		const list = (items: string) => `<text:list text:style-name="L1">${items}</text:list>`
+		const item = (text: string, inner = "") => `<text:list-item><text:p>${text}</text:p>${inner}</text:list-item>`
+		const nested = (name: string) =>
+			list(item(`${name} one`, `<text:list>${item(`${name} one one`)}${item(`${name} one two`)}</text:list>`) + item(`${name} two`))
+		const flat = (name: string) => list(item(`${name} one`) + item(`${name} two`))
+		const enter = (paragraph: number) => (e: Editing) => {
+			select(e, paragraphAt(e, paragraph) + 4)
+
+			const split = splitParagraph(e.session.state, e.session.formats)
+
+			if (split === null) throw new Error("no split")
+
+			e.session.dispatch(split)
+		}
+		const indent = (paragraph: number) => async (e: Editing) => {
+			select(e, paragraphAt(e, paragraph) + 2)
+			expect(await e.editor.execute({ type: "list.indent" })).toBe(true)
+		}
+		const lists = (make: (name: string) => string) => `${make("a")}<text:p>between</text:p>${make("b")}`
+
+		it.each([
+			["Enter in level 1", nested, enter(5)],
+			["Enter in level 2", nested, enter(6)],
+			["indent at level 1", nested, indent(8)],
+			["indent in a flat list", flat, indent(4)]
+		])("%s saves without a start value", async (_name, make, edit) => {
+			for (const start of ["", ' text:start-value="5"'])
+				expect(await zipPartText(await save({ automatic: style(start), body: lists(make) }, edit))).not.toMatch(
+					/<text:list-item[^>]*text:start-value/u
+				)
+		})
+		it("a list whose own start value is another one keeps it", async () => {
+			const body = `${nested("a")}<text:p>between</text:p>${nested("b").replace("<text:list-item>", '<text:list-item text:start-value="7">')}`
+			const written = await zipPartText(await save({ automatic: style(), body }, enter(5)))
+
+			expect(written).toContain('<text:list-item text:start-value="7"><text:p>b o</text:p>')
+			expect(written.match(/<text:list-item[^>]*text:start-value/gu)).toHaveLength(1)
+		})
+	})
 	it("deleting the paragraph that holds a bookmark's start saves", async () => {
 		const bytes = await save(
 			{

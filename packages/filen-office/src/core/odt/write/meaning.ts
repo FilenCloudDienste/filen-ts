@@ -67,6 +67,7 @@ const MERGED = new Set(["ind", "spacing", "rFonts", "lang"])
 const DROPPED =
 	/^(w:rsid|w14:|w15:|w:themeColor$|w:themeShade$|w:themeTint$|w:themeFill|w:asciiTheme$|w:hAnsiTheme$|w:eastAsiaTheme$|w:cstheme$|w:hint$)/u
 const SKIPPED = new Set(["proofErr", "lastRenderedPageBreak"])
+export const SUPERSCRIPT: PropertyValue = { attributes: new Map([["val", "superscript"]]), children: "" }
 const TEXT = new Set(["t", "delText", "instrText", "delInstrText"])
 const HIGHLIGHTS: Readonly<Record<string, string>> = {
 	black: "000000",
@@ -277,6 +278,12 @@ function propsText(props: Props): string {
 	return out.sort().join("")
 }
 
+// A run's character style and effective properties. The translation names a character style of the file "T_" and its
+// name; one the edit made is written under its own id.
+function runText(styleId: string | undefined, props: Props): string {
+	return `[${styleId?.replace(/^T_/u, "") ?? ""}|${propsText(props)}]`
+}
+
 interface StyleEntry {
 	readonly type: string
 	readonly basedOn: string | undefined
@@ -339,6 +346,14 @@ export class StyleChains {
 
 	has(id: string): boolean {
 		return this.entries.has(id)
+	}
+
+	// Whether a style is Word's own for a note's reference and mark.
+	notesReference(id: string | undefined): boolean {
+		const entry = id === undefined ? undefined : this.entries.get(id)
+		const name = entry === undefined || this.document === undefined ? -1 : childNamed(this.document, entry.node, "name")
+
+		return name >= 0 && /^(?:foot|end)note reference$/iu.test(this.document?.attribute(name, "w:val") ?? "")
 	}
 
 	get defaultParagraphStyle(): string | undefined {
@@ -451,6 +466,8 @@ export interface MeaningParts {
 	readonly target: (id: string) => string
 	// A header or footer part's relationship id -> the meaning of its blocks.
 	readonly story?: (id: string) => string
+	// For an edit: the body it started from, which has the custom marks its notes had (customMarks).
+	readonly source?: XmlDocument
 	// The document's w:evenAndOddHeaders; undefined reads even pages' references as they are.
 	readonly evenAndOdd?: boolean
 	// How the document's settings number notes (DocumentSettings.notes); undefined: the defaults.
@@ -647,7 +664,10 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 export class Meaning {
 	private readonly parts: MeaningParts
 	private readonly chains: StyleChains
-	private readonly abstracts = new Map<string, string>()
+	private readonly numbered = new Map<string, NumberedList>()
+	// The counts of the story being read, by definition, and the levels each w:num restarted there.
+	private counts = new Map<string, (number | undefined)[]>()
+	private restarted = new Map<string, number>()
 	// Each w:num's levels' paragraph properties (indents, tabs), between the style's and the paragraph's own.
 	private readonly levelProps = new Map<string, Map<string, Props>>()
 	private readonly notes = new Map<string, Map<string, number>>()
@@ -759,10 +779,13 @@ export class Meaning {
 
 	// A story's blocks and sections as one list. One met in a drop cap's letters (a comment, a note) is not theirs.
 	story(document: XmlDocument, container: number): string[] {
-		const { capRun, loneCap } = this
+		const { capRun, loneCap, counts, restarted } = this
 
 		this.capRun = false
 		this.loneCap = false
+		// Each numbers on its own.
+		this.counts = new Map()
+		this.restarted = new Map()
 
 		try {
 			const { blocks, sections } = this.body(document, container)
@@ -771,6 +794,8 @@ export class Meaning {
 		} finally {
 			this.capRun = capRun
 			this.loneCap = loneCap
+			this.counts = counts
+			this.restarted = restarted
 		}
 	}
 
@@ -841,7 +866,10 @@ export class Meaning {
 		}
 
 		const markProps = merge(base.rPr, mark)
-		const numbering = numId === undefined || numId === "0" ? "" : `#${this.listOf(numId)}:${ilvl}`
+		const numbering =
+			numId === undefined || numId === "0"
+				? ""
+				: `#${this.listOf(numId)}:${ilvl}:${this.count(numId, Math.max(0, Math.min(8, Math.trunc(Number(ilvl)) || 0)))}`
 		const content: string[] = this.pendingStarts.length === 0 ? [] : this.pendingStarts.splice(0).map(name => `@bookmark:${name}`)
 
 		const outer = this.loneCap
@@ -889,33 +917,49 @@ export class Meaning {
 	}
 
 	// A list as what it numbers, its levels interned (a long document's paragraphs would each hold them again).
-	private listOf(numId: string): string {
-		const known = this.lists.get(numId)
+	private listOf(numId: string): number | string {
+		const levels = this.numbered.get(numId)?.text
 
-		if (known !== undefined) return known
+		if (levels === undefined) return "?"
 
-		const levels = this.abstracts.get(numId) ?? "?"
-		// A list that counts nothing (bullets at every level): which list it is, and where it starts, shows nowhere.
-		const bullets = /^(\[(bullet|none)\|[^\]]*\])+$/u.test(levels)
-		const shown = bullets ? levels.replace(/!-?\d+\]/gu, "]") : levels
-		let interned = this.levelTexts.get(shown)
+		let interned = this.levelTexts.get(levels)
 
 		if (interned === undefined) {
 			interned = this.levelTexts.size
-			this.levelTexts.set(shown, interned)
+			this.levelTexts.set(levels, interned)
 		}
 
-		const text = bullets ? `b${interned}` : `${this.counted++}:${interned}`
-
-		this.lists.set(numId, text)
-
-		return text
+		return interned
 	}
 
-	private readonly lists = new Map<string, string>()
 	private readonly levelTexts = new Map<string, number>()
-	// Numbered lists met so far: their order is which list a paragraph counts in.
-	private counted = 0
+
+	// Counts a paragraph of a list as it is laid out (docx/numbering NumberingCounters): the numbers its label shows, ""
+	// for a bullet's. Which w:num counts it shows nowhere.
+	private count(numId: string, ilvl: number): string {
+		const list = this.numbered.get(numId)
+
+		if (list === undefined) return ""
+
+		const { levels, restarts } = list
+		const start = (level: number): number => restarts.get(level) ?? levels[level]?.start ?? 0
+		let values = this.counts.get(list.abstract)
+
+		if (values === undefined) {
+			values = []
+			this.counts.set(list.abstract, values)
+		}
+
+		const restarted = this.restarted.get(numId) ?? 0
+		const last = restarts.has(ilvl) && (restarted & (1 << ilvl)) === 0 ? undefined : values[ilvl]
+
+		// Deeper levels start again.
+		values.length = ilvl
+		values[ilvl] = last === undefined ? start(ilvl) : last + 1
+		this.restarted.set(numId, restarted | (1 << ilvl))
+
+		return (levels[ilvl]?.shown ?? []).map(level => values[level] ?? start(level)).join(".")
+	}
 
 	// Fields (simple, or complex begun in the paragraph being read) around what is read, innermost last: a field's code
 	// shows nothing, its result is read inside it. Simple and complex fields of one code read alike.
@@ -1021,10 +1065,15 @@ export class Meaning {
 			effective.delete("szCs")
 		}
 
-		const props = `[${styleId ?? ""}|${propsText(effective)}]`
+		const own = runText(styleId, effective)
+		let props = this.markRun === run ? this.citation(styleId, base, direct, own) : own
+
+		this.markRun = -1
+
 		let path = `${wrapper}${this.fieldPath()}`
 		let key = `${path}${props}`
 		let current = last
+		const lead = this.lead?.document === document ? this.lead : undefined
 
 		for (let child = document.firstChildElement(run); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
@@ -1065,7 +1114,13 @@ export class Meaning {
 			else if (local === "noBreakHyphen") text = "‑"
 			else if (local === "tab") text = "\t"
 
+			// ODF keeps the number or mark with the note, not with its text, and the translation always writes it: how it is
+			// formatted, where it stands, or that the edit took it or its space out, is nothing a file holds.
+			if (local === "footnoteRef" || local === "endnoteRef") continue
+
 			if (text !== undefined) {
+				if (lead !== undefined) text = withoutLead(lead, child, text)
+
 				if (text === "") continue
 
 				const textKey = `${key}${local === "delText" ? "del" : ""}`
@@ -1084,10 +1139,18 @@ export class Meaning {
 				case "footnoteReference":
 				case "endnoteReference": {
 					const kind = local === "footnoteReference" ? "footnote" : "endnote"
+					const follows = document.attribute(child, "w:customMarkFollows") === "1"
+					const label = follows ? customMarkOf(document, run, child) : undefined
+					const cited = this.citation(styleId, base, direct, own)
 
 					out.push(
-						`${key}@${kind}${document.attribute(child, "w:customMarkFollows") === "1" ? ":custom" : ""}:${this.note(kind, document.attribute(child, "w:id") ?? "")}`
+						`${path}${cited}@${kind}${follows ? ":custom" : ""}:${this.note(kind, document.attribute(child, "w:id") ?? "", label?.text)}`
 					)
+
+					if (label?.run === run) {
+						props = cited
+						key = `${path}${props}`
+					} else this.markRun = label !== undefined && isMark(document, label.run, this.chains) ? label.run : -1
 
 					break
 				}
@@ -1110,13 +1173,55 @@ export class Meaning {
 		return current
 	}
 
-	private note(kind: "footnote" | "endnote", id: string): string {
+	// The next run where it is the custom mark of the reference just read (-1: none).
+	private markRun = -1
+	// What the note being read begins with that is not its text.
+	private lead: NoteLead | undefined = undefined
+
+	// The properties of a note's reference or custom mark (`own`, as any run's). The translation makes it superscript, the
+	// edit gives one it made the note reference style: ODF keeps that look in text:notes-configuration, so the two show
+	// alike.
+	private citation(styleId: string | undefined, base: Props, direct: Props, own: string): string {
+		if (direct.has("vertAlign")) return own
+
+		const style = this.chains.notesReference(styleId) ? undefined : styleId
+		const props = merge(merge(base, this.chains.character(style)), new Map([...direct, ["vertAlign", SUPERSCRIPT]]))
+
+		return runText(style, props)
+	}
+
+	private sourceMarks: ReadonlyMap<string, string> | undefined
+
+	// The custom mark a note had before the edit (noteLead's `former`).
+	private formerMark(kind: "footnote" | "endnote", id: string): string | null | undefined {
+		if (this.parts.source === undefined) return null
+
+		this.sourceMarks ??= customMarks(this.parts.source)
+
+		return this.sourceMarks.get(`${kind}:${id}`)
+	}
+
+	private note(kind: "footnote" | "endnote", id: string, label: string | undefined): string {
 		const document = kind === "footnote" ? this.parts.footnotes : this.parts.endnotes
 		const node = this.notes.get(kind)?.get(id)
 
 		if (document === undefined || node === undefined) return "?"
 
-		return `{${this.story(document, node).join("\u0002")}}`
+		const lead = this.lead
+
+		this.lead = noteLead(
+			document,
+			document.firstChildElement(node),
+			label,
+			label === undefined ? undefined : this.formerMark(kind, id),
+			this.chains
+		)
+
+		try {
+			return `{${this.story(document, node).join("\u0002")}}`
+		} finally {
+			this.lead = lead
+		}
 	}
 
 	private comment(id: string): string {
@@ -1203,13 +1308,13 @@ export class Meaning {
 		if (document === undefined) return
 
 		const root = document.documentElement()
-		const abstracts = new Map<string, Map<string, string>>()
+		const abstracts = new Map<string, Map<string, ListLevel>>()
 		const abstractProps = new Map<string, Map<string, Props>>()
 
 		for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
 			if (document.localName(child) !== "abstractNum") continue
 
-			const levels = new Map<string, string>()
+			const levels = new Map<string, ListLevel>()
 			const props = new Map<string, Props>()
 
 			for (let level = document.firstChildElement(child); level >= 0; level = document.nextSiblingElement(level)) {
@@ -1217,7 +1322,7 @@ export class Meaning {
 
 				const ilvl = document.attribute(level, "w:ilvl") ?? "0"
 
-				levels.set(ilvl, levelText(document, level))
+				levels.set(ilvl, listLevel(document, level, Number(ilvl)))
 
 				for (let inner = document.firstChildElement(level); inner >= 0; inner = document.nextSiblingElement(inner)) {
 					if (document.localName(inner) !== "pPr") continue
@@ -1236,19 +1341,21 @@ export class Meaning {
 		for (let child = document.firstChildElement(root); child >= 0; child = document.nextSiblingElement(child)) {
 			if (document.localName(child) !== "num") continue
 
-			let abstract: Map<string, string> | undefined
+			let abstractId = ""
+			let abstract: Map<string, ListLevel> | undefined
 			let abstractLevelProps: Map<string, Props> | undefined
-			const overrides = new Map<string, string>()
+			const restarts = new Map<number, number>()
 			// Levels the w:num redefines (w:lvlOverride/w:lvl, §17.9.8): they show in place of the definition's.
-			const redefined = new Map<string, string>()
+			const redefined = new Map<string, ListLevel>()
 			const redefinedProps = new Map<string, Props>()
 
 			for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
 				const local = document.localName(inner)
 
 				if (local === "abstractNumId") {
-					abstract = abstracts.get(document.attribute(inner, "w:val") ?? "")
-					abstractLevelProps = abstractProps.get(document.attribute(inner, "w:val") ?? "")
+					abstractId = document.attribute(inner, "w:val") ?? ""
+					abstract = abstracts.get(abstractId)
+					abstractLevelProps = abstractProps.get(abstractId)
 				} else if (local === "lvlOverride") {
 					const ilvl = document.attribute(inner, "w:ilvl") ?? "0"
 
@@ -1256,9 +1363,9 @@ export class Meaning {
 						const name = document.localName(start)
 
 						if (name === "startOverride") {
-							overrides.set(ilvl, document.attribute(start, "w:val") ?? "")
+							restarts.set(Number(ilvl), Number(document.attribute(start, "w:val") ?? "0"))
 						} else if (name === "lvl") {
-							redefined.set(ilvl, levelText(document, start))
+							redefined.set(ilvl, listLevel(document, start, Number(ilvl)))
 
 							const levelPPr = childNamed(document, start, "pPr")
 							const props: Props = new Map()
@@ -1276,21 +1383,236 @@ export class Meaning {
 				redefinedProps.size === 0 ? (abstractLevelProps ?? new Map()) : new Map([...(abstractLevelProps ?? []), ...redefinedProps])
 			)
 
-			let text = ""
+			const levels: (ListLevel | undefined)[] = []
 
-			for (let level = 0; level < 9; level++) {
-				const key = String(level)
-				const shown = redefined.get(key) ?? abstract?.get(key) ?? ""
-				const override = overrides.get(key)
-				// Restarting at the level's own start is starting it anew.
-				const restart = override === undefined || override === shown.split("|")[2] ? "" : `!${override}`
+			for (let level = 0; level < 9; level++) levels.push(redefined.get(String(level)) ?? abstract?.get(String(level)))
 
-				text += `[${shown}${restart}]`
-			}
-
-			this.abstracts.set(document.attribute(child, "w:numId") ?? "", text)
+			this.numbered.set(document.attribute(child, "w:numId") ?? "", {
+				abstract: abstractId,
+				text: levels.map(level => `[${level?.text ?? ""}]`).join(""),
+				levels,
+				restarts
+			})
 		}
 	}
+}
+
+// A w:num: its definition, how its levels show, and the values it restarts levels at (w:startOverride) by ilvl.
+interface NumberedList {
+	readonly abstract: string
+	readonly text: string
+	readonly levels: readonly (ListLevel | undefined)[]
+	readonly restarts: ReadonlyMap<number, number>
+}
+
+// A w:lvl: how it shows, its start value, and the levels, up to its own, its label shows the numbers of (%1 to %9 in its
+// w:lvlText; none for a bullet).
+interface ListLevel {
+	readonly text: string
+	readonly start: number
+	readonly shown: readonly number[]
+}
+
+function listLevel(document: XmlDocument, level: number, ilvl: number): ListLevel {
+	const value = (local: string): string => document.attribute(childNamed(document, level, local), "w:val") ?? ""
+	const numbers = value("numFmt") === "bullet" ? [] : [...value("lvlText").matchAll(/%([1-9])/gu)].map(match => Number(match[1]) - 1)
+
+	return { text: levelText(document, level), start: Number(value("start")), shown: numbers.filter(shown => shown <= ilvl) }
+}
+
+// What a note's text begins with that is not its text, as the translator writes it first: its number (or its custom mark)
+// and a space, wherever a tracked change holds them. `marks`: the element that is or holds it, or those a custom mark
+// formatted in parts is split over; `cut`: the characters of each that are the custom mark (and the space typed in one with
+// it); `space`: the text element the space after the mark begins (-1: none does).
+export interface NoteLead {
+	readonly document: XmlDocument
+	readonly marks: readonly number[]
+	readonly cut: readonly [from: number, to: number]
+	readonly space: number
+}
+
+// The text of an element of the note `lead` was read from, without what is not the note's.
+export function withoutLead(lead: NoteLead, element: number, text: string): string {
+	if (lead.marks.includes(element)) return text.slice(0, lead.cut[0]) + text.slice(lead.cut[1])
+
+	return element === lead.space ? text.slice(1) : text
+}
+
+const SYMBOLS = /^[^\p{L}\p{N}\s]+$/u
+
+// Whether a run looks as a note's reference and mark do.
+function isMark(document: XmlDocument, run: number, chains: StyleChains): boolean {
+	const rPr = childNamed(document, run, "rPr")
+
+	if (rPr < 0) return false
+
+	const align = childNamed(document, rPr, "vertAlign")
+	const style = childNamed(document, rPr, "rStyle")
+
+	return (
+		(align >= 0 && document.attribute(align, "w:val") === "superscript") ||
+		(style >= 0 && chains.notesReference(document.attribute(style, "w:val")))
+	)
+}
+
+// `block`: the note's first. `label`: the custom mark its reference has; `former`: the one it had before the edit (undefined:
+// none, as a new note; null: not known). The translator writes the mark in the note's first paragraph outside tables; an
+// edit may have put empty ones before that one.
+export function noteLead(
+	document: XmlDocument,
+	block: number,
+	label: string | undefined,
+	former: string | null | undefined,
+	chains: StyleChains
+): NoteLead | undefined {
+	const found: { readonly element: number; readonly run: number; readonly inserted: boolean }[] = []
+	const walk = (node: number, inserted: boolean): void => {
+		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
+			const local = document.localName(at)
+
+			if (local === "r" || local === "ins" || local === "del") walk(at, inserted || local === "ins")
+			else if (local !== "rPr" && local !== "pPr" && !SKIPPED.has(local)) found.push({ element: at, run: node, inserted })
+		}
+	}
+	let paragraphs = 0
+
+	for (let at = block; at >= 0 && found.length === 0; at = document.nextSiblingElement(at)) {
+		if (document.localName(at) !== "p") continue
+
+		paragraphs++
+		walk(at, false)
+	}
+
+	const textAt = (index: number): string | undefined => {
+		const element = found[index]?.element ?? -1
+		const local = element < 0 ? undefined : document.localName(element)
+
+		return local === "t" || local === "delText" ? document.textContent(element) : undefined
+	}
+	const lead = (index: number, from: number, to: number, spaced: boolean, last = index): NoteLead => ({
+		document,
+		marks: found.slice(index, last + 1).map(({ element }) => element),
+		cut: [from, to],
+		space: spaced && textAt(last + 1)?.startsWith(" ") === true ? (found[last + 1]?.element ?? -1) : -1
+	})
+	// The last of the elements from the first (its text `joined`) that together are the custom mark `whole`, each run
+	// looking as one; 0 for none.
+	const markEnd = (joined: string, whole: string): number => {
+		for (let last = 1; joined.length < whole.length; last++) {
+			const next = textAt(last)
+
+			if (next === undefined || next === "" || !isMark(document, found[last]?.run ?? -1, chains)) return 0
+
+			joined += next
+
+			if (joined === whole) return last
+		}
+
+		return 0
+	}
+	const first = found[0]
+
+	if (first === undefined) return undefined
+
+	const local = document.localName(first.element)
+
+	if (local === "footnoteRef" || local === "endnoteRef") return lead(0, 0, 0, true)
+
+	const text = textAt(0)
+
+	if (label === undefined || text === undefined || text === "") return undefined
+
+	const mark = isMark(document, first.run, chains)
+
+	if (mark || paragraphs === 1) {
+		if (text === label) return lead(0, 0, label.length, true)
+		if (text.startsWith(`${label} `)) return lead(0, 0, label.length + 1, false)
+	}
+
+	if (mark) {
+		for (const whole of [label, former]) {
+			if (typeof whole !== "string") continue
+
+			const last = markEnd(text, whole)
+
+			// The former one as below: before its space alone.
+			if (last > 0 && (whole === label || textAt(last + 1)?.startsWith(" ") === true)) return lead(0, 0, whole.length, true, last)
+		}
+
+		// The mark as it was before the edit changed the reference's: ODF keeps one for both. Other text put in its place is
+		// the note's. Not known, it is told by its look: symbols or one character.
+		const was =
+			text === former ||
+			(typeof former !== "string" && label.includes(text)) ||
+			(former === null && (SYMBOLS.test(text) || [...text].length === 1))
+
+		if (was && textAt(1)?.startsWith(" ") === true) return lead(0, 0, text.length, true)
+		// Text typed beside the mark is the note's; a mark of letters may be part of a word, and is left in it.
+		if (text.startsWith(label) && /[^\p{L}\p{N}]/u.test(label)) return lead(0, 0, label.length, false)
+		if (text.endsWith(label) && SYMBOLS.test(label)) return lead(0, text.length - label.length, text.length, false)
+	}
+
+	// Text inserted before the mark with changes tracked.
+	const own = first.inserted ? found.findIndex(item => !item.inserted) : -1
+
+	return own > 0 && textAt(own) === label && isMark(document, found[own]?.run ?? -1, chains)
+		? lead(own, 0, label.length, false)
+		: undefined
+}
+
+// The custom marks of the notes a document refers to, by kind and id ("footnote:1").
+export function customMarks(document: XmlDocument): ReadonlyMap<string, string> {
+	const marks = new Map<string, string>()
+	const walk = (node: number): void => {
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+			const local = document.localName(child)
+
+			if (local !== "footnoteReference" && local !== "endnoteReference") walk(child)
+			else if (document.attribute(child, "w:customMarkFollows") === "1") {
+				const mark = customMarkOf(document, node, child)?.text
+
+				if (mark !== undefined)
+					marks.set(`${local === "footnoteReference" ? "footnote" : "endnote"}:${document.attribute(child, "w:id") ?? ""}`, mark)
+			}
+		}
+	}
+
+	walk(document.documentElement())
+
+	return marks
+}
+
+// A custom mark (w:customMarkFollows) of the note reference `reference` in `run`: the text after it in its run, else the
+// next run's when that holds text only (its text and tabs, as LibreOffice reads them); undefined for none. `run`: the run it
+// is the rest of (the reference's own), or the whole of.
+export function customMarkOf(
+	document: XmlDocument,
+	run: number,
+	reference: number
+): { readonly text: string; readonly run: number } | undefined {
+	const own = markText(document, document.nextSiblingElement(reference))
+
+	if (own !== undefined && own !== "") return { text: own, run }
+
+	const next = document.nextSiblingElement(run)
+	const text = next >= 0 && document.localName(next) === "r" ? markText(document, document.firstChildElement(next)) : undefined
+
+	return text === undefined || text === "" ? undefined : { text, run: next }
+}
+
+// The text and tabs of a run's children from `first`; undefined when anything else is among them.
+function markText(document: XmlDocument, first: number): string | undefined {
+	let out = ""
+
+	for (let at = first; at >= 0; at = document.nextSiblingElement(at)) {
+		const local = document.localName(at)
+
+		if (local === "t" || local === "delText") out += document.textContent(at)
+		else if (local === "tab") out += "\t"
+		else if (local !== "rPr") return undefined
+	}
+
+	return out
 }
 
 // The first child element of `node` named `local`, or -1.

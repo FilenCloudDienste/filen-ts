@@ -6,7 +6,7 @@ import type { RtfLockedBlock } from "../../rtf/write/proof"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import { libreOfficeFormat, wordFormatSequence } from "../../docx/numbering/libreoffice"
 import { isAttachedCap } from "../dropCap"
-import { LIST_FORMATS } from "../lists"
+import { LIST_FORMATS, levelStart } from "../lists"
 import { NOTE_RESTARTS, NUMBER_FORMATS } from "../numberFormats"
 import { MAX_COLUMNS } from "../tables"
 import { masterStartType } from "../pages"
@@ -43,6 +43,8 @@ import {
 	StyleChains,
 	canonicalElement,
 	childNamed,
+	customMarkOf,
+	customMarks,
 	descendant,
 	readProps,
 	type NoteNumbering,
@@ -292,13 +294,14 @@ class OdtWrite {
 			},
 			list: numId => this.listTarget(numId),
 			levelIndent: (numId, ilvl) => this.levelIndent(numId, ilvl),
-			levelStart: (numId, ilvl) => this.levelStart(numId, ilvl),
+			levelStart: (numId, ilvl, continued) => this.levelStart(numId, ilvl, continued),
 			sourceListId: numId => this.sourceListId(numId),
 			originStyle: rsid => this.originStyle(rsid),
 			tracksOrigin: style => this.untranslated(style, "content"),
 			continuesLists: odfVersion(plan.rootOpen) >= 1.2,
 			version: odfVersion(plan.rootOpen),
 			precedingList: (document, paragraph) => (document === doc.eBody ? this.precedingList(paragraph) : undefined),
+			continuedList: (document, paragraph) => (document === doc.eBody ? this.continuedList(paragraph) : undefined),
 			// Node numbers are per document: only the body's blocks start page styles.
 			masterOf: (document, paragraph) => (document === doc.eBody ? doc.masters.get(paragraph) : undefined),
 			picture: (document, drawing, text) => this.picture(document, drawing, doc.eRels, this.content, text),
@@ -325,6 +328,7 @@ class OdtWrite {
 			},
 			drawingKey: (document, drawing) => drawingKey(document, drawing, doc.eRels, plan.translation),
 			shellKey: (document, drawing) => drawingKey(document, drawing, doc.eRels, plan.translation, true),
+			noteMark: (kind, id) => (this.sourceMarks ??= customMarks(doc.tBody)).get(`${kind}:${id}`),
 			noteKey: (kind, id) => (doc.dirtyNotes.has(`${kind}:${id}`) ? `new:${kind}:${id}` : `${kind}:${id}`),
 			fieldKey: (document, field) => fieldKey(document, field),
 			...markNames(plan.contentBytes),
@@ -2375,7 +2379,8 @@ class OdtWrite {
 		return this.levelIndents.get(numId)?.get(ilvl)
 	}
 
-	private levelStarts: Map<string, number> | undefined
+	private sourceMarks: ReadonlyMap<string, string> | undefined
+	private restarts: Map<string, { readonly abstract: string; readonly starts: ReadonlyMap<number, number> }> | undefined
 	private readonly origins = new Map<string, string | undefined>()
 
 	// The style of the text:span at the content.xml offset a run's w:rsidR names (Translator: spans whose style says
@@ -2415,6 +2420,9 @@ class OdtWrite {
 	private listsBefore: Map<number, string | undefined> | undefined
 	// Each w:num's first paragraph in the edited body.
 	private readonly listFirst = new Map<string, number>()
+	// Where a w:num takes over the count of another of its definition: its first paragraph, that other w:num, and the
+	// levels, down to the paragraph's, that go on.
+	private readonly takesOver = new Map<number, { readonly from: string; readonly levels: readonly number[] }>()
 
 	// The start tag of a kept top-level text:list whose first paragraph is `paragraph`, where how it continues
 	// (Part 3 §19.785, §19.786) is no longer what the edit says: a new list, the preceding list's continuation, or
@@ -2427,29 +2435,25 @@ class OdtWrite {
 		if (node < 0 || numId === undefined || elementName(document, tree.namespaces, node) !== "text:list") return undefined
 
 		const preceding = this.precedingList(paragraph)
-		const continues = this.listFirst.get(numId) !== paragraph
+		const from = this.continuedList(paragraph)
+		const continues = from !== undefined
 		const continueList = attributeOf(document, tree.namespaces, node, "text:continue-list")
 		const continueNumbering = attributeOf(document, tree.namespaces, node, "text:continue-numbering") === "true"
 
-		if (
-			continueList !== undefined
-				? continues && preceding !== numId
-				: continueNumbering
-					? continues && preceding === numId
-					: !continues
-		)
+		if (continueList !== undefined ? continues && preceding !== from : continueNumbering ? continues && preceding === from : !continues)
 			return undefined
 
-		if (continues && preceding !== numId && !this.context.continuesLists)
+		const id = continues && preceding !== from && this.context.continuesLists ? this.emitter.listIdOf(from) : undefined
+		const stated = continues && (preceding === from || id !== undefined)
+
+		// Another list's count taken over without a form here is written as a list of its own: the proof tells what shows.
+		if (from === numId && !stated)
 			throw new OdtWriteRefusal(
 				"list",
-				"a list continuing one another list interrupts, in an ODF 1.0 or 1.1 document: text:list has only text:style-name and text:continue-numbering there (ODF 1.1 and 1.0 second edition §4.3.1); text:continue-list is new in ODF 1.2 (Part 1 §19.780, Appendix G.1)"
+				this.context.continuesLists
+					? "a list continuing one that another list interrupts"
+					: "a list continuing one another list interrupts, in an ODF 1.0 or 1.1 document: text:list has only text:style-name and text:continue-numbering there (ODF 1.1 and 1.0 second edition §4.3.1); text:continue-list is new in ODF 1.2 (Part 1 §19.780, Appendix G.1)"
 			)
-
-		const id = continues && preceding !== numId ? this.emitter.listIdOf(numId) : undefined
-
-		if (continues && preceding !== numId && id === undefined)
-			throw new OdtWriteRefusal("list", "a list continuing one that another list interrupts")
 
 		const open = decodeUtf8(document.raw(node).subarray(0, document.openEnd(node) - document.start(node)))
 		let tag = open
@@ -2463,11 +2467,7 @@ class OdtWrite {
 
 		const prefix = document.prefix(node)
 		const name = (local: string): string => `${prefix === "" ? "" : `${prefix}:`}${local}`
-		const added = !continues
-			? ""
-			: id === undefined
-				? ` ${name("continue-numbering")}="true"`
-				: ` ${name("continue-list")}="${esc(id)}"`
+		const added = !stated ? "" : id === undefined ? ` ${name("continue-numbering")}="true"` : ` ${name("continue-list")}="${esc(id)}"`
 		const close = tag.endsWith("/>") ? tag.length - 2 : tag.length - 1
 		const start = document.start(node) + tree.shift
 
@@ -2481,13 +2481,28 @@ class OdtWrite {
 			const doc = this.doc
 			const before = new Map<number, string | undefined>()
 			let last: string | undefined
+			// The w:num each definition last counted with.
+			const counted = new Map<string, string>()
 			const visit = (node: number): void => {
 				if (doc.eBody.localName(node) === "p") {
 					before.set(node, last)
 
 					const numId = numIdOf(doc.eBody, node)
+					const list = numId === undefined ? undefined : this.listRestarts(numId)
 
-					if (numId !== undefined && !this.listFirst.has(numId)) this.listFirst.set(numId, node)
+					if (numId !== undefined && !this.listFirst.has(numId)) {
+						this.listFirst.set(numId, node)
+
+						const from = list === undefined ? undefined : counted.get(list.abstract)
+						const levels: number[] = []
+
+						// Deeper levels start again under the paragraph's own.
+						for (let ilvl = levelOf(doc.eBody, node); ilvl >= 0; ilvl--) if (list?.starts.has(ilvl) !== true) levels.push(ilvl)
+
+						if (from !== undefined && levels.length > 0) this.takesOver.set(node, { from, levels })
+					}
+
+					if (numId !== undefined && list !== undefined) counted.set(list.abstract, numId)
 
 					if (
 						numId !== undefined &&
@@ -2508,6 +2523,27 @@ class OdtWrite {
 		}
 
 		return this.listsBefore.get(paragraph)
+	}
+
+	// The w:num whose count a list starting at `paragraph` of the edited body goes on with: its own where that numbered
+	// before, else another of its definition (ECMA-376 Part 1 §17.9.16) and list style where a level it does not start
+	// anew (w:startOverride) counts. Undefined for a list that starts there.
+	private continuedList(paragraph: number): string | undefined {
+		if (this.listsBefore === undefined) this.precedingList(paragraph)
+
+		const numId = numIdOf(this.doc.eBody, paragraph)
+
+		if (numId === undefined || this.listsBefore?.has(paragraph) !== true) return undefined
+		if (this.listFirst.get(numId) !== paragraph) return numId
+
+		const over = this.takesOver.get(paragraph)
+		const style = this.listTarget(numId)?.style
+
+		if (over === undefined || style === undefined || this.listTarget(over.from)?.style !== style) return undefined
+
+		const levels = this.plan.sheet.listStyle(style, "content")?.levels
+
+		return over.levels.some(ilvl => levels?.get(ilvl + 1)?.kind !== "bullet") ? over.from : undefined
 	}
 
 	// Where the markup being written goes in content.xml (a list continuing one kept before it looks there).
@@ -2563,9 +2599,10 @@ class OdtWrite {
 		return undefined
 	}
 
-	private levelStart(numId: string, ilvl: number): number | undefined {
-		if (this.levelStarts === undefined) {
-			this.levelStarts = new Map()
+	// A w:num's definition, and the values it restarts levels at (w:startOverride), by ilvl.
+	private listRestarts(numId: string): { readonly abstract: string; readonly starts: ReadonlyMap<number, number> } | undefined {
+		if (this.restarts === undefined) {
+			this.restarts = new Map()
 
 			const numbering = this.plan.editedXml("word/numbering.xml")
 
@@ -2574,6 +2611,8 @@ class OdtWrite {
 
 				for (let num = numbering.firstChildElement(root); num >= 0; num = numbering.nextSiblingElement(num)) {
 					if (numbering.localName(num) !== "num") continue
+
+					const starts = new Map<number, number>()
 
 					for (
 						let override = numbering.firstChildElement(num);
@@ -2584,17 +2623,32 @@ class OdtWrite {
 							numbering.localName(override) === "lvlOverride" ? childNamed(numbering, override, "startOverride") : -1
 						const value = start < 0 ? Number.NaN : Number(numbering.attribute(start, "w:val"))
 
-						if (Number.isInteger(value))
-							this.levelStarts.set(
-								`${numbering.attribute(num, "w:numId") ?? ""}\u0000${numbering.attribute(override, "w:ilvl") ?? "0"}`,
-								value
-							)
+						if (Number.isInteger(value)) starts.set(Number(numbering.attribute(override, "w:ilvl") ?? "0"), value)
 					}
+
+					this.restarts.set(numbering.attribute(num, "w:numId") ?? "", {
+						abstract: numbering.attribute(childNamed(numbering, num, "abstractNumId"), "w:val") ?? "",
+						starts
+					})
 				}
 			}
 		}
 
-		return this.levelStarts.get(`${numId}\u0000${ilvl}`)
+		return this.restarts.get(numId)
+	}
+
+	// The value a w:num restarts a level at; undefined where that is its list style level's own start value, which a new
+	// text:list starts at by itself (Lists writes each later list of a style with those), unless it goes on (`continued`).
+	private levelStart(numId: string, ilvl: number, continued: boolean): number | undefined {
+		const start = this.listRestarts(numId)?.starts.get(ilvl)
+		const known = this.plan.translation.numbering.get(Number(numId))
+
+		if (start === undefined || continued || known === undefined) return start
+
+		const sheet = this.plan.sheet
+		const style = known.style === "\u0000outline" ? sheet.outlineStyle : sheet.listStyle(known.style, known.scope)
+
+		return start === levelStart(style?.levels.get(ilvl + 1)) ? undefined : start
 	}
 
 	// The list style a w:num is an instance of: the translation's, or one written for a list the edit made.
@@ -3241,7 +3295,7 @@ class OdtWrite {
 
 			const drawings: string[] = []
 			const drawingNodes: number[] = []
-			const notes: string[] = []
+			const notes: { readonly key: string; readonly label: string | undefined }[] = []
 			const fields: string[] = []
 			const comments: string[] = []
 			const { first, count } = unit.origin
@@ -3260,9 +3314,13 @@ class OdtWrite {
 							drawings.push(drawingKey(doc.tBody, child, doc.tRels, plan.translation))
 							drawingNodes.push(child)
 						} else if (local === "footnoteReference" || local === "endnoteReference") {
-							notes.push(
-								`${local === "footnoteReference" ? "footnote" : "endnote"}:${doc.tBody.attribute(child, "w:id") ?? ""}`
-							)
+							notes.push({
+								key: `${local === "footnoteReference" ? "footnote" : "endnote"}:${doc.tBody.attribute(child, "w:id") ?? ""}`,
+								label:
+									doc.tBody.attribute(child, "w:customMarkFollows") === "1"
+										? customMarkOf(doc.tBody, node, child)?.text
+										: undefined
+							})
 						} else if (local === "commentRangeStart") comments.push(`comment:${doc.tBody.attribute(child, "w:id") ?? ""}`)
 						else if (local === "fldSimple" && fieldAtom(doc.tBody, child)) fields.push(fieldKey(doc.tBody, child))
 						else walk(child)
@@ -3292,7 +3350,9 @@ class OdtWrite {
 			}
 			pairFields(fields, sources.fields, pool)
 			if (notes.length === sources.notes.length)
-				notes.forEach((key, k) => pool.add(key, { bytes: sources.notes[k] ?? "", used: false }))
+				notes.forEach(({ key, label }, k) =>
+					pool.add(key, { bytes: sources.notes[k] ?? "", used: false, ...(label === undefined ? {} : { label }) })
+				)
 			if (comments.length === sources.comments.length) {
 				comments.forEach((key, k) => {
 					const source = sources.comments[k]
@@ -5572,12 +5632,23 @@ function odfVersion(rootOpen: string): number {
 	return Number.isFinite(version) ? version : 1.1
 }
 
-// The w:num a paragraph's own numbering names.
+// The w:num a paragraph's own numbering names, and its level there.
 function numIdOf(document: XmlDocument, paragraph: number): string | undefined {
-	const pPr = childNamed(document, paragraph, "pPr")
-	const numPr = pPr < 0 ? -1 : childNamed(document, pPr, "numPr")
+	const numPr = numPrOf(document, paragraph)
 
 	return numPr < 0 ? undefined : document.attribute(childNamed(document, numPr, "numId"), "w:val")
+}
+
+function levelOf(document: XmlDocument, paragraph: number): number {
+	const numPr = numPrOf(document, paragraph)
+
+	return numPr < 0 ? 0 : Number(document.attribute(childNamed(document, numPr, "ilvl"), "w:val") ?? "0") || 0
+}
+
+function numPrOf(document: XmlDocument, paragraph: number): number {
+	const pPr = childNamed(document, paragraph, "pPr")
+
+	return pPr < 0 ? -1 : childNamed(document, pPr, "numPr")
 }
 
 // A source block's element in a unit being rewritten in place.

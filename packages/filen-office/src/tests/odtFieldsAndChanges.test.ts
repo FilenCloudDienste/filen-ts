@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8 } from "@filen/office/core/xml"
 import { parseFieldCode } from "../core/docx/fields/code"
+import { translateOdt } from "../core/odt/index"
 import { StyleMapper } from "../core/odt/styles"
 import { documentXml, odtBytes, partText, translated } from "./odtFixtures"
 import { editOdt, saveOdt } from "./odtWriteFixtures"
@@ -214,6 +215,91 @@ describe("ODT tracked paragraph changes", () => {
 
 		expect(notes).toContain("def</w:t>")
 		expect(notes).not.toContain("<w:delText")
+	})
+})
+
+describe("ODT tracked changes named more often than a document would", () => {
+	const region = (id: string, kind: string, inner: string, author = "Bob"): string =>
+		`<text:changed-region text:id="${id}"><text:${kind}><office:change-info><dc:creator>${author}</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info>${inner}</text:${kind}></text:changed-region>`
+	const changes = (...regions: string[]): string => `<text:tracked-changes>${regions.join("")}</text:tracked-changes>`
+	const change = '<text:change text:change-id="d1"/>'
+	const long = `<text:p>${"x".repeat(1000)}</text:p>`.repeat(100)
+	// Each level's text names the level before twice.
+	const nested = (levels: number): string =>
+		changes(
+			region("n0", "deletion", `<text:p>${"x".repeat(100)}</text:p>`),
+			...Array.from({ length: levels }, (_unused, k) =>
+				region(`n${k + 1}`, "deletion", `<text:p>${`<text:change text:change-id="n${k}"/>`.repeat(2)}</text:p>`)
+			)
+		)
+	// Each level's text names the level before once, in a text box after `before`.
+	const chain = (levels: number, length: number, before: string): string =>
+		changes(
+			region("n0", "deletion", `<text:p>${"x".repeat(length)}</text:p>`),
+			...Array.from({ length: levels }, (_unused, k) =>
+				region(
+					`n${k + 1}`,
+					"deletion",
+					`<text:p><draw:frame text:anchor-type="as-char" svg:width="2cm" svg:height="1cm"><draw:text-box>${before}<text:p><text:change text:change-id="n${k}"/></text:p></draw:text-box></draw:frame></text:p>`
+				)
+			)
+		)
+	const outcome = async (body: string): Promise<string> => {
+		const read = await translateOdt(bytesSource(odtBytes({ body })))
+
+		return read.ok ? "ok" : read.reason
+	}
+
+	it.each([
+		["in paragraphs", `${changes(region("d1", "deletion", long))}${`<text:p>${change}</text:p>`.repeat(20_000)}`],
+		["between blocks", `${changes(region("d1", "deletion", long))}${change.repeat(20_000)}`],
+		[
+			"of empty paragraphs",
+			`${changes(region("d1", "deletion", `<text:p>x</text:p>${"<text:p/>".repeat(1000)}`))}${change.repeat(20_000)}`
+		],
+		["within deletions, 22 levels", `${nested(22)}<text:p><text:change text:change-id="n22"/></text:p>`],
+		["within deletions, 40 levels", `${nested(40)}<text:p><text:change text:change-id="n40"/></text:p>`],
+		["within deletions, each once", `${chain(200, 1_000_000, "")}<text:p><text:change text:change-id="n200"/></text:p>`],
+		[
+			"within deletions, each once, after changes of their own",
+			`${chain(200, 1_000_000, changes(region("own", "deletion", "<text:p>y</text:p>")))}<text:p><text:change text:change-id="n200"/></text:p>`
+		]
+	])("refuses deletions named again and again as malformed: %s", async (_name, body) => {
+		expect(await outcome(body)).toBe("malformed")
+	})
+
+	it("keeps a tracked change's author to a length every run can name", async () => {
+		const author = "A".repeat(100_000)
+		const xml = await documentXml({
+			body: `${changes(region("d1", "deletion", "<text:p>gone</text:p>".repeat(1000), author), region("i1", "insertion", "", author), region("f1", "format-change", "", author))}${change}<text:p><text:change-start text:change-id="i1"/>new<text:change-end text:change-id="i1"/><text:change-start text:change-id="f1"/>same<text:change-end text:change-id="f1"/></text:p>`
+		})
+		const authors = [...xml.matchAll(/w:author="([^"]*)"/gu)].map(match => match[1])
+
+		expect(authors).toHaveLength(2002)
+		expect(new Set(authors)).toEqual(new Set(["A".repeat(255)]))
+	})
+
+	it("charges what a change says at every paragraph it covers", async () => {
+		const body = `${changes(region("i1", "insertion", "", "&amp;".repeat(255)))}<text:p><text:change-start text:change-id="i1"/>a</text:p>${"<text:p/>".repeat(100_000)}`
+
+		expect(await outcome(body)).toBe("malformed")
+	})
+
+	it("reads deletions that name each other a few levels deep", async () => {
+		const xml = await documentXml({
+			body: `${chain(10, 100, "")}<text:p>a<text:change text:change-id="n10"/></text:p>`
+		})
+
+		expect(xml.match(/x{100}/gu)).toHaveLength(1)
+	})
+
+	it("reads deletions each named once as ever, however many", async () => {
+		const count = 2000
+		const xml = await documentXml({
+			body: `${changes(...Array.from({ length: count }, (_unused, k) => region(`d${k}`, "deletion", `<text:p>${"x".repeat(1000)}</text:p>`)))}${Array.from({ length: count }, (_unused, k) => `<text:p>a<text:change text:change-id="d${k}"/></text:p>`).join("")}`
+		})
+
+		expect(xml.match(/<w:delText /gu)).toHaveLength(count)
 	})
 })
 

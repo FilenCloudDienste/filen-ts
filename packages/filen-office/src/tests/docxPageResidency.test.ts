@@ -8,6 +8,7 @@ import { DocxEngine, type DocxPageData } from "@filen/office/dom/docx"
 import { inThreadEditingHost } from "@filen/office/dom/docx/editing"
 import type { DocxEngineEditing } from "../dom/docx/engine"
 import { DocumentEdits } from "../core/docx/paged/index"
+import { RunStyles } from "../core/docx/layout/styles"
 import { TableLayout } from "../core/docx/layout/table"
 import { docxReferenceTargets } from "../core/docx/paged/uiQueries"
 import { buildDocx, p } from "./docxSynthetic"
@@ -141,6 +142,24 @@ describe("evicted pages", () => {
 
 	it("are laid out again as they were with page counts that settled after the first layout", async () => {
 		expectRelaidAlike(await layOut(COUNTED, { date: LAYOUT_DATE, estimatedPages: 1 }))
+	})
+
+	it("are laid out again as they were while a font an edit needs elsewhere loads", async () => {
+		for (const source of [NOTED, LONG_TABLE]) {
+			const layout = await layOut(source, { date: LAYOUT_DATE })
+			let asked = 0
+			const missing = vi.spyOn(RunStyles.prototype, "hasMissing", "get").mockImplementation(() => {
+				if (++asked > 100_000) throw new Error("Waits for a font that cannot load meanwhile")
+
+				return true
+			})
+
+			try {
+				expectRelaidAlike(layout)
+			} finally {
+				missing.mockRestore()
+			}
+		}
 	})
 
 	it("inside a long table restart in the table, laying out about one page of rows", async () => {

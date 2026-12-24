@@ -953,6 +953,9 @@ class Paginator {
 
 	// Page count values pages open with by index, where they are not the estimates (see relayFrom).
 	private totalsAt: ((index: number) => PageValues | undefined) | undefined = undefined
+	// Laying out another's pages again (see relayFrom), in one task: fonts still loading, which those pages were laid out
+	// without needing, are not waited for.
+	private relaying = false
 
 	// Lays pages [first, last] of `live` out again, this paginator (a fresh one, on an engine and layout of its own)
 	// restarting where `live` can restart for them and showing the page values `live` gave them; `live` is left
@@ -965,6 +968,7 @@ class Paginator {
 		const snapshot = live.snapshots[start]
 		const pages = this.layout.pages
 
+		this.relaying = true
 		this.totalsAt = index => live.bodyTotals[index] ?? live.records[index]?.values
 
 		if (start > 0 && snapshot !== undefined) this.snapshots[start] = snapshot
@@ -1452,7 +1456,7 @@ class Paginator {
 
 		if (section === undefined || body === undefined || story === undefined) return undefined
 
-		const flow = new BlockFlow(this.engine, story, Region.BODY, true)
+		const flow = new BlockFlow(this.engine, story, Region.BODY, !this.relaying)
 		const blocks = this.engine.edits?.body
 
 		if (blocks === undefined) flow.setRange(body, section.start, section.end)
@@ -1602,7 +1606,7 @@ class Paginator {
 				recount: false
 			}
 
-			const flow = new BlockFlow(engine, context, Region.ENDNOTE, true)
+			const flow = new BlockFlow(engine, context, Region.ENDNOTE, !this.relaying)
 			// An edited note's blocks as edited (a note the editor added has no source container).
 			const edited = engine.edits?.stories?.get(index)
 

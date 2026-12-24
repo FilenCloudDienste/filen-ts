@@ -32,12 +32,13 @@ function digestOf(text: string): string {
 	return `${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}.${text.length.toString(36)}`
 }
 
-// The meaning of a translation's body blocks and sections, and of the edit's.
+// The meaning of a translation's body blocks and sections, and of the edit's (`source`: the body it started from).
 async function meaningOf(
 	parts: (name: string) => XmlDocument | undefined,
 	rels: Map<string, { target: string; external: boolean; type: string }>,
 	media: (part: string) => string,
-	job: RtfJob | undefined
+	job: RtfJob | undefined,
+	source?: XmlDocument
 ): Promise<{ blocks: string[]; sections: string[] }> {
 	const body = parts(BODY_PART)
 
@@ -70,6 +71,7 @@ async function meaningOf(
 		comments: parts("word/comments.xml"),
 		target,
 		compact: digestOf,
+		...(source === undefined ? {} : { source }),
 		...(settings === undefined ? {} : { evenAndOdd: settings.evenAndOdd, notes: settings.notes }),
 		story: id => {
 			const known = stories.get(id)
@@ -114,7 +116,8 @@ export async function expectedOf(
 		name => plan.editedXml(name),
 		doc.eRels,
 		part => plan.translation.media.get(part) ?? result.pictureParts.get(part) ?? part,
-		job
+		job,
+		doc.tBody
 	)
 
 	return doc.expected

@@ -1,4 +1,4 @@
-import { decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
+import { encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
 import { OdfNs, type OdfElement, type OdfStyle, type OdfStyleSheet, type StyleScope } from "../../odf/index"
 import { runProperties, type Attributes } from "../props"
 import { StyleMapper } from "../styles"
@@ -14,7 +14,20 @@ import {
 	twipsPoints,
 	type FontFaces
 } from "./inverse"
-import { PARAGRAPH_SKIPPED, StyleChains, canonicalElement, descendant, readProps, type Props, type PropertyValue } from "./meaning"
+import {
+	PARAGRAPH_SKIPPED,
+	SUPERSCRIPT,
+	StyleChains,
+	canonicalElement,
+	customMarkOf,
+	descendant,
+	noteLead,
+	readProps,
+	withoutLead,
+	type NoteLead,
+	type Props,
+	type PropertyValue
+} from "./meaning"
 import { mapText, OBJECT, runChildText, wmlText, type SourceText, type TextMapping } from "./sourceText"
 import { ByteKeyMap } from "./byteKeys"
 import { effectiveTable, gridSpan, type EffectiveTable } from "./tables"
@@ -348,6 +361,8 @@ export interface Atom {
 	readonly bytes: string
 	// For a range comment: the name its office:annotation-end refers to.
 	readonly name?: string
+	// For a note: its custom mark (text:label).
+	readonly label?: string
 	used: boolean
 }
 
@@ -432,26 +447,6 @@ export class WrittenNotes {
 			if (entry.numbered) this.numbered[entry.kind]--
 		}
 	}
-}
-
-// The text and tabs of a run's children after `after` (all of `run`'s when `after` is -1); undefined when anything else
-// is among them.
-function markText(document: XmlDocument, after: number, run = -1): string | undefined {
-	let out = ""
-
-	for (
-		let at = after >= 0 ? document.nextSiblingElement(after) : document.firstChildElement(run);
-		at >= 0;
-		at = document.nextSiblingElement(at)
-	) {
-		const local = document.localName(at)
-
-		if (local === "t" || local === "delText") out += document.textContent(at)
-		else if (local === "tab") out += "\t"
-		else if (local !== "rPr") return undefined
-	}
-
-	return out
 }
 
 type NoteResolver = (kind: "footnote" | "endnote", id: string) => { readonly document: XmlDocument; readonly node: number } | undefined
@@ -582,9 +577,10 @@ export interface EmitContext {
 	// paragraph's own says.
 	masterOf(document: XmlDocument, paragraph: number): string | undefined
 	// The indents a w:num's level gives (its definition's w:lvl pPr), and the value it restarts the level at
-	// (w:lvlOverride w:startOverride).
+	// (w:lvlOverride w:startOverride), which a new text:list may start at by itself; one that goes on (`continued`)
+	// does not.
 	levelIndent(numId: string, ilvl: number): PropertyValue | undefined
-	levelStart(numId: string, ilvl: number): number | undefined
+	levelStart(numId: string, ilvl: number, continued: boolean): number | undefined
 	// The style of the source span at a w:rsidR the translation gave a run (its offset in content.xml), and whether a
 	// span style is one the translation names so.
 	originStyle?: (rsid: string) => string | undefined
@@ -599,6 +595,8 @@ export interface EmitContext {
 	readonly version?: number
 	// The w:num of the list before a paragraph of the body in the edit's order (undefined: none, or not the body's).
 	precedingList?: (document: XmlDocument, paragraph: number) => string | undefined
+	// The w:num whose count a list starting at a paragraph of the body goes on with (undefined: none, or not the body's).
+	continuedList?: (document: XmlDocument, paragraph: number) => string | undefined
 	note(kind: "footnote" | "endnote", id: string): { readonly document: XmlDocument; readonly node: number } | undefined
 	comment(id: string): { readonly document: XmlDocument; readonly node: number } | undefined
 	// The atom key of a drawing, footnote or comment as the edited part has it.
@@ -606,6 +604,8 @@ export interface EmitContext {
 	// The key of a text box's drawing without its text: the source frame a changed text box is written into.
 	shellKey(document: XmlDocument, drawing: number): string
 	noteKey(kind: "footnote" | "endnote", id: string): string
+	// The custom mark a note has in the source (undefined: none, or a new note).
+	noteMark?: (kind: "footnote" | "endnote", id: string) => string | undefined
 	// The notes a conversion has written (each written once); undefined where every reference writes its note.
 	readonly notes?: WrittenNotes
 	// A conversion's byte budget, charged as text is written and with the rest of each top-level block (a table: each
@@ -1041,12 +1041,25 @@ export class OdfEmitter {
 			} else {
 				close()
 
-				const continued = this.continuation(numbering.numId, this.context.precedingList?.(document, node) ?? this.last)
+				const used = this.used.has(numbering.numId)
+				const from = used ? numbering.numId : this.context.continuedList?.(document, node)
+				const continued =
+					from === undefined ? undefined : this.continuation(from, this.context.precedingList?.(document, node) ?? this.last)
 				const mark = this.context.listIds.mark()
 
-				if (!this.used.has(numbering.numId)) this.fresh.add(numbering.numId)
+				if (used && continued === undefined)
+					this.refuse(
+						"list",
+						this.context.continuesLists
+							? "a list continuing one that another list interrupts"
+							: "a list continuing one another list interrupts, in an ODF 1.0 or 1.1 document: text:list has only text:style-name and text:continue-numbering there (ODF 1.1 and 1.0 second edition §4.3.1); text:continue-list is new in ODF 1.2 (Part 1 §19.780, Appendix G.1)"
+					)
 
-				out += `<text:list${this.context.declarations} text:style-name="${esc(numbering.target.style)}"${ListIds.markup(mark)}${continued}>`
+				// One taking over another list's count without a form for it here is written as a list of its own: the proof tells
+				// what shows.
+				if (continued === undefined || from !== numbering.numId) this.fresh.set(numbering.numId, continued !== undefined)
+
+				out += `<text:list${this.context.declarations} text:style-name="${esc(numbering.target.style)}"${ListIds.markup(mark)}${continued ?? ""}>`
 				out += "<text:list-item><text:list>".repeat(depth - 1)
 				out += this.item(numbering.numId, numbering.ilvl)
 				list = { numId: numbering.numId, target: numbering.target, depth }
@@ -1071,8 +1084,9 @@ export class OdfEmitter {
 	last: string | undefined
 	// The mark of the last list this emitter wrote of each w:num.
 	private readonly marks = new Map<string, number>()
-	// W:nums first numbered by a list this emitter wrote, and their levels numbered so far.
-	private readonly fresh = new Set<string>()
+	// W:nums first numbered by a list this emitter wrote (whether that list goes on from another), and their levels
+	// numbered so far.
+	private readonly fresh = new Map<string, boolean>()
 	private readonly levels = new Set<string>()
 
 	// A list item's start tag: the first item of a level a w:num restarts (w:startOverride) starts at that value
@@ -1084,7 +1098,8 @@ export class OdfEmitter {
 
 		this.levels.add(level)
 
-		const start = this.fresh.has(numId) ? this.context.levelStart(numId, ilvl) : undefined
+		const continued = this.fresh.get(numId)
+		const start = continued === undefined ? undefined : this.context.levelStart(numId, ilvl, continued)
 
 		return start === undefined ? "<text:list-item>" : `<text:list-item text:start-value="${start}">`
 	}
@@ -1097,22 +1112,14 @@ export class OdfEmitter {
 	}
 
 	// text:continue-numbering continues the preceding list (Part 3 §19.786): it says so where that is the list
-	// continued; otherwise text:continue-list names the list continued (§19.785), one this emitter wrote.
-	private continuation(numId: string, preceding: string | undefined): string {
-		if (!this.used.has(numId)) return ""
+	// continued; otherwise text:continue-list names the list continued (§19.785), one this emitter wrote. Undefined where
+	// neither can.
+	private continuation(numId: string, preceding: string | undefined): string | undefined {
 		if (preceding === numId) return ' text:continue-numbering="true"'
 
-		if (!this.context.continuesLists)
-			this.refuse(
-				"list",
-				"a list continuing one another list interrupts, in an ODF 1.0 or 1.1 document: text:list has only text:style-name and text:continue-numbering there (ODF 1.1 and 1.0 second edition §4.3.1); text:continue-list is new in ODF 1.2 (Part 1 §19.780, Appendix G.1)"
-			)
+		const id = this.context.continuesLists ? this.listIdOf(numId) : undefined
 
-		const id = this.listIdOf(numId)
-
-		if (id !== undefined) return ` text:continue-list="${esc(id)}"`
-
-		return this.refuse("list", "a list continuing one that another list interrupts")
+		return id === undefined ? undefined : ` text:continue-list="${esc(id)}"`
 	}
 
 	private numbering(document: XmlDocument, paragraph: number): { numId: string; ilvl: number; target: ListTarget } | undefined {
@@ -1272,6 +1279,9 @@ export class OdfEmitter {
 			if (element === "text:h") attributes.push(["text:outline-level", String((level ?? 0) + 1)])
 		}
 
+		// A note's or a comment's paragraphs are written amid the paragraph its reference is in.
+		const around = this.currentStyle
+
 		this.currentStyle = styleName
 
 		const starts = this.startsBefore(document, node)
@@ -1288,6 +1298,7 @@ export class OdfEmitter {
 					: this.inline(document, node, styling, text === undefined ? undefined : mapText(text, wmlText(document, node)), cap)
 		} finally {
 			this.capRun = outer
+			this.currentStyle = around
 		}
 
 		const inner = `${starts}${content}`
@@ -1881,6 +1892,9 @@ export class OdfEmitter {
 					break
 				}
 				case "ins": {
+					// What begins a note, inserted with it: ODF keeps it with the note.
+					if (this.leadAlone(document, at)) break
+
 					// A tracked insertion (Part 3 §5.5.4): its text between change marks, the change recorded in
 					// text:tracked-changes.
 					this.closeSpan(state)
@@ -1899,6 +1913,8 @@ export class OdfEmitter {
 					break
 				}
 				case "del": {
+					if (this.leadAlone(document, at)) break
+
 					// A tracked deletion (§5.5.5): a change mark where the text was, the text in the change's record.
 					this.closeSpan(state)
 
@@ -2130,6 +2146,30 @@ export class OdfEmitter {
 			origin === undefined ? this.spanOf(props, key, styling, state.mapping, at) : this.spanOf(props, key, styling, origin, 0),
 			state
 		)
+	}
+
+	// Opens the span a note goes in: the source's where the note is as it was, else one giving its reference's properties
+	// but for what ODF keeps in text:notes-configuration (Meaning.citation).
+	private noteSpan(document: XmlDocument, run: number, styling: ParagraphStyling, state: InlineState): void {
+		const { props, key } = this.runProps(document, child(document, run, "rPr"))
+		const source = state.mapping?.aligned[state.offset] === 1 ? state.mapping.styles[state.offset] : undefined
+
+		if (typeof source === "string") {
+			const given: Props = new Map(styling.propsOf(source))
+
+			if (propsKey(given.set("vertAlign", SUPERSCRIPT)) === key) {
+				this.toSpan(source, state)
+
+				return
+			}
+		}
+
+		const own: Props = new Map(props)
+
+		if (!own.has("vertAlign") && this.context.chains.notesReference(own.get("rStyle")?.attributes.get("val"))) own.delete("rStyle")
+
+		own.delete("vertAlign")
+		this.toSpan(this.spanOf(own, propsKey(own), styling, undefined, -1), state)
 	}
 
 	// A paragraph's own properties and the key of them without numbering, by the pPr's bytes. Read only.
@@ -2416,9 +2456,15 @@ export class OdfEmitter {
 				case "lastRenderedPageBreak":
 					break
 				case "t":
-				case "delText":
-					this.runText(document, run, document.textContent(at), styling, state)
+				case "delText": {
+					const lead = this.leadIn(document)
+					const text = document.textContent(at)
+					const own = lead === undefined ? text : withoutLead(lead, at, text)
+
+					if (own !== "" || text === "") this.runText(document, run, own, styling, state)
+
 					break
+				}
 				case "tab":
 					this.openSpan(document, run, styling, state, state.offset++)
 					state.out += "<text:tab/>"
@@ -2484,6 +2530,10 @@ export class OdfEmitter {
 					const kind = local === "footnoteReference" ? "footnote" : "endnote"
 					const id = document.attribute(at, "w:id") ?? ""
 					const atom = this.context.atoms.take(this.context.noteKey(kind, id))
+
+					if (state.deferred === undefined) this.noteSpan(document, run, styling, state)
+					else this.closeSpan(state)
+
 					// A custom mark (w:customMarkFollows) is the text after the reference in its run, else the next run's:
 					// the note citation's text:label (Part 3 §6.3.4), consumed.
 					const mark =
@@ -2492,13 +2542,13 @@ export class OdfEmitter {
 							: { text: "", own: false }
 					const label = mark.text === "" ? undefined : mark.text
 
-					this.closeSpan(state)
 					state.offset++
 
 					const notes = this.context.notes
 					const shown = notes?.citation(kind, id)
 					const markup =
-						atom !== undefined
+						// The source's, unless the edit gave it another mark.
+						atom !== undefined && atom.label === label
 							? atom.bytes
 							: notes !== undefined && (notes.depth > 0 || this.context.scope === "styles")
 								? escText(
@@ -2630,26 +2680,19 @@ export class OdfEmitter {
 		}
 	}
 
-	// A custom mark's text: after the reference in its run, else the next run's when that holds text only (its text and
-	// tabs, as LibreOffice reads them); "" for none, which is numbered as LibreOffice numbers it.
-	// `own`: the mark is the rest of the reference's run (consumed with it).
+	// A custom mark's text, consumed ("" for none: numbered as LibreOffice numbers it). `own`: the mark is the rest of
+	// the reference's run.
 	private customMark(document: XmlDocument, run: number, reference: number, state: InlineState): { text: string; own: boolean } {
-		const own = markText(document, reference)
+		const mark = customMarkOf(document, run, reference)
 
-		if (own !== undefined && own !== "") {
-			state.offset += own.length
+		if (mark === undefined) return { text: "", own: false }
 
-			return { text: own, own: true }
-		}
+		const own = mark.run === run
 
-		const next = document.nextSiblingElement(run)
-		const text = next >= 0 && document.localName(next) === "r" ? markText(document, -1, next) : undefined
+		if (own) state.offset += mark.text.length
+		else state.skip = mark.run
 
-		if (text === undefined || text === "") return { text: "", own: false }
-
-		state.skip = next
-
-		return { text, own: false }
+		return { text: mark.text, own }
 	}
 
 	// Text with ODF's whitespace rule (Part 3 §6.1.2): runs of spaces as text:s past the first, a leading one too.
@@ -2753,7 +2796,7 @@ export class OdfEmitter {
 		}
 
 		try {
-			body = this.storyBlocks(note.document, blocks, true)
+			body = this.noteBlocks(note.document, blocks, label, label === undefined ? undefined : this.context.noteMark?.(kind, id))
 		} catch (error) {
 			notes?.rollback(written)
 
@@ -2844,7 +2887,7 @@ export class OdfEmitter {
 		if (notes !== undefined) notes.depth++
 
 		try {
-			body = this.storyBlocks(document, blocks, false)
+			body = this.blocks(document, blocks)
 		} finally {
 			if (notes !== undefined) notes.depth--
 		}
@@ -2855,29 +2898,42 @@ export class OdfEmitter {
 		}
 	}
 
-	// A story's blocks (a note's or comment's). In a note, the reference the translator puts first is left out.
-	private storyBlocks(document: XmlDocument, blocks: readonly number[], note: boolean): string {
-		if (!note) return this.blocks(document, blocks)
+	// What the note being written begins with that is not its text (undefined: none is, or it begins otherwise).
+	private lead: NoteLead | undefined = undefined
 
-		const first = blocks[0]
+	private leadIn(document: XmlDocument): NoteLead | undefined {
+		return this.lead?.document === document ? this.lead : undefined
+	}
 
-		if (first === undefined || document.localName(first) !== "p") return this.blocks(document, blocks)
+	// Whether an element holds only what begins the note being written.
+	private leadAlone(document: XmlDocument, node: number): boolean {
+		const lead = this.leadIn(document)
 
-		// The translator starts a note's first paragraph with its number and a space: those are not the note's text.
-		const markup = decodeUtf8(document.raw(first))
-		const stripped = markup.replace(
-			/^(<[^>]*:p\b[^>]*>(?:<[^>]*:pPr\b[\s\S]*?<\/[^>]*:pPr>)?)<[^>]*:r>(?:<[^>]*:rPr>[\s\S]*?<\/[^>]*:rPr>)?<[^>]*:(?:footnoteRef|endnoteRef|t)\b[^>]*\/?>(?:[^<]*<\/[^>]*:t>)?<\/[^>]*:r><[^>]*:r><[^>]*:t[^>]*> <\/[^>]*:t><\/[^>]*:r>/u,
-			"$1"
-		)
-		const reparsed = parseXml(
-			encodeUtf8(
-				`<w:root xmlns:w="${W_NAMESPACE}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${stripped}</w:root>`
-			)
-		)
-		const root = reparsed.documentElement()
-		const head = this.blocks(reparsed, [reparsed.firstChildElement(root)])
+		if (lead === undefined) return false
 
-		return head + this.blocks(document, blocks.slice(1))
+		for (let at = document.firstChildElement(node); at >= 0; at = document.nextSiblingElement(at)) {
+			const local = document.localName(at)
+
+			if (local === "rPr" || local === "footnoteRef" || local === "endnoteRef") continue
+			if (lead.marks.includes(at) || at === lead.space) {
+				if (withoutLead(lead, at, document.textContent(at)) !== "") return false
+			} else if (local !== "r" || !this.leadAlone(document, at)) return false
+		}
+
+		return true
+	}
+
+	// A note's blocks, without the number or custom mark (`label`, or the source's) and the space its text begins with.
+	private noteBlocks(document: XmlDocument, blocks: readonly number[], label: string | undefined, former: string | undefined): string {
+		const outer = this.lead
+
+		this.lead = noteLead(document, blocks[0] ?? -1, label, former, this.context.chains)
+
+		try {
+			return this.blocks(document, blocks)
+		} finally {
+			this.lead = outer
+		}
 	}
 
 	// --- Tables ---

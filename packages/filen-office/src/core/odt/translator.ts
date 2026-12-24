@@ -31,6 +31,11 @@ const MAX_NESTING = 128
 // the document is refused as malformed. A row repeated 1,000 times across 63 cells of a few nodes each stays inside.
 const MAX_COPIED_NODES = 1_000_000
 const MAX_CHARACTERS = 64 * 1024 * 1024
+// What a deleted paragraph writes around its own markup, author and date, about: charged each time a deletion is written
+// again (its text is in content.xml once).
+const DELETED_PARAGRAPH = 128
+// A tracked change's author as read, at most: every run and paragraph mark of the change names it again.
+const MAX_AUTHOR = 255
 // The first pPr child w:spacing comes before (ECMA-376 Part 1 §17.3.1.26): w:ind ... w:cnfStyle.
 const AFTER_SPACING =
 	/<w:(?:ind|contextualSpacing|mirrorIndents|suppressOverlap|jc|textDirection|textAlignment|textboxTightWrap|outlineLvl|divId|cnfStyle)[\s/>]/u
@@ -54,16 +59,21 @@ export interface ListContext {
 	labelled: boolean
 }
 
-interface ChangeRecord {
-	readonly kind: "insertion" | "deletion" | "format"
+interface Revision {
 	readonly author: string
 	readonly date: string
+}
+
+interface ChangeRecord extends Revision {
+	readonly kind: "insertion" | "deletion" | "format"
 	// For a deletion: the paragraphs it holds, in order. Where it holds more than one, it took the paragraph marks
 	// between them: the first paragraph's text ends the paragraph the change mark is in, the last's begins the one
 	// after (Part 3 §5.5.8).
 	readonly paragraphs: readonly DeletedParagraph[]
 	// For a deletion: it holds paragraphs only, which `paragraphs` shows whole.
 	readonly whole: boolean
+	// For a deletion: a change mark named it already.
+	written: boolean
 }
 
 interface DeletedParagraph {
@@ -333,9 +343,7 @@ class Runs {
 	private properties(rPr: string): string {
 		const format = this.translator.deleting ? undefined : this.translator.formatChange
 		const all =
-			format === undefined
-				? rPr
-				: `${rPr}<w:rPrChange w:id="${this.translator.id()}" w:author="${esc(format.author)}" w:date="${esc(format.date)}"><w:rPr>${rPr}</w:rPr></w:rPrChange>`
+			format === undefined ? rPr : `${rPr}<w:rPrChange ${this.translator.revision(format)}><w:rPr>${rPr}</w:rPr></w:rPrChange>`
 
 		return all === "" ? "" : `<w:rPr>${all}</w:rPr>`
 	}
@@ -387,9 +395,7 @@ class Runs {
 	private wrap(run: string): string {
 		const insertion = this.translator.insertion
 
-		return insertion === undefined
-			? run
-			: `<w:ins w:id="${this.translator.id()}" w:author="${esc(insertion.author)}" w:date="${esc(insertion.date)}">${run}</w:ins>`
+		return insertion === undefined ? run : `<w:ins ${this.translator.revision(insertion)}>${run}</w:ins>`
 	}
 }
 
@@ -429,9 +435,9 @@ export class Translator implements PropsSink {
 	// Comment ranges open where the walk is (office:annotation name to comment id), of the story being translated.
 	private openAnnotations = new Map<string, number>()
 	// The tracked insertion open where the walk is: each run and paragraph mark it covers gets a w:ins of its own id.
-	insertion: { readonly author: string; readonly date: string } | undefined = undefined
+	insertion: Revision | undefined = undefined
 	// The tracked formatting change open where the walk is: each run it covers gets a w:rPrChange of its own id.
-	formatChange: { readonly author: string; readonly date: string } | undefined = undefined
+	formatChange: Revision | undefined = undefined
 	deleting = false
 
 	// Lossy reasons of the top-level block being translated, and across the document.
@@ -753,6 +759,27 @@ export class Translator implements PropsSink {
 		if ((this.characters += count) > MAX_CHARACTERS) throw new OdtScanError("Text expands past what can be translated")
 	}
 
+	// The attributes of a revision (w:ins, w:del, w:rPrChange), charged each time: a change names its author and date at
+	// every run and paragraph mark it covers.
+	revision(change: Revision): string {
+		const named = `w:author="${esc(change.author)}" w:date="${esc(change.date)}"`
+
+		this.spendCharacters(named.length)
+
+		return `w:id="${this.id()}" ${named}`
+	}
+
+	// A deletion about to be written at a change mark. Its first mark in the text writes what content.xml holds; each
+	// further one writes that markup again, as does any in a deletion's own text, which is written with that deletion:
+	// charged before any of it is built.
+	private spendDeletion(record: ChangeRecord): void {
+		if (record.written || this.deleting)
+			for (const item of record.paragraphs)
+				this.spendCharacters(DELETED_PARAGRAPH + item.head.length + item.tail.length + item.markRPr.length + item.runs.length)
+
+		record.written = true
+	}
+
 	private blockAt(node: number, flow: Flow, list?: ListContext): void {
 		const name = this.name(node)
 
@@ -834,17 +861,14 @@ export class Translator implements PropsSink {
 				if (record?.kind === "deletion" && !record.whole) this.lossy("trackedChange")
 
 				if (record?.kind === "deletion" && record.paragraphs.some(item => item.runs !== "")) {
-					const author = esc(record.author)
-					const date = esc(record.date)
+					this.spendDeletion(record)
 
 					for (const item of record.paragraphs)
 						flow.add(
 							paragraph(
 								`${item.head}${item.tail}`,
-								`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}"/>${item.markRPr}`,
-								item.runs === ""
-									? ""
-									: `<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}">${item.runs}</w:del>`
+								`<w:del ${this.revision(record)}/>${item.markRPr}`,
+								item.runs === "" ? "" : `<w:del ${this.revision(record)}>${item.runs}</w:del>`
 							)
 						)
 				}
@@ -1161,13 +1185,7 @@ export class Translator implements PropsSink {
 
 		// A paragraph ending inside a tracked insertion has its mark inserted too (ECMA-376 Part 1 §17.13.5.16): rejecting
 		// the insertion joins it with the next.
-		const block = paragraph(
-			ownPPr,
-			insertion === undefined
-				? ownMark
-				: `<w:ins w:id="${this.id()}" w:author="${esc(insertion.author)}" w:date="${esc(insertion.date)}"/>${ownMark}`,
-			content
-		)
+		const block = paragraph(ownPPr, insertion === undefined ? ownMark : `<w:ins ${this.revision(insertion)}/>${ownMark}`, content)
 		const first = ended[0] ?? block
 
 		if (flow.body) {
@@ -1656,17 +1674,19 @@ export class Translator implements PropsSink {
 		const tag = endnote ? "endnote" : "footnote"
 		const custom = label !== undefined && label !== ""
 		const style = '<w:vertAlign w:val="superscript"/>'
+		const text = this.deleting ? "w:delText" : "w:t"
 
-		runs.addRun(`<w:${tag}Reference${custom ? ' w:customMarkFollows="1"' : ""} w:id="${id}"/>`, `${rPr}${style}`)
-
-		if (custom) runs.addRun(`<w:t>${escText(label)}</w:t>`, `${rPr}${style}`)
+		runs.addRun(
+			`<w:${tag}Reference${custom ? ' w:customMarkFollows="1"' : ""} w:id="${id}"/>${custom ? `<${text} xml:space="preserve">${escText(label)}</${text}>` : ""}`,
+			`${rPr}${style}`
+		)
 
 		const flow = new MarkupFlow()
 
 		if (body >= 0) this.apart(() => this.storyBlocks(body, flow))
 
 		const first = flow.blocks.find((block): block is ParagraphBlock => block.kind === "p")
-		const reference = `<w:r><w:rPr>${style}</w:rPr>${custom ? `<w:t>${escText(label)}</w:t>` : `<w:${tag}Ref/>`}</w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>`
+		const reference = `<w:r><w:rPr>${style}</w:rPr>${custom ? `<w:t xml:space="preserve">${escText(label)}</w:t>` : `<w:${tag}Ref/>`}</w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>`
 
 		if (first === undefined) flow.add(paragraph("", "", reference))
 		else first.content = reference + first.content
@@ -1716,19 +1736,22 @@ export class Translator implements PropsSink {
 		else this.closeAnnotation(id, runs)
 	}
 
-	// A note's or a comment's own text, translated where its anchor is: a deletion or formatting change around the
-	// anchor holds the anchor, not that text (a deletion's text is w:delText, a w:del's alone).
+	// A note's or a comment's own text, translated where its anchor is: a tracked change around the anchor holds the
+	// anchor, not that text (a deletion's text is w:delText, a w:del's alone), and one in that text ends there.
 	private apart(translate: () => void): void {
 		const deleting = this.deleting
+		const insertion = this.insertion
 		const format = this.formatChange
 
 		this.deleting = false
+		this.insertion = undefined
 		this.formatChange = undefined
 
 		try {
 			translate()
 		} finally {
 			this.deleting = deleting
+			this.insertion = insertion
 			this.formatChange = format
 		}
 	}
@@ -1766,7 +1789,7 @@ export class Translator implements PropsSink {
 						for (let info = this.document.firstChildElement(child); info >= 0; info = this.document.nextSiblingElement(info)) {
 							const infoName = this.name(info)
 
-							if (infoName === "dc:creator") author = this.document.textContent(info)
+							if (infoName === "dc:creator") author = this.document.textContent(info).slice(0, MAX_AUTHOR)
 							else if (infoName === "dc:date") date = wmlDate(this.document.textContent(info))
 						}
 					} else if (name === "text:p" || name === "text:h") {
@@ -1782,7 +1805,8 @@ export class Translator implements PropsSink {
 					author,
 					date,
 					paragraphs,
-					whole
+					whole,
+					written: false
 				})
 			}
 		}
@@ -1837,6 +1861,7 @@ export class Translator implements PropsSink {
 		const style = this.styles.paragraph(this.attributes(node).get("text:style-name"), this.scope)
 		const saved = this.insertion
 		const format = this.formatChange
+		const deleting = this.deleting
 
 		for (const reason of style.reasons) this.lossy(reason)
 
@@ -1857,7 +1882,7 @@ export class Translator implements PropsSink {
 
 		const deleted = runs.result()
 
-		this.deleting = false
+		this.deleting = deleting
 		this.insertion = saved
 		this.formatChange = format
 
@@ -1873,11 +1898,10 @@ export class Translator implements PropsSink {
 		if (name === "text:change") {
 			if (record.kind !== "deletion" || runs === undefined) return
 
-			const author = esc(record.author)
-			const date = esc(record.date)
+			this.spendDeletion(record)
+
 			const deleted = (item: DeletedParagraph | undefined): void => {
-				if (item !== undefined && item.runs !== "")
-					runs.addRaw(`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}">${item.runs}</w:del>`)
+				if (item !== undefined && item.runs !== "") runs.addRaw(`<w:del ${this.revision(record)}>${item.runs}</w:del>`)
 			}
 			const [first, ...rest] = record.paragraphs
 
@@ -1895,7 +1919,7 @@ export class Translator implements PropsSink {
 			deleted(first)
 
 			for (const item of rest) {
-				runs.endParagraph(`<w:del w:id="${this.id()}" w:author="${author}" w:date="${date}"/>`, item)
+				runs.endParagraph(`<w:del ${this.revision(record)}/>`, item)
 				deleted(item)
 			}
 		} else if (name === "text:change-start") {

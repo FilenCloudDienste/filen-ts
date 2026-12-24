@@ -104,7 +104,7 @@ interface ListInstance {
 }
 
 // A level's text:start-value, a whole number of at least 0 (default 1).
-function levelStart(level: OdfListLevel | undefined): number {
+export function levelStart(level: OdfListLevel | undefined): number {
 	const start = Number(level?.attributes.get("text:start-value") ?? "1")
 
 	return Number.isFinite(start) && start >= 0 ? Math.floor(start) : 1
