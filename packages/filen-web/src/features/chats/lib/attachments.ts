@@ -1,5 +1,5 @@
 import type { File as SdkFile } from "@filen/sdk-rs"
-import { DOT_FILEN_SUBDIRS, extensionStart, sumBytes } from "@filen/shared"
+import { chatAttachmentName, DOT_FILEN_SUBDIRS, sumBytes } from "@filen/shared"
 import { sdkApi } from "@/lib/sdk/client"
 import { attemptOp, runOp } from "@/lib/actions/outcome"
 import { asErrorDTO, type ErrorDTO } from "@/lib/sdk/errors"
@@ -42,21 +42,6 @@ export type AttachmentOutcome = { status: "success"; url: string } | { status: "
 // per session through the shared `.filen` resolver, so a multi-file pick's concurrent uploads share one
 // lookup; logout drops it (resetDotFilen), since its uuid names a directory the next account cannot write to.
 const CHAT_UPLOADS_DIR_NAME = DOT_FILEN_SUBDIRS.chatUploads
-
-let lastAttachmentStamp = 0
-
-// The name an attachment uploads under — mobile's `${name}.${Date.now()}${ext}` — so every upload is a
-// brand-new file: a repeated name (image.png from a paste) would otherwise version the earlier
-// attachment whose link is already posted in a chat. The stamp only ever increases, since a multi-file
-// pick names all its uploads within one millisecond. A leading or trailing dot is not an extension.
-function uniqueAttachmentName(name: string): string {
-	lastAttachmentStamp = Math.max(Date.now(), lastAttachmentStamp + 1)
-
-	const dot = extensionStart(name)
-	const ext = dot === -1 ? "" : name.slice(dot)
-
-	return `${name.slice(0, name.length - ext.length)}.${String(lastAttachmentStamp)}${ext}`
-}
 
 function linkUrlOutcome(item: DriveItem, link: DriveItemLinkStatus, which: "created" | "existing"): AttachmentOutcome {
 	const url = buildPublicLinkUrl(item, link)
@@ -146,7 +131,7 @@ export async function uploadAttachment(file: File): Promise<AttachmentOutcome> {
 
 	let uploaded: SdkFile
 	// Wraps the same bytes (no copy) under the unique name.
-	const named = fileNamed(file, uniqueAttachmentName(file.name))
+	const named = fileNamed(file, chatAttachmentName(file.name))
 
 	openProgressChannel()
 

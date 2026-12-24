@@ -1693,10 +1693,42 @@ describe("chats.uploadAssetsAndGenerateLinks", () => {
 
 		const name = vi.mocked(transfers.upload).mock.calls[0]?.[0]?.name
 
-		expect(name?.replace(/\.\d+\.txt$/, "")).toBe(stem)
+		// Cut to the drive's limit, its stamp included.
+		expect(name).toHaveLength(255)
+		expect(stem.startsWith(name?.replace(/\.\d+\.txt$/, "") ?? "none")).toBe(true)
 		expect(parseSpy).not.toHaveBeenCalled()
 
 		parseSpy.mockRestore()
+	})
+
+	it("keeps long names within the drive's 255 bytes, and distinct when they differ only where they are cut", async () => {
+		// 253 bytes each.
+		const names = ["1", "2"].map(part => `${"あ".repeat(82)}xx${part}.mp4`)
+
+		for (const name of names) {
+			fs.set(`file:///cache/${name}`, new Uint8Array([1]))
+		}
+
+		vi.spyOn(chats, "getChatUploadsDirectory").mockResolvedValueOnce({ uuid: "uploads-uuid" } as never)
+		vi.mocked(transfers.upload)
+			.mockResolvedValueOnce({ files: [] } as never)
+			.mockResolvedValueOnce({ files: [] } as never)
+		vi.spyOn(Date, "now").mockReturnValue(9_000_000_000_123)
+
+		try {
+			await chats.uploadAssetsAndGenerateLinks(names.map(name => ({ uri: `file:///cache/${name}`, name })))
+		} finally {
+			vi.mocked(Date.now).mockRestore()
+		}
+
+		const uploaded = vi.mocked(transfers.upload).mock.calls.map(([{ name }]) => name ?? "")
+
+		expect(new Set(uploaded).size).toBe(2)
+
+		for (const name of uploaded) {
+			expect(name).toMatch(/^あ+\.\d{13}\.mp4$/)
+			expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255)
+		}
 	})
 
 	it("returns the links of the assets that worked, in picked order, beside the errors", async () => {

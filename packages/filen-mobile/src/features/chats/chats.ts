@@ -13,7 +13,7 @@ import {
 import { cachedMessagesMatchLastMessage } from "@/features/chats/chatSelectors"
 import { wrapChat, wrapMessage, withoutInflight } from "@/features/chats/chatsWrap"
 import { CHAT_VIDEO_FRAME_WIDTH } from "@/features/chats/videoFrameWidth"
-import { DOT_FILEN_SUBDIRS, Semaphore, fileStem, run, newestMessage, type Result } from "@filen/shared"
+import { DOT_FILEN_SUBDIRS, Semaphore, chatAttachmentName, run, newestMessage, type Result } from "@filen/shared"
 import transfers from "@/features/transfers/transfers"
 import drive from "@/features/drive/drive"
 import { unwrapFileMeta, unwrappedFileIntoDriveItem, makeDriveItemPublicLink } from "@/lib/sdkUnwrap"
@@ -629,11 +629,10 @@ class Chats {
 							return []
 						}
 
-						const stem = fileStem(name)
 						const uploadResult = await transfers.upload({
 							localFileOrDir: assetFile,
 							parent,
-							name: `${stem}.${Date.now()}${name.slice(stem.length)}`,
+							name: chatAttachmentName(name),
 							modified: asset.lastModified,
 							mime: asset.mimeType,
 							thumbnailWidth: CHAT_VIDEO_FRAME_WIDTH

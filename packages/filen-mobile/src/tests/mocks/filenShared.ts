@@ -149,6 +149,7 @@ export const {
 	sharedRootFilesByNameKey,
 	vanishedFileVerdict,
 	canonicalUploadName,
+	chatAttachmentName,
 	isOsJunkName,
 	resolveUploadName
 } = await vi.importActual<typeof import("@filen/shared")>("@filen/shared")

@@ -279,6 +279,20 @@ describe("uploadAttachment", () => {
 		expect(new Set(names).size).toBe(2)
 	})
 
+	it("keeps a long name within the drive's 255 bytes", async () => {
+		createDirectory.mockResolvedValueOnce(mockDir("dot-filen")).mockResolvedValueOnce(mockDir("chat-uploads"))
+		uploadFile.mockResolvedValueOnce(mockSdkFile())
+		createFileLink.mockResolvedValueOnce(mockFilePublicLink())
+
+		// 253 bytes.
+		await uploadAttachment(mockBrowserFile(`${"あ".repeat(83)}.mp4`))
+
+		const name = uploadFile.mock.calls[0]?.[2].name ?? ""
+
+		expect(name).toMatch(/^あ+\.\d{13}\.mp4$/)
+		expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255)
+	})
+
 	it("shares one directory lookup across a multi-file pick's concurrent uploads", async () => {
 		createDirectory.mockResolvedValueOnce(mockDir("dot-filen")).mockResolvedValueOnce(mockDir("chat-uploads"))
 		uploadFile.mockResolvedValueOnce(mockSdkFile()).mockResolvedValueOnce(mockSdkFile()).mockResolvedValueOnce(mockSdkFile())
