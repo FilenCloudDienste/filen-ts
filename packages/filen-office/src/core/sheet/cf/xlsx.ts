@@ -174,6 +174,50 @@ export function sheetLooks(
 	)
 }
 
+// The texts the rules' number formats show on the cells of `range` (rows that may hold values), top to bottom, as its
+// tile shows them: `visit` for each cell given one ("" too), until `ended` says so. Cells whose value a rule hides are
+// left out. Only rules that decide a text are evaluated.
+export function sheetTexts(
+	document: XlsxDocument,
+	model: XlsxSheetModel,
+	range: SheetRange,
+	ended: () => boolean,
+	visit: (row: number, col: number, text: string) => void
+): void {
+	const formats = stateOf(document).formats.current(document.workbook, model)
+
+	if (formats === null) return
+
+	const store = model.store as SheetStore
+	const out = new NumFmtOutput()
+	const options = formatOptions(document)
+	const value = (row: number, col: number): Scalar => {
+		const slot = store.locate(row, col)
+
+		return slot < 0 ? null : slotValue(document, model, row, col, slot)
+	}
+
+	formats.formatsOver(range, value, ended, (row, col, look) => {
+		if (look.numFmt !== null && !look.hideValue && formatInto(numFmt(look.numFmt), value(row, col), out, options))
+			visit(row, col, out.text)
+	})
+}
+
+// How many columns of `range` conditional number formats reach, counted up to `most`.
+export function formattedCols(document: XlsxDocument, model: XlsxSheetModel, range: SheetRange, most: number): number {
+	return stateOf(document).formats.current(document.workbook, model)?.formattedCols(range, most) ?? 0
+}
+
+// A value through a format, into `out`: false for a value no format changes (blank, logicals, errors).
+function formatInto(format: NumFmt, value: Scalar, out: NumFmtOutput, options: NumFmtOptions): boolean {
+	if (value === null || typeof value === "boolean" || value instanceof FormulaError) return false
+
+	if (typeof value === "number") formatNumberInto(format, value, out, options)
+	else formatTextInto(format, value, out, options)
+
+	return true
+}
+
 // The fill colour a look gives a cell (as its render style's fill: null for none or a patterned fill), or undefined
 // when it gives none.
 export function lookFill(document: XlsxDocument, look: CfLook): number | null | undefined {
@@ -523,15 +567,9 @@ class TileLook {
 		}
 	}
 
-	// A value through a format: its text and colour (null for a value no format changes: blank, logicals,
-	// errors).
+	// A value through a format: its text and colour (null for a value no format changes).
 	private shown(format: NumFmt, value: Scalar): { text: string; color: number } | null {
-		if (value === null || typeof value === "boolean" || value instanceof FormulaError) return null
-
-		if (typeof value === "number") formatNumberInto(format, value, this.out, this.options)
-		else formatTextInto(format, value, this.out, this.options)
-
-		return { text: this.out.text, color: this.out.color }
+		return formatInto(format, value, this.out, this.options) ? { text: this.out.text, color: this.out.color } : null
 	}
 }
 

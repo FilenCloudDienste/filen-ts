@@ -5,7 +5,7 @@ import { CellFlag, type SheetChange, type SheetTile } from "../core/sheet/protoc
 import { openXlsx } from "../core/xlsx/read/index"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { bytesSource } from "../core/opc/index"
-import { changedEntries, equalBytes, parts } from "./xlsxWriteFixtures"
+import { STYLES, changedEntries, equalBytes, parts } from "./xlsxWriteFixtures"
 import { BASIC, SML, buildFixture, cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
 import { STYLES_WITH } from "./sheetCfFixtures"
 import { ZIP_ENTRY_TIME } from "./zipTime"
@@ -400,6 +400,28 @@ describe("sheet session: formats, sizes and structure", () => {
 		expect(await texts("cols", 0)).toEqual(["down", "x"])
 		expect(await texts("cols", 1)).toEqual(["y"])
 		expect(await texts("rows", 0)).toEqual(["a long title over six columns", "a long covered text"])
+		session.close()
+	})
+
+	it("counts a text's indent when it picks the ones to measure", async () => {
+		// Two levels count as three characters: more than two further ones, fewer than four.
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "S",
+					body:
+						'<sheetData><row r="1"><c r="A1" t="str"><v>eight ch</v></c></row><row r="2"><c r="A2" t="str"><v>ten charac</v></c></row>' +
+						'<row r="3"><c r="A3" t="str" s="2"><v>indented</v></c></row><row r="4"><c r="A4" t="str"><v>twelve chars</v></c></row></sheetData>'
+				}
+			],
+			styles: STYLES.replace('<cellXfs count="2">', '<cellXfs count="3">').replace(
+				"</cellXfs>",
+				'<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="right" indent="2"/></xf></cellXfs>'
+			)
+		})
+		const sample = await session.query("fitSample", { sheet: info.sheets[0]!.id, axis: "cols", index: 0, limit: 2 })
+
+		expect("texts" in sample ? sample.texts : []).toEqual(["twelve chars", "indented"])
 		session.close()
 	})
 

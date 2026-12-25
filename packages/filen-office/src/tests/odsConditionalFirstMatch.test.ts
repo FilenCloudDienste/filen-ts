@@ -326,7 +326,12 @@ describe("rules evaluated with the first match only", () => {
 		now: () => 45_000.5,
 		date1904: false
 	}
-	const dxfs: XlsxDxf[] = [{}, { fill: { kind: "pattern", pattern: "solid", bg: { argb: 0xffff0000 } } }, { font: { bold: true } }]
+	const dxfs: XlsxDxf[] = [
+		{},
+		{ fill: { kind: "pattern", pattern: "solid", bg: { argb: 0xffff0000 } } },
+		{ font: { bold: true } },
+		{ numFmt: { id: 170, code: "0.00" } }
+	]
 	const rule = (priority: number, dxf: number, formula: string): string =>
 		`<cfRule type="expression" priority="${String(priority)}" dxfId="${String(dxf)}"><formula>${formula}</formula></cfRule>`
 	const scaleTo = (type: string, val: string): string =>
@@ -408,6 +413,31 @@ describe("rules evaluated with the first match only", () => {
 
 		waiting.warming = false
 		expect(lookOf(waiting, { undecided: false })?.fill).toMatchObject({ kind: "dxf" })
+	})
+
+	it("gives number formats by the first style that holds, whatever that style sets", () => {
+		const formatted = (rules: string): (string | null)[] => {
+			const found: (string | null)[] = Array.from({ length: HELD }, () => null)
+
+			of(rules).formatsOver(
+				{ startRow: 0, startCol: 0, endRow: HELD - 1, endCol: 0 },
+				value,
+				() => false,
+				(row, _col, look) => {
+					found[row] = look.numFmt
+				}
+			)
+
+			return found
+		}
+		const format = rule(3, 3, "A1&gt;1")
+
+		expect(formatted(format)).toEqual([null, "0.00", "0.00", "0.00"])
+		// A style of no formats, one of a font, one naming none, and one not calculated here.
+		expect(formatted(rule(1, 0, "A1=2") + rule(2, 2, "A1=3") + format)).toEqual([null, null, null, "0.00"])
+		expect(formatted(rule(1, -1, "A1=2") + format)).toEqual([null, "0.00", "0.00", "0.00"])
+		expect(formatted(rule(1, 2, UNKNOWN) + format)).toEqual([null, null, null, null])
+		expect(formatted(scale + rule(1, 2, "TRUE"))).toEqual([null, null, null, null])
 	})
 
 	it("reads the blank rows of a column alike", () => {

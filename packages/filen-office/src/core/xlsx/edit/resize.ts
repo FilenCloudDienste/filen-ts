@@ -1,5 +1,6 @@
 import type { SheetAxis, SheetId, SheetQueryResult } from "../../sheet/protocol"
 import type { SheetChangeSink, SheetHandled } from "../../sheet/registry"
+import { formattedCols, sheetTexts } from "../../sheet/cf/xlsx"
 import { MAX_RESIZE_TARGETS, clampSize, defaultColWidth, pxToColWidth, pxToRowHeight } from "../../sheet/sizes/sizes"
 import type { SheetStore } from "../model/store"
 import { ColFlag, RowFlag, type XlsxColRange } from "../model/types"
@@ -207,46 +208,92 @@ function mergedAcross(merges: Uint32Array, col: number): ((row: number) => boole
 	}
 }
 
-// The `limit` longest texts of a column (or row), with their looks and whether they wrap: what autofit measures. A
-// column's leave out cells merged across columns, whose text is not its own to fit.
+// What a level of indent counts for beside a text's characters: its three spaces are about as wide as this many digits.
+const INDENT_CHARS = 1.5
+
+// The time conditional formats are calculated in for one autofit's columns (ms): a formula over the rows above each cell
+// takes a time that grows with their square, and the session answers nothing else meanwhile.
+const FORMATS_MS = 500
+
+// The `limit` longest texts of a column (or row), their indents counted, with their looks and whether they wrap: what
+// autofit measures. A column's leave out cells merged across columns, whose text is not its own to fit, and are as a
+// conditional format's number format shows them (one that hides the value is the renderer's to see), or by the cells'
+// own past FORMATS_MS. That time is one autofit's: of its `fitted` columns, as many as such number formats reach on the
+// sheet share it evenly, so blank and plain columns take none of it. `now`: a clock in ms.
 export async function fitSample(
 	document: XlsxDocument,
 	sheet: SheetId,
 	axis: SheetAxis,
 	index: number,
-	limit: number
+	limit: number,
+	fitted = 1,
+	now: () => number = Date.now
 ): Promise<SheetQueryResult<"fitSample">> {
 	const model = await document.ready(sheet)
 	const store = model.store as SheetStore
-	const kept: { text: string; style: number; wrap: boolean; index: number }[] = []
+	const kept: { text: string; length: number; style: number; wrap: boolean; index: number }[] = []
 	const range =
 		axis === "cols"
 			? { startRow: 0, startCol: index, endRow: store.rowExtent, endCol: index }
 			: { startRow: index, startCol: 0, endRow: index, endCol: store.colExtent }
 	const cap = Math.max(0, Math.min(limit, 1024))
-	const across = axis === "cols" ? mergedAcross(model.merges, index) : null
-
-	store.forEachCell(range, (row, col) => {
-		if (cap === 0 || across?.(row) === true) return
-
+	const add = (row: number, col: number, formatted?: string): void => {
 		const view = document.cellView(sheet, row, col)
+		const text = formatted ?? view.text
 
-		if (view.text === "") return
-		if (kept.length === cap && (kept[cap - 1]?.text.length ?? 0) >= view.text.length) return
+		if (text === "") return
+
+		const look = document.styles.renderStyle(view.xf)
+		const length = text.length + (look.indent ?? 0) * INDENT_CHARS
+
+		if (kept.length === cap && (kept[cap - 1]?.length ?? 0) >= length) return
 
 		const entry = {
-			text: view.text,
+			text,
+			length,
 			style: view.style,
-			wrap: document.styles.renderStyle(view.xf).wrap === true,
+			wrap: look.wrap === true,
 			index: axis === "cols" ? row : col
 		}
 		let at = kept.length
 
-		while (at > 0 && (kept[at - 1]?.text.length ?? 0) < view.text.length) at--
+		while (at > 0 && (kept[at - 1]?.length ?? 0) < length) at--
 
 		kept.splice(at, 0, entry)
 
 		if (kept.length > cap) kept.pop()
+	}
+	// The column's rows a conditional format gave its own text.
+	let formatted: Uint8Array | null = null
+
+	if (axis === "cols" && cap > 0 && store.rowExtent > 0 && index < store.colExtent) {
+		const across = mergedAcross(model.merges, index)
+		const endRow = store.rowExtent - 1
+		const start = now()
+		// Known at the first cell a rule gives a format: most columns have none and count nothing.
+		let time = -1
+		const ended = (): boolean => {
+			if (time < 0) {
+				const used = { startRow: 0, startCol: 0, endRow, endCol: store.colExtent - 1 }
+
+				time = FORMATS_MS / Math.max(1, fitted > 1 ? formattedCols(document, model, used, fitted) : 1)
+			}
+
+			return now() - start >= time
+		}
+
+		sheetTexts(document, model, { ...range, endRow }, ended, (row, col, text) => {
+			formatted ??= new Uint8Array(store.rowExtent)
+			formatted[row] = 1
+
+			if (across?.(row) !== true) add(row, col, text)
+		})
+	}
+
+	const across = axis === "cols" ? mergedAcross(model.merges, index) : null
+
+	store.forEachCell(range, (row, col) => {
+		if (cap > 0 && across?.(row) !== true && formatted?.[row] !== 1) add(row, col)
 	})
 
 	// Where each text is: its row in a column's sample, its column in a row's (a wrapped text fits its column).

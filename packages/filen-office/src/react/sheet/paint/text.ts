@@ -160,6 +160,13 @@ export class TextMeasurer {
 	}
 }
 
+// The width of a cell's indent, in its own font (`css`): three spaces a level, whatever the alignment.
+export function indentWidth(measurer: TextMeasurer, style: SheetRenderStyle, css: string): number {
+	const levels = style.indent ?? 0
+
+	return levels > 0 ? levels * measurer.width(css, "   ") : 0
+}
+
 export interface TextFragment {
 	readonly text: string
 	readonly style: SheetRenderStyle

@@ -1231,16 +1231,109 @@ export class SheetConditionalFormats {
 
 		if (range === null) return true
 
+		const status: CfLookStatus = { undecided: false }
 		const pass: LooksPass = {
 			rules,
 			covers: rules.map(() => COVERED),
 			value,
 			colorOf,
 			rightToLeft,
-			status: { undecided: false },
+			status,
+			ended: () => status.undecided,
 			visit
 		}
-		// Every statistic read now, none left for later.
+
+		this.settled(() => {
+			const blank = Math.max(range.startRow, blankFrom)
+
+			if (blank > range.startRow) this.heldLooks(pass, { ...range, endRow: Math.min(range.endRow, blank - 1) })
+			if (blank <= range.endRow && !status.undecided) this.blankLooks(pass, { ...range, startRow: blank })
+		})
+
+		return !status.undecided
+	}
+
+	// The number formats and hidden values the rules give the cells of `within` (rows that may hold values), row by row as
+	// a tile shows them, until `ended` says so (asked before each cell). Of the looks `visit` is given, only these two are
+	// whole: the other rules are not evaluated, and none is when no rule on the cells has a number format.
+	formatsOver(within: SheetRange, value: (row: number, col: number) => Scalar, ended: () => boolean, visit: LookVisit): void {
+		const rules = this.formatRules(within)
+		const range = coverOf(rules, within)
+
+		if (range === null) return
+
+		const pass: LooksPass = {
+			rules,
+			covers: rules.map(() => COVERED),
+			value,
+			colorOf: () => 0,
+			rightToLeft: false,
+			ended,
+			visit
+		}
+
+		this.settled(() => this.heldLooks(pass, range))
+	}
+
+	// How many columns of `range` rules with a number format reach, counted up to `most`.
+	formattedCols(range: SheetRange, most: number): number {
+		const reached = new Uint8Array(range.endCol - range.startCol + 1)
+		const limit = Math.min(most, reached.length)
+		let count = 0
+
+		for (const rule of this.formatRules(range)) {
+			if ((rule.rule.dxf?.numFmt?.code ?? "") === "" || SCALED_TYPES.has(rule.rule.type)) continue
+
+			rule.index.each(range, part => {
+				const last = Math.min(part.endCol, range.endCol)
+
+				for (let col = Math.max(part.startCol, range.startCol); col <= last && count < limit; col++) {
+					if (reached[col - range.startCol] === 1) continue
+
+					reached[col - range.startCol] = 1
+					count++
+				}
+			})
+
+			if (count >= limit) break
+		}
+
+		return count
+	}
+
+	// The rules on `range` that decide the text its cells show, in the order they apply: those with a number format or
+	// hiding the value, and those that may keep one after them from applying. None when none has a number format.
+	private formatRules(range: SheetRange): PreparedRule[] {
+		const rules = this.rulesOn(range)
+		const kept: PreparedRule[] = []
+		// What a rule kept so far, applying after the one read, sets.
+		let format = false
+		let bar = false
+		let icon = false
+
+		for (let i = rules.length - 1; i >= 0; i--) {
+			const rule = rules[i] as PreparedRule
+			const { type, dxf, dataBar, iconSet, stopIfTrue } = rule.rule
+			const styles = !SCALED_TYPES.has(type)
+			const formats = styles && (dxf?.numFmt?.code ?? "") !== ""
+			// The first bar (icon set) that holds is the cell's, and hides its value or not.
+			const bars: boolean = type === "dataBar" && (bar || dataBar?.showValue === false)
+			const icons: boolean = type === "iconSet" && (icon || iconSet?.showValue === false)
+
+			if (!formats && !bars && !icons && !(stopIfTrue && kept.length > 0) && !(this.firstMatch && format && styles && dxf !== null))
+				continue
+
+			kept.push(rule)
+			format ||= formats
+			bar ||= bars
+			icon ||= icons
+		}
+
+		return format ? kept.reverse() : []
+	}
+
+	// Runs `work` as one pass with every statistic read now, none left for later.
+	private settled(work: () => void): void {
 		const later = this.later
 		const warming = this.warming
 
@@ -1248,23 +1341,16 @@ export class SheetConditionalFormats {
 		this.warming = false
 
 		try {
-			this.pass(() => {
-				const blank = Math.max(range.startRow, blankFrom)
-
-				if (blank > range.startRow) this.heldLooks(pass, { ...range, endRow: Math.min(range.endRow, blank - 1) })
-				if (blank <= range.endRow && !pass.status.undecided) this.blankLooks(pass, { ...range, startRow: blank })
-			})
+			this.pass(work)
 		} finally {
 			this.later = later
 			this.warming = warming
 		}
-
-		return !pass.status.undecided
 	}
 
-	// looksOver on rows holding values, cell by cell.
+	// looksOver and formatsOver on rows holding values, cell by cell.
 	private heldLooks(pass: LooksPass, range: SheetRange): void {
-		const { rules, covers, value, colorOf, rightToLeft, status, visit } = pass
+		const { rules, covers, value, colorOf, rightToLeft, status, ended, visit } = pass
 		// Each cell's rules (positions in `rules`, ascending) from the rules' own parts clipped to the range, as an id
 		// of a list held once: one number per cell, however many rules and blocks there are.
 		const width = range.endCol - range.startCol + 1
@@ -1309,24 +1395,25 @@ export class SheetConditionalFormats {
 		// A list's rules, made when a cell first reads it (a list only grown through is never read).
 		const byList: (PreparedRule[] | undefined)[] = []
 
-		for (let index = 0; index < onCell.length && !status.undecided; index++) {
+		for (let index = 0; index < onCell.length; index++) {
 			const id = onCell[index] as number
 
 			if (id === 0) continue
+			if (ended()) return
 
 			const row = range.startRow + Math.floor(index / width)
 			const col = range.startCol + (index % width)
 			const on = (byList[id] ??= (lists[id] as number[]).map(position => rules[position] as PreparedRule))
 			const look = this.look(on, covers, 0, value(row, col), row, col, colorOf, rightToLeft, status)
 
-			if (look !== null && !status.undecided) visit(row, col, look, 1)
+			if (look !== null && status?.undecided !== true) visit(row, col, look, 1)
 		}
 	}
 
 	// looksOver on blank rows: cut into blocks the same rules cover; in each, the rows every rule reads alike on are read
 	// once per column, the others cell by cell. Visited row by row down each column.
 	private blankLooks(pass: LooksPass, range: SheetRange): void {
-		const { rules, covers, value, colorOf, rightToLeft, status, visit } = pass
+		const { rules, covers, value, colorOf, rightToLeft, status, ended, visit } = pass
 		const rowCuts = new Set([range.startRow, range.endRow + 1])
 		const colCuts = new Set([range.startCol, range.endCol + 1])
 
@@ -1343,14 +1430,14 @@ export class SheetConditionalFormats {
 		const lookAt = (on: readonly PreparedRule[], row: number, col: number, rows: number): void => {
 			const look = this.look(on, covers, 0, value(row, col), row, col, colorOf, rightToLeft, status)
 
-			if (look !== null && !status.undecided) visit(row, col, look, rows)
+			if (look !== null && status?.undecided !== true) visit(row, col, look, rows)
 		}
 
-		for (let i = 0; i + 1 < rowsAt.length && !status.undecided; i++) {
+		for (let i = 0; i + 1 < rowsAt.length && !ended(); i++) {
 			const top = rowsAt[i] as number
 			const bottom = (rowsAt[i + 1] as number) - 1
 
-			for (let j = 0; j + 1 < colsAt.length && !status.undecided; j++) {
+			for (let j = 0; j + 1 < colsAt.length && !ended(); j++) {
 				const left = colsAt[j] as number
 				const right = (colsAt[j + 1] as number) - 1
 				const corner: SheetRange = { startRow: top, endRow: top, startCol: left, endCol: left }
@@ -1366,8 +1453,8 @@ export class SheetConditionalFormats {
 					if (alike === null) break
 				}
 
-				for (let col = left; col <= right && !status.undecided; col++)
-					for (let row = top; row <= bottom && !status.undecided; row++) {
+				for (let col = left; col <= right && !ended(); col++)
+					for (let row = top; row <= bottom && !ended(); row++) {
 						if (alike !== null && row === alike[0]) {
 							lookAt(on, row, col, alike[1] - alike[0] + 1)
 
@@ -1418,14 +1505,17 @@ export class SheetConditionalFormats {
 
 type LookVisit = (row: number, col: number, look: CfLook, rows: number) => void
 
-// What a looksOver call reads with.
+// What a looksOver or formatsOver call reads with.
 interface LooksPass {
 	readonly rules: readonly PreparedRule[]
 	readonly covers: readonly Uint8Array[]
 	readonly value: (row: number, col: number) => Scalar
 	readonly colorOf: ColorOf
 	readonly rightToLeft: boolean
-	readonly status: CfLookStatus
+	// Cells whose look is left undecided are not visited; without it, they are with what is told, as on a tile.
+	readonly status?: CfLookStatus
+	// Whether no further cell is read.
+	readonly ended: () => boolean
 	readonly visit: LookVisit
 }
 
