@@ -46,11 +46,12 @@ export const SLIDE_FROM: Readonly<Record<number, string>> = {
 	8: "slide(fromLeft)"
 }
 
+// Strips sweep to the corner their subtype names.
 export const STRIPS: Readonly<Record<number, string>> = {
-	3: "strips(downLeft)",
-	6: "strips(upLeft)",
-	9: "strips(downRight)",
-	12: "strips(upRight)"
+	3: "strips(upRight)",
+	6: "strips(downRight)",
+	9: "strips(upLeft)",
+	12: "strips(downLeft)"
 }
 
 export const SPLITS: Readonly<Record<number, string>> = {

@@ -11,6 +11,7 @@ import {
 	type EffectStart,
 	type EffectTimingChange
 } from "../../../anim/presets/effects/index"
+import { STRIPS } from "../../../anim/presets/effects/entrance"
 import type { ColorModel, SlideRef } from "../../model"
 import type { DeckOp, EffectTiming } from "../ops"
 import { oneStep } from "./batch"
@@ -48,6 +49,7 @@ export interface EffectRow {
 	readonly step: number
 	readonly presetClass?: PresetClass
 	readonly presetID?: number
+	// The one its filter plays where the file's disagrees (Strips).
 	readonly presetSubtype?: number
 	// Ours, when the effect is one of our presets' (by class and id).
 	readonly preset?: EffectPreset
@@ -102,6 +104,32 @@ function colorOf(node: TimeNode): ColorModel | undefined {
 	return undefined
 }
 
+// The first filter an effect plays.
+function filterOf(node: TimeNode): string | undefined {
+	if (node.kind === "behavior") return node.behavior.type === "animEffect" ? node.behavior.filter : undefined
+
+	for (const child of node.ctn.children) {
+		const filter = filterOf(child)
+
+		if (filter !== undefined) return filter
+	}
+
+	return undefined
+}
+
+// The effect's subtype. Strips (entrance and exit 18) have the one of the filter they play: decks exist whose
+// presetSubtype names the opposite corner, and an effect made again from it would turn around.
+function subtypeOf(effect: TimeNode): number | undefined {
+	const { presetClass, presetID, presetSubtype } = effect.ctn
+
+	if (presetID !== 18 || (presetClass !== "entr" && presetClass !== "exit")) return presetSubtype
+
+	const filter = filterOf(effect)
+	const played = Object.entries(STRIPS).find(([, name]) => name === filter)
+
+	return played === undefined ? presetSubtype : Number(played[0])
+}
+
 function repeatOf(effect: TimeNode): EffectRepeat {
 	const count = effect.ctn.repeatCount
 
@@ -142,6 +170,7 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 					const target = targetOf(effect)
 					const ctn = effect.ctn
 					const preset = effectPreset(ctn.presetClass, ctn.presetID)
+					const subtype = subtypeOf(effect)
 					const color = preset?.colored === true ? colorOf(effect) : undefined
 
 					rows.push({
@@ -154,7 +183,7 @@ export function slideEffects(timing: TimingTree | undefined): SlideEffects {
 						step,
 						...(ctn.presetClass === undefined ? {} : { presetClass: ctn.presetClass }),
 						...(ctn.presetID === undefined ? {} : { presetID: ctn.presetID }),
-						...(ctn.presetSubtype === undefined ? {} : { presetSubtype: ctn.presetSubtype }),
+						...(subtype === undefined ? {} : { presetSubtype: subtype }),
 						...(preset === undefined ? {} : { preset }),
 						...(target === undefined || target.kind === "slide" || target.kind === "sound" ? {} : { shape: target.shape }),
 						...(target?.kind === "text" && target.unit === "para"

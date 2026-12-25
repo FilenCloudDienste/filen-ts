@@ -166,6 +166,18 @@ describe("transition catalog", () => {
 		expect(writtenOptions({ kind: "wipe", namespace: "p", options: { dir: "bogus" } })).toEqual([])
 	})
 
+	it("reads a warp without dir as out, and applies a new one inward", () => {
+		const warp = TRANSITION_PRESETS.find(entry => entry.kind === "warp")
+
+		if (warp === undefined) throw new Error("no warp")
+
+		// p14:warp is a p:CT_InOutTransition, whose dir defaults to "out"; flythrough and shred have types of their own.
+		expect(transitionOption({ kind: "warp", namespace: "p14", options: {} }, "dir")).toBe("out")
+		expect(transitionOption({ kind: "flythrough", namespace: "p14", options: {} }, "dir")).toBe("in")
+		expect(transitionOption({ kind: "shred", namespace: "p14", options: {} }, "dir")).toBe("in")
+		expect(transitionOption(presetTransition(warp), "dir")).toBe("in")
+	})
+
 	it("maps every ECMA transition to the SMIL of core/anim/transitions.ts, and an instant cut to none", () => {
 		for (const entry of TRANSITION_PRESETS.filter(each => each.namespace === "p")) {
 			const transition = presetTransition(entry)
@@ -267,6 +279,19 @@ describe("pptx transition markup", () => {
 			expect(played?.speed).toBe("slow")
 			expect(played?.advance).toEqual({ onClick: false, afterMs: 2500 })
 		}
+	})
+
+	it("writes a new warp's direction, which the schema's default would turn around", () => {
+		const warp = TRANSITION_PRESETS.find(entry => entry.kind === "warp")
+
+		if (warp === undefined) throw new Error("no warp")
+
+		const xml = markup(presetTransition(warp))
+
+		expect(xml).toContain('<p14:warp dir="in"/>')
+		expect(xml).toContain('<p:zoom dir="in"/>')
+		expect(read(slideXml(xml))).toMatchObject({ kind: "warp", options: { dir: "in" } })
+		expect(markup({ ...presetTransition(warp), options: { dir: "out" } })).toContain("<p14:warp/>")
 	})
 
 	it("writes an ECMA transition at its speed's duration as a bare p:transition", () => {

@@ -433,10 +433,10 @@ const DIRECTIONS: Readonly<Record<number, PreviewKey>> = {
 }
 
 const STRIP_DIRECTIONS: Readonly<Record<number, PreviewKey>> = {
-	3: "previewPptxAnimDirLeftDown",
-	6: "previewPptxAnimDirLeftUp",
-	9: "previewPptxAnimDirRightDown",
-	12: "previewPptxAnimDirRightUp"
+	3: "previewPptxAnimDirRightUp",
+	6: "previewPptxAnimDirRightDown",
+	9: "previewPptxAnimDirLeftUp",
+	12: "previewPptxAnimDirLeftDown"
 }
 
 // A subtype as Effect Options names it for `preset`.

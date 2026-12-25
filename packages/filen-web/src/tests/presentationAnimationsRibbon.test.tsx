@@ -586,6 +586,23 @@ describe("an effect made again", () => {
 		])
 	})
 
+	it("keeps the direction its Strips filter plays when another option changes, whatever its subtype says", async () => {
+		// Filed as Left Down (12) with the filter of Right Up (3).
+		const swept = JSON.stringify(madeEffects("entr", 18, [10], { subtype: 3 })).replace('"presetSubtype":3', '"presetSubtype":12')
+
+		answer = () => clicksTiming(JSON.parse(swept) as unknown[])
+		mount(true, [2])
+		await openPane()
+		fireEvent.click(within(commands()).getByRole("button", { name: "Effect Options" }))
+		expect((await screen.findByRole("menuitemradio", { name: "Right Up" })).getAttribute("aria-checked")).toBe("true")
+		fireEvent.click(screen.getByRole("menuitemradio", { name: "By Word" }))
+		await waitFor(() => {
+			expect(ops).toHaveLength(1)
+		})
+		expect(addedOf(ops[0])[0]?.ctn.presetSubtype).toBe(3)
+		expect(JSON.stringify(ops[0])).toContain("strips(upRight)")
+	})
+
 	it("keeps its colour when another option changes", async () => {
 		for (const color of [
 			{ kind: "scheme", slot: "accent5" },
@@ -993,6 +1010,27 @@ describe("animation names", () => {
 
 			for (const subtype of preset.subtypes)
 				expect(subtypeLabel(t, preset, subtype), `${preset.name} ${String(subtype)}`).not.toMatch(/previewPptx/u)
+		}
+	})
+
+	it("names a Strips direction by the corner its filter sweeps to", () => {
+		const t = i18n.getFixedT(null, "preview")
+		const corners = [
+			[3, "Right Up", "strips(upRight)"],
+			[6, "Right Down", "strips(downRight)"],
+			[9, "Left Up", "strips(upLeft)"],
+			[12, "Left Down", "strips(downLeft)"]
+		] as const
+
+		for (const presetClass of ["entr", "exit"] as const) {
+			const preset = EFFECT_PRESETS.find(each => each.presetClass === presetClass && each.id === 18)
+
+			if (preset === undefined) throw new Error("no Strips")
+
+			for (const [subtype, label, filter] of corners) {
+				expect(subtypeLabel(t, preset, subtype)).toBe(label)
+				expect(JSON.stringify(madeEffects(presetClass, 18, [10], { subtype }))).toContain(filter)
+			}
 		}
 	})
 

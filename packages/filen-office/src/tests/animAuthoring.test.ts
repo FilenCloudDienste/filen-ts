@@ -95,6 +95,15 @@ function shapesOf(effect: TimeNode): number[] {
 	return [...out]
 }
 
+// The filters an effect plays, in order.
+function filtersOf(effect: TimeNode | undefined): (readonly [string | undefined, string | undefined])[] {
+	return (effect?.ctn.children ?? []).flatMap(child =>
+		child.kind === "behavior" && child.behavior.type === "animEffect"
+			? [[child.behavior.transition, child.behavior.filter] as const]
+			: []
+	)
+}
+
 describe("effect presets", () => {
 	it("offers 46 entrances, 24 emphases, 46 exits and 64 motion paths, each once", () => {
 		expect([presetsOf("entr").length, presetsOf("emph").length, presetsOf("exit").length, presetsOf("path").length]).toEqual([
@@ -147,6 +156,27 @@ describe("effect presets", () => {
 					id: p.id,
 					...(subtype === 0 ? {} : { subtype })
 				})
+			}
+		}
+	})
+
+	it("sweeps Strips towards the corner its subtype names, in and out", () => {
+		// ECMA direction bits: top 1, right 2, bottom 4, left 8.
+		const corners = { 3: "strips(upRight)", 6: "strips(downRight)", 9: "strips(upLeft)", 12: "strips(downLeft)" }
+
+		for (const [presetClass, transition] of [
+			["entr", "in"],
+			["exit", "out"]
+		] as const) {
+			for (const [subtype, filter] of Object.entries(corners)) {
+				const effect = presetEffect({
+					preset: preset(presetClass, 18),
+					subtype: Number(subtype),
+					target: { kind: "shape", shape: 4 },
+					start: "click"
+				})
+
+				expect(filtersOf(effect), `${presetClass} ${subtype}`).toEqual([[transition, filter]])
 			}
 		}
 	})
@@ -405,6 +435,36 @@ describe("effect ops", () => {
 			[22, 8, "after"]
 		])
 		h.close()
+	})
+
+	it("lists Strips by the direction its filter plays when its subtype says another, and keeps it through a replacement", async () => {
+		for (const presetClass of ["entr", "exit"] as const) {
+			const h = await authoringHarness()
+			const slide = await h.slide(0)
+			const strips = preset(presetClass, 18)
+			const made = presetEffect({ preset: strips, subtype: 3, target: { kind: "shape", shape: 4 }, start: "click" })
+			const effect: TimeNode = { ...made, ctn: { ...made.ctn, presetSubtype: 12 } }
+			const listed = await run(h, { family: "timing", kind: "addEffect", slide: slide.ref, effect })
+			const row = rowsOf(listed)[0] as EffectRow
+
+			expect(row.presetSubtype).toBe(3)
+			// Only the list says so: the slide keeps what the file has.
+			expect(effectNodes(listed.timing)[0]?.ctn.presetSubtype).toBe(12)
+
+			const replaced = await run(
+				h,
+				replaceEffectOp(slide.ref, rowsOf(listed), row, {
+					preset: strips,
+					...(row.presetSubtype === undefined ? {} : { subtype: row.presetSubtype }),
+					iterate: { type: "wd", pct: 10_000 },
+					aspect: ASPECT
+				})
+			)
+
+			expect(filtersOf(effectNodes(replaced.timing)[0])).toEqual(filtersOf(made))
+			expect(effectNodes(replaced.timing)[0]?.ctn.presetSubtype).toBe(3)
+			h.close()
+		}
 	})
 
 	it("keeps an effect's id through a replacement, with ids numbered in document order", async () => {

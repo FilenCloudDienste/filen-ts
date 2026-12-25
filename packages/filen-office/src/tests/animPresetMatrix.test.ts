@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { presetToOdf } from "../core/anim/odf"
 import { EFFECT_PRESETS, type EffectPreset } from "../core/anim/presets/effects/index"
-import { addEffectsOp, slideEffects, type EffectRow, type EffectStart } from "../core/presentation/edit/commands/timing"
+import { addEffectsOp, effectNodes, slideEffects, type EffectRow, type EffectStart } from "../core/presentation/edit/commands/timing"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import type { SlideNode } from "../core/presentation/model"
 import { EMIT, stateOf, stepEnds } from "./animAuthoringFixtures"
@@ -98,12 +98,15 @@ function rowsOf(slide: SlideNode): readonly EffectRow[] {
 	return effects.rows
 }
 
-// What a reader must give back of each effect: its preset, subtype, start and timing.
-function written(rows: readonly EffectRow[]): unknown[] {
-	return rows.map(row => [
+// What a reader must give back of each effect: its preset, subtype, start and timing. The subtype is the stored one: a
+// row's follows the filter of Strips, which LibreOffice's pptx import writes differently.
+function written(slide: SlideNode): unknown[] {
+	const nodes = effectNodes(slide.timing)
+
+	return rowsOf(slide).map((row, index) => [
 		row.presetClass,
 		row.presetID,
-		row.presetSubtype ?? 0,
+		nodes[index]?.ctn.presetSubtype ?? 0,
 		row.start,
 		row.step,
 		row.delayMs,
@@ -157,7 +160,7 @@ async function authoredPptx(): Promise<Authored> {
 
 			const after = await h.slide(index)
 
-			rows.push(written(rowsOf(after)))
+			rows.push(written(after))
 			ends.push(stepEnds(after))
 		}
 
@@ -179,7 +182,7 @@ async function authoredOdp(): Promise<Authored> {
 
 		if (refusal !== undefined) throw new Error(`${label(c)}: ${refusal.reason} ${refusal.detail ?? ""}`)
 
-		rows.push(written(rowsOf(slide)))
+		rows.push(written(slide))
 		ends.push(stepEnds(slide))
 	}
 
@@ -262,7 +265,7 @@ describe("every effect preset authored and saved", () => {
 		for (const [index, c] of CASES.entries()) {
 			const slide = slideNode(reopened, index)
 
-			expect(written(rowsOf(slide)), label(c)).toEqual(pptx.rows[index])
+			expect(written(slide), label(c)).toEqual(pptx.rows[index])
 			expect(stepEnds(slide), label(c)).toEqual(pptx.ends[index])
 		}
 	})
@@ -273,7 +276,7 @@ describe("every effect preset authored and saved", () => {
 		for (const [index, c] of CASES.entries()) {
 			const slide = slideAt(reopened, index)
 
-			expect(written(rowsOf(slide)), label(c)).toEqual(odp.rows[index])
+			expect(written(slide), label(c)).toEqual(odp.rows[index])
 			expect(stepEnds(slide), label(c)).toEqual(odp.ends[index])
 		}
 	})
@@ -319,7 +322,7 @@ describe("every effect preset authored and saved", () => {
 			const read = await openOdpDeck(new Uint8Array(readFileSync(join(out, format, "presets.odp"))))
 
 			for (const [index, c] of CASES.entries()) {
-				const got = written(rowsOf(slideAt(read, index)))
+				const got = written(slideAt(read, index))
 
 				if (JSON.stringify(got) !== JSON.stringify(authored.rows[index]))
 					misses.push(`${format} ${label(c)}: ${JSON.stringify(got)} vs ${JSON.stringify(authored.rows[index])}`)

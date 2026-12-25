@@ -24,6 +24,8 @@ export interface TransitionPreset {
 	readonly options: readonly TransitionOptionSpec[]
 	// Our default duration; 0 for cut (instant).
 	readonly durationMs: number
+	// The options a new transition starts with where they differ from the schema's defaults.
+	readonly initial?: Transition["options"]
 }
 
 const SIDE = ["l", "u", "r", "d"] as const
@@ -100,7 +102,9 @@ export const TRANSITION_PRESETS: readonly TransitionPreset[] = [
 	preset("prism", "p14", "exciting", 1250, choice("dir", SIDE, "l"), flag("isContent"), flag("isInverted")),
 	preset("doors", "p14", "exciting", 1400, choice("dir", ORIENTATION, "horz")),
 	preset("comb", "p", "exciting", 1000, choice("dir", ORIENTATION, "horz")),
-	preset("warp", "p14", "exciting", 1000, choice("dir", IN_OUT, "in")),
+	// p14:warp is a p:CT_InOutTransition (MS-PPTX §5.1), whose dir defaults to "out" (ECMA-376 Part 1 PresentationML
+	// schema); a new one plays inward.
+	{ ...preset("warp", "p14", "exciting", 1000, choice("dir", IN_OUT, "out")), initial: { dir: "in" } },
 	preset("newsflash", "p", "exciting", 1000),
 	preset("random", "p", "exciting", 1000),
 	// p:CT_SideDirectionTransition (MS-PPTX §2.3.1.21): dir defaults to "l" (ECMA-376 Part 1 PresentationML schema).
@@ -124,13 +128,13 @@ export function isEcmaTransition(kind: string, namespace: Transition["namespace"
 	return namespace === "p" && BY_KIND.has(`p:${kind}`)
 }
 
-// A preset as a new transition: its default options (left out, the schema supplies them), our duration, advance on
-// click.
+// A preset as a new transition: its initial options (the rest left out, the schema supplies them), our duration,
+// advance on click.
 export function presetTransition(entry: TransitionPreset): Transition {
 	return {
 		kind: entry.kind,
 		namespace: entry.namespace,
-		options: {},
+		options: entry.initial ?? {},
 		...(entry.durationMs > 0 ? { durationMs: entry.durationMs } : {}),
 		advance: { onClick: true }
 	}
