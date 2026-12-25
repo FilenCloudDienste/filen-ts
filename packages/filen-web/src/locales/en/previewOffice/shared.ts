@@ -146,6 +146,14 @@ export const previewOfficeShared = {
 	previewOfficeChartUnitBillions: "Billions",
 	/** Office documents — drawn beside a chart's value axis whose labels are shown in trillions (10^12) */
 	previewOfficeChartUnitTrillions: "Trillions",
+	/** Office documents — drawn as the label of the pie slice that joins the small values a bar-of-pie or pie-of-pie chart shows in its second plot */
+	previewOfficeChartOther: "Other",
+	/** Office documents — drawn in a waterfall chart's legend beside the colour of the bars that raise the running total */
+	previewOfficeChartIncrease: "Increase",
+	/** Office documents — drawn in a waterfall chart's legend beside the colour of the bars that lower the running total */
+	previewOfficeChartDecrease: "Decrease",
+	/** Office documents — drawn in a waterfall chart's legend beside the colour of the bars that show a total */
+	previewOfficeChartTotal: "Total",
 	/** Office editors — File menu submenu listing the files embedded in the document (an attached PDF, an embedded workbook), each saved as a download */
 	previewOfficeEmbeddedFiles: "Embedded files",
 	/** Office editors — Embedded files submenu while the document is read for its embedded files */

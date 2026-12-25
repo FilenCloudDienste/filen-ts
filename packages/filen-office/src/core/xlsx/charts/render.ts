@@ -22,7 +22,7 @@ export type ChartRender =
 
 // What a stamp adds for the chart text a drawing was made with: a chart drawn in other words is not the same.
 export function chartTextStamp(text: ChartText): string {
-	return text === CHART_TEXT_EN ? "" : `|${text.series}|${text.chartTitle}|${text.axisTitle}`
+	return text === CHART_TEXT_EN ? "" : `|${JSON.stringify(text)}`
 }
 
 // Frames past this are drawn at it (EMU, about 2,600 px): the list's text and paths are laid out for it.

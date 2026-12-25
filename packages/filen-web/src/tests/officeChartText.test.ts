@@ -21,4 +21,8 @@ describe("office chart text", () => {
 			trillions: "Trillions"
 		})
 	})
+
+	it("hands the renderer the names of a waterfall's bars and of a pie's joined slice from the catalog", () => {
+		expect(officeChartText()).toMatchObject({ other: "Other", increase: "Increase", decrease: "Decrease", total: "Total" })
+	})
 })

@@ -138,6 +138,20 @@ export function cacheLabels(values: CachedValues, date1904: boolean, formatCode?
 	return out
 }
 
+// The text of a reference to several cells (a series name, a title): the non-empty ones joined by a space.
+function joinCells(cells: readonly string[]): string {
+	return cells.filter(cell => cell !== "").join(" ")
+}
+
+// The cached text of the string reference in a title's or label's c:tx, or undefined where it caches no point.
+export function cachedText(reader: DrawingReader, tx: number): string | undefined {
+	const points = reader.children(reader.child(reader.child(tx, D.C, "strRef"), D.C, "strCache"), D.C, "pt")
+
+	if (points.length === 0) return undefined
+
+	return joinCells(points.slice(0, MAX_POINTS).map(pt => decodeXstring(reader.text(reader.child(pt, D.C, "v")))))
+}
+
 export interface SeriesData {
 	readonly node: number
 	// c:idx (default colour slot) and c:order (plot order).
@@ -226,15 +240,12 @@ export function readSeries(
 
 		const index = reader.number(reader.child(ser, D.C, "idx"), "val", position)
 		const tx = reader.child(ser, D.C, "tx")
-		const name = readCache(reader, tx, budget)
 
 		out.push({
 			node: ser,
 			index,
 			order: reader.number(reader.child(ser, D.C, "order"), "val", index),
-			name:
-				name.strings?.[0] ??
-				(name.numbers === null ? "" : formatNumber(name.numbers[0] ?? Number.NaN, name.formatCode, chartDate1904(reader))),
+			name: joinCells(cacheLabels(readCache(reader, tx, budget), chartDate1904(reader))),
 			categories: readCache(reader, reader.child(ser, D.C, scatter ? "xVal" : "cat"), budget),
 			values: readCache(reader, reader.child(ser, D.C, scatter ? "yVal" : "val"), budget),
 			...(bubble ? { sizes: readCache(reader, reader.child(ser, D.C, "bubbleSize"), budget) } : {}),

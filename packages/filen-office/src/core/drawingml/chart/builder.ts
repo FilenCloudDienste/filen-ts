@@ -34,6 +34,10 @@ export interface ChartText {
 	readonly displayUnits?: Readonly<Partial<Record<BuiltInUnit, string>>>
 	// The category of a bar-of-pie or pie-of-pie's joined slice; English where not given.
 	readonly other?: string
+	// The legend entries of a waterfall chart's bars; English where not given.
+	readonly increase?: string
+	readonly decrease?: string
+	readonly total?: string
 }
 
 export const CHART_TEXT_EN: ChartText = {
@@ -47,14 +51,42 @@ export function unnamedSeries(text: ChartText, n: number): string {
 	return text.series.replaceAll("{n}", String(n))
 }
 
+// The legend entries of a waterfall chart: its increases, decreases and totals.
+export function waterfallNames(text: ChartText): readonly [increase: string, decrease: string, total: string] {
+	return [text.increase ?? "Increase", text.decrease ?? "Decrease", text.total ?? "Total"]
+}
+
+// Whether a character is about 1 em wide: the East Asian scripts, and the emoji past them.
+export function isWideChar(codePoint: number): boolean {
+	return codePoint >= 0x2e80
+}
+
+// Average glyph advance (em) of the characters that are not wide.
+const GLYPH_ADVANCE = 0.6
+
 // Text is never measured here. Space reserved for labels and the boxes they are placed in use these
-// estimates: an average glyph advance of 0.6 em and a line height of 1.2 em.
+// estimates: an average glyph advance of 0.6 em, 1 em for a wide character, and a line height of 1.2 em.
 export function estimateWidth(text: string, size: number): number {
 	let longest = 0
 
-	for (const line of text.split("\n")) longest = Math.max(longest, line.length)
+	for (const line of text.split("\n")) {
+		let glyphs = line.length
 
-	return longest * size * PX_PER_PT * 0.6
+		for (let k = 0; k < line.length; k++) {
+			const codePoint = line.codePointAt(k) ?? 0
+
+			if (!isWideChar(codePoint)) continue
+
+			const units = codePoint > 0xffff ? 2 : 1
+
+			glyphs += 1 / GLYPH_ADVANCE - units
+			k += units - 1
+		}
+
+		longest = Math.max(longest, glyphs)
+	}
+
+	return longest * size * PX_PER_PT * GLYPH_ADVANCE
 }
 
 export function estimateHeight(size: number, lines: number = 1): number {
