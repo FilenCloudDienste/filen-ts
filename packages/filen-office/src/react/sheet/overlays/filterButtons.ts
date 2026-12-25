@@ -1,6 +1,7 @@
 import { FilterButton, type SheetFilterRange } from "../../../core/sheet/filter/types"
-import type { SheetLayout } from "../../../core/sheet/protocol"
+import type { SheetLayout, SheetRange } from "../../../core/sheet/protocol"
 import type { GridPaintScene, GridRect, SheetGridLayer } from "../layers"
+import { mergeAt } from "../navigation"
 import type { GridCanvas } from "../paint/canvas"
 
 // The autofilter buttons Excel draws in a filter's header row: one at the trailing edge of each column's header
@@ -24,16 +25,26 @@ function filtersOf(layout: SheetLayout | null): readonly SheetFilterRange[] {
 	return layout?.extensions?.filters?.ranges ?? []
 }
 
-// The button in the cell, or null: the cell is a filter's header cell whose column shows one.
-export function filterButtonAt(layout: SheetLayout | null, row: number, col: number): FilterButtonTarget | null {
+// The button in the cell, or null: the cell is a filter's header cell whose column shows one. `merges`: the sheet's; a
+// merged header has the button of its first column that shows one, as it is drawn.
+export function filterButtonAt(
+	layout: SheetLayout | null,
+	row: number,
+	col: number,
+	merges: readonly SheetRange[] = []
+): FilterButtonTarget | null {
+	const cell = mergeAt(merges, row, col) ?? { startRow: row, startCol: col, endRow: row, endCol: col }
+
 	for (const range of filtersOf(layout)) {
 		const { startRow, startCol, endCol } = range.range
 
-		if (row !== startRow || col < startCol || col > endCol) continue
+		if (startRow < cell.startRow || startRow > cell.endRow) continue
 
-		const bits = range.buttons[col - startCol] ?? 0
+		for (let at = Math.max(startCol, cell.startCol); at <= Math.min(endCol, cell.endCol); at++) {
+			const bits = range.buttons[at - startCol] ?? 0
 
-		return (bits & FilterButton.SHOWN) === 0 ? null : { range, row, col, bits }
+			if ((bits & FilterButton.SHOWN) !== 0) return { range, row: startRow, col: at, bits }
+		}
 	}
 
 	return null

@@ -9,18 +9,21 @@ import type { GridPoint } from "./selection"
 // when the pointer lets go, as in Excel. A finger drags after a long press on the selection. The session does the
 // edit (cells.move); a move over data asks first.
 
-// How near the selection's outline (px) the pointer grabs the border.
+// How near the selection's outline (px, at 100 %) the pointer grabs the border.
 export const BORDER_SLOP = 4
 
 // Whether the pointer at (x, y), laid out as the grid is (layoutX), is on the outline of one of the range's on-screen
-// pieces: within `slop` of an edge, and not inside the piece further than that.
+// pieces: within `slop` of an edge, and not inside the piece further than that. Inside, at most a quarter of its size, so
+// that the middle of a small one stays the cells'.
 export function onBorder(rects: readonly GridRect[], x: number, y: number, slop: number): boolean {
 	for (const rect of rects) {
 		const outside = x < rect.x - slop || x > rect.x + rect.width + slop || y < rect.y - slop || y > rect.y + rect.height + slop
 
 		if (outside) continue
 
-		const inside = x > rect.x + slop && x < rect.x + rect.width - slop && y > rect.y + slop && y < rect.y + rect.height - slop
+		const inX = Math.min(slop, rect.width / 4)
+		const inY = Math.min(slop, rect.height / 4)
+		const inside = x > rect.x + inX && x < rect.x + rect.width - inX && y > rect.y + inY && y < rect.y + rect.height - inY
 
 		if (!inside) return true
 	}

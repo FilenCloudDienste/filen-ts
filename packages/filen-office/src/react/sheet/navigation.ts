@@ -31,7 +31,8 @@ export function visualKey(key: string, layout: Pick<SheetLayout, "rightToLeft">)
 	return key === "ArrowLeft" ? "ArrowRight" : key === "ArrowRight" ? "ArrowLeft" : key
 }
 
-function mergeAt(merges: readonly SheetRange[], row: number, col: number): SheetRange | undefined {
+// The merge holding a cell, if one does.
+export function mergeAt(merges: readonly SheetRange[], row: number, col: number): SheetRange | undefined {
 	return merges.find(merge => row >= merge.startRow && row <= merge.endRow && col >= merge.startCol && col <= merge.endCol)
 }
 

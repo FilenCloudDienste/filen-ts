@@ -2,7 +2,7 @@
 import { act } from "react"
 import { describe, expect, it } from "vitest"
 import type { GridView } from "../react/sheet/view"
-import { mountGrid, registerSheetGridDom, settleGrid, type MountedGrid } from "./sheetGridDomFixtures.dom"
+import { mountGrid, pointer, registerSheetGridDom, settleGrid, type MountedGrid } from "./sheetGridDomFixtures.dom"
 import { buildFixture } from "./sheetSessionFixtures"
 
 // A split window in the grid: the top pane starts at its own first row and scrolls on its own under the wheel, the
@@ -75,6 +75,33 @@ describe("a split window in the grid", () => {
 
 		expect(past.frozenFirst).toBe(41)
 		expect(past.first).toBe(30)
+	})
+
+	it("drags within the top pane without scrolling the bottom one, which a drag from it scrolls to its start", async () => {
+		const grid = await mountGrid({ bytes: SPLIT })
+		const rows = view(grid).rows
+		const at = (y: number, x = 200) => ({ clientX: x, clientY: y })
+		const frames = async (count: number): Promise<void> => {
+			for (let k = 0; k < count; k++)
+				await act(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+		}
+
+		pointer(grid.scroller, "pointerdown", at(rows.header + 10))
+		pointer(grid.scroller, "pointermove", { ...at(rows.header + 50), buttons: 1 })
+		await frames(4)
+		pointer(grid.scroller, "pointerup", at(rows.header + 50))
+
+		expect(grid.model.getSnapshot().selection.ranges).toEqual([expect.objectContaining({ startRow: 0, endRow: 2 })])
+		expect(view(grid).rows.first).toBe(30)
+
+		pointer(grid.scroller, "pointerdown", at(rows.header + rows.frozenSize + 10))
+		pointer(grid.scroller, "pointermove", { ...at(rows.header + 50), buttons: 1 })
+		await frames(60)
+		pointer(grid.scroller, "pointerup", at(rows.header + 50))
+
+		expect(view(grid).rows.scroll).toBe(0)
+		// The top pane's row under the pointer.
+		expect(grid.model.getSnapshot().selection.ranges).toEqual([expect.objectContaining({ startRow: 2, endRow: 30 })])
 	})
 
 	it("joins the panes again when the split goes, the sheet going on from the bottom pane", async () => {

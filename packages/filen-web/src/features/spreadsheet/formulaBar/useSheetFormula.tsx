@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react"
 import {
 	acceptSuggestion,
+	expandToMerges,
 	formulaContext,
 	functionSuggestions,
 	highlightedReferences,
@@ -227,8 +228,8 @@ export function useSheetFormula({
 		}
 	})
 
-	// Puts the reference to the cells from `anchor` to `focus` at `at` in the entry (over `base`, a reference pointed a
-	// moment ago, when given) and keeps it as the pointed one.
+	// Puts the reference to the cells from `anchor` to `focus` (more than one: grown to the merges they cut) at `at` in the
+	// entry (over `base`, a reference pointed a moment ago, when given) and keeps it as the pointed one.
 	function putReference(
 		anchor: GridPoint,
 		focus: GridPoint,
@@ -237,8 +238,10 @@ export function useSheetFormula({
 		sheet: string | null,
 		fallback: string
 	): { text: string; caret: number } {
-		const range = spanOf(anchor, focus)
-		const single = range.startRow === range.endRow && range.startCol === range.endCol
+		const layout = model.getSnapshot().layout
+		const single = anchor.row === focus.row && anchor.col === focus.col
+		const span = spanOf(anchor, focus)
+		const range = single || layout === null ? span : expandToMerges(span, model.merges(layout))
 		const reference = pointedReference(
 			{
 				kind: "cell",

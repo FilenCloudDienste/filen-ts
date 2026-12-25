@@ -11,7 +11,8 @@ import {
 	type MouseEvent,
 	type PointerEvent,
 	type ReactNode,
-	type Ref
+	type Ref,
+	type RefObject
 } from "react"
 import { flushSync } from "react-dom"
 import { isTypedCharacter } from "../../core/sheet/grid/navigation"
@@ -24,6 +25,8 @@ import {
 	type SheetAxis,
 	type SheetCommand,
 	type SheetFormatPatch,
+	type SheetId,
+	type SheetLayout,
 	type SheetRange
 } from "../../core/sheet/protocol"
 import type { FillDirection } from "../../core/sheet/fill/fill"
@@ -44,6 +47,7 @@ import {
 	type CellSpot,
 	type DragDrop
 } from "./cellDrag"
+import { dragEdge, dragOvershoot, startsScrolled, type DragStart } from "./dragScroll"
 import type { SheetMoveCommand } from "../../core/sheet/move/plan"
 import { isImeKeydown } from "@filen/shared/keymap"
 import {
@@ -66,8 +70,17 @@ import {
 	type SheetGridExtension
 } from "./layers"
 import { fillDownTo, fillHandleShown, fillLeft, fillTarget, sameRange } from "./fill"
-import { TEXT_KINDS, canEditSnapshot, celllessSheet, type GridResizeDraft, type SheetGridModel, type SheetGridSizes } from "./model"
-import { keyMove, stepFrom } from "./navigation"
+import {
+	TEXT_KINDS,
+	canEditSnapshot,
+	celllessSheet,
+	type GridAxes,
+	type GridEditing,
+	type GridResizeDraft,
+	type SheetGridModel,
+	type SheetGridSizes
+} from "./model"
+import { keyMove, mergeAt, stepFrom, type GridKey, type GridKeyMove } from "./navigation"
 import { sheetFaces } from "./paint/faces"
 import { GridRenderer, type GridHit } from "./renderer"
 import {
@@ -84,6 +97,7 @@ import {
 } from "./selection"
 import { settled } from "./settled"
 import { entryInput, entryText } from "./tiles"
+import type { GridView } from "./view"
 import {
 	DOUBLE_TAP_MS,
 	LONG_PRESS_MS,
@@ -193,7 +207,11 @@ export interface SheetGridProps {
 interface Drag {
 	readonly pointerId: number
 	readonly kind: "cells" | "rows" | "cols"
+	// The press kept the ranges selected before it (Ctrl added one, Shift extended the last).
 	readonly add: boolean
+	readonly from: DragStart
+	// The cell the pointer reached.
+	at: GridPoint
 }
 
 interface Resize {
@@ -212,6 +230,7 @@ interface Resize {
 interface FillDrag {
 	readonly pointerId: number
 	readonly source: SheetRange
+	readonly from: DragStart
 	target: SheetRange
 	at: GridPoint
 }
@@ -231,6 +250,7 @@ interface CellDrag {
 	readonly pointerId: number
 	readonly source: SheetRange
 	readonly grab: GridPoint
+	readonly from: DragStart
 	at: GridPoint
 	cell: SheetRange
 	spot: CellSpot | null
@@ -243,7 +263,25 @@ interface CellDrag {
 interface HandleDrag {
 	readonly pointerId: number
 	readonly range: SheetRange
+	readonly from: DragStart
 	at: GridPoint
+}
+
+// A copy, cut or paste that waited: a paste with what its clipboard held.
+interface HeldClipboard {
+	readonly clipboard: string
+	readonly text: string
+	readonly html: string
+}
+
+// A selection on its way (Ctrl+arrow, Ctrl+A): asked of the session on `sheet` with the user's selection moves counted
+// (`moves`). The keys pressed before the answer (and the clipboard events of some) wait in `keys` and act on what it
+// selects. `keepsActive`: it moves no active cell.
+interface Jump {
+	readonly sheet: SheetId
+	readonly moves: number
+	readonly keepsActive: boolean
+	readonly keys: (KeyboardEventInit | HeldClipboard)[]
 }
 
 // An insert's spot before the pointer has crossed a cell: the gridline above it.
@@ -294,8 +332,103 @@ const CELLLESS_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
 	"goTo"
 ])
 
+const WHOLE_SHEET: SheetRange = { startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }
+
 // Cells a move on a protected sheet passes over looking for one it may select.
 const MAX_PROTECTED_STEPS = 1024
+
+// The keys beside shortcuts and characters that wait for a selection on its way, and how many wait (a key held down
+// repeats).
+const HELD_KEYS: ReadonlySet<string> = new Set([
+	"ArrowUp",
+	"ArrowDown",
+	"ArrowLeft",
+	"ArrowRight",
+	"Home",
+	"End",
+	"PageUp",
+	"PageDown",
+	"Tab",
+	"Enter",
+	"Backspace",
+	"Delete",
+	"F2"
+])
+const MAX_HELD_KEYS = 256
+
+// The shortcuts that do not wait for it: the workbook's and the view's, and those that take focus elsewhere, where the
+// keys after them belong (the grid's blur drops what waits).
+const UNHELD_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
+	"find",
+	"findNext",
+	"findPrevious",
+	"replace",
+	"goTo",
+	"nextPane",
+	"previousPane",
+	"selectObject",
+	"nextSheet",
+	"previousSheet",
+	"newSheet",
+	"renameSheet",
+	"deleteSheet",
+	"duplicateSheet",
+	"moveSheetLeft",
+	"moveSheetRight",
+	"hideSheet",
+	"unhideSheet",
+	"protectSheet",
+	"save",
+	"saveAs",
+	"print",
+	"exportCsv",
+	"exportPdf",
+	"zoomIn",
+	"zoomOut",
+	"zoomReset"
+])
+
+// The app's shortcuts that change the selected cells and leave focus on them. After any other the app took, the keys
+// that waited behind it are dropped: they may be meant for a dialog, which takes focus later than its shortcut.
+const IN_PLACE_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>([
+	"fontGrow",
+	"fontShrink",
+	"wrap",
+	"alignLeft",
+	"alignCenter",
+	"alignRight",
+	"indentDecrease",
+	"indentIncrease",
+	"decimalsIncrease",
+	"decimalsDecrease",
+	"clearFormats",
+	"clearAll",
+	"borderOutline",
+	"borderNone",
+	"hideRows",
+	"hideColumns",
+	"unhideRows",
+	"unhideColumns"
+])
+
+// The grid's own on whole rows and columns, the app's dialog on cells.
+const ASKING_SHORTCUTS: ReadonlySet<SheetShortcut> = new Set<SheetShortcut>(["insertCells", "deleteCells"])
+
+const CLIPBOARD_EVENTS = ["copy", "cut", "paste"] as const
+
+// The selection on its way, unless the user moved the selection or the sheet otherwise since it was asked for: then it
+// is dropped with the keys that waited.
+function jumpUnderWay(jump: RefObject<Jump | null>, grid: SheetGridModel): Jump | null {
+	const waiting = jump.current
+
+	if (waiting === null) return null
+
+	if (grid.getSnapshot().sheet === waiting.sheet && grid.selectionMoves() === waiting.moves) return waiting
+
+	jump.current = null
+
+	return null
+}
 
 function defaultDescription(name: string, text: string): string {
 	return text === "" ? name : `${name} ${text}`
@@ -329,6 +462,8 @@ interface CellEditorProps {
 function inRange(range: SheetRange, row: number, col: number): boolean {
 	return row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol
 }
+
+type SelectMove = Extract<GridKeyMove, { readonly kind: "select" }>
 
 // Whether a range holds the whole column (row) `index`.
 function holdsWhole(range: SheetRange, axis: SheetAxis, index: number): boolean {
@@ -519,12 +654,14 @@ export function SheetGrid({
 	const handleDragRef = useRef<HandleDrag | null>(null)
 	const sinkRef = useRef<HTMLInputElement>(null)
 	const autoscrollRef = useRef<{ frame: number; x: number; y: number } | null>(null)
+	const jumpRef = useRef<Jump | null>(null)
 	// The Format Painter is on; the frames' handle placing reads it.
 	const paintingRef = useRef(painting)
-	// A press an extension took, and the cell its pointer was last on.
-	const takenRef = useRef<{ pointerId: number; drag: SheetCellDrag; row: number; col: number } | null>(null)
-	// The cell a mouse or pen hovers (for the extensions' "hover"), or null off the cells.
-	const hoverRef = useRef<GridPoint | null>(null)
+	// A press an extension took, the cell it was told, and the one its pointer was last on.
+	const takenRef = useRef<{ pointerId: number; drag: SheetCellDrag; pressed: GridPoint; at: GridPoint } | null>(null)
+	// The cell a mouse or pen hovers and the one the extensions' "hover" was told (its merge's first), or null off the
+	// cells.
+	const hoverRef = useRef<{ row: number; col: number; told: GridPoint } | null>(null)
 	const parts = extensionParts(extensions)
 	const ids = useId()
 	const activeId = `${ids}-active`
@@ -666,10 +803,51 @@ export function SheetGrid({
 		[]
 	)
 
+	// Copy, cut and paste act on the selection too, but as events of their own: they wait with the keys. Taken on the way
+	// down, before the app's listener on the document; Firefox sends them to the body.
+	useEffect(() => {
+		function holdClipboard(event: ClipboardEvent): void {
+			const waiting = document.activeElement === scrollerRef.current ? jumpUnderWay(jumpRef, grid) : null
+
+			if (waiting === null) return
+
+			event.preventDefault()
+			event.stopPropagation()
+
+			if (waiting.keys.length < MAX_HELD_KEYS)
+				waiting.keys.push({
+					clipboard: event.type,
+					text: event.clipboardData?.getData("text/plain") ?? "",
+					html: event.clipboardData?.getData("text/html") ?? ""
+				})
+		}
+
+		for (const type of CLIPBOARD_EVENTS) document.addEventListener(type, holdClipboard, true)
+
+		return () => {
+			for (const type of CLIPBOARD_EVENTS) document.removeEventListener(type, holdClipboard, true)
+		}
+	}, [grid])
+
 	function merges(): readonly SheetRange[] {
 		const current = grid.getSnapshot().layout
 
 		return current === null ? [] : grid.merges(current)
+	}
+
+	// The cell a pointer's cell stands for: the first of its merge, which holds what the merge shows.
+	function cellAt(row: number, col: number): GridPoint {
+		const merge = mergeAt(merges(), row, col)
+
+		return merge === undefined ? { row, col } : { row: merge.startRow, col: merge.startCol }
+	}
+
+	// The cell a selection (or an extension's drag) from `anchor` runs to: the pointer's own, so a key goes on from
+	// there, save in the anchor's merge, which is one cell.
+	function focusAt(anchor: GridPoint, point: GridPoint): GridPoint {
+		const merge = mergeAt(merges(), anchor.row, anchor.col)
+
+		return merge !== undefined && inRange(merge, point.row, point.col) ? anchor : point
 	}
 
 	function focusGrid(): void {
@@ -678,8 +856,13 @@ export function SheetGrid({
 
 	// A selection the user made: none on a cell sheet protection keeps from being selected.
 	// `tabFrom`: the move is a Tab from that cell (Enter after a run of them goes back to the column it began in).
-	function select(next: GridSelection, reveal: GridPoint | null, tabFrom?: GridPoint): void {
-		if (grid.choose(next, tabFrom) && reveal !== null) renderer.reveal(reveal)
+	// Answers whether it was taken.
+	function select(next: GridSelection, reveal: GridPoint | null, tabFrom?: GridPoint): boolean {
+		const taken = grid.choose(next, tabFrom)
+
+		if (taken && reveal !== null) renderer.reveal(reveal)
+
+		return taken
 	}
 
 	// The active cell for a click on a column (row) header: the first row (column) on screen.
@@ -698,14 +881,15 @@ export function SheetGrid({
 		return onSelectEnd?.() === true
 	}
 
-	function selectHit(hit: GridHit, shift: boolean, add: boolean): Drag["kind"] | null {
+	// Selects what a press is on: what a drag from there extends, "all" for the corner; null when nothing was selected.
+	function selectHit(hit: GridHit, shift: boolean, add: boolean): Drag["kind"] | "all" | null {
 		const current = grid.getSnapshot().selection
 		// Shift extends the last range and keeps the others.
 		const earlier = current.ranges.length > 1 ? { ...current, ranges: current.ranges.slice(0, -1) } : null
 
 		switch (hit.kind) {
 			case "corner":
-				select(
+				return select(
 					{
 						active: { row: 0, col: 0 },
 						anchor: { row: 0, col: 0 },
@@ -714,26 +898,31 @@ export function SheetGrid({
 					},
 					null
 				)
+					? "all"
+					: null
+			case "colHeader": {
+				const next = shift
+					? axisSelection("cols", current.anchor.col, hit.col, current.active, earlier)
+					: axisSelection("cols", hit.col, hit.col, headerActive("cols", hit.col), add ? current : null)
 
-				return null
-			case "colHeader":
-				if (shift) select(axisSelection("cols", current.anchor.col, hit.col, current.active, earlier), null)
-				else select(axisSelection("cols", hit.col, hit.col, headerActive("cols", hit.col), add ? current : null), null)
+				return select(next, null) ? "cols" : null
+			}
+			case "rowHeader": {
+				const next = shift
+					? axisSelection("rows", current.anchor.row, hit.row, current.active, earlier)
+					: axisSelection("rows", hit.row, hit.row, headerActive("rows", hit.row), add ? current : null)
 
-				return "cols"
-			case "rowHeader":
-				if (shift) select(axisSelection("rows", current.anchor.row, hit.row, current.active, earlier), null)
-				else select(axisSelection("rows", hit.row, hit.row, headerActive("rows", hit.row), add ? current : null), null)
-
-				return "rows"
+				return select(next, null) ? "rows" : null
+			}
 			case "cell": {
-				const point = { row: hit.row, col: hit.col }
+				const point = cellAt(hit.row, hit.col)
+				const next = shift
+					? extendSelection(current, focusAt(current.anchor, { row: hit.row, col: hit.col }), merges())
+					: add
+						? addSelection(current, point, merges())
+						: cellSelection(point, merges())
 
-				if (shift) select(extendSelection(current, point, merges()), null)
-				else if (add) select(addSelection(current, point, merges()), null)
-				else select(cellSelection(point, merges()), null)
-
-				return "cells"
+				return select(next, null) ? "cells" : null
 			}
 			case "outline":
 				return null
@@ -884,13 +1073,19 @@ export function SheetGrid({
 
 	function extendDrag(drag: Drag, row: number | null, col: number | null): void {
 		const current = grid.getSnapshot().selection
-		const focus = { row: row ?? current.focus.row, col: col ?? current.focus.col }
 
 		if (drag.kind === "cells") {
+			drag.at = { row: row ?? drag.at.row, col: col ?? drag.at.col }
+
+			const focus = focusAt(current.anchor, drag.at)
+
 			if (focus.row !== current.focus.row || focus.col !== current.focus.col) grid.select(extendSelection(current, focus, merges()))
 		} else {
 			const kind = drag.kind
-			const index = kind === "cols" ? focus.col : focus.row
+			const index = kind === "cols" ? col : row
+
+			if (index === null || index === (kind === "cols" ? current.focus.col : current.focus.row)) return
+
 			const start = kind === "cols" ? current.anchor.col : current.anchor.row
 			const previous = drag.add ? { ...current, ranges: current.ranges.slice(0, -1) } : null
 
@@ -940,7 +1135,10 @@ export function SheetGrid({
 
 		if (source === null || local === null) return null
 
-		return onBorder(renderer.laidRects(source), renderer.layoutX(local.x), local.y, BORDER_SLOP) ? source : null
+		// Thinner on a grid zoomed out, whose cells are smaller.
+		const slop = Math.max(1, BORDER_SLOP * Math.min(1, renderer.zoomPercent() / 100))
+
+		return onBorder(renderer.laidRects(source), renderer.layoutX(local.x), local.y, slop) ? source : null
 	}
 
 	function cellOf(point: GridPoint): SheetRange {
@@ -956,54 +1154,6 @@ export function SheetGrid({
 			sameDrop(drag.source, drag.drop, drag.copy) ? null : { range: dropRange(drag.source, drag.drop.to), insert: drag.drop.insert }
 		)
 		setCursor(drag.copy ? "copy" : "move")
-	}
-
-	function startCellDrag(pointerId: number, source: SheetRange, at: GridPoint, keys: { copy: boolean; insert: boolean }): void {
-		// The cell grabbed is the block's own: a pointer just outside its outline grabs the cell inside it.
-		const grab = {
-			row: Math.max(source.startRow, Math.min(source.endRow, at.row)),
-			col: Math.max(source.startCol, Math.min(source.endCol, at.col))
-		}
-		const drag: CellDrag = {
-			pointerId,
-			source,
-			grab,
-			at: grab,
-			cell: cellOf(grab),
-			spot: null,
-			copy: keys.copy,
-			insert: keys.insert,
-			drop: { to: { row: source.startRow, col: source.startCol }, insert: null }
-		}
-
-		cellDragRef.current = drag
-		previewCellDrag(drag)
-	}
-
-	function moveCellDrag(drag: CellDrag, clientX: number, clientY: number, keys: { copy: boolean; insert: boolean }): void {
-		const hit = renderer.hit(clientX, clientY, 0)
-
-		drag.copy = keys.copy
-		drag.insert = keys.insert
-
-		if (hit?.kind === "cell") {
-			const point = { row: hit.row, col: hit.col }
-			const box = renderer.laidCellBox(point)
-			const local = renderer.local(clientX, clientY)
-
-			drag.at = point
-			drag.cell = cellOf(point)
-
-			if (box !== null && local !== null) drag.spot = cellSpot(box, renderer.layoutX(local.x), local.y)
-		} else if (hit?.kind === "colHeader") {
-			drag.at = { row: drag.at.row, col: hit.col }
-			drag.cell = cellOf(drag.at)
-		} else if (hit?.kind === "rowHeader") {
-			drag.at = { row: hit.row, col: drag.at.col }
-			drag.cell = cellOf(drag.at)
-		}
-
-		previewCellDrag(drag)
 	}
 
 	function releasePanGuard(): void {
@@ -1093,18 +1243,51 @@ export function SheetGrid({
 		return true
 	}
 
-	// While a selection drag is past the grid's edge, scroll towards it and extend to the cell at the edge.
-	function autoscroll(x: number, y: number): void {
+	// Where a drag begins: on the cell at `row` and `col`, with its pointer there.
+	function dragStart(clientX: number, clientY: number, row: number, col: number): DragStart {
 		const view = renderer.currentView()
+		const local = renderer.local(clientX, clientY)
 
-		if (view === null) return
+		if (view === null || local === null) return { rows: true, cols: true }
 
-		const left = view.cols.header + view.cols.frozenSize
-		const top = view.rows.header + view.rows.frozenSize
-		const dx = x < left ? x - left : x > view.width ? x - view.width : 0
-		const dy = y < top ? y - top : y > view.height ? y - view.height : 0
+		return { rows: startsScrolled(view.rows, local.y, row), cols: startsScrolled(view.cols, renderer.layoutX(local.x), col) }
+	}
 
-		if (dx === 0 && dy === 0) {
+	// The drag under way reaching `row` and `col` (null: where it is on that axis).
+	function dragReach(row: number | null, col: number | null): void {
+		if (row === null && col === null) return
+
+		const drag = dragRef.current
+		const fill = fillRef.current
+		const handleDrag = handleDragRef.current
+		const cellDrag = cellDragRef.current
+
+		if (drag !== null) extendDrag(drag, row, col)
+		else if (fill !== null) moveFill(fill, { row: row ?? fill.at.row, col: col ?? fill.at.col })
+		else if (handleDrag !== null) moveStartHandle(handleDrag, { row: row ?? handleDrag.at.row, col: col ?? handleDrag.at.col })
+		else if (cellDrag !== null) {
+			cellDrag.at = { row: row ?? cellDrag.at.row, col: col ?? cellDrag.at.col }
+			cellDrag.cell = cellOf(cellDrag.at)
+			previewCellDrag(cellDrag)
+		}
+	}
+
+	// How far past the scrolled part a drag's pointer at (x, y), as laid out, is; a header drag scrolls along its axis
+	// alone.
+	function dragPull(view: GridView, x: number, y: number, from: DragStart): { x: number; y: number } {
+		const kind = dragRef.current?.kind
+
+		return {
+			x: kind === "rows" ? 0 : dragOvershoot(view.cols, x, from.cols),
+			y: kind === "cols" ? 0 : dragOvershoot(view.rows, y, from.rows)
+		}
+	}
+
+	// While a drag's pointer is past the scrolled part's edge, scroll towards it and extend to the cell at the edge.
+	function autoscroll(view: GridView, x: number, y: number, from: DragStart): void {
+		const pull = dragPull(view, x, y, from)
+
+		if (pull.x === 0 && pull.y === 0) {
 			stopAutoscroll()
 
 			return
@@ -1119,40 +1302,98 @@ export function SheetGrid({
 
 		const tick = (): void => {
 			const state = autoscrollRef.current
-			const drag = dragRef.current
-			const fill = fillRef.current
 			const now = renderer.currentView()
 
-			const handleDrag = handleDragRef.current
-			const cellDrag = cellDragRef.current
+			if (state === null || now === null) return
 
-			if (state === null || (drag === null && fill === null && handleDrag === null && cellDrag === null) || now === null) return
+			const step = dragPull(now, state.x, state.y, from)
 
-			const ddx = state.x < left ? state.x - left : state.x > now.width ? state.x - now.width : 0
-			const ddy = state.y < top ? state.y - top : state.y > now.height ? state.y - now.height : 0
+			if (step.x === 0 && step.y === 0) {
+				autoscrollRef.current = null
 
-			renderer.scrollBy(drag?.kind === "rows" ? 0 : ddx * AUTOSCROLL_RATE, drag?.kind === "cols" ? 0 : ddy * AUTOSCROLL_RATE)
+				return
+			}
+
+			renderer.scrollBy(step.x * AUTOSCROLL_RATE, step.y * AUTOSCROLL_RATE)
 
 			const edge = renderer.currentView()
 
-			if (edge !== null) {
-				const row = ddy < 0 ? edge.rows.first : ddy > 0 ? edge.rows.last : null
-				const col = ddx < 0 ? edge.cols.first : ddx > 0 ? edge.cols.last : null
-
-				if (drag !== null) extendDrag(drag, row, col)
-				else if (fill !== null) moveFill(fill, { row: row ?? fill.at.row, col: col ?? fill.at.col })
-				else if (handleDrag !== null) moveStartHandle(handleDrag, { row: row ?? handleDrag.at.row, col: col ?? handleDrag.at.col })
-				else if (cellDrag !== null && (row !== null || col !== null)) {
-					cellDrag.at = { row: row ?? cellDrag.at.row, col: col ?? cellDrag.at.col }
-					cellDrag.cell = cellOf(cellDrag.at)
-					previewCellDrag(cellDrag)
-				}
-			}
+			if (edge !== null) dragReach(dragEdge(edge.rows, state.y, from.rows), dragEdge(edge.cols, state.x, from.cols))
 
 			state.frame = requestAnimationFrame(tick)
 		}
 
 		autoscrollRef.current = { frame: requestAnimationFrame(tick), x, y }
+	}
+
+	// A drag's pointer: what it is on, and the row and column the drag reaches there (null: none on that axis), the
+	// grid scrolling towards one past its edge.
+	function dragPoint(clientX: number, clientY: number, from: DragStart): { hit: GridHit | null; row: number | null; col: number | null } {
+		const view = renderer.currentView()
+		const local = renderer.local(clientX, clientY)
+		const hit = renderer.hit(clientX, clientY, 0)
+		let row = hit?.kind === "cell" || hit?.kind === "rowHeader" ? hit.row : null
+		let col = hit?.kind === "cell" || hit?.kind === "colHeader" ? hit.col : null
+
+		if (view !== null && local !== null) {
+			const x = renderer.layoutX(local.x)
+
+			autoscroll(view, x, local.y, from)
+			row = dragEdge(view.rows, local.y, from.rows) ?? row
+			col = dragEdge(view.cols, x, from.cols) ?? col
+		}
+
+		return { hit, row, col }
+	}
+
+	function startCellDrag(
+		pointerId: number,
+		source: SheetRange,
+		at: GridPoint,
+		pointer: { readonly x: number; readonly y: number },
+		keys: { copy: boolean; insert: boolean }
+	): void {
+		// The cell grabbed is the block's own: a pointer just outside its outline grabs the cell inside it.
+		const grab = {
+			row: Math.max(source.startRow, Math.min(source.endRow, at.row)),
+			col: Math.max(source.startCol, Math.min(source.endCol, at.col))
+		}
+		const drag: CellDrag = {
+			pointerId,
+			source,
+			grab,
+			from: dragStart(pointer.x, pointer.y, grab.row, grab.col),
+			at: grab,
+			cell: cellOf(grab),
+			spot: null,
+			copy: keys.copy,
+			insert: keys.insert,
+			drop: { to: { row: source.startRow, col: source.startCol }, insert: null }
+		}
+
+		cellDragRef.current = drag
+		previewCellDrag(drag)
+	}
+
+	function moveCellDrag(drag: CellDrag, clientX: number, clientY: number, keys: { copy: boolean; insert: boolean }): void {
+		const { hit, row, col } = dragPoint(clientX, clientY, drag.from)
+
+		drag.copy = keys.copy
+		drag.insert = keys.insert
+
+		if (row !== null || col !== null) {
+			drag.at = { row: row ?? drag.at.row, col: col ?? drag.at.col }
+			drag.cell = cellOf(drag.at)
+		}
+
+		if (hit?.kind === "cell") {
+			const box = renderer.laidCellBox({ row: hit.row, col: hit.col })
+			const local = renderer.local(clientX, clientY)
+
+			if (box !== null && local !== null) drag.spot = cellSpot(box, renderer.layoutX(local.x), local.y)
+		}
+
+		previewCellDrag(drag)
 	}
 
 	// --- The fill handle (fill.ts) ---
@@ -1168,7 +1409,7 @@ export function SheetGrid({
 		return undefined
 	}
 
-	function cellDown(event: PointerEvent<HTMLDivElement>, row: number, col: number): SheetCellPointerResult {
+	function cellDown(event: PointerEvent<HTMLDivElement>, { row, col }: GridPoint): SheetCellPointerResult {
 		if (parts.pointers.length === 0) return undefined
 
 		return askPointer({
@@ -1202,8 +1443,14 @@ export function SheetGrid({
 
 		if (last !== null && last.row === hit.row && last.col === hit.col) return
 
-		hoverRef.current = { row: hit.row, col: hit.col }
-		askPointer({ kind: "hover", row: hit.row, col: hit.col, clientX: event.clientX, clientY: event.clientY })
+		const told = cellAt(hit.row, hit.col)
+
+		hoverRef.current = { row: hit.row, col: hit.col, told }
+
+		// Another cell of the same merge.
+		if (last !== null && last.told.row === told.row && last.told.col === told.col) return
+
+		askPointer({ kind: "hover", ...told, clientX: event.clientX, clientY: event.clientY })
 	}
 
 	function handlePointerLeave(): void {
@@ -1250,6 +1497,16 @@ export function SheetGrid({
 		placeStartHandle()
 	}
 
+	// Opens the active cell's entry from a key or a control's press, and scrolls to the cell. Not every entry does: one the
+	// app opens (its formula bar, as it takes focus) leaves the grid where it is.
+	function openEntry(text: string | null, mode: GridEditing["mode"]): boolean {
+		const opened = grid.startEditing(text, mode)
+
+		if (opened) renderer.reveal(grid.getSnapshot().selection.active)
+
+		return opened
+	}
+
 	// Opens the active cell's entry for a finger. The hidden input takes focus first, inside the press, so the soft
 	// keyboard comes up however the entry's own field appears; the entry's field then takes focus from it, which
 	// keeps the keyboard up.
@@ -1262,7 +1519,7 @@ export function SheetGrid({
 		let started = false
 
 		flushSync(() => {
-			started = grid.startEditing(null, "edit")
+			started = openEntry(null, "edit")
 		})
 
 		if (!started) focusGrid()
@@ -1348,8 +1605,9 @@ export function SheetGrid({
 	// asks for the menu, any other selects.
 	function touchTap(event: PointerEvent<HTMLDivElement>): void {
 		const hit = renderer.hit(event.clientX, event.clientY, 0)
+		const cell = hit?.kind === "cell" ? cellAt(hit.row, hit.col) : null
 		// A tap is a touch's press: an extension may take it (a drag ends where it began).
-		const tapTaken = hit?.kind === "cell" && (!painting || entryPressRef.current) ? cellDown(event, hit.row, hit.col) : undefined
+		const tapTaken = cell !== null && (!painting || entryPressRef.current) ? cellDown(event, cell) : undefined
 
 		if (tapTaken !== undefined && tapTaken !== false) {
 			if (tapTaken !== true) tapTaken.end(true)
@@ -1359,25 +1617,37 @@ export function SheetGrid({
 
 		if (hit === null || grid.cellless()) return
 
-		if (hit.kind !== "cell") {
+		const { sheet: shownSheet, editing: open } = grid.getSnapshot()
+
+		// An entry pointing at this sheet from another ends, and its own is shown again, as for a mouse press.
+		if (open !== null && open.sheet !== shownSheet) {
 			lastTapRef.current = null
 			focusGrid()
-			selectHit(hit, false, false)
-			touched()
-			onTouchMenu?.(false)
-			selectEnd()
 
 			return
 		}
 
-		const cell = { row: hit.row, col: hit.col }
+		if (cell === null) {
+			lastTapRef.current = null
+			focusGrid()
+
+			const selected = selectHit(hit, false, false)
+
+			touched()
+			onTouchMenu?.(false)
+
+			if (selected !== null) selectEnd()
+
+			return
+		}
+
 		const tap: TouchTap = { x: event.clientX, y: event.clientY, time: event.timeStamp, cell }
 
 		if (isDoubleTap(lastTapRef.current, tap)) {
 			lastTapRef.current = null
 			touched()
 
-			if (onCellActivate?.(cell) !== true) editByTouch()
+			if (onCellActivate?.(cell) !== true && grid.selectable(shownSheet, cell)) editByTouch()
 
 			return
 		}
@@ -1400,10 +1670,13 @@ export function SheetGrid({
 		}
 
 		focusGrid()
-		selectHit(hit, false, false)
+
+		const selected = selectHit(hit, false, false)
+
 		touched()
 		onTouchMenu?.(false)
-		selectEnd()
+
+		if (selected !== null) selectEnd()
 	}
 
 	// --- The touch start handle: dragged, the selection runs from its end corner to the finger ---
@@ -1414,6 +1687,7 @@ export function SheetGrid({
 		if (event.button !== 0 || range === null) return
 
 		entryPressRef.current = grid.getSnapshot().editing !== null
+		jumpRef.current = null
 		event.preventDefault()
 		event.stopPropagation()
 
@@ -1422,7 +1696,12 @@ export function SheetGrid({
 		cancelMenuTimer()
 		onTouchMenu?.(false)
 		focusGrid()
-		handleDragRef.current = { pointerId: event.pointerId, range, at: { row: range.startRow, col: range.startCol } }
+		handleDragRef.current = {
+			pointerId: event.pointerId,
+			range,
+			from: dragStart(event.clientX, event.clientY, range.startRow, range.startCol),
+			at: { row: range.startRow, col: range.startCol }
+		}
 		setHeldPhrase(selectionPhrase(grid.getSnapshot().selection, describeSelection))
 	}
 
@@ -1431,13 +1710,9 @@ export function SheetGrid({
 
 		if (drag === null || drag.pointerId !== event.pointerId) return
 
-		const local = renderer.local(event.clientX, event.clientY)
+		const { row, col } = dragPoint(event.clientX, event.clientY, drag.from)
 
-		if (local !== null) autoscroll(renderer.layoutX(local.x), local.y)
-
-		const hit = renderer.hit(event.clientX, event.clientY, 0)
-
-		if (hit?.kind === "cell") moveStartHandle(drag, { row: hit.row, col: hit.col })
+		dragReach(row, col)
 	}
 
 	function handleStartEnd(event: PointerEvent<HTMLDivElement>, commit: boolean): void {
@@ -1451,18 +1726,27 @@ export function SheetGrid({
 		if (commit && !selectEnd()) onTouchMenu?.(true)
 	}
 
+	// The press that opens the context menu: the right button, or Control+click with a Mac's mouse.
+	function isSecondaryPress(event: PointerEvent<HTMLDivElement>): boolean {
+		return event.button === 2 || (onMac && event.ctrlKey && event.pointerType === "mouse")
+	}
+
 	function handlePointerDown(event: PointerEvent<HTMLDivElement>): void {
 		if (event.button !== 0 && event.button !== 2) return
 
+		const secondary = isSecondaryPress(event)
+
 		lastPointerRef.current = event.pointerType
 		entryPressRef.current = grid.getSnapshot().editing !== null
+		// A press goes on from the selection shown: one on its way, and the keys waiting for it, are dropped.
+		jumpRef.current = null
 
 		const hit = renderer.hit(event.clientX, event.clientY, EDGE_SLOP)
 
 		if (hit === null) return
 
 		if (hit.kind === "outline") {
-			if (event.button === 0) {
+			if (!secondary) {
 				event.preventDefault()
 				outlineEdit(hit)
 			}
@@ -1480,7 +1764,7 @@ export function SheetGrid({
 
 		// A right-click acts on the selection it lands in, or on the cell it lands on. On a header it acts on that whole
 		// column (row) unless one selected already, as Excel selects it: a cell of it selected is not enough.
-		if (event.button === 2) {
+		if (secondary) {
 			if (hit.kind === "corner" || grid.cellless()) return
 
 			const ranges = grid.getSnapshot().selection.ranges
@@ -1504,13 +1788,14 @@ export function SheetGrid({
 		}
 
 		// An extension's press: nothing is selected, and an open entry keeps focus.
-		const taken = hit.kind === "cell" && (!painting || entryPressRef.current) ? cellDown(event, hit.row, hit.col) : undefined
+		const cell = hit.kind === "cell" ? cellAt(hit.row, hit.col) : null
+		const taken = cell !== null && (!painting || entryPressRef.current) ? cellDown(event, cell) : undefined
 
-		if (hit.kind === "cell" && taken !== undefined && taken !== false) {
+		if (cell !== null && taken !== undefined && taken !== false) {
 			event.preventDefault()
 
 			if (taken !== true) {
-				takenRef.current = { pointerId: event.pointerId, drag: taken, row: hit.row, col: hit.col }
+				takenRef.current = { pointerId: event.pointerId, drag: taken, pressed: cell, at: cell }
 				event.currentTarget.setPointerCapture(event.pointerId)
 			}
 
@@ -1523,7 +1808,13 @@ export function SheetGrid({
 		if (hit.kind === "cell" && border !== null) {
 			event.preventDefault()
 			focusGrid()
-			startCellDrag(event.pointerId, border, { row: hit.row, col: hit.col }, dragKeys(event, onMac))
+			startCellDrag(
+				event.pointerId,
+				border,
+				{ row: hit.row, col: hit.col },
+				{ x: event.clientX, y: event.clientY },
+				dragKeys(event, onMac)
+			)
 			event.currentTarget.setPointerCapture(event.pointerId)
 
 			return
@@ -1543,13 +1834,18 @@ export function SheetGrid({
 		const add = event.ctrlKey || event.metaKey
 		const kind = selectHit(hit, event.shiftKey, add)
 
-		if (kind !== null) {
-			dragRef.current = { pointerId: event.pointerId, kind, add }
+		// Select-all is made on the press: nothing is dragged.
+		if (kind === "all") selectEnd()
+		else if (kind !== null) {
+			const at = {
+				row: hit.kind === "cell" || hit.kind === "rowHeader" ? hit.row : 0,
+				col: hit.kind === "cell" || hit.kind === "colHeader" ? hit.col : 0
+			}
+			const from = dragStart(event.clientX, event.clientY, at.row, at.col)
+
+			dragRef.current = { pointerId: event.pointerId, kind, add: add || event.shiftKey, from, at }
 			setHeldPhrase(selectionPhrase(grid.getSnapshot().selection, describeSelection))
 			event.currentTarget.setPointerCapture(event.pointerId)
-		} else if (hit.kind === "corner") {
-			// Select-all is made on the press: nothing is dragged.
-			selectEnd()
 		}
 	}
 
@@ -1566,7 +1862,7 @@ export function SheetGrid({
 
 			if (source !== null && press.grab !== null) {
 				onTouchMenu?.(false)
-				startCellDrag(event.pointerId, source, press.grab, { copy: false, insert: false })
+				startCellDrag(event.pointerId, source, press.grab, press, { copy: false, insert: false })
 				event.currentTarget.setPointerCapture(event.pointerId)
 			}
 
@@ -1576,10 +1872,6 @@ export function SheetGrid({
 		const cellDrag = cellDragRef.current
 
 		if (cellDrag !== null && cellDrag.pointerId === event.pointerId) {
-			const local = renderer.local(event.clientX, event.clientY)
-
-			if (local !== null) autoscroll(renderer.layoutX(local.x), local.y)
-
 			// A finger has no keys: it moves.
 			moveCellDrag(
 				cellDrag,
@@ -1603,11 +1895,11 @@ export function SheetGrid({
 
 		if (taken !== null && taken.pointerId === event.pointerId) {
 			const hit = renderer.hit(event.clientX, event.clientY, 0)
+			const point = hit?.kind === "cell" ? focusAt(taken.pressed, { row: hit.row, col: hit.col }) : null
 
-			if (hit?.kind === "cell" && (hit.row !== taken.row || hit.col !== taken.col)) {
-				taken.row = hit.row
-				taken.col = hit.col
-				taken.drag.move({ row: hit.row, col: hit.col })
+			if (point !== null && (point.row !== taken.at.row || point.col !== taken.at.col)) {
+				taken.at = point
+				taken.drag.move(point)
 			}
 
 			return
@@ -1626,17 +1918,9 @@ export function SheetGrid({
 			return
 		}
 
-		const local = renderer.local(event.clientX, event.clientY)
+		const { row, col } = dragPoint(event.clientX, event.clientY, drag.from)
 
-		if (local !== null) autoscroll(renderer.layoutX(local.x), local.y)
-
-		const hit = renderer.hit(event.clientX, event.clientY, 0)
-
-		if (hit === null) return
-
-		if (hit.kind === "cell") extendDrag(drag, drag.kind === "cols" ? null : hit.row, drag.kind === "rows" ? null : hit.col)
-		else if (hit.kind === "colHeader" && drag.kind !== "rows") extendDrag(drag, null, hit.col)
-		else if (hit.kind === "rowHeader" && drag.kind !== "cols") extendDrag(drag, hit.row, null)
+		dragReach(row, col)
 	}
 
 	function hoverCursor(hit: GridHit | null, clientX: number, clientY: number): void {
@@ -1730,30 +2014,176 @@ export function SheetGrid({
 
 		if (hit.kind !== "cell" || grid.cellless()) return
 
-		const point = { row: hit.row, col: hit.col }
+		const point = cellAt(hit.row, hit.col)
 
 		if (onCellActivate?.(point) === true) return
 
-		grid.startEditing(null, "edit")
+		// The active cell's, which a press on the selection's border just outside it left as it was; none from a cell
+		// protection keeps from being selected.
+		if (grid.selectable(grid.getSnapshot().sheet, point)) grid.startEditing(null, "edit")
 	}
 
 	// --- Keys ---
 
+	// Applies a selection the session answers with, unless the user moved it or opened an entry meanwhile (one that
+	// `keepsActive` still goes under an entry opened in the active cell: Ctrl+Enter fills it). `ask` and `land` go on from
+	// the selection given. The keys pressed until then wait (holdKey), and are pressed on what it selects.
+	async function jump<T>(
+		ask: (sheet: SheetId, current: GridSelection) => Promise<T>,
+		keepsActive: boolean,
+		land: (to: T, sheet: SheetId, current: GridSelection) => void
+	): Promise<void> {
+		const { sheet } = grid.getSnapshot()
+		const own: Jump = { sheet, moves: grid.selectionMoves(), keepsActive, keys: [] }
+		let asked: GridSelection
+		let move: () => void
+
+		jumpRef.current = own
+
+		do {
+			const current = grid.getSnapshot().selection
+
+			asked = current
+			move = await ask(sheet, current).then(
+				to => () => land(to, sheet, current),
+				() => () => undefined
+			)
+
+			if (jumpUnderWay(jumpRef, grid) !== own) return
+
+			// The answer to an earlier command (a paste) may have brought another selection: asked again from there.
+		} while (grid.getSnapshot().selection !== asked)
+
+		const entered = grid.getSnapshot().editing !== null
+
+		jumpRef.current = null
+
+		if (entered && !keepsActive) return
+
+		// Rendered before the keys act: the app's shortcuts read the selection from their last render.
+		flushSync(move)
+
+		if (entered) return
+
+		for (const [at, held] of own.keys.entries()) {
+			const next = jumpRef.current as Jump | null
+
+			// One of the keys jumped again: the others wait for that answer.
+			if (next !== null) {
+				next.keys.push(...own.keys.slice(at))
+
+				return
+			}
+
+			if (!pressHeld(held)) return
+		}
+	}
+
+	// Whether a key waits for the selection on its way: any that acts on the selection.
+	function holdKey(event: KeyboardEvent<HTMLDivElement>): boolean {
+		const waiting = jumpUnderWay(jumpRef, grid)
+
+		if (waiting === null) return false
+
+		// An input method's key cannot wait, as it composes in the entry its default finds open: it goes in the cell that is
+		// active now, which the answer must then not leave.
+		if (isImeKeydown(event.nativeEvent) || event.key === "Dead") {
+			if (!waiting.keepsActive || waiting.keys.length > 0) jumpRef.current = null
+
+			return false
+		}
+
+		const shortcut = shortcutOf(event, onMac, bindings)
+
+		if (shortcut !== null && UNHELD_SHORTCUTS.has(shortcut)) return false
+
+		if (event.key === "Escape") {
+			if (waiting.keys.length === 0) return false
+
+			waiting.keys.length = 0
+		} else if (!HELD_KEYS.has(event.key) && !isTypedCharacter(event) && shortcut === null) return false
+		else if (waiting.keys.length < MAX_HELD_KEYS)
+			waiting.keys.push({
+				key: event.key,
+				code: event.code,
+				ctrlKey: event.ctrlKey,
+				metaKey: event.metaKey,
+				shiftKey: event.shiftKey,
+				altKey: event.altKey,
+				modifierAltGraph: event.getModifierState("AltGraph")
+			})
+
+		event.preventDefault()
+		event.stopPropagation()
+
+		return true
+	}
+
+	// Presses a key that waited: on the entry one before it opened, else on the grid. A script's key has no default, so
+	// what the entry leaves to the browser (typing, Backspace) is done here. False when the keys after it may not be
+	// the cells'.
+	function pressHeld(held: KeyboardEventInit | HeldClipboard): boolean {
+		const editor = rootRef.current?.querySelector<HTMLTextAreaElement>("textarea.fo-sheet-editor") ?? null
+
+		if ("clipboard" in held) {
+			if (editor === null) {
+				const clipboardData = new DataTransfer()
+				const event = new ClipboardEvent(held.clipboard, { bubbles: true, cancelable: true })
+
+				clipboardData.setData("text/plain", held.text)
+				clipboardData.setData("text/html", held.html)
+				// Not the constructor's: Firefox leaves out the data it is given.
+				Object.defineProperty(event, "clipboardData", { value: clipboardData })
+				scrollerRef.current?.dispatchEvent(event)
+			} else if (held.clipboard === "paste") {
+				editor.setRangeText(held.text, editor.selectionStart, editor.selectionEnd, "end")
+				flushSync(() => grid.setEditText(editor.value))
+			}
+
+			return true
+		}
+
+		const event = new KeyboardEvent("keydown", { ...held, bubbles: true, cancelable: true })
+
+		flushSync(() => {
+			;(editor ?? scrollerRef.current)?.dispatchEvent(event)
+		})
+
+		if (editor === null) {
+			const shortcut = event.defaultPrevented ? shortcutOf(event, onMac, bindings) : null
+
+			return shortcut === null || IN_PLACE_SHORTCUTS.has(shortcut) || !(APP_SHORTCUTS.has(shortcut) || ASKING_SHORTCUTS.has(shortcut))
+		}
+
+		if (event.defaultPrevented) return true
+
+		const { selectionStart: start, selectionEnd: end } = editor
+
+		if (isTypedCharacter(event)) editor.setRangeText(event.key, start, end, "end")
+		else if (event.key === "Backspace") {
+			const before = [...editor.value.slice(0, start)]
+
+			editor.setRangeText("", start === end ? start - (before.at(-1)?.length ?? 0) : start, end, "end")
+		} else return true
+
+		flushSync(() => grid.setEditText(editor.value))
+
+		return true
+	}
+
 	function navigate(direction: "up" | "down" | "left" | "right", extend: boolean): void {
-		const { sheet, selection: current } = grid.getSnapshot()
-		const from = extend ? current.focus : current.active
+		void jump(
+			(sheet, current) => {
+				const from = extend ? current.focus : current.active
 
-		grid.session.query("navigate", { sheet, row: from.row, col: from.col, direction, to: "dataEdge" }).then(
-			to => {
-				const now = grid.getSnapshot()
-
-				if (now.sheet !== sheet || now.selection !== current) return
-
+				return grid.session.query("navigate", { sheet, row: from.row, col: from.col, direction, to: "dataEdge" })
+			},
+			extend,
+			(to, _, current) => {
 				const point = { row: to.row, col: to.col }
 
 				select(extend ? extendSelection(current, point, merges()) : cellSelection(point, merges()), point)
-			},
-			() => undefined
+			}
 		)
 	}
 
@@ -1809,7 +2239,7 @@ export function SheetGrid({
 	function handleFillDown(event: PointerEvent<HTMLDivElement>): void {
 		const source = fillHandleShown(grid.getSnapshot().selection.ranges)
 
-		if (event.button !== 0 || source === null || !grid.canEdit() || painting) return
+		if (event.button !== 0 || isSecondaryPress(event) || source === null || !grid.canEdit() || painting) return
 
 		event.preventDefault()
 		event.stopPropagation()
@@ -1817,8 +2247,15 @@ export function SheetGrid({
 		// The handle follows its pointer off itself; a script's pointer (no device behind it) has nothing to capture.
 		if (event.nativeEvent.isTrusted) event.currentTarget.setPointerCapture(event.pointerId)
 
+		jumpRef.current = null
 		focusGrid()
-		fillRef.current = { pointerId: event.pointerId, source, target: source, at: { row: source.endRow, col: source.endCol } }
+		fillRef.current = {
+			pointerId: event.pointerId,
+			source,
+			from: dragStart(event.clientX, event.clientY, source.endRow, source.endCol),
+			target: source,
+			at: { row: source.endRow, col: source.endCol }
+		}
 	}
 
 	function handleFillMove(event: PointerEvent<HTMLDivElement>): void {
@@ -1826,15 +2263,9 @@ export function SheetGrid({
 
 		if (fill === null || fill.pointerId !== event.pointerId) return
 
-		const local = renderer.local(event.clientX, event.clientY)
+		const { row, col } = dragPoint(event.clientX, event.clientY, fill.from)
 
-		if (local !== null) autoscroll(renderer.layoutX(local.x), local.y)
-
-		const hit = renderer.hit(event.clientX, event.clientY, 0)
-
-		if (hit?.kind === "cell") moveFill(fill, { row: hit.row, col: hit.col })
-		else if (hit?.kind === "colHeader") moveFill(fill, { row: fill.at.row, col: hit.col })
-		else if (hit?.kind === "rowHeader") moveFill(fill, { row: hit.row, col: fill.at.col })
+		dragReach(row, col)
 	}
 
 	function handleFillUp(event: PointerEvent<HTMLDivElement>): void {
@@ -1860,7 +2291,9 @@ export function SheetGrid({
 
 		fillDownTo(grid.session, sheet, source, axes.rows).then(
 			last => {
-				if (last === null || grid.getSnapshot().selection !== current) return
+				const now = grid.getSnapshot()
+
+				if (last === null || now.selection !== current || now.editing !== null) return
 
 				const target = { ...source, endRow: last }
 
@@ -1902,50 +2335,28 @@ export function SheetGrid({
 
 	// Ctrl+A: the data region round the active cell, then (pressed again, or with no data round it) the whole sheet.
 	function selectRegion(whole: boolean): void {
-		const { sheet, selection: current } = grid.getSnapshot()
-		const all: GridSelection = {
-			active: current.active,
-			anchor: { row: 0, col: 0 },
-			focus: { row: SHEET_MAX_ROWS - 1, col: SHEET_MAX_COLS - 1 },
-			ranges: [{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }]
-		}
-
-		grid.session.query("dataRegion", { sheet, row: current.active.row, col: current.active.col }).then(
-			region => {
-				const now = grid.getSnapshot()
-
-				if (now.sheet !== sheet || now.selection !== current) return
-
+		void jump(
+			(sheet, current) => grid.session.query("dataRegion", { sheet, row: current.active.row, col: current.active.col }),
+			true,
+			(region, sheet, current) => {
 				const last = current.ranges[current.ranges.length - 1]
 				const alone =
 					region.startRow === region.endRow &&
 					region.startCol === region.endCol &&
 					grid.entry(sheet, region.startRow, region.startCol) === null
-				const same =
-					last !== undefined &&
-					current.ranges.length === 1 &&
-					last.startRow === region.startRow &&
-					last.startCol === region.startCol &&
-					last.endRow === region.endRow &&
-					last.endCol === region.endCol
-
-				if (whole && (alone || same)) {
-					select(all, null)
-
-					return
-				}
+				const same = last !== undefined && current.ranges.length === 1 && sameRange(last, region)
+				const range = whole && (alone || same) ? WHOLE_SHEET : region
 
 				select(
 					{
 						active: current.active,
-						anchor: { row: region.startRow, col: region.startCol },
-						focus: { row: region.endRow, col: region.endCol },
-						ranges: [region]
+						anchor: { row: range.startRow, col: range.startCol },
+						focus: { row: range.endRow, col: range.endCol },
+						ranges: [range]
 					},
 					null
 				)
-			},
-			() => undefined
+			}
 		)
 	}
 
@@ -1961,14 +2372,16 @@ export function SheetGrid({
 		if (held !== null || grid.tileHeld(sheet, row - 1, col)) {
 			const text = held === null ? "" : value ? entryText(held.tile, held.entry) : entryInput(held.tile, held.entry)
 
-			grid.startEditing(text, "edit")
+			openEntry(text, "edit")
 
 			return
 		}
 
 		grid.session.query("cell", { sheet, row: row - 1, col }).then(
 			detail => {
-				if (grid.getSnapshot().selection === current) grid.startEditing(detail.input, "edit")
+				const now = grid.getSnapshot()
+
+				if (now.selection === current && now.editing === null) openEntry(detail.input, "edit")
 			},
 			() => undefined
 		)
@@ -2048,7 +2461,7 @@ export function SheetGrid({
 				return true
 			case "insertDate":
 			case "insertTime":
-				grid.startEditing(shortcut === "insertDate" ? dateEntry(new Date()) : timeEntry(new Date()), "enter")
+				openEntry(shortcut === "insertDate" ? dateEntry(new Date()) : timeEntry(new Date()), "enter")
 
 				return true
 			case "selectColumns":
@@ -2158,12 +2571,30 @@ export function SheetGrid({
 		return true
 	}
 
+	// On a protected sheet a move passes over the cells it may not select, as Tab goes from one unlocked cell to the next
+	// in Excel: where the first step of `key` goes on to; null with none that way.
+	function passUnselectable(key: GridKey, first: SelectMove, sheet: SheetId, axes: GridAxes, layout: SheetLayout): SelectMove | null {
+		let landed = first
+
+		for (let step = 0; step < MAX_PROTECTED_STEPS && !grid.selectable(sheet, landed.selection.active); step++) {
+			const next = keyMove(key, landed.selection, axes, layout, grid.merges(layout), renderer.pageRows())
+			const { row, col } = landed.selection.active
+
+			if (next?.kind !== "select" || (next.selection.active.row === row && next.selection.active.col === col)) return null
+
+			landed = next
+		}
+
+		return grid.selectable(sheet, landed.selection.active) ? landed : null
+	}
+
 	function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
 		if (event.target !== event.currentTarget) return
 
 		// A key is no finger's: a selection it makes shows no touch handle, and the menu goes.
 		if (touchModeRef.current || menuTimerRef.current !== null) leaveTouch()
 		if (cellDragKeys(event)) return
+		if (holdKey(event)) return
 		if (onKey?.(event) === true) return
 
 		if (resizeRef.current !== null || fillRef.current !== null) {
@@ -2191,7 +2622,7 @@ export function SheetGrid({
 		if (isImeKeydown(event.nativeEvent) || event.key === "Dead") {
 			if (!cellless)
 				flushSync(() => {
-					grid.startEditing("", "enter")
+					openEntry("", "enter")
 				})
 
 			return
@@ -2248,22 +2679,9 @@ export function SheetGrid({
 					return
 				}
 
-				// On a protected sheet a move passes over the cells it may not select, as Tab goes from one unlocked cell
-				// to the next in Excel; with none that way, the selection stays.
-				let landed = move
+				const landed = passUnselectable(event, move, sheet, axes, current)
 
-				for (let step = 0; step < MAX_PROTECTED_STEPS && !grid.selectable(sheet, landed.selection.active); step++) {
-					const next = keyMove(event, landed.selection, axes, current, grid.merges(current), renderer.pageRows())
-
-					if (
-						next?.kind !== "select" ||
-						(next.selection.active.row === landed.selection.active.row &&
-							next.selection.active.col === landed.selection.active.col)
-					)
-						break
-
-					landed = next
-				}
+				if (landed === null) return
 
 				// Page Up and Page Down scroll a screen with the cell they move.
 				if (event.key === "PageDown" || event.key === "PageUp") {
@@ -2277,7 +2695,7 @@ export function SheetGrid({
 
 		if (event.key === "F2") {
 			event.preventDefault()
-			grid.startEditing(null, "edit")
+			openEntry(null, "edit")
 
 			return
 		}
@@ -2296,13 +2714,13 @@ export function SheetGrid({
 		// Backspace empties the active cell into a new entry, as Excel does.
 		if (event.key === "Backspace") {
 			event.preventDefault()
-			grid.startEditing("", "enter")
+			openEntry("", "enter")
 
 			return
 		}
 
 		// A character starts an entry that replaces the cell; on a locked cell the model reports the refusal.
-		if (isTypedCharacter(event) && grid.startEditing(event.key, "enter")) event.preventDefault()
+		if (isTypedCharacter(event) && openEntry(event.key, "enter")) event.preventDefault()
 	}
 
 	// --- Editor ---
@@ -2398,7 +2816,7 @@ export function SheetGrid({
 
 		if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
 			event.preventDefault()
-			fillSelection(entry.text, currentSelection)
+			fillSelection()
 
 			return
 		}
@@ -2429,17 +2847,11 @@ export function SheetGrid({
 		if (event.key === "Enter" || event.key === "Tab") {
 			event.preventDefault()
 
-			const move = keyMove(
-				{ key: event.key, shiftKey: event.shiftKey, ctrlKey: false, metaKey: false, altKey: false },
-				currentSelection,
-				axes,
-				current,
-				mergeList,
-				1,
-				grid.tabOrigin()
-			)
+			const step = { key: event.key, shiftKey: event.shiftKey, ctrlKey: false, metaKey: false, altKey: false }
+			const move = keyMove(step, currentSelection, axes, current, mergeList, 1, grid.tabOrigin())
+			const landed = move?.kind === "select" ? passUnselectable(step, move, sheet, axes, current) : null
 
-			commitTo(move?.kind === "select" ? move.selection : null, event.key === "Tab" ? { row: entry.row, col: entry.col } : undefined)
+			commitTo(landed?.selection ?? null, event.key === "Tab" ? { row: entry.row, col: entry.col } : undefined)
 
 			return
 		}
@@ -2470,25 +2882,20 @@ export function SheetGrid({
 		// Enter mode: an arrow commits and moves, as Excel does.
 		if (direction !== undefined && entry.mode === "enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
 			event.preventDefault()
-			commitTo(stepFrom({ row: entry.row, col: entry.col }, direction, axes, current, mergeList))
+
+			const selection = stepFrom({ row: entry.row, col: entry.col }, direction, axes, current, mergeList)
+			const landed = passUnselectable(event, { kind: "select", selection, reveal: selection.active }, sheet, axes, current)
+
+			commitTo(landed?.selection ?? null)
 		}
 	}
 
 	// Ctrl+Enter: the entry goes into every selected cell (a merge's first one), a formula's relative references
 	// moving from the active cell to each, as Excel fills a selection. The session lists the cells (fill.entry).
-	// The extensions check the entry first, as they check one committed (an entry they stop is reopened or dropped).
-	function fillSelection(text: string, current: GridSelection): void {
-		const { sheet, editing: entry } = grid.getSnapshot()
-
-		grid.cancelEditing()
+	// Checked and refused as an entry committed is: a malformed formula reopens it, the cells still selected.
+	function fillSelection(): void {
+		void grid.fillEditing()
 		focusGrid()
-
-		if (entry === null) return
-
-		void grid.checkEntry({ ...entry, text }).then(checked => {
-			if (checked.verdict === "commit")
-				edit(() => grid.command({ type: "fill.entry", sheet, ranges: current.ranges, entry: checked.text, from: current.active }))
-		})
 	}
 
 	// Ctrl+Shift+Enter: the formula entered as one array formula over the selected range (one cell of an existing array
@@ -2603,6 +3010,10 @@ export function SheetGrid({
 				onPointerLeave={handlePointerLeave}
 				onDoubleClick={handleDoubleClick}
 				onKeyDown={handleKeyDown}
+				onBlur={() => {
+					// Keys waiting for a selection on its way are the grid's while it holds focus.
+					if (jumpRef.current !== null) jumpRef.current.keys.length = 0
+				}}
 				onKeyUp={event => {
 					if (event.target === event.currentTarget) cellDragKeys(event)
 				}}

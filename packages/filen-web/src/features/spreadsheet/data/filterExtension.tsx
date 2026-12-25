@@ -192,16 +192,16 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 		if (event.kind !== "down" || event.editing || text) return undefined
 
 		const current = model.getSnapshot().layout
-		const target = filterButtonAt(current, event.row, event.col)
+		const target = current === null ? null : filterButtonAt(current, event.row, event.col, model.merges(current))
 		const cell = target === null ? null : (gridRef.current?.clientRect({ row: event.row, col: event.col }) ?? null)
 
 		if (target === null || cell === null || current === null) return false
 		if (!inFilterButton(cell, event.clientX, event.clientY, model.scale(current), current.rightToLeft)) return false
 
 		// A second press on the button of the open menu closes it.
-		const shown = open?.type === "menu" && open.row === event.row && open.col === event.col
+		const shown = open?.type === "menu" && open.row === target.row && open.col === target.col
 
-		setSortFilterOpen(model, shown ? null : { type: "menu", row: event.row, col: event.col })
+		setSortFilterOpen(model, shown ? null : { type: "menu", row: target.row, col: target.col })
 
 		return true
 	}
@@ -278,10 +278,11 @@ export function useSheetSortFilter({ grid, gridRef, handle, canEdit, text, run }
 		if (key === "openDropdown") {
 			const snapshot = model.getSnapshot()
 			const { row, col } = snapshot.selection.active
+			const target = snapshot.layout === null ? null : filterButtonAt(snapshot.layout, row, col, model.merges(snapshot.layout))
 
-			if (filterButtonAt(snapshot.layout, row, col) === null) return false
+			if (target === null) return false
 
-			setSortFilterOpen(model, { type: "menu", row, col })
+			setSortFilterOpen(model, { type: "menu", row: target.row, col: target.col })
 
 			return true
 		}

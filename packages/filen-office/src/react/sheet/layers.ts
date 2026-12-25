@@ -95,7 +95,7 @@ export interface SheetCellDecorator {
 
 // What the pointer does on cells, for an extension. "hover" when a mouse or pen (no button down) moves onto another
 // cell, "leave" when it leaves the cells; "down" for a primary press (a tap, for touch) on a cell before the grid
-// selects anything, while an entry is open too (`editing`).
+// selects anything, while an entry is open too (`editing`). A merged cell is its first one, wherever the pointer is in it.
 export type SheetCellPointer =
 	| { readonly kind: "hover"; readonly row: number; readonly col: number; readonly clientX: number; readonly clientY: number }
 	| { readonly kind: "leave" }
@@ -114,7 +114,8 @@ export type SheetCellPointer =
 	  }
 
 // A press an extension took and follows: the cell under the pointer as it moves (on a change of cell), then the end
-// (`commit` false when the press was cancelled).
+// (`commit` false when the press was cancelled). The pressed cell's merge is its first cell; in any other merge it is
+// the pointer's own.
 export interface SheetCellDrag {
 	move(point: GridPoint): void
 	end(commit: boolean): void

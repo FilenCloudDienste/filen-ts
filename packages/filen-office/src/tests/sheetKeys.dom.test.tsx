@@ -1,10 +1,19 @@
 // @vitest-environment happy-dom
-import { act } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { act, useSyncExternalStore } from "react"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../core/sheet/protocol"
-import type { SheetGridModel } from "../react/sheet/index"
+import { SheetGrid, type SheetGridModel } from "../react/sheet/index"
 import type { SheetKeyBindings, SheetShortcut } from "../react/sheet/keys"
-import { type MountedGrid, key, mountGrid, recorded, registerSheetGridDom, settleGrid, unmountGrids } from "./sheetGridDomFixtures.dom"
+import {
+	type MountedGrid,
+	key,
+	mountGrid,
+	pointer,
+	recorded,
+	registerSheetGridDom,
+	settleGrid,
+	unmountGrids
+} from "./sheetGridDomFixtures.dom"
 import { sheetBody } from "./sheetKeysFixtures"
 import { buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
 import { STYLES } from "./xlsxWriteFixtures"
@@ -28,7 +37,12 @@ const BOOK = {
 
 async function mount(
 	fixture: Parameters<typeof buildFixture>[0] | string = BOOK,
-	options: { readonly mac?: boolean; readonly take?: readonly SheetShortcut[]; readonly bindings?: SheetKeyBindings } = {}
+	options: {
+		readonly mac?: boolean
+		readonly take?: readonly SheetShortcut[]
+		readonly bindings?: SheetKeyBindings
+		readonly onTake?: () => void
+	} = {}
 ): Promise<Mounted> {
 	const csv = typeof fixture === "string"
 	const shortcuts: SheetShortcut[] = []
@@ -42,7 +56,11 @@ async function mount(
 			onShortcut: shortcut => {
 				shortcuts.push(shortcut)
 
-				return options.take?.includes(shortcut) === true
+				if (options.take?.includes(shortcut) !== true) return false
+
+				options.onTake?.()
+
+				return true
 			}
 		}
 	})
@@ -191,6 +209,42 @@ describe("grid shortcuts", () => {
 		expect(tileEntry(tile, 6, 0)?.input).toBe("=A1*2")
 		expect(tileEntry(tile, 7, 1)?.input).toBe("=B2*2")
 		expect(model.getSnapshot().editing).toBeNull()
+	})
+
+	it("keeps a malformed formula entered with Ctrl+Enter open over the cells selected, and fills them once mended", async () => {
+		const { model, scroller } = await mount()
+		const refused = vi.fn()
+
+		model.setRefusalHandler(refused)
+
+		for (const endRow of [10, 12]) {
+			const selection = {
+				active: { row: 10, col: 0 },
+				anchor: { row: 10, col: 0 },
+				focus: { row: endRow, col: 0 },
+				ranges: [{ startRow: 10, startCol: 0, endRow, endCol: 0 }]
+			}
+			const editor = () => document.querySelector<HTMLTextAreaElement>("textarea.fo-sheet-editor") as HTMLTextAreaElement
+
+			act(() => model.select(selection))
+			key(scroller, { key: "=", code: "Equal" })
+			act(() => model.setEditText("=SUM(B1:B3*"))
+			key(editor(), { key: "Enter", ctrlKey: true })
+			await settleGrid()
+
+			expect(model.getSnapshot()).toMatchObject({ selection, editing: { text: "=SUM(B1:B3*", invalid: true } })
+			expect(refused).not.toHaveBeenCalled()
+
+			act(() => model.setEditText("=A1*2"))
+			key(editor(), { key: "Enter", ctrlKey: true })
+			await settleGrid()
+
+			const tile = await firstTile(model.session, 0)
+
+			expect(model.getSnapshot().editing).toBeNull()
+			expect(tileEntry(tile, 10, 0)?.input).toBe("=A1*2")
+			expect(tileEntry(tile, endRow, 0)?.input).toBe(`=A${String(endRow - 9)}*2`)
+		}
 	})
 
 	it("cycles the reference at the caret through absolute and relative with F4 while a formula is typed", async () => {
@@ -582,6 +636,125 @@ describe("selection on a protected sheet", () => {
 		expect(model.getSnapshot().selection).toBe(before)
 	})
 
+	const LOCKED = '<sheetProtection sheet="1" selectLockedCells="1"/>'
+
+	function center({ handle }: Mounted, row: number, col: number): { clientX: number; clientY: number } {
+		const box = handle.cellRect({ row, col })
+
+		if (box === null) throw new Error("off screen")
+
+		return { clientX: box.x + box.width / 2, clientY: box.y + box.height / 2 }
+	}
+
+	it("neither drags nor edits from a press on a cell that may not be selected", async () => {
+		const mounted = await mount({ sheets: [{ name: "One", body: body(LOCKED) }], styles })
+		const { model, scroller, handle } = mounted
+		const before = model.getSnapshot().selection
+		const view = handle.renderer.currentView()
+
+		pointer(scroller, "pointerdown", center(mounted, 3, 3))
+		pointer(scroller, "pointermove", { ...center(mounted, 4, 4), buttons: 1 })
+		pointer(scroller, "pointerup", center(mounted, 4, 4))
+		expect(model.getSnapshot().selection).toBe(before)
+
+		// The header of a column whose first cell on screen is locked.
+		pointer(scroller, "pointerdown", { clientX: center(mounted, 0, 1).clientX, clientY: (view?.rows.header ?? 0) / 2 })
+		pointer(scroller, "pointermove", { ...center(mounted, 0, 3), buttons: 1 })
+		pointer(scroller, "pointerup", center(mounted, 0, 3))
+		expect(model.getSnapshot().selection).toBe(before)
+
+		act(() => {
+			scroller.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, ...center(mounted, 0, 1) }))
+		})
+		expect(model.getSnapshot().editing).toBeNull()
+
+		for (const pointerId of [7, 8]) {
+			pointer(scroller, "pointerdown", { ...center(mounted, 0, 1), pointerType: "touch", pointerId })
+			pointer(scroller, "pointerup", { ...center(mounted, 0, 1), pointerType: "touch", pointerId })
+		}
+
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection).toBe(before)
+	})
+
+	it("passes over locked cells from an entry too: Tab, Shift+Tab, Enter and an arrow, staying put with none that way", async () => {
+		const editor = (): HTMLTextAreaElement => document.querySelector("textarea.fo-sheet-editor") as HTMLTextAreaElement
+		const rows =
+			'<sheetData><row r="1"><c r="A1" s="2"/><c r="B1"/><c r="C1" s="2"/></row><row r="2"><c r="A2"/></row><row r="3"><c r="A3" s="2"/></row></sheetData>'
+		const { model, scroller } = await mount({ sheets: [{ name: "One", body: rows + LOCKED }], styles })
+		const type = (init: KeyboardEventInit): unknown => {
+			key(scroller, { key: "7", code: "Digit7" })
+			expect(model.getSnapshot().editing?.text).toBe("7")
+			key(editor(), init)
+
+			return model.getSnapshot().selection.active
+		}
+
+		expect(type({ key: "Tab", code: "Tab" })).toEqual({ row: 0, col: 2 })
+		// Enter after the run of Tabs: down from where it began.
+		expect(type({ key: "Enter", code: "Enter" })).toEqual({ row: 2, col: 0 })
+		expect(type({ key: "ArrowUp", code: "ArrowUp" })).toEqual({ row: 0, col: 0 })
+		expect(type({ key: "ArrowRight", code: "ArrowRight" })).toEqual({ row: 0, col: 2 })
+		expect(type({ key: "Tab", code: "Tab", shiftKey: true })).toEqual({ row: 0, col: 0 })
+		expect(type({ key: "ArrowLeft", code: "ArrowLeft" })).toEqual({ row: 0, col: 0 })
+		expect(model.getSnapshot().editing).toBeNull()
+		await settleGrid()
+	})
+
+	// Column B and row 5 unlocked, row 7 (locked) crossing column B; links on the blank cells B9 and C9.
+	const blank = (protection: string): string =>
+		'<cols><col min="2" max="2" width="9" style="2"/></cols>' +
+		'<sheetData><row r="1"><c r="A1" s="2"><v>1</v></c><c r="B1" s="2"><v>2</v></c><c r="C1"><v>3</v></c></row>' +
+		'<row r="5" s="2" customFormat="1"/><row r="7" s="1" customFormat="1"/></sheetData>' +
+		protection +
+		'<hyperlinks><hyperlink ref="B9" location="A1"/><hyperlink ref="C9" location="A1"/></hyperlinks>'
+
+	it("selects the blank cells an unlocked row or column gives their format, and no other blank ones", async () => {
+		const { model, scroller, handle } = await mount({
+			sheets: [{ name: "One", body: blank('<sheetProtection sheet="1" selectLockedCells="1"/>') }],
+			styles
+		})
+		const goTo = (row: number, col: number): boolean => {
+			act(() => handle.goTo({ row, col }))
+
+			const { active } = model.getSnapshot().selection
+
+			return active.row === row && active.col === col
+		}
+
+		expect(goTo(0, 1)).toBe(true)
+		key(scroller, { key: "ArrowDown", code: "ArrowDown" })
+		expect(model.getSnapshot().selection.active).toEqual({ row: 1, col: 1 })
+		expect(goTo(4, 3)).toBe(true)
+		expect(goTo(6, 1)).toBe(false)
+		expect(goTo(2, 3)).toBe(false)
+		expect(goTo(8, 1)).toBe(true)
+		expect(goTo(8, 2)).toBe(false)
+	})
+
+	it("refuses an entry in a blank locked cell before it starts, and takes one in a blank unlocked cell", async () => {
+		const { model, handle } = await mount({
+			sheets: [{ name: "One", body: blank('<sheetProtection sheet="1"/>') }],
+			styles
+		})
+		const starts = (row: number, col: number): boolean => {
+			let started = false
+
+			act(() => handle.goTo({ row, col }))
+			act(() => {
+				started = model.startEditing("x", "enter")
+				model.cancelEditing()
+			})
+
+			return started
+		}
+
+		expect(starts(2, 3)).toBe(false)
+		expect(starts(2, 1)).toBe(true)
+		expect(starts(8, 2)).toBe(false)
+		expect(starts(8, 1)).toBe(true)
+	})
+
 	it("selects as ever when the protection allows it", async () => {
 		const { model, scroller } = await mount({
 			sheets: [{ name: "One", body: body('<sheetProtection sheet="1"/>') }],
@@ -742,5 +915,494 @@ describe("the active cell after rows and columns move", () => {
 		await run({ type: "axis.delete", sheet: 0, axis: "cols", at: 0, count: 1 })
 		expect(await at(1, 0)).toMatchObject({ text: "Rent", input: "Rent", known: true })
 		expect(await at(1, 1)).toMatchObject({ text: "1200", known: true })
+	})
+})
+
+describe("keys pressed before a jump is answered", () => {
+	const editor = (): HTMLTextAreaElement => document.querySelector("textarea.fo-sheet-editor") as HTMLTextAreaElement
+
+	// Holds back the session's answers of a kind until let go.
+	function hold(mounted: Mounted, kind: "navigate" | "dataRegion"): { readonly release: () => Promise<void> } {
+		const query = mounted.model.session.query.bind(mounted.model.session)
+		const waiting: (() => void)[] = []
+
+		vi.spyOn(mounted.model.session, "query").mockImplementation(((...args: Parameters<typeof query>) => {
+			const answer = query(...args)
+
+			return args[0] === kind ? new Promise<void>(resolve => waiting.push(resolve)).then(() => answer) : answer
+		}) as typeof query)
+
+		return {
+			release: async () => {
+				for (const resolve of waiting.splice(0)) resolve()
+
+				await settleGrid()
+			}
+		}
+	}
+
+	function press(target: Element, keys: readonly KeyboardEventInit[]): void {
+		for (const init of keys) key(target, init)
+	}
+
+	const DOWN = { key: "ArrowDown", code: "ArrowDown" }
+	const JUMP = { ...DOWN, ctrlKey: true }
+
+	it("wait for it, and type into the cell it goes to as one entry", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+		const page = vi.fn()
+
+		document.addEventListener("keydown", page)
+		press(scroller, [JUMP, DOWN])
+		expect(key(scroller, { key: "9", code: "Digit9" }).defaultPrevented).toBe(true)
+		press(scroller, [
+			{ key: "8", code: "Digit8" },
+			{ key: "7", code: "Digit7" },
+			{ key: "Backspace", code: "Backspace" }
+		])
+		document.removeEventListener("keydown", page)
+
+		expect(page).not.toHaveBeenCalled()
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 0 })
+
+		await release()
+
+		expect(model.getSnapshot().editing).toMatchObject({ row: 3, col: 0, text: "98" })
+		expect(editor().value).toBe("98")
+		expect(document.activeElement).toBe(editor())
+
+		key(editor(), { key: "Escape", code: "Escape" })
+		expect(await text(model, 0, 0)).toBe("1")
+	})
+
+	it("commit and go on: an entry, Enter, and a second jump from where the first went", async () => {
+		const mounted = await mount({
+			sheets: [{ name: "One", body: sheetBody([[1], [2], [], [4], [5], [], [7], [8]]) }]
+		})
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+
+		press(scroller, [JUMP, JUMP, JUMP, DOWN, { key: "x", code: "KeyX" }, { key: "Enter", code: "Enter" }])
+
+		for (let step = 0; step < 3; step++) await release()
+
+		// A2, A4, A5, then the row below.
+		expect(await text(model, 5, 0)).toBe("x")
+		expect(model.getSnapshot().selection.active).toEqual({ row: 6, col: 0 })
+		expect(model.getSnapshot().editing).toBeNull()
+	})
+
+	it("act on the region Ctrl+A selects", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "dataRegion")
+
+		press(scroller, [
+			{ key: "a", code: "KeyA", ctrlKey: true },
+			{ key: "Delete", code: "Delete" }
+		])
+		await release()
+
+		expect(await text(model, 0, 0)).toBeUndefined()
+		expect(await text(model, 2, 0)).toBeUndefined()
+		expect(await text(model, 4, 0)).toBe("10")
+	})
+
+	// A clipboard event as the browser sends it, and what the page's listener on the document hears of it.
+	function clipboard(target: Element, type: string, data: Readonly<Record<string, string>> = {}): Event {
+		const event = new Event(type, { bubbles: true, cancelable: true })
+
+		Object.defineProperty(event, "clipboardData", { value: { getData: (kind: string) => data[kind] ?? "" } })
+		act(() => {
+			target.dispatchEvent(event)
+		})
+
+		return event
+	}
+
+	function page(model: SheetGridModel): { readonly heard: unknown[] } {
+		const heard: unknown[] = []
+
+		for (const type of ["copy", "cut", "paste"]) {
+			const listener = (event: Event): void => {
+				const data = (event as ClipboardEvent).clipboardData
+
+				event.preventDefault()
+				heard.push([
+					type,
+					model.getSnapshot().selection.ranges[0],
+					data?.getData("text/plain") ?? "",
+					data?.getData("text/html") ?? ""
+				])
+			}
+
+			document.addEventListener(type, listener)
+			onTestFinished(() => document.removeEventListener(type, listener))
+		}
+
+		return { heard }
+	}
+
+	it("hold back a paste, a copy and a cut, which act on the cells it goes to in their turn", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { heard } = page(model)
+		const { release } = hold(mounted, "navigate")
+		const below = { startRow: 3, startCol: 0, endRow: 3, endCol: 0 }
+
+		act(() => scroller.focus())
+		press(scroller, [JUMP, DOWN])
+		expect(clipboard(scroller, "paste", { "text/plain": "a\tb", "text/html": "<b>a</b>" }).defaultPrevented).toBe(true)
+		press(scroller, [DOWN])
+		// Firefox sends it to the body.
+		clipboard(document.body, "cut")
+		expect(heard).toEqual([])
+		await release()
+
+		expect(heard).toEqual([
+			["paste", below, "a\tb", "<b>a</b>"],
+			["cut", { ...below, startRow: 4, endRow: 4 }, "", ""]
+		])
+
+		heard.length = 0
+		clipboard(scroller, "copy")
+		expect(heard).toEqual([["copy", { ...below, startRow: 4, endRow: 4 }, "", ""]])
+	})
+
+	it("hold back a copy of the region Ctrl+A selects", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { heard } = page(model)
+		const { release } = hold(mounted, "dataRegion")
+
+		act(() => scroller.focus())
+		press(scroller, [{ key: "a", code: "KeyA", ctrlKey: true }])
+		clipboard(scroller, "copy")
+		await release()
+
+		expect(heard).toEqual([["copy", { startRow: 0, startCol: 0, endRow: 2, endCol: 1 }, "", ""]])
+	})
+
+	it("paste into the entry one of them opened", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { heard } = page(model)
+		const { release } = hold(mounted, "navigate")
+
+		act(() => scroller.focus())
+		press(scroller, [JUMP, DOWN, { key: "=", code: "Equal" }])
+		clipboard(scroller, "paste", { "text/plain": "A1+A2" })
+		press(scroller, [{ key: "+", code: "Equal", shiftKey: true }])
+		clipboard(scroller, "copy")
+		await release()
+
+		expect(heard).toEqual([])
+		expect(model.getSnapshot().editing).toMatchObject({ row: 3, col: 0, text: "=A1+A2+" })
+		expect(editor().value).toBe("=A1+A2+")
+	})
+
+	const CHORDS = {
+		goTo: { key: "g", code: "KeyG", ctrlKey: true },
+		find: { key: "f", code: "KeyF", ctrlKey: true },
+		save: { key: "s", code: "KeyS", ctrlKey: true },
+		nextSheet: { key: "PageDown", code: "PageDown", ctrlKey: true },
+		hyperlink: { key: "k", code: "KeyK", ctrlKey: true },
+		deleteCells: { key: "-", code: "Minus", ctrlKey: true },
+		borderOutline: { key: "&", code: "Digit7", ctrlKey: true, shiftKey: true }
+	}
+
+	it.each(["goTo", "find"] as const)("leave %s and the text typed for the field it opens to that field", async opens => {
+		const field = document.createElement("input")
+
+		document.body.append(field)
+
+		const mounted = await mount(BOOK, { take: [opens], onTake: () => field.focus() })
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+		const typed: string[] = []
+
+		field.addEventListener("keydown", event => typed.push(event.key))
+		act(() => scroller.focus())
+
+		// Each key goes to what has focus, as a browser sends it.
+		for (const init of [JUMP, CHORDS[opens], { key: "B", code: "KeyB" }, { key: "5", code: "Digit5" }, { key: "Enter", code: "Enter" }])
+			key(document.activeElement as Element, init)
+
+		await release()
+
+		expect(typed).toEqual(["B", "5", "Enter"])
+		expect(document.activeElement).toBe(field)
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 2, col: 0 })
+		expect(await text(model, 2, 0)).toBe("3")
+	})
+
+	it("save at once, where the page hears it too, and still type into the cell it goes to", async () => {
+		const mounted = await mount(BOOK, { take: ["save"] })
+		const { model, scroller, shortcuts } = mounted
+		const { release } = hold(mounted, "navigate")
+		const heard = vi.fn()
+
+		document.addEventListener("keydown", heard)
+		press(scroller, [JUMP, DOWN, CHORDS.save, { key: "9", code: "Digit9" }])
+		document.removeEventListener("keydown", heard)
+
+		expect(shortcuts).toEqual(["save"])
+		expect(heard).toHaveBeenCalledOnce()
+
+		await release()
+
+		expect(shortcuts).toEqual(["save"])
+		expect(model.getSnapshot().editing).toMatchObject({ row: 3, col: 0, text: "9" })
+	})
+
+	it("go to the next sheet at once, where what follows is typed", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+
+		press(scroller, [JUMP, CHORDS.nextSheet])
+		await settleGrid()
+		key(scroller, { key: "9", code: "Digit9" })
+		key(editor(), { key: "Enter", code: "Enter" })
+		await release()
+
+		expect(model.getSnapshot().sheet).toBe(1)
+		expect(await text(model, 0, 0, 1)).toBe("9")
+		expect(await text(model, 2, 0)).toBe("3")
+	})
+
+	it.each(["hyperlink", "deleteCells"] as const)("end with %s, whose dialog takes focus later", async asks => {
+		const mounted = await mount(BOOK, { take: [asks] })
+		const { model, scroller, shortcuts } = mounted
+		const { heard } = page(model)
+		const { release } = hold(mounted, "navigate")
+
+		act(() => scroller.focus())
+		press(scroller, [JUMP, CHORDS[asks], { key: "9", code: "Digit9" }, { key: "Enter", code: "Enter" }])
+		clipboard(scroller, "paste", { "text/plain": "9" })
+		await release()
+
+		expect(shortcuts).toEqual([asks])
+		expect(heard).toEqual([])
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 2, col: 0 })
+		expect(await text(model, 2, 0)).toBe("3")
+	})
+
+	it("go on after a shortcut that changes the cells, which the app reads from what it rendered last", async () => {
+		const mounted = await mount()
+		const { model, root, container } = mounted
+		const bordered: unknown[] = []
+
+		function App() {
+			const { selection } = useSyncExternalStore(model.subscribe, model.getSnapshot)
+
+			return (
+				<SheetGrid
+					grid={model}
+					label="Sheet"
+					editorLabel="Cell entry"
+					mac={false}
+					onShortcut={shortcut => {
+						bordered.push([shortcut, selection.active])
+
+						return true
+					}}
+				/>
+			)
+		}
+
+		await act(async () => root.render(<App />))
+
+		const { release } = hold(mounted, "navigate")
+
+		press(container.querySelector(".fo-sheet-scroller") as Element, [JUMP, CHORDS.borderOutline, DOWN, { key: "9", code: "Digit9" }])
+		await release()
+
+		expect(bordered).toEqual([["borderOutline", { row: 2, col: 0 }]])
+		expect(model.getSnapshot().editing).toMatchObject({ row: 3, col: 0, text: "9" })
+	})
+
+	it("are dropped by Escape, the jump itself kept", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+
+		press(scroller, [JUMP, { key: "9", code: "Digit9" }])
+		expect(key(scroller, { key: "Escape", code: "Escape" }).defaultPrevented).toBe(true)
+		await release()
+
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 2, col: 0 })
+	})
+
+	it("are dropped with the jump by a press and by a sheet change", async () => {
+		const mounted = await mount()
+		const { model, scroller, handle } = mounted
+		const { release } = hold(mounted, "navigate")
+		const box = handle.cellRect({ row: 5, col: 1 }) as { x: number; y: number }
+
+		press(scroller, [JUMP, { key: "9", code: "Digit9" }])
+		pointer(scroller, "pointerdown", { clientX: box.x + 9, clientY: box.y + 9 })
+		pointer(scroller, "pointerup", { clientX: box.x + 9, clientY: box.y + 9 })
+		key(scroller, DOWN)
+		expect(model.getSnapshot().selection.active).toEqual({ row: 6, col: 1 })
+		await release()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 6, col: 1 })
+		expect(model.getSnapshot().editing).toBeNull()
+
+		press(scroller, [JUMP, { key: "9", code: "Digit9" }])
+		act(() => model.setSheet(1))
+		await release()
+		expect(model.getSnapshot().sheet).toBe(1)
+		expect(model.getSnapshot().editing).toBeNull()
+	})
+
+	it("of an input method open the entry where the active cell is, and the jump is off", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+
+		press(scroller, [JUMP])
+		key(scroller, { key: "Process", keyCode: 229 })
+		expect(model.getSnapshot().editing).toMatchObject({ row: 0, col: 0, text: "" })
+		await release()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 0 })
+	})
+
+	it("go on from the selection a paste before the jump brings", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const { release } = hold(mounted, "navigate")
+		const pasted = model.command({ type: "clipboard.paste", sheet: 0, at: { row: 4, col: 0 }, text: "7\n8" })
+
+		press(scroller, [JUMP, DOWN])
+		await act(() => pasted)
+		expect(model.getSnapshot().selection.active).toEqual({ row: 4, col: 0 })
+		press(scroller, [{ key: "9", code: "Digit9" }])
+		// The jump asked from A1, then the one from the pasted cells.
+		await release()
+		await release()
+
+		// A5 to A6, then the row below.
+		expect(model.getSnapshot().editing).toMatchObject({ row: 6, col: 0, text: "9" })
+	})
+
+	it("leave an entry the app opened meanwhile on its cell, and still widen the selection under one", async () => {
+		const mounted = await mount()
+		const { model, scroller } = mounted
+		const jump = hold(mounted, "navigate")
+
+		press(scroller, [JUMP])
+		act(() => {
+			model.startEditing("5", "enter")
+		})
+		await jump.release()
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 0 })
+		expect(model.getSnapshot().editing?.text).toBe("5")
+
+		act(() => model.cancelEditing())
+		press(scroller, [{ ...JUMP, shiftKey: true }])
+		act(() => {
+			model.startEditing("5", "enter")
+		})
+		await jump.release()
+		expect(model.getSnapshot().selection).toMatchObject({
+			active: { row: 0, col: 0 },
+			ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }]
+		})
+		expect(model.getSnapshot().editing?.text).toBe("5")
+	})
+})
+
+describe("an entry opened with its cell out of view", () => {
+	const place = (): string => document.querySelector<HTMLElement>(".fo-sheet-editor-box")?.style.transform ?? ""
+
+	it("brings the cell back into view for each key that opens one, once", async () => {
+		const { model, scroller, handle, paint } = await mount()
+
+		for (const init of [
+			{ key: "7", code: "Digit7" },
+			{ key: "F2", code: "F2" },
+			{ key: "Backspace", code: "Backspace" },
+			{ key: ";", code: "Semicolon", ctrlKey: true },
+			{ key: "Process", keyCode: 229 }
+		]) {
+			act(() => handle.renderer.scrollBy(0, 1500))
+			paint()
+			expect(handle.cellRect({ row: 0, col: 0 })).toBeNull()
+
+			key(scroller, init)
+			paint()
+			expect(model.getSnapshot().editing).not.toBeNull()
+			expect(handle.cellRect({ row: 0, col: 0 })).not.toBeNull()
+			expect(place()).not.toContain("-9999px")
+
+			// Scrolled away while it is open, it stays there.
+			act(() => handle.renderer.scrollBy(0, 1500))
+			act(() => model.setEditText("75"))
+			paint()
+			expect(place()).toContain("-9999px")
+
+			act(() => model.cancelEditing())
+			act(() => handle.renderer.reveal({ row: 0, col: 0 }))
+		}
+	})
+
+	it("brings it back from Ctrl+' too, and shows a row cut off at the bottom whole", async () => {
+		const { model, scroller, handle, paint } = await mount()
+
+		act(() => handle.goTo({ row: 1, col: 0 }))
+		act(() => handle.renderer.scrollBy(0, 1500))
+		paint()
+		key(scroller, { key: "'", code: "Quote", ctrlKey: true })
+		paint()
+		expect(model.getSnapshot().editing?.text).toBe("1")
+		expect(handle.cellRect({ row: 1, col: 0 })).not.toBeNull()
+		act(() => model.cancelEditing())
+		act(() => handle.renderer.scrollBy(0, 5))
+		paint()
+
+		const view = handle.renderer.currentView()
+		const last = view?.rows.last ?? 0
+		const cut = handle.cellRect({ row: last, col: 0 }) as { y: number; height: number }
+
+		expect(cut.y + cut.height).toBeGreaterThan(400)
+
+		act(() =>
+			model.select({
+				active: { row: last, col: 0 },
+				anchor: { row: last, col: 0 },
+				focus: { row: last, col: 0 },
+				ranges: [{ startRow: last, startCol: 0, endRow: last, endCol: 0 }]
+			})
+		)
+		key(scroller, { key: "7", code: "Digit7" })
+		paint()
+
+		const shown = handle.cellRect({ row: last, col: 0 }) as { y: number; height: number }
+
+		expect(shown.y + shown.height).toBeLessThanOrEqual(400)
+	})
+
+	it("leaves the grid where it is when the cell may not be edited, or the app opens the entry", async () => {
+		const { model, scroller, handle } = await mount()
+		const top = (): number => handle.renderer.currentView()?.rows.scroll ?? -1
+
+		act(() => handle.renderer.scrollBy(0, 1500))
+		act(() => {
+			model.startEditing(null, "edit")
+		})
+		expect(top()).toBe(1500)
+
+		act(() => model.cancelEditing())
+		act(() => model.setReadOnly(true))
+		key(scroller, { key: "7", code: "Digit7" })
+		expect(model.getSnapshot().editing).toBeNull()
+		expect(top()).toBe(1500)
 	})
 })

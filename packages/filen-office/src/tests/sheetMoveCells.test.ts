@@ -390,6 +390,22 @@ describe("cellDrag geometry", () => {
 		expect(onBorder(rects, 190, 60, BORDER_SLOP)).toBe(false)
 	})
 
+	it("leaves the middle of a small cell, and the cell beside it on a grid zoomed out, to selecting", () => {
+		const box = (height: number) => [{ x: 100, y: 50, width: 24, height }]
+
+		// Rows at 40 % and 25 %, with the slop the grid gives there, and a short row at 100 %.
+		for (const [height, slop] of [
+			[8, 1.6],
+			[5, 1],
+			[8, BORDER_SLOP]
+		] as const) {
+			expect(onBorder(box(height), 112, 50 + height / 2, slop)).toBe(false)
+			expect(onBorder(box(height), 112, 50, slop)).toBe(true)
+		}
+
+		expect(onBorder(box(5), 112, 57.5, 1)).toBe(false)
+	})
+
 	it("keeps the grabbed cell under the pointer, on the sheet, and whole rows on their axis", () => {
 		const source = range(2, 2, 3, 3)
 

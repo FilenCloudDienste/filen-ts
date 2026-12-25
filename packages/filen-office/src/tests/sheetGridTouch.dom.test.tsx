@@ -306,6 +306,77 @@ describe("SheetGrid under a finger", () => {
 		expect(ends).toBe(3)
 	})
 
+	it("takes a merge as its first cell wherever it is tapped: a tap selects, one more asks for the menu, two edit", async () => {
+		const body =
+			'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>title</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>'
+		const { scroller, model, handle, menu } = await mount({}, buildFixture({ sheets: [{ name: "One", body }] }))
+		const box = handle.cellRect({ row: 0, col: 0 }) as { x: number; y: number; width: number; height: number }
+		const at = (share: number) => ({ clientX: box.x + box.width * share, clientY: box.y + box.height / 2 })
+
+		tap(scroller, at(0.5))
+		expect(model.getSnapshot().selection.active).toEqual({ row: 0, col: 0 })
+		await wait(DOUBLE_TAP_MS + 50)
+
+		tap(scroller, at(0.9), 2)
+		await wait(DOUBLE_TAP_MS + 50)
+		expect(menu.at(-1)).toBe(true)
+
+		tap(scroller, at(0.5), 3)
+		tap(scroller, at(0.5), 4)
+		expect(model.getSnapshot().editing).toMatchObject({ row: 0, col: 0, text: "title" })
+	})
+
+	it("ends an entry pointing at another sheet on a tap there, its own cell staying active", async () => {
+		const { scroller, model, handle, menu } = await mount()
+		const { sheet, sheets } = model.getSnapshot()
+		const view = handle.renderer.currentView()
+		const at = cellCenter(handle, 5, 2)
+
+		if (view === null) throw new Error("no view")
+
+		for (const [where, id] of [
+			[at, 1],
+			[{ clientX: at.clientX, clientY: view.rows.header / 2 }, 3]
+		] as const) {
+			act(() => handle.goTo({ row: 0, col: 4 }))
+			act(() => {
+				model.startEditing("=1+2", "enter")
+			})
+			act(() => model.setSheet(sheets[1]?.id ?? sheet, true))
+			await settleGrid()
+
+			tap(scroller, where, id)
+			await settleGrid()
+
+			expect(model.getSnapshot().sheet).toBe(sheet)
+			expect(model.getSnapshot().editing).toBeNull()
+			expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 4, endRow: 0, endCol: 4 }])
+			expect(menu.at(-1)).toBe(false)
+		}
+	})
+
+	it("drags the start handle over frozen rows it began in without scrolling the sheet", async () => {
+		const body =
+			'<sheetViews><sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData/>'
+		const { scroller, model, handle, root, paint } = await mount({}, buildFixture({ sheets: [{ name: "One", body }] }))
+
+		act(() => handle.renderer.scrollBy(0, 300))
+		paint()
+		tap(scroller, cellCenter(handle, 0, 3))
+		paint()
+
+		const element = startHandle(root)
+		const target = cellCenter(handle, 0, 1)
+
+		pointer(element, "pointerdown", { ...cellCenter(handle, 0, 3), pointerId: 4 })
+		pointer(element, "pointermove", { ...target, pointerId: 4 })
+		await wait(100)
+		pointer(element, "pointerup", { ...target, pointerId: 4 })
+
+		expect(model.getSnapshot().selection.ranges).toEqual([{ startRow: 0, startCol: 1, endRow: 0, endCol: 3 }])
+		expect(handle.renderer.currentView()?.rows.scroll).toBe(300)
+	})
+
 	it("opens the entry from the handle's editActive, and refuses it read-only", async () => {
 		const { model, handle } = await mount()
 

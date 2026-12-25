@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { act, fireEvent, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { writeXlsx } from "hucre/xlsx"
+import type { SheetCellDrag, SheetGridHandle } from "@filen/office/react/sheet"
 import { registerAllActions } from "@/lib/keymap/actions"
+import { useSheetFormula, type SheetFormulaExtension } from "@/features/spreadsheet/formulaBar/useSheetFormula"
+import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { preview } from "@/locales/en/preview"
+import { openGrid, sessionOf } from "@/tests/sheetMenusFixtures"
+import { GridHarness } from "@/tests/sheetMenusHarness"
 import { bar, goTo, openViewer as openSheetViewer, settleSheet, stubSheetCanvas } from "@/tests/support/sheetViewerHarness"
 
 // Point mode from the keyboard, as in Excel: in a formula's entry where a reference may go, an arrow points at a cell
@@ -83,6 +88,97 @@ describe("arrows in a formula's entry", () => {
 		editor.setSelectionRange(editor.value.length, editor.value.length)
 		fireEvent.keyDown(editor, { key: "ArrowRight" })
 		expect(editor.value).toBe("=SUM(A2:B3,B1")
+	})
+
+	it("widen the reference to the merges it cuts, a merge alone staying its first cell", async () => {
+		await openSheetViewer(
+			await writeXlsx({
+				sheets: [
+					{
+						name: "Merged",
+						rows: [[null], [1], ["Total"], [2]],
+						merges: [{ startRow: 2, startCol: 0, endRow: 2, endCol: 2 }]
+					}
+				]
+			}),
+			{ name: "merged.xlsx", documentKey: "merged" }
+		)
+
+		const editor = await typeInActiveCell("=SUM(")
+
+		fireEvent.keyDown(editor, { key: "ArrowDown" })
+		fireEvent.keyDown(editor, { key: "ArrowDown", shiftKey: true })
+		expect(editor.value).toBe("=SUM(A2:C3")
+		fireEvent.keyDown(editor, { key: "ArrowUp", shiftKey: true })
+		fireEvent.keyDown(editor, { key: "ArrowDown" })
+		expect(editor.value).toBe("=SUM(A3")
+	})
+
+	it("go on from the pointer's own cell of the merge a reference was dragged onto", async () => {
+		const model = await openGrid(
+			await writeXlsx({
+				sheets: [
+					{
+						name: "Merged",
+						rows: [[1], [2], [3], [4], ["Total"]],
+						merges: [{ startRow: 4, startCol: 0, endRow: 4, endCol: 2 }]
+					}
+				]
+			}),
+			"xlsx"
+		)
+		const handle = { session: sessionOf(model) } as unknown as SheetHandle
+		const gridRef = { current: { reveal: () => undefined } as unknown as SheetGridHandle }
+		const shown: { formula?: SheetFormulaExtension } = {}
+
+		function Editor({ grid }: { grid: Parameters<typeof useSheetFormula>[0]["grid"] }) {
+			const formula = useSheetFormula({ grid, gridRef, handle, canEdit: true, run: () => undefined })
+
+			shown.formula = formula
+
+			return <textarea onKeyDown={formula.editorKey} />
+		}
+
+		render(<GridHarness model={model}>{grid => <Editor grid={grid} />}</GridHarness>)
+		act(() => {
+			model.startEditing("=SUM(", "enter")
+		})
+
+		let drag: boolean | SheetCellDrag | undefined
+
+		act(() => {
+			drag = shown.formula?.grid?.pointer?.({
+				kind: "down",
+				row: 0,
+				col: 3,
+				clientX: 0,
+				clientY: 0,
+				pointerType: "mouse",
+				ctrlKey: false,
+				metaKey: false,
+				shiftKey: false,
+				altKey: false,
+				editing: true
+			})
+		})
+
+		if (typeof drag !== "object") throw new Error("the press was not taken")
+
+		const taken = drag
+
+		// The merge's last column, as the grid tells it.
+		act(() => {
+			taken.move({ row: 4, col: 2 })
+			taken.end(true)
+		})
+		expect(model.getSnapshot().editing?.text).toBe("=SUM(A1:D5")
+
+		const editor = screen.getByRole<HTMLTextAreaElement>("textbox")
+
+		editor.value = "=SUM(A1:D5"
+		editor.setSelectionRange(editor.value.length, editor.value.length)
+		fireEvent.keyDown(editor, { key: "ArrowUp", shiftKey: true })
+		expect(model.getSnapshot().editing?.text).toBe("=SUM(C1:D4")
 	})
 
 	it("commit the entry where no reference may go", async () => {

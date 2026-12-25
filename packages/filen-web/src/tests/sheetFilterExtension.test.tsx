@@ -2,7 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, renderHook } from "@testing-library/react"
-import type { SheetLayout } from "@filen/office/core/sheet"
+import type { SheetLayout, SheetRange } from "@filen/office/core/sheet"
 import type { SheetCellPointer, SheetGridHandle, SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
@@ -35,7 +35,7 @@ const LAYOUT = {
 // Every cell at the same box on screen: its button is the 16 px square at its bottom right (x 57-73, y 23-39).
 const HANDLE = { clientRect: () => ({ x: 10, y: 20, width: 64, height: 20 }) } as unknown as SheetGridHandle
 
-function setup(text = false, active = { row: 0, col: 0 }) {
+function setup(text = false, active = { row: 0, col: 0 }, layout = LAYOUT, merges: readonly SheetRange[] = []) {
 	const selection = {
 		active,
 		anchor: active,
@@ -44,13 +44,14 @@ function setup(text = false, active = { row: 0, col: 0 }) {
 	}
 	const model = {
 		kind: text ? "csv" : "xlsx",
-		getSnapshot: () => ({ sheet: 0, layout: LAYOUT, selection }),
+		getSnapshot: () => ({ sheet: 0, layout, selection }),
+		merges: () => merges,
 		scale: () => 1,
 		entry: () => null
 	} as unknown as SheetGridModel
 	const grid = {
 		model,
-		layout: LAYOUT,
+		layout,
 		selection,
 		sheet: 0,
 		state: { version: 1 },
@@ -102,6 +103,35 @@ describe("the sort and filter extension", () => {
 			expect(result.current.extension.grid?.pointer?.(press(0, 0, 65, 30))).toBe(true)
 		})
 		expect(result.current.open).toBeNull()
+		setSortFilterOpen(model, null)
+	})
+
+	it("opens the menu of the button a merged header shows, its first column's that has one", () => {
+		const layout = {
+			...LAYOUT,
+			extensions: {
+				filters: {
+					ranges: [{ table: null, range: { startRow: 1, startCol: 0, endRow: 9, endCol: 2 }, buttons: Uint8Array.of(0, 1, 1) }]
+				}
+			}
+		} as unknown as SheetLayout
+		// Two header rows: the merge starts above the filter's, and is pressed as its first cell.
+		const { model, result } = setup(false, { row: 0, col: 0 }, layout, [{ startRow: 0, startCol: 0, endRow: 1, endCol: 2 }])
+
+		act(() => {
+			expect(result.current.extension.grid?.pointer?.(press(0, 0, 65, 30))).toBe(true)
+		})
+		expect(result.current.open).toEqual({ type: "menu", row: 1, col: 1 })
+
+		act(() => {
+			expect(result.current.extension.grid?.pointer?.(press(0, 0, 65, 30))).toBe(true)
+		})
+		expect(result.current.open).toBeNull()
+
+		act(() => {
+			expect(result.current.extension.shortcut?.("openDropdown")).toBe(true)
+		})
+		expect(result.current.open).toEqual({ type: "menu", row: 1, col: 1 })
 		setSortFilterOpen(model, null)
 	})
 

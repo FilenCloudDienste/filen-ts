@@ -42,6 +42,20 @@ describe("filter buttons", () => {
 		expect(filterRangeAt(layout, 2, 0)).toBeNull()
 	})
 
+	it("find a merged header's button in any of its cells: its first column's that shows one, as it is drawn", async () => {
+		const { layout } = await grid()
+		const merge = (startCol: number, endCol: number) => [{ startRow: 0, startCol, endRow: 0, endCol }]
+		const range = layout.extensions?.filters?.ranges[0]
+		const hidden = {
+			...layout,
+			extensions: { filters: { ranges: [{ ...range, buttons: Uint8Array.of(0, 3, 1) }] } }
+		} as unknown as SheetLayout
+
+		expect(filterButtonAt(layout, 0, 0, merge(0, 2))).toMatchObject({ row: 0, col: 0, bits: 1 })
+		expect(filterButtonAt(hidden, 0, 0, merge(0, 2))).toMatchObject({ row: 0, col: 1, bits: 3 })
+		expect(filterButtonAt(layout, 0, 2, merge(2, 4))).toBeNull()
+	})
+
 	it("sit at the cell's trailing bottom corner, and a press finds them mirrored too", () => {
 		const cell = { x: 100, y: 20, width: 64, height: 20 }
 		const button = filterButtonRect(cell, 1)
