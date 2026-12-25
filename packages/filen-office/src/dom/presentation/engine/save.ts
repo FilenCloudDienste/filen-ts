@@ -1,6 +1,7 @@
 import { OpcPackage, partKey, PRESENTATION_ZIP_LIMITS, type ByteSource, type Slicing } from "../../../core/opc/index"
-import { PresentationError, type Deck, type ShapeNode } from "../../../core/presentation/model"
+import { PresentationError, type Deck, type ShapeNode, type SourceRef } from "../../../core/presentation/model"
 import { isRawPart } from "../../../core/presentation/edit/ops"
+import { forEachShape } from "../../../core/presentation/shapes"
 import { rebaseOdpDeck } from "../../../core/odp/write/rebase"
 import {
 	diagramDrawingRelId,
@@ -9,10 +10,11 @@ import {
 	noteDiagramWritten,
 	notePackageDrawingRel
 } from "../../../core/presentation/edit/apply/smartart"
-import { heldOdpMedia, odpSpliceWriter } from "../../../core/odp/write/save"
+import { heldOdpMedia, heldOdpObject, odpSpliceWriter } from "../../../core/odp/write/save"
 import type { OdpSaveSource } from "../../../core/odp/write/splice"
 import { checkDiagramDrawings, gateSnapshot, pptxSpliceWriter, sourceDiagramDamage } from "../../../core/pptx/write/save"
 import type { PptxSpliceSource } from "../../../core/pptx/write/splice"
+import { visitSources } from "../../../core/pptx/sourcePath"
 import type { XmlDocument } from "../../../core/xml/index"
 import { bindWrittenTiming } from "../../../core/anim/prune"
 import type { TimingBudgets } from "../../../core/anim/model"
@@ -95,14 +97,121 @@ export async function rebasePptx(session: EngineSession, source: ByteSource, sav
 				.flatMap(step => [step.op, step.inverse.ops])
 	)
 
+	const before = shapeSources(session.deck, rewritten, part => parts.document(part))
+
 	rebindSources(session.deck, epoch, rewritten, gone)
 	rebindTimings(session.deck, epoch, rewritten, parts.budgets.timing)
 
 	for (const bind of diagrams) bind()
 
 	parts.rebase(opc, contentTypes, epoch, documents, plan)
+	holdLostShapes(session.deck, epoch, before, document => sessionEdits(session).hold(document))
 
 	return { ...session.package, bytes: source.size, source, archive: opc.zip, opc }
+}
+
+// What each shape names before a rebase moves it: its source, the refs in what it holds but its members (each has its
+// own), and the document its source is in.
+interface ShapeSources {
+	readonly src: SourceRef | undefined
+	readonly refs: readonly SourceRef[]
+	readonly document: XmlDocument | undefined
+}
+
+// Of the slides whose part the save wrote.
+function shapeSources(
+	deck: Deck,
+	rewritten: ReadonlyMap<string, unknown>,
+	documentOf: (part: string) => XmlDocument | undefined
+): Map<ShapeNode, ShapeSources> {
+	const out = new Map<ShapeNode, ShapeSources>()
+
+	for (const node of deck.nodes.values()) {
+		if (node.src?.format !== "pptx" || (!rewritten.has(partKey(node.src.part)) && partKey(node.src.part) === partKey(node.part)))
+			continue
+
+		forEachShape(node.shapes, shape => {
+			const { children: _children, ...own } = shape
+			const refs: SourceRef[] = []
+
+			visitSources(own, ref => {
+				refs.push(ref)
+
+				return ref
+			})
+			out.set(shape, { src: shape.src, refs, document: shape.src === undefined ? undefined : documentOf(shape.src.part) })
+		})
+	}
+
+	return out
+}
+
+// Shapes the slide's saved part does not hold (an undo put them back while the file uploaded) read from the part as it
+// was before the save, held as the markup an undo re-reads after one is. A group goes whole: its members read from that
+// markup too, not from where the save wrote them.
+function holdLostShapes(
+	deck: Deck,
+	epoch: number,
+	before: ReadonlyMap<ShapeNode, ShapeSources>,
+	hold: (document: XmlDocument) => string
+): void {
+	const names = new Map<XmlDocument, string>()
+	const nameOf = (document: XmlDocument): string => {
+		const name = names.get(document) ?? hold(document)
+
+		names.set(document, name)
+
+		return name
+	}
+
+	for (const node of deck.nodes.values()) {
+		const slide = node.src
+
+		if (slide?.format !== "pptx" || slide.epoch !== epoch || isRawPart(slide.part)) continue
+
+		const inSlide = ({ src }: ShapeNode): boolean => src?.epoch === epoch && partKey(src.part) === partKey(slide.part)
+		const visit = (shapes: readonly ShapeNode[]): void => {
+			for (const shape of shapes) {
+				const was = before.get(shape)
+				const part = was?.src?.part
+				const members: ShapeNode[] = []
+
+				forEachShape(shape.children ?? [], member => {
+					members.push(member)
+				})
+
+				const held = part !== undefined && isRawPart(part)
+				const lost =
+					shape.src !== undefined &&
+					!inSlide(shape) &&
+					(!isRawPart(shape.src.part) || (held && members.some(member => inSlide(member))))
+
+				if (!lost || part === undefined || was?.document === undefined || (!held && was.src?.epoch !== epoch - 1)) {
+					visit(shape.children ?? [])
+
+					continue
+				}
+
+				const name = held ? part : nameOf(was.document)
+
+				for (const each of [shape, ...members]) {
+					const { children: _children, ...own } = each
+					const refs = before.get(each)?.refs ?? []
+					let k = 0
+
+					visitSources(own, ref => {
+						const then = refs[k++]
+
+						return then?.part === part && (held || then.epoch === epoch - 1) ? { ...then, part: name, epoch } : ref
+					})
+
+					if (own.src !== undefined) each.src = own.src
+				}
+			}
+		}
+
+		visit(node.shapes)
+	}
 }
 
 // A rewritten slide's timing bound node for node onto the timing the save wrote from it (rebindSources binds by path,
@@ -404,7 +513,10 @@ export async function rebaseOdp(session: EngineSession, source: ByteSource, save
 	if ("kind" in rebased) throw new PresentationError(rebased.reason, rebased.detail ?? "rebase")
 
 	// Pictures and media the save let go of that a step the history holds names read as the package's (an undo).
-	rebased.holdMedia(name => heldOdpMedia(session.deck, name))
+	rebased.holdMedia(
+		name => heldOdpMedia(session.deck, name),
+		path => heldOdpObject(session.deck, path)
+	)
 	bindOdpParts(session.deck, rebased)
 
 	return { ...session.package, bytes: source.size, source, archive: rebased.odf.archive }

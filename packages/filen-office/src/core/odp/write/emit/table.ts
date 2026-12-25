@@ -291,7 +291,7 @@ export const emitOdpTable: OdpEmitFamily = {
 
 		if (isRefused(markup)) return markup
 
-		const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true }, true)
+		const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true, actions: true }, true)
 
 		if (isRefused(pieces)) return pieces
 

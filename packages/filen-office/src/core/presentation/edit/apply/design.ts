@@ -176,6 +176,13 @@ export function backgroundRaw(background: Background): Uint8Array | undefined {
 	return BACKGROUND_RAWS.get(background)
 }
 
+// A copy of a background is written from the bytes the background is.
+export function copyBackgroundRaw(from: Background | undefined, to: Background | undefined): void {
+	const raw = from === undefined ? undefined : BACKGROUND_RAWS.get(from)
+
+	if (raw !== undefined && to !== undefined) BACKGROUND_RAWS.set(to, raw)
+}
+
 // ST_SlideLayoutType values (§19.7.15) outside our eleven, to the nearest of them.
 const NEAREST_LAYOUT: Readonly<Record<string, FilenLayoutType>> = {
 	tx: "obj",
@@ -1721,8 +1728,12 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 		} else if (given === undefined) {
 			delete node.background
 		} else if (raw !== undefined) {
-			node.background = given
-			BACKGROUND_RAWS.set(given, raw)
+			// Drawn from its source while that reads, else (a save since rewrote the part) from the model.
+			const { src, ...own } = given
+			const held = (src !== undefined && context.sourceBytes(src) instanceof Uint8Array ? { ...own, src } : own) as Background
+
+			node.background = held
+			BACKGROUND_RAWS.set(held, raw)
 		} else {
 			const { src: _src, ...own } = given
 
@@ -1931,6 +1942,11 @@ function applyOdp(deck: Deck, op: DesignOp, context: ApplyContext): ApplyResult<
 	HOLDS.set(first, back)
 
 	return { ...result, inverse: { ops, bytes: result.inverse.bytes + bytes + (stylesBytes?.length ?? 0) } }
+}
+
+// The pages (their markup) an ODP inverse holds.
+export function heldPageMarkup(op: DesignOp): readonly Uint8Array[] {
+	return HOLDS.get(op)?.pages.map(([, markup]) => markup) ?? []
 }
 
 // What an inverse holds off its ops: an ODP inverse's copied pages and styles.xml, a scaled size's prior values.

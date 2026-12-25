@@ -3,7 +3,14 @@ import { prepareChartOp, type ChartPartSource } from "../../../core/presentation
 import { gluedIds } from "../../../core/presentation/edit/apply/connectors"
 import { clearDormantNotes, dormantNotesOfBody, dormantNotesOfOrigin, setDormantNotes } from "./dormantNotes"
 import { notesTarget } from "../../../core/presentation/notes"
-import { carriedPart, issuedPartNames, releasedMediaBytes } from "../../../core/pptx/write/parts"
+import {
+	carriedPart,
+	carryRelationship,
+	copiedKind,
+	heldRelationships,
+	issuedPartNames,
+	releasedMediaBytes
+} from "../../../core/pptx/write/parts"
 import { noteIssuedNames } from "../../../core/presentation/issuedNames"
 import { carryRelationships, withHeldRelationships } from "../../../core/pptx/write/carry"
 import { importedSlideParts } from "../../../core/pptx/write/importSlide"
@@ -41,6 +48,7 @@ import {
 import {
 	footerAlike,
 	footerCandidates,
+	holdsSource,
 	overlayNode,
 	rebindEpoch,
 	type SlideSourceReading
@@ -101,6 +109,7 @@ import type { RefusedEdits } from "../refusedEdits"
 import { bindSaveHistory, deckTurn, saveHistoryOf, type SaveHistory } from "../save"
 import { pruneReleased } from "../prune"
 import { isFlatOdpDeck, odpParts } from "./open/odp"
+import type { OdpParts } from "../../../core/odp/read/document"
 import { pptxParts } from "./open/pptx"
 import { pinSlides } from "./residency"
 import { forgetThumbnailStamps } from "./thumbs"
@@ -322,7 +331,13 @@ function effectsContext(reader: PartReader, part: string, epoch: number): ReadCo
 	return { reader, part, epoch, relationships: new Relationships([]), tally: new DeckTally(), action: () => undefined }
 }
 
-function alternateSource(session: EngineSession, raw: ReadonlyMap<string, RawDocument>, src: SourceRef): Uint8Array | undefined {
+// The outermost mc:AlternateContent around a pptx source element (`alone`: only where the element is all its branch holds).
+function alternateSource(
+	session: EngineSession,
+	raw: ReadonlyMap<string, RawDocument>,
+	src: SourceRef,
+	alone = false
+): Uint8Array | undefined {
 	if (src.format !== "pptx") return undefined
 
 	const parts = pptxParts(session.deck)
@@ -337,6 +352,7 @@ function alternateSource(session: EngineSession, raw: ReadonlyMap<string, RawDoc
 	for (let up = document.parent(src.node); up > 0; up = document.parent(up)) {
 		if (r.is(up, G.P, "spTree") || r.is(up, G.P, "grpSp")) break
 		if (r.is(up, G.MC, "AlternateContent")) unit = up
+		else if (alone && document.nextSiblingElement(document.firstChildElement(up)) >= 0) return undefined
 	}
 
 	return unit < 0 ? undefined : withAncestorDeclarations(document, unit)
@@ -594,6 +610,38 @@ function newMediaName(state: EditState, deck: Deck, parts: PptxParts, like: stri
 	}
 }
 
+const CHART_LINK = /\/(?:chart|chartEx)$/u
+
+// A carried part (a pasted chart) carried again for another owner under a name of its own, the parts it alone relates (its
+// workbook, style and colours) with it: that name, or undefined for a part nothing holds.
+function carryCopy(
+	deck: Deck,
+	owner: string,
+	link: { readonly id: string; readonly type: string; readonly name: string },
+	nameLike: (like: string) => string
+): string | undefined {
+	const held = carriedPart(deck, link.name)
+
+	if (held === undefined) return undefined
+
+	const name = nameLike(link.name)
+
+	carryRelationship(deck, owner, link.id, { type: link.type, target: name, contentType: held.contentType, bytes: held.bytes })
+
+	for (const each of held.relationships)
+		if (each.external || !copiedKind(each.type) || carryCopy(deck, name, each, nameLike) === undefined)
+			carryRelationship(deck, name, each.id, { type: each.type, target: each.name, external: each.external })
+
+	return name
+}
+
+function renameChart(shapes: readonly ShapeNode[], from: string, to: string): void {
+	for (const shape of shapes) {
+		if (shape.frame?.kind === "chart" && partKey(shape.frame.part) === partKey(from)) shape.frame = { ...shape.frame, part: `/${to}` }
+		if (shape.children !== undefined) renameChart(shape.children, from, to)
+	}
+}
+
 // The declarations of a part document's root (what a held element is read inside).
 function rootScope(document: XmlDocument | undefined): string {
 	if (document === undefined) return ""
@@ -678,6 +726,28 @@ function basePart(parts: PptxParts, slide: SlideNode): string | undefined {
 	return src?.format === "pptx" && !isRawPart(src.part) && src.epoch === parts.epoch && parts.opc.has(src.part) ? src.part : undefined
 }
 
+// What the markup of a slide names by relationship: its part's relationships, those of the part it was copied from while
+// no save wrote it one, or those a restored slide's delete held; with what is held for either. Read by prepare().
+function slideRelationships(state: EditState, deck: Deck, parts: PptxParts, slide: SlideNode): Relationships {
+	const { from, own } = readRelationships(state, parts, slide)
+
+	return withHeldRelationships(deck, from, withHeldRelationships(deck, slide.part, own))
+}
+
+function readRelationships(state: EditState, parts: PptxParts, slide: SlideNode): { readonly from: string; readonly own: Relationships } {
+	const base = basePart(parts, slide)
+	const raw = base === undefined && slide.src !== undefined ? state.raw.get(slide.src.part)?.part : undefined
+	const from = base ?? raw?.name ?? slide.part
+
+	return {
+		from,
+		own:
+			raw?.rels === undefined
+				? (cacheOf(state, parts).relationships.get(partKey(from)) ?? new Relationships([]))
+				: parseRelationships(raw.rels, raw.name.slice(1))
+	}
+}
+
 // Whether a layout part is one a node of the deck has (a gallery or a pasted master's layout no save wrote yet).
 function heldLayout(deck: Deck, part: string): boolean {
 	const key = partKey(part)
@@ -739,6 +809,12 @@ function reconcileRestored(session: EngineSession, state: EditState): void {
 
 		if (held.epoch === parts.epoch) continue
 
+		// The save rewrote the slide's part and its commit moved the slide onto it: it reads from the new file.
+		if (node.src?.epoch === parts.epoch && !isRawPart(node.src.part) && parts.opc.has(node.src.part)) {
+			state.restored.delete(ref)
+			continue
+		}
+
 		const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
 		const same = (name: string, bytes: Uint8Array): boolean => {
 			const entry = parts.opc.entry(name)
@@ -763,9 +839,13 @@ function reconcileRestored(session: EngineSession, state: EditState): void {
 		// Held parts that no longer read (a part they relate is gone): left bound as they are, refused when used.
 		if (isRefused(read)) continue
 
-		deck.nodes.set(ref, overlayNode(node, read[0]))
+		// A node no save rewrote still names the parts its delete held.
+		const reread = (node: SlideNode, read: SlideNode | undefined): SlideNode =>
+			overlayNode(node, read, { same: node.src?.epoch === held.epoch && holdsSource(node, held.parts) })
 
-		if (notes !== undefined && read[1] !== undefined) deck.nodes.set(notes.ref, overlayNode(notes, read[1]))
+		deck.nodes.set(ref, reread(node, read[0]))
+
+		if (notes !== undefined && read[1] !== undefined) deck.nodes.set(notes.ref, reread(notes, read[1]))
 
 		state.restored.delete(ref)
 	}
@@ -776,7 +856,7 @@ function reconcileRestored(session: EngineSession, state: EditState): void {
 function contextFor(
 	session: EngineSession,
 	state: EditState
-): SlideSourceReading & Partial<PictureReading & SmartArtSourceReading & DesignReading & ComparingReading> {
+): ClipReading & Partial<SmartArtSourceReading & DesignReading & ComparingReading> {
 	if (session.deck.format === "odp") {
 		const odp = odpParts(session.deck)
 
@@ -816,9 +896,11 @@ function contextFor(
 	// Shape markup read as a shape of `slide`, under a "raw:" name the package answers; `keep` false: the name is let go
 	// once read (a comparison that drops the shape holds nothing for the session).
 	const readShapeMarkup = (slide: SlideNode, raw: Uint8Array, keep: boolean): ShapeNode | Refused => {
-		const held = parts.document(slide.part) ?? rawDocumentOf(state, slide.part)
-		const scope = held === undefined ? (cache.scopes.get(partKey(slide.part)) ?? "") : rootScope(held)
-		const relationships = withHeldRelationships(deck, slide.part, cache.relationships.get(partKey(slide.part)) ?? new Relationships([]))
+		// A slide copied since the last save has no part of its own yet: its markup is its source's.
+		const source = basePart(parts, slide) ?? slide.src?.part ?? slide.part
+		const held = parts.document(slide.part) ?? rawDocumentOf(state, slide.part) ?? parts.document(source)
+		const scope = held === undefined ? (cache.scopes.get(partKey(source)) ?? "") : rootScope(held)
+		const relationships = slideRelationships(state, deck, parts, slide)
 		let document: XmlDocument
 
 		try {
@@ -873,7 +955,8 @@ function contextFor(
 		return references
 	}
 
-	const reading: SlideSourceReading & PictureReading & SmartArtSourceReading & DesignReading & ComparingReading = {
+	const reading: ClipReading & PictureReading & SmartArtSourceReading & DesignReading & ComparingReading = {
+		slideRelationships: slide => slideRelationships(state, deck, parts, slide),
 		sourceBytes: src => sourceBytes(session, state.raw, src),
 		keptSource: shape => (shape.src === undefined ? undefined : alternateSource(session, state.raw, shape.src)),
 		epoch: parts.epoch,
@@ -953,15 +1036,36 @@ function contextFor(
 
 			return ln < 0 ? undefined : readLine(effectsContext(reader, theme, parts.epoch), ln)
 		},
+		wrapperSource: shape => (shape.src === undefined ? undefined : alternateSource(session, state.raw, shape.src, true)),
 		readShape: (slide, raw) => readShapeMarkup(slide, raw, true),
 		// Read under a "raw:" name as readShape reads, then let go: the comparison drops the shape.
 		compareShape: (slide, raw) => readShapeMarkup(slide, raw, false),
+		ownCharts: (source, copy) => {
+			for (const [id, chart] of heldRelationships(deck, source.part)) {
+				if (chart.external || !CHART_LINK.test(chart.type) || parts.opc.has(chart.name)) continue
+
+				// A redo makes the same copy: its chart is held for it already.
+				const name =
+					heldRelationships(deck, copy.part).get(id)?.name ??
+					carryCopy(deck, copy.part, { id, ...chart }, like => newMediaName(state, deck, parts, like))
+
+				if (name === undefined) continue
+
+				renameChart(copy.shapes, chart.name, name)
+
+				const document = parts.document(chart.name)
+
+				if (document !== undefined) parts.adopt(name, document)
+			}
+		},
 		carry: (slide, raws, carried) => {
+			const { from, own } = readRelationships(state, parts, slide)
 			const result = carryRelationships(
 				{
 					deck,
 					part: slide.part,
-					relationships: cache.relationships.get(partKey(slide.part)) ?? new Relationships([]),
+					// What is held for the slide itself is the carry's to compare.
+					relationships: partKey(from) === partKey(slide.part) ? own : withHeldRelationships(deck, from, own),
 					has: name => parts.opc.has(name) || releasedMediaBytes(deck, name) !== undefined,
 					name: like => newMediaName(state, deck, parts, like)
 				},
@@ -1113,12 +1217,7 @@ function contextFor(
 
 			if (document === undefined) return refused("stale", "the picture's source is not held")
 
-			return sourcePictureFill(
-				document,
-				shape,
-				withHeldRelationships(deck, slide.part, cache.relationships.get(partKey(slide.part)) ?? new Relationships([])),
-				parts.tally
-			)
+			return sourcePictureFill(document, shape, slideRelationships(state, deck, parts, slide), parts.tally)
 		},
 		// A diagram part prepare read (one the package no longer has is no part to name), or one an op held.
 		diagramDocument: part =>
@@ -1353,9 +1452,21 @@ async function prepareOdp(
 	}
 
 	// A crop of a source picture is written in lengths of its image's own size: read from the entry's header.
-	await prepareOdpPictureOp(deck, op, parts.opc, slicing)
+	await prepareOdpPictureOp(deck, op, parts.opc, slicing, part => parts.knownPictureSize(part))
 	// A chart op's chart object, its own table, a new workbook's cells (apply/chart.ts).
-	await prepareChartOp(deck, op, { opc: parts.opc, document: part => parts.document(part) }, slicing)
+	await prepareChartOp(deck, op, odpChartSource(parts), slicing)
+}
+
+// An ODP page's copy reads from its source's markup and holds the locks the source's proof set, so it has that proof: its
+// shapes may hold edits its source took since, which no markup says yet.
+function shareProofs(state: EditState, op: DeckOp): void {
+	if (op.family === "batch") {
+		for (const each of op.ops) shareProofs(state, each)
+	} else if (op.family === "slide" && op.kind === "duplicate" && op.ref !== undefined) {
+		const tally = state.proved.get(op.slide)
+
+		if (tally !== undefined) state.proved.set(op.ref, tally)
+	}
 }
 
 // Everything an op needs before it applies: its slides parsed and proved, their relationships, and for the
@@ -1440,16 +1551,18 @@ async function prepare(
 		for (const ref of deck.layouts) if (!deck.nodes.has(ref)) await parts.slide(ref, slicing)
 	}
 
-	// A paste names no shape before it applies: its slide is read (its relationships, its scope) first.
-	if (op.family === "shape" && op.kind === "paste") slides.add(op.slide)
+	// A paste or a duplicate names no shape before it applies: its slide is read (its relationships, its scope) first.
+	if (op.family === "shape" && (op.kind === "paste" || op.kind === "duplicate")) slides.add(op.slide)
 
 	for (const ref of slides) {
 		const node = await parse(ref)
 
 		if (node === undefined) continue
 
-		await relationshipsOf(state, parts, node.part)
-		await scopeOf(state, parts, node.part)
+		const base = basePart(parts, node) ?? node.part
+
+		await relationshipsOf(state, parts, base)
+		await scopeOf(state, parts, base)
 		// A transition op writes no shape (the slide's p:transition only, emit/transition.ts), so its slides need no
 		// shape proof; an op that writes shapes on them proves them when it comes.
 		if (op.family !== "transition" && op.family !== "comment" && op.family !== "notes") await prove(session, state, node, options)
@@ -1591,8 +1704,10 @@ async function prepare(
 
 		if (node === undefined) continue
 
-		await relationshipsOf(state, parts, node.part)
-		await scopeOf(state, parts, node.part)
+		const base = basePart(parts, node) ?? node.part
+
+		await relationshipsOf(state, parts, base)
+		await scopeOf(state, parts, base)
 		await prove(session, state, node, options)
 	}
 
@@ -2181,6 +2296,8 @@ async function applyStep(
 	// Nothing to undo means nothing changed (aligning one shape to itself): no step.
 	if (result.inverse.ops.length === 0) return { ok: true, revision: state.history.revision, dirty: state.history.dirty }
 
+	if (deck.format === "odp") shareProofs(state, result.op)
+
 	const named = unique([
 		...madeTouches(deck, op, result.op),
 		...opTouches(result.op),
@@ -2547,6 +2664,13 @@ async function revert(
 	}
 }
 
+// The session's reading of its sources, as a copy uses it (withClipReading).
+export type ClipReading = SlideSourceReading &
+	Partial<PictureReading> & {
+		// What a slide's markup names by relationship (pptx).
+		slideRelationships?(slide: SlideNode): Relationships
+	}
+
 // The edit capability, proving slides with `options.emit` (tests pass their own emitters).
 // What a copy reads (engine/clip.ts), queued with the commands: the deck prepared as `op` would be (its slides parsed
 // and proved, the parts a slide delete holds read) and the session's reading of its sources, handed to `task`. Nothing
@@ -2554,7 +2678,7 @@ async function revert(
 export function withClipReading<T>(
 	context: CallContext,
 	op: DeckOp,
-	task: (reading: SlideSourceReading & Partial<PictureReading>) => T | Promise<T>,
+	task: (reading: ClipReading) => T | Promise<T>,
 	options: EditOptions = {}
 ): Promise<T> {
 	const session = context.session
@@ -2577,6 +2701,11 @@ export function createEditCapability(options: EditOptions = {}): EditCapability 
 }
 
 export const editCapability: EditCapability = createEditCapability()
+
+// The ODP package's chart objects, and those a save let go of that the session holds.
+export function odpChartSource(parts: OdpParts): ChartPartSource {
+	return { opc: parts.opc, document: part => parts.document(part), objectEntries: path => parts.objectEntries(path) }
+}
 
 // The pptx package's chart parts, and those of a slide an undo restored after a save left its parts out: the bytes
 // its delete held (a chart and its workbook read as they were).
@@ -2658,6 +2787,8 @@ export interface SessionEdits {
 	rawParts(name: string): readonly RawPart[] | undefined
 	// The proof tally of every slide proved so far.
 	proofs(): ReadonlyMap<SlideRef, ProofTally>
+	// Holds a document as the source of shapes no part of the package has any more: its "raw:" name.
+	hold(document: XmlDocument): string
 	// Lets go of diagram parts ops held ("raw:" names) that a save wrote into the package's parts and no frame names now.
 	releaseHeld(names: readonly string[]): void
 }
@@ -2673,6 +2804,7 @@ export function sessionEdits(session: EngineSession): SessionEdits {
 		rawPart: name => state.raw.get(name)?.part,
 		rawParts: name => state.raw.get(name)?.parts,
 		proofs: () => state.proved,
+		hold: document => holdRaw(state, partsOf(session), document),
 		releaseHeld: names => {
 			const parts = pptxParts(session.deck)
 

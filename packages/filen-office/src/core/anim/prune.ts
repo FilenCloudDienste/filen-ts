@@ -13,6 +13,61 @@ export function holdMarkup(ctn: CommonTimeNode, raw: Uint8Array): void {
 	ctn.raw = raw
 }
 
+// Every node of a timing tree, each before its children, and those before its after-effects.
+export function timeNodes(root: TimeNode | undefined): TimeNode[] {
+	const out: TimeNode[] = []
+	const visit = (node: TimeNode): void => {
+		out.push(node)
+
+		for (const child of node.ctn.children) visit(child)
+		for (const child of node.ctn.subTnLst ?? []) visit(child)
+	}
+
+	if (root !== undefined) visit(root)
+
+	return out
+}
+
+// Whether a node at `depth` of the tree only holds effects: the root, a sequence, the pars of a click. Anything else is an
+// effect, or a part of one.
+export function holdsEffects(node: TimeNode, depth: number): boolean {
+	return depth === 0 || (depth === 1 && node.kind === "seq") || ((depth === 2 || depth === 3) && node.kind === "par")
+}
+
+// An ODF timing tree moved in place into another document: `to` gives a node's source element there. A node the document
+// does not hold is written from the model, an effect whole from the bytes it had (`bytes`).
+export function moveTimeNodes(
+	tree: TimingTree,
+	to: (node: TimeNode) => SourceRef | undefined,
+	bytes: (src: SourceRef) => Uint8Array | undefined
+): void {
+	const visit = (node: TimeNode, depth: number, covered: boolean): void => {
+		const ctn = node.ctn
+		let under = covered
+
+		if (ctn.src !== undefined) {
+			const src = to(node)
+
+			if (src === undefined && !covered && !holdsEffects(node, depth)) {
+				const held = heldMarkup(ctn) ?? bytes(ctn.src)
+
+				if (held !== undefined) {
+					holdMarkup(ctn, held)
+					under = true
+				}
+			}
+
+			if (src === undefined) delete ctn.src
+			else ctn.src = src
+		}
+
+		for (const child of ctn.children) visit(child, depth + 1, under)
+		for (const child of ctn.subTnLst ?? []) visit(child, depth + 1, under)
+	}
+
+	visit(tree.root, 0, false)
+}
+
 // Held markup put back where it was: the namespace declarations it was given to be read on its own that are in scope
 // there already (same prefix, same URI: `scope`, by prefix, "" for the default) taken off its start tag again, so
 // the element is the bytes it was.

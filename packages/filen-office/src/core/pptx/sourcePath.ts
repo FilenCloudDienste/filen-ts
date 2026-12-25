@@ -99,8 +99,9 @@ function childAt(document: XmlDocument, node: number, step: PathStep): number {
 }
 
 // A shape moved into or out of a group (grouped, ungrouped) has another path in the document written since: it is
-// found by its cNvPr id, unique on a slide (ECMA-376 §19.3.1.12), and the rest of the path is taken from it. An id two
-// elements share (an mc:AlternateContent's branches) finds nothing.
+// found by its cNvPr id, unique on a slide (ECMA-376 §19.3.1.12), and the rest of the path is taken from it. Where the
+// branches of one mc:AlternateContent share the id, a shape that was in a branch is the one in the same branch; any
+// other shared id finds nothing.
 function movedShape(document: XmlDocument, path: readonly PathStep[]): number | undefined {
 	let anchor = path.length - 1
 
@@ -110,17 +111,43 @@ function movedShape(document: XmlDocument, path: readonly PathStep[]): number | 
 
 	if (step === undefined) return undefined
 
-	let node = shapesById(document).get(`${step.name} ${step.id ?? ""}`) ?? -1
+	const found = shapesById(document).get(`${step.name} ${step.id ?? ""}`) ?? []
+	let node = found.length === 1 ? (found[0] as number) : sameBranch(document, path.slice(0, anchor + 1), found)
 
 	for (let k = anchor + 1; k < path.length && node >= 0; k++) node = childAt(document, node, path[k] as PathStep)
 
 	return node < 0 ? undefined : node
 }
 
-// Each shape element of a document by its name and cNvPr id (-1 where two share them), built once per document.
-const shapeIndexes = new WeakMap<XmlDocument, Map<string, number>>()
+// Of `found`, shapes sharing an id, the one in the branch of an mc:AlternateContent `path` (the shape's) ends in, when
+// they are all the branches of one; else -1.
+function sameBranch(document: XmlDocument, path: readonly PathStep[], found: readonly number[]): number {
+	const alternate = (name: string): boolean => name === "AlternateContent" || name.endsWith(":AlternateContent")
+	const at = path.findLastIndex(step => alternate(step.name))
+	const units = new Set(
+		found.map(node => {
+			let up = document.parent(node)
 
-function shapesById(document: XmlDocument): Map<string, number> {
+			while (up > 0 && !alternate(document.name(up))) up = document.parent(up)
+
+			return up
+		})
+	)
+	const [unit = -1] = units
+
+	if (at < 0 || units.size !== 1 || unit <= 0) return -1
+
+	let node = unit
+
+	for (let k = at + 1; k < path.length && node >= 0; k++) node = childAt(document, node, path[k] as PathStep)
+
+	return node
+}
+
+// The shape elements of a document by name and cNvPr id, built once per document.
+const shapeIndexes = new WeakMap<XmlDocument, Map<string, number[]>>()
+
+function shapesById(document: XmlDocument): Map<string, number[]> {
 	let index = shapeIndexes.get(document)
 
 	if (index !== undefined) return index
@@ -136,12 +163,24 @@ function shapesById(document: XmlDocument): Map<string, number> {
 
 		const key = `${document.name(node)} ${id}`
 
-		index.set(key, index.has(key) ? -1 : node)
+		const held = index.get(key)
+
+		if (held === undefined) index.set(key, [node])
+		else held.push(node)
 	}
 
 	shapeIndexes.set(document, index)
 
 	return index
+}
+
+// The only element `local` of a slide whose cNvPr id is `id`, or -1.
+export function shapeWithId(document: XmlDocument, local: string, id: number): number {
+	const found = [...shapesById(document)].flatMap(([key, nodes]) =>
+		key === `${local} ${String(id)}` || key.endsWith(`:${local} ${String(id)}`) ? nodes : []
+	)
+
+	return found.length === 1 ? (found[0] as number) : -1
 }
 
 export function isSourceRef(value: unknown): value is SourceRef {
@@ -150,6 +189,11 @@ export function isSourceRef(value: unknown): value is SourceRef {
 	const ref = value as Partial<Record<keyof SourceRef, unknown>>
 
 	return (ref.format === "pptx" || ref.format === "odp") && typeof ref.part === "string" && typeof ref.node === "number"
+}
+
+// Whether two refs index the same document (their nodes compare).
+export function sameDocument(a: SourceRef, b: SourceRef): boolean {
+	return a.part === b.part && a.epoch === b.epoch && (a.format !== "odp" || b.format !== "odp" || a.fragment === b.fragment)
 }
 
 // Rewrites every `src` under `root` in place (plain model objects, arrays and maps; typed arrays are skipped).

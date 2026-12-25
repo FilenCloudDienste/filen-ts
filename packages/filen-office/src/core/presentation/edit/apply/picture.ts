@@ -1,17 +1,18 @@
 import { imageWithinBudget } from "../../../opc/mediaPolicy"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../budget"
 import { refused, type Deck, type EdgeFractions, type FillProps, type Refused, type ShapeNode, type SlideNode } from "../../model"
-import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
+import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
 import { cloneModel, findShape } from "../changes"
 import type { InsertedImage, OpOf, PictureAdjust, PictureOp } from "../ops"
-import { applyShape, restoringProps } from "./shape"
+import { applyShape, imageInverse, restoringProps } from "./shape"
 import { isRefused } from "../../refusal"
 
 // The picture ops on the model, in place. A picture's image, crop and adjustments are its typed picture fill
 // (`props.fill`, model.ts): the fill is read from the source at the first edit (PictureReading) and written whole by
 // the picture emitters from then on. An image an op inserts lives in the deck's image registry until a save gives it
 // a part: the fill names it by its registry id (`inserted`), the render serves it as "inserted:<id>", the emitters add
-// its part. Every op but insert is undone by setting the prior fill back (undefined: the source's).
+// its part. Every op but insert is undone by setting the prior fill back (undefined: the source's); an ODP picture's new
+// image by putting its frame back.
 
 // A picture fill with its adjustments (a:blip's a:lum, a:grayscl, a:biLevel, a:duotone, a:alphaModFix, §20.1.8;
 // ODF draw:luminance, draw:contrast, draw:color-mode, draw:opacity). Present: they replace the source's; absent: the
@@ -400,14 +401,14 @@ function validAdjust(adjust: PictureAdjust): boolean {
 	return ranged(adjust.brightness) && ranged(adjust.contrast) && ranged(adjust.biLevel) && ranged(adjust.alpha)
 }
 
-function setFill(found: Found, op: Exclude<PictureOp, { kind: "insert" }>, fill: PictureFill): ApplyResult<typeof op> {
+function setFill(found: Found, op: Exclude<PictureOp, { kind: "insert" }>, fill: PictureFill, inverse?: Inverse): ApplyResult<typeof op> {
 	const prior = pictureFillOf(found.shape)
-	const back = restoringProps(op.target, { fill: prior === undefined ? undefined : cloneModel(prior) })
+	const back = inverse ?? { ops: [restoringProps(op.target, { fill: prior === undefined ? undefined : cloneModel(prior) })], bytes: 0 }
 
 	found.shape.props = { ...found.shape.props, fill }
 	found.node.revision++
 
-	return { kind: "applied", inverse: { ops: [back], bytes: 0 }, op }
+	return { kind: "applied", inverse: back, op }
 }
 
 function insert(deck: Deck, op: OpOf<"picture"> & { kind: "insert" }, context: ApplyContext): ApplyResult<typeof op> {
@@ -454,9 +455,13 @@ function applyOne(deck: Deck, op: PictureOp, context: ApplyContext): ApplyResult
 
 			// Change Picture keeps the box and the adjustments and resets the crop (as PowerPoint does).
 			const { part: _part, inserted, crop: _crop, ...rest } = base
+			const back = imageInverse(deck.format, found.node, found.shape, context)
+
+			if (back !== undefined && isRefused(back)) return back
+
 			const id = registerInsertedImage(deck, op.image, inserted)
 
-			return setFill(found, op, { ...rest, inserted: id })
+			return setFill(found, op, { ...rest, inserted: id }, back)
 		}
 		case "crop": {
 			if (op.crop !== undefined && !validEdges(op.crop)) return refused("malformed", "a crop past the picture")

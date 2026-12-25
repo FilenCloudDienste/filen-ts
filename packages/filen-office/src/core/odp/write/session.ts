@@ -1,3 +1,4 @@
+import { readOdpTiming } from "../../anim/odf"
 import { OdfNs, OdfStyleResolver, OdfStyleSheet } from "../../odf/index"
 import { nextShapeId } from "../../presentation/ids"
 import { masterOfSlide, textScaleOf, type DesignReading } from "../../presentation/edit/apply/design"
@@ -185,11 +186,11 @@ export function odpSourceReading(
 
 		return keep ? source.hold(document) : source.transient(document)
 	}
-	const shapesOf = (fragment: Fragment, container: number): ShapeNode[] => {
+	const shapesOf = (fragment: Fragment, container: number, fields: ShapeScope["text"]["fields"]): ShapeNode[] => {
 		let next = 1
 		const scope: ShapeScope = {
 			fragment,
-			text: {},
+			text: fields === undefined ? {} : { fields },
 			masterBoxes: new Map(),
 			nextId: () => ++next,
 			images: new Set(),
@@ -202,18 +203,20 @@ export function odpSourceReading(
 		for (let child = fragment.document.firstChildElement(container); child >= 0; child = fragment.document.nextSiblingElement(child))
 			nodes.push(child)
 
-		const shapes = readShapeElements(source.heldContext(), scope, nodes)
+		const shapes = parts.tally.apart(() => readShapeElements(source.heldContext(), scope, nodes))
+
+		parts.showUndrawn(shapes)
 
 		return shapes
 	}
 
-	const shapeOf = (raw: Uint8Array, keep: boolean): ShapeNode | Refused => {
+	const shapeOf = (slide: SlideNode, raw: Uint8Array, keep: boolean): ShapeNode | Refused => {
 		const fragment = hold(raw, true, keep)
 
 		if (!(fragment instanceof Fragment)) return fragment
 
 		const page = fragment.document.firstChildElement(fragment.document.documentElement())
-		const shape = shapesOf(fragment, page)[0]
+		const shape = shapesOf(fragment, page, parts.declFields(settingsOf(slide.ref)))[0]
 
 		return shape === undefined ? refused("malformed", "held shape markup") : shape
 	}
@@ -257,8 +260,8 @@ export function odpSourceReading(
 		newSlideRef: () => refs.next(),
 		holdsMedia,
 		movable: shape => isBoxWritable(shape, src => source.fragmentOf(src)),
-		readShape: (_slide, raw) => shapeOf(raw, true),
-		compareShape: (_slide, raw) => shapeOf(raw, false),
+		readShape: (slide, raw) => shapeOf(slide, raw, true),
+		compareShape: (slide, raw) => shapeOf(slide, raw, false),
 		rawParts(slide) {
 			const src = slide.src
 
@@ -288,10 +291,13 @@ export function odpSourceReading(
 				src: fragment.src(page),
 				showMasterShapes: true,
 				hidden: false,
-				shapes: shapesOf(fragment, page),
+				shapes: shapesOf(fragment, page, parts.pageTextFields(fragment, page)),
 				comments: [],
 				revision: 0
 			}
+			const timing = readOdpTiming(fragment, page, node.shapes, parts.budgets.timing)
+
+			if (timing !== undefined) node.timing = timing
 
 			for (let child = document.firstChildElement(page); child >= 0; child = document.nextSiblingElement(child)) {
 				if (fragment.name(child) !== "presentation:notes") continue
@@ -304,7 +310,7 @@ export function odpSourceReading(
 					src: fragment.src(child),
 					showMasterShapes: true,
 					hidden: false,
-					shapes: shapesOf(fragment, child),
+					shapes: shapesOf(fragment, child, undefined),
 					comments: [],
 					revision: 0
 				}

@@ -2,7 +2,7 @@ import { partKey, type Relationship, Relationships } from "../../opc/index"
 import type { CarriedPart, CarriedRelationship } from "../../presentation/edit/ops"
 import { refused, type Refused } from "../../presentation/model"
 import { Namespaces, NodeKind, XmlEditor, parseXml, type XmlDocument } from "../../xml/index"
-import { carryRelationship, heldRelationshipIds, heldRelationships } from "./parts"
+import { carryRelationship, givenRelationshipIds, heldRelationshipIds, heldRelationships } from "./parts"
 
 // Pasted markup on a slide (the shape op "paste"): the relationships it names in the part it was copied from are given
 // to the slide it lands on, each under an id the slide has free, and the markup's relationship attributes (r:embed,
@@ -135,7 +135,8 @@ export function carryRelationships(
 	const held = heldRelationships(input.deck, input.part)
 	const taken = new Set<string>([
 		...input.relationships.all.map(relationship => relationship.id),
-		...heldRelationshipIds(input.deck, input.part)
+		...heldRelationshipIds(input.deck, input.part),
+		...givenRelationshipIds(input.deck, input.part)
 	])
 	let highest = 0
 
@@ -174,8 +175,10 @@ export function carryRelationships(
 		seen.add(relationship.id)
 
 		const own = held.get(relationship.id)
-		// A part of another deck comes with its bytes: named in this deck, unless the op as applied names it already.
+		// A part of another deck, or a copy of this one's, comes with its bytes: named in this deck, unless the op as applied
+		// names it already.
 		const placed =
+			relationship.placed === true &&
 			!external &&
 			relationship.bytes !== undefined &&
 			own !== undefined &&
@@ -288,7 +291,8 @@ export function carryRelationships(
 				target,
 				...(bytes === undefined ? {} : { bytes }),
 				...(tree === undefined ? {} : { tree }),
-				...(accompanies === undefined ? {} : { with: accompanies })
+				...(accompanies === undefined ? {} : { with: accompanies }),
+				placed: true
 			})
 		}
 

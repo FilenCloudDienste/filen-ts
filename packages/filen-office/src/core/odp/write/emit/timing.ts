@@ -11,7 +11,8 @@ import type { OdpEmitFamily } from "../emit"
 export const emitOdpTiming: OdpEmitFamily = {
 	emit: (request, context) => {
 		const slide = request.slide
-		const src = slide.timing?.src ?? slide.src
+		// What names another document (an undo put the page back on markup it held) reads as no source here.
+		const src = slide.src
 		const document = context.document
 		const fragment =
 			document === undefined || src?.format !== "odp"

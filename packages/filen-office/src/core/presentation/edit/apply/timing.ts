@@ -1,7 +1,7 @@
 import { appendAll } from "../../../arrays"
 import type { AnimTarget, Behavior, Build, TimeCondition, TimeNode, TimingTree } from "../../../anim/model"
 import { isMediaBehavior } from "../../../anim/attributes"
-import { withoutTargets } from "../../../anim/prune"
+import { timeNodes, withoutTargets } from "../../../anim/prune"
 import {
 	IdAllocator,
 	readSequences,
@@ -56,23 +56,27 @@ function isRestore(node: TimeNode): boolean {
 	return node.ctn.raw !== undefined || node.ctn.children.some(isRestore)
 }
 
-// A held subtree as it goes back: its sources when they still read (the held bytes then dropped), else none.
-function putBack(node: TimeNode, context: ApplyContext): TimeNode {
+// A held subtree as it goes back: each node on its source while that reads; else the topmost one with held bytes is
+// written from them (what is under it with them), the rest from the model.
+function putBack(node: TimeNode, reads: (src: SourceRef | undefined) => boolean): TimeNode {
 	const copy = cloneModel(node)
-	const strip = (time: TimeNode, keepSource: boolean): void => {
-		if (!keepSource) delete time.ctn.src
-		if (time !== copy || keepSource) delete time.ctn.raw
+	const visit = ({ ctn }: TimeNode): void => {
+		const live = reads(ctn.src)
 
-		for (const child of time.ctn.children) strip(child, keepSource)
+		if (live || ctn.raw?.length === 0) delete ctn.raw
+		if (!live) delete ctn.src
+
+		for (const child of ctn.children) visit(child)
+		for (const child of ctn.subTnLst ?? []) visit(child)
 	}
 
-	strip(copy, (copy.ctn.raw?.length ?? 0) === 0 || sourceReads(copy.ctn.src, context))
+	visit(copy)
 
 	return copy
 }
 
 // `held`'s put-back subtrees merged into `live` (the same tree without them); a structure that differs refuses.
-function merge(held: TimeNode, live: TimeNode, context: ApplyContext): TimeNode | Refused {
+function merge(held: TimeNode, live: TimeNode, reads: (src: SourceRef | undefined) => boolean): TimeNode | Refused {
 	if (held.kind !== live.kind) return refused("stale", `timing node ${String(held.ctn.id)} changed since`)
 
 	const children: TimeNode[] = []
@@ -80,7 +84,7 @@ function merge(held: TimeNode, live: TimeNode, context: ApplyContext): TimeNode 
 
 	for (const child of held.ctn.children) {
 		if (child.ctn.raw !== undefined) {
-			children.push(putBack(child, context))
+			children.push(putBack(child, reads))
 
 			continue
 		}
@@ -89,7 +93,7 @@ function merge(held: TimeNode, live: TimeNode, context: ApplyContext): TimeNode 
 
 		if (now === undefined) return refused("stale", `timing node ${String(child.ctn.id)} is gone`)
 
-		const merged = merge(child, now, context)
+		const merged = merge(child, now, reads)
 
 		if ("reason" in merged) return merged
 
@@ -98,11 +102,15 @@ function merge(held: TimeNode, live: TimeNode, context: ApplyContext): TimeNode 
 
 	if (at !== live.ctn.children.length) return refused("stale", `timing node ${String(live.ctn.id)} gained children`)
 
-	// The live node with the condition lists the delete took references out of.
+	const { raw, ...own } = live.ctn
+
+	// The live node with the condition lists the delete took references out of. Markup an earlier undo gave it does not
+	// hold what goes back under it now.
 	return {
 		...live,
 		ctn: {
-			...live.ctn,
+			...own,
+			...(raw === undefined || held.ctn.children.some(isRestore) ? {} : { raw }),
 			stCondLst: held.ctn.stCondLst,
 			endCondLst: held.ctn.endCondLst,
 			...(held.ctn.prevCondLst === undefined ? {} : { prevCondLst: held.ctn.prevCondLst }),
@@ -110,6 +118,43 @@ function merge(held: TimeNode, live: TimeNode, context: ApplyContext): TimeNode 
 			children
 		}
 	} as TimeNode
+}
+
+// A put-back tree's nodes numbered apart from the slide's own: a save numbers an ODP page's time nodes anew
+// (core/odp/write/rebase.ts bindTiming), what an inverse holds keeps the numbers it had. `known`: the numbers of the
+// nodes the slide still has, by the ones `nodes` name them by; any other takes a free one where its own is `taken`.
+function numberApart(nodes: readonly TimeNode[], known: ReadonlyMap<number, number>, taken: ReadonlySet<number>): void {
+	const ids = new Map(known)
+	const free = new IdAllocator(new Set([...taken, ...nodes.map(node => node.ctn.id)]))
+
+	for (const { ctn } of nodes) if (!ids.has(ctn.id) && taken.has(ctn.id)) ids.set(ctn.id, free.take())
+
+	const renamed = (list: readonly TimeCondition[]): TimeCondition[] =>
+		list.map(condition => (condition.tn === undefined ? condition : { ...condition, tn: ids.get(condition.tn) ?? condition.tn }))
+
+	for (const { ctn } of nodes) {
+		ctn.id = ids.get(ctn.id) ?? ctn.id
+		ctn.stCondLst = renamed(ctn.stCondLst)
+		ctn.endCondLst = renamed(ctn.endCondLst)
+
+		if (ctn.prevCondLst !== undefined) ctn.prevCondLst = renamed(ctn.prevCondLst)
+		if (ctn.nextCondLst !== undefined) ctn.nextCondLst = renamed(ctn.nextCondLst)
+	}
+}
+
+// The number in `live` of each node of `held` that is not put back.
+function numbersIn(held: TimeNode, live: TimeNode, out = new Map<number, number>()): Map<number, number> {
+	out.set(held.ctn.id, live.ctn.id)
+
+	held.ctn.children
+		.filter(child => child.ctn.raw === undefined)
+		.forEach((child, k) => {
+			const now = live.ctn.children[k]
+
+			if (now !== undefined) numbersIn(child, now, out)
+		})
+
+	return out
 }
 
 // Whether a source ref still reads, asked once per document and epoch (refs of one epoch read alike).
@@ -131,31 +176,20 @@ function liveness(context: ApplyContext): (src: SourceRef | undefined) => boolea
 	}
 }
 
-// A tree held whole put back: each node on its source while that reads; else one with held bytes written from them
-// (what is under it with them), the rest from the model.
-function putWhole(held: TimingTree, context: ApplyContext): TimingTree {
-	const copy = cloneModel(held)
+// A tree held whole put back (putBack), its build list and the mc:AlternateContent it sat in with it.
+function putWhole(held: TimingTree, live: TimingTree | undefined, context: ApplyContext): TimingTree {
+	const { root, ...copy } = cloneModel(held)
+	const now = nodesOf(live)
+	const nodes = timeNodes(held.root)
+	const copies = timeNodes(root)
+
+	numberApart(
+		copies.filter((_, k) => !now.has(nodes[k] as TimeNode)),
+		new Map(),
+		new Set(nodes.flatMap(node => (now.has(node) ? [node.ctn.id] : [])))
+	)
+
 	const reads = liveness(context)
-	const visit = (node: TimeNode, covered: boolean): void => {
-		const ctn = node.ctn
-		const raw = ctn.raw
-		let under = covered
-
-		if (!covered && raw !== undefined && raw.length > 0 && !reads(ctn.src)) {
-			delete ctn.src
-			under = true
-		} else {
-			delete ctn.raw
-
-			if (!reads(ctn.src)) delete ctn.src
-		}
-
-		for (const child of ctn.children) visit(child, under)
-		for (const child of ctn.subTnLst ?? []) visit(child, under)
-	}
-
-	visit(copy.root, false)
-
 	const builds = copy.builds.map(build => {
 		const { raw, src, ...rest } = build
 
@@ -165,7 +199,7 @@ function putWhole(held: TimingTree, context: ApplyContext): TimingTree {
 	})
 
 	return {
-		root: copy.root,
+		root: putBack(root, reads),
 		builds,
 		...(reads(copy.src) ? { src: copy.src } : {}),
 		...(reads(copy.alternate) ? { alternate: copy.alternate } : {}),
@@ -174,10 +208,14 @@ function putWhole(held: TimingTree, context: ApplyContext): TimingTree {
 }
 
 function restored(held: TimingTree, live: TimingTree | undefined, context: ApplyContext): TimingTree | Refused {
-	if (held.root.ctn.raw !== undefined) return putWhole(held, context)
+	if (held.root.ctn.raw !== undefined) return putWhole(held, live, context)
 	if (live === undefined) return refused("stale", "the slide's timing changed since")
 
-	const root = merge(cloneModel(held.root), live.root, context)
+	const back = cloneModel(held.root)
+
+	numberApart(timeNodes(back), numbersIn(back, live.root), usedIds(live.root))
+
+	const root = merge(back, live.root, liveness(context))
 
 	if ("reason" in root) return root
 

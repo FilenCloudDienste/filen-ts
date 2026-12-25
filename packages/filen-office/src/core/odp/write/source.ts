@@ -1,4 +1,4 @@
-import { openOdp, type OdpParts } from "../read/document"
+import { cropShape, openOdp, type OdpParts } from "../read/document"
 import { readOdpTiming } from "../../anim/odf"
 import { Fragment, type OdpContext } from "../read/context"
 import { OdfStyleResolver, OdfStyleSheet, readContentPrologue, type StyleScope } from "../../odf/index"
@@ -16,7 +16,9 @@ import {
 } from "../../presentation/model"
 import { Namespaces, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
+import type { SavedPage } from "./savedPage"
 import { heldStyles } from "../../presentation/edit/apply/design"
+import { sourcePictureSize } from "../../presentation/edit/apply/picture"
 import { inheritedDeclarations } from "../../presentation/edit/canonical"
 import { RAW_PART_PREFIX } from "../../presentation/edit/ops"
 
@@ -44,6 +46,8 @@ export interface PageBaseline {
 	readonly revision: number
 	readonly notes: SlideNode | undefined
 	readonly notesRevision: number
+	// The page as the save read it, when it did not leave the page as its source has it (until the file lands).
+	readonly saved?: SavedPage
 }
 
 export class OdpWriteSource {
@@ -57,8 +61,8 @@ export class OdpWriteSource {
 	readonly retired = new Map<string, string>()
 	// Of each retired style, the style it followed in office:automatic-styles (null: the first), where it goes back.
 	readonly retiredAfter = new Map<string, string | null>()
-	// Presentation objects a save marked presentation:user-transformed (their box moved off the one the file had), by
-	// page and shape, with that box: moved back to it (an undo), they are written without the mark again.
+	// The box the file had each presentation object at that a save moved, by page and shape (and whether it was marked
+	// presentation:user-transformed there): moved back to it (an undo), it is marked as it was again.
 	readonly placeholderBoxes = new Map<string, Xfrm>()
 	// The mirror attributes a save first changed (draw:mirror-*, a picture's style:mirror), by page, shape and name, with
 	// the value the file had (undefined: none): turned back to it (an undo), the source's own spelling is written again.
@@ -221,15 +225,19 @@ export class OdpWriteSource {
 		return span === undefined ? undefined : this.fragment(span)
 	}
 
-	// A held page read as the reader reads its shapes (the pristine side of a page an undo restored).
-	readHeld(fragment: Fragment): { readonly slide: SlideNode; readonly notes: SlideNode | undefined } {
+	// A held page read as the reader reads its shapes (the pristine side of a page an undo restored). `fields`: the field
+	// texts of the page a held shape is on (its markup is held without the page's).
+	readHeld(
+		fragment: Fragment,
+		fields?: ShapeScope["text"]["fields"]
+	): { readonly slide: SlideNode; readonly notes: SlideNode | undefined } {
 		const document = fragment.document
 		const page = document.firstChildElement(document.documentElement())
 		const read = (container: number, kind: "slide" | "notes"): SlideNode => {
 			let next = 1
 			const scope: ShapeScope = {
 				fragment,
-				text: {},
+				text: kind === "slide" ? { fields: { ...fields, ...this.parts.pageTextFields(fragment, container) } } : {},
 				masterBoxes: new Map(),
 				nextId: () => ++next,
 				images: new Set(),
@@ -242,6 +250,13 @@ export class OdpWriteSource {
 			for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child))
 				nodes.push(child)
 
+			const shapes = this.parts.tally.apart(() => readShapeElements(this.heldContext(), scope, nodes))
+
+			this.parts.showUndrawn(shapes)
+
+			for (const clip of scope.clips)
+				cropShape(clip, sourcePictureSize(this.parts.deck, clip.part) ?? this.parts.knownPictureSize(clip.part))
+
 			return {
 				ref: -1 as SlideRef,
 				kind,
@@ -250,7 +265,7 @@ export class OdpWriteSource {
 				name: fragment.attributes(container).get("draw:name") ?? "",
 				showMasterShapes: true,
 				hidden: false,
-				shapes: readShapeElements(this.heldContext(), scope, nodes),
+				shapes,
 				comments: [],
 				revision: 0
 			}

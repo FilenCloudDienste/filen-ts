@@ -3,12 +3,13 @@ import { Relationships, crc32, parseRelationships, partKey } from "../../opc/ind
 import { classifyHyperlink } from "../../presentation/actions"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS } from "../../presentation/budget"
 import { shapeById } from "../../presentation/shapes"
-import type { PartChanges } from "../../presentation/edit/apply"
+import type { Dirt, PartChanges } from "../../presentation/edit/apply"
 import { creationId, nextSlideId } from "../../presentation/ids"
 import {
 	PresentationError,
 	refused,
 	slideViewAids,
+	type Action,
 	type Deck,
 	type Paragraph,
 	type Refused,
@@ -40,6 +41,7 @@ import {
 	equationWrapper,
 	sameModel,
 	sameShape,
+	sourceNode,
 	xfrmXml,
 	type EmitContext,
 	type Pristine
@@ -50,6 +52,7 @@ import { builtinTableStyleIds, builtinTableStylesPart } from "./emit/table"
 import { showPrMarkup, spliceShowPr, spliceViewPr, viewPrPart } from "./emit/presentation"
 import { layoutIdsOf, spliceDesign } from "./emit/design"
 import { spliceNotes } from "./emit/notes"
+import { madeNotesPart } from "../../presentation/notes"
 import { spliceComments } from "./emit/comment"
 import { DEFAULT_SHOW } from "../read/props"
 import {
@@ -318,18 +321,39 @@ function setXfrmAttributes(editor: XmlEditor, r: PartReader, element: number, xf
 	return true
 }
 
+// A shape element's cNvPr, else -1.
+function idNode(r: PartReader, element: number): number {
+	for (let child = r.first(element); child >= 0; child = r.next(child))
+		if (r.local(child).startsWith("nv")) return r.child(child, r.group(child), "cNvPr")
+
+	return -1
+}
+
+// An element's markup with another id.
+function withId(document: XmlDocument, node: number, id: number): string {
+	const spans = document.attributeSpans(node)
+
+	for (let k = 0; k < spans.length; k += 4) {
+		if (decodeUtf8(document.bytes, spans[k] ?? 0, spans[k + 1] ?? 0) !== "id") continue
+
+		const head = decodeUtf8(document.bytes, document.start(node), spans[k + 2] ?? 0)
+
+		return `${head}${String(id)}${decodeUtf8(document.bytes, spans[k + 3] ?? 0, document.end(node))}`
+	}
+
+	return decodeUtf8(document.raw(node))
+}
+
 // The branches' copies of a shape inside an mc:AlternateContent (same cNvPr id, same element; or, directly under a
 // branch, any element: a Zoom's or chartex's graphic frame whose Fallback is a picture, group or shape), so a move
-// updates every branch.
+// updates every branch; the shape itself where the markup held has it without one (`unit` is it).
 function branchCopies(r: PartReader, unit: number, element: number): number[] {
 	const document = r.document
 	const local = r.local(element)
 	const idOf = (node: number): string | undefined => {
-		for (let child = r.first(node); child >= 0; child = r.next(child)) {
-			if (r.local(child).startsWith("nv")) return r.attr(r.child(child, r.group(child), "cNvPr"), "id")
-		}
+		const at = idNode(r, node)
 
-		return undefined
+		return at < 0 ? undefined : r.attr(at, "id")
 	}
 	const branchChild = (node: number): boolean => {
 		const parent = document.parent(node)
@@ -340,7 +364,7 @@ function branchCopies(r: PartReader, unit: number, element: number): number[] {
 	const top = branchChild(element)
 	const out: number[] = []
 
-	for (let node = unit + 1; node < document.count && document.start(node) < document.end(unit); node++) {
+	for (let node = unit; node < document.count && document.start(node) < document.end(unit); node++) {
 		if (r.group(node) !== r.group(element) || (r.local(node) !== local && !(top && branchChild(node)))) continue
 		if (idOf(node) === id) out.push(node)
 	}
@@ -388,7 +412,13 @@ function zoomPictureXfrms(r: PartReader, frame: number, from: Xfrm, to: Xfrm, ou
 	}
 }
 
-// Builds the reader's view of a part again from its source (a fresh tally, nothing counted against the deck).
+// What a link of held markup reads as when what it names is gone since (its slide's part, or its relationship): a jump
+// to no slide the model names, so the link is written from the model and never kept as it stands.
+const NO_SLIDE = -1 as SlideRef
+const LOST_LINK: Action = { kind: "slide", slide: NO_SLIDE }
+
+// Builds the reader's view of a part again from its source (a fresh tally, nothing counted against the deck). `heldAs`:
+// the zip name the part had when the session took it, for one it holds.
 function readPristine(
 	writer: PackageWriter,
 	index: PptxPartIndex,
@@ -397,8 +427,10 @@ function readPristine(
 	part: string,
 	document: XmlDocument,
 	relationships: Relationships,
-	epoch: number = index.epoch
+	epoch: number = index.epoch,
+	heldAs?: string
 ): Pristine {
+	const held = isRawPart(part)
 	const read = readSlidePart({
 		ref: node.ref,
 		part,
@@ -412,12 +444,21 @@ function readPristine(
 		},
 		refOf: name => index.refOf(name),
 		themeOf: name => (node.theme !== undefined && partKey(node.theme.part) === partKey(name) ? node.theme : undefined),
-		action: (reader, rels, target) =>
-			classifyHyperlink(reader, rels, target, name => {
+		action: (reader, rels, target) => {
+			const id = held ? reader.rel(target, "id") : undefined
+
+			if (id !== undefined && id !== "" && rels.byId(id) === undefined) return LOST_LINK
+
+			return classifyHyperlink(reader, rels, target, name => {
+				if (heldAs !== undefined && partKey(name) === partKey(heldAs)) return node.ref
+
 				const ref = index.refOf(name)
 
-				return ref !== undefined && baseSlides.has(ref) ? ref : undefined
+				if (ref !== undefined && baseSlides.has(ref)) return ref
+
+				return held && !writer.opc.has(zipName(name)) ? NO_SLIDE : undefined
 			})
+		}
 	})
 	const shapes = new Map<number, ShapeNode>()
 	const paragraphs = new Map<number, Paragraph>()
@@ -481,6 +522,8 @@ class Splice {
 	private baseRefs = new Set<SlideRef>()
 	// Final slide parts (zip names) by ref.
 	private readonly finalParts = new Map<SlideRef, string>()
+	// The part a slide restored from held parts is written to, by the key of the part it had when they were taken.
+	private readonly restoredSlides = new Map<string, string>()
 	private readonly removedSlides = new Set<string>()
 	private readonly rawPristines = new Map<string, Pristine | undefined>()
 	// The sections as written (slides in no section joined to the one before them), when the list was rewritten.
@@ -601,6 +644,18 @@ class Splice {
 		return out
 	}
 
+	// Whether a slide the package has as `part` reads from another part of it (a copy, from its source's).
+	private readsAnother(ref: SlideRef, part: string): boolean {
+		const src = this.deck.nodes.get(ref)?.src
+
+		return (
+			src?.format === "pptx" &&
+			!isRawPart(src.part) &&
+			src.epoch === this.index.epoch &&
+			partKey(zipName(src.part)) !== partKey(zipName(part))
+		)
+	}
+
 	async run(): Promise<SpliceSnapshot | Refused> {
 		const { writer, deck } = this
 		const presentation = await this.base()
@@ -617,9 +672,11 @@ class Splice {
 			const base = name === undefined ? undefined : this.baseByKey.get(partKey(name))
 
 			// The package's part is this slide's only when the index binds it to this slide: a slide the session holds
-			// under a name a save gave another node (deleted while that save landed, then restored) is written anew.
+			// under a name a save gave another node (deleted while that save landed, then restored) is written anew. So is a
+			// copy made again after the save that wrote it was undone: it reads from its source.
 			if (
 				base !== undefined &&
+				!this.readsAnother(ref, base.part) &&
 				!kept.has(partKey(base.part)) &&
 				this.changesOf(base.part)?.change !== "added" &&
 				this.index.refOf(modelName(base.part)) === ref
@@ -640,6 +697,12 @@ class Splice {
 
 			this.finalParts.set(ref, nameOf)
 			added.push({ ref, node })
+
+			if (node.src?.format !== "pptx" || !isRawPart(node.src.part)) continue
+
+			const held = this.source.raw?.part(node.src.part)
+
+			if (held !== undefined) this.restoredSlides.set(partKey(zipName(held.name)), nameOf)
 		}
 
 		for (const slide of this.baseSlides) if (!kept.has(partKey(slide.part))) this.removedSlides.add(partKey(slide.part))
@@ -689,7 +752,12 @@ class Splice {
 			const ref = this.index.refOf(modelName(name))
 			const node = ref === undefined ? undefined : deck.nodes.get(ref)
 
-			if (node === undefined) return refused("failed", `The changed part ${part} has no parsed node`)
+			if (node === undefined) {
+				// Notes taken back while the save that wrote them landed and made again since: emit/notes.ts writes them.
+				if (ref === undefined && madeNotesPart(deck, name)) continue
+
+				return refused("failed", `The changed part ${part} has no parsed node`)
+			}
 
 			const result = await this.spliceNode(node, name, change)
 
@@ -771,7 +839,8 @@ class Splice {
 			changes: this.input.changes,
 			mainPart: this.mainPart,
 			slidePart: (ref: SlideRef) => this.finalParts.get(ref),
-			slideId: (ref: SlideRef) => this.writtenIds.get(ref)
+			slideId: (ref: SlideRef) => this.writtenIds.get(ref),
+			refOf: (part: string) => this.index.refOf(part)
 		}
 		const notesResult = await spliceNotes(review)
 
@@ -1022,6 +1091,7 @@ class Splice {
 				designed ? encodeUtf8(await writer.writtenText(original)) : await writer.opc.read(original)
 			)
 			await writer.copyRelationships(original, own, original, own)
+			await writer.reserveHeld(original, own)
 
 			const relationships = designed
 				? new Relationships(
@@ -1144,8 +1214,11 @@ class Splice {
 				original,
 				name,
 				relationship => (relationshipKind(relationship.type) === "notesSlide" ? notesName : undefined),
-				relationship => !notesGone || relationshipKind(relationship.type) !== "notesSlide"
+				relationship => !notesGone || relationshipKind(relationship.type) !== "notesSlide",
+				// The model leaves a copy's link to the slide it was copied from on that slide.
+				this.index.refOf(modelName(original)) === ref ? name : original
 			)
+			await writer.reserveHeld(original, name)
 
 			const refusal = await this.writeFromSource(
 				name,
@@ -1158,7 +1231,8 @@ class Splice {
 
 			if (refusal !== undefined) return refusal
 
-			// Relationships an element pasted onto the source (not saved since) names: the copy's markup names them too.
+			// Relationships an element pasted onto the copy names, and those of one pasted onto its source (not saved since).
+			if (writer.hasReleasedMedia(name)) writer.restoreMedia(name, await writer.writtenText(name))
 			if (writer.hasReleasedMedia(original)) writer.restoreMedia(name, await writer.writtenText(name), original)
 
 			await writer.dropUnnamedCopies(name)
@@ -1423,14 +1497,15 @@ class Splice {
 
 	// A new part written from the markup it was made from (a copy's source, a held part), with its node's model spliced
 	// in: holes copy that markup, so what the model does not hold stays. `sourcePart` and `relationships` are the
-	// source's (what the node's refs name); `copy` gives a copied slide its own p14:creationId.
+	// source's (what the node's refs name); `copy` gives a copied slide its own p14:creationId; `heldAs` as readPristine's.
 	private async writeFromSource(
 		name: string,
 		node: SlideNode,
 		sourcePart: string,
 		relationships: Relationships,
 		epoch: number,
-		copy: boolean
+		copy: boolean,
+		heldAs?: string
 	): Promise<Refused | undefined> {
 		const writer = this.writer
 		const document = await writer.loadDocument(name)
@@ -1438,8 +1513,8 @@ class Splice {
 
 		if (refusal !== undefined) return refusal
 
-		const pristine = readPristine(writer, this.index, this.baseRefs, node, sourcePart, document, relationships, epoch)
-		const context = this.context(document, modelName(name), pristine, relationships)
+		const pristine = readPristine(writer, this.index, this.baseRefs, node, sourcePart, document, relationships, epoch, heldAs)
+		const context = this.context(document, modelName(name), pristine, relationships, heldAs)
 		const r = partReader(document)
 		const overlay: Overlay = new Map()
 
@@ -1558,6 +1633,10 @@ class Splice {
 				if (relationship.external || relationship.partName === undefined || notesGone(part, relationship)) continue
 
 				const key = partKey(relationship.partName)
+
+				// Another slide is only jumped to, never this one's to write (its removal took both).
+				if (key !== slideKey && relationshipKind(relationship.type) === "slide") continue
+
 				const target = byKey.get(key)
 
 				if (target === undefined) continue
@@ -1625,7 +1704,8 @@ class Splice {
 				if (target === undefined || notesGone(part, relationship)) continue
 
 				if (!relationship.external) {
-					const mapped = names.get(partKey(target))
+					const jump = relationshipKind(relationship.type) === "slide"
+					const mapped = names.get(partKey(target)) ?? (jump ? this.restoredSlides.get(partKey(target)) : undefined)
 
 					if (mapped !== undefined) {
 						target = mapped
@@ -1633,7 +1713,7 @@ class Splice {
 						// The source already lacked it when the part was held: written back as it was (gate 2: inherited).
 						writer.inheritedMissing.add(partKey(target))
 					} else if (!writer.exists(target) && !this.designLayout(relationship.type, target)) {
-						if (relationshipKind(relationship.type) !== "slide")
+						if (!jump)
 							return refused("stale", `The restored ${part.name} relates to ${target}, neither held nor in the package`)
 
 						gone.push({
@@ -1643,15 +1723,32 @@ class Splice {
 					}
 				}
 
-				edit.add(relationship.type, target, relationship.external, relationship.id)
+				// Under the id the held markup names, retired by a save or not.
+				edit.restore(relationship.type, target, relationship.id, relationship.external)
 			}
 		}
 
 		for (const { source, relationship } of gone) await this.dangling(source, relationship)
 
-		const refusal = await this.writeFromSource(name, node, src?.part ?? name, relsOf(slide), src?.epoch ?? this.index.epoch, false)
+		const from = zipName(slide.name)
+
+		await writer.reserveHeld(from, name)
+
+		const refusal = await this.writeFromSource(
+			name,
+			node,
+			src?.part ?? name,
+			relsOf(slide),
+			src?.epoch ?? this.index.epoch,
+			false,
+			from
+		)
 
 		if (refusal !== undefined) return refusal
+
+		// Media a save let go of before the slide was deleted (a picture, a background an undo put back since).
+		if (writer.hasReleasedMedia(name)) writer.restoreMedia(name, await writer.writtenText(name))
+		if (writer.hasReleasedMedia(from)) writer.restoreMedia(name, await writer.writtenText(name), from)
 		if (layoutPart !== undefined) await this.retargetLayout(name, layoutPart)
 
 		// Its notes slide, from the held markup with the notes node's edits spliced in.
@@ -1669,13 +1766,21 @@ class Splice {
 			if (this.source.raw?.document(notesSrc.part) === undefined)
 				return refused("stale", `The restored notes ${notesSrc.part} are not held`)
 
-			return this.writeFromSource(notesName, notesNode, notesSrc.part, relsOf(notesHeld), notesSrc.epoch, false)
+			return this.writeFromSource(
+				notesName,
+				notesNode,
+				notesSrc.part,
+				relsOf(notesHeld),
+				notesSrc.epoch,
+				false,
+				zipName(notesHeld.name)
+			)
 		}
 
 		return undefined
 	}
 
-	private context(document: XmlDocument, owner: string, pristine: Pristine, relationships: Relationships): EmitContext {
+	private context(document: XmlDocument, owner: string, pristine: Pristine, relationships: Relationships, heldAs?: string): EmitContext {
 		return {
 			deck: this.deck,
 			document,
@@ -1688,14 +1793,21 @@ class Splice {
 				? {}
 				: {
 						rawDocument: this.source.raw.document.bind(this.source.raw),
-						rawPristine: (name: string) => this.rawPristine(name, pristine.slide, relationships)
+						rawPristine: (name: string) =>
+							name === pristine.part ? pristine : this.rawPristine(name, pristine.slide, relationships, heldAs),
+						rawPieces: (held: EmitContext, shape: ShapeNode, pieces: readonly EmitPiece[]) => {
+							const document = held.document as XmlDocument
+							const alternates = this.alternateXfrms(held, partReader(document), [shape])
+
+							return isRefused(alternates) ? alternates : assemble(document, pieces, alternates)
+						}
 					})
 		}
 	}
 
 	// A held shape document read as the reader reads it, once per save (its shapes are spliced against it, so what
 	// still reads as it was is copied as its bytes); undefined when it is not held or does not read.
-	private rawPristine(name: string, node: SlideNode, relationships: Relationships): Pristine | undefined {
+	private rawPristine(name: string, node: SlideNode, relationships: Relationships, heldAs?: string): Pristine | undefined {
 		if (this.rawPristines.has(name)) return this.rawPristines.get(name)
 
 		const document = this.source.raw?.document(name)
@@ -1705,7 +1817,7 @@ class Splice {
 			pristine =
 				document === undefined
 					? undefined
-					: readPristine(this.writer, this.index, this.baseRefs, node, name, document, relationships)
+					: readPristine(this.writer, this.index, this.baseRefs, node, name, document, relationships, this.index.epoch, heldAs)
 		} catch (error) {
 			// A held element that is no slide tree (no reader's view of it): written from the model over it.
 			if (!(error instanceof PresentationError) && !(error instanceof SlidePartError)) throw error
@@ -1742,21 +1854,28 @@ class Splice {
 		let failure: Refused | undefined
 
 		walk(shapes, shape => {
-			if (shape.lock !== "alternateContent" || shape.src === undefined || pristine === undefined || failure !== undefined) return
+			if (shape.lock !== "alternateContent" || pristine === undefined || failure !== undefined) return
 
-			const before = pristine.shapes.get(shape.src.node)
+			// One held as other markup is written from there (rawPieces).
+			const element = sourceNode(context, shape.src)
+			const before = pristine.shapes.get(element)
 
 			if (before === undefined) return
 
 			const moved = shape.xfrm !== undefined && !sameModel(shape.xfrm, before.xfrm)
 			const values = keptScale(shape, before)
+			// A copy's (a duplicated or pasted group's member).
+			const renamed = shape.id !== before.id
 
-			if (!moved && values === undefined) return
+			if (!moved && !renamed && values === undefined) return
 
-			const unit = alternateUnit(context, shape.src.node)
+			const unit = alternateUnit(context, element)
 
-			for (const copy of branchCopies(r, unit, shape.src.node)) {
+			for (const copy of branchCopies(r, unit, element)) {
 				const node = xfrmNode(r, copy)
+				const named = renamed ? idNode(r, copy) : -1
+
+				if (named >= 0) out.set(named, withId(document, named, shape.id))
 
 				const group = r.local(copy) === "grpSp"
 
@@ -1820,7 +1939,7 @@ class Splice {
 		// Slide parts written by their own families (p:timing, p:transition, the background): asked for, never assumed.
 		if (
 			slideDirt?.kind === "slidePart" &&
-			(slideDirt.part === "timing" || slideDirt.part === "transition" || slideDirt.part === "background")
+			(slideDirt.part === "timing" || slideDirt.part === "transition" || (slideDirt.part === "background" && surgical))
 		) {
 			const result = emitPptx(
 				emitFamilyOf({ slide: node, touch: { kind: "slide", slide: node.ref, dirt: slideDirt } }),
@@ -1830,7 +1949,8 @@ class Splice {
 
 			if (result.kind === "refused") return result
 
-			// A whole-root rewrite writes the timing and the transition in their slots; a surgical one puts them in place here.
+			// A whole-root rewrite writes each in its slot (the background, edited in place by its family, is not asked for
+			// then); a surgical one puts them in place here.
 			if (surgical && slideDirt.part === "timing" && result.kind === "markup") placeTiming(editor, document, r, root, result.pieces)
 			if (surgical && slideDirt.part === "transition" && result.kind === "markup")
 				placeTransition(editor, document, assemble(document, result.pieces))
@@ -1870,13 +1990,25 @@ class Splice {
 		if (isRefused(overlay)) return overlay
 		if (layoutList !== undefined) overlay.set(layoutList.node, layoutList.markup)
 
-		for (const [at, markup] of overlay) editor.replace(at, markup)
+		// The changed shapes, a group before its members: one written again holds its members as they are now, so nothing
+		// inside it is written a second time.
+		const changed: [shape: ShapeNode, dirt: Dirt, groups: readonly ShapeNode[]][] = []
+		const rewritten = new Set<ShapeNode>()
+		const collect = (shapes: readonly ShapeNode[], groups: readonly ShapeNode[]): void => {
+			for (const shape of shapes) {
+				const dirt = change.shapes.get(shape.id)
 
-		for (const [id, dirt] of change.shapes) {
-			const shape = shapeById(node.shapes, id)
+				if (dirt !== undefined) changed.push([shape, dirt, groups])
+				if (shape.children !== undefined) collect(shape.children, [...groups, shape])
+			}
+		}
 
-			if (shape?.src === undefined) continue
+		if (change.shapes.size > 0) collect(node.shapes, [])
 
+		for (const [shape, dirt, groups] of changed) {
+			if (shape.src === undefined) continue
+
+			const id = shape.id
 			const element = shape.src.node
 
 			if (shape.lock === "alternateContent") {
@@ -1887,6 +2019,8 @@ class Splice {
 
 				continue
 			}
+
+			if (groups.some(group => rewritten.has(group))) continue
 
 			// A shape of an equation wrapper is written in place of the whole wrapper (its Fallback goes with it), only
 			// when it changed.
@@ -1918,8 +2052,12 @@ class Splice {
 
 			if (isRefused(markup)) return markup
 
-			replaceChanged(editor, document, wrapper >= 0 ? wrapper : element, assemble(document, markup))
+			replaceChanged(editor, document, wrapper >= 0 ? wrapper : element, assemble(document, markup, overlay))
+			rewritten.add(shape)
 		}
+
+		// What a rewritten group holds of them went into its markup.
+		for (const [at, markup] of overlay) if (!editor.covered(at)) editor.replace(at, markup)
 
 		this.expect(name, node)
 
@@ -1963,9 +2101,7 @@ class Splice {
 		const listChanged =
 			finalOrder.length !== baseOrder.length || finalOrder.some((part, index) => partKey(part) !== partKey(baseOrder[index] ?? ""))
 		const ids = new Map<SlideRef, number>()
-		const listed = new Set(this.baseSlides.map(slide => slide.id))
-		const assigned = this.index.assignedSlideIds
-		const used = [...listed, ...(assigned?.values() ?? [])]
+		const used = [...this.baseSlides.map(slide => slide.id), ...(this.index.assignedSlideIds?.values() ?? [])]
 		const prefix = (uri: string, fallback: string): string => r.namespaces.prefixFor(root, uri) ?? fallback
 		const p = prefix(P_MAIN, "p")
 		const rel = prefix(URIS["r"] ?? "", "r")
@@ -1980,6 +2116,9 @@ class Splice {
 		this.writtenIds = ids
 
 		const bases = deck.slides.map(ref => this.baseByKey.get(partKey(this.finalParts.get(ref) ?? "")))
+		// Ids of the slides that stay and of the new ones written so far (a removed slide's is free for its own slide,
+		// written into another part).
+		const taken = new Set(bases.map(base => base?.id))
 
 		for (const [index, ref] of deck.slides.entries()) {
 			const part = this.finalParts.get(ref) ?? ""
@@ -1992,15 +2131,18 @@ class Splice {
 				continue
 			}
 
-			const own = assigned?.get(ref)
-			const id = own !== undefined && !listed.has(own) ? own : nextSlideId(used)
+			const own = this.index.heldSlideId?.(ref)
+			const id = own !== undefined && !taken.has(own) ? own : nextSlideId(used)
 
 			if (id === undefined) return refused("tooLarge", "No free slide id")
 
 			used.push(id)
+			taken.add(id)
 			ids.set(ref, id)
 			rIds.set(ref, writer.relate(main, part, SLIDE_RELATIONSHIP))
 		}
+
+		this.index.noteWrittenSlideIds?.(ids)
 
 		if (listChanged) {
 			const list = r.child(root, G.P, "sldIdLst")
@@ -2562,8 +2704,10 @@ export async function spliceSnapshot(input: PptxSaveInput): Promise<SpliceSnapsh
 
 	const writer = new PackageWriter(input.source.package, await input.source.package.contentTypes())
 
-	writer.issue(input.deck)
-
+	writer.issue(
+		input.deck,
+		Array.from(input.deck.nodes.values(), node => node.part)
+	)
 	writer.keepParts(input.keep ?? [])
 	writer.holdParts(heldDeckParts(input.deck))
 	beginDiagramFacts(input.deck)

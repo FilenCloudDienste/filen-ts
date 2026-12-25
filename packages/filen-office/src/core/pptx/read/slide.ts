@@ -146,6 +146,7 @@ function hfOf(r: PartReader, node: number): HeaderFooterFlags | undefined {
 	}
 }
 
+// Its source is the p:bg: an undo writes that element back.
 function backgroundOf(context: ReadContext, bg: number): Background | undefined {
 	const r = context.reader
 
@@ -165,7 +166,7 @@ function backgroundOf(context: ReadContext, bg: number): Background | undefined 
 					? { kind: "solid", color: { kind: "srgb", rgb: "FFFFFF", mods: [{ name: "alpha", value: 0 }] } }
 					: fill,
 			...(shade === undefined ? {} : { shadeToTitle: shade }),
-			src: sourceRef(context, bgPr)
+			src: sourceRef(context, bg)
 		}
 	}
 
@@ -174,7 +175,7 @@ function backgroundOf(context: ReadContext, bg: number): Background | undefined 
 	if (bgRef >= 0) {
 		const color = colorIn(r, bgRef)
 
-		return { kind: "ref", idx: r.int(bgRef, "idx") ?? 0, ...(color === undefined ? {} : { color }), src: sourceRef(context, bgRef) }
+		return { kind: "ref", idx: r.int(bgRef, "idx") ?? 0, ...(color === undefined ? {} : { color }), src: sourceRef(context, bg) }
 	}
 
 	return undefined

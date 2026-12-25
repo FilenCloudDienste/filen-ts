@@ -599,7 +599,7 @@ function paragraphIds(
 			for (const [index, paragraph] of (shape.text?.paragraphs ?? []).entries()) {
 				const src = paragraph.src
 
-				if (src?.format !== "odp" || src.fragment !== fragment.offset) continue
+				if (src?.format !== "odp" || src.part !== fragment.part || src.fragment !== fragment.offset) continue
 
 				const attributes = fragment.attributes(src.node)
 
@@ -624,7 +624,7 @@ function shapeIds(fragment: Fragment, shapes: readonly ShapeNode[]): Map<string,
 	const out = new Map<string, number>()
 	const visit = (list: readonly ShapeNode[]): void => {
 		for (const shape of list) {
-			if (shape.src?.format === "odp" && shape.src.fragment === fragment.offset) {
+			if (shape.src?.format === "odp" && shape.src.part === fragment.part && shape.src.fragment === fragment.offset) {
 				const attributes = fragment.attributes(shape.src.node)
 
 				for (const name of ["xml:id", "draw:id"]) {
@@ -1107,7 +1107,8 @@ function pluginPlayback(fragment: Fragment, shapes: readonly ShapeNode[]): Media
 
 			const src = shape.src
 
-			if (shape.frame?.kind !== "media" || src?.format !== "odp" || src.fragment !== fragment.offset) continue
+			if (shape.frame?.kind !== "media" || src?.format !== "odp" || src.part !== fragment.part || src.fragment !== fragment.offset)
+				continue
 
 			let loop = false
 			let mute = false
@@ -1307,7 +1308,7 @@ export interface OdpTimingContext {
 
 // The id the writer names a target shape by: its source xml:id (else draw:id), or `prefix` + "id" + its model id.
 export function odpTargetId(shape: ShapeNode, fragment?: Fragment, prefix = ""): string {
-	if (fragment !== undefined && shape.src?.format === "odp" && shape.src.fragment === fragment.offset) {
+	if (shape.src?.format === "odp" && shape.src.part === fragment?.part && shape.src.fragment === fragment.offset) {
 		const attributes = fragment.attributes(shape.src.node)
 		const id = attributes.get("xml:id") ?? attributes.get("draw:id")
 
@@ -1328,7 +1329,7 @@ export function odpParagraphKey(shape: number, paragraph: number): string {
 export function odpParagraphId(shape: ShapeNode, index: number, fragment?: Fragment, prefix = ""): string {
 	const src = odpOwnParagraphSource(shape, index)
 
-	if (fragment !== undefined && src?.format === "odp" && src.fragment === fragment.offset) {
+	if (src?.format === "odp" && src.part === fragment?.part && src.fragment === fragment.offset) {
 		const attributes = fragment.attributes(src.node)
 		const id = attributes.get("xml:id") ?? attributes.get("text:id")
 
@@ -1385,14 +1386,27 @@ export function odpParagraphTargets(tree: TimingTree | undefined): readonly { re
 
 // The shapes a slide's timing targets (their written elements need the ids odpTargetId gives).
 export function odpTargetIds(tree: TimingTree | undefined): ReadonlySet<number> {
+	return targetedShapes(tree, () => true, true)
+}
+
+// Of those, the ones its markup names by their own ids (not only by a paragraph's, or by the playback a medium's frame
+// holds).
+export function odpShapeTargets(tree: TimingTree | undefined): ReadonlySet<number> {
+	return targetedShapes(tree, target => !(target.kind === "text" && target.unit === "para" && target.start === target.end), false)
+}
+
+function targetedShapes(tree: TimingTree | undefined, counts: (target: AnimTarget) => boolean, media: boolean): ReadonlySet<number> {
 	const out = new Set<number>()
 	const add = (target: AnimTarget | undefined): void => {
-		if (target !== undefined && target.kind !== "slide" && target.kind !== "sound") out.add(target.shape)
+		if (target !== undefined && target.kind !== "slide" && target.kind !== "sound" && counts(target)) out.add(target.shape)
 	}
 	const visit = (node: TimeNode): void => {
 		for (const c of [...node.ctn.stCondLst, ...node.ctn.endCondLst]) add(c.tgtEl)
 
-		if (node.kind === "behavior") add(isMediaBehavior(node.behavior) ? node.behavior.target : node.behavior.common.target)
+		if (node.kind === "behavior") {
+			if (!isMediaBehavior(node.behavior)) add(node.behavior.common.target)
+			else if (media) add(node.behavior.target)
+		}
 
 		for (const child of node.ctn.children) visit(child)
 		for (const child of node.ctn.subTnLst ?? []) visit(child)
@@ -1582,9 +1596,7 @@ class OdfTimingWriter {
 		const src = node.ctn.src
 		const fragment = this.fragment
 
-		return fragment !== undefined && src?.format === "odp" && src.fragment === fragment.offset && src.epoch === fragment.epoch
-			? src.node
-			: -1
+		return src !== undefined && fragment?.holds(src) === true ? src.node : -1
 	}
 
 	// The element an iterated container's first behaviour animates.

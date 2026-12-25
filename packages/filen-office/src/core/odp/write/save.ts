@@ -18,7 +18,7 @@ import { mediaDropped, noteRestoredMedia } from "../../presentation/restoredMedi
 import { PresentationError, refused, type Deck, type Refused, type SlideNode, type SlideRef } from "../../presentation/model"
 import { Namespaces, NodeKind, XmlError, decodeUtf8, parseXml } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
-import { openOdp, type OdpOpen, type OdpParts } from "../read/document"
+import { openOdp, type HeldEntry, type OdpOpen, type OdpParts } from "../read/document"
 import { packagePart } from "../read/fills"
 import { notesDiffer, slideDiffers } from "./meaning"
 import { withManifestEntries, withoutManifestEntries } from "./manifestPrune"
@@ -83,7 +83,10 @@ export async function odpSnapshot(input: OdpSaveInput): Promise<OdpSnapshot | Re
 	)
 
 	// What a save let go of reads as the package's while the session holds it (a picture an undo put back).
-	parts.holdMedia(name => heldOdpMedia(input.deck, name))
+	parts.holdMedia(
+		name => heldOdpMedia(input.deck, name),
+		path => heldOdpObject(input.deck, path)
+	)
 
 	const splice = await odpSplice(input)
 
@@ -223,7 +226,7 @@ interface HeldMedia {
 
 // One thing the markup names: a picture or medium (its entry), or an object (its folder, by name without the slash).
 interface HeldUnit {
-	readonly entries: readonly { readonly name: string; readonly bytes: Uint8Array; readonly mediaType: string }[]
+	readonly entries: readonly HeldEntry[]
 	readonly manifest: readonly { readonly path: string; readonly mediaType: string }[]
 	// The object's own media type (its folder's manifest entry); undefined for a picture or medium.
 	readonly folder?: string
@@ -252,6 +255,14 @@ export function heldOdpMedia(deck: Deck, name: string): HeldMedia | undefined {
 	}
 
 	return undefined
+}
+
+// The entries held in the folder of an object a save let go of.
+export function heldOdpObject(deck: Deck, path: string): readonly HeldEntry[] {
+	const folder = `${partKey(path)}/`
+	const [, unit] = [...(heldMedia.get(deck) ?? [])].find(([key]) => `${partKey(key)}/` === folder) ?? []
+
+	return (unit?.entries ?? []).filter(entry => partKey(entry.name).startsWith(folder))
 }
 
 export function hasHeldOdpMedia(deck: Deck): boolean {
@@ -328,9 +339,11 @@ async function releasedMedia(
 		const folder = path.slice(0, -1)
 		const replacement = `ObjectReplacements/${folder}`
 		const inside = archive.entries.map(entry => entry.name).filter(name => name.startsWith(path))
-		const all = has.has(replacement) ? [...inside, replacement] : inside
+		// A copied page's frame shows its source's replacement beside an object of its own.
+		const replaced = !written.some(each => names(each, replacement))
+		const all = replaced && has.has(replacement) ? [...inside, replacement] : inside
 
-		const listed = [...types.keys()].filter(name => name.startsWith(path) || name === replacement)
+		const listed = [...types.keys()].filter(name => name.startsWith(path) || (replaced && name === replacement))
 
 		units.set(folder, { entries: all, manifest: listed, folder: type })
 	}
@@ -359,7 +372,7 @@ async function releasedMedia(
 			heldMedia.set(input.deck, map)
 		}
 
-		const entries: { name: string; bytes: Uint8Array; mediaType: string }[] = []
+		const entries: HeldEntry[] = []
 
 		for (const name of unit.entries) {
 			const entry = archive.entries.find(candidate => candidate.name === name)

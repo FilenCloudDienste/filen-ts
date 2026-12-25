@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { strFromU8, unzipSync } from "fflate"
+import { strFromU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { newDiagramData, withDrawingReference } from "../core/smartart/edit"
 import { encodeUtf8, parseXml } from "../core/xml/index"
@@ -369,6 +369,334 @@ describe("presentation clipboard: objects that own parts", () => {
 		expect(read.shapes.map(shape => shape.name)).toEqual(["TextBox 1", "Diagram 3", "Object 6", "Ink 7", "Ink 8"])
 	})
 
+	// `ids`: the shapes on a copy of the first slide no save wrote yet, taken from it or from the slide it was copied from.
+	it.each([
+		["duplicated", "duplicate", false],
+		["duplicated after an earlier paste and save", "duplicate", true],
+		["pasted from the slide it was copied from", "original", false],
+		["pasted from that slide after an earlier paste and save", "original", true],
+		["pasted from the copy itself", "copy", false]
+	] as const)("objects on a slide copied since the last save are saved when %s", async (_what, from, earlier) => {
+		const d = await driveSession(objectsDeck(), "pptx")
+		const [first] = d.session.deck.slides as [SlideRef]
+
+		await viewCapability.render(d.context, [first])
+
+		if (earlier) {
+			expect(await d.command(await pasted(d, await copied(d, first, [4]), first))).toMatchObject({ ok: true })
+			await saved(d)
+		}
+
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: first })).toMatchObject({ ok: true })
+
+		const copy = d.session.deck.slides[1] as SlideRef
+		const ids = [4, 7, 8, 9]
+		const count = nodeOf(d, copy).shapes.length
+		const op: DeckOp =
+			from === "duplicate"
+				? { family: "shape", kind: "duplicate", slide: copy, shapes: ids, dx: 9000, dy: 9000 }
+				: await pasted(d, await copied(d, from === "original" ? first : copy, ids), copy)
+
+		expect(await d.command(op)).toMatchObject({ ok: true })
+		expect(nodeOf(d, copy).shapes).toHaveLength(count + ids.length)
+
+		const check = async (bytes: Uint8Array, diagrams: number): Promise<void> => {
+			expect(await danglingReferences(bytes)).toEqual([])
+
+			const zip = files(bytes)
+			const name = nodeOf(d, copy).part.slice(1)
+			const text = (part: string): string => strFromU8(zip[part] as Uint8Array)
+			const rels = text(name.replace("slides/", "slides/_rels/") + ".rels")
+			const target = (id: string | undefined): string | undefined =>
+				new RegExp(`Id="${id ?? ""}"[^>]*Target="\\.\\./([^"]*)"`, "u").exec(rels)?.[1]
+			const frames = [...text(name).matchAll(/r:dm="([^"]*)" r:lo="([^"]*)" r:qs="([^"]*)" r:cs="([^"]*)"/gu)].map(match =>
+				match.slice(1).map(target)
+			)
+
+			expect(frames).toHaveLength(diagrams)
+			// Each diagram's parts are related, and its own, as is the drawing its data names (a copied slide's names none).
+			for (const [data] of frames) {
+				const drawing = /relId="([^"]+)"/u.exec(text(`ppt/${data ?? ""}`))?.[1]
+
+				if (drawing !== undefined) expect(target(drawing)).toMatch(/^diagrams\/drawing/u)
+			}
+
+			expect(new Set(frames.flat()).size).toBe(4 * diagrams)
+			expect(frames.flat()).not.toContain(undefined)
+
+			for (const [, id] of text(name).matchAll(/ r:(?:id|embed)="([^"]*)"/gu)) expect(zip[`ppt/${target(id) ?? ""}`]).toBeDefined()
+		}
+		const before = earlier ? 2 : 1
+
+		await check(await saved(d), before + 1)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		await check(await saved(d), before)
+		expect(await d.redo()).toMatchObject({ ok: true })
+		await check(await saved(d), before + 1)
+	})
+
+	it("saves a slide with a chart duplicated again after its save was undone", async () => {
+		const { d, slide } = await withChart()
+
+		await saved(d)
+		expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+		await saved(d)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await d.redo()).toMatchObject({ ok: true })
+
+		const copy = d.session.deck.slides[1] as SlideRef
+
+		for (const hidden of [true, false]) {
+			expect(await d.command({ family: "shape", kind: "setHidden", slide: copy, shapes: [2], hidden })).toMatchObject({ ok: true })
+
+			const bytes = await saved(d)
+
+			expect(await danglingReferences(bytes)).toEqual([])
+			expect(named(bytes, /^ppt\/charts\/chart\d+\.xml$/u)).toHaveLength(2)
+			expect(named(bytes, /^ppt\/slides\/slide\d+\.xml$/u)).toContain(nodeOf(d, copy).part.slice(1))
+		}
+	})
+
+	// Every relationship id the slides name, as the attribute's kind of part.
+	const expectRelated = async (bytes: Uint8Array): Promise<void> => {
+		const zip = files(bytes)
+
+		expect(await danglingReferences(bytes)).toEqual([])
+
+		for (const name of named(bytes, /^ppt\/slides\/slide\d+\.xml$/u)) {
+			const rels = strFromU8(zip[name.replace("slides/", "slides/_rels/") + ".rels"] as Uint8Array)
+			const kinds = { embed: "image", dm: "diagramData", lo: "diagramLayout", qs: "diagramQuickStyle", cs: "diagramColors" }
+
+			for (const [tag, element] of strFromU8(zip[name] as Uint8Array).matchAll(/<([\w:]+) [^>]*>/gu))
+				for (const [, attribute, id] of tag.matchAll(/ r:(\w+)="([^"]*)"/gu)) {
+					const kind = element === "c:chart" ? "chart" : kinds[attribute as keyof typeof kinds]
+					const type = new RegExp(`Id="${id ?? ""}" Type="[^"]*/([^"/]*)"`, "u").exec(rels)?.[1]
+
+					expect(type, `${name} ${element ?? ""} r:${attribute ?? ""}=${id ?? ""}`).toBeDefined()
+					if (kind !== undefined) expect(type).toBe(kind)
+				}
+		}
+	}
+	const background = (slide: SlideRef): DeckOp => ({
+		family: "design",
+		kind: "setBackground",
+		slides: [slide],
+		background: { kind: "fill", fill: { kind: "picture", stretch: { l: 0, t: 0, r: 0, b: 0 } } },
+		image: { bytes: PNG, contentType: "image/png", width: 1, height: 1 }
+	})
+	const picture = (slide: SlideRef): DeckOp => ({
+		family: "picture",
+		kind: "insert",
+		slide,
+		shape: {
+			id: 0,
+			name: "New",
+			kind: "pic",
+			hidden: false,
+			xfrm: { x: 0, y: 0, cx: 9000, cy: 9000, rot: 0, flipH: false, flipV: false }
+		},
+		image: { bytes: PNG, contentType: "image/png", width: 1, height: 1 }
+	})
+
+	it.each(
+		(
+			[
+				["a picture background", background],
+				["an inserted picture", picture]
+			] as const
+		).flatMap(([what, add]) => (["diagram", "chart"] as const).map(kind => [what, kind, add] as const))
+	)("saves a slide copied with %s and a duplicated %s no save wrote yet", async (_what, kind, add) => {
+		const d = await driveSession(kind === "chart" ? await saved((await withChart()).d) : objectsDeck(), "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+
+		const id = kind === "chart" ? chartId(d, slide) : 4
+
+		for (const op of [
+			add(slide),
+			{ family: "shape", kind: "duplicate", slide, shapes: [id], dx: 9000, dy: 9000 },
+			{ family: "slide", kind: "duplicate", slide }
+		] satisfies DeckOp[])
+			expect(await d.command(op)).toMatchObject({ ok: true })
+		await expectRelated(await saved(d))
+
+		// The copy's shapes written anew by a later save.
+		expect(await d.command(picture(d.session.deck.slides[1] as SlideRef))).toMatchObject({ ok: true })
+		await expectRelated(await saved(d))
+		expect(await d.undo()).toMatchObject({ ok: true })
+		await expectRelated(await saved(d))
+		expect(await d.undo()).toMatchObject({ ok: true })
+		await expectRelated(await saved(d))
+	})
+
+	it.each(
+		(["diagram", "chart"] as const).flatMap(kind =>
+			(["duplicated", "pasted"] as const).flatMap(how => [false, true].map(earlier => [kind, how, earlier] as const))
+		)
+	)("copies a group of a %s and its edited duplicate as each is, %s (the group saved: %s)", async (kind, how, earlier) => {
+		const d = await driveSession(kind === "chart" ? await saved((await withChart()).d) : objectsDeck(), "pptx")
+		const { deck } = d.session
+		const slide = deck.slides[0] as SlideRef
+		const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+		const layout = [...deck.nodes.values()].find(node => node.kind === "layout")?.ref as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+		await run({ family: "slide", kind: "add", at: 1, layout })
+
+		const original = kind === "chart" ? chartId(d, slide) : 4
+		const second = deck.slides[1] as SlideRef
+
+		await run({ family: "shape", kind: "duplicate", slide, shapes: [original], dx: 9000, dy: 9000 })
+
+		const double = nodeOf(d, slide).shapes.at(-1)?.id as number
+		const target = { slide, id: double }
+
+		if (kind === "chart") await run({ family: "chart", kind: "edit", target, edit: { kind: "title", text: "Edited" } })
+		else {
+			const node = (await smartartCapability.info(d.session, target)).nodes[0]?.id as string
+
+			await run({ family: "smartart", kind: "setNodeText", target, node, text: "Edited" })
+		}
+		await run({ family: "shape", kind: "group", slide, shapes: [original, double] })
+
+		// What a slide's groups show, member by member.
+		const shown = async (of: Drive, on: SlideRef): Promise<string[][]> =>
+			Promise.all(
+				nodeOf(of, on)
+					.shapes.filter(shape => shape.kind === "grpSp")
+					.map(group =>
+						Promise.all(
+							(group.children ?? []).map(async member =>
+								kind === "chart"
+									? ((await chartData(of.context, { slide: on, id: member.id })).info?.title ?? "")
+									: ((await smartartCapability.info(of.session, { slide: on, id: member.id })).nodes[0]?.text ?? "")
+							)
+						)
+					)
+			)
+		const [members] = await shown(d, slide)
+		const group = nodeOf(d, slide).shapes.find(shape => shape.kind === "grpSp")?.id as number
+
+		expect(members?.[1]).toBe("Edited")
+		expect(members?.[0]).not.toBe("Edited")
+		if (earlier) await saved(d)
+
+		if (how === "duplicated") await run({ family: "shape", kind: "duplicate", slide, shapes: [group], dx: 9000, dy: 9000 })
+		else await run(await pasted(d, await copied(d, slide, [group]), second))
+
+		const expected = how === "duplicated" ? [[members, members], []] : [[members], [members]]
+		const check = async (): Promise<void> => {
+			const bytes = await saved(d)
+			const read = await driveSession(bytes, "pptx")
+
+			await expectRelated(bytes)
+			await viewCapability.render(read.context, read.session.deck.slides)
+			expect([await shown(d, slide), await shown(d, second)]).toEqual(expected)
+			expect(await Promise.all(read.session.deck.slides.slice(0, 2).map(ref => shown(read, ref)))).toEqual(expected)
+
+			// No two frames share a part.
+			const owned = [deck, read.session.deck].map(of =>
+				of.slides.flatMap(ref =>
+					(of.nodes.get(ref)?.shapes ?? []).flatMap(shape =>
+						(shape.children ?? []).flatMap(({ frame }) =>
+							frame?.kind === "chart" ? [frame.part] : frame?.kind === "smartart" ? [frame.data] : []
+						)
+					)
+				)
+			)
+
+			for (const parts of owned) expect(new Set(parts).size).toBe(parts.length)
+		}
+
+		await check()
+		await run({ family: "shape", kind: "setHidden", slide, shapes: [2], hidden: true })
+		await check()
+	})
+
+	it("gives a group duplicated while a save uploads none of the ids that save gave", async () => {
+		const d = await driveSession(objectsDeck(), "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+		const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+
+		await viewCapability.render(d.context, [slide])
+		await run({ family: "shape", kind: "group", slide, shapes: [2, 4], name: "Both" })
+		await run(background(slide))
+
+		const release = d.drive.hold()
+		const begun = d.begin()
+		const group = nodeOf(d, slide).shapes.find(shape => shape.name === "Both")?.id as number
+
+		await run({ family: "shape", kind: "duplicate", slide, shapes: [group], dx: 9000, dy: 9000 })
+		release()
+
+		const save = await begun
+
+		expect(save.result).toMatchObject({ kind: "written" })
+		await save.commit()
+		await expectRelated(await saved(d))
+	})
+
+	it("gives a chart and a diagram duplicated on a copied slide while a save uploads parts of their own", async () => {
+		// Applied during the upload, or queued until the file it writes is the session's.
+		for (const wait of [0, 300])
+			for (const kind of ["chart", "smartart"] as const) {
+				const d = await driveSession(objectsDeck(), "pptx")
+				const slide = d.session.deck.slides[0] as SlideRef
+
+				await viewCapability.render(d.context, [slide])
+				if (kind === "chart") {
+					expect(await d.command(insertChartOp(d.session.deck, slide, 0, "column", CELLS))).toMatchObject({ ok: true })
+					await saved(d)
+				}
+				expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+
+				const copy = d.session.deck.slides[1] as SlideRef
+
+				await viewCapability.render(d.context, [copy])
+
+				const release = d.drive.hold()
+				const begun = d.begin()
+				const id = frames(d, copy, kind)[0]?.id as number
+
+				await new Promise(resolve => setTimeout(resolve, wait))
+
+				const duplicate = { family: "shape", kind: "duplicate", slide: copy, shapes: [id], dx: 9000, dy: 9000 } as const
+				const doubled = d.command(duplicate)
+
+				await new Promise(resolve => setTimeout(resolve, 50))
+				release()
+
+				const save = await begun
+
+				await save.commit()
+
+				// One queued past the landing may find its slide read again, and is refused with nothing changed.
+				if (!(await doubled).ok)
+					expect(await d.command({ ...duplicate, shapes: [frames(d, copy, kind)[0]?.id as number] })).toMatchObject({ ok: true })
+
+				const bytes = await saved(d)
+
+				await expectRelated(bytes)
+
+				const targets = Object.entries(files(bytes)).flatMap(([name, content]) =>
+					/^ppt\/slides\/_rels\//u.test(name)
+						? [...strFromU8(content).matchAll(/Target="([^"]*)"/gu)].flatMap(([, to]) =>
+								to?.includes(kind === "chart" ? "charts/chart" : "diagrams/data") === true ? [to] : []
+							)
+						: []
+				)
+				const markup = strFromU8(files(bytes)["ppt/slides/slide3.xml"] ?? new Uint8Array(0))
+				const named = [...markup.matchAll(kind === "chart" ? /<c:chart [^>]*r:id="([^"]*)"/gu : / r:dm="([^"]*)"/gu)].map(
+					([, to]) => to
+				)
+
+				expect(new Set(targets).size).toBe(targets.length)
+				expect(new Set(named).size).toBe(named.length)
+				expect(named.length).toBeGreaterThanOrEqual(2)
+			}
+	})
+
 	it("copies a diagram as an edit left it, its data naming no stale drawing", async () => {
 		const d = await driveSession(objectsDeck(), "pptx")
 		const [first, second] = d.session.deck.slides as [SlideRef, SlideRef]
@@ -399,6 +727,190 @@ describe("presentation clipboard: objects that own parts", () => {
 
 		expect(await danglingReferences(bytes)).toEqual([])
 		expect(named(bytes, /^ppt\/diagrams\/data\d+\.xml$/u).length).toBeGreaterThanOrEqual(2)
+	})
+
+	it("writes a diagram whose edit is undone after its save with none of the marks an edit leaves", async () => {
+		// The drawing its data names is not in the file.
+		const { "ppt/diagrams/drawing1.xml": _drawing, ...parts } = files(objectsDeck())
+		const d = await driveSession(zipSync(parts), "pptx")
+		const target = { slide: d.session.deck.slides[0] as SlideRef, id: 4 }
+
+		await viewCapability.render(d.context, [target.slide])
+
+		const node = (await smartartCapability.info(d.session, target)).nodes[0]?.id as string
+
+		expect(await d.command({ family: "smartart", kind: "setNodeText", target, node, text: "Uno" })).toMatchObject({ ok: true })
+		await saved(d)
+		expect(await d.undo()).toMatchObject({ ok: true })
+
+		const data = new TextDecoder().decode(files(await saved(d))["ppt/diagrams/data1.xml"])
+
+		expect(data).toContain("One")
+		expect(data).not.toMatch(/filen:office|relId=/u)
+	})
+
+	// Each diagram of a slide: its first node's text and whether its data names a drawing the slide relates.
+	const diagrams = async (bytes: Uint8Array): Promise<(readonly [string | undefined, boolean])[]> => {
+		await expectRelated(bytes)
+
+		const zip = files(bytes)
+		const rels = strFromU8(zip["ppt/slides/_rels/slide1.xml.rels"] as Uint8Array)
+		const target = (id: string | undefined): string | undefined =>
+			new RegExp(`Id="${id ?? ""}" Type="[^"]*" Target="(?:\\.\\./|/ppt/)([^"]*)"`, "u").exec(rels)?.[1]
+
+		return [...strFromU8(zip["ppt/slides/slide1.xml"] as Uint8Array).matchAll(/ r:dm="([^"]*)"/gu)].map(([, id]) => {
+			const data = strFromU8(zip[`ppt/${target(id) ?? ""}`] as Uint8Array)
+
+			return [/<a:t>([^<]*)</u.exec(data)?.[1], target(/ relId="([^"]*)"/u.exec(data)?.[1])?.startsWith("diagrams/drawing") === true]
+		})
+	}
+
+	it.each([
+		["duplicated, the copy edited, the original deleted", "duplicate edit cut save undo save", ["One", "Edited"]],
+		["cut, pasted and edited", "cut paste edit save undo undo undo save", ["One"]],
+		[
+			"cut and pasted twice beside an edited duplicate",
+			"duplicate edit cut save paste cutLast paste save undo undo undo undo undo undo save",
+			["One"]
+		],
+		["pasted, saved and cut again", "cut save paste save cut save undo save", ["One"]]
+	])("saves a diagram put back after its delete was saved, with its drawing (%s)", async (_what, steps, texts) => {
+		const d = await driveSession(objectsDeck(), "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+		const all = (): number[] => frames(d, slide, "smartart").map(shape => shape.id)
+		let held: ShapeClip | undefined
+		let bytes = new Uint8Array(0)
+
+		await viewCapability.render(d.context, [slide])
+
+		for (const step of steps.split(" ")) {
+			const id = (step === "edit" || step === "cutLast" ? all().at(-1) : all()[0]) ?? 0
+
+			if (step === "save") bytes = (await saved(d)) as Uint8Array<ArrayBuffer>
+			else if (step === "undo") expect(await d.undo()).toMatchObject({ ok: true })
+			else if (step === "duplicate")
+				expect(await d.command({ family: "shape", kind: "duplicate", slide, shapes: [id], dx: 9000, dy: 9000 })).toMatchObject({
+					ok: true
+				})
+			else if (step === "paste") expect(await d.command(await pasted(d, held as ShapeClip, slide))).toMatchObject({ ok: true })
+			else if (step === "edit") {
+				const target = { slide, id }
+				const node = (await smartartCapability.info(d.session, target)).nodes[0]?.id as string
+
+				expect(await d.command({ family: "smartart", kind: "setNodeText", target, node, text: "Edited" })).toMatchObject({
+					ok: true
+				})
+				await viewCapability.render(d.context, [slide])
+			} else {
+				held = await copied(d, slide, [id])
+				expect(await d.command({ family: "shape", kind: "delete", slide, shapes: [id] })).toMatchObject({ ok: true })
+			}
+		}
+
+		const written = await diagrams(bytes)
+
+		expect(written.map(([text]) => text)).toEqual(texts)
+		expect(written[0]?.[1]).toBe(true)
+		// It is still one a copy can be made of.
+		expect(await copied(d, slide, [all()[0] ?? 0])).toBeDefined()
+	})
+
+	it.each([
+		["", []],
+		[", the copy before it", ["move"]],
+		[", the original deleted", ["delete"]],
+		[", the copy of a slide whose chart was put back", ["put back"]],
+		[", the duplicate on a copy copied in turn", ["copy"]]
+	])("gives a slide copied with a chart duplicated on it charts of its own%s", async (_what, steps) => {
+		const { d, slide } = await withChart()
+
+		await saved(d)
+
+		if (steps.includes("put back")) {
+			expect(await d.command({ family: "shape", kind: "delete", slide, shapes: [chartId(d, slide)] })).toMatchObject({ ok: true })
+			await saved(d)
+			expect(await d.undo()).toMatchObject({ ok: true })
+		}
+
+		if (steps.includes("copy")) expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+
+		const from = steps.includes("copy") ? (d.session.deck.slides[1] as SlideRef) : slide
+		const duplicate = {
+			family: "shape",
+			kind: "duplicate",
+			slide: from,
+			shapes: [chartId(d, from)],
+			dx: 9000,
+			dy: 9000
+		} as const
+
+		expect(await d.command(duplicate)).toMatchObject({ ok: true })
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: from })).toMatchObject({ ok: true })
+
+		if (steps.includes("copy")) {
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(await d.redo()).toMatchObject({ ok: true })
+		}
+
+		const copy = d.session.deck.slides[1] as SlideRef
+
+		if (steps.includes("move"))
+			expect(await d.command({ family: "slide", kind: "move", slides: [copy], to: 0 })).toMatchObject({ ok: true })
+		if (steps.includes("delete"))
+			expect(await d.command({ family: "slide", kind: "delete", slides: [slide] })).toMatchObject({ ok: true })
+
+		const charts = steps.includes("delete") ? 2 : steps.includes("copy") ? 5 : 4
+		// Each chart part and workbook has one owner.
+		const own = (bytes: Uint8Array): void => {
+			for (const [target, count] of [
+				["charts/chart", charts],
+				["embeddings/", charts]
+			] as const) {
+				const targets = Object.entries(files(bytes)).flatMap(([name, content]) =>
+					name.endsWith(".rels")
+						? [...strFromU8(content).matchAll(/Target="([^"]*)"/gu)].flatMap(([, to]) =>
+								to?.includes(target) === true ? [to] : []
+							)
+						: []
+				)
+
+				expect(targets).toHaveLength(count)
+				expect(new Set(targets).size).toBe(count)
+			}
+		}
+		const first = await saved(d)
+
+		await expectRelated(first)
+		own(first)
+
+		// An edit of one is no other's, in the session and once the file is read again.
+		for (const each of [d, await driveSession(first, "pptx")]) {
+			const { deck } = each.session
+
+			for (const ref of deck.slides) await viewCapability.render(each.context, [ref])
+
+			const shapes = deck.slides.flatMap(ref => frames(each, ref, "chart").map(shape => ({ ref, shape })))
+			const targets = shapes.map(({ ref, shape }) => ({ slide: ref, id: shape.id }))
+			const target = targets[1] ?? { slide, id: 0 }
+
+			expect(new Set(shapes.map(({ shape }) => (shape.frame?.kind === "chart" ? shape.frame.part : ""))).size).toBe(charts)
+			expect(await each.command({ family: "chart", kind: "edit", target, edit: { kind: "title", text: "Edited" } })).toMatchObject({
+				ok: true
+			})
+
+			const bytes = await saved(each)
+
+			await expectRelated(bytes)
+			expect(
+				named(bytes, /^ppt\/charts\/chart\d+\.xml$/u).filter(name => strFromU8(files(bytes)[name] as Uint8Array).includes("Edited"))
+			).toHaveLength(1)
+
+			const titles: (string | null | undefined)[] = []
+
+			for (const at of targets) titles.push((await chartData(each.context, at)).info?.title)
+
+			expect(titles.filter(title => title === "Edited")).toHaveLength(1)
+		}
 	})
 
 	it("copies two charts no save stored yet together, each with its own workbook", async () => {

@@ -40,10 +40,10 @@ export interface OdpStylesApi {
 		mediaType: string,
 		options?: { readonly compress?: boolean; readonly crc32?: number }
 	): string
-	// Whether the package written holds an entry at `path` (a source entry, or one this save added).
+	// Whether the package written holds an entry at `path` (a source entry, one this save added, or one the session holds).
 	hasEntry?(path: string): boolean
 	// Replaces a source entry's bytes whole (a chart object's content.xml written again); false, changing nothing, when
-	// the package has no such entry.
+	// the file has no such entry.
 	replaceEntry?(path: string, content: PartBytes): boolean
 }
 
@@ -55,9 +55,13 @@ export interface OdpEmitContext {
 	readonly styles: OdpStylesApi
 	// The page's animated shapes that had no xml:id/draw:id, with the document-unique id the save gives them.
 	readonly targetIds?: ReadonlyMap<number, string>
+	// Of those, the shapes the page as written names by it: the id is written though nothing else of the shape changed.
+	readonly namedShapes?: ReadonlySet<number>
 	// The text:p elements a by-paragraph effect targets that had no xml:id, with the document-unique id the save gives
 	// them (by odpParagraphKey).
 	readonly paragraphIds?: ReadonlyMap<string, string>
+	// What else of the shape handed to its own family differs from its source (a picture's border and shadow).
+	readonly look?: { readonly ln?: boolean; readonly effects?: boolean }
 	// Counts what the page is written as only an approximation of (a converted deck's report).
 	readonly approximated?: (what: string) => void
 	// A shape's outline where its props do not hold it (a converted deck's, from its source).

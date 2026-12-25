@@ -125,48 +125,76 @@ export function renameIds(
 	elementName: (node: number) => string
 ): XmlEditor | undefined {
 	const renamed = new Map<string, string>()
-	const visit = (node: number, depth: number, act: (node: number) => void): void => {
-		if (depth > 256) return
 
-		act(node)
+	for (const old of idsIn(document, root, canonical, elementName).defined) {
+		let k = 2
+		let name = `${old}_${String(k)}`
 
-		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
-			visit(child, depth + 1, act)
+		while (taken.has(name)) name = `${old}_${String(++k)}`
+
+		taken.add(name)
+		renamed.set(old, name)
 	}
 
-	visit(root, 0, node => {
-		if (LOCAL_IDS.has(elementName(node))) return
+	return withRenamedIds(document, root, renamed, canonical, elementName)
+}
 
+// The elements under `root` whose ids are the document's.
+function visitIdElements(document: XmlDocument, root: number, elementName: (node: number) => string, act: (node: number) => void): void {
+	const visit = (node: number, depth: number): void => {
+		if (depth > 256) return
+		if (!LOCAL_IDS.has(elementName(node))) act(node)
+
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) visit(child, depth + 1)
+	}
+
+	visit(root, 0)
+}
+
+// The ids a page's elements have, and what may name one in their references.
+export function idsIn(
+	document: XmlDocument,
+	root: number,
+	canonical: (node: number, name: string) => string,
+	elementName: (node: number) => string
+): { readonly defined: ReadonlySet<string>; readonly referenced: ReadonlySet<string> } {
+	const defined = new Set<string>()
+	const referenced = new Set<string>()
+
+	visitIdElements(document, root, elementName, node => {
 		for (const attribute of document.attributes(node)) {
-			if (!ID_ATTRIBUTES.has(canonical(node, attribute.name))) continue
+			const name = canonical(node, attribute.name)
 
-			const old = attribute.value
-
-			if (renamed.has(old)) continue
-
-			let k = 2
-			let name = `${old}_${String(k)}`
-
-			while (taken.has(name)) name = `${old}_${String(++k)}`
-
-			taken.add(name)
-			renamed.set(old, name)
+			if (ID_ATTRIBUTES.has(name)) defined.add(attribute.value)
+			else if (IDREF_ATTRIBUTES.has(name) && name !== "anim:sub-item") referenced.add(attribute.value)
+			else if (TIMING_ATTRIBUTES.has(name))
+				for (const token of attribute.value.split(";"))
+					for (let dot = token.lastIndexOf("."); dot > 0; dot = token.lastIndexOf(".", dot - 1))
+						referenced.add(token.slice(0, dot).trimStart())
 		}
 	})
 
+	return { defined, referenced }
+}
+
+// The ids under `root` that `renamed` names again, their references with them.
+export function withRenamedIds(
+	document: XmlDocument,
+	root: number,
+	renamed: ReadonlyMap<string, string>,
+	canonical: (node: number, name: string) => string,
+	elementName: (node: number) => string
+): XmlEditor | undefined {
 	if (renamed.size === 0) return undefined
 
 	const editor = new XmlEditor(document)
 
-	visit(root, 0, node => {
-		if (LOCAL_IDS.has(elementName(node))) return
-
+	visitIdElements(document, root, elementName, node => {
 		for (const attribute of document.attributes(node)) {
 			const name = canonical(node, attribute.name)
 
 			if (ID_ATTRIBUTES.has(name) || IDREF_ATTRIBUTES.has(name)) {
-				const value = attribute.value
-				const next = name === "anim:sub-item" ? undefined : renamed.get(value)
+				const next = name === "anim:sub-item" ? undefined : renamed.get(attribute.value)
 
 				if (next !== undefined) editor.setAttribute(node, attribute.name, next)
 			} else if (TIMING_ATTRIBUTES.has(name)) {

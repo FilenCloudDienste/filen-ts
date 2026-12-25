@@ -1,8 +1,9 @@
 import { refitGroups } from "../../groupBounds"
 import { FULL_TURN, childInParent, fittedGroupXfrm, fromParent, holdingGroups, toParent } from "../../groupSpace"
 import type { TimeNode } from "../../../anim/model"
-import { holdMarkup, timingTargets, withoutShapes } from "../../../anim/prune"
+import { holdMarkup, holdsEffects, timingTargets, withoutShapes } from "../../../anim/prune"
 import { matchShapes } from "./match"
+import { restoreCharts } from "./chart"
 import { regluedCopies, validConnection, withGluedEnds, withoutDanglingEnds } from "./connectors"
 import { applyMotionPath, lockedPathOps } from "./motionPath"
 import { classifyHref } from "../../actions"
@@ -31,7 +32,7 @@ import {
 } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Inverse, Touch } from "../apply"
 import { cloneModel, findShape, sameDigest } from "../changes"
-import { heldBytes, type CarriedRelationship, type DeckOp, type DuplicateCarry, type OpOf, type ShapeOp } from "../ops"
+import { heldBytes, type CarriedRelationship, type DeckOp, type DuplicateCarry, type OpOf, type PastedShape, type ShapeOp } from "../ops"
 import { xmlCarries } from "../xmlText"
 import { isRefused } from "../../refusal"
 import { checkImage, namesLostImage, registerInsertedImage, reinstateInsertedImage } from "./picture"
@@ -39,7 +40,8 @@ import { withoutStyles } from "./design"
 import { odpEffectsRefusal } from "../../../odp/write/styles"
 import { odpHeldLine } from "../../../odp/write/resources"
 import { sameBytes } from "../../../docx/write/bytes"
-import { parseXml, type XmlDocument } from "../../../xml/index"
+import { sameDocument, visitSources } from "../../../pptx/sourcePath"
+import { decodeUtf8, parseXml, type XmlDocument } from "../../../xml/index"
 
 // The shape ops on the model, in place. Inverses follow ops.ts: typed values where the prior state was an edit
 // (a local xfrm, `props`), bytes where it was source. A content op on a shape backed by source is undone by
@@ -53,6 +55,8 @@ export interface SourceReading extends ApplyContext {
 	// `raw` (one shape element, as an inverse holds it) read as a shape of `slide`; its src names a document the
 	// session keeps for it.
 	readShape(slide: SlideNode, raw: Uint8Array): ShapeNode | Refused
+	// Pptx: the mc:AlternateContent whose branch holds a shape and no other (undefined: it is in none).
+	wrapperSource?(shape: ShapeNode): Uint8Array | undefined
 	// Whether a shape locked by proof gate 1 still moves (its xfrm proves on its own).
 	movable(shape: ShapeNode): boolean
 	// A pptx shape's own a:ln (its spPr's) as the source holds it, read as the model's type; undefined when it has none.
@@ -172,22 +176,42 @@ function rawOf(shape: ShapeNode, context: ApplyContext): Uint8Array | Refused | 
 	return heldBytes(context, shape.src)
 }
 
-// The op that puts `shape` back as it is now at (parent, index): its typed state, and its source bytes when it has
-// any. Applied after the shape was removed.
-function reinsert(slide: SlideRef, shape: ShapeNode, parent: number, index: number, context: ApplyContext): DeckOp | Refused {
-	const raw = rawOf(shape, context)
+// What an inverse putting a shape back holds of it: its mc:AlternateContent whole (its other branches go back with it).
+function heldSource(shape: ShapeNode, context: ApplyContext): Uint8Array | Refused | undefined {
+	return reading(context)?.wrapperSource?.(shape) ?? rawOf(shape, context)
+}
+
+// The ops that put `shape` back as it is now at (parent, index): its typed state, and its source bytes when it has
+// any. Applied after the shape was removed. A group an op made has no bytes to hold its members' sources: it goes back
+// first, then each member into it with its own; a member whose source no longer reads goes back with the group, typed.
+function reinsert(slide: SlideRef, shape: ShapeNode, parent: number, index: number, context: ApplyContext): DeckOp[] | Refused {
+	const raw = heldSource(shape, context)
 
 	if (isRefused(raw)) return raw
 
-	return {
-		family: "shape",
-		kind: "insert",
-		slide,
-		shape: clone(shape),
-		index,
-		...(parent === 0 ? {} : { parent }),
-		...(raw === undefined ? {} : { raw })
-	}
+	const typed: ShapeNode[] = []
+	const members: DeckOp[] = []
+
+	if (raw === undefined && shape.kind === "grpSp")
+		for (const [k, member] of (shape.children ?? []).entries()) {
+			const put = reinsert(slide, member, shape.id, k, context)
+
+			if (isRefused(put)) typed.push(member)
+			else for (const op of put) members.push(op)
+		}
+
+	return [
+		{
+			family: "shape",
+			kind: "insert",
+			slide,
+			shape: clone(members.length === 0 ? shape : { ...shape, children: typed }),
+			index,
+			...(parent === 0 ? {} : { parent }),
+			...(raw === undefined ? {} : { raw })
+		},
+		...members
+	]
 }
 
 // The delete an inverse makes to put shapes back as they were (a delete, then an insert of the same ids): it leaves the
@@ -219,29 +243,84 @@ function replaceInverse(slide: SlideRef, at: At, context: ApplyContext): Inverse
 
 	if (isRefused(back)) return back
 
-	return inverseOf([replacingDelete(slide, [at.shape.id]), back])
+	return inverseOf([replacingDelete(slide, [at.shape.id]), ...back])
 }
 
-// A re-read shape takes the typed state it had (children matched by matchShapes); the source backing comes from the bytes. Text and
-// frames equal to what the bytes read keep the fresh read (its source refs are live).
-function overlay(typed: ShapeNode, read: ShapeNode): ShapeNode {
+// The inverse of an image put in place of an ODP picture's: the frame's own markup, which names every image it offers
+// (LibreOffice writes an SVG with a PNG beside it; the fill names one). Undefined for any other shape.
+export function imageInverse(
+	format: Deck["format"],
+	node: SlideNode,
+	shape: ShapeNode,
+	context: ApplyContext
+): Inverse | Refused | undefined {
+	const at = format === "odp" && shape.kind === "pic" && shape.src !== undefined ? findShape(node.shapes, shape.id) : undefined
+
+	return at === undefined ? undefined : replaceInverse(node.ref, at, context)
+}
+
+// The shape of a re-read `read` that a shape under `typed` was read as: `read` is the same markup, so an element is as
+// far below its shape's as it was. Undefined for one read from other markup.
+function rereadOf(typed: ShapeNode, read: ShapeNode): (shape: ShapeNode) => ShapeNode | undefined {
+	const from = typed.src
+	const to = read.src
+
+	if (from === undefined || to === undefined) return () => undefined
+
+	const byNode = new Map<number, ShapeNode>()
+
+	eachShape([read], shape => {
+		if (shape.src !== undefined) byNode.set(shape.src.node - to.node, shape)
+	})
+
+	return ({ kind, src }) => {
+		if (src === undefined || !sameDocument(src, from)) return undefined
+
+		const found = byNode.get(src.node - from.node)
+
+		return found?.kind === kind ? found : undefined
+	}
+}
+
+// Members a group holds now, each over the shape the group's bytes read it as: found by its element wherever in the
+// group it was (grouped or ungrouped there since), else among `read` by matchShapes.
+function overlayMembers(
+	typed: readonly ShapeNode[],
+	read: readonly ShapeNode[],
+	reread: (shape: ShapeNode) => ShapeNode | undefined
+): ShapeNode[] {
+	const exact = typed.map(reread)
+	const taken = new Set(exact)
+	const matches = matchShapes(typed, read)
+
+	return typed.map((child, k) => {
+		const matched = matches[k]
+		const match = exact[k] ?? (taken.has(matched) ? undefined : matched)
+
+		if (match !== undefined) return overlay(child, match, reread)
+
+		return child.children === undefined ? child : { ...child, children: overlayMembers(child.children, [], reread) }
+	})
+}
+
+// A re-read shape takes the typed state it had; the source backing comes from the bytes. Text and frames equal to what
+// the bytes read keep the fresh read (its source refs are live), others name the same elements in the bytes.
+function overlay(typed: ShapeNode, read: ShapeNode, reread = rereadOf(typed, read)): ShapeNode {
 	const out: ShapeNode = { ...typed }
 
 	if (read.src === undefined) delete out.src
 	else out.src = read.src
 
+	const from = typed.src
+	const to = reread(typed) === read ? read.src : undefined
+
+	if (from !== undefined && to !== undefined)
+		visitSources([typed.text, typed.frame], src => (sameDocument(src, from) ? { ...to, node: to.node + src.node - from.node } : src))
+
 	if (typed.text !== undefined && read.text !== undefined && sameDigest(typed.text, read.text)) out.text = read.text
 	if (typed.frame !== undefined && read.frame !== undefined && sameDigest(typed.frame, read.frame)) out.frame = read.frame
 
-	if (typed.children !== undefined) {
-		const matches = matchShapes(typed.children, read.children ?? [])
-
-		out.children = typed.children.map((child, k) => {
-			const match = matches[k]
-
-			return match === undefined ? child : overlay(child, match)
-		})
-	}
+	if (typed.children !== undefined) out.children = overlayMembers(typed.children, read.children ?? [], reread)
 
 	return out
 }
@@ -261,11 +340,9 @@ function insertedShape(node: SlideNode, op: OpOf<"shape"> & { kind: "insert" }, 
 		return shape
 	}
 
-	if (op.shape.src !== undefined) {
-		const live = context.sourceBytes(op.shape.src)
+	const live = heldSource(op.shape, context)
 
-		if (!isRefused(live) && sameBytes(live, op.raw)) return shape
-	}
+	if (live !== undefined && !isRefused(live) && sameBytes(live, op.raw)) return shape
 
 	const reader = reading(context)
 
@@ -527,7 +604,7 @@ function group(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "group" 
 
 		if (isRefused(put)) return put
 
-		back.push(put)
+		for (const each of put) back.push(each)
 	}
 
 	const at = (ordered[0] as Placed).index
@@ -768,8 +845,7 @@ function ungroup(node: SlideNode, op: OpOf<"shape"> & { kind: "ungroup" }, conte
 
 	if (isRefused(put)) return put
 
-	back.push(put)
-
+	for (const each of put) back.push(each)
 	for (const { child, props } of takes) child.props = { ...child.props, ...props }
 
 	// A child group without a child space keeps the one its own children were placed in (its box) as it scales.
@@ -780,9 +856,17 @@ function ungroup(node: SlideNode, op: OpOf<"shape"> & { kind: "ungroup" }, conte
 	}
 
 	siblings.splice(at.index, 1, ...children)
+
+	// The group's own effects go with it, as in PowerPoint; its members keep theirs.
+	const effects = withoutEffects(node, new Set([at.shape.id]), context)
+
+	if (effects !== undefined) back.unshift(effects.back)
+
 	bump(node)
 
-	return { kind: "applied", inverse: inverseOf(back), op }
+	const inverse = inverseOf(back)
+
+	return { kind: "applied", inverse: { ops: inverse.ops, bytes: inverse.bytes + (effects?.bytes ?? 0) }, op }
 }
 
 function zOrder(node: SlideNode, op: OpOf<"shape"> & { kind: "zOrder" }, context: ApplyContext): ApplyResult<typeof op> {
@@ -856,7 +940,7 @@ function zOrder(node: SlideNode, op: OpOf<"shape"> & { kind: "zOrder" }, context
 
 		if (isRefused(put)) return put
 
-		back.push(put)
+		for (const each of put) back.push(each)
 	}
 
 	siblings.splice(0, siblings.length, ...order)
@@ -891,17 +975,19 @@ function setProps(
 		return refused("unsupported", `a page thumbnail cannot hold ${groups.join(", ")}`)
 	// Prior groups that were edits (or a shape with no source) are put back as values; a source group by bytes.
 	const typed = at.shape.src === undefined || groups.every(group => at.shape.props?.[group] !== undefined)
-	let back: Inverse | Refused
+	const fill = op.props.fill
+	const image = fill !== undefined && fill !== "none" && fill.kind === "picture" && fill.inserted !== undefined && !RESTORING.has(op)
+	let back = image ? imageInverse(format, node, at.shape, context) : undefined
 
-	if (typed) {
+	if (back === undefined && typed) {
 		const prior: Record<string, unknown> = {}
 
 		for (const group of groups) prior[group] = at.shape.props?.[group] === undefined ? undefined : clone(at.shape.props[group])
 
 		back = { ops: [restoringProps(op.target, prior as ShapePropsEdit)], bytes: 0 }
-	} else {
-		back = replaceInverse(node.ref, at, context)
 	}
+
+	back ??= replaceInverse(node.ref, at, context)
 
 	if (isRefused(back)) return back
 
@@ -1148,9 +1234,9 @@ function heldBevel(bevel: Bevel | "none"): Bevel | "none" | Refused {
 	return { prst: bevel.prst, w, h }
 }
 
-// The setProps an inverse makes to put property groups back as they were: applied as given, since what the shape
-// held is what its file holds (a fill or line setPropsOf would refuse or rewrite as new). Known by the op object, as
-// replacingDelete.
+// The setProps an inverse makes to put property groups back as they were (and the setName putting a name back): applied as
+// given, since what the shape held is what its file holds (a fill or line setPropsOf would refuse or rewrite as new).
+// Known by the op object, as replacingDelete.
 const RESTORING = new WeakSet<object>()
 
 export function restoringProps(target: ShapeRef, props: ShapePropsEdit): OpOf<"shape"> & { kind: "setProps" } {
@@ -1308,7 +1394,7 @@ function setHidden(node: SlideNode, op: OpOf<"shape"> & { kind: "setHidden" }): 
 	}
 }
 
-function insert(node: SlideNode, op: OpOf<"shape"> & { kind: "insert" }, context: ApplyContext): ApplyResult<typeof op> {
+function insert(deck: Deck, node: SlideNode, op: OpOf<"shape"> & { kind: "insert" }, context: ApplyContext): ApplyResult<typeof op> {
 	const siblings = siblingsOf(node, op.parent ?? 0)
 
 	if (siblings === undefined) return refused("notFound", `group ${String(op.parent)}`)
@@ -1339,6 +1425,7 @@ function insert(node: SlideNode, op: OpOf<"shape"> & { kind: "insert" }, context
 		})
 	}
 
+	restoreCharts(deck, [shape])
 	siblings.splice(Math.max(0, Math.min(op.index ?? siblings.length, siblings.length)), 0, shape)
 	bump(node)
 
@@ -1382,6 +1469,66 @@ function movedBox(deck: Deck, node: SlideNode, shape: ShapeNode, dx: number, dy:
 	return box === undefined ? undefined : { ...box, x: Math.round(box.x + dx), y: Math.round(box.y + dy) }
 }
 
+// The markup of a group's members read from another place than the group (PastedShape members), outer ones first; one
+// whose source no longer reads has none.
+export function memberSources(
+	group: ShapeNode,
+	sourceBytes: (src: SourceRef) => Uint8Array | Refused,
+	within: SourceRef | undefined = group.src
+): NonNullable<PastedShape["members"]> {
+	return (group.children ?? []).flatMap((member, k) => {
+		const own = member.src !== undefined && (within === undefined || !sameDocument(member.src, within)) ? member.src : undefined
+		const raw = own === undefined ? undefined : sourceBytes(own)
+		const inner = memberSources(member, sourceBytes, own ?? within).map(({ at, raw }) => ({ at: [k, ...at], raw }))
+
+		return raw === undefined || isRefused(raw) ? inner : [{ at: [k], raw }, ...inner]
+	})
+}
+
+// A shape's typed state over its markup read again (`raw`: undefined for one without), and each of its `members` over
+// theirs.
+function readCopy(
+	node: SlideNode,
+	typed: ShapeNode,
+	raw: Uint8Array | undefined,
+	members: PastedShape["members"],
+	context: ApplyContext
+): ShapeNode | Refused {
+	if (raw === undefined && (members ?? []).length === 0) return typed
+
+	const reader = reading(context)
+
+	if (reader === undefined) return refused("unsupported", "source markup cannot be read here")
+
+	const read = raw === undefined ? undefined : reader.readShape(node, raw)
+
+	if (isRefused(read)) return read
+
+	const copy = read === undefined ? clone(typed) : overlay(typed, read)
+
+	for (const { at, raw } of members ?? []) {
+		const read = reader.readShape(node, raw)
+
+		if (isRefused(read)) return read
+
+		let from: ShapeNode | undefined = typed
+		let to: ShapeNode[] | undefined = copy.children
+
+		for (const [depth, k] of at.entries()) {
+			from = from?.children?.[k]
+			if (depth < at.length - 1) to = to?.[k]?.children
+		}
+
+		const last = at.at(-1) ?? -1
+
+		if (from === undefined || to?.[last] === undefined) return refused("malformed", "a pasted group's member")
+
+		to[last] = overlay(from, read)
+	}
+
+	return copy
+}
+
 function withoutSourceIds(shape: ShapeNode): void {
 	delete shape.sourceId
 
@@ -1389,27 +1536,21 @@ function withoutSourceIds(shape: ShapeNode): void {
 }
 
 // The copy of a shape: its typed state over its source markup read again as a new element of the slide (a source
-// of its own, so the original's stays the original's).
+// of its own, so the original's stays the original's). A group an op made has none: each member's is read.
 function copyOf(node: SlideNode, shape: ShapeNode, context: ApplyContext): ShapeNode | Refused {
 	const raw = rawOf(shape, context)
 
 	if (isRefused(raw)) return raw
 
-	let copy: ShapeNode
+	const copy = readCopy(
+		node,
+		clone(shape),
+		raw,
+		memberSources(shape, src => heldBytes(context, src)),
+		context
+	)
 
-	if (raw === undefined) {
-		copy = clone(shape)
-	} else {
-		const reader = reading(context)
-
-		if (reader === undefined) return refused("unsupported", "source markup cannot be read here")
-
-		const read = reader.readShape(node, raw)
-
-		if (isRefused(read)) return read
-
-		copy = overlay(clone(shape), read)
-	}
+	if (isRefused(copy)) return copy
 
 	withoutSourceIds(copy)
 
@@ -1583,19 +1724,12 @@ function readCopies(
 
 	for (const [k, raw] of raws.entries()) {
 		const typed = carry.shapes[k]?.shape
-		let copy: ShapeNode
+		const copy =
+			typed === undefined
+				? reader.readShape(node, raw)
+				: readCopy(node, clone(typed), raw.length === 0 ? undefined : raw, carry.shapes[k]?.members, context)
 
-		if (raw.length === 0) {
-			if (typed === undefined) return refused("malformed", "an empty pasted shape")
-
-			copy = clone(typed)
-		} else {
-			const read = reader.readShape(node, raw)
-
-			if (isRefused(read)) return read
-
-			copy = typed === undefined ? read : overlay(clone(typed), read)
-		}
+		if (isRefused(copy)) return copy
 
 		withoutSourceIds(copy)
 		copies.push(copy)
@@ -1708,7 +1842,7 @@ function remove(node: SlideNode, op: OpOf<"shape"> & { kind: "delete" }, context
 
 		if (isRefused(put)) return put
 
-		back.push(put)
+		for (const each of put) back.push(each)
 	}
 
 	// The effects that animate the removed shapes (or that a click on one of them triggers) go with them, as in
@@ -1717,45 +1851,10 @@ function remove(node: SlideNode, op: OpOf<"shape"> & { kind: "delete" }, context
 
 	for (const item of removed) collectIds(item.shape, gone)
 
-	const timing = node.timing
-	let timingBytes = 0
-
 	// An inverse's delete the same inverse puts the shapes back after keeps their effects.
-	if (timing !== undefined && !REPLACING.has(op) && timingTargets(timing, gone)) {
-		const roots: TimeNode[] = []
-		const pruned = withoutShapes(timing, gone, roots)
-		// The inverse keeps a copy of its own (the live tree shares the nodes the pruning kept). In it, each removed
-		// subtree carries its source markup as bytes (empty for one an edit made): the mark of what the undo puts back
-		// into the slide's timing as it then is, written as it was even once a save took its source out.
-		const prior = cloneModel(timing)
-		const removedRoots = new Set(roots)
-		const mark = (live: TimeNode, held: TimeNode): void => {
-			delete held.ctn.raw
+	const effects = REPLACING.has(op) ? undefined : withoutEffects(node, gone, context)
 
-			if (removedRoots.has(live)) {
-				const bytes = live.ctn.src === undefined ? undefined : heldBytes(context, live.ctn.src)
-				const raw = bytes instanceof Uint8Array ? bytes : (live.ctn.raw ?? new Uint8Array(0))
-
-				holdMarkup(held.ctn, raw)
-				timingBytes += raw.length
-
-				return
-			}
-
-			live.ctn.children.forEach((child, k) => {
-				const copy = held.ctn.children[k]
-
-				if (copy !== undefined) mark(child, copy)
-			})
-		}
-
-		mark(timing.root, prior.root)
-
-		back.unshift({ family: "timing", kind: "setTiming", slide: node.ref, timing: prior })
-
-		if (pruned === undefined) delete node.timing
-		else node.timing = pruned
-	}
+	if (effects !== undefined) back.unshift(effects.back)
 
 	for (const item of removed) {
 		const siblings = siblingsOf(node, item.parent)
@@ -1768,7 +1867,100 @@ function remove(node: SlideNode, op: OpOf<"shape"> & { kind: "delete" }, context
 
 	const inverse = inverseOf(back)
 
-	return { kind: "applied", inverse: { ops: inverse.ops, bytes: inverse.bytes + timingBytes }, op }
+	return { kind: "applied", inverse: { ops: inverse.ops, bytes: inverse.bytes + (effects?.bytes ?? 0) }, op }
+}
+
+// The slide's timing without what animates the shapes `gone`, or is triggered by one; the op that puts it back and the
+// bytes that holds. Undefined when nothing names them.
+function withoutEffects(
+	node: SlideNode,
+	gone: ReadonlySet<number>,
+	context: ApplyContext
+): { readonly back: DeckOp; readonly bytes: number } | undefined {
+	const timing = node.timing
+
+	if (timing === undefined || !timingTargets(timing, gone)) return undefined
+
+	const roots: TimeNode[] = []
+	const pruned = withoutShapes(timing, gone, roots)
+	// The inverse keeps a copy of its own (the live tree shares the nodes the pruning kept). In it, each removed subtree is
+	// marked (ctn.raw: its source markup, empty where that is not what it holds) as what the undo puts back into the
+	// slide's timing as it then is, written as it was even once a save took its source out.
+	const prior = cloneModel(timing)
+	const removedRoots = new Set(roots)
+	let bytes = 0
+	// `covered`: under a container held whole. Its effects are held by themselves too: an effect an earlier undo puts back
+	// beside them is not in the container's markup.
+	const mark = (live: TimeNode, held: TimeNode, depth: number, removed: boolean, covered: boolean): void => {
+		const gone = removed || removedRoots.has(live)
+		const container = holdsEffects(live, depth)
+		let under = covered
+
+		delete held.ctn.raw
+
+		if (gone && !(covered && container)) {
+			const source = live.ctn.src === undefined ? undefined : heldBytes(context, live.ctn.src)
+			const raw = source instanceof Uint8Array ? source : live.ctn.raw
+
+			if (raw !== undefined && (!container || live.ctn.src === undefined || holdsJustItsEffects(raw, live, depth, context))) {
+				holdMarkup(held.ctn, raw)
+				bytes += raw.length
+				under = true
+			} else if (!removed) holdMarkup(held.ctn, new Uint8Array(0))
+
+			if (!container) return
+		}
+
+		live.ctn.children.forEach((child, k) => {
+			const copy = held.ctn.children[k]
+
+			if (copy !== undefined) mark(child, copy, depth + 1, gone, under)
+		})
+	}
+
+	mark(timing.root, prior.root, 0, false, false)
+
+	if (pruned === undefined) delete node.timing
+	else node.timing = pruned
+
+	return { back: { family: "timing", kind: "setTiming", slide: node.ref, timing: prior }, bytes }
+}
+
+// Whether the source markup of a node that holds effects holds the ones it has now and no others: a step not saved yet may
+// have taken one out, added one or moved others into it.
+function holdsJustItsEffects(markup: Uint8Array, container: TimeNode, depth: number, context: ApplyContext): boolean {
+	// Without the declarations an element is given to be read on its own.
+	const textOf = (bytes: Uint8Array): string => decodeUtf8(bytes).replace(/\sxmlns(?::[\w.-]+)?="[^"]*"/gu, "")
+	const text = textOf(markup)
+	let containers = 0
+	let rest = ""
+	let at = 0
+	const visit = (node: TimeNode, depth: number): boolean => {
+		if (node.ctn.src === undefined) return false
+
+		if (holdsEffects(node, depth)) {
+			containers++
+
+			return node.ctn.children.every(child => visit(child, depth + 1))
+		}
+
+		const bytes = context.sourceBytes(node.ctn.src)
+		const own = bytes instanceof Uint8Array ? textOf(bytes) : undefined
+		const found = own === undefined ? -1 : text.indexOf(own, at)
+
+		if (own === undefined || found < 0) return false
+
+		rest += text.slice(at, found)
+		at = found + own.length
+
+		return true
+	}
+
+	if (!visit(container, depth)) return false
+
+	rest += text.slice(at)
+
+	return [...rest.matchAll(container.ctn.src?.format === "odp" ? /<anim:/gu : /<(?:[\w.-]+:)?cTn[\s/>]/gu)].length === containers
 }
 
 function collectIds(shape: ShapeNode, into: Set<number>): void {
@@ -2125,12 +2317,13 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 
 	switch (op.kind) {
 		case "insert":
-			return namesLostImage(deck, op.shape) ? refused("notFound", "an image no longer held") : insert(node, op, context)
+			return namesLostImage(deck, op.shape) ? refused("notFound", "an image no longer held") : insert(deck, node, op, context)
 		case "delete": {
-			const run = (): ApplyResult<ShapeOp> => fitted(deck, node, op.shapes, context, () => remove(node, op, context))
+			const run = (): ApplyResult<ShapeOp> => remove(node, op, context)
 
-			// An inverse's delete is followed by the insert of the same ids: the ends glued to them stay.
-			return REPLACING.has(op) ? run() : withoutDanglingEnds(node, run)
+			// An inverse's delete is followed by the insert of the same ids: the ends glued to them stay, and so do the boxes
+			// of the groups holding them (fitted to what is left meanwhile, a group would come back smaller than it was).
+			return REPLACING.has(op) ? run() : withoutDanglingEnds(node, () => fitted(deck, node, op.shapes, context, run))
 		}
 		case "setXfrm":
 			return refitted(
@@ -2254,8 +2447,10 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 		case "setHidden":
 			return setHidden(node, op)
 		case "setName": {
-			// A name the writer could not carry would read back as another and refuse the save; an empty one is no name.
-			if (op.name.trim() === "" || !carries(op.name)) return refused("malformed", "not a name the deck can carry")
+			// A name the writer could not carry would read back as another and refuse the save; an empty one is no name (an
+			// inverse gives back the one the file has, or none).
+			if (!RESTORING.has(op) && (op.name.trim() === "" || !carries(op.name)))
+				return refused("malformed", "not a name the deck can carry")
 
 			const synthetic = findShape(node.shapes, op.target.id)?.shape.synthetic === true
 
@@ -2266,7 +2461,13 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 					node,
 					op.target,
 					context,
-					shape => ({ family: "shape", kind: "setName", target: op.target, name: shape.name }),
+					shape => {
+						const back: DeckOp = { family: "shape", kind: "setName", target: op.target, name: shape.name }
+
+						RESTORING.add(back)
+
+						return back
+					},
 					shape => {
 						shape.name = op.name
 					},

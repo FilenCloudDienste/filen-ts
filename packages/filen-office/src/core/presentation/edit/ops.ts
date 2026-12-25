@@ -272,6 +272,8 @@ export interface CarriedRelationship {
 	// The id of the relationship whose target names this one (a diagram's data part naming its drawing by
 	// dsp:dataModelExt@relId): related with it, though no pasted markup names it.
 	readonly with?: string
+	// Of an op as applied: the target already has its name in this deck, which a redo keeps.
+	readonly placed?: true
 }
 
 // A part of a carried tree and the relationships it has (`target`: another part of the tree by its name, or an
@@ -286,9 +288,12 @@ export interface CarriedPart {
 // One element of a paste: markup read as a new element of the slide (pptx: the shape written out with its edits when
 // it was copied, its namespaces declared on it; ODP: its source element), and over it the typed state it had where
 // the markup is its source's (ODP, within one deck); a shape an op made has no markup, only its typed state.
+// `members`: those of a group its own markup does not hold (all of a group an op made), each by its indexes from the
+// group down.
 export interface PastedShape {
 	readonly raw?: Uint8Array
 	readonly shape?: ShapeNode
+	readonly members?: readonly { readonly at: readonly number[]; readonly raw: Uint8Array }[]
 }
 
 // What a duplicate takes of a copy of its shapes (ShapeOp duplicate), as a paste takes a clip.

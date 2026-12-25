@@ -76,6 +76,8 @@ export interface EmitExtras {
 	// read again as the reader reads it (what a held shape is spliced against).
 	readonly rawDocument?: (name: string) => XmlDocument | undefined
 	readonly rawPristine?: (name: string) => Pristine | undefined
+	// A held shape's pieces as bytes, with the boxes of what it keeps inside mc:AlternateContent as they are now.
+	readonly rawPieces?: (held: EmitContext, shape: ShapeNode, pieces: readonly EmitPiece[]) => Uint8Array | Refused
 	// The shape is written into an a14 mc:Choice (its equations stand as they are), or into that wrapper's Fallback
 	// (each equation written as its characters).
 	readonly mathChoice?: boolean
@@ -1112,9 +1114,18 @@ function groupElement(context: EmitContext, shape: ShapeNode, source: number, nv
 export function childShapes(context: EmitContext, shapes: readonly ShapeNode[]): EmitResult {
 	const out = new Pieces()
 	const wrappers = new Set<number>()
+	const heldWrappers = new Set<string>()
 
 	for (const child of shapes) {
 		if (child.src?.format === "pptx" && isRawPart(child.src.part)) {
+			const document = context.rawDocument?.(child.src.part)
+			const unit = document === undefined ? child.src.node : alternateUnit({ ...context, document }, child.src.node)
+			const wrapper = `${child.src.part} ${String(unit)}`
+
+			if (unit !== child.src.node && heldWrappers.has(wrapper)) continue
+
+			heldWrappers.add(wrapper)
+
 			const raw = rawShape(context, child)
 
 			if (raw.kind !== "markup") return raw
@@ -1256,11 +1267,25 @@ function rawShape(context: EmitContext, shape: ShapeNode): EmitResult {
 
 		return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(within, shape) : written
 	}
-	const result = equationShape(inner, shape, true) ? equationAlternate(inner, write) : write(inner)
+	const node = sourceNode(inner, shape.src)
+	const unit = alternateUnit(inner, node)
+	const before = held?.shapes.get(node)
+	// In an mc:AlternateContent of the markup held: the wrapper whole, as childShapes writes one of the part's own.
+	const whole = before !== undefined && unit !== node && (sameShape(shape, before) || equationWrapper(inner, shape) !== unit)
+	const result: EmitResult = whole
+		? { kind: "markup", pieces: [{ hole: unit }] }
+		: equationShape(inner, shape, true)
+			? equationAlternate(inner, write)
+			: write(inner)
 
 	if (result.kind !== "markup") return result.kind === "unchanged" ? refused("failed", "A held shape emitted as unchanged") : result
 
-	return { kind: "markup", pieces: [joinPieces(document, result.pieces)] }
+	const bytes =
+		held === undefined || context.rawPieces === undefined
+			? joinPieces(document, result.pieces)
+			: context.rawPieces(inner, shape, result.pieces)
+
+	return isRefused(bytes) ? bytes : { kind: "markup", pieces: [bytes] }
 }
 
 // Pieces as bytes, holes copied from `document` by span.

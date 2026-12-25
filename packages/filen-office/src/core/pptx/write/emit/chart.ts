@@ -51,7 +51,12 @@ interface AddOptions {
 }
 
 // The source frame's a:graphic and the relationship id its c:chart names.
-function sourceGraphic(context: EmitContext, shape: ShapeNode): { readonly graphic: number; readonly id: string | undefined } | undefined {
+interface SourceGraphic {
+	readonly graphic: number
+	readonly id: string | undefined
+}
+
+function sourceGraphic(context: EmitContext, shape: ShapeNode): SourceGraphic | undefined {
 	const node = sourceNode(context, shape.src)
 	const r = readerOf(context)
 
@@ -215,14 +220,21 @@ function unrelate(context: EmitContext, shape: ShapeNode, slide: SlideRef, id: s
 
 function emitFrame(context: EmitContext, shape: ShapeNode, slide: SlideRef): EmitResult {
 	const frame = shape.frame as ChartFrame
+	const source = sourceGraphic(context, shape)
 
-	if (!isHeldChart(frame.part)) return shapeElement(context, shape)
+	if (!isHeldChart(frame.part)) {
+		const parts = context.parts as ChartParts
+
+		// An undo's markup may name the chart by a relationship a save dropped: related again.
+		return source?.id !== undefined && parts.target(source.id) === undefined && parts.has?.(frame.part) === true
+			? namingChart(context, shape, source, parts.relate(frame.part, RELATIONSHIP_TYPES.chart))
+			: shapeElement(context, shape)
+	}
 
 	const version = heldChart(context.deck, frame.part)
 
 	if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
 
-	const source = sourceGraphic(context, shape)
 	const rId = writeVersion(context, version, chartOwner(slide, shape.id), source?.id)
 
 	if (typeof rId !== "string") return rId
@@ -236,6 +248,11 @@ function emitFrame(context: EmitContext, shape: ShapeNode, slide: SlideRef): Emi
 		return isRefused(cNvPr) ? cNvPr : newFrame(shape, rId, cNvPr)
 	}
 
+	return namingChart(context, shape, source, rId)
+}
+
+// The frame as the shape family writes it, its c:chart naming the relationship `rId`.
+function namingChart(context: EmitContext, shape: ShapeNode, source: SourceGraphic, rId: string): EmitResult {
 	const element = shapeElement(context, shape)
 
 	if (element.kind !== "markup" || source.id === rId) return element

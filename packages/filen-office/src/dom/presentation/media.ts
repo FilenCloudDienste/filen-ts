@@ -11,13 +11,13 @@ import {
 import { InflateIndex } from "../../core/opc/inflateIndex"
 import { MEDIA_LIMITS, sniffMedia, type MediaContainer } from "../../core/opc/mediaPolicy"
 import { pictureSize } from "../../core/opc/pictureSize"
-import { chartWritesOf, commitChartWrites, type ChartWrites } from "../../core/presentation/edit/apply/chart"
+import { chartWritesOf, commitChartWrites, heldChart, type ChartWrites } from "../../core/presentation/edit/apply/chart"
 import { commitInsertedMedia, insertedMediaAdded, insertedMediaId, registerInsertedMedia } from "../../core/presentation/edit/apply/media"
 import { commitInsertedImages, insertedImagesAdded } from "../../core/presentation/edit/apply/picture"
 import type { FileLike, InsertedMedia } from "../../core/presentation/edit/ops"
 import type { Deck, MediaRef, ShapeNode, SlideRef } from "../../core/presentation/model"
 import type { CallSignal, EngineSession } from "./engine"
-import { isFlatOdpDeck } from "./engine/open/odp"
+import { isFlatOdpDeck, odpParts } from "./engine/open/odp"
 import { pptxParts } from "./engine/open/pptx"
 import { viewParts } from "./engine/view"
 import { pruneCommitted } from "./prune"
@@ -627,6 +627,15 @@ export function commitInsertedWrites(session: EngineSession, writes: InsertedWri
 }
 
 function commitWrites(session: EngineSession, writes: InsertedWrites): void {
+	// A frame naming an ODP chart object reads the version the save wrote into it.
+	const odp = odpParts(session.deck)
+
+	for (const { role, version, name } of writes.charts?.entries ?? []) {
+		const document = role === "object" ? heldChart(session.deck, version)?.document : undefined
+
+		if (document !== undefined) odp?.adoptChart(name.slice(0, name.lastIndexOf("/")), document)
+	}
+
 	commitChartWrites(session.deck, writes.charts)
 	commitInsertedImages(session.deck, writes.images, pictureSize)
 

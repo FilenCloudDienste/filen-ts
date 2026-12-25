@@ -35,6 +35,7 @@ import { commitInsertedWrites, insertedWrites, type InsertedWrites } from "./med
 import { authoredEntries, commitAuthoredEntries, prunePlan } from "./prune"
 import { noteSnapshotFrames } from "../../core/presentation/edit/apply/smartart"
 import type { DeckHistory } from "../../core/presentation/edit/history"
+import { isRawPart } from "../../core/presentation/edit/ops"
 import { holdDeckParts, releasedDeckParts } from "../../core/pptx/write/parts"
 import {
 	clearTimer,
@@ -1308,8 +1309,8 @@ function closeUnused(session: EngineSession, options: { readonly port: PortLike;
 
 // Every pptx SourceRef of the model moves to `epoch`; refs into a part the save rewrote are rebound into its new
 // document by structure (a shape by its cNvPr id, every other element by its name and position among same-named
-// siblings), and stay on their old epoch (refused as stale where read) when the new document has no such element.
-// `rewritten` is keyed by partKey.
+// siblings), and stay on their old epoch (refused as stale where read) when the new document has no such element. A ref
+// already stale stays so: its node is one of an older document. `rewritten` is keyed by partKey.
 export function rebindSources(
 	deck: Deck,
 	epoch: number,
@@ -1318,7 +1319,7 @@ export function rebindSources(
 ): void {
 	const memo = new Map<string, Map<number, number | undefined>>()
 	const remap = (src: SourceRef): SourceRef => {
-		if (src.format !== "pptx") return src
+		if (src.format !== "pptx" || (src.epoch !== epoch - 1 && !isRawPart(src.part))) return src
 
 		const documents = rewritten.get(partKey(src.part))
 

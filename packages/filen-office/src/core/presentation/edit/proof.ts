@@ -3,7 +3,7 @@ import { emitFamilyOf, emitPptx } from "../../pptx/write/emit"
 import type { EmitRequest, EmitResult, PartsApi, PptxEmitContext } from "../../pptx/write/types"
 import { encodeUtf8, NodeKind, XmlError, type XmlDocument } from "../../xml/index"
 import { PresentationError, type Deck, type LockReason, type ShapeNode, type SlideNode } from "../model"
-import type { DeckOpFamily } from "./ops"
+import { isRawPart, type DeckOpFamily } from "./ops"
 import { canonicalXml, inheritedDeclarations, parseInScope } from "./canonical"
 
 // Proof gate 1: before the first edit on a slide, every source shape of it is written by the emitters as if it
@@ -239,6 +239,11 @@ function walk(shapes: readonly ShapeNode[], visit: (shape: ShapeNode) => void): 
 	}
 }
 
+// Whether a member of a group, at any depth, reads from markup an undo held: the group's source is not what it holds.
+function holdsHeldMember(shape: ShapeNode): boolean {
+	return (shape.children ?? []).some(child => (child.src !== undefined && isRawPart(child.src.part)) || holdsHeldMember(child))
+}
+
 // Proves every shape of a slide once, locking the ones that fail. Shapes the reader locked already
 // (alternateContent, unknownFrame) keep their lock and count under it; a proved group's children are proved by it.
 export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof): ProofTally {
@@ -261,7 +266,9 @@ export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof):
 					continue
 				}
 
-				const reason = insideProved || input.edited?.has(shape.id) === true ? undefined : proof.check(input, shape)
+				// Such a group's members are each proved on their own.
+				const mixed = !insideProved && holdsHeldMember(shape)
+				const reason = insideProved || mixed || input.edited?.has(shape.id) === true ? undefined : proof.check(input, shape)
 
 				if (reason !== undefined) {
 					shape.lock = reason
@@ -280,7 +287,7 @@ export function proveSlide(input: ProofInput, proof: ShapeProof = emitterProof):
 					continue
 				}
 
-				if (shape.children !== undefined) visit(shape.children, true)
+				if (shape.children !== undefined) visit(shape.children, !mixed)
 			}
 		}
 

@@ -62,6 +62,7 @@ import {
 	odpWritesAction,
 	pictureMirror,
 	placed,
+	setDecorative,
 	type Affine
 } from "./emit/shape"
 import { odfWritesPreset } from "../../odf/presetShapes"
@@ -917,6 +918,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		fragmentOf: () => undefined,
 		sourceFragment: () => undefined,
 		pageName: ref => names.get(ref),
+		inFile: () => false,
 		dispatch: emitOdp,
 		familyOf: emitFamilyOf
 	})
@@ -1091,8 +1093,16 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		extra.push({ name: `${path}/content.xml`, bytes: encodeUtf8(formulaContent(mathml)) })
 
 		const common = commonOf(flat, styles, owner)
+		let style = ""
 
-		return `<draw:frame${common.attributes}${boxMarkup(box)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
+		if (flat.alt?.decorative === true) {
+			const changes = styleChanges()
+
+			setDecorative(changes, flat)
+			style = ` draw:style-name="${escapeAttribute(styles.derived("graphic", undefined, changes))}"`
+		}
+
+		return `<draw:frame${common.attributes}${style}${boxMarkup(box)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
 	}
 
 	// Shapes as markup, flattened; pictures written here (their family is not built for new elements).
@@ -1169,6 +1179,8 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 				const mirror = pictureMirror(box)
 
 				if (mirror !== undefined) setProperty(changes, "graphic", "style:mirror", mirror)
+
+				setDecorative(changes, flat)
 
 				const style = styles.derived("graphic", undefined, changes)
 				const common = commonOf(flat, styles, owner)

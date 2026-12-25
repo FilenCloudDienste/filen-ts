@@ -31,6 +31,13 @@ export function transitionRaw(transition: Transition): Uint8Array | undefined {
 	return RAWS.get(transition)
 }
 
+// A copy of a transition is written from the bytes the transition is.
+export function copyTransitionRaw(from: Transition | undefined, to: Transition | undefined): void {
+	const raw = from === undefined ? undefined : RAWS.get(from)
+
+	if (raw !== undefined && to !== undefined) RAWS.set(to, raw)
+}
+
 function finite(value: number | undefined, max: number): boolean {
 	return value === undefined || (Number.isFinite(value) && value >= 0 && value <= max)
 }

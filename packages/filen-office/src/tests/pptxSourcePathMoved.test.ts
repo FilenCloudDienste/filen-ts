@@ -4,7 +4,8 @@ import { parseXml, type XmlDocument } from "../core/xml/index"
 import { NS, tree } from "./pptxFixtures"
 
 // A shape moved into or out of a group between a document and the one written from it is found again by its cNvPr
-// id, the rest of the path taken from it; an id two elements share finds nothing.
+// id, the rest of the path taken from it; an id two elements share finds nothing, but in the branches of one
+// mc:AlternateContent.
 
 const encoder = new TextEncoder()
 
@@ -71,6 +72,19 @@ describe("finding a shape again after it moved out of or into a group", () => {
 
 		expect(find(after, "sp", 12, 1)).toBeGreaterThan(0)
 		expect(resolvePath(after, structuralPath(before, find(before, "sp", 12)))).toBeUndefined()
+	})
+
+	it("finds a shape of an mc:AlternateContent in the branch it was in", () => {
+		const before = slide(shape(11) + alternate(shape(12)))
+		const after = slide(group(20, shape(11) + alternate(shape(12))) + alternate(shape(13)))
+
+		for (const branch of [0, 1])
+			expect(resolvePath(after, structuralPath(before, find(before, "sp", 12, branch)))).toBe(find(after, "sp", 12, branch))
+
+		// Not where another shape repeats the id.
+		const repeated = slide(group(20, alternate(shape(12))) + shape(12))
+
+		expect(resolvePath(repeated, structuralPath(before, find(before, "sp", 12)))).toBeUndefined()
 	})
 
 	it("finds nothing for a shape no longer written", () => {

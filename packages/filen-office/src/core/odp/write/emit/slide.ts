@@ -1,6 +1,7 @@
 import type { EmitPiece, EmitRequest } from "../../../pptx/write/types"
 import { sameDigest } from "../../../presentation/edit/changes"
-import { refused, type Deck, type Refused, type SlideNode } from "../../../presentation/model"
+import { refused, type Deck, type Refused, type ShapeNode, type SlideNode } from "../../../presentation/model"
+import { shapeById } from "../../../presentation/shapes"
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
 import { canonicalName } from "../../../odf/index"
 import type { Fragment } from "../../read/context"
@@ -8,7 +9,7 @@ import type { OdpEmitContext, OdpEmitFamily } from "../emit"
 import { OdpStyles, setProperty, styleChanges } from "../styles"
 import { odpGalleryMasterName } from "../../../presentation/edit/apply/design"
 import { odpBackgroundStyle } from "./design"
-import { IDENTITY, OdpShapeWriter, markupOf } from "./shape"
+import { IDENTITY, OdpShapeWriter, markupOf, sourceId, type Aspects } from "./shape"
 import { odpNotesMarkup } from "./notes"
 import { odpNewPageAnnotations } from "./comment"
 import { odpTargetIds } from "../../../anim/odf"
@@ -191,22 +192,29 @@ function useNames(node: SlideNode): string {
 
 // A page an op made, written whole: its start tag and its shapes. `newId`: an id no element of the content holds
 // (the page's, when its transition par begins by it).
-// `newId(base)`: an id no element of the document holds, `base` itself when it is free.
+// `newId(base)`: an id no element of the document holds, `base` itself when it is free. `aspectsOf`: what of a shape put
+// on it with markup of its own (a paste) differs from that.
 export function newPage(
 	deck: Deck,
 	node: SlideNode,
 	name: string,
 	given: OdpEmitContext,
-	newId?: (base?: string) => string
+	newId?: (base?: string) => string,
+	aspectsOf: (shape: ShapeNode) => Aspects | undefined = () => undefined
 ): string | Refused {
+	const styles = given.styles as OdpStyles
 	// The shapes the page's timing targets are named by ids unique in the document (ODF 1.3 Part 1 §19.914 xml:id), as
-	// the shapes and the timing are written.
+	// the shapes and the timing are written: one pasted with an id by that id.
 	const targetIds = new Map<number, string>()
 
-	if (newId !== undefined) for (const id of odpTargetIds(node.timing)) targetIds.set(id, newId(`id${String(id)}`))
+	if (newId !== undefined)
+		for (const id of odpTargetIds(node.timing)) {
+			const shape = shapeById(node.shapes, id)
 
-	const context: OdpEmitContext = targetIds.size === 0 ? given : { ...given, targetIds }
-	const styles = context.styles as OdpStyles
+			targetIds.set(id, (shape === undefined ? undefined : sourceId(shape, styles, given)) ?? newId(`id${String(id)}`))
+		}
+
+	const context: OdpEmitContext = targetIds.size === 0 ? given : { ...given, targetIds, namedShapes: new Set(targetIds.keys()) }
 	// A page names a master page (§19.185 draw:master-page-name is required): its layout's, else the deck's first.
 	const master = masterPageName(deck, node, styles) ?? styles.sheet.masterOrder[0]
 	const layout = layoutName(deck, node)
@@ -237,7 +245,7 @@ export function newPage(
 	const id = needsPar ? newId?.() : undefined
 	const par = id === undefined ? undefined : odpTransitionPar(node.transition, id, sound)
 
-	const writer = new OdpShapeWriter(context, undefined, node, () => undefined)
+	const writer = new OdpShapeWriter(context, undefined, node, aspectsOf)
 	let shapes = ""
 
 	for (const shape of node.shapes) {
@@ -245,7 +253,11 @@ export function newPage(
 
 		if (isRefused(pieces)) return pieces
 
-		const markup = markupOf({ kind: "markup", pieces })
+		// What a shape keeps of its own markup comes as its bytes.
+		const markup = markupOf({
+			kind: "markup",
+			pieces: pieces.map(piece => (piece instanceof Uint8Array ? decodeUtf8(piece) : piece))
+		})
 
 		if (isRefused(markup)) return markup
 

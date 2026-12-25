@@ -55,7 +55,7 @@ import { chartexDraws, isChartEx } from "./read/chartex"
 import { legacyOlePreviews } from "./read/legacyOle"
 import { readSlidePart, SlidePartError } from "./read/slide"
 import { readObjectDefaults } from "./read/objectDefaults"
-import { resolvePath, structuralPath, visitSources } from "./sourcePath"
+import { resolvePath, shapeWithId, structuralPath, visitSources } from "./sourcePath"
 import { G, partReader, STRICT_P, type PartReader } from "./read/xml"
 
 // Opening a PresentationML package (pptx, pptm, potx, potm, ppsx, ppsm; ECMA-376 Part 1 §19, Part 2 OPC): the
@@ -554,16 +554,20 @@ export class PptxParts {
 			const to = part.document
 			const from = (src: SourceRef): XmlDocument | undefined =>
 				(src.epoch === epoch ? fresh.get(partKey(src.part)) : undefined) ?? this.documents.get(partKey(src.part))
-			const memo = new Map<number, number | undefined>()
+			// By document: a shape the save took off the part this one was copied from still names that part's document
+			// before the save, where the same index is another element.
+			const memos = new Map<XmlDocument | undefined, Map<number, number | undefined>>()
 
 			visitSources(node, src => {
 				if (src.format !== "pptx" || partKey(src.part) !== partKey(own)) return src
 
-				if (!memo.has(src.node)) {
-					const document = from(src)
+				const document = from(src)
+				const memo = memos.get(document) ?? new Map<number, number | undefined>()
 
+				memos.set(document, memo)
+
+				if (!memo.has(src.node))
 					memo.set(src.node, document === undefined ? undefined : resolvePath(to, structuralPath(document, src.node)))
-				}
 
 				const mapped = memo.get(src.node)
 
@@ -617,14 +621,21 @@ export class PptxParts {
 			this.slideIds.set(listed.ref, id)
 		}
 
-		if (this.assignedSlideIds.size === 0) return
+		const owners = new Map([...this.slideIds].map(([ref, id]) => [id, ref]))
+
+		// A slide the saved file lists under a part that is not its own here (deleted while the save landed, or written under
+		// another name) has that id when it is back.
+		for (const [ref, id] of this.writtenSlideIds) {
+			if (this.slideIds.has(ref) || owners.has(id)) continue
+
+			owners.set(id, ref)
+			this.assignedSlideIds.set(ref, id)
+		}
+
+		this.writtenSlideIds = new Map()
 
 		// An id given out while the save was running, which the save wrote for another slide, is that slide's.
-		const saved = new Set(this.slideIds.values())
-
-		for (const [ref, id] of this.assignedSlideIds) {
-			if (saved.has(id) && this.slideIds.get(ref) !== id) this.assignedSlideIds.delete(ref)
-		}
+		for (const [ref, id] of this.assignedSlideIds) if ((owners.get(id) ?? ref) !== ref) this.assignedSlideIds.delete(ref)
 	}
 
 	// The parsed document of a part read so far (presentation, masters, layouts, themes, parsed slides), or undefined.
@@ -643,21 +654,21 @@ export class PptxParts {
 
 	// p:sldId/@id of a slide.
 	slideId(ref: SlideRef): number | undefined {
-		const node = this.deck.nodes.get(ref)
-		const listed = node === undefined ? undefined : this.byPart.get(partKey(node.part))
+		return this.slideIds.get(ref)
+	}
 
-		return listed?.id ?? this.slideIds.get(ref)
+	// p:sldId/@id a slide has: the one it is listed under, else (none, or no valid one) the one given it until a save.
+	heldSlideId(ref: SlideRef): number | undefined {
+		const listed = this.slideId(ref)
+
+		return listed !== undefined && listed >= MIN_SLIDE_ID && listed <= MAX_SLIDE_ID ? listed : this.assignedSlideIds.get(ref)
 	}
 
 	// p:sldId/@id of a slide, one a save has not listed yet (or one listed without a valid id) given the next free id,
 	// which the save writes for a new slide. It stays its own unless a save already running listed another slide under it.
 	// Undefined when no id is free.
 	assignSlideId(ref: SlideRef): number | undefined {
-		const listed = this.slideId(ref)
-
-		if (listed !== undefined && listed >= MIN_SLIDE_ID && listed <= MAX_SLIDE_ID) return listed
-
-		const held = this.assignedSlideIds.get(ref)
+		const held = this.heldSlideId(ref)
 
 		if (held !== undefined) return held
 
@@ -668,7 +679,13 @@ export class PptxParts {
 		return id
 	}
 
+	// The ids the save under way lists the slides under, until its rebase.
+	noteWrittenSlideIds(ids: ReadonlyMap<SlideRef, number>): void {
+		this.writtenSlideIds = ids
+	}
+
 	readonly assignedSlideIds = new Map<SlideRef, number>()
+	private writtenSlideIds: ReadonlyMap<SlideRef, number> = new Map()
 	private readonly slideIds = new Map<SlideRef, number>()
 	private readonly slideParts = new Map<SlideRef, string>()
 
@@ -1271,8 +1288,9 @@ async function relatedCharts(opc: OpcPackage, part: string): Promise<ReadonlyMap
 	return charts
 }
 
-// The chart frames read from `part` (their refs moved into it) named again by the relationship their c:chart (or
-// cx:chart) names there. A frame naming a version the session holds is the chart family's.
+// The chart frames of `part` (their refs moved into it, or one pasted on its source, whose markup is held: by its id)
+// named again by the relationship their c:chart (or cx:chart) names there. A frame naming a version the session holds
+// is the chart family's.
 function ownCharts(shapes: readonly ShapeNode[], part: string, document: XmlDocument, charts: ReadonlyMap<string, ChartFrameRef>): void {
 	const r = partReader(document)
 
@@ -1282,10 +1300,10 @@ function ownCharts(shapes: readonly ShapeNode[], part: string, document: XmlDocu
 		const frame = shape.frame
 		const src = shape.src
 
-		if (frame?.kind !== "chart" || !frame.part.startsWith("/") || src?.format !== "pptx" || partKey(src.part) !== partKey(part))
-			continue
+		if (frame?.kind !== "chart" || !frame.part.startsWith("/") || src?.format !== "pptx") continue
 
-		const data = r.child(r.child(src.node, G.A, "graphic"), G.A, "graphicData")
+		const node = partKey(src.part) === partKey(part) ? src.node : shapeWithId(document, "graphicFrame", shape.id)
+		const data = r.child(r.child(node, G.A, "graphic"), G.A, "graphicData")
 		const chart = r.child(data, G.C, "chart") >= 0 ? r.child(data, G.C, "chart") : r.child(data, G.Cx, "chart")
 		const id = chart < 0 ? undefined : r.rel(chart, "id")
 		const own = id === undefined ? undefined : charts.get(id)
