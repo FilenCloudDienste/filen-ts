@@ -257,7 +257,8 @@ function formatOptions(document: XlsxDocument): NumFmtOptions {
 	return {
 		date1904: document.date1904,
 		palette: document.styles.palette,
-		...(locale !== undefined && { locale })
+		...(locale !== undefined && { locale }),
+		...(document.workbook.localeFor !== undefined && { localeFor: document.workbook.localeFor, lcidSeparators: true })
 	}
 }
 

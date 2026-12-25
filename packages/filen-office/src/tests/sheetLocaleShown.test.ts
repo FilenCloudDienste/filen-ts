@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
-import { firstTile, openFixture, tileEntry } from "./sheetSessionFixtures"
+import { NUMFMT_EN_US, type NumFmtLocale } from "../core/sheet/numfmt/index"
+import { STYLES_WITH } from "./sheetCfFixtures"
+import { firstTile, openFixture, tileEntry, tileTexts } from "./sheetSessionFixtures"
 
 // What a cell shows to edit (the formula bar, the in-cell editor) in the session's locale: a commit of it unchanged
 // reads back the same cell.
@@ -34,5 +36,64 @@ describe("inputs shown in the session's locale", () => {
 
 		expect(await input(0)).toBe("1,5")
 		expect(await input(1)).toBe("=ROUND(A1;2)+0,5")
+	})
+})
+
+const GERMAN: NumFmtLocale = {
+	...NUMFMT_EN_US,
+	decimal: ",",
+	group: ".",
+	months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
+	am: "vorm.",
+	pm: "nachm."
+}
+
+// 2023-03-15 and 2023-09-21 at 18:00.
+const MARCH = 45000.75
+const SEPTEMBER = 45190.75
+
+describe("number formats tagged with a language", () => {
+	it("shows a cell's names in the tag's language and its numbers in the session's", async () => {
+		const codes = ["[$-409]mmmm", "[$-407]mmmm", "[$-809]mmm h:mm AM/PM", "[$€-409]#,##0.00"]
+		const styles =
+			`<numFmts count="${codes.length}">${codes.map((code, i) => `<numFmt numFmtId="${164 + i}" formatCode="${code}"/>`).join("")}</numFmts>` +
+			'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+			'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+			'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+			'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			`<cellXfs count="${codes.length + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+			codes.map((_, i) => `<xf numFmtId="${164 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join("") +
+			"</cellXfs>"
+		const cells = [MARCH, MARCH, SEPTEMBER, 1234.5].map((value, i) => `<c r="${"ABCD"[i]}1" s="${i + 1}"><v>${value}</v></c>`)
+		const fixture = { sheets: [{ name: "One", body: `<sheetData><row r="1">${cells.join("")}</row></sheetData>` }], styles }
+		const shown = async (numFmt?: NumFmtLocale): Promise<(string | undefined)[]> => {
+			const { session, info } = await openFixture(fixture, numFmt === undefined ? {} : { settings: { locale: { ...DE, numFmt } } })
+			const texts = tileTexts(await firstTile(session, info.sheets[0]!.id))
+
+			return codes.map((_, col) => texts.get(`0,${col}`))
+		}
+
+		expect(await shown(GERMAN)).toEqual(["March", "März", "Sep 6:00 PM", "€1.234,50"])
+		expect(await shown()).toEqual(["March", "März", "Sep 6:00 PM", "€1,234.50"])
+	})
+
+	it("shows a conditional format's number format alike", async () => {
+		const { session, info } = await openFixture(
+			{
+				sheets: [
+					{
+						name: "One",
+						body: `<sheetData><row r="1"><c r="A1"><v>${MARCH}</v></c></row></sheetData><conditionalFormatting sqref="A1"><cfRule type="cellIs" dxfId="0" priority="1" operator="greaterThan"><formula>1</formula></cfRule></conditionalFormatting>`
+					}
+				],
+				styles: STYLES_WITH(['<dxf><numFmt numFmtId="164" formatCode="[$-409]mmmm"/></dxf>'])
+			},
+			{ settings: { locale: { ...DE, numFmt: GERMAN } } }
+		)
+		const sheet = info.sheets[0]!.id
+
+		await session.layout(sheet)
+
+		expect(tileTexts(await firstTile(session, sheet)).get("0,0")).toBe("March")
 	})
 })

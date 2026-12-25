@@ -15,13 +15,13 @@ import { XlsxParts } from "../xlsx/package/parts"
 import type { XlsxOpenFailure } from "../xlsx/package/open"
 import { ChangeLog } from "../xlsx/model/changes"
 import { SharedStrings } from "../xlsx/model/sharedStrings"
+import { numFmtLocaleFor } from "../sheet/numfmt/languages"
 import type { XlsxDefinedName, XlsxSheetEntry, XlsxSheetModel } from "../xlsx/model/types"
 import { XlsxWorkbook } from "../xlsx/model/workbook"
 import { OdsIssues, type OdsIssue } from "./issues"
 import { ContentReader, type OdsContent } from "./read/content"
 import { OdsReadError } from "./read/errors"
 import { OdsCellStyles } from "./styles/cell"
-import { numFmtLocaleFor } from "./styles/locale"
 import { buildSheetsSteps, type OdsWorkbookParts } from "./workbook"
 import { readSettings } from "./settings"
 import { setOdsSource } from "./source"
@@ -333,7 +333,6 @@ async function open(source: ByteSource, options: OdsOpenOptions, encryption?: Od
 				tabColor: tableStyle.tabColor,
 				cols: model?.cols ?? [],
 				merges: model?.merges ?? new Uint32Array(0),
-				styleRuns: model?.styleRuns,
 				sections: model?.sections ?? [],
 				relationships: model?.relationships.all ?? [],
 				view: model?.view ?? DEFAULT_VIEW,

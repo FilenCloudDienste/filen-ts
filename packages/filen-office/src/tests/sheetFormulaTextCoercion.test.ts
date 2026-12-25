@@ -176,6 +176,13 @@ describe("numbers as text in the session's locale", () => {
 		expect(column([FORMULAS[0] ?? "", FORMULAS[9] ?? ""], {}, SEPARATORS)).toEqual({ 0: "1.234,50", 1: "March" })
 	})
 
+	it("writes a [$-xxxx] tag's language, whatever the session's", () => {
+		const tagged = ['=TEXT(DATE(2024,3,1),"[$-409]mmmm")', '=TEXT(DATE(2024,3,1),"[$-407]mmmm")', '=TEXT(1234.5,"[$€-409]#,##0.00")']
+
+		expect(column(tagged, {}, GERMAN)).toEqual({ 0: "March", 1: "März", 2: "€1.234,50" })
+		expect(column(tagged)).toEqual({ 0: "March", 1: "März", 2: "€1,234.50" })
+	})
+
 	it("keeps en-US's text without a locale", () => {
 		expect(column(FORMULAS, { 3: 1234.5 })).toEqual({
 			0: "1,234.50",

@@ -2,6 +2,7 @@ import { DEFAULT_PALETTE } from "../style/palette"
 import { MAX_SERIAL_1900, MAX_SERIAL_1904, serialDate, type DateBase, type DateParts } from "./date"
 import { decompose, fractionDigits, integerDigits, roundDigits, type Digits } from "./decimal"
 import { plainDigits } from "./general"
+import { tagLocaleFor } from "./languages"
 import { NUMFMT_EN_US, type NumFmtLocale } from "./locale"
 import {
 	LCID_SYSTEM_DATE,
@@ -22,10 +23,10 @@ export interface NumFmtOptions {
 	// The workbook's date system (workbookPr date1904; ISO_1900 for a Strict workbook's 1900 date base).
 	readonly date1904?: DateBase
 	readonly locale?: NumFmtLocale
-	// The language data a [$-xxxx] tag names (its low 16 bits), when the app has it; else `locale`'s.
+	// The language data a [$-xxxx] tag names (its low 16 bits), tagLocaleFor when absent; `locale`'s where it has none.
 	readonly localeFor?: (lcid: number) => NumFmtLocale | undefined
-	// Numbers too take the separators of their section's [$-xxxx] language (OpenDocument data styles carry their
-	// language's separators; Excel's show the system's whatever the tag).
+	// Numbers too take the separators `localeFor` gives their section's [$-xxxx] language (OpenDocument data styles
+	// carry their language's separators; Excel's show the system's whatever the tag).
 	readonly lcidSeparators?: boolean
 	// General as LibreOffice's "Standard" format shows it (OpenDocument sources), instead of Excel's 11 characters: at
 	// most this many decimals, trailing zeros dropped; negative: up to 15 significant digits.
@@ -576,9 +577,9 @@ function scientific(value: number, decimals: number): string {
 // --- Dates and times ---
 
 function localeOf(section: NumFmtSection, options: NumFmtOptions, locale: NumFmtLocale): NumFmtLocale {
-	if (section.lcid < 0 || systemLcid(section.lcid) || options.localeFor === undefined) return locale
+	if (section.lcid < 0 || systemLcid(section.lcid)) return locale
 
-	return options.localeFor(section.lcid) ?? locale
+	return (options.localeFor ?? tagLocaleFor)(section.lcid) ?? locale
 }
 
 // Writes a date section; false when the value is outside the dates the system can show.
@@ -767,7 +768,7 @@ export function formatNumberInto(format: NumFmt, value: number, out: NumFmtOutpu
 	if (section.kind === SectionKind.DATE && systemLcid(section.lcid)) section = systemSection(section.lcid, locale) ?? section
 
 	const minus = pickedMinus
-	const separators = options.lcidSeparators === true ? localeOf(section, options, locale) : locale
+	const separators = options.lcidSeparators === true && options.localeFor !== undefined ? localeOf(section, options, locale) : locale
 
 	shownZero = true
 

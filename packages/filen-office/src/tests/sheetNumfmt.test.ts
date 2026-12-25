@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { formatNumber } from "../core/drawingml/chart/format"
 import {
 	builtinFormatCode,
 	NUMFMT_EN_US,
@@ -399,6 +400,35 @@ describe("locale data", () => {
 		expect(text(1234, "[$€-407]#,##0.00")).toBe("€1,234.00")
 		expect(text(1, "[$€-x-euro2] 0")).toBe("€ 1")
 		expect(text(1, "0 [$EUR]")).toBe("1 EUR")
+	})
+
+	it("shows a [$-xxxx] language's names without an injected one, the app's separators beside them", () => {
+		const evening = 45000.75
+		const september = 45190
+
+		expect(text(evening, "[$-409]dddd, mmmm d, yyyy h:mm AM/PM", { locale: { ...de, am: "vorm.", pm: "nachm." } })).toBe(
+			"Wednesday, March 15, 2023 6:00 PM"
+		)
+		expect(text(45000, "[$-407]dddd, d. mmmm yyyy")).toBe("Mittwoch, 15. März 2023")
+		expect(text(45000, "[$-40C]mmmm", { locale: de })).toBe("mars")
+
+		// Every English shows en-US's names.
+		for (const lcid of ["409", "809", "C09", "1009", "1409", "1809", "1C09", "4009"])
+			expect(text(september + 0.75, `[$-${lcid}]ddd d mmm yyyy h:mm AM/PM`), lcid).toBe("Thu 21 Sep 2023 6:00 PM")
+
+		// A language not listed keeps the app's; the system's patterns stay the app's.
+		expect(text(45000, "[$-42A]mmmm", { locale: de })).toBe("März")
+		expect(text(45000, "[$-F800]dddd, mmmm dd, yyyy", { locale: { ...de, longDate: "d. mmmm yyyy" } })).toBe("15. März 2023")
+
+		for (const lcidSeparators of [false, true]) {
+			expect(text(1234.5, "[$€-407]#,##0.00", { lcidSeparators })).toBe("€1,234.50")
+			expect(text(1234.5, "[$$-409]#,##0.00", { locale: de, lcidSeparators })).toBe("$1.234,50")
+		}
+	})
+
+	it("shows a chart label's [$-xxxx] language as a cell does", () => {
+		expect(formatNumber(45000, "[$-407]mmmm", false)).toBe("März")
+		expect(formatNumber(45000, "mmmm", false)).toBe("March")
 	})
 })
 

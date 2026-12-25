@@ -40,8 +40,8 @@ export type XlsxSourceFormat = "xlsx" | "ods"
 export interface XlsxWorkbookInit {
 	readonly format?: XlsxSourceFormat
 	readonly loader?: XlsxSheetLoader
-	// The language data a number format's [$-xxxx] tag names, where the source carries languages (OpenDocument data
-	// styles): what the formatter shows for each.
+	// The language data a number format's [$-xxxx] tag names, separators too, where the source's formats carry languages
+	// (OpenDocument data styles); without it the formatter takes the tag's names alone (numfmt/languages.ts).
 	readonly localeFor?: (lcid: number) => NumFmtLocale | undefined
 	// General shown as LibreOffice's "Standard" with this precision (negative: unlimited), for an OpenDocument source.
 	readonly standardPrecision?: number

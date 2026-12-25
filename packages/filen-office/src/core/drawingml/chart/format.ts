@@ -7,7 +7,8 @@ import { formatNumberInto, numFmt, NumFmtOutput, type NumFmtOptions } from "../.
 import { isPlainGeneral } from "../../sheet/numfmt/general"
 import { NUMFMT_EN_US } from "../../sheet/numfmt/locale"
 
-// Locale threading from the hosts is not wired yet; charts show en-US numbers and dates.
+// Locale threading from the hosts is not wired yet; charts show en-US numbers and dates, but for the month and day
+// names and AM/PM of a [$-xxxx] tag's language.
 const OPTIONS_1900: NumFmtOptions = { date1904: false, locale: NUMFMT_EN_US }
 const OPTIONS_1904: NumFmtOptions = { date1904: true, locale: NUMFMT_EN_US }
 // Reused between calls: formatting a point allocates only its text.

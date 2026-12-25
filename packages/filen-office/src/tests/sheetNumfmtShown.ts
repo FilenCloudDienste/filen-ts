@@ -456,7 +456,8 @@ export type ShownReason =
 	// A date or time beyond 9999-12-31 or negative fills the cell with "#" (§18.17.4.1; support.microsoft.com "How
 	// to correct a ##### error"); LibreOffice shows it.
 	| "dateRange"
-	// Month and day names of a [$-xxxx] language the app did not inject (core holds en-US only).
+	// Month and day names of a [$-xxxx] language as Intl writes them, and en-US's for a language not listed
+	// (numfmt/languages.ts); LibreOffice has its own locale data.
 	| "languageNames"
 	// A/P shows the letter as written (support.microsoft.com "Number format codes": h:mm:ss A/P shows 4:36:03 P);
 	// LibreOffice lowercases it.

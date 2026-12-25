@@ -342,7 +342,6 @@ export type { SheetSelectionStats } from "./stats/stats"
 export {
 	delocalizeFormula,
 	EN_US_LOCALE,
-	localizedDate,
 	localizedInput,
 	localizedNumber,
 	localizeFormula,

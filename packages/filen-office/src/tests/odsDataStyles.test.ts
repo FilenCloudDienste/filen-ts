@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest"
 import { NUMFMT_EN_US } from "../core/sheet/numfmt/index"
 import { formatStandard, formatValue, formatValue as formatWith } from "../core/sheet/numfmt/format"
+import { numFmtLocaleFor } from "../core/sheet/numfmt/languages"
 import { OdfStyleSheet } from "../core/odf/styles"
 import { parseXml } from "../core/xml/index"
 import { dataStyleCode } from "../core/ods/styles/dataStyle"
 import { dataStyles, readBack, sameShown } from "../core/ods/write/dataStyle"
-import { numFmtLocaleFor } from "../core/ods/styles/locale"
 import { DEFAULT_PALETTE } from "../core/sheet/style/palette"
 import { ODS_NS } from "./odsFixtures"
 

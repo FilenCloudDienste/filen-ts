@@ -1,5 +1,6 @@
-// What number formats show that depends on a language: the app injects it (the core reads no Intl locale). Codes in
-// files always use "." and "," (MS-OI29500 §2.1.712 b: the code grammar is en-US); the shown text uses these.
+// What number formats show that depends on a language: the app injects its own; the names a [$-xxxx] tag asks for
+// come from languages.ts. Codes in files always use "." and "," (MS-OI29500 §2.1.712 b: the code grammar is en-US);
+// the shown text uses these.
 export interface NumFmtLocale {
 	readonly decimal: string
 	readonly group: string
