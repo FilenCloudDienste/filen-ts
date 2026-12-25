@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import type { SheetFormControl } from "../core/sheet/index"
-import type { SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
+import { SheetValueKind, type SheetCommandResult, type SheetSessionApi } from "../core/sheet/protocol"
 import { CONTROL_SHAPE_TYPE } from "../core/xlsx/controls/markup"
 import { readControlPart, readVmlControls, vmlAnchor } from "../core/xlsx/controls/read"
 import { encodeUtf8, parseXml } from "../core/xml/index"
@@ -8,7 +8,7 @@ import { buildFixture as buildFixtureBytes, cells, firstTile, savedBytes, SML, t
 import { VML_HEAD, changeOf, entries, noteShape, openAnnotated, refusalOf, settle } from "./sheetNotesFixtures"
 import { MC, R, TYPES, relationship } from "./xlsxRefsFixtures"
 import { XDR, wsDr } from "./sheetDrawingsFixtures"
-import type { Fixture } from "./xlsxWriteFixtures"
+import { STYLES, type Fixture } from "./xlsxWriteFixtures"
 
 // Form controls (ECMA-376 Part 4 §14.2.2 x:ClientData; [MS-XLSX] CT_FormControlPr): listed from the legacy drawing with
 // their control properties parts, their state read from linked cells, operated, inserted, formatted, moved and
@@ -138,6 +138,32 @@ async function open(fixture: Fixture | Uint8Array = FORMS) {
 	await settle()
 
 	return opened
+}
+
+// FORMS with its first sheet's markup, legacy drawing or check box part changed.
+function variant(changes: { readonly sheet?: string; readonly vml?: string; readonly part?: string; readonly styles?: string }): Fixture {
+	return {
+		...FORMS,
+		...(changes.styles === undefined ? {} : { styles: changes.styles }),
+		sheets: [{ ...FORMS.sheets[0], name: "One", xml: changes.sheet ?? SHEET }, ...FORMS.sheets.slice(1)],
+		parts: {
+			...FORMS.parts,
+			"xl/drawings/vmlDrawing1.vml": { text: changes.vml ?? VML, type: TYPES.vml },
+			"xl/ctrlProps/ctrlProp1.xml": { text: changes.part ?? CTRL_PROP, type: TYPES.controlProperties }
+		}
+	}
+}
+
+async function set(session: SheetSessionApi, sheet: number, control: SheetFormControl, value: number): Promise<void> {
+	changeOf(await session.command({ type: "formControl.set", sheet, key: control.key, stamp: control.stamp, value }))
+}
+
+function shapeOf(files: Record<string, string>, id: number, vml = 1): string {
+	return (
+		new RegExp(`<v:shape id="_x0000_s${String(id)}"[\\s\\S]*?</v:shape>`).exec(
+			files[`xl/drawings/vmlDrawing${String(vml)}.vml`] ?? ""
+		)?.[0] ?? ""
+	)
 }
 
 let built: Uint8Array | null = null
@@ -345,6 +371,51 @@ describe("form controls: operating", () => {
 				})
 			)
 		).toBe("protectedSheet")
+		session.close()
+	})
+
+	it("writes a linked cell formatted as Text as the boolean, number or error the control reads back", async () => {
+		const styles = STYLES.replace('<xf numFmtId="14"', '<xf numFmtId="49"')
+		const { session, sheets } = await open(variant({ styles, sheet: SHEET.replace(/<c r="([C-F]1)"/g, '<c r="$1" s="1"') }))
+		const sheet = sheets[0] ?? 0
+		const controls = await listed(session, sheet)
+		const done = byText(controls, "Done")
+		const drop = byKind(controls, "dropDown")
+		const spin = byKind(controls, "spinner")
+		const one = byText(controls, "One")
+		const stateOf = async (control: SheetFormControl): Promise<number | undefined> =>
+			(await values(session, sheet)).get(control.key)?.value
+		const linked = async (): Promise<[number[], number[]]> => {
+			const block = await session.query("cells.block", {
+				sheet,
+				range: { startRow: 0, startCol: 2, endRow: 0, endCol: 5 },
+				what: "values"
+			})
+
+			if (!("kinds" in block)) throw new Error("no block")
+
+			return [[...block.kinds], [...block.numbers]]
+		}
+
+		await set(session, sheet, done, 1)
+		await set(session, sheet, drop, 3)
+		await set(session, sheet, spin, 5)
+		await set(session, sheet, spin, 9)
+		await set(session, sheet, one, 1)
+
+		expect(await stateOf(done)).toBe(1)
+		expect(await stateOf(drop)).toBe(3)
+		expect(await stateOf(spin)).toBe(9)
+		expect(await stateOf(one)).toBe(1)
+		expect(await stateOf(byText(controls, "Two"))).toBe(0)
+		expect(await linked()).toEqual([
+			[SheetValueKind.BOOLEAN, SheetValueKind.NUMBER, SheetValueKind.NUMBER, SheetValueKind.NUMBER],
+			[1, 3, 9, 1]
+		])
+
+		await set(session, sheet, done, 2)
+		expect(await stateOf(done)).toBe(2)
+		expect(tileTexts(await firstTile(session, sheet)).get("0,2")).toBe("#N/A")
 		session.close()
 	})
 
@@ -774,6 +845,196 @@ describe("form controls: state edges", () => {
 		)
 		expect((await values(session, sheet)).get(spin.key)?.value).toBe(20)
 		expect(entries(await savedBytes(session))["xl/drawings/vmlDrawing2.vml"]).toContain("<x:Val>20</x:Val>")
+		session.close()
+	})
+
+	it("keeps the state each control shows when its cell link is removed", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		let controls = await listed(session, sheet)
+		const names: readonly (readonly [string, (from: readonly SheetFormControl[]) => SheetFormControl, number])[] = [
+			["check box", from => byText(from, "Done"), 0],
+			["drop-down", from => byKind(from, "dropDown"), 3],
+			["spin button", from => byKind(from, "spinner"), 8],
+			// "Two" names no link itself: the group's is removed.
+			["option button", from => byText(from, "Two"), 1]
+		]
+
+		await set(session, sheet, byKind(controls, "dropDown"), 3)
+		await set(session, sheet, byKind(controls, "spinner"), 8)
+
+		for (const [name, find, value] of names) {
+			const target = find(controls)
+
+			changeOf(
+				await session.command({ type: "formControl.format", sheet, key: target.key, stamp: target.stamp, format: { link: "" } })
+			)
+			controls = await listed(session, sheet)
+			expect(find(controls).link, name).toBeNull()
+			expect((await values(session, sheet)).get(target.key)?.value, name).toBe(value)
+		}
+
+		expect(byText(controls, "One").link).toBeNull()
+		expect((await values(session, sheet)).get(byText(controls, "One").key)?.value).toBe(0)
+
+		const files = entries(await savedBytes(session))
+
+		// C1 is FALSE over the part's own "Checked".
+		expect(files["xl/ctrlProps/ctrlProp1.xml"]).not.toContain(" checked=")
+		expect(files["xl/ctrlProps/ctrlProp1.xml"]).not.toContain("fmlaLink")
+		expect(shapeOf(files, 1026)).toContain("<x:Sel>3</x:Sel>")
+		expect(shapeOf(files, 1027)).toContain("<x:Val>8</x:Val>")
+		expect(shapeOf(files, 1028)).not.toContain("x:Checked")
+		expect(shapeOf(files, 1029)).toContain("<x:Checked>1</x:Checked>")
+
+		// One step each: link and state come back together.
+		for (let k = 0; k < names.length; k++) changeOf(await session.undo())
+
+		const restored = await listed(session, sheet)
+
+		expect(byText(restored, "Done").link).toBe("$C$1")
+		expect(byKind(restored, "spinner").link).toBe("$E$1")
+		session.close()
+	})
+
+	it("reads the removed link on a sheet not shown yet, and clamps its value to bounds given with it", async () => {
+		const { session, sheets } = await open(variant({ vml: VML.replace("$E$1", "Two!$A$1") }))
+		const sheet = sheets[0] ?? 0
+		const spin = byKind(await listed(session, sheet), "spinner")
+
+		changeOf(
+			await session.command({
+				type: "formControl.format",
+				sheet,
+				key: spin.key,
+				stamp: spin.stamp,
+				format: { link: "", min: 1, max: 4 }
+			})
+		)
+		expect((await values(session, sheet)).get(spin.key)?.value).toBe(4)
+		expect(shapeOf(entries(await savedBytes(session)), 1027)).toContain("<x:Val>4</x:Val>")
+		session.close()
+	})
+
+	it("keeps a control's own state when the removed link names no cell", async () => {
+		const { session, sheets } = await open(
+			variant({ vml: VML.replace("$E$1", "Gone!$A$1").replace("<x:Val>0</x:Val>", "<x:Val>6</x:Val>") })
+		)
+		const sheet = sheets[0] ?? 0
+		const spin = byKind(await listed(session, sheet), "spinner")
+
+		changeOf(await session.command({ type: "formControl.format", sheet, key: spin.key, stamp: spin.stamp, format: { link: "" } }))
+		expect((await values(session, sheet)).get(spin.key)?.value).toBe(6)
+		session.close()
+	})
+
+	it("keeps a list's stored selection at save when its input range cannot be read, and still follows its cell", async () => {
+		const ranges = ["<x:FmlaRange>[1]Lists!$A$1:$A$9</x:FmlaRange>", "<x:FmlaRange>#REF!</x:FmlaRange>", ""]
+
+		for (const range of ranges) {
+			const vml = VML.replace("<x:FmlaRange>$A$1:$A$3</x:FmlaRange><x:Sel>1</x:Sel>", `${range}<x:Sel>2</x:Sel>`)
+			const { session, sheets } = await open(variant({ vml }))
+			const sheet = sheets[0] ?? 0
+			const drop = byKind(await listed(session, sheet), "dropDown")
+			const type = async (col: number, input: string): Promise<void> => {
+				changeOf(
+					await session.command({
+						type: "cells.set",
+						sheet,
+						cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(col), inputs: [input] }
+					})
+				)
+			}
+
+			await type(6, "x")
+			expect((await values(session, sheet)).get(drop.key), range).toEqual({ key: drop.key, value: 2, items: [] })
+			expect(shapeOf(entries(await savedBytes(session)), 1026), range).toContain("<x:Sel>2</x:Sel>")
+
+			await type(3, "7")
+			expect(shapeOf(entries(await savedBytes(session)), 1026), range).toContain("<x:Sel>7</x:Sel>")
+
+			// More than a list ever holds names no item.
+			await type(3, "1e21")
+			expect(shapeOf(entries(await savedBytes(session)), 1026), range).toContain("<x:Sel>0</x:Sel>")
+
+			await type(3, "7")
+			expect(shapeOf(entries(await savedBytes(session)), 1026), range).toContain("<x:Sel>7</x:Sel>")
+
+			await type(3, "")
+			expect(shapeOf(entries(await savedBytes(session)), 1026), range).toContain("<x:Sel>0</x:Sel>")
+			session.close()
+		}
+	})
+})
+
+describe("form controls: a scroll bar's direction", () => {
+	const box = (row: number, col: number, rows: number, cols: number, colOff = 0) => ({
+		mode: "twoCell" as const,
+		editAs: "twoCell" as const,
+		from: { row, col, rowOff: 0, colOff: 0 },
+		to: { row: row + rows, col: col + cols, rowOff: 0, colOff }
+	})
+	const move = async (session: SheetSessionApi, sheet: number, anchor: ReturnType<typeof box>): Promise<SheetFormControl> => {
+		const bar = byKind(await listed(session, sheet), "scrollBar")
+
+		changeOf(await session.command({ type: "formControl.move", sheet, key: bar.key, stamp: bar.stamp, anchor }))
+
+		return byKind(await listed(session, sheet), "scrollBar")
+	}
+
+	it("follows its box when resized wider than tall and back, and undoes with the resize", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[1] ?? 0
+
+		changeOf(
+			await session.command({
+				type: "formControl.insert",
+				sheet,
+				kind: "scrollBar",
+				from: { row: 2, col: 1, rowOff: 0, colOff: 0 },
+				text: ""
+			})
+		)
+		expect(byKind(await listed(session, sheet), "scrollBar").horizontal).toBe(false)
+		expect((await move(session, sheet, box(2, 1, 1, 5))).horizontal).toBe(true)
+		expect(entries(await savedBytes(session))["xl/drawings/vmlDrawing2.vml"]).toContain("<x:Horiz/>")
+
+		changeOf(await session.undo())
+		expect(byKind(await listed(session, sheet), "scrollBar").horizontal).toBe(false)
+		changeOf(await session.redo())
+		expect(byKind(await listed(session, sheet), "scrollBar").horizontal).toBe(true)
+
+		// Without a height (its rows hidden) a box says nothing.
+		expect((await move(session, sheet, box(2, 1, 0, 3))).horizontal).toBe(true)
+		expect((await move(session, sheet, box(2, 1, 8, 1))).horizontal).toBe(false)
+		expect(entries(await savedBytes(session))["xl/drawings/vmlDrawing2.vml"]).not.toContain("x:Horiz")
+		session.close()
+	})
+
+	it("writes it in the properties part too, and a move alone keeps the file's own", async () => {
+		const { session, sheets } = await open(
+			variant({
+				vml: `${VML_HEAD}${control(1025, "Scroll", "1, 0, 1, 0, 6, 0, 2, 0", "<x:Val>0</x:Val>")}</xml>`,
+				part: `<formControlPr xmlns="${X14}" objectType="Scroll" val="0"/>`
+			})
+		)
+		const sheet = sheets[0] ?? 0
+
+		// Wide yet vertical, as the file has it.
+		expect((await move(session, sheet, box(8, 2, 1, 5))).horizontal).toBe(false)
+		expect((await move(session, sheet, box(8, 2, 1, 6))).horizontal).toBe(true)
+
+		const wide = entries(await savedBytes(session))
+
+		expect(wide["xl/ctrlProps/ctrlProp1.xml"]).toContain('horiz="1"')
+		expect(shapeOf(wide, 1025)).toContain("<x:Horiz/>")
+
+		expect((await move(session, sheet, box(8, 2, 9, 0, 9525 * 20))).horizontal).toBe(false)
+
+		const tall = entries(await savedBytes(session))
+
+		expect(tall["xl/ctrlProps/ctrlProp1.xml"]).not.toContain("horiz")
+		expect(shapeOf(tall, 1025)).not.toContain("x:Horiz")
 		session.close()
 	})
 })

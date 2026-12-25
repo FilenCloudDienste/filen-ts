@@ -1,6 +1,6 @@
 import { partKey, relativeTarget } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetRefusal } from "../../sheet/protocol"
+import { SHEET_ERROR_CODES, SHEET_MAX_COLS, SHEET_MAX_ROWS, SheetValueKind, type SheetId, type SheetRefusal } from "../../sheet/protocol"
 import {
 	defineSheetFeature,
 	type SheetChangeSink,
@@ -17,7 +17,7 @@ import { AnnotationWrites, freePartName, heldOrSource, partFolder, relationshipK
 import { annotationStore } from "../comments/store"
 import { spareBlock } from "../comments/edit"
 import type { VmlPart } from "../comments/vml"
-import { setCells } from "../edit/cells"
+import { setTypedCells } from "../edit/cells"
 import type { XlsxDocument } from "../edit/document"
 import type { XlsxSheetModel, XlsxWorkbookModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
@@ -25,6 +25,7 @@ import { refState } from "../refs/state"
 import { namespacesOf } from "../write/namespaces"
 import { EMU_PER_PX, type DrawingAnchor, type DrawingMarker } from "../drawings/anchor"
 import { deleteObjects, moveObject, objectStamp } from "../drawings/edit"
+import { anchorBox, axisPositions } from "../drawings/geometry"
 import { coveringAnchor } from "../drawings/media"
 import { FORM_CONTROL_MAX_LINES, FORM_CONTROL_MAX_VALUE } from "./limits"
 import { drawingStore } from "../drawings/store"
@@ -599,7 +600,8 @@ function clampValue(bounds: { readonly min: number; readonly max: number }, valu
 	return Math.max(Math.min(bounds.min, bounds.max), Math.min(Math.max(bounds.min, bounds.max), Math.trunc(value)))
 }
 
-// What a control shows for its linked cell's value (its own state where the cell says nothing it reads).
+// What a control shows for its linked cell's value (its own state where the cell says nothing it reads). `count` is a
+// list's number of items, or the most a list holds when its input range does not read.
 function shownValue(control: Control, linked: Scalar | undefined, count: number): number {
 	const p = control.properties
 
@@ -682,9 +684,10 @@ function buttonStates(document: XlsxDocument, sheet: SheetId, controls: SheetCon
 	return states
 }
 
-// A list's items: the input range's cells as the grid shows them, row by row (as many as Excel lists at most).
-function listItems(document: XlsxDocument, sheet: SheetId, range: string | null): string[] {
-	if (range === null) return []
+// A list's items: the input range's cells as the grid shows them, row by row (as many as Excel lists at most);
+// null without a range, or for one that does not read here (in another workbook, deleted).
+function listItems(document: XlsxDocument, sheet: SheetId, range: string | null): string[] | null {
+	if (range === null) return null
 
 	let value
 
@@ -694,7 +697,7 @@ function listItems(document: XlsxDocument, sheet: SheetId, range: string | null)
 		// An array's cells are calculated when first read.
 		if (isArray(value)) arrayAt(value, 0, 0)
 	} catch {
-		return []
+		return null
 	}
 
 	const items: string[] = []
@@ -706,7 +709,7 @@ function listItems(document: XlsxDocument, sheet: SheetId, range: string | null)
 		try {
 			used = Math.max(0, hostOf(document).extent(value.sheet).rows - value.startRow)
 		} catch {
-			return []
+			return null
 		}
 
 		// Every cell is an item, blank ones too; past the sheet's used rows they are blank without reading them.
@@ -717,17 +720,19 @@ function listItems(document: XlsxDocument, sheet: SheetId, range: string | null)
 		return items
 	}
 
-	if (isArray(value)) {
-		for (let r = 0; r < value.rows && items.length < MAX_LIST_ITEMS; r++)
-			for (let c = 0; c < value.cols && items.length < MAX_LIST_ITEMS; c++) {
-				const text = toText(arrayAt(value, r, c))
+	if (!isArray(value)) return null
 
-				items.push(text instanceof FormulaError ? text.code : text)
-			}
-	}
+	for (let r = 0; r < value.rows && items.length < MAX_LIST_ITEMS; r++)
+		for (let c = 0; c < value.cols && items.length < MAX_LIST_ITEMS; c++) {
+			const text = toText(arrayAt(value, r, c))
+
+			items.push(text instanceof FormulaError ? text.code : text)
+		}
 
 	return items
 }
+
+const NO_ITEMS: readonly string[] = []
 
 const valuesCache = new WeakMap<SheetControls, { readonly edited: number; readonly result: SheetFormControlValues }>()
 // The items each input range last listed (by sheet and range), kept when they come out the same.
@@ -777,9 +782,9 @@ async function controlValues(context: SheetReadContext<XlsxDocument>, sheet: She
 	}
 
 	// Controls sharing an input range list it once.
-	const listed = new Map<string, readonly string[]>()
-	const itemsOf = (range: string | null): readonly string[] => {
-		if (range === null) return []
+	const listed = new Map<string, readonly string[] | null>()
+	const itemsOf = (range: string | null): readonly string[] | null => {
+		if (range === null) return null
 
 		const id = `${String(sheet)}\u0000${range}`
 		let items = listed.get(id)
@@ -788,9 +793,11 @@ async function controlValues(context: SheetReadContext<XlsxDocument>, sheet: She
 			const fresh = listItems(document, sheet, range)
 			const before = held.get(id)
 
-			items = before !== undefined && sameItems(before, fresh) ? before : fresh
+			items = before !== undefined && fresh !== null && sameItems(before, fresh) ? before : fresh
 			listed.set(id, items)
-			held.set(id, items)
+
+			if (items === null) held.delete(id)
+			else held.set(id, items)
 		}
 
 		return items
@@ -807,10 +814,10 @@ async function controlValues(context: SheetReadContext<XlsxDocument>, sheet: She
 		}
 
 		const list = control.kind === "dropDown" || control.kind === "listBox"
-		const items = list ? itemsOf(control.properties.range) : []
-		const value = shownValue(control, linkedValue(document, sheet, control.properties.link), items.length)
+		const items = list ? itemsOf(control.properties.range) : null
+		const value = shownValue(control, linkedValue(document, sheet, control.properties.link), items?.length ?? MAX_LIST_ITEMS)
 
-		values.push(list ? { key, value, items } : { key, value })
+		values.push(list ? { key, value, items: items ?? NO_ITEMS } : { key, value })
 	}
 
 	// Ranges no control on the sheet lists any more are let go.
@@ -915,6 +922,20 @@ function statePatches(
 	}
 }
 
+// Whether a control's shape and its properties part, which each hold its state, both hold `state`.
+function holdsState(control: Control, state: number): boolean {
+	const own = control.vml.properties
+	const part = control.part?.record.properties
+	const stored = (properties: Partial<ControlProperties>): number | undefined =>
+		control.kind === "checkBox" || control.kind === "optionButton"
+			? properties.checked
+			: control.kind === "dropDown" || control.kind === "listBox"
+				? properties.selected
+				: properties.value
+
+	return stored(own) === state && (part === undefined || (stored(part) ?? stored(own)) === state)
+}
+
 // Shapes and properties parts patched, each control's own patch; the parts' bytes, or null when nothing changed.
 function patched(
 	controls: SheetControls,
@@ -960,10 +981,11 @@ function writePatched(writes: AnnotationWrites, controls: SheetControls, out: Re
 	return out.vml !== null || out.parts.size > 0
 }
 
-function cellInput(kind: SheetFormControlKind, value: number): string {
-	if (kind === "checkBox") return value === 1 ? "TRUE" : value === 2 ? "#N/A" : "FALSE"
+// A control's state as its linked cell holds it: a check box's TRUE, FALSE or #N/A (mixed), else a number.
+function cellState(kind: SheetFormControlKind, value: number): readonly [kind: number, number: number] {
+	if (kind !== "checkBox") return [SheetValueKind.NUMBER, value]
 
-	return String(value)
+	return value === 2 ? [SheetValueKind.ERROR, SHEET_ERROR_CODES.get("#N/A") ?? 0] : [SheetValueKind.BOOLEAN, value]
 }
 
 async function setControl(
@@ -1018,16 +1040,25 @@ async function setControl(
 	const cellValue = group === null ? next : next === 0 ? 0 : members.indexOf(control) + 1
 	const ref = link === null ? null : refOf(document, sheet, link)
 
-	// A linked control is its cell: the cell is written (the shape's state follows it at save).
-	if (ref !== null)
-		return setCells(
+	// A linked control is its cell: the cell is written (the shape's state follows it at save), as a value rather than
+	// an entry, which a cell formatted as Text would take as text.
+	if (ref !== null) {
+		const [kind, number] = cellState(control.kind, cellValue)
+
+		return setTypedCells(
 			document,
 			ref.sheet,
-			{ rows: [ref.startRow], cols: [ref.startCol], inputs: [cellInput(control.kind, cellValue)], canonical: [1] },
+			{
+				rows: Uint32Array.of(ref.startRow),
+				cols: Uint16Array.of(ref.startCol),
+				kinds: Uint8Array.of(kind),
+				numbers: Float64Array.of(number),
+				strings: []
+			},
 			context.changes,
-			undefined,
 			context.slicing
 		)
+	}
 
 	const patches = new Map<Control, { shape: ReadonlyMap<string, string | null>; part: ReadonlyMap<string, string | null> }>()
 
@@ -1055,6 +1086,44 @@ function validReference(document: XlsxDocument, sheet: SheetId, text: string, si
 	if (single && (ref.startRow !== ref.endRow || ref.startCol !== ref.endCol)) return null
 
 	return formula
+}
+
+// What the controls sharing `control`'s cell link (an option button's group, else itself) show from it, for a link
+// about to be removed; none when it has no link or the link names no cell.
+async function linkedStates(
+	context: SheetReadContext<XlsxDocument>,
+	sheet: SheetId,
+	controls: SheetControls,
+	control: Control
+): Promise<Map<Control, number>> {
+	const states = new Map<Control, number>()
+	const p = control.properties
+	const group = control.kind === "optionButton" ? buttonGroup(controls, control.group) : null
+	const list = control.kind === "dropDown" || control.kind === "listBox"
+	const link = group === null ? p.link : group.link
+
+	if (link === null || (list && p.multi)) return states
+	if (group === null && !list && control.kind !== "checkBox" && control.kind !== "spinner" && control.kind !== "scrollBar") return states
+
+	await readSheets(context, sheet, link)
+
+	if (list && p.range !== null) await readSheets(context, sheet, p.range)
+
+	const linked = linkedValue(context.doc, sheet, link)
+
+	if (linked === undefined) return states
+
+	if (group === null) {
+		states.set(control, shownValue(control, linked, list ? (listItems(context.doc, sheet, p.range)?.length ?? MAX_LIST_ITEMS) : 0))
+
+		return states
+	}
+
+	const buttons = buttonStates(context.doc, sheet, controls)
+
+	for (const member of group.members) states.set(member, buttons.get(member.vml.key) ?? member.properties.checked)
+
+	return states
 }
 
 async function formatControl(
@@ -1090,10 +1159,14 @@ async function formatControl(
 	if ((control.kind === "spinner" || control.kind === "scrollBar") && min > max) return { refused: { reason: "tooLarge" } }
 
 	let link: string | null | undefined
+	// A removed link leaves what it showed as the controls' own state.
+	let states: ReadonlyMap<Control, number> = new Map()
 
 	if (format.link !== undefined) {
-		if (formulaOf(format.link) === "") link = null
-		else {
+		if (formulaOf(format.link) === "") {
+			link = null
+			states = await linkedStates(context, sheet, controls, control)
+		} else {
 			await readSheets(context, sheet, format.link)
 			link = validReference(document, sheet, format.link, true)
 
@@ -1136,12 +1209,12 @@ async function formatControl(
 	}
 
 	// New bounds take the value within them, as Excel keeps it; a linked cell keeps its own (shown clamped).
-	const state =
-		(control.kind === "spinner" || control.kind === "scrollBar") && (format.min !== undefined || format.max !== undefined)
-			? clampValue({ min, max }, control.properties.value)
-			: control.properties.value
+	let state = states.get(control)
 
-	if (state !== control.properties.value) {
+	if ((control.kind === "spinner" || control.kind === "scrollBar") && (format.min !== undefined || format.max !== undefined))
+		state = clampValue({ min, max }, state ?? control.properties.value)
+
+	if (state !== undefined && !holdsState(control, state)) {
 		const patch = statePatches(control.kind, state)
 
 		for (const [name, value] of patch.shape) shape.set(name, value)
@@ -1164,7 +1237,13 @@ async function formatControl(
 		for (const member of buttonGroup(controls, control.group).members) {
 			if (member === control) continue
 
-			patches.set(member, { shape: new Map([["FmlaLink", link]]), part: new Map([["fmlaLink", link]]) })
+			const own = states.get(member)
+			const patch = own === undefined || holdsState(member, own) ? null : statePatches("optionButton", own)
+
+			patches.set(member, {
+				shape: new Map([["FmlaLink", link], ...(patch?.shape ?? [])]),
+				part: new Map([["fmlaLink", link], ...(patch?.part ?? [])])
+			})
 		}
 
 	const writes = new AnnotationWrites(document.workbook)
@@ -1217,7 +1296,7 @@ async function drawingCopy(
 
 	if (drawing === null) return null
 
-	const pattern = new RegExp(`compatExt\\b[^>]*\\bspid\\s*=\\s*"_x0000_s${String(spid)}"`)
+	const pattern = new RegExp(`compatExt\\b[^>]*\\bspid\\s*=\\s*["']_x0000_s${String(spid)}["']`)
 
 	for (const object of drawing.objects)
 		if (pattern.test(decodeUtf8(drawing.document.raw(object.node))))
@@ -1235,7 +1314,7 @@ function editedSections(
 	edit: { readonly anchor: Extract<DrawingAnchor, { mode: "twoCell" }> } | { readonly remove: true }
 ): Map<string, string[]> {
 	const out = new Map<string, string[]>()
-	const marker = new RegExp(`\\bshapeId\\s*=\\s*"${String(spid)}"`)
+	const marker = new RegExp(`\\bshapeId\\s*=\\s*["']${String(spid)}["']`)
 
 	for (const name of sectionNames(workbook, model)) {
 		const occurrences = sectionMarkups(workbook, model, name)
@@ -1328,6 +1407,23 @@ function editedSections(
 	return out
 }
 
+// The direction a scroll bar takes from `anchor`, as Excel turns one by resizing it: along the longer side of its new
+// box. Null when it keeps its own: only moved (within a pixel, offsets being rounded to them), or in a square or empty box.
+function turned(document: XlsxDocument, sheet: SheetId, control: Control, anchor: DrawingAnchor): boolean | null {
+	if (control.kind !== "scrollBar" || control.vml.anchor === null) return null
+
+	const layout = document.layout(sheet)
+	const rows = axisPositions(layout.rows)
+	const cols = axisPositions(layout.cols)
+	const was = anchorBox(control.vml.anchor, rows, cols)
+	const { cx, cy } = anchorBox(anchor, rows, cols)
+
+	if (cx === 0 || cy === 0 || cx === cy) return null
+	if (Math.abs(cx - was.cx) <= EMU_PER_PX && Math.abs(cy - was.cy) <= EMU_PER_PX) return null
+
+	return cx > cy === control.properties.horizontal ? null : cx > cy
+}
+
 async function moveControl(
 	context: SheetReadContext<XlsxDocument> & { readonly changes: SheetChangeSink },
 	sheet: SheetId,
@@ -1350,7 +1446,16 @@ async function moveControl(
 	const copy = await drawingCopy(document, sheet, control.vml.spid)
 	const writes = new AnnotationWrites(document.workbook)
 
-	writePatched(writes, controls, patched(controls, new Map([[control, { shape: new Map(), part: new Map(), anchor: text }]])))
+	const shape = new Map<string, string | null>()
+	const part = new Map<string, string | null>()
+	const horizontal = turned(document, sheet, control, anchor)
+
+	if (horizontal !== null) {
+		shape.set("Horiz", horizontal ? "" : null)
+		part.set("horiz", horizontal ? "1" : null)
+	}
+
+	writePatched(writes, controls, patched(controls, new Map([[control, { shape, part, anchor: text }]])))
 
 	if (control.vml.spid !== null)
 		for (const [name, occurrences] of editedSections(document.workbook, model, control.vml.spid, { anchor }))
@@ -1511,7 +1616,7 @@ async function insertControl(
 		}
 
 		const p = vmlPrefixes(vml.v, vml.o, vml.x)
-		const typed = decodeUtf8(vml.document.bytes).includes(`"${CONTROL_SHAPE_TYPE}"`)
+		const typed = new RegExp(`["']${CONTROL_SHAPE_TYPE}["']`).test(decodeUtf8(vml.document.bytes))
 
 		editor.append(
 			vml.document.documentElement(),
@@ -1593,12 +1698,12 @@ async function syncOnSave(context: SheetReadContext<XlsxDocument>): Promise<() =
 			const groups = buttonGroups(controls)
 			const counts = new Map<string, number>()
 			const countOf = (range: string | null): number => {
-				if (range === null) return 0
+				if (range === null) return MAX_LIST_ITEMS
 
 				let count = counts.get(range)
 
 				if (count === undefined) {
-					count = listItems(document, entry.id, range).length
+					count = listItems(document, entry.id, range)?.length ?? MAX_LIST_ITEMS
 					counts.set(range, count)
 				}
 
@@ -1628,18 +1733,7 @@ async function syncOnSave(context: SheetReadContext<XlsxDocument>): Promise<() =
 					shown = shownValue(control, linked, list ? countOf(p.range) : 0)
 				}
 
-				// The shape and its properties part each hold the state: either that differs is written.
-				const own = control.vml.properties
-				const part = control.part?.record.properties
-				const stored = (properties: Partial<ControlProperties>): number | undefined =>
-					control.kind === "checkBox" || control.kind === "optionButton"
-						? properties.checked
-						: control.kind === "dropDown" || control.kind === "listBox"
-							? properties.selected
-							: properties.value
-
-				if (stored(own) !== shown || (part !== undefined && (stored(part) ?? stored(own)) !== shown))
-					patches.set(control, statePatches(control.kind, shown))
+				if (!holdsState(control, shown)) patches.set(control, statePatches(control.kind, shown))
 			}
 
 			if (patches.size === 0) continue
