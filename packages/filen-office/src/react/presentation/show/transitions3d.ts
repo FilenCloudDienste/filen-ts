@@ -1199,6 +1199,15 @@ function px(value: string): number {
 	return Number.isFinite(number) ? number : 0
 }
 
+// The start and length of [start, start + length] within the slide's [0, size], a side cut off there ending on the last
+// whole canvas px inside: the slide's bitmaps end at its edges, so a fill past them would show as a line.
+function fillSpan(start: number, length: number, size: number, ratio: number): [number, number] {
+	const from = start < 0 ? start + Math.ceil(-start * ratio) / ratio : start
+	const to = start + length > size ? start + Math.floor((size - start) * ratio) / ratio : start + length
+
+	return [from, to - from]
+}
+
 // The region (slide px) of the slide box as it shows (its layer bitmaps through their layers' transform, opacity,
 // visibility and clip) on a canvas at `ratio` device px per slide px; undefined when it holds what a canvas cannot
 // copy (a layer painted as DOM, media controls) or a canvas cannot be had.
@@ -1216,8 +1225,14 @@ export function cutSlide(
 	if (context === null) return release(canvas)
 
 	context.setTransform(ratio, 0, 0, ratio, 0 - region.x * ratio, 0 - region.y * ratio)
-	context.fillStyle = element.style.background === "" ? "#fff" : element.style.background
-	context.fillRect(region.x, region.y, region.w, region.h)
+
+	// The longhand: engines read a transparent shorthand back as "none", which is no canvas colour.
+	const background = element.style.backgroundColor
+	const [x, w] = fillSpan(region.x, region.w, px(element.style.width), ratio)
+	const [y, h] = fillSpan(region.y, region.h, px(element.style.height), ratio)
+
+	context.fillStyle = background === "" ? "#fff" : background
+	context.fillRect(x, y, w, h)
 
 	return walkSlide(element, context) ? canvas : release(canvas)
 }

@@ -363,6 +363,40 @@ describe("3D transitions: the renderer", () => {
 		run.finish()
 	})
 
+	it("cuts a content-only window's second half without a background of its own", () => {
+		const parts = stage()
+
+		for (const box of [parts.outgoing, parts.incoming]) {
+			const base = box.querySelector("canvas")
+
+			if (base !== null) base.dataset["foShowShape"] = "-2"
+		}
+
+		// Chromium and WebKit read a transparent background back as "none", which is no canvas colour.
+		const style = new Proxy(parts.outgoing.style, {
+			get: (target, key) => {
+				const value: unknown = Reflect.get(target, key)
+
+				return key === "background" && value === "transparent" ? "none" : value
+			},
+			set: (target, key, value) => Reflect.set(target, key, value)
+		})
+
+		Object.defineProperty(parts.outgoing, "style", { value: style })
+
+		const run = transitions3d.start(context(parts, transition("window", "p14")))
+
+		if (run === undefined) throw new Error("refused")
+
+		run.frame(0.01)
+
+		const canvas = parts.host.querySelector<HTMLCanvasElement>(".fo-show-piece:not(.fo-show-backdrop) canvas")
+
+		expect(style.background).toBe("none")
+		expect(contexts.get(canvas as HTMLCanvasElement)?.fillStyle).toBe("transparent")
+		run.finish()
+	})
+
 	it("ends on the incoming slide as it stands and shows a peeled flap's back", () => {
 		const parts = stage()
 		const run = transitions3d.start(context(parts, transition("peelOff", "p15")))
@@ -432,6 +466,30 @@ describe("3D transitions: cutting the slide box", () => {
 		])
 		expect(calls.find(call => call[0] === "transform")).toEqual(["transform", 1, 0, 0, 1, 40, 30])
 		expect(calls.find(call => call[0] === "clip")?.[2]).toBe("evenodd")
+	})
+
+	it("fills a cut's overlap between neighbours but not past the slide's own edges", () => {
+		const box = slideBox()
+		// The canvas px (left, top, right, bottom) a region's fill covers.
+		const filled = (x: number, y: number, w: number, h: number, ratio: number): number[] => {
+			const held = contexts.get(cutSlide(box, { x, y, w, h }, ratio) as HTMLCanvasElement)
+			const [, fx = 0, fy = 0, fw = 0, fh = 0] = (held?.calls.find(call => call[0] === "fillRect") ?? []) as number[]
+
+			expect(held?.fillStyle).not.toBe("transparent")
+
+			return [(fx - x) * ratio, (fy - y) * ratio, (fx + fw - x) * ratio, (fy + fh - y) * ratio].map(
+				value => Math.round(value * 1e6) / 1e6
+			)
+		}
+
+		document.body.appendChild(box)
+
+		// The right half: its left side keeps the overlap, the others end on the last whole canvas px inside the slide.
+		expect(filled(639.25, -0.75, 641.5, 721.5, 2)).toEqual([0, 2, 1281, 1441])
+		// A piece inside the slide is filled whole.
+		expect(filled(99.25, 99.25, 201.5, 101.5, 2)).toEqual([0, 0, 403, 203])
+		// The whole slide without an overlap.
+		expect(filled(0, 0, 1280, 720, 1.5)).toEqual([0, 0, 1920, 1080])
 	})
 
 	it("draws a video's current frame fitted in its media box and refuses audio controls", () => {

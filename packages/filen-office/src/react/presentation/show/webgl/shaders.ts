@@ -108,14 +108,16 @@ vec4 sampleIn(sampler2D tex, vec2 uv) {
 	return texture(tex, uv);
 }
 
-// Pointy-top hexagons of inradius 0.5: the offset from the nearest centre (xy) and that centre (zw).
+// Pointy-top hexagons of inradius 0.5: the offset from the nearest centre (xy) and that centre (zw), taken from its
+// lattice so every pixel of a cell hashes the very same one.
 vec4 hexCell(vec2 p) {
 	const vec2 r = vec2(1.0, 1.7320508);
 	vec2 h = r * 0.5;
-	vec2 a = mod(p, r) - h;
-	vec2 b = mod(p - h, r) - h;
-	vec2 g = dot(a, a) < dot(b, b) ? a : b;
-	return vec4(g, p - g);
+	vec2 ca = r * floor(p / r) + h;
+	vec2 cb = r * floor((p - h) / r) + r;
+	vec2 a = p - ca;
+	vec2 b = p - cb;
+	return dot(a, a) < dot(b, b) ? vec4(a, ca) : vec4(b, cb);
 }
 
 float hexDist(vec2 p) {
@@ -190,11 +192,14 @@ export const SCREEN_EFFECTS = {
 	vec2 centre = cell.zw * size / scale;
 	float delay = 0.6 * clamp(along(centre), 0.0, 1.0) + 0.1 * hash(cell.zw);
 	float t = clamp((uP - delay) / 0.3, 0.0, 1.0);
+	// A cell at rest is the slide itself, its edges included.
+	if (t <= 0.0) return texture(uFrom, vUv);
+	if (t >= 1.0) return texture(uTo, vUv);
 	float turn = cos(PI * t);
 	float w = abs(turn);
 	vec2 q = vec2(cell.x / max(w, 1e-3), cell.y);
 	float dist = hexagon ? hexDist(q) : diamondDist(q);
-	if (w <= 1e-3 || dist > 0.5) return vec4(0.0, 0.0, 0.0, 1.0);
+	if (w <= 1e-3 || dist > 0.5 + 1e-4) return vec4(0.0, 0.0, 0.0, 1.0);
 	vec2 uv = (cell.zw + q) * size / scale;
 	vec4 c = t < 0.5 ? texture(uFrom, uv) : texture(uTo, uv);
 	float sparkle = pow(sin(PI * t), 4.0) * (0.35 + 0.65 * hash(cell.zw + 7.0));
