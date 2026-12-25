@@ -3,7 +3,7 @@
 import { webcrypto } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import type { SheetRange, SheetSelectionStats } from "@filen/office/core/sheet"
+import type { SheetRange, SheetSelectionStats, SheetSessionApi } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { openGrid, workbook, sessionOf } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
@@ -11,6 +11,7 @@ import {
 	circularStatus,
 	DEFAULT_STATUS_ITEMS,
 	LatestQuery,
+	selectionStats,
 	singleCell,
 	statusSummary
 } from "@/features/spreadsheet/components/sheetStatusBar.logic"
@@ -143,6 +144,83 @@ describe("LatestQuery", () => {
 		await Promise.resolve()
 		await Promise.resolve()
 		expect(delivered).toEqual([30])
+	})
+
+	it("aborts the answer still out once a newer request or a cancel makes it unwanted", async () => {
+		const signals: AbortSignal[] = []
+		const query = new LatestQuery<number, number>(
+			(_request, signal) => {
+				signals.push(signal)
+
+				return new Promise<number>((_resolve, reject) => {
+					signal.addEventListener("abort", () => {
+						reject(new Error("aborted"))
+					})
+				})
+			},
+			() => undefined
+		)
+
+		query.request(1)
+		expect(signals.map(signal => signal.aborted)).toEqual([false])
+
+		query.request(2)
+		await vi.waitFor(() => {
+			expect(signals.map(signal => signal.aborted)).toEqual([true, false])
+		})
+
+		query.cancel()
+		expect(signals.map(signal => signal.aborted)).toEqual([true, true])
+	})
+})
+
+describe("a summary stopped for another call", () => {
+	const request = { sheet: 0, ranges: [{ startRow: 0, startCol: 0, endRow: 9, endCol: 0 }] }
+	const resume = (row: number): NonNullable<SheetSelectionStats["resume"]> => ({
+		sheet: 0,
+		version: 1,
+		range: 0,
+		row,
+		count: row,
+		numericCount: 0,
+		sum: 0,
+		min: Infinity,
+		max: -Infinity,
+		error: false,
+		format: null
+	})
+
+	function sessionAnswering(answers: SheetSelectionStats[]): { session: Pick<SheetSessionApi, "query">; asked: unknown[] } {
+		const asked: unknown[] = []
+
+		return {
+			asked,
+			session: {
+				query: (_name, sent) => {
+					asked.push(sent)
+
+					return Promise.resolve(answers[asked.length - 1] as never)
+				}
+			}
+		}
+	}
+
+	it("is asked again from where it stopped, only the finished one answered", async () => {
+		const { session, asked } = sessionAnswering([
+			stats({ count: 3, resume: resume(3) }),
+			stats({ count: 6, resume: resume(6) }),
+			stats({ count: 10 })
+		])
+
+		expect(await selectionStats(session, request, { aborted: false })).toEqual(stats({ count: 10 }))
+		expect(asked).toEqual([request, { ...request, resume: resume(3) }, { ...request, resume: resume(6) }])
+	})
+
+	it("is not asked again once aborted", async () => {
+		const { session, asked } = sessionAnswering([stats({ count: 3, resume: resume(3) })])
+
+		await selectionStats(session, request, { aborted: true })
+		expect(asked).toEqual([request])
 	})
 })
 

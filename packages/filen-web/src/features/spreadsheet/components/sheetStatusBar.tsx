@@ -7,6 +7,7 @@ import { ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuTr
 import {
 	circularStatus,
 	LatestQuery,
+	selectionStats,
 	singleCell,
 	STATUS_ITEMS,
 	statusSummary,
@@ -49,7 +50,7 @@ export function SheetStatusBar({ model, session, cellless }: { model: SheetGridM
 	const [query] = useState(
 		() =>
 			new LatestQuery<StatsRequest, SheetSelectionStats>(
-				request => session.query("selectionStats", request),
+				(request, signal) => selectionStats(session, request, signal),
 				result => {
 					setStats(result)
 				}

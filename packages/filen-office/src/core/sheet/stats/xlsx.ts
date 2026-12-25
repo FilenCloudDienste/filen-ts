@@ -2,9 +2,9 @@ import type { SheetStore } from "../../xlsx/model/store"
 import { CellKind, ColFlag, RowFlag, type XlsxSheetModel } from "../../xlsx/model/types"
 import type { XlsxDocument } from "../../xlsx/edit/document"
 import { formatGeneral } from "../numfmt"
-import type { SheetRange } from "../protocol"
-import { defineSheetFeature } from "../registry"
-import { SelectionStatsTally, type SheetSelectionStats } from "./stats"
+import type { SheetQueryRequest } from "../protocol"
+import { defineSheetFeature, type SheetReadContext } from "../registry"
+import { SelectionStatsWalk, type SheetSelectionStats } from "./stats"
 
 // The status bar's summary over an xlsx sheet's store: each range's stored cells, as they show.
 
@@ -22,20 +22,26 @@ function colHidden(hidden: readonly number[], col: number): boolean {
 	return false
 }
 
-export function xlsxSelectionStats(
-	document: XlsxDocument,
-	model: XlsxSheetModel,
-	ranges: readonly SheetRange[],
-	version: number
-): SheetSelectionStats {
+export async function xlsxSelectionStats(
+	context: SheetReadContext<XlsxDocument>,
+	request: SheetQueryRequest<"selectionStats">
+): Promise<SheetSelectionStats> {
+	const document = context.doc
+	const model = await document.ready(request.sheet, context.slicing, context.signal)
 	const store = model.store as SheetStore
 	const blocks = store.blocks
 	const hiddenCols = hiddenColsOf(model)
 	const protectedSheet = model.protection !== null
-	const tally = new SelectionStatsTally<number>()
+	const walk = new SelectionStatsWalk<number>(context, request)
 
-	for (const range of ranges) {
-		for (let b = Math.max(0, store.blockOf(range.startRow)); b < blocks.length; b++) {
+	scan: for (let index = walk.firstRange; index < request.ranges.length; index++) {
+		const range = request.ranges[index]
+
+		if (range === undefined) continue
+
+		const firstRow = walk.firstRow(index, range)
+
+		for (let b = Math.max(0, store.blockOf(firstRow)); b < blocks.length; b++) {
 			const block = blocks[b]
 
 			if (block === undefined) continue
@@ -46,13 +52,14 @@ export function xlsxSelectionStats(
 			for (let i = 0; i < block.rowCount; i++) {
 				const row = block.firstRow + (block.rows[i] ?? 0)
 
-				if (row < range.startRow) continue
+				if (row < firstRow) continue
 				if (row > range.endRow) break
 				if (((block.rowFlags[i] ?? 0) & RowFlag.HIDDEN) !== 0) continue
 
+				const start = block.rowStarts[i] ?? 0
 				const end = block.rowStarts[i + 1] ?? 0
 
-				for (let k = block.rowStarts[i] ?? 0; k < end; k++) {
+				for (let k = start; k < end; k++) {
 					const col = block.cols[k] ?? 0
 
 					if (col < range.startCol) continue
@@ -72,28 +79,22 @@ export function xlsxSelectionStats(
 
 					const value = document.shownValue(model, row, col, kind, block.values[k] ?? 0, formula)
 
-					if (typeof value === "number") tally.number(value, xf)
-					else if (typeof value === "string" && !value.startsWith("'")) tally.fail()
-					else tally.text()
+					if (typeof value === "number") walk.number(value, xf)
+					else if (typeof value === "string" && !value.startsWith("'")) walk.fail()
+					else walk.text()
 				}
+
+				if (walk.due(end - start) && (await walk.stops(index, row + 1))) break scan
 			}
 		}
 	}
 
-	return tally.result((xf, value) => (xf === undefined ? formatGeneral(value) : document.formatNumber(xf, value)), version)
+	return walk.result((xf, value) => (xf === null ? formatGeneral(value) : document.formatNumber(xf, value)))
 }
 
 export const xlsxSelectionStatsFeature = defineSheetFeature<XlsxDocument>({
 	id: "selectionStats",
 	queries: {
-		selectionStats: {
-			run: async (context, request) =>
-				xlsxSelectionStats(
-					context.doc,
-					await context.doc.ready(request.sheet, context.slicing, context.signal),
-					request.ranges,
-					context.version
-				)
-		}
+		selectionStats: { run: xlsxSelectionStats }
 	}
 })

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetRange } from "../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetQueryRequest, type SheetRange } from "../core/sheet/protocol"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
+import { cells, changeOf, firstTile, workerPair } from "./sheetSessionFixtures"
 import { budget, cpuMs } from "./timing"
 
 // The status bar's Count, Numerical Count, Sum, Average, Minimum and Maximum of a selection (Excel's "View summary
@@ -102,6 +103,131 @@ describe("selection stats", () => {
 			error: false
 		})
 		expect(await session.query("selectionStats", { sheet: 0, ranges: [WHOLE] })).toMatchObject({ count: 5, error: true, sum: "" })
+	})
+
+	// Fractions whose sum depends on the order they are added in, text and empty cells among them.
+	const LARGE = Array.from({ length: 12_000 }, (_, row) => [row / 7, row % 5 === 0 ? "x" : -row / 3, row % 11 === 0 ? null : row * 1.1])
+	const LARGE_FILES = [
+		{ kind: "text file", source: LARGE.map(row => row.map(value => value ?? "").join(",")).join("\n") },
+		{ kind: "workbook", source: { sheets: [{ name: "One", body: sheetBody(LARGE) }] } }
+	]
+	// A slice is up whenever it is looked at; a turn is a macrotask, as a worker's are.
+	const turn = (): Promise<void> =>
+		new Promise(resolve => {
+			setTimeout(resolve, 0)
+		})
+	const TURNS = { slicing: { sliceMs: 0, now: () => 0, pause: turn } }
+
+	it.each(LARGE_FILES)("lets a tile asked for during a large $kind's summary answer first, and goes on after it", async ({ source }) => {
+		const request = { sheet: 0, ranges: [range(0, 0, 8_999, 2), range(5_000, 1, SHEET_MAX_ROWS - 1, 2)] }
+		const unsliced = await openKeys(source)
+		const whole = await unsliced.session.query("selectionStats", request)
+		const { session } = await openKeys(source, TURNS)
+
+		await session.layout(0)
+		await turn()
+		// Nothing waits behind it: one call answers it all, turns or not.
+		expect(await session.query("selectionStats", request)).toEqual({ ...whole, version: expect.any(Number) as number })
+
+		// Asked, given time to start, stopped by a tile and asked again until it reaches the end.
+		const walk = async (asked: SheetQueryRequest<"selectionStats">) => {
+			let next = asked
+			let stops = 0
+
+			for (;;) {
+				const order: string[] = []
+				const stats = session.query("selectionStats", next).finally(() => order.push("stats"))
+
+				await turn()
+
+				const tile = firstTile(session, 0).finally(() => order.push("tile"))
+				const answer = await stats
+
+				expect((await tile).count).toBeGreaterThan(0)
+				expect(order).toEqual(["stats", "tile"])
+
+				if (answer.resume === undefined) return { answer, stops }
+
+				// What it holds crosses to the page and back.
+				next = { ...asked, resume: structuredClone(answer.resume) }
+				stops++
+
+				if (stops > 100) throw new Error("The walk makes no progress")
+			}
+		}
+		const resumed = await walk(request)
+
+		expect(resumed.stops).toBeGreaterThan(2)
+		expect(resumed.answer).toEqual({ ...whole, version: resumed.answer.version })
+
+		// An edit starts a stopped walk over, and an error found before a stop is kept past it.
+		const stopped = session.query("selectionStats", request)
+
+		await turn()
+		await session.layout(0)
+
+		const { resume } = await stopped
+
+		if (resume === undefined) throw new Error("The walk was not stopped")
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 0, "#N/A"]]) }))
+
+		const edited = await session.query("selectionStats", request)
+
+		expect(edited).toMatchObject({ count: whole.count, numericCount: whole.numericCount - 1, error: true, sum: "" })
+		expect(await session.query("selectionStats", { ...request, resume })).toEqual(edited)
+		expect((await walk(request)).answer).toEqual(edited)
+
+		unsliced.session.close()
+		session.close()
+	})
+
+	it("stops an aborted summary, saying it did not finish", async () => {
+		const { session } = await openKeys(LARGE_FILES[0]?.source ?? "", TURNS)
+
+		await session.layout(0)
+		await turn()
+
+		let reads = 0
+		const signal = {
+			get aborted(): boolean {
+				reads++
+
+				return reads > 2
+			}
+		}
+		const stats = await session.query("selectionStats", { sheet: 0, ranges: [WHOLE] }, { signal })
+
+		expect(stats.resume).toBeDefined()
+		expect(reads).toBe(3)
+		session.close()
+	})
+
+	it("answers a tile between the parts of a worker's summary", async () => {
+		const pair = workerPair()
+		const text = Array.from({ length: 200_000 }, (_, row) => `${String(row)},a,b,c,d`).join("\n")
+		const opened = await pair.host.open(new TextEncoder().encode(text), { kind: "csv" }, () => undefined)
+
+		if (opened.kind !== "opened") throw new Error(`expected an open, got ${opened.kind}`)
+
+		const session = opened.session
+
+		await session.layout(0)
+
+		const stats = session.query("selectionStats", { sheet: 0, ranges: [WHOLE] })
+		const tile = firstTile(session, 0)
+		const stopped = await stats
+
+		expect((await tile).count).toBeGreaterThan(0)
+		expect(stopped.resume).toBeDefined()
+
+		let answer = stopped
+
+		while (answer.resume !== undefined)
+			answer = await session.query("selectionStats", { sheet: 0, ranges: [WHOLE], resume: answer.resume })
+
+		expect(answer).toMatchObject({ count: 1_000_000, numericCount: 200_000, sum: "19999900000" })
+		pair.close()
 	})
 
 	it("sums 100k cells of a whole-sheet selection within budget", async () => {

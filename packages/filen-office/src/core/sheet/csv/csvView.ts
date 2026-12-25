@@ -251,7 +251,12 @@ const NUMERIC = /^[-+]?(\d+([.,]\d+)?|\d{1,3}([.,]\d{3})+([.,]\d+)?)%?$/
 
 // A CSV cell shows its text as is; one that reads as a number sits on the right, as a number does.
 export function csvCellView(text: string): CellView | null {
-	return text === "" ? null : NUMERIC.test(text.trim()) ? { text, numeric: true } : { text }
+	return text === "" ? null : trimmedFieldNumeric(text.trim()) ? { text, numeric: true } : { text }
+}
+
+// Whether a field without the spaces around it shows as a number (csvCellView), for a walk over many fields.
+export function trimmedFieldNumeric(trimmed: string): boolean {
+	return NUMERIC.test(trimmed)
 }
 
 // A field that reads as a plain number in the session's locale (en-US without one), as a text session computes with
