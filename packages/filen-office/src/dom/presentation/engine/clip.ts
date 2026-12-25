@@ -1,10 +1,16 @@
 import { insertedPartName } from "../../../core/presentation/inserted"
 import { relationshipKind } from "../../../core/docx/index"
 import { partKey, Relationships, type PartBytes } from "../../../core/opc/index"
-import { heldChart, isHeldChart, versionWorkbook, type ChartPartSource } from "../../../core/presentation/edit/apply/chart"
+import {
+	heldChart,
+	isHeldChart,
+	versionWorkbook,
+	workbookExtension,
+	type ChartPartSource
+} from "../../../core/presentation/edit/apply/chart"
 import { CHART_WORKBOOK_ID } from "../../../core/xlsx/charts/rows"
 import { diagramDrawingRelId, diagramRelationshipOwner } from "../../../core/presentation/edit/apply/smartart"
-import { duplicateRefusal, memberSources } from "../../../core/presentation/edit/apply/shape"
+import { duplicateRefusal } from "../../../core/presentation/edit/apply/shape"
 import {
 	isRawPart,
 	type CarriedImage,
@@ -17,7 +23,7 @@ import {
 } from "../../../core/presentation/edit/ops"
 import { notesBody } from "../../../core/presentation/notes"
 import { exportDesigns, exportSlides } from "../../../core/pptx/write/splice"
-import { foreignDesignPart } from "../../../core/presentation/edit/apply/design"
+import { contentScaleOf, foreignDesignPart } from "../../../core/presentation/edit/apply/design"
 import { pptxSaveSource } from "./save"
 import { layoutEditedDiagrams } from "./smartart"
 import { newFrame as newChartFrame } from "../../../core/pptx/write/emit/chart"
@@ -26,7 +32,13 @@ import { G, partReader } from "../../../core/pptx/read/xml"
 import { DIAGRAM_CONTENT_TYPES, pendingImageIds, withDrawingReference } from "../../../core/smartart/edit"
 import { CHART_TYPE } from "../../../core/xlsx/charts/parts"
 import { insertedMediaId } from "../../../core/presentation/edit/apply/media"
-import { insertedImage, insertedImageWritten, namesInsertedImages } from "../../../core/presentation/edit/apply/picture"
+import {
+	insertedImage,
+	insertedImageWritten,
+	namesInsertedImages,
+	type PictureReading
+} from "../../../core/presentation/edit/apply/picture"
+import { cloneSlide, type SlideSourceReading } from "../../../core/presentation/edit/apply/slide"
 import { inheritedDeclarations } from "../../../core/presentation/edit/canonical"
 import { cloneModel, findShape } from "../../../core/presentation/edit/changes"
 import {
@@ -38,7 +50,7 @@ import {
 	type SlideClip
 } from "../../../core/presentation/edit/clip"
 import { planDelete } from "../../../core/presentation/edit/integrity"
-import { shownThrough } from "../../../core/presentation/groupSpace"
+import { shownThrough, withChildSpace } from "../../../core/presentation/groupSpace"
 import { markupBytes } from "../../../core/presentation/edit/proof"
 import {
 	PresentationError,
@@ -53,15 +65,17 @@ import {
 	type Xfrm
 } from "../../../core/presentation/model"
 import { isRefused } from "../../../core/presentation/refusal"
+import { sameMarkup } from "../../../core/pptx/sourcePath"
 import { namedRelationshipIds } from "../../../core/pptx/write/carry"
 import { emitFamilyOf, emitPptx } from "../../../core/pptx/write/emit"
 import { URIS, equationAlternate, equationShape, equationWrapper, type EmitContext } from "../../../core/pptx/write/emit/shape"
+import type { SourceActions } from "../../../core/pptx/write/emit/text"
 import { carriedPart, RELATIONSHIP_TYPES, releasedMediaBytes } from "../../../core/pptx/write/parts"
 import type { EmitRequest, EmitResult, PartsApi, PptxPartKind } from "../../../core/pptx/write/types"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../core/xml/index"
 import type { CallContext, ClipCapability } from "../engine"
 import type { ClipPart, ClipPartsResult, ClipRequest, ClipResult, ClipSlidesResult } from "../protocol"
-import { chartPartSource, sessionEdits, withClipReading, type ClipReading } from "./edit"
+import { chartPartSource, sessionEdits, withClipReading } from "./edit"
 import { pptxParts } from "./open/pptx"
 import { odpParts } from "./open/odp"
 import { insertedImagesNamed } from "../prune"
@@ -417,14 +431,16 @@ function chartVersionParts(context: CallContext, version: NonNullable<ReturnType
 
 	if (workbook !== undefined) {
 		const xls = workbook.kind === "xls"
-		const extension = xls ? ".xls" : ".xlsx"
+		const extension = workbookExtension(workbook)
 		const target =
 			workbookRel !== undefined && zip(workbookRel.target).toLowerCase().endsWith(extension)
 				? zip(workbookRel.target)
 				: unsavedName(
 						context,
 						owned,
-						xls ? "ppt/embeddings/Microsoft_Excel_97-2003_Worksheet.xls" : "ppt/embeddings/Microsoft_Excel_Worksheet.xlsx"
+						xls
+							? "ppt/embeddings/Microsoft_Excel_97-2003_Worksheet.xls"
+							: `ppt/embeddings/Microsoft_Excel_Worksheet${extension}`
 					)
 
 		links.push({
@@ -579,17 +595,22 @@ async function framesOwned(
 	return undefined
 }
 
-// The source a shape's markup is copied from: its own, a group's an op made its first member's that has one.
+// The source a shape's markup is copied from: its own, a group's an op made its first member's that has one (one read
+// from the slide's part before one read from held markup, which the writer finds beside any).
 function copiedSource(shape: ShapeNode): (SourceRef & { readonly format: "pptx" }) | undefined {
 	if (shape.src !== undefined) return shape.src.format === "pptx" ? shape.src : undefined
+
+	let held: (SourceRef & { readonly format: "pptx" }) | undefined
 
 	for (const child of shape.children ?? []) {
 		const src = copiedSource(child)
 
-		if (src !== undefined) return src
+		if (src !== undefined && !isRawPart(src.part)) return src
+
+		held ??= src
 	}
 
-	return undefined
+	return held
 }
 
 // The document a shape's source is in, or why there is none to copy it from.
@@ -686,12 +707,13 @@ async function emitShape(
 
 	if (failed !== undefined) return failed
 
-	const emit: EmitContext = {
+	const emit: EmitContext & SourceActions = {
 		deck,
 		document,
 		parts: recorder,
 		mode: "model",
 		slidePart: ref => parts.partOf(ref),
+		sourceAction: (reader, rels, target) => parts.action(reader, rels, target),
 		dispatch: (request, inner) => emitPptx(copyFamily(request), request, inner),
 		relationships,
 		rawDocument: name => edits.rawDocument(name),
@@ -835,8 +857,15 @@ function namedShapes(node: SlideNode, ids: readonly number[]): ShapeNode[] | Ref
 	const out: ShapeNode[] = []
 	const visit = (shapes: readonly ShapeNode[], chain: readonly Xfrm[]): void => {
 		for (const shape of shapes) {
+			const own = shape.xfrm
+
+			// A member group without a child space keeps the one its own members were placed in (its box).
 			if (wanted.has(shape.id))
-				out.push(chain.length === 0 || shape.xfrm === undefined ? shape : { ...shape, xfrm: shownThrough(chain, shape.xfrm) })
+				out.push(
+					chain.length === 0 || own === undefined
+						? shape
+						: { ...shape, xfrm: shownThrough(chain, shape.kind === "grpSp" ? withChildSpace(own, own) : own) }
+				)
 			else if (shape.children !== undefined) visit(shape.children, shape.xfrm === undefined ? chain : [...chain, shape.xfrm])
 		}
 	}
@@ -845,6 +874,8 @@ function namedShapes(node: SlideNode, ids: readonly number[]): ShapeNode[] | Ref
 
 	return out
 }
+
+type ClipReading = SlideSourceReading & Partial<PictureReading>
 
 // The image a lone picture shows (its part), for the clipboard's picture.
 function pictureOf(node: SlideNode, shape: ShapeNode, reading: ClipReading): string | undefined {
@@ -905,13 +936,51 @@ function shapeCopyProbe(slide: SlideRef, ids: readonly number[]): DeckOp {
 	return { family: "shape", kind: "delete", slide, shapes: ids }
 }
 
+// An ODP shape as a clip holds it: its typed state over its markup.
+function typedCopy(shape: ShapeNode, reading: SlideSourceReading): PastedShape | Refused {
+	const raw = shape.src === undefined ? undefined : reading.sourceBytes(shape.src)
+
+	if (raw !== undefined && isRefused(raw)) return raw
+
+	const markup = raw === undefined ? {} : { raw: raw.slice() }
+
+	if (shape.children !== undefined && !holdsMembers(shape.src, shape.children)) {
+		const members: PastedShape[] = []
+
+		for (const child of shape.children) {
+			const member = typedCopy(child, reading)
+
+			if (isRefused(member)) return member
+
+			members.push(member)
+		}
+
+		return { shape: cloneModel({ ...shape, children: [] }), members, ...markup }
+	}
+
+	return { shape: cloneModel(shape), ...markup }
+}
+
+// Whether a group's markup (at `src`) has its members' too: none reads from other markup (one an undo put back).
+function holdsMembers(src: SourceRef | undefined, members: readonly ShapeNode[]): boolean {
+	return (
+		src !== undefined &&
+		members.every(member => (member.src === undefined || sameMarkup(member.src, src)) && holdsMembers(src, member.children ?? []))
+	)
+}
+
 // A shape clip, with the ids of the shapes it holds in its order.
 function shapeCopy(context: CallContext, slide: SlideRef, ids: readonly number[]): Promise<ShapeCopy> {
 	return withClipReading(context, shapeCopyProbe(slide, ids), reading => shapeCopyFrom(context, slide, ids, reading))
 }
 
 // The copy itself, in the deck's turn its caller holds (`reading`: the deck prepared by shapeCopyProbe).
-async function shapeCopyFrom(context: CallContext, slide: SlideRef, ids: readonly number[], reading: ClipReading): Promise<ShapeCopy> {
+async function shapeCopyFrom(
+	context: CallContext,
+	slide: SlideRef,
+	ids: readonly number[],
+	reading: SlideSourceReading & Partial<PictureReading>
+): Promise<ShapeCopy> {
 	const deck = context.session.deck
 	const node = deck.nodes.get(slide)
 
@@ -940,7 +1009,7 @@ async function shapeCopyFrom(context: CallContext, slide: SlideRef, ids: readonl
 
 		if (parts === undefined) return refused("notImplemented", "copy")
 
-		const rels = reading.slideRelationships?.(node) ?? new Relationships([])
+		const rels = await sessionEdits(context.session).relationships(node)
 		const recorder = new ClipParts(node.part, rels)
 		const named = new Set<string>()
 		const source = chartPartSource(context.session, parts)
@@ -963,17 +1032,11 @@ async function shapeCopyFrom(context: CallContext, slide: SlideRef, ids: readonl
 		relationships = listed
 	} else {
 		for (const shape of chosen) {
-			const raw = shape.src === undefined ? undefined : reading.sourceBytes(shape.src)
+			const copied = typedCopy(shape, reading)
 
-			if (raw !== undefined && isRefused(raw)) return raw
+			if (isRefused(copied)) return copied
 
-			const members = memberSources(shape, src => reading.sourceBytes(src))
-
-			shapes.push({
-				shape: cloneModel(shape),
-				...(raw === undefined ? {} : { raw: raw.slice() }),
-				...(members.length === 0 ? {} : { members: members.map(({ at, raw }) => ({ at, raw: raw.slice() })) })
-			})
+			shapes.push(copied)
 		}
 
 		// A typed copy names its pictures by registry id (pptx markup carries its own bytes).
@@ -982,6 +1045,8 @@ async function shapeCopyFrom(context: CallContext, slide: SlideRef, ids: readonl
 
 	const lone = chosen.length === 1 ? chosen[0] : undefined
 	const picture = lone?.kind === "pic" && lone.media === undefined ? pictureOf(node, lone, reading) : undefined
+
+	const textScale = contentScaleOf(deck)
 
 	const made = {
 		kind: "shapes",
@@ -992,7 +1057,8 @@ async function shapeCopyFrom(context: CallContext, slide: SlideRef, ids: readonl
 		relationships,
 		text: chosen.map(shape => shapeText(shape)),
 		...(picture === undefined ? {} : { picture }),
-		...(images.length === 0 ? {} : { images })
+		...(images.length === 0 ? {} : { images }),
+		...(textScale === 1 ? {} : { textScale })
 	} satisfies ShapeClip
 
 	return { clip: made, order: chosen.map(shape => shape.id) }
@@ -1036,7 +1102,7 @@ function slideClip(context: CallContext, refs: readonly SlideRef[], cut: boolean
 			if (isRefused(parts)) return parts
 
 			const notes = node.notes === undefined ? undefined : deck.nodes.get(node.notes)
-			const nodes = [cloneModel(node), ...(notes === undefined ? [] : [cloneModel(notes)])]
+			const nodes = [cloneSlide(node), ...(notes === undefined ? [] : [cloneModel(notes)])]
 			// The inserted images the slide names: what the registry or a later save lets go of once the history lets go
 			// of the cut's delete, which a paste brings back.
 			const images = await carriedImages(context, [nodes, parts], parts)
@@ -1044,12 +1110,15 @@ function slideClip(context: CallContext, refs: readonly SlideRef[], cut: boolean
 			held.push({ ref, parts, nodes, ...(images.length === 0 ? {} : { images }) })
 		}
 
+		const textScale = contentScaleOf(deck)
+
 		return {
 			kind: "slides",
 			format: deck.format,
 			slides,
 			text,
 			...(cut ? { held } : {}),
+			...(textScale === 1 ? {} : { textScale }),
 			...(foreign === undefined ? {} : { foreign })
 		} satisfies SlideClip
 	})
@@ -1059,25 +1128,28 @@ function slideClip(context: CallContext, refs: readonly SlideRef[], cut: boolean
 // whole): the op with a copy of its shapes carried, as a paste of them would take it, so each copy is given parts of its
 // own. Any other op, or one a copy cannot carry, as it is (its apply refuses what it cannot copy).
 // Run in the command's own deck turn (`read` prepares the deck in it): nothing queued after the duplicate applies first.
-export async function duplicateCarried(context: CallContext, op: DeckOp, read: (probe: DeckOp) => Promise<ClipReading>): Promise<DeckOp> {
+export async function duplicateCarried(
+	context: CallContext,
+	op: DeckOp,
+	read: (probe: DeckOp) => Promise<SlideSourceReading & Partial<PictureReading>>
+): Promise<DeckOp> {
 	if (op.family !== "shape" || op.kind !== "duplicate" || op.carried !== undefined) return op
-
-	const node = context.session.deck.nodes.get(op.slide)
-
-	if (node === undefined) return op
-
-	const owning = op.shapes.some(id => {
-		const shape = findShape(node.shapes, id)?.shape
-
-		return shape !== undefined && duplicateRefusal(shape) !== undefined
-	})
-
-	if (!owning) return op
 
 	let made: ShapeCopy
 
 	try {
-		made = await shapeCopyFrom(context, op.slide, op.shapes, await read(shapeCopyProbe(op.slide, op.shapes)))
+		// (Read first: the slide's proof locks a shape its writer cannot keep, whose copy is then carried.)
+		const reading = await read(shapeCopyProbe(op.slide, op.shapes))
+		const node = context.session.deck.nodes.get(op.slide)
+		const owning = op.shapes.some(id => {
+			const shape = findShape(node?.shapes ?? [], id)?.shape
+
+			return shape !== undefined && duplicateRefusal(shape) !== undefined
+		})
+
+		if (!owning) return op
+
+		made = await shapeCopyFrom(context, op.slide, op.shapes, reading)
 	} catch (error) {
 		if (error instanceof PresentationError) return op
 

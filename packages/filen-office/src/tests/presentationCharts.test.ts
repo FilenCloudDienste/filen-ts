@@ -337,6 +337,123 @@ describe("Edit Data", () => {
 	})
 })
 
+describe("series edits of a chart whose data is its embedded workbook", () => {
+	type Drive = Awaited<ReturnType<typeof driveSession>>
+	type SeriesEdit = Extract<Parameters<typeof chartEditOp>[1], { readonly kind: "series.set" | "series.add" }>
+
+	// The references of each series with the points it caches for them.
+	const seriesOf = (xml: string): string[][] =>
+		[...xml.matchAll(/<c:ser>.*?<\/c:ser>/gsu)].map(([series]) =>
+			[...series.matchAll(/<c:f>([^<]*)<\/c:f>(.*?)<\/c:(?:num|str)Ref>/gsu)].map(
+				([, formula, cache]) =>
+					`${formula ?? ""} ${[...(cache ?? "").matchAll(/<c:v>([^<]*)<\/c:v>/gu)].map(match => match[1]).join(",")}`
+			)
+		)
+	const live = (d: Drive, slide: SlideRef): string => {
+		const frame = chartShape(d, slide).frame
+
+		return new TextDecoder().decode(heldChart(d.session.deck, frame?.kind === "chart" ? frame.part : "")?.document.bytes)
+	}
+	const open = async (bytes: Uint8Array) => {
+		const d = await driveSession(bytes, "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+
+		return { d, slide, target: { slide, id: chartShape(d, slide).id } }
+	}
+	const deck = async (): Promise<Uint8Array> => {
+		const d = await driveSession(deckOf("pptx"), "pptx")
+
+		await insertChart(d, d.session.deck.slides[0] as SlideRef)
+		await saved(d)
+
+		return bytesOf(d)
+	}
+	const NAMES = "Sheet1!$A$2:$A$5 A,B,C,D"
+	const NORTH = ["Sheet1!$B$1 North", NAMES, "Sheet1!$B$2:$B$5 4.3,2.5,3.5,4.5"]
+	const SOUTH = ["Sheet1!$C$1 South", NAMES, "Sheet1!$C$2:$C$5 2.4,4.4,1.8,2.8"]
+	const WEST = ["Sheet1!$D$1 West", NAMES, "Sheet1!$D$2:$D$5 2,2,3,5"]
+	const cases: readonly (readonly [string, SeriesEdit, string[][]])[] = [
+		[
+			"values",
+			{ kind: "series.set", series: 0, id: 0, values: "=Sheet1!$C$2:$C$5" },
+			[[NORTH[0] as string, NAMES, SOUTH[2] as string], SOUTH, WEST]
+		],
+		[
+			"categories",
+			{ kind: "series.set", series: 0, id: 0, categories: "=Sheet1!$A$2:$A$4" },
+			[[NORTH[0] as string, "Sheet1!$A$2:$A$4 A,B,C", NORTH[2] as string], SOUTH, WEST]
+		],
+		[
+			"a name reference",
+			{ kind: "series.set", series: 0, id: 0, name: "=Sheet1!$C$1" },
+			[[SOUTH[0] as string, NAMES, NORTH[2] as string], SOUTH, WEST]
+		],
+		[
+			"a series added",
+			{
+				kind: "series.add",
+				plot: 0,
+				name: "=Sheet1!$B$1",
+				categories: "=Sheet1!$A$2:$A$5",
+				values: "=Sheet1!$B$2:$B$5"
+			},
+			[NORTH, SOUTH, WEST, NORTH]
+		]
+	]
+
+	for (const [what, edit, expected] of cases) {
+		it(`${what}: the reference caches the workbook's cells, live, saved and reopened`, async () => {
+			const { d, slide, target } = await open(await deck())
+
+			expect(await d.command(chartEditOp(target, edit))).toMatchObject({ ok: true })
+			expect(seriesOf(live(d, slide))).toEqual(expected)
+
+			const drawn = JSON.stringify((await viewCapability.render(d.context, [slide]))[0]?.layers)
+
+			expect(seriesOf(await textOf(await saved(d), "ppt/charts/chart1.xml"))).toEqual(expected)
+
+			const again = await open(await bytesOf(d))
+
+			expect(JSON.stringify((await viewCapability.render(again.d.context, [again.slide]))[0]?.layers)).toBe(drawn)
+		})
+
+		for (const between of ["nothing", "a save", "an undo"] as const)
+			it(`${what}: reads the workbook after a title edit and ${between}`, async () => {
+				const { d, slide, target } = await open(await deck())
+
+				expect(await d.command(chartEditOp(target, { kind: "title", text: "Sales" }))).toMatchObject({ ok: true })
+
+				if (between === "a save") await saved(d)
+				if (between === "an undo") expect((await d.undo()).ok).toBe(true)
+
+				expect(await d.command(chartEditOp(target, edit))).toMatchObject({ ok: true })
+				expect(seriesOf(live(d, slide))).toEqual(expected)
+				expect(seriesOf(await textOf(await saved(d), "ppt/charts/chart1.xml"))).toEqual(expected)
+			})
+	}
+
+	it("leaves the caches of the series it did not edit as the file has them", async () => {
+		const files = unzipSync(await deck())
+
+		files["ppt/charts/chart1.xml"] = strToU8(
+			new TextDecoder().decode(files["ppt/charts/chart1.xml"]).replace("<c:v>4.4</c:v>", "<c:v>99</c:v>")
+		)
+
+		const { d, slide, target } = await open(zipSync(files))
+
+		expect(await d.command(chartEditOp(target, { kind: "series.set", series: 0, id: 0, values: "=Sheet1!$D$2:$D$5" }))).toMatchObject({
+			ok: true
+		})
+		expect(cachedValues(live(d, slide))).toEqual([
+			[2, 2, 3, 5],
+			[2.4, 99, 1.8, 2.8],
+			[2, 2, 3, 5]
+		])
+	})
+})
+
 describe("chart fallback texts in a presentation", () => {
 	it("draws an unnamed series and the automatic title in the texts the page opened the deck with", async () => {
 		const cells = sampleChartCells({ categories: ["A", "B", "C", "D"], series: ["", "", ""] })

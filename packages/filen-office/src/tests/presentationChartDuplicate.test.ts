@@ -1,7 +1,12 @@
-import { unzipSync, strFromU8 } from "fflate"
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
-import { chartEditOp, insertChartOp, sampleChartCells } from "../core/presentation/edit/commands/chart"
+import { workbookCells } from "../core/presentation/edit/apply/chart"
+import { chartEditOp, chartWorkbookOp, insertChartOp, sampleChartCells } from "../core/presentation/edit/commands/chart"
 import type { ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
+import { isRefused } from "../core/presentation/refusal"
+import { cellsWorkbookXlsx } from "../core/xlsx/convert/text"
+import { chartData } from "../dom/presentation/engine/chart"
+import { clip } from "../dom/presentation/engine/clip"
 import { viewCapability } from "../dom/presentation/engine/view"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
@@ -140,6 +145,125 @@ describe("a duplicated slide's chart is its own", () => {
 			expect((await titles(bytes, format, "ORIGINAL")).slides).toEqual([true, false])
 			expect((await titles(bytes, format, "COPY")).slides).toEqual([false, true])
 		})
+
+	const firstEdits: readonly (readonly [string, Parameters<typeof chartEditOp>[1]])[] = [
+		["a title", { kind: "title", text: "Sales" }],
+		["a series removed", { kind: "series.remove", series: 1, id: 1 }],
+		["a series moved", { kind: "series.move", series: 0, id: 0, to: 1 }],
+		["a series named", { kind: "series.set", series: 0, id: 0, name: "Plain" }]
+	]
+
+	for (const [what, edit] of firstEdits)
+		it(`pptx: ${what}, then a duplicate: the copy has a workbook of its own`, async () => {
+			const d = await driveSession(await withPackageChart("pptx"), "pptx")
+			const slide = d.session.deck.slides[0] as SlideRef
+
+			await viewCapability.render(d.context, [slide])
+
+			const target = { slide, id: chartShape(d, slide).id }
+
+			expect(await d.command(chartEditOp(target, edit))).toMatchObject({ ok: true })
+			expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+			await saved(d)
+
+			const copy = d.session.deck.slides[1] as SlideRef
+
+			await viewCapability.render(d.context, [copy])
+			expect((await chartData(d.context, { slide: copy, id: chartShape(d, copy).id })).data).toBe(true)
+
+			const changed = await cellsWorkbookXlsx(
+				CELLS.map((row, r) => row.map((cell, c) => (r === 1 && c === 1 ? 777 : cell))),
+				"Sheet1"
+			)
+
+			if (!changed.ok) throw new Error(changed.refusal.reason)
+
+			expect(await d.command(chartWorkbookOp(target, changed.bytes))).toMatchObject({ ok: true })
+
+			// The first number of the workbook each slide's chart relates.
+			const files = unzipSync(await saved(d))
+			const relates = (part: string, folder: string): string =>
+				new RegExp(`${folder}/([^"/]+)"`, "u").exec(strFromU8(files[part] as Uint8Array))?.[1] ?? ""
+			const books = Object.keys(files)
+				.filter(name => /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/u.test(name))
+				.map(rels => relates(`ppt/charts/_rels/${relates(rels, "charts")}.rels`, "embeddings"))
+			const firsts: (string | undefined)[] = []
+
+			for (const book of books) {
+				const cells = await workbookCells(files[`ppt/embeddings/${book}`] as Uint8Array)
+
+				firsts.push(isRefused(cells) ? undefined : cells.sheet("Sheet1")?.cell(1, 1).text)
+			}
+
+			expect(new Set(books).size).toBe(2)
+			expect(firsts.sort()).toEqual([String(CELLS[1]?.[1]), "777"])
+		})
+
+	const packages: readonly (readonly [string, string])[] = [
+		[".xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12"],
+		[".xlsb", "application/vnd.ms-excel.sheet.binary.macroEnabled.12"]
+	]
+
+	for (const [extension, contentType] of packages)
+		it(`pptx: a ${extension} workbook keeps its type in the copies of an edited chart`, async () => {
+			const source = unzipSync(await withPackageChart("pptx"))
+			const old = Object.keys(source).find(name => name.startsWith("ppt/embeddings/")) as string
+			const name = old.replace(".xlsx", extension)
+			const rels = "ppt/charts/_rels/chart1.xml.rels"
+			const types = strFromU8(source["[Content_Types].xml"] as Uint8Array)
+
+			source[name] = (source[old] as Uint8Array).slice()
+			delete source[old]
+			source[rels] = strToU8(strFromU8(source[rels] as Uint8Array).replace(".xlsx", extension))
+			source["[Content_Types].xml"] = strToU8(
+				types
+					.replace(new RegExp(`<Override [^>]*${old}[^>]*/>`, "u"), "")
+					.replace("</Types>", `<Override PartName="/${name}" ContentType="${contentType}"/></Types>`)
+			)
+
+			const d = await driveSession(zipSync(source), "pptx")
+			const slide = d.session.deck.slides[0] as SlideRef
+
+			await viewCapability.render(d.context, [slide])
+			await retitle(d, slide, "Sales")
+
+			const made = await clip(d.context, { kind: "shapes", slide, shapes: [chartShape(d, slide).id] })
+			const parts = made.ok && made.clip.kind === "shapes" ? made.clip.relationships.flatMap(each => each.tree ?? []) : []
+
+			expect(parts.filter(part => part.name.endsWith(extension)).map(part => part.contentType)).toEqual([contentType])
+
+			expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+			expect(await d.command({ family: "slide", kind: "duplicate", slide })).toMatchObject({ ok: true })
+
+			const files = unzipSync(await saved(d))
+			const books = Object.keys(files).filter(each => each.startsWith("ppt/embeddings/"))
+			const overrides = strFromU8(files["[Content_Types].xml"] as Uint8Array)
+
+			expect(books).toHaveLength(3)
+
+			for (const book of books) {
+				expect(book.endsWith(extension)).toBe(true)
+				expect(files[book]).toEqual(source[name])
+				expect(overrides).toContain(`<Override PartName="/${book}" ContentType="${contentType}"/>`)
+			}
+		})
+
+	it("pptx: a chart whose workbook does not inflate still takes a title", async () => {
+		const bytes = (await withPackageChart("pptx")).slice()
+		const name = new TextEncoder().encode("ppt/embeddings/")
+		const at = bytes.findIndex((_, k) => name.every((byte, j) => bytes[k + j] === byte))
+		const header = new DataView(bytes.buffer, at - 30)
+		// The entry's data follows its local header: 30 bytes, its name and its extra field.
+		const data = at + header.getUint16(26, true) + header.getUint16(28, true)
+
+		bytes.fill(0xff, data, data + 16)
+
+		const d = await driveSession(bytes, "pptx")
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+		await retitle(d, slide, "Sales")
+	})
 
 	// A chart inserted this session and saved, then edited and its slide copied before the next save: each slide
 	// relates its own chart part alone, and the file holds no chart part nothing relates.

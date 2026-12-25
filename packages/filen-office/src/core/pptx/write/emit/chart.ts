@@ -6,16 +6,19 @@ import {
 	isHeldChart,
 	noteChartWrite,
 	versionWorkbook,
+	workbookExtension,
 	workbookHeld,
+	type ChartWorkbook,
 	type HeldChart
 } from "../../../presentation/edit/apply/chart"
 import { CHART_WORKBOOK_ID } from "../../../xlsx/charts/rows"
+import { isIssuedName } from "../../../presentation/issuedNames"
 import { refused, type FrameRef, type Refused, type ShapeNode, type SlideRef } from "../../../presentation/model"
 import { isRefused } from "../../../presentation/refusal"
 import { CHART_TYPE } from "../../../xlsx/charts/parts"
 import type { XmlDocument } from "../../../xml/index"
 import { G } from "../../read/xml"
-import { RELATIONSHIP_TYPES } from "../parts"
+import { RELATIONSHIP_TYPES, type RelatingWithId } from "../parts"
 import type { EmitPiece, EmitResult, PartsApi, PptxEmitFamily } from "../types"
 import { Pieces, bareCNvPr, newCNvPr, readerOf, shapeElement, sourceNode, xfrmXml, type EmitContext } from "./shape"
 
@@ -39,7 +42,7 @@ const WORKBOOK_TYPES: ReadonlySet<string> = new Set([
 ])
 
 // The PartsApi members a chart's parts need beyond relating from the slide (types.ts, optional).
-interface ChartParts extends PartsApi {
+interface ChartParts extends PartsApi, Partial<RelatingWithId> {
 	relateFrom?(from: string, target: string, type: string, options?: { readonly external?: boolean; readonly id?: string }): string
 	has?(part: string): boolean
 }
@@ -51,12 +54,7 @@ interface AddOptions {
 }
 
 // The source frame's a:graphic and the relationship id its c:chart names.
-interface SourceGraphic {
-	readonly graphic: number
-	readonly id: string | undefined
-}
-
-function sourceGraphic(context: EmitContext, shape: ShapeNode): SourceGraphic | undefined {
+function sourceGraphic(context: EmitContext, shape: ShapeNode): { readonly graphic: number; readonly id: string | undefined } | undefined {
 	const node = sourceNode(context, shape.src)
 	const r = readerOf(context)
 
@@ -92,6 +90,19 @@ export function newFrame(shape: ShapeNode, rId: string, cNvPr: readonly EmitPiec
 		.markup()
 }
 
+// The free name a macro-enabled or binary workbook's new part takes (its kind names an .xlsx); undefined for the others.
+function packageName(context: EmitContext, workbook: ChartWorkbook): string | undefined {
+	const extension = workbookExtension(workbook)
+
+	if (extension === ".xlsx" || extension === ".xls") return undefined
+
+	for (let n = 1; ; n++) {
+		const name = `/ppt/embeddings/Microsoft_Excel_Worksheet${String(n)}${extension}`
+
+		if (!isIssuedName(context.deck, name) && (context.parts as ChartParts).has?.(name) !== true) return name
+	}
+}
+
 // Writes a version into a new chart part (with its workbook and the relationships it keeps): the part's rId from the
 // emit's owner.
 // `back`: the version goes back into its own home, which the package no longer has (an undo past the save that dropped
@@ -114,10 +125,11 @@ function addChart(context: EmitContext, version: HeldChart, owner: string, back 
 	}
 
 	if (workbook !== undefined) {
+		const name = back && lineage.workbookHome !== undefined ? lineage.workbookHome : packageName(context, workbook)
 		const options: { readonly crc32?: number } & AddOptions = {
 			from: added.part,
 			id: workbookRel?.id ?? CHART_WORKBOOK_ID,
-			...(back && lineage.workbookHome !== undefined ? { name: lineage.workbookHome } : {})
+			...(name === undefined ? {} : { name })
 		}
 
 		const data = workbook.bytes.subarray(0)
@@ -196,7 +208,15 @@ function writeVersion(context: EmitContext, version: HeldChart, owner: string, i
 		noteChartWrite(context.deck, data, version.name, "workbook", owner)
 	}
 
-	return parts.relate(home, RELATIONSHIP_TYPES.chart)
+	return relateChart(parts, home, id)
+}
+
+// The slide's relationship to a chart part: under `id`, the one its frame's source names, where the slide has none by that
+// id now (a save let go of it), so markup in the history that names it is right again.
+function relateChart(parts: ChartParts, part: string, id: string | undefined): string {
+	return id !== undefined && parts.target(id) === undefined && parts.relateWithId?.(part, RELATIONSHIP_TYPES.chart, id) === true
+		? id
+		: parts.relate(part, RELATIONSHIP_TYPES.chart)
 }
 
 // The slide's relationship to the chart its frame named before (`id`) is dropped, unless another chart frame of the
@@ -221,21 +241,23 @@ function unrelate(context: EmitContext, shape: ShapeNode, slide: SlideRef, id: s
 function emitFrame(context: EmitContext, shape: ShapeNode, slide: SlideRef): EmitResult {
 	const frame = shape.frame as ChartFrame
 	const source = sourceGraphic(context, shape)
+	const parts = context.parts as ChartParts
+	let rId: string | Refused
 
-	if (!isHeldChart(frame.part)) {
-		const parts = context.parts as ChartParts
+	if (isHeldChart(frame.part)) {
+		const version = heldChart(context.deck, frame.part)
 
-		// An undo's markup may name the chart by a relationship a save dropped: related again.
-		return source?.id !== undefined && parts.target(source.id) === undefined && parts.has?.(frame.part) === true
-			? namingChart(context, shape, source, parts.relate(frame.part, RELATIONSHIP_TYPES.chart))
-			: shapeElement(context, shape)
+		if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
+
+		rId = writeVersion(context, version, chartOwner(slide, shape.id), source?.id)
+	} else {
+		// A chart of the package keeps its markup, unless that names an id a save let go of since (an undo of an edit
+		// written into another part): the chart is related again.
+		if (source?.id === undefined || parts.target(source.id) !== undefined || parts.has?.(frame.part) !== true)
+			return shapeElement(context, shape)
+
+		rId = relateChart(parts, frame.part, source.id)
 	}
-
-	const version = heldChart(context.deck, frame.part)
-
-	if (version === undefined) return refused("stale", `the chart version ${frame.part} is not held`)
-
-	const rId = writeVersion(context, version, chartOwner(slide, shape.id), source?.id)
 
 	if (typeof rId !== "string") return rId
 	if (source?.id !== undefined && source.id !== rId) unrelate(context, shape, slide, source.id)
@@ -248,11 +270,6 @@ function emitFrame(context: EmitContext, shape: ShapeNode, slide: SlideRef): Emi
 		return isRefused(cNvPr) ? cNvPr : newFrame(shape, rId, cNvPr)
 	}
 
-	return namingChart(context, shape, source, rId)
-}
-
-// The frame as the shape family writes it, its c:chart naming the relationship `rId`.
-function namingChart(context: EmitContext, shape: ShapeNode, source: SourceGraphic, rId: string): EmitResult {
 	const element = shapeElement(context, shape)
 
 	if (element.kind !== "markup" || source.id === rId) return element

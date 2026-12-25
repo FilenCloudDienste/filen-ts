@@ -45,6 +45,7 @@ export interface ChartCells {
 }
 
 const REF_ELEMENTS: ReadonlySet<string> = new Set(["numRef", "strRef", "multiLvlStrRef"])
+const CACHE_ELEMENTS: readonly string[] = ["numCache", "strCache", "multiLvlStrCache"]
 // The cells data labels show ([MS-ODRAWXML], the c15 elements), each with the element that caches them: a series' label
 // range, a cell per point, and the cell of one field in a label's text.
 const LABEL_CACHES = { datalabelsRange: "dlblRangeCache", dlblFTEntry: "dlblFieldTableCache" } as const
@@ -210,6 +211,23 @@ function samePoints(a: readonly Point[], b: readonly Point[], numeric: boolean):
 	return true
 }
 
+// The value a formula's reference caches for its last cell; undefined for an empty cell or no cache.
+export function lastCachedValue(document: XmlDocument, formula: string): string | undefined {
+	const reader = drawingReader(document)
+
+	for (const reference of chartReferences(reader)) {
+		if (reference.formula !== formula || !REF_ELEMENTS.has(reference.kind)) continue
+
+		for (const local of CACHE_ELEMENTS) {
+			const cache = readCache(reader, reader.child(reference.node, D.C, local))
+
+			if (cache !== null) return cache.points.find(point => point.idx === cache.count - 1)?.value
+		}
+	}
+
+	return undefined
+}
+
 function sameCache(a: Cache | null, b: Cache, numeric: boolean): boolean {
 	return (
 		a !== null && a.count === b.count && (a.format ?? undefined) === (b.format ?? undefined) && samePoints(a.points, b.points, numeric)
@@ -354,6 +372,8 @@ export interface ChartRefreshOptions {
 	// Leave out cells in hidden rows and columns when the chart plots visible cells only (c:plotVisOnly): what it shows,
 	// not what a save writes.
 	readonly shown?: boolean
+	// Only the references of a classic chart that have no cache yet (an edit just wrote them): the others keep theirs.
+	readonly missing?: boolean
 }
 
 // `bytes` with every cache equal to the cells; the same bytes (changed false) when they all already are, or the part
@@ -392,12 +412,15 @@ export function refreshChartCaches(
 		if (lost.has(document.parent(reference.node))) continue
 
 		if (reference.kind === "datalabelsRange" || reference.kind === "dlblFTEntry") {
+			if (options.missing === true && reader.child(reference.node, D.C15, LABEL_CACHES[reference.kind]) >= 0) continue
+
 			changed = refreshLabelCache(reader, editor, cells, reference.node, reference.kind, reference.formula, visibleOnly) || changed
 
 			continue
 		}
 
 		if (reference.kind !== "numRef" && reference.kind !== "strRef" && reference.kind !== "multiLvlStrRef") continue
+		if (options.missing === true && CACHE_ELEMENTS.some(local => reader.child(reference.node, D.C, local) >= 0)) continue
 
 		const areas = chartAreas(reference.formula, cells.names)
 

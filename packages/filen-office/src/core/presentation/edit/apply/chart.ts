@@ -1,4 +1,6 @@
+import { relationshipKind } from "../../../docx/index"
 import { drawingTheme } from "../../../drawingml/color"
+import { ZipError } from "../../../opc/errors"
 import { bytesSource } from "../../../opc/io"
 import { partKey } from "../../../opc/index"
 import { chartObject } from "../../../ods/convert/chart"
@@ -12,7 +14,7 @@ import { formatValue } from "../../../sheet/numfmt/index"
 import type { SheetRange } from "../../../sheet/protocol"
 import type { Slicing } from "../../../slicing"
 import { cellsWorkbookXlsx } from "../../../xlsx/convert/text"
-import { refreshChartCaches, type ChartCell, type ChartSheetCells } from "../../../xlsx/charts/cache"
+import { lastCachedValue, refreshChartCaches, type ChartCell, type ChartSheetCells } from "../../../xlsx/charts/cache"
 import { chartSource } from "../../../xlsx/charts/create"
 import { applyChartEdit, ChartEditRefused, type ChartEditType, type ChartFormulaHost, type SheetChartEdit } from "../../../xlsx/charts/edit"
 import { cellsFormulaHost } from "../../../xlsx/charts/formulas"
@@ -78,6 +80,11 @@ export type Cell = TableCell
 export type WorkbookKind = "xlsx" | "xls" | "odfTable"
 
 const XLS_CONTENT_TYPE = "application/vnd.ms-excel"
+// The embedded workbook packages Excel opens under their own extension only ([MS-OFFMACRO2], [MS-XLSB]).
+const PACKAGE_TYPES: ReadonlyMap<string, string> = new Map([
+	[".xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12"],
+	[".xlsb", "application/vnd.ms-excel.sheet.binary.macroEnabled.12"]
+])
 const HELD_CHART_PREFIX = "chart:"
 // The sheet an inserted chart's data is on (PowerPoint's own name for it), and an ODP object's own table.
 const CHART_DATA_SHEET = "Sheet1"
@@ -115,8 +122,8 @@ export interface ChartLineage {
 	// pptx: the source chart part's relationships; ODP: the object's other entries (styles.xml, its pictures) by name in it.
 	readonly rels: readonly ChartRelationship[]
 	readonly streams: ReadonlyMap<string, ObjectStream>
-	// The source's workbook as read when Edit Data first replaced it: a version that keeps the source's workbook
-	// writes it back once a save wrote another into its home.
+	// The source's workbook as read at the chart's first edit: a frame copied from this one is written its own copy of
+	// it, and a version that keeps the source's workbook writes it back once a save wrote another into its home.
 	original: ChartWorkbook | undefined
 	// The frame the home belongs to (chartOwner); undefined until an inserted chart's first save.
 	owner: string | undefined
@@ -141,10 +148,12 @@ export interface HeldChart {
 	readonly pristine: boolean
 }
 
-// What prepare read for one op: a new workbook's cells, an inserted chart's workbook.
+// What prepare read for one op: a new workbook's cells, an inserted chart's workbook. `before`: the cells of the
+// workbook Edit Data replaces, when the chart's table may have changed its size (mayResize).
 interface Prepared {
 	readonly workbook?: Uint8Array
 	readonly cells?: WorkbookCells
+	readonly before?: WorkbookCells
 }
 
 // A chart of the package as prepare read it.
@@ -155,6 +164,8 @@ interface SourceChart {
 	readonly rels: readonly ChartRelationship[]
 	readonly streams: ReadonlyMap<string, ObjectStream>
 	readonly workbook: ChartWorkbook | undefined
+	// The part that workbook is in (embeddedWorkbook), where the chart has one.
+	readonly embedded: ChartFrame["workbook"]
 }
 
 export type ChartWriteRole = "chart" | "workbook" | "object"
@@ -240,6 +251,15 @@ function heldOriginal(deck: Deck, home: string): ChartWorkbook | undefined {
 // The workbook a version has: its own, else its lineage's (the source's, when read).
 export function versionWorkbook(version: HeldChart): ChartWorkbook | undefined {
 	return version.workbook ?? version.lineage.original
+}
+
+// The extension a part holding `workbook` has.
+export function workbookExtension(workbook: ChartWorkbook): string {
+	if (workbook.kind === "xls") return ".xls"
+
+	for (const [extension, type] of PACKAGE_TYPES) if (type === workbook.contentType) return extension
+
+	return ".xlsx"
 }
 
 // The frame a chart is written for: its slide and its shape id. A lineage's home belongs to one frame (a duplicated
@@ -469,6 +489,17 @@ async function readEntry(source: ChartPartSource, part: string, slicing: Slicing
 	return source.opc.read(name, slicing)
 }
 
+// An embedded workbook's bytes; undefined when they do not inflate (the chart reads and edits without them).
+async function readWorkbook(source: ChartPartSource, part: string, slicing: Slicing | undefined): Promise<Uint8Array | undefined> {
+	try {
+		return await readEntry(source, part, slicing)
+	} catch (error) {
+		if (error instanceof ZipError) return undefined
+
+		throw error
+	}
+}
+
 // The ODP object a translated chart is, as its zip entries name it ("/Object 1/chart.xml" → "Object 1").
 function objectPathOf(part: string): string {
 	const slash = part.lastIndexOf("/")
@@ -477,8 +508,30 @@ function objectPathOf(part: string): string {
 	return path.startsWith("/") ? path.slice(1) : path
 }
 
-function workbookType(kind: WorkbookKind): string {
-	return kind === "xlsx" ? XLSX_CONTENT_TYPE : XLS_CONTENT_TYPE
+// The content type of an embedded workbook's part: a package may be a macro-enabled or a binary one, by its name.
+function workbookType(kind: WorkbookKind, part: string): string {
+	if (kind !== "xlsx") return XLS_CONTENT_TYPE
+
+	const name = part.toLowerCase()
+
+	for (const [extension, type] of PACKAGE_TYPES) if (name.endsWith(extension)) return type
+
+	return XLSX_CONTENT_TYPE
+}
+
+// The workbook embedded with a chart: the one its frame names, or (the frame of a pasted chart names none) the one its part
+// relates.
+function embeddedWorkbook(frame: ChartFrame, rels: readonly ChartRelationship[], source: ChartPartSource): ChartFrame["workbook"] {
+	if (frame.workbook !== undefined) return frame.workbook.kind === "odfTable" ? undefined : frame.workbook
+
+	for (const { type, target, external } of rels) {
+		const kind = external ? undefined : relationshipKind(type)
+
+		if ((kind === "package" || kind === "oleObject") && source.opc.entry(zipName(target)) !== undefined)
+			return { part: target, kind: kind === "package" ? "xlsx" : "xls" }
+	}
+
+	return undefined
 }
 
 async function readSource(
@@ -490,9 +543,8 @@ async function readSource(
 ): Promise<SourceChart | undefined> {
 	const registry = registryOf(deck)
 	const held = registry.sources.get(frame.part)
-	const wantsWorkbook = withWorkbook && frame.workbook !== undefined && frame.workbook.kind !== "odfTable"
 
-	if (held !== undefined && (!wantsWorkbook || held.workbook !== undefined)) return held
+	if (held !== undefined && (!withWorkbook || held.workbook !== undefined || held.embedded === undefined)) return held
 
 	if (deck.format === "odp") {
 		const document = source.document?.(frame.part)
@@ -507,7 +559,7 @@ async function readSource(
 		for (const entry of entries)
 			if (entry !== content) streams.set(entry.name, { bytes: await entry.read(slicing), mediaType: entry.mediaType })
 
-		const read: SourceChart = { bytes: object, document, object, rels: [], streams, workbook: undefined }
+		const read: SourceChart = { bytes: object, document, object, rels: [], streams, workbook: undefined, embedded: undefined }
 
 		registry.sources.set(frame.part, read)
 
@@ -537,14 +589,15 @@ async function readSource(
 			})
 
 	let workbook: ChartWorkbook | undefined
+	const embedded = held === undefined ? embeddedWorkbook(frame, rels, source) : held.embedded
 
-	if (wantsWorkbook && frame.workbook !== undefined) {
-		const read = await readEntry(source, frame.workbook.part, slicing)
+	if (withWorkbook && embedded !== undefined) {
+		const read = await readWorkbook(source, embedded.part, slicing)
 
-		if (read !== undefined) workbook = { bytes: read, contentType: workbookType(frame.workbook.kind), kind: frame.workbook.kind }
+		if (read !== undefined) workbook = { bytes: read, contentType: workbookType(embedded.kind, embedded.part), kind: embedded.kind }
 	}
 
-	const read: SourceChart = { bytes, document, object: undefined, rels, streams: new Map(), workbook }
+	const read: SourceChart = { bytes, document, object: undefined, rels, streams: new Map(), workbook, embedded }
 
 	registry.sources.set(frame.part, read)
 
@@ -565,7 +618,18 @@ function isSeriesEdit(edit: SheetChartEdit): boolean {
 	return edit.kind === "series.add" || edit.kind === "series.remove" || edit.kind === "series.move" || edit.kind === "series.set"
 }
 
-// Reads what `op` needs before it applies: the chart (and its workbook, for Edit Data and series edits), a new
+// Whether an edit names cells of the workbook (a series name is a reference when it starts with "=").
+function namesCells(edit: SheetChartEdit): boolean {
+	return (
+		edit.kind === "series.add" ||
+		(edit.kind === "series.set" &&
+			(edit.values !== undefined ||
+				(edit.categories !== undefined && edit.categories !== null) ||
+				(edit.name !== undefined && edit.name !== null && edit.name.trimStart().startsWith("="))))
+	)
+}
+
+// Reads what `op` needs before it applies: the chart and its workbook (its cells, for edits naming them), a new
 // workbook's cells, an inserted chart's workbook. What cannot be read leaves nothing prepared: the op is refused when
 // it applies.
 export async function prepareChartOp(deck: Deck, op: DeckOp, source: ChartPartSource, slicing?: Slicing): Promise<void> {
@@ -594,42 +658,44 @@ export async function prepareChartOp(deck: Deck, op: DeckOp, source: ChartPartSo
 		case "setWorkbook": {
 			const found = chart(deck, op.target)
 
-			if (isRefused(found)) return
+			// A redo points at the version the op made: nothing to read.
+			if (isRefused(found) || registry.held.has(registry.made.get(op) ?? "")) return
 
 			const frame = found.frame
-			const series = op.kind === "edit" && isSeriesEdit(op.edit)
 			const base = isHeldChart(frame.part) ? registry.held.get(frame.part) : undefined
-			// A frame that makes a chart of its own takes its source's workbook with it (its own copy is written).
-			const read =
-				base === undefined
-					? await readSource(deck, frame, source, slicing, op.kind === "setWorkbook" || series || sharesHome(deck, found))
-					: undefined
+			// With its workbook, whatever the edit: a frame copied from this one is written its own copy of it.
+			const read = base === undefined ? await readSource(deck, frame, source, slicing, true) : undefined
 
 			if (op.kind === "setWorkbook") {
 				if (op.contentType !== XLSX_CONTENT_TYPE || op.workbook.length > MAX_CHART_BYTES) return
 
 				// The source's workbook, while its part still holds it: a version keeping it writes it back after a save.
-				const lineage = base?.lineage
-				const workbookHome = lineage?.workbookHome
-
-				if (lineage?.original === undefined && workbookHome !== undefined && !registry.workbookHolds.has(workbookHome)) {
-					const bytes = await readEntry(source, workbookHome, slicing)
-					const kind = lineage?.workbookKind
-
-					if (bytes !== undefined && lineage !== undefined && (kind === "xlsx" || kind === "xls"))
-						lineage.original = { bytes, contentType: workbookType(kind), kind }
-				}
+				if (base !== undefined) await originalWorkbook(deck, base, source, slicing)
 
 				const cells = await workbookCells(op.workbook, slicing)
 
-				if (!isRefused(cells)) registry.prepared.set(op, { cells })
+				if (isRefused(cells)) return
+
+				const document = base?.document ?? read?.document
+				const previous = base === undefined ? read?.workbook : versionWorkbook(base)
+				const before =
+					previous?.kind === "xlsx" && document !== undefined && mayResize(document, cells)
+						? await workbookCells(previous.bytes, slicing)
+						: undefined
+
+				registry.prepared.set(op, { cells, ...(before === undefined || isRefused(before) ? {} : { before }) })
 
 				return
 			}
 
-			if (!series || deck.format === "odp") return
+			if (!namesCells(op.edit) || deck.format === "odp") return
 
-			const workbook = base === undefined ? read?.workbook : versionWorkbook(base)
+			const workbook =
+				base === undefined
+					? read?.workbook
+					: base.lineage.workbookKind === "xlsx"
+						? (versionWorkbook(base) ?? (await originalWorkbook(deck, base, source, slicing)))
+						: undefined
 
 			if (workbook?.kind !== "xlsx") return
 
@@ -869,6 +935,7 @@ function baseVersion(deck: Deck, found: Found): HeldChart | Refused {
 
 	const home = deck.format === "odp" ? objectPathOf(frame.part) : frame.part
 	const source = registry.sources.get(frame.part)
+	const workbook = frame.workbook ?? source?.embedded
 
 	if (sharesHome(deck, found)) {
 		if (source === undefined) return refused("notFound", `the chart ${frame.part} was not read`)
@@ -877,7 +944,7 @@ function baseVersion(deck: Deck, found: Found): HeldChart | Refused {
 			format: deck.format === "odp" ? "odp" : "pptx",
 			home: undefined,
 			workbookHome: undefined,
-			workbookKind: frame.workbook?.kind,
+			workbookKind: workbook?.kind,
 			rels: source.rels,
 			streams: source.streams,
 			original: source.workbook,
@@ -903,8 +970,8 @@ function baseVersion(deck: Deck, found: Found): HeldChart | Refused {
 	const made: ChartLineage = lineage ?? {
 		format: deck.format === "odp" ? "odp" : "pptx",
 		home,
-		workbookHome: frame.workbook?.kind === "odfTable" ? undefined : frame.workbook?.part,
-		workbookKind: frame.workbook?.kind,
+		workbookHome: workbook?.kind === "odfTable" ? undefined : workbook?.part,
+		workbookKind: workbook?.kind,
 		rels: source.rels,
 		streams: source.streams,
 		original: source.workbook,
@@ -1039,8 +1106,11 @@ function made(
 	base: HeldChart
 ): ApplyResult<ChartOp> {
 	const result = point(found, op, frameOf(version), base)
+	const registry = registryOf(deck)
 
-	registryOf(deck).made.set(op, version.name)
+	registry.made.set(op, version.name)
+	// The history holds the op: the cells read for it go now (a redo names the version it made).
+	registry.prepared.delete(op)
 
 	return result
 }
@@ -1059,7 +1129,8 @@ function edit(deck: Deck, op: Extract<ChartOp, { kind: "edit" }>): ApplyResult<C
 
 	if (isRefused(base)) return base
 
-	const bytes = edited(() => applyChartEdit(base.document, op.edit, hostOf(registryOf(deck).prepared.get(op)?.cells)))
+	const cells = registryOf(deck).prepared.get(op)?.cells
+	const bytes = edited(() => applyChartEdit(base.document, op.edit, hostOf(cells)))
 
 	if (isRefused(bytes)) return bytes
 
@@ -1067,7 +1138,21 @@ function edit(deck: Deck, op: Extract<ChartOp, { kind: "edit" }>): ApplyResult<C
 
 	if (isRefused(document)) return document
 
-	if (deck.format !== "odp") return made(deck, found, op, newVersion(deck, base.lineage, { document, bytes, ...workbookOf(base) }), base)
+	if (deck.format !== "odp") {
+		// The edit writes a reference without its cache: read from the workbook's cells, the other caches left alone.
+		const filled = cells === undefined ? undefined : refreshChartCaches(bytes, cells, { missing: true }, document)
+		const shown = filled?.changed === true ? parsed(filled.bytes) : document
+
+		if (isRefused(shown)) return shown
+
+		return made(
+			deck,
+			found,
+			op,
+			newVersion(deck, base.lineage, { document: shown, bytes: filled?.bytes ?? bytes, ...workbookOf(base) }),
+			base
+		)
+	}
 
 	if (base.object === undefined) return refused("unsupported", "a chart object that does not read")
 
@@ -1125,7 +1210,7 @@ function setWorkbook(deck: Deck, op: Extract<ChartOp, { kind: "setWorkbook" }>):
 	if (op.contentType !== XLSX_CONTENT_TYPE) return refused("unsupported", `a chart workbook of type ${op.contentType}`)
 	if (op.workbook.length === 0 || op.workbook.length > MAX_CHART_BYTES) return refused("tooLarge", "the chart's workbook")
 
-	const cells = registryOf(deck).prepared.get(op)?.cells
+	const { cells, before } = registryOf(deck).prepared.get(op) ?? {}
 
 	if (cells === undefined) return refused("malformed", "the chart's workbook was not read")
 
@@ -1147,12 +1232,12 @@ function setWorkbook(deck: Deck, op: Extract<ChartOp, { kind: "setWorkbook" }>):
 		)
 	}
 
-	const fitted = edited(() => fittedToData(base, cells))
+	const fitted = edited(() => fittedToData(base, cells, before))
 
 	if (isRefused(fitted)) return fitted
 
-	const refreshed = refreshChartCaches(fitted.bytes, cells, {}, fitted.document)
-	const document = refreshed.changed ? parsed(refreshed.bytes) : (fitted.document ?? parsed(fitted.bytes))
+	const refreshed = refreshChartCaches(fitted.bytes, cells, {}, fitted.document ?? base.document)
+	const document = refreshed.changed ? parsed(refreshed.bytes) : (fitted.document ?? base.document)
 
 	if (isRefused(document)) return document
 
@@ -1194,10 +1279,11 @@ interface Block {
 	// column of the sheet and a "column" a row (flip).
 	readonly rows: boolean
 	// The table's first row (the series' names, else their first value) and column (the categories, else the first
-	// series), and the series' first value row.
+	// series), and the series' first and last value rows.
 	readonly top: number
 	readonly left: number
 	readonly first: number
+	readonly last: number
 	readonly names: boolean
 	readonly categories: boolean
 	readonly series: number
@@ -1259,6 +1345,7 @@ function tableAlong(info: ChartInfo, cells: WorkbookCells, rows: boolean): Block
 				top: nameRange === undefined ? range.startRow : range.startRow - 1,
 				left,
 				first: range.startRow,
+				last: range.endRow,
 				names: nameRange !== undefined,
 				categories: categoryRange !== undefined,
 				series: plot.series.length
@@ -1283,47 +1370,207 @@ function tableAlong(info: ChartInfo, cells: WorkbookCells, rows: boolean): Block
 	return block
 }
 
-// The chart with its series made the table's columns (or rows) as the workbook now holds them (the table starting
-// where it did, ending at the sheet's last cell): points and series added or taken away, each series' references set
-// again. The chart as it was when it reads no such table.
-function fittedToData(
-	chart: { readonly document: XmlDocument; readonly bytes: Uint8Array },
-	cells: WorkbookCells
-): { readonly bytes: Uint8Array; readonly document?: XmlDocument } {
-	const info = readChartInfo(chart.document)
+// The rows (or columns) of a sheet as told apart between two cells of each: by the first value there (text as shown, a
+// number whole), undefined for a blank line.
+interface Lines {
+	// The sheet's last line, which may be blank between those cells.
+	readonly last: number
+	id(line: number): string | undefined
+	// The place of that value in its line.
+	start(line: number): number | undefined
+}
+
+function cellId(cell: ChartCell): string | undefined {
+	return cell.kind === "empty" ? undefined : cell.kind === "number" ? String(cell.number) : cell.text
+}
+
+function linesOf(sheet: ChartSheetCells, row: boolean, from: number, to: number): Lines {
+	const last = row ? sheet.lastRow : sheet.lastCol
+	const end = Math.min(to, row ? sheet.lastCol : sheet.lastRow)
+	const cell = (line: number, at: number): ChartCell => (row ? sheet.cell(line, at) : sheet.cell(at, line))
+	const start = (line: number): number | undefined => {
+		if (line <= last) for (let at = from; at <= end; at++) if (cell(line, at).kind !== "empty") return at
+
+		return undefined
+	}
+
+	return {
+		last,
+		start,
+		id(line) {
+			const at = start(line)
+
+			return at === undefined ? undefined : cellId(cell(line, at))
+		}
+	}
+}
+
+function lastFilled(lines: Lines): number {
+	let last = lines.last
+
+	while (last >= 0 && lines.id(last) === undefined) last--
+
+	return last
+}
+
+// How far the first line past a table that ended at `end` moved, as lines were inserted or taken away before it. The
+// lines must have grown or shrunk by as many: one reordered among them did not move the others. Found by its value, else
+// (a total without a label, its sum another one now) by where its value starts when the table's lines start elsewhere,
+// else by how far the table's last line moved.
+function shiftPast(end: number, now: Lines, was: Lines): number {
+	let past = end + 1
+
+	while (past <= was.last && was.id(past) === undefined) past++
+
+	const id = was.id(past)
+
+	if (id === undefined || now.id(past) === id) return 0
+
+	const grown = lastFilled(now) - lastFilled(was)
+	const from = Math.max(0, past + Math.min(grown, 0))
+	const to = Math.min(now.last, past + Math.max(grown, 0))
+
+	for (let line = from; line <= to; line++) if (now.id(line) === id && was.id(line) !== id) return line - past
+
+	const start = was.start(past)
+
+	if (start !== was.start(end))
+		for (let line = from; line <= to; line++)
+			if (now.start(line) === start && (line > end || was.start(line) !== start)) return line - past
+
+	const tail = was.id(end)
+
+	return tail !== undefined && now.id(end) !== tail && now.id(end + grown) === tail ? grown : 0
+}
+
+// Where the lines of a table that ended at `end` end now: where its last line moved with those past it (shiftPast),
+// then past it while the next line holds a value it did not hold before, up to the first blank or already filled one;
+// back to the last line still holding one when the last line lost its values; else where they did. Cells beside the
+// table that the chart did not read stay out of it.
+function linesEnd(first: number, end: number, now: Lines, was: Lines | undefined): number {
+	const tail = was?.id(end)
+	const shift = was === undefined ? 0 : shiftPast(end, now, was)
+	const follows = shift > 0 ? tail !== undefined && now.id(end + shift) === tail : now.id(end) !== tail
+	const start = follows ? Math.max(first, end + shift) : end
+	let last = start
+
+	while (now.id(last + 1) !== undefined && (last < end + shift || was?.id(last + 1 - shift) === undefined)) last++
+
+	if (last > start || now.id(last) !== undefined || (was !== undefined && tail === undefined)) return last
+
+	while (last > first && now.id(last) === undefined) last--
+
+	return last
+}
+
+interface ChartTable {
+	readonly block: Block
+	readonly plot: ChartInfo["plots"][number]
+	readonly sheet: ChartSheetCells
+	// The first and last series' columns.
+	readonly firstCol: number
+	readonly endCol: number
+}
+
+// The table of `cells` a chart reads whose size Edit Data may change; undefined when it reads none.
+function chartTable(document: XmlDocument, cells: WorkbookCells): ChartTable | undefined {
+	const info = readChartInfo(document)
+	const plot = info?.plots[0]
 	const block = info === null ? undefined : tableOf(info, cells)
 	const sheet = block === undefined ? null : cells.sheet(block.sheet)
-	const plot = info?.plots[0]
 
-	if (block === undefined || sheet === null || plot === undefined || !editableType(plot.type)) return { bytes: chart.bytes }
+	if (block === undefined || sheet === null || plot === undefined || !editableType(plot.type)) return undefined
 
-	const rows = block.rows
-	const lastRow = Math.max(rows ? sheet.lastCol : sheet.lastRow, block.first)
-	const lastCol = Math.max(rows ? sheet.lastRow : sheet.lastCol, block.categories ? block.left + 1 : block.left)
-	const range = flip({ startRow: block.top, startCol: block.left, endRow: lastRow, endCol: lastCol }, rows)
-	const source = chartSource(block.sheet, range, { byColumns: !rows, nameLine: block.names, categoryLine: block.categories }, plot.type)
+	const firstCol = block.categories ? block.left + 1 : block.left
+
+	return { block, plot, sheet, firstCol, endCol: firstCol + block.series - 1 }
+}
+
+interface TableEnd {
+	// The table's last value row and last series column now.
+	readonly lastRow: number
+	readonly lastCol: number
+}
+
+// A table's end as its sheet now holds it; undefined when it kept its size. `before`: the cells the chart had until
+// now. Without them (an embedded .xls, a workbook that does not read) the table counts as all its sheet held.
+function fittedTable(table: ChartTable, before: WorkbookCells | undefined): TableEnd | undefined {
+	const { block, plot, sheet, firstCol, endCol } = table
+	const was = before?.sheet(block.sheet) ?? undefined
+	const ends = (row: boolean, first: number, end: number, from: number, to: number): number =>
+		linesEnd(first, end, linesOf(sheet, row, from, to), was === undefined ? undefined : linesOf(was, row, from, to))
+	const lastRow = ends(!block.rows, block.first, block.last, block.left, endCol)
+	const lastCol = ends(block.rows, firstCol, endCol, block.top, block.last)
+	// A pie shows one series: a column added beside its table is none of it.
+	const fitted = { lastRow, lastCol: plot.type === "pie" || plot.type === "doughnut" ? Math.min(lastCol, endCol) : lastCol }
+
+	return fitted.lastRow === block.last && fitted.lastCol === endCol ? undefined : fitted
+}
+
+// Whether the chart's table may have another size than before: what is past its end is filled, its end is blank, or
+// its last row or column no longer is the one the chart cached. Only then the cells of before are worth reading.
+function mayResize(document: XmlDocument, cells: WorkbookCells): boolean {
+	const table = chartTable(document, cells)
+
+	if (table === undefined) return false
+	if (fittedTable(table, undefined) !== undefined) return true
+
+	const { block, plot, sheet, endCol } = table
+	const categories = plot.series[0]?.categories ?? null
+	const id = (row: number, col: number): string | undefined => cellId(block.rows ? sheet.cell(col, row) : sheet.cell(row, col))
+
+	return (
+		categories === null ||
+		!block.names ||
+		id(block.last, block.left) !== lastCachedValue(document, categories) ||
+		(id(block.top, endCol) ?? "") !== plot.series[block.series - 1]?.name
+	)
+}
+
+// The chart with its series made the table's columns (or rows) as the workbook now holds them (fittedTable): points
+// and series added or taken away, the references that changed set again. The chart as it was when its table kept its
+// size.
+function fittedToData(
+	chart: { readonly document: XmlDocument; readonly bytes: Uint8Array },
+	cells: WorkbookCells,
+	before: WorkbookCells | undefined
+): { readonly bytes: Uint8Array; readonly document?: XmlDocument } {
+	const table = chartTable(chart.document, cells)
+	const fitted = table === undefined ? undefined : fittedTable(table, before)
+
+	if (table === undefined || fitted === undefined) return { bytes: chart.bytes }
+
+	const { block, plot } = table
+	const { lastRow, lastCol } = fitted
+	const range = flip({ startRow: block.top, startCol: block.left, endRow: lastRow, endCol: lastCol }, block.rows)
+	// Every column a series, whatever the chart's type makes of a selection.
+	const source = chartSource(
+		block.sheet,
+		range,
+		{ byColumns: !block.rows, nameLine: block.names, categoryLine: block.categories },
+		"column"
+	)
+	const reference = (text: string | null): string | null => (text === null ? null : `=${text}`)
 	const edits: SheetChartEdit[] = []
 
-	for (let index = 0; index < source.series.length; index++) {
-		const line = source.series[index] as (typeof source.series)[number]
-		const reference = (text: string | null): string | null => (text === null ? null : `=${text}`)
+	for (const [index, line] of source.series.entries()) {
+		const series = plot.series[index]
 
-		if (index < plot.series.length)
-			edits.push({
-				kind: "series.set",
-				series: index,
-				id: (plot.series[index] as (typeof plot.series)[number]).idx,
-				values: `=${line.values}`,
-				...(block.categories ? { categories: reference(source.categories) } : {}),
-				...(block.names ? { name: reference(line.name) } : {})
-			})
-		else
+		if (series === undefined)
 			edits.push({
 				kind: "series.add",
 				plot: 0,
 				name: reference(line.name),
 				categories: reference(source.categories),
 				values: `=${line.values}`
+			})
+		else if (lastRow !== block.last)
+			edits.push({
+				kind: "series.set",
+				series: index,
+				id: series.idx,
+				values: `=${line.values}`,
+				...(block.categories ? { categories: reference(source.categories) } : {})
 			})
 	}
 
@@ -1687,6 +1934,7 @@ function objectWithData(base: HeldChart, cells: WorkbookCells): { readonly objec
 	if (isRefused(written)) return written
 
 	const table = rowsCells(written.rows, ODP_LOCAL_TABLE)
+	const previous = base.object
 
 	return edited(() => {
 		const reading = objectReading(written.object)
@@ -1694,7 +1942,9 @@ function objectWithData(base: HeldChart, cells: WorkbookCells): { readonly objec
 
 		if (reading === undefined || was === null) throw new ChartRefused("a chart object that does not read")
 
-		const fitted = fittedToData({ document: reading, bytes: reading.bytes }, table)
+		const rows = objectRows(previous)
+		const before = isRefused(rows) ? undefined : rowsCells(rows, ODP_LOCAL_TABLE)
+		const fitted = fittedToData({ document: reading, bytes: reading.bytes }, table, before)
 		const now = fitted.document === undefined ? was : readChartInfo(fitted.document)
 
 		if (now === null) throw new ChartRefused("a chart object that does not read")
@@ -1758,8 +2008,8 @@ export async function chartDataOf(
 		deck.format === "odp"
 			? (held?.object ?? read?.object) !== undefined
 			: held === undefined
-				? frame.workbook !== undefined && frame.workbook.kind !== "odfTable"
-				: held.workbook !== undefined || held.lineage.workbookHome !== undefined
+				? read?.embedded !== undefined
+				: versionWorkbook(held) !== undefined || held.lineage.workbookHome !== undefined
 
 	if (document === undefined) return { info: null, data: false }
 
@@ -1802,9 +2052,9 @@ async function originalWorkbook(
 	if (lineage.original !== undefined || home === undefined || registryOf(deck).workbookHolds.has(home)) return lineage.original
 	if (kind !== "xlsx" && kind !== "xls") return undefined
 
-	const bytes = await readEntry(source, home, slicing)
+	const bytes = await readWorkbook(source, home, slicing)
 
-	if (bytes !== undefined) lineage.original = { bytes, contentType: workbookType(kind), kind }
+	if (bytes !== undefined) lineage.original = { bytes, contentType: workbookType(kind, home), kind }
 
 	return lineage.original
 }

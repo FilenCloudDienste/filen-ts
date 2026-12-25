@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest"
 import { drawingTheme } from "../core/drawingml/color"
 import { presentationChartObject } from "../core/odp/write/chartObject"
 import {
+	chartEditOp,
 	chartWorkbookOp,
 	insertChartOp,
 	sampleChartCells,
@@ -12,10 +13,12 @@ import {
 	type ChartCell
 } from "../core/presentation/edit/commands/chart"
 import { heldChart, workbookCells, type Cell } from "../core/presentation/edit/apply/chart"
+import { importSlidesOp } from "../core/presentation/edit/clip"
 import type { ShapeNode, ShapeRef, SlideNode, SlideRef } from "../core/presentation/model"
 import { cellsWorkbookXlsx, textWorkbookXlsx } from "../core/xlsx/convert/text"
 import { parseXml } from "../core/xml/index"
 import { chartData } from "../dom/presentation/engine/chart"
+import { clipSlides } from "../dom/presentation/engine/clip"
 import { viewCapability } from "../dom/presentation/engine/view"
 import { CORPUS_DIR } from "./corpusDir"
 import { odpBytes } from "./odpFixtures"
@@ -154,6 +157,251 @@ describe("ODP Edit Data fits the chart to its table", () => {
 
 			expect(await seriesValues(again.d, again.target)).toEqual(await seriesValues(d, target))
 		})
+})
+
+describe("Edit Data leaves what the chart did not read out of it", () => {
+	const B_TO_D = ["Sheet1!$B$2:$B$5", "Sheet1!$C$2:$C$5", "Sheet1!$D$2:$D$5"]
+
+	// A pptx whose chart reads A1:D5 of a workbook holding `rows` (the chart part through `patch`).
+	async function deckOver(
+		rows: readonly (readonly Cell[])[],
+		patch: (chart: string) => string = chart => chart
+	): Promise<{ readonly d: Drive; readonly target: ShapeRef }> {
+		const { d } = await inserted("pptx")
+		const files = unzipSync(d.drive.files.get(d.drive.current) as Uint8Array)
+		const embedded = Object.keys(files).find(name => name.startsWith("ppt/embeddings/")) as string
+
+		files[embedded] = (await workbook(rows)).slice()
+		files["ppt/charts/chart1.xml"] = strToU8(patch(strFromU8(files["ppt/charts/chart1.xml"] as Uint8Array)))
+
+		return reopened(zipSync(files), "pptx")
+	}
+
+	// `rows` with the number at B2 changed.
+	function changed(rows: readonly (readonly Cell[])[]): Cell[][] {
+		return rows.map((row, r) => row.map((cell, c) => (r === 1 && c === 1 ? 43 : cell)))
+	}
+
+	// The first number the first series caches.
+	function firstValue(d: Drive, target: ShapeRef): string | undefined {
+		const frame = chartShape(d, target.slide).frame as { readonly part: string }
+		const chart = new TextDecoder().decode(heldChart(d.session.deck, frame.part)?.document.bytes)
+
+		return /<c:val>.*?<c:v>([^<]*)<\/c:v>/su.exec(chart)?.[1]
+	}
+
+	const beside: readonly (readonly [string, Cell[][]])[] = [
+		["a column beside the table", CELLS.map((row, r) => [...row, r === 0 ? "Notes" : r])],
+		["a totals row under the table", [...CELLS, ["Total", 14.8, 11.4, 12]]],
+		["a hint text below the table", [...CELLS, [], [], ["To resize the chart data range, drag its corner."]]]
+	]
+
+	for (const [what, rows] of beside)
+		it(`${what} stays out of the chart`, async () => {
+			const { d, target } = await deckOver(rows)
+
+			expect(await d.command(chartWorkbookOp(target, await workbook(changed(rows))))).toMatchObject({ ok: true })
+			expect(await seriesValues(d, target)).toEqual(B_TO_D)
+			expect(firstValue(d, target)).toBe("43")
+
+			const again = await reopened(await saved(d), "pptx")
+
+			expect(await seriesValues(again.d, again.target)).toEqual(B_TO_D)
+		})
+
+	it("a row added above a hint text is a point; the hint is not", async () => {
+		const hint = ["To resize the chart data range, drag its corner."]
+		const { d, target } = await deckOver([...CELLS, [], [], hint])
+
+		expect(await d.command(chartWorkbookOp(target, await workbook([...CELLS, ["E", 1, 2, 3], [], hint])))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(["Sheet1!$B$2:$B$6", "Sheet1!$C$2:$C$6", "Sheet1!$D$2:$D$6"])
+	})
+
+	it("a row taken away beside notes is no point any more", async () => {
+		const notes = (rows: readonly (readonly Cell[])[]): Cell[][] =>
+			Array.from({ length: 8 }, (_, r) => [...(rows[r] ?? [null, null, null, null]), null, `Note ${String(r)}`])
+		const { d, target } = await deckOver(notes(CELLS))
+
+		expect(await d.command(chartWorkbookOp(target, await workbook(notes(CELLS.slice(0, 4)))))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(["Sheet1!$B$2:$B$4", "Sheet1!$C$2:$C$4", "Sheet1!$D$2:$D$4"])
+	})
+
+	// `rows` with `count` rows taken away at `index` and `added` in their place.
+	const spliced = (rows: readonly (readonly Cell[])[], index: number, count: number, ...added: Cell[][]): Cell[][] => [
+		...rows.slice(0, index).map(row => [...row]),
+		...added,
+		...rows.slice(index + count).map(row => [...row])
+	]
+	const upTo = (row: number): string[] => ["B", "C", "D"].map(col => `Sheet1!$${col}$2:$${col}$${String(row)}`)
+	const TOTAL: Cell[] = ["Total", 14.8, 11.4, 12]
+	const totalled = [...CELLS, TOTAL]
+	const hinted = [...CELLS, [], ["To resize the chart data range, drag its corner."]]
+	// A total without a label: its sum tells it, and changes with the rows above it.
+	const sum = (...values: number[]): Cell[] => [null, ...values]
+	const summed = [...CELLS, sum(14.8, 11.4, 12)]
+	const E: Cell[] = ["E", 1, 2, 3]
+	const F: Cell[] = ["F", 4, 5, 6]
+	const G: Cell[] = ["G", 7, 8, 9]
+	const moved: readonly (readonly [string, Cell[][], Cell[][], number])[] = [
+		["a row inserted inside a table over a total", totalled, spliced(totalled, 4, 0, E), 6],
+		["two rows inserted, the total summed again", totalled, [...spliced(CELLS, 2, 0, E, F), ["Total", 19.8, 18.4, 21]], 7],
+		["the total moved down, a row typed above it", totalled, spliced(totalled, 5, 0, E), 6],
+		["a row added above the total, an average under it", totalled, [...spliced(totalled, 5, 0, E), ["Average", 3, 3, 3]], 6],
+		["a blank row inserted above the total", totalled, spliced(totalled, 5, 0, []), 5],
+		["a blank row inserted inside the table", totalled, spliced(totalled, 4, 0, []), 6],
+		["a row taken away above the total", totalled, spliced(totalled, 3, 1), 4],
+		["the last row taken away above the total", totalled, spliced(totalled, 4, 1), 4],
+		["two rows inserted above a hint", hinted, spliced(hinted, 3, 0, E, F), 7],
+		["two rows taken away above a hint", hinted, spliced(hinted, 2, 2), 3],
+		["the blank row above a hint taken away", hinted, spliced(hinted, 5, 1), 5],
+		["the last category renamed", totalled, spliced(totalled, 4, 1, ["Z", 4.5, 2.8, 5]), 5],
+		["the rows below the ones the chart reads sorted", [...CELLS, E, F, G], [...CELLS, G, F, E], 5],
+		["a row inserted above a total without a label", summed, [...spliced(CELLS, 2, 0, E), sum(15.8, 13.4, 15)], 6],
+		["a row inserted above the last one and such a total", summed, [...spliced(CELLS, 4, 0, E), sum(15.8, 13.4, 15)], 6],
+		["a row added between the last one and such a total", summed, [...CELLS, E, sum(15.8, 13.4, 15)], 6],
+		["a row taken away above such a total", summed, [...spliced(CELLS, 3, 1), sum(12.3, 7, 9)], 4],
+		["the last row taken away above such a total", summed, [...spliced(CELLS, 4, 1), sum(10.3, 8.6, 7)], 4],
+		["a row taken away above two such lines", [...summed, sum(3.7, 2.85, 3)], [...spliced(CELLS, 3, 1), sum(9, 8, 7), sum(3, 2, 1)], 4],
+		["such a total summed again, a note under it", summed, [...CELLS, sum(43, 11.4, 12), ["Note"]], 5],
+		["a row inserted, the total named anew", totalled, [...spliced(CELLS, 3, 0, E), ["Sum", 15.8, 13.4, 15]], 6],
+		["a row taken away, the total named anew", totalled, [...spliced(CELLS, 2, 1), ["Sum", 12.3, 7, 9]], 4]
+	]
+
+	for (const [what, rows, now, last] of moved)
+		it(`${what}: the chart ends where its table does`, async () => {
+			const { d, target } = await deckOver(rows)
+
+			expect(await d.command(chartWorkbookOp(target, await workbook(now)))).toMatchObject({ ok: true })
+			expect(await seriesValues(d, target)).toEqual(upTo(last))
+		})
+
+	it("a chart without categories keeps its last point as a row is inserted above a total", async () => {
+		const values = (rows: readonly (readonly Cell[])[]): Cell[][] => rows.map(row => [null, ...row.slice(1)])
+		const { d, target } = await deckOver(values(summed), chart => chart.replace(/<c:cat>.*?<\/c:cat>/gsu, ""))
+
+		expect(
+			await d.command(chartWorkbookOp(target, await workbook(values([...spliced(CELLS, 2, 0, E), sum(15.8, 13.4, 15)]))))
+		).toMatchObject({
+			ok: true
+		})
+		expect(await seriesValues(d, target)).toEqual(upTo(6))
+	})
+
+	it("odp: the chart ends where its table does as rows come and go above a total", async () => {
+		const { d, target } = await inserted("odp")
+		const steps: readonly (readonly [Cell[][], number])[] = [
+			[[...CELLS, [], TOTAL], 5],
+			[totalled, 5],
+			[spliced(totalled, 4, 0, E), 6],
+			[spliced(totalled, 3, 1), 4]
+		]
+
+		for (const [rows, last] of steps) {
+			expect(await d.command(chartWorkbookOp(target, await workbook(rows)))).toMatchObject({ ok: true })
+			expect(await seriesValues(d, target)).toEqual(upTo(last).map(range => range.replace("Sheet1", "'local-table'")))
+		}
+	})
+
+	it("a column inserted, then taken away, beside a series removed from the chart", async () => {
+		const { d, target } = await inserted("pptx")
+		const wider = CELLS.map((row, r) => [...row.slice(0, 2), r === 0 ? "New" : r, ...row.slice(2)])
+
+		expect(await d.command(chartEditOp(target, { kind: "series.remove", series: 2, id: 2 }))).toMatchObject({ ok: true })
+		expect(await d.command(chartWorkbookOp(target, await workbook(wider)))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(B_TO_D)
+		expect(await d.command(chartWorkbookOp(target, await workbook(CELLS)))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(B_TO_D.slice(0, 2))
+	})
+
+	it("formatted cells without a value are no data", async () => {
+		const { d, target } = await deckOver(CELLS)
+		const files = unzipSync(await workbook(changed(CELLS)))
+		const sheet = Object.keys(files).find(name => name.startsWith("xl/worksheets/")) as string
+
+		files[sheet] = strToU8(
+			strFromU8(files[sheet] as Uint8Array).replace(
+				"</sheetData>",
+				'<row r="6"><c r="A6" s="0"/></row><row r="9"><c r="F9" s="0"/></row></sheetData>'
+			)
+		)
+
+		expect(await d.command(chartWorkbookOp(target, zipSync(files)))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(B_TO_D)
+		expect(firstValue(d, target)).toBe("43")
+	})
+
+	it("a series removed from the chart stays removed, before and after a save", async () => {
+		const { d, target } = await inserted("pptx")
+
+		expect(await d.command(chartEditOp(target, { kind: "series.remove", series: 2, id: 2 }))).toMatchObject({ ok: true })
+		expect(await d.command(chartWorkbookOp(target, await workbook(changed(CELLS))))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(B_TO_D.slice(0, 2))
+
+		const again = await reopened(await saved(d), "pptx")
+
+		expect(await again.d.command(chartWorkbookOp(again.target, await workbook(CELLS)))).toMatchObject({ ok: true })
+		expect(await seriesValues(again.d, again.target)).toEqual(B_TO_D.slice(0, 2))
+	})
+
+	it("a pie keeps the series its workbook never held", async () => {
+		const pie = (chart: string): string =>
+			chart
+				.replace(/<c:barChart>.*?(<c:ser>.*<\/c:ser>).*?<\/c:barChart>/su, "<c:pieChart>$1</c:pieChart>")
+				.replace(/<c:invertIfNegative [^>]*>/gu, "")
+				.replace(/<c:(cat|val)Ax>.*?<\/c:\1Ax>/gsu, "")
+		const rows = CELLS.map(row => row.slice(0, 2))
+		const { d, target } = await deckOver(rows, pie)
+
+		expect((await chartData(d.context, target)).info?.plots[0]?.type).toBe("pie")
+		expect(await d.command(chartWorkbookOp(target, await workbook(changed(rows))))).toMatchObject({ ok: true })
+		expect(await seriesValues(d, target)).toEqual(B_TO_D)
+	})
+
+	it("an unchanged workbook leaves the chart part as it is, a range ending in blank rows included", async () => {
+		const { d, target } = await deckOver(CELLS, chart =>
+			chart.replaceAll("$5<", "$9<").replaceAll('<c:ptCount val="4"/>', '<c:ptCount val="8"/>')
+		)
+		const before = unzipSync(d.drive.files.get(d.drive.current) as Uint8Array)["ppt/charts/chart1.xml"]
+		const data = await chartData(d.context, target, { workbook: true })
+
+		expect(await d.command(chartWorkbookOp(target, data.workbook?.bytes as Uint8Array))).toMatchObject({ ok: true })
+		expect(unzipSync(await saved(d))["ppt/charts/chart1.xml"]).toEqual(before)
+	})
+
+	it("odp: a column beside the chart's own table stays out of it, a row added is read", async () => {
+		const { d } = await inserted("odp")
+		const bytes = unzipSync(d.drive.files.get(d.drive.current) as Uint8Array)
+		const name = Object.keys(bytes).find(each => /^Object \d+\/content\.xml$/u.test(each)) as string
+		const notes = CELLS.map((row, r) => [...row, r === 0 ? "Notes" : r])
+
+		// The object's table with a fifth column no series reads.
+		let row = 0
+
+		bytes[name] = strToU8(
+			strFromU8(bytes[name] as Uint8Array).replace(
+				/<\/table:table-row>/gu,
+				() =>
+					`${row++ === 0 ? '<table:table-cell office:value-type="string"><text:p>Notes</text:p></table:table-cell>' : `<table:table-cell office:value-type="float" office:value="${String(row - 1)}"><text:p>${String(row - 1)}</text:p></table:table-cell>`}</table:table-row>`
+			)
+		)
+
+		const again = await reopened(zipSync(bytes), "odp")
+
+		expect(await again.d.command(chartWorkbookOp(again.target, await workbook(changed(notes))))).toMatchObject({ ok: true })
+		expect(await seriesValues(again.d, again.target)).toEqual([
+			"'local-table'!$B$2:$B$5",
+			"'local-table'!$C$2:$C$5",
+			"'local-table'!$D$2:$D$5"
+		])
+		expect(await again.d.command(chartWorkbookOp(again.target, await workbook([...changed(notes), ["E", 1, 2, 3, 4]])))).toMatchObject({
+			ok: true
+		})
+		expect(ranges(objectOf(await saved(again.d)))).toEqual([
+			"'local-table'.B2:'local-table'.B6",
+			"'local-table'.C2:'local-table'.C6",
+			"'local-table'.D2:'local-table'.D6"
+		])
+	})
 })
 
 describe("Edit Data keeps numbers exact and in their formats", () => {
@@ -449,5 +697,88 @@ describe("an embedded .xls through Edit Data, undo and redo across saves", () =>
 
 		expect(parts(again)).toEqual([xls, "charts/chart1.xml"])
 		same(again)
+	})
+})
+
+describe("Edit Data of a chart on a slide pasted from another deck", () => {
+	const ROWS = [...CELLS, ["E", 13, 14, 15]]
+
+	// What the file at `bytes` holds of the chart on its slide `at`: its first series' cells, and those of its workbook.
+	async function fileData(bytes: Uint8Array, at: number): Promise<{ readonly values: unknown; readonly last: unknown }> {
+		const d = await driveSession(bytes, "pptx")
+		const slide = d.session.deck.slides[at] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+
+		const data = await chartData(d.context, { slide, id: chartShape(d, slide).id }, { workbook: true })
+		const cells = await workbookCells(data.workbook?.bytes as Uint8Array)
+
+		if ("kind" in cells) throw new Error(cells.reason)
+
+		return { values: data.info?.plots[0]?.series[0]?.values, last: cells.sheet(cells.sheets[0] as string)?.cell(5, 1).number }
+	}
+
+	it.each([1, 2])("opens it before the first save and after, and saves it: pasted %i times", async times => {
+		const from = await inserted("pptx")
+		const made = await clipSlides(from.d.context, [from.target.slide])
+
+		if (!made.ok) throw new Error(made.refusal)
+
+		const d = await driveSession(blank("pptx"), "pptx")
+
+		for (let k = 0; k < times; k++) {
+			const op = importSlidesOp(made.slides, d.session.deck.slides, 0)
+
+			if (typeof op === "string") throw new Error(op)
+
+			expect(await d.command(op)).toMatchObject({ ok: true })
+		}
+
+		const targets = d.session.deck.slides.slice(1).map(slide => ({ slide, id: chartShape(d, slide).id }))
+		const first = targets[0] as ShapeRef
+		const last = targets.at(-1) as ShapeRef
+		const offered = () => Promise.all(targets.map(async target => (await chartData(d.context, target)).data))
+
+		expect(await offered()).toEqual(targets.map(() => true))
+		expect(await d.command(chartEditOp(first, { kind: "title", text: "Title" }))).toMatchObject({ ok: true })
+		expect(await offered()).toEqual(targets.map(() => true))
+		await saved(d)
+		expect(await offered()).toEqual(targets.map(() => true))
+
+		// Changed after the save, undone past one, and changed again while the one before stays saved.
+		expect(await d.command(chartWorkbookOp(last, await workbook(ROWS)))).toMatchObject({ ok: true })
+
+		const edited = { values: "Sheet1!$B$2:$B$6", last: 13 }
+		const plain = { values: "Sheet1!$B$2:$B$5", last: Number.NaN }
+
+		expect(await fileData(await saved(d), times)).toEqual(edited)
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await fileData(await saved(d), times)).toEqual(plain)
+		expect(await d.redo()).toMatchObject({ ok: true })
+		expect(await fileData(await saved(d), times)).toEqual(edited)
+		if (times > 1) expect(await fileData(d.drive.files.get(d.drive.current) as Uint8Array, 1)).toEqual(plain)
+	})
+
+	it("changed before the first save, it is written with the slide", async () => {
+		const from = await inserted("pptx")
+		const made = await clipSlides(from.d.context, [from.target.slide])
+
+		if (!made.ok) throw new Error(made.refusal)
+
+		const d = await driveSession(blank("pptx"), "pptx")
+		const op = importSlidesOp(made.slides, d.session.deck.slides, 0)
+
+		if (typeof op === "string") throw new Error(op)
+
+		expect(await d.command(op)).toMatchObject({ ok: true })
+
+		const slide = d.session.deck.slides[1] as SlideRef
+
+		expect(await d.command(chartWorkbookOp({ slide, id: chartShape(d, slide).id }, await workbook(ROWS)))).toMatchObject({ ok: true })
+
+		const bytes = await saved(d)
+
+		expect(await fileData(bytes, 1)).toEqual({ values: "Sheet1!$B$2:$B$6", last: 13 })
+		expect(Object.keys(unzipSync(bytes)).filter(name => name.startsWith("ppt/embeddings/"))).toHaveLength(1)
 	})
 })
