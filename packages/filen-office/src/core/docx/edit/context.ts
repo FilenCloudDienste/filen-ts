@@ -50,8 +50,8 @@ export interface DocxEditContext {
 	// Protection set or stopped since (edit/protection.ts setDocumentProtection); undefined: as opened.
 	protectionChange?: DocxProtectionChange | undefined
 	// What the save writes the document back as when not WordprocessingML: an OpenDocument text has no form for
-	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions); an RTF file keeps the
-	// definitions of the styles it has (handlers/styles.ts definitionKept).
+	// some settings (edit/protection.ts protectionAvailable, commands/notes.ts notePositions, commands/formatting.ts
+	// paragraphBorderSides); an RTF file keeps the definitions of the styles it has (handlers/styles.ts definitionKept).
 	readonly format?: "odt" | "rtf"
 	// The file's name as the host shows it (what FILENAME fields show); undefined when the host gave none.
 	fileName?: string | undefined

@@ -1,9 +1,10 @@
-import type {
-	DocxEditorCommand,
-	DocxParagraphBorder,
-	DocxParagraphBorderSide,
-	DocxParagraphBordersValue,
-	DocxValuesSnapshot
+import {
+	DOCX_PARAGRAPH_BORDER_SIDES,
+	type DocxEditorCommand,
+	type DocxParagraphBorder,
+	type DocxParagraphBorderSide,
+	type DocxParagraphBordersValue,
+	type DocxValuesSnapshot
 } from "@filen/office/core/docx/edit"
 import type { PreviewKey } from "@/lib/i18n"
 
@@ -13,9 +14,12 @@ import type { PreviewKey } from "@/lib/i18n"
 
 export type DocxBordersPreset = DocxParagraphBorderSide | "none" | "all" | "outside"
 
-const SIDE_PRESETS: readonly DocxParagraphBorderSide[] = ["bottom", "top", "start", "end", "between"]
+interface BordersPreset {
+	readonly preset: DocxBordersPreset
+	readonly label: PreviewKey
+}
 
-export const BORDER_PRESETS: readonly { readonly preset: DocxBordersPreset; readonly label: PreviewKey }[] = [
+const BORDER_PRESETS: readonly BordersPreset[] = [
 	{ preset: "bottom", label: "previewDocxBorderBottom" },
 	{ preset: "top", label: "previewDocxBorderTop" },
 	{ preset: "start", label: "previewDocxBorderStart" },
@@ -44,13 +48,25 @@ export function isSide(preset: DocxBordersPreset): preset is DocxParagraphBorder
 	return preset !== "none" && preset !== "all" && preset !== "outside"
 }
 
-// The command a preset runs: a side's item switches that side off where every paragraph has it, else on.
-export function bordersCommand(preset: DocxBordersPreset, shown: DocxParagraphBordersValue | undefined): DocxEditorCommand {
+// The menu's items: a side's only where the document's format holds a border there.
+export function bordersPresets(held: readonly DocxParagraphBorderSide[] = DOCX_PARAGRAPH_BORDER_SIDES): readonly BordersPreset[] {
+	return BORDER_PRESETS.filter(({ preset }) => !isSide(preset) || held.includes(preset))
+}
+
+// The command a preset runs: a side's item switches that side off where every paragraph has it, else on. All sets
+// every side the document's format holds (`held`), none takes every one away.
+export function bordersCommand(
+	preset: DocxBordersPreset,
+	shown: DocxParagraphBordersValue | undefined,
+	held: readonly DocxParagraphBorderSide[] = DOCX_PARAGRAPH_BORDER_SIDES
+): DocxEditorCommand {
 	const sides: readonly DocxParagraphBorderSide[] = isSide(preset)
 		? [preset]
 		: preset === "outside"
 			? ["top", "start", "bottom", "end"]
-			: SIDE_PRESETS
+			: preset === "all"
+				? held
+				: DOCX_PARAGRAPH_BORDER_SIDES
 	const off = preset === "none" || (isSide(preset) && shown?.[preset] === true)
 
 	return { type: "paragraph.borders", ...Object.fromEntries(sides.map(side => [side, off ? null : defaultBorder(side)])) }

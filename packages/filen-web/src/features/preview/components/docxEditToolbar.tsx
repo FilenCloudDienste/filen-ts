@@ -46,6 +46,7 @@ import {
 	type DocxEditorCommandInfo,
 	type DocxEditorSnapshot,
 	type DocxFontChoice,
+	type DocxParagraphBorderSide,
 	type DocxSectionBreak,
 	type LockReason
 } from "@filen/office/core/docx/edit"
@@ -222,6 +223,8 @@ export interface DocxEditToolbarProps {
 	review?: ReviewView | undefined
 	// Restrict Editing, Stop Protection and Lock Tracking (undefined: not offered).
 	protection?: DocxProtectionControls | undefined
+	// The sides the document's format holds a paragraph border at (undefined: every one).
+	paragraphBorderSides?: readonly DocxParagraphBorderSide[] | undefined
 	// The section breaks the document's format holds (undefined: every kind).
 	sectionBreaks?: readonly DocxSectionBreak[] | undefined
 	// Whether it holds what a command makes (undefined: everything), for the Table tab's choices.
@@ -982,6 +985,7 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 							{BORDERS ? (
 								<DocxBordersMenu
 									values={snapshot?.values}
+									sides={props.paragraphBorderSides}
 									disabled={commandOff("paragraph.borders")}
 									execute={execute}
 								/>

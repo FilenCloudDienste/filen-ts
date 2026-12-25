@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { NO_VALUES } from "@filen/office/core/docx/edit"
-import { bordersCommand, bordersShown } from "@/features/preview/components/docxParagraphBorders.logic"
+import { NO_VALUES, type DocxParagraphBorderSide } from "@filen/office/core/docx/edit"
+import { bordersCommand, bordersPresets, bordersShown } from "@/features/preview/components/docxParagraphBorders.logic"
 
 const NONE = { top: false, start: false, bottom: false, end: false, between: false }
 const LINE = { style: "single", size: 4, color: "auto", space: 1 }
@@ -33,6 +33,16 @@ describe("paragraph borders menu", () => {
 			end: null,
 			between: null
 		})
+	})
+
+	it("leaves the line between out where the document's format holds none", () => {
+		const outer: readonly DocxParagraphBorderSide[] = ["top", "start", "bottom", "end"]
+
+		expect(bordersPresets(undefined).map(({ preset }) => preset)).toContain("between")
+		expect(bordersPresets(outer).map(({ preset }) => preset)).toEqual(["bottom", "top", "start", "end", "none", "all", "outside"])
+		expect(bordersCommand("all", NONE, outer)).toEqual({ type: "paragraph.borders", bottom: LINE, top: LINE, start: SIDE, end: SIDE })
+		// None still takes one away (pasted from a document that holds it).
+		expect(bordersCommand("none", NONE, outer)).toEqual(bordersCommand("none", NONE))
 	})
 
 	it("reads the shown sides only while the paragraphs agree", () => {

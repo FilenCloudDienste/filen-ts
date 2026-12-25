@@ -24,6 +24,7 @@ import {
 	MAX_TAB_STOPS,
 	DOCX_PARAGRAPH_BORDER_SIDES,
 	PARAGRAPH_FLOW_FLAGS,
+	paragraphBorderSides,
 	type DocxFontFlag,
 	type DocxHighlightColor,
 	type DocxTextColor,
@@ -1334,9 +1335,11 @@ function sameBorders(a: ParagraphBordersProps, b: ParagraphBordersProps): boolea
 	return BORDER_SIDES.every(side => sameBorder(a[side], b[side]))
 }
 
-// paragraph.borders: each side given gets its border, or none (a side the styles give is switched off).
+// paragraph.borders: each side given gets its border, or none (a side the styles give is switched off). One the
+// document's format does not hold gets no border, nor a nil one: it is only taken away.
 function borders(context: StoryCommandContext, command: Cmd<"paragraph.borders">): Transaction | null {
 	const formats = context.session.formats
+	const held = paragraphBorderSides(context.context)
 	const changes = new AttrChanges()
 
 	for (const at of selectedParagraphs(context.state)) {
@@ -1347,11 +1350,11 @@ function borders(context: StoryCommandContext, command: Cmd<"paragraph.borders">
 		for (const side of DOCX_PARAGRAPH_BORDER_SIDES) {
 			const wanted = command[side]
 
-			if (wanted === undefined) continue
+			if (wanted === undefined || (wanted !== null && !held.includes(side))) continue
 
 			if (wanted !== null) {
 				own[side] = Object.freeze({ style: wanted.style, size: wanted.size, space: wanted.space, val: wanted.color })
-			} else if (at.cell || inherited?.[side] !== undefined) {
+			} else if (held.includes(side) && (at.cell || inherited?.[side] !== undefined)) {
 				own[side] = NIL_BORDER
 			} else {
 				delete own[side]

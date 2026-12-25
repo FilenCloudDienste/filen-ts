@@ -12,7 +12,15 @@ import {
 	type DocxNotePosition,
 	type DocxNoteRestart
 } from "../edit/commands/notes"
-import { DOCX_BORDER_STYLES, MAX_BORDER_SIZE, MAX_BORDER_SPACE, MIN_BORDER_SIZE, type DocxBorderStyle } from "../edit/commands/formatting"
+import {
+	DOCX_BORDER_STYLES,
+	MAX_BORDER_SIZE,
+	MAX_BORDER_SPACE,
+	MIN_BORDER_SIZE,
+	paragraphBorderSides,
+	type DocxBorderStyle,
+	type DocxParagraphBorderSide
+} from "../edit/commands/formatting"
 import {
 	DOCX_PAGE_BORDER_SIDES,
 	DOCX_PAGE_NUMBER_FORMATS,
@@ -73,6 +81,12 @@ export function noteRestartsOf(editor: PagedEditor, kind: DocxNoteKind): readonl
 // OpenDocument text, which numbers notes document-wide (its "section" scope is the whole document's).
 export function noteSectionScopeOf(editor: PagedEditor): boolean {
 	return editor.body.session.context.format !== "odt"
+}
+
+// The sides paragraph.borders sets in `editor`'s document (no border between paragraphs in one saved back as an
+// OpenDocument text): what the Borders menu offers.
+export function paragraphBorderSidesOf(editor: PagedEditor): readonly DocxParagraphBorderSide[] {
+	return paragraphBorderSides(editor.body.session.context)
 }
 
 // Every setting of Word's Page Setup dialog, in twips.

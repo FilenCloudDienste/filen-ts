@@ -131,6 +131,20 @@ describe("DocxEditToolbar", () => {
 		expect(screen.getByRole("button", { name: "Copy" }).hasAttribute("disabled")).toBe(false)
 	})
 
+	it("offers the paragraph borders the document's format holds", async () => {
+		renderRibbon()
+		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
+		expect(await screen.findByRole("menuitemcheckbox", { name: "Inside horizontal border" })).toBeTruthy()
+		cleanup()
+
+		const { execute } = renderRibbon({ paragraphBorderSides: ["top", "start", "bottom", "end"] })
+
+		fireEvent.click(screen.getByRole("button", { name: "Borders" }))
+		fireEvent.click(await screen.findByRole("menuitem", { name: "All borders" }))
+		expect(screen.queryByRole("menuitemcheckbox", { name: "Inside horizontal border" })).toBeNull()
+		expect(Object.keys(execute.mock.lastCall?.[0] as object).sort()).toEqual(["bottom", "end", "start", "top", "type"])
+	})
+
 	it("pastes the clipboard as it is or its text only, cuts and copies, with their shortcuts", async () => {
 		const { clipboard } = renderRibbon()
 

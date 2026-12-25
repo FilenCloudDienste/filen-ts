@@ -1,3 +1,4 @@
+import type { DocxEditContext } from "../context"
 import {
 	MAX_TWIPS,
 	boolArg,
@@ -132,6 +133,14 @@ export interface DocxParagraphBorder {
 export const DOCX_PARAGRAPH_BORDER_SIDES = ["top", "start", "bottom", "end", "between"] as const
 
 export type DocxParagraphBorderSide = (typeof DOCX_PARAGRAPH_BORDER_SIDES)[number]
+
+// Saved back as an OpenDocument text, paragraphs have no border between them (ODF has no property for it).
+const ODT_PARAGRAPH_BORDER_SIDES: readonly DocxParagraphBorderSide[] = ["top", "start", "bottom", "end"]
+
+// The sides of a paragraph that may have a border in the document `context` edits (paragraph.borders sets no other).
+export function paragraphBorderSides(context: DocxEditContext): readonly DocxParagraphBorderSide[] {
+	return context.format === "odt" ? ODT_PARAGRAPH_BORDER_SIDES : DOCX_PARAGRAPH_BORDER_SIDES
+}
 
 export const MIN_BORDER_SIZE = 2
 export const MAX_BORDER_SIZE = 48

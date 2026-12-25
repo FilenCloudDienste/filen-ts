@@ -1,10 +1,10 @@
 import { useTranslation } from "react-i18next"
 import { PaintBucketIcon, SquareDashedIcon } from "lucide-react"
-import type { DocxEditorCommand, DocxValuesSnapshot } from "@filen/office/core/docx/edit"
+import type { DocxEditorCommand, DocxParagraphBorderSide, DocxValuesSnapshot } from "@filen/office/core/docx/edit"
 import { STANDARD_SWATCHES, single, type DocxSwatch } from "@/features/preview/components/docxEditor.logic"
 import { DocxColorButton, DocxColorGrid } from "@/features/preview/components/docxFormatControls"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
-import { BORDER_PRESETS, bordersCommand, bordersShown, isSide } from "@/features/preview/components/docxParagraphBorders.logic"
+import { bordersCommand, bordersPresets, bordersShown, isSide } from "@/features/preview/components/docxParagraphBorders.logic"
 import { RibbonMenuTrigger } from "@/features/office/components/ribbon/ribbonControls"
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
 
@@ -13,10 +13,13 @@ import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMe
 
 export function DocxBordersMenu({
 	values,
+	sides,
 	disabled,
 	execute
 }: {
 	values: DocxValuesSnapshot | undefined
+	// The sides the document's format holds a border at (undefined: every one).
+	sides: readonly DocxParagraphBorderSide[] | undefined
 	disabled: boolean
 	execute: (command: DocxEditorCommand) => void
 }) {
@@ -35,9 +38,9 @@ export function DocxBordersMenu({
 				finalFocus={focus.finalFocus}
 				data-preview-surface
 			>
-				{BORDER_PRESETS.map(({ preset, label }) => {
+				{bordersPresets(sides).map(({ preset, label }) => {
 					const run = (): void => {
-						execute(bordersCommand(preset, shown))
+						execute(bordersCommand(preset, shown, sides))
 						focus.ran()
 					}
 
