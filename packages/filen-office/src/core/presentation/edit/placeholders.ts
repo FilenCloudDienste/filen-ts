@@ -29,5 +29,8 @@ export const LAYOUT_FOOTERS: readonly { readonly type: PlaceholderType; readonly
 
 export const FOOTER_TYPES: ReadonlySet<PlaceholderType> = new Set(LAYOUT_FOOTERS.map(footer => footer.type))
 
+// The types a layout's Title and Footers commands make.
+export const LAYOUT_TOGGLED_TYPES: readonly PlaceholderType[] = ["title", ...FOOTER_TYPES]
+
 // The highest index PowerPoint gives a layout's footers; a placeholder inserted later takes one past every index in use.
 export const LAST_FOOTER_IDX = Math.max(...LAYOUT_FOOTERS.map(footer => footer.idx))

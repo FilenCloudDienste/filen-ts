@@ -344,7 +344,15 @@ export interface SlideRender {
 	readonly layers: readonly SlideLayer[]
 	// The node's own top-level placeholders it does not draw (hidden, so no layer has their box): with the drawn
 	// ones, what the Slide Master view's layout commands read. Absent when there are none.
-	readonly hiddenPlaceholders?: readonly { readonly id: number; readonly type: PlaceholderType; readonly idx: number }[]
+	readonly hiddenPlaceholders?: readonly {
+		readonly id: number
+		readonly type: PlaceholderType
+		readonly idx: number
+		// It has no box, and neither has a placeholder it inherits from.
+		readonly unplaced?: true
+	}[]
+	// On a layout: the types its Title and Footers commands make that its master gives no box. Absent when it gives all.
+	readonly unplacedTypes?: readonly PlaceholderType[]
 	readonly notesText: string
 	// The notes as the presenter view shows them; absent when the notes hold no text.
 	readonly notes?: readonly NotesParagraph[]

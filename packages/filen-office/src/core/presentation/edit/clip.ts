@@ -322,13 +322,13 @@ function escapeHtml(text: string): string {
 // The attribute naming this app's clip in the HTML a copy writes: a paste reading it back pastes the clip itself.
 export const CLIP_ATTRIBUTE = "data-filen-presentation-clip"
 
-// What a copy gives other apps as HTML: a paragraph per line, the clip named by its id.
+// What a copy gives other apps as HTML: a paragraph per line with its tabs and spaces, the clip named by its id.
 export function clipHtml(id: string, text: readonly (readonly string[])[]): string {
 	const blocks = text
 		.map(lines => `<div>${lines.map(line => `<p>${escapeHtml(line).replace(/\n/gu, "<br>") || "<br>"}</p>`).join("")}</div>`)
 		.join("")
 
-	return `<div ${CLIP_ATTRIBUTE}="${escapeHtml(id)}">${blocks}</div>`
+	return `<div style="white-space:pre-wrap" ${CLIP_ATTRIBUTE}="${escapeHtml(id)}">${blocks}</div>`
 }
 
 // The clip id the HTML on the clipboard names, if this app wrote it.

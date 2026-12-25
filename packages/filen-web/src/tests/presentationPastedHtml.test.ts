@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest"
-import type { Run, RunProps } from "@filen/office/core/presentation"
+import { clipHtml, type Run, type RunProps } from "@filen/office/core/presentation"
 import { cssColor, cssFontFamily, cssFontSize, pastedHtml } from "@/features/presentation/lib/pastedHtml"
 
 // Another app's HTML pasted on a slide: formatted text with the slide's theme or the source's own formatting, and a
@@ -486,6 +486,16 @@ describe("pasted HTML", () => {
 		expect(cssFontSize("2em", undefined)).toBeUndefined()
 		expect(cssFontFamily('"Segoe UI", sans-serif')).toBe("Segoe UI")
 		expect(cssFontFamily("serif")).toBeUndefined()
+	})
+
+	it("keeps the indents, tabs and runs of spaces of slide text copied in another tab", () => {
+		const paragraphs = text(clipHtml("other", [["f() {", "    a", "\tb  =  c"], ["Name\t\tQty\n  x"]]))
+
+		expect(
+			paragraphs.map(paragraph =>
+				paragraph.runs.map(run => (run.kind === "opaque" ? "" : run.kind === "br" ? "\n" : run.text)).join("")
+			)
+		).toEqual(["f() {", "    a", "\tb  =  c", "Name\t\tQty\n  x"])
 	})
 
 	it("pastes nothing for HTML without text", () => {

@@ -100,6 +100,18 @@ describe("inserting objects", () => {
 		expect(xml.match(/descr="/g)?.length).toBe(1)
 	})
 
+	it("centres a table on the slide, one taller than it from the slide's top", () => {
+		const deck = { size: { cx: 12_192_000, cy: 6_858_000 }, format: "pptx" } as const
+		const box = (rows: number) => {
+			const op = insertTableOp(deck, 1 as never, rows, 2, 9)
+
+			return op?.family === "shape" && op.kind === "insert" ? op.shape.xfrm : undefined
+		}
+
+		expect(box(5)).toMatchObject({ y: (6_858_000 - 5 * 370_840) / 2, cy: 5 * 370_840 })
+		expect(box(25)).toMatchObject({ x: box(5)?.x, y: 0, cy: 25 * 370_840 })
+	})
+
 	it("inserts the same objects into an ODP deck, written whole and read back", async () => {
 		const opened = await openOdpDeck(odpBytes({ body: '<draw:page draw:name="One" draw:master-page-name="M"></draw:page>' }))
 		const apply = odpApplier(opened)

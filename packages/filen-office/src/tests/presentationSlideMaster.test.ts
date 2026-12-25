@@ -866,6 +866,155 @@ describe("the Slide Master view's edits", () => {
 		).toEqual(["pic", "title"])
 	})
 
+	describe("on a layout whose master lacks the placeholders", () => {
+		const drive = async (kept: readonly string[]) => {
+			const d = await driveSession(editDeck(), "pptx")
+			const deck = d.session.deck
+			const master = deck.masters[0] as SlideRef
+			const layout = deck.layouts[1] as SlideRef
+			const run = async (ops: readonly DeckOp[]): Promise<void> => {
+				for (const op of ops) expect(await d.command(op)).toMatchObject({ ok: true })
+			}
+			const render = async (ref: SlideRef = layout) =>
+				(await viewCapability.render(d.context, [ref]))[0] as NonNullable<Awaited<ReturnType<typeof viewCapability.render>>[0]>
+			const boxes = async (ref: SlideRef = layout) =>
+				Object.fromEntries(
+					(await render(ref)).layers.flatMap(layer =>
+						layer.box?.placeholder === undefined ? [] : [[layer.box.placeholder.type, layer.box.xfrm]]
+					)
+				)
+			const strip = async (): Promise<void> =>
+				run([
+					{
+						family: "shape",
+						kind: "delete",
+						slide: master,
+						shapes: (deck.nodes.get(master)?.shapes ?? []).flatMap(shape =>
+							shape.ph === undefined || kept.includes(shape.ph.type) ? [] : [shape.id]
+						)
+					}
+				])
+
+			// The blank layout without its date.
+			await run([{ family: "shape", kind: "delete", slide: layout, shapes: layoutPlaceholders(await render()).map(each => each.id) }])
+
+			let id = 0
+
+			return {
+				d,
+				deck,
+				master,
+				layout,
+				run,
+				render,
+				boxes,
+				strip,
+				fieldId: () => `{00000000-0000-0000-0000-00000000000${String(++id)}}`
+			}
+		}
+		const scaled = (size: { cx: number; cy: number }, x: number, y: number, cx: number, cy: number) => ({
+			x: Math.round((x * size.cx) / 12_192_000),
+			y: Math.round((y * size.cy) / 6_858_000),
+			cx: Math.round((cx * size.cx) / 12_192_000),
+			cy: Math.round((cy * size.cy) / 6_858_000)
+		})
+
+		it("Title and Footers take the default master's boxes and look, at the layout's own indices", async () => {
+			const { d, deck, layout, run, render, boxes, strip, fieldId } = await drive([])
+
+			await strip()
+			await run([toggleTitleOp(await render(), undefined, deck)])
+			await run(toggleFootersOps(await render(), fieldId, undefined, deck))
+
+			expect(await boxes()).toMatchObject({
+				title: scaled(deck.size, 838_200, 365_125, 10_515_600, 1_325_563),
+				dt: scaled(deck.size, 838_200, 6_356_350, 2_743_200, 365_125),
+				ftr: scaled(deck.size, 4_038_600, 6_356_350, 4_114_800, 365_125),
+				sldNum: scaled(deck.size, 8_610_600, 6_356_350, 2_743_200, 365_125)
+			})
+			expect(layoutPlaceholders(await render()).map(each => [each.type, each.idx])).toEqual([
+				["title", 0],
+				["dt", 10],
+				["ftr", 11],
+				["sldNum", 12]
+			])
+
+			const footer = node(d as never, layout).shapes.find(shape => shape.ph?.type === "ftr")
+
+			expect(footer?.text?.bodyPr.anchor).toBe("ctr")
+			expect(footer?.text?.lstStyle?.levels[0]).toEqual({ algn: "ctr", defRPr: { sz: 1200 } })
+
+			// A slide on the layout shows the footer Header & Footer gives it there.
+			const slide = deck.slides[3] as SlideRef
+
+			expect(
+				await d.command({ family: "slide", kind: "setHeaderFooter", slides: [slide], settings: { footer: "Foot" } })
+			).toMatchObject({
+				ok: true
+			})
+			expect((await boxes(slide))["ftr"]).toMatchObject(scaled(deck.size, 4_038_600, 6_356_350, 4_114_800, 365_125))
+
+			const saved = await d.save()
+			const xml = text((await partsOf(saved.bytes as Uint8Array)).get("ppt/slideLayouts/slideLayout2.xml"))
+
+			expect(xml.match(/<a:xfrm>/gu)).toHaveLength(4)
+		})
+
+		it("only a type the master gives no box gets its own, a hidden master placeholder still giving its", async () => {
+			const { d, deck, master, layout, run, render, boxes, strip, fieldId } = await drive(["title", "sldNum"])
+
+			await strip()
+
+			const kept = node(d as never, master).shapes.filter(shape => shape.ph !== undefined)
+
+			await run([{ family: "shape", kind: "setHidden", slide: master, shapes: kept.map(shape => shape.id), hidden: true }])
+			await run([toggleTitleOp(await render(), undefined, deck)])
+			await run(toggleFootersOps(await render(), fieldId, undefined, deck))
+
+			const own = new Map(node(d as never, layout).shapes.map(shape => [shape.ph?.type, shape]))
+
+			expect([...own].map(([type, shape]) => [type, shape.xfrm !== undefined])).toEqual([
+				["title", false],
+				["dt", true],
+				["ftr", true],
+				["sldNum", false]
+			])
+			expect(own.get("sldNum")?.text?.lstStyle).toBeUndefined()
+
+			const shown = await boxes()
+
+			expect(shown["title"]).toEqual(kept.find(shape => shape.ph?.type === "title")?.xfrm)
+			expect(shown["sldNum"]).toEqual(kept.find(shape => shape.ph?.type === "sldNum")?.xfrm)
+		})
+
+		it("a hidden placeholder that lost its master's box is shown again in the default one, in one step", async () => {
+			const { d, deck, layout, run, render, boxes, strip, fieldId } = await drive([])
+
+			await run([toggleTitleOp(await render(), undefined, deck)])
+			await run(toggleFootersOps(await render(), fieldId, undefined, deck))
+			expect(node(d as never, layout).shapes.every(shape => shape.xfrm === undefined)).toBe(true)
+
+			const ids = layoutPlaceholders(await render()).map(each => each.id)
+
+			await run([{ family: "shape", kind: "setHidden", slide: layout, shapes: ids, hidden: true }])
+			await strip()
+			// The delete left the placeholders the boxes they had: as a file has them that lost those.
+			await run([{ family: "shape", kind: "setXfrms", slide: layout, xfrms: ids.map(id => ({ id, xfrm: undefined })), exact: true }])
+
+			const footers = toggleFootersOps(await render(), fieldId, undefined, deck)
+
+			expect(footers).toHaveLength(1)
+			await run([toggleTitleOp(await render(), undefined, deck)])
+			await run(footers)
+			expect(await boxes()).toMatchObject({
+				title: scaled(deck.size, 838_200, 365_125, 10_515_600, 1_325_563),
+				dt: scaled(deck.size, 838_200, 6_356_350, 2_743_200, 365_125),
+				ftr: scaled(deck.size, 4_038_600, 6_356_350, 4_114_800, 365_125),
+				sldNum: scaled(deck.size, 8_610_600, 6_356_350, 2_743_200, 365_125)
+			})
+		})
+	})
+
 	it("names a copy and a new layout as PowerPoint does", () => {
 		expect(copyLayoutName("Title Slide", ["Title Slide", "1_Title Slide"])).toBe("2_Title Slide")
 		expect(newLayoutName("Custom Layout", ["Blank"])).toBe("Custom Layout")

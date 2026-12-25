@@ -224,7 +224,7 @@ export function layoutPlaceholder(layout: SlideNode | undefined, shape: ShapeNod
 }
 
 // The master placeholder a layout (or notes) placeholder inherits from, by type.
-export function masterPlaceholder(master: SlideNode | undefined, shape: ShapeNode): ShapeNode | undefined {
+export function masterPlaceholder(master: SlideNode | undefined, shape: Pick<ShapeNode, "ph">): ShapeNode | undefined {
 	const ph = shape.ph
 
 	if (ph === undefined || master === undefined) return undefined

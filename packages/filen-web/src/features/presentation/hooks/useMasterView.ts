@@ -146,11 +146,11 @@ export function useMasterView({
 
 			void editor.command(insertPlaceholderOp(info, render, kind))
 		},
-		// A master's placeholders take the default master's boxes (they inherit none).
+		// A master's placeholders take the default master's boxes (they inherit none), a layout's where its master has none.
 		toggleTitle: () => {
 			if (level === undefined || render === undefined || info === undefined) return
 
-			void editor.command(toggleTitleOp(render, level.kind === "master" ? info : undefined))
+			void editor.command(toggleTitleOp(render, level.kind === "master" ? info : undefined, info))
 		},
 		toggleText: () => {
 			if (level?.kind !== "master" || render === undefined || info === undefined) return
@@ -160,7 +160,7 @@ export function useMasterView({
 		toggleFooters: () => {
 			if (level === undefined || render === undefined || info === undefined) return
 
-			void editor.run(toggleFootersOps(render, fieldId, level.kind === "master" ? info : undefined))
+			void editor.run(toggleFootersOps(render, fieldId, level.kind === "master" ? info : undefined, info))
 		}
 	}
 }

@@ -30,6 +30,10 @@ import { runSliced, type Slicing } from "../../slicing"
 import { DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../budget"
 import { bookmarkTriggers, clickTriggers } from "../../anim/media"
 import { mediaPlayback } from "../edit/apply/media"
+import { LAYOUT_TOGGLED_TYPES } from "../edit/placeholders"
+import { backgroundRaw } from "../background"
+import { inheritedDeclarations, parseInScope } from "../edit/canonical"
+import { inheritLevels, masterPlaceholder } from "../inherit"
 import { notesParagraphs, notesText } from "../notes"
 import {
 	PresentationError,
@@ -37,6 +41,7 @@ import {
 	type Deck,
 	type Geometry,
 	type MediaRef,
+	type PlaceholderType,
 	type PresetGeometry,
 	type ShapeNode,
 	type SlideNode,
@@ -586,16 +591,38 @@ function backgroundMarkup(writer: ScratchWriter, services: RenderServices, deck:
 	if (background === undefined) {
 		writer.push('<a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>')
 	} else if (background.kind === "fill") {
+		const raw = level === undefined || deck.format !== "pptx" ? undefined : backgroundRaw(background)
 		const src = background.src
-		const document = src?.format === "pptx" ? services.xml(src.part) : undefined
+		// Held bytes are read in the scope of the part they come from (a restored slide's is held too), and name their image as
+		// it does.
+		const own = src?.format === "pptx" ? src.part : ""
+		const slide = raw !== undefined && level?.src?.format === "pptx" ? level.src.part : own
+		const part = services.xml(own) === undefined ? slide : own
+		const host = part === "" ? undefined : services.xml(part)
+		const held =
+			raw === undefined
+				? undefined
+				: parseInScope(
+						raw,
+						host === undefined ? new Map() : inheritedDeclarations(host, host.firstChildElement(host.documentElement()))
+					)
+		const document = held?.document ?? host
+		const bg = held?.node ?? src?.node ?? 0
 		let copied = false
 
-		if (src !== undefined && document !== undefined && src.node > 0 && src.node < document.count) {
+		if (document !== undefined && bg > 0 && bg < document.count) {
 			const sourceReader = drawingReader(document)
-			const holder = sourceReader.is(src.node, D.P, "bg") ? sourceReader.child(src.node, D.P, "bgPr") : src.node
-			const fill = sourceReader.childOf(holder, D.A, new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill"]))
+			const fill = sourceReader.childOf(
+				sourceReader.child(bg, D.P, "bgPr"),
+				D.A,
+				new Set(["noFill", "solidFill", "gradFill", "blipFill", "pattFill"])
+			)
 
-			if (fill >= 0) copied = writer.copy(sourceReader, src.part, fill)
+			const blip = raw === undefined || fill < 0 ? -1 : sourceReader.child(fill, D.A, "blip")
+			const image = blip < 0 ? undefined : sourceReader.attrNs(blip, D.R, "embed")
+
+			if (fill >= 0 && (image === undefined || services.relationship(part, image) !== undefined))
+				copied = writer.copy(sourceReader, part, fill)
 		}
 
 		if (!copied)
@@ -1072,9 +1099,16 @@ async function renderOnce(
 	if (stale()) return undefined
 
 	const notes = notesParagraphs(deck, node)
-	const hiddenPlaceholders = node.shapes.flatMap(shape =>
-		shape.hidden && shape.ph !== undefined ? [{ id: shape.id, type: shape.ph.type, idx: shape.ph.idx }] : []
-	)
+	const hiddenPlaceholders = node.shapes.flatMap(shape => {
+		if (!shape.hidden || shape.ph === undefined) return []
+
+		// A locked one cannot be given a box.
+		const unplaced = shape.lock === undefined && inheritLevels(deck, node, shape).levels.every(level => level.shape.xfrm === undefined)
+
+		return [{ id: shape.id, type: shape.ph.type, idx: shape.ph.idx, ...(unplaced ? { unplaced: true as const } : {}) }]
+	})
+	const unplacedTypes =
+		node.kind === "layout" ? unplacedByMaster(node.parent === undefined ? undefined : deck.nodes.get(node.parent)) : []
 
 	return {
 		ref,
@@ -1086,10 +1120,16 @@ async function renderOnce(
 		background: drawingDataOf(background),
 		layers,
 		...(hiddenPlaceholders.length === 0 ? {} : { hiddenPlaceholders }),
+		...(unplacedTypes.length === 0 ? {} : { unplacedTypes }),
 		notesText: notesText(deck, node),
 		...(notes === undefined ? {} : { notes }),
 		animated: node.timing !== undefined
 	}
+}
+
+// The types a layout's Title and Footers commands make that `master` gives no box (a hidden placeholder gives its own).
+function unplacedByMaster(master: SlideNode | undefined): PlaceholderType[] {
+	return LAYOUT_TOGGLED_TYPES.filter(type => masterPlaceholder(master, { ph: { type, idx: 0 } })?.xfrm === undefined)
 }
 
 // The display items and path commands a slide's layers hold, refused past the per-slide budgets as each shape is

@@ -563,7 +563,8 @@ export function cubicExtremes(p0: number, p1: number, p2: number, p3: number, ou
 		}
 	}
 
-	if (Math.abs(a) < 1e-12) {
+	// Quadratic but for the coordinates' own rounding: dividing by that noise loses the extreme.
+	if (Math.abs(a) <= 1e-9 * (Math.abs(b) + Math.abs(c))) {
 		if (Math.abs(b) > 1e-12) at(-c / b)
 
 		return
@@ -766,12 +767,14 @@ export function insertTableOp(deck: InsertDeck, slide: SlideRef, rows: number, c
 
 	const table = newTable(deck, rows, cols)
 	const cx = table.grid.reduce((sum, width) => sum + width, 0)
+	const box = centred(deck, cx, rows * TABLE_ROW_HEIGHT)
 	const shape: ShapeNode = {
 		id,
 		name: `Table ${String(Math.max(1, id - 1))}`,
 		hidden: false,
 		kind: "frame",
-		xfrm: centred(deck, cx, rows * TABLE_ROW_HEIGHT),
+		// One taller than the slide runs off its bottom, the header row kept on it.
+		xfrm: { ...box, y: Math.max(0, box.y) },
 		frame: { kind: "table", table }
 	}
 

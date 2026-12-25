@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { movePoint } from "../core/anim/motionEdit"
+import { cubicExtremes } from "../core/presentation/edit/commands/insert"
 import { editPointsOp, shapeOutline } from "../core/presentation/edit/commands/points"
 import { findShape } from "../core/presentation/edit/changes"
 import { PATH_CLOSE, PATH_CUBIC, PATH_LINE, PATH_MOVE, type Geometry, type ShapeNode, type Xfrm } from "../core/presentation/model"
@@ -172,6 +173,72 @@ describe("edited outlines", () => {
 
 		// The closing curve is written out before the close.
 		expect([...(path?.commands ?? [])]).toEqual([PATH_MOVE, PATH_CUBIC, PATH_CUBIC, PATH_CUBIC, PATH_CUBIC, PATH_CLOSE])
+	})
+})
+
+describe("a curve's extremes", () => {
+	it("are found where the cubic term is only rounding noise", () => {
+		const out: number[] = []
+
+		cubicExtremes(0.1, 1e6 + 0.3, 1e6 + 0.3, 0.1, out)
+
+		expect(out).toHaveLength(1)
+		expect(out[0]).toBeCloseTo(750_000.25, 2)
+	})
+
+	it("are none for a point, one for a true quadratic and two for an S curve", () => {
+		const of = (...p: [number, number, number, number]): number[] => {
+			const out: number[] = []
+
+			cubicExtremes(...p, out)
+
+			return out
+		}
+
+		expect(of(5, 5, 5, 5)).toEqual([])
+		expect(of(0, 1, 1, 0)).toEqual([0.75])
+		expect(of(0, 3e6, -2e6, 1e6)).toHaveLength(2)
+	})
+
+	it("keep a turned symmetric arch inside the box fitted to it", () => {
+		const arch: Geometry = {
+			kind: "custom",
+			guides: [],
+			paths: [
+				{
+					w: 1000,
+					h: 1000,
+					fill: "norm",
+					stroke: true,
+					commands: Uint8Array.from([PATH_MOVE, PATH_CUBIC, PATH_LINE, PATH_CLOSE]),
+					coords: Float64Array.from([0, 500, 0, 0, 1000, 0, 1000, 500, 500, 1000])
+				}
+			]
+		} as never
+
+		for (let degrees = 0; degrees < 360; degrees += 15) {
+			const box: Xfrm = { ...BOX, rot: degrees * 60000 }
+			const outline = shapeOutline(arch, box, SIZE)
+
+			if (outline === undefined) throw new Error("no outline")
+
+			const op = editPointsOp(1 as never, 5, box, outline, movePoint(outline.path, 2, outline.path.xs[2] ?? 0, 0.1), SIZE)
+			const written = op?.family === "batch" && op.ops[1]?.kind === "setProps" ? op.ops[1].props.geometry : undefined
+
+			if (written?.kind !== "custom") throw new Error("not a custom outline")
+
+			const [path] = written.paths
+			const [x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = path?.coords ?? []
+
+			for (let step = 0; step <= 20; step++) {
+				const t = step / 20
+				const u = 1 - t
+				const x = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3
+				const y = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3
+
+				expect(Math.min(x, y, (path?.w ?? 0) - x, (path?.h ?? 0) - y), String(degrees)).toBeGreaterThan(-3)
+			}
+		}
 	})
 })
 
