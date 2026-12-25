@@ -137,6 +137,8 @@ export interface DocxEngineOpen {
 	readonly store: PropsStore
 	readonly styles: DocxStyles | undefined
 	readonly numbering: Numbering | undefined
+	// The document has a styles or numbering part that does not parse (EditContextParts.unreadable).
+	readonly unreadable: boolean
 	readonly resolver: PropertyResolver
 }
 
@@ -207,6 +209,7 @@ function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error)
 }
 
+// The part of a kind, or undefined: the document has none, or it does not parse.
 async function optionalXml(pkg: DocxPackage, kind: string, slicing?: Slicing): Promise<XmlDocument | undefined> {
 	const name = pkg.part(kind)
 
@@ -491,6 +494,10 @@ export class DocxEngine implements DocxSessionApi {
 		const styles = stylesXml === undefined ? undefined : parseStyles(stylesXml, store)
 		const numberingXml = await optionalXml(pkg, "numbering", slicing)
 		const numbering = numberingXml === undefined ? undefined : parseNumbering(numberingXml, store, styles)
+		// A save reads both again and fails on a part that does not parse: the document is view-only.
+		const unreadable =
+			(stylesXml === undefined && pkg.part("styles") !== undefined) ||
+			(numberingXml === undefined && pkg.part("numbering") !== undefined)
 		const themeXml = await optionalXml(pkg, "theme", slicing)
 		const theme = themeXml === undefined ? undefined : parseTheme(themeXml)
 		const fontTablePart = pkg.part("fontTable")
@@ -536,7 +543,7 @@ export class DocxEngine implements DocxSessionApi {
 					variant: pkg.facts.variant,
 					// An ODT's project is its Basic or script libraries, which its translation leaves out.
 					project: odt?.ok === true ? odt.macros : pkg.facts.project,
-					gate: withGate(gateReasons(pkg.facts, model, styles, numbering), this.gate),
+					gate: withGate(gateReasons(pkg.facts, model, styles, numbering, { malformed: unreadable }), this.gate),
 					estimatedPages: breaks + 1,
 					pageWidth: pageWidth > 0 && Number.isFinite(pageWidth) ? pageWidth : 816,
 					pageHeight: pageHeight > 0 && Number.isFinite(pageHeight) ? pageHeight : 1056,
@@ -569,7 +576,17 @@ export class DocxEngine implements DocxSessionApi {
 
 		this.layout = layout
 		this.pages = layout.pages
-		this.editing?.opened({ pkg, model, layoutModel: prepared?.model ?? model, layout, store, styles, numbering, resolver })
+		this.editing?.opened({
+			pkg,
+			model,
+			layoutModel: prepared?.model ?? model,
+			layout,
+			store,
+			styles,
+			numbering,
+			unreadable,
+			resolver
+		})
 
 		const unsubscribe = layout.subscribe(event => {
 			// The final batch goes out once, below, with the pages laid out again for page count fields.

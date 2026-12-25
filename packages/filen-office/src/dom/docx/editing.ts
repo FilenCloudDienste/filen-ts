@@ -392,7 +392,8 @@ class OpenPriority {
 	}
 }
 
-// A styles or numbering part as opened, or undefined (missing or unreadable: the save writes a new one).
+// A styles or numbering part as opened, or undefined (missing: the save writes a new one; unreadable: the document
+// is view-only).
 async function partXml(open: DocxEngineOpen, kind: string): Promise<XmlDocument | undefined> {
 	const name = open.pkg.part(kind)
 
@@ -650,6 +651,7 @@ export function inThreadEditingHost(
 				...(open.styles === undefined ? {} : { styles: open.styles }),
 				...(open.numbering === undefined ? {} : { numbering: open.numbering }),
 				resolver: open.resolver,
+				unreadable: open.unreadable,
 				...(editing.clock === undefined ? {} : { clock: editing.clock }),
 				...(editing.writeUnlocked === true ? { writeUnlocked: true } : {}),
 				...(editing.protectionUnlocked === true ? { protectionUnlocked: true } : {}),

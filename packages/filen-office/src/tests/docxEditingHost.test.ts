@@ -3,10 +3,11 @@ import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { DocxEditorSession, docxSchema, type BlockProof } from "@filen/office/core/docx/edit"
 import { prepareDocxSave, saveDocx, writerProof } from "@filen/office/core/docx/write"
-import type { DocxEngineServices } from "@filen/office/dom/docx"
+import type { DocxGateReason } from "@filen/office/core/docx"
+import type { DocxEngineServices, DocxEvent } from "@filen/office/dom/docx"
 import { inThreadEditingHost } from "@filen/office/dom/docx/editing"
 import { nodeText, openBytes } from "./docxEditFixtures"
-import { buildDocx, p } from "./docxSynthetic"
+import { buildDocx, NAMESPACES, p, type SyntheticDocx } from "./docxSynthetic"
 import { engineServices } from "./engineFixtures"
 
 function services(pauses: { count: number }): DocxEngineServices {
@@ -169,5 +170,76 @@ describe("inThreadEditingHost", () => {
 		await editor.whenSettled()
 		expect(parts()).toBeLessThan(before)
 		session.close()
+	})
+
+	// A document with one more part, as its name, relationship kind and markup.
+	const withPart = (kind: string, data: string | undefined): SyntheticDocx => ({
+		body: p("Hello"),
+		relationships: [{ id: "rIdPart", type: kind, target: `${kind}.xml` }],
+		...(data === undefined ? {} : { parts: [{ name: `word/${kind}.xml`, contentType: "application/xml", data }] })
+	})
+
+	async function openGates(spec: SyntheticDocx, gate?: readonly DocxGateReason[]) {
+		const shown: (readonly DocxGateReason[])[] = []
+		const editing = inThreadEditingHost(() => services({ count: 0 }), { proof: writerProof, ...(gate === undefined ? {} : { gate }) })
+		const session = editing.host(bytesSource(buildDocx(spec)), (event: DocxEvent) => {
+			if (event.type === "opened") shown.push(event.info.gate)
+		})
+		const editor = await editing.editor
+		const input = editing.saveInput()
+
+		if (input === undefined) throw new Error("no save input")
+
+		return { shown, context: input.context.gate, editor, input, close: () => session.close() }
+	}
+
+	it.each([
+		["styles", `<w:styles ${NAMESPACES}><w:style w:type="paragraph"`],
+		["styles", ""],
+		["numbering", `<w:numbering ${NAMESPACES}><w:abstractNum w:abstractNumId="0"`]
+	])("opens a document whose %s part does not parse view-only", async (kind, data) => {
+		const opened = await openGates(withPart(kind, data))
+
+		expect(opened.shown).toEqual([["malformed"]])
+		expect(opened.context).toEqual(["malformed"])
+		expect(opened.editor.session.readOnly).toBe(true)
+		opened.close()
+	})
+
+	it("keeps the editing gate beside an unreadable part's", async () => {
+		const opened = await openGates(withPart("styles", "<w:styles"), ["signed"])
+
+		expect(opened.shown).toEqual([["malformed", "signed"]])
+		expect(opened.context).toEqual(["malformed", "signed"])
+		opened.close()
+	})
+
+	it.each([
+		["a styles relationship to a missing part", "styles", undefined],
+		["a numbering relationship to a missing part", "numbering", undefined],
+		["a theme that does not parse", "theme", "<a:theme"],
+		["a font table that does not parse", "fontTable", "<w:fonts"]
+	])("keeps a document with %s editable and saves it", async (_name, kind, data) => {
+		const opened = await openGates(withPart(kind, data))
+
+		expect(opened.shown).toEqual([[]])
+		expect(opened.context).toEqual([])
+		expect(opened.editor.session.readOnly).toBe(false)
+
+		const state = opened.editor.state
+
+		opened.editor.dispatch(state.tr.setSelection(TextSelection.create(state.doc, 6)).insertText("!"))
+
+		const saved = await saveDocx(opened.input)
+
+		expect(saved.changedParts).toContain("word/document.xml")
+		opened.close()
+	})
+
+	it("counts the same parts when the edit context reads them itself", async () => {
+		const gateOf = async (kind: string): Promise<readonly DocxGateReason[]> =>
+			(await openBytes(buildDocx(withPart(kind, "<w:part")))).context.gate
+
+		expect([await gateOf("styles"), await gateOf("numbering"), await gateOf("theme")]).toEqual([["malformed"], ["malformed"], []])
 	})
 })

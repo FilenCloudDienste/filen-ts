@@ -77,7 +77,7 @@ export function viewOnlyProtection(protection: DocumentProtection | undefined): 
 }
 
 // `parts`: anything else read for the document that knows whether its markup was malformed (the model,
-// styles, numbering, theme).
+// styles, numbering).
 export function gateReasons(facts: DocxFacts, ...parts: readonly ({ readonly malformed: boolean } | undefined)[]): DocxGateReason[] {
 	const reasons: DocxGateReason[] = []
 

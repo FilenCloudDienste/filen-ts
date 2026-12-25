@@ -253,8 +253,8 @@ function isDocumentError(error: unknown): boolean {
 	return error instanceof XmlError || error instanceof ZipError || error instanceof OpcError
 }
 
-// A part read for editing that exists but cannot be parsed makes the document view-only.
-async function optionalXml(pkg: DocxPackage, kind: string, unreadable: string[]): Promise<XmlDocument | undefined> {
+// The part of a kind, or undefined: the document has none, or it cannot be parsed (then `unreadable` is called).
+async function optionalXml(pkg: DocxPackage, kind: string, unreadable?: () => void): Promise<XmlDocument | undefined> {
 	const name = pkg.part(kind)
 
 	if (name === undefined || !pkg.has(name)) return undefined
@@ -264,7 +264,7 @@ async function optionalXml(pkg: DocxPackage, kind: string, unreadable: string[])
 	} catch (error) {
 		if (!isDocumentError(error)) throw error
 
-		unreadable.push(name)
+		unreadable?.()
 
 		return undefined
 	}
@@ -275,6 +275,8 @@ export interface EditContextParts {
 	readonly styles?: DocxStyles
 	readonly numbering?: Numbering
 	readonly resolver?: PropertyResolver
+	// The document has a styles or numbering part that could not be parsed, as whoever read them for `resolver` found.
+	readonly unreadable?: boolean
 	// The document author name for what records one (comments, tracked changes), which the app asked the user
 	// for (never filled in for them), and the clock for dates written into the file. Set once here; later
 	// changes go to context.identity.
@@ -295,26 +297,31 @@ export interface EditContextParts {
 	readonly format?: "docx" | "odt" | "rtf"
 }
 
-// Reads styles, numbering and theme for `model` (or reuses what a caller already parsed for layout).
+// Reads styles, numbering and theme for `model` (or reuses what a caller already parsed for layout). A styles or
+// numbering part that cannot be parsed makes the document view-only: a save reads both again and would fail. A theme
+// does not: a save copies it as it is.
 export async function openDocxEditContext(pkg: DocxPackage, model: DocxModel, reuse: EditContextParts = {}): Promise<DocxEditContext> {
-	const unreadable: string[] = []
+	let unreadable = reuse.unreadable === true
+	const markUnreadable = (): void => {
+		unreadable = true
+	}
 	const store = reuse.store ?? new PropsStore()
 	let styles = reuse.styles
 	let numbering = reuse.numbering
 	let resolver = reuse.resolver
 
 	if (resolver === undefined) {
-		const stylesXml = styles === undefined ? await optionalXml(pkg, "styles", unreadable) : undefined
+		const stylesXml = styles === undefined ? await optionalXml(pkg, "styles", markUnreadable) : undefined
 
 		styles ??= stylesXml === undefined ? DocxStyles.empty() : parseStyles(stylesXml, store)
 
 		if (numbering === undefined) {
-			const numberingXml = await optionalXml(pkg, "numbering", unreadable)
+			const numberingXml = await optionalXml(pkg, "numbering", markUnreadable)
 
 			numbering = numberingXml === undefined ? undefined : parseNumbering(numberingXml, store, styles)
 		}
 
-		const themeXml = await optionalXml(pkg, "theme", unreadable)
+		const themeXml = await optionalXml(pkg, "theme")
 		const theme = themeXml === undefined ? undefined : parseTheme(themeXml)
 
 		resolver = new PropertyResolver({ styles, numbering, theme, settings: styleSettings(model.settings) })
@@ -322,7 +329,7 @@ export async function openDocxEditContext(pkg: DocxPackage, model: DocxModel, re
 
 	const gate = withGate(
 		gateReasons(pkg.facts, model, resolver.styles, resolver.numbering, {
-			malformed: unreadable.length > 0 || store.malformed.length > 0
+			malformed: unreadable || store.malformed.length > 0
 		}).filter(
 			// A read-only document with ranges open to everyone opens editable within them (edit/protection.ts).
 			reason =>
