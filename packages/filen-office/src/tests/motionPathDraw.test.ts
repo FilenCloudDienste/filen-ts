@@ -121,6 +121,22 @@ describe("Draw Custom Path tools", () => {
 		expect(result.xs.length).toBeLessThan(200)
 	})
 
+	it("Scribble: a press released without a drag draws nothing, and the next stroke starts at its own press", () => {
+		const drawing = new PathDrawing("scribble", SCREEN)
+
+		drawing.down(0.5, 0.5, 0)
+		expect(drawing.up(0.501, 0.5)).toBe("continue")
+		// No rubber band from the click: only the pointer.
+		expect(drawing.preview()).toHaveLength(2)
+
+		drawing.down(0.2, 0.2, 1000)
+
+		for (let i = 1; i <= 50; i++) drawing.move(0.2 + i * 0.002, 0.2)
+
+		expect(drawing.up(0.3, 0.2)).toBe("done")
+		expect(path(drawing)).toBe("M -0.3 -0.3 L -0.2 -0.3 E")
+	})
+
 	it("Enter ends a curve of two points; one point gives nothing", () => {
 		const one = new PathDrawing("curve", SCREEN)
 

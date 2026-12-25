@@ -125,6 +125,19 @@ export function handlesData(placement: Placement, path: EditablePath, index: num
 	return { lines, dots }
 }
 
+// Where a press in Edit Points finds something, for a round stroke as wide as the grab radius: the path (every anchor
+// is on it), and at each handle of anchor `index` a line too short to see (a round cap about its centre).
+export function grabData(placement: Placement, path: EditablePath, index: number | undefined): string {
+	let data = editableData(placement, path)
+
+	if (index === undefined) return data
+
+	for (const handle of handlesOf(path, index))
+		data += `M${f(screenX(placement, path.controls[handle.offset] ?? 0))} ${f(screenY(placement, path.controls[handle.offset + 1] ?? 0))}h0.1`
+
+	return data
+}
+
 export interface HandleRef {
 	readonly segment: number
 	readonly end: 0 | 1

@@ -1,14 +1,14 @@
 // @vitest-environment happy-dom
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
 import { SHAPE_GALLERY, slideRef, type DeckOp } from "@filen/office/core/presentation"
 import type { CommandResult, OpenInfo, PresentationSessionApi, SlideRender } from "@filen/office/dom/presentation"
 import { createShapeSelection } from "@filen/office/react/presentation"
 import type { PresentationRibbonEditor } from "@/features/presentation/components/ribbon/tabs"
 import { insertObjectsGroups } from "@/features/presentation/components/ribbon/insertObjects"
-import { fromCentre } from "@/features/presentation/components/ribbon/shapeDrawing"
+import { fromCentre, PresentationShapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawing"
 import { shapeDrawing } from "@/features/presentation/components/ribbon/shapeDrawingStore"
 import { motionPaths } from "@/features/presentation/components/ribbon/motionPaths"
 import "@/lib/i18n"
@@ -118,6 +118,53 @@ describe("the shapes gallery", () => {
 
 		expect(shapeDrawing.getSnapshot()).toEqual({})
 		expect(motionPaths.getSnapshot()).toEqual({ editing: 7, slide: ref })
+	})
+
+	it("gives the slide's shapes the focus once a shape is drawn, and what had it before when the tool is left", async () => {
+		const sent: DeckOp[] = []
+		const editor = editorOf("pptx", sent)
+		const drawingEditor = { ...editor, render: (await editor.session.render([ref]))[0] }
+
+		render(
+			<div
+				data-testid="canvas"
+				tabIndex={-1}
+			>
+				<div
+					data-fo-shape-edit=""
+					data-testid="shapes"
+					tabIndex={0}
+				/>
+				<PresentationShapeDrawing
+					editor={drawingEditor}
+					scale={1}
+				/>
+			</div>
+		)
+
+		const canvas = screen.getByTestId("canvas")
+		const layer = (): HTMLElement => screen.getByRole("application")
+
+		canvas.focus()
+		act(() => {
+			shapeDrawing.draw(ref, "curve")
+		})
+		expect(document.activeElement).toBe(layer())
+		fireEvent.keyDown(layer(), { key: "Escape" })
+		expect(document.activeElement).toBe(canvas)
+
+		act(() => {
+			shapeDrawing.draw(ref, "curve")
+		})
+		fireEvent.keyDown(layer(), { key: " " })
+		fireEvent.keyDown(layer(), { key: "ArrowRight", shiftKey: true })
+		fireEvent.keyDown(layer(), { key: " " })
+		fireEvent.keyDown(layer(), { key: "Enter" })
+
+		expect(document.activeElement).toBe(screen.getByTestId("shapes"))
+		await waitFor(() => {
+			expect(sent).toHaveLength(1)
+		})
 	})
 
 	it("places a path drawn from the slide's centre on the slide", () => {

@@ -8,14 +8,17 @@ import {
 	movePoint,
 	nearestPoint,
 	nearestSegment,
+	polyline,
 	readEditablePath,
 	type EditablePath
 } from "../../../../core/anim/motionEdit"
+import { DRAG_START_PX } from "../handles"
 import { PathDrawing, type MotionTool } from "./draw"
 import {
 	anchorsData,
 	drawingData,
 	editableData,
+	grabData,
 	handlesData,
 	handlesOf,
 	markersData,
@@ -34,6 +37,7 @@ import {
 // its effect; the Draw Custom Path tools; and Edit Points on one path (its anchors, the selected anchor's handles,
 // dragging either, a press on a segment adding a point there, Delete removing the selected one).
 //
+// A press moves nothing until it is dragged DRAG_START_PX, and what it grabbed then keeps its distance to the pointer.
 // A drag never renders through React: each animation frame computes the edited path from the path the drag began on
 // and sets the SVG elements' path data directly; the drop sends one edit (one op, one undo step). The edited path is
 // shown, and further edits (a held arrow key) build on it, until every edit is answered and the slide's timing comes
@@ -99,16 +103,20 @@ const END = "var(--fo-motion-end, #dc2626)"
 // Grab radius around anchors, handles and segments (screen px).
 const GRAB_PX = 8
 
-type Drag =
-	| { readonly kind: "point"; readonly index: number; readonly base: EditablePath; readonly pointer: number; moved: boolean }
-	| {
-			readonly kind: "handle"
-			readonly segment: number
-			readonly end: 0 | 1
-			readonly base: EditablePath
-			readonly pointer: number
-			moved: boolean
-	  }
+interface Grab {
+	readonly base: EditablePath
+	readonly pointer: number
+	// The press, and how far it was from what it grabbed (screen px).
+	readonly press: { readonly x: number; readonly y: number }
+	readonly offset: { readonly x: number; readonly y: number }
+	// The press added the point: an edit even without a drag.
+	readonly inserted: boolean
+	// Dragged DRAG_START_PX from the press, once.
+	moved: boolean
+}
+
+type Drag = Grab &
+	({ readonly kind: "point"; readonly index: number } | { readonly kind: "handle"; readonly segment: number; readonly end: 0 | 1 })
 
 // The selected anchor, drawn larger and filled.
 function pointData(placement: Placement, path: EditablePath, index: number): string {
@@ -136,11 +144,23 @@ function aspectOf(size: SlideSize): number {
 	return size.cy > 0 ? size.cx / size.cy : 1
 }
 
+// Focus back to `back` from the layer; `around` also takes it from the elements around the layer. Focus moved elsewhere
+// stays there.
+function giveFocusBack(root: HTMLElement | null, back: HTMLElement | null, around: boolean): void {
+	if (root === null || back?.isConnected !== true) return
+
+	const focused = root.ownerDocument.activeElement
+
+	if (root.contains(focused) || (around && (focused === null || focused.contains(root)))) back.focus({ preventScroll: true })
+}
+
 export function MotionPathLayer(props: MotionPathLayerProps) {
 	const { size, scale, paths, selected, editable, pickable, tool, origin, editing, point, labels } = props
 	const maxSegments = props.maxSegments ?? DEFAULT_PRESENTATION_BUDGETS.timing.motionSegments
 	const rootRef = useRef<HTMLDivElement | null>(null)
 	const editRef = useRef<SVGPathElement | null>(null)
+	const startRef = useRef<SVGPathElement | null>(null)
+	const endRef = useRef<SVGPathElement | null>(null)
 	const anchorsRef = useRef<SVGPathElement | null>(null)
 	const handleLinesRef = useRef<SVGPathElement | null>(null)
 	const handleDotsRef = useRef<SVGPathElement | null>(null)
@@ -221,6 +241,15 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 		if (editing !== undefined) takeFocus()
 	}, [editing])
 
+	// A host that drops the layer with the tool or Edit Points: the focus goes back before the layer leaves the page.
+	useLayoutEffect(() => {
+		const root = rootRef.current
+
+		return () => {
+			giveFocusBack(root, returnRef.current, false)
+		}
+	}, [])
+
 	useEffect(() => () => cancelAnimationFrame(frameRef.current), [])
 
 	const local = (event: { readonly clientX: number; readonly clientY: number }): { x: number; y: number } => {
@@ -248,6 +277,13 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 
 		const handles = index === undefined ? { lines: "", dots: "" } : handlesData(placement, path, index)
 
+		if (editingView?.outline !== true) {
+			const markers = markersData(polyline(path), placement)
+
+			startRef.current?.setAttribute("d", markers.start)
+			endRef.current?.setAttribute("d", markers.end)
+		}
+
 		editRef.current?.setAttribute("d", editableData(placement, path))
 		anchorsRef.current?.setAttribute("d", anchorsData(placement, path))
 		handleLinesRef.current?.setAttribute("d", handles.lines)
@@ -255,8 +291,15 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 		chosenPointRef.current?.setAttribute("d", index === undefined ? "" : pointData(placement, path, index))
 	}
 
+	// The render a press's choice of point brings draws the slide's path: a point the press added is shown again.
+	useLayoutEffect(() => {
+		const drag = dragRef.current
+
+		if (drag?.kind === "point" && drag.inserted && !drag.moved) paintEdit(drag.base, drag.index)
+	}, [point])
+
 	const dragged = (drag: Drag, at: { x: number; y: number }): EditablePath => {
-		const target = placement === undefined ? { x: 0, y: 0 } : pathPoint(placement, at.x, at.y)
+		const target = placement === undefined ? { x: 0, y: 0 } : pathPoint(placement, at.x - drag.offset.x, at.y - drag.offset.y)
 
 		return drag.kind === "point"
 			? movePoint(drag.base, drag.index, target.x, target.y)
@@ -354,6 +397,9 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 						end: handle.end,
 						base: working,
 						pointer: event.pointerId,
+						press: at,
+						offset: { x: at.x - hx, y: at.y - hy },
+						inserted: false,
 						moved: false
 					}
 
@@ -382,9 +428,23 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 		event.preventDefault()
 		event.currentTarget.setPointerCapture(event.pointerId)
 		props.onPoint(index)
-		// A point added on a segment is an edit even without a drag.
-		dragRef.current = { kind: "point", index, base, pointer: event.pointerId, moved: base !== working }
+		dragRef.current = {
+			kind: "point",
+			index,
+			base,
+			pointer: event.pointerId,
+			press: at,
+			offset: { x: at.x - screenX(placement, base.xs[index] ?? 0), y: at.y - screenY(placement, base.ys[index] ?? 0) },
+			inserted: base !== working,
+			moved: false
+		}
 		paintEdit(base, index)
+	}
+
+	const startsDrag = (drag: Drag, at: { x: number; y: number }): boolean => {
+		drag.moved ||= Math.hypot(at.x - drag.press.x, at.y - drag.press.y) >= DRAG_START_PX
+
+		return drag.moved
 	}
 
 	const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
@@ -394,7 +454,8 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 		if (drag !== undefined) {
 			if (event.pointerId !== drag.pointer) return
 
-			drag.moved = true
+			if (!startsDrag(drag, at)) return
+
 			pendingRef.current = at
 			schedule()
 
@@ -423,13 +484,15 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 			cancelAnimationFrame(frameRef.current)
 			frameRef.current = 0
 
-			if (cancelled || !drag.moved || editingView === undefined) {
+			if (cancelled || editingView === undefined || (!startsDrag(drag, at) && !drag.inserted)) {
 				if (working !== undefined) paintEdit(working, point)
+				// The point chosen was the added one.
+				if (drag.inserted) props.onPoint(undefined)
 
 				return
 			}
 
-			const next = dragged(drag, at)
+			const next = drag.moved ? dragged(drag, at) : drag.base
 
 			paintEdit(next, drag.kind === "point" ? drag.index : point)
 			commit(editingView.node, next)
@@ -560,15 +623,11 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 	useLayoutEffect(() => {
 		if (active) return
 
-		const root = rootRef.current
 		const back = returnRef.current
-		const focused = root?.ownerDocument.activeElement
 
 		returnRef.current = null
-
 		// Focus left on the layer falls back to an element around it (the body, the editor's overlay).
-		if (back?.isConnected === true && root !== null && (focused === null || focused === undefined || focused.contains(root)))
-			back.focus({ preventScroll: true })
+		giveFocusBack(rootRef.current, back, true)
 	}, [active])
 
 	return (
@@ -609,7 +668,7 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 				{paths.map(view => {
 					const at = placementOf(view.center, size, scale)
 					const isEditing = view.node === editingView?.node && working !== undefined
-					const flat = playedPoints(view.path, size, maxSegments)
+					const flat = isEditing ? polyline(working) : playedPoints(view.path, size, maxSegments)
 					const markers = view.outline === true ? { start: "", end: "" } : markersData(flat, at)
 					const d = isEditing ? editableData(at, working) : polylineData(at, flat)
 					const isChosen = chosen.has(view.effect)
@@ -640,10 +699,12 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 								strokeDasharray={isEditing ? undefined : "4 3"}
 							/>
 							<path
+								{...(isEditing ? { ref: startRef } : {})}
 								d={markers.start}
 								fill={START}
 							/>
 							<path
+								{...(isEditing ? { ref: endRef } : {})}
 								d={markers.end}
 								fill={END}
 							/>
@@ -678,6 +739,20 @@ export function MotionPathLayer(props: MotionPathLayerProps) {
 							stroke={CHOSEN}
 							strokeWidth={1}
 						/>
+						{/* What lies past the slide's edge, outside the layer's box, takes a press too. Never the inside of a
+						    closed path: a press that finds no point or segment ends Edit Points. */}
+						{editable ? (
+							<path
+								d={grabData(placement, working, point)}
+								fill="none"
+								stroke="transparent"
+								strokeWidth={GRAB_PX * 2}
+								strokeLinecap="round"
+								strokeLinejoin="round"
+								style={{ pointerEvents: "stroke", touchAction: "none" }}
+								data-fo-motion-hit=""
+							/>
+						) : null}
 					</>
 				) : null}
 				<path

@@ -8,7 +8,8 @@ import type { PresentationRibbonEditor } from "@/features/presentation/component
 
 // The Shapes gallery's Curve, Freeform and Scribble tools on the slide: the motion-path drawing layer with no paths,
 // its drawing measured from the slide's centre, the path drawn inserted as one freeform shape (one op, one undo step)
-// and selected. The tool stays in shapeDrawingStore until the drawing ends, is cancelled or the slide changes.
+// and selected, the slide's shape layer focused so that keys act on it. The tool stays in shapeDrawingStore until the
+// drawing ends, is cancelled or the slide changes.
 
 // A path the layer drew relative to the slide's centre, as slide fractions from its top left.
 export function fromCentre(path: EditablePath): EditablePath {
@@ -52,6 +53,8 @@ export function PresentationShapeDrawing({ editor, scale }: { editor: Presentati
 				shapeDrawing.reset()
 
 				if (path === undefined) return
+
+				document.querySelector<HTMLElement>("[data-fo-shape-edit]")?.focus({ preventScroll: true })
 
 				const drawn = fromCentre(path)
 

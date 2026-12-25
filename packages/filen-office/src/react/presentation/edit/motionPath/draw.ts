@@ -184,6 +184,9 @@ export class PathDrawing {
 				this.flushFreehand()
 				this.ended = this.points.length >= 2
 
+				// A press without a drag leaves nothing: the next one starts the stroke.
+				if (!this.ended) this.points.length = 0
+
 				return this.ended ? "done" : "continue"
 			case "line": {
 				const start = this.points[0]
