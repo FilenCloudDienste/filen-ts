@@ -180,7 +180,8 @@ const HIGHLIGHTS: ReadonlyMap<number, string> = new Map([
 ])
 
 const EMPHASIS = ["none", "dot", "comma", "circle", "underDot"]
-const EFFECTS = ["none", "blinkBackground", "lights", "antsBlack", "antsRed", "shimmer", "sparkle"]
+// sprmCSfxText (§2.6.1) and RTF's \animtextN → ST_TextEffect (§17.18.94); RTF's 7 and 8 (wipes) have none.
+export const TEXT_EFFECTS: readonly string[] = ["none", "lights", "blinkBackground", "sparkle", "antsBlack", "antsRed", "shimmer"]
 
 export function fontName(context: PropsContext, index: number): string | undefined {
 	const name = context.fonts[index]?.name
@@ -308,7 +309,7 @@ export function runProperties(props: DocChar, base: DocChar, context: PropsConte
 		out.push(`<w:u${attr("w:val", name)}${props.underlineColor === "auto" ? "" : attr("w:color", hexColor(props.underlineColor))}/>`)
 	}
 
-	if (props.effect !== base.effect) out.push(val("effect", EFFECTS[props.effect] ?? "none"))
+	if (props.effect !== base.effect) out.push(val("effect", TEXT_EFFECTS[props.effect] ?? "none"))
 	if (!sameBorder(props.border, base.border))
 		out.push(props.border === undefined ? '<w:bdr w:val="nil"/>' : border("bdr", props.border, context))
 	if (!sameShading(props.shading, base.shading)) out.push(props.shading === undefined ? '<w:shd w:val="nil"/>' : shading(props.shading))
@@ -368,6 +369,18 @@ export interface ParaPrOptions {
 	readonly forceIndent?: boolean
 }
 
+// An indent in character units to write: 0 where only the base has one.
+function charUnits(value: number | undefined, base: number | undefined): number | undefined {
+	return value ?? (base === undefined || base === 0 ? undefined : 0)
+}
+
+// DCS (§2.9.53): the drop cap type in bits 0–2, the line count in bits 3–7; the upper byte is ignored.
+function dropCapKind(dropCap: number): "drop" | "margin" | undefined {
+	const type = dropCap & 7
+
+	return type === 1 ? "drop" : type === 2 ? "margin" : undefined
+}
+
 // pPr children up to (not including) rPr, sectPr and pPrChange.
 export function paragraphProperties(props: DocPara, base: DocPara, context: PropsContext, options: ParaPrOptions = {}): string {
 	const out: string[] = []
@@ -379,7 +392,12 @@ export function paragraphProperties(props: DocPara, base: DocPara, context: Prop
 
 	const frame = props.frame
 
-	if (frame !== undefined && frame !== base.frame && (frame.x !== 0 || frame.y !== 0 || frame.width !== 0 || frame.height !== 0)) {
+	// A frame without place and size is one taken off, unless it is a drop cap: those have the defaults.
+	if (
+		frame !== undefined &&
+		frame !== base.frame &&
+		(frame.x !== 0 || frame.y !== 0 || frame.width !== 0 || frame.height !== 0 || dropCapKind(props.dropCap) !== undefined)
+	) {
 		out.push(
 			framePr(frame.anchor, frame.x, frame.y, frame.width, frame.height, frame.wrap, frame.xFromText, frame.yFromText, props.dropCap)
 		)
@@ -449,8 +467,10 @@ export function paragraphProperties(props: DocPara, base: DocPara, context: Prop
 	if (spacingChanged) {
 		let spacing = `${attr("w:before", clamp(props.before, 0, 31680))}${attr("w:after", clamp(props.after, 0, 31680))}`
 
-		if (props.beforeAuto) spacing += ' w:beforeAutospacing="1"'
-		if (props.afterAuto) spacing += ' w:afterAutospacing="1"'
+		// Automatic spacing and character units win over twips, and the reader merges attribute by attribute: what the
+		// base has and the paragraph does not is stated as off (here and in w:ind).
+		if (props.beforeAuto || base.beforeAuto) spacing += attr("w:beforeAutospacing", props.beforeAuto ? 1 : 0)
+		if (props.afterAuto || base.afterAuto) spacing += attr("w:afterAutospacing", props.afterAuto ? 1 : 0)
 
 		if (props.lineMultiple) spacing += `${attr("w:line", clamp(props.line, 0, 31680))} w:lineRule="auto"`
 		else if (props.line < 0) spacing += `${attr("w:line", clamp(-props.line, 0, 31680))} w:lineRule="exact"`
@@ -470,15 +490,18 @@ export function paragraphProperties(props: DocPara, base: DocPara, context: Prop
 	if (indentChanged || options.forceIndent === true) {
 		let ind = `${attr("w:left", clamp(props.left, -31680, 31680))}${attr("w:right", clamp(props.right, -31680, 31680))}`
 
-		if (props.leftChars !== undefined) ind += attr("w:leftChars", props.leftChars)
-		if (props.rightChars !== undefined) ind += attr("w:rightChars", props.rightChars)
+		const leftChars = charUnits(props.leftChars, base.leftChars)
+		const rightChars = charUnits(props.rightChars, base.rightChars)
+		const firstLineChars = charUnits(props.firstLineChars, base.firstLineChars)
+
+		if (leftChars !== undefined) ind += attr("w:leftChars", leftChars)
+		if (rightChars !== undefined) ind += attr("w:rightChars", rightChars)
 
 		if (props.firstLine < 0) ind += attr("w:hanging", clamp(-props.firstLine, 0, 31680))
 		else ind += attr("w:firstLine", clamp(props.firstLine, 0, 31680))
 
-		if (props.firstLineChars !== undefined) {
-			ind += props.firstLineChars < 0 ? attr("w:hangingChars", -props.firstLineChars) : attr("w:firstLineChars", props.firstLineChars)
-		}
+		if (firstLineChars !== undefined)
+			ind += firstLineChars < 0 ? attr("w:hangingChars", -firstLineChars) : attr("w:firstLineChars", firstLineChars)
 
 		out.push(`<w:ind${ind}/>`)
 	}
@@ -507,12 +530,10 @@ function framePr(
 ): string {
 	const vert = (anchor >> 4) & 3
 	const horz = (anchor >> 6) & 3
+	const kind = dropCapKind(dropCap)
 	let out = "<w:framePr"
 
-	if ((dropCap & 7) === 1) out += ' w:dropCap="drop"'
-	else if ((dropCap & 7) === 2) out += ' w:dropCap="margin"'
-
-	if ((dropCap & 7) !== 0) out += attr("w:lines", Math.max(1, dropCap >> 3))
+	if (kind !== undefined) out += attr("w:dropCap", kind) + attr("w:lines", clamp((dropCap >> 3) & 0x1f, 1, 10))
 
 	if (width > 0) out += attr("w:w", clamp(width & 0x7fff, 0, 31680))
 
@@ -544,10 +565,10 @@ function framePr(
 	const yAlign: Readonly<Record<number, string>> = { [-4]: "top", [-8]: "center", [-12]: "bottom", [-16]: "inside", [-20]: "outside" }
 
 	if (x !== 0 && xAlign[x] !== undefined) out += attr("w:xAlign", xAlign[x] ?? "left")
-	else out += attr("w:x", clamp(x, -31680, 31680))
+	else if (x !== 0 || kind === undefined) out += attr("w:x", clamp(x, -31680, 31680))
 
 	if (yAlign[y] !== undefined) out += attr("w:yAlign", yAlign[y] ?? "top")
-	else out += attr("w:y", clamp(y, -31680, 31680))
+	else if (y !== 0 || kind === undefined) out += attr("w:y", clamp(y, -31680, 31680))
 
 	return `${out}/>`
 }

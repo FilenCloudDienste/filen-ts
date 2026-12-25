@@ -1,6 +1,7 @@
 import { appendAll } from "../arrays"
 import { presetGeometry, shapeGraphic, type ShapeLook } from "../doc/toDocx/drawing"
 import { artColor } from "../doc/toDocx/officeArt"
+import { TEXT_EFFECTS } from "../doc/toDocx/props"
 import { isConnector, presetOf } from "../ppt/officeArt"
 import { escapeAttribute, escapeText } from "../xml/index"
 import { CHECKPOINT_SPACING, deepCopy, deepEqual, type Checkpoint, type FrameState, type RtfCheckpoints } from "./checkpoint"
@@ -459,9 +460,6 @@ const EMPHASIS: ReadonlyMap<string, string> = new Map([
 	["acccircle", "circle"],
 	["accunderdot", "underDot"]
 ])
-
-// \animtextN as ST_TextEffect (§17.18.94); 7 and 8 (wipes) have none.
-const EFFECTS: readonly string[] = ["none", "lights", "blinkBackground", "sparkle", "antsBlack", "antsRed", "shimmer"]
 
 // \qkN (0 low, 10 medium, 20 high) as ST_Jc's kashida lengths (§17.18.44).
 const KASHIDA: ReadonlyMap<number, string> = new Map([
@@ -3733,7 +3731,7 @@ class Reader {
 				return true
 			}
 			case "animtext": {
-				const effect = EFFECTS[param]
+				const effect = TEXT_EFFECTS[param]
 
 				if (effect === undefined) unread(this.char(), name)
 				else this.char().effect = effect

@@ -1,5 +1,6 @@
 import { le16, le32 } from "../bytes"
 import type { DocModel } from "../model"
+import { numberFormat } from "./numbering"
 import { STORY_NAMESPACES, attr, clamp, val } from "./xml"
 
 // Dop (§2.7) → settings.xml (ECMA-376 Part 1 §17.15.1). Word 97–2003 layout: compatibilityMode 11 plus the
@@ -147,6 +148,8 @@ const COMPAT_ORDER: readonly string[] = [
 const COPTS60 = 8
 const COPTS80 = 84
 const DOP97_SIZE = 500
+const DOP97_FOOTNOTE_FORMAT = 492
+const DOP97_ENDNOTE_FORMAT = 494
 const DOP2000_COPTS = DOP97_SIZE + 8
 const COPTS_SIZE = 32
 
@@ -298,9 +301,10 @@ export function settingsPart(model: DocModel, notes: NoteSettings, protectionHas
 	if (dop.length >= 56 && !bit(formFlags, 12)) out.push("<w:doNotShadeFormData/>")
 
 	// Before Word 2002 (nFib ≤ 0x00D9) footnote placement and note numbering are document-wide (DopBase fpc/rncFtn/
-	// nFtn, rncEdn/nEdn); later files keep them per section. Endnote placement (DopBase epc) is document-wide in every
-	// version: no section sprm carries it.
+	// nFtn, rncEdn/nEdn, Dop97 nfcFtnRef/nfcEdnRef); later files keep them per section. Endnote placement (DopBase
+	// epc) is document-wide in every version: no section sprm carries it.
 	const documentWide = model.fib.nFib <= 0x00d9 && dop.length >= 56
+	const noteFormat = (at: number): string => (dop.length < at + 2 ? "" : val("numFmt", numberFormat(le16(dop, at))))
 
 	if (notes.footnotes) {
 		let props = ""
@@ -310,6 +314,7 @@ export function settingsPart(model: DocModel, notes: NoteSettings, protectionHas
 			const word = le16(dop, 2)
 
 			props += val("pos", fpc === 0 ? "sectEnd" : fpc === 2 ? "beneathText" : "pageBottom")
+			props += noteFormat(DOP97_FOOTNOTE_FORMAT)
 			if (word >> 2 > 0) props += val("numStart", word >> 2)
 			props += val("numRestart", ["continuous", "eachSect", "eachPage"][word & 3] ?? "continuous")
 		}
@@ -323,6 +328,7 @@ export function settingsPart(model: DocModel, notes: NoteSettings, protectionHas
 		if (documentWide) {
 			const word = le16(dop, 52)
 
+			props += noteFormat(DOP97_ENDNOTE_FORMAT)
 			if (word >> 2 > 0) props += val("numStart", word >> 2)
 			props += val("numRestart", ["continuous", "eachSect", "eachPage"][word & 3] ?? "continuous")
 		}
