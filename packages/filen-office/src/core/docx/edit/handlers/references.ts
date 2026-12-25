@@ -409,7 +409,7 @@ export const REFERENCE_HANDLERS: FeatureHandlers = {
 		},
 		"index.mark": {
 			enabled: insertable,
-			run: (context, command) => markIndexEntry(context.session, indexEntryCode(command))
+			run: (context, command) => markIndexEntry(context.session, indexEntryCode(command, context.context.strings.indexSee))
 		}
 	}
 }

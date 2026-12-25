@@ -237,6 +237,8 @@ describe("odtFields", () => {
 	it("reads which fields ODF keeps", () => {
 		expect(odfFieldKept(" SEQ Figure \\c ")).toBe(true)
 		expect(odfFieldKept(" SEQ Figure \\s 1 ")).toBe(false)
+		// The number of the caption at a bookmark, not one more.
+		expect(odfFieldKept(" SEQ Figure _Ref1 ")).toBe(false)
 		expect(odfFieldKept(" REF _Ref1 \\n \\h ")).toBe(true)
 		expect(odfFieldKept(" REF _Ref1 \\n \\p ")).toBe(false)
 		expect(odfFieldKept(' DATE \\@ "ggg" ')).toBe(false)

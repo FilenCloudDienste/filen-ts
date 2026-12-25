@@ -21,6 +21,7 @@ import {
 	generalSwitches,
 	hasSwitch,
 	parseFieldCode,
+	separatorsOf,
 	switchOf
 } from "./code"
 import { numericDatePicture, shortTimePicture } from "./datePictures"
@@ -30,6 +31,7 @@ import {
 	evaluateFormula,
 	formulaErrorText,
 	formulaText,
+	DEFAULT_SYMBOLS,
 	textNumber,
 	type CellRange,
 	type FormulaScope,
@@ -68,16 +70,6 @@ export {
 	type FieldCode,
 	type FieldSwitch
 } from "./code"
-
-// ---- formatting -------------------------------------------------------------------------------------------
-
-// A number result: a \# picture, else a \* number format (in the field's `language`, read only for one), else
-// `fallback` (the page's own format for pages); then its \* case switches, as layout shows page fields.
-function numberResult(value: number, code: FieldCode, fallback?: string, language?: () => string | undefined): string {
-	const format = switchOf(code, "#")?.arg === undefined ? numberFormatOf(code) : undefined
-
-	return codedNumber(value, code, format === undefined ? (fallback ?? String(value)) : numberText(value, format, language?.()))
-}
 
 // ---- the document as laid out -----------------------------------------------------------------------------
 
@@ -606,21 +598,21 @@ export class FieldEvaluation {
 			case "PAGE": {
 				const page = this.pageOf(this.session, pos)
 
-				return page === undefined ? undefined : numberResult(page.number, code, page.numberText, language)
+				return page === undefined ? undefined : this.numberResult(page.number, code, page.numberText, language)
 			}
 			case "NUMPAGES":
-				return pages === undefined || pages.count === 0 ? undefined : numberResult(pages.count, code, undefined, language)
+				return pages === undefined || pages.count === 0 ? undefined : this.numberResult(pages.count, code, undefined, language)
 			case "SECTIONPAGES": {
 				const page = this.pageOf(this.session, pos)
 
 				return page === undefined || pages === undefined
 					? undefined
-					: numberResult(pages.sectionPages(page.section), code, undefined, language)
+					: this.numberResult(pages.sectionPages(page.section), code, undefined, language)
 			}
 			case "SECTION": {
 				const page = this.pageOf(this.session, pos)
 
-				return page === undefined ? undefined : numberResult(page.section + 1, code, undefined, language)
+				return page === undefined ? undefined : this.numberResult(page.section + 1, code, undefined, language)
 			}
 			case "DATE":
 			case "TIME": {
@@ -650,7 +642,7 @@ export class FieldEvaluation {
 			case "BIBLIOGRAPHY": {
 				const sources = fieldSources(this.host.sources, node)
 
-				return sources === undefined ? undefined : bibliographyResult(sources, language())
+				return sources === undefined ? undefined : bibliographyResult(sources, language(), this.session.context.strings.noSources)
 			}
 			case "MERGEFIELD":
 				return mergeFieldResult(code, node.attrs["instruction"] as string, this.session.context)
@@ -698,7 +690,7 @@ export class FieldEvaluation {
 
 				if (counts === undefined) return undefined
 
-				return numberResult(code.type === "NUMWORDS" ? counts.words : counts.charactersNoSpaces, code, undefined, language)
+				return this.numberResult(code.type === "NUMWORDS" ? counts.words : counts.charactersNoSpaces, code, undefined, language)
 			}
 			case "USERNAME":
 			case "USERINITIALS": {
@@ -710,6 +702,15 @@ export class FieldEvaluation {
 			default:
 				return code.type.startsWith("=") ? this.formula(node, pos) : undefined
 		}
+	}
+
+	// A number result: a \# picture, else a \* number format (in the field's `language`, read only for one), else
+	// `fallback` (the page's own format for pages); then its \* case switches, as layout shows page fields.
+	private numberResult(value: number, code: FieldCode, fallback?: string, language?: () => string | undefined): string {
+		const format = switchOf(code, "#")?.arg === undefined ? numberFormatOf(code) : undefined
+		const text = format === undefined ? (fallback ?? String(value)) : numberText(value, format, language?.())
+
+		return codedNumber(value, code, text, this.symbols().decimal)
 	}
 
 	// ---- formulas, conditions --------------------------------------------------------------------------
@@ -738,7 +739,7 @@ export class FieldEvaluation {
 
 		if (!result.ok) return result.error === "syntax" && (node.attrs["result"] as string) !== "" ? undefined : formulaErrorText(result)
 
-		return numberResult(result.value, code, formulaText(result.value, symbols), () => this.language(node, pos)?.latin)
+		return this.numberResult(result.value, code, formulaText(result.value, symbols), () => this.language(node, pos)?.latin)
 	}
 
 	// What a formula at `pos` reads: the cells of the table holding it, and bookmarks.
@@ -816,27 +817,33 @@ export class FieldEvaluation {
 		}
 	}
 
-	// An IF or COMPARE operand: quoted text as written; a number; a bookmark's text; a formula's value; else the
-	// word as written.
-	private operand(token: { readonly value: string; readonly quoted: boolean }, pos: number, symbols: FormulaSymbols): string | number {
-		if (token.quoted) return token.value
+	// An IF or COMPARE operand: quoted text; a number; a bookmark's text; a formula; else a word. Its text (a bookmark's
+	// own, a formula's value unless it may be a date or part number, else as written), and the number all of it is or
+	// gives (never for quoted text).
+	private operand(token: { readonly value: string; readonly quoted: boolean }, pos: number, symbols: FormulaSymbols): Operand {
+		if (token.quoted) return { text: token.value, number: undefined }
 
 		const plain = token.value.trim()
+		// A number typed with a decimal point in a decimal comma document is still one; parentheses are a formula's.
+		const literal = plain.startsWith("(") ? undefined : (wholeNumber(plain, symbols) ?? wholeNumber(plain, DEFAULT_SYMBOLS))
 
-		if (/^[-+]?(\d+(\.\d*)?|\.\d+)$/u.test(plain.replace(symbols.decimal, "."))) return Number(plain.replace(symbols.decimal, "."))
+		if (literal !== undefined) return { text: token.value, number: literal }
 
 		const bookmark = this.bookmark(plain)
 
 		if (bookmark !== undefined) {
 			const text = this.bookmarkText(bookmark)
-			const value = textNumber(text, symbols)
+			const number = wholeNumber(text, symbols)
 
-			return Number.isNaN(value) || String(value) !== text.trim().replace(symbols.decimal, ".") ? text : value
+			// A number's text is without the spaces beside it.
+			return { text: number === undefined ? text : text.trim(), number }
 		}
 
 		const result = evaluateFormula(plain, this.formulaScope(pos, symbols), symbols)
 
-		return result.ok ? result.value : token.value
+		if (!result.ok) return { text: token.value, number: undefined }
+
+		return { text: /^\d+(?:[-/.]\d+)+$/u.test(plain) ? token.value : String(result.value), number: result.value }
 	}
 
 	// The operands of an IF or COMPARE code: [left, operator, right, ...rest], an operator written without spaces
@@ -881,10 +888,10 @@ export class FieldEvaluation {
 		const b = this.operand(right, pos, symbols)
 		let result: boolean
 
-		if (typeof a === "number" && typeof b === "number") result = compareNumbers(a, operator.value, b)
+		if (a.number !== undefined && b.number !== undefined) result = compareNumbers(a.number, operator.value, b.number)
 		else {
-			const x = String(a)
-			const y = String(b)
+			const x = a.text
+			const y = b.text
 
 			// = and <> match a quoted right operand's wildcards: ? one character, * any run.
 			if ((operator.value === "=" || operator.value === "<>") && right.quoted && /[?*]/u.test(y)) {
@@ -968,11 +975,11 @@ export class FieldEvaluation {
 				const number = /^-?\d+$/u.test(value.text) ? Number(value.text) : Number.NaN
 
 				return Number.isSafeInteger(number) && (switchOf(code, "#") !== undefined || numberFormatOf(code) !== undefined)
-					? numberResult(number, code, undefined, language)
+					? this.numberResult(number, code, undefined, language)
 					: caseFormat(value.text, code)
 			}
 			case "number":
-				return numberResult(value.value, code, undefined, language)
+				return this.numberResult(value.value, code, undefined, language)
 			case "bool":
 				return caseFormat(value.value ? "Y" : "N", code)
 			case "date": {
@@ -1318,13 +1325,14 @@ export class FieldEvaluation {
 	}
 
 	// STYLEREF in the body (§17.16.5.59): the text of the nearest paragraph in the paragraph style before the field,
-	// else of the first after it. In a header or footer layout shows each page's own; list numbers (\n, \r, \w)
-	// and character styles keep the stored result, as does a style the document lacks.
+	// else of the first after it. In a header or footer layout shows each page's own; list numbers (\n, \r, \w, and
+	// \s, which captions with a chapter number use), positions (\p) and character styles keep the stored result, as
+	// does a style the document lacks.
 	private styleReference(code: FieldCode, pos: number): string | undefined {
 		const name = code.args[0]?.trim()
 
 		if (this.session !== this.host.body.session || name === undefined || name === "") return undefined
-		if (hasSwitch(code, "n") || hasSwitch(code, "r") || hasSwitch(code, "w")) return undefined
+		if (["n", "r", "w", "s", "p"].some(name => hasSwitch(code, name))) return undefined
 
 		const resolver = this.session.context.resolver
 		const style = resolver.styles.byName(styleRefKey(name))
@@ -1395,7 +1403,8 @@ export class FieldEvaluation {
 
 				return index === undefined || page === undefined ? undefined : { index, text: page.numberText }
 			},
-			language()
+			language(),
+			this.session.context.strings.noIndexEntries
 		)
 	}
 
@@ -1410,7 +1419,7 @@ export class FieldEvaluation {
 
 		if (target === undefined) return undefined
 
-		const text = numberResult(target.number, code, target.numberText, language)
+		const text = this.numberResult(target.number, code, target.numberText, language)
 
 		if (!hasSwitch(code, "p")) return text
 
@@ -1422,14 +1431,15 @@ export class FieldEvaluation {
 
 	// SEQ (§17.16.5.56): the fields of the story in document order, each identifier counted on its own; \c
 	// repeats the last number, \r n restarts at n, \s n restarts after each heading of level n or above,
-	// \h hides the result.
+	// \h hides the result. One naming a bookmark (SEQ Figure Chart) shows the number of the field nearest it
+	// (MS-OI29500 2.1.500) and is not counted.
 	private sequence(code: FieldCode, pos: number, language: () => string | undefined): string | undefined {
 		const value = this.sequenceValues().get(pos)
 
 		if (value === undefined) return undefined
 		if (hasSwitch(code, "h") && generalSwitches(code).length === 0) return ""
 
-		return numberResult(value, code, undefined, language)
+		return this.numberResult(value, code, undefined, language)
 	}
 
 	// The document's text box stories under each story (by item) and the sessions editing them; undefined when
@@ -1564,6 +1574,8 @@ export class FieldEvaluation {
 		const doc = this.docOf(root)
 
 		for (const { code } of fields) {
+			if (code.args.length > 1) continue
+
 			const level = Number(switchOf(code, "s")?.arg)
 			const id = (code.args[0] ?? "").toLowerCase()
 
@@ -1589,8 +1601,11 @@ export class FieldEvaluation {
 
 		let heading = 0
 		const lastHeading = new Map<string, number>()
+		const counted = new Map<string, { readonly pos: number; readonly value: number }[]>()
 
 		for (const { pos, code, own } of fields) {
+			if (code.args.length > 1) continue
+
 			const id = (code.args[0] ?? "").toLowerCase()
 
 			while (heading < headings.length && (headings[heading]?.pos ?? 0) < pos) {
@@ -1611,6 +1626,25 @@ export class FieldEvaluation {
 			counters.set(resetAt, counter)
 
 			if (own >= 0) values.set(own, counter)
+
+			const list = counted.get(id)
+
+			if (list === undefined) counted.set(id, [{ pos, value: counter }])
+			else list.push({ pos, value: counter })
+		}
+
+		// Then the ones naming a bookmark, which may be before the field it is at. One that cannot be told (no such
+		// bookmark, or one in another story) keeps its result.
+		for (const { code, own } of fields) {
+			if (own < 0 || code.args.length < 2) continue
+
+			const bookmark = this.bookmark(code.args[1])
+
+			if (bookmark === undefined || this.holder(bookmark) !== root) continue
+
+			const value = nearestValue(counted.get((code.args[0] ?? "").toLowerCase()) ?? [], bookmark)
+
+			if (value !== undefined) values.set(own, value)
 		}
 
 		this.sequences = values
@@ -1620,6 +1654,52 @@ export class FieldEvaluation {
 }
 
 // ---- formulas, conditions, variables ----------------------------------------------------------------------
+
+// An operand of a comparison: its text, and its value when it is a number.
+interface Operand {
+	readonly text: string
+	readonly number: number | undefined
+}
+
+// Longer text is no number anyone wrote.
+const MAX_NUMBER_LENGTH = 64
+
+// A number by decimal symbol: its sign, digits (grouped by three or not at all) and decimals. Many languages with a
+// decimal comma group with a (no-break) space.
+const NUMBERS = new Map<string, RegExp>()
+
+function numberPattern(decimal: string): RegExp {
+	let pattern = NUMBERS.get(decimal)
+
+	if (pattern === undefined) {
+		const [point, group] = [decimal, separatorsOf(decimal).group].map(char => char.replace(/[.*+?^${}()|[\]\\]/u, "\\$&"))
+		const spaced = decimal === "," ? "|\\d{1,3}(?:[ \\u00a0\\u202f]\\d{3})+" : ""
+
+		pattern = new RegExp(`^([-+−]?)\\s*((?:\\d{1,3}(?:${group}\\d{3})+${spaced}|\\d+)(?:${point}\\d*)?|${point}\\d+)$`, "u")
+		NUMBERS.set(decimal, pattern)
+	}
+
+	return pattern
+}
+
+// The number the whole of `text` is, with a currency symbol before or after it, or in parentheses for a negative
+// amount; undefined for text that only holds one ("Item 5") or is something else (a date, a part number).
+function wholeNumber(text: string, symbols: FormulaSymbols): number | undefined {
+	const trimmed = text.trim()
+
+	if (trimmed.length > MAX_NUMBER_LENGTH) return undefined
+
+	const accounting = /^\((.*)\)$/su.exec(trimmed)?.[1]?.trim()
+	const match = numberPattern(symbols.decimal).exec((accounting ?? trimmed).replace(/^([-+−]?)\s*\p{Sc}|\s*\p{Sc}$/u, "$1"))
+
+	if (match === null || (accounting !== undefined && match[1] !== "")) return undefined
+
+	const value = Number(
+		(match[2] ?? "").split(separatorsOf(symbols.decimal).group).join("").replace(/\s/gu, "").replace(symbols.decimal, ".")
+	)
+
+	return accounting !== undefined || match[1] === "-" || match[1] === "−" ? -value : value
+}
 
 // A formula field's expression: its code after the "=", up to its first switch.
 export function formulaExpression(instruction: string): string {
@@ -1847,6 +1927,28 @@ interface SequenceEntry {
 	readonly pos: number
 	readonly code: FieldCode
 	readonly own: number
+}
+
+// The value counted in `bookmark` (its first), else nearest it; undefined when there is none, or several where the
+// nearest is (in one locked block, or in text boxes anchored together).
+function nearestValue(counted: readonly { readonly pos: number; readonly value: number }[], bookmark: DocxBookmark): number | undefined {
+	let nearest: { readonly pos: number; readonly value: number } | undefined
+	let distance = Number.POSITIVE_INFINITY
+	let several = false
+
+	for (const entry of counted) {
+		const away = Math.max(bookmark.from - entry.pos, entry.pos - bookmark.to, 0)
+
+		if (away < distance) {
+			nearest = entry
+			distance = away
+			several = false
+		} else if (nearest?.pos === entry.pos && nearest.value !== entry.value) {
+			several = true
+		}
+	}
+
+	return several ? undefined : nearest?.value
 }
 
 // Text box stories by the story holding them (sorted by item), and the sessions editing them by story.

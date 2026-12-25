@@ -19,7 +19,7 @@ const STYLES =
 const NUMBERING =
 	'<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="Chapter %1."/></w:lvl></w:abstractNum>' +
 	'<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>' +
-	'<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="4"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="Part %1)"/></w:lvl></w:abstractNum>' +
+	'<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="4"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="Part %1)"/></w:lvl><w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:isLgl/><w:lvlText w:val="%1.%2)"/></w:lvl></w:abstractNum>' +
 	'<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>'
 const PAGE_BREAK = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
 
@@ -106,6 +106,21 @@ describe("STYLEREF in headers and footers", () => {
 		const result = await layOut(buildDocx(spec(part, fields('STYLEREF "Heading 1" \\n', 'STYLEREF "Heading 1" \\n \\t'))))
 
 		expect(region(result, Region.HEADER)).toEqual(["Part iv) | iv)"])
+	})
+
+	it("shows only the number with \\s, delimiters inside it kept, and keeps the stored result with \\p", async () => {
+		const numbered = (level: number, list: number): string =>
+			p(
+				"Alpha",
+				`<w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="${String(level)}"/><w:numId w:val="${String(list)}"/></w:numPr>`
+			)
+		const shown = async (body: string): Promise<string[]> =>
+			region(await layOut(buildDocx(spec(body, fields("STYLEREF 1 \\s", "STYLEREF 1 \\p")))), Region.HEADER)
+
+		// "Chapter %1.", "Part %1)" and "%1.%2)".
+		expect(await shown(numbered(0, 1))).toEqual(["1 | Stored"])
+		expect(await shown(numbered(0, 2))).toEqual(["iv | Stored"])
+		expect(await shown(numbered(1, 2))).toEqual(["4.1 | Stored"])
 	})
 
 	it("finds text in a character style, first and last on the page", async () => {
@@ -321,7 +336,7 @@ describe("STYLEREF in headers and footers", () => {
 					fields('STYLEREF "Heading 1"') +
 						heading("Alpha") +
 						p("text") +
-						fields('STYLEREF "Heading 1" \\* Upper', "STYLEREF 1 \\n"),
+						fields('STYLEREF "Heading 1" \\* Upper', "STYLEREF 1 \\n", "STYLEREF 1 \\s", "STYLEREF 1 \\p"),
 					""
 				)
 			)
@@ -338,8 +353,8 @@ describe("STYLEREF in headers and footers", () => {
 		}
 
 		expect(await editor.execute({ type: "field.updateAll" })).toBe(true)
-		// The first finds the heading after it; a list number keeps the stored result.
-		expect(results()).toEqual(["Alpha", "ALPHA", "Stored"])
+		// The first finds the heading after it; a list number and a position keep the stored result.
+		expect(results()).toEqual(["Alpha", "ALPHA", "Stored", "Stored", "Stored"])
 		editor.dispose()
 	})
 })

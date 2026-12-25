@@ -4,6 +4,7 @@ import { EditorState } from "prosemirror-state"
 import { RevisionView } from "@filen/office/core/docx"
 import type { DocxDrawingContext } from "@filen/office/core/docx/edit"
 import {
+	DEFAULT_EDIT_STRINGS,
 	DOCX_EDITOR_COMMANDS,
 	DOCX_PARAGRAPH_STYLES,
 	NO_REVIEW,
@@ -36,6 +37,7 @@ import {
 	lineSpacingAtForRule,
 	paragraphCommands,
 	paragraphForm,
+	docxEditStrings,
 	drawingItems,
 	typeAhead,
 	TYPE_AHEAD_MS,
@@ -71,8 +73,24 @@ import { viewOnlyReasonKey, viewOnlyReasons } from "@/features/preview/component
 import { commandNeedsAuthor } from "@/features/preview/components/docxAuthorGate.logic"
 import { docxKeyBindings, docxKeyFor, type KeyLike } from "@filen/office/core/docx/keys"
 import { preview as en } from "@/locales/en/preview"
+import { i18n } from "@/lib/i18n"
 
 const VALUES = NO_VALUES
+
+describe("docxEditStrings", () => {
+	it("writes an index cross-reference with the term where the language puts it", () => {
+		i18n.addResource("de", "preview", "previewDocxIndexSeeEntry", "{{term}} (siehe dort)")
+
+		// A term is text, whatever it holds.
+		expect(docxEditStrings(i18n.getFixedT("de", "preview")).indexSee("$& $t(cancel)")).toBe("$& $t(cancel) (siehe dort)")
+
+		const english = docxEditStrings(i18n.getFixedT("en", "preview"))
+
+		expect(english.indexSee("Apple")).toBe("See Apple")
+		expect(english.noIndexEntries).toBe(DEFAULT_EDIT_STRINGS.noIndexEntries)
+		expect(english.noSources).toBe(DEFAULT_EDIT_STRINGS.noSources)
+	})
+})
 const CONTEXT: DocxEditorSnapshot["context"] = {
 	story: { kind: "body", index: 0 },
 	table: null,

@@ -92,8 +92,9 @@ function switchesWithin(code: FieldCode, names: string): boolean {
 function sequenceOf(code: FieldCode): { readonly name: string; readonly format: string; readonly repeat: boolean } | undefined {
 	const name = code.args[0]
 
-	// \h hides it, \r resets it, \s numbers per heading level: none has a text:sequence form here.
-	if (name === undefined || !SEQUENCE_NAME.test(name) || !switchesWithin(code, "c")) return undefined
+	// \h hides it, \r resets it, \s numbers per heading level, a bookmark repeats the number there: none has a
+	// text:sequence form here.
+	if (name === undefined || code.args.length > 1 || !SEQUENCE_NAME.test(name) || !switchesWithin(code, "c")) return undefined
 
 	let format = "1"
 

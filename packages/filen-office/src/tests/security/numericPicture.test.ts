@@ -33,4 +33,12 @@ describe("numeric pictures from documents", () => {
 		expect(numericPicture(5, "000,000")).toBe("000,005")
 		expect(numericPicture(1.5, "0.000")).toBe("1.500")
 	})
+
+	it("writes literal text between placeholders in linear time", () => {
+		const started = performance.now()
+		const out = numericPicture(1, "0'-'".repeat(60_000))
+
+		expect(performance.now() - started).toBeLessThan(budget(500))
+		expect(out).toBe(`${"0-".repeat(59_999)}1-`)
+	})
 })

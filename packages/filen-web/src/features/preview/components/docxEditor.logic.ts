@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next"
 import { useState } from "react"
 import {
 	DOCX_EDITOR_COMMANDS,
@@ -1582,9 +1583,17 @@ export function turnedMargins(margins: DocxMargins, landscape: boolean): DocxMar
 }
 
 // page.setup with what the dialog changed (the page turns its margins itself; margins typed after turning it
-// go as typed), or null when nothing changed. `design`: the document keeps unequal columns, vertical alignment and
-// page borders (pageDesignSupportedOf); without it they go only as changed, which the editor then refuses.
-export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSetupForm, design: boolean): DocxEditorCommand | null {
+// go as typed), or null when nothing changed. `design`: the document keeps page borders (pageDesignSupportedOf), `support`
+// what else it keeps (pageSetupSupportOf); what it does not goes only as changed, which the editor then refuses.
+export function pageSetupCommand(
+	current: DocxCurrentPageSetup,
+	form: DocxPageSetupForm,
+	design: boolean,
+	support: { readonly verticalAlignment: boolean; readonly unequalColumns: boolean } = {
+		verticalAlignment: design,
+		unequalColumns: design
+	}
+): DocxEditorCommand | null {
 	const before = pageSetupForm(current)
 	const turned = form.orientation !== before.orientation
 	const expected = turned ? turnedMargins(before.margins, form.orientation === "landscape") : before.margins
@@ -1608,6 +1617,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 	// does not show).
 	const all = form.scope === "document"
 	const allDesign = all && design
+	const allColumns = all && support.unequalColumns
 	const pageWidth = form.orientation === "landscape" ? form.height : form.width
 	const { gutter } = current.margins
 	const text = textWidthOf(pageWidth, form.margins, gutter)
@@ -1633,7 +1643,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 		type: "page.setup",
 		...(sized || turned || all ? { size: { width: form.width, height: form.height }, orientation: form.orientation } : {}),
 		...(margins || all ? { margins: form.margins } : {}),
-		...(unequal !== undefined && (columns || allDesign)
+		...(unequal !== undefined && (columns || allColumns)
 			? {
 					columns: {
 						count: 2,
@@ -1643,7 +1653,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 				}
 			: (columns || all) && form.columnLayout === "equal"
 				? { columns: { count: form.columns } }
-				: allDesign && form.columnLayout === "custom" && ownWidths !== undefined
+				: allColumns && form.columnLayout === "custom" && ownWidths !== undefined
 					? {
 							columns: {
 								count: ownWidths.length,
@@ -1652,7 +1662,7 @@ export function pageSetupCommand(current: DocxCurrentPageSetup, form: DocxPageSe
 							}
 						}
 					: {}),
-		...(aligned || allDesign ? { verticalAlignment: form.verticalAlignment } : {}),
+		...(aligned || (all && support.verticalAlignment) ? { verticalAlignment: form.verticalAlignment } : {}),
 		...(allDesign && !bordered && form.border === "custom" && current.pageBorders !== null
 			? { pageBorders: current.pageBorders }
 			: bordered || (allDesign && form.border !== null && form.border !== "custom")
@@ -1848,16 +1858,20 @@ export function controlLockedKey(locked: NonNullable<DocxControlContext["locked"
 	}
 }
 
-// The text the editor saves into a document (new form controls' placeholders, an empty table of contents), in the
-// user's language as Word writes it in its own: the editing context's strings, made once per document.
-export function docxEditStrings(t: (key: PreviewKey) => string): DocxEditStrings {
+// The text the editor saves into a document (new form controls' placeholders, index cross-references, an empty table
+// of contents, index or bibliography), in the user's language as Word writes it in its own: the editing context's
+// strings, made once per document.
+export function docxEditStrings(t: TFunction<"preview">): DocxEditStrings {
 	return {
 		placeholders: {
 			text: t("previewDocxControlPlaceholderText"),
 			date: t("previewDocxControlPlaceholderDate"),
 			list: t("previewDocxControlPlaceholderList")
 		},
-		noTocEntries: t("previewDocxTocNoEntries")
+		noTocEntries: t("previewDocxTocNoEntries"),
+		indexSee: term => t("previewDocxIndexSeeEntry", { term }),
+		noIndexEntries: t("previewDocxIndexNoEntries"),
+		noSources: t("previewDocxBibliographyNoSources")
 	}
 }
 

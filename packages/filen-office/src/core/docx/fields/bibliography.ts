@@ -1,6 +1,7 @@
 import { OpcError, ZipError } from "../../opc/errors"
 import { escapeAttribute, escapeText, Namespaces, XmlError, type XmlDocument } from "../../xml/index"
 import type { DocxEditContext } from "../edit/context"
+import { DEFAULT_EDIT_STRINGS } from "../edit/strings"
 import type { DocxSourcePerson } from "../edit/commands/fields"
 import type { DocxPackage } from "../package"
 import { fieldTokens } from "./code"
@@ -15,8 +16,8 @@ import { fieldTokens } from "./code"
 
 export const BIBLIOGRAPHY_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
 
-// Word's text for a bibliography without sources (en-US).
-export const NO_SOURCES = "There are no sources in the current document."
+// Word's text for a bibliography without sources (en-US; a host's own is DocxEditStrings.noSources).
+export const NO_SOURCES = DEFAULT_EDIT_STRINGS.noSources
 
 export interface DocxSource {
 	// Unique in the list (case-insensitive): what a CITATION names.
@@ -576,10 +577,14 @@ function referenceEntry(source: DocxSource): string {
 }
 
 // The result of a BIBLIOGRAPHY field: every source of the list (Word's Current List), sorted by author (or title)
-// and year, one per line; undefined when the list names another style.
-export function bibliographyResult(sources: BibliographySources, language: string | undefined): string | undefined {
+// and year, one per line, `noSources` without any; undefined when the list names another style.
+export function bibliographyResult(
+	sources: BibliographySources,
+	language: string | undefined,
+	noSources: string = NO_SOURCES
+): string | undefined {
 	if (!sources.apa) return undefined
-	if (sources.list.length === 0) return NO_SOURCES
+	if (sources.list.length === 0) return noSources
 
 	const collator = new Intl.Collator(language, { sensitivity: "base", numeric: true })
 	const key = (source: DocxSource): string => source.authors[0]?.last ?? source.corporate ?? source.title ?? source.tag

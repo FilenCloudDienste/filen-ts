@@ -1,4 +1,5 @@
 import type { Node } from "prosemirror-model"
+import { DEFAULT_EDIT_STRINGS } from "../edit/strings"
 import { docxSchema } from "../edit/schema"
 import { hasSwitch, parseFieldCode, switchOf, type FieldCode } from "./code"
 
@@ -12,8 +13,8 @@ import { hasSwitch, parseFieldCode, switchOf, type FieldCode } from "./code"
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
 
-// Word's text for an index without entries (en-US).
-export const NO_INDEX_ENTRIES = "No index entries found."
+// Word's text for an index without entries (en-US; a host's own is DocxEditStrings.noIndexEntries).
+export const NO_INDEX_ENTRIES = DEFAULT_EDIT_STRINGS.noIndexEntries
 
 const MAX_LEVELS = 7
 
@@ -41,19 +42,55 @@ function levels(text: string): string[] {
 // Word's Insert Index: a heading per first letter.
 export const INDEX_FIELD_CODE = ' INDEX \\h "A" '
 
-// An XE field's code for an entry (and subentry): the colon and quote are what the code itself uses.
-export function indexEntryCode(input: { entry: string; subentry?: string; see?: string; bold?: boolean; italic?: boolean }): string {
+// An XE field's code for an entry (and subentry): the colon and quote are what the code itself uses. `see` writes the
+// reference to another entry (DocxEditStrings.indexSee), without the quotes and backslashes that would end it.
+export function indexEntryCode(
+	input: { entry: string; subentry?: string; see?: string; bold?: boolean; italic?: boolean },
+	see: (term: string) => string = DEFAULT_EDIT_STRINGS.indexSee
+): string {
 	const text = [input.entry, input.subentry].filter(part => part !== undefined).join(":")
 
-	return ` XE "${text}"${input.see === undefined ? "" : ` \\t "See ${input.see}"`}${input.bold === true ? " \\b" : ""}${input.italic === true ? " \\i" : ""} `
+	return ` XE "${text}"${input.see === undefined ? "" : ` \\t "${see(input.see).replace(/["\\]/g, "")}"`}${input.bold === true ? " \\b" : ""}${input.italic === true ? " \\i" : ""} `
 }
 
 // Where an index entry is: the page index and its number as shown; undefined while not laid out.
 export type IndexPageOf = (pos: number) => { readonly index: number; readonly text: string } | undefined
 
-// The result of an INDEX field with `code` over the XE fields of `doc` (deleted ones left out); undefined while a
-// page is not known.
-export function indexResult(code: FieldCode, doc: Node, pageOf: IndexPageOf, language: string | undefined): string | undefined {
+// The letter whose heading `name` is under ("#" for anything but a letter): its first one in upper case, without its
+// marks or stroke and split from a ligature where `collator` tells no difference ("Ä" is "A" in German, a letter in
+// Swedish), and "Å" for the "Aa" that is one in Danish and Norwegian.
+function indexLetter(name: string, collator: Intl.Collator, language: string | undefined): string {
+	const text = name.normalize("NFC")
+
+	if (/^aa/i.test(text) && collator.compare("Aa", "Å") === 0) return "Å"
+
+	const letter = firstCharacter(firstCharacter(text).toLocaleUpperCase(language))
+
+	if (!/\p{L}/u.test(letter)) return "#"
+
+	const plain = BASE_LETTERS[letter] ?? letter.normalize("NFD").replace(/\p{M}/gu, "").normalize("NFC")
+
+	return collator.compare(plain, letter) === 0 ? firstCharacter(plain) : letter
+}
+
+// The ligatures and stroked letters Unicode has no decomposition for.
+const BASE_LETTERS: Readonly<Record<string, string>> = { Æ: "AE", Œ: "OE", Đ: "D", Ð: "D", Ħ: "H", Ł: "L", Ø: "O" }
+
+function firstCharacter(text: string): string {
+	const point = text.codePointAt(0)
+
+	return point === undefined ? "" : String.fromCodePoint(point)
+}
+
+// The result of an INDEX field with `code` over the XE fields of `doc` (deleted ones left out), `noEntries` without
+// any; undefined while a page is not known.
+export function indexResult(
+	code: FieldCode,
+	doc: Node,
+	pageOf: IndexPageOf,
+	language: string | undefined,
+	noEntries: string = NO_INDEX_ENTRIES
+): string | undefined {
 	const filter = switchOf(code, "f")?.arg?.toLowerCase()
 	const root = entry("")
 	let missing = false
@@ -102,7 +139,7 @@ export function indexResult(code: FieldCode, doc: Node, pageOf: IndexPageOf, lan
 	})
 
 	if (missing) return undefined
-	if (root.children.size === 0) return NO_INDEX_ENTRIES
+	if (root.children.size === 0) return noEntries
 
 	const collator = new Intl.Collator(language, { sensitivity: "base", numeric: true })
 	const entrySeparator = switchOf(code, "e")?.arg ?? ", "
@@ -124,10 +161,10 @@ export function indexResult(code: FieldCode, doc: Node, pageOf: IndexPageOf, lan
 
 	for (const top of sorted(root)) {
 		if (heading !== undefined) {
-			const first = (top.name[0] ?? "").toLocaleUpperCase(language)
-			const group = /\p{L}/u.test(first) ? first : "#"
+			const group = indexLetter(top.name, collator, language)
 
-			if (group !== letter) {
+			// Headings the language sorts as one letter are one, however its entries write it.
+			if (letter === undefined || (group === "#" || letter === "#" ? group !== letter : collator.compare(group, letter) !== 0)) {
 				// \h "A": the letter in place of the "A"; any other text as it is.
 				if (letter !== undefined || heading !== "") lines.push(heading.replace(/A/i, group))
 

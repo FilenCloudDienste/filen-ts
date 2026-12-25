@@ -4,9 +4,9 @@ import { DOCX_TABLE_SORT_KINDS, type DocxTableContext, type DocxTableSortKind } 
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { useInputForm, type DocxInputChannelProps } from "@/features/preview/components/docxEditor.logic"
 import {
-	FORMULA_FORMATS,
 	SEPARATOR_CHOICES,
 	TABLE_CONVERT_FORM,
+	formulaFormats,
 	formulaInstruction,
 	suggestedFormula,
 	tableConvertCommand,
@@ -310,7 +310,7 @@ export function DocxTableFormulaDialog({ editor, table, readOnly, inputRequest, 
 					<DocxChoiceField
 						label={t("previewDocxTableFormulaFormat")}
 						value={form.format === "" ? GENERAL : form.format}
-						items={FORMULA_FORMATS.map(format => ({
+						items={formulaFormats(editor.session.context.model.settings.decimalSymbol).map(format => ({
 							value: format === "" ? GENERAL : format,
 							label: format === "" ? t("previewDocxTableFormulaFormatNone") : format
 						}))}

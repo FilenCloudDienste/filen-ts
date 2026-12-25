@@ -59,5 +59,11 @@ export const previewDocxForms = {
 	/** Docx editor — text saved into the document: a new dropdown list's first entry, shown until an item is chosen (Word's own wording) */
 	previewDocxControlPlaceholderList: "Choose an item.",
 	/** Docx editor — text saved into the document: a table of contents built where the document has no headings (Word's own wording) */
-	previewDocxTocNoEntries: "No table of contents entries found."
+	previewDocxTocNoEntries: "No table of contents entries found.",
+	/** Docx editor — text saved into the document: an index entry's reference to another entry (Word's own wording); {{term}} is that entry, no straight double quotes or backslashes */
+	previewDocxIndexSeeEntry: "See {{term}}",
+	/** Docx editor — text saved into the document: an index built where no index entries are marked (Word's own wording) */
+	previewDocxIndexNoEntries: "No index entries found.",
+	/** Docx editor — text saved into the document: a bibliography built where the document has no sources (Word's own wording) */
+	previewDocxBibliographyNoSources: "There are no sources in the current document."
 } as const

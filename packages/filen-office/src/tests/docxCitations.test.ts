@@ -175,6 +175,7 @@ describe("citation results", () => {
 			].join("\n")
 		)
 		expect(bibliographyResult(list(), "en")).toBe(NO_SOURCES)
+		expect(bibliographyResult(list(), "de", "Keine Quellen.")).toBe("Keine Quellen.")
 		expect(bibliographyResult({ apa: false, list: [BOOK] }, "en")).toBeUndefined()
 	})
 

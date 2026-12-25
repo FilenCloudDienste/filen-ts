@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { FIELD_CATALOGUE } from "../core/docx/edit/commands/fields"
 import { parseDocxEditorCommand } from "../core/docx/edit/commands"
-import { evaluateFormula, formulaText, textNumber, type FormulaScope } from "../core/docx/fields/formula"
+import { numericPicture } from "../core/docx/fields/evaluate"
+import { evaluateFormula, formulaText, textNumber, type FormulaScope, type FormulaSymbols } from "../core/docx/fields/formula"
 import { RevisionView } from "../core/docx/model/index"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor } from "./pagedFixtures"
@@ -185,7 +186,104 @@ describe("formula expressions", () => {
 	})
 })
 
+describe("numeric pictures", () => {
+	const COMMA: FormulaSymbols = { decimal: ",", list: ";" }
+
+	it("fills each digit place where it stands, so text between them stays there", () => {
+		const examples: [number, string, string][] = [
+			[5551234, "000'-'0000", "555-1234"],
+			[5551234567, "(000) 000'-'0000", "(555) 123-4567"],
+			[5551234567, "###'-'###'-'####", "555-123-4567"],
+			[123456789, "000'-'00'-'0000", "123-45-6789"],
+			[1234, "0' '000", "1 234"],
+			// The first place takes the digits there are too many of; unfilled ones are spaces.
+			[98765551234, "000'-'0000", "9876555-1234"],
+			[12, "##'/'##", "  /12"],
+			[7, "00'/'00", "00/07"],
+			// An unquoted hyphen is the sign's place.
+			[5551234, "000-0000", "555 1234"],
+			[-5551234, "000-0000", "555-1234"],
+			[222492, "x#'-'#", "49-2"],
+			[1234567, "#,###'/'###", "1,234,/567"],
+			// Fraction places the same.
+			[1.2345, "0.00' '00", "1.23 45"],
+			[1.5, "0.0#' '#", "1.5 "],
+			[1.5e21, "0' '000.00", "1.5e+21 "],
+			[1e21, "x##", "1e+21"],
+			// Separators before the first place and after the last are text.
+			[2234.5, "est. #,##0.00 incl. VAT, net", "est. 2,234.50 incl. VAT, net"],
+			[1234, "0 pcs.", "1234 pcs."],
+			[0.5, "$.00", "$.50"],
+			// Without a place for them, integer digits go before the decimal separator.
+			[2234.5, ".00", "2234.50"],
+			[-12, "$.##", "-$12"],
+			[1.5e21, ".00", "1.5e+21"],
+			[1e21, "0".repeat(30), "1e+21"]
+		]
+
+		expect(examples.map(([value, picture]) => numericPicture(value, picture))).toEqual(examples.map(example => example[2]))
+	})
+
+	it("reads and writes a decimal comma document's separators", () => {
+		const examples: [number, string, string][] = [
+			[2234.5, "#.##0,00", "2.234,50"],
+			[2234.5, "0,00", "2234,50"],
+			[2234.5, "#.##0", "2.235"],
+			[1234567, "#.###.##0", "1.234.567"],
+			[2234.5, "#.##0,00 €", "2.234,50 €"],
+			[-2234.5, "#.##0,00;(#.##0,00)", "(2.234,50)"],
+			[2234.5, "0,0#", "2234,5"],
+			// Quoted separators are text.
+			[2234.5, "0,00 'a.b'", "2234,50 a.b"],
+			// So are those before the first place and after the last.
+			[2234.5, "#.##0,00 €/Std.", "2.234,50 €/Std."],
+			[2234.5, "0,00 inkl. MwSt.", "2234,50 inkl. MwSt."],
+			[2.5, "0,00 Mio.", "2,50 Mio."],
+			[2234.5, "ca. 0,00", "ca. 2234,50"],
+			[2234, "0 Std.", "2234 Std."],
+			[0.5, ",00", ",50"],
+			[2234.5, ",00", "2234,50"],
+			// Pictures written with a decimal point: the last of both separators is the decimal's, a point without
+			// three places after it is, a comma is not in "#,##0".
+			[2234.5, "#,##0.00", "2.234,50"],
+			[2234.5, "0.00", "2234,50"],
+			[12.5, "0.00%", "12,50%"],
+			[2234.5, "#,##0", "2.235"],
+			[1234567, "$#,###,###", "$1.234.567"],
+			// Nor in the short forms without a place before it.
+			[1234, ",0", "1.234"],
+			[1234, "$,0", "$1.234"],
+			[1234, "$,##0", "$1.234"],
+			[1234.5, "$,0.00", "$1.234,50"],
+			[-2234.5, "$#,##0.00;($#,##0.00)", "($2.234,50)"],
+			[1.5e21, "#.##0,00", "1,5e+21"]
+		]
+
+		expect(examples.map(([value, picture]) => numericPicture(value, picture, COMMA))).toEqual(examples.map(example => example[2]))
+	})
+})
+
 describe("field updates", () => {
+	const COMMA_SETTINGS = '<w:decimalSymbol w:val=","/><w:listSeparator w:val=";"/>'
+
+	it("writes pictures with the document's decimal comma", async () => {
+		const total = (picture: string): string =>
+			table([[text("1.234,50")], [text("1.000,00")], [field(`=SUM(ABOVE) \\# "${picture}"`, "2.234,50")]])
+
+		expect(
+			await updated({
+				body:
+					total("#.##0,00") +
+					p(text("x")) +
+					total("#,##0.00") +
+					p(field('SEQ Item \\r 1234 \\# "#.##0"')) +
+					p(field("=2234,5")) +
+					SECTION,
+				settings: COMMA_SETTINGS
+			})
+		).toEqual(["2.234,50", "2.234,50", "1.234", "2234,5"])
+	})
+
 	it("totals a table column and row, with a numeric picture", async () => {
 		const body = table([
 			[text("Item"), text("Cost")],
@@ -227,6 +325,113 @@ describe("field updates", () => {
 			)
 
 		expect(await updated({ body: body + SECTION })).toEqual(["big", "small", "Thanks", "starts", "", "1", "0", "YES"])
+	})
+
+	it("compares amounts as numbers however they are written, other text and quoted operands as text", async () => {
+		const mark = (id: number, name: string, value: string): string =>
+			`<w:bookmarkStart w:id="${String(id)}" w:name="${name}"/>${text(value)}<w:bookmarkEnd w:id="${String(id)}"/>`
+		const compare = async (marks: Record<string, string>, codes: readonly string[], settings = ""): Promise<string[]> =>
+			updated({
+				body:
+					p(
+						Object.entries(marks)
+							.map(([name, value], index) => mark(index + 1, name, value))
+							.join("")
+					) +
+					p(codes.map(code => field(`COMPARE ${code.replace(/</g, "&lt;").replace(/>/g, "&gt;")}`)).join("")) +
+					SECTION,
+				...(settings === "" ? {} : { settings })
+			})
+		const marks = {
+			Total: "1000.00",
+			Big: "1,500",
+			Price: "$1,500.00",
+			Euro: "1,500 €",
+			Loss: "-$5.00",
+			Credit: "($ 345.56)",
+			Zip: "007",
+			Item: "Item 5",
+			Date: "12.05.2024",
+			Part: "1,2,3",
+			Day: "12/05/2024",
+			Code: "10-200",
+			Trail: "5 ",
+			Minus: " -5 "
+		}
+
+		expect(
+			await compare(marks, [
+				"Total > 500",
+				"Total = 1000",
+				"Big > 500",
+				"Price > 500",
+				"Euro > 500",
+				"Loss < 0",
+				"Loss > -10",
+				"Credit < -300",
+				"1,500 > 500",
+				"Zip = 7",
+				"Big > Total",
+				'Trail = "5"',
+				'Trail = "?"',
+				"Trail = 5",
+				'Minus = "-5"'
+			])
+		).toEqual(Array.from({ length: 15 }, () => "1"))
+		expect(await compare(marks, ['Trail <> "5"'])).toEqual(["0"])
+		expect(
+			await compare(marks, [
+				'Total = "1000.00"',
+				'Big = "1,500"',
+				'Big = "1,*"',
+				'Zip = "007"',
+				'Item = "Item 5"',
+				'Date = "12.05.2024"',
+				'Part = "1,2,3"',
+				'Total = "1000"',
+				'Zip = "7"',
+				"Item > 4",
+				"Part = 123",
+				// An operand that reads as a calculation is its text beside other text, its value beside a number.
+				"Day = 12/05/2024",
+				"Code = 10-200",
+				"Total = 500*2"
+			])
+		).toEqual(["1", "1", "1", "1", "1", "1", "1", "0", "0", "1", "0", "1", "1", "1"])
+		// Any other calculation is its value beside text too; parentheses are its own, not a negative amount.
+		expect(
+			await compare({ Count: "5" }, ['Count*2 = "10"', 'Count+1 = "6"', '1+1 = "2"', 'SUM(2,3) = "5"', "(5) = 5", 'Count*2 = "11"'])
+		).toEqual(["1", "1", "1", "1", "1", "0"])
+		expect(await updated({ body: table([[text("5"), field('IF A1 = "5" "right" "wrong"')]]) + SECTION })).toEqual(["right"])
+
+		// A decimal comma document's numbers; a literal typed with a decimal point there stays one.
+		expect(
+			await compare(
+				{
+					Total: "1.500,00",
+					Euro: "2.000 €",
+					Date: "12.05.2024",
+					Small: "2,5",
+					Spaced: "1 500,00 €",
+					NoBreak: "1\u00a0234\u00a0567",
+					Narrow: "-1\u202f500,5",
+					Room: "12 34"
+				},
+				[
+					"Total > 500",
+					"Euro = 2000",
+					"Date > 13",
+					"Small < 10",
+					"2.5 < 10",
+					"1.500,00 = 1500",
+					"Spaced = 1500",
+					"NoBreak = 1234567",
+					"Narrow = -1500,5",
+					"Room = 1234"
+				],
+				COMMA_SETTINGS
+			)
+		).toEqual(["1", "1", "0", "1", "1", "1", "1", "1", "1", "0"])
 	})
 
 	it("matches wildcards in linear time against adversarial patterns", async () => {

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest"
 import {
+	FORMULA_FORMATS,
 	TABLE_CONVERT_FORM,
+	formulaFormats,
 	formulaInstruction,
 	suggestedFormula,
 	tableConvertCommand,
@@ -46,5 +48,11 @@ describe("table dialogs", () => {
 		expect(formulaInstruction("=SUM(ABOVE)", "#,##0.00")).toBe(' =SUM(ABOVE) \\# "#,##0.00" ')
 		expect(formulaInstruction(" =A1*2 ", "")).toBe(" =A1*2 ")
 		expect(formulaInstruction("SUM(ABOVE)", "")).toBeNull()
+	})
+
+	it("offers number formats with the document's separators", () => {
+		expect(formulaFormats(undefined)).toEqual(FORMULA_FORMATS)
+		expect(formulaFormats(".")).toEqual(FORMULA_FORMATS)
+		expect(formulaFormats(",")).toEqual(["", "0", "0,00", "#.##0", "#.##0,00", "0%", "0,00%", "$#.##0,00;($#.##0,00)"])
 	})
 })

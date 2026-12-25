@@ -5,12 +5,14 @@ import { parseNumbering, type Numbering } from "../numbering/index"
 import { gateReasons, withGate, type DocxGateReason, type DocxPackage } from "../package"
 import { gateLifted, protectionMode, protectionOf, readOnlyExceptions, type DocxProtectionChange } from "./protection"
 import { bindingsKnown, partHasBindings } from "../forms/binding"
-import { DEFAULT_PLACEHOLDERS, type ControlPlaceholders } from "../forms/controls"
 import { PropsStore } from "../props/index"
 import { DocxStyles, PropertyResolver, parseStyles, styleSettings } from "../styles/index"
 import { parseTheme } from "../theme/index"
 import type { NewList } from "./formats"
 import { RunBases } from "./formatting"
+import { DEFAULT_EDIT_STRINGS, type DocxEditStrings } from "./strings"
+
+export { DEFAULT_EDIT_STRINGS, type DocxEditStrings }
 
 // What editing one document needs besides the model: the shared property store (so run bases intern
 // with everything else), styles, numbering and the resolver for the formatting state of a selection.
@@ -66,19 +68,6 @@ export function authorInitials(name: string): string | undefined {
 		.slice(0, 9)
 
 	return initials === "" ? undefined : initials
-}
-
-// Text commands write into the document (Word writes these in its UI language): the placeholders of new content
-// controls (a new drop-down list's first entry is the list one) and a table of contents without entries.
-export interface DocxEditStrings {
-	readonly placeholders: ControlPlaceholders
-	readonly noTocEntries: string
-}
-
-// Word's en-US texts.
-export const DEFAULT_EDIT_STRINGS: DocxEditStrings = {
-	placeholders: DEFAULT_PLACEHOLDERS,
-	noTocEntries: "No table of contents entries found."
 }
 
 export type DocxIdSpace = keyof MaxIds

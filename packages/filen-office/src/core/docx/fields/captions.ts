@@ -41,7 +41,7 @@ function deleted(node: Node): boolean {
 	return marks.deletion.isInSet(node.marks) !== undefined || marks.move_from.isInSet(node.marks) !== undefined
 }
 
-// The paragraphs of `doc` holding a SEQ field (outside locked blocks), by the first one's identifier, in order.
+// The paragraphs of `doc` holding a SEQ field that counts (outside locked blocks), by the first one's identifier, in order.
 export function captionsOf(doc: Node): readonly DocxCaption[] {
 	let captions = CAPTIONS.get(doc)
 
@@ -60,7 +60,8 @@ export function captionsOf(doc: Node): readonly DocxCaption[] {
 
 			const code = parseFieldCode(child.attrs["instruction"] as string)
 
-			if (code.type !== "SEQ" || code.args[0] === undefined) return
+			// One naming a bookmark shows another caption's number.
+			if (code.type !== "SEQ" || code.args[0] === undefined || code.args.length > 1) return
 
 			identifier = code.args[0]
 			end = pos + 1 + offset + child.nodeSize

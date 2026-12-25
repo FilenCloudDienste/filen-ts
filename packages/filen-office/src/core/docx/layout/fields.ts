@@ -47,7 +47,8 @@ export interface FieldInfo {
 }
 
 // A STYLEREF field (§17.16.5.59): the style it names (a style name, or 1-9 for Heading 1-9), from the bottom of
-// the page up (\l), and the paragraph's list number in place of its text (\n, \r, \w; \t without its words).
+// the page up (\l), and the paragraph's list number in place of its text (\n, \r, \w; \t without its words; \s, which
+// Word writes for the chapter number of a caption, the number alone).
 export interface StyleRefCode {
 	readonly style: string
 	readonly last: boolean
@@ -117,7 +118,10 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 		const code = parseFieldCode(instruction)
 		const style = code.args[0]?.trim()
 
-		if (style === undefined || style === "") return OTHER
+		// \p shows where the paragraph is: its stored result.
+		if (style === undefined || style === "" || hasSwitch(code, "p")) return OTHER
+
+		const alone = hasSwitch(code, "s")
 
 		return {
 			kind: FieldKind.STYLEREF,
@@ -125,8 +129,8 @@ export function fieldInfo(instruction: string, part?: StoryPart, item = -1): Fie
 			styleRef: {
 				style,
 				last: hasSwitch(code, "l"),
-				number: hasSwitch(code, "n") || hasSwitch(code, "r") || hasSwitch(code, "w"),
-				plain: hasSwitch(code, "t"),
+				number: alone || hasSwitch(code, "n") || hasSwitch(code, "r") || hasSwitch(code, "w"),
+				plain: alone || hasSwitch(code, "t"),
 				code
 			}
 		}
@@ -169,15 +173,19 @@ export function styleRefKey(style: string): string {
 }
 
 // What a STYLEREF shows of the paragraph it found: its text (tabs and line breaks as spaces), or its list number
-// as shown without the trailing period and space (\t: without the level text's words around the numbers), then
-// its \* case.
+// as shown without the trailing period and space (\t: without the level text's words around the numbers; \s:
+// without the delimiters around them either), then its \* case.
 export function styleRefText(code: StyleRefCode, hit: StyleRefHit): string | undefined {
 	if (code.number) {
 		if (hit.number === undefined) return undefined
 
 		const number = code.plain && hit.levelText !== undefined ? plainListNumber(hit.levelText, hit.number) : hit.number
 
-		return caseFormat(number.replace(/[.\s]+$/u, ""), code.code)
+		const trimmed = hasSwitch(code.code, "s")
+			? number.replace(/^[^\p{L}\p{M}\p{N}]+/u, "").replace(/[^\p{L}\p{M}\p{N}]+$/u, "")
+			: number.replace(/[.\s]+$/u, "")
+
+		return caseFormat(trimmed, code.code)
 	}
 
 	return caseFormat(hit.text.replace(/[\t\n]/g, " ").trim(), code.code)
@@ -259,11 +267,11 @@ export function numberText(value: number, format: string | undefined, language?:
 }
 
 // A number `value` as a field with code `code` shows it: under its \# picture, else as `text` (in the format of its
-// \* switch, else its default one); then in the case its \* switches ask for.
-export function codedNumber(value: number, code: FieldCode, text: string): string {
+// \* switch, else its default one); then in the case its \* switches ask for. `decimal`: the document's decimal symbol.
+export function codedNumber(value: number, code: FieldCode, text: string, decimal = "."): string {
 	const picture = switchOf(code, "#")?.arg
 
-	return caseFormat(picture === undefined ? text : numericPicture(value, picture), code)
+	return caseFormat(picture === undefined ? text : numericPicture(value, picture, { decimal }), code)
 }
 
 export interface FormFieldLook {

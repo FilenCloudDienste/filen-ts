@@ -67,6 +67,12 @@ export function tableConvertCommand(toText: boolean, form: DocxTableConvertForm)
 // The number formats Word's Formula dialog offers (its \# pictures); "" for none.
 export const FORMULA_FORMATS = ["", "0", "0.00", "#,##0", "#,##0.00", "0%", "0.00%", "$#,##0.00;($#,##0.00)"] as const
 
+// The formats with the separators of a document whose decimal symbol is `decimal` (w:decimalSymbol), as its Word
+// writes them.
+export function formulaFormats(decimal: string | undefined): readonly string[] {
+	return decimal === "," ? FORMULA_FORMATS.map(format => format.replace(/[.,]/g, char => (char === "." ? "," : "."))) : FORMULA_FORMATS
+}
+
 // Word's first suggestion: the cells above when there are any, else those to the left.
 export function suggestedFormula(table: DocxTableContext): string {
 	return table.fromRow > 0 ? "=SUM(ABOVE)" : "=SUM(LEFT)"

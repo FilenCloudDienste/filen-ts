@@ -2,11 +2,18 @@ import type { Node as ProseMirrorNode } from "prosemirror-model"
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
-import { crossReferenceRefusal, docxSchema, parseDocxEditorCommand, type DocxEditContext } from "@filen/office/core/docx/edit"
+import {
+	DEFAULT_EDIT_STRINGS,
+	crossReferenceRefusal,
+	docxSchema,
+	parseDocxEditorCommand,
+	type DocxEditContext
+} from "@filen/office/core/docx/edit"
 import { prepareDocxSave, saveDocx } from "@filen/office/core/docx/write"
 import type { DocxPackage } from "@filen/office/core/docx"
 import { docxReferenceTargets, type PagedEditor } from "@filen/office/core/docx/paged"
 import { sessionBookmarks } from "../core/docx/fields/bookmarks"
+import { captionsOf } from "../core/docx/fields/captions"
 import { parseFieldCode } from "../core/docx/fields/code"
 import { SELF_REFERENCE } from "../core/docx/fields/evaluate"
 import { indexResult, NO_INDEX_ENTRIES } from "../core/docx/fields/indexes"
@@ -155,6 +162,54 @@ describe("insert caption", () => {
 		expect(xml).toContain(`<w:pStyle w:val="${styleId}"/>`)
 		expect(xml).toContain("SEQ Figure \\* ARABIC")
 		expect(styles).toContain('<w:name w:val="caption"/>')
+	})
+
+	it("shows the number of a bookmarked caption for SEQ with a bookmark, which numbers nothing itself", async () => {
+		const seq = (code: string, stored: string): string =>
+			`<w:fldSimple w:instr=" SEQ ${code} "><w:r><w:t>${stored}</w:t></w:r></w:fldSimple>`
+		const figure = (stored: string): string => `<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r>${seq("Figure", stored)}</w:p>`
+		const marked = (id: number, name: string, stored: string): string =>
+			`<w:p><w:bookmarkStart w:id="${String(id)}" w:name="${name}"/>${seq("Figure", stored)}<w:bookmarkEnd w:id="${String(id)}"/></w:p>`
+		const opened = await open({
+			body:
+				marked(1, "F1", "1") +
+				figure("2") +
+				`<w:p>${seq("Figure f1", "9")}${seq("Figure F3", "9")}${seq("Figure Missing", "9")}${seq("Table F1", "9")}${seq("Figure F1 \\r 7", "9")}${seq("Figure Near", "9")}</w:p>` +
+				marked(2, "F3", "3") +
+				'<w:p><w:bookmarkStart w:id="3" w:name="Near"/><w:r><w:t>Below it</w:t></w:r><w:bookmarkEnd w:id="3"/></w:p>'
+		})
+		const session = opened.editor.session
+
+		expect(await opened.editor.execute({ type: "field.updateAll" })).toBe(true)
+		expect(paragraphs(session.state.doc)).toEqual([
+			"{SEQ=1}",
+			"Figure {SEQ=2}",
+			"{SEQ=1}{SEQ=3}{SEQ=9}{SEQ=9}{SEQ=1}{SEQ=3}",
+			"{SEQ=3}",
+			"Below it"
+		])
+
+		// A caption inserted before the second bookmark moves the numbers after it, and is the only one added.
+		select(opened.editor, find(session.state.doc, "Figure") + 2)
+		expect(
+			opened.editor.execute({
+				type: "caption.insert",
+				label: "Figure",
+				position: "above",
+				format: "ARABIC",
+				excludeLabel: true,
+				text: ""
+			})
+		).toBe(true)
+		expect(paragraphs(session.state.doc)).toEqual([
+			"{SEQ=1}",
+			"{SEQ=2}",
+			"Figure {SEQ=3}",
+			"{SEQ=1}{SEQ=4}{SEQ=9}{SEQ=9}{SEQ=1}{SEQ=4}",
+			"{SEQ=4}",
+			"Below it"
+		])
+		expect(captionsOf(session.state.doc).map(entry => entry.text)).toEqual(["1", "2", "Figure 3", "4"])
 	})
 
 	it("goes above the table the caret is in, numbered without the label when asked", async () => {
@@ -988,5 +1043,57 @@ describe("index", () => {
 			NO_INDEX_ENTRIES
 		)
 		expect(indexResult(parseFieldCode(" INDEX "), doc, () => undefined, "en")).toBeUndefined()
+	})
+
+	it("gives each letter one heading, as the language tells letters apart", () => {
+		const headings = (language: string, ...names: string[]): string[] => {
+			const doc = docxSchema.nodes.doc.create(null, [
+				nodes.paragraph.create(
+					null,
+					names.map(name => nodes.field.create({ type: "XE", instruction: ` XE "${name}" \\t "x" ` }))
+				)
+			])
+
+			return (indexResult(parseFieldCode(' INDEX \\h "A" '), doc, () => undefined, language) ?? "")
+				.split("\n")
+				.filter(line => !line.endsWith(", x"))
+		}
+
+		expect(headings("de-DE", "Apfel", "Ähre", "Ärger", "Auto", "Zoo", "Übel", "Uhr", "Unter")).toEqual(["A", "U", "Z"])
+		expect(headings("fr-FR", "Eau", "École", "Effet", "Été", "Odeur", "Œuvre", "Offre", "Æon", "Air")).toEqual(["A", "E", "O"])
+		// Letters of their own, in either form of the text.
+		expect(headings("sv-SE", "Apa", "Ärta", "A\u0308pple", "Öl", "Ål", "Zoo")).toEqual(["A", "Z", "Å", "Ä", "Ö"])
+		expect(headings("da-DK", "Abe", "Ærø", "Ørn")).toEqual(["A", "Æ", "Ø"])
+		// "Aa" is the letter Å in Danish and Norwegian, two letters elsewhere.
+		expect(headings("da-DK", "Abe", "Zoo", "Åbo", "Aalborg", "Århus", "Aarhus")).toEqual(["A", "Z", "Å"])
+		expect(headings("nb-NO", "Abel", "Aasen", "aase")).toEqual(["A", "Å"])
+		expect(headings("en", "Aaron", "Abel")).toEqual(["A"])
+		expect(headings("ko-KR", "가방", "나무")).toEqual(["가", "나"])
+		expect(headings("en", "1984", "42", "Apple", "élan", "Echo")).toEqual(["#", "A", "E"])
+		// A letter with a stroke has no decomposition.
+		expect(headings("en", "Đakovo", "Durham", "Łódź", "London", "Lviv", "Ørsted", "Oslo", "Otter")).toEqual(["D", "L", "O"])
+		expect(headings("pl-PL", "Lublin", "Łódź")).toEqual(["L", "Ł"])
+	})
+
+	it("writes the cross-reference and the empty index in the host's language", async () => {
+		const opened = await open({ body: p("Pome") + p("Index here") })
+		const editor = opened.editor
+		const doc = (): ProseMirrorNode => editor.session.state.doc
+
+		Object.assign(opened.context, {
+			strings: {
+				...DEFAULT_EDIT_STRINGS,
+				indexSee: (term: string) => `"${term}\\" を参照`,
+				noIndexEntries: "Keine Einträge.",
+				noSources: "Keine Quellen."
+			}
+		})
+		select(editor, find(doc(), "Index here") + 10)
+		expect(await editor.execute({ type: "index.insert" })).toBe(true)
+		expect(doc().lastChild?.lastChild?.attrs["result"]).toBe("Keine Einträge.")
+		select(editor, 5)
+		expect(editor.execute({ type: "index.mark", entry: "Pome", see: "$&" })).toBe(true)
+		// Quotes and backslashes would end the field's argument.
+		expect(fieldCodes(doc())[0]).toBe('XE "Pome" \\t "$& を参照"')
 	})
 })
