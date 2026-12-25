@@ -1,4 +1,4 @@
-import { findPattern } from "../../core/docx/findPattern"
+import { findPattern, passEmptyMatch } from "../../core/docx/findPattern"
 import { LINE_INTS, LineInt } from "../../core/text/displayList"
 import { nfcWithMap, type NfcText } from "../../core/text/nfc"
 import { DOCX_FIND_LIMIT, FIND_INTS, type DocxFindOptions } from "./protocol"
@@ -205,7 +205,7 @@ export class DocxFinder {
 				const foundEnd = found + match[0].length
 
 				if (foundEnd === found) {
-					pattern.lastIndex++
+					passEmptyMatch(pattern, match)
 
 					continue
 				}

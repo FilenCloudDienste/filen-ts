@@ -23,7 +23,11 @@ const marks = docxSchema.marks
 const NEXT: Readonly<Record<"title" | "upper" | "lower", "title" | "upper" | "lower">> = { lower: "title", title: "upper", upper: "lower" }
 const UPPER = /\p{Lu}/u
 const LOWER = /\p{Ll}/u
+const UPPERCASE = /\p{Uppercase}/u
 const LETTER = /[\p{L}\p{N}]/u
+const CASED = /\p{Cased}/u
+const CASE_IGNORABLE = /\p{Case_Ignorable}/u
+const CAPITAL_SIGMA = "\u03a3"
 // Validated language tags (an invalid one throws from toLocale*Case): undefined maps without a locale.
 const LOCALES = new Map<string, string | undefined>()
 
@@ -118,26 +122,64 @@ function sentenceStarts(text: string): Uint8Array {
 	return starts
 }
 
-// Every letter's case swapped, a code point at a time.
-function toggled(text: string, locale: string | undefined): string {
-	let out = ""
+// Which capital sigmas of `text` end a word (1), by Unicode's Final_Sigma: a cased letter before it and none after,
+// case-ignorable characters (accents, apostrophes, format characters) skipped. toLowerCase() applies it only within
+// the string it is given, which here is part of a word.
+function finalSigmas(text: string): Uint8Array {
+	const finals = new Uint8Array(text.length)
+	let cased = false
+	// The capital sigma with a cased letter before it that nothing but case-ignorable characters follow so far.
+	let open = -1
+	let at = 0
 
 	for (const char of text) {
-		const upper = char.toLocaleUpperCase(locale)
+		if (!CASE_IGNORABLE.test(char)) {
+			const wasCased = cased
 
-		out += upper === char ? char.toLocaleLowerCase(locale) : upper
+			cased = CASED.test(char)
+
+			if (open !== -1 && !cased) finals[open] = 1
+
+			open = wasCased && char === CAPITAL_SIGMA ? at : -1
+		}
+
+		at += char.length
+	}
+
+	if (open !== -1) finals[open] = 1
+
+	return finals
+}
+
+// `text` (at `offset` in the joined text) in lower case, its capital sigmas by their place in the joined text.
+function lowered(text: string, offset: number, finals: Uint8Array | undefined, locale: string | undefined): string {
+	const source =
+		finals === undefined ? text : text.replaceAll(CAPITAL_SIGMA, (_, at: number) => (finals[offset + at] === 1 ? "\u03c2" : "\u03c3"))
+
+	return source.toLocaleLowerCase(locale)
+}
+
+// Every letter's case swapped, a code point at a time (Greek's upper case of an accented capital drops its accent,
+// so what is upper case is asked of the character).
+function toggled(text: string, offset: number, finals: Uint8Array | undefined, locale: string | undefined): string {
+	let out = ""
+	let at = offset
+
+	for (const char of text) {
+		out += UPPERCASE.test(char) ? lowered(char, at, finals, locale) : char.toLocaleUpperCase(locale)
+		at += char.length
 	}
 
 	return out
 }
 
-function mapped(piece: TextPiece, mode: CaseMode, starts: Uint8Array | undefined): string {
+function mapped(piece: TextPiece, mode: CaseMode, starts: Uint8Array | undefined, finals: Uint8Array | undefined): string {
 	const locale = localeOf(piece.node)
 	const text = piece.text
 
 	if (mode === "upper") return text.toLocaleUpperCase(locale)
-	if (mode === "toggle") return toggled(text, locale)
-	if (mode === "lower" || starts === undefined) return text.toLocaleLowerCase(locale)
+	if (mode === "toggle") return toggled(text, piece.offset, finals, locale)
+	if (mode === "lower" || starts === undefined) return lowered(text, piece.offset, finals, locale)
 
 	let out = ""
 	let k = 0
@@ -156,7 +198,7 @@ function mapped(piece: TextPiece, mode: CaseMode, starts: Uint8Array | undefined
 
 		while (end < text.length && starts[piece.offset + end] !== 1) end++
 
-		out += text.slice(k, end).toLocaleLowerCase(locale)
+		out += lowered(text.slice(k, end), piece.offset + k, finals, locale)
 		k = end
 	}
 
@@ -229,6 +271,21 @@ function textPieces(doc: Node, ranges: readonly { readonly from: number; readonl
 	return { pieces, text }
 }
 
+// finalSigmas of the joined text of `pieces`, read with the rest of the paragraphs the first and the last of them are
+// in: a selection may start or end inside a word.
+function finalSigmasIn(doc: Node, pieces: readonly TextPiece[], text: string): Uint8Array | undefined {
+	const first = pieces[0]
+	const last = pieces.at(-1)
+
+	if (first === undefined || last === undefined || !text.includes(CAPITAL_SIGMA)) return undefined
+
+	const head = textPieces(doc, [{ from: doc.resolve(first.from).start(), to: first.to }]).text
+	const tail = textPieces(doc, [{ from: last.from, to: doc.resolve(last.to).end() }]).text
+	const before = head.slice(0, head.length - first.text.length)
+
+	return finalSigmas(before + text + tail.slice(last.text.length)).subarray(before.length)
+}
+
 // The replace of only what differs between `before` and `after` (never splitting a surrogate pair), so the
 // rest of the run, and a tracked change's record of it, stays.
 function diffOf(piece: TextPiece, after: string): { readonly from: number; readonly to: number; readonly text: Node | undefined } {
@@ -268,21 +325,24 @@ export function changeCase(context: StoryCommandContext, to?: CaseMode): Transac
 
 	if (to !== undefined) {
 		const starts = to === "title" ? wordStarts(text) : to === "sentence" ? sentenceStarts(text) : undefined
+		const finals = to === "upper" ? undefined : finalSigmasIn(state.doc, pieces, text)
 
-		results = pieces.map(piece => mapped(piece, to, starts))
+		results = pieces.map(piece => mapped(piece, to, starts, finals))
 	} else {
 		let mode = firstCaseMode(text)
 
 		if (mode === undefined) return null
 
 		let starts: Uint8Array | undefined
+		let finals: Uint8Array | undefined
 
 		for (let tries = 0; tries < 3; tries++, mode = NEXT[mode]) {
 			if (mode === "title") starts ??= wordStarts(text)
+			if (mode !== "upper") finals ??= finalSigmasIn(state.doc, pieces, text)
 
 			const current = mode
 
-			results = pieces.map(piece => mapped(piece, current, starts))
+			results = pieces.map(piece => mapped(piece, current, starts, finals))
 
 			if (results.some((result, k) => result !== pieces[k]?.text)) break
 		}
@@ -290,7 +350,6 @@ export function changeCase(context: StoryCommandContext, to?: CaseMode): Transac
 
 	const caret = selection.empty ? selection.from : undefined
 	const changes: { readonly from: number; readonly to: number; readonly text: Node | undefined }[] = []
-	let shift = 0
 
 	for (let k = 0; k < pieces.length; k++) {
 		const piece = pieces[k] as TextPiece
@@ -299,11 +358,6 @@ export function changeCase(context: StoryCommandContext, to?: CaseMode): Transac
 		if (result === piece.text) continue
 
 		changes.push(diffOf(piece, result))
-
-		if (caret !== undefined) {
-			if (piece.to <= caret) shift += result.length - piece.text.length
-			else if (piece.from < caret) shift += Math.min(caret - piece.from, result.length) - (caret - piece.from)
-		}
 	}
 
 	// In document order (a selection's ranges need not be), rebuilt in few steps: a step per run would copy the
@@ -314,8 +368,18 @@ export function changeCase(context: StoryCommandContext, to?: CaseMode): Transac
 
 	if (tr === null || tr === "tooLarge") return null
 
-	// The caret stays where it was in the word (a replaced span would carry it to its end).
-	if (caret !== undefined) tr.setSelection(TextSelection.create(tr.doc, caret + shift))
+	// The caret stays where it was in the word: a change it is inside of would carry it to its end, or while changes
+	// are tracked (the old text kept before the new) leave it in the deleted text, where nothing can be typed. At a
+	// change's start it goes after the old text too: that may join a deletion right before the caret.
+	if (caret !== undefined) {
+		const inside = changes.find(change => change.from <= caret && caret < change.to)
+		const at =
+			inside === undefined
+				? tr.mapping.map(caret)
+				: tr.mapping.map(inside.to) - Math.max(0, (inside.text?.nodeSize ?? 0) - (caret - inside.from))
+
+		tr.setSelection(TextSelection.create(tr.doc, at))
+	}
 
 	// Its own undo step (one rebuild touching the last one's ranges would join it).
 	return closeHistory(tr).scrollIntoView()

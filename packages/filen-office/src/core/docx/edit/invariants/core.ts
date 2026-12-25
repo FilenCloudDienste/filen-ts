@@ -28,6 +28,7 @@ import {
 	NO_WRAPPERS,
 	REVISION_MARKS,
 	WRAPPER_MARKS,
+	ZERO_WIDTH_ATOMS,
 	docxSchema,
 	endsWithTable,
 	inlineLevel,
@@ -1361,7 +1362,8 @@ export function invariantViolation(tr: Transaction): string | undefined {
 		if (violation !== undefined) return violation
 	}
 
-	// Nothing may be inserted strictly inside deleted (or moved-away) text: it is read-only.
+	// Nothing may be inserted strictly inside deleted (or moved-away) text: it is read-only. What stands between two
+	// pieces of it may be replaced (within a paragraph: a paragraph mark between them may be deleted with them).
 	for (let index = 0; index < tr.steps.length; index++) {
 		const step = tr.steps[index]
 		const doc = tr.docs[index]
@@ -1371,15 +1373,21 @@ export function invariantViolation(tr: Transaction): string | undefined {
 		for (const replace of replacesOf(step)) {
 			if (replace.slice.size === 0) continue
 
-			const before = wholeBefore(ordered(doc).resolve(replace.from).$pos)
-			const after = wholeAfter(ordered(doc).resolve(replace.to).$pos)
+			const { $pos: $from, start } = ordered(doc).resolve(replace.from)
+			const { $pos: $to, start: startTo } = ordered(doc).resolve(replace.to)
+			const before = wholeBefore($from)
+			const after = wholeAfter($to)
 
 			if (before === null || after === null || !before.isInline || !after.isInline) continue
 
+			const within = start + $from.start() === startTo + $to.start()
+			// The first and last node replaced (nothing replaced: those on the other side).
+			const first = wholeAfter($from)?.marks ?? []
+			const last = wholeBefore($to)?.marks ?? []
+
 			for (const mark of before.marks) {
-				if ((mark.type === docxSchema.marks.deletion || mark.type === docxSchema.marks.move_from) && mark.isInSet(after.marks)) {
-					return "deletedText"
-				}
+				if (mark.type !== docxSchema.marks.deletion && mark.type !== docxSchema.marks.move_from) continue
+				if (mark.isInSet(after.marks) && (!within || mark.isInSet(first) || mark.isInSet(last))) return "deletedText"
 			}
 		}
 	}
@@ -1588,7 +1596,7 @@ function textStart(doc: Node, pos: number): number | undefined {
 
 // Range ends (and comment references, which Word wants after their range's start) and the start each
 // follows.
-const RANGE_STARTS: ReadonlyMap<string, string> = new Map([
+export const RANGE_STARTS: ReadonlyMap<string, string> = new Map([
 	["bookmarkEnd", "bookmarkStart"],
 	["commentRangeEnd", "commentRangeStart"],
 	["commentReference", "commentRangeStart"],
@@ -1655,6 +1663,22 @@ function rangePlaces(doc: Node): Map<string, MarkerPlace> {
 	visit(doc, -1)
 
 	return places
+}
+
+// Whether the document has content between two positions (markers and Word's bookkeeping aside) other than what an
+// edit inserted (`made`).
+function contentLeft(walk: OrderedDoc, from: number, to: number, made: (from: number, to: number) => boolean): boolean {
+	let found = false
+
+	if (from < to) {
+		walk.nodesBetween(from, to, (node, pos) => {
+			found ||= node.isLeaf && !ZERO_WIDTH_ATOMS.has(node.type) && !made(Math.max(from, pos), Math.min(to, pos + node.nodeSize))
+
+			return !found
+		})
+	}
+
+	return found
 }
 
 // Adds to `carried` the range ends in the `before` list of the block right after a deleted range whose starts
@@ -2531,7 +2555,8 @@ export function repairTransaction(
 		)
 
 		// Markers a deletion took out, by key, with where the deletion ended up.
-		const candidates = new Map<string, { marker: MarkerAttrs; pos: number }>()
+		const candidates = new Map<string, { marker: MarkerAttrs; pos: number; alone: boolean }>()
+		let madeHere: ((from: number, to: number) => boolean) | undefined
 
 		// What earlier steps inserted, by step (asked for each node a deletion takes).
 		const madeBy = new Map<number, ((from: number, to: number) => boolean) | undefined>()
@@ -2595,22 +2620,10 @@ export function repairTransaction(
 
 			if (found.size === 0) continue
 
-			for (const [key, marker] of found) candidates.set(key, { marker, pos })
-		}
+			// Whether the deletion took nothing else.
+			const alone = found.size === range.to - range.from
 
-		// A comment whose range and reference the deletion took whole goes with them, as in Word (the save leaves
-		// the comment out); one that keeps any of them keeps all.
-		for (const [key, { marker }] of candidates) {
-			if (marker.kind !== "commentReference" || marker.id === null) continue
-
-			const start = `commentRangeStart:${marker.id}`
-			const end = `commentRangeEnd:${marker.id}`
-
-			if (candidates.has(start) && candidates.has(end)) {
-				candidates.delete(key)
-				candidates.delete(start)
-				candidates.delete(end)
-			}
+			for (const [key, marker] of found) candidates.set(key, { marker, pos, alone })
 		}
 
 		if (candidates.size === 0) return
@@ -2633,6 +2646,29 @@ export function repairTransaction(
 		}
 
 		for (const marker of tr.doc.attrs["end"] as MarkerList) present.add(markerKey(marker))
+
+		// A comment whose range and reference the deletion took goes with all of its text, as in Word (the save leaves
+		// the comment out), or with them alone; one that keeps any of them, or any of the text, keeps all.
+		for (const [key, reference] of candidates) {
+			if (reference.marker.kind !== "commentReference" || reference.marker.id === null) continue
+
+			const startKey = `commentRangeStart:${reference.marker.id}`
+			const endKey = `commentRangeEnd:${reference.marker.id}`
+			const start = candidates.get(startKey)
+			const end = candidates.get(endKey)
+
+			if (start === undefined || end === undefined) continue
+
+			if (present.has(startKey) || present.has(endKey) || present.has(key)) continue
+
+			const alone = start.alone && end.alone && reference.alone
+
+			if (!alone && contentLeft(walk, start.pos, end.pos, (madeHere ??= containment(insertions)))) continue
+
+			candidates.delete(key)
+			candidates.delete(startKey)
+			candidates.delete(endKey)
+		}
 
 		for (const [key, { marker, pos }] of candidates) {
 			if (present.has(key)) continue

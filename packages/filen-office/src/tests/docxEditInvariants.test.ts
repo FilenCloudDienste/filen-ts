@@ -1,5 +1,3 @@
-import { setFlagsFromString } from "node:v8"
-import { runInNewContext } from "node:vm"
 import { Fragment, Slice, type Node } from "prosemirror-model"
 import { NodeSelection, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { canJoin, canSplit } from "prosemirror-transform"
@@ -24,6 +22,7 @@ import { SetMarksStep } from "../core/docx/edit/marks"
 import { RICH, markerKeys, openBytes, openSpec, sessionOf } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
+import { liveHeap } from "./liveHeap"
 import { expectCollected } from "./retained"
 import { ZIP_ENTRY_TIME } from "./zipTime"
 import { rng as random } from "./mulberry32"
@@ -280,6 +279,53 @@ describe("docx editing invariants", () => {
 		expect(pieces).toContainEqual(["NEW", ["run"]])
 		expect(pieces).toContainEqual(["ins", ["insertion", "run"]])
 		expect(pieces).toContainEqual(["erted", ["insertion", "run"]])
+	})
+
+	it("replaces text between two pieces of deleted text, but nothing of them", async () => {
+		const session = await sessionOf({ body: p("abcde") })
+
+		session.context.identity.author = "Ann"
+		session.context.review.tracking = true
+		expect(session.dispatch(session.state.tr.delete(4, 6).delete(1, 3))).toBe(true)
+		session.context.review.tracking = false
+
+		const deletions = [session.state.doc.nodeAt(1), session.state.doc.nodeAt(4)].map(node =>
+			node?.marks.find(mark => mark.type.name === "deletion")
+		)
+
+		// One edit records both as the same deletion.
+		expect(deletions[0]?.eq(deletions[1] as NonNullable<(typeof deletions)[1]>)).toBe(true)
+		expect(session.dispatch(session.state.tr.insertText("X", 2, 4))).toBe(false)
+		expect(session.dispatch(session.state.tr.insertText("X", 3, 5))).toBe(false)
+		expect(session.dispatch(session.state.tr.insertText("X", 3, 4))).toBe(true)
+		expect(session.state.doc.child(0).textContent).toBe("abXde")
+	})
+
+	it("replaces no deleted paragraph mark, nor what stands next to one, between two pieces of deleted text", async () => {
+		// Deleted: "cd", the paragraph mark and "ef", then all of it but the "d" before the mark.
+		for (const [deleted, from] of [
+			[[[3, 9]], 5],
+			[
+				[
+					[5, 9],
+					[3, 4]
+				],
+				4
+			]
+		] as const) {
+			const session = await sessionOf({ body: p("abcd") + p("efgh") })
+			const tr = session.state.tr
+
+			for (const [start, end] of deleted) tr.delete(start, end)
+
+			session.context.identity.author = "Ann"
+			session.context.review.tracking = true
+			expect(session.dispatch(tr)).toBe(true)
+			session.context.review.tracking = false
+			expect(session.state.doc.childCount).toBe(2)
+			expect(session.dispatch(session.state.tr.insertText("X", from, 7))).toBe(false)
+			expect(session.state.doc.childCount).toBe(2)
+		}
 	})
 
 	it("tells refusal listeners about each edit the invariants refused, not about accepted, selection-only or read-only ones", async () => {
@@ -1087,9 +1133,6 @@ describe("docx editing invariants", () => {
 	})
 
 	it("lets a closed session's document go", async () => {
-		setFlagsFromString("--expose-gc")
-
-		const gc = runInNewContext("gc") as () => void
 		const opened = await openSpec({ body: p("one") + p("two") })
 		const refs = (() => {
 			const session = new DocxEditorSession(opened.context)
@@ -1103,8 +1146,8 @@ describe("docx editing invariants", () => {
 			return ref
 		})()
 
-		await new Promise(resolve => setTimeout(resolve, 0))
-		gc()
+		// A function being optimized in the background may hold the document for a moment.
+		await liveHeap()
 		expectCollected(refs)
 	})
 

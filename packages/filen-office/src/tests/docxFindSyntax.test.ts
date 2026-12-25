@@ -1,6 +1,6 @@
 import type { Node } from "prosemirror-model"
 import { TextSelection, type Transaction } from "prosemirror-state"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	DocxEditorSession,
 	FindChar,
@@ -164,6 +164,31 @@ describe("find with special characters", () => {
 		expect(covered(doc, "a^tb^lc")).toEqual(["a\tb\nc"])
 		expect(covered(doc, "\\tb\\n", { syntax: "regex" })).toEqual(["\tb\n"])
 		expect(findInStory(doc, "ab")).toEqual([])
+	})
+
+	it("goes on past an empty match next to a character outside the BMP", async () => {
+		const { doc } = (await sessionOf({ body: p("a\u{1F600}b") + p("\u{1F600}") })).state
+		const exec = RegExp.prototype.exec
+		let calls = 0
+		// A search standing still would hang the worker: past this many calls it throws.
+		const spy = vi.spyOn(RegExp.prototype, "exec").mockImplementation(function (this: RegExp, text: string) {
+			if (++calls > 100_000) throw new Error("no progress")
+
+			return exec.call(this, text)
+		})
+
+		try {
+			expect(findInStory(doc, "*", { syntax: "wildcards" })).toEqual([])
+			expect(findInStory(doc, "x*", { syntax: "regex" })).toEqual([])
+			expect(findInStory(doc, "foo|", { syntax: "regex" })).toEqual([])
+			expect(covered(doc, "foo||b", { syntax: "regex" })).toEqual([])
+			expect(covered(doc, "(?:foo)?(?=\\p{So})|b", { syntax: "regex" })).toEqual(["b"])
+			// Across paragraphs.
+			expect(findInStory(doc, "\\u2029{0}", { syntax: "regex" })).toEqual([])
+			expect(findInStory(doc, "\\u2029|", { syntax: "regex" })).toHaveLength(1)
+		} finally {
+			spy.mockRestore()
+		}
 	})
 
 	it("writes the query that finds a stretch of a document as it is", async () => {

@@ -543,6 +543,15 @@ const marks = {
 
 export const docxSchema = new Schema({ nodes, marks })
 
+// Inline atoms that show nothing: range and comment markers, Word's bookkeeping. A field's characters are not among
+// them: they bound the field.
+export const ZERO_WIDTH_ATOMS: ReadonlySet<NodeType> = new Set([
+	docxSchema.nodes.marker,
+	docxSchema.nodes.comment_ref,
+	docxSchema.nodes.proof_err,
+	docxSchema.nodes.rendered_break
+])
+
 // The ParagraphCopy a paragraph keeps (its paragraph_copy mark), if any.
 export function paragraphCopyOf(node: Node): ParagraphCopy | undefined {
 	return docxSchema.marks.paragraph_copy.isInSet(node.marks)?.attrs["value"] as ParagraphCopy | undefined

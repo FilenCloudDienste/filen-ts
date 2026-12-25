@@ -7,6 +7,7 @@ import {
 	FindChar,
 	findPattern,
 	findSpansParagraphs,
+	passEmptyMatch,
 	replacementPieces,
 	type DocxFindPatternOptions,
 	type ReplacementPiece
@@ -16,21 +17,21 @@ import { controlSpans } from "../forms/positions"
 import { sessionOfDoc } from "../forms/sessions"
 import { prebuiltTracking, trackedReplace } from "../review/track"
 import type { StoryPart } from "../model/index"
-import { MAX_COPIED_SLOTS, RebuildStep, containment, freshSlice, type Replace } from "./invariants/core"
+import { MAX_COPIED_SLOTS, RANGE_STARTS, RebuildStep, containment, freshSlice, type Replace } from "./invariants/core"
 import { permissionRanges, protectionOf } from "./protection"
-import { docxSchema } from "./schema"
+import { ZERO_WIDTH_ATOMS, docxSchema, survivorsOf } from "./schema"
 import type { DocxEditorSession } from "./session"
 
 // Find and replace in a story being edited, on the editing document itself (the viewer's find runs on laid-out
 // pages, whose offsets a replace cannot use). Text is searched paragraph by paragraph: an inline atom counts as
 // one character, its FindChar stand-in (a tab, a break, a note reference, a graphic; anything else matched by no
-// query), so string offsets are document positions. A pattern that can match a paragraph mark (^p) searches
-// each run of consecutive paragraphs in one container as one text, a paragraph mark between each two. Text is
-// compared in NFC (as the viewer's find does), matches widened back to whole characters. Locked blocks are not
-// searched (nothing in them can be replaced). Replacing leaves matches in content controls whose content cannot
-// be typed into (locked, a checkbox...) as they are, as Word does, and those in deleted text (which stays as it
-// is). A replacement's special characters insert tabs, breaks and paragraph breaks, its groups the matched
-// content (formatting and objects kept).
+// query), and one of zero width (a bookmark, a comment's marks, Word's bookkeeping) as none: a match goes on past
+// it, taking in none at its ends. A pattern that can match a paragraph mark (^p) searches each run of consecutive
+// paragraphs in one container as one text, a paragraph mark between each two. Text is compared in NFC (as the
+// viewer's find does), matches widened back to whole characters. Locked blocks are not searched (nothing in them can
+// be replaced). Replacing leaves matches in content controls whose content cannot be typed into (locked, a
+// checkbox...) as they are, as Word does, and those in deleted text (which stays as it is). A replacement's special
+// characters insert tabs, breaks and paragraph breaks, its groups the matched content (formatting and objects kept).
 
 export type StoryFindOptions = DocxFindPatternOptions
 
@@ -46,6 +47,8 @@ const marks = docxSchema.marks
 
 // What an inline atom counts as in a paragraph's text.
 function leafChar(node: Node): string {
+	if (ZERO_WIDTH_ATOMS.has(node.type)) return ""
+
 	switch (node.type) {
 		case nodes.tab:
 			return FindChar.tab
@@ -66,22 +69,42 @@ function leafChar(node: Node): string {
 	}
 }
 
-// Inline atoms that show nothing (range and comment markers, Word's bookkeeping). A field's characters are not among
-// them: they bound the field, and no match runs across one.
-const ZERO_WIDTH: ReadonlySet<Node["type"]> = new Set([nodes.marker, nodes.comment_ref, nodes.proof_err, nodes.rendered_break])
-
 // With the u flag neither matches half of a character outside the BMP.
 const END_OBJECTS = /^[\uDFF0-\uDFFF]+|[\uDFF0-\uDFFF]+$/gu
 const UNMATCHED = /\uDFFF/u
 
 // The text between two positions of one paragraph for findQuery(): leafChar's stand-ins, without the inline objects
-// at either end (they would narrow the search to this place; objects alone read as ""), and without atoms of zero
-// width (paragraphText still holds them, so a match cannot run across one yet). Undefined when it holds an inline
-// object no query matches.
+// at either end (they would narrow the search to this place; objects alone read as ""). Undefined when it holds an
+// inline object no query matches.
 export function findText(doc: Node, from: number, to: number): string | undefined {
-	const text = doc.textBetween(from, to, undefined, node => (ZERO_WIDTH.has(node.type) ? "" : leafChar(node))).replace(END_OBJECTS, "")
+	const text = doc.textBetween(from, to, undefined, leafChar).replace(END_OBJECTS, "")
 
 	return UNMATCHED.test(text) ? undefined : text
+}
+
+// A paragraph's text in NFC, each code unit's character mapped to its place in the paragraph's content: from its own
+// start to its own end, so a match holds no atom of zero width at either end. Null maps where offsets are positions.
+function searchedText(node: Node): NfcText {
+	const plain = node.textBetween(0, node.content.size, undefined, leafChar)
+	const nfc = nfcWithMap(plain)
+
+	// An atom of zero width takes a position but no character.
+	if (plain.length === node.content.size) return nfc
+
+	const places = new Int32Array(plain.length)
+	let at = 0
+
+	node.forEach((child, offset) => {
+		if (ZERO_WIDTH_ATOMS.has(child.type)) return
+
+		for (let k = 0; k < child.nodeSize; k++) places[at++] = offset + k
+	})
+
+	return {
+		text: nfc.text,
+		starts: nfc.starts === null ? places : nfc.starts.map(start => places[start] ?? start),
+		ends: nfc.ends === null ? places.map(place => place + 1) : nfc.ends.map(end => (places[end - 1] ?? end - 1) + 1)
+	}
 }
 
 // Paragraph text by node (nodes are immutable: an edited paragraph is a new node), shared by every search.
@@ -91,7 +114,7 @@ function paragraphText(node: Node): NfcText {
 	let text = texts.get(node)
 
 	if (text === undefined) {
-		text = nfcWithMap(node.textBetween(0, node.content.size, undefined, leafChar))
+		text = searchedText(node)
 		texts.set(node, text)
 	}
 
@@ -220,7 +243,7 @@ function blockMatches(block: Node, pattern: RegExp, key: string, limit: number):
 			const indexEnd = index + match[0].length
 
 			if (indexEnd === index) {
-				pattern.lastIndex++
+				passEmptyMatch(pattern, match)
 
 				continue
 			}
@@ -357,7 +380,7 @@ function scanRun<T extends StoryMatch>(run: Run, pattern: RegExp, limit: number,
 
 	for (let match = pattern.exec(run.text); match !== null && out.length < limit; match = pattern.exec(run.text)) {
 		if (match[0].length === 0) {
-			pattern.lastIndex++
+			passEmptyMatch(pattern, match)
 
 			continue
 		}
@@ -620,15 +643,165 @@ function textSegments(text: string, set: readonly Mark[], segments: Node[][]): v
 export function marksAt(doc: Node, from: number): readonly Mark[] {
 	const $from = doc.resolve(from)
 
-	return $from.parent.isTextblock && from < $from.end() ? doc.resolve(from + 1).marks() : $from.marks()
+	// The node's own: at its end marks() would leave out those not inclusive (a link's, a content control's).
+	return ($from.parent.isTextblock && from < $from.end() ? doc.nodeAt(from)?.marks : undefined) ?? $from.marks()
+}
+
+// Whether replacing a match (within a paragraph) leaves all of it in the document, marked deleted.
+function staysTracked(doc: Node, match: StoryMatch, session: DocxEditorSession | undefined): boolean {
+	if (session?.context.review.tracking !== true) return false
+
+	const $from = doc.resolve(match.from)
+
+	if (match.to > $from.end()) return false
+
+	return trackedReplace($from.parent, $from.parentOffset, match.to - $from.start(), session)?.real.length === 0
+}
+
+// Text of a match a replacement puts back (document positions), and where the copy stands: its segment, and
+// its nodes [start, end) there. `whole`: with the atoms of zero width inside it.
+interface GroupCopy {
+	readonly from: number
+	readonly to: number
+	readonly segment: number
+	readonly start: number
+	readonly end: number
+	readonly whole: boolean
+}
+
+// Puts the range markers a match holds outside of its copied text into the segments, around the copies of the text
+// their range is on: its start before the first, its end (and the comment's reference) after the last. One on no
+// copied text is left to the invariants; one with an end in a copy, and text it is on only in copies on the wrong side
+// of that end, is taken out of its copies and put around them. `stay`: whether the match stays in the document, its markers with it.
+function placeRanges(
+	doc: Node,
+	match: StoryMatch,
+	matched: Matched,
+	copies: readonly GroupCopy[],
+	segments: Node[][],
+	stay: () => boolean
+): void {
+	const { found, run } = matched
+	const { first, last } = rangeOf(run, found.index, found.index + found[0].length)
+	const ranges = new Map<string, { start?: number; end?: number; readonly markers: { readonly node: Node; readonly pos: number }[] }>()
+
+	for (const { text, start, size } of run.pieces.slice(first, last + 1)) {
+		// Every place its own offset: no atom of zero width.
+		if (text.starts === null) continue
+
+		doc.resolve(start).parent.nodesBetween(Math.max(0, match.from - start), Math.min(size, match.to - start), (node, offset) => {
+			const marker = ZERO_WIDTH_ATOMS.has(node.type) ? survivorsOf(node)[0] : undefined
+
+			if (marker === undefined || marker.id === null) return
+
+			const key = `${RANGE_STARTS.get(marker.kind) ?? marker.kind}:${marker.id}`
+			const pos = start + offset
+			let range = ranges.get(key)
+
+			if (range === undefined) ranges.set(key, (range = { markers: [] }))
+			if (!RANGE_STARTS.has(marker.kind)) range.start = pos
+			else if (marker.kind !== "commentReference") range.end = pos
+
+			range.markers.push({ node, pos })
+		})
+	}
+
+	if (ranges.size === 0 || stay()) return
+
+	const placed: {
+		readonly segment: number
+		readonly index: number
+		readonly ends: boolean
+		readonly pos: number
+		readonly node: Node
+	}[] = []
+
+	// The first copy holding the marker at `pos`, or -1.
+	const holding = (pos: number | undefined): number =>
+		pos === undefined ? -1 : copies.findIndex(copy => copy.whole && copy.from < pos && pos < copy.to)
+	const taken = new Set<Node>()
+	const noText = (from: number, to: number): boolean => from <= to && doc.textBetween(from, to, " ", leafChar) === ""
+
+	for (const { start, end, markers } of ranges.values()) {
+		if (start === undefined && end === undefined) continue
+
+		let on: readonly GroupCopy[]
+		// A range on no text stays next to a copy it was next to.
+		let next: "before" | "after" | undefined
+
+		if (start !== undefined && end !== undefined && noText(start, end)) {
+			on = copies.filter(copy => noText(copy.to, start)).slice(-1)
+			next = "after"
+
+			if (on.length === 0) {
+				on = copies.filter(copy => noText(end, copy.from)).slice(0, 1)
+				next = "before"
+			}
+		} else on = copies.filter(copy => copy.from < (end ?? match.to) && copy.to > (start ?? match.from))
+
+		const before = on[0]
+		const after = on[on.length - 1]
+
+		if (before === undefined || after === undefined) continue
+
+		// The copies its ends are around where they stay in the copies holding them.
+		const from = Math.max(0, on.indexOf(copies[holding(start)] ?? before))
+		const to = on.indexOf(copies[holding(end)] ?? after) + 1
+		const between = on.slice(from, to)
+		// Text the range is on would be put back outside of it only.
+		const reversed =
+			next === undefined &&
+			[...on.slice(0, from), ...on.slice(to)].some(copy => !between.some(kept => kept.from <= copy.from && kept.to >= copy.to))
+
+		for (const { node, pos } of markers) {
+			if (holding(pos) >= 0) {
+				if (!reversed) continue
+
+				taken.add(node)
+			}
+
+			if (next === undefined ? pos === start : next === "before")
+				placed.push({ segment: before.segment, index: before.start, ends: false, pos, node })
+			else if (end !== undefined) placed.push({ segment: after.segment, index: after.end, ends: true, pos, node })
+		}
+	}
+
+	// From the last place on, so the others stay; at one place ends come before starts, each as the document has them.
+	placed.sort((a, b) => b.segment - a.segment || b.index - a.index || Number(a.ends) - Number(b.ends) || b.pos - a.pos)
+
+	const out = segments.map(segment => segment.map(node => (taken.has(node) ? null : node)))
+
+	for (const { segment, index, node } of placed) out[segment]?.splice(index, 0, node)
+
+	out.forEach((segment, k) => {
+		segments[k] = segment.filter(node => node !== null)
+	})
 }
 
 // What a match is replaced with, as the contents of the paragraphs it makes (more than one: paragraph breaks
 // between them): text in the match's formatting, a group as the document holds it (within one paragraph: its
-// formatting and objects kept; else its text). `matched`: the match as it stands (its groups).
-function replacementSegments(doc: Node, match: StoryMatch, pieces: readonly ReplacementPiece[], matched: Matched | null): Node[][] {
+// formatting and objects kept; else its text), with the ranges on it. `matched`: the match as it stands (its groups).
+// `session`: the one the replacement goes to.
+function replacementSegments(
+	doc: Node,
+	match: StoryMatch,
+	pieces: readonly ReplacementPiece[],
+	matched: Matched | null,
+	session: DocxEditorSession | undefined
+): Node[][] {
 	const set = marksAt(doc, match.from)
 	const segments: Node[][] = [[]]
+	const copies: GroupCopy[] = []
+	let stays: boolean | undefined
+	const stay = (): boolean => (stays ??= staysTracked(doc, match, session))
+	const copy = (from: number, to: number, whole: boolean, add: (segment: Node[]) => void): void => {
+		const at = segments.length - 1
+		const segment = segments[at] as Node[]
+		const start = segment.length
+
+		add(segment)
+		copies.push({ from, to, segment: at, start, end: segment.length, whole })
+	}
 
 	for (const piece of pieces) {
 		if (typeof piece === "string") {
@@ -641,17 +814,40 @@ function replacementSegments(doc: Node, match: StoryMatch, pieces: readonly Repl
 
 		if (matched === null || span === undefined || span[1] <= span[0]) continue
 
-		const range = rangeOf(matched.run, span[0], span[1])
-		const piece0 = matched.run.pieces[range.first] as RunPiece
+		const run = matched.run
+		const range = rangeOf(run, span[0], span[1])
+		const piece0 = run.pieces[range.first] as RunPiece
 
 		if (range.first === range.last && span[1] - piece0.base <= piece0.text.text.length) {
-			const segment = segments[segments.length - 1] as Node[]
-
-			doc.slice(range.from, range.to).content.forEach(node => {
-				segment.push(node)
+			copy(range.from, range.to, true, segment => {
+				doc.slice(range.from, range.to).content.forEach(node => {
+					// Copies of markers that stay would only be taken out again, each on a step of its own.
+					if (!ZERO_WIDTH_ATOMS.has(node.type) || !stay()) segment.push(node)
+				})
 			})
-		} else textSegments(matched.run.text.slice(span[0], span[1]), set, segments)
+
+			continue
+		}
+
+		for (let k = range.first; k <= range.last; k++) {
+			const { base, text } = run.pieces[k] as RunPiece
+			const start = Math.max(span[0], base)
+			const mark = base + text.text.length
+			const end = Math.min(span[1], mark)
+
+			if (end > start) {
+				const { from, to } = rangeOf(run, start, end, k)
+
+				copy(from, to, false, () => {
+					textSegments(run.text.slice(start, end), set, segments)
+				})
+			}
+
+			if (span[1] > mark) textSegments(FindChar.paragraph, set, segments)
+		}
 	}
+
+	if (matched !== null && copies.length > 0) placeRanges(doc, match, matched, copies, segments, stay)
 
 	return segments
 }
@@ -754,7 +950,7 @@ function replaceableIn(part: StoryPart | undefined, block: Node, offset: number,
 	let deleted = false
 
 	block.nodesBetween(from, to, node => {
-		deleted ||= node.isInline && (inlineHoldings(node) & DELETED) !== 0
+		deleted ||= node.isInline && !ZERO_WIDTH_ATOMS.has(node.type) && (inlineHoldings(node) & DELETED) !== 0
 
 		return !deleted
 	})
@@ -831,7 +1027,7 @@ export function replaceMatches(
 
 		if (matched === null || !replaceable(session?.story.part, state.doc, match)) continue
 
-		applySegments(tr, match, replacementSegments(state.doc, match, pieces, matched), session)
+		applySegments(tr, match, replacementSegments(state.doc, match, pieces, matched, session), session)
 		last = match.from
 	}
 
@@ -1309,7 +1505,7 @@ export function replaceAll(
 	const segmentsOf = (k: number): Node[][] => {
 		const match = matches[k] as StoryMatch
 
-		return replacementSegments(doc, match, pieces, grouped ? matchAt(doc, match, pattern) : null)
+		return replacementSegments(doc, match, pieces, grouped ? matchAt(doc, match, pattern) : null, session)
 	}
 	const splits = findSpansParagraphs(pattern) || pieces.some(piece => typeof piece === "string" && piece.includes(FindChar.paragraph))
 	const tr = splits

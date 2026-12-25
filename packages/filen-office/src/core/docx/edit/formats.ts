@@ -25,6 +25,7 @@ import {
 	FORMATTING_MARKS,
 	NO_SOURCE,
 	PARAGRAPH_FLAGS,
+	ZERO_WIDTH_ATOMS,
 	docxSchema,
 	inlineLevel,
 	type ColorAttrs,
@@ -310,9 +311,29 @@ export function runPiecesIn(doc: Node, ranges: readonly { readonly from: number;
 	return out
 }
 
+// What tells whether content has a format, of a value for each of its pieces: those of the pieces that show something
+// (a comment reference in bold text is hardly ever bold itself), all of them where none does.
+export function shownValues<T>(pieces: readonly RunPiece[], values: readonly T[]): readonly T[] {
+	const shown = values.filter((_value, index) => {
+		const type = pieces[index]?.node.type
+
+		return type !== undefined && !ZERO_WIDTH_ATOMS.has(type)
+	})
+
+	return shown.length > 0 ? shown : values
+}
+
 // Letters, digits, marks, apostrophes, "_", "-" and the zero-width (non-)joiners; an object reads as U+FFFC.
 const WORD_CHARACTER = /[\p{L}\p{N}\p{M}'’_-]|\p{Join_Control}/u
 const OBJECT_TEXT = String.fromCharCode(0xfffc)
+
+// What an inline atom reads as in a word: nothing for one of zero width, but an editing permission's edge ends the
+// word (protection refuses formatting across it).
+function atomText(node: Node): string {
+	return ZERO_WIDTH_ATOMS.has(node.type) && node.attrs["kind"] !== "permissionStart" && node.attrs["kind"] !== "permissionEnd"
+		? ""
+		: OBJECT_TEXT
+}
 
 // The word an empty selection is inside of (not at either end of): what Word's character formatting and painter
 // take with no selection ("When selecting, automatically select entire word").
@@ -326,9 +347,21 @@ export function wordAround(state: EditorState): { from: number; to: number } | u
 	let start = at
 	let end = at
 
-	// Only the characters around the caret are read (no copy of the paragraph's text per command).
-	while (start > 0 && WORD_CHARACTER.test(parent.textBetween(start - 1, start, undefined, OBJECT_TEXT))) start--
-	while (end < parent.content.size && WORD_CHARACTER.test(parent.textBetween(end, end + 1, undefined, OBJECT_TEXT))) end++
+	// Only the characters around the caret are read (no copy of the paragraph's text per command). An end moves to a
+	// word character only, so atoms of zero width lie inside the word or outside it, never at an end.
+	for (let k = at - 1; k >= 0; k--) {
+		const char = parent.textBetween(k, k + 1, undefined, atomText)
+
+		if (WORD_CHARACTER.test(char)) start = k
+		else if (char !== "") break
+	}
+
+	for (let k = at; k < parent.content.size; k++) {
+		const char = parent.textBetween(k, k + 1, undefined, atomText)
+
+		if (WORD_CHARACTER.test(char)) end = k + 1
+		else if (char !== "") break
+	}
 
 	return start === at || end === at ? undefined : { from: $from.start() + start, to: $from.start() + end }
 }

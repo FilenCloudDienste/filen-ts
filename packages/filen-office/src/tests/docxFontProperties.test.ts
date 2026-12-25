@@ -343,6 +343,135 @@ describe("Change Case modes", () => {
 		expect(text(word.session)).toBe("Hello World")
 	})
 
+	it("writes the final sigma at the end of a word only, whatever pieces the word is in", async () => {
+		const r = (value: string, props = ""): string => `<w:r>${props}<w:t xml:space="preserve">${value}</w:t></w:r>`
+		const bold = "<w:rPr><w:b/></w:rPr>"
+		const cases: readonly [body: string, mode: string | undefined, expected: string][] = [
+			[p("ΟΔΟΣ ΣΑΣ οδός ΣΟΣτος"), "toggle", "οδος σας ΟΔΌΣ σοσΤΟΣ"],
+			[p("ΟΔΟΣ ΩΣ"), "title", "Οδος Ως"],
+			[p("ΟΔΟΣ ΩΣ. ΩΣ ΝΑΙ"), "sentence", "Οδος ως. Ως ναι"],
+			[p("Σ ΟΔΟΣ’ ΑΣ\u0301"), "lower", "σ οδος’ ας\u0301"],
+			[`<w:p>${r("ΟΔΟ")}${r("Σ", bold)}</w:p>`, "lower", "οδος"],
+			[`<w:p>${r("ΣΟΣ")}${r("ΤΟΣ", bold)}</w:p>`, "lower", "σοστος"],
+			[`<w:p>${r("ΣΟΣ")}${r("ΤΟΣ", bold)}</w:p>`, undefined, "σοστος"],
+			[`<w:p>${r("ΣΟΣ")}<w:bookmarkStart w:id="0" w:name="a"/><w:bookmarkEnd w:id="0"/>${r("ΤΟΣ")}</w:p>`, "sentence", "Σοστος"],
+			[`<w:p>${r("ΟΔΟΣ")}<w:r><w:tab/></w:r>${r("ΟΔΟΣ")}</w:p>${p("ΟΔΟΣ")}`, "lower", "οδοςοδος\nοδος"],
+			// "İ" gets longer; a sigma that is lower case already stays as it is.
+			[p("İΟΣ οδοσ ςΑ"), "lower", "i\u0307ος οδοσ ςα"],
+			[p("ΟΔΟΣ οδος"), "upper", "ΟΔΟΣ ΟΔΟΣ"]
+		]
+
+		for (const [body, mode, expected] of cases) {
+			const { session } = await open(body)
+
+			select(session, 1, session.state.doc.content.size - 1)
+			expect(run(session, { type: "format.changeCase", ...(mode === undefined ? {} : { mode }) })).toBe(true)
+			expect(text(session)).toBe(expected)
+		}
+	})
+
+	it("reads the word around a selection inside it for the form of a sigma", async () => {
+		const r = (value: string, props = ""): string => `<w:r>${props}<w:t xml:space="preserve">${value}</w:t></w:r>`
+		const bold = "<w:rPr><w:b/></w:rPr>"
+		const deleted = '<w:del w:id="1" w:author="B" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>ΤΟΣ</w:delText></w:r></w:del>'
+		const cases: readonly [body: string, from: number, to: number, mode: string | undefined, expected: string][] = [
+			[p("ΣΟΣΤΟΣ"), 1, 4, "lower", "σοσΤΟΣ"],
+			[p("ΣΟΣΤΟΣ"), 1, 4, undefined, "σοσΤΟΣ"],
+			[p("ΣΟΣΤΟΣ"), 1, 4, "title", "ΣοσΤΟΣ"],
+			[p("ΟΔΟΣ"), 4, 5, "lower", "ΟΔΟς"],
+			[p("ΟΔΟΣ"), 4, 5, "toggle", "ΟΔΟς"],
+			[`<w:p>${r("ΣΟΣ", bold)}${r("ΤΟΣ")}</w:p>`, 1, 4, "lower", "σοσΤΟΣ"],
+			// What ends the word outside the selection: a space, a tab, the paragraph.
+			[p("ΟΔΟΣ ΟΔΟΣ"), 4, 5, "lower", "ΟΔΟς ΟΔΟΣ"],
+			[`<w:p>${r("ΟΔΟΣ")}<w:r><w:tab/></w:r>${r("ΟΔΟΣ")}</w:p>`, 1, 5, "lower", "οδοςΟΔΟΣ"],
+			[`<w:p>${r("ΟΔΟΣ")}<w:r><w:tab/></w:r>${r("Σ")}</w:p>`, 6, 7, "lower", "ΟΔΟΣσ"],
+			[`${p("ΟΔΟΣ")}${p("ΣΑΣ")}`, 7, 8, "lower", "ΟΔΟΣ\nσΑΣ"],
+			// Deleted text is no part of the word.
+			[`<w:p>${r("ΣΟΣ")}${deleted}</w:p>`, 1, 4, "lower", "σοςΤΟΣ"]
+		]
+
+		for (const [body, from, to, mode, expected] of cases) {
+			const { session } = await open(body)
+
+			select(session, from, to)
+			expect(run(session, { type: "format.changeCase", ...(mode === undefined ? {} : { mode }) })).toBe(true)
+			expect(text(session)).toBe(expected)
+		}
+	})
+
+	it("toggles an accented Greek capital to its lower case", async () => {
+		const { session } = await open('<w:p><w:r><w:rPr><w:lang w:val="el-GR"/></w:rPr><w:t>ΌΧΙ</w:t></w:r></w:p>')
+
+		select(session, 1, 4)
+		expect(run(session, { type: "format.changeCase", mode: "toggle" })).toBe(true)
+		expect(text(session)).toBe("όχι")
+	})
+
+	it("keeps the caret at its place in the changed word while changes are tracked, where typing goes on", async () => {
+		const deleted = (value: string): string =>
+			`<w:del w:id="1" w:author="B" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>${value}</w:delText></w:r></w:del>`
+		const piece = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+		const inserted = (value: string): string => `<w:ins w:id="2" w:author="Ann" w:date="2026-01-01T00:00:00Z">${piece(value)}</w:ins>`
+		const live = (session: DocxEditorSession, from: number, to: number): string => {
+			let out = ""
+
+			session.state.doc.nodesBetween(from, to, (node, pos) => {
+				if (node.isText && markOf(node, "deletion") === undefined)
+					out += (node.text ?? "").slice(Math.max(0, from - pos), Math.max(0, to - pos))
+			})
+
+			return out
+		}
+		// The body, the caret, the text not deleted around the caret after each press, and what is deleted first.
+		const cases: readonly [body: string, caret: number, presses: readonly string[], erased?: readonly [number, number]][] = [
+			[p("Hello world"), 4, ["HEL|LO world", "hel|lo world", "Hel|lo world", "HEL|LO world"]],
+			[p("HELLO world"), 4, ["hel|lo world", "Hel|lo world"]],
+			// The change ends before the caret.
+			[p("hello world"), 4, ["Hel|lo world", "HEL|LO world", "hel|lo world"]],
+			[p("HEllo"), 3, ["HE|LLO", "he|llo"]],
+			// One letter becomes two.
+			[p("Straße"), 6, ["STRAS|SE", "stras|se"]],
+			[p("ßAB"), 3, ["SSA|B", "ssa|b"]],
+			[`<w:p>${piece("He")}<w:r><w:rPr><w:b/></w:rPr><w:t>llo</w:t></w:r></w:p>`, 5, ["HELL|O", "hell|o", "Hell|o"]],
+			// Deleted before: next to the caret, before the word, and inside it.
+			[`<w:p>${deleted("x")}${piece("Hello")}</w:p>`, 2, ["|HELLO", "|hello"]],
+			[`<w:p>${piece("a ")}${deleted("xy")}${piece("Hello")}</w:p>`, 7, ["a HE|LLO", "a he|llo"]],
+			[`<w:p>${piece("He")}${deleted("xy")}${piece("llo")}</w:p>`, 6, ["HEL|LO", "hel|lo"]],
+			// Just deleted before the caret by the same author: one change with what the command deletes.
+			[p("HELLO world"), 4, ["he|lo world", "He|lo world", "HE|LO world"], [3, 4]],
+			[p("Hello world"), 4, ["HE|LO world", "he|lo world"], [3, 4]],
+			[p("hELLO"), 4, ["HE|LO", "he|lo", "He|lo"], [3, 4]],
+			[p("HELLO"), 5, ["he|o"], [3, 5]],
+			[p("HELLO"), 2, ["|ello", "|Ello", "|ELLO"], [1, 2]],
+			// Beside the author's own insertion, which is deleted for real.
+			[`<w:p>${piece("HELLO")}${inserted("S")}</w:p>`, 4, ["he|los", "He|los"], [3, 4]],
+			[`<w:p>${piece("HELLO")}${inserted("S")}</w:p>`, 2, ["|ellos", "|Ellos"], [1, 2]]
+		]
+
+		for (const [body, caret, presses, erased] of cases) {
+			for (let count = 1; count <= presses.length; count++) {
+				const { session } = await open(body)
+
+				session.context.identity.author = "Ann"
+				session.context.review.tracking = true
+
+				if (erased !== undefined) expect(session.dispatch(session.state.tr.delete(...erased))).toBe(true)
+
+				select(session, caret)
+
+				for (let k = 0; k < count; k++) expect(run(session, { type: "format.changeCase" }), presses[k]).toBe(true)
+
+				const at = session.state.selection.from
+				const expected = presses[count - 1] ?? ""
+
+				expect(session.state.selection.empty).toBe(true)
+				expect(`${live(session, 0, at)}|${live(session, at, session.state.doc.content.size)}`).toBe(expected)
+				expect(session.dispatch(session.state.tr.insertText("X"))).toBe(true)
+				expect(live(session, 0, session.state.doc.content.size)).toBe(expected.replace("|", "X"))
+			}
+		}
+	})
+
 	it("refuses an unknown mode", () => {
 		expect(parseDocxEditorCommand({ type: "format.changeCase", mode: "camel" })).toBeUndefined()
 	})

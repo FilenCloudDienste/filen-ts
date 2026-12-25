@@ -266,6 +266,29 @@ describe("replaceAll", () => {
 	})
 })
 
+describe("replacing a match of one character", () => {
+	const link = (text: string): string => `<w:hyperlink w:anchor="top">${run(text)}</w:hyperlink>`
+	const control = `<w:sdt><w:sdtPr><w:id w:val="9"/><w:text/></w:sdtPr><w:sdtContent>${run("Q")}</w:sdtContent></w:sdt>`
+	const BOTH: readonly (readonly [string, (session: DocxEditorSession) => Transaction | null])[] = [
+		["replaceMatches", ({ state }) => replaceMatches(state, findInStory(state.doc, "Q"), "Q", "Z")],
+		["replaceAll", ({ state }) => replacing(replaceAll(state, "Q", "Z")).tr]
+	]
+
+	it.each(BOTH)("keeps the link and the content control holding it (%s)", async (_, replace) => {
+		const session = await sessionOf({
+			body: `<w:p>${run("see ")}${link("Q")}${run(" end")}</w:p><w:p>${link("PageQ")}${run(" end")}</w:p><w:p>${run("Agree: ")}${control}${run(" end")}</w:p>`
+		})
+		const tr = replace(session)
+
+		if (tr === null) throw new Error("nothing replaced")
+
+		expect(session.dispatch(tr)).toBe(true)
+		expect(session.state.doc.textContent).toBe("see Z endPageZ endAgree: Z end")
+		expect(textWith(session.state.doc, "link")).toBe("ZPageZ")
+		expect(textWith(session.state.doc, "content_control")).toBe("Z")
+	})
+})
+
 describe("replaceAll over many blocks", () => {
 	it("replaces matches in thousands of blocks in few steps, undone to the same blocks", async () => {
 		const body = Array.from({ length: 3000 }, (_, k) => p(k % 3 === 0 ? `part ${String(k)} of it` : "plain")).join("") + TABLE(2000)

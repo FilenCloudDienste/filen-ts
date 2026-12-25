@@ -418,6 +418,14 @@ export function findPattern(query: string, options: DocxFindPatternOptions = {})
 	return pattern
 }
 
+// Moves `pattern` on past an empty match, by a whole code point: from inside a surrogate pair a search with the u flag
+// goes back to the pair's start, and would find the same match for ever.
+export function passEmptyMatch(pattern: RegExp, match: RegExpExecArray): void {
+	const at = match.index
+
+	pattern.lastIndex = at + ((match.input.codePointAt(at) ?? 0) > 0xffff ? 2 : 1)
+}
+
 // Whether a find with `pattern` (made by findPattern()) can match a paragraph mark (so goes across paragraphs).
 export function findSpansParagraphs(pattern: RegExp): boolean {
 	return spanning.has(pattern)

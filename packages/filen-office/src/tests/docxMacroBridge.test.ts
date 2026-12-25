@@ -607,6 +607,27 @@ describe("docx macro bridge: text of several paragraphs", () => {
 		expect(held.filter(list => sourceOf(list[0], marks.content_control) !== -1)).toHaveLength(1)
 	})
 
+	it("replaces the one character of a content control inside it", async () => {
+		const { session, bridge } = await opened({
+			body: `<w:p>${run("a ")}<w:sdt><w:sdtPr><w:id w:val="9"/></w:sdtPr><w:sdtContent>${run("Y")}</w:sdtContent></w:sdt>${run(" b")}</w:p>`
+		})
+
+		bridge.begin()
+		ok(bridge.replace({ from: 2, to: 3, text: "N" }))
+		expect(bridge.end()).toBe("committed")
+		expect(storyOf(session)).toBe("a N b\r")
+		expect(
+			paragraphsOf(session.state.doc)[0]?.children.map(child => [
+				child.text,
+				marks.content_control.isInSet(child.marks) !== undefined
+			])
+		).toEqual([
+			["a ", false],
+			["N", true],
+			[" b", false]
+		])
+	})
+
 	it("records all of it as tracked, with what the run writes into it later", async () => {
 		const tracked = async () => {
 			const made = await opened({ body: p("Hello world") + p("Next") }, "Ann")
