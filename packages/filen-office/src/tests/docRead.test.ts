@@ -22,6 +22,14 @@ async function refusal(bytes: Uint8Array): Promise<DocError> {
 }
 
 describe("Word binary text", () => {
+	it("reads the nFib values that stand for Word 97's in its Fib layout", async () => {
+		for (const nFib of [0xc0, 0xc1, 0xc2]) {
+			const model = await read({ pieces: [{ text: "Hello\r" }], nFib })
+
+			expect([model.text, model.fib.ccp.text, model.fib.word6]).toEqual(["Hello\r", 6, undefined])
+		}
+	})
+
 	it("reads compressed text with the cp1252 substitutions of FcCompressed", async () => {
 		const model = await read({ pieces: [{ text: "\u0093quoted\u0094 \u0080\r" }] })
 
@@ -223,6 +231,58 @@ describe("Word binary structures", () => {
 		expect(await labels(4, 3)).toEqual(["D.", "E."])
 		expect(await labels(9, 0x16)).toEqual(["09.", "10."])
 		expect(await labels(1, 0xff)).toEqual([".", "."])
+	})
+
+	it("starts an overridden level at the override's own number, or at its embedded level's when it has one", async () => {
+		const { plfLst, lstLength } = lists([{ nfc: 0, text: "\u0000." }])
+		const u16 = (value: number): number[] => [value & 0xff, (value >>> 8) & 0xff]
+		const u32 = (value: number): number[] => [...u16(value & 0xffff), ...u16(value >>> 16)]
+		// Two LFOs of list 1, the second with an LFOLVL of level 0: its iStartAt, flags and LVL ("n)" from `start`).
+		const plfLfo = (flags: number, startAt: number, start?: number): Uint8Array => {
+			const lfo = (levels: number): number[] => [...u32(1), ...u32(0), ...u32(0), levels, 0, 0, 0]
+			const level =
+				start === undefined
+					? []
+					: [
+							...u32(start),
+							0,
+							0,
+							1,
+							...new Array<number>(8).fill(0),
+							...new Array<number>(13).fill(0),
+							...u16(2),
+							...u16(0),
+							...u16(0x29)
+						]
+
+			return Uint8Array.from([
+				...u32(2),
+				...lfo(0),
+				...lfo(1),
+				...u32(0xffffffff),
+				...u32(0xffffffff),
+				...u32(startAt),
+				...u32(flags),
+				...level
+			])
+		}
+		const labels = async (lfo: Uint8Array): Promise<(string | undefined)[]> => {
+			const model = await read({
+				pieces: [{ text: "a\rb\rc\rd\r" }],
+				structures: { plfLst, plfLfo: lfo },
+				lengths: { plfLst: lstLength },
+				paragraphs: [1, 1, 2, 2].map((ilfo, k) => ({ end: 2 * (k + 1), grpprl: [...prl.u16(0x460b, ilfo), ...prl.u8(0x260a, 0)] }))
+			})
+
+			return model.paragraphs.map(paragraph => paragraph.list?.text)
+		}
+
+		expect(await labels(plfLfo(0x10, 5))).toEqual(["1.", "2.", "5.", "6."])
+		// fStartAt and fFormatting: iStartAt is undefined (§2.9.133), the restart stays.
+		expect(await labels(plfLfo(0x30, 0x0b6bac18, 7))).toEqual(["1.", "2.", "7)", "8)"])
+		expect(await labels(plfLfo(0x20, 0x0b6bac18, 7))).toEqual(["1.", "2.", "3)", "4)"])
+		// The embedded level is missing.
+		expect(await labels(plfLfo(0x30, 0x0b6bac18))).toEqual(["1.", "2.", "3.", "4."])
 	})
 
 	it("labels auto-numbered footnote references", async () => {

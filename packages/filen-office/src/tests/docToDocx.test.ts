@@ -399,6 +399,66 @@ describe("Word binary to WordprocessingML", () => {
 		expect(result.notConverted).toEqual([])
 	})
 
+	it("sizes a cropped inline picture by its goal and scale, which hold the crop", async () => {
+		const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4)
+		const shown = async (scaleX: number, scaleY: number): Promise<string> => {
+			// A quarter cropped from the left, half from the top.
+			const crop: Crop = {
+				properties: [
+					[0x0100, 0x8000],
+					[0x0102, 0x4000]
+				],
+				scaleX,
+				scaleY
+			}
+			const result = await convert({
+				pieces: [{ text: "\u0001\r" }],
+				runs: [{ start: 0, end: 1, grpprl: [...prl.toggle(0x0855, 1), ...prl.u32(0x6a03, 0)] }],
+				streams: [{ path: ["Data"], bytes: inlinePictureData(png, 1440, 1440, crop) }]
+			})
+
+			return part(result, "word/document.xml")
+		}
+		const kept = await shown(750, 500)
+
+		expect(kept).toContain('<wp:extent cx="685800" cy="457200"/>')
+		expect(kept).toContain('<a:srcRect l="25000" t="50000"/>')
+		expect(await shown(1500, 500)).toContain('<wp:extent cx="1371600" cy="457200"/>')
+		// No scale: the kept part unscaled.
+		expect(await shown(0, 0)).toContain('<wp:extent cx="685800" cy="457200"/>')
+	})
+
+	it("writes whether a form field can be filled in: FFData's fProt", async () => {
+		const special = prl.toggle(0x0855, 1)
+		const field = async (bits: number): Promise<string> => {
+			const result = await convert({
+				pieces: [{ text: "\u0013 FORMTEXT \u0001\u0014old\u0015\r" }],
+				runs: [
+					{ start: 0, end: 1, grpprl: special },
+					{ start: 11, end: 12, grpprl: [...special, ...prl.toggle(0x0806, 1), ...prl.u32(0x6a03, 0)] },
+					{ start: 12, end: 13, grpprl: special },
+					{ start: 16, end: 17, grpprl: special }
+				],
+				structures: {
+					plcfFldMom: plc(
+						[0, 12, 16, 18],
+						[
+							[0x13, 70],
+							[0x14, 0],
+							[0x15, 0x80]
+						]
+					)
+				},
+				streams: [{ path: ["Data"], bytes: formFieldBytes("Name", bits) }]
+			})
+
+			return part(result, "word/document.xml")
+		}
+
+		expect(await field(0)).toContain('<w:ffData><w:name w:val="Name"/><w:enabled/>')
+		expect(await field(0x200)).toContain('<w:ffData><w:name w:val="Name"/><w:enabled w:val="0"/>')
+	})
+
 	it("shows an embedded object's picture and reports that its data is not carried over", async () => {
 		const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9)
 		const special = prl.toggle(0x0855, 1)
@@ -716,9 +776,11 @@ describe("Word binary range markup at story boundaries", () => {
 		structures: { plcffndRef: plc([3, 5], [[1, 0]]), plcffndTxt: plc([0, 7, 8]), ...bookmarks(entries, 13) }
 	})
 	const ids = (xml: string, name: string): readonly [string | undefined, boolean] => {
-		const id = new RegExp(`<w:bookmarkStart w:id="(\\d+)" w:name="${name}"/>`, "u").exec(xml)?.[1]
+		const start = new RegExp(`<w:bookmarkStart w:id="(\\d+)" w:name="${name}"/>`, "u").exec(xml)
+		const id = start?.[1]
 
-		return [id, id !== undefined && xml.includes(`<w:bookmarkEnd w:id="${id}"/>`)]
+		// An end before its start closes nothing.
+		return [id, start !== null && xml.indexOf(`<w:bookmarkEnd w:id="${id ?? ""}"/>`) > start.index]
 	}
 
 	it("keeps a bookmark that starts at a footnote's first CP in the footnote", async () => {
@@ -735,6 +797,52 @@ describe("Word binary range markup at story boundaries", () => {
 
 		expect(ids(part(result, "word/footnotes.xml"), "Empty")).toEqual(["0", true])
 		expect(part(result, "word/document.xml")).not.toContain("w:bookmark")
+	})
+
+	it("closes the ranges opened before a CP, then writes each empty one whole, then opens the others", async () => {
+		const result = await convert({
+			pieces: [{ text: "abcde\r" }],
+			structures: bookmarks(
+				[
+					["Before", 0, 3],
+					["After", 3, 5],
+					["Point", 3, 3],
+					["Other", 3, 3]
+				],
+				7
+			)
+		})
+		const document = part(result, "word/document.xml")
+
+		expect(document).toContain(
+			'<w:bookmarkEnd w:id="0"/><w:bookmarkStart w:id="2" w:name="Point"/><w:bookmarkEnd w:id="2"/>' +
+				'<w:bookmarkStart w:id="3" w:name="Other"/><w:bookmarkEnd w:id="3"/><w:bookmarkStart w:id="1" w:name="After"/>'
+		)
+		for (const [name, id] of [
+			["Before", "0"],
+			["After", "1"]
+		] as const)
+			expect(ids(document, name)).toEqual([id, true])
+	})
+
+	it("opens a comment without a range before it closes it, ahead of its reference", async () => {
+		// Main "Yes\u0005\r" (0–4), the comment "\u0005C\r" (5–7); lTagBkmk -1: no range.
+		const atrd = [...le16(1), ...le16(0x41), ...new Array<number>(16).fill(0), ...le16(0), 0, 0, 0, 0, 255, 255, 255, 255]
+		const result = await convert({
+			pieces: [{ text: "Yes\u0005\r\u0005C\r\r" }],
+			runs: [{ start: 3, end: 4, grpprl: prl.toggle(0x0855, 1) }],
+			ccp: { text: 5, atn: 3 },
+			paragraphs: [{ end: 5 }, { end: 8 }, { end: 9 }],
+			structures: {
+				plcfandRef: plc([3, 9], [atrd]),
+				plcfandTxt: plc([0, 3]),
+				grpXstAtnOwners: Uint8Array.from([...le16(3), ...[..."Ann"].flatMap(char => le16(char.charCodeAt(0)))])
+			}
+		})
+
+		expect(part(result, "word/document.xml")).toMatch(
+			/<w:commentRangeStart w:id="0"\/><w:commentRangeEnd w:id="0"\/>.*<w:commentReference w:id="0"\/>/u
+		)
 	})
 
 	it("closes a bookmark that ends at the main text's end in the body", async () => {
@@ -853,6 +961,26 @@ class Records {
 	}
 }
 
+// NilPICFAndBinData (§2.9.158) with the FFData (§2.9.75) of a text field: its bits, name and otherwise empty strings.
+function formFieldBytes(name: string, bits: number): Uint8Array {
+	const out = new Records()
+
+	out.u32(0).u16(bits).u16(0).u16(0).u16(name.length)
+
+	for (const char of name) out.u16(char.charCodeAt(0))
+
+	out.u16(0)
+
+	// The default text, format, help, status, entry and exit macros.
+	for (let k = 0; k < 6; k++) out.u16(0).u16(0)
+
+	const header = new Records().u32(0x44 + out.bytes.length).u16(0x44)
+
+	while (header.bytes.length < 0x44) header.u8(0)
+
+	return Uint8Array.from(header.raw(out.bytes).bytes)
+}
+
 // An FBSE (§2.2.32) holding a PNG BLIP (§2.2.28).
 function fbse(png: Uint8Array): number[] {
 	const blipLength = 8 + 17 + png.length
@@ -898,11 +1026,26 @@ function drawing(...shapes: readonly (readonly [number, number])[]): Uint8Array 
 	return Uint8Array.from(new Records().header(0xf, 0, 0xf000, 0).u8(0).raw(container).bytes)
 }
 
+// How an inline picture is cropped and scaled.
+interface Crop {
+	// Crop properties of the OPT ([pid, 16.16 fraction]).
+	readonly properties: readonly (readonly [number, number])[]
+	// PICMID mx and my, per mille.
+	readonly scaleX: number
+	readonly scaleY: number
+}
+
 // A PICF (§2.9.192, MM_SHAPE) with an inline shape (FSP + OPT pib 1), followed by the FBSE holding the PNG BLIP, or
 // by nothing when the BLIP is in the document's BLIP store.
-function inlinePictureData(png: Uint8Array | undefined, width: number, height: number): Uint8Array {
+function inlinePictureData(
+	png: Uint8Array | undefined,
+	width: number,
+	height: number,
+	crop: Crop = { properties: [], scaleX: 1000, scaleY: 1000 }
+): Uint8Array {
 	const blip = png === undefined ? [] : fbse(png)
-	const spLength = 8 + 8 + 8 + 6
+	const optLength = 6 * (1 + crop.properties.length)
+	const spLength = 8 + 8 + 8 + optLength
 	const out = new Records()
 		.u32(0x44 + 8 + spLength + blip.length)
 		.u16(0x44)
@@ -910,11 +1053,16 @@ function inlinePictureData(png: Uint8Array | undefined, width: number, height: n
 
 	while (out.bytes.length < 28) out.u8(0)
 
-	out.u16(width).u16(height).u16(1000).u16(1000)
+	out.u16(width).u16(height).u16(crop.scaleX).u16(crop.scaleY)
 
 	while (out.bytes.length < 0x44) out.u8(0)
 
-	out.header(0xf, 0, 0xf004, spLength).header(2, 75, 0xf00a, 8).u32(1025).u32(0xa00).header(3, 1, 0xf00b, 6).u16(0x4104).u32(1)
+	out.header(0xf, 0, 0xf004, spLength).header(2, 75, 0xf00a, 8).u32(1025).u32(0xa00)
+	out.header(3, 1 + crop.properties.length, 0xf00b, optLength)
+
+	for (const [pid, value] of crop.properties) out.u16(pid).u32(value)
+
+	out.u16(0x4104).u32(1)
 
 	return Uint8Array.from(out.raw(blip).bytes)
 }

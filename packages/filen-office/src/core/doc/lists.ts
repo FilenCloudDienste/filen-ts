@@ -183,7 +183,12 @@ export function readLists(table: Bytes, lst: readonly [number, number], lfo: rea
 						cursor = next
 					}
 
-					overrides.push({ level: flags & 0xf, startAt: (flags & 0x10) !== 0 ? startAt : undefined, formatting })
+					overrides.push({
+						level: flags & 0xf,
+						// With fFormatting set too, iStartAt is undefined (§2.9.133) and the restart is at the embedded level's start.
+						startAt: (flags & 0x10) === 0 ? undefined : (flags & 0x20) === 0 ? startAt : formatting?.start,
+						formatting
+					})
 				}
 
 				dataAt = cursor

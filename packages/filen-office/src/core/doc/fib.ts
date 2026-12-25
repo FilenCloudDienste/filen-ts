@@ -5,8 +5,9 @@ import { documentCodepage } from "./word6"
 // [MS-DOC] §2.5.1 Fib: FibBase, FibRgW97, FibRgLw97, FibRgFcLcbBlob, FibRgCswNew.
 
 export const WORD_IDENT = 0xa5ec
-// The first nFib with the Word 97 Fib layout; earlier (Word 6 = 0x65, Word 95 = 0x68) lay the Fib out differently.
-export const NFIB_WORD97 = 0x00c1
+// The first nFib with the Word 97 Fib layout: 0x00C0 (the blank document Word 97–2003 install for the shell's New menu)
+// reads as 0x00C1 (§2.5.2 nFib); earlier ones (Word 6 = 0x65, Word 95 = 0x68) lay the Fib out differently.
+export const NFIB_WORD97 = 0x00c0
 // Word 6.0; Word 2 and earlier lay out even FibBase differently.
 export const NFIB_WORD6 = 0x0065
 

@@ -186,14 +186,23 @@ export async function convertDocFile(
 		})
 	}
 
-	// Range markup: ends before starts at the same CP; each entry owned by the CP where its range opens.
+	// Range markup at one CP: the ends of ranges opened before it, then each empty range whole (an end before its start
+	// closes nothing, ECMA-376 Part 1 §17.13.6.2), then the other starts; each entry owned by the CP where its range opens.
 	const ends = new Map<number, RangeMarkup[]>()
+	const points = new Map<number, RangeMarkup[]>()
 	const starts = new Map<number, RangeMarkup[]>()
 	const push = (map: Map<number, RangeMarkup[]>, cp: number, owner: number, markup: string): void => {
 		const list = map.get(cp)
 
 		if (list === undefined) map.set(cp, [{ owner, markup }])
 		else list.push({ owner, markup })
+	}
+	const range = (opens: number, closes: number, start: string, end: string): void => {
+		if (opens === closes) push(points, opens, opens, start + end)
+		else {
+			push(starts, opens, opens, start)
+			push(ends, closes, opens, end)
+		}
 	}
 	const storyOf = (cp: number): DocStory | undefined => model.stories.find(story => cp >= story.start && cp < story.end)
 	const commentRefs = new Map<number, number>()
@@ -206,9 +215,9 @@ export async function convertDocFile(
 		const story = storyOf(comment.reference)
 
 		const opens = story !== undefined && start >= story.start && start <= comment.reference ? start : comment.reference
+		const closes = end <= comment.reference && end >= opens ? end : comment.reference
 
-		push(starts, opens, opens, `<w:commentRangeStart${attr("w:id", id)}/>`)
-		push(ends, end <= comment.reference && end >= start ? end : comment.reference, opens, `<w:commentRangeEnd${attr("w:id", id)}/>`)
+		range(opens, closes, `<w:commentRangeStart${attr("w:id", id)}/>`, `<w:commentRangeEnd${attr("w:id", id)}/>`)
 	})
 
 	const names = new Set<string>()
@@ -227,13 +236,18 @@ export async function convertDocFile(
 
 		const id = bookmarkId++
 
-		push(starts, bookmark.start, bookmark.start, `<w:bookmarkStart${attr("w:id", id)}${attr("w:name", name)}/>`)
-		push(ends, Math.min(bookmark.end, story.end), bookmark.start, `<w:bookmarkEnd${attr("w:id", id)}/>`)
+		range(
+			bookmark.start,
+			Math.min(bookmark.end, story.end),
+			`<w:bookmarkStart${attr("w:id", id)}${attr("w:name", name)}/>`,
+			`<w:bookmarkEnd${attr("w:id", id)}/>`
+		)
 	}
 
 	const events = new Map<number, RangeMarkup[]>()
 
-	for (const cp of new Set([...ends.keys(), ...starts.keys()])) events.set(cp, [...(ends.get(cp) ?? []), ...(starts.get(cp) ?? [])])
+	for (const cp of new Set([...ends.keys(), ...points.keys(), ...starts.keys()]))
+		events.set(cp, [...(ends.get(cp) ?? []), ...(points.get(cp) ?? []), ...(starts.get(cp) ?? [])])
 
 	const fieldFlags = new Map<number, number>()
 

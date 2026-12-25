@@ -42,6 +42,8 @@ export function formFieldXml(data: Uint8Array, offset: number): string {
 	const result = (bits >> 2) & 0x1f
 	const ownHelp = (bits & 0x80) !== 0
 	const ownStatus = (bits & 0x100) !== 0
+	// fProt: the field cannot be filled in.
+	const locked = (bits & 0x200) !== 0
 	const sizeExact = (bits & 0x400) !== 0
 	const textType = (bits >> 11) & 7
 	const recalc = (bits & 0x4000) !== 0
@@ -71,6 +73,7 @@ export function formFieldXml(data: Uint8Array, offset: number): string {
 	let out = "<w:ffData>"
 
 	out += val("name", cut(name, 65))
+	out += locked ? '<w:enabled w:val="0"/>' : "<w:enabled/>"
 
 	if (recalc) out += "<w:calcOnExit/>"
 	else out += '<w:calcOnExit w:val="0"/>'

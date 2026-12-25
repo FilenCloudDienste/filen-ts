@@ -215,13 +215,15 @@ export function inlinePicture(file: DocFile, offset: number, art?: ArtContent): 
 			cut = { left: left / goalX, top: top / goalY, right: right / goalX, bottom: bottom / goalY }
 	}
 
-	const shownX = Math.max(1, goalX * (1 - (cut?.left ?? 0) - (cut?.right ?? 0)))
-	const shownY = Math.max(1, goalY * (1 - (cut?.top ?? 0) - (cut?.bottom ?? 0)))
+	// mx and my (§2.9.193) are the final size over the goal: a shape's crop is already in them, the PICF's own is not.
+	const cropInScale = mm === MM_SHAPE || mm === MM_SHAPEFILE
+	const shown = (goal: number, scale: number, cropped: number): number =>
+		(Math.max(1, cropInScale && scale !== 0 ? goal : goal * (1 - cropped)) * (scale === 0 ? 1000 : scale)) / 1000
 
 	return {
 		blip,
-		width: (shownX * (scaleX === 0 ? 1000 : scaleX)) / 1000,
-		height: (shownY * (scaleY === 0 ? 1000 : scaleY)) / 1000,
+		width: shown(goalX, scaleX, (cut?.left ?? 0) + (cut?.right ?? 0)),
+		height: shown(goalY, scaleY, (cut?.top ?? 0) + (cut?.bottom ?? 0)),
 		crop: cut,
 		shape,
 		source

@@ -956,7 +956,7 @@ export type LegacyFieldType = "FORMTEXT" | "FORMCHECKBOX" | "FORMDROPDOWN"
 export interface LegacyField {
 	readonly type: LegacyFieldType
 	readonly name: string | null
-	// w:enabled: a field without it cannot be filled in (§17.16.14).
+	// w:enabled: false when the field cannot be filled in; one without the element can be (§17.16.14).
 	readonly enabled: boolean
 	readonly checked: boolean
 	readonly entries: readonly string[]
@@ -1057,7 +1057,7 @@ function readLegacy(type: LegacyFieldType, ffData: FormFieldData): LegacyField {
 	return {
 		type,
 		name: val(ffData, "name") ?? null,
-		enabled: on(ffData, "enabled") ?? false,
+		enabled: on(ffData, "enabled") ?? true,
 		checked: on(checkBox, "checked") ?? on(checkBox, "default") ?? false,
 		entries,
 		result: Number.isInteger(result) && result >= 0 && result < entries.length ? result : 0,

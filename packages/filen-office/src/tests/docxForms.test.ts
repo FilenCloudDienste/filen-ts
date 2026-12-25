@@ -1292,6 +1292,28 @@ describe("content controls: new controls", () => {
 		return out
 	}
 
+	it("takes a legacy form field without w:enabled as one that can be filled in", async () => {
+		const locked = async (enabled: string): Promise<readonly [string | null | undefined, boolean]> => {
+			const { session } = await open({
+				body:
+					`<w:p><w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="F"/>${enabled}<w:checkBox><w:sizeAuto/></w:checkBox></w:ffData></w:fldChar></w:r>` +
+					'<w:r><w:instrText xml:space="preserve"> FORMCHECKBOX </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+			})
+			let at = 0
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.type === nodes.field) at = pos
+			})
+			session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, at)))
+
+			return [control(session)?.locked, run({ type: "control.check" }, session)]
+		}
+
+		expect(await locked("")).toEqual([null, true])
+		expect(await locked("<w:enabled/>")).toEqual([null, true])
+		expect(await locked('<w:enabled w:val="0"/>')).toEqual(["disabled", false])
+	})
+
 	it("keeps a pasted copy of a legacy form field a form field, its w:ffData with it", async () => {
 		const opened = await open({ body: LEGACY_CHECKBOX + p("End") })
 		const session = opened.session
