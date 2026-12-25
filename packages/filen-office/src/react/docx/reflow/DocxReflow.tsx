@@ -1,10 +1,22 @@
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, type ReactNode, type Ref } from "react"
+import {
+	useCallback,
+	useEffect,
+	useImperativeHandle,
+	useLayoutEffect,
+	useRef,
+	useSyncExternalStore,
+	type CSSProperties,
+	type ReactNode,
+	type Ref
+} from "react"
+import { darkFill } from "../../../core/docx/layout/styles"
 import type { DocxKeyBindings, PagedEditor } from "../../../core/docx/paged/index"
+import { pageColorOf } from "../../../core/docx/stories/sections"
 import type { DocxEditorHandle, DocxEditorInteractions } from "../DocxEditor"
 import type { DocxEditorMark } from "../edit/surface"
 import type { DocxReadingLabels } from "../edit/reading"
 import type { DocxMarkLabels } from "../paint/marks"
-import type { DocxDocument } from "../store"
+import { pageColorStyle, type DocxDocument } from "../store"
 import { ReflowView, type ReflowViewOptions } from "./view"
 
 // The document being edited reflowed to the width of its box (a phone's "Mobile view"), editable in place of
@@ -47,6 +59,19 @@ export interface DocxReflowProps {
 
 const EMPTY_MARKS: readonly DocxEditorMark[] = []
 
+// The document's page colour as edited ("" for none): from the editor, the renderer's side learns it with the pages,
+// which rest here.
+function usePageColor(editor: PagedEditor): string {
+	const subscribe = useCallback((changed: () => void) => editor.subscribe(changed), [editor])
+	const read = (): string => {
+		const { context, state } = editor.body.session
+
+		return pageColorOf(context, state.doc)
+	}
+
+	return useSyncExternalStore(subscribe, read, read)
+}
+
 export function DocxReflow(props: DocxReflowProps): ReactNode {
 	const { editor, ref } = props
 	const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -67,6 +92,7 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 		readingLabels: props.readingLabels
 	}
 	const optionsRef = useRef(options)
+	const pageColor = usePageColor(editor)
 
 	useImperativeHandle(ref, () => ({
 		focus: options => viewRef.current?.focus(options),
@@ -121,6 +147,12 @@ export function DocxReflow(props: DocxReflowProps): ReactNode {
 			ref={scrollerRef}
 			className={props.className === undefined ? "fo-docx-reflow" : `fo-docx-reflow ${props.className}`}
 			data-fo-editing=""
+			{...(pageColor === ""
+				? {}
+				: {
+						"data-fo-page": darkFill(pageColor) ? "dark" : "light",
+						style: { ...pageColorStyle(pageColor), "--fo-reflow-bg": `#${pageColor}` } as CSSProperties
+					})}
 			data-fo-status={props.document.status}
 			{...(props.readOnly === true || editor.session.readOnly ? { "data-fo-read-only": "" } : {})}
 		/>

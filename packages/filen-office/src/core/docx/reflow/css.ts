@@ -25,6 +25,8 @@ const FALLBACK = "var(--fo-reflow-font, sans-serif)"
 // it, else in that over the fill behind it).
 const VIEW_TEXT = "var(--fo-reflow-text, var(--fo-auto-text, #000))"
 const AUTO_TEXT = `var(--fo-reflow-change, var(--fo-reflow-over, ${VIEW_TEXT}))`
+// The colour of the element around: the paragraph style's.
+const STYLE_TEXT = "color: inherit"
 
 // The declarations of a run's CSS that its text can undo no part of when an element around it has them (lines and boxes
 // are not inherited but drawn around it), or that do nothing on a block.
@@ -288,6 +290,12 @@ export function styleCss(run: ResolvedRunProps, faces?: CssFaces): string {
 // What styleCss left out, for the runs that have the style's own look ("" for nothing).
 export function styleRunLook(run: ResolvedRunProps): RunLook {
 	return entryOf(run).own
+}
+
+// The declarations of styleRunLook for the paragraph's element, for text no run's element is around: the style's colour
+// is on it, not around it.
+export function composedRunCss(run: ResolvedRunProps): string {
+	return styleRunLook(run).css.replace(`; ${STYLE_TEXT}`, "")
 }
 
 // What the CSS of `run` lacks, in a paragraph whose element carries `style` (styleCss), to undo what only the style sets.
@@ -554,7 +562,7 @@ function runEntry(run: ResolvedRunProps): RunEntry {
 		own.some(declaration => declaration.includes("--fo-reflow-over")) &&
 		inherited.some(declaration => declaration.startsWith("color:"))
 	)
-		own.push("color: inherit")
+		own.push(STYLE_TEXT)
 
 	return {
 		families,

@@ -13,7 +13,8 @@ export class LayoutFaces {
 	private read = 0
 	private readonly votes = new Map<string, Map<string, number>>()
 	private readonly chosen = new Map<string, string | undefined>()
-	// Changes whenever what `faces` returns may have changed.
+	// Changes whenever what `faces` returns may have changed, and is the same in every view that read the same styles:
+	// looks outlive the view they were made for (decorate.ts).
 	version = 0
 	readonly faces: CssFaces
 
@@ -73,7 +74,7 @@ export class LayoutFaces {
 
 		this.read = info.length
 		this.chosen.clear()
-		this.version++
+		this.version = info.length
 
 		return true
 	}

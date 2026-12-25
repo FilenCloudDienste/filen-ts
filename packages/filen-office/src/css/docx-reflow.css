@@ -12,6 +12,28 @@
 	text-size-adjust: 100%;
 }
 
+/* A document with a page colour (--fo-reflow-bg, set on the view): on a dark page automatic text and borders and
+   the rules are white, in the notes too, which show the page. A text box of a fill that is no flat colour stays
+   white paper: there, and over a light fill, they are dark again; one without a fill shows what is behind it. */
+.fo-docx-reflow[data-fo-page="dark"] {
+	--fo-reflow-rule: color-mix(in srgb, currentcolor 35%, transparent);
+	--fo-reflow-note: rgb(255 255 255 / 0.6);
+}
+
+.fo-docx-reflow[data-fo-page="dark"],
+.fo-docx-reflow[data-fo-page="dark"] .fo-docx-reflow-note {
+	--fo-reflow-text: #fff;
+}
+
+.fo-docx-reflow[data-fo-page="dark"] .fo-docx-reflow-textbox:not([style*="--fo-reflow-over"]),
+.fo-docx-reflow[data-fo-page="dark"] :is([style*="--fo-reflow-over: initial"], [style*="--fo-reflow-over:initial"]) {
+	--fo-reflow-text: initial;
+}
+
+.fo-docx-reflow[data-fo-page] .fo-docx-reflow-textbox {
+	background-color: #fff;
+}
+
 .fo-docx-reflow-content {
 	padding: var(--fo-reflow-gutter, 16px);
 }
@@ -312,14 +334,15 @@
 	cursor: pointer;
 }
 
-/* The app's marks: a misspelt word, a repeated word, find results. */
-.fo-docx-reflow-mark[data-fo-mark="spelling"] {
+/* The app's marks: a misspelt word, a repeated word, find results. By class: a misspelt word may be found, on one element,
+   and data-fo-mark names one of the two. */
+.fo-docx-reflow-mark.fo-docx-reflow-spelling {
 	text-decoration: underline wavy var(--fo-spelling, #dc2626);
 	text-decoration-skip-ink: none;
 	text-underline-offset: 2px;
 }
 
-.fo-docx-reflow-mark[data-fo-mark="repeated"] {
+.fo-docx-reflow-mark.fo-docx-reflow-repeated {
 	text-decoration: underline double var(--fo-repeated, #d97706);
 	text-underline-offset: 2px;
 }
@@ -330,10 +353,12 @@
 	text-underline-offset: auto;
 }
 
+.fo-docx-reflow-mark.fo-docx-reflow-find,
 .fo-docx-reflow-mark[data-fo-mark="find"] {
 	box-shadow: inset 0 0 0 100em var(--fo-find-bg, rgb(250 204 21 / 0.45));
 }
 
+.fo-docx-reflow-mark.fo-docx-reflow-find-active,
 .fo-docx-reflow-mark[data-fo-mark="find-active"] {
 	box-shadow: inset 0 0 0 100em var(--fo-find-active-bg, rgb(249 115 22 / 0.6));
 }
@@ -421,6 +446,7 @@
 	padding: 0 0.5em;
 	background: var(--fo-reflow-bg, #fff);
 	color: var(--fo-docx-marks, #7f7f7f);
+	-webkit-text-fill-color: currentcolor;
 	font-size: 0.8em;
 	line-height: 1;
 	white-space: pre;

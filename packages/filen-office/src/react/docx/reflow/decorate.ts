@@ -1,10 +1,11 @@
-import type { Node } from "prosemirror-model"
+import type { Node, NodeType } from "prosemirror-model"
 import { Decoration, DecorationSet } from "prosemirror-view"
 import { DocxEditorSession, docxSchema } from "../../../core/docx/edit/index"
 import type { RevisionView } from "../../../core/docx/model/kinds"
 import { markerText, type StoryCounters } from "../../../core/docx/reflow/counters"
 import {
 	casesText,
+	composedRunCss,
 	hidesText,
 	paragraphCss,
 	runCss,
@@ -120,7 +121,7 @@ function elementAttrs(css: string, cases = false): Readonly<Record<string, strin
 		: interned(`element:${css}`, () => ({ nodeName: "span", style: css }))
 }
 
-function joined(css: string, more: string): string {
+export function joined(css: string, more: string): string {
 	return css.length === 0 ? more : more.length === 0 ? css : `${css}; ${more}`
 }
 
@@ -137,6 +138,39 @@ export function paragraphStyle(session: ReflowSource, node: Node, faces: CssFace
 	const run = formats.styleRun(format, [])
 
 	return { css: joined(paragraphCss(format), styleCss(run, faces)), cases: casesText(run) }
+}
+
+// Decorations stay as they were while text is being composed, so what is composed in an empty paragraph or before its
+// first run has none: the paragraph's element draws the look its runs draw themselves (styleRunLook) until the
+// composition ends. `at`: the caret in `doc`; undefined where the decorations stand.
+export function composedLook(session: ReflowSource, decorations: DecorationSet, doc: Node, at: number): Decoration | undefined {
+	const $at = doc.resolve(at)
+	const paragraph = $at.parent
+
+	if (paragraph.type !== nodes.paragraph) return undefined
+
+	const look = composedRunCss(session.formats.styleRun(session.formats.paragraph(paragraph), []))
+
+	if (look.length === 0) return undefined
+
+	const from = $at.parentOffset > 0 ? at - 1 : at
+	const drawn = decorations.find(
+		from,
+		from + 1,
+		(spec: { inclusiveEnd?: boolean; composed?: string }) => spec.inclusiveEnd === true || spec.composed !== undefined
+	)
+
+	if (paragraph.content.size > 0 && drawn.some(decoration => decoration.from <= from && decoration.to > from)) return undefined
+
+	return Decoration.node($at.before(), $at.after(), {}, { composed: look })
+}
+
+// The look composedLook gives a paragraph's element, "" without one.
+export function composedCss(decorations: readonly Decoration[]): string {
+	for (const { spec } of decorations as readonly { readonly spec: { readonly composed?: string } }[])
+		if (spec.composed !== undefined) return spec.composed
+
+	return ""
 }
 
 // Contextual spacing (w:contextualSpacing) as the pages lay it out: between two paragraphs of the same style, the
@@ -165,6 +199,9 @@ const HIDDEN_PARAGRAPH: Readonly<Record<string, string>> = { "data-fo-hidden": "
 // A paragraph's runs whose look differs from the paragraph's, relative to the paragraph: kept per paragraph node,
 // so an edit looks at the paragraph it changed only.
 const paragraphLooks = new WeakMap<Node, LooksOf & { readonly locals: readonly Local[] }>()
+
+// Nodes that show nothing, whatever their run's look.
+const SHOWN_AS_NOTHING: ReadonlySet<NodeType> = new Set([nodes.marker, nodes.proof_err, nodes.rendered_break])
 
 // Whether an inline node has a look of its own in place of a run's fill and border: a break's rule, a comment's mark,
 // a text box's fill, and what floats off the line. (A picture in the line has them, as on the pages.)
@@ -196,6 +233,10 @@ function runLooks(session: ReflowSource, paragraph: Node, faces: CssFaces, faces
 		if (child.marks.length === 0 && child.isText && !filtered && own.css.length === 0) return
 
 		const run = formats.resolvedRun(format, child.marks)
+
+		if (!hidesText(run)) shows = true
+		if (SHOWN_AS_NOTHING.has(child.type)) return
+
 		const look = runLook(run, faces)
 		const resets = look.css === base ? "" : runResets(styled, run)
 		const filter = runFilter(run, faces)
@@ -204,8 +245,6 @@ function runLooks(session: ReflowSource, paragraph: Node, faces: CssFaces, faces
 		const add = (attrs: Readonly<Record<string, string>>, layer = false): void => {
 			locals.push({ from: 1 + at, to: 1 + at + child.nodeSize, node: false, attrs, layer })
 		}
-
-		if (!hidesText(run)) shows = true
 
 		if (drawsNoBox(session, child)) {
 			const plain = joined(drawn.plain, resets)
@@ -932,6 +971,7 @@ function commentAttrs(id: string): Readonly<Record<string, string>> {
 	return interned(`comment:${id}`, () => ({ class: "fo-docx-reflow-comment", "data-fo-comment": id }))
 }
 
+// Marks of two kinds over one text (a misspelt word found) share its element: the classes add up, data-fo-mark names one.
 function markAttrs(kind: string): Readonly<Record<string, string>> {
-	return interned(`mark:${kind}`, () => ({ class: "fo-docx-reflow-mark", "data-fo-mark": kind }))
+	return interned(`mark:${kind}`, () => ({ class: `fo-docx-reflow-mark fo-docx-reflow-${kind}`, "data-fo-mark": kind }))
 }
