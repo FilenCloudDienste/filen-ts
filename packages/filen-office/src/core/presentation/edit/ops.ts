@@ -4,6 +4,7 @@ import type { Behavior, TimeNode, TimingTree, Transition } from "../../anim/mode
 import type { TransitionPatch } from "../../anim/presets/transitions/patch"
 import type { ApplyContext } from "./apply"
 import type { JumpRewrite } from "./integrity"
+import { copyMarkup } from "./markupScale"
 import type {
 	Action,
 	Background,
@@ -160,6 +161,8 @@ export type SlideOp =
 				// A cut's slides pasted back: the inserted images (by registry id) they name, as the cut took them; the
 				// registry, or a later save leaving its part out, may have let go of them since.
 				readonly images?: readonly CarriedImage[]
+				// A cut's slides pasted back (ODP): the text scale the deck had when they were cut.
+				readonly textScale?: number
 				// On the first entry: the custom shows as they were, and the jumps the delete rewrote (edit/integrity.ts).
 				readonly customShows?: readonly CustomShow[]
 				readonly jumps?: readonly JumpRewrite[]
@@ -272,8 +275,6 @@ export interface CarriedRelationship {
 	// The id of the relationship whose target names this one (a diagram's data part naming its drawing by
 	// dsp:dataModelExt@relId): related with it, though no pasted markup names it.
 	readonly with?: string
-	// Of an op as applied: the target already has its name in this deck, which a redo keeps.
-	readonly placed?: true
 }
 
 // A part of a carried tree and the relationships it has (`target`: another part of the tree by its name, or an
@@ -288,12 +289,11 @@ export interface CarriedPart {
 // One element of a paste: markup read as a new element of the slide (pptx: the shape written out with its edits when
 // it was copied, its namespaces declared on it; ODP: its source element), and over it the typed state it had where
 // the markup is its source's (ODP, within one deck); a shape an op made has no markup, only its typed state.
-// `members`: those of a group its own markup does not hold (all of a group an op made), each by its indexes from the
-// group down.
 export interface PastedShape {
 	readonly raw?: Uint8Array
 	readonly shape?: ShapeNode
-	readonly members?: readonly { readonly at: readonly number[]; readonly raw: Uint8Array }[]
+	// The members of a group (ODP) whose markup has not all of theirs (none, for one no save wrote yet), each with its own.
+	readonly members?: readonly PastedShape[]
 }
 
 // What a duplicate takes of a copy of its shapes (ShapeOp duplicate), as a paste takes a clip.
@@ -320,9 +320,10 @@ export type ShapeOp =
 	| { readonly family: "shape"; readonly kind: "setXfrm"; readonly target: ShapeRef; readonly xfrm: Xfrm | undefined }
 	// Several shapes of one slide moved, resized or turned at once (a drag or nudge of a multi-selection): one step.
 	// undefined removes that shape's local xfrm. A pptx group holding a moved, copied or deleted member is fitted to
-	// its members again in the same step; `exact` (an undo's) sets the boxes as given and fits nothing. `geometry` (a
-	// connector's end dragged, or the undo of a connector re-routed with the shapes it is glued to) sets that connector's
-	// route (a custom one in place of the one it has) with its box.
+	// its members again in the same step; `exact` (an undo's) sets the boxes as given, fits nothing and leaves glued
+	// connectors and locked motion paths alone. `geometry` (a connector's end dragged, or the undo of a connector
+	// re-routed with the shapes it is glued to) sets that connector's route (a custom one in place of the one it has)
+	// with its box.
 	| {
 			readonly family: "shape"
 			readonly kind: "setXfrms"
@@ -427,6 +428,8 @@ export type ShapeOp =
 			readonly relationships?: readonly CarriedRelationship[]
 			// The inserted images (by registry id) the typed shapes name, as the copy took them (ODP).
 			readonly images?: readonly CarriedImage[]
+			// The text scale the deck had when the typed shapes were copied (ODP): their text takes what scaled it since.
+			readonly textScale?: number
 			readonly dx: number
 			readonly dy: number
 			readonly ids?: readonly number[]
@@ -521,9 +524,25 @@ export interface CellRange {
 }
 
 export type TableOp =
-	| { readonly family: "table"; readonly kind: "insertRows"; readonly target: ShapeRef; readonly at: number; readonly count: number }
+	// `like`: the line the new ones are formatted like and whose merges they repeat, counted before the insertion: `at` or
+	// `at - 1`, any other is refused (the one before `at`, else the first, when absent).
+	| {
+			readonly family: "table"
+			readonly kind: "insertRows"
+			readonly target: ShapeRef
+			readonly at: number
+			readonly count: number
+			readonly like?: number
+	  }
 	| { readonly family: "table"; readonly kind: "deleteRows"; readonly target: ShapeRef; readonly at: number; readonly count: number }
-	| { readonly family: "table"; readonly kind: "insertColumns"; readonly target: ShapeRef; readonly at: number; readonly count: number }
+	| {
+			readonly family: "table"
+			readonly kind: "insertColumns"
+			readonly target: ShapeRef
+			readonly at: number
+			readonly count: number
+			readonly like?: number
+	  }
 	| { readonly family: "table"; readonly kind: "deleteColumns"; readonly target: ShapeRef; readonly at: number; readonly count: number }
 	| { readonly family: "table"; readonly kind: "merge"; readonly target: ShapeRef; readonly range: CellRange }
 	| { readonly family: "table"; readonly kind: "split"; readonly target: ShapeRef; readonly row: number; readonly col: number }
@@ -1099,5 +1118,13 @@ export type OpOf<F extends DeckOpFamily> = Extract<DeckOp, { readonly family: F 
 export function heldBytes(context: ApplyContext, src: SourceRef): Uint8Array | Refused {
 	const bytes = context.sourceBytes(src)
 
-	return bytes instanceof Uint8Array ? bytes.slice() : bytes
+	return bytes instanceof Uint8Array ? copyMarkup(bytes) : bytes
+}
+
+// The parts an undo of a slide or layout delete holds.
+export function restoredParts(op: DeckOp): readonly RawPart[] {
+	if (op.family === "batch") return op.ops.flatMap(restoredParts)
+	if (op.family !== "slide") return []
+
+	return op.kind === "restore" ? op.slides.flatMap(slide => slide.parts) : op.kind === "restoreLayout" ? op.parts : []
 }

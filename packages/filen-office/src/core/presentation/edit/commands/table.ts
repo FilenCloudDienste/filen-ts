@@ -128,16 +128,20 @@ export function tableCommandOps(target: ShapeRef, table: TableShape, selection: 
 	const rowCount = table.heights.length
 	const colCount = table.grid.length
 	const deleteTable: DeckOp = { family: "shape", kind: "delete", slide: target.slide, shapes: [target.id] }
+	// New lines are formatted like the selected ones: without `like`, as the line before them.
+	const insertColumns = (at: number): DeckOp[] => [
+		{ family: "table", kind: "insertColumns", target, at, count: range.cols, ...(at === before ? { like: before } : {}) }
+	]
 
 	switch (command) {
 		case "insertAbove":
-			return [{ family: "table", kind: "insertRows", target, at: range.row, count: range.rows }]
+			return [{ family: "table", kind: "insertRows", target, at: range.row, count: range.rows, like: range.row }]
 		case "insertBelow":
 			return [{ family: "table", kind: "insertRows", target, at: range.row + range.rows, count: range.rows }]
 		case "insertLeft":
-			return [{ family: "table", kind: "insertColumns", target, at: rtl ? after : before, count: range.cols }]
+			return insertColumns(rtl ? after : before)
 		case "insertRight":
-			return [{ family: "table", kind: "insertColumns", target, at: rtl ? before : after, count: range.cols }]
+			return insertColumns(rtl ? before : after)
 		case "deleteRows":
 			return range.rows >= rowCount
 				? [deleteTable]

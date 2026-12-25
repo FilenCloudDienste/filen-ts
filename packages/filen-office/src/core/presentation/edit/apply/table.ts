@@ -19,6 +19,7 @@ import { cloneModel, findShape, sameDigest } from "../changes"
 import { replaceInBody, type Matcher } from "../find"
 import { heldBytes, type CellRange, type DeckOp, type OpOf, type TableOp } from "../ops"
 import { checkTextBody } from "../xmlText"
+import { stylesChangedSinceBase } from "./design"
 import { namesLostImage } from "./picture"
 import { replacingDelete, type SourceReading } from "./shape"
 import { isRefused } from "../../refusal"
@@ -269,26 +270,30 @@ const COLUMNS: Axis = {
 	}
 }
 
-function insertLines(table: TableModel, areas: CellArea[], axis: Axis, at: number, count: number): CellArea[] {
-	// The line the new ones are formatted like: the one before them, else the first.
-	const reference = at > 0 ? at - 1 : 0
+function insertLines(table: TableModel, areas: CellArea[], axis: Axis, at: number, count: number, like: number | undefined): CellArea[] {
+	// The line (before the insertion) the new ones are formatted like: the given one, else the one before them or the first.
+	const reference = like ?? (at > 0 ? at - 1 : 0)
 	const added: CellArea[] = []
 
 	for (const area of areas) {
 		const start = axis.start(area)
 		const span = axis.span(area)
 
-		if (start >= at) {
-			axis.set(area, start + count, span)
-		} else if (start + span > at) {
+		if (start < at && start + span > at) {
 			// Inserted inside a merged area: the area grows over the new lines.
 			axis.set(area, start, span + count)
-		} else if (start + span > reference) {
-			// A merge across the reference line is repeated on each new line.
+
+			continue
+		}
+
+		// A merge across the reference line is repeated on each new line (one after them only when that line is given).
+		if (start <= reference && start + span > reference && (start < at || like !== undefined)) {
 			const [from, extent] = axis.across(area)
 
 			if (extent > 1) for (let k = 0; k < count; k++) added.push(axis.area(at + k, from, extent))
 		}
+
+		if (start >= at) axis.set(area, start + count, span)
 	}
 
 	axis.insert(table, at, count, reference)
@@ -364,6 +369,12 @@ function lines(table: TableModel, op: Op<"insertRows" | "deleteRows" | "insertCo
 	if (!inserting && op.count >= length) return refused("unsupported", "a table keeps one row and one column")
 	if (inserting && length === 0) return refused("unsupported", "an empty table")
 
+	const like = inserting ? op.like : undefined
+
+	// Only a line beside the insertion: a merge on another one, repeated, could overlap an area that grows over the new lines.
+	if (like !== undefined && ((like !== op.at && like !== op.at - 1) || like < 0 || like >= length))
+		return refused("malformed", `like ${String(like)}`)
+
 	const size = inserting
 		? axis === ROWS
 			? checkSize(table.rows.length + op.count, table.grid.length)
@@ -377,7 +388,7 @@ function lines(table: TableModel, op: Op<"insertRows" | "deleteRows" | "insertCo
 
 	if (isRefused(areas)) return areas
 
-	reflag(next, inserting ? insertLines(next, areas, axis, op.at, op.count) : deleteLines(next, areas, axis, op.at, op.count))
+	reflag(next, inserting ? insertLines(next, areas, axis, op.at, op.count, like) : deleteLines(next, areas, axis, op.at, op.count))
 
 	return next
 }
@@ -728,15 +739,16 @@ function asSource(at: Found, raw: Uint8Array, context: ApplyContext): boolean {
 	return sameDigest({ ...read, id: at.shape.id, sourceId: undefined }, { ...at.shape, sourceId: undefined })
 }
 
-// The ops that put the frame back as it is now.
-function frameInverse(at: Found, context: ApplyContext): Inverse | Refused {
+// The ops that put the frame back as it is now. Its markup alone reads as it does now only with the styles.xml of now: one
+// a change not saved yet made of the file's is not held, so the table goes along.
+function frameInverse(deck: Deck, at: Found, context: ApplyContext): Inverse | Refused {
 	const raw = rawOf(at.shape, context)
 
 	if (isRefused(raw)) return raw
 
 	const target = { slide: at.node.ref, id: at.shape.id }
 
-	if (raw !== undefined && asSource(at, raw, context))
+	if (raw !== undefined && !stylesChangedSinceBase(deck) && asSource(at, raw, context))
 		return { ops: [{ family: "shape", kind: "restore", target, raw }], bytes: raw.length }
 
 	const ops: DeckOp[] = [
@@ -773,7 +785,7 @@ function applyOne(deck: Deck, op: TableOp, context: ApplyContext): ApplyResult<T
 
 	if (isRefused(table)) return table
 
-	const back = frameInverse(at, context)
+	const back = frameInverse(deck, at, context)
 
 	if (isRefused(back)) return back
 
@@ -853,7 +865,7 @@ export function replaceInFrame(
 		}
 	}
 
-	const back = frameInverse(at, context)
+	const back = frameInverse(deck, at, context)
 
 	if (isRefused(back)) return back
 

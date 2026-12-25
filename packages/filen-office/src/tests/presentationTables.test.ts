@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest"
 import { emitPptx } from "../core/pptx/write/emit"
 import { viewCapability } from "../dom/presentation/engine/view"
 import type { ApplyContext } from "../core/presentation/edit/apply"
-import { applyTable, areasOf } from "../core/presentation/edit/apply/table"
+import { applyTable, areasOf, type CellArea } from "../core/presentation/edit/apply/table"
 import { canSplit, tableCommandOps, tableShapeOf, tableStyleOp, wholeTable } from "../core/presentation/edit/commands/table"
-import type { DeckOp } from "../core/presentation/edit/ops"
+import type { CellRange, DeckOp } from "../core/presentation/edit/ops"
 import type { ShapeNode, TableModel, TextBody } from "../core/presentation/model"
 import { tableDeck, tableFrame } from "./presentationObjectsFixtures"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
@@ -32,6 +32,48 @@ function texts(table: TableModel): string[][] {
 }
 
 const TARGET = (h: Awaited<ReturnType<typeof editHarness>>) => ({ slide: h.session.deck.slides[0] as never, id: 3 })
+
+async function currentTable(h: Awaited<ReturnType<typeof editHarness>>): Promise<TableModel> {
+	return tableOf(shapeById((await h.slide(0)).shapes, 3))
+}
+
+// The op a Rows & Columns command makes on a selection of the table as it is now.
+async function insertOp(
+	h: Awaited<ReturnType<typeof editHarness>>,
+	selection: CellRange,
+	command: "insertAbove" | "insertLeft"
+): Promise<DeckOp> {
+	const shape = tableShapeOf(await currentTable(h))
+	const [op] = shape === undefined ? [] : tableCommandOps(TARGET(h), shape, selection, command)
+
+	if (op === undefined) throw new Error("no op")
+
+	return op
+}
+
+function filled(h: Awaited<ReturnType<typeof editHarness>>, range: CellRange, rgb: string): DeckOp {
+	return {
+		family: "table",
+		kind: "setCellProps",
+		target: TARGET(h),
+		range,
+		props: { fill: { kind: "solid", color: { kind: "srgb", rgb } } }
+	}
+}
+
+function fills(table: TableModel): (string | undefined)[][] {
+	return table.rows.map(row =>
+		row.cells.map(({ props }) => {
+			const fill = props?.fill
+
+			return typeof fill === "object" && fill.kind === "solid" && fill.color.kind === "srgb" ? fill.color.rgb : undefined
+		})
+	)
+}
+
+function singles(rows: readonly number[], cols: readonly number[]): CellArea[] {
+	return rows.flatMap(r => cols.map(c => ({ r, c, rows: 1, cols: 1 })))
+}
 
 describe("table edits", () => {
 	it("inserts rows formatted like the row before them, the frame growing with them", async () => {
@@ -529,10 +571,10 @@ describe("table edits", () => {
 			tableCommandOps(target, shape, { row: 0, col: 1, rows: 1, cols: 2 }, command, rtl)
 		const op = { family: "table", target, count: 2 }
 
-		expect(at("insertLeft")).toEqual([{ ...op, kind: "insertColumns", at: 1 }])
+		expect(at("insertLeft")).toEqual([{ ...op, kind: "insertColumns", at: 1, like: 1 }])
 		expect(at("insertRight")).toEqual([{ ...op, kind: "insertColumns", at: 3 }])
 		expect(at("insertLeft", true)).toEqual([{ ...op, kind: "insertColumns", at: 3 }])
-		expect(at("insertRight", true)).toEqual([{ ...op, kind: "insertColumns", at: 1 }])
+		expect(at("insertRight", true)).toEqual([{ ...op, kind: "insertColumns", at: 1, like: 1 }])
 		expect(at("deleteColumns", true)).toEqual([{ ...op, kind: "deleteColumns", at: 1 }])
 	})
 
@@ -618,5 +660,129 @@ describe("table edits", () => {
 
 		expect(applied.inverse.ops.map(op => op.kind)).toEqual(["delete", "insert"])
 		expect(tableOf(frame).rows.map(row => row.h)).toEqual([300, 500])
+	})
+
+	it("inserts rows above the selection like the selected row, not like a merged title row over it", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+		const before = await currentTable(h)
+
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 0, col: 0, rows: 1, cols: 3 } })
+		await h.command({ family: "table", kind: "setRowHeight", target: TARGET(h), row: 0, height: 900 })
+		await h.command(filled(h, { row: 0, col: 0, rows: 1, cols: 3 }, "FF0000"))
+		await h.command(filled(h, { row: 1, col: 1, rows: 1, cols: 1 }, "00FF00"))
+		expect((await h.command(await insertOp(h, { row: 1, col: 0, rows: 1, cols: 1 }, "insertAbove"))).ok).toBe(true)
+
+		const table = await currentTable(h)
+
+		expect(table.rows.map(row => row.h)).toEqual([900, 400, 400])
+		expect(fills(table)[1]).toEqual([undefined, "00FF00", undefined])
+		expect(areasOf(table)).toEqual([{ r: 0, c: 0, rows: 1, cols: 3 }, ...singles([1, 2], [0, 1, 2])])
+		expect(texts(table).slice(1)).toEqual([
+			["", "", ""],
+			["A2", "B2", "C2"]
+		])
+
+		// Above the title itself: another merged title.
+		expect((await h.command(await insertOp(h, { row: 0, col: 0, rows: 1, cols: 3 }, "insertAbove"))).ok).toBe(true)
+
+		const titled = await currentTable(h)
+
+		expect(titled.rows.map(row => row.h)).toEqual([900, 900, 400, 400])
+		expect(fills(titled)[0]?.[0]).toBe("FF0000")
+		expect(areasOf(titled)?.slice(0, 2)).toEqual([
+			{ r: 0, c: 0, rows: 1, cols: 3 },
+			{ r: 1, c: 0, rows: 1, cols: 3 }
+		])
+
+		for (let k = 0; k < 6; k++) expect((await h.undo()).ok).toBe(true)
+
+		expect(texts(await currentTable(h))).toEqual(texts(before))
+		expect(areasOf(await currentTable(h))).toEqual(areasOf(before))
+		expect((await currentTable(h)).rows.map(row => row.h)).toEqual([400, 400])
+	})
+
+	it("inserts columns left of the selection like the selected column, not like a merged first column beside it", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 0, col: 0, rows: 2, cols: 1 } })
+		await h.command({ family: "table", kind: "setColumnWidth", target: TARGET(h), col: 0, width: 3000 })
+		await h.command(filled(h, { row: 0, col: 0, rows: 2, cols: 1 }, "FF0000"))
+		expect((await h.command(await insertOp(h, { row: 0, col: 1, rows: 1, cols: 1 }, "insertLeft"))).ok).toBe(true)
+
+		const table = await currentTable(h)
+
+		expect(table.grid).toEqual([3000, 1000, 1000, 1000])
+		expect(fills(table).map(row => row[1])).toEqual([undefined, undefined])
+		expect(areasOf(table)).toHaveLength(7)
+		expect(areasOf(table)?.[0]).toEqual({ r: 0, c: 0, rows: 2, cols: 1 })
+
+		// Left of the merged column itself: another merged one.
+		expect((await h.command(await insertOp(h, { row: 0, col: 0, rows: 2, cols: 1 }, "insertLeft"))).ok).toBe(true)
+
+		const merged = await currentTable(h)
+
+		expect(merged.grid).toEqual([3000, 3000, 1000, 1000, 1000])
+		expect(areasOf(merged)?.slice(0, 2)).toEqual([
+			{ r: 0, c: 0, rows: 2, cols: 1 },
+			{ r: 0, c: 1, rows: 2, cols: 1 }
+		])
+	})
+
+	it("repeats a merge inside the selected row on each row inserted above it and grows one crossing the insertion", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+
+		// Row 1: A2 and B2 merged; column C merged over both rows, crossing the insertion.
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 1, col: 0, rows: 1, cols: 2 } })
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 0, col: 2, rows: 2, cols: 1 } })
+		expect((await h.command({ family: "table", kind: "insertRows", target: TARGET(h), at: 1, count: 2, like: 1 })).ok).toBe(true)
+
+		const table = await currentTable(h)
+
+		expect(areasOf(table)).toEqual([
+			{ r: 0, c: 0, rows: 1, cols: 1 },
+			{ r: 0, c: 1, rows: 1, cols: 1 },
+			{ r: 0, c: 2, rows: 4, cols: 1 },
+			{ r: 1, c: 0, rows: 1, cols: 2 },
+			{ r: 2, c: 0, rows: 1, cols: 2 },
+			{ r: 3, c: 0, rows: 1, cols: 2 }
+		])
+		expect(texts(table).map(row => row[0])).toEqual(["A1", "", "", "A2|B2"])
+
+		const op = await insertOp(h, { row: 3, col: 0, rows: 1, cols: 2 }, "insertAbove")
+
+		expect((await h.command(op)).ok).toBe(true)
+		expect(areasOf(await currentTable(h))?.[2]).toEqual({ r: 0, c: 2, rows: 5, cols: 1 })
+		expect((await currentTable(h)).rows[3]?.cells[0]).toMatchObject({ gridSpan: 2 })
+	})
+
+	it("refuses an insert like a line outside the table or away from the insertion", async () => {
+		const h = await editHarness(tableDeck(), EDIT)
+
+		// A1 and B1 merged grow over a column inserted at 1; repeating the merged column C there would overlap them.
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 0, col: 0, rows: 1, cols: 2 } })
+		await h.command({ family: "table", kind: "merge", target: TARGET(h), range: { row: 0, col: 2, rows: 2, cols: 1 } })
+
+		for (const like of [-1, 0.5, 2])
+			expect(await h.command({ family: "table", kind: "insertRows", target: TARGET(h), at: 1, count: 1, like })).toMatchObject({
+				ok: false,
+				refusal: "malformed"
+			})
+
+		for (const [at, like] of [
+			[1, 2],
+			[3, 3],
+			[0, -1]
+		] as const)
+			expect(await h.command({ family: "table", kind: "insertColumns", target: TARGET(h), at, count: 1, like })).toMatchObject({
+				ok: false,
+				refusal: "malformed"
+			})
+
+		expect((await h.command({ family: "table", kind: "insertColumns", target: TARGET(h), at: 1, count: 1, like: 0 })).ok).toBe(true)
+		expect(areasOf(await currentTable(h))).toEqual([
+			{ r: 0, c: 0, rows: 1, cols: 3 },
+			{ r: 0, c: 3, rows: 2, cols: 1 },
+			...singles([1], [0, 1, 2])
+		])
 	})
 })
