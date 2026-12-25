@@ -10,9 +10,10 @@ import type { HitResult } from "../../paged/geometry"
 import { DOCX_CELL_EDGES, type DocxCellEdge } from "../commands/tables"
 import { docxSchema } from "../schema"
 import { tableRightToLeft } from "../snapshot/table"
-import { tableMap, type TableMap } from "./map"
+import { tableMap } from "./map"
 import { minColumn, tableCellMargins } from "./margins"
-import { paddedGrid } from "./ops"
+import { openColumnWidths } from "./laid"
+import { columnWidths, type PlacedTable } from "./ops"
 
 // Column borders of the active story's tables, for dragging a column's width: the vertical border line a
 // press is on (within TOLERANCE screen px), as the grid column it ends (`part` "column:<index>", what
@@ -62,9 +63,7 @@ function placedLines(editor: PagedEditor, page: PageDisplayList): PlacedLine[] {
 
 		if (((page.sourceInts[source * SOURCE_INTS + SourceInt.FLAGS] ?? 0) & SourceFlag.IN_TABLE) === 0) continue
 
-		const f = line * LINE_FLOATS
-		const left = text.lineFloats[f + LineFloat.X] ?? 0
-		const hit = editor.geometry.atLine(page, line, left)
+		const hit = editor.geometry.atLine(page, line, text.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0)
 
 		if (hit === undefined || hit.atom) continue
 
@@ -80,12 +79,10 @@ function placedLines(editor: PagedEditor, page: PageDisplayList): PlacedLine[] {
 
 		if (levels.length === 0) continue
 
-		out.push({
-			left,
-			right: left + (text.lineFloats[f + LineFloat.WIDTH] ?? 0),
-			middle: (text.lineFloats[f + LineFloat.TOP] ?? 0) + (text.lineFloats[f + LineFloat.HEIGHT] ?? 0) / 2,
-			levels
-		})
+		// A sideways line by what it covers on the page, as the borders are.
+		const { x, y, width, height } = editor.geometry.pageBox(page, line)
+
+		out.push({ left: x, right: x + width, middle: y + height / 2, levels })
 	}
 
 	return out
@@ -96,15 +93,23 @@ export function rightToLeft(editor: PagedEditor, table: Node): boolean {
 	return tableRightToLeft(editor.session.story.part, editor.session.context, table)
 }
 
-// The cell boundary of row `r` of `map` at x `edge`, given the x range of each cell's lines: the number of
+// The widths (twips) of the columns of a table of the story being edited, as the commands on them take them.
+function shownWidths(editor: PagedEditor, table: PlacedTable): number[] {
+	const session = editor.session
+
+	return columnWidths(session.state.doc, session.context, session.story.part, table, openColumnWidths(editor, table))
+}
+
+// The cell boundary of row `r` of `table` at x `edge`, given the x range of each cell's lines: the number of
 // cells before it (1 to the row's cell count); the cell it is inside of; or undefined when none fits.
 function boundary(
 	editor: PagedEditor,
-	map: TableMap,
+	table: PlacedTable,
 	r: number,
 	ranges: readonly (Range | undefined)[],
 	edge: number
 ): { readonly cells: number } | { readonly inside: number } | undefined {
+	const map = table.map
 	const row = map.row(r)
 	const count = row.starts.length
 
@@ -130,7 +135,7 @@ function boundary(
 	// text.
 	const offsets = [0]
 
-	for (const width of paddedGrid(map, map.width)) offsets.push((offsets[offsets.length - 1] ?? 0) + width)
+	for (const width of shownWidths(editor, table)) offsets.push((offsets[offsets.length - 1] ?? 0) + width)
 
 	const anchors = known.map(cell => ({
 		at: offsets[row.starts[cell.index] ?? 0] ?? 0,
@@ -219,7 +224,7 @@ function columnAt(
 		ranges.push(range === undefined ? undefined : { left: range.left, right: range.right })
 	}
 
-	const found = boundary(editor, map, r, ranges, edge)
+	const found = boundary(editor, { map, pos: tablePos }, r, ranges, edge)
 	const cells = found !== undefined && "cells" in found ? found.cells : 0
 	// A border shorter than the row (a nested table's) leaves some of the row's lines out of its band.
 	const whole = ofTable.every(line => lineAt(line)?.row !== r || inBand(line))
@@ -315,7 +320,9 @@ export function tableBorderOf(editor: PagedEditor, hit: ObjectHit): DocxTableBor
 	const index = Number(column)
 	const part = session.story.part
 	const map = tableMap(table, part, session.context.store)
-	const widths = paddedGrid(map, map.width)
+	const placed = { map, pos: hit.pos }
+	const widths =
+		hit.story === editor.activeStory ? shownWidths(editor, placed) : columnWidths(session.state.doc, session.context, part, placed)
 
 	if (index >= widths.length) return undefined
 

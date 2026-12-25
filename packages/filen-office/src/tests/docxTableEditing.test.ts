@@ -1,11 +1,13 @@
 import { unzipSync } from "fflate"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
-import { docxSchema, parseDocxEditorCommand, type DocxEditorCommand } from "@filen/office/core/docx/edit"
-import type { PagedEditor } from "@filen/office/core/docx/paged"
+import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic } from "@filen/office/core/docx"
+import { DocxEditorSession, docxSchema, parseDocxEditorCommand, type DocxEditorCommand } from "@filen/office/core/docx/edit"
+import { tableBorderOf, type PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { ref } from "../core/docx/layout/edits"
 import { LaidTables } from "../core/docx/layout/laidTables"
+import { openSpec } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
@@ -177,6 +179,186 @@ describe("table layout tools", () => {
 		expect(grid.every(width => width > 0)).toBe(true)
 		expect(grid[0]).not.toBe(grid[1])
 		editor.dispose()
+	})
+
+	describe("columns whose grid gives no widths", () => {
+		const HEADERS = ["Name", "City", "Quantity", "Price", "Date", "Unit", "Code", "Notice"]
+		const NARROW = tbl([HEADERS, HEADERS.map(text => `${text.slice(0, 1)}1`)], {
+			grid: 1170,
+			cell: text => cell(text, '<w:tcW w:w="1170" w:type="dxa"/>')
+		})
+
+		// The right edge (px) of the table's cells and the lines its header row's cells hold.
+		async function measured(editor: PagedEditor): Promise<{ right: number; lines: number; page: number }> {
+			await settleAll(editor)
+
+			const page = editor.page(0)
+			let right = 0
+
+			for (let k = 0; k < (page?.graphicCount ?? 0); k++)
+				if (page?.graphicInts[k * GRAPHIC_INTS] === PageGraphic.CELL)
+					right = Math.max(
+						right,
+						(page.graphicFloats[k * GRAPHIC_FLOATS] ?? 0) + (page.graphicFloats[k * GRAPHIC_FLOATS + 2] ?? 0)
+					)
+
+			return { right, lines: page?.text.lineCount ?? 0, page: page?.width ?? 0 }
+		}
+
+		it("keep the widths they show when a column is inserted, dragged, split, merged or distributed", async () => {
+			const commands: readonly [string, DocxEditorCommand][] = [
+				["Name", { type: "table.column.insertRight" }],
+				["Name", { type: "table.column.insertLeft" }],
+				["Name", { type: "table.column.width", index: 7, twips: 1500 }],
+				["N1", { type: "table.cell.split", rows: 1, cols: 2 }],
+				["Name", { type: "table.distributeColumns" }]
+			]
+
+			for (const [at, command] of commands) {
+				const opened = await open(p("Before") + NARROW + p("After"))
+				const { editor } = opened
+
+				caretIn(editor, at)
+				expect(await run(editor, { type: "table.autoFit", mode: "contents" })).toBe(true)
+
+				const before = await measured(editor)
+
+				expect(await run(editor, command)).toBe(true)
+
+				const after = await measured(editor)
+
+				// Near the width it had (a dragged column is 100 px, a new one about as wide as its margins).
+				expect(after.right, command.type).toBeGreaterThan(before.right - 10)
+				expect(after.right, command.type).toBeLessThan(before.right + 70)
+
+				// No word wraps where no column gets narrower: the new cells' lines are the only ones added.
+				if (command.type.startsWith("table.column."))
+					expect(after.lines, command.type).toBe(before.lines + (command.type === "table.column.width" ? 0 : 2))
+
+				await saved(opened)
+				editor.dispose()
+			}
+		})
+
+		it("stay sized by their content when a column is inserted", async () => {
+			const opened = await open(NARROW + p("After"))
+			const { editor } = opened
+
+			caretIn(editor, "City")
+			expect(await run(editor, { type: "table.autoFit", mode: "contents" })).toBe(true)
+			expect(await run(editor, { type: "table.column.insertRight" })).toBe(true)
+			expect(table(editor)?.autoFit).toBe("contents")
+
+			const xml = await saved(opened)
+
+			expect(gridCols(xml)).toEqual(Array(9).fill(0))
+			expect(xml.match(/<w:tcW [^>]*>/g)).toEqual(Array(18).fill('<w:tcW w:w="0" w:type="auto"/>'))
+			editor.dispose()
+		})
+
+		it("give a merged cell the width it shows", async () => {
+			const opened = await open(NARROW + p("After"))
+			const { editor } = opened
+
+			caretIn(editor, "Name")
+			expect(await run(editor, { type: "table.autoFit", mode: "contents" })).toBe(true)
+			await settleAll(editor)
+			select(editor, "Name", "City")
+			expect(await run(editor, { type: "table.cells.merge" })).toBe(true)
+
+			const width = numbers(await saved(opened), /<w:tcW w:w="(\d+)" w:type="dxa"\/>/g)[0] ?? 0
+
+			expect(width).toBeGreaterThan(600)
+			expect(width).toBeLessThan(1700)
+			editor.dispose()
+		})
+
+		it("are dragged from the widths the drag starts with", async () => {
+			const opened = await open(NARROW + p("After"))
+			const { editor } = opened
+
+			caretIn(editor, "Name")
+			expect(await run(editor, { type: "table.autoFit", mode: "contents" })).toBe(true)
+			await settleAll(editor)
+
+			let pos = -1
+
+			editor.state.doc.descendants((node, at) => {
+				if (node.type === nodes.table) pos = at
+
+				return pos < 0
+			})
+
+			const box = { x: 0, y: 0, width: 0, height: 0 }
+			const border = tableBorderOf(editor, { kind: "tableBorder", story: editor.activeStory, pos, box, part: "column:2" })
+			const page = editor.page(0)
+			const laid: number[] = []
+
+			for (let k = 0; k < (page?.graphicCount ?? 0) && laid.length < 8; k++)
+				if (page?.graphicInts[k * GRAPHIC_INTS] === PageGraphic.CELL)
+					laid.push((page.graphicFloats[k * GRAPHIC_FLOATS + 2] ?? 0) * 15)
+
+			expect(border?.widths).toHaveLength(8)
+			border?.widths.forEach((width, k) => expect(Math.abs(width - (laid[k] ?? 0))).toBeLessThanOrEqual(1))
+			expect(await run(editor, { type: "table.column.width", index: 2, twips: (border?.widths[2] ?? 0) + 60 })).toBe(true)
+
+			const grid = gridCols(await saved(opened))
+
+			expect(grid).toEqual(border?.widths.map((width, k) => (k === 2 ? width + 60 : k === 3 ? width - 60 : width)))
+			editor.dispose()
+		})
+
+		it("go by their cells' widths, or fit the page, in a story not laid out", async () => {
+			const session = async (body: string): Promise<DocxEditorSession> => {
+				const opened = new DocxEditorSession((await openSpec({ body: body + p("After") })).context)
+
+				opened.dispatch(opened.state.tr.setSelection(TextSelection.create(opened.state.doc, 4)))
+
+				return opened
+			}
+			const grid = (from: DocxEditorSession): readonly number[] => from.state.doc.child(0).attrs["grid"] as readonly number[]
+			const many = Array.from({ length: 12 }, (_, k) => `h${String(k)}`)
+			const split = { type: "table.cell.split", rows: 1, cols: 2 } as const
+
+			const sized = await session(
+				tbl([["a", "b"]], { grid: 0, cell: text => cell(text, `<w:tcW w:w="${text === "a" ? 1000 : 2600}" w:type="dxa"/>`) })
+			)
+
+			expect(sized.execute(split)).toBe(true)
+			expect(grid(sized)).toEqual([500, 500, 2600])
+
+			const unsized = await session(tbl([many], { grid: 0, cell: auto }))
+
+			expect(unsized.execute({ type: "table.column.width", index: 0, twips: 700 })).toBe(true)
+			expect(grid(unsized)).toHaveLength(12)
+			expect(grid(unsized).reduce((sum, width) => sum + width, 0)).toBeLessThanOrEqual(9360)
+
+			// Cells with widths of their own: the table grows with the column, as far as the page has room.
+			const grown = await session(tbl([["a", "b"]], { grid: 0, cell: text => cell(text, '<w:tcW w:w="2000" w:type="dxa"/>') }))
+
+			expect(grown.execute({ type: "table.column.insertRight" })).toBe(true)
+			expect(grid(grown)).toEqual([2000, 2000, 2000])
+
+			const full = await session(tbl([["a", "b"]], { grid: 0, cell: text => cell(text, '<w:tcW w:w="4680" w:type="dxa"/>') }))
+
+			expect(full.execute({ type: "table.column.insertRight" })).toBe(true)
+			expect(grid(full)).toEqual([3120, 3120, 3120])
+		})
+
+		it("are given by the paged editor with commands on them", () => {
+			for (const command of [
+				{ type: "table.column.insertLeft" },
+				{ type: "table.column.insertRight" },
+				{ type: "table.column.width", index: 0, twips: 700 },
+				{ type: "table.distributeColumns" },
+				{ type: "table.cells.merge" },
+				{ type: "table.cell.split", rows: 1, cols: 2 }
+			]) {
+				expect(parseDocxEditorCommand(command)).toEqual(command)
+				expect(parseDocxEditorCommand({ ...command, widths: [100, 200] })).toEqual({ ...command, widths: [100, 200] })
+				expect(parseDocxEditorCommand({ ...command, widths: [-1] })).toBeUndefined()
+			}
+		})
 	})
 
 	it("reports AutoFit Contents only for a table whose cells have no preferred widths", async () => {

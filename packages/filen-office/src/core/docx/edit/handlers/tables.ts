@@ -62,11 +62,16 @@ function at(context: StoryCommandContext): TableAt | null {
 
 // Columns beside the selected cells, on the side named as the table shows: a right-to-left table (w:bidiVisual) draws
 // its first column on the right.
-function insertColumnsBeside(context: StoryCommandContext, table: TableAt, side: "left" | "right"): Transaction | null {
+function insertColumnsBeside(
+	context: StoryCommandContext,
+	table: TableAt,
+	side: "left" | "right",
+	widths: readonly number[] | undefined
+): Transaction | null {
 	const part = context.session.story.part
 	const rtl = tableRightToLeft(part, context.context, table.table)
 
-	return insertColumns(context.state, context.context, part, table, (side === "right") !== rtl)
+	return insertColumns(context.state, context.context, part, table, (side === "right") !== rtl, widths)
 }
 
 // A handler for a command acting on the table at the selection.
@@ -240,9 +245,7 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 				return canInsertTable(context.state) || (!selection.empty && selection.$from.parent.type !== nodes.paragraph)
 			},
 			run: (context, command) => {
-				const part = context.session.story.part
-
-				if (context.state.selection.empty) return insertTable(context.state, context.context, part, command.rows, command.cols)
+				if (context.state.selection.empty) return insertTable(context.state, context.session, command.rows, command.cols)
 
 				// The table replaces the selection (Word): the deletion is the user's own edit (tracked while tracking
 				// is on), the table joins its undo step.
@@ -250,7 +253,7 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 
 				if (!canInsertTable(context.state.apply(deletion)) || !context.session.dispatch(deletion)) return null
 
-				return insertTable(context.session.state, context.context, part, command.rows, command.cols, deletion)
+				return insertTable(context.session.state, context.session, command.rows, command.cols, deletion)
 			}
 		},
 		"table.delete": onTable((context, table) => deleteTable(context.state, context.context, table)),
@@ -263,12 +266,22 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 			rowsFit
 		),
 		"table.row.delete": onTable((context, table) => deleteRows(context.state, context.context, table)),
-		"table.column.insertLeft": onTable((context, table) => insertColumnsBeside(context, table, "left"), columnsFit),
-		"table.column.insertRight": onTable((context, table) => insertColumnsBeside(context, table, "right"), columnsFit),
+		"table.column.insertLeft": onTable(
+			(context, table, command) => insertColumnsBeside(context, table, "left", command.widths),
+			columnsFit
+		),
+		"table.column.insertRight": onTable(
+			(context, table, command) => insertColumnsBeside(context, table, "right", command.widths),
+			columnsFit
+		),
 		"table.column.delete": onTable((context, table) => deleteColumns(context.state, context.context, table)),
-		"table.cells.merge": onTable((context, table) => mergeCells(context.state, table), canMerge),
+		"table.cells.merge": onTable(
+			(context, table, command) => mergeCells(context.state, context.context, context.session.story.part, table, command.widths),
+			canMerge
+		),
 		"table.cell.split": onTable(
-			(context, table, command) => splitCell(context.state, context.session.story.part, table, command.rows, command.cols),
+			(context, table, command) =>
+				splitCell(context.state, context.context, context.session.story.part, table, command.rows, command.cols, command.widths),
 			canSplit
 		),
 		"table.row.header": onTable((context, table) =>
@@ -281,7 +294,7 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 			alignTable(context.state, context.context, context.session.story.part, table, command.align)
 		),
 		"table.column.width": onTable((context, table, command) =>
-			setColumnWidth(context.state, context.context, context.session.story.part, table, command.index, command.twips)
+			setColumnWidth(context.state, context.context, context.session.story.part, table, command.index, command.twips, command.widths)
 		),
 		"table.cell.shading": onTable((context, table, command) =>
 			shadeCells(context.state, context.context, context.session.story.part, table, command)
@@ -289,8 +302,8 @@ export const TABLE_HANDLERS: FeatureHandlers = {
 		"table.cell.vAlign": onTable((context, table, command) =>
 			alignCells(context.state, context.context, context.session.story.part, table, command.align)
 		),
-		"table.distributeColumns": onTable((context, table) =>
-			distributeColumns(context.state, context.context, context.session.story.part, table)
+		"table.distributeColumns": onTable((context, table, command) =>
+			distributeColumns(context.state, context.context, context.session.story.part, table, command.widths)
 		),
 		"table.borders": onTable((context, table, command) => {
 			const part = context.session.story.part

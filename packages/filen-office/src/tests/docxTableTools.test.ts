@@ -7,6 +7,8 @@ import { GRAPHIC_FLOATS, GRAPHIC_INTS, PageGraphic } from "@filen/office/core/do
 import { saveDocx } from "@filen/office/core/docx/write"
 import { editHeader } from "../core/docx/stories/headers"
 import { buildDocx, p } from "./docxSynthetic"
+import { odtBytes } from "./odtFixtures"
+import { odtSource } from "./odtWriteFixtures"
 import { pageDigest, pagedEditor, savedDigest, settleAll } from "./pagedFixtures"
 
 // Table Design and Layout tools: cell borders, row height and breaking, cell margins, AutoFit, the style options
@@ -143,6 +145,277 @@ describe("table tools", () => {
 		expect(borders[2]).toBe(`<w:tcBorders><w:top ${line}</w:tcBorders>`)
 		expect(borders).toHaveLength(3)
 		editor.dispose()
+	})
+
+	describe("the edges two cells share", () => {
+		const red = { style: "single", size: 4, color: "FF0000" } as const
+		const thick = { style: "single", size: 24, color: "auto" } as const
+		const grid = (rows: readonly string[], tblPr: string, insideH = 4): Uint8Array =>
+			buildDocx({
+				body: `${p("Before")}<w:tbl><w:tblPr>${tblPr}<w:tblW w:w="0" w:type="auto"/><w:tblBorders>${[
+					"top",
+					"left",
+					"bottom",
+					"right",
+					"insideH",
+					"insideV"
+				]
+					.map(
+						side => `<w:${side} w:val="single" w:sz="${String(side === "insideH" ? insideH : 4)}" w:space="0" w:color="auto"/>`
+					)
+					.join(
+						""
+					)}</w:tblBorders></w:tblPr><w:tblGrid>${'<w:gridCol w:w="3000"/>'.repeat(3)}</w:tblGrid>${rows.join("")}</w:tbl>${p("After")}`
+			})
+		const row = (r: number): string => `<w:tr>${["a", "b", "c"].map(column => cell(`${column}${String(r)}`)).join("")}</w:tr>`
+		const plain = (tblPr = ""): Uint8Array => grid([row(1), row(2), row(3)], tblPr)
+		const select = (editor: PagedEditor, from: string, to: string): void => {
+			editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, find(editor, from), find(editor, to) + 2)))
+		}
+
+		// The border lines on the page: which way they run, where and how they look.
+		async function lines(editor: PagedEditor): Promise<string[]> {
+			await settleAll(editor)
+
+			const page = editor.page(0)
+			const out: string[] = []
+
+			for (let k = 0; k < (page?.graphicCount ?? 0); k++) {
+				if (page?.graphicInts[k * GRAPHIC_INTS] !== PageGraphic.BORDER) continue
+
+				const [x = 0, y = 0, width = 0, height = 0] = page.graphicFloats.subarray(k * GRAPHIC_FLOATS, (k + 1) * GRAPHIC_FLOATS)
+				const style = editor.layout.decorations[(page.graphicInts[k * GRAPHIC_INTS + 1] ?? 0) - 1]
+
+				out.push(
+					`${width > height ? "h" : "v"} ${Math.round(x + (width > height ? 0 : width / 2))},${Math.round(y + (width > height ? height / 2 : 0))} ${JSON.stringify(style)}`
+				)
+			}
+
+			return out
+		}
+		const drawn = async (editor: PagedEditor, before: readonly string[]): Promise<number> =>
+			(await lines(editor)).filter(line => !before.includes(line)).length
+
+		it("show a border set on cells whose neighbours had none", async () => {
+			const opened = await pagedEditor(plain())
+			const { editor } = opened
+
+			select(editor, "a1", "c3")
+			expect(await run(editor, { type: "table.borders", preset: "none" })).toBe(true)
+			expect(await lines(editor)).toEqual([])
+
+			// A header row's bottom border, over row 2's top.
+			select(editor, "a1", "c1")
+			expect(await run(editor, { type: "table.borders", preset: "bottom" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(3)
+
+			// All four of a cell in the middle: one is there already.
+			caretIn(editor, "b2")
+			expect(await run(editor, { type: "table.borders", preset: "all" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(6)
+			await saved(opened)
+
+			// Shown, the command takes them away again, on both sides.
+			expect(await run(editor, { type: "table.borders", preset: "all" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(2)
+			caretIn(editor, "b1")
+			expect(await run(editor, { type: "table.borders", preset: "bottom" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(3)
+			editor.dispose()
+		})
+
+		it("show another colour or a thinner line on every side, in either direction", async () => {
+			for (const tblPr of ["", "<w:bidiVisual/>"]) {
+				const { editor } = await pagedEditor(plain(tblPr))
+				const before = await lines(editor)
+
+				caretIn(editor, "b2")
+				expect(await run(editor, { type: "table.borders", preset: "all", border: red })).toBe(true)
+				expect(await drawn(editor, before)).toBe(4)
+				editor.dispose()
+
+				const other = (await pagedEditor(plain(tblPr))).editor
+
+				select(other, "a1", "c3")
+				expect(await run(other, { type: "table.borders", preset: "all", border: thick })).toBe(true)
+
+				const heavy = await lines(other)
+
+				caretIn(other, "b2")
+				expect(await run(other, { type: "table.borders", preset: "all", border: red })).toBe(true)
+				expect(await drawn(other, heavy)).toBe(4)
+				other.dispose()
+			}
+		})
+
+		it("draw a border over one a neighbour hides, before they take it away", async () => {
+			// As saved before: b1 with a bottom border, b2 with none on top.
+			const line = '<w:tcBorders><w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tcBorders>'
+			const { editor } = await pagedEditor(
+				grid(
+					[
+						`<w:tr>${cell("a1")}${cell("b1", line)}${cell("c1")}</w:tr>`,
+						`<w:tr>${cell("a2")}${cell("b2", '<w:tcBorders><w:top w:val="nil"/></w:tcBorders>')}${cell("c2")}</w:tr>`
+					],
+					""
+				)
+			)
+			const before = await lines(editor)
+
+			caretIn(editor, "b1")
+			expect(await run(editor, { type: "table.borders", preset: "bottom" })).toBe(true)
+			expect((await lines(editor)).length).toBe(before.length + 1)
+			expect(await run(editor, { type: "table.borders", preset: "bottom" })).toBe(true)
+			expect((await lines(editor)).length).toBe(before.length)
+			editor.dispose()
+		})
+
+		it("take away a border drawn over the table's heavier one between the rows", async () => {
+			const thin = '<w:tcBorders><w:bottom w:val="single" w:sz="4" w:space="0" w:color="FF0000"/></w:tcBorders>'
+			const { editor } = await pagedEditor(
+				grid([row(1), `<w:tr>${cell("a2")}${cell("b2", thin)}${cell("c2")}</w:tr>`, row(3)], "", 24)
+			)
+			const before = await lines(editor)
+
+			expect(before.filter(line => line.includes("FF0000"))).toHaveLength(1)
+			caretIn(editor, "b2")
+			expect(await run(editor, { type: "table.borders", preset: "bottom", border: red })).toBe(true)
+			expect((await lines(editor)).filter(line => line.includes("FF0000"))).toEqual([])
+			editor.dispose()
+		})
+
+		it("take in a merged cell within the selection's extent, and leave one reaching beyond it", async () => {
+			const title = `<w:tr>${cell("title", '<w:gridSpan w:val="3"/>')}</w:tr>`
+			const start = `<w:tr>${cell("a2")}${cell("b2")}${cell("c2", '<w:vMerge w:val="restart"/>')}</w:tr>`
+			const end = `<w:tr>${cell("a3")}${cell("b3")}${cell("", "<w:vMerge/>")}</w:tr>`
+			const opened = await pagedEditor(grid([title, start, end], ""))
+			const { editor } = opened
+
+			editor.dispatch(
+				editor.state.tr.setSelection(TextSelection.create(editor.state.doc, find(editor, "title"), find(editor, "b3") + 2))
+			)
+			expect(await run(editor, { type: "table.borders", preset: "none" })).toBe(true)
+			expect(await lines(editor)).toEqual([])
+
+			// The title above the whole row is not wider than it.
+			select(editor, "a2", "c2")
+			expect(await run(editor, { type: "table.borders", preset: "top" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(1)
+
+			// Beside b3, the second row of the merge alone.
+			caretIn(editor, "b3")
+			expect(await run(editor, { type: "table.borders", preset: "right" })).toBe(true)
+			expect(await lines(editor)).toHaveLength(2)
+
+			// The title is wider than b2, whose top is not its own to draw.
+			const firstRow = (xml: string): string => /<w:tr>.*?<\/w:tr>/s.exec(xml)?.[0] ?? ""
+			const before = firstRow((await saved(opened)).xml)
+
+			caretIn(editor, "b2")
+			expect(await run(editor, { type: "table.borders", preset: "top", border: red })).toBe(true)
+			expect(firstRow((await saved(opened)).xml)).toBe(before)
+			editor.dispose()
+		})
+
+		it("are each cell's own where the table keeps its cells apart", async () => {
+			const three = (tblPr: string, trPr = ""): string =>
+				`${p("Before")}<w:tbl><w:tblPr>${tblPr}<w:tblW w:w="9000" w:type="dxa"/></w:tblPr><w:tblGrid>${'<w:gridCol w:w="3000"/>'.repeat(3)}</w:tblGrid>${[1, 2, 3].map(r => row(r).replace("<w:tr>", `<w:tr>${trPr}`)).join("")}</w:tbl>${p("After")}`
+			const spacing = (width: number): string => `<w:tblCellSpacing w:w="${String(width)}" w:type="dxa"/>`
+			const styled = {
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }],
+				parts: [
+					{
+						name: "word/styles.xml",
+						contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+						data: `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="table" w:styleId="Spaced"><w:name w:val="Spaced"/><w:tblPr>${spacing(60)}</w:tblPr></w:style></w:styles>`
+					}
+				]
+			}
+			const odt = async (model: string): Promise<Uint8Array> =>
+				(
+					await odtSource(
+						odtBytes({
+							automatic: `<style:style style:name="T" style:family="table"><style:table-properties style:width="6in"${model}/></style:style>`,
+							body: `<text:p>Before</text:p><table:table table:name="T" table:style-name="T"><table:table-column table:number-columns-repeated="3"/>${[
+								1, 2, 3
+							]
+								.map(
+									r =>
+										`<table:table-row>${["a", "b", "c"].map(column => `<table:table-cell office:value-type="string"><text:p>${column}${String(r)}</text:p></table:table-cell>`).join("")}</table:table-row>`
+								)
+								.join("")}</table:table><text:p>After</text:p>`
+						})
+					)
+				).docx
+			const pages: readonly [string, Parameters<typeof pagedEditor>, boolean][] = [
+				["spaced", [buildDocx({ body: three(spacing(60)) })], false],
+				["spaced by its rows", [buildDocx({ body: three("", `<w:trPr>${spacing(60)}</w:trPr>`) })], false],
+				["spaced by its style", [buildDocx({ body: three('<w:tblStyle w:val="Spaced"/>'), ...styled })], false],
+				["its rows not spaced", [buildDocx({ body: three(spacing(60), `<w:trPr>${spacing(0)}</w:trPr>`) })], true],
+				["spaced by nothing", [buildDocx({ body: three(spacing(0)) })], true],
+				["separate borders", [await odt(""), Infinity, "odt"], false],
+				["collapsing borders", [await odt(' table:border-model="collapsing"'), Infinity, "odt"], true]
+			]
+
+			for (const [name, options, shared] of pages) {
+				const { editor } = await pagedEditor(...options)
+				const count = async (): Promise<number> => (await lines(editor)).length
+
+				expect(await count(), name).toBe(0)
+
+				caretIn(editor, "b1")
+				expect(await run(editor, { type: "table.borders", preset: "bottom", border: red }), name).toBe(true)
+				expect(await count(), name).toBe(1)
+
+				// The cell below has none of its own to take away.
+				caretIn(editor, "b2")
+				await run(editor, { type: "table.borders", preset: "none" })
+				expect(await count(), name).toBe(shared ? 0 : 1)
+
+				// A border b2 hides on its own side does not count against b1's: the command takes b1's away.
+				if (!shared) {
+					caretIn(editor, "b1")
+					expect(await run(editor, { type: "table.borders", preset: "bottom", border: red }), name).toBe(true)
+					expect(await count(), name).toBe(0)
+				}
+
+				editor.dispose()
+			}
+
+			// Beside each other, cells with separate borders in an OpenDocument table still share one line.
+			const { editor } = await pagedEditor(await odt(""), Infinity, "odt")
+
+			caretIn(editor, "c1")
+			expect(await run(editor, { type: "table.borders", preset: "left", border: thick })).toBe(true)
+			caretIn(editor, "b1")
+			expect(await run(editor, { type: "table.borders", preset: "right", border: red })).toBe(true)
+
+			const drawnLines = await lines(editor)
+
+			expect(drawnLines).toHaveLength(1)
+			expect(drawnLines[0]).toContain("v ")
+			caretIn(editor, "c1")
+			expect(await run(editor, { type: "table.borders", preset: "left", border: red })).toBe(true)
+			expect(await lines(editor)).toEqual([])
+			editor.dispose()
+		})
+
+		it("come back when a tracked border is rejected", async () => {
+			const opened = await pagedEditor(plain())
+			const { editor, context } = opened
+			const before = (await saved(opened)).xml
+
+			context.identity.author = "Ann"
+			context.review.tracking = true
+			caretIn(editor, "b2")
+			expect(await run(editor, { type: "table.borders", preset: "all", border: red })).toBe(true)
+			// b2 and its four neighbours.
+			expect((await saved(opened)).xml.match(/<w:tcPrChange /g)).toHaveLength(5)
+			expect(await run(editor, { type: "review.rejectAll" })).toBe(true)
+			context.review.tracking = false
+			expect((await saved(opened)).xml).toBe(before)
+			editor.dispose()
+		})
 	})
 
 	it("finds the cell edge nearest a point on the pages", async () => {

@@ -1,6 +1,6 @@
 import type { Node } from "prosemirror-model"
-import { Item, type StoryPart } from "../../model/index"
-import { EMPTY_TABLE, type PropsStore, type TableProps, type WidthProps } from "../../props/index"
+import type { StoryPart } from "../../model/index"
+import type { PropsStore, TableProps, WidthProps } from "../../props/index"
 import type { DocxStyles, PropertyResolver } from "../../styles/index"
 import type {
 	DocxCellTextDirection,
@@ -14,11 +14,11 @@ import type { DocxEditContext } from "../context"
 import type { DocxEditorSession } from "../session"
 import { MAIN, dataAttr } from "../copies"
 import { colorKey } from "../formats"
-import { NO_SOURCE, type ColorAttrs } from "../schema"
+import type { ColorAttrs } from "../schema"
 import { marginTwips } from "../../styles/cellMargins"
-import { baseRowProps, cellOverrides, propertySource, rowOverrides, sourceTableProps, tableOverrides, type TableRect } from "../tables/map"
-import { tableMargins } from "../tables/margins"
-import { canMerge, canSplit, tableAt, tableLook, type TableAt } from "../tables/ops"
+import { baseCellProps, baseRowProps, baseTableProps, cellOverrides, rowOverrides, tableOverrides, type TableRect } from "../tables/map"
+import { copiedMargins, tableMargins } from "../tables/margins"
+import { canMerge, canSplit, preferredWidth, tableAt, tableLook, type TableAt } from "../tables/ops"
 import type { SnapshotInput } from "./index"
 
 // The table the selection is in: its size, the cells the selection touches and what table commands need.
@@ -88,7 +88,6 @@ const previous = new WeakMap<DocxEditorSession, DocxTableContext>()
 // Right to left as a table's style decides, per resolver (a document's styles), by the table's direct properties
 // and the style a command may have set.
 const styleDirections = new WeakMap<PropertyResolver, WeakMap<TableProps, Map<string | undefined, boolean>>>()
-const OFF = /^(0|false|off)$/i
 const styleLists = new WeakMap<DocxStyles, readonly DocxTableStyle[]>()
 
 function tableStyles(styles: DocxStyles): readonly DocxTableStyle[] {
@@ -109,16 +108,7 @@ function tableStyles(styles: DocxStyles): readonly DocxTableStyle[] {
 // Whether a table is laid out right to left (w:bidiVisual): as its own properties say (those of the table a copy
 // was made from), else its style. Constant time: the style's answer is kept per properties and style.
 export function tableRightToLeft(part: StoryPart, context: DocxEditContext, table: Node): boolean {
-	const src = propertySource(part, table, Item.Table)
-
-	if (src === NO_SOURCE) {
-		const copied = tableOverrides(table).copy?.children.find(entry => entry.uri === MAIN && entry.name === "bidiVisual")
-		const value = copied === undefined ? undefined : dataAttr(copied, "val")
-
-		if (copied !== undefined) return value === undefined || !OFF.test(value)
-	}
-
-	const direct = src === NO_SOURCE ? EMPTY_TABLE : context.store.table(part.document, part.tables.tblPr[part.aux[src] ?? -1] ?? -1)
+	const direct = baseTableProps(part, context.store, table)
 
 	if (direct.bidiVisual !== undefined) return direct.bidiVisual
 
@@ -177,8 +167,7 @@ function cellValues(
 	cell: Node
 ): { vAlign: DocxCellVAlign | null; shading: string | null; textDirection: DocxCellTextDirection } {
 	const overrides = cellOverrides(cell)
-	const source = propertySource(part, cell, Item.Cell)
-	const props = source === NO_SOURCE ? undefined : store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1)
+	const props = baseCellProps(part, store, cell)
 	const copied = (name: string, attribute: string): string | undefined => {
 		const child = overrides.copy?.children.find(entry => entry.uri === MAIN && entry.name === name)
 
@@ -302,10 +291,9 @@ function styleOptionsOf(look: TableProps["look"] & object): Readonly<Record<Docx
 function autoFitOf(part: StoryPart, store: PropsStore, at: TableAt): DocxTableAutoFit | null {
 	const table = at.table
 	const overrides = tableOverrides(table)
-	const model = propertySource(part, table, Item.Table)
-	const props = model === NO_SOURCE ? undefined : sourceTableProps(part, store, model, overrides.source === "rejected")
-	const layout = overrides.layout ?? props?.layout ?? "autofit"
-	const width = overrides.width ?? props?.width
+	const props = baseTableProps(part, store, table)
+	const layout = overrides.layout ?? props.layout ?? "autofit"
+	const width = overrides.width ?? props.width
 
 	if (layout === "fixed") return "fixed"
 	if (width?.type === "pct" && width.value >= 5000) return "window"
@@ -316,28 +304,6 @@ function autoFitOf(part: StoryPart, store: PropsStore, at: TableAt): DocxTableAu
 	for (let index = 0; index < row.starts.length; index++) if (preferredWidth(part, store, at.map.cell(at.cells.top, index))) return null
 
 	return "contents"
-}
-
-// Whether a cell has a preferred width (w:tcW): one an edit gave it, else its (or its model's, or a copy's) own.
-function preferredWidth(part: StoryPart, store: PropsStore, cell: Node): boolean {
-	if (cell.attrs["colwidth"] !== null) return true
-
-	const overrides = cellOverrides(cell)
-
-	if (overrides.autoWidth === true) return false
-
-	const source = propertySource(part, cell, Item.Cell)
-
-	if (source === NO_SOURCE) {
-		const copied = overrides.copy?.children.find(entry => entry.uri === MAIN && entry.name === "tcW")
-		const type = copied === undefined ? undefined : dataAttr(copied, "type")
-
-		return copied !== undefined && type !== "auto" && type !== "nil" && Number(dataAttr(copied, "w") ?? "0") > 0
-	}
-
-	const width = store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1).width
-
-	return width !== undefined && width.type !== "auto" && width.type !== "nil" && width.value > 0
 }
 
 // The table's cell margins, the last snapshot's object while they are the same.
@@ -373,8 +339,8 @@ function ownMarginsOf(
 
 	if (overrides.margins !== undefined) next = overrides.margins
 	else {
-		const source = propertySource(part, cell, Item.Cell)
-		const own = source === NO_SOURCE ? undefined : store.cell(part.document, part.cells.tcPr[part.aux[source] ?? -1] ?? -1).margins
+		const props = baseCellProps(part, store, cell)
+		const own = props === undefined ? copiedMargins(overrides.copy) : props.margins
 		const side = (width: WidthProps | undefined, fallback: number): number =>
 			width === undefined ? fallback : Math.max(0, Math.round(marginTwips(width)))
 
@@ -422,15 +388,6 @@ export function tableOf(input: SnapshotInput): DocxTableContext | null {
 	if (at === null) return null
 
 	const table = at.table
-	const overrides = tableOverrides(table)
-	const model = propertySource(part, table, Item.Table)
-	const copiedJc = overrides.copy?.children.find(entry => entry.uri === MAIN && entry.name === "jc")
-	const sourceAlign =
-		model !== NO_SOURCE
-			? context.store.table(part.document, part.tables.tblPr[part.aux[model] ?? -1] ?? -1).alignment
-			: copiedJc === undefined
-				? undefined
-				: dataAttr(copiedJc, "val")
 	const widths = table.attrs["grid"] as readonly number[]
 	const last = previous.get(session)
 	const cellMargins = cellMarginsOf(part, context, table, last)
@@ -447,7 +404,7 @@ export function tableOf(input: SnapshotInput): DocxTableContext | null {
 		styleId: table.attrs["styleId"] as string | null,
 		depth: at.depth,
 		widths,
-		align: overrides.align ?? alignOf(sourceAlign),
+		align: tableOverrides(table).align ?? alignOf(baseTableProps(part, context.store, table).alignment),
 		rtl: tableRightToLeft(part, context, table),
 		...selectedValues(at, part, context.store),
 		...rowValues(at, part, context.store),

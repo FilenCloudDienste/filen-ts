@@ -188,6 +188,9 @@ function propertyChanges(session: DocxEditorSession): string[] {
 
 const CHANGE = (local: string): RegExp => new RegExp(`<w:${local} w:id="\\d+" w:author="${AUTHOR}" w:date="[0-9T:-]+Z">`, "g")
 
+// (Ids and minutes differ between sessions.)
+const withoutIds = (xml: string): string => xml.replaceAll(/ w:(?:id|date)="[^"]*"/g, "")
+
 describe("tracked table property changes", () => {
 	it("records cell, row and table property changes with the properties before them, the first record staying", async () => {
 		const { bytes, layout } = await edited(docx(GRID3), [
@@ -519,6 +522,62 @@ describe("tracked table property changes", () => {
 		})
 	})
 
+	it("gives a table split off or pasted its model's properties back when a tracked change of them is rejected", async () => {
+		const styled = tbl(
+			[2000, 2000],
+			[1, 2].map(row =>
+				tr(
+					["a", "b"].map(column => tc(`${column}${row}`, W(2000))),
+					'<w:trHeight w:val="500"/>'
+				)
+			),
+			'<w:tblW w:w="6000" w:type="dxa"/><w:tblBorders><w:top w:val="double" w:sz="4" w:space="0" w:color="FF0000"/></w:tblBorders>'
+		)
+		const paste = (session: DocxEditorSession): void => {
+			const doc = session.state.doc
+			const at = textPos(doc, "Before") + "Before the table".length + 1
+			const slice = doc.slice(at, at + firstTable(doc).nodeSize)
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(doc, textPos(doc, "After"))))
+			expect(session.dispatch(session.state.tr.replaceSelection(freshSlice(slice)))).toBe(true)
+		}
+		const lastCell = (session: DocxEditorSession): void => {
+			let at = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.isText && node.text === "b2") at = pos
+
+				return true
+			})
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+		}
+
+		for (const make of [[(session: DocxEditorSession) => select(session, "b2"), { type: "table.split" } as const], [paste]]) {
+			const layout = await editedLayout(docx(styled))
+
+			for (const step of make) {
+				if (typeof step === "function") step(layout.session)
+				else expect(await layout.edit(session => session.execute(step))).toBe(true)
+			}
+
+			const before = await documentXml(await layout.save())
+
+			expect(before.match(/<w:tblBorders>/g)).toHaveLength(2)
+			track(layout.session)
+			lastCell(layout.session)
+
+			for (const command of [
+				{ type: "table.align", align: "center" },
+				{ type: "table.cell.vAlign", align: "center" },
+				{ type: "table.row.allowBreak", allow: false }
+			] as DocxEditorCommand[])
+				expect(layout.session.execute(command)).toBe(true)
+
+			expect(await resolve(layout, { all: true }, false)).toBe(0)
+			expect(await documentXml(await layout.save())).toBe(before)
+		}
+	})
+
 	it("rejects a tracked change of a cell merged or split since: the width of the columns it spans then", async () => {
 		const widths = (layout: EditedLayout): string[] =>
 			[...firstTable(layout.session.state.doc).content.content].map(row =>
@@ -640,6 +699,83 @@ describe("the source's tracked table property changes", () => {
 		expect(shape(firstTable(layout.session.state.doc))).toEqual(["One:1 Two:1:r", "Three:1 Four:1"])
 	})
 
+	describe("properties a rejection took back", () => {
+		const STAMP = 'w:id="1" w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const RED = '<w:top w:val="single" w:sz="12" w:space="0" w:color="FF0000"/>'
+		const margins = (local: string, left: number): string =>
+			`<w:${local}><w:left w:w="${left}" w:type="dxa"/><w:right w:w="${left}" w:type="dxa"/></w:${local}>`
+		// Made right to left, centred, fixed and wider in its margins and borders; its first cell filled, turned, aligned
+		// and with a border, margins and a width of its own.
+		const CHANGED = tbl(
+			[1000, 1000],
+			[
+				tr([
+					tc(
+						"One",
+						`${W(1000)}<w:tcBorders>${RED}</w:tcBorders><w:shd w:val="clear" w:color="auto" w:fill="FF0000"/>${margins("tcMar", 500)}<w:textDirection w:val="btLr"/><w:vAlign w:val="center"/>` +
+							`<w:tcPrChange ${STAMP}><w:tcPr><w:tcW w:w="0" w:type="auto"/><w:shd w:val="clear" w:color="auto" w:fill="00CC00"/></w:tcPr></w:tcPrChange>`
+					),
+					tc("Two", W(1000))
+				])
+			],
+			`<w:bidiVisual/><w:tblW w:w="5000" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders>${RED}</w:tblBorders><w:tblLayout w:type="fixed"/>${margins("tblCellMar", 720)}` +
+				`<w:tblPrChange ${STAMP}><w:tblPr><w:tblW w:w="0" w:type="auto"/>${margins("tblCellMar", 100)}</w:tblPr></w:tblPrChange>`
+		)
+		const context = (session: DocxEditorSession, text: string) => {
+			select(session, text)
+
+			const { styles: _styles, ...table } = session.snapshot().context.table ?? { styles: [] }
+
+			return table
+		}
+
+		it("are those the snapshot reads, as in the saved file", async () => {
+			for (const accept of [false, true]) {
+				const { layout } = await edited(docx(CHANGED), [])
+
+				expect(await resolve(layout, { all: true }, accept)).toBe(0)
+
+				const back = await editedLayout(await layout.save())
+
+				for (const text of ["One", "Two"]) expect(context(layout.session, text)).toEqual(context(back.session, text))
+
+				expect(context(layout.session, "One")).toMatchObject(
+					accept
+						? { rtl: true, align: "center", shading: "FF0000", textDirection: "btLr", autoFit: "fixed" }
+						: {
+								rtl: false,
+								align: null,
+								shading: "00CC00",
+								vAlign: null,
+								textDirection: "lrTb",
+								ownMargins: null,
+								cellMargins: { left: 100, right: 100 }
+							}
+				)
+			}
+		})
+
+		it("are those a border, a column width and cleared cell margins go by", async () => {
+			const { layout } = await edited(docx(CHANGED), [])
+			const red = { style: "single", size: 12, color: "FF0000" } as const
+
+			expect(await resolve(layout, { all: true }, false)).toBe(0)
+			select(layout.session, "One")
+			// None of its own left to take away.
+			expect(layout.session.execute({ type: "table.cell.margins", margins: null })).toBe(false)
+			// The top border goes on again: it does not show. The left side is the cell's start.
+			expect(await layout.edit(session => session.execute({ type: "table.borders", preset: "top", border: red }))).toBe(true)
+			expect(await layout.edit(session => session.execute({ type: "table.cell.border", edge: "left", border: red }))).toBe(true)
+			// Narrower than the margins taken back would let it get.
+			expect(await layout.edit(session => session.execute({ type: "table.column.width", index: 0, twips: 400 }))).toBe(true)
+
+			const xml = await documentXml(await layout.save())
+
+			expect(xml).toContain(`<w:tcBorders>${RED}${RED.replace("w:top", "w:left")}</w:tcBorders>`)
+			expect(xml).toContain('<w:tblGrid><w:gridCol w:w="400"/><w:gridCol w:w="1600"/></w:tblGrid>')
+		})
+	})
+
 	it("reads w:cellMerge as ECMA-376 defines it: w:vMerge applied, w:vMergeOrig removed (not merged when absent)", async () => {
 		// The cell's merge as the file has it (the revised state) with its record; what accepting and rejecting leave.
 		const cases: readonly [string, string, string, string][] = [
@@ -711,6 +847,281 @@ describe("the source's tracked table property changes", () => {
 		// Accepted, it goes.
 		expect(await resolve(layout, { all: true }, true)).toBe(0)
 		expect(await documentXml(await layout.save())).not.toContain("tcPrChange")
+	})
+
+	describe("a column insertion a cell spans", () => {
+		const TITLED = docx(
+			tbl(
+				[2000, 2000, 2000],
+				[
+					tr([tc("title", `${W(6000)}<w:gridSpan w:val="3"/>`)]),
+					tr([tc("a2", W(2000)), tc("bc2", `${W(4000)}<w:gridSpan w:val="2"/>`)]),
+					tr(["a3", "b3", "c3"].map(text => tc(text, W(2000))))
+				]
+			)
+		)
+		const spans = (session: DocxEditorSession): string[] => shape(firstTable(session.state.doc))
+
+		it("is taken back whole, in the session and reopened", async () => {
+			const scripts: readonly (DocxEditorCommand | ((session: DocxEditorSession) => void))[][] = [
+				[session => select(session, "a3"), { type: "table.column.insertRight" }],
+				[session => select(session, "c3"), { type: "table.column.insertLeft" }],
+				[
+					session => select(session, "b3"),
+					{ type: "table.column.insertRight" },
+					session => select(session, "b3"),
+					{ type: "table.column.insertRight" },
+					{ type: "table.column.width", index: 0, twips: 900 }
+				],
+				[
+					session => select(session, "title"),
+					{ type: "table.cell.shading", fill: "00FF00" },
+					session => select(session, "b3"),
+					{ type: "table.column.insertRight" }
+				]
+			]
+
+			for (const script of scripts) {
+				for (const reopen of [false, true]) {
+					const { bytes, layout } = await edited(TITLED, [track, ...script])
+					const xml = await documentXml(bytes)
+					const target = reopen ? await editedLayout(bytes) : layout
+
+					// The span before, not the one the insertion gave it.
+					expect(xml).toMatch(
+						/<w:gridSpan w:val="[45]"\/>(?:<w:shd [^>]*>)?<w:tcPrChange [^>]*><w:tcPr><w:tcW [^>]*><w:gridSpan w:val="3"\/>/
+					)
+					expect(await resolve(target, { all: true }, false)).toBe(0)
+					expect(await documentXml(await target.save())).toBe(await documentXml(TITLED))
+				}
+			}
+		})
+
+		it("is accepted as the untracked one", async () => {
+			const steps = [(session: DocxEditorSession) => select(session, "a3"), { type: "table.column.insertRight" } as const]
+			const accepted = await edited(TITLED, [track, ...steps])
+
+			expect(await resolve(accepted.layout, { all: true }, true)).toBe(0)
+			expect(await documentXml(await accepted.layout.save())).toBe(await documentXml((await edited(TITLED, steps)).bytes))
+		})
+
+		it("keeps the span while only an older change of the cell is resolved", async () => {
+			for (const accept of [false, true]) {
+				const { layout } = await edited(TITLED, [
+					track,
+					session => select(session, "title"),
+					{ type: "table.cell.shading", fill: "00FF00" },
+					session => select(session, "a3"),
+					{ type: "table.column.insertRight" }
+				])
+				const [first] = propertyChanges(layout.session)
+
+				expect(await resolve(layout, { id: first as string }, accept)).toBe(0)
+				expect(propertyChanges(layout.session)).not.toContain(first)
+				expect(spans(layout.session)[0]).toBe("title:4")
+
+				const xml = await documentXml(await layout.save())
+
+				expect(xml.includes('w:fill="00FF00"')).toBe(accept)
+				// The insertion is still there to take back.
+				expect(await resolve(layout, { all: true }, false)).toBe(0)
+				expect(spans(layout.session)).toEqual(["title:3", "a2:1 bc2:2", "a3:1 b3:1 c3:1"])
+			}
+		})
+
+		it("is taken back while an older change of the cell stays", async () => {
+			const insert = [(session: DocxEditorSession) => select(session, "a3"), { type: "table.column.insertRight" } as const]
+
+			for (const cell of ["title", "a2", "bc2"]) {
+				const shade = [
+					track,
+					(session: DocxEditorSession) => select(session, cell),
+					{ type: "table.cell.shading", fill: "00FF00" } as const
+				]
+				const shaded = await documentXml((await edited(TITLED, shade)).bytes)
+				const { layout } = await edited(TITLED, [...shade, ...insert])
+				const [first, second] = propertyChanges(layout.session)
+				const shading = cell === "title" ? first : propertyChanges(layout.session).find(id => id !== first)
+				const insertion = cell === "title" ? second : first
+
+				expect(await resolve(layout, { id: insertion as string }, false)).toBe(0)
+				expect(propertyChanges(layout.session)).toEqual([shading])
+
+				const saved = await layout.save()
+
+				expect(withoutIds(await documentXml(saved))).toBe(withoutIds(shaded))
+				expect(pageDigest(layout.layout)).toEqual(await savedDigest(saved))
+				expect(await resolve(layout, { all: true }, false)).toBe(0)
+				expect(await documentXml(await layout.save())).toBe(await documentXml(TITLED))
+			}
+		})
+
+		it("leaves an older change of the cell the span it accepted", async () => {
+			const { layout } = await edited(TITLED, [
+				track,
+				session => select(session, "title"),
+				{ type: "table.cell.shading", fill: "00FF00" },
+				session => select(session, "a3"),
+				{ type: "table.column.insertRight" }
+			])
+
+			expect(await resolve(layout, { id: propertyChanges(layout.session)[1] as string }, true)).toBe(0)
+			expect(await documentXml(await layout.save())).not.toContain('<w:gridSpan w:val="3"/>')
+
+			// Another insertion goes back to it, not to the span before the first.
+			select(layout.session, "a3")
+			expect(await layout.edit(session => session.execute({ type: "table.column.insertRight" }))).toBe(true)
+			expect(spans(layout.session)[0]).toBe("title:5")
+			expect(await resolve(layout, { all: true }, false)).toBe(0)
+			expect(spans(layout.session)).toEqual(["title:4", "a2:1 :1 bc2:2", "a3:1 :1 b3:1 c3:1"])
+
+			const saved = await layout.save()
+
+			expect(pageDigest(layout.layout)).toEqual(await savedDigest(saved))
+		})
+
+		it("is not taken back in a cell alone", async () => {
+			const { layout } = await edited(TITLED, [track, session => select(session, "a3"), { type: "table.column.insertRight" }])
+			const before = await documentXml(await layout.save())
+			const at = textPos(layout.session.state.doc, "title")
+
+			expect(await resolve(layout, { from: at, to: at + "title".length + 3 }, false)).toBe(1)
+			expect(await documentXml(await layout.save())).toBe(before)
+			expect(await resolve(layout, { all: true }, false)).toBe(0)
+			expect(await documentXml(await layout.save())).toBe(await documentXml(TITLED))
+		})
+
+		it("leaves no record of the span once the author deletes the column again", async () => {
+			const { layout, bytes } = await edited(TITLED, [
+				track,
+				session => select(session, "a3"),
+				{ type: "table.column.insertRight" },
+				{ type: "table.column.delete" }
+			])
+
+			expect(spans(layout.session)[0]).toBe("title:3")
+			expect(await documentXml(bytes)).not.toContain('<w:gridSpan w:val="4"/>')
+			expect(await resolve(layout, { all: true }, false)).toBe(0)
+			expect(await documentXml(await layout.save())).toBe(await documentXml(TITLED))
+		})
+	})
+
+	describe("a column insertion beside a row starting or ending at a later or earlier column", () => {
+		const indented = (side: "Before" | "After"): string =>
+			tbl(
+				[2000, 2000, 2000],
+				[
+					tr(["a1", "b1", "c1"].map(text => tc(text, W(2000)))),
+					tr(
+						["y2", "z2"].map(text => tc(text, W(2000))),
+						`<w:grid${side} w:val="1"/><w:w${side} w:w="2000" w:type="dxa"/>`
+					)
+				]
+			)
+		const offsets = (xml: string): string[] => xml.match(/<w:grid(?:Before|After) [^>]*>/g) ?? []
+
+		it("is taken back alone, that row staying in its columns", async () => {
+			for (const side of ["Before", "After"] as const)
+				for (const older of [
+					[(session: DocxEditorSession) => select(session, "c1"), { type: "table.column.insertRight" } as const],
+					[(session: DocxEditorSession) => select(session, "a1"), { type: "table.column.insertLeft" } as const],
+					[(session: DocxEditorSession) => select(session, "b1"), { type: "table.column.width", index: 1, twips: 2500 } as const]
+				])
+					for (const [cell, type] of [
+						["a1", "table.column.insertLeft"],
+						["c1", "table.column.insertRight"]
+					] as const) {
+						const { bytes, layout } = await edited(docx(indented(side)), [track, ...older])
+						const ids = (): string[] => {
+							const index = storyReviewIndex(layout.session)
+
+							return Array.from({ length: index.size }, (_, k) => index.entry(k)?.id ?? "")
+						}
+						const before = new Set(ids())
+						const was = offsets(await documentXml(bytes))
+
+						select(layout.session, cell)
+						expect(await layout.edit(session => session.execute({ type }))).toBe(true)
+
+						const added = [...new Set(ids().filter(id => !before.has(id)))]
+
+						expect(added).toHaveLength(1)
+						expect(await resolve(layout, { id: added[0] as string }, false)).toBe(0)
+						expect(offsets(await documentXml(await layout.save()))).toEqual(was)
+						expect(await resolve(layout, { all: true }, false)).toBe(0)
+						expect(await documentXml(await layout.save())).toBe(await documentXml(docx(indented(side))))
+					}
+		})
+
+		it("is taken back from a file without the grid before it", async () => {
+			const stamp = 'w:id="1" w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+
+			for (const side of ["Before", "After"] as const) {
+				const added = tc("new", `${W(2000)}<w:cellIns ${stamp}/>`)
+				const cells = ["a1", "b1", "c1"].map(text => tc(text, W(2000)))
+				const { layout } = await edited(
+					docx(
+						tbl(
+							[2000, 2000, 2000, 2000],
+							[
+								tr(side === "Before" ? [added, ...cells] : [...cells, added]),
+								tr(
+									["y2", "z2"].map(text => tc(text, W(2000))),
+									`<w:grid${side} w:val="2"/><w:trPrChange ${stamp}><w:trPr><w:grid${side} w:val="1"/></w:trPr></w:trPrChange>`
+								)
+							]
+						)
+					),
+					[]
+				)
+
+				expect(await resolve(layout, { all: true }, false)).toBe(0)
+				expect(offsets(await documentXml(await layout.save()))).toEqual([`<w:grid${side} w:val="1"/>`])
+			}
+		})
+	})
+
+	it("takes back columns inserted in two sessions, the widths before the first with them", async () => {
+		const insert = [track, (session: DocxEditorSession) => select(session, "b2"), { type: "table.column.insertRight" } as const]
+		const first = await edited(docx(GRID3), insert)
+		const second = await edited(first.bytes, insert)
+
+		expect((await documentXml(second.bytes)).match(/<w:tblGridChange /g)).toHaveLength(1)
+
+		const { layout } = await edited(second.bytes, [])
+
+		expect(await resolve(layout, { all: true }, false)).toBe(0)
+		expect(await documentXml(await layout.save())).toBe(await documentXml(docx(GRID3)))
+
+		// Every row wider by the first, by the columns before or after its cells.
+		const shifted = docx(
+			tbl(
+				[2000, 2000],
+				[
+					tr([tc("a1", W(2000))], '<w:gridBefore w:val="1"/><w:wBefore w:w="2000" w:type="dxa"/>'),
+					tr([tc("b1", W(2000))], '<w:gridAfter w:val="1"/><w:wAfter w:w="2000" w:type="dxa"/>')
+				]
+			)
+		)
+		const once = await edited(shifted, [track, session => select(session, "a1"), { type: "table.column.insertRight" }])
+		const twice = await edited(once.bytes, [track, session => select(session, "b1"), { type: "table.column.insertLeft" }])
+		const reopened = await edited(twice.bytes, [])
+
+		const columns = (xml: string): string[] => xml.match(/<w:grid(?:Before|After|Col) [^>]*>/g) ?? []
+
+		expect(await resolve(reopened.layout, { all: true }, false)).toBe(0)
+		expect(columns(await documentXml(await reopened.layout.save()))).toEqual(columns(await documentXml(shifted)))
+
+		// One inserted untracked stays: the grid before the first is none of the table's.
+		const { bytes } = await edited(first.bytes, [
+			session => {
+				session.context.review.tracking = false
+				select(session, "b2")
+			},
+			{ type: "table.column.insertRight" }
+		])
+
+		expect(await documentXml(bytes)).not.toContain("<w:tblGridChange ")
 	})
 
 	it("rejects a column insertion one of whose cells a merge took in not at all, rather than half", async () => {

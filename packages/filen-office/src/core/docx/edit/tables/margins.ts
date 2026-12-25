@@ -1,20 +1,19 @@
 import type { Node } from "prosemirror-model"
-import { Item, type StoryPart } from "../../model/index"
+import type { StoryPart } from "../../model/index"
 import type { CellMarginsProps, ResolvedCellMargins, WidthProps } from "../../props/index"
 import { marginTwips, resolveCellMargins } from "../../styles/cellMargins"
 import type { DocxEditContext } from "../context"
 import { MAIN, dataAttr, type ElementData } from "../copies"
-import { NO_SOURCE } from "../schema"
-import { propertySource, tableOverrides } from "./map"
+import { baseTableProps, tableOverrides } from "./map"
 
 // A table's cell margins (w:tblCellMar): the left and right ones keep the text of every cell off its borders: what a
 // column must leave room for, and what a picture in a cell may not take. Resolved as layout resolves them
 // (styles/cellMargins.ts): what a command set, else the table's own, else its style hierarchy's (the document's
 // default table style for a table naming none), each side on its own, else the standard's default.
 
-// The w:tblCellMar a copy of another part's table carries (its source w:tblPr's).
-function copied(copy: ElementData | undefined): CellMarginsProps | undefined {
-	const holder = copy?.children.find(entry => entry.uri === MAIN && entry.name === "tblCellMar")
+// The w:tcMar a copy of another part's cell carries (its source w:tcPr's).
+export function copiedMargins(copy: ElementData | undefined): CellMarginsProps | undefined {
+	const holder = copy?.children.find(entry => entry.uri === MAIN && entry.name === "tcMar")
 
 	if (holder === undefined) return undefined
 
@@ -44,14 +43,12 @@ function copied(copy: ElementData | undefined): CellMarginsProps | undefined {
 	return out
 }
 
-// A table's cell margins; of a table not made yet when
-// `table` is null (its style `styleId`).
+// A table's cell margins; of a table not made yet when `table` is null (its style `styleId`).
 export function tableMargins(part: StoryPart, context: DocxEditContext, table: Node | null, styleId?: string | null): ResolvedCellMargins {
 	let style = styleId ?? null
 	let own: CellMarginsProps | undefined
 
 	if (table !== null) {
-		const src = propertySource(part, table, Item.Table)
 		const set = tableOverrides(table).cellMargins
 
 		own =
@@ -62,9 +59,7 @@ export function tableMargins(part: StoryPart, context: DocxEditContext, table: N
 						bottom: { value: set.bottom, type: "dxa" },
 						end: { value: set.right, type: "dxa" }
 					}
-				: src === NO_SOURCE
-					? copied(tableOverrides(table).copy)
-					: context.store.table(part.document, part.tables.tblPr[part.aux[src] ?? -1] ?? -1).cellMargins
+				: baseTableProps(part, context.store, table).cellMargins
 		style = (table.attrs["styleId"] as string | null) ?? null
 	}
 

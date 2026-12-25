@@ -108,8 +108,10 @@ export interface RowChange extends TrackStamp {
 export interface CellChange extends TrackStamp {
 	readonly props: CellOverrides
 	readonly colwidth: number | null
+	// The grid columns the cell spanned, when a column inserted inside it made it span more.
+	readonly colspan?: number
 	// The cell was merged or split (untracked, as Word does) after the record: the width before was another
-	// span's; rejected, the cell takes the width of the columns it spans now.
+	// span's; rejected, the cell keeps its span and takes the width of the columns it spans now.
 	readonly reshaped?: boolean
 }
 
@@ -303,6 +305,13 @@ export function baseRowProps(part: StoryPart, store: PropsStore, row: Node): Tab
 	const overrides = rowOverrides(row)
 
 	return item === NO_SOURCE ? (overrides.copy?.props ?? EMPTY_ROW) : sourceRowProps(part, store, item, overrides.source === "rejected")
+}
+
+// A cell's, undefined when it has no source (another part's cell it is a copy of keeps its w:tcPr as data, `copy`).
+export function baseCellProps(part: StoryPart, store: PropsStore, cell: Node): TableCellProps | undefined {
+	const item = propertySource(part, cell, Item.Cell)
+
+	return item === NO_SOURCE ? undefined : sourceCellProps(part, store, item, cellOverrides(cell).source === "rejected")
 }
 
 // The w:gridCol widths of a source w:tblGrid (-1: none).
@@ -533,12 +542,17 @@ export class TableMap {
 	}
 
 	// Cell counts and cells of row `r` without a MapRow (what the map's own walks read).
+	// (Reading a row may replace the pool: its record is asked for first.)
 	private count(r: number): number {
-		return this.pool[this.record(r) + COUNT] ?? 0
+		const at = this.record(r)
+
+		return this.pool[at + COUNT] ?? 0
 	}
 
 	private start(r: number, index: number): number {
-		return this.pool[this.record(r) + CELLS + index] ?? 0
+		const at = this.record(r)
+
+		return this.pool[at + CELLS + index] ?? 0
 	}
 
 	private span(r: number, index: number): number {
@@ -679,7 +693,8 @@ export class TableMap {
 					left = Math.min(left, start)
 					right = Math.max(right, end)
 
-					if (this.vMerge(r, index) !== null) {
+					// A merge's rows follow each other: one reaching out of the rectangle has a cell in its first or last row.
+					if ((r === top || r === bottom - 1) && this.vMerge(r, index) !== null) {
 						const chain = this.chain(r, index)
 
 						top = Math.min(top, chain.top)

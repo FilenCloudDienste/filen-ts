@@ -5,14 +5,14 @@ import { EditorState, TextSelection } from "prosemirror-state"
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage, SliceClock } from "@filen/office/core/opc"
 import { encodeUtf8, parseXml } from "@filen/office/core/xml"
-import { RevisionFlag } from "@filen/office/core/docx"
+import { GRAPHIC_INTS, PageGraphic, RevisionFlag } from "@filen/office/core/docx"
 import { DocxDocBuilder, DocxEditorSession, docxSchema, freshSlice, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { sourceCopies } from "../core/docx/edit/session"
 import { DocxVerifyError, saveDocx, writerProof, type CheckInput } from "@filen/office/core/docx/write"
 import { SetAttrsStep } from "../core/docx/edit/attrs"
 import { TABLE_UNITS } from "../core/docx/edit/handlers/tables"
 import { rightToLeft } from "../core/docx/edit/tables/hits"
-import { tableMap } from "../core/docx/edit/tables/map"
+import { TableMap, tableMap } from "../core/docx/edit/tables/map"
 import { inTableContext, markCommand, markInternal } from "../core/docx/edit/invariants/core"
 import { TABLES_STAGE } from "../core/docx/edit/invariants/tables"
 import { clearCellRevision, removeCells } from "../core/docx/edit/tables/ops"
@@ -462,6 +462,41 @@ describe("table commands", () => {
 		expect(sum(columns(new DocxEditorSession(context), "Cell text"))).toBe(2769)
 	})
 
+	it("leaves the section break with the last half of the paragraph a table splits", async () => {
+		const landscape = '<w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/></w:sectPr>'
+		const body = `<w:p><w:pPr>${landscape}</w:pPr><w:r><w:t>Section end</w:t></w:r></w:p>`
+		const sections = (await partXml(docx(body))).split("<w:sectPr").length
+
+		for (const tracked of [false, true])
+			for (const [from, to] of [
+				[0, 0],
+				[4, 4],
+				[2, 6],
+				[11, 11]
+			] as const) {
+				const { bytes } = await edited(
+					docx(body),
+					session => {
+						const at = textPos(session.state.doc, "Section end")
+
+						session.context.review.tracking = tracked
+						session.context.identity.author = "Ann Author"
+						session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at + from, at + to)))
+					},
+					[{ type: "table.insert", rows: 1, cols: 1 }]
+				)
+				const xml = await partXml(bytes)
+				const table = xml.indexOf("</w:tbl>")
+
+				expect([tracked, from, xml.split("<w:sectPr").length, table > 0 && xml.indexOf(landscape) > table]).toEqual([
+					tracked,
+					from,
+					sections,
+					true
+				])
+			}
+	})
+
 	// Accepting or rejecting looks past a table the resolution takes out whole (review/accept.ts).
 	it("rejecting a tracked table insertion joins the paragraph it split", async () => {
 		const layout = await editedLayout(docx(""))
@@ -483,6 +518,138 @@ describe("table commands", () => {
 			texts: ["paragraph:Before the table", "paragraph:After the table"],
 			skipped: 0
 		})
+	})
+
+	it("rejecting a tracked table insertion joins a paragraph whose mark has a tracked change", async () => {
+		const stamp = 'w:id="90" w:author="Bob" w:date="2024-01-01T00:00:00Z"'
+		const paragraph = (mark: string): string => `<w:p><w:pPr>${mark}</w:pPr><w:r><w:t>Kept words</w:t></w:r></w:p>`
+		const changed = `<w:jc w:val="center"/><w:pPrChange ${stamp}><w:pPr/></w:pPrChange>`
+		const cases: Readonly<Record<string, { readonly mark?: string; readonly edit?: (session: DocxEditorSession) => void }>> = {
+			"inserted in the file": { mark: `<w:rPr><w:ins ${stamp}/></w:rPr>` },
+			"deleted in the file": { mark: `<w:rPr><w:del ${stamp}/></w:rPr>` },
+			"inserted and deleted in the file": { mark: `<w:rPr><w:ins ${stamp}/><w:del ${stamp}/></w:rPr>` },
+			"formatted in the file": { mark: changed },
+			"inserted here": {
+				edit: session => session.dispatch(session.state.tr.split(textPos(session.state.doc, "Kept words") + "Kept words".length))
+			},
+			"deleted here": {
+				edit: session => {
+					const end = textPos(session.state.doc, "Kept words") + "Kept words".length
+
+					session.dispatch(session.state.tr.join(end + 1))
+				}
+			},
+			"formatted here": {
+				edit: session => {
+					expect(session.execute({ type: "align.end" })).toBe(true)
+				}
+			}
+		}
+		const blocks = (session: DocxEditorSession): string[] => {
+			const out: string[] = []
+
+			session.state.doc.forEach(node => {
+				out.push(`${node.type.name}:${node.textContent}:${String(node.attrs["align"])}:${String(node.attrs["revision"])}`)
+			})
+
+			return out
+		}
+		const rejected = (session: DocxEditorSession): string[] => {
+			const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, false)
+
+			expect(outcome.skipped).toBe(0)
+			if (outcome.tr !== null) expect(session.dispatch(outcome.tr)).toBe(true)
+
+			return blocks(session)
+		}
+
+		for (const [what, { mark = "", edit }] of Object.entries(cases))
+			for (const offset of [0, 3, "Kept words".length]) {
+				const open = async (): Promise<EditedLayout> => {
+					const layout = await editedLayout(docx(paragraph(mark)))
+					const { session } = layout
+
+					session.context.review.tracking = true
+					session.context.identity.author = "Ann Author"
+					select(session, "Kept words")
+					edit?.(session)
+
+					const at = textPos(session.state.doc, "Kept words") + offset
+
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+
+					return layout
+				}
+				const plain = (await open()).session
+				const before = blocks(plain)
+				const layout = await open()
+				const { session } = layout
+
+				expect(session.execute({ type: "table.insert", rows: 1, cols: 1 })).toBe(true)
+
+				const after = blocks(session)
+				const last = after[after.findIndex(block => block.startsWith("table")) + 1]
+
+				// The mark keeps its own change, on the last half.
+				expect([what, offset, last?.split(":").at(-1)]).toEqual([what, offset, before[1]?.split(":").at(-1)])
+
+				const saved = await layout.save()
+				const expected = rejected(plain)
+
+				expect([what, offset, rejected(session)]).toEqual([what, offset, expected])
+
+				const back = (await editedLayout(saved)).session
+
+				expect([what, offset, "saved", rejected(back)]).toEqual([what, offset, "saved", expected])
+			}
+	})
+
+	it("inserts a table in text a tracked change deleted, which stays deleted on both sides", async () => {
+		const stamp = 'w:id="90" w:author="Bob" w:date="2024-01-01T00:00:00Z"'
+		const file = docx(
+			`<w:p><w:r><w:t>Kept</w:t></w:r><w:del ${stamp}><w:r><w:delText>Gone</w:delText></w:r></w:del><w:r><w:t>Last</w:t></w:r></w:p>`
+		)
+		const blocks = (session: DocxEditorSession): string[] => {
+			const out: string[] = []
+
+			session.state.doc.forEach(node => out.push(`${node.type.name}:${node.textContent}`))
+
+			return out
+		}
+
+		for (const tracked of [true, false])
+			for (const offset of [4, 5, 7, 8])
+				for (const accept of [true, false]) {
+					const layout = await editedLayout(file)
+					const { session } = layout
+
+					session.context.review.tracking = tracked
+					session.context.identity.author = "Ann Author"
+
+					const at = textPos(session.state.doc, "Kept") + offset
+
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+					expect([tracked, offset, session.execute({ type: "table.insert", rows: 1, cols: 1 })]).toEqual([tracked, offset, true])
+
+					for (const each of [session, (await editedLayout(await layout.save())).session]) {
+						const outcome = resolveChanges(each, storyReviewIndex(each), { all: true }, accept)
+
+						expect(outcome.skipped).toBe(0)
+						if (outcome.tr !== null) expect(each.dispatch(outcome.tr)).toBe(true)
+
+						const text = `Kept${accept ? "" : "Gone"}Last`
+						const split = accept ? 4 : offset
+
+						expect([tracked, offset, accept, blocks(each).slice(1, -1)]).toEqual([
+							tracked,
+							offset,
+							accept,
+							tracked && !accept
+								? [`paragraph:${text}`]
+								: [`paragraph:${text.slice(0, split)}`, "table:", `paragraph:${text.slice(split)}`]
+						])
+					}
+				}
 	})
 
 	it("restarts the merges of new rows in a table that stays where they continue under no merge", async () => {
@@ -705,6 +872,137 @@ describe("table commands", () => {
 
 		expect(rightToLeft(styled.editor, firstTable(styled.editor.state.doc))).toBe(true)
 		styled.editor.dispose()
+	})
+
+	it("finds the column a border ends next to cells with sideways text longer than they are wide", async () => {
+		const sides = ["top", "left", "bottom", "right", "insideH", "insideV"].map(side => `<w:${side} w:val="single" w:sz="4"/>`).join("")
+		const borders = `<w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/><w:tblBorders>${sides}</w:tblBorders>`
+		const tall = '<w:trHeight w:val="2500" w:hRule="exact"/>'
+		const hits = async (table: string): Promise<(string | undefined)[]> => {
+			const { editor } = await pagedEditor(docx(table))
+			const page = editor.page(0)
+			const edges: { x: number; y: number }[] = []
+
+			for (let k = 0; k < (page?.graphicCount ?? 0); k++) {
+				const [x = 0, y = 0, width = 0, height = 0] = page?.graphicFloats.subarray(k * 4, k * 4 + 4) ?? []
+
+				if (page?.graphicInts[k * GRAPHIC_INTS] === PageGraphic.BORDER && height > width)
+					edges.push({ x: x + width / 2, y: y + height / 2 })
+			}
+
+			const found = edges.sort((a, b) => a.x - b.x).map(({ x, y }) => editor.hitObject(0, x + 1, y)?.part)
+
+			editor.dispose()
+
+			return found
+		}
+
+		for (const direction of ["tbRl", "btLr"]) {
+			const turned = (text: string): string => tc(text, `${W(500)}<w:textDirection w:val="${direction}"/>`)
+
+			expect(
+				await hits(tbl([500, 2000, 2000], [tr([turned("Quarterly results"), tc("b1", W(2000)), tc("c1", W(2000))], tall)], borders))
+			).toEqual([undefined, "column:0", "column:1", "column:2"])
+			expect(
+				await hits(
+					tbl(
+						[500, 500, 500],
+						[
+							tr(
+								["Quarterly results", "Yearly results", "Total of all"].map(text => turned(text)),
+								tall
+							)
+						],
+						borders
+					)
+				)
+			).toEqual([undefined, "column:0", "column:1", "column:2"])
+		}
+	})
+
+	it("leaves the caret where deleted columns were, so that the command run again takes the next one", async () => {
+		const caret = (session: DocxEditorSession): string => session.state.selection.$from.node(-1).textContent
+		const run = async (table: string, from: string, to = from, prepare?: (session: DocxEditorSession) => void): Promise<string> => {
+			const session = new DocxEditorSession((await openBytes(docx(table))).context)
+
+			prepare?.(session)
+			select(session, from, to)
+			expect(session.execute({ type: "table.column.delete" })).toBe(true)
+
+			// Never in a cell a merge covers, which no page shows.
+			expect(session.state.selection.$from.node(-1).attrs["vMerge"]).not.toBe("continue")
+
+			return caret(session)
+		}
+		const tracking = (session: DocxEditorSession): void => {
+			session.context.review.tracking = true
+			session.context.identity.author = "Ann Author"
+		}
+
+		expect(await run(GRID3, "b2")).toBe("c2")
+		expect(await run(GRID3, "a2", "b2")).toBe("c2")
+		// The last column: the one before it.
+		expect(await run(GRID3, "c3")).toBe("b3")
+		// Tracked, the column stays: the caret in it, in its row.
+		expect(await run(GRID3, "b2", "b2", tracking)).toBe("b2")
+
+		// A spanning cell left narrower is where the column was.
+		const title = tbl(
+			[2000, 2000, 2000],
+			[tr([tc("heading", `${W(6000)}<w:gridSpan w:val="3"/>`)]), tr(["a2", "b2", "c2"].map(text => tc(text, W(2000))))]
+		)
+
+		expect(await run(title, "b2")).toBe("c2")
+
+		// A row above that goes with its only cell does not move the caret on.
+		const dropped = tbl(
+			[2000, 2000],
+			[
+				tr([tc("only", W(2000))], '<w:gridBefore w:val="1"/>'),
+				tr([tc("a2", W(2000)), tc("b2", W(2000))]),
+				tr([tc("a3", W(2000)), tc("b3", W(2000))])
+			]
+		)
+
+		expect(await run(dropped, "b2")).toBe("a2")
+		expect(await run(dropped, "only")).toBe("a2")
+
+		// The column after it merged down: in the merge's first cell, from any of its rows, also below a row that goes.
+		const last = (first: string): string =>
+			tbl(
+				[2000, 2000, 2000],
+				[
+					first,
+					tr([tc("a1", W(2000)), tc("b1", W(2000)), tc("c1", `${W(2000)}<w:vMerge w:val="restart"/>`)]),
+					tr([tc("a2", W(2000)), tc("b2", W(2000)), tc("", `${W(2000)}<w:vMerge/>`)]),
+					tr([tc("a3", W(2000)), tc("b3", W(2000)), tc("", `${W(2000)}<w:vMerge/>`)])
+				]
+			)
+
+		for (const first of ["", tr([tc("only", W(2000))], '<w:gridBefore w:val="1"/><w:gridAfter w:val="1"/>')])
+			for (const from of ["b1", "b2", "b3"]) expect(await run(last(first), from)).toBe("c1")
+
+		// Merged over the column too: in the cell left narrower, or, with nothing after it, before it.
+		expect(await run(MERGED, "b3", "c3")).toBe("a2")
+		expect(await run(MERGED, "b3")).toBe("c3")
+	})
+
+	it("leaves the caret in a cell the pages show when rows are inserted or deleted next to a merge", async () => {
+		for (const [type, tracked] of [
+			["table.row.insertAbove", false],
+			["table.row.insertBelow", false],
+			["table.row.delete", false],
+			["table.row.delete", true]
+		] as const) {
+			const session = new DocxEditorSession((await openBytes(docx(MERGED))).context)
+
+			session.context.review.tracking = tracked
+			session.context.identity.author = "Ann Author"
+			select(session, "b3")
+			expect(session.execute({ type })).toBe(true)
+			expect(session.state.selection.$from.node(-1).type).toBe(nodes.table_cell)
+			expect(session.state.selection.$from.node(-1).attrs["vMerge"], type).toBe(null)
+		}
 	})
 
 	it("sets table and cell properties", async () => {
@@ -1054,6 +1352,195 @@ describe("table commands", () => {
 		}
 	})
 
+	it("accepts a tracked column deletion as the untracked one, cells reaching into the columns narrowed", async () => {
+		const tracking = (session: DocxEditorSession): void => {
+			session.context.review.tracking = true
+			session.context.identity.author = "Ann Author"
+		}
+		const span = (count: number, width: number): string => `${W(width)}<w:gridSpan w:val="${count}"/>`
+		const body = (row: number): string =>
+			tr([tc(`a${row}`, W(1000)), tc(`b${row}`, W(2000)), tc(`c${row}`, W(3000)), tc(`d${row}`, W(1500))])
+		const even = (row: number): string => tr(["a", "b", "c", "d"].map(column => tc(`${column}${row}`, W(2000))))
+		const cases: readonly [string, ...(readonly [string, string])[]][] = [
+			// A title over every column.
+			[tbl([1000, 2000, 3000, 1500], [tr([tc("title", span(4, 7500))]), body(2), body(3)]), ["b2", "b2"]],
+			// Grid columns before and after the cells of rows, and a cell reaching half into the columns.
+			[
+				tbl(
+					[1000, 2000, 3000, 1500],
+					[
+						tr([tc("c1", W(3000)), tc("d1", W(1500))], '<w:gridBefore w:val="2"/><w:wBefore w:w="3000" w:type="dxa"/>'),
+						body(2),
+						tr([tc("a3", W(1000)), tc("b3", W(2000)), tc("cd3", span(2, 4500))]),
+						tr([tc("a4", W(1000))], '<w:gridAfter w:val="3"/>')
+					]
+				),
+				["b2", "c2"]
+			],
+			// A vertical merge after the column, under a title.
+			[
+				tbl(
+					[1000, 2000, 3000],
+					[
+						tr([tc("title", span(3, 6000))]),
+						tr([tc("a2", W(1000)), tc("b2", W(2000)), tc("c2", `${W(3000)}<w:vMerge w:val="restart"/>`)]),
+						tr([tc("a3", W(1000)), tc("b3", W(2000)), tc("", `${W(3000)}<w:vMerge/>`)])
+					]
+				),
+				["b2", "b2"]
+			],
+			// Rows ending before the others, with no grid columns after their cells recorded.
+			[tbl([1000, 2000, 3000, 1500], [tr([tc("ab1", span(2, 3000))]), body(2)]), ["b2", "b2"]],
+			[
+				tbl(
+					[1000, 2000, 3000, 1500, 1200],
+					[
+						tr([tc("a1", W(1000)), tc("b1", W(2000)), tc("cde1", span(3, 5700))]),
+						tr([tc("a2", W(1000)), tc("b2", W(2000)), tc("cd2", span(2, 4500))]),
+						tr([tc("abc3", span(3, 6000)), tc("d3", W(1500)), tc("e3", W(1200))])
+					]
+				),
+				["abc3", "abc3"]
+			],
+			// Rows wider than a grid that gives no columns.
+			[tbl([], [tr([tc("title", span(4, 7500))]), body(2), body(3)]), ["b2", "b2"]],
+			// Columns apart, one after the other: under a title, with short rows and rows offset, and beside a merge.
+			[tbl([2000, 2000, 2000, 2000], [tr([tc("title", span(4, 8000))]), even(2), even(3)]), ["a2", "a2"], ["c2", "c2"]],
+			[tbl([2000, 2000, 2000, 2000], [tr([tc("title", span(4, 8000))]), even(2), even(3)]), ["d2", "d2"], ["a2", "b2"]],
+			[
+				tbl(
+					[1000, 2000, 3000, 1500],
+					[
+						tr([tc("d1", W(1500))], '<w:gridBefore w:val="3"/>'),
+						body(2),
+						tr([tc("ab3", span(2, 3000)), tc("cd3", span(2, 4500))]),
+						tr([tc("abc4", span(3, 6000))])
+					]
+				),
+				["a2", "a2"],
+				["c2", "c2"]
+			],
+			[
+				tbl(
+					[1000, 2000, 3000],
+					[
+						tr([tc("title", span(3, 6000))]),
+						tr([tc("a2", W(1000)), tc("b2", `${W(2000)}<w:vMerge w:val="restart"/>`), tc("c2", W(3000))]),
+						tr([tc("a3", W(1000)), tc("", `${W(2000)}<w:vMerge/>`), tc("c3", W(3000))])
+					]
+				),
+				["a2", "a2"],
+				["c2", "c2"]
+			]
+		]
+
+		for (const [table, ...columns] of cases) {
+			const bytes = docx(table)
+			const deletions = columns.flatMap(([from, to]) => [
+				(session: DocxEditorSession): void => select(session, from, to),
+				{ type: "table.column.delete" } as const
+			])
+			const untracked = await partXml((await edited(bytes, () => undefined, deletions)).bytes)
+
+			for (const reopened of [false, true]) {
+				const deleted = await edited(bytes, tracking, deletions)
+				const layout = reopened ? await editedLayout(deleted.bytes) : deleted.layout
+				const outcome = resolveChanges(layout.session, storyReviewIndex(layout.session), { all: true }, true)
+
+				expect(outcome.skipped).toBe(0)
+				expect(outcome.tr !== null && (await layout.edit(outcome.tr))).toBe(true)
+
+				const saved = await layout.save()
+
+				expect(pageDigest(layout.layout)).toEqual(await savedDigest(saved))
+				expect(await partXml(saved)).toBe(untracked)
+			}
+		}
+	})
+
+	it("rejects a tracked column insertion in a table with short rows without cutting the columns put back", async () => {
+		// Short rows without w:gridAfter: the title is as wide as they are with the inserted cell. Few rows, and as many
+		// as are resolved in one rebuild.
+		for (const count of [1, 70]) {
+			const bytes = docx(
+				tbl(
+					[1000, 2000],
+					[
+						tr([tc("title", `${W(3000)}<w:gridSpan w:val="2"/>`)]),
+						...Array.from({ length: count }, (_, k) => tr([tc(`a${String(k)}`, W(1000))]))
+					]
+				)
+			)
+			const inserted = await edited(
+				bytes,
+				session => {
+					session.context.review.tracking = true
+					session.context.identity.author = "Ann Author"
+					select(session, "a0")
+				},
+				[{ type: "table.column.insertRight" }]
+			)
+
+			for (const layout of [await editedLayout(inserted.bytes), inserted.layout]) {
+				const outcome = resolveChanges(layout.session, storyReviewIndex(layout.session), { all: true }, false)
+
+				expect(outcome.skipped).toBe(0)
+				expect(outcome.tr !== null && (await layout.edit(outcome.tr))).toBe(true)
+				expect(await partXml(await layout.save())).toBe(await partXml(bytes))
+			}
+		}
+	})
+
+	it("takes cells out of single rows with the others as they are", async () => {
+		// b2 deleted as Word's Delete Cells does; b3 stays, so no column goes.
+		const opened = await openBytes(
+			docx(
+				tbl(
+					[2000, 2000, 2000],
+					[
+						tr([tc("title", `${W(6000)}<w:gridSpan w:val="3"/>`)]),
+						tr([tc("a2", W(2000)), tc("b2", `${W(2000)}<w:cellDel w:id="1" w:author="Bob"/>`), tc("c2", W(2000))]),
+						tr([tc("a3", W(2000)), tc("b3", W(2000)), tc("c3", W(2000))])
+					]
+				)
+			)
+		)
+		const session = new DocxEditorSession(opened.context)
+		const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, true)
+
+		expect(outcome.tr !== null && session.dispatch(outcome.tr)).toBe(true)
+		expect(shape(firstTable(session.state.doc))).toEqual(["title:3", "a2:1 c2:1", "a3:1 b3:1 c3:1"])
+		expect(firstTable(session.state.doc).attrs["grid"]).toEqual([2000, 2000, 2000])
+	})
+
+	it("cuts a spanning cell once when a rejected insertion's record gave it its span back but not the grid", async () => {
+		// An inserted column recorded without w:tblGridChange.
+		const stamp = 'w:id="1" w:author="Bob"'
+		const opened = await openBytes(
+			docx(
+				tbl(
+					[2000, 1000, 2000],
+					[
+						tr([
+							tc(
+								"title",
+								`${W(5000)}<w:gridSpan w:val="3"/><w:tcPrChange ${stamp}><w:tcPr>${W(4000)}<w:gridSpan w:val="2"/></w:tcPr></w:tcPrChange>`
+							)
+						]),
+						tr([tc("a2", W(2000)), tc("new", `${W(1000)}<w:cellIns ${stamp}/>`), tc("b2", W(2000))])
+					]
+				)
+			)
+		)
+		const session = new DocxEditorSession(opened.context)
+		const outcome = resolveChanges(session, storyReviewIndex(session), { all: true }, false)
+
+		expect(outcome.skipped).toBe(0)
+		expect(outcome.tr !== null && session.dispatch(outcome.tr)).toBe(true)
+		expect(shape(firstTable(session.state.doc))).toEqual(["title:2", "a2:1 b2:1"])
+		expect(firstTable(session.state.doc).attrs["grid"]).toEqual([2000, 2000])
+	})
+
 	it("saves a tracked cell change of a cell merged or split since with the width rejecting it gives", async () => {
 		const tracking = (session: DocxEditorSession): void => {
 			session.context.review.tracking = true
@@ -1293,6 +1780,76 @@ describe("table commands", () => {
 				// A row modelled on the copy too.
 				if (rows === 1) expect(header.execute({ type: "table.row.insertBelow" })).toBe(true)
 			}
+		})
+
+		it("reads the layout and cell margins it was copied with", async () => {
+			const mar = '<w:tcMar><w:start w:w="600" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/></w:tcMar>'
+			const { header, save } = await pasted(
+				tbl(
+					[3000, 3000],
+					[tr([tc("x1", `${W(3000)}${mar}`), tc("y1", W(3000))])],
+					'<w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="70" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar>'
+				)
+			)
+
+			expect(header.snapshot().context.table).toMatchObject({
+				autoFit: "fixed",
+				cellMargins: { top: 0, bottom: 0, left: 70, right: 80 },
+				ownMargins: { top: 0, bottom: 40, left: 600, right: 80 }
+			})
+			expect(header.execute({ type: "table.cell.margins", margins: null })).toBe(true)
+			expect(header.snapshot().context.table?.ownMargins).toBeNull()
+			expect(await save()).not.toContain("w:tcMar")
+
+			const window = await pasted(tbl([3000], [tr(cells("x1"))], '<w:tblW w:w="5000" w:type="pct"/>'))
+
+			expect(window.header.snapshot().context.table?.autoFit).toBe("window")
+		})
+
+		it("shows the borders it was copied with", async () => {
+			const red = { style: "single", size: 8, color: "FF0000" } as const
+			const { header, save } = await pasted(
+				tbl(
+					[3000],
+					[tr([tc("x1", `${W(3000)}<w:tcBorders><w:top w:val="single" w:sz="8" w:space="0" w:color="FF0000"/></w:tcBorders>`)])]
+				)
+			)
+
+			// Shown already: the preset takes it away.
+			expect(header.execute({ type: "table.borders", preset: "top", border: red })).toBe(true)
+			expect(await save()).toContain('<w:tcBorders><w:top w:val="nil"/></w:tcBorders>')
+		})
+
+		it("goes back to the properties it was copied with when a tracked change of them is rejected", async () => {
+			const { header, save } = await pasted(
+				tbl(
+					[3000, 3000],
+					[
+						tr(
+							[tc("x1", `${W(3000)}<w:shd w:val="clear" w:color="auto" w:fill="DDDDDD"/>`), tc("y1", W(3000))],
+							'<w:cantSplit/><w:trHeight w:val="700"/>'
+						)
+					],
+					'<w:tblW w:w="6000" w:type="dxa"/><w:jc w:val="center"/><w:tblBorders><w:top w:val="double" w:sz="4" w:space="0" w:color="FF0000"/></w:tblBorders>'
+				)
+			)
+			const before = await save()
+
+			header.context.review.tracking = true
+			header.context.identity.author = "Ann Author"
+
+			for (const command of [
+				{ type: "table.align", align: "end" },
+				{ type: "table.cell.vAlign", align: "center" },
+				{ type: "table.row.allowBreak", allow: true }
+			] as DocxEditorCommand[])
+				expect(header.execute(command), command.type).toBe(true)
+
+			const outcome = resolveChanges(header, storyReviewIndex(header), { all: true }, false)
+
+			expect(outcome.skipped).toBe(0)
+			expect(outcome.tr !== null && header.dispatch(outcome.tr)).toBe(true)
+			expect(await save()).toBe(before)
 		})
 
 		it("keeps the cell widths and row offsets of a copy of a copy", async () => {
@@ -1544,6 +2101,124 @@ describe("table commands", () => {
 		expect(session.snapshot().context.table).toBeNull()
 		expect(session.snapshot().enabled["table.row.insertBelow"]).toBe(false)
 		expect(session.snapshot().enabled["table.insert"]).toBe(true)
+	})
+
+	it("reads the rows the selection touches only, however long the table", async () => {
+		const rows = Array.from({ length: 300 }, (_, r) => tr([tc(`a${r}`, W(3000)), tc(`b${r}`, W(3000))]))
+		const session = new DocxEditorSession((await openBytes(docx(tbl([3000, 3000], rows)))).context)
+		const row = vi.spyOn(TableMap.prototype, "row")
+
+		select(session, "b150")
+		session.dispatch(session.state.tr.insertText("x"))
+		row.mockClear()
+		expect(session.snapshot().enabled["table.sort"]).toBe(true)
+
+		const calls = row.mock.calls.map(([r]) => r)
+
+		row.mockRestore()
+		expect(calls.length).toBeGreaterThan(0)
+		expect(calls.filter(r => r !== 150 && r !== 0)).toEqual([])
+	})
+
+	it("takes a rectangle to whole merged cells as defined, in time linear in its rows", async () => {
+		const session = new DocxEditorSession((await openBytes(docx(""))).context)
+		const part = session.story.part
+		const store = session.context.store
+		const cell = (span: number, vMerge: string | null): Node =>
+			nodes.table_cell.create({ colspan: span, vMerge }, nodes.paragraph.create())
+		let seed = 7
+		const random = (below: number): number => {
+			seed = (seed * 1103515245 + 12345) % 2147483648
+
+			return Math.floor((seed / 2147483648) * below)
+		}
+
+		for (let round = 0; round < 300; round++) {
+			const height = 2 + random(14)
+			const width = 2 + random(4)
+			const rows: { start: number; span: number; vMerge: string | null }[][] = []
+
+			for (let r = 0; r < height; r++) {
+				const row: { start: number; span: number; vMerge: string | null }[] = []
+
+				for (let start = 0; start < width;) {
+					const above = rows[r - 1]?.find(other => other.start === start)
+
+					if (above !== undefined && above.vMerge !== null && random(3) > 0) row.push({ ...above, vMerge: "continue" })
+					else row.push({ start, span: Math.min(width - start, 1 + random(2)), vMerge: random(3) === 0 ? "restart" : null })
+
+					start += row[row.length - 1]?.span ?? 1
+				}
+
+				rows.push(row)
+			}
+
+			const table = nodes.table.create(
+				{ grid: Array(width).fill(1000) },
+				rows.map(row =>
+					nodes.table_row.create(
+						null,
+						row.map(({ span, vMerge }) => cell(span, vMerge))
+					)
+				)
+			)
+			const goesOn = (r: number, { start, span, vMerge }: { start: number; span: number; vMerge: string | null }): boolean =>
+				vMerge === "continue" && rows[r - 1]?.some(up => up.start === start && up.span === span && up.vMerge !== null) === true
+			const top = random(height)
+			const left = random(width)
+			const rect = { top, bottom: top + 1 + random(height - top), left, right: left + 1 + random(width - left) }
+			// By definition: grown a step at a time while a cell or a merge reaches out of it.
+			const whole = { ...rect }
+
+			for (let grew = true; grew;) {
+				grew = false
+
+				rows.forEach((row, r) => {
+					for (const entry of row) {
+						const end = entry.start + entry.span
+
+						if (r < whole.top || r >= whole.bottom || end <= whole.left || entry.start >= whole.right) continue
+
+						const below = rows[r + 1]?.find(other => other.start === entry.start && other.span === entry.span)
+						const next = {
+							top: goesOn(r, entry) ? Math.min(whole.top, r - 1) : whole.top,
+							bottom:
+								entry.vMerge !== null && below !== undefined && goesOn(r + 1, below)
+									? Math.max(whole.bottom, r + 2)
+									: whole.bottom,
+							left: Math.min(whole.left, entry.start),
+							right: Math.max(whole.right, end)
+						}
+
+						if (Object.entries(next).some(([key, value]) => whole[key as keyof typeof whole] !== value)) {
+							Object.assign(whole, next)
+							grew = true
+						}
+					}
+				})
+			}
+
+			// (A map of its own each: its rows are read by the call.)
+			expect(new TableMap(table, part, store).normalize(rect)).toEqual(whole)
+		}
+
+		const tall = nodes.table.create(
+			{ grid: [1000, 1000] },
+			Array.from({ length: 1000 }, (_, r) => nodes.table_row.create(null, [cell(1, r === 0 ? "restart" : "continue"), cell(1, null)]))
+		)
+		const continues = vi.spyOn(TableMap.prototype, "continues")
+
+		expect(new TableMap(tall, part, store).normalize({ top: 500, bottom: 501, left: 0, right: 1 })).toEqual({
+			top: 0,
+			bottom: 1000,
+			left: 0,
+			right: 1
+		})
+
+		const calls = continues.mock.calls.length
+
+		continues.mockRestore()
+		expect(calls).toBeLessThan(10_000)
 	})
 
 	it("takes back a table a save refused as a unit", async () => {

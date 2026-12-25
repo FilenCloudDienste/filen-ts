@@ -374,7 +374,7 @@ export class PagedGeometry {
 	}
 
 	// The box `line` covers on the page (written into the scratch rect, read before the next call).
-	private pageBox(page: PageDisplayList, line: number): TurnedRect {
+	pageBox(page: PageDisplayList, line: number): TurnedRect {
 		const floats = page.text.lineFloats
 		const x = floats[line * LINE_FLOATS + LineFloat.X] ?? 0
 		const y = floats[line * LINE_FLOATS + LineFloat.TOP] ?? 0

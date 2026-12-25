@@ -102,19 +102,21 @@ export type TableCommand =
 	| { readonly type: "table.row.insertAbove" }
 	| { readonly type: "table.row.insertBelow" }
 	| { readonly type: "table.row.delete" }
-	| { readonly type: "table.column.insertLeft" }
-	| { readonly type: "table.column.insertRight" }
+	// `widths` (these and other commands on columns): the grid columns' widths as laid out (twips), which a table whose
+	// grid gives none goes by; the paged editor gives them.
+	| { readonly type: "table.column.insertLeft"; readonly widths?: readonly number[] }
+	| { readonly type: "table.column.insertRight"; readonly widths?: readonly number[] }
 	| { readonly type: "table.column.delete" }
-	| { readonly type: "table.cells.merge" }
-	| { readonly type: "table.cell.split"; readonly rows: number; readonly cols: number }
+	| { readonly type: "table.cells.merge"; readonly widths?: readonly number[] }
+	| { readonly type: "table.cell.split"; readonly rows: number; readonly cols: number; readonly widths?: readonly number[] }
 	| { readonly type: "table.row.header" }
 	| { readonly type: "table.style"; readonly styleId: string }
 	| { readonly type: "table.align"; readonly align: DocxTableAlign }
 	// Twips; `index` a grid column.
-	| { readonly type: "table.column.width"; readonly index: number; readonly twips: number }
+	| { readonly type: "table.column.width"; readonly index: number; readonly twips: number; readonly widths?: readonly number[] }
 	| ({ readonly type: "table.cell.shading" } & DocxShadingFill)
 	| { readonly type: "table.cell.vAlign"; readonly align: DocxCellVAlign }
-	| { readonly type: "table.distributeColumns" }
+	| { readonly type: "table.distributeColumns"; readonly widths?: readonly number[] }
 	| { readonly type: "table.borders"; readonly preset: DocxTableBorderPreset; readonly border?: DocxCellBorder }
 	// One edge of the selected cell drawn with `border` (Word's Border Painter), on the cells either side of it.
 	| { readonly type: "table.cell.border"; readonly edge: DocxCellEdge; readonly border: DocxCellBorder }
@@ -257,6 +259,15 @@ function lengthsArg(value: object, key: string, max: number): { readonly ok: boo
 	return { ok: true, value: out }
 }
 
+// `command` with the grid columns' widths `value` gives; undefined when they do not hold.
+function withWidths<T extends object>(command: T, value: object): (T & { readonly widths?: readonly number[] }) | undefined {
+	const widths = lengthsArg(value, "widths", MAX_TABLE_COLUMNS)
+
+	if (!widths.ok) return undefined
+
+	return widths.value === undefined ? command : { ...command, widths: widths.value }
+}
+
 function separatorArg(value: object): DocxTableSeparator | undefined {
 	const separator = field(value, "separator")
 
@@ -291,12 +302,21 @@ function size(value: object): { rows: number; cols: number } | undefined {
 
 export const parseTableCommand: DocxCommandParser<TableCommand> = (type, value) => {
 	switch (type) {
-		case "table.insert":
-		case "table.cell.split": {
+		case "table.insert": {
 			const dimensions = size(value)
 
 			return dimensions === undefined ? undefined : { type, ...dimensions }
 		}
+		case "table.cell.split": {
+			const dimensions = size(value)
+
+			return dimensions === undefined ? undefined : withWidths({ type, ...dimensions }, value)
+		}
+		case "table.column.insertLeft":
+		case "table.column.insertRight":
+		case "table.distributeColumns":
+		case "table.cells.merge":
+			return withWidths({ type }, value)
 		case "table.style": {
 			// Style ids Word writes: at most 253 characters.
 			const styleId = stringArg(value, "styleId", 253, 1)
@@ -312,7 +332,7 @@ export const parseTableCommand: DocxCommandParser<TableCommand> = (type, value) 
 			const index = intArg(value, "index", 0, MAX_TABLE_COLUMNS - 1)
 			const twips = intArg(value, "twips", 0, MAX_TWIPS)
 
-			return index === undefined || twips === undefined ? undefined : { type, index, twips }
+			return index === undefined || twips === undefined ? undefined : withWidths({ type, index, twips }, value)
 		}
 		case "table.cell.shading": {
 			const fill = shadingFillArgs(value)
@@ -358,11 +378,8 @@ export const parseTableCommand: DocxCommandParser<TableCommand> = (type, value) 
 		}
 		case "table.autoFit": {
 			const mode = choiceArg<DocxTableAutoFit>(value, "mode", AUTO_FITS)
-			const widths = lengthsArg(value, "widths", MAX_TABLE_COLUMNS)
 
-			if (mode === undefined || !widths.ok) return undefined
-
-			return widths.value === undefined ? { type, mode } : { type, mode, widths: widths.value }
+			return mode === undefined ? undefined : withWidths({ type, mode }, value)
 		}
 		case "table.styleOption": {
 			const option = choiceArg<DocxTableStyleOption>(value, "option", STYLE_OPTIONS)

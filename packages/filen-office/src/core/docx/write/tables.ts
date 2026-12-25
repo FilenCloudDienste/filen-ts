@@ -12,10 +12,12 @@ import {
 	rowOverrides,
 	sourceCellProps,
 	sourceChanges,
+	sourceRowProps,
 	sourceTableGrid,
 	sourceTableProps,
 	tableMap,
 	tableOverrides,
+	unresolvedChange,
 	type CellBorderOverrides,
 	type CellOverrides,
 	type RowOverrides,
@@ -29,9 +31,9 @@ import {
 import { DOCX_BORDER_STYLES, DOCX_THEME_COLORS } from "../edit/commands/formatting"
 import type { DocxCellBorder } from "../edit/commands/tables"
 import { MAIN, dataAttr, dataChildren, type ElementData } from "../edit/copies"
-import { Item, Revision, RevisionFlag } from "../model/index"
+import { Item, Revision, RevisionFlag, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
-import type { TableCellProps, TableLook, TableProps, TableRowProps } from "../props/index"
+import type { PropsStore, TableCellProps, TableLook, TableProps, TableRowProps } from "../props/index"
 import { closeTag, copyNode, freshContainer, openTag, Out, spliceChildren } from "./markup"
 import { closeSdtWrapper, openSourceSdt } from "./sdt"
 import { refuseBlockMarks, src } from "./source"
@@ -165,6 +167,62 @@ function unlessEmpty(element: string): string {
 
 function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 	return a === b || (a.length === b.length && a.every((value, k) => value === b[k]))
+}
+
+// Whether a table is as wide as `grid`, the one before a tracked change, once its tracked changes are taken back: a row
+// is, and none is wider (as one a column was added to untracked since), but by cells merged since.
+function fitsRecorded(table: Node, part: StoryPart, store: PropsStore, grid: readonly number[]): boolean {
+	let fits = false
+
+	for (let r = 0; r < table.childCount; r++) {
+		const row = table.child(r)
+
+		if (insertedAt(row)) continue
+
+		const { width, reshaped } = recordedWidth(row, part, store)
+
+		if (width > grid.length && !reshaped) return false
+		if (width === grid.length) fits = true
+	}
+
+	return fits
+}
+
+function insertedAt(node: Node): boolean {
+	return ((node.attrs["revision"] as number) & RevisionFlag.Inserted) !== 0
+}
+
+// The grid columns a row took before its tracked changes, the source's own or those recorded since: its cells without
+// the inserted ones, the columns before and after them; whether a cell was merged or split since its record.
+function recordedWidth(row: Node, part: StoryPart, store: PropsStore): { readonly width: number; readonly reshaped: boolean } {
+	const now = rowGrid(part, store, row)
+	const change = rowOverrides(row).change?.props
+	const before = unresolvedChange(part, row, Revision.RowProperties)
+		? sourceRowProps(part, store, src(row), true)
+		: change === undefined
+			? { gridBefore: now.before, gridAfter: now.after }
+			: {
+					gridBefore: change.gridBefore ?? baseRowProps(part, store, row).gridBefore,
+					gridAfter: change.gridAfter ?? baseRowProps(part, store, row).gridAfter
+				}
+	let width = (before.gridBefore ?? 0) + (before.gridAfter ?? 0)
+	let reshaped = false
+
+	row.forEach(cell => {
+		if (insertedAt(cell)) return
+
+		const record = cellOverrides(cell).change
+		const span = cell.attrs["colspan"] as number
+
+		reshaped ||= record?.reshaped === true
+		width += unresolvedChange(part, cell, Revision.CellProperties)
+			? (sourceCellProps(part, store, src(cell), true).gridSpan ?? 1)
+			: record?.reshaped === true
+				? span
+				: (record?.colspan ?? span)
+	})
+
+	return { width, reshaped }
 }
 
 // A w:tblGrid of `grid`, with the w:tblGridChange of a grid change recorded while tracking.
@@ -603,7 +661,7 @@ function tableChanges(
 				["type", "auto"]
 			])
 		)
-	} else if (gridChanged && width?.type === "dxa") {
+	} else if (gridChanged && width?.type === "dxa" && grid.some(value => value > 0)) {
 		changes.set(
 			"tblW",
 			names.empty("tblW", [
@@ -835,6 +893,10 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 	// Written anew: changed, with a change recorded, or without the source's change once that was resolved.
 	const gridWritten =
 		!sameNumbers(written, fileGrid) || overrides.gridChange !== undefined || (resolution !== undefined && gridRecord !== undefined)
+	// The source's own record of the grid stays with one changed again.
+	const recorded = resolution === undefined ? previousGrid(part, gridRecord) : undefined
+	const gridChange =
+		overrides.gridChange ?? (recorded !== undefined && fitsRecorded(node, part, store, recorded) ? { grid: recorded } : undefined)
 	const base = resolvedChanges(w, tblPr, "tblPrChange", "tblPr", resolution, [])
 	const changes = tableProperties(w, node, tblPr, base, sourceStyle, props, baseGrid, written, false)
 	const tblPrMarkup = (): string =>
@@ -881,7 +943,7 @@ export function* writeTable(w: StoryWriting, out: Out, node: Node): Generator<vo
 		if (property < 0) continue
 
 		if (property === tblPr && changes.size > 0) out.text(tblPrMarkup())
-		else if (property === tblGrid && gridWritten) out.text(gridMarkup(w, written, overrides.gridChange))
+		else if (property === tblGrid && gridWritten) out.text(gridMarkup(w, written, gridChange))
 		else w.copyWhole(out, property)
 
 		from = document.end(property)
@@ -1102,6 +1164,7 @@ function* writeCell(w: StoryWriting, out: Out, node: Node, spanned: number | und
 function cellChanges(
 	w: StoryWriting,
 	node: Node,
+	span: number,
 	overrides: CellOverrides,
 	colwidth: number | null,
 	props: TableCellProps,
@@ -1111,7 +1174,6 @@ function cellChanges(
 	baseBorders: () => Map<string, string>
 ): Map<string, string> {
 	const names = w.names
-	const span = node.attrs["colspan"] as number
 	const vMerge = node.attrs["vMerge"] as string | null
 	const changes = new Map<string, string>()
 
@@ -1307,7 +1369,18 @@ function* writeCellContent(w: StoryWriting, out: Out, node: Node, spanned: numbe
 		(borders ??= sourceBorders(w, tcPr, resolution === "rejected", model === NO_SOURCE ? overrides.copy : undefined))
 	const changes = new Map([
 		...base,
-		...cellChanges(w, node, overrides, node.attrs["colwidth"] as number | null, props, baseSpan, baseVMerge, modelled, baseBorders)
+		...cellChanges(
+			w,
+			node,
+			span,
+			overrides,
+			node.attrs["colwidth"] as number | null,
+			props,
+			baseSpan,
+			baseVMerge,
+			modelled,
+			baseBorders
+		)
 	])
 
 	trackChanges(
@@ -1325,9 +1398,13 @@ function* writeCellContent(w: StoryWriting, out: Out, node: Node, spanned: numbe
 	if (change !== undefined) {
 		// Merged or split since: the width of the columns it spans, as rejecting it in the editor gives it.
 		const colwidth = change.reshaped === true && spanned !== undefined ? spanned : change.colwidth
+		const spanBefore = change.reshaped === true ? span : (change.colspan ?? span)
+
+		integer("w:gridSpan", spanBefore, 1)
+
 		const previous = new Map([
 			...base,
-			...cellChanges(w, node, change.props, colwidth, props, baseSpan, baseVMerge, modelled, baseBorders)
+			...cellChanges(w, node, spanBefore, change.props, colwidth, props, baseSpan, baseVMerge, modelled, baseBorders)
 		])
 
 		changes.set(
