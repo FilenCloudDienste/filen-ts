@@ -14,15 +14,18 @@ import { boundForPlace, cellRange, nameOf, placeOnly, readsInto, type IndirectRe
 import {
 	calcError,
 	cellValue,
+	childrenOf,
 	chosenArgument,
 	EvaluationSuspended,
+	holdsUntold,
+	many,
 	naError,
 	nameExpression,
 	numError,
-	referenceArea,
 	SheetFunctionPlugin,
 	trackLifts,
 	truthOf,
+	UNTOLD,
 	unwrap,
 	valueError,
 	type NameHost,
@@ -432,11 +435,17 @@ export interface NameVertex {
 // The engine's plugin members nameCell reads (protected on the class), on any plugin's instance.
 interface NamePlugin {
 	readonly config: { readonly useArrayArithmetic: boolean }
-	readonly dependencyGraph: { readonly lazilyTransformingAstService: { version(): number } }
+	readonly dependencyGraph: NameHost["dependencyGraph"] & {
+		readonly lazilyTransformingAstService: { version(): number }
+		getCellValue(address: SimpleCellAddress): unknown
+	}
+	readonly interpreter: NameHost["interpreter"]
 }
 
 interface NameCell {
 	readonly cell: IndirectRead | null
+	// Whether that cell is empty: a name's value is 0 then, as where it holds 0.
+	readonly empty: boolean
 	// The engine's count of the sheets' changes (rows, columns, sheets moved) it was read at.
 	readonly version: number
 	// Whether the name was not given a value since.
@@ -446,12 +455,39 @@ interface NameCell {
 
 // The one cell each defined name read here gives (nameCell).
 const nameCells = new WeakMap<object, NameCell>()
+// What it gave when what reads the name was last calculated: a data table calculates the name for other values in between
+// (nameMoved).
+const settledCells = new WeakMap<object, NameCell>()
+
+// The cell of the defined name `name` read on `sheet`; undefined for none, and for one holding no expression.
+function nameVertex(host: Pick<NameHost, "interpreter" | "dependencyGraph">, name: string, sheet: number): NameVertex | undefined {
+	const named = host.interpreter.namedExpressions.nearestNamedExpression(name, sheet)
+	const vertex = named === undefined ? undefined : (host.dependencyGraph.addressMapping.getCell(named.address) as NameVertex | undefined)
+
+	return typeof vertex?.getFormula === "function" ? vertex : undefined
+}
+
+// The names a syntax tree reads.
+function namesIn(ast: PluginAst): ReadonlySet<string> {
+	const names = new Set<string>()
+	const stack = [ast]
+
+	for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+		const name = nameOf(node)
+
+		if (name === null) stack.push(...childrenOf(node))
+		else names.add(name)
+	}
+
+	return names
+}
 
 // The one cell the expression of a defined name gives (null for none), kept until the name is calculated again or cells
 // move: calculated for each formula binding the name, a name looking a rate up would be searched for thousands of times.
 // Read as the name's own cell calculates it, which has recorded what it reads. `plugin`: any plugin's instance.
 export function nameCell(plugin: object, vertex: NameVertex): IndirectRead | null {
-	const { config, dependencyGraph } = plugin as NamePlugin
+	const host = plugin as NamePlugin
+	const { config, dependencyGraph } = host
 	const service = dependencyGraph.lazilyTransformingAstService
 	const version = service.version()
 	const known = nameCells.get(vertex)
@@ -463,20 +499,34 @@ export function nameCell(plugin: object, vertex: NameVertex): IndirectRead | nul
 		arraysFlag: config.useArrayArithmetic,
 		formulaVertex: vertex
 	} as unknown as PluginState
-	const read = (): IndirectRead | CellError | null => referenceArea(plugin, vertex.getFormula(service), state)
+	const expression = vertex.getFormula(service)
+	const read = (): PluginValue => argumentValue(host.interpreter, expression, state)
 	const again = (): IndirectRead | null => nameCell(plugin, vertex)
 
 	// None while it is read: a name defined by itself ends here.
-	nameCells.set(vertex, { cell: null, version, current: true, again })
+	nameCells.set(vertex, { cell: null, empty: false, version, current: true, again })
 
-	const area = readsInto(
+	// Read before it, not from within its calculation, a chain of names takes little of the stack.
+	followNames(plugin, expression, state.formulaAddress.sheet)
+
+	const value = readsInto(
 		() => {},
 		() => trackLifts(() => outermost(read)).value
 	)
+	const range = value instanceof SimpleRangeValue ? value.range : undefined
 	const cell =
-		area !== null && !(area instanceof CellError) && area.startRow === area.endRow && area.startCol === area.endCol ? area : null
+		range !== undefined && range.start.row === range.end.row && range.start.col === range.end.col
+			? { sheet: range.sheet, startRow: range.start.row, startCol: range.start.col, endRow: range.end.row, endCol: range.end.col }
+			: null
 
-	nameCells.set(vertex, { cell, version, current: true, again })
+	const empty =
+		cell !== null && dependencyGraph.getCellValue({ sheet: cell.sheet, row: cell.startRow, col: cell.startCol }) === EmptyValue
+
+	const made = { cell, empty, version, current: true, again }
+
+	nameCells.set(vertex, made)
+
+	if (!settledCells.has(vertex)) settledCells.set(vertex, made)
 
 	// Every calculation of the name, the evaluator's, a circle's or a data table's, gives it a value, also the same again.
 	if (!Object.hasOwn(vertex, "setCellValue")) {
@@ -496,15 +546,33 @@ export function nameCell(plugin: object, vertex: NameVertex): IndirectRead | nul
 	return cell
 }
 
-// Whether a vertex just calculated is a defined name read here that gives another cell than before: what reads it is
-// calculated again though the cell may hold the same value (ROW of the name).
+// Has a formula on `sheet` calculated again as a cell is emptied or filled that a name its syntax `ast` reads may give
+// (nameMoved). `plugin`: any plugin's instance.
+export function followNames(plugin: object, ast: PluginAst, sheet: number): void {
+	const host = plugin as NamePlugin
+
+	for (const name of namesIn(ast)) {
+		const vertex = nameVertex(host, name, sheet)
+
+		if (vertex !== undefined && mayKeep(vertex.getFormula(host.dependencyGraph.lazilyTransformingAstService))) nameCell(plugin, vertex)
+	}
+}
+
+// Whether a vertex just calculated is a defined name read here that gives another cell than before, or one emptied or
+// filled since: what reads it is calculated again though the name may have the same value (ROW of the name, COUNT of an
+// empty cell given 0).
 export function nameMoved(vertex: object): boolean {
 	const known = nameCells.get(vertex)
 
 	if (known === undefined || known.current) return false
 
-	const before = known.cell
+	const settled = settledCells.get(vertex)
+	const before = settled?.cell
 	const after = known.again()
+	const now = nameCells.get(vertex)
+
+	if (now !== undefined) settledCells.set(vertex, now)
+	if (settled?.empty !== now?.empty) return true
 
 	return before?.sheet !== after?.sheet || before?.startRow !== after?.startRow || before?.startCol !== after?.startCol
 }
@@ -547,14 +615,24 @@ type EvaluateBound = (ast: PluginAst, state: PluginState) => PluginValue | Lambd
 
 // The interpreter's evaluation in which LAMBDA, LET and FILEN.CALL give a LAMBDA as one (everything else reads it as
 // #CALC!, as Excel does): `bound` with the bound names and choices read here, `engine` the engine's own calculation.
+// `argument`: an argument's value, a LAMBDA or a reference kept as one (LambdaFunctions.bound).
 interface Evaluations {
 	readonly bound: EvaluateBound
 	readonly engine: EvaluateBound
+	readonly argument: EvaluateBound
+}
+
+// What an argument gives, evaluated once: one cell of the sheet kept as a reference to it (a one-cell range), which the
+// engine's evaluateAst reads out as its value. `interpreter`: the engine's, of the plugin reading it.
+export function argumentValue(interpreter: object, ast: PluginAst, state: PluginState): PluginValue {
+	const value = (evaluations.get(interpreter) as Evaluations).argument(ast, state)
+
+	return value instanceof Lambda ? calcError() : value
 }
 
 // The engine's aggregations (SUM, COUNT, COUNTA, AVERAGE, MAX, PRODUCT, STDEV, ...) read one cell by its syntax, an empty,
-// logical or text one left out as in a range: a name holding a cell is given to them as that cell. PRODUCT of no number
-// is 0, as Excel's, not the 1 the engine starts from. Once.
+// logical or text one left out as in a range: a cell a name or a function gives is given to them as that cell. PRODUCT of
+// no number is 0, as Excel's, not the 1 the engine starts from. Once.
 let aggregationInstalled = false
 
 function installAggregation(): void {
@@ -563,6 +641,7 @@ function installAggregation(): void {
 	aggregationInstalled = true
 
 	interface Aggregation {
+		readonly interpreter: object
 		reduce(args: PluginAst[], state: PluginState, start: unknown, name: string, ...rest: unknown[]): unknown
 		doCount(args: PluginAst[], state: PluginState): unknown
 	}
@@ -576,20 +655,71 @@ function installAggregation(): void {
 	if (owner === null || reduce === undefined) throw new Error("spreadsheet: the engine's aggregation was not found")
 
 	owner.reduce = function (this: Aggregation, args, state, start, name, ...rest) {
-		const read = scope === null ? args : args.map(boundCell)
-		const result = reduce.call(this, read, state, start, name, ...rest)
+		const { read, names, untold } = cellArguments(this.interpreter, args, state)
 
-		return result === 1 && name === "PRODUCT" && this.doCount(read, state) === 0 ? 0 : result
+		// (arguments.ts installUntold tells it by the arguments as written.)
+		if (untold && (name === "COUNT" || name === "COUNTA")) return UNTOLD
+
+		return within(names, () => {
+			const result = reduce.call(this, read, state, start, name, ...rest)
+
+			return result === 1 && name === "PRODUCT" && this.doCount(read, state) === 0 ? 0 : result
+		})
 	}
 }
 
-// The cell a name is bound to as its syntax; any other argument as it is.
-function boundCell(ast: PluginAst): PluginAst {
-	const name = nameOf(ast)
-	const value = name === null ? undefined : lookup(name)
+// An aggregation's arguments with those giving one cell as that cell's syntax, and references out of their parentheses. One
+// that may give a cell and gives anything else is evaluated by then: it is read by a name, bound in `names`. `untold`:
+// whether one of those holds UNTOLD.
+function cellArguments(
+	interpreter: object,
+	args: PluginAst[],
+	state: PluginState
+): { readonly read: PluginAst[]; readonly names: Scope | null; readonly untold: boolean } {
+	let read = args
+	let names = scope
+	let untold = false
+
+	const replace = (index: number, ast: PluginAst): void => {
+		if (read === args) read = [...args]
+
+		read[index] = ast
+	}
+
+	for (const [index, arg] of args.entries()) {
+		const node = unwrap(arg)
+
+		if (REFERENCES.has(node.type)) {
+			if (node !== arg) replace(index, node)
+
+			continue
+		}
+
+		if (!mayKeep(node)) continue
+
+		const name = nameOf(node)
+		const known = name === null ? undefined : lookup(name)
+		const value = known ?? argumentValue(interpreter, node, state)
+		const cell = cellNode(value)
+
+		if (cell !== null) replace(index, cell)
+		else if (known === undefined) {
+			const given = `${PARAMETER}\u0004${String(index)}`
+
+			names = { name: given, value, parent: names }
+			untold ||= holdsUntold(value)
+			replace(index, nameNode(given))
+		}
+	}
+
+	return { read, names, untold }
+}
+
+// The one cell `value` is a reference to, as its syntax; null for anything else.
+function cellNode(value: Bound): PluginAst | null {
 	const range = value instanceof SimpleRangeValue && value.width() === 1 && value.height() === 1 ? value.range : undefined
 
-	if (range === undefined) return ast
+	if (range === undefined) return null
 
 	const { sheet, row, col } = range.start
 
@@ -657,7 +787,7 @@ function install(
 		return value instanceof Lambda ? calcError() : value
 	}
 
-	const made: Evaluations = { bound: evaluateBound, engine }
+	const made: Evaluations = { bound: evaluateBound, engine, argument: bound }
 
 	evaluations.set(interpreter, made)
 
@@ -731,12 +861,15 @@ function mayKeep(ast: PluginAst): boolean {
 	return may
 }
 
-// A cell in a syntax tree.
-interface CellNode {
-	toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress
-}
-
 const DIGITS = /^\d+$/
+
+// The syntax of one value (or none), the same however often it is read.
+const ONE_VALUE: ReadonlySet<string> = new Set(["NUMBER", "STRING", "EMPTY", "CELL_REFERENCE"])
+
+// What stands for a return_array of one cell and for if_not_found as XLOOKUP is calculated (LambdaFunctions.found), told
+// apart in its result from any value.
+const FOUND = `${PARAMETER}\u0003FOUND`
+const MISSING = `${PARAMETER}\u0003MISSING`
 
 // What stands for `array` as XLOOKUP's return_array: of its size but without its values, it tells `taken` the position
 // of each row (column, `across`) read.
@@ -851,15 +984,9 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 			return whole instanceof SimpleRangeValue ? whole : value
 		}
 
-		if (ast.type !== ("CELL_REFERENCE" as PluginAst["type"]) && ast.type !== ("CELL_RANGE" as PluginAst["type"])) return value
-		if (value instanceof SimpleRangeValue) return value
+		if (value instanceof SimpleRangeValue || ast.type !== ("CELL_REFERENCE" as PluginAst["type"]) || !("reference" in ast)) return value
 
-		const node = ast as PluginAst & { readonly [part in "reference" | "start" | "end"]?: CellNode }
-		const first = ast.type === ("CELL_REFERENCE" as PluginAst["type"]) ? node.reference : node.start
-		const at = first?.toSimpleCellAddress(state.formulaAddress)
-		const last = node.end === undefined ? at : node.end.toSimpleCellAddress(state.formulaAddress)
-
-		if (at === undefined || last === undefined || at.sheet !== last.sheet || at.row !== last.row || at.col !== last.col) return value
+		const at = ast.reference.toSimpleCellAddress(state.formulaAddress)
 
 		return at.row < 0 || at.col < 0 ? value : this.cellAt(at.sheet, at.row, at.col, value)
 	}
@@ -867,16 +994,24 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 	// `value`, a defined name's, as a reference where its expression `ast` gives one cell. Not one drawing a random
 	// number: calculated for its cell, it would give another than the value's.
 	private named(ast: PluginAst, vertex: NameVertex, value: PluginValue, state: PluginState): PluginValue {
-		if (value instanceof SimpleRangeValue || ast.type !== ("FUNCTION_CALL" as PluginAst["type"]) || !mayKeep(ast))
-			return this.cell(ast, value, state)
-		if (this.reachesVolatile(ast, state, new Set())) return value
+		if (value instanceof SimpleRangeValue || WHOLE.has(ast.type)) return this.cell(ast, value, state)
+		if (!REFERENCES.has(ast.type)) {
+			if (ast.type !== ("FUNCTION_CALL" as PluginAst["type"]) || !mayKeep(ast)) return value
+			if (this.reachesVolatile(ast, state, new Set())) return value
+		}
 
 		// The name whose cell it is: one defined as it alone keeps its value where the cell moves to an equal one.
 		joinToName(this as unknown as NameHost, vertex, state)
 
 		const cell = nameCell(this, vertex)
+		const range = cell === null ? null : cellRange(cell)
 
-		return cell === null ? value : this.cellAt(cell.sheet, cell.startRow, cell.startCol, value)
+		if (range === null) return value
+
+		// An empty cell's 0 is the name's alone.
+		return value === 0
+			? SimpleRangeValue.onlyRange(range, this.dependencyGraph)
+			: new SimpleRangeValue([[value]], range, this.dependencyGraph, undefined)
 	}
 
 	private cellAt(sheet: number, row: number, col: number, value: PluginScalar): PluginValue {
@@ -940,6 +1075,7 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 
 			const name = `${PARAMETER}\u0002${String(index)}`
 
+			this.note(values[index] as PluginValue, arg, state)
 			inner = { name, value: values[index] as PluginValue, parent: inner }
 
 			return nameNode(name)
@@ -950,32 +1086,64 @@ export class LambdaFunctions extends SheetFunctionPlugin {
 	}
 
 	// XLOOKUP, its return_array `given`, as a reference where that is one: the row (column) of it at the position the
-	// engine's own search finds. Its own result where it finds none, or for an array of values looked up.
+	// engine's own search finds, and if_not_found, where it gives that, as a reference where that is one. Its own result
+	// for an array of values looked up.
 	private found(call: PluginCall, given: PluginAst, state: PluginState): PluginValue | Lambda {
 		const array = this.bound(given, state)
-		const range = array instanceof SimpleRangeValue && (array.width() > 1 || array.height() > 1) ? array.range : undefined
+		const range = array instanceof SimpleRangeValue ? array.range : undefined
+		const missing = call.args[3] !== undefined && mayKeep(call.args[3]) ? call.args[3] : undefined
+		let inner = scope
+		let several = false
 		let place: PluginRange | null = null
 
-		const value =
-			range === undefined
-				? array
-				: positionsOf(array as SimpleRangeValue, (position, across) => {
-						place = across
-							? range.rangeWithSameHeight(range.start.col + position, 1)
-							: range.rangeWithSameWidth(range.start.row + position, 1)
-					})
-		const name = `${PARAMETER}\u0003`
-		const args = call.args.map((arg, index) => (index === 2 ? nameNode(name) : arg))
-		const node = { ...call, args } as unknown as PluginAst
-		const outer = scope
-		const search = (from: PluginValue | Lambda) => within({ name, value: from, parent: outer }, () => this.evaluateBound(node, state))
-		const result = search(value)
+		// The arguments an array gives a result for each value of, evaluated once: one that is an array is searched for as
+		// the engine does.
+		const args = call.args.map((arg, position) => {
+			if (position === 1 || position === 2 || arg === missing || ONE_VALUE.has(arg.type)) return arg
 
-		if (place === null || !(result instanceof SimpleRangeValue)) return this.settled(result, state)
+			const value = this.evaluateAst(arg, state)
+			const name = `${PARAMETER}\u0003${String(position)}`
+
+			several ||= state.arraysFlag && many(value)
+			this.note(value, arg, state)
+			inner = { name, value, parent: inner }
+
+			return nameNode(name)
+		})
+		const search = (from: PluginValue | Lambda, notFound = missing): PluginValue | Lambda => {
+			const name = `${PARAMETER}\u0003`
+			const node = {
+				...call,
+				args: args.map((arg, position) => (position === 2 ? nameNode(name) : arg === missing ? notFound : arg))
+			} as unknown as PluginAst
+
+			return within({ name, value: from, parent: { name: MISSING, value: MISSING, parent: inner } }, () =>
+				this.evaluateBound(node, state)
+			)
+		}
 
 		// An array of values looked up gives a value of each one's line.
-		return result.width() > 1 || result.height() > 1
-			? this.settled(search(array), state)
+		if (several || (range === undefined && missing === undefined)) return this.settled(search(array), state)
+
+		const one = range !== undefined && sizeOf(array as PluginValue).every(size => size === 1)
+		const from =
+			range === undefined
+				? array
+				: one
+					? FOUND
+					: positionsOf(array as SimpleRangeValue, (position, across) => {
+							place = across
+								? range.rangeWithSameHeight(range.start.col + position, 1)
+								: range.rangeWithSameWidth(range.start.row + position, 1)
+						})
+		const result = search(from, nameNode(MISSING))
+		const only = result instanceof SimpleRangeValue ? result.data[0]?.[0] : result
+
+		if (only === MISSING && missing !== undefined) return this.bound(missing, state)
+		if (only === FOUND && one) return array
+
+		return place === null || !(result instanceof SimpleRangeValue)
+			? this.settled(result, state)
 			: SimpleRangeValue.onlyRange(place, this.dependencyGraph)
 	}
 

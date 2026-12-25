@@ -7,6 +7,7 @@ import {
 	type FunctionPlugin,
 	type ImplementedFunctions
 } from "hyperformula"
+import { argumentValue } from "./lambda"
 import { regress } from "./matrix"
 import {
 	ARRAY_ARGUMENTS,
@@ -79,8 +80,7 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 		const out: number[] = []
 
 		for (const arg of args) {
-			const node = unwrap(arg)
-			const value = this.evaluateAst(node, state)
+			const value = argumentValue(this.interpreter, unwrap(arg), state)
 
 			if (value instanceof SimpleRangeValue) {
 				const error = rangeNumbers(value.data, out)
@@ -99,8 +99,6 @@ export class StatisticalFunctions extends SheetFunctionPlugin {
 				out.push(number)
 				continue
 			}
-
-			if (node.type === ("CELL_REFERENCE" as PluginAst["type"])) continue
 
 			if (typeof value === "boolean") out.push(value ? 1 : 0)
 			else {

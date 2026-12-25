@@ -34,6 +34,7 @@ import {
 } from "./plugin"
 import { areaReference, makesReference, referencesOf, type ReferenceArray } from "./indirect"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
+import { argumentValue, followNames } from "./lambda"
 import { CHOOSING } from "./reference"
 import { kth, mode, percentileExclusive, percentileInclusive, sampleVariance, populationVariance } from "./statistics"
 
@@ -308,6 +309,8 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && "reference" in node)
 			return { value: this.referred(node, state), address: node.reference.toSimpleCellAddress(state.formulaAddress) }
 
+		if (node.type !== ("CELL_RANGE" as PluginAst["type"])) followNames(this, node, state.formulaAddress.sheet)
+
 		return { value: makesReference(node) ? referencesOf(node, () => this.referred(node, state)) : this.referred(node, state) }
 	}
 
@@ -518,7 +521,7 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 
 		if (range === undefined || rest.length > 0) return naError()
 
-		const value = this.evaluateAst(unwrap(range), state)
+		const value = argumentValue(this.interpreter, unwrap(range), state)
 
 		if (!(value instanceof SimpleRangeValue)) return value === EmptyValue || value === "" ? 1 : 0
 
