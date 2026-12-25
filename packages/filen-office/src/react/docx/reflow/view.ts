@@ -7,22 +7,27 @@ import type { Story } from "../../../core/docx/model/story"
 import { blockControlAround, controlAround, controlKey, inlineControlAround, legacyFieldOf } from "../../../core/docx/forms/controls"
 import { controlPress } from "../../../core/docx/forms/hits"
 import { RevisionView } from "../../../core/docx/model/kinds"
-import { equationView } from "../../../core/docx/layout/objects"
-import { ALL_REVISION_MARKS, commentShown, modelAuthors, sameRevisionMarks, type RevisionMarks } from "../../../core/docx/layout/styles"
+import { ALL_REVISION_MARKS, commentShown, sameRevisionMarks, type RevisionMarks } from "../../../core/docx/layout/styles"
 import type { OmmlRevisionView } from "../../../core/math/index"
 import { docxKeyBindings, docxKeyFor, type DocxKeyBindings, type HitResult, type PagedEditor } from "../../../core/docx/paged/index"
 import type { ObjectHit, ObjectHitKind } from "../../../core/docx/paged/objects"
+import { selectedDrawingPositions } from "../../../core/docx/objects/group"
 import { docxComments } from "../../../core/docx/review/comments"
-import { docxNotes } from "../../../core/docx/stories/notes"
+import { referenceOf } from "../../../core/docx/stories/notes"
 import { endsSection, sectionEndOf } from "../../../core/docx/stories/sections"
 import type { ClientPoint, DocxEditorInteractions, DocxObjectPress } from "../DocxEditor"
+import { scrollSideways } from "../scrollSideways"
+import { SidewaysHold } from "../sidewaysHold"
 import { clipboardMemory, type ClipboardMemory, type PastedContent, plainText } from "../edit/clipboard"
-import { StoryInput, textboxAttributes, viewPlugins } from "../edit/storyInput"
+import { equationViewOf } from "../edit/equations"
+import { focusView, StoryInput, textboxAttributes, viewPlugins } from "../edit/storyInput"
+import { isSelectAllKey } from "../../shared/selectAllKey"
 import type { DocxEditorMark } from "../edit/surface"
 import {
 	blockIndex,
 	changedRange,
 	escapesToHost,
+	fillSmallGaps,
 	gapRowCount,
 	handFocus,
 	LiveStarts,
@@ -42,10 +47,10 @@ import { DOCX_MARK_LABELS, sameLabels, type DocxMarkLabels } from "../paint/mark
 import { DOCX_READING_LABELS, sameReadingLabels, type DocxReadingLabels } from "../edit/reading"
 import { StoryCounters, markerCopy } from "../../../core/docx/reflow/counters"
 import { laidTable, sameTableLook, sourceTable } from "../../../core/docx/reflow/tables"
-import { CodeScan, blockPositions, storyDecorations, type ReflowSource, type TableSource } from "./decorate"
+import { CodeScan, blockPositions, composedLook, storyDecorations, type ReflowSource, type TableSource } from "./decorate"
 import { LayoutFaces } from "./faces"
 import { BlockHeights, estimateHeight } from "./heights"
-import { pictureBulletWidget, reflowMarkViews, reflowNodeViews, type NestedStory, type ReflowNodeHost } from "./nodes"
+import { drawingStories, pictureBulletWidget, reflowMarkViews, reflowNodeViews, type NestedStory, type ReflowNodeHost } from "./nodes"
 
 // The reflowed view: the body's editing session in a visible ProseMirror view that wraps to the width of its
 // scroll box, holding only the blocks on screen (and around the selection) while the others are gaps of their
@@ -125,6 +130,19 @@ interface Press {
 	readonly x: number
 	readonly y: number
 	readonly time: number
+}
+
+function pressOf(event: PointerEvent): Press {
+	return { pointer: event.pointerId, x: event.clientX, y: event.clientY, time: event.timeStamp }
+}
+
+// Whether a touch that began as `press` ends as a tap: soon, and where it began.
+function isTap(press: Press | undefined, event: PointerEvent): boolean {
+	return (
+		press?.pointer === event.pointerId &&
+		Math.hypot(event.clientX - press.x, event.clientY - press.y) <= TAP_SLOP &&
+		event.timeStamp - press.time <= TAP_MS
+	)
 }
 
 // Whether a point on screen is on text `element` shows (its content's: not a list number drawn before it).
@@ -275,9 +293,13 @@ class StoryView {
 
 					// An Escape the editor does not take, in the body's view, is the host's (see escapesToHost).
 					if (windowed && escapesToHost(editor, event)) return true
-					// Read-only, the view is not editable and ProseMirror's own key handling is off: the app's find and
-					// the shortcuts that change nothing.
-					if (view.editable || view.composing || event.isComposing || !this.shortcutKey(event, true)) return false
+					// Read-only, the view is not editable and ProseMirror's own key handling is off: Select All, the
+					// app's find and the shortcuts that change nothing.
+					if (view.editable || view.composing || event.isComposing) return false
+
+					const mod = host.apple ? event.metaKey : event.ctrlKey
+
+					if (!(mod && isSelectAllKey(event) ? this.input.selectAll() : this.shortcutKey(event, true))) return false
 
 					event.preventDefault()
 
@@ -442,7 +464,9 @@ class StoryView {
 			this.selectionWindows = windowAround(this.selectionWindows, a, b, doc.childCount, SELECTION_WINDOW)
 
 			// Composing, the blocks stay what they were (the text being composed must not be drawn again).
-			const merged = !this.viewComposing ? mergeWindows(this.selectionWindows, host.viewportWindow(doc)) : this.windows
+			const merged = !this.viewComposing
+				? fillSmallGaps(doc, mergeWindows(this.selectionWindows, host.viewportWindow(doc)))
+				: this.windows
 
 			windows = sameWindows(merged, this.windows) ? this.windows : merged
 			this.windows = windows
@@ -461,7 +485,7 @@ class StoryView {
 		}
 
 		this.decorations = this.viewComposing
-			? this.decorations.map(diffMap(this.view.state.doc, state.doc), state.doc)
+			? this.composed(this.decorations.map(diffMap(this.view.state.doc, state.doc), state.doc), state)
 			: storyDecorations({
 					session: this.session,
 					doc: real.doc,
@@ -482,6 +506,17 @@ class StoryView {
 				})
 
 		return state
+	}
+
+	private composed(decorations: DecorationSet, { doc, selection }: EditorState): DecorationSet {
+		const look = composedLook(this.session, decorations, doc, selection.head)
+
+		if (look === undefined) return decorations
+
+		// The runs draw it again once the composition ends.
+		this.rewindowed = true
+
+		return decorations.add(doc, [look])
 	}
 
 	// The list markers of the paragraphs in [from, to) as a copy writes them before their text (the paged
@@ -661,10 +696,7 @@ class StoryView {
 	}
 
 	focus(): void {
-		const dom = this.view.dom
-
-		dom.focus({ preventScroll: true })
-		this.view.focus()
+		focusView(this.view)
 	}
 }
 
@@ -746,6 +778,8 @@ export class ReflowView implements ReflowNodeHost {
 	private readonly content: HTMLElement
 	private readonly stories = new Map<HTMLElement, StoryView>()
 	private readonly targets = new WeakMap<Element, Target>()
+	// The elements nested stories are in, edited or only shown.
+	private readonly mounts = new WeakSet<Element>()
 	// Where each nested story's reference is in the body (the story being edited keeps its block held), how each
 	// is made editable, the stories only shown, and the reference of a story entered while not shown.
 	private readonly pins = new Map<number, () => number | undefined>()
@@ -770,6 +804,7 @@ export class ReflowView implements ReflowNodeHost {
 	private frame = 0
 	private work = { viewport: false, caret: false }
 	private press: Press | undefined
+	private readonly sideways = new SidewaysHold()
 	private handleFixed: { readonly end: "start" | "end"; readonly fixed: number } | undefined
 	private readonly stopListening: () => void
 	private readonly cleanups: (() => void)[] = []
@@ -777,7 +812,6 @@ export class ReflowView implements ReflowNodeHost {
 	// pages rest).
 	readonly starts: LiveStarts
 	private warmed = false
-	private equations: { readonly view: RevisionView; readonly marks: RevisionMarks; readonly value: OmmlRevisionView } | undefined
 	// The changes Show Markup leaves unmarked, as the stylesheet below has them.
 	private marksShown: RevisionMarks = ALL_REVISION_MARKS
 	private marksSheet: HTMLStyleElement | undefined
@@ -795,12 +829,11 @@ export class ReflowView implements ReflowNodeHost {
 		this.layoutFaces.refresh()
 		this.width = scroller.clientWidth > 0 ? scroller.clientWidth : DEFAULT_WIDTH
 
-		// Headers and footers are not shown here: editing goes back to the body, and their commands are off.
-		if (editor.activeStory !== editor.body.session.story.story.index) {
-			const active = editor.storySession(editor.activeStory)?.story.story.kind
+		// Headers and footers (and text boxes in them) are not shown here: editing goes back to the body, and their
+		// commands are off.
+		const active = this.holder(editor.activeStory)?.kind
 
-			if (active === "header" || active === "footer") editor.exitStory()
-		}
+		if (active === "header" || active === "footer") editor.exitStory()
 
 		editor.setHeadersShown(false)
 
@@ -891,7 +924,8 @@ export class ReflowView implements ReflowNodeHost {
 
 			if (event.type === "story") this.storyEntered()
 
-			this.request({ caret: true })
+			// What the view shows changed, not the caret (an edit reports a selection too): the text stays where it is.
+			if (event.type !== "document") this.request({ caret: true })
 		})
 
 		this.request({ caret: true })
@@ -990,9 +1024,8 @@ export class ReflowView implements ReflowNodeHost {
 
 			return editable
 		}
-		const pointer = (event: PointerEvent): void => {
-			if (editable !== undefined || event.button !== 0) return
-
+		let press: Press | undefined
+		const enter = (event: PointerEvent): void => {
 			const view = edit()
 
 			if (view === undefined) return
@@ -1004,6 +1037,24 @@ export class ReflowView implements ReflowNodeHost {
 			view.focus()
 
 			if (pos !== undefined) view.view.dispatch(view.view.state.tr.setSelection(TextSelection.near(view.view.state.doc.resolve(pos))))
+		}
+		const pointer = (event: PointerEvent): void => {
+			if (editable !== undefined || event.button !== 0) return
+
+			// A touch may scroll the page: it enters the story once it ends as a tap.
+			if (event.pointerType === "touch") press = pressOf(event)
+			else enter(event)
+		}
+		const pointerUp = (event: PointerEvent): void => {
+			const began = press
+
+			press = undefined
+
+			// Not a tap the app took for an object in the story (pressObject).
+			if (editable === undefined && !event.defaultPrevented && isTap(began, event)) enter(event)
+		}
+		const pointerCancel = (): void => {
+			press = undefined
 		}
 		const focus = (): void => {
 			if (editable === undefined) edit()?.focus()
@@ -1019,7 +1070,10 @@ export class ReflowView implements ReflowNodeHost {
 		}
 
 		mount.addEventListener("pointerdown", pointer, true)
+		mount.addEventListener("pointerup", pointerUp, true)
+		mount.addEventListener("pointercancel", pointerCancel, true)
 		mount.addEventListener("focusin", focus)
+		this.mounts.add(mount)
 		this.pins.set(story, at)
 		this.editors.set(story, edit)
 
@@ -1032,6 +1086,8 @@ export class ReflowView implements ReflowNodeHost {
 			const focused = editable?.view.hasFocus() === true
 
 			mount.removeEventListener("pointerdown", pointer, true)
+			mount.removeEventListener("pointerup", pointerUp, true)
+			mount.removeEventListener("pointercancel", pointerCancel, true)
 			mount.removeEventListener("focusin", focus)
 			shown?.destroy()
 			editable?.destroy()
@@ -1060,14 +1116,15 @@ export class ReflowView implements ReflowNodeHost {
 
 	// Editing went to another story: a note or text box shown is made editable and takes focus (from the
 	// keyboard, note.goto, review.next); one not shown has its reference block held, then made so. A header or
-	// footer is left at once.
+	// footer, or a text box in one, is left at once.
 	private storyEntered(): void {
 		const editor = this.editor
 		const active = editor.activeStory
 
 		if (active === editor.body.session.story.story.index) return
 
-		const kind = editor.edits.model.stories[active]?.kind
+		const holder = this.holder(active)
+		const kind = holder?.kind
 
 		// Mobile view shows no headers or footers (as Word's): editing does not go to one (once the editor's
 		// story change is done).
@@ -1090,16 +1147,48 @@ export class ReflowView implements ReflowNodeHost {
 		}
 
 		// Its reference off the screen: found once (the story was entered), held, and shown.
-		const note = docxNotes(editor).at()
+		const pos = holder === undefined ? -1 : this.referencePos(holder)
 
-		if (note === undefined || note.reference < 0) return
+		if (pos < 0) return
 
-		this.entered = { story: active, pos: note.reference }
+		this.entered = { story: active, pos }
 		this.main.redraw()
 
 		const view = this.editors.get(active)?.()
 
 		if (view !== undefined && this.hadFocus()) view.focus()
+	}
+
+	// The story the body refers to that holds story `story`: itself, or for a text box in another story (a note, a
+	// header, another text box) the outermost one.
+	private holder(story: number): Story | undefined {
+		const stories = this.editor.edits.model.stories
+		const body = this.editor.body.session.story.story.index
+		let holder = stories[story]
+
+		while (holder?.kind === "textbox" && holder.parent !== body) holder = stories[holder.parent]
+
+		return holder
+	}
+
+	// Where in the body the reference of a note, or the drawing showing a text box, is; -1 for none.
+	private referencePos(holder: Story): number {
+		const session = this.editor.body.session
+		const doc = session.state.doc
+
+		if (holder.kind === "footnote" || holder.kind === "endnote")
+			return holder.id === undefined ? -1 : referenceOf(doc, holder.kind, holder.id)
+
+		let found = -1
+
+		doc.descendants((node, pos) => {
+			if (found < 0 && node.type.name === "drawing" && drawingStories(this.editor, session, node)?.includes(holder.index) === true)
+				found = pos
+
+			return found < 0 && !node.isInline
+		})
+
+		return found
 	}
 
 	private hadFocus(): boolean {
@@ -1252,7 +1341,8 @@ export class ReflowView implements ReflowNodeHost {
 
 		if (active === this.editor.body.session.story.story.index) return undefined
 
-		return this.pins.get(active)?.() ?? (this.entered?.story === active ? this.entered.pos : undefined)
+		// A text box in a note: the note's reference (its own is in the note).
+		return this.pins.get(this.holder(active)?.index ?? active)?.() ?? (this.entered?.story === active ? this.entered.pos : undefined)
 	}
 
 	// A keystroke in the body about to change `doc`'s blocks [from, to] (indices).
@@ -1324,7 +1414,14 @@ export class ReflowView implements ReflowNodeHost {
 		const [from = 0, to = 0] = this.viewport
 
 		if (delta !== 0 && from > start) this.viewport = [Math.max(0, from + delta), Math.max(0, to + delta)]
-		else if (delta !== 0 && to > start) this.viewport = [from, Math.max(from, to + delta)]
+		else if (delta !== 0 && to > start) {
+			// Of many blocks brought (a paste, an undo), those the screen may show; measured, it is looked at again.
+			const most = delta > 0 ? Math.max(to, this.viewportAt(this.scroller.scrollTop - this.origin())[1] ?? 0) : to
+
+			this.viewport = [from, Math.max(from, Math.min(to + delta, most))]
+
+			if (to + delta > most) this.request({ viewport: true })
+		}
 
 		// Long tables' rows on screen are found again for the blocks where they are now, and for a table whose rows
 		// came or went (now, before the view holds rows it no longer has).
@@ -1557,7 +1654,7 @@ export class ReflowView implements ReflowNodeHost {
 			this.work = { viewport: false, caret: false }
 
 			if (viewport) this.checkViewport()
-			if (caret && this.activeView()?.view.hasFocus() === true) this.scrollToCaret()
+			if (caret && this.activeView()?.view.hasFocus() === true) this.scrollToCaret(false)
 		})
 	}
 
@@ -1597,7 +1694,8 @@ export class ReflowView implements ReflowNodeHost {
 		return undefined
 	}
 
-	scrollToCaret(): void {
+	// `asked` by the host (a match found, a link followed): all of a selection on one line, else the caret alone.
+	scrollToCaret(asked = true): void {
 		const story = this.activeView() ?? this.main
 		const head = story.session.state.selection.head
 		let coords: { top: number; bottom: number }
@@ -1613,6 +1711,52 @@ export class ReflowView implements ReflowNodeHost {
 
 		if (coords.top < rect.top + margin) this.scroller.scrollTop -= rect.top + margin - coords.top
 		else if (coords.bottom > rect.bottom - margin) this.scroller.scrollTop += coords.bottom - rect.bottom + margin
+
+		// A drawing's caret is beside it: selecting one leaves the table where it is.
+		if ((asked || !this.sideways.held) && selectedDrawingPositions(story.session.state).length === 0) this.scrollTables(story, asked)
+	}
+
+	// Tables wider than the view scroll in boxes of their own: each one the caret is in brings it into view, the
+	// innermost first.
+	private scrollTables({ view, session }: StoryView, asked: boolean): void {
+		const { head, from, to, $from, $to } = session.state.selection
+		const { node } = view.domAtPos(head)
+		const element = node instanceof HTMLElement ? node : node.parentElement
+		let box = element?.closest<HTMLElement>(".fo-docx-reflow-table") ?? null
+
+		while (box !== null && this.scroller.contains(box)) {
+			const most = box.scrollWidth - box.clientWidth
+
+			if (most > 0) {
+				// From the content's left edge: scrollLeft counts from the right one, down from 0, in a right to left box.
+				const at = getComputedStyle(box).direction === "rtl" ? most + box.scrollLeft : box.scrollLeft
+				const origin = box.getBoundingClientRect().left - at
+				let start = view.coordsAtPos(head)
+				let end = start
+
+				if (asked && $from.sameParent($to)) {
+					const first = view.coordsAtPos(from, 1)
+					const last = view.coordsAtPos(to, -1)
+
+					if (first.top < last.bottom && last.top < first.bottom) {
+						start = first
+						end = last
+					}
+				}
+
+				const next = scrollSideways(
+					{ scrollLeft: at, clientWidth: box.clientWidth },
+					box.scrollWidth,
+					0,
+					start.left - origin,
+					end.left - origin
+				)
+
+				if (next !== at) box.scrollLeft += next - at
+			}
+
+			box = box.parentElement?.closest<HTMLElement>(".fo-docx-reflow-table") ?? null
+		}
 	}
 
 	// There are no pages here: page `index` is where that share of the document is.
@@ -1646,12 +1790,15 @@ export class ReflowView implements ReflowNodeHost {
 			const selection = this.editor.selection()
 
 			this.handleFixed = { end, fixed: end === "start" ? selection.to : selection.from }
+			this.sideways.hold(this.handleFixed)
 		}
 
 		if (hit !== undefined) this.editor.selectRange(this.handleFixed.fixed, hit)
 	}
 
 	endSelectionDrag(): void {
+		if (this.handleFixed !== undefined) this.sideways.letGo(this.handleFixed)
+
 		this.handleFixed = undefined
 	}
 
@@ -1723,6 +1870,9 @@ export class ReflowView implements ReflowNodeHost {
 				block = true
 			}
 
+			// A note's or text box's own text: a press on it is a press on the text.
+			if (this.mounts.has(element)) return undefined
+
 			element = element.parentElement
 		}
 
@@ -1785,7 +1935,8 @@ export class ReflowView implements ReflowNodeHost {
 			: { kind: "control", story: session.story.story.index, ...press }
 	}
 
-	// Calls the app's handler for the object at a press; true when it took it.
+	// Calls the app's handler for the object at a press; true when it took it, editing then in the object's story
+	// (one only shown is made editable), which the app acts on after this event.
 	private pressObject(event: PointerEvent, clicks: number): boolean {
 		const interactions = this.options.interactions
 		const hit = interactions === undefined ? undefined : this.hitAt(event.target, event.clientX, event.clientY)
@@ -1806,16 +1957,22 @@ export class ReflowView implements ReflowNodeHost {
 			shiftKey: event.shiftKey
 		}
 
-		return handler(press)
+		if (!handler(press)) return false
+		if (this.editor.activeStory !== hit.story) this.editor.enterStory(hit.story, -1)
+
+		return true
 	}
 
 	// A mouse press on an object goes to its handler before the caret moves (as on the pages); a touch is a tap
 	// once it ends where it began.
 	private pointerDown(event: PointerEvent): void {
-		if (event.button !== 0) return
+		this.sideways.press(event.pointerId)
+
+		// Control+click on a Mac opens the context menu.
+		if (event.button !== 0 || (this.options.apple && event.pointerType === "mouse" && event.ctrlKey)) return
 
 		if (event.pointerType === "touch") {
-			this.press = { pointer: event.pointerId, x: event.clientX, y: event.clientY, time: event.timeStamp }
+			this.press = pressOf(event)
 
 			return
 		}
@@ -1823,7 +1980,7 @@ export class ReflowView implements ReflowNodeHost {
 		if (this.pressObject(event, event.detail > 0 ? event.detail : 1)) {
 			event.preventDefault()
 			event.stopPropagation()
-			this.storyAt(event.target).focus()
+			this.focus()
 		}
 	}
 
@@ -1832,10 +1989,7 @@ export class ReflowView implements ReflowNodeHost {
 
 		this.press = undefined
 
-		if (press?.pointer !== event.pointerId) return
-		if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > TAP_SLOP || event.timeStamp - press.time > TAP_MS) return
-
-		if (this.pressObject(event, 1)) event.preventDefault()
+		if (isTap(press, event) && this.pressObject(event, 1)) event.preventDefault()
 	}
 
 	// ---- the rest ---------------------------------------------------------------------------------------------
@@ -1967,22 +2121,8 @@ export class ReflowView implements ReflowNodeHost {
 		this.marksSheet.textContent = rule
 	}
 
-	// How equations show their tracked changes now: per revision view and the changes it marks, each author in the
-	// colour the pages and the balloons give them (one numbering of the document's reviewers for every surface,
-	// session-new ones appended).
 	get equationView(): OmmlRevisionView {
-		const view = this.editor.view
-		const marks = this.editor.revisionMarks
-
-		if (this.equations?.view !== view || this.equations.marks !== marks) {
-			this.equations = {
-				view,
-				marks,
-				value: { ...equationView(view, marks), author: modelAuthors(this.editor.edits.model).index }
-			}
-		}
-
-		return this.equations.value
+		return equationViewOf(this.editor)
 	}
 
 	// Once editable, the code a first keystroke runs is compiled while the page is idle (once).

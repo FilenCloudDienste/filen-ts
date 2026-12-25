@@ -39,7 +39,7 @@ import {
 } from "./flow"
 import { layoutCompat, lineSpacingRule, pageGeometry, turnedPageGeometry, type LayoutCompat, type PageGeometry } from "./geometry"
 import { FootnoteArea, NoteNumbering, type FootnoteState, type NoteNumberingSnapshot, type PlacedNote } from "./notes"
-import { ObjectTable, type ObjectSizer } from "./objects"
+import { ObjectTable, objectAt, type ObjectSizer } from "./objects"
 import {
 	PageGraphic,
 	Layer,
@@ -218,15 +218,30 @@ export class DocumentLayout {
 	storyRevision = 0
 	done: Promise<void> = Promise.resolve()
 	private readonly runStyles: RunStyles
+	private readonly sizer: ObjectSizer | undefined
 	private readonly listeners = new Set<(event: LayoutEvent) => void>()
 	private readonly errorListeners = new Set<(error: unknown) => void>()
 
-	constructor(model: DocxModel, styles: StyleTable, runStyles: RunStyles, objects: ObjectTable, date: number) {
+	constructor(model: DocxModel, styles: StyleTable, runStyles: RunStyles, objects: ObjectTable, date: number, sizer?: ObjectSizer) {
 		this.model = model
 		this.styles = styles
 		this.runStyles = runStyles
 		this.objects = objects
 		this.date = date
+		this.sizer = sizer
+	}
+
+	// The object of the drawing, VML picture or embedded object at `item` of part `part`, or -1 for a hidden one or
+	// another item: added as layout would when it has not come to it (layout then finds it). Never an equation, which
+	// is measured in its run's font.
+	objectOf(part: number, item: number): number {
+		const known = this.objects.idOf(part, item)
+		const source = known < 0 ? this.model.parts[part] : undefined
+		const kind = source?.kinds[item]
+
+		if (source === undefined || (kind !== Item.Drawing && kind !== Item.VmlPicture && kind !== Item.EmbeddedObject)) return known
+
+		return objectAt(this.model, this.objects, this.sizer, source, item, 0, () => 0, false)?.id ?? -1
 	}
 
 	get styleInfo(): readonly RunStyleInfo[] {
@@ -5128,7 +5143,7 @@ export function layoutDocument(
 	const runStyles = new RunStyles(table, fonts, decorations, model.settings.autoHyphenation ? (options.hyphenation ?? null) : null)
 	const objects = new ObjectTable()
 	const date = new Date(options.date ?? Date.now())
-	const layout = new DocumentLayout(model, table, runStyles, objects, date.getTime())
+	const layout = new DocumentLayout(model, table, runStyles, objects, date.getTime(), options.sizer)
 	const store = options.store ?? new PropsStore()
 	const tuning = { ...DEFAULT_TUNING, ...options.tuning }
 	let view = options.view ?? RevisionView.Final

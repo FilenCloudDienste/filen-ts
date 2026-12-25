@@ -3,6 +3,7 @@ import { Node as ProseMirrorNode } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import type { EditorView } from "prosemirror-view"
 import { describe, expect, it, vi } from "vitest"
+import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { DocxMediaCache, type DocxDocument } from "@filen/office/react/docx"
 import { EditSink } from "../react/docx/edit/sink"
 import { ReflowView } from "../react/docx/reflow/view"
@@ -194,6 +195,69 @@ describe("Mobile view performance", () => {
 			editor.resume()
 		}
 	)
+
+	it("holds a window of the blocks a large paste or the undo of a large deletion brings", async () => {
+		const frames = async (): Promise<void> => {
+			for (let k = 0; k < 2; k++) await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)))
+		}
+		const shown = async (
+			body: string
+		): Promise<{ editor: PagedEditor; reflow: ReflowView; scroller: HTMLElement; held: () => number }> => {
+			const { editor } = await pagedEditor(buildDocx({ body }))
+			const scroller = document.createElement("div")
+
+			document.body.appendChild(scroller)
+			editor.suspend()
+
+			const reflow = new ReflowView(editor, scroller, {
+				label: "Document",
+				readOnly: false,
+				apple: false,
+				onFind: undefined,
+				marks: [],
+				interactions: undefined,
+				document: DOCUMENT
+			})
+
+			await frames()
+
+			return { editor, reflow, scroller, held: () => scroller.querySelectorAll(".fo-docx-reflow-p").length }
+		}
+		const close = ({ editor, reflow, scroller }: Awaited<ReturnType<typeof shown>>): void => {
+			reflow.destroy()
+			scroller.remove()
+			editor.resume()
+			editor.dispose()
+		}
+		const LINES = 1000
+		const pasted = await shown(p("First") + p("Last"))
+
+		pasted.reflow.paste({ text: Array.from({ length: LINES }, (_, k) => `Line ${String(k)}`).join("\n") })
+		expect(pasted.editor.body.session.state.doc.childCount).toBeGreaterThan(LINES)
+		expect(pasted.held()).toBeLessThan(100)
+		// The caret, at the end of what was pasted, is in a block held.
+		expect(pasted.scroller.textContent).toContain(`Line ${String(LINES - 1)}`)
+		await frames()
+		expect(pasted.held()).toBeLessThan(100)
+		close(pasted)
+
+		const undone = await shown(Array.from({ length: LINES }, (_, k) => p(`Paragraph ${String(k)}`)).join(""))
+
+		undone.reflow.selectAll()
+		undone.reflow.deleteSelection()
+		// The screen is looked at again over the one block left, as the browser's scroll or measuring asks.
+		undone.scroller.dispatchEvent(new Event("scroll"))
+		await frames()
+		expect(undone.editor.body.session.state.doc.childCount).toBe(1)
+
+		await undone.editor.execute({ type: "history.undo" })
+		expect(undone.editor.body.session.state.doc.childCount).toBe(LINES)
+		expect(undone.held()).toBeLessThan(100)
+		await frames()
+		expect(undone.held()).toBeLessThan(100)
+		expect(undone.scroller.textContent).toContain("Paragraph 0")
+		close(undone)
+	})
 
 	it("reads the blocks a keystroke touched, not the document's (beyond what the pages' input view reads)", async () => {
 		const { editor } = await pagedEditor(long(300))

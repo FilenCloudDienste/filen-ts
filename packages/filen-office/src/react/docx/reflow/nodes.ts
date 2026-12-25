@@ -18,7 +18,7 @@ import { gapRowCount, isGap } from "../edit/window"
 import { paintMath } from "../paint/math"
 import { paintObjects } from "../paint/objects"
 import type { DocxDocument } from "../store"
-import { paragraphStyle, type PictureBulletWidget, type ReflowSource } from "./decorate"
+import { composedCss, joined, paragraphStyle, type PictureBulletWidget, type ReflowSource } from "./decorate"
 
 // The reflowed view's nodes: paragraphs and runs styled from their resolved properties, tables as HTML tables
 // that scroll sideways, pictures and equations painted as on the pages and scaled to the width, text boxes and
@@ -106,7 +106,7 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 	}
 
 	return {
-		paragraph: node => {
+		paragraph: (node, _view, _getPos, decorations) => {
 			if (isGap(node)) {
 				const dom = element("div", "fo-docx-reflow-gap")
 
@@ -117,8 +117,10 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 
 			const dom = element("p", "fo-docx-reflow-p")
 			let shown = node
+			let composed = composedCss(decorations)
 			const restyle = (): void => {
-				const { css, cases } = paragraphStyle(session, shown, host.faces)
+				const { css: own, cases } = paragraphStyle(session, shown, host.faces)
+				const css = joined(own, composed)
 
 				if (dom.getAttribute("style") !== css) dom.setAttribute("style", css)
 
@@ -137,12 +139,14 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 			return {
 				dom,
 				contentDOM: dom,
-				update(next: Node) {
+				update(next: Node, around: readonly Decoration[]) {
 					if (next.type !== node.type || isGap(next)) return false
 
-					const changed = next.attrs !== shown.attrs
+					const look = composedCss(around)
+					const changed = next.attrs !== shown.attrs || look !== composed
 
 					shown = next
+					composed = look
 
 					if (changed) restyle()
 
@@ -403,7 +407,7 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 }
 
 // Paints the layout's object `id` (a picture, a shape, an equation) into `dom`; the returned function releases
-// its images. A placeholder box when the layout has not seen it.
+// its images. A placeholder box for none.
 function paintObject(host: ReflowNodeHost, dom: HTMLElement, id: number): () => void {
 	const objects = host.editor.layout.objects
 	const { session, media } = host.document
@@ -459,6 +463,26 @@ export function pictureBulletWidget(host: ReflowNodeHost, bullet: PictureBullet,
 	}
 }
 
+// The layout's object for a drawing of the source, whether or not the layout has come to it; -1 for a new one.
+function drawingObject(editor: PagedEditor, session: ReflowSource, node: Node): number {
+	const src = node.attrs["src"] as number
+
+	return src === NO_SOURCE ? -1 : editor.layout.objectOf(session.story.part.index, src)
+}
+
+// The stories of the text boxes drawing `node` shows, from the document; undefined for none or a hidden drawing.
+export function drawingStories(editor: PagedEditor, session: ReflowSource, node: Node): readonly number[] | undefined {
+	const source = sourceDrawing(session.context, node)
+
+	if (source !== undefined && (source.hidden || source.textboxes === 0)) return undefined
+
+	const model = editor.edits.model
+	const part = source === undefined ? undefined : model.parts[source.part]
+	const stories = source === undefined || part === undefined ? undefined : textboxStories(model, part, source.item)
+
+	return stories ?? editor.layout.objects.textboxes[drawingObject(editor, session, node)]
+}
+
 // A picture or shape at the width it has, never wider than the view (scaled down keeping its proportions); a
 // text box's stories as nested views; a picture inserted since the document opened from its bytes.
 function drawingView(host: ReflowNodeHost, session: ReflowSource, node: Node, getPos: () => number | undefined): NodeView {
@@ -467,15 +491,11 @@ function drawingView(host: ReflowNodeHost, session: ReflowSource, node: Node, ge
 	const context = session.context
 	const state = drawingState(context, node)
 	const objects = editor.layout.objects
-	const id = node.attrs["src"] === NO_SOURCE ? -1 : objects.idOf(session.story.part.index, node.attrs["src"] as number)
+	const id = drawingObject(editor, session, node)
 	const width = state.cx > 0 ? state.cx / EMU_PER_PAGE_PX : (objects.widths[id] ?? 0)
 	const height = state.cy > 0 ? state.cy / EMU_PER_PAGE_PX : (objects.heights[id] ?? 0)
-	// Its text boxes' stories, from the document (whether or not the layout has seen the drawing).
 	const source = sourceDrawing(context, node)
-	const sourcePart = source === undefined || source.textboxes === 0 ? undefined : editor.edits.model.parts[source.part]
-	const stories =
-		(source === undefined || sourcePart === undefined ? undefined : textboxStories(editor.edits.model, sourcePart, source.item)) ??
-		(id < 0 ? undefined : objects.textboxes[id])
+	const stories = drawingStories(editor, session, node)
 	const cleanups: (() => void)[] = []
 
 	dom.contentEditable = "false"

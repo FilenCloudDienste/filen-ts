@@ -7,7 +7,7 @@ import { TextSelection } from "prosemirror-state"
 import { undoDepth } from "prosemirror-history"
 import type { Node } from "prosemirror-model"
 import type { EditorView } from "prosemirror-view"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { RevisionView } from "../core/docx/model/kinds"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
@@ -32,11 +32,12 @@ import { docxComments } from "../core/docx/review/comments"
 import { BlockHeights, estimateHeight } from "../react/docx/reflow/heights"
 import { ReflowView, type ReflowViewOptions } from "../react/docx/reflow/view"
 import { LiveStarts } from "../react/docx/edit/window"
-import { emptyDocxDocument } from "./docxDocumentStubs.dom"
+import { emptyDocxDocument, emptyDocxSession } from "./docxDocumentStubs.dom"
 import { NUMBERING_PART } from "./docxEditFixtures"
 import { NAMESPACES, buildDocx, p } from "./docxSynthetic"
 import { GRADIENT, SHADOW } from "./docxTextEffectsFixtures"
 import { pagedEditor } from "./pagedDomFixtures"
+import { queueSelectionChange } from "./queuedSelectionChange.dom"
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true)
 
@@ -69,6 +70,24 @@ function paragraphPos(editor: PagedEditor, index: number): number {
 	})
 
 	return found
+}
+
+const WPS = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+
+// An inline drawing's run: `content` in graphic data of `uri`.
+function drawing(uri: string, content: string, docPr = ""): string {
+	return (
+		`<w:r><w:drawing><wp:inline><wp:extent cx="1905000" cy="952500"/><wp:docPr id="3" name="d"${docPr}/>` +
+		`<a:graphic><a:graphicData uri="${uri}">${content}</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
+	)
+}
+
+function textbox(text: string, docPr = ""): string {
+	return drawing(
+		WPS,
+		`<wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>`,
+		docPr
+	)
 }
 
 function key(view: EditorView, name: string, init: KeyboardEventInit = {}): void {
@@ -765,7 +784,7 @@ describe("ReflowView", () => {
 			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set(), comments: false })
 		})
 
-		expect(scroller.querySelector("style")?.textContent).toContain(".fo-docx-reflow-comment {")
+		expect(scroller.querySelector("style")?.textContent).toContain(".fo-docx-reflow-comment {\n\t--fo-reflow-comment: transparent;")
 
 		act(() => {
 			editor.setRevisionMarks({ insertionsDeletions: true, hiddenAuthors: new Set() })
@@ -1641,6 +1660,54 @@ describe("ReflowView, as the pages resolve it", () => {
 		expect(scroller.querySelector(".fo-docx-reflow-textbox .fo-docx-reflow-doc")?.textContent).toBe("inside the box")
 	})
 
+	it("paints pictures the resting layout has not reached, which finds the same objects once it goes on", async () => {
+		const picture = drawing(
+			"http://schemas.openxmlformats.org/drawingml/2006/picture",
+			"<pic:pic><pic:nvPicPr/><pic:blipFill/><pic:spPr/></pic:pic>"
+		)
+		const vml = '<w:r><w:pict><v:shape id="s" style="width:90pt;height:45pt"/></w:pict></w:r>'
+		const { editor, layout } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p>${picture}</w:p>` +
+					`<w:p>${drawing(WPS, "<wps:wsp><wps:spPr/><wps:bodyPr/></wps:wsp>", ' hidden="1"')}</w:p>` +
+					Array.from({ length: 200 }, (_, k) => p(`Paragraph ${String(k)} ${"lorem ipsum ".repeat(20)}`)).join("") +
+					`<w:p>${picture}${vml}</w:p>`
+			}),
+			true
+		)
+
+		editor.suspend()
+		expect(layout.pages).toHaveLength(0)
+
+		const session = emptyDocxSession()
+		const asked = vi.spyOn(session, "objects")
+		const reflow = new ReflowView(editor, scroller, optionsOf({ document: emptyDocxDocument(session) }))
+		const drawings = (): HTMLElement[] => [...scroller.querySelectorAll<HTMLElement>(".fo-docx-reflow-drawing:not([hidden])")]
+		const ids = (): number[] => [...new Set(asked.mock.calls.flatMap(([list]) => [...list]))].sort()
+
+		views.push(reflow)
+		expect(drawings().map(element => element.classList.contains("fo-docx-placeholder"))).toEqual([false])
+		expect(ids()).toEqual([0])
+
+		scroller.scrollTop = reflow.heights.total
+		scroller.dispatchEvent(new Event("scroll"))
+		await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)))
+
+		// The late ones too, the VML shape in the size of its style.
+		expect(drawings().map(element => element.classList.contains("fo-docx-placeholder"))).not.toContain(true)
+		expect(drawings().at(-1)?.style.width).toBe("120px")
+		expect(ids()).toEqual([0, 1, 2])
+
+		editor.resume()
+		await layout.done
+
+		expect(layout.pages.length).toBeGreaterThan(3)
+		// Every paragraph laid out: no second object for any of them.
+		expect(layout.final).toBe(true)
+		expect(layout.objects.count).toBe(3)
+	})
+
 	it("draws a text box over its shape's own fill", async () => {
 		const box = (properties: string): string =>
 			`<w:r><w:drawing><wp:inline><wp:extent cx="1905000" cy="952500"/><wp:docPr id="3" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr>${properties}</wps:spPr>` +
@@ -2135,6 +2202,144 @@ describe("ReflowView, stories and focus", () => {
 		scroller.remove()
 	})
 
+	it("scrolls a table wider than the view sideways to the caret in it", async () => {
+		const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:tbl><w:tblGrid>${'<w:gridCol w:w="4500"/>'.repeat(3)}</w:tblGrid><w:tr>${cell("A")}${cell("B")}${cell("C")}</w:tr></w:tbl>${p("After")}`
+			})
+		)
+		const reflow = open(editor)
+		const view = reflow.main.view
+		const box = scroller.querySelector<HTMLElement>(".fo-docx-reflow-table")
+
+		if (box === null) throw new Error("no table")
+
+		let x = 700
+
+		vi.spyOn(box, "clientWidth", "get").mockReturnValue(300)
+		vi.spyOn(box, "scrollWidth", "get").mockReturnValue(900)
+		vi.spyOn(view, "coordsAtPos").mockImplementation(() => {
+			const left = x - box.scrollLeft
+
+			return { left, right: left, top: 0, bottom: 16 }
+		})
+
+		let third = -1
+
+		view.state.doc.descendants((node, pos) => {
+			if (node.isText && node.text === "C") third = pos
+		})
+		view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, third)))
+		reflow.scrollToCaret()
+		expect(box.scrollLeft).toBe(700 - 300 + 40)
+
+		// In view already, then back in the first column.
+		x = 600
+		reflow.scrollToCaret()
+		expect(box.scrollLeft).toBe(440)
+		x = 10
+		reflow.scrollToCaret()
+		expect(box.scrollLeft).toBe(0)
+	})
+
+	it("leaves a table sideways under a pointer and at a drawing being selected, and shows all of a match", async () => {
+		onTestFinished(queueSelectionChange())
+
+		const wide = '<w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid>'
+		const shape =
+			'<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="952500" cy="952500"/><wp:docPr id="1" name="Rectangle"/><wp:cNvGraphicFramePr/>' +
+			'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr>' +
+			'<a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:bodyPr/></wps:wsp>' +
+			"</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:tbl>${wide}<w:tr><w:tc><w:p>${shape}<w:r><w:t>needle</w:t></w:r></w:p></w:tc></w:tr></w:tbl>${p("After")}`
+			})
+		)
+		const reflow = open(editor)
+		const view = reflow.main.view
+		const box = scroller.querySelector<HTMLElement>(".fo-docx-reflow-table")
+		let text = -1
+		let drawing = -1
+
+		editor.state.doc.descendants((node, pos) => {
+			if (node.isText && node.text === "needle") text = pos
+			if (node.type.name === "drawing") drawing = pos
+		})
+
+		if (box === null || text < 0 || drawing < 0) throw new Error("no table")
+
+		vi.spyOn(box, "clientWidth", "get").mockReturnValue(300)
+		vi.spyOn(box, "scrollWidth", "get").mockReturnValue(900)
+		// The text starts 200 px into the table, 10 a character.
+		vi.spyOn(view, "coordsAtPos").mockImplementation(pos => {
+			const left = 200 + (pos - text) * 10 - box.scrollLeft
+
+			return { left, right: left, top: 0, bottom: 16 }
+		})
+
+		const at = (pos: number) => ({ pos, affinity: 1 as const, page: 0, line: 0, atom: false })
+		const keeps = async (change: () => void): Promise<void> => {
+			box.scrollLeft = 500
+			change()
+			await frame()
+			expect(box.scrollLeft).toBe(500)
+		}
+		const event = (type: string, button: number): PointerEvent =>
+			new PointerEvent(type, { bubbles: true, cancelable: true, button, pointerId: 1, pointerType: "mouse" })
+
+		reflow.focus()
+		await frame()
+
+		for (const button of [0, 2]) {
+			await keeps(() => {
+				box.dispatchEvent(event("pointerdown", button))
+				editor.select(at(text + 2))
+			})
+			await keeps(() => {
+				editor.select(at(text + 6), true)
+				window.dispatchEvent(event("pointerup", button))
+			})
+		}
+
+		vi.spyOn(reflow, "hitTest").mockReturnValue(at(text + 4))
+		await keeps(() => reflow.dragSelectionEnd("end", 0, 0))
+		await keeps(() => reflow.endSelectionDrag())
+		await keeps(() => editor.select({ ...at(drawing), atom: true }))
+		expect(editor.selection().node).toBe(true)
+
+		// The caret alone, then all of a match asked for.
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, text, text + 6)))
+		box.scrollLeft = 255
+		await frame()
+		expect(box.scrollLeft).toBe(255)
+		reflow.scrollToCaret()
+		expect(box.scrollLeft).toBe(0)
+		editor.select(at(text + 1))
+		box.scrollLeft = 500
+		await frame()
+		expect(box.scrollLeft).toBe(0)
+	})
+
+	it("stays at the text being read as formatting marks are shown", async () => {
+		const { editor } = await pagedEditor(buildDocx({ body: p("First") + p("Second") }))
+		const reflow = open(editor)
+		const scrolls = vi.spyOn(reflow, "scrollToCaret")
+
+		reflow.focus()
+		await frame()
+		scrolls.mockClear()
+
+		editor.execute({ type: "view.formattingMarks" })
+		await frame()
+		expect(scrolls).not.toHaveBeenCalled()
+
+		editor.dispatch(editor.state.tr.insertText("x", 1))
+		await frame()
+		expect(scrolls).toHaveBeenCalled()
+	})
+
 	it("scrolls to the caret for an edit focused before its frame, and not when told to keep the scroll", async () => {
 		const { editor } = await pagedEditor(buildDocx({ body: p("First") + p("Second") }))
 		const reflow = open(editor)
@@ -2301,6 +2506,19 @@ describe("ReflowView, stories and focus", () => {
 		expect(enabled()).toEqual([true, true, true, true, true, false])
 	})
 
+	it("goes back to the body from a text box in a header the pages were editing", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: p("Start") + '<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+				headers: { rIdH: `<w:p>${textbox("in the header")}</w:p>` }
+			})
+		)
+
+		expect(editor.enterStory(editor.edits.model.stories.find(story => story.kind === "textbox")?.index ?? -1, 0)).toBe(true)
+		open(editor)
+		expect(editor.activeStory).toBe(editor.body.session.story.story.index)
+	})
+
 	it("makes no session for notes scrolled past and shows a note entered off the screen", async () => {
 		const body = Array.from({ length: 200 }, (_, k) => reference(k + 1, `Paragraph ${String(k)} ${"lorem ipsum ".repeat(12)}`)).join("")
 		const { editor } = await pagedEditor(
@@ -2330,6 +2548,258 @@ describe("ReflowView, stories and focus", () => {
 
 		expect(reflow.viewOf(story)?.state.doc.textContent).toBe("Note 149")
 		editor.resume()
+	})
+
+	it("shows a text box entered off the screen, one in a note at the note, and leaves one in a header", async () => {
+		const filler = Array.from({ length: 300 }, (_, k) => p(`Paragraph ${String(k)} ${"lorem ipsum ".repeat(12)}`)).join("")
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					filler +
+					`<w:p>${textbox("in the body")}</w:p>` +
+					filler +
+					reference(1) +
+					`<w:p>${textbox("hidden box", ' hidden="1"')}</w:p>` +
+					'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+				headers: { rIdH: `<w:p>${textbox("in the header")}</w:p>` },
+				footnotes: `${NOTES}<w:footnote w:id="1"><w:p>${textbox("in the note")}</w:p></w:footnote>`
+			})
+		)
+		const reflow = open(editor)
+		const body = editor.body.session.story.story.index
+		const stories = editor.edits.model.stories
+		const boxIn = (kind: string, nth = 0): number =>
+			stories.filter(story => story.kind === "textbox" && stories[story.parent]?.kind === kind)[nth]?.index ?? -1
+		const enter = async (story: number): Promise<void> => {
+			act(() => {
+				expect(editor.enterStory(story, -1)).toBe(true)
+			})
+			await Promise.resolve()
+		}
+
+		editor.suspend()
+
+		await enter(boxIn("body"))
+		expect(reflow.viewOf(boxIn("body"))?.state.doc.textContent).toBe("in the body")
+		expect(scroller.textContent).toContain("in the body")
+		expect(reflow.pinned()).toBe(paragraphPos(editor, 300) + 1)
+
+		await enter(boxIn("footnote"))
+		expect(reflow.viewOf(boxIn("footnote"))?.state.doc.textContent).toBe("in the note")
+		// Its reference is the note's in the body, not its own place in the note.
+		expect(reflow.pinned()).toBe(paragraphPos(editor, 601) + 1 + "Ref".length)
+
+		// A hidden drawing shows nothing: nothing is held for it.
+		await enter(boxIn("body", 1))
+		expect(reflow.viewOf(boxIn("body", 1))).toBeUndefined()
+		expect(reflow.pinned()).toBeUndefined()
+
+		await enter(boxIn("header"))
+		expect(editor.activeStory).toBe(body)
+		editor.resume()
+	})
+
+	it("takes a press on a text box's text to the text, on the box itself to the drawing", async () => {
+		const { editor } = await pagedEditor(buildDocx({ body: p("Start") + `<w:p>${textbox("in the box")}</w:p>` }))
+		const presses: DocxObjectPress[] = []
+		const reflow = open(editor, {
+			interactions: {
+				drawing: taken => {
+					presses.push(taken)
+
+					return true
+				}
+			}
+		})
+		const story = editor.edits.model.stories.find(entry => entry.kind === "textbox")?.index ?? -1
+		const box = scroller.querySelector(".fo-docx-reflow-textbox")
+		const text = (): Element | null => scroller.querySelector(".fo-docx-reflow-textbox-story .fo-docx-reflow-p")
+		const pressed = (element: Element | null): boolean => {
+			const event = new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "mouse" })
+
+			act(() => {
+				element?.dispatchEvent(event)
+			})
+
+			return event.defaultPrevented
+		}
+
+		// Only shown: made editable at the press.
+		pressed(text())
+		expect(presses).toHaveLength(0)
+		expect(editor.activeStory).toBe(story)
+		expect(reflow.viewOf(story)?.hasFocus()).toBe(true)
+
+		// Edited already: the browser's own press, which moves the caret.
+		expect(pressed(text())).toBe(false)
+		expect(presses).toHaveLength(0)
+
+		expect(pressed(box)).toBe(true)
+		expect(presses.map(taken => taken.hit)).toEqual([
+			{ kind: "drawing", story: editor.body.session.story.story.index, pos: paragraphPos(editor, 1) + 1 }
+		])
+	})
+
+	it("enters a note on a tap on its text or an object in it, not when a touch on it scrolls", async () => {
+		const picture = drawing("http://schemas.openxmlformats.org/drawingml/2006/picture", "<pic:pic/>")
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: p("Start") + reference(1) + reference(2),
+				footnotes: `${NOTES}${note(1)}<w:footnote w:id="2"><w:p><w:r><w:t>Note text</w:t></w:r>${picture}</w:p></w:footnote>`
+			})
+		)
+		let taken = 0
+
+		open(editor, {
+			interactions: {
+				drawing: () => {
+					taken++
+
+					return true
+				}
+			}
+		})
+
+		const story = (id: string): number => editor.edits.model.footnotes.get(id)?.index ?? -1
+		const touch = (type: string, selector: string, y = 0, pointerId = 1): void => {
+			act(() => {
+				scroller
+					.querySelector(`.fo-docx-reflow-note ${selector}`)
+					?.dispatchEvent(
+						new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerType: "touch", pointerId, clientY: y })
+					)
+			})
+		}
+		const text = ".fo-docx-reflow-p"
+
+		touch("pointerdown", text)
+		touch("pointermove", text, 100)
+		touch("pointercancel", text, 100)
+		touch("pointerup", text)
+		expect(editor.sessions).toHaveLength(1)
+
+		touch("pointerdown", text)
+		touch("pointerup", text, 100)
+		touch("pointerdown", text)
+		touch("pointerup", text, 0, 2)
+		expect(editor.sessions).toHaveLength(1)
+
+		touch("pointerdown", ".fo-docx-reflow-drawing")
+		touch("pointerup", ".fo-docx-reflow-drawing")
+		expect(taken).toBe(1)
+		expect(editor.activeStory).toBe(story("2"))
+
+		touch("pointerdown", text)
+		touch("pointerup", text)
+		expect(editor.activeStory).toBe(story("1"))
+	})
+
+	it("has the story of an object pressed in one only shown active once the app acts on the press", async () => {
+		const check =
+			'<w:sdt><w:sdtPr><w:id w:val="5"/><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr>' +
+			"<w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>"
+		const box = textbox("Agree").replace("</w:r></w:p></w:txbxContent>", `</w:r>${check}</w:p></w:txbxContent>`)
+
+		for (const pointerType of ["touch", "mouse"]) {
+			for (const takes of [true, false]) {
+				const { editor } = await pagedEditor(buildDocx({ body: p("Body text to hold a caret") + `<w:p>${box}</w:p>` }))
+				const reflow = open(editor, {
+					interactions: {
+						// As an app keeping the press in its state does: acted on once the listener is done.
+						control: press => {
+							if (takes)
+								queueMicrotask(() => {
+									editor.select({ pos: press.hit.pos, affinity: 1, page: 0, line: 0, atom: false })
+									void editor.execute({ type: "control.check" })
+								})
+
+							return takes
+						}
+					}
+				})
+				const story = editor.edits.model.stories.find(entry => entry.kind === "textbox")?.index ?? -1
+				const body = editor.body.session.state.selection.from
+
+				await act(async () => {
+					const target = scroller.querySelector(".fo-docx-reflow-textbox .fo-docx-reflow-control")
+
+					for (const type of ["pointerdown", "pointerup"])
+						target?.dispatchEvent(
+							new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerType, pointerId: 1 })
+						)
+
+					await Promise.resolve()
+				})
+
+				expect(editor.activeStory).toBe(story)
+				expect(reflow.viewOf(story)?.state.doc.textContent).toBe(takes ? "Agree☒" : "Agree☐")
+				expect(editor.body.session.state.selection.from).toBe(body)
+
+				if (pointerType === "mouse") expect(reflow.viewOf(story)?.hasFocus()).toBe(true)
+
+				reflow.destroy()
+				views.splice(views.indexOf(reflow), 1)
+			}
+		}
+	})
+
+	it("leaves a Control+click on a Mac to the context menu", async () => {
+		const check =
+			'<w:sdt><w:sdtPr><w:id w:val="5"/><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr>' +
+			"<w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>"
+
+		for (const apple of [true, false]) {
+			const { editor } = await pagedEditor(buildDocx({ body: `<w:p>${check}</w:p>` }))
+			const control = vi.fn(() => true)
+			const reflow = open(editor, { apple, interactions: { control } })
+			const press = (ctrlKey: boolean): void => {
+				scroller.querySelector(".fo-docx-reflow-control")?.dispatchEvent(
+					new PointerEvent("pointerdown", {
+						bubbles: true,
+						cancelable: true,
+						button: 0,
+						ctrlKey,
+						pointerType: "mouse",
+						pointerId: 1
+					})
+				)
+			}
+
+			press(true)
+			expect(control).toHaveBeenCalledTimes(apple ? 0 : 1)
+			press(false)
+			expect(control).toHaveBeenCalledTimes(apple ? 1 : 2)
+
+			reflow.destroy()
+			views.splice(views.indexOf(reflow), 1)
+		}
+	})
+
+	it("holds a lone locked block between the screen and the selection", async () => {
+		const locked = `<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${p("Locked")}</w:sdtContent></w:sdt>`
+		const opened = async (at: number, caret: number): Promise<{ readonly windows: readonly number[]; readonly same: boolean }> => {
+			const { editor } = await pagedEditor(
+				buildDocx({ body: Array.from({ length: 300 }, (_, k) => (k === at ? locked : p(`Paragraph ${String(k)}`))).join("") })
+			)
+			const reflow = open(editor)
+			const { session } = editor.body
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, paragraphPos(editor, caret) + 1)))
+			reflow.main.sync()
+
+			const { windows, view } = reflow.main
+			const same = view.state.doc.content.size === session.state.doc.content.size
+
+			reflow.destroy()
+			views.splice(views.indexOf(reflow), 1)
+
+			return { windows, same }
+		}
+		const [, end = 0, start = 0] = (await opened(-1, 200)).windows
+		const caret = 200 - start + end + 1
+
+		expect((await opened(-1, caret)).windows).toEqual([0, end, end + 1, expect.any(Number)])
+		expect(await opened(end, caret)).toEqual({ windows: [0, expect.any(Number)], same: true })
 	})
 
 	it("tells the body position over a note without editing it when asked to only look, and edits the note otherwise", async () => {

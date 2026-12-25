@@ -92,7 +92,8 @@ export function noteReferences(doc: Node): { readonly node: Node; readonly pos: 
 	return out
 }
 
-function referenceOf(doc: Node, kind: DocxNoteKind, id: string): number {
+// Where the reference to note `id` is in the body's document `doc`, or -1.
+export function referenceOf(doc: Node, kind: DocxNoteKind, id: string): number {
 	for (const reference of noteReferences(doc))
 		if (reference.node.attrs["kind"] === kind && reference.node.attrs["id"] === id) return reference.pos
 

@@ -50,8 +50,12 @@ const FONTS: FontSource = {
 		}) satisfies ResolvedFont
 }
 
+// `resting`: the layout stands before its first page, as when Mobile view takes over at once.
 export async function pagedEditor(
-	bytes: Uint8Array
+	bytes: Uint8Array,
+	resting = false,
+	// The format the file is saved back as (a document converted from one).
+	format?: "odt" | "rtf"
 ): Promise<{ editor: PagedEditor; layout: DocumentLayout; pkg: DocxPackage; context: DocxEditContext }> {
 	const opened = await openDocxPackage(bytesSource(bytes))
 
@@ -65,7 +69,12 @@ export async function pagedEditor(
 	const numberingName = pkg.part("numbering")
 	const numbering = numberingName === undefined ? undefined : parseNumbering(await pkg.xml(numberingName), store, styles)
 	const resolver = new PropertyResolver({ styles, numbering, theme: undefined, settings: styleSettings(model.settings) })
-	const context = await openDocxEditContext(pkg, model, { store, resolver, ...(styles === undefined ? {} : { styles }) })
+	const context = await openDocxEditContext(pkg, model, {
+		store,
+		resolver,
+		...(styles === undefined ? {} : { styles }),
+		...(format === undefined ? {} : { format })
+	})
 	const edits = new DocumentEdits(model)
 
 	// As the editor defines them: lists and styles commands add are laid out as a save writes them.
@@ -77,7 +86,8 @@ export async function pagedEditor(
 
 	const layout = layoutDocument(edits.model, resolver, FONTS, measurer, { store, sliceMs: Infinity, recordMaps: true, edits })
 
-	await layout.done
+	if (resting) layout.suspend()
+	else await layout.done
 
 	const editor = new PagedEditor({
 		session: new DocxEditorSession(context),
