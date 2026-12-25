@@ -1,13 +1,15 @@
-import { D } from "../reader"
+import { D, type DrawingReader } from "../reader"
 import { plainParagraph, readTextBody, type TextDefaults } from "../text"
 import type { TextParagraph } from "../displayList"
-import { ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type Rect } from "./builder"
-import { decodeXstring } from "../../xlsx/model/strings"
+import { ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, isWideChar, labelBody, type Rect } from "./builder"
+import { fitTitle } from "./chartTitle"
+import { cachedText } from "./data"
 import { dateSlot, type DateScale } from "./dateAxis"
 import { formatNumber } from "./format"
-import type { Axis, BuiltInUnit, TickMark } from "./model"
+import type { Axis, AxisSide, BuiltInUnit, TickMark } from "./model"
 import { mutedText } from "./palette"
 import { scaleFraction, scaleMinorTicks, scaleTicks, type Scale } from "./scale"
+import { paragraphsHeight, paragraphsWidth } from "./titleText"
 
 // An axis prepared for drawing: its scale or categories, labels and, once laid out, its pixel span.
 export interface AxisState {
@@ -34,6 +36,12 @@ export interface AxisState {
 	to: number
 	// The cross position (px on the other direction) where the axis line runs.
 	line: number
+	// The axis it crosses, whose crossing point places its line; undefined runs it along the plot's bottom or left.
+	crossed: AxisState | undefined
+	// The most room (px) a title or display unit label not running along the axis takes beside it.
+	titleRoom: number
+	// The top left corner (px) its title's own c:layout gives, once turned.
+	titleAt: { readonly x: number; readonly y: number } | undefined
 	used: boolean
 	// A category axis with a data table (c:dTable) under the plot: the table's height (px), shown in place of the
 	// tick labels; 0 when none.
@@ -58,9 +66,36 @@ export function axisState(axis: Axis, text: TextDefaults, rotation: number, auto
 		from: 0,
 		to: 0,
 		line: 0,
+		crossed: undefined,
+		titleRoom: Infinity,
+		titleAt: undefined,
 		used: false,
 		table: 0
 	}
+}
+
+// The sides of the plot an axis faces: `line` where its line points outward (tick marks, labels next to it), `labels`
+// where its tick labels and title go. They follow from the crossing, as some writers give every axis one c:axPos
+// (openpyxl's is "l"); c:axPos decides only for a crossing at a value, which can be anywhere in the plot. Low and high
+// labels go to that end of the crossed axis, whichever way it runs.
+export function axisSides(state: AxisState): { line: AxisSide; labels: AxisSide } {
+	const axis = state.axis
+	const near: AxisSide = state.horizontal ? "b" : "l"
+	const far: AxisSide = state.horizontal ? "t" : "r"
+	const reversed = state.crossed?.axis.reversed === true
+	let line: AxisSide = near
+
+	if (state.crossed !== undefined) {
+		if (axis.crosses === "autoZero" && axis.crossesAt !== undefined) line = axis.side === far ? far : near
+		else line = (axis.crosses === "max") !== reversed ? far : near
+	}
+
+	// A data table stands under the plot in place of the labels.
+	if (state.table > 0) return { line, labels: "b" }
+	if (axis.labelPosition === "low") return { line, labels: reversed ? far : near }
+	if (axis.labelPosition === "high") return { line, labels: reversed ? near : far }
+
+	return { line, labels: line }
 }
 
 export function setSpan(state: AxisState, inner: Rect): void {
@@ -203,7 +238,12 @@ export function crossingPosition(cross: AxisState, axis: Axis): number {
 		// On a date axis c:crossesAt is a date.
 		const slot = cross.dates === undefined ? axis.crossesAt - 1 : dateSlot(cross.dates, axis.crossesAt)
 
-		if (Number.isFinite(slot)) return categoryPosition(cross, slot)
+		if (Number.isFinite(slot)) {
+			// Between tick marks, the axis runs along the category's near edge, not through its middle.
+			return cross.between
+				? cross.from + Math.min(cross.count, Math.max(0, slot)) * categoryBand(cross)
+				: categoryPosition(cross, Math.min(Math.max(0, cross.count - 1), Math.max(0, slot)))
+		}
 	}
 
 	return cross.from
@@ -244,9 +284,20 @@ function hasDisplayUnitLabel(state: AxisState): boolean {
 	return state.scale !== undefined && state.axis.displayUnitLabel >= 0
 }
 
+// The paragraphs of a title's or label's rich text, those with no alignment written centred, as Office draws them.
+export function centredParagraphs(reader: DrawingReader, rich: number, paragraphs: readonly TextParagraph[]): TextParagraph[] {
+	const listAlign = reader.attr(reader.child(reader.child(rich, D.A, "lstStyle"), D.A, "lvl1pPr"), "algn")
+
+	if (listAlign !== undefined) return [...paragraphs]
+
+	const written = reader.children(rich, D.A, "p").map(p => reader.attr(reader.child(p, D.A, "pPr"), "algn") !== undefined)
+
+	return paragraphs.map((paragraph, k) => (written[k] === true ? paragraph : { ...paragraph, align: "ctr" as const }))
+}
+
 // The text of an axis title or display unit label: its rich text (paragraphs without an alignment centred), the
 // cached text of its reference, else `fallback`; with the rotation its rich text sets.
-function labelParagraphs(
+export function labelParagraphs(
 	builder: ChartBuilder,
 	node: number,
 	defaults: TextDefaults,
@@ -258,21 +309,75 @@ function labelParagraphs(
 
 	if (rich >= 0) {
 		const body = readTextBody(reader, builder.theme, rich, defaults)
-		const listAlign = reader.attr(reader.child(reader.child(rich, D.A, "lstStyle"), D.A, "lvl1pPr"), "algn")
-		const written = reader
-			.children(rich, D.A, "p")
-			.map(p => listAlign !== undefined || reader.attr(reader.child(p, D.A, "pPr"), "algn") !== undefined)
 
-		// A paragraph with no alignment written is centred, as Office draws it.
-		return {
-			paragraphs: body.paragraphs.map((paragraph, k) => (written[k] === true ? paragraph : { ...paragraph, align: "ctr" as const })),
-			rotation: builder.textRotation(rich)
-		}
+		return { paragraphs: centredParagraphs(reader, rich, body.paragraphs), rotation: builder.textRotation(rich) }
 	}
 
-	const text = decodeXstring(reader.text(reader.child(reader.child(reader.child(tx, D.C, "strRef"), D.C, "strCache"), D.C, "pt")))
+	const text = cachedText(reader, tx) ?? ""
 
 	return { paragraphs: [plainParagraph(text === "" ? fallback : text.trim(), defaults)], rotation: undefined }
+}
+
+// An axis title or display unit label, laid out: its box before it is turned about its centre.
+interface TitleText {
+	readonly paragraphs: TextParagraph[]
+	readonly rotation: number
+	readonly width: number
+	readonly height: number
+	// Whether its lines run along the axis.
+	readonly along: boolean
+	readonly wrap: boolean
+	// The room it takes beside the axis, once turned.
+	readonly across: number
+}
+
+// The width and height of a box turned about its centre.
+function turnedSize(rotation: number, width: number, height: number): [width: number, height: number] {
+	const radians = (rotation * Math.PI) / 180
+	const cos = Math.abs(Math.cos(radians))
+	const sin = Math.abs(Math.sin(radians))
+
+	return [cos * width + sin * height, sin * width + cos * height]
+}
+
+function titleText(builder: ChartBuilder, state: AxisState, node: number, defaults: TextDefaults, fallback: string): TitleText {
+	const { paragraphs, rotation: written } = labelParagraphs(builder, node, defaults, fallback)
+	// A rotation beyond a turn (rot="-60000000") is automatic.
+	const rotation = written === undefined || Math.abs(written) > 360 ? (state.horizontal ? 0 : -90) : written
+	const along = state.horizontal ? rotation === 0 : Math.abs(rotation) === 90
+	const height = paragraphsHeight(paragraphs, defaults.size)
+	const width = paragraphsWidth(paragraphs) + 4
+
+	if (along) return { paragraphs, rotation, width, height, along, wrap: false, across: height }
+
+	// Level text beside a vertical axis wraps to its room.
+	if (rotation === 0) {
+		const fit = fitTitle(paragraphs, defaults.size, 0, state.titleRoom, Infinity)
+
+		return { paragraphs, rotation, width: fit.width, height: fit.height, along, wrap: fit.body.wrap, across: fit.width }
+	}
+
+	const across = turnedSize(rotation, width, height)[state.horizontal ? 1 : 0]
+
+	return { paragraphs, rotation, width, height, along, wrap: false, across: Math.min(across, Math.max(height, state.titleRoom)) }
+}
+
+function axisTitle(builder: ChartBuilder, state: AxisState): TitleText {
+	const node = state.axis.title
+	const defaults = builder.textProps(builder.reader.child(node, D.C, "txPr"), { ...builder.text, bold: true })
+	const text = titleText(builder, state, node, defaults, builder.chartText.axisTitle)
+
+	if (state.titleAt === undefined) return text
+
+	// Placed by its own layout it does not stand beside the axis, which keeps no more room than for one running along it.
+	return { ...text, across: Math.min(text.across, paragraphsHeight(text.paragraphs, defaults.size)) }
+}
+
+function displayUnitLabel(builder: ChartBuilder, state: AxisState): TitleText {
+	const node = state.axis.displayUnitLabel
+	const defaults = builder.textProps(builder.reader.child(node, D.C, "txPr"), state.text)
+
+	return titleText(builder, state, node, defaults, displayUnitText(builder, state.axis))
 }
 
 const NARROW = new Set("ilIjtfr.,:;!|'`\"()[]{}/\\- 1")
@@ -281,7 +386,7 @@ const WIDE = new Set("mwMW@%")
 // A label's width (px) at `size` pt in a proportional sans face like Office's default Calibri, by character class
 // (narrow, wide, capital, other), closer than estimateWidth's monospaced guess: whether labels fit decides whether
 // they turn.
-function proportionalWidth(text: string, size: number): number {
+export function proportionalWidth(text: string, size: number): number {
 	let em = 0
 	let longest = 0
 
@@ -291,7 +396,7 @@ function proportionalWidth(text: string, size: number): number {
 			em = 0
 		} else if (NARROW.has(char)) em += 0.25
 		else if (WIDE.has(char)) em += 0.8
-		else if ((char.codePointAt(0) ?? 0) >= 0x2e80) em += 1
+		else if (isWideChar(char.codePointAt(0) ?? 0)) em += 1
 		else if (char >= "A" && char <= "Z") em += 0.6
 		else em += 0.5
 	}
@@ -303,7 +408,7 @@ function proportionalWidth(text: string, size: number): number {
 const MAX_WRAPPED_LINES = 3
 
 // `label` broken at spaces into lines no wider than `width` (px) where its words allow.
-function wrapLabel(label: string, size: number, width: number): string[] {
+export function wrapLabel(label: string, size: number, width: number): string[] {
 	const lines: string[] = []
 	let line = ""
 
@@ -321,36 +426,51 @@ function wrapLabel(label: string, size: number, width: number): string[] {
 	return lines
 }
 
-// Category labels across the bottom or top that do not fit their bands side by side, when the file leaves their
-// rotation automatic, are drawn as LibreOffice draws them (PowerPoint documents no rule): broken into lines at spaces
-// when every word fits its band, else turned 45° (counterclockwise, ending at their ticks); thinning follows only when
-// even turned they overlap. `length` is the axis length (px), estimated.
-export function autoRotateLabels(state: AxisState, length: number): void {
-	if (!state.autoRotate || !state.horizontal || state.scale !== undefined || state.axis.labelSkip > 0 || state.count <= 0) return
+// The lines written in `label`, each wrapped to `width`.
+function wrappedLines(label: string, size: number, width: number): string[] {
+	return label.split("\n").flatMap(line => wrapLabel(line, size, width))
+}
 
-	const band = ((length * slotsPerLabel(state)) / Math.max(1, state.between ? state.count : state.count - 1)) * 0.95
-	const size = state.text.size
+// How category labels across the bottom or top fit `band` (px) each, as LibreOffice draws them (PowerPoint documents no
+// rule): level when all fit, else broken into lines at spaces when every word fits (`wrap` is their width, `lines` the
+// most any takes), else turned 45° (counterclockwise, ending at their ticks).
+export function fitCategoryLabels(
+	labels: readonly string[],
+	size: number,
+	band: number
+): { wrap: number; rotation: number; lines: number } {
 	let widest = 0
 	let widestWord = 0
 	let lines = 1
 
-	for (const label of state.categories) widest = Math.max(widest, proportionalWidth(label, size))
+	for (const label of labels) {
+		widest = Math.max(widest, proportionalWidth(label, size))
+		lines = Math.max(lines, label.split("\n").length)
+	}
 
-	state.rotation = 0
-	state.wrap = 0
+	if (widest <= band) return { wrap: 0, rotation: 0, lines }
 
-	if (widest <= band) return
-
-	for (const label of state.categories) {
+	for (const label of labels) {
 		for (const word of label.split(" ")) widestWord = Math.max(widestWord, proportionalWidth(word, size))
 
 		if (widestWord > band) break
 
-		lines = Math.max(lines, wrapLabel(label, size, band).length)
+		lines = Math.max(lines, wrappedLines(label, size, band).length)
 	}
 
-	if (widestWord <= band && lines <= MAX_WRAPPED_LINES) state.wrap = band
-	else state.rotation = -45
+	return widestWord <= band && lines <= MAX_WRAPPED_LINES ? { wrap: band, rotation: 0, lines } : { wrap: 0, rotation: -45, lines: 1 }
+}
+
+// Fits a horizontal category axis's labels to their bands when the file leaves their rotation automatic; thinning
+// follows only when even turned they overlap. `length` is the axis length (px), estimated.
+export function autoRotateLabels(state: AxisState, length: number): void {
+	if (!state.autoRotate || !state.horizontal || state.scale !== undefined || state.axis.labelSkip > 0 || state.count <= 0) return
+
+	const band = ((length * slotsPerLabel(state)) / Math.max(1, state.between ? state.count : state.count - 1)) * 0.95
+	const fit = fitCategoryLabels(state.categories, state.text.size, band)
+
+	state.rotation = fit.rotation
+	state.wrap = fit.wrap
 }
 
 // A label's width as the axis lays it out: a proportional estimate where the axis fits crowded category labels
@@ -361,9 +481,9 @@ function labelWidth(state: AxisState, label: string): number {
 		: estimateWidth(label, state.text.size)
 }
 
-// The lines of a horizontal axis label: its wrapped lines, else itself.
+// The lines of an axis label: its own, wrapped where a horizontal axis wraps them.
 function labelLines(state: AxisState, label: string): string[] {
-	return state.wrap > 0 && state.horizontal && state.rotation === 0 ? wrapLabel(label, state.text.size, state.wrap) : [label]
+	return state.wrap > 0 && state.horizontal && state.rotation === 0 ? wrappedLines(label, state.text.size, state.wrap) : label.split("\n")
 }
 
 // Space the axis's labels and title take beside the plot (px), estimated.
@@ -394,10 +514,8 @@ export function axisExtent(builder: ChartBuilder, state: AxisState): number {
 		extent = (state.horizontal ? rotatedHeight : rotatedWidth) + 6
 	}
 
-	if (hasDisplayUnitLabel(state))
-		extent += estimateHeight(builder.textProps(builder.reader.child(axis.displayUnitLabel, D.C, "txPr"), state.text).size) + 4
-	if (axis.title >= 0)
-		extent += estimateHeight(builder.textProps(builder.reader.child(axis.title, D.C, "txPr"), { ...builder.text, bold: true }).size) + 4
+	if (hasDisplayUnitLabel(state)) extent += displayUnitLabel(builder, state).across + 4
+	if (axis.title >= 0) extent += axisTitle(builder, state).across + 4
 
 	return extent
 }
@@ -471,7 +589,8 @@ export function drawAxisLine(builder: ChartBuilder, state: AxisState): void {
 
 	if (stroke < 0) return
 
-	const outward = axis.side === "b" || axis.side === "r" ? 1 : -1
+	const side = axisSides(state).line
+	const outward = side === "b" || side === "r" ? 1 : -1
 	const tick = 4
 	const [low, high] = tickExtent(axis.majorTick, tick)
 	const [minorLow, minorHigh] = tickExtent(axis.minorTick, tick / 2)
@@ -509,22 +628,20 @@ export function drawAxisLabels(builder: ChartBuilder, state: AxisState, inner: R
 	if (!state.used || axis.deleted) return
 
 	const size = state.text.size
-	const tall = estimateHeight(size)
 	const gap = axis.majorTick === "out" || axis.majorTick === "cross" ? 6 : 3
+	const side = axisSides(state).labels
+	const before = side === "t" || side === "l"
 	let line = state.line
-
-	if (axis.labelPosition === "low") line = state.horizontal ? inner.y + inner.h : inner.x
-	if (axis.labelPosition === "high") line = state.horizontal ? inner.y : inner.x + inner.w
-
-	let before = axis.labelPosition === "high" ? axis.side === "b" || axis.side === "r" : axis.side === "t" || axis.side === "l"
 	let extent = 0
 
-	// A data table stands under the plot in place of the labels; the title goes below it.
-	if (state.table > 0) {
-		line = inner.y + inner.h
-		before = false
-		extent = state.table - gap - 4
-	} else if (axis.labelPosition !== "none") {
+	if (state.table > 0 || axis.labelPosition === "low" || axis.labelPosition === "high") {
+		if (state.horizontal) line = before ? inner.y : inner.y + inner.h
+		else line = before ? inner.x : inner.x + inner.w
+	}
+
+	// The title goes below a data table.
+	if (state.table > 0) extent = state.table - gap - 4
+	else if (axis.labelPosition !== "none") {
 		const labels = tickLabels(state, builder.date1904)
 		const positions =
 			state.scale === undefined
@@ -545,38 +662,43 @@ export function drawAxisLabels(builder: ChartBuilder, state: AxisState, inner: R
 			lineCount = Math.max(lineCount, labelLines(state, label).length)
 		}
 
+		const tallest = estimateHeight(size, lineCount)
+
 		// Category labels that would overlap are thinned, as Office does when it cannot rotate them.
 		// Never more than MAX_TICK_LABELS, whatever the skip says.
 		const radians = (Math.abs(state.rotation) * Math.PI) / 180
 		const cos = Math.abs(Math.cos(radians))
 		const sin = Math.abs(Math.sin(radians))
-		// Along a horizontal category axis, a label takes its width when level, and its line height over the sine
+		// Along a horizontal category axis, a label takes its width when level, and its lines' height over the sine
 		// when turned.
-		const across = state.rotation === 0 ? widest : sin > 1e-6 ? tall / sin : widest
+		const across = state.rotation === 0 ? widest : sin > 1e-6 ? tallest / sin : widest
+		// Up a vertical one, its height, with no space between lines: labels that just fit are all kept.
+		const em = size * PX_PER_PT * lineCount
+		const upward = Math.min(cos > 1e-6 ? em / cos : Infinity, sin * widest + cos * em)
 		const skip = Math.max(
 			Math.ceil(labels.length / MAX_TICK_LABELS),
 			axis.labelSkip > 0
 				? axis.labelSkip
-				: state.scale === undefined && state.horizontal
-					? Math.max(1, Math.ceil(across / Math.max(1, band * 0.95)))
-					: 1
+				: state.scale !== undefined
+					? 1
+					: Math.max(1, Math.ceil(state.horizontal ? across / Math.max(1, band * 0.95) : upward / Math.max(1e-6, band)))
 		)
 
 		labels.forEach((label, index) => {
 			if (label === "" || index % skip !== 0) return
 
 			const position = positions[index] ?? 0
+			const rows = labelLines(state, label)
+			const tall = estimateHeight(size, rows.length)
 			const width = Math.max(band, estimateWidth(label, size) + 4)
-			const paragraph = plainParagraph(label, state.text, state.horizontal ? "ctr" : before ? "r" : "l")
+			const paragraph = plainParagraph(label, state.text, state.horizontal || state.rotation !== 0 ? "ctr" : before ? "r" : "l")
 
 			if (state.horizontal && state.rotation === 0) {
-				const rows = labelLines(state, label)
-				const height = estimateHeight(size, rows.length)
-				const y = before ? line - gap - height : line + gap
+				const y = before ? line - gap - tall : line + gap
 
 				builder.label(
 					rows.map(row => plainParagraph(row, state.text, "ctr")),
-					{ x: position - width / 2, y, w: width, h: height },
+					{ x: position - width / 2, y, w: width, h: tall },
 					labelBody(before ? "b" : "t", 0),
 					axis.node
 				)
@@ -597,18 +719,20 @@ export function drawAxisLabels(builder: ChartBuilder, state: AxisState, inner: R
 				)
 			} else {
 				const labelWidth = estimateWidth(label, size) + 4
-				const x = before ? line - gap - labelWidth : line + gap
+				// The box is turned about its centre: half its turned width away from the gap.
+				const reach = (cos * labelWidth + sin * tall) / 2
+				const cx = before ? line - gap - reach : line + gap + reach
 
 				builder.label(
 					[paragraph],
-					{ x, y: position - tall / 2, w: labelWidth, h: tall },
+					{ x: cx - labelWidth / 2, y: position - tall / 2, w: labelWidth, h: tall },
 					labelBody("ctr", state.rotation),
 					axis.node
 				)
 			}
 		})
 
-		extent = state.horizontal ? sin * widest + cos * estimateHeight(size, lineCount) : widest + 4
+		extent = state.horizontal ? sin * widest + cos * tallest : cos * (widest + 4) + sin * tallest
 	}
 
 	let offset = gap + extent + 4
@@ -617,35 +741,43 @@ export function drawAxisLabels(builder: ChartBuilder, state: AxisState, inner: R
 	if (axis.title >= 0) drawAxisTitle(builder, state, line, before, offset)
 }
 
+// Draws an axis title or display unit label `offset` px out from the axis line, centred at `middle` along the axis in a
+// box `width` px wide.
+function drawTitleText(
+	builder: ChartBuilder,
+	state: AxisState,
+	text: TitleText,
+	line: number,
+	before: boolean,
+	offset: number,
+	middle: number,
+	width: number,
+	node: number
+): void {
+	const outward = line + (before ? -1 : 1) * (offset + text.across / 2)
+	const x = state.horizontal ? middle : outward
+	const y = state.horizontal ? outward : middle
+	const body = labelBody(state.horizontal && text.along ? (before ? "b" : "t") : "ctr", text.rotation)
+
+	builder.label(
+		text.paragraphs,
+		{ x: x - width / 2, y: y - text.height / 2, w: width, h: text.height },
+		text.wrap ? { ...body, wrap: true } : body,
+		node
+	)
+}
+
 // The display unit label beyond the tick labels at the axis's far end (the top of a vertical axis, turned with it;
 // the right of a horizontal one); returns the room it takes away from the axis.
 function drawDisplayUnitLabel(builder: ChartBuilder, state: AxisState, line: number, before: boolean, offset: number): number {
-	const node = state.axis.displayUnitLabel
-	const defaults = builder.textProps(builder.reader.child(node, D.C, "txPr"), state.text)
-	const { paragraphs, rotation } = labelParagraphs(builder, node, defaults, displayUnitText(builder, state.axis))
-	const tall = estimateHeight(defaults.size)
-	const length = Math.min(
-		Math.abs(state.to - state.from),
-		Math.max(0, ...paragraphs.map(paragraph => estimateWidth(paragraph.runs.map(run => run.text).join(""), defaults.size))) + 4
-	)
+	const text = displayUnitLabel(builder, state)
+	const width = text.along ? Math.min(Math.abs(state.to - state.from), text.width) : text.width
+	const [w, h] = turnedSize(text.rotation, width, text.height)
+	const middle = state.horizontal ? Math.max(state.from, state.to) - w / 2 : Math.min(state.from, state.to) + h / 2
 
-	if (state.horizontal) {
-		const y = before ? line - offset - tall : line + offset
+	drawTitleText(builder, state, text, line, before, offset, middle, width, state.axis.displayUnitLabel)
 
-		builder.label(
-			paragraphs,
-			{ x: Math.max(state.from, state.to) - length, y, w: length, h: tall },
-			labelBody(before ? "b" : "t", rotation ?? 0),
-			node
-		)
-	} else {
-		const x = before ? line - offset - tall / 2 : line + offset + tall / 2
-		const y = Math.min(state.from, state.to) + length / 2
-
-		builder.label(paragraphs, { x: x - length / 2, y: y - tall / 2, w: length, h: tall }, labelBody("ctr", rotation ?? -90), node)
-	}
-
-	return tall + 4
+	return text.across + 4
 }
 
 // A radar chart's display unit label: left of its value labels (`labelWidth` px wide, ending 4px left of the
@@ -664,25 +796,27 @@ export function drawRadarUnitLabel(
 }
 
 function drawAxisTitle(builder: ChartBuilder, state: AxisState, line: number, before: boolean, offset: number): void {
-	const axis = state.axis
-	const reader = builder.reader
-	const defaults = builder.textProps(reader.child(axis.title, D.C, "txPr"), { ...builder.text, bold: true })
-	const tall = estimateHeight(defaults.size)
-	const text = labelParagraphs(builder, axis.title, defaults, builder.chartText.axisTitle)
-	const paragraphs = text.paragraphs
-	const rotation = text.rotation ?? (state.horizontal ? 0 : -90)
+	const text = axisTitle(builder, state)
+	const at = state.titleAt
 
-	const middle = (state.from + state.to) / 2
-	const length = Math.abs(state.to - state.from)
+	if (at === undefined) {
+		const width = text.along ? Math.abs(state.to - state.from) : text.width
 
-	if (state.horizontal) {
-		const y = before ? line - offset - tall : line + offset
+		drawTitleText(builder, state, text, line, before, offset, (state.from + state.to) / 2, width, state.axis.title)
 
-		builder.label(paragraphs, { x: middle - length / 2, y, w: length, h: tall }, labelBody(before ? "b" : "t", rotation), axis.title)
-	} else {
-		// A rotated title: the box is the unrotated text box centred where the title goes.
-		const x = before ? line - offset - tall / 2 : line + offset + tall / 2
-
-		builder.label(paragraphs, { x: x - length / 2, y: middle - tall / 2, w: length, h: tall }, labelBody("ctr", rotation), axis.title)
+		return
 	}
+
+	const { rotation, width, height } = text
+	const [w, h] = turnedSize(rotation, width, height)
+	const single = !text.wrap && text.paragraphs.length === 1 && text.paragraphs[0]?.runs.some(run => run.lineBreak) !== true
+	// The box's width is an estimate: a line starts, or turned counterclockwise ends, at the corner the file gives.
+	const align = single && Math.abs(rotation) <= 90 ? (rotation < 0 ? "r" : "l") : undefined
+
+	builder.label(
+		align === undefined ? text.paragraphs : text.paragraphs.map(paragraph => ({ ...paragraph, align })),
+		{ x: at.x + (w - width) / 2, y: at.y + (h - height) / 2, w: width, h: height },
+		{ ...labelBody("ctr", rotation), wrap: text.wrap },
+		state.axis.title
+	)
 }
