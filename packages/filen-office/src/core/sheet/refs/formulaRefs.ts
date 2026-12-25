@@ -277,7 +277,7 @@ function namesPattern(names: Iterable<string>): string {
 
 // A call to one of `names`, in any case, with or without the prefixes a file stores (_xlfn._xlws.FILTER(), and not the end
 // of a longer name (MyFilter()).
-function callPattern(names: Iterable<string>): RegExp {
+export function callPattern(names: Iterable<string>): RegExp {
 	return new RegExp(`(?<![\\w.])(?:_xlfn\\.)?(?:_xlws\\.)?(?:${namesPattern(names)})\\(`, "i")
 }
 
@@ -3371,7 +3371,7 @@ function engineCanParse(formula: string): boolean {
 // Functions Excel evaluates over whole arrays even in an ordinary formula; the engine, calculating
 // ordinary formulas as Excel does (a range in a single-value place meets the formula's row or column),
 // is told so with ARRAYFORMULA.
-const ARRAY_ARGUMENTS = new Set(["SUMPRODUCT", "SUMX2MY2", "SUMX2PY2", "SUMXMY2", "MDETERM"])
+export const ARRAY_ARGUMENTS: ReadonlySet<string> = new Set(["SUMPRODUCT", "SUMX2MY2", "SUMX2PY2", "SUMXMY2", "MDETERM"])
 
 // Functions returning an array. Excel reads an ordinary formula holding one as taking the array's first
 // value; the engine would spill it over the cells below and beside instead.

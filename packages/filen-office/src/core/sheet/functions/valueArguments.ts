@@ -90,7 +90,7 @@ const ENGINE =
 // formula too, at any depth. LibreOffice's table classes them ForceArray or, for AGGREGATE, FREQUENCY and LOOKUP,
 // ReferenceOrForceArray; the renamed ones as their old names, GROWTH and TREND as LOGEST and LINEST. It does not class
 // CHISQ.TEST and CHITEST, read as F.TEST is.
-const ARRAY_FUNCTIONS: ReadonlySet<string> = new Set(
+export const ARRAY_FUNCTIONS: ReadonlySet<string> = new Set(
 	(
 		"AGGREGATE CHISQ.TEST CHITEST CORREL COVAR COVARIANCE.P COVARIANCE.S F.TEST FORECAST FORECAST.LINEAR " +
 		"FREQUENCY FTEST GROWTH INTERCEPT LINEST LOGEST LOOKUP MDETERM MINVERSE MMULT MODE MODE.MULT MODE.SNGL " +
