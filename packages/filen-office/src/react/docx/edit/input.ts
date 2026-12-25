@@ -1,10 +1,12 @@
-import { Mark, type Node } from "prosemirror-model"
+import { Mark, type Node, type ResolvedPos } from "prosemirror-model"
 import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import type { EditorView } from "prosemirror-view"
 import { RUN_FORMATTING, docxSchema } from "../../../core/docx/edit/index"
 import { joinBackward, joinForward } from "../../../core/docx/paged/index"
+import type { FormatResolver } from "../../../core/docx/edit/formats"
 import { insidePair } from "../../../core/docx/edit/invariants/codePoints"
 import { autoLink } from "../../../core/docx/edit/handlers/insert"
+import { ZERO_WIDTH_ATOMS } from "../../../core/docx/edit/schema"
 import type { DocxEditorSession } from "../../../core/docx/edit/session"
 
 // Edits over a selection, and word and line deletions, made as transactions on the document. Left to the
@@ -23,6 +25,25 @@ const WORD_AND_LINE_DELETES: ReadonlySet<string> = new Set([
 ])
 
 const CHARACTER_DELETES: ReadonlySet<string> = new Set(["deleteContent", "deleteContentBackward", "deleteContentForward"])
+
+// The caret moved over what does not show beside it (markers, comment references), towards `dir`: Backspace and
+// Delete take what is there for the reader, not a marker (which comes back, and the key would do nothing). Null
+// where nothing of the kind is.
+export function caretPastMarkers(state: EditorState, dir: 1 | -1): Transaction | null {
+	const { selection } = state
+	const beside = ($pos: ResolvedPos): Node | null => ($pos.textOffset > 0 ? null : dir > 0 ? $pos.nodeAfter : $pos.nodeBefore)
+	let $pos = selection.$from
+	let node = beside($pos)
+
+	if (!selection.empty || !$pos.parent.isTextblock) return null
+
+	while (node !== null && ZERO_WIDTH_ATOMS.has(node.type)) {
+		$pos = state.doc.resolve($pos.pos + dir * node.nodeSize)
+		node = beside($pos)
+	}
+
+	return $pos.pos === selection.from ? null : state.tr.setSelection(TextSelection.create(state.doc, $pos.pos))
+}
 
 // Backspace or Delete with a selection: the selection goes.
 export function deleteSelectionKey(state: EditorState): Transaction | null {
@@ -119,12 +140,13 @@ function insertedText(event: InputEvent): string {
 // The transaction a beforeinput makes on `state` (the document's state, whose positions the view's are), or
 // undefined to leave it to the browser: typing with no selection and single-character deletions at a caret,
 // which stay inside one text node. Typing at a caret whose `typingMarks` (DocxEditorSession.typingMarks) differ
-// from the caret's own is a transaction too, with those marks.
+// from the caret's own is a transaction too, with those marks. `formats`: the session's, for paragraphs joined.
 export function inputTransaction(
 	view: EditorView,
 	state: EditorState,
 	event: InputEvent,
-	typingMarks?: (state: EditorState) => readonly Mark[] | undefined
+	typingMarks?: (state: EditorState) => readonly Mark[] | undefined,
+	formats?: FormatResolver
 ): Transaction | undefined {
 	if (view.composing || event.isComposing) return undefined
 
@@ -154,14 +176,19 @@ export function inputTransaction(
 
 	const range = targetRange(view, event, state.doc)
 
-	return range === undefined ? undefined : withinParagraph(state, type, range)
+	return range === undefined ? undefined : withinParagraph(state, type, range, formats)
 }
 
 // A word or line deletion of [from, to] kept in the caret's paragraph, as Word and the platforms delete: a range
 // a browser computed past the paragraph's edge (Chromium's Ctrl+K on macOS runs on into the next paragraph) stops
 // there. At the edge it deletes towards, the paragraphs join, as Backspace and Delete join them (nothing where
 // they do not join: the browser's deletion would cut across the structure).
-function withinParagraph(state: EditorState, type: string, range: { readonly from: number; readonly to: number }): Transaction {
+function withinParagraph(
+	state: EditorState,
+	type: string,
+	range: { readonly from: number; readonly to: number },
+	formats: FormatResolver | undefined
+): Transaction {
 	const $caret = state.selection.$from
 
 	if (!$caret.parent.isTextblock) return state.tr.delete(range.from, range.to).scrollIntoView()
@@ -172,7 +199,7 @@ function withinParagraph(state: EditorState, type: string, range: { readonly fro
 	const backward = type.endsWith("Backward")
 
 	if ((forward && $caret.pos === end) || (backward && $caret.pos === start)) {
-		const joined = forward ? joinForward(state) : joinBackward(state)
+		const joined = forward ? joinForward(state, formats) : joinBackward(state, formats)
 
 		return joined === null || joined === false ? state.tr : joined
 	}

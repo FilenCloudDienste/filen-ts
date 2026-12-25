@@ -14,6 +14,8 @@ import { docxSchema, type DocxEditorSession, type MarkerList } from "../../../co
 import type { PagedEditor } from "../../../core/docx/paged/index"
 import { COMMENT_MOVE_META, freshSlice, freshSliceKeeping } from "../../../core/docx/edit/invariants/index"
 import { sourceCopies } from "../../../core/docx/edit/session"
+import { keepCopiedMedia } from "../../../core/docx/objects/edit"
+import { PastedDrawings } from "../../../core/docx/stories/storyCopy"
 import { RevisionView, revisionHidden } from "../../../core/docx/model/kinds"
 import { shownFieldText } from "../../../core/docx/layout/fields"
 import { originalViewCopy } from "../../../core/docx/math/edit"
@@ -613,6 +615,9 @@ export function pasteTransaction(tr: Transaction, slice: Slice): Transaction | n
 // `tr` pasting `slice` (this editor's copy, whole) over its selection, its last paragraph running on as
 // keepingTail makes it and the paragraph marks at the selection's ends kept (pastingBlocks).
 export function pasteCopyTransaction(tr: Transaction, slice: Slice): Transaction {
+	// What a selected atom copies: content of a line.
+	if (slice.content.firstChild?.isInline === true) return tr.replaceSelection(slice)
+
 	const rest = pastingBlocks(tr, unwrapped(slice))
 
 	return rest === null ? tr : tr.replaceSelection(keepingMark(keepingTail(rest, tr.selection.$to), tr.selection.$to))
@@ -1879,7 +1884,7 @@ export function clipboardMemory(editor: PagedEditor): ClipboardMemory {
 	let memory = MEMORIES.get(editor)
 
 	if (memory === undefined) {
-		memory = new ClipboardMemory()
+		memory = new ClipboardMemory(editor)
 		MEMORIES.set(editor, memory)
 	}
 
@@ -1900,8 +1905,9 @@ interface Copied {
 	readonly doc: Node
 	readonly from: number
 	readonly to: number
-	// A cut that took out comment anchors: what it took, whole, and the comments' ids, until pasted back once.
-	moved?: { readonly slice: Slice; readonly ids: readonly string[] } | undefined
+	// A cut that took out comment anchors: what it took, whole, and the comments' ids, until pasted back once;
+	// `deleted`: how many comments had been deleted by then (DocxComments.deleted).
+	moved?: { readonly slice: Slice; readonly ids: readonly string[]; readonly deleted: number } | undefined
 }
 
 function sameText(a: string, b: string): boolean {
@@ -1910,12 +1916,19 @@ function sameText(a: string, b: string): boolean {
 
 // What the editor's views last copied or cut, as content of the document: pasted back (the clipboard still holds
 // what it wrote) it goes in whole, as Word and Writer paste inside a document (tables, styles, fonts, colours,
-// links, equations), as new content. A cut's comments move with it the first time (as in Word).
+// links, equations, pictures), as new content. A cut's comments move with it the first time (as in Word).
 export class ClipboardMemory {
+	private readonly editor: PagedEditor
 	private copied: Copied | undefined
 	private copies = 0
 
+	constructor(editor: PagedEditor) {
+		this.editor = editor
+	}
+
 	forget(): void {
+		if (this.copied !== undefined) keepCopiedMedia(this.copied.session.context, undefined)
+
 		this.copied = undefined
 	}
 
@@ -1929,6 +1942,7 @@ export class ClipboardMemory {
 		if (token !== undefined) first?.setAttribute(PASTE_COPY, token)
 
 		this.copied = { session, text, token, slice, doc: session.state.doc, from, to }
+		keepCopiedMedia(session.context, slice.content)
 	}
 
 	// `session`'s selection is about to be cut: kept (remembered unless it is the one copied last, `text` is what
@@ -1943,19 +1957,20 @@ export class ClipboardMemory {
 
 			copied = { session, text: text(slice), token: undefined, slice, doc: state.doc, from, to }
 			this.copied = copied
+			keepCopiedMedia(session.context, slice.content)
 		}
 
 		const whole = state.selection.content()
 		const ids = commentIds(whole.content)
 
-		copied.moved = ids.length === 0 ? undefined : { slice: whole, ids }
+		copied.moved = ids.length === 0 ? undefined : { slice: whole, ids, deleted: docxComments(this.editor).deleted.length }
 	}
 
 	// The last copy or cut pasted into `target`'s selection, when `content` is what it wrote: its text, and its
 	// HTML holds its mark (HTML of anything else is that content's). A cut's comments move when they are anchored
 	// nowhere now (the cut took them out, untracked, and no paste put them back), into any story (as in Word), the
 	// first time only. Undefined for anything else (it pastes as usual).
-	take(editor: PagedEditor, target: DocxEditorSession, content: PastedContent): Transaction | undefined {
+	take(editor: PagedEditor, target: DocxEditorSession, content: PastedContent): TakenCopy | undefined {
 		const copied = this.copied
 		const { html, text } = content
 
@@ -1967,16 +1982,20 @@ export class ClipboardMemory {
 		const origin = copied.session.story.part.index
 		const into = target.story.part.index
 		const notes = target.story.story.kind === "body"
+		const drawings = new PastedDrawings(editor.sessions, copied.session, target)
 
 		copied.moved = undefined
 
 		if (moved !== undefined) {
 			const comments = docxComments(editor)
+			const deleted = new Set(comments.deleted.slice(moved.deleted))
 
-			if (!moved.ids.some(id => comments.comment(id) !== undefined)) {
-				// Into another part, the cut's source identities are not that part's: new content, the anchors kept.
+			// A comment deleted since, or a drawing of the cut that stands again: the cut was undone, and is pasted as
+			// a copy.
+			if (!moved.ids.some(id => comments.comment(id) !== undefined || deleted.has(id)) && !drawings.stands(moved.slice.content)) {
+				// Into another story, the cut's source identities are not that story's: new content, the anchors kept.
 				const slice =
-					into === origin
+					target === copied.session
 						? moved.slice
 						: freshSliceKeeping(
 								moved.slice,
@@ -1988,20 +2007,46 @@ export class ClipboardMemory {
 								sourceCopies(copied.session.context),
 								origin,
 								into,
-								notes
+								notes,
+								drawings.keep
 							)
 
-				return pasteCopyTransaction(target.state.tr, slice)
-					.scrollIntoView()
-					.setMeta("uiEvent", "paste")
-					.setMeta(COMMENT_MOVE_META, moved.ids)
+				return {
+					tr: pasteCopyTransaction(target.state.tr, slice)
+						.scrollIntoView()
+						.setMeta("uiEvent", "paste")
+						.setMeta(COMMENT_MOVE_META, moved.ids),
+					leftOut: drawings.leftOut
+				}
 			}
 		}
 
-		return pasteCopyTransaction(target.state.tr, freshSlice(copied.slice, sourceCopies(copied.session.context), origin, into, notes))
-			.scrollIntoView()
-			.setMeta("uiEvent", "paste")
+		const slice = freshSlice(copied.slice, sourceCopies(copied.session.context), origin, into, notes, drawings.keep)
+
+		// Nothing else copied: the selection stays as it is.
+		if (drawings.leftOut && !holdsContent(slice.content)) return { tr: undefined, leftOut: true }
+
+		return { tr: pasteCopyTransaction(target.state.tr, slice).scrollIntoView().setMeta("uiEvent", "paste"), leftOut: drawings.leftOut }
 	}
+}
+
+// The last copy or cut pasted: undefined when nothing of it can go in; `leftOut`: a drawing it holds could not.
+export interface TakenCopy {
+	readonly tr: Transaction | undefined
+	readonly leftOut: boolean
+}
+
+// Whether a slice's content holds anything in a line, or a table.
+function holdsContent(content: Fragment): boolean {
+	let found = false
+
+	content.descendants(node => {
+		found ||= node.isInline || node.type === nodes.table
+
+		return !found
+	})
+
+	return found
 }
 
 function randomToken(): string {

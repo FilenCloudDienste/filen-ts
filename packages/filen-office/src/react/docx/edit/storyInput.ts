@@ -2,6 +2,7 @@ import type { Mark, Slice } from "prosemirror-model"
 import { Plugin, type EditorState, type Transaction } from "prosemirror-state"
 import type { DirectEditorProps, EditorView } from "prosemirror-view"
 import type { DocxEditorSession } from "../../../core/docx/edit/index"
+import { protectionViolation } from "../../../core/docx/edit/protection"
 import { joinBackward, joinForward, lineBreak, selectAll, splitParagraph, type PagedEditor } from "../../../core/docx/paged/index"
 import { docxNotes } from "../../../core/docx/stories/notes"
 import { deletesBreakAtCaret } from "../../../core/docx/stories/sections"
@@ -21,6 +22,7 @@ import {
 } from "./clipboard"
 import {
 	autoLinked,
+	caretPastMarkers,
 	composedFormatting,
 	deleteBeforeComposition,
 	deleteSelectionKey,
@@ -370,15 +372,27 @@ export class StoryInput {
 		return false
 	}
 
-	// Pastes the last copy or cut whole (ClipboardMemory.take); false for anything else.
+	// Pastes the last copy or cut whole (ClipboardMemory.take); false for anything else. A drawing that cannot go in
+	// is reported as an edit the session refuses.
 	pasteCopied(content: PastedContent): boolean {
 		const host = this.host
 
 		if (host.readOnly()) return false
 
-		const tr = host.clipboard.take(host.editor, host.session(), content)
+		const session = host.session()
+		const taken = host.clipboard.take(host.editor, session, content)
 
-		return tr === undefined ? false : this.run(tr)
+		if (taken === undefined) return false
+
+		const before = session.state.doc
+
+		if (taken.tr !== undefined) this.run(taken.tr)
+		// The session refuses this transaction, as any that sets the document's own attributes: its refusal listeners
+		// hear of what was left out. (Those of a paste refused whole have heard.)
+		if (taken.leftOut && (taken.tr === undefined || session.state.doc !== before))
+			session.dispatch(session.state.tr.setDocAttribute("end", session.state.doc.attrs["end"]))
+
+		return true
 	}
 
 	selectAll(): boolean {
@@ -423,15 +437,19 @@ export class StoryInput {
 			// At a paragraph's edge any deletion (a character, a word, to the line's start) joins paragraphs.
 			case "Backspace":
 				if (readOnly) return false
+
+				this.passMarkers(-1)
+
 				// After a section break: the break goes (the sections merge), as Word deletes it.
 				if (sectionBreaks && deletesBreakBefore(editor)) return true
-
-				host.readSelection()
 
 				return this.run(deleteSelectionKey(session.state) ?? joinBackward(session.state, session.formats))
 			case "Delete":
 				// Shift+Delete cuts.
 				if (readOnly || extend) return false
+
+				this.passMarkers(1)
+
 				// Before a section break: the break goes (the sections merge), as Word deletes it.
 				if (sectionBreaks && deletesBreakAtCaret(editor)) {
 					void editor.execute({ type: "section.deleteBreak" })
@@ -439,9 +457,7 @@ export class StoryInput {
 					return true
 				}
 
-				host.readSelection()
-
-				return this.run(deleteSelectionKey(session.state) ?? joinForward(session.state))
+				return this.run(deleteSelectionKey(session.state) ?? joinForward(session.state, session.formats))
 			case "Escape":
 				// The format painter goes first.
 				if (editor.painter !== undefined) {
@@ -456,6 +472,19 @@ export class StoryInput {
 		if (mod && !event.altKey && !extend && event.key.toLowerCase() === "a") return this.selectAll()
 
 		return undefined
+	}
+
+	// Backspace and Delete (`dir`) act past the markers beside the caret, unless the document's protection refuses
+	// typing there: the caret stays in the range or control it is in.
+	private passMarkers(dir: 1 | -1): void {
+		this.host.readSelection()
+
+		const session = this.host.session()
+		const tr = caretPastMarkers(session.state, dir)
+
+		if (tr === null || protectionViolation(session.state.tr.insertText(" ", tr.selection.from), session) !== undefined) return
+
+		this.run(tr)
 	}
 
 	// beforeinput historyUndo / historyRedo: the editor undoes or redoes in its order across stories (the
@@ -496,7 +525,7 @@ export class StoryInput {
 		host.readSelection()
 
 		const session = host.session()
-		const tr = inputTransaction(view, session.state, event, state => session.typingMarks(state))
+		const tr = inputTransaction(view, session.state, event, state => session.typingMarks(state), session.formats)
 		const linking = spaceEndsAddress(view, session, event)
 		const typed = tr ?? (linking ? spaceTransaction(session) : undefined)
 

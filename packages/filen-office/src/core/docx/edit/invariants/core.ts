@@ -78,6 +78,18 @@ export function markTyping(tr: Transaction): Transaction {
 	return tr
 }
 
+// Commands' transactions that split a paragraph, both halves' marks set as review/track.ts splitParagraphMark gives
+// them, and bring no text into it.
+const markedSplits = new WeakSet<Transaction>()
+
+export function markSplit(tr: Transaction): void {
+	markedSplits.add(tr)
+}
+
+export function splitsWithMarks(tr: Transaction): boolean {
+	return markedSplits.has(tr)
+}
+
 // Steps that only rebuild blocks with tracking marks and records (a large tracked marking without format
 // records, review/track.ts): they bring no content, field, control or formatting the blocks had not.
 const remarkings = new WeakSet<Step>()
@@ -678,6 +690,8 @@ interface KeptMarkers {
 	// Note references stay, as references to the same notes (a story that can hold them, whose editor makes a
 	// pasted copy a note of its own: see InvariantOptions.notes).
 	readonly notes?: boolean
+	// The drawing a copy keeps for one (null: it is left out).
+	readonly drawing?: (node: Node) => Node | null
 }
 
 // The part `node` (or mark) was built from: recorded, else the one the copy says.
@@ -709,14 +723,20 @@ function freshNode(node: Node, keep?: KeptMarkers): Node | null {
 	if (node.isText) return node.mark(freshMarks(node.marks, keep?.fits, controlCopy(keep)))
 
 	if (type === nodes.note_ref && keep?.notes === true && node.attrs["id"] !== null)
-		return type.create({ ...node.attrs, src: NO_SOURCE }, null, freshMarks(node.marks, keep.fits))
+		return type.create({ ...node.attrs, src: NO_SOURCE }, null, freshMarks(node.marks, keep.fits, controlCopy(keep)))
+
+	const drawing = type === nodes.drawing ? (keep?.drawing?.(node) ?? null) : null
+
+	if (drawing !== null) return drawing.mark(freshMarks(node.marks, keep?.fits, controlCopy(keep)))
 
 	if (BYTES_ONLY.has(type.name)) {
 		if (held !== undefined) {
 			const survivors = survivorsOf(node)
 
 			if ((type === nodes.marker || type === nodes.comment_ref) && survivors.every(marker => held.keys.has(markerKey(marker))))
-				return held.renew === true ? type.create({ ...node.attrs, src: NO_SOURCE }, null, freshMarks(node.marks, held.fits)) : node
+				return held.renew === true
+					? type.create({ ...node.attrs, src: NO_SOURCE }, null, freshMarks(node.marks, held.fits, controlCopy(held)))
+					: node
 
 			for (const marker of survivors) if (held.keys.has(markerKey(marker))) held.orphans.push(marker)
 		}
@@ -981,8 +1001,15 @@ function foreignGroup(node: Node, part: number | undefined): boolean {
 // and revision, content-control and wrapper marks are removed. Formatting (run bases, properties) stays.
 // `copies` (with `origin`, the part the content was built from, and `target`, the one it goes into) keeps what
 // only the source's part holds.
-// `notes`: note references stay (see KeptMarkers.notes).
-export function freshSlice(slice: Slice, copies?: SourceCopies, origin?: number, target?: number, notes?: boolean): Slice {
+// `notes`: note references stay (see KeptMarkers.notes). `drawing`: the drawings that stay (see KeptMarkers.drawing).
+export function freshSlice(
+	slice: Slice,
+	copies?: SourceCopies,
+	origin?: number,
+	target?: number,
+	notes?: boolean,
+	drawing?: (node: Node) => Node | null
+): Slice {
 	return inTableContext(
 		new Slice(
 			freshContent(
@@ -996,7 +1023,8 @@ export function freshSlice(slice: Slice, copies?: SourceCopies, origin?: number,
 							copies,
 							...(origin === undefined ? {} : { origin }),
 							...(target === undefined ? {} : { target }),
-							...(notes === true ? { notes } : {})
+							...(notes === true ? { notes } : {}),
+							...(drawing === undefined ? {} : { drawing })
 						}
 			),
 			slice.openStart,
@@ -1030,7 +1058,8 @@ export function freshSliceKeeping(
 	copies?: SourceCopies,
 	origin?: number,
 	target?: number,
-	notes?: boolean
+	notes?: boolean,
+	drawing?: (node: Node) => Node | null
 ): Slice {
 	return inTableContext(
 		new Slice(
@@ -1041,7 +1070,8 @@ export function freshSliceKeeping(
 				...(copies === undefined ? {} : { copies }),
 				...(origin === undefined ? {} : { origin }),
 				...(target === undefined ? {} : { target }),
-				...(notes === true ? { notes } : {})
+				...(notes === true ? { notes } : {}),
+				...(drawing === undefined ? {} : { drawing })
 			}),
 			slice.openStart,
 			slice.openEnd
@@ -1362,6 +1392,8 @@ export function invariantViolation(tr: Transaction): string | undefined {
 		if (violation !== undefined) return violation
 	}
 
+	if (splitsWithMarks(tr)) return undefined
+
 	// Nothing may be inserted strictly inside deleted (or moved-away) text: it is read-only. What stands between two
 	// pieces of it may be replaced (within a paragraph: a paragraph mark between them may be deleted with them).
 	for (let index = 0; index < tr.steps.length; index++) {
@@ -1491,6 +1523,21 @@ function keysIn(node: Node, keys: Set<string>): void {
 			if (Array.isArray(list)) for (const marker of list as MarkerList) keys.add(markerKey(marker))
 		}
 	}
+}
+
+// The keys (markerKey) of every marker a story's document holds.
+export function markerKeysOf(doc: Node): ReadonlySet<string> {
+	const keys = new Set<string>()
+
+	for (const marker of doc.attrs["end"] as MarkerList) keys.add(markerKey(marker))
+
+	doc.descendants(node => {
+		keysIn(node, keys)
+
+		return !node.isLeaf
+	})
+
+	return keys
 }
 
 function markersOf(node: Node, names: readonly string[], out: Map<string, MarkerAttrs>): void {
@@ -2007,6 +2054,8 @@ interface DuplicateFix {
 	readonly fresh: boolean
 	readonly shallow?: boolean
 	readonly drop: ReadonlySet<string>
+	// Markers the node is written with (a text box's bookmarks) that also stand elsewhere: those others go.
+	readonly held?: MarkerList
 	// Content of another part: what stays is made new (no source item) and keeps a run base only where it fits.
 	readonly renew?: boolean
 }
@@ -2181,10 +2230,43 @@ function duplicateFixes(
 			}
 
 			fixes.push({ pos, fresh: true, drop: new Set(), keep, renew })
-		} else fixes.push({ pos, fresh: false, drop: new Set(duplicate.map(key => key.slice(1))) })
+		} else {
+			const own = survivorsOf(node)
+			const drop = new Set(duplicate.map(key => key.slice(1)))
+			const held = own.filter(marker => drop.has(markerKey(marker)))
+
+			for (const marker of held) drop.delete(markerKey(marker))
+
+			fixes.push({ pos, fresh: false, drop, held })
+		}
 	}
 
 	return fixes
+}
+
+// Takes the markers of `held`, the source's or set again since, out of `tr`'s document: nodes and entries of marker
+// lists, not those in an atom's bytes.
+function takeOut(tr: Transaction, held: MarkerList): void {
+	const keys = new Set(held.map(markerKey))
+	const found = (marker: MarkerAttrs): boolean => keys.has(markerKey(marker))
+	const inline: number[] = []
+	const lists: { pos: number; name: string; list: MarkerList }[] = []
+	const kept = (list: unknown, pos: number, name: string): void => {
+		if (Array.isArray(list) && (list as MarkerList).some(found))
+			lists.push({ pos, name, list: (list as MarkerList).filter(marker => !found(marker)) })
+	}
+
+	kept(tr.doc.attrs["end"], -1, "end")
+	tr.doc.descendants((node, pos) => {
+		if (node.type === nodes.marker || node.type === nodes.comment_ref) {
+			if (survivorsOf(node).some(found)) inline.push(pos)
+		} else if (node.isBlock) for (const name of ["before", "end"]) kept(node.attrs[name], pos, name)
+
+		return !node.isLeaf
+	})
+
+	for (const { pos, name, list } of lists) setMarkerList(tr, pos, name, list.length === 0 ? NO_MARKERS : list)
+	for (const pos of inline.reverse()) tr.delete(pos, pos + 1)
 }
 
 function filterMarkers(list: unknown, drop: ReadonlySet<string>): MarkerList | undefined {
@@ -2556,6 +2638,9 @@ export function repairTransaction(
 
 		// Markers a deletion took out, by key, with where the deletion ended up.
 		const candidates = new Map<string, { marker: MarkerAttrs; pos: number; alone: boolean }>()
+		// Comments whose reference stood inside what a deletion took: something that shows, or a block's start or end,
+		// went on both sides of it.
+		const inside = new Set<string>()
 		let madeHere: ((from: number, to: number) => boolean) | undefined
 
 		// What earlier steps inserted, by step (asked for each node a deletion takes).
@@ -2563,6 +2648,10 @@ export function repairTransaction(
 
 		for (const range of deletedRanges(tr)) {
 			const found = new Map<string, MarkerAttrs>()
+			const references: { id: string; pos: number }[] = []
+			// The first and last positions taken of what shows, and of blocks' starts and ends.
+			let first = Infinity
+			let last = -1
 
 			if (!madeBy.has(range.step)) {
 				const made = fresh.get(tr)?.[range.step] ?? NO_RANGES
@@ -2586,6 +2675,16 @@ export function repairTransaction(
 					for (const key of keys) removed.set(key, (removed.get(key) ?? 0) + 1)
 				}
 
+				if (node.isInline ? !ZERO_WIDTH_ATOMS.has(node.type) : opens) {
+					first = Math.min(first, pos)
+					last = Math.max(last, pos)
+				}
+
+				if (!node.isInline && end - 1 >= range.from && end - 1 < range.to) {
+					first = Math.min(first, end - 1)
+					last = Math.max(last, end - 1)
+				}
+
 				if (node.isInline) {
 					for (const mark of node.marks) {
 						if (revisionTypes.includes(mark.type)) moved.add(mark.attrs["src"] as number)
@@ -2597,7 +2696,13 @@ export function repairTransaction(
 					for (const mark of node.marks) if (blockMarkTypes.includes(mark.type)) movedBlockMarks.push(mark)
 
 				if (node.isLeaf) {
-					if (pos >= range.from && end <= range.to) for (const marker of survivorsOf(node)) found.set(markerKey(marker), marker)
+					if (pos >= range.from && end <= range.to) {
+						for (const marker of survivorsOf(node)) {
+							found.set(markerKey(marker), marker)
+
+							if (marker.kind === "commentReference" && marker.id !== null) references.push({ id: marker.id, pos })
+						}
+					}
 				} else if (node.isBlock && opens) {
 					// A block whose start token goes loses its attributes (a join keeps the first node's).
 					markersOf(node, ["before", "end"], found)
@@ -2607,6 +2712,8 @@ export function repairTransaction(
 
 				return true
 			})
+
+			for (const reference of references) if (first <= reference.pos && last >= reference.pos) inside.add(reference.id)
 
 			let pos = range.from
 
@@ -2647,23 +2754,37 @@ export function repairTransaction(
 
 		for (const marker of tr.doc.attrs["end"] as MarkerList) present.add(markerKey(marker))
 
-		// A comment whose range and reference the deletion took goes with all of its text, as in Word (the save leaves
-		// the comment out), or with them alone; one that keeps any of them, or any of the text, keeps all.
-		for (const [key, reference] of candidates) {
-			if (reference.marker.kind !== "commentReference" || reference.marker.id === null) continue
+		let anchored: ReadonlySet<string> | undefined
 
-			const startKey = `commentRangeStart:${reference.marker.id}`
-			const endKey = `commentRangeEnd:${reference.marker.id}`
+		// A comment whose anchors (its range and reference, or a reference alone) the deletion took goes with all of its
+		// text, as in Word (the save leaves the comment out), or with them alone; one that keeps any of them, or any of
+		// the text, keeps all. A reference alone stays where nothing goes on one side of it: a browser deleting a letter
+		// may take what does not show beside it.
+		for (const [key, reference] of candidates) {
+			const { kind, id } = reference.marker
+
+			if (kind !== "commentReference" || id === null) continue
+
+			const startKey = `commentRangeStart:${id}`
+			const endKey = `commentRangeEnd:${id}`
 			const start = candidates.get(startKey)
 			const end = candidates.get(endKey)
 
-			if (start === undefined || end === undefined) continue
-
 			if (present.has(startKey) || present.has(endKey) || present.has(key)) continue
 
-			const alone = start.alone && end.alone && reference.alone
+			if (start === undefined || end === undefined) {
+				if (!inside.has(id)) continue
 
-			if (!alone && contentLeft(walk, start.pos, end.pos, (madeHere ??= containment(insertions)))) continue
+				anchored ??= markerKeysOf(tr.doc)
+
+				if (anchored.has(startKey) || anchored.has(endKey)) continue
+			}
+
+			const alone = reference.alone && start?.alone !== false && end?.alone !== false
+			const from = (start ?? reference).pos
+			const to = (end ?? reference).pos
+
+			if (!alone && contentLeft(walk, from, to, (madeHere ??= containment(insertions)))) continue
 
 			candidates.delete(key)
 			candidates.delete(startKey)
@@ -2992,8 +3113,9 @@ export function repairTransaction(
 		...(options.copies === undefined ? {} : { copies: options.copies }),
 		...(part === undefined ? {} : { target: part })
 	})
+	const duplicates = duplicateFixes(state.doc, inserted, removed, foreignAnchor(options, movingComments(relevant, removed)), alien)
 	const structural: { pos: number; apply: () => void }[] = [
-		...duplicateFixes(state.doc, inserted, removed, foreignAnchor(options, movingComments(relevant, removed)), alien).map(fix => ({
+		...duplicates.map(fix => ({
 			pos: fix.pos,
 			apply: () => applyDuplicateFix(repair, fix, options)
 		})),
@@ -3024,6 +3146,10 @@ export function repairTransaction(
 	]
 
 	for (const fix of structural.sort((a, b) => b.pos - a.pos)) fix.apply()
+
+	const held = duplicates.flatMap(fix => fix.held ?? NO_MARKERS)
+
+	if (held.length > 0) takeOut(repair, held)
 
 	// 4. Lost markers last, from the end so earlier positions stay valid.
 	for (const at of [...lost.keys()].sort((a, b) => b - a)) reinsert(repair, repair.mapping.map(at, -1), lost.get(at) ?? [])

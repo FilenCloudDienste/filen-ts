@@ -1,14 +1,18 @@
 // @vitest-environment happy-dom
-import { TextSelection } from "prosemirror-state"
+import { strFromU8, unzipSync } from "fflate"
+import { NodeSelection, TextSelection } from "prosemirror-state"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { docxSchema, freshSlice } from "@filen/office/core/docx/edit"
+import { saveDocx } from "@filen/office/core/docx/write"
 import { sourceCopies } from "../core/docx/edit/session"
+import { releaseUnusedMedia } from "../core/docx/objects/edit"
 import { docxComments } from "../core/docx/review/comments"
 import { EditSink } from "@filen/office/react/docx/editor"
 import { safeClipboardHtml } from "../react/docx/edit/sink"
 import { buildDocx, p } from "./docxSynthetic"
-import { pagedEditor } from "./pagedDomFixtures"
+import { pagedEditor, settle } from "./pagedDomFixtures"
+import { png } from "./presentationObjectsFixtures"
 
 const DOC = buildDocx({ body: p("Alpha beta gamma") + p("Second paragraph") })
 const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
@@ -569,5 +573,315 @@ describe("EditSink paste of note references and Delete before a section break", 
 			sink.destroy()
 			editor.dispose()
 		}
+	})
+})
+
+describe("pictures cut or copied and pasted inside the document", () => {
+	const PICTURE =
+		'<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="457200" cy="228600"/><wp:docPr id="7" name="Picture 7"/>' +
+		'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="a.png"/><pic:cNvPicPr/></pic:nvPicPr>' +
+		'<pic:blipFill><a:blip r:embed="rIdPic"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="457200" cy="228600"/></a:xfrm>' +
+		'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+	const BOX =
+		'<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+		'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
+		'<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
+		'<wp:extent cx="2743200" cy="914400"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/>' +
+		'<wp:docPr id="3" name="Text Box 3"/><wp:cNvGraphicFramePr/>' +
+		'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/>' +
+		'<wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>' +
+		"<wps:txbx><w:txbxContent><w:p><w:r><w:t>Boxed</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+	const text = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+	const withPicture = (drawing = PICTURE): Uint8Array =>
+		buildDocx({
+			body:
+				`<w:p>${text("Alpha ")}${drawing}${text(" beta")}</w:p>${p("Second")}` +
+				'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+			headers: { rIdH: p("Head") },
+			...(drawing === PICTURE
+				? {
+						relationships: [{ id: "rIdPic", type: "image", target: "media/a.png" }],
+						parts: [{ name: "word/media/a.png", data: png(48, 24) }]
+					}
+				: {})
+		})
+	let host: HTMLDivElement
+
+	beforeEach(() => {
+		host = document.createElement("div")
+		document.body.appendChild(host)
+	})
+
+	afterEach(() => host.remove())
+
+	interface Opened {
+		readonly sink: EditSink
+		readonly editor: PagedEditor
+		readonly refused: string[]
+		// The saved document, header and media parts.
+		saved(): Promise<{ readonly body: string; readonly header: string; readonly media: number }>
+	}
+
+	async function open(bytes: Uint8Array): Promise<Opened> {
+		const { editor, pkg, context } = await pagedEditor(bytes)
+		const refused: string[] = []
+
+		editor.onRefused(reason => refused.push(reason))
+
+		return {
+			editor,
+			sink: new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined }),
+			refused,
+			async saved() {
+				await settle(editor)
+
+				const files = unzipSync((await saveDocx({ pkg, context, sessions: editor.sessions })).bytes as Uint8Array)
+
+				return {
+					body: strFromU8(files["word/document.xml"] as Uint8Array),
+					header: strFromU8(files["word/header1.xml"] as Uint8Array),
+					media: Object.keys(files).filter(name => name.startsWith("word/media/")).length
+				}
+			}
+		}
+	}
+
+	// A document with the picture inserted by the editor in place of the source's.
+	async function openInserted(): Promise<Opened> {
+		const opened = await open(withPicture(""))
+
+		select(opened.sink, 7, 7)
+		expect(await opened.editor.execute({ type: "image.insert", media: opened.editor.addMedia(png(48, 24)) as number })).toBe(true)
+
+		return opened
+	}
+
+	function drawings(editor: PagedEditor): number[] {
+		const out: number[] = []
+
+		editor.state.doc.descendants((node, pos) => {
+			if (node.type === docxSchema.nodes.drawing) out.push(pos)
+		})
+
+		return out
+	}
+
+	const drawingCount = (xml: string): number => (xml.match(/<w:drawing>/g) ?? []).length
+
+	// Copies or cuts the picture alone, or the text around it too; what the clipboard holds then.
+	function take(opened: Opened, whole: boolean, cut: boolean): { html: string; text: string } {
+		const { sink, editor } = opened
+		const at = drawings(editor)[0] ?? -1
+		const doc = sink.view.state.doc
+
+		sink.view.dispatch(
+			sink.view.state.tr.setSelection(whole ? TextSelection.create(doc, at - 2, at + 3) : NodeSelection.create(doc, at))
+		)
+
+		const content = sink.clipboardContent()
+
+		if (content === undefined) throw new Error("nothing copied")
+		if (cut) expect(sink.deleteSelection()).toBe(true)
+
+		return content
+	}
+
+	function pasteLast(opened: Opened, content: { html: string; text: string }): void {
+		const end = opened.sink.view.state.doc.content.size - 1
+
+		select(opened.sink, end, end)
+		expect(opened.sink.paste(content)).toBe(true)
+	}
+
+	it("moves a picture of the file or an inserted one with a cut, alone or with the text around it", async () => {
+		for (const inserted of [false, true]) {
+			for (const whole of [false, true]) {
+				const opened = await (inserted ? openInserted() : open(withPicture()))
+				const content = take(opened, whole, true)
+
+				expect(drawings(opened.editor)).toHaveLength(0)
+				pasteLast(opened, content)
+				expect(paragraphs(opened.editor)).toEqual(whole ? ["Alpheta", "Seconda  b"] : ["Alpha  beta", "Second"])
+				expect(opened.refused).toEqual([])
+
+				const { body, media } = await opened.saved()
+
+				expect(drawingCount(body)).toBe(1)
+				expect(body.indexOf("<w:drawing>")).toBeGreaterThan(body.indexOf("Second"))
+				expect(media).toBe(1)
+				opened.sink.destroy()
+			}
+		}
+	})
+
+	it("never pastes a second drawing of the file's picture, and says so", async () => {
+		// Pasted twice, the cut undone, and a plain copy.
+		for (const how of ["twice", "undone", "copy"] as const) {
+			for (const whole of [false, true]) {
+				const opened = await open(withPicture())
+				const content = take(opened, whole, how !== "copy")
+
+				if (how === "twice") pasteLast(opened, content)
+				else if (how === "undone") expect(await opened.editor.execute({ type: "history.undo" })).toBe(true)
+
+				expect(opened.refused).toEqual([])
+				pasteLast(opened, content)
+				expect(opened.refused).toEqual(["protected"])
+				expect(opened.editor.state.doc.lastChild?.textContent).toBe(
+					!whole ? "Second" : how === "twice" ? "Seconda  ba  b" : "Seconda  b"
+				)
+
+				const { body, media } = await opened.saved()
+
+				expect(drawingCount(body)).toBe(1)
+				expect(media).toBe(1)
+				opened.sink.destroy()
+			}
+		}
+	})
+
+	it("keeps the file's picture pasted over itself", async () => {
+		for (const whole of [false, true]) {
+			const opened = await open(withPicture())
+			const content = take(opened, whole, false)
+
+			expect(opened.sink.paste(content)).toBe(true)
+			expect(opened.refused).toEqual([])
+			expect(paragraphs(opened.editor)).toEqual(["Alpha  beta", "Second"])
+
+			const { body, media } = await opened.saved()
+
+			expect([drawingCount(body), media]).toEqual([1, 1])
+			opened.sink.destroy()
+		}
+	})
+
+	it("pastes an inserted picture as often as asked, each with a drawing id of its own", async () => {
+		const opened = await openInserted()
+		const content = take(opened, false, false)
+
+		pasteLast(opened, content)
+		pasteLast(opened, content)
+		expect(opened.refused).toEqual([])
+
+		const { body, media } = await opened.saved()
+
+		expect(drawingCount(body)).toBe(3)
+		expect(new Set(body.match(/<wp:docPr id="\d+"/g)).size).toBe(3)
+		expect(media).toBe(1)
+		opened.sink.destroy()
+	})
+
+	it("keeps what a tracked cut leaves standing, and pastes an inserted picture as an insertion", async () => {
+		for (const inserted of [false, true]) {
+			const opened = await (inserted ? openInserted() : open(withPicture()))
+			const context = opened.editor.body.session.context
+
+			context.identity.author = "Ann"
+			context.review.tracking = true
+			pasteLast(opened, take(opened, true, true))
+			expect(opened.refused).toEqual(inserted ? [] : ["protected"])
+			expect(drawingCount((await opened.saved()).body)).toBe(inserted ? 2 : 1)
+			expect(await opened.editor.execute({ type: "review.rejectAll" })).toBe(true)
+			expect(paragraphs(opened.editor)).toEqual(["Alpha  beta", "Second"])
+
+			const { body } = await opened.saved()
+
+			expect(drawingCount(body)).toBe(1)
+			expect(body.indexOf("<w:drawing>")).toBeLessThan(body.indexOf("Second"))
+			opened.sink.destroy()
+		}
+	})
+
+	it("goes back and forth with undo and redo of the cut and the paste", async () => {
+		const opened = await open(withPicture())
+		const { editor } = opened
+		const before = editor.state.doc
+
+		pasteLast(opened, take(opened, true, true))
+
+		const after = editor.state.doc
+
+		for (const type of ["history.undo", "history.undo"] as const) expect(await editor.execute({ type })).toBe(true)
+
+		expect(editor.state.doc.eq(before)).toBe(true)
+
+		for (const type of ["history.redo", "history.redo"] as const) expect(await editor.execute({ type })).toBe(true)
+
+		expect(editor.state.doc.eq(after)).toBe(true)
+		expect(drawingCount((await opened.saved()).body)).toBe(1)
+		opened.sink.destroy()
+	})
+
+	it("moves a text box with a cut in its story, and never copies one", async () => {
+		for (const cut of [true, false]) {
+			const opened = await open(withPicture(BOX))
+
+			pasteLast(opened, take(opened, false, cut))
+			expect(opened.refused).toEqual(cut ? [] : ["protected"])
+
+			const { body } = await opened.saved()
+
+			expect(body.match(/Boxed/g)).toHaveLength(1)
+			expect(body.indexOf("Boxed") > body.indexOf("Second")).toBe(cut)
+			opened.sink.destroy()
+		}
+	})
+
+	it("pastes an inserted picture into a header, not the file's (its relationship is the body's)", async () => {
+		for (const inserted of [false, true]) {
+			const opened = await (inserted ? openInserted() : open(withPicture()))
+			const { editor } = opened
+			const content = take(opened, true, true)
+			const story = editor.edits.model.stories.find(entry => entry.kind === "header")
+
+			expect(editor.enterStory(story?.index ?? -1, -1)).toBe(true)
+			pasteLast(opened, content)
+			expect(opened.refused).toEqual(inserted ? [] : ["protected"])
+			expect(editor.session.state.doc.textContent).toBe("Heada  b")
+
+			const { body, header } = await opened.saved()
+
+			expect([drawingCount(body), drawingCount(header)]).toEqual([0, inserted ? 1 : 0])
+
+			// Back in the body the cut still holds it.
+			editor.exitStory()
+			pasteLast(opened, content)
+			expect(drawingCount((await opened.saved()).body)).toBe(1)
+			opened.sink.destroy()
+		}
+	})
+
+	it("keeps the media of a copied picture while the clipboard alone holds it", async () => {
+		const opened = await openInserted()
+		const { editor, sink } = opened
+		const context = editor.body.session.context
+		const release = (): void => {
+			releaseUnusedMedia(
+				context,
+				editor.sessions.map(session => session.state)
+			)
+		}
+		const content = take(opened, false, false)
+
+		// The insertion undone, and forgotten by the next edit.
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		sink.view.dispatch(sink.view.state.tr.insertText("x", 1))
+		release()
+		pasteLast(opened, content)
+		expect(opened.refused).toEqual([])
+
+		const { body, media } = await opened.saved()
+
+		expect([drawingCount(body), media]).toEqual([1, 1])
+
+		// Another copy lets go of it.
+		expect(await editor.execute({ type: "history.undo" })).toBe(true)
+		sink.view.dispatch(sink.view.state.tr.insertText("y", 1))
+		select(sink, 1, 2)
+		sink.clipboardContent()
+		release()
+		expect(context.media.bytes(1)).toBeUndefined()
+		sink.destroy()
 	})
 })

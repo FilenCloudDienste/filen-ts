@@ -1966,6 +1966,133 @@ describe("comments: deleting the text they comment on", () => {
 		expect(await reopenComments(await save(opened))).toEqual([])
 	})
 
+	describe("a comment its reference alone anchors", () => {
+		const NOTE = '<w:comment w:id="0" w:author="Bo"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>'
+		const REFERENCE = '<w:r><w:commentReference w:id="0"/></w:r>'
+		const text = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+		const revision = (kind: "ins" | "del", value: string, id = 9): string =>
+			`<w:${kind} w:id="${String(id)}" w:author="Ada" w:date="2026-01-01T10:00:00Z">${kind === "ins" ? text(value) : text(value).replace(/w:t\b/g, "w:delText")}</w:${kind}>`
+
+		it("goes with its paragraph or the text around it, and comes back with an undo", async () => {
+			for (const how of ["paragraph", "text"] as const) {
+				const opened = await open({
+					body: p("Intro") + `<w:p>${text("Alpha")}${REFERENCE}${text("beta")}</w:p>` + p("Outro"),
+					comments: NOTE
+				})
+				const session = opened.editor.session
+				const start = session.state.doc.child(0).nodeSize
+				const end = start + session.state.doc.child(1).nodeSize
+				const before = session.state.doc
+
+				session.dispatch(how === "paragraph" ? session.state.tr.delete(start, end) : session.state.tr.delete(start + 3, end - 3))
+				expect(docxComments(opened.editor).threads(), how).toEqual([])
+				expect(await reopenComments(await save(opened)), how).toEqual([])
+				expect(await opened.editor.execute({ type: "history.undo" })).toBe(true)
+				expect(session.state.doc.eq(before)).toBe(true)
+			}
+		})
+
+		it("stays while a deletion does not take it", async () => {
+			const opened = await open({ body: `<w:p>${text("Alpha")}${REFERENCE}${text("beta")}</w:p>`, comments: NOTE })
+			const session = opened.editor.session
+
+			// "a" before it and "b" after it.
+			session.dispatch(session.state.tr.delete(7, 8))
+			session.dispatch(session.state.tr.delete(5, 6))
+			expect(session.state.doc.textContent).toBe("Alpheta")
+			expect((await reopenComments(await save(opened))).map(comment => comment.id)).toEqual(["0"])
+		})
+
+		it("stays when a deletion takes it with text on one side of it", async () => {
+			// The letter before or after it (a browser's own deletion of a letter), more text, its paragraph's end.
+			for (const [from, to, left] of [
+				[5, 7, "Alphbeta"],
+				[6, 8, "Alphaeta"],
+				[1, 7, "beta"],
+				[6, 11, "Alpha"],
+				[6, 14, "Alphaast"]
+			] as const) {
+				const opened = await open({ body: `<w:p>${text("Alpha")}${REFERENCE}${text("beta")}</w:p>${p("Last")}`, comments: NOTE })
+				const session = opened.editor.session
+
+				session.dispatch(session.state.tr.delete(from, to))
+				expect(session.state.doc.textBetween(0, session.state.doc.content.size), left).toBe(
+					left.includes("ast") ? left : `${left}Last`
+				)
+				expect(docxComments(opened.editor).threads(), left).toHaveLength(1)
+				expect(
+					(await reopenComments(await save(opened))).map(comment => comment.id),
+					left
+				).toEqual(["0"])
+			}
+		})
+
+		it("keeps all anchors of a comment on a range whose reference alone a deletion takes", async () => {
+			for (const body of [
+				`<w:p><w:commentRangeStart w:id="0"/>${text("Alpha")}<w:commentRangeEnd w:id="0"/>${REFERENCE}${text("beta")}</w:p>`,
+				// The start stands between blocks.
+				`<w:commentRangeStart w:id="0"/><w:p>${text("Alpha")}<w:commentRangeEnd w:id="0"/>${REFERENCE}${text("beta")}</w:p>`
+			]) {
+				const opened = await open({ body, comments: NOTE })
+				const session = opened.editor.session
+				let at = -1
+
+				session.state.doc.descendants((node, pos) => {
+					if (node.type === nodes.comment_ref) at = pos
+				})
+				// With the range's end before it.
+				session.dispatch(session.state.tr.delete(at - 1, at + 2))
+
+				const xml = await read(await save(opened), "word/document.xml")
+
+				expect(xml).toContain('<w:commentRangeStart w:id="0"/>')
+				expect(xml).toContain('<w:commentRangeEnd w:id="0"/>')
+				expect(xml).toContain('<w:commentReference w:id="0"/>')
+			}
+		})
+
+		it("goes when resolving takes what is on both sides of it, and stays beside a change", async () => {
+			const cases: readonly [string, "review.acceptAll" | "review.rejectAll", boolean][] = [
+				[`${text("One ")}${revision("del", "wo")}${REFERENCE}${revision("del", "rd", 10)}`, "review.acceptAll", false],
+				[`${text("One ")}${revision("ins", "wo")}${REFERENCE}${revision("ins", "rd", 10)}`, "review.rejectAll", false],
+				[`${revision("del", "word")}${REFERENCE}${text(" stays")}`, "review.acceptAll", true],
+				[`${text("Hello")}${REFERENCE}${revision("del", " world")}`, "review.acceptAll", true],
+				[`${text("Hello")}${REFERENCE}${revision("ins", " world")}`, "review.rejectAll", true],
+				[`${revision("del", "word")}${REFERENCE}`, "review.acceptAll", true]
+			]
+
+			for (const [body, type, stays] of cases) {
+				const opened = await open({ body: `<w:p>${body}</w:p>${p("Last")}`, comments: NOTE })
+
+				expect(await opened.editor.execute({ type })).toBe(true)
+				expect(docxComments(opened.editor).threads(), body).toHaveLength(stays ? 1 : 0)
+				expect(
+					(await reopenComments(await save(opened))).map(comment => comment.id),
+					body
+				).toEqual(stays ? ["0"] : [])
+			}
+		})
+
+		it("goes with its paragraph when a tracked deletion of it is accepted", async () => {
+			for (const body of [
+				`${text("Alpha")}${REFERENCE}${text("beta")}`,
+				`${text("Alpha")}${REFERENCE}`,
+				`${REFERENCE}${text("beta")}`
+			]) {
+				const opened = await open({ body: p("Intro") + `<w:p>${body}</w:p>` + p("Outro"), comments: NOTE })
+				const session = opened.editor.session
+				const start = session.state.doc.child(0).nodeSize
+
+				expect(await opened.editor.execute({ type: "review.track", on: true })).toBe(true)
+				session.dispatch(session.state.tr.delete(start, start + session.state.doc.child(1).nodeSize))
+				expect(docxComments(opened.editor).threads(), body).toHaveLength(1)
+				expect(await opened.editor.execute({ type: "review.acceptAll" })).toBe(true)
+				expect(docxComments(opened.editor).threads(), body).toEqual([])
+				expect(await reopenComments(await save(opened)), body).toEqual([])
+			}
+		})
+	})
+
 	it("deletes a comment on own inserted text with it, rejected or deleted for real while tracking", async () => {
 		for (const how of ["reject", "delete", "delete with other text"] as const) {
 			const opened = await open(PLAIN)

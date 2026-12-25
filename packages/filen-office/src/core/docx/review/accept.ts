@@ -24,7 +24,7 @@ import {
 } from "../edit/tables/ops"
 import type { PropsStore } from "../props/index"
 import { formattingMarks } from "../edit/formatting"
-import { markInternal, reinsert } from "../edit/invariants/core"
+import { markInternal, markerKeysOf, reinsert } from "../edit/invariants/core"
 import {
 	NO_MARKERS,
 	NO_SOURCE,
@@ -63,7 +63,8 @@ import {
 	setParagraphChange,
 	withParagraphChange,
 	type ParagraphAttrs,
-	type ParagraphChange
+	type ParagraphChange,
+	type RevisionStamp
 } from "./track"
 
 // Accepting and rejecting tracked changes, as one internal transaction of the story (one undo step): an
@@ -120,6 +121,16 @@ interface Resolution {
 
 const EVERYTHING: Resolution = { id: undefined, ranges: [[0, Infinity]], moves: [], markers: undefined }
 
+// Which paragraphs, joined with the next one, give the joined one their page break or lack of one (it keeps the next
+// one's otherwise), by position.
+interface PageBreaks {
+	readonly own: Set<number>
+	// Empty ones that start a page: theirs passes on unless the paragraph before them goes too, where the break stood.
+	readonly empty: Set<number>
+	// Where the joined paragraphs end.
+	readonly ends: Set<number>
+}
+
 interface Plan {
 	readonly resolution: Resolution
 	readonly removeMarks: { from: number; to: number; mark: Mark }[]
@@ -141,13 +152,16 @@ interface Plan {
 	readonly tables: { table: number; item: TableChangeItem; key: string }[]
 	// What outlives the content it is in (range markers, comment anchors), and the markers before paragraphs
 	// joined to the one before them: comments all of whose anchors are among them go (accepting a deletion).
-	readonly outliving: { from: number; to: number; markers: MarkerList }[]
+	// `inside`: taken itself, or between content that goes, not only beside it.
+	readonly outliving: { from: number; to: number; markers: MarkerList; inside: boolean }[]
 	readonly joined: MarkerAttrs[]
 	readonly dropped: Set<string>
 	// The body's section breaks by their paragraph's position (and the index of the section each ends), and
 	// those whose paragraph mark goes, which take the break with them.
 	readonly sectionEnds: ReadonlyMap<number, number>
 	readonly breaks: Map<number, number>
+	// Where w:pageBreakBefore is a page break, not formatting (ODF).
+	readonly pageBreaks: PageBreaks | undefined
 	resolved: Set<string>
 	skipped: Set<string>
 }
@@ -303,6 +317,7 @@ export function resolveChanges(session: DocxEditorSession, index: ReviewIndex, s
 		dropped: new Set(),
 		sectionEnds: body ? sectionEndsOf(state.doc, session.story.part) : new Map(),
 		breaks: new Map(),
+		pageBreaks: session.context.format === "odt" ? { own: new Set(), empty: new Set(), ends: new Set() } : undefined,
 		resolved: new Set(),
 		skipped: new Set()
 	}
@@ -331,7 +346,7 @@ export function resolveChanges(session: DocxEditorSession, index: ReviewIndex, s
 	if ("all" in scope) collectMoveMarkers(state.doc, 0, state.doc.content.size, markers, plan)
 	else for (const [from, to] of moves) collectMoveMarkers(state.doc, Math.max(0, from - 1), to + 1, markers, plan)
 
-	dropComments(plan)
+	dropComments(plan, state.doc)
 
 	let tr = apply(state, plan, accept, session.story.part, session.context.store)
 	let sectionCount = 0
@@ -417,10 +432,18 @@ function collect(
 	const stack: { pos: number; end: number; index: number }[] = []
 	// Anchors (markers, comment references) next to removed content in the paragraph walked, with nothing else
 	// between: they go with it (a comment on exactly an insertion goes when it is rejected, as in Word).
-	let anchors: { from: number; to: number; markers: MarkerList }[] = []
+	let anchors: { from: number; to: number; markers: MarkerList; inside: boolean }[] = []
 	let afterRemoved = false
+	// Whether the paragraph walked loses its mark, and whether what precedes the anchors goes: removed content, the
+	// mark of the paragraph before, or the start of a paragraph that goes whole.
+	let markGoes = false
+	let goesBefore = false
 	const flush = (): void => {
-		if (afterRemoved) appendAll(plan.outliving, anchors)
+		if (afterRemoved || (goesBefore && markGoes))
+			appendAll(
+				plan.outliving,
+				anchors.map(anchor => ({ ...anchor, inside: goesBefore && markGoes }))
+			)
 
 		anchors = []
 		afterRemoved = false
@@ -428,7 +451,13 @@ function collect(
 	const [start, end] = withAdjacentAnchors(doc, from, to)
 
 	doc.nodesBetween(start, end, (node, pos, parent, index) => {
-		if (!node.isInline) flush()
+		const joinedBefore = markGoes
+
+		if (!node.isInline) {
+			flush()
+			markGoes = false
+			goesBefore = false
+		}
 
 		while (stack.length > 0 && (stack[stack.length - 1]?.end ?? 0) <= pos) stack.pop()
 
@@ -443,13 +472,15 @@ function collect(
 				const removed = collectInline(context, session.story.part, node, pos, id, moves, accept, plan)
 
 				if (anchorOnly(node) && !removed) {
-					anchors.push({ from: pos, to: pos + node.nodeSize, markers: survivorsOf(node) })
+					anchors.push({ from: pos, to: pos + node.nodeSize, markers: survivorsOf(node), inside: false })
 				} else if (removed) {
-					appendAll(plan.outliving, anchors)
+					appendAll(plan.outliving, goesBefore ? anchors.map(anchor => ({ ...anchor, inside: true })) : anchors)
 					anchors = []
 					afterRemoved = true
+					goesBefore = true
 				} else {
 					flush()
+					goesBefore = false
 				}
 			} else if (lockedChanges(session.story.part, node)) plan.skipped.add(`locked:${String(pos)}`)
 
@@ -502,12 +533,22 @@ function collect(
 
 			if (!moves || moved(node) || (parent !== null && finalOfMove(parent, index)))
 				collectParagraph(session, node, pos, next, nextPos, parent?.type === nodes.doc, moves ? undefined : id, accept, plan)
+
+			markGoes = plan.joins.at(-1) === pos
+			goesBefore = joinedBefore || (markGoes && textGoes(node, id, moves, accept))
 		}
 
 		return true
 	})
 
 	flush()
+}
+
+// Whether resolving takes all a paragraph holds, but for anchors.
+function textGoes(node: Node, id: ChangeIds, moves: boolean, accept: boolean): boolean {
+	return node.children.every(
+		child => anchorOnly(child) || child.marks.some(mark => matches(mark, id, moves) && (accept ? DELETED : INSERTED).has(mark.type))
+	)
 }
 
 function moved(node: Node): boolean {
@@ -587,8 +628,13 @@ function collectInline(
 		for (const [name, value] of Object.entries(resolvedFieldUpdate(node, accept))) plan.attrs.push({ pos, name, value })
 	}
 
-	// What outlives deletion (range markers, comment anchors) only loses the marks.
-	if (remove && survivorsOf(node).length === 0) {
+	const markers = remove ? survivorsOf(node) : NO_MARKERS
+
+	if (markers.length > 0) plan.outliving.push({ from: pos, to: end, markers, inside: true })
+
+	// What holds markers in its bytes (a text box with a bookmark) goes as any content (keepRanges puts back the
+	// end of a range that stays).
+	if (remove && !anchorOnly(node)) {
 		const last = plan.deletes[plan.deletes.length - 1]
 
 		if (last !== undefined && last[1] === pos) last[1] = end
@@ -597,10 +643,9 @@ function collectInline(
 		return true
 	}
 
+	// What outlives deletion (range markers, comment anchors) only loses the marks.
 	if (remove) {
 		for (const mark of node.marks) if (INSERTED.has(mark.type) || DELETED.has(mark.type)) removed.push(mark)
-
-		plan.outliving.push({ from: pos, to: end, markers: survivorsOf(node) })
 	}
 
 	for (const mark of removed) plan.removeMarks.push({ from: pos, to: end, mark })
@@ -777,8 +822,33 @@ function collectParagraph(
 		}
 	}
 
+	if (join && plan.pageBreaks !== undefined)
+		recordPageBreak(plan.pageBreaks, node, pos, insert && !accept ? recorded?.inserted : undefined, accept, plan.resolution)
+
 	if (flags !== revision) plan.attrs.push({ pos, name: "revision", value: flags })
 	if (change !== recorded && !(recorded === undefined && Object.keys(change).length === 0)) plan.changes.push({ pos, change })
+}
+
+// Notes whose page break the paragraph has that `node` at `pos` makes with the next one: its own when some of its text
+// stays, the next one's when the text goes whole with the mark (a paragraph moved, pasted or deleted). `rejected`: the
+// insertion of its mark the editor recorded; a paragraph with a source then began where the one it was split off did,
+// and has its break.
+function recordPageBreak(
+	{ own, empty, ends }: PageBreaks,
+	node: Node,
+	pos: number,
+	rejected: RevisionStamp | undefined,
+	accept: boolean,
+	resolution: Resolution
+): void {
+	ends.add(pos + node.nodeSize)
+
+	if (!emptied(node, pos, accept, resolution, true) || (rejected !== undefined && node.attrs["src"] !== NO_SOURCE)) own.add(pos)
+	else if (rejected === undefined && node.attrs["pageBreakBefore"] === true && node.children.every(anchorOnly)) empty.add(pos)
+}
+
+function keepsPageBreak({ pageBreaks }: Plan, pos: number): boolean {
+	return pageBreaks !== undefined && (pageBreaks.own.has(pos) || (pageBreaks.empty.has(pos) && !pageBreaks.ends.has(pos)))
 }
 
 // [from, to) widened over the anchors right next to it in its paragraphs.
@@ -825,24 +895,45 @@ export function movedChange(
 
 // Comments whose range start, range end and reference all lie in what resolving removes (a deletion accepted,
 // an insertion rejected) go with it, as in Word (the comment shows until then; the save leaves out a comment
-// without anchors): their anchors are deleted too, or left out where joined paragraphs meet.
-function dropComments(plan: Plan): void {
+// without anchors): their anchors are deleted too, or left out where joined paragraphs meet. So does one of `doc`
+// that its reference alone anchors, where the reference stands inside what goes (beside it, it stays).
+function dropComments(plan: Plan, doc: Node): void {
 	const found = new Map<string, number>()
+	const inside = new Set<string>()
+	let anchored: ReadonlySet<string> | undefined
 	const add = (marker: MarkerAttrs): void => {
 		const bit = ANCHORS[marker.kind]
 
 		if (bit !== undefined && marker.id !== null) found.set(marker.id, (found.get(marker.id) ?? 0) | bit)
 	}
 
-	for (const { markers } of plan.outliving) for (const marker of markers) add(marker)
+	for (const anchor of plan.outliving) {
+		for (const marker of anchor.markers) {
+			add(marker)
+
+			if (anchor.inside && marker.kind === "commentReference" && marker.id !== null) inside.add(marker.id)
+		}
+	}
+
 	for (const marker of plan.joined) add(marker)
 
-	for (const [id, bits] of found) if (bits === 7) plan.dropped.add(id)
+	for (const [id, bits] of found) {
+		if (bits === 7) plan.dropped.add(id)
+		else if (bits === ANCHORS["commentReference"] && inside.has(id)) {
+			anchored ??= markerKeysOf(doc)
+
+			if (!anchored.has(`commentRangeStart:${id}`) && !anchored.has(`commentRangeEnd:${id}`)) plan.dropped.add(id)
+		}
+	}
 
 	if (plan.dropped.size === 0) return
 
-	for (const { from, to, markers } of plan.outliving)
-		if (markers.every(marker => droppedAnchor(plan.dropped, marker))) plan.deletes.push([from, to])
+	for (const { from, to, markers } of plan.outliving) {
+		const node = doc.nodeAt(from)
+
+		// (What holds them in its bytes is among the deletions.)
+		if (node !== null && anchorOnly(node) && markers.every(marker => droppedAnchor(plan.dropped, marker))) plan.deletes.push([from, to])
+	}
 }
 
 function droppedAnchor(dropped: ReadonlySet<string>, marker: MarkerAttrs): boolean {
@@ -1013,13 +1104,13 @@ function collectCell(node: Node, table: number, row: number, index: number, id: 
 }
 
 // Whether resolving leaves the paragraph at `pos` without content: every child goes (an accepted deletion, a
-// rejected insertion, a range marker of a move resolved), none outlives deletion.
-function emptied(node: Node, pos: number, accept: boolean, { id, ranges, moves, markers }: Resolution): boolean {
+// rejected insertion, a range marker of a move resolved), none outlives deletion. `textOnly`: whatever anchors stay.
+function emptied(node: Node, pos: number, accept: boolean, { id, ranges, moves, markers }: Resolution, textOnly = false): boolean {
 	const removed = accept ? DELETED : INSERTED
 	let empty = true
 
 	node.forEach((child, offset) => {
-		if (!empty) return
+		if (!empty || (textOnly && anchorOnly(child))) return
 
 		if (child.type === nodes.marker) {
 			empty = moveMarkerGoes(markers, child.attrs["kind"] as string, child.attrs["id"] as string | null)
@@ -1036,7 +1127,7 @@ function emptied(node: Node, pos: number, accept: boolean, { id, ranges, moves, 
 				((matches(mark, id) && (id !== undefined || within(ranges))) || (matches(mark, id, true) && within(moves)))
 		)
 
-		if (!goes || survivorsOf(child).length > 0) empty = false
+		if (!goes || anchorOnly(child)) empty = false
 	})
 
 	return empty
@@ -1847,7 +1938,7 @@ function apply(state: EditorState, plan: Plan, accept: boolean, part: StoryPart,
 		...plan.joins.map(pos => ({
 			pos,
 			run: () => {
-				if (joinWithNext(tr, pos, plan.dropped)) return
+				if (joinWithNext(tr, pos, plan.dropped, keepsPageBreak(plan, pos))) return
 
 				plan.skipped.add(`p:${String(pos)}`)
 				failed.push(pos)
@@ -2171,14 +2262,10 @@ function rebuildChildren(
 	const passed: { readonly pos: number; readonly behind: number }[] = []
 	// The next paragraph keeps its properties; markers between the two stand at the join, inline.
 	const joined = (next: Node): Node =>
-		pending.reduceRight((after, { node }) => {
+		pending.reduceRight((after, { node, pos }) => {
 			const between = betweenNodes(rebuild.plan.dropped, after.attrs["before"] as MarkerList)
 
-			return after.type.create(
-				{ ...after.attrs, before: node.attrs["before"] },
-				node.content.append(Fragment.fromArray(between)).append(after.content),
-				after.marks
-			)
+			return joinedParagraph(node, after, between, keepsPageBreak(rebuild.plan, pos))
 		}, next)
 	// No paragraph follows the pending ones: from the last, those left empty go where `goes` (their markers returned),
 	// and what is before joins the first that stays (joinWithNext).
@@ -2470,7 +2557,7 @@ const NO_DROPPED: ReadonlySet<string> = new Set()
 // the next one's mark); markers before the first stay before the joined one. Without a paragraph after it,
 // a paragraph left empty goes (its markers to the block after it; last in the body, only without markers);
 // otherwise it stays: false.
-export function joinWithNext(tr: Transaction, pos: number, dropped: ReadonlySet<string> = NO_DROPPED): boolean {
+export function joinWithNext(tr: Transaction, pos: number, dropped: ReadonlySet<string> = NO_DROPPED, keepsBreak = false): boolean {
 	const node = tr.doc.nodeAt(pos)
 
 	if (node?.type !== nodes.paragraph) return false
@@ -2503,15 +2590,23 @@ export function joinWithNext(tr: Transaction, pos: number, dropped: ReadonlySet<
 
 	// Markers between the two (the next one's `before`) stand where they were: at the join, inline.
 	const between = betweenNodes(dropped, next.attrs["before"] as MarkerList)
-	const joined = next.type.create(
-		{ ...next.attrs, before: node.attrs["before"] },
+
+	tr.replaceWith(pos, end + next.nodeSize, joinedParagraph(node, next, between, keepsBreak))
+
+	return true
+}
+
+// The paragraph `node` and `next` make, with what stands `between` them. `keepsBreak`: see PageBreaks.
+function joinedParagraph(node: Node, next: Node, between: readonly Node[], keepsBreak: boolean): Node {
+	return next.type.create(
+		{
+			...next.attrs,
+			before: node.attrs["before"],
+			...(keepsBreak ? { pageBreakBefore: node.attrs["pageBreakBefore"] as boolean | null } : {})
+		},
 		node.content.append(Fragment.fromArray(between)).append(next.content),
 		next.marks
 	)
-
-	tr.replaceWith(pos, end + next.nodeSize, joined)
-
-	return true
 }
 
 export type { ReviewEntry }

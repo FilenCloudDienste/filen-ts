@@ -1,4 +1,4 @@
-import type { Node } from "prosemirror-model"
+import type { Fragment, Node } from "prosemirror-model"
 import { NodeSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { AttrStep, ReplaceAroundStep, ReplaceStep, type Step } from "prosemirror-transform"
 import {
@@ -22,7 +22,7 @@ import type { DocumentCommandContext } from "../edit/registry"
 import { NO_SOURCE, docxSchema, type DrawingOverrides } from "../edit/schema"
 import { tableCellMargins } from "../edit/tables/margins"
 import { tableMap } from "../edit/tables/map"
-import { paddedGrid } from "../edit/tables/ops"
+import { columnWidths } from "../edit/tables/ops"
 import { vmlAltText, type DrawingInfo } from "../model/drawings"
 import { Ns } from "../model/namespaces"
 import { drawingStory } from "../model/story"
@@ -952,10 +952,21 @@ export function settleMedia(context: DocxEditContext, handles: readonly (number 
 	for (const handle of handles) if (handle !== undefined) settled.add(handle)
 }
 
-// Releases the media no state can bring back (after a save, say), of the settled handles given out up to
-// `through`.
+// The content last copied or cut: a paste brings back its pictures, whatever became of the originals.
+const copiedContent = new WeakMap<DocxEditContext["media"], Fragment>()
+
+export function keepCopiedMedia(context: DocxEditContext, content: Fragment | undefined): void {
+	if (content === undefined) copiedContent.delete(context.media)
+	else copiedContent.set(context.media, content)
+}
+
+// Releases the media no state and no paste can bring back (after a save, say), of the settled handles given out up
+// to `through`.
 export function releaseUnusedMedia(context: DocxEditContext, states: readonly EditorState[], through = Infinity): void {
 	const keep = mediaInUse(states, context)
+
+	copiedContent.get(context.media)?.forEach(node => addFromNode(node, keep))
+
 	const settled = settledMedia.get(context.media)
 	const last = Math.min(through, context.media.lastHandle)
 
@@ -1031,7 +1042,7 @@ function availableBox(context: DocumentCommandContext, state: EditorState): { re
 		const index = $from.index(d - 1)
 		const start = row.starts[index] ?? 0
 		const span = row.spans[index] ?? 1
-		const grid = paddedGrid(map, start + span)
+		const grid = columnWidths(state.doc, context.context, session.story.part, { map, pos: $from.before(d - 2) })
 		let width = 0
 
 		for (let c = start; c < start + span; c++) width += grid[c] ?? 0
