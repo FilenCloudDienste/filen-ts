@@ -1,4 +1,4 @@
-import { readContentPrologue } from "../../odf/index"
+import { readContentPrologue, type OdfStyleSheet } from "../../odf/index"
 import { emitOdp } from "./emit"
 import { emitFamilyOf } from "../../pptx/write/emit"
 import { markupBytes, type ProofTally } from "../../presentation/edit/proof"
@@ -21,7 +21,7 @@ import { readShapeElements, type ShapeScope } from "../read/shapes"
 import { BOXED, LINES } from "./emit/box"
 import { IDENTITY, MIRRORED_BY_TRANSFORM, OdpShapeWriter, type Aspects } from "./emit/shape"
 import { slideDiffers } from "./meaning"
-import { pageNames } from "./integrity"
+import { savedPageNames } from "./integrity"
 import type { OdpWriteSource } from "./source"
 import { OdpStyles, takenInStreams } from "./styles"
 import { isRefused } from "../../presentation/refusal"
@@ -101,25 +101,17 @@ interface DeckPages {
 	readonly index: ReadonlyMap<SlideRef, number>
 }
 
-// The deck's pages as every page's proof reads them, made once per deck state (an op proving every page reads them
-// a thousand times over).
-const deckPagesCache = new WeakMap<Deck, DeckPages>()
+// The deck's pages as every page's proof reads them, made once per reading and deck state (an op proving every page
+// reads them a thousand times over).
+const deckPagesCache = new WeakMap<OdpWriteSource["parts"], DeckPages>()
 
 function deckPages(deck: Deck, parts: OdpWriteSource["parts"]): DeckPages {
-	const held = deckPagesCache.get(deck)
+	const held = deckPagesCache.get(parts)
 
 	if (held !== undefined && held.slides === deck.slides && held.length === deck.slides.length && held.revision === deck.revision)
 		return held
 
-	const names = pageNames(
-		deck,
-		ref => deck.nodes.get(ref)?.name ?? parts.pageName(ref),
-		ref => {
-			const own = parts.pageName(ref)
-
-			return own !== undefined && own === (deck.nodes.get(ref)?.name ?? own)
-		}
-	)
+	const names = savedPageNames(deck, parts)
 	// A jump written to a page reads back as the session's ref for it.
 	const pages = new Map<string, SlideRef>()
 
@@ -134,7 +126,7 @@ function deckPages(deck: Deck, parts: OdpWriteSource["parts"]): DeckPages {
 		index: new Map(deck.slides.map((ref, at) => [ref, at]))
 	}
 
-	deckPagesCache.set(deck, made)
+	deckPagesCache.set(parts, made)
 
 	return made
 }
@@ -177,11 +169,16 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 	if (fragment === undefined || src?.format !== "odp") return { shapes, locked, movable, failures }
 
 	const { names, pages, index } = deckPages(deck, parts)
+	// Shapes read from held markup may name styles a save retired.
+	const held = source.heldContext()
 	const taken = takenInStreams(parts)
 	const fragments = new WeakMap([[fragment.document, fragment]])
+
+	for (const name of source.retired.keys()) taken.add(name)
+
 	const styles = new OdpStyles(
 		{
-			context: parts.context,
+			context: held,
 			stylesFragment: parts.stylesFragment,
 			fragmentOf: document => fragments.get(document),
 			sourceFragment: ref => source.fragmentOf(ref),
@@ -224,6 +221,7 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 	if (attempts.length > 0) {
 		const read = readBack(
 			parts,
+			held.sheet,
 			fragment,
 			slide.kind,
 			styles,
@@ -310,6 +308,7 @@ function rootOpen(content: Uint8Array): Uint8Array {
 // The written elements read by the reader, with the styles the writing made added to the content's automatic ones.
 function readBack(
 	parts: OdpWriteSource["parts"],
+	base: OdfStyleSheet,
 	fragment: Fragment,
 	kind: SlideNode["kind"],
 	styles: OdpStyles,
@@ -317,9 +316,9 @@ function readBack(
 	pages: ReadonlyMap<string, SlideRef>
 ): ShapeNode[] | ReturnType<typeof refused> {
 	const added = styles.markup(elements.map(element => decodeUtf8(element, 0, element.length)))
-	let sheet = parts.sheet
+	let sheet = base
 
-	// The new styles read over the reading's sheet: the content stream is never read again for a page.
+	// The new styles read over the sheet the shapes were read with: the content stream is never read again for a page.
 	if (!styles.empty) {
 		const marker = encodeUtf8(`<office:automatic-styles>${added}</office:automatic-styles>`)
 
@@ -328,7 +327,7 @@ function readBack(
 			concatBytes([rootOpen(parts.content.bytes), marker, encodeUtf8("<office:body/>"), parts.content.rootClose])
 		)
 
-		sheet = parts.sheet.withAutomatic({
+		sheet = base.withAutomatic({
 			document,
 			namespaces: new Namespaces(document),
 			root: document.documentElement(),

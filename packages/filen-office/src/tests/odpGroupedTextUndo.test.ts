@@ -200,3 +200,93 @@ describe("a group with a turned member resized, then the member moved", () => {
 		for (const field of ["x", "y", "cx", "cy"] as const) expect(Math.abs(moved[field] - read[field])).toBeLessThanOrEqual(4)
 	})
 })
+
+// A group's member names, each nested group as a list of its own.
+type Tree = (string | Tree)[]
+
+function tree(group: ShapeNode | undefined): Tree {
+	return (group?.children ?? []).map(child => (child.kind === "grpSp" ? tree(child) : child.name))
+}
+
+describe("a group's member list changed", () => {
+	const rect = (name: string, x: number): string =>
+		`<draw:rect draw:name="${name}" svg:x="${String(x)}cm" svg:y="1cm" svg:width="1cm" svg:height="1cm"/>`
+	const NESTED = `<draw:g draw:name="Group">${rect("A", 1)}${rect("B", 3)}<draw:g draw:name="Inner">${rect("D", 5)}${rect("E", 7)}${rect("F", 9)}</draw:g>${rect("C", 11)}</draw:g>${rect("Top", 13)}`
+	const source = (): Uint8Array => odpBytes({ body: `<draw:page draw:name="One" draw:master-page-name="M">${NESTED}</draw:page>` })
+	const find = (shapes: readonly ShapeNode[], name: string): ShapeNode | undefined => {
+		for (const shape of shapes) {
+			const found = shape.name === name ? shape : find(shape.children ?? [], name)
+
+			if (found !== undefined) return found
+		}
+
+		return undefined
+	}
+
+	async function read(d: Drive): Promise<{ slide: SlideRef; shapes: readonly ShapeNode[] }> {
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+
+		return { slide, shapes: (d.session.deck.nodes.get(slide) as SlideNode).shapes }
+	}
+
+	const WHOLE: Tree = ["A", "B", ["D", "E", "F"], "C"]
+
+	it.each<[string, "delete" | "front" | "ungroup", string, Tree]>([
+		["an inner member deleted", "delete", "B", ["A", ["D", "E", "F"], "C"]],
+		["the last member deleted", "delete", "C", ["A", "B", ["D", "E", "F"]]],
+		["a member brought to the front", "front", "A", ["B", ["D", "E", "F"], "C", "A"]],
+		["a nested group's member deleted", "delete", "E", ["A", "B", ["D", "F"], "C"]],
+		["a nested group's member brought to the front", "front", "D", ["A", "B", ["E", "F", "D"], "C"]],
+		["a nested group ungrouped", "ungroup", "Inner", ["A", "B", "D", "E", "F", "C"]]
+	])("%s: saves, and saves its undo", async (_, what, name, expected) => {
+		const d = await driveSession(source(), "odp")
+		const { slide, shapes } = await read(d)
+		const id = find(shapes, name)?.id as number
+		const saved = async (): Promise<Tree> => {
+			const outcome = await d.save()
+
+			expect(outcome.result).toMatchObject({ kind: "written" })
+
+			return tree(find((await read(await driveSession(outcome.bytes as Uint8Array, "odp"))).shapes, "Group"))
+		}
+
+		expect(
+			await d.command(
+				what === "delete"
+					? { family: "shape", kind: "delete", slide, shapes: [id] }
+					: what === "front"
+						? { family: "shape", kind: "zOrder", slide, shapes: [id], to: "front" }
+						: { family: "shape", kind: "ungroup", slide, group: id }
+			)
+		).toMatchObject({ ok: true })
+		expect(await saved()).toEqual(expected)
+		expect((await d.save()).result.kind).toBe("unchanged")
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await saved()).toEqual(WHOLE)
+	})
+
+	it("a member deleted, then another shape of the page moved: both are saved", async () => {
+		const d = await driveSession(source(), "odp")
+		const { slide, shapes } = await read(d)
+		const top = find(shapes, "Top") as ShapeNode
+
+		await d.command({ family: "shape", kind: "delete", slide, shapes: [find(shapes, "C")?.id as number] })
+		await d.command({
+			family: "shape",
+			kind: "setXfrm",
+			target: { slide, id: top.id },
+			xfrm: { ...(top.xfrm as Xfrm), y: 3_600_000 }
+		})
+
+		const outcome = await d.save()
+
+		expect(outcome.result).toMatchObject({ kind: "written" })
+
+		const back = (await read(await driveSession(outcome.bytes as Uint8Array, "odp"))).shapes
+
+		expect(tree(find(back, "Group"))).toEqual(["A", "B", ["D", "E", "F"]])
+		expect(find(back, "Top")?.xfrm?.y).toBe(3_600_000)
+	})
+})

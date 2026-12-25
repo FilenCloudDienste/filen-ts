@@ -1,4 +1,5 @@
 import type { CustomShow, Deck, Refused, SlideRef } from "../../presentation/model"
+import type { OdpParts } from "../read/document"
 import { XmlEditor, decodeUtf8, escapeAttribute, type XmlDocument } from "../../xml/index"
 import { newSettingsAttributes, type SettingsAttribute } from "./emit/presentation"
 
@@ -9,13 +10,26 @@ import { newSettingsAttributes, type SettingsAttribute } from "./emit/presentati
 //   - custom shows list the names of the pages they hold, as the deck now has them (a deleted page leaves them);
 //   - the show's start page, when it is gone, is no longer named;
 //   - a copied page's xml:id and draw:id values are renamed (an ID is unique in the document) and the references
-//     inside the copy to them follow (animation targets and timing, connector ends, caption ids).
+//     inside the copy to them follow (animation targets and timing, connector ends, caption ids, form controls).
 
-// The pages' names after the save: each page's own, a duplicate's made unique.
+// The pages' names a save onto the file `parts` read writes: a page of that file keeps the name it has there, and no
+// other page takes a name the file gave a page deleted since (a link the file holds would name it).
+export function savedPageNames(deck: Deck, parts: OdpParts): Map<SlideRef, string> {
+	return pageNames(
+		deck,
+		ref => parts.pageName(ref) ?? deck.nodes.get(ref)?.name,
+		ref => parts.pageName(ref) !== undefined,
+		parts.pageRefs().map(ref => parts.pageName(ref) ?? "")
+	)
+}
+
+// The pages' names after the save: each page's own, a duplicate's made unique. `held`: names only the pages owning
+// them take.
 export function pageNames(
 	deck: Deck,
 	nameOf: (ref: SlideRef) => string | undefined,
-	owns: (ref: SlideRef) => boolean = () => false
+	owns: (ref: SlideRef) => boolean = () => false,
+	held: readonly string[] = []
 ): Map<SlideRef, string> {
 	const out = new Map<SlideRef, string>()
 	const used = new Set<string>()
@@ -31,6 +45,8 @@ export function pageNames(
 		used.add(name)
 		out.set(ref, name)
 	}
+
+	for (const name of held) used.add(name)
 
 	for (const ref of deck.slides) {
 		if (out.has(ref)) continue
@@ -73,7 +89,7 @@ export function pageNames(
 	return out
 }
 
-const ID_ATTRIBUTES: ReadonlySet<string> = new Set(["xml:id", "draw:id", "text:id"])
+const ID_ATTRIBUTES: ReadonlySet<string> = new Set(["xml:id", "draw:id", "text:id", "form:id"])
 // Elements whose draw:id is a number local to its shape (§19.135: a glue point's), not a document ID.
 const LOCAL_IDS: ReadonlySet<string> = new Set(["draw:glue-point"])
 // Attributes holding an ID of the same page (IDREF), by their local names in the namespaces ODF defines them in.
@@ -85,8 +101,11 @@ const IDREF_ATTRIBUTES: ReadonlySet<string> = new Set([
 	"draw:caption-id",
 	"presentation:master-element",
 	"text:continue-list",
-	"draw:chain-next-name"
+	"draw:chain-next-name",
+	"draw:control"
 ])
+// A label's list of the controls it is for (ODF 1.3 Part 3 §19.264), as LibreOffice writes it: comma-separated.
+const LABEL_FOR = "form:for"
 // SMIL begin/end lists, whose syncbase and event values name an ID ("id2.click", "pid1.begin+0.5s").
 const TIMING_ATTRIBUTES: ReadonlySet<string> = new Set(["smil:begin", "smil:end"])
 
@@ -253,6 +272,13 @@ export function withRenamedIds(
 				const next = name === "anim:sub-item" ? undefined : renamed.get(attribute.value)
 
 				if (next !== undefined) editor.setAttribute(node, attribute.name, next)
+			} else if (name === LABEL_FOR) {
+				const next = attribute.value
+					.split(",")
+					.map(id => renamed.get(id.trim()) ?? id)
+					.join(",")
+
+				if (next !== attribute.value) editor.setAttribute(node, attribute.name, next)
 			} else if (TIMING_ATTRIBUTES.has(name)) {
 				const next = renamedTiming(attribute.value, renamed)
 

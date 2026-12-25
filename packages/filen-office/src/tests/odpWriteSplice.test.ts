@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest"
-import type { ShapeNode } from "../core/presentation/model"
+import { effectPreset } from "../core/anim/presets/effects/index"
+import { insertShapeOp } from "../core/presentation/edit/commands/insert"
+import { addEffectsOp } from "../core/presentation/edit/commands/timing"
+import type { DeckOp } from "../core/presentation/edit/ops"
+import type { ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
+import { review } from "../dom/presentation/engine/review"
 import { odpBytes, plainText } from "./odpFixtures"
+import { driveSession } from "./odpWriteDrive"
 import { changes, entriesOf, ODP_DECK, odpDeck, openOdpDeck, saveDeck, shapeNamed, slideAt, text, touched } from "./odpWriteFixtures"
 import { DEFAULTS, savedOdpShow } from "./showSettingsFixtures"
 
@@ -257,5 +263,95 @@ describe("ODP splice writer", () => {
 		opened.deck.gate.push("signed")
 
 		expect((await saveDeck(opened, changes())).outcome).toMatchObject({ kind: "refused", reason: "viewOnly" })
+	})
+})
+
+describe("ODP splice writer: a page the source closes on its own start tag", () => {
+	const OTHER = '<draw:page draw:name="Other" draw:master-page-name="M"/>'
+	const body = `<draw:page draw:name="Blank" draw:master-page-name="M"/>${OTHER}`
+
+	async function edited(ops: readonly ((slide: SlideNode, d: Awaited<ReturnType<typeof driveSession>>) => DeckOp | undefined)[]) {
+		const d = await driveSession(odpBytes({ body }))
+		const ref = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, ref)
+
+		for (const op of ops) {
+			const made = op(d.session.deck.nodes.get(ref) as SlideNode, d)
+
+			if (made === undefined) throw new Error("no op")
+
+			expect(await d.command(made)).toMatchObject({ ok: true })
+		}
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		const content = text((await entriesOf(saved.bytes as Uint8Array)).get("content.xml"))
+		const reopened = await driveSession(saved.bytes as Uint8Array)
+		const again = reopened.session.deck.slides[0] as SlideRef
+		const { comments } = await review(reopened.context, again)
+
+		expect(content).toContain(OTHER)
+
+		return { d, content, comments, node: reopened.session.deck.nodes.get(again) as SlideNode, deck: reopened.session.deck }
+	}
+
+	const comment = (slide: SlideNode): DeckOp => ({
+		family: "comment",
+		kind: "add",
+		slide: slide.ref,
+		comment: { id: "odf:new", author: "", text: "Look", created: "2026-10-28T08:00:00.000Z" },
+		authorName: "Eve"
+	})
+	const hide = (slide: SlideNode): DeckOp => ({ family: "slide", kind: "hide", slides: [slide.ref], hidden: true })
+	const shape = (slide: SlideNode, d: Awaited<ReturnType<typeof driveSession>>): DeckOp | undefined =>
+		insertShapeOp(d.session.deck, slide.ref, "ellipse", 900)
+	const own = (node: SlideNode): ShapeNode[] => node.shapes.filter(each => each.synthetic !== true)
+
+	it("writes a comment added to it, with and without a change of the page's attributes", async () => {
+		expect((await edited([comment])).comments.map(each => each.text)).toEqual(["Look"])
+
+		const both = await edited([hide, comment])
+
+		expect(both.comments.map(each => each.text)).toEqual(["Look"])
+		expect(both.node.hidden).toBe(true)
+	})
+
+	it("writes a shape inserted into it, its effect and its notes, and the undo of them", async () => {
+		const { d, node, deck } = await edited([
+			shape,
+			slide =>
+				addEffectsOp(slide.ref, [], [{ id: own(slide)[0]?.id ?? 0 }], { preset: effectPreset("entr", 10) as never, aspect: 4 / 3 }),
+			slide => ({
+				family: "notes",
+				kind: "setNotes",
+				slide: slide.ref,
+				body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Said", rPr: {} }] }] } as never
+			})
+		])
+
+		expect(own(node)).toHaveLength(1)
+		expect(node.timing).toBeDefined()
+		expect(node.notes === undefined ? [] : deck.nodes.get(node.notes)?.shapes.map(plainText)).toContain("Said")
+
+		for (let k = 0; k < 3; k++) expect(await d.undo()).toMatchObject({ ok: true })
+
+		const undone = await d.save()
+
+		expect(undone.result).toMatchObject({ kind: "written" })
+		expect(own(slideAt(await openOdpDeck(undone.bytes as Uint8Array), 0))).toEqual([])
+	})
+
+	it("writes a copy of it holding a new shape", async () => {
+		const { deck, node } = await edited([shape, slide => ({ family: "slide", kind: "duplicate", slide: slide.ref })])
+
+		expect(deck.slides).toHaveLength(3)
+		expect(own(node)).toHaveLength(1)
+	})
+
+	it("keeps it closed on its start tag when only its attributes change", async () => {
+		expect((await edited([hide])).content).toMatch(/<draw:page draw:name="Blank"[^>]*\/><draw:page draw:name="Other"/u)
 	})
 })

@@ -95,6 +95,38 @@ describe("ODP saves of shape deletes and their undo", () => {
 	})
 })
 
+describe("ODP duplicates of a shape whose markup the writer does not write again", () => {
+	for (const first of [true, false])
+		it(`copies its markup, ${first ? "before" : "after"} another edit of its page`, async () => {
+			const skewed =
+				'<draw:frame draw:name="Skewed" svg:width="4cm" svg:height="2cm" draw:transform="skewX (0.3) translate (2cm 2cm)"><draw:text-box><text:p>Skewed</text:p></draw:text-box></draw:frame>'
+			const plain =
+				'<draw:frame draw:name="Plain" svg:x="1cm" svg:y="8cm" svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>Plain</text:p></draw:text-box></draw:frame>'
+			const h = await driveSession(
+				odpBytes({ body: `<draw:page draw:name="One" draw:master-page-name="M">${skewed}${plain}</draw:page>` })
+			)
+			const { ref } = await slide(h, 0)
+			const duplicate = async (name: string): Promise<unknown> =>
+				h.command({
+					family: "shape",
+					kind: "duplicate",
+					slide: ref,
+					shapes: [shapeNamed(await slide(h, 0), name).id],
+					dx: 0,
+					dy: 0
+				})
+
+			if (!first) expect(await duplicate("Plain")).toMatchObject({ ok: true })
+
+			expect(await duplicate("Skewed")).toMatchObject({ ok: true })
+
+			const { result, bytes } = await h.save()
+
+			expect(result.kind).toBe("written")
+			expect(text((await entriesOf(bytes as Uint8Array)).get("content.xml")).match(/skewX/gu)).toHaveLength(2)
+		})
+})
+
 describe("ODP pages that jump to other pages", () => {
 	it("proves a shape linked to another page and a text link without locking them", async () => {
 		const opened = await openOdpDeck(odpDeck())
@@ -219,6 +251,336 @@ function dressedDeck(): Uint8Array {
 		body: ODP_DECK.body.replace('<draw:page draw:name="Middle"', '<draw:page draw:name="Middle" draw:style-name="dp1"')
 	})
 }
+
+// A deck whose last page and last shape are the only users of their automatic styles (a delete's save retires them).
+function ownStyles(): Uint8Array {
+	return odpBytes({
+		...ODP_DECK,
+		automatic: `${ODP_DECK.automatic ?? ""}<style:style style:name="dpEnd" style:family="drawing-page"><style:drawing-page-properties presentation:background-visible="true" draw:fill="solid" draw:fill-color="#112233" presentation:transition-type="automatic" presentation:duration="PT00H00M05S" presentation:display-footer="true"/></style:style><style:style style:name="grOwn" style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#ff0000" draw:stroke="solid" svg:stroke-color="#00ff00" draw:shadow="visible" draw:shadow-offset-x="0.3cm" draw:shadow-offset-y="0.3cm"/></style:style>`,
+		body: ODP_DECK.body.replace(
+			'<draw:page draw:name="End" draw:master-page-name="M">',
+			'<draw:page draw:name="End" draw:style-name="dpEnd" draw:master-page-name="M"><draw:rect draw:name="Own" draw:style-name="grOwn" svg:x="1cm" svg:y="8cm" svg:width="4cm" svg:height="2cm"/>'
+		)
+	})
+}
+
+describe("ODP saves of restored markup whose automatic style a save retired", () => {
+	const hide = async (h: Session, ref: SlideRef, hidden: boolean) =>
+		expect(await h.command({ family: "slide", kind: "hide", slides: [ref], hidden })).toMatchObject({ ok: true })
+	const save = async (h: Session): Promise<Uint8Array> => {
+		const saved = await h.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+
+		return saved.bytes as Uint8Array
+	}
+
+	for (const [name, before] of [
+		["hidden before its delete", true],
+		["hidden after the undo of its delete", false]
+	] as const)
+		it(`keeps the background, transition and footer flag of a slide ${name}`, async () => {
+			const h = await driveSession(ownStyles())
+			const end = await slide(h, 2)
+			const { background, transition } = end
+
+			expect([background, transition]).not.toContain(undefined)
+			if (before) await hide(h, end.ref, true)
+			expect(await h.command({ family: "slide", kind: "delete", slides: [end.ref] })).toMatchObject({ ok: true })
+			await save(h)
+			expect(await h.undo()).toMatchObject({ ok: true })
+			if (!before) await hide(h, end.ref, true)
+
+			const bytes = await save(h)
+			const back = slideAt(await openOdpDeck(bytes), 2)
+
+			expect(back.hidden).toBe(true)
+			expect(back.background).toEqual(background)
+			expect(back.transition).toEqual(transition)
+			expect(text((await entriesOf(bytes)).get("content.xml"))).toContain('presentation:display-footer="true"')
+		})
+
+	it("keeps the line and shadow of a restored shape given another fill", async () => {
+		const h = await driveSession(ownStyles())
+		const end = await slide(h, 2)
+		const own = shapeNamed(end, "Own")
+
+		expect(await h.command({ family: "shape", kind: "delete", slide: end.ref, shapes: [own.id] })).toMatchObject({ ok: true })
+		await save(h)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setProps",
+				target: { slide: end.ref, id: own.id },
+				props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "0000FF" } } }
+			})
+		).toMatchObject({ ok: true })
+
+		const back = shapeNamed(slideAt(await openOdpDeck(await save(h)), 2), "Own")
+
+		expect(back.props?.fill).toMatchObject({ kind: "solid", color: { rgb: "0000FF" } })
+		expect(back.props?.ln).toEqual(own.props?.ln)
+		expect(back.props?.effects).toEqual(own.props?.effects)
+	})
+
+	it("lets a shape on a copy of a restored slide be edited", async () => {
+		const own =
+			'<style:style style:name="grText" style:family="graphic"><style:graphic-properties draw:fill="none" draw:textarea-vertical-align="middle" fo:padding-left="1cm"/></style:style><style:style style:name="pOwn" style:family="paragraph"><style:paragraph-properties fo:text-align="end"/></style:style>'
+		const h = await driveSession(
+			odpBytes({
+				automatic: own,
+				body:
+					'<draw:page draw:name="One" draw:master-page-name="M"><draw:custom-shape draw:name="Own" draw:style-name="grText" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><text:p text:style-name="pOwn">Text</text:p><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape></draw:page>' +
+					'<draw:page draw:name="Two" draw:master-page-name="M"/>'
+			})
+		)
+		const first = await slide(h, 0)
+		const { text: body } = shapeNamed(first, "Own")
+
+		expect(await h.command({ family: "slide", kind: "delete", slides: [first.ref] })).toMatchObject({ ok: true })
+		await save(h)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(await h.command({ family: "slide", kind: "duplicate", slide: first.ref })).toMatchObject({ ok: true })
+
+		const copy = await slide(h, 1)
+
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setProps",
+				target: { slide: copy.ref, id: shapeNamed(copy, "Own").id },
+				props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "0000FF" } } }
+			})
+		).toMatchObject({ ok: true })
+
+		const back = shapeNamed(slideAt(await openOdpDeck(await save(h)), 1), "Own")
+
+		expect(back.props?.fill).toMatchObject({ kind: "solid", color: { rgb: "0000FF" } })
+		expect(body?.bodyPr).toMatchObject({ anchor: "ctr" })
+		expect(back.text?.bodyPr).toEqual(body?.bodyPr)
+		expect(back.text?.paragraphs[0]?.pPr.algn).toBe("r")
+	})
+
+	it("keeps what only the file says of a shape copied on a slide deleted, saved and restored", async () => {
+		const h = await driveSession(
+			odpBytes({
+				body:
+					'<draw:page draw:name="One" draw:master-page-name="M"><draw:rect draw:name="A" draw:layer="controls" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/></draw:page>' +
+					'<draw:page draw:name="Two" draw:master-page-name="M"/>'
+			})
+		)
+		const first = await slide(h, 0)
+		const shapes = [shapeNamed(first, "A").id]
+
+		expect(await h.command({ family: "shape", kind: "duplicate", slide: first.ref, shapes, dx: 1_800_000, dy: 0 })).toMatchObject({
+			ok: true
+		})
+		expect(await h.command({ family: "slide", kind: "delete", slides: [first.ref] })).toMatchObject({ ok: true })
+		await save(h)
+		expect(await h.undo()).toMatchObject({ ok: true })
+
+		const bytes = await save(h)
+		const content = text((await entriesOf(bytes)).get("content.xml"))
+
+		expect(content.match(/draw:layer="controls"/gu)).toHaveLength(2)
+		expect(slideAt(await openOdpDeck(bytes), 0).shapes).toHaveLength(2)
+	})
+
+	it("gives a new style no name restored markup has though no style has it", async () => {
+		const box = (name: string, x: number): string =>
+			`<draw:rect draw:name="${name}" draw:style-name="gr1" svg:x="${String(x)}cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/>`
+		const page = (name: string, shapes: string): string =>
+			`<draw:page draw:name="${name}" draw:master-page-name="M">${shapes}</draw:page>`
+		const h = await driveSession(odpBytes({ body: page("One", box("A", 1) + box("B", 5)) + page("Two", "") }))
+		const first = await slide(h, 0)
+
+		expect(await h.command({ family: "slide", kind: "delete", slides: [first.ref] })).toMatchObject({ ok: true })
+		await save(h)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setProps",
+				target: { slide: first.ref, id: shapeNamed(first, "B").id },
+				props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } }
+			})
+		).toMatchObject({ ok: true })
+
+		const back = slideAt(await openOdpDeck(await save(h)), 0)
+
+		expect(shapeNamed(back, "A").props?.fill).toBeUndefined()
+		expect(shapeNamed(back, "B").props?.fill).toMatchObject({ kind: "solid" })
+	})
+
+	it("writes a page edited after the undo of a saved slide size change against the styles that undo put back", async () => {
+		const source = ownStyles()
+		const h = await driveSession(source)
+		const end = await slide(h, 2)
+
+		for (let index = 0; index < 2; index++) await slide(h, index)
+
+		expect(await h.command({ family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale: "ensureFit" })).toMatchObject({
+			ok: true
+		})
+		await save(h)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		await hide(h, end.ref, true)
+
+		const bytes = await save(h)
+		const styles = async (each: Uint8Array): Promise<string> => text((await entriesOf(each)).get("styles.xml"))
+		const back = slideAt(await openOdpDeck(bytes), 2)
+		const was = slideAt(await openOdpDeck(source), 2)
+
+		expect(await styles(bytes)).toBe(await styles(source))
+		expect(back.hidden).toBe(true)
+		expect(back.background).toEqual(was.background)
+		expect(back.transition).toEqual(was.transition)
+		expect(shapeNamed(back, "Own").xfrm).toEqual(shapeNamed(was, "Own").xfrm)
+		expect(shapeNamed(back, "Own").props).toEqual(shapeNamed(was, "Own").props)
+	})
+})
+
+// Every "#name" link of a saved deck that names no page of it, with the pages' names.
+async function links(bytes: Uint8Array): Promise<{ readonly pages: string[]; readonly dead: string[] }> {
+	const content = text((await entriesOf(bytes)).get("content.xml"))
+	const pages = await pageNames(bytes)
+
+	return { pages, dead: [...content.matchAll(/xlink:href="#([^"]*)"/gu)].map(m => m[1] ?? "").filter(name => !pages.includes(name)) }
+}
+
+describe("ODP pages named by links, duplicated and deleted", () => {
+	const remove = (h: Session, ref: SlideRef) => h.command({ family: "slide", kind: "delete", slides: [ref] })
+
+	async function linked(textOnly = true): Promise<{ h: Session; end: SlideRef }> {
+		const h = await driveSession(odpDeck())
+
+		for (let index = 0; index < 3; index++) await slide(h, index)
+
+		// Only the text links to the last page: the linking page has nothing else to write.
+		if (textOnly) {
+			const middle = await slide(h, 1)
+
+			await h.command({ family: "shape", kind: "delete", slide: middle.ref, shapes: [shapeNamed(middle, "Jump").id] })
+			expect((await h.save()).result.kind).toBe("written")
+		}
+
+		return { h, end: h.session.deck.slides[2] as SlideRef }
+	}
+
+	for (const between of [true, false])
+		it(`saves a copy kept without its original, ${between ? "saved in between" : "before any save"}`, async () => {
+			const { h, end } = await linked()
+
+			expect(await h.command({ family: "slide", kind: "duplicate", slide: end })).toMatchObject({ ok: true })
+			if (between) expect((await h.save()).result.kind).toBe("written")
+			expect(await remove(h, end)).toMatchObject({ ok: true })
+
+			const saved = await h.save()
+
+			expect(saved.result).toMatchObject({ kind: "written" })
+			expect(await links(saved.bytes!)).toEqual({ pages: ["Intro", "Middle", "End (2)"], dead: [] })
+			expect((await h.save()).result.kind).toBe("unchanged")
+		})
+
+	it("keeps a link to a copy alive when its original is deleted after a save", async () => {
+		const { h, end } = await linked(false)
+
+		await h.command({ family: "slide", kind: "duplicate", slide: end })
+
+		const copy = h.session.deck.slides[3] as SlideRef
+		const intro = await slide(h, 0)
+
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setAction",
+				target: { slide: intro.ref, id: shapeNamed(intro, "Box").id },
+				trigger: "click",
+				action: { kind: "slide", slide: copy }
+			} as never)
+		).toMatchObject({ ok: true })
+		expect((await h.save()).result.kind).toBe("written")
+		expect(await remove(h, end)).toMatchObject({ ok: true })
+
+		const saved = await h.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+		expect((await links(saved.bytes!)).dead).toEqual([])
+	})
+
+	it("keeps the links alive when the delete is undone and the copy deleted, a save after each", async () => {
+		const { h, end } = await linked()
+
+		await h.command({ family: "slide", kind: "duplicate", slide: end })
+
+		const copy = h.session.deck.slides[3] as SlideRef
+
+		expect((await h.save()).result.kind).toBe("written")
+		await remove(h, end)
+		expect((await h.save()).result.kind).toBe("written")
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect((await h.save()).result.kind).toBe("written")
+		await remove(h, copy)
+
+		const saved = await h.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+		expect((await links(saved.bytes!)).dead).toEqual([])
+	})
+})
+
+describe("ODP pages that share a name or have none", () => {
+	const paged = (names: readonly (string | undefined)[]): Uint8Array =>
+		odpBytes({
+			body: names
+				.map(
+					(name, k) =>
+						`<draw:page${name === undefined ? "" : ` draw:name="${name}"`} draw:master-page-name="M"><draw:rect draw:name="S${String(k)}" svg:x="1cm" svg:y="8cm" svg:width="4cm" svg:height="2cm"/></draw:page>`
+				)
+				.join("")
+		})
+	const shapesOf = async (bytes: Uint8Array): Promise<(string | undefined)[]> =>
+		(await openOdpDeck(bytes)).deck.slides.length === 0
+			? []
+			: await openOdpDeck(bytes).then(opened => opened.deck.slides.map((_, at) => slideAt(opened, at).shapes[0]?.name))
+
+	for (const [what, names] of [
+		["the name of an earlier one", ["page", "page"]],
+		["an empty name", ["a", ""]]
+	] as const)
+		it(`saves an edit of the first page while a later page with ${what} is not read`, async () => {
+			const h = await driveSession(paged(names))
+			const [first, second] = h.session.deck.slides as [SlideRef, SlideRef]
+
+			expect(await h.command({ family: "slide", kind: "hide", slides: [first], hidden: true })).toMatchObject({ ok: true })
+			expect(h.session.deck.nodes.has(second)).toBe(false)
+
+			const saved = await h.save()
+
+			expect(saved.result).toMatchObject({ kind: "written" })
+			expect(new Set(await pageNames(saved.bytes!)).size).toBe(2)
+			expect(await shapesOf(saved.bytes!)).toEqual(["S0", "S1"])
+			expect((await h.save()).result.kind).toBe("unchanged")
+		})
+
+	for (const read of [false, true])
+		it(`saves pages without names moved by a delete, ${read ? "each read" : "none read"}`, async () => {
+			const h = await driveSession(paged([undefined, undefined, undefined]))
+
+			if (read) for (let index = 0; index < 3; index++) await slide(h, index)
+
+			expect(await h.command({ family: "slide", kind: "delete", slides: [h.session.deck.slides[0] as SlideRef] })).toMatchObject({
+				ok: true
+			})
+
+			const saved = await h.save()
+
+			expect(saved.result).toMatchObject({ kind: "written" })
+			expect(await pageNames(saved.bytes!)).toEqual(["page2", "page3"])
+			expect(await shapesOf(saved.bytes!)).toEqual(["S1", "S2"])
+		})
+})
 
 describe("ODP edit chains", () => {
 	it("saves the undo of a saved slide delete, page background and transition included, and every save after", async () => {

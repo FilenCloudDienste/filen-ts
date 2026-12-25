@@ -8,24 +8,24 @@ import { cropToClip, readShapeElements, type ShapeScope } from "../read/shapes"
 import {
 	PresentationError,
 	refused,
+	type Action,
 	type Deck,
 	type Refused,
 	type ShapeNode,
 	type SlideNode,
 	type SlideRef,
 	type SourceRef,
-	type TableCell,
 	type Xfrm
 } from "../../presentation/model"
 import { Namespaces, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
 import { contentScaleOf, heldStyles, textScaleOf, whole } from "../../presentation/edit/apply/design"
 import { sourcePictureSize } from "../../presentation/edit/apply/picture"
-import { inheritedDeclarations } from "../../presentation/edit/canonical"
+import { withDeclarations } from "../../presentation/edit/canonical"
 import { isIssuedName } from "../../presentation/issuedNames"
 import { markupScaleOf, noteMarkupScale } from "../../presentation/edit/markupScale"
 import { RAW_PART_PREFIX } from "../../presentation/edit/ops"
-import { forEachShape } from "../../presentation/shapes"
+import { cellsOf, forEachShape } from "../../presentation/shapes"
 import { addSessionResources, missingSessionResources, odpMasterName } from "./emit/design"
 
 // The source an ODP save writes from: the package the deck was read from, its pages in content order with their byte
@@ -63,24 +63,20 @@ export interface TextOutline {
 	readonly paragraphs: readonly (SourceRef | undefined)[]
 }
 
-// A shape as a snapshot had it: where it was read from, its text, its frame, the image it showed (imageOf), its table's
-// cells row by row, and its members.
+// A shape as a snapshot had it: where it was read from, its text, its frame, the image it showed (imageOf), its click
+// action, its table's cells row by row, and its members.
 export interface ShapeOutline extends TextOutline {
 	readonly id: number
 	readonly src: SourceRef | undefined
 	readonly frame: ShapeNode["frame"]
 	readonly image: string | undefined
+	readonly click: Action | undefined
 	readonly cells: readonly (TextOutline & { readonly src: SourceRef | undefined })[]
 	readonly children: readonly ShapeOutline[]
 }
 
 function textOutline(text: ShapeNode["text"]): TextOutline {
 	return { text, paragraphs: text?.paragraphs.map(paragraph => paragraph.src) ?? [] }
-}
-
-// A shape's table cells, row by row (none for any other shape).
-export function cellsOf(shape: ShapeNode): readonly TableCell[] {
-	return shape.frame?.kind === "table" ? shape.frame.table.rows.flatMap(row => row.cells) : []
 }
 
 // The image a picture shows: its part or the registry id of one an edit inserted.
@@ -90,27 +86,31 @@ export function imageOf({ kind, props }: ShapeNode): string | undefined {
 	return fill === undefined || fill === "none" || fill.kind !== "picture" ? undefined : `${String(fill.inserted)} ${String(fill.part)}`
 }
 
+// A shape as it is now, but for its members.
+export function ownOutlineOf(shape: ShapeNode): ShapeOutline {
+	return {
+		id: shape.id,
+		src: shape.src,
+		...textOutline(shape.text),
+		frame: shape.frame,
+		image: imageOf(shape),
+		click: shape.actions?.click,
+		cells: cellsOf(shape).map(cell => ({ src: cell.src, ...textOutline(cell.text) })),
+		children: []
+	}
+}
+
 // The shapes a save writes, as they are now.
 export function outlineOf(shapes: readonly ShapeNode[]): readonly ShapeOutline[] {
 	return shapes.flatMap(shape =>
-		shape.synthetic === true
-			? []
-			: [
-					{
-						id: shape.id,
-						src: shape.src,
-						...textOutline(shape.text),
-						frame: shape.frame,
-						image: imageOf(shape),
-						cells: cellsOf(shape).map(cell => ({ src: cell.src, ...textOutline(cell.text) })),
-						children: outlineOf(shape.children ?? [])
-					}
-				]
+		shape.synthetic === true ? [] : [{ ...ownOutlineOf(shape), children: outlineOf(shape.children ?? []) }]
 	)
 }
 
-// A time node as a snapshot had it: where it was read from and how many nodes it held.
+// A time node as a snapshot had it: where it was read from and how many nodes it held (`node`: itself, a new one once
+// edited).
 export interface TimeOutline {
+	readonly node: TimeNode
 	readonly id: number
 	readonly kind: TimeNode["kind"]
 	readonly src: SourceRef | undefined
@@ -120,12 +120,13 @@ export interface TimeOutline {
 
 // The time nodes a save writes (timeNodes), as they are now.
 export function timeOutlineOf(nodes: readonly TimeNode[]): readonly TimeOutline[] {
-	return nodes.map(({ kind, ctn }) => ({
-		id: ctn.id,
-		kind,
-		src: ctn.src,
-		children: ctn.children.length,
-		afterEffects: ctn.subTnLst?.length ?? 0
+	return nodes.map(node => ({
+		node,
+		id: node.ctn.id,
+		kind: node.kind,
+		src: node.ctn.src,
+		children: node.ctn.children.length,
+		afterEffects: node.ctn.subTnLst?.length ?? 0
 	}))
 }
 
@@ -521,7 +522,9 @@ export class OdpWriteSource {
 				// (A page the file names by another name than the deck: the copy that has it was deleted.)
 				.flatMap(ref => [this.parts.pageName(ref), deck.nodes.get(ref)?.name])
 				.filter((name): name is string => name !== undefined && name !== "")
-				.flatMap(name => [escapeAttribute(name), escapeAttribute(encodeURIComponent(name))])
+				// As it is, percent-encoded whole, or as a save writes it (only its percent signs encoded).
+				.flatMap(name => [name, encodeURIComponent(name), name.replace(/%/gu, "%25")])
+				.map(name => escapeAttribute(name))
 		)
 
 		if (names.size === 0) return []
@@ -607,33 +610,6 @@ function namesOne(page: Uint8Array, names: ReadonlySet<string>): boolean {
 	}
 
 	return false
-}
-
-// An element's bytes with the namespace declarations in scope at it added to its start tag.
-export function withDeclarations(document: XmlDocument, node: number): Uint8Array {
-	const raw = document.raw(node)
-	const own = new Set(document.attributes(node).map(attribute => attribute.name))
-	let extra = ""
-
-	for (const [prefix, uri] of inheritedDeclarations(document, node)) {
-		const name = prefix === "" ? "xmlns" : `xmlns:${prefix}`
-
-		if (own.has(name) || uri === "") continue
-
-		extra += ` ${name}="${escapeAttribute(uri)}"`
-	}
-
-	if (extra === "") return raw
-
-	const nameEnd = 1 + encodeUtf8(document.name(node)).length
-	const head = encodeUtf8(extra)
-	const out = new Uint8Array(raw.length + head.length)
-
-	out.set(raw.subarray(0, nameEnd), 0)
-	out.set(head, nameEnd)
-	out.set(raw.subarray(nameEnd), nameEnd + head.length)
-
-	return out
 }
 
 // One source per reading of a deck (the engine's session and the writer share it; a rebase makes a new one).

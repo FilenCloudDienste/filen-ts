@@ -22,11 +22,13 @@ import { inScope, rootScope } from "../../../anim/prune"
 import type { Fragment } from "../../read/context"
 import type { GivenIds, OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { odpTargetId } from "../../../anim/odf"
+import { sameDigest } from "../../../presentation/edit/changes"
+import { isRawPart } from "../../../presentation/edit/ops"
 import { connectorRoute, connectorType, isStraightConnector, odpNamedShapes, type ConnectorRoute } from "./connector"
 import { memberFactors } from "../../../drawingml/unturnedBox"
 import { withChildSpace } from "../../../presentation/groupSpace"
 import { lineEnds as boxLineEnds } from "../../../presentation/edit/commands/shape"
-import { boxPoint, odfGlueAt, shownShapes, siteAt, type ShownShape } from "../../../presentation/connectors"
+import { boxPoint, nearestSite, odfGlueAt, odfGluePoint, shownShapes, siteAt, type ShownShape } from "../../../presentation/connectors"
 import {
 	OdpStyles,
 	WRITTEN_NAMESPACES,
@@ -414,6 +416,11 @@ export function sourceSpan(document: XmlDocument, node: number, given: GivenIds 
 	return concatBytes([...chunks, document.bytes.subarray(from, end)])
 }
 
+// The id an element is named by: its xml:id, else its draw:id.
+export function namedBy(attributes: ReadonlyMap<string, string>): string | undefined {
+	return attributes.get("xml:id") ?? attributes.get("draw:id")
+}
+
 // Writes the shapes of one page (or of a notes page) as markup: patched source elements, copies by span, new ones.
 export class OdpShapeWriter {
 	readonly context: OdpEmitContext
@@ -646,7 +653,7 @@ export class OdpShapeWriter {
 		// rewritten tag.
 		const target = this.context.targetIds?.get(shape.id)
 
-		if (target !== undefined && target !== (ids.get("xml:id") ?? drawId))
+		if (target !== undefined && target !== namedBy(ids))
 			changes.push({ name: "xml:id", value: target }, { name: "draw:id", value: target })
 
 		// A connector's outline is its route, written with its ends.
@@ -664,7 +671,7 @@ export class OdpShapeWriter {
 		let renamed: string | undefined
 
 		if (aspects.connection === true && LINES.has(name)) {
-			const glue = this.glueChanges(shape, m, aspects.pristine)
+			const glue = this.glueChanges(shape, node, m, aspects.pristine)
 
 			appendAll(changes, glue)
 
@@ -1642,7 +1649,9 @@ export class OdpShapeWriter {
 
 		if (click === undefined) return { listeners: null, wrapper: wrapped ? null : undefined }
 
-		const listener = listenerMarkup(click, this.styles)
+		// A refused link the shape's element had around it (an undo puts it back): its href is all it says.
+		const linked = click.kind === "refused" && (click.what === "file" || click.what === "scheme")
+		const listener = listenerMarkup(linked ? { kind: "url", href: click.raw } : click, this.styles)
 
 		if (isRefused(listener)) return listener
 
@@ -1922,8 +1931,43 @@ export class OdpShapeWriter {
 		return { ref, point }
 	}
 
+	// Whether an element read with a shape names it by `name`: the id the save gives it, or one its own element has (whose
+	// draw:id may differ from its xml:id).
+	private isNamed(shape: ShapeNode, name: string): boolean {
+		const src = shape.src?.format === "odp" ? shape.src : undefined
+		const attributes = src === undefined ? undefined : this.styles.env.sourceFragment(src)?.attributes(src.node)
+
+		return this.context.targetIds?.get(shape.id) === name || attributes?.get("xml:id") === name || attributes?.get("draw:id") === name
+	}
+
+	// The id of the shape an end is glued to, for an element of held markup whose glue point is at the end's site already,
+	// though it reads otherwise by itself (a connector pasted, whose shape is in other markup): the point stays, which need
+	// not be one glueEnd gives a site. A glue point of the shape's own, or none, is where the end is: it stays while the
+	// line does and its element names the shape.
+	private keptGlue(shape: ShapeNode, node: number, which: "start" | "end", pristine: ShapeNode | undefined): string | undefined {
+		const glued = shape.connection?.[which]
+		const attributes = this.fragment?.attributes(node)
+		const named = attributes?.get(`draw:${which}-shape`)
+
+		this.shown ??= shownShapes(this.slide.shapes)
+
+		const target = glued === undefined ? undefined : this.shown.get(glued.id)
+
+		if (glued === undefined || named === undefined || target?.box === undefined || target.shape.synthetic === true) return undefined
+		if (this.fragment === undefined || !isRawPart(this.fragment.part)) return undefined
+
+		const index = attributes?.get(`draw:${which}-glue-point`)?.trim()
+		const point = index === undefined || index === "" ? undefined : odfGluePoint(target.box, Number(index))
+		const stays =
+			point === undefined
+				? pristine !== undefined && sameDigest(shape.xfrm, pristine.xfrm) && this.isNamed(target.shape, named)
+				: nearestSite(target.shape, target.box, point) === glued.idx
+
+		return stays ? this.targetIdOf(target.shape) : undefined
+	}
+
 	// The glue attributes of a connector's ends that differ from `pristine`'s (null: an end no longer glued).
-	private glueChanges(shape: ShapeNode, m: Affine, pristine: ShapeNode | undefined): AttributeChange[] {
+	private glueChanges(shape: ShapeNode, node: number, m: Affine, pristine: ShapeNode | undefined): AttributeChange[] {
 		const out: AttributeChange[] = []
 
 		for (const which of ["start", "end"] as const) {
@@ -1931,6 +1975,14 @@ export class OdpShapeWriter {
 			const was = pristine?.connection?.[which]
 
 			if (now?.id === was?.id && now?.idx === was?.idx) continue
+
+			const kept = this.keptGlue(shape, node, which, pristine)
+
+			if (kept !== undefined) {
+				out.push({ name: `draw:${which}-shape`, value: kept })
+
+				continue
+			}
 
 			const end = this.glueEnd(shape, which, m)
 

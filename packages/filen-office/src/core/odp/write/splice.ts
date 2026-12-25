@@ -34,7 +34,7 @@ import {
 } from "../../xml/index"
 import { concatBytes, isXmlNameEnd } from "../../xml/bytes"
 import type { Fragment } from "../read/context"
-import type { OdpParts } from "../read/document"
+import { placeName, type OdpParts } from "../read/document"
 import type { PageSpan } from "../read/scan"
 import type { ShapeScope } from "../read/shapes"
 import type { EmitPiece } from "../../pptx/write/types"
@@ -53,8 +53,8 @@ import {
 	markupNames,
 	newSettingsMarkup,
 	objectPath,
-	pageNames,
 	renameIds,
+	savedPageNames,
 	settingsMarkup,
 	withRenamedIds,
 	type MarkupNames
@@ -797,6 +797,14 @@ class Splicer {
 
 		if (isRefused(attributes)) return attributes
 
+		// A page without a name reads as its place's: one that moved is given the name it had.
+		if (
+			!attributes.has("draw:name") &&
+			!fragment.attributes(page).has("draw:name") &&
+			placeName(this.deck.slides.indexOf(node.ref)) !== name
+		)
+			attributes.set("draw:name", name)
+
 		const editor = new XmlEditor(document)
 		const slideEdits = this.container(editor, fragment, page, node, node.shapes, pristine.slide.shapes, context)
 
@@ -1132,7 +1140,13 @@ class Splicer {
 				if (name === undefined) continue
 
 				out.paragraphs.set(key, name)
-				give(src, [["xml:id", name], ...(fragment.attributes(src.node).has("text:id") ? ([["text:id", name]] as const) : [])])
+
+				const named = fragment.attributes(src.node)
+
+				give(
+					src,
+					(["xml:id", "text:id"] as const).filter(id => named.has(id)).map(id => [id, name])
+				)
 			}
 
 			// (Its other paragraphs are not written: their ids are free, for the ones written anew in their place too.)
@@ -1177,8 +1191,9 @@ class Splicer {
 	}
 
 	// The id each shape the page's timing targets or its connectors are glued to is named by: the one it was given
-	// (`given`), its element's own, else (one written from markup an undo held, from before it had an id) the one its
-	// element on the page has, which source spans name it by, else one unique in the document, which `give` sets.
+	// (`given`), its element's own, else (one written from markup an undo held, from before it had an id, or made in the
+	// session and saved since) the one its element on the page has, which source spans name it by, else one unique in the
+	// document, which `give` sets.
 	private targetIds(
 		fragment: Fragment,
 		node: SlideNode,
@@ -1219,7 +1234,7 @@ class Splicer {
 			// (One written from markup it has gets no id nothing written names it by.)
 			if (src !== undefined && !glued.has(id) && !timedShapes.has(id)) continue
 
-			const before = src === undefined || onPage ? undefined : counterparts.get(id)
+			const before = onPage ? undefined : counterparts.get(id)
 			const was = before === undefined ? undefined : this.elementId(before, fragment)
 			const name = was === undefined || taken.has(was) ? this.givenName(fragment, id) : was
 
@@ -1870,17 +1885,12 @@ export function copiedPageDiffers(
 ): string | undefined {
 	const at = deck.slides.indexOf(node.ref)
 	const index = deck.slides.indexOf.bind(deck.slides)
-	const differs = slideDiffers(
-		node,
-		pristine.slide,
-		name,
-		{ at, count: deck.slides.length, expected: index, read: index },
-		scaledTolerance(deck)
-	)
+	const jumps = { at, count: deck.slides.length, expected: index, read: index }
+	const differs = slideDiffers(node, pristine.slide, name, jumps, scaledTolerance(deck))
 
 	if (differs !== undefined) return differs
 
-	return notesDiffer(node.notes === undefined ? undefined : deck.nodes.get(node.notes), pristine.notes)
+	return notesDiffer(node.notes === undefined ? undefined : deck.nodes.get(node.notes), pristine.notes, jumps)
 }
 
 // The save's splice: content.xml as the deck now is, or undefined parts when nothing differs from the source.
@@ -1897,15 +1907,7 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 	const base = await source.pages()
 	const content = parts.content
 	const baseIndex = new Map(base.map((ref, index) => [ref, index]))
-	const names = pageNames(
-		deck,
-		ref => deck.nodes.get(ref)?.name ?? parts.pageName(ref),
-		ref => {
-			const own = parts.pageName(ref)
-
-			return own !== undefined && own === (deck.nodes.get(ref)?.name ?? own)
-		}
-	)
+	const names = savedPageNames(deck, parts)
 	const lands = landings(
 		deck,
 		names,
@@ -1938,7 +1940,11 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 
 	try {
 		for (const [index, ref] of deck.slides.entries()) {
-			const node = deck.nodes.get(ref)
+			// A page not read yet is read when its bytes would read back by another name (a second of one name, one moved
+			// without a name): it is written with its name.
+			const node =
+				deck.nodes.get(ref) ??
+				(baseIndex.has(ref) && names.get(ref) !== parts.pageNameAt(ref, index) ? await parts.slide(ref) : undefined)
 
 			if (base[index] !== ref) structural = true
 
@@ -2025,7 +2031,7 @@ export async function odpSplice(input: OdpSaveInput): Promise<OdpSplice | Refuse
 				baseline !== undefined && baseline.node === node && baseline.notes === notes
 					? node.revision !== baseline.revision || (notes?.revision ?? 0) !== baseline.notesRevision
 					: node.revision > 0 || (notes?.revision ?? 0) > 0
-			const touched = duplicate || edited || names.get(ref) !== parts.pageName(ref) || relinked.has(ref)
+			const touched = duplicate || edited || names.get(ref) !== parts.pageNameAt(ref, index) || relinked.has(ref)
 
 			if (!touched) {
 				pages.push(copied(ref, span, index))
