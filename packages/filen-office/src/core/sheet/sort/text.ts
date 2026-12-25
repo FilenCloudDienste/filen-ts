@@ -133,7 +133,8 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 
 	if (!moved) return null
 
-	// The rows the sort rewrites, as they were and as they become (each a new array: undo puts the old ones back).
+	// The rows the sort rewrites, as they were and as they become (each a new array). The table takes copies
+	// of them: later edits change its rows in place.
 	const touched: number[] = []
 	const before: string[][] = []
 	const after: string[][] = []
@@ -185,7 +186,7 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 		const width = document.width
 
 		touched.forEach((row, index) => {
-			document.rows[row] = values[index] ?? []
+			document.rows[row] = (values[index] ?? []).slice()
 		})
 		document.reshaped()
 		sink.content(TEXT_SHEET, span)
@@ -198,6 +199,7 @@ export function sortText(document: TextSheetDocument, command: SheetCommandOf<"s
 	let bytes = 64
 
 	for (const row of after) for (const text of row) bytes += 16 + text.length * 2
+	for (const row of before) bytes += 16 + row.length * 8
 
 	return { bytes, undo: sink => apply(before, sink), redo: sink => apply(after, sink) }
 }

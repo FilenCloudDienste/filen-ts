@@ -97,6 +97,8 @@ describe("Excel's sort order", () => {
 				if (char.toLowerCase() !== char.toUpperCase() && char.toLowerCase() !== char) continue
 				if ((code >= 0x2000 && code <= 0x2bff) || (code >= 0x3000 && code <= 0x303f)) continue
 				if ((code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff0f)) continue
+				// Accented Latin letters weigh as their base letter.
+				if (/^[A-Za-z\u00c0-\u017f]/.test(char.normalize("NFD"))) continue
 
 				const at = weight(code)
 
@@ -125,6 +127,70 @@ describe("Excel's sort order", () => {
 		// İ and Ÿ sort with their base letters.
 		expect(textsSorted(["j", "\u0130", "h"])).toEqual(["h", "\u0130", "j"])
 		expect(textsSorted(["z", "\u0178", "x"])).toEqual(["x", "\u0178", "z"])
+	})
+
+	it("sorts accented Latin letters past U+017F with their base letter, a letter without one after Z", () => {
+		// Romanian, the comma below beside the older cedilla.
+		expect(textsSorted(["\u021aara", "Zal\u0103u", "\u0218tefan", "Tudor", "Timi\u0219oara", "\u015eerban", "Sibiu"])).toEqual([
+			"\u015eerban",
+			"Sibiu",
+			"\u0218tefan",
+			"\u021aara",
+			"Timi\u0219oara",
+			"Tudor",
+			"Zal\u0103u"
+		])
+		// Vietnamese.
+		expect(textsSorted(["Zung", "\u01afng", "Uy", "\u01a0n", "O", "H\u00f9ng", "H\u1ea1nh", "B\u00ecnh", "\u1ea4n", "An"])).toEqual([
+			"An",
+			"\u1ea4n",
+			"B\u00ecnh",
+			"H\u1ea1nh",
+			"H\u00f9ng",
+			"O",
+			"\u01a0n",
+			"\u01afng",
+			"Uy",
+			"Zung"
+		])
+		// Letters accented twice over, on \u00e6, \u00f8 and \u017f.
+		expect(textsSorted(["b", "\u01fd", "\u01e3", "a"])).toEqual(["a", "\u01e3", "\u01fd", "b"])
+		expect(textsSorted(["p", "\u01ff", "o", "t", "\u1e9b", "s"])).toEqual(["o", "\u01ff", "p", "s", "\u1e9b", "t"])
+		// No base letter: after Z.
+		expect(textsSorted(["\u0192", "\u0253", "z"])).toEqual(["z", "\u0192", "\u0253"])
+	})
+
+	it("ranks accents past U+017F alike in either case, and apart from each other's", () => {
+		for (const [from, to] of [
+			[0x180, 0x24f],
+			[0x1e00, 0x1eff]
+		] as const) {
+			for (let code = from; code <= to; code++) {
+				const char = String.fromCharCode(code)
+
+				expect(textSortKey(char, false)).toBe(textSortKey(char.toLowerCase(), false))
+			}
+		}
+
+		const lower = new Set(
+			["\u0103", "\u00e2", "\u1ea5", "\u1ea1", "\u01ce", "\u0201", "\u00e6", "\u01fd"].map(char => textSortKey(char, false))
+		)
+
+		expect(lower.size).toBe(8)
+		// The capital sharp s is the sharp s's upper case.
+		expect(textSortKey("STRA\u1e9eE", false)).toBe(textSortKey("stra\u00dfe", false))
+		// Lowercase first when case counts.
+		expect(textsSorted(["\u0218", "\u0219"], true)).toEqual(["\u0219", "\u0218"])
+	})
+
+	it("reads decomposed text as its composed form", () => {
+		for (const value of ["\u0218tefan", "\u1ea4n", "Nguy\u1ec5n", "\u00c9cole", "\u01fd"])
+			expect(textSortKey(value.normalize("NFD"), true)).toBe(textSortKey(value, true))
+
+		expect(textsSorted(["Stz", "S\u0326tefan", "Sa"])).toEqual(["Sa", "S\u0326tefan", "Stz"])
+		expect(textsSorted(["ez", "e\u0301a", "ea"])).toEqual(["ea", "e\u0301a", "ez"])
+		// A mark with no composed form still ends.
+		expect(textSortKey("q\u0301q\u0301", false)).not.toBe(textSortKey("qq", false))
 	})
 
 	it("is stable over equal keys", () => {

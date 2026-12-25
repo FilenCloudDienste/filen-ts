@@ -92,6 +92,83 @@ describe("sorting a text file", () => {
 	})
 })
 
+describe("undoing and redoing a sort of a text file among other edits", () => {
+	const source = "3,c,z\n1,a,x\n2,b,y\n"
+	const byFirst = (endCol = 2): SheetCommand =>
+		sort({ startRow: 0, startCol: 0, endRow: 2, endCol }, { header: false, keys: [{ index: 0, descending: false }] })
+
+	it("sorts again as it did after a later column delete was undone", async () => {
+		const opened = await open(source)
+		const { session } = opened
+
+		expect((await session.command(byFirst())).ok).toBe(true)
+
+		const sortedText = await saved(opened)
+
+		expect(sortedText).toBe("1,a,x\n2,b,y\n3,c,z\n")
+		expect((await session.command({ type: "axis.delete", sheet: 0, axis: "cols", at: 1, count: 1 })).ok).toBe(true)
+
+		const deletedText = await saved(opened)
+
+		expect((await session.undo()).ok).toBe(true)
+		expect((await session.undo()).ok).toBe(true)
+		expect(await saved(opened)).toBe(source)
+		expect((await session.redo()).ok).toBe(true)
+		expect(await saved(opened)).toBe(sortedText)
+		expect((await session.redo()).ok).toBe(true)
+		expect(await saved(opened)).toBe(deletedText)
+		session.close()
+	})
+
+	it("sorts columns again as it did after a later column delete was undone", async () => {
+		const opened = await open("c,a,b\n1,2,3\n")
+		const { session } = opened
+		const range = { startRow: 0, startCol: 0, endRow: 1, endCol: 2 }
+
+		expect(
+			(await session.command(sort(range, { orientation: "cols", header: false, keys: [{ index: 0, descending: false }] }))).ok
+		).toBe(true)
+		expect((await session.command({ type: "axis.delete", sheet: 0, axis: "cols", at: 1, count: 1 })).ok).toBe(true)
+		expect((await session.undo()).ok).toBe(true)
+		expect((await session.undo()).ok).toBe(true)
+		expect((await session.redo()).ok).toBe(true)
+		expect(await saved(opened)).toBe("a,b,c\n2,3,1\n")
+		session.close()
+	})
+
+	it("gives back the edits made before it once everything was undone and redone", async () => {
+		const opened = await open(source)
+		const { session } = opened
+
+		expect((await session.command({ type: "axis.insert", sheet: 0, axis: "cols", at: 1, count: 1 })).ok).toBe(true)
+		expect(
+			(
+				await session.command({
+					type: "cells.set",
+					sheet: 0,
+					cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(1), inputs: ["EDIT"] }
+				})
+			).ok
+		).toBe(true)
+
+		const edited = await saved(opened)
+
+		expect(edited).toBe("3,EDIT,c,z\n1,,a,x\n2,,b,y\n")
+		expect((await session.command(byFirst(3))).ok).toBe(true)
+
+		for (let step = 0; step < 3; step++) expect((await session.undo()).ok).toBe(true)
+
+		expect(await saved(opened)).toBe(source)
+
+		for (let step = 0; step < 3; step++) expect((await session.redo()).ok).toBe(true)
+
+		expect(await saved(opened)).toBe("1,,a,x\n2,,b,y\n3,EDIT,c,z\n")
+		expect((await session.undo()).ok).toBe(true)
+		expect(await saved(opened)).toBe(edited)
+		session.close()
+	})
+})
+
 describe("sorting a text file in the session's locale", () => {
 	const source = "Artikel;Preis\na;1,5\nb;1,25\nc;1,75\nd;1.234,56\ne;2\n"
 	const range = { startRow: 0, startCol: 0, endRow: 5, endCol: 1 }

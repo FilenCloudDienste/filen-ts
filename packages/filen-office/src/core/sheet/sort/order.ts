@@ -10,8 +10,9 @@ import { schemaIcon } from "../cf/layers"
 // sort is case-insensitive unless asked: then a lowercase letter sorts before its uppercase one (a A b B ...).
 //
 // The page is silent on letters outside A-Z: accented Latin letters sort with their base letter, after it when the
-// texts are otherwise equal (as Windows sorts them); letters of other scripts after Z, by code point; other
-// symbols after the listed ones, by code point.
+// texts are otherwise equal (as Windows sorts them), whether composed or not; letters of other scripts, and Latin
+// letters past U+017F with no decomposition (ƒ, ɓ), after Z, by code point; other symbols after the listed ones, by
+// code point.
 
 export const SortType = {
 	NUMBER: 0,
@@ -66,7 +67,8 @@ const LETTER_BASE = OTHER_SYMBOL_BASE + OTHER_SYMBOL_SPAN
 // ASCII letters. Not every code point fits below the surrogates, so these [start, end) runs of eight or more that no
 // letter folds to are left out (the symbol blocks, upper case letters, the surrogates, the Latin letters folded
 // above), and the private use area ties: every other code point of the BMP keeps a weight of its own, in order. One
-// in a run ties with the first after it (a letter a later Unicode version adds there); astral letters tie last.
+// in a run ties with the first after it (a letter a later Unicode version adds there); astral letters tie last. The
+// accented Latin letters past U+017F (EXTENDED_BASES) leave their ranks here unused.
 const OTHER_LETTER_BASE = LETTER_BASE + 26
 const UNRANKED = Uint32Array.of(
 	0x0,
@@ -224,6 +226,25 @@ for (let code = 0xc0; code < 0x180; code++) {
 	LATIN_ACCENTS[code - 0xc0] = 1 + paired - 0xc0
 }
 
+// The accented Latin letters past U+017F (Latin Extended-B, then Latin Extended Additional) by base letter, as
+// LATIN_BASES: that of the letter their decomposition starts with, 0 for one without. Their accent ranks continue
+// LATIN_ACCENTS' (ẞ has ß's).
+const EXTENDED_B = 0x180
+const EXTENDED_B_END = 0x250
+const EXTENDED_ADDITIONAL = 0x1e00
+const EXTENDED_ADDITIONAL_END = 0x1f00
+const EXTENDED_B_SIZE = EXTENDED_B_END - EXTENDED_B
+const EXTENDED_BASES = new Uint8Array(EXTENDED_B_SIZE + EXTENDED_ADDITIONAL_END - EXTENDED_ADDITIONAL)
+const EXTENDED_ACCENTS = new Uint16Array(EXTENDED_BASES.length)
+
+for (let at = 0; at < EXTENDED_BASES.length; at++) {
+	const lower = String.fromCharCode(at < EXTENDED_B_SIZE ? EXTENDED_B + at : EXTENDED_ADDITIONAL + at - EXTENDED_B_SIZE).toLowerCase()
+	const first = lower.normalize("NFD").charCodeAt(0)
+
+	EXTENDED_BASES[at] = first < 128 ? first : first >= 0xc0 && first < 0x180 ? LATIN_BASES.charCodeAt(first - 0xc0) : 0
+	EXTENDED_ACCENTS[at] = 1 + lower.charCodeAt(0) - 0xc0
+}
+
 // What fold() makes of a character, kept here so no object is built per character. `foldedPrimary`: the primary
 // weight, 0 for a character the order ignores (apostrophe, hyphen); `foldedAccent`: 0 unaccented, else an accent's rank.
 let foldedPrimary = 0
@@ -253,6 +274,19 @@ function fold(code: number, char: string): void {
 		if (base !== 42 && base !== 47) {
 			foldedPrimary = ASCII[base] ?? 0
 			foldedAccent = LATIN_ACCENTS[code - 0xc0] ?? 0
+			foldedUpper = isUpper(char)
+
+			return
+		}
+	}
+
+	if ((code >= EXTENDED_B && code < EXTENDED_B_END) || (code >= EXTENDED_ADDITIONAL && code < EXTENDED_ADDITIONAL_END)) {
+		const at = code < EXTENDED_B_END ? code - EXTENDED_B : code - EXTENDED_ADDITIONAL + EXTENDED_B_SIZE
+		const base = EXTENDED_BASES[at] ?? 0
+
+		if (base !== 0) {
+			foldedPrimary = ASCII[base] ?? 0
+			foldedAccent = EXTENDED_ACCENTS[at] ?? 0
 			foldedUpper = isUpper(char)
 
 			return
@@ -308,10 +342,20 @@ export function textSortKey(text: string, caseSensitive: boolean): string {
 	let count = 0
 	let ignored = 0
 	let accented = false
+	let composed = false
 
 	for (let i = 0; i < length; i++) {
 		let code = text.charCodeAt(i)
 		let width = 1
+
+		// A combining mark after a character: the text is weighed composed, normalised only here.
+		if (code >= 0x300 && code <= 0x36f && i > 0 && !composed) {
+			const nfc = text.normalize("NFC")
+
+			if (nfc !== text) return textSortKey(nfc, caseSensitive)
+
+			composed = true
+		}
 
 		// A surrogate pair is one character.
 		if (code >= 0xd800 && code <= 0xdbff && i + 1 < length) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { splitText } from "../core/sheet/data/tools"
-import type { SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/protocol"
+import type { SheetCommand, SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/protocol"
 import { inThreadTextHost } from "../dom/sheet/text"
 import { IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
 import { VML_HEAD, commentsPart, entries, noteShape, openAnnotated, withWorkbookParts } from "./sheetNotesFixtures"
@@ -776,6 +776,51 @@ describe("data tools over a text file", () => {
 		)
 		expect(await saved(opened)).toBe("a,b\r\nc\r\n")
 		opened.session.close()
+	})
+
+	it.each<[string, string, string, SheetCommand]>([
+		[
+			"removes duplicates",
+			"1,a,x\n1,a,x\n2,b,y\n",
+			"1,a,x\n2,b,y\n",
+			{
+				type: "data.removeDuplicates",
+				sheet: 0,
+				range: { startRow: 0, startCol: 0, endRow: 2, endCol: 2 },
+				header: false,
+				columns: [0, 1, 2]
+			}
+		],
+		[
+			"splits a column",
+			"p q,,y\nr t,,w\n",
+			"p,q,y\nr,t,w\n",
+			{
+				type: "data.textToColumns",
+				sheet: 0,
+				range: { startRow: 0, startCol: 0, endRow: 1, endCol: 0 },
+				to: { row: 0, col: 0 },
+				split: { kind: "delimited", delimiters: " ", consecutive: false, qualifier: "" }
+			}
+		]
+	])("%s again as it did after a later column delete was undone", async (_, source, changed, command) => {
+		const opened = await open(source)
+		const { session } = opened
+
+		ok(await session.command(command))
+		expect(await saved(opened)).toBe(changed)
+		ok(await session.command({ type: "axis.delete", sheet: 0, axis: "cols", at: 1, count: 1 }))
+
+		const deleted = await saved(opened)
+
+		ok(await session.undo())
+		ok(await session.undo())
+		expect(await saved(opened)).toBe(source)
+		ok(await session.redo())
+		expect(await saved(opened)).toBe(changed)
+		ok(await session.redo())
+		expect(await saved(opened)).toBe(deleted)
+		session.close()
 	})
 
 	it("refuses a destination whose rows run past the end of the file, saying so", async () => {

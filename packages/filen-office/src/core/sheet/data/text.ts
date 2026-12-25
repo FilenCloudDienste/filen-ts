@@ -49,8 +49,9 @@ function countDuplicates(document: TextSheetDocument, request: SheetQueryRequest
 	return { duplicates, unique: flags.length - duplicates }
 }
 
-// Rows rewritten as an undoable step: `after` replaces `rows`' current fields. A smaller `rowCount` ends the file there;
-// every row past it must be in `rows`, in ascending order, so an undo puts it back.
+// Rows rewritten as an undoable step: `after` replaces `rows`' current fields. The table takes copies: later edits
+// change its rows in place. A smaller `rowCount` ends the file there; every row past it must be in `rows`, in ascending
+// order, so an undo puts it back.
 function rewriteRows(
 	document: TextSheetDocument,
 	rows: readonly number[],
@@ -66,7 +67,7 @@ function rewriteRows(
 		const { length } = document.rows
 
 		rows.forEach((row, index) => {
-			document.rows[row] = values[index] ?? []
+			document.rows[row] = (values[index] ?? []).slice()
 		})
 
 		if (document.rows.length > count) document.rows.length = count
