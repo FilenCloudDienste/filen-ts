@@ -2,7 +2,7 @@ import { EmptyValue, HyperFormula, SimpleRangeValue } from "hyperformula"
 import { MAX_COLUMNS, MAX_ROWS } from "../model/model"
 import { MAX_RANGE_CELLS } from "../refs/formulaRefs"
 import { providedSheet } from "./providedCells"
-import { compareLookup, lookupValue, sameClass, type Lookup } from "./functions/values"
+import { arrayVector, lookupValue, nearestIndex, sortedIndex, type Vector } from "./functions/values"
 import { cutBlocksBy, type PluginScalar } from "./functions/plugin"
 
 // Whole-column (A:A) and whole-row (1:1) references, as far as the engine reads them. HyperFormula ends one at the
@@ -243,6 +243,21 @@ function spanKey(first: number, last: number): number {
 	return first * MAX_ROWS + last
 }
 
+// The ends kept for lines first..last at least `end`.
+function raise(ends: Map<number, number> | undefined, first: number, last: number, end: number): void {
+	if (ends === undefined) return
+
+	if (first === last) {
+		const known = ends.get(first)
+
+		if (known !== undefined && known < end) ends.set(first, end)
+
+		return
+	}
+
+	for (const [line, known] of ends) if (line >= first && line <= last && known < end) ends.set(line, end)
+}
+
 // One engine's whole-range ends, by engine sheet id.
 export class WholeRanges {
 	private graph: Graph | null = null
@@ -268,6 +283,11 @@ export class WholeRanges {
 	// Sheets whose whole columns (rows) one formula pairs (SUMIFS(One!B:B,Two!A:A,…)), by upper-case name: a union of
 	// them, by each one's parent. Their ranges end in one place, so the pairs keep one size.
 	private readonly links = new Map<string, string>()
+	// By engine sheet id, one past the last filled cell of each column (row) a search asked for (filledEnd). Kept apart from
+	// version, which a cell written inside its sheet's extent leaves: raised as cells are written, never lowered by one
+	// cleared (an end too far costs reads, no result), dropped where cells move.
+	private readonly columnFills = new Map<number, Map<number, number>>()
+	private readonly rowFills = new Map<number, Map<number, number>>()
 
 	private changed(): void {
 		this.columnEnds.clear()
@@ -436,6 +456,40 @@ export class WholeRanges {
 		return extent
 	}
 
+	// One past the last filled cell of a sheet's column (`across`: row), or more.
+	filledEnd(graph: Graph, sheet: number, line: number, across: boolean): number {
+		this.use(graph)
+
+		const fills = across ? this.rowFills : this.columnFills
+		let ends = fills.get(sheet)
+
+		if (ends === undefined) {
+			ends = new Map()
+			fills.set(sheet, ends)
+		}
+
+		let end = ends.get(line)
+
+		if (end === undefined) {
+			const storage = this.storage(graph, sheet)
+			const held = providedSheet(graph.addressMapping, sheet)
+			const spans: [number, number][] = [[line, line]]
+
+			end = across
+				? Math.max(storage === null ? 0 : lastColumnIn(storage, spans), held?.lastColumnIn(spans) ?? 0)
+				: Math.max(storage === null ? 0 : lastRowIn(storage, spans), held?.lastRowIn(spans) ?? 0)
+			ends.set(line, end)
+		}
+
+		return end
+	}
+
+	// Cells of a block may hold values now: the ends kept for its columns and rows reach past it.
+	filledTo(sheet: number, top: number, left: number, bottom: number, right: number): void {
+		raise(this.columnFills.get(sheet), left, right, bottom + 1)
+		raise(this.rowFills.get(sheet), top, bottom, right + 1)
+	}
+
 	// How many columns of a whole-column range (rows of a whole-row one) the engine reads: wholeReadCells.
 	across(graph: Graph, range: WholeRange, columns: boolean): number {
 		this.use(graph)
@@ -559,6 +613,8 @@ export class WholeRanges {
 
 	// A non-empty cell written (a held result's too): the ends move past it when its column (row) is covered.
 	written(sheet: number, row: number, col: number): void {
+		this.filledTo(sheet, row, col, row, col)
+
 		const state = this.sheets.get(sheet)
 
 		if (state === undefined) return
@@ -588,6 +644,8 @@ export class WholeRanges {
 	// what is covered read again. Linked sheets stay linked.
 	reset(): void {
 		this.sheets.clear()
+		this.columnFills.clear()
+		this.rowFills.clear()
 		this.spans.clear()
 		this.spansVersion++
 		this.changed()
@@ -669,7 +727,7 @@ type BasicFind = (
 	key: unknown,
 	range: SearchValues,
 	coordinate: string,
-	options: { ordering: string; ifNoMatch?: string }
+	options: { ordering: string; ifNoMatch?: string; returnOccurrence?: string }
 ) => number
 type AdvancedFind = (this: SearchInternals, matcher: (value: unknown) => boolean, range: SearchValues, options?: object) => number
 
@@ -726,55 +784,28 @@ export function storedValues(graph: SearchGraph, range: SearchRange): { values: 
 	}
 }
 
-// An approximate search (VLOOKUP and HLOOKUP with range_lookup TRUE, MATCH with match_type 1 or -1): the last value at
-// most the key in an ascending vector (descending: at least it), by binary search over the values of the key's class
-// alone, as Excel compares (numbers, text without regard to case, logical values each among their own; empty cells and
-// errors left out). The engine compared across classes, numbers before text, so a number among the text of a sorted
-// row ended its search early. Reads O(log n) cells of a vector of one class. -1 when none.
-function approximate(count: number, at: (index: number) => unknown, key: Lookup, descending: boolean): number {
-	const read = (index: number): Lookup | null => {
-		const value = lookupValue(at(index) as PluginScalar)
+// The row (`across`) or column a range spans, its cells read one by one.
+function rangeVector(graph: SearchGraph, range: SearchRange, across: boolean): Vector {
+	const { sheet, start } = range
+	const first = across ? start.col : start.row
+	const last = across ? range.effectiveEndColumn(graph) : range.effectiveEndRow(graph)
 
-		return value !== null && sameClass(value, key) ? value : null
+	return {
+		length: Math.max(0, last - first + 1),
+		at: index =>
+			graph.getScalarValue(
+				across ? { sheet, row: start.row, col: first + index } : { sheet, row: first + index, col: start.col }
+			) as PluginScalar,
+		filled: () => filledEnd(graph as unknown as Graph, sheet, across ? start.row : start.col, across) - first
 	}
-	let low = 0
-	let high = count - 1
-	let best = -1
-	let exact = false
-
-	while (low <= high) {
-		const mid = (low + high) >> 1
-		let index = mid
-		let value = read(index)
-
-		// The first value of the key's class from mid on; none: what is left is below mid.
-		while (value === null && index < high) value = read(++index)
-
-		if (value === null) {
-			high = mid - 1
-
-			continue
-		}
-
-		const order = compareLookup(value, key)
-
-		if (order === 0) {
-			// The last of equal values, as a sorted search ends there.
-			best = index
-			exact = true
-			low = index + 1
-		} else if (descending ? order > 0 : order < 0) {
-			if (!exact) best = index
-			low = index + 1
-		} else high = mid - 1
-	}
-
-	return best
 }
 
 // Searches (VLOOKUP, HLOOKUP, MATCH, XLOOKUP) through a whole column or row that reaches far past its cells read the
 // cells stored there, not every address to the end: a match among them is where the full read finds it, empty cells
-// never match a key that is not empty, and an unordered search for the nearest value skips them.
+// never match a key that is not empty, and an unordered search for the nearest value skips them. A sorted search (VLOOKUP
+// and HLOOKUP with range_lookup TRUE, MATCH with match_type 1 or -1, XLOOKUP's binary ones) and one for the nearest value
+// are functions/values.ts's: the engine compared across classes, numbers before text, so a number among the text of a
+// sorted row ended its search early, and text by its code units.
 function installSparseSearch(prototype: SearchPrototype): void {
 	const basic = prototype.basicFind
 	const advanced = prototype.advancedFind
@@ -783,32 +814,28 @@ function installSparseSearch(prototype: SearchPrototype): void {
 		const whole = range.range
 		const searched = key === EmptyValue ? null : lookupValue(key as PluginScalar)
 
-		const ascending = options.ordering === "asc" && options.ifNoMatch === "returnLowerBound"
-		const descending = options.ordering === "desc" && options.ifNoMatch === "returnUpperBound"
+		const mode = options.ifNoMatch === "returnLowerBound" ? -1 : options.ifNoMatch === "returnUpperBound" ? 1 : 0
 
-		if (searched !== null && (ascending || descending)) {
-			if (whole === undefined) {
-				const values = range.valuesFromTopLeftCorner()
+		if (searched !== null && options.ordering !== "none") {
+			const values = whole === undefined ? null : rangeVector(this.dependencyGraph, whole, coordinate === "col")
 
-				return approximate(values.length, index => values[index], searched, descending)
-			}
-
-			const graph = this.dependencyGraph
-			const columns = coordinate === "col"
-			const first = columns ? whole.start.col : whole.start.row
-			const last = columns ? whole.effectiveEndColumn(graph) : whole.effectiveEndRow(graph)
-
-			return approximate(
-				Math.max(0, last - first + 1),
-				index =>
-					graph.getScalarValue(
-						columns
-							? { sheet: whole.sheet, row: whole.start.row, col: first + index }
-							: { sheet: whole.sheet, row: first + index, col: whole.start.col }
-					),
+			return sortedIndex(
+				values ?? arrayVector(range.valuesFromTopLeftCorner() as PluginScalar[]),
 				searched,
-				descending
+				options.ordering === "desc",
+				mode
 			)
+		}
+
+		if (searched !== null && mode !== 0) {
+			const fromEnd = options.returnOccurrence === "last"
+			const stored = whole === undefined || whole.isFinite() ? null : storedValues(this.dependencyGraph, whole)
+
+			if (stored !== null) return stored.at[nearestIndex(arrayVector(stored.values as PluginScalar[]), searched, mode, fromEnd)] ?? -1
+
+			const values = whole === undefined ? null : rangeVector(this.dependencyGraph, whole, coordinate === "col")
+
+			return nearestIndex(values ?? arrayVector(range.valuesFromTopLeftCorner() as PluginScalar[]), searched, mode, fromEnd)
 		}
 
 		if (whole === undefined || whole.isFinite() || options.ordering !== "none" || key === EmptyValue)
@@ -891,6 +918,17 @@ export function withWholeRanges<T>(ranges: WholeRanges | null, work: () => T): T
 	} finally {
 		active = previous
 	}
+}
+
+// One past the last filled cell of a sheet's column (`across`: row), or more; infinite outside an engine's work.
+export function filledEnd(graph: Graph, sheet: number, line: number, across: boolean): number {
+	return active === null ? Number.POSITIVE_INFINITY : active.filledEnd(graph, sheet, line, across)
+}
+
+// The engine set a value in a block of cells: a formula calculated, an array's every cell (WholeRanges.written has the
+// cells given to the engine alone).
+export function valuesSet(sheet: number, top: number, left: number, bottom: number, right: number): void {
+	active?.filledTo(sheet, top, left, bottom, right)
 }
 
 let installed = false

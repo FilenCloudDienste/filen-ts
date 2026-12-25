@@ -12,7 +12,9 @@ import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import { cellRange, recordRead } from "./indirect"
 import {
+	genericErrorText,
 	holdsUntold,
+	naError,
 	numError,
 	rawNumber,
 	refError,
@@ -216,7 +218,15 @@ export class SpillFunctions extends SheetFunctionPlugin {
 
 		const value = this.dependencyGraph.getScalarValue(anchor)
 
-		if (value instanceof CellError) return value
+		// The array's own error, not one its first cell holds beside other values: blocked, in a circle, not calculated yet,
+		// or not the engine's to calculate.
+		if (
+			value instanceof CellError &&
+			(value.type === ErrorType.SPILL ||
+				value.type === ErrorType.CYCLE ||
+				(value.type === ErrorType.ERROR && genericErrorText(value) === undefined))
+		)
+			return value
 
 		const read = {
 			sheet: anchor.sheet,
@@ -234,9 +244,11 @@ export class SpillFunctions extends SheetFunctionPlugin {
 	}
 }
 
-// An element of an array as the cell it spills into reads back: an empty one 0, a number past what there is (the
-// engine's own math in an array: SQRT of a negative) #NUM!.
-function spillable(value: PluginScalar): PluginScalar {
+// An element of an array as the cell it spills into reads back: an empty one 0, one past the end of a shorter array the
+// engine read there #N/A (IF(A1:A4,B1:B2)), a number past what there is (the engine's own math in an array: SQRT of a
+// negative) #NUM!.
+function spillable(value: PluginScalar | undefined): PluginScalar {
+	if (value === undefined) return naError()
 	if (value === EmptyValue) return 0
 
 	const number = rawNumber(value)

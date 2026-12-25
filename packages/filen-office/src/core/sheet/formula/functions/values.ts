@@ -1,5 +1,6 @@
 import { CellError, EmptyValue, SimpleRangeValue } from "hyperformula"
 import { wildcardMatcher } from "../../find/match"
+import { textOrder } from "../../sort/order"
 import { rawNumber, type PluginScalar, type PluginValue } from "./plugin"
 
 // Values as Excel's lookup and array functions read them.
@@ -15,28 +16,30 @@ export function lookupValue(value: PluginScalar): Lookup | null {
 	return rawNumber(value) ?? null
 }
 
-function rank(value: Lookup): number {
-	return typeof value === "number" ? 0 : typeof value === "string" ? 1 : 2
-}
-
 // Whether two values can be compared at all: the same class.
 export function sameClass(a: Lookup, b: Lookup): boolean {
 	return typeof a === typeof b
 }
 
-// Compares two values of one class: text without regard to case, FALSE before TRUE.
-export function compareLookup(a: Lookup, b: Lookup): number {
-	if (typeof a === "string" && typeof b === "string") {
-		const left = a.toLowerCase()
-		const right = b.toLowerCase()
+// Whether a value equals `key`: the same class, text without regard to case.
+export function lookupEquals(key: Lookup): (value: Lookup) => boolean {
+	if (typeof key !== "string") return value => value === key
 
-		return left < right ? -1 : left > right ? 1 : 0
+	const folded = key.toLowerCase()
+
+	return value => typeof value === "string" && value.toLowerCase() === folded
+}
+
+// Orders values of key's class against it (negative before it, 0 equal, positive after it): text as a sort does, FALSE
+// before TRUE.
+function lookupOrder(key: Lookup): (value: Lookup) => number {
+	if (typeof key === "string") {
+		const order = textOrder(key)
+
+		return value => order(String(value))
 	}
 
-	if (typeof a === "number" && typeof b === "number") return a < b ? -1 : a > b ? 1 : 0
-	if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b)
-
-	return rank(a) - rank(b)
+	return value => (value < key ? -1 : value > key ? 1 : 0)
 }
 
 // The rows of a value: a range's or array's, or one row of one value.
@@ -61,58 +64,124 @@ export function flatten(rows: readonly (readonly PluginScalar[])[]): PluginScala
 	return out
 }
 
-// The position of the largest value at most `key` (ascending) or the smallest at least it (descending) in a
-// sorted vector, by binary search over the values of key's class only (others are skipped, as Excel's
-// approximate lookups skip what they cannot compare: LOOKUP(2,1/(A1:A9="x"),B1:B9) finds the last match). -1 when
-// none.
-// `tail`: `count` more copies of one value after `values` (the empty rows of a whole column past where the engine
-// ends reading it, formula/wholeRanges.ts), searched as if they were there.
-export function binarySearch(
-	values: readonly PluginScalar[],
-	key: Lookup,
-	descending = false,
-	tail?: { readonly value: PluginScalar; readonly count: number }
-): number {
-	const positions: number[] = []
-	const keys: Lookup[] = []
+// A row or column read value by value: a range's cells straight from the engine's graph, so a search reads only the
+// cells it compares and copies nothing (the range's `data` builds a row array per cell at each call).
+export interface Vector {
+	readonly length: number
+	at(index: number): PluginScalar
+	// One past the last value that is not blank, or more.
+	filled(): number
+}
 
-	values.forEach((value, index) => {
-		const read = lookupValue(value)
+export function arrayVector(values: readonly PluginScalar[]): Vector {
+	return { length: values.length, at: index => values[index] ?? EmptyValue, filled: () => values.length }
+}
 
-		if (read !== null && sameClass(read, key)) {
-			positions.push(index)
-			keys.push(read)
-		}
-	})
+// The last value at most `key` in an ascending vector (descending: at least it), by binary search over the values of the
+// key's class alone, as Excel compares (numbers, text without regard to case, logical values each among their own; empty
+// cells and errors left out: LOOKUP(2,1/(A1:A9="x"),B1:B9) finds the last match). Reads O(log n) cells of a vector of one
+// class, the blank ones past its last value aside. -1 when none.
+export function approximate(vector: Vector, key: Lookup, descending: boolean): number {
+	const order = lookupOrder(key)
+	const read = (index: number): Lookup | null => {
+		const value = lookupValue(vector.at(index))
 
-	const tailKey = tail === undefined ? null : lookupValue(tail.value)
-	const extra = tail !== undefined && tailKey !== null && sameClass(tailKey, key) ? tail.count : 0
-	const keyAt = (index: number): Lookup => (index < keys.length ? (keys[index] as Lookup) : (tailKey as Lookup))
-	const positionAt = (index: number): number => (index < keys.length ? (positions[index] ?? -1) : values.length + index - keys.length)
-
+		return value !== null && sameClass(value, key) ? value : null
+	}
 	let low = 0
-	let high = keys.length + extra - 1
+	let high = vector.length - 1
 	let best = -1
 	let exact = false
+	// Asked for once a probe meets a blank or a value of another class.
+	let filled = -1
 
 	while (low <= high) {
 		const mid = (low + high) >> 1
-		const order = compareLookup(keyAt(mid), key)
+		let index = mid
+		let value = read(index)
 
-		if (order === 0) {
+		if (value === null) {
+			if (filled < 0) filled = vector.filled()
+
+			const end = Math.min(high, filled - 1)
+
+			// The first value of the key's class from mid on; none: what is left is below mid.
+			while (value === null && index < end) value = read(++index)
+
+			if (value === null) {
+				high = mid - 1
+
+				continue
+			}
+		}
+
+		const side = order(value)
+
+		if (side === 0) {
 			// The last of equal values, as a sorted search ends there; once one is found only another equal one replaces
 			// it.
-			best = mid
+			best = index
 			exact = true
-			low = mid + 1
-		} else if (descending ? order > 0 : order < 0) {
-			if (!exact) best = mid
+			low = index + 1
+		} else if (descending ? side > 0 : side < 0) {
+			if (!exact) best = index
 
-			low = mid + 1
+			low = index + 1
 		} else high = mid - 1
 	}
 
-	return best < 0 ? -1 : positionAt(best)
+	return best
+}
+
+// The value equal to `key` in a sorted vector, by binary search (the last of several), else with `mode` the next smaller
+// (-1) or larger (1) one; -1 when none.
+export function sortedIndex(vector: Vector, key: Lookup, descending: boolean, mode: -1 | 0 | 1): number {
+	const found = approximate(vector, key, descending)
+	const value = found < 0 ? null : lookupValue(vector.at(found))
+
+	if (value !== null && lookupEquals(key)(value)) return found
+	if (mode === 0) return -1
+	// The search ends on the next smaller (ascending) or larger (descending) value; the other side is its neighbour, the
+	// next value of key's class.
+	if ((mode === -1) !== descending) return found
+
+	let end = vector.length
+
+	for (let index = found + 1; index < end; index++) {
+		const next = lookupValue(vector.at(index))
+
+		if (next !== null && sameClass(next, key)) return index
+		if (index === found + 1) end = Math.min(end, vector.filled())
+	}
+
+	return -1
+}
+
+// The exact match, else the next smaller (-1) or larger (1) value of key's class; -1 when none.
+// One pass: the first exact match in search order ends it.
+export function nearestIndex(vector: Vector, key: Lookup, mode: -1 | 1, fromEnd: boolean): number {
+	const order = lookupOrder(key)
+	const count = vector.length
+	let best = -1
+	let bestOrder: ((value: Lookup) => number) | null = null
+
+	for (let step = 0; step < count; step++) {
+		const index = fromEnd ? count - 1 - step : step
+		const value = lookupValue(vector.at(index))
+
+		if (value === null || !sameClass(value, key)) continue
+
+		const side = order(value)
+
+		if (side === 0) return index
+		if (mode === -1 ? side > 0 : side < 0) continue
+		if (bestOrder === null || (mode === -1 ? bestOrder(value) > 0 : bestOrder(value) < 0)) {
+			best = index
+			bestOrder = lookupOrder(value)
+		}
+	}
+
+	return best
 }
 
 // A wildcard pattern (* any run, ? one character, ~ escaping the next) as a test of a whole text, without regard to

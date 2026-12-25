@@ -271,8 +271,8 @@ function typeRank(value: number | string | boolean): number {
 	return typeof value === "number" ? 0 : typeof value === "string" ? 1 : 2
 }
 
-// Excel's comparison of two values (the = < > operators): numbers before text before logicals, text without
-// regard to case, blank as the other side's empty value (0, "" or FALSE). Negative, zero or positive.
+// Excel's comparison of two values (the = < > operators): numbers before text before logicals, text in COLLATOR's
+// order without regard to case, blank as the other side's empty value (0, "" or FALSE). Negative, zero or positive.
 export function compareValues(a: Exclude<Scalar, FormulaError>, b: Exclude<Scalar, FormulaError>): number {
 	let left = a
 	let right = b

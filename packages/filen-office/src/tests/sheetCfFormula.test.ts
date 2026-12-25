@@ -1,12 +1,13 @@
 import { setFlagsFromString } from "node:v8"
 import { runInNewContext } from "node:vm"
 import { describe, expect, it, vi } from "vitest"
-import { FormulaEvaluator, ruleTruth, type FormulaHost } from "../core/sheet/cf/formula/evaluate"
+import { FormulaEvaluator, formulaSheets, ruleTruth, type FormulaHost } from "../core/sheet/cf/formula/evaluate"
 import { parseFormula } from "../core/sheet/cf/formula/syntax"
 import { FormulaError, Unsupported, numberText, type FormulaRef, type Scalar } from "../core/sheet/cf/formula/values"
 import { textNumbers } from "../core/sheet/cf/host"
 import { listItems, meetsValidation } from "../core/sheet/dv/validate"
 import type { DvRule } from "../core/sheet/dv/rules"
+import { ISO_1900, type DateBase } from "../core/sheet/numfmt/date"
 import { NUMFMT_EN_US } from "../core/sheet/numfmt/locale"
 import type { SheetLocale } from "../core/sheet/protocol"
 import { budget } from "./timing"
@@ -225,6 +226,8 @@ describe("rule formulas", () => {
 		expect(evaluate(host, "SUMPRODUCT($A$1:$A$8,$B$3:$B$10)")).toBe(6)
 		expect(evaluate(host, "SUMPRODUCT($A$1:$A$4,$B$2:$B$5)")).toBe(2 + 3 + 4)
 		expect(evaluate(host, "ROWS(--$A$1:$A$10)")).toBe(10)
+		expect(evaluate(host, "PRODUCT($A$1:$A$10)")).toBe(120)
+		expect(evaluate(host, "PRODUCT($A$6:$A$10)")).toBe(0)
 		expect(evaluate(host, 'COUNTIF($A$1:$A$10,"")')).toBe(5)
 		expect(evaluate(host, "COUNT(--($A$1:$A$10=0))")).toBe(10)
 		expect(evaluate(host, "OR($A$6:$A$10=0)")).toBe(true)
@@ -585,6 +588,96 @@ describe("rule formulas evaluated as one pass", () => {
 	})
 })
 
+describe("text ordered in rule formulas", () => {
+	const host = grid({ A1: "Apfel", A2: "Öl", A3: "Zebra", B1: 1, B2: 2, B3: 3, C1: "Smithers", C2: "Smith-Jones", C3: "Smythe" })
+
+	it("puts accented letters with their base letter, as a sort does", () => {
+		expect(evaluate(host, "A2<A3")).toBe(true)
+		expect(evaluate(host, "A2>A1")).toBe(true)
+		expect(evaluate(host, "A3<=A2")).toBe(false)
+		expect(evaluate(host, '"öl"=A2')).toBe(true)
+		expect(evaluate(host, '"Ol"=A2')).toBe(false)
+		expect(evaluate(host, 'MATCH("Zebra",A1:A3,1)')).toBe(3)
+		expect(evaluate(host, 'VLOOKUP("Zebra",A1:B3,2)')).toBe(3)
+		expect(evaluate(host, 'COUNTIF(A1:A3,"<Zebra")')).toBe(2)
+	})
+
+	// The workbook's engine compares through its collation, and searches a sorted list in the order a sort gives it.
+	it("weighs a hyphen in the operators and passes over it in approximate lookups", () => {
+		expect(evaluate(host, '"smithers">"Smith-Jones"')).toBe(true)
+		expect(evaluate(host, 'MATCH("Smithers",C1:C3,1)')).toBe(1)
+		expect(evaluate(host, 'MATCH("Smith-Jones",C1:C3,1)')).toBe(2)
+	})
+})
+
+describe("INDIRECT of what rule formulas do not read", () => {
+	it("asks the workbook's engine for text that may name a table", () => {
+		const asked: string[] = []
+		const host: FormulaHost = {
+			...grid({ A1: "Rates", B1: 7 }, { ITEMS: "One!$B$1" }),
+			calculate: formula => {
+				asked.push(formula)
+
+				return 6
+			}
+		}
+		const evaluator = new FormulaEvaluator(host)
+		const calculated = (formula: string): Scalar =>
+			evaluator.scalar(evaluator.calculate(formula, { sheet: 0, anchorRow: 0, anchorCol: 0, row: 0, col: 0 }))
+
+		expect(calculated('SUM(INDIRECT("Rates[Amount]"))')).toBe(6)
+		expect(calculated('SUM(INDIRECT(A1&"[Amount]"))')).toBe(6)
+		expect(calculated('SUM(INDIRECT("Rates"))')).toBe(6)
+		expect(asked).toEqual(['SUM(INDIRECT("Rates[Amount]"))', 'SUM(INDIRECT(A1&"[Amount]"))', 'SUM(INDIRECT("Rates"))'])
+		expect(calculated('SUM(INDIRECT("Items"))')).toBe(7)
+		expect(calculated('SUM(INDIRECT("B1"))')).toBe(7)
+		expect(calculated('INDIRECT("")')).toEqual(FormulaError.REF)
+		expect(calculated('INDIRECT("1+1")')).toEqual(FormulaError.REF)
+		expect(asked).toHaveLength(3)
+	})
+
+	// A dependent dropdown: the engine is not built for it, so what its parent cell names is judged here.
+	it("judges text a cell holds that names nothing", () => {
+		const rule: DvRule = {
+			ranges: [{ startRow: 0, startCol: 1, endRow: 9, endCol: 1 }],
+			type: "list",
+			operator: "between",
+			formula1: "INDIRECT($A1)",
+			formula2: null,
+			allowBlank: false,
+			hideDropDown: false,
+			showInputMessage: false,
+			showErrorMessage: true,
+			errorStyle: "stop",
+			errorTitle: null,
+			error: null,
+			promptTitle: null,
+			prompt: null,
+			extended: false
+		}
+		const host = grid({ A1: "Fruit", A2: "Vegetables", A3: "Other [misc]", D1: "Apple", D2: "Pear" }, { FRUIT: "One!$D$1:$D$2" })
+		const meets = (row: number, value: string): boolean | null => meetsValidation(rule, { sheet: 0, row, col: 1 }, value, host)
+
+		expect(meets(0, "Pear")).toBe(true)
+		expect(meets(0, "Leek")).toBe(false)
+		expect(meets(1, "Leek")).toBe(false)
+		expect(meets(2, "Leek")).toBe(false)
+		expect(evaluate(host, "ISERROR(INDIRECT($A2))")).toBe(true)
+	})
+
+	it("has the engine built first where the formula names one", () => {
+		const host = grid({}, { ITEMS: "One!$B$1" })
+		const engine = (formula: string): boolean => formulaSheets(formula, 0, host).engine
+
+		expect(engine('INDIRECT("Rates[Amount]")')).toBe(true)
+		expect(engine('INDIRECT("Rates["&B1&"]")')).toBe(true)
+		expect(engine('INDIRECT("Rates")')).toBe(true)
+		expect(engine('INDIRECT("Items")')).toBe(false)
+		expect(engine('INDIRECT("A1:A3")')).toBe(false)
+		expect(engine("INDIRECT(A1)")).toBe(false)
+	})
+})
+
 describe("spill range references in rule formulas", () => {
 	// A1 spills Red, Green, Blue over A1:A3; D1 holds a dynamic array blocked (#SPILL!); C1 a plain value.
 	const host = grid(
@@ -601,6 +694,15 @@ describe("spill range references in rule formulas", () => {
 		expect(evaluate(host, "_xlfn.ANCHORARRAY($C$1)")).toEqual(FormulaError.REF)
 		expect(evaluate(host, "_xlfn.ANCHORARRAY($A$1:$A$2)")).toEqual(FormulaError.REF)
 		expect(evaluate(host, "_xlfn.ANCHORARRAY($D$1)")).toEqual(FormulaError.of("#SPILL!"))
+	})
+
+	it("read an array whose first value is an error as its cells", () => {
+		const failing = grid({ A1: FormulaError.NA, A2: 4, A3: 6 }, {}, { One: 0 }, { rows: 100, cols: 30 }, { A1: { rows: 3, cols: 1 } })
+
+		expect(evaluate(failing, "ROWS(_xlfn.ANCHORARRAY($A$1))")).toBe(3)
+		expect(evaluate(failing, "COUNT(_xlfn.ANCHORARRAY($A$1))")).toBe(2)
+		expect(evaluate(failing, "INDEX(_xlfn.ANCHORARRAY($A$1),3)")).toBe(6)
+		expect(evaluate(failing, "_xlfn.ANCHORARRAY($A$1)")).toEqual(FormulaError.NA)
 	})
 
 	it("offer and accept a list's items from it", () => {
@@ -890,7 +992,7 @@ describe("text in rule formulas", () => {
 
 describe("dates, times and grouped numbers held as text", () => {
 	const DE: SheetLocale = { decimal: ",", group: ".", argument: ";", dateOrder: "dmy" }
-	const read = (locale: SheetLocale | undefined, date1904 = false): FormulaHost["numberOfText"] =>
+	const read = (locale: SheetLocale | undefined, date1904: DateBase = false): FormulaHost["numberOfText"] =>
 		textNumbers(locale, () => Date.UTC(2026, 5, 1, 12), date1904)
 	const cells = { A1: "2024-01-05", A2: "$1,000", A3: "12:30", A4: "stone", A5: "1/5/2024 12:00", A6: "", B1: 1.5, B2: 1.234 }
 
@@ -930,6 +1032,12 @@ describe("dates, times and grouped numbers held as text", () => {
 		expect(evaluate(host, "C3+0")).toBe(1_234)
 		expect(evaluate(host, "VALUE(B2)")).toBe(1.234)
 		expect(evaluate({ ...grid(cells), date1904: true, numberOfText: read(undefined, true) }, "A1+0")).toBe(45_296 - 1_462)
+
+		// An OpenDocument workbook counts from 1899-12-30, without a 1900-02-29.
+		const plain: FormulaHost = { ...grid({ A1: "1900-01-01" }), date1904: ISO_1900, numberOfText: read(undefined, ISO_1900) }
+
+		expect(evaluate(plain, "A1+0")).toBe(2)
+		expect(evaluate(plain, '"2/29/1900"+0')).toBe(FormulaError.VALUE)
 	})
 
 	it("read back the numbers a formula wrote as text, whatever their digits", () => {

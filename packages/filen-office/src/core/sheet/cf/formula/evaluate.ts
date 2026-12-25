@@ -1,9 +1,10 @@
 import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, TILE_COLS, TILE_ROWS, type SheetId } from "../../protocol"
 import { sheetFunction } from "../../functions/catalogue"
+import type { DateBase } from "../../numfmt/date"
 import type { NumFmtLocale } from "../../numfmt/locale"
 import { isOpenDocumentCall } from "../../refs/formulaRefs"
 import type { EntryCell } from "../engine"
-import { FUNCTIONS, power, refKey, type FunctionContext, type SheetFunction } from "./functions"
+import { FUNCTIONS, power, readsTable, refKey, type FunctionContext, type SheetFunction } from "./functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./syntax"
 import {
 	DerivedArray,
@@ -50,7 +51,7 @@ export interface FormulaHost {
 	// The serial of today and of now in the workbook's date system.
 	today(): number
 	now(): number
-	readonly date1904: boolean
+	readonly date1904: DateBase
 	// Text as the number arithmetic takes it for in the workbook's locale (grouped numbers, dates and times, as the
 	// engine reads them), null for text that is none; without it only plain numbers read (values.ts textNumber).
 	readonly numberOfText?: ((text: string) => number | null) | undefined
@@ -789,8 +790,10 @@ export function formulaSheets(
 				break
 			}
 			case "call":
-				if (node.name === "INDIRECT" || node.name === "OFFSET") all = true
-				else if (node.name === "ANCHORARRAY") spills = true
+				if (node.name === "INDIRECT" || node.name === "OFFSET") {
+					all = true
+					engine ||= node.name === "INDIRECT" && node.args[0] !== undefined && readsTable(node.args[0], sheet, host)
+				} else if (node.name === "ANCHORARRAY") spills = true
 				else if (
 					!FUNCTIONS.has(node.name) &&
 					(sheetFunction(node.name) !== undefined || (host.openDocument === true && isOpenDocumentCall(node.name)))

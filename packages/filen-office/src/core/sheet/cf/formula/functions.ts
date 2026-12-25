@@ -1,9 +1,10 @@
 import { dateSerial, serialDate, type DateParts } from "../../numfmt/date"
 import { formatValue, numFmt } from "../../numfmt/format"
 import { SectionKind, Tok } from "../../numfmt/parse"
-import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../protocol"
+import { SHEET_MAX_CELL_TEXT, SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../protocol"
 import { wildcardMatcher, type WildcardMatcher } from "../../find/match"
 import { columnName } from "../../refs/cellRef"
+import { textOrder } from "../../sort/order"
 import type { FormulaHost, FormulaPosition } from "./evaluate"
 import { parseFormula, type FormulaNode } from "./syntax"
 import {
@@ -13,8 +14,8 @@ import {
 	Unsupported,
 	arrayAt,
 	compareValues,
-	equalValues,
 	denseValues,
+	equalValues,
 	isArray,
 	isRef,
 	refCols,
@@ -979,7 +980,7 @@ function averageOf(added: { readonly sum: number; readonly count: number } | For
 
 // --- Lookup ---
 
-// The key a value is found by in an exact lookup: equal keys are values compareValues finds equal, of one type (a
+// The key a value is found by in an exact lookup: equal keys are values equalValues finds equal, of one type (a
 // number to Excel's 15 digits, as compareNumbers compares, text without case).
 function exactKey(value: Exclude<Scalar, FormulaError | null>): string {
 	if (typeof value === "number") return `n${String(Number(value.toPrecision(15)))}`
@@ -1035,12 +1036,14 @@ function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: S
 	}
 
 	// Sorted ascending (1) or descending (-1): the last value not past the key, by binary search over the values of the
-	// key's type alone, the others left out, as the workbook's engine searches (formula/wholeRanges.ts approximate).
+	// key's type alone, the others left out and text in a sort's order, as the workbook's engine searches
+	// (formula/functions/values.ts approximate).
 	const comparable = (index: number): Exclude<Scalar, FormulaError> => {
 		const value = values[index] ?? null
 
 		return value instanceof FormulaError || typeof value !== typeof key ? null : value
 	}
+	const text = typeof key === "string" ? textOrder(key) : null
 	let low = 0
 	let high = values.length - 1
 	let found = -1
@@ -1060,7 +1063,7 @@ function lookupIndex(context: FunctionContext, values: readonly Scalar[], key: S
 			continue
 		}
 
-		const order = compareValues(value, key)
+		const order = text !== null && typeof value === "string" ? text(value) : compareValues(value, key)
 
 		if (order === 0) {
 			found = index
@@ -1750,9 +1753,9 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 	[
 		"PRODUCT",
 		(context, args) => {
-			let product = 1
+			let product: number | null = null
 
-			return numbers(context, args, (value, times) => (product *= value ** times)) ?? product
+			return numbers(context, args, (value, times) => (product = (product ?? 1) * value ** times)) ?? product ?? 0
 		}
 	],
 	[
@@ -2133,7 +2136,7 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 	],
 	[
 		// A spill range reference (A1#, stored as _xlfn.ANCHORARRAY(A1)): the cells the dynamic array at the cell spills
-		// over now; #REF! where the cell holds none, the array's error where it gives one (#SPILL!), as the workbook's
+		// over now; #REF! where the cell holds none, #SPILL! where the array is blocked, as the workbook's
 		// engine reads it (formula/functions/spill.ts).
 		"ANCHORARRAY",
 		(context, args) => {
@@ -2151,7 +2154,7 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 
 			const anchor = context.host.value(sheet, startRow, startCol)
 
-			if (anchor instanceof FormulaError) return anchor
+			if (anchor === FormulaError.SPILL) return anchor
 
 			const endRow = Math.min(SHEET_MAX_ROWS - 1, startRow + size.rows - 1)
 			const endCol = Math.min(SHEET_MAX_COLS - 1, startCol + size.cols - 1)
@@ -2171,12 +2174,20 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 			if (a1 instanceof FormulaError) return a1
 			if (!a1) throw new Unsupported("INDIRECT in R1C1 style")
 
+			// No reference this evaluator reads: the engine is asked only about text the formula itself writes, as it is built
+			// first for that alone (formulaSheets); what a cell names is judged here, the same without an engine.
+			const unread = (): FormulaError => {
+				if (args[0] !== undefined && readsTable(args[0], context.position.sheet, context.host))
+					throw new Unsupported("INDIRECT of what may be a table")
+
+				return FormulaError.REF
+			}
 			let node: FormulaNode
 
 			try {
 				node = parseFormula(text).root
 			} catch {
-				return FormulaError.REF
+				return unread()
 			}
 
 			if (node.kind !== "area" && node.kind !== "name" && !(node.kind === "binary" && node.op === ":")) return FormulaError.REF
@@ -2185,7 +2196,7 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 			// The text is read as written: its references are where it says (relative ones taken from A1).
 			const value = context.node(absolute(node))
 
-			return isRef(value) ? value : FormulaError.REF
+			return isRef(value) ? value : node.kind === "name" && value === FormulaError.NAME ? unread() : FormulaError.REF
 		}
 	],
 	[
@@ -2361,6 +2372,28 @@ export const FUNCTIONS: ReadonlyMap<string, SheetFunction> = new Map<string, She
 		})
 	]
 ])
+
+// Whether INDIRECT's text, as far as the formula itself writes it, may name a table, which this evaluator does not read: it
+// holds a bracket, or is a name the workbook does not define. The workbook's engine then calculates the formula.
+export function readsTable(text: FormulaNode, sheet: SheetId, host: Pick<FormulaHost, "definedName">): boolean {
+	if (text.kind === "binary") return text.op === "&" && (readsBracket(text.left) || readsBracket(text.right))
+	if (text.kind !== "value" || typeof text.value !== "string") return false
+	if (readsBracket(text)) return true
+
+	try {
+		const { root } = parseFormula(text.value)
+
+		return root.kind === "name" && root.sheet === null && host.definedName(root.name, sheet) === null
+	} catch {
+		return false
+	}
+}
+
+function readsBracket(text: FormulaNode): boolean {
+	if (text.kind === "binary") return readsBracket(text.left) || readsBracket(text.right)
+
+	return text.kind === "value" && typeof text.value === "string" && text.value.includes("[")
+}
 
 // Whether a reference or name is on a sheet the workbook does not have.
 function namesMissingSheet(context: FunctionContext, node: FormulaNode): boolean {

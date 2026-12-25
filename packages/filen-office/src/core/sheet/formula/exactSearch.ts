@@ -1,7 +1,7 @@
 import { HyperFormula, SimpleRangeValue } from "hyperformula"
 import { criteriaValuesSet, forgetCriteria } from "./criteriaCache"
 import { newCalculation, rawValue } from "./functions/plugin"
-import { storedValues, type SearchGraph, type SearchRange } from "./wholeRanges"
+import { storedValues, valuesSet, type SearchGraph, type SearchRange } from "./wholeRanges"
 
 // The engine's exact search (VLOOKUP, HLOOKUP, MATCH and XLOOKUP without wildcards) folds accents whatever its
 // configuration says ("résumé" finds "resume"), where Excel compares text without case only, and builds an
@@ -151,6 +151,7 @@ function changed(graph: Graph, address: Address, value: unknown, replaced?: unkn
 	const right = address.col + width - 1
 
 	criteriaValuesSet(graph, address.sheet, address.row, address.col, bottom, right)
+	valuesSet(address.sheet, address.row, address.col, bottom, right)
 
 	const searches = engines.get(graph)
 

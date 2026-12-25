@@ -5,7 +5,7 @@ import { FilterButton } from "../core/sheet/filter/types"
 import type { SheetCommandResult, SheetOpened, SheetTile } from "../core/sheet/protocol"
 import type { SheetChangeSink } from "../core/sheet/registry"
 import { RenderStyleTable } from "../core/sheet/session"
-import { SortType, compareSortValues, sortOrder, textSortKey, type SortValue } from "../core/sheet/sort/order"
+import { SortType, compareSortValues, sortOrder, textOrder, textSortKey, type SortValue } from "../core/sheet/sort/order"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { sortRange } from "../core/xlsx/edit/sort"
 import { CellKind } from "../core/xlsx/model/types"
@@ -77,6 +77,16 @@ describe("Excel's sort order", () => {
 		expect(textsSorted([...hangul].reverse())).toEqual(hangul)
 		// A CJK ideograph, a compatibility ideograph and an astral one after Z, in that order.
 		expect(textsSorted(["\u{20000}", "\uf900", "\u4e00", "Z"])).toEqual(["Z", "\u4e00", "\uf900", "\u{20000}"])
+		// The iteration mark, the closing mark and the ideographic zero, among the symbols of their block, are letters.
+		expect(textsSorted(["\u3042", "\u3007", "\u3006", "\u3005", "Z", "\u3001", "a"])).toEqual([
+			"\u3001",
+			"a",
+			"Z",
+			"\u3005",
+			"\u3006",
+			"\u3007",
+			"\u3042"
+		])
 		// Fullwidth Latin letters keep their order, either case.
 		expect(textsSorted(["\uff5a", "\uff22", "\uff41"])).toEqual(["\uff41", "\uff22", "\uff5a"])
 	})
@@ -127,6 +137,103 @@ describe("Excel's sort order", () => {
 		// İ and Ÿ sort with their base letters.
 		expect(textsSorted(["j", "\u0130", "h"])).toEqual(["h", "\u0130", "j"])
 		expect(textsSorted(["z", "\u0178", "x"])).toEqual(["x", "\u0178", "z"])
+	})
+
+	it("compares two texts as their keys, texts the same but for case as equal", () => {
+		const texts = [
+			...[
+				"",
+				"a",
+				"A",
+				"ab",
+				"a-b",
+				"a b",
+				"a'",
+				"coop",
+				"co-op",
+				"co--op",
+				"co-opz",
+				"Smith-Jones",
+				"smithers",
+				"Smith Jones",
+				"10",
+				"2",
+				"_"
+			],
+			...[
+				"é",
+				"É",
+				"ê",
+				"éa",
+				"eb",
+				"Öl",
+				"öL",
+				"Zebra",
+				"ß",
+				"\u1e9e",
+				"ss",
+				"Straße",
+				"stra\u1e9ee",
+				"×",
+				"a\u2010b",
+				"a\u2019b",
+				"a\u00a0b"
+			],
+			...[
+				"\u0130",
+				"i\u0307",
+				"i\u0307a",
+				"ia",
+				"ı",
+				"\u212a",
+				"k",
+				"\u212aa",
+				"kb",
+				"\u212b",
+				"å",
+				"ΑΣ",
+				"ας",
+				"ασ",
+				"Иван",
+				"иван",
+				"Ивана",
+				"漢字",
+				"漢"
+			],
+			...[
+				"\u0218tefan",
+				"S\u0326tefan",
+				"\u0219TEFAN",
+				"Stz",
+				"e\u0301a",
+				"ea",
+				"ez",
+				"\u01fd",
+				"b",
+				"ε\u0301",
+				"δ",
+				"έ",
+				"S\u0326",
+				"q\u0301"
+			],
+			...["\u{1f600}", "a\u{1f600}", "\u{20000}", "\u{20001}", "\u{10400}", "\u{10428}", "\ud83d", "a\ud83d", "\ude00b"]
+		]
+		const expected = (a: string, b: string): number => {
+			const lower = [a.toLowerCase(), b.toLowerCase()] as const
+			const keys = [textSortKey(a, false), textSortKey(b, false)] as const
+
+			if (lower[0] === lower[1]) return 0
+			if (keys[0] !== keys[1]) return keys[0] < keys[1] ? -1 : 1
+
+			return lower[0] < lower[1] ? -1 : 1
+		}
+		const wrong = texts.flatMap(b => {
+			const order = textOrder(b)
+
+			return texts.filter(a => order(a) !== expected(a, b)).map(a => [a, b])
+		})
+
+		expect(wrong).toEqual([])
 	})
 
 	it("sorts accented Latin letters past U+017F with their base letter, a letter without one after Z", () => {

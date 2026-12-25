@@ -5,7 +5,7 @@ import type { XlsxBorderEdge, XlsxColor, XlsxDxf, XlsxFont } from "../../xlsx/mo
 import { FormulaEvaluator, formulaSheets, ruleTruth, type FormulaHost } from "./formula/evaluate"
 import { FUNCTIONS } from "./formula/functions"
 import { parseFormula, type AreaRef, type FormulaNode, type ParsedFormula } from "./formula/syntax"
-import { FormulaError, Unsupported, compareNumbers, compareValues, type Scalar } from "./formula/values"
+import { FormulaError, Unsupported, compareNumbers, compareValues, equalValues, type Scalar } from "./formula/values"
 import { CfBarFlag, iconCount, iconSetIndex } from "./layers"
 import { RangeIndex, intersects } from "./ranges"
 import type { CfBlock, CfRule, Cfvo } from "./rules"
@@ -816,6 +816,9 @@ export class SheetConditionalFormats {
 
 				if (first instanceof FormulaError) return false
 
+				if (r.operator === "equal" || r.operator === "notEqual")
+					return this.dxf(look, undecided, r, equalValues(value, first) === (r.operator === "equal"))
+
 				const order = compareValues(value, first)
 
 				switch (r.operator) {
@@ -823,10 +826,6 @@ export class SheetConditionalFormats {
 						return this.dxf(look, undecided, r, order < 0)
 					case "lessThanOrEqual":
 						return this.dxf(look, undecided, r, order <= 0)
-					case "equal":
-						return this.dxf(look, undecided, r, order === 0)
-					case "notEqual":
-						return this.dxf(look, undecided, r, order !== 0)
 					case "greaterThanOrEqual":
 						return this.dxf(look, undecided, r, order >= 0)
 					case "greaterThan":

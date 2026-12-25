@@ -236,6 +236,39 @@ describe("dynamic arrays", () => {
 		}
 	})
 
+	it("read a spill range (A1#) whose first value is an error as its cells, a blocked one as its error", () => {
+		for (const first of ["=NA()", "=1/0", "=FILTER(1,FALSE)"]) {
+			const engine = build([
+				[
+					first,
+					null,
+					"=ROWS(_xlfn.ANCHORARRAY(B1))",
+					"=COUNT(_xlfn.ANCHORARRAY(B1))",
+					"=INDEX(_xlfn.ANCHORARRAY(B1),2)",
+					"=AGGREGATE(9,6,_xlfn.ANCHORARRAY(B1))"
+				],
+				[4],
+				[6]
+			])
+			const read = (): unknown[] => ["C1", "D1", "E1", "F1", "G1", "G2", "G3"].map(cell => value(engine, cell))
+
+			try {
+				set(engine, "B1", "#=A1:A3*1", { rows: 1, cols: 1 })
+				set(engine, "G1", "#=IFERROR(_xlfn.ANCHORARRAY(B1),0)", { rows: 1, cols: 1 })
+				expect(read()).toEqual([3, 2, 4, 10, 0, 4, 6])
+
+				set(engine, "B2", "x")
+				expect(value(engine, "B1")).toBe("!#SPILL!")
+				expect(read()).toEqual(["!#SPILL!", 0, "!#SPILL!", 0, 0, null, null])
+
+				set(engine, "B2", null)
+				expect(read()).toEqual([3, 2, 4, 10, 0, 4, 6])
+			} finally {
+				engine.destroy()
+			}
+		}
+	})
+
 	it("move with their cell when rows are inserted above or through them", () => {
 		const engine = build(
 			[

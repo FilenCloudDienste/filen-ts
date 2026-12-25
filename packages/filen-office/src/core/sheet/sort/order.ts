@@ -64,11 +64,11 @@ const OTHER_SYMBOL_BASE = SYMBOL_BASE + SYMBOLS.length
 const OTHER_SYMBOL_SPAN = 0x0800
 const LETTER_BASE = OTHER_SYMBOL_BASE + OTHER_SYMBOL_SPAN
 // Other scripts' letters by the code point they fold to (their lower case), ranked in code point order above the
-// ASCII letters. Not every code point fits below the surrogates, so these [start, end) runs of eight or more that no
-// letter folds to are left out (the symbol blocks, upper case letters, the surrogates, the Latin letters folded
-// above), and the private use area ties: every other code point of the BMP keeps a weight of its own, in order. One
-// in a run ties with the first after it (a letter a later Unicode version adds there); astral letters tie last. The
-// accented Latin letters past U+017F (EXTENDED_BASES) leave their ranks here unused.
+// ASCII letters. Not every code point fits below the surrogates, so these [start, end) runs that no letter folds to
+// are left out (the symbol blocks, upper case letters, the surrogates, the Latin letters folded above), and the private
+// use area ties: every other code point of the BMP keeps a weight of its own, in order. One in a run ties with the first
+// after it (a letter a later Unicode version adds there); astral letters tie last. The accented Latin letters past
+// U+017F (EXTENDED_BASES) leave their ranks here unused.
 const OTHER_LETTER_BASE = LETTER_BASE + 26
 const UNRANKED = Uint32Array.of(
 	0x0,
@@ -116,6 +116,8 @@ const UNRANKED = Uint32Array.of(
 	0x24ea,
 	0x2c30,
 	0x3000,
+	0x3005,
+	0x3008,
 	0x3040,
 	0xd800,
 	0xf8ff,
@@ -308,7 +310,8 @@ function fold(code: number, char: string): void {
 			code === 0xd7 ||
 			code === 0xf7 ||
 			(code >= 0x2000 && code <= 0x2bff) ||
-			(code >= 0x3000 && code <= 0x303f) ||
+			// Not 々, 〆 and 〇.
+			(code >= 0x3000 && code <= 0x303f && !(code >= 0x3005 && code <= 0x3007)) ||
 			(code >= 0xfe30 && code <= 0xfe4f) ||
 			(code >= 0xff00 && code <= 0xff0f))
 
@@ -410,6 +413,108 @@ export function textSortKey(text: string, caseSensitive: boolean): string {
 	for (let at = 0; at < end; at += KEY_CHUNK) key += String.fromCharCode(...units.subarray(at, Math.min(end, at + KEY_CHUNK)))
 
 	return key
+}
+
+// A UTF-16 unit's primary weight, as fold gives it.
+function primaryOf(code: number): number {
+	fold(code, code < 128 ? "" : String.fromCharCode(code))
+
+	return foldedPrimary
+}
+
+function isSurrogate(code: number): boolean {
+	return code >= 0xd800 && code <= 0xdfff
+}
+
+// The characters whose weight differs from that of the same letter in another case: the final sigma, the kelvin and the
+// angstrom sign.
+const UNEVEN_CASES = "\u03c2\u212a\u212b"
+
+// The marks whose text a sort key is made of composed.
+const COMBINING = /[\u0300-\u036f]/
+
+// Whether two characters of different weight may be the same letter, and the texts so the same but for case.
+function sameLetters(left: number, right: number, a: string, b: string): boolean {
+	return (left > 127 || right > 127) && (isUneven(left) || isUneven(right)) && a.toLowerCase() === b.toLowerCase()
+}
+
+function isUneven(code: number): boolean {
+	return UNEVEN_CASES.includes(String.fromCharCode(code))
+}
+
+// -1 or 1 where a primary weight orders the texts, as it does their sort keys; 0 where none does, or only the keys tell
+// (a surrogate pair). Stops at the first difference; of ASCII text it builds no string.
+function primaryOrder(a: string, b: string): number {
+	let i = 0
+	let j = 0
+
+	while (i < a.length && j < b.length) {
+		const left = a.charCodeAt(i)
+		const right = b.charCodeAt(j)
+
+		if (left !== right) {
+			if (isSurrogate(left) || isSurrogate(right)) return 0
+
+			const x = primaryOf(left)
+			const y = primaryOf(right)
+
+			// A character the order ignores is stepped over in its own text alone.
+			if (x === 0 || y === 0) {
+				if (x === 0) i++
+				if (y === 0) j++
+
+				continue
+			}
+
+			if (x !== y) return sameLetters(left, right, a, b) ? 0 : x < y ? -1 : 1
+		}
+
+		i++
+		j++
+	}
+
+	// One text ended: the other comes after it unless the order ignores the rest of it.
+	const [rest, from, side] = i < a.length ? [a, i, 1] : [b, j, -1]
+
+	for (let at = from; at < rest.length; at++) {
+		const code = rest.charCodeAt(at)
+
+		if (isSurrogate(code)) return 0
+		if (primaryOf(code) !== 0) return sameLetters(code, code, a, b) ? 0 : side
+	}
+
+	return 0
+}
+
+// Orders texts against `text` as a sort does, without regard to case: -1 before it, 1 after it, 0 for the same text. Sort
+// keys are made only for texts whose primary weights tie or that hold combining marks, that of `text` once.
+export function textOrder(text: string): (other: string) => number {
+	const combining = COMBINING.test(text)
+	let folded: string | null = null
+	let key: string | null = null
+
+	return other => {
+		if (other === text) return 0
+
+		// Weighed composed, a text with combining marks is ordered by its key alone.
+		const order = combining || COMBINING.test(other) ? 0 : primaryOrder(other, text)
+
+		if (order !== 0) return order
+
+		const lower = other.toLowerCase()
+
+		folded ??= text.toLowerCase()
+
+		if (lower === folded) return 0
+
+		const otherKey = textSortKey(other, false)
+
+		key ??= textSortKey(text, false)
+
+		if (otherKey !== key) return otherKey < key ? -1 : 1
+
+		return lower < folded ? -1 : 1
+	}
 }
 
 // -1, 0 or 1 for a before, equal to, or after b, ascending; blanks last in either direction.

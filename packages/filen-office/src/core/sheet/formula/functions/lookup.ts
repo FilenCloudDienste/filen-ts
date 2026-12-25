@@ -15,101 +15,81 @@ import {
 	type PluginState,
 	type PluginValue
 } from "./plugin"
-import { binarySearch, compareLookup, lookupValue, sameClass, vectorOf, wildcard, type Lookup } from "./values"
+import { approximate, lookupEquals, lookupValue, nearestIndex, sameClass, sortedIndex, wildcard, type Lookup, type Vector } from "./values"
+import { filledEnd } from "../wholeRanges"
 
 // LOOKUP and XMATCH as support.microsoft.com defines them. Their arrays are evaluated as arrays
 // (LOOKUP(2,1/(A1:A9="x"),B1:B9) in an ordinary formula), as Excel does.
 
-// A row or column read value by value: a range's cells straight from the engine's graph, so a search reads only up to
-// its match and copies nothing (the range's `data` builds a row array per cell at each call).
-interface Vector {
-	readonly length: number
-	at(index: number): PluginScalar
-}
+type Graph = HyperFormula["dependencyGraph"]
 
-type CellRead = { getCellValue(address: { readonly sheet: number; readonly row: number; readonly col: number }): unknown }
+// One row (`across`) or column of a range or array.
+function lineOf(where: SimpleRangeValue, graph: Graph, across: boolean, line: number): Vector {
+	const length = across ? where.width() : where.height()
+	const range = where.range
+	const held = (index: number): PluginScalar => (across ? where.data[line]?.[index] : where.data[index]?.[line]) ?? EmptyValue
 
-function arrayVector(values: readonly PluginScalar[]): Vector {
-	return { length: values.length, at: index => values[index] ?? EmptyValue }
+	if (range === undefined) return { length, at: held, filled: () => length }
+
+	const { sheet, start } = range
+	const fixed = (across ? start.row : start.col) + line
+	const first = across ? start.col : start.row
+
+	return {
+		length,
+		at: index => {
+			const value: unknown = graph.getCellValue(
+				across ? { sheet, row: fixed, col: first + index } : { sheet, row: first + index, col: fixed }
+			)
+
+			// A cell holding an array reads as the range's data gives it.
+			return value instanceof SimpleRangeValue ? held(index) : (value as PluginScalar)
+		},
+		filled: () => filledEnd(graph, sheet, fixed, across) - first
+	}
 }
 
 // The values of a one-row or one-column argument, or null for a block.
-function vectorIn(where: SimpleRangeValue, graph: CellRead): Vector | null {
+function vectorIn(where: SimpleRangeValue, graph: Graph): Vector | null {
 	const width = where.width()
 	const height = where.height()
 
-	if (width !== 1 && height !== 1) return null
+	return width !== 1 && height !== 1 ? null : lineOf(where, graph, height === 1, 0)
+}
 
-	const range = where.range
+// The empty rows of a whole column past where the engine ends reading it, each as `value`.
+interface Tail {
+	readonly value: PluginScalar
+	readonly count: number
+}
 
-	if (range === undefined) {
-		const values = vectorOf(where.data)
+// A vector and its tail where a key of the key's class may meet it: a position at the vector's length or past it is the
+// tail's.
+function withTail(vector: Vector, tail: Tail | undefined, key: Lookup): Vector {
+	const value = tail === undefined ? null : lookupValue(tail.value)
 
-		return values === null ? null : arrayVector(values)
-	}
+	if (tail === undefined || value === null || !sameClass(value, key)) return vector
 
-	const across = height === 1
-	const { sheet, start } = range
+	const length = vector.length + tail.count
 
-	return {
-		length: across ? width : height,
-		at: index => {
-			const value = graph.getCellValue({
-				sheet,
-				row: across ? start.row : start.row + index,
-				col: across ? start.col + index : start.col
-			})
-
-			// A cell holding an array reads as the range's data gives it.
-			if (value instanceof SimpleRangeValue) return (across ? where.data[0]?.[index] : where.data[index]?.[0]) ?? EmptyValue
-
-			return value as PluginScalar
-		}
-	}
+	return { length, at: index => (index < vector.length ? vector.at(index) : tail.value), filled: () => length }
 }
 
 // The position of the value equal to `key` (text without regard to case, with wildcards when asked), the first or
 // the last; -1 when none.
 function exactIndex(values: Vector, key: Lookup, wildcards: boolean, fromEnd: boolean): number {
-	const test = wildcards && typeof key === "string" ? wildcard(key) : null
+	const pattern = wildcards && typeof key === "string" ? wildcard(key) : null
+	const matches = pattern === null ? lookupEquals(key) : (value: Lookup): boolean => typeof value === "string" && pattern(value)
 	const count = values.length
 
 	for (let step = 0; step < count; step++) {
 		const index = fromEnd ? count - 1 - step : step
 		const value = lookupValue(values.at(index))
 
-		if (value === null) continue
-		if (test !== null ? typeof value === "string" && test(value) : sameClass(value, key) && compareLookup(value, key) === 0)
-			return index
+		if (value !== null && matches(value)) return index
 	}
 
 	return -1
-}
-
-// The exact match, else the next smaller (-1) or larger (1) value of key's class; -1 when none.
-// One pass: the first exact match in search order ends it.
-function nearestIndex(values: Vector, key: Lookup, mode: -1 | 1, fromEnd: boolean): number {
-	let best = -1
-	let bestValue: Lookup | null = null
-	const count = values.length
-
-	for (let step = 0; step < count; step++) {
-		const index = fromEnd ? count - 1 - step : step
-		const value = lookupValue(values.at(index))
-
-		if (value === null || !sameClass(value, key)) continue
-
-		const order = compareLookup(value, key)
-
-		if (order === 0) return index
-		if (mode === -1 ? order > 0 : order < 0) continue
-		if (bestValue === null || (mode === -1 ? compareLookup(value, bestValue) > 0 : compareLookup(value, bestValue) < 0)) {
-			best = index
-			bestValue = value
-		}
-	}
-
-	return best
 }
 
 type MatchRange = { width(): number; height(): number }
@@ -348,31 +328,27 @@ export class LookupFunctions extends SheetFunctionPlugin {
 
 				if (key === null) return naError()
 
-				const rows = where.data
+				const graph = this.dependencyGraph
 				const width = where.width()
 				const height = where.height()
+				// A block as lookup_vector (LibreOffice's reading; Excel's page wants one row or column), as the array form's:
+				// its first row when wider than tall, else its first column.
+				const byRow = width > height
+				const searched = lineOf(where, graph, byRow, 0)
 
 				if (result === undefined && width > 1 && height > 1) {
-					const byRow = width > height
-					const searched = byRow ? (rows[0] ?? []) : rows.map(row => row[0] ?? EmptyValue)
-					const found = binarySearch(searched, key)
+					const found = approximate(searched, key, false)
 
-					if (found < 0) return naError()
-
-					return (byRow ? rows[height - 1]?.[found] : rows[found]?.[width - 1]) ?? naError()
+					return found < 0 ? naError() : lineOf(where, graph, byRow, (byRow ? height : width) - 1).at(found)
 				}
-
-				// A block as lookup_vector (LibreOffice's reading; Excel's page wants one row or column): its first row when
-				// wider than tall, else its first column.
-				const searched = vectorOf(rows) ?? (width > height ? [...(rows[0] ?? [])] : rows.map(row => row[0] ?? EmptyValue))
 
 				// A whole column's empty rows past where the engine ends reading it: as many more of its last value (the
 				// first empty row's), Excel's search ending in the grid's last row (LOOKUP(2,1/(A:A=""),ROW(A:A))).
-				const tail = this.tailOf(ast, 1, state, searched.at(-1))
+				const tail = this.tailOf(ast, 1, state, searched)
 
 				if (tail === null) return unmodeledError()
 
-				const found = binarySearch(searched, key, false, tail)
+				const found = approximate(withTail(searched, tail, key), key, false)
 
 				if (found < 0) return naError()
 
@@ -386,14 +362,11 @@ export class LookupFunctions extends SheetFunctionPlugin {
 					return value === undefined || value === null ? unmodeledError() : (value as PluginScalar)
 				}
 
-				if (result === undefined) return searched[found] ?? naError()
+				if (result === undefined) return searched.at(found)
 
-				const results = result.data
-				const vector = vectorOf(results)
+				const results = vectorIn(result, graph)
 
-				if (vector !== null && vector.length > found) return vector[found] ?? naError()
-
-				return naError()
+				return results !== null && found < results.length ? results.at(found) : naError()
 			}
 		)
 	}
@@ -408,7 +381,7 @@ export class LookupFunctions extends SheetFunctionPlugin {
 			this.metadata("XMATCH"),
 			(value: PluginScalar, where: SimpleRangeValue, matchMode: number, searchMode: number) => {
 				const key = lookupValue(value)
-				const values = vectorIn(where, this.dependencyGraph as unknown as CellRead)
+				const values = vectorIn(where, this.dependencyGraph)
 
 				if (values === null) return valueError()
 				if (![0, -1, 1, 2].includes(matchMode) || ![1, -1, 2, -2].includes(searchMode)) return valueError()
@@ -416,23 +389,14 @@ export class LookupFunctions extends SheetFunctionPlugin {
 
 				let found: number
 
-				const tail = this.tailOf(ast, 1, state, values.length === 0 ? undefined : values.at(values.length - 1))
+				const tail = this.tailOf(ast, 1, state, values)
 
 				if (tail === null) return unmodeledError()
 
 				if (searchMode === 2 || searchMode === -2) {
-					const descending = searchMode === -2
-					const all = Array.from({ length: values.length }, (_, index) => values.at(index))
-					const at = binarySearch(all, key, descending, tail)
-					const atValue = at >= all.length ? tail?.value : all[at]
-					const exact = at >= 0 && compareLookup(lookupValue(atValue ?? EmptyValue) ?? key, key) === 0
+					const mode = matchMode === -1 || matchMode === 1 ? matchMode : 0
 
-					if (matchMode === 0 || matchMode === 2) found = exact ? at : -1
-					else if (exact) found = at
-					// Binary search ends on the next smaller (ascending) or larger (descending) value; the other side is
-					// its neighbour.
-					else if ((matchMode === -1) !== descending) found = at
-					else found = this.neighbour(values, at, key)
+					found = sortedIndex(withTail(values, tail, key), key, searchMode === -2, mode)
 				} else if (matchMode === -1 || matchMode === 1) found = nearestIndex(values, key, matchMode, searchMode === -1)
 				else found = exactIndex(values, key, matchMode === 2, searchMode === -1)
 
@@ -444,30 +408,13 @@ export class LookupFunctions extends SheetFunctionPlugin {
 		)
 	}
 
-	// The empty rows of the whole columns argument `index` reads past where the engine ends reading them, each as
-	// `value`, the vector's last (its first empty row's); undefined when it reads none, null when they are not read the
-	// same.
-	private tailOf(
-		ast: PluginCall,
-		index: number,
-		state: PluginState,
-		value: PluginScalar | undefined
-	): { readonly value: PluginScalar; readonly count: number } | undefined | null {
+	// The empty rows of the whole columns argument `index` reads past where the engine ends reading them, each as the
+	// vector's last value (its first empty row's); undefined when it reads none, null when they are not read the same.
+	private tailOf(ast: PluginCall, index: number, state: PluginState, values: Vector): Tail | undefined | null {
 		const count = uniformTail(this as unknown as Plugin, ast.args[index], state)
 
 		if (count === null) return null
 
-		return count === 0 || value === undefined ? undefined : { value, count }
-	}
-
-	// The value of key's class after `at` (the first when `at` is -1), as a binary search's other side.
-	private neighbour(values: Vector, at: number, key: Lookup): number {
-		for (let index = at + 1; index < values.length; index++) {
-			const value = lookupValue(values.at(index))
-
-			if (value !== null && sameClass(value, key)) return index
-		}
-
-		return -1
+		return count === 0 || values.length === 0 ? undefined : { value: values.at(values.length - 1), count }
 	}
 }
