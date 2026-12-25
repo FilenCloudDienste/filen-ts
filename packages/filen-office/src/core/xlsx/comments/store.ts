@@ -7,8 +7,9 @@ import type { XlsxWorkbookModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
 import { liveRelationships, refState } from "../refs/state"
 import { readPersons, readThreaded, type PersonsPart, type ThreadedPart } from "../threaded/threads"
+import { closeBreaks } from "./breaks"
 import { readComments, type CommentsPart } from "./notes"
-import { heldOrSource, PERSON_RELATIONSHIP, relationshipKind } from "./parts"
+import { heldOrSource, PERSON_RELATIONSHIP, relationshipId, relationshipKind } from "./parts"
 import { readVml, type VmlPart } from "./vml"
 
 declare module "../../sheet/protocol" {
@@ -36,8 +37,6 @@ export interface SheetAnnotationParts {
 
 const NONE: SheetAnnotationParts = { comments: null, vml: null, vmlRelationship: null, threaded: null }
 
-const RELATIONSHIP_ID = /\s(?:[A-Za-z_][\w.-]*:)?id\s*=\s*"([^"]*)"/
-
 export class AnnotationStore {
 	readonly workbook: XlsxWorkbookModel
 	private readonly source = new Map<string, Uint8Array>()
@@ -47,6 +46,7 @@ export class AnnotationStore {
 	// Each loaded sheet's relationships as its part's relationships part holds them (a parsed sheet's model holds them
 	// too).
 	private readonly sheetRelationships = new Map<SheetId, readonly Relationship[]>()
+	// Each part parsed, by its bytes as they are saved (a legacy drawing's breaks are closed for the parse alone).
 	private readonly documents = new WeakMap<Uint8Array, XmlDocument>()
 	private readonly comments = new WeakMap<XmlDocument, CommentsPart>()
 	private readonly vmls = new WeakMap<XmlDocument, VmlPart>()
@@ -136,7 +136,7 @@ export class AnnotationStore {
 
 				if (bytes === null || bytes === undefined) continue
 
-				check(await this.parse(bytes, slicing))
+				check(await this.parse(bytes, slicing, check === readVml))
 			} catch (error) {
 				this.failures.set(partKey(name), `${name}: ${error instanceof Error ? error.message : String(error)}`)
 			}
@@ -159,22 +159,24 @@ export class AnnotationStore {
 		return heldOrSource(this.workbook, name, this.source)
 	}
 
-	private async parse(bytes: Uint8Array, slicing: Slicing | undefined): Promise<XmlDocument> {
+	private async parse(bytes: Uint8Array, slicing: Slicing | undefined, vml: boolean): Promise<XmlDocument> {
 		let document = this.documents.get(bytes)
 
 		if (document === undefined) {
-			document = slicing === undefined ? parseXml(bytes) : await parseXmlSliced(bytes, slicing)
+			const markup = vml ? closeBreaks(bytes) : bytes
+
+			document = slicing === undefined ? parseXml(markup) : await parseXmlSliced(markup, slicing)
 			this.documents.set(bytes, document)
 		}
 
 		return document
 	}
 
-	private parsed(bytes: Uint8Array): XmlDocument {
+	private parsed(bytes: Uint8Array, vml: boolean): XmlDocument {
 		let document = this.documents.get(bytes)
 
 		if (document === undefined) {
-			document = parseXml(bytes)
+			document = parseXml(vml ? closeBreaks(bytes) : bytes)
 			this.documents.set(bytes, document)
 		}
 
@@ -206,7 +208,7 @@ export class AnnotationStore {
 		try {
 			const markup = model === null ? undefined : refState(this.workbook).sectionMarkup(model, "legacyDrawing")[0]
 
-			vmlRelationship = markup === undefined ? null : (RELATIONSHIP_ID.exec(markup)?.[1] ?? null)
+			vmlRelationship = markup === undefined ? null : relationshipId(markup)
 		} catch (error) {
 			if (!(error instanceof RefRefused)) throw error
 		}
@@ -235,12 +237,12 @@ export class AnnotationStore {
 		return heldOrSource(this.workbook, name, this.source)
 	}
 
-	private document(name: string | null): XmlDocument | null {
+	private document(name: string | null, vml = false): XmlDocument | null {
 		if (name === null) return null
 
 		const bytes = this.bytes(name)
 
-		return bytes === null || bytes === undefined ? null : this.parsed(bytes)
+		return bytes === null || bytes === undefined ? null : this.parsed(bytes, vml)
 	}
 
 	// The parsed parts, null when the sheet has none (or it failed: callers check failure() first).
@@ -253,7 +255,7 @@ export class AnnotationStore {
 	vmlOf(sheet: SheetId): VmlPart | null {
 		if (this.failure(sheet, "drawing") !== null) return null
 
-		return this.read$(this.document(this.parts(sheet).vml), this.vmls, readVml)
+		return this.read$(this.document(this.parts(sheet).vml, true), this.vmls, readVml)
 	}
 
 	threadedOf(sheet: SheetId): ThreadedPart | null {

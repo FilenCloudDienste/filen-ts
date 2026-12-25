@@ -1,5 +1,6 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS } from "../../sheet/protocol"
 import { NodeKind, type XmlDocument } from "../../xml/index"
+import { relationshipId } from "../comments/parts"
 import { EMU_PER_PX, type DrawingAnchor } from "../drawings/anchor"
 
 // Form controls on a worksheet (check boxes, option buttons, drop-downs, list boxes, spin buttons, scroll bars,
@@ -219,6 +220,7 @@ export function vmlAnchorText(anchor: DrawingAnchor): string | null {
 // The text a text box holds: its paragraphs (div, p) and line breaks as lines.
 function boxText(document: XmlDocument, node: number): string {
 	let out = ""
+	let broken = false
 	const visit = (current: number): void => {
 		// Indentation between blocks is not text.
 		const block = BLOCKS.has(document.localName(current))
@@ -227,7 +229,13 @@ function boxText(document: XmlDocument, node: number): string {
 			const kind = document.kind(child)
 
 			if (kind === NodeKind.Text || kind === NodeKind.CData) {
-				const text = document.text(child)
+				let text = document.text(child)
+
+				// White space after a break is not text either, across the runs it goes on into.
+				if (broken) {
+					text = text.replace(/^[ \t\r\n]+/, "")
+					broken = text === ""
+				}
 
 				if (!block || text.trim() !== "") out += text.replace(/\r\n?|\n/g, block ? "" : " ")
 				continue
@@ -239,10 +247,15 @@ function boxText(document: XmlDocument, node: number): string {
 
 			if (local === "br") {
 				out += "\n"
+				broken = true
 				continue
 			}
 
-			if ((local === "div" || local === "p") && out !== "" && !out.endsWith("\n")) out += "\n"
+			if (local === "div" || local === "p") {
+				if (out !== "" && !out.endsWith("\n")) out += "\n"
+
+				broken = false
+			}
 
 			visit(child)
 		}
@@ -436,10 +449,10 @@ export function controlRelationships(markups: readonly string[]): Map<number, st
 	for (const markup of markups)
 		for (const match of markup.matchAll(/<(?:[\w.-]+:)?control\b([^>]*)>/g)) {
 			const attributes = match[1] ?? ""
-			const shape = /\sshapeId\s*=\s*"(\d+)"/.exec(attributes)?.[1]
-			const id = /\s(?:[\w.-]+:)?id\s*=\s*"([^"]*)"/.exec(attributes)?.[1]
+			const shape = /\sshapeId\s*=\s*["'](\d+)["']/.exec(attributes)?.[1]
+			const id = relationshipId(attributes)
 
-			if (shape !== undefined && id !== undefined && !out.has(Number(shape))) out.set(Number(shape), id)
+			if (shape !== undefined && id !== null && !out.has(Number(shape))) out.set(Number(shape), id)
 		}
 
 	return out

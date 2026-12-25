@@ -42,6 +42,15 @@ export function relationshipKind(type: string): string {
 	return type.slice(type.lastIndexOf("/") + 1)
 }
 
+const RELATIONSHIP_ID = /\s(?:[A-Za-z_][\w.-]*:)?id\s*=\s*(?:"([^"]*)"|'([^']*)')/
+
+// The relationship id a tag names (r:id, in either quotes), null without one.
+export function relationshipId(markup: string): string | null {
+	const match = RELATIONSHIP_ID.exec(markup)
+
+	return match?.[1] ?? match?.[2] ?? null
+}
+
 // The folder the workbook part is in ("xl/"): where Excel puts the parts it adds.
 export function partFolder(workbook: XlsxWorkbookModel): string {
 	return workbook.workbookPart.slice(0, workbook.workbookPart.lastIndexOf("/") + 1)

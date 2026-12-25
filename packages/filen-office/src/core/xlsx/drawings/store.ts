@@ -2,7 +2,7 @@ import { partKey } from "../../opc/partNames"
 import type { Relationship } from "../../opc/relationships"
 import type { SheetId } from "../../sheet/protocol"
 import { parseXml, parseXmlSliced, type Slicing } from "../../xml/index"
-import { heldOrSource, relationshipKind } from "../comments/parts"
+import { heldOrSource, relationshipId, relationshipKind } from "../comments/parts"
 import type { XlsxDocument } from "../edit/document"
 import type { XlsxWorkbookModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
@@ -16,8 +16,6 @@ import { readDrawingPart, type DrawingPartRecord } from "./read"
 // holds every earlier version's bytes (within its budget), and a parse of each would be held beside them uncounted.
 
 export const DRAWING_TYPE = "application/vnd.openxmlformats-officedocument.drawing+xml"
-
-const RELATIONSHIP_ID = /\s(?:[A-Za-z_][\w.-]*:)?id\s*=\s*"([^"]*)"/
 
 export interface SheetDrawingPart {
 	readonly name: string
@@ -138,7 +136,7 @@ export class DrawingStore {
 			if (!(error instanceof RefRefused)) throw error
 		}
 
-		const id = markup === undefined ? null : (RELATIONSHIP_ID.exec(markup)?.[1] ?? null)
+		const id = markup === undefined ? null : relationshipId(markup)
 		const relationship = id === null ? undefined : this.relationships(entry.part).find(candidate => candidate.id === id)
 
 		if (id === null || relationship === undefined || relationship.external || relationship.partName === undefined) return null

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { idBlocks, newVml, vmlBlockCount } from "../core/xlsx/comments/vml"
-import { decodeUtf8 } from "../core/xml/utf8"
+import { addNoteShapes, idBlocks, newVml, readVml, vmlBlockCount } from "../core/xlsx/comments/vml"
+import { decodeUtf8, encodeUtf8, parseXml } from "../core/xml/index"
 import { savedBytes } from "./sheetSessionFixtures"
 import { NOTES, VML_HEAD, changeOf, commentsPart, entries, noteShape, openAnnotated, settle } from "./sheetNotesFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
@@ -143,6 +143,113 @@ describe("note shape ids", () => {
 		const { all, outside } = drawingIds(entries(await savedBytes(session)))
 
 		expect(all).toHaveLength(MANY * 2 + 1)
+		expect(new Set(all).size).toBe(all.length)
+		expect(outside).toEqual([])
+		session.close()
+	})
+
+	it.each([
+		["many notes", MANY_NOTES, 0, MANY - 1, 0, 2 * MANY],
+		["one note over many cells", NOTES, 1, 1, 1, MANY * 2 + 100]
+	] as const)("adds as many id blocks to a sheet's drawing as pasted notes need: %s", async (_, fixture, from, to, col, rows) => {
+		const { session, sheets } = await openAnnotated(fixture)
+		const sheet = sheets[0] ?? 0
+
+		await settle()
+
+		const before = drawingIds(entries(await savedBytes(session))).all.length
+		const copy = await session.query("copy", {
+			sheet,
+			range: { startRow: from, startCol: col, endRow: to, endCol: col },
+			cut: false
+		})
+
+		if (!("clip" in copy)) throw new Error("copy refused")
+
+		changeOf(
+			await session.command({
+				type: "clipboard.paste",
+				sheet,
+				at: { row: 0, col: 6 },
+				target: { startRow: 0, startCol: 6, endRow: rows - 1, endCol: 6 },
+				text: copy.text,
+				clip: copy.clip,
+				special: { paste: "comments", operation: "none", skipBlanks: false, transpose: false }
+			})
+		)
+		changeOf(await session.command({ type: "note.set", sheet: sheets[1] ?? 0, row: 0, col: 0, text: "later" }))
+
+		const { all, outside } = drawingIds(entries(await savedBytes(session)))
+
+		expect(all).toHaveLength(before + rows + 1)
+		expect(new Set(all).size).toBe(all.length)
+		expect(outside).toEqual([])
+		session.close()
+	})
+
+	it("adds a further id block when a stray shape id already takes one of a spare block's", () => {
+		const text = `${VML_HEAD}${noteShape(1025, 1, 1)}${noteShape(2 * 1024 + 5, 4, 3)}</xml>`
+		const cells = Array.from({ length: 1022 + 1023 }, (_, k) => ({ row: k, col: 9 }))
+		const part = readVml(parseXml(encodeUtf8(text)))
+
+		expect(addNoteShapes(part, cells, null)).toBeNull()
+
+		const added = addNoteShapes(part, cells, 2)
+
+		if (added === null) throw new Error("refused")
+
+		const { all, outside } = drawingIds({ "a.vml": decodeUtf8(added) })
+
+		expect(decodeUtf8(added)).toContain('data="1,2,3"')
+		expect(all).toHaveLength(cells.length + 2)
+		expect(new Set(all).size).toBe(all.length)
+		expect(outside).toEqual([])
+	})
+
+	it.each(["99999999999999999999", "9007199254740992", "1125899906842624", "1,99999999999999999999"])(
+		"numbers new notes from usable id blocks when an idmap names one past every shape id: %s",
+		async data => {
+			const text = VML.text.replace('data="1"', `data="${data}"`)
+
+			expect(text).not.toBe(VML.text)
+
+			const { session, sheets } = await openAnnotated({
+				...NOTES,
+				parts: { ...NOTES.parts, "xl/drawings/vmlDrawing1.vml": { ...VML, text } }
+			})
+
+			await settle()
+
+			const before = drawingIds(entries(await savedBytes(session))).all.length
+
+			for (const sheet of [sheets[0] ?? 0, sheets[1] ?? 0])
+				for (const col of [7, 8]) changeOf(await session.command({ type: "note.set", sheet, row: 0, col, text: "new" }))
+
+			const { all, outside } = drawingIds(entries(await savedBytes(session)))
+
+			expect(all).toHaveLength(before + 4)
+			expect(new Set(all).size).toBe(all.length)
+			expect(outside).toEqual([])
+			session.close()
+		}
+	)
+
+	it("gives a duplicated sheet's shapes usable ids when an idmap also names a block past every shape id", async () => {
+		const text = VML.text.replace('data="1"', 'data="1,99999999999999999999"')
+		const { session, sheets } = await openAnnotated({
+			...NOTES,
+			parts: { ...NOTES.parts, "xl/drawings/vmlDrawing1.vml": { ...VML, text } }
+		})
+
+		await settle()
+
+		const before = drawingIds(entries(await savedBytes(session))).all.length
+
+		changeOf(await session.command({ type: "sheet.duplicate", sheet: sheets[0] ?? 0 }))
+
+		const { all, outside } = drawingIds(entries(await savedBytes(session)))
+
+		expect(all).toHaveLength(before * 2)
 		expect(new Set(all).size).toBe(all.length)
 		expect(outside).toEqual([])
 		session.close()

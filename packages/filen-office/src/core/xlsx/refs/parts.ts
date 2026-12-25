@@ -1,5 +1,6 @@
 import type { SheetRange } from "../../sheet/protocol"
 import { decodeUtf8, transcodeUtf16, type XmlDocument } from "../../xml/index"
+import { closeBreaks } from "../comments/breaks"
 import { sameSheet } from "../../sheet/refs/formulaRefs"
 import { axisLimit, inBand, meetsMoved, shiftCell, shiftRange, splits, straddles, type AxisShift } from "./axis"
 import { shiftAnchor, shiftVmlAnchor } from "./anchors"
@@ -111,7 +112,7 @@ const VML_FORMULAS: ReadonlySet<string> = new Set(["FmlaLink", "FmlaRange", "Fml
 export function rewriteVml(bytes: Uint8Array, job: RefJob, part: string): Uint8Array {
 	if (job.shift === null && !job.formulas.markupMayChange(decodeUtf8(bytes), job.own)) return bytes
 
-	const edited = editMarkup(bytes, `legacy drawing ${part}`)
+	const edited = editMarkup(closeBreaks(bytes), `legacy drawing ${part}`)
 	const { document, editor } = edited
 
 	for (const node of descendants(document, document.documentElement())) {

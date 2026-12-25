@@ -13,6 +13,8 @@ export const OFFICE_NAMESPACE = "urn:schemas-microsoft-com:office:office"
 export const EXCEL_NAMESPACE = "urn:schemas-microsoft-com:office:excel"
 
 const BLOCK = 1024
+// Shape ids are 32-bit signed: a block from here on holds none.
+const BLOCK_LIMIT = 2 ** 31 / BLOCK
 // The text box shape type Excel's notes use (§14.1.2.20, o:spt 202).
 const NOTE_SHAPE_TYPE = "_x0000_t202"
 
@@ -50,11 +52,12 @@ function withColon(prefix: string | null): string | null {
 	return prefix === null ? null : prefix === "" ? "" : `${prefix}:`
 }
 
+// The id blocks an idmap's data names, without the ones no shape id fits (counting on from one never ends past 2^53).
 export function idBlocks(text: string): number[] {
 	return text
 		.split(",")
 		.map(block => Number(block.trim()))
-		.filter(block => Number.isInteger(block) && block > 0)
+		.filter(block => Number.isInteger(block) && block > 0 && block < BLOCK_LIMIT)
 }
 
 export function readVml(document: XmlDocument): VmlPart {
@@ -172,7 +175,7 @@ export function noteShapeMarkup(p: Prefixes, id: number, z: number, row: number,
 	)
 }
 
-// The ids of a block a shape can take: 1 to 1,023 (its id 0 is never one, as freeIds does).
+// The ids of a block a shape can take: 1 to 1,023 (its id 0 is never one, as takeIds does).
 const BLOCK_IDS = BLOCK - 1
 
 // The id blocks a new legacy drawing of `count` note shapes takes (newVml numbers them from its first block's id 1 on).
@@ -202,22 +205,14 @@ export function newVml(
 	)
 }
 
-// The free shape ids of a part's blocks, `count` of them; null when its blocks are too full (another block is then
-// needed: extendVml).
-function freeIds(part: VmlPart, blocks: readonly number[], count: number): number[] | null {
-	const out: number[] = []
-
-	for (const block of blocks) {
-		for (let id = block * BLOCK + 1; id < (block + 1) * BLOCK && out.length < count; id++) if (!part.ids.has(id)) out.push(id)
-
-		if (out.length === count) return out
-	}
-
-	return null
+// The free shape ids of a block added to `ids`, up to `count` in all.
+function takeIds(part: VmlPart, block: number, count: number, ids: number[]): void {
+	for (let id = block * BLOCK + 1; id < (block + 1) * BLOCK && ids.length < count; id++) if (!part.ids.has(id)) ids.push(id)
 }
 
-// Shapes for notes on `cells` added to a part. `spare`: a block no other part uses, added to the part's idmap when its
-// own blocks are full. Null when they cannot get ids (a part without an idmap, or a full one with no spare).
+// Shapes for notes on `cells` added to a part. `spare`: the first of the blocks past every one the workbook's drawings
+// use, as many of which as the shapes need are added to the part's idmap when its own blocks are too full. Null when
+// they cannot get ids (a part without an idmap, or a full one with no spare).
 export function addNoteShapes(
 	part: VmlPart,
 	cells: readonly { readonly row: number; readonly col: number; readonly shown?: boolean }[],
@@ -226,16 +221,19 @@ export function addNoteShapes(
 	if (part.idmap < 0) return null
 
 	const editor = new XmlEditor(part.document)
-	let blocks = part.blocks
-	let ids = freeIds(part, blocks, cells.length)
+	const ids: number[] = []
 
-	if (ids === null) {
+	for (const block of part.blocks) takeIds(part, block, cells.length, ids)
+
+	if (ids.length < cells.length) {
 		if (spare === null) return null
 
-		blocks = [...blocks, spare]
-		ids = freeIds(part, blocks, cells.length)
+		const blocks = [...part.blocks]
 
-		if (ids === null) return null
+		for (let block = spare; ids.length < cells.length; block++) {
+			takeIds(part, block, cells.length, ids)
+			blocks.push(block)
+		}
 
 		editor.setAttribute(part.idmap, "data", blocks.join(","))
 	}

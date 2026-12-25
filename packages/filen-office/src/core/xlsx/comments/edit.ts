@@ -58,7 +58,7 @@ export async function spareBlock(store: AnnotationStore, workbook: XlsxWorkbookM
 
 		if (bytes === null) continue
 
-		for (const match of decodeUtf8(bytes).matchAll(/<(?:[\w.-]+:)?idmap\b[^>]*\sdata\s*=\s*"([^"]*)"/g))
+		for (const match of decodeUtf8(bytes).matchAll(/<(?:[\w.-]+:)?idmap\b[^>]*\sdata\s*=\s*["']([^"']*)["']/g))
 			for (const block of idBlocks(match[1] ?? "")) highest = Math.max(highest, block)
 	}
 
