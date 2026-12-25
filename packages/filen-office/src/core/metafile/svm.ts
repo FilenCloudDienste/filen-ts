@@ -1,6 +1,6 @@
 import { Unzlib } from "fflate"
 import { Bytes } from "./bytes"
-import { parseDib, type Dib, type DibTransparency } from "./dib"
+import { dibRowsSize, dibTableSize, maskOpacity, OPAQUE, parseDib, runLengthBound, type Dib, type DibTransparency } from "./dib"
 import { Gdi, RegionMode, Rop, solidPen, type BrushObject } from "./gdi"
 import { MAX_DECODE_PIXELS, MAX_NESTING, MAX_SAVE_DEPTH, MetafileLimit } from "./limits"
 import { Output, PathBuilder } from "./output"
@@ -168,6 +168,17 @@ class Cursor {
 		const at = this.take(4)
 
 		return this.over ? 0 : this.bytes.i32(at)
+	}
+
+	// A colour in the named form of gradients, hatches and colour keys (0xRRGGBB): a flag and three 16-bit channels, or
+	// only the number of a colour VCL once named (it writes none), read as black.
+	namedColor(): number {
+		if ((this.u16() & 0x8000) === 0) return 0
+
+		const red = this.u16() >> 8
+		const green = this.u16() >> 8
+
+		return (red << 16) | (green << 8) | (this.u16() >> 8)
 	}
 
 	// A VersionCompat block: its version and the end of its bytes.
@@ -616,11 +627,12 @@ class Player {
 		const current = this.state.mapping
 
 		if (mode.unit === MAP_RELATIVE) {
-			// Relative to the current mode: the origin moves and the scale multiplies.
+			// Relative to the current mode: the scale multiplies, and the current origin, now in the scaled units, stays
+			// where it was before the mode's own is added.
 			this.state.mapping = {
 				...current,
-				ox: current.ox + mode.x,
-				oy: current.oy + mode.y,
+				ox: current.ox / (mode.scaleX || 1) + mode.x,
+				oy: current.oy / (mode.scaleY || 1) + mode.y,
 				sx: current.sx * mode.scaleX,
 				sy: current.sy * mode.scaleY
 			}
@@ -732,14 +744,16 @@ class Player {
 			return undefined
 		}
 
-		const size = cursor.bytes.u32(start + 2)
-		const offBits = cursor.bytes.u32(start + 10)
-		const headerSize = cursor.bytes.u32(start + 14)
+		const bytes = cursor.bytes
+		const info = start + 14
+		const headerSize = bytes.u32(info)
+		const bitCount = bytes.u16(info + 14)
+		const compression = bytes.u32(info + 16)
 
-		if (headerSize >= 40 && offBits >= 14 + headerSize && cursor.bytes.u32(start + 30) === ZCODEC_COMPRESSION) {
-			// The file size is the uncompressed one; the stream goes on after the coded bytes.
-			const coded = 12 + cursor.bytes.u32(start + offBits)
-			const end = start + offBits + coded
+		if (headerSize >= 40 && compression === ZCODEC_COMPRESSION) {
+			// The coded bytes follow the info header, wherever the file header says the bits are.
+			const coded = info + headerSize
+			const end = coded + 12 + bytes.u32(coded)
 
 			if (end > cursor.end) {
 				cursor.over = true
@@ -749,34 +763,34 @@ class Player {
 
 			cursor.at = end
 
-			return svmDib(this.out, cursor.bytes, start + 14, offBits - 14, start + offBits, coded)
+			return zcodecDib(this.out, bytes, info, headerSize, coded)
 		}
 
-		if (size < 14 + headerSize || offBits < 14 + headerSize || start + size > cursor.end) {
-			// A file size of 0 or one that overruns: the bitmap ends where the action does.
-			const end = Math.min(cursor.end, size >= 14 + headerSize ? start + size : cursor.end)
+		const fileSize = bytes.u32(start + 2)
+		let bits = start + bytes.u32(start + 10)
+		// The file size is wrong in VCL's own streams (its device's rows, uncompressed): it counts only when nothing else
+		// tells where the bits end. Without one the bitmap ends where the action does.
+		let end = fileSize >= 14 + headerSize ? start + fileSize : cursor.end
 
-			cursor.at = end
+		if (headerSize >= 40) {
+			const rows = dibRowsSize(bytes.i32(info + 4), bytes.i32(info + 8), bitCount, compression)
+			const size = rows ?? bytes.u32(info + 20)
 
-			return svmDib(
-				this.out,
-				cursor.bytes,
-				start + 14,
-				Math.max(0, offBits - 14),
-				start + offBits,
-				Math.max(0, end - start - offBits)
-			)
+			bits = Math.max(bits, info + headerSize + dibTableSize(headerSize, bitCount, compression, bytes.u32(info + 32)))
+
+			if (size !== 0) end = bits + size
 		}
 
-		cursor.at = start + size
+		end = Math.min(end, cursor.end)
+		cursor.at = end
 
-		return svmDib(this.out, cursor.bytes, start + 14, offBits - 14, start + offBits, size - offBits)
+		return parseDib(bytes, info, Math.max(0, bits - info), bits, Math.max(0, end - bits), 0)
 	}
 
 	// A BitmapEx: the bitmap, then (behind two magic numbers) a mask bitmap or a transparent colour.
 	private bitmapEx(cursor: Cursor): { dib: Dib | undefined; transparency: DibTransparency } {
 		const dib = this.dib(cursor)
-		let transparency: DibTransparency = { kind: "none" }
+		let transparency = OPAQUE
 
 		if (cursor.left() >= 9 && cursor.bytes.u32(cursor.at) === BITMAP_MAGIC1 && cursor.bytes.u32(cursor.at + 4) === BITMAP_MAGIC2) {
 			cursor.at += 8
@@ -786,10 +800,15 @@ class Player {
 			if (type === 2) {
 				const mask = this.dib(cursor)
 
-				if (mask !== undefined && mask.bitCount === 1) transparency = { kind: "mask", mask }
-				else if (mask !== undefined) this.out.unsupported++
+				// Decoded only for a bitmap that is drawn.
+				if (dib !== undefined && this.state.rasterOp === ROP_OVERPAINT) {
+					const opacity = mask === undefined ? undefined : maskOpacity(mask, this.out)
+
+					if (opacity === undefined) this.out.unsupported++
+					else transparency = opacity
+				}
 			} else if (type === 1) {
-				transparency = { kind: "key", color: this.color(cursor.u32()) }
+				transparency = { kind: "key", color: cursor.namedColor() }
 			}
 		}
 
@@ -825,8 +844,8 @@ class Player {
 	private gradient(cursor: Cursor): { style: number; from: number; to: number; angle: number; border: number; cx: number; cy: number } {
 		const compat = cursor.compat()
 		const style = cursor.u16()
-		const startColor = cursor.u32()
-		const endColor = cursor.u32()
+		const startColor = cursor.namedColor()
+		const endColor = cursor.namedColor()
 		const angle = cursor.u16()
 		const border = cursor.u16()
 		const cx = cursor.u16()
@@ -928,9 +947,9 @@ class Player {
 
 		cursor.u16()
 
-		const color = cursor.u32()
+		const color = cursor.namedColor()
 		const distance = this.width(cursor.i32())
-		const angle = cursor.u16()
+		const angle = cursor.i16()
 
 		cursor.at = compat.end
 
@@ -1259,26 +1278,17 @@ class Player {
 				return
 			}
 			case 126: {
-				const shape = this.polyPolygon(cursor, 2)
+				const shape = this.polyPolygon(cursor, 1)
 
 				this.hatch(cursor, shape)
 
 				return
 			}
-			case 127: {
-				// Wallpaper: its colour over the rectangle (bitmaps and gradients of wallpapers are not drawn).
-				const [left, top, right, bottom] = this.rect(cursor)
-				const compat = cursor.compat()
-				const color = cursor.u32()
-
-				cursor.at = compat.end
-
-				if (!this.hidden()) gdi.fillRect(left, top, right, bottom, this.rgba(color))
-
+			case 127:
+				// Wallpaper: the format does not store the rectangle it covered, so nothing can be drawn.
 				this.out.unsupported++
 
 				return
-			}
 			case 128: {
 				const region = this.region(cursor)
 				const clip = cursor.u8() !== 0
@@ -1436,7 +1446,7 @@ class Player {
 				return
 			}
 			case 148: {
-				const shape = this.polyPolygon(cursor, 2)
+				const shape = this.polyPolygon(cursor, 1)
 
 				this.fillGradient(shape, this.gradient(cursor))
 
@@ -1582,47 +1592,42 @@ export function convertSvm(bytes: Bytes): SvmConversion {
 	return { ok: true, format: "svm", list: out.list, frame: [0, 0, width, height], unsupported: out.unsupported, truncated }
 }
 
-// VCL's own DIB compression: behind the info header come the coded size, the uncoded size, the real
-// compression and a zlib stream holding the bits.
+// VCL's own DIB compression: behind the info header come the coded size, the uncoded size, the real compression and a
+// zlib stream holding what an uncompressed bitmap has there (channel masks or colour table, then the bits).
 const ZCODEC_COMPRESSION = 0x01004453
 const INFLATE_STEP = 8 * 1024
-// Where in the stream an inflated bitmap's bits came from: they sit in their own buffer, so their offset
-// there would not tell bitmaps apart.
+// Where in the stream an inflated bitmap came from: its bits sit in their own buffer, so their offset there would not
+// tell bitmaps apart.
 const inflatedFrom = new WeakMap<Dib, number>()
 
-function svmDib(out: Output, bytes: Bytes, bmiOffset: number, bmiSize: number, bitsOffset: number, bitsSize: number): Dib | undefined {
-	if (bmiSize < 40 || bytes.u32(bmiOffset) < 40 || bytes.u32(bmiOffset + 16) !== ZCODEC_COMPRESSION) {
-		return parseDib(bytes, bmiOffset, bmiSize, bitsOffset, bitsSize, 0)
-	}
+function zcodecDib(out: Output, bytes: Bytes, info: number, headerSize: number, codedAt: number): Dib | undefined {
+	const width = Math.abs(bytes.i32(info + 4))
+	const height = Math.abs(bytes.i32(info + 8))
+	const bitCount = bytes.u16(info + 14)
+	const compression = bytes.u32(codedAt + 8)
+	const table = dibTableSize(headerSize, bitCount, compression, bytes.u32(info + 32))
+	const rows = Math.ceil((width * bitCount) / 32) * 4 * height
+	// Never more than the declared bitmap needs, so a small stream cannot claim a large buffer.
+	const size = Math.min(bytes.u32(codedAt + 4), table + (runLengthBound(width, height, compression) ?? rows))
 
-	const width = Math.abs(bytes.i32(bmiOffset + 4))
-	const height = Math.abs(bytes.i32(bmiOffset + 8))
-	const bitCount = bytes.u16(bmiOffset + 14)
-	const codedSize = bytes.u32(bitsOffset)
-	const uncodedSize = bytes.u32(bitsOffset + 4)
-	const stride = Math.ceil((width * bitCount) / 32) * 4
-	// Never more than the declared rows need, so a small stream cannot claim a large buffer.
-	const size = Math.min(uncodedSize, stride * height)
-
-	if (size <= 0 || size > MAX_DECODE_PIXELS * 4 || codedSize > bitsSize - 12) return undefined
+	if (size <= table || size > MAX_DECODE_PIXELS * 4) return undefined
 
 	// Charged before the buffer exists, whether the bitmap is drawn or not.
 	out.inflate(size)
 
-	// The header with the real compression, then the bits inflated behind it.
-	const header = bytes.sub(bmiOffset, bmiSize)
-	const joined = new Uint8Array(header.length + size)
+	// The header with the real compression, then the inflated bytes behind it.
+	const joined = new Uint8Array(headerSize + size)
 	let written = 0
 	const unzlib = new Unzlib(chunk => {
 		const take = Math.min(chunk.length, size - written)
 
-		joined.set(chunk.subarray(0, take), header.length + written)
+		joined.set(chunk.subarray(0, take), headerSize + written)
 		written += take
 	})
-	const coded = bytes.sub(bitsOffset + 12, codedSize)
+	const coded = bytes.sub(codedAt + 12, bytes.u32(codedAt))
 
-	joined.set(header)
-	new DataView(joined.buffer).setUint32(16, bytes.u32(bitsOffset + 8), true)
+	joined.set(bytes.sub(info, headerSize))
+	new DataView(joined.buffer).setUint32(16, compression, true)
 
 	try {
 		for (let at = 0; at < coded.length && written < size; at += INFLATE_STEP) {
@@ -1632,9 +1637,9 @@ function svmDib(out: Output, bytes: Bytes, bmiOffset: number, bmiSize: number, b
 		return undefined
 	}
 
-	const dib = parseDib(new Bytes(joined), 0, header.length, header.length, size, 0)
+	const dib = parseDib(new Bytes(joined), 0, headerSize + table, headerSize + table, size - table, 0)
 
-	if (dib !== undefined) inflatedFrom.set(dib, bitsOffset)
+	if (dib !== undefined) inflatedFrom.set(dib, codedAt)
 
 	return dib
 }

@@ -209,6 +209,50 @@ describe("metafile limits", () => {
 		expect(single.ok && !single.truncated && single.list.images.length).toBe(1)
 	})
 
+	it("charges a mask's run-length coded pixels to the decoding budget", { timeout: budget(120_000) }, () => {
+		const dib = (size: number, bitCount: number, compression: number, table: number, bits: readonly number[]): ByteWriter =>
+			new ByteWriter()
+				.u8(0x42)
+				.u8(0x4d)
+				.u32(0)
+				.u32(0)
+				.u32(54 + table * 4)
+				.u32(40)
+				.i32(size)
+				.i32(size)
+				.u16(1)
+				.u16(bitCount)
+				.u32(compression)
+				.u32(bits.length)
+				.i32(0)
+				.i32(0)
+				.u32(table)
+				.u32(0)
+				.raw(new Uint8Array(table * 4).fill(255))
+				.raw(Uint8Array.from(bits))
+		const masked = new ByteWriter()
+			.raw(dib(1, 24, 0, 0, [1, 2, 3, 0]).done())
+			.u32(0x25091962)
+			.u32(0xacb20201)
+			.u8(2)
+			// The most pixels one bitmap may declare, in two bytes.
+			.raw(dib(4096, 8, 1, 1, [0, 1]).done())
+			.i32(0)
+			.i32(0)
+			.i32(2540)
+			.i32(2540)
+			.done()
+		const start = cpuMs()
+		const result = convertSvm(new Bytes(svmFile(Array.from({ length: 200 }, () => [120, masked]))))
+
+		if (!result.ok) throw new Error(result.reason)
+
+		expect(cpuMs() - start).toBeLessThan(budget(10_000))
+		// A fourth mask no longer fits beside the bitmaps' own pixels: from there on they are drawn opaque and counted.
+		expect(result.list.images.filter(image => image.format === "png").length).toBe(3)
+		expect(result.unsupported).toBe(197)
+	})
+
 	it("charges region evaluation: a large region replayed as the clip ends at the work budget", { timeout: budget(120_000) }, () => {
 		// 4095 nodes a replay: the work budget ends playback after about 15 600 of the 20 000.
 		const records = [unionRegion(11)]

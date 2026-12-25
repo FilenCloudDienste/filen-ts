@@ -52,6 +52,8 @@ export type DibTransparency =
 	| { readonly kind: "drop"; readonly color: number }
 	// A monochrome mask bitmap: 0 bits are transparent.
 	| { readonly kind: "mask"; readonly mask: Dib }
+	// Straight alpha, top-down, of its own size (maskOpacity).
+	| { readonly kind: "opacity"; readonly alpha: Uint8Array; readonly width: number; readonly height: number }
 
 export const OPAQUE: DibTransparency = { kind: "none" }
 
@@ -183,19 +185,104 @@ function maskScale(mask: number, shift: number): number {
 	return max === 0 ? 0 : 255 / max
 }
 
-// The bitmap's pixels as top-down RGBA, or undefined when it cannot be decoded (compressed, too large, or
+// The bytes between a bitmap's info header and its bits: channel masks behind a 40-byte header, then the colour table.
+export function dibTableSize(headerSize: number, bitCount: number, compression: number, colorsUsed: number): number {
+	const masks = headerSize !== 40 ? 0 : compression === BI_BITFIELDS ? 12 : compression === BI_ALPHABITFIELDS ? 16 : 0
+	const entries = bitCount <= 8 ? 1 << bitCount : 0
+
+	return masks + 4 * (colorsUsed === 0 ? entries : Math.min(colorsUsed, entries))
+}
+
+// The bytes a bitmap's rows take, or undefined when its size is not plain from the header: run-length coded,
+// an encoded image, or no bitmap parseDib reads.
+export function dibRowsSize(width: number, height: number, bitCount: number, compression: number): number | undefined {
+	if (compression !== BI_RGB && compression !== BI_BITFIELDS && compression !== BI_ALPHABITFIELDS) return undefined
+	if (width <= 0 || width > MAX_DIMENSION || Math.abs(height) > MAX_DIMENSION) return undefined
+
+	return Math.ceil((width * bitCount) / 32) * 4 * Math.abs(height)
+}
+
+// The most bytes run-length code takes for the bitmap: a two-byte run a pixel, an end a row and one for the bitmap.
+export function runLengthBound(width: number, height: number, compression: number): number | undefined {
+	return compression === BI_RLE8 || compression === BI_RLE4 ? (width * 2 + 4) * height + 2 : undefined
+}
+
+// Writes the palette index of every run-length coded pixel into the first byte of its RGBA. Pixels the code skips, or
+// ends before, keep index 0.
+function runLengthIndices(dib: Dib, out: Uint8Array): void {
+	const { width, height } = dib
+	const src = dib.bytes.sub(dib.bitsOffset, dib.bitsSize)
+	const nibbles = dib.compression === BI_RLE4
+	let at = 0
+	let x = 0
+	let row = 0
+
+	while (at + 1 < src.length && row < height) {
+		const count = src[at] ?? 0
+		const value = src[at + 1] ?? 0
+
+		at += 2
+
+		if (count === 0 && value === 0) {
+			x = 0
+			row++
+		} else if (count === 0 && value === 1) {
+			return
+		} else if (count === 0 && value === 2) {
+			x += src[at] ?? 0
+			row += src[at + 1] ?? 0
+			at += 2
+		} else {
+			// An encoded run repeats its byte; a literal run's bytes follow, padded to 16 bits.
+			const literal = count === 0
+			const pixels = literal ? value : count
+			const visible = Math.min(pixels, width - x)
+			const start = ((dib.topDown ? row : height - 1 - row) * width + x) * 4
+
+			for (let k = 0; k < visible; k++) {
+				const byte = literal ? (src[at + (nibbles ? k >> 1 : k)] ?? 0) : value
+
+				out[start + k * 4] = nibbles ? (k % 2 === 0 ? byte >> 4 : byte & 15) : byte
+			}
+
+			x += pixels
+
+			if (literal) at += Math.ceil((nibbles ? pixels / 2 : pixels) / 2) * 2
+		}
+	}
+}
+
+// The bitmap's pixels as top-down RGBA, or undefined when it cannot be decoded (an encoded image, too large, or
 // its bits are missing). Palette indices and channel masks are resolved; alpha is 255 unless `alpha`.
 export function decodeDib(dib: Dib, alpha: boolean, budget: PixelBudget, lookup?: PaletteLookup): Uint8Array | undefined {
 	const { width, height, bitCount, stride, bytes } = dib
 
-	if (width * height > MAX_DECODE_PIXELS || dib.bitsSize < stride * height) return undefined
-	if (dib.compression !== BI_RGB && dib.compression !== BI_BITFIELDS && dib.compression !== BI_ALPHABITFIELDS) return undefined
+	const runLength = (dib.compression === BI_RLE8 && bitCount === 8) || (dib.compression === BI_RLE4 && bitCount === 4)
+
+	if (width * height > MAX_DECODE_PIXELS || (!runLength && dib.bitsSize < stride * height)) return undefined
+	if (!runLength && dib.compression !== BI_RGB && dib.compression !== BI_BITFIELDS && dib.compression !== BI_ALPHABITFIELDS)
+		return undefined
 	if (!budget.spend(width * height)) return undefined
 
 	const out = new Uint8Array(width * height * 4)
 	const palette = new Uint32Array(Math.max(1, dib.paletteCount))
 
 	for (let k = 0; k < dib.paletteCount; k++) palette[k] = paletteColor(dib, k, lookup)
+
+	if (runLength) {
+		runLengthIndices(dib, out)
+
+		for (let p = 0; p < out.length; p += 4) {
+			const color = palette[out[p] ?? 0] ?? 0x000000ff
+
+			out[p] = color >>> 24
+			out[p + 1] = (color >>> 16) & 255
+			out[p + 2] = (color >>> 8) & 255
+			out[p + 3] = 255
+		}
+
+		return out
+	}
 
 	const [rMask, gMask, bMask, aMask] = dib.masks
 	const rShift = maskShift(rMask)
@@ -279,6 +366,28 @@ export function decodeDib(dib: Dib, alpha: boolean, budget: PixelBudget, lookup?
 	return out
 }
 
+// What a bitmap of transparency (1 or 8 bits; black opaque, white transparent) makes of the picture it belongs to, or
+// undefined when it cannot be read.
+export function maskOpacity(mask: Dib, budget: PixelBudget): DibTransparency | undefined {
+	const rgba = mask.bitCount === 1 || mask.bitCount === 8 ? decodeDib(mask, false, budget) : undefined
+
+	if (rgba === undefined) return undefined
+
+	const alpha = new Uint8Array(mask.width * mask.height)
+	let opaque = true
+
+	for (let k = 0; k < alpha.length; k++) {
+		// Colour tables are grey; a coloured entry counts by its luminance.
+		const gray = ((rgba[k * 4] ?? 0) * 76 + (rgba[k * 4 + 1] ?? 0) * 151 + (rgba[k * 4 + 2] ?? 0) * 29) >> 8
+
+		alpha[k] = 255 - gray
+
+		if (gray !== 0) opaque = false
+	}
+
+	return opaque ? OPAQUE : { kind: "opacity", alpha, width: mask.width, height: mask.height }
+}
+
 function applyTransparency(rgba: Uint8Array, width: number, height: number, transparency: DibTransparency, budget: PixelBudget): void {
 	switch (transparency.kind) {
 		case "alpha":
@@ -318,6 +427,17 @@ function applyTransparency(rgba: Uint8Array, width: number, height: number, tran
 
 					if ((bits[(my * mask.width + mx) * 4] ?? 0) < 128) rgba[(y * width + x) * 4 + 3] = 0
 				}
+			}
+
+			break
+		}
+		case "opacity": {
+			const { alpha, width: maskWidth, height: maskHeight } = transparency
+
+			for (let y = 0; y < height; y++) {
+				const row = Math.floor((y * maskHeight) / height) * maskWidth
+
+				for (let x = 0; x < width; x++) rgba[(y * width + x) * 4 + 3] = alpha[row + Math.floor((x * maskWidth) / width)] ?? 255
 			}
 
 			break
