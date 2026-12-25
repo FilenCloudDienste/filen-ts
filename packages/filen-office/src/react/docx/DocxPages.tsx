@@ -11,12 +11,23 @@ import {
 	type Ref
 } from "react"
 import type { DocxLinkTarget, DocxPageData, DocxSessionApi } from "../../dom/docx/protocol"
-import { matchTop, type DocxFindMatch } from "./find"
+import { scrollRoom, type ScrollRoom } from "../../dom/scrollRoom"
+import { matchBox, type DocxFindMatch } from "./find"
 import type { DocxMediaCache } from "./media"
 import { paintObjects, type DocxObjectLabels } from "./paint/objects"
 import { KASHIDA_CLASS, paintPage, type PaintedPage } from "./paint/page"
+import { scrollSideways } from "./scrollSideways"
 import { pageColorStyle, type DocxDocument, type DocxTables } from "./store"
-import { anchoredScrollTop, pageAt, pageLeft, readViewport, stackPages, type PageLayout, type PagesViewport } from "./viewport"
+import {
+	anchoredScrollTop,
+	pageAt,
+	pageLeft,
+	pageMostInView,
+	readViewport,
+	stackPages,
+	type PageLayout,
+	type PagesViewport
+} from "./viewport"
 
 // The page list: scroll height from the page sizes, only the pages in view (plus `overscan` on each side)
 // mounted, each painted once from its display list and scaled by CSS for zoom. Structure and data-*
@@ -58,8 +69,11 @@ export interface DocxPagesProps {
 	readonly objectLabels?: DocxObjectLabels
 	// External links (internal ones scroll to their bookmark). The policy is the caller's.
 	readonly onLinkActivate?: (link: Extract<DocxLinkTarget, { kind: "external" }>) => void
+	// The page taking most of the view.
 	readonly onPageChange?: (index: number) => void
-	// The scroll area's content width, for fit-to-width zoom.
+	// Which way the pages can still scroll, when an end is reached or left.
+	readonly onScrollRoom?: (room: ScrollRoom) => void
+	// The scroll area's content width, for fit-to-width zoom: the width beside a scrollbar once one took its room.
 	readonly onViewportWidth?: (width: number) => void
 	readonly find?: DocxPagesFind | undefined
 	// Space kept free right of the pages (px on screen, not zoomed), e.g. for margin balloons.
@@ -131,6 +145,27 @@ function PagesOverlay(props: {
 	return <>{props.overlay(frames)}</>
 }
 
+// Where the internal link or anchor last followed leads, until the view is there: `location` is null while it is
+// looked up.
+interface FollowedLink {
+	readonly session: DocxSessionApi
+	readonly location: { readonly page: number; readonly y: number } | null
+}
+
+// The input a user scrolls with.
+const SCROLL_INPUTS = ["wheel", "touchmove", "pointerdown", "keydown"] as const
+const SCROLL_KEYS: ReadonlySet<string> = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "])
+
+// Whether an input event on the page list scrolls it: not the wheel zooming (Ctrl, Cmd, a trackpad pinch) or
+// going sideways; a press on the list itself is one on its scrollbar, a middle one starts the browser's own scrolling.
+function scrollsByHand(event: Event, container: HTMLElement): boolean {
+	if (event instanceof WheelEvent) return event.deltaY !== 0 && !event.ctrlKey && !event.metaKey
+	if (event instanceof KeyboardEvent) return SCROLL_KEYS.has(event.key)
+	if (event instanceof MouseEvent) return event.target === container || event.button === 1
+
+	return true
+}
+
 interface Range2 {
 	readonly first: number
 	readonly last: number
@@ -148,6 +183,7 @@ export function DocxPages({
 	objectLabels,
 	onLinkActivate,
 	onPageChange,
+	onScrollRoom,
 	onViewportWidth,
 	asideWidth,
 	overlay,
@@ -170,9 +206,25 @@ export function DocxPages({
 	// scrollTop to the new, shorter content when the layout effect reads it).
 	const scrollTopRef = useRef(0)
 	const previousRef = useRef<{ layout: PageLayout; zoom: number } | null>(null)
+	const reportedWidthRef = useRef({ outer: 0, width: 0 })
+	const followedRef = useRef<FollowedLink | null>(null)
+	// The current render's, for an answer that arrives renders after the click that asked for it.
+	const followRef = useRef<() => void>(() => undefined)
+	// The zoom `viewport` was read at.
+	const [viewportZoom, setViewportZoom] = useState(zoom)
 	// Null where the browser has no CSS Custom Highlight API: pages then draw boxes over matches.
 	const [highlights] = useState(createHighlights)
 	const session = document.session
+
+	// The view follows the zoom in the render that brings it, as the effect below moves the element: the pages in view
+	// stay mounted, and no page the old position holds in the new layout is mounted or reported.
+	if (viewportZoom !== zoom) {
+		const top = anchoredScrollTop(stackPages(document, count, viewportZoom, gap, aside), layout, viewport.top)
+
+		setViewportZoom(zoom)
+		setViewport({ ...viewport, top: Math.min(top, Math.max(0, layout.total - viewport.height)) })
+	}
+
 	const visible: Range2 =
 		count === 0
 			? { first: 0, last: -1 }
@@ -182,13 +234,65 @@ export function DocxPages({
 				}
 
 	const cache = document.media
+
+	// Zooming keeps the same spot of the same page at the top of the view, before the view is read below: where the
+	// view was in the previous layout, mapped into this one.
+	useLayoutEffect(() => {
+		const container = containerRef.current
+		const previous = previousRef.current
+
+		previousRef.current = { layout, zoom }
+
+		if (container === null || previous === null || previous.zoom === zoom || previous.layout.tops.length === 0) return
+
+		container.scrollTop = anchoredScrollTop(previous.layout, layout, scrollTopRef.current)
+		scrollTopRef.current = container.scrollTop
+	})
+
+	const scrollTopOf = (index: number, y: number): number => Math.max(0, (layout.tops[index] ?? 0) + y * zoom - gap)
+
+	const scrollToPage = (index: number, y = 0): void => {
+		const container = containerRef.current
+
+		if (container === null || index < 0 || index >= count) return
+
+		container.scrollTop = scrollTopOf(index, y)
+	}
+
+	// Goes where the link last followed leads. The answer can come before its page, which waits for its fonts, and
+	// before the pages below it that the view needs to scroll that far.
+	const follow = (): void => {
+		const container = containerRef.current
+		const followed = followedRef.current
+
+		if (container === null || followed === null || followed.location === null) return
+
+		const { page, y } = followed.location
+		const arriving = document.status === "loading" || document.status === "streaming"
+
+		if (followed.session === session && arriving) {
+			const reach = Math.max(0, layout.total - container.clientHeight)
+
+			if (document.pages[page] === undefined || scrollTopOf(page, y) > reach) return
+		}
+
+		followedRef.current = null
+
+		if (followed.session === session) scrollToPage(page, y)
+	}
+
+	useLayoutEffect(() => {
+		followRef.current = follow
+		follow()
+	})
+
 	// The view's size and scroll position: read in the commit that sizes the content (a scrollbar it brings or
 	// takes away moves the pages in the same paint), then once per frame on scrolling and resizing.
 	useLayoutEffect(() => {
 		const container = containerRef.current
 
 		if (container !== null) setViewport(readViewport(container))
-	}, [layout.total, layout.contentWidth])
+	}, [layout.total, layout.contentWidth, zoom])
 
 	useEffect(() => {
 		const container = containerRef.current
@@ -208,50 +312,59 @@ export function DocxPages({
 			if (frame === 0) frame = requestAnimationFrame(read)
 		}
 		const observer = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : undefined
+		// The user's own scrolling drops a link still on its way. Told by the input: zooming and the browser's clamping
+		// fire scroll events too.
+		const onInput = (event: Event): void => {
+			if (scrollsByHand(event, container)) followedRef.current = null
+		}
 
 		scrollTopRef.current = container.scrollTop
 		container.addEventListener("scroll", onScroll, { passive: true })
+		for (const type of SCROLL_INPUTS) container.addEventListener(type, onInput, { passive: true })
 		observer?.observe(container)
 
 		return () => {
 			container.removeEventListener("scroll", onScroll)
+			for (const type of SCROLL_INPUTS) container.removeEventListener(type, onInput)
 			observer?.disconnect()
 
 			if (frame !== 0) cancelAnimationFrame(frame)
 		}
 	}, [])
 
-	useEffect(() => {
-		if (viewport.width > 0) onViewportWidth?.(viewport.width)
-	}, [viewport.width, onViewportWidth])
+	// A scrollbar's room stays taken while the element keeps its width: given back as the scrollbar goes, the zoom
+	// fitted to it could bring the scrollbar again, without end.
+	const innerWidth = viewport.width
+	const outerWidth = viewport.outerWidth ?? 0
 
-	// The page in the middle of the view, reported when it changes.
+	useEffect(() => {
+		if (innerWidth === 0) return
+
+		const reported = reportedWidthRef.current
+		const width = reported.width > 0 && reported.outer === outerWidth ? Math.min(reported.width, innerWidth) : innerWidth
+
+		reportedWidthRef.current = { outer: outerWidth, width }
+		onViewportWidth?.(width)
+	}, [innerWidth, outerWidth, onViewportWidth])
+
+	// The page in view, reported when it changes.
 	useEffect(() => {
 		if (count === 0 || viewport.height === 0) return
 
-		const middle = pageAt(layout, viewport.top + viewport.height / 2)
+		const inView = pageMostInView(layout, viewport.top, viewport.height)
 
-		if (middle !== lastPageRef.current) {
-			lastPageRef.current = middle
-			onPageChange?.(middle)
+		if (inView !== lastPageRef.current) {
+			lastPageRef.current = inView
+			onPageChange?.(inView)
 		}
 	})
 
-	// Zooming keeps the same spot of the same page at the top of the view: where the view was in the
-	// previous layout, mapped into this one.
-	useLayoutEffect(() => {
-		const container = containerRef.current
-		const previous = previousRef.current
+	const measured = viewport.height > 0
+	const { back, forward } = scrollRoom(viewport.top, viewport.height, layout.total)
 
-		previousRef.current = { layout, zoom }
-
-		if (container === null || previous === null || previous.zoom === zoom || previous.layout.tops.length === 0) return
-
-		const top = anchoredScrollTop(previous.layout, layout, scrollTopRef.current)
-
-		container.scrollTop = top
-		scrollTopRef.current = top
-	})
+	useEffect(() => {
+		if (measured) onScrollRoom?.({ back, forward })
+	}, [measured, back, forward, onScrollRoom])
 
 	useEffect(() => {
 		const api = highlightApi()
@@ -267,32 +380,50 @@ export function DocxPages({
 		}
 	}, [highlights])
 
-	const scrollToPage = (index: number, y = 0): void => {
-		const container = containerRef.current
+	const scrollToAnchor = async (anchor: string): Promise<boolean> => {
+		if (session === undefined) return false
 
-		if (container === null || index < 0 || index >= count) return
+		const followed: FollowedLink = { session, location: null }
 
-		container.scrollTop = Math.max(0, (layout.tops[index] ?? 0) + y * zoom - gap)
+		followedRef.current = followed
+
+		const location = await session.locate(anchor).catch(() => null)
+
+		if (location === null) return false
+
+		// Not where another link was followed, or the view sent elsewhere, since.
+		if (followedRef.current === followed) {
+			followedRef.current = { session, location }
+			followRef.current()
+		}
+
+		return true
 	}
 
 	useImperativeHandle(ref, () => ({
-		scrollToPage,
-		async scrollToAnchor(anchor) {
-			const location = await session?.locate(anchor).catch(() => null)
-
-			if (location === null || location === undefined) return false
-
-			scrollToPage(location.page, location.y)
-
-			return true
+		scrollToPage(index, y) {
+			followedRef.current = null
+			scrollToPage(index, y)
 		},
+		scrollToAnchor,
 		scrollToMatch(match) {
+			followedRef.current = null
+
 			const page = document.pages[match.page]
 			const container = containerRef.current
 
 			if (page === undefined || container === null) return
 
-			container.scrollTop = Math.max(0, (layout.tops[match.page] ?? 0) + matchTop(page, match) * zoom - container.clientHeight / 3)
+			const box = matchBox(page, match)
+
+			container.scrollTop = Math.max(0, (layout.tops[match.page] ?? 0) + (box?.top ?? 0) * zoom - container.clientHeight / 3)
+
+			if (box === undefined) return
+
+			const left = pageLeft(layout, match.page, viewport.width, aside, gap)
+			const next = scrollSideways(container, layout.contentWidth, left - gap, left + box.from * zoom, left + box.to * zoom)
+
+			if (next !== container.scrollLeft) container.scrollLeft = next
 		}
 	}))
 
@@ -305,12 +436,7 @@ export function DocxPages({
 
 	const activate = (link: DocxLinkTarget): void => {
 		if (link.kind === "internal") {
-			void session
-				?.locate(link.anchor)
-				.then(location => {
-					if (location !== null) scrollToPage(location.page, location.y)
-				})
-				.catch(() => undefined)
+			void scrollToAnchor(link.anchor)
 		} else {
 			onLinkActivate?.(link)
 		}
@@ -384,6 +510,8 @@ export function DocxPages({
 			aria-label={label}
 			aria-busy={document.status === "loading" || document.status === "streaming"}
 			tabIndex={0}
+			// Always a scrollbar's room beside the pages: they are fitted to the width it leaves.
+			style={{ overflowY: "scroll" }}
 			onClick={onClick}
 			onKeyDown={onKeyDown}
 		>

@@ -33,10 +33,10 @@ function phone(matches: boolean): void {
 	)
 }
 
-function bar(dispatch: (command: DocxViewerCommand) => void): HTMLElement {
+function bar(dispatch: (command: DocxViewerCommand) => void, state: DocxViewerState = STATE): HTMLElement {
 	render(
 		<DocxToolbar
-			state={STATE}
+			state={state}
 			dispatch={dispatch}
 			markup="simple"
 			onMarkupChange={() => undefined}
@@ -89,6 +89,18 @@ describe("DocxToolbar as a command bar", () => {
 		expect(within(row).getByRole("button", { name: "Previous page" })).toBeTruthy()
 		expect(screen.getByText("Page 2 of 5").parentElement?.className).toContain("max-sm:hidden")
 		expect(screen.getByRole("button", { name: "View only" })).toBeTruthy()
+	})
+
+	it("turns the page buttons off where the pages cannot scroll that way", () => {
+		phone(false)
+
+		const row = bar(() => undefined, { ...STATE, scrollRoom: { back: true, forward: false } })
+		const disabled = (name: string): boolean => within(row).getByRole<HTMLButtonElement>("button", { name }).disabled
+
+		expect(disabled("First page")).toBe(false)
+		expect(disabled("Previous page")).toBe(false)
+		expect(disabled("Next page")).toBe(true)
+		expect(disabled("Last page")).toBe(true)
 	})
 
 	it("goes to a typed page and sets the zoom from its menu", async () => {

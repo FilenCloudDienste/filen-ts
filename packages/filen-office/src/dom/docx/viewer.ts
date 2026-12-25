@@ -2,6 +2,8 @@
 // state and the command table, and sends commands back (directly on web, over the bridge from a native
 // toolbar to an Expo DOM component on mobile). The surface that owns pages, zoom and find applies them.
 
+import type { ScrollRoom } from "../scrollRoom"
+
 export const DOCX_MIN_ZOOM = 0.25
 export const DOCX_MAX_ZOOM = 4
 export const DOCX_ZOOM_STEPS: readonly number[] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
@@ -40,11 +42,13 @@ export const DOCX_VIEWER_CAPABILITIES: DocxCapabilities = { readOnly: true, sele
 export interface DocxViewerState {
 	readonly status: "loading" | "streaming" | "ready" | "error"
 	readonly capabilities: DocxCapabilities
-	// 0-based page in the middle of the view.
+	// 0-based page taking most of the view (the one last scrolled to, where the pages can scroll that far).
 	readonly page: number
 	readonly pageCount: number
 	// False while layout is still adding pages (pageCount is then an estimate).
 	readonly pageCountFinal: boolean
+	// Which way the pages can still scroll; unset, a step is held back at the first and last page only.
+	readonly scrollRoom?: ScrollRoom
 	readonly zoom: number
 	readonly zoomMode: "fitWidth" | "custom"
 	readonly find: {
@@ -96,9 +100,9 @@ export function isDocxCommandEnabled(state: DocxViewerState, type: DocxViewerCom
 
 	switch (type) {
 		case "page.previous":
-			return ready && state.page > 0
+			return ready && state.page > 0 && state.scrollRoom?.back !== false
 		case "page.next":
-			return ready && state.page < state.pageCount - 1
+			return ready && state.page < state.pageCount - 1 && state.scrollRoom?.forward !== false
 		case "page.goto":
 			return ready && state.pageCount > 0
 		case "zoom.in":

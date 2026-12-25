@@ -8,3 +8,4 @@ export {
 	type NewProtectionHash,
 	type ProtectionVerdict
 } from "./protection"
+export { SCROLL_ROOM_ANY, sameScrollRoom, scrollRoom, type ScrollRoom } from "./scrollRoom"

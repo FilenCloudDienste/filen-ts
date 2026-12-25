@@ -28,6 +28,7 @@ import {
 	useDocxDocument,
 	useDocxViewer,
 	type DocxDocument,
+	type DocxPagesHandle,
 	type DocxViewer,
 	type DocxSource,
 	type DocxTables
@@ -282,6 +283,25 @@ function pagesEvent(
 
 const flush = (): Promise<void> => act(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
 
+// Scrolls a page container as a browser does (happy-dom keeps any position): within its content, with a scroll event.
+function scrolls(pages: HTMLElement): void {
+	let top = 0
+
+	Object.defineProperty(pages, "scrollTop", {
+		configurable: true,
+		get: () => top,
+		set: (value: number) => {
+			const content = Number.parseFloat((pages.firstElementChild as HTMLElement).style.height)
+			const next = Math.max(0, Math.min(value, content - pages.clientHeight))
+
+			if (next === top) return
+
+			top = next
+			pages.dispatchEvent(new Event("scroll"))
+		}
+	})
+}
+
 describe("useDocxDocument and DocxPages", () => {
 	let container: HTMLDivElement
 	let root: Root
@@ -314,6 +334,39 @@ describe("useDocxDocument and DocxPages", () => {
 	}
 
 	const opened = vi.fn<(href: string) => void>()
+
+	it("scrolls to a match, sideways too where the pages are wider than the view", async () => {
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+		const handle = { current: null as DocxPagesHandle | null }
+
+		function Viewer() {
+			return (
+				<DocxPages
+					ref={value => {
+						handle.current = value
+					}}
+					document={useDocxDocument(source)}
+					zoom={2}
+					pageLabel={index => `Page ${index + 1}`}
+				/>
+			)
+		}
+
+		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600)
+		act(() => root.render(<Viewer />))
+		manual.emit(pagesEvent([page(0, [`${"x".repeat(80)}needle`])], true))
+		await flush()
+
+		const pages = container.querySelector<HTMLElement>(".fo-docx-pages")
+
+		act(() => handle.current?.scrollToMatch({ page: 0, source: 0, start: 80, end: 86 }))
+		// The match's end, 96 + 86 * 8 across the page, a margin from the view's right edge.
+		expect(pages?.scrollLeft).toBe(16 + (96 + 86 * 8) * 2 - 600 + 40)
+
+		act(() => handle.current?.scrollToMatch({ page: 0, source: 0, start: 0, end: 4 }))
+		expect(pages?.scrollLeft).toBe(0)
+	})
 
 	it("goes from loading through streaming to ready, mounting only the pages in view", async () => {
 		const manual = manualHost()
@@ -540,6 +593,382 @@ describe("useDocxDocument and DocxPages", () => {
 
 		act(() => links[1]?.click())
 		expect(manual.session.locate).toHaveBeenCalledWith("target")
+	})
+
+	const pagesElement = (): HTMLElement => {
+		const pages = container.querySelector<HTMLElement>(".fo-docx-pages")
+
+		if (pages === null) throw new Error("not rendered")
+
+		return pages
+	}
+	// The scroll and resize reads wait for a frame.
+	const frame = (): Promise<void> => act(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+
+	it("settles the fit-to-width zoom where the page only fits without a scrollbar", async () => {
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+		// The page overflows at the zoom that fits the whole width, and fits at the zoom beside a scrollbar.
+		const size = { width: 760, height: 905, scrollbar: 10 }
+		const restore = classicScrollbars(size)
+		let viewer: DocxViewer | undefined
+
+		function Viewer() {
+			viewer = useDocxViewer(useDocxDocument(source))
+
+			return (
+				<DocxPages
+					{...viewer.pages}
+					pageLabel={index => `Page ${index + 1}`}
+				/>
+			)
+		}
+
+		try {
+			act(() => root.render(<Viewer />))
+			manual.emit(pagesEvent([page(0, ["Text"])], true))
+			await flush()
+			expect(viewer?.state.zoom).toBeCloseTo((750 - 32) / 816)
+
+			size.width = 713
+			act(() => pagesElement().dispatchEvent(new Event("scroll")))
+			await frame()
+			expect(viewer?.state.zoom).toBeCloseTo((703 - 32) / 816)
+
+			// Another width is fitted as it is.
+			size.width = 900
+			size.height = 1200
+			act(() => pagesElement().dispatchEvent(new Event("scroll")))
+			await frame()
+			expect(viewer?.state.zoom).toBe(1)
+			expect(pagesElement().style.overflowY).toBe("scroll")
+		} finally {
+			restore()
+		}
+	})
+
+	it("fits the width the view ends at where it grows between a frame's read and its report", async () => {
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+		const size = { width: 600, height: 500, scrollbar: 10 }
+		const restore = classicScrollbars(size)
+		let grown: number | undefined
+		let viewer: DocxViewer | undefined
+
+		function Viewer() {
+			viewer = useDocxViewer(useDocxDocument(source))
+
+			return (
+				<DocxPages
+					{...viewer.pages}
+					pageLabel={index => `Page ${index + 1}`}
+					// Rendered with the width a frame read, before that width is reported.
+					overlay={() => {
+						size.width = grown ?? size.width
+
+						return null
+					}}
+				/>
+			)
+		}
+
+		try {
+			act(() => root.render(<Viewer />))
+			manual.emit(pagesEvent([page(0, ["Text"]), page(1, ["Text"])], true))
+			await flush()
+			expect(viewer?.state.zoom).toBeCloseTo((590 - 32) / 816)
+
+			size.width = 620
+			grown = 640
+			act(() => pagesElement().dispatchEvent(new Event("scroll")))
+			await frame()
+			expect(size.width).toBe(640)
+			act(() => pagesElement().dispatchEvent(new Event("scroll")))
+			await frame()
+			expect(viewer?.state.zoom).toBeCloseTo((630 - 32) / 816)
+		} finally {
+			restore()
+		}
+	})
+
+	it("keeps the pages in view mounted through a zoom and reports no other page", async () => {
+		const restore = classicScrollbars({ width: 1200, height: 900, scrollbar: 10 })
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+		const reported: number[] = []
+
+		function View({ zoom }: { zoom: number }) {
+			return (
+				<DocxPages
+					document={useDocxDocument(source)}
+					zoom={zoom}
+					overscan={1}
+					pageLabel={index => `Page ${index + 1}`}
+					onPageChange={index => reported.push(index)}
+				/>
+			)
+		}
+
+		const mounted = (index: number): Element | null => container.querySelector(`[data-fo-page="${index}"]`)
+
+		try {
+			act(() => root.render(<View zoom={1} />))
+			manual.emit(
+				pagesEvent(
+					Array.from({ length: 100 }, (_, index) => page(index, [`Page text ${index}`])),
+					true
+				)
+			)
+			await flush()
+			scrolls(pagesElement())
+
+			for (const [at, zooms] of [
+				[50, [1.1, 0.5, 1]],
+				// The end of the content: zoomed out, the position there moves up with it.
+				[99, [1.25, 0.5, 1]]
+			] as const) {
+				act(() => {
+					pagesElement().scrollTop = 16 + at * (1056 + 16)
+				})
+				await frame()
+
+				for (const zoom of zooms) {
+					const top = pagesElement().scrollTop
+					const before = [...container.querySelectorAll("[data-fo-page]")]
+
+					expect(before.length).toBeGreaterThan(0)
+					expect(mounted(at)).not.toBeNull()
+
+					const node = mounted(at)
+					const painted = node?.querySelector(".fo-docx-page-scale")?.firstElementChild
+					const last = reported[reported.length - 1]
+					const reports = reported.length
+
+					act(() => root.render(<View zoom={zoom} />))
+					expect(mounted(at)).toBe(node)
+					expect(painted).toBeDefined()
+					expect(node?.querySelector(".fo-docx-page-scale")?.firstElementChild).toBe(painted)
+					expect(pagesElement().scrollTop).not.toBe(top)
+					await frame()
+
+					if (at === 50) expect(reported.slice(reports).every(index => index === last)).toBe(true)
+				}
+			}
+		} finally {
+			restore()
+		}
+	})
+
+	it("steps one page at a time where several fit the view, and turns a step off where nothing scrolls that way", async () => {
+		const size = { width: 390, height: 650, scrollbar: 0 }
+		const restore = classicScrollbars(size)
+		const manual = manualHost()
+		const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+		let viewer: DocxViewer | undefined
+
+		function Viewer() {
+			viewer = useDocxViewer(useDocxDocument(source))
+
+			return (
+				<DocxPages
+					{...viewer.pages}
+					pageLabel={index => `Page ${index + 1}`}
+				/>
+			)
+		}
+
+		const send = async (type: "page.next" | "page.previous"): Promise<number | undefined> => {
+			act(() => viewer?.dispatch({ type }))
+			await frame()
+
+			return viewer?.state.page
+		}
+		const enabled = (type: "page.next" | "page.previous"): boolean => viewer !== undefined && isDocxCommandEnabled(viewer.state, type)
+		const landscape = (count: number): DocxPageData[] =>
+			Array.from({ length: count }, (_, index) => ({ ...page(index, ["Text"]), width: 1056, height: 816 }))
+
+		try {
+			act(() => root.render(<Viewer />))
+			manual.emit(pagesEvent(landscape(2), false))
+			await flush()
+			// Both pages in view: nothing scrolls.
+			expect(viewer?.state.page).toBe(0)
+			expect(enabled("page.next")).toBe(false)
+			expect(enabled("page.previous")).toBe(false)
+
+			manual.emit(pagesEvent(landscape(10), true, false))
+			await flush()
+			scrolls(pagesElement())
+			await frame()
+			expect(viewer?.state.page).toBe(0)
+			expect(enabled("page.previous")).toBe(false)
+
+			for (const expected of [1, 2, 3, 4]) expect(await send("page.next")).toBe(expected)
+			for (const expected of [3, 2, 1, 0]) expect(await send("page.previous")).toBe(expected)
+			expect(enabled("page.previous")).toBe(false)
+
+			act(() => viewer?.dispatch({ type: "page.goto", page: 5 }))
+			await frame()
+			expect(viewer?.state.page).toBe(5)
+			expect(enabled("page.next")).toBe(true)
+
+			act(() => viewer?.dispatch({ type: "page.goto", page: 9 }))
+			await frame()
+			expect(enabled("page.next")).toBe(false)
+			expect(enabled("page.previous")).toBe(true)
+
+			const end = viewer?.state.page ?? 0
+
+			expect(await send("page.previous")).toBe(end - 1)
+		} finally {
+			restore()
+		}
+	})
+
+	describe("an internal link clicked while the pages stream in", () => {
+		const answers = new Map<string, (location: { page: number; y: number } | null) => void>()
+		const pages = Array.from({ length: 20 }, (_, index) =>
+			page(index, ["first", "second"], index === 0 ? [0, 0, 5, 1, 1, 0, 6, 2] : [])
+		)
+		const topOf = (index: number, y: number): number => index * (1056 + 16) + y
+
+		async function open(): Promise<ReturnType<typeof manualHost>> {
+			const manual = manualHost()
+
+			answers.clear()
+			manual.session.locate = anchor => new Promise(resolve => answers.set(anchor, resolve))
+
+			const source: DocxSource = { host: manual.host, bytes: bytesSource(new Uint8Array(1)) }
+
+			act(() =>
+				root.render(
+					<Probe
+						source={source}
+						onDocument={() => undefined}
+					/>
+				)
+			)
+			manual.emit({
+				...pagesEvent(pages.slice(0, 2), false),
+				links: [...TABLES.links, { kind: "internal", anchor: "other", tooltip: undefined }]
+			} as DocxEvent)
+			await flush()
+
+			return manual
+		}
+
+		const click = (index: number): void => act(() => container.querySelectorAll<HTMLElement>("[data-fo-link]")[index]?.click())
+
+		it("goes to its page once the layout has it", async () => {
+			const manual = await open()
+
+			click(0)
+			manual.emit(pagesEvent(pages, true, false))
+			await flush()
+			answers.get("target")?.({ page: 15, y: 10 })
+			await flush()
+			expect(pagesElement().scrollTop).toBe(topOf(15, 10))
+		})
+
+		it("goes to its page where the answer comes before the page, and to no other afterwards", async () => {
+			const manual = await open()
+
+			click(0)
+			answers.get("target")?.({ page: 15, y: 10 })
+			await flush()
+			expect(pagesElement().scrollTop).toBe(0)
+			manual.emit(pagesEvent(pages, true, false))
+			await flush()
+			expect(pagesElement().scrollTop).toBe(topOf(15, 10))
+
+			pagesElement().scrollTop = 0
+			manual.emit(pagesEvent(pages.slice(0, 1), true, false, 20))
+			await flush()
+			expect(pagesElement().scrollTop).toBe(0)
+		})
+
+		it("waits for the pages after its own where the view cannot reach it without them", async () => {
+			const restore = classicScrollbars({ width: 900, height: 900, scrollbar: 10 })
+
+			try {
+				const manual = await open()
+
+				scrolls(pagesElement())
+				click(0)
+				answers.get("target")?.({ page: 10, y: 800 })
+				await flush()
+				manual.emit(pagesEvent(pages.slice(0, 11), false, false))
+				await flush()
+				manual.emit(pagesEvent(pages, true, false))
+				await flush()
+				expect(pagesElement().scrollTop).toBe(topOf(10, 800))
+
+				// All in: as far as the content goes.
+				pagesElement().scrollTop = 0
+				await frame()
+				click(0)
+				answers.get("target")?.({ page: 19, y: 800 })
+				await flush()
+				expect(pagesElement().scrollTop).toBe(topOf(20, 16) - 900)
+			} finally {
+				restore()
+			}
+		})
+
+		// happy-dom's WheelEvent has no modifier keys.
+		it.each<[string, () => Event, boolean]>([
+			["the wheel", () => new WheelEvent("wheel", { deltaY: 40, bubbles: true }), true],
+			["a finger", () => new Event("touchmove", { bubbles: true }), true],
+			["the scrollbar", () => new MouseEvent("pointerdown", { bubbles: true }), true],
+			["a key", () => new KeyboardEvent("keydown", { key: "PageDown", bubbles: true }), true],
+			[
+				"a zoom with Ctrl and the wheel",
+				() => Object.defineProperty(new WheelEvent("wheel", { deltaY: 40, bubbles: true }), "ctrlKey", { value: true }),
+				false
+			],
+			[
+				"a zoom with Cmd and the wheel",
+				() => Object.defineProperty(new WheelEvent("wheel", { deltaY: 40, bubbles: true }), "metaKey", { value: true }),
+				false
+			],
+			["another key", () => new KeyboardEvent("keydown", { key: "Shift", bubbles: true }), false]
+		])("is dropped once the view is scrolled by hand: %s", async (_, input, dropped) => {
+			const manual = await open()
+
+			click(0)
+			act(() => pagesElement().dispatchEvent(input()))
+			manual.emit(pagesEvent(pages, true, false))
+			await flush()
+			answers.get("target")?.({ page: 15, y: 10 })
+			await flush()
+			expect(pagesElement().scrollTop).toBe(dropped ? 0 : topOf(15, 10))
+
+			// Its answer in, its page not yet: the same.
+			const next = await open()
+
+			click(0)
+			answers.get("target")?.({ page: 15, y: 10 })
+			await flush()
+			act(() => pagesElement().dispatchEvent(input()))
+			pagesElement().scrollTop = 0
+			next.emit(pagesEvent(pages, true, false))
+			await flush()
+			expect(pagesElement().scrollTop).toBe(dropped ? 0 : topOf(15, 10))
+		})
+
+		it("goes to the last one clicked, whichever is answered first", async () => {
+			const manual = await open()
+
+			click(0)
+			click(1)
+			answers.get("other")?.({ page: 12, y: 0 })
+			await flush()
+			manual.emit(pagesEvent(pages, true, false))
+			await flush()
+			answers.get("target")?.({ page: 15, y: 0 })
+			await flush()
+			expect(pagesElement().scrollTop).toBe(topOf(12, 0))
+		})
 	})
 
 	it("keeps find results when the same query is sent again", async () => {
@@ -836,6 +1265,13 @@ describe("find and viewer commands", () => {
 		expect(isDocxCommandEnabled(state, "page.previous")).toBe(false)
 		expect(isDocxCommandEnabled(state, "page.next")).toBe(true)
 		expect(isDocxCommandEnabled(state, "find.next")).toBe(false)
+
+		const middle: DocxViewerState = { ...state, page: 1 }
+
+		expect(isDocxCommandEnabled({ ...middle, scrollRoom: { back: false, forward: true } }, "page.previous")).toBe(false)
+		expect(isDocxCommandEnabled({ ...middle, scrollRoom: { back: false, forward: true } }, "page.next")).toBe(true)
+		expect(isDocxCommandEnabled({ ...middle, scrollRoom: { back: true, forward: false } }, "page.next")).toBe(false)
+		expect(isDocxCommandEnabled({ ...middle, scrollRoom: { back: false, forward: false } }, "page.goto")).toBe(true)
 		expect(stepZoom(1, 1)).toBe(1.1)
 		expect(stepZoom(1, -1)).toBe(0.9)
 		expect(fitWidthZoom(500, 816, 16)).toBeCloseTo((500 - 32) / 816)

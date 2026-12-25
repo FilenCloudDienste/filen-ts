@@ -8,6 +8,7 @@ import {
 	type DocxViewerCommand,
 	type DocxViewerState
 } from "../../dom/docx/viewer"
+import { SCROLL_ROOM_ANY, type ScrollRoom } from "../../dom/scrollRoom"
 import { DOCX_FIND_LIMIT } from "../../dom/docx/protocol"
 import type { DocxPagesHandle, DocxPagesProps } from "./DocxPages"
 import { findMatchList, type DocxFindMatch } from "./find"
@@ -29,7 +30,10 @@ export interface DocxViewer {
 	readonly state: DocxViewerState
 	readonly dispatch: (command: DocxViewerCommand) => void
 	// Spread onto <DocxPages>.
-	readonly pages: Pick<DocxPagesProps, "document" | "zoom" | "gap" | "ref" | "onPageChange" | "onViewportWidth" | "find" | "asideWidth">
+	readonly pages: Pick<
+		DocxPagesProps,
+		"document" | "zoom" | "gap" | "ref" | "onPageChange" | "onScrollRoom" | "onViewportWidth" | "find" | "asideWidth"
+	>
 }
 
 interface FindState {
@@ -64,6 +68,7 @@ export function useDocxViewer(document: DocxDocument, options: DocxViewerOptions
 	const [zoomMode, setZoomMode] = useState<"fitWidth" | number>("fitWidth")
 	const [viewportWidth, setViewportWidth] = useState(0)
 	const [page, setPage] = useState(0)
+	const [scrollRoom, setScrollRoom] = useState<ScrollRoom>(SCROLL_ROOM_ANY)
 	const [find, setFind] = useState<FindState>(CLOSED)
 	const pageWidth = pageWidthAt(document, 0, 1)
 	const fitZoom = fitWidthZoom(viewportWidth - aside, pageWidth, gap)
@@ -243,6 +248,7 @@ export function useDocxViewer(document: DocxDocument, options: DocxViewerOptions
 		page,
 		pageCount: Math.max(document.pageCount, 1),
 		pageCountFinal: status === "ready",
+		scrollRoom,
 		zoom,
 		zoomMode: zoomMode === "fitWidth" ? "fitWidth" : "custom",
 		find: { open, query, caseSensitive, wholeWord, count: find.matches.length, capped: find.capped, active }
@@ -257,6 +263,7 @@ export function useDocxViewer(document: DocxDocument, options: DocxViewerOptions
 			gap,
 			ref: pagesRef,
 			onPageChange: setPage,
+			onScrollRoom: setScrollRoom,
 			onViewportWidth: setViewportWidth,
 			find: open ? { matches: find.matches, active } : undefined,
 			asideWidth: aside

@@ -1,5 +1,6 @@
 import { useEffect, useState, type RefObject } from "react"
-import { PDF_SCROLL_ROOM_ANY, pdfScrollRoom, sameScrollRoom, type PdfScrollRoom } from "@/features/preview/lib/pdfScrollRoom.logic"
+import { sameScrollRoom } from "@filen/office/dom"
+import { PDF_SCROLL_ROOM_ANY, pdfScrollRoom, type PdfScrollRoom } from "@/features/preview/lib/pdfScrollRoom.logic"
 
 // The page column's room to scroll either way (pdfScrollRoom.logic.ts), followed as it scrolls and as it or its pages
 // resize: read at most once a frame, three layout reads and no writes, and a render only when an end is reached or

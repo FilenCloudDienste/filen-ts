@@ -8,6 +8,8 @@ export interface PagesViewport {
 	readonly top: number
 	readonly height: number
 	readonly width: number
+	// The element's width with its scrollbar's room, read together with `width`; unset before the first read.
+	readonly outerWidth?: number
 }
 
 // What readViewport reads of a scroll container; structural, so the pure page helpers here type-check
@@ -16,14 +18,23 @@ export interface ScrollBox {
 	readonly scrollTop: number
 	readonly clientHeight: number
 	readonly clientWidth: number
+	readonly offsetWidth: number
 }
 
 // A state update to `container`'s viewport, keeping the previous object where nothing changed.
 export function readViewport(container: ScrollBox): (previous: PagesViewport) => PagesViewport {
 	return previous =>
-		previous.top === container.scrollTop && previous.height === container.clientHeight && previous.width === container.clientWidth
+		previous.top === container.scrollTop &&
+		previous.height === container.clientHeight &&
+		previous.width === container.clientWidth &&
+		previous.outerWidth === container.offsetWidth
 			? previous
-			: { top: container.scrollTop, height: container.clientHeight, width: container.clientWidth }
+			: {
+					top: container.scrollTop,
+					height: container.clientHeight,
+					width: container.clientWidth,
+					outerWidth: container.offsetWidth
+				}
 }
 
 // Pages stacked top to bottom, in px on screen.
@@ -101,6 +112,35 @@ export function pageAt(stack: PageStack, y: number): number {
 	}
 
 	return low
+}
+
+// A page a fraction of a pixel out of the view (a scroll position the browser rounded) is wholly in it.
+const EDGE_SLACK_PX = 1
+
+// The page in view, shown and stepped from: the one taking most of the view's height, the upper one on a tie. One
+// below a page wholly in view never is, so a page scrolled to is the one in view whatever the sizes of those below.
+export function pageMostInView(stack: PageStack, scrollTop: number, viewHeight: number): number {
+	const bottom = scrollTop + viewHeight
+	let best = pageAt(stack, scrollTop)
+	let most = 0
+
+	for (let page = best; page < stack.tops.length; page++) {
+		const pageTop = stack.tops[page] ?? 0
+		const pageBottom = pageTop + (stack.heights[page] ?? 0)
+
+		if (pageTop >= bottom) break
+
+		const shown = Math.min(pageBottom, bottom) - Math.max(pageTop, scrollTop)
+
+		if (shown > most + EDGE_SLACK_PX) {
+			best = page
+			most = shown
+		}
+
+		if (pageTop >= scrollTop - EDGE_SLACK_PX && pageBottom <= bottom + EDGE_SLACK_PX) break
+	}
+
+	return best
 }
 
 // The scroll position that keeps the spot of the page at the view's top there when the pages are stacked
