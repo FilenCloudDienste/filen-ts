@@ -43,6 +43,9 @@ const ROOTS: Readonly<Record<SlideKind, string>> = {
 export interface SlideRootOptions {
 	// p:sldLayoutIdLst of a master, written by the caller (the fresh writer: new ids and relationships).
 	readonly layoutList?: string
+	// The source root's attributes but the modeled ones, with the declarations they need (the fresh writer: prefixes are
+	// the fresh part's); without it, as written.
+	readonly attributes?: (root: number, modeled: ReadonlySet<string>) => string
 	// p:notesMasterIdLst… are presentation-level; nothing else is the caller's.
 }
 
@@ -243,7 +246,10 @@ export function slideRoot(context: EmitContext, node: SlideNode, options: SlideR
 		if (same) {
 			out.append([startTag(context, source)])
 		} else {
-			out.text(`<${tag}${unmodeledAttributes(context, source, ROOT_ATTRIBUTES[node.kind])}${rootAttributes(node)}>`)
+			const modeled = ROOT_ATTRIBUTES[node.kind]
+			const kept = options.attributes?.(source, modeled) ?? unmodeledAttributes(context, source, modeled)
+
+			out.text(`<${tag}${kept}${rootAttributes(node)}>`)
 		}
 	} else {
 		out.text(`<${tag} ${declarations()}${rootAttributes(node)}>`)

@@ -18,7 +18,7 @@ import type { WriteZipReport } from "../../opc/zipWriter"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../../presentation/budget"
 import { customTheme } from "../../presentation/edit/themeScheme"
 import { DEFAULT_THEME_COLORS, THEME_SCHEME_SLOTS } from "../../presentation/edit/ops"
-import { MIN_MASTER_LAYOUT_ID, MIN_SLIDE_ID } from "../../presentation/ids"
+import { MAX_SLIDE_ID, MIN_MASTER_LAYOUT_ID, MIN_SLIDE_ID, nextSlideId } from "../../presentation/ids"
 import {
 	PresentationError,
 	refused,
@@ -66,6 +66,54 @@ const MAIN_TYPES: Readonly<Record<Deck["variant"], string>> = {
 	pps: "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
 	pot: "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"
 }
+
+// Strict namespaces without a prefix of the writer's own, and the content types a:graphicData/@uri names, to their
+// Transitional forms (ECMA-376 Part 1, Strict and Transitional).
+const STRICT_URIS: ReadonlyMap<string, string> = new Map(
+	(
+		[
+			["officeDocument/math", "officeDocument/2006/math"],
+			["officeDocument/customProperties", "officeDocument/2006/custom-properties"],
+			["officeDocument/extendedProperties", "officeDocument/2006/extended-properties"],
+			["officeDocument/docPropsVTypes", "officeDocument/2006/docPropsVTypes"],
+			["officeDocument/customXml", "officeDocument/2006/customXml"],
+			["drawingml/chartDrawing", "drawingml/2006/chartDrawing"],
+			["drawingml/lockedCanvas", "drawingml/2006/lockedCanvas"],
+			["drawingml/table", "drawingml/2006/table"],
+			["drawingml/chart", "drawingml/2006/chart"],
+			["drawingml/diagram", "drawingml/2006/diagram"],
+			["drawingml/picture", "drawingml/2006/picture"],
+			["presentationml/ole", "presentationml/2006/ole"]
+		] as const
+	).map(([strict, transitional]) => [`http://purl.oclc.org/ooxml/${strict}`, `http://schemas.openxmlformats.org/${transitional}`])
+)
+
+// Attributes whose value is such a namespace: a:graphicData/@uri, ds:schemaRef/@ds:uri, @minVer of a diagram's parts.
+const URI_ATTRIBUTES: ReadonlySet<string> = new Set(["uri", "minVer"])
+
+// Markup-compatibility attributes that list prefixes, or names qualified by one (ECMA-376 Part 3 §7).
+const PREFIX_LISTS: ReadonlySet<string> = new Set([
+	"Ignorable",
+	"MustUnderstand",
+	"ProcessContent",
+	"PreserveElements",
+	"PreserveAttributes"
+])
+
+// The attributes of p:presentation carried from the source (CT_Presentation, ECMA-376 Part 1 §19.2.1.26): not
+// firstSlideNum (the deck's) or conformance (the copy is Transitional).
+const PRESENTATION_ATTRIBUTES: ReadonlySet<string> = new Set([
+	"serverZoom",
+	"showSpecialPlsOnTitleSld",
+	"rtl",
+	"removePersonalInfoOnSave",
+	"compatMode",
+	"strictFirstAndLastChars",
+	"embedTrueTypeFonts",
+	"saveSubsetFonts",
+	"autoCompressPictures",
+	"bookmarkIdSeed"
+])
 
 // Every root of a fresh part declares the namespaces copied content may use, under the writer's prefixes.
 const ROOT_NAMESPACES = Object.entries(URIS)
@@ -217,8 +265,9 @@ const DRAWING_RULES: Readonly<Record<string, Rules>> = {
 const POINT_PERCENT: Rules = { x: PCT, y: PCT }
 
 // PresentationML timing (§19.5): accelerations, speeds, key times, points, media volume and animated colour
-// transforms as percentages.
+// transforms as percentages; the presentation's server zoom (§19.2.1.26).
 const PRESENTATION_RULES: Readonly<Record<string, Rules>> = {
+	presentation: { serverZoom: PCT },
 	cTn: { accel: PCT, decel: PCT, spd: PCT },
 	cMediaNode: { vol: PCT },
 	rgb: { r: PCT, g: PCT, b: PCT },
@@ -256,6 +305,13 @@ const STRICT_RULES: ReadonlyMap<number, Readonly<Record<string, Rules>>> = new M
 	[G.C, CHART_RULES]
 ])
 
+// A chart style's elements of DrawingML types (cs:defRPr, cs:bodyPr).
+const CHART_STYLE_NAMESPACE = "http://schemas.microsoft.com/office/drawing/2012/chartStyle"
+
+function strictRules(uri: string | undefined): Readonly<Record<string, Rules>> | undefined {
+	return uri === CHART_STYLE_NAMESPACE ? DRAWING_RULES : STRICT_RULES.get(groupOf(uri))
+}
+
 // Own keys only: an element or attribute named "constructor" or "__proto__" has no rule.
 function ownRule<T>(table: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
 	return table !== undefined && Object.hasOwn(table, key) ? table[key] : undefined
@@ -275,13 +331,21 @@ function transitionalValue(value: string, conversion: Conversion): string {
 	return conversion === Conversion.ChartPercent ? (percent[1] ?? value) : String(Math.round(Number(percent[1]) * 1000))
 }
 
+// Whether a part declares a Strict namespace on any element: one whose root is Microsoft's own (a chart's style and
+// colours, a diagram's drawing) holds Strict DrawingML in a Strict package.
+function isStrict(reader: PartReader): boolean {
+	for (const bindings of reader.namespaces.declarations().values())
+		for (const uri of bindings.values()) if (uri.startsWith("http://purl.oclc.org/ooxml/")) return true
+
+	return false
+}
+
 // A copied XML part: a Strict part as Transitional, anything else as it is.
 export function transitionalPart(bytes: Uint8Array): Uint8Array {
 	try {
 		const document = parseXml(bytes)
-		const root = partReader(document).namespaces.elementUri(document.documentElement()) ?? ""
 
-		if (/purl\.oclc\.org\/ooxml/u.test(root)) return encodeUtf8(XML_DECLARATION + new Copier(document, id => id).document_())
+		if (isStrict(partReader(document))) return encodeUtf8(XML_DECLARATION + new Copier(document, id => id).document_())
 	} catch {
 		// Not XML after all: copied as it is.
 	}
@@ -302,16 +366,17 @@ class Copier implements SourceCopier {
 		this.document = document
 		this.reader = partReader(document)
 		this.remap = remap
-		this.strict = /purl\.oclc\.org\/ooxml/u.test(this.reader.namespaces.elementUri(document.documentElement()) ?? "")
+		this.strict = isStrict(this.reader)
 	}
 
 	// The prefix of a namespace in the fresh part: the writer's own for the groups it knows, else the source's (readers
 	// match some by name, as mc:Choice Requires="v" for VML), else a new one where the source's is taken.
 	private prefixOf(
-		uri: string,
+		sourceUri: string,
 		declared: Map<string, string>,
 		sourcePrefix?: string
 	): { readonly prefix: string; readonly declare: string } {
+		const uri = STRICT_URIS.get(sourceUri) ?? sourceUri
 		const group = G_OF(uri)
 		const known = group === undefined ? undefined : PREFIXES[group]
 
@@ -321,17 +386,26 @@ class Copier implements SourceCopier {
 
 		if (held !== undefined && declared.has(uri)) return { prefix: held, declare: "" }
 
-		const free =
-			sourcePrefix !== undefined &&
-			sourcePrefix !== "" &&
-			URIS[sourcePrefix] === undefined &&
-			![...this.extra].some(([other, prefix]) => prefix === sourcePrefix && other !== uri)
-		const prefix = held ?? (free ? sourcePrefix : `x${String(this.extra.size + 1)}`)
+		const prefix = held ?? this.freePrefix(sourcePrefix)
 
 		this.extra.set(uri, prefix)
 		declared.set(uri, prefix)
 
 		return { prefix, declare: ` xmlns:${prefix}="${escapeAttribute(uri)}"` }
+	}
+
+	// The source's prefix where neither the writer nor another namespace has it, else a new one.
+	private freePrefix(sourcePrefix: string | undefined): string {
+		const taken = new Set(this.extra.values())
+
+		if (sourcePrefix !== undefined && sourcePrefix !== "" && URIS[sourcePrefix] === undefined && !taken.has(sourcePrefix))
+			return sourcePrefix
+
+		let number = taken.size + 1
+
+		while (taken.has(`x${String(number)}`)) number++
+
+		return `x${String(number)}`
 	}
 
 	private tag(node: number, declared: Map<string, string>): string {
@@ -348,16 +422,34 @@ class Copier implements SourceCopier {
 			name = `${prefix}:${name}`
 		}
 
+		return `<${name}${declarations}${this.attributesOf(node, declared, () => true)}`
+	}
+
+	// The attributes of a start tag the writer builds itself: the unprefixed ones `keep` takes and every prefixed one,
+	// with the declarations they need.
+	attributes(node: number, keep: (name: string) => boolean): string {
+		return this.attributesOf(node, new Map(), keep)
+	}
+
+	private attributesOf(node: number, declared: Map<string, string>, keep: (name: string) => boolean): string {
+		const document = this.document
+		const r = this.reader
+		let declarations = ""
 		let attributes = ""
-		const rules = this.strict ? ownRule(STRICT_RULES.get(groupOf(uri)), document.localName(node)) : undefined
+		const rules = this.strict ? ownRule(strictRules(r.namespaces.elementUri(node)), document.localName(node)) : undefined
 
 		for (const attribute of document.attributes(node)) {
 			if (attribute.name === "xmlns" || attribute.name.startsWith("xmlns:")) continue
 
 			const colon = attribute.name.indexOf(":")
+			const local = attribute.name.slice(colon + 1)
 			let value = attribute.value
 
+			if (URI_ATTRIBUTES.has(local)) value = STRICT_URIS.get(value) ?? value
+
 			if (colon < 0) {
+				if (!keep(attribute.name)) continue
+
 				const conversion = ownRule(rules, attribute.name)
 
 				if (conversion !== undefined) value = transitionalValue(value, conversion)
@@ -368,7 +460,6 @@ class Copier implements SourceCopier {
 			}
 
 			const sourcePrefix = attribute.name.slice(0, colon)
-			const local = attribute.name.slice(colon + 1)
 
 			if (sourcePrefix === "xml") {
 				attributes += ` ${attribute.name}="${escapeAttribute(value)}"`
@@ -386,10 +477,10 @@ class Copier implements SourceCopier {
 
 			if (G_OF(attributeUri) === G.R && value !== "") value = this.remap(value)
 			// Markup-compatibility attributes name prefixes: theirs become ours.
-			if (G_OF(attributeUri) === G.MC && (local === "Ignorable" || local === "ProcessContent" || local === "MustUnderstand")) {
-				value = this.prefixList(node, value, declared, extra => {
-					declarations += extra
-				})
+			if (G_OF(attributeUri) === G.MC && PREFIX_LISTS.has(local)) {
+				value = this.prefixList(node, value, declared, extra => (declarations += extra))
+
+				if (value === "") continue
 			}
 
 			attributes += ` ${prefix}:${local}="${escapeAttribute(value)}"`
@@ -401,27 +492,37 @@ class Copier implements SourceCopier {
 
 			if (requires !== undefined) {
 				attributes = attributes.replace(/ Requires="[^"]*"/u, "")
-				attributes += ` Requires="${escapeAttribute(this.prefixList(node, requires, declared, extra => (declarations += extra)))}"`
+				attributes += ` Requires="${escapeAttribute(this.prefixList(node, requires, declared, extra => (declarations += extra), true))}"`
 			}
 		}
 
-		return `<${name}${declarations}${attributes}`
+		return declarations + attributes
 	}
 
-	private prefixList(node: number, value: string, declared: Map<string, string>, declare: (markup: string) => void): string {
+	// A list of prefixes, or of names qualified by one ("mv:*"), under the prefixes of the fresh part. One the source
+	// does not declare names nothing and is dropped, unless `unbound` (a choice requiring it must stay unread).
+	private prefixList(
+		node: number,
+		value: string,
+		declared: Map<string, string>,
+		declare: (markup: string) => void,
+		unbound = false
+	): string {
 		return value
 			.split(/\s+/u)
 			.filter(token => token !== "")
-			.map(token => {
-				const uri = this.reader.namespaces.uri(node, token)
+			.flatMap(token => {
+				const colon = token.indexOf(":")
+				const sourcePrefix = colon < 0 ? token : token.slice(0, colon)
+				const uri = this.reader.namespaces.uri(node, sourcePrefix)
 
-				if (uri === undefined) return token
+				if (uri === undefined) return unbound ? [token] : []
 
-				const written = this.prefixOf(uri, declared, token)
+				const written = this.prefixOf(uri, declared, sourcePrefix)
 
 				declare(written.declare)
 
-				return written.prefix
+				return [written.prefix + token.slice(sourcePrefix.length)]
 			})
 			.join(" ")
 	}
@@ -523,7 +624,10 @@ const PACKAGE_KINDS: ReadonlySet<string> = new Set([
 	"extendedProperties",
 	"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties",
 	"http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin",
-	THUMBNAIL_RELATIONSHIP
+	THUMBNAIL_RELATIONSHIP,
+	// Their Strict forms.
+	"metadata/core-properties",
+	"metadata/thumbnail"
 ])
 
 // --- The writer ---
@@ -565,6 +669,16 @@ export interface FreshExtras {
 	readonly coreProperties?: string
 	readonly customProperties?: string
 }
+
+// Markup of the source's p:presentation carried into the fresh one, by its place there.
+interface KeptPresentation {
+	readonly attributes: string
+	readonly smartTags: string
+	readonly afterShows: string
+	readonly extensions: string
+}
+
+const NOTHING_KEPT: KeptPresentation = { attributes: "", smartTags: "", afterShows: "", extensions: "" }
 
 const XML_TYPE = /xml$/iu
 const CUSTOM_PROPERTIES_TYPE = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
@@ -782,7 +896,12 @@ class Fresh {
 		}
 		// The source document is the node's own part, not the fresh part being written.
 		const scoped: EmitContext = document === undefined || sourcePart === undefined ? context : { ...context, documentPart: sourcePart }
-		const result = slideRoot(scoped, node, options)
+		const result = slideRoot(scoped, node, {
+			...options,
+			...(copier === undefined
+				? {}
+				: { attributes: (root: number, modeled: ReadonlySet<string>) => copier.attributes(root, name => !modeled.has(name)) })
+		})
 
 		if (result.kind === "refused") throw new PresentationError(result.reason, result.detail)
 
@@ -946,6 +1065,39 @@ class Fresh {
 		})
 	}
 
+	private sourceSlideId(ref: SlideRef): number | undefined {
+		return this.source?.index?.slideId?.(ref)
+	}
+
+	// p:sldId/@id of every slide: the source's own (slide zooms, modern comments and extensions name slides by it) where
+	// it is valid and not taken by an earlier slide, the others free ones, above them where there is room.
+	private slideIds(): ReadonlyMap<SlideRef, number> {
+		const ids = new Map<SlideRef, number>()
+		const taken = new Set<number>()
+
+		for (const ref of this.deck.slides) {
+			const id = this.sourceSlideId(ref)
+
+			if (id === undefined || id < MIN_SLIDE_ID || id > MAX_SLIDE_ID || taken.has(id)) continue
+
+			ids.set(ref, id)
+			taken.add(id)
+		}
+
+		let next = nextSlideId(taken)
+
+		for (const ref of this.deck.slides) {
+			if (ids.has(ref)) continue
+			if (next === undefined) throw new PresentationError("failed", "No free slide id")
+
+			ids.set(ref, next)
+			taken.add(next)
+			next = next === MAX_SLIDE_ID || taken.has(next + 1) ? nextSlideId(taken) : next + 1
+		}
+
+		return ids
+	}
+
 	async run(sink: ByteSink, options: PptxSaveOptions): Promise<WriteZipReport> {
 		const deck = this.deck
 		const writer = this.writer
@@ -1103,9 +1255,10 @@ class Fresh {
 			;(await writer.loadRelationships(layout.name)).add(`${RELATIONSHIPS}slideMaster`, master.name, false)
 		}
 
+		const ids = this.slideIds()
 		const slideIds: string[] = []
 
-		for (const [index, slide] of slides.entries()) {
+		for (const slide of slides) {
 			const layout = layouts.find(candidate => candidate.ref === slide.node.parent) ?? layouts[0]
 
 			if (layout === undefined) throw new PresentationError("malformed", "A slide without a layout")
@@ -1132,7 +1285,7 @@ class Fresh {
 				rels.add(`${RELATIONSHIPS}comments`, name, false)
 			}
 			slideIds.push(
-				`<p:sldId id="${String(MIN_SLIDE_ID + index)}" r:id="${presentationRels.add(`${RELATIONSHIPS}slide`, slide.name, false)}"/>`
+				`<p:sldId id="${String(ids.get(slide.ref))}" r:id="${presentationRels.add(`${RELATIONSHIPS}slide`, slide.name, false)}"/>`
 			)
 		}
 
@@ -1227,8 +1380,9 @@ class Fresh {
 			if (failed !== undefined) throw new PresentationError(failed.reason, failed.detail)
 		})
 
-		const presentation = await this.presentationXml(masterIds, notesMasterId, handoutId, slideIds, presentationRels)
 		const sourceMain = await this.mainOfSource()
+		const kept = await this.keptPresentation(main, sourceMain, ids)
+		const presentation = await this.presentationXml(masterIds, notesMasterId, handoutId, slideIds, ids, kept, presentationRels)
 
 		// What the source's presentation and package relate to that no markup names (comment authors, macros, custom
 		// XML, custom properties).
@@ -1315,11 +1469,50 @@ class Fresh {
 		)?.partName
 	}
 
+	// What the source's p:presentation holds that the model does not: its settings, its smart tags, photo album, custom
+	// data and line-breaking lists, its extensions but the sections (written from the model).
+	private async keptPresentation(
+		main: string,
+		sourceMain: string | undefined,
+		ids: ReadonlyMap<SlideRef, number>
+	): Promise<KeptPresentation> {
+		const { document, copier } = await this.copier(main, sourceMain)
+
+		if (document === undefined || copier === undefined) return NOTHING_KEPT
+
+		const r = partReader(document)
+		const root = document.documentElement()
+		const copied = (local: string): string => {
+			const node = r.child(root, G.P, local)
+
+			return node < 0 ? "" : copier.copy(node)
+		}
+		const renumbered = this.deck.slides.some(ref => this.sourceSlideId(ref) !== ids.get(ref))
+
+		return {
+			attributes: copier.attributes(root, name => PRESENTATION_ATTRIBUTES.has(name)),
+			smartTags: copied("smartTags"),
+			afterShows: ["photoAlbum", "custDataLst", "kinsoku"].map(copied).join(""),
+			extensions: r
+				.children(r.child(root, G.P, "extLst"), G.P, "ext")
+				.filter(
+					ext =>
+						r.attr(ext, "uri") !== SECTIONS_EXT &&
+						// One that names slides by an id they no longer have would name others.
+						!(renumbered && /\bsldId/u.test(decodeUtf8(document.bytes, document.start(ext), document.end(ext))))
+				)
+				.map(ext => copier.copy(ext))
+				.join("")
+		}
+	}
+
 	private async presentationXml(
 		masterIds: readonly string[],
 		notesMasterId: string,
 		handoutId: string,
 		slideIds: readonly string[],
+		ids: ReadonlyMap<SlideRef, number>,
+		kept: KeptPresentation,
 		rels: Awaited<ReturnType<PackageWriter["loadRelationships"]>>
 	): Promise<string> {
 		const deck = this.deck
@@ -1327,7 +1520,6 @@ class Fresh {
 		const size = `<p:sldSz${attr("cx", sized.cx)}${attr("cy", sized.cy)}${attr("type", this.extras.size === undefined ? deck.size.type : undefined)}/>`
 		const notesSize = `<p:notesSz${attr("cx", deck.notesSize.cx)}${attr("cy", deck.notesSize.cy)}/>`
 		const fonts = await this.embeddedFonts(rels)
-		const idOf = new Map(deck.slides.map((ref, index) => [ref, MIN_SLIDE_ID + index]))
 		const rIdOf = (ref: SlideRef): string | undefined => {
 			const part = this.nodeParts.get(ref)
 
@@ -1352,22 +1544,26 @@ class Fresh {
 			.map(
 				section =>
 					`<p14:section${attr("name", section.name)}${attr("id", section.id)}><p14:sldIdLst>${section.slides
-						.flatMap(ref => (idOf.has(ref) ? [`<p14:sldId id="${String(idOf.get(ref))}"/>`] : []))
+						.flatMap(ref => (ids.has(ref) ? [`<p14:sldId id="${String(ids.get(ref))}"/>`] : []))
 						.join("")}</p14:sldIdLst></p14:section>`
 			)
 			.join("")
 
 		if (!Array.isArray(defaults)) throw new PresentationError((defaults as Refused).reason, (defaults as Refused).detail)
 
-		return (
-			`<p:presentation${ROOT_NAMESPACES}${deck.firstSlideNumber === 1 ? "" : attr("firstSlideNum", deck.firstSlideNumber)}>` +
-			`<p:sldMasterIdLst>${masterIds.join("")}</p:sldMasterIdLst>${notesMasterId}${handoutId}` +
-			(slideIds.length === 0 ? "" : `<p:sldIdLst>${slideIds.join("")}</p:sldIdLst>`) +
-			`${size}${notesSize}${fonts}${shows === "" ? "" : `<p:custShowLst>${shows}</p:custShowLst>`}` +
-			assemble(defaults as readonly EmitPiece[], undefined) +
+		const extensions =
 			(sections === ""
 				? ""
-				: `<p:extLst><p:ext uri="${SECTIONS_EXT}"><p14:sectionLst xmlns:p14="${P14}">${sections}</p14:sectionLst></p:ext></p:extLst>`) +
+				: `<p:ext uri="${SECTIONS_EXT}"><p14:sectionLst xmlns:p14="${P14}">${sections}</p14:sectionLst></p:ext>`) + kept.extensions
+
+		// CT_Presentation order (§19.2.1.26); p:modifyVerifier is never written (the copy is not write-reserved).
+		return (
+			`<p:presentation${ROOT_NAMESPACES}${kept.attributes}${deck.firstSlideNumber === 1 ? "" : attr("firstSlideNum", deck.firstSlideNumber)}>` +
+			`<p:sldMasterIdLst>${masterIds.join("")}</p:sldMasterIdLst>${notesMasterId}${handoutId}` +
+			(slideIds.length === 0 ? "" : `<p:sldIdLst>${slideIds.join("")}</p:sldIdLst>`) +
+			`${size}${notesSize}${kept.smartTags}${fonts}${shows === "" ? "" : `<p:custShowLst>${shows}</p:custShowLst>`}${kept.afterShows}` +
+			assemble(defaults as readonly EmitPiece[], undefined) +
+			(extensions === "" ? "" : `<p:extLst>${extensions}</p:extLst>`) +
 			"</p:presentation>"
 		)
 	}

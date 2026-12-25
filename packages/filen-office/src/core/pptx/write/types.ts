@@ -109,13 +109,15 @@ export interface PptxEmitFamily {
 
 // The source a save copies from: the archive over the base ByteSource and its package.
 // What the writer needs of the open deck's part map (PptxParts has it): a node's part ("/ppt/slides/slide3.xml"),
-// the node a part is, and the base source's generation.
+// the node a part is, a slide's id in the source, and the base source's generation.
 export interface PptxPartIndex {
 	partOf(ref: SlideRef): string | undefined
 	refOf(part: string): SlideRef | undefined
-	readonly epoch: number
-	// The p:sldId/@id a slide has (PptxParts.heldSlideId): one written into a new part keeps it.
+	// p:sldId/@id of a slide.
+	slideId?(ref: SlideRef): number | undefined
+	// The one it has or was given (PptxParts.heldSlideId): a slide written into a new part keeps it.
 	heldSlideId?(ref: SlideRef): number | undefined
+	readonly epoch: number
 	// Ids given to slides before a save lists them (PptxParts.assignSlideId).
 	readonly assignedSlideIds?: ReadonlyMap<SlideRef, number>
 	// The ids a save lists the slides under (PptxParts.noteWrittenSlideIds), for its rebase.
