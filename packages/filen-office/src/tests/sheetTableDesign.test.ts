@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { builtInTableStyle, tableExpansion, type SheetTableLayout } from "../core/sheet/tables"
 import { columnReference } from "../core/xlsx/edit/tables"
 import type { SheetCommand, SheetCommandResult, SheetOpened, SheetRange, SheetRenderStyle, SheetStyleAppend } from "../core/sheet/protocol"
@@ -983,6 +983,33 @@ describe("AutoExpansion", () => {
 		expect(await first).toBe(true)
 		expect(await second).toBe(true)
 		expect(range()).toEqual({ startRow: 0, startCol: 0, endRow: 5, endCol: 1 })
+		opened.session.close()
+	})
+
+	it.each([
+		["straight after it", false],
+		["while it is checked", true]
+	])("does not grow it by an entry undone %s, which stays to redo", async (_when, hooked) => {
+		const { opened, model, range, type } = await grid(fixture())
+		const sent = vi.spyOn(opened.session, "command")
+
+		if (hooked) model.setEntryHooks([() => new Promise(resolve => setTimeout(() => resolve("commit"), 0))])
+
+		const typed = type(4, 0, "4")
+		const undone = model.undo()
+
+		expect(await typed).toBe(true)
+		ok(await undone)
+		await model.answered()
+
+		expect(sent.mock.calls.map(([command]) => command.type)).toEqual(["cells.set"])
+		expect(range()).toEqual({ startRow: 0, startCol: 0, endRow: 3, endCol: 1 })
+		expect([...(await texts(opened)).keys()].filter(key => key.startsWith("4,"))).toEqual([])
+		expect(model.getSnapshot().state).toMatchObject({ canUndo: false, canRedo: true, dirty: false })
+
+		// A later entry grows it again.
+		expect(await type(4, 0, "5")).toBe(true)
+		expect(range()).toEqual({ startRow: 0, startCol: 0, endRow: 4, endCol: 1 })
 		opened.session.close()
 	})
 

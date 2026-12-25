@@ -132,6 +132,7 @@ export class RowFitter {
 	private readonly before = new Map<number, Map<number, string>>()
 	private readonly rewrapped = new Map<SheetId, Set<number>>()
 	private scheduled = false
+	private held = 0
 
 	constructor(model: SheetGridModel) {
 		this.model = model
@@ -216,6 +217,24 @@ export class RowFitter {
 		}
 	}
 
+	// An undo, a redo or a group's rollback goes out: a fit sent before its answer would be made after it, and end what
+	// can be redone.
+	hold(): void {
+		this.held++
+	}
+
+	// `restored`: everything is as it was (a group rolled back), the heights with it.
+	release(restored = false): void {
+		this.held--
+
+		if (restored) {
+			this.before.clear()
+			this.rewrapped.clear()
+		}
+
+		this.schedule()
+	}
+
 	private schedule(): void {
 		if (this.scheduled || (this.before.size === 0 && this.rewrapped.size === 0)) return
 
@@ -228,10 +247,20 @@ export class RowFitter {
 	}
 
 	private run(): void {
+		if (this.held > 0) return
+
 		const measurer = this.measure?.measurer() ?? null
 		const snapshot = this.model.getSnapshot()
 
-		if (measurer === null || this.measure === null || snapshot.readOnly || snapshot.writability.state === "viewOnly") {
+		// While steps can be redone the changes came from the history, which holds the heights that go with them; a fit
+		// would be a new step, and end the redo.
+		if (
+			measurer === null ||
+			this.measure === null ||
+			snapshot.readOnly ||
+			snapshot.writability.state === "viewOnly" ||
+			snapshot.state.canRedo
+		) {
 			this.before.clear()
 			this.rewrapped.clear()
 

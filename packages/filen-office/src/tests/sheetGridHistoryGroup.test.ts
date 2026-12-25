@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { inThreadSheetHost } from "../dom/sheet/host"
-import type { SheetEditApi } from "../core/sheet/protocol"
+import type { SheetCommand, SheetEditApi } from "../core/sheet/protocol"
 import { SheetGridModel, type SheetGridShift } from "../react/sheet/model"
 import { entryText } from "../react/sheet/tiles"
 import { IMMEDIATE, cells } from "./sheetSessionFixtures"
@@ -144,5 +144,61 @@ describe("sheet grid model history groups", () => {
 
 		expect(refused.ok).toBe(false)
 		expect(model.getSnapshot().state.canUndo).toBe(false)
+	})
+})
+
+describe("the size layer's shifts beside the session's steps", () => {
+	const INSERT = { type: "insert", axis: "cols", at: 0, count: 1 } as const
+
+	async function inserted() {
+		const opened = await textModel()
+
+		await opened.model.command({ sheet: opened.sheet, ...INSERT, type: "axis.insert" })
+
+		return opened
+	}
+
+	it("stay in step when undo or redo is asked for with nothing left to take", async () => {
+		const undone = await inserted()
+
+		await undone.model.undo()
+		await undone.model.undo()
+		await undone.model.redo()
+		expect(undone.follows.map(shift => shift.revert)).toEqual([false, true, false])
+
+		const redone = await inserted()
+
+		await redone.model.redo()
+		await redone.model.undo()
+		expect(redone.follows.map(shift => shift.revert)).toEqual([false, true])
+	})
+
+	it("stay in step past a text file's view commands, which leave no step", async () => {
+		const views = [
+			{ type: "view.freeze", rows: 1, cols: 0 },
+			{ type: "view.split", x: 100, y: 0 },
+			{ type: "view.show", gridLines: false }
+		] as const
+
+		for (const view of views) {
+			const undone = await inserted()
+
+			expect((await undone.model.command({ ...view, sheet: undone.sheet } as SheetCommand)).ok).toBe(true)
+			await undone.model.undo()
+			expect([view.type, undone.follows]).toEqual([
+				view.type,
+				[
+					{ ...INSERT, revert: false },
+					{ ...INSERT, revert: true }
+				]
+			])
+
+			const redone = await inserted()
+
+			await redone.model.undo()
+			await redone.model.command({ ...view, sheet: redone.sheet } as SheetCommand)
+			await redone.model.redo()
+			expect([view.type, redone.follows.map(shift => shift.revert)]).toEqual([view.type, [false, true, false]])
+		}
 	})
 })

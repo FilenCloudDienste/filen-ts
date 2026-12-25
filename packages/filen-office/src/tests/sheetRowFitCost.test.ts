@@ -67,7 +67,7 @@ function fakeModel(tiles: GridTile[], merges: readonly SheetRange[] = []) {
 		layout: () => ({ merges: [] }),
 		axes: () => ({ cols: { size: () => 64 }, rows: { size: () => 20 }, scale: 1 }),
 		merges: () => merges,
-		getSnapshot: () => ({ readOnly: false, writability: { state: "writable" } }),
+		getSnapshot: () => ({ readOnly: false, writability: { state: "writable" }, state: { canRedo: false } }),
 		command
 	} as unknown as SheetGridModel
 

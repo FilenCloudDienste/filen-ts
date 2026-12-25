@@ -57,25 +57,6 @@ export function moveTarget(sheets: readonly SheetSummary[], sheet: SheetId, dire
 	return null
 }
 
-// The visible sheet shown once `sheet` is hidden or gone: the next one, else the one before.
-export function nextShown(sheets: readonly SheetSummary[], sheet: SheetId): SheetId | null {
-	const index = sheets.findIndex(entry => entry.id === sheet)
-
-	for (let k = index + 1; k < sheets.length; k++) {
-		if (sheets[k]?.state === "visible") {
-			return sheets[k]?.id ?? null
-		}
-	}
-
-	for (let k = index - 1; k >= 0; k--) {
-		if (sheets[k]?.state === "visible") {
-			return sheets[k]?.id ?? null
-		}
-	}
-
-	return null
-}
-
 // A sheet a command added: the one in `after` that `before` lacks.
 export function addedSheet(before: readonly SheetSummary[], after: readonly SheetSummary[] | undefined): SheetId | null {
 	if (after === undefined) {

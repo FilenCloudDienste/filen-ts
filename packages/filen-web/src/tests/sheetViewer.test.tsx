@@ -502,6 +502,78 @@ describe("the spreadsheet viewer", () => {
 		expect(await cellOf(snapshot.bytes, "xlsx", 2, 1)).toMatchObject({ text: "12" })
 	}, 30_000)
 
+	it("counts an entry still being checked as unsaved, and holds it in a save asked for meanwhile", async () => {
+		sheetBytes.current = await budget()
+
+		const host = hosts.current
+
+		if (host === null) throw new Error("no sheet host")
+
+		const open = host.open.bind(host)
+		let answer = (): void => undefined
+		const checked = new Promise<void>(resolve => {
+			answer = resolve
+		})
+
+		// The check of an entry waits, as one behind a long recalculation does.
+		vi.spyOn(host, "open").mockImplementation(async (...args) => {
+			const result = await open(...args)
+
+			if (result.kind === "opened") {
+				const { session } = result
+				const query = session.query.bind(session)
+
+				vi.spyOn(session, "query").mockImplementation(async (...asked) => {
+					if (asked[0] === "validation.check") await checked
+
+					return await query(...asked)
+				})
+			}
+
+			return result
+		})
+
+		const saveRef = { current: null as ((options?: { readonly auto: boolean }) => Promise<SpreadsheetSnapshot>) | null }
+		const dirty = vi.fn()
+		const onAutosave = vi.fn(() => true)
+
+		render(
+			<SheetViewer
+				item={file("b.xlsx")}
+				documentKey="k-pending"
+				alt="b.xlsx"
+				editable
+				saveRef={saveRef}
+				onAutosave={onAutosave}
+				onDirtyChange={dirty}
+			/>
+		)
+		await screen.findByRole("textbox", { name: preview.previewSpreadsheetCellContents })
+		dirty.mockClear()
+		await enter("B2", "500")
+		await act(() => new Promise(resolve => setTimeout(resolve, 50)))
+		// Unsaved from the first keystroke on, not clean between the entry's end and its answer.
+		expect(dirty.mock.calls).toEqual([[true]])
+		expect(autosave.input?.dirty).toBe(false)
+		expect(autosave.input?.onAutosave?.()).toBe(false)
+		expect(onAutosave).not.toHaveBeenCalled()
+		await expect(act(() => saveRef.current?.({ auto: true }) ?? Promise.resolve(null))).rejects.toMatchObject({
+			name: "SaveRefusedError",
+			silent: true
+		})
+
+		const snapshot = await act(async () => {
+			const saving = saveRef.current?.() ?? Promise.reject(new Error("no save"))
+
+			answer()
+
+			return await saving
+		})
+
+		expect(await cellOf(snapshot.bytes, "xlsx", 1, 1)).toMatchObject({ text: "500" })
+		expect(dirty.mock.calls).toEqual([[true]])
+	}, 30_000)
+
 	it("keeps F6 in a dialog of the view, whose keys bubble to it through React", async () => {
 		sheetBytes.current = await budget()
 		render(

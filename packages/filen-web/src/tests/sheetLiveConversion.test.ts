@@ -141,19 +141,33 @@ describe("liveConversion", () => {
 	})
 })
 
+// A grid whose open entry is kept or not, whose entries being checked were sent or not, and the entry open after.
+function entries(kept: boolean, sent: boolean, editing: { invalid: boolean } | null = null) {
+	return {
+		commitEditing: () => Promise.resolve(kept),
+		entriesSent: () => Promise.resolve(sent),
+		getSnapshot: () => ({ editing })
+	}
+}
+
 describe("commitForExport", () => {
 	it("commits the open entry and goes on", async () => {
 		const say = vi.fn()
 
-		expect(await commitForExport({ commitEditing: () => Promise.resolve(true), getSnapshot: () => ({ editing: null }) }, say)).toBe(
-			true
-		)
+		expect(await commitForExport(entries(true, true), say)).toBe(true)
+		expect(say).not.toHaveBeenCalled()
+	})
+
+	it("waits for the entries still being checked, and stops when one was dropped", async () => {
+		const say = vi.fn()
+
+		expect(await commitForExport(entries(true, false), say)).toBe(false)
 		expect(say).not.toHaveBeenCalled()
 	})
 
 	it("says why an entry the sheet reopened as a malformed formula stops the export", async () => {
 		const say = vi.fn()
-		const model = { commitEditing: () => Promise.resolve(false), getSnapshot: () => ({ editing: { invalid: true } }) }
+		const model = entries(false, true, { invalid: true })
 
 		expect(await commitForExport(model, say)).toBe(false)
 		expect(say).toHaveBeenCalledOnce()
@@ -161,7 +175,7 @@ describe("commitForExport", () => {
 
 	it("adds nothing where the sheet already told why (its refusal toast, the validation alert)", async () => {
 		const say = vi.fn()
-		const model = { commitEditing: () => Promise.resolve(false), getSnapshot: () => ({ editing: null }) }
+		const model = entries(false, true)
 
 		expect(await commitForExport(model, say)).toBe(false)
 		expect(say).not.toHaveBeenCalled()

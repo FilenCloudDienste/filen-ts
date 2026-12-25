@@ -137,6 +137,7 @@ export function useSheetPrint({
 			: () => {
 					void model
 						.commitEditing(null)
+						.then(done => done && model.entriesSent())
 						.then(done => (done ? sheetSettings(model, kind, sheet) : undefined))
 						.then(
 							active => {

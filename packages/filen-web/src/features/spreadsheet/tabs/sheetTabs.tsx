@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next"
 import { CheckIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
 import { cn } from "@filen/shared"
 import { newSheetName, type SheetCommand, type SheetId, type SheetSummary } from "@filen/office/core/sheet"
-import type { SheetGridModel } from "@filen/office/react/sheet"
+import { nextShown, type SheetGridModel } from "@filen/office/react/sheet"
 import { toast } from "sonner"
 import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
 import { Button } from "@/components/ui/button"
@@ -42,7 +42,6 @@ import {
 	dropCommand,
 	dropPoint,
 	moveTarget,
-	nextShown,
 	sameDrop,
 	type TabDrop
 } from "@/features/spreadsheet/tabs/sheetTabs.logic"
@@ -221,7 +220,8 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 		setUnhiding(true)
 	}
 
-	function hide(sheet: SheetId): void {
+	// The sheet on show is left first: an entry that cannot be committed keeps it, and it is not hidden from under it.
+	async function hide(sheet: SheetId): Promise<void> {
 		const next = nextShown(sheets, sheet)
 
 		if (next === null) {
@@ -229,7 +229,11 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 		}
 
 		if (sheet === grid.sheet) {
-			select(next)
+			await model.showSheet(next)
+
+			if (model.getSnapshot().sheet === sheet) {
+				return
+			}
 		}
 
 		run({ type: "sheet.state", sheet, state: "hidden" })
@@ -269,7 +273,7 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 				if (structureAllowed()) moveBy(grid.sheet, 1)
 				break
 			case "hide":
-				if (structureAllowed() && moreThanOneShown()) hide(grid.sheet)
+				if (structureAllowed() && moreThanOneShown()) void hide(grid.sheet)
 				break
 			case "unhide":
 				if (structureAllowed() && hidden.length > 0) startUnhide()
@@ -352,7 +356,7 @@ export function SheetTabs({ model, canEdit, run }: { model: SheetGridModel; canE
 				<Item
 					disabled={!structure || shown.length < 2}
 					onClick={() => {
-						hide(sheet)
+						void hide(sheet)
 					}}
 				>
 					{t("previewSheetHide")}

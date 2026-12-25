@@ -2,7 +2,7 @@
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { SHEET_MAX_ROWS, TILE_COLS, TILE_ROWS, tileKey, type SheetSessionApi } from "../core/sheet/protocol"
+import { SHEET_MAX_ROWS, TILE_COLS, TILE_ROWS, tileKey, type SheetCommand, type SheetSessionApi } from "../core/sheet/protocol"
 import { SheetSessionClosedError } from "../dom/sheet/client"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { autofitSizes } from "../react/sheet/autofit"
@@ -287,5 +287,210 @@ describe("rows fitted to wrapped text", () => {
 		await settle()
 
 		expect(command.mock.calls.some(([sent]) => sent.type === "axis.fit")).toBe(true)
+	})
+})
+
+// A cell's input as the session holds it.
+async function inputAt(model: SheetGridModel, row: number, col: number): Promise<string> {
+	return (await sessionOf(model).query("cell", { sheet: model.getSnapshot().sheet, row, col })).input
+}
+
+function typed(row: number, col: number, input: string) {
+	return { type: "cells.set", sheet: 0, cells: { rows: Uint32Array.of(row), cols: Uint16Array.of(col), inputs: [input] } } as const
+}
+
+describe("rows fitted to wrapped text through undo and redo", () => {
+	it("keep every step to redo, and fit nothing on the way", async () => {
+		const model = await mount()
+		const sheet = model.getSnapshot().sheet
+
+		await model.command({ type: "format.apply", sheet, ranges: cell(0), patch: { wrap: true } })
+		await settle()
+		expect(height(model, 0)).toBe(56)
+		// Beside the wrapped text, and away from it.
+		await model.command({ ...typed(0, 1, "99"), sheet })
+		await settle()
+		await model.command({ ...typed(6, 1, "last"), sheet })
+		await settle()
+
+		const command = vi.spyOn(sessionOf(model), "command")
+		let steps = 0
+
+		for (; model.getSnapshot().state.canUndo && steps < 20; steps++) {
+			await model.undo()
+			await settle()
+		}
+
+		expect([height(model, 0), await inputAt(model, 6, 1), model.getSnapshot().state.dirty]).toEqual([20, "", false])
+
+		for (; model.getSnapshot().state.canRedo && steps > 0; steps--) {
+			await model.redo()
+			await settle()
+		}
+
+		expect(steps).toBe(0)
+		expect([height(model, 0), await inputAt(model, 0, 1), await inputAt(model, 6, 1)]).toEqual([56, "99", "last"])
+		expect(command).not.toHaveBeenCalled()
+	})
+
+	it("get a file's saved height back, with nothing left unsaved", async () => {
+		const model = await mount(
+			'<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1" ht="45"><c r="A1" t="inlineStr" s="2"><is>' +
+				"<t>wrapped words of text</t></is></c></row></sheetData>"
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.command({ ...typed(0, 0, "wrapped words of texts"), sheet })
+		await settle()
+		// Fitted: no longer as the file saved it.
+		expect(height(model, 0)).not.toBe(60)
+
+		await model.undo()
+		await settle()
+		await model.undo()
+		await settle()
+
+		expect(height(model, 0)).toBe(60)
+		expect(model.getSnapshot().state).toMatchObject({ dirty: false, canUndo: false, canRedo: true })
+	})
+
+	it("fit nothing after an undo sent before the edit's own fit, and fit once the edit is redone", async () => {
+		const model = await mount()
+		const sheet = model.getSnapshot().sheet
+		const session = sessionOf(model)
+		const undo = session.undo.bind(session)
+
+		// An undo that takes its time, as a workbook that recalculates makes it: the edit's fit falls due meanwhile.
+		vi.spyOn(session, "undo").mockImplementation(async () => {
+			const result = await undo()
+
+			await new Promise(resolve => setTimeout(resolve, 20))
+
+			return result
+		})
+
+		const command = vi.spyOn(session, "command")
+		const wrapped = model.command({ type: "format.apply", sheet, ranges: cell(0), patch: { wrap: true } })
+
+		await act(() => Promise.all([wrapped, model.undo()]))
+		await settle()
+
+		expect(command).toHaveBeenCalledTimes(1)
+		expect(model.getSnapshot().state).toMatchObject({ dirty: false, canRedo: true })
+
+		await model.redo()
+		await settle()
+		expect(height(model, 0)).toBe(56)
+	})
+
+	it("fit an edit ahead of the entry checked meanwhile, whose undo keeps its redo", async () => {
+		// Undone before the edit is answered, or once its fit fell due.
+		for (const early of [true, false]) {
+			const model = await mount()
+			const sheet = model.getSnapshot().sheet
+			const session = sessionOf(model)
+			const command = session.command.bind(session)
+			const undo = session.undo.bind(session)
+			const sent: string[] = []
+			let pass: () => void = () => undefined
+			const checked = new Promise<"commit">(resolve => {
+				pass = () => resolve("commit")
+			})
+
+			vi.spyOn(session, "command").mockImplementation(async asked => {
+				sent.push(asked.type)
+
+				// Answered after the user went on.
+				if (asked.type === "format.apply") await new Promise(resolve => setTimeout(resolve, 5))
+
+				return command(asked)
+			})
+			vi.spyOn(session, "undo").mockImplementation(() => {
+				sent.push("undo")
+
+				return undo()
+			})
+			// An alert open over the entry.
+			model.setEntryHooks([() => checked])
+
+			const wrapped = model.command({ type: "format.apply", sheet, ranges: cell(0), patch: { wrap: true } })
+
+			act(() => {
+				model.select({
+					active: { row: 8, col: 1 },
+					anchor: { row: 8, col: 1 },
+					focus: { row: 8, col: 1 },
+					ranges: [{ startRow: 8, startCol: 1, endRow: 8, endCol: 1 }]
+				})
+				model.startEditing("typo", "enter")
+			})
+
+			const entry = model.commitEditing(null)
+			let undone = early ? model.undo() : null
+
+			await act(() => wrapped)
+			await settle()
+			undone ??= model.undo()
+			pass()
+			await act(() => Promise.all([entry, undone]))
+			await settle()
+
+			expect(sent).toEqual(["format.apply", "axis.fit", "cells.set", "undo"])
+			expect([height(model, 0), await inputAt(model, 8, 1), model.getSnapshot().state.canRedo]).toEqual([56, "", true])
+		}
+	})
+
+	it("fit nothing after a group is rolled back", async () => {
+		const model = await mount(
+			'<sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1" ht="45"><c r="A1" t="inlineStr" s="2"><is>' +
+				"<t>wrapped words of text</t></is></c></row></sheetData>"
+		)
+		const sheet = model.getSnapshot().sheet
+
+		await model.group("begin")
+		await model.command({ ...typed(0, 0, "wrapped words of texts"), sheet })
+		await model.group("rollback")
+		await settle()
+
+		expect(height(model, 0)).toBe(60)
+		expect(model.getSnapshot().state).toMatchObject({ dirty: false, canUndo: false })
+	})
+})
+
+describe("a copy whose paste grows a row", () => {
+	it("keeps its border, and a cut pasted as values still waits", async () => {
+		const model = await mount()
+		const sheet = model.getSnapshot().sheet
+
+		await model.command({ type: "format.apply", sheet, ranges: cell(4), patch: { wrap: true } })
+		await settle()
+
+		for (const cut of [false, true]) {
+			const copied = await sessionOf(model).query("copy", { sheet, range: { startRow: 4, startCol: 0, endRow: 4, endCol: 0 }, cut })
+
+			if (!("clip" in copied)) throw new Error("not copied")
+
+			const changed = vi.fn()
+
+			model.setClip({ id: copied.clip, sheet, range: { startRow: 4, startCol: 0, endRow: 4, endCol: 0 }, cut })
+
+			const detach = model.onClip(changed)
+			const before = height(model, 0)
+
+			await model.command({
+				type: "clipboard.paste",
+				sheet,
+				at: { row: 0, col: 0 },
+				clip: copied.clip,
+				...(cut ? { values: true } : { special: { paste: "formats", operation: "none", skipBlanks: false, transpose: false } })
+			} as SheetCommand)
+			await settle()
+
+			// The fit went through: the row changed its height.
+			expect(height(model, 0)).not.toBe(before)
+			expect([model.clipMark()?.id, model.clipId()]).toEqual([copied.clip, copied.clip])
+			expect(changed).not.toHaveBeenCalled()
+			detach()
+		}
 	})
 })

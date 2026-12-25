@@ -80,7 +80,7 @@ async function openChartData(
 function edited(model: SheetGridModel): boolean {
 	const snapshot = model.getSnapshot()
 
-	return snapshot.state.dirty || (snapshot.editing !== null && editingChanged(snapshot.editing))
+	return snapshot.state.dirty || snapshot.unsettled || (snapshot.editing !== null && editingChanged(snapshot.editing))
 }
 
 function ChartDataGrid({ model }: { model: SheetGridModel }) {

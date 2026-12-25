@@ -3,7 +3,7 @@
 import { webcrypto } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import type { SheetCommand } from "@filen/office/core/sheet"
+import { SHEET_MAX_CELL_TEXT, type SheetCommand } from "@filen/office/core/sheet"
 import type { SheetGridModel } from "@filen/office/react/sheet"
 import { label, openGrid, workbook } from "@/tests/sheetMenusFixtures"
 import { GridHarness } from "@/tests/sheetMenusHarness"
@@ -441,6 +441,27 @@ describe("the sheet tabs while an entry is open", () => {
 		})
 		expect(model.getSnapshot().editing).toBeNull()
 		expect((await model.session.query("cell", { sheet: one ?? 0, row: 0, col: 0 })).input).toBe("typed")
+	})
+	it("hides no sheet whose entry cannot be committed, the entry open again on it", async () => {
+		const model = await opened()
+		const long = "x".repeat(SHEET_MAX_CELL_TEXT + 1)
+		const refused = vi.fn()
+
+		show(model)
+		model.setRefusalHandler(refused)
+		act(() => {
+			model.startEditing(long, "enter")
+		})
+		tabMenu("One")
+		await choose("previewSheetHide")
+		await waitFor(() => {
+			expect(refused).toHaveBeenCalledTimes(1)
+		})
+		await act(() => model.answered())
+
+		expect(names(model)).toEqual(["One", "Two", "Three"])
+		expect(model.getSnapshot().sheet).toBe(sheetId(model, "One"))
+		expect(model.getSnapshot().editing?.text).toBe(long)
 	})
 })
 

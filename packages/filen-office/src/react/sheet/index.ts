@@ -48,6 +48,7 @@ export {
 	editingChanged,
 	EXTRA_COLS,
 	EXTRA_ROWS,
+	nextShown,
 	SheetGridModel,
 	structureEditable,
 	type GridActiveCell,

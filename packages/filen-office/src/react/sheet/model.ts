@@ -36,6 +36,7 @@ import {
 } from "../../core/sheet/protocol"
 import { tableExpansion } from "../../core/sheet/tables"
 import { createGridAxis, type GridAxis } from "./axis"
+import { blankLocked } from "./blankLock"
 import { checkEntry, type SheetEntryHook } from "./layers"
 import { RowFitter, type TextMeasure } from "./rowFit"
 import { axisMove, cellSelection, fromSelectionState, mergeRanges, singleCell, type GridPoint, type GridSelection } from "./selection"
@@ -114,6 +115,9 @@ export interface SheetGridSnapshot {
 	// Counts the edits, undos and redos made (recalculated results arriving are none): what is drawn over the cells
 	// for the workbook as it stood (tracer arrows) is stale once it moves.
 	readonly edits: number
+	// Edits not answered yet (an entry committed, a command, undo or redo) while state.dirty says nothing is unsaved: what
+	// they change is unsaved too.
+	readonly unsettled: boolean
 	// The app's zoom in percent over the sheet's own (null: the sheet's), set by the app or a zoom gesture.
 	readonly zoom: number | null
 }
@@ -208,6 +212,14 @@ export interface SheetGridModelOptions {
 	readonly info: SheetWorkbookInfo
 }
 
+// What a command goes out with, as it stood when the user asked for it: the sheets it is made on (the one shown and its
+// group) and the selection moves counted.
+interface CommandOrigin {
+	readonly sheet: SheetId
+	readonly group: readonly SheetId[]
+	readonly moves: number
+}
+
 interface InFlight {
 	// A change touched the tile after it was built: it is fetched again.
 	stale: boolean
@@ -274,6 +286,24 @@ export function canEditSnapshot(snapshot: SheetGridSnapshot): boolean {
 	)
 }
 
+// The view commands: a text file's session holds no step to undo for them, a workbook's does.
+const VIEW_COMMANDS: ReadonlySet<string> = new Set(["view.freeze", "view.split", "view.show"])
+
+// Refusals of what an entry holds or where it goes: its text is given back to mend or copy, with the reason told.
+function refusesEntry(refusal: SheetRefusal): boolean {
+	switch (refusal.reason) {
+		case "encoding":
+		case "tableHeader":
+		case "arrayFormula":
+			return true
+		// Of an entry too long, not of too many cells.
+		case "tooLarge":
+			return refusal.detail === "text" || refusal.detail === "formula"
+		default:
+			return false
+	}
+}
+
 const NO_ACTIVE: GridActiveCell = { text: "", input: "", flags: 0, known: false }
 
 function pendingKey(sheet: SheetId, row: number, col: number): string {
@@ -282,6 +312,18 @@ function pendingKey(sheet: SheetId, row: number, col: number): string {
 
 function sameActive(a: GridActiveCell, b: GridActiveCell): boolean {
 	return a.text === b.text && a.input === b.input && a.flags === b.flags && a.known === b.known
+}
+
+// The visible sheet shown once `sheet`, one of `sheets`, is hidden or gone: the next one, else the one before. `after`:
+// the sheets as they are then, when `sheets` are those before it.
+export function nextShown(sheets: readonly SheetSummary[], sheet: SheetId, after: readonly SheetSummary[] = sheets): SheetId | null {
+	const index = sheets.findIndex(entry => entry.id === sheet)
+	const visible = new Set(after.filter(entry => entry.state === "visible").map(entry => entry.id))
+	const next =
+		sheets.slice(index + 1).find(entry => visible.has(entry.id)) ??
+		sheets.slice(0, Math.max(0, index)).findLast(entry => visible.has(entry.id))
+
+	return next?.id ?? null
 }
 
 // A sheet group: the visible worksheets of `ids`, in sheet order; empty under two. A group edits cells, which chart,
@@ -329,6 +371,8 @@ export class SheetGridModel {
 	// leaves it alone.
 	private readonly pendingOwners = new Map<string, number>()
 	private commits = 0
+	// The undos asked for: an entry followed by one grows no table any more.
+	private undos = 0
 	// The table AutoExpansions in flight, run in turn.
 	private expansion: Promise<void> = Promise.resolve()
 	private readonly mergeMemo = new WeakMap<Uint32Array, SheetRange[]>()
@@ -352,8 +396,12 @@ export class SheetGridModel {
 	// row fits: its id, and the steps undone and not redone since (0: it is on top).
 	private lastGroup: { readonly id: number; undone: number } | null = null
 	private groups = 0
-	// The last edit, undo, redo or group call sent; the session answers them in order.
-	private sent: Promise<unknown> = Promise.resolve()
+	// The ended entries, edits, undos, redos and group calls not answered yet, and who waits until there are none.
+	private open = 0
+	private readonly idle: (() => void)[] = []
+	// The ended entries still being checked (null: none): resolves once each was sent or dropped, false when one was
+	// dropped. What the user does after an entry is sent after it.
+	private checking: Promise<boolean> | null = null
 	private intention: Promise<SheetWritability> | null = null
 	private disposed = false
 	// The cell query of the open entry whose start was not known (identity: a later entry asks again).
@@ -403,6 +451,7 @@ export class SheetGridModel {
 			showFormulas: false,
 			group: [],
 			edits: 0,
+			unsettled: false,
 			zoom: null
 		}
 	}
@@ -467,6 +516,8 @@ export class SheetGridModel {
 
 			if (!sameIds(group, next.group)) next.group = group
 		}
+
+		next.unsettled = this.open > 0 && !next.state.dirty
 
 		if (patch.active === undefined) {
 			const active = this.activeCell(next.sheet, next.selection.active)
@@ -993,19 +1044,26 @@ export class SheetGridModel {
 
 	// --- Selection ---
 
-	// Whether sheet protection lets a cell be selected (ECMA-376 Part 1 §18.3.1.85 sheetProtection): no cell when
-	// unlocked cells may not be selected, and no locked one when locked cells may not. A cell is locked unless its
-	// tile entry says otherwise (the default format locks), so one whose tile is not held counts as locked.
-	selectable(sheet: SheetId, point: GridPoint): boolean {
-		const allows = this.layouts.get(sheet)?.protection?.allows
+	// Counts the user's selection moves: one a command's answer brings (a paste's block) is none.
+	selectionMoves(): number {
+		return this.moves
+	}
 
-		if (allows === undefined) return true
+	// Whether sheet protection lets a cell be selected (ECMA-376 Part 1 §18.3.1.85 sheetProtection): no cell when
+	// unlocked cells may not be selected, and no locked one when locked cells may not. A cell without a tile entry takes
+	// its lock from its row, its column or the default format; one whose tile is not held counts as locked.
+	selectable(sheet: SheetId, point: GridPoint): boolean {
+		const layout = this.layouts.get(sheet)
+		const allows = layout?.protection?.allows
+
+		if (layout === undefined || allows === undefined) return true
 		if (!allows.has("selectUnlockedCells")) return false
 		if (allows.has("selectLockedCells")) return true
+		if (!this.tileHeld(sheet, point.row, point.col)) return false
 
 		const found = this.entry(sheet, point.row, point.col)
 
-		return found !== null && ((found.tile.flags[found.entry] ?? 0) & CellFlag.LOCKED) === 0
+		return found === null ? !blankLocked(layout, point.row, point.col) : ((found.tile.flags[found.entry] ?? 0) & CellFlag.LOCKED) === 0
 	}
 
 	// A selection the user made (a key, a click, the name box): its active cell must be selectable, else nothing
@@ -1082,7 +1140,12 @@ export class SheetGridModel {
 
 		const found = this.entry(sheet, point.row, point.col)
 
-		if (found === null) return { text: "", input: "", flags: 0, known: true }
+		if (found === null) {
+			const layout = this.layouts.get(sheet)
+			const locked = layout !== undefined && blankLocked(layout, point.row, point.col)
+
+			return { text: "", input: "", flags: locked ? CellFlag.LOCKED : 0, known: true }
+		}
 
 		const flags = found.tile.flags[found.entry] ?? 0
 		const text = entryText(found.tile, found.entry)
@@ -1180,6 +1243,35 @@ export class SheetGridModel {
 		this.entryHeld = held
 	}
 
+	// Whether an entry that ended is still being checked: it is not in the session yet.
+	entryChecking(): boolean {
+		return this.checking !== null
+	}
+
+	// Resolves once the entries that ended were sent, so a read or a save asked for now holds them; false when one was
+	// dropped by its check.
+	entriesSent(): Promise<boolean> {
+		return this.checking ?? Promise.resolve(true)
+	}
+
+	// The place of an entry that ends now: `ready` resolves once those before it were sent or dropped, and what is asked
+	// for from now on waits for `leave` (called once it was sent or dropped itself).
+	private takeTurn(): { readonly ready: Promise<boolean> | null; readonly leave: (sent: boolean) => void } {
+		const ready = this.checking
+		let leave: (sent: boolean) => void = () => undefined
+		const turn = new Promise<boolean>(resolve => {
+			leave = resolve
+		})
+		const checking = turn.then(async sent => (ready === null || (await ready)) && sent)
+
+		this.checking = checking
+		void checking.then(() => {
+			if (this.checking === checking) this.checking = null
+		})
+
+		return { ready, leave }
+	}
+
 	// Whether an entry editor's blur leaves the entry open.
 	holdsEntry(): boolean {
 		return this.entryHeld
@@ -1274,42 +1366,81 @@ export class SheetGridModel {
 		this.entryHooks = hooks
 	}
 
+	// Opens an ended entry again on its cell, as it was typed and with `selection` as it was. False when another entry or
+	// sheet is shown, or nothing may be edited: it stays ended.
+	private reopen(editing: GridEditing, selection: GridSelection, invalid: boolean): boolean {
+		const { sheet, editing: open, readOnly } = this.snapshot
+
+		if (editing.sheet !== sheet || open !== null || readOnly) return false
+
+		this.select(selection)
+		this.update({ editing: { ...editing, mode: "edit", invalid } })
+
+		return true
+	}
+
+	// A refused entry: a malformed formula is open again, marked; one refused for what it holds or where it goes is open
+	// again and told, and any other is told only.
+	private entryRefused(refusal: SheetRefusal, command: SheetCommand, editing: GridEditing, selection: GridSelection): void {
+		if (refusal.reason === "formula" && this.reopen(editing, selection, true)) return
+		if (refusesEntry(refusal)) this.reopen(editing, selection, false)
+
+		this.onRefusal?.(refusal, command)
+	}
+
+	private entryCell(editing: GridEditing): GridSelection {
+		const layout = this.layouts.get(editing.sheet)
+
+		return cellSelection({ row: editing.row, col: editing.col }, layout === undefined ? [] : this.merges(layout))
+	}
+
 	// An entry the extensions let through (with the text they leave), or what they said instead; the entry is reopened
-	// on its cell for "edit". Resolves at once without hooks.
+	// for "edit", with `selection` (its cell). Resolves at once without hooks.
 	async checkEntry(
-		editing: GridEditing
+		editing: GridEditing,
+		selection?: GridSelection
 	): Promise<{ readonly verdict: "commit"; readonly text: string } | { readonly verdict: "edit" | "discard" }> {
 		if (this.entryHooks.length === 0) return { verdict: "commit", text: editing.text }
 
 		const answer = await checkEntry(this.entryHooks, { sheet: editing.sheet, row: editing.row, col: editing.col, text: editing.text })
 
-		if (
-			answer.verdict === "edit" &&
-			editing.sheet === this.snapshot.sheet &&
-			this.snapshot.editing === null &&
-			!this.snapshot.readOnly
-		) {
-			const layout = this.snapshot.layout
-
-			this.select(cellSelection({ row: editing.row, col: editing.col }, layout === null ? [] : this.merges(layout)))
-			this.update({ editing: { ...editing, mode: "edit" } })
-		}
+		if (answer.verdict === "edit") this.reopen(editing, selection ?? this.entryCell(editing), editing.invalid)
 
 		return answer
 	}
 
 	// Commits the entry and moves the selection to `next` (null: stays; `tabFrom`: by Tab from that cell). The cell
-	// shows what was typed until the session answers. Resolves false when the session refused it, or an extension stopped it (layers.ts entry
-	// hooks); a malformed formula reopens the entry, marked. `array`: entered as one array formula over that range
-	// (Ctrl+Shift+Enter), written even unchanged, as an ordinary formula becomes an array one.
+	// shows what was typed until the session answers. Resolves false when the session refused it, or an extension stopped
+	// it (layers.ts entry hooks); a malformed formula reopens the entry, marked, and one refused for what it holds
+	// (refusesEntry) unmarked. `array`: entered as one array formula over that range (Ctrl+Shift+Enter), written even
+	// unchanged, as an ordinary formula becomes an array one.
 	async commitEditing(next: GridSelection | null, tabFrom?: GridPoint, array?: SheetRange): Promise<boolean> {
 		const editing = this.snapshot.editing
 
 		if (editing === null) return true
 
-		const changed = array !== undefined || editingChanged(editing)
-
 		this.entryQuery = null
+
+		if (array !== undefined || editingChanged(editing)) return this.track(() => this.commitEntry(editing, next, tabFrom, array))
+
+		this.endEntry(editing, next, tabFrom)
+
+		return true
+	}
+
+	private endEntry(editing: GridEditing, next: GridSelection | null, tabFrom?: GridPoint): void {
+		this.update({ editing: null })
+		this.returnTo(editing)
+
+		if (next !== null && editing.sheet === this.snapshot.sheet) this.select(next, tabFrom)
+	}
+
+	private async commitEntry(
+		editing: GridEditing,
+		next: GridSelection | null,
+		tabFrom: GridPoint | undefined,
+		array: SheetRange | undefined
+	): Promise<boolean> {
 		const key = pendingKey(editing.sheet, editing.row, editing.col)
 		const commit = ++this.commits
 		const owns = (): boolean => this.pendingOwners.get(key) === commit
@@ -1320,40 +1451,52 @@ export class SheetGridModel {
 			this.pendingOwners.delete(key)
 		}
 
-		if (changed) {
-			this.pending.set(key, editing.text)
-			this.pendingOwners.set(key, commit)
-		}
+		this.pending.set(key, editing.text)
+		this.pendingOwners.set(key, commit)
 
-		this.update({ editing: null })
-		this.returnTo(editing)
+		const { ready, leave } = this.takeTurn()
+		let sent: Promise<SheetCommandResult> | null = null
+		let command: SheetCommand
+		let text: string
 
-		if (next !== null && editing.sheet === this.snapshot.sheet) this.select(next, tabFrom)
-		if (!changed) return true
+		this.endEntry(editing, next, tabFrom)
 
-		const checked = await this.checkEntry(editing)
-
-		if (checked.verdict !== "commit") {
-			release()
-			this.repaint()
-
-			return false
-		}
-
-		if (checked.text !== editing.text && owns()) this.pending.set(key, checked.text)
-
-		let result: SheetCommandResult
-		const command: SheetCommand =
-			array === undefined
-				? {
-						type: "cells.set",
-						sheet: editing.sheet,
-						cells: { rows: Uint32Array.of(editing.row), cols: Uint16Array.of(editing.col), inputs: [checked.text] }
-					}
-				: { type: "cells.array", sheet: editing.sheet, range: array, entry: checked.text }
+		const origin = this.origin()
+		const undos = this.undos
 
 		try {
-			result = await this.command(command, false)
+			const checked = await this.checkEntry(editing)
+
+			if (ready !== null) await ready
+
+			if (checked.verdict !== "commit") return false
+
+			text = checked.text
+
+			if (text !== editing.text && owns()) this.pending.set(key, text)
+
+			command =
+				array === undefined
+					? {
+							type: "cells.set",
+							sheet: editing.sheet,
+							cells: { rows: Uint32Array.of(editing.row), cols: Uint16Array.of(editing.col), inputs: [text] }
+						}
+					: { type: "cells.array", sheet: editing.sheet, range: array, entry: text }
+			sent = this.command(command, false, true, origin)
+		} finally {
+			leave(sent !== null)
+
+			if (sent === null) {
+				release()
+				this.repaint()
+			}
+		}
+
+		let result: SheetCommandResult
+
+		try {
+			result = await sent
 		} catch {
 			// The session failed (a "failed" event says so): the entry was not kept.
 			release()
@@ -1365,31 +1508,20 @@ export class SheetGridModel {
 		release()
 
 		if (!result.ok) {
-			if (
-				result.refusal.reason === "formula" &&
-				editing.sheet === this.snapshot.sheet &&
-				this.snapshot.editing === null &&
-				!this.snapshot.readOnly
-			) {
-				const layout = this.snapshot.layout
-				const active = { row: editing.row, col: editing.col }
-
-				// An array entry keeps its range selected, so entering it again fills the same block.
-				this.select(
-					array === undefined
-						? cellSelection(active, layout === null ? [] : this.merges(layout))
-						: {
-								active,
-								anchor: { row: array.startRow, col: array.startCol },
-								focus: { row: array.endRow, col: array.endCol },
-								ranges: [array]
-							}
-				)
-				this.update({ editing: { ...editing, mode: "edit", invalid: true } })
-			} else {
-				this.onRefusal?.(result.refusal, command)
-			}
-
+			// An array entry keeps its range selected, so entering it again fills the same block.
+			this.entryRefused(
+				result.refusal,
+				command,
+				editing,
+				array === undefined
+					? this.entryCell(editing)
+					: {
+							active: { row: editing.row, col: editing.col },
+							anchor: { row: array.startRow, col: array.startCol },
+							focus: { row: array.endRow, col: array.endCol },
+							ranges: [array]
+						}
+			)
 			this.repaint()
 
 			return false
@@ -1397,15 +1529,68 @@ export class SheetGridModel {
 
 		this.repaint()
 
-		if (checked.text !== "" && array === undefined) {
-			// One after another: each reads the tables as the one before left them (its answer carries the layout).
-			const expansion = this.expansion.then(() => this.expandTable(editing.sheet, editing.row, editing.col))
+		if (text !== "" && array === undefined) {
+			// One after another: each reads the tables as the one before left them (its answer carries the layout). After
+			// an undo asked for meanwhile, a step more would end its redo, and grow the table over the entry undone.
+			const expansion = this.expansion.then(() =>
+				undos === this.undos ? this.expandTable(editing.sheet, editing.row, editing.col) : undefined
+			)
 
 			this.expansion = expansion
 			await expansion
 		}
 
 		return true
+	}
+
+	// Commits the entry to every cell selected on its sheet (Ctrl+Enter), the selection left as it is; checked and
+	// refused as commitEditing's is, reopened with the same cells selected.
+	async fillEditing(): Promise<boolean> {
+		const editing = this.snapshot.editing
+
+		if (editing === null) return true
+
+		this.entryQuery = null
+
+		return this.track(() => this.fillEntry(editing))
+	}
+
+	private async fillEntry(editing: GridEditing): Promise<boolean> {
+		const { ready, leave } = this.takeTurn()
+		let sent: Promise<SheetCommandResult> | null = null
+		let command: SheetCommand
+
+		this.endEntry(editing, null)
+
+		const origin = this.origin()
+		const selection = this.snapshot.selection
+
+		try {
+			const checked = await this.checkEntry(editing, selection)
+
+			if (ready !== null) await ready
+
+			if (checked.verdict !== "commit") return false
+
+			void this.intent()
+			command = { type: "fill.entry", sheet: editing.sheet, ranges: selection.ranges, entry: checked.text, from: selection.active }
+			sent = this.command(command, false, true, origin)
+		} finally {
+			leave(sent !== null)
+		}
+
+		let result: SheetCommandResult
+
+		try {
+			result = await sent
+		} catch {
+			// The session failed (a "failed" event says so): the entry was not kept.
+			return false
+		}
+
+		if (!result.ok) this.entryRefused(result.refusal, command, editing, selection)
+
+		return result.ok
 	}
 
 	// An entry typed just below or right of a table grows it (Excel's AutoExpansion), as an undo step of its own; one
@@ -1422,7 +1607,7 @@ export class SheetGridModel {
 		if (grow === null) return
 
 		try {
-			await this.command({ type: "table.resize", sheet, row: grow.row, col: grow.col, range: grow.range }, false)
+			await this.command({ type: "table.resize", sheet, row: grow.row, col: grow.col, range: grow.range }, false, true, this.origin())
 		} catch {
 			// The session failed: a "failed" event says so.
 		}
@@ -1477,9 +1662,12 @@ export class SheetGridModel {
 	}
 
 	// After a command that changed the file: a paste of the copy keeps its border, a paste of the cut ends it (its
-	// cells now live where they were pasted, which a paste again copies from), anything else cancels it.
+	// cells now live where they were pasted, which a paste again copies from), anything else cancels it. The row fit an
+	// edit calls for is the grid's own, and the edit already told.
 	private clipAfter(command: SheetCommand): void {
 		const clip = this.clip
+
+		if (command.type === "axis.fit") return
 
 		if (clip === null || !this.clipShown) return
 
@@ -1508,14 +1696,24 @@ export class SheetGridModel {
 	// Opens, commits or rolls back the session's history group (SheetEditApi.group), and applies its change. The steps
 	// made through the grid meanwhile become the group's one step; a rollback brings back what could be redone before.
 	group(action: SheetGroupAction): Promise<SheetGroupResult> {
-		return this.track(this.runGroup(action))
+		return this.track(() => this.runGroup(action))
 	}
 
 	private async runGroup(action: SheetGroupAction): Promise<SheetGroupResult> {
 		const moves = this.moves
-		const result: SheetGroupResult = await (this.edit?.group(action) ?? this.refused())
 
-		this.settle(result, null, moves)
+		if (this.checking !== null) await this.checking
+		if (action === "rollback") this.fitter.hold()
+
+		let result: SheetGroupResult | null = null
+
+		try {
+			result = await (this.edit?.group(action) ?? this.refused())
+			this.settle(result, null, moves)
+		} finally {
+			if (action === "rollback") this.fitter.release(result?.ok === true)
+		}
+
 		this.lastGroup = result.ok && action === "commit" && result.steps > 0 ? { id: ++this.groups, undone: 0 } : null
 
 		if (!result.ok) return result
@@ -1566,54 +1764,89 @@ export class SheetGridModel {
 		else if (possible) this.lastGroup.undone += by
 	}
 
-	private track<T>(call: Promise<T>): Promise<T> {
-		this.sent = call
+	// Runs what sends an edit (or ends an entry) as one not answered yet until it is through.
+	private async track<T>(run: () => Promise<T>): Promise<T> {
+		this.open++
 
-		return call
+		try {
+			const answer = run()
+
+			this.tellUnsettled()
+
+			return await answer
+		} finally {
+			this.open--
+			this.tellUnsettled()
+
+			if (this.open === 0) for (const resolve of this.idle.splice(0)) resolve()
+		}
 	}
 
-	// Resolves once every edit, undo, redo and group call sent, those sent meanwhile included, is answered and applied.
+	private tellUnsettled(): void {
+		const { unsettled, state, active } = this.snapshot
+
+		if (unsettled !== (this.open > 0 && !state.dirty)) this.update({ active }, true)
+	}
+
+	// Resolves once every entry ended and every edit, undo, redo and group call sent, those sent meanwhile included, is
+	// answered and applied.
 	async answered(): Promise<void> {
-		let last: Promise<unknown>
-
-		do {
-			last = this.sent
-			await last.catch(() => undefined)
-		} while (last !== this.sent)
+		while (this.open > 0) await new Promise<void>(resolve => this.idle.push(resolve))
 	}
 
-	// Runs a command and applies its change. `report`: a refusal goes to onRefusal. `follow`: what it selects (a paste its
-	// cells) is selected and shown; without it the selections and the sheet shown stay the user's.
-	command(command: SheetCommand, report = true, follow = true): Promise<SheetCommandResult> {
-		return this.track(this.runCommand(command, report, follow))
+	// Runs a command and applies its change, after the entries that ended before it. `report`: a refusal goes to
+	// onRefusal. `follow`: what it selects (a paste its cells) is selected and shown; without it the selections and the
+	// sheet shown stay the user's. `entry`: what an ended entry itself is written with, as it stood when it ended; it
+	// waits for no other. Nor does a row fit: it belongs to an edit already made, and goes ahead of the entries and undos
+	// that came after.
+	command(command: SheetCommand, report = true, follow = true, entry?: CommandOrigin): Promise<SheetCommandResult> {
+		const entries = entry === undefined && command.type !== "axis.fit" ? this.checking : null
+
+		return this.track(() => this.runCommand(command, report, entry ?? this.origin(follow), entries))
 	}
 
-	private async runCommand(command: SheetCommand, report: boolean, follow: boolean): Promise<SheetCommandResult> {
-		const moves = follow ? this.moves : -1
-		const { group, sheet } = this.snapshot
+	// Without `follow` no count of moves is the one a command went out at.
+	private origin(follow = true): CommandOrigin {
+		const { sheet, group } = this.snapshot
+
+		return { sheet, group, moves: follow ? this.moves : -1 }
+	}
+
+	private async runCommand(
+		command: SheetCommand,
+		report: boolean,
+		{ sheet, group, moves }: CommandOrigin,
+		entries: Promise<boolean> | null
+	): Promise<SheetCommandResult> {
 		// A cell edit of the sheet shown goes to every sheet grouped with it, as one step.
 		const sent: SheetCommand =
 			group.length > 1 && SHEET_GROUP_COMMANDS.has(command.type) && "sheet" in command && command.sheet === sheet
 				? { type: "sheets.group", sheets: [sheet, ...group.filter(id => id !== sheet)], command }
 				: command
+
+		if (entries !== null) await entries
+
 		const result = await (this.edit?.command(sent) ?? this.refused())
 		// Changes before this answer arrived before it: a newer version is this command's step.
 		const before = this.snapshot.state.version
 
-		// An older one: a later change came first, and the command may have made a step. The row fit an undo calls for is
-		// the grid's own, and leaves the group's step undone.
+		// An older one: a later change came first, and the command may have made a step. A row fit is the grid's own, and
+		// leaves an undone group's step undone.
 		if (result.ok && result.change.state.version !== before && !(command.type === "axis.fit" && this.lastGroup?.undone === 1))
 			this.lastGroup = null
 
 		this.settle(result, report ? command : null, moves)
 
-		// A step the session can undo: the size layer's shift is kept beside it.
 		if (result.ok && result.change.state.version > before) {
-			const step: SheetShiftStep | null = command.type === "axis.insert" || command.type === "axis.delete" ? shiftStep(command) : null
+			// A step the session can undo: the size layer's shift is kept beside it.
+			if (!TEXT_KINDS.has(this.kind) || !VIEW_COMMANDS.has(command.type)) {
+				const step: SheetShiftStep | null =
+					command.type === "axis.insert" || command.type === "axis.delete" ? shiftStep(command) : null
 
-			this.shifts.undo.push(step)
-			this.shifts.redo = []
-			this.follow(step, false)
+				this.shifts.undo.push(step)
+				this.shifts.redo = []
+				this.follow(step, false)
+			}
 
 			if (repeatable(command)) this.lastRepeatable = withoutConsent(command)
 
@@ -1645,49 +1878,46 @@ export class SheetGridModel {
 	}
 
 	undo(): Promise<SheetCommandResult> {
-		return this.track(this.runUndo())
-	}
+		this.undos++
 
-	private async runUndo(): Promise<SheetCommandResult> {
-		const moves = this.moves
-		const result = await (this.edit?.undo() ?? this.refused())
-
-		this.stepped(result, 1, this.snapshot.state.canUndo)
-		this.settle(result, "undo", moves)
-
-		if (result.ok) this.cancelClip()
-
-		if (result.ok) {
-			const step = this.shifts.undo.pop() ?? null
-
-			this.shifts.redo.push(step)
-			this.follow(step, true)
-		}
-
-		return result
+		return this.track(() => this.runStep("undo"))
 	}
 
 	redo(): Promise<SheetCommandResult> {
-		return this.track(this.runRedo())
+		return this.track(() => this.runStep("redo"))
 	}
 
-	private async runRedo(): Promise<SheetCommandResult> {
+	private async runStep(which: "undo" | "redo"): Promise<SheetCommandResult> {
 		const moves = this.moves
-		const result = await (this.edit?.redo() ?? this.refused())
+		const undoing = which === "undo"
 
-		this.stepped(result, -1, this.snapshot.state.canRedo)
-		this.settle(result, "redo", moves)
+		if (this.checking !== null) await this.checking
 
-		if (result.ok) this.cancelClip()
+		this.fitter.hold()
 
-		if (result.ok) {
-			const step = this.shifts.redo.pop() ?? null
+		try {
+			const result = await (this.edit?.[which]() ?? this.refused())
+			const { version, canUndo, canRedo } = this.snapshot.state
 
-			this.shifts.undo.push(step)
-			this.follow(step, false)
+			this.stepped(result, undoing ? 1 : -1, undoing ? canUndo : canRedo)
+			this.settle(result, which, moves)
+
+			if (!result.ok) return result
+
+			this.cancelClip()
+
+			// With nothing to undo or redo the session answers with the version it had: no step moves.
+			if (result.change.state.version > version) {
+				const step = (undoing ? this.shifts.undo : this.shifts.redo).pop() ?? null
+
+				;(undoing ? this.shifts.redo : this.shifts.undo).push(step)
+				this.follow(step, undoing)
+			}
+
+			return result
+		} finally {
+			this.fitter.release()
 		}
-
-		return result
 	}
 
 	private follow(step: SheetShiftStep | null, revert: boolean): void {
@@ -1817,14 +2047,21 @@ export class SheetGridModel {
 			this.flushReleases()
 			update.sheets = change.sheets
 
-			if (!ids.has(this.snapshot.sheet)) {
-				const next = change.sheets.find(sheet => sheet.state === "visible") ?? change.sheets[0]
+			const { sheet: shown, sheets } = this.snapshot
+			const wasVisible = sheets.find(sheet => sheet.id === shown)?.state === "visible"
+			const state = change.sheets.find(sheet => sheet.id === shown)?.state
+
+			// The sheet shown is gone, or was hidden by this change; one hidden before was opened on purpose and stays.
+			if (state === undefined || (wasVisible && state !== "visible")) {
+				const next =
+					nextShown(sheets, shown, change.sheets) ??
+					(change.sheets.find(sheet => sheet.state === "visible") ?? change.sheets[0])?.id
 
 				if (next !== undefined) {
-					update.sheet = next.id
+					update.sheet = next
 					update.editing = null
 
-					if (!this.layouts.has(next.id)) this.loadLayout(next.id)
+					if (!this.layouts.has(next)) this.loadLayout(next)
 				}
 			}
 		}

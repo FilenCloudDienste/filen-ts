@@ -284,7 +284,8 @@ export function SheetBody({
 	const alertKey =
 		grid.failed !== null ? "previewSheetFailed" : grid.editing?.invalid === true ? "previewSpreadsheetFormulaInvalid" : null
 	const entryChanged = grid.editing !== null && editingChanged(grid.editing)
-	const dirty = grid.state.dirty || entryChanged
+	// An edit still on its way is as unsaved as one that landed: the session is closed only once asked about.
+	const dirty = grid.state.dirty || entryChanged || grid.unsettled
 	const shown = grid.sheets.find(sheet => sheet.id === grid.sheet)
 	const sheetName = shown?.name ?? ""
 	// The sheets a reader may read (a very hidden sheet is the file's machinery, not content the user sees).
@@ -432,7 +433,9 @@ export function SheetBody({
 		paused: macros.paused,
 		// Read at the moment it fires too: a run or an entry that just started holds it before the view knows.
 		onAutosave:
-			onAutosave === undefined ? undefined : () => (macroRun.paused || model.getSnapshot().editing !== null ? false : onAutosave())
+			onAutosave === undefined
+				? undefined
+				: () => (macroRun.paused || model.getSnapshot().editing !== null || model.entryChecking() ? false : onAutosave())
 	})
 
 	const clipboard = useSheetClipboard({
@@ -468,29 +471,33 @@ export function SheetBody({
 		}
 	}
 
-	// An open entry is committed first (an autosave leaves it open and is refused), and a changed note written (an
-	// autosave leaves it in its card); the session saves after every edit already sent. A protected workbook's save comes
-	// back sealed, and nothing else leaves it.
+	// An open entry is committed first, with those still being checked (an autosave leaves both and is refused), and a
+	// changed note written (an autosave leaves it in its card); the session saves after every edit already sent. A
+	// protected workbook's save comes back sealed, and nothing else leaves it.
 	async function save(options?: { readonly auto: boolean; readonly leaving?: boolean }): Promise<SpreadsheetSnapshot> {
 		const auto = options?.auto === true
 		const leaving = options?.leaving === true
 
 		refuseForMacros(auto)
 
-		// An autosave queued behind a running save meets an entry begun since; it is asked for again once that ends.
-		if (auto && model.getSnapshot().editing !== null) {
+		// An autosave queued behind a running save meets an entry begun since; it is asked for again once that ends. It
+		// waits for no check either: an alert may hold one open.
+		if (auto && (model.getSnapshot().editing !== null || model.entryChecking())) {
 			// Silent: the message is never shown.
 			throw new SaveRefusedError("previewSpreadsheetEditFailed", { silent: true })
 		}
 
 		await model.commitEditing(null)
+		await model.entriesSent()
 
 		const settled = auto ? undefined : annotations.settle?.()
 		const unsent = settled === undefined ? annotations.unsent === true : await settled
 
+		const { state, unsettled } = model.getSnapshot()
+
 		// A comment still being typed (or a note refused) is not in the bytes: with nothing else unsaved there is nothing
 		// new to upload, and a view about to be replaced would drop the text.
-		if (unsent && (leaving || !model.getSnapshot().state.dirty)) {
+		if (unsent && (leaving || !(state.dirty || unsettled))) {
 			if (!auto) {
 				annotations.showUnsent?.()
 			}
@@ -661,7 +668,7 @@ export function SheetBody({
 		onMacroClick: macros.shapeClick
 	})
 	// Form controls: over the objects, under the other features' cards and popovers.
-	const formControls = useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods, onMacroPress: macros.controlPress })
+	const formControls = useSheetFormControls({ grid, gridRef, handle, canEdit, text, ods, bindings, onMacroPress: macros.controlPress })
 	// Features' parts of the view (sheetExtension.ts), in this order: their grid layers, overlays, menu groups,
 	// dialogs and shortcuts (the first to take a pointer press or a shortcut has it). The touch menu is the last
 	// overlay.
@@ -1357,6 +1364,7 @@ export function SheetBody({
 						// an entry stays open, and nothing is saved).
 						void model
 							.commitEditing(null)
+							.then(done => done && model.entriesSent())
 							.then(done => (done ? onSaveAsXlsx() : undefined))
 							.finally(() => {
 								setXlsxSaving(false)

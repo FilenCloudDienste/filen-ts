@@ -158,7 +158,7 @@ describe("the last history group's step", () => {
 		return { model, session, set, fitted }
 	}
 
-	it("stays undone through the grid's own row fit, and not through an edit after it", async () => {
+	it("can be redone after an undo in a row with wrapped text, and is gone after an edit", async () => {
 		const { model, session, set, fitted } = await openWrapped()
 
 		await model.group("begin")
@@ -169,17 +169,14 @@ describe("the last history group's step", () => {
 
 		await model.undo()
 
-		const { version } = model.getSnapshot().state
-
-		expect(await fitted()).toBe(1)
-		// The fit made a step of its own.
-		expect(model.getSnapshot().state.version).toBeGreaterThan(version)
-		expect(model.getSnapshot().state.canRedo).toBe(false)
+		// The undo brought the row's height back: the grid fits nothing, which would end the redo.
+		expect(await fitted()).toBe(0)
+		expect(model.getSnapshot().state.canRedo).toBe(true)
 		expect(model.groupStep()).toEqual({ id: 1, applied: false })
 
-		// Nothing to redo: the group's step never counts as applied again.
 		await model.redo()
-		expect(model.groupStep()).toEqual({ id: 1, applied: false })
+		await fitted()
+		expect(model.groupStep()).toEqual({ id: 1, applied: true })
 
 		await set(3, "later")
 		expect(model.groupStep()).toBeNull()

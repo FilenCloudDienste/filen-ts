@@ -26,6 +26,7 @@ const grid = vi.hoisted(() => ({
 	refuse: null as ((refusal: SheetRefusal) => void) | null,
 	handleEvent: vi.fn<(event: SheetEvent) => void>(),
 	commitEditing: vi.fn<() => Promise<boolean>>(),
+	entriesSent: () => Promise.resolve(true),
 	save: vi.fn<() => Promise<{ ok: boolean; reason?: string; bytes?: Uint8Array }>>(),
 	close: vi.fn<() => void>()
 }))
@@ -51,6 +52,7 @@ vi.mock("@filen/office/react/sheet", async importOriginal => {
 		getSnapshot: snapshot,
 		handleEvent: grid.handleEvent,
 		commitEditing: grid.commitEditing,
+		entriesSent: grid.entriesSent,
 		setRefusalHandler: (handler: typeof grid.refuse) => {
 			grid.refuse = handler
 		}

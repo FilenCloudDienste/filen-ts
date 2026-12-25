@@ -61,15 +61,16 @@ function unlessAborted(answer: LiveAnswer, signal: AbortSignal): LiveAnswer {
 
 interface EntryModel {
 	commitEditing(next: null): Promise<boolean>
+	entriesSent(): Promise<boolean>
 	getSnapshot(): { readonly editing: { readonly invalid?: boolean } | null }
 }
 
-// Commits the cell being typed before an export reads the cells (PDF, CSV, another format). When it cannot be
-// committed the export stops, and the sheet tells why: its refusal toast, the data validation alert, or, for a
-// formula it cannot read (the entry reopened marked, its note only beside the cell contents), `sayInvalid` with the
-// sheet's own entry message.
+// Commits the cell being typed before an export reads the cells (PDF, CSV, another format), with the entries made
+// before it that are still being checked. When one cannot be committed the export stops, and the sheet tells why: its
+// refusal toast, the data validation alert, or, for a formula it cannot read (the entry reopened marked, its note only
+// beside the cell contents), `sayInvalid` with the sheet's own entry message.
 export async function commitForExport(model: EntryModel, sayInvalid: () => void): Promise<boolean> {
-	if (await model.commitEditing(null)) {
+	if ((await model.commitEditing(null)) && (await model.entriesSent())) {
 		return true
 	}
 
