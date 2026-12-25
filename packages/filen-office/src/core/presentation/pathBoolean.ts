@@ -1,7 +1,8 @@
 // Boolean operations on filled regions in integer coordinates (Merge Shapes). Every region's edges are cut where they
 // cross or touch one another, each piece of edge is kept where the coverage wanted differs on its two sides, and the
 // kept pieces are chained into rings with their face on the left: outer rings have a positive signed area, holes a
-// negative one. Exact integer arithmetic for every cut test; only the cut points themselves are rounded.
+// negative one. Cut points are rounded to integers, and an edge passing within half a unit of another's end is taken
+// through that end.
 
 // One closed ring: x y pairs, integers, its closing edge implied.
 export type Ring = readonly number[]
@@ -18,8 +19,10 @@ export const MAX_COORDINATE = 2 ** 25
 
 const KEY_OFFSET = MAX_COORDINATE
 const KEY_STRIDE = 2 ** 26
-// How far beside an edge's midpoint its two sides are sampled.
-const SIDE = 1 / 65536
+// How far beside an edge's midpoint its two sides are sampled: nearer than an edge sharing one of its ends can pass (at
+// least half a unit over that edge's length, for outlines up to 2^20 units), and still told apart from the midpoint in
+// a double at MAX_COORDINATE.
+const SIDE = 1 / 2 ** 22
 
 function pointKey(x: number, y: number): number {
 	return (x + KEY_OFFSET) * KEY_STRIDE + (y + KEY_OFFSET)
@@ -41,8 +44,8 @@ interface Budget {
 }
 
 // The regions' faces as rings, by the label `label` gives each coverage mask (bit r: inside region r); a mask labelled
-// 0 is left out. Undefined for more than MAX_REGIONS regions, a coordinate out of range, past `maxEdges` edges or past
-// `maxWork` units of work.
+// 0 is left out. Undefined for more than MAX_REGIONS regions, a coordinate out of range, past `maxEdges` edges, past
+// `maxWork` units of work or when the cut pieces do not close every face.
 export function regionFaces(
 	regions: readonly Region[],
 	label: (mask: number) => number,
@@ -193,6 +196,7 @@ export function regionFaces(
 	for (const [face, edges] of faces) {
 		const rings = chain(edges)
 
+		if (rings === undefined) return undefined
 		if (rings.length > 0) out.set(face, rings)
 	}
 
@@ -283,8 +287,9 @@ function push(faces: Map<number, number[]>, face: number, ax: number, ay: number
 }
 
 // Rounding a cut point can make a piece cross an edge it did not: cut again until no piece crosses or touches another
-// inside it (one more pass at most, in practice).
-const MAX_PASSES = 4
+// inside it. A pass or two settles most outlines, many nearly coincident ones take a few more; past the cap the pieces
+// are used as they are, and `chain` tells whether they still bound the faces.
+const MAX_PASSES = 20
 
 interface Split {
 	readonly edges: number[]
@@ -386,7 +391,8 @@ function splitEdges(e: readonly number[], budget: Budget): Split | null | undefi
 			const y = list[p + 1] ?? 0
 			const t = at(x, y)
 
-			if (t > 0 && t < 1) points.push({ t, x, y })
+			// Rounding can put a cut level with an end without being that end.
+			if (t >= 0 && t <= 1) points.push({ t, x, y })
 		}
 
 		points.sort((p, q) => p.t - q.t)
@@ -423,48 +429,41 @@ function intersect(e: readonly number[], i: number, j: number, cut: (k: number, 
 	// Which side of each edge's line the other's ends are on.
 	const d1 = rx * (cy - ay) - ry * (cx - ax)
 	const d2 = rx * (dy - ay) - ry * (dx - ax)
-
-	if (d1 === 0 && d2 === 0) {
-		// On one line: each end strictly inside the other edge cuts it.
-		const inside = (px: number, py: number, ox: number, oy: number, qx: number, qy: number): boolean => {
-			const dot = (px - ox) * (qx - ox) + (py - oy) * (qy - oy)
-
-			return dot > 0 && dot < (qx - ox) * (qx - ox) + (qy - oy) * (qy - oy)
-		}
-
-		if (inside(cx, cy, ax, ay, bx, by)) cut(i, cx, cy)
-		if (inside(dx, dy, ax, ay, bx, by)) cut(i, dx, dy)
-		if (inside(ax, ay, cx, cy, dx, dy)) cut(j, ax, ay)
-		if (inside(bx, by, cx, cy, dx, dy)) cut(j, bx, by)
-
-		return
-	}
-
 	const d3 = sx * (ay - cy) - sy * (ax - cx)
 	const d4 = sx * (by - cy) - sy * (bx - cx)
+	const c = passes(d1, (cx - ax) * rx + (cy - ay) * ry, rx, ry)
+	const d = passes(d2, (dx - ax) * rx + (dy - ay) * ry, rx, ry)
+	const a = passes(d3, (ax - cx) * sx + (ay - cy) * sy, sx, sy)
+	const b = passes(d4, (bx - cx) * sx + (by - cy) * sy, sx, sy)
 
-	if ((d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0) || (d3 > 0 && d4 > 0) || (d3 < 0 && d4 < 0)) return
+	if (c) cut(i, cx, cy)
+	if (d) cut(i, dx, dy)
+	if (a) cut(j, ax, ay)
+	if (b) cut(j, bx, by)
 
-	// An end on the other edge (the lines cross there).
-	if (d1 === 0) cut(i, cx, cy)
-	if (d2 === 0) cut(i, dx, dy)
-	if (d3 === 0) cut(j, ax, ay)
-	if (d4 === 0) cut(j, bx, by)
+	// A rounded crossing beside such an end would leave pieces that cross again.
+	if (a || b || c || d || d1 * d2 >= 0 || d3 * d4 >= 0) return
 
-	if (d1 !== 0 && d2 !== 0 && d3 !== 0 && d4 !== 0) {
-		const t = d3 / (d3 - d4)
-		const x = Math.round(ax + t * rx)
-		const y = Math.round(ay + t * ry)
+	const t = d3 / (d3 - d4)
+	const x = Math.round(ax + t * rx)
+	const y = Math.round(ay + t * ry)
 
-		cut(i, x, y)
-		cut(j, x, y)
-	}
+	cut(i, x, y)
+	cut(j, x, y)
+}
+
+// Whether the edge (vx, vy) passes a point strictly between its ends and within half a unit, given the cross and dot
+// product of the edge and the vector from its start to the point.
+function passes(cross: number, dot: number, vx: number, vy: number): boolean {
+	const square = vx * vx + vy * vy
+
+	return dot > 0 && dot < square && 4 * cross * cross <= square
 }
 
 // Directed edges with their face on the left chained into rings: at a vertex several leave, the one turning most to
 // the left (the tightest around the face) is taken, so faces meeting at a point come out as separate rings. Collinear
-// points are dropped, and rings of no area.
-function chain(edges: readonly number[]): Ring[] {
+// points are dropped, and rings of no area. Undefined when a ring does not close (pieces that still cross).
+function chain(edges: readonly number[]): Ring[] | undefined {
 	const n = edges.length / 4
 	const leaving = new Map<number, number[]>()
 
@@ -527,7 +526,7 @@ function chain(edges: readonly number[]): Ring[] {
 			current = best
 		}
 
-		if (!closed) continue
+		if (!closed) return undefined
 
 		const simple = withoutCollinear(ring)
 

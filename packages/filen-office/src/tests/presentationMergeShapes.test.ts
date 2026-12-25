@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
-import { mergedOutlines, mergeShapesOp, type MergeKind, type MergeSource } from "../core/presentation/edit/commands/merge"
+import { MAX_MERGE_SHAPES, mergedOutlines, mergeShapesOp, type MergeKind, type MergeSource } from "../core/presentation/edit/commands/merge"
 import { findShape } from "../core/presentation/edit/changes"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { PATH_CLOSE, PATH_LINE, PATH_MOVE, slideRef, type Geometry, type ShapeNode, type Xfrm } from "../core/presentation/model"
@@ -247,6 +247,129 @@ describe("merged outlines of shapes", () => {
 			expect(Math.abs(total(mergedOutlines(pair, "combine")) - (union - intersect))).toBeLessThan(tolerance)
 			expect(Math.abs(total(mergedOutlines(pair, "fragment")) - union)).toBeLessThan(tolerance)
 		}
+	})
+
+	it("unites and fragments rectangles turned together that share edges but for rounding", () => {
+		const layouts: readonly (readonly Xfrm[])[] = [
+			[
+				box(1_691_943, 1_906_028, 1_524_000, 1_905_000, 7_890_000),
+				box(-664_729, 2_511_143, 2_286_000, 2_286_000, 7_890_000),
+				box(1_406_591, 2_415_569, 1_524_000, 381_000, 7_890_000),
+				box(-1_268_327, 1_849_416, 2_286_000, 1_524_000, 7_890_000)
+			],
+			[
+				box(-189_378, 457_200, 1_828_800, 1_828_800, 18_900_000),
+				box(457_200, -189_378, 1_828_800, 1_828_800, 18_900_000),
+				box(1_103_778, 457_200, 1_828_800, 1_828_800, 18_900_000)
+			],
+			// Long edges that share an end and run all but alike.
+			[box(-1_048_395, 702_063, 2_743_200, 1_828_800, 2_700_180), box(-2_475_548, 2_318_458, 3_657_600, 1_828_800, 2_700_180)]
+		]
+
+		for (const boxes of layouts) {
+			const shapes = boxes.map((xfrm, k): MergeSource => ({ id: k + 1, box: xfrm, geometry: RECT }))
+			const united = mergedOutlines(shapes, "union") ?? []
+			const fragments = mergedOutlines(shapes, "fragment") ?? []
+			const total = fragments.reduce((sum, piece) => sum + pieceArea(piece.geometry), 0)
+
+			expect(united.length).toBe(1)
+			expect(pieceArea(united[0]?.geometry ?? RECT) / total).toBeCloseTo(1, 4)
+		}
+
+		const [first] =
+			mergedOutlines(
+				(layouts[0] ?? []).map((xfrm, k) => ({ id: k + 1, box: xfrm, geometry: RECT })),
+				"union"
+			) ?? []
+
+		expect(first?.xfrm.cx).toBeCloseTo(5_125_600, -3)
+		expect(first?.xfrm.cy).toBeCloseTo(4_017_100, -3)
+	})
+
+	it("unites every layout of rectangles on a lattice turned as a whole", () => {
+		// A fixed pseudo-random sequence, so a failure reproduces.
+		let seed = 11
+		const pick = (from: number, to: number): number => {
+			seed = (seed * 16807) % 2147483647
+
+			return from + (seed % (to - from + 1))
+		}
+		// EMU.
+		const cell = 381_000
+		const cells = 14
+		const wrong: string[] = []
+
+		for (let round = 0; round < 1500; round++) {
+			const degrees = round % 3 === 0 ? 45 : pick(1, 23) * 15
+			const angle = (degrees * Math.PI) / 180
+			const covered = new Set<number>()
+			const shapes = Array.from({ length: 4 + (round % 5) }, (_, k): MergeSource => {
+				const x = pick(0, 7)
+				const y = pick(0, 7)
+				const w = pick(1, 6)
+				const h = pick(1, 6)
+
+				for (let cy = y; cy < y + h; cy++) for (let cx = x; cx < x + w; cx++) covered.add(cy * cells + cx)
+
+				const centreX = (x + w / 2) * cell
+				const centreY = (y + h / 2) * cell
+
+				return {
+					id: k + 1,
+					box: box(
+						Math.round(centreX * Math.cos(angle) - centreY * Math.sin(angle) - (w * cell) / 2),
+						Math.round(centreX * Math.sin(angle) + centreY * Math.cos(angle) - (h * cell) / 2),
+						w * cell,
+						h * cell,
+						degrees * 60_000
+					),
+					geometry: RECT
+				}
+			})
+			const united = (mergedOutlines(shapes, "union") ?? []).reduce((sum, piece) => sum + pieceArea(piece.geometry), 0)
+
+			if (Math.abs(united / (covered.size * cell * cell) - 1) > 1e-3) wrong.push(`round ${String(round)}`)
+		}
+
+		expect(wrong).toEqual([])
+	})
+
+	it("unites the pieces turned rectangles were cut into", () => {
+		// A fixed pseudo-random sequence, so a failure reproduces.
+		let seed = 5
+		const pick = (from: number, to: number): number => {
+			seed = (seed * 16807) % 2147483647
+
+			return from + (seed % (to - from + 1))
+		}
+		const turned = (): Xfrm =>
+			box(pick(0, 5_000_000), pick(0, 4_000_000), pick(500_000, 5_500_000), pick(500_000, 5_500_000), pick(0, 359) * 60_000)
+		const layouts: Xfrm[][] = [
+			[box(2_338_320, 2_785_400, 4_531_697, 3_202_344, 16_740_000), box(902_988, 1_421_738, 3_948_396, 4_434_323, 17_400_000)],
+			...Array.from({ length: 1000 }, (_, round) => Array.from({ length: 2 + (round % 3) }, turned))
+		]
+		const wrong: string[] = []
+
+		for (const [round, boxes] of layouts.entries()) {
+			const pieces =
+				mergedOutlines(
+					boxes.map((xfrm, k) => ({ id: k + 1, box: xfrm, geometry: RECT })),
+					"fragment"
+				) ?? []
+
+			if (pieces.length < 2 || pieces.length > MAX_MERGE_SHAPES) continue
+
+			const total = pieces.reduce((sum, piece) => sum + pieceArea(piece.geometry), 0)
+			const united = mergedOutlines(
+				pieces.map((piece, k) => ({ id: k + 1, box: piece.xfrm, geometry: piece.geometry })),
+				"union"
+			)
+			const area = united?.reduce((sum, piece) => sum + pieceArea(piece.geometry), 0) ?? 0
+
+			if (Math.abs(area / total - 1) > 1e-3) wrong.push(`round ${String(round)}: ${String(area / total)}`)
+		}
+
+		expect(wrong).toEqual([])
 	})
 
 	it("merges the most shapes at once within a frame budget", () => {
