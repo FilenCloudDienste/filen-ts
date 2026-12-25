@@ -7,6 +7,7 @@ import { layoutBody, type TextEnvironment } from "../core/presentation/text/body
 import { resolveBody, type BodyContext } from "../core/presentation/text/resolve"
 import { MeasureCache } from "../core/text/index"
 import { findShape } from "../core/presentation/edit/changes"
+import { sessionEdits } from "../dom/presentation/engine/edit"
 import type { ShapeTextContext, TextServices } from "../dom/presentation/engine/text"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { editHarness, shapeById } from "./presentationEditFixtures"
@@ -250,5 +251,77 @@ describe("autofit in the edit step", () => {
 		await h.undo()
 		expect(shape().xfrm).toEqual(before)
 		expect(shape().text?.paragraphs.length).toBe(1)
+	})
+
+	it("redoes the box with the text when the burst's last commit left it as it was", async () => {
+		const h = await editHarness(deck(GROW), { emit: emitPptx } as never, services())
+		const slide = await h.slide(0)
+		const target = { slide: slide.ref, id: 3 }
+		const shape = (): ShapeNode => shapeById(slide.shapes, 3) as ShapeNode
+		const before = { ...(shape().xfrm as Xfrm) }
+		const type = async (body: TextBody): Promise<void> => {
+			expect((await h.command({ family: "text", kind: "setText", target, body, burst: 7 })).ok).toBe(true)
+		}
+		// One more character on the last line: the box fits already.
+		const longer = (count: number): TextBody => {
+			const text = typed(count, shape())
+			const last = text.paragraphs.at(-1) as Paragraph
+
+			return {
+				...text,
+				paragraphs: [...text.paragraphs.slice(0, -1), { ...last, runs: [{ kind: "r", text: "longer", rPr: { sz: 1200 } }] }]
+			}
+		}
+
+		await type(typed(6, shape()))
+		await type(longer(6))
+		// A later resize of the burst takes the place of the first one.
+		await type(typed(8, shape()))
+
+		const grown = { ...(shape().xfrm as Xfrm) }
+
+		await type(longer(8))
+		await type(typed(8, shape()))
+		expect(grown.cy).toBeGreaterThan(before.cy)
+		expect(shape().xfrm).toEqual(grown)
+
+		const history = sessionEdits(h.session).history
+		const bytes = history.size.bytes
+
+		expect(history.depth).toEqual({ undo: 1, redo: 0 })
+
+		for (let round = 0; round < 2; round++) {
+			await h.undo()
+			expect(shape().xfrm).toEqual(before)
+			expect(shape().text?.paragraphs.length).toBe(1)
+			await h.redo()
+			expect(shape().xfrm).toEqual(grown)
+			expect(shape().text?.paragraphs.length).toBe(8)
+		}
+
+		expect(history.size.bytes).toBe(bytes)
+	})
+
+	it("redoes the box a burst first resized after a commit that left it as it was", async () => {
+		const h = await editHarness(deck(GROW, (19.2 + 9.6) * 9525), { emit: emitPptx } as never, services())
+		const slide = await h.slide(0)
+		const target = { slide: slide.ref, id: 3 }
+		const shape = (): ShapeNode => shapeById(slide.shapes, 3) as ShapeNode
+		const before = { ...(shape().xfrm as Xfrm) }
+
+		for (const count of [1, 2, 2])
+			expect((await h.command({ family: "text", kind: "setText", target, body: typed(count, shape()), burst: 9 })).ok).toBe(true)
+
+		const grown = { ...(shape().xfrm as Xfrm) }
+
+		expect(grown.cy).toBeGreaterThan(before.cy)
+
+		for (let round = 0; round < 2; round++) {
+			await h.undo()
+			expect(shape().xfrm).toEqual(before)
+			await h.redo()
+			expect(shape().xfrm).toEqual(grown)
+			expect(shape().text?.paragraphs.length).toBe(2)
+		}
 	})
 })

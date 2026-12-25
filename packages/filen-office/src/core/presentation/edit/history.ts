@@ -3,8 +3,9 @@ import type { BatchOp, DeckOp } from "./ops"
 
 // The deck's undo history: one timeline of applied steps (`entries[0..cursor)`) and redoable ones
 // (`entries[cursor..)`), each with its op as applied, its inverse, and what it touched with a fingerprint of every
-// touched thing before and after it. Bounded by bytes and by steps (the oldest step goes first); a typing burst
-// coalesces into one step, and so do the steps of one group (one batch of their ops, undone together).
+// touched thing before and after it. Bounded by bytes and by steps (the oldest step goes first); the last step left
+// stays past the byte bound, so what was just done can always be undone. A typing burst coalesces into one step, and so
+// do the steps of one group (one batch of their ops, undone together).
 //
 // Dirtiness is recomputed, never accumulated: the saved state is an anchor in the timeline, and a touched key is
 // dirty when its fingerprint now differs from its fingerprint at the anchor, derived from the steps between the two
@@ -128,6 +129,17 @@ class GroupInverse implements Inverse {
 		this.chunks.push(inverse.ops)
 		this.flat = undefined
 	}
+}
+
+// A burst's op as `op` replaces `top`: a body alone keeps the box the burst sized last (autofitOp), which it fits.
+function burstOp(top: DeckOp, op: DeckOp): DeckOp {
+	if (top.family !== "batch" || top.ops.length !== 2 || op.family !== "text" || op.kind !== "setText") return op
+
+	const box = top.ops[1]
+
+	return box?.family === "shape" && box.kind === "setXfrm" && box.target.slide === op.target.slide && box.target.id === op.target.id
+		? { family: "batch", kind: "batch", ops: [op, box] }
+		: op
 }
 
 // The containers a joined step owns, extended in place by the next join of its group.
@@ -577,7 +589,7 @@ export class DeckHistory {
 		this.bytes += bytes - step.bytes
 		step.inverse = inverse
 		step.bytes = bytes
-		this.trim()
+		this.trim(undefined, step)
 		this.flushReleased()
 	}
 
@@ -706,8 +718,8 @@ export class DeckHistory {
 	}
 
 	// Whether a step of `group` holding `bytes` keeps its group's step within the byte budget, joined to the step on top
-	// when it would be. A group over budget would be trimmed away whole, leaving nothing to undo it with: the caller
-	// takes the step back instead.
+	// when it would be. A group grows with every step of a run, so it is never held past the budget as a step of its own
+	// is: the caller takes the step back instead.
 	groupFits(step: Pick<HistoryStep, "group" | "bytes">): boolean {
 		if (step.group === undefined) return true
 
@@ -843,14 +855,15 @@ export class DeckHistory {
 		for (const [key, value] of step.after) after.set(key, value)
 
 		const kept = lead ?? top.lead
+		const op = lead === undefined ? burstOp(top.op, step.op) : step.op
 		const merged: HistoryStep = {
 			id: nextId++,
-			op: step.op,
+			op,
 			inverse: top.inverse,
 			touches,
 			before,
 			after,
-			bytes: lead === undefined ? top.bytes - opBytesOf(top.op) + opBytesOf(step.op) : top.bytes + opBytesOf(step.op),
+			bytes: lead === undefined ? top.bytes - opBytesOf(top.op) + opBytesOf(op) : top.bytes + opBytesOf(op),
 			// A continued step takes the burst of the text it continues with, so that burst's later typing joins it.
 			burst: lead === undefined ? top.burst : step.burst,
 			counted: undefined,
@@ -910,10 +923,11 @@ export class DeckHistory {
 		this.rebuild()
 	}
 
-	// `now`: fingerprints of the model as it is, where known.
-	private trim(now?: ReadonlyMap<TouchKey, Fingerprint>): void {
-		while (this.entries.length > 0 && (this.entries.length > this.limits.maxSteps || this.bytes > this.limits.maxBytes)) {
-			if (this.cursor === 0) {
+	// `now`: fingerprints of the model as it is, where known. `redone`: the step a redo applies, never let go of: the redo
+	// steps past it go first, the furthest one first.
+	private trim(now?: ReadonlyMap<TouchKey, Fingerprint>, redone?: HistoryStep): void {
+		while (this.entries.length > this.limits.maxSteps || (this.entries.length > 1 && this.bytes > this.limits.maxBytes)) {
+			if (redone !== undefined && this.entries.at(-1) !== redone) {
 				this.dropFrom(this.entries.length - 1)
 
 				continue

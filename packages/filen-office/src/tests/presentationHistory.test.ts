@@ -16,7 +16,7 @@ import { sessionEdits } from "../dom/presentation/engine/edit"
 import { review } from "../dom/presentation/engine/review"
 import { odpBytes, page } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
-import { buildPptx } from "./pptxFixtures"
+import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { editDeckOptions } from "./presentationEditFixtures"
 import { budget, cpuMs } from "./timing"
 
@@ -206,6 +206,53 @@ describe("deck history", () => {
 		expect(big.history.size.bytes).toBeLessThanOrEqual(100)
 	})
 
+	it("keeps the last step past the byte limit, undoable and redoable, until the next one replaces it", () => {
+		const toy = new Toy({ maxSteps: 500, maxBytes: 100 })
+
+		toy.set(1, "a")
+		toy.set(2, "b", { bytes: 300 })
+		expect(toy.history.size).toEqual({ steps: 1, bytes: 300 })
+		toy.undo()
+		expect(toy.values.has(touchKey(touch(2)))).toBe(false)
+		toy.redo()
+		expect(toy.values.get(touchKey(touch(2)))).toBe("b")
+		expect(toy.history.depth).toEqual({ undo: 1, redo: 0 })
+		toy.set(3, "c")
+		expect(toy.history.size).toEqual({ steps: 1, bytes: 10 })
+	})
+
+	it("a redone step whose inverse grew stays, the furthest redo steps let go of before the oldest undo steps", () => {
+		// The second of three steps redone with an inverse of `bytes`.
+		const redone = (bytes: number): Toy => {
+			const toy = new Toy({ maxSteps: 500, maxBytes: 100 })
+
+			toy.set(1, "a", { bytes: 10 })
+			toy.set(2, "b", { bytes: 30 })
+			toy.set(3, "c", { bytes: 30 })
+			toy.undo()
+			toy.undo()
+
+			const step = toy.history.peekRedo() as HistoryStep
+
+			toy.history.replaceInverse(step, { ops: step.inverse.ops, bytes })
+			toy.redo()
+
+			return toy
+		}
+
+		const near = redone(80)
+
+		expect(near.history.depth).toEqual({ undo: 2, redo: 0 })
+		expect(near.history.size.bytes).toBe(90)
+
+		const over = redone(200)
+
+		expect(over.history.depth).toEqual({ undo: 1, redo: 0 })
+		over.undo()
+		expect([...over.values.values()]).toEqual(["a"])
+		expect(over.history.dirty).toBe(true)
+	})
+
 	it("trims a step at the limit in time independent of what the saved state's baseline already holds", () => {
 		const toy = new Toy({ maxSteps: 50, maxBytes: 64 * 1024 * 1024 })
 
@@ -270,13 +317,14 @@ describe("a step's held bytes", () => {
 	const lastStep = (d: Drive): HistoryStep => sessionEdits(d.session).history.steps().at(-1) as HistoryStep
 	const sum = (step: HistoryStep, of: (op: DeckOp) => number): number => step.inverse.ops.reduce((total, op) => total + of(op), 0)
 
-	// The step on its own in a history whose byte limit it passes only by what it holds off its ops: trimmed.
+	// The step in a history whose byte limit it passes only by what it holds off its ops: trimmed by the next step.
 	function trimmedByHeld(step: HistoryStep, held: number): void {
 		const history = new DeckHistory(() => UNKNOWN_FINGERPRINT, { maxBytes: step.bytes - Math.ceil(held / 2), maxSteps: 500 })
 		const { id: _id, ...rest } = step
 
 		history.push(rest)
-		expect(history.size.steps).toBe(0)
+		history.push({ ...rest, bytes: 0 })
+		expect(history.size).toEqual({ steps: 1, bytes: 0 })
 	}
 
 	it("counts an ODP size change's held pages, trimmed by them, the same after an undo and a redo", async () => {
@@ -341,5 +389,28 @@ describe("a step's held bytes", () => {
 
 		expect(sum(step, heldBytesOf)).toBe(0)
 		expect(step.inverse.bytes).toBe(sum(step, opBytesOf))
+	})
+})
+
+describe("a step past the byte limit", () => {
+	it("a delete of most of a deck is undone and redone whole", async () => {
+		const shapes = sp(2, "One", undefined, "", body(para("One"))) + sp(3, "Two", undefined, "", body(para("Two")))
+		const d = await driveSession(buildPptx({ slides: Array.from({ length: 12 }, () => ({ shapes })) }), "pptx")
+		const history = sessionEdits(d.session).history
+		const slides = [...d.session.deck.slides]
+		const first = slides[0] as SlideRef
+
+		Object.assign(history, { limits: { maxBytes: 16 * 1024, maxSteps: 500 } })
+		expect((await d.command({ family: "shape", kind: "setAlt", target: { slide: first, id: 2 }, alt: { descr: "One" } })).ok).toBe(true)
+		expect((await d.command({ family: "slide", kind: "delete", slides: slides.slice(1) })).ok).toBe(true)
+		expect(history.size.bytes).toBeGreaterThan(history.limits.maxBytes)
+		expect(history.depth).toEqual({ undo: 1, redo: 0 })
+
+		expect((await d.undo()).ok).toBe(true)
+		expect(d.session.deck.slides).toEqual(slides)
+		expect((await d.redo()).ok).toBe(true)
+		expect(d.session.deck.slides).toEqual([first])
+		expect((await d.undo()).ok).toBe(true)
+		expect(d.session.deck.slides).toEqual(slides)
 	})
 })
