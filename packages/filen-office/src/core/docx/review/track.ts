@@ -14,7 +14,8 @@ import {
 	markCommand,
 	markInternal,
 	markRemarking,
-	markTyping
+	markTyping,
+	splitsWithMarks
 } from "../edit/invariants/core"
 import { FORMATTING_MARKS, NO_SOURCE, PARAGRAPH_FLAGS, docxSchema, inlineLevel, type MarkerKind, type ParagraphAttrs } from "../edit/schema"
 import { SetAttrsStep } from "../edit/attrs"
@@ -141,6 +142,11 @@ export function setParagraphChange(tr: Transaction, pos: number, node: Node, cha
 
 export function paragraphAttrs(node: Node): ParagraphAttrs {
 	return Object.fromEntries(PARAGRAPH_ATTRS.map(name => [name, node.attrs[name]])) as ParagraphAttrs
+}
+
+// Whether two values of a paragraph attribute are one.
+export function sameValue(a: unknown, b: unknown): boolean {
+	return a === b || JSON.stringify(a) === JSON.stringify(b)
 }
 
 // Run-level content a tracked change marks: text and run atoms, not Word's bookkeeping, comment references,
@@ -2059,9 +2065,7 @@ function recordFinalMark(
 
 	if (source) for (const name of PARAGRAPH_ATTRS) if (last.attrs[name] !== kept[name]) tr.setNodeAttribute(pos, name, kept[name])
 
-	const same = PARAGRAPH_ATTRS.every(
-		name => kept[name] === restored[name] || JSON.stringify(kept[name]) === JSON.stringify(restored[name])
-	)
+	const same = PARAGRAPH_ATTRS.every(name => sameValue(kept[name], restored[name]))
 	const props = same
 		? undefined
 		: { before: restored, author: stamp.author, date: stamp.date, ...(stamp.id === undefined ? {} : { id: stamp.id }) }
@@ -2247,6 +2251,19 @@ function markSteps(tr: Transaction, marking: Marking): void {
 	}
 }
 
+// What a rebuild (markBulk) marked deleted: the ranges ([from, to] pairs, in the document before and after it) and
+// the marks.
+interface BulkDeletions {
+	readonly ranges: readonly number[]
+	readonly marks: readonly Mark[]
+}
+
+const deletionsOf = new WeakMap<Step, BulkDeletions>()
+
+export function bulkDeletions(step: Step): BulkDeletions | undefined {
+	return deletionsOf.get(step)
+}
+
 // The marking as one step: the top-level blocks it touches, rebuilt with it.
 function markBulk(tr: Transaction, marking: Marking): void {
 	const doc = tr.doc
@@ -2425,6 +2442,12 @@ function markBulk(tr: Transaction, marking: Marking): void {
 	const first = tr.steps.length
 
 	tr.replaceWith(from, to, children)
+
+	const deletions = ops.filter(op => op.kind === "delete")
+	const step = tr.steps[first]
+
+	if (deletions.length > 0 && step !== undefined)
+		deletionsOf.set(step, { ranges: deletions.flatMap(op => [op.from, op.to]), marks: [...new Set(deletions.map(op => op.mark))] })
 
 	if (ops.every(op => op.kind !== "format")) for (let k = first; k < tr.steps.length; k++) markRemarking(tr.steps[k] as Step)
 }
@@ -2812,7 +2835,7 @@ export function sourceStamp(session: DocxEditorSession, src: number, kind: numbe
 	return undefined
 }
 
-// A paragraph split by a command (a section break): the half before it ends with a new mark (inserted while
+// A paragraph split by a command (a section break, a table): the half before it ends with a new mark (inserted while
 // tracking: `stamp`), the half after keeps the paragraph's own mark, its revision stamps made explicit (as a
 // moved mark's are). The revision attribute and paragraph change of each.
 export interface SplitMark {
@@ -2913,7 +2936,7 @@ function markFollows(transactions: readonly Transaction[], state: EditorState): 
 	const doc = state.doc
 
 	transactions.forEach((tr, index) => {
-		if (!tr.docChanged || isInternal(tr) || isHistoryTransaction(tr)) return
+		if (!tr.docChanged || isInternal(tr) || isHistoryTransaction(tr) || splitsWithMarks(tr)) return
 
 		const session = sessions.get(tr)
 		const later = transactions.slice(index + 1)

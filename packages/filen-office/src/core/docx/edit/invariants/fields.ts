@@ -1,5 +1,5 @@
-import { maxOf, minOf } from "../../../arrays"
-import type { Fragment, Mark, MarkType, Node, Slice } from "prosemirror-model"
+import { appendAll, maxOf, minOf } from "../../../arrays"
+import { Fragment, type Mark, type MarkType, type Node, type Slice } from "prosemirror-model"
 import { isHistoryTransaction } from "prosemirror-history"
 import type { EditorState, Transaction } from "prosemirror-state"
 import {
@@ -12,11 +12,11 @@ import {
 	type Step
 } from "prosemirror-transform"
 import { SetAttrsStep } from "../attrs"
-import { fieldUpdateOf } from "../../fields/evaluate"
+import { fieldCodeType, fieldUpdateOf } from "../../fields/evaluate"
 import { fieldFormatState, holdsFormatting, unformattableFields, resultDropsFormatting, setFieldFormatState } from "../../fields/format"
 import { SetMarkSetsStep, SetMarksStep, isAddMarkLike, markStepPieces, markStepTypes, markStepsOf } from "../marks"
 import { RevisionFlag } from "../../model/index"
-import { isDeleted, markable, paragraphChange, planOf, setParagraphChange, type RevisionStamp } from "../../review/track"
+import { bulkDeletions, isDeleted, markable, paragraphChange, planOf, setParagraphChange, type RevisionStamp } from "../../review/track"
 import { FORMATTING_MARKS, NO_SOURCE, docxSchema, survivorsOf, type MarkerAttrs, type MarkerList } from "../schema"
 import { changedRanges, isInternal, isRemarking, markInternal, nodesBetweenRanges, reinsert } from "./core"
 import type { InvariantStage } from "./index"
@@ -27,10 +27,12 @@ import type { InvariantStage } from "./index"
 // separate or an instruction text too: the rest would be a code running over paragraph marks, or a code the
 // begin no longer holds); characters an edit leaves without their partners otherwise (a paste of part of a
 // table) go, and the rest is plain text. A paragraph split inside a field's code (between its begin and
-// separate, where nothing shows) puts the code after the split: a code over a paragraph mark would hide what
-// follows it. A tracked deletion takes a field's characters all or none: those it took without the rest are
-// kept (what the field holds stays deleted). Only edits whose steps remove or insert a field character, split
-// paragraphs or mark content deleted are looked at. A move that would take such a field apart is refused (see
+// separate, where nothing shows) puts the code with its separate, after the split: a code over a paragraph mark
+// would hide what follows it. A tracked deletion takes a field's characters all or none: those it took without
+// the rest are kept (what the field holds stays deleted). Tracked changes resolved in a field's code leave the
+// field while it has a code, and a field they leave in one paragraph is what a read-back makes of it: one field
+// atom (see settle). Only edits whose steps remove or insert a field character, split paragraphs or mark content
+// deleted, and the session's own, are looked at. A move that would take such a field apart is refused (see
 // brokenMove).
 
 const nodes = docxSchema.nodes
@@ -159,6 +161,84 @@ function unmatched(doc: Node): Char[] {
 	return stray.sort((a, b) => a.pos - b.pos)
 }
 
+// The code the instruction texts `texts` of one field read back as (edit/build.ts instructionOf): what shows of
+// them, else what showed before their tracked changes, else all of them.
+function codeOf(texts: readonly Node[]): string {
+	const without = (hidden: readonly MarkType[]): string =>
+		texts
+			.filter(text => !hidden.some(type => type.isInSet(text.marks) !== undefined))
+			.map(text => text.attrs["instruction"] as string)
+			.join("")
+
+	return without(DELETING) || without(INSERTING) || without([])
+}
+
+// Whether an instruction text's pending deletion can be taken back (one inserted while tracking goes with it).
+function restorable(text: Node): boolean {
+	return isDeleted(text) && !INSERTING.some(type => type.isInSet(text.marks) !== undefined)
+}
+
+// The code of a table of contents the instruction texts `texts` hold: as shown, else with the deletions pending in
+// it taken back; undefined when neither is one.
+function tocCode(texts: readonly Node[]): string | undefined {
+	const restored = texts.map(text => (restorable(text) ? text.mark([]) : text))
+
+	return [codeOf(texts), codeOf(restored)].find(code => fieldCodeType(code) === "TOC")
+}
+
+interface FieldAt {
+	// Positions of its own characters, its begin first.
+	readonly chars: number[]
+	readonly texts: readonly Node[]
+	// Its separate, or -1.
+	readonly separate: number
+	// After its end character, or -1.
+	readonly to: number
+}
+
+// The field whose begin is at `begin` in `doc`.
+function fieldAt(doc: Node, begin: number): FieldAt {
+	const chars: number[] = []
+	const texts: Node[] = []
+	let separate = -1
+	let depth = 0
+	let to = -1
+
+	doc.nodesBetween(begin, doc.content.size, (node, pos) => {
+		if (to >= 0) return false
+		if (node.type !== nodes.field_char) return !node.isLeaf
+
+		const kind = node.attrs["kind"] as string
+
+		if (kind === "begin") depth++
+		if (depth === 1) chars.push(pos)
+
+		if (kind === "end") {
+			if (--depth === 0) to = pos + 1
+		} else if (depth === 1 && separate < 0 && kind === "separate") separate = pos
+		else if (depth === 1 && separate < 0 && kind !== "begin") texts.push(node)
+
+		return false
+	})
+
+	return { chars, texts, separate, to }
+}
+
+// Whether the field whose begin is at `begin` still has its separate and the code of a table of contents.
+function complete(doc: Node, begin: number): boolean {
+	const field = fieldAt(doc, begin)
+
+	return field.separate >= 0 && tocCode(field.texts) !== undefined
+}
+
+// Takes the field whose begin is at `begin` whole (onto `tr`), or its characters alone where a deletion cannot.
+function dropField(tr: Transaction, begin: number): void {
+	const { chars, to } = fieldAt(tr.doc, begin)
+
+	if (to >= 0 && deletable(tr.doc, begin, to)) deleteKeeping(tr, begin, to)
+	else for (const pos of chars.reverse()) tr.delete(pos, pos + 1)
+}
+
 // The fields of `doc` from their begin to after their end character.
 function fieldRanges(doc: Node): [number, number][] {
 	const open: number[] = []
@@ -213,14 +293,20 @@ function deletable(doc: Node, from: number, to: number): boolean {
 	return safe
 }
 
+// Whether the session's own transactions alone changed the document (Accept, Reject): one after an edit repairs it.
+function resolution(transactions: readonly Transaction[]): boolean {
+	return !transactions.some(tr => tr.docChanged && !isInternal(tr) && !isHistoryTransaction(tr))
+}
+
 // Whether a step of `tr` put a block boundary into the document (a split, paragraphs pasted).
 function splits(tr: Transaction): boolean {
 	return tr.steps.some(step => (step instanceof ReplaceStep || step instanceof ReplaceAroundStep) && step.slice.openStart > 0)
 }
 
 // Where a paragraph ends inside a field's code: the offset of the first begin whose separate (or end) it does not
-// hold, whatever follows it (text typed or pasted into a code is the code's), or -1.
-function openCode(paragraph: Node): number {
+// hold, whatever follows it (text typed or pasted into a code is the code's), and whether the paragraph leaves a
+// field begun after it open too.
+function openCode(paragraph: Node): { readonly offset: number; readonly nested: boolean } | undefined {
 	const open: { offset: number; code: boolean }[] = []
 
 	paragraph.forEach((child, offset) => {
@@ -234,11 +320,76 @@ function openCode(paragraph: Node): number {
 		else if (kind === "end") open.pop()
 	})
 
-	return open.find(field => field.code)?.offset ?? -1
+	const index = open.findIndex(field => field.code)
+	const field = open[index]
+
+	return field === undefined ? undefined : { offset: field.offset, nested: index < open.length - 1 }
 }
 
-// Codes split from their separates by the transactions' splits (Enter, paragraphs pasted into them), moved after
-// the split (onto `tr`, whose steps follow them).
+interface CodeEnd {
+	// The start of its content, or after the end of a field begun in the code that ends in it.
+	readonly into: number
+	// The field's own characters in the paragraphs before it.
+	readonly between: readonly number[]
+}
+
+// The paragraph the code that `parent`'s child `index` (at `pos`) leaves open belongs in: the one holding its
+// separate (the blocks between, pasted into the code, stay before it); without a separate the one holding the last of
+// its code, else the next one, but never the one holding its end (a field begun and ended in one paragraph spans
+// none). With a field begun in the code left open too (`nested`), the next one: past its characters it would be taken
+// apart.
+function codeEnd(parent: Node, index: number, pos: number, nested: boolean): CodeEnd | undefined {
+	// The field's own characters passed, the starts of their paragraphs and where the code goes in those.
+	const chars: { pos: number; start: number; into: number }[] = []
+	const next = pos + parent.child(index).nodeSize + 1
+	let start = next
+	let depth = 0
+
+	if (nested) return parent.maybeChild(index + 1)?.type === nodes.paragraph ? { into: next, between: [] } : undefined
+
+	for (let k = index + 1; k < parent.childCount; start += parent.child(k).nodeSize, k++) {
+		const block = parent.child(k)
+		// Fields begun in the code before this paragraph, still open.
+		let earlier = depth
+		let into = start
+
+		if (block.type !== nodes.paragraph) continue
+
+		for (let at = 0, offset = start; at < block.childCount; offset += block.child(at).nodeSize, at++) {
+			const child = block.child(at)
+
+			if (child.type !== nodes.field_char) continue
+
+			const kind = child.attrs["kind"] as string
+
+			if (kind === "begin") depth++
+			else if (depth > 0) {
+				if (kind !== "end") continue
+
+				depth--
+
+				if (depth === 0 && earlier > 0) {
+					into = offset + 1
+					earlier = 0
+				}
+			} else if (kind !== "separate" && kind !== "end") chars.push({ pos: offset, start, into })
+			else {
+				const before = chars.filter(char => char.start < start)
+				const fallback = parent.child(index + 1).type === nodes.paragraph && next < start ? { start: next, into: next } : undefined
+				const found = kind === "separate" ? { start, into } : (before[before.length - 1] ?? fallback)
+
+				return found === undefined
+					? undefined
+					: { into: found.into, between: before.filter(char => char.start < found.start).map(char => char.pos) }
+			}
+		}
+	}
+
+	return undefined
+}
+
+// Codes split from their separates by the transactions' splits (Enter, paragraphs pasted into them), moved to the
+// paragraphs they belong in (codeEnd; onto `tr`, whose steps follow them).
 function rejoinCodes(transactions: readonly Transaction[], tr: Transaction): void {
 	const ranges: number[] = []
 
@@ -253,7 +404,7 @@ function rejoinCodes(transactions: readonly Transaction[], tr: Transaction): voi
 	if (ranges.length === 0) return
 
 	const doc = tr.doc
-	const moves: { from: number; to: number; into: number }[] = []
+	const moves: (CodeEnd & { from: number; to: number })[] = []
 	const seen = new Set<number>()
 
 	for (let k = 0; k < ranges.length; k += 2) {
@@ -266,20 +417,28 @@ function rejoinCodes(transactions: readonly Transaction[], tr: Transaction): voi
 
 			seen.add(pos)
 
-			const offset = openCode(node)
-			const next = parent !== null && index + 1 < parent.childCount ? parent.child(index + 1) : null
+			const code = openCode(node)
+			const end = code === undefined || parent === null ? undefined : codeEnd(parent, index, pos, code.nested)
 
-			if (offset >= 0 && next?.type === nodes.paragraph)
-				moves.push({ from: pos + 1 + offset, to: pos + node.nodeSize - 1, into: pos + node.nodeSize + 1 })
+			if (code !== undefined && end !== undefined) moves.push({ from: pos + 1 + code.offset, to: pos + node.nodeSize - 1, ...end })
 
 			return false
 		})
 	}
 
-	for (const { from, to, into } of moves.sort((a, b) => b.from - a.from)) {
-		const code = tr.doc.slice(from, to).content
+	const first = tr.steps.length
 
-		tr.insert(into, code)
+	// From the last, so what is still to move stays where it was; what it moves to may have shifted.
+	for (const { from, to, into, between } of moves.sort((a, b) => b.from - a.from)) {
+		const mapping = tr.mapping.slice(first)
+		// (One an earlier move took is where it belongs.)
+		const chars = between.map(pos => mapping.mapResult(pos, 1)).flatMap(mapped => (mapped.deleted ? [] : [mapped.pos]))
+		const code = tr.doc.slice(from, to).content.append(Fragment.from(chars.flatMap(pos => tr.doc.nodeAt(pos) ?? [])))
+
+		tr.insert(mapping.map(into, -1), code)
+
+		for (const pos of chars.reverse()) tr.delete(pos, pos + 1)
+
 		tr.delete(from, to)
 	}
 }
@@ -305,16 +464,35 @@ function deleteKeeping(tr: Transaction, from: number, to: number): void {
 }
 
 const DELETING = [docxSchema.marks.deletion, docxSchema.marks.move_from]
+const INSERTING = [docxSchema.marks.insertion, docxSchema.marks.move_to]
 
 // Field characters the transactions' tracked deletions marked without the rest of their field: unmarked
-// (onto `tr`, whose steps follow them).
-function wholeDeletions(transactions: readonly Transaction[], tr: Transaction): void {
+// (onto `tr`, whose steps follow them). Returns where the field characters they marked are in its document.
+function wholeDeletions(transactions: readonly Transaction[], tr: Transaction): number[] {
 	const ranges: number[] = []
+	const made: Mark[] = []
 
 	transactions.forEach((step, index) => {
+		// (An undo or redo brings back what was repaired when it was made.)
+		if (isHistoryTransaction(step)) return
+
 		const later = transactions.slice(index + 1)
 
 		step.steps.forEach((each, k) => {
+			// From after the step to the end of the transactions, then through `tr`.
+			const map = (pos: number, assoc: number): number =>
+				tr.mapping.map(
+					later.reduce((at, next) => next.mapping.map(at, assoc), step.mapping.slice(k + 1).map(pos, assoc)),
+					assoc
+				)
+			// (A large deletion rebuilds the blocks it marks.)
+			const bulk = bulkDeletions(each)
+
+			if (bulk !== undefined) {
+				bulk.ranges.forEach((pos, at) => ranges.push(map(pos, at % 2 === 0 ? -1 : 1)))
+				appendAll(made, bulk.marks)
+			}
+
 			for (const one of markStepsOf(each) ?? []) {
 				if (
 					!isAddMarkLike(one) ||
@@ -325,35 +503,35 @@ function wholeDeletions(transactions: readonly Transaction[], tr: Transaction): 
 				)
 					continue
 
-				// From after the step to the end of the transactions, then through `tr`.
-				const map = (pos: number, assoc: number): number =>
-					tr.mapping.map(
-						later.reduce((at, next) => next.mapping.map(at, assoc), step.mapping.slice(k + 1).map(pos, assoc)),
-						assoc
-					)
-
 				ranges.push(map(one.from, -1), map(one.to, 1))
+
+				if (one instanceof SetMarkSetsStep) for (const piece of one.pieces) appendAll(made, piece.marks)
+				else made.push(one.mark)
 			}
 		})
 	})
 
-	if (ranges.length === 0) return
+	if (ranges.length === 0) return []
+
+	// A code moved to its separate (see rejoinCodes) is no longer where it was marked.
+	appendAll(ranges, changedRanges(tr))
 
 	const doc = tr.doc
-	let any = false
+	const deletions = new Set(made.filter(mark => DELETING.includes(mark.type)))
+	// The field characters these transactions marked, and with what (one already deleted keeps its own mark).
+	const taken = new Map<number, Mark>()
 
-	for (let k = 0; k < ranges.length && !any; k += 2) {
-		const from = Math.max(0, Math.min(ranges[k] ?? 0, doc.content.size))
-		const to = Math.max(from, Math.min(ranges[k + 1] ?? 0, doc.content.size))
+	nodesBetweenRanges(doc, ranges, (node, pos) => {
+		if (node.type !== nodes.field_char) return !node.isLeaf
 
-		doc.nodesBetween(from, to, node => {
-			if (node.type === nodes.field_char) any = true
+		const mark = node.marks.find(own => DELETING.includes(own.type))
 
-			return !any && !node.isLeaf
-		})
-	}
+		if (mark !== undefined && [...deletions].some(one => one.eq(mark))) taken.set(pos, mark)
 
-	if (!any) return
+		return false
+	})
+
+	if (taken.size === 0) return []
 
 	const deleted = (node: Node): boolean => DELETING.some(type => type.isInSet(node.marks) !== undefined)
 	const open: { pos: number; deleted: boolean }[][] = []
@@ -371,19 +549,20 @@ function wholeDeletions(transactions: readonly Transaction[], tr: Transaction): 
 		if (kind === "end") {
 			const group = open.pop()
 
-			if (group !== undefined && group.some(entry => entry.deleted) && group.some(entry => !entry.deleted)) mixed.push(group)
+			// (One these transactions took nothing of stays as it is.)
+			if (group !== undefined && group.some(entry => taken.has(entry.pos)) && group.some(entry => !entry.deleted)) mixed.push(group)
 		}
 
 		return false
 	})
 
+	const start = tr.steps.length
+
 	// From the last, so earlier positions hold (marks and attributes move nothing anyway).
 	for (const group of mixed.reverse()) {
 		const first = group[0]
 		const last = group[group.length - 1]
-		const deletion = group
-			.map(char => docxSchema.marks.deletion.isInSet(doc.nodeAt(char.pos)?.marks ?? []))
-			.find(mark => mark !== undefined)
+		const deletion = group.map(char => taken.get(char.pos)).find(mark => mark?.type === docxSchema.marks.deletion)
 
 		const inserted = first === undefined || last === undefined ? "none" : insertedBy(doc, first.pos, last.pos + 1, deletion)
 
@@ -401,10 +580,247 @@ function wholeDeletions(transactions: readonly Transaction[], tr: Transaction): 
 		} else if (deletion !== undefined && first !== undefined && last !== undefined) {
 			deleteWhole(tr, first.pos, last.pos + 1, deletion)
 		} else {
-			for (const char of group) if (char.deleted) for (const type of DELETING) tr.removeMark(char.pos, char.pos + 1, type)
+			for (const char of group) if (taken.has(char.pos)) for (const type of DELETING) tr.removeMark(char.pos, char.pos + 1, type)
+		}
+	}
+
+	const mapping = tr.mapping.slice(start)
+
+	return [...taken.keys()].map(pos => mapping.map(pos, 1))
+}
+
+interface CodeField {
+	// Offsets in the paragraph (-1: not in it).
+	readonly begin: number
+	separate: number
+	end: number
+	readonly texts: Node[]
+}
+
+// Brings fields to what a read-back of them gives (onto `tr`, whose steps follow the transactions): those the
+// session's own transactions changed (Accept, Reject) and those a tracked deletion marked (`marked`: positions of
+// their characters). A code is in one paragraph, and the begin holds what its instruction texts say. A field left
+// without a table of contents' code goes whole, as one an edit takes the code of does. One left in one paragraph no
+// longer spans paragraphs (see collapse).
+function settle(transactions: readonly Transaction[], tr: Transaction, marked: readonly number[]): void {
+	// What an edit put into or took out of a code, repairCharacters and rejoinCodes have repaired.
+	if (marked.length === 0 && !resolution(transactions)) return
+
+	const ranges = changedRanges(tr)
+
+	for (const pos of marked) ranges.push(pos, pos + 1)
+
+	transactions.forEach((one, index) => {
+		if (!one.docChanged || !isInternal(one) || isHistoryTransaction(one)) return
+
+		const later = transactions.slice(index + 1)
+
+		changedRanges(one).forEach((pos, k) => {
+			const assoc = k % 2 === 0 ? -1 : 1
+
+			ranges.push(
+				tr.mapping.map(
+					later.reduce((at, next) => next.mapping.map(at, assoc), pos),
+					assoc
+				)
+			)
+		})
+	})
+
+	if (ranges.length === 0) return
+
+	const joined = joinCodes(tr, ranges)
+	const paragraphs = new Map<number, Node>()
+
+	nodesBetweenRanges(tr.doc, joined, (node, pos) => {
+		if (node.type === nodes.paragraph) paragraphs.set(pos, node)
+
+		return !node.isTextblock && !node.isLeaf
+	})
+
+	// From the last, so earlier positions hold.
+	for (const [pos, paragraph] of [...paragraphs].sort((a, b) => b[0] - a[0])) {
+		const open: CodeField[] = []
+		const fields: CodeField[] = []
+
+		paragraph.forEach((child, offset) => {
+			if (child.type !== nodes.field_char) return
+
+			const kind = child.attrs["kind"] as string
+			const top = open[open.length - 1]
+
+			if (kind === "begin") {
+				const field: CodeField = { begin: offset, separate: -1, end: -1, texts: [] }
+
+				open.push(field)
+				fields.push(field)
+			} else if (top === undefined) return
+			else if (kind === "end") {
+				top.end = offset
+				open.pop()
+			} else if (top.separate >= 0) return
+			else if (kind === "separate") top.separate = offset
+			else top.texts.push(child)
+		})
+
+		for (const field of fields.reverse()) {
+			// One inside another goes with it.
+			if (fields.some(other => other.begin < field.begin && field.begin < other.end)) continue
+
+			const at = pos + 1 + field.begin
+			const code = tocCode(field.texts)
+
+			// What is left shown of a code pending deletion in part is none: that part is not deleted any more.
+			if (code !== undefined && code !== codeOf(field.texts))
+				paragraph.forEach((child, offset) => {
+					if (!field.texts.includes(child) || !restorable(child)) return
+
+					for (const type of DELETING) tr.removeMark(pos + 1 + offset, pos + 2 + offset, type)
+				})
+
+			if (field.separate >= 0 && code === undefined) dropField(tr, at)
+			else if (field.end >= 0) collapse(tr, pos + 1, paragraph, field, code ?? "")
+			else if (field.separate >= 0 && tr.doc.nodeAt(at)?.attrs["instruction"] !== code) tr.setNodeAttribute(at, "instruction", code)
 		}
 	}
 }
+
+// Codes over several paragraphs with one of them in `ranges`, moved to the paragraphs of their separates (onto `tr`):
+// each paragraph is written, and read back, alone. Returns `ranges` in the document after it, with those paragraphs.
+function joinCodes(tr: Transaction, ranges: readonly number[]): number[] {
+	const doc = tr.doc
+	const begins = new Set<number>()
+	const loose: number[] = []
+
+	nodesBetweenRanges(doc, ranges, (node, pos) => {
+		if (node.type !== nodes.paragraph) return !node.isLeaf
+
+		const open: { pos: number; code: boolean }[] = []
+
+		node.forEach((child, offset) => {
+			if (child.type !== nodes.field_char) return
+
+			const kind = child.attrs["kind"] as string
+			const top = open[open.length - 1]
+
+			if (kind === "begin") open.push({ pos: pos + 1 + offset, code: true })
+			else if (kind === "end") open.pop()
+			else if (top === undefined) loose.push(pos + 1 + offset)
+			else if (kind === "separate") top.code = false
+		})
+
+		for (const field of open) if (field.code) begins.add(field.pos)
+
+		return false
+	})
+
+	// The begins of the characters in other paragraphs than theirs.
+	if (loose.length > 0) for (const [from, to] of fieldRanges(doc)) if (loose.some(pos => from < pos && pos < to)) begins.add(from)
+
+	const first = tr.steps.length
+	const into: number[] = []
+
+	// From the last, so earlier positions hold.
+	for (const begin of [...begins].sort((a, b) => b - a)) {
+		const { chars, separate, to } = fieldAt(tr.doc, begin)
+
+		if (separate < 0 || to < 0) continue
+
+		const start = tr.doc.resolve(separate).start()
+		const code = chars.filter(pos => pos < start)
+
+		if (code.length === 0) continue
+
+		const before = tr.steps.length
+
+		tr.insert(
+			start,
+			code.map(pos => tr.doc.nodeAt(pos)).filter(node => node !== null)
+		)
+
+		for (const pos of code.reverse()) tr.delete(pos, pos + 1)
+
+		const mapping = tr.mapping.slice(before)
+
+		into.forEach((pos, k) => (into[k] = mapping.map(pos)))
+		into.push(mapping.map(start, -1))
+	}
+
+	const mapping = tr.mapping.slice(first)
+
+	return [...ranges.map((pos, k) => mapping.map(pos, k % 2 === 0 ? -1 : 1)), ...into.flatMap(pos => [pos, pos + 1])]
+}
+
+// Field `field` of `paragraph` (its content at `start`), begun and ended in it, as one field atom holding what it
+// shows as its result; without its characters when that would lose what the paragraph holds (changes pending in
+// part of it, range markers, content no result holds) or nothing is left to show.
+function collapse(tr: Transaction, start: number, paragraph: Node, field: CodeField, code: string): void {
+	const chars: number[] = []
+	let revisions: string | undefined
+	let result = ""
+	let shown: Node | undefined
+	let whole = field.separate >= 0
+
+	paragraph.forEach((child, offset) => {
+		if (offset < field.begin || offset > field.end) return
+		if (child.type === nodes.field_char) chars.push(offset)
+
+		const changes = child.marks
+			.filter(mark => CHANGES.includes(mark.type))
+			.map(mark => JSON.stringify([mark.type.name, mark.attrs["author"], mark.attrs["date"]]))
+			.join()
+
+		revisions ??= changes
+
+		const text = child.type === nodes.field_char ? "" : resultText(child)
+
+		if (changes !== revisions || text === undefined || (text !== "" && offset < field.separate)) whole = false
+		else if (text !== "") {
+			shown ??= child
+			result += text
+		}
+	})
+
+	if (whole && shown !== undefined && chars.length === field.texts.length + 3) {
+		const kept = [
+			...shown.marks.filter(mark => FORMATTED.has(mark.type)),
+			...(paragraph.nodeAt(field.begin)?.marks.filter(mark => CHANGES.includes(mark.type)) ?? [])
+		]
+
+		tr.replaceWith(
+			start + field.begin,
+			start + field.end + 1,
+			nodes.field.create({ type: fieldCodeType(code), instruction: code, result }, null, kept)
+		)
+	} else for (const offset of chars.reverse()) tr.delete(start + offset, start + offset + 1)
+}
+
+// What a field's result reads as of `node` (fields/result.ts), or undefined where a result cannot hold it.
+function resultText(node: Node): string | undefined {
+	if (UNRESULTED.some(type => type.isInSet(node.marks) !== undefined)) return undefined
+
+	switch (node.type) {
+		case nodes.text:
+			return node.text ?? ""
+		case nodes.tab:
+			return "\t"
+		case nodes.break:
+			return node.attrs["type"] === "textWrapping" ? "\n" : undefined
+		case nodes.proof_err:
+		case nodes.rendered_break:
+			return ""
+		case nodes.field:
+			return survivorsOf(node).length === 0 && node.attrs["update"] === null && node.attrs["state"] === null
+				? (node.attrs["result"] as string)
+				: undefined
+	}
+
+	return undefined
+}
+
+// Marks a field's result cannot hold on part of it.
+const UNRESULTED = [docxSchema.marks.format_change, docxSchema.marks.content_control, docxSchema.marks.wrapper]
+const CHANGES = [...DELETING, ...INSERTING]
 
 // Whether [from, to) of `doc` holds content inserted while tracking: all of it by the author of `deletion`
 // (paragraph marks too), none of it, or some.
@@ -665,7 +1081,7 @@ function repair(transactions: readonly Transaction[], state: EditorState): Trans
 	const tr = repairCharacters(transactions, state)
 
 	rejoinCodes(transactions, tr)
-	wholeDeletions(transactions, tr)
+	settle(transactions, tr, wholeDeletions(transactions, tr))
 	unformatResults(transactions, tr)
 	unformattable(transactions, tr)
 
@@ -721,9 +1137,11 @@ function repairCharacters(transactions: readonly Transaction[], state: EditorSta
 	const tr = state.tr
 	const ranges: [number, number][] = []
 
-	// Fields an edit took a separate or instruction text of: whole (the innermost holding where it went).
+	// Fields an edit took a separate or instruction text of: whole (the innermost holding where it went). Tracked
+	// changes resolved in a code leave a field that still has one.
 	if (cut.length > 0) {
 		const fields = fieldRanges(doc)
+		const resolved = resolution(transactions)
 
 		for (const point of cut) {
 			let inner: [number, number] | undefined
@@ -731,7 +1149,7 @@ function repairCharacters(transactions: readonly Transaction[], state: EditorSta
 			for (const field of fields)
 				if (field[0] < point && point < field[1] && (inner === undefined || field[0] > inner[0])) inner = field
 
-			if (inner !== undefined && !kept.has(inner[0])) ranges.push(inner)
+			if (inner !== undefined && !kept.has(inner[0]) && !(resolved && complete(doc, inner[0]))) ranges.push(inner)
 		}
 	}
 
