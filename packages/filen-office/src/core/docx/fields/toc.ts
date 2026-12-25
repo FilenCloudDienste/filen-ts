@@ -1,5 +1,7 @@
 import type { Mark, Node } from "prosemirror-model"
 import type { Transaction } from "prosemirror-state"
+import { genericFamily } from "../../drawingml/paintShared"
+import { digitEm } from "../../sheet/sizes/sizes"
 import { DEFAULT_EDIT_STRINGS, type DocxEditContext } from "../edit/context"
 import {
 	NO_MARKERS,
@@ -8,13 +10,14 @@ import {
 	markerNodeAttrs,
 	paragraphAttrsOf,
 	survivorsOf,
+	type IndentAttrs,
 	type MarkerList,
 	type SpacingAttrs
 } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import { FieldCharType, Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
-import type { ParagraphProps } from "../props/index"
+import type { ParagraphProps, ResolvedIndent, ResolvedRunProps, TabStop } from "../props/index"
 import { bodySectionProps, sectionPropsAt, textColumnWidth } from "../stories/bodySection"
 import { hasStyleDefinition } from "../write/styles"
 import { seqIdentifier } from "./captions"
@@ -691,7 +694,8 @@ export function tocEntries(
 				if (child.type === nodes.field) {
 					const code = parseFieldCode(child.attrs["instruction"] as string)
 
-					if (code.type === "SEQ" && code.args[0]?.toLowerCase() === caption) has = true
+					// One naming a bookmark repeats its number: no caption of its own.
+					if (code.type === "SEQ" && code.args[0]?.toLowerCase() === caption && code.args[1] === undefined) has = true
 				}
 			})
 
@@ -831,7 +835,7 @@ export function buildToc(input: TocBuildInput): TocBuild {
 	const width = textWidth(input)
 	const noProof = marks.no_proof.create({ value: true })
 	const webHidden = options.webHidden ? marks.web_hidden.create({ value: true }) : undefined
-	const specs: { level: number; content: Node[]; tab: boolean }[] = []
+	const specs: { level: number; number: string; content: Node[]; tab: boolean }[] = []
 
 	for (const entry of entries) {
 		let name = entry.bookmark?.name
@@ -853,7 +857,7 @@ export function buildToc(input: TocBuildInput): TocBuild {
 
 		content.push(...textContent(entry.number, textMarks, link), ...textContent(entry.text, textMarks, link))
 
-		const numbered = options.omit === undefined || entry.level < options.omit[0] || entry.level > options.omit[1]
+		const numbered = pageNumbered(options, entry.level)
 
 		if (numbered) {
 			if (options.separator !== undefined) content.push(...textContent(options.separator, page, link))
@@ -875,10 +879,10 @@ export function buildToc(input: TocBuildInput): TocBuild {
 			)
 		}
 
-		specs.push({ level: entry.level, content, tab: numbered && options.separator === undefined })
+		specs.push({ level: entry.level, number: entry.number, content, tab: numbered && options.separator === undefined })
 	}
 
-	if (specs.length === 0) specs.push({ level: 1, content: [docxSchema.text(context.strings.noTocEntries)], tab: false })
+	if (specs.length === 0) specs.push({ level: 1, number: "", content: [docxSchema.text(context.strings.noTocEntries)], tab: false })
 
 	const code =
 		input.head !== undefined
@@ -899,7 +903,8 @@ export function buildToc(input: TocBuildInput): TocBuild {
 	)
 	// The end in the last entry; a table of one paragraph ends in one of its own after it (a field within one
 	// paragraph is no table: it would read back as a field of that paragraph).
-	if (specs.length === 1 && input.head !== "title" && input.tail !== "whole") specs.push({ level: 1, content: [], tab: false })
+	if (specs.length === 1 && input.head !== "title" && input.tail !== "whole")
+		specs.push({ level: 1, number: "", content: [], tab: false })
 	if (input.tail === undefined) (specs[specs.length - 1] as { content: Node[] }).content.push(nodes.field_char.create({ kind: "end" }))
 
 	const paragraphs = specs.map((spec, index) =>
@@ -908,6 +913,7 @@ export function buildToc(input: TocBuildInput): TocBuild {
 			input,
 			options.figures,
 			spec.level,
+			spec.number,
 			width,
 			spec.content,
 			spec.tab,
@@ -918,14 +924,189 @@ export function buildToc(input: TocBuildInput): TocBuild {
 	return { paragraphs, bookmarks }
 }
 
+// About how wide an entry's list number is drawn, in twips, as nothing measures text here: digits at the font's own
+// width where it is known, all else by character class, for a proportional font at the wide end of the common ones
+// (Arial, Times New Roman, Verdana).
+function numberWidth(number: string, run: ResolvedRunProps): number {
+	const fixed = genericFamily(run.fonts.ascii) === "monospace"
+	const digit = (run.bold ? undefined : digitEm(run.fonts.ascii)) ?? 0.64
+	let ems = 0
+	let count = 0
+
+	for (const char of run.caps ? number.toUpperCase() : number) {
+		count++
+
+		// Full-width: East Asian characters, circled and Roman number signs.
+		if (char >= "\u2100") ems += 1
+		else if (fixed) ems += 0.61
+		else if (char >= "0" && char <= "9") ems += digit
+		else if (/[\s\p{P}ijlrt]/u.test(char)) ems += 0.3
+		else if (char === "I") ems += 0.33
+		else ems += /\p{Lu}/u.test(char) ? 0.7 : 0.64
+	}
+
+	return ems * run.size * (run.bold && !fixed ? 11 : 10) + count * Math.max(0, run.spacing)
+}
+
+function leftStop(stop: TabStop): boolean {
+	return stop.alignment === "left" || stop.alignment === "start" || stop.alignment === "num"
+}
+
+function directTabs(paragraph: Node): readonly TabStop[] {
+	return (paragraph.attrs["tabs"] as readonly TabStop[] | null) ?? []
+}
+
+// A resolved stop as the paragraph's own states it.
+function ownStop(stop: TabStop): TabStop {
+	return stop.alignment === "end" ? { ...stop, alignment: "right" } : stop.alignment === "start" ? { ...stop, alignment: "left" } : stop
+}
+
+function clearStop(position: number): TabStop {
+	return Object.freeze({ alignment: "clear", position })
+}
+
+function sortedTabs(tabs: TabStop[]): readonly TabStop[] | null {
+	return tabs.length === 0 ? null : Object.freeze(tabs.sort((a, b) => a.position - b.position))
+}
+
+// The direct indent that hangs `hanging` before `start`, the end indent kept. Character units win over twips: those of
+// the style are switched off (0).
+function hangingIndent(indent: ResolvedIndent, start: number, hanging: number): IndentAttrs {
+	return Object.freeze({
+		start,
+		hanging,
+		...(indent.startChars === undefined ? {} : { startChars: 0 }),
+		...(indent.firstLineChars === undefined ? {} : { hangingChars: 0 }),
+		...(indent.endChars === undefined ? { end: indent.end } : { endChars: indent.endChars })
+	})
+}
+
+// The attributes of an entry `paragraph` that put its text at a left stop after its list number, whose tab the page
+// number's right stop would take otherwise. Undefined where a left stop or a hanging indent past the number serves
+// already, or default stops do. The stop is, as Word sets it, 440 twips per level, further on by 220 past a deep
+// indent or a wide number. It replaces the stops before it, and a hanging indent moves to it: a short title would
+// end before the new stop when the number still fits an old one, and its page number would land there. OpenDocument
+// has no form to clear a style's stop: an entry its style gives one the number runs past stays as it is.
+function numberTabs(session: DocxEditorSession, paragraph: Node, level: number, number: string): Record<string, unknown> | undefined {
+	if (!number.endsWith("\t")) return undefined
+
+	const formats = session.formats
+	const format = formats.paragraph(paragraph)
+	const { indent, tabs } = format.props
+	const styleId = paragraph.attrs["styleId"] as string | null
+	// A "toc N" just added to the styles is not resolved yet.
+	const added = styleId !== null && session.context.styles.byId(styleId) === undefined
+	const start = added ? (tocIndent(level)?.start ?? 0) : indent.start
+	const from = start + indent.firstLine
+	const end = Math.ceil(from + numberWidth(number.slice(0, -1), formats.styleRun(format, [])))
+	const stops = tabs.filter(stop => stop.alignment !== "bar" && stop.position > from)
+	const next = stops.find(stop => stop.position > end)
+
+	if (next === undefined || next.alignment === "start" || next.alignment === "num" || (indent.firstLine < 0 && start > end))
+		return undefined
+
+	let position = 440 * level
+
+	while (position <= end) position += 220
+
+	if (position >= next.position) position = end
+
+	const odt = session.context.format === "odt"
+	const passed = stops.filter(stop => stop.position <= end && stop.position !== position).map(stop => stop.position)
+	const styled = formats.styleParagraph(styleId).props.tabs
+	const cleared = passed.filter(at => styled.some(stop => stop.position === at))
+
+	if (odt && cleared.length > 0) return undefined
+
+	// A list of stops there replaces the style's (style:tab-stops): the entry's own holds all.
+	const own = (odt ? tabs.map(ownStop) : directTabs(paragraph)).filter(
+		stop => stop.position !== position && !passed.includes(stop.position)
+	)
+	const attrs: Record<string, unknown> = {
+		tabs: sortedTabs([...own, ...cleared.map(clearStop), Object.freeze({ alignment: "left", position })])
+	}
+
+	if (indent.firstLine < 0) attrs["indent"] = hangingIndent(indent, position, position - from)
+
+	return attrs
+}
+
+// The attributes of an entry `paragraph` whose only tab is its page number's that take away the left stops before the
+// right one: they are for list numbers (its template may be a numbered entry of its level), and a title ending before
+// one would have its page number there. Undefined where it has none. A hanging indent the table has at such a stop
+// (numberTabs puts one there) goes too. In an OpenDocument text the style's stay (numberTabs).
+function pageTabs(session: DocxEditorSession, paragraph: Node): Record<string, unknown> | undefined {
+	const formats = session.formats
+	const { indent, tabs } = formats.paragraph(paragraph).props
+	const style = formats.styleParagraph(paragraph.attrs["styleId"] as string | null).props
+	const from = indent.start + indent.firstLine
+	const right = tabs.find(stop => stop.alignment === "end" && stop.position > from)?.position ?? 0
+	const left = tabs.filter(stop => leftStop(stop) && stop.position > from && stop.position < right).map(stop => stop.position)
+
+	const odt = session.context.format === "odt"
+	const own = directTabs(paragraph)
+
+	if (left.length === 0 || (odt && !own.some(stop => left.includes(stop.position)))) return undefined
+
+	const cleared = odt ? [] : left.filter(at => style.tabs.some(stop => stop.position === at))
+	const rest = own.filter(stop => !left.includes(stop.position))
+	const styled = (stop: TabStop): boolean =>
+		style.tabs
+			.map(ownStop)
+			.some(other => other.position === stop.position && other.alignment === ownStop(stop).alignment && other.leader === stop.leader)
+	const attrs: Record<string, unknown> = {
+		tabs: odt && rest.every(styled) ? null : sortedTabs([...rest, ...cleared.map(clearStop)])
+	}
+
+	if (paragraph.attrs["indent"] !== null && indent.firstLine < 0 && own.some(stop => leftStop(stop) && stop.position === indent.start))
+		attrs["indent"] = style.indent.start + style.indent.firstLine === from ? null : hangingIndent(indent, from, 0)
+
+	return attrs
+}
+
+// The attributes that place the tabs of an entry `paragraph` (undefined: none). `tab`: whether one is before its page
+// number.
+function placedTabs(
+	session: DocxEditorSession,
+	paragraph: Node,
+	level: number,
+	number: string,
+	tab: boolean
+): Record<string, unknown> | undefined {
+	const pageOnly = tab && paragraph.children.filter(node => node.type === nodes.tab).length === 1
+
+	return pageOnly ? pageTabs(session, paragraph) : numberTabs(session, paragraph, level, number)
+}
+
+// Whether the entries of `level` show page numbers.
+function pageNumbered(options: TocOptions, level: number): boolean {
+	return options.omit === undefined || level < options.omit[0] || level > options.omit[1]
+}
+
+// The direct tabs a numbered entry takes from its template: from an entry without a number, not the ones that clear the
+// style's left stops (pageTabs).
+function numberedTabs(session: DocxEditorSession, props: ParagraphProps): readonly TabStop[] | null {
+	const own = props.tabs ?? []
+
+	if (own.length === 0 || own.some(leftStop)) return props.tabs ?? null
+
+	const style = session.formats.styleParagraph(props.styleId ?? null).props.tabs
+
+	return sortedTabs(
+		own.filter(stop => stop.alignment !== "clear" || !style.some(other => leftStop(other) && other.position === stop.position))
+	)
+}
+
 // An entry paragraph of level `level`: the table's own paragraph of that style when it has one (its direct
 // properties stay, as Word keeps them), else a new one styled "toc N" with Word's right tab at the margin when
-// the style has none.
+// the style has none. Either with a left stop for the entry's list number where it has none, and without one where the
+// entry has no number.
 function entryParagraph(
 	session: DocxEditorSession,
 	input: TocBuildInput,
 	figures: boolean,
 	level: number,
+	number: string,
 	width: number,
 	content: readonly Node[],
 	tab: boolean,
@@ -942,6 +1123,8 @@ function entryParagraph(
 		const props: ParagraphProps = context.store.paragraph(part.document, part.paragraphs.pPr[row] ?? -1)
 
 		Object.assign(attrs, { src: template, ...paragraphAttrsOf(props) })
+
+		if (number.endsWith("\t")) attrs["tabs"] = numberedTabs(session, props)
 	} else if (styleId === null) {
 		Object.assign(attrs, figures ? { spacing: FIGURES_SPACING } : { spacing: TOC_SPACING, indent: tocIndent(level) })
 	}
@@ -953,7 +1136,10 @@ function entryParagraph(
 			attrs["tabs"] = Object.freeze([Object.freeze({ alignment: "right", position: width - 10, leader: "dot" })])
 	}
 
-	return nodes.paragraph.create(attrs, content)
+	const paragraph = nodes.paragraph.create(attrs, content)
+	const placed = placedTabs(session, paragraph, level, number, tab)
+
+	return placed === undefined ? paragraph : nodes.paragraph.create({ ...attrs, ...placed }, content)
 }
 
 // Puts the bookmarks of `build` around their headings' text (`tr`: a transaction of the session's document), what it
@@ -970,7 +1156,14 @@ export function addTocBookmarks(tr: Transaction, build: TocBuild): void {
 // Gives the entries of `region`, a table built from `entries`, the list numbers of `now`: the same headings once laid
 // out with the table in place. Leaves the entries alone when the headings are others by then, and one that no longer
 // starts with its number.
-export function renumberToc(tr: Transaction, region: TocRegion, entries: readonly TocEntry[], now: readonly TocEntry[]): void {
+export function renumberToc(
+	tr: Transaction,
+	session: DocxEditorSession,
+	options: TocOptions,
+	region: TocRegion,
+	entries: readonly TocEntry[],
+	now: readonly TocEntry[]
+): void {
 	if (now.length !== entries.length) return
 
 	const starts: number[] = []
@@ -1015,6 +1208,12 @@ export function renumberToc(tr: Transaction, region: TocRegion, entries: readonl
 			start + offset + before.length,
 			textContent(number, first.marks, marks.char_style.removeFromSet(first.marks))
 		)
+
+		const level = entries[k]?.level ?? 1
+		const tab = options.separator === undefined && pageNumbered(options, level)
+		const placed = placedTabs(session, tr.doc.resolve(start).parent, level, number, tab)
+
+		for (const [name, value] of Object.entries(placed ?? {})) tr.setNodeAttribute(start - 1, name, value)
 	}
 }
 

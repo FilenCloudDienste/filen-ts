@@ -118,6 +118,41 @@ describe("Unlink Fields (Ctrl+Shift+F9)", () => {
 		expect(text(editor)).toBe("1 of a\tb")
 	})
 
+	it("keeps non-breaking hyphens, symbols and positional tabs of a result", async () => {
+		const run = "<w:t>Figure 1</w:t><w:noBreakHyphen/><w:t>2</w:t>"
+		const content = `<w:r>${run}</w:r><w:r><w:softHyphen/><w:sym w:font="Symbol" w:char="F0B0"/><w:sym w:font="Symbol" w:char="D800"/><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/><w:t>x</w:t></w:r>`
+		const reference =
+			'<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF Fig </w:instrText></w:r>' +
+			`<w:r><w:fldChar w:fldCharType="separate"/></w:r>${content}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+		const opened = await open(`<w:p>${reference}</w:p>`)
+		const editor = opened.editor
+
+		expect(editor.session.state.doc.firstChild?.firstChild?.attrs["result"]).toBe("Figure 1\u20112\uf0b0\tx")
+		expect(await documentXml(opened)).toContain(reference)
+
+		select(editor, 1)
+		expect(editor.execute({ type: "field.unlink" })).toBe(true)
+		expect(text(editor)).toBe("Figure 1\u20112\uf0b0\tx")
+		expect(await documentXml(opened)).toContain("Figure 1\u20112\uf0b0")
+	})
+
+	it("records no change when a tracked update gives a reference the hyphenated text it has", async () => {
+		const run = "<w:r><w:t>Figure 1</w:t><w:noBreakHyphen/><w:t>2</w:t></w:r>"
+		const reference =
+			'<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF Fig </w:instrText></w:r>' +
+			`<w:r><w:fldChar w:fldCharType="separate"/></w:r>${run}<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+		const opened = await open(
+			`<w:p><w:bookmarkStart w:id="3" w:name="Fig"/>${run}<w:bookmarkEnd w:id="3"/></w:p><w:p>${reference}</w:p>`
+		)
+		const before = opened.editor.session.state.doc
+
+		opened.context.identity.author = "Ann Lee"
+		opened.context.review.tracking = true
+		expect(await opened.editor.execute({ type: "field.updateAll" })).toBe(true)
+		expect(opened.editor.session.state.doc.eq(before)).toBe(true)
+		expect(await documentXml(opened)).toContain(reference)
+	})
+
 	it("keeps a bookmark inside the field's result", async () => {
 		const opened = await open(
 			'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>' +

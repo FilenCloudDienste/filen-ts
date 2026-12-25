@@ -124,6 +124,7 @@ export function storedResult(part: StoryPart, first: number, last: number, simpl
 
 				break
 			case Item.Tab:
+			case Item.PositionalTab:
 				if (!code) add(item, "\t")
 
 				break
@@ -132,6 +133,17 @@ export function storedResult(part: StoryPart, first: number, last: number, simpl
 				if (!code) add(item, "\n")
 
 				break
+			case Item.NoBreakHyphen:
+				if (!code) add(item, "\u2011")
+
+				break
+			case Item.Symbol: {
+				const char = part.aux[item] ?? -1
+
+				if (!code && char > 0 && char <= 0x10ffff && (char < 0xd800 || char > 0xdfff)) add(item, String.fromCodePoint(char))
+
+				break
+			}
 		}
 	}
 

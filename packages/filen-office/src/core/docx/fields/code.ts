@@ -1,5 +1,6 @@
 import { languageTag, pictureDate } from "../forms/dates"
 import { numericDatePicture, shortTimePicture } from "./datePictures"
+import { DEFAULT_SYMBOLS, type FormulaSymbols } from "./formula"
 
 // Field codes (ECMA-376 Part 1 §17.16.1): the instruction parsed into its type, arguments and switches, the
 // general formatting switches \* that change case (§17.16.4.3), numeric pictures \# (§17.16.4.2) and DATE/TIME results
@@ -98,9 +99,22 @@ function tokenize(instruction: string): Token[] {
 			continue
 		}
 
-		let end = at
+		// A word ends at a switch written without a space ("REF Fig1\h"); a doubled backslash in it is an escaped one
+		// and stays as written. The first word, the type, ends at any backslash and at a quote (fieldCodeType).
+		const first = out.length === 0
+		let end = at + 1
 
-		while (end < length && !/\s/.test(instruction[end] ?? "")) end++
+		while (end < length && !/\s/.test(instruction[end] ?? "")) {
+			if (first && instruction[end] === '"') break
+
+			if (instruction[end] === "\\") {
+				if (first || instruction[end + 1] !== "\\") break
+
+				end++
+			}
+
+			end++
+		}
 
 		out.push({ value: instruction.slice(at, end), quoted: false, switch: false })
 		at = end
@@ -207,21 +221,56 @@ export function caseFormat(text: string, code: FieldCode): string {
 // The most decimal places Number.prototype.toFixed accepts.
 const MAX_FIXED_DIGITS = 100
 
-// Digits with a comma before every group of three from the right.
-function groupThousands(digits: string): string {
-	let out = digits.slice(0, digits.length % 3 || 3)
+// What a \# picture section's "." and "," stand for: its decimal separator and the one grouping digits.
+interface PictureSeparators {
+	readonly decimal: string
+	readonly group: string
+}
 
-	for (let at = out.length; at < digits.length; at += 3) out += `,${digits.slice(at, at + 3)}`
+const POINT_SEPARATORS: PictureSeparators = { decimal: ".", group: "," }
+const COMMA_SEPARATORS: PictureSeparators = { decimal: ",", group: "." }
 
-	return out
+// The separators numbers are written with where the decimal symbol is `decimal`.
+export function separatorsOf(decimal: string): PictureSeparators {
+	return decimal === "," ? COMMA_SEPARATORS : POINT_SEPARATORS
+}
+
+// A picture section with the text that is no placeholder masked: quoted text, and the separators before its first
+// digit place (but for one right before it) and after its last.
+function maskedSection(section: string): string {
+	const text = section.replace(/'[^']*'?/g, quote => "'".repeat(quote.length))
+	const start = text.search(/[.,]?[0#x]/)
+	const end = Math.max(text.lastIndexOf("0"), text.lastIndexOf("#"), text.lastIndexOf("x")) + 1
+
+	if (start < 0) return text.replace(/[.,]/g, "'")
+
+	return text.slice(0, start).replace(/[.,]/g, "'") + text.slice(start, end) + text.slice(end).replace(/[.,]/g, "'")
+}
+
+// How `section` (masked) is read where numbers are written with `separators`. In a decimal comma
+// document a picture may still be one written with a decimal point: of both separators the last is the decimal
+// one; a lone "." groups when three places follow it; a lone "," is the decimal one unless it groups ("#,##0", or
+// the short ",##0" and ",0" before any place).
+function sectionSeparators(section: string, separators: PictureSeparators): PictureSeparators {
+	if (separators.decimal !== ",") return separators
+
+	const comma = section.lastIndexOf(",")
+	const point = section.lastIndexOf(".")
+
+	if (comma >= 0 && point >= 0) return comma > point ? COMMA_SEPARATORS : POINT_SEPARATORS
+	if (point >= 0) return (section.slice(point).match(/[0#x]/g)?.length ?? 0) === 3 ? COMMA_SEPARATORS : POINT_SEPARATORS
+
+	return comma !== section.indexOf(",") || /(?:#|^[^0#x]*),##0(?![0#x])|^[^0#x]*,0(?![0#x])/.test(section)
+		? POINT_SEPARATORS
+		: COMMA_SEPARATORS
 }
 
 // A number under a \# numeric picture (§17.16.4.2, as Microsoft's "Format field results" describes it): 0 a
 // digit (zero when none), # a digit (a space when none), x a digit that drops the digits to its left (rounding
-// to its right), "." the decimal point, "," digit grouping, "-" a minus for a negative number (else a space),
-// "+" a plus or minus (a space for zero), text in single quotes and any other character as written; up to three
-// sections (positive;negative;zero).
-export function numericPicture(value: number, picture: string): string {
+// to its right), "." the decimal point, "," digit grouping (the other way round where `symbols` has a decimal
+// comma), "-" a minus for a negative number (else a space), "+" a plus or minus (a space for zero), text in single
+// quotes and any other character as written; up to three sections (positive;negative;zero).
+export function numericPicture(value: number, picture: string, symbols: Pick<FormulaSymbols, "decimal"> = DEFAULT_SYMBOLS): string {
 	const sections = splitUnquoted(picture, ";")
 	const section =
 		value < 0 && sections.length > 1
@@ -231,19 +280,10 @@ export function numericPicture(value: number, picture: string): string {
 				: (sections[0] ?? "")
 	const negativeSection = value < 0 && sections.length > 1
 	const magnitude = Math.abs(value)
-	// The section's characters outside quotes (quoted text is no placeholder), and its decimal point there.
-	const quoted: boolean[] = []
-
-	for (let at = 0, inside = false; at < section.length; at++) {
-		if (section[at] === "'") inside = !inside
-
-		quoted.push(inside || section[at] === "'")
-	}
-
-	const isCode = (at: number, chars: string): boolean => quoted[at] !== true && chars.includes(section[at] ?? "")
-	let point = -1
-
-	for (let at = 0; at < section.length && point < 0; at++) if (isCode(at, ".")) point = at
+	const masked = maskedSection(section)
+	const written = separatorsOf(symbols.decimal)
+	const read = sectionSeparators(masked, written)
+	const point = masked.indexOf(read.decimal)
 
 	let places = 0
 	let zeros = 0
@@ -252,23 +292,29 @@ export function numericPicture(value: number, picture: string): string {
 	let truncate = -1
 	let grouping = false
 
-	for (let at = 0; at < section.length; at++) {
+	for (let at = 0; at < masked.length; at++) {
+		const char = masked[at] ?? ""
+		const place = "0#x".includes(char)
+
 		if (point >= 0 && at > point) {
-			if (isCode(at, "0#x")) decimals++
-			if (isCode(at, "#")) optional++
+			if (place) decimals++
+			if (char === "#") optional++
 
 			continue
 		}
 
-		if (isCode(at, "0#x")) places++
-		if (isCode(at, "0")) zeros++
-		if (isCode(at, "x")) truncate = places
-		if (isCode(at, ",")) grouping = true
+		if (place) places++
+		if (char === "0") zeros++
+		if (char === "x") truncate = places
+		if (char === read.group) grouping = true
 	}
 
-	const [whole = "0", fixed = ""] = magnitude.toFixed(Math.min(decimals, MAX_FIXED_DIGITS)).split(".")
+	const fixed = magnitude.toFixed(Math.min(decimals, MAX_FIXED_DIGITS))
+	// toFixed gives numbers from 1e21 an exponent, which no places can hold: the first one writes it whole.
+	const exponent = fixed.includes("e") ? fixed.replace(".", written.decimal) : undefined
+	const [whole = "0", rounded = ""] = exponent === undefined ? fixed.split(".") : []
 	// Places past what toFixed gives are zeros at any double's precision.
-	const fraction = decimals > MAX_FIXED_DIGITS && fixed !== "" ? fixed.padEnd(decimals, "0") : fixed
+	const fraction = decimals > MAX_FIXED_DIGITS && rounded !== "" ? rounded.padEnd(decimals, "0") : rounded
 	let digits = whole.replace(/^0+(?=\d)/, "")
 
 	if (digits === "0" && zeros === 0 && decimals > 0) digits = ""
@@ -277,18 +323,17 @@ export function numericPicture(value: number, picture: string): string {
 
 	// An x keeps itself and the places after it.
 	if (truncate > 0) digits = digits.slice(Math.max(0, digits.length - (places - truncate + 1)))
-	if (grouping) digits = digits.replace(/\d+/g, groupThousands)
 
 	// Places no digit fills show as spaces.
-	const integer = " ".repeat(Math.max(0, places - digits.replace(/,/g, "").length)) + digits
+	const integer = digits.padStart(places, " ")
 	let fractionDigits = fraction
 
 	// Optional trailing fraction digits (#) are dropped when zero.
 	for (let k = 0; k < optional && fractionDigits.endsWith("0"); k++) fractionDigits = fractionDigits.slice(0, -1)
 
 	let out = ""
-	let integerDone = false
-	let fractionDone = false
+	let integerAt = 0
+	let fractionAt = 0
 	let signDone = false
 
 	for (let at = 0; at < section.length; at++) {
@@ -303,26 +348,38 @@ export function numericPicture(value: number, picture: string): string {
 			continue
 		}
 
-		if ("0#x,".includes(char) && (point < 0 || at < point)) {
-			if (!integerDone) {
-				out += integer
-				integerDone = true
+		if ("0#x".includes(char)) {
+			if (point >= 0 && at > point) {
+				out += fractionDigits[fractionAt++] ?? ""
+
+				continue
+			}
+
+			if (exponent !== undefined) {
+				if (integerAt++ === 0) out += exponent
+
+				continue
+			}
+
+			// The first place also takes the digits there are no places for.
+			const end = integerAt === 0 ? integer.length - places + 1 : integerAt + 1
+
+			for (; integerAt < end; integerAt++) {
+				const digit = integer[integerAt] ?? ""
+				const after = integer.length - 1 - integerAt
+
+				out += grouping && digit !== " " && after > 0 && after % 3 === 0 ? digit + written.group : digit
 			}
 
 			continue
 		}
+
+		if (masked[at] === read.group && (point < 0 || at < point)) continue
 
 		if (at === point) {
-			if (fractionDigits !== "") out += "."
-
-			continue
-		}
-
-		if ("0#x".includes(char)) {
-			if (!fractionDone) {
-				out += fractionDigits
-				fractionDone = true
-			}
+			// A picture without integer places (".00") still shows the integer digits.
+			if (places === 0) out += exponent ?? digits
+			if (fractionDigits !== "") out += written.decimal
 
 			continue
 		}

@@ -23,6 +23,11 @@ const DIGIT_EMS: ReadonlyMap<string, number> = new Map([
 const DEFAULT_DIGIT_EM = 1038 / 2048
 const DEFAULT_FONT_POINTS = 11
 
+// The widest digit of a font's regular face, in ems; undefined for a font of no known width.
+export function digitEm(font: string): number | undefined {
+	return DIGIT_EMS.get(font.trim().toLowerCase())
+}
+
 // Font sizes go to 409 points (Excel's limit): the widest digit any font of a known width has there.
 export const MAX_DIGIT_PX = Math.ceil(409 * PX_PER_POINT * Math.max(DEFAULT_DIGIT_EM, ...DIGIT_EMS.values()))
 
@@ -54,7 +59,7 @@ const EXCEL_DIGITS: ReadonlyMap<string, number> = new Map([
 // workbook's columns keep their character counts' proportions, unmeasured.
 export function workbookDigitPx(font: string | undefined, points: number | undefined): number {
 	const family = (font ?? "Calibri").trim().toLowerCase()
-	const em = DIGIT_EMS.get(family) ?? DEFAULT_DIGIT_EM
+	const em = digitEm(family) ?? DEFAULT_DIGIT_EM
 	const size = points !== undefined && Number.isFinite(points) && points > 0 ? Math.min(points, 409) : DEFAULT_FONT_POINTS
 	const excel = EXCEL_DIGITS.get(`${family} ${String(size)}`)
 

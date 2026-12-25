@@ -2,7 +2,8 @@
 // + - * / ^ and % (a percentage), comparisons = < <= > >= <> (1 or 0), parentheses, Word's functions (ABS, AND,
 // AVERAGE, COUNT, DEFINED, FALSE, IF, INT, MAX, MIN, MOD, NOT, OR, PRODUCT, ROUND, SIGN, SUM, TRUE), bookmarks
 // holding a number, and in a table the cells around the field (ABOVE, BELOW, LEFT, RIGHT) and cell references
-// (A1, A1:B3, R1C2: columns count cells, rows count from 1).
+// (A1, A1:B3, R1C2: columns count cells, rows count from 1; A:C, whole columns, in the functions over any number of
+// arguments).
 
 export type FormulaDirection = "ABOVE" | "BELOW" | "LEFT" | "RIGHT"
 
@@ -18,7 +19,8 @@ export interface CellRange {
 export interface FormulaScope {
 	// The numbers of the cells in a direction from the field's cell; undefined outside a table.
 	direction(direction: FormulaDirection): readonly number[] | undefined
-	// The numbers of the cells of `range` (cells without one left out); undefined outside a table.
+	// The numbers of the cells of `range` (cells without one left out; a whole column's `bottom` is Infinity);
+	// undefined outside a table.
 	cells(range: CellRange): readonly number[] | undefined
 	// The number a bookmark holds (NaN: none), undefined when the document has no such bookmark.
 	bookmark(name: string): number | undefined
@@ -125,18 +127,32 @@ function tokenize(text: string, symbols: FormulaSymbols): Token[] {
 function cellReference(text: string): { row: number; column: number } | undefined {
 	const a1 = /^([A-Za-z]{1,2})(\d{1,5})$/u.exec(text)
 
-	if (a1 !== null) {
-		const letters = (a1[1] ?? "").toUpperCase()
-		let column = 0
-
-		for (const letter of letters) column = column * 26 + (letter.charCodeAt(0) - 64)
-
-		return { row: Number(a1[2]) - 1, column: column - 1 }
-	}
+	if (a1 !== null) return { row: Number(a1[2]) - 1, column: columnOf(a1[1] ?? "") }
 
 	const r1c1 = /^R(\d{1,5})C(\d{1,5})$/iu.exec(text)
 
 	return r1c1 === null ? undefined : { row: Number(r1c1[1]) - 1, column: Number(r1c1[2]) - 1 }
+}
+
+// The 0-based column of letters A to ZZ.
+function columnOf(letters: string): number {
+	let column = 0
+
+	for (const letter of letters.toUpperCase()) column = column * 26 + (letter.charCodeAt(0) - 64)
+
+	return column - 1
+}
+
+// Whole columns (B:B, A:C); undefined for other names.
+function columnRange(text: string): CellRange | undefined {
+	const match = /^([A-Za-z]{1,2}):([A-Za-z]{1,2})$/u.exec(text)
+
+	if (match === null) return undefined
+
+	const from = columnOf(match[1] ?? "")
+	const to = columnOf(match[2] ?? "")
+
+	return { top: 0, bottom: Infinity, left: Math.min(from, to), right: Math.max(from, to) }
 }
 
 function cellRange(text: string): CellRange | undefined {
@@ -313,13 +329,15 @@ class Parser {
 
 		const bookmark = this.scope.bookmark(token.text)
 
-		if (bookmark === undefined) throw new FormulaError("bookmark", token.text)
+		// No bookmark name holds a colon: a reference that cannot be read.
+		if (bookmark === undefined) throw new FormulaError(token.text.includes(":") ? "syntax" : "bookmark", token.text)
 
 		return Number.isNaN(bookmark) ? 0 : bookmark
 	}
 
-	// The numbers a direction or a cell reference names, undefined for another name.
-	private reference(text: string): readonly number[] | undefined {
+	// The numbers a direction or a cell reference (whole columns too, for a list function: `list`) names, undefined
+	// for another name.
+	private reference(text: string, list = false): readonly number[] | undefined {
 		const upper = text.toUpperCase()
 
 		if (DIRECTIONS.has(upper)) {
@@ -330,7 +348,7 @@ class Parser {
 			return values
 		}
 
-		const range = cellRange(text)
+		const range = cellRange(text) ?? (list ? columnRange(text) : undefined)
 
 		if (range === undefined) return undefined
 
@@ -356,7 +374,7 @@ class Parser {
 			const token = this.tokens[this.at]
 			const next = this.tokens[this.at + 1]
 			const alone = next === undefined || (next.kind === "op" && (next.text === "," || next.text === ")"))
-			const named = list && token?.kind === "name" && alone ? this.reference(token.text) : undefined
+			const named = list && token?.kind === "name" && alone ? this.reference(token.text, true) : undefined
 
 			if (named !== undefined) {
 				this.at++
@@ -544,14 +562,16 @@ export function formulaErrorText(result: Extract<FormulaResult, { ok: false }>):
 	}
 }
 
-// The number text in a cell or bookmark holds: its first number, grouping separators left out; NaN for none.
+// The number text in a cell or bookmark holds: its first number, grouping separators left out; NaN for none. Negative
+// when a minus stands directly before it, when the text starts with a minus and only currency symbols or spaces separate
+// the two ("-$4.00", "-   5.00"), or when the whole text is one amount in parentheses ("($4.00)").
 export function textNumber(text: string, symbols: FormulaSymbols = DEFAULT_SYMBOLS): number {
 	const group = symbols.decimal === "," ? "." : ","
 	const escape = (char: string): string => char.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
-	const match = new RegExp(
-		`([-−]?)(\\d[\\d${escape(group)}]*(?:${escape(symbols.decimal)}\\d+)?|${escape(symbols.decimal)}\\d+)`,
-		"u"
-	).exec(text)
+	const number = `\\d[\\d${escape(group)}]*(?:${escape(symbols.decimal)}\\d+)?|${escape(symbols.decimal)}\\d+`
+	const match =
+		new RegExp(`^\\s*(\\()[\\s\\p{Sc}]*(${number})[\\s\\p{Sc}%]*\\)\\s*$`, "u").exec(text) ??
+		new RegExp(`(^\\s*[-−][\\s\\p{Sc}]*|[-−]?)(${number})`, "u").exec(text)
 
 	if (match === null) return Number.NaN
 
