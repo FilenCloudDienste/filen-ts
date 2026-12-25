@@ -251,6 +251,25 @@ export function mergeWindows(...lists: (readonly number[])[]): number[] {
 	return out
 }
 
+// `windows` over `doc` with every gap a size a gap paragraph can have (2 at least): a gap over one block of size 1
+// alone (a locked block) is held. `windows` itself when there is none.
+export function fillSmallGaps(doc: Node, windows: readonly number[]): readonly number[] {
+	const count = doc.childCount
+	const small: number[] = []
+	let at = 0
+
+	for (let w = 0; at < count; w += 2) {
+		const start = Math.min(count, windows[w] ?? count)
+
+		if (start - at === 1 && doc.child(at).nodeSize < 2) small.push(at, start)
+		if (w >= windows.length) break
+
+		at = Math.max(at, windows[w + 1] ?? 0)
+	}
+
+	return small.length === 0 ? windows : mergeWindows(windows, small)
+}
+
 export function sameWindows(a: readonly number[], b: readonly number[]): boolean {
 	if (a.length !== b.length) return false
 
@@ -271,11 +290,14 @@ export interface WindowedState {
 // screen), each run of the others one gap row of the run's size (positions stay the table's).
 export const ROW_WINDOW_MIN = 40
 
+// The size of the smallest gap row (a row, a cell and a paragraph).
+const GAP_ROW_MIN = 6
+
 const GAP_ROWS = new WeakMap<Node, number>()
 
 function gapRow(size: number, rows: number): Node {
 	const nodes = docxSchema.nodes
-	const paragraph = gapParagraph(Math.max(2, size - 4))
+	const paragraph = gapParagraph(size - 4)
 	const row = nodes.table_row.create(null, nodes.table_cell.create(null, paragraph))
 
 	GAP_ROWS.set(row, rows)
@@ -324,6 +346,13 @@ function windowedTable(table: Node, rows: readonly number[], previous: readonly 
 
 		for (let k = start; k < end; k++) size += table.child(k).nodeSize
 
+		// Smaller than a gap row can be (one cell of a locked block): the rows themselves.
+		if (size < GAP_ROW_MIN) {
+			for (let k = start; k < end; k++) children.push(table.child(k))
+
+			return
+		}
+
 		const found = previous.find(other => other.nodeSize === size && GAP_ROWS.get(other) === end - start && !gaps.includes(other))
 		const node = found ?? gapRow(size, end - start)
 
@@ -351,7 +380,8 @@ function windowedTable(table: Node, rows: readonly number[], previous: readonly 
 
 // The view's state for the session's `real`: the blocks of `windows`, each run of the others one gap paragraph
 // of the run's size (one of `previous` of that size when there is one), and the selection there. A long table
-// held holds the rows `rows` gives for it (all when it gives none).
+// held holds the rows `rows` gives for it (all when it gives none). The windows leave no gap smaller than a gap
+// paragraph (fillSmallGaps).
 export function windowedState(
 	real: EditorState,
 	windows: readonly number[],
@@ -582,7 +612,7 @@ export function tabKey(
 	const state = session.state
 	// A tab character, unless the session refuses it (its document stays as it was).
 	const typeTab = (): boolean => {
-		run(insertTab(state) ?? false)
+		run(insertTab(state, session.formats) ?? false)
 
 		return session.state.doc !== state.doc
 	}

@@ -69,8 +69,15 @@ export interface PagedEditorOptions {
 }
 
 export type PagedEditorEvent =
-	// Pages laid out again (indices), the page count, and whether layout has caught up with the document.
-	| { readonly type: "pages"; readonly changed: readonly number[]; readonly count: number; readonly final: boolean }
+	// Pages laid out again (indices), the page count, and whether layout has caught up with the document. `swapped`:
+	// the pages were only evicted, or laid out again as they were (they show what they did).
+	| {
+			readonly type: "pages"
+			readonly changed: readonly number[]
+			readonly count: number
+			readonly final: boolean
+			readonly swapped?: boolean
+	  }
 	// The selection, composition or caret geometry changed.
 	| { readonly type: "selection" }
 	// Editing moved to another story (the body, a header, a footer, a note): `state` is that story's.
@@ -186,6 +193,8 @@ export class PagedEditor {
 	// The window last kept resident (keepResident), undefined before the first time.
 	private applied: { readonly first: number; readonly last: number } | undefined = undefined
 	private flushQueued = false
+	// The layout announced pages since the last flush.
+	private laidOut = false
 	private flushing = false
 	private finalSeen = false
 	private completeValue: boolean
@@ -990,7 +999,7 @@ export class PagedEditor {
 		if (this.swapped.size === 0 || this.flushQueued || this.flushing) return
 
 		this.flushQueued = true
-		void Promise.resolve().then(() => this.flush())
+		void Promise.resolve().then(() => this.flush(true))
 	}
 
 	get affinity(): Affinity {
@@ -1901,6 +1910,8 @@ export class PagedEditor {
 	private onLayout(event: LayoutEvent): void {
 		if (this.disposed) return
 
+		this.laidOut = true
+
 		if (event.final) {
 			this.finalSeen = true
 
@@ -1917,22 +1928,25 @@ export class PagedEditor {
 		}
 	}
 
-	// Takes pages the layout laid out into the pages shown and tells the view.
-	private flush(): void {
+	// Takes pages the layout laid out into the pages shown and tells the view. `swaps`: run for swapped pages alone.
+	private flush(swaps = false): void {
+		const swapsOnly = swaps && !this.laidOut
+
 		this.flushQueued = false
+		this.laidOut = false
 
 		if (this.disposed) return
 
 		this.flushing = true
 
 		try {
-			this.take()
+			this.take(swapsOnly)
 		} finally {
 			this.flushing = false
 		}
 	}
 
-	private take(): void {
+	private take(swapsOnly: boolean): void {
 		const layout = this.layout
 		const changed: number[] = []
 
@@ -1965,13 +1979,15 @@ export class PagedEditor {
 			this.refreshStale(this.visible.first, this.visible.last, changed)
 		}
 
+		const swapped = swapsOnly && changed.length === 0
+
 		for (const index of this.swapped) if (index < this.shown.length && !changed.includes(index)) changed.push(index)
 
 		this.swapped.clear()
 
 		if (changed.length > 0 || layout.final) {
 			changed.sort((a, b) => a - b)
-			this.emit({ type: "pages", changed, count: this.shown.length, final: layout.final })
+			this.emit({ type: "pages", changed, count: this.shown.length, final: layout.final, ...(swapped ? { swapped } : {}) })
 		}
 
 		this.wakeSettled()
@@ -2230,8 +2246,8 @@ export class PagedEditor {
 	goalX(): number | undefined {
 		const caret = this.caret()
 
-		// A caret in sideways text keeps its goal in the line's frame: the page's x is where it is drawn.
-		return caret?.turn !== undefined ? caret.x : (this.goal ?? caret?.x)
+		// A caret on a line with a frame of its own keeps its goal in that frame: the page's x is where it is drawn.
+		return caret?.along !== undefined ? caret.x : (this.goal ?? caret?.x)
 	}
 
 	// `stepping`: arrow keys may leave an open range by the place before its marker (edit/invariants/openRanges.ts);

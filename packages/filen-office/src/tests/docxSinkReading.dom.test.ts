@@ -1,7 +1,10 @@
 // @vitest-environment happy-dom
+import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import type { PagedEditor, PagedEditorEvent } from "@filen/office/core/docx/paged"
 import { DOCX_READING_LABELS, EditSink } from "@filen/office/react/docx/editor"
+import { RevisionView } from "../core/docx/model/kinds"
 import { ReflowView } from "../react/docx/reflow/view"
 import { NUMBERING_PART } from "./docxEditFixtures"
 import { emptyDocxDocument } from "./docxDocumentStubs.dom"
@@ -61,6 +64,13 @@ async function open() {
 	)
 }
 
+const OMML = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+const symbol = (text: string): string => `<m:r><m:t>${text}</m:t></m:r>`
+const run = (text: string, rPr = ""): string =>
+	`<w:r>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}<w:t xml:space="preserve">${text}</w:t></w:r>`
+const tracked = (tag: "ins" | "del", id: number, text: string): string =>
+	`<w:${tag} w:id="${String(id)}" w:author="A">${tag === "ins" ? run(text) : `<w:r><w:delText xml:space="preserve">${text}</w:delText></w:r>`}</w:${tag}>`
+
 describe("EditSink reading", () => {
 	let host: HTMLDivElement
 
@@ -104,6 +114,273 @@ describe("EditSink reading", () => {
 		sink.setReadingLabels({ ...DOCX_READING_LABELS, footnote: "Fußnote", comment: "Kommentar" })
 		expect(noteRef?.getAttribute("aria-label")).toBe("Fußnote 1")
 		expect(sink.view.dom.querySelector("[role='img'][aria-label='Kommentar']")).not.toBeNull()
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	const nextTurn = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
+	const startOf = (doc: Node, text: string): number => {
+		let found = -1
+
+		doc.descendants((node, pos) => {
+			if (found < 0 && node.isTextblock && node.textContent === text) found = pos + 1
+
+			return found < 0
+		})
+
+		return found
+	}
+	// What assistive technology is given: the text outside aria-hidden elements.
+	const readText = (root: Element): string => {
+		const copy = root.cloneNode(true) as Element
+
+		for (const hidden of copy.querySelectorAll("[aria-hidden='true']")) hidden.remove()
+
+		return copy.textContent
+	}
+	const openSink = async (body: string, options: Partial<Parameters<typeof buildDocx>[0]> = {}): Promise<[PagedEditor, EditSink]> => {
+		const { editor } = await pagedEditor(buildDocx({ ...options, body }))
+
+		return [editor, new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })]
+	}
+
+	it("reads equations as MathML, in the revision view shown", async () => {
+		const [editor, sink] = await openSink(
+			`<w:p>${run("Energy is ")}<m:oMath ${OMML}>${symbol("E")}<w:ins w:id="1" w:author="A">${symbol("c")}</w:ins></m:oMath>${run(" here.")}</w:p>` +
+				`<w:p><m:oMathPara ${OMML}><m:oMath>${symbol("x")}</m:oMath></m:oMathPara></w:p>`
+		)
+		const equations = (): string[] => [...sink.view.dom.querySelectorAll("math")].map(math => math.textContent)
+
+		expect(equations()).toEqual(["Ec", "x"])
+		expect(sink.view.dom.querySelectorAll("math")[1]?.getAttribute("display")).toBe("block")
+
+		const kept = sink.view.dom.querySelectorAll("math")[1]
+
+		// Another layout paints none again.
+		editor.dispatch(editor.state.tr.insertText("!", 1))
+		await editor.whenSettled()
+		await nextTurn()
+		expect(sink.view.dom.querySelectorAll("math")[1]).toBe(kept)
+
+		editor.setView(RevisionView.Original)
+		await editor.whenSettled()
+		await nextTurn()
+		expect(equations()).toEqual(["E", "x"])
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("keeps what the revision view hides from being read: text, rows and cells", async () => {
+		const cell = (text: string, tcPr = ""): string => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/>${tcPr}</w:tcPr>${p(text)}</w:tc>`
+		const [editor, sink] = await openSink(
+			`<w:p>${run("costs ")}${tracked("del", 1, "100")}${tracked("ins", 2, "200")}</w:p>` +
+				'<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>' +
+				`<w:tr>${cell("kept")}${cell("newcell", '<w:cellIns w:id="5" w:author="A"/>')}</w:tr>` +
+				`<w:tr><w:trPr><w:del w:id="3" w:author="A"/></w:trPr>${cell("oldrow")}${cell("oldrow")}</w:tr>` +
+				`<w:tr><w:trPr><w:ins w:id="4" w:author="A"/></w:trPr>${cell("newrow")}${cell("newrow")}</w:tr></w:tbl>${p("After")}`
+		)
+		const dom = sink.view.dom
+
+		expect(editor.view).toBe(RevisionView.Final)
+		expect(readText(dom)).toBe("costs 200keptnewcellnewrownewrowAfter")
+
+		// The document's positions stay: all of it is in the view.
+		expect(dom.textContent).toContain("costs 100200")
+
+		editor.setView(RevisionView.Original)
+		expect(readText(dom)).toBe("costs 100keptoldrowoldrowAfter")
+
+		editor.setView(RevisionView.Markup)
+		expect(readText(dom)).toBe("costs 100200keptnewcelloldrowoldrownewrownewrowAfter")
+		expect(dom.querySelector("[aria-hidden]")).toBeNull()
+
+		// Typed later, in the view shown then.
+		editor.setView(RevisionView.Final)
+		editor.dispatch(editor.state.tr.insertText("!", startOf(editor.state.doc, "After")))
+		expect(readText(dom)).toBe("costs 200keptnewcellnewrownewrow!After")
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("reads hidden text only while formatting marks show it, by the run's resolved formatting", async () => {
+		const styles =
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+			'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+			'<w:style w:type="character" w:styleId="Secret"><w:name w:val="Secret"/><w:rPr><w:vanish/></w:rPr></w:style></w:styles>'
+		const [editor, sink] = await openSink(
+			`<w:p>${run("a")}${run("B", "<w:vanish/>")}${run("C", '<w:rStyle w:val="Secret"/>')}${run("d", '<w:rStyle w:val="Secret"/><w:vanish w:val="0"/>')}</w:p>`,
+			{
+				parts: [
+					{
+						name: "word/styles.xml",
+						contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+						data: styles
+					}
+				],
+				relationships: [{ id: "rIdS", type: "styles", target: "styles.xml" }]
+			}
+		)
+		const dom = sink.view.dom
+
+		expect(readText(dom)).toBe("ad")
+
+		editor.setFormattingMarks(true)
+		expect(readText(dom)).toBe("aBCd")
+
+		editor.setFormattingMarks(false)
+		expect(readText(dom)).toBe("ad")
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("lays no page out again to read list markers while the pages scroll, and reads them after an edit", async () => {
+		const items = Array.from({ length: 400 }, (_, k) => p(`Item ${String(k)} ${"word ".repeat(150)}`, NUMBERED)).join("")
+		const [editor, sink] = await openSink(items, {
+			parts: [NUMBERING_PART(NUMBERING)],
+			relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+		})
+		const events: PagedEditorEvent[] = []
+		const restored: number[] = []
+		const layout = editor.layout
+		const restore = layout.restore.bind(layout)
+
+		editor.setVisible(0, 1)
+		await nextTurn()
+		editor.subscribe(event => events.push(event))
+		layout.restore = (first, last) => {
+			restored.push(first)
+
+			return restore(first, last)
+		}
+
+		for (let page = 20; page < 40; page++) {
+			editor.setVisible(page, page + 1)
+			await nextTurn()
+		}
+
+		expect(events.length).toBeGreaterThan(0)
+		expect(events.every(event => event.type === "pages" && event.final && event.swapped === true && event.changed.length > 0)).toBe(
+			true
+		)
+		// The pages around those in view only, never the caret's.
+		expect(Math.min(...restored)).toBeGreaterThan(8)
+
+		// The first item goes while its page is out of view: the items after it, unchanged, read their new numbers.
+		expect(byText(sink, "Item 1 ")?.textContent.startsWith("2.\t")).toBe(true)
+		events.length = 0
+		editor.dispatch(editor.state.tr.delete(0, editor.state.doc.child(0).nodeSize))
+		await editor.whenSettled()
+		await nextTurn()
+		expect(events.some(event => event.type === "pages" && event.swapped !== true)).toBe(true)
+		expect(byText(sink, "Item 1 ")?.textContent.startsWith("1.\t")).toBe(true)
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	// The list items the view holds whose marker is not their number ("<n>." before "Item <n - 1>").
+	const misread = (sink: EditSink): string[] =>
+		paragraphs(sink)
+			.map(paragraph => paragraph.textContent)
+			.filter(text => text.includes("Item "))
+			.filter(text => {
+				const read = /^(\d+)\.\tItem (\d+) /.exec(text)
+
+				return read === null || Number(read[1]) !== Number(read[2]) + 1
+			})
+	const caretTo = (editor: PagedEditor, pos: number): void => {
+		editor.moveTo({ pos, affinity: 1, page: -1, line: -1, atom: false }, false, false)
+	}
+	const numberedOptions = {
+		parts: [NUMBERING_PART(NUMBERING)],
+		relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+	}
+
+	it("reads the numbers of the items the caret moves among, before and after the pages follow it", async () => {
+		const items = Array.from({ length: 400 }, (_, k) => p(`Item ${String(k)} ${"word ".repeat(150)}`, NUMBERED)).join("")
+		const [editor, sink] = await openSink(items, numberedOptions)
+
+		editor.setVisible(0, 1)
+		await nextTurn()
+
+		for (const item of [30, 200, 180, 399, 0]) {
+			caretTo(editor, startOf(editor.state.doc, editor.state.doc.child(item).textContent))
+			expect(byText(sink, `Item ${String(item)} `)).toBeDefined()
+			expect(misread(sink)).toEqual([])
+
+			const page = editor.caret()?.page ?? -1
+
+			editor.setVisible(page, page + 1)
+			await nextTurn()
+			expect(misread(sink)).toEqual([])
+		}
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("reads the numbers of a long table's rows and of items alike as the caret moves", async () => {
+		const row = (text: string): string =>
+			`<w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${p(text, NUMBERED)}</w:tc></w:tr>`
+		const [editor, sink] = await openSink(
+			`<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${Array.from({ length: 120 }, (_, k) => row(`Item ${String(k)} `)).join("")}</w:tbl>` +
+				Array.from({ length: 120 }, () => p("Same", NUMBERED)).join(""),
+			numberedOptions
+		)
+
+		for (const item of [60, 61, 100]) {
+			caretTo(editor, startOf(editor.state.doc, `Item ${String(item)} `))
+			expect(misread(sink)).toEqual([])
+		}
+
+		// Items with the same text: the views are kept, their numbers are not.
+		const block = 1 + 100
+		let pos = 0
+
+		for (let k = 0; k < block; k++) pos += editor.state.doc.child(k).nodeSize
+
+		caretTo(editor, pos + 1)
+
+		const shown = paragraphs(sink)
+			.map(paragraph => paragraph.textContent)
+			.filter(text => text.endsWith("Same"))
+
+		expect(shown).toEqual(Array.from({ length: shown.length }, (_, k) => `${String(k + 201)}.\tSame`))
+
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("reads the equation of the header being edited, not of one built alike", async () => {
+		const w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+		const header = (name: string, text: string) => ({
+			name: `word/${name}.xml`,
+			contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+			data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="${w}"><w:p><m:oMath ${OMML}>${symbol(text)}</m:oMath></w:p></w:hdr>`
+		})
+		const [editor, sink] = await openSink(
+			`${p("Body")}<w:sectPr xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+				'<w:headerReference w:type="default" r:id="rIdH1"/><w:headerReference w:type="first" r:id="rIdH2"/>' +
+				'<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/><w:titlePg/></w:sectPr>',
+			{
+				parts: [header("header1", "x"), header("header2", "y")],
+				relationships: [
+					{ id: "rIdH1", type: "header", target: "header1.xml" },
+					{ id: "rIdH2", type: "header", target: "header2.xml" }
+				]
+			}
+		)
+		const equations = (): string[] => [...sink.view.dom.querySelectorAll("math")].map(math => math.textContent)
+		const read: string[][] = []
+
+		for (const story of editor.edits.model.stories)
+			if (editor.enterStory(story.index, -1) && editor.activeStory !== editor.body.session.story.story.index) read.push(equations())
+
+		expect(read).toEqual([["x"], ["y"]])
 
 		sink.destroy()
 		editor.dispose()

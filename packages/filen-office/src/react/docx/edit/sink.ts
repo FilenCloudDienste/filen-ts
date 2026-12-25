@@ -1,7 +1,9 @@
-import type { Node } from "prosemirror-model"
-import { Selection, type EditorState } from "prosemirror-state"
-import { EditorView, type NodeView, type NodeViewConstructor, type ViewMutationRecord } from "prosemirror-view"
-import { docxSchema, isWriteCommand } from "../../../core/docx/edit/index"
+import type { Node, NodeType, ResolvedPos } from "prosemirror-model"
+import { NodeSelection, Selection, TextSelection, type EditorState } from "prosemirror-state"
+import { EditorView, type MarkViewConstructor, type NodeView, type NodeViewConstructor, type ViewMutationRecord } from "prosemirror-view"
+import { docxSchema, equationTree, isWriteCommand } from "../../../core/docx/edit/index"
+import type { StoryPart } from "../../../core/docx/model/index"
+import { RevisionFlag, type RevisionView } from "../../../core/docx/model/kinds"
 import {
 	besideNode,
 	docxKeyBindings,
@@ -11,12 +13,19 @@ import {
 	type DocxKeyRun,
 	type PagedEditor
 } from "../../../core/docx/paged/index"
+import { ZERO_WIDTH_ATOMS } from "../../../core/docx/edit/schema"
 import { drawingName } from "../../../core/docx/objects/edit"
+import type { OmmlRevisionView } from "../../../core/math/index"
+import { clusterStart, nextCluster } from "../../../core/text/index"
+import { paintMath } from "../paint/math"
 import { attrText, clipboardMemory, fieldText, plainSlice, plainText, safeClipboardHtml, symbolText, type PastedContent } from "./clipboard"
+import { equationViewOf } from "./equations"
+import { HiddenText, readRevision, readRevisions } from "./hidden"
 import { DOCX_READING_LABELS, sameReadingLabels, showHeadingLevel, type DocxReadingLabels } from "./reading"
-import { StoryInput, textboxAttributes, viewPlugins } from "./storyInput"
+import { focusView, StoryInput, textboxAttributes, viewPlugins } from "./storyInput"
 import {
 	blockIndex,
+	fillSmallGaps,
 	gapRowCount,
 	mergeWindows,
 	rowsAround,
@@ -72,6 +81,13 @@ export interface EditSinkOptions {
 const DEFAULT_WINDOW = 20
 // Rows of a long table held on each side of the selection's ends.
 const ROW_MARGIN = 20
+// Inline atoms that are characters.
+const CHARACTERS: ReadonlySet<NodeType> = new Set([
+	docxSchema.nodes.tab,
+	docxSchema.nodes.break,
+	docxSchema.nodes.hyphen,
+	docxSchema.nodes.symbol
+])
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K): HTMLElementTagNameMap[K] {
 	return document.createElement(tag)
@@ -95,8 +111,13 @@ function gapParagraph(): NodeView {
 	return { dom: element("p"), update: (next: Node) => isGap(next), ignoreMutation: () => true }
 }
 
-// The input view's nodes. Paragraphs, note and comment references and drawings read the sink's layout and words:
-// EditSink makes those, the entries here are placeholders.
+// Rows of a long table the view does not hold (one gap row for each run of them).
+function gapRow(): NodeView {
+	return { dom: element("tr"), update: (next: Node) => gapRowCount(next) !== undefined, ignoreMutation: () => true }
+}
+
+// The input view's nodes. Paragraphs, note and comment references, drawings and equations read the sink's layout and
+// words, rows and cells the revision view: EditSink makes those, the entries here are placeholders.
 export const NODE_VIEWS: Readonly<Record<string, NodeViewConstructor>> = {
 	paragraph: gapParagraph,
 	table: () => {
@@ -107,20 +128,8 @@ export const NODE_VIEWS: Readonly<Record<string, NodeViewConstructor>> = {
 
 		return { dom, contentDOM }
 	},
-	table_row: node => {
-		// Rows of a long table the view does not hold (one gap row for each run of them).
-		if (gapRowCount(node) !== undefined)
-			return { dom: element("tr"), update: (next: Node) => gapRowCount(next) !== undefined, ignoreMutation: () => true }
-
-		const dom = element("tr")
-
-		return { dom, contentDOM: dom, update: (next: Node) => next.type === node.type && gapRowCount(next) === undefined }
-	},
-	table_cell: () => {
-		const dom = element("td")
-
-		return { dom, contentDOM: dom }
-	},
+	table_row: gapRow,
+	table_cell: () => ({ dom: element("td") }),
 	sdt: () => {
 		const dom = element("div")
 
@@ -170,6 +179,33 @@ function drawingView(editor: PagedEditor): NodeViewConstructor {
 	}
 }
 
+// Whether `mutation` is one of `dom`'s own attributes (aria-hidden, the view's own write).
+function ownAttribute(dom: HTMLElement, mutation: ViewMutationRecord): boolean {
+	return mutation.type === "attributes" && mutation.target === dom
+}
+
+// A row or cell, kept from being read while the revision view hides it.
+function revisedView(tag: "tr" | "td", editor: PagedEditor): (node: Node) => NodeView {
+	return node => {
+		const dom = element(tag)
+
+		readRevision(dom, node.attrs["revision"] as number, editor.view)
+
+		return {
+			dom,
+			contentDOM: dom,
+			update(next: Node) {
+				if (next.type !== node.type || gapRowCount(next) !== undefined) return false
+
+				readRevision(dom, next.attrs["revision"] as number, editor.view)
+
+				return true
+			},
+			ignoreMutation: mutation => ownAttribute(dom, mutation)
+		}
+	}
+}
+
 // What a refresh of the reading reads: the views it brings up to date share it (the styles' outline levels and
 // numbering are read once for all of them).
 interface ReadPass {
@@ -182,9 +218,10 @@ interface ReadPass {
 }
 
 // Views whose reading follows the layout (a list item's number, a note's mark), the styles (a heading's level) or
-// the host's words, which change without their nodes: brought up to date after each layout.
+// the host's words, which change without their nodes: brought up to date after each layout. `moved`: only the blocks
+// held changed since, so a view still where it was read is up to date.
 interface ReadView {
-	refresh(pass: ReadPass): void
+	refresh(pass: ReadPass, moved?: boolean): void
 }
 
 interface ReadViews {
@@ -211,6 +248,7 @@ class ParagraphView implements NodeView {
 	readonly contentDOM = element("span")
 	private node: Node
 	private marker: HTMLSpanElement | undefined
+	private readAt: number | undefined
 	private readonly getPos: () => number | undefined
 	private readonly reads: ReadViews
 
@@ -234,10 +272,13 @@ class ParagraphView implements NodeView {
 		return true
 	}
 
-	refresh(pass: ReadPass): void {
-		this.heading(pass)
-
+	refresh(pass: ReadPass, moved = false): void {
 		const pos = positionOf(this.getPos)
+
+		if (moved && pos === this.readAt) return
+
+		this.readAt = pos
+		this.heading(pass)
 
 		if (pos === undefined) return
 
@@ -296,6 +337,7 @@ class ParagraphView implements NodeView {
 class NoteRefView implements NodeView {
 	readonly dom = element("span")
 	private readonly node: Node
+	private readAt: number | undefined
 	private readonly getPos: () => number | undefined
 	private readonly reads: ReadViews
 
@@ -309,8 +351,13 @@ class NoteRefView implements NodeView {
 		this.refresh(reads.pass())
 	}
 
-	refresh(pass: ReadPass): void {
+	refresh(pass: ReadPass, moved = false): void {
 		const pos = positionOf(this.getPos)
+
+		if (moved && pos === this.readAt) return
+
+		this.readAt = pos
+
 		const mark = pos === undefined ? "" : pass.editor.geometry.atomText(pos)
 		const kind = this.node.attrs["kind"] === "endnote" ? pass.labels.endnote : pass.labels.footnote
 		const name = mark === "" ? kind : `${kind} ${mark}`
@@ -354,17 +401,85 @@ class CommentRefView implements NodeView {
 	}
 }
 
-// Tracked changes as the elements assistive technology announces as insertions and deletions.
-const REVISION_TAGS: Readonly<Record<string, "ins" | "del">> = {
-	insertion: "ins",
-	move_to: "ins",
-	deletion: "del",
-	move_from: "del"
+// An equation: the MathML the pages paint, in the revision view shown; nothing to read when it has none.
+class MathView implements NodeView {
+	readonly dom = element("span")
+	private readonly node: Node
+	private readonly part: StoryPart
+	private readonly reads: ReadViews
+	private shown: OmmlRevisionView | undefined
+	private tree: ReturnType<typeof equationTree> = null
+
+	constructor(node: Node, part: StoryPart, reads: ReadViews) {
+		this.node = node
+		this.part = part
+		this.reads = reads
+		this.dom.contentEditable = "false"
+		reads.views.add(this)
+		this.refresh(reads.pass())
+	}
+
+	refresh(pass: ReadPass): void {
+		const view = equationViewOf(pass.editor)
+
+		if (view === this.shown) return
+
+		this.shown = view
+
+		const tree = equationTree(this.node, this.part, view)
+
+		if (tree === this.tree) return
+
+		this.tree = tree
+		this.dom.replaceChildren()
+
+		if (tree === null) return
+
+		try {
+			this.dom.appendChild(paintMath(tree, this.dom.ownerDocument))
+		} catch {
+			// A tree that cannot be painted reads as nothing.
+		}
+	}
+
+	ignoreMutation(): boolean {
+		return true
+	}
+
+	destroy(): void {
+		this.reads.views.delete(this)
+	}
 }
 
-const MARK_VIEWS = Object.fromEntries(
-	Object.keys(docxSchema.marks).map(name => [name, () => ({ dom: element(REVISION_TAGS[name] ?? "span") })])
-)
+// Tracked changes as the elements assistive technology announces as insertions and deletions.
+const REVISIONS: Readonly<Record<string, { readonly tag: "ins" | "del"; readonly flag: number } | undefined>> = {
+	insertion: { tag: "ins", flag: RevisionFlag.Inserted },
+	move_to: { tag: "ins", flag: RevisionFlag.MovedTo },
+	deletion: { tag: "del", flag: RevisionFlag.Deleted },
+	move_from: { tag: "del", flag: RevisionFlag.MovedFrom }
+}
+
+// Marks as elements; a tracked change is kept from being read while the revision view hides it.
+function markViews(editor: PagedEditor): Record<string, MarkViewConstructor> {
+	return Object.fromEntries(
+		Object.keys(docxSchema.marks).map(name => {
+			const revision = REVISIONS[name]
+
+			if (revision === undefined) return [name, () => ({ dom: element("span") })]
+
+			return [
+				name,
+				() => {
+					const dom = element(revision.tag)
+
+					readRevision(dom, revision.flag, editor.view)
+
+					return { dom, ignoreMutation: (mutation: ViewMutationRecord) => ownAttribute(dom, mutation) }
+				}
+			]
+		})
+	)
+}
 
 export class EditSink implements ReadViews {
 	readonly element: HTMLDivElement
@@ -397,6 +512,11 @@ export class EditSink implements ReadViews {
 	readonly views = new Set<ReadView>()
 	private readingLabels: DocxReadingLabels
 	private readPass: ReadPass | undefined
+	// The layout, styles, words or blocks held changed since the views were last brought up to date.
+	private readingStale = false
+	// The revision view the tracked changes are read in.
+	private revisionView: RevisionView
+	private readonly hiddenText = new HiddenText()
 
 	constructor(editor: PagedEditor, parent: HTMLElement, options: EditSinkOptions) {
 		this.editor = editor
@@ -430,6 +550,10 @@ export class EditSink implements ReadViews {
 		this.readOnlyShown = this.readOnly
 		this.real = editor.state
 		this.readingLabels = options.readingLabels ?? DOCX_READING_LABELS
+		this.revisionView = editor.view
+
+		const row = revisedView("tr", editor)
+
 		this.view = new EditorView(this.element, {
 			state: this.viewState(editor.state),
 			editable: () => !this.readOnly,
@@ -441,9 +565,13 @@ export class EditSink implements ReadViews {
 				paragraph: (node, _view, getPos) => (isGap(node) ? gapParagraph() : new ParagraphView(node, getPos, this)),
 				note_ref: (node, _view, getPos) => new NoteRefView(node, getPos, this),
 				comment_ref: () => new CommentRefView(this),
-				drawing: drawingView(editor)
+				drawing: drawingView(editor),
+				math: node => new MathView(node, editor.session.story.part, this),
+				table_row: node => (gapRowCount(node) === undefined ? row(node) : gapRow()),
+				table_cell: revisedView("td", editor)
 			},
-			markViews: MARK_VIEWS,
+			markViews: markViews(editor),
+			decorations: state => this.hiddenText.decorations(editor.session, editor.formattingMarks, state.doc),
 			...this.input.clipboardProps(() => {
 				const state = this.editor.state
 				const { from, to } = state.selection
@@ -499,11 +627,7 @@ export class EditSink implements ReadViews {
 					return false
 				}
 			},
-			attributes: () => ({
-				...textboxAttributes(this.label, this.describedBy, this.readOnly),
-				// Not editable but still focused (selection, copy).
-				...(this.readOnly ? { inputmode: "none", tabindex: "0" } : {})
-			})
+			attributes: () => textboxAttributes(this.label, this.describedBy, this.readOnly)
 		})
 
 		// Commands from a toolbar change the session without the view, and editing can move to another story
@@ -511,14 +635,21 @@ export class EditSink implements ReadViews {
 		this.stopListening = editor.subscribe(event => {
 			this.readPass = undefined
 
+			// Pages only evicted or laid out again show what they did.
+			if (event.type === "pages" ? event.swapped !== true : event.type !== "selection") this.readingStale = true
+
 			if (event.type === "pages") {
 				if (event.final) {
 					this.warmUp()
-					this.refreshReading()
+
+					// Behind the session's state it reads old positions: brought up to date in sync().
+					if (this.readingStale && this.real === editor.state) this.refreshReading()
 				}
 
 				return
 			}
+
+			this.readShownRevisions()
 
 			if (this.input.applying) return
 
@@ -529,6 +660,9 @@ export class EditSink implements ReadViews {
 			}
 
 			this.refreshReadOnly()
+
+			// The styles changed, or formatting marks (hidden text with them) are shown or not.
+			if (!this.hiddenText.holds(editor.session, editor.formattingMarks)) this.view.setProps({})
 		})
 
 		if (editor.layout.final) this.warmUp()
@@ -588,13 +722,26 @@ export class EditSink implements ReadViews {
 		return this.readPass
 	}
 
-	// Brings the reading views up to date with the layout, styles and words.
-	private refreshReading(): void {
+	// Tracked changes the pages leave out in the revision view shown are not read.
+	private readShownRevisions(): void {
+		const view = this.editor.view
+
+		if (view === this.revisionView) return
+
+		this.revisionView = view
+		readRevisions(this.view.dom, view)
+	}
+
+	// Brings the reading views up to date with the layout, styles and words, or with the blocks held alone (`moved`).
+	private refreshReading(moved = false): void {
+		// The view behind the session's state (an edit laid out before it is shown) reads old positions.
+		this.readingStale = this.real !== this.editor.state
+
 		if (this.destroyed || this.views.size === 0) return
 
 		const pass = this.pass()
 
-		for (const view of this.views) view.refresh(pass)
+		for (const view of this.views) view.refresh(pass, moved)
 	}
 
 	setReadOnly(readOnly: boolean): void {
@@ -646,18 +793,7 @@ export class EditSink implements ReadViews {
 	}
 
 	focus(): void {
-		const view = this.view
-
-		if (!view.editable) {
-			// ProseMirror only syncs a read-only view's selection once the document's selection is inside it.
-			const selection = view.dom.ownerDocument.getSelection()
-
-			view.dom.focus({ preventScroll: true })
-
-			if (selection !== null && !view.dom.contains(selection.anchorNode)) selection.collapse(view.dom, 0)
-		}
-
-		view.focus()
+		focusView(this.view)
 	}
 
 	get focused(): boolean {
@@ -745,10 +881,20 @@ export class EditSink implements ReadViews {
 
 		if (real === this.real && !force) return
 
+		const gaps = this.gaps
 		const state = real === this.real ? this.view.state : this.viewState(real)
 
 		this.real = real
 		this.view.updateState(state)
+
+		// Other blocks or rows held: ProseMirror shows them in views of those it no longer holds, whose reading is still
+		// of the paragraph they showed.
+		const moved = this.gaps.length !== gaps.length || this.gaps.some((gap, k) => gap !== gaps[k])
+
+		if (!moved && !this.readingStale) return
+
+		if (this.editor.layout.final) this.refreshReading(!this.readingStale)
+		else this.readingStale = true
 	}
 
 	// The view's state for the session's `real`: its document's top-level blocks around the selection's ends,
@@ -762,7 +908,7 @@ export class EditSink implements ReadViews {
 
 		this.windows = windowAround(this.windows, a, b, doc.childCount, this.windowSize)
 
-		const windowed = windowedState(real, this.windows, story, this.gaps, (_index, table, pos) =>
+		const windowed = windowedState(real, fillSmallGaps(doc, this.windows), story, this.gaps, (_index, table, pos) =>
 			mergeWindows(rowsAround(table, pos, [from, to], ROW_MARGIN))
 		)
 
@@ -860,9 +1006,25 @@ export class EditSink implements ReadViews {
 
 					if (hit !== undefined) return editor.moveTo(hit, extend, false)
 
+					// At the edge of a line with right-to-left text: on to the line or paragraph it goes on to there.
+					const exit = editor.geometry.visualExit(head, editor.affinity, dir)
+					const from = exit?.pos ?? head
+					const onward = exit?.dir ?? dir
 					// Where a line wraps the input view wraps too, and a browser may only move its caret to the other
-					// line's side of the same position: one character, as Word steps.
-					const pos = editor.geometry.wrapsAt(head) ? stepCharacter(state.doc, head, dir) : undefined
+					// line's side of the same position: one character, as Word steps. So past what is drawn as nothing, where
+					// it would stay a key press for each.
+					const nothing = exit === undefined && nothingBeside(editor, head, dir)
+					let pos: number | undefined
+
+					if (nothing || (exit?.wraps ?? editor.geometry.wrapsAt(head))) {
+						const object = extend ? undefined : objectBeside(editor, from, onward)
+
+						if (object !== undefined) return this.input.run(state.tr.setSelection(object).scrollIntoView())
+
+						pos = stepCharacter(editor, from, onward)
+					}
+
+					if (pos === undefined && (nothing || exit?.wraps === false)) pos = nextTextblock(state.doc, from, onward)
 
 					if (pos !== undefined) return editor.moveTo({ pos, affinity: 1, page: -1, line: -1, atom: false }, extend, false)
 				}
@@ -945,7 +1107,7 @@ export function turnedArrow(editor: PagedEditor, key: string, turn: 90 | 270, ex
 		}
 
 		const head = selection.head
-		const pos = stepCharacter(doc, head, dir) ?? Selection.findFrom(doc.resolve(edgeOf(doc, head, dir)), dir, true)?.head
+		const pos = stepCharacter(editor, head, dir) ?? Selection.findFrom(doc.resolve(edgeOf(doc, head, dir)), dir, true)?.head
 
 		if (pos === undefined) return true
 
@@ -969,20 +1131,79 @@ function edgeOf(doc: Node, pos: number, dir: 1 | -1): number {
 	return $pos.depth === 0 ? pos : dir > 0 ? $pos.after() : $pos.before()
 }
 
-// The position one character (a surrogate pair, an inline atom) after (dir 1) or before (-1) `pos` in its
-// textblock, or undefined at the textblock's edge.
-function stepCharacter(doc: Node, pos: number, dir: 1 | -1): number | undefined {
-	const $pos = doc.resolve(pos)
-	const parent = $pos.parent
-	const offset = $pos.parentOffset
+// The caret in the textblock after (dir 1) or before (-1) the one holding `pos`, or undefined when a block selected
+// whole (or none) comes next.
+function nextTextblock(doc: Node, pos: number, dir: 1 | -1): number | undefined {
+	const next = Selection.findFrom(doc.resolve(edgeOf(doc, pos, dir)), dir)
 
-	if (!parent.isTextblock || (dir > 0 ? offset >= parent.content.size : offset <= 0)) return undefined
+	return next instanceof TextSelection ? next.head : undefined
+}
 
-	const pair =
-		dir > 0
-			? parent.textBetween(offset, Math.min(parent.content.size, offset + 2), undefined, "\ufffc")
-			: parent.textBetween(Math.max(0, offset - 2), offset, undefined, "\ufffc")
-	const surrogates = pair.length === 2 && /^[\ud800-\udbff][\udc00-\udfff]$/.test(pair)
+// Whether the inline node `node` at `pos` is drawn as nothing: range markers, Word's bookkeeping marks, a comment's
+// reference, a field character unless its field shows its code.
+function drawnAsNothing(editor: PagedEditor, node: Node, pos: number): boolean {
+	return ZERO_WIDTH_ATOMS.has(node.type) || (node.type === docxSchema.nodes.field_char && editor.geometry.atomText(pos) === "")
+}
 
-	return pos + dir * (surrogates ? 2 : 1)
+// The size of the inline node right after (dir 1) or before (-1) `offset` in the textblock starting at `start` when
+// it is drawn as nothing, else 0.
+function nothingAt(editor: PagedEditor, parent: Node, start: number, offset: number, dir: 1 | -1): number {
+	const { node, offset: at } = dir > 0 ? parent.childAfter(offset) : parent.childBefore(offset)
+
+	return node !== null && drawnAsNothing(editor, node, start + at) ? node.nodeSize : 0
+}
+
+function nothingBeside(editor: PagedEditor, pos: number, dir: 1 | -1): boolean {
+	const $pos = editor.state.doc.resolve(pos)
+
+	return $pos.parent.isTextblock && nothingAt(editor, $pos.parent, $pos.start(), $pos.parentOffset, dir) > 0
+}
+
+// The offset past what is drawn as nothing after (dir 1) or before (-1) `$head` in its textblock.
+function pastNothing(editor: PagedEditor, $head: ResolvedPos, dir: 1 | -1): number {
+	let offset = $head.parentOffset
+
+	for (;;) {
+		const size = nothingAt(editor, $head.parent, $head.start(), offset, dir)
+
+		if (size === 0) return offset
+
+		offset += dir * size
+	}
+}
+
+// The selection of the object (a picture, an equation, a field, a note's reference) next to `head` in its textblock,
+// past what is drawn as nothing: an arrow selects it whole, as ProseMirror does where nothing lies between. Tabs,
+// breaks, hyphens and symbols are characters, stepped over.
+function objectBeside(editor: PagedEditor, head: number, dir: 1 | -1): NodeSelection | undefined {
+	const doc = editor.state.doc
+	const $head = doc.resolve(head)
+
+	if (!$head.parent.isTextblock) return undefined
+
+	const offset = pastNothing(editor, $head, dir)
+	const { node, offset: at } = dir > 0 ? $head.parent.childAfter(offset) : $head.parent.childBefore(offset)
+
+	return node !== null && node.isAtom && !node.isText && !CHARACTERS.has(node.type) && NodeSelection.isSelectable(node)
+		? NodeSelection.create(doc, $head.start() + at)
+		: undefined
+}
+
+// The position one character (a grapheme cluster, an inline atom) after (dir 1) or before (-1) `head` in its
+// textblock, past what is drawn as nothing on the way, or undefined when no character is left there.
+function stepCharacter(editor: PagedEditor, head: number, dir: 1 | -1): number | undefined {
+	const $head = editor.state.doc.resolve(head)
+	const parent = $head.parent
+
+	if (!parent.isTextblock) return undefined
+
+	const offset = pastNothing(editor, $head, dir)
+
+	if (dir > 0 ? offset >= parent.content.size : offset <= 0) return undefined
+
+	const from = dir > 0 ? offset : 0
+	const text = parent.textBetween(from, dir > 0 ? parent.content.size : offset, undefined, "\ufffc")
+	const to = dir > 0 ? nextCluster(text, 0, text.length) : clusterStart(text, text.length - 1, 0)
+
+	return $head.start() + from + to
 }
