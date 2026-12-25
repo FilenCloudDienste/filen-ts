@@ -182,7 +182,7 @@ export function sectionProperties(props: DocSectionProps, references: HeaderRefe
 		out.push(`<w:cols${cols}/>`)
 	}
 
-	if (props.formsProtected) out.push("<w:formProt/>")
+	if (props.formsUnprotected) out.push('<w:formProt w:val="0"/>')
 	if (props.vertAlign !== 0) out.push(val("vAlign", VALIGN[props.vertAlign] ?? "top"))
 	if (props.titlePage) out.push("<w:titlePg/>")
 	if (props.textFlow !== 0 && FLOWS[props.textFlow] !== undefined) out.push(val("textDirection", FLOWS[props.textFlow] ?? "lrTb"))

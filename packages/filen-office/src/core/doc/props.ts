@@ -476,10 +476,39 @@ export interface DocFrame {
 	readonly yFromText: number
 }
 
-export interface DocPara {
+// A paragraph's justification and indents, logical: left is the leading side.
+export interface DocSides {
+	// sprmPJc values; sprmPJc80 maps 3–5 to 3.
+	readonly jc: number
+	// Twips.
+	readonly left: number
+	readonly right: number
+	readonly firstLine: number
+	// Hundredths of a character, when given in character units.
+	readonly leftChars: number | undefined
+	readonly rightChars: number | undefined
+	readonly firstLineChars: number | undefined
+}
+
+const DEFAULT_SIDES: DocSides = Object.freeze({
+	jc: 0,
+	left: 0,
+	right: 0,
+	firstLine: 0,
+	leftChars: undefined,
+	rightChars: undefined,
+	firstLineChars: undefined
+})
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] }
+
+export interface DocPara extends Mutable<DocSides> {
 	istd: number
-	// Logical justification (sprmPJc values; sprmPJc80 maps 3–5 to 3).
-	jc: number
+	// The sides as they are in a left-to-right and in a right-to-left paragraph; those of `rtl` stand in the paragraph
+	// itself. sprmPJc80, sprmPDxaLeft80, sprmPDxaRight80 and sprmPNest80 are physical (§2.6.2), and the direction can
+	// come after them or from a later layer, so each layer builds on both.
+	ltrSides: DocSides
+	rtlSides: DocSides
 	keep: boolean
 	keepNext: boolean
 	pageBreakBefore: boolean
@@ -490,13 +519,6 @@ export interface DocPara {
 	rtl: boolean
 	mirrorIndents: boolean
 	// Twips.
-	left: number
-	right: number
-	firstLine: number
-	// Hundredths of a character, when given in character units.
-	leftChars: number | undefined
-	rightChars: number | undefined
-	firstLineChars: number | undefined
 	before: number
 	after: number
 	beforeAuto: boolean
@@ -538,8 +560,10 @@ export interface DocPara {
 
 export function defaultPara(): DocPara {
 	return {
+		...DEFAULT_SIDES,
+		ltrSides: DEFAULT_SIDES,
+		rtlSides: DEFAULT_SIDES,
 		istd: 0,
-		jc: 0,
 		keep: false,
 		keepNext: false,
 		pageBreakBefore: false,
@@ -549,12 +573,6 @@ export function defaultPara(): DocPara {
 		suppressAutoHyphens: false,
 		rtl: false,
 		mirrorIndents: false,
-		left: 0,
-		right: 0,
-		firstLine: 0,
-		leftChars: undefined,
-		rightChars: undefined,
-		firstLineChars: undefined,
 		before: 0,
 		after: 0,
 		beforeAuto: false,
@@ -637,11 +655,34 @@ function frame(target: DocPara): DocFrame {
 	return target.frame ?? { anchor: 0, x: 0, y: 0, width: 0, height: 0, wrap: 0, xFromText: 0, yFromText: 0 }
 }
 
+const INDENT_SPRMS: ReadonlySet<number> = new Set([0x840e, 0x845d, 0x840f, 0x845e, 0x4610, 0x465f, 0x8411, 0x8460, 0x4455, 0x4456, 0x4457])
+
+// Which sprms of a grpprl count and how: "indents" takes only the indents; "level" is a list level's papx, which has
+// no direction (Word writes sprmPDxaLeft80 equal to sprmPDxaLeft there), so its physical values are logical.
+type ParaLayer = "paragraph" | "indents" | "level"
+
+function mirrorJc(jc: number): number {
+	return jc === 0 || jc === 2 ? 2 - jc : jc
+}
+
 // Applies the paragraph sprms of data[start, end) to `target`. Table sprms in a PAPX (row marks carry the TAP)
 // are applied separately by applyTable.
-export function applyPara(target: DocPara, data: Uint8Array, start: number, end: number, untyped?: (sprm: number) => void): void {
+export function applyPara(
+	target: DocPara,
+	data: Uint8Array,
+	start: number,
+	end: number,
+	untyped?: (sprm: number) => void,
+	layer: ParaLayer = "paragraph"
+): void {
+	// `mirrored`: what a physical sprm sets in a right-to-left paragraph.
+	const setSides = (change: (sides: DocSides) => Partial<DocSides>, mirrored = change): void => {
+		target.ltrSides = { ...target.ltrSides, ...change(target.ltrSides) }
+		target.rtlSides = { ...target.rtlSides, ...(layer === "level" ? change : mirrored)(target.rtlSides) }
+	}
+
 	forEachPrl(data, start, end, (sprm, at, length) => {
-		if (sprmSgc(sprm) !== SGC_PARAGRAPH) return
+		if (sprmSgc(sprm) !== SGC_PARAGRAPH || (layer === "indents" && !INDENT_SPRMS.has(sprm))) return
 
 		const b = data[at] ?? 0
 		const w = le16(data, at)
@@ -657,10 +698,13 @@ export function applyPara(target: DocPara, data: Uint8Array, start: number, end:
 				else target.outlineLevel = Math.min(9, Math.max(0, target.outlineLevel + ((b << 24) >> 24)))
 				break
 			case 0x2403:
-				target.jc = b > 3 ? 3 : b
+				setSides(
+					() => ({ jc: Math.min(3, b) }),
+					() => ({ jc: mirrorJc(Math.min(3, b)) })
+				)
 				break
 			case 0x2461:
-				target.jc = b
+				setSides(() => ({ jc: b }))
 				break
 			case 0x2405:
 				target.keep = b !== 0
@@ -693,32 +737,45 @@ export function applyPara(target: DocPara, data: Uint8Array, start: number, end:
 				changeTabs(target, data, at + 1, at + length)
 				break
 			case 0x840e:
+				setSides(
+					() => ({ right: s, rightChars: undefined }),
+					() => ({ left: s, leftChars: undefined })
+				)
+				break
 			case 0x845d:
-				target.right = s
-				target.rightChars = undefined
+				setSides(() => ({ right: s, rightChars: undefined }))
 				break
 			case 0x840f:
+				setSides(
+					() => ({ left: s, leftChars: undefined }),
+					() => ({ right: s, rightChars: undefined })
+				)
+				break
 			case 0x845e:
-				target.left = s
-				target.leftChars = undefined
+				setSides(() => ({ left: s, leftChars: undefined }))
 				break
 			case 0x4610:
-			case 0x465f:
-				target.left = Math.max(0, target.left + s)
+				setSides(
+					sides => ({ left: Math.max(0, sides.left + s) }),
+					sides => ({ right: Math.max(0, sides.right + s) })
+				)
 				break
+			case 0x465f:
+				setSides(sides => ({ left: Math.max(0, sides.left + s) }))
+				break
+			// sprmPDxaLeft180 is logical, unlike the other 80-series indents.
 			case 0x8411:
 			case 0x8460:
-				target.firstLine = s
-				target.firstLineChars = undefined
+				setSides(() => ({ firstLine: s, firstLineChars: undefined }))
 				break
 			case 0x4455:
-				target.rightChars = s
+				setSides(() => ({ rightChars: s }))
 				break
 			case 0x4456:
-				target.leftChars = s
+				setSides(() => ({ leftChars: s }))
 				break
 			case 0x4457:
-				target.firstLineChars = s
+				setSides(() => ({ firstLineChars: s }))
 				break
 			case 0x6412:
 				target.line = s
@@ -861,6 +918,25 @@ export function applyPara(target: DocPara, data: Uint8Array, start: number, end:
 				untyped?.(sprm)
 		}
 	})
+
+	Object.assign(target, target.rtl ? target.rtlSides : target.ltrSides)
+}
+
+// Lays a list level's papx over `target` (style, direct, piece and huge layers applied). The level's indents replace
+// those of `style`, and the indents given directly in `layers` replace the level's, each side on its own.
+export function applyLevel(
+	target: DocPara,
+	papx: Uint8Array,
+	style: DocPara,
+	layers: readonly (Uint8Array | undefined)[],
+	untyped?: (sprm: number) => void
+): void {
+	target.ltrSides = { ...style.ltrSides, jc: target.ltrSides.jc }
+	target.rtlSides = { ...style.rtlSides, jc: target.rtlSides.jc }
+
+	applyPara(target, papx, 0, papx.length, untyped, "level")
+
+	for (const grpprl of layers) if (grpprl !== undefined) applyPara(target, grpprl, 0, grpprl.length, undefined, "indents")
 }
 
 // TC80 / cell properties (§2.9.313, TCGRF §2.9.314).
@@ -885,7 +961,12 @@ export interface DocCell {
 	borderBottom: DocBorder | undefined
 	borderRight: DocBorder | undefined
 	shading: DocShading | undefined
+	// The cell's own margins, where they replace the row's.
+	padding?: DocPadding
 }
+
+// Cell margins in twips: top, left, bottom, right.
+export type DocPadding = readonly [number | undefined, number | undefined, number | undefined, number | undefined]
 
 export interface DocWidth {
 	// Fts (§2.9.103): 0 nil, 1 auto, 2 fifty-percent units, 3 twips.
@@ -894,8 +975,11 @@ export interface DocWidth {
 }
 
 export interface DocRow {
-	// Table justification: 0 left, 1 center, 2 right.
+	// Table justification, logical: 0 left, 1 center, 2 right.
 	jc: number
+	// The justification in a left-to-right and in a right-to-left table (sprmTJc90 is physical, §2.6.3).
+	ltrJc: number
+	rtlJc: number
 	left: number
 	gapHalf: number
 	// Negative = exact height, positive = at least.
@@ -919,6 +1003,8 @@ export interface DocRow {
 	padding: [number | undefined, number | undefined, number | undefined, number | undefined]
 	spacing: number | undefined
 	cells: DocCell[]
+	// Full-colour shading sprms gave the cells' shading, so sprmTDefTableShd80 does not.
+	fullShading: boolean
 	// Floating table position (sprmTPc ...), when any is set.
 	positioned: boolean
 	formatChange: DocRevision | undefined
@@ -927,13 +1013,16 @@ export interface DocRow {
 export function defaultRow(): DocRow {
 	return {
 		jc: 0,
+		ltrJc: 0,
+		rtlJc: 0,
 		left: 0,
 		gapHalf: 0,
 		height: 0,
 		cantSplit: false,
 		header: false,
 		rtl: false,
-		autofit: true,
+		// Off unless sprmTFAutofit turns it on (§2.6.3).
+		autofit: false,
 		istd: undefined,
 		width: undefined,
 		indent: undefined,
@@ -948,6 +1037,7 @@ export function defaultRow(): DocRow {
 		padding: [undefined, undefined, undefined, undefined],
 		spacing: undefined,
 		cells: [],
+		fullShading: false,
 		positioned: false,
 		formatChange: undefined
 	}
@@ -991,11 +1081,11 @@ function width(data: Uint8Array, at: number): DocWidth {
 	return { unit: data[at] ?? 0, value: les16(data, at + 1) }
 }
 
-function forCells(row: DocRow, first: number, lim: number, visit: (cell: DocCell) => void): void {
+function forCells(row: DocRow, first: number, lim: number, visit: (cell: DocCell, index: number) => void): void {
 	for (let k = Math.max(0, first); k < Math.min(lim, row.cells.length); k++) {
 		const cell = row.cells[k]
 
-		if (cell !== undefined) visit(cell)
+		if (cell !== undefined) visit(cell, k)
 	}
 }
 
@@ -1024,6 +1114,7 @@ function defTable(row: DocRow, data: Uint8Array, at: number, end: number): void 
 	}
 
 	row.cells = cells
+	row.fullShading = false
 	row.left = cells[0]?.left ?? row.left
 }
 
@@ -1034,14 +1125,45 @@ function setBorders(cell: DocCell, which: number, border: DocBorder | undefined)
 	if ((which & 8) !== 0) cell.borderRight = border
 }
 
+// sprmTDefTableShd80: one Shd80 per cell, the only shading Word 97 writes.
+function shadeCells80(row: DocRow, data: Uint8Array, at: number, length: number): void {
+	if (row.fullShading) return
+
+	const count = Math.floor((length - 1) / 2)
+
+	for (let k = 0; k < count; k++) {
+		const cell = row.cells[k]
+		const value = le16(data, at + 1 + 2 * k)
+
+		// 0 is auto and clear, 0xFFFF Shd80Nil.
+		if (cell !== undefined) cell.shading = value === 0 || value === 0xffff ? undefined : shd80(value)
+	}
+}
+
+// sprmTDefTableShd and its 2nd and 3rd parts replace the 16-colour shading of the whole row.
 function shadeCells(row: DocRow, data: Uint8Array, at: number, length: number, first: number): void {
 	const count = Math.floor((length - 1) / 10)
+
+	if (!row.fullShading) for (const cell of row.cells) cell.shading = undefined
+
+	row.fullShading = true
 
 	for (let k = 0; k < count; k++) {
 		const cell = row.cells[first + k]
 
 		if (cell !== undefined) cell.shading = shd(data, at + 1 + 10 * k)
 	}
+}
+
+type BorderSide = "borderTop" | "borderLeft" | "borderBottom" | "borderRight"
+
+// BrcCvOperand: the full colour of each cell's border on one side, whose Brc80 names one of 16.
+function colorBorders(row: DocRow, side: BorderSide, data: Uint8Array, at: number, length: number): void {
+	forCells(row, 0, Math.floor((length - 1) / 4), (cell, k) => {
+		const border = cell[side]
+
+		if (border !== undefined && border.type !== 0) cell[side] = { ...border, color: colorRef(data, at + 1 + 4 * k) }
+	})
 }
 
 // Applies the table sprms of data[start, end) (a row mark's PAPX or a table style's TAPX) to `row`.
@@ -1059,8 +1181,12 @@ export function applyTable(row: DocRow, data: Uint8Array, start: number, end: nu
 				defTable(row, data, at, operandEnd)
 				break
 			case 0x5400:
+				row.ltrJc = w
+				row.rtlJc = mirrorJc(w)
+				break
 			case 0x548a:
-				row.jc = w
+				row.ltrJc = w
+				row.rtlJc = w
 				break
 			case 0x9601: {
 				const shift = s - row.left
@@ -1208,6 +1334,9 @@ export function applyTable(row: DocRow, data: Uint8Array, start: number, end: nu
 					})
 				}
 				break
+			case 0xd609:
+				shadeCells80(row, data, at, length)
+				break
 			case 0xd612:
 				shadeCells(row, data, at, length, 0)
 				break
@@ -1216,6 +1345,31 @@ export function applyTable(row: DocRow, data: Uint8Array, start: number, end: nu
 				break
 			case 0xd60c:
 				shadeCells(row, data, at, length, 44)
+				break
+			case 0xd61a:
+				colorBorders(row, "borderTop", data, at, length)
+				break
+			case 0xd61b:
+				colorBorders(row, "borderLeft", data, at, length)
+				break
+			case 0xd61c:
+				colorBorders(row, "borderBottom", data, at, length)
+				break
+			case 0xd61d:
+				colorBorders(row, "borderRight", data, at, length)
+				break
+			case 0xd632:
+				// CSSA over a range of cells; ftsWidth 3 is twips, anything else no margin of the cell's own.
+				if (length >= 7) {
+					const sides = data[at + 3] ?? 0
+					const value = data[at + 4] === 3 ? le16(data, at + 5) : undefined
+					const side = (cell: DocCell, index: number): number | undefined =>
+						(sides & (1 << index)) !== 0 ? value : cell.padding?.[index]
+
+					forCells(row, data[at + 1] ?? 0, data[at + 2] ?? 0, cell => {
+						cell.padding = [side(cell, 0), side(cell, 1), side(cell, 2), side(cell, 3)]
+					})
+				}
 				break
 			case 0xd634:
 				// CSSA: itcFirst, itcLim, grfbrc, ftsWidth, wWidth (§2.9.48).
@@ -1248,6 +1402,8 @@ export function applyTable(row: DocRow, data: Uint8Array, start: number, end: nu
 				untyped?.(sprm)
 		}
 	})
+
+	row.jc = row.rtl ? row.rtlJc : row.ltrJc
 }
 
 export interface DocColumn {
@@ -1298,7 +1454,8 @@ export interface DocSectionProps {
 	endnoteStart: number | undefined
 	endnoteFormat: number | undefined
 	endnotesHere: boolean
-	formsProtected: boolean
+	// sprmSFProtected 1: the section is left out of forms protection (§2.6.4; the Dop2003 text says the opposite).
+	formsUnprotected: boolean
 	formatChange: DocRevision | undefined
 	// sprmSOlstAnm80: the OLST (§2.9.165) of Word 6/95 outline autonumbering.
 	olst: Uint8Array | undefined
@@ -1349,7 +1506,7 @@ export function defaultSection(): DocSectionProps {
 		endnoteStart: undefined,
 		endnoteFormat: undefined,
 		endnotesHere: false,
-		formsProtected: false,
+		formsUnprotected: false,
 		formatChange: undefined,
 		olst: undefined
 	}
@@ -1535,7 +1692,7 @@ export function applySection(
 				target.endnotesHere = b !== 0
 				break
 			case 0x3006:
-				target.formsProtected = b !== 0
+				target.formsUnprotected = b !== 0
 				break
 			case 0xd243:
 				if (length >= 8) {

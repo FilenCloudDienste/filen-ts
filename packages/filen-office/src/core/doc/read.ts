@@ -37,6 +37,7 @@ import {
 	type DocPara,
 	type DocRow,
 	applyChar,
+	applyLevel,
 	applyPara,
 	applySection,
 	applyTable,
@@ -606,7 +607,10 @@ function readParagraphs(
 			cache.set(key, props)
 		}
 
-		if (props.hugePapx !== undefined) direct = context.huge.get(props.hugePapx) ?? direct
+		const ownPapx = direct
+		const huge = props.hugePapx === undefined ? undefined : context.huge.get(props.hugePapx)
+
+		if (huge !== undefined) direct = huge
 
 		const depth = props.itap > 0 ? props.itap : props.inTable ? 1 : 0
 		let ending: DocParagraphEnd = "paragraph"
@@ -647,14 +651,16 @@ function readParagraphs(
 
 			list = numberer.next(props.ilfo, props.ilvl)
 
-			// §2.4.6.6 part 2 step 3: the list's paragraph properties apply after the direct ones.
+			// The list's paragraph properties apply after the direct ones (§2.4.6.6 part 2 step 3), but the indents given
+			// directly stay, against the step's text: Word writes them, after sprmPIlfo, only to move a paragraph off its
+			// level's indents.
 			if (list !== undefined && list.level.papx.length > 0) {
 				const listKey = `${key}:${props.ilfo}:${props.ilvl}`
 				let listed = cache.get(listKey)
 
 				if (listed === undefined) {
 					listed = { ...props, tabs: [...props.tabs] }
-					applyPara(listed, list.level.papx, 0, list.level.papx.length, untyped)
+					applyLevel(listed, list.level.papx, resolver.resolve(istd).para, [ownPapx, pieceDirect, huge], untyped)
 					cache.set(listKey, listed)
 				}
 

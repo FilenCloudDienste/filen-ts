@@ -9,7 +9,7 @@ import { OLST_SIZE } from "./props"
 import { SPRM_P_CHG_TABS, operandLength } from "./sprms"
 import type { SttbEntry } from "./tables"
 
-// Word 6.0 and Word 95 files (nFib 0x0065..0x00C0): a Fib of their own, one WordDocument stream holding what later
+// Word 6.0 and Word 95 files (nFib 0x0065..0x00BF): a Fib of their own, one WordDocument stream holding what later
 // versions keep in the Table stream, 8-bit text in a code page, one-byte sprms and 8-bit names. Their structures are
 // read here into the Word 97 forms ([MS-DOC]) the rest of the reader takes: sprms become their Word 97 equivalents.
 
@@ -74,8 +74,9 @@ export function fontCodepage(font: DocFont | undefined, documentCodepage: number
 	return codepage === undefined || codepage === 0 ? documentCodepage : codepage
 }
 
-// The document text with each run's bytes in its font's code page; `text` (read as Windows-1252, one code unit per
-// CP) stands where no run covers the text or a piece lies outside the stream.
+// The document text with each run's bytes in its font's code page; `text` (read as Word 97's 8-bit text, which leaves
+// 0x80, 0x8E and 0x9E as they are, one code unit per CP) stands where no run covers the text or a piece lies outside
+// the stream.
 export function decodeText6(
 	word: Bytes,
 	pieces: Pieces,
@@ -97,7 +98,7 @@ export function decodeText6(
 		const codepage = fontCodepage(fonts[run.props.fontAscii], documentCodepage)
 
 		parts.push(
-			fc < 0 || !word.has(fc, run.end - run.start) || codepage === 1252
+			fc < 0 || !word.has(fc, run.end - run.start)
 				? text.slice(run.start, run.end)
 				: decode8(word.data, fc, fc + run.end - run.start, codepage)
 		)
@@ -523,6 +524,7 @@ const SPRM6_C_PLAIN = 83
 const SPRM6_C_FTC = 93
 const SPRM6_T_TABLE_BORDERS = 187
 const SPRM6_T_DEF_TABLE = 190
+const SPRM6_T_DEF_TABLE_SHD = 191
 const SPRM6_T_SET_BRC = 193
 const TC6 = 10
 const TC80 = 20
@@ -691,6 +693,16 @@ export function translateGrpprl(data: Uint8Array, start: number, end: number): U
 			case SPRM6_T_DEF_TABLE:
 				pushDefTable(out, data, at + 2, at + length)
 				break
+			case SPRM6_T_DEF_TABLE_SHD: {
+				// One 16-bit SHD per cell, as in an Shd80; a spare byte follows the bytes its size byte counts.
+				const cb = length - 2
+
+				push16(out, 0xd609)
+				out.push(cb)
+
+				for (let k = 1; k <= cb; k++) out.push(data[at + k] ?? 0)
+				break
+			}
 			case SPRM6_T_SET_BRC:
 				push16(out, 0xd620)
 				out.push(7, data[at] ?? 0, data[at + 1] ?? 0, (data[at + 2] ?? 0) & 0x0f)

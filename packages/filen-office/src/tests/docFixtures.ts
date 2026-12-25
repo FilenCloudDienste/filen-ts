@@ -31,6 +31,8 @@ export interface DocSpec {
 	readonly pieces: readonly PieceSpec[]
 	readonly runs?: readonly RunSpec[]
 	readonly paragraphs?: readonly ParagraphSpec[]
+	// Sections by the CP after their last character, with their grpprls (a PlcfSed and a Sepx each).
+	readonly sections?: readonly { readonly end: number; readonly grpprl: readonly number[] }[]
 	// FibRgLw97 counts; text defaults to the whole text.
 	readonly ccp?: Partial<Record<"text" | "ftn" | "hdd" | "atn" | "edn" | "txbx" | "hdrTxbx", number>>
 	// Table-stream structures by Fib pair.
@@ -256,6 +258,25 @@ export async function buildDoc(spec: DocSpec): Promise<Uint8Array> {
 			.array()
 	)
 
+	const sepxs = new Writer()
+
+	if (spec.sections !== undefined) {
+		const sepxAt = pagesAt + chpx.length + papx.length
+		const seds = spec.sections.map(({ grpprl }) => {
+			const sed = new Writer()
+				.u16(0)
+				.u32(sepxAt + sepxs.length)
+				.u16(0)
+				.u32(0xffffffff)
+
+			sepxs.u16(grpprl.length).raw(grpprl)
+
+			return sed.bytes
+		})
+
+		place("plcfSed", plc([0, ...spec.sections.map(section => section.end)], seds))
+	}
+
 	for (const [name, bytes] of Object.entries(spec.structures ?? {})) if (bytes !== undefined) place(name as FcName, bytes)
 
 	const ccp = { text: text.length, ftn: 0, hdd: 0, atn: 0, edn: 0, txbx: 0, hdrTxbx: 0, ...spec.ccp }
@@ -295,7 +316,7 @@ export async function buildDoc(spec: DocSpec): Promise<Uint8Array> {
 	const fibBytes = word.array()
 	const all = new Writer().raw(fibBytes).pad(TEXT_AT)
 
-	all.raw(texts.array().subarray(TEXT_AT)).pad(pagesAt).raw(chpx).raw(papx)
+	all.raw(texts.array().subarray(TEXT_AT)).pad(pagesAt).raw(chpx).raw(papx).raw(sepxs.bytes)
 
 	const entries: CfbWriteEntry[] = [{ path: ["WordDocument"], bytes: all.array() }, ...(spec.streams ?? [])]
 

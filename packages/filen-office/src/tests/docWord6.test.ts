@@ -85,6 +85,10 @@ describe("Word 6/95 text", () => {
 		expect(model.runs.at(-1)?.props.fontAscii).toBe(1)
 	})
 
+	it("reads the euro sign and z with caron of Windows-1252", async () => {
+		expect((await read({ text: "\x80 5 \x8ei\x9eek\r" })).text).toBe("€ 5 Žižek\r")
+	})
+
 	it("reads runs in an ANSI or Mac charset font in the document's code page", async () => {
 		const sttbfFfn = fonts6([
 			{ name: "Times New Roman", charset: 0 },
@@ -199,7 +203,7 @@ describe("Word 6/95 properties", () => {
 			paragraphs: [
 				{ end: 2, grpprl: cell },
 				{ end: 4, grpprl: cell },
-				{ end: 5, grpprl: [...cell, ...prl6.u8(25, 1), ...defTable] }
+				{ end: 5, grpprl: [...cell, ...prl6.u8(25, 1), ...defTable, 191, 4, 0x09, 4, 0, 20, 0, ...prl6.u16(189, 300)] }
 			]
 		})
 		const table = model.blocks.get("main")?.[0] as DocTable | undefined
@@ -211,6 +215,11 @@ describe("Word 6/95 properties", () => {
 			[1440, 2880]
 		])
 		expect(row?.cells[0]?.borderTop).toMatchObject({ width: 6, type: 1 })
+		expect(row?.cells.map(cellProps => cellProps.shading)).toEqual([
+			{ fore: 0x000080, back: "auto", pattern: 1 },
+			{ fore: "auto", back: "auto", pattern: 5 }
+		])
+		expect(row?.height).toBe(300)
 	})
 
 	it("reads comments with 8-bit initials and authors", async () => {
@@ -280,6 +289,15 @@ describe("Word 6/95 translation", () => {
 			["4a50", [3, 0]],
 			["4a51", [3, 0]],
 			["6a09", [2, 0, 0xb7, 0xf0]]
+		])
+	})
+
+	it("converts cell shading without the spare byte after it", () => {
+		const prls = readPrls(translateGrpprl(Uint8Array.from([191, 4, 0x29, 4, 0, 20, 0, ...prl6.u16(189, 300)]), 0, 10), 0, Infinity)
+
+		expect(prls.map(entry => [entry.sprm, [...entry.operand]])).toEqual([
+			[0xd609, [4, 0x29, 4, 0, 20]],
+			[0x9407, u16(300)]
 		])
 	})
 
