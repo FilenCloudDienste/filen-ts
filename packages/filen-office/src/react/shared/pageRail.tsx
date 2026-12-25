@@ -22,6 +22,7 @@ import {
 	thumbnailOrder,
 	type RailRows
 } from "./railWindow"
+import { isSelectAllKey } from "./selectAllKey"
 
 // A virtualised list (or grid) of thumbnails: the slide rail, a PDF's pages rail and its Organise grid. One option per
 // item, only the rows in view (plus `overscan`) mounted; the host draws each item's content (number, thumbnail, hover
@@ -591,7 +592,7 @@ export function PageRail({
 
 		const mod = event.ctrlKey || event.metaKey
 
-		if (onSelectAll !== undefined && mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a") {
+		if (onSelectAll !== undefined && mod && isSelectAllKey(event)) {
 			event.preventDefault()
 			onSelectAll()
 

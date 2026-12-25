@@ -156,6 +156,16 @@ describe("page rail", () => {
 		expect(handlers.onSelect).toHaveBeenLastCalledWith(5)
 	})
 
+	it("selects all with the A key on layouts without Latin letters, not with an A key that types q", () => {
+		const handlers = renderRail()
+
+		key({ key: "ф", code: "KeyA", ctrlKey: true })
+		expect(handlers.onSelectAll).toHaveBeenCalledTimes(1)
+		key({ key: "q", code: "KeyA", ctrlKey: true })
+		key({ key: "ф", code: "KeyA", ctrlKey: true, shiftKey: true })
+		expect(handlers.onSelectAll).toHaveBeenCalledTimes(1)
+	})
+
 	it("moves the selection with Alt and the arrows: along a rail, and by rows in a grid", () => {
 		const handlers = renderRail()
 

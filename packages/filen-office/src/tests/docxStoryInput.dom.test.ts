@@ -3,6 +3,7 @@ import { unzipSync } from "fflate"
 import { TextSelection, type Transaction } from "prosemirror-state"
 import type { EditorView } from "prosemirror-view"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { docxSchema } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { EditSink } from "@filen/office/react/docx/editor"
@@ -12,44 +13,59 @@ import { buildDocx, p } from "./docxSynthetic"
 import { emptyDocxDocument } from "./docxDocumentStubs.dom"
 import { pagedEditor } from "./pagedDomFixtures"
 
-// The pages' input view and Mobile view share one input pipeline (edit/storyInput): a cut event behaves alike.
+// The pages' input view and Mobile view share one input pipeline (edit/storyInput): a cut, the app's own Cut and
+// Select All behave alike.
 
 const DOC = buildDocx({ body: p("Alpha beta gamma") + p("Second paragraph") })
+
+// Longer than the blocks either view holds around the caret.
+const LONG = buildDocx({ body: Array.from({ length: 60 }, (_, index) => p(`Paragraph ${String(index)}`)).join("") })
+
+const { insertion, deletion, move_from, move_to } = docxSchema.marks
+const REVISIONS: ReadonlySet<unknown> = new Set([insertion, deletion, move_from, move_to])
 
 const cleanups: (() => void)[] = []
 
 afterEach(() => {
 	for (const cleanup of cleanups.splice(0)) cleanup()
+	// happy-dom keeps a selection in what was removed.
+	document.getSelection()?.removeAllRanges()
 })
 
-const SURFACES: readonly { readonly name: string; open(editor: PagedEditor): EditorView }[] = [
+// What the app's own commands call.
+type Commands = Pick<EditSink, "clipboardContent" | "deleteSelection" | "focus" | "paste" | "selectAll">
+
+const SURFACES: readonly {
+	readonly name: string
+	open(editor: PagedEditor, readOnly?: boolean): { readonly view: EditorView; readonly commands: Commands }
+}[] = [
 	{
 		name: "the pages' input view",
-		open(editor) {
+		open(editor, readOnly = false) {
 			const host = document.createElement("div")
 
 			document.body.appendChild(host)
 
-			const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+			const sink = new EditSink(editor, host, { label: "Document", readOnly, caretClientRect: () => undefined })
 
 			cleanups.push(() => {
 				sink.destroy()
 				host.remove()
 			})
 
-			return sink.view
+			return { view: sink.view, commands: sink }
 		}
 	},
 	{
 		name: "Mobile view",
-		open(editor) {
+		open(editor, readOnly = false) {
 			const scroller = document.createElement("div")
 
 			document.body.appendChild(scroller)
 
 			const reflow = new ReflowView(editor, scroller, {
 				label: "Document",
-				readOnly: false,
+				readOnly,
 				apple: false,
 				onFind: undefined,
 				marks: [],
@@ -66,7 +82,7 @@ const SURFACES: readonly { readonly name: string; open(editor: PagedEditor): Edi
 
 			if (view === undefined) throw new Error("no body view")
 
-			return view
+			return { view, commands: reflow }
 		}
 	}
 ]
@@ -109,7 +125,7 @@ for (const surface of SURFACES) {
 							comments: '<w:comment w:id="0" w:author="Bo"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>'
 						})
 					)
-					const view = surface.open(editor)
+					const { view } = surface.open(editor)
 					const session = editor.body.session
 					const before = session.state.doc
 					const first = 6
@@ -166,7 +182,7 @@ for (const surface of SURFACES) {
 							settings: `<w:documentProtection w:edit="${mode}" w:enforcement="1"/>`
 						})
 					)
-					const view = surface.open(editor)
+					const { view } = surface.open(editor)
 					const session = editor.body.session
 					const caret = 7 + (key === "Backspace" ? first : last)
 					const label = `${mode} ${inner} ${key}`
@@ -189,7 +205,7 @@ for (const surface of SURFACES) {
 					body: `${p("One")}<w:p><w:bookmarkStart w:id="5" w:name="here"/><w:bookmarkEnd w:id="5"/>${text("Two")}</w:p>`
 				})
 			)
-			const view = surface.open(editor)
+			const { view } = surface.open(editor)
 			const session = editor.body.session
 
 			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 8)))
@@ -202,7 +218,7 @@ for (const surface of SURFACES) {
 	describe(`A cut in ${surface.name}`, () => {
 		it("writes the selection, deletes it as a cut and scrolls it into view", async () => {
 			const { editor } = await pagedEditor(DOC)
-			const view = surface.open(editor)
+			const { view } = surface.open(editor)
 			const session = editor.body.session
 			const dispatched: Transaction[] = []
 			const dispatch = session.dispatch.bind(session)
@@ -225,5 +241,96 @@ for (const surface of SURFACES) {
 
 			expect(cut?.scrolledIntoView).toBe(true)
 		})
+	})
+
+	describe(`The app's Cut in ${surface.name}`, () => {
+		it("is recorded as a move with the paste that follows it, while changes are tracked", async () => {
+			const { editor, context } = await pagedEditor(DOC)
+
+			context.identity.author = "Ann"
+			context.review.tracking = true
+
+			const { commands } = surface.open(editor)
+			const session = editor.body.session
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 7, 11)))
+
+			const content = commands.clipboardContent()
+
+			if (content === undefined) throw new Error("nothing copied")
+
+			expect(commands.deleteSelection()).toBe(true)
+			session.dispatch(session.state.tr.setSelection(TextSelection.atEnd(session.state.doc)))
+			expect(commands.paste(content)).toBe(true)
+
+			const revised: string[] = []
+
+			session.state.doc.descendants(node => {
+				for (const mark of node.marks) if (REVISIONS.has(mark.type)) revised.push(`${mark.type.name}:${node.text ?? ""}`)
+			})
+			expect(revised).toEqual(["move_from:beta", "move_to:beta"])
+		})
+	})
+
+	describe(`Focus in ${surface.name}, read-only`, () => {
+		// A view that is not editable takes keys and copies only with focus and the document's selection in it.
+		const open = async (): Promise<{ readonly view: EditorView; readonly commands: Commands }> => {
+			const { editor } = await pagedEditor(LONG)
+			const opened = surface.open(editor, true)
+
+			document.getSelection()?.removeAllRanges()
+
+			return opened
+		}
+		const selectionIn = (view: EditorView): boolean => view.dom.contains(document.getSelection()?.anchorNode ?? null)
+
+		it("goes to the view with its selection", async () => {
+			const { view, commands } = await open()
+
+			commands.focus()
+			expect(view.dom.tabIndex).toBe(0)
+			expect(document.activeElement).toBe(view.dom)
+			expect(selectionIn(view)).toBe(true)
+		})
+
+		it("reached by Tab, has the selection in the view once all is selected", async () => {
+			const { view, commands } = await open()
+
+			view.dom.focus()
+			expect(selectionIn(view)).toBe(false)
+			commands.selectAll()
+			expect(selectionIn(view)).toBe(true)
+		})
+	})
+
+	describe(`Select All in ${surface.name}`, () => {
+		for (const readOnly of [false, true]) {
+			it(`takes the A key on layouts without Latin letters${readOnly ? ", read-only" : ""}`, async () => {
+				const { editor } = await pagedEditor(LONG)
+				const { view } = surface.open(editor, readOnly)
+				const session = editor.body.session
+				const press = (init: KeyboardEventInit): boolean =>
+					!view.dom.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, ...init }))
+				const selected = (): readonly number[] => [session.state.selection.from, session.state.selection.to]
+				const caret = session.state.doc.content.size - 10
+				const all = [0, session.state.doc.content.size]
+
+				for (const [key, code, taken] of [
+					["ф", "KeyA", true],
+					["α", "KeyA", true],
+					// AZERTY: A is on the Q key, and the A key types q.
+					["a", "KeyQ", true],
+					["q", "KeyA", false],
+					// One-handed Dvorak: the A key types - or 7.
+					["-", "KeyA", false],
+					["7", "KeyA", false],
+					["ф", "KeyF", false]
+				] as const) {
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, caret)))
+					expect([key, code, press({ key, code })]).toEqual([key, code, taken])
+					expect(selected()).toEqual(taken ? all : [caret, caret])
+				}
+			})
+		}
 	})
 }

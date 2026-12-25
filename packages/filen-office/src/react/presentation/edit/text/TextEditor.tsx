@@ -31,6 +31,7 @@ import type { PresentationSessionApi } from "../../../../dom/presentation/protoc
 import { paintPage, patchPage } from "../../../docx/paint/page"
 import { deleteBeforeComposition, deleteSelectionKey, inputTransaction } from "../../../docx/edit/input"
 import { safeClipboardHtml } from "../../../docx/edit/clipboard"
+import { isSelectAllKey } from "../../../shared/selectAllKey"
 import { TextEditController } from "./controller"
 import { applePlatform, type TextEditing, type TypedAhead } from "./editing"
 import { pendingInsertion, TextEcho } from "./echo"
@@ -503,7 +504,7 @@ export function PresentationTextEditor({
 				return controller.run(horizontalMove(rtl ? (-direction as 1 | -1) : direction, word ? "word" : "char", event.shiftKey))
 			}
 
-			if (mod && !event.altKey && !event.shiftKey && key.toLowerCase() === "a") return run(selectAllText) || true
+			if (mod && isSelectAllKey(event)) return run(selectAllText) || true
 
 			if (mod) return false
 

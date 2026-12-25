@@ -1,11 +1,13 @@
 import type { Mark, Slice } from "prosemirror-model"
 import { Plugin, type EditorState, type Transaction } from "prosemirror-state"
 import type { DirectEditorProps, EditorView } from "prosemirror-view"
-import type { DocxEditorSession } from "../../../core/docx/edit/index"
+import { editsLimited, type DocxEditorSession } from "../../../core/docx/edit/index"
 import { protectionViolation } from "../../../core/docx/edit/protection"
 import { joinBackward, joinForward, lineBreak, selectAll, splitParagraph, type PagedEditor } from "../../../core/docx/paged/index"
+import { marksBesideLink } from "../../../core/docx/edit/linkLook"
 import { docxNotes } from "../../../core/docx/stories/notes"
 import { deletesBreakAtCaret } from "../../../core/docx/stories/sections"
+import { isSelectAllKey } from "../../shared/selectAllKey"
 import {
 	clipboardParser,
 	clipboardSerializer,
@@ -81,8 +83,25 @@ export function textboxAttributes(label: string, describedBy: string | undefined
 		...(describedBy === undefined ? {} : { "aria-describedby": describedBy }),
 		spellcheck: "false",
 		translate: "no",
-		...(readOnly ? { "aria-readonly": "true" } : {})
+		// Read-only it is not editable, and focused all the same (selection, copy, the keys that change nothing).
+		...(readOnly ? { "aria-readonly": "true", inputmode: "none", tabindex: "0" } : {})
 	}
+}
+
+// Focuses a story's view, its selection shown and copied. ProseMirror syncs a read-only view's selection only once
+// the document's selection is inside it.
+export function focusView(view: EditorView): void {
+	const dom = view.dom
+
+	dom.focus({ preventScroll: true })
+
+	if (!view.editable) {
+		const selection = dom.ownerDocument.getSelection()
+
+		if (selection !== null && !dom.contains(selection.anchorNode)) selection.collapse(dom, 0)
+	}
+
+	view.focus()
 }
 
 export class StoryInput {
@@ -131,7 +150,7 @@ export class StoryInput {
 				return pasting === undefined ? slice : pasting.linked(slice)
 			},
 			clipboardTextSerializer: text,
-			clipboardTextParser: (pasted, $context) => plainSlice(pasted, $context),
+			clipboardTextParser: (pasted, $context) => plainSlice(pasted, $context, marksBesideLink(this.host.session().context, $context)),
 			handlePaste: (view, event, slice) => {
 				const data = event.clipboardData
 
@@ -151,7 +170,7 @@ export class StoryInput {
 	// Pastes a parsed slice as pasteTransaction makes it; false when ProseMirror pastes it as it is. A paste the
 	// session refuses is not tried again as ProseMirror would (the refusal is reported once).
 	private pasteSlice(view: EditorView, slice: Slice): boolean {
-		const tr = pasteTransaction(view.state.tr, slice)
+		const tr = pasteTransaction(view.state.tr, slice, editsLimited(this.host.session().context))
 
 		if (tr === null) return false
 
@@ -333,12 +352,7 @@ export class StoryInput {
 
 		if (!writeClipboardEvent(event, content) || content === undefined) return false
 
-		if (cut && !host.readOnly()) {
-			const session = host.session()
-
-			host.clipboard.cutting(session, () => content.text)
-			this.apply(session.state.tr.deleteSelection().scrollIntoView().setMeta("uiEvent", "cut"))
-		}
+		if (cut && !host.readOnly()) this.cutSelection(() => content.text)
 
 		return true
 	}
@@ -346,13 +360,21 @@ export class StoryInput {
 	// Deletes the selection (the second half of an app's Cut); false when read-only or nothing is selected.
 	deleteSelection(): boolean {
 		const host = this.host
-		const session = host.session()
 
-		if (host.readOnly() || session.state.selection.empty) return false
+		if (host.readOnly() || host.session().state.selection.empty) return false
 
-		host.clipboard.cutting(session, slice => host.view().serializeForClipboard(slice).text)
+		this.cutSelection(slice => host.view().serializeForClipboard(slice).text)
 
-		return this.run(session.state.tr.deleteSelection())
+		return true
+	}
+
+	// Deletes the selection as a cut (a tracked one starts a move), kept for a paste; `text`: what the cut writes
+	// as text.
+	private cutSelection(text: (slice: Slice) => string): void {
+		const session = this.host.session()
+
+		this.host.clipboard.cutting(session, text)
+		this.apply(session.state.tr.deleteSelection().scrollIntoView().setMeta("uiEvent", "cut"))
 	}
 
 	// Pastes what an app read from the system clipboard, through the same parsers as a paste event: the last
@@ -396,6 +418,11 @@ export class StoryInput {
 	}
 
 	selectAll(): boolean {
+		const view = this.host.view()
+
+		// Reached by Tab, a read-only view has focus and not yet the document's selection.
+		if (!view.editable && view.hasFocus()) focusView(view)
+
 		return this.run(selectAll(this.host.session().state))
 	}
 
@@ -421,7 +448,7 @@ export class StoryInput {
 					!extend,
 					autoLinked(
 						session,
-						() => this.run(extend ? lineBreak(state) : splitParagraph(state, session.formats)),
+						() => this.run(extend ? lineBreak(state, session.formats) : splitParagraph(state, session.formats)),
 						tr => this.run(tr)
 					)
 				)
@@ -469,7 +496,7 @@ export class StoryInput {
 				return host.escape()
 		}
 
-		if (mod && !event.altKey && !extend && event.key.toLowerCase() === "a") return this.selectAll()
+		if (mod && isSelectAllKey(event)) return this.selectAll()
 
 		return undefined
 	}

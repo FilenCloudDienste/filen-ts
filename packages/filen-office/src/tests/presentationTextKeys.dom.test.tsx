@@ -118,6 +118,30 @@ describe("presentation text editor keys and painting", () => {
 		expect(textKeyCommand(press("Space", { meta: true }), DEFAULT_TEXT_BINDINGS, true)).toBeUndefined()
 	})
 
+	it("Ctrl+A selects the whole body, by the A key on layouts without Latin letters", async () => {
+		const { editing, root, sink } = await mount()
+		const controller = editing.active
+
+		if (controller === undefined) throw new Error("no body open")
+
+		const press = (init: KeyboardEventInit): readonly [taken: boolean, text: string] => {
+			controller.setSelection(2, 2)
+
+			const taken = !sink.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ctrlKey: true, ...init }))
+			const { from, to } = controller.state.selection
+
+			return [taken, controller.state.doc.textBetween(from, to)]
+		}
+
+		expect(press({ key: "a", code: "KeyA" })).toEqual([true, "Hello"])
+		expect(press({ key: "ф", code: "KeyA" })).toEqual([true, "Hello"])
+		expect(press({ key: "q", code: "KeyA" })).toEqual([false, ""])
+
+		await act(async () => {
+			root.unmount()
+		})
+	})
+
 	it("the link key asks the host for its dialog", async () => {
 		const { editing, root, sink } = await mount()
 		const asked: number[] = []
