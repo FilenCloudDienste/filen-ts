@@ -1,6 +1,6 @@
 import { appendAll } from "../../arrays"
 import type { DocModel, DocBlock, DocPlaceholder, DocRun, DocStoryKind, DocTable, DocTextBox } from "../model"
-import type { DocChar, DocCell, DocRevision, DocRow, DocWidth } from "../props"
+import type { DocChar, DocCell, DocPadding, DocRevision, DocRow, DocWidth } from "../props"
 import type { DocFile } from "../read"
 import { anchorBox, isConnector, shapeGeometry } from "../../ppt/officeArt"
 import {
@@ -167,9 +167,15 @@ export class StoryWriter {
 
 	// The blocks of the range, written; a story that ends inside an open field closes it.
 	write(): string {
-		const blocks = this.conversion.model.blocks.get(this.story) ?? []
+		const { model } = this.conversion
+		const blocks = model.blocks.get(this.story) ?? []
+		// A header's or text box's last paragraph mark is a guard after its content's own ([MS-DOC] §2.3.3, §2.8.32).
+		const guarded =
+			(this.story === "headers" || this.story === "textboxes" || this.story === "headerTextboxes") &&
+			this.end - this.start >= 2 &&
+			model.text.startsWith("\r\r", this.end - 2)
 
-		this.blocks(blocksIn(this.conversion.model, blocks, this.start, this.end), false)
+		this.blocks(blocksIn(model, blocks, this.start, guarded ? this.end - 1 : this.end), false)
 
 		while (this.fields.length > 0) {
 			this.fields.pop()
@@ -333,7 +339,7 @@ export class StoryWriter {
 			if (markRun.props.inserted !== undefined) revision += `<w:ins${revisionAttrs(conversion, markRun.props.inserted)}/>`
 			if (markRun.props.deleted !== undefined) revision += `<w:del${revisionAttrs(conversion, markRun.props.deleted)}/>`
 
-			const rpr = this.runPr(markRun, styleIstd).replace(/^<w:rStyle w:val="[^"]*"\/>/u, "")
+			const rpr = this.runPr(markRun, styleIstd)
 
 			if (revision !== "" || rpr !== "") markPr = `<w:rPr>${revision}${rpr}</w:rPr>`
 		}
@@ -490,7 +496,10 @@ export class StoryWriter {
 				if (note !== undefined) {
 					own(`<w:${note.kind}Reference${note.auto ? "" : ' w:customMarkFollows="1"'}${attr("w:id", note.id)}/>`)
 
-					if (!note.auto && !run.props.special) chunk += textAll.charAt(cp)
+					if (note.auto) continue
+
+					if (run.props.symbol !== undefined) own(this.symbol(run.props.symbol))
+					else if (!run.props.special || code === 0x28) chunk += textAll.charAt(cp)
 
 					continue
 				}
@@ -503,11 +512,7 @@ export class StoryWriter {
 
 				if (run.props.symbol !== undefined) {
 					flushText()
-
-					const font = conversion.props.fonts[run.props.symbol.font]?.name
-					const char = (run.props.symbol.char & 0xffff).toString(16).toUpperCase().padStart(4, "0")
-
-					children += `<w:sym${font === undefined || font === "" ? "" : attr("w:font", font)}${attr("w:char", char)}/>`
+					children += this.symbol(run.props.symbol)
 					continue
 				}
 
@@ -586,20 +591,19 @@ export class StoryWriter {
 				return
 			}
 			case 0x28:
-				if (run.props.symbol !== undefined) {
-					const font = conversion.props.fonts[run.props.symbol.font]?.name
-					const char = (run.props.symbol.char & 0xffff).toString(16).toUpperCase().padStart(4, "0")
-
-					own(`<w:sym${font === undefined || font === "" ? "" : attr("w:font", font)}${attr("w:char", char)}/>`)
-				} else {
-					own("<w:t>(</w:t>")
-				}
-
+				own(run.props.symbol === undefined ? "<w:t>(</w:t>" : this.symbol(run.props.symbol))
 				return
 			default:
 				// Separators, page numbers and dates written as fSpec characters by older versions.
 				conversion.report.note("specialCharacter")
 		}
+	}
+
+	private symbol(symbol: NonNullable<DocChar["symbol"]>): string {
+		const font = this.conversion.props.fonts[symbol.font]?.name
+		const char = (symbol.char & 0xffff).toString(16).toUpperCase().padStart(4, "0")
+
+		return `<w:sym${font === undefined || font === "" ? "" : attr("w:font", font)}${attr("w:char", char)}/>`
 	}
 
 	private name(kind: string, description: string | undefined): DrawingName {
@@ -881,10 +885,13 @@ export class StoryWriter {
 		if (grid.length < 2) grid = Array.from({ length: widest + 1 }, (_, k) => k * 2000)
 
 		const first = rows.find(entry => entry.props !== undefined)?.props
+		// Rows starting further in are placed from the table's edge (w:wBefore), so the indent is that of a row at it.
+		const outermost = rows.find(({ props }) => props?.cells[0]?.left === grid[0])?.props ?? first
+		const margins = first === undefined ? undefined : rowMargins(first)
 		const columnIndex = new Map(grid.map((edge, k) => [edge, k]))
 
 		out.push("<w:tbl>")
-		out.push(`<w:tblPr>${tablePr(first, conversion)}</w:tblPr>`)
+		out.push(`<w:tblPr>${tablePr(first, outermost, conversion)}</w:tblPr>`)
 		out.push("<w:tblGrid>")
 
 		for (let k = 0; k + 1 < grid.length; k++)
@@ -932,8 +939,10 @@ export class StoryWriter {
 			for (const { blocks, cell, span, column } of cells) {
 				const cellWidth = column + span < grid.length ? (grid[column + span] ?? 0) - (grid[column] ?? 0) : undefined
 
+				const cellMar = cell === undefined || props === undefined || margins === undefined ? "" : cellMargins(cell, props, margins)
+
 				out.push("<w:tc>")
-				out.push(`<w:tcPr>${cellPr(cell, span, cellWidth, conversion.props)}</w:tcPr>`)
+				out.push(`<w:tcPr>${cellPr(cell, span, cellWidth, conversion.props, cellMar)}</w:tcPr>`)
 
 				if (!this.blocks(blocks, true)) out.push("<w:p/>")
 
@@ -957,8 +966,9 @@ function width(name: string, value: DocWidth | undefined): string {
 	return `<w:${name}${attr("w:w", type === "auto" ? 0 : clamp(value.value, 0, 31680))}${attr("w:type", type)}/>`
 }
 
-function tablePr(row: DocRow | undefined, conversion: Conversion): string {
-	if (row === undefined) return '<w:tblW w:w="0" w:type="auto"/>'
+// `outermost`: the row whose left edge is the table's.
+function tablePr(row: DocRow | undefined, outermost: DocRow | undefined, conversion: Conversion): string {
+	if (row === undefined || outermost === undefined) return '<w:tblW w:w="0" w:type="auto"/>'
 
 	const context = conversion.props
 	const style = row.istd === undefined ? undefined : conversion.styles.id(row.istd)
@@ -971,7 +981,7 @@ function tablePr(row: DocRow | undefined, conversion: Conversion): string {
 
 	// Word binary positions the first cell's left edge (rgdxaCenter[0]); WordprocessingML's indent is to the
 	// text, one cell margin further.
-	const indent = row.indent !== undefined && row.indent.unit === 3 ? row.indent.value : row.left + row.gapHalf
+	const indent = outermost.indent?.unit === 3 ? outermost.indent.value : outermost.left + outermost.gapHalf
 
 	out += `<w:tblInd${attr("w:w", clamp(indent, -31680, 31680))} w:type="dxa"/>`
 
@@ -987,15 +997,37 @@ function tablePr(row: DocRow | undefined, conversion: Conversion): string {
 	if (borders !== "") out += `<w:tblBorders>${borders}</w:tblBorders>`
 	if (!row.autofit) out += '<w:tblLayout w:type="fixed"/>'
 
+	return `${out}<w:tblCellMar>${marginSides(rowMargins(row))}</w:tblCellMar>`
+}
+
+// A row's cell margins: its defaults, and the half gap left and right where it has none.
+function rowMargins(row: DocRow): DocPadding {
 	const [top, left, bottom, right] = row.padding
-	const margin = (name: string, value: number | undefined): string =>
-		value === undefined ? "" : `<w:${name}${attr("w:w", clamp(value, 0, 31680))} w:type="dxa"/>`
-	const margins =
-		margin("top", top) + margin("left", left ?? row.gapHalf) + margin("bottom", bottom) + margin("right", right ?? row.gapHalf)
 
-	if (margins !== "") out += `<w:tblCellMar>${margins}</w:tblCellMar>`
+	return [top, left ?? row.gapHalf, bottom, right ?? row.gapHalf]
+}
 
-	return out
+const MARGIN_SIDES = ["top", "left", "bottom", "right"]
+
+function marginSides(values: DocPadding): string {
+	return values
+		.map((value, side) =>
+			value === undefined ? "" : `<w:${MARGIN_SIDES[side] ?? "top"}${attr("w:w", clamp(value, 0, 31680))} w:type="dxa"/>`
+		)
+		.join("")
+}
+
+// tcMar for the sides where a cell's margins, its own or its row's, are not `table`'s (those of the table's first row).
+function cellMargins(cell: DocCell, row: DocRow, table: DocPadding): string {
+	const defaults = rowMargins(row)
+	const side = (index: 0 | 1 | 2 | 3): number | undefined => {
+		const value = cell.padding?.[index] ?? defaults[index] ?? 0
+
+		return value === (table[index] ?? 0) ? undefined : value
+	}
+	const sides = marginSides([side(0), side(1), side(2), side(3)])
+
+	return sides === "" ? "" : `<w:tcMar>${sides}</w:tcMar>`
 }
 
 function rowPr(row: DocRow | undefined, before: number, grid: readonly number[], after: number): string {
@@ -1019,7 +1051,8 @@ function rowPr(row: DocRow | undefined, before: number, grid: readonly number[],
 
 const TEXT_FLOWS: Readonly<Record<number, string>> = { 1: "tbRl", 3: "btLr", 4: "lrTbV", 5: "tbRlV", 7: "tbLrV" }
 
-function cellPr(cell: DocCell | undefined, span: number, cellWidth: number | undefined, context: PropsContext): string {
+// `margins`: the cell's tcMar, or "".
+function cellPr(cell: DocCell | undefined, span: number, cellWidth: number | undefined, context: PropsContext, margins: string): string {
 	const tcW =
 		cellWidth === undefined || cell === undefined
 			? '<w:tcW w:w="0" w:type="auto"/>'
@@ -1043,6 +1076,8 @@ function cellPr(cell: DocCell | undefined, span: number, cellWidth: number | und
 	if (borders !== "") out += `<w:tcBorders>${borders}</w:tcBorders>`
 	if (cell.shading !== undefined) out += shading(cell.shading)
 	if (cell.noWrap) out += "<w:noWrap/>"
+
+	out += margins
 
 	const flow = TEXT_FLOWS[cell.textFlow]
 

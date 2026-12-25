@@ -168,6 +168,13 @@ function mergeStyleIndent(target: Mutable<ParagraphProps>, source: ParagraphProp
 	if (source.indent !== undefined) mergeParagraph(target, { indent: source.indent }, true)
 }
 
+// A paragraph mark's run properties without what belongs to its glyph alone (PropertyResolver.listMarker).
+function withoutGlyphLook(run: RunProps): RunProps {
+	const { underline: _underline, vanish: _vanish, specVanish: _specVanish, ...rest } = run
+
+	return rest
+}
+
 function physicalParagraphAlignment(alignment: string, bidi: boolean): PhysicalAlignment {
 	switch (alignment) {
 		case "center":
@@ -953,14 +960,19 @@ export class PropertyResolver {
 		return resolved
 	}
 
+	// `level`: the list level's w:rPr, for a list marker (see listMarker).
 	private resolveRun(base: RunProps, direct: RunProps, level: RunProps | undefined): ResolvedRunProps {
 		const style = this.characterStyle(direct.styleId)
 		const acc: Mutable<RunProps> = { ...base }
 
-		mergeRun(acc, this.styleRun(style), this.styles.defaultRun)
-		mergeRun(acc, direct)
-
-		if (level !== undefined) mergeRun(acc, level)
+		if (level === undefined) {
+			mergeRun(acc, this.styleRun(style), this.styles.defaultRun)
+			mergeRun(acc, direct)
+		} else {
+			mergeRun(acc, withoutGlyphLook(this.styleRun(style)), this.styles.defaultRun)
+			mergeRun(acc, withoutGlyphLook(direct))
+			mergeRun(acc, level)
+		}
 
 		this.resolvedRuns++
 
@@ -976,8 +988,8 @@ export class PropertyResolver {
 		return internal.mark
 	}
 
-	// The list marker's formatting: the paragraph mark's, without its underline and hiding (which belong to
-	// the mark glyph), then the level's w:rPr. Undefined for paragraphs without a list level.
+	// The list marker's formatting: the paragraph mark's, without the underline and hiding it and its character style
+	// give (which belong to the mark glyph), then the level's w:rPr. Undefined for paragraphs without a list level.
 	listMarker(paragraph: ParagraphFormat): ResolvedRunProps | undefined {
 		const internal = paragraph as ParagraphFormatInternal
 
@@ -991,9 +1003,7 @@ export class PropertyResolver {
 			return undefined
 		}
 
-		const { underline: _underline, vanish: _vanish, specVanish: _specVanish, ...mark } = paragraph.markRun
-
-		internal.marker = this.resolveRun(paragraph.runBase, mark, level.level.run)
+		internal.marker = this.resolveRun(paragraph.runBase, paragraph.markRun, level.level.run)
 
 		return internal.marker
 	}

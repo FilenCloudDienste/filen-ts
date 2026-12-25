@@ -584,6 +584,32 @@ describe("numbering in the cascade", () => {
 		expect(f.resolver.listMarker(paragraph)).toBe(marker)
 		expect(f.resolver.listMarker(f.resolver.paragraph(f.paragraph("")))).toBeUndefined()
 	})
+
+	it("leaves the underline and hiding of the mark's character style out of the list marker, not those of the paragraph style", () => {
+		const f = fixture(
+			STYLES +
+				'<w:style w:type="character" w:styleId="Link"><w:rPr><w:vanish/><w:color w:val="0000FF"/><w:sz w:val="40"/><w:u w:val="double"/><w:specVanish/></w:rPr></w:style>' +
+				'<w:style w:type="paragraph" w:styleId="Underlined"><w:rPr><w:u w:val="single"/></w:rPr></w:style>',
+			"",
+			NUMBERING.replace('<w:color w:val="C00000"/>', "")
+		)
+		const item = (style: string) =>
+			f.resolver.paragraph(f.paragraph(`${style}<w:numPr><w:numId w:val="1"/></w:numPr><w:rPr><w:rStyle w:val="Link"/></w:rPr>`))
+		const plain = item("")
+
+		expect(f.resolver.listMarker(plain)).toMatchObject({
+			color: "0000FF",
+			size: 40,
+			underline: undefined,
+			vanish: false,
+			specVanish: false
+		})
+		expect(f.resolver.paragraphMark(plain)).toMatchObject({ underline: { style: "double" }, vanish: true, specVanish: true })
+		expect(f.resolver.listMarker(item('<w:pStyle w:val="Underlined"/>'))).toMatchObject({
+			color: "0000FF",
+			underline: { style: "single" }
+		})
+	})
 })
 
 describe("table styles", () => {
