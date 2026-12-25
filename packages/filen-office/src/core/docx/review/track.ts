@@ -2488,7 +2488,12 @@ export function trackingRepair(transactions: readonly Transaction[], state: Edit
 
 	const tr: Transaction = repair
 
-	return tr.docChanged ? markInternal(tr) : null
+	if (!tr.docChanged) return null
+
+	// What is typed next keeps the formatting it was to have (the repair's steps clear it).
+	if (state.storedMarks !== null) tr.setStoredMarks(state.storedMarks)
+
+	return markInternal(tr)
 }
 
 // Adds what `plan` recorded to `tr`; `map` takes a position recorded after step `at` of the rewritten

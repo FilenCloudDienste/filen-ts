@@ -34,6 +34,7 @@ import {
 	caretMarks,
 	normalStyleId,
 	runPieces,
+	shownValues,
 	selectedParagraphs,
 	takesFormatting,
 	wordAround,
@@ -54,6 +55,7 @@ import { copiedEquation, equationRunStyles } from "../math/edit"
 import { sessionGone, sessionMade } from "../forms/sessions"
 import {
 	cellOverrides,
+	inCell,
 	propertySource,
 	rowOverrides,
 	sourceCellProps,
@@ -73,7 +75,7 @@ import { commandAllowed, internalViolation, type DocxProtectionChange } from "./
 import { COMPLETES, autoCorrect, type AutoCorrectOptions } from "./autoCorrect"
 import { readOnlyReasons, type DocxReadOnlyReason } from "./readOnly"
 import { registeredTransformer, storyHandler, type DocxTransactionTransformer, type StoryCommandContext } from "./registry"
-import { NO_SOURCE, docxSchema, type IndentAttrs, type LockReason } from "./schema"
+import { NO_SOURCE, ZERO_WIDTH_ATOMS, docxSchema, type IndentAttrs, type LockReason } from "./schema"
 import {
 	providedSnapshot,
 	type DocxContextSnapshot,
@@ -634,7 +636,8 @@ export class DocxEditorSession {
 		this.autoFormat = options.autoFormat ?? AUTO_FORMAT_ON
 		this.autoCorrectOptions = {
 			replace: this.autoFormat.replace ?? true,
-			capitalize: this.autoFormat.capitalize ?? true
+			capitalize: this.autoFormat.capitalize ?? true,
+			quotes: this.autoFormat.quotes
 		}
 
 		this.builder = new DocxDocBuilder(context)
@@ -1396,6 +1399,9 @@ export class DocxEditorSession {
 		const type = marks[toggle]
 		// A caret inside a word formats the word (Word's "automatically select entire word"), staying where it is.
 		const word = wordAround(state)
+		// A table's style may format it, which the resolver does not see: direct formatting is always set there (never
+		// needed in an OpenDocument one, whose tables have no style for text).
+		const styledTables = this.context.format !== "odt"
 
 		if (selection.empty && word === undefined) {
 			const paragraph = selection.$from.parent
@@ -1406,16 +1412,17 @@ export class DocxEditorSession {
 			const current = caretMarks(state, this.formats)
 			const value = this.formats.toggle(toggle, format, current)
 			const desired = !value.on
+			const cell = styledTables && inCell(state)
 			const tr = state.tr.setStoredMarks(current).removeStoredMark(type)
 
 			if (toggle === "strike" && desired) {
 				// Word allows one of strikethrough and double strikethrough.
 				tr.removeStoredMark(marks.double_strike)
 
-				if (this.formats.styleValues(format, current).doubleStrike) tr.addStoredMark(NO_DOUBLE_STRIKE)
+				if (cell || this.formats.styleValues(format, current).doubleStrike) tr.addStoredMark(NO_DOUBLE_STRIKE)
 			}
 
-			return desired === value.style ? tr : tr.addStoredMark(this.toggleMark(toggle, desired))
+			return !cell && desired === value.style ? tr : tr.addStoredMark(this.toggleMark(toggle, desired))
 		}
 
 		const pieces = runPieces(state, word === undefined ? undefined : [word])
@@ -1423,14 +1430,14 @@ export class DocxEditorSession {
 		if (pieces.length === 0) return null
 
 		const resolved = pieces.map(piece => this.formats.toggle(toggle, this.formats.paragraph(piece.paragraph), piece.node.marks))
-		const desired = !resolved.every(value => value.on)
+		const desired = !shownValues(pieces, resolved).every(value => value.on)
 		const mark = this.toggleMark(toggle, desired)
 		const changes = new MarkChanges()
 
 		// Direct formatting only where the styles do not already give the result: a piece gets the mark, or loses
 		// its own where the style gives the result, or stays.
 		pieces.forEach((piece, index) => {
-			const direct = desired !== (resolved[index]?.style ?? false)
+			const direct = (styledTables && piece.cell) || desired !== (resolved[index]?.style ?? false)
 			const existing = type.isInSet(piece.node.marks)
 
 			if (direct && existing?.eq(mark) !== true) changes.add(piece.from, piece.to, mark)
@@ -1443,12 +1450,14 @@ export class DocxEditorSession {
 
 		if (toggle === "strike" && desired) {
 			// Word allows one of strikethrough and double strikethrough: the double goes, switched off where a style
-			// gives it.
+			// gives it (or a table's may).
 			const doubles = new MarkChanges()
 
 			for (const piece of pieces) {
 				const own = marks.double_strike.isInSet(piece.node.marks)
-				const styled = this.formats.styleValues(this.formats.paragraph(piece.paragraph), piece.node.marks).doubleStrike
+				const styled =
+					(styledTables && piece.cell) ||
+					this.formats.styleValues(this.formats.paragraph(piece.paragraph), piece.node.marks).doubleStrike
 				const wanted = styled ? NO_DOUBLE_STRIKE : null
 
 				if (own === undefined ? wanted !== null : wanted === null || !own.eq(wanted)) doubles.add(piece.from, piece.to, wanted)
@@ -1768,7 +1777,10 @@ export class DocxEditorSession {
 		for (const [key, count] of add.levels) bump(tally.levels, key, sign * count)
 	}
 
+	// An atom of zero width shows no formatting (see shownValues()).
 	private addInline(tally: Tally, paragraph: Node, node: Node, size: number, sign: number): void {
+		if (ZERO_WIDTH_ATOMS.has(node.type)) return
+
 		const bits = this.formats.toggles(this.formats.paragraph(paragraph), node.marks)
 
 		tally.chars += sign * size

@@ -389,6 +389,23 @@ describe("Clear All Formatting", () => {
 		run(session, { type: "history.undo" })
 		expect(session.state.doc.eq(before)).toBe(true)
 	})
+
+	it.each([false, true])("clears what is typed next at a caret, whatever the paragraph loses (tracking %s)", async tracking => {
+		for (const properties of ["", '<w:jc w:val="center"/>', '<w:pStyle w:val="Heading1"/>', '<w:ind w:left="720"/>']) {
+			const doc = await open(`<w:p><w:pPr>${properties}</w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Bold</w:t></w:r></w:p>`)
+			const session = doc.session
+
+			doc.context.identity.author = "Me"
+			doc.context.review.tracking = tracking
+			select(session, 5)
+			expect(run(session, { type: "format.clearAll" })).toBe(true)
+			session.dispatch(session.state.tr.insertText("X"))
+			expect(session.state.doc.child(0).attrs).toMatchObject({ styleId: null, align: null, indent: null })
+			expect(textAt(session, 5)?.text, properties).toBe("X")
+			expect(markOf(textAt(session, 5), "bold"), properties).toBeUndefined()
+			await saved(doc)
+		}
+	})
 })
 
 describe("paragraph formatting", () => {
@@ -797,6 +814,31 @@ describe("format painter", () => {
 		await settleAll(editor)
 		run(session, { type: "history.undo" })
 		expect(session.state.doc.child(1).attrs["align"]).toBeNull()
+		editor.dispose()
+	})
+
+	it.each([false, true])("formats what is typed next in an empty paragraph it changes (tracking %s)", async tracking => {
+		const { editor, context } = await pagedEditor(
+			buildDocx(
+				spec('<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Source</w:t></w:r></w:p><w:p/>' + p("After"))
+			)
+		)
+		const session = editor.session
+
+		context.identity.author = "Me"
+		context.review.tracking = tracking
+		select(session, 3)
+		await editor.execute({ type: "format.copy" })
+		select(session, 9)
+		expect(await editor.execute({ type: "format.paste" })).toBe(true)
+		session.dispatch(session.state.tr.insertText("typed"))
+
+		const target = session.state.doc.child(1)
+
+		expect(target.attrs["align"]).toBe("center")
+		expect(target.textContent).toBe("typed")
+		expect(markOf(textAt(session, 9), "bold")).toMatchObject({ value: true })
+		await settleAll(editor)
 		editor.dispose()
 	})
 
@@ -1512,6 +1554,65 @@ describe("the session's toggles and alignment", () => {
 		expect(run(session, { type: "format.bold" })).toBe(true)
 		expect(markOf(textAt(session, textPos(session, "Bold")), "bold")).toBeUndefined()
 		expect(session.snapshot().formats.bold).toBe("off")
+	})
+
+	const STYLED_CELL =
+		'<w:tbl><w:tblPr><w:tblStyle w:val="Loud"/><w:tblW w:w="0" w:type="auto"/><w:tblLook w:val="0020" w:firstRow="1"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc>' +
+		p("Cell") +
+		"</w:tc></w:tr></w:tbl>" +
+		p("After")
+	const LOUD = {
+		parts: [
+			STYLES_PART(
+				'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+					'<w:style w:type="table" w:styleId="Loud"><w:name w:val="Loud"/><w:tblStylePr w:type="firstRow"><w:rPr><w:b/><w:i/><w:caps/><w:strike/><w:dstrike/><w:highlight w:val="yellow"/><w:u w:val="double"/><w:vertAlign w:val="superscript"/></w:rPr></w:tblStylePr></w:style>'
+			)
+		]
+	}
+	const OFF: readonly (readonly [object, string])[] = [
+		[{ type: "format.bold" }, '<w:b w:val="0"/><w:bCs w:val="0"/>'],
+		[{ type: "format.italic" }, '<w:i w:val="0"/><w:iCs w:val="0"/>'],
+		[{ type: "format.underline" }, '<w:u w:val="none"/>'],
+		[{ type: "format.strike" }, '<w:strike w:val="0"/><w:dstrike w:val="0"/>'],
+		[{ type: "format.doubleStrike" }, '<w:strike w:val="0"/><w:dstrike w:val="0"/>'],
+		[{ type: "format.allCaps" }, '<w:caps w:val="0"/><w:smallCaps w:val="0"/>'],
+		[{ type: "format.doubleUnderline" }, '<w:u w:val="none"/>'],
+		[{ type: "format.superscript" }, '<w:vertAlign w:val="baseline"/>'],
+		[{ type: "font.set", caps: false }, '<w:caps w:val="0"/>'],
+		[{ type: "font.set", vertAlign: "baseline" }, '<w:vertAlign w:val="baseline"/>'],
+		[{ type: "font.spacing", twips: 0 }, '<w:spacing w:val="0"/>'],
+		[{ type: "color.highlight", name: "none" }, '<w:highlight w:val="none"/>']
+	]
+
+	it.each(OFF)("turns off in a cell what its table style may give: %o", async (command, written) => {
+		// Turned on over the selection, then off.
+		const twice = !("twips" in command) && !("name" in command) && (command as { readonly type: string }).type !== "font.set"
+		const doc = await open(STYLED_CELL, LOUD)
+		const session = doc.session
+		const at = textPos(session, "Cell")
+
+		select(session, at, at + 4)
+		if (twice) expect(run(session, command)).toBe(true)
+		expect(run(session, command)).toBe(true)
+		expect(body(await saved(doc))).toContain(`<w:r><w:rPr>${written}</w:rPr><w:t>Cell</w:t></w:r>`)
+
+		// The same for what is typed next at a caret.
+		const typed = await open(STYLED_CELL, LOUD)
+
+		select(typed.session, textPos(typed.session, "Cell") + 4)
+		if (twice) run(typed.session, command)
+		run(typed.session, command)
+		typed.session.dispatch(typed.session.state.tr.insertText("X"))
+		expect(body(await saved(typed))).toContain(`<w:r><w:rPr>${written}</w:rPr><w:t>X</w:t></w:r>`)
+
+		// Outside a table, what the styles give is left to them.
+		const outside = await open(STYLED_CELL, LOUD)
+		const after = textPos(outside.session, "After")
+
+		select(outside.session, after, after + 5)
+		if (twice) run(outside.session, command)
+		run(outside.session, command)
+		expect(outside.session.state.doc.nodeAt(after)?.marks.filter(mark => mark.type !== marks.run)).toEqual([])
 	})
 
 	it("writes a direct alignment in a cell, whose table style the resolver does not see", async () => {

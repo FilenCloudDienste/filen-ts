@@ -15,6 +15,8 @@ export interface AutoCorrectOptions {
 	readonly replace: boolean
 	// The first letter of a sentence, and TWo INitial CApitals.
 	readonly capitalize: boolean
+	// Straight quotes typed become curly ones: an apostrophe the replacement list adds is curly too.
+	readonly quotes: boolean
 }
 
 // The longest typed text an entry or a check reads.
@@ -171,6 +173,7 @@ const LOWER_WORD = /^\p{Ll}[\p{Ll}'’-]*$/u
 const TWO_CAPITALS = /^\p{Lu}\p{Lu}\p{Ll}+$/u
 const DOUBLE_HYPHEN = /^([\p{L}\p{N}]+)--([\p{L}\p{N}]+)$/u
 const ORDINAL = /^(\d+)(st|nd|rd|th)$/
+const DUTCH = /^nl(?:-|$)/i
 const ADDRESS = /[@/\\]|:\/\/|^www\./i
 
 // One change: text in [from, to) replaced, or a mark added there.
@@ -284,7 +287,19 @@ function lookup(table: ReadonlyMap<string, string>, word: string): string | unde
 	return undefined
 }
 
+// The ENGLISH entry for `word`, its apostrophe read as either form and kept as typed; one the entry adds ("dont" →
+// "don't") is curly with `quotes`.
+function englishEntry(word: string, quotes: boolean): string | undefined {
+	const entry = lookup(ENGLISH, word.replaceAll("’", "'"))
+	const curly = word.includes("’") || (quotes && !word.includes("'"))
+
+	return curly ? entry?.replaceAll("'", "’") : entry
+}
+
 function upperFirst(word: string, language: string | null | undefined): string {
+	// Dutch ij is one letter.
+	if (language !== null && language !== undefined && DUTCH.test(language) && word.startsWith("ij")) return `IJ${word.slice(2)}`
+
 	const first = String.fromCodePoint(word.codePointAt(0) ?? 0)
 	let upper = first.toUpperCase()
 
@@ -403,7 +418,7 @@ export function autoCorrect(
 	let corrected = word
 
 	if (options.replace) {
-		const entry = (isEnglish(language) ? lookup(ENGLISH, word) : undefined) ?? FRACTIONS.get(word)
+		const entry = (isEnglish(language) ? englishEntry(word, options.quotes) : undefined) ?? FRACTIONS.get(word)
 		const dashed = DOUBLE_HYPHEN.exec(word)
 
 		if (entry !== undefined) corrected = entry
@@ -433,6 +448,8 @@ export function autoCorrect(
 			TWO_CAPITALS.test(corrected) &&
 			corrected.slice(2) !== "s" &&
 			!TWO_CAPITALS_EXCEPTIONS.has(corrected) &&
+			// The Dutch letter IJ (IJsland), in Dutch names in any language.
+			!corrected.startsWith("IJ") &&
 			// A unit after a number ("5 GHz").
 			!/\d[ \u00a0]$/u.test(text.slice(0, from))
 		) {

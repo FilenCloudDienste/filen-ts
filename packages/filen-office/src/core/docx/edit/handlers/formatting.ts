@@ -43,6 +43,7 @@ import {
 	fillOf,
 	normalStyleId,
 	runPieces,
+	shownValues,
 	selectedParagraphs,
 	withMark,
 	wordAround,
@@ -59,6 +60,7 @@ import type {
 	StoryCommandResult
 } from "../registry"
 import { FORMATTING_MARKS, NO_SOURCE, docxSchema, type ColorAttrs, type IndentAttrs } from "../schema"
+import { inCell } from "../tables/map"
 import { holdsMove, ownMovedCopy, resolveChanges, storyReviewIndex } from "../../review/accept"
 import { BLOCK_MOVE_META, PARAGRAPH_ATTRS, blockMoveRecordable, revisionStamp } from "../../review/track"
 import type { DocxEditorSession } from "../session"
@@ -84,8 +86,8 @@ type Cmd<T extends FormattingCommand["type"]> = Extract<FormattingCommand, { rea
 interface RunAt {
 	readonly format: ParagraphFormat
 	readonly marks: readonly Mark[]
-	// In a table: a table style may format it, which the resolver does not see, so a font, size or colour is
-	// never left to the styles there.
+	// In a table: a table style may format it, which the resolver does not see, so no property is left to the
+	// styles there. Never in an OpenDocument one, whose tables have no style for text.
 	readonly cell: boolean
 	readonly values: RunValues
 	// What the paragraph and character styles alone give.
@@ -97,14 +99,6 @@ interface RunAt {
 interface MarkChange {
 	readonly type: MarkType
 	next(at: RunAt): Mark | undefined
-}
-
-function inCell(state: EditorState): boolean {
-	const $from = state.selection.$from
-
-	for (let depth = $from.depth; depth > 0; depth--) if ($from.node(depth).type === nodes.table_cell) return true
-
-	return false
 }
 
 // Whether the selection touches a paragraph (cheap: the snapshot asks on every change).
@@ -149,6 +143,7 @@ function runCommand(context: StoryCommandContext, plan: (ats: readonly RunAt[]) 
 	const state = context.state
 	const formats = context.session.formats
 	const word = wordAround(state)
+	const styledTables = context.context.format !== "odt"
 
 	if (state.selection.empty && word === undefined) {
 		const $from = state.selection.$from
@@ -156,7 +151,7 @@ function runCommand(context: StoryCommandContext, plan: (ats: readonly RunAt[]) 
 		if ($from.parent.type !== nodes.paragraph) return null
 
 		const current = caretMarks(state, formats)
-		const at = atOf(formats, $from.parent, current, inCell(state))
+		const at = atOf(formats, $from.parent, current, styledTables && inCell(state))
 		let next = current
 
 		for (const change of plan([at])) next = withMark(next, change.type, change.next(at))
@@ -168,10 +163,11 @@ function runCommand(context: StoryCommandContext, plan: (ats: readonly RunAt[]) 
 
 	if (pieces.length === 0) return null
 
-	const ats = pieces.map(piece => atOf(formats, piece.paragraph, piece.node.marks, piece.cell))
+	const ats = pieces.map(piece => atOf(formats, piece.paragraph, piece.node.marks, styledTables && piece.cell))
 	const tr = state.tr
 
-	for (const change of plan(ats)) changeMarks(tr, pieces, change.type, (_piece, index) => change.next(ats[index] as RunAt))
+	for (const change of plan(shownValues(pieces, ats)))
+		changeMarks(tr, pieces, change.type, (_piece, index) => change.next(ats[index] as RunAt))
 
 	return tr.docChanged ? tr : null
 }
@@ -205,12 +201,12 @@ const FLAG_VALUES: Readonly<Record<DocxFontFlag, BooleanValue>> = {
 	imprint: "imprint"
 }
 
-// A direct boolean property set to `value`, or none where the styles give it.
+// A direct boolean property set to `value`, or none where the styles give it (never in a table, see RunAt.cell).
 function booleanChange(name: BooleanValue, value: boolean): MarkChange {
 	const type = BOOLEAN_TYPES[name]
 	const mark = type.create({ value })
 
-	return { type, next: at => (at.style[name] === value ? undefined : mark) }
+	return { type, next: at => (!at.cell && at.style[name] === value ? undefined : mark) }
 }
 
 // Turns `name` on, or off when all of the content has it; `exclusive` goes off with it (Word allows one of
@@ -233,12 +229,12 @@ const NUMBER_TYPES: Readonly<Record<NumberValue, MarkType>> = {
 	position: marks.position
 }
 
-// A direct numeric property set to `value`, or none where the styles give it.
+// A direct numeric property set to `value`, or none where the styles give it (never in a table).
 function numberChange(name: NumberValue, value: number): MarkChange {
 	const type = NUMBER_TYPES[name]
 	const mark = type.create({ value })
 
-	return { type, next: at => (at.style[name] === value ? undefined : mark) }
+	return { type, next: at => (!at.cell && at.style[name] === value ? undefined : mark) }
 }
 
 // The colour attributes of a text colour as Word writes them: a theme colour with the colour it computes to.
@@ -344,9 +340,9 @@ function fontSet(context: DocxEditContext, command: Cmd<"font.set">): readonly M
 	const vertAlign = command.vertAlign
 
 	if (vertAlign !== undefined) {
-		const mark = marks.vert_align.create({ value: vertAlign })
+		const change = vertAlignChange(vertAlign)
 
-		changes.set(marks.vert_align, { type: marks.vert_align, next: at => (at.style.vertAlign === vertAlign ? undefined : mark) })
+		changes.set(change.type, change)
 	}
 
 	if (command.underline !== undefined || command.underlineColor !== undefined)
@@ -355,13 +351,14 @@ function fontSet(context: DocxEditContext, command: Cmd<"font.set">): readonly M
 	return [...changes.values()]
 }
 
-function vertAlign(target: "superscript" | "subscript"): (ats: readonly RunAt[]) => readonly MarkChange[] {
-	return ats => {
-		const value = ats.every(at => at.values.vertAlign === target) ? "baseline" : target
-		const mark = marks.vert_align.create({ value })
+function vertAlignChange(value: RunValues["vertAlign"]): MarkChange {
+	const mark = marks.vert_align.create({ value })
 
-		return [{ type: marks.vert_align, next: at => (at.style.vertAlign === value ? undefined : mark) }]
-	}
+	return { type: marks.vert_align, next: at => (!at.cell && at.style.vertAlign === value ? undefined : mark) }
+}
+
+function vertAlign(target: "superscript" | "subscript"): (ats: readonly RunAt[]) => readonly MarkChange[] {
+	return ats => [vertAlignChange(ats.every(at => at.values.vertAlign === target) ? "baseline" : target)]
 }
 
 // The w:u value content shows: its own, else what the styles give.
@@ -385,7 +382,7 @@ function doubleUnderline(ats: readonly RunAt[]): readonly MarkChange[] {
 
 				const colored = own !== undefined && (own.attrs["value"] !== null || own.attrs["themeColor"] !== null)
 
-				if ((at.styleRun.underline?.style ?? "none") === value && !colored) return undefined
+				if (!at.cell && (at.styleRun.underline?.style ?? "none") === value && !colored) return undefined
 
 				let mark = made.get(own)
 
@@ -608,10 +605,20 @@ function sameColor(props: ColorProps | undefined, color: DocxTextColor): boolean
 	}
 }
 
-function highlightChange(name: DocxHighlightColor): MarkChange {
-	const mark = marks.highlight.create({ value: name })
+// No shading over one the styles give a run.
+const NO_SHADING = marks.shading.create({ pattern: "clear", color: AUTO_COLOR, fill: AUTO_COLOR })
 
-	return { type: marks.highlight, next: at => (at.style.highlight === name ? undefined : mark) }
+function highlightChanges(context: DocxEditContext, name: DocxHighlightColor): readonly MarkChange[] {
+	const mark = marks.highlight.create({ value: name })
+	const change: MarkChange = {
+		type: marks.highlight,
+		next: at => (!at.cell && at.style.highlight === name ? undefined : mark)
+	}
+
+	if (context.format !== "odt") return [change]
+
+	// ODF has one background for text, read as shading: a highlight takes its place, none turns it off.
+	return [change, { type: marks.shading, next: at => (name === "none" && at.styleRun.shading !== undefined ? NO_SHADING : undefined) }]
 }
 
 type LanguageSlot = "latin" | "eastAsia" | "bidi"
@@ -1446,11 +1453,12 @@ function clearAll(context: StoryCommandContext): Transaction | null {
 		if ($from.parent.type !== nodes.paragraph) return null
 
 		const current = caretMarks(state, context.session.formats)
-		const tr = state.tr.setStoredMarks(PLAIN.addToSet(current.filter(mark => !CLEARED_TYPES.includes(mark.type))))
+		const tr = state.tr
 
 		paragraphReset(context.context, tr, [{ node: $from.parent, pos: $from.before(), cell: false }])
 
-		return tr
+		// Last: a step clears the stored marks.
+		return tr.setStoredMarks(PLAIN.addToSet(current.filter(mark => !CLEARED_TYPES.includes(mark.type))))
 	}
 
 	const tr = state.tr
@@ -1518,17 +1526,17 @@ function pasteFormat(context: DocumentCommandContext): boolean {
 	const withRun = marks.run.create({ src: NO_SOURCE, base }).addToSet(properties)
 	const word = state.selection.empty ? wordAround(state) : undefined
 	const tr = state.tr
+	// What is typed next takes, at a caret outside a word.
+	let next: readonly Mark[] | undefined
 
 	if (state.selection.empty && word === undefined) {
 		if (state.selection.$from.parent.type !== nodes.paragraph) return false
 
 		const current = caretMarks(state, context.session.formats)
 		// What is typed next is new text: no part of another formatting revision.
-		let next: readonly Mark[] = current.filter(mark => !PAINTED_TYPES.includes(mark.type) && mark.type !== marks.format_change)
+		next = current.filter(mark => !PAINTED_TYPES.includes(mark.type) && mark.type !== marks.format_change)
 
 		for (const mark of withRun) next = mark.addToSet(next)
-
-		tr.setStoredMarks(next)
 	} else {
 		changeMarkSets(
 			tr,
@@ -1548,6 +1556,9 @@ function pasteFormat(context: DocumentCommandContext): boolean {
 	const paragraph = painter.paragraph
 
 	if (paragraph !== null) setAttrs(tr, selectedParagraphs(state), () => paragraph)
+
+	// Last: a step clears the stored marks.
+	if (next !== undefined) tr.setStoredMarks(next)
 
 	const done = session.dispatch(tr)
 
@@ -1619,7 +1630,7 @@ export const FORMATTING_HANDLERS: FeatureHandlers = {
 		"font.spacing": runHandler<"font.spacing">((_context, command) => [numberChange("spacing", command.twips)]),
 		"font.set": runHandler<"font.set">((context, command) => fontSet(context.context, command)),
 		"color.text": runHandler<"color.text">((context, command) => [colorChange(context.context, command.color)]),
-		"color.highlight": runHandler<"color.highlight">((_context, command) => [highlightChange(command.name)]),
+		"color.highlight": runHandler<"color.highlight">((context, command) => highlightChanges(context.context, command.name)),
 		"paragraph.indent": storyHandler(indent),
 		"paragraph.hangingIndent": storyHandler(hangingIndent),
 		"paragraph.move": storyHandler(moveParagraphs),

@@ -1,4 +1,5 @@
 import type { Mark, Node } from "prosemirror-model"
+import type { EditorState } from "prosemirror-state"
 import { Item, Revision, type StoryPart } from "../../model/index"
 import { Ns } from "../../model/namespaces"
 import {
@@ -22,6 +23,15 @@ import { NO_SOURCE, docxSchema } from "../schema"
 
 const nodes = docxSchema.nodes
 const marks = docxSchema.marks
+
+// Whether an end of the selection is in a table.
+export function inCell(state: EditorState): boolean {
+	for (const $pos of [state.selection.$from, state.selection.$to]) {
+		for (let depth = $pos.depth; depth > 0; depth--) if ($pos.node(depth).type === nodes.table_cell) return true
+	}
+
+	return false
+}
 
 // Who changed a row or cell while changes were tracked, and when (minute precision, as an ISO date).
 export interface TrackStamp {

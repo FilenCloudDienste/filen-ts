@@ -17,6 +17,7 @@ import { builtInStyleId, caretMarks, changeMarks, knownBuiltInStyleId, runPieces
 import type { FeatureHandlers, StoryCommandContext, StoryCommandHandler } from "../registry"
 import type { ParagraphBordersProps } from "../../props/index"
 import { NO_SOURCE, docxSchema } from "../schema"
+import { inCell } from "../tables/map"
 import { Ns } from "../../model/namespaces"
 import { openDocumentTranslation } from "../../layout/geometry"
 import { selectedLink, selectionHasLink } from "../snapshot/formats"
@@ -38,14 +39,6 @@ function inParagraph(state: EditorState): boolean {
 
 function insertable(context: StoryCommandContext): boolean {
 	return !context.session.readOnly && inParagraph(context.state)
-}
-
-function inCell(state: EditorState): boolean {
-	for (const $pos of [state.selection.$from, state.selection.$to]) {
-		for (let depth = $pos.depth; depth > 0; depth--) if ($pos.node(depth).type === nodes.table_cell) return true
-	}
-
-	return false
 }
 
 // The caret's marks (what typing there gets), or those the whole selection shares.
