@@ -1,6 +1,8 @@
+import { isImeKeydown } from "@filen/shared/keymap"
 import {
 	Fragment,
 	useEffect,
+	useEffectEvent,
 	useRef,
 	useState,
 	type CSSProperties,
@@ -9,15 +11,19 @@ import {
 	type ReactNode,
 	type RefObject
 } from "react"
-import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../../core/sheet/protocol"
+import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId, type SheetLayout } from "../../../core/sheet/protocol"
 import type { DrawingAnchor } from "../../../core/xlsx/drawings/anchor"
 import type { SheetFormControl, SheetFormControls, SheetFormControlValue } from "../../../core/xlsx/controls/feature"
-import type { SheetGridModel } from "../model"
+import { isMacPlatform, shortcutOf, type SheetKeyBindings } from "../keys"
+import type { GridAxes, SheetGridModel } from "../model"
 import type { SheetGridHandle } from "../SheetGrid"
+import { settled } from "../settled"
+import { useDragEscape } from "./dragEscape"
 import {
 	anchorBox,
 	anchorOf,
 	draggedBox,
+	mirroredHandle,
 	nearView,
 	otherPanes,
 	placeOnScreen,
@@ -26,13 +32,17 @@ import {
 	type ScreenPlacement,
 	type SheetBox
 } from "./geometry"
+import { overlapping, unfilledCells } from "./ink"
 
 // A sheet's form controls over the grid (SheetGrid's children), drawn as Excel draws its classic controls and placed
 // on their anchors on every frame the grid draws (a style written only when it changes). Only the controls on screen
-// or near it are mounted (and the selected one): a sheet's thousands of check boxes cost what the view shows. Operated as in Excel: a check box toggles, an option button is chosen, a drop-down opens its list, a list
-// box selects, a spin button and a scroll bar step (a scroll bar's track pages, its thumb drags). A button runs
-// nothing. A secondary press (or Ctrl/Cmd with a press) selects a control instead, for its menu: the selected control
-// is framed, moved by dragging, resized by its handles, and deleted with Delete; Escape gives the keys back to the grid.
+// or near it are mounted (and the selected one), none whose rows or columns are all hidden: a sheet's thousands of
+// check boxes cost what the view shows. Operated as in Excel: a check box toggles, an option button is chosen, a
+// drop-down opens its list, a list box selects, a spin button and a scroll bar step (a scroll bar's track pages, its
+// thumb drags). A button runs nothing. A secondary press (or Ctrl/Cmd with a press) selects a control instead, for its
+// menu: the selected control is framed, moved by dragging, resized by its handles, and deleted with Delete. Undo and
+// redo act on the grid's keys; Escape cancels a drag, else gives the keys back to the grid. A finger that moves over a
+// control not selected pans the sheet, except over a scroll bar or a list, which use it themselves.
 
 export interface SheetFormControlsProps {
 	readonly grid: SheetGridModel
@@ -58,12 +68,18 @@ export interface SheetFormControlsProps {
 	readonly onMacroPress?: (control: SheetFormControl, element: HTMLElement) => void
 	// The accessible name of a control without text of its own.
 	readonly label: (control: SheetFormControl) => string
+	// The grid's shortcut keys (SheetGrid's bindings): undo and redo act on them here too.
+	readonly bindings?: SheetKeyBindings
+	// Command is the primary modifier, as on a Mac (detected from the platform when absent).
+	readonly mac?: boolean
 }
 
 // Points to pixels; Excel's controls draw their text in 8 pt.
 const PT = 96 / 72
 const FONT_PT = 8
 const DRAG_SLOP = 3
+// How far a finger may stray and still tap, px.
+const TAP_SLOP = 10
 const HANDLES: readonly Handle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
 
 const FACE = "#f0f0f0"
@@ -71,6 +87,17 @@ const EDGE = "#a0a0a0"
 const DARK = "#696969"
 const INK = "#000000"
 const SELECTED = "#0078d7"
+// Text straight on the cells, where they have no fill: what the grid draws automatic text in.
+const CELL_INK = "var(--fo-sheet-text, #000000)"
+
+// The box of a check box or option button, the space before it and the one before its caption, px at 100 %.
+const TICK_SIZE = 13
+const TICK_INSET = 2
+const TICK_GAP = 4
+
+const MAC = isMacPlatform()
+
+const NO_KEYS: ReadonlySet<number> = new Set()
 
 // A control is mounted once its box comes within this share of the view's size, and kept until past KEEP_MARGIN.
 const MOUNT_MARGIN = 0.5
@@ -86,11 +113,22 @@ interface Placed {
 
 interface Drag {
 	readonly pointerId: number
+	// The element pressed, which holds the pointer.
+	readonly element: Element
 	readonly control: SheetFormControl
 	readonly handle: Handle | null
 	readonly startX: number
 	readonly startY: number
 	readonly start: SheetBox
+	moved: boolean
+}
+
+// A finger that pressed a control not selected: past TAP_SLOP it pans the sheet.
+interface Pan {
+	readonly pointerId: number
+	readonly key: number
+	x: number
+	y: number
 	moved: boolean
 }
 
@@ -114,6 +152,14 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 	const written = useRef(new WeakMap<HTMLElement, Placed>())
 	const draft = useRef<{ key: number; box: SheetBox } | null>(null)
 	const drag = useRef<Drag | null>(null)
+	const pan = useRef<Pan | null>(null)
+	// A pan just ended (or gave way to a pinch): the click that may follow it operates nothing.
+	const panned = useRef(false)
+	// The panes whose drop-down is open, over the others.
+	const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
+	// The controls whose text stands on a filled cell or a drawing.
+	const [onFill, setOnFill] = useState<ReadonlySet<number>>(new Set())
+	const onFillRef = useRef<ReadonlySet<number>>(onFill)
 	const latest = useRef(props)
 	const [scale, setScale] = useState(1)
 	const list = controls?.controls ?? []
@@ -144,6 +190,8 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 		const gridHandle = handle.current
 
 		if (gridHandle === null) return undefined
+
+		let cellsRead = -1
 
 		const place = (): void => {
 			const view = gridHandle.renderer.currentView()
@@ -189,12 +237,22 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 				}
 
 				const box = dragged === null ? anchorBox(control.anchor, axes) : dragged.box
+
+				// All its rows or columns hidden: nothing to show.
+				if ((box.width === 0 || box.height === 0) && dragged === null && control.key !== current.selected) {
+					if (element !== undefined && pane !== null && pane !== undefined) hidePane(pane, placedOf(element))
+
+					hideEchoes(control.key, 0)
+					continue
+				}
+
 				const at = placeOnScreen(view, box)
 				const others = otherPanes(view, box)
 
 				if (
 					dragged !== null ||
 					control.key === current.selected ||
+					control.key === pan.current?.key ||
 					others.length > 0 ||
 					nearView(view, at.box, MOUNT_MARGIN) ||
 					(nearRef.current.has(control.key) && nearView(view, at.box, KEEP_MARGIN))
@@ -232,9 +290,9 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 				placePane(pane, element, placed, at, x, clipX)
 			}
 
-			// A dragged control's copies stay mounted (hidden when they show nothing) until the drag ends: one may hold the
-			// pointer capture, which goes with its element.
-			const dragging = drag.current?.control.key
+			// The copies of a control being dragged (or panned on) stay mounted (hidden when they show nothing) until that
+			// ends: one may hold the pointer capture, which goes with its element.
+			const dragging = drag.current?.control.key ?? pan.current?.key
 
 			if (dragging !== undefined) {
 				const held = echoesRef.current.get(dragging) ?? 0
@@ -242,9 +300,30 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 				if (held > (nextEchoes.get(dragging) ?? 0)) nextEchoes.set(dragging, held)
 			}
 
-			if (view !== null && axes !== null && layout !== null && !sameKeys(nearRef.current, nextNear)) {
-				nearRef.current = nextNear
-				setNear(nextNear)
+			if (view !== null && axes !== null && layout !== null) {
+				const before = nearRef.current
+				const moved = !sameKeys(before, nextNear)
+				const cells = grid.cellsVersion()
+
+				if (moved) {
+					nearRef.current = nextNear
+					setNear(nextNear)
+				}
+
+				// What lies under the text is read again only when the cells or the layout changed, else only for the controls
+				// just mounted.
+				if (moved || cells !== cellsRead) {
+					const mounted = (current.controls?.controls ?? []).filter(control => nextNear.has(control.key))
+					const known = cells === cellsRead ? before : NO_KEYS
+					const filled = filledUnder(onFillRef.current, known, mounted, grid, sheet, layout, axes)
+
+					cellsRead = cells
+
+					if (!sameKeys(onFillRef.current, filled)) {
+						onFillRef.current = filled
+						setOnFill(filled)
+					}
+				}
 			}
 
 			if (!sameCounts(echoesRef.current, nextEchoes)) {
@@ -288,6 +367,25 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 		handle.current?.renderer.schedule()
 	}
 
+	// The control goes back where it was, still selected.
+	useDragEscape(drag, () => {
+		draft.current = null
+		repaint()
+	})
+
+	const setPaneOpen = (pane: string, opened: boolean): void => {
+		setOpen(previous => {
+			if (previous.has(pane) === opened) return previous
+
+			const next = new Set(previous)
+
+			if (opened) next.add(pane)
+			else next.delete(pane)
+
+			return next
+		})
+	}
+
 	const begin = (event: PointerEvent<HTMLElement>, control: SheetFormControl, part: Handle | null): void => {
 		event.stopPropagation()
 
@@ -299,6 +397,7 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 		event.currentTarget.setPointerCapture(event.pointerId)
 		drag.current = {
 			pointerId: event.pointerId,
+			element: event.currentTarget,
 			control,
 			handle: part,
 			startX: event.clientX,
@@ -306,6 +405,49 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 			start: anchorBox(control.anchor, axes),
 			moved: false
 		}
+	}
+
+	// A finger down on a control not selected. The pointer is captured only once it pans: a tap's click stays the
+	// control's.
+	const press = (event: PointerEvent<HTMLElement>, control: SheetFormControl): void => {
+		if (event.pointerType !== "touch" || !event.isPrimary || !pansSheet(control) || inList(event.target)) return
+
+		pan.current = { pointerId: event.pointerId, key: control.key, x: event.clientX, y: event.clientY, moved: false }
+	}
+
+	const panBy = (event: PointerEvent<HTMLElement>): void => {
+		const current = pan.current
+
+		if (current === null || current.pointerId !== event.pointerId) return
+
+		// Another finger on the cells makes a pinch: the zoom moves the sheet, and this finger operates nothing.
+		if ((handle.current?.renderer.fingersDown() ?? 0) > 1) {
+			panned.current = true
+			pan.current = null
+
+			return
+		}
+
+		const dx = event.clientX - current.x
+		const dy = event.clientY - current.y
+
+		if (!current.moved) {
+			if (Math.hypot(dx, dy) <= TAP_SLOP) return
+
+			current.moved = true
+			event.currentTarget.setPointerCapture(event.pointerId)
+		}
+
+		current.x = event.clientX
+		current.y = event.clientY
+		handle.current?.renderer.scrollBy(grid.layout(sheet)?.rightToLeft === true ? dx : -dx, -dy)
+	}
+
+	const endPan = (event: PointerEvent<HTMLElement>): void => {
+		if (pan.current?.pointerId !== event.pointerId) return
+
+		panned.current = pan.current.moved
+		pan.current = null
 	}
 
 	const follow = (event: PointerEvent<HTMLElement>): void => {
@@ -320,7 +462,10 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 		if (!current.moved && Math.abs(dx) < DRAG_SLOP && Math.abs(dy) < DRAG_SLOP) return
 
 		current.moved = true
-		draft.current = { key: current.control.key, box: draggedBox(current.start, current.handle, dx, dy, event.shiftKey) }
+
+		const side = mirrored ? mirroredHandle(current.handle) : current.handle
+
+		draft.current = { key: current.control.key, box: draggedBox(current.start, side, dx, dy, event.shiftKey) }
 		repaint()
 	}
 
@@ -355,14 +500,40 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 	const selects = (event: PointerEvent<HTMLElement>): boolean =>
 		props.editable && ((event.button !== 0 && event.pointerType === "mouse") || event.ctrlKey || event.metaKey)
 
-	const keyDown = (event: KeyboardEvent<HTMLElement>, control: SheetFormControl): void => {
-		if (selected !== control.key) return
+	// Undo or redo with the keys on a control. One the step took away leaves them to the grid.
+	const step = (element: HTMLElement, back: boolean): void => {
+		settled(
+			(back ? grid.undo() : grid.redo()).then(() => {
+				// Once what the step changed is drawn, and a control its frame found no longer near is taken out.
+				requestAnimationFrame(() => {
+					requestAnimationFrame(() => {
+						const active = element.ownerDocument.activeElement
 
-		if (event.key === "Delete" || event.key === "Backspace") {
-			props.onDelete(control)
+						if (!element.isConnected && (active === null || active === element.ownerDocument.body)) handle.current?.focus()
+					})
+				})
+			})
+		)
+	}
+
+	// The keys a control leaves (its own, handled in its view, stop there).
+	const keyDown = (event: KeyboardEvent<HTMLElement>, control: SheetFormControl): void => {
+		// An input method's keys are its own.
+		if (isImeKeydown(event.nativeEvent)) return
+
+		const isSelected = selected === control.key
+		const shortcut = shortcutOf(event, props.mac ?? MAC, props.bindings)
+
+		if ((shortcut === "undo" || shortcut === "redo" || shortcut === "redoOrRepeat") && grid.canChange()) {
+			step(event.currentTarget, shortcut === "undo")
 		} else if (event.key === "Escape") {
-			props.onSelect(null)
+			if (isSelected) props.onSelect(null)
+
 			handle.current?.focus()
+		} else if (!isSelected) {
+			return
+		} else if (event.key === "Delete" || event.key === "Backspace") {
+			props.onDelete(control)
 		} else if (event.key === "Enter" || event.key === "F2") {
 			props.onActivate?.(control)
 		} else return
@@ -376,15 +547,17 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 	const ordered = [...list.filter(control => passive(control)), ...list.filter(control => !passive(control))]
 
 	// A control's pane: `echo` null for the control itself, else the index of a copy drawn in another pane of a split
-	// window that shows part of it (operated and pressed as the control is; its keys and name stay with the control).
+	// window that shows part of it (operated and pressed as the control is; its name and its place in the tab order stay
+	// with the control).
 	const controlPane = (control: SheetFormControl, echo: number | null): ReactNode => {
+		const id = echo === null ? String(control.key) : `${String(control.key)}:${String(echo)}`
 		const isSelected = selected === control.key
 		const value = props.values.get(control.key)
 		const box = axes === null ? null : anchorBox(control.anchor, axes)
 
 		return (
 			<div
-				key={echo === null ? control.key : `${String(control.key)}:${String(echo)}`}
+				key={id}
 				className="fo-sheet-control-pane"
 				style={{
 					position: "absolute",
@@ -393,7 +566,8 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 					overflow: "hidden",
 					visibility: "hidden",
 					pointerEvents: "none",
-					zIndex: isSelected ? 1 : undefined
+					// An open list lies over the controls below it, the selected one too.
+					zIndex: open.has(id) ? 2 : isSelected ? 1 : undefined
 				}}
 			>
 				<div
@@ -419,16 +593,27 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 						lineHeight: 1.2,
 						color: INK,
 						userSelect: "none",
-						cursor: isSelected ? "move" : "default"
+						cursor: isSelected ? "move" : "default",
+						// A finger drags it once selected; until then it pans the sheet (by hand: the grid's scroller is not
+						// an ancestor).
+						touchAction: isSelected || pansSheet(control) ? "none" : undefined
 					}}
 					onPointerDownCapture={event => {
+						pan.current = null
+						panned.current = false
+
 						if (isSelected) {
-							begin(event, control, null)
+							// A handle starts its own drag.
+							if (!(event.target instanceof Element && event.target.hasAttribute("data-handle"))) begin(event, control, null)
 
 							return
 						}
 
-						if (!selects(event)) return
+						if (!selects(event)) {
+							press(event, control)
+
+							return
+						}
 
 						props.onSelect(control)
 
@@ -438,12 +623,23 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 							event.stopPropagation()
 						}
 					}}
-					onPointerMove={follow}
+					onPointerMove={event => {
+						follow(event)
+						panBy(event)
+					}}
 					onPointerUp={event => {
 						end(event, true)
+						endPan(event)
 					}}
 					onPointerCancel={event => {
 						end(event, false)
+						endPan(event)
+					}}
+					onClickCapture={event => {
+						if (!panned.current) return
+
+						panned.current = false
+						event.stopPropagation()
 					}}
 					onDoubleClick={event => {
 						if (!isSelected) return
@@ -451,19 +647,11 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 						event.stopPropagation()
 						props.onActivate?.(control)
 					}}
-					onKeyDown={
-						echo === null
-							? event => {
-									keyDown(event, control)
-								}
-							: undefined
-					}
+					onKeyDown={event => {
+						keyDown(event, control)
+					}}
 					onWheel={event => {
-						if (event.ctrlKey) return
-
-						const line = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
-
-						handle.current?.renderer.scrollBy(event.deltaX * line, event.deltaY * line)
+						handle.current?.renderer.wheelOver(event)
 					}}
 				>
 					<ControlView
@@ -472,11 +660,16 @@ export function SheetFormControls(props: SheetFormControlsProps) {
 						items={value?.items ?? []}
 						scale={scale}
 						usable={props.usable && !isSelected}
+						selected={isSelected}
 						tabbable={echo === null}
+						ink={onFill.has(control.key) ? INK : CELL_INK}
 						label={control.text === "" ? props.label(control) : control.text}
 						wide={box !== null && box.width > box.height}
 						onChange={next => {
 							props.onChange(control, next)
+						}}
+						onOpen={opened => {
+							setPaneOpen(id, opened)
 						}}
 						{...(props.onMacroPress !== undefined && control.kind === "button" && control.macro !== null && !isSelected
 							? {
@@ -576,6 +769,62 @@ function passive(control: SheetFormControl): boolean {
 	return control.kind === "groupBox" || control.kind === "label"
 }
 
+// Whether a finger moved over the control (not selected) pans the sheet: a scroll bar and a list use it themselves.
+function pansSheet(control: SheetFormControl): boolean {
+	return control.kind !== "scrollBar" && control.kind !== "listBox"
+}
+
+// Whether a press is on a list's items (an open drop-down's).
+function inList(target: EventTarget): boolean {
+	return target instanceof Element && target.closest('[role="listbox"]') !== null
+}
+
+// The controls whose text, drawn on the sheet itself, starts on a cell with a fill or on a drawing (drawn below the
+// controls, in the file's colours); `previous`' answer for the controls in `known` and while a cell is not loaded.
+function filledUnder(
+	previous: ReadonlySet<number>,
+	known: ReadonlySet<number>,
+	controls: readonly SheetFormControl[],
+	grid: SheetGridModel,
+	sheet: SheetId,
+	layout: SheetLayout,
+	axes: GridAxes
+): ReadonlySet<number> {
+	const filled = new Set<number>()
+	let drawings: readonly SheetBox[] | null = null
+
+	for (const control of controls) {
+		if (control.text === "" || (control.kind !== "checkBox" && control.kind !== "optionButton" && control.kind !== "label")) continue
+
+		if (known.has(control.key)) {
+			if (previous.has(control.key)) filled.add(control.key)
+
+			continue
+		}
+
+		const box = anchorBox(control.anchor, axes)
+		const label = control.kind === "label"
+		const inset = Math.min(Math.max(1, box.width - 1), label ? 1 : (TICK_INSET + TICK_SIZE + TICK_GAP + 1) * axes.scale)
+		const at = {
+			// Laid out from the left on a right-to-left sheet too.
+			x: layout.rightToLeft ? box.x + box.width - inset : box.x + inset,
+			y: box.y + (label ? Math.min(box.height / 2, 0.6 * FONT_PT * PT * axes.scale) : box.height / 2),
+			width: 1,
+			height: 1
+		}
+
+		drawings ??= (layout.extensions?.drawings?.objects ?? [])
+			.filter(object => !object.hidden)
+			.map(object => anchorBox(object.anchor, axes))
+
+		const clear = !drawings.some(drawing => overlapping(drawing, at)) && unfilledCells(grid, sheet, layout, axes, at)
+
+		if (clear === undefined ? previous.has(control.key) : !clear) filled.add(control.key)
+	}
+
+	return filled
+}
+
 // The width of a group box's frame that takes presses, px at 100 %.
 const FRAME_HIT = 4
 
@@ -602,6 +851,7 @@ function Frame(props: {
 				? HANDLES.map(part => (
 						<div
 							key={part}
+							data-handle={part}
 							style={{
 								position: "absolute",
 								left: at[part].left,
@@ -638,12 +888,18 @@ interface ViewProps {
 	readonly items: readonly string[]
 	readonly scale: number
 	readonly usable: boolean
+	// Selected, not operated: a finger on it drags it.
+	readonly selected: boolean
 	// It takes Tab (false: a copy in another pane of a split window).
 	readonly tabbable: boolean
+	// The colour of text drawn straight on the cells.
+	readonly ink: string
 	readonly label: string
 	// Its box is wider than tall (a spin button then steps across).
 	readonly wide: boolean
 	readonly onChange: (value: number) => void
+	// A drop-down's list opened or closed.
+	readonly onOpen: (open: boolean) => void
 	// A button that runs its macro when activated.
 	readonly onPress?: (element: HTMLElement) => void
 }
@@ -763,7 +1019,7 @@ function ControlView(props: ViewProps): ReactNode {
 						pointerEvents: props.control.text.trim() === "" ? "auto" : "none"
 					}}
 				>
-					<span style={{ pointerEvents: "auto" }}>{props.control.text}</span>
+					<span style={{ pointerEvents: "auto", color: props.ink }}>{props.control.text}</span>
 				</div>
 			)
 		case "editBox":
@@ -771,9 +1027,9 @@ function ControlView(props: ViewProps): ReactNode {
 	}
 }
 
-function Toggle({ control, value, scale, usable, tabbable, label, onChange }: ViewProps) {
+function Toggle({ control, value, scale, usable, tabbable, ink, label, onChange }: ViewProps) {
 	const radio = control.kind === "optionButton"
-	const size = 13 * scale
+	const size = TICK_SIZE * scale
 	const next = radio ? 1 : value === 1 ? 0 : 1
 	const toggle = (): void => {
 		if (usable && !(radio && value === 1)) onChange(next)
@@ -800,11 +1056,10 @@ function Toggle({ control, value, scale, usable, tabbable, label, onChange }: Vi
 				inset: 0,
 				display: "flex",
 				alignItems: "center",
-				gap: 4 * scale,
-				paddingLeft: 2 * scale,
+				gap: TICK_GAP * scale,
+				paddingLeft: TICK_INSET * scale,
 				overflow: "hidden",
-				cursor: usable ? "pointer" : "default",
-				outline: "none"
+				cursor: usable ? "pointer" : "default"
 			}}
 		>
 			<span
@@ -842,7 +1097,7 @@ function Toggle({ control, value, scale, usable, tabbable, label, onChange }: Vi
 					)
 				) : null}
 			</span>
-			<span style={{ whiteSpace: "pre", overflow: "hidden", textOverflow: "clip" }}>{control.text}</span>
+			<span style={{ whiteSpace: "pre", overflow: "hidden", textOverflow: "clip", color: ink }}>{control.text}</span>
 		</div>
 	)
 }
@@ -882,13 +1137,24 @@ const pressable = {
 	color: INK
 }
 
-function DropDown({ control, value, items, scale, usable, tabbable, label, onChange }: ViewProps) {
+function DropDown({ control, value, items, scale, usable, tabbable, label, onChange, onOpen }: ViewProps) {
 	const [open, setOpen] = useState(false)
 	const [above, setAbove] = useState(false)
 	const box = useRef<HTMLDivElement | null>(null)
 	const button = Math.max(12, 16 * scale)
 	const row = FONT_PT * PT * scale * 1.35
 	const shown = Math.max(1, Math.min(control.lines, items.length))
+	const report = useEffectEvent(onOpen)
+
+	useEffect(() => {
+		if (!open) return undefined
+
+		report(true)
+
+		return () => {
+			report(false)
+		}
+	}, [open])
 
 	useEffect(() => {
 		if (!open) return undefined
@@ -906,19 +1172,31 @@ function DropDown({ control, value, items, scale, usable, tabbable, label, onCha
 		}
 	}, [open])
 
+	// Closed, the focus a press gave the list goes back to the box.
+	const close = (): void => {
+		setOpen(false)
+		box.current?.focus({ preventScroll: true })
+	}
+
 	const toggle = (): void => {
 		if (!usable) return
+
+		if (open) {
+			close()
+
+			return
+		}
 
 		const pane = box.current?.closest(".fo-sheet-control-pane")
 		const rect = box.current?.getBoundingClientRect()
 		const clip = pane?.getBoundingClientRect()
 
 		setAbove(rect !== undefined && clip !== undefined && rect.bottom + shown * row > clip.bottom && rect.top - shown * row >= clip.top)
-		setOpen(previous => !previous)
+		setOpen(true)
 	}
 
 	const choose = (index: number): void => {
-		setOpen(false)
+		close()
 
 		if (index !== value) onChange(index)
 	}
@@ -935,20 +1213,22 @@ function DropDown({ control, value, items, scale, usable, tabbable, label, onCha
 			onKeyDown={event => {
 				if (!usable) return
 
-				if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+				if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+					toggle()
+				} else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
 					const next = Math.max(1, Math.min(items.length, value + (event.key === "ArrowDown" ? 1 : -1)))
 
 					if (next !== value && items.length > 0) onChange(next)
-				} else if (event.key === "Enter" || event.key === " " || (event.altKey && event.key === "ArrowDown")) {
+				} else if (event.key === "Enter" || event.key === " ") {
 					toggle()
 				} else if (event.key === "Escape" && open) {
-					setOpen(false)
+					close()
 				} else return
 
 				event.preventDefault()
 				event.stopPropagation()
 			}}
-			style={{ position: "absolute", inset: 0, outline: "none" }}
+			style={{ position: "absolute", inset: 0 }}
 		>
 			<div
 				onClick={toggle}
@@ -999,7 +1279,7 @@ function DropDown({ control, value, items, scale, usable, tabbable, label, onCha
 	)
 }
 
-function ListBox({ control, value, items, scale, usable, tabbable, label, onChange }: ViewProps) {
+function ListBox({ control, value, items, scale, usable, selected, tabbable, label, onChange }: ViewProps) {
 	const row = FONT_PT * PT * scale * 1.35
 	const operable = usable && !control.multi
 
@@ -1015,7 +1295,13 @@ function ListBox({ control, value, items, scale, usable, tabbable, label, onChan
 			onChoose={index => {
 				if (value !== index) onChange(index)
 			}}
-			style={{ position: "absolute", inset: 0, border: `1px solid ${control.flat ? INK : DARK}` }}
+			style={{
+				position: "absolute",
+				inset: 0,
+				border: `1px solid ${control.flat ? INK : DARK}`,
+				// Its own scrolling would take the finger that drags it.
+				touchAction: selected ? "none" : undefined
+			}}
 		/>
 	)
 }
@@ -1128,12 +1414,17 @@ function ItemList(props: {
 
 				if (items.length > 0) props.onChoose(next)
 			}}
+			onWheel={event => {
+				// A list with more items than it shows scrolls alone, at its ends too: what is left of a trackpad's fling
+				// would move the sheet (heights are rounded to a pixel).
+				if (!event.ctrlKey && event.deltaY !== 0 && event.currentTarget.scrollHeight - event.currentTarget.clientHeight > 1)
+					event.stopPropagation()
+			}}
 			style={{
 				overflowY: "auto",
 				overflowX: "hidden",
 				background: "#ffffff",
 				boxSizing: "border-box",
-				outline: "none",
 				...props.style
 			}}
 		>
@@ -1178,7 +1469,7 @@ function Spinner({ control, value, scale, usable, tabbable, label, wide, onChang
 				event.stopPropagation()
 				step(by)
 			}}
-			style={{ position: "absolute", inset: 0, display: "flex", flexDirection: wide ? "row" : "column", outline: "none" }}
+			style={{ position: "absolute", inset: 0, display: "flex", flexDirection: wide ? "row" : "column" }}
 		>
 			{(wide ? (["left", "right"] as const) : (["up", "down"] as const)).map(direction => (
 				<div
@@ -1198,6 +1489,8 @@ function Spinner({ control, value, scale, usable, tabbable, label, wide, onChang
 function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }: ViewProps) {
 	const track = useRef<HTMLDivElement | null>(null)
 	const [dragged, setDragged] = useState<number | null>(null)
+	// The thumb held: where the pointer was along the bar and how far from the thumb's middle, px.
+	const grab = useRef<{ readonly from: number; readonly offset: number; moved: boolean } | null>(null)
 	const { low, high } = bounds(control)
 	const wide = control.horizontal
 	const shown = dragged ?? value
@@ -1212,15 +1505,20 @@ function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }:
 	}
 	// The arrows' size along the bar.
 	const extent = wide ? "width" : "height"
-	const at = (event: PointerEvent<HTMLElement>): number => {
+	const along = (event: PointerEvent<HTMLElement>): number => (wide ? event.clientX : event.clientY)
+	// The track's part the thumb's middle goes over, px: where it starts on screen, and how long it is.
+	const travel = (): { start: number; length: number } => {
 		const rect = track.current?.getBoundingClientRect()
 
-		if (rect === undefined) return value
+		if (rect === undefined) return { start: 0, length: 0 }
 
-		const length = (wide ? rect.width : rect.height) - thumb
-		const offset = (wide ? event.clientX - rect.left : event.clientY - rect.top) - thumb / 2
+		return { start: (wide ? rect.left : rect.top) + thumb / 2, length: Math.max(0, (wide ? rect.width : rect.height) - thumb) }
+	}
+	// The value with the thumb's middle at `position` on screen.
+	const at = (position: number): number => {
+		const { start, length } = travel()
 
-		return length <= 0 ? low : low + (Math.max(0, Math.min(length, offset)) / length) * range
+		return length <= 0 ? low : low + (Math.max(0, Math.min(length, position - start)) / length) * range
 	}
 
 	return (
@@ -1257,8 +1555,7 @@ function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }:
 				inset: 0,
 				display: "flex",
 				flexDirection: wide ? "row" : "column",
-				background: "#e8e8e8",
-				outline: "none"
+				background: "#e8e8e8"
 			}}
 		>
 			<div
@@ -1275,7 +1572,7 @@ function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }:
 					if (!usable || event.button !== 0) return
 
 					// A press on the track pages toward it.
-					const toward = at(event)
+					const toward = at(along(event))
 
 					set(value + (toward > value ? control.page : -control.page))
 				}}
@@ -1287,20 +1584,32 @@ function ScrollBar({ control, value, scale, usable, tabbable, label, onChange }:
 
 						event.stopPropagation()
 						event.currentTarget.setPointerCapture(event.pointerId)
-						setDragged(clamp(at(event)))
+
+						const { start, length } = travel()
+
+						grab.current = { from: along(event), offset: along(event) - start - fraction * length, moved: false }
+						setDragged(value)
 					}}
 					onPointerMove={event => {
-						if (dragged !== null) setDragged(clamp(at(event)))
+						const held = grab.current
+
+						if (held === null) return
+
+						if (along(event) !== held.from) held.moved = true
+
+						if (held.moved) setDragged(clamp(at(along(event) - held.offset)))
 					}}
 					onPointerUp={event => {
-						if (dragged === null) return
+						const held = grab.current
 
-						const next = clamp(at(event))
-
+						grab.current = null
 						setDragged(null)
-						set(next)
+
+						// Let go in place, it changes nothing.
+						if (held?.moved === true) set(at(along(event) - held.offset))
 					}}
 					onPointerCancel={() => {
+						grab.current = null
 						setDragged(null)
 					}}
 					style={{

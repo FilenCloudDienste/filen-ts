@@ -99,6 +99,24 @@
 	pointer-events: none;
 }
 
+/* A form control with the keyboard's focus. The ring lies over the control's own faces, which would cover an outline of
+   the focused element, and inside its box, which its pane may clip at. */
+.fo-sheet-control :focus-visible,
+.fo-sheet-control-echo :focus-visible {
+	outline: none;
+}
+
+.fo-sheet-control:has(> :focus-visible)::after,
+.fo-sheet-control-echo:has(> :focus-visible)::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+	outline: 2px solid var(--fo-focus-ring, #2563eb);
+	outline-offset: -2px;
+	pointer-events: none;
+}
+
 /* The fill handle: a square on the selection's corner (transform puts its centre there). Its hit area is larger than
    the square, a finger's size on a touch screen; dragging it never pans the grid. */
 .fo-sheet-fill-handle {
