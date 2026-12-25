@@ -158,6 +158,19 @@ describe("number format categories", () => {
 		expect(numFmtCategory('"Total"')).toBe("custom")
 	})
 
+	it("names the category of the section that shows a value where one sets zero apart", () => {
+		for (const [code, category] of [
+			['[=0]"";yyyy\\-mm\\-dd', "date"],
+			['[=0]"-";h:mm', "time"],
+			['[=0]"-";0.0%', "percentage"],
+			['[=0]"-";"$"#,##0.00', "currency"],
+			['[=0]"-";0.00', "number"],
+			['[>0]0.00;[=0]"-";0.00', "number"],
+			['[=0]"-"', "custom"]
+		] as const)
+			expect(numFmtCategory(code), code).toBe(category)
+	})
+
 	it("reads the currency symbol a code names", () => {
 		for (const symbol of ["$", "€", "￥", "₺", "zł", "CHF", "kr", "R$"])
 			for (const { category, code } of numberFormatPresets(symbol))
@@ -202,6 +215,24 @@ describe("Increase and Decrease Decimal", () => {
 		expect(changedDecimals("General", -1, "7")).toBe("0")
 		expect(changedDecimals("General", 1, "1,5", ",")).toBe("0.00")
 		expect(changedDecimals("General", 1, "1.2E+05")).toBe("0.00E+00")
+		expect(changedDecimals("General", 1, "-1.25")).toBe("0.000")
+	})
+
+	it("read the places of the number a General code writes text around", () => {
+		expect(changedDecimals('General" kg"', 1, "1.25 kg")).toBe("0.000")
+		expect(changedDecimals('"No. "General_)', 1, "-No. 1.25 ")).toBe("0.000")
+		expect(changedDecimals('General;"-"General', 1, "-1.25")).toBe("0.000")
+		expect(changedDecimals('"- "General', 1, "- 1.25")).toBe("0.000")
+		expect(changedDecimals('"-"General', 1, "-1.25")).toBe("0.000")
+		expect(changedDecimals('"-"General', 1, "--1.25")).toBe("0.000")
+	})
+
+	it("count no places in a General text", () => {
+		for (const shown of ["No. of units", "As of 24.12.2024", "24.12.2024", "Version 1.25", "Approx. cost E+05", "Total.", ".5", ""])
+			expect(changedDecimals("General", 1, shown), shown).toBe("0.0")
+
+		expect(changedDecimals("General", -1, "No. of units")).toBe("0")
+		expect(changedDecimals("General", 1, "Preis, netto", ",")).toBe("0.0")
 	})
 
 	it("add and take a place after the last one, in every number section", () => {

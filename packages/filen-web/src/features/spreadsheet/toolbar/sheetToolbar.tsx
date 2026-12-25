@@ -219,7 +219,7 @@ interface ActiveCell {
 // stays until this one's arrives, so the controls do not flicker while the arrows move on. A cell whose tile is not
 // held is asked for once the tile is: the answer names its style, and the tile brings that style and the text shown.
 // On a sheet that could not be read no tile comes, so the query goes out at once and its refusal ends the wait.
-function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted: boolean): ActiveCell | undefined {
+function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted: boolean, ods: boolean): ActiveCell | undefined {
 	const { model, sheet, selection, state } = grid
 	const { row, col } = selection.active
 	const [cell, setCell] = useState<ActiveCell | undefined>(undefined)
@@ -248,7 +248,7 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 
 				setCell({
 					format: activeFormat(model.style(detail.style), base, detail.numFmt, shown),
-					sample: sampleOf(detail.input, detail.flags, model.date1904, locale),
+					sample: sampleOf(detail.input, detail.flags, model.date1904, locale, ods),
 					decimal: found?.tile.layers?.general?.decimal ?? ".",
 					locked: detail.locked,
 					formulaHidden: detail.formulaHidden,
@@ -265,7 +265,7 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 		return () => {
 			live = false
 		}
-	}, [model, sheet, row, col, key, wanted, askable, locale])
+	}, [model, sheet, row, col, key, wanted, askable, locale, ods])
 
 	return wanted ? cell : undefined
 }
@@ -556,7 +556,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 	const [mac] = useState(isMacPlatform)
 	const bindings = useBindings()
 	const wanted = formats && !disabled
-	const cell = useActiveCell(grid, wanted)
+	const cell = useActiveCell(grid, wanted, ods === true)
 	const choices = useFormatChoices(model, formats)
 	const [line, setLine] = useState<BorderLine>({ style: "thin", color: null, rgb: undefined })
 	const [selected, setSelected] = useState("home")
@@ -1097,6 +1097,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 									numFmt={active?.numFmt ?? "General"}
 									sample={cell?.sample ?? null}
 									date1904={model.date1904}
+									ods={ods === true}
 									disabled={off}
 									onFormat={numFmt => {
 										onFormat({ numFmt })
@@ -2546,6 +2547,7 @@ export function SheetToolbar({ model, disabled, formats, onFormat, actions, pain
 					numFmt={cell.format.numFmt}
 					sample={cell.sample}
 					date1904={model.date1904}
+					ods={ods === true}
 					look={lookOf(cell.format, cell)}
 					theme={theme}
 					onOpenChange={setDialogOpen}

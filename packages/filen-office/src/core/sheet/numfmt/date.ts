@@ -81,18 +81,26 @@ export function isoSerial(text: string, date1904: DateBase): number {
 	)
 }
 
-// The date of a whole serial day (>= 0, at most the system's maximum).
+// 0 Sunday to 6 Saturday of a day of a system whose day 0 is weekday `first`.
+function weekdayOf(day: number, first: number): number {
+	const weekday = (day + first) % 7
+
+	return weekday < 0 ? weekday + 7 : weekday
+}
+
+// The date of a whole serial day (at most the system's maximum); a day before the base is its proleptic Gregorian date
+// in the 1904 system and the ISO_1900 base.
 export function serialDate(day: number, date1904: DateBase, out: DateParts): DateParts {
 	if (date1904 === ISO_1900) {
 		civil(day + EPOCH_1900, out)
-		out.weekday = (day + 6) % 7
+		out.weekday = weekdayOf(day, 6)
 
 		return out
 	}
 
 	if (date1904) {
 		civil(day + EPOCH_1904, out)
-		out.weekday = (day + 5) % 7
+		out.weekday = weekdayOf(day, 5)
 
 		return out
 	}
@@ -107,7 +115,7 @@ export function serialDate(day: number, date1904: DateBase, out: DateParts): Dat
 		out.day = 29
 	} else civil(day + EPOCH_1900 + (day < 60 ? 1 : 0), out)
 
-	out.weekday = (day + 6) % 7
+	out.weekday = weekdayOf(day, 6)
 
 	return out
 }

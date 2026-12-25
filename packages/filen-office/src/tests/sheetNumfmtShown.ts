@@ -453,9 +453,14 @@ export type ShownReason =
 	// Serials before 1900-03-01: 1 is 1900-01-01, 0 shows day 0 and 60 is 1900-02-29 (§18.17.4.1); LibreOffice
 	// counts from 1899-12-30 without the 1900 leap day.
 	| "serial1900"
-	// A date or time beyond 9999-12-31 or negative fills the cell with "#" (§18.17.4.1; support.microsoft.com "How
-	// to correct a ##### error"); LibreOffice shows it.
+	// A date or time beyond 9999-12-31, or negative in the 1900 system, fills the cell with "#" (§18.17.4.1;
+	// support.microsoft.com "How to correct a ##### error"); LibreOffice shows it.
 	| "dateRange"
+	// A negative date or time of the 1904 system shows as "-" and its absolute value; LibreOffice shows a date or a
+	// clock counted back from the base.
+	| "negative1904"
+	// A negative in a section with conditions: LibreOffice adds "-" in the first section only.
+	| "conditionalSign"
 	// Month and day names of a [$-xxxx] language as Intl writes them, and en-US's for a language not listed
 	// (numfmt/languages.ts); LibreOffice has its own locale data.
 	| "languageNames"
@@ -538,9 +543,12 @@ function classify(cell: ShownCell, format: NumFmt, code: string, date1904: boole
 		if (d.digits.length === keep + 1 && d.digits.endsWith("5")) return "halfwayRounding"
 	}
 
+	if (format.conditional && value.value < 0 && ours.replace(/^-/u, "") === theirs.replace(/^-/u, "")) return "conditionalSign"
+
 	if (kind === SectionKind.DATE || format.isDate) {
 		const serial = value.value
 
+		if (date1904 && serial < 0 && ours !== "") return "negative1904"
 		if (serial < 0 || Math.floor(serial) > (date1904 ? MAX_SERIAL_1900 - 1462 : MAX_SERIAL_1900)) return "dateRange"
 		if (!date1904 && serial < 61) return "serial1900"
 		if (/a\/p/iu.test(code) && ours.toLowerCase() === theirs.toLowerCase()) return "ampmCase"

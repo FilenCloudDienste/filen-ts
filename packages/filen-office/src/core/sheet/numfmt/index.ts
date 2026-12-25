@@ -8,6 +8,7 @@ export {
 	formatValue,
 	numFmt,
 	NumFmtOutput,
+	showsMinus,
 	showsPercent,
 	SYSTEM_DATE_TIME,
 	SYSTEM_SHORT_DATE,

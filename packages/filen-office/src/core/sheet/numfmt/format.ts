@@ -31,6 +31,10 @@ export interface NumFmtOptions {
 	// General as LibreOffice's "Standard" format shows it (OpenDocument sources), instead of Excel's 11 characters: at
 	// most this many decimals, trailing zeros dropped; negative: up to 15 significant digits.
 	readonly standardPrecision?: number
+	// Dates before the base and negative times show (OpenDocument sources): a date as its proleptic Gregorian one, a
+	// clock or elapsed time as "-" and its duration (LibreOffice counts a clock back from midnight: -0:30 is 23:30).
+	// Without it only the 1904 system shows a negative, as "-" and the absolute value; elsewhere "#" fills the cell.
+	readonly signedDates?: true
 	// The workbook's indexed palette (0xRRGGBB) for [ColorN].
 	readonly palette?: readonly number[]
 }
@@ -72,9 +76,9 @@ export function numFmt(code: string): NumFmt {
 // numbers as dates or times"). Their code stays the table's, which is what files keep.
 function systemFormat(code: string, lcid: number): NumFmt {
 	const format = parseNumFmt(code)
-	const [first, ...rest] = format.sections
+	const main = { ...format.main, lcid }
 
-	return first === undefined ? format : { ...format, sections: [{ ...first, lcid }, ...rest] }
+	return { ...format, sections: [main], main }
 }
 
 export const SYSTEM_SHORT_DATE: NumFmt = systemFormat("m/d/yyyy", LCID_SYSTEM_SHORT_DATE)
@@ -175,9 +179,8 @@ function compare(operator: string, left: number, right: number): boolean {
 // Sections (ECMA-376 Part 1 §18.8.31; MS-OI29500 §2.1.713 a): one for every number, "-" added to negatives; two
 // for positives and zero, then negatives; three for positives, negatives, zero. The second and third show the
 // absolute value. With conditions ([cond1];[cond2];else, or [cond1];else) the sections are tested in order, an
-// unconditioned second of three taking the negatives; a value no section takes shows in General. Only the first
-// section adds "-", and not when its condition selects negatives against a second that takes the rest
-// ([<0]0;0, [<=0]0;[>0]0.0), as LibreOffice reads them (Excel's documentation does not say).
+// unconditioned second of three taking the negatives; a value no section takes shows in General. There "-" is added
+// unless the section stands for negatives (conditionalMinus): -500 is "-500" through [>=1000]0.0,"K";0.
 function pick(format: NumFmt, value: number): NumFmtSection | null {
 	const { sections } = format
 	const first = sections[0] as NumFmtSection
@@ -203,18 +206,82 @@ function pick(format: NumFmt, value: number): NumFmtSection | null {
 
 		if (condition === null) {
 			if (i === 1 && sections.length === 3 && sections[2]?.condition === null && !(value < 0)) continue
+		} else if (!compare(condition.operator, value, condition.value)) continue
 
-			return section
-		}
+		pickedMinus = value < 0 && conditionalMinus(sections, i)
 
-		if (compare(condition.operator, value, condition.value)) {
-			if (i === 0) pickedMinus = value < 0 && !firstTakesNegatives(sections)
-
-			return section
-		}
+		return section
 	}
 
+	pickedMinus = value < 0 && !sections.some(leavesNegatives)
+
 	return null
+}
+
+// Whether a negative in this section of a code with conditions is shown with "-".
+function conditionalMinus(sections: readonly NumFmtSection[], index: number): boolean {
+	const section = sections[index] as NumFmtSection
+
+	// One writing a sign itself ([>0]0;[=0]"-";-0), but for a first section with a condition.
+	if ((index > 0 || section.condition === null) && writesSign(section)) return false
+	if (section.condition !== null) return !takesNegatives(section)
+	if (index !== 1) return true
+	if (sections.length === 3) return false
+
+	const first = sections[0] as NumFmtSection
+
+	return !takesNegatives(first) && !leavesNegatives(first)
+}
+
+// Whether the literals before a number sign it: "-" first, last, or opening the last word ("-CHF "), or a parenthesis left
+// open. One within a label is no sign ("re-check ", "net (EUR) "). A minus sign (U+2212) or an en dash is read as "-".
+export function signBefore(text: string): boolean {
+	return /^\s*[-\u2212\u2013]|[-\u2212\u2013][^\p{L}\p{N}]*$|[^\p{L}\p{N}][-\u2212\u2013]\S*\s*$|\([^)]*$/u.test(text)
+}
+
+// Whether the literals after a number sign it: "-" alone (or a minus sign, or an en dash).
+export function signAfter(text: string): boolean {
+	return /^\s*[-\u2212\u2013]\s*$/.test(text)
+}
+
+// Whether a section holds a sign for negatives: one before its number (signBefore), or one alone after it (signAfter).
+function writesSign({ tokens }: NumFmtSection): boolean {
+	const shows = (token: Token): boolean => token.kind !== Tok.LITERAL && token.kind !== Tok.REPEAT
+	const first = tokens.findIndex(shows)
+
+	if (first < 0) return false
+
+	const literals = (part: readonly Token[]): string => part.map(token => (token.kind === Tok.LITERAL ? token.text : "")).join("")
+
+	return signBefore(literals(tokens.slice(0, first))) || signAfter(literals(tokens.slice(tokens.findLastIndex(shows) + 1)))
+}
+
+// A condition of negatives only, zero at most beside them.
+function takesNegatives({ condition }: NumFmtSection): boolean {
+	return condition !== null && (condition.operator === "<" || condition.operator === "<=") && condition.value <= 0
+}
+
+// A condition that leaves negatives only to the other sections, zero at most beside them.
+function leavesNegatives({ condition }: NumFmtSection): boolean {
+	if (condition === null) return false
+
+	switch (condition.operator) {
+		case ">":
+		case ">=":
+			return condition.value <= 0
+		case "<>":
+			return condition.value < 0
+		default:
+			return false
+	}
+}
+
+// Whether `value` shows with a "-" of its own through `format`: its section shows neither the absolute value nor, by
+// its condition, negatives only.
+export function showsMinus(format: NumFmt, value: number): boolean {
+	pick(format, value)
+
+	return pickedMinus
 }
 
 // Whether the section `value` shows in scales it by 100 ("%" in a number, scientific or fraction section).
@@ -228,21 +295,12 @@ export function showsPercent(format: NumFmt, value: number): boolean {
 	)
 }
 
-function firstTakesNegatives(sections: readonly NumFmtSection[]): boolean {
-	const first = sections[0]?.condition
-	const second = sections[1]?.condition
-
-	if (first === null || first === undefined || first.value !== 0 || (first.operator !== "<" && first.operator !== "<=")) return false
-
-	return sections.length === 1 || (sections.length === 2 && second === null) || (second?.operator === ">" && second.value === 0)
-}
-
 // --- Number sections ---
 
 // "?" holds a digit's width: a figure space (U+2007), as LibreOffice shows it, so columns of numbers align.
 const DIGIT_SPACE = "\u2007"
 
-// Whether the last number written shows zero (no "-" goes before it, as LibreOffice shows it).
+// Whether the last value written shows zero (no "-" goes before it, as LibreOffice shows it) or has its own sign.
 let shownZero = false
 
 function groupDigits(piece: string, count: number, separator: string): { text: string; count: number } {
@@ -582,18 +640,24 @@ function localeOf(section: NumFmtSection, options: NumFmtOptions, locale: NumFmt
 	return (options.localeFor ?? tagLocaleFor)(section.lcid) ?? locale
 }
 
-// Writes a date section; false when the value is outside the dates the system can show.
-function writeDate(section: NumFmtSection, value: number, options: NumFmtOptions, locale: NumFmtLocale): boolean {
+// Writes a date section; false when the value is outside the dates the system can show. A negative one shows as
+// NumFmtOptions.signedDates says; the caller puts the "-" in front.
+function writeDate(section: NumFmtSection, serial: number, options: NumFmtOptions, locale: NumFmtLocale): boolean {
 	const date1904 = options.date1904 ?? false
 
-	if (!(value >= 0)) return false
+	if (serial < 0 && date1904 !== true && options.signedDates !== true) return false
 
 	let elapsedUnit = 0
+	let calendar = false
 
 	for (const t of section.tokens)
 		if (t.kind === Tok.ELAPSED_HOUR) elapsedUnit = Math.max(elapsedUnit, 3)
 		else if (t.kind === Tok.ELAPSED_MINUTE) elapsedUnit = Math.max(elapsedUnit, 2)
 		else if (t.kind === Tok.ELAPSED_SECOND) elapsedUnit = Math.max(elapsedUnit, 1)
+		else if (t.kind === Tok.YEAR || t.kind === Tok.MONTH || t.kind === Tok.DAY || t.kind === Tok.BUDDHIST_YEAR) calendar = true
+
+	const magnitude = serial < 0 ? -serial : serial
+	const value = options.signedDates === true && calendar && elapsedUnit === 0 ? serial : magnitude
 
 	// Settled once at the smallest unit shown (the second, or its decimals), then every part comes from that.
 	// Elapsed time is rounded (support.microsoft.com "Number format codes": 3735.8 seconds show 62:16 through
@@ -607,7 +671,7 @@ function writeDate(section: NumFmtSection, value: number, options: NumFmtOptions
 	if (elapsedUnit > 0) ticks = Math.round(value * 86400 * unit)
 	else {
 		const exact = value * 86400
-		const tolerance = 43200 * Math.pow(10, (value >= 1 ? Math.floor(Math.log10(value)) + 1 : 0) - 15)
+		const tolerance = 43200 * Math.pow(10, (magnitude >= 1 ? Math.floor(Math.log10(magnitude)) + 1 : 0) - 15)
 		let whole = Math.floor(exact)
 
 		if (exact - whole > 1 - tolerance) whole++
@@ -633,6 +697,11 @@ function writeDate(section: NumFmtSection, value: number, options: NumFmtOptions
 	const second = seconds % 60
 	const date = serialDate(day, date1904, dateScratch)
 	const names = localeOf(section, options, locale)
+
+	// Years before 1 have no four digits.
+	if (value < 0 && !(date.year >= 1)) return false
+
+	shownZero = value < 0 || ticks === 0
 
 	for (const t of section.tokens)
 		switch (t.kind) {
@@ -758,7 +827,9 @@ export function formatNumberInto(format: NumFmt, value: number, out: NumFmtOutpu
 	const locale = options.locale ?? NUMFMT_EN_US
 
 	if (section === null) {
-		builder.text = general(absolute, locale.decimal, options)
+		const shown = general(absolute, locale.decimal, options)
+
+		builder.text = pickedMinus && shown !== "0" ? `-${shown}` : shown
 
 		return finish(out)
 	}
@@ -774,7 +845,7 @@ export function formatNumberInto(format: NumFmt, value: number, out: NumFmtOutpu
 
 	switch (section.kind) {
 		case SectionKind.DATE:
-			if (value < 0 || !writeDate(section, value, options, locale)) return overflow(out)
+			if (!writeDate(section, value, options, locale)) return overflow(out)
 			break
 		case SectionKind.NUMBER:
 			writeNumber(section, absolute, separators)

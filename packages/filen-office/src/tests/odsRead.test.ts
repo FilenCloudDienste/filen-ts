@@ -124,6 +124,26 @@ describe("the ODS reader", () => {
 		expect(cell(model(result), 0, 0)?.value).toBe(1)
 	})
 
+	it("shows dates before the null date and negative durations", async () => {
+		const styles =
+			'<number:date-style style:name="D"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style>' +
+			'<number:time-style style:name="E" number:truncate-on-overflow="false"><number:hours/><number:text>:</number:text><number:minutes number:style="long"/></number:time-style>' +
+			'<style:style style:name="d" style:family="table-cell" style:data-style-name="D"/>' +
+			'<style:style style:name="e" style:family="table-cell" style:data-style-name="E"/>'
+		const cells =
+			CELL('table:style-name="d" office:value-type="date" office:date-value="1875-05-01"') +
+			CELL('table:style-name="d" office:value-type="date" office:date-value="1975-05-01"') +
+			CELL('table:style-name="e" office:value-type="time" office:time-value="-PT00H30M00S"')
+		const body = table("S", `<table:table-row>${cells}</table:table-row>`)
+		const base1904 = '<table:calculation-settings><table:null-date table:date-value="1904-01-01"/></table:calculation-settings>'
+
+		for (const settings of ["", base1904]) {
+			const result = await openOdsFixture({ automatic: styles, body: settings + body })
+
+			expect(shownRows(odsDocument(result), 0)).toEqual([["1875-05-01", "1975-05-01", "-0:30"]])
+		}
+	})
+
 	it("collapses paragraph white space and joins paragraphs with line ends (ODF 1.3 Part 3 §6.1.2)", async () => {
 		const result = await openOdsFixture({
 			body: table(

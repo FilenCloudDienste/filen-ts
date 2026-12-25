@@ -1,6 +1,6 @@
 import { TERRITORY_CURRENCIES } from "../input/currencies.generated"
 import { numFmt } from "./format"
-import { MAX_NUMFMT_LENGTH, SectionKind, Tok, type NumFmt, type NumFmtSection } from "./parse"
+import { MAX_NUMFMT_LENGTH, SectionKind, Tok, type NumFmt, type NumFmtSection, type Token } from "./parse"
 
 // What the toolbar and the Format Cells dialog do with number format codes: name a code's category, offer Excel's
 // Home tab formats, and add or take away a decimal place (Increase and Decrease Decimal). Codes are en-US syntax,
@@ -144,9 +144,7 @@ function showsDay(section: NumFmtSection): boolean {
 
 // A date format showing no year, month or day: the Time category.
 export function isTimeFormat(format: NumFmt): boolean {
-	const first = format.sections[0]
-
-	return format.isDate && first !== undefined && !showsDay(first)
+	return format.isDate && !showsDay(format.main)
 }
 
 // The category a code falls in, as the Format Cells dialog lists it; "custom" when none fits.
@@ -154,12 +152,11 @@ export function numFmtCategory(code: string): NumFmtCategory {
 	if (code.trim().toLowerCase() === "general") return "general"
 
 	const format = numFmt(code)
-	const first = format.sections[0]
+	const { main } = format
 
 	if (format.isText) return "text"
-	if (first === undefined) return "custom"
 
-	switch (first.kind) {
+	switch (main.kind) {
 		case SectionKind.GENERAL:
 			return "general"
 		case SectionKind.TEXT:
@@ -169,11 +166,11 @@ export function numFmtCategory(code: string): NumFmtCategory {
 		case SectionKind.FRACTION:
 			return "fraction"
 		case SectionKind.DATE:
-			return showsDay(first) ? "date" : "time"
+			return showsDay(main) ? "date" : "time"
 		case SectionKind.NUMBER:
-			if (first.percent > 0) return "percentage"
-			if (hasToken(first, Tok.REPEAT)) return "accounting"
-			if (hasCurrency(code, first)) return "currency"
+			if (main.percent > 0) return "percentage"
+			if (hasToken(main, Tok.REPEAT)) return "accounting"
+			if (hasCurrency(code, main)) return "currency"
 
 			return "number"
 		default:
@@ -320,13 +317,48 @@ function sectionDecimals(code: string, span: Span, delta: 1 | -1): string {
 	return text.slice(0, cut) + text.slice(end + 1)
 }
 
-// Decimals in a General text as shown ("1.25": 2, "1.2E+05": 1).
-function shownDecimals(shown: string, decimal: string): { places: number; exponent: boolean } {
-	const exponent = /E[+-]\d+$/u.test(shown)
-	const mantissa = exponent ? shown.slice(0, shown.search(/E[+-]/u)) : shown
-	const at = mantissa.lastIndexOf(decimal)
+interface ShownDecimals {
+	readonly places: number
+	readonly exponent: boolean
+}
 
-	return { places: at < 0 ? 0 : mantissa.length - at - decimal.length, exponent }
+// The decimals of |a number| as General shows it ("1.25": 2, "1.2E+05": 1), null for any other text.
+function generalDecimals(text: string, decimal: string): ShownDecimals | null {
+	const exponent = /E[+-]\d+$/u.exec(text)
+	const [integer = "", fraction, ...rest] = (exponent === null ? text : text.slice(0, exponent.index)).split(decimal)
+
+	if (rest.length > 0 || !/^\d+$/u.test(integer) || (fraction !== undefined && !/^\d+$/u.test(fraction))) return null
+
+	return { places: fraction?.length ?? 0, exponent: exponent !== null }
+}
+
+function literalText(tokens: readonly Token[]): string {
+	return tokens.map(token => (token.kind === Tok.LITERAL ? token.text : "")).join("")
+}
+
+// Decimals of the number a General cell shows, in the text its code writes around it ('1.25 kg' through
+// 'General" kg"'); none for a text.
+function shownDecimals(code: string, shown: string, decimal: string): ShownDecimals {
+	// The "-" of a negative goes before the code's text, which can start with one of its own.
+	const texts = shown.startsWith("-") ? [shown, shown.slice(1)] : [shown]
+
+	for (const { tokens } of numFmt(code).sections) {
+		const at = tokens.findIndex(token => token.kind === Tok.GENERAL)
+		const before = literalText(tokens.slice(0, at))
+		const after = literalText(tokens.slice(at + 1))
+
+		if (at < 0) continue
+
+		for (const text of texts) {
+			if (text.length < before.length + after.length || !text.startsWith(before) || !text.endsWith(after)) continue
+
+			const decimals = generalDecimals(text.slice(before.length, text.length - after.length), decimal)
+
+			if (decimals !== null) return decimals
+		}
+	}
+
+	return { places: 0, exponent: false }
 }
 
 // The code Increase (delta 1) or Decrease (-1) Decimal gives a cell of `code` showing `shown`: General starts from
@@ -337,7 +369,7 @@ export function changedDecimals(code: string, delta: 1 | -1, shown = "", decimal
 	if (category === "text" || category === "date" || category === "time" || category === "fraction") return null
 
 	if (category === "general") {
-		const { places, exponent } = shownDecimals(shown, decimal)
+		const { places, exponent } = shownDecimals(code, shown, decimal)
 		const next = Math.max(0, places + delta)
 		const digits = next > 0 ? `0.${"0".repeat(next)}` : "0"
 

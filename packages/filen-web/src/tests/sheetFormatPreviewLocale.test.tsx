@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it } from "vitest"
-import { act, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import "@/lib/i18n"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { setRegionalFormat } from "@/features/office/lib/regionalFormat"
@@ -16,13 +16,14 @@ import { NumberFormatMenu } from "@/features/spreadsheet/toolbar/numberFormatMen
 // 2012-03-14 (1900 date system).
 const MARCH_14_2012 = 40982
 
-function renderDialog(numFmt: string, sample: number | null): void {
+function renderDialog(numFmt: string, sample: number | null, ods = false): void {
 	render(
 		<FormatCellsDialog
 			open
 			numFmt={numFmt}
 			sample={sample}
 			date1904={false}
+			ods={ods}
 			look={lookOf(activeFormat({}, {}, numFmt, ""), {})}
 			theme={[]}
 			onOpenChange={() => undefined}
@@ -104,5 +105,38 @@ describe("format previews in the regional format", () => {
 
 		// The Number item's code is 0.00.
 		expect(await screen.findByText("1234,50")).toBeTruthy()
+	})
+
+	it("shows an OpenDocument file's early dates and negative times as its grid does", async () => {
+		setRegionalFormat("en-US")
+		renderDialog("h:mm", -0.5 / 24, true)
+
+		expect(document.getElementById("format-cells-sample")?.textContent).toBe("-0:30")
+
+		cleanup()
+		// 1875-05-01.
+		renderDialog("yyyy-mm-dd", -9009, true)
+
+		expect(document.getElementById("format-cells-sample")?.textContent).toBe("1875-05-01")
+
+		cleanup()
+		render(
+			<TooltipProvider>
+				<NumberFormatMenu
+					numFmt="General"
+					sample={-9009}
+					date1904={false}
+					ods
+					disabled={false}
+					onFormat={() => undefined}
+					onMore={() => undefined}
+				/>
+			</TooltipProvider>
+		)
+
+		fireEvent.click(screen.getByRole("button"))
+
+		// The Short Date item's code is m/d/yyyy.
+		expect(await screen.findByText("5/1/1875")).toBeTruthy()
 	})
 })

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { strFromU8, unzipSync } from "fflate"
+import { numFmtCategory } from "../core/sheet/numfmt/index"
 import type { SheetCommand } from "../core/sheet/protocol"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { ODS_NS, odsBytes, odsContent, table, type OdsParts } from "./odsFixtures"
@@ -216,6 +217,56 @@ describe("a number format an ODS data style cannot hold", () => {
 			expect(saved.ok).toBe(true)
 		})
 	}
+
+	it("is accepted with a condition on zero, whose main style shows negatives with their sign", async () => {
+		const bytes = odsBytes(LIBRE)
+
+		for (const code of ['[=0]"-";0', '[>0]0;[=0]"-";0']) {
+			const saved = await save(bytes, sheet => [
+				{ type: "format.apply", sheet, ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }], patch: { numFmt: code } }
+			])
+
+			expect(odsContent(saved), code).toContain('style:condition="value()=0"')
+		}
+	})
+
+	it("keeps the kind of a date, time or percentage style that sets zero apart", async () => {
+		const zero = '<style:map style:condition="value()=0" style:apply-style-name="Z"/>'
+		const day =
+			'<number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/>'
+		const clock = '<number:hours number:style="long"/><number:text>:</number:text><number:minutes number:style="long"/>'
+		const percent = '<number:number number:decimal-places="0" number:min-integer-digits="1"/><number:text>%</number:text>'
+		const cell = (name: string, value: string): string =>
+			`<table:table-cell table:style-name="${name}" ${value}><text:p>x</text:p></table:table-cell>`
+		const bytes = odsBytes({
+			automatic:
+				'<number:number-style style:name="Z"><number:text/></number:number-style>' +
+				`<number:date-style style:name="D">${day}${zero}</number:date-style>` +
+				`<number:time-style style:name="T">${clock}${zero}</number:time-style>` +
+				`<number:percentage-style style:name="P">${percent}${zero}</number:percentage-style>` +
+				["D", "T", "P"]
+					.map(name => `<style:style style:name="c${name}" style:family="table-cell" style:data-style-name="${name}"/>`)
+					.join(""),
+			body: table(
+				"S",
+				`<table:table-row>${cell("cD", 'office:value-type="date" office:date-value="2024-05-01"')}${cell("cT", 'office:value-type="time" office:time-value="PT08H30M00S"')}${cell("cP", 'office:value-type="percentage" office:value="0.25"')}</table:table-row>`
+			)
+		})
+		const { session, sheet } = await open(bytes)
+		const details = await Promise.all([0, 1, 2].map(col => session.query("cell", { sheet, row: 0, col })))
+
+		session.close()
+		expect(details.map(detail => numFmtCategory(detail.numFmt))).toEqual(["date", "time", "percentage"])
+		expect(details.map(detail => detail.input)).toEqual(["2024-05-01", "08:30", "25%"])
+
+		const saved = odsContent(
+			await save(bytes, target => [set(target, 0, 0, "2024-06-02"), set(target, 0, 1, "09:15"), set(target, 0, 2, "30%")])
+		)
+
+		expect(saved).toContain('office:value-type="date" office:date-value="2024-06-02"')
+		expect(saved).toContain('office:value-type="time" office:time-value="PT9H15M00S"')
+		expect(saved).toContain('office:value-type="percentage" office:value="0.3"')
+	})
 
 	it("is accepted with leading blanks, also into a file that does not declare LibreOffice's namespace", async () => {
 		const plain = ODS_NS.replace(/ xmlns:loext="[^"]*"/, "")

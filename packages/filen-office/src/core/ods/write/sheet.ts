@@ -343,14 +343,13 @@ export class SheetView {
 		let kind = this.kinds.get(xf)
 
 		if (kind === undefined) {
-			const format = numFmt(this.document.styles.numFmtCode(xf))
-			const first = format.sections[0]
+			const { main } = numFmt(this.document.styles.numFmtCode(xf))
 
-			if (first?.kind === SectionKind.DATE) {
-				const dated = first.tokens.some(token => token.kind === Tok.YEAR || token.kind === Tok.MONTH || token.kind === Tok.DAY)
+			if (main.kind === SectionKind.DATE) {
+				const dated = main.tokens.some(token => token.kind === Tok.YEAR || token.kind === Tok.MONTH || token.kind === Tok.DAY)
 
 				kind = dated ? "date" : "time"
-			} else if (first !== undefined && first.percent > 0) {
+			} else if (main.percent > 0) {
 				kind = "percentage"
 			} else {
 				kind = "float"

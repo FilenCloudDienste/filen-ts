@@ -275,13 +275,74 @@ describe("sections and conditions", () => {
 		expect(text(-5, "[>0]0.00")).toBe("5")
 	})
 
-	it("adds a sign only in the first section, unless it takes the negatives", () => {
-		expect(text(-5, "[<-1]0;0")).toBe("-5")
+	it("adds no sign in a section that stands for the negatives", () => {
+		expect(text(-5, "[<-1]0;0")).toBe("5")
+		expect(text(-5, "[<=-5]0;0")).toBe("5")
+		expect(text(-1500, '[<=-1000]0.0,"K";0')).toBe("1.5K")
 		expect(text(-5, "[<0]0;0")).toBe("5")
 		expect(text(-5, "[<=0]0;[>0]0.0")).toBe("5")
-		expect(text(-5, "[<0]0;[<-1]0.0")).toBe("-5")
-		expect(text(-5, "[<0]0;0;0.00")).toBe("-5")
-		expect(text(-7, "[>5]0;[>-10]0.0")).toBe("7.0")
+		expect(text(-5, "[<0]0;[<-1]0.0")).toBe("5")
+		expect(text(-5, "[<0]0;0;0.00")).toBe("5")
+		expect(text(-5, "[>=1000]0;[<0]0;0")).toBe("5")
+		expect(text(-3.96, "[>=100]#,##0;[<=-100]-#,##0;#,##0.00")).toBe("-3.96")
+		expect(text(-396, "[>=100]#,##0;[<=-100]-#,##0;#,##0.00")).toBe("-396")
+		// Left the negatives by the first section's condition, or beside a first section of negatives.
+		expect(text(-5, "[>0]0;0")).toBe("5")
+		expect(text(-5, "[>=0]0;0.0")).toBe("5.0")
+		expect(text(-5, "[<-3]0.0;0")).toBe("5.0")
+		expect(text(-1, "[<-3]0.0;0")).toBe("1")
+		// A third section left the negatives alone, with a sign of its own.
+		expect(text(-0.25, "[>0]0.0%;[=0]0.0%;-0.0%")).toBe("-25.0%")
+		expect(text(-1500, '[>0]0;[=0]"-";-0')).toBe("-1500")
+		expect(text(-5, '[=0]"-";[>0]0;(0)')).toBe("(5)")
+		expect(text(-5, '[>=0]0;[<-9]0;0"-"')).toBe("5-")
+		expect(text(-5, '[>0]0;[=0]"-";0" net"')).toBe("-5 net")
+		expect(text(-5, '[>9]0;[=0]"-";(0)')).toBe("(5)")
+		// Whatever the sections before it leave to it, and any section but a first with a condition.
+		expect(text(-12, '[>=1]0;[=0]"-";-0')).toBe("-12")
+		expect(text(-12, '[>=0.01]0.00;[=0]"-";-0.00')).toBe("-12.00")
+		expect(text(-12, '[>1]0;[=0]"zero";-0')).toBe("-12")
+		expect(text(-12, "[>=1]0;-0")).toBe("-12")
+		expect(text(-12, "[>=1]0;[<1]-0")).toBe("-12")
+		expect(text(-12, "-0;[>5]0.0")).toBe("-12")
+		expect(text(-5, '[>0]0;[=0]"-";[$CHF]-0')).toBe("CHF-5")
+		expect(text(-5, '[>0]0;[=0]"-";-[$CHF] 0')).toBe("-CHF 5")
+		expect(text(-5, '[>0]0;[=0]"-";"re-check "-0')).toBe("re-check -5")
+		expect(text(-5, '[>0]0;[=0]"-";"Net -"[$CHF] 0')).toBe("Net -CHF 5")
+		expect(text(-5, '[>0]0;[=0]"-";[$CHF] (0)')).toBe("CHF (5)")
+		// A minus sign or an en dash.
+		expect(text(-12, "[>0]0;[=0]0;\\\u22120")).toBe("\u221212")
+		expect(text(-12, '[>0]0;[=0]0;"\u2013 "0')).toBe("\u2013 12")
+		expect(text(-12, '[>0]0;[=0]0;0"\u2212"')).toBe("12\u2212")
+		// A hyphen or a parenthesis within a label is none.
+		expect(text(-5, '[>0]0;[=0]"-";"re-check "0')).toBe("-re-check 5")
+		expect(text(-5, '[>0]0;[=0]"-";"2020-21: "0')).toBe("-2020-21: 5")
+		expect(text(-5, '[>0]0;[=0]"-";"net (EUR) "0')).toBe("-net (EUR) 5")
+		expect(text(-5, '[>0]0;[=0]"-";"2020\u201321: "0')).toBe("-2020\u201321: 5")
+	})
+
+	it("adds the sign in every section that shows other numbers too", () => {
+		const thousands = '[>=1000000]0.0,,"M";[>=1000]0.0,"K";0'
+
+		expect(text(1500, thousands)).toBe("1.5K")
+		expect(text(-500, thousands)).toBe("-500")
+		expect(text(-1500000, thousands)).toBe("-1500000")
+		expect(text(-5, "[>=1000]0;0")).toBe("-5")
+		expect(text(-1500, '[>=1000]0.0,"K";0')).toBe("-1500")
+		expect(text(-10, "[>=100]0.00;[>=10]0.000;0.0000")).toBe("-10.0000")
+		expect(text(-5, '[=0]"-";0')).toBe("-5")
+		expect(text(-5, '[=1]0" day";0" days"')).toBe("-5 days")
+		expect(text(-5, "[<10]0;0")).toBe("-5")
+		expect(text(-7, "[>5]0;[>-10]0.0")).toBe("-7.0")
+		expect(text(-5, "0;[>5]0.0")).toBe("-5")
+		expect(text(-0.4, "[>=1000]0;0")).toBe("0")
+	})
+
+	it("shows a value no section takes in General, signed unless only negatives are left", () => {
+		expect(text(-500, '[>=1000]0.0,"K"')).toBe("-500")
+		expect(text(-0.5, "[<-1]0")).toBe("-0.5")
+		expect(text(-5, "[>=1000]0;[>=100]0.0")).toBe("-5")
+		expect(text(-5, "[>=0]0.00")).toBe("5")
 	})
 })
 
@@ -344,6 +405,50 @@ describe("dates", () => {
 		expect(formatValue(-0.5, "[h]:mm")).toEqual({ text: "", repeat: { offset: 0, char: "#" } })
 	})
 
+	it("shows a negative date or time of the 1904 system as its absolute value, signed as a number would be", () => {
+		const options: NumFmtOptions = { date1904: true }
+
+		expect(text(-0.0625, "[h]:mm", options)).toBe("-1:30")
+		expect(text(-0.0625, "h:mm", options)).toBe("-1:30")
+		expect(text(-1.5, "[h]:mm:ss", options)).toBe("-36:00:00")
+		expect(text(-1.5, "h:mm", options)).toBe("-12:00")
+		expect(text(-0.5, "0;(h:mm)", options)).toBe("(12:00)")
+		expect(text(-0.5, "[h]:mm;-[h]:mm", options)).toBe("-12:00")
+		expect(text(0, "[h]:mm", options)).toBe("0:00")
+		expect(formatValue(-0.0625, "* h:mm", options)).toEqual({ text: "-1:30", repeat: { offset: 1, char: " " } })
+		expect(formatValue(-4000000, "yyyy", options)).toEqual({ text: "", repeat: { offset: 0, char: "#" } })
+		expect(formatValue(-0.0625, "[h]:mm", { date1904: "iso1900" })).toEqual({ text: "", repeat: { offset: 0, char: "#" } })
+	})
+
+	it("shows dates before the base and negative times with signed dates", () => {
+		const options: NumFmtOptions = { date1904: "iso1900", signedDates: true }
+		const overflow = { text: "", repeat: { offset: 0, char: "#" } }
+
+		expect(text(-9009, "yyyy-mm-dd dddd", options)).toBe("1875-05-01 Saturday")
+		expect(text(-9008.75, "yyyy-mm-dd hh:mm", options)).toBe("1875-05-01 06:00")
+		expect(text(-1, "ddd yyyy-mm-dd", options)).toBe("Fri 1899-12-29")
+		expect(text(-9009, "0;[Red](d/m/yyyy)", options)).toBe("(1/5/1875)")
+		expect(text(-1 / 48, "[h]:mm", options)).toBe("-0:30")
+		expect(text(-1 / 48, "h:mm", options)).toBe("-0:30")
+		expect(text(-1.25, "[h]:mm:ss", options)).toBe("-30:00:00")
+		expect(text(-20 / 86400, "[h]:mm", options)).toBe("-0:00")
+		expect(text(-0.3 / 86400, "[h]:mm", options)).toBe("0:00")
+		expect(text(-1 / 48, "[h]:mm;-[h]:mm", options)).toBe("-0:30")
+		expect(text(-693593, "yyyy-mm-dd", options)).toBe("0001-01-01")
+		expect(formatValue(-693594, "yyyy-mm-dd", options)).toEqual(overflow)
+		expect(formatValue(-1e300, "yyyy-mm-dd", options)).toEqual(overflow)
+		expect(formatValue(2958466, "yyyy-mm-dd", options)).toEqual(overflow)
+		// A positive serial shows as it does without them.
+		expect(text(45000.5, "yyyy-mm-dd h:mm", options)).toBe("2023-03-15 12:00")
+	})
+
+	it("shows signed dates of the 1904 base as dates, not mirrored", () => {
+		const options: NumFmtOptions = { date1904: true, signedDates: true }
+
+		expect(text(-1, "yyyy-mm-dd dddd", options)).toBe("1903-12-31 Thursday")
+		expect(text(-0.0625, "[h]:mm", options)).toBe("-1:30")
+	})
+
 	it("cuts a clock down to the second shown and rounds its decimals within it", () => {
 		expect(text(0.4374999, "h:mm:ss")).toBe("10:29:59")
 		expect(text(0.43749, "h:mm")).toBe("10:29")
@@ -402,6 +507,25 @@ describe("locale data", () => {
 		expect(text(1, "0 [$EUR]")).toBe("1 EUR")
 	})
 
+	it("leaves a [$...] bracket's language out, an id or a tag", () => {
+		expect(text(45000, "[$-en-US]d-mmm-yy;@")).toBe("15-Mar-23")
+		expect(text(45000, "[$-de-DE]d. mmmm yyyy")).toBe("15. March 2023")
+		expect(text(45000, "[$-de]d.m.yyyy")).toBe("15.3.2023")
+		expect(text(45000, '[$-ja-JP-x-gannen]yyyy"年"m"月"d"日";@')).toBe("2023年3月15日")
+		expect(text(45000, "[$-en-US,6]d-mmm-yy")).toBe("15-Mar-23")
+		// The id's language shows its own names.
+		expect(text(45000, "[$-411,80]d-mmm-yy")).toBe("15-3月-23")
+		expect(text(1234.5, "[$₹-en-IN] #,##0.00")).toBe("₹ 1,234.50")
+		expect(text(1234.5, "[$€-de-DE] #,##0.00")).toBe("€ 1,234.50")
+		expect(text(1234.5, "[$€-2] #,##0.00")).toBe("€ 1,234.50")
+		expect(text(1234.5, "[$US$-409]#,##0.00")).toBe("US$1,234.50")
+		expect(text(1, "[$Bs-F-200A] 0")).toBe("Bs-F 1")
+		expect(text(1, "[$a-] 0")).toBe("a- 1")
+		expect(parseNumFmt("[$-411,80]yyyy").sections[0]?.lcid).toBe(0x411)
+		expect(parseNumFmt("[$-1010409]yyyy").sections[0]?.lcid).toBe(0x409)
+		expect(parseNumFmt("[$-de-DE]yyyy").sections[0]?.lcid).toBe(-1)
+	})
+
 	it("shows a [$-xxxx] language's names without an injected one, the app's separators beside them", () => {
 		const evening = 45000.75
 		const september = 45190
@@ -441,6 +565,8 @@ describe("compiling", () => {
 		expect(parseNumFmt("m/d/yyyy").isDate).toBe(true)
 		expect(parseNumFmt("[h]:mm").isDate).toBe(true)
 		expect(parseNumFmt("0.00").isDate).toBe(false)
+		expect(parseNumFmt('[=0]"";yyyy-mm-dd').isDate).toBe(true)
+		expect(parseNumFmt('[=0]"";0.00').isDate).toBe(false)
 		expect(parseNumFmt("@").isText).toBe(true)
 		expect(parseNumFmt('"x"@').isText).toBe(true)
 		expect(parseNumFmt("General").isText).toBe(false)

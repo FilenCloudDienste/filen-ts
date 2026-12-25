@@ -487,6 +487,68 @@ describe("ODF data styles as number formats", () => {
 		).toBe("#,##0;(#,##0);-;@")
 	})
 
+	it("keeps a condition on zero as one where the main style takes negatives beside others", () => {
+		const dash = '<number:number-style style:name="Z"><number:text>-</number:text></number:number-style>'
+		const integer = '<number:number number:decimal-places="0" number:min-integer-digits="1"/>'
+		const positive = `<number:number-style style:name="P">${integer}</number:number-style>`
+		const map = (condition: string, name: string): string =>
+			`<style:map style:condition="value()${condition}" style:apply-style-name="${name}"/>`
+		const read = (body: string): string =>
+			code(`${dash}${positive}<number:number-style style:name="N">${body}</number:number-style>`, "N").code
+
+		expect(read(`${integer}${map("=0", "Z")}`)).toBe("[=0]-;0")
+		expect(read(`${integer}${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe("[>0]0;[=0]-;0")
+		// A main style left with the negatives that writes their sign itself.
+		expect(read(`<number:text>-</number:text>${integer}${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe("0;-0;-")
+		expect(read(`<number:text>(</number:text>${integer}<number:text>)</number:text>${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe(
+			"0;(0);-"
+		)
+		// The sign between a currency and its number, or behind the number.
+		expect(
+			read(
+				`<number:currency-symbol>CHF</number:currency-symbol><number:text>-</number:text>${integer}${map("&gt;0", "P")}${map("=0", "Z")}`
+			)
+		).toBe("0;[$CHF]-0;-")
+		expect(read(`${integer}<number:text>-</number:text>${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe("0;0-;-")
+		expect(read(`<number:text>\u2212</number:text>${integer}${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe('0;"\u2212"0;-')
+		expect(read(`${integer}<number:text>\u2212</number:text>${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe('0;0"\u2212";-')
+		// A hyphen within a label is no sign.
+		expect(read(`<number:text>re-check </number:text>${integer}${map("&gt;0", "P")}${map("=0", "Z")}`)).toBe('[>0]0;[=0]-;"re-check "0')
+	})
+
+	it("round-trips codes with conditions on zero, a negative keeping its sign", () => {
+		for (const [format, shown] of [
+			['[=0]"-";0', "-5"],
+			['[=0]"-";#,##0.00', "-5.00"],
+			['[=0]"";General', "-5"],
+			['[>0]0;[=0]"-";0', "-5"],
+			['[>0]0;[=0]"-";-0', "-5"],
+			["[>0]0.0%;[=0]0.0%;-0.0%", "-500.0%"],
+			['[>=1]0;[=0]"-";-0', "-5"],
+			['[>=0.01]0.00;[=0]"-";-0.00', "-5.00"],
+			['[=0]"-";-0', "-5"],
+			["[>=1]0;-0", "-5"],
+			['[=0]"-";[>0]0.0;0', "-5"],
+			// A dash or a parenthesis after the number is no sign.
+			['[>0]0" (net)";[=0]"-";0" (net)"', "-5 (net)"],
+			['[>0]0" m-1";[=0]"-";0" m-1"', "-5 m-1"],
+			['[>0]0;[=0]"-";"re-check "0', "-re-check 5"],
+			['[=0]"-";[<0](0);0', "(5)"],
+			["[>0]0;0.0", "5.0"],
+			["[>=0]0;0.0", "5.0"],
+			["[<0]0;0.0", "5"]
+		] as const) {
+			const written = dataStyles(format, "N")
+
+			if ("refused" in written) throw new Error(written.refused)
+
+			const back = readBack(written.styles, "N")
+
+			expect(sameShown(format, back), `${format} read back as ${back}`).toBe(true)
+			expect(formatValue(-5, back).text, format).toBe(shown)
+		}
+	})
+
 	it("shows a number no condition takes through the main style: a text style's literals without its text", () => {
 		const date =
 			'<number:date-style style:name="D"><number:month number:style="long"/><number:text>/</number:text><number:day number:style="long"/><number:text>/</number:text><number:year/></number:date-style>'

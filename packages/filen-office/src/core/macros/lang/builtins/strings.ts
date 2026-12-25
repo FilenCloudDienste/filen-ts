@@ -1,4 +1,4 @@
-import { formatValue, numFmt } from "../../../sheet/numfmt"
+import { formatValue, numFmt, showsMinus } from "../../../sheet/numfmt"
 import { ISO_1900 } from "../../../sheet/numfmt/date"
 import { CP1252_HIGH } from "../../../text/codepage"
 import type { MacroTypeDesc } from "../bytecode"
@@ -1536,9 +1536,9 @@ function pickedSection(ctx: MacroNativeContext, translated: NumberCode, value: n
 // A number (or a Date's serial) through a VBA number or date code. Date rules (the OLE range, and the shift of a date
 // before 1899-12-30) apply only when the section the value shows in has a date or a time: that section is then
 // formatted alone, with the value numfmt would show in it (the second and third sections show the absolute value).
-// An elapsed time ([h], [m], [s]) is never shifted: numfmt shows no negative elapsed time, so it formats the absolute
-// value and the sign is written in front where a number would show it. An empty negative or zero section shows as the
-// first.
+// An elapsed time ([h], [m], [s]) is never shifted: numfmt shows no negative elapsed time in this date base, so it
+// formats the absolute value and the sign is written in front where a number would show it (numfmt's showsMinus). An
+// empty negative or zero section shows as the first.
 function formatNumber(ctx: MacroNativeContext, value: number, code: string, firstDay: number, firstWeek: number): string {
 	const translated = translate(code)
 	const picked = translated.date ? pickedSection(ctx, translated, value) : -1
@@ -1559,8 +1559,7 @@ function formatNumber(ctx: MacroNativeContext, value: number, code: string, firs
 		x = shown
 
 		if (section.elapsed) {
-			// A section with a condition shows no sign (numfmt's rule for numbers).
-			sign = shown < 0 && !translated.conditional ? "-" : ""
+			sign = (translated.conditional ? showsMinus(numFmt(translated.probe), value) : shown < 0) ? "-" : ""
 			x = Math.abs(shown)
 		}
 

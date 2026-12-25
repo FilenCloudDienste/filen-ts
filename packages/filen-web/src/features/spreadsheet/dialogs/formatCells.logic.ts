@@ -138,20 +138,20 @@ function sameCode(a: string, b: string): boolean {
 }
 
 // The options a cell's code reads as: its category, and the decimals, separator, symbol and negative style its
-// first section shows. A code those options do not make is a custom one, kept as it is. `regionSymbol` is the
+// main section shows. A code those options do not make is a custom one, kept as it is. `regionSymbol` is the
 // currency offered where the code names none.
 export function optionsOf(code: string, regionSymbol = "$"): FormatOptions {
 	const category = numFmtCategory(code)
 	const format = numFmt(code)
-	const first = format.sections[0]
+	const { main } = format
 	const negative = format.sections[1]
 	const red = /\[red\]/iu.test(code)
 	const parens = negative?.tokens.some(token => token.text === "(") === true
 	const options: FormatOptions = {
 		category,
 		// Two, as Excel starts with, where the code's category has no decimal places to read.
-		decimals: offers(category).decimals ? Math.min(MAX_DECIMALS, first?.fractionDigits ?? 2) : 2,
-		thousands: first?.grouping ?? false,
+		decimals: offers(category).decimals ? Math.min(MAX_DECIMALS, main.fractionDigits) : 2,
+		thousands: main.grouping,
 		negative: (red ? 1 : 0) + (parens ? 2 : 0),
 		symbol: currencySymbolOf(code, regionSymbol) ?? (category === "accounting" ? "" : regionSymbol),
 		type: Math.max(0, TYPES[category]?.indexOf(code) ?? 0),

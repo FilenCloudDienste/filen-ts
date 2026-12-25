@@ -392,7 +392,10 @@ describe("macro built-ins: Format", () => {
 			['Format(-0.5, "[h];")', "-12"],
 			['Format(-0.5, "[h]:mm;")', "-12:00"],
 			['Format(0, "0;0;[h]")', "0"],
-			['Format(-1.5, "[<0][h];0")', "36"]
+			['Format(-1.5, "[<0][h];0")', "36"],
+			['Format(-1.5, "[>5]0;[h]")', "-36"],
+			['Format(-1.5, "[<5][h];0")', "-36"],
+			['Format(-1.5, "[>=0]0;[h]")', "36"]
 		])
 		expect(errorOf('x = Format(1e15, "[s]")')).toBe(6)
 		expect(errorOf('x = Format(-1e15, "0;[h]")')).toBe(6)

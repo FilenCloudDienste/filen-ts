@@ -4,7 +4,6 @@ import {
 	formatValue,
 	numFmtProblem,
 	type NumFmtCategory,
-	type NumFmtOptions,
 	type NumFmtProblem,
 	type SheetFormatPatch,
 	type SheetHorizontalAlign,
@@ -40,6 +39,7 @@ import {
 	type FormatOptions
 } from "@/features/spreadsheet/dialogs/formatCells.logic"
 import { SheetColorGrid } from "@/features/spreadsheet/toolbar/colorButton"
+import { previewOptions } from "@/features/spreadsheet/toolbar/toolbar.logic"
 import {
 	CATEGORIES,
 	CATEGORY_LABELS,
@@ -77,6 +77,8 @@ export interface FormatCellsDialogProps {
 	numFmt: string
 	sample: number | null
 	date1904: boolean
+	// An OpenDocument file, whose dates and negative times show as its grid shows them.
+	ods?: boolean
 	// The active cell's other settings.
 	look: CellLook
 	// The workbook theme's colours for the Fill tab's pickers.
@@ -97,7 +99,7 @@ export function FormatCellsDialog(props: FormatCellsDialogProps) {
 }
 
 // Mounted per opening, so it starts from the cell's code each time.
-function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpenChange, onApply }: FormatCellsDialogProps) {
+function FormatCellsForm({ numFmt, sample, date1904, ods, look: initial, theme, onOpenChange, onApply }: FormatCellsDialogProps) {
 	const { t } = useTranslation(["preview", "common"])
 	const sheetLocale = sheetLocaleOf(useRegionalLanguage())
 	const regionSymbol = sheetLocale.currencies?.[0] ?? "$"
@@ -113,8 +115,7 @@ function FormatCellsForm({ numFmt, sample, date1904, look: initial, theme, onOpe
 	const value = sample ?? DEFAULT_SAMPLE
 	// Shown in the regional format the grid shows cells in (separators, month and day names, date patterns), so the
 	// preview reads as the cell will; followed live.
-	const locale = sheetLocale.numFmt
-	const sampleOptions: NumFmtOptions = locale === undefined ? { date1904 } : { date1904, locale }
+	const sampleOptions = previewOptions(date1904, ods === true, sheetLocale.numFmt)
 	// A value through a code, or nothing for a code Excel would refuse.
 	const shown = (candidate: string, of = value): string =>
 		numFmtProblem(candidate) === null ? formatValue(of, candidate, sampleOptions).text : ""

@@ -111,8 +111,10 @@ export interface NumFmt {
 	// The numeric sections (one to three), then the text section when there is one.
 	readonly sections: readonly NumFmtSection[]
 	readonly text: NumFmtSection | null
+	// The section whose kind is the format's: the first that does not only set one value apart ([=0]"";yyyy-mm-dd).
+	readonly main: NumFmtSection
 	readonly conditional: boolean
-	// The first section shows dates or times: an entry typed into the cell is read as a date.
+	// The main section shows dates or times: an entry typed into the cell is read as a date.
 	readonly isDate: boolean
 	// The first section is text ("@"): an entry typed into the cell is kept as text.
 	readonly isText: boolean
@@ -187,6 +189,27 @@ function isHex(text: string): boolean {
 	return true
 }
 
+// A BCP 47 language tag as a [$...] bracket writes one: a language of two or three letters and its subtags (en-US,
+// ja-JP-x-gannen).
+function isLanguageTag(text: string): boolean {
+	let length = 0
+	let first = true
+
+	for (let i = 0; i <= text.length; i++) {
+		const c = i < text.length ? lower(text.charCodeAt(i)) : 45
+
+		if (c === 45) {
+			if (length === 0 || length > 8 || (first && (length < 2 || length > 3))) return false
+
+			length = 0
+			first = false
+		} else if ((c >= 97 && c <= 122) || (!first && c >= 48 && c <= 57)) length++
+		else return false
+	}
+
+	return true
+}
+
 // The contents of one [...] (without brackets).
 function bracket(content: string, section: SectionDraft): void {
 	if (content.length === 0) return
@@ -195,6 +218,23 @@ function bracket(content: string, section: SectionDraft): void {
 
 	if (first === "$") {
 		const body = content.slice(1)
+		const start = body.indexOf("-")
+
+		// The language after the first "-": an id in hex or a tag, a calendar and numeral system after its comma
+		// ([$-411,80], [$-en-US,6]). Of a tag only the text is dropped: names stay the locale's.
+		if (start >= 0) {
+			const comma = body.indexOf(",", start)
+			const language = body.slice(start + 1, comma < 0 ? body.length : comma)
+			const id = language.length >= 3 && isHex(language)
+
+			if ((comma < 0 || isHex(body.slice(comma + 1))) && (id || isLanguageTag(language))) {
+				if (id) section.lcid = parseInt(language, 16) & 0xffff
+				if (start > 0) section.tokens.push(token(Tok.LITERAL, body.slice(0, start)))
+
+				return
+			}
+		}
+
 		const extension = body.toLowerCase().indexOf("-x-")
 
 		// BCP 47 private-use tags (Excel 2016 on): [$-x-sysdate], [$-x-systime], [$€-x-euro2].
@@ -929,14 +969,15 @@ export function parseNumFmt(code: string): NumFmt {
 		sections = [{ ...compiled[0], kind: SectionKind.GENERAL, tokens: [token(Tok.GENERAL)] }]
 	}
 
-	const first = compiled[0] as NumFmtSection
+	const main = sections.find(section => section.condition?.operator !== "=") ?? (sections[0] as NumFmtSection)
 
 	return {
 		code,
 		sections,
 		text,
+		main,
 		conditional: sections.some(section => section.condition !== null),
-		isDate: first.kind === SectionKind.DATE,
-		isText: first.kind === SectionKind.TEXT
+		isDate: main.kind === SectionKind.DATE,
+		isText: compiled[0]?.kind === SectionKind.TEXT
 	}
 }

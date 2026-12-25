@@ -12,7 +12,7 @@ import {
 	DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { numberItems, numberLabel } from "@/features/spreadsheet/toolbar/toolbar.logic"
+import { numberItems, numberLabel, previewOptions } from "@/features/spreadsheet/toolbar/toolbar.logic"
 import { sheetLocaleOf } from "@/features/spreadsheet/formulaBar/sheetLocale"
 import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 
@@ -34,6 +34,7 @@ function NumberFormatItems({
 	numFmt,
 	sample,
 	date1904,
+	ods,
 	onFormat,
 	onMore
 }: {
@@ -41,12 +42,13 @@ function NumberFormatItems({
 	numFmt: string
 	sample: number | null
 	date1904: boolean
+	// An OpenDocument file, whose dates and negative times show as its grid shows them.
+	ods: boolean
 	onFormat: (code: string) => void
 	onMore: () => void
 }) {
 	const { t } = useTranslation("preview")
-	const locale = sheetLocale.numFmt
-	const options: NumFmtOptions = locale === undefined ? { date1904 } : { date1904, locale }
+	const options = previewOptions(date1904, ods, sheetLocale.numFmt)
 	const items = numberItems(currencySymbol(sheetLocale))
 
 	return (
@@ -82,6 +84,7 @@ export function NumberFormatMenu({
 	numFmt,
 	sample,
 	date1904,
+	ods,
 	disabled,
 	onFormat,
 	onMore
@@ -89,6 +92,8 @@ export function NumberFormatMenu({
 	numFmt: string
 	sample: number | null
 	date1904: boolean
+	// An OpenDocument file, whose dates and negative times show as its grid shows them.
+	ods?: boolean
 	disabled: boolean
 	onFormat: (code: string) => void
 	onMore: () => void
@@ -127,6 +132,7 @@ export function NumberFormatMenu({
 					numFmt={numFmt}
 					sample={sample}
 					date1904={date1904}
+					ods={ods === true}
 					onFormat={onFormat}
 					onMore={onMore}
 				/>

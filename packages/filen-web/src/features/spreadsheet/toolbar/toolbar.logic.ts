@@ -10,6 +10,8 @@ import {
 	parseCellInput,
 	themeTints,
 	type NumFmtCategory,
+	type NumFmtLocale,
+	type NumFmtOptions,
 	type SheetBorderPreset,
 	type SheetBorderStyle,
 	type SheetColorInput,
@@ -86,14 +88,21 @@ export function activeFormat(style: SheetRenderStyle, base: SheetRenderStyle, nu
 	}
 }
 
+// The date base of a file's serials: an OpenDocument file's 1900 system counts from 1899-12-30, without a 1900-02-29.
+function dateBase(date1904: boolean, ods: boolean): boolean | "iso1900" {
+	return ods && !date1904 ? "iso1900" : date1904
+}
+
 // A cell's number from what editing it starts from, for the format previews: a number or a percentage in the session's
 // `locale`, a time alone, or a date as yyyy-mm-dd, with a time or not. Null for text, a formula or anything else.
-export function sampleOf(input: string, flags: number, date1904: boolean, locale?: SheetLocale): number | null {
+export function sampleOf(input: string, flags: number, date1904: boolean, locale?: SheetLocale, ods = false): number | null {
 	if ((flags & CellFlag.FORMULA) !== 0 || (flags & CellFlag.NUMBER) === 0) {
 		return null
 	}
 
-	const parsed = parseCellInput(input, locale)
+	const local = parseCellInput(input, locale)
+	// A locale's own reading takes 1899-12-31, day 1 of an OpenDocument file, for text.
+	const parsed = local.type === "value" && typeof local.value === "string" ? parseCellInput(input) : local
 
 	if (parsed.type !== "value") {
 		return null
@@ -108,9 +117,23 @@ export function sampleOf(input: string, flags: number, date1904: boolean, locale
 	}
 
 	const day = new Date(parsed.value).setUTCHours(0, 0, 0, 0)
-	const serial = dateSerial(parsed.value.getUTCFullYear(), parsed.value.getUTCMonth() + 1, parsed.value.getUTCDate(), date1904)
+	const serial = dateSerial(
+		parsed.value.getUTCFullYear(),
+		parsed.value.getUTCMonth() + 1,
+		parsed.value.getUTCDate(),
+		dateBase(date1904, ods)
+	)
 
 	return serial + (parsed.value.getTime() - day) / 86_400_000
+}
+
+// How the format previews show a number: in the file's date system and the regional format, as its grid does.
+export function previewOptions(date1904: boolean, ods: boolean, locale: NumFmtLocale | undefined): NumFmtOptions {
+	return {
+		date1904: dateBase(date1904, ods),
+		...(locale !== undefined && { locale }),
+		...(ods && { signedDates: true })
+	}
 }
 
 // --- Fonts ---

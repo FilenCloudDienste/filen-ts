@@ -255,9 +255,10 @@ function formatOptions(document: XlsxDocument): NumFmtOptions {
 	const locale = document.numFmtLocale
 
 	return {
-		date1904: document.date1904,
+		date1904: document.dateBase,
 		palette: document.styles.palette,
 		...(locale !== undefined && { locale }),
+		...(document.workbook.format === "ods" && { signedDates: true }),
 		...(document.workbook.localeFor !== undefined && { localeFor: document.workbook.localeFor, lcidSeparators: true })
 	}
 }
@@ -797,8 +798,8 @@ export const conditionalFormattingFeature = defineSheetFeature<XlsxDocument>({
 
 		if (engine) await loadEngine(context)
 
-		// Statistics over the rules' ranges, sliced (a worker host gives none: its own turns then); tiles built meanwhile
-		// leave those rules out and are sent again.
+		// Statistics over the rules' ranges, sliced (its own turns where the host gives none); tiles built meanwhile leave
+		// those rules out and are sent again.
 		formats.warming = true
 
 		let warmed: SheetRange[]

@@ -198,6 +198,8 @@ describe("spreadsheet toolbar", () => {
 	it("adds and takes decimal places from what a General cell shows", () => {
 		expect(decimalsPatch("General", "1.25", 1, ".")).toEqual({ numFmt: "0.000" })
 		expect(decimalsPatch("0.00", "1.25", -1, ".")).toEqual({ numFmt: "0.0" })
+		expect(decimalsPatch("General", "No. of units", 1, ".")).toEqual({ numFmt: "0.0" })
+		expect(decimalsPatch("General", "Preis, netto", 1, ",")).toEqual({ numFmt: "0.0" })
 		expect(decimalsPatch("m/d/yyyy", "1/2/2024", 1, ".")).toBeNull()
 	})
 
@@ -205,7 +207,12 @@ describe("spreadsheet toolbar", () => {
 		expect(sampleOf("1234.5", CellFlag.NUMBER, false)).toBe(1234.5)
 		expect(sampleOf("2023-03-15", CellFlag.NUMBER, false)).toBe(45000)
 		expect(sampleOf("2023-03-15T12:00:00", CellFlag.NUMBER, false)).toBe(45000.5)
+		// A date with its time as the session types it.
+		expect(sampleOf("2023-03-15 12:00", CellFlag.NUMBER, false)).toBe(45000.5)
 		expect(sampleOf("1900-01-01", CellFlag.NUMBER, false)).toBe(1)
+		// OpenDocument counts from 1899-12-30, without a 1900-02-29.
+		expect(sampleOf("1900-01-01", CellFlag.NUMBER, false, undefined, true)).toBe(2)
+		expect(sampleOf("1899-12-30 08:30", CellFlag.NUMBER, false, undefined, true)).toBeCloseTo(8.5 / 24, 12)
 		expect(sampleOf("2023-03-15", CellFlag.NUMBER, true)).toBe(45000 - 1462)
 		expect(sampleOf("=A1", CellFlag.NUMBER | CellFlag.FORMULA, false)).toBeNull()
 		expect(sampleOf("hello", 0, false)).toBeNull()
@@ -222,6 +229,7 @@ describe("spreadsheet toolbar", () => {
 		expect(sampleOf("12:30", CellFlag.NUMBER, true)).toBe(12.5 / 24)
 		expect(sampleOf("2023-03-15 12:00", CellFlag.NUMBER, false, german)).toBe(45000.5)
 		expect(sampleOf("1904-01-01", CellFlag.NUMBER, true)).toBe(0)
+		expect(sampleOf("1899-12-31", CellFlag.NUMBER, false, german, true)).toBe(1)
 	})
 })
 

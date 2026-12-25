@@ -1,5 +1,6 @@
 import type { OdfElement } from "../../odf/tree"
 import type { OdfDataStyle, OdfStyleSheet, StyleScope } from "../../odf/styles"
+import { signAfter, signBefore } from "../../sheet/numfmt/format"
 import { DEFAULT_PALETTE } from "../../sheet/style/palette"
 import { lcidTag, odsLocale } from "./locale"
 
@@ -333,7 +334,26 @@ function textSection(code: string): string {
 	return code.includes("@") ? code : `${code}@`
 }
 
+// What a style shows besides its value.
+const BESIDE_NUMBER: ReadonlySet<string> = new Set([
+	"number:text",
+	"loext:text",
+	"number:currency-symbol",
+	"number:fill-character",
+	"loext:fill-character"
+])
+
 const CONDITION = /^value\(\)\s*(>=|<=|!=|<>|>|<|=)\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/
+
+// Whether a style writes a sign of its own for negatives: one before its number (signBefore), or one alone after it (signAfter).
+function writesSign(style: OdfDataStyle): boolean {
+	const shows = (part: OdfDataStyle["parts"][number]): boolean => !BESIDE_NUMBER.has(part.name)
+	const first = Math.max(0, style.parts.findIndex(shows))
+	const texts = (parts: OdfDataStyle["parts"]): string =>
+		parts.map(part => (part.name.endsWith(":fill-character") ? "" : part.text)).join("")
+
+	return signBefore(texts(style.parts.slice(0, first))) || signAfter(texts(style.parts.slice(style.parts.findLastIndex(shows) + 1)))
+}
 
 // The style with its style:map conditions (§16.3) as the sections of one code: Excel's default sections where the
 // conditions are theirs (>= 0; > 0 and < 0), bracketed conditions otherwise (two at most).
@@ -369,7 +389,12 @@ export function dataStyleCode(sheet: OdfStyleSheet, style: OdfDataStyle, scope: 
 		})
 	}
 
-	const zeroBased = conditions.length > 0 && conditions.every(entry => Number(entry.value) === 0 && entry.operator !== "<>")
+	const has = (...operators: string[]): boolean => conditions.some(entry => operators.includes(entry.operator))
+	// In Excel's default sections a negative shows no "-" but its section's own. A main style that takes the negatives
+	// beside a condition = 0 needs the formatter's, so the condition stays one, unless only negatives are left to the
+	// main style (> 0 and = 0) and it writes their sign.
+	const unsigned = style.kind !== "text" && !has("<", "<=") && has("=") && !(has(">", ">=") && writesSign(style))
+	const zeroBased = conditions.length > 0 && !unsigned && conditions.every(entry => Number(entry.value) === 0 && entry.operator !== "<>")
 	const find = (...operators: string[]): string | undefined => {
 		for (const operator of operators) {
 			const found = conditions.find(entry => entry.operator === operator)
