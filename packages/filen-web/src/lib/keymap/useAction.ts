@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type DependencyList, type RefCallback, type RefObject } from "react"
 import { useHotkeys, type HotkeyCallback, type Options } from "react-hotkeys-hook"
 import { comboFor, isRecordingCombo, useComboFor } from "@/lib/keymap/registry"
-import { isImeKeydown, typedWithAltGraph, type ChordEvent } from "@filen/shared/keymap"
+import { isImeKeydown, matchesCombo, typedWithAltGraph, withNumpadCodes, type ChordEvent } from "@filen/shared/keymap"
 import { useMenuAction } from "@/lib/keymap/desktopMenu"
 import { isAnyOverlayOpen } from "@/lib/keymap/dialogGuard"
 import { isMacPlatform } from "@/lib/keymap/kbd.logic"
@@ -86,6 +86,12 @@ const DEFAULT_OPTIONS: Options = {
 	preventDefault: producesTextInput
 }
 
+// react-hotkeys-hook cannot tell the numpad's keys while Num Lock is off from their digits, and is given both
+// (withNumpadCodes): whether the one pressed is not `combo`'s.
+function isOtherNumpadKey(event: KeyboardEvent, combo: string): boolean {
+	return /^(?:Digit|Numpad)/u.test(event.code) && !matchesCombo(event, combo, IS_MAC)
+}
+
 // Thin wrapper around react-hotkeys-hook's `useHotkeys` (v5.3.3 — verified against the installed
 // package's own compiled source and README) that resolves the combo through the registry instead
 // of a literal string, so every keyboard-controllable action goes through one path and stays
@@ -132,7 +138,10 @@ export function useAction(id: string, handler: HotkeyCallback, options?: Options
 	// No dependency array: with one, react-hotkeys-hook memoises the handler on it and a stale closure runs from the key
 	// while the menu runs the fresh one. Without it the library calls the latest handler; a combo change re-subscribes
 	// through the key string. `_deps` is accepted and ignored until the call sites drop it.
-	const hotkeyRef = useHotkeys<HTMLElement>(combo, handler, merged)
+	const hotkeyRef = useHotkeys<HTMLElement>(withNumpadCodes(combo, IS_MAC), handler, {
+		...merged,
+		ignoreEventWhen: event => isOtherNumpadKey(event, combo) || merged.ignoreEventWhen?.(event) === true
+	})
 
 	const scopedTo = useLiveAction(id, handler, merged)
 	// One callback for the hook's life, as the library's own ref is: a new one per render would detach and reattach

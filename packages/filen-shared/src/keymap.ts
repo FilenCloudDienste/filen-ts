@@ -3,10 +3,12 @@
 //
 // Syntax is react-hotkeys-hook's: alternatives joined by ",", a chord's modifiers and its one key joined by "+".
 // A key is a PHYSICAL key token: KeyboardEvent.code lowercased with "key", "digit" or "numpad" removed ("a", "1",
-// "bracketleft", "equal", "space", "add"), exactly what react-hotkeys-hook matches and its recorder stores. Every
-// matcher compares an event's code, so a binding fires on the same key wherever it is matched, whatever the layout,
-// and AltGr never fires a chord off a Mac. Labels name the character the user's layout prints on that key where the
-// browser can say (Keyboard.getLayoutMap), the US one otherwise.
+// "bracketleft", "equal", "space", "add"), exactly what react-hotkeys-hook matches. Every matcher here and the web
+// app's recorder read an event's code (a numpad key's navigation key while Num Lock is off: tokenOfEvent), and the web
+// app holds react-hotkeys-hook to the same (withNumpadCodes), so a binding fires on the same key wherever it is matched,
+// whatever the layout, and AltGr never fires a chord off a Mac.
+// Labels name the character the user's layout prints on that key where the browser can say (Keyboard.getLayoutMap),
+// the US one otherwise.
 //
 // Characters and react-hotkeys-hook's aliases ("=", "[", "esc", "left", "plus") parse as the token of the US key
 // that types them, so older combos and stored overrides keep working; normalizeCombo rewrites them. A "," or "+"
@@ -162,6 +164,33 @@ export function tokenOfCode(code: string): string {
 	return token
 }
 
+// What the numpad's digits and decimal point are while Num Lock is off (and, on Windows, with Shift while it is on), by
+// KeyboardEvent.key, with the token of the code they keep.
+const NUMPAD_NAVIGATION: ReadonlyMap<string, string> = new Map([
+	["ArrowUp", "8"],
+	["ArrowDown", "2"],
+	["ArrowLeft", "4"],
+	["ArrowRight", "6"],
+	["Home", "7"],
+	["End", "1"],
+	["PageUp", "9"],
+	["PageDown", "3"],
+	["Insert", "0"],
+	["Delete", "decimal"],
+	["Clear", "5"]
+])
+const NUMPAD_CODE_OF_NAVIGATION: ReadonlyMap<string, string> = new Map(
+	[...NUMPAD_NAVIGATION].map(([key, token]) => [key.toLowerCase(), token])
+)
+
+// The key a keydown is: its code's token, but a numpad key's navigation key where it is one, so Ctrl with the numpad's
+// Down is Ctrl+Down, not Ctrl+2. Not with Alt alone: Windows types characters by their code on the numpad with it.
+export function tokenOfEvent(event: Pick<ChordEvent, "code" | "key" | "ctrlKey" | "altKey">): string {
+	const navigates = NUMPAD_NAVIGATION.has(event.key) && event.code.startsWith("Numpad") && (event.ctrlKey || !event.altKey)
+
+	return tokenOfCode(navigates ? event.key : event.code)
+}
+
 // A key as a canonical token: lowercased, aliases resolved.
 export function canonicalKey(key: string): string {
 	const lower = key.toLowerCase()
@@ -306,10 +335,10 @@ export function typedWithAltGraph(event: Pick<ChordEvent, "key" | "getModifierSt
 	return !mac && event.getModifierState?.("AltGraph") === true && event.key.length === 1 && !/^[a-z0-9]$/iu.test(event.key)
 }
 
-// Whether `event` is `chord`: its key by code, the modifiers exactly (Mod is Cmd on a Mac, Ctrl elsewhere).
+// Whether `event` is `chord`: its key by tokenOfEvent, the modifiers exactly (Mod is Cmd on a Mac, Ctrl elsewhere).
 export function matchesChord(event: ChordEvent, chord: Chord, mac: boolean): boolean {
 	return (
-		tokenOfCode(event.code) === chord.key &&
+		tokenOfEvent(event) === chord.key &&
 		event.ctrlKey === (chord.ctrl || (chord.mod && !mac)) &&
 		event.metaKey === (chord.meta || (chord.mod && mac)) &&
 		event.shiftKey === chord.shift &&
@@ -323,6 +352,22 @@ export function matchesCombo(event: ChordEvent, combo: string, mac: boolean): bo
 	for (const chord of parseCombo(combo)) if (matchesChord(event, chord, mac)) return true
 
 	return false
+}
+
+// A combo for a matcher that reads codes alone (react-hotkeys-hook): each navigation key joined by the numpad key that is
+// it while Num Lock is off. That key's digit then matches too, so the caller must still ask matchesCombo about the
+// combo itself. A chord the combo has already is not added: the matcher would run the action once for each.
+export function withNumpadCodes(combo: string, mac: boolean): string {
+	let out = combo
+
+	for (const chord of parseCombo(combo)) {
+		const key = NUMPAD_CODE_OF_NAVIGATION.get(chord.key)
+		const numpad = key === undefined ? undefined : formatChord({ ...chord, key })
+
+		if (numpad !== undefined && !combosOverlap(numpad, out, mac)) out += `,${numpad}`
+	}
+
+	return out
 }
 
 // The keystroke a chord is on one platform: two chords with the same identity fire on the same keypress

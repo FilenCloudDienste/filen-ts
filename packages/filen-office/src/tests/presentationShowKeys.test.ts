@@ -152,6 +152,19 @@ describe("show keys", () => {
 		expect(keys.onKeyDown(key("KeyQ"))).toBe(false)
 	})
 
+	it("steps on the numpad's arrow and paging keys while Num Lock is off, instead of typing a slide number", () => {
+		const controller = spyController()
+		const keys = createShowKeys({ controller: () => controller, apple: false, bindings: DEFAULT_SHOW_BINDINGS })
+
+		keys.onKeyDown(key("Numpad3", { key: "PageDown" }))
+		keys.onKeyDown(key("Numpad4", { key: "ArrowLeft" }))
+		expect(keys.typed).toBe("")
+		expect(controller.calls).toEqual(["next", "prev"])
+		keys.onKeyDown(key("Numpad3", { key: "3" }))
+		keys.onKeyDown(key("NumpadEnter", { key: "Enter" }))
+		expect(controller.calls).toEqual(["next", "prev", "goto 2"])
+	})
+
 	it("Home and End use the controller's first and last when it has them", () => {
 		const calls: string[] = []
 		const controller = { ...spyController(), first: () => calls.push("first"), last: () => calls.push("last") }

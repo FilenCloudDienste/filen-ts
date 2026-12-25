@@ -115,6 +115,39 @@ describe("the recorded chord", () => {
 		expect(comboFor("app.openTransfers")).toBe("f8")
 	})
 
+	it("names a numpad key by what it does while Num Lock is off, and fires on that key again", async () => {
+		const handler = vi.fn()
+		const numpad = { key: "PageDown", code: "Numpad3", ctrlKey: true, shiftKey: true }
+
+		function PageAction() {
+			useAction("app.openTransfers", handler)
+
+			return null
+		}
+
+		render(<PageAction />)
+		await openList("transfers")
+		await activate("app.openTransfers", /^Add shortcut/)
+
+		down(numpad)
+		await settle()
+
+		expect(comboFor("app.openTransfers")).toBe("mod+shift+pagedown")
+		expect(handler).not.toHaveBeenCalled()
+
+		up(numpad)
+		down(numpad, document.body)
+		expect(handler).toHaveBeenCalledOnce()
+
+		down({ ...numpad, code: "PageDown" }, document.body)
+		expect(handler).toHaveBeenCalledTimes(2)
+
+		// The digit on the same key, which the library cannot tell apart.
+		down({ ...numpad, key: "3" }, document.body)
+		down({ ...numpad, key: "#", code: "Digit3" }, document.body)
+		expect(handler).toHaveBeenCalledTimes(2)
+	})
+
 	it("leaves out a modifier whose release never reached the page", async () => {
 		await openList("transfers")
 		await activate("app.openTransfers", /^Add shortcut/)

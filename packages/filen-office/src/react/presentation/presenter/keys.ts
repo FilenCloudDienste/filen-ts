@@ -1,4 +1,4 @@
-import { matchesChord, parseCombo, type Chord, type ChordEvent } from "@filen/shared/keymap"
+import { matchesChord, parseCombo, tokenOfEvent, type Chord, type ChordEvent } from "@filen/shared/keymap"
 import type { ShowController } from "../show/controller"
 import type { InkStore } from "../ink/store"
 import type { PointerChange } from "../show/pointer"
@@ -149,7 +149,7 @@ export interface ShowKeys {
 	readonly typed: string
 }
 
-const DIGIT = /^(?:Digit|Numpad)([0-9])$/u
+const DIGIT = /^[0-9]$/u
 
 // The controller's first() or last() (the running sequence's ends), where the player has them; whether it did.
 function callOptional(controller: ShowController | undefined, name: "first" | "last"): boolean {
@@ -236,10 +236,10 @@ export function createShowKeys(options: ShowKeysOptions): ShowKeys {
 		},
 		onKeyDown: event => {
 			const modified = event.ctrlKey || event.metaKey || event.altKey
-			const digit = modified ? undefined : DIGIT.exec(event.code)?.[1]
+			const token = tokenOfEvent(event)
 
-			if (digit !== undefined) {
-				typed = (typed + digit).slice(-6)
+			if (!modified && DIGIT.test(token)) {
+				typed = (typed + token).slice(-6)
 				event.preventDefault()
 				event.stopPropagation()
 

@@ -232,6 +232,25 @@ describe("the sheet shortcut table", () => {
 		expect(press({ key: "@", code: "Digit2", ctrl: true, alt: true, altGraph: true }, false)).toBeNull()
 	})
 
+	it("reads the numpad by its arrow and paging keys while Num Lock is off, by its digits while it is on", () => {
+		for (const [code, key] of [
+			["Numpad0", "Insert"],
+			["Numpad1", "End"],
+			["Numpad2", "ArrowDown"],
+			["Numpad4", "ArrowLeft"],
+			["Numpad5", "Clear"]
+		] as const) {
+			expect(press({ key, code, ctrl: true }, false), code).toBeNull()
+		}
+
+		expect(press({ key: "PageUp", code: "Numpad9", ctrl: true }, false)).toBe("previousSheet")
+		expect(press({ key: "PageDown", code: "Numpad3", ctrl: true }, false)).toBe("nextSheet")
+		expect(press({ key: "0", code: "Numpad0", ctrl: true }, false)).toBe("hideColumns")
+		expect(press({ key: "2", code: "Numpad2", ctrl: true }, false)).toBe("bold")
+		// Alt with the numpad types a character by its code on Windows.
+		expect(press({ key: "ArrowDown", code: "Numpad2", alt: true }, false)).toBeNull()
+	})
+
 	it("ships the ribbon's commands without keys", () => {
 		for (const action of ["wrap", "mergeCenter", "freezePanes", "sortAscending", "renameSheet", "exportPdf"] as const) {
 			const entry = SHEET_SHORTCUTS.find(candidate => candidate.action === action)

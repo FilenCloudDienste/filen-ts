@@ -65,6 +65,19 @@ describe("docxKeyFor across layouts", () => {
 	})
 })
 
+describe("the numpad", () => {
+	it("is its arrow and paging keys while Num Lock is off, its digits while it is on", () => {
+		const bindings = { ...docxKeyBindings(false, true), "insert.symbol": "mod+arrowdown" }
+
+		expect(commandForKey(key("2", "Numpad2", { ctrlKey: true }), false, true)?.type).toBe("paragraph.lineSpacing")
+		expect(commandForKey(key("ArrowDown", "Numpad2", { ctrlKey: true }), false, true)).toBeUndefined()
+		expect(docxKeyFor(key("ArrowDown", "Numpad2", { ctrlKey: true }), bindings, false)).toEqual(
+			docxKeyFor(key("ArrowDown", "ArrowDown", { ctrlKey: true }), bindings, false)
+		)
+		expect(docxKeyFor(key("ArrowDown", "Numpad2", { ctrlKey: true }), bindings, false)).toBeDefined()
+	})
+})
+
 describe("the app's keys", () => {
 	it("opens Word's Find, Go To and Replace off Apple platforms", () => {
 		expect(appKeyFor(key("f", "KeyF", { ctrlKey: true }), false)).toBe("find")

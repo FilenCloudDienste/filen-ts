@@ -1,4 +1,4 @@
-import { matchesChord, parseCombo, tokenOfCode, type Chord, type ChordEvent } from "@filen/shared/keymap"
+import { matchesChord, parseCombo, tokenOfEvent, type Chord, type ChordEvent } from "@filen/shared/keymap"
 
 // The grid's keyboard shortcuts, from Excel's "Keyboard shortcuts in Excel" (support.microsoft.com), with the keys
 // Excel for Mac uses. Moves within the grid (arrows, Home, End, Page Up and Down, Tab and Enter, with Shift and
@@ -368,7 +368,7 @@ function lookup(mac: boolean, bindings: SheetKeyBindings | undefined): Lookup {
 
 // The shortcut a key press is, or null: the first in the table whose keys it is.
 export function shortcutOf(event: ShortcutKey, mac: boolean, bindings?: SheetKeyBindings): SheetShortcut | null {
-	const candidates = lookup(mac, bindings).get(tokenOfCode(event.code))
+	const candidates = lookup(mac, bindings).get(tokenOfEvent(event))
 
 	if (candidates === undefined) return null
 

@@ -1,4 +1,4 @@
-import { canonicalKey, formatChord, isImeKeydown, tokenOfCode, typedWithAltGraph } from "@filen/shared/keymap"
+import { canonicalKey, formatChord, isImeKeydown, tokenOfEvent, typedWithAltGraph } from "@filen/shared/keymap"
 
 const MODIFIERS = new Set<string>(["shift", "alt", "ctrl", "control", "meta", "mod"])
 
@@ -57,7 +57,7 @@ function chordOfKeydown(event: KeyboardEvent, isMac: boolean): string | null {
 		...(event.ctrlKey ? ["ctrl"] : []),
 		...(event.altKey ? ["alt"] : []),
 		...(event.shiftKey ? ["shift"] : []),
-		tokenOfCode(event.code)
+		tokenOfEvent(event)
 	]
 
 	return normalizeRecordedCombo(pressed, isMac)

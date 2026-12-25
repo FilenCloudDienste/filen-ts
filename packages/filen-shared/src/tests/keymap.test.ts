@@ -11,7 +11,9 @@ import {
 	normalizeCombo,
 	parseCombo,
 	tokenOfCode,
+	tokenOfEvent,
 	UNBOUND_COMBO,
+	withNumpadCodes,
 	withoutCharacterChords,
 	type ChordEvent,
 	type KeyboardLayout
@@ -61,6 +63,48 @@ describe("tokenOfCode", () => {
 		expect(tokenOfCode("ShiftLeft")).toBe("shift")
 		expect(tokenOfCode("ControlRight")).toBe("ctrl")
 		expect(tokenOfCode("F5")).toBe("f5")
+	})
+})
+
+describe("tokenOfEvent", () => {
+	it("names a numpad key by what it does while Num Lock is off", () => {
+		expect(tokenOfEvent(press("Numpad2", "ArrowDown"))).toBe("arrowdown")
+		expect(tokenOfEvent(press("Numpad9", "PageUp", { ctrlKey: true }))).toBe("pageup")
+		expect(tokenOfEvent(press("Numpad0", "Insert", { ctrlKey: true }))).toBe("insert")
+		expect(tokenOfEvent(press("Numpad5", "Clear"))).toBe("clear")
+		expect(tokenOfEvent(press("NumpadDecimal", "Delete"))).toBe("delete")
+	})
+
+	it("is the code's token for every other key", () => {
+		expect(tokenOfEvent(press("Numpad2", "2"))).toBe("2")
+		expect(tokenOfEvent(press("NumpadDecimal", ","))).toBe("decimal")
+		expect(tokenOfEvent(press("NumpadEnter", "Enter"))).toBe("enter")
+		expect(tokenOfEvent(press("ArrowDown", "ArrowDown"))).toBe("arrowdown")
+		expect(tokenOfEvent(press("KeyY", "z"))).toBe("y")
+		for (const key of ["Dead", "Process", "Unidentified", ""]) expect(tokenOfEvent(press("Numpad2", key)), key).toBe("2")
+	})
+
+	it("leaves Alt with a numpad key to Windows' Alt codes", () => {
+		expect(tokenOfEvent(press("Numpad2", "ArrowDown", { altKey: true }))).toBe("2")
+		expect(tokenOfEvent(press("Numpad3", "PageDown", { ctrlKey: true, altKey: true }))).toBe("pagedown")
+	})
+})
+
+describe("withNumpadCodes", () => {
+	it("adds the numpad key of each navigation key", () => {
+		expect(withNumpadCodes("mod+shift+pagedown", false)).toBe("mod+shift+pagedown,mod+shift+3")
+		expect(withNumpadCodes("delete,backspace", false)).toBe("delete,backspace,decimal")
+		expect(withNumpadCodes("home,end", false)).toBe("home,end,7,1")
+	})
+
+	it("adds no chord the combo has already, which would run the action twice", () => {
+		expect(withNumpadCodes("mod+pagedown,mod+3", false)).toBe("mod+pagedown,mod+3")
+		expect(withNumpadCodes("mod+pagedown,ctrl+3", false)).toBe("mod+pagedown,ctrl+3")
+		expect(withNumpadCodes("mod+pagedown,ctrl+3", true)).toBe("mod+pagedown,ctrl+3,mod+3")
+	})
+
+	it("leaves every other combo as it is", () => {
+		for (const combo of ["mod+k", "a,=", "shift", "g>d", UNBOUND_COMBO, ""]) expect(withNumpadCodes(combo, false), combo).toBe(combo)
 	})
 })
 
@@ -134,6 +178,14 @@ describe("matchesCombo", () => {
 		expect(matchesCombo(press("NumpadAdd", "+", { ctrlKey: true }), "mod+add", false)).toBe(true)
 		expect(matchesCombo(press("Numpad0", "0", { ctrlKey: true }), "mod+0", false)).toBe(true)
 		expect(matchesCombo(press("NumpadEnter", "Enter"), "enter", false)).toBe(true)
+	})
+
+	it("reads the numpad's arrow and paging keys as those keys, not as digits", () => {
+		const down = press("Numpad2", "ArrowDown", { ctrlKey: true })
+
+		expect(matchesCombo(down, "mod+2", false)).toBe(false)
+		expect(matchesCombo(down, "mod+arrowdown", false)).toBe(true)
+		expect(matchesCombo(press("Numpad2", "2", { ctrlKey: true }), "mod+2", false)).toBe(true)
 	})
 
 	it("fires on the same physical key on any layout", () => {

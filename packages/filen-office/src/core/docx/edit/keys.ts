@@ -1,4 +1,4 @@
-import { formatChord, matchesChord, normalizeCombo, parseCombo, tokenOfCode, type Chord, type ChordEvent } from "@filen/shared/keymap"
+import { formatChord, matchesChord, normalizeCombo, parseCombo, tokenOfEvent, type Chord, type ChordEvent } from "@filen/shared/keymap"
 import {
 	DOCX_EDITOR_COMMANDS,
 	DOCX_PARAGRAPH_STYLE_MENU,
@@ -246,7 +246,7 @@ function chordsOf(bindings: DocxKeyBindings): IndexedChords {
 
 // What `event` runs under `bindings`, if anything.
 export function docxKeyFor(event: KeyLike, bindings: DocxKeyBindings, apple: boolean): DocxKeyRun | undefined {
-	const candidates = chordsOf(bindings).get(tokenOfCode(event.code))
+	const candidates = chordsOf(bindings).get(tokenOfEvent(event))
 
 	if (candidates === undefined) return undefined
 
