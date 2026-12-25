@@ -21,6 +21,9 @@ export interface ScaleRequest {
 	readonly maxIntervals: number
 	// Percent-stacked data: the range is 0..1 (or -1..1) unless given.
 	readonly percent: boolean
+	// The smallest value above 0 (Infinity without one): a logarithmic axis whose data reaches 0 or below starts at 1,
+	// or at this value when it is smaller.
+	readonly dataPositiveMin?: number
 }
 
 function niceStep(span: number, intervals: number): number {
@@ -40,7 +43,8 @@ function roundTo(value: number, step: number): number {
 	// Snaps away float noise (0.30000000000000004) relative to the step.
 	const digits = Math.max(0, -Math.floor(Math.log10(step)) + 2)
 
-	return Number(value.toFixed(Math.min(20, digits)))
+	// toFixed takes at most 100 digits; smaller steps keep the noise.
+	return digits > 100 ? value : Number(value.toFixed(digits))
 }
 
 export function computeScale(request: ScaleRequest): Scale {
@@ -87,7 +91,7 @@ export function computeScale(request: ScaleRequest): Scale {
 
 function logScale(request: ScaleRequest): Scale {
 	const base = request.logBase
-	const positiveMin = request.dataMin > 0 ? request.dataMin : 1
+	const positiveMin = request.dataMin > 0 ? request.dataMin : Math.min(1, request.dataPositiveMin ?? 1)
 	const positiveMax = request.dataMax > 0 ? request.dataMax : base
 	const min =
 		request.min !== undefined && request.min > 0 ? request.min : base ** Math.floor(Math.log(positiveMin) / Math.log(base) + 1e-9)
@@ -111,6 +115,9 @@ export function scaleFraction(scale: Scale, value: number): number {
 	return (value - scale.min) / (scale.max - scale.min)
 }
 
+// How far, in steps, a whole number of steps may fall short: computeScale rounds each bound to a hundredth of a step.
+const STEP_TOLERANCE = 0.011
+
 // Major tick values from min to max.
 export function scaleTicks(scale: Scale): number[] {
 	const out: number[] = []
@@ -121,11 +128,26 @@ export function scaleTicks(scale: Scale): number[] {
 		return out
 	}
 
-	const count = Math.min(1000, Math.round((scale.max - scale.min) / scale.major))
+	const count = Math.min(1000, Math.floor((scale.max - scale.min) / scale.major + STEP_TOLERANCE))
 
 	for (let k = 0; k <= count; k++) out.push(roundTo(scale.min + k * scale.major, scale.major))
 
 	return out
+}
+
+// Edges of the value bands between major ticks: the ticks, and the next one where the last is below max, so that the
+// bands cover the whole axis.
+export function scaleBandEdges(scale: Scale): number[] {
+	const edges = scaleTicks(scale)
+	const last = edges.at(-1) ?? scale.min
+
+	if (scale.logBase > 1) {
+		if (last < scale.max * (1 - 1e-9)) edges.push(last * scale.major)
+	} else if (scale.max - last > scale.major * STEP_TOLERANCE) {
+		edges.push(roundTo(last + scale.major, scale.major))
+	}
+
+	return edges
 }
 
 // Minor ticks one axis draws at most: beyond this they would merge into a band anyway.
