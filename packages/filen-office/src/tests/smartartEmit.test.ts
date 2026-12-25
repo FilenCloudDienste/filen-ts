@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest"
-import { DrawingList, ItemKind } from "../core/drawingml/displayList"
+import { DrawingList, ItemKind, rgbaHex } from "../core/drawingml/displayList"
 import { drawingTheme } from "../core/drawingml/color"
+import { drawingDataOf } from "../core/drawingml/data"
 import { D, drawingReader } from "../core/drawingml/reader"
 import { convertSmartArt } from "../core/drawingml/smartart"
 import { emitDiagram } from "../core/smartart/emit"
+import { smartArtStyleDef } from "../core/smartart/gallery/defs"
 import { layoutDiagram } from "../core/smartart/interp"
 import { encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
 import { A, DGM, MM, data, definition, layout, measurer, model } from "./smartartFixtures"
@@ -263,5 +265,194 @@ describe("SmartArt drawing", () => {
 		expect(shapes[0]?.props?.geometry).toEqual({ kind: "preset", preset: "roundRect", guides: [{ name: "adj", formula: "val 10000" }] })
 		expect(shapes[1]?.props?.fill).toEqual({ kind: "solid", color: { kind: "scheme", slot: "accent2" } })
 		expect(shapes[1]?.text?.paragraphs[0]?.runs[0]).toMatchObject({ kind: "r", text: "Beta", rPr: { sz: 2000 } })
+	})
+
+	describe("own shape properties", () => {
+		const OWN_ROW = ROW.replace(
+			"</dgm:forEach>",
+			'<dgm:layoutNode name="accent" styleLbl="node1"><dgm:alg type="sp"/><dgm:shape type="ellipse"/><dgm:presOf/></dgm:layoutNode></dgm:forEach>'
+		)
+		// The drawing's shapes by name, laid out with a dgm:spPr on the points named.
+		const drawn = (
+			dataXml: string,
+			layoutXml: string,
+			props: Readonly<Record<string, string>>,
+			w = 80 * MM
+		): { shapes: string[]; pictures: ReturnType<typeof emitDiagram>["pictures"] } => {
+			const documents = new Map(
+				Object.entries(props).map(([id, inner]) => [
+					id,
+					parseXml(
+						encodeUtf8(
+							`<dgm:spPr xmlns:dgm="${DGM}" xmlns:a="${A}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${inner}</dgm:spPr>`
+						)
+					)
+				])
+			)
+			const laid = layoutDiagram(model(dataXml), definition(layoutXml), undefined, COLORS, { x: 0, y: 0, w, h: 20 * MM }, measurer)
+			const out = emitDiagram(laid, {
+				shapeProps: point => {
+					const document = documents.get(point.id)
+
+					return document === undefined ? undefined : { reader: drawingReader(document), node: document.documentElement() }
+				}
+			})
+
+			return { shapes: out.drawingXml.match(/<dsp:sp modelId=.*?<\/dsp:sp>/gu) ?? [], pictures: out.pictures }
+		}
+		const cyan = '<a:solidFill><a:srgbClr val="00ADDA"/></a:solidFill>'
+		const red = '<a:solidFill><a:srgbClr val="D24837"/></a:solidFill>'
+		const accent = (n: number): string => `<a:solidFill><a:schemeClr val="accent${String(n)}"/></a:solidFill>`
+		const light = '<a:solidFill><a:schemeClr val="lt1"/></a:solidFill>'
+		const pres = data(NODES, [{ id: "pa", type: "pres", prSet: 'presName="box" presAssocID="a"' }])
+
+		it("draws the fill and line of the point a shape presents, and the style's on a shape presenting nothing", () => {
+			const { shapes } = drawn(data(NODES), OWN_ROW, { a: `${cyan}<a:ln w="12700">${red}</a:ln>` })
+			const [box = "", ellipse = "", second = ""] = shapes
+
+			expect(shapes).toHaveLength(4)
+			expect(box).toContain(`</a:prstGeom>${cyan}<a:ln w="12700">${red}</a:ln></dsp:spPr>`)
+			expect(ellipse).toContain('prst="ellipse"')
+			expect(ellipse).not.toMatch(/00ADDA|D24837/u)
+			expect(second).toContain('prst="roundRect"')
+			expect(second).not.toMatch(/00ADDA|D24837/u)
+		})
+
+		it("takes the presentation point's own properties before the presented point's, each on its own", () => {
+			const { shapes } = drawn(pres, ROW, { pa: cyan, a: `${red}<a:ln>${red}</a:ln>` })
+
+			expect(shapes[0]).toContain(`</a:prstGeom>${cyan}<a:ln>${red}</a:ln>`)
+		})
+
+		it("keeps the style's colour on an own line that sets only its width or dash", () => {
+			const { shapes } = drawn(data(NODES), ROW, { a: '<a:ln w="57150"><a:prstDash val="dash"/></a:ln>', b: "<a:ln/>" })
+
+			expect(shapes[0]).toContain(`${accent(1)}<a:ln w="57150">${light}<a:prstDash val="dash"/></a:ln>`)
+			expect(shapes[1]).toContain(`${accent(2)}<a:ln>${light}</a:ln>`)
+		})
+
+		it("draws a presented point's picture fill without counting its shape's placeholder as filled", () => {
+			const blip = '<a:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>'
+			const placeholder = ROW.replace('type="roundRect"', 'type="roundRect" blipPhldr="1"')
+			const own = drawn(pres, placeholder, { pa: blip })
+			const presented = drawn(pres, placeholder, { a: blip })
+
+			expect(own.shapes[0]).toContain(blip)
+			expect(presented.shapes[0]).toContain(blip)
+			expect(own.pictures.map(picture => picture.filled)).toEqual([true, false])
+			expect(presented.pictures.map(picture => picture.filled)).toEqual([false, false])
+		})
+
+		it("gives a one-dimensional connector its point's line only, with the connector's ends unless it has its own", () => {
+			const connected = layout(`<dgm:alg type="lin"/><dgm:constrLst>
+				<dgm:constr type="w" for="ch" forName="box" val="40"/><dgm:constr type="h" for="ch" forName="box" val="20"/><dgm:constr type="w" for="ch" forName="link" val="20"/></dgm:constrLst>
+				<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="box"><dgm:alg type="tx"/><dgm:shape type="rect"/><dgm:presOf axis="self"/></dgm:layoutNode>
+				<dgm:forEach axis="followSib" ptType="sibTrans" cnt="1"><dgm:layoutNode name="link"><dgm:alg type="conn"><dgm:param type="dim" val="1D"/></dgm:alg>
+				<dgm:shape type="conn"/><dgm:presOf axis="self"/></dgm:layoutNode></dgm:forEach></dgm:forEach>`)
+			const link = (inner: string): string =>
+				drawn(data(NODES), connected, { as: inner }, 100 * MM).shapes.find(shape => shape.includes("<a:custGeom>")) ?? ""
+
+			expect(link(`${cyan}<a:ln w="25400">${red}</a:ln>`)).toContain(
+				`</a:custGeom><a:noFill/><a:ln w="25400">${red}<a:tailEnd type="arrow"/></a:ln>`
+			)
+			expect(link(`<a:ln>${red}<a:headEnd type="oval"/><a:tailEnd type="none"/></a:ln>`)).toContain(
+				`<a:ln>${red}<a:headEnd type="oval"/><a:tailEnd type="none"/></a:ln>`
+			)
+		})
+	})
+
+	it("draws a gallery style's theme fill in the node's colour, and no outline where the style has none", () => {
+		const gradient = (first: string, last: string): string =>
+			`<a:gradFill><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr">${first}</a:schemeClr></a:gs><a:gs pos="100000"><a:schemeClr val="phClr">${last}</a:schemeClr></a:gs></a:gsLst><a:lin ang="5400000"/></a:gradFill>`
+		const line = '<a:ln w="12700"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>'
+		const theme = drawingTheme(
+			parseXml(
+				encodeUtf8(`<a:theme xmlns:a="${A}"><a:themeElements><a:fmtScheme name="t">
+				<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill>${gradient('<a:tint val="50000"/>', "")}${gradient("", '<a:shade val="50000"/>')}</a:fillStyleLst>
+				<a:lnStyleLst>${line.repeat(3)}</a:lnStyleLst><a:effectStyleLst/><a:bgFillStyleLst/></a:fmtScheme></a:themeElements></a:theme>`)
+			),
+			slot => (slot === "accent1" ? "FF0000" : slot === "lt1" ? "FFFFFF" : undefined)
+		)
+		const paints = (style: string): string[] => {
+			const laid = layoutDiagram(
+				model(data([{ id: "a", text: "Alpha" }])),
+				definition(ROW),
+				parseXml(encodeUtf8(smartArtStyleDef(`urn:filen:smartart:style:${style}`) ?? "")),
+				COLORS,
+				{ x: 0, y: 0, w: 40 * MM, h: 20 * MM },
+				measurer
+			)
+			const list = new DrawingList()
+
+			convertSmartArt(
+				{ list, theme, images: () => undefined, effects: false },
+				parseXml(encodeUtf8(emitDiagram(laid).drawingXml)),
+				40 * MM,
+				20 * MM
+			)
+
+			const drawing = drawingDataOf(list)
+			const paint = (index: number): string => {
+				const drawn = drawing.paints[index]
+
+				return drawn?.kind === "solid"
+					? rgbaHex(drawn.color)
+					: drawn?.kind === "linear"
+						? Array.from(drawn.stops.colors, rgbaHex).join("-")
+						: String(drawn?.kind)
+			}
+
+			return [...drawing.paints.map((_, index) => paint(index)), ...drawing.strokes.map(stroke => `line ${paint(stroke.paint)}`)]
+		}
+
+		expect(paints("simple")).toEqual(["FF0000", "FFFFFF", "line FFFFFF"])
+		expect(paints("no-outline")).toEqual(["FF0000"])
+		expect(paints("moderate")).toEqual(["FFBCBC-FF0000", "FFFFFF", "line FFFFFF"])
+		expect(paints("intense")).toEqual(["FF0000-BC0000"])
+	})
+
+	it("keeps a paragraph's direction, aligned as the layout aligns right-to-left text where it sets no alignment", () => {
+		const tree = (params: string): string =>
+			layout(`<dgm:alg type="lin"/><dgm:constrLst><dgm:constr type="w" for="ch" forName="box" val="60"/><dgm:constr type="h" for="ch" forName="box" val="40"/></dgm:constrLst>
+			<dgm:forEach axis="ch" ptType="node" cnt="1"><dgm:layoutNode name="box" styleLbl="node1"><dgm:varLst><dgm:bulletEnabled val="1"/></dgm:varLst><dgm:alg type="tx">${params}</dgm:alg>
+			<dgm:shape type="rect"/><dgm:presOf axis="desOrSelf" ptType="node"/></dgm:layoutNode></dgm:forEach>`)
+		const paragraphs = (pPr: string, params = ""): (readonly [string | undefined, string | undefined, string | undefined])[] => {
+			const nodes = [
+				{ id: "a", text: "Alpha" },
+				{ id: "b", parent: "a", text: "Beta" }
+			]
+			const { document } = emitted(data(nodes).replaceAll("<a:p><a:r>", `<a:p>${pPr}<a:r>`), tree(params), 80 * MM, 40 * MM)
+			const reader = drawingReader(document)
+			const sp = reader.child(reader.child(document.documentElement(), D.Dsp, "spTree"), D.Dsp, "sp")
+
+			return reader.children(reader.child(sp, D.Dsp, "txBody"), D.A, "p").map(p => {
+				const node = reader.child(p, D.A, "pPr")
+
+				return [reader.attr(node, "rtl"), reader.attr(node, "algn"), reader.attr(node, "marR")] as const
+			})
+		}
+		const own =
+			'<dgm:param type="parTxLTRAlign" val="l"/><dgm:param type="parTxRTLAlign" val="r"/><dgm:param type="shpTxRTLAlignCh" val="ctr"/>'
+
+		expect(paragraphs("")).toEqual([
+			[undefined, "ctr", undefined],
+			[undefined, "l", undefined]
+		])
+		expect(paragraphs('<a:pPr rtl="0"/>')).toEqual([
+			["0", "ctr", undefined],
+			["0", "l", undefined]
+		])
+		expect(paragraphs('<a:pPr rtl="true"/>')).toEqual([
+			["1", "ctr", undefined],
+			["1", "r", undefined]
+		])
+		expect(paragraphs('<a:pPr rtl="1"/>', own)).toEqual([
+			["1", "r", undefined],
+			["1", "ctr", undefined]
+		])
+		expect(paragraphs('<a:pPr rtl="1" algn="just"/>', own)).toEqual([
+			["1", "just", undefined],
+			["1", "just", undefined]
+		])
 	})
 })

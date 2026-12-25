@@ -14,16 +14,16 @@ import { connectorRoute, type ConnectorRoute } from "./algorithms/conn"
 import { originalShape, param } from "./algorithms/shared"
 import type { DataPoint } from "./data"
 import type { Box, DiagramLayout, LaidShape, LayoutNode } from "./interp"
-import { DiagramStyles, FILL_ELEMENTS, drawingMarkup, type ShapeStyle } from "./style"
+import { DiagramStyles, FILL_ELEMENTS, drawingMarkup, ownAttributes, type ShapeStyle } from "./style"
 import { BULLET_HANG, LINE_PCT, SPACE_AFTER_CHILD_PCT, SPACE_AFTER_NODE_PCT, childFontPt, textLevel } from "./textDefaults"
 
 // A laid-out diagram as the drawing PowerPoint caches beside it (MS-ODRAWXML §2.4 dsp:drawing, the part named by
 // dsp:dataModelExt@relId), and as the model's shapes. Each laid shape is one dsp:sp: its presentation point's
-// modelId, its box and turn, its preset geometry with the layout's adjustments, the style and colour definitions'
-// fill, line and references (style.ts), and its text, the data points' own text bodies set at the size layout gave
-// them, inside the margins its constraints give. A text-only shape (hidden geometry) drawn on a geometry of the
-// same data point becomes that shape's text, its box the text box (dsp:txXfrm), as PowerPoint's caches have it
-// (pyramid1's level text on its trapezoid). One-dimensional connectors are their route as a custom path.
+// modelId, its box and turn, its preset geometry with the layout's adjustments, the user's own fill and line, else the
+// style and colour definitions', the definitions' references (style.ts), and its text, the data points' own text bodies
+// set at the size layout gave them, inside the margins its constraints give. A text-only shape (hidden geometry) drawn
+// on a geometry of the same data point becomes that shape's text, its box the text box (dsp:txXfrm), as PowerPoint's
+// caches have it (pyramid1's level text on its trapezoid). One-dimensional connectors are their route as a custom path.
 
 const NS_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 const NS_DSP = "http://schemas.microsoft.com/office/drawing/2008/diagram"
@@ -34,8 +34,8 @@ export interface EmitOptions {
 	// The text body a data point holds (its dgm:t), to be written with the diagram's sizes; absent, the point's
 	// paragraphs are written as plain runs.
 	readonly text?: ((point: DataPoint) => { readonly reader: DrawingReader; readonly node: number } | undefined) | undefined
-	// The dgm:spPr a presentation point holds (the user's own fill and line, a picture in a placeholder), written
-	// over the style's; its relationship references are the data part's.
+	// The dgm:spPr a point holds (the user's own fill and line, a picture in a placeholder), written over the style's;
+	// its relationship references are the data part's.
 	readonly shapeProps?: ((point: DataPoint) => { readonly reader: DrawingReader; readonly node: number } | undefined) | undefined
 }
 
@@ -243,6 +243,8 @@ interface TextLevel {
 	readonly level: number
 	readonly size: number | undefined
 	readonly align: string
+	// The alignment of a right-to-left paragraph.
+	readonly rtlAlign: string
 	readonly bullet: boolean
 }
 
@@ -261,8 +263,8 @@ function paragraphsOf(point: DataPoint, level: TextLevel, options: EmitOptions):
 	const spaced = (own: ReadonlyMap<string, string>): string =>
 		["lnSpc", "spcBef", "spcAft"].map(name => own.get(name) ?? defaults[name] ?? "").join("")
 	// CT_TextParagraphProperties order: spacing, then the bullet, then tabs.
-	const pPr = (spacing: string, tabs: string, align = level.align): string =>
-		`<a:pPr marL="${level.level > 0 ? emu(level.level * hang) : "0"}" lvl="${level.level}" indent="${level.bullet ? emu(-hang) : "0"}" algn="${align}">${spacing}${level.bullet ? '<a:buChar char="•"/>' : "<a:buNone/>"}${tabs}</a:pPr>`
+	const pPr = (spacing: string, tabs: string, align = level.align, direction = ""): string =>
+		`<a:pPr marL="${level.level > 0 ? emu(level.level * hang) : "0"}" lvl="${level.level}" indent="${level.bullet ? emu(-hang) : "0"}" algn="${align}"${direction}>${spacing}${level.bullet ? '<a:buChar char="•"/>' : "<a:buNone/>"}${tabs}</a:pPr>`
 
 	if (source === undefined) {
 		return point.paragraphs
@@ -283,6 +285,7 @@ function paragraphsOf(point: DataPoint, level: TextLevel, options: EmitOptions):
 		const spacing = new Map<string, string>()
 		let tabs = ""
 		let align = level.align
+		let direction = ""
 
 		for (let child = document.firstChildElement(p); child >= 0; child = document.nextSiblingElement(child)) {
 			if (reader.group(child) !== D.A) continue
@@ -290,9 +293,13 @@ function paragraphsOf(point: DataPoint, level: TextLevel, options: EmitOptions):
 			const name = document.localName(child)
 
 			if (name === "pPr") {
-				// The paragraph's own properties beyond what the diagram sets (spacing, tabs), and its own alignment,
-				// which PowerPoint's drawings keep.
-				align = ALIGN[reader.attr(child, "algn") ?? ""] ?? align
+				// The paragraph's own properties beyond what the diagram sets (spacing, tabs), and its own direction and
+				// alignment, which PowerPoint's drawings keep.
+				const rtl = reader.bool(child, "rtl", false)
+
+				if (reader.attr(child, "rtl") !== undefined) direction = ` rtl="${rtl ? "1" : "0"}"`
+
+				align = ALIGN[reader.attr(child, "algn") ?? ""] ?? (rtl ? level.rtlAlign : level.align)
 
 				for (let property = document.firstChildElement(child); property >= 0; property = document.nextSiblingElement(property)) {
 					const local = document.localName(property)
@@ -334,7 +341,7 @@ function paragraphsOf(point: DataPoint, level: TextLevel, options: EmitOptions):
 			}
 		}
 
-		out += `<a:p>${pPr(spaced(spacing), tabs, align)}${inner}</a:p>`
+		out += `<a:p>${pPr(spaced(spacing), tabs, align, direction)}${inner}</a:p>`
 	}
 
 	return out
@@ -360,8 +367,15 @@ function textBody(shape: LaidShape, options: EmitOptions): string {
 	// With the user's own text size (custT: no fitted size) the child runs keep theirs too.
 	const childSize = shape.fontPt === undefined ? size : fontSize(childFontPt(secondary, shape.fontPt))
 	const bullets = shape.node.vars.get("bulletEnabled") === "1"
-	const align = ALIGN[param(shape.node, "parTxLTRAlign", "ctr")] ?? "ctr"
-	const childAlign = ALIGN[param(shape.node, "shpTxLTRAlignCh", "l")] ?? "l"
+	// §21.4.7.49 ST_ParameterId, with the defaults Office uses.
+	const node = {
+		align: ALIGN[param(shape.node, "parTxLTRAlign", "ctr")] ?? "ctr",
+		rtlAlign: ALIGN[param(shape.node, "parTxRTLAlign", "ctr")] ?? "ctr"
+	}
+	const child = {
+		align: ALIGN[param(shape.node, "shpTxLTRAlignCh", "l")] ?? "l",
+		rtlAlign: ALIGN[param(shape.node, "shpTxRTLAlignCh", "r")] ?? "r"
+	}
 	const first = shape.text[0]
 	let paragraphs = ""
 
@@ -375,7 +389,7 @@ function textBody(shape: LaidShape, options: EmitOptions): string {
 
 		paragraphs += paragraphsOf(
 			point,
-			level === 0 ? { level, size, align, bullet: false } : { level, size: childSize, align: childAlign, bullet: bullets },
+			level === 0 ? { level, size, ...node, bullet: false } : { level, size: childSize, ...child, bullet: bullets },
 			options
 		)
 	})
@@ -387,10 +401,11 @@ function textBody(shape: LaidShape, options: EmitOptions): string {
 }
 
 function styleMarkup(style: ShapeStyle): string {
-	// Office writes a placeholder colour on each reference, the shape's own fill and line coming first; without a
-	// colour definition the references carry the colours of Office's default one (accent 1 nodes, light lines).
+	// The fill reference carries the shape's colour, which the theme's stronger fills are drawn in; spPr always names the
+	// line's, and its reference a placeholder as Office writes it. Without a colour definition the references carry the
+	// colours of Office's default one (accent 1 nodes, light lines).
 	const placeholder = '<a:scrgbClr r="0" g="0" b="0"/>'
-	const fill = style.fill === undefined ? '<a:schemeClr val="accent1"/>' : placeholder
+	const fill = style.fillColor ?? '<a:schemeClr val="accent1"/>'
 	const line = style.line === undefined ? '<a:schemeClr val="lt1"/>' : placeholder
 
 	return (
@@ -435,21 +450,52 @@ function styleIndexes(drawn: readonly Drawn[]): { index: number; total: number }
 	})
 }
 
-// A presentation point's own fill and line (dgm:spPr), as markup; undefined for what it does not set.
-interface OwnProps {
-	readonly fill: string | undefined
-	readonly line: string | undefined
+// The parts of an a:ln, as markup ("" for what it does not set).
+interface LineParts {
+	readonly attributes: string
+	readonly paint: string
+	// Its dash and join.
+	readonly rest: string
+	readonly head: string
+	readonly tail: string
 }
 
-function ownProps(pres: DataPoint, options: EmitOptions): OwnProps | undefined {
-	const source = options.shapeProps?.(pres)
+function lineParts(reader: DrawingReader, node: number): LineParts {
+	const document = reader.document
+	let paint = ""
+	let rest = ""
+	let head = ""
+	let tail = ""
 
-	if (source === undefined) return undefined
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		const markup = drawingMarkup(reader, child, 1, true)
+		const name = document.localName(child)
+
+		if (markup === "") continue
+		if (FILL_ELEMENTS.has(name)) paint = markup
+		else if (name === "headEnd") head = markup
+		else if (name === "tailEnd") tail = markup
+		else rest += markup
+	}
+
+	return { attributes: ownAttributes(reader, node), paint, rest, head, tail }
+}
+
+// A point's own fill and line (dgm:spPr); undefined for what it does not set.
+interface OwnProps {
+	readonly fill: string | undefined
+	readonly line: LineParts | undefined
+}
+
+function ownProps(point: DataPoint | undefined, options: EmitOptions): OwnProps {
+	const source = point === undefined ? undefined : options.shapeProps?.(point)
+
+	if (source === undefined) return { fill: undefined, line: undefined }
 
 	const { reader, node } = source
 	const document = reader.document
 	let fill: string | undefined
-	let line: string | undefined
+	let line: LineParts | undefined
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		if (reader.group(child) !== D.A) continue
@@ -457,10 +503,10 @@ function ownProps(pres: DataPoint, options: EmitOptions): OwnProps | undefined {
 		const name = document.localName(child)
 
 		if (FILL_ELEMENTS.has(name)) fill = drawingMarkup(reader, child, 0, true)
-		else if (name === "ln") line = drawingMarkup(reader, child, 0, true)
+		else if (name === "ln") line = lineParts(reader, child)
 	}
 
-	return fill === undefined && line === undefined ? undefined : { fill, line }
+	return { fill, line }
 }
 
 // The text box of a turned shape's own text: its geometry's text rectangle turned with the shape about the shape's
@@ -498,25 +544,30 @@ function turnedTextBox(shape: LaidShape, geometry: Geometry, turn: number, relat
 	return { x: cx - w / 2, y: cy - h / 2, w, h }
 }
 
-// One shape's dsp:sp, with the geometry and own properties it was built from (the model shapes and the picture
-// placeholders reuse them).
+// One shape's dsp:sp, with the geometry it was built from (the model shapes reuse it) and whether its presentation
+// point holds a picture (the picture placeholders').
 function shapeMarkup(
 	item: Drawn,
 	index: number,
 	style: ShapeStyle,
 	options: EmitOptions
-): { readonly xml: string; readonly geometry: Geometry; readonly own: OwnProps | undefined } {
+): { readonly xml: string; readonly geometry: Geometry; readonly filled: boolean } {
 	const { shape, text } = item
 	const route = connectorRoute(shape.node)
 	const line1D = route !== undefined && route.dim === "1D"
 	const box = shape.box
 	const { markup, geometry } = geometryMarkup(shape, route, box)
-	const own = shape.node.pres === undefined ? undefined : ownProps(shape.node.pres, options)
-	const fill = line1D ? "<a:noFill/>" : shape.hideGeom ? "<a:noFill/>" : (own?.fill ?? style.fill ?? "")
-	const ends = line1D ? `${route.begArrow ? '<a:headEnd type="arrow"/>' : ""}${route.endArrow ? '<a:tailEnd type="arrow"/>' : ""}` : ""
-	const lineInner = `${style.line ?? ""}${ends}`
+	// The user's own fill and line are the presentation point's, else those of the point the shape presents.
+	const pres = ownProps(shape.node.pres, options)
+	const presented = ownProps(shape.text[0], options)
+	const fill = line1D || shape.hideGeom ? "<a:noFill/>" : (pres.fill ?? presented.fill ?? style.fill ?? "")
+	const ownLine = pres.line ?? presented.line
+	const head = (ownLine?.head ?? "") || (line1D && route.begArrow ? '<a:headEnd type="arrow"/>' : "")
+	const tail = (ownLine?.tail ?? "") || (line1D && route.endArrow ? '<a:tailEnd type="arrow"/>' : "")
+	const lineInner = `${(ownLine?.paint ?? "") || (style.line ?? "")}${ownLine?.rest ?? ""}${head}${tail}`
+	const lineOpen = `<a:ln${ownLine?.attributes ?? ""}`
 	const line =
-		shape.hideGeom && !line1D ? "<a:ln><a:noFill/></a:ln>" : (own?.line ?? (lineInner === "" ? "<a:ln/>" : `<a:ln>${lineInner}</a:ln>`))
+		shape.hideGeom && !line1D ? "<a:ln><a:noFill/></a:ln>" : lineInner === "" ? `${lineOpen}/>` : `${lineOpen}>${lineInner}</a:ln>`
 	const spPr = `<dsp:spPr>${xfrmMarkup(box, shape.rot)}${markup}${fill}${line}${style.scene3d ?? ""}${style.sp3d ?? ""}</dsp:spPr>`
 	let body = ""
 
@@ -543,7 +594,7 @@ function shapeMarkup(
 	return {
 		xml: `<dsp:sp modelId="${escapeAttribute(modelId(shape, index))}"><dsp:nvSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvSpPr/></dsp:nvSpPr>${spPr}${styleMarkup(style)}${body}</dsp:sp>`,
 		geometry,
-		own
+		filled: pres.fill?.includes("blipFill") === true
 	}
 }
 
@@ -631,7 +682,7 @@ export function emitDiagram(layout: DiagramLayout, options: EmitOptions = {}): E
 				box: item.shape.box,
 				node: item.shape.assocId,
 				placeholder: item.shape.name,
-				filled: emitted.own?.fill?.includes("blipFill") === true
+				filled: emitted.filled
 			})
 		}
 	})

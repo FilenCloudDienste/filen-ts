@@ -120,4 +120,40 @@ describe("SmartArt shape styles", () => {
 		expect(bare.fill).toBeUndefined()
 		expect(bare.fontRef).toBe("minor")
 	})
+
+	const colors = doc(`<dgm:colorsDef xmlns:dgm="${DGM}" xmlns:a="${A}" uniqueId="c"><dgm:styleLbl name="node1">
+		<dgm:fillClrLst meth="repeat"><a:schemeClr val="accent1"/></dgm:fillClrLst><dgm:linClrLst meth="repeat"><a:schemeClr val="lt1"/></dgm:linClrLst></dgm:styleLbl></dgm:colorsDef>`)
+	const labelled = (inner: string) =>
+		new DiagramStyles(
+			doc(
+				`<dgm:styleDef xmlns:dgm="${DGM}" xmlns:a="${A}" uniqueId="s"><dgm:styleLbl name="node1">${inner}</dgm:styleLbl></dgm:styleDef>`
+			),
+			colors
+		).shape("node1", 0, 1)
+	const referring = (lnRef: number, fillRef: number) =>
+		labelled(`<dgm:style><a:lnRef idx="${String(lnRef)}"/><a:fillRef idx="${String(fillRef)}"/></dgm:style>`)
+
+	it("draws nothing for a reference to index 0 and leaves the theme's stronger fills to their reference", () => {
+		const accent = '<a:schemeClr val="accent1"/>'
+		const light = '<a:schemeClr val="lt1"/>'
+
+		expect(referring(0, 0)).toMatchObject({ fill: "<a:noFill/>", line: "<a:noFill/>", fillColor: accent })
+		expect(referring(1, 1)).toMatchObject({
+			fill: `<a:solidFill>${accent}</a:solidFill>`,
+			line: `<a:solidFill>${light}</a:solidFill>`,
+			fillColor: accent
+		})
+		expect(referring(3, 2).fill).toBeUndefined()
+		expect(referring(3, 3)).toMatchObject({ line: `<a:solidFill>${light}</a:solidFill>`, fillColor: accent })
+	})
+
+	it("copies a label's 3-D shape with its own attributes", () => {
+		expect(labelled('<dgm:sp3d extrusionH="381000" prstMaterial="matte"/>').sp3d).toBe(
+			'<a:sp3d extrusionH="381000" prstMaterial="matte"/>'
+		)
+		expect(labelled('<dgm:sp3d xmlns:q="urn:q" q:foreign="1" prstMaterial="a&amp;b"><a:bevelT w="1" h="2"/></dgm:sp3d>').sp3d).toBe(
+			'<a:sp3d prstMaterial="a&amp;b"><a:bevelT w="1" h="2"/></a:sp3d>'
+		)
+		expect(labelled("<dgm:sp3d/>").sp3d).toBeUndefined()
+	})
 })

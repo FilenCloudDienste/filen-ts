@@ -7,19 +7,23 @@ import { NodeKind, type XmlDocument } from "../xml/index"
 // The colour definition gives the shape's fill, line, effect and text colours as lists, of which the shape takes the
 // one for its place among the shapes of its label (§21.4.7.16 ST_ClrAppMethod: span, cycle, repeat; pickColor);
 // the style definition gives its theme references (lnRef, fillRef, effectRef, fontRef), 3-D scene and text
-// properties. This is what PowerPoint's caches hold per shape: explicit fill and line colours in spPr, the
-// references in dsp:style with the text colour on fontRef. The text colour of a cached drawing is read the same
-// way (render/smartartText.ts) so cached and relaid diagrams agree.
+// properties. As PowerPoint's caches do, spPr says what the references mean: noFill for a reference to index 0, the
+// solid colour for the first fill entry and for any line entry. The theme's stronger fills (fillRef 2 and up, often
+// gradients) are left to the reference, so fillRef in dsp:style carries the fill colour, and fontRef the text colour.
+// The text colour of a cached drawing is read the same way (render/smartartText.ts) so cached and relaid
+// diagrams agree.
 
 // A colour of a colour list, or a style reference, as DrawingML markup (prefix a:).
 export type Markup = string
 
 export interface ShapeStyle {
-	// a:solidFill (a:noFill for a list written empty) for spPr, from fillClrLst; undefined when the definition
-	// has no list for the label.
+	// a:solidFill (a:noFill for a list written empty and for fillRef 0) for spPr, from fillClrLst; undefined when the
+	// definition has no list for the label, or fillRef names one of the theme's stronger fills.
 	readonly fill: Markup | undefined
-	// The line's paint inside a:ln, from linClrLst, likewise.
+	// The line's paint inside a:ln, from linClrLst: a:noFill for an empty list and for lnRef 0, undefined for no list.
 	readonly line: Markup | undefined
+	// The fill list's colour, for the fill reference; undefined when the list is empty or not there.
+	readonly fillColor: Markup | undefined
 	// The text colour (a colour element), from txFillClrLst.
 	readonly text: Markup | undefined
 	// a:lnRef, a:fillRef, a:effectRef, a:fontRef with their idx; the fontRef carries the text colour.
@@ -111,6 +115,16 @@ export function markupAttributes(values: ReadonlyMap<string, string | undefined>
 	let out = ""
 
 	for (const [key, value] of values) if (value !== undefined) out += ` ${key}="${escapeAttribute(value)}"`
+
+	return out
+}
+
+// The unprefixed attributes of `node` as markup, its namespace declarations left out.
+export function ownAttributes(reader: DrawingReader, node: number): Markup {
+	let out = ""
+
+	for (const attribute of reader.document.attributes(node))
+		if (attribute.name !== "xmlns" && !attribute.name.includes(":")) out += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
 
 	return out
 }
@@ -225,25 +239,35 @@ export class DiagramStyles {
 
 			if (node < 0 || set === undefined) return undefined
 
-			// dgm:scene3d / dgm:sp3d hold the DrawingML a:scene3d / a:sp3d content.
+			// dgm:scene3d / dgm:sp3d are of the DrawingML types of a:scene3d / a:sp3d: their attributes and content.
+			const attributes = ownAttributes(set.reader, node)
 			let inner = ""
 
 			for (let child = set.reader.document.firstChildElement(node); child >= 0; child = set.reader.document.nextSiblingElement(child))
 				inner += drawingMarkup(set.reader, child)
 
-			return inner === "" ? undefined : `<a:${name}>${inner}</a:${name}>`
+			if (inner === "") return attributes === "" ? undefined : `<a:${name}${attributes}/>`
+
+			return `<a:${name}${attributes}>${inner}</a:${name}>`
 		}
 		// Without a text colour from the colour definition, the style definition's fontRef colour (§21.4.4.13: the
 		// colour definition overrides the style's references; an empty list leaves the style's).
 		const fontNode = style < 0 || set === undefined ? -1 : set.reader.child(style, D.A, "fontRef")
 		const fontColor = fontNode < 0 || set === undefined ? [] : colors(set.reader, fontNode)
 		const styleText = fontColor.length === 0 || set === undefined ? undefined : drawingMarkup(set.reader, fontColor[0] as number)
+		const lnRef = ref("lnRef", DEFAULT_REFS.lnRef)
+		const fillRef = ref("fillRef", DEFAULT_REFS.fillRef)
+		const solid = (color: Markup | undefined): Markup | undefined =>
+			color === undefined ? undefined : `<a:solidFill>${color}</a:solidFill>`
+		const fillIndex = Number(fillRef)
 		const out: ShapeStyle = {
-			fill: fill === undefined ? undefined : fill === null ? "<a:noFill/>" : `<a:solidFill>${fill}</a:solidFill>`,
-			line: line === undefined ? undefined : line === null ? "<a:noFill/>" : `<a:solidFill>${line}</a:solidFill>`,
+			// Index 1000 is no fill either (§20.1.4.2.10).
+			fill: fill === null || fillIndex === 0 || fillIndex === 1000 ? "<a:noFill/>" : fillIndex >= 2 ? undefined : solid(fill),
+			line: line === null || Number(lnRef) === 0 ? "<a:noFill/>" : solid(line),
+			fillColor: fill ?? undefined,
 			text: text ?? styleText,
-			lnRef: ref("lnRef", DEFAULT_REFS.lnRef),
-			fillRef: ref("fillRef", DEFAULT_REFS.fillRef),
+			lnRef,
+			fillRef,
 			effectRef: ref("effectRef", DEFAULT_REFS.effectRef),
 			fontRef: font === "major" || font === "none" ? font : "minor",
 			scene3d: copy("scene3d"),
