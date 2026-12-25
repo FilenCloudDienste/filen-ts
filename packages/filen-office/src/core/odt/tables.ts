@@ -32,12 +32,12 @@ function insertPageBreak(markup: string): string {
 	const contentStart = at + "<w:p>".length
 
 	if (pPr === contentStart) {
-		// It breaks the page itself.
-		if (markup.slice(pPr, markup.indexOf("</w:pPr>", pPr)).includes("<w:pageBreakBefore/>")) return markup
+		const end = markup.indexOf("</w:pPr>", pPr)
+		// Its own style's fo:break-before says nothing against the table's.
+		const own = markup.slice(pPr, end).replace(/<w:pageBreakBefore[^>]*\/>/u, "")
+		const styleEnd = own.startsWith("<w:pStyle", 7) ? own.indexOf("/>") + 2 : 7
 
-		const styleEnd = markup.startsWith("<w:pStyle", pPr + 7) ? markup.indexOf("/>", pPr) + 2 : pPr + 7
-
-		return `${markup.slice(0, styleEnd)}<w:pageBreakBefore/>${markup.slice(styleEnd)}`
+		return `${markup.slice(0, pPr)}${own.slice(0, styleEnd)}<w:pageBreakBefore/>${own.slice(styleEnd)}${markup.slice(end)}`
 	}
 
 	return `${markup.slice(0, contentStart)}<w:pPr><w:pageBreakBefore/></w:pPr>${markup.slice(contentStart)}`
@@ -49,11 +49,12 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 	const styleName = attributes.get("table:style-name")
 	const resolved = translator.resolver.resolve("table", styleName, translator.scope)
 	const properties = resolved.properties("table").attributes
-	let pageBreak = translator.breakAfter
-
-	translator.breakAfter = false
+	let pageBreak = false
 
 	if (flow.body) {
+		pageBreak = translator.breakAfter
+		translator.breakAfter = properties.get("fo:break-after") === "page"
+
 		const master = translator.resolver.inherited("table", styleName, translator.scope, "style:master-page-name")
 
 		if (master !== undefined && master !== "" && translator.sheet.masterPages.has(master)) {
@@ -63,8 +64,8 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 		}
 	}
 
-	if (properties.get("fo:break-before") === "page") pageBreak = true
-	if (properties.get("fo:break-after") === "page") translator.breakAfter = true
+	// In a cell or frame a table's asks for none (LibreOffice, measured).
+	if (flow.body && properties.get("fo:break-before") === "page") pageBreak = true
 	if (properties.get("style:may-break-between-rows") === "false") translator.lossy("tableLimit")
 
 	// Columns and rows, header rows marked.
@@ -159,13 +160,20 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 	})
 
 	width = widths.reduce((sum, item) => sum + item, 0)
-	const jc = align === "center" ? "center" : align === "right" ? "right" : "left"
+	// Its columns run from the right where it, else what holds it, does (LibreOffice, measured), while its alignment and
+	// indents stay physical; WordprocessingML's jc is from the start edge.
+	const direction = translator.direction
+
+	translator.direction = modeRtl(properties.get("style:writing-mode")) ?? direction
+
+	const rtl = translator.direction ?? translator.pages.rtl
+	const jc = align === "center" ? "center" : (align === "right") === rtl ? "left" : "right"
 	const indent = align === "left" || align === "margins" ? marginLeft : 0
 	const background = color(properties.get("fo:background-color"))
 	// Separate borders (table:border-model, separating where nothing says: LibreOffice, measured) as cell spacing of zero:
 	// each cell keeps its own borders, which then both take room between rows.
 	const separating = (properties.get("table:border-model") ?? "separating") === "separating"
-	let xml = `<w:tbl><w:tblPr><w:tblW w:w="${twips(width)}" w:type="dxa"/><w:jc w:val="${jc}"/>${separating ? '<w:tblCellSpacing w:w="0" w:type="dxa"/>' : ""}${indent !== 0 ? `<w:tblInd w:w="${twips(indent)}" w:type="dxa"/>` : ""}${background === undefined ? "" : `<w:shd w:val="clear" w:color="auto" w:fill="${background}"/>`}<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="0000"/></w:tblPr><w:tblGrid>`
+	let xml = `<w:tbl><w:tblPr>${rtl ? "<w:bidiVisual/>" : ""}<w:tblW w:w="${twips(width)}" w:type="dxa"/><w:jc w:val="${jc}"/>${separating ? '<w:tblCellSpacing w:w="0" w:type="dxa"/>' : ""}${indent !== 0 ? `<w:tblInd w:w="${twips(indent)}" w:type="dxa"/>` : ""}${background === undefined ? "" : `<w:shd w:val="clear" w:color="auto" w:fill="${background}"/>`}<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="0" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar><w:tblLook w:val="0000"/></w:tblPr><w:tblGrid>`
 
 	for (const columnWidth of widths) xml += `<w:gridCol w:w="${Math.max(1, twips(columnWidth))}"/>`
 
@@ -243,7 +251,7 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 					.properties("table-cell")
 				if (copy > 0) translator.spendCopy(cell)
 
-				const cellXml = cellMarkup(translator, cell, cellProperties, spanWidth(column, span), span, rowSpan, rowBackground)
+				const cellXml = cellMarkup(translator, cell, cellProperties, spanWidth(column, span), span, rowSpan, rowBackground, rtl)
 
 				if (rowSpan > 1) {
 					remaining[column] = rowSpan - 1
@@ -264,6 +272,8 @@ export function translateTable(translator: Translator, node: number, flow: Flow)
 		xml += `${rowXml}</w:tr>`
 	}
 
+	translator.direction = direction
+
 	const space = (side: "top" | "bottom"): number => twips(Math.max(0, parseLength(properties.get(`fo:margin-${side}`)) ?? 0))
 
 	translator.spaceTable(flow, { kind: "raw", xml: `${xml}</w:tbl>` }, space("top"), space("bottom"))
@@ -276,21 +286,31 @@ function cellMarkup(
 	width: number,
 	span: number,
 	rowSpan: number,
-	rowBackground: string | undefined
+	rowBackground: string | undefined,
+	rtl: boolean
 ): string {
 	const attributes = properties.attributes
 	const sides = ["top", "left", "bottom", "right"] as const
-	const padding = (side: string): number => parseLength(attributes.get(`fo:padding-${side}`)) ?? 0
+	const writingMode = attributes.get("style:writing-mode")
+	const cellRtl = modeRtl(writingMode) ?? rtl
+	const opposite = (side: (typeof sides)[number]): string => (side === "left" ? "right" : side === "right" ? "left" : side)
+	// A cell's left padding and border are its start edge's, the right one where its text runs from the right
+	// (LibreOffice, measured); WordprocessingML's left border is the table's start edge's, its margins stay on the sides
+	// they name.
+	const padding = (side: (typeof sides)[number]): number =>
+		parseLength(attributes.get(`fo:padding-${cellRtl ? opposite(side) : side}`)) ?? 0
+	const drawn = (side: (typeof sides)[number]): string => (cellRtl === rtl ? side : opposite(side))
 	const margins = sides.map(side => `<w:${side} w:w="${twips(padding(side))}" w:type="dxa"/>`).join("")
 	// A side without a border is left unset (not "nil"): the neighbouring cell's border on that edge then shows,
 	// as in LibreOffice, which draws each cell's own borders.
 	const borders = sides
-		.map(side => border(side, attributes.get(`fo:border-${side}`), undefined, attributes.get(`style:border-line-width-${side}`)))
+		.map(side =>
+			border(side, attributes.get(`fo:border-${drawn(side)}`), undefined, attributes.get(`style:border-line-width-${drawn(side)}`))
+		)
 		.filter(markup => !markup.includes('w:val="nil"'))
 		.join("")
 	const verticalAlign = attributes.get("style:vertical-align")
 	const background = color(attributes.get("fo:background-color")) ?? rowBackground
-	const writingMode = attributes.get("style:writing-mode")
 	const flow = new MarkupFlow()
 	const inner = Math.max(1, width - padding("left") - padding("right"))
 

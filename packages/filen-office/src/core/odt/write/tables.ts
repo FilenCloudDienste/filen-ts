@@ -11,7 +11,7 @@ export interface EffectiveCell {
 	readonly node: number
 	readonly column: number
 	readonly span: number
-	// tcPr as it takes effect: tcBorders and tcMar complete, tcW left out (the grid says it).
+	// tcPr as it takes effect: tcBorders and tcMar complete, from the start edge, tcW left out (the grid says it).
 	readonly props: Props
 	// What it states otherwise than the table gives a cell here: its properties' names, "side" before a border's and
 	// "margin" before a margin's side.
@@ -26,6 +26,8 @@ export interface EffectiveRow {
 
 export interface EffectiveTable {
 	readonly tblPr: Props
+	// Its columns run from the right (w:bidiVisual).
+	readonly rtl: boolean
 	readonly grid: readonly number[]
 	readonly rows: readonly EffectiveRow[]
 }
@@ -50,6 +52,52 @@ function sides(value: PropertyValue | undefined): Map<string, Map<string, string
 	}
 
 	return out
+}
+
+function rightToLeft(tblPr: Props, style: Props): boolean {
+	const value = tblPr.get("bidiVisual") ?? style.get("bidiVisual")
+
+	return value !== undefined && value.attributes.get("val") !== "off"
+}
+
+// Whether the table a row is in runs right to left.
+export function rowRtl(document: XmlDocument, row: number, chains: StyleChains): boolean {
+	const tblPr: Props = new Map()
+	const node = childNamed(document, document.parent(row), "tblPr")
+
+	if (node >= 0) readProps(document, node, tblPr)
+
+	return rightToLeft(tblPr, chains.table(tblPr.get("tblStyle")?.attributes.get("val")))
+}
+
+const OPPOSITE: Readonly<Record<string, string>> = { left: "right", start: "right", right: "left", end: "left" }
+
+// A right-to-left table's cell properties with its margins from the start edge, as fo:padding is there (tables.ts):
+// WordprocessingML's margins stay on the sides they name.
+export function paddedCell(props: Props): Props {
+	const margins = props.get("tcMar")
+
+	if (margins === undefined) return props
+
+	return new Map([...props, ["tcMar", turned(margins)]])
+}
+
+// A cell's properties with left and right the other way round: from its own start edge, where it runs otherwise than its
+// table.
+export function turnedCell(props: Props): Props {
+	const out: Props = new Map(props)
+
+	for (const local of ["tcMar", "tcBorders"]) {
+		const value = props.get(local)
+
+		if (value !== undefined) out.set(local, turned(value))
+	}
+
+	return out
+}
+
+function turned({ attributes, children }: PropertyValue): PropertyValue {
+	return { attributes, children: children.replace(/<(left|start|right|end)\b/gu, (_match, side: string) => `<${OPPOSITE[side] ?? side}`) }
 }
 
 function sideMarkup(entries: Map<string, Map<string, string>>): string {
@@ -108,6 +156,7 @@ export function effectiveTable(
 
 	const style = chains.table(tblPr.get("tblStyle")?.attributes.get("val"))
 	const tableBorders = sides(tblPr.get("tblBorders") ?? style.get("tblBorders"))
+	const rtl = rightToLeft(tblPr, style)
 	const tableMargins = sides(tblPr.get("tblCellMar") ?? style.get("tblCellMar"))
 	const grid: number[] = []
 	const gridNode = childNamed(document, table, "tblGrid")
@@ -178,7 +227,8 @@ export function effectiveTable(
 			for (const side of SIDES) {
 				const width = marginWidth(ownMargins.get(side) ?? tableMargins.get(side))
 
-				if (ownMargins.has(side) && width !== marginWidth(tableMargins.get(side))) stated.add(`margin ${side}`)
+				if (ownMargins.has(side) && width !== marginWidth(tableMargins.get(side)))
+					stated.add(`margin ${rtl ? (OPPOSITE[side] ?? side) : side}`)
 
 				margins.set(side, new Map([["w", width]]))
 			}
@@ -196,15 +246,18 @@ export function effectiveTable(
 			if (borders.size > 0) props.set("tcBorders", { attributes: new Map(), children: sideMarkup(borders) })
 
 			props.set("tcMar", { attributes: new Map(), children: sideMarkup(margins) })
-			shared.set(raw, { props, span, stated }, salt)
-			cells.push({ node: cell, column, span, props, stated })
+
+			const look = rtl ? paddedCell(props) : props
+
+			shared.set(raw, { props: look, span, stated }, salt)
+			cells.push({ node: cell, column, span, props: look, stated })
 			column += span
 		}
 
 		return { node: row, trPr, cells }
 	})
 
-	return { tblPr, grid, rows }
+	return { tblPr, rtl, grid, rows }
 }
 
 // Whether what a cell states is so in `first`, the cell whose vertical merge it goes on with: ODF gives a merged cell
@@ -233,17 +286,29 @@ export function gridSpan(props: Props): number {
 	return Math.min(63, Math.max(1, Number(props.get("gridSpan")?.attributes.get("val") ?? "1") || 1))
 }
 
-// The table's own properties as they show: alignment, indent, shading; the width its grid gives. Borders and cell
+// The side of the page a table is aligned to (w:jc is from the start edge).
+export function tableAlignment(table: EffectiveTable): string {
+	const jc = table.tblPr.get("jc")?.attributes.get("val") ?? "left"
+
+	if (jc === "left" || jc === "start") return table.rtl ? "right" : "left"
+	if (jc === "right" || jc === "end") return table.rtl ? "left" : "right"
+
+	return jc
+}
+
+// The table's own properties as they show: direction, alignment, indent, shading; the width its grid gives. Borders and cell
 // margins are the cells'; the look and layout select nothing without a style's conditional formats or content to fit.
 export function tableProperties(table: EffectiveTable): string {
 	const out: string[] = []
-	const jc = table.tblPr.get("jc")?.attributes.get("val") ?? "left"
+	const align = tableAlignment(table)
 	const indent = table.tblPr.get("tblInd")
 	const shd = table.tblPr.get("shd")
 
-	out.push(`jc=${jc === "start" ? "left" : jc === "end" ? "right" : jc}`)
+	if (table.rtl) out.push("rtl")
 
-	if (jc === "left" || jc === "start")
+	out.push(`jc=${align}`)
+
+	if (align === "left")
 		out.push(
 			`ind=${indent?.attributes.get("type") === "dxa" || indent?.attributes.get("type") === undefined ? (indent?.attributes.get("w") ?? "0") : "0"}`
 		)
