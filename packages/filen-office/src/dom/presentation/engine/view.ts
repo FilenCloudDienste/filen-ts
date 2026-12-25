@@ -3,7 +3,7 @@ import { heldOdpMedia } from "../../../core/odp/write/save"
 import { heldRelationships, releasedMediaBytes, releasedMediaRelationship } from "../../../core/pptx/write/parts"
 import { scriptForLanguage } from "../../../core/docx/theme/index"
 import { FontManager, logEmbeddedFontFailures, type FontRequest } from "../../../core/fonts/index"
-import { partKey, ZipError, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
+import { partKey, ZipError, type Relationship, type Relationships, type Slicing, type ZipEntry } from "../../../core/opc/index"
 import { imageWithinBudget } from "../../../core/opc/mediaPolicy"
 import type { PresentationBudgets } from "../../../core/presentation/budget"
 import { insertedImage, insertedImageWritten } from "../../../core/presentation/edit/apply/picture"
@@ -46,6 +46,8 @@ import { ShadeJob, type ShadedMesh, type ShadedRaster } from "../../../core/draw
 import { sliceClock } from "../../../core/slicing"
 import { PngSteps } from "../../../core/drawingml/shadePng"
 import type { ShapeTextContext, TextServices } from "./text"
+import { saveHistoryOf } from "../save"
+import { sessionEdits } from "./edit"
 import { odpParts } from "./open/odp"
 import { pptxParts } from "./open/pptx"
 import { smartArtRenderer } from "./smartart"
@@ -195,17 +197,19 @@ function stateOf(session: EngineSession): ViewState {
 		xml: part => chartDocument(session.deck, part) ?? parts.document(part) ?? documents.get(partKey(part)) ?? undefined,
 		relationship(part, id) {
 			// A held diagram edit's pictures are its package data part's relationships; a held chart's, its home part's.
-			// A shape's held markup (an undo's), the part the shape is on.
-			const owner =
-				diagramRelationshipOwner(session.deck, part) ??
-				chartRelationshipOwner(session.deck, part) ??
-				(isRawPart(part) ? shapeOwner(session.deck, part) : undefined) ??
-				part
-			const relationship = relationships.get(partKey(owner))?.byId(id)
+			const owner = diagramRelationshipOwner(session.deck, part) ?? chartRelationshipOwner(session.deck, part) ?? part
+			const related = (name: string): Relationship | undefined =>
+				(isRawPart(name) ? sessionEdits(session).rawRelationships(name) : relationships.get(partKey(name)))?.byId(id)
+			// A restored slide's held part has its own; a shape's held markup (an undo's), those of the slide the shape is on:
+			// its part's, or until a save writes it, those of the part it is a copy of.
+			const slide = isRawPart(owner) ? nodeReading(session.deck, owner) : undefined
+			const relationship =
+				related(owner) ??
+				(slide === undefined ? undefined : (related(slide.part) ?? (slide.src === undefined ? undefined : related(slide.src.part))))
 
 			if (relationship === undefined) {
 				// Media a save let go of that an undo put back: related as before until the next save writes them again.
-				const released = releasedMediaRelationship(session.deck, owner, id)
+				const released = releasedMediaRelationship(session.deck, slide?.part ?? owner, id)
 
 				if (released === undefined) return undefined
 
@@ -219,9 +223,7 @@ function stateOf(session: EngineSession): ViewState {
 				: { target: `/${relationship.partName}`, external: false, type: relationship.type }
 		},
 		contentType: part =>
-			insertedContentType(session.deck, part) ??
-			parts.contentTypes.typeOf(partKey(part)) ??
-			releasedMediaBytes(session.deck, part)?.contentType,
+			insertedContentType(session.deck, part) ?? parts.contentTypes.typeOf(partKey(part)) ?? heldPart(session, part)?.contentType,
 		budgets: parts.budgets,
 		...(session.options.chartText === undefined ? {} : { chartText: session.options.chartText }),
 		// EMF/WMF pictures and OLE previews, converted into the drawing by the renderer.
@@ -231,7 +233,7 @@ function stateOf(session: EngineSession): ViewState {
 
 			if (entry !== undefined) return entry.uncompressedSize > limit ? undefined : await parts.opc.read(key)
 
-			const held = releasedMediaBytes(session.deck, part)?.bytes
+			const held = heldPart(session, part)?.bytes
 
 			return held === undefined || held.length > limit ? undefined : held
 		},
@@ -350,14 +352,25 @@ function smartArtHost(session: EngineSession, text: ViewText | undefined): Param
 	}
 }
 
-// The part a shape read from held markup (`raw`) is on.
-function shapeOwner(deck: Deck, raw: string): string | undefined {
+// The node read from held markup (`raw`), or with a shape that is.
+function nodeReading(deck: Deck, raw: string): SlideNode | undefined {
 	const holds = (shapes: readonly ShapeNode[]): boolean =>
 		shapes.some(shape => shape.src?.part === raw || (shape.children !== undefined && holds(shape.children)))
 
-	for (const node of deck.nodes.values()) if (holds(node.shapes)) return node.part
+	for (const node of deck.nodes.values()) if (node.src?.part === raw || holds(node.shapes)) return node
 
 	return undefined
+}
+
+// A part a save let go of that an undo put back (another slide's shape showed it), or one a restored slide holds until a
+// save adds it back.
+function heldPart(session: EngineSession, part: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined {
+	const { deck } = session
+
+	return (
+		releasedMediaBytes(deck, part) ??
+		(deck.format === "odp" || saveHistoryOf(deck) === undefined ? undefined : sessionEdits(session).restoredPart(part))
+	)
 }
 
 // A part the renderer reads as XML: an XML content type, pictures aside (an SVG picture is drawn from its bytes, and
@@ -376,6 +389,20 @@ async function readableXml(parts: ViewParts, key: string, slicing: Slicing): Pro
 
 		throw error
 	}
+}
+
+const SLIDE_PART = /\/(?:slide|notesSlide)$/u
+
+// The parts a restored slide's held part relates that no node of the deck stands for, pictures of the package aside.
+function heldTargets(session: EngineSession, parts: ViewParts, raw: string): string[] {
+	return (sessionEdits(session).rawRelationships(raw)?.all ?? []).flatMap(({ partName, type }) =>
+		partName === undefined ||
+		SLIDE_PART.test(type) ||
+		parts.refOf(`/${partName}`) !== undefined ||
+		(parts.opc.has(partName) && !isXml(parts.contentTypes.typeOf(partName)))
+			? []
+			: [`/${partName}`]
+	)
 }
 
 // A held part as readableXml reads one of the package.
@@ -478,9 +505,11 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 		state.aheadOf.set(ref, own)
 	}
 
-	// A slide no save wrote yet (a duplicate) names the relationships of the part it copies.
+	// A slide no save wrote yet names the relationships of the part it copies (a duplicate), or of the one its delete held.
 	let frontier = levels.flatMap(({ part, src }) =>
-		src?.format !== "pptx" || src.part === part || isRawPart(src.part) ? [part] : [part, src.part]
+		src?.format !== "pptx" || src.part === part
+			? [part]
+			: [part, ...(isRawPart(src.part) ? heldTargets(context.session, parts, src.part) : [src.part])]
 	)
 
 	for (let depth = 0; depth <= AHEAD_DEPTH && frontier.length > 0; depth++) {
@@ -510,7 +539,7 @@ async function prepare(context: CallContext, state: ViewState, ref: SlideRef): P
 				if (!relationship.external && !parts.opc.has(relationship.name)) next.push(`/${relationship.name}`)
 
 			if (!parts.opc.has(key)) {
-				const held = parts.document(part) === undefined && !state.documents.has(key) ? releasedMediaBytes(deck, part) : undefined
+				const held = parts.document(part) === undefined && !state.documents.has(key) ? heldPart(context.session, part) : undefined
 
 				if (held !== undefined) state.documents.set(key, heldXml(parts, held))
 
@@ -1053,7 +1082,7 @@ export async function readImage(
 
 	// An image a save let go of that an undo put back: the bytes the session holds for it.
 	if (entry === undefined) {
-		const held = heldImage(session.deck, part)
+		const held = heldImage(session, part)
 
 		return held === undefined || !IMAGE_TYPES.test(held.type.toLowerCase()) || !imageWithinBudget(held.bytes, parts.budgets)
 			? null
@@ -1196,19 +1225,15 @@ function release(canvas: RasterCanvas): void {
 	if (typeof close === "function") Reflect.apply(close, canvas, [])
 }
 
-function heldImage(deck: EngineSession["deck"], part: string): { readonly bytes: Uint8Array; readonly type: string } | undefined {
-	if (deck.format !== "odp") {
-		const released = releasedMediaBytes(deck, part)
+function heldImage(session: EngineSession, part: string): { readonly bytes: Uint8Array; readonly type: string } | undefined {
+	if (session.deck.format !== "odp") {
+		// (Or a picture another deck's master shows, held with it until a save writes it.)
+		const held = heldPart(session, part) ?? foreignDesignPart(session.deck, part)
 
-		if (released !== undefined) return { bytes: released.bytes, type: released.contentType }
-
-		// A picture another deck's master shows, held with it until a save writes it.
-		const design = foreignDesignPart(deck, part)
-
-		return design === undefined ? undefined : { bytes: design.bytes, type: design.contentType }
+		return held === undefined ? undefined : { bytes: held.bytes, type: held.contentType }
 	}
 
-	const held = heldOdpMedia(deck, part)
+	const held = heldOdpMedia(session.deck, part)
 
 	return held === undefined ? undefined : { bytes: held.bytes, type: held.mediaType }
 }

@@ -1,12 +1,7 @@
 import { relationshipKind } from "../../../docx/index"
 import { parseRelationships, partKey } from "../../../opc/index"
-import {
-	backgroundRaw,
-	foreignDesigns,
-	galleryDesigns,
-	type ForeignDesign,
-	type GalleryDesign
-} from "../../../presentation/edit/apply/design"
+import { foreignDesigns, galleryDesigns, type ForeignDesign, type GalleryDesign } from "../../../presentation/edit/apply/design"
+import { backgroundRaw } from "../../../presentation/background"
 import { customTheme, customThemes } from "../../../presentation/edit/themeScheme"
 import type { DeckChanges } from "../../../presentation/edit/apply"
 import type { RawPart } from "../../../presentation/edit/ops"
@@ -18,7 +13,15 @@ import type { FilenTheme } from "../../../templates/themes/model"
 import { LAYOUT_TYPES, layoutXml, masterXml, themeXml, type FilenLayoutType } from "../../../templates/themes/pptx"
 import { XmlEditor, decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../../xml/index"
 import { G, P_MAIN, partReader } from "../../read/xml"
-import { PART_CONTENT_TYPES, RELATIONSHIPS, XML_DECLARATION, zipName, type PackageWriter, type PendingRelationship } from "../parts"
+import {
+	PART_CONTENT_TYPES,
+	RELATIONSHIPS,
+	XML_DECLARATION,
+	releasedMediaRelationship,
+	zipName,
+	type PackageWriter,
+	type PendingRelationship
+} from "../parts"
 import type { EmitPiece, PptxEmitFamily } from "../types"
 import { imageId } from "./picture"
 import { listStyleXml } from "./text"
@@ -37,6 +40,19 @@ const THEME_RELATIONSHIP = `${RELATIONSHIPS}theme`
 const FIRST_ID = 2_147_483_648
 const LAST_ID = 4_294_967_295
 
+// Whether the relationship id `raw` names its picture's image by is the written slide's own for it (a copy written from
+// the model has others). An image the source already lacked stays as it was.
+function namesImage(context: EmitContext, background: Background, raw: Uint8Array): boolean {
+	const part = background.kind === "fill" && background.fill.kind === "picture" ? background.fill.part : undefined
+	const id = part === undefined ? undefined : /\s[\w.-]+:(?:embed|link)="([^"]+)"/u.exec(decodeUtf8(raw, 0, raw.length))?.[1]
+
+	if (part === undefined || id === undefined) return true
+
+	const target = context.parts.target(id) ?? releasedMediaRelationship(context.deck, context.parts.owner, id)?.name
+
+	return target !== undefined && partKey(target) === partKey(part)
+}
+
 // p:bg of a background as the model holds it ("" for none: the slide inherits its layout's); the source's bytes for
 // one an undo restored.
 export function backgroundMarkup(context: EmitContext, background: Background | undefined): string | Uint8Array | Refused {
@@ -44,7 +60,7 @@ export function backgroundMarkup(context: EmitContext, background: Background | 
 
 	const raw = backgroundRaw(background)
 
-	if (raw !== undefined) return raw
+	if (raw !== undefined && namesImage(context, background, raw)) return raw
 
 	if (background.kind === "ref")
 		return `<p:bg><p:bgRef idx="${String(background.idx)}">${background.color === undefined ? "" : colorXml(background.color)}</p:bgRef></p:bg>`

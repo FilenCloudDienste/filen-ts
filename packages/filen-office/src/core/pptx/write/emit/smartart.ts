@@ -10,6 +10,7 @@ import {
 	noteDiagramFrameWritten,
 	diagramDataAsItWas,
 	diagramOwnerTargets,
+	diagramPicture,
 	packageDrawingRel
 } from "../../../presentation/edit/apply/smartart"
 import {
@@ -28,7 +29,7 @@ import { INSERTED_IMAGE_ID, PART_IMAGE_ID } from "../../../smartart/emit"
 import { insertedImage, insertedImageWritten } from "../../../presentation/edit/apply/picture"
 import { encodeUtf8, escapeAttribute, NodeKind, parseXml, type XmlDocument } from "../../../xml/index"
 import { G } from "../../read/xml"
-import { RELATIONSHIP_TYPES, releasedMediaBytes, type RelatingWithId } from "../parts"
+import { heldPartBytes, RELATIONSHIP_TYPES, releasedMediaBytes, type RelatingWithId } from "../parts"
 import type { EmitPiece, EmitResult, PartsApi, PptxEmitFamily, PptxPartKind } from "../types"
 import { bareCNvPr, IMAGE_RELATIONSHIP, newCNvPr, Pieces, readerOf, shapeElement, sourceNode, xfrmXml, type EmitContext } from "./shape"
 
@@ -257,6 +258,18 @@ function drawingTarget(context: EmitContext, id: string): string | undefined {
 	return type === undefined || type === RELATIONSHIP_TYPES.diagramDrawing ? ownTarget(context, id) : undefined
 }
 
+// Whether the slide relates the drawing `part` under `id`: one a save let go of is related again (nothing but the data
+// this save writes names the id).
+function relatesDrawing(context: EmitContext, part: string, id: string): boolean {
+	const relating = context.parts as Partial<RelatingWithId>
+
+	return (
+		relating.relationshipType === undefined ||
+		relating.relationshipType(id) !== undefined ||
+		relating.relateWithId?.(part, RELATIONSHIP_TYPES.diagramDrawing, id) === true
+	)
+}
+
 // Writes `bytes` for `role`: into the slide's own part (keeping its relationship) when it has one, else as a new part
 // related from the slide.
 function writePart(context: EmitContext, role: DiagramPart, bytes: Uint8Array, own: Own): string {
@@ -310,9 +323,23 @@ function addHeld(
 
 	const added = parts.addPart(KINDS[role], bytes, DIAGRAM_CONTENT_TYPES[role], id === undefined ? undefined : { id })
 
-	for (const [rId, target] of pictures) parts.relateFrom?.(added.part, target, IMAGE_RELATIONSHIP, { id: rId })
+	for (const [rId, target] of pictures)
+		if (writeHeldPicture(context, target, added.part, rId) === undefined)
+			parts.relateFrom?.(added.part, target, IMAGE_RELATIONSHIP, { id: rId })
 
 	return added
+}
+
+// A picture part the package lacks written from the bytes held for it, related by `owner` under `id`: its name, undefined
+// when the package has it or nothing holds it.
+function writeHeldPicture(context: EmitContext, target: string, owner: string, id: string): string | undefined {
+	if (context.parts.has?.(target) !== false) return undefined
+
+	const held = heldPartBytes(context.deck, target) ?? diagramPicture(context.deck, target)
+
+	return held === undefined
+		? undefined
+		: context.parts.addPart("image", held.bytes, held.contentType, { from: owner, id, shared: held.bytes }).part
 }
 
 // A held drawing written as a part of its own under relationship `relId` of the slide, relating the pictures it names
@@ -364,7 +391,7 @@ function writeAsItWas(
 	if (relId === undefined) {
 		const bytes = detachedDrawingRelId(document) === undefined ? document.bytes : withDrawingReference(document, undefined)
 
-		return replaceOwn(context, own.part, bytes) ? { data: own.rId, drawing: undefined } : undefined
+		return replaceOwn(context, own.part, bytes) ? { data: own.rId, drawing: undefined, undrawn: true } : undefined
 	}
 	if (drawing === undefined) return undefined
 
@@ -404,12 +431,15 @@ interface Written {
 	readonly ids: Record<DefinitionRole, string>
 	readonly drawing: string | undefined
 	readonly known: boolean
+	// Written as it was, before a save drew it: a drawing nothing names is not the slide's.
+	readonly undrawn: boolean
 }
 
 // Diagram data written as new parts: the data's relationship id, and its drawing's.
 interface DataWritten {
 	readonly data: string
 	readonly drawing: string | undefined
+	readonly undrawn?: true
 }
 
 // The relationships of the diagram's four parts, writing those the session holds (and the drawing with the data).
@@ -418,6 +448,7 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 	const own = (role: DefinitionRole): Own => ownPart(context, shape, source, role)
 	let drawing: string | undefined
 	let known = true
+	let undrawn = false
 
 	for (const role of ROLES) {
 		const part = frame[role]
@@ -518,6 +549,7 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 		if (kept !== undefined) {
 			ids.data = kept.data
 			drawing = kept.drawing
+			undrawn = kept.undrawn === true
 
 			continue
 		}
@@ -576,7 +608,12 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 		const pictured = previous.part !== undefined && diagramDataHadPictures(context.deck, previous.part)
 		const detached = detachedDrawingRelId(document)
 		const oldDrawing = detached === undefined ? undefined : drawingTarget(context, detached)
-		const fresh = pictured || oldDrawing === undefined || sharedElsewhere(context, shape, oldDrawing)
+		const fresh =
+			pictured ||
+			detached === undefined ||
+			oldDrawing === undefined ||
+			sharedElsewhere(context, shape, oldDrawing) ||
+			!relatesDrawing(context, oldDrawing, detached)
 
 		drawing =
 			drawingXml === undefined
@@ -585,7 +622,7 @@ function writeParts(context: EmitContext, shape: ShapeNode, frame: DiagramFrame,
 		ids.data = writePart(context, "data", withDrawingReference(document, drawing), pictured ? NOT_OWN : previous)
 	}
 
-	return { ids: ids as Record<DefinitionRole, string>, drawing, known }
+	return { ids: ids as Record<DefinitionRole, string>, drawing, known, undrawn }
 }
 
 // A diagram whose data names pictures by pending ids: its drawing (when laid out) and its data written as new parts,
@@ -644,7 +681,10 @@ function writePictureData(context: EmitContext, shape: ShapeNode, frame: Diagram
 		} else {
 			target = pendingId.slice(PART_IMAGE_ID.length)
 
-			if (parts.has?.(target) === false) return refused("stale", `the picture ${target} is no longer in the package`)
+			const back = writeHeldPicture(context, target, data.part, rId)
+
+			if (back !== undefined) target = back
+			else if (parts.has?.(target) === false) return refused("stale", `the picture ${target} is no longer in the package`)
 		}
 
 		// A part this save had stored already for the same bytes is related here too.
@@ -883,7 +923,7 @@ function releaseUnnamed(context: EmitContext, shape: ShapeNode, source: SourceGr
 
 		const target = parts.target(id)
 
-		parts.unrelate(id)
+		parts.unrelate(id, written.undrawn && parts.relationshipType?.(id) === RELATIONSHIP_TYPES.diagramDrawing)
 
 		if (target !== undefined) parts.letGo(target)
 	}

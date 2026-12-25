@@ -74,6 +74,14 @@ describe("finding a shape again after it moved out of or into a group", () => {
 		expect(resolvePath(after, structuralPath(before, find(before, "sp", 12)))).toBeUndefined()
 	})
 
+	it("finds a branch's shape in the same branch", () => {
+		const before = slide(alternate(shape(12)))
+		const after = slide(group(10, alternate(shape(12))))
+		const path = structuralPath(before, find(before, "sp", 12, 1))
+
+		expect(resolvePath(after, path)).toBe(find(after, "sp", 12, 1))
+	})
+
 	it("finds a shape of an mc:AlternateContent in the branch it was in", () => {
 		const before = slide(shape(11) + alternate(shape(12)))
 		const after = slide(group(20, shape(11) + alternate(shape(12))) + alternate(shape(13)))

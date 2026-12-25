@@ -20,6 +20,7 @@ import {
 	PATH_QUAD,
 	refused,
 	slideRef,
+	type Background,
 	type CustomPath,
 	type FillProps,
 	type Geometry,
@@ -144,6 +145,16 @@ function normalXfrm(shape: ShapeNode): Xfrm | undefined {
 	return { ...xfrm, chX: xfrm.chX ?? xfrm.x, chY: xfrm.chY ?? xfrm.y, chCx: xfrm.chCx ?? xfrm.cx, chCy: xfrm.chCy ?? xfrm.cy }
 }
 
+// Whether a slide has a background of its own and what it is, its colours and the rest as written: "picture" where the
+// image is there, for one the model has.
+function normalBackground(background: Background | undefined): string | undefined {
+	if (background?.kind !== "fill") return background?.kind
+
+	const { fill } = background
+
+	return fill.kind === "picture" && fill.part === undefined && fill.inserted === undefined ? "picture without its image" : fill.kind
+}
+
 function normalShape(shape: ShapeNode, partOf: PartOf): Record<string, unknown> {
 	const props = shape.props
 	const text = shape.text === undefined ? undefined : normalText(shape.text, props?.bodyPr)
@@ -166,6 +177,8 @@ function normalShape(shape: ShapeNode, partOf: PartOf): Record<string, unknown> 
 			ln: props?.ln,
 			effects: props?.effects?.effects,
 			table: shape.frame?.kind === "table" ? normalTable(shape.frame.table) : undefined,
+			// Read back as an unknown object where the slide lacks the relationship its frame names.
+			diagram: shape.frame?.kind === "smartart" ? true : undefined,
 			children: shape.children?.map(child => normalShape(child, partOf))
 		},
 		partOf
@@ -188,6 +201,7 @@ export function normalSlide(part: string, node: SlideNode, layoutPart: string | 
 					node.clrMapOvr ??
 					(node.kind === "master" || node.kind === "notesMaster" || node.kind === "handoutMaster" ? undefined : "master"),
 				hf: node.hf,
+				background: normalBackground(node.background),
 				shapes: node.shapes.map(shape => normalShape(shape, partOf))
 			},
 			partOf
@@ -399,11 +413,12 @@ function fillsBehind(expected: unknown, read: readonly ShapeNode[]): void {
 	}
 }
 
-// What one written slide reads back as.
+// What one written slide reads back as; `listed`: the slides the package lists (by part key), all a link can go to.
 async function readWritten(
 	final: FinalPackage,
 	part: string,
-	parsed: Map<string, XmlDocument>
+	parsed: Map<string, XmlDocument>,
+	listed: ReadonlySet<string>
 ): Promise<{ node: SlideNode; layout: string | undefined; partOf: PartOf } | Refused> {
 	const name = part.startsWith("/") ? part.slice(1) : part
 
@@ -452,7 +467,9 @@ async function readWritten(
 		themeOf: () => undefined,
 		...(chartex === undefined ? {} : { chartex }),
 		action: (reader, rels, target) =>
-			classifyHyperlink(reader, rels, target, name => (relationshipTo(rels, name) === "slide" ? refOf(name) : undefined))
+			classifyHyperlink(reader, rels, target, name =>
+				relationshipTo(rels, name) === "slide" && listed.has(partKey(name)) ? refOf(name) : undefined
+			)
 	})
 	// Slide → layout, layout → master, notes → notes master.
 	const parentType = { slide: "/slideLayout", layout: "/slideMaster", notes: "/notesMaster" }[read.node.kind as "slide"]
@@ -511,6 +528,9 @@ function relationshipTo(rels: Relationships, target: string): string | undefined
 	return found?.type.slice(found.type.lastIndexOf("/") + 1)
 }
 
+// What the expected side leaves out where the model does not say (geometry is read from edits only).
+const UNSET: ReadonlySet<string> = new Set(["geometry", "fill", "ln", "effects", "diagram"])
+
 // The differences between an expected and a written value, by path ("" when equal); group values the expectation
 // leaves out (an unedited fill is the source's) are not compared.
 function difference(expected: unknown, written: unknown, path: string): string {
@@ -527,7 +547,7 @@ function difference(expected: unknown, written: unknown, path: string): string {
 		const right = written as Record<string, unknown>
 
 		for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
-			if ((key === "geometry" || key === "fill" || key === "ln" || key === "effects") && left[key] === undefined) continue
+			if (UNSET.has(key) && left[key] === undefined) continue
 
 			const inner = difference(left[key], right[key], `${path}.${key}`)
 
@@ -597,9 +617,10 @@ function markupIds(document: XmlDocument): Set<string> {
 export async function verifyFinal(final: FinalPackage, expectation: GateExpectation): Promise<Refused | undefined> {
 	// Documents parsed once for every check (keyed by part key).
 	const parsed = new Map<string, XmlDocument>()
+	const listed = new Set(expectation.slideParts.map(part => partKey(part)))
 
 	for (const expected of expectation.slides) {
-		const written = await readWritten(final, expected.part, parsed)
+		const written = await readWritten(final, expected.part, parsed, listed)
 
 		if ("kind" in written) return written
 

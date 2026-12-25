@@ -136,6 +136,33 @@ export function inheritedDeclarations(document: XmlDocument, node: number): Read
 	return parent <= 0 ? ns.inScope(document.documentElement()) : ns.inScope(parent)
 }
 
+// An element's bytes with the namespace declarations in scope at it added to its start tag.
+export function withDeclarations(document: XmlDocument, node: number): Uint8Array {
+	const raw = document.raw(node)
+	const own = new Set(document.attributes(node).map(attribute => attribute.name))
+	let extra = ""
+
+	for (const [prefix, uri] of inheritedDeclarations(document, node)) {
+		const name = prefix === "" ? "xmlns" : `xmlns:${prefix}`
+
+		if (own.has(name) || uri === "") continue
+
+		extra += ` ${name}="${escapeAttribute(uri)}"`
+	}
+
+	if (extra === "") return raw
+
+	const nameEnd = 1 + encodeUtf8(document.name(node)).length
+	const head = encodeUtf8(extra)
+	const out = new Uint8Array(raw.length + head.length)
+
+	out.set(raw.subarray(0, nameEnd), 0)
+	out.set(head, nameEnd)
+	out.set(raw.subarray(nameEnd), nameEnd + head.length)
+
+	return out
+}
+
 const WRAPPER = "canonical-scope"
 
 // Markup (one element, as bytes) parsed in the namespace scope `scope` (prefix → URI): the document and the element.

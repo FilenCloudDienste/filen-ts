@@ -184,6 +184,10 @@ export function copiedKind(type: string): boolean {
 	return type === MODERN_COMMENTS || type === CHARTEX || COPIED_KINDS.has(relationshipKind(type) ?? "")
 }
 
+function diagramKind(type: string): boolean {
+	return relationshipKind(type)?.startsWith("diagram") === true
+}
+
 export interface PendingRelationship {
 	readonly id: string
 	readonly type: string
@@ -572,6 +576,12 @@ export function releasedMediaBytes(deck: object, part: string): { readonly bytes
 	return { bytes: held.bytes, contentType: held.contentType }
 }
 
+// The bytes of a part held for an undo by a save that let it go, or by the deck's edits (an imported slide's picture no
+// save has written).
+export function heldPartBytes(deck: object, part: string): { readonly bytes: Uint8Array; readonly contentType: string } | undefined {
+	return releasedMediaBytes(deck, part) ?? heldParts.get(deck)?.(part, false)
+}
+
 // A relationship held without its part's bytes, whose part key passes `test`.
 function unreadMedia(deck: object, test: (key: string) => boolean): ReleasedMedia | undefined {
 	for (const byId of releasedMedia.get(deck)?.values() ?? [])
@@ -704,14 +714,22 @@ export function droppedJump(deck: object, owner: string, id: string): SlideRef |
 }
 
 // Lets go of released media no step the history holds names: `named` (owner part key → relationship ids the held
-// markup of its shapes names).
-export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, ReadonlySet<string>>): void {
+// markup of its shapes names). `parts`: keys of the parts a frame names itself (a diagram's do), whichever slide related them.
+export function keepReleasedMedia(
+	deck: object,
+	named: ReadonlyMap<string, ReadonlySet<string>>,
+	parts: ReadonlySet<string> = new Set()
+): void {
 	const owners = releasedMedia.get(deck)
 
 	if (owners === undefined) return
 
 	// Bytes let go of here that a kept relationship lacks go to it.
 	const loose = new Map<string, ReleasedMedia>()
+	const holds = (ids: ReadonlySet<string> | undefined, id: string, media: ReleasedMedia): boolean =>
+		ids?.has(id) === true ||
+		(media.with !== undefined && ids?.has(media.with) === true) ||
+		(diagramKind(media.type) && parts.has(partKey(media.name)))
 	// A kept relationship's target keeps what is held for it as an owner (a pasted chart's workbook), transitively.
 	const kept = new Set<string>()
 	const keep = (owner: string): void => {
@@ -725,8 +743,7 @@ export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, Reado
 	for (const [owner, byId] of owners) {
 		const ids = named.get(owner)
 
-		for (const [id, media] of byId)
-			if (ids?.has(id) === true || (media.with !== undefined && ids?.has(media.with) === true)) keep(partKey(media.name))
+		for (const [id, media] of byId) if (holds(ids, id, media)) keep(partKey(media.name))
 	}
 
 	for (const [owner, byId] of owners) {
@@ -734,7 +751,7 @@ export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, Reado
 
 		if (!kept.has(owner))
 			for (const [id, media] of byId)
-				if (ids?.has(id) !== true && !(media.with !== undefined && ids?.has(media.with) === true)) {
+				if (!holds(ids, id, media)) {
 					byId.delete(id)
 
 					if (media.bytes !== undefined) loose.set(partKey(media.name), media)
@@ -744,6 +761,17 @@ export function keepReleasedMedia(deck: object, named: ReadonlyMap<string, Reado
 	}
 
 	for (const { name, bytes, contentType } of loose.values()) if (bytes !== undefined) holdPartBytes(deck, name, bytes, contentType)
+}
+
+// The parts of the package the last snapshot of a deck leaves out of its file, for what is deleted while it uploads.
+const deckLeaving = new WeakMap<object, ReadonlySet<string>>()
+
+export function noteDeckLeaving(deck: object, parts: readonly string[]): void {
+	deckLeaving.set(deck, new Set(parts.map(partKey)))
+}
+
+export function leavesDeck(deck: object, part: string): boolean {
+	return deckLeaving.get(deck)?.has(partKey(part)) === true
 }
 
 export function noteDeckReleased(deck: object, parts: readonly string[]): void {
@@ -1356,7 +1384,7 @@ export class PackageWriter {
 
 				return true
 			},
-			unrelate: rId => {
+			unrelate: (rId, undrawn) => {
 				const edit = this.relationshipsOf(ownerName)
 				const relationship = edit.byId(rId)
 
@@ -1367,7 +1395,7 @@ export class PackageWriter {
 				if (this.deck !== undefined && !this.scratch) noteId(droppedIds, this.deck, partKey(ownerName), rId)
 				if (!relationship.external) this.unrelated.push(relationship.target)
 				if (relationshipKind(relationship.type) === "diagramDrawing")
-					this.unrelatedDrawings.push({ owner: partKey(ownerName), relationship })
+					(undrawn === true ? this.undrawn : this.unrelatedDrawings).push({ owner: partKey(ownerName), relationship })
 			},
 			targetFrom: (from, rId) => {
 				const relationship = this.relationshipEdits.get(partKey(from.startsWith("/") ? from.slice(1) : from))?.byId(rId)
@@ -1542,6 +1570,8 @@ export class PackageWriter {
 	private readonly releasing: Released[] = []
 	// Diagram drawings emits unrelated: one whose diagram the save lets go of too is held with it (releaseDrawings).
 	private readonly unrelatedDrawings: Released[] = []
+	// Those of them no written data names in their place.
+	private readonly undrawn: Released[] = []
 	// Parts planned to go once every other part is written (planRemoval), by key.
 	private readonly leaving = new Set<string>()
 	// Released relationships this save holds whose part is in the package yet: its bytes are read when it goes.
@@ -1592,6 +1622,8 @@ export class PackageWriter {
 
 		const candidates: string[] = []
 		const seen = new Set<string>()
+		// The diagram parts among them whose bytes the delete of their slide holds.
+		const restorable = new Set<string>()
 		const visit = (key: string): void => {
 			for (const relationship of live.get(key)?.all ?? []) {
 				if (relationship.external) continue
@@ -1602,6 +1634,9 @@ export class PackageWriter {
 
 				seen.add(target)
 				candidates.push(target)
+
+				if (this.deck !== undefined && diagramKind(relationship.type) && heldParts.get(this.deck)?.(target, true) !== undefined)
+					restorable.add(target)
 			}
 		}
 
@@ -1616,7 +1651,7 @@ export class PackageWriter {
 				if ((referrers.get(key) ?? []).some(source => source !== key && !gone.has(source))) continue
 
 				// A part the session may name again stays, the session's to leave out once nothing names it.
-				if (this.kept.has(key) || this.heldLarge(key, live)) {
+				if ((this.kept.has(key) && !restorable.has(key)) || this.heldLarge(key, live)) {
 					this.released.push(this.opc.entry(key)?.name ?? key)
 
 					continue
@@ -1950,6 +1985,12 @@ export class PackageWriter {
 
 	// The base parts emits unrelated (PartsApi.unrelate) that nothing relates now, removed with what only they kept.
 	async removeUnrelated(dangling: (source: string, relationship: PendingRelationship) => Promise<void>): Promise<void> {
+		// A drawing whose data was written over by data that names none (an undo of a text edit a save drew): held for the
+		// redo, which draws it again, and not left in the package.
+		const undrawn = new Set(this.undrawn.map(({ relationship }) => partKey(relationship.target)))
+
+		this.releasing.push(...this.undrawn.splice(0))
+
 		if (this.unrelated.length === 0) return this.holdReleased()
 
 		const live = this.liveRelationships(await this.everyRelationship())
@@ -1963,7 +2004,9 @@ export class PackageWriter {
 		// bytes (restoreMedia). A medium (audio, video) or a part over DEFLATE_HELD is never held whole, nor is a part one
 		// would go with (a chart's workbook): while a step the history holds names it, it stays in the package unrelated,
 		// the session's to leave out once none does.
+		// The session keeps the parts of the diagrams its saves wrote (`kept`), but those of one deleted leave as they do.
 		const media = new Set<string>()
+		const diagrams = new Set<string>()
 		// What leaves with the save: the removed parts and the released ones, with all only they relate.
 		const leaving =
 			this.releasing.length === 0 ? new Set<string>() : this.plan([...this.leaving, ...keys.filter(key => !related.has(key))], live)
@@ -1999,6 +2042,8 @@ export class PackageWriter {
 			) {
 				media.add(key)
 
+				if (diagramKind(type)) diagrams.add(key)
+
 				continue
 			}
 
@@ -2010,7 +2055,7 @@ export class PackageWriter {
 		const loose = keys.filter(
 			key =>
 				!related.has(key) &&
-				!this.kept.has(key) &&
+				(!this.kept.has(key) || (media.has(key) && (undrawn.has(key) || diagrams.has(key)))) &&
 				(media.has(key) || (!this.held.has(key) && !(this.holdAll && this.released.some(name => partKey(name) === key)))) &&
 				this.opc.entry(key) !== undefined
 		)

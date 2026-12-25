@@ -1,15 +1,17 @@
 import type { SourceRef } from "../presentation/model"
-import { NodeKind, type XmlDocument } from "../xml/index"
+import { decodeUtf8, NodeKind, type XmlDocument } from "../xml/index"
 
 // An element of one document found again in another written from it (a save's rewrite, a slide's copy): by the path
 // from the root, each step an element's name and its position among same-named siblings, and for a shape its cNvPr id
 // too, and for a time node its cTn id (the position then counts only siblings with that id, which a source may
-// repeat).
+// repeat: shapes that share one are told apart by what they hold, counterparts).
 
 export interface PathStep {
 	readonly name: string
 	readonly id: string | undefined
 	readonly ordinal: number
+	// Of a shape: the document the path was taken in, and its element there.
+	readonly shape?: { readonly document: XmlDocument; readonly node: number }
 }
 
 const ELEMENT = NodeKind.Element
@@ -85,7 +87,7 @@ export function structuralPath(document: XmlDocument, node: number): readonly Pa
 			if (document.name(sibling) === name && (id === undefined || shapeId(document, sibling) === id)) ordinal++
 		}
 
-		steps.push({ name, id, ordinal })
+		steps.push({ name, id, ordinal, ...(id === undefined || isTimeId(id) ? {} : { shape: { document, node: at } }) })
 	}
 
 	return steps.reverse()
@@ -99,6 +101,13 @@ export function resolvePath(document: XmlDocument, path: readonly PathStep[] | u
 
 	if (root === undefined || node < 0 || document.name(node) !== root.name) return undefined
 
+	for (let k = path.length - 1; k > 0; k--) {
+		const { id, name, shape } = path[k] as PathStep
+		const twin = shape === undefined ? undefined : counterparts(shape.document, document, `${name} ${String(id)}`)?.get(shape.node)
+
+		if (twin !== undefined) return below(document, twin, path.slice(k + 1)) ?? movedShape(document, path, k + 1)
+	}
+
 	for (const step of rest) {
 		node = childAt(document, node, step)
 
@@ -108,13 +117,24 @@ export function resolvePath(document: XmlDocument, path: readonly PathStep[] | u
 	return node
 }
 
+// The element `steps` lead to from `node`.
+export function below(document: XmlDocument, node: number, steps: readonly PathStep[]): number | undefined {
+	for (const step of steps) {
+		node = childAt(document, node, step)
+
+		if (node < 0) return undefined
+	}
+
+	return node
+}
+
 function childAt(document: XmlDocument, node: number, step: PathStep): number {
-	let ordinal = 0
+	let place = 0
 
 	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 		if (document.name(child) !== step.name) continue
 		if (step.id !== undefined && shapeId(document, child) !== step.id) continue
-		if (ordinal++ === step.ordinal) return child
+		if (place++ === step.ordinal) return child
 	}
 
 	return -1
@@ -122,13 +142,13 @@ function childAt(document: XmlDocument, node: number, step: PathStep): number {
 
 // A shape moved into or out of a group (grouped, ungrouped) has another path in the document written since: it is
 // found by its cNvPr id, unique on a slide (ECMA-376 §19.3.1.12), and the rest of the path is taken from it. An id the
-// document lacks or two elements share (an mc:AlternateContent's branches) is passed over for the next one outwards
-// (the wrapper's, which moved whole: not where a shape outside it repeats the id).
-function movedShape(document: XmlDocument, path: readonly PathStep[]): number | undefined {
+// document lacks or two elements share (an mc:AlternateContent's branches) is passed over for the next one outwards (the
+// wrapper's, which moved whole: not where a shape outside it repeats the id), down to the step `first`.
+function movedShape(document: XmlDocument, path: readonly PathStep[], first = 0): number | undefined {
 	const index = shapesById(document)
 	let shared: readonly number[] = []
 
-	for (let anchor = path.length - 1; anchor >= 0; anchor--) {
+	for (let anchor = path.length - 1; anchor >= first; anchor--) {
 		const step = path[anchor]
 
 		if (step?.id === undefined || isTimeId(step.id)) continue
@@ -142,16 +162,127 @@ function movedShape(document: XmlDocument, path: readonly PathStep[]): number | 
 			continue
 		}
 
-		let node = found[0] as number
+		const node = found[0] as number
 
 		if (step.id.startsWith(WRAPPED) && !shared.every(at => within(document, at, node))) return undefined
 
-		for (let k = anchor + 1; k < path.length && node >= 0; k++) node = childAt(document, node, path[k] as PathStep)
-
-		return node < 0 ? undefined : node
+		return below(document, node, path.slice(anchor + 1))
 	}
 
 	return undefined
+}
+
+// The shapes `key` names in one document and in one written from it, by their elements, where either has several (a source
+// may repeat an id): those that hold the most of the same markup go together, of equal ones those next in order. One left
+// over has none. A shape in an mc:AlternateContent goes with its wrapper.
+const twins = new WeakMap<XmlDocument, WeakMap<XmlDocument, Map<string, ReadonlyMap<number, number>>>>()
+
+// More of them to compare than this are taken in their order.
+const MAX_COMPARED = 200
+
+function counterparts(from: XmlDocument, to: XmlDocument, key: string): ReadonlyMap<number, number> | undefined {
+	const own = shapesById(from).get(key) ?? []
+	const written = shapesById(to).get(key) ?? []
+
+	if (own.length < 2 && written.length < 2) return undefined
+
+	const byTarget = twins.get(from) ?? new WeakMap<XmlDocument, Map<string, ReadonlyMap<number, number>>>()
+	const known = byTarget.get(to) ?? new Map<string, ReadonlyMap<number, number>>()
+	let pairs = known.get(key)
+
+	if (pairs === undefined) {
+		pairs = paired(from, unwrapped(from, own), to, unwrapped(to, written))
+		known.set(key, pairs)
+		byTarget.set(to, known)
+		twins.set(from, byTarget)
+	}
+
+	return pairs
+}
+
+function unwrapped(document: XmlDocument, shapes: readonly number[]): number[] {
+	return shapes.filter(shape => {
+		for (let up = document.parent(shape); up > 0; up = document.parent(up))
+			if (document.localName(up) === "AlternateContent") return false
+
+		return true
+	})
+}
+
+function paired(from: XmlDocument, own: readonly number[], to: XmlDocument, written: readonly number[]): ReadonlyMap<number, number> {
+	const pairs = new Map<number, number>()
+
+	if (own.length < 2 && written.length < 2) return pairs
+
+	const byMarkup = (document: XmlDocument, nodes: readonly number[]): Map<string, number[]> => {
+		const groups = new Map<string, number[]>()
+
+		for (const node of nodes) {
+			const markup = decodeUtf8(document.raw(node))
+			const same = groups.get(markup)
+
+			if (same === undefined) groups.set(markup, [node])
+			else same.push(node)
+		}
+
+		return groups
+	}
+	const unchanged = byMarkup(to, written)
+	const taken = new Set<number>()
+
+	// As many with the same markup in both: written as they were.
+	for (const [markup, nodes] of byMarkup(from, own)) {
+		const same = unchanged.get(markup) ?? []
+
+		if (same.length !== nodes.length) continue
+
+		nodes.forEach((node, k) => {
+			pairs.set(node, same[k] as number)
+			taken.add(same[k] as number)
+		})
+	}
+
+	const rest = own.filter(node => !pairs.has(node))
+	const free = written.filter(node => !taken.has(node))
+	const compared = Math.max(rest.length, free.length) <= MAX_COMPARED
+	const pieces = free.map(node => (compared ? piecesOf(to, node) : new Set<string>()))
+	const matches = rest.flatMap((node, k) => {
+		const mine = compared ? piecesOf(from, node) : new Set<string>()
+
+		return free.flatMap((other, j) => {
+			if (!compared && j !== k) return []
+
+			let score = 0
+
+			for (const piece of mine) if (pieces[j]?.has(piece) === true) score += piece.length
+
+			return [{ node, other, score, apart: Math.abs(k - j) }]
+		})
+	})
+
+	for (const { node, other } of matches.sort((a, b) => b.score - a.score || a.apart - b.apart)) {
+		if (pairs.has(node) || taken.has(other)) continue
+
+		pairs.set(node, other)
+		taken.add(other)
+	}
+
+	return pairs
+}
+
+// The markup of the elements two levels into a shape (of a wrapper, its first shape): its name, geometry, each paint and
+// each paragraph.
+function piecesOf(document: XmlDocument, shape: number): Set<string> {
+	const pieces = new Set<string>()
+	const top = document.localName(shape) === "AlternateContent" ? document.firstChildElement(document.firstChildElement(shape)) : shape
+
+	if (top < 0) return pieces
+
+	for (let part = document.firstChildElement(top); part >= 0; part = document.nextSiblingElement(part))
+		for (let piece = document.firstChildElement(part); piece >= 0; piece = document.nextSiblingElement(piece))
+			pieces.add(decodeUtf8(document.raw(piece)))
+
+	return pieces
 }
 
 function within(document: XmlDocument, node: number, owner: number): boolean {

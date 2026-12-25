@@ -1,8 +1,19 @@
-import { slideRef, slideViewAids, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type SourceRef } from "../model"
+import {
+	slideRef,
+	slideViewAids,
+	type Action,
+	type Deck,
+	type Refused,
+	type ShapeNode,
+	type SlideNode,
+	type SlideRef,
+	type SourceRef
+} from "../model"
 import type { DeckChanges, Dirt, PartChanges, Touch } from "./apply"
 import { UNKNOWN_FINGERPRINT, touchKey, type DeckHistory, type Fingerprint, type FingerprintOf, type TouchKey } from "./history"
 import { commentsValue } from "../comments"
 import { notesValue } from "../notes"
+import { JUMP_REPLACEMENT } from "./integrity"
 import { customThemesValue } from "./themeScheme"
 
 // What differs from the saved state, recomputed from the history's dirty keys: a key is dirty when the model's
@@ -48,7 +59,11 @@ function digestBytes(bytes: Uint8Array): string {
 	return `${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}.${bytes.length.toString(36)}`
 }
 
-function serialize(value: unknown, out: string[]): void {
+function isSlideJump(value: object): value is Extract<Action, { kind: "slide" }> {
+	return "kind" in value && value.kind === "slide" && "slide" in value && typeof value.slide === "number"
+}
+
+function serialize(value: unknown, out: string[], gone?: (slide: SlideRef) => boolean): void {
 	if (value === undefined) {
 		out.push("u")
 
@@ -71,7 +86,7 @@ function serialize(value: unknown, out: string[]): void {
 		out.push("[")
 
 		for (const item of value) {
-			serialize(item, out)
+			serialize(item, out, gone)
 			out.push(",")
 		}
 
@@ -84,11 +99,17 @@ function serialize(value: unknown, out: string[]): void {
 		out.push("[")
 
 		for (const item of value) {
-			serialize(item, out)
+			serialize(item, out, gone)
 			out.push(",")
 		}
 
 		out.push("]")
+
+		return
+	}
+
+	if (gone !== undefined && isSlideJump(value) && gone(value.slide)) {
+		serialize(JUMP_REPLACEMENT, out)
 
 		return
 	}
@@ -101,7 +122,7 @@ function serialize(value: unknown, out: string[]): void {
 		if (field === undefined || LEFT_OUT.has(key)) continue
 
 		out.push(key, ":")
-		serialize(field, out)
+		serialize(field, out, gone)
 		out.push(",")
 	}
 
@@ -121,11 +142,12 @@ export function cloneModel<T>(value: T): T {
 	return out as T
 }
 
-// A stable digest of a model value (source refs, revisions and locks left out).
-export function digestOf(value: unknown): string {
+// A stable digest of a model value (source refs, revisions and locks left out). `gone`: jumps to the slides it names count
+// as the ones to the next slide a save writes for them.
+export function digestOf(value: unknown, gone?: (slide: SlideRef) => boolean): string {
 	const out: string[] = []
 
-	serialize(value, out)
+	serialize(value, out, gone)
 
 	const text = out.join("")
 
@@ -348,6 +370,8 @@ function shapeValue(at: ShapeAt, dirt: string): unknown {
 
 // The model's fingerprint of each touch key, now.
 export function deckFingerprints(deck: Deck, sourceBytes: SourceBytes): FingerprintOf {
+	const gone = (slide: SlideRef): boolean => !deck.slides.includes(slide)
+
 	return key => {
 		const parsed = parseTouchKey(key)
 
@@ -367,17 +391,20 @@ export function deckFingerprints(deck: Deck, sourceBytes: SourceBytes): Fingerpr
 					const { xfrm: _xfrm, props: _props, style: _style, text: _text, children: _children, ...own } = at.shape
 
 					return {
-						digest: digestOf({
-							own,
-							parent: at.parent,
-							source: sourceDigest(at.shape.src, sourceBytes)
-						}),
+						digest: digestOf(
+							{
+								own,
+								parent: at.parent,
+								source: sourceDigest(at.shape.src, sourceBytes)
+							},
+							gone
+						),
 						exists: true,
 						part: node.part
 					}
 				}
 
-				return { digest: digestOf(shapeValue(at, parsed.dirt)), exists: true, part: node.part }
+				return { digest: digestOf(shapeValue(at, parsed.dirt), gone), exists: true, part: node.part }
 			}
 			case "slide": {
 				const node = deck.nodes.get(parsed.slide)

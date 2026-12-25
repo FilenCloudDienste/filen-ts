@@ -53,7 +53,9 @@ import {
 	equationShape,
 	equationWrapper,
 	sameModel,
+	rawShape,
 	sameShape,
+	shapeElement,
 	sourceNode,
 	xfrmXml,
 	type EmitContext,
@@ -78,7 +80,9 @@ import {
 	droppedJump,
 	droppedRelationshipIds,
 	heldRelationshipIds,
+	noteDeckLeaving,
 	noteDeckReleased,
+	carriedPart,
 	copiedKind,
 	modelName,
 	relationshipsPartBytes,
@@ -350,12 +354,15 @@ function branchCopies(r: PartReader, unit: number, element: number): number[] {
 	}
 	const id = idOf(element)
 	const top = branchChild(element)
+	const wrapper = document.parent(document.parent(element))
 	const out: number[] = []
 
 	if (unit === element) return [element]
 
 	for (let node = unit + 1; node < document.count && document.start(node) < document.end(unit); node++) {
-		if (r.group(node) !== r.group(element) || (r.local(node) !== local && !(top && branchChild(node)))) continue
+		if (r.group(node) !== r.group(element)) continue
+		// (A shape inside it may repeat the id.)
+		if (top ? !branchChild(node) || document.parent(document.parent(node)) !== wrapper : r.local(node) !== local) continue
 		if (idOf(node) === id) out.push(node)
 	}
 
@@ -1496,14 +1503,33 @@ class Splice {
 		for (const name of names) {
 			const zip = zipName(name)
 
-			if (out.has(name.toLowerCase()) || !this.writer.opc.has(zip)) continue
+			if (out.has(name.toLowerCase())) continue
 
-			const document = await this.writer.loadDocument(zip)
-			const relId = diagramDrawingRelId(document)
 			const targets = new Map<string, string>()
+			let document: XmlDocument
 
-			for (const relationship of (await this.writer.opc.relationships(zip)).all)
-				if (!relationship.external && relationship.partName !== undefined) targets.set(relationship.id, `/${relationship.partName}`)
+			if (this.writer.opc.has(zip)) {
+				document = await this.writer.loadDocument(zip)
+
+				for (const relationship of (await this.writer.opc.relationships(zip)).all)
+					if (!relationship.external && relationship.partName !== undefined)
+						targets.set(relationship.id, `/${relationship.partName}`)
+			} else {
+				// One a save let go of, named again by an undo or a redo.
+				const held = carriedPart(this.deck, zip)
+
+				if (held === undefined) continue
+
+				try {
+					document = parseXml(held.bytes)
+				} catch {
+					continue
+				}
+
+				for (const { id, name: target, external } of held.relationships) if (!external) targets.set(id, modelName(zipName(target)))
+			}
+
+			const relId = diagramDrawingRelId(document)
 
 			if (relId !== undefined) notePackageDrawingRel(this.deck, name, relId)
 
@@ -2059,11 +2085,13 @@ class Splice {
 
 		for (const [at, markup] of overlay) editor.replace(at, markup)
 
+		const kept = keptMembers(node.shapes)
+
 		for (const [id, dirt] of change.shapes) {
 			const shape = shapeById(node.shapes, id)
 
-			// One kept inside mc:AlternateContent is the overlay's.
-			if (shape?.src === undefined || shape.lock === "alternateContent") continue
+			// One kept inside mc:AlternateContent, or in a group kept there, is the overlay's.
+			if (shape?.src === undefined || shape.lock === "alternateContent" || kept.has(shape)) continue
 
 			const element = shape.src.node
 
@@ -2673,9 +2701,60 @@ function withId(document: XmlDocument, node: number, id: number): string {
 	return `${decodeUtf8(document.bytes, document.start(node), from)}${String(id)}${decodeUtf8(document.bytes, to, document.end(node))}`
 }
 
+// The members of the groups kept inside mc:AlternateContent, however deep.
+function keptMembers(shapes: readonly ShapeNode[]): ReadonlySet<ShapeNode> {
+	const out = new Set<ShapeNode>()
+
+	walk(shapes, shape => {
+		if (shape.lock === "alternateContent" || out.has(shape)) for (const child of shape.children ?? []) out.add(child)
+	})
+
+	return out
+}
+
+// The source elements of the kept groups' members an undo put back on markup of their own, by their place in the group:
+// members are never added, moved or removed.
+function placesOf(
+	context: EmitContext,
+	r: PartReader,
+	shapes: readonly ShapeNode[],
+	members: ReadonlySet<ShapeNode>
+): Map<ShapeNode, number> {
+	const out = new Map<ShapeNode, number>()
+
+	walk(shapes, group => {
+		const element = sourceNode(context, group.src)
+		const children = group.children ?? []
+
+		if (element < 0 || !children.some(child => members.has(child) && sourceNode(context, child.src) < 0)) return
+
+		const units = sourceUnits(r, element)
+
+		if (units.length !== children.length) return
+
+		for (const [k, child] of children.entries())
+			if (child.src?.format === "pptx" && sourceNode(context, child.src) < 0) out.set(child, units[k] as number)
+	})
+
+	return out
+}
+
+// Whether a member of a kept group links elsewhere than its source: the one change an edit makes to a member locked with
+// the group (the slide it went to deleted, or back).
+function relinked(shape: ShapeNode, before: ShapeNode): boolean {
+	const links = ({ actions, text }: ShapeNode): unknown[] => [
+		actions,
+		...(text?.paragraphs ?? []).flatMap(({ runs }) =>
+			runs.map(run => (run.kind === "opaque" ? undefined : [run.rPr.hlinkClick, run.rPr.hlinkMouseOver]))
+		)
+	]
+
+	return !sameModel(links(shape), links(before))
+}
+
 // Shapes kept inside mc:AlternateContent, written in every branch: the new xfrm of one that moved, the new id of a member
-// its group's copy renumbered, and the text values (sizes, spacing, indents) of one a slide size change scaled. Refused
-// when a branch states a value the model does not say the scale of.
+// its group's copy renumbered, and the text values (sizes, spacing, indents) of one a slide size change scaled. An
+// edited member is written where it was read from. Refused when a branch states a value the model does not say the scale of.
 function alternateXfrms(context: EmitContext, shapes: readonly ShapeNode[]): Overlay | Refused {
 	const out: Overlay = new Map()
 	const pristine = context.pristine
@@ -2685,15 +2764,34 @@ function alternateXfrms(context: EmitContext, shapes: readonly ShapeNode[]): Ove
 	if (pristine === undefined || document === undefined) return out
 
 	const r = partReader(document)
-	// The members of a group kept there: only their ids are written.
-	const members = new Set<ShapeNode>()
+	const members = keptMembers(shapes)
+	const places = members.size === 0 ? undefined : placesOf(context, r, shapes, members)
+	const whole: number[] = []
+	const put = (at: number, markup: readonly EmitPiece[] | Refused): boolean => {
+		if (isRefused(markup)) {
+			failure = markup
+
+			return false
+		}
+
+		out.set(at, decodeUtf8(assemble(document, markup)))
+		whole.push(at)
+
+		return true
+	}
 
 	walk(shapes, shape => {
 		const member = members.has(shape)
 
 		if ((!member && shape.lock !== "alternateContent") || failure !== undefined) return
 
-		for (const child of shape.children ?? []) members.add(child)
+		const place = places?.get(shape)
+
+		if (place !== undefined) {
+			put(place, markupOf(rawShape(context, shape, [shape])))
+
+			return
+		}
 
 		// A shape of another document (held markup) is that document's.
 		const element = sourceNode(context, shape.src)
@@ -2708,6 +2806,18 @@ function alternateXfrms(context: EmitContext, shapes: readonly ShapeNode[]): Ove
 		// A copy of a group gives its members ids free on the slide.
 		const id = shape.sourceId ?? shape.id
 		const renumbered = before !== undefined && id !== (before.sourceId ?? before.id)
+
+		if (member && before !== undefined && shape.lock === undefined) {
+			if (!sameShape(shape, before) && !scaledOnly(shape, before)) {
+				const wrapper = equationWrapper(context, shape)
+
+				if (!put(wrapper < 0 ? element : wrapper, markupOf(memberElement(context, shape)))) return
+			}
+		} else if (member && before !== undefined && relinked(shape, before)) {
+			const { lock: _lock, ...own } = shape
+
+			if (!put(element, markupOf(shapeElement(context, own)))) return
+		}
 
 		if (!moved && values === undefined && !renumbered) return
 
@@ -2744,12 +2854,39 @@ function alternateXfrms(context: EmitContext, shapes: readonly ShapeNode[]): Ove
 		}
 	})
 
+	// A member is written whole, with what else changed in it.
+	for (const at of [...out.keys()])
+		if (
+			whole.some(
+				element => at !== element && document.start(element) <= document.start(at) && document.end(at) <= document.end(element)
+			)
+		)
+			out.delete(at)
+
 	return failure ?? out
 }
 
-// An edit of a shape kept inside mc:AlternateContent the writer cannot make in its branches: anything but its box and a
-// scale of its text.
+// A member of a kept group from its family, as a group's own members are written.
+function memberElement(context: EmitContext, shape: ShapeNode): EmitResult {
+	const slide = context.pristine?.slide
+
+	if (slide === undefined) return shapeElement(context, shape)
+
+	const request: EmitRequest = { slide, shape, touch: { kind: "shape", slide: slide.ref, shape: shape.id, dirt: { kind: "node" } } }
+	const write = (inner: EmitContext): EmitResult => {
+		const written = emitPptx(emitFamilyOf(request), request, inner)
+
+		return written.kind === "refused" && written.reason === "notImplemented" ? shapeElement(inner, shape) : written
+	}
+
+	return equationShape(context, shape) ? equationAlternate(context, write) : write(context)
+}
+
+// An edit of a shape kept inside mc:AlternateContent the writer cannot make in its branches: anything but its box, a scale
+// of its text and a member's links.
 function lockedEdit(node: SlideNode, pristine: Pristine, change: PartChanges): Refused | undefined {
+	const members = keptMembers(node.shapes)
+
 	for (const [id, dirt] of change.shapes) {
 		const shape = shapeById(node.shapes, id)
 
@@ -2757,8 +2894,13 @@ function lockedEdit(node: SlideNode, pristine: Pristine, change: PartChanges): R
 
 		const before = pristine.shapes.get(shape.src.node)
 
-		// One the pristine read has no shape for (alternateXfrms) is gate 2's to compare.
-		if (before !== undefined && !sameShapeExceptXfrm(shape, before) && !scaledOnly(shape, before))
+		// One the pristine read has no shape for (alternateXfrms) is gate 2's to compare, as is what a relinked member is.
+		if (
+			before !== undefined &&
+			!(members.has(shape) && relinked(shape, before)) &&
+			!sameShapeExceptXfrm(shape, before) &&
+			!scaledOnly(shape, before)
+		)
 			return refused("locked", `Shape ${String(id)} sits in mc:AlternateContent`)
 	}
 
@@ -2923,6 +3065,7 @@ export async function spliceSnapshot(input: PptxSaveInput): Promise<SpliceSnapsh
 		const snapshot = await new Splice(input, writer).run()
 
 		noteDeckReleased(input.deck, [...writer.releasedParts()])
+		if (snapshot.kind === "snapshot") noteDeckLeaving(input.deck, (snapshot.changes.remove ?? []).map(modelName))
 
 		return snapshot
 	} catch (error) {

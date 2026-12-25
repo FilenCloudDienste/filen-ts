@@ -1,4 +1,5 @@
 import { matchShapes } from "./match"
+import { backgroundRaw, copyBackgroundRaw } from "../../background"
 import { copiedCommentCharacters, copiedCommentsFit, countCopiedComments, setSlideComments, slideComments } from "../../comments"
 import {
 	claimedIndex,
@@ -16,6 +17,7 @@ import { odpLayoutBox, shownBox } from "../../odpLayoutBox"
 import {
 	refused,
 	type Action,
+	type Background,
 	type CustomShow,
 	type Paragraph,
 	type Deck,
@@ -35,7 +37,7 @@ import type { ApplyContext, ApplyFamily, ApplyResult, Dirt, Touch } from "../app
 import { cloneModel, findShape, sameDigest } from "../changes"
 import { forEachShape } from "../../shapes"
 import { holdDiagramCopies } from "./smartart"
-import { copyBackgroundRaw, designReadingOf, importDesigns, importDesignTouches, masterOfSlide, scaleCopiedText } from "./design"
+import { designReadingOf, importDesigns, importDesignTouches, masterOfSlide, scaleCopiedText } from "./design"
 import { heldFooters, restoreFooters, showMasterFooters, type HeldFooters } from "./masterFooters"
 import { copyTransitionRaw } from "./transition"
 import { heldChart, isHeldChart, restoreCharts } from "./chart"
@@ -43,8 +45,9 @@ import { namesLostImage, registerInsertedImage, reinstateInsertedImage, reviveWr
 import { copyMarkup } from "../markupScale"
 import { withDeckIds } from "../portable"
 import {
+	deadJumps,
+	jumpsTo,
 	partRemoval,
-	lostJumps,
 	planDelete,
 	sectionsAfterInsert,
 	sectionsAfterMove,
@@ -77,6 +80,9 @@ export interface SlideSourceReading extends SourceReading {
 	// ones its delete takes out of the package: a picture only it shows) when they were read. Empty for a slide an
 	// op made. Without `removed`, the slide and its owned parts.
 	rawParts(slide: SlideNode, removed?: ReadonlySet<string>): readonly RawPart[] | Refused
+	// Shared parts of a slide or layout a save on its way may take out of the package, for its delete to hold beside those
+	// it removes itself.
+	leaving?(node: SlideNode): readonly string[]
 	// The slide (first) and its notes read back from parts an inverse held. `layout`: the layout the slide is put on,
 	// whichever its held relationships name. `notes` false: the slide has none now (an undo took them back since the
 	// save that wrote the parts), so theirs are not read, nor what they relate asked for.
@@ -476,6 +482,21 @@ function rewriteJumps(deck: Deck, jumps: readonly JumpRewrite[], to: "from" | "t
 	}
 }
 
+// A jump is rewritten in its shape's markup: a locked shape (proof gate 1, or a reader's lock) is never re-emitted, but for
+// the links of a member of a group in mc:AlternateContent (a summary Zoom's picture).
+function writesJump(deck: Deck, site: JumpRewrite["site"]): boolean {
+	const shapes = deck.nodes.get(site.shape.slide)?.shapes ?? []
+	const at = findShape(shapes, site.shape.id)
+	const lock = at?.shape.lock
+
+	return (
+		lock === undefined ||
+		(lock === "alternateContent" &&
+			!(site.kind === "run" && site.cell !== undefined) &&
+			findShape(shapes, at?.parent ?? 0)?.shape.lock === lock)
+	)
+}
+
 function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: SlideSourceReading): ApplyResult<typeof op> {
 	const positions = listed(deck, op.slides)
 
@@ -489,15 +510,10 @@ function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: Sli
 
 	if (plan.parse.length > 0) return refused("notFound", "slides that jump to a deleted one are not parsed")
 
-	// A jump is rewritten in its shape's markup: a locked shape (proof gate 1, or a reader's lock) is never re-emitted.
-	for (const { site } of plan.jumps) {
-		const shape = findShape(deck.nodes.get(site.shape.slide)?.shapes ?? [], site.shape.id)?.shape
-
-		if (shape?.lock !== undefined) return refused("locked", `shape ${String(site.shape.id)} jumps to a deleted slide`)
-	}
+	for (const { site } of plan.jumps)
+		if (!writesJump(deck, site)) return refused("locked", `shape ${String(site.shape.id)} jumps to a deleted slide`)
 
 	const entries: RestoreEntry[] = []
-	const removed = new Set(plan.remove)
 	let bytes = 0
 
 	for (const ref of refs) {
@@ -505,7 +521,7 @@ function remove(deck: Deck, op: OpOf<"slide"> & { kind: "delete" }, context: Sli
 
 		if (node === undefined) return refused("notFound", `slide ${String(ref)} is not parsed`)
 
-		const parts = node.src === undefined ? [] : context.rawParts(node, removed)
+		const parts = node.src === undefined ? [] : context.rawParts(node, new Set([...plan.remove, ...(context.leaving?.(node) ?? [])]))
 
 		if (isRefused(parts)) return parts
 
@@ -599,12 +615,26 @@ export function overlayNode(typed: SlideNode, read: SlideNode | undefined, same 
 		})
 	}
 
-	const rebind = (shapes: readonly ShapeNode[], read: readonly ShapeNode[]): void => {
-		const matches = matchShapes(shapes, read)
+	if (typed.background !== undefined && backgroundRaw(typed.background) === undefined && sameDigest(typed.background, read.background))
+		out.background = read.background as Background
 
-		shapes.forEach((shape, k) => {
+	const rebind = (shapes: readonly ShapeNode[], read: readonly ShapeNode[]): void => {
+		// (A master's field shown on the page is none of its shapes, whatever its number.)
+		const matches = new Map(
+			[false, true].flatMap(synthetic => {
+				const mine = shapes.filter(shape => (shape.synthetic === true) === synthetic)
+				const found = matchShapes(
+					mine,
+					read.filter(shape => (shape.synthetic === true) === synthetic)
+				)
+
+				return mine.map((shape, k) => [shape, found[k]] as const)
+			})
+		)
+
+		shapes.forEach(shape => {
 			const at = placed.get(shape)
-			const found = at ?? matches[k]
+			const found = at ?? matches.get(shape)
 			const match =
 				at !== undefined ? at : !own(shape.src) && found?.src !== undefined && claimed.has(found.src.node) ? undefined : found
 
@@ -665,6 +695,12 @@ function lostChart(deck: Deck, shapes: readonly ShapeNode[]): boolean {
 			(shape.frame?.kind === "chart" && isHeldChart(shape.frame.part) && heldChart(deck, shape.frame.part) === undefined) ||
 			(shape.children !== undefined && lostChart(deck, shape.children))
 	)
+}
+
+// Jumps the deck holds to slides a restore brings back (a copy's, pasted while the slide was cut): a save meanwhile wrote
+// them as jumps to the next slide, so their shapes are the restore's too.
+export function revivedJumps(deck: Deck, back: ReadonlySet<SlideRef>): JumpRewrite[] {
+	return jumpsTo(deck, back).filter(({ site }) => writesJump(deck, site))
 }
 
 // Atomic: every entry's nodes are read first, and the deck changes only once none was refused (an undo refused half
@@ -746,6 +782,7 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 	for (const ids of back) for (const id of ids) reviveWrittenImage(deck, id)
 	for (const { entry } of read) for (const { id, image } of entry.images ?? []) reinstateInsertedImage(deck, id, image)
 
+	const revived = revivedJumps(deck, seen)
 	const restored: SlideRef[] = []
 
 	for (const { entry, nodes, live } of read) {
@@ -767,15 +804,11 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 		rewriteJumps(deck, entry.jumps ?? [], "from")
 	}
 
+	rewriteJumps(deck, revived, "from")
 	deck.slides = withRestored(deck.slides, sorted)
-	// A cut slide pasted after one it links to is gone (in a locked shape the save changes its markup).
-	rewriteJumps(
-		deck,
-		lostJumps(deck, restored).filter(
-			({ site }) => findShape(deck.nodes.get(site.shape.slide)?.shapes ?? [], site.shape.id)?.shape.lock === undefined
-		),
-		"to"
-	)
+
+	// A slide back without one it jumps to (deleted since the cut) is not what its parts say.
+	for (const { site } of deadJumps(deck, restored)) (deck.nodes.get(site.shape.slide) as SlideNode).revision++
 
 	// One in no section joins that of the slide before it, as a save writes it.
 	const sections = sectionsAfterMove(deck.sections, deck.slides, new Set(restored))
@@ -783,7 +816,16 @@ function restore(deck: Deck, op: OpOf<"slide"> & { kind: "restore" }, context: S
 
 	if (sections !== undefined) deck.sections = sections
 
-	return { kind: "applied", inverse: { ops: inverse, bytes: 0 }, op }
+	const [head, ...rest] = op.slides
+
+	return {
+		kind: "applied",
+		inverse: { ops: inverse, bytes: 0 },
+		op:
+			head === undefined || revived.length === 0
+				? op
+				: { ...op, slides: [{ ...head, jumps: [...(head.jumps ?? []), ...clone(revived)] }, ...rest] }
+	}
 }
 
 // The layout a slide of another deck takes here (PowerPoint's "Use Destination Theme"): among the layouts of the master
@@ -1764,7 +1806,8 @@ function deleteLayout(deck: Deck, op: OpOf<"slide"> & { kind: "deleteLayout" }, 
 	if (op.undo !== true && !deck.layouts.some(ref => ref !== op.layout && deck.nodes.get(ref)?.parent === node.parent))
 		return refused("locked", "a master's last layout")
 
-	const parts = context.rawParts(node, partRemoval(deck, op.layout, context.facts, context.partOf))
+	const removed = partRemoval(deck, op.layout, context.facts, context.partOf)
+	const parts = context.rawParts(node, new Set([...removed, ...(context.leaving?.(node) ?? [])]))
 
 	if (isRefused(parts)) return parts
 
@@ -1784,7 +1827,7 @@ function deleteLayout(deck: Deck, op: OpOf<"slide"> & { kind: "deleteLayout" }, 
 // A deleted layout back: its typed state, bound to the package as it is now when its part is still there byte for
 // byte, else read back from the parts its delete held (a save since dropped them; the next save writes them again).
 function restoreLayout(deck: Deck, op: OpOf<"slide"> & { kind: "restoreLayout" }, context: SlideSourceReading): ApplyResult<typeof op> {
-	const typed = clone(op.layout)
+	const typed = cloneSlide(op.layout)
 	const master = typed.parent === undefined ? undefined : deck.nodes.get(typed.parent)
 
 	if (typed.kind !== "layout" || deck.nodes.has(typed.ref) || deck.layouts.includes(typed.ref))
@@ -1861,8 +1904,9 @@ function applyOne(deck: Deck, op: SlideOp, context: ApplyContext): ApplyResult<S
 	}
 }
 
-function jumpTouches(jumps: readonly JumpRewrite[] | undefined): Touch[] {
-	return (jumps ?? []).map(({ site }) => ({
+// The shapes `jumps` are on.
+export function jumpTouches(jumps: readonly JumpRewrite[]): Touch[] {
+	return jumps.map(({ site }) => ({
 		kind: "shape",
 		slide: site.shape.slide,
 		shape: site.shape.id,
@@ -1897,7 +1941,7 @@ function slideTouches(op: SlideOp): readonly Touch[] {
 					return [
 						slideTouch(held.ref, { kind: "node" }),
 						...(held.nodes ?? []).slice(1).map(node => slideTouch(node.ref, { kind: "node" })),
-						...jumpTouches(held.jumps)
+						...jumpTouches(held.jumps ?? [])
 					]
 				})
 				.concat([presentation("slideList"), presentation("sections"), presentation("customShows")])

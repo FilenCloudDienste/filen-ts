@@ -23,10 +23,10 @@ const PICTURE =
 	'<draw:image xlink:href="Pictures/cat.png" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"><text:p/></draw:image>' +
 	"<svg:title>A cat</svg:title></draw:frame>"
 
-function deck(mirror?: string): Uint8Array {
+function deck(mirror?: string, listeners = ""): Uint8Array {
 	return odpBytes({
 		automatic: `<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:stroke="none" draw:fill="none"${mirror === undefined ? "" : ` style:mirror="${mirror}"`}/></style:style>`,
-		body: `<draw:page draw:name="One" draw:master-page-name="M">${PICTURE}</draw:page>`,
+		body: `<draw:page draw:name="One" draw:master-page-name="M">${PICTURE.replace("<svg:title>", `${listeners}<svg:title>`)}</draw:page>`,
 		extra: [{ name: "Pictures/cat.png", data: png(200, 100), mediaType: "image/png" }]
 	})
 }
@@ -91,6 +91,18 @@ describe("odp source pictures", () => {
 		expect(content).toContain('xlink:href="Pictures/cat.png"')
 		// Read back as applied.
 		expect(shape.props?.fill).toMatchObject({ kind: "picture", adjust: { grayscale: true, brightness: 20_000 } })
+	})
+
+	it("adjusts a picture whose click runs a script, its listener kept", async () => {
+		const listener =
+			'<office:event-listeners><script:event-listener script:language="ooo:script" script:event-name="dom:click" xlink:href="vnd.sun.star.script:Standard.M.Go?language=Basic&amp;location=document" xlink:type="simple"/></office:event-listeners>'
+		const { content, shape } = await edited(
+			target => ({ family: "picture", kind: "adjust", target, adjust: { brightness: 20_000 } }),
+			deck(undefined, listener)
+		)
+
+		expect(content).toContain(listener)
+		expect(shape.props?.fill).toMatchObject({ kind: "picture", adjust: { brightness: 20_000 } })
 	})
 
 	it("crops and flips a picture in one save, one style carrying both", async () => {

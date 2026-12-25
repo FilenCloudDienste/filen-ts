@@ -4,7 +4,7 @@ import type { ShapeNode } from "../../model"
 // are the same shapes in the same order (kind and name at every place); else by id (a pptx shape's own; an ODP shape's only
 // with the same name, its reader numbering shapes by place), as when an edit changed the order, else by a name and kind only
 // one shape has. ODP readers number shapes by their place in the page, so after a save took a shape out the same ids name
-// other shapes. A shape found no way has no match.
+// other shapes; its placeholders, which seldom have a name, are told apart by what they are. A shape found no way has no match.
 export function matchShapes(typed: readonly ShapeNode[], read: readonly ShapeNode[]): (ShapeNode | undefined)[] {
 	// (An ODP element of another placeholder kind is never the shape's: no save writes the one from the other.)
 	const samePlaceholder = (a: ShapeNode, b: ShapeNode): boolean => a.src?.format !== "odp" || a.ph?.type === b.ph?.type
@@ -41,12 +41,13 @@ export function matchShapes(typed: readonly ShapeNode[], read: readonly ShapeNod
 			return byIdMatch
 		}
 
-		const named = byName.get(`${shape.kind}\u0000${shape.name}`)
+		const [only, ...others] = byName.get(`${shape.kind}\u0000${shape.name}`)?.filter(each => samePlaceholder(each, shape)) ?? []
+		const told = shape.name !== "" || (only?.src?.format === "odp" && only.ph !== undefined)
 
-		if (named?.[0] !== undefined && named.length === 1 && shape.name !== "" && !used.has(named[0]) && same(named[0], shape)) {
-			used.add(named[0])
+		if (only !== undefined && others.length === 0 && told && !used.has(only)) {
+			used.add(only)
 
-			return named[0]
+			return only
 		}
 
 		return undefined

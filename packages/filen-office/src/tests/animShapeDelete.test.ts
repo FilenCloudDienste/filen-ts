@@ -119,6 +119,30 @@ describe("deleting an animated shape (pptx)", () => {
 		expect([...targets(read.timing!.root)].sort()).toEqual([2, 3, 4])
 	})
 
+	it("puts back every effect of shapes deleted one after another, a save after each", async () => {
+		const h = await driveSession(pptxDeck(), "pptx")
+		const deck = h.session.deck
+		const node = (await pptxParts(deck)?.slide(deck.slides[0]!)) as SlideNode
+		const nodes = count(node.timing!.root)
+
+		for (const id of [4, 2, 3]) {
+			expect(await h.command({ family: "shape", kind: "delete", slide: node.ref, shapes: [id] })).toMatchObject({ ok: true })
+			expect((await h.save()).result.kind).toBe("written")
+		}
+
+		for (let k = 0; k < 3; k++) expect(await h.undo()).toMatchObject({ ok: true })
+
+		const restored = await h.save()
+
+		expect(restored.result.kind).toBe("written")
+
+		const back = await driveSession(restored.bytes!, "pptx")
+		const read = (await pptxParts(back.session.deck)?.slide(back.session.deck.slides[0]!)) as SlideNode
+
+		expect(count(read.timing!.root)).toBe(nodes)
+		expect([...targets(read.timing!.root)].sort()).toEqual([2, 3, 4])
+	})
+
 	it("saves as unchanged when the delete is undone before any save", async () => {
 		const h = await driveSession(pptxDeck(), "pptx")
 		const deck = h.session.deck

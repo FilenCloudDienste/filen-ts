@@ -6,6 +6,24 @@ import { effectiveClrMap, themeOf } from "./theme"
 // (showMasterSp hides shapes, never the background). A p:bgRef names a background fill style of the theme
 // (idx ≥ 1001 into bgFillStyleLst, 1–999 into fillStyleLst, §20.1.4.1.7) drawn with its colour as phClr.
 
+// The bytes of a p:bg an undo put back: what it is drawn and written from (its source may name what a save since wrote in
+// its place).
+const RAWS = new WeakMap<Background, Uint8Array>()
+
+export function backgroundRaw(background: Background): Uint8Array | undefined {
+	return RAWS.get(background)
+}
+
+export function noteBackgroundRaw(background: Background, raw: Uint8Array): void {
+	RAWS.set(background, raw)
+}
+
+export function copyBackgroundRaw(from: Background | undefined, to: Background | undefined): void {
+	const raw = from === undefined ? undefined : RAWS.get(from)
+
+	if (raw !== undefined && to !== undefined) RAWS.set(to, raw)
+}
+
 export interface ResolvedBackground {
 	readonly background: Background
 	// The level the background came from.

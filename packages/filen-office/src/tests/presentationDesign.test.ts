@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { openPptx } from "../core/pptx/package"
 import { bytesSource } from "../core/opc/index"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { Background, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
+import type { Background, ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
 import { customPathPreset, linePath, motionBehaviors, writeEditablePath } from "../core/anim/motionEdit"
 import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
 import { odpParts } from "../dom/presentation/engine/open/odp"
@@ -429,6 +429,39 @@ describe("slide size and backgrounds on a pptx deck", () => {
 
 		expect((await partsOf(back)).get("ppt/slides/slide2.xml")).toEqual((await partsOf(bytes)).get("ppt/slides/slide2.xml"))
 		h.close()
+	})
+
+	it("saves a background set together with a shape copied, moved to the back or deleted on the slide", async () => {
+		const solid = (rgb: string): Background => ({ kind: "fill", fill: { kind: "solid", color: { kind: "srgb", rgb } } })
+		const d = await driveSession(await designDeck(["title", "obj"]), "pptx")
+		const slide = d.session.deck.slides[1] as SlideRef
+
+		await viewCapability.render(d.context, [slide])
+
+		const shapes = (): readonly ShapeNode[] => (d.session.deck.nodes.get(slide) as SlideNode).shapes
+		const first = shapes()[0]?.id ?? 0
+		const edits: readonly (() => Promise<void>)[] = [
+			async () => void (await d.command({ family: "shape", kind: "duplicate", slide, shapes: [first], dx: 1000, dy: 0 })),
+			async () => void (await d.command({ family: "shape", kind: "zOrder", slide, shapes: [first], to: "front" })),
+			async () => void (await d.command({ family: "shape", kind: "delete", slide, shapes: [first] }))
+		]
+
+		// The first save adds the slide's p:bg, the later ones replace it.
+		for (const [k, edit] of edits.entries()) {
+			const rgb = `11223${String(k)}`
+
+			expect((await d.command({ family: "design", kind: "setBackground", slides: [slide], background: solid(rgb) })).ok).toBe(true)
+			await edit()
+
+			const saved = await d.save()
+			const markup = text((await partsOf(saved.bytes ?? new Uint8Array())).get("ppt/slides/slide2.xml"))
+
+			expect(saved.result).toMatchObject({ kind: "written" })
+			expect([...markup.matchAll(/<p:bg>.*?<\/p:bg>/gu)].map(match => match[0])).toEqual([
+				`<p:bg><p:bgPr><a:solidFill><a:srgbClr val="${rgb}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>`
+			])
+			expect(markup.match(/<p:sp>/gu)).toHaveLength(shapes().length)
+		}
 	})
 
 	it("hides the background graphics alone, each slide's own background staying as it is through undo and redo", async () => {

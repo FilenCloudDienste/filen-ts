@@ -16,10 +16,12 @@ import { slideOutline, type OutlineShape } from "../core/presentation/outline"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { outlineCapability } from "../dom/presentation/engine/outline"
+import { review } from "../dom/presentation/engine/review"
 import { renderSlideFor } from "../dom/presentation/engine/view"
 import type { CallContext } from "../dom/presentation/engine"
 import { odpBytes } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
+import { entriesOf, text } from "./odpWriteFixtures"
 import { buildPptx, sp, xfrm } from "./pptxFixtures"
 import { editDeck, shapeById } from "./presentationEditFixtures"
 import { image } from "./presentationObjectsFixtures"
@@ -220,6 +222,41 @@ describe("the Selection Pane's commands in a .pptx", () => {
 		const read = await pptxSlide(await driveSession(saved.bytes ?? new Uint8Array(), "pptx"))
 
 		expect(shapeById(read.shapes, 8)?.name).toBe("Right & left")
+	})
+
+	it("takes the name of an unnamed object back, and undoes what came before it", async () => {
+		const box = (text: string): string =>
+			`<draw:rect svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"><text:p>${text}</text:p></draw:rect>`
+		const d = await driveSession(
+			odpBytes({ body: `<draw:page draw:name="One" draw:master-page-name="M">${box("a")}${box("b")}</draw:page>` }),
+			"odp"
+		)
+		const slide = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, slide)
+
+		const shapes = (): readonly ShapeNode[] => (d.session.deck.nodes.get(slide) as SlideNode).shapes
+		const target = { slide, id: shapes()[0]?.id ?? 0 }
+
+		expect(shapes()[0]?.name).toBe("")
+		expect((await d.command({ family: "shape", kind: "setHidden", slide, shapes: [target.id], hidden: true })).ok).toBe(true)
+		expect((await d.command({ family: "shape", kind: "setName", target, name: "Logo" })).ok).toBe(true)
+		expect(await d.command({ family: "shape", kind: "setName", target, name: "" })).toMatchObject({ ok: false, refusal: "malformed" })
+		expect(text((await entriesOf((await d.save()).bytes ?? new Uint8Array())).get("content.xml"))).toContain('draw:name="Logo"')
+		expect((await d.undo()).ok).toBe(true)
+		expect(shapes()[0]?.name).toBe("")
+		expect((await d.undo()).ok).toBe(true)
+		expect(shapes()[0]?.hidden).toBe(false)
+
+		const saved = await d.save()
+
+		expect(saved.result).toMatchObject({ kind: "written" })
+		expect(text((await entriesOf(saved.bytes ?? new Uint8Array())).get("content.xml"))).not.toContain('draw:name="Logo"')
+		expect((await d.redo()).ok).toBe(true)
+		expect((await d.redo()).ok).toBe(true)
+		expect(shapes()[0]?.name).toBe("Logo")
+		expect((await d.undo()).ok).toBe(true)
+		expect(shapes()[0]?.name).toBe("")
 	})
 
 	it("a drag's z-order puts the objects at an index among the others, one undo step, and saves that order", async () => {
