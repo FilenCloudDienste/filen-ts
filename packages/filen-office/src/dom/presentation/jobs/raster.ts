@@ -67,6 +67,7 @@ export const rasterJob: JobDefinition<"raster"> = {
 		if (!request.zip) {
 			const bytes = await imageOf(context, slides[0] as SlideRef, options)
 
+			session.release?.()
 			await context.output.write(bytes)
 			await context.output.close()
 			context.progress(1, 1)
@@ -81,6 +82,8 @@ export const rasterJob: JobDefinition<"raster"> = {
 				if (context.signal.aborted) return
 
 				const bytes = await imageOf(context, ref, options)
+
+				if (done === slides.length - 1) session.release?.()
 
 				yield { name: slideImageName(order.get(ref) ?? 0, request.format), bytes }
 				context.progress(++done, slides.length)

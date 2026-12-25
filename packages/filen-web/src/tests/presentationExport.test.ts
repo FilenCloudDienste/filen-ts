@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { renderHook } from "@testing-library/react"
 import type { ByteSink } from "@filen/office/core/opc"
 import { slideRef } from "@filen/office/core/presentation"
+import { PresentationCallError } from "@filen/office/dom/presentation"
 import type { ZipDelivery } from "@/features/drive/lib/downloadAsZip"
 
 // The page side of a deck's exports: what the export toast tells the user when an export ends early (nothing for a
@@ -77,6 +78,19 @@ describe("exportToast().fail", () => {
 
 		expect(mocks.toast.dismiss).toHaveBeenCalledWith(run.id)
 		expect(mocks.toast.error).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		["job", new PresentationJobRefused({ kind: "refused", reason: "closed", detail: "closed" })],
+		["session call", new PresentationCallError("closed", "outlineText")]
+	])("shows nothing for a %s its deck closed on", (_what, error) => {
+		const run = exportToast("previewPptxExportPdfProgress")
+
+		run.fail(error)
+
+		expect(mocks.toast.dismiss).toHaveBeenCalledWith(run.id)
+		expect(mocks.toast.error).not.toHaveBeenCalled()
+		expect(mocks.logError).not.toHaveBeenCalled()
 	})
 
 	it("says a protected deck cannot be exported where the job refused it for its password", () => {
@@ -179,6 +193,21 @@ describe("exporting every slide as images", () => {
 		expect(zip.saved).not.toHaveBeenCalled()
 		expect(mocks.toast.dismiss).toHaveBeenCalledWith(loadingId())
 		expect(mocks.toast.error).toHaveBeenCalledExactlyOnceWith(i18n.t("preview:previewPptxExportFailed"))
+	})
+
+	it("ends the delivery and shows nothing when the deck closes", async () => {
+		const zip = delivery()
+		const error = new PresentationJobRefused({ kind: "refused", reason: "closed", detail: "closed" })
+
+		mocks.zipDelivery.mockResolvedValue(zip)
+		mocks.runPresentationJob.mockRejectedValue(error)
+
+		exportAll()
+		await settle()
+
+		expect(zip.fail).toHaveBeenCalledExactlyOnceWith(error)
+		expect(mocks.toast.dismiss).toHaveBeenCalledWith(loadingId())
+		expect(mocks.toast.error).not.toHaveBeenCalled()
 	})
 
 	it("saves the archive and dismisses the toast when the job succeeds", async () => {

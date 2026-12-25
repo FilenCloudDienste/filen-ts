@@ -55,6 +55,7 @@ export const handoutsJob: JobDefinition<"handouts"> = {
 			})
 
 			if (picture === undefined) throw new Error("the slide could not be drawn")
+			if (done === slides.length - 1) session.release?.()
 
 			await write(handoutsRtfSlide({ number: slide.index + 1, picture, aspect, notes: render.notes ?? [], description: "" }))
 			context.progress(done + 1, slides.length)

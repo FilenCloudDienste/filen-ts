@@ -84,6 +84,8 @@ export interface JobSessionExports {
 	pdfSecurity?(protection?: PdfProtection): Promise<PdfSecurityKey | undefined>
 	// What a slide plays in an exported show.
 	slideTiming?(slide: SlideRef): Promise<SlideShowTiming>
+	// The job has read all it needs: the deck may close without ending it. Nothing is read after it.
+	release?(): void
 }
 
 // The session as a job reads it.

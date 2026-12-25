@@ -1,6 +1,6 @@
 import { toast } from "sonner"
 import type { DocxPdfExportReport } from "@filen/office/dom/docx/pdfClient"
-import type { PresentationSessionApi } from "@filen/office/dom/presentation"
+import { PresentationCallError, type PresentationSessionApi } from "@filen/office/dom/presentation"
 import { exportPdfProtection } from "@/features/office/lib/pdfExportProtection"
 import {
 	makePresentationPdf,
@@ -66,7 +66,10 @@ export function exportToast(progressKey: PreviewKey): {
 
 			const refused = error instanceof PresentationJobRefused ? error.outcome : undefined
 
-			if (refused?.reason === "aborted") return
+			const reason = error instanceof PresentationCallError ? error.reason : refused?.reason
+
+			// "closed": the deck was closed meanwhile; the user left, nothing to report.
+			if (reason === "aborted" || reason === "closed") return
 
 			if (refused === undefined || refused.reason === "failed") log.error("presentation", "export failed", error)
 

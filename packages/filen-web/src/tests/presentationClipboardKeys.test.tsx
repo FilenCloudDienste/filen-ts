@@ -2,6 +2,7 @@
 
 import "@/tests/support/officeKeys"
 import { useRef } from "react"
+import { toast } from "sonner"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { slideRef, type DeckOp, type ShapeClip, type SlideClip, type SlideRef } from "@filen/office/core/presentation"
@@ -16,11 +17,19 @@ import {
 	type PresentationEditor,
 	type PresentationEditorScope
 } from "@/features/presentation/hooks/usePresentationSession"
+import { PresentationJobRefused } from "@/features/presentation/lib/presentationJobs"
 import { clipboardPayload, forgetClips, heldClip } from "@/features/presentation/lib/presentationClipboard"
 
 // Ctrl/Cmd+X, C and V on the slide and in the slide list (the browser's clipboard events), and the menus' Cut, Copy
 // and Paste: a copy holds the worker's clip, a cut deletes what it copied as a step of its own, a paste of the held clip
 // pastes it as one op and selects what it made, and a body being typed in keeps its own clipboard.
+
+const jobs = vi.hoisted(() => ({ run: vi.fn<() => Promise<never>>() }))
+
+vi.mock("@/features/presentation/lib/presentationJobs", async importOriginal => ({
+	...(await importOriginal<typeof import("@/features/presentation/lib/presentationJobs")>()),
+	runPresentationJob: jobs.run
+}))
 
 const EMU = 9525
 const SLIDE = slideRef(1)
@@ -270,6 +279,47 @@ describe("the presentation clipboard's keys", () => {
 
 		expect(clipboardEvent("copy").defaultPrevented).toBe(false)
 		expect(h.clips).toEqual([])
+	})
+})
+
+describe("copying slides whose deck closes while their picture is made", () => {
+	afterEach(() => {
+		vi.unstubAllGlobals()
+		vi.restoreAllMocks()
+	})
+
+	it("writes the text and HTML alone and shows no error", async () => {
+		const written: string[][] = []
+		const error = vi.spyOn(toast, "error")
+
+		vi.stubGlobal(
+			"ClipboardItem",
+			class {
+				readonly items: Record<string, Promise<Blob>>
+
+				constructor(items: Record<string, Promise<Blob>>) {
+					this.items = items
+				}
+			}
+		)
+		vi.stubGlobal("navigator", {
+			clipboard: {
+				write: async ([item]: { readonly items: Record<string, Promise<Blob>> }[]) => {
+					await Promise.all(Object.values(item?.items ?? {}))
+					written.push(Object.keys(item?.items ?? {}))
+				}
+			}
+		})
+		jobs.run.mockRejectedValue(new PresentationJobRefused({ kind: "refused", reason: "closed", detail: "closed" }))
+		mount()
+		screen.getByTestId("rail").focus()
+		clipboardEvent("copy")
+
+		await waitFor(() => {
+			expect(written).toEqual([["text/plain", "text/html"]])
+		})
+		expect(jobs.run).toHaveBeenCalledOnce()
+		expect(error).not.toHaveBeenCalled()
 	})
 })
 

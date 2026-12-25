@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { CORPUS_DIR } from "./corpusDir"
 import { bytesSource, type ByteSink } from "../core/opc/index"
-import type { ShapeRef } from "../core/presentation/model"
+import type { ShapeRef, SlideRef } from "../core/presentation/model"
 import { SERVICES, type CallContext, type EngineSession } from "../dom/presentation/engine"
 import { editCapability } from "../dom/presentation/engine/edit"
 import { openOdpCapability } from "../dom/presentation/engine/open/odp"
@@ -13,16 +13,20 @@ import { presentationTextServices } from "../dom/presentation/engine/view"
 import { presentationJobsRealm } from "../dom/presentation/raster"
 import type { SvgRasterizer } from "../dom/presentation/svgPort"
 import { serveJobsPort, type JobsPortEnd } from "../dom/presentation/engine/jobs"
+import { inThreadPresentationWorker, presentationWorkerPool, type PresentationClient } from "../dom/presentation/host"
 import {
 	JOB_ABORT_GRACE_MS,
 	presentationJobsClient,
 	servePresentationJobsWorker,
+	type PresentationJobHandle,
 	type PresentationJobsWorkerLike
 } from "../dom/presentation/jobsWorker"
 import type { JobKind, JobOutcome, JobRequests } from "../dom/presentation/jobs/registry"
-import { installPresentationRealm, type RealmCanvas } from "../dom/presentation/services"
+import { installPresentationRealm, type RasterCanvas, type RealmCanvas } from "../dom/presentation/services"
 import { pdfAssets, openPdf, pageText } from "./docxPdfFixtures"
 import { body, buildPptx, COLOR_MAP, NS, para, sp, tree, xfrm } from "./pptxFixtures"
+import { JPEG_32x24 } from "./pdfWriteFixtures"
+import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { installTestRealm, nodePngDecoder, openDeck } from "./presentationExportFixtures"
 import { agileStreams, encryptedOfficeFile } from "./encryption/testing"
 import { DEFAULT_MASTER, odpBytes, page } from "./odpFixtures"
@@ -673,5 +677,199 @@ describe("a jobs worker that posts no outcome", () => {
 		} finally {
 			vi.useRealTimers()
 		}
+	})
+})
+
+describe("a job whose deck goes away", () => {
+	const request = { layout: "slides", includeHidden: true, protect: false } as const
+
+	// The deck open on a pool's worker, whose "error" event `crash` fires.
+	async function openedDeck(): Promise<{
+		readonly client: PresentationClient
+		readonly slides: readonly SlideRef[]
+		readonly crash: () => void
+	}> {
+		const crashed: ((event: unknown) => void)[] = []
+		const pool = presentationWorkerPool(() => {
+			const worker = inThreadPresentationWorker()
+
+			return {
+				postMessage: (message, transfer) => {
+					worker.postMessage(message, transfer)
+				},
+				addEventListener: (type: "message" | "error", listener: (event: { readonly data: unknown }) => void) => {
+					if (type === "message") worker.addEventListener("message", listener)
+					else crashed.push(listener as (event: unknown) => void)
+				},
+				terminate: () => {
+					worker.terminate()
+				}
+			}
+		}, 0)
+
+		return new Promise((resolve, reject) => {
+			const client = pool.open({ kind: "bytes", bytes: deck() }, { format: "pptx", fileName: "deck.pptx" }, event => {
+				if (event.type === "opened")
+					resolve({
+						client,
+						slides: event.info.slides.map(slide => slide.ref),
+						crash: () => {
+							for (const listener of crashed) listener({})
+						}
+					})
+				else if (event.type === "error") reject(new Error(event.reason))
+			})
+		})
+	}
+
+	async function read(handle: PresentationJobHandle): Promise<number> {
+		let size = 0
+
+		for (let chunk = await handle.output.read(); chunk !== undefined; chunk = await handle.output.read()) size += chunk.length
+
+		return size
+	}
+
+	it.each([
+		["closed", "closes", "before its first read"],
+		["closed", "closes", "part way"],
+		["failed", "crashes", "part way"]
+	] as const)("ends as %s when the deck %s %s", { timeout: 20_000 }, async (reason, how, when) => {
+		const { client, crash } = await openedDeck()
+		const leave = (): void => {
+			if (how === "crashes") crash()
+			else client.close()
+		}
+		const handle = run("pdf", request, client, when === "part way" ? leave : undefined)
+		const reading = read(handle)
+
+		if (when !== "part way") leave()
+
+		await expect(reading).rejects.toMatchObject({ reason: "failed" })
+		expect(await handle.done).toMatchObject({ kind: "refused", reason })
+		handle.close()
+	})
+
+	it("keeps the bytes of a finished job its deck closes on", { timeout: 20_000 }, async () => {
+		const { client } = await openedDeck()
+		const handle = run("pdf", request, client)
+		const outcome = await handle.done
+
+		client.close()
+
+		expect(outcome).toMatchObject({ kind: "done" })
+		expect(await read(handle)).toBe(outcome.kind === "done" ? outcome.bytes : -1)
+		handle.close()
+	})
+
+	class JobCanvas extends RecordingCanvas implements RasterCanvas {
+		readonly close = (): undefined => undefined
+
+		getContext(): RecordingCanvas {
+			return this
+		}
+
+		transferToImageBitmap() {
+			return { width: this.width, height: this.height, close: () => undefined }
+		}
+
+		convertToBlob(): Promise<{ arrayBuffer(): Promise<ArrayBuffer> }> {
+			return Promise.resolve({ arrayBuffer: () => Promise.resolve(JPEG_32x24.slice().buffer) })
+		}
+	}
+
+	const canvas: RealmCanvas = {
+		canvas: (width, height) => new JobCanvas(width, height, "canvas"),
+		decode: () => Promise.resolve(undefined),
+		copy: () => Promise.resolve(undefined),
+		fontsReady: () => Promise.resolve()
+	}
+
+	it.each([
+		["pdf", request],
+		["raster", { format: "png", widthPx: 64, zip: true }],
+		["raster", { format: "png", widthPx: 64, zip: false }],
+		["video", { format: "gif", heightPx: 64, defaultSlideMs: 1000 }],
+		["handouts", { includeHidden: true }],
+		["convert", { target: "odp" }]
+	] as const)("finishes a %s job whose deck closes after its last read (%o)", { timeout: 20_000 }, async (kind, asked) => {
+		const { client, slides } = await openedDeck()
+		const pulls = Promise.withResolvers<void>()
+		let answer = Promise.resolve()
+		// The job hears the page's pulls once its deck closed, so it cannot finish before.
+		const heldBack = (port: JobsPortEnd): JobsPortEnd => ({
+			postMessage: (message, transfer) => {
+				port.postMessage(message, transfer)
+			},
+			addEventListener: (type, listener) => {
+				port.addEventListener(type, event => {
+					void pulls.promise.then(() => {
+						listener(event)
+					})
+				})
+			},
+			removeEventListener: () => undefined,
+			start: () => port.start?.(),
+			close: () => {
+				port.close()
+			}
+		})
+		const handle = presentationJobsClient(() => {
+			const worker = inThreadJobsWorker(canvas)
+
+			return {
+				...worker,
+				postMessage: (message, transfer) => {
+					const sent = message as { readonly t: string; readonly output: JobsPortEnd }
+
+					worker.postMessage(sent.t === "run" ? { ...sent, output: heldBack(sent.output) } : message, transfer)
+				}
+			}
+		})(kind, kind === "raster" && !asked.zip ? { ...asked, slides: slides.slice(0, 1) } : asked, {
+			jobsPort: port => {
+				answer = client.jobsPort(port)
+
+				return answer
+			}
+		})
+		const reading = read(handle)
+
+		await answer
+		client.close()
+		pulls.resolve()
+
+		const outcome = await handle.done
+
+		expect(outcome).toMatchObject({ kind: "done" })
+		expect(await reading).toBe(outcome.kind === "done" ? outcome.bytes : -1)
+		handle.close()
+	})
+
+	it("answers the jobs port once the job is done with it", { timeout: 20_000 }, async () => {
+		const { client } = await openedDeck()
+		let settled = false
+		let settledMeanwhile = false
+		let answer: Promise<void> = Promise.resolve()
+		const handle = run(
+			"pdf",
+			request,
+			{
+				jobsPort: port => {
+					answer = client.jobsPort(port)
+					void answer.then(() => (settled = true))
+
+					return answer
+				}
+			},
+			() => {
+				settledMeanwhile ||= settled
+			}
+		)
+
+		await read(handle)
+		await answer
+		expect(settledMeanwhile).toBe(false)
+		handle.close()
+		client.close()
 	})
 })

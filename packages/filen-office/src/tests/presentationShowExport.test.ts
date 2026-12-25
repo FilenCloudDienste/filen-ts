@@ -256,7 +256,7 @@ async function runJob<K extends JobKind>(
 	job: JobDefinition<K>,
 	request: Parameters<JobDefinition<K>["run"]>[0],
 	video?: VideoHost,
-	options: { readonly deck?: Uint8Array; readonly signal?: { readonly aborted: boolean } } = {}
+	options: { readonly deck?: Uint8Array; readonly signal?: { readonly aborted: boolean }; readonly onRelease?: () => void } = {}
 ): Promise<{ outcome: JobOutcome; bytes: Uint8Array; canvases: Canvas[]; progress: [number, number][] }> {
 	const realm = canvasRealm()
 
@@ -270,7 +270,13 @@ async function runJob<K extends JobKind>(
 
 	try {
 		const outcome = await job.run(request, {
-			session: reader.session,
+			session: {
+				...reader.session,
+				release: () => {
+					options.onRelease?.()
+					reader.session.release?.()
+				}
+			},
 			output: {
 				write: chunk => {
 					chunks.push(chunk.slice())
@@ -633,6 +639,30 @@ describe("show export jobs", () => {
 		expect(tooLong.outcome).toMatchObject({ kind: "refused", reason: "tooLarge" })
 		expect(added).toBe(3600)
 		expect(cancelled).toBe(1)
+	})
+
+	it("lets the deck go once the last slide is read, before its frames are encoded", { timeout: 60_000 }, async () => {
+		let added = 0
+		const releasedAt: number[] = []
+		const video: VideoHost = {
+			open: () =>
+				Promise.resolve({
+					contentType: "video/mp4",
+					extension: "mp4",
+					writer: {
+						add: () => Promise.resolve(void added++),
+						finish: () => Promise.resolve(),
+						cancel: () => Promise.resolve()
+					}
+				})
+		}
+		const { outcome } = await runJob(videoJob, { format: "mp4", heightPx: 480, defaultSlideMs: 3000 }, video, {
+			onRelease: () => releasedAt.push(added)
+		})
+
+		expect(outcome).toMatchObject({ kind: "done" })
+		// The last slide: a 750 ms push (23 frames) and 3 s at rest in 2 s key frames.
+		expect(releasedAt).toEqual([added - 23 - 2])
 	})
 
 	it("refuses a video without an encoder", async () => {

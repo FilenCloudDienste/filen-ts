@@ -316,6 +316,9 @@ export const videoJob: JobDefinition<"video"> = {
 					throw new Error("the slide could not be drawn")
 
 				const timing = await session.slideTiming(ref)
+
+				if (index === slides.length - 1) session.release?.()
+
 				const frames = slideFrames(timing, {
 					startMs: at,
 					fps: mp4 ? MP4_FPS : GIF_FPS,

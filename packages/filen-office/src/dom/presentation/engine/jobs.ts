@@ -41,7 +41,9 @@ import { stageDraws } from "./show"
 // reads the open session through the port, unsaved edits included and never a serialized deck: renders, the deck's
 // facts, what each layer is for a tagged PDF, notes pages, pictures, the faces the text was laid out in, and the PDF
 // security of the source password (made here: the password never leaves this worker). Calls are answered in the
-// background lane; the port is served until the jobs worker says "close" or the session closes.
+// background lane; the port is served until the jobs worker says "close" or the session closes. jobsPort is answered
+// only then: the page's client rejects the pending call when the session closes or this worker dies, and that ends the
+// job, whose own calls would wait forever.
 
 // The calls a jobs worker makes on the port (jobs/registry.ts JobSession).
 export type JobPortMethod =
@@ -439,9 +441,10 @@ function refusalOf(error: unknown): { reason: PresentationRefusal; message: stri
 	return { reason: "failed", message: error instanceof Error ? error.message : String(error) }
 }
 
-// Serves `port` for the session until "close" or the session's end.
-export function serveJobsPort(context: CallContext, port: JobsPortEnd): void {
+// Serves `port` for the session until "close" or the session's end; resolves then.
+export function serveJobsPort(context: CallContext, port: JobsPortEnd): Promise<void> {
 	const session = context.session
+	const served = Promise.withResolvers<void>()
 	let closed = false
 	const listeners: (() => void)[] = []
 	const signal: CallSignal = {
@@ -497,20 +500,22 @@ export function serveJobsPort(context: CallContext, port: JobsPortEnd): void {
 		port.close()
 
 		for (const listener of listeners.splice(0)) listener()
+
+		served.resolve()
 	}
 
 	port.addEventListener("message", onMessage)
 	port.start?.()
 	session.onClose(close)
+
+	return served.promise
 }
 
 export const jobsCapability: JobsCapability = {
 	jobsPort: (context, port) => {
 		if (!isJobsPortEnd(port)) return Promise.reject(new PresentationError("unsupported", "jobsPort needs a MessagePort"))
 
-		serveJobsPort(context, port)
-
-		return Promise.resolve()
+		return serveJobsPort(context, port)
 	},
 	// The page's print reads notes pages as the jobs worker's PDF does.
 	notesPage: (context, slide) => {

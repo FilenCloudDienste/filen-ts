@@ -192,6 +192,8 @@ export const pdfJob: JobDefinition<"pdf"> = {
 					for (const slide of renders) await pdf.slidePage(slide)
 				}
 
+				if (page === total - 1) session.release?.()
+
 				context.progress(page + 1, total)
 			}
 

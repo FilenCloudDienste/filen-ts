@@ -44,6 +44,7 @@ export const convertJob: JobDefinition<"convert"> = {
 
 			const report = await answer
 
+			context.session.release?.()
 			await context.output.close()
 			reader.settled(true)
 

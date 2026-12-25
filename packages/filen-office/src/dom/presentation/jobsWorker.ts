@@ -1,6 +1,7 @@
 import { PresentationError, refused, type PresentationRefusal } from "../../core/presentation/model"
 import type { CallSignal } from "./engine"
 import { isJobsPortEnd, type FromJobsPort, type JobPortMethod, type JobsPortEnd, type ToJobsPort } from "./engine/jobs"
+import { PresentationCallError } from "./host"
 import {
 	runPresentationJob,
 	type FromPresentationJobsWorker,
@@ -44,6 +45,7 @@ class JobCallError extends Error {
 // The session as a job reads it: each call a message on the port, answered in kind.
 export function jobSessionOver(port: JobsPortEnd): { readonly session: JobSession; close(): void } {
 	let next = 1
+	let closed = false
 	const waiting = new Map<number, { resolve: (value: unknown) => void; reject: (error: unknown) => void }>()
 	const onMessage = (event: { readonly data: unknown }): void => {
 		const message = event.data as FromJobsPort | null | undefined
@@ -61,12 +63,31 @@ export function jobSessionOver(port: JobsPortEnd): { readonly session: JobSessio
 	}
 	const call = <T>(method: JobPortMethod, args: readonly unknown[], transfer: unknown[] = []): Promise<T> =>
 		new Promise<T>((resolve, reject) => {
+			if (closed) {
+				reject(new JobCallError("closed", "the job released its session"))
+
+				return
+			}
+
 			const id = next++
 			const request: ToJobsPort = { t: "call", id, method, args }
 
 			waiting.set(id, { resolve: value => resolve(value as T), reject })
 			port.postMessage(request, transfer)
 		})
+
+	const close = (): void => {
+		if (closed) return
+
+		closed = true
+		port.postMessage({ t: "close" } satisfies ToJobsPort)
+		port.removeEventListener("message", onMessage)
+
+		for (const entry of waiting.values()) entry.reject(new JobCallError("closed", "the job ended"))
+
+		waiting.clear()
+		port.close()
+	}
 
 	port.addEventListener("message", onMessage)
 	port.start?.()
@@ -82,23 +103,11 @@ export function jobSessionOver(port: JobsPortEnd): { readonly session: JobSessio
 		handoutMaster: pageNumber => call("handoutMaster", [pageNumber]),
 		faces: () => call("faces", []),
 		pdfSecurity: protection => call("pdfSecurity", protection === undefined ? [] : [protection]),
-		slideTiming: slide => call("slideTiming", [slide])
+		slideTiming: slide => call("slideTiming", [slide]),
+		release: close
 	}
 
-	return {
-		session,
-		close() {
-			const close: ToJobsPort = { t: "close" }
-
-			port.postMessage(close)
-			port.removeEventListener("message", onMessage)
-
-			for (const entry of waiting.values()) entry.reject(new JobCallError("closed", "the job ended"))
-
-			waiting.clear()
-			port.close()
-		}
-	}
+	return { session, close }
 }
 
 function isRun(data: unknown): data is Extract<ToPresentationJobsWorker, { t: "run" }> {
@@ -111,7 +120,8 @@ function isAbort(data: unknown): data is Extract<ToPresentationJobsWorker, { t: 
 
 function outcomeOf(error: unknown, aborted: boolean): JobOutcome {
 	if (aborted) return refused("aborted", "job")
-	if (error instanceof JobCallError || error instanceof PresentationError) return refused(error.reason, error.message)
+	if (error instanceof JobCallError || error instanceof PresentationError || error instanceof PresentationCallError)
+		return refused(error.reason, error.message)
 
 	return refused("failed", error instanceof Error ? error.message : String(error))
 }
@@ -290,7 +300,11 @@ export function presentationJobsClient(
 		worker.addEventListener("error", fail)
 		worker.addEventListener("messageerror", fail)
 
+		// Rejects when the deck closes or its worker dies while the job reads it; a job that has read all it needs, or
+		// finished, keeps its output.
 		session.jobsPort(sessionChannel.port1 as PortLike).catch((error: unknown) => {
+			if (settled) return
+
 			output.abort("failed")
 			finish(outcomeOf(error, false))
 		})
