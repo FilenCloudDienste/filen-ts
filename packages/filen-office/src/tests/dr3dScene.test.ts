@@ -293,6 +293,176 @@ describe("ODF 3D scenes", () => {
 		expect(drawn(value, 201, 201)).not.toEqual(drawn(dart, 201, 201))
 	})
 
+	describe("extruded outlines with holes", () => {
+		const extrude = (d: string, style: Record<string, string> = {}, transform = ""): Dr3dScene => {
+			const value = scene(`<dr3d:extrude draw:style-name="slab"${transform} svg:d="${d}"/>`, { slab: [style, "standard"] })
+
+			if (value === undefined) throw new Error("no scene")
+
+			return value
+		}
+		// How many triangles cover a point of a 200 x 200 frame.
+		const covering = (points: Float32Array, x: number, y: number): number => {
+			let count = 0
+
+			for (let t = 0; t < points.length; t += 6) {
+				const side = (i: number, j: number): number =>
+					((points[t + j] ?? 0) - (points[t + i] ?? 0)) * (y - (points[t + i + 1] ?? 0)) -
+					((points[t + j + 1] ?? 0) - (points[t + i + 1] ?? 0)) * (x - (points[t + i] ?? 0))
+				const sides = [side(0, 2), side(2, 4), side(4, 0)]
+
+				if (sides.every(value => value >= 0) || sides.every(value => value <= 0)) count++
+			}
+
+			return count
+		}
+		const SQUARE = "M-4000-4000H4000V4000H-4000Z"
+		const RINGS = [`${SQUARE}M-2000-2000V2000H2000V-2000Z`, `${SQUARE}M-2000-2000H2000V2000H-2000Z`]
+
+		it("leaves the hole open, with the walls inside it drawn, whichever way it turns", () => {
+			for (const ring of RINGS) {
+				const { points } = drawn(extrude(ring))
+
+				expect(covering(points, 101, 99)).toBe(0)
+				expect(covering(points, 25, 99)).toBe(1)
+				expect(covering(points, 101, 25)).toBe(1)
+				expect(covering(points, 175, 99)).toBe(1)
+				expect(covering(points, 101, 175)).toBe(1)
+				// The back of the hole's walls, seen in perspective inside its front edge.
+				expect(covering(points, 51.5, 99)).toBe(1)
+				expect(covering(points, 148.5, 99)).toBe(1)
+				// Eight cap triangles and the four walls of the hole.
+				expect(points.length / 6).toBe(16)
+			}
+		})
+
+		it("lights a hole's walls from inside it without caps too", () => {
+			const open = { "dr3d:close-front": "false", "dr3d:close-back": "false" }
+			const wall = (d: string): number[] => {
+				const value = extrude(d, { ...open, "dr3d:backface-culling": "enabled" })
+				const { points } = drawn(value)
+
+				return [covering(points, 51.5, 99), covering(points, 148.5, 99)]
+			}
+
+			for (const ring of RINGS) expect(wall(ring)).toEqual([1, 1])
+		})
+
+		it("fills an island inside a hole, and outlines beside each other", () => {
+			const island = drawn(extrude(`${RINGS[0] ?? ""}M-500-500H500V500H-500Z`)).points
+
+			expect(covering(island, 101, 99)).toBe(1)
+			expect(covering(island, 70, 99)).toBe(0)
+			expect(covering(island, 25, 99)).toBe(1)
+
+			const beside = drawn(extrude("M-4000-4000H-1000V4000H-4000ZM1000-4000H4000V4000H1000Z")).points
+
+			expect(covering(beside, 25, 99)).toBe(1)
+			expect(covering(beside, 101, 99)).toBe(0)
+			expect(covering(beside, 175, 99)).toBe(1)
+		})
+
+		it("cuts several holes out of the cap, and keeps it whole where a hole meets its corner", () => {
+			const { points } = drawn(
+				extrude(`${SQUARE}M-3000-3000H-1000V-1000H-3000ZM1000-3000H3000V-1000H1000ZM-1000 1000H1000V3000H-1000Z`, {
+					"dr3d:depth": "0.001cm"
+				})
+			)
+			const at = (x: number, y: number): number => covering(points, 100 + x / 40, 100 - y / 40)
+
+			for (const [x, y] of [
+				[-2010, -1990],
+				[2010, -1990],
+				[10, 1990]
+			] as const)
+				expect(at(x, y)).toBe(0)
+
+			for (const [x, y] of [
+				[10, -1990],
+				[-3490, -1990],
+				[3490, -1990],
+				[-2010, 1990],
+				[2010, 1990],
+				[10, 30],
+				[10, 3490],
+				[10, -3490]
+			] as const)
+				expect(at(x, y)).toBe(1)
+
+			// Cut into a polygon that meets itself there, which has no ears left to clip: filled.
+			const met = drawn(extrude(`${SQUARE}M4000 4000L2500 3500 3500 2500Z`)).points
+
+			for (const [x, y] of [
+				[101, 99],
+				[10, 15],
+				[190, 15],
+				[10, 185],
+				[190, 185]
+			] as const)
+				expect(covering(met, x, y)).toBe(1)
+		})
+
+		it("draws an outline that repeats its first point like the plain one", () => {
+			const plain = drawn(extrude("M-4000-4000L4000-4000 4000 4000 -4000 4000Z")).points
+			const repeated = drawn(extrude("M-4000-4000L4000-4000 4000 4000 -4000 4000 -4000-4000Z")).points
+
+			expect(repeated.length).toBe(plain.length)
+
+			for (const [x, y] of [
+				[25, 90],
+				[90, 25],
+				[175, 90],
+				[90, 175]
+			] as const)
+				expect(covering(repeated, x, y)).toBe(1)
+		})
+
+		it("leaves a hole open where the outlines' last curves end on their start points", () => {
+			const circle = (r: number, c: number): string =>
+				`M${r} 0C${r} ${c} ${c} ${r} 0 ${r}C${-c} ${r} ${-r} ${c} ${-r} 0C${-r} ${-c} ${-c} ${-r} 0 ${-r}C${c} ${-r} ${r} ${-c} ${r} 0Z`
+			const { points } = drawn(extrude(circle(4000, 2209) + circle(2000, 1105)))
+
+			expect(covering(points, 101, 99)).toBe(0)
+
+			for (const [x, y] of [
+				[25, 99],
+				[175, 99],
+				[101, 25],
+				[101, 175],
+				[48, 46],
+				[153, 154]
+			] as const)
+				expect(covering(points, x, y)).toBe(1)
+		})
+
+		it("fills the holes of a cap that has too many points to cut them out", () => {
+			const hole = (x: number, y: number): string =>
+				`M${Array.from({ length: 33 }, (_, k) => `${(x + Math.cos((k * 2 * Math.PI) / 33) * 150).toFixed(1)} ${(y + Math.sin((k * 2 * Math.PI) / 33) * 150).toFixed(1)}`).join("L")}Z`
+			const plate = extrude(
+				SQUARE + Array.from({ length: 256 }, (_, k) => hole(-3375 + (k % 16) * 450, -3375 + Math.floor(k / 16) * 450)).join("")
+			)
+			const start = cpuMs()
+			const { points } = drawn(plate)
+
+			expect(cpuMs() - start).toBeLessThan(budget(2000))
+			expect(covering(points, 101, 99)).toBe(1)
+			expect(covering(points, 15, 99)).toBe(1)
+			expect(covering(points, 101, 185)).toBe(1)
+		})
+
+		it("draws many outlines and a hole over the step bound in bounded time", () => {
+			const circle = (radius: number, count: number): string =>
+				`M${Array.from({ length: count }, (_, k) => `${(Math.cos((k * 2 * Math.PI) / count) * radius).toFixed(1)} ${(Math.sin((k * 2 * Math.PI) / count) * radius).toFixed(1)}`).join("L")}Z`
+			const d = circle(5000, 9000) + circle(4900, 9000)
+			const ring = extrude(d)
+			const start = cpuMs()
+			const { points } = drawn(ring)
+
+			expect(cpuMs() - start).toBeLessThan(budget(2000))
+			expect(points).toEqual(drawn(extrude(d, { "dr3d:close-front": "false", "dr3d:close-back": "false" })).points)
+		})
+	})
+
 	it("reads nothing from a scene without members", () => {
 		expect(scene("")).toBeUndefined()
 	})

@@ -852,8 +852,21 @@ export function drawShape3D(list: DrawingList, solid: Shape3D, report: RenderRep
 			from === undefined ? cut : (from.starts[cut] ?? list.itemCount),
 			sourceId
 		)
+		const scope = list.effectScope
+		// A metafile picture's shadow is an effect of its items, no item's own: its sides, and a fill drawn between the two,
+		// cast it with them.
+		const picture = caster > 0 || faces.empty ? undefined : items.find(item => source.itemInt(item, ItemInt.SHADOW) >= 0)
+		const start = picture === undefined ? undefined : from?.starts[picture]
+
+		if (start !== undefined) {
+			list.effectScope = list.itemEffect(start)
+
+			for (let item = 0; item < start; item++) list.setItemEffects(item, list.effectScope)
+		}
+
 		const count = caster + faces.emit(list, sourceId)
 
+		list.effectScope = scope
 		moveLastItems(list, 0, count)
 
 		if (count > 0) inserted.push({ at: 0, count })

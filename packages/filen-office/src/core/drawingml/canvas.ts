@@ -15,7 +15,15 @@ import {
 } from "../text/displayList"
 import { caseRuns } from "../text/caseRuns"
 import { TabLeader } from "../text/paragraph"
-import { paintedEffectRuns, paintedItemCount, paintOuterEffects, type ItemRange } from "./canvasEffects"
+import {
+	paintedEffectRuns,
+	paintedItemCount,
+	paintOuterEffects,
+	runCastBox,
+	type EffectsBox,
+	type ElementEffectRun,
+	type ItemRange
+} from "./canvasEffects"
 import { addedClip, clipSetOf, type ClipSet } from "./clipSet"
 import { closedCommands, commandBounds, compoundMask, openLineSide, type CompoundMask } from "./compoundLine"
 import type { DrawingData } from "./data"
@@ -387,6 +395,24 @@ function opaqueStops(stops: GradientStops): boolean {
 	return true
 }
 
+// The device bounds of a box under `m`: left, top, right, bottom.
+function deviceBounds(m: Matrix, { x, y, width, height }: EffectsBox): [number, number, number, number] {
+	const xs: number[] = []
+	const ys: number[] = []
+
+	for (const [px, py] of [
+		[x, y],
+		[x + width, y],
+		[x, y + height],
+		[x + width, y + height]
+	] as const) {
+		xs.push(clamp(m[0] * px + m[2] * py + m[4], -MAX_COORD, MAX_COORD, 0))
+		ys.push(clamp(m[1] * px + m[3] * py + m[5], -MAX_COORD, MAX_COORD, 0))
+	}
+
+	return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
 // The one colour that stands for an area paint: a gradient's or mesh's mean, black for a picture.
 function meanColor(paint: Paint): string {
 	return canvasColor(
@@ -436,10 +462,10 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	private readonly runs: RunBudget = { left: MAX_RUNS }
 	private readonly clipSets = new Map<number, ClipSet | undefined>()
 	private readonly patterns = new Map<number, CanvasPatternLike | null>()
-	// The scratch canvas masked outlines, meshes and clipped items' shadows draw on, grown as they need (never tiles or
-	// recoloured pictures, which stay referenced).
+	// The scratch canvas masked outlines, meshes and clipped items' and elements' shadows draw on, grown as they need
+	// (never tiles or recoloured pictures, which stay referenced).
 	private scratchSurface: CanvasSurface<I> | undefined = undefined
-	// The context drawn on: a scratch layer's while an item is drawn on one (layered).
+	// The context drawn on: a scratch layer's while an item or an element is drawn on one (onLayer).
 	private ctx: Canvas2DLike<I>
 	private readonly data: DrawingData
 	private readonly context: CanvasPaintContext<I>
@@ -519,15 +545,14 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			this.alpha = clamp(ctx.globalAlpha, 0, 1, 1)
 
 			if (this.effectsOnly) {
-				for (const { entry, start, end } of runs) if (start >= from && start < to) this.elementEffects(entry, start, end)
+				for (const [k, opened] of runs.entries()) if (opened.start >= from && opened.start < to) this.elementEffects(opened, k)
 
 				return
 			}
 
 			for (let item = 0; item < count; item++) {
 				// An element's items are consecutive: its effects go under them, from its first.
-				for (let next = runs[run]; next !== undefined && next.start === item; next = runs[++run])
-					this.elementEffects(next.entry, next.start, next.end)
+				for (let next = runs[run]; next !== undefined && next.start === item; next = runs[++run]) this.elementEffects(next, run)
 
 				this.drawItem(item)
 			}
@@ -552,10 +577,11 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 
 	// --- Element effects ---
 
-	// The outer effects of a nested element (an elementEffects entry) whose items are [start, end), cast from copies of
-	// them as paintOuterEffects draws a layer's: its own copies leave out the items' shadows and the effects of
-	// elements nested in it.
-	private elementEffects(entryIndex: number, start: number, end: number): void {
+	// The outer effects of a nested element (an elementEffects entry, the drawing's run at `run`) whose items are
+	// [start, end), cast from copies of them as paintOuterEffects draws a layer's: its own copies leave out the items'
+	// shadows and the effects of elements nested in it. A clip of its items would move with a far-off copy and cut the
+	// shadow it casts: an element with one is cast from a scratch layer it is drawn on, clipped, in one draw.
+	private elementEffects({ entry: entryIndex, start, end }: ElementEffectRun, run: number): void {
 		const entry = Array.isArray(this.data.elementEffects) ? this.data.elementEffects[entryIndex] : undefined
 
 		if (entry === undefined || entry === null || typeof entry !== "object" || !Array.isArray(entry.effects)) return
@@ -569,6 +595,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		const casting = this.casting
 		const bottom = clamp(entry.y, -MAX_COORD, MAX_COORD, 0) + clamp(entry.height, 0, MAX_COORD, 0)
 		let away: number | undefined
+		let layer: EffectsBox | undefined
 
 		const copy = (placed: Matrix, opacity: number, offCanvas: boolean): void => {
 			if (end - start > this.copies) return
@@ -602,6 +629,15 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				away: () => {
 					if (casting || end - start > this.copies) return undefined
 
+					layer = this.context.surface !== undefined && this.clipped(start, end) ? runCastBox(this.data, run) : undefined
+
+					// A whole number of pixels, so the layer lies on the device's own.
+					if (layer !== undefined) {
+						away = Math.max(0, Math.ceil(deviceBounds(base, layer)[2])) + 1
+
+						return away
+					}
+
 					let reach = -Infinity
 
 					for (let item = start; item < end; item++) {
@@ -620,11 +656,25 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 				}
 			},
 			{
-				away: () => copy(multiply([1, 0, 0, 1, -(away ?? 0), 0], base), alpha, true),
+				away: () => {
+					const placed = multiply([1, 0, 0, 1, -(away ?? 0), 0], base)
+
+					// The context is at the opacity the layer is placed with.
+					if (layer === undefined || !this.onLayer(placed, layer, onto => copy(onto, 1, false))) copy(placed, alpha, true)
+				},
 				// Mirrored about the element's bottom edge, `distance` below it.
 				mirrored: (distance, opacity) => copy(multiply(base, [1, 0, 0, -1, 0, 2 * bottom + distance]), alpha * opacity, false)
 			}
 		)
+	}
+
+	// Whether a clip of the drawing cuts an item of [start, end).
+	private clipped(start: number, end: number): boolean {
+		const clips = this.data.itemClips
+
+		if (clips instanceof Int32Array) for (let item = start; item < end; item++) if (index(clips[item]) >= 0) return true
+
+		return false
 	}
 
 	// --- Clips ---
@@ -796,8 +846,8 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		ctx.save()
 
 		try {
-			// A far-off copy's clips move with it and cut the shadow it casts: an item with clips casts none for the
-			// effects around it (its own shadow is drawn in place, see castShadow).
+			// A far-off copy's clips move with it and cut the shadow it casts: effects around an item with clips are cast
+			// from a layer (elementEffects), its own shadow in place (castShadow).
 			for (const clip of clips) this.applyClip(clip)
 
 			ctx.globalAlpha = opacity * this.alpha
@@ -1515,7 +1565,7 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 	// and places the layer with the context's alpha, blend and shadow. False, nothing drawn, without a scratch canvas or
 	// a path.
 	private layered(i: number, reach: number, draw: (layer: Canvas2DLike<I>) => void): boolean {
-		const { ctx, data } = this
+		const { data } = this
 		const ints = data.itemInts
 		const bounds = commandBounds(
 			data.commands,
@@ -1525,32 +1575,39 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 			index(ints[i + ItemInt.FIRST_COORD])
 		)
 
-		if (bounds === undefined || this.context.surface === undefined) return false
+		if (bounds === undefined) return false
 
 		const m = this.local
-		let left = Infinity
-		let top = Infinity
-		let right = -Infinity
-		let bottom = -Infinity
-
-		for (const [x, y] of [
-			[bounds[0] - reach, bounds[1] - reach],
-			[bounds[2] + reach, bounds[1] - reach],
-			[bounds[0] - reach, bounds[3] + reach],
-			[bounds[2] + reach, bounds[3] + reach]
-		] as const) {
-			const dx = clamp(m[0] * x + m[2] * y + m[4], -MAX_COORD, MAX_COORD, 0)
-			const dy = clamp(m[1] * x + m[3] * y + m[5], -MAX_COORD, MAX_COORD, 0)
-
-			left = Math.min(left, dx)
-			top = Math.min(top, dy)
-			right = Math.max(right, dx)
-			bottom = Math.max(bottom, dy)
+		const casting = this.casting
+		const box = {
+			x: bounds[0] - reach,
+			y: bounds[1] - reach,
+			width: bounds[2] - bounds[0] + 2 * reach,
+			height: bounds[3] - bounds[1] + 2 * reach
 		}
 
-		left = Math.floor(left)
-		top = Math.floor(top)
+		return this.onLayer(m, box, (placed, layer) => {
+			this.local = placed
+			this.casting = false
 
+			try {
+				draw(layer)
+			} finally {
+				this.local = m
+				this.casting = casting
+			}
+		})
+	}
+
+	// Draws with `draw`, under the matrix it is handed, on a scratch layer over the device bounds of `box` under `m`, and
+	// places the layer with the context's alpha, blend and shadow. False, nothing drawn, without a scratch canvas.
+	private onLayer(m: Matrix, box: EffectsBox, draw: (placed: Matrix, layer: Canvas2DLike<I>) => void): boolean {
+		if (this.context.surface === undefined) return false
+
+		const { ctx } = this
+		const [x0, y0, right, bottom] = deviceBounds(m, box)
+		const left = Math.floor(x0)
+		const top = Math.floor(y0)
 		const width = Math.max(1, Math.ceil(right) - left)
 		const height = Math.max(1, Math.ceil(bottom) - top)
 		// Device pixels, within the scratch budget.
@@ -1564,24 +1621,19 @@ class CanvasDrawingPainter<I extends CanvasSized> {
 		const layer = surface.context
 		const sx = pixelsWide / width
 		const sy = pixelsHigh / height
-		const casting = this.casting
 
 		// A reused scratch keeps the last layer's pixels. One pixel past the used rect too: a scaled draw may filter in
 		// that neighbour, transparent as the old edge.
 		layer.clearRect(0, 0, Math.min(surface.canvas.width, pixelsWide + 1), Math.min(surface.canvas.height, pixelsHigh + 1))
 		layer.save()
 		this.ctx = layer
-		this.local = multiply([sx, 0, 0, sy, -left * sx, -top * sy], m)
-		this.casting = false
 		// A mesh or masked outline drawn on this layer needs a scratch of its own.
 		this.scratchSurface = undefined
 
 		try {
-			draw(layer)
+			draw(multiply([sx, 0, 0, sy, -left * sx, -top * sy], m), layer)
 		} finally {
 			this.ctx = ctx
-			this.local = m
-			this.casting = casting
 			this.scratchSurface = surface
 			layer.restore()
 		}

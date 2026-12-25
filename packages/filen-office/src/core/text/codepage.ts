@@ -207,11 +207,29 @@ function macBytes(byte80: number): ReadonlyMap<number, number> {
 	])
 }
 
+const shiftJisLead = (byte: number): boolean => (byte >= 0x81 && byte <= 0x9f) || (byte >= 0xe0 && byte <= 0xfc)
+const doubleByteLead = (byte: number): boolean => byte >= 0x81 && byte <= 0xfe
+
 const MAC_EXTRAS: ReadonlyMap<number, MacExtras> = new Map([
-	[10001, { lead: (byte: number) => (byte >= 0x81 && byte <= 0x9f) || (byte >= 0xe0 && byte <= 0xfc), bytes: macBytes(0x5c) }],
+	[10001, { lead: shiftJisLead, bytes: macBytes(0x5c) }],
 	[10002, { lead: (byte: number) => byte >= 0xa1 && byte <= 0xfc, bytes: macBytes(0x5c) }],
 	[10008, { lead: (byte: number) => byte >= 0xa1 && byte <= 0xfc, bytes: macBytes(0xfc) }]
 ])
+
+// The test for a two-byte character's first byte in an East Asian code page; undefined for the other code pages.
+export function leadByteOf(codepage: number): ((byte: number) => boolean) | undefined {
+	switch (codepage) {
+		case 932:
+			return shiftJisLead
+		case 936:
+		case 949:
+		case 950:
+		case 10003:
+			return doubleByteLead
+		default:
+			return MAC_EXTRAS.get(codepage)?.lead
+	}
+}
 
 interface Decoder {
 	decode(input: Uint8Array): string

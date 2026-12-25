@@ -5,6 +5,7 @@ import { ITEM_INTS, ItemInt, ItemKind, rgba } from "../core/drawingml/displayLis
 import { convertMetafile, hasMetafileImages } from "../core/metafile/index"
 import type { SheetDrawingData } from "../core/xlsx/drawings/render"
 import { modelOf } from "./docxSynthetic"
+import { converted, glyphs, wmf, wmfFontParams, wmfTextParams } from "./metafileFixtures"
 import { DRAWINGS, PICTURE, openDrawings, withMedia, wsDr } from "./sheetDrawingsFixtures"
 import { VML_HEAD, settle } from "./sheetNotesFixtures"
 import { openFixture } from "./sheetSessionFixtures"
@@ -291,5 +292,39 @@ describe("a PICT or StarView picture in a workbook", () => {
 			expect(fills, media).toEqual([{ kind: "solid", color: rgba("FF0000") }])
 			session.close()
 		}
+	})
+})
+
+describe("WMF text in East Asian charsets", () => {
+	// Each character's centre, in the bytes before it (the record's advances are 15 units, a pixel, per byte).
+	const centres = (charset: number, bytes: readonly number[]): { text: string | undefined; at: number[] } => {
+		const [text] = glyphs(
+			converted(
+				wmf()
+					.recordBytes(0x2fb, wmfFontParams(-240, "Gothic", charset))
+					.record(0x12d, [0])
+					.recordBytes(0xa32, wmfTextParams(0, 0, String.fromCharCode(...bytes), new Array<number>(bytes.length).fill(15)))
+					.build([0, 0, 1440, 720])
+			).list
+		)
+
+		return { text: text?.run.text, at: Array.from(text?.positions ?? [], value => Number(value.toFixed(2))) }
+	}
+	const DEGREES = [0x32, 0x35]
+
+	it("advances half-width katakana by one byte and two-byte signs by both of theirs", () => {
+		expect(centres(128, [...DEGREES, 0x81, 0x8b, 0x43, 0xb6, 0xc5, 0x8a, 0xbf, 0x8e, 0x9a, 0x41])).toEqual({
+			text: "25°Cｶﾅ漢字A",
+			at: [0.5, 1.5, 3, 4.5, 5.5, 6.5, 8, 10, 11.5]
+		})
+		// GB2312, Hangul and Big5; Mac Japanese.
+		expect(centres(134, [...DEGREES, 0xa1, 0xe3, 0x43, 0xd6, 0xd0])).toEqual({ text: "25°C中", at: [0.5, 1.5, 3, 4.5, 6] })
+		expect(centres(129, [...DEGREES, 0xa1, 0xc6, 0x43, 0xb0, 0xa1])).toEqual({ text: "25°C가", at: [0.5, 1.5, 3, 4.5, 6] })
+		expect(centres(136, [0xa1, 0xd3, 0x35, 0xa4, 0xa4])).toEqual({ text: "±5中", at: [1, 2.5, 4] })
+		expect(centres(78, [0xb6, 0x81, 0x8b, 0x43])).toEqual({ text: "ｶ°C", at: [0.5, 2, 3.5] })
+	})
+
+	it("counts a lead byte without its second as one", () => {
+		expect(centres(128, [0x81, 0x20, 0x41, 0x8a, 0xbf, 0x42])).toEqual({ text: "\ufffdA漢B", at: [0.5, 2.5, 4, 5.5] })
 	})
 })

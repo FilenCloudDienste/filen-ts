@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { codepageSupported, decodeCodepage } from "../core/rtf/codepage"
+import { leadByteOf } from "../core/text/codepage"
 import { readRtf } from "../core/rtf/index"
 import { encodeText } from "../core/rtf/write/encode"
 import { latin1 } from "./rtfLatin1"
@@ -61,6 +62,25 @@ describe("RTF code pages", () => {
 		expect(decodeCodepage(hex([0x80, 0xa4, 0xfd, 0xfd]), 0, 4, 10002)).toBe("\\王©")
 		// Mac Simplified Chinese: 0x80 is ü.
 		expect(decodeCodepage(hex([0x80, 0xd6, 0xd0, 0xa0, 0xff]), 0, 5, 10008)).toBe("ü中 …")
+	})
+
+	it("tells the first byte of a two-byte character in the East Asian code pages only", () => {
+		const leads = (codepage: number, bytes: readonly number[]): boolean[] | undefined => {
+			const lead = leadByteOf(codepage)
+
+			return lead === undefined ? undefined : bytes.map(lead)
+		}
+
+		// 0xB6 is a half-width katakana in Shift_JIS.
+		for (const codepage of [932, 10001])
+			expect(leads(codepage, [0x41, 0x81, 0xb6, 0xe0, 0xfd])).toEqual([false, true, false, true, false])
+
+		for (const codepage of [936, 949, 950, 10003])
+			expect(leads(codepage, [0x41, 0x81, 0xb6, 0xfe, 0xff])).toEqual([false, true, true, true, false])
+
+		for (const codepage of [10002, 10008]) expect(leads(codepage, [0x80, 0xa1, 0xfc, 0xfd])).toEqual([false, true, true, false])
+
+		for (const codepage of [0, 42, 874, 1252, 1361]) expect(leads(codepage, [0x81])).toBeUndefined()
 	})
 
 	it("reports table-backed code pages as supported without a platform decoder", () => {

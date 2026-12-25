@@ -811,31 +811,229 @@ function rotate(mesh: Mesh, place: Placement, object: Extract<Dr3dObject, { kind
 	}
 }
 
-// Steps (candidate ears and point-in-triangle tests) the caps of one extruded profile may take: ear clipping is
-// quadratic to cubic in the outline's points, so an outline past this bound is drawn open instead.
+// Steps (candidate ears, point-in-triangle and point-in-outline tests) each stage of an extruded profile's caps may take:
+// finding its holes, cutting them out, filling outlines whole. Ear clipping is quadratic to cubic in the outline's
+// points, so holes past this bound are filled, and an outline past it is drawn open.
 const CAP_STEPS = 1 << 24
 
-// Ear clipping of one simple polygon (x, y pairs) into triangles of point indices; undefined once it has spent the
-// steps `budget` has left.
-function triangulate(points: Float64Array, start: number, count: number, budget: { steps: number }): number[] | undefined {
-	const out: number[] = []
-	const index: number[] = []
+// Twice the signed area of a triangle of points: positive when it turns left at b.
+function turn(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
+	return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+// Twice the signed area of a polygon of point indices: positive when it turns left.
+function areaOf(points: Float64Array, index: readonly number[]): number {
 	let area = 0
 
-	for (let k = 0; k < count; k++) {
-		const next = (k + 1) % count
+	for (let k = 0; k < index.length; k++) {
+		const p = index[k] ?? 0
+		const q = index[(k + 1) % index.length] ?? 0
 
-		area +=
-			(points[(start + k) * 2] ?? 0) * (points[(start + next) * 2 + 1] ?? 0) -
-			(points[(start + next) * 2] ?? 0) * (points[(start + k) * 2 + 1] ?? 0)
-		index.push(start + k)
+		area += (points[p * 2] ?? 0) * (points[q * 2 + 1] ?? 0) - (points[q * 2] ?? 0) * (points[p * 2 + 1] ?? 0)
 	}
 
-	if (area < 0) index.reverse()
+	return area
+}
 
+// A closed polyline's point indices, turning left, less points that repeat the one before (a closing point on the first);
+// none for one that is open or has no inside.
+function ringOf(profile: Dr3dProfile, polyline: number): number[] {
+	const start = profile.starts[polyline] ?? 0
+	const count = (polyline + 1 < profile.starts.length ? (profile.starts[polyline + 1] ?? 0) : profile.points.length / 2) - start
+
+	if (profile.closed[polyline] !== 1 || count < 3) return []
+
+	const points = profile.points
+	const index: number[] = []
+	let last = start + count - 1
+
+	for (let k = start; k < start + count; k++) {
+		if (points[k * 2] !== points[last * 2] || points[k * 2 + 1] !== points[last * 2 + 1]) index.push(k)
+
+		last = k
+	}
+
+	if (index.length < 3) return []
+
+	return areaOf(points, index) < 0 ? index.reverse() : index
+}
+
+// Where (px, py) is to a closed outline: 1 inside (even-odd), -1 outside, 0 within `near` of it.
+function sideOf(points: Float64Array, ring: readonly number[], px: number, py: number, near: number): number {
+	let inside = false
+	let last = ring[ring.length - 1] ?? 0
+
+	for (const next of ring) {
+		const ax = points[last * 2] ?? 0
+		const ay = points[last * 2 + 1] ?? 0
+		const dx = (points[next * 2] ?? 0) - ax
+		const by = points[next * 2 + 1] ?? 0
+		const dy = by - ay
+		const square = dx * dx + dy * dy
+		const t = square > 0 ? Math.min(1, Math.max(0, ((px - ax) * dx + (py - ay) * dy) / square)) : 0
+		const ox = ax + t * dx - px
+		const oy = ay + t * dy - py
+
+		if (ox * ox + oy * oy <= near * near) return 0
+		if (ay > py !== by > py && px < ax + ((py - ay) / dy) * dx) inside = !inside
+
+		last = next
+	}
+
+	return inside ? 1 : -1
+}
+
+// Per polyline, the closed one it is a hole of (even-odd, whatever way they turn: the one directly around it, itself at
+// an even depth), or -1. Found once per profile; no holes when that is over CAP_STEPS.
+const nestings = new WeakMap<Dr3dProfile, Int32Array>()
+
+function holesOf(profile: Dr3dProfile): Int32Array {
+	const held = nestings.get(profile)
+
+	if (held !== undefined) return held
+
+	const points = profile.points
+	const holeOf = new Int32Array(profile.starts.length).fill(-1)
+	const outlines = Array.from(holeOf, (_, polyline) => {
+		const ring = ringOf(profile, polyline)
+		let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+
+		for (const k of ring) {
+			left = Math.min(left, points[k * 2] ?? 0)
+			top = Math.min(top, points[k * 2 + 1] ?? 0)
+			right = Math.max(right, points[k * 2] ?? 0)
+			bottom = Math.max(bottom, points[k * 2 + 1] ?? 0)
+		}
+
+		return { polyline, ring, area: areaOf(points, ring), left, top, right, bottom, depth: 0 }
+	})
+		.filter(outline => outline.area > 0)
+		.sort((a, b) => b.area - a.area)
+	let steps = 0
+
+	nestings.set(profile, holeOf)
+
+	for (const [i, inner] of outlines.entries()) {
+		// Box comparisons, a fraction of a step each.
+		steps += i >>> 3
+
+		// The smallest outline around it is the one directly around it.
+		for (let j = i - 1; j >= 0; j--) {
+			const outer = outlines[j]
+
+			if (outer === undefined || outer.area === inner.area) continue
+
+			const near = 1e-6 * Math.max(outer.right - outer.left, outer.bottom - outer.top)
+
+			if (
+				inner.left < outer.left - near ||
+				inner.top < outer.top - near ||
+				inner.right > outer.right + near ||
+				inner.bottom > outer.bottom + near
+			)
+				continue
+
+			// Around every point of it, though some may touch the outline.
+			let side = 0
+
+			for (const k of inner.ring) {
+				steps += outer.ring.length
+
+				if (steps > CAP_STEPS) return holeOf.fill(-1)
+
+				side = sideOf(points, outer.ring, points[k * 2] ?? 0, points[k * 2 + 1] ?? 0, near) || side
+
+				if (side < 0) break
+			}
+
+			if (side <= 0) continue
+
+			inner.depth = outer.depth + 1
+
+			if (inner.depth % 2 === 1) holeOf[inner.polyline] = outer.polyline
+
+			break
+		}
+	}
+
+	return holeOf
+}
+
+// `ring` (turning left) with a hole (turning right) cut into it: a doubled edge joins the hole's rightmost point to a
+// point of the ring it sees (Eberly, "Triangulation by Ear Clipping"). Holes are cut rightmost first, so nothing uncut is
+// between the two. The ring as it was when no point sees the hole (outlines that cross).
+function withHole(points: Float64Array, ring: number[], hole: readonly number[]): number[] {
 	const x = (i: number): number => points[i * 2] ?? 0
 	const y = (i: number): number => points[i * 2 + 1] ?? 0
-	let guard = count * count
+	let at = 0
+
+	for (let k = 1; k < hole.length; k++) if (x(hole[k] ?? 0) > x(hole[at] ?? 0)) at = k
+
+	const mx = x(hole[at] ?? 0)
+	const my = y(hole[at] ?? 0)
+	// Where a ray to the right first meets the ring, and that edge's rightmost end.
+	let reach = Infinity
+	let corner = -1
+
+	for (let k = 0; k < ring.length; k++) {
+		const p = ring[k] ?? 0
+		const q = ring[(k + 1) % ring.length] ?? 0
+
+		if (y(p) > my || y(q) < my || y(p) === y(q)) continue
+
+		const hit = x(p) + ((my - y(p)) / (y(q) - y(p))) * (x(q) - x(p))
+
+		if (hit < mx || hit >= reach) continue
+
+		reach = hit
+		corner = x(p) > x(q) ? p : q
+	}
+
+	if (corner < 0) return ring
+
+	const cx = x(corner)
+	const cy = y(corner)
+	const up = cy >= my ? 1 : -1
+	let best = -1
+	let bestSlope = 0
+
+	// Of the ring's points in the triangle between the ray and that corner (itself among them), the one nearest the
+	// ray's direction is seen.
+	for (let k = 0; k < ring.length; k++) {
+		const v = ring[k] ?? 0
+		const vx = x(v)
+		const vy = y(v)
+
+		if (vx < mx || vx > cx || (vy - my) * up < 0 || turn(reach, my, cx, cy, vx, vy) * up < 0 || turn(cx, cy, mx, my, vx, vy) * up < 0)
+			continue
+
+		const a = ring[(k + ring.length - 1) % ring.length] ?? 0
+		const b = ring[(k + 1) % ring.length] ?? 0
+		const before = turn(x(a), y(a), vx, vy, mx, my) >= 0
+		const after = turn(vx, vy, x(b), y(b), mx, my) >= 0
+
+		// A point the ring passes twice (an earlier cut's) is joined where the hole is on the ring's inner side.
+		if (turn(x(a), y(a), vx, vy, x(b), y(b)) > 0 ? !(before && after) : !(before || after)) continue
+
+		const slope = vy === my ? 0 : Math.abs(vy - my) / (vx - mx)
+
+		if (best >= 0 && (slope > bestSlope || (slope === bestSlope && vx >= x(ring[best] ?? 0)))) continue
+
+		best = k
+		bestSlope = slope
+	}
+
+	return best < 0 ? ring : [...ring.slice(0, best + 1), ...hole.slice(at), ...hole.slice(0, at + 1), ...ring.slice(best)]
+}
+
+// Ear clipping of one simple polygon (point indices, turning left; emptied) into triangles of point indices; undefined
+// once it has spent the steps `budget` has left.
+function triangulate(points: Float64Array, index: number[], budget: { steps: number }): number[] | undefined {
+	const out: number[] = []
+	const x = (i: number): number => points[i * 2] ?? 0
+	const y = (i: number): number => points[i * 2 + 1] ?? 0
+	const same = (p: number, q: number): boolean => x(p) === x(q) && y(p) === y(q)
+	let guard = index.length * index.length
 
 	while (index.length > 3 && guard-- > 0) {
 		let clipped = false
@@ -846,9 +1044,8 @@ function triangulate(points: Float64Array, start: number, count: number, budget:
 			const a = index[(k + index.length - 1) % index.length] ?? 0
 			const b = index[k] ?? 0
 			const c = index[(k + 1) % index.length] ?? 0
-			const turn = (x(b) - x(a)) * (y(c) - y(a)) - (y(b) - y(a)) * (x(c) - x(a))
 
-			if (turn <= 0) continue
+			if (turn(x(a), y(a), x(b), y(b), x(c), y(c)) <= 0) continue
 
 			let inside = false
 
@@ -863,7 +1060,8 @@ function triangulate(points: Float64Array, start: number, count: number, budget:
 				const d2 = (x(c) - x(b)) * (y(p) - y(b)) - (y(c) - y(b)) * (x(p) - x(b))
 				const d3 = (x(a) - x(c)) * (y(p) - y(c)) - (y(a) - y(c)) * (x(p) - x(c))
 
-				if (d1 >= 0 && d2 >= 0 && d3 >= 0) {
+				// A corner's own point met again (a hole's cut, a repeated closing point) is not in the way.
+				if (d1 >= 0 && d2 >= 0 && d3 >= 0 && !same(p, a) && !same(p, b) && !same(p, c)) {
 					inside = true
 					break
 				}
@@ -885,8 +1083,17 @@ function triangulate(points: Float64Array, start: number, count: number, budget:
 	return out
 }
 
-// The cap triangles of each closed polyline of an extruded profile, made once per profile; null when they are over
-// CAP_STEPS (the object is drawn open: no caps, its far faces shown).
+// Twice the area triangles of point indices cover.
+function coverOf(points: Float64Array, triangles: readonly number[]): number {
+	let cover = 0
+
+	for (let k = 0; k + 2 < triangles.length; k += 3) cover += areaOf(points, triangles.slice(k, k + 3))
+
+	return cover
+}
+
+// The cap triangles of each closed polyline of an extruded profile less its holes (which have none of their own), made
+// once per profile; null when they are over CAP_STEPS (the object is drawn open: no caps, its far faces shown).
 const caps = new WeakMap<Dr3dProfile, readonly (readonly number[] | undefined)[] | null>()
 
 function capsOf(profile: Dr3dProfile): readonly (readonly number[] | undefined)[] | null {
@@ -894,21 +1101,57 @@ function capsOf(profile: Dr3dProfile): readonly (readonly number[] | undefined)[
 
 	if (held !== undefined) return held
 
-	const budget = { steps: CAP_STEPS }
+	const points = profile.points
+	const holeOf = holesOf(profile)
+	const cutting = { steps: CAP_STEPS }
+	const filling = { steps: CAP_STEPS }
 	const made: (readonly number[] | undefined)[] = []
-	const total = profile.points.length / 2
+	const holes = new Map<number, { hole: number[]; right: number }[]>()
+
+	holeOf.forEach((outer, polyline) => {
+		if (outer < 0) return
+
+		const members = holes.get(outer)
+		const hole = ringOf(profile, polyline).reverse()
+		const member = { hole, right: hole.reduce((most, k) => Math.max(most, points[k * 2] ?? 0), -Infinity) }
+
+		if (members === undefined) holes.set(outer, [member])
+		else members.push(member)
+	})
 
 	for (let polyline = 0; polyline < profile.starts.length; polyline++) {
-		const start = profile.starts[polyline] ?? 0
-		const count = (polyline + 1 < profile.starts.length ? (profile.starts[polyline + 1] ?? 0) : total) - start
+		const ring = (holeOf[polyline] ?? -1) < 0 ? ringOf(profile, polyline) : []
 
-		if (profile.closed[polyline] !== 1 || count < 3) {
+		if (ring.length < 3) {
 			made.push(undefined)
 
 			continue
 		}
 
-		const triangles = triangulate(profile.points, start, count, budget)
+		const inner = holes.get(polyline)
+		let triangles: number[] | undefined
+
+		if (inner !== undefined) {
+			let index = [...ring]
+			let area = areaOf(points, index)
+
+			for (const { hole } of inner.sort((a, b) => b.right - a.right)) {
+				cutting.steps -= 2 * index.length
+
+				if (cutting.steps < 0) break
+
+				index = withHole(points, index, hole)
+				area += areaOf(points, hole)
+			}
+
+			triangles = triangulate(points, index, cutting)
+
+			// Holes that touch the outline or each other can leave part of it without triangles.
+			if (triangles !== undefined && coverOf(points, triangles) < area * 0.999) triangles = undefined
+		}
+
+		// Filled where no hole could be cut.
+		triangles ??= triangulate(points, ring, filling)
 
 		if (triangles === undefined) {
 			caps.set(profile, null)
@@ -945,6 +1188,7 @@ function extrude(mesh: Mesh, place: Placement, object: Extract<Dr3dObject, { kin
 		place.point(cx + ((points[k * 2] ?? 0) - cx) * object.backScale, cy + ((points[k * 2 + 1] ?? 0) - cy) * object.backScale, back)
 	const frontPoint = (k: number): Vec3 => place.point(points[k * 2] ?? 0, points[k * 2 + 1] ?? 0, front)
 	const capped = object.closeFront || object.closeBack ? capsOf(profile) : undefined
+	const holeOf = holesOf(profile)
 
 	if (capped === null) mesh.solid = false
 
@@ -953,7 +1197,9 @@ function extrude(mesh: Mesh, place: Placement, object: Extract<Dr3dObject, { kin
 		const end = polyline + 1 < profile.starts.length ? (profile.starts[polyline + 1] ?? 0) : points.length / 2
 		const count = end - start
 		const closed = profile.closed[polyline] === 1
-		const normals = profileNormals(profile, polyline, outwardSign(profile, polyline, false))
+		// A hole's walls face into it.
+		const outward = outwardSign(profile, polyline, false) * ((holeOf[polyline] ?? -1) < 0 ? 1 : -1)
+		const normals = profileNormals(profile, polyline, outward)
 		const segmentCount = closed ? count : count - 1
 
 		for (let k = 0; k < segmentCount; k++) {

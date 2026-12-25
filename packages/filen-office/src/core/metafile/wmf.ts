@@ -1,3 +1,4 @@
+import { charsetCodepage, leadByteOf } from "../text/codepage"
 import type { Bytes } from "./bytes"
 import { packedDib } from "./dib"
 import { Gdi, rgb, solidPen, type GdiObject } from "./gdi"
@@ -404,7 +405,15 @@ function play(bytes: Bytes, start: number, gdi: Gdi): boolean {
 				const text = decodeAnsi(stringBytes, charset)
 
 				// A multi-byte code page decodes to fewer units than bytes: advances then follow the bytes.
-				gdi.text(x, y, text, dx !== null && text.length !== count ? multiByteAdvances(stringBytes, text, dx) : dx, 1, options, rect)
+				gdi.text(
+					x,
+					y,
+					text,
+					dx !== null && text.length !== count ? multiByteAdvances(stringBytes, text, dx, charset) : dx,
+					1,
+					options,
+					rect
+				)
 				break
 			}
 			case 0x1e:
@@ -613,16 +622,21 @@ function play(bytes: Bytes, start: number, gdi: Gdi): boolean {
 }
 
 // Advances per UTF-16 unit for multi-byte text: each decoded character takes the advances of its bytes.
-function multiByteAdvances(stringBytes: Uint8Array, text: string, dx: Int16Array): Float64Array {
+function multiByteAdvances(stringBytes: Uint8Array, text: string, dx: Int16Array, charset: number): Float64Array {
 	const out = new Float64Array(text.length)
+	const lead = leadByteOf(charsetCodepage(charset) ?? 0)
 	let byte = 0
 
 	for (let unit = 0; unit < text.length; unit++) {
 		const code = text.charCodeAt(unit)
-		// Lead bytes of the East Asian code pages are >= 0x81; single bytes are ASCII or half-width.
-		const width = code > 0xff && (stringBytes[byte] ?? 0) >= 0x81 ? 2 : 1
 
-		for (let k = 0; k < width && byte < dx.length; k++) out[unit] = (out[unit] ?? 0) + (dx[byte++] ?? 0)
+		// The second unit of one character: a low surrogate, or the combining mark some Big5 characters decode to.
+		if ((code >= 0xdc00 && code < 0xe000) || (code >= 0x300 && code < 0x370)) continue
+
+		// A lead byte before ASCII is malformed: it decodes to U+FFFD by itself.
+		const pair = lead?.(stringBytes[byte] ?? 0) === true && !(code === 0xfffd && (stringBytes[byte + 1] ?? 0) < 0x80)
+
+		for (let k = pair ? 2 : 1; k > 0 && byte < dx.length; k--) out[unit] = (out[unit] ?? 0) + (dx[byte++] ?? 0)
 	}
 
 	return out

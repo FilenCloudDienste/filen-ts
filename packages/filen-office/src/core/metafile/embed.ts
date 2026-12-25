@@ -14,7 +14,7 @@ import type { PixelBudget } from "./dib"
 import { MAX_COORDS, MAX_ITEMS, MAX_TOTAL_DECODE_PIXELS, MetafileLimit } from "./limits"
 import type { ClipNode } from "./clip"
 import { effectImage, effectPaint, effectText, pictureEffect, type ColorEffect } from "./effects"
-import { mul, type Matrix, type Output } from "./output"
+import { mul, transformX, transformY, type Matrix, type Output } from "./output"
 import type { MetafileConversion } from "./types"
 
 // Places converted metafiles into a drawing: each metafile image item is replaced by the metafile's items,
@@ -413,6 +413,32 @@ function embed(
 	}
 
 	const source = list.itemInt(item, ItemInt.SOURCE)
+	const scope = out.effectScope
+	const shadow = list.shadows[list.itemInt(item, ItemInt.SHADOW)]
+
+	// The picture casts its shadow as one group, not each thing it draws (a scaled or skewed one as a plain offset copy).
+	if (shadow !== undefined) {
+		const { color, blur, dx, dy, sx: scaleX, sy: scaleY } = shadow
+		const corners = [
+			[x, y],
+			[x + w, y],
+			[x, y + h],
+			[x + w, y + h]
+		] as const
+		const xs = corners.map(([cx, cy]) => transformX(itemMatrix, cx, cy))
+		const ys = corners.map(([cx, cy]) => transformY(itemMatrix, cx, cy))
+		const left = Math.min(...xs)
+		const top = Math.min(...ys)
+
+		out.effectScope = out.addElementEffects({
+			effects: [{ kind: "outerShadow", color, blur, dx, dy, sx: scaleX, sy: scaleY }],
+			parent: list.itemEffect(item),
+			x: left,
+			y: top,
+			width: Math.max(...xs) - left,
+			height: Math.max(...ys) - top
+		})
+	}
 
 	surface(out, conversion, placement, clip, source, image)
 
@@ -424,6 +450,8 @@ function embed(
 		// Items keep the picture's source id, for hit testing.
 		out.itemInts[copied * ITEM_INTS + ItemInt.SOURCE] = source
 	}
+
+	out.effectScope = scope
 }
 
 // Draws a converted metafile into playback output: `matrix` maps the conversion's list space to output

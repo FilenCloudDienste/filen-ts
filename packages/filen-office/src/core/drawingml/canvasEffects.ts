@@ -626,6 +626,30 @@ export function elementEffectsSpan(data: DrawingData, items?: ItemRange): ItemRa
 	return end > start ? { start, end } : undefined
 }
 
+// An element's frame, undefined for a malformed one.
+function frameOf(entry: ElementEffects): EffectsBox | undefined {
+	const x = coord(entry.x, -MAX_COORD)
+	const y = coord(entry.y, -MAX_COORD)
+	const width = coord(entry.width, 0)
+	const height = coord(entry.height, 0)
+
+	return x === undefined || y === undefined || width === undefined || height === undefined ? undefined : { x, y, width, height }
+}
+
+// What an element's outer effects are cast from: its frame and what its items paint past it (`painted`).
+function castBox(frame: EffectsBox, painted: EffectsBox | undefined): EffectsBox {
+	return grown(painted === undefined ? frame : union(frame, painted), STROKE_SLACK)
+}
+
+// castBox of the drawing's run at `run` (of paintedEffectRuns), in drawing space; undefined for a malformed frame.
+export function runCastBox(data: DrawingData, run: number): EffectsBox | undefined {
+	const { runs, painted } = indexOf(data)
+	const entry = data.elementEffects?.[runs[run]?.entry ?? -1]
+	const frame = entry === undefined ? undefined : frameOf(entry)
+
+	return frame === undefined ? undefined : castBox(frame, painted[run])
+}
+
 // `box` with where an element's outer effects land: cast from its frame and what its items paint past it (`painted`).
 function entryBounds(
 	entry: ElementEffects | undefined,
@@ -634,15 +658,11 @@ function entryBounds(
 ): EffectsBox | undefined {
 	if (typeof entry !== "object" || entry === null || !Array.isArray(entry.effects)) return box
 
-	const x = coord(entry.x, -MAX_COORD)
-	const y = coord(entry.y, -MAX_COORD)
-	const width = coord(entry.width, 0)
-	const height = coord(entry.height, 0)
+	const frame = frameOf(entry)
 
-	if (x === undefined || y === undefined || width === undefined || height === undefined) return box
+	if (frame === undefined) return box
 
-	const frame = { x, y, width, height }
-	const own = grown(painted === undefined ? frame : union(frame, painted), STROKE_SLACK)
+	const own = castBox(frame, painted)
 	let out = box
 
 	for (const effect of entry.effects as readonly ShapeEffect[]) {
@@ -670,7 +690,7 @@ function entryBounds(
 				if (reflectionAlpha(effect) > 0)
 					out = union(out, {
 						...own,
-						y: 2 * (y + height) + (extent(effect.distance, -MAX_EXTENT) ?? 0) - (own.y + own.height)
+						y: 2 * (frame.y + frame.height) + (extent(effect.distance, -MAX_EXTENT) ?? 0) - (own.y + own.height)
 					})
 				break
 			default:
