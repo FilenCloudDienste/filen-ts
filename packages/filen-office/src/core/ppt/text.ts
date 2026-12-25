@@ -27,7 +27,7 @@ export interface CharProps {
 	size?: number
 	color?: PptColor
 	position?: number
-	// CFStyle pp9rt (§2.9.16): the run's paragraph's entry in its body's StyleTextProp9Atom.
+	// CFStyle pp9rt (§2.9.16): the index of the run's entry in its body's StyleTextProp9Atom, modulo 16.
 	pp9?: number
 }
 
@@ -122,6 +122,8 @@ export interface TextLink {
 	readonly start: number
 	readonly end: number
 	readonly interaction: Interaction
+	// The action answers a mouse over, not a click.
+	readonly hover?: boolean
 }
 
 export interface TextBlock {
@@ -136,7 +138,8 @@ export interface TextBlock {
 	readonly links: readonly TextLink[]
 	// Part of its formatting could not be read (the text itself is whole).
 	readonly damaged?: boolean
-	// StyleTextProp9Atom: the PowerPoint 2000 paragraph extensions its runs' pp9rt index.
+	// StyleTextProp9Atom (§2.9.67): the PowerPoint 2000 paragraph extensions, one per sequence of character runs that
+	// share a pp9rt.
 	readonly ext9?: readonly ParaProps[]
 }
 
@@ -231,8 +234,9 @@ export function readPF(data: Uint8Array, start: number, end: number): { readonly
 	return { pf, next: at }
 }
 
-// §2.9.15 CFMasks: the bits that put a CFStyle (§2.9.16) in the exception.
-const STYLE_MASKS = 0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x200 | 0x3c00
+// §2.9.15 CFMasks: the bits that put a CFStyle (§2.9.16) in the exception. 0xc000 are unused in the specification, but
+// LibreOffice writes a paragraph index of six bits from 0x400 up, and the CFStyle with it.
+const STYLE_MASKS = 0x1 | 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x200 | 0xfc00
 
 // §2.9.14 TextCFException.
 export function readCF(data: Uint8Array, start: number, end: number): { readonly cf: CharProps; readonly next: number } {
@@ -692,7 +696,7 @@ export function readTextBlocks(
 				ruler?: Ruler
 				fields: TextField[]
 				links: TextLink[]
-				pending: Interaction | undefined
+				pending: Pick<TextLink, "interaction" | "hover"> | undefined
 				rulerDamaged?: boolean
 		  }
 		| undefined
@@ -762,12 +766,13 @@ export function readTextBlocks(
 			case RT.interactiveInfo: {
 				const interaction = interactionOf(data, record, kids)
 
-				if (interaction !== undefined) current.pending = interaction
+				// §2.9.56: recInstance 0 a mouse click, 1 a mouse over.
+				if (interaction !== undefined) current.pending = { interaction, ...(record.instance === 1 ? { hover: true } : {}) }
 				break
 			}
 			case RT.textInteractiveInfoAtom:
 				if (current.pending !== undefined && record.end - record.start >= 8) {
-					current.links.push({ start: i32(data, record.start), end: i32(data, record.start + 4), interaction: current.pending })
+					current.links.push({ start: i32(data, record.start), end: i32(data, record.start + 4), ...current.pending })
 					current.pending = undefined
 				}
 				break
@@ -801,6 +806,8 @@ export interface TextRun {
 	readonly start: number
 	readonly field?: TextField
 	readonly link?: Interaction
+	// The mouse-over action, beside the click of `link`.
+	readonly hover?: Interaction
 	// A vertical tab (0x0B): a line break inside the paragraph.
 	readonly lineBreak?: boolean
 }
@@ -929,6 +936,39 @@ class LinkCursor {
 	}
 }
 
+// §2.9.67: the entries of a StyleTextProp9Atom by the characters they format. Each entry belongs to one sequence of
+// runs sharing a pp9rt (none is 0); an entry whose index is not that pp9rt modulo 16 is skipped.
+function ext9Sequences(
+	cfRuns: TextBlock["cfRuns"],
+	ext9: readonly ParaProps[]
+): { readonly count: number; readonly pf: ParaProps | undefined }[] {
+	const out: { count: number; readonly pf: ParaProps | undefined }[] = []
+	let current: { count: number } | undefined
+	let index = -1
+	let id = 0
+
+	for (const run of cfRuns) {
+		if (run.count === 0) continue
+
+		const pp9 = run.cf.pp9 ?? 0
+
+		if (current !== undefined && pp9 === id) {
+			current.count += run.count
+			continue
+		}
+
+		index += 1 + ((pp9 - (index + 1)) & 15)
+		id = pp9
+
+		const sequence = { count: run.count, pf: ext9[index] }
+
+		out.push(sequence)
+		current = sequence
+	}
+
+	return out
+}
+
 // The body's paragraphs ("\r" ends one, "\v" breaks a line), each split where its character runs, fields or links
 // change.
 export function paragraphsOf(block: TextBlock): TextParagraph[] {
@@ -954,10 +994,13 @@ export function paragraphsOf(block: TextBlock): TextParagraph[] {
 		cuts.add(link.end)
 	}
 
-	const links = new LinkCursor(block.links)
+	const hovers = block.links.filter(link => link.hover === true)
+	const links = new LinkCursor(hovers.length === 0 ? block.links : block.links.filter(link => link.hover !== true))
+	const hoverLinks = hovers.length === 0 ? undefined : new LinkCursor(hovers)
 	const pfRuns = new RunCursor(block.pfRuns)
 	const cfRuns = new RunCursor(block.cfRuns)
 	const masterLevels = new RunCursor(block.masterLevels ?? [])
+	const sequences = block.ext9 === undefined ? undefined : new RunCursor(ext9Sequences(block.cfRuns, block.ext9))
 
 	let start = 0
 
@@ -967,8 +1010,6 @@ export function paragraphsOf(block: TextBlock): TextParagraph[] {
 		if (stop < 0) stop = text.length
 
 		const pfRun = pfRuns.at(start)
-		// Read before the run walk below moves the cursor past the paragraph's first run.
-		const firstCf = block.ext9 === undefined ? undefined : cfRuns.at(start)?.cf
 		const level = masterLevels.at(start)?.level ?? pfRun?.level ?? 0
 		const runs: TextRun[] = []
 		let from = start
@@ -977,13 +1018,15 @@ export function paragraphsOf(block: TextBlock): TextParagraph[] {
 
 			const field = fields.get(from)
 			const link = links.at(from)
+			const hover = hoverLinks?.at(from)
 
 			runs.push({
 				text: text.slice(from, end),
 				cf: cfRuns.at(from)?.cf ?? {},
 				start: from,
 				...(field === undefined ? {} : { field }),
-				...(link === undefined ? {} : { link })
+				...(link === undefined ? {} : { link }),
+				...(hover === undefined ? {} : { hover })
 			})
 		}
 
@@ -1000,8 +1043,9 @@ export function paragraphsOf(block: TextBlock): TextParagraph[] {
 
 		flush(stop)
 
-		// The extension of the paragraph's first run's pp9rt (entry 0 when the run names none), as LibreOffice reads it.
-		const ext9 = block.ext9?.[firstCf?.pp9 ?? 0]
+		// The extension of the paragraph's first run; entry 0 in a body without character runs.
+		const sequence = sequences?.at(start)
+		const ext9 = sequence === undefined ? block.ext9?.[0] : sequence.pf
 		const pf = ext9 === undefined ? (pfRun?.pf ?? {}) : { ...pfRun?.pf, ...ext9 }
 
 		out.push({ level: Math.min(level, 4), pf, runs, end: cfRuns.at(stop)?.cf ?? {} })
@@ -1032,12 +1076,15 @@ export interface TextEmitContext {
 	// The date is the fixed text `date` (HeadersFootersAtom fHasUserDate without fHasTodayDate, [MS-PPT] §2.4.15.2), not
 	// today's date.
 	readonly fixedDate?: boolean
-	// The a:hlinkClick of an interaction, or "" when it has none this deck can carry.
-	link(interaction: Interaction): string
+	// HeadersFootersAtom formatId (§2.4.15.2), the format of a header or footer date that is today's.
+	readonly dateFormat?: number
+	// The a:hlinkClick (or `element`) of an interaction, or "" when it has none this deck can carry.
+	link(interaction: Interaction, element?: "hlinkClick" | "hlinkMouseOver"): string
 }
 
 const ALIGN = ["l", "ctr", "r", "just", "dist", "thaiDist", "justLow"]
-const FONT_ALIGN = ["base", "t", "ctr", "auto"]
+// §2.13.31 TextFontAlignmentEnum.
+const FONT_ALIGN = ["base", "t", "ctr", "b"]
 const TAB_ALIGN = ["l", "ctr", "r", "dec"]
 const EMU_PER_MASTER_UNIT = 914400 / 576
 
@@ -1092,7 +1139,8 @@ function spacing(name: string, value: number | undefined): string {
 		: `<a:${name}><a:spcPts val="${String(Math.min(158400, Math.round(-value * 12.5)))}"/></a:${name}>`
 }
 
-// a:rPr (or a:defRPr / a:endParaRPr) of `cf`; `inherited` fills a colour the run does not set when the context asks.
+// a:rPr (or a:defRPr / a:endParaRPr) of `cf`; `inherited` fills a colour the run does not set when the context asks,
+// and says which effect or offset turned off here has to be written off.
 export function runPropsXml(
 	element: string,
 	cf: CharProps,
@@ -1106,7 +1154,7 @@ export function runPropsXml(
 	if (cf.bold !== undefined) attributes += ` b="${cf.bold ? "1" : "0"}"`
 	if (cf.italic !== undefined) attributes += ` i="${cf.italic ? "1" : "0"}"`
 	if (cf.underline !== undefined) attributes += ` u="${cf.underline ? "sng" : "none"}"`
-	if (cf.position !== undefined && cf.position !== 0)
+	if (cf.position !== undefined && (cf.position !== 0 || (inherited?.position ?? 0) !== 0))
 		attributes += ` baseline="${String(Math.max(-100, Math.min(100, cf.position)) * 1000)}"`
 
 	let children = ""
@@ -1116,6 +1164,13 @@ export function runPropsXml(
 	if (cf.shadow === true || cf.emboss === true) {
 		children +=
 			'<a:effectLst><a:outerShdw blurRad="38100" dist="38100" dir="2700000" algn="tl"><a:srgbClr val="000000"><a:alpha val="43137"/></a:srgbClr></a:outerShdw></a:effectLst>'
+	} else if (
+		// Shadow and emboss share the effect list, so it is emptied only when neither is left on.
+		(inherited?.shadow === true || inherited?.emboss === true) &&
+		(cf.shadow ?? inherited.shadow) !== true &&
+		(cf.emboss ?? inherited.emboss) !== true
+	) {
+		children += "<a:effectLst/>"
 	}
 
 	const latin = fontName(context, cf.font)
@@ -1249,7 +1304,8 @@ function dateType(format: number | undefined): string {
 
 function runXml(run: TextRun, block: TextBlock, level: number, context: TextEmitContext): string {
 	const inherited = context.style(block.type, level).cf
-	const link = run.link === undefined ? "" : context.link(run.link)
+	const link =
+		(run.link === undefined ? "" : context.link(run.link)) + (run.hover === undefined ? "" : context.link(run.hover, "hlinkMouseOver"))
 
 	if (run.lineBreak === true) return `<a:br>${runPropsXml("rPr", run.cf, context, inherited)}</a:br>`
 
@@ -1269,7 +1325,7 @@ function runXml(run: TextRun, block: TextBlock, level: number, context: TextEmit
 				if (context.fixedDate === true)
 					return `<a:r>${props}<a:t>${escapeText(withoutControls((context.date ?? "") + rest))}</a:t></a:r>`
 
-				return `<a:fld id="${FIELD_GUIDS["datetime"] ?? ""}" type="${dateType(field.format)}">${props}<a:t>${escapeText(context.date ?? "")}</a:t></a:fld>${after}`
+				return `<a:fld id="${FIELD_GUIDS["datetime"] ?? ""}" type="${dateType(field.kind === "genericDate" ? context.dateFormat : field.format)}">${props}<a:t>${escapeText(context.date ?? "")}</a:t></a:fld>${after}`
 			case "footer":
 				return `<a:r>${props}<a:t>${escapeText(withoutControls((context.footer ?? "") + rest))}</a:t></a:r>`
 			case "header":
@@ -1322,8 +1378,9 @@ export function paragraphsXml(block: TextBlock, context: TextEmitContext, fallba
 	return out.join("")
 }
 
-// The a:lvlNpPr elements of a master style (txStyles, a placeholder's lstStyle).
-export function listStyleXml(type: number, context: TextEmitContext, ruler?: Ruler): string {
+// The a:lvlNpPr elements of a master style (txStyles, a placeholder's lstStyle). `family` is the text type whose master
+// style lies under a lstStyle: an effect or offset only that one has is turned off.
+export function listStyleXml(type: number, context: TextEmitContext, ruler?: Ruler, family?: number): string {
 	let out = ""
 
 	for (let level = 0; level < 5; level++) {
@@ -1340,7 +1397,14 @@ export function listStyleXml(type: number, context: TextEmitContext, ruler?: Rul
 			{ ...context, explicitColors: true },
 			pf,
 			margins,
-			runPropsXml("defRPr", style.cf, context, undefined)
+			family === undefined
+				? runPropsXml("defRPr", style.cf, context, undefined)
+				: runPropsXml(
+						"defRPr",
+						{ shadow: false, emboss: false, position: 0, ...style.cf },
+						{ ...context, explicitColors: false },
+						context.style(family, level).cf
+					)
 		)
 	}
 
