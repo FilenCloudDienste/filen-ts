@@ -35,7 +35,7 @@ import { RefRefused } from "../refs/catalogue"
 import { liveRelationships, refState } from "../refs/state"
 import { contains, intersects } from "../refs/moveRefs"
 import { parseRef, parseSqref, sectionSqrefs } from "../refs/sqref"
-import { unshare } from "./cells"
+import { addFormulaCopy, singleDynamicArray, unshare } from "./cells"
 import { reportLogged } from "./format"
 import type { XlsxDocument } from "./document"
 import { CellLog, StoreSnapshot, cellKeyOf, rowState, type ShownResult } from "./history"
@@ -62,7 +62,7 @@ import { moveAnnotations } from "./sortAnnotations"
 // with it, and its note, threaded comment and hyperlink go along (sortAnnotations.ts); tables do not sort left to
 // right. Merged cells move with their line when all of them are the same size (Excel refuses others: "all the merged
 // cells need to be the same size") and each lies on one line. What cannot move with its cells is refused rather than
-// left behind: other merged cells, array formulas, pivot tables, a part of a table or its header, a hyperlink over
+// left behind: other merged cells, array formulas (a dynamic one of one cell moves), pivot tables, a part of a table or its header, a hyperlink over
 // more than one moved line, and conditional formats, validations or other ranges that cover the sorted lines
 // unevenly. A sort of the sheet's autofilter (or a table's) writes its sort state there (§18.3.1.92).
 
@@ -158,7 +158,7 @@ async function sortRefusal(
 	for (let id = 0; id < formulas.length; id++) {
 		const kind = formulas.kind(id)
 
-		if (kind !== FormulaKind.ARRAY && kind !== FormulaKind.DATA_TABLE) continue
+		if ((kind !== FormulaKind.ARRAY && kind !== FormulaKind.DATA_TABLE) || singleDynamicArray(formulas, id)) continue
 
 		const ref = formulas.formula(id).ref
 
@@ -171,7 +171,8 @@ async function sortRefusal(
 	store.forEachCell(area, (_row, _col, slot) => {
 		const id = store.formula(slot)
 
-		if (id >= 0 && (formulas.kind(id) === FormulaKind.ARRAY || formulas.formula(id).cellMetadata >= 0)) dynamic = true
+		if (id < 0 || singleDynamicArray(formulas, id)) return
+		if (formulas.kind(id) === FormulaKind.ARRAY || formulas.formula(id).cellMetadata >= 0) dynamic = true
 	})
 
 	if (dynamic) return { reason: "arrayFormula" }
@@ -861,11 +862,11 @@ export async function reorderLines(
 		if (shown.size === 0) document.shownResults.delete(sheet)
 		else document.shownResults.set(sheet, new Map(shown))
 	}
-	// The engine takes the moved cells as they now stand; its results are the log's (not read back, but under manual
-	// calculation: XlsxDocument.restoredResults).
+	// The engine takes the moved cells as they now stand; its results are the log's (read back only where some
+	// may wait for Calculate Now: XlsxDocument.restoredResults).
 	const syncEngine = async (): Promise<void> => {
 		if (moves.length === 0) return
-		if (document.engine !== null) document.restoredResults(await engineInParts(document.manualCalc))
+		if (document.engine !== null) document.restoredResults(await engineInParts(document.holdsResults))
 
 		document.snapshotRestored(sheet, calculations)
 	}
@@ -1005,14 +1006,14 @@ async function writeMoves(
 					if (store.formulas.kind(id) === FormulaKind.NORMAL) formulaTexts.set(id, translate)
 				}
 
-				formula = store.formulas.add({
-					kind: FormulaKind.NORMAL,
-					text: translate(rows ? delta : 0, rows ? 0 : delta),
-					sharedIndex: -1,
-					ref: null,
-					flags: store.formulas.formula(id).flags,
-					cellMetadata: -1
-				})
+				formula = addFormulaCopy(
+					store.formulas,
+					id,
+					translate(rows ? delta : 0, rows ? 0 : delta),
+					rows ? firstLine + target : position,
+					rows ? position : firstLine + target,
+					store.formulas.formula(id).flags
+				)
 				formulas = true
 			}
 

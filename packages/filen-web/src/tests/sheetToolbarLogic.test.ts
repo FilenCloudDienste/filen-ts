@@ -210,6 +210,19 @@ describe("spreadsheet toolbar", () => {
 		expect(sampleOf("=A1", CellFlag.NUMBER | CellFlag.FORMULA, false)).toBeNull()
 		expect(sampleOf("hello", 0, false)).toBeNull()
 	})
+
+	it("previews a percentage and a time as the session gives them to edit, in its locale", () => {
+		const german = sheetLocaleOf("de-DE")
+
+		expect(sampleOf("120%", CellFlag.NUMBER, false)).toBe(1.2)
+		expect(sampleOf("0.7%", CellFlag.NUMBER, false)).toBe(0.007)
+		expect(sampleOf("-0,7%", CellFlag.NUMBER, false, german)).toBe(-0.007)
+		expect(sampleOf("1234,5", CellFlag.NUMBER, false, german)).toBe(1234.5)
+		expect(sampleOf("12:30", CellFlag.NUMBER, false)).toBe(12.5 / 24)
+		expect(sampleOf("12:30", CellFlag.NUMBER, true)).toBe(12.5 / 24)
+		expect(sampleOf("2023-03-15 12:00", CellFlag.NUMBER, false, german)).toBe(45000.5)
+		expect(sampleOf("1904-01-01", CellFlag.NUMBER, true)).toBe(0)
+	})
 })
 
 describe("Format Cells dialog", () => {

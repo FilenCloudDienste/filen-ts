@@ -645,6 +645,316 @@ describe("precision as displayed", () => {
 	})
 })
 
+// C1:C3 filled by one formula, formatted 0.00 but for `plain`, over A1:A3 = 1, 2, 4; D1 = C2*3.
+describe("precision as displayed over cells one formula fills", () => {
+	// To 15 digits, as the engine gives them.
+	const third = (n: number): string => (n / 3).toPrecision(15)
+	const kinds = {
+		"a dynamic array": { first: "", typed: "=A1:A3/3", results: [third(1), third(2), third(4)] },
+		"a legacy array": { first: '<f t="array" ref="C1:C3">A1:A3/3</f>', typed: null, results: [third(1), third(2), third(4)] },
+		// A one-variable table of E1 = F1/3 for the values of A1:A3... laid out below.
+		"a data table": { first: "", typed: null, results: [] }
+	}
+	const NUMBERS = [1, 2, 4]
+	const row = (r: number, cells: string): string => `<row r="${String(r)}">${cells}</row>`
+
+	const open = async (kind: keyof typeof kinds, styled: boolean, calcPr = "") => {
+		const s = styled ? ' s="2"' : ""
+		const { first, typed, results } = kinds[kind]
+		// The data table fills C2:C4 with F1/3 for F1 = B2:B4, its formula above in C1.
+		const body =
+			kind === "a data table"
+				? row(1, '<c r="C1"><f>F1/3</f><v>0</v></c><c r="D1"><f>C3*3</f><v>2</v></c><c r="F1"><v>0</v></c>') +
+					NUMBERS.map((n, i) =>
+						row(
+							i + 2,
+							`<c r="B${String(i + 2)}"><v>${String(n)}</v></c><c r="C${String(i + 2)}"${s}>${i === 0 ? '<f t="dataTable" ref="C2:C4" dt2D="0" dtr="0" r1="F1"/>' : ""}<v>${third(n)}</v></c>`
+						)
+					).join("")
+				: NUMBERS.map((n, i) =>
+						row(
+							i + 1,
+							`<c r="A${String(i + 1)}"><v>${String(n)}</v></c><c r="C${String(i + 1)}"${s}>${i === 0 ? first : ""}${results.length > 0 && typed === null ? `<v>${results[i] ?? ""}</v>` : ""}</c>` +
+								(i === 0 ? '<c r="D1"><f>C2*3</f><v>2</v></c>' : "")
+						)
+					).join("")
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: `<sheetData>${body}</sheetData>` }],
+			styles: ROUNDING_STYLES,
+			workbookTail: calcPr
+		})
+		const sheet = info.sheets[0]?.id ?? 0
+		const ok = (result: SheetCommandResult): void => expect(result.ok).toBe(true)
+		const top = kind === "a data table" ? 1 : 0
+
+		if (typed !== null) ok(await session.command({ type: "cells.set", sheet, cells: cells([[0, 2, typed]]) }))
+		else await session.intent()
+
+		return {
+			session,
+			ok,
+			run: async (command: SheetCommand) => ok(await session.command(command)),
+			// The middle value's input set to `value`.
+			input: async (value: string) =>
+				ok(await session.command({ type: "cells.set", sheet, cells: cells([[top + 1, kind === "a data table" ? 1 : 0, value]]) })),
+			format: async (from: number, to: number) =>
+				ok(
+					await session.command({
+						type: "format.apply",
+						sheet,
+						ranges: [{ startRow: top + from, startCol: 2, endRow: top + to, endCol: 2 }],
+						patch: { numFmt: "0.00" }
+					})
+				),
+			shown: async (): Promise<(string | undefined)[]> => {
+				const tile = tileTexts(await firstTile(session, sheet))
+
+				return [...[0, 1, 2].map(r => tile.get(`${String(top + r)},2`)), tile.get("0,3")]
+			},
+			xml: async (): Promise<string> => parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+		}
+	}
+
+	for (const kind of Object.keys(kinds) as (keyof typeof kinds)[]) {
+		it(`keeps ${kind} calculating, on, undone and redone`, async () => {
+			const { session, ok, run, input, shown, xml } = await open(kind, true)
+			const before = await xml()
+
+			expect(await shown()).toEqual(["0.33", "0.67", "1.33", "2"])
+			await run({ type: "calc.precision", displayed: true })
+			expect(await shown()).toEqual(["0.33", "0.67", "1.33", "2.01"])
+
+			const after = await xml()
+
+			ok(await session.undo())
+			expect(await xml()).toBe(before)
+			ok(await session.redo())
+			expect(await xml()).toBe(after)
+
+			await input("5")
+			expect(await shown()).toEqual(["0.33", "1.67", "1.33", "5.01"])
+			ok(await session.undo())
+			ok(await session.undo())
+			await input("5")
+			expect(await shown()).toEqual(["0.33", "1.67", "1.33", "5"])
+			session.close()
+		})
+
+		it.each([
+			["every cell", 0, 2],
+			["its cells but the first", 1, 2]
+		] as const)(`calculates ${kind} again once %s take another format`, async (_, from, to) => {
+			const { session, ok, input, format, shown, xml } = await open(kind, false, '<calcPr fullPrecision="0"/>')
+			const before = await xml()
+
+			await format(from, to)
+			expect((await shown()).slice(1)).toEqual(["0.67", "1.33", "2.01"])
+			ok(await session.undo())
+			expect((await shown())[3]).toBe("2")
+			expect(await xml()).toBe(before)
+			ok(await session.redo())
+			await input("5")
+			expect((await shown()).slice(1)).toEqual(["1.67", "1.33", "5.01"])
+			session.close()
+		})
+	}
+})
+
+describe("results waiting for Calculate Now across an edit of the sheets", () => {
+	const MANUAL = '<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>'
+	// Two: A1 = One!A1*3, B1 a value nothing reads.
+	const TWO = '<sheetData><row r="1"><c r="A1"><f>One!A1*3</f><v>3</v></c><c r="B1"><v>9</v></c></row></sheetData>'
+	const pendingOf = (result: SheetCommandResult): boolean | undefined => {
+		expect(result.ok).toBe(true)
+
+		return calculationOf(result)?.pending
+	}
+
+	const sheetEdits: readonly { readonly label: string; readonly command: (one: number, two: number) => SheetCommand }[] = [
+		{ label: "their sheet deleted", command: one => ({ type: "sheet.delete", sheet: one }) },
+		{ label: "another sheet deleted", command: (_, two) => ({ type: "sheet.delete", sheet: two }) },
+		{ label: "a sheet added", command: () => ({ type: "sheet.add" }) },
+		{ label: "their sheet copied", command: one => ({ type: "sheet.duplicate", sheet: one }) },
+		{ label: "their sheet moved", command: one => ({ type: "sheet.move", sheet: one, to: 1 }) },
+		{ label: "their sheet renamed", command: one => ({ type: "sheet.rename", sheet: one, name: "Uno" }) }
+	]
+
+	for (const { label, command } of sheetEdits)
+		for (const between of [false, true])
+			it(`still wait once it is undone: ${label}${between ? ", calculated in between" : ""}`, async () => {
+				const { session, one, two, shown } = await chain(MANUAL, TWO)
+
+				expect(pendingOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) }))).toBe(true)
+				pendingOf(await session.command(command(one, two)))
+
+				if (between) expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+
+				pendingOf(await session.undo())
+				expect((await shown())[0]).toBe("5")
+				expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+				expect(await shown()).toEqual(["5", "10", "11", undefined])
+				expect((await shown(two)).slice(0, 2)).toEqual(["15", "9"])
+
+				pendingOf(await session.redo())
+				expect(pendingOf(await session.undo())).toBe(false)
+				expect(await shown()).toEqual(["5", "10", "11", undefined])
+				session.close()
+			})
+
+	it("are asked of Excel in a file saved before they are calculated", async () => {
+		const { session, one } = await chain(MANUAL, TWO)
+
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) })
+		await session.command({ type: "sheet.delete", sheet: one })
+		await session.command({ type: "calc.now" })
+		expect(pendingOf(await session.undo())).toBe(true)
+		expect(parts(await savedBytes(session))["xl/workbook.xml"] ?? "").toMatch(/fullCalcOnLoad="1"/)
+		session.close()
+	})
+
+	it("are none where an undo puts back what the cells hold", async () => {
+		const { session, one, two } = await chain(MANUAL, '<sheetData><row r="1"><c r="A1"><v>9</v></c></row></sheetData>')
+
+		// An engine to edit under.
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[4, 4, "=1+1"]]) })
+
+		for (const command of [
+			{ type: "sheet.delete", sheet: two },
+			{ type: "sheet.delete", sheet: one },
+			{ type: "sheet.duplicate", sheet: one },
+			{ type: "sheet.move", sheet: one, to: 1 }
+		] satisfies SheetCommand[]) {
+			pendingOf(await session.command(command))
+			expect(pendingOf(await session.undo())).toBe(false)
+			pendingOf(await session.redo())
+			expect(pendingOf(await session.undo())).toBe(false)
+		}
+
+		session.close()
+	})
+
+	it("are not calculated as the session closes, but as the engine goes for new settings", async () => {
+		const release = vi.spyOn(FormulaEngine.prototype, "releaseManualNow")
+		const { session, one, shown } = await chain(MANUAL)
+
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) })
+		session.configure({ locale: { decimal: ",", group: ".", argument: ";", dateOrder: "dmy" } })
+		expect(release).toHaveBeenCalledTimes(1)
+		await session.command({ type: "calc.now" })
+		expect(await shown()).toEqual(["5", "10", "11", undefined])
+
+		await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "6"]]) })
+		session.close()
+		expect(release).toHaveBeenCalledTimes(1)
+	})
+
+	it("wait for a data table alone under automatic except tables, whose deleted rows an undo puts back", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c><c r="D1"><f>B1</f><v>2</v></c>' +
+						'<c r="E1"><f>SUM(D2:D3)</f><v>22</v></c></row>' +
+						'<row r="2"><c r="C2"><v>5</v></c><c r="D2"><f t="dataTable" ref="D2:D3" dt2D="0" dtr="0" r1="A1"/><v>10</v></c></row>' +
+						'<row r="3"><c r="C3"><v>6</v></c><c r="D3"><v>12</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<calcPr calcId="191029" calcMode="autoNoTable"/>'
+		})
+		const one = info.sheets[0]!.id
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const tile = tileTexts(await firstTile(session, one))
+
+			return ["0,1", "1,3", "2,3", "0,4"].map(key => tile.get(key))
+		}
+
+		expect(pendingOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 1, "=A1*3"]]) }))).toBe(true)
+		pendingOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", at: 1, count: 2 }))
+		pendingOf(await session.command({ type: "calc.now" }))
+		expect(pendingOf(await session.undo())).toBe(true)
+		expect(await shown()).toEqual(["3", "10", "12", "22"])
+		expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+		expect(await shown()).toEqual(["3", "15", "18", "33"])
+		session.close()
+	})
+
+	it("wait for a data table again under automatic except tables once an undo takes its calculated results back", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f><v>2</v></c><c r="D1"><f>B1</f><v>2</v></c>' +
+						'<c r="E1"><f>SUM(D2:D3)</f><v>22</v></c></row>' +
+						'<row r="2"><c r="C2"><v>5</v></c><c r="D2"><f t="dataTable" ref="D2:D3" dt2D="0" dtr="0" r1="A1"/><v>10</v></c></row>' +
+						'<row r="3"><c r="C3"><v>6</v></c><c r="D3"><v>12</v></c></row>' +
+						'<row r="5"><c r="F5"><v>7</v></c></row><row r="6"><c r="F6"><v>3</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<calcPr calcId="191029" calcMode="autoNoTable"/>'
+		})
+		const one = info.sheets[0]!.id
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const tile = tileTexts(await firstTile(session, one))
+
+			return ["0,1", "1,3", "2,3", "0,4", "4,5"].map(key => tile.get(key))
+		}
+
+		expect(pendingOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 1, "=A1*3"]]) }))).toBe(true)
+		pendingOf(
+			await session.command({
+				type: "sort.apply",
+				sheet: one,
+				range: { startRow: 4, startCol: 5, endRow: 5, endCol: 5 },
+				orientation: "rows",
+				header: false,
+				caseSensitive: false,
+				keys: [{ index: 5, descending: false }]
+			})
+		)
+		expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+		expect(await shown()).toEqual(["3", "15", "18", "33", "3"])
+		expect(pendingOf(await session.undo())).toBe(true)
+		expect(await shown()).toEqual(["3", "10", "12", "22", "7"])
+		expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+		expect(await shown()).toEqual(["3", "15", "18", "33", "7"])
+		session.close()
+	})
+
+	it("wait for a data table again under automatic except tables once cells are deleted again by a redo", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2+COUNT(F5:F6)</f><v>4</v></c><c r="D1"><f>B1</f><v>4</v></c></row>' +
+						'<row r="2"><c r="C2"><v>5</v></c><c r="D2"><f t="dataTable" ref="D2:D3" dt2D="0" dtr="0" r1="A1"/><v>12</v></c></row>' +
+						'<row r="3"><c r="C3"><v>6</v></c><c r="D3"><v>14</v></c></row>' +
+						'<row r="5"><c r="F5"><v>7</v></c></row><row r="6"><c r="F6"><v>3</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<calcPr calcId="191029" calcMode="autoNoTable"/>'
+		})
+		const one = info.sheets[0]!.id
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const tile = tileTexts(await firstTile(session, one))
+
+			return ["0,1", "1,3", "2,3"].map(key => tile.get(key))
+		}
+		const range = { startRow: 4, startCol: 5, endRow: 4, endCol: 5 }
+
+		expect(pendingOf(await session.command({ type: "cells.shift", sheet: one, range, edit: "delete", axis: "rows" }))).toBe(true)
+		expect(await shown()).toEqual(["3", "12", "14"])
+		expect(pendingOf(await session.undo())).toBe(false)
+		expect(await shown()).toEqual(["4", "12", "14"])
+		expect(pendingOf(await session.redo())).toBe(true)
+		expect(pendingOf(await session.command({ type: "calc.now" }))).toBe(false)
+		expect(await shown()).toEqual(["3", "11", "13"])
+		session.close()
+	})
+})
+
 describe("an undo under manual calculation", () => {
 	it.each<[string, SheetCommand]>([
 		[

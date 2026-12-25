@@ -1,9 +1,10 @@
+import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
-import type { SheetCommand, SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
+import type { SheetCommand, SheetCommandResult, SheetLocale, SheetSessionApi } from "../core/sheet/protocol"
 import { visibleFillPlan } from "../core/sheet/fill/fill"
 import type { SeriesRequest } from "../core/sheet/fill/series"
 import { rowHidden, visibleRanges } from "../core/sheet/visibleRows"
-import { cells, firstTile, tileEntry } from "./sheetSessionFixtures"
+import { cells, firstTile, savedBytes, tileEntry } from "./sheetSessionFixtures"
 import { openKeys, sheetBody } from "./sheetKeysFixtures"
 
 // Edits over a filtered selection act on its visible rows only, as Excel's do; rows hidden by hand on a sheet no
@@ -207,6 +208,81 @@ describe("automatic percent entry", () => {
 		expect([0, 1, 2, 3, 4].map(row => tileEntry(tile, row, 0)?.text)).toEqual(["5%", "10%", "-5%", "5%", "0%"])
 		// A General cell takes the number as typed.
 		expect(tileEntry(tile, 0, 1)?.text).toBe("5")
+	})
+
+	it("stores a percentage the same with and without its sign", async () => {
+		const session = await percentCells()
+
+		await run(session, {
+			type: "cells.set",
+			sheet: 0,
+			cells: cells([
+				[0, 0, "1.1"],
+				[1, 0, "1.1%"]
+			])
+		})
+
+		const xml = strFromU8(unzipSync(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? new Uint8Array())
+
+		expect([...xml.matchAll(/<v>([^<]*)<\/v>/gu)].map(match => match[1])).toEqual(["0.011", "0.011"])
+		session.close()
+	})
+
+	it("edits a percent cell as its percentage, which entered again keeps its value", async () => {
+		const DE: SheetLocale = { decimal: ",", group: ".", argument: ";", dateOrder: "dmy" }
+
+		for (const locale of [undefined, DE]) {
+			const session = await percentCells()
+
+			if (locale !== undefined) session.configure({ locale })
+
+			const point = locale?.decimal ?? "."
+			const inputs = ["120%", "100%", "50%", "7%", "-150%", `0${point}7%`]
+
+			await run(session, { type: "cells.set", sheet: 0, cells: cells(inputs.map((input, row) => [row, 0, input] as const)) })
+
+			for (let round = 0; round < 2; round++) {
+				const tile = await firstTile(session, 0)
+				const shown = inputs.map((_, row) => tileEntry(tile, row, 0))
+				// As the grid takes it: the text where the input is the same.
+				const edited = shown.map(entry => entry?.input ?? entry?.text ?? "")
+
+				expect(shown.map(entry => entry?.text)).toEqual(["120%", "100%", "50%", "7%", "-150%", "1%"])
+				expect(edited).toEqual(inputs)
+				expect((await session.query("cell", { sheet: 0, row: 0, col: 0 })).input).toBe("120%")
+
+				await run(session, { type: "cells.set", sheet: 0, cells: cells(edited.map((input, row) => [row, 0, input] as const)) })
+			}
+
+			const xml = strFromU8(unzipSync(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? new Uint8Array())
+
+			expect([...xml.matchAll(/<v>([^<]*)<\/v>/gu)].map(match => match[1])).toEqual(["1.2", "1", "0.5", "0.07", "-1.5", "0.007"])
+			session.close()
+		}
+	})
+
+	it("keeps a number whose percentage takes an exponent", async () => {
+		const session = await percentCells()
+
+		await run(session, {
+			type: "cells.set",
+			sheet: 0,
+			cells: cells([
+				[0, 0, "0.0000000012"],
+				[1, 0, `1${"0".repeat(23)}%`]
+			])
+		})
+
+		const tile = await firstTile(session, 0)
+		const large = tileEntry(tile, 1, 0)?.input ?? ""
+
+		expect(tileEntry(tile, 0, 0)?.input).toBe("1.2e-9")
+		expect(large).toMatch(/^\d+%$/u)
+
+		await run(session, { type: "cells.set", sheet: 0, cells: cells([[1, 0, large]]) })
+
+		expect(strFromU8(unzipSync(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? new Uint8Array())).toContain("<v>1e+21</v>")
+		session.close()
 	})
 
 	it("applies to Ctrl+Enter but not to a paste", async () => {

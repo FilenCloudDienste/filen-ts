@@ -1323,7 +1323,8 @@ export interface SheetOpenOptions {
 	// The in-thread host's slices (a worker host slices on its own).
 	readonly slicing?: Slicing
 	// A worker host's macrotask turns, where `slicing` is absent: work that ends once another call is queued (its
-	// caller asks again) yields at them, as requests reach a worker only between turns.
+	// caller asks again) and the formula engine's build (tiles are answered meanwhile) yield at them, as requests reach
+	// a worker only between turns.
 	readonly turns?: Slicing
 	readonly signal?: SheetAbortSignal
 }

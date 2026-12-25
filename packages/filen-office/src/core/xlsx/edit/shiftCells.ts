@@ -385,8 +385,8 @@ export async function shiftCells(
 				)
 			}
 
-			// Redone, the log has the results, but under manual calculation (restoredResults).
-			return await engine.releaseEvaluation(log !== null || document.manualCalc, clockOf())
+			// Redone, the log has the results, but where some may wait for Calculate Now (restoredResults).
+			return await engine.releaseEvaluation(log !== null || document.holdsResults, clockOf())
 		})
 
 		if (log !== null)

@@ -1,8 +1,9 @@
 import { MessageChannel, type MessagePort } from "node:worker_threads"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { passwordOdfSealing } from "../core/odf/crypto"
 import type { SheetHost, SheetOpenResult, SheetSessionApi } from "../core/sheet/protocol"
 import { checkSheetPassword, sheetJobs, sheetWorkerHost, type SheetWorkerLike } from "../dom/sheet/client"
+import { XlsxDocument } from "../core/xlsx/edit/document"
 import { sheetPasswordJob } from "../dom/sheet/jobs"
 import { SHEET_PASSWORD_JOB } from "../dom/sheet/messages"
 import { workbookOpener } from "../dom/sheet/host"
@@ -15,7 +16,7 @@ import { inflatedStreams } from "./pdfWriteFixtures"
 import { agileStreams, encryptedOfficeFile } from "./encryption/testing"
 import { encryptedXlsStream, xlsFile, xlsNumber, xlsWorkbookStream, type XlsEncryptOptions, type XlsSheetSpec } from "./encryption/xls"
 import { encryptedEntry, odsBytes, table } from "./odsFixtures"
-import { BASIC, buildFixture, firstTile } from "./sheetSessionFixtures"
+import { BASIC, buildFixture, firstTile, tileEntry } from "./sheetSessionFixtures"
 
 // Jobs a sheet worker runs beside a session: progress reaches the page, an abort reaches the job, a protected file's
 // password is checked against it as stored, and nothing a job reads is held for the page's grid.
@@ -269,6 +270,69 @@ describe("sheet worker jobs", () => {
 		expect(inflatedStreams(archived)).toContain("/GTS_PDFA1")
 		expect(Buffer.from(first).toString("latin1")).not.toContain("pdfaid:part")
 		host.dispose()
+		close()
+	})
+})
+
+describe("a sheet worker's engine", () => {
+	// Rows of a value and two formulas, a volatile one before them that nothing reads.
+	const ROWS = 12_000
+	const body = `<sheetData><row r="1"><c r="E1"><f>TODAY()</f><v>1</v></c></row>${Array.from({ length: ROWS }, (_, i) => {
+		const r = String(i + 2)
+
+		return `<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><f>A${r}*2+SUM(A${r},A${r})</f><v>1</v></c><c r="C${r}"><f>IF(B${r}&gt;1,A${r},0)</f><v>1</v></c></row>`
+	}).join("")}</sheetData>`
+
+	// The workbook open in a worker, once its session starts to prepare what viewing it shows. `building`: the engine's
+	// own build, after the cells it is built from are known.
+	async function preparing() {
+		// Turns by timers: a port posting to itself, as the worker's turns do, starves other ports in Node, not in browsers.
+		vi.stubGlobal("MessageChannel", undefined)
+
+		const prototype = XlsxDocument.prototype as unknown as { buildingEngine: () => Generator<void, unknown> }
+		const building = vi.spyOn(prototype, "buildingEngine")
+		const prepare = XlsxDocument.prototype.prepare
+		let prepared: Promise<void> = Promise.resolve()
+		let started = (): void => undefined
+		const start = new Promise<void>(resolve => (started = resolve))
+
+		vi.spyOn(XlsxDocument.prototype, "prepare").mockImplementation(function (this: XlsxDocument, ...args) {
+			// Every look at the clock ends a slice, however fast the machine.
+			let now = Date.now()
+
+			vi.spyOn(Date, "now").mockImplementation(() => (now += 10))
+			started()
+
+			return (prepared = prepare.apply(this, args))
+		})
+
+		const { host, close } = workerPair({})
+		const session = opened(await host.open(buildFixture({ sheets: [{ name: "One", body }] }), { kind: "xlsx" }, () => undefined))
+
+		await start
+
+		return { session, building, prepared: () => prepared, close: () => (host.dispose(), close()) }
+	}
+
+	it("answers tiles while it reads which cells a viewed workbook calculates again", { timeout: 30_000 }, async () => {
+		const { session, building, prepared, close } = await preparing()
+		const tile = await firstTile(session, 0)
+
+		expect(building).not.toHaveBeenCalled()
+		expect(tile.count).toBeGreaterThan(0)
+		await prepared()
+		expect(building).toHaveBeenCalledTimes(1)
+		// Today's serial, not the file's.
+		expect(tileEntry(await firstTile(session, 0), 0, 4)?.text).not.toBe("1")
+		close()
+	})
+
+	it("ends reading them when the session closes meanwhile", { timeout: 30_000 }, async () => {
+		const { session, building, prepared, close } = await preparing()
+
+		session.close()
+		await prepared()
+		expect(building).not.toHaveBeenCalled()
 		close()
 	})
 })

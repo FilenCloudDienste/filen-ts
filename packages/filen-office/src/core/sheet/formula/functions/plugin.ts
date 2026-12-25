@@ -650,12 +650,19 @@ const MAX_REFERENCE_DEPTH = 64
 // Thrown to unwind a calculation part-way, to be calculated again (functions/lambda.ts): never a cell's error.
 export class EvaluationSuspended extends Error {}
 
+// Whether the engine failed on a function giving a range or an array for each value of an array (INDIRECT({"A1","A2"})),
+// which it puts into no one array (its FunctionPlugin.runFunction).
+export function isArrayOfArrays(error: unknown): boolean {
+	return error instanceof Error && error.message === "Function returning array cannot be vectorized."
+}
+
 // The error a function's JavaScript failure gives its cell: a number out of what JavaScript can work with (a
 // RangeError: digits, lengths, a call stack too deep; SpiderMonkey's InternalError for "too much recursion") is #NUM!,
-// anything else #VALUE!. The engine would let it escape the calculation and fail every later edit of the workbook.
+// an array of arrays keeps the file's result (unmodeledError), anything else #VALUE!. The engine would let it escape the calculation and fail every later edit of the workbook.
 function thrown(error: unknown): CellError {
 	if (error instanceof CellError) return error
 	if (error instanceof EvaluationSuspended) throw error
+	if (isArrayOfArrays(error)) return unmodeledError()
 
 	const tooLarge = error instanceof RangeError || (error instanceof Error && error.name === "InternalError")
 

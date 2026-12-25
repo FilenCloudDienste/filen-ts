@@ -1,6 +1,14 @@
 import type { SheetLocale } from "../protocol"
 import { wellFormedFormula } from "../refs/formulaRefs"
-import { delocalizeFormula, entryNumber, formulaTextDate, localizedDateFormat, orderedDateFormat, type LocalizedDate } from "./locale"
+import {
+	delocalizeFormula,
+	entryNumber,
+	formulaTextDate,
+	localizedDateFormat,
+	orderedDateFormat,
+	percentNumber,
+	type LocalizedDate
+} from "./locale"
 
 // What a typed entry becomes, the way spreadsheets read it: a leading "=" starts a formula, a leading "'"
 // keeps the rest as text whatever it looks like, and otherwise numbers, times, TRUE/FALSE and dates are recognised,
@@ -138,7 +146,7 @@ export function parseCellInput(input: string, locale?: SheetLocale, year?: numbe
 	}
 
 	if (PERCENT.test(trimmed)) {
-		return { type: "value", value: Number(trimmed.slice(0, -1)) / 100, impliedFormat: trimmed.includes(".") ? "0.00%" : "0%" }
+		return { type: "value", value: percentNumber(Number(trimmed.slice(0, -1))), impliedFormat: trimmed.includes(".") ? "0.00%" : "0%" }
 	}
 
 	const upper = trimmed.toUpperCase()

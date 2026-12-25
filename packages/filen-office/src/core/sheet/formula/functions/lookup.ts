@@ -2,6 +2,7 @@ import { EmptyValue, FunctionArgumentType, HyperFormula, SimpleRangeValue, type 
 import { lastLineValue, uniformTail, type Plugin } from "./blankTails"
 import {
 	ARRAY_ARGUMENTS,
+	isArrayOfArrays,
 	naError,
 	refError,
 	SheetFunctionPlugin,
@@ -11,7 +12,8 @@ import {
 	type PluginAst,
 	type PluginCall,
 	type PluginScalar,
-	type PluginState
+	type PluginState,
+	type PluginValue
 } from "./plugin"
 import { binarySearch, compareLookup, lookupValue, sameClass, vectorOf, wildcard, type Lookup } from "./values"
 
@@ -226,7 +228,8 @@ function tableLookup(name: "VLOOKUP" | "HLOOKUP"): TableLookup {
 
 let tableLookups = false
 
-// The engine's VLOOKUP and HLOOKUP over arrays as well as ranges (tableLookup). Once.
+// The engine's VLOOKUP and HLOOKUP over arrays as well as ranges (tableLookup), and its XLOOKUP of an array of values
+// (liftedXlookup). Once.
 export function installTableLookups(): void {
 	if (tableLookups) return
 
@@ -239,6 +242,72 @@ export function installTableLookups(): void {
 		if (plugin === undefined || method === undefined) continue
 
 		;(plugin.prototype as unknown as Record<string, TableLookup>)[method] = tableLookup(name)
+	}
+
+	const plugin = HyperFormula.getFunctionPlugin("XLOOKUP")
+	const method = plugin?.implementedFunctions["XLOOKUP"]?.method
+	const prototype = plugin?.prototype as unknown as Record<string, LiftedMethod> | undefined
+	const run = method === undefined ? undefined : prototype?.[method]
+
+	if (method !== undefined && prototype !== undefined && run !== undefined) prototype[method] = liftedXlookup(run)
+}
+
+interface ArgumentsHost {
+	evaluateAst(ast: PluginAst, state: PluginState): PluginValue
+}
+
+type LiftedMethod = (this: ArgumentsHost, ast: PluginCall, state: PluginState) => unknown
+
+// XLOOKUP over an array of lookup values (or modes): the engine gives one line of return_array for each, which it fails
+// to put into one array. Excel gives the first value of each line.
+function liftedXlookup(run: LiftedMethod): LiftedMethod {
+	return function (ast, state) {
+		try {
+			return run.call(this, ast, state)
+		} catch (error) {
+			if (!isArrayOfArrays(error)) throw error
+		}
+
+		const values = ast.args.map(arg => this.evaluateAst(arg, state))
+		// lookup_array and return_array are read whole.
+		const lifted = values.map((value, index) => (index !== 1 && index !== 2 && value instanceof SimpleRangeValue ? value.data : null))
+		const height = Math.max(...lifted.map(rows => rows?.length ?? 1))
+		const width = Math.max(...lifted.map(rows => rows?.[0]?.length ?? 1))
+		const own = Object.getOwnPropertyDescriptor(this, "evaluateAst")
+		const evaluate = this.evaluateAst
+		let row = 0
+		let col = 0
+
+		this.evaluateAst = (node, at) => {
+			const index = ast.args.indexOf(node)
+			const rows = lifted[index]
+
+			if (index < 0) return evaluate.call(this, node, at)
+			if (rows === null || rows === undefined) return values[index] as PluginValue
+
+			return rows[rows.length === 1 ? 0 : row]?.[rows[0]?.length === 1 ? 0 : col] ?? naError()
+		}
+
+		try {
+			const found: PluginScalar[][] = []
+
+			for (row = 0; row < height; row++) {
+				const line: PluginScalar[] = []
+
+				for (col = 0; col < width; col++) {
+					const value = run.call(this, ast, state)
+
+					line.push(value instanceof SimpleRangeValue ? (value.data[0]?.[0] ?? EmptyValue) : (value as PluginScalar))
+				}
+
+				found.push(line)
+			}
+
+			return SimpleRangeValue.onlyValues(found)
+		} finally {
+			if (own === undefined) Reflect.deleteProperty(this, "evaluateAst")
+			else Object.defineProperty(this, "evaluateAst", own)
+		}
 	}
 }
 

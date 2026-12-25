@@ -201,7 +201,9 @@ function typedOf(rule: DvRule, formula: string | null, date1904: boolean, locale
 	const number = textNumber(formula)
 
 	if (number === null || /%/u.test(formula)) return `=${localizeFormula(formula, locale)}`
-	if (rule.type === "date" || rule.type === "time") return typedSerial(rule.type === "time" ? number % 1 : number, date1904)
+	if (rule.type === "date") return typedSerial(number, date1904)
+	// A time of day in every date system, midnight too.
+	if (rule.type === "time") return typedSerial(number % 1, false)
 
 	return localizedInput(formula.trim(), locale)
 }

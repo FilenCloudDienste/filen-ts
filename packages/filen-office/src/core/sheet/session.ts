@@ -1354,7 +1354,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	private readonly keepEngine = (): Promise<void> => (this.engine === "failed" ? Promise.resolve() : this.prepare(true))
 	private readonly queueEngine = (): Promise<void> => (this.closed ? Promise.resolve() : this.enqueue(this.keepEngine))
 
-	// `keep`: a feature calculates with the engine, which stays built even while the workbook is only viewed.
+	// `keep`: a feature calculates with the engine, which stays built even while the workbook is only viewed. The build
+	// yields in a worker host too: tiles are answered between its slices.
 	private async prepare(keep = false): Promise<void> {
 		const editing = this.writability.state === "writable"
 
@@ -1368,7 +1369,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		const collector = new ChangeCollector()
 
 		try {
-			await this.document.prepare(collector, editing || keep, this.slicing)
+			await this.document.prepare(collector, editing || keep, this.yielding?.slicing)
 		} catch (error) {
 			if (editing) {
 				this.engine = "failed"

@@ -122,6 +122,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { TooltipIconButton } from "@/components/ui/tooltipIconButton"
 import { MenuShortcut } from "@/components/ui/menuShortcut"
 import { keepFocus } from "@/features/office/lib/officeControls"
+import { useRegionalLanguage } from "@/features/office/lib/regionalFormat"
 import { FormatPainterButton } from "@/features/office/components/formatPainterButton"
 import { usePainterState, type SheetFormatPainter } from "@/features/spreadsheet/clipboard/sheetFormatPainter"
 import { OfficeRibbon, type RibbonGroup, type RibbonTab } from "@/features/office/components/ribbon/officeRibbon"
@@ -147,6 +148,7 @@ import { CellStylesMenu } from "@/features/spreadsheet/toolbar/cellStyles"
 import { FormatCellsDialog } from "@/features/spreadsheet/dialogs/formatCells"
 import { lookOf } from "@/features/spreadsheet/dialogs/formatCells.logic"
 import { useGridFields, type GridFields } from "@/features/spreadsheet/hooks/useGridFields"
+import { sheetLocaleOf } from "@/features/spreadsheet/formulaBar/sheetLocale"
 import { openSheetFind } from "@/features/spreadsheet/find/findState"
 import { FreezeMenu } from "@/features/spreadsheet/menus/freezeMenu"
 import { MergeMenu } from "@/features/spreadsheet/menus/mergeMenu"
@@ -221,6 +223,8 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 	const { model, sheet, selection, state } = grid
 	const { row, col } = selection.active
 	const [cell, setCell] = useState<ActiveCell | undefined>(undefined)
+	// The locale the session writes a cell's input in (useSheetFormula configures it from the same language).
+	const locale = sheetLocaleOf(useRegionalLanguage())
 	const key = `${String(sheet)}:${String(row)}:${String(col)}:${String(state.version)}`
 	const canAsk = (): boolean => model.tileHeld(sheet, row, col) || model.getSnapshot().sheetError?.sheet === sheet
 	const askable = useSyncExternalStore(model.subscribe, canAsk, canAsk)
@@ -244,7 +248,7 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 
 				setCell({
 					format: activeFormat(model.style(detail.style), base, detail.numFmt, shown),
-					sample: sampleOf(detail.input, detail.flags, model.date1904),
+					sample: sampleOf(detail.input, detail.flags, model.date1904, locale),
 					decimal: found?.tile.layers?.general?.decimal ?? ".",
 					locked: detail.locked,
 					formulaHidden: detail.formulaHidden,
@@ -261,7 +265,7 @@ function useActiveCell(grid: GridFields<"sheet" | "selection" | "state">, wanted
 		return () => {
 			live = false
 		}
-	}, [model, sheet, row, col, key, wanted, askable])
+	}, [model, sheet, row, col, key, wanted, askable, locale])
 
 	return wanted ? cell : undefined
 }

@@ -355,6 +355,19 @@ describe("spreadsheet ribbon", () => {
 		})
 	})
 
+	it("previews the number formats with a percent cell's number", async () => {
+		const { model, open, numFmt } = await mounted({}, [{ name: "Sheet1", rows: [[1.2]] }])
+		const range = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+
+		await act(() => model.command({ type: "format.apply", sheet: open.info.activeSheet, ranges: [range], patch: { numFmt: "0%" } }))
+		expect(await numFmt()).toBe("0%")
+		fireEvent.click(screen.getByRole("button", { name: "Number format" }))
+		await waitFor(() => {
+			expect(screen.getByRole("menuitemradio", { name: /^Percentage/u }).textContent).toBe("Percentage120.00%")
+		})
+		expect(screen.getByRole("menuitemradio", { name: /^General/u }).textContent).toBe("General1.2")
+	})
+
 	it("opens Format Cells from what opens it outside the ribbon (Ctrl+1)", async () => {
 		const { model } = await mounted()
 

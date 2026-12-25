@@ -13,4 +13,5 @@ export {
 } from "./formulaEngine"
 export type { CellFacts } from "./functions/info"
 export type { SpillSize } from "./functions/spill"
+export { engineOrdinaryFormula } from "./ordinaryFormula"
 export { previewable, previewFormula } from "./preview"

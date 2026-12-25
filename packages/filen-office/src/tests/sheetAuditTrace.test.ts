@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest"
-import { firstTile, openFixture, tileEntry } from "./sheetSessionFixtures"
+import { describe, expect, it, vi } from "vitest"
+import { firstTile, openFixture, tileEntry, tileTexts, type OpenedFixture } from "./sheetSessionFixtures"
 
 // Trace Precedents and Dependents: one level of what a formula reads and of what reads a cell, across sheets.
 
@@ -55,6 +55,73 @@ describe("sheet session: tracing formulas", () => {
 			{ sheet: one, startRow: 0, startCol: 2, endRow: 0, endCol: 2 },
 			{ sheet: two, startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
 		])
+		session.close()
+	})
+})
+
+// What the client shows of the first tile: the tile it fetched with every patch sent since folded in.
+async function screen({ session, events }: OpenedFixture): Promise<() => Map<string, string>> {
+	const shown = tileTexts(await firstTile(session, 0))
+	const from = events.length
+
+	return () => {
+		for (const event of events.slice(from))
+			if (event.type === "change")
+				for (const patch of event.change.patches)
+					if (patch.sheet === 0 && patch.tileRow === 0 && patch.tileCol === 0)
+						for (const [cell, text] of tileTexts(patch)) shown.set(cell, text)
+
+		return shown
+	}
+}
+
+describe("sheet session: a query that builds the engine", () => {
+	const QUERIES = {
+		"audit.trace": session => session.query("audit.trace", { sheet: 0, row: 0, col: 1, direction: "precedents" }),
+		formulaPreview: session => session.query("formulaPreview", { sheet: 0, formula: "=A1+1" })
+	} satisfies Record<string, (session: OpenedFixture["session"]) => Promise<unknown>>
+
+	it.each(Object.entries(QUERIES))("sends the results the file lacks (%s)", async (_, query) => {
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>A1*2</f></c><c r="C1"><f>B1+1</f></c></row></sheetData>'
+				}
+			]
+		})
+		const { session } = opened
+		const shown = await screen(opened)
+
+		expect(await query(session)).not.toHaveProperty("refused")
+		await vi.waitFor(() => expect([shown().get("0,1"), shown().get("0,2")]).toEqual(["2", "3"]))
+		session.close()
+	})
+
+	it.each(Object.entries(QUERIES))("sends the volatile results it calculates again (%s)", async (_, query) => {
+		const rows = Array.from({ length: 40 }, (_row, row) => `<row r="${row + 2}"><c r="A${row + 2}"><v>${row}</v></c></row>`)
+		const opened = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: `<sheetData><row r="1"><c r="A1"><f>RAND()</f><v>0.5</v></c><c r="B1"><f>A1*100</f><v>50</v></c></row>${rows.join("")}</sheetData>`
+				}
+			]
+		})
+		const { session } = opened
+		const shown = await screen(opened)
+
+		// Calculated to be viewed, the engine dropped again.
+		await vi.waitFor(() => expect(shown().get("0,0")).not.toBe("0.5"), { timeout: 5_000 })
+
+		const before = shown().get("0,0")
+
+		await query(session)
+
+		const held = tileTexts(await firstTile(session, 0))
+
+		expect(held.get("0,0")).not.toBe(before)
+		expect([shown().get("0,0"), shown().get("0,1")]).toEqual([held.get("0,0"), held.get("0,1")])
 		session.close()
 	})
 })

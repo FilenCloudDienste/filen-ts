@@ -5,6 +5,7 @@ import { cellSelection } from "../react/sheet/selection"
 import { entryText } from "../react/sheet/tiles"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { BASIC, IMMEDIATE, buildFixture, openFixture } from "./sheetSessionFixtures"
+import { STYLES } from "./xlsxWriteFixtures"
 
 // The grid's model over a real session on the in-thread host: tiles fetched for what a frame needs, entries shown
 // at once and committed through the session, changes folded in in arrival order, and the races an in-flight tile
@@ -70,6 +71,36 @@ describe("sheet grid model", () => {
 
 		expect(text(model, sheet, 0, 0)).toBe("2")
 		expect(model.getSnapshot().state.canRedo).toBe(true)
+	})
+
+	it("edits a percent cell from its percentage and commits the one typed", async () => {
+		const { model, session, sheet } = await opened(
+			buildFixture({
+				sheets: [
+					{
+						name: "One",
+						body: '<sheetData><row r="1"><c r="A1" s="1"><v>1.2</v></c><c r="B1"><f>A1*1000</f><v>1200</v></c></row></sheetData>'
+					}
+				],
+				styles: STYLES.replace(
+					/<cellXfs count="2">(.*?)<\/cellXfs>/u,
+					'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+				)
+			})
+		)
+
+		model.need(sheet, [0, 0])
+		await settle()
+		model.startEditing(null, "edit")
+
+		expect(model.getSnapshot().editing).toMatchObject({ text: "120%" })
+
+		model.setEditText("125%")
+
+		expect(await model.commitEditing(null)).toBe(true)
+		expect(text(model, sheet, 0, 0)).toBe("125%")
+		expect(text(model, sheet, 0, 1)).toBe("1250")
+		session.close()
 	})
 
 	it("reopens a malformed formula marked, and sends nothing for an entry left as it was", async () => {

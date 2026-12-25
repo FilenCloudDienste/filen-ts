@@ -385,7 +385,8 @@ function calcA1Block(text: string): Block | null {
 	return part === undefined || part === "#REF!" ? null : a1Block(part)
 }
 
-// OFFSET's rows, cols, height and width, read after its reference; never lifted over an array.
+// OFFSET's rows, cols, height and width, read after its reference. An array of them gives an array of references, which
+// keeps the file's result (plugin.ts isArrayOfArrays).
 const SHIFTS: FunctionArgument[] = [
 	{ argumentType: FunctionArgumentType.NUMBER },
 	{ argumentType: FunctionArgumentType.NUMBER },
@@ -395,7 +396,6 @@ const SHIFTS: FunctionArgument[] = [
 const OFFSET_SHIFTS: FunctionMetadata = {
 	method: "offset",
 	parameters: SHIFTS,
-	vectorizationForbidden: true,
 	isDependentOnSheetStructureChange: true
 }
 
@@ -424,7 +424,11 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 			parameters: [{ argumentType: FunctionArgumentType.STRING }, { argumentType: FunctionArgumentType.BOOLEAN, defaultValue: true }],
 			isDependentOnSheetStructureChange: true
 		},
-		[OFFSET_FUNCTION]: { ...OFFSET_SHIFTS, parameters: [{ argumentType: FunctionArgumentType.ANY }, ...SHIFTS] },
+		[OFFSET_FUNCTION]: {
+			...OFFSET_SHIFTS,
+			parameters: [{ argumentType: FunctionArgumentType.ANY }, ...SHIFTS],
+			vectorizationForbidden: true
+		},
 		[RANGE_FUNCTION]: {
 			method: "range",
 			parameters: [{ argumentType: FunctionArgumentType.ANY }, { argumentType: FunctionArgumentType.ANY }],

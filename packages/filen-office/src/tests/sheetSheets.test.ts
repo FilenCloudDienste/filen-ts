@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
 import { unzipSync, zipSync } from "fflate"
-import { CellFlag } from "../core/sheet/protocol"
+import { CellFlag, type SheetCommand, type SheetSessionApi } from "../core/sheet/protocol"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { encodeUtf8 } from "../core/xml/index"
 import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 import { ZIP_ENTRY_TIME } from "./zipTime"
-import { cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts, changeOf } from "./sheetSessionFixtures"
+import { cells, changeOf, firstTile, openFixture, savedBytes, tileEntry, tileTexts } from "./sheetSessionFixtures"
 
 // Sheets deleted, moved, hidden and shown, and tab colours: what the saved workbook holds, and that an undo gives
 // the source back.
@@ -51,6 +51,188 @@ describe("sheet session: sheets deleted", () => {
 		for (const name of Object.keys(source)) expect(undone[name], name).toBe(source[name])
 
 		expect(one).toBeDefined()
+		session.close()
+	})
+
+	it("duplicates the sheet an undone delete had activated, which has no sheetViews", async () => {
+		const { session, info } = await openFixture({
+			sheets: ["One", "Two", "Three"].map(name => ({
+				name,
+				body: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>'
+			}))
+		})
+		const [one, two] = info.sheets.map(sheet => sheet.id)
+
+		changeOf(await session.command({ type: "sheet.delete", sheet: one! }))
+		changeOf(await session.undo())
+
+		const change = changeOf(await session.command({ type: "sheet.duplicate", sheet: two! }))
+
+		expect(change.sheets).toHaveLength(4)
+		session.close()
+	})
+
+	const READERS: Fixture = {
+		sheets: [
+			{ name: "One", body: '<sheetData><row r="1"><c r="A1"><v>10</v></c></row></sheetData>' },
+			{
+				name: "Two",
+				body:
+					'<sheetData><row r="1"><c r="A1"><f>One!A1*2</f><v>20</v></c><c r="B1"><f>IFERROR(One!A1,-1)</f><v>10</v></c>' +
+					'<c r="C1"><f>A1+1</f><v>21</v></c><c r="D1"><f>SUM(One!A:A)</f><v>10</v></c>' +
+					'<c r="E1"><f>IFERROR(One!A1,0)+Three!A1</f><v>17</v></c><c r="F1"><f t="array" ref="F1:F2">One!A1:A2+1</f><v>11</v></c>' +
+					'<c r="G1" t="str"><f>"#REF!A1"&amp;Three!A1</f><v>#REF!A17</v></c></row>' +
+					'<row r="2"><c r="A2"><f t="shared" ref="A2:A4" si="0">One!$A$1*2</f><v>20</v></c><c r="B2"><f t="shared" ref="B2:B4" si="1">IFERROR(One!A1,-1)</f><v>10</v></c><c r="F2"><v>1</v></c></row>' +
+					'<row r="3"><c r="A3"><f t="shared" si="0"/><v>20</v></c><c r="B3"><f t="shared" si="1"/><v>0</v></c></row>' +
+					'<row r="4"><c r="A4"><f t="shared" si="0"/><v>20</v></c><c r="B4"><f t="shared" si="1"/><v>0</v></c></row></sheetData>'
+			},
+			{ name: "Three", body: '<sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData>' }
+		]
+	}
+	// What Two shows, row by row, and what its file part holds as results.
+	const LIVE = ["20", "10", "21", "10", "17", "11", "#REF!A17", "20", "10", "1", "20", "0", "20", "0"]
+	const DEAD = ["#REF!", "-1", "#REF!", "#REF!", "7", "#REF!", "#REF!A17", "#REF!", "-1", "#REF!", "#REF!", "-1", "#REF!", "-1"]
+	const shownOf = async (session: SheetSessionApi, sheet: number): Promise<string[]> => [
+		...tileTexts(await firstTile(session, sheet)).values()
+	]
+	const storedOf = (saved: Uint8Array): string[] =>
+		[...(parts(saved)["xl/worksheets/sheet2.xml"] ?? "").matchAll(/<v>([^<]*)<\/v>/gu)].map(match => match[1] ?? "")
+
+	it.each([
+		["the first edit", false],
+		["an edit under a live engine", true]
+	])("calculates what read the deleted sheet, filled-down formulas too (%s)", async (_, live) => {
+		const { session, info } = await openFixture(READERS)
+		const [one, two, three] = info.sheets.map(sheet => sheet.id) as [number, number, number]
+
+		if (live) changeOf(await session.command({ type: "cells.set", sheet: three, cells: cells([[5, 5, "1"]]) }))
+
+		expect(await shownOf(session, two)).toEqual(LIVE)
+
+		changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+
+		expect(await shownOf(session, two)).toEqual(DEAD)
+		expect(tileEntry(await firstTile(session, two), 2, 0)?.input).toBe("=#REF!$A$1*2")
+
+		const saved = await savedBytes(session)
+
+		expect(storedOf(saved)).toEqual(DEAD)
+		expect(parts(saved)["xl/workbook.xml"]).not.toContain("fullCalcOnLoad")
+
+		// What still reads a live sheet beside the dead reference follows it.
+		changeOf(await session.command({ type: "cells.set", sheet: three, cells: cells([[0, 0, "8"]]) }))
+		expect((await shownOf(session, two))[4]).toBe("8")
+		changeOf(await session.undo())
+		changeOf(await session.undo())
+		expect(await shownOf(session, two)).toEqual(LIVE)
+
+		// The engine reads the sheet again.
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "11"]]) }))
+		expect((await shownOf(session, two)).slice(0, 4)).toEqual(["22", "11", "23", "11"])
+		expect(tileEntry(await firstTile(session, two), 3, 0)?.text).toBe("22")
+		changeOf(await session.undo())
+		changeOf(await session.redo())
+		changeOf(await session.undo())
+		changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+		changeOf(await session.undo())
+		changeOf(await session.redo())
+		expect(await shownOf(session, two)).toEqual(DEAD)
+		session.close()
+	})
+
+	it("calculates a file's references to a sheet or cells that are gone", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>#REF!A1*2+A1</f><v>20</v></c>' +
+						'<c r="C1"><f>IFERROR(\'Two Three\'!#REF!,-1)+A1</f><v>20</v></c><c r="D1"><f>B1+1</f><v>21</v></c></row></sheetData>'
+				},
+				{ name: "Two Three", body: "<sheetData/>" }
+			]
+		})
+		const one = info.sheets[0]!.id
+
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "2"]]) }))
+		expect(await shownOf(session, one)).toEqual(["2", "#REF!", "1", "#REF!"])
+		session.close()
+	})
+
+	it("calculates a formula whose cells a shift deleted", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData><row r="1"><c r="A1"><v>10</v></c></row><row r="2"><c r="A2"><v>5</v></c></row></sheetData>'
+				},
+				{
+					name: "Two",
+					body: '<sheetData><row r="1"><c r="A1"><f>One!A1*2</f><v>20</v></c><c r="B1"><f>IFERROR(One!A1,-1)</f><v>10</v></c></row></sheetData>'
+				}
+			]
+		})
+		const [one, two] = info.sheets.map(sheet => sheet.id) as [number, number]
+
+		changeOf(
+			await session.command({
+				type: "cells.shift",
+				sheet: one,
+				range: { startRow: 0, startCol: 0, endRow: 0, endCol: 0 },
+				edit: "delete",
+				axis: "rows"
+			})
+		)
+		expect(tileEntry(await firstTile(session, two), 0, 0)?.input).toBe("=One!#REF!*2")
+		expect(await shownOf(session, two)).toEqual(["#REF!", "-1"])
+		changeOf(await session.undo())
+		expect(await shownOf(session, two)).toEqual(["20", "10"])
+		changeOf(await session.redo())
+		expect(await shownOf(session, two)).toEqual(["#REF!", "-1"])
+		session.close()
+	})
+
+	it("keeps calculating a formula whose cells a shift deleted once their sheet goes too", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetData><row r="1"><c r="A1"><v>10</v></c></row><row r="2"><c r="A2"><v>5</v></c></row></sheetData>'
+				},
+				{
+					name: "Two",
+					body: '<sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>IFERROR(One!A2,0)+A1</f><v>10</v></c></row></sheetData>'
+				}
+			]
+		})
+		const [one, two] = info.sheets.map(sheet => sheet.id) as [number, number]
+
+		changeOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", at: 1, count: 1 }))
+		expect(await shownOf(session, two)).toEqual(["5", "5"])
+		changeOf(await session.command({ type: "sheet.delete", sheet: one }))
+		changeOf(await session.command({ type: "cells.set", sheet: two, cells: cells([[0, 0, "9"]]) }))
+		expect(await shownOf(session, two)).toEqual(["9", "9"])
+		session.close()
+	})
+
+	it.each([
+		["a copy", (one: number): SheetCommand => ({ type: "sheet.duplicate", sheet: one })],
+		["a new sheet", (): SheetCommand => ({ type: "sheet.add" })]
+	])("saves %s made again after the first was deleted", async (_, make) => {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1"><v>10</v></c></row></sheetData>' }]
+		})
+		const one = info.sheets[0]?.id as number
+		const added = async (): Promise<number> =>
+			changeOf(await session.command(make(one))).sheets?.find(sheet => sheet.id !== one)?.id as number
+
+		changeOf(await session.command({ type: "sheet.delete", sheet: await added() }))
+		await added()
+
+		const reopened = await openFixture(await savedBytes(session))
+
+		expect(reopened.info.sheets).toHaveLength(2)
+		reopened.session.close()
 		session.close()
 	})
 

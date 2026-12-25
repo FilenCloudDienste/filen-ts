@@ -5,8 +5,8 @@ import { HeldResult } from "../core/sheet/formula/formulaEngine"
 import { RenderStyleTable } from "../core/sheet/session"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { openXlsx } from "../core/xlsx/read/index"
-import { buildFixture } from "./xlsxWriteFixtures"
-import { cells, firstTile, openFixture, tileTexts } from "./sheetSessionFixtures"
+import { buildFixture, parts } from "./xlsxWriteFixtures"
+import { cells, changeOf, firstTile, openFixture, savedBytes, tileEntry, tileTexts } from "./sheetSessionFixtures"
 
 async function document(workbookTail: string, body: string) {
 	const opened = await openXlsx(bytesSource(buildFixture({ sheets: [{ name: "Data", body }], workbookTail })))
@@ -377,6 +377,93 @@ describe("blocks past two million cells in a session", () => {
 		expect(await shown()).toEqual(["10", "5"])
 		expect((await session.command({ type: "cells.set", sheet: data, cells: cells([[1, 2, "7"]]) })).ok).toBe(true)
 		expect(await shown()).toEqual(["10", "7"])
+		session.close()
+	})
+})
+
+describe("a formula reading a name the workbook lacks", () => {
+	it("is shown with the @ of a range once the name is one, and without it once it is a cell", async () => {
+		const row = (r: number): string =>
+			`<row r="${String(r)}"><c r="A${String(r)}"><v>${String(r)}</v></c><c r="B${String(r)}"><f>Rate*2</f><v>7</v></c></row>`
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${row(1)}${row(2)}</sheetData>` }] })
+		const one = info.sheets[0]!.id
+		const shown = async (): Promise<unknown[]> => {
+			const tile = await firstTile(session, one)
+
+			return [0, 1].map(at => [tileEntry(tile, at, 1)?.input, tileEntry(tile, at, 1)?.text])
+		}
+		const define = async (formula: string, replaces: boolean): Promise<void> => {
+			changeOf(
+				await session.command({
+					type: "names.define",
+					name: "Rate",
+					scope: null,
+					formula,
+					...(replaces && { replaces: { name: "Rate", scope: null } })
+				})
+			)
+		}
+
+		expect((await shown()).map(cell => (cell as unknown[])[0])).toEqual(["=Rate*2", "=Rate*2"])
+		await define("One!$A$1:$A$2", false)
+		expect(await shown()).toEqual([
+			["=@Rate*2", "2"],
+			["=@Rate*2", "4"]
+		])
+		await define("One!$A$2", true)
+		expect(await shown()).toEqual([
+			["=Rate*2", "4"],
+			["=Rate*2", "4"]
+		])
+		session.close()
+	})
+
+	it("is calculated as any other once the name is defined", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>Bad+D1</f><v>7</v></c><c r="C1"><f>B1*2</f><v>14</v></c><c r="D1"><f>Rate</f><v>3</v></c></row>' +
+						'<row r="2"><c r="A2"><v>100</v></c><c r="B2"><v>3</v></c><c r="C2"><v>4</v></c></row></sheetData>'
+				}
+			],
+			workbookTail: '<definedNames><definedName name="Rate">One!$B$2</definedName></definedNames>'
+		})
+		const one = info.sheets[0]!.id
+		const shown = async (): Promise<(string | undefined)[]> => {
+			const tile = await firstTile(session, one)
+
+			return [1, 2, 3].map(col => tileEntry(tile, 0, col)?.text)
+		}
+		const cached = async (): Promise<boolean> => ((tileEntry(await firstTile(session, one), 0, 1)?.flags ?? 0) & CellFlag.CACHED) !== 0
+
+		// The engine is built with the name missing: the formula holds the file's result.
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[5, 0, "1"]]) }))
+		expect(await cached()).toBe(true)
+
+		changeOf(await session.command({ type: "names.define", name: "Bad", scope: null, formula: "One!$A$2" }))
+		expect(await shown()).toEqual(["103", "206", "3"])
+		expect(await cached()).toBe(false)
+
+		changeOf(
+			await session.command({
+				type: "names.define",
+				name: "Rate",
+				scope: null,
+				formula: "One!$C$2",
+				replaces: { name: "Rate", scope: null }
+			})
+		)
+		expect(await shown()).toEqual(["104", "208", "4"])
+
+		changeOf(await session.command({ type: "cells.set", sheet: one, cells: cells([[1, 0, "200"]]) }))
+		expect(await shown()).toEqual(["204", "408", "4"])
+
+		const saved = parts(await savedBytes(session))
+
+		expect(saved["xl/workbook.xml"]).not.toContain("fullCalcOnLoad")
+		expect(saved["xl/worksheets/sheet1.xml"]).toContain("<f>Bad+D1</f><v>204</v>")
 		session.close()
 	})
 })

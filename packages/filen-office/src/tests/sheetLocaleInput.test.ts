@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest"
 import { parseCellInput } from "../core/sheet/input/cellInput"
+import { ISO_1900 } from "../core/sheet/numfmt/date"
+import { typedSerial } from "../core/xlsx/edit/document"
 import {
 	delocalizeFormula,
 	formulaTextDate,
-	localizedDate,
 	localizedInput,
 	localizedNumber,
 	localizeFormula,
@@ -51,13 +52,13 @@ describe("values typed in a locale", () => {
 	})
 
 	it("read dates in the locale's order, two-digit years as Excel does", () => {
-		expect(localizedDate("3/5/2024", US)).toEqual({ year: 2024, month: 3, day: 5 })
-		expect(localizedDate("3/5/2024", GB)).toEqual({ year: 2024, month: 5, day: 3 })
-		expect(localizedDate("31.12.29", DE)).toEqual({ year: 2029, month: 12, day: 31 })
-		expect(localizedDate("1.1.30", DE)).toEqual({ year: 1930, month: 1, day: 1 })
-		expect(localizedDate("2024-02-30", DE)).toBeNull()
-		expect(localizedDate("2024-02-29", US)).toEqual({ year: 2024, month: 2, day: 29 })
-		expect(localizedDate("1.5.2024", US)).toBeNull()
+		expect(formulaTextDate("3/5/2024", US, () => 2020, false)).toEqual({ year: 2024, month: 3, day: 5 })
+		expect(formulaTextDate("3/5/2024", GB, () => 2020, false)).toEqual({ year: 2024, month: 5, day: 3 })
+		expect(formulaTextDate("31.12.29", DE, () => 2020, false)).toEqual({ year: 2029, month: 12, day: 31 })
+		expect(formulaTextDate("1.1.30", DE, () => 2020, false)).toEqual({ year: 1930, month: 1, day: 1 })
+		expect(formulaTextDate("2024-02-30", DE, () => 2020, false)).toBeNull()
+		expect(formulaTextDate("2024-02-29", US, () => 2020, false)).toEqual({ year: 2024, month: 2, day: 29 })
+		expect(formulaTextDate("1.5.2024", US, () => 2020, false)).toBeNull()
 	})
 
 	it("parse an entry", () => {
@@ -229,5 +230,38 @@ describe("month names typed in a locale", () => {
 		expect(parse("5-Dez-2024")).toEqual({ year: 2024, month: 12, day: 5 })
 		expect(parse("5. März 2024 6:35")).toEqual({ year: 2024, month: 3, day: 5, hours: 6, minutes: 35, seconds: 0 })
 		expect(textDateParser(DE, () => 0)("5-Dez-2024")).toBeUndefined()
+	})
+})
+
+describe("percentages", () => {
+	it("read to the nearest number of their digits", () => {
+		for (const [text, value] of [
+			["0.7%", 0.007],
+			["7%", 0.07],
+			["-150%", -1.5],
+			["55.55%", 0.5555],
+			["1.1%", 0.011]
+		] as const) {
+			expect(parseCellInput(text)).toMatchObject({ type: "value", value })
+			expect(parseCellInput(text, US)).toMatchObject({ type: "value", value })
+			expect(parseCellInput(text.replace(".", ","), DE)).toMatchObject({ type: "value", value })
+			expect(localizedNumber(text, US)?.value).toBe(value)
+			expect(textNumber(text, US)).toBe(value)
+		}
+	})
+})
+
+describe("a serial as it is typed", () => {
+	it("is the time alone on the epoch day of every date system", () => {
+		for (const base of [false, true, ISO_1900] as const) {
+			expect(typedSerial(0.5, base)).toBe("12:00")
+			expect(typedSerial(0.5 + 15 / 86_400, base)).toBe("12:00:15")
+		}
+
+		expect(typedSerial(0, false)).toBe("00:00")
+		expect(typedSerial(0, ISO_1900)).toBe("00:00")
+		// Serial 0 is a date of its own in the 1904 system.
+		expect(typedSerial(0, true)).toBe("1904-01-01")
+		expect(typedSerial(1.5, true)).toBe("1904-01-02 12:00")
 	})
 })

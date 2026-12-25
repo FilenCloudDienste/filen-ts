@@ -1,11 +1,29 @@
 import { numFmtProblem, unwritableText } from "../../sheet/numfmt/edit"
 import { SHEET_MAX_EDIT_CELLS, type SheetColorInput, type SheetFormatPatch, type SheetId, type SheetRange } from "../../sheet/protocol"
 import { BLOCK_ROWS, type CellWrite, type SheetStore } from "../model/store"
-import { CellKind, FormulaKind, XfApply, type XlsxAlignment, type XlsxColor, type XlsxFont, type XlsxXf } from "../model/types"
+import {
+	CellKind,
+	FormulaKind,
+	XfApply,
+	type XlsxAlignment,
+	type XlsxColor,
+	type XlsxFont,
+	type XlsxStyleRuns,
+	type XlsxXf
+} from "../model/types"
 import { XlsxReadError } from "../read/index"
 import type { XlsxDocument } from "./document"
 import { runSliced, sliceClock, type SliceClock, type Slicing } from "../../slicing"
-import { AxisChange, partialAxis, restoreAxisChange, wholeAxis, wholeAxisTargets, type PositionedPatch } from "./formatAxes"
+import {
+	AxisChange,
+	partialAxis,
+	restoreAxisChange,
+	styledRows,
+	wholeAxis,
+	wholeAxisTargets,
+	type PositionedPatch,
+	type RowLines
+} from "./formatAxes"
 import { CellLog, cellKeyOf } from "./history"
 import { fittedRows } from "./formatHeights"
 import { patchedParts, RunPatcher } from "./formatRuns"
@@ -357,7 +375,7 @@ function clearedKey(sheet: number, row: number, col: number): string {
 
 // Runs `give`, which gives the engine cells put back (restoreEngineCells, engine sets) with evaluation held: what reads
 // any of them is recalculated once. It adds the cells it clears besides (clearedKey) to the set it is given. The step's
-// log has the results already, but under manual calculation (restoredResults).
+// log has the results already, but where some may wait for Calculate Now (restoredResults).
 export async function restoringEngine(
 	document: XlsxDocument,
 	clock: SliceClock | undefined,
@@ -376,7 +394,7 @@ export async function restoringEngine(
 		// It failed on what it was given: gone, and what it held with it.
 		if (document.engine !== engine) return
 
-		const results = await engine.releaseEvaluation(document.manualCalc, clock)
+		const results = await engine.releaseEvaluation(document.holdsResults, clock)
 
 		// A cleared cell's result is a spill's.
 		document.restoredResults(
@@ -465,8 +483,8 @@ export function reportLogged(log: CellLog, changes: SheetChangeSink, kind: "cont
 	for (const [sheet, range] of bounds) changes[kind](sheet, range)
 }
 
-function areaOf(range: SheetRange): number {
-	return (range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
+function areaOf({ range, lines }: FormatPlanEntry): number {
+	return (lines?.rows.length ?? range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1)
 }
 
 // Puts every logged cell of a format edit back as `which` side has it, through one batch (see planSteps): such an
@@ -516,6 +534,57 @@ export interface FormatPlanEntry {
 	readonly range: SheetRange
 	readonly patch: PositionedPatch
 	readonly existing?: boolean
+	// Whole rows whose patch differs from one to another: those it takes, looked at together.
+	readonly lines?: RowLines
+	// Copied runs of formatted empty cells put over the range's columns, once from each of `cols` (XlsxStyleRuns.placed);
+	// nothing is patched.
+	readonly runs?: { readonly from: XlsxStyleRuns; readonly range: SheetRange; readonly cols: readonly number[] }
+}
+
+// Whole rows one below the other that take the same patch, as one entry: any number of them, such as the parts of a
+// range between the rows a filter hides, is then formatted in one pass over the sheet.
+function rowsTogether(entries: readonly FormatPlanEntry[]): readonly FormatPlanEntry[] {
+	const out: FormatPlanEntry[] = []
+	const heightOf = ({ range }: FormatPlanEntry): number => range.endRow - range.startRow + 1
+
+	for (let i = 0; i < entries.length;) {
+		const first = entries[i] as FormatPlanEntry
+		const { startCol } = first.range
+		let endRow = first.range.endRow
+		let height = heightOf(first)
+		let end = i + 1
+
+		for (; wholeRows(first) && end < entries.length; end++) {
+			const next = entries[end] as FormatPlanEntry
+
+			if (!wholeRows(next) || next.patch !== first.patch || next.range.startCol !== startCol || next.range.startRow <= endRow) break
+			// More rows than an edit takes are refused as one entry, not as several.
+			if (height + heightOf(next) > SHEET_MAX_EDIT_CELLS) break
+
+			height += heightOf(next)
+			endRow = next.range.endRow
+		}
+
+		const range = { ...first.range, endRow }
+
+		if (end === i + 1) out.push(first)
+		else if (height === endRow - range.startRow + 1) out.push({ ...first, range })
+		else {
+			const rows: number[] = []
+
+			for (const { range: part } of entries.slice(i, end)) for (let row = part.startRow; row <= part.endRow; row++) rows.push(row)
+
+			out.push({ ...first, range, lines: { rows } })
+		}
+
+		i = end
+	}
+
+	return out
+}
+
+function wholeRows({ range, existing, lines, runs }: FormatPlanEntry): boolean {
+	return existing !== true && lines === undefined && runs === undefined && wholeAxis(range) === "rows"
 }
 
 // Runs a format edit range by range, each seeing what the ones before it did: whole columns and rows through their
@@ -538,7 +607,10 @@ export async function formatPlan(
 		await document.engineBeforeRows(changes)
 	}
 
-	return runSliced(planSteps(document, sheet, entries, changes, fitRows, runs), slicing === undefined ? undefined : sliceClock(slicing))
+	return runSliced(
+		planSteps(document, sheet, rowsTogether(entries), changes, fitRows, runs),
+		slicing === undefined ? undefined : sliceClock(slicing)
+	)
 }
 
 // Cells written between the host's turns are counted in these.
@@ -574,8 +646,36 @@ function* planSteps(
 		pending.length = 0
 		document.workbook.changes.sheetRows(sheet)
 	}
+	// A cell of the default format without content is no cell, so it would show its row's or column's format: where
+	// that is not the default, it is kept as a copy of the default format (an equal record of its own). Settled after
+	// each range, for the next one to see what the cell shows.
+	const plain: { readonly row: number; readonly col: number }[] = []
+	let copy = -1
+	let styled: Map<number, number> | null = null
+	const settle = function* (): Generator<void, void> {
+		flush()
+
+		for (let i = 0; i < plain.length; i++) {
+			const { row, col } = plain[i] ?? { row: 0, col: 0 }
+
+			if (store.locate(row, col) < 0 && document.startingStyle(model, row, col) !== 0) {
+				if (copy < 0) copy = appendXf(document, { ...(document.workbook.styles.cellXfs[0] ?? DEFAULT_XF) }, true)
+
+				pending.push({ row, col, kind: CellKind.EMPTY, value: 0, style: copy, formula: -1, origin: -1 })
+
+				if (pending.length >= CELLS_PER_BATCH) flush()
+			}
+
+			if ((i + 1) % CELLS_PER_STEP === 0) yield
+		}
+
+		plain.length = 0
+		flush()
+	}
 	const write = (row: number, col: number, style: number): boolean => {
 		const state = document.state(sheet, row, col)
+
+		if (style === 0) plain.push({ row, col })
 
 		log.touch(sheet, row, col, () => state, true)
 		pending.push(
@@ -606,20 +706,39 @@ function* planSteps(
 
 	try {
 		for (const entry of entries) {
+			if (entry.runs !== undefined) {
+				const { from, range: copied, cols } = entry.runs
+
+				// Repeated, as many runs as an edit writes cells.
+				if (cols.length > 1 && cols.length * from.cellRuns > SHEET_MAX_EDIT_CELLS) return refuse("tooLarge")
+
+				const placed = from.placed(copied, cols, model.styleRuns)
+
+				if (placed !== null) {
+					axes.setSource(model, placed.runs, placed.rows)
+					document.workbook.changes.sheetRows(sheet)
+				}
+
+				looked.push(entry.range)
+				continue
+			}
+
 			let whole = entry.existing === true ? null : wholeAxis(entry.range)
 
 			// A range reaching the grid's edge from inside it is formatted cell by cell while that fits.
-			if (whole !== null && partialAxis(entry.range, whole) && areaOf(entry.range) <= budget) whole = null
+			if (whole !== null && partialAxis(entry.range, whole) && areaOf(entry) <= budget) whole = null
 
 			if (whole !== null) {
-				const taken = yield* wholeAxisTargets(model, entry.range, whole, entry.patch, budget, document.digitPx)
+				styled ??= styledRows(store)
+
+				const taken = yield* wholeAxisTargets(model, entry.range, whole, entry.patch, budget, document.digitPx, styled, entry.lines)
 
 				if (taken === null) return refuse("tooLarge")
 
 				for (const target of taken.cells) if (write(target.row, target.col, target.style)) yield
 
 				if (taken.cols !== null) {
-					axes.setCols(model, taken.cols)
+					axes.setCols(model, taken.cols, entry.range.startRow)
 					document.workbook.changes.sheetSection(sheet, "cols")
 				}
 
@@ -629,25 +748,40 @@ function* planSteps(
 					yield
 				}
 
+				for (const { row, state } of taken.rows) {
+					if (state.style < 0) styled.delete(row)
+					else styled.set(row, state.style)
+				}
+
+				if (taken.runs !== null) {
+					axes.setSource(model, taken.runs.runs, taken.runs.rows)
+					document.workbook.changes.sheetRows(sheet)
+				}
+
 				if (taken.rows.length > 0) document.workbook.changes.sheetRows(sheet)
 
 				budget -= taken.cells.length
-				flush()
+				yield* settle()
 				looked.push(entry.range)
 				continue
 			}
 
 			// A range is formatted whole or not at all. An `existing` one adds a cell only where the format its row or
 			// column gives it changes.
-			const range = entry.range
+			const { range, lines } = entry
+			const height = lines === undefined ? range.endRow - range.startRow + 1 : lines.rows.length
 
 			if (entry.existing !== true) {
-				if (areaOf(range) > budget) return refuse("tooLarge")
+				const area = areaOf(entry)
 
-				budget -= areaOf(range)
+				if (area > budget) return refuse("tooLarge")
+
+				budget -= area
 			}
 
-			for (let row = range.startRow; row <= range.endRow; row++) {
+			for (let i = 0; i < height; i++) {
+				const row = lines === undefined ? range.startRow + i : (lines.rows[i] ?? 0)
+
 				for (let col = range.startCol; col <= range.endCol; col++) {
 					const slot = store.locate(row, col)
 					const xf = slot < 0 ? document.startingStyle(model, row, col) : store.style(slot)
@@ -660,7 +794,7 @@ function* planSteps(
 				}
 			}
 
-			flush()
+			yield* settle()
 			looked.push(range)
 		}
 	} catch (error) {
@@ -673,9 +807,11 @@ function* planSteps(
 	if (document.workbook.sharedStrings.hasRich) {
 		let seen = 0
 
-		for (const { range, existing } of entries) {
-			// A neighbour's border is no font.
-			if (existing === true) continue
+		for (const { range, existing, lines, runs: placed } of entries) {
+			// A neighbour's border is no font, and empty cells have none.
+			if (existing === true || placed !== undefined) continue
+
+			const listed = lines === undefined ? null : new Set(lines.rows)
 
 			for (let row = range.startRow; row <= Math.min(range.endRow, store.rowExtent - 1); row += BLOCK_ROWS) {
 				const band = { ...range, startRow: row, endRow: Math.min(range.endRow, row + BLOCK_ROWS - 1) }
@@ -683,7 +819,7 @@ function* planSteps(
 				store.forEachCell(band, (at, col, slot) => {
 					seen++
 
-					if (store.kind(slot) !== CellKind.SHARED_STRING || store.formula(slot) >= 0) return
+					if (listed?.has(at) === false || store.kind(slot) !== CellKind.SHARED_STRING || store.formula(slot) >= 0) return
 
 					const style = store.style(slot)
 					const value = runs.string(store.value(slot), log.before[log.indexOf(sheet, at, col)]?.style ?? style, style)
@@ -703,34 +839,9 @@ function* planSteps(
 		}
 	}
 
+	yield* axes.settleCols(model)
+
 	if (log.size === 0 && !axes.changed) return null
-
-	// A cell of the default format without content is no cell, so it would show its row's or column's format: where
-	// that is not the default, it is kept as a copy of the default format (an equal record of its own).
-	let copy = -1
-
-	try {
-		for (let i = 0; i < log.size; i++) {
-			const row = log.rows[i] ?? 0
-			const col = log.cols[i] ?? 0
-
-			if (store.locate(row, col) < 0 && log.direct[i] === true && document.startingStyle(model, row, col) !== 0) {
-				if (copy < 0) copy = appendXf(document, { ...(document.workbook.styles.cellXfs[0] ?? DEFAULT_XF) }, true)
-
-				pending.push({ row, col, kind: CellKind.EMPTY, value: 0, style: copy, formula: -1, origin: -1 })
-
-				if (pending.length >= CELLS_PER_BATCH) flush()
-			}
-
-			if ((i + 1) % CELLS_PER_STEP === 0) yield
-		}
-	} catch (error) {
-		if (error instanceof StyleLimitError) return refuse("styleLimit")
-
-		throw error
-	}
-
-	flush()
 
 	if (fitRows) {
 		const rows = new Set<number>(log.rows)
@@ -797,12 +908,14 @@ function* planSteps(
 }
 
 // The cells a format edit gave another number format that hold a number or a formula, where precision as displayed
-// makes the format what they calculate with (none otherwise). Without an engine too: an undo may find one built since.
+// makes the format what they calculate with (none otherwise): for one a formula elsewhere fills in, that formula's.
+// Without an engine too: an undo may find one built since.
 function reformattedCells(document: XlsxDocument, sheet: SheetId, log: CellLog): { row: number; col: number }[] {
 	if (!document.displayedPrecision) return []
 
 	const styles = document.styles
-	const cells: { row: number; col: number }[] = []
+	const fills = document.fillingCells(sheet)
+	const cells = new Map<number, { readonly row: number; readonly col: number }>()
 
 	for (let i = 0; i < log.size; i++) {
 		const before = log.before[i]
@@ -812,10 +925,14 @@ function reformattedCells(document: XlsxDocument, sheet: SheetId, log: CellLog):
 
 		if (before === undefined || log.direct[i] !== true || !state.present) continue
 		if (state.formula < 0 && state.kind !== CellKind.NUMBER) continue
-		if (styles.numFmtCode(before.style) !== styles.numFmtCode(state.style)) cells.push({ row, col })
+		if (styles.numFmtCode(before.style) === styles.numFmtCode(state.style)) continue
+
+		const cell = (state.formula < 0 ? fills(row, col) : null) ?? { row, col }
+
+		cells.set(cellKeyOf(cell.row, cell.col), cell)
 	}
 
-	return cells
+	return [...cells.values()]
 }
 
 // What a patch asks that the styles part cannot hold: a number format code the Format Cells dialog refuses too

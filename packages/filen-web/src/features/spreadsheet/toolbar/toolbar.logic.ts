@@ -4,8 +4,10 @@ import {
 	PERCENT_STYLE,
 	applyTint,
 	changedDecimals,
+	dateSerial,
 	numberFormatPresets,
 	numFmtCategory,
+	parseCellInput,
 	themeTints,
 	type NumFmtCategory,
 	type SheetBorderPreset,
@@ -14,6 +16,7 @@ import {
 	type SheetFormatChoices,
 	type SheetFormatPatch,
 	type SheetHorizontalAlign,
+	type SheetLocale,
 	type SheetRenderStyle,
 	type SheetRgb,
 	type SheetUnderline,
@@ -83,38 +86,31 @@ export function activeFormat(style: SheetRenderStyle, base: SheetRenderStyle, nu
 	}
 }
 
-// The 1900 date system's day 0 (1899-12-30, as serials count past the leap day Excel keeps) and the 1904 system's
-// offset from it (ECMA-376 Part 1 §18.17.4).
-const DAY_MS = 86_400_000
-const EPOCH_1900 = Date.UTC(1899, 11, 30)
-const OFFSET_1904 = 1462
-const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?)?$/u
-
-// A cell's number from what editing it starts from (a number, or a date as yyyy-mm-dd[Thh:mm:ss]), for the format
-// previews; null for text, a formula or anything else.
-export function sampleOf(input: string, flags: number, date1904: boolean): number | null {
+// A cell's number from what editing it starts from, for the format previews: a number or a percentage in the session's
+// `locale`, a time alone, or a date as yyyy-mm-dd, with a time or not. Null for text, a formula or anything else.
+export function sampleOf(input: string, flags: number, date1904: boolean, locale?: SheetLocale): number | null {
 	if ((flags & CellFlag.FORMULA) !== 0 || (flags & CellFlag.NUMBER) === 0) {
 		return null
 	}
 
-	const number = Number(input)
+	const parsed = parseCellInput(input, locale)
 
-	if (input.trim() !== "" && Number.isFinite(number)) {
-		return number
-	}
-
-	const iso = ISO.exec(input)
-
-	if (iso === null) {
+	if (parsed.type !== "value") {
 		return null
 	}
 
-	const day = (Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])) - EPOCH_1900) / DAY_MS
-	const time = (Number(iso[4] ?? 0) * 3600 + Number(iso[5] ?? 0) * 60 + Number(iso[6] ?? 0)) / 86_400
-	// Serials before 1900-03-01 count Excel's 1900-02-29 too.
-	const serial = day < 61 ? day - 1 + time : day + time
+	if (typeof parsed.value === "number") {
+		return Number.isFinite(parsed.value) ? parsed.value : null
+	}
 
-	return date1904 ? serial - OFFSET_1904 : serial
+	if (!(parsed.value instanceof Date)) {
+		return null
+	}
+
+	const day = new Date(parsed.value).setUTCHours(0, 0, 0, 0)
+	const serial = dateSerial(parsed.value.getUTCFullYear(), parsed.value.getUTCMonth() + 1, parsed.value.getUTCDate(), date1904)
+
+	return serial + (parsed.value.getTime() - day) / 86_400_000
 }
 
 // --- Fonts ---

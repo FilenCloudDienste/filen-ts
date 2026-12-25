@@ -190,6 +190,16 @@ function numberReader(locale: SheetLocale): NumberReader {
 	return reader
 }
 
+// What a number of percent is, read as its digits two places down (0.7% is 0.007): divided by 100, many are one unit off
+// in the last place.
+export function percentNumber(percent: number): number {
+	if (!Number.isFinite(percent)) return percent
+
+	const [digits = "", exponent = "0"] = String(percent).split("e")
+
+	return Number(`${digits}e${String(Number(exponent) - 2)}`)
+}
+
 // A number as typed in the locale: its value, and the format a grouped or percent entry implies. Null when it reads
 // as no number.
 export function localizedNumber(text: string, locale: SheetLocale): { value: number; impliedFormat?: string } | null {
@@ -213,7 +223,7 @@ export function localizedNumber(text: string, locale: SheetLocale): { value: num
 
 	if (reader.percent.test(text)) {
 		return {
-			value: Number(withPoint(text.slice(0, -1), reader.decimal)) / 100,
+			value: percentNumber(Number(withPoint(text.slice(0, -1), reader.decimal))),
 			impliedFormat: reader.point.test(text) ? "0.00%" : "0%"
 		}
 	}
@@ -410,7 +420,7 @@ function readTextNumber(text: string, reader: TextNumberReader): number | undefi
 
 	if (!Number.isFinite(value)) return undefined
 
-	const scaled = percent ? value / 100 : value
+	const scaled = percent ? percentNumber(value) : value
 
 	return negative ? -scaled : scaled
 }
@@ -515,7 +525,7 @@ export function entryNumber(text: string, locale: SheetLocale): { value: number;
 
 	const grouped = reader.grouped.test(body)
 	const fraction = !grouped && !reader.number.test(body)
-	const scaled = percent ? magnitude / 100 : magnitude
+	const scaled = percent ? percentNumber(magnitude) : magnitude
 	const value = negative ? -scaled : scaled
 	const decimals = body.includes(reader.decimal) || (reader.decimal === ARABIC_DECIMAL && body.includes(".")) ? ".00" : ""
 
@@ -636,6 +646,8 @@ function validDate(year: number, month: number, day: number, leap1900: boolean):
 	return day <= new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
+// A date as typed in the locale's order (day, month and year separated by "/", "-" or "."; a two-digit year is
+// 1930-2029, as Excel reads one). ISO dates (yyyy-mm-dd) read in every locale. Null for anything else.
 function numericDate(text: string, locale: SheetLocale, leap1900: boolean): LocalizedDate | null {
 	const match = DATE.exec(text)
 
@@ -657,12 +669,6 @@ function numericDate(text: string, locale: SheetLocale, leap1900: boolean): Loca
 	const day = Number(dayText)
 
 	return validDate(year, month, day, leap1900) ? { year, month, day } : null
-}
-
-// A date as typed in the locale's order (day, month and year separated by "/", "-" or "."; a two-digit year is
-// 1930-2029, as Excel reads one). ISO dates (yyyy-mm-dd) read in every locale. Null for anything else.
-export function localizedDate(text: string, locale: SheetLocale): LocalizedDate | null {
-	return numericDate(text, locale, false)
 }
 
 // A month and a number after or before it: the day of `year` when it is one (two digits at most), else the month's

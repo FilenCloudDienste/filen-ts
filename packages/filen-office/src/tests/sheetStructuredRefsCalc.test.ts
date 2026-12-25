@@ -349,3 +349,34 @@ describe("sheet session: structured references", () => {
 		session.close()
 	})
 })
+
+describe("a typed formula taking table columns into an operation", () => {
+	it("is calculated over the columns whole", async () => {
+		for (const live of [false, true]) {
+			const { session } = await openFixture(FIXTURE)
+
+			if (live) changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[8, 8, "1"]]) }))
+
+			changeOf(
+				await session.command({
+					type: "cells.set",
+					sheet: 0,
+					cells: cells([
+						[0, 4, "=SUM(Rates[Amount]*Rates[Double])"],
+						[1, 4, "=SUM(Rates[Amount])*2"]
+					])
+				})
+			)
+
+			const texts = tileTexts(await firstTile(session, 0))
+
+			expect([texts.get("0,4"), texts.get("1,4")]).toEqual(["28", "12"])
+
+			const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+			expect(xml).toMatch(/<f t="array"[^>]*>SUM\(Rates\[Amount\]\*Rates\[Double\]\)<\/f>/u)
+			expect(xml).toContain("<f>SUM(Rates[Amount])*2</f>")
+			session.close()
+		}
+	})
+})

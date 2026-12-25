@@ -354,7 +354,7 @@ class CopyRefused extends Error {
 // copy declares or a shape id uses takes the next free block, in order, its ids keeping their place in it. The count is
 // bounded by the declared blocks plus the shapes, so a stray huge id costs one block, never the span up to it.
 function renumberVml(markup: string, blocks: { next: number }): string {
-	const idmap = /(<o:idmap\b[^>]*\sdata\s*=\s*")([^"]*)(")/.exec(markup)
+	const idmap = /(<(?:[\w.-]+:)?idmap\b[^>]*\sdata\s*=\s*["'])([^"']*)(["'])/.exec(markup)
 	const declared = idBlocks(idmap?.[2] ?? "")
 
 	if (idmap === null || declared.length === 0) return markup
@@ -460,8 +460,8 @@ export async function usedIds(workbook: XlsxWorkbookModel): Promise<{ table: num
 				if (name !== undefined) names.add(name.toUpperCase())
 			}
 		} else {
-			for (const match of decodeUtf8(bytes).matchAll(/<o:idmap\b[^>]*\sdata\s*=\s*"([^"]*)"/g))
-				for (const block of (match[1] ?? "").split(",")) vml = Math.max(vml, Number(block) || 0)
+			for (const match of decodeUtf8(bytes).matchAll(/<(?:[\w.-]+:)?idmap\b[^>]*\sdata\s*=\s*["']([^"']*)["']/g))
+				for (const block of idBlocks(match[1] ?? "")) vml = Math.max(vml, block)
 		}
 	}
 

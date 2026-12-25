@@ -9,6 +9,7 @@ import { encodeUtf8 } from "../../xml/index"
 import { csvField, utf8Length } from "../../sheet/csv/csvParse"
 import {
 	CYCLE,
+	engineOrdinaryFormula,
 	FormulaEngine,
 	HeldResult,
 	previewFormula,
@@ -27,6 +28,7 @@ import {
 	formatNumberInto,
 	formatTextInto,
 	serialDate,
+	showsPercent,
 	type DateParts,
 	type NumFmt,
 	type NumFmtLocale,
@@ -78,18 +80,17 @@ import {
 	absoluteCell,
 	calledFunctions,
 	engineArrayFormula,
-	engineCellFormula,
 	engineFormula,
 	engineLacks,
 	engineSpillFormula,
 	formulaInputs,
-	holdsArrayConstant,
 	holdsBracket,
 	holdsRelativeReference,
 	holdsSheetSpan,
 	readsSheet,
 	legacyIntersections,
 	MAX_ARRAY_CELLS,
+	mayReturnArray,
 	positionedNames,
 	type RefArea,
 	sameSheet,
@@ -144,7 +145,8 @@ import { tableName, tablePart } from "../refs/tables"
 import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/convert/structured"
 import { ENGINE_SLICE } from "./format"
 import { ABSENT, cellKeyOf, cellState, type CellLog, type CellState, type ShownResult } from "./history"
-import { legacyArrayAt, legacyArraysIn, type LegacyArray } from "./legacyArrays"
+import { arrayRefs, legacyArrayAt, legacyArraysIn, type LegacyArray } from "./legacyArrays"
+import { namedRanges, type NamedRanges } from "./nameRanges"
 import {
 	dynamicArrayCm,
 	ODS_DYNAMIC_ARRAYS,
@@ -235,6 +237,8 @@ const NO_CELLS: ReadonlySet<number> = new Set()
 // stored cell of the workbook (cells and areas visited), before the whole workbook's engine is built instead.
 const VIEW_PASSES = 32
 const VIEW_WORK_PER_CELL = 8
+// Formulas (and rows of an area) it reads between yields to a slice clock.
+const VIEW_READ_PART = 512
 
 // What a cell shows, filled in by `show` (one scratch object: tiles show thousands of cells).
 interface Shown {
@@ -282,12 +286,25 @@ export function typedSerial(serial: number, date1904: DateBase): string {
 
 	const time = `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds / 60) % 60)}${seconds % 60 === 0 ? "" : `:${pad(seconds % 60)}`}`
 
-	if (day === 0 && date1904 === false) return time
+	// In the 1904 system midnight on the epoch day stays the date: serial 0 is 1904-01-01 there.
+	if (day === 0 && (date1904 !== true || seconds !== 0)) return time
 
 	const parts = serialDate(day, date1904, dateScratch)
 	const date = `${String(parts.year).padStart(4, "0")}-${pad(parts.month)}-${pad(parts.day)}`
 
 	return seconds === 0 ? date : `${date} ${time}`
+}
+
+// A number under a percent format as it is typed, with its sign: a plain number of 1 or more typed there is read as that
+// many percent. To 15 digits, as Excel keeps them. Null where the percentage has no plain digits to type; the number
+// itself, below 1, is read back as it is.
+function typedPercent(value: number): string | null {
+	const scaled = Number((value * 100).toPrecision(15))
+
+	if (!Number.isFinite(scaled)) return null
+	if (!String(scaled).includes("e")) return String(scaled)
+
+	return Math.abs(value) < 1 ? null : String(BigInt(scaled))
 }
 
 function hasHash(hash: XlsxProtectionHash): boolean {
@@ -1336,16 +1353,28 @@ export class XlsxDocument {
 
 		if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) return shownFormula(text)
 
+		const names = namedRanges(this.workbook)
+
+		if (names !== this.legacyNames) {
+			this.legacyShown.clear()
+			this.legacyNames = names
+		}
+
 		const kept = this.legacyShown.get(text)
 
 		if (kept !== undefined) return kept
 
-		this.namesRead = false
+		let scoped = false
+		const shown = shownFormula(
+			legacyIntersections(text, takesOneValue, this.knownFunction, (name, sheet) => {
+				scoped ||= names.scoped && names.has(name)
 
-		const shown = shownFormula(legacyIntersections(text, takesOneValue, this.knownFunction))
+				return names.many(name, sheet ?? this.sheetName(model))
+			})
+		)
 
-		// One calling a defined name is read again each time: the names may change.
-		if (!this.namesRead) {
+		// One reading a name that may differ by sheet is read again each time.
+		if (!scoped) {
 			if (this.legacyShown.size >= LEGACY_SHOWN) this.legacyShown.clear()
 
 			this.legacyShown.set(text, shown)
@@ -1354,21 +1383,21 @@ export class XlsxDocument {
 		return shown
 	}
 
-	// shownFormulaText's results by stored text (formulas repeat down a column), up to LEGACY_SHOWN of them.
+	// shownFormulaText's results by stored text (formulas repeat down a column), up to LEGACY_SHOWN of them, and the
+	// defined names they were read with.
 	private readonly legacyShown = new Map<string, string>()
-	// Whether knownFunction looked at the defined names.
-	private namesRead = false
+	private legacyNames: NamedRanges | null = null
+
+	private sheetName(model: XlsxSheetModel): string {
+		return this.entry(model.id)?.name ?? ""
+	}
 
 	// Whether a name called in a formula is a function the workbook or Excel knows (a defined name, a LAMBDA's
 	// parameter, a worksheet function) rather than an add-in's.
 	private readonly knownFunction = (name: string): boolean => {
 		if (/^_xlpm\./i.test(name) || sheetFunction(name) !== undefined || KNOWN_OPERATORS.test(name)) return true
 
-		const upper = name.toUpperCase()
-
-		this.namesRead = true
-
-		return this.workbook.definedNames.some(entry => entry.name.toUpperCase() === upper)
+		return namedRanges(this.workbook).has(name)
 	}
 
 	formulaText(model: XlsxSheetModel, id: number, row: number, col: number): string {
@@ -1388,8 +1417,12 @@ export class XlsxDocument {
 		shown.flags |= CellFlag.NUMBER
 
 		if (formula) return
+
+		const percent = !format.isDate && showsPercent(format, value) ? typedPercent(value) : null
+
+		if (percent !== null) shown.input = `${localizedInput(percent, this.ownSettings.locale)}%`
 		// A number past a double types again as the error it is shown as.
-		if (!Number.isFinite(value)) shown.input = "#NUM!"
+		else if (!Number.isFinite(value)) shown.input = "#NUM!"
 		else shown.input = format.isDate ? typedSerial(value, this.dateBase) : localizedInput(String(value), this.ownSettings.locale)
 	}
 
@@ -2197,24 +2230,32 @@ export class XlsxDocument {
 		return ref !== null && (ref.endRow > ref.startRow || ref.endCol > ref.startCol) && !this.isDynamicArray(formula.cellMetadata)
 	}
 
-	// Whether a formula typed on a sheet, at `row`, `col`, gives an array as the engine calculates it now (a function
-	// lifted over a range: LEN(A1:A3), a table's column: Table1[Amount]*2); false without an engine to ask.
+	// Whether a formula typed on a sheet, at `row`, `col`, is calculated as an array: one taking a table's column into an
+	// operation (SUM(Table1[Amount]*2)) as it would a range, or one giving an array as the engine calculates it now (a
+	// function lifted over a range: LEN(A1:A3)); the latter false without an engine to ask.
 	givesArray(sheet: SheetId, formula: string, row: number, col: number): boolean {
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
 		const model = this.model(sheet)
-		const plain =
-			engine === null || index < 0 || model === null
-				? null
-				: this.positioned(model, this.withoutBrackets(model, formula, row, col), row, col)
+		const brackets = holdsBracket(formula)
+		const plain = model === null || (!brackets && (engine === null || index < 0)) ? null : this.enginePlain(model, formula, row, col)
+
+		if (plain !== null && brackets && mayReturnArray(plain)) return true
+		if (engine === null || index < 0) return false
+
 		const text = plain === null ? null : engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
 
-		return text !== null && engine !== null && engine.givesArray(index, text)
+		return text !== null && engine.givesArray(index, text)
 	}
 
 	// The engine a query reads (formulaPreview, tracing), built from the cells as they stand when none is: false when
-	// the workbook has none to build.
-	private async queryEngine(slicing?: Slicing, signal?: SheetAbortSignal): Promise<boolean> {
+	// the workbook has none to build. A build that shows results of its own (hasMissingResults) is the session's
+	// (`build`, SheetReadContext.engine), which reports them; one that shows none is made here, without a change sink.
+	private async queryEngine(
+		slicing: Slicing | undefined,
+		signal: SheetAbortSignal | undefined,
+		build: (() => Promise<void>) | undefined
+	): Promise<boolean> {
 		if (this.engine !== null) return true
 		if (!this.allReady) await this.readyAllSheets(slicing, signal)
 		if (this.closed || !this.allReady) return false
@@ -2223,7 +2264,8 @@ export class XlsxDocument {
 
 		if (this.closed) return false
 
-		await this.buildEngineSliced(undefined, slicing === undefined ? this.hostClock() : sliceClock(slicing))
+		if (build !== undefined && this.hasFormulas && this.hasMissingResults) await build()
+		else await this.buildEngineSliced(undefined, slicing === undefined ? this.hostClock() : sliceClock(slicing))
 
 		return !this.closed && this.engine !== null
 	}
@@ -2232,9 +2274,10 @@ export class XlsxDocument {
 	async traceCell(
 		request: SheetQueryRequest<"audit.trace">,
 		slicing?: Slicing,
-		signal?: SheetAbortSignal
+		signal?: SheetAbortSignal,
+		build?: () => Promise<void>
 	): Promise<SheetQueryResult<"audit.trace">> {
-		if (!(await this.queryEngine(slicing, signal))) return { refused: "unavailable" }
+		if (!(await this.queryEngine(slicing, signal, build))) return { refused: "unavailable" }
 
 		const engine = this.engine
 		const index = this.engineIndex(request.sheet)
@@ -2261,18 +2304,17 @@ export class XlsxDocument {
 	}
 
 	// A formula typed on a sheet (the file's syntax, without its "=") calculated as the engine would now, written to no
-	// cell: the formulaPreview query. The engine is built from the cells as they stand when none is, as a first typed
-	// formula builds it (setCells), without a change sink: a workbook that needs one to show results has it built for
-	// editing already (needsPreparing), so only one an edit dropped it from is built here again.
+	// cell: the formulaPreview query. The engine is built from the cells as they stand when none is (queryEngine).
 	async previewFormula(
 		sheet: SheetId,
 		formula: string,
 		slicing?: Slicing,
-		signal?: SheetAbortSignal
+		signal?: SheetAbortSignal,
+		build?: () => Promise<void>
 	): Promise<SheetQueryResult<"formulaPreview">> {
 		if (!wellFormedFormula(formula)) return { refused: "formula" }
 
-		if (!(await this.queryEngine(slicing, signal))) return { refused: "unavailable" }
+		if (!(await this.queryEngine(slicing, signal, build))) return { refused: "unavailable" }
 
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
@@ -2285,7 +2327,7 @@ export class XlsxDocument {
 		if (this.closed || this.engine !== engine) return { refused: "unavailable" }
 
 		// Written to no cell: a structured reference to this row ([@Amount]) names nothing.
-		const plain = this.positioned(model, this.withoutBrackets(model, formula, -1, -1), -1, -1)
+		const plain = this.enginePlain(model, formula, -1, -1)
 
 		return plain === null ? { refused: "formula" } : previewFormula(engine, index, plain, this.nameAliases, this.lambdaNames)
 	}
@@ -2522,9 +2564,16 @@ export class XlsxDocument {
 	// SHEET_MAX_COLS + col): given again once the tables are read, unless they read as before.
 	private staleCells = new Map<SheetId, Set<number>>()
 
-	// A formula's text as the engine can read it: its structured references (Table1[Amount], [@Amount]) as the cells
-	// they name now, for the formula at `row`, `col` of `model` (no cell: row -1). Null when it holds a bracket that
-	// cannot be resolved (a table or column not there, a this-row reference outside the table's rows, another workbook).
+	// A formula's text as the engine can read it: references to cells that are gone as #REF! (deadReferences), structured
+	// references resolved (withoutBrackets) and positional names spelled out (positioned); null when it cannot be.
+	private enginePlain(model: XlsxSheetModel, written: string, row: number, col: number): string | null {
+		return this.positioned(model, this.withoutBrackets(model, deadReferences(written), row, col), row, col)
+	}
+
+	// A formula's text with what holds a bracket as the engine can read it: its structured references (Table1[Amount],
+	// [@Amount]) as the cells they name now, for the formula at `row`, `col` of `model` (no cell: row -1). Null when it
+	// holds a bracket that cannot be resolved (a table or column not there, a this-row reference outside the table's rows,
+	// another workbook).
 	private withoutBrackets(model: XlsxSheetModel, written: string, row: number, col: number): string | null {
 		if (!holdsBracket(written)) return written
 
@@ -2974,7 +3023,7 @@ export class XlsxDocument {
 	engineCell(model: XlsxSheetModel, row: number, col: number): EngineCell {
 		const cell = this.givenCell(model, row, col)
 
-		// Held alone before, its formula since one the engine calculates (its sheet or name put back).
+		// Held alone before, its formula since one the engine calculates (its sheet put back, its name defined).
 		if (this.alone.size > 0 && !(cell.content instanceof HeldResult)) this.releaseAlone(model.id, row, col)
 
 		return cell
@@ -3009,7 +3058,7 @@ export class XlsxDocument {
 			if (ref !== null && ref.startRow === row && ref.startCol === col && (dynamic || this.legacyBlock(array))) {
 				const spill = { rows: ref.endRow - ref.startRow + 1, cols: ref.endCol - ref.startCol + 1 }
 				const text = this.formulaText(model, formula, row, col)
-				const plain = this.positioned(model, this.withoutBrackets(model, text, row, col), row, col)
+				const plain = this.enginePlain(model, text, row, col)
 				// A block larger than the engine makes an array of keeps the file's results.
 				const content =
 					plain === null || (!dynamic && spill.rows * spill.cols > MAX_ARRAY_CELLS)
@@ -3033,6 +3082,7 @@ export class XlsxDocument {
 					content,
 					spill,
 					...(stored !== undefined && { fallback: stored }),
+					...(!dynamic && { fixed: true as const }),
 					...(array.cellMetadata === ODS_UNSETTLED_CM && { unsettled: true as const })
 				}
 			}
@@ -3051,7 +3101,7 @@ export class XlsxDocument {
 
 				if (content === null) return this.held(model, row, col, stored ?? REF_ERROR, spill)
 
-				return stored === undefined ? { row, col, content, spill } : { row, col, content, fallback: stored, spill }
+				return { row, col, content, spill, fixed: true, ...(stored !== undefined && { fallback: stored }) }
 			}
 
 			if (stored !== undefined) return this.held(model, row, col, stored)
@@ -3062,13 +3112,15 @@ export class XlsxDocument {
 		const array = formulaKind === FormulaKind.ARRAY
 		// Structured references are given as the cells they name; one that names nothing, or a reference into another
 		// workbook, is known not to parse there: not given to it, which spares a failed parse.
-		const plain = this.positioned(model, this.withoutBrackets(model, text, row, col), row, col)
+		const plain = this.enginePlain(model, text, row, col)
 		const engineText =
 			plain === null
 				? null
 				: array
 					? engineArrayFormula(plain, this.nameAliases, this.lambdaNames)
-					: engineCellFormula(plain, this.nameAliases, this.lambdaNames)
+					: engineOrdinaryFormula(plain, this.nameAliases, this.lambdaNames, (name, sheet) =>
+							namedRanges(this.workbook).many(name, sheet ?? this.sheetName(model))
+						)
 		const content = array && engineText !== null ? `=INDEX(${engineText.slice(1)},1,1)` : engineText
 
 		const lacks = engineLacks(
@@ -3086,11 +3138,7 @@ export class XlsxDocument {
 
 		if (lacks) return this.held(model, row, col, stored ?? NAME_ERROR)
 
-		// An array constant gives an array too ({1,2}, IF(A1,{1,2},0)): its first value, as Excel reads an ordinary
-		// formula.
-		const read = !array && holdsArrayConstant(plain ?? text) ? `=INDEX((${content.slice(1)}),1,1)` : content
-
-		return stored === undefined ? { row, col, content: read } : { row, col, content: read, fallback: stored }
+		return stored === undefined ? { row, col, content } : { row, col, content, fallback: stored }
 	}
 
 	// Defined names the engine lacks, upper case: what reads them is not calculated here.
@@ -3386,14 +3434,46 @@ export class XlsxDocument {
 	// anything: the whole engine is built then.
 	private async calculateForView(changes: SheetChangeSink, clock: SliceClock | undefined): Promise<boolean> {
 		if (this.engine !== null) return true
-		if (this.workbook.calc.fullCalcOnLoad && this.hasFormulas) return false
+
+		const scanned = await this.runBuild(this.viewedCells(), clock)
+
+		// Closed or an engine built while the scan was paused: nothing is left to show here.
+		if (scanned === "stopped") return true
+		if (scanned === null) return false
+
+		const built =
+			this.engine !== null
+				? null
+				: clock === undefined
+					? this.buildEngine(changes, scanned)
+					: await this.runBuild(this.buildingEngine(changes, scanned, true), clock)
+
+		if (this.closed) return true
+
+		// Only the engine built here goes with its results shown; one a build found in its place stays.
+		if (built === null) return this.engine !== null || (await this.calculateForView(changes, clock))
+
+		this.dropEngine()
+		this.viewCalculated = true
+
+		return true
+	}
+
+	// The cells calculateForView builds its engine from, by engine sheet index: null where the whole workbook's is built,
+	// "stopped" where the session closed or an engine was built between two yields. Only tiles are read meanwhile (the
+	// session's other calls wait), so the cells stay as they are.
+	private *viewedCells(): Generator<void, ReadonlySet<number>[] | "stopped" | null> {
+		if (this.workbook.calc.fullCalcOnLoad && this.hasFormulas) return null
+
+		const stopped = (): boolean => this.closed || this.engine !== null
+		let read = 0
 
 		for (const named of this.workbook.definedNames) {
-			if (LAMBDA_NAME.test(named.formula)) return false
+			if (LAMBDA_NAME.test(named.formula)) return null
 
 			const inputs = formulaInputs(named.formula)
 
-			if (inputs.dynamic || !inputs.refs.every(ref => absoluteArea(ref.area))) return false
+			if (inputs.dynamic || !inputs.refs.every(ref => absoluteArea(ref.area))) return null
 		}
 
 		const entries = this.worksheets().filter(entry => entry.model !== null)
@@ -3448,7 +3528,13 @@ export class XlsxDocument {
 
 			if (formula >= 0) queue.push(index, row, col)
 		}
-		const includeArea = (index: number, startRow: number, startCol: number, endRow: number, endCol: number): void => {
+		const includeArea = function* (
+			index: number,
+			startRow: number,
+			startCol: number,
+			endRow: number,
+			endCol: number
+		): Generator<void, void> {
 			const store = stores[index]
 
 			if (store === undefined) return
@@ -3460,6 +3546,12 @@ export class XlsxDocument {
 					const row = block.firstRow + (block.rows[i] ?? 0)
 
 					work++
+
+					if (++read % VIEW_READ_PART === 0) {
+						yield
+
+						if (stopped()) return
+					}
 
 					if (row < startRow || row > endRow) continue
 
@@ -3492,7 +3584,7 @@ export class XlsxDocument {
 		const xlsx = this.workbook.format !== "ods"
 		let again = false
 
-		entries.forEach((entry, index) => {
+		for (const [index, entry] of entries.entries()) {
 			const model = entry.model as XlsxSheetModel
 			const store = model.store as SheetStore
 			const shared = new Map<number, boolean>()
@@ -3510,6 +3602,12 @@ export class XlsxDocument {
 
 						if (formula < 0) continue
 
+						if (++read % VIEW_READ_PART === 0) {
+							yield
+
+							if (stopped()) return "stopped"
+						}
+
 						const col = block.cols[k] ?? 0
 
 						if (block.kinds[k] === CellKind.EMPTY) include(index, row, col, formula)
@@ -3524,7 +3622,7 @@ export class XlsxDocument {
 					}
 				}
 			}
-		})
+		}
 
 		// What reads a result calculated again, through as many passes as the chain is long: every other formula with
 		// the areas it reads (engine sheet index and box, five numbers each). Formulas the file keeps no result for are
@@ -3552,22 +3650,28 @@ export class XlsxDocument {
 
 							if (formula < 0 || keys?.has(cellKeyOf(row, col)) === true) continue
 
-							const read = this.formulaReads(model, formula, row, col)
+							if (++read % VIEW_READ_PART === 0) {
+								yield
 
-							if (read === null) return false
+								if (stopped()) return "stopped"
+							}
+
+							const reads = this.formulaReads(model, formula, row, col)
+
+							if (reads === null) return null
 
 							at.push(index, row, col)
 							spans.push(areas.length / 5)
 
-							for (const area of read) {
+							for (const area of reads) {
 								const sheet = indices.get(area.sheet)
 
 								if (sheet !== undefined) areas.push(sheet, area.startRow, area.startCol, area.endRow, area.endCol)
 							}
 
-							work += 1 + read.length
+							work += 1 + reads.length
 
-							if (work > budget) return false
+							if (work > budget) return null
 						}
 					}
 				}
@@ -3578,7 +3682,7 @@ export class XlsxDocument {
 			let pending = Array.from({ length: at.length / 3 }, (_, index) => index)
 
 			for (let pass = 0; pending.length > 0; pass++) {
-				if (pass === VIEW_PASSES || work > budget) return false
+				if (pass === VIEW_PASSES || work > budget) return null
 
 				const boxes = frontier.map(keys => boxOfKeys(keys))
 				const next = entries.map(() => new Set<number>())
@@ -3589,6 +3693,12 @@ export class XlsxDocument {
 
 				for (const formula of pending) {
 					let reads = false
+
+					if (++read % VIEW_READ_PART === 0) {
+						yield
+
+						if (stopped()) return "stopped"
+					}
 
 					for (let a = spans[formula] ?? 0, end = spans[formula + 1] ?? 0; a < end && !reads; a++) {
 						const sheet = areas[a * 5] ?? 0
@@ -3631,7 +3741,7 @@ export class XlsxDocument {
 						}
 
 						// One pass tests every formula left against what was recalculated: the budget holds within it.
-						if (work > budget) return false
+						if (work > budget) return null
 					}
 
 					if (!reads) {
@@ -3680,21 +3790,25 @@ export class XlsxDocument {
 					include(index, ref.startRow, ref.startCol, store.formula(store.locate(ref.startRow, ref.startCol)))
 			}
 
-			const read = this.formulaReads(model, formula, row, col)
+			if (++read % VIEW_READ_PART === 0) yield
 
-			if (read === null) return false
+			const reads = this.formulaReads(model, formula, row, col)
 
-			for (const area of read) {
+			if (reads === null) return null
+
+			for (const area of reads) {
 				const sheet = indices.get(area.sheet)
 				const key = `${String(sheet)}:${String(area.startRow)}:${String(area.startCol)}:${String(area.endRow)}:${String(area.endCol)}`
 
 				if (sheet === undefined || seen.has(key)) continue
 
 				seen.add(key)
-				includeArea(sheet, area.startRow, area.startCol, area.endRow, area.endCol)
+
+				yield* includeArea(sheet, area.startRow, area.startCol, area.endRow, area.endCol)
 			}
 
-			if (work > budget) return false
+			if (stopped()) return "stopped"
+			if (work > budget) return null
 		}
 
 		let kept = 0
@@ -3702,17 +3816,7 @@ export class XlsxDocument {
 		for (const keys of included) kept += keys.size
 
 		// Most of the workbook: its own engine spares little, and editing reuses it.
-		if (kept * 2 > cells) return false
-
-		if (clock === undefined) this.buildEngine(changes, included)
-		else if (this.engine === null) await this.runBuild(this.buildingEngine(changes, included, true), clock)
-
-		if (this.closed) return true
-
-		this.dropEngine()
-		this.viewCalculated = true
-
-		return true
+		return kept * 2 > cells ? null : included
 	}
 
 	// Builds the engine from every worksheet as it stands (all of them must be ready). Formulas the file keeps no
@@ -3742,7 +3846,7 @@ export class XlsxDocument {
 
 		if (this.engine !== null || this.closed) return
 
-		const run = this.runBuild(this.buildingEngine(changes, undefined, true), clock)
+		const run = this.runBuild(this.buildingEngine(changes, undefined, true), clock).then(() => undefined)
 
 		this.slicedBuild = run
 
@@ -3789,8 +3893,11 @@ export class XlsxDocument {
 	private buildPaused = false
 
 	// Runs a build's steps, giving the host a turn once `clock`'s slice is up (runSliced), marked paused meanwhile.
-	private async runBuild(steps: Generator<void, unknown>, clock: SliceClock | undefined): Promise<void> {
-		for (let step = steps.next(); step.done !== true; step = steps.next()) {
+	private async runBuild<T>(steps: Generator<void, T>, clock: SliceClock | undefined): Promise<T> {
+		for (;;) {
+			const step = steps.next()
+
+			if (step.done === true) return step.value
 			if (clock?.due !== true) continue
 
 			this.buildPaused = true
@@ -4207,7 +4314,10 @@ export class XlsxDocument {
 
 	dropEngine(): void {
 		this.engineDrops++
-		this.holdBackManual()
+
+		// Nothing reads what waits once the session closed.
+		if (!this.closed) this.holdBackManual()
+
 		this.engine?.destroy()
 		this.engine = null
 		this.engineSheets = []
@@ -4227,11 +4337,16 @@ export class XlsxDocument {
 
 	// A worksheet the live engine holds taken out of it in place (a deletion, an added or copied sheet's undo): what that
 	// recalculates, to be stored (apply, syncEngine). Null without a live engine holding it, or one that failed (dropped).
+	// What waits for manual calculation is calculated first: of the sheet's own cells nothing is reported after.
 	async removeEngineSheet(sheet: SheetId, clock?: SliceClock): Promise<RecalculatedCell[] | null> {
 		const engine = this.engine
 		const index = this.engineIndex(sheet)
 
 		if (engine === null || index < 0) return null
+
+		await this.releaseHeld(engine, clock)
+
+		if (this.engine !== engine) return null
 
 		const results = await this.guardedSliced(() => engine.removeSheetSliced(index, clock))
 
@@ -4409,9 +4524,9 @@ export class XlsxDocument {
 	// and those cells and every formula naming a changed name (or a name defined through one) given again. What that
 	// recalculates is stored (logged) once, with `earlier` (what the edit's own engine work recalculated): a cell's last
 	// result only, never one it gave part-way; with `store` false (an undo or redo, whose log has put back what the edit
-	// changed) nothing is, but under manual calculation (restoredResults). False without a live engine, or where the
-	// names cannot change in place (one the engine would now lack, hold as a LAMBDA or alias otherwise): the engine is
-	// dropped then.
+	// changed) nothing is, but what differs from the cells is left for Calculate Now (restoredResults). False without a
+	// live engine, or where the names cannot change in place (one the engine would now lack, hold as a LAMBDA or alias
+	// otherwise): the engine is dropped then.
 	syncEngine(
 		before: readonly XlsxDefinedName[],
 		cells: ReadonlyMap<SheetId, readonly { row: number; col: number }[]>,
@@ -4423,6 +4538,8 @@ export class XlsxDocument {
 		const engine = this.engine
 
 		if (engine === null) return false
+
+		const waiting = engine.manualHeld
 
 		// By engine sheet index and cell: the last result each cell gave.
 		const results = new Map<string, RecalculatedCell>()
@@ -4517,6 +4634,13 @@ export class XlsxDocument {
 
 		for (const [sheet, list] of all) {
 			add(this.recalculated(sheet, list))
+
+			if (this.engine !== engine) return false
+		}
+
+		if (!store && !waiting && engine.manualHeld) {
+			// Values alone put back stay uncalculated in the engine: calculated, they wait only where a result differs.
+			add(this.guarded(() => engine.releaseManualNow()))
 
 			if (this.engine !== engine) return false
 		}
@@ -4879,7 +5003,7 @@ export class XlsxDocument {
 
 	// Results manual calculation holds back, by sheet and cell (cellKeyOf): the latest the engine gave for each. The
 	// engine itself holds value edits uncalculated (FormulaEngine.setManual); results come here only from a call that
-	// calculated them anyway (a formula entered, rows inserted).
+	// calculated them anyway (a formula entered, rows inserted). A sheet taken out keeps its own, for its undo.
 	private readonly pendingCalc = new Map<SheetId, Map<number, RecalculatedCell>>()
 	// While Calculate Now stores what was held back.
 	private calculatingNow = false
@@ -4909,9 +5033,14 @@ export class XlsxDocument {
 	get calcPending(): boolean {
 		if (this.engine?.manualHeld === true) return true
 
-		for (const cells of this.pendingCalc.values()) if (cells.size > 0) return true
+		for (const [sheet, cells] of this.pendingCalc) if (cells.size > 0 && this.entry(sheet) !== undefined) return true
 
 		return false
+	}
+
+	// Whether results may wait for Calculate Now: what an undo or redo recalculates is compared then (restoredResults).
+	get holdsResults(): boolean {
+		return this.workbook.calc.mode !== "auto"
 	}
 
 	// Of an edit's results, those stored now. Under manual calculation an edit calculates the formulas it wrote itself
@@ -5081,12 +5210,46 @@ export class XlsxDocument {
 		const ranges: SheetRange[] = []
 
 		for (const id of known.ids) {
-			const ref = formulas.formula(id).ref
+			const ref = formulas.ref(id)
 
 			if (ref !== null && store.formula(store.locate(ref.startRow, ref.startCol)) === id) ranges.push(ref)
 		}
 
 		return ranges
+	}
+
+	// For a cell a formula elsewhere fills (what a dynamic array spills, a legacy block's or a data table's cells but the
+	// first), the cell of that formula; null for any other. Its value is that formula's, never a constant given to the
+	// engine.
+	fillingCells(sheet: SheetId): (row: number, col: number) => { readonly row: number; readonly col: number } | null {
+		const model = this.model(sheet)
+		const ranges = model === null ? [] : arrayRefs(model).sort((a, b) => a.startRow - b.startRow)
+		// By range: the last row any range up to it reaches.
+		const reach: number[] = []
+
+		for (const range of ranges) reach.push(Math.max(range.endRow, reach.at(-1) ?? -1))
+
+		return (row, col) => {
+			let low = 0
+			let high = ranges.length
+
+			while (low < high) {
+				const middle = (low + high) >> 1
+
+				if ((ranges[middle]?.startRow ?? 0) <= row) low = middle + 1
+				else high = middle
+			}
+
+			for (let at = low - 1; at >= 0 && (reach[at] ?? -1) >= row; at--) {
+				const range = ranges[at]
+
+				if (range === undefined || row > range.endRow || col < range.startCol || col > range.endCol) continue
+
+				return row === range.startRow && col === range.startCol ? null : { row: range.startRow, col: range.startCol }
+			}
+
+			return null
+		}
 	}
 
 	// What value edits left waiting for manual calculation, calculated before the engine goes (the next one is built
@@ -5111,11 +5274,23 @@ export class XlsxDocument {
 		}
 	}
 
+	// What value edits left waiting for manual calculation, calculated and held back with the rest.
+	private async releaseHeld(engine: FormulaEngine, clock: SliceClock | undefined): Promise<void> {
+		for (const result of await this.guardedSliced(() => engine.releaseManual(clock))) {
+			const at = this.engineSheets[result.sheet]
+
+			if (at !== undefined) this.holdBack(at, cellKeyOf(result.row, result.col), result)
+		}
+	}
+
 	// Under manual calculation, what the engine recalculated as an undo or redo gave it cells put back, left for Calculate
 	// Now where the cells hold something else: the step's log knows nothing of what Calculate Now stored or took back
-	// since the edit. Automatic, the log has every result.
+	// since the edit. Automatic except tables, a data table's results and what reads them alone. Automatic, the log has
+	// every result.
 	restoredResults(results: readonly RecalculatedCell[]): void {
-		if (!this.manualCalc) return
+		if (!this.holdsResults) return
+
+		const differ: RecalculatedCell[] = []
 
 		for (const result of results) {
 			const sheet = this.engineSheets[result.sheet]
@@ -5126,22 +5301,25 @@ export class XlsxDocument {
 
 			// Shown already: what an edit since taken back left is no result of the cell any more.
 			if (this.showsRestored(sheet, result)) this.pendingCalc.get(sheet)?.delete(key)
-			else this.holdBack(sheet, key, result)
+			else if (this.manualCalc) this.holdBack(sheet, key, result)
+			else differ.push(result)
 		}
+
+		if (differ.length > 0) this.withoutTables(differ, () => false)
 	}
 
 	// How often Calculate Now has stored results.
 	calculations = 0
 
-	// Under manual calculation, after an undo or redo put a sheet's cells back as they were (StoreSnapshot): results
-	// Calculate Now stored since (its count then: `calculations`) went with the cells they were in, and the engine, which
-	// calculated them already, reports none of them. Those the cells do not show wait for Calculate Now again.
+	// Where results may wait for Calculate Now, after an undo or redo put a sheet's cells back as they were
+	// (StoreSnapshot): what it stored since (its count then: `calculations`) went with the cells it was in, and the engine,
+	// which calculated it already, reports none of it. What the cells do not show waits again.
 	snapshotRestored(sheet: SheetId, calculations: number): void {
 		const engine = this.engine
 		const store = this.model(sheet)?.store as SheetStore | undefined
 		const index = this.engineIndex(sheet)
 
-		if (!this.manualCalc || calculations === this.calculations || engine === null || store === undefined || index < 0) return
+		if (!this.holdsResults || calculations === this.calculations || engine === null || store === undefined || index < 0) return
 
 		const spills = new Map(engine.spillsOf(index).map(({ row, col, size }) => [cellKeyOf(row, col), size]))
 		const results: RecalculatedCell[] = []
@@ -5221,12 +5399,8 @@ export class XlsxDocument {
 
 		if (engine === null) return
 
-		// What value edits left uncalculated, calculated now: held back with the rest (Calculate Sheet stores one sheet's).
-		for (const result of await this.guardedSliced(() => engine.releaseManual(clock))) {
-			const at = this.engineSheets[result.sheet]
-
-			if (at !== undefined) this.holdBack(at, cellKeyOf(result.row, result.col), result)
-		}
+		// Calculate Sheet stores one sheet's.
+		await this.releaseHeld(engine, clock)
 
 		if (this.engine !== engine) return
 
@@ -5237,7 +5411,7 @@ export class XlsxDocument {
 		const results: RecalculatedCell[] = []
 
 		for (const [id, cells] of this.pendingCalc) {
-			if (sheet !== undefined && id !== sheet) continue
+			if ((sheet !== undefined && id !== sheet) || this.entry(id) === undefined) continue
 
 			const index = this.engineIndex(id)
 
@@ -5341,12 +5515,14 @@ export class XlsxDocument {
 	}
 
 	// The cells of a sheet precision as displayed changes, read straight from the store's blocks: its formulas, and its
-	// numbers its cell's format shows otherwise (`numbers`: each as shown).
+	// numbers its cell's format shows otherwise (`numbers`: each as shown), but those a formula elsewhere fills in, given
+	// with it.
 	precisionCells(model: XlsxSheetModel): {
 		readonly cells: { row: number; col: number }[]
 		readonly numbers: { row: number; col: number; style: number; value: number }[]
 	} {
 		const store = model.store as SheetStore
+		const fills = this.fillingCells(model.id)
 		const cells: { row: number; col: number }[] = []
 		const numbers: { row: number; col: number; style: number; value: number }[] = []
 
@@ -5370,7 +5546,7 @@ export class XlsxDocument {
 					const value = block.values[k] ?? 0
 					const shown = displayedNumber(this.styles.numFmt(style), value)
 
-					if (shown === value) continue
+					if (shown === value || fills(row, col) !== null) continue
 
 					cells.push({ row, col })
 					numbers.push({ row, col, style, value: shown })
@@ -6153,10 +6329,10 @@ function shiftedKey(key: number, edit: AxisEdit & { readonly band?: CellBand }):
 }
 
 // A reference Excel writes for cells that are gone, outside string literals and quoted sheet names: into a deleted
-// sheet (#REF!$A$1, #REF!A1:B2, #REF!$A:$A), or to a sheet's deleted cells (S!#REF!, 'My Sheet'!#REF!). The engine
-// cannot read it, and Excel gives the error itself for it.
+// sheet (#REF!$A$1, #REF!A1:B2, #REF!$A:$A), to a sheet's deleted cells (S!#REF!, 'My Sheet'!#REF!), or both
+// (#REF!#REF!). The engine cannot read it, and Excel gives the error itself for it.
 const DEAD_REFERENCE =
-	/(?:'(?:[^']|'')*'|[A-Z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!#REF!(?![\w.(!$:])|"(?:[^"]|"")*"|'(?:[^']|'')*'|#REF!(?:\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(!$:])/gi
+	/(?:'(?:[^']|'')*'|[A-Z_\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!#REF!(?![\w.(!$:])|"(?:[^"]|"")*"|'(?:[^']|'')*'|#REF!(?:#REF!|\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}:\$?[A-Z]{1,3}|\$?\d+:\$?\d+)(?![\w.(!$:])/gi
 const DEAD_ERROR = /#REF!/i
 
 // A defined name's key among XlsxDocument's positional names: its sheet (none for a workbook name) and upper-case name.
@@ -6164,8 +6340,8 @@ function positionalKey(sheet: SheetId | null, upper: string): string {
 	return `${sheet === null ? "" : String(sheet)}\u0000${upper}`
 }
 
-// A defined name's formula with each reference to cells that are gone spelled as the bare #REF! the engine reads: what
-// reads the name is calculated (#REF!, or what IFERROR makes of it), not held at a result the edit made stale.
+// A formula with each reference to cells that are gone spelled as the bare #REF! the engine reads: it (what reads it, a
+// defined name's) is calculated (#REF!, or what IFERROR makes of it), not held at a result the edit made stale.
 function deadReferences(formula: string): string {
 	return DEAD_ERROR.test(formula)
 		? formula.replace(DEAD_REFERENCE, match => (match.startsWith('"') || match.endsWith("'") ? match : "#REF!"))

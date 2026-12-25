@@ -131,7 +131,7 @@ export const cellsFeature = defineSheetFeature<XlsxDocument>({
 				const parsed = parseCellInput(request.formula)
 
 				return parsed.type === "formula"
-					? context.doc.previewFormula(request.sheet, parsed.formula, context.slicing, context.signal)
+					? context.doc.previewFormula(request.sheet, parsed.formula, context.slicing, context.signal, context.engine)
 					: { refused: "formula" }
 			}
 		}

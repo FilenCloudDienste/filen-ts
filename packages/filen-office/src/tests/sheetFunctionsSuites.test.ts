@@ -7,7 +7,7 @@ import { RenderStyleTable } from "../core/sheet/session"
 import { XlsxDocument } from "../core/xlsx/edit/document"
 import { trackFilteredRows } from "../core/xlsx/edit/filter"
 import { openXlsx } from "../core/xlsx/read/index"
-import { FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
+import { engineOrdinaryFormula, FormulaEngine, type EngineSheet } from "../core/sheet/formula/index"
 import { columnName } from "../core/sheet/refs/cellRef"
 import { engineCellFormula } from "../core/sheet/refs/formulaRefs"
 import { allFormulajsCases, libreOfficeCases, type CaseValue, type FunctionCase } from "./oracles/sheet/functionCases"
@@ -231,7 +231,7 @@ function evaluate(item: FunctionCase): { value: unknown; error: boolean } | null
 
 	if (built === null) return null
 
-	const formula = engineCellFormula(built.formula)
+	const formula = engineOrdinaryFormula(built.formula)
 
 	if (formula === null) return null
 
@@ -311,8 +311,6 @@ const LO_CEILING =
 const LO_FLOOR =
 	"the workbook's ODF FLOOR is LibreOffice's, an error for a negative number without a mode or with a significance of the other sign; Excel's FLOOR.MATH, which the file keeps it as, rounds to the significance's absolute value (support.microsoft.com \"FLOOR.MATH function\": FLOOR.MATH(-8.1,2) is -10)"
 const LO_EMPTY_ARGUMENT = "an argument left empty in a formula is 0, not the default: FLOOR.MATH(7.9,0,5) is 0"
-const LO_ARRAY_ARITHMETIC =
-	"the engine evaluates an ordinary formula without array arithmetic, so LINEST's (LOGEST's) array times {9,1} reads its first value; Excel sums both (support.microsoft.com \"LINEST function\", Example 2: 11000)"
 const LO_RANDOM = "RANDARRAY's numbers are random: the workbook's expected cell holds a check of them, not a value"
 
 // Where LibreOffice answers otherwise than Excel, by case id: the reason.
@@ -539,8 +537,6 @@ const LIBREOFFICE_DEVIATIONS: Readonly<Record<string, string>> = {
 	"addin/fods/convert.fods Sheet2!A149": LO_CONVERT_CASE,
 	"addin/fods/convert.fods Sheet2!A150": LO_CONVERT_CASE,
 	"addin/fods/convert.fods Sheet2!A151": LO_CONVERT_CASE,
-	"array/dubious/fods/linest.fods Sheet2!A17": LO_ARRAY_ARITHMETIC,
-	"array/fods/logest.fods Sheet2!A17": LO_ARRAY_ARITHMETIC,
 	"spreadsheet/fods/error.type.fods Sheet2!A13": 'A9 is #VALUE! here as in LibreOffice, and "ERROR.TYPE function" numbers #VALUE! 3',
 	"spreadsheet/fods/randarray.fods Sheet2!A12": LO_RANDOM,
 	"spreadsheet/fods/randarray.fods Sheet2!A26": LO_RANDOM,

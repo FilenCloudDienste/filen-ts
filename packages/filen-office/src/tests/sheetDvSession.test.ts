@@ -2,11 +2,17 @@ import { describe, expect, it, vi } from "vitest"
 import type { SheetCommandResult } from "../core/sheet/protocol"
 import type { Slicing } from "../core/slicing"
 import { DocumentFormulaHost } from "../core/sheet/cf/host"
-import { SHEET_INVALID_LIMIT, type SheetInvalidCells, type SheetInvalidResume, type SheetValidationRule } from "../core/sheet/dv/xlsx"
+import {
+	ruleForDialog,
+	SHEET_INVALID_LIMIT,
+	type SheetInvalidCells,
+	type SheetInvalidResume,
+	type SheetValidationRule
+} from "../core/sheet/dv/xlsx"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { IMMEDIATE } from "./sheetCfFixtures"
-import { cells, savedBytes } from "./sheetSessionFixtures"
-import { buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
+import { cells, firstTile, savedBytes, tileEntry } from "./sheetSessionFixtures"
+import { STYLES, buildFixture, parts, type Fixture } from "./xlsxWriteFixtures"
 import { budget } from "./timing"
 
 // Data validation in a session: which cells offer a list or show a message, a list's items, an entry checked as
@@ -1508,5 +1514,65 @@ describe("data validation in a session", () => {
 
 		expect(result.ok ? null : result.refusal.reason).toBe("protectedSheet")
 		locked.session.close()
+	})
+})
+
+describe("percent cells and times under a validation", () => {
+	it("offers a percent cell as its percentage, which enters it", async () => {
+		const { session, sheet } = await open({
+			sheets: [
+				{
+					name: "One",
+					body:
+						'<sheetData><row r="1"><c r="A1" s="1"><v>1.2</v></c><c r="C1" s="1"/></row><row r="2"><c r="A2" s="1"><v>1</v></c></row></sheetData>' +
+						'<dataValidations count="1"><dataValidation type="list" showErrorMessage="1" sqref="C1"><formula1>$A$1:$A$2</formula1></dataValidation></dataValidations>'
+				}
+			],
+			// cellXfs 1: "0%" (built-in 9).
+			styles: STYLES.replace(
+				/<cellXfs count="2">(.*?)<\/cellXfs>/u,
+				'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>'
+			)
+		})
+		const items = (await session.query("validation.list", { sheet, row: 0, col: 2 }))?.items ?? []
+
+		expect(items).toEqual([
+			{ text: "120%", input: "120%" },
+			{ text: "100%", input: "100%" }
+		])
+
+		for (const item of items) {
+			expect(await session.query("validation.check", { sheet, row: 0, col: 2, input: item.input })).toBeNull()
+			ok(await session.command({ type: "cells.set", sheet, cells: cells([[0, 2, item.input]]) }))
+			expect(tileEntry(await firstTile(session, sheet), 0, 2)?.text).toBe(item.text)
+		}
+
+		session.close()
+	})
+
+	it("gives a time rule's bounds as times in the 1904 date system, midnight too", () => {
+		const rule = {
+			ranges: [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }],
+			type: "time",
+			operator: "between",
+			formula1: "0",
+			formula2: "0.75",
+			allowBlank: true,
+			hideDropDown: false,
+			showInputMessage: false,
+			showErrorMessage: true,
+			errorStyle: "stop",
+			errorTitle: null,
+			error: null,
+			promptTitle: null,
+			prompt: null,
+			extended: false
+		} as const
+
+		for (const date1904 of [true, false]) {
+			const shown = ruleForDialog(rule, { row: 0, col: 0 }, date1904)
+
+			expect([shown.value1, shown.value2]).toEqual(["00:00", "18:00"])
+		}
 	})
 })

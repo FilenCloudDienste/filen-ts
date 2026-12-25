@@ -625,3 +625,39 @@ describe("the check of an ODS edit", () => {
 		session.close()
 	})
 })
+
+describe("a time cell of an ODS session", () => {
+	const TIME = (value: string, shown: string): string =>
+		`<table:table-row><table:table-cell office:value-type="time" office:time-value="${value}"><text:p>${shown}</text:p></table:table-cell></table:table-row>`
+
+	it("is edited as its time, which keeps its value", async () => {
+		const { session, tile } = await open({ body: table("One", TIME("PT12H30M00S", "12:30:00") + TIME("PT00H00M00S", "00:00:00")) })
+		const before = await tile()
+
+		expect([tileEntry(before, 0, 0)?.text, tileEntry(before, 0, 0)?.input]).toEqual(["12:30:00", "12:30"])
+		expect([tileEntry(before, 1, 0)?.text, tileEntry(before, 1, 0)?.input]).toEqual(["0:00:00", "00:00"])
+
+		await session.command({
+			type: "cells.set",
+			sheet: 0,
+			cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(0), inputs: ["12:30"] }
+		})
+
+		expect(tileEntry(await tile(), 0, 0)?.text).toBe("12:30:00")
+
+		// Replace All works on what a cell is edited as.
+		await session.command({
+			type: "find.replace",
+			scope: { sheet: 0 },
+			text: "30",
+			replacement: "45",
+			matchCase: false,
+			wholeCell: false
+		})
+
+		const after = await tile()
+
+		expect([tileEntry(after, 0, 0)?.text, tileEntry(after, 1, 0)?.text]).toEqual(["12:45:00", "0:00:00"])
+		session.close()
+	})
+})

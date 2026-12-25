@@ -45,7 +45,7 @@ declare module "../protocol" {
 export const xlsxAuditFeature = defineSheetFeature<XlsxDocument>({
 	id: "audit",
 	queries: {
-		"audit.trace": { run: (context, request) => context.doc.traceCell(request, context.slicing, context.signal) },
+		"audit.trace": { run: (context, request) => context.doc.traceCell(request, context.slicing, context.signal, context.engine) },
 		"audit.nextError": {
 			run: async (context, request) => {
 				if (!context.doc.sheets().some(summary => summary.id === request.sheet && summary.kind === "worksheet")) return null
