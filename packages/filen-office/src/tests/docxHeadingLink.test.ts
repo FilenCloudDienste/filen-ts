@@ -129,6 +129,64 @@ describe("link.set to a heading", () => {
 		expect(session.state.doc.child(0).textContent).toBe("See ")
 	})
 
+	it("puts a link's new text and heading on that text alone, however short the old one was", async () => {
+		for (const old of ["1", "12", "123"]) {
+			for (const after of [
+				`<w:r><w:t xml:space="preserve"> and then more text</w:t></w:r></w:p>${p("last p")}`,
+				`</w:p>${p("last p")}`,
+				"</w:p>"
+			]) {
+				const opened = await open(
+					spec(
+						`${HEADING}<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:hyperlink w:anchor="Old"><w:r><w:t>${old}</w:t></w:r></w:hyperlink>${after}`
+					)
+				)
+				const editor = opened.editor
+				const session = editor.session
+
+				caret(editor, find(session.state.doc, "See ") + 4)
+
+				const command = parseDocxEditorCommand({ type: "link.set", heading: 0, text: "chapter" })
+
+				expect(command !== undefined && editor.execute(command)).toBe(true)
+
+				const [bookmark] = sessionBookmarks(session).list
+				const links: string[] = []
+
+				session.state.doc.descendants(node => {
+					const anchor = node.marks.find(mark => mark.type === marks.link)?.attrs["anchor"] as string | undefined
+
+					if (anchor !== undefined) links.push(`${node.text ?? ""}:${anchor}`)
+				})
+				expect(links).toEqual([`chapter:${bookmark?.name ?? ""}`])
+			}
+		}
+	})
+
+	it("links a heading's own link to that heading with another text, through its new bookmark", async () => {
+		const opened = await open(
+			spec(
+				'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:hyperlink w:anchor="Old"><w:r><w:t>Results</w:t></w:r></w:hyperlink></w:p>'
+			)
+		)
+		const editor = opened.editor
+		const session = editor.session
+
+		for (const text of ["Results", "Findings"]) {
+			caret(editor, find(session.state.doc, "s"))
+
+			const command = parseDocxEditorCommand({ type: "link.set", heading: 0, text })
+
+			expect(command !== undefined && editor.execute(command)).toBe(true)
+
+			const [bookmark] = sessionBookmarks(session).list
+
+			expect(session.state.doc.textContent).toBe(text)
+			expect(linkAnchor(session.state.doc, find(session.state.doc, text))).toBe(bookmark?.name)
+			expect(session.state.doc.textBetween(bookmark?.from ?? 0, bookmark?.to ?? 0)).toBe(text)
+		}
+	})
+
 	it("reuses the heading's own _Toc bookmark", async () => {
 		const opened = await open(
 			spec(

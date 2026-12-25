@@ -553,7 +553,12 @@ export class MacroDocxBridge {
 		const steps = tr.steps.length
 		const before = doc.content.size
 
-		applySegments(tr, { from: a, to: b }, segments, this.session)
+		applySegments(
+			tr,
+			{ from: a, to: b },
+			segments.map(content => ({ content })),
+			this.session
+		)
 		this.mapOpen(steps)
 		this.patch(i, j, segments.length, tr.doc.content.size - before, text.length - (to - from))
 

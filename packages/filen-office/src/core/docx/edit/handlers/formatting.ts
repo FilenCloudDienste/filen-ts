@@ -867,7 +867,7 @@ function moveTarget(state: EditorState, direction: 1 | -1): { readonly range: No
 const MOVE_CONTAINERS: ReadonlySet<unknown> = new Set([nodes.doc, nodes.table_cell, nodes.sdt])
 
 // A paragraph whose mark holds a section break (from the file, or one a command made), or a control holding one.
-function holdsSectionBreak(node: Node): boolean {
+export function holdsSectionBreak(node: Node): boolean {
 	if (node.type === nodes.paragraph)
 		return (node.attrs["sectPr"] as number) !== NO_SOURCE || marks.section_change.isInSet(node.marks) !== undefined
 	if (node.type !== nodes.sdt) return false
@@ -1281,11 +1281,13 @@ function flow(context: StoryCommandContext, command: Cmd<"paragraph.flow">): Tra
 		const source = formats.sourceProps(at.node)
 		const inherited = formats.paragraphWith(at.node, cleared).props
 		const attrs: Record<string, unknown> = {}
+		// An OpenDocument table has no style giving its paragraphs properties.
+		const styled = at.cell && context.context.format !== "odt"
 
-		for (const flag of flags) attrs[flag] = ownValue(command[flag] === true, source[flag], inherited[flag], at.cell)
+		for (const flag of flags) attrs[flag] = ownValue(command[flag] === true, source[flag], inherited[flag], styled)
 
 		// The resolver gives body text (9) as no level.
-		if (level !== undefined) attrs["outlineLevel"] = ownValue(level, source.outlineLevel, inherited.outlineLevel ?? 9, at.cell)
+		if (level !== undefined) attrs["outlineLevel"] = ownValue(level, source.outlineLevel, inherited.outlineLevel ?? 9, styled)
 
 		changes.set(at.node, at.pos, attrs)
 	}

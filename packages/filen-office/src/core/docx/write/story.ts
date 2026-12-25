@@ -3,7 +3,7 @@ import type { BytePieces } from "../../opc/index"
 import type { SliceClock } from "../../slicing"
 import type { DocxEditContext } from "../edit/context"
 import type { StoryDoc } from "../edit/build"
-import { NO_SOURCE, docxSchema, type MarkerList } from "../edit/schema"
+import { NO_MARKERS, NO_SOURCE, docxSchema, type MarkerList } from "../edit/schema"
 import type { StoryPart } from "../model/index"
 import { finalSectionEdit } from "../stories/sections"
 import { closeTag, copyNode, Names, openTag, Out, spliceChildren } from "./markup"
@@ -702,7 +702,9 @@ export class StoryWriting {
 				original.childCount === node.childCount &&
 				original.content.content.every(
 					(child, index) =>
-						src(child) === src(node.child(index)) && this.canCopy(node.child(index), cell || node.type === nodes.table_cell)
+						src(child) === src(node.child(index)) &&
+						sameMarkersBefore(child, node.child(index)) &&
+						this.canCopy(node.child(index), cell || node.type === nodes.table_cell)
 				)
 		}
 
@@ -1009,6 +1011,14 @@ export class StoryWriting {
 		if (original !== undefined && names.some(name => original.attrs[name] !== node.attrs[name]))
 			throw new DocxWriteError("unsupported", message)
 	}
+}
+
+// Whether the range markers before a container's child are still the source's: the container's bytes hold them.
+function sameMarkersBefore(original: Node, node: Node): boolean {
+	const was = (original.attrs["before"] as MarkerList | undefined) ?? NO_MARKERS
+	const now = (node.attrs["before"] as MarkerList | undefined) ?? NO_MARKERS
+
+	return was === now || (was.length === now.length && was.every((marker, k) => marker.src === now[k]?.src))
 }
 
 function sameParagraph(original: Node | undefined, node: Node): boolean {

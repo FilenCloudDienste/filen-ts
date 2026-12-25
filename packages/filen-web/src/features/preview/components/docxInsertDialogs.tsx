@@ -17,6 +17,7 @@ import {
 	type DocxNoteRestart
 } from "@filen/office/core/docx/edit"
 import {
+	commandHeldOf,
 	currentNoteOptions,
 	docxBookmarks,
 	docxOutline,
@@ -447,7 +448,8 @@ function LinkDialog({ editor, snapshot, enabled, run, close }: DialogProps) {
 
 		return { headings, bookmarks: [...bookmarks, own], initial: own.value }
 	})
-	const [showText] = useState(() => link !== null || editor.selection().empty)
+	// A link holding more than text (a picture, tab, break or field, each U+FFFC in its text) keeps its content.
+	const [showText] = useState(() => (link === null ? editor.selection().empty : !link.text.includes("\ufffc")))
 	const [kind, setKind] = useState(link?.target === null && linkAnchor !== null ? "place" : "web")
 	const [text, setText] = useState(link?.text ?? "")
 	const [address, setAddress] = useState(link?.target ?? "")
@@ -729,6 +731,7 @@ function DateDialog({ editor, enabled, run, close }: DialogProps) {
 	const labelId = useId()
 	const fieldId = useId()
 	const valid = enabled("insert.date")
+	const offersField = commandHeldOf(editor, { type: "insert.date", format, field: true })
 
 	return (
 		<FormDialog
@@ -778,14 +781,16 @@ function DateDialog({ editor, enabled, run, close }: DialogProps) {
 					</Label>
 				))}
 			</RadioGroup>
-			<Field orientation="horizontal">
-				<FieldLabel htmlFor={fieldId}>{t("previewDocxDateUpdateAutomatically")}</FieldLabel>
-				<Switch
-					id={fieldId}
-					checked={field}
-					onCheckedChange={setField}
-				/>
-			</Field>
+			{offersField ? (
+				<Field orientation="horizontal">
+					<FieldLabel htmlFor={fieldId}>{t("previewDocxDateUpdateAutomatically")}</FieldLabel>
+					<Switch
+						id={fieldId}
+						checked={field}
+						onCheckedChange={setField}
+					/>
+				</Field>
+			) : null}
 		</FormDialog>
 	)
 }
@@ -924,6 +929,10 @@ function BookmarkDialog({
 		listener => editor.body.session.subscribe(listener),
 		() => docxBookmarks(editor)
 	)
+	// Of the story being edited as well: a text box's bookmarks change in its own story.
+	const subscribeStory = (listener: () => void): (() => void) => editor.session.subscribe(listener)
+	const deletable = useSyncExternalStore(subscribeStory, () => selected !== null && canDeleteBookmark(editor, selected))
+	const renamable = useSyncExternalStore(subscribeStory, () => selected !== null && canRenameBookmark(editor, selected))
 	const nameRef = useRef<HTMLInputElement | null>(null)
 	const id = useId()
 
@@ -941,9 +950,6 @@ function BookmarkDialog({
 		}
 	}
 	const selectedBookmark = list.find(bookmark => bookmark.name === selected)
-	// The list is the body's; the commands change the bookmarks of the story being edited.
-	const inBody = editor.activeStory === editor.body.session.story.story.index
-	const changeable = inBody ? selectedBookmark : undefined
 	const canAdd = validName && !taken && enabled("bookmark.add")
 
 	return (
@@ -1008,7 +1014,7 @@ function BookmarkDialog({
 								return
 							}
 
-							if (!inBody) {
+							if (editor.activeStory !== editor.body.session.story.story.index) {
 								editor.exitStory()
 							}
 
@@ -1023,7 +1029,7 @@ function BookmarkDialog({
 					<Button
 						type="button"
 						variant="outline"
-						disabled={changeable === undefined || !canDeleteBookmark(changeable) || !enabled("bookmark.delete")}
+						disabled={selectedBookmark === undefined || !deletable || !enabled("bookmark.delete")}
 						onClick={() => {
 							change({ type: "bookmark.delete", name: selected })
 						}}
@@ -1033,9 +1039,7 @@ function BookmarkDialog({
 					<Button
 						type="button"
 						variant="outline"
-						disabled={
-							changeable === undefined || !canRenameBookmark(changeable) || !validName || taken || !enabled("bookmark.rename")
-						}
+						disabled={selectedBookmark === undefined || !renamable || !validName || taken || !enabled("bookmark.rename")}
 						onClick={() => {
 							change({ type: "bookmark.rename", name: selected, to: trimmed })
 						}}

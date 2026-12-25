@@ -10,8 +10,8 @@ import {
 	type DocxTabLeader,
 	type DocxTabStop
 } from "../commands/formatting"
-import { caretMarks, type FormatResolver, type RunValues } from "../formats"
-import { docxSchema, inlineLevel } from "../schema"
+import { caretMarks, takesFormatting, type FormatResolver, type RunValues } from "../formats"
+import { ZERO_WIDTH_ATOMS, docxSchema } from "../schema"
 import type { SnapshotInput } from "./index"
 
 // Formatting values of the selection (font, size, colours, spacing, indents): one value, "mixed" when the
@@ -343,7 +343,7 @@ function addBlock(state: ProviderState, tally: Tally, node: Node, sign: number):
 	if (node.type === nodes.paragraph) {
 		addParagraph(state, tally, node, sign)
 		node.forEach(child => {
-			if (inlineLevel(child) === "run") addInline(state, tally, node, child, child.nodeSize, sign)
+			if (takesFormatting(child)) addInline(state, tally, node, child, child.nodeSize, sign)
 		})
 
 		return
@@ -399,7 +399,7 @@ function addRange(state: ProviderState, tally: Tally, doc: Node, from: number, t
 			return node.type !== nodes.locked_block
 		}
 
-		if (parent !== null && parent.type === nodes.paragraph && inlineLevel(node) === "run") {
+		if (parent !== null && parent.type === nodes.paragraph && takesFormatting(node)) {
 			const size = Math.min(to, pos + node.nodeSize) - Math.max(from, pos)
 
 			if (size > 0) addInline(state, tally, parent, node, size, sign)
@@ -650,6 +650,26 @@ export function selectedLink(editor: EditorState): { link: Mark; from: number; t
 	return extent.to >= selection.to ? { link, ...extent } : undefined
 }
 
+const OBJECT_TEXT = "\ufffc"
+
+// The text [from, to) shows as a link's: an object, tab or break in it as U+FFFC.
+export function linkText(doc: Node, from: number, to: number): string {
+	return doc.textBetween(from, to, undefined, leaf => (ZERO_WIDTH_ATOMS.has(leaf.type) ? "" : OBJECT_TEXT))
+}
+
+// Whether [from, to) holds only text (and zero-width content), so another text can take its place.
+export function holdsOnlyText(doc: Node, from: number, to: number): boolean {
+	let only = true
+
+	doc.nodesBetween(from, to, node => {
+		if (node.isLeaf && !node.isText && !ZERO_WIDTH_ATOMS.has(node.type)) only = false
+
+		return only
+	})
+
+	return only
+}
+
 export function linkOf(input: SnapshotInput): DocxLinkContext | null {
 	const state = stateOf(input)
 	const editor = input.state
@@ -665,7 +685,7 @@ export function linkOf(input: SnapshotInput): DocxLinkContext | null {
 		const next: DocxLinkContext = {
 			target: (found.link.attrs["target"] as string | null) ?? null,
 			anchor: (found.link.attrs["anchor"] as string | null) ?? null,
-			text: editor.doc.textBetween(found.from, found.to, undefined, "\ufffc")
+			text: linkText(editor.doc, found.from, found.to)
 		}
 		const previous = cached?.link ?? null
 

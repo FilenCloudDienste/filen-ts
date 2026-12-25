@@ -1,7 +1,17 @@
 import { closeHistory } from "prosemirror-history"
 import { Fragment, Slice, type Node } from "prosemirror-model"
 import { NodeSelection, type EditorState, type Transaction } from "prosemirror-state"
-import { addBookmark, bookmarkIndex, canAddBookmark, deleteBookmark, renameBookmark } from "../../fields/bookmarks"
+import {
+	addBookmark,
+	bookmarkIndex,
+	canDeleteBookmark as deletable,
+	canRenameBookmark as renamable,
+	canAddBookmark,
+	deleteBookmark,
+	renameBookmark,
+	sessionBookmarks,
+	type DocxBookmark
+} from "../../fields/bookmarks"
 import {
 	FieldEvaluation,
 	fieldNeeds,
@@ -41,6 +51,7 @@ import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "
 import { NO_MARKERS, NO_SOURCE, docxSchema } from "../schema"
 import type { DocxEditorSession } from "../session"
 import { fieldCodeType, TIME_24_FIELD_CODE } from "../commands/fields"
+import { commandAllowed } from "../protection"
 import { selectionLanguage } from "./forms"
 import { INDEX_FIELD_CODE } from "../../fields/indexes"
 import { documentSources, loadedSources, type BibliographySources } from "../../fields/bibliography"
@@ -68,6 +79,38 @@ export interface Joined {
 
 function writable(context: DocumentCommandContext): boolean {
 	return !context.editor.body.session.readOnly && !context.session.readOnly
+}
+
+// Deleting and renaming go to the body's bookmarks first (those a host lists), whichever story is edited.
+function bookmarksWritable(context: DocumentCommandContext, type: "bookmark.delete" | "bookmark.rename"): boolean {
+	const body = context.editor.body.session
+
+	return writable(context) && (context.session === body || commandAllowed(body, type))
+}
+
+// The story whose bookmark `name` a change goes to: the body's, else the edited one's (a text box's are also in the
+// body, inside bytes it cannot change). Undefined when neither can be changed.
+function bookmarkSession(
+	editor: PagedEditor,
+	name: string,
+	changeable: (bookmark: DocxBookmark) => boolean
+): DocxEditorSession | undefined {
+	return [editor.body.session, editor.session].find(session => {
+		const bookmark = sessionBookmarks(session).byName.get(name.toLowerCase())
+
+		return bookmark !== undefined && changeable(bookmark)
+	})
+}
+
+// Whether bookmark.delete can delete the bookmark `name` with the story being edited as it is (a host lists the
+// body's, some of which cannot be).
+export function canDeleteBookmark(editor: PagedEditor, name: string): boolean {
+	return bookmarkSession(editor, name, deletable) !== undefined
+}
+
+// Whether bookmark.rename can rename it.
+export function canRenameBookmark(editor: PagedEditor, name: string): boolean {
+	return bookmarkSession(editor, name, renamable) !== undefined
 }
 
 function inParagraph(state: EditorState): boolean {
@@ -297,6 +340,8 @@ async function refreshToc(
 	if (listed !== undefined)
 		renumberToc(
 			tr,
+			session,
+			listed.options,
 			region,
 			listed.entries,
 			readPages(host, () => tocEntries(host, session, listed.options, region.from, region.to))
@@ -846,12 +891,20 @@ const document: DocumentHandlers = {
 		run: (context, command) => addBookmark(context.session, context.editor.sessions, command.name)
 	},
 	"bookmark.delete": {
-		enabled: writable,
-		run: (context, command) => deleteBookmark(context.session, command.name)
+		enabled: context => bookmarksWritable(context, "bookmark.delete"),
+		run: (context, command) => {
+			const session = bookmarkSession(context.editor, command.name, deletable)
+
+			return session !== undefined && deleteBookmark(session, command.name)
+		}
 	},
 	"bookmark.rename": {
-		enabled: writable,
-		run: (context, command) => renameBookmark(context.session, context.editor.sessions, command.name, command.to)
+		enabled: context => bookmarksWritable(context, "bookmark.rename"),
+		run: (context, command) => {
+			const session = bookmarkSession(context.editor, command.name, renamable)
+
+			return session !== undefined && renameBookmark(session, context.editor.sessions, command.name, command.to)
+		}
 	}
 }
 

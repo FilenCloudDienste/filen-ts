@@ -1,5 +1,5 @@
 import type { Node } from "prosemirror-model"
-import { AllSelection, TextSelection } from "prosemirror-state"
+import { AllSelection, NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
 import {
@@ -611,6 +611,28 @@ describe("selection values", () => {
 		expect(values(session).size).toBe(40)
 	})
 
+	it("counts a field with the text around it", async () => {
+		const doc = await open(
+			'<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>' +
+				'<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>' +
+				'<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>1</w:t></w:r><w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:fldChar w:fldCharType="end"/></w:r></w:p>'
+		)
+		const session = doc.session
+
+		select(session, 6, 7)
+		expect(values(session).size).toBe(40)
+		run(session, { type: "font.size", halfPoints: 80 })
+		run(session, { type: "format.superscript" })
+		expect(values(session)).toMatchObject({ size: 80, vertAlign: "superscript" })
+		session.dispatch(session.state.tr.setSelection(NodeSelection.create(session.state.doc, 6)))
+		expect(values(session)).toMatchObject({ size: 80, vertAlign: "superscript" })
+		// Whole paragraphs count as ranges of them do.
+		select(session, 1, 7)
+		expect(values(session).size).toBe("mixed")
+		session.dispatch(session.state.tr.setSelection(new AllSelection(session.state.doc)))
+		expect(values(session).size).toBe("mixed")
+	})
+
 	it("updates a growing selection by its difference to what a fresh count gives", async () => {
 		const doc = await open(
 			p("Hello world") + '<w:p><w:r><w:rPr><w:sz w:val="40"/><w:color w:val="FF0000"/></w:rPr><w:t>Big</w:t></w:r></w:p>' + p("End")
@@ -711,6 +733,206 @@ describe("links and insertions", () => {
 		expect(xml).not.toContain("rIdL")
 	})
 
+	const PICTURE =
+		'<w:drawing><wp:inline><wp:extent cx="952500" cy="476250"/><wp:docPr id="1" name="d"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">' +
+		'<pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="p"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>' +
+		'<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"/></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>'
+
+	// A paragraph's one link with `content` inside, the caret in it (or its first object selected).
+	async function linked(content: string, comments?: string): Promise<Doc> {
+		const doc = await open(
+			`<w:p>${'<w:r><w:t xml:space="preserve">See </w:t></w:r>'}<w:hyperlink r:id="rIdL">${content}</w:hyperlink></w:p>`,
+			{
+				parts: [
+					{ name: "word/media/image1.png", data: new Uint8Array([137, 80, 78, 71, 1, 2, 3]) },
+					...(comments === undefined
+						? []
+						: [
+								{
+									name: "word/comments.xml",
+									contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
+									data: comments
+								}
+							])
+				],
+				relationships: [
+					{ id: "rIdL", type: "hyperlink", target: "https://example.com/", external: true },
+					{ id: "rIdImg", type: "image", target: "media/image1.png" },
+					...(comments === undefined ? [] : [{ id: "rIdC", type: "comments", target: "comments.xml" }])
+				]
+			}
+		)
+
+		select(doc.session, 5, 6)
+
+		return doc
+	}
+
+	function linkTargets(session: DocxEditorSession): unknown[] {
+		const targets = new Set<unknown>()
+
+		session.state.doc.descendants(node => {
+			const link = markOf(node, "link")
+
+			if (link !== undefined) targets.add(link["target"])
+		})
+
+		return [...targets]
+	}
+
+	it("keeps the picture, tab, break, hyphen or field in a link whose target changes, whatever text comes with it", async () => {
+		const field =
+			'<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF a </w:instrText></w:r>' +
+			'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>12</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+
+		for (const [content, kept, shown] of [
+			[`<w:r>${PICTURE}</w:r>`, ["<w:drawing>"], "\ufffc"],
+			[`<w:r><w:t>Chapter</w:t></w:r><w:r><w:tab/></w:r>${field}`, ["<w:tab/>", "PAGEREF a"], "Chapter\ufffc\ufffc"],
+			["<w:r><w:t>one</w:t><w:br/><w:t>two</w:t></w:r>", ["<w:br/>"], "one\ufffctwo"],
+			["<w:r><w:t>one</w:t><w:noBreakHyphen/><w:t>two</w:t></w:r>", ["<w:noBreakHyphen/>"], "one\ufffctwo"]
+		] as const) {
+			for (const text of [shown, "Other"]) {
+				const doc = await linked(content)
+				const session = doc.session
+				const content0 = session.state.doc.textContent
+				const size = session.state.doc.content.size
+
+				expect(session.snapshot().context.link?.text).toBe(shown)
+				expect(run(session, { type: "link.set", target: "https://filen.io/", text })).toBe(true)
+				expect(session.state.doc.textContent).toBe(content0)
+				expect(session.state.doc.content.size).toBe(size)
+				expect(linkTargets(session)).toEqual(["https://filen.io/"])
+
+				const xml = body(await saved(doc))
+
+				for (const part of kept) expect(xml).toContain(part)
+
+				expect(xml).not.toContain("\ufffc")
+				expect(xml).not.toContain("rIdL")
+			}
+
+			// The same target and text: the link stays the file's element.
+			const doc = await linked(content)
+			const before = doc.session.state.doc
+
+			expect(run(doc.session, { type: "link.set", target: "https://example.com/", text: shown })).toBe(true)
+			expect(doc.session.state.doc).toBe(before)
+		}
+	})
+
+	it("reads a link's text without its proofing marks, page break marks and bookmarks, and keeps the bookmarks when it changes", async () => {
+		const content =
+			'<w:proofErr w:type="spellStart"/><w:r><w:t>Chap</w:t></w:r><w:bookmarkStart w:id="4" w:name="Inside"/><w:r><w:lastRenderedPageBreak/><w:t>ter</w:t></w:r>' +
+			'<w:bookmarkEnd w:id="4"/><w:proofErr w:type="spellEnd"/><w:r><w:t xml:space="preserve"> one</w:t></w:r>'
+
+		for (const tracking of [false, true]) {
+			const doc = await linked(content)
+			const session = doc.session
+
+			doc.context.identity.author = "Ann Lee"
+			doc.context.review.tracking = tracking
+			select(session, 6, 8)
+			expect(session.snapshot().context.link?.text).toBe("Chapter one")
+
+			const size = session.state.doc.content.size
+
+			expect(run(session, { type: "link.set", target: "https://filen.io/", text: "Chapter one" })).toBe(true)
+			expect(session.state.doc.content.size).toBe(size)
+			expect(run(session, { type: "link.set", target: "https://filen.io/", text: "Part two" })).toBe(true)
+
+			const xml = body(await saved(doc))
+
+			expect(xml).toContain("Part two")
+			expect(xml.match(/<w:bookmarkStart [^>]*w:name="Inside"/gu)).toHaveLength(1)
+			expect(xml.match(/<w:bookmarkEnd /gu)).toHaveLength(1)
+			expect(xml.indexOf("<w:bookmarkStart")).toBeLessThan(xml.indexOf("<w:bookmarkEnd"))
+
+			if (!tracking) expect(session.state.doc.textContent).toBe("See Part two")
+		}
+	})
+
+	it("keeps a bookmark around a link's new text when a proofing mark leads the link", async () => {
+		const bookmark = '<w:bookmarkStart w:id="4" w:name="Whole"/>'
+		const proof = '<w:proofErr w:type="spellStart"/>'
+
+		for (const lead of [`${proof}${bookmark}`, `${bookmark}${proof}`]) {
+			for (const tracking of [false, true]) {
+				const doc = await linked(`${lead}<w:r><w:t>Chapter</w:t></w:r><w:bookmarkEnd w:id="4"/><w:proofErr w:type="spellEnd"/>`)
+
+				doc.context.identity.author = "Ann Lee"
+				doc.context.review.tracking = tracking
+				select(doc.session, 9)
+				expect(run(doc.session, { type: "link.set", target: "https://filen.io/", text: "Part" })).toBe(true)
+
+				const xml = body(await saved(doc))
+
+				expect(xml.slice(xml.indexOf("<w:bookmarkStart"), xml.indexOf("<w:bookmarkEnd"))).toContain("<w:t>Part</w:t>")
+				expect(xml.match(/<w:bookmarkStart /gu)).toHaveLength(1)
+				expect(linkTargets(doc.session)).toEqual(["https://filen.io/"])
+			}
+		}
+	})
+
+	it("writes a link's new text as live text where part of it is a tracked deletion", async () => {
+		const deleted = '<w:del w:id="8" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>old</w:delText></w:r></w:del>'
+		const inserted = '<w:ins w:id="9" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:t>new</w:t></w:r></w:ins>'
+
+		for (const content of [deleted + inserted, inserted + deleted, deleted]) {
+			const doc = await linked(content)
+
+			select(doc.session, 6)
+			expect(run(doc.session, { type: "link.set", target: "https://filen.io/", text: "fresh" })).toBe(true)
+
+			const xml = body(await saved(doc))
+
+			expect(xml).toContain("<w:t>fresh</w:t>")
+			expect(xml).not.toContain("delText")
+			expect(xml.includes("<w:ins ")).toBe(content.includes("<w:ins "))
+		}
+	})
+
+	it("changes the text of a link with a comment on a part of it, and keeps the comment", async () => {
+		const start = '<w:commentRangeStart w:id="0"/>'
+		const end =
+			'<w:commentRangeEnd w:id="0"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="0"/></w:r>'
+		const comments =
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+			'<w:comment w:id="0" w:author="Ann Lee"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment></w:comments>'
+
+		for (const [content, tracking] of [
+			[`${start}<w:r><w:t>click</w:t></w:r>${end}<w:r><w:t xml:space="preserve"> here</w:t></w:r>`, false],
+			[`${start}<w:r><w:t>click</w:t></w:r>${end}<w:r><w:t xml:space="preserve"> here</w:t></w:r>`, true],
+			// The reference leads the link: the text does not take its style.
+			[`${start}${end}<w:r><w:t>click here</w:t></w:r>`, false]
+		] as const) {
+			const doc = await linked(content, comments)
+			const session = doc.session
+
+			doc.context.identity.author = "Ann Lee"
+			doc.context.review.tracking = tracking
+			select(session, session.state.doc.content.size - 3)
+			expect(session.snapshot().context.link?.text).toBe("click here")
+			expect(run(session, { type: "link.set", target: "https://filen.io/", text: "click there" })).toBe(true)
+
+			let style: unknown
+
+			session.state.doc.descendants(node => {
+				if (node.text === "click there") style = markOf(node, "char_style")?.["styleId"] ?? null
+			})
+
+			expect(style).toBeNull()
+
+			const xml = body(await saved(doc))
+
+			expect(xml).toContain("click there")
+
+			for (const part of ["<w:commentRangeStart ", "<w:commentRangeEnd ", "<w:commentReference "])
+				expect(xml.split(part)).toHaveLength(2)
+
+			if (!tracking) expect(session.state.doc.textContent).toBe("See click there")
+		}
+	})
+
 	it("inserts a page break that starts a new paragraph, only in the body outside tables", async () => {
 		const doc = await open(p("Before after"))
 		const session = doc.session
@@ -760,6 +982,89 @@ describe("links and insertions", () => {
 		run(session, { type: "insert.horizontalLine" })
 		expect(session.state.doc.child(3).attrs["borders"]).toMatchObject({ bottom: { style: "single" } })
 		expect(body(await saved(doc))).toContain('<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr>')
+	})
+
+	it("inserts a horizontal line inside the section its paragraph ends", async () => {
+		const sectPr = '<w:sectPr><w:pgSz w:w="8000" w:h="9000"/></w:sectPr>'
+
+		for (const [text, tracking] of [
+			["Last", false],
+			["", false],
+			["Last", true],
+			["", true]
+		] as const) {
+			const doc = await open(
+				p(
+					text,
+					`<w:keepNext/><w:pBdr><w:top w:val="double" w:sz="4" w:space="1" w:color="auto"/></w:pBdr><w:jc w:val="center"/>${sectPr}`
+				) + p("Next")
+			)
+			const session = doc.session
+
+			doc.context.identity.author = "Ann Lee"
+			doc.context.review.tracking = tracking
+			// The line goes after the whole paragraph, wherever the caret is in it.
+			select(session, text === "" ? 1 : 3)
+			expect(run(session, { type: "insert.horizontalLine" })).toBe(true)
+
+			const lines = text === "" ? ["", "", "Next"] : ["Last", "", "", "Next"]
+			const line = lines.length - 3
+			const nodes = lines.map((_, index) => session.state.doc.child(index))
+
+			expect(nodes.map(node => node.textContent)).toEqual(lines)
+			expect(session.state.doc.childCount).toBe(lines.length)
+			expect(nodes.map(node => (node.attrs["sectPr"] as number) >= 0)).toEqual(lines.map((_, index) => index === line + 1))
+			expect(nodes[line]?.attrs["borders"]).toEqual({ bottom: { style: "single", size: 6, space: 1, val: "auto" } })
+			expect(nodes[line + 1]?.attrs).toMatchObject({ borders: null, align: null, keepNext: null })
+			expect(session.state.selection.$from.parent).toBe(nodes[line + 1])
+
+			if (text !== "") {
+				expect(nodes[0]?.attrs).toMatchObject({ align: "center", keepNext: true })
+				expect(nodes[line]?.attrs).toMatchObject({ align: null, keepNext: null })
+			}
+
+			const xml = body(await saved(doc))
+
+			expect(xml.match(/<w:sectPr>/gu)).toHaveLength(1)
+			expect(xml.indexOf('<w:bottom w:val="single"')).toBeGreaterThan(-1)
+			expect(xml.indexOf('<w:bottom w:val="single"')).toBeLessThan(xml.indexOf('<w:pgSz w:w="8000"'))
+			expect(xml.indexOf('<w:pgSz w:w="8000"')).toBeLessThan(xml.indexOf(">Next<"))
+			expect(session.execute({ type: "history.undo" })).toBe(true)
+			expect(session.state.doc.childCount).toBe(2)
+			expect(session.state.doc.child(0).attrs).toMatchObject({ align: "center", keepNext: true })
+		}
+	})
+
+	it("keeps a section break a command made below a horizontal line inserted in its paragraph", async () => {
+		const opened = await pagedEditor(buildDocx(spec(p("First") + p("Second"))))
+		const editor = opened.editor
+
+		await settleAll(editor)
+		select(editor.session, 4)
+		expect(await editor.execute({ type: "insert.sectionBreak", kind: "nextPage" })).toBe(true)
+
+		const session = editor.session
+		const count = session.state.doc.childCount
+
+		select(session, 2)
+		expect(editor.execute({ type: "insert.horizontalLine" })).toBe(true)
+		expect(session.state.doc.childCount).toBe(count + 2)
+
+		const breaks = Array.from(
+			{ length: count + 2 },
+			(_, index) => markOf(session.state.doc.child(index), "section_change") !== undefined
+		)
+
+		expect(breaks.indexOf(true)).toBe(2)
+		expect(breaks.lastIndexOf(true)).toBe(2)
+
+		const result = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+		if (result.bytes === undefined) throw new Error("No bytes")
+
+		const xml = body(decoder.decode(await (await OpcPackage.open(bytesSource(result.bytes))).read("word/document.xml")))
+
+		expect(xml.indexOf('<w:bottom w:val="single"')).toBeLessThan(xml.indexOf("<w:sectPr"))
 	})
 
 	it("inserts line breaks and symbols, with Word's hyphens as their own elements", async () => {

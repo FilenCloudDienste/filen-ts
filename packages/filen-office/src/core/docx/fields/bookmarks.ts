@@ -3,10 +3,11 @@ import { TextSelection, type Transaction } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
 import { ANY_BOOKMARK_NAME } from "../edit/commands/fields"
 import { markInternal } from "../edit/invariants/index"
-import { NO_SOURCE, docxSchema, type MarkerAttrs, type MarkerList } from "../edit/schema"
+import { NO_SOURCE, docxSchema, markerKey, type MarkerAttrs, type MarkerKind, type MarkerList } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import { Item, type StoryPart } from "../model/index"
 import { Ns } from "../model/namespaces"
+import { holderOf, removeMarkers } from "../review/markerHolders"
 
 // Bookmarks of a story as its editing document holds them, found by one walk per document state (a command
 // reads them, never a keystroke), and the commands that add, rename and delete them. A bookmark is a pair of
@@ -19,9 +20,10 @@ const nodes = docxSchema.nodes
 // Word's limit on a bookmark name (ECMA-376 Part 1 §17.13.6.2: ST_String; Word refuses longer names).
 export const MAX_BOOKMARK_NAME = 40
 
-// Where a range marker sits: an inline marker node (`inline`, the commands may move, rename or delete it), or
-// inside bytes kept as they are (an atom, a locked block) or a block's marker list (`kept`).
-export type BookmarkPlace = "inline" | "kept"
+// Where a range marker sits: an inline marker node (`inline`: the commands may move, rename or delete it), a
+// block's or the story's marker list (`listed`: they may move or delete it), or inside bytes kept as they are (an
+// atom, a locked block: `kept`).
+export type BookmarkPlace = "inline" | "listed" | "kept"
 
 export interface DocxBookmark {
 	readonly name: string
@@ -74,7 +76,7 @@ export function validBookmarkId(id: string | null): id is string {
 }
 
 // A source bookmark start's w:name.
-function sourceName(part: StoryPart, item: number): string | undefined {
+export function sourceName(part: StoryPart, item: number): string | undefined {
 	return item >= 0 && item < part.count && part.kinds[item] === Item.BookmarkStart
 		? part.reader.attr(part.node(item), Ns.W, "name")
 		: undefined
@@ -125,15 +127,15 @@ export function bookmarkIndex(doc: Node, part: StoryPart): BookmarkIndex {
 			found.endItem = marker.src
 		}
 	}
-	const list = (markers: unknown, pos: number, after: number): void => {
+	const list = (markers: unknown, pos: number, place: BookmarkPlace): void => {
 		if (!Array.isArray(markers)) return
 
-		for (const marker of markers as MarkerList) add(marker, null, pos, after, "kept")
+		for (const marker of markers as MarkerList) add(marker, null, pos, pos, place)
 	}
 
-	list(doc.attrs["end"], doc.content.size, doc.content.size)
+	list(doc.attrs["end"], doc.content.size, "listed")
 	doc.descendants((node, pos) => {
-		list(node.attrs["before"], pos, pos)
+		list(node.attrs["before"], pos, "listed")
 
 		if (node.type === nodes.marker) {
 			add(node.attrs as MarkerAttrs, node.attrs["name"] as string | null, pos, pos + 1, "inline")
@@ -141,11 +143,11 @@ export function bookmarkIndex(doc: Node, part: StoryPart): BookmarkIndex {
 			return false
 		}
 
-		list(node.attrs["markers"], pos, pos)
+		list(node.attrs["markers"], pos, "kept")
 
 		if (node.isLeaf) return false
 
-		list(node.attrs["end"], pos + node.nodeSize - 1, pos + node.nodeSize - 1)
+		list(node.attrs["end"], pos + node.nodeSize - 1, "listed")
 
 		return true
 	})
@@ -305,16 +307,23 @@ export function canAddBookmark(session: DocxEditorSession): boolean {
 	return !session.readOnly && inlineRange(session) !== undefined
 }
 
-// Removes a bookmark's inline markers (both must be inline).
-function removeMarkers(tr: Transaction, bookmark: DocxBookmark): void {
-	const positions = [bookmark.startPos, bookmark.endPos].filter(pos => pos >= 0).sort((a, b) => b - a)
+// Removes a bookmark's markers (see canDeleteBookmark).
+function removeBookmark(tr: Transaction, bookmark: DocxBookmark): void {
+	const doc = tr.doc
+	const holder = (pos: number, kind: MarkerKind): Parameters<typeof removeMarkers>[1][number] => ({
+		holder: holderOf(doc, pos, kind, bookmark.id),
+		key: markerKey({ src: NO_SOURCE, kind, id: bookmark.id })
+	})
+	const holders = [holder(bookmark.startPos, "bookmarkStart")]
 
-	for (const pos of positions) tr.delete(pos, pos + 1)
+	if (bookmark.end !== undefined) holders.push(holder(bookmark.endPos, "bookmarkEnd"))
+
+	removeMarkers(tr, holders)
 }
 
-// Whether a bookmark can be deleted or moved: neither marker is in bytes kept as they are.
+// Whether a bookmark can be deleted or moved: none of its markers is in bytes kept as they are.
 export function canDeleteBookmark(bookmark: DocxBookmark): boolean {
-	return bookmark.start === "inline" && (bookmark.end === undefined || bookmark.end === "inline")
+	return bookmark.start !== "kept" && bookmark.end !== "kept"
 }
 
 // Whether a bookmark can get another name: its start becomes a new marker, which a save writes only with an id
@@ -339,7 +348,7 @@ export function addBookmark(session: DocxEditorSession, sessions: readonly DocxE
 	const tr = session.state.tr
 	const id = existing !== undefined && validBookmarkId(existing.id) ? existing.id : String(session.context.ids.next("bookmark"))
 
-	if (existing !== undefined) removeMarkers(tr, existing)
+	if (existing !== undefined) removeBookmark(tr, existing)
 
 	insertBookmark(tr, tr.mapping.map(range.from, -1), tr.mapping.map(range.to, 1), id, existing?.name ?? name)
 
@@ -354,7 +363,7 @@ export function deleteBookmark(session: DocxEditorSession, name: string): boolea
 
 	const tr = session.state.tr
 
-	removeMarkers(tr, bookmark)
+	removeBookmark(tr, bookmark)
 
 	return session.dispatch(markInternal(tr))
 }

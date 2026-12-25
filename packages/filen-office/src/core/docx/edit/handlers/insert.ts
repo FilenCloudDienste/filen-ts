@@ -20,7 +20,9 @@ import { NO_SOURCE, docxSchema } from "../schema"
 import { inCell } from "../tables/map"
 import { Ns } from "../../model/namespaces"
 import { openDocumentTranslation } from "../../layout/geometry"
-import { selectedLink, selectionHasLink } from "../snapshot/formats"
+import { holdsOnlyText, linkText, selectedLink, selectionHasLink } from "../snapshot/formats"
+import { emptyParagraph, splitInto } from "../split"
+import { holdsSectionBreak } from "./formatting"
 
 // Links, breaks and characters from a symbol picker.
 
@@ -53,6 +55,18 @@ function marksAt(state: EditorState, formats: FormatResolver): readonly Mark[] {
 // A page or column break, and the text after it in a paragraph of its own on the next page or column (Word's
 // Ctrl+Enter and Ctrl+Shift+Enter).
 function breakBefore(context: StoryCommandContext, type: "page" | "column"): Transaction | null {
+	// OpenDocument has page breaks before paragraphs only (fo:break-before).
+	if (type === "page" && context.context.format === "odt") {
+		const tr = context.state.tr.deleteSelection()
+		const $from = tr.selection.$from
+
+		if ($from.parent.type !== nodes.paragraph) return null
+
+		splitInto(tr, $from.pos, [emptyParagraph($from.parent, true)])
+
+		return tr.scrollIntoView()
+	}
+
 	const tr = context.state.tr.replaceSelectionWith(nodes.break.create({ type }), true)
 
 	return tr.split(tr.selection.from).scrollIntoView()
@@ -73,8 +87,24 @@ function horizontalLine(context: StoryCommandContext): Transaction | null {
 	const paragraph = $to.parent
 	const after = $to.after()
 	const styleId = paragraph.attrs["styleId"] as string | null
-	const next = nodes.paragraph.create({ styleId })
 	const tr = state.tr
+
+	// The paragraph ends its section: split at its end, so the break stays on the last paragraph.
+	if (holdsSectionBreak(paragraph)) {
+		const last = nodes.paragraph.create(
+			{ styleId },
+			null,
+			paragraph.marks.filter(mark => mark.type === marks.section_change)
+		)
+
+		if (paragraph.content.size === 0) tr.setNodeAttribute($to.before(), "borders", LINE_BORDERS)
+
+		splitInto(tr, $to.end(), paragraph.content.size === 0 ? [last] : [nodes.paragraph.create({ styleId, borders: LINE_BORDERS }), last])
+
+		return tr.setSelection(TextSelection.create(tr.doc, tr.mapping.map($to.end(), 1))).scrollIntoView()
+	}
+
+	const next = nodes.paragraph.create({ styleId })
 	let caret: number
 
 	if (paragraph.content.size === 0) {
@@ -193,10 +223,19 @@ function withoutLink(context: DocxEditContext, marksOf: readonly Mark[]): readon
 	)
 }
 
+const COMMENT_ANCHORS: ReadonlySet<unknown> = new Set(["commentRangeStart", "commentRangeEnd", "commentReference"])
+
 // [from, to] becomes `link`; `fresh`: a new link, which gets the formatting of one (see linkFormatting).
 function markLink(tr: Transaction, context: DocxEditContext, from: number, to: number, link: Mark, fresh: boolean): void {
 	tr.removeMark(from, to, marks.link)
 	tr.addMark(from, to, link)
+
+	// A field of an RTF file holds no comment: the link is one before and one after each of its anchors.
+	if (context.format === "rtf")
+		tr.doc.nodesBetween(from, to, (node, pos) => {
+			if (node.type === docxSchema.nodes.comment_ref || COMMENT_ANCHORS.has(node.attrs["kind"]))
+				tr.removeMark(pos, pos + node.nodeSize, marks.link)
+		})
 
 	if (!fresh) return
 
@@ -205,9 +244,43 @@ function markLink(tr: Transaction, context: DocxEditContext, from: number, to: n
 	for (const mark of linkFormatting(context)) changeMarks(tr, pieces, mark.type, () => mark)
 }
 
+// Puts `text` in place of the text in [from, to), which holds nothing else to see: what has no room of its own (bookmarks,
+// comment references, proofing marks) stays. The text goes where the first was, in the formatting of the first not in a
+// tracked deletion. Returns where it ends (markers after it included).
+function replaceLinkText(tr: Transaction, from: number, to: number, text: string): number {
+	const steps = tr.steps.length
+	const spans: { from: number; to: number }[] = []
+	const deletes = ({ type }: Mark): boolean => type === marks.deletion || type === marks.move_from
+	let formatting: readonly Mark[] | undefined
+
+	tr.doc.nodesBetween(from, to, (node, pos) => {
+		if (!node.isText) return !node.isInline
+
+		const end = Math.min(to, pos + node.nodeSize)
+		const last = spans.at(-1)
+
+		if (last?.to === pos) last.to = end
+		else spans.push({ from: Math.max(from, pos), to: end })
+
+		if (formatting === undefined || (formatting.some(deletes) && !node.marks.some(deletes))) formatting = node.marks
+
+		return false
+	})
+
+	const target = spans.shift() ?? { from: to, to }
+	const written = (formatting ?? tr.doc.resolve(from).marks()).filter(mark => !deletes(mark))
+
+	for (const span of spans.reverse()) tr.delete(span.from, span.to)
+
+	tr.replaceWith(target.from, target.to, docxSchema.text(text, written))
+
+	return tr.mapping.slice(steps).map(to, 1)
+}
+
 // link.set: the link at the selection gets the new target, its anchor (and text); else the selection becomes a link, or
 // the text (by default the target, or the heading linked to) is inserted as one at the caret. A link to a
-// heading goes to its hidden bookmark, made in the same step when it has none (one undo takes both).
+// heading goes to its hidden bookmark, made in the same step when it has none (one undo takes both). A link holding
+// more than text (a picture, tab, break or field) keeps its content whatever the text.
 function setLink(context: StoryCommandContext, command: Cmd<"link.set">): Transaction | true | null {
 	const state = context.state
 	const selection = state.selection
@@ -234,8 +307,9 @@ function setLink(context: StoryCommandContext, command: Cmd<"link.set">): Transa
 	if ("heading" in command && heading === undefined && command.text === undefined && existing === undefined && selection.empty)
 		return null
 	const link = marks.link.create(linkAttrs(context, existing?.link, target, anchor))
-	let from = tr.mapping.map(existing?.from ?? selection.from, -1)
-	let to = tr.mapping.map(existing?.to ?? selection.to, 1)
+	const range = { from: existing?.from ?? selection.from, to: existing?.to ?? selection.to }
+	const from = tr.mapping.map(range.from, -1)
+	let to = tr.mapping.map(range.to, 1)
 	const before = marksAt(state, context.session.formats)
 
 	if (existing === undefined && selection.empty) {
@@ -246,13 +320,10 @@ function setLink(context: StoryCommandContext, command: Cmd<"link.set">): Transa
 	} else if (
 		command.text !== undefined &&
 		tr.doc.resolve(from).parent === tr.doc.resolve(to).parent &&
-		tr.doc.textBetween(from, to) !== command.text
+		linkText(state.doc, range.from, range.to) !== command.text &&
+		holdsOnlyText(state.doc, range.from, range.to)
 	) {
-		const first = runPiecesIn(tr.doc, [{ from, to }])[0]?.node.marks ?? tr.doc.resolve(from).marks()
-
-		tr.replaceWith(from, to, docxSchema.text(command.text, first))
-		from = tr.mapping.map(from, -1)
-		to = from + command.text.length
+		to = replaceLinkText(tr, from, to, command.text)
 	}
 
 	// The same target and text: nothing to do (a link from the file stays its element).

@@ -30,7 +30,9 @@ import "@/lib/i18n"
 const paged = vi.hoisted(() => ({
 	outline: [] as { level: number; text: string; pos: number }[],
 	bookmarks: [] as Pick<DocxBookmark, "name" | "id" | "from" | "start" | "end">[],
+	kept: { delete: new Set<string>(), rename: new Set<string>() },
 	hidden: new Map<string, { hidden: boolean; start: string; startPos: number }>(),
+	dateFields: true,
 	listeners: new Set<() => void>()
 }))
 
@@ -38,6 +40,7 @@ vi.mock("@filen/office/core/docx/paged", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/paged")>("@filen/office/core/docx/paged")),
 	docxOutline: () => ({ doc: null, entries: paged.outline }),
 	docxBookmarks: () => paged.bookmarks,
+	commandHeldOf: () => paged.dateFields,
 	goToOutlineEntry: () => true
 }))
 const previewed = vi.hoisted(() => vi.fn())
@@ -48,7 +51,9 @@ vi.mock("@filen/office/react/docx", async () => ({
 }))
 vi.mock("@filen/office/core/docx/edit", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/edit")>("@filen/office/core/docx/edit")),
-	sessionBookmarks: () => ({ byName: paged.hidden })
+	sessionBookmarks: () => ({ byName: paged.hidden }),
+	canDeleteBookmark: (_editor: unknown, name: string) => !paged.kept.delete.has(name),
+	canRenameBookmark: (_editor: unknown, name: string) => !paged.kept.rename.has(name)
 }))
 
 const { ChartMenu, ConvertNotesMenu, DocxBreaksMenu, FormControlMenu, PicturesMenu, ShapesMenu, SmartArtMenu, TableMenu, WordArtButton } =
@@ -103,7 +108,15 @@ function renderMenu(Menu: ComponentType<DocxCommandProps>, commands = slotComman
 	return { execute, requestInput }
 }
 
-// A bookmark as listed: its markers in the text, unless they sit in bytes kept as they are.
+function subscribe(listener: () => void): () => void {
+	paged.listeners.add(listener)
+
+	return () => {
+		paged.listeners.delete(listener)
+	}
+}
+
+// A bookmark as listed: its markers in the text, unless stated.
 function bookmarkAt(name: string, from: number, start: DocxBookmark["start"] = "inline", end: DocxBookmark["end"] = "inline") {
 	return { name, id: "1", from, start, end }
 }
@@ -115,18 +128,12 @@ function fakeEditor(): PagedEditor {
 			session: {
 				story: { story: { index: 0 } },
 				state: { doc: { resolve: (pos: number) => ({ before: () => pos - 1 }) } },
-				subscribe: (listener: () => void) => {
-					paged.listeners.add(listener)
-
-					return () => {
-						paged.listeners.delete(listener)
-					}
-				}
+				subscribe
 			}
 		},
 		selection: () => ({ from: 3, to: 3, anchor: 3, head: 3, empty: true, node: false }),
 		// The caret's language: none set (the date dialog then offers Word's English (United States) formats).
-		session: { state: { storedMarks: null, selection: { $from: { parent: { isTextblock: false } } } } },
+		session: { state: { storedMarks: null, selection: { $from: { parent: { isTextblock: false } } } }, subscribe },
 		select: vi.fn(),
 		exitStory: vi.fn()
 	} as unknown as PagedEditor
@@ -180,6 +187,8 @@ afterEach(() => {
 	cleanup()
 	paged.outline = []
 	paged.bookmarks = []
+	paged.kept.delete.clear()
+	paged.kept.rename.clear()
 	paged.hidden.clear()
 })
 
@@ -508,6 +517,19 @@ describe("DocxInsertDialogs", () => {
 		expect(execute).toHaveBeenCalledWith({ type: "link.set", target: "https://example.com/docs", text: "Docs" })
 	})
 
+	it("offers no text for a link holding a picture, tab or field, and sends none", () => {
+		const state = snapshot()
+		const { execute } = renderDialog("link.set", {
+			...state,
+			context: { ...state.context, link: { target: "https://example.com/docs", anchor: null, text: "Chapter\ufffc12" } }
+		})
+
+		expect(screen.queryByLabelText("Text to display")).toBeNull()
+		fireEvent.change(screen.getByLabelText("Address"), { target: { value: "example.org" } })
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenCalledWith({ type: "link.set", target: "https://example.org" })
+	})
+
 	it("links to a heading by its position (the core makes or reuses its hidden bookmark); empty ones are not offered", async () => {
 		paged.outline = [
 			{ level: 0, text: " ", pos: 4 },
@@ -577,6 +599,17 @@ describe("DocxInsertDialogs", () => {
 		fireEvent.click(screen.getByRole("switch", { name: "Update automatically" }))
 		fireEvent.click(screen.getByRole("button", { name: "Insert" }))
 		expect(field.execute).toHaveBeenCalledWith({ type: "insert.date", format: "M/d/yyyy", field: true })
+	})
+
+	it("offers no date that updates where the document's format holds no date field", () => {
+		paged.dateFields = false
+
+		const { execute } = renderDialog("insert.date")
+
+		paged.dateFields = true
+		expect(screen.queryByRole("switch", { name: "Update automatically" })).toBeNull()
+		fireEvent.click(screen.getByRole("button", { name: "Insert" }))
+		expect(execute).toHaveBeenCalledWith({ type: "insert.date", format: "M/d/yyyy", field: false })
 	})
 
 	it("adds a bookmark with a valid name and explains an invalid one", () => {
@@ -651,15 +684,33 @@ describe("DocxInsertDialogs", () => {
 			return ["Go to", "Delete", "Rename"].filter(button => !disabled(button))
 		}
 
-		paged.bookmarks = [bookmarkAt("Inside", 2), bookmarkAt("Object", 5, "kept", "kept"), bookmarkAt("Across", 7, "inline", "kept")]
+		paged.bookmarks = [
+			bookmarkAt("Inside", 2),
+			bookmarkAt("Between", 3, "listed", "listed"),
+			bookmarkAt("Object", 5, "kept", "kept"),
+			bookmarkAt("Across", 7, "inline", "kept"),
+			// A text box's: kept bytes for the body, its own story changes it while it is edited.
+			bookmarkAt("Boxed", 9, "kept", "kept")
+		]
+		paged.kept.delete = new Set(["Object", "Across"])
+		paged.kept.rename = new Set(["Object", "Between"])
 		renderDialog("bookmark.add")
 		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
 		expect(offered("Inside")).toEqual(["Go to", "Delete", "Rename"])
+		expect(offered("Between")).toEqual(["Go to", "Delete"])
 		expect(offered("Object")).toEqual(["Go to"])
 		expect(offered("Across")).toEqual(["Go to", "Rename"])
+		expect(offered("Boxed")).toEqual(["Go to", "Delete", "Rename"])
+
+		// The document changed under the dialog.
+		paged.kept.delete.add("Boxed")
+		act(() => {
+			for (const listener of paged.listeners) listener()
+		})
+		expect(disabled("Delete")).toBe(true)
 		cleanup()
 
-		// The list is the body's: a command in a header changes the header's bookmarks.
+		// The commands reach the body's bookmarks from a header too.
 		render(
 			<DocxInsertDialogs
 				request={{ type: "bookmark.add", nonce: 4 }}
@@ -671,7 +722,7 @@ describe("DocxInsertDialogs", () => {
 			/>
 		)
 		fireEvent.change(screen.getByLabelText("Bookmark name"), { target: { value: "Summary" } })
-		expect(offered("Inside")).toEqual(["Go to"])
+		expect(offered("Inside")).toEqual(["Go to", "Delete", "Rename"])
 	})
 
 	it("keeps the focus in the bookmark dialog after each change, in the name field", () => {
