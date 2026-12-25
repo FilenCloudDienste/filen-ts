@@ -46,6 +46,7 @@ interface GuideGrab {
 	// The guide a press at a client point takes (`touch`: a finger's wider reach).
 	at(clientX: number, clientY: number, touch: boolean): { readonly index: number; readonly guide: SlideGuide } | undefined
 	start(event: ReactPointerEvent<HTMLElement>, index: number): void
+	dragging(): boolean
 }
 
 const grabs = new WeakMap<Element, GuideGrab>()
@@ -67,6 +68,11 @@ export function pressGuide(container: Element | null | undefined, event: ReactPo
 	hit.grab.start(event, hit.index)
 
 	return true
+}
+
+// Whether a drawing guide in `container` is being dragged.
+export function guideDragged(container: Element | null | undefined): boolean {
+	return container !== null && container !== undefined && grabs.get(container)?.dragging() === true
 }
 
 // The cursor a drawing guide in `container` gives a press there; "" where none would take it.
@@ -162,7 +168,9 @@ export function SlideViewAids({ size, scale, grid, guides: given, onGuidesChange
 		},
 		start: (event, index) => {
 			onDown(event, index, rootRef.current?.querySelectorAll<HTMLElement>("[data-fo-guide]")[index])
-		}
+		},
+		// A guide gone meanwhile took its drag's end with it.
+		dragging: () => dragRef.current?.element.isConnected === true
 	}
 
 	// Offered to a shape layer in the same overlay while the guides move.

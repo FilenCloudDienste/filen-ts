@@ -1,16 +1,20 @@
 // @vitest-environment happy-dom
 import { isMacPlatform } from "@filen/shared/keymap"
 import { act } from "react"
+import { createPortal } from "react-dom"
 import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef, type PresetGeometry, type ShapeLocks, type SlideRef, type Xfrm } from "../core/presentation/model"
-import type { SlideLayer, SlideRender } from "../core/presentation/output"
+import type { SlideLayer, SlideRender, TextSeed } from "../core/presentation/output"
 import type { CommandResult } from "../dom/presentation/protocol"
 import { HANDLES_LIMIT } from "../react/presentation/edit/handles"
 import type { ObjectKeyBindings } from "../react/presentation/edit/keyboard"
 import { HIT_MARGIN_PX, ShapeEditLayer, type ShapeEditLayerProps } from "../react/presentation/edit/overlay"
 import { createShapeSelection, type ShapeSelection } from "../react/presentation/edit/selection"
+import type { TextEditing } from "../react/presentation/edit/text/editing"
+import { createFormatPainter, type FormatPainterHost } from "../react/presentation/edit/text/painter"
+import { SlideViewAids } from "../react/presentation/edit/viewAids"
 
 // The canvas layer's pointer and keys against renders of plain boxes, at scale 1 (1 screen px = 1 slide px).
 
@@ -1084,5 +1088,405 @@ describe("the canvas layer's crop handles", () => {
 		expect(selection.getSnapshot()).toMatchObject({ ids: [2] })
 		expect(selection.getSnapshot().cropping).toBeUndefined()
 		expect(host.querySelector("[data-fo-crop-marks]")?.getAttribute("d")).toBe("")
+	})
+})
+
+describe("fingers on a zoomed slide", () => {
+	const SCREEN = { clientWidth: 400, clientHeight: 300 }
+	const LARGE = { scrollWidth: 1000, scrollHeight: 600 }
+	const first = { pointerType: "touch", isPrimary: true } as const
+	const second = { pointerType: "touch", pointerId: 2 } as const
+	let view: HTMLElement
+	// Every scroll position written, and the frames not drawn yet.
+	let writes: string[]
+	let frames: FrameRequestCallback[]
+
+	// The slide in a view of 400 × 300 px holding `sizes`; the view keeps its scroll inside its range, whole px only.
+	function zoomed(shapes: readonly Shape[], sizes = LARGE, extra: Partial<ShapeEditLayerProps> = {}): void {
+		view = document.createElement("div")
+		view.dataset["foSlideView"] = ""
+		view.dataset["foZoomed"] = ""
+		host.replaceWith(view)
+		view.append(host)
+
+		for (const [name, value] of Object.entries({ ...SCREEN, ...sizes })) Object.defineProperty(view, name, { value })
+
+		for (const [name, most] of [
+			["scrollLeft", sizes.scrollWidth - SCREEN.clientWidth],
+			["scrollTop", sizes.scrollHeight - SCREEN.clientHeight]
+		] as const) {
+			let at = 0
+
+			Object.defineProperty(view, name, {
+				get: () => at,
+				set: (value: number) => {
+					at = Math.trunc(Math.min(most, Math.max(0, value)))
+					writes.push(name)
+				}
+			})
+		}
+
+		mount(shapes, extra)
+	}
+
+	const draw = (): void => {
+		act(() => {
+			for (const frame of frames.splice(0)) frame(0)
+		})
+	}
+	const scroll = (): readonly [number, number] => [view.scrollLeft, view.scrollTop]
+	const marquee = (): string => layer().querySelector("rect")?.style.display ?? ""
+
+	beforeEach(() => {
+		writes = []
+		frames = []
+		vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame))
+		vi.stubGlobal("cancelAnimationFrame", () => {
+			frames = []
+		})
+	})
+
+	afterEach(() => {
+		vi.useRealTimers()
+		vi.unstubAllGlobals()
+		view.remove()
+	})
+
+	it("one finger on empty slide scrolls the view, once a frame, and keeps the selection", () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		click(150, 150)
+		pointer("pointerdown", 350, 250, first)
+		expect(selection.getSnapshot().ids).toEqual([2])
+		pointer("pointermove", 300, 230, first)
+		pointer("pointermove", 250, 210, first)
+		draw()
+		expect(scroll()).toEqual([100, 40])
+		expect(writes).toEqual(["scrollLeft", "scrollTop"])
+		expect(marquee()).toBe("none")
+		// Released before the last frame was drawn: the view still ends where the finger left it.
+		pointer("pointermove", 240, 200, first)
+		pointer("pointerup", 240, 200, first)
+		draw()
+		expect(scroll()).toEqual([110, 50])
+		expect(selection.getSnapshot().ids).toEqual([2])
+		expect(ops).toEqual([])
+	})
+
+	it("a pan past an edge turns back with the finger at once, and fractions of a px add up", () => {
+		zoomed([])
+		pointer("pointerdown", 100, 100, first)
+		pointer("pointermove", 300, 100, first)
+		draw()
+		expect(scroll()).toEqual([0, 0])
+		pointer("pointermove", 280, 100, first)
+		draw()
+		expect(scroll()).toEqual([20, 0])
+
+		for (let step = 1; step <= 4; step++) {
+			pointer("pointermove", 280 - step * 0.5, 100, first)
+			draw()
+		}
+
+		expect(scroll()).toEqual([22, 0])
+	})
+
+	it("a tap on empty slide clears the selection when the finger lifts", () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		click(150, 150)
+		pointer("pointerdown", 350, 250, first)
+		expect(selection.getSnapshot().ids).toEqual([2])
+		pointer("pointerup", 351, 250, first)
+		expect(selection.getSnapshot().ids).toEqual([])
+	})
+
+	it("a tap that rolls a little still clears the selection and scrolls nothing", () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		click(150, 150)
+		pointer("pointerdown", 350, 250, first)
+		pointer("pointermove", 346, 247, first)
+		pointer("pointerup", 346, 247, first)
+		draw()
+		expect(selection.getSnapshot().ids).toEqual([])
+		expect(scroll()).toEqual([0, 0])
+	})
+
+	it("a finger held on empty slide clears the selection before a long press opens the slide's menu", () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		click(150, 150)
+		pointer("pointerdown", 350, 250, first)
+		act(() => {
+			vi.advanceTimersByTime(499)
+		})
+		expect(selection.getSnapshot().ids).toEqual([])
+	})
+
+	it("two fingers scroll over a shape that fills the view: the press neither selects nor moves nor enters it", async () => {
+		const entered = vi.fn()
+
+		zoomed([{ xfrm: box(0, 0, 960, 540) }], LARGE, { onEnterText: entered })
+		pointer("pointerdown", 200, 200, first)
+		pointer("pointermove", 201, 200, first)
+		pointer("pointerdown", 300, 200, second)
+		pointer("pointermove", 150, 180, first)
+		pointer("pointermove", 250, 180, second)
+		draw()
+		expect(scroll()).toEqual([50, 20])
+		// One finger lifts: the other scrolls on.
+		pointer("pointerup", 150, 180, first)
+		pointer("pointermove", 240, 180, second)
+		pointer("pointerup", 240, 180, second)
+		draw()
+		await settle()
+		expect(scroll()).toEqual([60, 20])
+		expect(selection.getSnapshot().ids).toEqual([])
+		expect(ops).toEqual([])
+		expect(entered).not.toHaveBeenCalled()
+
+		// The next press is the layer's again.
+		click(200, 200, first)
+		expect(selection.getSnapshot().ids).toEqual([2])
+	})
+
+	it("a second finger drops a handle's press, but not a drag that runs", async () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		click(150, 150)
+		pointer("pointerdown", 200, 200, first)
+		pointer("pointerdown", 300, 200, second)
+		pointer("pointermove", 180, 200, first)
+		pointer("pointermove", 280, 200, second)
+		pointer("pointerup", 180, 200, first)
+		pointer("pointerup", 280, 200, second)
+		draw()
+		await settle()
+		expect(scroll()).toEqual([20, 0])
+		expect(ops).toEqual([])
+
+		pointer("pointerdown", 150, 150, first)
+		pointer("pointermove", 160, 150, first)
+		pointer("pointerdown", 300, 200, second)
+		pointer("pointermove", 200, 200, second)
+		pointer("pointerup", 200, 200, second)
+		pointer("pointerup", 170, 150, first)
+		draw()
+		await settle()
+		expect(scroll()).toEqual([20, 0])
+		expect(ops).toMatchObject([{ kind: "setXfrm", xfrm: { x: 120 * EMU } }])
+	})
+
+	it("two fingers scroll over the open text box, unless the first already selects its text", () => {
+		zoomed([{ xfrm: box(0, 0, 960, 540) }])
+
+		const text = document.createElement("div")
+		const heard: string[] = []
+		const finger = (type: string, x: number, init: PointerEventInit): void => {
+			text.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: 100, ...init }))
+		}
+
+		text.className = "fo-text-edit-box"
+		text.addEventListener("pointermove", event => heard.push(String(event.pointerId)))
+		host.append(text)
+		finger("pointerdown", 200, first)
+		finger("pointerdown", 300, second)
+		finger("pointermove", 150, first)
+		finger("pointermove", 250, second)
+		draw()
+		expect(scroll()).toEqual([50, 0])
+		expect(heard).toEqual([])
+		finger("pointerup", 150, first)
+		finger("pointerup", 250, second)
+
+		finger("pointerdown", 200, first)
+		finger("pointermove", 150, first)
+		finger("pointerdown", 300, second)
+		finger("pointermove", 100, first)
+		draw()
+		expect(scroll()).toEqual([50, 0])
+		expect(heard).toEqual(["1", "1"])
+	})
+
+	it("a finger beside a pen that drags a shape scrolls nothing", async () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		pointer("pointerdown", 150, 150, { pointerId: 9, pointerType: "pen" })
+		pointer("pointerdown", 350, 250, first)
+		pointer("pointerdown", 380, 250, second)
+		pointer("pointermove", 250, 250, first)
+		pointer("pointermove", 280, 250, second)
+		pointer("pointermove", 170, 150, { pointerId: 9, pointerType: "pen" })
+		pointer("pointerup", 170, 150, { pointerId: 9, pointerType: "pen" })
+		draw()
+		await settle()
+		expect(scroll()).toEqual([0, 0])
+		expect(ops).toMatchObject([{ kind: "setXfrm", xfrm: { x: 120 * EMU } }])
+	})
+
+	it("a finger beside a guide's drag scrolls nothing, and pans again once the guide is let go", () => {
+		zoomed([])
+
+		const overlay = layer().parentElement as HTMLElement
+		const aids = createRoot(document.createElement("div"))
+		const moved = vi.fn()
+
+		act(() => {
+			aids.render(
+				createPortal(
+					<SlideViewAids
+						size={{ cx: 960 * EMU, cy: 540 * EMU }}
+						scale={1}
+						guides={[{ axis: "x", at: 100 * EMU }]}
+						onGuidesChange={moved}
+						labels={{ vertical: "Vertical", horizontal: "Horizontal", position: () => "" }}
+					/>,
+					overlay
+				)
+			)
+		})
+
+		for (const [holding, beside] of [
+			[first, second],
+			[{ pointerId: 9, pointerType: "pen" }, first]
+		] as const) {
+			const drag = (type: string, x: number): void => {
+				act(() => {
+					overlay
+						.querySelector("[data-fo-guide]")
+						?.dispatchEvent(
+							new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, clientX: x, clientY: 50, ...holding })
+						)
+				})
+			}
+
+			pointer("pointerdown", 100, 50, holding)
+			drag("pointermove", 120)
+			pointer("pointerdown", 350, 250, beside)
+			pointer("pointermove", 250, 200, beside)
+			pointer("pointerup", 250, 200, beside)
+			draw()
+			expect(scroll()).toEqual([0, 0])
+			drag("pointerup", 120)
+			expect(moved).toHaveBeenLastCalledWith([{ axis: "x", at: 120 * EMU }])
+		}
+
+		expect(moved).toHaveBeenCalledTimes(2)
+		pointer("pointerdown", 350, 250, first)
+		pointer("pointermove", 300, 250, first)
+		draw()
+		expect(scroll()).toEqual([50, 0])
+		act(() => {
+			aids.unmount()
+		})
+	})
+
+	it("fingers that scrolled the slide do not paint with the Format Painter; the next tap does", async () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }, { xfrm: box(300, 100, 100, 100) }])
+		click(150, 150)
+
+		const body = document.createElement("div")
+		const run = vi.fn()
+		let active: unknown
+		const text = {
+			get active() {
+				return active
+			},
+			subscribe: () => () => undefined
+		} as unknown as TextEditing
+		const painter = createFormatPainter(text)
+		const painting: FormatPainterHost = {
+			session: {
+				textSeed: shape =>
+					Promise.resolve({
+						shape,
+						body: { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [{ kind: "r", text: "Text", rPr: {} }] }] },
+						chain: [],
+						resolved: [{ pPr: {}, runs: [{ b: true }] }]
+					} as unknown as TextSeed)
+			},
+			text,
+			targets: () => ({ shapes: selection.getSnapshot().ids.map(id => ({ slide: ref, id })), entersText: false }),
+			command: op => {
+				ops.push(op)
+
+				return Promise.resolve({ ok: true, revision: 1, dirty: true } as CommandResult)
+			}
+		}
+		// A panning finger is captured by the view, which its release then goes to.
+		const release = (init: PointerEventInit): void => {
+			view.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerId: 1, ...init }))
+		}
+		// The painter paints in a task after the release.
+		const painted = async (): Promise<void> => {
+			await act(() => new Promise(resolve => setTimeout(resolve, 5)))
+		}
+
+		body.dataset["foTextEditor"] = ""
+		body.className = "fo-text-edit-box"
+		host.append(body)
+		expect(await painter.copy(painting)).toBe(true)
+
+		pointer("pointerdown", 350, 250, first)
+		pointer("pointermove", 300, 250, first)
+		release(first)
+		await painted()
+		expect(scroll()).toEqual([50, 0])
+		expect(painter.mode).toBe("once")
+
+		pointer("pointerdown", 350, 150, first)
+		pointer("pointerdown", 380, 150, second)
+		release(second)
+		release(first)
+		await painted()
+		expect(painter.mode).toBe("once")
+
+		active = { run, defaults: {} }
+		for (const init of [first, second])
+			body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1, ...init }))
+
+		release(first)
+		release(second)
+		await painted()
+		active = undefined
+		expect(run).not.toHaveBeenCalled()
+		expect(painter.mode).toBe("once")
+		expect(selection.getSnapshot().ids).toEqual([2])
+		expect(ops).toEqual([])
+
+		click(350, 150, first)
+		await painted()
+		expect(ops).toMatchObject([{ kind: "setText", target: { id: 3 } }])
+		expect(painter.mode).toBe("off")
+	})
+
+	it("draws the marquee with a mouse or a pen, and with a finger where nothing is out of view", () => {
+		for (const [sizes, init] of [
+			[LARGE, { pointerType: "mouse" }],
+			[LARGE, { pointerType: "pen" }],
+			[{ scrollWidth: 400, scrollHeight: 300 }, first]
+		] as const) {
+			zoomed([{ xfrm: box(100, 100, 100, 100) }], sizes)
+			pointer("pointerdown", 50, 50, init)
+			pointer("pointermove", 250, 250, init)
+			draw()
+			expect(marquee()).toBe("")
+			pointer("pointerup", 250, 250, init)
+			expect(selection.getSnapshot().ids).toEqual([2])
+			expect(scroll()).toEqual([0, 0])
+			act(() => {
+				selection.clear()
+				root.unmount()
+			})
+			view.replaceWith(host)
+		}
+
+		mount([])
+	})
+
+	it("at Fit a finger draws the marquee", () => {
+		zoomed([{ xfrm: box(100, 100, 100, 100) }])
+		delete view.dataset["foZoomed"]
+		pointer("pointerdown", 50, 50, first)
+		pointer("pointermove", 250, 250, first)
+		pointer("pointerup", 250, 250, first)
+		expect(selection.getSnapshot().ids).toEqual([2])
+		expect(scroll()).toEqual([0, 0])
 	})
 })

@@ -76,6 +76,7 @@ import {
 	selectedShapes,
 	selectionGroup,
 	shapeOf,
+	shapeText,
 	shapesInside,
 	siblingShapes,
 	slideShapes,
@@ -86,7 +87,8 @@ import {
 	type SlideShape
 } from "./selection"
 import { formatShapesOp, type TextEditing } from "./text/editing"
-import { guideCursor, pressGuide } from "./viewAids"
+import { TouchPan } from "./touchPan"
+import { guideCursor, guideDragged, pressGuide } from "./viewAids"
 import { defaultTextBindings, formatKey, textKeyCommand, type TextKeyBindings } from "./text/keys"
 
 // The editor's layer over the slide (SlideView's overlay slot, the frame's size, screen px): the selection's frames
@@ -100,8 +102,9 @@ export interface ShapeEditLabels {
 	readonly canvas: string
 	// Its accessible description: the keys that leave it (F6 to the ribbon), since Tab moves between shapes.
 	readonly keys?: string
-	// What the live region says about the selection (empty: nothing selected).
-	describe(shapes: readonly SlideShape[]): string
+	// What the live region says about the selection (empty: nothing selected). `named`, for one shape: the start of its
+	// text or prompt ("" for none), and `twin` when another shape at its level would read the same without its id.
+	describe(shapes: readonly SlideShape[], named?: { readonly text: string; readonly twin?: boolean }): string
 }
 
 export interface ShapeEditLayerProps {
@@ -144,6 +147,8 @@ export interface ShapeEditLayerProps {
 export const HIT_MARGIN_PX = ROTATE_OFFSET_PX + 2 * HANDLE_GRAB_PX
 // Kept clear around a shape the keys scroll into view (screen px): its handles.
 const REVEAL_MARGIN_PX = ROTATE_OFFSET_PX + HANDLE_GRAB_PX
+// A finger held this long on empty slide clears the selection: before the long press that opens the slide's menu.
+const HOLD_MS = 400
 // Keys whose press or release during a drag changes it without the pointer moving (Ctrl copies, Shift constrains).
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Shift", "Control", "Alt", "Meta"])
 
@@ -156,7 +161,8 @@ const GUIDE = "var(--fo-guide, #ec4899)"
 interface Pending {
 	readonly start: Point
 	readonly screen: Point
-	readonly kind: "move" | "marquee"
+	// "tap": a finger on empty slide that scrolls, which selects nothing but clears the selection when it lifts unmoved.
+	readonly kind: "move" | "marquee" | "tap"
 	readonly additive: boolean
 	readonly before: readonly number[]
 	// A modifier press on a selected shape: it leaves the selection on release, unless the press became a drag.
@@ -582,6 +588,8 @@ export function ShapeEditLayer({
 	const pointerRef = useRef<number | undefined>(undefined)
 	const frameRef = useRef<{ point: Point; modifiers: DragModifiers; screen: Point } | undefined>(undefined)
 	const rafRef = useRef(0)
+	const panRef = useRef<TouchPan | undefined>(undefined)
+	const holdRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 	// Painted layer elements transformed by a preview, with the transform they had.
 	const previewedRef = useRef(new Map<HTMLElement, string>())
 	// Painted layer elements a crop preview clips, with the clip they had, and the picture it is shown for (a crop
@@ -599,6 +607,8 @@ export function ShapeEditLayer({
 	const formattingRef = useRef<Promise<void>>(Promise.resolve())
 	// Pressed with a pointer since the last key: the canvas shows no keyboard focus.
 	const [pointed, setPointed] = useState(false)
+	// What the live region says, and the selection it says it of.
+	const [announcement, setAnnouncement] = useState({ of: "", text: "" })
 	const shapes = slideShapes(render)
 	const slide: SlideRef | undefined = render?.ref
 	const expected = awaited?.slide === slide ? awaited?.boxes : undefined
@@ -794,6 +804,36 @@ export function ShapeEditLayer({
 			preview(boxes)
 		})
 	}, [render])
+
+	// A finger's scroll of the zoomed slide takes over the press it began as, which leaves the selection as it was.
+	useLayoutEffect(() => {
+		const view = rootRef.current?.closest<HTMLElement>("[data-fo-slide-view]")
+
+		if (view === null || view === undefined) return
+
+		const pan = new TouchPan(view, {
+			busy: () => pointerRef.current !== undefined || guideDragged(rootRef.current?.parentElement),
+			drop: pointer => {
+				if (pointerRef.current !== pointer) return
+
+				const pending = pendingRef.current
+
+				if (dragRef.current !== undefined) restorePreview()
+
+				endPointer()
+
+				if (pending?.kind === "move") selection.set(pending.before)
+			}
+		})
+
+		panRef.current = pan
+
+		return () => {
+			panRef.current = undefined
+			pan.dispose()
+			clearTimeout(holdRef.current)
+		}
+	}, [selection])
 
 	// The op's result; undefined for no op.
 	const run = async (op: DeckOp | undefined, boxes?: readonly PlacedShape[]): Promise<CommandResult | undefined> => {
@@ -1019,7 +1059,21 @@ export function ShapeEditLayer({
 		if (shape === undefined) {
 			// A drawing guide under the press, where no shape is, takes it (its drag captures the pointer).
 			if (pressGuide(root?.parentElement, event)) {
+				panRef.current?.forget()
 				endPointer()
+
+				return
+			}
+
+			// The selection stays while the finger may still scroll the slide.
+			if (event.pointerType === "touch" && panRef.current?.take(event.pointerId) === true) {
+				pendingRef.current = { start: point, screen, kind: "tap", additive, before }
+
+				if (!additive) {
+					holdRef.current = setTimeout(() => {
+						selection.clear()
+					}, HOLD_MS)
+				}
 
 				return
 			}
@@ -1157,6 +1211,7 @@ export function ShapeEditLayer({
 		pendingRef.current = undefined
 		handlePressRef.current = undefined
 		frameRef.current = undefined
+		clearTimeout(holdRef.current)
 
 		if (rafRef.current !== 0) cancelAnimationFrame(rafRef.current)
 
@@ -1260,6 +1315,8 @@ export function ShapeEditLayer({
 		// A plain click on a text placeholder, text box or table, released without a drag: the caret goes where it landed.
 		if (pending?.kind === "move" && pending.enter !== undefined && !cancelled && slide !== undefined)
 			onEnterText?.({ slide, id: pending.enter }, { x: pending.start.x / EMU_PER_PX, y: pending.start.y / EMU_PER_PX })
+
+		if (pending?.kind === "tap" && !pending.additive && !cancelled) selection.clear()
 
 		if (pending?.kind === "marquee" && !cancelled) {
 			const end = slidePoint(event)
@@ -1564,11 +1621,27 @@ export function ShapeEditLayer({
 		onEnterText({ slide, id: shape.id }, { x: point.x / EMU_PER_PX, y: point.y / EMU_PER_PX })
 	}
 
+	const describe = (): string => {
+		const only = selected.length === 1 ? selected[0] : undefined
+
+		if (only === undefined) return labels.describe(selected)
+
+		const said = (shape: SlideShape): string => labels.describe([shape], { text: shapeText(render, shape) })
+		const name = said(only)
+		const twin = level.some(shape => shape.id !== only.id && shape.role === only.role && said(shape) === name)
+
+		return twin ? labels.describe([only], { text: shapeText(render, only), twin }) : name
+	}
+
 	const paths = framePaths(placed, scale, editable && placed.length <= HANDLES_LIMIT, bareLines(render, placed), cropping)
 	// The group whose members are selected, framed dashed (its box as an op left it until the render shows it).
 	const groupOutline =
 		group === undefined ? "" : framePaths([{ id: group.id, xfrm: expected?.get(group.id)?.xfrm ?? group.xfrm }], scale, false).outline
-	const announcement = labels.describe(selected)
+	const announced = selected.length === 0 ? "" : `${String(slide)}:${selected.map(shape => String(shape.id)).join()}`
+
+	// Said anew for another selection only, not as the selected shape's text changes.
+	if (announcement.of !== announced) setAnnouncement({ of: announced, text: describe() })
+
 	const keysId = useId()
 
 	return (
@@ -1761,7 +1834,7 @@ export function ShapeEditLayer({
 				aria-live="polite"
 				style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)", whiteSpace: "nowrap" }}
 			>
-				{announcement}
+				{announcement.text}
 			</div>
 		</div>
 	)

@@ -122,13 +122,15 @@ export function shapeEditLabels(t: TFunction<"preview">): ShapeEditLabels {
 	return {
 		canvas: t("previewPptxCanvasLabel"),
 		keys: t("previewPptxCanvasKeys"),
-		describe: shapes => {
+		describe: (shapes, named) => {
 			const only = shapes.length === 1 ? shapes[0] : undefined
 
 			if (only === undefined) return shapes.length === 0 ? "" : t("previewPptxSelectedMany", { count: shapes.length })
 
-			const name = t(objectKey(only))
-			const alt = only.alt?.decorative === true ? undefined : (only.alt?.descr ?? only.alt?.title)
+			const kind = t(objectKey(only))
+			const name = named?.twin === true ? t("previewPptxSelectionUnnamed", { kind, id: only.id }) : kind
+			const own = only.alt?.decorative === true ? undefined : (only.alt?.descr ?? only.alt?.title)
+			const alt = own === undefined || own === "" ? named?.text : own
 
 			return alt === undefined || alt === "" ? t("previewPptxSelectedOne", { name }) : t("previewPptxSelectedNamed", { name, alt })
 		}

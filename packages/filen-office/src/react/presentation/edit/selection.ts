@@ -691,6 +691,29 @@ export function selectedShapes(render: SlideRender | undefined, state: ShapeSele
 	return top
 }
 
+// How much of a shape's text names it.
+const TEXT_LIMIT = 100
+
+// The start of the text the shape's own layers draw (an empty placeholder's prompt), on one line: what tells it from
+// others of its kind. "" for none.
+export function shapeText(render: SlideRender | undefined, shape: SlideShape): string {
+	let out = ""
+
+	for (const index of shape.layers) {
+		const layer = render?.layers[index]
+
+		for (const text of (layer?.text ?? layer?.prompt)?.page.sourceTexts ?? []) {
+			// U+FFFC: a picture bullet or an equation.
+			out = `${out} ${text.slice(0, 2 * TEXT_LIMIT)}`.replace(/[\s\uFFFC]+/gu, " ").trim()
+
+			// By code point: no character is cut in half.
+			if (out.length > TEXT_LIMIT) return [...out].slice(0, TEXT_LIMIT).join("").trimEnd()
+		}
+	}
+
+	return out
+}
+
 // What the selection holds, for the ribbon's contextual tabs.
 export type SelectionKind = "shape" | "picture" | "table" | "chart" | "smartart" | "video" | "audio"
 

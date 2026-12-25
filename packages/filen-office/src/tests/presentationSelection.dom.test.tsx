@@ -4,10 +4,10 @@ import { createRoot, type Root } from "react-dom/client"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { DeckOp } from "../core/presentation/edit/ops"
 import { slideRef, type Xfrm } from "../core/presentation/model"
-import type { SlideLayer, SlideRender } from "../core/presentation/output"
+import type { SlideLayer, SlideRender, TextPage } from "../core/presentation/output"
 import type { CommandResult } from "../dom/presentation/protocol"
 import { OBJECT_COMMANDS, type ObjectKeyBindings } from "../react/presentation/edit/keyboard"
-import { HIT_MARGIN_PX, ShapeEditLayer, type ShapeEditLayerProps } from "../react/presentation/edit/overlay"
+import { HIT_MARGIN_PX, ShapeEditLayer, type ShapeEditLabels, type ShapeEditLayerProps } from "../react/presentation/edit/overlay"
 import { createShapeSelection, type ShapeSelection } from "../react/presentation/edit/selection"
 import { budget, cpuMs } from "./timing"
 
@@ -239,5 +239,96 @@ describe("the slide canvas layer", () => {
 		expect(paths[1]?.length).toBeGreaterThan(0)
 		expect(paths[2]).toBe("")
 		expect(paths[3]).toBe("")
+	})
+})
+
+describe("what the canvas layer says of the selected object", () => {
+	const LABELS: ShapeEditLabels = {
+		canvas: "Slide editor",
+		describe: (shapes, named) => {
+			const only = shapes.length === 1 ? shapes[0] : undefined
+
+			if (only === undefined) return shapes.length === 0 ? "" : `${String(shapes.length)} selected`
+
+			return [only.role, only.alt?.descr ?? named?.text, ...(named?.twin === true ? [`#${String(only.id)}`] : [])].join("|")
+		}
+	}
+	const page = (...texts: string[]): TextPage => ({ page: { sourceTexts: texts } }) as unknown as TextPage
+	const filled = (...layers: readonly Partial<SlideLayer>[]): SlideRender => {
+		const plain = renderOf(layers.map((_layer, index) => box(index * 60, 0, 50, 50)))
+
+		return { ...plain, layers: plain.layers.map((layer, index) => ({ ...layer, role: "placeholder", ...layers[index] })) }
+	}
+	const said = (): string => layerRoot().querySelector("[aria-live]")?.textContent ?? ""
+	const tab = (): string => {
+		act(() => {
+			layerRoot().dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Tab", code: "Tab" }))
+		})
+
+		return said()
+	}
+	const again = (render: SlideRender): void => {
+		act(() => {
+			root.render(
+				<ShapeEditLayer
+					render={render}
+					size={{ cx: 960 * EMU, cy: 540 * EMU }}
+					scale={1}
+					selection={selection}
+					editable
+					bindings={BINDINGS}
+					labels={LABELS}
+					command={() => Promise.resolve(answer)}
+				/>
+			)
+		})
+	}
+
+	it("each one's text, or an empty placeholder's prompt", () => {
+		mount(filled({ text: page("Quarterly\n report", "", "2026") }, { prompt: page("Click to add text") }, { text: page("Agenda") }), {
+			labels: LABELS
+		})
+		expect(said()).toBe("")
+		expect([tab(), tab(), tab()]).toEqual(["placeholder|Quarterly report 2026", "placeholder|Click to add text", "placeholder|Agenda"])
+	})
+
+	it("a long text's start only", () => {
+		mount(filled({ text: page("word ".repeat(5000), "tail") }), { labels: LABELS })
+
+		const text = tab()
+
+		expect(text.startsWith("placeholder|word word")).toBe(true)
+		expect(text.length).toBeLessThanOrEqual("placeholder|".length + 100)
+	})
+
+	it("tells objects apart that would read the same", () => {
+		mount(
+			filled(
+				{ text: page("Same") },
+				{ text: page("Same") },
+				{ text: page("Other") },
+				{ role: "shape" },
+				{ role: "shape" },
+				{ role: "picture" }
+			),
+			{ labels: LABELS }
+		)
+		expect([tab(), tab(), tab(), tab(), tab(), tab()]).toEqual([
+			"placeholder|Same|#2",
+			"placeholder|Same|#3",
+			"placeholder|Other",
+			"shape||#5",
+			"shape||#6",
+			"picture|"
+		])
+	})
+
+	it("says nothing anew while the object stays selected and its text changes", () => {
+		mount(filled({ text: page("Draft") }, { text: page("Agenda") }), { labels: LABELS })
+		expect(tab()).toBe("placeholder|Draft")
+		again(filled({ text: page("Draft two") }, { text: page("Agenda") }))
+		expect(said()).toBe("placeholder|Draft")
+		expect(tab()).toBe("placeholder|Agenda")
+		expect(tab()).toBe("placeholder|Draft two")
 	})
 })
