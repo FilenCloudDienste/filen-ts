@@ -166,8 +166,13 @@ export class StageMirror implements ShowMirror {
 
 		for (const parent of parents) this.reconcile(parent)
 
-		// Moved nodes are still in the stage (their copies moved with them); the rest go.
-		for (const node of removed) if (!this.source.contains(node)) this.forget(node)
+		// A node moved under a copied parent keeps its copy (it moved with it). One gone from the stage, or moved to where
+		// nothing is copied (the carry host), is let go.
+		for (const node of removed) {
+			const parent = node.parentNode
+
+			if (parent === null || !this.source.contains(node) || (parent !== this.source && !this.copies.has(parent))) this.forget(node)
+		}
 
 		for (const [element, names] of attributes) this.attributes(element, names)
 	}
@@ -217,9 +222,9 @@ export class StageMirror implements ShowMirror {
 
 	private copyOfCanvas(source: HTMLCanvasElement): HTMLCanvasElement {
 		const copy = this.document.createElement("canvas")
-		// A slide's layer bitmaps never change once drawn; what is drawn outside a slide box (a transition's pieces and
-		// WebGL) and tints do.
-		const dynamic = source.classList.contains("fo-show-tint") || source.closest("[data-fo-show-slide]") === null
+		// A slide's layer bitmaps change only with their size (also while a transition holds one outside its slide); a
+		// transition's cut pieces, WebGL and tints at any frame.
+		const dynamic = !source.classList.contains("fo-show-bitmap")
 
 		copyLook(source, copy)
 		this.canvases.set(copy, { source, dynamic })
@@ -392,7 +397,7 @@ export class StageMirror implements ShowMirror {
 		}
 	}
 
-	// A node gone from the stage: its copy and everything copied in it.
+	// A node no longer copied: its copy and everything copied in it.
 	private forget(node: Node): void {
 		const copy = this.copies.get(node)
 
@@ -424,10 +429,9 @@ export class StageMirror implements ShowMirror {
 	}
 }
 
-// Keeps one copy of the stage in the presenter's view, on whichever controller drives the show: a player that
-// re-renders hands over a new controller, and the view may mount before or after it. A ref callback detached and
-// attached again with the same controller in one commit keeps the copy (it is released in a microtask only when no
-// controller came back).
+// Keeps one copy of the stage in the presenter's view, on whichever controller drives the show: each player has its own,
+// and the view may mount before or after it. A ref callback detached and attached again with the same controller in one
+// commit (a page that renders again) keeps the copy: it is released in a microtask only when no controller came back.
 export class ShowMirrorLink {
 	private controller: ShowController | undefined
 	private target: HTMLElement | undefined

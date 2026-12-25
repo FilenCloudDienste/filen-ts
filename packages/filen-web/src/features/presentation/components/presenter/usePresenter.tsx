@@ -118,7 +118,7 @@ class PresenterLive {
 		this.bindings = bindings
 	}
 
-	// A show is running (its controller may be swapped for a new one by a re-render in between).
+	// A show is running (a re-render detaches and attaches its controller in between).
 	running = false
 	// "Keep" was chosen: the prompt closing does not discard the ink being added.
 	keeping = false
@@ -288,7 +288,7 @@ export function usePresenter({
 
 			live.detach(controller)
 
-			// A player that re-renders hands over a new controller in the same commit; one that unmounted leaves
+			// A player that re-renders attaches its controller again in the same commit; one that unmounted leaves
 			// none, and the show is over for the presenter side.
 			queueMicrotask(() => {
 				if (live.controller === undefined && live.running) finish()

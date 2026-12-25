@@ -14,9 +14,9 @@ import {
 } from "@filen/office/react/presentation"
 import "@/lib/i18n"
 
-// The presenter side wired to the stage through DeckSlideShow, as the deck's show layer does it: the player's ref
-// handle (a new one on every render), the stage going away without an "ended" event (full screen left), and the stage
-// out of reach while the presenter view covers it.
+// The presenter side wired to the stage through DeckSlideShow, as the deck's show layer does it: a player
+// whose ref handle is a new one on every render, the stage going away without an "ended" event (full screen left), and
+// the stage out of reach while the presenter view covers it.
 
 vi.mock("@/lib/storage/adapter", () => ({
 	kvGetJson: () => Promise.resolve(null),

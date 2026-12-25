@@ -178,6 +178,27 @@ export function SlideShow(props: SlideShowProps) {
 	// When a key opened the menu: the browser's contextmenu for that same key (the Menu key's comes on keyup) is not a
 	// second one.
 	const keyedMenu = useRef<number | undefined>(undefined)
+	// One for the player's life: a page's new ref callback gets the same one, so what is kept by controller (the presenter's
+	// copy of the stage) stays.
+	const [controller] = useState(() => {
+		// first/last: the running show's first and last slide (Home/End of the presenter's keys).
+		const forward: ShowController & { first(): void; last(): void; nextHidden(): void } = {
+			start: from => playerRef.current?.start(from) ?? Promise.resolve({ kind: "refused", reason: "closed" }),
+			next: () => playerRef.current?.next(),
+			prev: () => playerRef.current?.prev(),
+			goto: target => playerRef.current?.goto(target),
+			black: () => playerRef.current?.black(),
+			white: () => playerRef.current?.white(),
+			end: () => playerRef.current?.end(),
+			first: () => playerRef.current?.first(),
+			last: () => playerRef.current?.last(),
+			nextHidden: () => playerRef.current?.nextHidden(),
+			on: (type, listener) => playerRef.current?.on(type, listener) ?? (() => undefined),
+			mirror: (target, ratio) => playerRef.current?.mirror(target, ratio)
+		}
+
+		return forward
+	})
 	const slideWidth = size.cx / EMU_PER_PX
 	const slideHeight = size.cy / EMU_PER_PX
 	const shownRef = index === undefined ? undefined : slides[index]?.ref
@@ -255,25 +276,7 @@ export function SlideShow(props: SlideShowProps) {
 		playerRef.current?.update(playerProps(props))
 	})
 
-	useImperativeHandle(ref, () => {
-		// first/last: the running show's first and last slide (Home/End of the presenter's keys).
-		const controller: ShowController & { first(): void; last(): void; nextHidden(): void } = {
-			start: from => playerRef.current?.start(from) ?? Promise.resolve({ kind: "refused", reason: "closed" }),
-			next: () => playerRef.current?.next(),
-			prev: () => playerRef.current?.prev(),
-			goto: target => playerRef.current?.goto(target),
-			black: () => playerRef.current?.black(),
-			white: () => playerRef.current?.white(),
-			end: () => playerRef.current?.end(),
-			first: () => playerRef.current?.first(),
-			last: () => playerRef.current?.last(),
-			nextHidden: () => playerRef.current?.nextHidden(),
-			on: (type, listener) => playerRef.current?.on(type, listener) ?? (() => undefined),
-			mirror: (target, ratio) => playerRef.current?.mirror(target, ratio)
-		}
-
-		return controller
-	}, [])
+	useImperativeHandle(ref, () => controller, [controller])
 
 	// A kiosk is driven by its actions, triggers and timings only: no menu.
 	const menu = (x: number, y: number, stage: HTMLElement): void => {

@@ -140,6 +140,36 @@ describe("StageMirror", () => {
 		expect([...target.querySelectorAll("canvas")].map(copy => (copy as HTMLCanvasElement).width)).toContain(50)
 	})
 
+	it("draws a bitmap once also when a transition holds it outside its slide as it is first copied", () => {
+		const { host, slide, layer, bitmap } = stage()
+
+		slide.remove()
+
+		const { mirror } = mirrorOf(host)
+		const piece = document.createElement("div")
+
+		// A 3D transition that keeps the backdrop still takes its canvas in the task that shows the slide.
+		piece.className = "fo-show-piece fo-show-backdrop"
+		host.append(slide)
+		piece.append(bitmap)
+		host.append(piece)
+		mirror.frame()
+
+		const copy = mirror.copyOf(bitmap)
+
+		layer.prepend(bitmap)
+		piece.remove()
+		mirror.frame()
+		mirror.frame()
+		expect(mirror.copyOf(bitmap)).toBe(copy)
+		expect(drawn.map(entry => entry.args[0])).toEqual([bitmap])
+
+		// Drawn again at the same size (a new width, whatever its value): copied again.
+		bitmap.setAttribute("width", "400")
+		mirror.frame()
+		expect(drawn).toHaveLength(2)
+	})
+
 	it("keeps a moved node's copy, and frees what left the stage", () => {
 		const { host, slide, layer, bitmap } = stage()
 		const { mirror, target } = mirrorOf(host)
@@ -202,6 +232,42 @@ describe("StageMirror", () => {
 		box.remove()
 		mirror.frame()
 		expect(cancel).toHaveBeenCalledWith(2)
+	})
+
+	it("lets go of a playing video moved to the carry host, which is not copied", () => {
+		const { host, slide, layer } = stage()
+		const { mirror } = mirrorOf(host)
+		const box = document.createElement("div")
+		const video = document.createElement("video")
+		const carried = document.createElement("div")
+		const cancel = vi.fn()
+
+		box.style.cssText = "position:absolute;width:160px;height:90px"
+		Object.defineProperties(video, {
+			requestVideoFrameCallback: { value: () => 7 },
+			cancelVideoFrameCallback: { value: cancel }
+		})
+		box.append(video)
+		layer.append(box)
+		mirror.frame()
+
+		const copy = mirror.copyOf(video) as HTMLCanvasElement
+
+		expect(copy.width).toBe(160)
+
+		carried.className = "fo-show-carried"
+		host.append(carried)
+		carried.append(box)
+		mirror.frame()
+		expect(cancel).toHaveBeenCalledExactlyOnceWith(7)
+		expect(mirror.copyOf(video)).toBeUndefined()
+		expect(mirror.copyOf(box)).toBeUndefined()
+		expect(copy.width).toBe(0)
+
+		// Back on a slide: copied anew.
+		slide.append(box)
+		mirror.frame()
+		expect(mirror.copyOf(video)?.isConnected).toBe(true)
 	})
 
 	it("lets go of the stage when released", () => {
