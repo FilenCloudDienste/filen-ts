@@ -141,3 +141,57 @@ describe("SUBTOTAL over hidden rows", () => {
 		session.close()
 	})
 })
+
+describe("Subtotal over many groups", () => {
+	it("is undone after a further edit, and redone, with a formula in every row", async () => {
+		const ROWS = 3000
+		const GROUPS = 600
+		const body = sheetBody([
+			["Group", "Count", "Double"],
+			...Array.from({ length: ROWS }, (_, k) => [Math.floor((k * GROUPS) / ROWS), k, { f: `B${String(k + 2)}*2`, v: k * 2 }])
+		])
+		const { session } = await openKeys({ sheets: [{ name: "S", body }] })
+		const rows = async (): Promise<number> => (await session.layout(0)).rowCount
+		const set = async (text: string): Promise<void> =>
+			ok(
+				await session.command({
+					type: "cells.set",
+					sheet: 0,
+					cells: { rows: Uint32Array.of(1), cols: Uint16Array.of(1), inputs: [text] }
+				})
+			)
+
+		await session.intent()
+		await set("5")
+		ok(
+			await session.command({
+				type: "data.subtotal",
+				sheet: 0,
+				range: { startRow: 0, startCol: 0, endRow: ROWS, endCol: 2 },
+				groupBy: 0,
+				fn: 9,
+				columns: [1],
+				replace: false,
+				labels: { group: "{value} Total", grand: "Grand" }
+			})
+		)
+		expect(await rows()).toBe(ROWS + GROUPS + 2)
+		expect(await shown(session, 6, 1)).toBe("15")
+		await set("6")
+
+		for (let k = 0; k < 2; k++) ok(await session.undo())
+
+		expect(await rows()).toBe(ROWS + 1)
+		expect([await shown(session, 6, 1), await shown(session, 6, 2)]).toEqual(["5", "10"])
+
+		// What was typed before it is still there to undo.
+		expect((await session.undo()).ok).toBe(true)
+		expect(await shown(session, 1, 2)).toBe("0")
+
+		for (let k = 0; k < 2; k++) ok(await session.redo())
+
+		expect(await rows()).toBe(ROWS + GROUPS + 2)
+		expect([await shown(session, 6, 1), await shown(session, 7, 2)]).toEqual(["15", "10"])
+		session.close()
+	}, 60_000)
+})

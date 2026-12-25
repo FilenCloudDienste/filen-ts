@@ -54,7 +54,7 @@ import { MODEL_SECTIONS, PLAIN_SECTIONS, rewriteSection, sectionKnown, viewsName
 import { formatRef, parseRef } from "./sqref"
 import { linkTargets, liveRelationships, refState, type RefState } from "./state"
 import { readTable, rewriteTable, shiftTable, tableEdit, withoutTableParts, type TableInfo, type TableShift } from "./tables"
-import type { TableEdit } from "./structured"
+import { columnKey, type TableEdit } from "./structured"
 import { shiftCols, shiftMerges, shiftRowRuns, shiftView } from "./views"
 
 // A structure edit's effect on every construct of the catalogue, planned before anything changes: a plan to apply
@@ -83,9 +83,11 @@ export interface RefPlan {
 	readonly lostFormulas: ReadonlyMap<SheetId, Uint32Array>
 	// What the plan holds to be undone.
 	readonly bytes: number
-	// Cells shifted in a band: the plan moves no cell (the caller does), and these header cells name the table
-	// columns the edit adds, each formatted as the cell at `styleFrom` (a column of the header row).
+	// The header cells naming the table columns the edit adds, each formatted as the cell at `styleFrom` (a column of the
+	// header row). The plan writes them, but for cells shifted in a band: it moves no cell then, and the caller does both.
 	readonly headers: readonly TableHeader[]
+	// Of a folded plan (planRefEdit): the formula changes its apply and revert leave out.
+	readonly foldedFormulas: ReadonlyMap<SheetId, SheetFormulaPlan>
 	apply(): void
 	revert(): void
 }
@@ -304,9 +306,12 @@ export function lastSegment(type: string): string {
 	return type.slice(type.lastIndexOf("/") + 1)
 }
 
-export async function planRefEdit(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlanResult> {
+// `folded`: a move of rows or columns after another of the same command, undone with it as one. The formula changes are
+// left to the caller (foldedFormulas), and a deletion's revert opens its rows or columns empty: the first move's puts
+// every cell back.
+export async function planRefEdit(workbook: XlsxWorkbookModel, edit: RefEdit, folded = false): Promise<RefPlanResult> {
 	try {
-		return { ok: true, plan: await plan(workbook, edit) }
+		return { ok: true, plan: await plan(workbook, edit, folded) }
 	} catch (error) {
 		if (error instanceof RefRefused) return { ok: false, refusal: error.refusal }
 
@@ -314,7 +319,7 @@ export async function planRefEdit(workbook: XlsxWorkbookModel, edit: RefEdit): P
 	}
 }
 
-async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan> {
+async function plan(workbook: XlsxWorkbookModel, edit: RefEdit, folded: boolean): Promise<RefPlan> {
 	const state = refState(workbook)
 	const target = workbook.sheet(edit.sheet)
 
@@ -603,7 +608,7 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 				const column = table.columns.find(candidate => candidate.id === source.table?.column)
 
 				if (change?.deleted === true) refuse("structureLocked", construct)
-				if (change?.deleted === false && column !== undefined && change.columns.has(column.name.toUpperCase()))
+				if (change?.deleted === false && column !== undefined && change.columns.has(columnKey(column.name)))
 					refuse("structureLocked", construct)
 			}
 		}
@@ -635,14 +640,15 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 			})
 		}
 
-		planSheet(workbook, entry, model, job, steps, formulaPlans, touch)
+		planSheet(workbook, entry, model, job, steps, formulaPlans, folded, touch)
 	}
 
 	const headers: TableHeader[] = []
 
 	if (shift !== null && targetModel !== null) {
-		if (shift.band === undefined) planCells(workbook, target, targetModel, shift, [...tableShifts.values()], steps, touch)
-		else appendAll(headers, tableHeaders(shift, [...tableShifts.values()]))
+		if (shift.band === undefined) planCells(workbook, target, targetModel, shift, [...tableShifts.values()], steps, folded, touch)
+
+		appendAll(headers, tableHeaders(shift, [...tableShifts.values()]))
 	}
 
 	// --- Defined names and the workbook's other children ---
@@ -796,7 +802,8 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		all.set(restored, cells.length + children.length)
 		formulaCells.set(id, all)
 		lostFormulas.set(id, all.subarray(0, cells.length + children.length))
-		bytes += changes.length * CHANGE_BYTES + all.byteLength
+
+		if (!folded) bytes += changes.length * CHANGE_BYTES + all.byteLength
 	}
 
 	return {
@@ -806,6 +813,7 @@ async function plan(workbook: XlsxWorkbookModel, edit: RefEdit): Promise<RefPlan
 		lostFormulas,
 		bytes,
 		headers,
+		foldedFormulas: folded ? formulaPlans : new Map(),
 		apply: () => {
 			for (const step of steps) step.apply()
 		},
@@ -823,6 +831,7 @@ function planSheet(
 	job: RefJob,
 	steps: Step[],
 	formulaPlans: Map<SheetId, SheetFormulaPlan>,
+	folded: boolean,
 	touch: (construct: RefConstruct) => void
 ): void {
 	const state = refState(workbook)
@@ -831,7 +840,8 @@ function planSheet(
 
 	if (plan.changes.length > 0) {
 		formulaPlans.set(entry.id, plan)
-		steps.push(formulaStep(workbook, model, plan.changes, plan.cells))
+
+		if (!folded) steps.push(formulaStep(workbook, model, plan.changes, plan.cells))
 	}
 
 	if (shift !== null) {
@@ -845,9 +855,11 @@ function planSheet(
 		const viewsByModel =
 			(marked?.has("sheetViews") === true && !state.ownsSection(marked.get("sheetViews"))) ||
 			(views === undefined && model.shiftSource !== undefined)
+		// Views an edit gave a sheet whose source has none are held by the catalogue alone.
+		const hasViews = views !== undefined || state.heldSections(model).includes("sheetViews")
 		let viewStep: Step | null = null
 
-		if (views !== undefined && !viewsByModel) {
+		if (hasViews && !viewsByModel) {
 			const before = state.sectionMarkup(model, "sheetViews")
 			const after = before.map(markup => rewriteSection("sheetViews", markup, job))
 			const markup = after.join("")
@@ -928,7 +940,8 @@ function shiftDimension(markup: string, job: RefJob): string {
 	return markup.slice(0, ref.index) + ref[0].replace(ref[1] ?? "", text) + markup.slice(ref.index + ref[0].length)
 }
 
-function formulaStep(
+// Formula records written, the rows of `cells` (rows, cols) with them.
+export function formulaStep(
 	workbook: XlsxWorkbookModel,
 	model: XlsxSheetModel,
 	changes: readonly FormulaChange[],
@@ -1043,6 +1056,7 @@ function planCells(
 	shift: AxisShift,
 	tables: readonly TableShift[],
 	steps: Step[],
+	folded: boolean,
 	touch: (construct: RefConstruct) => void
 ): void {
 	const store = model.store as SheetStore
@@ -1066,7 +1080,7 @@ function planCells(
 			// rather than copied for a snapshot (a delete keeps the blocks it takes). The snapshot keeps the blocks'
 			// columns too, a delete of rows as well: a later insert of columns shifts them in place, and its undo shifts
 			// back a copy instead when a cell edit copied the block meanwhile.
-			snapshot = shift.type === "delete" ? new StoreSnapshot(store, true) : null
+			snapshot = shift.type === "delete" && !folded ? new StoreSnapshot(store, true) : null
 			flags =
 				shift.axis === "cols" && shift.type === "insert"
 					? store.blocks.filter(block => block.colExtent > shift.at).map(block => ({ block, flags: block.rowFlags.slice() }))
@@ -1115,6 +1129,9 @@ function planCells(
 					if (blocks.has(saved.block) && saved.block.rowCount === saved.flags.length) saved.block.rowFlags.set(saved.flags)
 
 				flags = []
+			} else if (folded) {
+				if (shift.axis === "rows") store.insertRows(shift.at, shift.count)
+				else store.insertCols(shift.at, shift.count)
 			} else {
 				;(snapshot as StoreSnapshot | null)?.restore(store)
 			}

@@ -1,4 +1,4 @@
-import { orderedAxisSpans, moveAxisSpans } from "../../sheet/axisSpans"
+import { orderedAxisSpans } from "../../sheet/axisSpans"
 import {
 	rowSpans,
 	subtotalAt,
@@ -18,7 +18,7 @@ import { setCells } from "./cells"
 import type { XlsxDocument } from "./document"
 import { applyFormat } from "./format"
 import { groupsOf, outlineAxis, rowPieces, type OutlineSpan } from "./outline"
-import { moveAxis } from "./structure-basic"
+import { moveSpans } from "./structure-basic"
 import { Steps } from "./tables"
 
 // Subtotal and Remove All over a workbook, each one undo step: the rows inserted (or deleted) as axis.insert and
@@ -102,9 +102,7 @@ async function removeSubtotals(
 	if (refusal !== null) return { refused: refusal }
 
 	if (spans.length > 0) {
-		const deleted = await moveAxisSpans(orderedAxisSpans(spans, SHEET_MAX_ROWS), changes, span =>
-			moveAxis(document, sheet, "rows", "delete", span.at, span.count, changes, slicing)
-		)
+		const deleted = await moveSpans(document, sheet, "rows", "delete", orderedAxisSpans(spans, SHEET_MAX_ROWS), changes, slicing)
 		const failed = await steps.add(deleted, changes)
 
 		if (failed !== null) return { refused: failed }
@@ -175,9 +173,7 @@ export async function subtotal(
 		if (ungrouped !== null) return { refused: ungrouped }
 	}
 
-	const inserted = await moveAxisSpans(orderedAxisSpans(plan.inserts, SHEET_MAX_ROWS), changes, span =>
-		moveAxis(document, sheet, "rows", "insert", span.at, span.count, changes, slicing)
-	)
+	const inserted = await moveSpans(document, sheet, "rows", "insert", orderedAxisSpans(plan.inserts, SHEET_MAX_ROWS), changes, slicing)
 	const failed = await steps.add(inserted, changes)
 
 	if (failed !== null) return { refused: failed }

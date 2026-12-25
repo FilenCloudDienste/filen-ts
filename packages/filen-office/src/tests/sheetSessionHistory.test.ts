@@ -333,6 +333,49 @@ describe("sheet data undo steps keep", () => {
 		session.close()
 	})
 
+	it("keeps the sheet once, however many columns or rows one command deletes", async () => {
+		for (const axis of ["cols", "rows"] as const) {
+			const { session, document, sheets, held, weight, content } = await openWorkbook()
+			const sheet = sheets[0] ?? 0
+			const before = content()
+			const sheetBytes = (document.store(sheet)?.blocks ?? []).reduce((sum, block) => sum + block.bytes(), 0)
+
+			changeOf(await session.command({ type: "axis.delete", sheet, axis, spans: [0, 2, 4, 6].map(at => ({ at, count: 1 })) }))
+
+			const after = content()
+
+			expect(held()).toBeLessThanOrEqual(sheetBytes)
+			expect(weight()).toBeLessThan(sheetBytes * 2.5)
+			await session.undo()
+			expect(content()).toBe(before)
+			await session.redo()
+			expect(content()).toBe(after)
+			session.close()
+		}
+	})
+
+	it("counts a formula once, however many rows one command inserts or deletes", async () => {
+		const FORMULAS = 1000
+		const rows = Array.from(
+			{ length: FORMULAS },
+			(_, k) =>
+				`<row r="${k + 1}"><c r="A${k + 1}"><v>${k}</v></c><c r="B${k + 1}"><f>SUM(A$1:A${k + 1})</f><v>${(k * (k + 1)) / 2}</v></c></row>`
+		)
+
+		for (const type of ["axis.insert", "axis.delete"] as const) {
+			const { session, info } = await openFixture({ sheets: [{ name: "One", body: `<sheetData>${rows.join("")}</sheetData>` }] })
+			const spans = Array.from({ length: 50 }, (_, k) => ({ at: 10 + k * 10, count: 1 }))
+
+			changeOf(await session.command({ type, sheet: info.activeSheet, axis: "rows", spans } as SheetCommand))
+
+			// The first move keeps its own of each, the rest another: a record and a result, 216 bytes.
+			const { weight } = (session as unknown as { readonly history: { readonly weight: number } }).history
+
+			expect(weight).toBeLessThan(2 * FORMULAS * 256 + 50 * 2048)
+			session.close()
+		}
+	})
+
 	it("evicts older steps for the sheet data they keep, and undoes the kept ones exactly", async () => {
 		const { session, sheets, steps, content } = await openWorkbook(2_000_000)
 		const sheet = sheets[0] ?? 0

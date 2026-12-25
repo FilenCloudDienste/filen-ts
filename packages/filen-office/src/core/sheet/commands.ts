@@ -22,10 +22,10 @@ import { dataSummaryFeature } from "../xlsx/edit/dataSummary"
 import { whatIfFeature } from "../xlsx/edit/whatIf"
 import { subtotalFeature } from "../xlsx/edit/subtotal"
 import { tablesFeature } from "../xlsx/edit/tables"
-import { addSheet, moveAxis, renameSheet } from "../xlsx/edit/structure-basic"
+import { addSheet, moveSpans, renameSheet } from "../xlsx/edit/structure-basic"
 import { STRUCTURE_FEATURES } from "../xlsx/edit/structure-features"
 import type { SheetEvent, SheetOpenFailure, SheetOpened, SheetSessionOptions } from "./protocol"
-import { axisMoveOrder, moveAxisSpans } from "./axisSpans"
+import { axisMoveOrder } from "./axisSpans"
 import { conditionalFormattingFeature } from "./cf/xlsx"
 import { sparklinesFeature } from "./sparkline/xlsx"
 import { xlsxClipboardHtmlFeature } from "./clipboard/xlsx"
@@ -162,16 +162,12 @@ export const axisFeature = defineSheetFeature<XlsxDocument>({
 		"axis.insert": {
 			info: { write: true },
 			run: (context, command) =>
-				moveAxisSpans(axisMoveOrder(command), context.changes, span =>
-					moveAxis(context.doc, command.sheet, command.axis, "insert", span.at, span.count, context.changes, context.slicing)
-				)
+				moveSpans(context.doc, command.sheet, command.axis, "insert", axisMoveOrder(command), context.changes, context.slicing)
 		},
 		"axis.delete": {
 			info: { write: true },
 			run: (context, command) =>
-				moveAxisSpans(axisMoveOrder(command), context.changes, span =>
-					moveAxis(context.doc, command.sheet, command.axis, "delete", span.at, span.count, context.changes, context.slicing)
-				)
+				moveSpans(context.doc, command.sheet, command.axis, "delete", axisMoveOrder(command), context.changes, context.slicing)
 		},
 		"axis.resize": {
 			info: { write: true },
@@ -185,7 +181,18 @@ export const axisFeature = defineSheetFeature<XlsxDocument>({
 		}
 	},
 	queries: {
-		fitSample: { run: (context, request) => fitSample(context.doc, request.sheet, request.axis, request.index, request.limit) }
+		fitSample: {
+			run: (context, request) =>
+				fitSample(
+					context.doc,
+					request.sheet,
+					request.axis,
+					request.index,
+					request.limit,
+					request.fitted,
+					context.yielding?.slicing.now
+				)
+		}
 	}
 })
 

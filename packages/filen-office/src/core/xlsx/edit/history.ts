@@ -61,7 +61,7 @@ export function cellState(store: XlsxSheetStore, row: number, col: number, shown
 // Writes a cell back as it was (the document's own writer, which keeps shared string counts and change marks).
 export type CellWriter = (sheet: SheetId, row: number, col: number, state: CellState) => void
 
-const ENTRY_BYTES = 120
+export const ENTRY_BYTES = 120
 
 // A cell's key in a log: sheet ids stay below 2^18 in a session, so the key stays exact.
 function logKey(sheet: SheetId, row: number, col: number): number {

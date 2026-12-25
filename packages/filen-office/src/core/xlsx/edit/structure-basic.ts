@@ -6,6 +6,7 @@ import {
 	SHEET_MAX_EDIT_CELLS,
 	SHEET_MAX_ROWS,
 	type SheetAxis,
+	type SheetAxisSpan,
 	type SheetId,
 	type SheetRange,
 	type SheetRefusal
@@ -23,6 +24,7 @@ import { CellKind, FormulaKind, RowFlag, type XlsxSheetEntry, type XlsxSheetMode
 import { XlsxSheet } from "../read/index"
 import { preimage, type AxisShift } from "../refs/axis"
 import { planRefEdit, type RefPlan } from "../refs/plan"
+import { moveAxisSpans } from "../../sheet/axisSpans"
 import { relationshipType } from "../write/index"
 import type { XlsxDocument } from "./document"
 import { StyleLimitError, appendXf, reportLogged, restoreEngineCells, restoringEngine } from "./format"
@@ -30,6 +32,7 @@ import { holdsLockedCell } from "./lockedCells"
 import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
 import { CellLog, rowState, type CellState } from "./history"
+import { SpanFold } from "./spanFold"
 
 // Rows and columns inserted or deleted, and sheets added and renamed. Every construct that refers to cells moves
 // through the references catalogue (refs/plan.ts), or the edit is refused with the construct that cannot move.
@@ -122,7 +125,22 @@ function linesOf(axis: SheetAxis, at: number, count: number): SheetRange {
 		: { startRow: 0, startCol: at, endRow: SHEET_MAX_ROWS - 1, endCol: at + count - 1 }
 }
 
-// axis.insert and axis.delete.
+// Moves over several spans, in the order given (axisMoveOrder), as one step.
+export function moveSpans(
+	document: XlsxDocument,
+	sheet: SheetId,
+	axis: SheetAxis,
+	type: "insert" | "delete",
+	spans: readonly SheetAxisSpan[] | SheetRefusal,
+	changes: SheetChangeSink,
+	slicing?: Slicing
+): Promise<SheetHandled> {
+	const fold = new SpanFold()
+
+	return moveAxisSpans(spans, changes, ({ at, count }) => moveAxis(document, sheet, axis, type, at, count, changes, slicing, fold))
+}
+
+// axis.insert and axis.delete of one span. `fold`: what the moves of one command keep together (moveSpans).
 export async function moveAxis(
 	document: XlsxDocument,
 	sheet: SheetId,
@@ -131,7 +149,8 @@ export async function moveAxis(
 	at: number,
 	count: number,
 	changes: SheetChangeSink,
-	slicing?: Slicing
+	slicing?: Slicing,
+	fold = new SpanFold()
 ): Promise<SheetHandled> {
 	const target = document.entry(sheet)
 	const limit = axis === "rows" ? SHEET_MAX_ROWS : SHEET_MAX_COLS
@@ -172,19 +191,22 @@ export async function moveAxis(
 	if (engineRefusal === "spill") return { refused: { reason: "arrayFormula", detail: "spill" } }
 	if (engineRefusal === "tooLarge") return { refused: { reason: "tooLarge", detail: "engine" } }
 
-	const planned = await planRefEdit(document.workbook, { kind: "axis", sheet, shift: edit })
+	const place = fold.moves
+	const planned = await planRefEdit(document.workbook, { kind: "axis", sheet, shift: edit }, place > 0)
 
 	if (!planned.ok) return { refused: planned.refusal }
 
-	const plan = planned.plan
+	// Nothing below may hold the plan: a move after the first keeps none of its formulas.
+	const { apply, revert, headers } = planned.plan
+	const lostFormulas: RefPlan["lostFormulas"] = place > 0 ? new Map() : planned.plan.lostFormulas
 	const calculations = document.calculations
 
-	// The cells a deletion takes: given back to the engine on undo.
-	const removed: { row: number; col: number }[] = []
-	// Whether an array formula or a data table is among them.
-	let removedArray = false
-
+	const taken = fold.removed.length
 	const range = linesOf(axis, at, count)
+	// What the moves before this one recalculated in cells it takes: only the results shown need putting back.
+	const gone = new CellLog()
+
+	fold.ranges.push(range)
 
 	if (type === "delete")
 		store.forEachCell(range, (row, col, slot) => {
@@ -192,16 +214,20 @@ export async function moveAxis(
 
 			if (formula < 0 && store.kind(slot) === CellKind.EMPTY) return
 
-			removed.push({ row, col })
+			fold.removed.push({ row, col })
 
 			if (formula < 0) return
 
+			const before = fold.take(sheet, formula)
+
+			if (before?.shown !== undefined) gone.touch(sheet, row, col, () => before, true)
+
 			const kind = store.formulas.kind(formula)
 
-			if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) removedArray = true
+			if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) fold.removedArray = true
 		})
 
-	const post = new CellLog()
+	let post = new CellLog()
 	const inverse: AxisEdit = { type: type === "insert" ? "delete" : "insert", axis, at, count }
 	// The defined names of one absolute cell before a deletion, by name and scope: one the deletion cuts is held by the
 	// engine as that cell in every formula reading it, and its insert on undo gives those formulas no cell back.
@@ -211,7 +237,7 @@ export async function moveAxis(
 		type === "delete" ? document.workbook.definedNames.filter(name => absoluteCell(name.formula) !== null).map(nameKey) : []
 	)
 	const forward = (): void => {
-		plan.apply()
+		apply()
 		document.nameCellsMoved()
 		document.shiftShown(sheet, edit)
 		document.structureChanged()
@@ -227,24 +253,36 @@ export async function moveAxis(
 	const engineForward = async (clock: SliceClock | undefined): Promise<RecalculatedCell[]> => {
 		const live = liveEngine()
 
-		return live === null
-			? []
-			: await document.guardedSliced(() =>
-					type === "insert"
-						? live.engine.insertSliced(live.index, axis, at, count, clock)
-						: live.engine.removeSliced(live.index, axis, at, count, clock)
-				)
-	}
-	const report = (sink: SheetChangeSink): void => {
-		for (const [formulaSheet] of plan.formulaCells) {
-			// On the edited sheet, cells past `at` are in the moved region, which `moved` invalidates.
-			const bounds = cellBounds(
-				planCellsOf(plan, formulaSheet),
-				(row, col) => formulaSheet !== sheet || (axis === "rows" ? row : col) < at
-			)
+		if (live === null) return []
 
-			if (bounds !== null) sink.content(formulaSheet, bounds)
-		}
+		const results = await document.guardedSliced(() =>
+			type === "insert"
+				? live.engine.insertSliced(live.index, axis, at, count, clock)
+				: live.engine.removeSliced(live.index, axis, at, count, clock)
+		)
+
+		if (headers.length === 0) return results
+
+		// The headers the plan writes for new table columns: a formula over them reads them too.
+		const written = headers.map(({ row, col }) => document.engineCell(model, row, col))
+
+		return [...results, ...document.guarded(() => live.engine.set(live.index, written))]
+	}
+	// The cells whose formula the move changed, as reported.
+	const changed: [SheetId, SheetRange][] = []
+
+	for (const [formulaSheet] of planned.plan.formulaCells) {
+		// On the edited sheet, cells past `at` are in the moved region, which `moved` invalidates.
+		const bounds = cellBounds(
+			planCellsOf(planned.plan, formulaSheet),
+			(row, col) => formulaSheet !== sheet || (axis === "rows" ? row : col) < at
+		)
+
+		if (bounds !== null) changed.push([formulaSheet, bounds])
+	}
+
+	const report = (sink: SheetChangeSink): void => {
+		for (const [contentSheet, bounds] of changed) sink.content(contentSheet, bounds)
 
 		reportLogged(post, sink, "content")
 		sink.moved(sheet, axis, at, type === "insert" ? count : -count)
@@ -262,18 +300,19 @@ export async function moveAxis(
 	}
 	const clock = clockOf()
 
+	let bytes = planned.plan.bytes + (fold.removed.length - taken) * 16 + gone.bytes
+
 	await turn(clock)
 	forward()
 
+	if (place > 0) bytes += fold.formulas(document, planned.plan.foldedFormulas, type === "delete")
+
 	// The names of one cell the deletion cut (upper case): undone, the formulas reading them are given again, the
 	// engine having left them #REF! where it spelled the cell.
-	const cutCellNames = new Set(
-		cellNames.size === 0
-			? []
-			: document.workbook.definedNames
-					.filter(name => cellNames.has(nameKey(name)) && absoluteCell(name.formula) === null)
-					.map(name => name.name.toUpperCase())
-	)
+	if (cellNames.size > 0)
+		for (const name of document.workbook.definedNames)
+			if (cellNames.has(nameKey(name)) && absoluteCell(name.formula) === null) fold.cutCellNames.add(name.name.toUpperCase())
+
 	const inherited = type === "insert" ? await inheritFormat(document, sheet, model, axis, at, count, post, clock) : null
 
 	await document.loadTables()
@@ -281,18 +320,45 @@ export async function moveAxis(
 	await document.applySliced(await engineForward(clock), post, changes, clock)
 	document.positionalCellsMoved(sheet, post, changes)
 	await sealSliced(document, post, clock)
+
+	fold.logged(post)
+
+	if (place > 0) {
+		reportLogged(post, changes, "content")
+
+		const { left, bytes: results } = fold.results(post)
+
+		post = left
+		bytes += results
+	}
+
+	bytes += post.bytes + (inherited?.bytes ?? 0)
+	fold.moves++
 	report(changes)
 
+	const restoreFolded = async (which: "before" | "after", sink: SheetChangeSink, clock: SliceClock | undefined): Promise<void> => {
+		const log = fold.resultLog(document)
+
+		await document.restoreLogSliced(log, which, clock)
+		reportLogged(log, sink, "content")
+	}
+
 	return {
-		bytes: plan.bytes + post.bytes + removed.length * 16 + (inherited?.bytes ?? 0),
+		bytes,
 		undo: async sink => {
 			const clock = clockOf()
 
+			if (place > 0 && place === fold.moves - 1) await restoreFolded("before", sink, clock)
+
 			await document.restoreLogSliced(post, "before", clock)
 			inherited?.revert()
-			plan.revert()
+			revert()
+
+			if (place === 1) fold.revertFormulas(document)
+
 			document.nameCellsMoved()
 			document.shiftShown(sheet, inverse)
+			await document.restoreLogSliced(gone, "before", clock)
 			document.structureChanged()
 			await document.loadTables()
 			await turn(clock)
@@ -312,16 +378,19 @@ export async function moveAxis(
 					)
 				)
 
-				if (type === "delete") {
-					const restored = [...removed, ...spillsInto(document, sheet, range)]
+				// The rows or columns of every move are back: what the engine cannot give back by itself, as the workbook has
+				// it before the command.
+				if (type === "delete" && place === 0) {
+					const { removed, cutCellNames } = fold
+					const restored = [...removed, ...fold.ranges.flatMap(area => spillsInto(document, sheet, area))]
 					// With `cleared`, evaluation is held (restoringEngine).
 					const give = async (cleared?: Set<string>): Promise<void> => {
 						await restoreEngineCells(document, sheet, restored, clock, cleared)
 
 						// A deletion's #REF! does not come back with the rows: the engine gets those formulas again, where
 						// they were before the edit.
-						for (const [formulaSheet] of plan.lostFormulas) {
-							const cells = planCellsOf({ formulaCells: plan.lostFormulas }, formulaSheet)
+						for (const [formulaSheet] of lostFormulas) {
+							const cells = planCellsOf({ formulaCells: lostFormulas }, formulaSheet)
 
 							engineSet(
 								document,
@@ -336,6 +405,8 @@ export async function moveAxis(
 							)
 						}
 
+						for (const [formulaSheet, cells] of fold.lost(document)) engineSet(document, formulaSheet, cells)
+
 						// The cells, the names and the results shown are back: each formula reading a cut name of one cell
 						// reads that cell again (nameCellsMoved spelled it so).
 						for (const [formulaSheet, cells] of document.cellsNaming(document.namesReading(cutCellNames)))
@@ -344,15 +415,17 @@ export async function moveAxis(
 
 					// Of two dynamic arrays in each other's way the one calculated first spills: with any, each part is calculated
 					// before the next, so one put back takes its cells again first. Else what reads them is recalculated once.
-					if (removedArray || document.engine?.hasSpills === true) await give()
-					else if (restored.length > 0 || plan.lostFormulas.size > 0 || cutCellNames.size > 0)
+					if (fold.removedArray || document.engine?.hasSpills === true) await give()
+					else if (restored.length > 0 || lostFormulas.size > 0 || fold.moves > 1 || cutCellNames.size > 0)
 						await restoringEngine(document, clock, give)
 				}
 
-				document.positionalCellsMoved(sheet, null, sink)
+				if (place === 0) {
+					document.positionalCellsMoved(sheet, null, sink)
 
-				// Undoing a deletion puts the sheet's cells back as they were.
-				if (type === "delete") document.snapshotRestored(sheet, calculations)
+					// Undoing a deletion puts the sheet's cells back as they were.
+					if (type === "delete") document.snapshotRestored(sheet, calculations)
+				}
 			}
 
 			report(sink)
@@ -362,6 +435,11 @@ export async function moveAxis(
 
 			await turn(clock)
 			forward()
+
+			const last = place === fold.moves - 1
+
+			if (last && place > 0) fold.applyFormulas(document)
+
 			await inherited?.apply(clock)
 			await document.loadTables()
 			await turnBeforeEngine(clock)
@@ -369,8 +447,13 @@ export async function moveAxis(
 			const results = await engineForward(clock)
 
 			await document.restoreLogSliced(post, "after", clock)
+
+			if (last && place > 0) await restoreFolded("after", sink, clock)
+
 			document.restoredResults(results)
-			document.positionalCellsMoved(sheet, null, sink)
+
+			if (last) document.positionalCellsMoved(sheet, null, sink)
+
 			report(sink)
 		}
 	}
