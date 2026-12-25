@@ -1,7 +1,11 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { BIFF12, decompileFormula, type FormulaNames } from "../core/xls/formula"
+import { SheetLossyReport, type SheetLossyFeature } from "../core/ods/convert/report"
+import { XlsReadState, type XlsSheet } from "../core/xls/sheet"
+import { XlsGlobals } from "../core/xls/workbook"
 import { xlsbToXlsx } from "../core/xls/xlsb"
+import { readXlsbComments, readXlsbSheet } from "../core/xls/xlsbSheet"
 import { readXlsbStrings } from "../core/xls/xlsbWorkbook"
 import { XlsxReadError } from "../core/xlsx/read/errors"
 import { openXlsx } from "../core/xlsx/package/open"
@@ -617,6 +621,282 @@ describe("an .xlsb read into an .xlsx", () => {
 		}).catch((thrown: unknown) => thrown)
 
 		expect(sheet instanceof Error ? sheet.message : "").not.toMatch(/^Part .* is too large$/)
+	})
+})
+
+// The conversion of a workbook of `sheets`, its parts as text; `links`: workbook records after the sheets (names, links).
+async function convert(
+	sheets: Fixture["sheets"],
+	options: { readonly names?: readonly string[]; readonly ids?: readonly string[]; readonly links?: readonly number[] } = {}
+): Promise<{ readonly files: Record<string, string>; readonly lossy: readonly SheetLossyFeature[] }> {
+	const bundles = (options.ids ?? sheets.map((_, k) => `rId${String(k + 1)}`)).flatMap((id, k) =>
+		bundle(options.names?.[k] ?? `S${String(k + 1)}`, id)
+	)
+	const { xlsx, lossy } = await xlsbToXlsx(
+		xlsbPackage({ workbook: [...rec(131), ...bundles, ...(options.links ?? []), ...rec(132)], sheets })
+	)
+
+	return { files: parts(xlsx), lossy }
+}
+
+// BrtName for the workbook or (`itab`, 0-based) a sheet.
+function name(flags: number, text: string, tokens: readonly number[], itab = 0xffffffff): number[] {
+	return rec(39, [...u32(flags), 0, ...u32(itab), ...wide(text), ...fmla(tokens), ...u32(0xffffffff)])
+}
+
+// BrtRowHdr: its height in twips and its flags (fDyZero 0x1000, fUnsynced 0x2000, fGhostDirty 0x4000).
+function row(index: number, height = 0, flags = 0): number[] {
+	return rec(0, [...u32(index), ...u32(0), ...u16(height), ...u16(flags), 0, ...u32(0)])
+}
+
+describe("what an .xlsb sheet keeps of its own", () => {
+	it("does not count the placeholder name of a newer function as lost, but counts a macro's", async () => {
+		// fHidden, fFunc, fProc, fFutureFunction; its formula is #NAME?.
+		const placeholder = name(0x0b | 0x8000, "_xlfn.RRI", [0x1c, 0x1d])
+		const call = fmla([0x23, ...u32(1), ...int(1), ...int(2), ...int(3), 0x42, 4, ...u16(255)])
+		const sheets = [
+			{ bytes: [...rec(129), ...rec(145), ...row(0), ...rec(9, [...cell(0), ...f64(1), ...u16(0), ...call]), ...rec(146)] }
+		]
+		const clean = await convert(sheets, { links: placeholder })
+
+		expect(clean.files["xl/worksheets/sheet1.xml"]).toContain("<f>_xlfn.RRI(1,2,3)</f>")
+		expect(clean.lossy).toEqual([])
+
+		const macro = await convert(sheets, { links: [...placeholder, ...name(0x0e, "Update_Click", [])] })
+
+		expect(macro.lossy).toEqual([{ kind: "definedName", count: 1, sheets: [] }])
+	})
+
+	it("leaves a saved custom view's pane, breaks, header and filter out of the sheet's", async () => {
+		const breaks = [...rec(392, new Array<number>(8).fill(0)), ...rec(396, [...u32(7), ...u32(0), ...u32(16383), ...u32(1), ...u32(0)])]
+		const own = [...rec(129), ...rec(145), ...row(0), ...rec(5, [...cell(0), ...f64(1)]), ...rec(146)]
+		const view = [
+			...rec(423, new Array<number>(60).fill(0)),
+			...rec(151, [...f64(0), ...f64(3), ...u32(3), ...u32(0), ...u32(2), 0x01]),
+			...breaks,
+			...rec(393),
+			...rec(479, [...u16(0), ...wide("&CView"), ...wide("")]),
+			...rec(161, rfx(0, 3, 0, 1)),
+			...rec(163, [...u32(0), ...u16(0)])
+		]
+		const after = [...rec(176, rfx(5, 5, 0, 2)), ...breaks, ...rec(393), ...rec(130)]
+		const plain = await convert([{ bytes: [...own, ...after] }])
+		const viewed = await convert([{ bytes: [...own, ...rec(422), ...view, ...rec(424), ...view, ...rec(424), ...rec(425), ...after] }])
+
+		expect(plain.files["xl/worksheets/sheet1.xml"]).toContain('<rowBreaks count="1"')
+		expect(viewed).toEqual(plain)
+
+		// A view without its end ends with the views.
+		expect(await convert([{ bytes: [...own, ...rec(422), ...view, ...rec(425), ...after] }])).toEqual(plain)
+	})
+
+	it("writes a shared string for the texts cells refer to, not for a formula's inline result", async () => {
+		const { files } = await convert([
+			{
+				bytes: [
+					...rec(129),
+					...rec(145),
+					...row(0),
+					...rec(8, [...cell(0), ...wide("inline"), ...u16(0), ...fmla([0x17, ...u16(1), ...u16(0x68)])]),
+					...rec(6, [...cell(1), ...wide("plain")]),
+					// A table reference: the formula does not read, its text stays.
+					...rec(8, [...cell(2), ...wide("kept"), ...u16(0), ...fmla([0x18, 0x19, ...new Array<number>(12).fill(0)])]),
+					...rec(146)
+				]
+			}
+		])
+		const sheet = files["xl/worksheets/sheet1.xml"] ?? ""
+
+		expect(sheet).toContain('<c r="A1" t="str"><f>"h"</f><v>inline</v></c>')
+		expect(sheet).toContain('<c r="B1" t="s"><v>0</v></c>')
+		expect(sheet).toContain('<c r="C1" t="s"><v>1</v></c>')
+		expect(files["xl/sharedStrings.xml"]).toContain('count="2" uniqueCount="2"><si><t>plain</t></si><si><t>kept</t></si></sst>')
+	})
+
+	// BrtWsFmtInfo: the default height and its flags (fDyZero 0x02).
+	const format = (height: number, flags = 0): number[] => rec(485, [...u32(0xffffffff), ...u16(9), ...u16(height), ...u16(flags), 0, 0])
+
+	it("keeps the rows without a record hidden, and one whose record says nothing else shown", async () => {
+		const sheet = async (height: number, flags: number): Promise<string> =>
+			(await convert([{ bytes: [...rec(129), ...format(height, flags), ...rec(145), ...row(4), ...rec(146)] }])).files[
+				"xl/worksheets/sheet1.xml"
+			] ?? ""
+		const hidden = await sheet(0, 0x02)
+
+		expect(hidden).toContain('<sheetFormatPr baseColWidth="9" defaultRowHeight="12.75" zeroHeight="1"/>')
+		expect(hidden).toContain('<row r="5"/>')
+
+		const shown = await sheet(300, 0)
+
+		expect(shown).toContain('<sheetFormatPr baseColWidth="9" defaultRowHeight="15"/>')
+		expect(shown).not.toContain("<row ")
+	})
+
+	it("keeps the height Excel fitted to a row, without marking it as set by hand", async () => {
+		const { files } = await convert([
+			{
+				bytes: [
+					...rec(129),
+					...format(300),
+					...rec(145),
+					...row(0, 600),
+					...row(1, 300),
+					...row(2, 600, 0x1000),
+					...row(3, 300, 0x2000),
+					...rec(146)
+				]
+			}
+		])
+
+		expect(files["xl/worksheets/sheet1.xml"]).toContain(
+			'<sheetData><row r="1" ht="30"/><row r="3" ht="30" hidden="1"/><row r="4" ht="15" customHeight="1"/></sheetData>'
+		)
+
+		// Without BrtWsFmtInfo, against the default the copy is written with.
+		const bare = await convert([{ bytes: [...rec(129), ...rec(145), ...row(0, 255), ...row(1, 300), ...rec(146)] }])
+
+		expect(bare.files["xl/worksheets/sheet1.xml"]).toContain('<sheetData><row r="2" ht="15"/></sheetData>')
+	})
+
+	it("keeps the AutoFilter of a sheet whose name has a comma", async () => {
+		const sheets = [{ bytes: [...rec(129), ...rec(145), ...rec(146), ...rec(161, rfx(0, 9, 0, 3)), ...rec(162)] }]
+		const links = [
+			...rec(357),
+			...rec(362, [...u32(1), ...u32(0), ...u32(0), ...u32(0)]),
+			// fHidden, fBuiltin.
+			...name(0x21, "_FilterDatabase", [0x3b, ...u16(0), ...u32(0), ...u32(9), ...u16(0), ...u16(3)], 0)
+		]
+
+		for (const sheetName of ["S", "Sales, 2025"])
+			expect((await convert(sheets, { names: [sheetName], links })).files["xl/worksheets/sheet1.xml"]).toContain(
+				'<autoFilter ref="A1:D10"/>'
+			)
+	})
+})
+
+describe("the limits an .xlsb is read within", () => {
+	const one = [...rec(129), ...rec(145), ...row(0), ...rec(5, [...cell(0), ...f64(1)]), ...rec(146), ...rec(130)]
+	const comments = [
+		...rec(632, wide("Ann")),
+		...rec(635, [...u32(0), ...rfx(0, 0, 0, 0), ...new Array<number>(16).fill(0)]),
+		...rec(637, [0, ...wide("Check this")])
+	]
+
+	it("reads a part for the first sheet that names it only, whatever its case", async () => {
+		const { files, lossy } = await convert(
+			[
+				{ bytes: one, comments },
+				{ bytes: one, rels: `<Relationship Id="rIdC" Type="${REL}/comments" Target="../COMMENTS1.bin"/>` }
+			],
+			{ ids: ["rId1", "rId1", "rId2"] }
+		)
+
+		expect(files["xl/worksheets/sheet1.xml"]).toContain('<c r="A1"><v>1</v></c>')
+		expect(files["xl/worksheets/sheet2.xml"]).toContain("<sheetData></sheetData>")
+		expect(files["xl/worksheets/sheet3.xml"]).toContain('<c r="A1"><v>1</v></c>')
+		expect(files["xl/comments1.xml"]).toContain("Check this")
+		expect(files["xl/comments3.xml"]).toBeUndefined()
+		expect(lossy).toEqual([{ kind: "other", count: 2, sheets: ["S2", "S3"] }])
+	})
+
+	it("refuses a workbook past the sheet limit as too large", async () => {
+		const error: unknown = await convert([{ bytes: one }], { ids: new Array<string>(4097).fill("rId1") }).catch(
+			(thrown: unknown) => thrown
+		)
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it.each([
+		["merges", 1_000_000, rec(176, rfx(5, 5, 0, 2))],
+		["colRanges", 262_144, rec(60, [...u32(0), ...u32(0), ...u32(2560), ...u32(0), ...u16(0x02)])],
+		["rows", 10, row(0, 600)],
+		["links", 1_000_000, rec(494, [...rfx(0, 0, 1, 1), ...wide(""), ...wide("A1"), ...wide(""), ...wide("")])],
+		["breaks", 1_000_000, [...rec(392), ...rec(396, [...u32(7), ...u32(0), ...u32(16383), ...u32(1), ...u32(0)])]],
+		["notes", 1_000_000, comments.slice(rec(632, wide("Ann")).length)],
+		["blocks", 1_000_000, rec(427, [...rfx(1, 2, 2, 2), ...fmla(int(1))])]
+	] as const)("counts %s across every sheet and refuses one past the limit", (kind, max, item) => {
+		const bound = { name: "S", state: "visible", kind: "worksheet", offset: 0 } as const
+		const state = new XlsReadState(new XlsGlobals(BIFF12), new SheetLossyReport(["S"]), 10)
+		const bytes = Uint8Array.from(item)
+		const read = (): void => {
+			const sheet = readXlsbSheet(kind === "notes" ? new Uint8Array(0) : bytes, bound, state, new Map())
+
+			if (kind === "notes") readXlsbComments(bytes, sheet, state)
+		}
+
+		for (let k = 1; k < max; k++) state.take(kind)
+
+		read()
+
+		let error: unknown
+
+		try {
+			read()
+		} catch (thrown) {
+			error = thrown
+		}
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it("writes a target many links share once", async () => {
+		const target = "https://example.com/a?b=c"
+		const link = (row: number): number[] => rec(494, [...rfx(row, row, 1, 1), ...wide("rIdL"), ...wide(""), ...wide(""), ...wide("")])
+		const { files } = await convert([
+			{
+				bytes: [...one, ...link(0), ...link(1), ...link(2)],
+				rels: `<Relationship Id="rIdL" Type="${REL}/hyperlink" Target="${target}" TargetMode="External"/>`
+			}
+		])
+
+		expect(files["xl/worksheets/sheet1.xml"]?.match(/<hyperlink ref="B[123]" r:id="rId1"\/>/g)).toHaveLength(3)
+		expect(files["xl/worksheets/_rels/sheet1.xml.rels"]?.split(target)).toHaveLength(2)
+	})
+
+	it("refuses formulas whose names take too much text as too large", () => {
+		const bound = { name: "S", state: "visible", kind: "worksheet", offset: 0 } as const
+		const globals = new XlsGlobals(BIFF12)
+		const tokens = Uint8Array.from(int(1))
+
+		globals.addRawName(
+			"a".repeat(1 << 20),
+			-1,
+			false,
+			{ id: 39, data: tokens, breaks: [], offset: 0, end: tokens.length },
+			0,
+			tokens.length,
+			tokens.length
+		)
+		globals.resolveNames()
+
+		const read = (cells: number): XlsSheet => {
+			const state = new XlsReadState(globals, new SheetLossyReport(["S"]), 1000)
+			const named = Array.from({ length: cells }, (_, k) =>
+				rec(9, [...cell(k), ...f64(1), ...u16(0), ...fmla([0x43, ...u32(1)])])
+			).flat()
+
+			return readXlsbSheet(Uint8Array.from([...row(0), ...named]), bound, state, new Map())
+		}
+
+		expect(read(100).formulas.size).toBe(100)
+		expect(() => read(200)).toThrow(XlsxReadError)
+	})
+
+	it("counts a formula block no cell named before it only", () => {
+		const bound = { name: "S", state: "visible", kind: "worksheet", offset: 0 } as const
+		const state = new XlsReadState(new XlsGlobals(BIFF12), new SheetLossyReport(["S"]), 10)
+		const bytes = Uint8Array.from([
+			...row(1),
+			...rec(9, [...cell(2), ...f64(1), ...u16(0), ...fmla([0x01, ...u32(1)], u32(2))]),
+			...rec(427, [...rfx(1, 2, 2, 2), ...fmla(int(1))])
+		])
+
+		for (let k = 0; k < 1_000_000; k++) state.take("blocks")
+
+		expect([...readXlsbSheet(bytes, bound, state, new Map()).formulas.values()]).toHaveLength(1)
 	})
 })
 

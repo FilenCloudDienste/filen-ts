@@ -2,9 +2,13 @@ import { unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { BiffCursor, type BiffRecord, biffRecords } from "../core/xls/biff"
 import { decompileFormula, type FormulaNames } from "../core/xls/formula"
+import { SheetLossyReport, type SheetLossyFeature } from "../core/ods/convert/report"
 import { XlsReadError, xlsToXlsx } from "../core/xls/index"
+import { readSheet, XlsReadState } from "../core/xls/sheet"
+import { readGlobals } from "../core/xls/workbook"
+import { XlsxReadError } from "../core/xlsx/read/errors"
 import { inThreadSheetHost } from "../dom/sheet/host"
-import { xlsFile, xlsLabel, xlsNumber, xlsRecord, xlsWorkbookStream } from "./encryption/xls"
+import { xlsFile, xlsLabel, xlsNumber, xlsRecord, xlsWorkbookStream, type XlsSheetSpec } from "./encryption/xls"
 import { axisEntryAt } from "../core/sheet/axisRuns"
 import { AxisFlag, type SheetAxisLayout } from "../core/sheet/protocol"
 import { IMMEDIATE, changeOf, firstTile, openFixture, savedBytes, tileEntry } from "./sheetSessionFixtures"
@@ -842,6 +846,318 @@ describe("an .xls's array formulas, data tables and what it leaves out", () => {
 		expect(files["xl/worksheets/_rels/sheet1.xml.rels"]).toContain('Target="../../a.xls"')
 		expect(files["xl/worksheets/sheet1.xml"]?.match(/<hyperlink /g)?.length).toBe(1)
 		expect(lossy).toEqual([{ kind: "other", count: 1, sheets: ["S"] }])
+	})
+})
+
+// The conversion of a workbook of `sheets`, its parts as text.
+async function convert(
+	sheets: readonly XlsSheetSpec[],
+	globals: readonly Uint8Array[] = []
+): Promise<{ readonly files: Record<string, string>; readonly lossy: readonly SheetLossyFeature[] }> {
+	const { xlsx, lossy } = await xlsToXlsx(await xlsFile(xlsWorkbookStream(sheets, undefined, globals)))
+
+	return { files: parts(xlsx), lossy }
+}
+
+// NAME for the workbook or (`itab`, 1-based) a sheet.
+function name(flags: number, text: string, tokens: readonly number[], itab = 0): Uint8Array {
+	return record(0x0018, [
+		...u16(flags),
+		0,
+		text.length,
+		...u16(tokens.length),
+		...u16(0),
+		...u16(itab),
+		0,
+		0,
+		0,
+		0,
+		0,
+		...latin(text),
+		...tokens
+	])
+}
+
+describe("what an .xls sheet keeps of its own", () => {
+	it("does not count the placeholder name of a function newer than BIFF8 as lost, but counts a macro's", async () => {
+		// PtgErr #NAME?, and a call through PtgName: the name, three arguments, PtgFuncVar 255.
+		const placeholder = name(0x0b, "_xlfn.RRI", [0x1c, 0x1d])
+		const call = formula(0, 0, 1, [0x23, ...u32(1), ...int(1), ...int(2), ...int(3), 0x42, 4, ...u16(255)])
+		const clean = await convert([{ name: "S", records: [call] }], [placeholder])
+
+		expect(clean.files["xl/worksheets/sheet1.xml"]).toContain("<f>_xlfn.RRI(1,2,3)</f>")
+		expect(clean.lossy).toEqual([])
+
+		const macro = await convert([{ name: "S", records: [call] }], [placeholder, name(0x0e, "Update_Click", [])])
+
+		expect(macro.lossy).toEqual([{ kind: "definedName", count: 1, sheets: [] }])
+	})
+
+	it("leaves a saved custom view's page settings, breaks and filter out of the sheet's", async () => {
+		const page = (header: string, margin: number, portrait: boolean, row: number): Uint8Array[] => [
+			record(0x001b, [...u16(1), ...u16(row), ...u16(0), ...u16(255)]),
+			record(0x0014, [...u16(header.length), 0, ...latin(header)]),
+			record(0x0026, f64(margin)),
+			record(0x00a1, [
+				...u16(9),
+				...u16(100),
+				...u16(1),
+				...u16(1),
+				...u16(1),
+				...u16(portrait ? 0x02 : 0),
+				...u16(600),
+				...u16(600),
+				...f64(0.5),
+				...f64(0.5),
+				...u16(1)
+			])
+		]
+		const merge = record(0x00e5, [...u16(1), ...u16(5), ...u16(5), ...u16(0), ...u16(2)])
+		const own = [xlsNumber(0, 0, 1), ...page("Sheet", 0.25, true, 10)]
+		const view = [
+			record(0x01aa, new Array<number>(64).fill(0)),
+			...page("View", 2, false, 20),
+			record(0x009d, u16(1)),
+			record(0x009e, new Array<number>(24).fill(0))
+		]
+		const end = record(0x01ab, u16(1))
+		const plain = await convert([{ name: "S", records: [...own, merge] }])
+		const viewed = await convert([{ name: "S", records: [...own, ...view, end, ...view, end, merge] }])
+
+		expect(plain.files["xl/worksheets/sheet1.xml"]).toContain('<brk id="10" ')
+		expect(viewed).toEqual(plain)
+
+		// A block without its end hides neither the sheet's records after it nor the next sheet.
+		const cut = await convert([
+			{ name: "S", records: [...own, ...view, merge] },
+			{ name: "T", records: own }
+		])
+
+		expect(cut.files["xl/worksheets/sheet1.xml"]).toBe(plain.files["xl/worksheets/sheet1.xml"])
+		expect(cut.files["xl/worksheets/sheet2.xml"]).toContain("<oddHeader>Sheet</oddHeader>")
+	})
+
+	it("writes a shared string for the texts cells refer to, not for a formula's inline result", async () => {
+		const { files, lossy } = await convert([
+			{
+				name: "S",
+				records: [
+					...stringFormula(0, 0, [0x17, 2, 0, ...latin("hi")], "inline"),
+					xlsLabel(0, 1, "label"),
+					// A macro command: the formula does not read, its text stays.
+					...stringFormula(0, 2, [0x42, 0, ...u16(0x8001)], "kept"),
+					record(0x00d6, [...u16(0), ...u16(3), ...u16(15), ...u16(4), 0, ...latin("Rich"), ...u16(1), ...u16(2), ...u16(0)]),
+					// An index past the end stays past it.
+					record(0x00fd, [...u16(0), ...u16(4), ...u16(15), ...u32(99)])
+				]
+			}
+		])
+		const sheet = files["xl/worksheets/sheet1.xml"] ?? ""
+		const strings = files["xl/sharedStrings.xml"] ?? ""
+
+		expect(sheet).toContain('<c r="A1" t="str"><f>"hi"</f><v>inline</v></c>')
+		expect(sheet).toMatch(/<c r="B1"[^>]* t="s"><v>0<\/v>/)
+		expect(sheet).toMatch(/<c r="C1"[^>]* t="s"><v>1<\/v>/)
+		expect(sheet).toMatch(/<c r="D1"[^>]* t="s"><v>2<\/v>/)
+		expect(sheet).toMatch(/<c r="E1"[^>]* t="s"><v>99<\/v>/)
+		expect(strings).toContain('count="3" uniqueCount="3"')
+		expect(strings).toMatch(/<si><t>label<\/t><\/si><si><t>kept<\/t><\/si><si><r><t>Ri<\/t><\/r><r>/)
+		expect(strings).not.toContain("inline")
+		expect(lossy).toEqual([{ kind: "formula", count: 1, sheets: ["S"], formulas: [] }])
+	})
+
+	it("keeps the rows without a record hidden, and one whose record says nothing else shown", async () => {
+		// A ROW with no height, format or flag.
+		const row = record(0x0208, [...u16(4), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u16(0x100), ...u16(15)])
+		const sheet = async (flags: number, height: number): Promise<string> =>
+			(await convert([{ name: "S", records: [record(0x0225, [...u16(flags), ...u16(height)]), row, xlsNumber(0, 0, 1)] }])).files[
+				"xl/worksheets/sheet1.xml"
+			] ?? ""
+		const hidden = await sheet(0x02, 0)
+
+		expect(hidden).toContain('<sheetFormatPr defaultRowHeight="12.75" zeroHeight="1"/>')
+		expect(hidden).toContain('<row r="5"/>')
+
+		const shown = await sheet(0, 300)
+
+		expect(shown).toContain('<sheetFormatPr defaultRowHeight="15"/>')
+		expect(shown).not.toContain('<row r="5"')
+		expect(await sheet(0, 0)).toContain('<sheetFormatPr defaultRowHeight="12.75"/>')
+	})
+
+	it("counts a conditional format stored only as a CF12", async () => {
+		const { lossy } = await convert([
+			{ name: "S", records: [record(0x0879, new Array<number>(40).fill(0)), record(0x087a, new Array<number>(60).fill(0))] }
+		])
+
+		expect(lossy).toEqual([{ kind: "conditionalFormat", count: 1, sheets: ["S"] }])
+	})
+
+	it("keeps the AutoFilter of a sheet whose name has a comma, and none over two areas", async () => {
+		const links = [record(0x01ae, [...u16(1), 0x01, 0x04]), record(0x0017, [...u16(1), ...u16(0), ...u16(0), ...u16(0)])]
+		// PtgArea3d (reference class) over A1:B4 and D1:E4.
+		const first = [0x3b, ...u16(0), ...u16(0), ...u16(3), ...u16(0), ...u16(1)]
+		const second = [0x3b, ...u16(0), ...u16(0), ...u16(3), ...u16(3), ...u16(4)]
+		const sheet = async (sheetName: string, tokens: readonly number[]): Promise<string> => {
+			// The built-in name 0x0D: _FilterDatabase.
+			const filter = name(0x21, "\r", tokens, 1)
+
+			return (
+				(await convert([{ name: sheetName, records: [xlsNumber(0, 0, 1), record(0x009d, u16(1))] }], [...links, filter])).files[
+					"xl/worksheets/sheet1.xml"
+				] ?? ""
+			)
+		}
+
+		expect(await sheet("Sales, 2025", first)).toContain('<autoFilter ref="A1:B4"/>')
+		expect(await sheet("It's, new!", first)).toContain('<autoFilter ref="A1:B4"/>')
+		expect(await sheet("S", first)).toContain('<autoFilter ref="A1:B4"/>')
+		// PtgUnion.
+		expect(await sheet("S", [...first, ...second, 0x10])).not.toContain("<autoFilter")
+	})
+})
+
+describe("the limits an .xls is read within", () => {
+	it("reads a substream for the first sheet that names it only", async () => {
+		const stream = xlsWorkbookStream([
+			{ name: "One", records: [xlsNumber(0, 0, 1)] },
+			{ name: "Two", records: [xlsNumber(0, 0, 2)] }
+		])
+		const [first = 0, second = 0] = recordOffsets(stream, 0x0085)
+
+		stream.set(stream.subarray(first + 4, first + 8), second + 4)
+
+		const { xlsx, lossy } = await xlsToXlsx(await xlsFile(stream))
+		const files = parts(xlsx)
+
+		expect(files["xl/worksheets/sheet1.xml"]).toContain("<v>1</v>")
+		expect(files["xl/worksheets/sheet2.xml"]).toContain("<sheetData></sheetData>")
+		expect(lossy).toEqual([{ kind: "other", count: 1, sheets: ["Two"] }])
+	})
+
+	it("refuses sheets whose substreams overlap as too large", async () => {
+		// Each sheet's BOF lies in the data of the one before, and all of them reach the same cells.
+		const names = Array.from({ length: 8 }, (_, k) => `S${String(k)}`)
+		const nested = names.map((_, k) => [...u16(0x0809), ...u16((names.length - k) * 8 - 4), ...u16(0x0600), ...u16(0x0010)])
+		const body = [...nested.map(bytes => Uint8Array.from(bytes)), xlsLabel(0, 0, "x".repeat(8000)), record(0x000a, [])]
+		const globals = xlsWorkbookStream(names.map(name => ({ name, records: [] })))
+		const start = recordOffsets(globals, 0x000a)[0] ?? 0
+		const stream = Uint8Array.from([...globals.subarray(0, start + 4), ...body.flatMap(part => [...part])])
+
+		for (const [k, at] of recordOffsets(stream, 0x0085).entries()) stream.set(u32(start + 4 + k * 8), at + 4)
+
+		const error: unknown = await xlsToXlsx(await xlsFile(stream)).catch((thrown: unknown) => thrown)
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it("reads each sheet of a workbook whose sheets have no end record", async () => {
+		const names = ["A", "B", "C", "D", "E", "F"]
+		const stream = xlsWorkbookStream(
+			names.map((name, k) => ({ name, records: [xlsLabel(0, 0, `${name}1`.repeat(400)), xlsNumber(1, 0, k)] }))
+		)
+
+		// The globals keep theirs; an unknown record takes the place of each sheet's.
+		for (const at of recordOffsets(stream, 0x000a).slice(1)) stream.set(u16(0x0fff), at)
+
+		const { xlsx, lossy } = await xlsToXlsx(await xlsFile(stream))
+		const files = parts(xlsx)
+
+		for (const k of names.keys())
+			expect(files[`xl/worksheets/sheet${String(k + 1)}.xml`]).toContain(`<v>${String(k)}</v></c></row></sheetData>`)
+
+		expect(lossy).toEqual([])
+	})
+
+	it("refuses notes that repeat one object's text past what the file holds as too large", async () => {
+		const text = "x".repeat(4000)
+		const notes = (count: number): Uint8Array[] => [
+			record(0x005d, [...u16(0x15), ...u16(0x12), ...u16(0x19), ...u16(1), ...new Array<number>(14).fill(0), ...u16(0), ...u16(0)]),
+			record(0x01b6, [...u16(0x0212), ...u16(0), 0, 0, 0, 0, 0, 0, ...u16(text.length), ...u16(16), 0, 0, 0, 0]),
+			record(0x003c, [0, ...latin(text)]),
+			...Array.from({ length: count }, (_, k) =>
+				record(0x001c, [...u16(k), ...u16(0), ...u16(0), ...u16(1), ...u16(1), 0, ...latin("A"), 0])
+			)
+		]
+		const read = async (count: number): Promise<unknown> =>
+			xlsToXlsx(await xlsFile(xlsWorkbookStream([{ name: "S", records: notes(count) }]))).catch((thrown: unknown) => thrown)
+
+		expect(await read(1)).not.toBeInstanceOf(Error)
+
+		const error = await read(100)
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it("refuses a workbook past the sheet limit as too large", async () => {
+		const sheets = Array.from({ length: 4097 }, (_, k) => ({ name: `S${String(k)}`, records: [] }))
+		const error: unknown = await xlsToXlsx(await xlsFile(xlsWorkbookStream(sheets))).catch((thrown: unknown) => thrown)
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it.each([
+		["merges", 1_000_000, record(0x00e5, [...u16(1), ...u16(5), ...u16(5), ...u16(0), ...u16(2)])],
+		["colRanges", 262_144, record(0x007d, [...u16(0), ...u16(0), ...u16(2560), ...u16(0), ...u16(2), ...u16(0)])],
+		["rows", 10, record(0x0208, [...u16(0), ...u16(0), ...u16(1), ...u16(300), ...u32(0), ...u16(0x100), ...u16(15)])],
+		[
+			"links",
+			1_000_000,
+			// hlstmfHasLocationStr: "A1".
+			record(0x01b8, [...new Array<number>(24).fill(0), ...u32(2), ...u32(0x08), ...u32(3), ...u16(0x41), ...u16(0x31), ...u16(0)])
+		],
+		["notes", 1_000_000, record(0x001c, [...u16(0), ...u16(0), ...u16(0), ...u16(1), ...u16(1), 0, ...latin("A"), 0])],
+		["breaks", 1_000_000, record(0x001b, [...u16(1), ...u16(3), ...u16(0), ...u16(255)])],
+		["blocks", 1_000_000, record(0x04bc, [...u16(1), ...u16(3), 4, 4, 0, 3, ...u16(3), ...int(1)])]
+	] as const)("counts %s across every sheet and refuses one past the limit", (kind, max, item) => {
+		const stream = xlsWorkbookStream([
+			{ name: "One", records: [item] },
+			{ name: "Two", records: [item] }
+		])
+		const globals = readGlobals(stream)
+		const state = new XlsReadState(globals, new SheetLossyReport(["One", "Two"]), 10)
+		const [one, two] = globals.sheets
+
+		for (let k = 1; k < max; k++) state.take(kind)
+
+		if (one === undefined || two === undefined) throw new Error("expected two sheets")
+
+		readSheet(stream, one, state)
+
+		let error: unknown
+
+		try {
+			readSheet(stream, two, state)
+		} catch (thrown) {
+			error = thrown
+		}
+
+		expect(error).toBeInstanceOf(XlsxReadError)
+		expect((error as XlsxReadError).code).toBe("tooLarge")
+	})
+
+	it("counts a formula block no cell named before it only", () => {
+		const stream = xlsWorkbookStream([
+			{
+				name: "One",
+				records: [
+					formula(1, 4, 1, [0x01, ...u16(1), ...u16(4)]),
+					record(0x04bc, [...u16(1), ...u16(3), 4, 4, 0, 3, ...u16(3), ...int(1)])
+				]
+			}
+		])
+		const globals = readGlobals(stream)
+		const state = new XlsReadState(globals, new SheetLossyReport(["One"]), 10)
+		const [one] = globals.sheets
+
+		if (one === undefined) throw new Error("expected a sheet")
+
+		for (let k = 0; k < 1_000_000; k++) state.take("blocks")
+
+		expect([...readSheet(stream, one, state).formulas.values()]).toHaveLength(1)
 	})
 })
 

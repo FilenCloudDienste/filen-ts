@@ -38,6 +38,8 @@ const R = {
 const NAME_HIDDEN = 0x01
 const NAME_MACRO = 0x0e
 const NAME_BUILTIN = 0x20
+// A font name's length in BIFF8, where it is a byte: every formatted run of a text writes its font's name.
+const MAX_FONT_NAME = 255
 // BrtFill fls: a gradient fill.
 const GRADIENT = 0x28
 
@@ -164,7 +166,7 @@ function readName(globals: XlsGlobals, records: XlsbRecords): void {
 	// cce, the tokens, cb, the extra data.
 	const at = read.next
 	const size = at + 4 <= data.length ? Math.min(records.u32(at), data.length - at - 4) : 0
-	const record = { id: R.name, data, breaks: [], offset: 0 }
+	const record = { id: R.name, data, breaks: [], offset: 0, end: data.length }
 
 	globals.addRawName(
 		name,
@@ -248,7 +250,7 @@ export function readXlsbStyles(bytes: Uint8Array, globals: XlsGlobals, losses: S
 					underline: records.u8(8),
 					family: records.u8(9),
 					charset: records.u8(10),
-					name: name?.text ?? "Calibri",
+					name: name?.text?.slice(0, MAX_FONT_NAME) ?? "Calibri",
 					scheme: records.u8(20)
 				})
 				break

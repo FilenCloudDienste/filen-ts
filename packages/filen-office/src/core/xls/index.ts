@@ -4,9 +4,10 @@ import { isXlmAutoName, readXlmBiff } from "../macros/xlm"
 import { SheetLossyReport, type SheetLossyFeature } from "../ods/convert/report"
 import { bytesSource } from "../opc/index"
 import { XlsxReadError } from "../xlsx/read/errors"
+import { workbookReadLimits, type XlsxLimits } from "../xlsx/read/limits"
 import { XlsReadError } from "./errors"
-import { newSheet, readSheet, type XlsReadState, type XlsSheet } from "./sheet"
-import { readGlobals } from "./workbook"
+import { newSheet, readSheet, XlsReadState, type XlsSheet } from "./sheet"
+import { readGlobals, type XlsGlobals } from "./workbook"
 import { writeXlsxPackage } from "./write"
 
 export { XlsReadError, type XlsReadErrorCode } from "./errors"
@@ -44,6 +45,9 @@ export async function xlsToXlsx(file: Uint8Array, options: XlsToXlsxOptions = {}
 	const stream = await cfb.read("Workbook")
 	const globals = readGlobals(stream)
 	const maxCells = options.maxTotalCells ?? Number.POSITIVE_INFINITY
+
+	throwIfTooManySheets(globals.sheets.length, workbookReadLimits(maxCells))
+
 	const losses = new SheetLossyReport(globals.sheets.map(sheet => sheet.name))
 
 	const macroFacts = workbookMacroFacts(
@@ -54,26 +58,42 @@ export async function xlsToXlsx(file: Uint8Array, options: XlsToXlsxOptions = {}
 	if (macroFacts.vba) losses.note("macros", undefined)
 
 	losses.note("externalLink", undefined, globals.supBooks.filter(book => book.kind === "external").length)
-	losses.note("definedName", undefined, globals.names.filter(name => name.formula === undefined).length)
+	losses.note("definedName", undefined, lostNameCount(globals))
 
 	for (const sheet of globals.sheets) {
 		if (sheet.kind === "chart") losses.note("chart", sheet.name)
 		else if (sheet.kind === "other") losses.note("other", sheet.name)
 	}
 
-	const state: XlsReadState = {
-		globals,
-		extraStrings: [],
-		cells: 0,
-		maxCells,
-		losses,
-		tooLarge: cells => new XlsxReadError("tooLarge", `The workbook holds ${String(cells)} cells, over the ${String(maxCells)} limit.`)
-	}
-	const sheets: XlsSheet[] = globals.sheets.map(bound =>
-		bound.kind === "worksheet" || bound.kind === "macro" ? readSheet(stream, bound, state) : newSheet(bound)
-	)
+	const state = new XlsReadState(globals, losses, maxCells)
+	// The substreams read, by offset: a second sheet naming one is left empty, as no writer shares them.
+	const claimed = new Set<number>()
+	const sheets: XlsSheet[] = globals.sheets.map(bound => {
+		if (bound.kind !== "worksheet" && bound.kind !== "macro") return newSheet(bound)
+
+		if (claimed.has(bound.offset)) {
+			losses.note("other", bound.name)
+
+			return newSheet(bound)
+		}
+
+		claimed.add(bound.offset)
+
+		return readSheet(stream, bound, state)
+	})
 
 	return { xlsx: await writeXlsxPackage({ globals, sheets, extraStrings: state.extraStrings }), lossy: losses.list(), macroFacts }
+}
+
+export function throwIfTooManySheets(count: number, limits: XlsxLimits): void {
+	if (count > limits.maxSheets)
+		throw new XlsxReadError("tooLarge", `The workbook holds ${String(count)} sheets, over the ${String(limits.maxSheets)} limit.`)
+}
+
+// The defined names the copy leaves out: those with no formula it can write. A "_xlfn." name is only what a call to a
+// function newer than the file format points to; the formula names the function itself.
+export function lostNameCount(globals: XlsGlobals): number {
+	return globals.names.filter(name => name.formula === undefined && !/^_xlfn\./i.test(name.name)).length
 }
 
 export function workbookMacroFacts(vba: boolean, xlm: boolean): MacroFacts {

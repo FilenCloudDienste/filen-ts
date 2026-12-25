@@ -1,6 +1,8 @@
 import { BiffCursor, biffRecords, f64, rkNumber, u16, u32, u8, type BiffRecord, type BiffRichString, type BiffRun } from "./biff"
 import { decompileFormula } from "./formula"
 import type { SheetLossyReport } from "../ods/convert/report"
+import { XlsxReadError } from "../xlsx/read/errors"
+import { workbookReadLimits } from "../xlsx/read/limits"
 import { cellRef } from "../xlsx/write/text"
 import type { XlsBoundSheet, XlsGlobals } from "./workbook"
 
@@ -10,6 +12,18 @@ import type { XlsBoundSheet, XlsGlobals } from "./workbook"
 
 const BOF = 0x0809
 const EOF = 0x000a
+const USERSVIEWBEGIN = 0x01aa
+const USERSVIEWEND = 0x01ab
+
+// What a custom view's block may hold (§2.1.7.20.5, CUSTOMVIEW) of the records read for the sheet itself: page breaks,
+// header and footer, centering, margins, SETUP and the AutoFilter's. Any other record belongs to the sheet, so a block
+// without its end hides none of them.
+const CUSTOM_VIEW_RECORDS: ReadonlySet<number> = new Set([
+	0x001b, 0x001a, 0x0014, 0x0015, 0x0083, 0x0084, 0x0026, 0x0027, 0x0028, 0x0029, 0x00a1, 0x009d, 0x009e
+])
+
+// Excel 97–2003's default row height (Arial 10), in twips: a sheet's that does not give its own.
+export const DEFAULT_ROW_TWIPS = 255
 
 export const CellKind = {
 	Blank: 0,
@@ -220,8 +234,10 @@ export interface XlsSheet {
 	baseColWidth: number | undefined
 	// STANDARDWIDTH: the default width in characters, padding included (SpreadsheetML's defaultColWidth).
 	defaultColWidth: number | undefined
-	// Twips.
+	// Twips, above 0.
 	defaultRowHeight: number | undefined
+	// Whether the rows without a record of their own are hidden (fDyZero).
+	defaultRowHidden: boolean
 	readonly merges: XlsRange[]
 	readonly notes: XlsNote[]
 	readonly links: XlsLink[]
@@ -245,16 +261,72 @@ export interface XlsSheet {
 	tabColor: number | undefined
 }
 
+// What the sheets of one workbook keep an object for each of, besides their cells.
+type XlsReadKind = "merges" | "colRanges" | "rows" | "links" | "notes" | "breaks" | "blocks"
+
+const TOO_MANY: Readonly<Record<XlsReadKind, string>> = {
+	merges: "Too many merged ranges",
+	colRanges: "Too many column ranges",
+	rows: "Too many row records",
+	links: "Too many hyperlinks",
+	notes: "Too many notes",
+	breaks: "Too many page breaks",
+	blocks: "Too many shared or array formulas"
+}
+
+// Hyperlinks, notes (their authors among them), page breaks and formula blocks no cell named before them (the others are
+// at most one per cell) across every sheet, each.
+const MAX_SHEET_ITEMS = 1_000_000
+
 // What the sheets of one workbook share as they are read: the strings they add after the shared ones (a formula's
-// text result, a LABEL's text, an RSTRING's formatted text), and the cells read so far against the limit.
-export interface XlsReadState {
+// text result, a LABEL's text, an RSTRING's formatted text), and what they hold so far against the limits, which bound
+// a crafted file's memory before the .xlsx is written. Past one, an XlsxReadError "tooLarge".
+export class XlsReadState {
 	readonly globals: XlsGlobals
-	readonly extraStrings: (string | BiffRichString)[]
-	cells: number
-	readonly maxCells: number
-	readonly tooLarge: (cells: number) => Error
+	readonly extraStrings: (string | BiffRichString)[] = []
 	// What the copy leaves out.
 	readonly losses: SheetLossyReport
+	private readonly maxCells: number
+	private cells = 0
+	private bytes = 0
+	private readonly left: Record<XlsReadKind, number>
+
+	constructor(globals: XlsGlobals, losses: SheetLossyReport, maxCells: number) {
+		const limits = workbookReadLimits(maxCells)
+
+		this.globals = globals
+		this.losses = losses
+		this.maxCells = maxCells
+		this.left = {
+			merges: limits.maxMerges,
+			colRanges: limits.maxColRanges,
+			rows: limits.maxCells,
+			links: MAX_SHEET_ITEMS,
+			notes: MAX_SHEET_ITEMS,
+			breaks: MAX_SHEET_ITEMS,
+			blocks: MAX_SHEET_ITEMS
+		}
+	}
+
+	takeCell(): void {
+		if (++this.cells > this.maxCells)
+			throw new XlsxReadError("tooLarge", `The workbook holds ${String(this.cells)} cells, over the ${String(this.maxCells)} limit.`)
+	}
+
+	// Bytes read of the Workbook stream, `size` long: substreams do not overlap, so together they hold no more than it.
+	// Twice that is allowed, as a damaged sheet may run on over the ones after it.
+	takeBytes(count: number, size: number): void {
+		this.bytes += count
+
+		if (this.bytes > size * 2) throw new XlsxReadError("tooLarge", "The sheets read more than the Workbook stream holds")
+	}
+
+	// Called before each one is kept.
+	take(kind: XlsReadKind): void {
+		if (this.left[kind] <= 0) throw new XlsxReadError("tooLarge", TOO_MANY[kind])
+
+		this.left[kind]--
+	}
 }
 
 function range8(data: Uint8Array, at: number): XlsRange {
@@ -279,6 +351,7 @@ export function newSheet(bound: XlsBoundSheet): XlsSheet {
 		baseColWidth: undefined,
 		defaultColWidth: undefined,
 		defaultRowHeight: undefined,
+		defaultRowHidden: false,
 		merges: [],
 		notes: [],
 		links: [],
@@ -421,10 +494,16 @@ function readLink(record: BiffRecord, losses: SheetLossyReport, sheetName: strin
 	return { range: range8(data, 0), target, location, display }
 }
 
+// Whether a BOF's type is a worksheet's or macro sheet's.
+function isSheetSubstream(type: number): boolean {
+	return type === 0x0010 || type === 0x0040
+}
+
 // The worksheet at `bound` in `stream`, its cells counted into `state`.
 export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsReadState): XlsSheet {
 	const sheet = newSheet(bound)
 	const { globals } = state
+	const names = globals.namesFrom(bound)
 	const cells = sheet.cells
 	const texts = new Map<number, string>()
 	const following: Following[] = []
@@ -435,12 +514,14 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 	// The formula cell a STRING record gives the result of.
 	let stringFor = -1
 	let depth = 0
+	// Between USERSVIEWBEGIN and USERSVIEWEND: a saved custom view, whose page settings are not the sheet's.
+	let inCustomView = false
 	let first = true
 	// A macro sheet's cells are read as their values: its formulas are XLM commands.
 	let formulas = true
 
 	const add = (row: number, col: number, xf: number, kind: CellKind, value: number): number => {
-		if (++state.cells > state.maxCells) throw state.tooLarge(state.cells)
+		state.takeCell()
 
 		return cells.add(row, col, xf, kind, value)
 	}
@@ -448,9 +529,15 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 		state.extraStrings.push(text)
 		add(row, col, xf, CellKind.String, globals.strings.length + state.extraStrings.length - 1)
 	}
+	// Keeps the block of the last cell naming one, else of the first cell of its range.
+	const addBlock = (firstRow: number, firstCol: number, block: Block): void => {
+		if (lastKey < 0) state.take("blocks")
+
+		blocks.set(lastKey >= 0 ? lastKey : firstRow * 256 + firstCol, block)
+	}
 
 	// A sheet whose BOUNDSHEET offset is past the stream or not at a BOF is left empty, the rest of the workbook read.
-	if (bound.offset >= stream.length) {
+	if (bound.offset >= stream.length || u16(stream, bound.offset) !== BOF) {
 		state.losses.note("other", bound.name)
 
 		return sheet
@@ -459,19 +546,15 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 	for (const record of biffRecords(stream, bound.offset)) {
 		const data = record.data
 
+		state.takeBytes(Math.min(record.end, stream.length) - record.offset, stream.length)
+
 		if (first) {
 			first = false
-
-			if (record.id !== BOF) {
-				state.losses.note("other", bound.name)
-
-				return sheet
-			}
 
 			const type = u16(data, 2)
 
 			// A chart, macro module or globals substream where a worksheet was named.
-			if (type !== 0x0010 && type !== 0x0040) {
+			if (!isSheetSubstream(type)) {
 				state.losses.note("other", bound.name)
 
 				break
@@ -483,6 +566,9 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 		}
 
 		if (record.id === BOF) {
+			// No sheet is nested in another: the one read has no EOF, and ends here.
+			if (isSheetSubstream(u16(data, 2))) break
+
 			depth++
 
 			continue
@@ -497,6 +583,14 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 		}
 
 		if (depth > 0) continue
+
+		if (record.id === USERSVIEWBEGIN || record.id === USERSVIEWEND) {
+			inCustomView = record.id === USERSVIEWBEGIN
+
+			continue
+		}
+
+		if (inCustomView && CUSTOM_VIEW_RECORDS.has(record.id)) continue
 
 		switch (record.id) {
 			// NUMBER
@@ -593,7 +687,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 					lastKey = u16(tokens, 1) * 256 + u16(tokens, 3)
 					following.push({ index, row, col, key: lastKey })
 				} else if (size > 0) {
-					const text = decompileFormula(tokens, data.subarray(22 + size), globals)
+					const text = decompileFormula(tokens, data.subarray(22 + size), names)
 
 					if (text === undefined) state.losses.note("formula", bound.name)
 					else sheet.formulas.set(index, { kind: "plain", text })
@@ -610,7 +704,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			case 0x04bc: {
 				const size = u16(data, 8)
 
-				blocks.set(lastKey >= 0 ? lastKey : u16(data, 0) * 256 + u8(data, 4), {
+				addBlock(u16(data, 0), u8(data, 4), {
 					kind: "shared",
 					tokens: data.subarray(10, 10 + size),
 					extra: data.subarray(10 + size)
@@ -622,9 +716,9 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 				const range = { firstRow: u16(data, 0), lastRow: u16(data, 2), firstCol: u8(data, 4), lastCol: u8(data, 5) }
 				const size = u16(data, 12)
 
-				blocks.set(lastKey >= 0 ? lastKey : range.firstRow * 256 + range.firstCol, {
+				addBlock(range.firstRow, range.firstCol, {
 					kind: "array",
-					text: decompileFormula(data.subarray(14, 14 + size), data.subarray(14 + size), globals),
+					text: decompileFormula(data.subarray(14, 14 + size), data.subarray(14 + size), names),
 					ref: rangeText(range, cellRef)
 				})
 				break
@@ -635,7 +729,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 				const flags = u16(data, 6)
 				const twoInputs = (flags & 0x08) !== 0
 
-				blocks.set(lastKey >= 0 ? lastKey : range.firstRow * 256 + range.firstCol, {
+				addBlock(range.firstRow, range.firstCol, {
 					kind: "table",
 					formula: {
 						kind: "dataTable",
@@ -652,6 +746,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 				const flags = u16(data, 12)
 				const height = u16(data, 6) & 0x7fff
 
+				state.take("rows")
 				sheet.rows.set(u16(data, 0), {
 					height: height > 0 ? height : undefined,
 					custom: (flags & 0x40) !== 0,
@@ -666,6 +761,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			case 0x007d: {
 				const flags = u16(data, 8)
 
+				state.take("colRanges")
 				sheet.cols.push({
 					first: u16(data, 0),
 					last: Math.min(u16(data, 2), 0xff),
@@ -686,15 +782,19 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			case 0x0099:
 				sheet.defaultColWidth = u16(data, 0) / 256
 				break
-			// DEFAULTROWHEIGHT
+			// DEFAULTROWHEIGHT: with fDyZero, the height is what the hidden rows had.
 			case 0x0225:
-				if ((u16(data, 0) & 0x02) === 0) sheet.defaultRowHeight = u16(data, 2)
+				if ((u16(data, 0) & 0x02) !== 0) sheet.defaultRowHidden = true
+				else if (u16(data, 2) > 0) sheet.defaultRowHeight = u16(data, 2)
 				break
 			// MERGEDCELLS
 			case 0x00e5: {
 				const count = u16(data, 0)
 
-				for (let k = 0; k < count && 2 + k * 8 + 8 <= data.length; k++) sheet.merges.push(range8(data, 2 + k * 8))
+				for (let k = 0; k < count && 2 + k * 8 + 8 <= data.length; k++) {
+					state.take("merges")
+					sheet.merges.push(range8(data, 2 + k * 8))
+				}
 				break
 			}
 			// OBJ: its FtCmo says which object the next TXO belongs to.
@@ -708,8 +808,9 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 				else if (type >= 0 && type !== 0x19 && type !== 0x14) state.losses.note("picture", bound.name)
 				break
 			}
-			// CF, DV, SXVIEW: conditional formats, data validation and pivot tables are not read.
+			// CF, CF12, DV, SXVIEW: conditional formats, data validation and pivot tables are not read.
 			case 0x01b1:
+			case 0x087a:
 				state.losses.note("conditionalFormat", bound.name)
 				break
 			case 0x01be:
@@ -730,13 +831,17 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			// NOTE
 			case 0x001c: {
 				const cursor = new BiffCursor(record, 8)
+				const text = texts.get(u16(data, 6)) ?? ""
 
+				state.take("notes")
+				// Any number of notes may name one object's text, which each writes in full.
+				state.takeBytes(text.length, stream.length)
 				sheet.notes.push({
 					row: u16(data, 0),
 					col: u16(data, 2),
 					shown: (u16(data, 4) & 0x02) !== 0,
 					author: cursor.left >= 3 ? cursor.string16() : "",
-					text: texts.get(u16(data, 6)) ?? ""
+					text
 				})
 				break
 			}
@@ -744,7 +849,10 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 			case 0x01b8: {
 				const link = readLink(record, state.losses, bound.name)
 
-				if (link !== undefined) sheet.links.push(link)
+				if (link !== undefined) {
+					state.take("links")
+					sheet.links.push(link)
+				}
 				break
 			}
 			// WINDOW2
@@ -864,7 +972,10 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 				const breaks = record.id === 0x001b ? sheet.rowBreaks : sheet.colBreaks
 				const count = u16(data, 0)
 
-				for (let k = 0; k < count && 2 + k * 6 + 2 <= data.length; k++) breaks.push(u16(data, 2 + k * 6))
+				for (let k = 0; k < count && 2 + k * 6 + 2 <= data.length; k++) {
+					state.take("breaks")
+					breaks.push(u16(data, 2 + k * 6))
+				}
 				break
 			}
 			default:
@@ -887,6 +998,7 @@ export function resolveFollowing(
 	globals: XlsGlobals,
 	unread: (count: number) => void
 ): void {
+	const names = globals.namesFrom(sheet.bound)
 	const groups = new Map<number, Following[]>()
 
 	for (const cell of following) {
@@ -938,7 +1050,7 @@ export function resolveFollowing(
 			}
 		}
 
-		const text = decompileFormula(block.tokens, block.extra, globals, master, globals.dialect)
+		const text = decompileFormula(block.tokens, block.extra, names, master, globals.dialect)
 
 		if (text === undefined) {
 			unread(cells.length)

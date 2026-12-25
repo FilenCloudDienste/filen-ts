@@ -5,13 +5,21 @@ import { newVml, vmlBlockCount } from "../xlsx/comments/vml"
 import { cellRef, formatNumber } from "../xlsx/write/text"
 import type { BiffRichString } from "./biff"
 import { biffError } from "./formula"
-import { CellKind, rangeText, XLS_PROTECTION_LOCKS, type XlsProtection, type XlsProtectionLock, type XlsSheet } from "./sheet"
+import {
+	CellKind,
+	DEFAULT_ROW_TWIPS,
+	rangeText,
+	XLS_PROTECTION_LOCKS,
+	type XlsProtection,
+	type XlsProtectionLock,
+	type XlsSheet
+} from "./sheet"
 import { colorMarkup, fontProperties, stylesXml, type ColorMarkup } from "./styles"
 import type { XlsGlobals } from "./workbook"
 
 // A read BIFF8 workbook written as a SpreadsheetML package: a part per sheet (a chart sheet as an empty worksheet),
-// shared strings in the order of the SST (with the strings sheets add after them), the styles part, defined names,
-// notes as comments with their VML shapes, and hyperlinks.
+// shared strings in the order of the SST (after them, the strings the sheets add that a cell refers to), the styles
+// part, defined names, notes as comments with their VML shapes, and hyperlinks.
 
 const DECLARATION = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
 const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -22,8 +30,6 @@ const SHEET_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.
 const COMMENTS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"
 // Rows of sheet markup encoded into one chunk.
 const ROWS_PER_CHUNK = 2048
-// Excel 97–2003's default row height (Arial 10), in points.
-const DEFAULT_ROW_HEIGHT = 12.75
 
 function preserved(text: string): string {
 	return /^\s|\s$|\n/.test(text) ? ' xml:space="preserve"' : ""
@@ -41,8 +47,42 @@ export interface XlsWorkbookRead {
 	readonly theme?: Uint8Array
 }
 
-function sharedStringsXml(workbook: XlsWorkbookRead, color: ColorMarkup): Uint8Array[] {
-	const { globals, extraStrings } = workbook
+// The extra strings cells refer to, each with an entry after the workbook's own from its first use on. One that is only
+// a formula's text result gets none: its cell holds the text itself.
+class UsedExtras {
+	readonly strings: (string | BiffRichString)[] = []
+	private readonly extras: readonly (string | BiffRichString)[]
+	private readonly base: number
+	// Each extra string's place in `strings`, 1-based (0: not used).
+	private readonly places: Int32Array
+
+	constructor(workbook: XlsWorkbookRead) {
+		this.extras = workbook.extraStrings
+		this.base = workbook.globals.strings.length
+		this.places = new Int32Array(this.extras.length)
+	}
+
+	// The written index of the string at `index` among the workbook's and the extra ones; past the end it stays past it.
+	indexOf(index: number): number {
+		// The workbook's own strings, most cells': a negative index into the array would be a slow property lookup.
+		if (index < this.base) return index
+
+		const extra = this.extras[index - this.base]
+
+		if (extra === undefined) return index
+
+		let place = this.places[index - this.base] ?? 0
+
+		if (place === 0) {
+			place = this.strings.push(extra)
+			this.places[index - this.base] = place
+		}
+
+		return this.base + place - 1
+	}
+}
+
+function sharedStringsXml(globals: XlsGlobals, extraStrings: UsedExtras["strings"], color: ColorMarkup): Uint8Array[] {
 	const count = globals.strings.length + extraStrings.length
 	const chunks: Uint8Array[] = [encodeUtf8(`${DECLARATION}<sst xmlns="${MAIN}" count="${String(count)}" uniqueCount="${String(count)}">`)]
 	let part = ""
@@ -117,7 +157,7 @@ function formulaMarkup(sheet: XlsSheet, index: number): string {
 	}
 }
 
-function cellMarkup(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number): string {
+function cellMarkup(workbook: XlsWorkbookRead, extras: UsedExtras, sheet: XlsSheet, index: number): string {
 	const cells = sheet.cells
 	const row = cells.rows[index] ?? 0
 	const col = cells.cols[index] ?? 0
@@ -135,7 +175,7 @@ function cellMarkup(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number): 
 				? `<c r="${ref}"${style}>${formula}<v>${String(value)}</v></c>`
 				: `<c r="${ref}"${style}>${formula}</c>`
 		case CellKind.String: {
-			if (formula === "") return `<c r="${ref}"${style} t="s"><v>${String(value)}</v></c>`
+			if (formula === "") return `<c r="${ref}"${style} t="s"><v>${String(extras.indexOf(value))}</v></c>`
 
 			const shared = workbook.globals.strings.length
 			const string = value < shared ? workbook.globals.strings[value] : workbook.extraStrings[value - shared]
@@ -166,7 +206,7 @@ function rowAttributes(sheet: XlsSheet, row: number): string {
 	return out
 }
 
-function sheetDataChunks(workbook: XlsWorkbookRead, sheet: XlsSheet): Uint8Array[] {
+function sheetDataChunks(workbook: XlsWorkbookRead, extras: UsedExtras, sheet: XlsSheet): Uint8Array[] {
 	const chunks: Uint8Array[] = []
 	const order = sheet.cells.order()
 	const rows = [...sheet.rows.keys()].sort((a, b) => a - b)
@@ -176,7 +216,8 @@ function sheetDataChunks(workbook: XlsWorkbookRead, sheet: XlsSheet): Uint8Array
 	const emptyRow = (row: number): void => {
 		const attributes = rowAttributes(sheet, row)
 
-		if (attributes !== "") part += `<row r="${String(row + 1)}"${attributes}/>`
+		// Where rows without an element are hidden, one that is not needs its own.
+		if (attributes !== "" || sheet.defaultRowHidden) part += `<row r="${String(row + 1)}"${attributes}/>`
 	}
 	const flushIfFull = (): void => {
 		if (++rowsInPart < ROWS_PER_CHUNK) return
@@ -199,7 +240,8 @@ function sheetDataChunks(workbook: XlsWorkbookRead, sheet: XlsSheet): Uint8Array
 
 		part += `<row r="${String(row + 1)}"${rowAttributes(sheet, row)}>`
 
-		for (; at < order.length && sheet.cells.rows[order[at] ?? 0] === row; at++) part += cellMarkup(workbook, sheet, order[at] ?? 0)
+		for (; at < order.length && sheet.cells.rows[order[at] ?? 0] === row; at++)
+			part += cellMarkup(workbook, extras, sheet, order[at] ?? 0)
 
 		part += "</row>"
 		flushIfFull()
@@ -292,9 +334,10 @@ function autoFilterRef(globals: XlsGlobals, sheetIndex: number): string | undefi
 	const name = globals.names.find(entry => entry.name === "_xlnm._FilterDatabase" && entry.sheet === sheetIndex)
 	const formula = name?.formula
 
-	if (formula === undefined || formula.includes(",")) return undefined
+	if (formula === undefined) return undefined
 
-	const ref = formula.slice(formula.lastIndexOf("!") + 1).replaceAll("$", "")
+	// A union keeps its comma, so it does not match.
+	const ref = formula.replace(/^(?:'(?:[^']|'')*'|[^'!]*)!/, "").replaceAll("$", "")
 
 	return /^[A-Z]+\d+(:[A-Z]+\d+)?$/.test(ref) ? ref : undefined
 }
@@ -306,7 +349,14 @@ interface SheetPart {
 	readonly vml: Uint8Array | null
 }
 
-function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, block: number, color: ColorMarkup): SheetPart {
+function sheetPart(
+	workbook: XlsWorkbookRead,
+	extras: UsedExtras,
+	sheet: XlsSheet,
+	index: number,
+	block: number,
+	color: ColorMarkup
+): SheetPart {
 	const rels: string[] = []
 	const relationship = (type: string, target: string, external: boolean): string => {
 		const id = `rId${String(rels.length + 1)}`
@@ -329,7 +379,6 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 				(sheet.fitToPage ? '<pageSetUpPr fitToPage="1"/>' : "") +
 				"</sheetPr>"
 			: ""
-	const heightTwips = sheet.defaultRowHeight
 	// Spreadsheet apps draw the outline bar to these depths (ECMA-376 §18.3.1.81).
 	let rowDepth = 0
 	let colDepth = 0
@@ -341,7 +390,7 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 	const format =
 		`<sheetFormatPr${sheet.baseColWidth === undefined ? "" : ` baseColWidth="${String(sheet.baseColWidth)}"`}` +
 		`${sheet.defaultColWidth === undefined ? "" : ` defaultColWidth="${String(sheet.defaultColWidth)}"`}` +
-		` defaultRowHeight="${String(heightTwips === undefined ? DEFAULT_ROW_HEIGHT : heightTwips / 20)}"` +
+		` defaultRowHeight="${String((sheet.defaultRowHeight ?? DEFAULT_ROW_TWIPS) / 20)}"${sheet.defaultRowHidden ? ' zeroHeight="1"' : ""}` +
 		`${rowDepth > 0 ? ` outlineLevelRow="${String(rowDepth)}"` : ""}${colDepth > 0 ? ` outlineLevelCol="${String(colDepth)}"` : ""}/>`
 	const head = `${DECLARATION}<worksheet xmlns="${MAIN}" xmlns:r="${REL}">${sheetPr}${viewMarkup(sheet)}${format}${colsMarkup(sheet)}`
 	let tail = ""
@@ -360,10 +409,22 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 		tail += `<mergeCells count="${String(sheet.merges.length)}">${sheet.merges.map(range => `<mergeCell ref="${rangeText(range, cellRef)}"/>`).join("")}</mergeCells>`
 
 	if (sheet.links.length > 0) {
+		// One relationship per target: in a BIFF12 file any number of links may share one of any length.
+		const targets = new Map<string, string>()
+		const targetId = (target: string): string => {
+			let id = targets.get(target)
+
+			if (id === undefined) {
+				id = relationship("hyperlink", target, true)
+				targets.set(target, id)
+			}
+
+			return id
+		}
 		let links = ""
 
 		for (const link of sheet.links) {
-			const id = link.target === undefined ? "" : ` r:id="${relationship("hyperlink", link.target, true)}"`
+			const id = link.target === undefined ? "" : ` r:id="${targetId(link.target)}"`
 
 			links +=
 				`<hyperlink ref="${rangeText(link.range, cellRef)}"${id}` +
@@ -419,17 +480,20 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 	const notes = sheet.notes.filter(note => note.row <= lastRow && note.col <= lastCol)
 
 	if (notes.length > 0) {
-		const authors = [...new Set(notes.map(note => note.author))]
+		const authors = new Map<string, number>()
+
+		for (const { author } of notes) if (!authors.has(author)) authors.set(author, authors.size)
+
 		const list = notes
 			.map(
 				note =>
-					`<comment ref="${cellRef(note.row, note.col)}" authorId="${String(authors.indexOf(note.author))}">` +
+					`<comment ref="${cellRef(note.row, note.col)}" authorId="${String(authors.get(note.author) ?? 0)}">` +
 					`<text><r>${textElement(note.text)}</r></text></comment>`
 			)
 			.join("")
 
 		comments = encodeUtf8(
-			`${DECLARATION}<comments xmlns="${MAIN}"><authors>${authors.map(author => `<author>${escapeText(encodeXstring(author))}</author>`).join("")}</authors>` +
+			`${DECLARATION}<comments xmlns="${MAIN}"><authors>${[...authors.keys()].map(author => `<author>${escapeText(encodeXstring(author))}</author>`).join("")}</authors>` +
 				`<commentList>${list}</commentList></comments>`
 		)
 		vml = newVml(block, notes)
@@ -437,7 +501,7 @@ function sheetPart(workbook: XlsWorkbookRead, sheet: XlsSheet, index: number, bl
 		tail += `<legacyDrawing r:id="${relationship("vmlDrawing", `../drawings/vmlDrawing${String(index + 1)}.vml`, false)}"/>`
 	}
 
-	const chunks = [encodeUtf8(head), ...sheetDataChunks(workbook, sheet), encodeUtf8(`${tail}</worksheet>`)]
+	const chunks = [encodeUtf8(head), ...sheetDataChunks(workbook, extras, sheet), encodeUtf8(`${tail}</worksheet>`)]
 
 	return {
 		chunks,
@@ -522,6 +586,7 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	const styles = stylesXml(globals)
 	const color = colorMarkup(globals)
 	const names = sheetNames(sheets)
+	const extras = new UsedExtras(workbook)
 	const items: ZipPlanItem[] = []
 	const data = (name: string, bytes: Uint8Array | readonly Uint8Array[]): void => {
 		items.push({ kind: "data", name, bytes: BytePieces.of(bytes instanceof Uint8Array ? [bytes] : [...bytes]), compress: true })
@@ -535,7 +600,7 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	const parts: { readonly name: string; readonly part: SheetPart }[] = []
 
 	sheets.forEach((sheet, k) => {
-		const part = sheetPart(workbook, sheet, k, block, color)
+		const part = sheetPart(workbook, extras, sheet, k, block, color)
 
 		block += vmlBlockCount(sheet.notes.length)
 		overrides += `<Override PartName="/xl/worksheets/sheet${String(k + 1)}.xml" ContentType="${SHEET_TYPE}"/>`
@@ -576,7 +641,7 @@ export async function writeXlsxPackage(workbook: XlsWorkbookRead): Promise<Uint8
 	data("xl/workbook.xml", encodeUtf8(workbookXml(workbook, names)))
 	data("xl/_rels/workbook.xml.rels", encodeUtf8(`${DECLARATION}<Relationships xmlns="${PACKAGE_RELS}">${workbookRels}</Relationships>`))
 	data("xl/styles.xml", encodeUtf8(styles.xml))
-	data("xl/sharedStrings.xml", sharedStringsXml(workbook, color))
+	data("xl/sharedStrings.xml", sharedStringsXml(globals, extras.strings, color))
 
 	if (workbook.theme !== undefined) data("xl/theme/theme1.xml", workbook.theme)
 

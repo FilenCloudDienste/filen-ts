@@ -20,8 +20,10 @@ export interface BiffRecord {
 	readonly data: Uint8Array
 	// Offsets into `data` where a Continue record's data begins.
 	readonly breaks: readonly number[]
-	// Where the record starts in its stream.
+	// Where the record starts in its stream, and where it and its Continue records end by their sizes (past the end of a
+	// stream that was cut off).
 	readonly offset: number
+	readonly end: number
 }
 
 const NO_BREAKS: readonly number[] = []
@@ -43,7 +45,7 @@ export function* biffRecords(stream: Uint8Array, start: number): Generator<BiffR
 		if (!JOINED.has(id)) {
 			while (at + 4 <= stream.length && u16(stream, at) === CONTINUE) at += 4 + u16(stream, at + 2)
 
-			yield { id, data, breaks: NO_BREAKS, offset }
+			yield { id, data, breaks: NO_BREAKS, offset, end: at }
 		} else if (at + 4 <= stream.length && u16(stream, at) === CONTINUE) {
 			const pieces: Uint8Array[] = [data]
 			const breaks: number[] = []
@@ -67,9 +69,9 @@ export function* biffRecords(stream: Uint8Array, start: number): Generator<BiffR
 				put += piece.length
 			}
 
-			yield { id, data, breaks, offset }
+			yield { id, data, breaks, offset, end: at }
 		} else {
-			yield { id, data, breaks: NO_BREAKS, offset }
+			yield { id, data, breaks: NO_BREAKS, offset, end: at }
 		}
 	}
 }

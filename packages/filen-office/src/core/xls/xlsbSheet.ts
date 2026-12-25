@@ -3,6 +3,7 @@ import { f64, i32, rkNumber, u32 } from "./biff"
 import { BIFF12, decompileFormula } from "./formula"
 import {
 	CellKind,
+	DEFAULT_ROW_TWIPS,
 	newSheet,
 	rangeText,
 	resolveFollowing,
@@ -10,6 +11,7 @@ import {
 	type Block,
 	type Following,
 	type XlsProtectionLock,
+	type XlsRange,
 	type XlsReadState,
 	type XlsSheet,
 	type XlsSetup
@@ -52,6 +54,9 @@ const R = {
 	beginRwBrk: 392,
 	beginColBrk: 394,
 	brk: 396,
+	beginUserShView: 423,
+	endUserShView: 424,
+	endUserShViews: 425,
 	arrFmla: 426,
 	shrFmla: 427,
 	table: 428,
@@ -89,6 +94,7 @@ interface FormulaCell {
 export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: XlsReadState, links: ReadonlyMap<string, string>): XlsSheet {
 	const sheet = newSheet(bound)
 	const { globals, losses } = state
+	const names = globals.namesFrom(bound)
 	const cells = sheet.cells
 	const columns = globals.columns
 	const following: Following[] = []
@@ -102,12 +108,14 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 	// The key the last formula's PtgExp named, which a BrtShrFmla, BrtArrFmla or BrtTable after it belongs to.
 	let lastKey = -1
 	let views = 0
+	// In a saved custom view, whose pane, page settings and filter are not the sheet's.
+	let inCustomView = false
 	let breaks: number[] | null = null
 	let headerMargin = 0.5
 	let footerMargin = 0.5
 
 	const add = (col: number, xf: number, kind: CellKind, value: number): number => {
-		if (++state.cells > state.maxCells) throw state.tooLarge(state.cells)
+		state.takeCell()
 
 		return cells.add(row, col, xf, kind, value)
 	}
@@ -119,6 +127,12 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 		state.extraStrings.push(text)
 
 		return add(col, xf, CellKind.String, globals.strings.length + state.extraStrings.length - 1)
+	}
+	// Keeps the block of the last cell naming one, else of the first cell of its range.
+	const addBlock = (range: XlsRange, block: Block): void => {
+		if (lastKey < 0) state.take("blocks")
+
+		blocks.set(lastKey >= 0 ? lastKey : range.firstRow * columns + range.firstCol, block)
 	}
 	// A CellParsedFormula (§2.5.98.4) at `at` in the record: cce, the tokens, cb, the extra data.
 	const formula = (cell: FormulaCell): void => {
@@ -150,7 +164,7 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 			return
 		}
 
-		const text = decompileFormula(tokens, extra, globals, null, BIFF12)
+		const text = decompileFormula(tokens, extra, names, null, BIFF12)
 
 		if (text === undefined) losses.note("formula", bound.name)
 		else sheet.formulas.set(cell.index, { kind: "plain", text })
@@ -175,7 +189,7 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 		// Cells: a Cell (§2.5.10), its column and style; a short record's column is the one after the last cell's.
 		if (id <= R.shortIsst || id === R.cellRString) {
 			if (id === R.rowHdr) {
-				readRow(sheet, records)
+				readRow(sheet, records, state)
 				row = records.u32(0)
 				lastCol = -1
 
@@ -248,20 +262,26 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 			continue
 		}
 
-		switch (id) {
-			case R.shrFmla: {
-				const range = rfx(data, at)
+		// The views' end closes one whose own end is missing: the sheet's records go on after it.
+		if (id === R.beginUserShView || id === R.endUserShView || id === R.endUserShViews) {
+			inCustomView = id === R.beginUserShView
 
-				blocks.set(lastKey >= 0 ? lastKey : range.firstRow * columns + range.firstCol, { kind: "shared", ...parsed(16) })
+			continue
+		}
+
+		if (inCustomView) continue
+
+		switch (id) {
+			case R.shrFmla:
+				addBlock(rfx(data, at), { kind: "shared", ...parsed(16) })
 				break
-			}
 			case R.arrFmla: {
 				const range = rfx(data, at)
 				const { tokens, extra } = parsed(17)
 
-				blocks.set(lastKey >= 0 ? lastKey : range.firstRow * columns + range.firstCol, {
+				addBlock(range, {
 					kind: "array",
-					text: decompileFormula(tokens, extra, globals, null, BIFF12),
+					text: decompileFormula(tokens, extra, names, null, BIFF12),
 					ref: rangeText(range, cellRef)
 				})
 				break
@@ -272,7 +292,7 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 				const flags = records.u8(32)
 				const twoInputs = (flags & 0x02) !== 0
 
-				blocks.set(lastKey >= 0 ? lastKey : range.firstRow * columns + range.firstCol, {
+				addBlock(range, {
 					kind: "table",
 					formula: {
 						kind: "dataTable",
@@ -287,6 +307,7 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 			case R.colInfo: {
 				const flags = records.u16(16)
 
+				state.take("colRanges")
 				sheet.cols.push({
 					first: Math.min(records.u32(0), LAST_COL),
 					last: Math.min(records.u32(4), LAST_COL),
@@ -311,11 +332,14 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 			}
 			case R.wsFmtInfo: {
 				const width = records.u32(0)
+				const height = records.u16(6)
 
 				if (width !== 0xffffffff) sheet.defaultColWidth = width / 256
 
 				sheet.baseColWidth = records.u16(4)
-				sheet.defaultRowHeight = records.u16(6)
+				sheet.defaultRowHidden = (records.u16(8) & 0x02) !== 0
+
+				if (height > 0) sheet.defaultRowHeight = height
 				break
 			}
 			// The first view (workbook view 0) is the sheet's; its pane follows it.
@@ -365,7 +389,10 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 			case R.mergeCell: {
 				const range = rfx(data, at)
 
-				if (range.lastRow <= LAST_ROW && range.lastCol <= LAST_COL) sheet.merges.push(range)
+				if (range.lastRow <= LAST_ROW && range.lastCol <= LAST_COL) {
+					state.take("merges")
+					sheet.merges.push(range)
+				}
 				break
 			}
 			// BrtHLink (§2.4.693): the range, the relationship of its target, the location, a tooltip, the display text.
@@ -379,6 +406,7 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 				const place = location?.text === null || location?.text === "" ? undefined : location?.text
 
 				if ((target !== undefined || place !== undefined) && range.lastRow <= LAST_ROW && range.lastCol <= LAST_COL) {
+					state.take("links")
 					sheet.links.push({
 						range,
 						target,
@@ -466,7 +494,10 @@ export function readXlsbSheet(bytes: Uint8Array, bound: XlsBoundSheet, state: Xl
 				break
 			// BrtBrk (§2.4.315): a manual break before row (column) unRwCol.
 			case R.brk:
-				if (breaks !== null && records.u32(12) !== 0) breaks.push(records.u32(0))
+				if (breaks !== null && records.u32(12) !== 0) {
+					state.take("breaks")
+					breaks.push(records.u32(0))
+				}
 				break
 			case R.beginAFilter:
 				sheet.autoFilter = true
@@ -518,8 +549,10 @@ function noSetup(): XlsSetup {
 	}
 }
 
-// BrtRowHdr (§2.4.772): a row's height (when set by hand), style, outline level and visibility.
-function readRow(sheet: XlsSheet, records: XlsbRecords): void {
+// BrtRowHdr (§2.4.772): a row's height, style, outline level and visibility. The specification has miyRw ignored unless
+// the height was set by hand (fUnsynced), but Excel stores the height it fitted to the row's content there, and nothing
+// measures the rows again: one that differs from the sheet's default is kept. A row at the default height takes no entry.
+function readRow(sheet: XlsSheet, records: XlsbRecords, state: XlsReadState): void {
 	const index = records.u32(0)
 	const flags = records.u16(10)
 	const custom = (flags & 0x2000) !== 0
@@ -527,11 +560,16 @@ function readRow(sheet: XlsSheet, records: XlsbRecords): void {
 	const level = (flags >> 8) & 0x07
 	const collapsed = (flags & 0x0800) !== 0
 	const styled = (flags & 0x4000) !== 0
+	const stored = records.u16(8)
+	const height = custom || (stored > 0 && stored !== (sheet.defaultRowHeight ?? DEFAULT_ROW_TWIPS)) ? stored : undefined
 
-	if (index > LAST_ROW || !(custom || hidden || level > 0 || collapsed || styled)) return
+	if (index > LAST_ROW) return
+	// Where rows without a record are hidden, the record alone shows the row.
+	if (height === undefined && !(hidden || level > 0 || collapsed || styled || sheet.defaultRowHidden)) return
 
+	state.take("rows")
 	sheet.rows.set(index, {
-		height: custom ? records.u16(8) : undefined,
+		height,
 		custom,
 		hidden,
 		level,
@@ -541,7 +579,7 @@ function readRow(sheet: XlsSheet, records: XlsbRecords): void {
 }
 
 // A comments part ([MS-XLSB] §2.1.7.8): its authors, then each comment's cell and text.
-export function readXlsbComments(bytes: Uint8Array, sheet: XlsSheet): void {
+export function readXlsbComments(bytes: Uint8Array, sheet: XlsSheet, state: XlsReadState): void {
 	const records = new XlsbRecords(bytes)
 	const authors: string[] = []
 	let cell: { readonly row: number; readonly col: number; readonly author: number } | null = null
@@ -550,6 +588,7 @@ export function readXlsbComments(bytes: Uint8Array, sheet: XlsSheet): void {
 		switch (records.id) {
 			// BrtCommentAuthor
 			case 632:
+				state.take("notes")
 				authors.push(wideString(records.bytes, records.start, records.end)?.text ?? "")
 				break
 			// BrtBeginComment: the author, the cell (the first of its UncheckedRfX).
@@ -559,6 +598,7 @@ export function readXlsbComments(bytes: Uint8Array, sheet: XlsSheet): void {
 			// BrtCommentText
 			case 637:
 				if (cell !== null && cell.row <= LAST_ROW && cell.col <= LAST_COL) {
+					state.take("notes")
 					sheet.notes.push({
 						row: cell.row,
 						col: cell.col,

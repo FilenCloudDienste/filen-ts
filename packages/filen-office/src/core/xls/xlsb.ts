@@ -6,8 +6,8 @@ import { DEFAULT_XLSX_LIMITS, oversizedEntry, workbookReadLimits, workbookZipLim
 import { XlsReadError } from "./errors"
 import { isXlmAutoName, isXlmSheetContentType, isXlmSheetRelationship } from "../macros/xlm"
 import { isVbaProjectRelationship } from "../opc/macroFree"
-import { workbookMacroFacts, type XlsConversion } from "./index"
-import { newSheet, type XlsReadState, type XlsSheet } from "./sheet"
+import { lostNameCount, throwIfTooManySheets, workbookMacroFacts, type XlsConversion } from "./index"
+import { newSheet, XlsReadState, type XlsSheet } from "./sheet"
 import { writeXlsxPackage } from "./write"
 import { readXlsbComments, readXlsbSheet } from "./xlsbSheet"
 import { readXlsbStrings, readXlsbStyles, readXlsbWorkbook, sheetKindOf } from "./xlsbWorkbook"
@@ -78,6 +78,9 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 	throwIfAborted(options.signal)
 
 	const { globals, sheets: entries, hashedProtection } = readXlsbWorkbook(workbookBytes)
+
+	throwIfTooManySheets(entries.length, limits)
+
 	const losses = new SheetLossyReport(entries.map(entry => entry.name))
 
 	if (hashedProtection) losses.note("protectionPassword", undefined)
@@ -101,17 +104,25 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 
 	globals.resolveNames()
 	losses.note("externalLink", undefined, globals.supBooks.filter(book => book.kind === "external").length)
-	losses.note("definedName", undefined, globals.names.filter(name => name.formula === undefined).length)
+	losses.note("definedName", undefined, lostNameCount(globals))
 
-	const state: XlsReadState = {
-		globals,
-		extraStrings: [],
-		cells: 0,
-		maxCells,
-		losses,
-		tooLarge: cells => new XlsxReadError("tooLarge", `The workbook holds ${String(cells)} cells, over the ${String(maxCells)} limit.`)
-	}
+	const state = new XlsReadState(globals, losses, maxCells)
 	const sheets: XlsSheet[] = []
+	// The sheet and comments parts read: a second sheet naming one goes without it, as no writer shares them.
+	const claimed = new Set<string>()
+	const claim = (part: string, sheet: string): boolean => {
+		const key = partKey(part)
+
+		if (claimed.has(key)) {
+			losses.note("other", sheet)
+
+			return false
+		}
+
+		claimed.add(key)
+
+		return true
+	}
 
 	for (const [k, bound] of globals.sheets.entries()) {
 		throwIfAborted(options.signal)
@@ -121,7 +132,7 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 		if (bound.kind === "chart") losses.note("chart", bound.name)
 		else if (bound.kind === "other") losses.note("other", bound.name)
 
-		if (part === undefined || (bound.kind !== "worksheet" && bound.kind !== "macro")) {
+		if (part === undefined || (bound.kind !== "worksheet" && bound.kind !== "macro") || !claim(part, bound.name)) {
 			sheets.push(newSheet(bound))
 
 			continue
@@ -140,7 +151,7 @@ export async function xlsbToXlsx(file: Uint8Array | ByteSource, options: XlsbToX
 		const sheet = readXlsbSheet(await opc.read(part), bound, state, links)
 		const comments = partOf(opc, sheetRels, "comments")
 
-		if (comments !== undefined) readXlsbComments(await opc.read(comments), sheet)
+		if (comments !== undefined && claim(comments, bound.name)) readXlsbComments(await opc.read(comments), sheet, state)
 
 		sheets.push(sheet)
 	}
