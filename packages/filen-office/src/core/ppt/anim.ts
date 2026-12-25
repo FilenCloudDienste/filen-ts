@@ -1,4 +1,5 @@
 import type { TimingBudgets } from "../anim/model"
+import { paragraphElements } from "../anim/runs"
 import { children, i16, i32, RT, u16, u32, utf16Text, type PptRecord, type RecordCounter } from "./records"
 import type { PptSound } from "./transitions"
 import { PresentationError } from "../presentation/model"
@@ -24,6 +25,9 @@ export interface PptParagraphSpan {
 
 export interface PptAnimShape {
 	readonly paragraphs: readonly PptParagraphSpan[]
+	// The text the spans index. By-word and by-letter effects last longer by their elements in it; without it they count
+	// as one element.
+	readonly text?: string
 }
 
 // An Office 97 build on a shape: its AnimationInfoContainer (the record's data range). An inherited build is its master
@@ -598,7 +602,8 @@ class TreeWriter {
 		const mute = boolOf(properties.get(TPID.mediaMute))
 		const slides = numberOf(properties.get(TPID.slideCount))
 		const media =
-			(volume === undefined ? "" : attr("vol", volume, 0, 100000)) +
+			// PowerPoint stores a fraction; TimeVariant4TimeNode allows up to 100000, taken as thousandths of a percent.
+			(volume === undefined ? "" : attr("vol", volume <= 1 ? volume * 100000 : volume, 0, 100000)) +
 			(mute === undefined ? "" : ` mute="${mute ? "1" : "0"}"`) +
 			(slides === undefined ? "" : attr("numSld", slides, 0, UINT32_MAX)) +
 			(boolOf(properties.get(TPID.hideWhenStopped)) === true ? ' showWhenStopped="0"' : "")
@@ -1265,6 +1270,8 @@ function buildLevel(build: number): number {
 class LegacyWriter {
 	private id = 2
 	private readonly context: PptAnimContext
+	// Letters and words per paragraph, counted when a by-letter or by-word effect plays on it.
+	private readonly counted = new Map<PptParagraphSpan, { readonly lt: number; readonly wd: number }>()
 
 	constructor(context: PptAnimContext) {
 		this.context = context
@@ -1291,14 +1298,20 @@ class LegacyWriter {
 				continue
 			}
 
-			const ordered = atom.reverse ? [...built].reverse() : built
+			// A paragraph deeper than the build level plays with the one it belongs to, also in reverse order.
+			const groups: (typeof built)[] = []
 
-			ordered.forEach((entry, at) => {
-				// A paragraph deeper than the build level plays with the one it belongs to.
-				const own = at === 0 || entry.span.level < level
+			for (const entry of built) {
+				const group = groups.at(-1)
 
-				out.push({ atom, trigger: own ? first : "with", paragraph: entry.index })
-			})
+				if (group === undefined || entry.span.level < level) groups.push([entry])
+				else group.push(entry)
+			}
+
+			if (atom.reverse) groups.reverse()
+
+			for (const group of groups)
+				group.forEach((entry, at) => out.push({ atom, trigger: at === 0 ? first : "with", paragraph: entry.index }))
 		}
 
 		return out
@@ -1310,6 +1323,32 @@ class LegacyWriter {
 		return step.paragraph === undefined
 			? `<p:spTgt${spid}/>`
 			: `<p:spTgt${spid}><p:txEl><p:pRg st="${String(step.paragraph)}" end="${String(step.paragraph)}"/></p:txEl></p:spTgt>`
+	}
+
+	// The words or letters a by-word or by-letter effect plays on in turn (at least 1).
+	private elements(step: LegacyStep, unit: "wd" | "lt"): number {
+		const shape = this.context.shapes.get(step.atom.spid)
+		const text = shape?.text
+
+		if (shape === undefined || text === undefined) return 1
+
+		const spans = step.paragraph === undefined ? shape.paragraphs : shape.paragraphs.slice(step.paragraph, step.paragraph + 1)
+		let count = 0
+
+		for (const span of spans) {
+			let counted = this.counted.get(span)
+
+			if (counted === undefined) {
+				const { letters, wordStart } = paragraphElements(text.slice(span.start, span.end))
+
+				counted = { lt: letters.length - 1, wd: wordStart.reduce((sum, start) => sum + start, 0) }
+				this.counted.set(span, counted)
+			}
+
+			count += counted[unit]
+		}
+
+		return Math.max(1, count)
 	}
 
 	// After the effect: dim to a colour, or hide (§2.13.1).
@@ -1353,15 +1392,15 @@ class LegacyWriter {
 			? `<p:cmd type="evt" cmd="onstopaudio"><p:cBhvr><p:cTn id="${String(this.next())}" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:sldTgt/></p:tgtEl></p:cBhvr></p:cmd>`
 			: ""
 		const behaviors = effect.behaviors(target, this.next)
-		const iterate =
-			step.paragraph !== undefined || atom.textBuild === 0 || atom.textBuild > 2
-				? ""
-				: `<p:iterate type="${atom.textBuild === 1 ? "wd" : "lt"}"><p:tmPct val="10000"/></p:iterate>`
+		const unit = atom.textBuild === 1 ? "wd" : atom.textBuild === 2 ? "lt" : undefined
+		const iterate = unit === undefined ? "" : `<p:iterate type="${unit}"><p:tmPct val="10000"/></p:iterate>`
+		// Each further element starts a tenth of the effect's duration later.
+		const extension = unit === undefined ? 0 : Math.round((effect.durationMs * (this.elements(step, unit) - 1)) / 10)
 		const sub = this.afterEffect(step, target, effect.durationMs) + this.soundNode(atom)
 		const nodeType = step.trigger === "click" ? "clickEffect" : step.trigger === "with" ? "withEffect" : "afterEffect"
 
 		return {
-			duration: effect.durationMs,
+			duration: effect.durationMs + extension,
 			xml:
 				`<p:par><p:cTn id="${String(id)}" presetID="${String(effect.presetID)}" presetClass="entr" presetSubtype="${String(effect.presetSubtype)}" fill="hold" grpId="0" nodeType="${nodeType}">` +
 				`<p:stCondLst><p:cond delay="${String(delay)}"/></p:stCondLst>${iterate}<p:childTnLst>${stop}${behaviors}</p:childTnLst>` +
@@ -1400,7 +1439,8 @@ class LegacyWriter {
 		}
 
 		for (const step of steps) {
-			const delay = step.trigger === "after" ? step.atom.delay : 0
+			// An automatic paragraph's deeper levels wait with it.
+			const delay = step.atom.automatic ? step.atom.delay : 0
 
 			if (step.trigger === "click" || clickStart === undefined) {
 				closeClick()

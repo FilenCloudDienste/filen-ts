@@ -181,6 +181,22 @@ describe("ppt time trees", () => {
 		)
 	})
 
+	it.each([
+		[0, 0],
+		[0.5, 50000],
+		[1, 100000],
+		[50000, 50000]
+	])("writes a media volume of %s as vol=%s", (volume, vol) => {
+		const slide = treeSlide([
+			nodeAtom(0, { fill: 0 }),
+			node(nodeAtom(4, { dur: 500 }), shapeTarget(5), properties(record(0xf142, concat(Uint8Array.of(2), f32(volume)), 22)))
+		])
+		const timing = slideTiming(recordAt(slide, 0), [], contextOf(slide, SHAPE5))
+
+		expect(timing.lost).toBe(false)
+		expect(timing.xml).toContain(`<p:cMediaNode vol="${String(vol)}">`)
+	})
+
 	it("writes no timing for a root without children", () => {
 		const blob = record(0x138b, node(nodeAtom(0, { dur: -1 }), properties(int(20, 9))), 0, 0)
 		const slide = container(0x03ee, [container(0x1388, [container(0x138a, [record(0x0fba, utf16("___PPT10")), blob])])])
@@ -200,24 +216,27 @@ describe("ppt time trees", () => {
 	})
 })
 
-// AnimationInfoContainer (§2.8.1): flags (fAutomatic 0x4), delay, orderID, build type, effect, direction, after effect.
+// AnimationInfoContainer (§2.8.1): flags (fReverse 0x1, fAutomatic 0x4), delay, orderID, build type, effect, direction,
+// after effect, text build (1 by word, 2 by letter).
 function legacy(options: {
 	automatic?: boolean
+	reverse?: boolean
 	delay?: number
 	order: number
 	build?: number
 	effect: number
 	direction: number
 	after?: number
+	textBuild?: number
 }): Uint8Array {
 	const atom = concat(
 		Uint8Array.of(0, 0, 0xff, 0xfe),
-		Uint8Array.of(options.automatic === true ? 0x4 : 0, 0x44),
+		Uint8Array.of((options.automatic === true ? 0x4 : 0) | (options.reverse === true ? 0x1 : 0), 0x44),
 		Uint8Array.of(0, 0),
 		u32(0),
 		u32(options.delay ?? 0),
 		Uint8Array.of(options.order & 0xff, (options.order >> 8) & 0xff, 0, 0),
-		Uint8Array.of(options.build ?? 1, options.effect, options.direction, options.after ?? 0, 0, 0, 0, 0)
+		Uint8Array.of(options.build ?? 1, options.effect, options.direction, options.after ?? 0, options.textBuild ?? 0, 0, 0, 0)
 	)
 
 	return container(0x1014, [record(0x0ff1, atom, 0, 1)])
@@ -235,6 +254,51 @@ function buildsOf(data: Uint8Array, spids: readonly number[]): PptLegacyBuild[] 
 	}
 
 	return out
+}
+
+// The timing of the Office 97 builds on the shapes `spids`, on a slide without a tree.
+function legacyTiming(
+	builds: readonly Uint8Array[],
+	spids: readonly number[],
+	shapes: ReadonlyMap<number, PptAnimShape>
+): ReturnType<typeof slideTiming> {
+	const slide = container(0x03ee, [])
+	const data = concat(...builds)
+	const all = concat(slide, data)
+	const placed = buildsOf(data, spids).map(build => ({ ...build, start: build.start + slide.length, end: build.end + slide.length }))
+
+	return slideTiming(recordAt(all, 0), placed, contextOf(all, shapes))
+}
+
+// A shape of these paragraphs, "\t" before one for each level.
+function shapeOf(...paragraphs: readonly string[]): PptAnimShape {
+	const texts = paragraphs.map(paragraph => paragraph.replace(/^\t+/u, ""))
+	let at = 0
+
+	return {
+		text: texts.join("\r"),
+		paragraphs: texts.map((text, k) => {
+			const start = at
+
+			at += text.length + 1
+
+			return { start, end: start + text.length, level: (paragraphs[k]?.length ?? 0) - text.length }
+		})
+	}
+}
+
+// The begin of each with-group: a node around effects.
+function groupBegins(xml: string): number[] {
+	return [...xml.matchAll(/<p:cond delay="([^"]*)"\/><\/p:stCondLst><p:childTnLst><p:par><p:cTn id="\d+" presetID/gu)].map(match =>
+		Number(match[1])
+	)
+}
+
+// Each effect's trigger and paragraph.
+function effectsOf(xml: string): string[] {
+	return [...xml.matchAll(/nodeType="(click|with|after)Effect".*?<p:pRg st="(\d+)"/gu)].map(
+		match => `${match[1] ?? ""} ${match[2] ?? ""}`
+	)
 }
 
 describe("ppt Office 97 builds", () => {
@@ -322,6 +386,97 @@ describe("ppt Office 97 builds", () => {
 		])
 		expect(timing.xml).toContain('masterRel="nextClick" afterEffect="1"')
 		expect(timing.xml).toContain('<p:bldP spid="7" grpId="0" build="p" animBg="1"/>')
+	})
+
+	it("keeps deeper levels with their paragraph in a build in reverse order", () => {
+		const shapes = new Map([[7, shapeOf("A", "\ta1", "\ta2", "B", "\tb1")]])
+		const reversed = legacyTiming([legacy({ order: 1, build: 2, effect: 5, direction: 0, reverse: true })], [7], shapes)
+		const automatic = legacyTiming(
+			[legacy({ order: 1, build: 2, effect: 5, direction: 0, reverse: true, automatic: true })],
+			[7],
+			shapes
+		)
+		const deeper = legacyTiming([legacy({ order: 1, build: 3, effect: 5, direction: 0, reverse: true })], [7], shapes)
+
+		expect(effectsOf(reversed.xml)).toEqual(["click 3", "with 4", "click 0", "with 1", "with 2"])
+		expect(reversed.xml).toContain('build="p" animBg="1" rev="1"/>')
+		expect(effectsOf(automatic.xml)).toEqual(["after 3", "with 4", "after 0", "with 1", "with 2"])
+		expect(effectsOf(deeper.xml)).toEqual(["click 4", "click 3", "click 2", "click 1", "click 0"])
+	})
+
+	it("starts with a deeper first paragraph on its own, last in reverse order", () => {
+		const shapes = new Map([[7, shapeOf("\ta1", "B", "\tb1")]])
+		const build = (reverse: boolean): string[] =>
+			effectsOf(legacyTiming([legacy({ order: 1, build: 2, effect: 5, direction: 0, reverse })], [7], shapes).xml)
+
+		expect(build(false)).toEqual(["click 0", "click 1", "with 2"])
+		expect(build(true)).toEqual(["click 1", "with 2", "click 0"])
+	})
+
+	it("plays each built paragraph by word or letter when its build asks for it", () => {
+		const shapes = new Map([[7, shapeOf("One two", "\tThree", "Four")]])
+		const iterates = (textBuild: number): (string | undefined)[] =>
+			[
+				...legacyTiming([legacy({ order: 1, build: 2, effect: 5, direction: 0, textBuild })], [7], shapes).xml.matchAll(
+					/<p:iterate type="(\w+)"><p:tmPct val="10000"\/><\/p:iterate>/gu
+				)
+			].map(match => match[1])
+
+		expect(iterates(0)).toEqual([])
+		expect(iterates(1)).toEqual(["wd", "wd", "wd"])
+		expect(iterates(2)).toEqual(["lt", "lt", "lt"])
+	})
+
+	it("starts an automatic effect when the last word or letter before it ends", () => {
+		const next = legacy({ order: 2, effect: 5, direction: 0, automatic: true })
+		const begins = (textBuild: number, shape: PptAnimShape, effect = 12): number[] =>
+			groupBegins(
+				legacyTiming(
+					[legacy({ order: 1, effect, direction: 0, textBuild }), next],
+					[5, 6],
+					new Map([
+						[5, shape],
+						[6, { paragraphs: [] }]
+					])
+				).xml
+			)
+
+		expect(begins(0, shapeOf("x".repeat(40)))).toEqual([0, 500])
+		expect(begins(2, shapeOf("x".repeat(40)))).toEqual([0, 2450])
+		expect(begins(1, shapeOf("E O MAIS IMPORTANTE !"))).toEqual([0, 700])
+		// Every paragraph's elements in turn, the paragraph marks left out.
+		expect(begins(1, shapeOf("One two", "", "three"))).toEqual([0, 600])
+		expect(begins(2, shapeOf("ab", "cd"))).toEqual([0, 650])
+		// No text, or none given: the effect's own duration.
+		expect(begins(2, shapeOf(""))).toEqual([0, 500])
+		expect(begins(2, { paragraphs: [{ start: 0, end: 40, level: 0 }] })).toEqual([0, 500])
+		// Appear (1 ms) still gives whole milliseconds.
+		expect(begins(2, shapeOf("x".repeat(15)), 0)).toEqual([0, 2])
+	})
+
+	it("chains automatic paragraphs built by word on each paragraph's own words", () => {
+		const shapes = new Map([[7, shapeOf("One two three", "\tfour five six seven", "eight")]])
+		const xml = legacyTiming([legacy({ order: 1, build: 2, effect: 5, direction: 0, automatic: true, textBuild: 1 })], [7], shapes).xml
+
+		expect(effectsOf(xml)).toEqual(["after 0", "with 1", "after 2"])
+		expect(groupBegins(xml)).toEqual([0, 650])
+	})
+
+	it("delays deeper levels with their paragraph in an automatic build", () => {
+		const shapes = new Map([[7, shapeOf("A", "\ta1", "B", "\tb1")]])
+		const xml = legacyTiming([legacy({ order: 1, build: 2, effect: 5, direction: 0, automatic: true, delay: 2000 })], [7], shapes).xml
+		const delays = [...xml.matchAll(/nodeType="\w+Effect"><p:stCondLst><p:cond delay="(\d+)"/gu)].map(match => Number(match[1]))
+
+		expect(effectsOf(xml)).toEqual(["after 0", "with 1", "after 2", "with 3"])
+		expect(delays).toEqual([2000, 2000, 2000, 2000])
+		expect(groupBegins(xml)).toEqual([0, 2500])
+	})
+
+	it("hides an iterated effect's elements after the effect's own duration", () => {
+		const shapes = new Map([[5, shapeOf("One two three")]])
+		const xml = legacyTiming([legacy({ order: 1, effect: 5, direction: 0, after: 3, textBuild: 1 })], [5], shapes).xml
+
+		expect(xml).toContain('masterRel="sameClick" afterEffect="1"><p:stCondLst><p:cond delay="500"/>')
 	})
 
 	it("ignores the builds when the slide has a PowerPoint 2002 tree", () => {
