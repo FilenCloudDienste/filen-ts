@@ -10,6 +10,8 @@ import { DocxVerifyError, saveDocx, type CheckInput } from "@filen/office/core/d
 import { freshSlice } from "../core/docx/edit/invariants/core"
 import { sourceCopies } from "../core/docx/edit/session"
 import { resolveChanges, storyReviewIndex, type ReviewScope } from "../core/docx/review/accept"
+import { rowOverrides } from "../core/docx/edit/tables/map"
+import { RevisionFlag } from "../core/docx/model/index"
 import { ReviewIndex, ReviewKind } from "../core/docx/review/index"
 import { tableChecks } from "../core/docx/write/checks/tables"
 import { CORPUS_DIR } from "./corpusDir"
@@ -740,6 +742,118 @@ describe("the source's tracked table property changes", () => {
 			const saved = await target.save()
 
 			expect(pageDigest(target.layout)).toEqual(await savedDigest(saved))
+		}
+	})
+
+	describe("a row inserted in the source and deleted since", () => {
+		const INSERTED = tbl(
+			[2000, 2000],
+			[
+				tr([tc("a1", W(2000)), tc("b1", W(2000))]),
+				tr([tc("a2", W(2000)), tc("b2", W(2000))], '<w:ins w:id="7" w:author="Bob" w:date="2026-01-01T00:00:00Z"/>')
+			]
+		)
+		const both = RevisionFlag.Inserted | RevisionFlag.Deleted
+		const rows = (doc: Node): (readonly [string, number])[] => {
+			const out: (readonly [string, number])[] = []
+
+			firstTable(doc).forEach(row => out.push([row.textContent, row.attrs["revision"] as number]))
+
+			return out
+		}
+		// The id the last row's change is listed under.
+		const rowChange = (session: DocxEditorSession): string => {
+			const entry = storyReviewIndex(session)
+				.entries()
+				.findLast(candidate => candidate.kind === ReviewKind.ROW)
+
+			if (entry === undefined) throw new Error("no change of a row")
+
+			return entry.id
+		}
+		const deleted = (type: "table.row.delete" | "table.delete"): Promise<{ bytes: Uint8Array; layout: EditedLayout }> =>
+			edited(docx(INSERTED), [track, session => select(session, "a2"), { type }])
+
+		it("keeps its insertion when the deletion is rejected, and goes when it is accepted", async () => {
+			for (const command of ["table.row.delete", "table.delete"] as const)
+				for (const accept of [true, false]) {
+					const { layout } = await deleted(command)
+					const id = String(rowOverrides(firstTable(layout.session.state.doc).child(1)).del?.id)
+
+					expect(rows(layout.session.state.doc)[1]).toEqual(["a2b2", both])
+					expect(await resolve(layout, { id }, accept)).toBe(0)
+
+					if (!accept) {
+						expect(rows(layout.session.state.doc)).toEqual([
+							["a1b1", 0],
+							["a2b2", RevisionFlag.Inserted]
+						])
+						expect(await documentXml(await layout.save())).toBe(await documentXml(docx(INSERTED)))
+					} else expect(layout.session.state.doc.textContent).not.toContain("a2")
+				}
+		})
+
+		it("does the same once saved and opened again, both changes the source's", async () => {
+			const { bytes } = await deleted("table.row.delete")
+			const results: [ReviewScope | undefined, boolean, readonly (readonly [string, number])[]][] = [
+				[
+					undefined,
+					false,
+					[
+						["a1b1", 0],
+						["a2b2", RevisionFlag.Inserted]
+					]
+				],
+				[undefined, true, [["a1b1", 0]]],
+				[{ all: true }, false, [["a1b1", 0]]],
+				[{ all: true }, true, [["a1b1", 0]]]
+			]
+
+			for (const [scope, accept, left] of results) {
+				const { layout } = await edited(bytes, [])
+
+				expect(rows(layout.session.state.doc)[1]).toEqual(["a2b2", both])
+				expect(await resolve(layout, scope ?? { id: rowChange(layout.session) }, accept)).toBe(0)
+				expect(rows(layout.session.state.doc)).toEqual(left)
+
+				const saved = await layout.save()
+
+				expect(rows(new DocxEditorSession((await openBytes(saved)).context).state.doc)).toEqual(left)
+			}
+		})
+	})
+
+	it("keeps the insertion of a source's paragraph mark when its deletion is rejected, and joins it when it is accepted", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const body = (marks: string): string => `<w:p><w:pPr><w:rPr>${marks}</w:rPr></w:pPr><w:r><w:t>One</w:t></w:r></w:p>${p("Two")}`
+		const inserted = `<w:ins w:id="7" ${stamp}/>`
+		const both = docx(body(`${inserted}<w:del w:id="8" ${stamp}/>`))
+		const paragraphs = (doc: Node): (readonly [string, number])[] =>
+			doc.children.slice(1, -1).map(node => [node.textContent, node.attrs["revision"] as number])
+
+		for (const [all, accept, left] of [
+			[
+				false,
+				false,
+				[
+					["One", RevisionFlag.Inserted],
+					["Two", 0]
+				]
+			],
+			[false, true, [["OneTwo", 0]]],
+			[true, false, [["OneTwo", 0]]],
+			[true, true, [["OneTwo", 0]]]
+		] as const) {
+			const { layout } = await edited(both, [])
+			const ids = storyReviewIndex(layout.session)
+				.entries()
+				.filter(entry => entry.kind === ReviewKind.PARAGRAPH)
+				.map(entry => entry.id)
+
+			expect(ids).toHaveLength(1)
+			expect(await resolve(layout, all ? { ids: new Set(ids) } : { id: ids[0] ?? "" }, accept)).toBe(0)
+			expect(paragraphs(layout.session.state.doc)).toEqual(left)
+			if (!all && !accept) expect(await documentXml(await layout.save())).toBe(await documentXml(docx(body(inserted))))
 		}
 	})
 

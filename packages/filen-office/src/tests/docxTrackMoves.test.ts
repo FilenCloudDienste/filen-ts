@@ -4,7 +4,8 @@ import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { DocxEditorSession, docxSchema } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
-import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
+import { resolveChanges, storyReviewIndex, type ReviewScope } from "../core/docx/review/accept"
+import { ReviewKind, revisionMarkId } from "../core/docx/review/index"
 import { minuteDate } from "../core/docx/review/track"
 import { openBytes, openSpec, type Opened } from "./docxEditFixtures"
 import { p, type SyntheticDocx } from "./docxSynthetic"
@@ -88,6 +89,42 @@ function find(session: DocxEditorSession, text: string): number {
 	if (at < 0) throw new Error(`no ${text}`)
 
 	return at
+}
+
+// Where the moved copy of `text` starts.
+function copyOf(session: DocxEditorSession, text: string): number {
+	let at = -1
+
+	session.state.doc.descendants((node, pos) => {
+		if (node.isText && marks.move_to.isInSet(node.marks) !== undefined && node.text?.includes(text) === true)
+			at = pos + node.text.indexOf(text)
+
+		return true
+	})
+
+	if (at < 0) throw new Error(`no copy of ${text}`)
+
+	return at
+}
+
+// The id of the mark on the moved copy of `text`.
+function moveId(session: DocxEditorSession, text: string): string {
+	const mark = marks.move_to.isInSet(session.state.doc.nodeAt(copyOf(session, text))?.marks ?? [])
+
+	if (mark === undefined) throw new Error("no move")
+
+	return revisionMarkId(mark)
+}
+
+// The id of the format change the review index lists.
+function formatId(session: DocxEditorSession): string {
+	const entry = storyReviewIndex(session)
+		.entries()
+		.find(candidate => candidate.kind === ReviewKind.FORMAT)
+
+	if (entry === undefined) throw new Error("no format change")
+
+	return entry.id
 }
 
 // A drag of [from, to) dropped at `at` (a position of the document before the drag), as the view makes it.
@@ -217,6 +254,209 @@ describe("docx tracked moves", () => {
 			expect(shown(session.state.doc)).toEqual(accept ? ["Stays.", "Moved. Target."] : ["Moved. Stays.", "Target."])
 			await expect(save(doc, session)).resolves.toBeDefined()
 		}
+	})
+
+	it("leaves a move alone when another change on its text is resolved", async () => {
+		for (const accept of [true, false]) {
+			const doc = await tracked({ body: p("Moved text here. Stays.") + p("Target.") })
+			const session = doc.session
+			const from = find(session, "Moved ")
+
+			drag(session, from, from + 17, find(session, "Target."))
+
+			const before = shown(session.state.doc)
+			const copy = copyOf(session, "text")
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, copy, copy + 4)))
+			expect(session.execute({ type: "format.bold" })).toBe(true)
+
+			const id = formatId(session)
+
+			for (const scope of [{ id }, { ids: new Set([id]) }]) {
+				const outcome = resolveChanges(session, storyReviewIndex(session), scope, accept)
+
+				expect(outcome.resolved).toBe(1)
+				expect(shown(outcome.tr?.doc ?? session.state.doc)).toEqual(before)
+			}
+		}
+	})
+
+	it("resolves the moves chosen among others by their ids, not one only a format change was chosen in", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const text = (value: string, rPr = ""): string => `<w:r>${rPr}<w:t xml:space="preserve">${value}</w:t></w:r>`
+		const side = (kind: "From" | "To", id: number, name: string, runs: string): string =>
+			`<w:move${kind}RangeStart w:id="${String(id)}" w:name="${name}" ${stamp}/><w:move${kind} w:id="${String(id + 1)}" ${stamp}>${runs}</w:move${kind}>` +
+			`<w:move${kind}RangeEnd w:id="${String(id)}"/>`
+		const bold = '<w:rPr><w:b/><w:rPrChange w:id="50" w:author="Eve" w:date="2026-01-01T00:00:00Z"><w:rPr/></w:rPrChange></w:rPr>'
+		const body =
+			`<w:p>${side("From", 10, "move1", text("one "))}${text("A")}</w:p><w:p>${side("To", 20, "move1", text("one ", bold))}${text("B")}</w:p>` +
+			`<w:p>${side("From", 30, "move2", text("two "))}${text("C")}</w:p><w:p>${side("To", 40, "move2", text("two "))}${text("D")}</w:p>`
+
+		for (const accept of [true, false]) {
+			const { session } = await tracked({ body })
+			const before = shown(session.state.doc)
+			const index = storyReviewIndex(session)
+			const ids = new Set([formatId(session), moveId(session, "two ")])
+
+			session.dispatch(resolveChanges(session, index, { ids }, accept).tr as never)
+			expect(shown(session.state.doc)).toEqual([before[0], before[1], ...(accept ? ["C", "two D"] : ["two C", "D"])])
+			expect(index.entries().some(entry => entry.kind === ReviewKind.FORMAT)).toBe(false)
+		}
+	})
+
+	it("resolves one of two moves side by side and leaves the other whole", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const paragraph = (kind: "From" | "To", id: number, text: string): string =>
+			`<w:p><w:pPr><w:rPr><w:move${kind} w:id="${String(id)}" ${stamp}/></w:rPr></w:pPr>` +
+			(text === "" ? "" : `<w:move${kind} w:id="${String(id + 1)}" ${stamp}><w:r><w:t>${text}</w:t></w:r></w:move${kind}>`) +
+			"</w:p>"
+		// (The markers stand between the paragraphs: one list holds the end of one range and the start of the next.)
+		const side = (kind: "From" | "To", id: number, name: string, texts: readonly string[]): string =>
+			`<w:move${kind}RangeStart w:id="${String(id)}" w:name="${name}" ${stamp}/>` +
+			`${texts.map((text, k) => paragraph(kind, id + 1 + k * 2, text)).join("")}<w:move${kind}RangeEnd w:id="${String(id)}"/>`
+		const sides = (kind: "From" | "To", id: number, second: readonly string[]): string =>
+			side(kind, id, "move1", ["one"]) + side(kind, id + 10, "move2", second)
+		const texts = (doc: Node): string[] => {
+			const out: string[] = []
+
+			doc.descendants(node => {
+				if (node.isTextblock) out.push(node.textContent)
+			})
+
+			return out
+		}
+		const dragged = async (): Promise<DocxEditorSession> => {
+			const { session } = await tracked({ body: p("First one. Second two. Rest") + p("Before B.") + p("Before C.") })
+
+			for (const [text, target] of [
+				["First one. ", "Before B."],
+				["Second two. ", "Before C."]
+			] as const)
+				drag(session, find(session, text), find(session, text) + text.length, find(session, target))
+
+			return session
+		}
+		const read =
+			(...second: string[]) =>
+			async (): Promise<DocxEditorSession> =>
+				(await tracked({ body: sides("From", 10, second) + p("Mid") + sides("To", 40, second) + p("End") })).session
+
+		for (const [open, names, accepted, rejected] of [
+			[
+				dragged,
+				["First", "Second"],
+				["Rest", "First one. Before B.", "Second two. Before C."],
+				["First one. Second two. Rest", "Before B.", "Before C."]
+			],
+			[read("two"), ["one", "two"], ["Mid", "one", "two", "End"], ["one", "two", "Mid", "End"]],
+			// The second starts with an empty paragraph.
+			[read("", "two"), ["one", "two"], ["Mid", "one", "", "two", "End"], ["one", "", "two", "Mid", "End"]]
+		] as const)
+			for (const accept of [true, false])
+				for (const order of [names, [...names].reverse()]) {
+					const session = await open()
+
+					for (const name of order) {
+						const id = moveId(session, name)
+
+						session.dispatch(resolveChanges(session, storyReviewIndex(session), { id }, accept).tr as never)
+					}
+
+					expect(texts(session.state.doc)).toEqual(accept ? accepted : rejected)
+					expect(shown(session.state.doc)).toEqual(texts(session.state.doc))
+					expect(JSON.stringify(session.state.doc.toJSON())).not.toMatch(/move(From|To)Range|"move_(from|to)"/)
+				}
+	})
+
+	it("resolves any move of a document whose last one ends behind its last paragraph", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const side = (kind: "From" | "To", id: number, name: string, text: string): string =>
+			`<w:move${kind}RangeStart w:id="${String(id)}" w:name="${name}" ${stamp}/>` +
+			`<w:p><w:pPr><w:rPr><w:move${kind} w:id="${String(id + 1)}" ${stamp}/></w:rPr></w:pPr>` +
+			`<w:move${kind} w:id="${String(id + 2)}" ${stamp}><w:r><w:t>${text}</w:t></w:r></w:move${kind}></w:p>` +
+			`<w:move${kind}RangeEnd w:id="${String(id)}"/>`
+		const last = side("From", 10, "move1", "last") + p("Mid")
+		const one = last + side("To", 20, "move1", "last")
+		const two =
+			last + side("From", 30, "move2", "other") + p("Mid2") + side("To", 40, "move2", "other") + side("To", 20, "move1", "last")
+		const texts = (doc: Node): string[] => {
+			const out: string[] = []
+
+			doc.descendants(node => {
+				if (node.isTextblock) out.push(node.textContent)
+			})
+
+			return out
+		}
+		// Both sides of the move of `text`, by the id of its text, by its paragraph's mark and by a selection in it.
+		const scopes = (session: DocxEditorSession, text: string): ReviewScope[] => {
+			const out: ReviewScope[] = []
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.type !== docxSchema.nodes.paragraph || node.textContent !== text) return
+
+				const at = pos + 1
+
+				out.push(
+					{ id: `#${String(node.attrs["src"])}` },
+					{ from: at + 1, to: at + 2 },
+					{ from: pos + node.nodeSize - 1, to: pos + node.nodeSize }
+				)
+				node.forEach(child => {
+					for (const mark of child.marks)
+						if (mark.type === marks.move_from || mark.type === marks.move_to) out.push({ id: revisionMarkId(mark) })
+				})
+			})
+
+			return out
+		}
+
+		for (const [body, text, accepted, rejected] of [
+			[one, "last", ["Mid", "last"], ["last", "Mid", ""]],
+			[two, "last", ["Mid", "other", "Mid2", "other", "last"], ["last", "Mid", "other", "Mid2", "other", ""]],
+			[two, "other", ["last", "Mid", "Mid2", "other", "last"], ["last", "Mid", "other", "Mid2", "last"]]
+		] as const) {
+			// (Rejecting leaves the last paragraph, empty and its mark skipped, as Reject All does.)
+			if (body === one)
+				for (const accept of [true, false]) {
+					const { session } = await tracked({ body })
+
+					session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
+					expect(texts(session.state.doc)).toEqual(accept ? accepted : rejected)
+				}
+
+			const count = scopes((await tracked({ body })).session, text).length
+
+			expect(count).toBe(8)
+
+			for (const accept of [true, false])
+				for (let k = 0; k < count; k++) {
+					const { session } = await tracked({ body })
+					const scope = scopes(session, text)[k] as ReviewScope
+					const { tr, skipped } = resolveChanges(session, storyReviewIndex(session), scope, accept)
+					const name = `${text} ${JSON.stringify(scope)} ${String(accept)}`
+
+					session.dispatch(tr as never)
+					expect(texts(session.state.doc), name).toEqual(accept ? accepted : rejected)
+					expect(skipped, name).toBe(!accept && text === "last" ? 1 : 0)
+					expect(storyReviewIndex(session).entries().length, name).toBe((body === one ? 0 : 4) + skipped)
+				}
+		}
+	})
+
+	it("leaves no markers of a range inside a resolved one", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const side = (id: number, name: string, content: string): string =>
+			`<w:moveFromRangeStart w:id="${String(id)}" w:name="${name}" ${stamp}/>${content}<w:moveFromRangeEnd w:id="${String(id)}"/>`
+		const text = (id: number, value: string): string =>
+			`<w:moveFrom w:id="${String(id)}" ${stamp}><w:r><w:t>${value}</w:t></w:r></w:moveFrom>`
+		const { session } = await tracked({
+			body: `<w:p>${side(10, "move1", text(11, "one") + side(20, "move2", text(21, "two")) + text(12, "three"))}</w:p>${p("End")}`
+		})
+		const id = storyReviewIndex(session).entries()[0]?.id ?? ""
+
+		session.dispatch(resolveChanges(session, storyReviewIndex(session), { id }, false).tr as never)
+		expect(shown(session.state.doc)).toEqual(["onetwothree", "End"])
 	})
 
 	it("records a deletion and an insertion where the document asks for moves not to be tracked", async () => {

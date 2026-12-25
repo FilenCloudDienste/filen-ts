@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate"
+import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { DocxEditorSession, docxSchema, type BlockProof } from "@filen/office/core/docx/edit"
@@ -225,6 +226,83 @@ describe("host edits that put tables side by side", () => {
 		expect(names(editor)).toEqual(["table", "p:", "table", "p:After"])
 		expect(editor.state.doc.child(1).attrs["revision"]).toBe(0)
 		expect(paragraphChange(editor.state.doc.child(1))).toBeUndefined()
+	})
+
+	it("keeps one paragraph between two tables, or after the last one, however many there go", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const removed = (kind: "ins" | "del", id: number, text: string): string =>
+			`<w:p><w:pPr><w:rPr><w:${kind} w:id="${String(id)}" ${stamp}/></w:rPr></w:pPr>` +
+			`<w:${kind} w:id="${String(id + 1)}" ${stamp}><w:r>${kind === "ins" ? `<w:t>${text}</w:t>` : `<w:delText>${text}</w:delText>`}</w:r></w:${kind}></w:p>`
+		const goes = (kind: "ins" | "del"): string => TABLE.replace("<w:tr>", `<w:tr><w:trPr><w:${kind} w:id="90" ${stamp}/></w:trPr>`)
+
+		for (const accept of [true, false]) {
+			const kind = accept ? "del" : "ins"
+
+			// (70: one rebuild of the blocks instead of a step per change.)
+			for (const count of [2, 3, 70]) {
+				const between = Array.from({ length: count }, (_, k) => removed(kind, 100 + 2 * k, "Gone"))
+
+				for (const body of [between.join(""), between.join(goes(kind)), goes(kind) + between.join("") + goes(kind)])
+					// (Without a table after them: the body's last paragraph, after its last table.)
+					for (const [after, left] of [
+						[TABLE + p("After"), ["table", "p:After"]],
+						["", []]
+					] as const) {
+						const opened = await openBytes(buildDocx({ body: TABLE + body + after }))
+						const editor = new DocxEditorSession(opened.context)
+						const outcome = resolveChanges(editor, storyReviewIndex(editor), { all: true }, accept)
+
+						if (outcome.tr !== null) editor.dispatch(outcome.tr)
+
+						expect(outcome.skipped).toBe(0)
+						expect(names(editor)).toEqual(["table", "p:", ...left])
+						expect(editor.state.doc.child(1).attrs["revision"]).toBe(0)
+						expect(paragraphChange(editor.state.doc.child(1))).toBeUndefined()
+
+						const saved = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: [editor] })
+						const part = saved.bytes === undefined ? undefined : unzipSync(saved.bytes)["word/document.xml"]
+
+						expect(part === undefined ? "" : new TextDecoder().decode(part)).toMatch(/<\/w:tbl><w:p\b/)
+					}
+			}
+		}
+	})
+
+	it("keeps a paragraph between a table and one behind the start of a content control", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const paragraph = (kind: "ins" | "del"): string => `<w:p><w:pPr><w:rPr><w:${kind} w:id="100" ${stamp}/></w:rPr></w:pPr></w:p>`
+		const control = (blocks: string): string => SDT_OPEN + blocks + SDT_CLOSE
+		const all = (doc: Node): string[] => {
+			const out: string[] = []
+
+			doc.descendants(node => {
+				if (node.type === docxSchema.nodes.table) out.push("table")
+				else if (node.isTextblock) out.push(`p:${node.textContent}`)
+
+				return node.type === docxSchema.nodes.sdt
+			})
+
+			return out
+		}
+
+		for (const accept of [true, false]) {
+			const gone = paragraph(accept ? "del" : "ins")
+
+			for (const count of [1, 70])
+				for (const [body, left] of [
+					[TABLE + control(gone.repeat(count) + TABLE), ["table", "p:", "table"]],
+					// Paragraphs before the control and in one within it go too.
+					[TABLE + gone + control(control(gone.repeat(count) + TABLE)), ["table", "p:", "table"]],
+					[control(TABLE) + control(gone.repeat(count) + TABLE), ["table", "p:", "table"]],
+					[p("Text") + control(gone.repeat(count) + TABLE), ["p:Text", "table"]]
+				] as const) {
+					const editor = await session(body + p("After"))
+					const outcome = resolveChanges(editor, storyReviewIndex(editor), { all: true }, accept)
+
+					expect(outcome.skipped).toBe(0)
+					expect(all(outcome.tr?.doc ?? editor.state.doc)).toEqual([...left, "p:After"])
+				}
+		}
 	})
 
 	it("gives a story an edit left ending with a table its last paragraph back, and leaves one that did alone", async () => {
