@@ -25,6 +25,9 @@ import { relsName, STORY } from "./shared"
 //   spans);
 // - a hyperlink inside a tracked change written as a tracked change inside the hyperlink (CT_RunTrackChange holds
 //   run content, not w:hyperlink: Part 4 wml.xsd EG_ContentRunContent);
+// - a simple field inside a tracked change written as a complex one in its place (the same rule for w:fldSimple), one
+//   holding only runs of one insertion (the translator puts it inside the field, which it leaves unchanged) as a
+//   complex one whole inside a single w:ins, and the text a deletion holds as w:delText;
 // - bookmark names of at most 40 characters (ST_String maxLength 40 of w:bookmarkStart w:name), their
 //   REF/PAGEREF fields and anchors renamed with them;
 // - the translator's field codes that name ODF elements, variables or entries the package does not have (they
@@ -128,8 +131,153 @@ function staticField(instruction: string, bookmarks: Bookmarks): "reported" | "n
 	return undefined
 }
 
-// The element's markup with every fix applied, or undefined when it needs none.
-function rewrite(walk: Walk, node: number): string | undefined {
+// The tracked change around an element, in its own paragraph.
+type Change = "deleted" | "other" | undefined
+
+function changeInside(document: XmlDocument, node: number, around: Change): Change {
+	if (document.prefix(node) !== "w") return around
+
+	const local = document.localName(node)
+
+	if (local === "p") return undefined
+	if (local === "del") return "deleted"
+
+	return REVISIONS.has(local) ? (around ?? "other") : around
+}
+
+interface Piece {
+	readonly node: number
+	// Its new markup; undefined: its own bytes.
+	readonly markup: string | undefined
+}
+
+function pieceMarkup(document: XmlDocument, piece: Piece): string {
+	return piece.markup ?? decodeUtf8(document.raw(piece.node))
+}
+
+// An element's children, rewritten where they need it, added to `out`: a simple field written otherwise as its pieces.
+// Whether any changed. `change`: the tracked change around the children.
+function rewriteChildren(walk: Walk, node: number, change: Change, out: Piece[]): boolean {
+	const { document, state } = walk
+	const inWord = document.prefix(node) === "w"
+	let changed = false
+
+	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
+		if (document.kind(child) !== NodeKind.Element) {
+			out.push({ node: child, markup: undefined })
+
+			continue
+		}
+
+		const local = document.prefix(child) === "w" ? document.localName(child) : ""
+
+		if (walk.part === "word/comments.xml" && inWord && COMMENT_MARKS.has(local)) {
+			if (local === "commentReference") state.referenced.add(document.attribute(child, "w:id") ?? "")
+
+			state.commentMarksMoved++
+			out.push({ node: child, markup: "" })
+			changed = true
+
+			continue
+		}
+
+		if (local === "fldSimple") {
+			const instruction = renamed(document.attribute(child, "w:instr") ?? "", state.bookmarks)
+			const kind = staticField(instruction, state.bookmarks)
+			const insertion = kind === undefined && change === undefined ? insertionOf(document, child) : undefined
+
+			if (kind !== undefined || change !== undefined || insertion !== undefined) {
+				if (kind === "new") state.fieldsAsText++
+
+				if (kind !== undefined) rewriteChildren(walk, child, change, out)
+				else complexField(walk, child, instruction, change, insertion, out)
+
+				changed = true
+
+				continue
+			}
+		}
+
+		const markup = rewrite(walk, child, change)
+
+		if (markup !== undefined) changed = true
+
+		out.push({ node: child, markup })
+	}
+
+	return changed
+}
+
+// A simple field inside a tracked change as a complex one (§17.16.18), or one holding only runs of `insertion` as one
+// whole inside it: the editor and the ODT converter read a field only where its begin and end have the same parent.
+// Its characters and code have the properties of its result's first run, which a complex field's are read from.
+function complexField(walk: Walk, node: number, instruction: string, change: Change, insertion: number | undefined, out: Piece[]): void {
+	const { document, state } = walk
+	const first = firstRun(document, node)
+	const properties = first < 0 ? -1 : document.firstChildElement(first)
+	const rPr =
+		properties >= 0 && document.name(properties) === "w:rPr"
+			? pieceMarkup(document, { node: properties, markup: rewrite(walk, properties, change) })
+			: ""
+	const run = (content: string): string => `<w:r>${rPr}${content}</w:r>`
+	const locked = document.attribute(node, "w:fldLock")
+	const code = change === "deleted" ? "w:delInstrText" : "w:instrText"
+	const begin =
+		run(`<w:fldChar w:fldCharType="begin"${locked === undefined ? "" : ` w:fldLock="${escapeAttribute(locked)}"`}/>`) +
+		run(`<${code} xml:space="preserve">${escapeText(instruction)}</${code}>`) +
+		run('<w:fldChar w:fldCharType="separate"/>')
+	const end = run('<w:fldChar w:fldCharType="end"/>')
+
+	if (insertion === undefined) {
+		out.push({ node, markup: begin })
+		rewriteChildren(walk, node, change, out)
+		out.push({ node, markup: end })
+
+		return
+	}
+
+	const open = attributesMarkup(document, insertion, new Map([["w:id", String(state.nextRevision++)]]))
+	const result: Piece[] = []
+
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
+		rewriteChildren(walk, child, "other", result)
+
+	out.push({ node, markup: `${open}${begin}${result.map(piece => pieceMarkup(document, piece)).join("")}${end}</w:ins>` })
+}
+
+// A field's first run, at any depth, or -1.
+function firstRun(document: XmlDocument, node: number): number {
+	for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+		const run = document.name(child) === "w:r" ? child : firstRun(document, child)
+
+		if (run >= 0) return run
+	}
+
+	return -1
+}
+
+// The first insertion in a field that holds nothing but runs inserted by one author at one time.
+function insertionOf(document: XmlDocument, node: number): number | undefined {
+	const first = document.firstChildElement(node)
+
+	for (let child = first; child >= 0; child = document.nextSiblingElement(child)) {
+		if (
+			document.name(child) !== "w:ins" ||
+			document.attribute(child, "w:author") !== document.attribute(first, "w:author") ||
+			document.attribute(child, "w:date") !== document.attribute(first, "w:date") ||
+			document.firstChildElement(child) < 0
+		)
+			return undefined
+
+		for (let run = document.firstChildElement(child); run >= 0; run = document.nextSiblingElement(run))
+			if (document.name(run) !== "w:r") return undefined
+	}
+
+	return first < 0 ? undefined : first
+}
+
+// The element's markup with every fix applied, or undefined when it needs none. `around`: the tracked change around it.
+function rewrite(walk: Walk, node: number, around: Change): string | undefined {
 	const { document, state } = walk
 	const local = document.localName(node)
 	const prefix = document.prefix(node)
@@ -203,52 +351,21 @@ function rewrite(walk: Walk, node: number): string | undefined {
 			const instruction = document.attribute(node, "w:instr") ?? ""
 			const to = renamed(instruction, state.bookmarks)
 
-			const kind = staticField(to, state.bookmarks)
-
-			if (kind !== undefined) {
-				if (kind === "new") state.fieldsAsText++
-
-				return contentOf(walk, node)
-			}
-
 			if (to !== instruction) changes.set("w:instr", to)
 		}
 	}
 
 	// Children, rewritten where they need it.
-	const children: { node: number; markup: string | undefined }[] = []
-	let changed = changes.size > 0
+	const children: Piece[] = []
+	const changed = rewriteChildren(walk, node, changeInside(document, node, around), children) || changes.size > 0
 
-	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
-		if (document.kind(child) !== NodeKind.Element) {
-			children.push({ node: child, markup: undefined })
+	if (prefix === "w" && local === "t" && around === "deleted") {
+		const open = attributesMarkup(document, node, changes).replace("<w:t", "<w:delText")
 
-			continue
-		}
-
-		if (
-			walk.part === "word/comments.xml" &&
-			prefix === "w" &&
-			COMMENT_MARKS.has(document.localName(child)) &&
-			document.prefix(child) === "w"
-		) {
-			if (document.localName(child) === "commentReference") state.referenced.add(document.attribute(child, "w:id") ?? "")
-
-			state.commentMarksMoved++
-			children.push({ node: child, markup: "" })
-			changed = true
-
-			continue
-		}
-
-		const markup = rewrite(walk, child)
-
-		if (markup !== undefined) changed = true
-
-		children.push({ node: child, markup })
+		return document.isSelfClosing(node) ? open : `${open}${escapeText(document.textContent(node))}</w:delText>`
 	}
 
-	if (prefix === "w" && local === "instrText") {
+	if (prefix === "w" && (local === "instrText" || local === "delInstrText")) {
 		const text = document.textContent(node)
 		const to = renamed(text, state.bookmarks)
 
@@ -296,7 +413,7 @@ function rewrite(walk: Walk, node: number): string | undefined {
 			const inner = kept
 				.map((child, index) => ({ child, index, key: keyOf(child.node) }))
 				.sort((a, b) => a.key - b.key || a.index - b.index)
-				.map(({ child }) => child.markup ?? decodeUtf8(document.raw(child.node)))
+				.map(({ child }) => pieceMarkup(document, child))
 				.join("")
 
 			return `${attributesMarkup(document, node, changes).replace(/\/>$/u, ">")}${inner}</${document.name(node)}>`
@@ -318,7 +435,7 @@ function rewrite(walk: Walk, node: number): string | undefined {
 		}
 
 		for (const child of children) {
-			const markup = child.markup ?? decodeUtf8(document.raw(child.node))
+			const markup = pieceMarkup(document, child)
 
 			if (!isHyperlink(document, child.node)) {
 				run += markup
@@ -346,7 +463,7 @@ function rewrite(walk: Walk, node: number): string | undefined {
 
 	if (document.isSelfClosing(node)) return out
 
-	for (const child of children) out += child.markup ?? decodeUtf8(document.raw(child.node))
+	for (const child of children) out += pieceMarkup(document, child)
 
 	return `${out}</${document.name(node)}>`
 }
@@ -362,18 +479,6 @@ function namesSvm(walk: Walk, node: number): boolean {
 	}
 
 	return false
-}
-
-// An element's content, rewritten.
-function contentOf(walk: Walk, node: number): string {
-	const { document } = walk
-	let out = ""
-
-	for (let child = document.firstChild(node); child >= 0; child = document.nextSibling(child)) {
-		out += (document.kind(child) === NodeKind.Element ? rewrite(walk, child) : undefined) ?? decodeUtf8(document.raw(child))
-	}
-
-	return out
 }
 
 // Where an element's start tag ends: its first ">" outside an attribute value ("…" or '…', which may hold ">").
@@ -398,7 +503,7 @@ function isHyperlink(document: XmlDocument, node: number): boolean {
 
 function rewritePart(walk: Walk): Uint8Array | undefined {
 	const root = walk.document.documentElement()
-	const markup = root < 0 ? undefined : rewrite(walk, root)
+	const markup = root < 0 ? undefined : rewrite(walk, root, undefined)
 
 	if (markup === undefined) return undefined
 

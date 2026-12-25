@@ -65,6 +65,12 @@ async function converted(
 }
 
 describe("convertText docx → odt: fields kept as ODF fields", () => {
+	it("keeps a caption's sequence whose name holds combining marks", async () => {
+		const { content } = await converted(`<w:p>${field("SEQ รูปที่ \\* ARABIC", "1")}</w:p>`)
+
+		expect(content).toContain('<text:sequence text:name="รูปที่" text:formula="ooow:รูปที่+1" style:num-format="1">1</text:sequence>')
+	})
+
 	it("writes captions, cross-references, dates, statistics and properties as their ODF fields, results kept", async () => {
 		const { content, styles, features } = await converted(
 			`<w:p><w:bookmarkStart w:id="1" w:name="_Ref1"/><w:r><w:t xml:space="preserve">Figure </w:t></w:r>${field("SEQ Figure \\* ARABIC", "1")}<w:bookmarkEnd w:id="1"/></w:p>` +
@@ -264,5 +270,13 @@ describe("odtFields", () => {
 		)
 		expect(dataStyleMarkup("D", "'today'", "date")).toBeUndefined()
 		expect(odfFieldKept(" DATE \\@ \"'today'\" ")).toBe(false)
+	})
+
+	it("reads a picture's day, year and second items in either case, as Word does", () => {
+		expect(dataStyleMarkup("D", "DDDD DD/MM/YYYY", "date")).toBe(dataStyleMarkup("D", "dddd dd/MM/yyyy", "date"))
+		expect(dataStyleMarkup("T", "HH:mm:SS", "time")).toBe(dataStyleMarkup("T", "HH:mm:ss", "time"))
+		expect(dataStyleMarkup("T", "HH:mm:SS", "time")).toContain('<number:seconds number:style="long"/>')
+		expect(odfFieldKept(' DATE \\@ "DD" ')).toBe(true)
+		expect(odfFieldKept(' TIME \\@ "DD HH:mm" ')).toBe(false)
 	})
 })

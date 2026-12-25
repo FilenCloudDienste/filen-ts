@@ -76,8 +76,8 @@ const SEQUENCE_FORMATS: Readonly<Record<string, string>> = {
 // \* switches that only say how the result is formatted, which the field's own run formatting already shows.
 const FORMATTING = new Set(["MERGEFORMAT", "CHARFORMAT"])
 
-// A sequence (an SEQ identifier) as text:formula names it: letters, digits and underscores (Word's identifiers).
-const SEQUENCE_NAME = /^[\p{L}_][\p{L}\p{N}_]*$/u
+// A sequence (an SEQ identifier) as text:formula names it: letters, combining marks, digits and underscores (Word's identifiers).
+const SEQUENCE_NAME = /^[\p{L}_][\p{L}\p{M}\p{N}_]*$/u
 
 function onlyFormatting(code: FieldCode, allowed: ReadonlySet<string> = FORMATTING): boolean {
 	return generalSwitches(code).every(name => allowed.has(name.toUpperCase()))
@@ -282,8 +282,10 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 		let markup: string | undefined
 		let date = true
 
+		// M and m differ by case; d, y and s are read in either.
 		switch (char) {
 			case "d":
+			case "D":
 				markup =
 					run >= 4
 						? `<number:day-of-week${long}/>`
@@ -300,6 +302,7 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 							: `<number:month${run === 2 ? long : ""}/>`
 				break
 			case "y":
+			case "Y":
 				markup = run >= 3 ? `<number:year${long}/>` : "<number:year/>"
 				break
 			case "h":
@@ -313,6 +316,7 @@ export function pictureParts(picture: string, kind: Kind): readonly PicturePart[
 				date = false
 				break
 			case "s":
+			case "S":
 				markup = `<number:seconds${run >= 2 ? long : ""}/>`
 				date = false
 				break

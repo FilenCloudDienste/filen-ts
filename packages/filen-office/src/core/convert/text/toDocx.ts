@@ -42,7 +42,8 @@ export interface ToDocxResult {
 	readonly lossy: LossyCounts
 }
 
-const STORED = /\.(?:png|jpe?g|gif|webp|tiff?|emf|wmf|bmp|svg)$/iu
+// Pictures compressed already; the other formats (BMP, TIFF, EMF, WMF, SVG) deflate well.
+const STORED = /\.(?:png|jpe?g|gif|webp)$/iu
 
 // `<w:r w:rsidR="XXXXXXXX">`: the ODT translator names the content.xml offset of the source span a run came from
 // on its runs (for the ODT writer, which reads its style back from it). An internal offset is no revision session
