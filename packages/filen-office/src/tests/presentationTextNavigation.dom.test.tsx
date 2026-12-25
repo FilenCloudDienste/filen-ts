@@ -12,7 +12,7 @@ import { layoutBody } from "../core/presentation/text/body"
 import { resolveBody } from "../core/presentation/text/resolve"
 import { bodyToDoc, presentationTextSchema } from "../core/presentation/text/schema"
 import { transferableLayout } from "../core/presentation/text/transfer"
-import { MeasureCache } from "../core/text/index"
+import { LINE_FLOATS, MeasureCache } from "../core/text/index"
 import type { CommandResult, PresentationSessionApi } from "../dom/presentation/protocol"
 import { PresentationTextEditor } from "../react/presentation/edit/text/TextEditor"
 import { createTextEditing } from "../react/presentation/edit/text/editing"
@@ -231,16 +231,25 @@ describe("table cell keys", () => {
 		expect(last.editing.active?.state.doc.textContent).toBe("Hello\t")
 
 		key(last.sink, { key: "Tab", code: "Tab", shiftKey: true })
-		key(last.sink, { key: "Tab", code: "Tab" })
 		await flushAll()
 
-		expect(last.navigated).toEqual([
-			{ kind: "open", shape: { ...table, cell: { row: 0, col: 1 } } },
-			{ kind: "addRow", table, at: 2, shape: { ...table, cell: { row: 2, col: 0 } } }
-		])
+		expect(last.navigated).toEqual([{ kind: "open", shape: { ...table, cell: { row: 0, col: 1 } } }])
 
 		await act(async () => {
 			last.root.unmount()
+		})
+
+		const adds = await mount({ shape: { ...table, cell: { row: 1, col: 0 } } })
+
+		// Pressed twice before the cell is left: one row.
+		key(adds.sink, { key: "Tab", code: "Tab" })
+		key(adds.sink, { key: "Tab", code: "Tab" })
+		await flushAll()
+
+		expect(adds.navigated).toEqual([{ kind: "addRow", table, at: 2, shape: { ...table, cell: { row: 2, col: 0 } } }])
+
+		await act(async () => {
+			adds.root.unmount()
 		})
 	})
 
@@ -372,6 +381,100 @@ describe("paragraph keys", () => {
 		editing.active?.setSelection(3, 3)
 		key(sink, { key: "]", code: "BracketRight", metaKey: true })
 		expect(paragraphs(editing.active?.state.doc as never)[0]?.lvl).toBe(1)
+
+		await act(async () => {
+			root.unmount()
+		})
+	})
+})
+
+describe("the end of a wrapped line", () => {
+	const top = (sink: HTMLElement): number =>
+		Number.parseFloat(sink.closest(".fo-slide-frame")?.querySelector<HTMLElement>(".fo-text-caret")?.style.top ?? "")
+	const click = (sink: HTMLElement, x: number, y: number): void => {
+		const box = sink.closest(".fo-slide-frame")?.querySelector(".fo-text-edit-box")
+
+		// The body stands at (40, 50) on the slide.
+		box?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, detail: 1, clientX: x + 40, clientY: y + 50 }))
+		document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }))
+	}
+
+	it("keeps the caret on the line End, a click and Up went to", async () => {
+		const { editing, root, sink } = await mount({ shape: { slide: SLIDE, id: 2 }, texts: ["\u6f22\u5b57".repeat(40)] })
+		const controller = editing.active
+		const head = (): number => controller?.state.selection.head ?? -1
+		const second = (controller?.map.layout.lineFloats[LINE_FLOATS] ?? 0) + 1
+
+		controller?.setSelection(2)
+		key(sink, { key: "End", code: "End" })
+
+		const end = head()
+
+		expect(top(sink)).toBe(0)
+		key(sink, { key: "End", code: "End" })
+		expect(head()).toBe(end)
+
+		// The next line's start: the same place in the text.
+		click(sink, 0, second)
+		expect(head()).toBe(end)
+		expect(top(sink)).toBeCloseTo(second - 1, 3)
+		click(sink, 299, 1)
+		expect(head()).toBe(end)
+		expect(top(sink)).toBe(0)
+
+		// From the third line's end, a line each press; with Shift too.
+		click(sink, 299, 2 * second)
+		key(sink, { key: "ArrowUp", code: "ArrowUp" })
+		expect(top(sink)).toBeCloseTo(second - 1, 3)
+		key(sink, { key: "ArrowUp", code: "ArrowUp" })
+		expect(top(sink)).toBe(0)
+		expect(head()).toBe(end)
+
+		click(sink, 299, 2 * second)
+		key(sink, { key: "ArrowUp", code: "ArrowUp", shiftKey: true })
+		key(sink, { key: "ArrowUp", code: "ArrowUp", shiftKey: true })
+		expect(head()).toBe(end)
+
+		await act(async () => {
+			root.unmount()
+		})
+	})
+
+	it("types at the end of a line broken at a space where a click past it, or Up, put the caret", async () => {
+		const { editing, root, sink } = await mount({ shape: { slide: SLIDE, id: 2 }, texts: ["word ".repeat(40).trim()] })
+		const controller = editing.active
+		const wrap = controller?.map.layout.lineInts[3] ?? 0
+		const second = (controller?.map.layout.lineFloats[LINE_FLOATS] ?? 0) + 1
+		const selected = (): (number | undefined)[] => [controller?.state.selection.anchor, controller?.state.selection.head]
+
+		click(sink, 299, 1)
+		expect(selected()).toEqual([wrap, wrap])
+		expect(top(sink)).toBe(0)
+
+		click(sink, 299, second)
+		key(sink, { key: "ArrowUp", code: "ArrowUp" })
+		expect(selected()).toEqual([wrap, wrap])
+
+		// Pressed there and dragged: the space is selected with the text, and a hand that only shakes selects nothing.
+		const box = sink.closest(".fo-slide-frame")?.querySelector(".fo-text-edit-box")
+		const at = (x: number): MouseEventInit => ({ bubbles: true, cancelable: true, detail: 1, clientX: x + 40, clientY: 51 })
+
+		box?.dispatchEvent(new MouseEvent("mousedown", at(299)))
+		document.dispatchEvent(new MouseEvent("mousemove", at(298)))
+		expect(selected()).toEqual([wrap, wrap])
+		document.dispatchEvent(new MouseEvent("mousemove", at(0)))
+		expect(selected()).toEqual([1 + wrap, 1])
+		document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }))
+
+		// The word on the line pointed at, not the next line's first.
+		box?.dispatchEvent(new MouseEvent("mousedown", { ...at(299), detail: 2 }))
+		expect(selected()).toEqual([wrap - 4, wrap])
+
+		// A menu there is of the same word.
+		controller?.setSelection(1)
+		box?.dispatchEvent(new MouseEvent("contextmenu", { ...at(299), detail: 0, button: 2 }))
+		expect(selected()).toEqual([wrap, wrap])
+		expect(controller?.menuAt?.pos).toBe(wrap)
 
 		await act(async () => {
 			root.unmount()

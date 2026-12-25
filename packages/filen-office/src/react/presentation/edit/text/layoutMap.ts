@@ -287,8 +287,9 @@ export class LayoutMap {
 	}
 
 	// The line showing offset `offset` of `paragraph`: the first whose text holds it, a wrap's end going to the next
-	// line's start (a caret after a line break is on the next line).
-	lineOf(paragraph: number, offset: number): number {
+	// line's start (a caret after a line break is on the next line). `beforeWrap`: a soft wrap's end stays on the line it
+	// ends, one place in the text being the end of one line and the start of the next.
+	lineOf(paragraph: number, offset: number, beforeWrap = false): number {
 		const from = this.lineStart[paragraph] ?? -1
 		const to = this.lineEnd[paragraph] ?? -1
 
@@ -299,17 +300,28 @@ export class LayoutMap {
 
 			if (offset < end || line === to - 1) return line
 			if (offset === end && (this.lineInt(line, LineInt.FLAGS) & LineFlag.LINE_BREAK) === 0 && line + 1 < to) {
-				// At a soft wrap: the caret starts the next line.
-				return line + 1
+				return beforeWrap ? line : line + 1
 			}
 		}
 
 		return to - 1
 	}
 
-	caret(pos: number): CaretBox | undefined {
+	// The line showing a caret at `pos`.
+	lineAtPos(pos: number, beforeWrap = false): number {
 		const { paragraph, offset } = this.toLayout(pos)
-		const line = this.lineOf(paragraph, offset)
+
+		return this.lineOf(paragraph, offset, beforeWrap)
+	}
+
+	// Whether `pos` is the soft wrap that ends `line`: a caret that came to it on that line is drawn before the wrap.
+	endsLine(pos: number, line: number): boolean {
+		return this.lineAtPos(pos) !== line && this.lineAtPos(pos, true) === line
+	}
+
+	caret(pos: number, beforeWrap = false): CaretBox | undefined {
+		const { paragraph, offset } = this.toLayout(pos)
+		const line = this.lineOf(paragraph, offset, beforeWrap)
 
 		if (line < 0) return undefined
 
@@ -324,9 +336,9 @@ export class LayoutMap {
 
 	// The style (an index into the page's styles) of the text a caret at `pos` takes on: the text fragment before it on
 	// its line, else the first one after it; -1 on a line without text (an empty paragraph's).
-	styleAt(pos: number): number {
+	styleAt(pos: number, beforeWrap = false): number {
 		const { paragraph, offset } = this.toLayout(pos)
-		const line = this.lineOf(paragraph, offset)
+		const line = this.lineOf(paragraph, offset, beforeWrap)
 
 		if (line < 0) return -1
 
@@ -499,7 +511,7 @@ export class LayoutMap {
 	}
 
 	// The line nearest (x, y): containing y, then nearest in x among them (columns), else nearest by distance.
-	private lineAt(x: number, y: number): number {
+	lineAt(x: number, y: number): number {
 		let best = -1
 		let distance = Infinity
 
@@ -521,54 +533,57 @@ export class LayoutMap {
 		return best
 	}
 
-	// The document position nearest (x, y) in TextPage px.
-	posAt(x: number, y: number): number {
+	// Where a caret stands at the end of `line` (layout offset): before the space hanging at a soft wrap, what is typed
+	// there following the line's last word; a wrap without a space is the end itself.
+	private caretEnd(line: number): number {
+		const end = this.lineInt(line, LineInt.TEXT_END)
+		const wrapped = (this.lineInt(line, LineInt.FLAGS) & (LineFlag.LAST | LineFlag.LINE_BREAK)) === 0
+
+		return wrapped && /\s/u.test((this.texts[this.lineInt(line, LineInt.SOURCE)] ?? "")[end - 1] ?? "") ? end - 1 : end
+	}
+
+	// The document position nearest (x, y) in TextPage px; right of a wrapped line its wrap (endsLine tells), with
+	// `caret` where End puts the caret on that line.
+	posAt(x: number, y: number, caret = false): number {
 		const line = this.lineAt(x, y)
 
 		if (line < 0) return 1
 
 		const paragraph = this.lineInt(line, LineInt.SOURCE)
 		const text = this.texts[paragraph] ?? ""
-		const offset = Math.max(this.paragraphs[paragraph]?.prefix ?? 0, this.tester.offsetAtX(this.layout, line, text, x))
+		const at = this.tester.offsetAtX(this.layout, line, text, x)
 
-		return this.toDoc(paragraph, offset)
+		return this.toDoc(paragraph, Math.max(this.paragraphs[paragraph]?.prefix ?? 0, caret ? Math.min(at, this.caretEnd(line)) : at))
 	}
 
-	// The position one line up or down from `pos` at `goalX` (undefined past the first or last line).
-	lineMove(pos: number, direction: 1 | -1, goalX: number): number | undefined {
-		const { paragraph, offset } = this.toLayout(pos)
-		const line = this.lineOf(paragraph, offset)
+	// The position one line up or down from `pos` at `goalX` (undefined past the first or last line); past a
+	// line's text where End puts the caret on it.
+	lineMove(pos: number, direction: 1 | -1, goalX: number, beforeWrap = false): number | undefined {
+		const line = this.lineAtPos(pos, beforeWrap)
 		const target = line + direction
 
 		if (line < 0 || target < 0 || target >= this.layout.lineCount) return undefined
 
 		const targetParagraph = this.lineInt(target, LineInt.SOURCE)
 		const text = this.texts[targetParagraph] ?? ""
-		const at = Math.max(this.paragraphs[targetParagraph]?.prefix ?? 0, this.tester.offsetAtX(this.layout, target, text, goalX))
-		// A soft wrap's end is the next line's start: stay on the line asked for.
-		const end = this.lineInt(target, LineInt.TEXT_END)
-		const wrapped = at === end && (this.lineInt(target, LineInt.FLAGS) & (LineFlag.LAST | LineFlag.LINE_BREAK)) === 0
+		const at = Math.min(this.tester.offsetAtX(this.layout, target, text, goalX), this.caretEnd(target))
 
-		return this.toDoc(targetParagraph, wrapped ? Math.max(this.lineInt(target, LineInt.TEXT_START), end - 1) : at)
+		return this.toDoc(targetParagraph, Math.max(this.paragraphs[targetParagraph]?.prefix ?? 0, at))
 	}
 
-	// The start or end of the line showing `pos` (Home, End).
-	lineEdge(pos: number, edge: "start" | "end"): number {
+	// The start or end of the line showing `pos` (Home, End); an end is where that line ends, at a soft wrap too.
+	lineEdge(pos: number, edge: "start" | "end", beforeWrap = false): number {
 		const { paragraph, offset } = this.toLayout(pos)
-		const line = this.lineOf(paragraph, offset)
+		const line = this.lineOf(paragraph, offset, beforeWrap)
 
 		if (line < 0) return pos
 
 		if (edge === "start")
 			return this.toDoc(paragraph, Math.max(this.lineInt(line, LineInt.TEXT_START), this.paragraphs[paragraph]?.prefix ?? 0))
 
-		let end = this.lineInt(line, LineInt.TEXT_END)
-		const flags = this.lineInt(line, LineInt.FLAGS)
+		const end = this.caretEnd(line)
 
-		// Before the break character of a line break, and before a soft wrap's trailing space.
-		if ((flags & LineFlag.LINE_BREAK) !== 0) end--
-		else if ((flags & LineFlag.LAST) === 0 && /\s/u.test((this.texts[paragraph] ?? "")[end - 1] ?? "")) end--
-
-		return this.toDoc(paragraph, end)
+		// Before the break character of a line break.
+		return this.toDoc(paragraph, (this.lineInt(line, LineInt.FLAGS) & LineFlag.LINE_BREAK) !== 0 ? end - 1 : end)
 	}
 }

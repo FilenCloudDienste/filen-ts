@@ -1,12 +1,14 @@
 // @vitest-environment happy-dom
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import type { DeckOp } from "../core/presentation/edit/ops"
 import type { ShapeRef, TextBody } from "../core/presentation/model"
-import type { TextSeed } from "../core/presentation/output"
-import type { PresentationSessionApi } from "../dom/presentation/protocol"
+import type { SlideRender, TextSeed } from "../core/presentation/output"
+import type { CommandResult, PresentationSessionApi } from "../dom/presentation/protocol"
 import { PresentationTextEditor } from "../react/presentation/edit/text/TextEditor"
-import { createTextEditing } from "../react/presentation/edit/text/editing"
+import { createTextEditing, NEXT_BODY_MS } from "../react/presentation/edit/text/editing"
+import type { TextNavigation } from "../react/presentation/edit/text/navigate"
 import { laid, seedOf, SHAPE } from "./presentationTextEditorFixtures.dom"
 import { FakeMeasurer } from "./textFixtures"
 
@@ -583,5 +585,567 @@ describe("keys typed while a body opens", () => {
 		press("@", { ctrlKey: true, altKey: true })
 
 		expect([...editing.take()]).toEqual([{ kind: "text", text: "@" }])
+	})
+})
+
+// A table of `rows` rows and two columns (id 3) on the slide.
+const tableOf = (rows: number): SlideRender =>
+	({
+		ref: SHAPE.slide,
+		index: 0,
+		revision: 1,
+		hidden: false,
+		layers: [
+			{
+				shape: SHAPE,
+				role: "table",
+				matrix: [1, 0, 0, 1, 0, 0],
+				box: { id: SHAPE.id, body: "table" },
+				table: {
+					columnEdges: [0, 50, 100],
+					rowEdges: Array.from({ length: rows + 1 }, (_, row) => row * 20),
+					areas: Int32Array.from(Array.from({ length: rows }, (_, row) => [row, 0, 1, 1, row, 1, 1, 1]).flat())
+				}
+			}
+		],
+		notesText: "",
+		animated: false
+	}) as unknown as SlideRender
+
+const cell = (row: number, col: number): ShapeRef => ({ ...SHAPE, cell: { row, col } })
+
+function textOf(body: TextBody | undefined): string[] {
+	return (body?.paragraphs ?? []).map(paragraph => paragraph.runs.map(run => (run.kind === "r" ? run.text : "")).join(""))
+}
+
+// The table's cells edited as the app hosts them: an editor per cell, a row added through the session's command. Each
+// seed, and the row, is answered when the test says so; the slide keeps showing two rows until show().
+async function mountTable(start: ShapeRef, options: { readonly readOnly?: boolean } = {}) {
+	const host = frame()
+	const canvas = document.createElement("div")
+	const layer = document.createElement("div")
+	const editing = createTextEditing()
+	const measurer = new FakeMeasurer()
+	const navigated: TextNavigation[] = []
+	const sent = new Map<string, string[]>()
+	const seeds: (() => void)[] = []
+	const rows: ((result: CommandResult) => void)[] = []
+	let show: (rows: number) => void = () => undefined
+	const name = (shape: ShapeRef): string => `${String(shape.cell?.row)}:${String(shape.cell?.col)}`
+	const session = {
+		textSeed: (shape: ShapeRef) =>
+			new Promise<TextSeed>(resolve => {
+				seeds.push(() => {
+					resolve(seedOf(name(shape), { shape }))
+				})
+			}),
+		layoutText: (_shape: ShapeRef, body: TextBody) => Promise.resolve({ ...laid(body), revision: 2 }),
+		command: (op: DeckOp) => {
+			if (op.family === "table") return new Promise<CommandResult>(resolve => rows.push(resolve))
+			if (op.family === "text" && op.kind === "setText") sent.set(name(op.target), textOf(op.body))
+
+			return Promise.resolve({ ok: true, revision: 2, dirty: true })
+		}
+	} as unknown as PresentationSessionApi
+
+	function Host() {
+		const [shape, setShape] = useState<ShapeRef | undefined>(start)
+		const [render, setRender] = useState(() => tableOf(2))
+
+		show = rows => {
+			setRender(tableOf(rows))
+		}
+
+		return shape === undefined ? null : (
+			<PresentationTextEditor
+				key={name(shape)}
+				session={session}
+				shape={shape}
+				scale={1}
+				editing={editing}
+				labels={{ editor: "Slide text" }}
+				render={render}
+				apple={false}
+				readOnly={options.readOnly === true}
+				measurer={measurer}
+				onExit={() => {
+					setShape(undefined)
+				}}
+				onNavigate={to => {
+					navigated.push(to)
+
+					if (to.kind === "open") {
+						setShape(to.shape)
+
+						return
+					}
+
+					setShape(undefined)
+
+					if (to.kind === "addRow")
+						void editing
+							.command({ family: "table", kind: "insertRows", target: to.table, at: to.at, count: 1 }, session)
+							.then(result => {
+								if (result.ok) setShape(to.shape)
+							})
+				}}
+				onRefused={() => undefined}
+			/>
+		)
+	}
+
+	const root = createRoot(layer)
+
+	// The slide's shapes, which take focus back from a body.
+	canvas.tabIndex = 0
+	canvas.setAttribute("data-fo-shape-edit", "")
+	host.append(canvas, layer)
+	host.focus()
+	await act(async () => {
+		root.render(<Host />)
+	})
+
+	return {
+		host,
+		canvas,
+		editing,
+		navigated,
+		show: (rows: number) => {
+			act(() => {
+				show(rows)
+			})
+		},
+		sent,
+		// The opening cell's seed answered, and all that follows from it.
+		ready: async () => {
+			await act(async () => {
+				seeds.splice(0).forEach(answer => {
+					answer()
+				})
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+			await settle()
+		},
+		row: async (result: CommandResult) => {
+			await act(async () => {
+				rows.shift()?.(result)
+				await new Promise(resolve => setTimeout(resolve, 0))
+			})
+		},
+		open: () => {
+			const at = editing.active?.shape
+
+			return at === undefined ? undefined : name(at)
+		},
+		focused: () => host.querySelector("[data-fo-text-editor]")?.contains(document.activeElement) === true,
+		unmount: () => {
+			act(() => {
+				root.unmount()
+			})
+		}
+	}
+}
+
+describe("Tab pressed while a body opens", () => {
+	afterEach(() => {
+		vi.useRealTimers()
+		document.body.replaceChildren()
+	})
+
+	it("goes on to the next cell, what was typed around it in the cell it was typed for", async () => {
+		const table = await mountTable(cell(0, 0))
+
+		await table.ready()
+		press("Tab")
+		await settle()
+
+		// Cell 0:1 is opening.
+		const tab = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true })
+
+		typed("a")
+		;(document.activeElement ?? document.body).dispatchEvent(tab)
+		expect(tab.defaultPrevented).toBe(true)
+		typed("bX")
+		press("Backspace")
+		press("Enter")
+		typed("c")
+		press("Tab", { shiftKey: true })
+		typed("d")
+
+		await table.ready()
+		// Typed while the next cell opens in turn.
+		expect(table.navigated).toHaveLength(2)
+		expect(table.open()).toBeUndefined()
+		press("e")
+		await table.ready()
+		await table.ready()
+
+		expect(table.navigated).toEqual([
+			{ kind: "open", shape: cell(0, 1) },
+			{ kind: "open", shape: cell(1, 0) },
+			{ kind: "open", shape: cell(0, 1) }
+		])
+		expect(table.sent.get("0:1")).toEqual(["0:1a"])
+		expect(table.sent.get("1:0")).toEqual(["1:0b", "c"])
+		expect(table.open()).toBe("0:1")
+		expect(textOf(table.editing.active?.body)).toEqual(["0:1de"])
+		expect(table.focused()).toBe(true)
+
+		table.unmount()
+	})
+
+	it("keeps what is typed before the cell it leaves has closed for the next one", async () => {
+		const table = await mountTable(cell(0, 0))
+
+		await table.ready()
+		typed("ignored")
+		press("Tab")
+		typed("x")
+		press("Tab")
+		typed("y")
+		await settle()
+		await table.ready()
+		await table.ready()
+
+		expect(table.navigated).toHaveLength(2)
+		expect(table.sent.get("0:1")).toEqual(["0:1x"])
+		expect(textOf(table.editing.active?.body)).toEqual(["1:0y"])
+
+		table.unmount()
+	})
+
+	it("in the last cell adds one row, and keeps what is typed until that row's cell opens", async () => {
+		const table = await mountTable(cell(1, 1))
+
+		await table.ready()
+		press("Tab")
+		await settle()
+		expect(document.activeElement).toBe(document.body)
+		typed("new")
+		await table.row({ ok: true, revision: 3, dirty: true })
+		typed(" row")
+		await table.ready()
+
+		expect(table.navigated).toHaveLength(1)
+		expect(table.open()).toBe("2:0")
+		expect(textOf(table.editing.active?.body)).toEqual(["2:0new row"])
+		expect(table.focused()).toBe(true)
+
+		table.unmount()
+	})
+
+	it("drops what was typed for a row that was refused", async () => {
+		const table = await mountTable(cell(1, 1))
+
+		await table.ready()
+		press("Tab")
+		await settle()
+		typed("gone")
+		await table.row({ ok: false, refusal: "locked" })
+
+		const letter = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true })
+
+		document.body.dispatchEvent(letter)
+		expect(letter.defaultPrevented).toBe(false)
+		expect([...table.editing.take()]).toEqual([])
+
+		table.unmount()
+	})
+
+	it("drops what was typed when no body opens in time", async () => {
+		const table = await mountTable(cell(1, 1))
+
+		await table.ready()
+		vi.useFakeTimers()
+		press("Tab")
+		typed("gone")
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(NEXT_BODY_MS)
+		})
+
+		const letter = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true })
+
+		document.body.dispatchEvent(letter)
+		expect(letter.defaultPrevented).toBe(false)
+
+		table.unmount()
+	})
+
+	it("leaves the keys of a control focused while the row is added to that control", async () => {
+		const table = await mountTable(cell(1, 1))
+		const button = document.createElement("button")
+
+		document.body.append(button)
+		await table.ready()
+		press("Tab")
+		await settle()
+		typed("gone")
+		button.focus()
+
+		const space = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })
+
+		button.dispatchEvent(space)
+		expect(space.defaultPrevented).toBe(false)
+		await table.row({ ok: true, revision: 3, dirty: true })
+		await table.ready()
+
+		expect(textOf(table.editing.active?.body)).toEqual(["2:0"])
+
+		table.unmount()
+	})
+
+	it("Escape before the next cell is ready ends the editing", async () => {
+		const table = await mountTable(cell(0, 0))
+
+		await table.ready()
+		press("Tab")
+		typed("x")
+		press("Escape")
+		await settle()
+		await table.ready()
+
+		expect(table.host.querySelector("[data-fo-text-editor]")).toBeNull()
+
+		table.unmount()
+	})
+
+	it("Escape while the row is added leaves focus on the slide, and the row's cell closed", async () => {
+		const table = await mountTable(cell(1, 1))
+
+		await table.ready()
+		press("Tab")
+		await settle()
+		typed("gone")
+		press("Escape")
+		expect(document.activeElement).toBe(table.canvas)
+		await table.row({ ok: true, revision: 3, dirty: true })
+		await table.ready()
+
+		expect(table.navigated).toHaveLength(1)
+		expect(table.host.querySelector("[data-fo-text-editor]")).toBeNull()
+		expect(document.activeElement).toBe(table.canvas)
+
+		table.unmount()
+	})
+
+	it("Escape gives up only the body that was coming, once", () => {
+		const editing = createTextEditing()
+		const given: string[] = []
+		const open = (shape: ShapeRef): void => {
+			editing.expect({
+				shape,
+				onCancel: () => {
+					given.push(name(shape))
+				}
+			})
+			editing.drop()
+		}
+		const name = (shape: ShapeRef): string => `${String(shape.cell?.row)}:${String(shape.cell?.col)}`
+
+		vi.useFakeTimers()
+		editing.giveUp(shape => shape.cell?.row === 2)
+		editing.expect({ shape: cell(0, 0), onCancel: () => given.push("0:0") })
+		editing.take()
+		open(cell(2, 0))
+		open(cell(2, 0))
+		expect(given).toEqual(["2:0"])
+
+		// Nothing came of the command in time.
+		editing.giveUp(() => true)
+		vi.advanceTimersByTime(NEXT_BODY_MS)
+		open(cell(2, 1))
+		expect(given).toEqual(["2:0"])
+	})
+
+	it("waits in an added row's cell until the slide shows the row", async () => {
+		const table = await mountTable(cell(1, 1))
+
+		await table.ready()
+		press("Tab")
+		await settle()
+		typed("a")
+		press("Tab")
+		typed("b")
+		await table.row({ ok: true, revision: 3, dirty: true })
+		await table.ready()
+
+		// The slide still shows two rows: the cell is open, and the keys wait.
+		expect(table.open()).toBe("2:0")
+		expect(table.navigated).toHaveLength(1)
+		typed("c")
+		expect(textOf(table.editing.active?.body)).toEqual(["2:0a"])
+
+		table.show(3)
+		await settle()
+		await table.ready()
+
+		expect(table.navigated).toHaveLength(2)
+		expect(table.sent.get("2:0")).toEqual(["2:0a"])
+		expect(table.open()).toBe("2:1")
+		expect(textOf(table.editing.active?.body)).toEqual(["2:1bc"])
+		expect(table.focused()).toBe(true)
+
+		table.unmount()
+	})
+
+	it("Tab pressed in an added row's ready cell waits for the slide too, and Escape ends it", async () => {
+		const table = await mountTable(cell(2, 0))
+		const held = new KeyboardEvent("keydown", { key: "x", bubbles: true, cancelable: true })
+
+		await table.ready()
+		press("Tab")
+		;(document.activeElement ?? document.body).dispatchEvent(held)
+		expect(held.defaultPrevented).toBe(true)
+		press("Escape")
+		await settle()
+
+		expect(table.navigated).toEqual([])
+		expect(table.host.querySelector("[data-fo-text-editor]")).toBeNull()
+		expect(document.activeElement).toBe(table.canvas)
+
+		const letter = new KeyboardEvent("keydown", { key: "y", bubbles: true, cancelable: true })
+
+		table.canvas.dispatchEvent(letter)
+		expect(letter.defaultPrevented).toBe(false)
+
+		table.unmount()
+	})
+
+	it("a Tab kept down goes on as fast as cells open, one cell at most after it is let go", async () => {
+		const table = await mountTable(cell(0, 0))
+		const repeat = (): void => {
+			for (let n = 0; n < 10; n++) press("Tab", { repeat: true })
+		}
+
+		await table.ready()
+		press("Tab")
+		repeat()
+		await settle()
+		repeat()
+		await table.ready()
+		expect(table.navigated).toHaveLength(2)
+
+		// Let go while cell 1:0 opens.
+		await table.ready()
+		await table.ready()
+		expect(table.navigated).toHaveLength(2)
+		expect(table.open()).toBe("1:0")
+
+		table.unmount()
+	})
+
+	it("holds one of the repeats of a key that leaves the body, and every press of its own", () => {
+		const host = frame()
+		const editing = createTextEditing()
+
+		host.focus()
+		editing.expect({ keys: { apple: false } })
+		press("Tab")
+		press("Tab")
+		press("Tab", { repeat: true })
+		typed("a")
+		press("Enter", { code: "Enter", ctrlKey: true })
+		press("Enter", { code: "Enter", ctrlKey: true, repeat: true })
+		press("Backspace")
+		press("Backspace", { repeat: true })
+
+		expect([...editing.take()]).toEqual([
+			{ kind: "tab", back: false },
+			{ kind: "tab", back: false },
+			{ kind: "text", text: "a" },
+			{ kind: "command", command: "nextPlaceholder" },
+			{ kind: "backspace" },
+			{ kind: "backspace" }
+		])
+	})
+
+	it.each(["is closed", "sees its row come"])("leaves the keys held for another body when the one whose Tab waited %s", async then => {
+		const table = await mountTable(cell(2, 0))
+		const notes = document.createElement("div")
+
+		notes.tabIndex = 0
+		document.body.append(notes)
+		await table.ready()
+		press("Tab")
+		typed("gone")
+		// The notes asked for: focus there ends the wait, and what is typed is theirs.
+		notes.focus()
+		table.editing.expect({ anchor: notes })
+		typed("notes")
+
+		if (then === "is closed") table.unmount()
+		else {
+			table.show(3)
+			await settle()
+			expect(table.navigated).toEqual([])
+			expect(textOf(table.editing.active?.body)).toEqual(["2:0"])
+		}
+
+		expect([...table.editing.take()]).toEqual([{ kind: "text", text: "notes" }])
+
+		if (then !== "is closed") table.unmount()
+	})
+
+	it("moves through the cells of a view-only deck", async () => {
+		const table = await mountTable(cell(0, 0), { readOnly: true })
+
+		table.editing.expect()
+		typed("x")
+		press("Tab")
+		await table.ready()
+		await table.ready()
+
+		expect(table.navigated).toEqual([{ kind: "open", shape: cell(0, 1) }])
+		expect(textOf(table.editing.active?.body)).toEqual(["0:1"])
+
+		table.unmount()
+	})
+
+	it("changes the level outside a table, and leaves Ctrl+Tab and Alt+Tab alone", async () => {
+		const host = frame()
+		const editing = createTextEditing()
+		const { session, answer } = slowSession("")
+		const root = createRoot(host)
+
+		host.focus()
+		await act(async () => {
+			root.render(
+				<PresentationTextEditor
+					session={session}
+					shape={SHAPE}
+					scale={1}
+					editing={editing}
+					labels={{ editor: "Speaker notes" }}
+					apple={false}
+					measurer={new FakeMeasurer()}
+					onExit={() => undefined}
+					onRefused={() => undefined}
+				/>
+			)
+		})
+
+		for (const init of [{ ctrlKey: true }, { altKey: true }]) {
+			const event = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true, cancelable: true, ...init })
+
+			host.dispatchEvent(event)
+			expect(event.defaultPrevented).toBe(false)
+		}
+
+		press("Tab")
+		press("Tab")
+		press("Tab", { shiftKey: true })
+		typed("hi")
+		await act(async () => {
+			answer()
+			await Promise.resolve()
+		})
+		await settle()
+
+		expect(textOf(editing.active?.body)).toEqual(["hi"])
+		expect(editing.active?.body.paragraphs[0]?.pPr.lvl).toBe(1)
+
+		act(() => {
+			root.unmount()
+		})
 	})
 })

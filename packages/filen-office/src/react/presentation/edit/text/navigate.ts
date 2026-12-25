@@ -68,6 +68,14 @@ export function cellStep(
 	}
 }
 
+// Whether `render` was made before `shape`'s cell was added: its table shows no such cell yet.
+export function cellToCome(render: SlideRender | undefined, shape: ShapeRef): boolean {
+	const cell = shape.cell
+	const table = render === undefined || cell === undefined ? undefined : tableOf(render, shape.id)
+
+	return cell !== undefined && table !== undefined && areaIndex(table.areas, cell.row, cell.col) < 0
+}
+
 // What a cell key does from `shape`'s cell on the slide in view; undefined when it goes nowhere.
 export function cellNavigation(render: SlideRender | undefined, shape: ShapeRef, move: CellMove): TextNavigation | undefined {
 	const cell = shape.cell

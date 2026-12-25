@@ -103,6 +103,9 @@ export class TextEditController {
 	defaults: TextDefaults
 	// Where Up and Down aim (TextPage px), kept across vertical moves.
 	goalX: number | undefined
+	// The caret at a soft wrap is the end of the line before it, not the next line's start (a click past a line's text,
+	// End). Until the text or the caret's place changes.
+	beforeWrap = false
 	closed = false
 	// The body's spelling while the view checks it, and where the view's last context menu was asked for (a position of
 	// `mapDoc` while it was the state's document).
@@ -210,15 +213,19 @@ export class TextEditController {
 
 	// A transaction from the input sink or a command. `typing` (inserting and deleting text) continues the current
 	// burst while it is adjacent to the last typing and less than TYPING_GROUP_MS after it; anything else starts the
-	// next, with the changes before it sent as their own step.
-	dispatch(transaction: Transaction, typing = false): void {
+	// next, with the changes before it sent as their own step. `beforeWrap`: which side of a soft wrap a selection's
+	// caret is on (left out: as it was while the caret stays).
+	dispatch(transaction: Transaction, typing = false, beforeWrap?: boolean): void {
 		if (this.closed) return
 
 		// Characters moved into a paragraph of another level take that level's carried formatting.
 		const tr = carryMovedRuns(transaction, this.defaults)
 
 		if (!tr.docChanged) {
+			const head = this.state.selection.head
+
 			this.state = this.state.apply(tr)
+			this.beforeWrap = beforeWrap ?? (this.beforeWrap && this.state.selection.head === head)
 			this.notify()
 
 			return
@@ -247,6 +254,7 @@ export class TextEditController {
 		}
 
 		this.state = this.state.apply(tr)
+		this.beforeWrap = false
 		this.typingRanges = typing ? changedRanges(tr) : undefined
 
 		if (typing) this.lastTypingAt = now
@@ -265,11 +273,15 @@ export class TextEditController {
 		})
 	}
 
-	setSelection(anchor: number, head: number = anchor): void {
+	setSelection(anchor: number, head: number = anchor, beforeWrap = false): void {
 		const doc = this.state.doc
 		const clamp = (pos: number): number => Math.max(0, Math.min(doc.content.size, pos))
 
-		this.dispatch(this.state.tr.setSelection(TextSelection.between(doc.resolve(clamp(anchor)), doc.resolve(clamp(head)))))
+		this.dispatch(
+			this.state.tr.setSelection(TextSelection.between(doc.resolve(clamp(anchor)), doc.resolve(clamp(head)))),
+			false,
+			beforeWrap
+		)
 	}
 
 	// a:bodyPr of the body (anchoring, columns, direction, autofit…), kept outside the document.
@@ -508,6 +520,7 @@ export class TextEditController {
 		this.seed = seed.body
 		this.origins = origins
 		this.state = EditorState.create({ doc, schema: presentationTextSchema, selection })
+		this.beforeWrap = false
 		this.page = seed.page
 		this.map = new LayoutMap(seeded, docToBody(seeded, seed.body, origins), seed.layout, this.cache)
 		this.mapDoc = seeded

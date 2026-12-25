@@ -1,7 +1,7 @@
 import { isImeKeydown } from "@filen/shared/keymap"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Slice } from "prosemirror-model"
-import { TextSelection, type Transaction } from "prosemirror-state"
+import type { Transaction } from "prosemirror-state"
 import { ReplaceStep } from "prosemirror-transform"
 import { EditorView } from "prosemirror-view"
 import {
@@ -32,11 +32,11 @@ import { paintPage, patchPage } from "../../../docx/paint/page"
 import { deleteBeforeComposition, deleteSelectionKey, inputTransaction } from "../../../docx/edit/input"
 import { safeClipboardHtml } from "../../../docx/edit/clipboard"
 import { TextEditController } from "./controller"
-import { applePlatform, type TextEditing } from "./editing"
+import { applePlatform, type TextEditing, type TypedAhead } from "./editing"
 import { pendingInsertion, TextEcho } from "./echo"
 import { defaultTextBindings, formatKey, textKeyCommand, type TextKeyBindings, type TextKeyCommand } from "./keys"
 import { measureCacheFor } from "./layoutMap"
-import { cellNavigation, placeholderNavigation, type CellMove, type TextNavigation } from "./navigate"
+import { cellNavigation, cellToCome, placeholderNavigation, type CellMove, type TextNavigation } from "./navigate"
 import { spellingPaths } from "./spelling"
 
 // The body being edited on the slide: the worker's TextPage painted under the shape's text matrix, the caret and the
@@ -88,6 +88,12 @@ export interface PresentationTextEditorProps {
 	// The rebindable keys as the app's keymap resolves them (PowerPoint's for the platform by default).
 	readonly bindings?: TextKeyBindings
 	readonly spelling?: PresentationTextSpelling
+}
+
+// A place in the body's page (TextPage px).
+interface PagePoint {
+	readonly x: number
+	readonly y: number
 }
 
 const SVG = "http://www.w3.org/2000/svg"
@@ -160,6 +166,10 @@ function tablesKey(page: TextPage): string {
 	return JSON.stringify([page.styles, page.paints, page.strokes, page.textEffects, page.decorations, page.links])
 }
 
+function sameBody(a: ShapeRef, b: ShapeRef): boolean {
+	return a.slide === b.slide && a.id === b.id && a.cell?.row === b.cell?.row && a.cell?.col === b.cell?.col
+}
+
 function modifier(event: KeyboardEvent, apple: boolean): boolean {
 	return apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
 }
@@ -196,6 +206,8 @@ export function PresentationTextEditor({
 	const [controller, setController] = useState<TextEditController | undefined>(undefined)
 	// Draws the body again (a new scale moves the box, the caret and the sink with it).
 	const redraw = useRef<(() => void) | undefined>(undefined)
+	// Goes on with the keys that waited for the slide to show this body's cell.
+	const resume = useRef<(() => void) | undefined>(undefined)
 	const latest = useRef({
 		onExit,
 		onRefused,
@@ -232,6 +244,7 @@ export function PresentationTextEditor({
 			onCancel: () => latest.current.onExit(),
 			anchor: rootRef.current,
 			keys: { bindings: latest.current.bindings, apple },
+			shape,
 			leaveFocus: latest.current.leaveFocus
 		})
 
@@ -350,13 +363,61 @@ export function PresentationTextEditor({
 
 		const run = (command: TextCommand, typing = false): boolean => !latest.current.readOnly && controller.run(command, typing)
 		const defaults = (): typeof controller.defaults => controller.defaults
-		// Leaves this body for another one, its text sent first; false when there is nowhere to go.
+		// Found now: a body left for another one is gone before that one opens.
+		const frame = root.closest(".fo-slide-frame")
+		const focusSlide = (): void => {
+			frame?.querySelector<HTMLElement>("[data-fo-shape-edit]")?.focus({ preventScroll: true })
+		}
+		const exit = (): void => {
+			// The slide's canvas takes focus back (its shape stays selected; a second Escape is the canvas's).
+			focusSlide()
+			void controller.close().then(() => latest.current.onExit())
+		}
+		// Keys held while this body opened and not typed into it yet.
+		let ahead: TypedAhead[] = []
+		let leaving = false
+		// Set once a Tab, and what was pressed after it, waits for a render that shows this cell: whether they still do.
+		let waiting: (() => boolean) | undefined
+		const waitForCell = (back: boolean): boolean => {
+			if (!cellToCome(latest.current.render, latest.current.shape)) return false
+
+			waiting = editing.carry([{ kind: "tab", back }, ...ahead.splice(0)], {
+				onCancel: exit,
+				keys: { bindings: latest.current.bindings, apple }
+			})
+
+			return true
+		}
+		// Leaves this body for another one, its text sent first; false when there is nowhere to go. One key leaves it: what
+		// is pressed after that is held for the other body.
 		const navigate = (to: TextNavigation | undefined): boolean => {
 			const host = latest.current.onNavigate
 
 			if (to === undefined || host === undefined || (to.kind !== "open" && latest.current.readOnly)) return false
+			if (leaving) return true
 
+			const from = latest.current.shape
+			let givenUp = false
+			let asked = false
+
+			leaving = true
+			waiting = undefined
+			editing.carry(ahead.splice(0), {
+				onCancel: () => {
+					givenUp = true
+
+					// The row or slide is being added: its body does not open when it comes.
+					if (asked) editing.giveUp(shape => (to.kind === "addSlide" ? shape.slide !== from.slide : sameBody(shape, to.shape)))
+
+					focusSlide()
+					latest.current.onExit()
+				},
+				keys: { bindings: latest.current.bindings, apple }
+			})
 			void controller.close().then(() => {
+				if (givenUp) return
+
+				asked = true
 				host(to)
 			})
 
@@ -402,9 +463,7 @@ export function PresentationTextEditor({
 			const key = event.key
 
 			if (key === "Escape") {
-				// The slide's canvas takes focus back (its shape stays selected; a second Escape is the canvas's).
-				root.closest(".fo-slide-frame")?.querySelector<HTMLElement>("[data-fo-shape-edit]")?.focus({ preventScroll: true })
-				void controller.close().then(() => latest.current.onExit())
+				exit()
 
 				return true
 			}
@@ -415,7 +474,8 @@ export function PresentationTextEditor({
 				const tab = apple ? event.altKey && event.shiftKey && !event.ctrlKey : event.ctrlKey && !event.altKey && !event.shiftKey
 
 				if (tab) return run(insertTab) || true
-				if (!event.ctrlKey && !event.altKey) return cellKey(event.shiftKey ? "previous" : "next") || true
+				if (!event.ctrlKey && !event.altKey)
+					return waitForCell(event.shiftKey) || cellKey(event.shiftKey ? "previous" : "next") || true
 			}
 
 			// The rebindable keys first: some are arrows (Alt+Shift+arrows promote, demote and move paragraphs).
@@ -430,9 +490,10 @@ export function PresentationTextEditor({
 				// Cmd+Arrow on Apple platforms: the line's edge.
 				if (apple && event.metaKey) {
 					const state = controller.state
-					const next = controller.map.lineEdge(state.selection.head, (direction === 1) !== rtl ? "end" : "start")
+					const edge = (direction === 1) !== rtl ? "end" : "start"
+					const next = controller.map.lineEdge(state.selection.head, edge, controller.beforeWrap)
 
-					controller.setSelection(event.shiftKey ? state.selection.anchor : next, next)
+					controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, edge === "end")
 
 					return true
 				}
@@ -478,16 +539,21 @@ export function PresentationTextEditor({
 			if ((key === "ArrowUp" || key === "ArrowDown") && !mod) {
 				const state = controller.state
 				const head = state.selection.head
-				const box = controller.map.caret(head)
-				const goal = controller.goalX ?? box?.x ?? 0
-				const target = controller.map.lineMove(head, key === "ArrowUp" ? -1 : 1, goal)
+				const { map, beforeWrap } = controller
+				const direction = key === "ArrowUp" ? -1 : 1
+				const goal = controller.goalX ?? map.caret(head, beforeWrap)?.x ?? 0
+				const target = map.lineMove(head, direction, goal, beforeWrap)
 
 				// Past a table cell's first or last line: the cell above or below.
 				if (target === undefined && !event.shiftKey && !event.altKey && cellKey(key === "ArrowUp" ? "up" : "down")) return true
 
 				const next = target ?? (key === "ArrowUp" ? 1 : state.doc.content.size - 1)
 
-				controller.setSelection(event.shiftKey ? state.selection.anchor : next, next)
+				controller.setSelection(
+					event.shiftKey ? state.selection.anchor : next,
+					next,
+					map.endsLine(next, map.lineAtPos(head, beforeWrap) + direction)
+				)
 				controller.goalX = goal
 
 				return true
@@ -495,9 +561,9 @@ export function PresentationTextEditor({
 
 			if ((key === "Home" || key === "End") && !mod) {
 				const state = controller.state
-				const next = controller.map.lineEdge(state.selection.head, key === "Home" ? "start" : "end")
+				const next = controller.map.lineEdge(state.selection.head, key === "Home" ? "start" : "end", controller.beforeWrap)
 
-				controller.setSelection(event.shiftKey ? state.selection.anchor : next, next)
+				controller.setSelection(event.shiftKey ? state.selection.anchor : next, next, key === "End")
 
 				return true
 			}
@@ -652,7 +718,7 @@ export function PresentationTextEditor({
 
 			// A line without text (an empty paragraph) takes the body's first style: an empty body's paragraph mark.
 			const styles = controller.page.styles
-			const color = (styles[controller.map.styleAt(head)] ?? styles[0])?.color ?? ""
+			const color = (styles[controller.map.styleAt(head, controller.beforeWrap)] ?? styles[0])?.color ?? ""
 
 			return color === "" ? "#000" : `#${color}`
 		}
@@ -708,7 +774,7 @@ export function PresentationTextEditor({
 				echoed !== undefined &&
 				echo.apply(painted, echoed.paragraph, echoed.offset, typed?.text ?? "", controller.map.texts[echoed.paragraph] ?? "")
 					? echoed.caret
-					: controller.map.caret(head)
+					: controller.map.caret(head, controller.beforeWrap)
 
 			if (place !== undefined && selection.empty) {
 				caret.style.left = `${String(place.x)}px`
@@ -745,7 +811,7 @@ export function PresentationTextEditor({
 		// mouse events (their `detail` counts the double and triple clicks); a finger or a pen drags a selection through
 		// pointer events captured on the box, whose taps still arrive as compatibility mouse events and count clicks there.
 		// Over the open body (its box takes no touch panning) a finger selects text instead of scrolling or zooming the page.
-		const pagePoint = (event: MouseEvent): { x: number; y: number } | undefined => {
+		const pagePoint = (event: MouseEvent): PagePoint | undefined => {
 			const frame = root.getBoundingClientRect()
 			const inverse = invert(controller.matrix)
 			const s = latest.current.scale
@@ -759,17 +825,33 @@ export function PresentationTextEditor({
 		// The touch or pen pointer dragging a selection, while one does.
 		let pointer: number | undefined
 
-		const startDrag = (event: MouseEvent, pos: number): void => {
-			anchor = event.shiftKey ? controller.state.selection.anchor : pos
+		// Selects from `from` (or only puts the caret) to the place nearest `point`, on the line pointed at; that place.
+		const selectTo = ({ x, y }: PagePoint, from?: number): number => {
+			const map = controller.map
+			const to = map.posAt(x, y)
+			const caret = from === undefined || from === to
+			const head = caret ? map.posAt(x, y, true) : to
+
+			controller.setSelection(caret ? head : from, head, map.endsLine(head, map.lineAt(x, y)))
+
+			return to
+		}
+
+		const startDrag = (event: MouseEvent, point: PagePoint): void => {
+			const from = event.shiftKey ? controller.state.selection.anchor : undefined
+
 			controller.goalX = undefined
-			controller.setSelection(anchor, pos)
+
+			const pos = selectTo(point, from)
+
+			anchor = from ?? pos
 			view.focus()
 		}
 
 		const dragTo = (event: MouseEvent): void => {
 			const point = pagePoint(event)
 
-			if (point !== undefined) controller.setSelection(anchor, controller.map.posAt(point.x, point.y))
+			if (point !== undefined) selectTo(point, anchor)
 		}
 
 		const onMouseDown = (event: MouseEvent): void => {
@@ -782,7 +864,7 @@ export function PresentationTextEditor({
 			event.preventDefault()
 			event.stopPropagation()
 
-			const pos = controller.map.posAt(point.x, point.y)
+			const pos = controller.map.posAt(point.x, point.y, true)
 			const clicks = event.detail
 
 			if (clicks === 2 || clicks === 3) {
@@ -818,7 +900,7 @@ export function PresentationTextEditor({
 			}
 
 			dragging = true
-			startDrag(event, pos)
+			startDrag(event, point)
 		}
 
 		const onMouseMove = (event: MouseEvent): void => {
@@ -838,10 +920,11 @@ export function PresentationTextEditor({
 
 			if (point === undefined || controller.mapDoc !== controller.state.doc) return
 
-			const pos = controller.map.posAt(point.x, point.y)
+			// Where the caret would be drawn, as a press there places it.
+			const pos = controller.map.posAt(point.x, point.y, true)
 			const selection = controller.state.selection
 
-			if (pos < selection.from || pos > selection.to) controller.setSelection(pos)
+			if (pos < selection.from || pos > selection.to) selectTo(point)
 
 			controller.menuAt = { event, pos, readOnly: latest.current.readOnly }
 		}
@@ -866,7 +949,7 @@ export function PresentationTextEditor({
 				// The pointer is already gone: its up ends the drag.
 			}
 
-			startDrag(event, controller.map.posAt(point.x, point.y))
+			startDrag(event, point)
 		}
 
 		const onPointerMove = (event: PointerEvent): void => {
@@ -901,27 +984,17 @@ export function PresentationTextEditor({
 			const inverse = invert(controller.matrix)
 			const point = inverse === undefined ? undefined : apply(inverse, at.x, at.y)
 
-			if (point !== undefined)
-				controller.dispatch(
-					controller.state.tr.setSelection(
-						TextSelection.near(
-							controller.state.doc.resolve(
-								Math.min(controller.map.posAt(point.x, point.y), controller.state.doc.content.size)
-							)
-						)
-					)
-				)
+			if (point !== undefined) selectTo(point)
 		}
 
-		// What was typed while the body opened, in order, as the keys would have typed it. Focus taken elsewhere meanwhile
-		// (the find field, a ribbon tab, a dialog) stays there: the editor is open, and nothing was held for it.
-		const typedAhead = editing.take()
+		const type = (held: TypedAhead): void => {
+			if (held.kind === "tab") {
+				keymap(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: held.back }))
 
-		// Its own flag too: a notes pane mounted with this body drops what the opening held, that mark with it.
-		if (!typedAhead.focusMoved && !latest.current.leaveFocus) view.focus()
+				return
+			}
 
-		for (const held of typedAhead) {
-			if (latest.current.readOnly) break
+			if (latest.current.readOnly) return
 
 			if (held.kind === "text") controller.dispatch(controller.state.tr.insertText(held.text).scrollIntoView(), true)
 			else if (held.kind === "command") bound(held.command)
@@ -943,8 +1016,38 @@ export function PresentationTextEditor({
 			}
 		}
 
+		// What was typed while the body opened, in order, as the keys would have typed it. Focus taken elsewhere meanwhile
+		// (the find field, a ribbon tab, a dialog) stays there: the editor is open, and nothing was held for it.
+		const typedAhead = editing.take()
+
+		// Its own flag too: a notes pane mounted with this body drops what the opening held, that mark with it.
+		if (!typedAhead.focusMoved && !latest.current.leaveFocus) view.focus()
+
+		// A key that leaves for another body, or waits, takes the ones after it along (`ahead` is emptied).
+		const replay = (keys: readonly TypedAhead[]): void => {
+			ahead = [...keys]
+
+			for (let held = ahead.shift(); held !== undefined; held = ahead.shift()) type(held)
+		}
+
+		replay(typedAhead)
+		resume.current = () => {
+			if (waiting === undefined || cellToCome(latest.current.render, latest.current.shape)) return
+
+			const held = waiting()
+
+			waiting = undefined
+
+			if (held) replay(editing.take())
+		}
+
 		return () => {
 			redraw.current = undefined
+			resume.current = undefined
+
+			// Closed with keys still waiting; any others are another body's.
+			if (waiting?.() === true) editing.drop()
+
 			unsubscribe()
 
 			if (aligning !== 0) frames?.cancelAnimationFrame(aligning)
@@ -1051,6 +1154,10 @@ export function PresentationTextEditor({
 	useLayoutEffect(() => {
 		redraw.current?.()
 	}, [scale])
+
+	useLayoutEffect(() => {
+		resume.current?.()
+	}, [render])
 
 	return (
 		<div

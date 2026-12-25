@@ -1,3 +1,4 @@
+import { TextSelection } from "prosemirror-state"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { rgba } from "../core/drawingml/index"
 import { toggleRunFlag } from "../core/presentation/edit/commands/text"
@@ -8,7 +9,7 @@ import { layoutBody } from "../core/presentation/text/body"
 import { resolveBody, type BodyContext } from "../core/presentation/text/resolve"
 import { bodyToDoc, docToBody } from "../core/presentation/text/schema"
 import { transferableLayout } from "../core/presentation/text/transfer"
-import { MeasureCache } from "../core/text/index"
+import { LINE_FLOATS, MeasureCache } from "../core/text/index"
 import type { CommandResult, PresentationSessionApi } from "../dom/presentation/protocol"
 import { COMMIT_IDLE_MS, TextEditController } from "../react/presentation/edit/text/controller"
 import { LayoutMap } from "../react/presentation/edit/text/layoutMap"
@@ -351,6 +352,99 @@ describe("presentation text editor layout map", () => {
 		expect(atWrap?.top ?? 0).toBeGreaterThan(first?.top ?? 0)
 		expect(atWrap?.x).toBeCloseTo(0, 3)
 	})
+
+	// A wrap at a space, between ideographs, between emoji and after a hyphen.
+	it.each([
+		["words", "word ".repeat(40).trim()],
+		["ideographs", "\u6f22\u5b57".repeat(40)],
+		["emoji", "\u{1f600}".repeat(60)],
+		["hyphens", "aaaaaaa-".repeat(20)]
+	])("keeps a caret put at the end of a wrapped line on that line (%s)", (kind, text) => {
+		const map = mapOf(plain(text))
+		const wrap = map.layout.lineInts[3] ?? 0
+		const tops = Array.from({ length: map.layout.lineCount }, (_, line) => map.layout.lineFloats[line * LINE_FLOATS] ?? Number.NaN)
+		const middle = (tops[1] ?? 0) / 2
+		const far = BOX.width - 1
+
+		expect(map.layout.lineCount).toBeGreaterThan(3)
+
+		// A click right of the first line, and one at the second line's start: the same place in the text, each on its line.
+		const clicked = map.posAt(far, middle)
+
+		expect(clicked).toBe(1 + wrap)
+		expect(map.endsLine(clicked, map.lineAt(far, middle))).toBe(true)
+		expect(map.caret(clicked, true)?.top).toBe(tops[0])
+		expect(map.caret(clicked, true)?.x ?? 0).toBeGreaterThan(BOX.width / 2)
+
+		const below = map.posAt(0, middle + (tops[1] ?? 0))
+
+		expect(below).toBe(clicked)
+		expect(map.endsLine(below, map.lineAt(0, middle + (tops[1] ?? 0)))).toBe(false)
+
+		// End, twice, then Home.
+		const end = map.lineEdge(3, "end")
+
+		expect(end).toBe(kind === "words" ? wrap : 1 + wrap)
+		expect(map.caret(end, true)?.top).toBe(tops[0])
+		expect(map.lineEdge(end, "end", true)).toBe(end)
+		expect(map.lineEdge(end, "start", true)).toBe(1)
+
+		// Up from the third line's end, then down again: a line each, never inside a character.
+		let pos = map.lineEdge(map.posAt(3, (tops[2] ?? 0) + 1), "end")
+		let before = true
+
+		for (const [direction, line] of [
+			[-1, 1],
+			[-1, 0],
+			[1, 1],
+			[1, 2]
+		] as const) {
+			const next = map.lineMove(pos, direction, far, before) ?? Number.NaN
+
+			before = map.endsLine(next, map.lineAtPos(pos, before) + direction)
+			pos = next
+			expect(map.caret(pos, before)?.top).toBe(tops[line])
+			expect(text.slice(0, pos - 1).isWellFormed()).toBe(true)
+		}
+	})
+
+	it("puts a caret past a line broken at a space where End does, before the space", () => {
+		const map = mapOf(plain("word ".repeat(40).trim()))
+		const wrap = map.layout.lineInts[3] ?? 0
+		const top = (map.layout.lineFloats[LINE_FLOATS] ?? 0) / 2
+		const far = BOX.width - 1
+		const second = map.lineEdge(1 + wrap, "end")
+
+		expect(map.lineEdge(1, "end")).toBe(wrap)
+		expect(map.lineMove(second, -1, far)).toBe(wrap)
+		expect(map.lineMove(wrap, 1, far)).toBe(second)
+		expect(map.posAt(far, top, true)).toBe(wrap)
+		// A range reaches the line's end, its space included.
+		expect(map.posAt(far, top)).toBe(1 + wrap)
+	})
+
+	it("puts a click right of a line ended by a manual break, and a line move onto it, before the break", () => {
+		const map = mapOf({
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "Hello", rPr: { sz: 1800 } },
+						{ kind: "br", rPr: { sz: 1800 } },
+						{ kind: "r", text: "A longer world", rPr: { sz: 1800 } }
+					]
+				}
+			]
+		})
+		const clicked = map.posAt(BOX.width - 1, 1)
+
+		expect(clicked).toBe(6)
+		expect(map.endsLine(clicked, 0)).toBe(false)
+		expect(map.caret(clicked)?.top).toBe(map.caret(1)?.top)
+		expect(map.lineMove(21, -1, map.caret(21)?.x ?? 0)).toBe(6)
+		expect(map.lineEdge(6, "end")).toBe(6)
+	})
 })
 
 interface FakeSession {
@@ -478,6 +572,38 @@ describe("presentation text editor controller", () => {
 		// The reseeded state is clean: nothing more to send.
 		await controller.flush()
 		expect(fake.ops).toHaveLength(2)
+	})
+
+	it("keeps the caret at a wrapped line's end until the text or the caret changes", async () => {
+		const fake = fakeSession()
+		const controller = new TextEditController(fake.api, seedOf(plain("Title")), new MeasureCache(new FakeMeasurer()), () => undefined)
+		const seen: boolean[] = []
+
+		// Told with the selection: what draws on the change sees it.
+		controller.subscribe(() => seen.push(controller.beforeWrap))
+		controller.setSelection(3, 3, true)
+		expect(seen).toEqual([true])
+
+		// The same place selected again (the view reading its own selection back).
+		controller.dispatch(controller.state.tr.setSelection(controller.state.selection))
+		expect(controller.beforeWrap).toBe(true)
+
+		controller.setSelection(3)
+		expect(controller.beforeWrap).toBe(false)
+
+		controller.setSelection(3, 3, true)
+		controller.dispatch(controller.state.tr.setSelection(TextSelection.create(controller.state.doc, 4)))
+		expect(controller.beforeWrap).toBe(false)
+
+		controller.setSelection(3, 3, true)
+		controller.dispatch(controller.state.tr.insertText("x", 5), true)
+		expect(controller.state.selection.head).toBe(3)
+		expect(controller.beforeWrap).toBe(false)
+
+		controller.setSelection(3, 3, true)
+		controller.reseed(seedOf(plain("Title")))
+		expect(controller.beforeWrap).toBe(false)
+		await controller.close()
 	})
 
 	it("an undo that did not touch the body leaves the view as it is", async () => {

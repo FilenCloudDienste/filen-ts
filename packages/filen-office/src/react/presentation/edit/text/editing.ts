@@ -40,25 +40,45 @@ export interface TextEditing {
 	// into any other control drops. A shortcut goes to the page and the holding goes on; only focus that really moves
 	// ends it and keeps the editor from taking focus. `keys`: the body's key bindings, so its formatting keys (Mod+B…) are held too and applied in order.
 	// `typed`: what the key that asked for the open typed (a character on a shape selected as an object), held first.
+	// `shape`: the body opening, for giveUp().
 	// `leaveFocus`: the body only shows something (find's match): nothing is held, what an earlier open held is dropped,
 	// and the editor leaves focus where it is, whichever control asked.
 	expect(options?: {
 		readonly onCancel?: () => void
 		readonly anchor?: Element | null
-		readonly keys?: { readonly bindings?: TextKeyBindings; readonly apple?: boolean }
+		readonly keys?: ExpectedKeys
 		readonly typed?: string
+		readonly shape?: ShapeRef
 		readonly leaveFocus?: boolean
 	}): void
+	// The open body is left for another one by a key: keys are held from now on, `ahead` (held for this body and not
+	// typed yet) before them, for the body the next expect() opens. Dropped when none opens: a command refused meanwhile
+	// (the row or slide to add), focus moved elsewhere, drop() or NEXT_BODY_MS. A body that cannot be left yet takes them
+	// back itself. Answers whether these keys are still held: not dropped, taken, or handed to a body asked for since.
+	carry(ahead: readonly TypedAhead[], options: { readonly onCancel: () => void; readonly keys: ExpectedKeys }): () => boolean
+	// The body a command on its way will ask to open (a row's cell, a slide's placeholder) is not wanted any more: the
+	// next expect() for a shape `coming` names cancels it at once. Over with a refusal, drop() or NEXT_BODY_MS.
+	giveUp(coming: (shape: ShapeRef) => boolean): void
 	take(): TypedAhead[] & { readonly focusMoved: boolean }
 	drop(): void
 }
 
-// A key held for a body that is opening: text (its characters, coalesced), a paragraph or line break, a Backspace, one
-// of the body's bound commands (Mod+B…).
+export interface ExpectedKeys {
+	readonly bindings?: TextKeyBindings
+	readonly apple?: boolean
+}
+
+// How long keys are held for a next body that has not been asked for yet (the row or slide holding it still being
+// added), and how long one given up meanwhile is waited for.
+export const NEXT_BODY_MS = 3000
+
+// A key held for a body that is opening: text (its characters, coalesced), a paragraph or line break, a Backspace, a Tab
+// or Shift+Tab (a table's cell key, else the level's), one of the body's bound commands (Mod+B…).
 export type TypedAhead =
 	| { readonly kind: "text"; readonly text: string }
 	| { readonly kind: "enter"; readonly line: boolean }
 	| { readonly kind: "backspace" }
+	| { readonly kind: "tab"; readonly back: boolean }
 	| { readonly kind: "command"; readonly command: TextKeyCommand }
 
 // Whether the platform's command key is Meta (Apple's): the app's one Mac test, shared with its keymap.
@@ -88,8 +108,14 @@ function heldKey(event: KeyboardEvent): TypedAhead | undefined {
 	if (event.isComposing || event.keyCode === 229 || ((event.ctrlKey || event.metaKey) && !altGraph(event))) return undefined
 	if (event.key === "Enter") return { kind: "enter", line: event.shiftKey }
 	if (event.key === "Backspace" && !event.altKey) return { kind: "backspace" }
+	if (event.key === "Tab" && !event.ctrlKey && !event.altKey) return { kind: "tab", back: event.shiftKey }
 
 	return [...event.key].length === 1 ? { kind: "text", text: event.key } : undefined
+}
+
+// Whether a key leaves the body for another one (Tab outside a table only changes the level).
+function leaves(key: TypedAhead | undefined): boolean {
+	return key?.kind === "tab" || (key?.kind === "command" && key.command === "nextPlaceholder")
 }
 
 export function createTextEditing(): TextEditing {
@@ -107,16 +133,25 @@ export function createTextEditing(): TextEditing {
 	let focusMoved = false
 	// The opening body's bindings: its formatting keys are held with the text.
 	let keys: { readonly bindings: TextKeyBindings; readonly apple: boolean } | undefined
+	// Runs while keys are held for a body not asked for yet (carry): the end of the wait.
+	let carrying: ReturnType<typeof setTimeout> | undefined
+	// The body given up before it was asked for.
+	let unwanted: { readonly coming: (shape: ShapeRef) => boolean; readonly timer: ReturnType<typeof setTimeout> } | undefined
 	const doc = (): Document | undefined => (globalThis as { document?: Document }).document
 	const allowed = (element: Element | null): boolean =>
 		element !== null &&
 		(element === origin ||
 			element === start ||
+			// The body left is gone, its focus on the page.
+			(carrying !== undefined && origin?.isConnected === false && element === doc()?.body) ||
 			origin?.contains(element) === true ||
 			element.closest("[data-fo-text-opening]") !== null)
 	// Captured at the document before anything else hears it (the button that opened the body would open it again).
 	const hold = (event: KeyboardEvent): void => {
-		if (held === undefined || inField(event.target) || !allowed(doc()?.activeElement ?? null)) return
+		// The body being left still has focus until it closes: a field, but its keys are the next body's.
+		const field = inField(event.target) && (carrying === undefined || event.target !== origin)
+
+		if (held === undefined || field || !allowed(doc()?.activeElement ?? null)) return
 
 		if (event.key === "Escape" && !event.isComposing && cancel !== undefined) {
 			const giveUp = cancel
@@ -137,19 +172,22 @@ export function createTextEditing(): TextEditing {
 			// that and drops what was held, and the editor leaves focus there).
 			if (command === undefined || command === "link" || command === "undo" || command === "redo") return
 
-			event.preventDefault()
-			event.stopImmediatePropagation()
-			held.push({ kind: "command", command })
+			keep(event, { kind: "command", command })
 
 			return
 		}
 
 		const key = heldKey(event)
 
-		if (key === undefined) return
-
+		if (key !== undefined) keep(event, key)
+	}
+	const keep = (event: KeyboardEvent, key: TypedAhead): void => {
 		event.preventDefault()
 		event.stopImmediatePropagation()
+
+		// A key kept down repeats faster than bodies open: one leave waits at a time, and at most one is left when it is let go.
+		if (event.repeat && leaves(key) && leaves(held?.at(-1))) return
+
 		push(key)
 	}
 	// Focus that goes anywhere else (the find field, a ribbon tab, a dialog, a menu) drops what was held: those keys
@@ -157,7 +195,8 @@ export function createTextEditing(): TextEditing {
 	const moved = (event: FocusEvent): void => {
 		if (held === undefined || allowed(event.target as Element | null)) return
 
-		focusMoved = true
+		// No body is opening yet while keys are carried: the next expect() finds where focus is.
+		focusMoved = carrying === undefined
 		release()
 	}
 	const bump = (): void => {
@@ -181,11 +220,26 @@ export function createTextEditing(): TextEditing {
 			doc()?.removeEventListener("focusin", moved, true)
 		}
 
+		clearTimeout(carrying)
+		carrying = undefined
 		held = undefined
 		cancel = undefined
 		keys = undefined
 
 		return out
+	}
+	const forget = (): void => {
+		clearTimeout(unwanted?.timer)
+		unwanted = undefined
+	}
+	const listen = (): void => {
+		doc()?.addEventListener("keydown", hold, true)
+		doc()?.addEventListener("focusin", moved, true)
+	}
+	const keysOf = (expected: ExpectedKeys): NonNullable<typeof keys> => {
+		const apple = expected.apple ?? applePlatform()
+
+		return { bindings: expected.bindings ?? defaultTextBindings(apple), apple }
 	}
 
 	return {
@@ -216,8 +270,18 @@ export function createTextEditing(): TextEditing {
 			return active?.pending ?? false
 		},
 		// A closed body (left by a key whose command this is, its view not unmounted yet) has nothing to send or reseed.
-		command: (op, session, group) =>
-			active === undefined || active.closed ? session.command(op, undefined, group) : active.command(op, group),
+		async command(op, session, group) {
+			const result = await (active === undefined || active.closed ? session.command(op, undefined, group) : active.command(op, group))
+
+			// The next body was to come of it (a row, a slide).
+			if (!result.ok) {
+				if (carrying !== undefined) release()
+
+				forget()
+			}
+
+			return result
+		},
 		expect(options) {
 			if (options?.leaveFocus === true) {
 				release()
@@ -226,14 +290,22 @@ export function createTextEditing(): TextEditing {
 				return
 			}
 
+			// One the user asked for by typing (held already) is wanted.
+			if (held === undefined && options?.shape !== undefined && unwanted?.coming(options.shape) === true) {
+				forget()
+				options.onCancel?.()
+
+				return
+			}
+
 			// Focus went elsewhere while this body opened: it holds nothing more until it is taken or given up.
 			if (held === undefined && focusMoved) return
-			if (options?.onCancel !== undefined) cancel = options.onCancel
-			if (options?.keys !== undefined) {
-				const apple = options.keys.apple ?? applePlatform()
 
-				keys = { bindings: options.keys.bindings ?? defaultTextBindings(apple), apple }
-			}
+			// Keys carried here from the body before: held on from where focus is now.
+			const carried = carrying === undefined ? [] : release()
+
+			if (options?.onCancel !== undefined) cancel = options.onCancel
+			if (options?.keys !== undefined) keys = keysOf(options.keys)
 			if (held !== undefined) {
 				if (options?.typed !== undefined) push({ kind: "text", text: options.typed })
 
@@ -256,7 +328,8 @@ export function createTextEditing(): TextEditing {
 				return
 			}
 
-			held = options?.typed === undefined ? [] : [{ kind: "text", text: options.typed }]
+			held = carried
+			if (options?.typed !== undefined) push({ kind: "text", text: options.typed })
 
 			// Focus on the page around the anchor (or nowhere): the anchor is where keys are held for.
 			if (anchor !== null && (focused === null || focused === anchor || focused.contains(anchor))) {
@@ -268,8 +341,26 @@ export function createTextEditing(): TextEditing {
 			}
 
 			focusMoved = false
-			doc()?.addEventListener("keydown", hold, true)
-			doc()?.addEventListener("focusin", moved, true)
+			listen()
+		},
+		carry(ahead, options) {
+			const focused = doc()?.activeElement ?? null
+			const onPage = focused === doc()?.body
+
+			release()
+			held = [...ahead]
+			cancel = options.onCancel
+			keys = keysOf(options.keys)
+			origin = onPage ? null : focused
+			start = onPage ? focused : null
+			focusMoved = false
+
+			const timer = setTimeout(release, NEXT_BODY_MS)
+
+			carrying = timer
+			listen()
+
+			return () => carrying === timer
 		},
 		take() {
 			const wasMoved = focusMoved
@@ -278,8 +369,13 @@ export function createTextEditing(): TextEditing {
 
 			return Object.assign(release(), { focusMoved: wasMoved })
 		},
+		giveUp(coming) {
+			forget()
+			unwanted = { coming, timer: setTimeout(forget, NEXT_BODY_MS) }
+		},
 		drop() {
 			focusMoved = false
+			forget()
 			release()
 		},
 		requestLink() {
