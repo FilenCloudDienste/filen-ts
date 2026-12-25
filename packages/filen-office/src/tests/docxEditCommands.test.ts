@@ -261,6 +261,25 @@ describe("docx editor commands", () => {
 		expect(session.snapshot().enabled["list.outdent"]).toBe(false)
 	})
 
+	it("never moves a paragraph with a negative indent right when outdenting", async () => {
+		const hanging = p("margin", '<w:ind w:left="-360"/>')
+		const alone = await sessionOf({ body: hanging, ...PARTS })
+
+		select(alone, 2)
+		expect(alone.execute({ type: "list.outdent" })).toBe(false)
+		expect(alone.state.doc.child(0).attrs["indent"]).toEqual({ start: -360 })
+
+		const mixed = await sessionOf({ body: hanging + p("text", '<w:ind w:left="1440"/>'), ...PARTS })
+
+		selectAll(mixed)
+		expect(mixed.execute({ type: "list.outdent" })).toBe(true)
+		expect(mixed.state.doc.child(0).attrs["indent"]).toEqual({ start: -360 })
+		expect(mixed.state.doc.child(1).attrs["indent"]).toEqual({ start: 720 })
+		// Indenting still brings it back to the margin.
+		expect(mixed.execute({ type: "list.indent" })).toBe(true)
+		expect(mixed.state.doc.child(0).attrs["indent"]).toEqual({ start: 0 })
+	})
+
 	it("switches off a start indent in character units the paragraph style gives when indenting", async () => {
 		const session = await sessionOf({
 			body: p("text", '<w:pStyle w:val="Indented"/>'),

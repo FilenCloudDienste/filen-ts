@@ -12,13 +12,13 @@ import {
 	type SpacingProps,
 	type TabStop
 } from "../props/index"
-import type { Numbering, NumberingLevel } from "../numbering/index"
+import { levelsFromMargin, type Numbering, type NumberingLevel } from "../numbering/index"
 import type { ParagraphFormat } from "../styles/index"
 import { HIGHLIGHT_COLORS } from "../theme/color"
 import type { DocxHighlightColor, DocxShadingFill } from "./commands/formatting"
 import type { DocxEditContext } from "./context"
 import { baseOnlyProps, formattingMarks, runPropsOf, type RunBase } from "./formatting"
-import { choiceKind, type DocxListLevelDefinition, type ListKind, type ListLevelChoice, type ListStart } from "./listLibrary"
+import { choiceKind, listLevel, type DocxListLevelDefinition, type ListKind, type ListLevelChoice, type ListStart } from "./listLibrary"
 import { MarkChanges, MarkSetChanges, sameSet } from "./marks"
 import { holdsFormatting } from "../fields/format"
 import {
@@ -499,7 +499,7 @@ function saysSource(node: Node, source: ParagraphProps): boolean {
 // character styles give. Everything is cached by identity (attribute objects are shared by unchanged node
 // copies, resolver results are interned).
 export class FormatResolver {
-	private readonly context: DocxEditContext
+	readonly context: DocxEditContext
 	private readonly part: StoryPart
 	// Per source paragraph (by its row in the part's paragraph table): its w:pPr's properties as an index into
 	// `sourceProps` (-1 before the first read), and the format of each while a paragraph's attributes still
@@ -617,16 +617,14 @@ export class FormatResolver {
 	}
 
 	// The paragraph mark's marks (paragraphMarkMarks) where text typed at `$pos` takes them: in a paragraph
-	// holding no content (range markers at most). Undefined elsewhere or when the mark has none.
+	// holding no content (zero-width marks at most). Undefined elsewhere or when the mark has none.
 	emptyParagraphMarks($pos: ResolvedPos): readonly Mark[] | undefined {
 		const paragraph = $pos.parent
 
 		if (paragraph.type !== nodes.paragraph) return undefined
 
 		for (let k = 0; k < paragraph.childCount; k++) {
-			const type = paragraph.child(k).type
-
-			if (type !== nodes.marker && type !== nodes.proof_err) return undefined
+			if (!ZERO_WIDTH_ATOMS.has(paragraph.child(k).type)) return undefined
 		}
 
 		const own = this.paragraphMarkMarks(paragraph)
@@ -1043,6 +1041,37 @@ export class FormatResolver {
 	// The paragraph `node` would resolve to with `attrs` laid over its attributes.
 	paragraphWith(node: Node, attrs: Readonly<Record<string, unknown>>): ParagraphFormat {
 		return this.context.resolver.paragraph(this.direct(node.type.create({ ...node.attrs, ...attrs })))
+	}
+
+	// Where level `ilvl` of list `numId` puts paragraph `node`, without indents of its own. `fromMargin`: counted from the
+	// margin of the paragraph's style, in an OpenDocument text (levelsFromMargin); the levels a command makes are written
+	// as those that place an item whatever its margin.
+	levelIndent(
+		node: Node,
+		numId: number,
+		ilvl: number
+	): { readonly start: number; readonly firstLine: number; readonly fromMargin: boolean } {
+		let id = numId
+		let made = false
+
+		for (let list = this.newLists.get(id); list !== undefined; list = this.newLists.get(id)) {
+			const own = list.levels?.find(level => level.level === ilvl)
+
+			if (own !== undefined || list.basedOn === null) {
+				const level = listLevel(own === undefined ? list : { kind: choiceKind(own), library: own }, ilvl)
+
+				return { start: level.left, firstLine: -level.hanging, fromMargin: false }
+			}
+
+			made ||= list.levels !== undefined
+			id = list.basedOn
+		}
+
+		const { start, firstLine } = this.paragraphWith(node, { indent: null, numId: id, ilvl }).props.indent
+		const instance = made ? undefined : this.context.numbering?.instances.get(id)
+		const template = instance === undefined ? undefined : this.context.numbering?.abstractFor(instance)?.template
+
+		return { start, firstLine, fromMargin: this.context.format === "odt" && ((levelsFromMargin(template) >> ilvl) & 1) === 1 }
 	}
 
 	// The numbering attributes that take paragraph `node` out of its list: numbering its style gives is switched

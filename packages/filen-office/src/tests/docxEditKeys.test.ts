@@ -2,11 +2,11 @@ import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { RevisionFlag } from "@filen/office/core/docx"
-import { markerKey, type DocxEditorSession, type MarkerList } from "@filen/office/core/docx/edit"
+import { DocxEditorSession, markerKey, openDocxEditContext, type MarkerList } from "@filen/office/core/docx/edit"
 import { joinBackward, joinForward, splitParagraph, type KeyLike } from "../core/docx/paged/keys"
 import { resolveChanges, storyReviewIndex } from "../core/docx/review/accept"
 import { commandForKey } from "./docxKeyHelpers"
-import { NUMBERING_PART, STYLES_PART, markerKeys, sessionOf } from "./docxEditFixtures"
+import { NUMBERING_PART, STYLES_PART, markerKeys, openSpec, sessionOf } from "./docxEditFixtures"
 import { buildDocx, p } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
@@ -155,6 +155,18 @@ describe("docx Enter", () => {
 		expect(session.formats.listOf(session.state.doc.child(1))).toBeDefined()
 	})
 
+	it("ends the list in an item holding only Word's rendered page break", async () => {
+		const session = await sessionOf({
+			body: `<w:p><w:pPr>${NUM}</w:pPr><w:r><w:lastRenderedPageBreak/></w:r></w:p>`,
+			...PARTS
+		})
+
+		caret(session, 2)
+		enter(session)
+		expect(session.state.doc.childCount).toBe(1)
+		expect(session.formats.listOf(session.state.doc.child(0))).toBeUndefined()
+	})
+
 	it("switches off numbering a style gives in an empty item", async () => {
 		const session = await sessionOf({ body: p("one", '<w:pStyle w:val="Bulleted"/>'), ...PARTS })
 
@@ -165,6 +177,51 @@ describe("docx Enter", () => {
 		expect(session.state.doc.childCount).toBe(2)
 		expect(session.state.doc.child(1).attrs["numId"]).toBe(0)
 		expect(session.formats.listOf(session.state.doc.child(1))).toBeUndefined()
+	})
+})
+
+describe("Enter in a paragraph starting a page", () => {
+	const flags = (session: DocxEditorSession): unknown[] =>
+		Array.from({ length: session.state.doc.childCount }, (_, k) => session.state.doc.child(k).attrs["pageBreakBefore"])
+	const open = async (body: string, format: "docx" | "odt" | "rtf"): Promise<DocxEditorSession> => {
+		const { pkg, model } = await openSpec({ body, ...PARTS })
+
+		return new DocxEditorSession(await openDocxEditContext(pkg, model, { format }))
+	}
+	const BROKEN = p("before") + p("text", "<w:pageBreakBefore/>")
+	// The caret at `offset` in the second paragraph.
+	const at = (session: DocxEditorSession, offset: number): void => caret(session, session.state.doc.child(0).nodeSize + 1 + offset)
+
+	it("starts no page again with the new paragraph of an OpenDocument text", async () => {
+		for (const offset of [0, 2, 4]) {
+			const session = await open(BROKEN, "odt")
+
+			at(session, offset)
+			enter(session)
+			expect(flags(session), String(offset)).toEqual([null, true, null])
+			expect(session.state.selection.from, String(offset)).toBe(session.state.doc.content.size - 1 - (4 - offset))
+		}
+
+		// Text typed at its end still takes the caret's formatting.
+		const bold = await open(
+			p("before") + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>text</w:t></w:r></w:p>",
+			"odt"
+		)
+
+		at(bold, 4)
+		enter(bold)
+		type(bold, "x")
+		expect(markNames(bold.state.doc.child(2))).toEqual(["bold=true"])
+	})
+
+	it("keeps the paragraph's own setting on both halves in other formats", async () => {
+		for (const format of ["docx", "rtf"] as const) {
+			const session = await open(BROKEN, format)
+
+			at(session, 2)
+			enter(session)
+			expect(flags(session)).toEqual([null, true, true])
+		}
 	})
 })
 
@@ -213,7 +270,7 @@ describe("docx joining at an empty paragraph", () => {
 
 		caret(session, direction === "Backspace" ? at + 1 : at - 1)
 
-		const tr = direction === "Backspace" ? joinBackward(session.state, session.formats) : joinForward(session.state)
+		const tr = direction === "Backspace" ? joinBackward(session.state, session.formats) : joinForward(session.state, session.formats)
 
 		return tr !== null && tr !== false && session.dispatch(tr)
 	}
@@ -225,6 +282,24 @@ describe("docx joining at an empty paragraph", () => {
 
 		return out
 	}
+
+	it.each(DIRECTIONS)("gives an OpenDocument text's page break to the paragraph below through %s", async direction => {
+		for (const format of ["docx", "odt"] as const) {
+			const { pkg, model } = await openSpec({
+				body: p("Intro") + "<w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>" + p("Head", HEADING),
+				...PARTS
+			})
+			const session = new DocxEditorSession(await openDocxEditContext(pkg, model, { format }))
+
+			expect(join(session, direction, 1)).toBe(true)
+			expect(shown(session)).toEqual([
+				["Intro", null, null],
+				["Head", "Heading1", "center"]
+			])
+			expect(session.state.doc.child(1).attrs["pageBreakBefore"], format).toBe(format === "odt" ? true : null)
+			expect(session.state.selection.head).toBe(session.state.doc.child(0).nodeSize + 1)
+		}
+	})
 
 	for (const direction of DIRECTIONS) {
 		it(`keeps the formatting of the paragraph below through ${direction}`, async () => {

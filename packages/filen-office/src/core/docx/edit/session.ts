@@ -71,7 +71,8 @@ import { MarkChanges, MarkSetChanges } from "./marks"
 import { AttrChanges } from "./attrs"
 import { baseFits } from "./formatting"
 import { knowOrigins } from "./origin"
-import { commandAllowed, internalViolation, type DocxProtectionChange } from "./protection"
+import { formatHoldsCommand } from "./formatSupport"
+import { commandAllowed, formattingRestricted, internalViolation, type DocxProtectionChange } from "./protection"
 import { COMPLETES, autoCorrect, type AutoCorrectOptions } from "./autoCorrect"
 import { readOnlyReasons, type DocxReadOnlyReason } from "./readOnly"
 import { registeredTransformer, storyHandler, type DocxTransactionTransformer, type StoryCommandContext } from "./registry"
@@ -313,13 +314,13 @@ function listPrefix(prefix: string): "bullet" | ListStart | undefined {
 	return start === 0 ? undefined : { format: lowerRoman === undefined ? "upperRoman" : "lowerRoman", suffix, start }
 }
 
-// What an inline leaf reads as before a quote: white space for a tab or break, nothing for a range marker or a
-// proofing mark, an object otherwise.
+// What an inline leaf reads as before a quote: white space for a tab or break, nothing for a zero-width
+// mark, an object otherwise.
 function leafText(leaf: Node): string {
 	if (leaf.type === nodes.tab) return "\t"
 	if (leaf.type === nodes.break) return "\n"
 
-	return leaf.type === nodes.marker || leaf.type === nodes.proof_err ? "" : OBJECT
+	return ZERO_WIDTH_ATOMS.has(leaf.type) ? "" : OBJECT
 }
 
 // The straight quote typed right before the caret as Word's smart quote in the quotes of `language` (the run's): opening at the start of a paragraph or
@@ -334,7 +335,7 @@ function smartQuote(state: EditorState, typed: string, language: string | null |
 	const paragraph = $caret.parent
 	let previous = ""
 
-	// The visible character before it (range markers and proofing marks have no text).
+	// The visible character before it (zero-width marks have no text).
 	for (let at = $caret.parentOffset - 1; at > 0 && previous === ""; at--) {
 		previous = paragraph.textBetween(at - 1, at, undefined, leafText)
 	}
@@ -599,7 +600,6 @@ export class DocxEditorSession {
 	private readonly reasons: readonly DocxReadOnlyReason[]
 	private readonly transformer: DocxTransactionTransformer | undefined
 	private readonly autoFormat: DocxAutoFormat
-	private readonly autoCorrectOptions: AutoCorrectOptions
 	private readonly listeners = new Set<(snapshot: DocxEditorSnapshot) => void>()
 	private readonly appliedListeners = new Set<(transactions: readonly Transaction[], state: EditorState) => void>()
 	private readonly refusedListeners = new Set<(reason: DocxRefusalReason) => void>()
@@ -631,14 +631,9 @@ export class DocxEditorSession {
 
 		this.context = context
 		this.hostReadOnly = options.readOnly ?? false
-		this.reasons = readOnlyReasons(context, story, this.hostReadOnly)
+		this.reasons = readOnlyReasons(context, story, this.hostReadOnly, options.built?.part)
 		this.transformer = options.transformer === null ? undefined : (options.transformer ?? registeredTransformer())
 		this.autoFormat = options.autoFormat ?? AUTO_FORMAT_ON
-		this.autoCorrectOptions = {
-			replace: this.autoFormat.replace ?? true,
-			capitalize: this.autoFormat.capitalize ?? true,
-			quotes: this.autoFormat.quotes
-		}
 
 		this.builder = new DocxDocBuilder(context)
 		this.story = options.built !== undefined && options.built.story === story ? options.built : this.builder.build(story)
@@ -1030,7 +1025,9 @@ export class DocxEditorSession {
 			return
 
 		const quote = typed === '"' || typed === "'"
-		const listed = (typed === " " || typed === "\t") && this.autoFormat.lists ? this.autoList(state) : null
+		// A list is direct formatting, which formatting restrictions forbid.
+		const listed =
+			(typed === " " || typed === "\t") && this.autoFormat.lists && !formattingRestricted(this.context) ? this.autoList(state) : null
 		const tr =
 			listed ??
 			(quote
@@ -1042,7 +1039,7 @@ export class DocxEditorSession {
 						$from.parent,
 						$from.start(),
 						$from.pos - 1,
-						this.autoCorrectOptions,
+						this.autoCorrectOptions(),
 						this.languageOf($from.parent, before.marks),
 						typed === "\t" || typed === "\n" ? undefined : typed
 					))
@@ -1064,9 +1061,18 @@ export class DocxEditorSession {
 
 		if (paragraph.type !== nodes.paragraph || before === null) return null
 
-		const tr = autoCorrect(state, paragraph, $pos.start(), pos, this.autoCorrectOptions, this.languageOf(paragraph, before.marks))
+		const tr = autoCorrect(state, paragraph, $pos.start(), pos, this.autoCorrectOptions(), this.languageOf(paragraph, before.marks))
 
 		return tr === null ? null : closeHistory(tr)
+	}
+
+	private autoCorrectOptions(): AutoCorrectOptions {
+		return {
+			replace: this.autoFormat.replace ?? true,
+			capitalize: this.autoFormat.capitalize ?? true,
+			superscript: !formattingRestricted(this.context),
+			quotes: this.autoFormat.quotes
+		}
 	}
 
 	// The language (w:lang, Latin script) of text with `marks` in `paragraph`, through its styles and the
@@ -1092,14 +1098,14 @@ export class DocxEditorSession {
 		let typed = ""
 		let first = -1
 
-		// The paragraph's text up to the caret (range markers and proofing marks are not text): a short prefix only.
+		// The paragraph's text up to the caret (zero-width marks are not text): a short prefix only.
 		for (let k = 0, offset = 0; k < paragraph.childCount && offset < caret && typed.length <= MAX_LIST_PREFIX; k++) {
 			const child = paragraph.child(k)
 
 			if (child.isText) {
 				if (first < 0) first = offset
 				typed += (child.text ?? "").slice(0, caret - offset)
-			} else if (child.type !== nodes.marker && child.type !== nodes.proof_err) {
+			} else if (!ZERO_WIDTH_ATOMS.has(child.type)) {
 				typed += child.type === nodes.tab ? "\t" : OBJECT
 			}
 
@@ -1134,7 +1140,12 @@ export class DocxEditorSession {
 	// paged editor, except undo and redo, which here undo this story's own edits. `joined`: a transaction this
 	// session applied last, whose undo step the command's joins.
 	execute(command: DocxEditorCommand, joined?: Transaction): boolean {
-		if (this.disposed || (isWriteCommand(command.type) && (this.readOnly || !commandAllowed(this, command.type)))) return false
+		if (
+			this.disposed ||
+			(isWriteCommand(command.type) &&
+				(this.readOnly || !commandAllowed(this, command.type) || !formatHoldsCommand(this.context, command)))
+		)
+			return false
 		if (writesUnholdableText(command)) return false
 
 		const tr = this.transactionFor(command)
@@ -1151,13 +1162,14 @@ export class DocxEditorSession {
 	}
 
 	// Call after the document was written: it is no longer dirty. `doc`, `tracking` and `protection` are the
-	// document, the track switch and the protection change as the save read them, so edits made while the file was
-	// written or stored stay unsaved.
+	// document, the track switch and the protection change (null: none) as the save read them, so edits made while the
+	// file was written or stored stay unsaved.
 	markSaved(
 		doc: Node = this.current.doc,
 		tracking: boolean = this.context.review.tracking,
-		protection: DocxProtectionChange | undefined = this.context.protectionChange
+		protection: DocxProtectionChange | null | undefined = this.context.protectionChange
 	): void {
+		const change = protection ?? undefined
 		let at: Node | undefined = this.current.doc
 
 		// Display-only changes made after `doc` (while it was written) are saved with it.
@@ -1165,11 +1177,11 @@ export class DocxEditorSession {
 
 		const written = at === undefined ? doc : this.current.doc
 
-		if (written === this.saved && tracking === this.savedTracking && protection === this.savedProtection) return
+		if (written === this.saved && tracking === this.savedTracking && change === this.savedProtection) return
 
 		this.saved = written
 		this.savedTracking = tracking
-		this.savedProtection = protection
+		this.savedProtection = change
 		this.changed()
 	}
 
@@ -1615,8 +1627,14 @@ export class DocxEditorSession {
 		paragraphs.forEach((at, index) => {
 			const list = lists[index]
 
+			const ilvl = list?.ilvl ?? 0
+
 			// A paragraph already in a list (of the other kind) keeps its style.
-			changes.set(at.node, at.pos, { numId, ilvl: list?.ilvl ?? 0, ...(list === undefined ? this.listParagraph(at.node) : {}) })
+			changes.set(at.node, at.pos, {
+				numId,
+				ilvl,
+				...(list === undefined ? this.listParagraph(at.node) : this.movedIndent(at.node, numId, ilvl))
+			})
 		})
 
 		return attrsTransaction(state, changes)
@@ -1689,13 +1707,17 @@ export class DocxEditorSession {
 			if (list !== undefined) {
 				const ilvl = Math.max(0, Math.min(MAX_LIST_LEVEL, list.ilvl + direction))
 
-				changes.set(at.node, at.pos, { numId: list.numId, ilvl })
+				changes.set(at.node, at.pos, { numId: list.numId, ilvl, ...this.movedIndent(at.node, list.numId, ilvl) })
 
 				continue
 			}
 
 			const indent = (at.node.attrs["indent"] as IndentAttrs | null) ?? {}
 			const current = this.formats.paragraph(at.node).props.indent.start
+
+			// Already at the margin or in it: nothing to take back.
+			if (direction < 0 && current <= 0) continue
+
 			// Steps land on multiples of the step, as Word's indent buttons do.
 			const next =
 				direction > 0
@@ -1714,6 +1736,38 @@ export class DocxEditorSession {
 		}
 
 		return changes.empty ? null : attrsTransaction(this.current, changes)
+	}
+
+	// The indents of list paragraph `node` moved to level `ilvl` of list `numId` where they are its level's: in an OpenDocument
+	// text a level may count from the margin of the paragraph's style, and its translation then has the sum as the
+	// paragraph's own indent (without an end indent, which a margin set in the file always comes with); any other level
+	// places the paragraph without one. Any other indent stays, and so does a first line set apart from the level's.
+	movedIndent(node: Node, numId: number, ilvl: number): { readonly indent: IndentAttrs | null } | undefined {
+		if (this.context.format !== "odt") return undefined
+
+		const own = (node.attrs["indent"] as IndentAttrs | null) ?? {}
+		const list = this.formats.listOf(node)
+
+		if (list === undefined || own.end !== undefined || (list.numId === numId && list.ilvl === ilvl)) return undefined
+
+		const level = this.formats.levelIndent(node, list.numId, list.ilvl)
+		const next = this.formats.levelIndent(node, numId, ilvl)
+		const margin = this.formats.styleParagraph(node.attrs["styleId"] as string | null).props.indent.start
+
+		if (own.start === undefined ? !next.fromMargin : own.start !== (level.fromMargin ? margin : 0) + level.start) return undefined
+
+		const { hanging, firstLine, start: _start, ...rest } = own
+		const apart = (hanging ?? firstLine) !== undefined && (hanging === undefined ? (firstLine ?? 0) : -hanging) !== level.firstLine
+		const line = apart
+			? { ...(hanging === undefined ? {} : { hanging }), ...(firstLine === undefined ? {} : { firstLine }) }
+			: next.firstLine > 0
+				? { firstLine: next.firstLine }
+				: { hanging: Math.abs(next.firstLine) }
+
+		if (next.fromMargin) return { indent: { ...rest, start: margin + next.start, ...line } }
+		if (!apart && Object.keys(rest).length === 0) return { indent: null }
+
+		return { indent: { ...rest, start: next.start, ...line } }
 	}
 
 	private paragraphFacts(node: Node): ParagraphFacts {

@@ -303,6 +303,82 @@ describe("docx lists and the List Paragraph style", () => {
 		)
 	})
 
+	it("reads past Word's rendered page break as past other marks without text", async () => {
+		// Without a mark, then a proofing mark, a bookmark and a rendered page break before the text typed.
+		const leading = [
+			"",
+			'<w:proofErr w:type="spellStart"/>',
+			'<w:bookmarkStart w:id="0" w:name="b"/><w:bookmarkEnd w:id="0"/>',
+			"<w:r><w:lastRenderedPageBreak/></w:r>"
+		]
+
+		for (const mark of leading) {
+			const open = async (): Promise<DocxEditorSession> => {
+				const session = await sessionOf({ body: `<w:p>${mark}<w:r><w:t>x</w:t></w:r></w:p>`, ...PARTS })
+				const end = session.state.doc.child(0).nodeSize - 1
+
+				// The caret behind the mark, as a Backspace of the text leaves it.
+				select(session, end)
+				session.dispatch(session.state.tr.delete(end - 1, end))
+
+				return session
+			}
+			const numbered = await open()
+
+			type(numbered, "1. ")
+			expect(numbered.snapshot().paragraph.list, mark).toBe("numbered")
+			expect(numbered.state.doc.child(0).textContent, mark).toBe("")
+			// The mark stays.
+			expect(numbered.state.doc.child(0).childCount > 0, mark).toBe(mark !== "")
+
+			const quoted = await open()
+
+			type(quoted, '"')
+			expect(quoted.state.doc.child(0).textContent, mark).toBe("\u201c")
+		}
+
+		const middle = await sessionOf({
+			body: '<w:p><w:r><w:t xml:space="preserve">It ended. </w:t></w:r><w:r><w:lastRenderedPageBreak/></w:r></w:p>',
+			...PARTS
+		})
+
+		select(middle, middle.state.doc.child(0).nodeSize - 1)
+		type(middle, '"')
+		expect(middle.state.doc.child(0).textContent).toBe("It ended. \u201c")
+	})
+
+	it("types with the paragraph mark's formatting behind a rendered page break in an empty paragraph", async () => {
+		const session = await sessionOf({
+			body: "<w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:lastRenderedPageBreak/></w:r></w:p>",
+			...PARTS
+		})
+
+		select(session, session.state.doc.child(0).nodeSize - 1)
+		expect(session.snapshot().formats.bold).toBe("on")
+	})
+
+	it("makes no list where the document's protection allows only styles", async () => {
+		const autoFormat = { lists: true, quotes: true, replace: false, capitalize: false }
+		const settings = (protection: string): string => `<w:documentProtection ${protection} w:enforcement="1"/>`
+
+		for (const text of ["1. ", "* "]) {
+			const limited = await sessionOf({ body: p(""), ...PARTS, settings: settings('w:formatting="1"') }, { autoFormat })
+
+			select(limited, 1)
+			type(limited, text)
+			expect(limited.state.doc.child(0).textContent).toBe(text)
+			expect(limited.state.doc.child(0).attrs["numId"]).toBeNull()
+
+			// Tracked changes protection leaves formatting free.
+			const tracked = await sessionOf({ body: p(""), ...PARTS, settings: settings('w:edit="trackedChanges"') }, { autoFormat })
+
+			tracked.context.identity.author = "Ada"
+			select(tracked, 1)
+			type(tracked, text)
+			expect(tracked.state.doc.child(0).attrs["numId"]).not.toBeNull()
+		}
+	})
+
 	it("writes an AutoFormat list's first level from its typed number", () => {
 		const xml = abstractNumbering(new Names("w", ""), 7, { kind: "numbered", first: { format: "upperRoman", suffix: ")", start: 4 } })
 

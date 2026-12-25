@@ -3,6 +3,7 @@ import { EditorState, TextSelection, type Transaction } from "prosemirror-state"
 import { Mapping, ReplaceStep, type Step } from "prosemirror-transform"
 import type { EditorView } from "prosemirror-view"
 import { docxSchema, type DocxEditorSession } from "../../../core/docx/edit/index"
+import { ZERO_WIDTH_ATOMS } from "../../../core/docx/edit/schema"
 import { cellStep, insertTab, type KeyLike } from "../../../core/docx/paged/keys"
 import { deletesBreakAtCaret, endsSection } from "../../../core/docx/stories/sections"
 import type { PagedEditor } from "../../../core/docx/paged/index"
@@ -627,10 +628,6 @@ export function tabKey(
 	return dir > 0 ? typeTab() : editable()
 }
 
-// Inline nodes that take no room: range markers (bookmarks, comment ranges), Word's proofing and rendered page
-// break marks.
-const ZERO_WIDTH = new Set([docxSchema.nodes.marker, docxSchema.nodes.proof_err, docxSchema.nodes.rendered_break])
-
 // Whether only zero-width nodes come before `offset` in `paragraph`: the caret is where its text starts.
 function startOfText(paragraph: Node, offset: number): boolean {
 	let at = 0
@@ -638,7 +635,7 @@ function startOfText(paragraph: Node, offset: number): boolean {
 	for (let k = 0; k < paragraph.childCount && at < offset; k++) {
 		const child = paragraph.child(k)
 
-		if (!ZERO_WIDTH.has(child.type)) return false
+		if (!ZERO_WIDTH_ATOMS.has(child.type)) return false
 
 		at += child.nodeSize
 	}

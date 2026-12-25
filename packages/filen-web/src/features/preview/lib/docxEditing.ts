@@ -171,15 +171,16 @@ export interface WriteDocxOptions {
 	onSearch?: () => void
 }
 
-// Refusals no taken-back block resolves, by the documents refused: the same state is refused again at once.
-const refusedStates = new WeakMap<DocxEditingHost, { docs: readonly unknown[]; error: DocxSaveError }>()
+// Refusals no taken-back block resolves, by the state refused (the documents and the protection change): the same
+// state is refused again at once.
+const refusedStates = new WeakMap<DocxEditingHost, { state: readonly unknown[]; error: DocxSaveError }>()
 // Plan-level refusals (Gate 2's part checks, or the writer itself): about what the edits wrote.
 const ZIP_REASONS: ReadonlySet<string> = new Set(["invalidPackage", "untouchedChanged"])
 const SEARCH_RUNS = 24
 const SEARCH_BUDGET_MS = 20_000
 
-function sameDocs(a: readonly unknown[], b: readonly unknown[]): boolean {
-	return a.length === b.length && a.every((doc, k) => doc === b[k])
+function sameState(a: readonly unknown[], b: readonly unknown[]): boolean {
+	return a.length === b.length && a.every((item, k) => item === b[k])
 }
 
 // Writes `write` (the sessions to write: `live`, or stand-ins for them) and returns the file with its commit.
@@ -191,7 +192,7 @@ async function writeOnce(
 ): Promise<DocxSaveSnapshot> {
 	const written = write.map(session => session.state.doc)
 	const tracking = live[0]?.context.review.tracking
-	const protection = live[0]?.context.protectionChange
+	const protection = live[0]?.context.protectionChange ?? null
 	const result = await host.save(write)
 
 	return {
@@ -240,10 +241,10 @@ export async function writeDocx(host: DocxEditingHost, options: WriteDocxOptions
 
 	const started = performance.now()
 	const sessions = [...input.sessions]
-	const docs = sessions.map(session => session.state.doc)
+	const state = [...sessions.map(session => session.state.doc), sessions[0]?.context.protectionChange]
 	const refused = refusedStates.get(host)
 
-	if (refused !== undefined && sameDocs(refused.docs, docs)) {
+	if (refused !== undefined && sameState(refused.state, state)) {
 		throw refused.error
 	}
 
@@ -268,7 +269,7 @@ export async function writeDocx(host: DocxEditingHost, options: WriteDocxOptions
 		})
 
 		if (found === null) {
-			refusedStates.set(host, { docs, error })
+			refusedStates.set(host, { state, error })
 
 			throw error
 		}
@@ -307,7 +308,7 @@ export async function writeDocx(host: DocxEditingHost, options: WriteDocxOptions
 		} catch (retryError) {
 			// Refused even with what the search found taken back: this state is not searched again.
 			if (retryError instanceof DocxSaveError) {
-				refusedStates.set(host, { docs, error: retryError })
+				refusedStates.set(host, { state, error: retryError })
 			}
 
 			throw retryError

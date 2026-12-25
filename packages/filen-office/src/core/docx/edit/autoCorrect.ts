@@ -1,6 +1,6 @@
 import type { Node } from "prosemirror-model"
 import type { EditorState, Transaction } from "prosemirror-state"
-import { docxSchema } from "./schema"
+import { ZERO_WIDTH_ATOMS, docxSchema } from "./schema"
 
 // AutoCorrect as you type, as Word's (AutoCorrect and AutoFormat As You Type) and Writer's: when a word ends
 // (Space, Tab, a line break or Enter; punctuation typed after it is read with it), the replacement list ((c) → ©, teh → the), dashes
@@ -15,6 +15,8 @@ export interface AutoCorrectOptions {
 	readonly replace: boolean
 	// The first letter of a sentence, and TWo INitial CApitals.
 	readonly capitalize: boolean
+	// Whether an ordinal's suffix is raised: direct formatting, which document protection may forbid.
+	readonly superscript: boolean
 	// Straight quotes typed become curly ones: an apostrophe the replacement list adds is curly too.
 	readonly quotes: boolean
 }
@@ -239,26 +241,24 @@ function textBefore(paragraph: Node, paragraphStart: number, end: number): TextB
 		} else if (child.type === nodes.break) {
 			chars.push("\n")
 			positions.push(pos)
-		} else if (child.type !== nodes.marker && child.type !== nodes.proof_err) {
+		} else if (!ZERO_WIDTH_ATOMS.has(child.type)) {
 			chars.push(OBJECT)
 			positions.push(pos)
 		}
 	}
 
-	// It reaches the paragraph's start when nothing but range markers and proofing marks is left before it.
+	// It reaches the paragraph's start when nothing but zero-width marks is left before it.
 	let start = chars.length < keep
 
 	for (; k >= 0 && start; k--) {
-		const child = paragraph.child(k)
-
-		start = child.type === nodes.marker || child.type === nodes.proof_err
+		start = ZERO_WIDTH_ATOMS.has(paragraph.child(k).type)
 	}
 
 	return { text: chars.reverse().join(""), positions: positions.reverse(), start }
 }
 
 // The span [from, to) of the text's characters (indices), as document positions; undefined when a skipped node
-// (a range marker) lies inside it, which a replacement would remove.
+// (a zero-width mark) lies inside it, which a replacement would remove.
 function span(before: TextBefore, from: number, to: number): { readonly from: number; readonly to: number } | undefined {
 	const first = before.positions[from]
 	const last = before.positions[to - 1]
@@ -424,7 +424,7 @@ export function autoCorrect(
 		if (entry !== undefined) corrected = entry
 		else if (dashed !== null) corrected = `${dashed[1]}—${dashed[2]}`
 
-		const ordinal = entry === undefined && isEnglish(language) ? ORDINAL.exec(word) : null
+		const ordinal = options.superscript && entry === undefined && isEnglish(language) ? ORDINAL.exec(word) : null
 
 		if (ordinal !== null && ordinalSuffix(Number(ordinal[1])) === ordinal[2]) {
 			const suffix = span(before, to - 2, to)

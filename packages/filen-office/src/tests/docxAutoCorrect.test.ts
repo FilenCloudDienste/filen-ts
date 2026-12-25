@@ -264,6 +264,46 @@ describe("docx AutoCorrect as you type", () => {
 		expect(await textOf(" so teh ", undefined, p(long))).toBe(`${long} So the `)
 	})
 
+	it("reads past Word's rendered page break as past other marks without text", async () => {
+		const leading = [
+			"",
+			'<w:proofErr w:type="spellStart"/>',
+			'<w:bookmarkStart w:id="0" w:name="b"/><w:bookmarkEnd w:id="0"/>',
+			"<w:r><w:lastRenderedPageBreak/></w:r>"
+		]
+
+		for (const mark of leading) {
+			expect(await textOf("there ", undefined, `<w:p>${mark}</w:p>`), mark).toBe("There ")
+			expect(await textOf("there ", undefined, `<w:p><w:r><w:t xml:space="preserve">It ended. </w:t></w:r>${mark}</w:p>`), mark).toBe(
+				"It ended. There "
+			)
+		}
+
+		// A word the break lies in is left as it is: replacing it would remove the break.
+		const split = "<w:p><w:r><w:t>so t</w:t></w:r><w:r><w:lastRenderedPageBreak/><w:t>eh</w:t></w:r></w:p>"
+
+		expect(await textOf(" ", undefined, split)).toBe("so teh ")
+	})
+
+	it("corrects text but raises no ordinal where the document's protection allows only styles", async () => {
+		const settings = '<w:documentProtection w:formatting="1" w:enforcement="1"/>'
+		const open = async (body: string): Promise<DocxEditorSession> => {
+			const session = await sessionOf({ body, settings })
+
+			select(session, session.state.doc.child(0).nodeSize - 1)
+
+			return session
+		}
+		const session = await open(p(""))
+
+		type(session, "On teh 1st ")
+		expect(alignments(session.state.doc.child(0))).toEqual([["On the 1st ", undefined]])
+
+		// The word Enter ends.
+		expect((await open(p("The 1st"))).autoCorrection(8)).toBeNull()
+		expect((await sessionOf({ body: p("The 1st") })).autoCorrection(8)).not.toBeNull()
+	})
+
 	it("does nothing with every switch off", async () => {
 		expect(await textOf("so teh (c) 1st 1/2 a--b THe ", OFF)).toBe("so teh (c) 1st 1/2 a--b THe ")
 		expect(await textOf("so teh (c) THe ", { ...OFF, replace: true })).toBe("so the © THe ")

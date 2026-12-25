@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { buildDocxModel, openDocxPackage } from "@filen/office/core/docx"
 import { TextSelection } from "prosemirror-state"
-import { DocxEditorSession, openDocxEditContext } from "@filen/office/core/docx/edit"
+import { DocxEditorSession, openDocxEditContext, setDocumentProtection } from "@filen/office/core/docx/edit"
 import type { DocxPrepareOptions, DocxSaveInput } from "@filen/office/core/docx/write"
 import type { DocxEditingHost } from "@filen/office/dom/docx/editing"
 import { inThreadDocxZipper } from "@filen/office/dom/docx/save"
@@ -295,6 +295,46 @@ describe("writeDocx", () => {
 		editParagraphs(session, ["!"])
 		await expect(writeDocx(host)).rejects.toBeInstanceOf(DocxSaveError)
 		expect(writer.runs).toBeGreaterThan(runs)
+	})
+
+	it("leaves protection started while the file was stored unsaved, and the next save writes it", async () => {
+		const { session, host } = await openSession(BYTES)
+
+		editParagraphs(session, [" KEPT"])
+
+		const written = await writeDocx(host)
+
+		setDocumentProtection(session.context, [session], { edit: "comments", formatting: false })
+		written.commit()
+		expect(session.snapshot().dirty).toBe(true)
+
+		const again = await writeDocx(host)
+
+		again.commit()
+		expect(session.snapshot().dirty).toBe(false)
+
+		const saved = await openSession(again.bytes)
+
+		expect(saved.session.context.model.package.facts.documentProtection).toMatchObject({ edit: "comments", enforced: true })
+	})
+
+	it("tries a refused document again once its protection changed", async () => {
+		const { session, host } = await openSession(BYTES)
+
+		editParagraphs(session, [" KEPT"])
+		writer.always = true
+		await expect(writeDocx(host)).rejects.toBeInstanceOf(DocxSaveError)
+
+		const runs = writer.runs
+
+		await expect(writeDocx(host)).rejects.toBeInstanceOf(DocxSaveError)
+		expect(writer.runs).toBe(runs)
+
+		setDocumentProtection(session.context, [session], { edit: "comments", formatting: false })
+		writer.always = false
+		writer.runs = 0
+
+		expect((await writeDocx(host)).bytes.length).toBeGreaterThan(0)
 	})
 
 	it("refuses with the writer's error when nothing helps, leaving the document as it was", async () => {

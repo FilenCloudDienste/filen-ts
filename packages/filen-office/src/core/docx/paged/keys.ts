@@ -4,7 +4,8 @@ import { canJoin } from "prosemirror-transform"
 import { RUN_FORMATTING, docxSchema } from "../edit/index"
 import { AttrChanges } from "../edit/attrs"
 import { caretMarks, type FormatResolver } from "../edit/formats"
-import { NO_SOURCE, type IndentAttrs } from "../edit/schema"
+import { NO_SOURCE, ZERO_WIDTH_ATOMS, type IndentAttrs } from "../edit/schema"
+import { PARAGRAPH_ATTRS, sameValue } from "../review/track"
 import { revisionHidden, type RevisionView } from "../model/kinds"
 
 // The rebindable shortcuts and their matcher live with the command table (no engine), for a host's keymap.
@@ -18,7 +19,8 @@ export * from "../edit/keys"
 
 // Enter, as Word's: in an empty list item the item leaves the list (numbering off) instead. At the paragraph's
 // end the new paragraph takes its style's following style (w:next), and text typed there the caret's run
-// formatting (the paragraph mark's, §17.3.1.29): never a link, revision or content control around the caret.
+// formatting (the paragraph mark's, §17.3.1.29): never a link, revision or content control around the caret. In an
+// OpenDocument text a page break is the paragraph's own setting, not a character: the new paragraph starts no page.
 export function splitParagraph(state: EditorState, formats: FormatResolver): Transaction | null {
 	if (state.selection instanceof NodeSelection || state.selection instanceof AllSelection) return null
 
@@ -43,20 +45,28 @@ export function splitParagraph(state: EditorState, formats: FormatResolver): Tra
 	const marks = atEnd ? (empty ? caretMarks(state, formats) : $from.marks()).filter(mark => RUN_FORMATTING.has(mark.type)) : null
 	const next = atEnd ? formats.nextStyle(paragraph) : undefined
 
-	tr.split($from.pos, 1, next === undefined ? undefined : [{ type: paragraph.type, attrs: { ...paragraph.attrs, styleId: next } }])
+	const changed = {
+		...(next === undefined ? {} : { styleId: next }),
+		...(formats.context.format === "odt" && paragraph.attrs["pageBreakBefore"] === true ? { pageBreakBefore: null } : {})
+	}
+
+	tr.split(
+		$from.pos,
+		1,
+		Object.keys(changed).length === 0 ? undefined : [{ type: paragraph.type, attrs: { ...paragraph.attrs, ...changed } }]
+	)
 
 	return (marks === null ? tr : tr.setStoredMarks(marks)).scrollIntoView()
 }
 
-// Whether `paragraph` holds nothing but zero-width range markers and proofing marks between offsets `from`
-// and `to`.
+// Whether `paragraph` holds nothing but zero-width marks between offsets `from` and `to`.
 function holdsNoContent(paragraph: Node, from: number, to: number): boolean {
 	let pos = 0
 
 	for (let k = 0; k < paragraph.childCount && pos < to; k++) {
 		const child = paragraph.child(k)
 
-		if (pos + child.nodeSize > from && child.type !== docxSchema.nodes.marker && child.type !== docxSchema.nodes.proof_err) return false
+		if (pos + child.nodeSize > from && !ZERO_WIDTH_ATOMS.has(child.type)) return false
 
 		pos += child.nodeSize
 	}
@@ -161,17 +171,15 @@ export function joinBackward(state: EditorState, formats?: FormatResolver): Tran
 
 	if (!empty || !paragraph.isTextblock) return null
 
-	if (
-		formats !== undefined &&
-		paragraph.type === docxSchema.nodes.paragraph &&
-		holdsNoContent(paragraph, 0, $from.parentOffset) &&
-		formats.listOf(paragraph) !== undefined
-	) {
+	const list = formats !== undefined && paragraph.type === docxSchema.nodes.paragraph ? formats.listOf(paragraph) : undefined
+
+	if (formats !== undefined && list !== undefined && holdsNoContent(paragraph, 0, $from.parentOffset)) {
 		const indent = formats.paragraph(paragraph).props.indent
-		const { end, endChars } = (paragraph.attrs["indent"] as IndentAttrs | null) ?? {}
-		// The text start the number's hanging indent gave it, as the paragraph's own indent.
+		const { start, end, endChars } = (paragraph.attrs["indent"] as IndentAttrs | null) ?? {}
+		// The text start the number's hanging indent gave it, as the paragraph's own indent (the styles do not know the
+		// levels of a list made here).
 		const kept: IndentAttrs = {
-			start: indent.start,
+			start: start === undefined && list.numId < 0 ? formats.levelIndent(paragraph, list.numId, list.ilvl).start : indent.start,
 			...(indent.startChars === undefined ? {} : { startChars: indent.startChars }),
 			...(end === undefined ? {} : { end }),
 			...(endChars === undefined ? {} : { endChars }),
@@ -202,10 +210,10 @@ export function joinBackward(state: EditorState, formats?: FormatResolver): Tran
 		return false
 	}
 
-	return joinAt(state, before)
+	return joinAt(state, before, formats)
 }
 
-export function joinForward(state: EditorState): Transaction | null | false {
+export function joinForward(state: EditorState, formats?: FormatResolver): Transaction | null | false {
 	const { $from, empty } = state.selection
 
 	if (!empty || !$from.parent.isTextblock || $from.parentOffset < $from.parent.content.size) return null
@@ -219,13 +227,15 @@ export function joinForward(state: EditorState): Transaction | null | false {
 		return false
 	}
 
-	return joinAt(state, after)
+	return joinAt(state, after, formats)
 }
 
 // Joins the paragraphs around `pos` into the first one. An empty first paragraph above one with content goes
 // instead, so the next one keeps its style, list and alignment, as in Word (the session's invariants move the
-// range markers before it to the next one); not one that ends a section, whose break would go with it.
-function joinAt(state: EditorState, pos: number): Transaction | false {
+// range markers before it to the next one); not one that ends a section, whose break would go with it. In an
+// OpenDocument text the page break before it, no formatting of its own there, goes to the next one, as LibreOffice's;
+// while changes are tracked, when the deletion is accepted (review/accept.ts, recordPageBreak).
+function joinAt(state: EditorState, pos: number, formats: FormatResolver | undefined): Transaction | false {
 	if (!canJoin(state.doc, pos)) return false
 
 	const tr = state.tr
@@ -241,9 +251,17 @@ function joinAt(state: EditorState, pos: number): Transaction | false {
 	)
 		return tr.join(pos).scrollIntoView()
 
+	const breaks = formats?.context.format === "odt" && first.attrs["pageBreakBefore"] === true
+
+	// Nothing but the break tells them apart (Enter at the paragraph's start): the first one it is, no property changed.
+	if (breaks && PARAGRAPH_ATTRS.every(name => name === "pageBreakBefore" || sameValue(first.attrs[name], next.attrs[name])))
+		return tr.join(pos).scrollIntoView()
+
 	const from = pos - first.nodeSize
 
 	tr.delete(from, pos)
+
+	if (breaks && !formats.context.review.tracking) tr.setNodeAttribute(from, "pageBreakBefore", true)
 
 	return tr.setSelection(TextSelection.create(tr.doc, from + 1)).scrollIntoView()
 }
