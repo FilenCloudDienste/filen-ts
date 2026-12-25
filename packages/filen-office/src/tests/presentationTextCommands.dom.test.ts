@@ -468,4 +468,16 @@ describe("presentation text commands", () => {
 		])
 		expect(JSON.stringify(result)).not.toContain("alert")
 	})
+
+	it("pastes the lines of white-space: pre-wrap content as paragraphs, and WebKit's converted spaces as spaces", () => {
+		const safe = safeClipboardHtml(
+			'<span style="white-space:pre-wrap">line one\nline  two\n\n</span><b>x<span class="Apple-converted-space">\u00a0</span></b>y'
+		)
+		const parsed = new DOMParser().parseFromString(`<body>${safe}</body>`, "text/html")
+		const slice = pastedSlice(parsed.body as unknown as PastedElement, { sz: 2000 }, null)
+		const lines: string[] = []
+
+		slice.content.forEach(node => lines.push(node.textContent))
+		expect(lines).toEqual(["line one", "line  two", "", "x y"])
+	})
 })

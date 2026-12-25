@@ -208,6 +208,254 @@ describe("EditSink clipboard commands", () => {
 		)
 	})
 
+	it("keeps the spaces and lines of white-space: pre-wrap, inherited and reset by element", () => {
+		expect(safeClipboardHtml('<div style="white-space:pre-wrap">line one\nline  two\n\nline\tthree</div>')).toBe(
+			"<p>line one</p><p data-fo-space>line  two</p><p></p><p>line<span data-fo-tab></span>three</p>"
+		)
+		// What browsers write: the style on an inline element.
+		expect(safeClipboardHtml('<p><span style="color: red; white-space: pre-wrap;">  a <b>b </b></span></p>\n<p>c   d</p>')).toBe(
+			"<p data-fo-space>  a <b>b </b></p><p>c   d</p>"
+		)
+		expect(safeClipboardHtml('<span style="white-space-collapse: preserve; text-wrap: nowrap">a  b</span>')).toBe(
+			"<p data-fo-space>a  b</p>"
+		)
+		expect(safeClipboardHtml('<span style="white-space: preserve nowrap">a\nb</span>')).toBe("<p>a</p><p>b</p>")
+		expect(safeClipboardHtml('<div style="white-space:break-spaces"><p style="white-space:normal">a  b\nc</p></div>')).toBe(
+			"<p>a  b\nc</p>"
+		)
+		expect(safeClipboardHtml('<div style="white-space:pre-wrap"><p style="white-space:nowrap">a\nb</p></div>')).toBe("<p>a\nb</p>")
+		expect(safeClipboardHtml('<pre style="white-space:pre-wrap">a  b\nc</pre>')).toBe("<pre>a  b</pre><pre>c</pre>")
+		expect(safeClipboardHtml('<pre style="white-space:normal">a  b\nc</pre>')).toBe("<p>a  b\nc</p>")
+	})
+
+	it("keeps the lines of white-space: pre-line, not its spaces", () => {
+		expect(safeClipboardHtml('<div style="white-space:pre-line">a  b\n  c\n\nd</div>')).toBe("<p>a  b</p><p>  c</p><p></p><p>d</p>")
+	})
+
+	it("makes no paragraph of white space between the blocks of a white-space: pre-wrap container", () => {
+		expect(safeClipboardHtml('<div style="white-space:pre-wrap">\n  <p>a</p>\n  <!-- c -->\n<p>b</p>\n</div>')).toBe("<p>a</p><p>b</p>")
+		expect(safeClipboardHtml('<div style="white-space:pre-wrap"><b>a</b>\n<i>b\n</i>\n<b>c</b></div>')).toBe(
+			"<p><b>a</b></p><p><i>b</i></p><p></p><p><b>c</b></p>"
+		)
+	})
+
+	it("collapses the ordinary white space beside kept spaces in one paragraph", () => {
+		expect(safeClipboardHtml('<p>\n  a\n  b <span style="white-space:pre">c  d</span>\n  <i> e\n</i>\n</p>')).toBe(
+			"<p data-fo-space>a b c  d <i>e</i></p>"
+		)
+	})
+
+	it("collapses the source indentation beside a paragraph another editor's copy left its mark on", () => {
+		const copied = '<p data-pm-slice="1 1 []">a  b </p>'
+
+		expect(safeClipboardHtml(`<h2>\n        Title\n      </h2>${copied}`)).toBe("<p>Title</p><p data-fo-space>a  b </p>")
+		expect(safeClipboardHtml(`${copied}<p>\n  one\n  <b>two\n  </b>\n  three<br>\n  four\n</p>`)).toBe(
+			"<p data-fo-space>a  b </p><p>one <b>two </b>three<br>four</p>"
+		)
+		expect(safeClipboardHtml(`${copied}<p>one<i>\n  two</i></p>`)).toBe("<p data-fo-space>a  b </p><p>one<i> two</i></p>")
+	})
+
+	it("collapses white-space: normal content of a pre element", () => {
+		expect(safeClipboardHtml('<pre>a\n<span style="white-space:normal">x\n  y</span></pre>')).toBe("<pre>a</pre><pre>x y</pre>")
+		expect(
+			safeClipboardHtml('<pre>a  <span style="white-space:normal">\n x\n </span>\n<b style="white-space:normal"> y </b></pre>')
+		).toBe("<pre>a   x</pre><pre><b>y</b></pre>")
+	})
+
+	it("keeps the spaces of a pre element in a table pasted as text, whatever its other cells hold", () => {
+		const cells = (other: string): string => `<table><tr><td><pre>a  b</pre></td><td>${other}</td></tr></table>`
+
+		expect(safeClipboardHtml(cells('<span style="white-space:pre-wrap">x  y</span>'))).toBe(
+			"<p data-fo-space>a  b<span data-fo-tab></span>x  y</p>"
+		)
+		expect(safeClipboardHtml(cells("\n x\n  y "))).toBe("<p data-fo-space>a  b<span data-fo-tab></span>x y</p>")
+	})
+
+	it("keeps headings, list items and table cells of white-space: pre-wrap content", () => {
+		const rich = { direct: true, links: true, headings: true, lists: true, tables: true }
+
+		expect(
+			safeClipboardHtml(
+				'<div style="white-space:pre-wrap"><h2>a  b</h2><ul><li>c  d</li></ul><table><tr><td>e  f\ng</td></tr></table></div>',
+				rich
+			)
+		).toBe(
+			'<p data-fo-space data-fo-h="2">a  b</p><p data-fo-space data-fo-list="bullet" data-fo-level="0" data-fo-group="l1">c  d</p>' +
+				'<table data-fo-cols="1"><tr><td><p data-fo-space>e  f</p><p>g</p></td></tr></table>'
+		)
+		expect(
+			safeClipboardHtml(
+				'<table><tr style="white-space:pre-wrap"><td>e  f\ng</td><td style="white-space:normal">\n h\n </td></tr></table>'
+			)
+		).toBe("<p data-fo-space>e  f<br>g<span data-fo-tab></span>h</p>")
+	})
+
+	it("reads the no-break spaces WebKit writes for ordinary ones as spaces, others as they are", () => {
+		const space = '<span class="Apple-converted-space">\u00a0</span>'
+
+		expect(safeClipboardHtml(`<span>See the${space}</span><a href="https://e.com">guide</a><u>${space}for</u> 10&nbsp;km`)).toBe(
+			"<p>See the guide<u> </u><u>for</u> 10\u00a0km</p>"
+		)
+		expect(safeClipboardHtml('a<span class="Apple-converted-space">\u00a0\u00a0</span>b')).toBe("<p>a\u00a0\u00a0b</p>")
+		expect(safeClipboardHtml(`<p>${space}</p><p>a</p>`)).toBe("<p></p><p>a</p>")
+	})
+
+	it("pastes its own copy into another document with its spaces, tabs and lines", async () => {
+		const source = await pagedEditor(
+			buildDocx({
+				body:
+					p("One.  Two   three") +
+					p("    indented code") +
+					'<w:p><w:r><w:t>a</w:t><w:tab/><w:t xml:space="preserve">b </w:t></w:r></w:p>' +
+					p("end")
+			})
+		)
+		const sink = new EditSink(source.editor, host, { label: "Document", caretClientRect: () => undefined })
+
+		sink.selectAll()
+
+		const html = sink.clipboardContent()?.html ?? ""
+
+		sink.destroy()
+
+		// Copies by drag hold ProseMirror's mark alone.
+		for (const copied of [
+			html,
+			html.replace(/ data-fo-copy="[^"]*"/, ""),
+			`<html>\n<body>\n<!--StartFragment-->${html}<!--EndFragment-->\n</body></html>`
+		]) {
+			const { editor } = await pagedEditor(DOC)
+			const other = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+
+			select(other, paragraphStart(editor, 1), paragraphStart(editor, 1))
+			expect(other.paste({ html: copied })).toBe(true)
+			expect(paragraphs(editor)).toEqual([
+				"Alpha beta gamma",
+				"One.  Two   three",
+				"    indented code",
+				"a\tb ",
+				"endSecond paragraph"
+			])
+			other.destroy()
+			editor.dispose()
+		}
+
+		source.editor.dispose()
+	})
+
+	it("copies text whose underline is turned off without one", async () => {
+		const run = (style: string, text: string): string => `<w:r><w:rPr><w:u w:val="${style}"/></w:rPr><w:t>${text}</w:t></w:r>`
+		const { editor } = await pagedEditor(buildDocx({ body: `<w:p>${run("none", "off")}${run("single", "on")}</w:p>` }))
+		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+
+		sink.selectAll()
+
+		const shown = document.createElement("div")
+
+		shown.innerHTML = sink.clipboardContent()?.html ?? ""
+		expect([...shown.querySelectorAll("u")].map(node => node.textContent)).toEqual(["on"])
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("gives the middle lines of pasted text the properties of the paragraph at the caret", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: p("OneTwo", '<w:pStyle w:val="Quote"/><w:pageBreakBefore/><w:ind w:left="720"/><w:jc w:val="center"/>') + p("Next")
+			})
+		)
+		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+
+		select(sink, 4, 4)
+		expect(sink.paste({ text: "1\n2\n3\n4", textOnly: true })).toBe(true)
+		expect(paragraphs(editor)).toEqual(["One1", "2", "3", "4Two", "Next"])
+
+		for (const index of [0, 1, 2, 3]) {
+			const { styleId, align, indent } = editor.state.doc.child(index).attrs
+
+			expect({ styleId, align, indent }).toEqual({
+				styleId: "Quote",
+				align: "center",
+				indent: editor.state.doc.child(0).attrs["indent"]
+			})
+		}
+
+		expect([0, 1, 2, 3].map(index => editor.state.doc.child(index).attrs["pageBreakBefore"])).toEqual([true, null, null, null])
+		sink.destroy()
+		editor.dispose()
+	})
+
+	it("keeps a page break before a paragraph only before its first part when a paste splits it", async () => {
+		const breaks = (editor: PagedEditor): [string, unknown][] => {
+			const out: [string, unknown][] = []
+
+			editor.state.doc.forEach(node => out.push([node.textContent, node.attrs["pageBreakBefore"] ?? null]))
+
+			return out
+		}
+		const paste = async (from: number, to: number, content: { text?: string; html?: string }, tracked = false, value = "") => {
+			const { editor, context } = await pagedEditor(
+				buildDocx({ body: p("OneTwo", `<w:pageBreakBefore${value}/>`) + p("Next", "<w:pageBreakBefore/>") })
+			)
+			const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+
+			context.identity.author = "T"
+			context.review.tracking = tracked
+			select(sink, from, to)
+			expect(sink.paste(content)).toBe(true)
+
+			const out = breaks(editor)
+
+			sink.destroy()
+			editor.dispose()
+
+			return out
+		}
+		const lines = { html: "<p>1</p><p>2</p>" }
+		const next = ["Next", true]
+
+		expect(await paste(4, 4, lines)).toEqual([["One1", true], ["2Two", null], next])
+		expect(await paste(4, 4, lines, true)).toEqual([["One1", true], ["2Two", null], next])
+		expect(await paste(1, 1, lines)).toEqual([["1", true], ["2OneTwo", null], next])
+		expect(await paste(4, 4, { html: "<h1>1</h1><h1>2</h1>" })).toEqual([["One1", true], ["2", null], ["Two", null], next])
+		expect(await paste(4, 4, { html: "<p>1</p><table><tr><td>A</td></tr></table>" })).toEqual([
+			["One1", true],
+			["A", null],
+			["Two", null],
+			next
+		])
+		// The text after the selection is of another paragraph, or the paste stands whole before it: its break stays.
+		expect(await paste(4, 10, lines)).toEqual([
+			["One1", true],
+			["2ext", true]
+		])
+		expect(await paste(1, 1, { html: "<h1>1</h1><h1>2</h1>" })).toEqual([["1", null], ["2", null], ["OneTwo", true], next])
+		// One turned off stays off, whatever the style says.
+		expect(await paste(4, 4, { text: "1\n2\n3" }, false, ' w:val="0"')).toEqual([["One1", false], ["2", false], ["3Two", false], next])
+	})
+
+	it("pastes lines into a range open to edits that ends in a paragraph with a page break before it", async () => {
+		for (const content of [{ html: "<p>1</p><p>2</p>" }, { text: "1\n2" }]) {
+			const { editor } = await pagedEditor(
+				buildDocx({
+					body: '<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:permStart w:id="1" w:edGrp="everyone"/><w:r><w:t>OneTwo</w:t></w:r><w:permEnd w:id="1"/></w:p>',
+					settings: '<w:documentProtection w:edit="readOnly" w:enforcement="1"/>'
+				})
+			)
+			const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+			let caret = 0
+
+			editor.state.doc.descendants((node, pos) => {
+				if (node.isText) caret = pos + 3
+			})
+			select(sink, caret, caret)
+			expect(sink.paste(content)).toBe(true)
+			expect(paragraphs(editor)).toEqual(["One1", "2Two"])
+			sink.destroy()
+			editor.dispose()
+		}
+	})
+
 	// A paste opens into the paragraph at the caret: its last paragraph ends with the text after the caret.
 	it("pastes paragraphs around a table, the table as a table", async () => {
 		const { editor } = await pagedEditor(DOC)

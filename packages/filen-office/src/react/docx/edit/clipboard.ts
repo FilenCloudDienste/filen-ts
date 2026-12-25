@@ -10,7 +10,7 @@ import {
 	type ResolvedPos
 } from "prosemirror-model"
 import { TextSelection, type Transaction } from "prosemirror-state"
-import { docxSchema, type DocxEditorSession, type MarkerList } from "../../../core/docx/edit/index"
+import { docxSchema, editsLimited, type DocxEditorSession, type MarkerList } from "../../../core/docx/edit/index"
 import type { PagedEditor } from "../../../core/docx/paged/index"
 import { COMMENT_MOVE_META, freshSlice, freshSliceKeeping } from "../../../core/docx/edit/invariants/index"
 import { sourceCopies } from "../../../core/docx/edit/session"
@@ -184,7 +184,7 @@ export function clipboardSerializer(paragraphs?: CopiedParagraphs): DOMSerialize
 
 	markSpecs["bold"] = toggled("strong")
 	markSpecs["italic"] = toggled("em")
-	markSpecs["underline"] = () => ["u", 0]
+	markSpecs["underline"] = mark => (mark.attrs["style"] === "none" ? ["span", 0] : ["u", 0])
 	markSpecs["strike"] = toggled("s")
 	markSpecs["link"] = mark => {
 		const target = mark.attrs["target"]
@@ -300,6 +300,7 @@ export function clipboardParser(target?: () => PasteTarget | undefined): DOMPars
 				}
 			}
 		},
+		{ tag: `p[${PASTE_SPACES}]`, node: "paragraph", preserveWhitespace: true, getAttrs: dom => pastedParagraph(dom, target?.()) },
 		{ tag: "p", node: "paragraph", getAttrs: dom => pastedParagraph(dom, target?.()) },
 		// Spaces kept; safeClipboardHtml made each line a block of its own, so no newline reaches a text node.
 		{ tag: "pre", node: "paragraph", preserveWhitespace: true },
@@ -473,6 +474,18 @@ const PARAGRAPH_PROPERTIES = Object.keys(nodes.paragraph.spec.attrs ?? {}).filte
 	name => name !== "src" && name !== "before" && name !== "sectPr" && name !== "revision"
 )
 
+// The properties of `paragraph` for a paragraph made from it; `again`: one more than it, for which a page break
+// before it is not repeated.
+export function paragraphProperties(paragraph: Node, again: boolean): Record<string, unknown> {
+	const attrs: Record<string, unknown> = {}
+
+	for (const name of PARAGRAPH_PROPERTIES) attrs[name] = paragraph.attrs[name]
+
+	if (again && attrs["pageBreakBefore"] === true) attrs["pageBreakBefore"] = null
+
+	return attrs
+}
+
 // `slice` pasted at `$to`: a last paragraph that runs on into the text after the selection takes the properties of
 // the paragraph that text is in, whose paragraph mark ends it (as Word pastes paragraphs into a paragraph).
 function keepingTail(slice: Slice, $to: ResolvedPos): Slice {
@@ -526,6 +539,22 @@ function pasteEdges(slice: Slice, $from: ResolvedPos, $to: ResolvedPos): Slice {
 	const edged = openStart === slice.openStart && openEnd === slice.openEnd ? slice : new Slice(content, openStart, openEnd)
 
 	return lastKept && tailEmpty ? edged : keepingTail(edged, $to)
+}
+
+// `tr`, whose steps from `steps` on pasted over [$from, $to]: where that split one paragraph, a page break before it
+// stays before its first part only, not before the text after the paste too. `limited` (editsLimited): it stays before
+// both, as the change to the whole paragraph could reach past the range open to edits and have the paste refused.
+function breakingOnce(tr: Transaction, steps: number, $from: ResolvedPos, $to: ResolvedPos, limited: boolean): Transaction {
+	if (limited || $from.parent !== $to.parent || $from.parent.attrs["pageBreakBefore"] !== true) return tr
+
+	const mapping = tr.mapping.slice(steps)
+	const $head = tr.doc.resolve(mapping.map($from.pos, -1))
+	const $tail = tr.doc.resolve(mapping.map($to.pos, 1))
+	const breaks = ({ parent }: ResolvedPos): boolean => parent.type === nodes.paragraph && parent.attrs["pageBreakBefore"] === true
+
+	return breaks($head) && breaks($tail) && $head.start() !== $tail.start()
+		? tr.setNodeAttribute($tail.before(), "pageBreakBefore", null)
+		: tr
 }
 
 // Whether `pasted` (as pasteEdges makes it) replaces [$from, $to] by pasteOverParagraph: the selection is the whole
@@ -582,17 +611,17 @@ function keepingMark(slice: Slice, $to: ResolvedPos): Slice {
 
 	if (last === null || last.isTextblock || $to.parent.type !== nodes.paragraph) return slice
 
-	const attrs: Record<string, unknown> = {}
+	const mark = nodes.paragraph.create(paragraphProperties($to.parent, false))
 
-	for (const name of PARAGRAPH_PROPERTIES) attrs[name] = $to.parent.attrs[name]
-
-	return new Slice(closedEnd(slice.content, slice.openEnd).addToEnd(nodes.paragraph.create(attrs)), slice.openStart, 1)
+	return new Slice(closedEnd(slice.content, slice.openEnd).addToEnd(mark), slice.openStart, 1)
 }
 
 // `tr` pasting `slice` (from another program) over its selection, its first and last paragraphs as pasteEdges
 // makes them and the paragraph marks at the selection's ends kept as Word keeps them (pastingBlocks); null when
-// ProseMirror pastes it as it is.
-export function pasteTransaction(tr: Transaction, slice: Slice): Transaction | null {
+// ProseMirror pastes it as it is. `limited`: see breakingOnce.
+export function pasteTransaction(tr: Transaction, slice: Slice, limited: boolean): Transaction | null {
+	const steps = tr.steps.length
+	const start = tr.selection
 	const inner = unwrapped(slice)
 	const rest = pastingBlocks(tr, inner)
 
@@ -605,22 +634,30 @@ export function pasteTransaction(tr: Transaction, slice: Slice): Transaction | n
 
 	const single = pasted.openStart === 0 && pasted.openEnd === 0 && pasted.content.childCount === 1 ? pasted.content.firstChild : null
 
-	return pastesOverParagraph(pasted, $from, $to)
+	const done = pastesOverParagraph(pasted, $from, $to)
 		? pasteOverParagraph(tr, $from.before(), pasted)
 		: single === null
 			? tr.replaceSelection(pasted)
 			: tr.replaceSelectionWith(single, false)
+
+	return breakingOnce(done, steps, start.$from, start.$to, limited)
 }
 
 // `tr` pasting `slice` (this editor's copy, whole) over its selection, its last paragraph running on as
 // keepingTail makes it and the paragraph marks at the selection's ends kept (pastingBlocks).
-export function pasteCopyTransaction(tr: Transaction, slice: Slice): Transaction {
+export function pasteCopyTransaction(tr: Transaction, slice: Slice, limited: boolean): Transaction {
 	// What a selected atom copies: content of a line.
 	if (slice.content.firstChild?.isInline === true) return tr.replaceSelection(slice)
 
+	const steps = tr.steps.length
+	const { $from, $to } = tr.selection
 	const rest = pastingBlocks(tr, unwrapped(slice))
 
-	return rest === null ? tr : tr.replaceSelection(keepingMark(keepingTail(rest, tr.selection.$to), tr.selection.$to))
+	if (rest === null) return tr
+
+	tr.replaceSelection(keepingMark(keepingTail(rest, tr.selection.$to), tr.selection.$to))
+
+	return breakingOnce(tr, steps, $from, $to, limited)
 }
 
 // `slice` without the open nodes that hold all of it (the table, row and cell, or the content control, a selection
@@ -738,21 +775,24 @@ function linkFormatted(fragment: Fragment, format: (marks: readonly Mark[]) => r
 }
 
 // Pasted HTML is rebuilt from its text and formatting before ProseMirror reads it: a flat list of <p> (or <pre>)
-// blocks holding text, <br>, tabs, this editor's symbols (by code and font) and b/i/u/s only, without other
-// attributes; text is escaped. With `rich` (this editor's own paste), also what the parser reads as headings,
-// list items, alignment, links, colour, size and font, and tables (a row of cells each holding paragraphs, every
-// row as wide as the table, a cell spanning rows as the merge Word writes), each as this editor's own attribute
-// of a validated value. Content that is not text is dropped (scripts, styles, embedded and replaced content).
-// Otherwise a table becomes a paragraph per row, its cells separated by tabs and a cell's paragraphs by line
-// breaks, as Word pastes a table as text (and as a copy's plain text has it); so does a table inside a table's
-// cell. Nesting is resolved here, never by the HTML parser or ProseMirror's clipboard reader, which would treat a
-// leading cell as a table fragment and drop the rest. The source is parsed by DOMParser, which never runs scripts
-// or loads anything, so what ProseMirror parses next references nothing; ProseMirror's own slice data
-// (data-pm-slice) goes too.
+// blocks holding text, <br>, tabs, this editor's symbols (by code and font) and b/i/u/s only, with no other
+// attribute than the mark of a paragraph whose white space shows as it is; text is escaped. With `rich` (this
+// editor's own paste), also what the parser reads as headings, list items, alignment, links, colour, size and font,
+// and tables (a row of cells each holding paragraphs, every row as wide as the table, a cell spanning rows as the
+// merge Word writes), each as this editor's own attribute of a validated value. Content that is not text is dropped
+// (scripts, styles, embedded and replaced content). Otherwise a table becomes a paragraph per row, its cells
+// separated by tabs and a cell's paragraphs by line breaks, as Word pastes a table as text (and as a copy's plain
+// text has it); so does a table inside a table's cell. Nesting is resolved here, never by the HTML parser or
+// ProseMirror's clipboard reader, which would treat a leading cell as a table fragment and drop the rest. The source
+// is parsed by DOMParser, which never runs scripts or loads anything, so what ProseMirror parses next references
+// nothing; ProseMirror's own slice data (data-pm-slice) goes too.
 const PASTE_TAB = "data-fo-tab"
+const TAB_OPEN = `<span ${PASTE_TAB}>`
+const TAB_HTML = `${TAB_OPEN}</span>`
 // A symbol of this editor's copy: its code (decimal) and font, kept so it pastes back as the symbol.
 const PASTE_SYMBOL = "data-fo-sym"
 const PASTE_SYMBOL_FONT = "data-fo-sym-font"
+const SYMBOL_OPEN = `<span ${PASTE_SYMBOL}=`
 // A link's target (a URI of a scheme a link may have).
 const PASTE_LINK = "data-fo-link"
 // Text colour (RRGGBB), size (half-points) and font name.
@@ -766,6 +806,8 @@ const PASTE_LIST = "data-fo-list"
 const PASTE_LEVEL = "data-fo-level"
 const PASTE_GROUP = "data-fo-group"
 const PASTE_ALIGN = "data-fo-align"
+// A paragraph whose text holds white space that shows as it is (kept spaces at its ends or in a row).
+const PASTE_SPACES = "data-fo-space"
 // A table's column count, a cell's column span and vertical merge.
 const PASTE_COLS = "data-fo-cols"
 const PASTE_SPAN = "data-fo-span"
@@ -863,8 +905,10 @@ const MSO_TABS = /mso-tab-count\s*:\s*(\d+)/i
 // number as text (`<span style='mso-list:Ignore'>`).
 const MSO_LIST = /mso-list\s*:\s*l(\d+)\s+level(\d+)(?:\s+lfo(\d+))?/i
 const MSO_LIST_IGNORE = /mso-list\s*:\s*ignore/i
-// A list number as text ("1.", "a)", "(iv)").
-const NUMBER_TEXT = /^\s*\(?[0-9A-Za-z]{1,6}[.)]\s*$/
+// A list number as text ("1.", "a)", "(iv)", "1.1", "1.a.", "1"). A letter alone is a bullet's glyph ("o").
+const NUMBER_TEXT = /^\s*(?:[0-9]{1,6}|\(?[0-9A-Za-z]{1,6}(?:(?:\.[0-9A-Za-z]{1,6})+[.)]?|[.)]))\s*$/
+// The space WebKit writes as a no-break one where it copies text.
+const CONVERTED_SPACE = /(?:^|\s)Apple-converted-space(?:\s|$)/
 const MARK_TAGS = ["b", "i", "u", "s"] as const
 const HEADING_TAG = /^h([1-6])$/
 // Generic CSS font families and system keywords: no font name.
@@ -889,7 +933,7 @@ const GENERIC_FONTS: ReadonlySet<string> = new Set([
 ])
 
 interface ParsedHtml {
-	readonly body: ParsedNode | null
+	readonly body: (ParsedNode & { querySelector(selectors: string): unknown }) | null
 }
 
 interface ParsedNode {
@@ -1066,6 +1110,97 @@ function pasteMarks(node: ParsedNode, tag: string, marks: PasteMarks, rich: Rich
 		: { bold, italic, underline, strike, color, size, font, link }
 }
 
+// What of the white space of text shows (CSS white-space): its spaces and tabs, its line feeds.
+interface PasteSpace {
+	readonly spaces: boolean
+	readonly lines: boolean
+}
+
+const COLLAPSED: PasteSpace = { spaces: false, lines: false }
+const PRESERVED: PasteSpace = { spaces: true, lines: true }
+const LINES_ONLY: PasteSpace = { spaces: false, lines: true }
+// This editor's own copy: its text as it is, a line feed no line.
+const SPACES_ONLY: PasteSpace = { spaces: true, lines: false }
+// White space kept text may hold line feeds in: those are the layout of the source, one collapsed space.
+const SPACE_RUN = /[ \t\r\n]{2,}|[\r\n]/g
+const WHITE_SPACE = /(?:^|;)\s*white-space(?:-collapse)?\s*:([^;]*)/gi
+const PRESERVING: ReadonlyMap<string, PasteSpace> = new Map([
+	["pre", PRESERVED],
+	["pre-wrap", PRESERVED],
+	["break-spaces", PRESERVED],
+	["preserve", PRESERVED],
+	["pre-line", LINES_ONLY],
+	["preserve-breaks", LINES_ONLY],
+	["preserve-spaces", SPACES_ONLY]
+])
+const COLLAPSING: ReadonlySet<string> = new Set(["normal", "nowrap", "collapse", "initial"])
+
+// The white space of an element's content in content of white space `inherited`. Read from the style's text:
+// browsers do not all give both properties, and copies hold either.
+function pasteSpace(node: ParsedNode, tag: string, inherited: PasteSpace): PasteSpace {
+	const style = node.getAttribute?.("style") ?? ""
+	let space = tag === "pre" ? PRESERVED : inherited
+
+	if (!/white-space/i.test(style)) return space
+
+	for (const match of style.matchAll(WHITE_SPACE)) {
+		const words = (match[1] ?? "").toLowerCase().split(/[\s!]+/)
+		const preserving = words.find(word => PRESERVING.has(word))
+
+		if (preserving !== undefined) space = PRESERVING.get(preserving) ?? space
+		else if (words.some(word => COLLAPSING.has(word))) space = COLLAPSED
+	}
+
+	return space
+}
+
+// Whether the node before or after child `at` of `children` (comments and dropped elements apart) is a block.
+function besideBlock(children: ArrayLike<ParsedNode>, at: number): boolean {
+	for (const step of [-1, 1]) {
+		let k = at + step
+		let node = children[k]
+
+		while (node !== undefined && (node.nodeType === 8 || PASTE_DROPPED.has(node.localName ?? ""))) node = children[(k += step)]
+
+		if (PASTE_BLOCKS.has(node?.localName ?? "")) return true
+	}
+
+	return false
+}
+
+// Rebuilt inline HTML with its white space collapsed as it shows, `after`: following such white space or a line's
+// start; `open`: whether what follows it does.
+function collapsed(inline: string, after: boolean): { readonly inline: string; readonly open: boolean } {
+	let open = after
+	const out = inline.replace(/<[^>]*>|[ \t\r\n\f]+|[^< \t\r\n\f]+/g, part => {
+		if (part.startsWith("<")) {
+			if (part === "<br>") open = true
+			else if (part === TAB_OPEN || part.startsWith(SYMBOL_OPEN)) open = false
+
+			return part
+		}
+
+		const space = /^[ \t\r\n\f]/.test(part)
+		const kept = space && open ? "" : space ? " " : part
+
+		open = space
+
+		return kept
+	})
+
+	return { inline: out, open }
+}
+
+// Without the collapsed space rebuilt inline HTML ends with.
+function withoutEndSpace(inline: string): string {
+	return inline.replace(/ ((?:<\/\w+>)*)$/, "$1")
+}
+
+// Whether kept white space in rebuilt inline HTML would collapse: at its ends, after a line break or in a row.
+function needsSpaces(inline: string): boolean {
+	return /^ | $| {2}|<br> /.test(inline.replace(/<(?!br>)[^>]*>/g, ""))
+}
+
 function escaped(value: string): string {
 	return value.replace(/[&<>"]/g, c => ESCAPED[c] ?? c)
 }
@@ -1114,9 +1249,17 @@ interface PasteParagraph {
 	readonly kind: "paragraph"
 	readonly inline: string
 	readonly pre: boolean
+	// Its white space shows as it is (the paragraph's own was collapsed where it does not).
+	readonly spaces: boolean
 	readonly heading: number | undefined
 	readonly align: string | undefined
 	readonly item: PasteItem | undefined
+}
+
+interface PasteRow {
+	readonly row: ParsedNode
+	readonly marks: PasteMarks
+	readonly space: PasteSpace
 }
 
 interface PasteCell {
@@ -1192,11 +1335,17 @@ interface PasteIds {
 // Collects the paragraphs of a piece of HTML: inline content accumulates until a block boundary.
 class PasteBlocks {
 	readonly blocks: PasteBlock[] = []
+	// The preserving <pre> elements the content is in, and its white space.
 	pre = 0
+	space: PasteSpace = COLLAPSED
 	align: string | undefined = undefined
 	private inline = ""
 	// The inline content holds more than collapsible white space.
 	private content = false
+	// It holds text whose spaces are kept (its other white space is then collapsed here, not by the parser, as in a
+	// <pre>), and whether collapsible white space following it would go.
+	private kept = false
+	private open = true
 	private readonly rich: RichPaste | undefined
 	// What the content of a table's cell may hold: no table of its own.
 	private readonly cellRich: RichPaste | undefined
@@ -1222,7 +1371,7 @@ class PasteBlocks {
 			if (child === undefined) continue
 
 			if (child.nodeType === 3) {
-				this.text(child.nodeValue ?? "", marks)
+				this.text(child.nodeValue ?? "", marks, children, k)
 
 				continue
 			}
@@ -1241,10 +1390,12 @@ class PasteBlocks {
 			}
 
 			const inner = pasteMarks(child, tag, marks, this.rich)
+			const space = this.space
+
+			this.space = pasteSpace(child, tag, space)
 
 			if (tag === "br") {
-				this.inline += marked("<br>", inner)
-				this.content = true
+				this.put(marked("<br>", inner), true)
 			} else if (tag === "table") {
 				this.flush(false)
 
@@ -1252,19 +1403,27 @@ class PasteBlocks {
 				else this.table(child, inner)
 			} else if (PASTE_BLOCKS.has(tag)) {
 				this.block(child, tag, inner)
-			} else if (tag === "span" && this.symbol(child, inner)) {
-				this.content = true
-			} else {
+			} else if (tag === "span" && CONVERTED_SPACE.test(child.getAttribute?.("class") ?? "") && child.textContent === "\u00a0") {
+				this.put(this.shown(" ", inner), this.open)
+			} else if (tag !== "span" || !this.symbol(child, inner)) {
 				const tabs = MSO_TABS.exec(child.getAttribute?.("style") ?? "")
 
 				if (tabs === null) {
 					this.add(child, inner)
 				} else {
-					this.inline += marked(`<span ${PASTE_TAB}></span>`.repeat(Math.min(Number(tabs[1]), 16)), inner)
-					this.content = true
+					this.put(marked(TAB_HTML.repeat(Math.min(Number(tabs[1]), 16)), inner), false)
 				}
 			}
+
+			this.space = space
 		}
+	}
+
+	// Adds inline HTML that is content; `open`: see the field.
+	private put(html: string, open: boolean): void {
+		this.inline += html
+		this.content = true
+		this.open = open
 	}
 
 	// A symbol this editor copied, rebuilt from its code and font alone (its text is the character shown); false for
@@ -1278,7 +1437,7 @@ class PasteBlocks {
 		const fontAttr =
 			font === null || font.length === 0 || font.length > MAX_SYMBOL_FONT ? "" : ` ${PASTE_SYMBOL_FONT}="${escaped(font)}"`
 
-		this.inline += marked(`<span ${PASTE_SYMBOL}="${code}"${fontAttr}></span>`, marks)
+		this.put(marked(`<span ${PASTE_SYMBOL}="${code}"${fontAttr}></span>`, marks), false)
 
 		return true
 	}
@@ -1290,43 +1449,73 @@ class PasteBlocks {
 		return this.blocks
 	}
 
-	private text(value: string, marks: PasteMarks): void {
+	// Child `at` of `children`, a text node.
+	private text(value: string, marks: PasteMarks, children: ArrayLike<ParsedNode>, at: number): void {
 		if (value.length === 0) return
 
-		if (this.pre === 0 && !/[^ \t\r\n\f]/.test(value)) {
-			// White space only: a separator, never a paragraph of its own.
-			if (this.inline.length > 0) this.inline += " "
+		const { spaces, lines } = this.space
+
+		// White space only: a separator, never a paragraph of its own, where it does not show and between blocks.
+		if (!/[^ \t\r\n\f]/.test(value) && (!(/[\r\n]/.test(value) ? lines : spaces) || (this.pre === 0 && besideBlock(children, at)))) {
+			this.separate()
 
 			return
 		}
 
-		if (this.pre > 0) {
-			// Preformatted text keeps its lines (a paragraph each, as a plain-text paste makes them) and tabs.
-			const lines = value.split(/\r\n?|\n/)
+		// Kept lines are a paragraph each, as a plain-text paste makes them.
+		const parts = lines ? value.split(/\r\n?|\n/) : [value]
 
-			lines.forEach((line, k) => {
-				if (k > 0) this.flush(true)
+		parts.forEach((part, k) => {
+			if (k > 0) this.flush(true)
 
-				if (line.length === 0) return
+			if (part.length === 0) return
 
-				this.inline += marked(
-					line
-						.split("\t")
-						.map(part => part.replace(/[&<>]/g, c => ESCAPED[c] ?? c))
-						.join(`<span ${PASTE_TAB}></span>`),
-					marks
-				)
-				this.content = true
-			})
+			if (!spaces && !/[^ \t\r\n\f]/.test(part)) this.separate()
+			else this.put(this.shown(part, marks), this.open)
+		})
+	}
 
-			return
+	// Whether white space that does not show is collapsed here: the parser keeps all of the paragraph's.
+	private collapses(): boolean {
+		return this.kept || this.pre > 0
+	}
+
+	// White space that only separates what is around it.
+	private separate(): void {
+		if (this.inline.length === 0 || (this.collapses() && this.open)) return
+
+		this.inline += " "
+		this.open = true
+	}
+
+	// Text as inline HTML with the white space the content is in: kept (tabs too), or collapsed here or by the parser.
+	private shown(text: string, marks: PasteMarks): string {
+		const html = text.replace(/[&<>]/g, c => ESCAPED[c] ?? c)
+
+		if (this.space.spaces) {
+			if (!this.kept) {
+				const before = collapsed(this.inline, true)
+
+				this.inline = before.inline
+				this.open = before.open
+				this.kept = true
+			}
+
+			const start = this.open
+			const shown = html.replace(SPACE_RUN, (run, at: number) => (!/[\r\n]/.test(run) ? run : at === 0 && start ? "" : " "))
+
+			this.open = /[\r\n][ \t]*$/.test(html)
+
+			return marked(shown.split("\t").join(TAB_HTML), marks)
 		}
 
-		this.inline += marked(
-			value.replace(/[&<>]/g, c => ESCAPED[c] ?? c),
-			marks
-		)
-		this.content = true
+		if (!this.collapses()) return marked(html, marks)
+
+		const out = collapsed(html, this.open)
+
+		this.open = out.open
+
+		return marked(out.inline, marks)
 	}
 
 	private block(node: ParsedNode, tag: string, marks: PasteMarks): void {
@@ -1339,7 +1528,9 @@ class PasteBlocks {
 		let started: PasteItem | undefined
 		let list = false
 
-		if (tag === "pre") this.pre++
+		const pre = tag === "pre" && this.space.spaces
+
+		if (pre) this.pre++
 
 		if (rich !== undefined) {
 			if (rich.headings) {
@@ -1380,7 +1571,7 @@ class PasteBlocks {
 
 		this.flush(paragraph && this.blocks.length === before)
 
-		if (tag === "pre") this.pre--
+		if (pre) this.pre--
 		if (list) this.lists.pop()
 		if (started !== undefined && this.item === started) this.item = undefined
 
@@ -1389,9 +1580,9 @@ class PasteBlocks {
 	}
 
 	// The rows of a table (in its sections), its caption a paragraph before it.
-	private rows(node: ParsedNode, marks: PasteMarks): { row: ParsedNode; marks: PasteMarks }[] {
-		const rows: { row: ParsedNode; marks: PasteMarks }[] = []
-		const findRows = (parent: ParsedNode, inherited: PasteMarks): void => {
+	private rows(node: ParsedNode, marks: PasteMarks): PasteRow[] {
+		const rows: PasteRow[] = []
+		const findRows = (parent: ParsedNode, inherited: PasteMarks, around: PasteSpace): void => {
 			const children = parent.childNodes
 
 			for (let k = 0; k < children.length; k++) {
@@ -1401,23 +1592,31 @@ class PasteBlocks {
 				if (child === undefined || child.nodeType !== 1 || PASTE_DROPPED.has(tag)) continue
 
 				const inner = pasteMarks(child, tag, inherited, this.rich)
+				const space = pasteSpace(child, tag, around)
 
-				if (tag === "tr") rows.push({ row: child, marks: inner })
-				else if (tag === "thead" || tag === "tbody" || tag === "tfoot") findRows(child, inner)
-				else if (tag === "caption") this.block(child, tag, inner)
+				if (tag === "tr") {
+					rows.push({ row: child, marks: inner, space })
+				} else if (tag === "thead" || tag === "tbody" || tag === "tfoot") {
+					findRows(child, inner, space)
+				} else if (tag === "caption") {
+					this.space = space
+					this.block(child, tag, inner)
+					this.space = around
+				}
 			}
 		}
 
-		findRows(node, marks)
+		findRows(node, marks, this.space)
 
 		return rows
 	}
 
-	// The paragraphs of a cell (no table of their own).
-	private cell(cell: ParsedNode, marks: PasteMarks): PasteParagraph[] {
+	// The paragraphs of a cell (no table of their own) in a row of white space `space`.
+	private cell(cell: ParsedNode, marks: PasteMarks, space: PasteSpace): PasteParagraph[] {
 		const inner = new PasteBlocks(this.cellRich, this.ids)
 
 		inner.pre = this.pre
+		inner.space = pasteSpace(cell, "td", space)
 		inner.align = this.rich?.direct === true ? (blockAlign(cell) ?? undefined) : undefined
 		inner.add(cell, marks)
 
@@ -1426,8 +1625,8 @@ class PasteBlocks {
 
 	// A paragraph per row, cells separated by tabs.
 	private table(node: ParsedNode, marks: PasteMarks): void {
-		for (const { row, marks: rowMarks } of this.rows(node, marks)) {
-			const cells: string[] = []
+		for (const { row, marks: rowMarks, space } of this.rows(node, marks)) {
+			const cells: PasteParagraph[][] = []
 			const children = row.childNodes
 
 			for (let k = 0; k < children.length; k++) {
@@ -1436,14 +1635,14 @@ class PasteBlocks {
 
 				if (cell === undefined || (tag !== "td" && tag !== "th")) continue
 
-				cells.push(
-					this.cell(cell, pasteMarks(cell, tag, rowMarks, this.rich))
-						.map(block => block.inline)
-						.join("<br>")
-				)
+				cells.push(this.cell(cell, pasteMarks(cell, tag, rowMarks, this.rich), space))
 			}
 
-			this.blocks.push(this.paragraph(cells.join(`<span ${PASTE_TAB}></span>`)))
+			const spaces = cells.some(blocks => blocks.some(block => block.spaces || (block.pre && needsSpaces(block.inline))))
+			const text = ({ inline, pre, spaces: own }: PasteParagraph): string =>
+				spaces && !own && !pre ? withoutEndSpace(collapsed(inline, true).inline) : inline
+
+			this.blocks.push(this.paragraph(cells.map(blocks => blocks.map(text).join("<br>")).join(TAB_HTML), spaces))
 		}
 	}
 
@@ -1465,7 +1664,7 @@ class PasteBlocks {
 		const out: PasteCell[][] = []
 		let cols = 0
 
-		rows.forEach(({ row, marks: rowMarks }, index) => {
+		rows.forEach(({ row, marks: rowMarks, space }, index) => {
 			const cells: PasteCell[] = []
 			let col = 0
 			// Merged cells continuing spans from above at the current column.
@@ -1490,7 +1689,7 @@ class PasteBlocks {
 
 				const span = Math.min(MAX_TABLE_COLUMNS, Math.max(1, Number.parseInt(child.getAttribute?.("colspan") ?? "1", 10) || 1))
 				const down = Math.min(rows.length - index, Math.max(1, Number.parseInt(child.getAttribute?.("rowspan") ?? "1", 10) || 1))
-				const cell: PasteCell = { span, merge: null, blocks: this.cell(child, pasteMarks(child, tag, rowMarks, this.rich)) }
+				const cell: PasteCell = { span, merge: null, blocks: this.cell(child, pasteMarks(child, tag, rowMarks, this.rich), space) }
 
 				cells.push(cell)
 
@@ -1536,34 +1735,37 @@ class PasteBlocks {
 		this.blocks.push({ kind: "table", rows: out, cols })
 	}
 
-	private paragraph(inline: string): PasteParagraph {
+	private paragraph(inline: string, spaces: boolean): PasteParagraph {
 		const pre = this.pre > 0
 		const item = pre ? undefined : this.item
 
 		if (item !== undefined) this.item = undefined
 
-		return { kind: "paragraph", inline, pre, heading: pre ? undefined : this.heading, align: this.align, item }
+		return { kind: "paragraph", inline, pre, spaces: !pre && spaces, heading: pre ? undefined : this.heading, align: this.align, item }
 	}
 
 	// Ends the paragraph being collected: kept when it has content (a lone line break or no-break space is an
 	// empty paragraph, as editors write one) or when `empty` asks for it.
 	private flush(empty: boolean): void {
 		if (this.content || empty) {
+			const kept = this.collapses() && this.open ? withoutEndSpace(this.inline) : this.inline
 			// A line break that ends a block adds no line (as HTML shows it).
-			const inline = this.inline.replace(/(?:<(?:[bius]|a|span)\b[^>]*>)*<br>(?:<\/(?:[bius]|a|span)>)*\s*$/, "")
+			const inline = kept.replace(/(?:<(?:[bius]|a|span)\b[^>]*>)*<br>(?:<\/(?:[bius]|a|span)>)*\s*$/, "")
 
-			this.blocks.push(this.paragraph(/^\s*$/.test(inline) ? "" : inline))
+			this.blocks.push(this.paragraph(/^\s*$/.test(inline) ? "" : inline, this.kept && needsSpaces(inline)))
 		}
 
 		this.inline = ""
 		this.content = false
+		this.kept = false
+		this.open = true
 	}
 }
 
 function paragraphHtml(block: PasteParagraph): string {
 	if (block.pre) return `<pre>${block.inline}</pre>`
 
-	let attrs = ""
+	let attrs = block.spaces ? ` ${PASTE_SPACES}` : ""
 
 	if (block.heading !== undefined) attrs += ` ${PASTE_HEADING}="${String(block.heading)}"`
 	if (block.item !== undefined)
@@ -1607,6 +1809,10 @@ export function safeClipboardHtml(html: string, rich?: RichPaste): string {
 	if (parsed.body === null) return ""
 
 	const blocks = new PasteBlocks(rich)
+
+	// This editor's copy holds its spaces as they are, and so does any ProseMirror writes (one dragged has its mark
+	// alone).
+	if (parsed.body.querySelector(`[${PASTE_COPY}],[data-pm-slice]`) !== null) blocks.space = SPACES_ONLY
 
 	blocks.add(parsed.body, NO_MARKS)
 
@@ -1818,10 +2024,12 @@ function withoutControls(text: string): string {
 }
 
 // Pasted plain text: one paragraph per line (empty lines kept), tabs and vertical tabs (Word's line breaks)
-// as nodes, formatted as the text at the insertion point.
-export function plainSlice(text: string, $context: ResolvedPos): Slice {
-	const marks = $context.marks()
-	const paragraphs = text.split(/\r\n?|\n/).map(line => {
+// as nodes, formatted as the text at the insertion point (`marks`). The lines between the first and the last take the
+// properties of its paragraph; those two join the paragraphs around the paste, which give them theirs.
+export function plainSlice(text: string, $context: ResolvedPos, marks: readonly Mark[] = $context.marks()): Slice {
+	const between = $context.parent.type === nodes.paragraph ? paragraphProperties($context.parent, true) : null
+	const lines = text.split(/\r\n?|\n/)
+	const paragraphs = lines.map((line, index) => {
 		const inline: Node[] = []
 		const parts = withoutControls(line).split(/([\t\v])/)
 
@@ -1831,7 +2039,7 @@ export function plainSlice(text: string, $context: ResolvedPos): Slice {
 			else if (part.length > 0) inline.push(docxSchema.text(part, marks))
 		}
 
-		return nodes.paragraph.create(null, inline)
+		return nodes.paragraph.create(index > 0 && index < lines.length - 1 ? between : null, inline)
 	})
 
 	return new Slice(Fragment.from(paragraphs), 1, 1)
@@ -1982,6 +2190,7 @@ export class ClipboardMemory {
 		const origin = copied.session.story.part.index
 		const into = target.story.part.index
 		const notes = target.story.story.kind === "body"
+		const limited = editsLimited(target.context)
 		const drawings = new PastedDrawings(editor.sessions, copied.session, target)
 
 		copied.moved = undefined
@@ -2012,7 +2221,7 @@ export class ClipboardMemory {
 							)
 
 				return {
-					tr: pasteCopyTransaction(target.state.tr, slice)
+					tr: pasteCopyTransaction(target.state.tr, slice, limited)
 						.scrollIntoView()
 						.setMeta("uiEvent", "paste")
 						.setMeta(COMMENT_MOVE_META, moved.ids),
@@ -2026,7 +2235,10 @@ export class ClipboardMemory {
 		// Nothing else copied: the selection stays as it is.
 		if (drawings.leftOut && !holdsContent(slice.content)) return { tr: undefined, leftOut: true }
 
-		return { tr: pasteCopyTransaction(target.state.tr, slice).scrollIntoView().setMeta("uiEvent", "paste"), leftOut: drawings.leftOut }
+		return {
+			tr: pasteCopyTransaction(target.state.tr, slice, limited).scrollIntoView().setMeta("uiEvent", "paste"),
+			leftOut: drawings.leftOut
+		}
 	}
 }
 

@@ -256,6 +256,35 @@ describe("EditSink: copy and paste inside the document", () => {
 		sink.destroy()
 	})
 
+	it("keeps a page break before a paragraph only before its first part when a copy splits it", async () => {
+		for (const tracked of [false, true]) {
+			const { editor, context } = await pagedEditor(buildDocx({ body: p("OneTwo", "<w:pageBreakBefore/>") + p("Alpha") + p("Beta") }))
+			const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+
+			context.identity.author = "T"
+			context.review.tracking = tracked
+			select(sink, 9, 20)
+
+			const { html, text } = sink.clipboardContent() ?? { html: "", text: "" }
+
+			expect(text).toBe("Alpha\nBeta")
+			select(sink, 4, 4)
+			expect(sink.paste({ html, text })).toBe(true)
+
+			const breaks: [string, unknown][] = []
+
+			editor.state.doc.forEach(node => breaks.push([node.textContent, node.attrs["pageBreakBefore"]]))
+			expect(breaks).toEqual([
+				["OneAlpha", true],
+				["BetaTwo", null],
+				["Alpha", null],
+				["Beta", null]
+			])
+			sink.destroy()
+			editor.dispose()
+		}
+	})
+
 	it("pastes an equation copied in Original view with its tracked changes rejected", async () => {
 		const { editor } = await pagedEditor(TRACKED_MATH)
 		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })

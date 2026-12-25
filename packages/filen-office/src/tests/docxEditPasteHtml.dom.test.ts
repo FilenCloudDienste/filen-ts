@@ -181,6 +181,54 @@ describe("pasting HTML from other programs", () => {
 		editor.dispose()
 	})
 
+	it("reads Word's outline numbers as one numbered list, bullet letters as bullets", async () => {
+		const { editor } = await pagedEditor(DOC)
+		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
+		const start = paragraphStart(editor, 1)
+		const item = (list: number, level: number, marker: string, text: string): string =>
+			`<p class=MsoListParagraph style='mso-list:l${String(list)} level${String(level)} lfo${String(list)}'>` +
+			`<span style='mso-list:Ignore'>${marker}<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp; </span></span>${text}</p>`
+
+		select(sink, start, start)
+		expect(
+			sink.paste({
+				html:
+					`<body>${item(1, 1, "1.", "A1")}${item(1, 2, "1.1.", "A2")}${item(1, 2, "1.2", "A3")}${item(1, 3, "1.2.a)", "A4")}` +
+					`${item(2, 1, "1", "B1")}${item(2, 2, "1.1", "B2")}${item(2, 3, "10.1.1", "B3")}` +
+					`${item(3, 1, "o", "C1")}${item(3, 2, "§", "C2")}${item(3, 3, "v", "C3")}<p class=MsoNormal>After</p></body>`
+			})
+		).toBe(true)
+
+		const lists = (names: string[]): unknown[] =>
+			names.map(name => {
+				const list = editor.session.formats.listOf(paragraph(editor, name))
+
+				return [list?.kind, list?.ilvl]
+			})
+		const ids = (names: string[]): number => new Set(names.map(name => paragraph(editor, name).attrs["numId"])).size
+
+		expect(lists(["A1", "A2", "A3", "A4"])).toEqual([
+			["numbered", 0],
+			["numbered", 1],
+			["numbered", 1],
+			["numbered", 2]
+		])
+		expect(ids(["A1", "A2", "A3", "A4"])).toBe(1)
+		expect(lists(["B1", "B2", "B3"])).toEqual([
+			["numbered", 0],
+			["numbered", 1],
+			["numbered", 2]
+		])
+		expect(ids(["B1", "B2", "B3"])).toBe(1)
+		expect(lists(["C1", "C2", "C3"])).toEqual([
+			["bullet", 0],
+			["bullet", 1],
+			["bullet", 2]
+		])
+		sink.destroy()
+		editor.dispose()
+	})
+
 	it("makes an empty paragraph a pasted heading, and joins a heading's text to text around the caret", async () => {
 		const { editor } = await pagedEditor(EMPTY_LINE)
 		const sink = new EditSink(editor, host, { label: "Document", caretClientRect: () => undefined })
