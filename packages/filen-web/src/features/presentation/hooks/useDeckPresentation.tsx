@@ -372,7 +372,10 @@ export function useDeckPresentation({
 	// show then runs in the page.
 	const startRecording = async (): Promise<void> => {
 		const ticket = ++recordTicket.current
-		const opened = await openNarration()
+		const opened = await openNarration(() => {
+			rehearsal.microphoneLost()
+			toast.error(t("previewPptxShowRecordDenied"))
+		})
 
 		if (ticket !== recordTicket.current) {
 			if (typeof opened !== "string") opened.discard()

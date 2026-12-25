@@ -14,7 +14,7 @@ import {
 	type TakeRecorder
 } from "@filen/office/react/presentation"
 import { RehearsalBar } from "@/features/presentation/components/slideshow/rehearsalBar"
-import { useRehearsal, type Rehearsal } from "@/features/presentation/components/slideshow/rehearsal"
+import { openNarration, useRehearsal, type Rehearsal } from "@/features/presentation/components/slideshow/rehearsal"
 import "@/lib/i18n"
 
 // Record Slide Show on the page: the bar pauses, resumes and repeats the narration with the timing and says it
@@ -69,14 +69,24 @@ class FakeRecorder implements TakeRecorder {
 	}
 }
 
-function recorder(): { readonly recorder: NarrationRecorder; readonly made: FakeRecorder[] } {
+// After lose() no recorder starts, as MediaRecorder on an ended microphone.
+function recorder(): { readonly recorder: NarrationRecorder; readonly made: FakeRecorder[]; readonly lose: () => void } {
 	const made: FakeRecorder[] = []
+	let lost = false
 	const stream = { getTracks: () => [{ stop: () => undefined }] }
 
 	return {
 		made,
+		lose: () => {
+			lost = true
+		},
 		recorder: new NarrationRecorder(stream, "audio/mp4", () => {
 			const next = new FakeRecorder()
+
+			if (lost)
+				next.start = () => {
+					throw new DOMException("inactive stream", "NotSupportedError")
+				}
 
 			made.push(next)
 
@@ -133,6 +143,11 @@ function running(narration?: NarrationRecorder) {
 
 	return {
 		emit,
+		microphoneLost: (): void => {
+			act(() => {
+				hook.current?.microphoneLost()
+			})
+		},
 		click: (at: number, name: string): void => {
 			now.mockReturnValue(at)
 			fireEvent.click(screen.getByRole("button", { name }))
@@ -241,6 +256,109 @@ describe("back from the end screen while recording", () => {
 				[slideRef(257), 20_000]
 			])
 		)
+	})
+})
+
+describe("the microphone gone while recording", () => {
+	it("offers the takes made before it with every slide's time", async () => {
+		const { recorder: narration, lose } = recorder()
+		const show = running(narration)
+
+		show.emit(0, slideEvent(0))
+		show.emit(4_000, slideEvent(1))
+		lose()
+		show.emit(7_000, slideEvent(2))
+		show.emit(9_000, END)
+		await show.finish(10_000)
+
+		const text = screen.getByRole("alertdialog", { name: "Keep the recording?" }).textContent
+
+		expect(text).toContain("0:09")
+		expect(text).toContain("2 slides")
+	})
+
+	it("no longer says it records, times the slides on, and still offers the takes", async () => {
+		const { recorder: narration, lose } = recorder()
+		const show = running(narration)
+
+		show.emit(0, slideEvent(0))
+		show.emit(4_000, slideEvent(1))
+		expect(screen.getByRole("status").textContent).toBe("Recording")
+
+		lose()
+		show.microphoneLost()
+		expect(screen.queryByRole("status")).toBeNull()
+		expect(screen.getByRole("toolbar", { name: "Rehearsal" })).toBeTruthy()
+
+		show.click(6_000, "Pause timing")
+		show.click(16_000, "Resume timing")
+		show.emit(19_000, END)
+		await show.finish(20_000)
+
+		const text = screen.getByRole("alertdialog", { name: "Keep the recording?" }).textContent
+
+		expect(text).toContain("0:09")
+		expect(text).toContain("2 slides")
+	})
+
+	it("says so once while it records, and no more once the recording ended", async () => {
+		const streams: { active: boolean; readonly track: { onended: (() => void) | null; stop: () => void } }[] = []
+		const made: string[] = []
+
+		class Recorder extends FakeRecorder {
+			static readonly isTypeSupported = (): boolean => true
+
+			constructor(_stream: unknown, options: { readonly mimeType: string }) {
+				super()
+				made.push(options.mimeType)
+			}
+		}
+
+		vi.stubGlobal("MediaRecorder", Recorder)
+		Object.defineProperty(navigator, "mediaDevices", {
+			configurable: true,
+			value: {
+				getUserMedia: () => {
+					const track = { onended: null, stop: vi.fn() }
+					const stream = { active: true, track, getTracks: () => [track] }
+
+					streams.push(stream)
+
+					return Promise.resolve(stream)
+				}
+			}
+		})
+
+		try {
+			const lost = vi.fn()
+			const narration = await openNarration(lost)
+			const [stream] = streams
+
+			if (typeof narration === "string" || stream === undefined) throw new Error("no recorder")
+
+			narration.slide(slideRef(256), 0)
+			narration.slide(slideRef(257), 4_000)
+			expect(lost).not.toHaveBeenCalled()
+
+			// Safari would start a recorder on the ended microphone, and record nothing over the take there is.
+			stream.active = false
+			vi.spyOn(performance, "now").mockReturnValue(6_000)
+			stream.track.onended?.()
+			expect(lost).toHaveBeenCalledOnce()
+			narration.slide(slideRef(256), 7_000)
+			expect(made).toHaveLength(2)
+
+			const takes = await narration.stop(9_000)
+
+			expect(takes.get(slideRef(256))?.durationMs).toBe(4_000)
+			// Chromium leaves the recorder running: the take ends with the microphone all the same.
+			expect(takes.get(slideRef(257))?.durationMs).toBe(2_000)
+			expect(stream.track.stop).toHaveBeenCalledOnce()
+			expect(stream.track.onended).toBeNull()
+		} finally {
+			vi.unstubAllGlobals()
+			Reflect.deleteProperty(navigator, "mediaDevices")
+		}
 	})
 })
 

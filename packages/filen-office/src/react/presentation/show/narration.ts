@@ -3,7 +3,8 @@ import { PASSED_MS } from "./rehearsal"
 
 // Record Slide Show's narration: the microphone recorded slide by slide, each slide a whole file of its own (its own
 // recorder), paused and resumed with the rehearsal's timing; a slide recorded again (visited again, or Repeat) keeps
-// only its last take, as its timing does. Nothing is held but the takes' compressed audio.
+// only its last take, as its timing does. Once the microphone is gone nothing more is recorded and the takes so far
+// stay. Nothing is held but the takes' compressed audio.
 
 export interface NarrationTake {
 	readonly blob: Blob
@@ -21,7 +22,7 @@ export interface TakeRecorder {
 	addEventListener(type: "stop" | "error", listener: () => void, options?: { readonly once?: boolean }): void
 }
 
-// A recorder of the stream the takes are recorded from, as `mimeType`.
+// A recorder of the stream the takes are recorded from, as `mimeType`; may throw when the microphone is gone.
 export type MakeRecorder = (mimeType: string) => TakeRecorder
 
 // The microphone's stream, as far as letting go of it goes.
@@ -71,13 +72,16 @@ export class NarrationRecorder {
 	private readonly latest = new Map<SlideRef, number>()
 	private readonly stream: TakeStream
 	private readonly make: MakeRecorder
+	// The time now, as the callers pass it.
+	private readonly clock: () => number
 	// The recorder's type, and the takes' (without its codecs).
 	private readonly mimeType: string
 	private readonly type: string
 
-	constructor(stream: TakeStream, mimeType: string, make: MakeRecorder) {
+	constructor(stream: TakeStream, mimeType: string, make: MakeRecorder, clock: () => number = () => performance.now()) {
 		this.stream = stream
 		this.make = make
+		this.clock = clock
 		this.type = mimeType.split(";")[0] ?? mimeType
 		this.mimeType = mimeType
 	}
@@ -125,18 +129,15 @@ export class NarrationRecorder {
 		if (segment.recorder.state === "paused") segment.recorder.resume()
 	}
 
-	// The current slide recorded again from the start: its take so far is dropped.
+	// The current slide recorded again from the start: its take so far is dropped, unless none can be recorded again.
 	repeat(now: number): void {
 		const segment = this.current
 
-		if (this.stopped || segment === undefined) return
+		if (this.stopped || segment === undefined || !this.open(segment.slide, now)) return
 
 		segment.discarded = true
-		this.current = undefined
 
 		if (segment.recorder.state !== "inactive") segment.recorder.stop()
-
-		this.open(segment.slide, now)
 	}
 
 	// Recording ends: the microphone is let go of; resolves with each slide's last take.
@@ -180,8 +181,28 @@ export class NarrationRecorder {
 		for (const track of this.stream.getTracks()) track.stop()
 	}
 
-	private open(slide: SlideRef, now: number, returned = false): void {
-		const recorder = this.make(this.mimeType)
+	// A recorder already recording (or paused, with the rehearsal); undefined when none starts, as start() throws once
+	// the microphone's track ended.
+	private record(): TakeRecorder | undefined {
+		try {
+			const recorder = this.make(this.mimeType)
+
+			recorder.start()
+
+			if (this.paused) recorder.pause()
+
+			return recorder
+		} catch {
+			return undefined
+		}
+	}
+
+	// Records `slide` from now on; false when no recorder starts, which leaves the current segment and every take alone.
+	private open(slide: SlideRef, now: number, returned = false): boolean {
+		const recorder = this.record()
+
+		if (recorder === undefined) return false
+
 		const segment: Segment = {
 			slide,
 			order: this.next++,
@@ -200,6 +221,8 @@ export class NarrationRecorder {
 			recorder.addEventListener(
 				"stop",
 				() => {
+					// The browser ends a take itself when the microphone goes.
+					this.end(segment, this.clock())
 					this.keep(segment)
 					resolve()
 				},
@@ -221,9 +244,7 @@ export class NarrationRecorder {
 		void done.then(() => this.pending.delete(done))
 		this.current = segment
 
-		recorder.start()
-
-		if (this.paused) recorder.pause()
+		return true
 	}
 
 	private close(now: number): void {
@@ -232,13 +253,17 @@ export class NarrationRecorder {
 		if (segment === undefined) return
 
 		this.current = undefined
+		this.end(segment, now)
 
+		if (segment.recorder.state !== "inactive") segment.recorder.stop()
+	}
+
+	// A segment's recorded time ends at `now`, unless it already ended.
+	private end(segment: Segment, now: number): void {
 		if (segment.since !== undefined) segment.held += now - segment.since
 
 		segment.since = undefined
 		segment.passed = segment.returned && segment.held < PASSED_MS
-
-		if (segment.recorder.state !== "inactive") segment.recorder.stop()
 	}
 
 	// A segment ended: as the slide's latest visit it decides the slide's take, kept or (repeated, too short, empty)

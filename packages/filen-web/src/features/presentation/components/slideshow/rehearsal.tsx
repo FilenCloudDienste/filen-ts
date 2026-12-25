@@ -43,8 +43,8 @@ interface Kept {
 const NO_TAKES: ReadonlyMap<SlideRef, NarrationTake> = new Map()
 
 // The microphone recorder for Record Slide Show (asked for before the show starts, so the browser's permission prompt
-// never ends a full-screen show), or why there is none.
-export async function openNarration(): Promise<NarrationRecorder | "unsupported" | "denied"> {
+// never ends a full-screen show), or why there is none. `onLost`: the microphone went while it recorded.
+export async function openNarration(onLost: () => void): Promise<NarrationRecorder | "unsupported" | "denied"> {
 	const type = typeof MediaRecorder === "undefined" ? undefined : narrationType(candidate => MediaRecorder.isTypeSupported(candidate))
 	// Absent outside a secure context.
 	const devices = navigator.mediaDevices as MediaDevices | undefined
@@ -53,8 +53,30 @@ export async function openNarration(): Promise<NarrationRecorder | "unsupported"
 
 	try {
 		const stream = await devices.getUserMedia({ audio: true })
+		const tracks = stream.getTracks()
+		const release = tracks.map(track => ({
+			stop: () => {
+				track.onended = null
+				track.stop()
+			}
+		}))
+		const narration = new NarrationRecorder({ getTracks: () => release }, type, mimeType => {
+			// Safari starts a recorder on an ended microphone all the same, and records nothing.
+			if (!stream.active) throw new Error("microphone lost")
 
-		return new NarrationRecorder(stream, type, mimeType => new MediaRecorder(stream, { mimeType }))
+			return new MediaRecorder(stream, { mimeType })
+		})
+
+		// Never fired by stop().
+		for (const track of tracks)
+			track.onended = () => {
+				log.warn("presentation", "microphone lost while recording")
+				// Chromium may leave the recorder running: the take ends here in every browser.
+				narration.leave(performance.now())
+				onLost()
+			}
+
+		return narration
 	} catch (error) {
 		log.warn("presentation", "microphone not available", { error })
 
@@ -95,6 +117,8 @@ export interface Rehearsal {
 	readonly rehearsing: boolean
 	// The show about to start is a rehearsal; with `recorder`, a recording (Record Slide Show) of narration.
 	readonly begin: (recorder?: NarrationRecorder) => void
+	// The running recording's microphone went: the bar only times the slides from here on; the takes so far are kept.
+	readonly microphoneLost: () => void
 	// The running show's controller: its slides are timed.
 	readonly attach: (controller: ShowController) => () => void
 	// The show ended: the timings are offered to be kept.
@@ -120,6 +144,7 @@ export function useRehearsal({
 	const [kept, setKept] = useState<Kept | undefined>(undefined)
 	// The recording's recorder while it runs.
 	const [recorder, setRecorder] = useState<NarrationRecorder | undefined>(undefined)
+	const [lost, setLost] = useState(false)
 	// When the slide on stage came there, for the bar to draw its times anew (it does not tick while paused).
 	const [shownAt, setShownAt] = useState(0)
 	const live = useRef<{ controller: ShowController | undefined }>({ controller: undefined })
@@ -204,6 +229,10 @@ export function useRehearsal({
 			setKept(undefined)
 			setClock(new RehearsalClock(performance.now()))
 			setRecorder(next)
+			setLost(false)
+		},
+		microphoneLost: () => {
+			setLost(true)
 		},
 		attach: controller => {
 			live.current.controller = controller
@@ -242,7 +271,7 @@ export function useRehearsal({
 				<RehearsalBar
 					clock={clock}
 					shownAt={shownAt}
-					{...(recorder === undefined ? {} : { recorder })}
+					{...(recorder === undefined || lost ? {} : { recorder })}
 					controller={() => live.current.controller}
 				/>
 			),

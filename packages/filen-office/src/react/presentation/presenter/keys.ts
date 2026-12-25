@@ -151,6 +151,19 @@ export interface ShowKeys {
 
 const DIGIT = /^[0-9]$/u
 
+// Run once however long their key is held: holding a toggle or Escape does not flip it back and forth.
+const ONCE: ReadonlySet<ShowKeyCommand> = new Set<ShowKeyCommand>([
+	"black",
+	"white",
+	"end",
+	"laser",
+	"pen",
+	"eraser",
+	"highlighter",
+	"eraseAll",
+	"togglePointer"
+])
+
 // The controller's first() or last() (the running sequence's ends), where the player has them; whether it did.
 function callOptional(controller: ShowController | undefined, name: "first" | "last"): boolean {
 	const method: unknown = controller === undefined ? undefined : Reflect.get(controller, name)
@@ -267,14 +280,8 @@ export function createShowKeys(options: ShowKeysOptions): ShowKeys {
 			event.preventDefault()
 			event.stopPropagation()
 
-			// Holding a toggle or Escape does not flip it back and forth; held arrows step on.
-			if (
-				event.repeat === true &&
-				(command === "black" || command === "white" || command === "end" || command === "eraseAll" || command === "togglePointer")
-			)
-				return true
-
-			run(command)
+			// Held arrows step on.
+			if (event.repeat !== true || !ONCE.has(command)) run(command)
 
 			return true
 		}

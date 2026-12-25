@@ -224,6 +224,26 @@ describe("show keys", () => {
 		keys.onKeyDown(key("KeyB", { repeat: true }))
 		keys.onKeyDown(key("ArrowRight", { repeat: true }))
 		expect(controller.calls).toEqual(["black", "next"])
+
+		const ink = createInkStore()
+		const drawing = createShowKeys({ controller: () => controller, ink, apple: false, bindings: DEFAULT_SHOW_BINDINGS })
+
+		for (const [code, tool] of [
+			["KeyL", "laser"],
+			["KeyP", "pen"],
+			["KeyE", "eraser"],
+			["KeyI", "highlighter"]
+		] as const) {
+			drawing.onKeyDown(key(code, { ctrlKey: true }))
+
+			for (let repeats = 0; repeats < 3; repeats++) {
+				const held = key(code, { ctrlKey: true, repeat: true })
+
+				expect(drawing.onKeyDown(held)).toBe(true)
+				expect(held.prevented).toBe(true)
+				expect(ink.getSnapshot().tool).toBe(tool)
+			}
+		}
 	})
 
 	it("hides the pointer on Ctrl+H (Ctrl on a Mac too), toggles it on A or = and returns it to automatic on Mod+A", () => {

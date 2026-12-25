@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, renderHook } from "@testing-library/react"
+import { act, cleanup, render, renderHook, screen } from "@testing-library/react"
+import { toast } from "sonner"
 import { slideRef } from "@filen/office/core/presentation"
 import type { OpenInfo } from "@filen/office/dom/presentation"
 import { IDLE_PRESENTATION, type PresentationDocument, type PresentationStore } from "@filen/office/react/presentation"
@@ -68,6 +69,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup()
+	vi.restoreAllMocks()
 	vi.unstubAllGlobals()
 	Reflect.deleteProperty(navigator, "mediaDevices")
 })
@@ -116,5 +118,33 @@ describe("Record Slide Show microphone", () => {
 		// The deck closing under the recording lets go of its microphone too.
 		unmount()
 		expect(asked[1]?.stopped()).toBe(true)
+	})
+
+	it("says that the microphone is gone, and no longer that it records, when it ends while recording", async () => {
+		const error = vi.spyOn(toast, "error").mockReturnValue(0)
+		const track: { onended: (() => void) | null; stop: () => void } = { onended: null, stop: () => undefined }
+
+		Object.defineProperty(navigator, "mediaDevices", {
+			configurable: true,
+			value: { getUserMedia: () => Promise.resolve({ getTracks: () => [track] }) }
+		})
+
+		const { result } = hook()
+
+		await act(async () => {
+			result.current.startRecording?.()
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+		expect(result.current.showing).toBe(true)
+		expect(error).not.toHaveBeenCalled()
+
+		const { rerender } = render(<>{result.current.layer}</>)
+
+		expect(screen.getByRole("toolbar", { name: "Recording" })).toBeTruthy()
+
+		act(() => track.onended?.())
+		rerender(<>{result.current.layer}</>)
+		expect(screen.queryByRole("toolbar", { name: "Recording" })).toBeNull()
+		expect(error).toHaveBeenCalledExactlyOnceWith("The microphone isn't available. Allow microphone access to record narration.")
 	})
 })

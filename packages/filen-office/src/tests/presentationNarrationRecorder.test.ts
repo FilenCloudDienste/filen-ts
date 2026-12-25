@@ -68,6 +68,47 @@ function harness() {
 
 const A = 1 as SlideRef
 const B = 2 as SlideRef
+const C = 3 as SlideRef
+
+// A recorder whose microphone goes: from lose() on none starts, as MediaRecorder on an ended track (with "make", none
+// is made after the first); at() sets its clock.
+function losable(failing: "start" | "make" = "start") {
+	const made: FakeRecorder[] = []
+	let lost = false
+	let now = 0
+	const recorder = new NarrationRecorder(
+		{ getTracks: () => [{ stop: () => undefined }] },
+		"audio/mp4",
+		() => {
+			if (failing === "make" && made.length > 0) throw new DOMException("no recorder", "NotSupportedError")
+
+			const next = new FakeRecorder(100 + made.length)
+
+			if (lost)
+				next.start = () => {
+					throw new DOMException("inactive stream", "NotSupportedError")
+				}
+
+			made.push(next)
+
+			return next
+		},
+		() => now
+	)
+
+	return {
+		made,
+		recorder,
+		lose: () => {
+			lost = true
+		},
+		at: (time: number) => {
+			now = time
+		}
+	}
+}
+
+const settled = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
 
 describe("narration recorder", () => {
 	it("records each slide as its own take, its length the time it recorded, the pauses left out", async () => {
@@ -206,6 +247,111 @@ describe("narration recorder", () => {
 
 		expect((await recorder.stop(5000)).size).toBe(0)
 		expect(stopped.length).toBeGreaterThan(0)
+	})
+
+	it("keeps every take so far once the microphone is gone and a recorder cannot start", async () => {
+		const { lose, recorder } = losable()
+
+		recorder.slide(A, 0)
+		recorder.slide(B, 4000)
+		lose()
+		recorder.slide(C, 7000)
+		recorder.pause(8000)
+		recorder.resume(8500)
+		recorder.repeat(9000)
+
+		const takes = await recorder.stop(10_000)
+
+		expect([...takes].map(([slide, take]) => [slide, take.durationMs])).toEqual([
+			[A, 4000],
+			[B, 3000]
+		])
+	})
+
+	it("keeps every take so far when no recorder can be made any more", async () => {
+		const { recorder } = losable("make")
+
+		recorder.slide(A, 0)
+		recorder.slide(B, 4000)
+
+		const takes = await recorder.stop(5000)
+
+		expect(takes.get(A)?.durationMs).toBe(4000)
+		expect(takes.has(B)).toBe(false)
+	})
+
+	it("keeps a take the browser ended itself, as long as it recorded", async () => {
+		const { made, lose, at, recorder } = losable()
+
+		recorder.slide(A, 0)
+		recorder.slide(B, 4000)
+		lose()
+		at(9000)
+		made[1]?.stop()
+		await settled()
+
+		const takes = await recorder.stop(60_000)
+
+		expect(takes.get(B)).toMatchObject({ durationMs: 5000, blob: { size: 101 } })
+
+		// Paused: the pause is left out of it.
+		const paused = losable()
+
+		paused.recorder.slide(A, 0)
+		paused.recorder.pause(3000)
+		paused.at(9000)
+		paused.made[0]?.stop()
+		await settled()
+
+		expect((await paused.recorder.stop(10_000)).get(A)?.durationMs).toBe(3000)
+
+		// Back from the end screen, and gone too soon to count as a visit.
+		const returned = losable()
+
+		returned.recorder.slide(A, 0)
+		returned.recorder.leave(20_000)
+		returned.recorder.slide(A, 30_000, true)
+		returned.at(30_600)
+		returned.made[1]?.stop()
+		await settled()
+
+		expect((await returned.recorder.stop(50_000)).get(A)).toMatchObject({ durationMs: 20_000, blob: { size: 100 } })
+	})
+
+	it("keeps a slide's take when it is visited or repeated again without a microphone", async () => {
+		const revisited = losable()
+
+		revisited.recorder.slide(A, 0)
+		revisited.recorder.slide(B, 4000)
+		revisited.lose()
+		revisited.recorder.slide(A, 7000)
+		revisited.recorder.slide(B, 9000)
+
+		const takes = await revisited.recorder.stop(12_000)
+
+		expect(takes.get(A)).toMatchObject({ durationMs: 4000, blob: { size: 100 } })
+		expect(takes.get(B)).toMatchObject({ durationMs: 3000, blob: { size: 101 } })
+
+		// The take the browser ended, its stop not reported yet.
+		const ended = losable()
+
+		ended.recorder.slide(A, 0)
+		ended.lose()
+		ended.at(5000)
+		ended.made[0]?.stop()
+		ended.recorder.repeat(5000)
+		await settled()
+
+		expect((await ended.recorder.stop(9000)).get(A)?.durationMs).toBe(5000)
+
+		// The browser left the recorder running on the ended microphone.
+		const running = losable()
+
+		running.recorder.slide(A, 0)
+		running.lose()
+		running.recorder.repeat(5000)
+
+		expect((await running.recorder.stop(6000)).get(A)?.blob.size).toBe(100)
 	})
 
 	it("records m4a where the browser can, else WebM, and boxes the icon in the slide's corner", () => {
