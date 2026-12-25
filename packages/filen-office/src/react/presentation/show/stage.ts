@@ -231,7 +231,11 @@ function domState(
 	host: HTMLElement | undefined
 ): void {
 	const values = state?.dom
-	const scale = state?.fontSize !== undefined && dom.base > 0 ? state.fontSize / dom.base : undefined
+	const size = state?.fontSize
+	const scale =
+		size === undefined || (size.points !== 0 && dom.base <= 0)
+			? undefined
+			: Math.max(0, size.scale + (size.points === 0 ? 0 : size.points / dom.base))
 	const on = values !== undefined || scale !== undefined
 	const key = on ? JSON.stringify([values, scale]) : ""
 

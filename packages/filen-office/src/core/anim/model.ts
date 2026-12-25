@@ -143,6 +143,10 @@ export type Behavior =
 			readonly type: "anim"
 			readonly common: BehaviorCommon
 			readonly tavLst: readonly TimeAnimateValue[]
+			// The element's own from, to and by (numbers or formulas), played when tavLst is empty.
+			readonly from?: string
+			readonly to?: string
+			readonly by?: string
 			readonly calcmode?: "discrete" | "lin" | "fmla"
 			readonly valueType?: "str" | "num" | "clr"
 	  }
@@ -226,7 +230,16 @@ export type Build = BuildSource &
 		  }
 		| { readonly kind: "bldDgm"; readonly shape: number; readonly grpId: number; readonly bld?: string }
 		| { readonly kind: "bldOleChart"; readonly shape: number; readonly grpId: number; readonly bld?: string; readonly animBg?: boolean }
-		| { readonly kind: "bldGraphic"; readonly shape: number; readonly grpId: number; readonly whole: boolean; readonly bld?: string }
+		| {
+				readonly kind: "bldGraphic"
+				readonly shape: number
+				readonly grpId: number
+				readonly whole: boolean
+				// The p:bldSub child read (a:bldChart or a:bldDgm), its bld and a:bldChart's animBg.
+				readonly sub?: "chart" | "dgm"
+				readonly bld?: string
+				readonly animBg?: boolean
+		  }
 	)
 
 export interface Transition {
@@ -321,8 +334,8 @@ export interface LayerState {
 		readonly fontStyle?: "normal" | "italic"
 		readonly underline?: boolean
 	}
-	// A sampled font size (points) the layer's text is laid out again at.
-	readonly fontSize?: number
+	// A sampled font size the layer's text is laid out again at: `scale` times its own size, plus `points`.
+	readonly fontSize?: { readonly scale: number; readonly points: number }
 	// toggle: play when paused or stopped, else pause (a togglePause call). `activation`: when the command's node began
 	// (graph ms), so each trigger activation is a new command even when it says the same.
 	readonly media?: {

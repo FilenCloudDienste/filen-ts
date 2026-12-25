@@ -26,6 +26,7 @@ import type {
 	CompiledTimegraph,
 	LayerIndex,
 	LayerState,
+	TimeAnimateValue,
 	TimeCondition,
 	TimeEvent,
 	TimegraphInstance,
@@ -107,6 +108,8 @@ interface CompiledBehavior {
 	readonly fmlas?: readonly (Formula | undefined)[]
 	readonly strings?: readonly (string | undefined)[]
 	readonly colors?: readonly (Rgba | undefined)[]
+	// A font size anim: per keyframe the points added to its value (a factor of the text's own size).
+	readonly points?: Float64Array
 	readonly from?: Rgba
 	readonly to?: Rgba
 	readonly path?: MotionPath
@@ -247,6 +250,71 @@ function colorOf(value: unknown, options: CompileOptions): Rgba | undefined {
 	const color = value as ColorModel
 
 	return options.color?.(color) ?? (color.kind === "srgb" && (color.mods ?? []).length === 0 ? hexRgba(color.rgb) : undefined)
+}
+
+// A size in points ("24pt"), or undefined for any other text.
+function pointsOf(text: string): number | undefined {
+	const match = /^\s*(-?\d+(?:\.\d+)?)pt\s*$/u.exec(text)
+
+	return match === null ? undefined : Number(match[1])
+}
+
+// The value an attribute has unanimated, as an anim's formulas name it; undefined for one with no number to go from.
+function restingValue(entry: AttributeEntry | undefined): string | undefined {
+	switch (entry?.route) {
+		case "transform":
+			return entry.channel === "x" || entry.channel === "y" || entry.channel === "w" || entry.channel === "h"
+				? `#ppt_${entry.channel}`
+				: "0"
+		case "opacity":
+		case "fontSize":
+			return "1"
+		default:
+			return undefined
+	}
+}
+
+// `points`: a font size's points beside the factor `val` gives.
+interface Keyframe extends TimeAnimateValue {
+	readonly points?: number
+}
+
+// An anim's value list, or without one the two keyframes its from, to and by stand for: from its start (the attribute's
+// own value when it names none) to its end, or to its start plus by. A blank attribute names nothing. A discrete one
+// holds each for half its duration, and an end without a start for all of it, as SMIL has it.
+function keyframesOf(behavior: Extract<Behavior, { type: "anim" }>, entry: AttributeEntry | undefined): readonly Keyframe[] {
+	const given = (value: string | undefined): string | undefined => (value === undefined || value.trim() === "" ? undefined : value)
+	const to = given(behavior.to)
+	const by = given(behavior.by)
+
+	if (behavior.tavLst.length > 0 || (to === undefined && by === undefined)) return behavior.tavLst
+
+	const from = given(behavior.from)
+	const start = from ?? restingValue(entry)
+	const discrete = behavior.calcmode === "discrete"
+	const last = discrete ? 50000 : 100000
+
+	if (to !== undefined && (start === undefined || (discrete && from === undefined))) return [{ tm: 0, val: to }]
+	if (start === undefined) return []
+	if (to !== undefined || by === undefined)
+		return [
+			{ tm: 0, val: start },
+			{ tm: last, val: to ?? start }
+		]
+
+	const sized = entry?.route === "fontSize"
+	const startPoints = sized ? pointsOf(start) : undefined
+	const byPoints = sized ? pointsOf(by) : undefined
+
+	// A factor and points add up apart.
+	return [
+		{ tm: 0, val: start },
+		{
+			tm: last,
+			val: `(${startPoints === undefined ? start : "0"})+(${byPoints === undefined ? by : "0"})`,
+			points: (startPoints ?? 0) + (byPoints ?? 0)
+		}
+	]
 }
 
 function trackKind(behavior: Behavior): Track["kind"] {
@@ -806,14 +874,16 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 
 		switch (behavior.type) {
 			case "anim": {
-				const times = new Float64Array(behavior.tavLst.length)
-				const values = new Float64Array(behavior.tavLst.length)
+				const keyframes = keyframesOf(behavior, entry)
+				const times = new Float64Array(keyframes.length)
+				const values = new Float64Array(keyframes.length)
+				const points = entry?.route === "fontSize" ? new Float64Array(keyframes.length) : undefined
 				const valueFormulas: (Formula | undefined)[] = []
 				const fmlas: (Formula | undefined)[] = []
 				const strings: (string | undefined)[] = []
 				const colors: (Rgba | undefined)[] = []
 
-				behavior.tavLst.forEach((tav, k) => {
+				keyframes.forEach((tav, k) => {
 					times[k] = tav.tm === "indefinite" ? Number.NaN : tav.tm / 100000
 					fmlas.push(tav.fmla === undefined ? undefined : formula(tav.fmla))
 
@@ -824,12 +894,18 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 					strings.push(undefined)
 					colors.push(colorOf(val, options))
 
+					if (points !== undefined) points[k] = tav.points ?? 0
+
 					if (typeof val === "number") values[k] = val
 					else if (typeof val === "boolean") values[k] = val ? 1 : 0
 					else if (typeof val === "string") {
 						const number = Number(val)
+						const size = points === undefined ? undefined : pointsOf(val)
 
-						if (val.trim() !== "" && Number.isFinite(number)) values[k] = number
+						if (points !== undefined && size !== undefined) {
+							values[k] = 0
+							points[k] = size
+						} else if (val.trim() !== "" && Number.isFinite(number)) values[k] = number
 						else {
 							valueFormulas[k] = formula(val)
 							strings[k] = val
@@ -841,7 +917,7 @@ export function compile(slide: SlideNode, layers: LayerIndex, budgets: TimingBud
 				if (times.length > 0 && times.every(Number.isNaN))
 					for (let k = 0; k < times.length; k++) times[k] = times.length === 1 ? 0 : k / (times.length - 1)
 
-				extra = { times, values, valueFormulas, fmlas, strings, colors }
+				extra = { times, values, valueFormulas, fmlas, strings, colors, ...(points === undefined ? {} : { points }) }
 
 				break
 			}
@@ -1029,7 +1105,7 @@ type LoggedEvent = readonly [TimeEvent, number]
 interface SampleState {
 	filter: LayerState["filter"] | undefined
 	dom: Record<string, number | string | boolean> | undefined
-	fontSize: number | undefined
+	fontSize: LayerState["fontSize"] | undefined
 	media: LayerState["media"] | undefined
 }
 
@@ -1085,6 +1161,8 @@ class Instance implements TimegraphInstance {
 	private readonly armed: number[] = []
 	private readonly vars = new Float64Array(5)
 	private readonly point = new Float64Array(2)
+	// The points of the font size animValue() last sampled.
+	private points = 0
 	// sample()'s scratch, kept across frames: a show samples at display rate, so nothing here is allocated per frame.
 	// Per node: active or frozen at the sampled time.
 	private readonly alive: Uint8Array
@@ -1944,7 +2022,8 @@ class Instance implements TimegraphInstance {
 	}
 
 	// The anim's value at progress `u`: keyframes interpolated (or held, calcmode discrete), each formula evaluated with
-	// the layer's geometry, the keyframe's fmla applied with $ = the interpolated value.
+	// the layer's geometry, the keyframe's fmla applied with $ = the interpolated value. A font size's points are left in
+	// this.points.
 	private animValue(compiled: CompiledBehavior, u: number, layer: number): number | string | undefined {
 		const times = compiled.times
 		const values = compiled.values
@@ -1989,7 +2068,9 @@ class Instance implements TimegraphInstance {
 		const f = next === k || span <= 0 || behavior.calcmode === "discrete" ? 0 : (u - (times[k] ?? 0)) / span
 		const value = next === k ? a : a + (valueAt(next) - a) * Math.min(1, Math.max(0, f))
 		const fmla = compiled.fmlas?.[k]
+		const points = compiled.points
 
+		if (points !== undefined) this.points = (points[k] ?? 0) + ((points[next] ?? 0) - (points[k] ?? 0)) * Math.min(1, Math.max(0, f))
 		if (fmla === undefined) return value
 
 		vars[VAR_VALUE] = value
@@ -2100,9 +2181,10 @@ class Instance implements TimegraphInstance {
 				break
 			}
 			case "fontSize": {
-				const number = typeof value === "number" ? value : Number(value)
+				const size = typeof value === "string" ? pointsOf(value) : undefined
+				const scale = size === undefined ? Number(value) : 0
 
-				if (Number.isFinite(number)) state.fontSize = number
+				if (Number.isFinite(scale)) state.fontSize = { scale, points: size ?? (compiled.points === undefined ? 0 : this.points) }
 
 				break
 			}

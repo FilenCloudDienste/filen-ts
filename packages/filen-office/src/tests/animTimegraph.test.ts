@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import type { LayerState, TimegraphInstance } from "../core/anim/model"
+import type { Behavior, BehaviorCommon, LayerState, TimegraphInstance } from "../core/anim/model"
 import { compile, instantiate } from "../core/anim/timegraph"
 import { PresentationError } from "../core/presentation/model"
 import { BUDGETS, TimingBuilder, animatedSlide, layersOf, shape } from "./animFixtures"
@@ -335,5 +335,144 @@ describe("the timegraph", () => {
 
 		expect(() => compile(animatedSlide(tree, SHAPES), LAYERS, { ...BUDGETS, nodesPerSlide: 5 })).toThrow(PresentationError)
 		expect(() => compile(animatedSlide(tree, SHAPES), LAYERS, { ...BUDGETS, depth: 3 })).toThrow(/deeper/u)
+	})
+})
+
+describe("an anim given by from, to or by", () => {
+	type Anim = Extract<Behavior, { type: "anim" }>
+
+	// Layer 2 (shape 4, x 400..600 and y 0..100 of a 960 by 720 slide) at `at` ms, half way through, and at the end of the
+	// anim.
+	function played(attribute: string, values: Partial<Anim>, additive?: BehaviorCommon["additive"], at = 500): [LayerState, LayerState] {
+		const t = started(b =>
+			b.root([
+				b.mainSeq([
+					b.click([
+						[
+							0,
+							[
+								b.effect(4, { presetClass: "emph", nodeType: "clickEffect" }, 0, [
+									b.behavior(
+										{
+											type: "anim",
+											common: {
+												target: { kind: "shape", shape: 4 },
+												attrNames: [attribute],
+												...(additive === undefined ? {} : { additive })
+											},
+											calcmode: "lin",
+											valueType: "num",
+											tavLst: [],
+											...values
+										},
+										{ dur: 1000 }
+									)
+								])
+							]
+						]
+					])
+				])
+			])
+		)
+
+		t.fire({ kind: "next" }, 0)
+
+		return [layer(t.sample(at), 2), layer(t.sample(1000), 2)]
+	}
+
+	const dx = (states: readonly LayerState[]): number[] => states.map(state => Math.round((state.matrix[4] ?? 0) * 1000) / 1000)
+
+	it("moves between its ends, numbers or formulas, from the layer's own place when it names no start", () => {
+		expect(dx(played("ppt_x", { from: "(-#ppt_w/2)", to: "(#ppt_x)" }))).toEqual([-300, 0])
+		expect(dx(played("ppt_x", { to: "1" }))).toEqual([230, 460])
+		expect(dx(played("ppt_x", { from: "0", by: "0.5" }))).toEqual([-260, -20])
+		// Nothing to go to.
+		expect(dx(played("ppt_x", { from: "0" }))).toEqual([0, 0])
+	})
+
+	it("adds by to its start once, additive or not", () => {
+		for (const additive of [undefined, "base", "sum"] as const) {
+			expect(dx(played("ppt_x", { by: "(#ppt_w*0.5)" }, additive))).toEqual([50, 100])
+			expect(played("ppt_w", { by: "(#ppt_w)" }, additive).map(state => state.matrix[0])).toEqual([1.5, 2])
+			expect(played("style.rotation", { by: "90" }, additive).map(state => Math.round(rotation(state)))).toEqual([45, 90])
+		}
+
+		expect(played("style.opacity", { by: "-0.5" }).map(state => state.opacity)).toEqual([0.75, 0.5])
+		expect(played("style.opacity", { to: "0" }).map(state => state.opacity)).toEqual([0.5, 0])
+	})
+
+	it("holds a discrete anim's end from its begin, or from half way when it has a start", () => {
+		const states = (values: Partial<Anim>, attribute = "ppt_x"): [LayerState, LayerState] =>
+			played(attribute, { calcmode: "discrete", ...values }, undefined, 499)
+
+		expect(dx(states({ to: "1" }))).toEqual([460, 460])
+		expect(states({ to: "0.5" }, "style.opacity").map(state => state.opacity)).toEqual([0.5, 0.5])
+		expect(states({ to: "24pt" }, "style.fontSize").map(state => state.fontSize)).toEqual([
+			{ scale: 0, points: 24 },
+			{ scale: 0, points: 24 }
+		])
+		expect(dx(states({ by: "(#ppt_w*0.5)" }))).toEqual([0, 100])
+		expect(dx(states({ from: "0", to: "1" }))).toEqual([-500, 460])
+		expect(dx(played("ppt_x", { calcmode: "discrete", by: "(#ppt_w*0.5)" }))).toEqual([100, 100])
+	})
+
+	it("takes a blank start, end or offset as not given", () => {
+		expect(dx(played("ppt_x", { from: "", to: " ", by: "" }))).toEqual([0, 0])
+		expect(dx(played("ppt_x", { from: "", to: "1" }))).toEqual([230, 460])
+		expect(dx(played("ppt_x", { to: "", by: "(#ppt_w*0.5)" }))).toEqual([50, 100])
+	})
+
+	it("plays the value list instead when it has one", () => {
+		const tavLst = [
+			{ tm: 0, val: "#ppt_x" },
+			{ tm: 100000, val: "#ppt_x+0.25" }
+		]
+
+		expect(dx(played("ppt_x", { tavLst, from: "0", to: "0" }))).toEqual([120, 240])
+	})
+
+	it("sizes text by a factor of its own size, or to a size in points", () => {
+		const sizes = (values: Partial<Anim>): (LayerState["fontSize"] | undefined)[] =>
+			played("style.fontSize", values).map(state => state.fontSize)
+
+		for (const values of [
+			{ to: "1.5" },
+			{ by: "0.5" },
+			{
+				tavLst: [
+					{ tm: 0, val: "1" },
+					{ tm: 100000, val: 1.5 }
+				]
+			}
+		])
+			expect(sizes(values)).toEqual([
+				{ scale: 1.25, points: 0 },
+				{ scale: 1.5, points: 0 }
+			])
+
+		expect(sizes({ to: "24pt" })).toEqual([
+			{ scale: 0.5, points: 12 },
+			{ scale: 0, points: 24 }
+		])
+		expect(sizes({ from: "18pt", to: "24pt" })).toEqual([
+			{ scale: 0, points: 21 },
+			{ scale: 0, points: 24 }
+		])
+		expect(sizes({ by: "6pt" })).toEqual([
+			{ scale: 1, points: 3 },
+			{ scale: 1, points: 6 }
+		])
+		expect(sizes({ by: "-10pt" })).toEqual([
+			{ scale: 1, points: -5 },
+			{ scale: 1, points: -10 }
+		])
+		expect(sizes({ from: "18pt", by: "6pt" })).toEqual([
+			{ scale: 0, points: 21 },
+			{ scale: 0, points: 24 }
+		])
+		expect(sizes({ from: "18pt", by: "0.5" })).toEqual([
+			{ scale: 0.25, points: 18 },
+			{ scale: 0.5, points: 18 }
+		])
 	})
 })

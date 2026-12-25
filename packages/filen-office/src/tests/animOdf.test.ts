@@ -239,6 +239,80 @@ describe("ODF timing", () => {
 		expect(sameModel(read(pageOf(out)), edited)).toBe(true)
 	})
 
+	// The main sequence's anim:animate with `attributes` instead of its own values.
+	const animate = (attributes: string): Page =>
+		pageOf(
+			`<anim:par presentation:node-type="timing-root">${MAIN.replace(
+				'smil:attributeName="y" smil:values="1+height/2;y" smil:keyTimes="0;1"',
+				attributes
+			)}</anim:par>`
+		)
+	const isAnim = (node: TimeNode): boolean => node.kind === "behavior" && node.behavior.type === "anim"
+
+	it("keeps an anim:animate given by a value to go to or to add, and writes it without a value list", () => {
+		for (const [attributes, held] of [
+			['smil:attributeName="x" smil:by="(width*0.50)" smil:additive="sum"', { by: "(#ppt_w*0.50)" }],
+			['smil:attributeName="y" smil:to="y"', { to: "#ppt_y" }],
+			['smil:attributeName="x" smil:from="0" smil:by="0.5"', { from: "0", by: "0.5" }],
+			['smil:attributeName="font-size" smil:to="1.5pt"', { to: "1.5" }],
+			['smil:attributeName="font-size" smil:to="24pt"', { to: "24pt" }],
+			['smil:attributeName="font-size" smil:by="-0.5pt"', { by: "-0.5" }],
+			['smil:attributeName="font-size" smil:by="-10pt"', { by: "-10pt" }],
+			['smil:attributeName="font-size" smil:by="-1000%"', { by: "-10" }]
+		] as const) {
+			const page = animate(attributes)
+			const edited = read(page)
+			const anim = find(edited, isAnim)
+
+			expect(anim).toMatchObject({ behavior: { ...held, tavLst: [] } })
+
+			anim.ctn.dur = 700
+
+			for (const [source, out] of [
+				[page, odpTimingMarkup({ fragment: page.fragment, shapes: page.shapes }, edited, read(page))],
+				[undefined, odpTimingMarkup({ fragment: undefined, shapes: page.shapes }, edited, undefined)]
+			] as const) {
+				const written = text(source, out)
+
+				expect(written).toContain('smil:dur="0.7s"')
+
+				for (const attribute of attributes.split(/ (?=smil:)/u)) expect(written.split(attribute)).toHaveLength(2)
+
+				expect(written).not.toMatch(/smil:values|smil:keyTimes/u)
+				expect(find(read(pageOf(written)), isAnim)).toMatchObject({ behavior: { ...held, tavLst: [] } })
+			}
+		}
+	})
+
+	it("spreads values without key times over the duration, each discrete one held as long as the others", () => {
+		const times = (attributes: string): unknown[] => {
+			const node = find(read(animate(`smil:attributeName="x" ${attributes}`)), isAnim)
+
+			return node.kind === "behavior" && node.behavior.type === "anim" ? node.behavior.tavLst.map(tav => tav.tm) : []
+		}
+
+		expect(times('smil:values="0;1;2"')).toEqual([0, 50000, 100000])
+		expect(times('smil:from="0" smil:to="1"')).toEqual([0, 100000])
+		expect(times('smil:values="0;1;2;3" smil:calcMode="discrete"')).toEqual([0, 25000, 50000, 75000])
+		expect(times('smil:from="0" smil:to="1" smil:calcMode="discrete"')).toEqual([0, 50000])
+		expect(times('smil:values="1" smil:calcMode="discrete"')).toEqual([0])
+	})
+
+	it("reads a font size as the factor LibreOffice writes in points, a percentage or a size in points", () => {
+		const values = (list: string): unknown[] => {
+			const node = find(read(animate(`smil:attributeName="font-size" smil:values="${list}" smil:keyTimes="0;1"`)), isAnim)
+
+			return node.kind === "behavior" && node.behavior.type === "anim" ? node.behavior.tavLst.map(tav => tav.val) : []
+		}
+
+		expect(values("1pt;1.5pt")).toEqual([1, 1.5])
+		expect(values("100%;150%")).toEqual([1, 1.5])
+		expect(values("1;1.5")).toEqual([1, 1.5])
+		expect(values("18pt;24pt")).toEqual(["18pt", "24pt"])
+		expect(values("18;24")).toEqual(["18pt", "24pt"])
+		expect(values("-1.5pt;-6pt")).toEqual([-1.5, "-6pt"])
+	})
+
 	it("maps ECMA presets to LibreOffice's names and back", () => {
 		expect(presetToOdf("entr", 2, 4)).toEqual({ id: "ooo-entrance-fly-in", subtype: "from-bottom" })
 		expect(presetToOdf("entr", 5, 10)).toEqual({ id: "ooo-entrance-checkerboard", subtype: "across" })

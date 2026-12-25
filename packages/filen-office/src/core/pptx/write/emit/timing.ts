@@ -17,8 +17,8 @@ import type {
 } from "../../../anim/model"
 import { colorXml } from "../../../presentation/render/markup"
 import { refused, type ColorModel, type Refused, type ShapeNode, type SlideNode, type SlideRef } from "../../../presentation/model"
-import { encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../../xml/index"
 import { concatBytes } from "../../../xml/bytes"
+import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../../xml/index"
 import { G, partReader, type PartReader } from "../../read/xml"
 import type { EmitPiece, EmitResult, PptxEmitFamily } from "../types"
 import {
@@ -47,7 +47,7 @@ const ELEMENT_MODELED: Readonly<Record<string, ReadonlySet<string>>> = {
 	par: new Set(),
 	excl: new Set(),
 	seq: new Set(["concurrent", "prevAc", "nextAc"]),
-	anim: new Set(["calcmode", "valueType"]),
+	anim: new Set(["calcmode", "valueType", "by", "from", "to"]),
 	animClr: new Set(["clrSpc", "dir"]),
 	animEffect: new Set(["transition", "filter", "prLst"]),
 	animMotion: new Set(["origin", "path", "pathEditMode", "rAng", "ptsTypes"]),
@@ -59,6 +59,7 @@ const ELEMENT_MODELED: Readonly<Record<string, ReadonlySet<string>>> = {
 	video: new Set(["fullScrn"])
 }
 
+const NONE_MODELED: ReadonlySet<string> = new Set()
 const BHVR_MODELED: ReadonlySet<string> = new Set(["additive", "accumulate", "xfrmType", "from", "to", "by", "rctx", "override"])
 const MEDIA_MODELED: ReadonlySet<string> = new Set(["vol", "mute", "numSld", "showWhenStopped"])
 
@@ -129,7 +130,8 @@ class TimingWriter {
 
 		if (source >= 0 && this.same(tree, pristine)) return out.hole(source).out
 
-		out.text("<p:timing>")
+		// The lists keep the attributes of their source tags: a prefix the copied markup uses can be declared on any of them.
+		out.text(`<p:timing${this.unmodeled(source, NONE_MODELED)}>`)
 		mergeChildren(
 			context,
 			source,
@@ -143,7 +145,7 @@ class TimingWriter {
 							: tree.builds.length === 0
 								? ""
 								: new Pieces()
-										.text("<p:bldLst>")
+										.text(`<p:bldLst${this.unmodeled(child, NONE_MODELED)}>`)
 										.append(this.builds(tree.builds, pristine?.builds ?? []))
 										.text("</p:bldLst>").out
 				}
@@ -198,7 +200,7 @@ class TimingWriter {
 		const r = readerOf(this.context)
 		let written = false
 
-		out.text("<p:tnLst>")
+		out.text(`<p:tnLst${this.unmodeled(source, NONE_MODELED)}>`)
 
 		// The one root time node; anything else the source list holds stays where it was.
 		if (source >= 0 && r !== undefined) {
@@ -237,7 +239,7 @@ class TimingWriter {
 		const base = source >= 0 && r !== undefined && r.group(source) === G.P && r.local(source) === local ? source : -1
 		const slots: Slot[] = []
 
-		out.text(`<p:${local}${elementAttributes(node)}${this.unmodeled(base, ELEMENT_MODELED[local] ?? new Set())}>`)
+		out.text(`<p:${local}${elementAttributes(node)}${this.unmodeled(base, ELEMENT_MODELED[local] ?? NONE_MODELED)}>`)
 
 		if (node.kind === "behavior") {
 			const behavior = node.behavior
@@ -370,7 +372,7 @@ class TimingWriter {
 
 		if (children.length === 0 && kept.length === 0) return ""
 
-		out.text(`<p:${local}>`)
+		out.text(`<p:${local}${this.unmodeled(source, NONE_MODELED)}>`)
 
 		for (const child of children) out.append(this.node(child))
 		for (const child of kept) out.hole(child)
@@ -551,7 +553,7 @@ function elementAttributes(node: TimeNode): string {
 
 	switch (b.type) {
 		case "anim":
-			return `${attr("calcmode", b.calcmode)}${attr("valueType", b.valueType)}`
+			return `${attr("calcmode", b.calcmode)}${attr("valueType", b.valueType)}${attr("by", b.by)}${attr("from", b.from)}${attr("to", b.to)}`
 		case "animClr":
 			return `${attr("clrSpc", b.clrSpc)}${attr("dir", b.dir)}`
 		case "animEffect":
@@ -694,7 +696,8 @@ const BUILD_MODELED: Readonly<Record<Build["kind"], ReadonlySet<string>>> = {
 }
 
 // A build entry from the model; `base` (its source element, or -1) gives the attributes and children the model does not
-// hold. A graphic build's sub-element follows the frame's kind: a:bldChart for a chart, a:bldDgm for a diagram.
+// hold. A graphic build's sub-element is the one it was read with, else the frame's kind: a:bldChart for a chart,
+// a:bldDgm for a diagram (which has no animBg).
 function buildPieces(context: EmitContext, build: Build, charts: ReadonlySet<number>, base: number): readonly EmitPiece[] {
 	const head = `${attr("spid", build.shape)}${attr("grpId", build.grpId)}`
 	const extra = base < 0 ? "" : unmodeledAttributes(context, base, BUILD_MODELED[build.kind])
@@ -710,12 +713,14 @@ function buildPieces(context: EmitContext, build: Build, charts: ReadonlySet<num
 		case "bldOleChart":
 			open = `<p:bldOleChart${head}${attr("bld", build.bld)}${attr("animBg", build.animBg)}${extra}`
 			break
-		case "bldGraphic":
-			return [
-				build.whole
-					? `<p:bldGraphic${head}${extra}><p:bldAsOne/></p:bldGraphic>`
-					: `<p:bldGraphic${head}${extra}><p:bldSub><a:${charts.has(build.shape) ? "bldChart" : "bldDgm"}${attr("bld", build.bld)}/></p:bldSub></p:bldGraphic>`
-			]
+		case "bldGraphic": {
+			const chart = build.sub === undefined ? charts.has(build.shape) : build.sub === "chart"
+			const sub = chart
+				? `<a:bldChart${attr("bld", build.bld)}${attr("animBg", build.animBg)}/>`
+				: `<a:bldDgm${attr("bld", build.bld)}/>`
+
+			return [`<p:bldGraphic${head}${extra}>${build.whole ? "<p:bldAsOne/>" : `<p:bldSub>${sub}</p:bldSub>`}</p:bldGraphic>`]
+		}
 	}
 
 	const document = context.document
@@ -781,9 +786,8 @@ function content(value: unknown): unknown {
 
 const HELD = { part: "held", epoch: -1 }
 
-// `raw` (a p:timing, or an mc:AlternateContent holding one, that an inverse held) read again in the scope of the part's
-// root; undefined when it does not read.
-function readHeld(context: EmitContext, raw: Uint8Array): { readonly document: XmlDocument; readonly timing: TimingTree } | undefined {
+// Markup of the part parsed on its own, in the scope of the part's root.
+function parsedInPart(context: EmitContext, markup: readonly Uint8Array[]): XmlDocument {
 	const scope = context.document === undefined ? new Map<string, string>() : rootScope(context.document)
 
 	for (const prefix of ["p", "a", "r", "mc"]) if (!scope.has(prefix)) scope.set(prefix, URIS[prefix] ?? "")
@@ -792,8 +796,14 @@ function readHeld(context: EmitContext, raw: Uint8Array): { readonly document: X
 
 	for (const [prefix, uri] of scope) declarations += ` ${prefix === "" ? "xmlns" : `xmlns:${prefix}`}="${escapeAttribute(uri)}"`
 
+	return parseXml(concatBytes([encodeUtf8(`<p:sld${declarations}>`), ...markup, encodeUtf8("</p:sld>")]))
+}
+
+// `raw` (a p:timing, or an mc:AlternateContent holding one, that an inverse held) read again in the scope of the part's
+// root; undefined when it does not read.
+function readHeld(context: EmitContext, raw: Uint8Array): { readonly document: XmlDocument; readonly timing: TimingTree } | undefined {
 	try {
-		const document = parseXml(concatBytes([encodeUtf8(`<p:sld${declarations}>`), raw, encodeUtf8("</p:sld>")]))
+		const document = parsedInPart(context, [raw])
 		const timing = readTiming(
 			{ reader: partReader(document), ...HELD, budgets: DEFAULT_PRESENTATION_BUDGETS.timing },
 			document.documentElement()
@@ -844,8 +854,49 @@ function readsAs(context: EmitContext, raw: Uint8Array, tree: TimingTree): boole
 	)
 }
 
-// A slide's timing in its place (`container`, the source's timingContainer, or -1). A timing that names a media
-// bookmark (p14), or one the source held in mc:AlternateContent, is written as one: the timing in its p14 Choice (the
+const P14_USE = /[\s<]p14:/u
+
+// Whether what a timing's pieces copy from the source (or an inverse held) names the p14 prefix; the model holds no
+// bounce ends.
+function copiesP14(document: XmlDocument | undefined, pieces: readonly EmitPiece[]): boolean {
+	return pieces.some(piece => {
+		if (typeof piece === "string") return P14_USE.test(piece)
+		if (piece instanceof Uint8Array) return P14_USE.test(decodeUtf8(piece))
+
+		return document !== undefined && P14_USE.test(decodeUtf8(document.raw(piece.hole)))
+	})
+}
+
+// Whether `container` is a bare p:timing that uses p14 itself and `pieces`, written in its place, still declare the prefix
+// wherever they use it (an edit can drop the element that declared it).
+function bareWithP14(context: EmitContext, r: PartReader, container: number, pieces: readonly EmitPiece[]): boolean {
+	const source = r.document
+
+	if (!r.is(container, G.P, "timing") || !P14_USE.test(decodeUtf8(source.raw(container)))) return false
+	// Into another part, whose root declares the writer's prefixes.
+	if (context.copier !== undefined) return true
+
+	const document = parsedInPart(
+		context,
+		pieces.map(piece => (typeof piece === "string" ? encodeUtf8(piece) : piece instanceof Uint8Array ? piece : source.raw(piece.hole)))
+	)
+	const written = partReader(document)
+	const bound = (node: number): boolean => {
+		const named = document.prefix(node) === "p14" || document.attributes(node).some(attribute => attribute.name.startsWith("p14:"))
+
+		if (named && written.namespaces.uri(node, "p14") === undefined) return false
+
+		for (let child = written.first(node); child >= 0; child = written.next(child)) if (!bound(child)) return false
+
+		return true
+	}
+
+	return bound(document.documentElement())
+}
+
+// A slide's timing in its place (`container`, the source's timingContainer, or -1). A timing the source held in
+// mc:AlternateContent, or one that needs p14 (it names a media bookmark, or copies p14 markup such as a bounce end that
+// is not already in a bare p:timing that goes on declaring it), is written as one: the timing in its p14 Choice (the
 // source's Choice start tag kept), and a Fallback written again from the model with each bookmark condition a click on
 // its clip, as PowerPoint writes it for readers without p14. Anything else is the bare p:timing. No timing: nothing.
 export function timingSlotPieces(
@@ -861,22 +912,25 @@ export function timingSlotPieces(
 
 	const r = readerOf(context)
 	const document = context.document
-	const bookmarks = hasBookmarkTriggers(tree)
+	const pieces = timingPieces(context, tree, shapes)
+	const alternate = r !== undefined && container >= 0 && r.is(container, G.MC, "AlternateContent")
+	const needsP14 =
+		hasBookmarkTriggers(tree) ||
+		(!(alternate && tree.alternate !== undefined) &&
+			copiesP14(document, pieces) &&
+			!(r !== undefined && container >= 0 && bareWithP14(context, r, container, pieces)))
 	// The source's AlternateContent is rewritten for a timing read from one or one that needs p14; a timing from a bare
 	// p:timing without p14 (an undo back past the edit that made the AlternateContent) is the bare p:timing again.
-	const ac =
-		r !== undefined && container >= 0 && r.is(container, G.MC, "AlternateContent") && (bookmarks || tree.alternate !== undefined)
-			? container
-			: -1
+	const ac = alternate && (needsP14 || tree.alternate !== undefined) ? container : -1
 
-	if (ac < 0 && !bookmarks) return timingPieces(context, tree, shapes)
+	if (ac < 0 && !needsP14) return pieces
 
 	const fallback = timingPieces({ ...context, document: undefined, mode: "model" }, bookmarkTriggersAsClicks(tree), shapes)
 
 	if (ac < 0 || r === undefined || document === undefined) {
 		return new Pieces()
 			.text(`<mc:AlternateContent xmlns:mc="${MC_URI}"><mc:Choice xmlns:p14="${P14_URI}" Requires="p14">`)
-			.append(timingPieces(context, tree, shapes))
+			.append(pieces)
 			.text("</mc:Choice><mc:Fallback>")
 			.append(fallback)
 			.text("</mc:Fallback></mc:AlternateContent>").out
@@ -895,7 +949,7 @@ export function timingSlotPieces(
 	for (let child = document.firstChild(ac); child >= 0; child = document.nextSibling(child)) {
 		if (child === read) {
 			out.append([startTag(context, read)])
-				.append(timingPieces(context, tree, shapes))
+				.append(pieces)
 				.text(endTag(context, read))
 		} else if (r.is(child, G.MC, "Fallback")) {
 			out.text(`<${fallbackTag}>`).append(fallback).text(`</${fallbackTag}>`)

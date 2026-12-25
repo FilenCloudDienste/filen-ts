@@ -10,7 +10,7 @@ import { emitPptxTiming } from "../core/pptx/write/emit/timing"
 import { sameModel, type EmitContext } from "../core/pptx/write/emit/shape"
 import { assemble } from "../core/pptx/write/splice"
 import { decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../core/xml/index"
-import { TIMING_XML } from "./animFixtures"
+import { P14, TIMING_XML } from "./animFixtures"
 import { NS } from "./pptxFixtures"
 
 // p:timing through the reader and the timing emit: what the model holds, untouched timing as its source span, an edit
@@ -84,6 +84,11 @@ function emit(timing: TimingTree | undefined, ctx: EmitContext): string {
 
 function reread(markup: string): TimingTree {
 	return read(parseXml(encodeUtf8(slideXml(markup))))
+}
+
+// A p:cBhvr of shape 2 with its cTn `id`.
+function bhvr(id: number, attribute: string): string {
+	return `<p:cBhvr><p:cTn id="${String(id)}" dur="500"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl><p:attrNameLst><p:attrName>${attribute}</p:attrName></p:attrNameLst></p:cBhvr>`
 }
 
 describe("pptx timing", () => {
@@ -219,6 +224,66 @@ describe("pptx timing", () => {
 		expect(emit(undefined, context(document, read(document)))).toBe("")
 	})
 
+	it("reads keyframe times written as numbers, percentages or indefinite", () => {
+		const times = ["0", "50000", "100000", "0%", "50%", "100%", " indefinite ", "none"]
+		const tree = reread(
+			`<p:timing><p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:anim>${bhvr(2, "ppt_x")}<p:tavLst>${times
+				.map(tm => `<p:tav tm="${tm}"/>`)
+				.join("")}<p:tav/></p:tavLst></p:anim></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`
+		)
+		const anim = node(tree, 2)
+
+		expect(anim.kind === "behavior" && anim.behavior.type === "anim" ? anim.behavior.tavLst.map(tav => tav.tm) : []).toEqual([
+			0,
+			50000,
+			100000,
+			0,
+			50000,
+			100000,
+			"indefinite",
+			0,
+			0
+		])
+	})
+
+	it("holds an anim's own from, to and by, and writes each once with no value list", () => {
+		const markup = `<p:timing><p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:anim by="(#ppt_w*0.1)" from="0" to="1.5" calcmode="lin" valueType="num">${bhvr(2, "style.fontSize")}</p:anim></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`
+		const source = parseXml(encodeUtf8(slideXml(markup)))
+		const edited = read(source)
+		const anim = node(edited, 2)
+
+		expect(anim).toMatchObject({ behavior: { type: "anim", from: "0", to: "1.5", by: "(#ppt_w*0.1)", tavLst: [] } })
+		// The attributes of p:cBhvr are its own.
+		expect(anim.kind === "behavior" && "common" in anim.behavior ? anim.behavior.common : {}).not.toHaveProperty("to")
+
+		anim.ctn.dur = 700
+
+		for (const out of [emit(edited, context(source, read(source))), emit(edited, context(undefined, undefined))]) {
+			for (const attribute of [' from="0"', ' to="1.5"', ' by="(#ppt_w*0.1)"']) expect(out.split(attribute)).toHaveLength(2)
+
+			expect(out).toMatch(/<p:anim [^>]*to="1.5"/)
+			expect(out).toContain('dur="700"')
+			expect(out).not.toContain("tavLst")
+			expect(sameModel(reread(out), edited)).toBe(true)
+		}
+	})
+
+	it("reads a graphic build's sub-element and writes the same one from the model", () => {
+		const builds =
+			'<p:bldGraphic spid="7" grpId="0"><p:bldSub><a:bldChart bld="series" animBg="0"/></p:bldSub></p:bldGraphic>' +
+			'<p:bldGraphic spid="8" grpId="0"><p:bldSub><a:bldDgm bld="lvlOne"/></p:bldSub></p:bldGraphic>' +
+			'<p:bldGraphic spid="9" grpId="0"><p:bldAsOne/></p:bldGraphic>'
+		const tree = reread(`<p:timing><p:tnLst><p:par><p:cTn id="1"/></p:par></p:tnLst><p:bldLst>${builds}</p:bldLst></p:timing>`)
+
+		expect(tree.builds).toMatchObject([
+			{ kind: "bldGraphic", shape: 7, whole: false, sub: "chart", bld: "series", animBg: false },
+			{ kind: "bldGraphic", shape: 8, whole: false, sub: "dgm", bld: "lvlOne" },
+			{ kind: "bldGraphic", shape: 9, whole: true }
+		])
+		// No shape of the slide reads as a chart here (its part missing), and the build is still a chart's.
+		expect(emit(tree, context(undefined, undefined))).toContain(`<p:bldLst>${builds}</p:bldLst>`)
+	})
+
 	it("refuses a hostile tree past the node budget", () => {
 		expect(() =>
 			readTiming(
@@ -231,5 +296,138 @@ describe("pptx timing", () => {
 				document.documentElement()
 			)
 		).toThrow(/time nodes/u)
+	})
+})
+
+describe("p14 markup in a rewritten timing", () => {
+	// A spin with a bounce end, as PowerPoint writes it under a Choice that declares p14.
+	const effect = (declared = ""): string =>
+		`<p:par><p:cTn${declared} id="3" presetID="8" presetClass="emph" presetSubtype="0" fill="hold" p14:presetBounceEnd="40000"><p:childTnLst><p:animRot by="21600000">${bhvr(4, "r")}</p:animRot></p:childTnLst></p:cTn></p:par>`
+	const timing = (effects: string): string =>
+		`<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" nodeType="tmRoot"><p:childTnLst>${effects}<p:animRot by="60000">${bhvr(5, "r")}</p:animRot></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>`
+	const wrapped = (inner: string): string =>
+		`<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:p14="${P14}" Requires="p14">${inner}</mc:Choice><mc:Fallback>${timing("")}</mc:Fallback></mc:AlternateContent>`
+	const edit = (tree: TimingTree): void => {
+		node(tree, 5).ctn.dur = 900
+	}
+	const expectWrapped = (out: string): void => {
+		expect(out.split("<mc:AlternateContent ")).toHaveLength(2)
+
+		const [choice = "", fallback = ""] = out.split("<mc:Fallback>")
+
+		expect(choice).toContain(`<mc:Choice xmlns:p14="${P14}" Requires="p14"><p:timing>`)
+		expect(choice).toContain('p14:presetBounceEnd="40000"')
+		expect(fallback).toContain("<p:timing>")
+		expect(fallback).toContain('presetID="8"')
+		expect(fallback).not.toContain("p14")
+	}
+
+	it("is written in an mc:AlternateContent when the tree lost the one it was read from", () => {
+		const source = parseXml(encodeUtf8(slideXml(wrapped(timing(effect())))))
+		const edited = read(source)
+
+		delete edited.alternate
+		edit(edited)
+
+		expectWrapped(emit(edited, context(source, read(source))))
+	})
+
+	it("is written in an mc:AlternateContent when an undo puts held bytes back in a slide without one", () => {
+		for (const bare of ["", timing("")]) {
+			const from = parseXml(encodeUtf8(slideXml(timing(effect(` xmlns:p14="${P14}"`)))))
+			const edited = read(from)
+			const held = node(edited, 3).ctn
+
+			held.raw = from.raw(held.src?.format === "pptx" ? held.src.node : -1).slice()
+
+			const visit = (n: TimeNode): void => {
+				delete n.ctn.src
+				n.ctn.children.forEach(visit)
+			}
+
+			visit(edited.root)
+			delete edited.src
+
+			const document = parseXml(encodeUtf8(slideXml(bare)))
+
+			expectWrapped(emit(edited, context(document, bare === "" ? undefined : read(document))))
+		}
+	})
+
+	it("is written in an mc:AlternateContent when the bare source leaves the prefix undeclared", () => {
+		const source = parseXml(encodeUtf8(slideXml(timing(effect()))))
+		const edited = read(source)
+
+		edit(edited)
+
+		expectWrapped(emit(edited, context(source, read(source))))
+	})
+
+	it("stays in the bare p:timing of a source that declares it there, as a timing without any does", () => {
+		for (const effects of ["", effect(` xmlns:p14="${P14}"`)]) {
+			const source = parseXml(encodeUtf8(slideXml(timing(effects))))
+			const edited = read(source)
+
+			edit(edited)
+
+			const out = emit(edited, context(source, read(source)))
+
+			expect(out.startsWith("<p:timing>")).toBe(true)
+			expect(out).toContain('dur="900"')
+		}
+	})
+
+	// The namespace each p14 name of a slide is in.
+	const p14Uses = (slide: string): (string | undefined)[] => {
+		const document = parseXml(encodeUtf8(slide))
+		const r = partReader(document)
+		const uses: (string | undefined)[] = []
+		const visit = (at: number): void => {
+			for (const attribute of document.attributes(at)) if (attribute.name.startsWith("p14:")) uses.push(r.namespaces.uri(at, "p14"))
+			for (let child = r.first(at); child >= 0; child = r.next(child)) visit(child)
+		}
+
+		visit(document.documentElement())
+
+		return uses
+	}
+
+	it("stays in the bare p:timing with its declaration, whichever element of the source makes it", () => {
+		for (const tag of ["<p:sld", "<p:timing", "<p:tnLst", "<p:par", '<p:cTn id="1"', "<p:childTnLst"]) {
+			const slide = slideXml(timing(effect())).replace(tag, `${tag} xmlns:p14="${P14}"`)
+			const source = parseXml(encodeUtf8(slide))
+			const edited = read(source)
+
+			edit(edited)
+
+			const out = emit(edited, context(source, read(source)))
+			const from = slide.indexOf("<p:timing")
+
+			expect(out).toMatch(/^<p:timing[ >]/u)
+			expect(out).toContain('dur="900"')
+			expect(p14Uses(slide.slice(0, from) + out + "</p:sld>")).toEqual([P14])
+		}
+	})
+
+	it("is written in an mc:AlternateContent when an edit drops the element that declares it", () => {
+		const group = `<p:par xmlns:p14="${P14}"><p:cTn id="2"><p:childTnLst>${effect()}</p:childTnLst></p:cTn></p:par>`
+		const source = parseXml(encodeUtf8(slideXml(timing(group))))
+		const edited = read(source)
+
+		edited.root.ctn.children[0] = node(edited, 3)
+
+		expectWrapped(emit(edited, context(source, read(source))))
+	})
+
+	it("keeps the declarations of the build list of a source", () => {
+		const builds = '<p:bldLst xmlns:x="urn:x"><p:bldP spid="2" grpId="0" x:y="1"/><p:bldP spid="3" grpId="0"/></p:bldLst>'
+		const source = parseXml(encodeUtf8(slideXml(timing("").replace("</p:tnLst>", `</p:tnLst>${builds}`))))
+		const edited = read(source)
+
+		edited.builds = edited.builds.slice(0, 1)
+
+		expect(emit(edited, context(source, read(source)))).toContain(
+			'<p:bldLst xmlns:x="urn:x"><p:bldP spid="2" grpId="0" x:y="1"/></p:bldLst>'
+		)
 	})
 })

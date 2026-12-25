@@ -535,6 +535,30 @@ export function formulaFromOdf(text: string): string {
 	return text.replace(/(?<![A-Za-z_#.])(x|y|width|height)(?![A-Za-z_(])/gu, (_, name: string) => FROM_ODF_VARIABLES[name] ?? name)
 }
 
+// A font size of fewer points than this, up or down, is read as a factor: LibreOffice animates sizes by a factor of the text's own and
+// writes it as points (smil:to="1.5pt" for 150%).
+const MAX_FACTOR_POINTS = 5
+
+// An animated font size: a factor of the text's own size as a number, a size in points as "24pt", else as written.
+function fontSizeFromOdf(text: string): number | string {
+	const match = /^\s*(-?\d+(?:\.\d+)?)(pt|%)?\s*$/u.exec(text)
+
+	if (match === null) return text
+
+	const value = Number(match[1])
+
+	return match[2] === "%" ? value / 100 : Math.abs(value) < MAX_FACTOR_POINTS ? value : `${String(value)}pt`
+}
+
+// An animated value of the ECMA attribute `name` for a smil: attribute; a font size factor as LibreOffice writes it.
+function animatedToOdf(name: string | undefined, value: string | number | boolean): string {
+	const number = typeof value === "string" && value.trim() === "" ? Number.NaN : Number(value)
+
+	if (name !== "style.fontSize" || !Number.isFinite(number)) return formulaToOdf(String(value))
+
+	return Math.abs(number) < MAX_FACTOR_POINTS ? `${decimal(number)}pt` : `${decimal(number * 100)}%`
+}
+
 function colorFromOdf(text: string | undefined): ColorModel | undefined {
 	const match = text === undefined ? null : /^#([0-9A-Fa-f]{6})$/u.exec(text.trim())
 
@@ -954,22 +978,33 @@ class OdfTimingReader {
 				const entry = attribute === undefined ? undefined : attributeEntry(attribute)
 				const color = colorFields(entry, target.kind).length > 0 ? colorFromOdf(to) : undefined
 
-				return { type: "set", common, ...(color !== undefined ? { to: color } : to === undefined ? {} : { to }) }
+				const value = to === undefined || attribute !== "style.fontSize" ? to : fontSizeFromOdf(to)
+
+				return { type: "set", common, ...(color !== undefined ? { to: color } : value === undefined ? {} : { to: value }) }
 			}
 			case "anim:animate": {
 				const values = (a.get("smil:values") ?? "").split(";").filter(value => value.trim() !== "")
 				const times = (a.get("smil:keyTimes") ?? "").split(";").map(value => Number(value))
 				const from = a.get("smil:from")
 				const to = a.get("smil:to")
-				const list = values.length > 0 ? values : [from, to].filter((value): value is string => value !== undefined)
+				const by = a.get("smil:by")
 				const formula = a.get("anim:formula")
 				const calc = a.get("smil:calcMode")
+				const sized = attribute === "style.fontSize"
+				// Without a value list, a value to go to from the attribute's own, or one to add, is held as such.
+				const own = values.length === 0 && formula === undefined && (to === undefined ? by !== undefined : from === undefined)
+				const list = values.length > 0 ? values : own ? [] : [from, to].filter((value): value is string => value !== undefined)
+				const held = (local: "from" | "to" | "by", value: string | undefined): { from?: string; to?: string; by?: string } =>
+					!own || value === undefined ? {} : { [local]: sized ? String(fontSizeFromOdf(value)) : formulaFromOdf(value.trim()) }
 
 				return {
 					type: "anim",
 					common,
 					calcmode: calc === "discrete" ? "discrete" : formula !== undefined ? "fmla" : "lin",
 					valueType: "num",
+					...held("from", from),
+					...held("to", to),
+					...held("by", to === undefined ? by : undefined),
 					tavLst: list.map((value, k) => {
 						const time = times[k]
 						const tm =
@@ -977,13 +1012,18 @@ class OdfTimingReader {
 								? Math.round(time * 100000)
 								: list.length === 1
 									? 0
-									: Math.round((k / (list.length - 1)) * 100000)
+									: // A discrete value holds until the next one's time, the last until the end.
+										Math.round((k / (calc === "discrete" ? list.length : list.length - 1)) * 100000)
 						const number = Number(value)
 
 						return {
 							tm,
 							...(formula === undefined ? {} : { fmla: formulaFromOdf(formula) }),
-							val: value.trim() !== "" && Number.isFinite(number) ? number : formulaFromOdf(value.trim())
+							val: sized
+								? fontSizeFromOdf(value)
+								: value.trim() !== "" && Number.isFinite(number)
+									? number
+									: formulaFromOdf(value.trim())
 						}
 					})
 				}
@@ -1322,6 +1362,9 @@ export interface OdpTimingContext {
 	// What the ids this page's timing makes start with: xml:id is unique in the whole document (ODF 1.3 Part 1
 	// §19.914), model shape and time node ids only on their slide, so a writer of several new pages names each apart.
 	readonly idPrefix?: string
+	// An id no element of the document holds, `base` itself when it is free: what the nodes the timing refers to are
+	// named by when it is given.
+	readonly newId?: (base: string) => string
 	// Markup an undo held for one element, read on its own; undefined when it does not read.
 	readonly heldFragment?: (raw: Uint8Array) => Fragment | undefined
 }
@@ -1628,7 +1671,7 @@ class OdfTimingWriter {
 
 		this.pristine = index
 
-		const ids = new Map<number, string>()
+		const ids = new Map<number, string>(context.ids)
 		const visitShapes = (shapes: readonly ShapeNode[]): void => {
 			for (const shape of shapes) {
 				ids.set(shape.id, context.ids?.get(shape.id) ?? odpTargetId(shape, this.fragment, this.prefix))
@@ -1670,7 +1713,9 @@ class OdfTimingWriter {
 						: heldId(node)
 					: this.fragment.attributes(source).get("xml:id")
 
-			this.referenced.set(id, own ?? `${this.prefix}anim${String(id)}`)
+			const made = `${this.prefix}anim${String(id)}`
+
+			this.referenced.set(id, own ?? context.newId?.(made) ?? made)
 		}
 	}
 
@@ -2015,21 +2060,28 @@ class OdfTimingWriter {
 							? undefined
 							: typeof behavior.to === "object"
 								? colorToOdf(behavior.to)
-								: String(behavior.to)
+								: first === "style.fontSize"
+									? animatedToOdf(first, behavior.to)
+									: String(behavior.to)
 					)
 				)
 			case "anim": {
 				const values = behavior.tavLst.map(tav =>
-					tav.val === undefined ? "" : typeof tav.val === "object" ? (colorToOdf(tav.val) ?? "") : formulaToOdf(String(tav.val))
+					tav.val === undefined ? "" : typeof tav.val === "object" ? (colorToOdf(tav.val) ?? "") : animatedToOdf(first, tav.val)
 				)
 				const times = behavior.tavLst.map(tav => (tav.tm === "indefinite" ? "0" : decimal(tav.tm / 100000)))
+				const own = (value: string | undefined): string | undefined =>
+					value === undefined ? undefined : animatedToOdf(first, value)
 				const fmla = behavior.tavLst.find(tav => tav.fmla !== undefined)?.fmla
 
 				return (
 					head +
 					attribute("smil:attributeName", name) +
-					attribute("smil:values", values.join(";")) +
-					attribute("smil:keyTimes", times.join(";")) +
+					(values.length > 0
+						? attribute("smil:values", values.join(";")) + attribute("smil:keyTimes", times.join(";"))
+						: attribute("smil:from", own(behavior.from)) +
+							attribute("smil:to", own(behavior.to)) +
+							attribute("smil:by", own(behavior.by))) +
 					attribute("anim:formula", fmla === undefined ? undefined : formulaToOdf(fmla)) +
 					attribute("smil:calcMode", behavior.calcmode === "discrete" ? "discrete" : undefined)
 				)

@@ -1790,6 +1790,29 @@ describe("stage colour paint", () => {
 		expect(canvases.map(canvas => canvas.style.visibility)).toEqual(["", ""])
 	})
 
+	it("scales a layer's text by a sampled font size: a factor of its own, or a size in points", () => {
+		const stage = buildStageSlide(document, { w: 1280, h: 720 }, [], layerTree(Int32Array.of(0), Int32Array.of(-1)), 1)
+		const render = renderOf(slides[0]!.ref, { texts: { 3: ["Text"] } })
+		const px = Number(/([\d.]+)px/u.exec(render.layers.find(layer => layer.shape.id === 3)?.text?.styles[0]?.font ?? "")?.[1])
+
+		stage.paintDom(render, layer => (layer.shape.id === 3 ? 0 : -1), new Set([0]), painter, undefined)
+
+		const scaled = (scale: number, points: number): string | undefined => {
+			stage.apply(
+				[{ layer: 0, visible: true, opacity: 1, matrix: [1, 0, 0, 1, 0, 0], fontSize: { scale, points } }],
+				new Float64Array(4)
+			)
+
+			return stage.element.querySelector<HTMLElement>(".fo-show-dom")?.style.getPropertyValue("--fo-show-font-scale")
+		}
+
+		expect(scaled(1.5, 0)).toBe("1.5")
+		expect(scaled(0, px * 0.75 * 2)).toBe("2")
+		expect(scaled(0.5, px * 0.75)).toBe("1.5")
+		// Never mirrored.
+		expect(scaled(1, px * -0.75 * 2)).toBe("0")
+	})
+
 	it("tints a by-letter run's glyphs for a colour change (a dim after the build), and shows them as drawn after", () => {
 		const drawn = (range?: { target: "para" | "char"; range: [number, number] }): ShowLayer => ({
 			shape: 3,

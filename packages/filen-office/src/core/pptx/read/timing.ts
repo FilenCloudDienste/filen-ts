@@ -380,19 +380,26 @@ class TimingReader {
 				for (const tav of r.children(r.child(element, G.P, "tavLst"), G.P, "tav")) {
 					const fmla = r.attr(tav, "fmla")
 					const val = this.value(r.child(tav, G.P, "val"))
+					const tm = r.attr(tav, "tm")
 
 					tavLst.push({
-						tm: parseTime(r.attr(tav, "tm")) ?? 0,
+						tm: tm?.trim() === "indefinite" ? "indefinite" : (parsePercent(tm) ?? 0),
 						...(fmla === undefined ? {} : { fmla }),
 						...(val === undefined ? {} : { val })
 					})
 				}
 
-				// p:anim's own by/from/to are not modelled: they stay on its start tag.
+				const from = r.attr(element, "from")
+				const to = r.attr(element, "to")
+				const by = r.attr(element, "by")
+
 				return {
 					type: "anim",
 					common,
 					tavLst,
+					...(from === undefined ? {} : { from }),
+					...(to === undefined ? {} : { to }),
+					...(by === undefined ? {} : { by }),
 					...(calcmode === undefined ? {} : { calcmode }),
 					...(valueType === undefined ? {} : { valueType })
 				}
@@ -578,9 +585,22 @@ class TimingReader {
 				case "bldGraphic": {
 					const sub = r.first(child)
 					const whole = r.is(sub, G.P, "bldAsOne")
-					const kind = r.attr(r.child(sub, G.P, "bldChart"), "bld") ?? r.attr(r.child(sub, G.P, "bldDgm"), "bld")
+					const chart = r.child(sub, G.A, "bldChart")
+					const diagram = r.child(sub, G.A, "bldDgm")
+					const part = chart >= 0 ? "chart" : diagram >= 0 ? "dgm" : undefined
+					const kind = r.attr(chart >= 0 ? chart : diagram, "bld")
+					const animBg = r.bool(chart, "animBg")
 
-					out.push({ kind: "bldGraphic", src, shape, grpId, whole, ...(kind === undefined ? {} : { bld: kind }) })
+					out.push({
+						kind: "bldGraphic",
+						src,
+						shape,
+						grpId,
+						whole,
+						...(part === undefined ? {} : { sub: part }),
+						...(kind === undefined ? {} : { bld: kind }),
+						...(animBg === undefined ? {} : { animBg })
+					})
 
 					break
 				}
