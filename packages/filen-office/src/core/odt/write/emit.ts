@@ -28,6 +28,7 @@ import {
 	noteLead,
 	readProps,
 	sameTabs,
+	shownTabs,
 	withoutLead,
 	type NoteLead,
 	type Props,
@@ -1260,10 +1261,11 @@ export class OdfEmitter {
 				: undefined)
 		const pageNumber = (capNode >= 0 ? context.pageNumberOf?.(document, capNode) : undefined) ?? context.pageNumberOf?.(document, node)
 		// A paragraph whose style's tab stops would show elsewhere (they count from another indent) takes a style of
-		// its own that keeps them in place.
+		// its own that keeps them in place. With tab stops of its own, a source paragraph with the same ones, counted
+		// from the same indent (tabsMoved), shows them there already.
 		const other = context.paragraphSources.get(`${pPrKey}|${markKey}|${listed ? "listed" : "plain"}`)
 		const found =
-			master !== undefined || (listed && this.tabsMove(direct)) || this.restyledTabs(direct)
+			master !== undefined || (listed && !direct.has("tabs") && this.tabsMove(direct)) || this.restyledTabs(direct)
 				? undefined
 				: fits(source)
 					? source
@@ -1513,15 +1515,68 @@ export class OdfEmitter {
 		return differs("left", given.left) || differs("firstLine", given.firstLine)
 	}
 
+	private readonly tabLefts = new Map<StyleChains, Map<string | undefined, number>>()
+
+	// The left margin a paragraph style's tab stops count from (TabsRelativeToIndent), in points: that of the style in its
+	// chain that states them, as the translator places them (0 for the default style's).
+	private tabsLeft(styleId: string | undefined, chains: StyleChains = this.context.chains): number {
+		let known = this.tabLefts.get(chains)
+
+		if (known === undefined) {
+			known = new Map()
+			this.tabLefts.set(chains, known)
+		}
+
+		let left = known.get(styleId)
+
+		if (left !== undefined) return left
+
+		const seen = new Set<string>()
+		let at = styleId !== undefined && chains.has(styleId) ? styleId : chains.defaultParagraphStyle
+
+		while (at !== undefined && !seen.has(at) && !this.statesTabs(at, chains)) {
+			seen.add(at)
+			at = chains.basedOn(at)
+		}
+
+		left = at === undefined || seen.has(at) ? 0 : this.styleLeft(at, chains)
+		known.set(styleId, left)
+
+		return left
+	}
+
+	// Whether a common style states tab stops of its own: in the source, by the edit, or as the save writes one whose
+	// inherited stops the edit moved (OdtWrite.movesTabs).
+	private statesTabs(id: string, chains: StyleChains): boolean {
+		const { sheet, sourceChains } = this.context
+		const style = sheet.commonStyle("paragraph", id)
+
+		if (style?.properties.get("paragraph")?.children.some(item => item.name === "style:tab-stops") === true) return true
+
+		const now = chains.paragraph(id).pPr
+		const base = chains.basedOn(id)
+
+		if (base === undefined ? style === undefined : shownTabs(now) !== shownTabs(chains.paragraph(base).pPr)) return true
+
+		return (
+			style !== undefined &&
+			sourceChains !== undefined &&
+			chains !== sourceChains &&
+			shownTabs(now) !== "" &&
+			!sameTabs(sourceChains.paragraph(id).pPr, now, true) &&
+			this.styleLeft(id, chains) !== this.styleLeft(base, chains)
+		)
+	}
+
 	// Whether the style's tab stops would show elsewhere for the paragraph: they count from its indent
-	// (TabsRelativeToIndent), and it counts from another than its style's.
+	// (TabsRelativeToIndent), and it counts from another than the style stating them.
 	private tabsMove(direct: Props): boolean {
 		if (!this.context.tabsRelativeToIndent) return false
 
 		const styleId = direct.get("pStyle")?.attributes.get("val")
 		const chain = this.context.chains.paragraph(styleId).pPr
 
-		return chain.has("tabs") && this.tabMargin(direct, styleId) !== this.styleLeft(styleId)
+		return shownTabs(chain) !== "" && this.tabMargin(direct, styleId) !== this.tabsLeft(styleId)
 	}
 
 	// Where tab stops count from (TabsRelativeToIndent), in points: the left indent written with any indent of the
@@ -1587,12 +1642,16 @@ export class OdfEmitter {
 
 	private restyledTabs(direct: Props): boolean {
 		const { chains, sourceChains, tabsRelativeToIndent } = this.context
+
+		if (sourceChains === undefined || !tabsRelativeToIndent) return false
+
 		const styleId = direct.get("pStyle")?.attributes.get("val")
+		const now = chains.paragraph(styleId).pPr
 
 		return (
-			sourceChains !== undefined &&
-			tabsRelativeToIndent &&
-			!sameTabs(sourceChains.paragraph(styleId).pPr, chains.paragraph(styleId).pPr, true)
+			!sameTabs(sourceChains.paragraph(styleId).pPr, now, true) ||
+			// Where they show, but counted from another margin: the style stating them has another, or another states them.
+			(shownTabs(now) !== "" && this.tabsLeft(styleId, sourceChains) !== this.tabsLeft(styleId))
 		)
 	}
 
@@ -1712,8 +1771,9 @@ export class OdfEmitter {
 				.join("")
 		}
 
-		// Tab stops count from the indent (TabsRelativeToIndent): a paragraph counting from another indent than its
-		// style's (its own, a list level's) keeps the style's stops where they show, as its own.
+		// Tab stops count from the indent (TabsRelativeToIndent): a paragraph counting from another indent than the style
+		// stating them (its own, a list level's, that of a style based on it) keeps the style's stops where they show, as
+		// its own.
 		if (tabs === undefined && this.tabsMove(direct)) {
 			const inherited = chain.get("tabs")
 
@@ -2063,7 +2123,11 @@ export class OdfEmitter {
 						state.out += range.markup
 
 						if (range.name !== undefined) this.annotationEnds.set(id, range.name)
-						else this.pointComments.add(id)
+						else {
+							// No end of an earlier range of the comment.
+							this.annotationEnds.delete(id)
+							this.pointComments.add(id)
+						}
 					}
 
 					break

@@ -341,6 +341,148 @@ describe("ODT writer: tab stops of what is based on a style given others", () =>
 	})
 })
 
+describe("ODT writer: tab stops a style inherits from one with another left margin", () => {
+	const left = (points: number, tabs = ""): string =>
+		tabs === ""
+			? `<style:paragraph-properties fo:margin-left="${String(points)}pt"/>`
+			: `<style:paragraph-properties fo:margin-left="${String(points)}pt"><style:tab-stops>${tabs}</style:tab-stops></style:paragraph-properties>`
+	const COMMON =
+		style("Stops", "Standard", own(stop("108pt"))) +
+		style("Inset", "Stops", left(14.4)) +
+		style("Deep", "Inset", "") +
+		style("Back", "Inset", left(0)) +
+		style("Own", "Inset", left(20, stop("50pt")))
+	const LIST =
+		'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:margin-left="14.4pt" fo:text-indent="-10pt"/></style:list-level-properties></text:list-level-style-number></text:list-style>'
+	const paragraph = (name: string): string => `<text:p text:style-name="${name}">a<text:tab/>b</text:p>`
+	const apply = (styleId: string): DocxEditorCommand => ({ type: "style.apply", styleId })
+	// What the first paragraph's style states of its own in the save, and the stops of its w:p as the save reads back.
+	const save = async (
+		parts: OdtParts,
+		...commands: DocxEditorCommand[]
+	): Promise<{ readonly name: string; readonly stated: string | undefined; readonly shown: string }> => {
+		const editing = await editOdt(odtBytes({ styles: STYLES + COMMON, settings: RELATIVE, ...parts }))
+		const { session, editor } = editing
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, paragraphAt(editing, 0) + 1)))
+
+		for (const command of commands) expect(await editor.execute(command)).toBe(true)
+
+		const { bytes } = await saveOdt(editing)
+		const content = await zipPartText(bytes)
+		const name = /<text:p text:style-name="([^"]+)">a/u.exec(content)?.[1] ?? ""
+		const element = new RegExp(`<style:style [^>]*style:name="${name}"(?:[^>]*/>|.*?</style:style>)`, "u").exec(content)?.[0] ?? ""
+		const tabs = /<style:tab-stops\/>|<style:tab-stops>.*?<\/style:tab-stops>/u.exec(element)?.[0]
+
+		return {
+			name,
+			stated:
+				tabs === undefined ? undefined : [...tabs.matchAll(/style:position="([^"]+)"/gu)].map(match => match[1] ?? "").join(" "),
+			shown: tabsOf(partText((await odtSource(bytes)).translation, "word/document.xml"))[0] ?? ""
+		}
+	}
+
+	it.each([
+		["Inset", "93.6pt"],
+		["Deep", "93.6pt"],
+		// Counting from the margin the stops do, or its style stating them.
+		["Back", undefined],
+		["Own", undefined]
+	])("stay where they show for a paragraph given the style %s", async (name, stated) => {
+		const saved = await save({ body: paragraph("Standard") }, apply(name))
+
+		expect(saved.stated).toBe(stated)
+		expect(saved.shown).toBe(stated === undefined ? "" : '<w:tab w:val="left" w:pos="2160"/>')
+	})
+
+	it("are not stated for a style that hides them", async () => {
+		const styles = STYLES + COMMON + style("Bare", "Stops", own("")) + style("BareIn", "Bare", left(14.4))
+
+		expect(await save({ styles, body: paragraph("Standard") }, apply("BareIn"))).toEqual({
+			name: "BareIn",
+			stated: undefined,
+			shown: ""
+		})
+	})
+
+	it("stay where they show under a new style", async () => {
+		const definition = { basedOn: "Inset" }
+		const saved = await save({ body: paragraph("Standard") }, { type: "style.create", kind: "paragraph", name: "Fresh", definition })
+
+		expect(saved.stated).toBe("93.6pt")
+	})
+
+	it("are the style's alone where they count from the page margin", async () => {
+		expect(await save({ settings: ABSOLUTE, body: paragraph("Standard") }, apply("Inset"))).toEqual({
+			name: "Inset",
+			stated: undefined,
+			shown: ""
+		})
+	})
+
+	it("stay where they show in a list at the style's margin", async () => {
+		const parts = {
+			automatic: LIST,
+			body: `<text:list text:style-name="L1"><text:list-item>${paragraph("Standard")}</text:list-item></text:list>`
+		}
+
+		expect((await save(parts, apply("Inset"))).stated).toBe("93.6pt")
+	})
+
+	// Inset counts from the list's margin, Stops from another: the source shows both from the list's.
+	it.each(["Inset", "Stops"])("leave a list paragraph typed into its start tag: %s", async name => {
+		const tag = `<text:p text:style-name="${name}" xml:id="keep">`
+		const editing = await editOdt(
+			odtBytes({
+				styles: STYLES + COMMON,
+				settings: RELATIVE,
+				automatic: LIST,
+				body: `<text:list text:style-name="L1"><text:list-item>${tag}a<text:tab/>b</text:p></text:list-item></text:list>`
+			})
+		)
+
+		editing.session.dispatch(editing.session.state.tr.insertText("x", paragraphAt(editing, 0) + 1))
+
+		expect(await zipPartText((await saveOdt(editing)).bytes)).toContain(`${tag}xa<text:tab/>b</text:p>`)
+	})
+
+	it("stay where they show through another change of a paragraph that has them", async () => {
+		const automatic = style("T1", "Inset", '<style:paragraph-properties fo:background-color="#ffff00"/>')
+		const saved = await save({ automatic, body: paragraph("T1") }, { type: "align.center" })
+
+		expect(saved.stated).toBe("108pt")
+		expect(saved.shown).toBe('<w:tab w:val="clear" w:pos="2160"/><w:tab w:val="left" w:pos="2448"/>')
+	})
+
+	// The stop shows 108pt from the page margin or, counted from the paragraph's, from there.
+	it.each(["Inset", "Deep", "Back"])("stay where they show once the style stating them is indented: %s", async name => {
+		const saved = await save(
+			{ styles: `${STYLES}${COMMON}${style("Plain", "Standard", left(14.4))}`, body: paragraph(name) },
+			{ type: "style.modify", styleId: "Stops", definition: { basedOn: "Plain" } }
+		)
+
+		expect(saved.stated).toBe("108pt")
+	})
+
+	it.each(["Inset", "Deep"])("stay where they show once the style stating them has others: %s", async name => {
+		const saved = await save(
+			{ styles: `${STYLES}${COMMON}${style("Other", "Standard", own(stop("150pt")))}`, body: paragraph(name) },
+			{ type: "style.modify", styleId: "Stops", definition: { basedOn: "Other" } }
+		)
+
+		expect(saved.stated).toBe("108pt 135.6pt")
+	})
+
+	it("stay where they show under a style based on another with them", async () => {
+		const saved = await save(
+			{ styles: `${STYLES}${COMMON}${style("Plain", "Standard", left(14.4))}`, body: paragraph("Plain") },
+			{ type: "style.modify", styleId: "Plain", definition: { basedOn: "Inset" } }
+		)
+
+		expect(saved.stated).toBe("93.6pt")
+	})
+})
+
 describe("ODT writer: tab stops of a paragraph in a list, counted from its indent", () => {
 	const LIST =
 		'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" fo:margin-left="50pt" fo:text-indent="-18pt"/></style:list-level-properties></text:list-level-style-number></text:list-style>'
