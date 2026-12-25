@@ -241,13 +241,15 @@ function spacingOf(reader: DrawingReader, container: number): number {
 
 // Reads one a:txBody (or any element holding a:bodyPr, a:lstStyle and a:p children: dsp:txBody, c:rich,
 // c:txPr). `extraStyles` are outer list styles, outermost first (a chart's c:txPr under the element's own).
+// `fieldText` gives the text of an a:fld in place of its cached one.
 export function readTextBody(
 	reader: DrawingReader,
 	theme: DrawingTheme,
 	body: number,
 	defaults: TextDefaults = DEFAULT_TEXT,
 	bodyDefaults: Partial<TextBodyProps> = {},
-	extraStyles: readonly { readonly reader: DrawingReader; readonly lstStyle: number; readonly defRPr: number }[] = []
+	extraStyles: readonly { readonly reader: DrawingReader; readonly lstStyle: number; readonly defRPr: number }[] = [],
+	fieldText?: (field: number, cached: string) => string
 ): { readonly body: TextBodyProps; readonly paragraphs: TextParagraph[] } {
 	const lstStyle = reader.child(body, D.A, "lstStyle")
 	const paragraphs: TextParagraph[] = []
@@ -291,7 +293,14 @@ export function readTextBody(
 			const props = { ...base }
 
 			applyRunProps(reader, theme, reader.child(child, D.A, "rPr"), props)
-			runs.push({ ...props, text: local === "br" ? "" : reader.text(reader.child(child, D.A, "t")), lineBreak: local === "br" })
+
+			const text = local === "br" ? "" : reader.text(reader.child(child, D.A, "t"))
+
+			runs.push({
+				...props,
+				text: local === "fld" && fieldText !== undefined ? fieldText(child, text) : text,
+				lineBreak: local === "br"
+			})
 		}
 
 		const endProps = { ...base }

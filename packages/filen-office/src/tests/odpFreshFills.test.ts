@@ -171,4 +171,18 @@ describe("fresh ODP drawing resources", () => {
 		expect(report.omitted["line end"]).toBeUndefined()
 		expect(report.approximated["dashed line"]).toBeUndefined()
 	})
+
+	it("writes the ends of a line thinner than 2 pt as a 2 pt line's, read back as the same size", async () => {
+		for (const [w, width] of [
+			["sm", "0.141111cm"],
+			["med", "0.211667cm"],
+			["lg", "0.352778cm"]
+		] as const) {
+			const ln: LineProps = { w: 12_700, fill: { kind: "solid", color: RED }, tail: { type: "triangle", w, len: w } }
+			const { entries, shape } = await convert([rect(67, "Thin", undefined, ln)])
+
+			expect(text(entries.get("content.xml"))).toContain(`draw:marker-end-width="${width}"`)
+			expect(shape("Thin")?.props?.ln).toMatchObject({ tail: { type: "triangle", w } })
+		}
+	})
 })

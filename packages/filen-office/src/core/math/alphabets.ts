@@ -32,11 +32,17 @@ const GREEK_BASE: Readonly<Record<number, number>> = {
 	[MathStyle.SANS_BOLD_ITALIC]: 0x1d790
 }
 
+// Digits by style; a style Unicode has no digits for takes the upright ones of its weight (none = plain digits).
 const DIGIT_BASE: Readonly<Record<number, number>> = {
 	[MathStyle.BOLD]: 0x1d7ce,
+	[MathStyle.BOLD_ITALIC]: 0x1d7ce,
+	[MathStyle.BOLD_SCRIPT]: 0x1d7ce,
+	[MathStyle.BOLD_FRAKTUR]: 0x1d7ce,
 	[MathStyle.DOUBLE_STRUCK]: 0x1d7d8,
 	[MathStyle.SANS]: 0x1d7e2,
+	[MathStyle.SANS_ITALIC]: 0x1d7e2,
 	[MathStyle.SANS_BOLD]: 0x1d7ec,
+	[MathStyle.SANS_BOLD_ITALIC]: 0x1d7ec,
 	[MathStyle.MONOSPACE]: 0x1d7f6
 }
 

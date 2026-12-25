@@ -45,15 +45,24 @@ export interface ChartCells {
 }
 
 const REF_ELEMENTS: ReadonlySet<string> = new Set(["numRef", "strRef", "multiLvlStrRef"])
+// The cells data labels show ([MS-ODRAWXML], the c15 elements), each with the element that caches them: a series' label
+// range, a cell per point, and the cell of one field in a label's text.
+const LABEL_CACHES = { datalabelsRange: "dlblRangeCache", dlblFTEntry: "dlblFieldTableCache" } as const
+const LABEL_REF_ELEMENTS: ReadonlySet<string> = new Set(Object.keys(LABEL_CACHES))
 // An Office 2016 chart's ([MS-ODRAWXML] §2.24.3): its data dimensions, and text read from a cell (a series name, a
 // title).
 const CHARTEX_REF_ELEMENTS: ReadonlySet<string> = new Set(["numDim", "strDim", "txData"])
 
-// The data references of a chart part: each numRef, strRef and multiLvlStrRef with its formula; in a chartex part,
-// each cx:numDim, cx:strDim and cx:txData with its cx:f.
+function refElements(group: number): ReadonlySet<string> | undefined {
+	return group === D.C ? REF_ELEMENTS : group === D.C15 ? LABEL_REF_ELEMENTS : group === D.Cx ? CHARTEX_REF_ELEMENTS : undefined
+}
+
+// The data references of a chart part: each numRef, strRef and multiLvlStrRef with its formula, and each
+// c15:datalabelsRange and c15:dlblFTEntry with its c15:f; in a chartex part, each cx:numDim, cx:strDim and cx:txData
+// with its cx:f.
 export interface ChartReference {
 	readonly node: number
-	readonly kind: "numRef" | "strRef" | "multiLvlStrRef" | "numDim" | "strDim" | "txData"
+	readonly kind: "numRef" | "strRef" | "multiLvlStrRef" | keyof typeof LABEL_CACHES | "numDim" | "strDim" | "txData"
 	readonly formula: string
 }
 
@@ -67,7 +76,7 @@ export function chartReferences(reader: DrawingReader): ChartReference[] {
 		const group = reader.group(node)
 		const local = reader.local(node)
 
-		if (group === D.C ? !REF_ELEMENTS.has(local) : group !== D.Cx || !CHARTEX_REF_ELEMENTS.has(local)) continue
+		if (refElements(group)?.has(local) !== true) continue
 
 		const formula = reader.child(node, group, "f")
 
@@ -374,9 +383,20 @@ export function refreshChartCaches(
 	const chart = reader.child(document.documentElement(), D.C, "chart")
 	const plotVisOnly = reader.child(chart, D.C, "plotVisOnly")
 	const visibleOnly = options.shown === true && plotVisOnly >= 0 && reader.bool(plotVisOnly, "val", true)
-	let changed = false
+	const lost = visibleOnly ? strayLabelTexts(reader, cells) : NO_NODES
+	let changed = lost.size > 0
+
+	for (const tx of lost) editor.remove(tx)
 
 	for (const reference of chartReferences(reader)) {
+		if (lost.has(document.parent(reference.node))) continue
+
+		if (reference.kind === "datalabelsRange" || reference.kind === "dlblFTEntry") {
+			changed = refreshLabelCache(reader, editor, cells, reference.node, reference.kind, reference.formula, visibleOnly) || changed
+
+			continue
+		}
+
 		if (reference.kind !== "numRef" && reference.kind !== "strRef" && reference.kind !== "multiLvlStrRef") continue
 
 		const areas = chartAreas(reference.formula, cells.names)
@@ -404,7 +424,8 @@ export function refreshChartCaches(
 			continue
 		}
 
-		const values = cellsOf(areas, cells, visibleOnly)
+		const labelCell = reference.kind === "strRef" && isLabelText(reader, document.parent(reference.node))
+		const values = cellsOf(areas, cells, visibleOnly && !labelCell)
 
 		if (values === null) continue
 
@@ -440,6 +461,102 @@ export function refreshChartCaches(
 	}
 
 	return changed ? { bytes: editor.serialize(), changed } : { bytes, changed }
+}
+
+const NO_NODES: ReadonlySet<number> = new Set()
+
+// The typed texts (c:tx) of the labels of series that now show another number of points than the file holds, because
+// other rows or columns are hidden: a label names its point by its place among the shown ones, so it would stand on
+// another point. A text made of fields reads its own point's cell and stays.
+function strayLabelTexts(reader: DrawingReader, cells: ChartCells): ReadonlySet<number> {
+	const document = reader.document
+	const counts = new Map<number, boolean>()
+	const out = new Set<number>()
+	const moved = (series: number): boolean => {
+		const values = ["val", "yVal"].map(name => reader.child(series, D.C, name)).find(node => node >= 0) ?? -1
+		const numRef = reader.child(values, D.C, "numRef")
+		const formula = reader.child(numRef, D.C, "f")
+		const held = readCache(reader, reader.child(numRef, D.C, "numCache"))
+		const areas = formula < 0 || held === null ? null : chartAreas(reader.text(formula).trim(), cells.names)
+		const shown = areas === null ? null : cellsOf(areas, cells, true)
+
+		return held !== null && shown !== null && shown.length !== held.count
+	}
+
+	for (let node = 0; node < document.count; node++) {
+		if (document.kind(node) !== NodeKind.Element || !isLabelText(reader, node) || holdsField(reader, node)) continue
+
+		// c:tx in c:dLbl in c:dLbls in c:ser.
+		const series = document.parent(document.parent(document.parent(node)))
+
+		if (!reader.is(series, D.C, "ser")) continue
+
+		const known = counts.get(series) ?? moved(series)
+
+		counts.set(series, known)
+
+		if (known) out.add(node)
+	}
+
+	return out
+}
+
+function holdsField(reader: DrawingReader, tx: number): boolean {
+	const document = reader.document
+	const end = document.end(tx)
+
+	for (let node = tx + 1; node < document.count && document.start(node) < end; node++)
+		if (document.kind(node) === NodeKind.Element && reader.is(node, D.A, "fld")) return true
+
+	return false
+}
+
+// Whether `tx` is the c:tx of a data label: its cell shows wherever it is.
+function isLabelText(reader: DrawingReader, tx: number): boolean {
+	return reader.is(tx, D.C, "tx") && reader.is(reader.document.parent(tx), D.C, "dLbl")
+}
+
+// The prefix of the chart element nearest around `node`, with its colon.
+function chartPrefix(reader: DrawingReader, node: number): string {
+	const document = reader.document
+	let at = node
+
+	while (at >= 0 && reader.group(at) !== D.C) at = document.parent(at)
+
+	return at < 0 || document.prefix(at) === "" ? "" : `${document.prefix(at)}:`
+}
+
+// The cached cells of a c15:datalabelsRange or c15:dlblFTEntry, text as a strCache's. A range drops its hidden cells as
+// the values it labels do; the cell of a field shows wherever it is.
+function refreshLabelCache(
+	reader: DrawingReader,
+	editor: XmlEditor,
+	cells: ChartCells,
+	node: number,
+	kind: keyof typeof LABEL_CACHES,
+	formula: string,
+	visibleOnly: boolean
+): boolean {
+	const document = reader.document
+	const areas = chartAreas(formula, cells.names)
+	const values = areas === null ? null : cellsOf(areas, cells, visibleOnly && kind === "datalabelsRange")
+
+	if (values === null) return false
+
+	const element = LABEL_CACHES[kind]
+	const cacheNode = reader.child(node, D.C15, element)
+	const cache = stringCache(values)
+
+	if (sameCache(readCache(reader, cacheNode), cache, false)) return false
+
+	const own = document.prefix(node) === "" ? "" : `${document.prefix(node)}:`
+	const chart = chartPrefix(reader, node)
+	const markup = `<${own}${element}><${chart}ptCount val="${cache.count}"/>${pointsMarkup(chart, cache.points)}${extensionOf(reader, cacheNode)}</${own}${element}>`
+
+	if (cacheNode >= 0) editor.replace(cacheNode, markup)
+	else editor.insertAfter(reader.child(node, D.C15, "f"), markup)
+
+	return true
 }
 
 // Office 2016 charts (cx:chartSpace, [MS-ODRAWXML] §2.24.3): each cx:numDim and cx:strDim of cx:chartData caches its

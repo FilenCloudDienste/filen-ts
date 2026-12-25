@@ -1,4 +1,4 @@
-import { FRAGMENT_INTS, FragmentInt, LINE_FLOATS, LINE_INTS, LineFloat, LineInt } from "../text/displayList"
+import { FRAGMENT_INTS, FragmentInt, LINE_FLOATS, LINE_INTS, LineFlag, LineFloat, LineInt } from "../text/displayList"
 import { DrawingList, PATH_COMMAND_COORDS, PathCommand, type TextWarp } from "./displayList"
 import { emitPaths, evaluateGuides } from "./geometry/evaluate"
 import { parseProgram, type GeometryProgram } from "./geometry/program"
@@ -207,7 +207,7 @@ export function listedStyles(styles: readonly { readonly ascent: number; readonl
 
 // Lines [from, to)'s extent in px: their horizontal extent, from the tallest ascent above the first line's baseline
 // to the deepest descent below the last's (the fonts' own metrics, not the line spacing; lines with content, all
-// lines when none has).
+// lines when none has: the spaces ending stacked text are none, as they are no part of a horizontal line's width).
 function textExtent(lines: WarpLines, from: number, to: number, styles: WarpStyles): TextExtent | undefined {
 	for (const filled of [true, false]) {
 		let x0 = Infinity
@@ -218,8 +218,9 @@ function textExtent(lines: WarpLines, from: number, to: number, styles: WarpStyl
 		for (let line = from; line < to; line++) {
 			const first = lines.lineInts[line * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
 			const count = lines.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0
+			const hanging = ((lines.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.HANGING) !== 0
 
-			if (filled && count === 0) continue
+			if (filled && (count === 0 || hanging)) continue
 
 			const top = lines.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
 			const height = lines.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
@@ -375,7 +376,7 @@ export function fitWarp(warp: TextWarp, extent: TextExtent, width: number, heigh
 	return { matrix: [a, b, c, d, ox - a * x0 - c * y0, oy - b * x0 - d * y0], approximate }
 }
 
-// Whether one affine map only fits the warp's paths: a curved path, or top and bottom paths that are not parallel
+// Whether one affine map only fits the warp's paths: any curved path, or top and bottom paths that are not parallel
 // segments of the same length. Independent of the text, so a host can tell before it is laid out.
 function approximated(paths: readonly Float64Array[]): boolean {
 	const top = paths[0] ?? new Float64Array(0)
@@ -396,7 +397,7 @@ function approximated(paths: readonly Float64Array[]): boolean {
 	const ey = b0y - t0y + (by - ty) / 2
 	const parallel = Math.abs(tx - bx) + Math.abs(ty - by) <= (Math.hypot((tx + bx) / 2, (ty + by) / 2) + Math.hypot(ex, ey)) * 1e-3
 
-	return !(parallel && straight(top) && straight(bottom))
+	return !(parallel && paths.every(straight))
 }
 
 // Whether a warp in a width × height px text box is drawn only approximately: unknown (drawn straight), or fitted by

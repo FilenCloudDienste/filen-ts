@@ -1,4 +1,5 @@
 import { readDrawingColor } from "../../docx/theme/index"
+import { MIN_LINE_END_BASE } from "../../drawingml/reader"
 import { basicTriggerTarget } from "../../macros/basic/odf"
 import { OdfNs, XML_EVENTS_NS } from "../../odf/namespaces"
 import { odfPresetAttributes, type PresetGuide } from "../../odf/presetShapes"
@@ -598,15 +599,17 @@ function strokeProperties(outline: Outline | "none", host: OdfDrawingHost): (rea
 	if (outline.dash !== undefined) refuse("a dashed outline")
 	if (outline.alpha < 100_000) refuse("a transparent outline")
 
+	const endWidth = Math.max(outline.width, MIN_LINE_END_BASE) * 3
+
 	return [
 		["draw:stroke", "solid"],
 		["svg:stroke-color", color(outline)],
 		["svg:stroke-width", points(outline.width)],
 		["draw:marker-start", outline.head === undefined ? undefined : host.marker(outline.head)],
-		["draw:marker-start-width", outline.head === undefined ? undefined : points(outline.width * 3)],
+		["draw:marker-start-width", outline.head === undefined ? undefined : points(endWidth)],
 		["draw:marker-start-center", outline.head === undefined ? undefined : String(centred(outline.head))],
 		["draw:marker-end", outline.tail === undefined ? undefined : host.marker(outline.tail)],
-		["draw:marker-end-width", outline.tail === undefined ? undefined : points(outline.width * 3)],
+		["draw:marker-end-width", outline.tail === undefined ? undefined : points(endWidth)],
 		["draw:marker-end-center", outline.tail === undefined ? undefined : String(centred(outline.tail))]
 	]
 }

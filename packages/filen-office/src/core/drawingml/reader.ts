@@ -30,7 +30,9 @@ export const D = {
 	P: 23,
 	P14: 24,
 	P15: 25,
-	P159: 26
+	P159: 26,
+	// The Office 2013 chart extensions.
+	C15: 27
 } as const
 
 export type D = (typeof D)[keyof typeof D]
@@ -73,7 +75,8 @@ const GROUP_URIS: readonly (readonly [D, readonly string[]])[] = [
 	[D.P, ["http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main"]],
 	[D.P14, ["http://schemas.microsoft.com/office/powerpoint/2010/main"]],
 	[D.P15, ["http://schemas.microsoft.com/office/powerpoint/2012/main"]],
-	[D.P159, ["http://schemas.microsoft.com/office/powerpoint/2015/09/main"]]
+	[D.P159, ["http://schemas.microsoft.com/office/powerpoint/2015/09/main"]],
+	[D.C15, ["http://schemas.microsoft.com/office/drawing/2012/chart"]]
 ]
 
 const GROUP_BY_URI = new Map<string, D>()
@@ -344,6 +347,8 @@ export function parseEmu(text: string, fallback: number): number {
 
 export const EMU_PER_PX = 9525
 export const EMU_PER_PT = 12700
+// Line ends are sized in multiples of the line's width, a thinner line's as a 2 pt one's.
+export const MIN_LINE_END_BASE = 2 * EMU_PER_PT
 
 export function emuToPx(emu: number): number {
 	return emu / EMU_PER_PX

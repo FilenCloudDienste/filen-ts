@@ -500,6 +500,32 @@ describe("Format Shape on ODF shapes", () => {
 		expect((await shapeOf(await reopened(bytes, "odp"), "Dashed")).shape.props?.ln).toEqual(shape.props?.ln)
 	})
 
+	it("odp: a marker on a line thinner than 2 pt is sized against a 2 pt line", async () => {
+		for (const [stroke, marker, size] of [
+			["0cm", "0.2cm", "med"],
+			["0.035cm", "0.21cm", "med"],
+			["0.035cm", "0.35cm", "lg"],
+			["0.035cm", "0.106cm", "sm"],
+			["0.1cm", "0.3cm", "med"]
+		] as const) {
+			const style = `<style:style style:name="gr4" style:family="graphic"><style:graphic-properties draw:stroke="solid" svg:stroke-width="${stroke}" svg:stroke-color="#3465a4" draw:marker-end="Arrow" draw:marker-end-width="${marker}"/></style:style>`
+			const d = await reopened(
+				odpBytes({
+					automatic: `${ODP_AUTOMATIC}${style}`,
+					styles: ODP_RESOURCES,
+					body: page(
+						'<draw:custom-shape draw:name="Ended" draw:style-name="gr4" svg:x="3cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry svg:viewBox="0 0 21600 21600" draw:type="rectangle"/></draw:custom-shape>'
+					)
+				}),
+				"odp"
+			)
+
+			expect((await shapeOf(d, "Ended")).shape.props?.ln, `${stroke} ${marker}`).toMatchObject({
+				tail: { type: "triangle", w: size }
+			})
+		}
+	})
+
 	it("odp: a new weight keeps a source shape's dash and arrowhead as drawn", async () => {
 		const d = await reopened(odpStyledDeck(), "odp")
 		const { slide, shape } = await shapeOf(d, "Dashed")

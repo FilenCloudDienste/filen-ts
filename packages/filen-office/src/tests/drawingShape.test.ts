@@ -661,11 +661,11 @@ describe("bodyPr rot of text the painters lay out", () => {
 })
 
 describe("arrowheads", () => {
-	// A horizontal 100 px line 5 px thick with the given tail end.
-	function arrowLine(tail: string, fill: string = ""): DrawingList {
+	// A horizontal 100 px line `w` EMU (5 px unless given) thick with the given tail end.
+	function arrowLine(tail: string, fill: string = "", w: number = 47_625): DrawingList {
 		return graphic(
 			wsp(
-				`<a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="0"/></a:xfrm><a:prstGeom prst="line"/>${fill}<a:ln w="47625"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>${tail}</a:ln>`
+				`<a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="0"/></a:xfrm><a:prstGeom prst="line"/>${fill}<a:ln w="${w}"><a:solidFill><a:srgbClr val="000000"/></a:solidFill>${tail}</a:ln>`
 			)
 		).list
 	}
@@ -692,6 +692,35 @@ describe("arrowheads", () => {
 		const head = decoration(list)
 
 		expect(list.coords[list.itemInt(head, ItemInt.FIRST_COORD)]).toBeCloseTo(100, 3)
+	})
+
+	it("sizes the ends of a line thinner than 2 pt as a 2 pt line's", () => {
+		for (const [w, depth] of [
+			[6350, 8],
+			[12_700, 8],
+			[25_400, 8],
+			[38_100, 12]
+		] as const) {
+			const list = arrowLine('<a:tailEnd type="triangle"/>', "", w)
+			const first = list.itemInt(decoration(list), ItemInt.FIRST_COORD)
+			const [tipX, , leftX, leftY, rightX, rightY] = list.coords.subarray(first, first + 6)
+
+			expect(strokeEnd(list)[0], String(w)).toBeCloseTo(100 - depth, 3)
+			expect(tipX, String(w)).toBeCloseTo(100, 3)
+			expect(leftX, String(w)).toBeCloseTo(100 - depth, 3)
+			expect(rightX, String(w)).toBeCloseTo(100 - depth, 3)
+			expect(Math.abs((leftY ?? 0) - (rightY ?? 0)), String(w)).toBeCloseTo(depth, 3)
+		}
+
+		expect(strokeEnd(arrowLine('<a:tailEnd type="stealth"/>', "", 6350))[0]).toBeCloseTo(100 - 4.8, 3)
+	})
+
+	it("draws an open end on a thin line in the line's own width", () => {
+		const list = arrowLine('<a:tailEnd type="arrow"/>', "", 6350)
+		const head = decoration(list)
+
+		expect(list.coords[list.itemInt(head, ItemInt.FIRST_COORD)]).toBeCloseTo(100 - 8, 3)
+		expect(list.strokes[list.itemInt(head, ItemInt.STROKE)]?.width).toBeCloseTo(6350 / EMU, 6)
 	})
 
 	it("pulls a stealth back 0.6 of its depth and leaves open, oval and diamond ends full length", () => {

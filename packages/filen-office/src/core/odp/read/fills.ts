@@ -1,4 +1,5 @@
 import type { TextBodyProps } from "../../drawingml/index"
+import { MIN_LINE_END_BASE } from "../../drawingml/reader"
 import { parseLength, parsePercent, type OdfElement, type OdfProperties } from "../../odf/index"
 import type { ColorModel, Effect, EffectList, FillProps, LineEnd, LineProps } from "../../presentation/model"
 import { own } from "../../tables"
@@ -304,7 +305,7 @@ function endOf(name: string | undefined, width: string | undefined, lineWidth: n
 					? "stealth"
 					: "triangle"
 	const size = parseLength(width)
-	const ratio = size === undefined ? 3 : size / Math.max(lineWidth, 0.75)
+	const ratio = size === undefined ? 3 : size / Math.max(lineWidth, MIN_LINE_END_BASE / EMU_PER_PT)
 	const w: LineEnd["w"] = ratio < 2.5 ? "sm" : ratio < 4.5 ? "med" : "lg"
 
 	return { type, w, len: w }

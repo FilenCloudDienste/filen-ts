@@ -3,7 +3,7 @@ import { DEFAULT_COLOR_SCHEME_MAPPING, parseTheme } from "../../docx/theme/index
 import { drawingTheme, readColorIn, type DrawingTheme } from "../../drawingml/color"
 import { rgbaHex } from "../../drawingml/displayList"
 import { isHidden } from "../../drawingml/nonVisual"
-import { D, drawingReader } from "../../drawingml/reader"
+import { D, MIN_LINE_END_BASE, drawingReader } from "../../drawingml/reader"
 import { odfCustomAttributes } from "../../odf/presetShapes"
 import { cmLength, ShapeStyles, ShapeWriter, type Box } from "../../ods/convert/shapes"
 import { presentationChartObject } from "../../odp/write/chartObject"
@@ -304,9 +304,9 @@ export class OdtDrawings {
 			text = host.text(document, content)
 		}
 
-		// Line ends as markers, sized in multiples of the line's width.
+		// Line ends as markers, sized in multiples of the line's width (2 pt at least).
 		const ends = child(document, node, "lineEnds")
-		const width = writer.lineWidth(spPr, child(document, node, "style"))
+		const width = Math.max(writer.lineWidth(spPr, child(document, node, "style")), MIN_LINE_END_BASE)
 
 		for (let end = ends < 0 ? -1 : document.firstChildElement(ends); end >= 0; end = document.nextSiblingElement(end)) {
 			const type = document.attribute(end, "type") ?? "none"

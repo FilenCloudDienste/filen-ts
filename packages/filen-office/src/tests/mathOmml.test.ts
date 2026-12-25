@@ -82,6 +82,20 @@ describe("runs", () => {
 		expect(show(math(run("a", '<m:scr m:val="monospace"/>')))).toBe('math(mi"𝚊")')
 	})
 
+	it("gives digits the weight of a style Unicode has no digits of its own for", () => {
+		expect(show(math(run("2x", '<m:sty m:val="bi"/>')))).toBe('math(mn"𝟐" mi"𝒙")')
+		expect(show(math(run("1x", '<m:scr m:val="sans-serif"/>')))).toBe('math(mn"𝟣" mi"𝘹")')
+		expect(styleText("09", MathStyle.BOLD_SCRIPT)).toBe("𝟎𝟗")
+		expect(styleText("09", MathStyle.BOLD_FRAKTUR)).toBe("𝟎𝟗")
+		expect(styleText("09", MathStyle.SANS_ITALIC)).toBe("𝟢𝟫")
+		expect(styleText("09", MathStyle.SANS_BOLD_ITALIC)).toBe("𝟬𝟵")
+		// Italic, script and fraktur digits are the plain ones.
+		expect(show(math(run("2x")))).toBe('math(mn"2" mi"x")')
+		expect(styleText("09", MathStyle.ITALIC)).toBe("09")
+		expect(styleText("09", MathStyle.SCRIPT)).toBe("09")
+		expect(styleText("09", MathStyle.FRAKTUR)).toBe("09")
+	})
+
 	it("styles Greek and leaves letters without a styled form alone", () => {
 		expect(styleText("αΩ∇", MathStyle.BOLD)).toBe("𝛂𝛀𝛁")
 		expect(styleText("h", MathStyle.ITALIC)).toBe("ℎ")

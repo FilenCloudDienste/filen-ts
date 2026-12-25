@@ -260,9 +260,9 @@ describe("DOCX → ODT shapes, groups, charts and SmartArt", () => {
 		const own = style(content, /<draw:line draw:style-name="([^"]+)"/u.exec(content)?.[1] ?? "")
 		const parent = style(styles, /style:parent-style-name="([^"]+)"/u.exec(own)?.[1] ?? "")
 
-		// The theme's first line is 6350 EMU wide, a medium end three times that.
+		// The theme's first line is 6350 EMU wide, below the 2 pt an end is sized by at least: a medium one is 6 pt.
 		expect(parent).toContain('svg:stroke-opacity="50%" svg:stroke-width="0.018cm"')
-		expect(own).toContain('draw:marker-end-width="0.053cm"')
+		expect(own).toContain('draw:marker-end-width="0.212cm"')
 		expect(lossy).toEqual([])
 	})
 

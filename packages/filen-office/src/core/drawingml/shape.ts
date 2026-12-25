@@ -23,7 +23,7 @@ import { compileCustomGeometry } from "./geometry/custom"
 import { emitPaths, evaluateGuides, formulaAdjust, presetProgram, textRect, type GeometryPath } from "./geometry/evaluate"
 import type { GeometryProgram } from "./geometry/program"
 import { readBlip } from "./picture"
-import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "./reader"
+import { D, EMU_PER_PX, MIN_LINE_END_BASE, drawingReader, type DrawingReader } from "./reader"
 import { DEFAULT_TEXT, readBodyProps, readTextBody, resolveTypeface, type TextDefaults } from "./text"
 import { verticalRotation } from "./paintShared"
 import { readWarp, warpApproximated } from "./warp"
@@ -401,6 +401,11 @@ export function pathEnds(
 	return [sx, sy, sx - nx, sy - ny, ex, ey, ex - px, ey - py]
 }
 
+// The px an end's size steps multiply for a line `width` px wide.
+function lineEndBase(width: number): number {
+	return Math.max(width, MIN_LINE_END_BASE / EMU_PER_PX)
+}
+
 // Appends an arrowhead at (x, y) pointing along (dx, dy) as decoration items in the line's colour.
 export function addArrowhead(
 	list: DrawingList,
@@ -423,7 +428,7 @@ export function addArrowhead(
 
 	const ux = dx / length
 	const uy = dy / length
-	const base = Math.max(stroke.width, 1)
+	const base = lineEndBase(stroke.width)
 	const halfWidth = (end.width * base) / 2
 	const depth = end.length * base
 	// Back corners and the point `depth` behind the tip.
@@ -497,7 +502,7 @@ export function addArrowhead(
 // How far the stroke ends before the tip of a head: at the base of a triangle, at the notch of a stealth. Open, oval
 // and diamond heads sit over the full line.
 function headTrim(end: LineEnd, width: number): number {
-	const depth = end.length * Math.max(width, 1)
+	const depth = end.length * lineEndBase(width)
 
 	return end.type === "triangle" ? depth : end.type === "stealth" ? depth * 0.6 : 0
 }

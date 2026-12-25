@@ -206,7 +206,7 @@ describe("ODT writer: new and changed drawings", () => {
 		expect(styles).toContain(
 			'<draw:marker draw:name="Arrow" draw:display-name="Arrow" svg:viewBox="0 0 20 20" svg:d="M10 0L20 20H0Z"/>'
 		)
-		expect(content).toContain('draw:marker-end="Arrow" draw:marker-end-width="1.5pt" draw:marker-end-center="false"')
+		expect(content).toContain('draw:marker-end="Arrow" draw:marker-end-width="6pt" draw:marker-end-center="false"')
 		expect(document).toContain('<a:tailEnd type="triangle"/>')
 	})
 

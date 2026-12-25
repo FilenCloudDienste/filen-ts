@@ -1,8 +1,8 @@
 import { D, type DrawingReader } from "../reader"
-import { PX_PER_PT, type ChartBuilder } from "./builder"
-import type { SeriesData } from "./data"
-import { labelText, placeLabel, pointConfig, seriesLabels, type SeriesLabels } from "./labels"
+import { PX_PER_PT } from "./builder"
+import { placeLabel, pointConfig, pointText, seriesLabels, type LabelConfig, type LabelText } from "./labels"
 import { mutedText } from "./palette"
+import { fitRadius, placeSliceLabel, type SliceLabel, type SlicePlace } from "./pieLabels"
 import type { PlotFrame } from "./plots"
 import { pointFill, pointStroke, seriesName, type SeriesStyle } from "./series"
 
@@ -69,6 +69,13 @@ interface Slice {
 	readonly value: number
 }
 
+// A slice of the pie, or of the second one.
+interface PieSlice extends Slice {
+	readonly start: number
+	readonly sweep: number
+	readonly second: boolean
+}
+
 export function drawOfPie(frame: PlotFrame): void {
 	const { builder, plot, inner, styles } = frame
 	const reader = builder.reader
@@ -116,41 +123,85 @@ export function drawOfPie(frame: PlotFrame): void {
 	const secondWidth = hasSecond ? (bar ? (size * 2) / 3 : size * 2) : 0
 	const units = 2 * grow + (hasSecond ? gap * 0.5 + secondWidth : 0)
 	// The second plot is 2·size radii tall, which passes the pie's height above 100%.
-	const radius = Math.max(1, Math.min(inner.h / (2 * Math.max(grow, hasSecond ? size : 0)), inner.w / units))
-	const left = inner.x + (inner.w - radius * units) / 2
-	const cx = left + radius * grow
-	const cy = inner.y + inner.h / 2
+	const full = Math.max(1, Math.min(inner.h / (2 * Math.max(grow, hasSecond ? size : 0)), inner.w / units))
 	const labels = seriesLabels(builder, plot.dataLabels, series.node)
 	const name = seriesName(series, 0, builder.chartText)
-	const otherName = builder.chartText.other ?? "Other"
 	// The joined slice faces the second plot, centred on the right; the pie's other slices follow it clockwise.
 	const otherSweep = hasSecond ? (other / total) * Math.PI * 2 : 0
+	const slices: PieSlice[] = []
 	let angle = otherSweep / 2
-	const shiftOf = (index: number): number => {
-		const point = style.points.get(index)
-
-		return (radius * Math.max(0, point !== undefined && Number.isFinite(point.explosion) ? point.explosion : style.explosion)) / 100
-	}
 
 	for (const slice of primary) {
 		const sweep = (slice.value / total) * Math.PI * 2
 
-		drawSlice(builder, style, slice.index, cx, cy, radius, angle, angle + sweep, shiftOf(slice.index), series.node, frame)
-		sliceLabel(frame, labels, style, series, name, frame.categories[slice.index] ?? "", slice, total, cx, cy, radius, angle, sweep)
+		slices.push({ ...slice, start: angle, sweep, second: false })
 		angle += sweep
 	}
 
+	const joined: PieSlice = { index: count, value: other, start: -otherSweep / 2, sweep: otherSweep, second: false }
+
+	if (hasSecond) slices.push(joined)
+
+	if (hasSecond && !bar) {
+		angle = Math.PI - ((split[0]?.value ?? 0) / other) * Math.PI
+
+		for (const slice of split) {
+			const sweep = (slice.value / other) * Math.PI * 2
+
+			slices.push({ ...slice, start: angle, sweep, second: true })
+			angle += sweep
+		}
+	}
+
+	// The label of a slice, `pending` labels being there already.
+	const labelOf = (slice: Slice, pending: number): { config: LabelConfig; text: LabelText } | undefined => {
+		const config = labels === undefined ? undefined : pointConfig(labels, slice.index, { length: pending })
+
+		if (config === undefined) return undefined
+
+		const text = pointText(builder, config, {
+			series,
+			index: slice.index,
+			name,
+			category: slice.index === count ? (builder.chartText.other ?? "Other") : (frame.categories[slice.index] ?? ""),
+			value: slice.value,
+			share: slice.value / total
+		})
+
+		return text === "" ? undefined : { config, text }
+	}
+	const labelled: (SliceLabel & { readonly slice: PieSlice })[] = []
+
+	for (const slice of slices) {
+		const label = labelOf(slice, frame.labels.length + labelled.length)
+
+		if (label !== undefined)
+			labelled.push({ ...label, middle: slice.start + slice.sweep / 2, sweep: slice.sweep, source: series.node, slice })
+	}
+
+	// The layout of a pie of radius `r`: the left edge of its second plot, and where its slices stand.
+	const centreOf = (r: number): number => inner.x + (inner.w - r * units) / 2 + r * grow
+	const secondLeftOf = (r: number): number => centreOf(r) + r * grow + r * gap * 0.5
+	const cy = inner.y + inner.h / 2
+	const placeOf = (slice: PieSlice, r: number): SlicePlace => {
+		if (slice.second) return { x: secondLeftOf(r) + r * size, y: cy, r0: 0, r1: r * size, squash: 1, rim: 0 }
+
+		const point = style.points.get(slice.index)
+		const shift = (r * Math.max(0, point !== undefined && Number.isFinite(point.explosion) ? point.explosion : style.explosion)) / 100
+		const middle = slice.start + slice.sweep / 2
+
+		return { x: centreOf(r) + shift * Math.cos(middle), y: cy + shift * Math.sin(middle), r0: 0, r1: r, squash: 1, rim: 0 }
+	}
+	const radius = fitRadius(frame, full, labelled, (label, r) => placeOf(label.slice, r), hasSecond)
+
+	for (const slice of slices) drawSlice(frame, style, slice, placeOf(slice, radius), series.node)
+	for (const label of labelled) frame.labels.push(placeSliceLabel(label, placeOf(label.slice, radius), inner))
+
 	if (!hasSecond) return
 
-	const otherShift = shiftOf(count)
-	const ox = cx + otherShift
-	const otherSlice: Slice = { index: count, value: other }
-
-	drawSlice(builder, style, count, cx, cy, radius, -otherSweep / 2, otherSweep / 2, otherShift, series.node, frame)
-	sliceLabel(frame, labels, style, series, name, otherName, otherSlice, total, cx, cy, radius, -otherSweep / 2, otherSweep)
-
+	const ox = placeOf(joined, radius).x
 	const secondRadius = radius * size
-	const secondLeft = cx + radius * grow + radius * gap * 0.5
+	const secondLeft = secondLeftOf(radius)
 	// Where the connector lines end on the second plot: its top and bottom.
 	let topX: number
 	let topY: number
@@ -169,7 +220,12 @@ export function drawOfPie(frame: PlotFrame): void {
 			builder.begin()
 			builder.rect(secondLeft, y, width, h)
 			builder.end(pointFill(builder, style, slice.index), pointStroke(style, slice.index), inner, 0, series.node)
-			barLabel(frame, labels, series, name, frame.categories[slice.index] ?? "", slice, total, secondLeft + width / 2, y + h / 2)
+
+			const label = labelOf(slice, frame.labels.length)
+
+			if (label !== undefined)
+				frame.labels.push(placeLabel(label.text, label.config, secondLeft + width / 2, y + h / 2, "ctr", series.node, inner))
+
 			y += h
 		}
 
@@ -178,35 +234,9 @@ export function drawOfPie(frame: PlotFrame): void {
 		bottomX = secondLeft
 		bottomY = top + height
 	} else {
-		const scx = secondLeft + secondRadius
-		let start = Math.PI - ((split[0]?.value ?? 0) / other) * Math.PI
-
-		for (const slice of split) {
-			const sweep = (slice.value / other) * Math.PI * 2
-
-			drawSlice(builder, style, slice.index, scx, cy, secondRadius, start, start + sweep, 0, series.node, frame)
-			sliceLabel(
-				frame,
-				labels,
-				style,
-				series,
-				name,
-				frame.categories[slice.index] ?? "",
-				slice,
-				total,
-				scx,
-				cy,
-				secondRadius,
-				start,
-				sweep,
-				true
-			)
-			start += sweep
-		}
-
-		topX = scx
+		topX = secondLeft + secondRadius
 		topY = cy - secondRadius
-		bottomX = scx
+		bottomX = topX
 		bottomY = cy + secondRadius
 	}
 
@@ -228,22 +258,11 @@ export function drawOfPie(frame: PlotFrame): void {
 	builder.end(-1, stroke, inner, 0, lines)
 }
 
-function drawSlice(
-	builder: ChartBuilder,
-	style: SeriesStyle,
-	index: number,
-	cx: number,
-	cy: number,
-	r: number,
-	a0: number,
-	a1: number,
-	shift: number,
-	source: number,
-	frame: PlotFrame
-): void {
-	const middle = (a0 + a1) / 2
-	const x = cx + shift * Math.cos(middle)
-	const y = cy + shift * Math.sin(middle)
+function drawSlice(frame: PlotFrame, style: SeriesStyle, slice: PieSlice, place: SlicePlace, source: number): void {
+	const { builder } = frame
+	const { x, y, r1: r } = place
+	const a0 = slice.start
+	const a1 = slice.start + slice.sweep
 
 	builder.begin()
 
@@ -257,65 +276,5 @@ function drawSlice(
 	}
 
 	builder.list.close()
-	builder.end(pointFill(builder, style, index), pointStroke(style, index), frame.inner, 0, source)
-}
-
-// A pie slice's data label: inside the slice, or outside it where asked or (best fit) where the slice is narrow.
-function sliceLabel(
-	frame: PlotFrame,
-	labels: SeriesLabels | undefined,
-	style: SeriesStyle,
-	series: SeriesData,
-	name: string,
-	category: string,
-	slice: Slice,
-	total: number,
-	cx: number,
-	cy: number,
-	r: number,
-	a0: number,
-	sweep: number,
-	secondary: boolean = false
-): void {
-	const config = labels === undefined ? undefined : pointConfig(labels, slice.index, frame.labels)
-
-	if (config === undefined) return
-
-	const text = labelText(config, name, category, slice.value, series.values.formatCode, slice.value / total, frame.builder.date1904)
-
-	if (text === "") return
-
-	const middle = a0 + sweep / 2
-	const point = style.points.get(slice.index)
-	const shift = secondary
-		? 0
-		: (r * Math.max(0, point !== undefined && Number.isFinite(point.explosion) ? point.explosion : style.explosion)) / 100
-	const where = config.position || "bestFit"
-	const outside = where === "outEnd" || (where === "bestFit" && sweep < 0.35)
-	const radius = shift + (outside ? r + 6 : where === "inEnd" ? r * 0.8 : where === "ctr" ? r / 2 : r * 0.65)
-	const x = cx + radius * Math.cos(middle)
-	const y = cy + radius * Math.sin(middle)
-	const side = !outside ? "ctr" : Math.abs(Math.cos(middle)) < 0.3 ? (Math.sin(middle) < 0 ? "t" : "b") : Math.cos(middle) > 0 ? "r" : "l"
-
-	frame.labels.push(placeLabel(text, config, x, y, side, series.node))
-}
-
-function barLabel(
-	frame: PlotFrame,
-	labels: SeriesLabels | undefined,
-	series: SeriesData,
-	name: string,
-	category: string,
-	slice: Slice,
-	total: number,
-	x: number,
-	y: number
-): void {
-	const config = labels === undefined ? undefined : pointConfig(labels, slice.index, frame.labels)
-
-	if (config === undefined) return
-
-	const text = labelText(config, name, category, slice.value, series.values.formatCode, slice.value / total, frame.builder.date1904)
-
-	if (text !== "") frame.labels.push(placeLabel(text, config, x, y, "ctr", series.node))
+	builder.end(pointFill(builder, style, slice.index), pointStroke(style, slice.index), frame.inner, 0, source)
 }

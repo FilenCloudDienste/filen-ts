@@ -213,7 +213,17 @@ describe("WordArt warps outside presentations", () => {
 		for (const preset of ["textPlain", "textSlantUp", "textSlantDown"])
 			expect(warpApproximated(warp(preset), 200, 100), preset).toBe(false)
 
-		for (const preset of ["textArchDown", "textCircle", "textInflate", "textChevron", "textTriangle", "textFadeRight", "textWave1"])
+		for (const preset of [
+			"textArchDown",
+			"textCircle",
+			"textInflate",
+			"textDeflateInflate",
+			"textDeflateInflateDeflate",
+			"textChevron",
+			"textTriangle",
+			"textFadeRight",
+			"textWave1"
+		])
 			expect(warpApproximated(warp(preset), 200, 100), preset).toBe(true)
 
 		// Unknown presets and empty text rectangles are drawn straight.

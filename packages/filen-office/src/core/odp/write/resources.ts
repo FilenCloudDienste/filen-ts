@@ -1,4 +1,5 @@
 import { patternMask } from "../../drawingml/canvas"
+import { MIN_LINE_END_BASE } from "../../drawingml/reader"
 import { encodePng } from "../../metafile/dib"
 import type { ColorModel, FillProps, LineEnd, LineProps } from "../../presentation/model"
 import { escapeAttribute } from "../../xml/index"
@@ -381,7 +382,7 @@ function dashAttributes(pattern: readonly number[], sink: DrawResourceSink): str
 
 // Line ends (§20.1.8.38 a:headEnd, §20.1.8.57 a:tailEnd) as draw:marker shapes LibreOffice names alike (read/fills.ts
 // reads them back by name), drawn in a 20-wide box whose height is the end's length to its width; written at the
-// line width times PowerPoint's size steps (small 2, medium 3, large 5).
+// line width (2 pt at least) times PowerPoint's size steps (small 2, medium 3, large 5).
 const END_SIZES: Readonly<Record<LineEnd["w"], number>> = { sm: 2, med: 3, lg: 5 }
 
 function markerAttributes(end: LineEnd): { readonly attributes: string; readonly center: boolean } | undefined {
@@ -438,7 +439,7 @@ export function resourceLineChanges(changes: StyleChanges, line: LineProps, sink
 		}
 	}
 
-	const width = Math.max(line.w ?? 9_525, 9_525)
+	const width = Math.max(line.w ?? 9_525, MIN_LINE_END_BASE)
 
 	for (const [end, side] of [
 		[line.head, "start"],
