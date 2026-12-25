@@ -4,7 +4,7 @@ import type { TFunction } from "i18next"
 import * as Comlink from "comlink"
 import { DownloadIcon, MaximizeIcon, PanelLeftIcon, PresentationIcon, StickyNoteIcon } from "lucide-react"
 import { driveItemName } from "@filen/shared"
-import type { Format, PresentationRefusal, SlideRef } from "@filen/office/core/presentation"
+import type { Format, SlideRef } from "@filen/office/core/presentation"
 import type { PresentationOpenOptions, SourceSpec } from "@filen/office/dom/presentation"
 import {
 	createPresentationStore,
@@ -62,6 +62,7 @@ import { PresentationEditor } from "@/features/presentation/components/presentat
 import type { PresentationEditing, PresentationZoomView } from "@/features/presentation/hooks/usePresentationSession"
 import { PresentationZoomStrip } from "@/features/presentation/components/ribbon/view"
 import { PresentationNotesPane } from "@/features/presentation/components/notesPane"
+import { SlideFailure } from "@/features/presentation/components/slideFailure"
 import { PresentationSlideRail } from "@/features/presentation/components/slideRail"
 import { LegacyPresentationBar, type LegacySaveCopy } from "@/features/presentation/components/legacyView"
 import {
@@ -78,7 +79,7 @@ import { PresentationMediaFrames } from "@/features/presentation/components/medi
 import { fullscreenSupported } from "@/lib/media/fullscreen"
 import { log } from "@/lib/log"
 import type { PreviewKey } from "@/lib/i18n"
-import { openRefusalKey } from "@/features/presentation/lib/openRefusal"
+import { openRefusalKey, RETRYABLE_REFUSALS } from "@/features/presentation/lib/openRefusal"
 import { usePresentationActiveDocument } from "@/features/presentation/hooks/usePresentationActiveDocument"
 import { elementSelection } from "@/lib/activeDocument"
 
@@ -384,9 +385,6 @@ function PreparedDeck({
 	}
 }
 
-// Failures a second try can fix (the worker went away, the open was called off).
-const RETRYABLE: ReadonlySet<PresentationRefusal> = new Set(["failed", "aborted", "closed"])
-
 function DeckSession({
 	item,
 	source,
@@ -426,7 +424,7 @@ function DeckSession({
 	if (document.status === "error") {
 		const reason = document.error?.reason ?? "failed"
 		// A refused deck cannot be shown; a failure a retry can fix is an error.
-		if (!RETRYABLE.has(reason)) {
+		if (!RETRYABLE_REFUSALS.has(reason)) {
 			return (
 				<PreviewUnsupportedState
 					item={item}
@@ -596,6 +594,8 @@ function DeckSurface({
 	usePresentationActiveDocument(deck, index, false, selection.reader)
 
 	const render = ref === undefined ? undefined : deck.renders.get(ref)
+	// A slide whose newer state could not be rendered keeps showing the render it has.
+	const failure = ref === undefined || render !== undefined ? undefined : deck.failedRenders.get(ref)
 	const size = deck.info?.size ?? DEFAULT_SLIDE_SIZE
 
 	useEffect(() => {
@@ -847,6 +847,15 @@ function DeckSurface({
 										actions={show.actions}
 									/>
 								}
+							/>
+						)}
+						{ref === undefined || failure === undefined || show.showing ? null : (
+							<SlideFailure
+								key={ref}
+								reason={failure}
+								onRetry={() => {
+									store.retryRender(ref)
+								}}
 							/>
 						)}
 						{show.showing ? null : show.refusedNote("canvas")}

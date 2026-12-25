@@ -73,6 +73,7 @@ import { PresentationTableRange, tableCellAt } from "@/features/presentation/com
 import { presentationTextLabels } from "@/features/presentation/components/ribbon/homeText.logic"
 import { TextLinkHost } from "@/features/presentation/components/ribbon/homeTextControls"
 import { RibbonDialogsHost } from "@/features/presentation/components/ribbon/ribbonDialogs"
+import { SlideFailure } from "@/features/presentation/components/slideFailure"
 import { PresentationSlideRail } from "@/features/presentation/components/slideRail"
 import { PresentationSlideSorter } from "@/features/presentation/components/slideSorter"
 import { documentFocusTarget, macroRunFocusTarget } from "@/features/presentation/lib/documentFocus"
@@ -619,6 +620,8 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 	// What the canvas shows and edits: the layout or master in the Slide Master view, else the slide in view.
 	const ref: SlideRef | undefined = masterView.ref ?? editor.currentRef
 	const render = ref === undefined ? undefined : deck.renders.get(ref)
+	// A slide whose newer state could not be rendered keeps showing the render it has.
+	const failure = ref === undefined || render !== undefined ? undefined : deck.failedRenders.get(ref)
 	// The slide in view and the selection as last seen. A change of either ends the body open in the text editor (its
 	// text sent as it unmounts): another slide in view than the body's, or other shapes selected on the same slide than
 	// the body's own. Only a change does: a body may open before its slide shows or its shape is selected.
@@ -732,8 +735,12 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 
 		const layout = render?.layout
 
-		// A layout or master has no slide after it to add.
-		if (layout === undefined || inMaster) return
+		// A layout or master has no slide after it to add: nothing opens for the keys held since.
+		if (layout === undefined || inMaster) {
+			text.drop()
+
+			return
+		}
 
 		const at = index + 1
 
@@ -750,7 +757,10 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 
 				const first = firstPlaceholder(shown)
 
-				if (first !== undefined) {
+				if (first === undefined) {
+					// No placeholder to type into.
+					text.drop()
+				} else {
 					// The selection's slide first: a set on the slide before would go with it.
 					shapes.show(added)
 					shapes.set([first.id])
@@ -1352,6 +1362,15 @@ export function PresentationEditor({ store, document: deck, alt, item, variant, 
 												</>
 											)
 										}
+									/>
+								)}
+								{ref === undefined || failure === undefined || show.showing ? null : (
+									<SlideFailure
+										key={ref}
+										reason={failure}
+										onRetry={() => {
+											store.retryRender(ref)
+										}}
 									/>
 								)}
 								{show.showing ? null : show.refusedNote("canvas")}

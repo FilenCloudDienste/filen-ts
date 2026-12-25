@@ -7,6 +7,7 @@ import { createTestQueryClient, queryClientWrapper } from "@/tests/testQueryClie
 import type { PresentationEvent, PresentationOpenOptions, PresentationSessionApi, SourceSpec } from "@filen/office/dom/presentation"
 import type { PresentationConnection } from "@filen/office/react/presentation"
 import "@/lib/i18n"
+import { log } from "@/lib/log"
 import { linkedFileItem } from "@/tests/fixtures/sdk"
 import { presentationVerdict } from "@/features/presentation/lib/fileKind"
 import { onlineManager } from "@tanstack/react-query"
@@ -24,7 +25,10 @@ const { sdk, engine } = vi.hoisted(() => ({
 	engine: {
 		listener: null as ((event: PresentationEvent) => void) | null,
 		opens: [] as { source: SourceSpec; options: PresentationOpenOptions }[],
-		unlocks: [] as string[]
+		unlocks: [] as string[],
+		// The reason the worker refuses a slide's render with; the renders asked for.
+		refused: new Map<number, string>(),
+		asked: [] as number[]
 	}
 }))
 
@@ -50,7 +54,15 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 		engine.opens.push({ source, options })
 
 		const session = {
-			render: () => new Promise(() => undefined),
+			render: ([ref = 0]: number[]) => {
+				const reason = engine.refused.get(ref)
+
+				engine.asked.push(ref)
+
+				return reason === undefined
+					? new Promise(() => undefined)
+					: Promise.reject(Object.assign(new Error("secret.xml"), { reason }))
+			},
 			thumbnails: () => new Promise(() => undefined),
 			image: () => Promise.resolve(null),
 			close: () => undefined
@@ -121,6 +133,8 @@ afterEach(() => {
 	engine.listener = null
 	engine.opens = []
 	engine.unlocks = []
+	engine.refused = new Map()
+	engine.asked = []
 })
 
 describe("presentation viewer session", () => {
@@ -462,6 +476,108 @@ describe("presentation refused actions", () => {
 		fireEvent.click(await screen.findByRole("button", { name: "Run, an action that can't run here" }))
 		// Its own status (the slide rail keeps an empty live region of its own beside it).
 		expect(screen.getAllByRole("status").map(status => status.textContent)).toContain("This action can't run here.")
+	})
+})
+
+describe("presentation slide failure", () => {
+	const FAILED = "This slide couldn't be shown."
+	const slide = (ref: number): PresentationEvent => ({
+		type: "slides",
+		final: true,
+		renders: [
+			{
+				ref,
+				index: ref - 1,
+				revision: 0,
+				hidden: false,
+				background: { width: 960, height: 540, itemCount: 0 },
+				layers: [],
+				notesText: "",
+				animated: false
+			} as never
+		]
+	})
+	const openDeck = async (): Promise<HTMLElement> => {
+		render(
+			<PresentationViewer
+				item={deckItem()}
+				alt="deck.pptx"
+			/>
+		)
+		await waitFor(() => {
+			expect(engine.opens).toHaveLength(1)
+		})
+		await emit(opened)
+
+		const canvas = document.querySelector(".fo-slide-view")?.closest<HTMLElement>("[data-preview-surface]") ?? null
+
+		if (canvas === null) throw new Error("no canvas")
+
+		return canvas
+	}
+
+	it("says a slide couldn't be shown, asks again with Try again, and keeps the slide's focus", async () => {
+		engine.refused.set(1, "failed")
+
+		const canvas = await openDeck()
+
+		// The stream left the slide out: it is asked for by itself.
+		await emit(slide(2))
+		expect(screen.getByText(FAILED)).toBeTruthy()
+		expect(screen.getByRole("group", { name: "Slide 1 of 2" })).toBeTruthy()
+		expect(vi.mocked(log.warn).mock.calls).toEqual([["presentation", "a slide could not be shown", { reason: "failed" }]])
+
+		const asked = engine.asked.length
+		const retry = screen.getByRole("button", { name: "Try again" })
+
+		retry.focus()
+		engine.refused.clear()
+		fireEvent.click(retry)
+		expect(engine.asked.slice(asked)).toEqual([1])
+		expect(screen.queryByText(FAILED)).toBeNull()
+		expect(document.activeElement).toBe(canvas)
+	})
+
+	it("offers no second try for a damaged slide, and still pages to the next one", async () => {
+		engine.refused.set(1, "malformed")
+
+		const canvas = await openDeck()
+
+		await emit(slide(2))
+		expect(screen.getByText(FAILED)).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
+		expect(document.activeElement).toBe(canvas)
+
+		fireEvent.keyDown(canvas, { key: "ArrowRight" })
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(screen.getByRole("group", { name: "Slide 2 of 2" })).toBeTruthy()
+		expect(screen.queryByText(FAILED)).toBeNull()
+	})
+
+	it("keeps paging the slides from a focused Try again", async () => {
+		engine.refused.set(1, "failed")
+
+		const canvas = await openDeck()
+
+		await emit(slide(2))
+
+		const retry = screen.getByRole("button", { name: "Try again" })
+
+		retry.focus()
+		fireEvent.keyDown(retry, { key: "ArrowRight" })
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(screen.getByRole("group", { name: "Slide 2 of 2" })).toBeTruthy()
+		expect(document.activeElement).toBe(canvas)
+	})
+
+	it("keeps showing a slide whose next render is refused", async () => {
+		await openDeck()
+		await emit(slide(1))
+		engine.refused.set(1, "failed")
+		await emit({ type: "changed", revision: 1, dirty: true, slides: [1] } as never)
+
+		expect(engine.asked).toContain(1)
+		expect(screen.queryByText(FAILED)).toBeNull()
 	})
 })
 

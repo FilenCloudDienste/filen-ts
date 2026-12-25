@@ -99,6 +99,79 @@ describe("the Slide Master view in the store", () => {
 		store.dispose()
 	})
 
+	it("asks again for a level changed while it rendered, and names one refused until it is retried or left", async () => {
+		let listener: ((event: PresentationEvent) => void) | undefined
+		const calls: { ref: SlideRef; resolve: () => void; reject: (reason: string) => void }[] = []
+		const render = vi.fn(
+			(refs: readonly SlideRef[]) =>
+				new Promise<SlideRender[]>((resolve, reject) => {
+					for (const ref of refs)
+						calls.push({
+							ref,
+							resolve: () => resolve([{ ...fixtureSlideRender(fixtureDeck(1), 0), ref, index: -1, revision: 0 }]),
+							reject: reason => reject(Object.assign(new Error(reason), { reason }))
+						})
+				})
+		)
+		const session = { render, thumbnails: vi.fn(() => Promise.resolve()), close: vi.fn() } as unknown as PresentationSessionApi
+		const host: PresentationHost = (_source, onEvent) => {
+			listener = onEvent
+
+			return { session, unlock: vi.fn(), dispose: vi.fn() } satisfies PresentationConnection
+		}
+		const store = createPresentationStore({
+			host,
+			source: { kind: "bytes", bytes: new Uint8Array(1) },
+			options: { format: "pptx", fileName: "deck.pptx" },
+			renderWindow: 0
+		})
+		const unsubscribe = store.subscribe(() => undefined)
+		const asked = (): SlideRef[] => calls.map(call => call.ref)
+		const failed = (): unknown[] => [...store.getSnapshot().failedRenders]
+
+		listener?.({ type: "opened", info: INFO })
+		calls[0]?.resolve()
+		await flush()
+		store.setLevel(LAYOUT)
+		listener?.({ type: "changed", revision: 1, dirty: true, slides: [LAYOUT] })
+		await flush()
+		expect(asked()).toEqual([SLIDE, LAYOUT])
+
+		calls[1]?.resolve()
+		await flush()
+		expect(asked()).toEqual([SLIDE, LAYOUT, LAYOUT])
+		calls[2]?.resolve()
+		await flush()
+
+		store.setLevel(MASTER)
+		await flush()
+		calls[3]?.reject("malformed")
+		await flush()
+		expect(failed()).toEqual([[MASTER, "malformed"]])
+
+		store.retryRender(MASTER)
+		await flush()
+		expect(asked().slice(3)).toEqual([MASTER, MASTER])
+		calls[4]?.reject("failed")
+		await flush()
+		expect(failed()).toEqual([[MASTER, "failed"]])
+
+		// The view closes: opened on it again, it is asked for again.
+		store.setLevel(undefined)
+		expect(failed()).toEqual([])
+		store.setLevel(MASTER)
+		await flush()
+		expect(asked().slice(3)).toEqual([MASTER, MASTER, MASTER])
+
+		// Refused once the view left it: not kept.
+		store.setLevel(undefined)
+		calls[5]?.reject("failed")
+		await flush()
+		expect(failed()).toEqual([])
+		unsubscribe()
+		store.dispose()
+	})
+
 	it("keeps the layouts' and masters' thumbnails beside the slides'", async () => {
 		let listener: ((event: PresentationEvent) => void) | undefined
 		const session = {

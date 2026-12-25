@@ -15,7 +15,7 @@ import type {
 	SlideRender,
 	SourceSpec
 } from "@filen/office/dom/presentation"
-import type { PresentationConnection } from "@filen/office/react/presentation"
+import type { PresentationConnection, TextEditing } from "@filen/office/react/presentation"
 import "@/lib/i18n"
 import { registerAllActions } from "@/lib/keymap/actions"
 import { chordText } from "@/lib/keymap/keyText"
@@ -38,6 +38,10 @@ interface FakeEngine {
 	saves: { reason: string }[]
 	// Slides whose render the worker holds back until `release` (they never arrive otherwise).
 	held: Map<number, () => void>
+	// The reason the worker refuses a slide's (or layout's) render with.
+	refused: Map<number, string>
+	// The slide a test adds has no placeholder.
+	bare?: boolean
 	// Runs as a command arrives, before its answer (a test's "changed" event).
 	onCommand?: ((op: DeckOp) => void) | undefined
 	// Runs as an undo or redo arrives, before its answer.
@@ -82,6 +86,7 @@ const { sdk, engine, settings, toasts, typing } = vi.hoisted(() => ({
 		steps: [],
 		saves: [],
 		held: new Map(),
+		refused: new Map(),
 		outlineFails: false,
 		outlineEmptyTitle: false,
 		titles: new Map(),
@@ -189,6 +194,10 @@ vi.mock("@/features/presentation/lib/presentationEngine", () => ({
 
 		const session = {
 			render: (refs: number[]) => {
+				const reason = engine.refused.get(refs[0] ?? 0)
+
+				if (reason !== undefined) return Promise.reject(Object.assign(new Error(reason), { reason }))
+
 				const held = refs.filter(ref => engine.held.has(ref))
 
 				if (held.length === 0) return Promise.resolve(refs.map(ref => slideRender(ref)))
@@ -304,7 +313,7 @@ function slideRender(ref: number): SlideRender {
 		layout: ref === 1 ? LAYOUT_TITLE : LAYOUT_CONTENT,
 		background: { width: 960, height: 540, itemCount: 0 },
 		// The slide a test adds (ref 4) has a title placeholder, the body its first placeholder key opens.
-		layers: ref === 4 ? [{ shape: { slide: 4, id: 7 }, box: { id: 7, body: "placeholder" } }] : [],
+		layers: ref === 4 && !engine.bare ? [{ shape: { slide: 4, id: 7 }, box: { id: 7, body: "placeholder" } }] : [],
 		notesText: "",
 		animated: false
 	} as unknown as SlideRender
@@ -428,6 +437,8 @@ afterEach(() => {
 	engine.saves = []
 	engine.answer = { ok: true, revision: 1, dirty: true }
 	engine.held = new Map()
+	engine.refused = new Map()
+	engine.bare = false
 	engine.onCommand = undefined
 	engine.onStep = undefined
 	engine.titles = new Map()
@@ -441,6 +452,41 @@ afterEach(() => {
 	typing.commands = []
 	typing.editorProps = []
 	typing.overrides = {}
+})
+
+describe("presentation editor slide failure", () => {
+	const FAILED = "This slide couldn't be shown."
+
+	it("says a slide couldn't be shown and shows it once Try again renders it", async () => {
+		engine.refused.set(1, "failed")
+		await openEditor()
+		// The stream ends without the slide: it is asked for by itself.
+		await emit({ type: "slides", renders: [], final: true })
+		expect(screen.getByText(FAILED)).toBeTruthy()
+
+		engine.refused.clear()
+		fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(screen.queryByText(FAILED)).toBeNull()
+		expect(document.querySelector(".fo-slide-frame")?.hasAttribute("data-fo-pending")).toBe(false)
+	})
+
+	it("says so for a layout in the Slide Master view, and not once the view closes", async () => {
+		engine.refused.set(LAYOUT_TITLE, "malformed")
+		await openEditor()
+		await emit({ type: "slides", renders: [], final: true })
+		expect(screen.queryByText(FAILED)).toBeNull()
+
+		fireEvent.click(screen.getByRole("tab", { name: "View" }))
+		fireEvent.click(within(commands()).getByRole("button", { name: "Slide Master" }))
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(screen.getByText(FAILED)).toBeTruthy()
+		expect(screen.queryByRole("button", { name: "Try again" })).toBeNull()
+
+		fireEvent.click(within(commands()).getByRole("button", { name: "Close Master View" }))
+		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+		expect(screen.queryByText(FAILED)).toBeNull()
+	})
 })
 
 describe("presentation editor ribbon", () => {
@@ -592,6 +638,47 @@ describe("presentation editor new slide from a placeholder key", () => {
 		await act(() => new Promise(resolve => setTimeout(resolve, 0)))
 
 		expect(openedOnNewSlide()).toBe(0)
+	})
+
+	// Whether keys typed now are held for a body that is to open, as the editor left by the key carries them.
+	function carryKeys(): () => boolean {
+		return (typing.editorProps.at(-1)?.["editing"] as TextEditing).carry([], { onCancel: () => undefined, keys: {} })
+	}
+
+	it("gives the keys held for the new slide back to the page when it has no placeholder", async () => {
+		await addSlideFromText()
+
+		const held = carryKeys()
+
+		expect(held()).toBe(true)
+		engine.bare = true
+		await act(async () => {
+			engine.held.get(4)?.()
+			await new Promise(resolve => setTimeout(resolve, 0))
+		})
+
+		expect(openedOnNewSlide()).toBe(0)
+		expect(held()).toBe(false)
+	})
+
+	it("holds no keys where no slide can be added", async () => {
+		await openEditor()
+		await emit({
+			type: "slides",
+			renders: [1, 2, 3].map(ref => ({ ...slideRender(ref), layout: undefined })),
+			final: true
+		} as unknown as PresentationEvent)
+		fireEvent.click(screen.getByRole("button", { name: "enter text" }))
+
+		const navigate = typing.editorProps.at(-1)?.["onNavigate"] as (to: { kind: "addSlide" }) => void
+		const held = carryKeys()
+
+		act(() => {
+			navigate({ kind: "addSlide" })
+		})
+
+		expect(engine.commands).toEqual([])
+		expect(held()).toBe(false)
 	})
 
 	it("opens the new slide's first placeholder once its render arrives while it is in view", async () => {

@@ -69,6 +69,9 @@ export interface PresentationDocument {
 	readonly info: OpenInfo | undefined
 	readonly slides: readonly { readonly ref: SlideRef; readonly hidden: boolean }[]
 	readonly renders: ReadonlyMap<SlideRef, SlideRender>
+	// The slides (the Slide Master view's layout or master too) whose last render was refused, with the reason, until
+	// they are asked for again. One with a render of an earlier state keeps it.
+	readonly failedRenders: ReadonlyMap<SlideRef, PresentationRefusal>
 	readonly thumbs: ReadonlyMap<SlideRef, PresentationThumb>
 	readonly revision: number
 	readonly dirty: boolean
@@ -98,6 +101,8 @@ export interface PresentationStore {
 	// One slide rendered and kept wherever the window is (the presenter's next slide, which a custom show or a loop may
 	// take from anywhere in the deck); undefined: none.
 	setPinned(ref: SlideRef | undefined): void
+	// Asks once more for a slide in the snapshot's failedRenders.
+	retryRender(ref: SlideRef): void
 	requestThumbnails(refs: readonly SlideRef[], widthPx: number): void
 	unlock(password: string): void
 	// Aborts a call the page made through the snapshot's session (it rejects as aborted).
@@ -114,6 +119,7 @@ export const IDLE_PRESENTATION: PresentationDocument = {
 	info: undefined,
 	slides: [],
 	renders: new Map(),
+	failedRenders: new Map(),
 	thumbs: new Map(),
 	revision: 0,
 	dirty: false,
@@ -152,9 +158,11 @@ function thumbBytes(bitmap: BitmapLike): number {
 	return bitmap.width * bitmap.height * 4
 }
 
-// An aborted call rejects with the "aborted" reason (a PresentationError, or an error carrying it).
-function isAbort(error: unknown): boolean {
-	return typeof error === "object" && error !== null && (error as { readonly reason?: unknown }).reason === "aborted"
+// The reason a call rejects with (a PresentationError, or an error carrying one); an aborted call's is "aborted".
+function refusalReason(error: unknown): PresentationRefusal {
+	const reason = typeof error === "object" && error !== null ? (error as { readonly reason?: unknown }).reason : undefined
+
+	return typeof reason === "string" ? (reason as PresentationRefusal) : "failed"
 }
 
 function noticeKey(notice: PresentationNotice): string {
@@ -184,9 +192,10 @@ class Store implements PresentationStore {
 	// the change it waits out (a render asked for before it is still stale).
 	private readonly staleRenders = new Map<SlideRef, number>()
 	private changes = 0
-	// Slides whose render the worker refused, each with the change it failed at: not asked for again until the deck
-	// changes or the window moves (a refusal is answered at once, so asking again would spin).
-	private readonly failedRenders = new Map<SlideRef, number>()
+	// Slides whose render the worker refused: not asked for again until the deck changes, the window moves or the page
+	// retries (a refusal is answered at once, so asking again would spin). A change and a moved window start a new map: a
+	// call takes the map it was asked under, so its late refusal never counts for what came after it.
+	private failedRenders = new Map<SlideRef, PresentationRefusal>()
 	// The open window's slides still to arrive by "slides" events.
 	private readonly streamed = new Set<SlideRef>()
 	// The run of render calls for the current window: a new window starts a new run, which ends the old one.
@@ -397,13 +406,21 @@ class Store implements PresentationStore {
 		if (changed) this.set({ renders: new Map(this.renders) })
 	}
 
+	// Lets every refused slide be asked for again; the snapshot's part of it.
+	private forgetFailures(): Partial<PresentationDocument> {
+		this.failedRenders = new Map()
+
+		return this.snapshot.failedRenders.size === 0 ? {} : { failedRenders: new Map() }
+	}
+
+	// The same for one slide.
+	private forgetFailure(ref: SlideRef): Partial<PresentationDocument> {
+		return this.failedRenders.delete(ref) ? { failedRenders: new Map(this.failedRenders) } : {}
+	}
+
 	// Not rendered (or stale) and not asked for yet, nor refused since the last change.
 	private wanted(ref: SlideRef): boolean {
-		return (
-			(!this.renders.has(ref) || this.staleRenders.has(ref)) &&
-			!this.pendingRenders.has(ref) &&
-			this.failedRenders.get(ref) !== this.changes
-		)
+		return (!this.renders.has(ref) || this.staleRenders.has(ref)) && !this.pendingRenders.has(ref) && !this.failedRenders.has(ref)
 	}
 
 	// The window's slides not rendered or asked for yet: the Slide Master view's layout or master first, then the
@@ -446,6 +463,7 @@ class Store implements PresentationStore {
 			this.pendingRenders.add(ref)
 
 			const change = this.staleRenders.get(ref)
+			const failed = this.failedRenders
 
 			// The editor's store (its open carries the prompts) asks for the empty placeholders' prompts.
 			const call = this.config.options.prompts === undefined ? session.render([ref]) : session.render([ref], { prompts: true })
@@ -460,10 +478,19 @@ class Store implements PresentationStore {
 
 				if (!this.disposed) this.addRenders(renders, { ref, change })
 			} catch (error) {
-				// Refused while the run and the connection still stand: not asked for again until a change or a moved
-				// window. Aborted or closed: a later window asks again.
-				if (run === this.run && !this.disposed && this.connection?.session === session && !isAbort(error)) {
-					this.failedRenders.set(ref, this.changes)
+				// Refused as it is now, its run ended or not, and still held by the page: named, and not asked for again
+				// until a change, a moved window or a retry. Aborted or closed: a later window asks again.
+				const reason = refusalReason(error)
+
+				if (
+					failed === this.failedRenders &&
+					!this.disposed &&
+					this.connection?.session === session &&
+					this.inWindow(ref) &&
+					reason !== "aborted"
+				) {
+					failed.set(ref, reason)
+					this.set({ failedRenders: new Map(failed) })
 				}
 			} finally {
 				this.pendingRenders.delete(ref)
@@ -471,6 +498,17 @@ class Store implements PresentationStore {
 				if (this.inFlight?.call === call) this.inFlight = undefined
 			}
 		}
+
+		// A newer run passes over a slide still being rendered. With no call left in flight that run has ended, so what
+		// this one's call left wanted (its slide changed meanwhile) is asked for here.
+		if (this.inFlight === undefined) this.fetchWindow()
+	}
+
+	retryRender = (ref: SlideRef): void => {
+		if (!this.failedRenders.has(ref)) return
+
+		this.set(this.forgetFailure(ref))
+		this.fetchWindow()
 	}
 
 	setWindow = (index: number): void => {
@@ -484,9 +522,6 @@ class Store implements PresentationStore {
 		}
 
 		let dropped = false
-
-		// A moved window asks again for the slides that failed.
-		this.failedRenders.clear()
 
 		for (const ref of this.renders.keys()) {
 			if (!this.inWindow(ref, center)) {
@@ -504,7 +539,8 @@ class Store implements PresentationStore {
 			this.connection?.abort?.(flying.call)
 		}
 
-		this.set(dropped ? { window: center, renders: new Map(this.renders) } : { window: center })
+		// A moved window asks again for the slides that failed.
+		this.set({ window: center, ...(dropped ? { renders: new Map(this.renders) } : {}), ...this.forgetFailures() })
 		this.fetchWindow()
 	}
 
@@ -518,7 +554,11 @@ class Store implements PresentationStore {
 
 		if (previous !== undefined) this.staleRenders.delete(previous)
 
-		this.set(dropped ? { level: ref, renders: new Map(this.renders) } : { level: ref })
+		this.set({
+			level: ref,
+			...(dropped ? { renders: new Map(this.renders) } : {}),
+			...(previous === undefined ? {} : this.forgetFailure(previous))
+		})
 		this.fetchWindow()
 	}
 
@@ -540,7 +580,8 @@ class Store implements PresentationStore {
 
 			this.staleRenders.delete(previous)
 
-			if (this.renders.delete(previous)) this.set({ renders: new Map(this.renders) })
+			if (this.renders.delete(previous) || this.failedRenders.has(previous))
+				this.set({ renders: new Map(this.renders), ...this.forgetFailure(previous) })
 		}
 
 		if (ref !== undefined && this.indices.has(ref) && this.wanted(ref)) this.fetchWindow()
@@ -562,8 +603,6 @@ class Store implements PresentationStore {
 
 		// A layout's or master's edit names every slide drawn on it: looked up by set.
 		const touched = new Set(event.slides)
-
-		for (const ref of event.slides) this.failedRenders.delete(ref)
 
 		for (const ref of event.slides) if (this.renders.has(ref) || this.pendingRenders.has(ref)) this.staleRenders.set(ref, change)
 		for (const ref of touched) this.changedThumbs.set(ref, change)
@@ -595,6 +634,7 @@ class Store implements PresentationStore {
 			dirtyBytes: event.dirtyBytes,
 			window: center,
 			renders: new Map(this.renders),
+			...this.forgetFailures(),
 			...(thumbsChanged ? { thumbs: new Map(this.thumbs) } : {})
 		})
 		this.fetchWindow()

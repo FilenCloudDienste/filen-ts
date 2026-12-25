@@ -15,6 +15,9 @@ const REFUSAL_KEYS: Partial<Record<PresentationRefusal, PreviewKey>> = {
 	notImplemented: "previewPptxUnsupported"
 }
 
+// Refusals a second try can fix (the worker went away, the call was called off, a read failed).
+export const RETRYABLE_REFUSALS: ReadonlySet<PresentationRefusal> = new Set(["failed", "aborted", "closed"])
+
 // The words for a deck that refused to open: its reason's, else the generic failure.
 export function openRefusalKey(reason: PresentationRefusal): PreviewKey {
 	return REFUSAL_KEYS[reason] ?? "previewPptxLoadFailed"

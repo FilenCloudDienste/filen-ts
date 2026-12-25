@@ -49,6 +49,8 @@ export const previewPptxViewer = {
 	previewPptxLoadFailed: "This presentation couldn't be opened.",
 	/** Presentation viewer — a deck that was open stopped (its worker failed); Retry opens it again */
 	previewPptxStoppedWorking: "This presentation stopped working. Try opening it again.",
+	/** Presentation viewer and editor — in the slide's place when this one slide could not be shown; the other slides are unaffected */
+	previewPptxSlideFailed: "This slide couldn't be shown.",
 	/** Presentation viewer — in the slide's place while the deck waits for its password */
 	previewPptxPasswordMessage: "This presentation is protected with a password.",
 	/** Presentation viewer — button that brings back a dismissed password prompt */

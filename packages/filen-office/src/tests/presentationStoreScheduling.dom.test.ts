@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest"
+import type { FontHost } from "../core/fonts/index"
 
 const { released } = vi.hoisted(() => ({ released: [] as unknown[] }))
 
@@ -100,13 +101,14 @@ const settle = async (): Promise<void> => {
 	for (let i = 0; i < 20; i++) await Promise.resolve()
 }
 
-function open(window?: { from: number; count: number }, renderWindow = 3) {
+function open(window?: { from: number; count: number }, renderWindow = 3, fontHost?: FontHost) {
 	const host = fake()
 	const store = createPresentationStore({
 		host: host.host,
 		source: { kind: "bytes", bytes: new Uint8Array(1) },
 		options: { format: "pptx", fileName: "a.pptx", ...(window === undefined ? {} : { window }) },
-		renderWindow
+		renderWindow,
+		...(fontHost === undefined ? {} : { fontHost })
 	})
 
 	store.subscribe(() => undefined)
@@ -233,6 +235,261 @@ describe("presentation store scheduling", () => {
 		expect(asked()).toEqual([0, 1, 0, 2, 0])
 		await answer(false)
 		expect(asked()).toEqual([0, 1, 0, 2, 0])
+		store.dispose()
+	})
+
+	const refusal = (reason: string): Error => Object.assign(new Error(reason), { reason })
+	const changed = (revision: number, ...slides: number[]): PresentationEvent => ({
+		type: "changed",
+		revision,
+		dirty: true,
+		slides: slides.map(index => slideRef(10 + index))
+	})
+	const shown = (host: ReturnType<typeof fake>, at: number, revision: number): void => {
+		const entry = host.renders[at]
+
+		entry?.call.resolve(entry.refs.map(ref => ({ ...render(ref), revision })))
+	}
+
+	it("asks again for a slide that changed while its render was in flight, once the late one lands", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(1) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		host.emit(changed(1, 0))
+		await settle()
+		host.emit(changed(2, 0))
+		await settle()
+		expect(host.renders).toHaveLength(2)
+
+		shown(host, 1, 1)
+		await settle()
+		expect(host.renders).toHaveLength(3)
+
+		shown(host, 2, 2)
+		await settle()
+		expect(store.getSnapshot().renders.get(slideRef(10))?.revision).toBe(2)
+		expect(host.renders).toHaveLength(3)
+		store.dispose()
+	})
+
+	it("asks again for a slide that changed while its render was in flight and was refused", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(1) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		host.emit(changed(1, 0))
+		await settle()
+		host.emit(changed(2, 0))
+		await settle()
+		host.renders[1]?.call.reject(refusal("failed"))
+		await settle()
+
+		// The refusal is of the slide before its last change.
+		expect(host.renders).toHaveLength(3)
+		expect(store.getSnapshot().failedRenders.size).toBe(0)
+
+		shown(host, 2, 2)
+		await settle()
+		expect(store.getSnapshot().renders.get(slideRef(10))?.revision).toBe(2)
+		store.dispose()
+	})
+
+	it("asks again for a slide that changed while its render waited for its fonts", async () => {
+		const face = deferred<boolean>()
+		const { host, store } = open(undefined, 0, {
+			addBytes: () => face.promise,
+			addLocal: () => face.promise,
+			remove: () => undefined
+		} as unknown as FontHost)
+
+		host.emit({ type: "opened", info: info(1) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		host.emit({ type: "fonts", faces: [{ kind: "local", face: { family: "A" }, name: "A" }] as never })
+		host.emit(changed(1, 0))
+		await settle()
+		shown(host, 1, 1)
+		await settle()
+		host.emit(changed(2, 0))
+		await settle()
+		expect(host.renders).toHaveLength(2)
+
+		face.resolve(true)
+		await settle()
+		expect(host.renders).toHaveLength(3)
+
+		shown(host, 2, 2)
+		await settle()
+		expect(store.getSnapshot().renders.get(slideRef(10))?.revision).toBe(2)
+		store.dispose()
+	})
+
+	it("asks again for a pinned slide outside the window that changed while its render was in flight", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(60) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		store.setPinned(slideRef(50))
+		host.emit(changed(1, 40))
+		await settle()
+		expect(host.renders).toHaveLength(2)
+
+		shown(host, 1, 0)
+		await settle()
+		expect(host.renders[2]?.refs).toEqual([slideRef(50)])
+		store.dispose()
+	})
+
+	it("stops asking for slides that are always refused, an edit made while one was in flight", async () => {
+		const { host, store } = open(undefined, 1)
+
+		host.emit({ type: "opened", info: info(2) })
+		await settle()
+		host.emit(changed(1, 0, 1))
+		await settle()
+
+		for (let at = 0; at < host.renders.length && at < 40; at++) {
+			host.renders[at]?.call.reject(refusal("tooLarge"))
+			await settle()
+		}
+
+		// Each slide once after the edit, and the call the edit found in flight.
+		expect(host.renders).toHaveLength(3)
+		expect([...store.getSnapshot().failedRenders.keys()].sort()).toEqual([slideRef(10), slideRef(11)])
+		store.dispose()
+	})
+
+	it("asks again for a slide refused after the window moved, which let go of the refusals", async () => {
+		const { host, store } = open(undefined, 1)
+
+		host.emit({ type: "opened", info: info(2) })
+		await settle()
+		store.setWindow(1)
+		await settle()
+
+		for (let at = 0; at < host.renders.length && at < 40; at++) {
+			host.renders[at]?.call.reject(refusal("failed"))
+			await settle()
+		}
+
+		expect(host.renders.map(entry => Number(entry.refs[0]) - 10)).toEqual([0, 1, 0])
+		store.dispose()
+	})
+
+	it("names a slide whose render was refused, with the reason, until it is asked for again", async () => {
+		const { host, store } = open(undefined, 0)
+		const failed = (): unknown[] => [...store.getSnapshot().failedRenders]
+
+		host.emit({ type: "opened", info: info(3) })
+		await settle()
+		expect(failed()).toEqual([])
+		host.renders[0]?.call.reject(refusal("malformed"))
+		await settle()
+		expect(failed()).toEqual([[slideRef(10), "malformed"]])
+
+		// The same map while nothing about it changes.
+		const map = store.getSnapshot().failedRenders
+
+		store.setWindow(0)
+		await settle()
+		expect(store.getSnapshot().failedRenders).toBe(map)
+
+		// An explicit retry: one more attempt, named again when it fails too. An error without a reason is a failure.
+		store.retryRender(slideRef(10))
+		expect(failed()).toEqual([])
+		await settle()
+		expect(host.renders).toHaveLength(2)
+		host.renders[1]?.call.reject(new Error("read timed out"))
+		await settle()
+		expect(failed()).toEqual([[slideRef(10), "failed"]])
+		expect(host.renders).toHaveLength(2)
+
+		store.retryRender(slideRef(10))
+		shown(host, 2, 0)
+		await settle()
+		expect(failed()).toEqual([])
+		expect(store.getSnapshot().renders.has(slideRef(10))).toBe(true)
+
+		// Nothing to retry: nothing asked.
+		store.retryRender(slideRef(10))
+		await settle()
+		expect(host.renders).toHaveLength(3)
+		store.dispose()
+	})
+
+	it("forgets a refused slide with a change, a moved window and the slide's removal", async () => {
+		const { host, store } = open(undefined, 0)
+		const failed = (): SlideRef[] => [...store.getSnapshot().failedRenders.keys()]
+		const refuseLast = async (): Promise<void> => {
+			host.renders[host.renders.length - 1]?.call.reject(refusal("failed"))
+			await settle()
+		}
+
+		host.emit({ type: "opened", info: info(3) })
+		await settle()
+		await refuseLast()
+		expect(failed()).toEqual([slideRef(10)])
+
+		// A change of another slide lets it be asked for again too.
+		host.emit(changed(1, 2))
+		expect(failed()).toEqual([])
+		await settle()
+		await refuseLast()
+		expect(failed()).toEqual([slideRef(10)])
+
+		store.setWindow(1)
+		expect(failed()).toEqual([])
+		await settle()
+		await refuseLast()
+		expect(failed()).toEqual([slideRef(11)])
+
+		host.emit({ ...changed(2), info: { slides: info(1).slides } } as PresentationEvent)
+		expect(failed()).toEqual([])
+		store.dispose()
+	})
+
+	it("keeps the render of a slide whose next one was refused", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(1) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		host.emit(changed(1, 0))
+		await settle()
+		host.renders[1]?.call.reject(refusal("tooLarge"))
+		await settle()
+
+		expect(store.getSnapshot().renders.get(slideRef(10))?.revision).toBe(0)
+		expect(store.getSnapshot().failedRenders.get(slideRef(10))).toBe("tooLarge")
+		store.dispose()
+	})
+
+	it("lets go of a pinned slide's refusal with the slide", async () => {
+		const { host, store } = open(undefined, 0)
+
+		host.emit({ type: "opened", info: info(60) })
+		await settle()
+		shown(host, 0, 0)
+		await settle()
+		store.setPinned(slideRef(50))
+		host.renders[1]?.call.reject(refusal("failed"))
+		await settle()
+		expect([...store.getSnapshot().failedRenders.keys()]).toEqual([slideRef(50)])
+
+		store.setPinned(undefined)
+		expect(store.getSnapshot().failedRenders.size).toBe(0)
+		store.setPinned(slideRef(50))
+		await settle()
+		expect(host.renders).toHaveLength(3)
 		store.dispose()
 	})
 
