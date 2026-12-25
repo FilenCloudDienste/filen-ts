@@ -313,6 +313,24 @@ class Ids {
 	}
 }
 
+// Character properties (CT_TextCharacterProperties) under the other name they go by: a run's rPr, a paragraph's
+// endParaRPr. Only the outer element is renamed; its close tag, when it has one, is the last tag of the markup.
+function characterProperties(markup: string, local: "rPr" | "endParaRPr"): string {
+	const name = /^<([^\s/>]+)/u.exec(markup)?.[1]
+
+	if (name === undefined) return ""
+
+	const renamed = `${name.slice(0, name.indexOf(":") + 1)}${local}`
+	const close = markup.lastIndexOf("</")
+
+	return `<${renamed}${close < 0 ? markup.slice(name.length + 1) : `${markup.slice(name.length + 1, close)}</${renamed}>`}`
+}
+
+// The properties of an empty paragraph's text to come: those of the run it stands for.
+function endPropertiesXml(prefix: string, rPr: string): string {
+	return rPr === "" ? `<${prefix}endParaRPr lang="en-US"/>` : characterProperties(rPr, "endParaRPr")
+}
+
 function paragraphsXml(prefix: string, text: string, runProps: (index: number) => string, paraProps: (index: number) => string): string {
 	let out = ""
 
@@ -322,7 +340,7 @@ function paragraphsXml(prefix: string, text: string, runProps: (index: number) =
 
 		out +=
 			line === ""
-				? `<${prefix}p>${pPr}<${prefix}endParaRPr lang="en-US"/></${prefix}p>`
+				? `<${prefix}p>${pPr}${endPropertiesXml(prefix, rPr)}</${prefix}p>`
 				: `<${prefix}p>${pPr}<${prefix}r>${rPr === "" ? `<${prefix}rPr lang="en-US"/>` : rPr}<${prefix}t>${escapeText(line)}</${prefix}t></${prefix}r></${prefix}p>`
 	})
 
@@ -534,6 +552,308 @@ function finish(editor: XmlEditor, extra: { id?: string; replaced?: number } = {
 	return { kind: "edited", bytes: editor.serialize(), ...extra }
 }
 
+// --- A node's text ---
+
+interface TextRun {
+	// a:r (plain text a match may lie in), a:fld or a:br (find text, never replaced), or anything else a paragraph
+	// holds (no text of its own).
+	readonly kind: "r" | "fld" | "br" | "other"
+	readonly node: number
+	// The a:t holding the run's text (-1 for a:br or a run without one).
+	readonly t: number
+	readonly text: string
+	// Offset in the point's find text.
+	readonly start: number
+}
+
+// The runs of a paragraph whose text starts at `start`, added to `runs`; returns the paragraph's text (a:br as "\n").
+function readRuns(part: DataPart, p: number, start: number, runs: TextRun[]): string {
+	const reader = part.reader
+	const document = part.document
+	let text = ""
+
+	for (let r = document.firstChildElement(p); r >= 0; r = document.nextSiblingElement(r)) {
+		if (reader.is(r, D.A, "pPr") || reader.is(r, D.A, "endParaRPr")) continue
+
+		const kind = reader.is(r, D.A, "r") ? "r" : reader.is(r, D.A, "fld") ? "fld" : reader.is(r, D.A, "br") ? "br" : "other"
+		const t = kind === "r" || kind === "fld" ? reader.child(r, D.A, "t") : -1
+		const value = kind === "br" ? "\n" : reader.text(t)
+
+		runs.push({ kind, node: r, t, text: value, start: start + text.length })
+		text += value
+	}
+
+	return text
+}
+
+function rawText(document: XmlDocument, node: number): string {
+	return node < 0 ? "" : decodeUtf8(document.raw(node))
+}
+
+// An element's start tag as written (its namespace declarations with it), open when it was self-closing.
+function openTag(document: XmlDocument, node: number): string {
+	return decodeUtf8(document.bytes.subarray(document.start(node), document.openEnd(node))).replace(/\/>$/u, ">")
+}
+
+function hasText(run: TextRun): boolean {
+	return run.kind === "r" || run.kind === "fld"
+}
+
+function runEnd(run: TextRun): number {
+	return run.start + run.text.length
+}
+
+// The properties of the text an emptied paragraph takes: its endParaRPr as a run's.
+function endProperties(part: DataPart, p: number): string {
+	return characterProperties(rawText(part.document, part.reader.child(p, D.A, "endParaRPr")), "rPr")
+}
+
+interface TextParagraph {
+	readonly node: number
+	readonly start: number
+	readonly runs: readonly TextRun[]
+}
+
+// Text in a paragraph being written: a run as it was (`whole`), a part of one, or new text with a run's properties
+// (without a run: with the properties the line has).
+interface Piece {
+	readonly run: TextRun | undefined
+	readonly text: string
+	readonly whole: boolean
+}
+
+// Whose properties new text at `from` takes: the first run it replaces, else the run it continues, else the break
+// ending its empty line, else the run it stands before, else the paragraph's end.
+function textSource(part: DataPart, paragraph: TextParagraph, from: number, to: number): { run: TextRun | undefined; rPr: string } {
+	const runs = paragraph.runs.filter(run => run.kind !== "other")
+	const inside = runs.find(run => hasText(run) && from < runEnd(run) && (run.start < from || (run.start === from && from < to)))
+	const before = runs.findLast(run => runEnd(run) <= from)
+	const continued = inside ?? (before !== undefined && hasText(before) ? before : undefined)
+
+	if (continued === undefined) {
+		const next = runs.find(run => run.start >= from)
+		const rPr = next?.kind === "br" ? rawText(part.document, part.reader.child(next.node, D.A, "rPr")) : ""
+
+		if (rPr !== "") return { run: undefined, rPr }
+	}
+
+	const run = continued ?? runs.find(each => hasText(each) && each.start >= from)
+	const end = run === undefined ? endProperties(part, paragraph.node) : ""
+	const source = run ?? (end === "" ? runs.findLast(hasText) : undefined)
+
+	return { run: source, rPr: source === undefined ? end : rawText(part.document, part.reader.child(source.node, D.A, "rPr")) }
+}
+
+function pieceXml(part: DataPart, piece: Piece, prefix: string, rPr: string): string {
+	const document = part.document
+	const { run, text } = piece
+
+	if (run !== undefined && piece.whole) return rawText(document, run.node)
+
+	if (run?.kind === "r" && run.t >= 0) {
+		const head = decodeUtf8(document.bytes.subarray(document.start(run.node), document.start(run.t)))
+		const tail = decodeUtf8(document.bytes.subarray(document.end(run.t), document.end(run.node)))
+
+		return `${head}${openTag(document, run.t)}${escapeText(text)}</${document.name(run.t)}>${tail}`
+	}
+
+	// A field typed into is plain text.
+	const props = run === undefined ? rPr : rawText(document, part.reader.child(run.node, D.A, "rPr"))
+
+	return `<${prefix}r>${props}<${prefix}t>${escapeText(text)}</${prefix}t></${prefix}r>`
+}
+
+// How far left a deletion of [from, to) moves, the resulting text being the same, to take whole lines that leave the
+// paragraphs around them apart, else to cut the fewest runs.
+function deletionShift(paragraphs: readonly TextParagraph[], old: string, from: number, to: number): number {
+	const starts = new Set(paragraphs.map(paragraph => paragraph.start))
+	const bounds = new Set(starts)
+
+	for (const run of paragraphs.flatMap(paragraph => paragraph.runs)) bounds.add(run.start).add(runEnd(run))
+
+	const startsLine = (at: number): boolean => at === 0 || old[at - 1] === "\n"
+	const endsLine = (at: number): boolean => at === old.length || old[at] === "\n"
+	const endsParagraph = (at: number): boolean => at === old.length || starts.has(at + 1)
+	const rank = (a: number, b: number): number => {
+		const lines =
+			(startsLine(a) && startsLine(b) && (starts.has(a) || !starts.has(b))) ||
+			(endsLine(a) && endsLine(b) && (endsParagraph(b) || !endsParagraph(a)))
+
+		return lines ? 3 : Number(bounds.has(a)) + Number(bounds.has(b))
+	}
+	let best = rank(from, to)
+	let shift = 0
+
+	for (let back = 1; best < 3 && back <= from && old[from - back] === old[to - back]; back++) {
+		const at = rank(from - back, to - back)
+
+		if (at > best) {
+			best = at
+			shift = back
+		}
+	}
+
+	return shift
+}
+
+// How far left an insertion of [from, end) moves, the text being the same, to be whole lines before another; 0 when it
+// has no such place, or is whole lines after another already (the last line repeated).
+function insertionShift(text: string, from: number, end: number): number {
+	if (text[from] === "\n" && (end === text.length || text[end] === "\n")) return 0
+
+	for (let back = 0; ; back++) {
+		if (text[end - back - 1] === "\n" && (back === from || text[from - back - 1] === "\n")) return back
+		if (back === from || text[from - back - 1] !== text[end - back - 1]) return 0
+	}
+}
+
+// What differs between a node's old and new text: the old's [from, to) becomes the new's [from, end), no surrogate
+// pair cut.
+function differenceOf(paragraphs: readonly TextParagraph[], old: string, text: string): { from: number; to: number; end: number } {
+	let from = 0
+	let to = old.length
+	let end = text.length
+
+	while (from < to && from < end && old.charCodeAt(from) === text.charCodeAt(from)) from++
+	if (from > 0 && (old.charCodeAt(from - 1) & 0xfc00) === 0xd800) from--
+	while (to > from && end > from && old.charCodeAt(to - 1) === text.charCodeAt(end - 1)) {
+		to--
+		end--
+	}
+
+	if (to < old.length && (old.charCodeAt(to) & 0xfc00) === 0xdc00) {
+		to++
+		end++
+	}
+
+	// Text only deleted, or only inserted, that starts like the text after it is as well some characters to the left.
+	let back = 0
+
+	if (from < to && end === from) back = deletionShift(paragraphs, old, from, to)
+	else if (from === to && end > from) back = insertionShift(text, from, end)
+
+	from -= back
+	to -= back
+	end -= back
+
+	if (from === to) {
+		// A line typed between two others continues the one before it.
+		if (from > 0 && end > from && old[from - 1] === "\n" && text[end - 1] === "\n") {
+			from--
+			to--
+			end--
+		}
+	} else if (end > from && (from === 0 || /\s/u.test(old.slice(from, to)))) {
+		// A word retyped with the text before it is new to its end, though its last letters are the old ones: they do
+		// not stay behind in a run of their own.
+		const cut = paragraphs.flatMap(paragraph => paragraph.runs).find(run => run.start > from && run.start < to && runEnd(run) > to)
+		const kept = cut === undefined || /\s/u.test(old.charAt(to - 1)) ? 0 : old.slice(to, runEnd(cut)).search(/\s|$/u)
+
+		to += kept
+		end += kept
+	}
+
+	return { from, to, end }
+}
+
+// Splices a node's new text into its paragraphs: only what differs from the old is written, so every other paragraph,
+// run, break and field keeps its bytes. False when no run is kept (a node without runs, or a text with nothing in
+// common with the old at either end).
+function spliceText(part: DataPart, editor: XmlEditor, nodes: readonly number[], text: string): boolean {
+	const document = part.document
+	const paragraphs: TextParagraph[] = []
+	let old = ""
+
+	nodes.forEach((node, index) => {
+		if (index > 0) old += "\n"
+
+		const start = old.length
+		const runs: TextRun[] = []
+
+		old += readRuns(part, node, start, runs)
+		paragraphs.push({ node, start, runs })
+	})
+
+	const { from, to, end } = differenceOf(paragraphs, old, text)
+
+	if ((from === 0 && to === old.length) || !paragraphs.some(paragraph => paragraph.runs.some(hasText))) return false
+
+	const i = paragraphs.findLastIndex(paragraph => paragraph.start <= from)
+	const j = paragraphs.findLastIndex(paragraph => paragraph.start <= to)
+	const first = paragraphs[i] as TextParagraph
+	const last = paragraphs[j] as TextParagraph
+	const lines = text.slice(from, end).split("\n")
+	let markup = ""
+
+	lines.forEach((line, k) => {
+		const ending = k === lines.length - 1
+		const pieces: Piece[] = []
+		const add = (piece: Piece): void => {
+			const previous = pieces.at(-1)
+
+			// Text next to its own run goes into it; a field left whole stays one.
+			if (
+				previous !== undefined &&
+				piece.run !== undefined &&
+				previous.run === piece.run &&
+				(piece.run.kind === "r" || (!previous.whole && !piece.whole))
+			)
+				pieces[pieces.length - 1] = { run: piece.run, text: previous.text + piece.text, whole: false }
+			else pieces.push(piece)
+		}
+
+		if (k === 0) {
+			for (const run of first.runs) {
+				if (runEnd(run) <= from) add({ run, text: run.text, whole: true })
+				else if (run.start < from) add({ run, text: run.text.slice(0, from - run.start), whole: false })
+			}
+		}
+
+		// Whole paragraphs deleted leave the one after them as it is; else the first keeps its properties, and each
+		// further line has those of the paragraph it replaces.
+		const base =
+			k === 0
+				? ending && line === "" && pieces.length === 0 && to === last.start
+					? last
+					: first
+				: (paragraphs[ending ? j : Math.min(i + k, j)] as TextParagraph)
+		const source = k === 0 || i === j ? textSource(part, first, from, to) : textSource(part, base, base.start, base.start)
+
+		if (line !== "") add({ run: source.run, text: line, whole: false })
+
+		if (ending) {
+			for (const run of last.runs) {
+				if (runEnd(run) <= from) continue
+				if (run.start >= to) add({ run, text: run.text, whole: true })
+				else if (runEnd(run) > to) add({ run, text: run.text.slice(to - run.start), whole: false })
+			}
+		}
+
+		if (pieces.length === base.runs.length && pieces.every((piece, at) => piece.whole && piece.run === base.runs[at])) {
+			markup += rawText(document, base.node)
+
+			return
+		}
+
+		const name = document.name(base.node)
+		const prefix = name.slice(0, -1)
+		const tail = pieces.at(-1)
+		// A line emptied (the paragraph, or what followed its last break) keeps its text's properties for the next.
+		const emptied = tail === undefined || (ending && from < to && tail.run?.kind === "br" && tail.run !== last.runs.at(-1))
+
+		markup += `${openTag(document, base.node)}${rawText(document, part.reader.child(base.node, D.A, "pPr"))}`
+		for (const piece of pieces) markup += pieceXml(part, piece, prefix, source.rPr)
+		if (emptied) markup += endPropertiesXml(prefix, source.rPr)
+		else if (ending) markup += rawText(document, part.reader.child(last.node, D.A, "endParaRPr"))
+		markup += `</${name}>`
+	})
+
+	editor.replace(first.node, markup)
+	for (let at = i + 1; at <= j; at++) editor.remove((paragraphs[at] as TextParagraph).node)
+
+	return true
+}
+
 function setNodeText(part: DataPart, editor: XmlEditor, id: string, text: string): DiagramEditResult {
 	const pt = part.ptById.get(id)
 
@@ -541,7 +861,11 @@ function setNodeText(part: DataPart, editor: XmlEditor, id: string, text: string
 
 	const reader = part.reader
 	const document = part.document
+	const prSet = reader.child(pt.node, D.Dgm, "prSet")
 	const t = reader.child(pt.node, D.Dgm, "t")
+
+	// A point with text is no placeholder (its phldrT stays, as PowerPoint leaves it).
+	if (text !== "" && prSet >= 0 && reader.attr(prSet, "phldr") !== undefined) editor.removeAttribute(prSet, "phldr")
 
 	if (t < 0) {
 		const extLst = reader.child(pt.node, D.Dgm, "extLst")
@@ -555,44 +879,34 @@ function setNodeText(part: DataPart, editor: XmlEditor, id: string, text: string
 		return finish(editor)
 	}
 
-	// The body's properties and list style stay; each line takes the run and paragraph properties of the paragraph at
-	// its index (the last one past the end), so a retyped node keeps its formatting.
 	const paragraphs = reader.children(t, D.A, "p")
-	const raw = (node: number): string => (node < 0 ? "" : decodeUtf8(document.raw(node)))
-	const paragraphAt = (index: number): number => paragraphs[Math.min(index, paragraphs.length - 1)] ?? -1
-	const runProps = (index: number): string => {
-		const p = paragraphAt(index)
 
-		if (p < 0) return ""
+	if (!spliceText(part, editor, paragraphs, text)) {
+		// The body's properties and list style stay; each line takes the run and paragraph properties of the paragraph
+		// at its index (the last one past the end), so a retyped node keeps its formatting.
+		const paragraphAt = (index: number): number => paragraphs[Math.min(index, paragraphs.length - 1)] ?? -1
+		const runProps = (index: number): string => {
+			const p = paragraphAt(index)
 
-		for (let r = document.firstChildElement(p); r >= 0; r = document.nextSiblingElement(r)) {
-			if (reader.is(r, D.A, "r") || reader.is(r, D.A, "fld")) return raw(reader.child(r, D.A, "rPr"))
+			for (let r = p < 0 ? -1 : document.firstChildElement(p); r >= 0; r = document.nextSiblingElement(r)) {
+				if (reader.is(r, D.A, "r") || reader.is(r, D.A, "fld")) return rawText(document, reader.child(r, D.A, "rPr"))
+			}
+
+			return endProperties(part, p)
+		}
+		const a = paragraphs.length > 0 ? document.name(paragraphs[0] as number).slice(0, -1) : part.aPrefix().prefix
+		let body = ""
+
+		for (let child = document.firstChildElement(t); child >= 0; child = document.nextSiblingElement(child)) {
+			if (reader.is(child, D.A, "bodyPr") || reader.is(child, D.A, "lstStyle")) body += rawText(document, child)
 		}
 
-		const end = reader.child(p, D.A, "endParaRPr")
-
-		if (end < 0) return ""
-
-		// endParaRPr's properties as the run's (same type, CT_TextCharacterProperties).
-		const markup = raw(end)
-		const name = document.name(end)
-		const runName = name.slice(0, name.length - "endParaRPr".length) + "rPr"
-
-		return markup.replace(new RegExp(`^<${name}`, "u"), `<${runName}`).replace(new RegExp(`</${name}>$`, "u"), `</${runName}>`)
-	}
-	const paraProps = (index: number): string => {
-		const p = paragraphAt(index)
-
-		return p < 0 ? "" : raw(reader.child(p, D.A, "pPr"))
-	}
-	const a = paragraphs.length > 0 ? document.name(paragraphs[0] as number).slice(0, -1) : part.aPrefix().prefix
-	let body = ""
-
-	for (let child = document.firstChildElement(t); child >= 0; child = document.nextSiblingElement(child)) {
-		if (reader.is(child, D.A, "bodyPr") || reader.is(child, D.A, "lstStyle")) body += raw(child)
+		editor.setContent(
+			t,
+			body + paragraphsXml(a, text, runProps, index => rawText(document, reader.child(paragraphAt(index), D.A, "pPr")))
+		)
 	}
 
-	editor.setContent(t, body + paragraphsXml(a, text, runProps, paraProps))
 	dropDrawingCache(part, editor)
 
 	return finish(editor)
@@ -748,17 +1062,6 @@ function moveNode(part: DataPart, editor: XmlEditor, model: DataModel, id: strin
 
 // --- Find and replace ---
 
-interface TextRun {
-	// a:r (plain text a match may lie in), a:fld or a:br (find text, never replaced).
-	readonly kind: "r" | "fld" | "br"
-	readonly node: number
-	// The a:t holding the run's text (-1 for a:br or a run without one).
-	readonly t: number
-	readonly text: string
-	// Offset in the point's find text.
-	readonly start: number
-}
-
 interface TextPoint {
 	readonly pt: Pt
 	readonly text: string
@@ -769,7 +1072,6 @@ interface TextPoint {
 // runs (a:br as "\n"), paragraphs joined by "\n".
 function textPoints(part: DataPart): TextPoint[] {
 	const reader = part.reader
-	const document = part.document
 	const out: TextPoint[] = []
 
 	for (const pt of part.pts) {
@@ -783,18 +1085,7 @@ function textPoints(part: DataPart): TextPoint[] {
 		paragraphs.forEach((p, index) => {
 			if (index > 0) text += "\n"
 
-			for (let r = document.firstChildElement(p); r >= 0; r = document.nextSiblingElement(r)) {
-				if (reader.is(r, D.A, "r") || reader.is(r, D.A, "fld")) {
-					const tNode = reader.child(r, D.A, "t")
-					const value = reader.text(tNode)
-
-					runs.push({ kind: reader.is(r, D.A, "r") ? "r" : "fld", node: r, t: tNode, text: value, start: text.length })
-					text += value
-				} else if (reader.is(r, D.A, "br")) {
-					runs.push({ kind: "br", node: r, t: -1, text: "\n", start: text.length })
-					text += "\n"
-				}
-			}
+			text += readRuns(part, p, text.length, runs)
 		})
 
 		out.push({ pt, text, runs })
@@ -815,13 +1106,11 @@ function coveredRuns(point: TextPoint, start: number, end: number): TextRun[] | 
 	let covered = 0
 
 	for (const run of point.runs) {
-		const runEnd = run.start + run.text.length
-
-		if (runEnd <= start || run.start >= end) continue
+		if (runEnd(run) <= start || run.start >= end || run.kind === "other") continue
 		if (run.kind !== "r" || run.t < 0) return undefined
 
 		out.push(run)
-		covered += Math.min(end, runEnd) - Math.max(start, run.start)
+		covered += Math.min(end, runEnd(run)) - Math.max(start, run.start)
 	}
 
 	return out.length === 0 || covered !== end - start ? undefined : out
