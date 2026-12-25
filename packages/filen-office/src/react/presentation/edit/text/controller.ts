@@ -4,8 +4,10 @@ import { Mapping, ReplaceStep, Transform, type Step } from "prosemirror-transfor
 import type { TextBodyProps } from "../../../../core/drawingml/index"
 import {
 	carryMovedRuns,
+	selectionList,
 	selectionParaProps,
 	selectionRunProps,
+	type ListKind,
 	type TextCommand,
 	type TextDefaults
 } from "../../../../core/presentation/edit/commands/text"
@@ -74,6 +76,8 @@ interface Hold {
 export interface TextEditFormat {
 	readonly run: Partial<RunProps>
 	readonly paragraph: Partial<ParaProps>
+	// The kind of list every selected paragraph is in; `paragraph.bullet` is given only where their bullets are alike.
+	readonly list: ListKind | undefined
 	readonly bodyPr: Partial<TextBodyProps>
 }
 
@@ -205,6 +209,7 @@ export class TextEditController {
 		this.formatCache ??= {
 			run: selectionRunProps(this.state, this.defaults),
 			paragraph: selectionParaProps(this.state, this.defaults),
+			list: selectionList(this.state, this.defaults),
 			bodyPr: this.seed.bodyPr
 		}
 

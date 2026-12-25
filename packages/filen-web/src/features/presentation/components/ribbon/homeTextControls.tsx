@@ -38,6 +38,7 @@ import {
 	changeLevel,
 	clearFormatting,
 	oneStep,
+	pickBullet,
 	selectionParagraphs,
 	setBullet,
 	setHyperlink,
@@ -81,6 +82,7 @@ import { DocxChoiceField } from "@/features/preview/components/docxFields"
 import { DocxColorButton } from "@/features/preview/components/docxFormatControls"
 import { useCommandMenuFocus } from "@/features/preview/components/docxInsert.logic"
 import {
+	ALIGNS,
 	ANCHORS,
 	BULLETS,
 	CASES,
@@ -92,8 +94,10 @@ import {
 	THEME_FONTS,
 	UNDERLINES,
 	linkOfChoice,
+	offeredChoices,
 	solidRgb,
 	spcOf,
+	type OfferedAlign,
 	type TextRibbonEditor,
 	type TextTarget
 } from "@/features/presentation/components/ribbon/homeText.logic"
@@ -142,6 +146,7 @@ export function useTextTarget(editor: TextRibbonEditor, editable: boolean): Text
 		formatted: format !== undefined,
 		run: format?.run ?? {},
 		paragraph: format?.paragraph ?? {},
+		list: format?.list,
 		bodyPr: format?.bodyPr ?? {},
 		apply: make => {
 			if (controller !== undefined) {
@@ -338,7 +343,9 @@ function SizePicker({ target }: { target: TextTarget }) {
 	)
 }
 
-function UnderlineMenu({ target }: { target: TextTarget }) {
+type DeckFormat = TextRibbonEditor["info"]["format"]
+
+function UnderlineMenu({ target, format }: { target: TextTarget; format: DeckFormat }) {
 	const { t } = useTranslation("preview")
 	const focus = useCommandMenuFocus()
 
@@ -361,7 +368,7 @@ function UnderlineMenu({ target }: { target: TextTarget }) {
 						target.apply(defaults => setRunProps({ u: value as NonNullable<RunProps["u"]> }, defaults))
 					}}
 				>
-					{UNDERLINES.map(item => (
+					{offeredChoices(UNDERLINES, format).map(item => (
 						<DropdownMenuRadioItem
 							key={item.value}
 							value={item.value}
@@ -508,7 +515,7 @@ function Highlight({ target }: { target: TextTarget }) {
 	)
 }
 
-function FontControls({ target }: { target: TextTarget }) {
+function FontControls({ target, format }: { target: TextTarget; format: DeckFormat }) {
 	const { t } = useTranslation("preview")
 	const run = target.run
 	const disabled = !target.enabled
@@ -535,7 +542,10 @@ function FontControls({ target }: { target: TextTarget }) {
 			{toggle("previewDocxUnderline", <UnderlineIcon />, run.u !== undefined && run.u !== "none", defaults =>
 				toggleUnderline(defaults)
 			)}
-			<UnderlineMenu target={target} />
+			<UnderlineMenu
+				target={target}
+				format={format}
+			/>
 			{toggle("previewDocxStrikethrough", <StrikethroughIcon />, run.strike === "sngStrike", defaults => toggleStrike(defaults))}
 			{toggle("previewDocxSuperscript", <SuperscriptIcon />, (run.baseline ?? 0) > 0, defaults => toggleBaseline("super", defaults))}
 			{toggle("previewDocxSubscript", <SubscriptIcon />, (run.baseline ?? 0) < 0, defaults => toggleBaseline("sub", defaults))}
@@ -554,7 +564,6 @@ function ListMenu({ target, kind }: { target: TextTarget; kind: "bullets" | "num
 	const focus = useCommandMenuFocus()
 	const shown = target.paragraph.bullet
 	const bullets = kind === "bullets"
-	const on = shown !== undefined && (bullets ? shown.kind === "char" || shown.kind === "blip" : shown.kind === "autoNum")
 	const label = bullets ? "previewDocxBulletList" : "previewDocxNumberedList"
 	const items = bullets
 		? BULLETS.map(item => ({ key: item.label, label: t(item.label), bullet: item.bullet, font: item.font }))
@@ -570,7 +579,7 @@ function ListMenu({ target, kind }: { target: TextTarget; kind: "bullets" | "num
 			<RibbonButton
 				label={t(label)}
 				icon={bullets ? <ListIcon /> : <ListOrderedIcon />}
-				pressed={on}
+				pressed={target.list === kind}
 				disabled={!target.enabled}
 				onClick={() => {
 					const first = items[0]
@@ -603,7 +612,7 @@ function ListMenu({ target, kind }: { target: TextTarget; kind: "bullets" | "num
 							className={cn(shown !== undefined && JSON.stringify(shown) === JSON.stringify(item.bullet) && "bg-accent")}
 							onClick={() => {
 								focus.kept()
-								target.apply(defaults => setBullet(item.bullet, defaults, item.font))
+								target.apply(defaults => pickBullet(item.bullet, defaults, item.font))
 							}}
 						>
 							{item.bullet.kind === "char" ? (
@@ -661,13 +670,13 @@ function LineSpacingMenu({ target }: { target: TextTarget }) {
 	)
 }
 
-const ALIGNS: readonly { readonly value: NonNullable<ParaProps["algn"]>; readonly label: PreviewKey; readonly icon: ReactNode }[] = [
-	{ value: "l", label: "previewDocxAlignStart", icon: <AlignLeftIcon /> },
-	{ value: "ctr", label: "previewDocxAlignCenter", icon: <AlignCenterIcon /> },
-	{ value: "r", label: "previewDocxAlignEnd", icon: <AlignRightIcon /> },
-	{ value: "just", label: "previewDocxAlignJustify", icon: <AlignJustifyIcon /> },
-	{ value: "dist", label: "previewPptxTextAlignDistributed", icon: <LetterSpacingIcon /> }
-]
+const ALIGN_ICONS: Readonly<Record<OfferedAlign, ReactNode>> = {
+	l: <AlignLeftIcon />,
+	ctr: <AlignCenterIcon />,
+	r: <AlignRightIcon />,
+	just: <AlignJustifyIcon />,
+	dist: <LetterSpacingIcon />
+}
 
 // A menu of one body property (direction, anchoring, columns).
 function BodyMenu<V extends string | number>({
@@ -897,11 +906,11 @@ function ParagraphControls({ target, editor }: { target: TextTarget; editor: Tex
 				}}
 			/>
 			<LineSpacingMenu target={target} />
-			{ALIGNS.map(item => (
+			{offeredChoices(ALIGNS, editor.info.format).map(item => (
 				<RibbonButton
 					key={item.value}
 					label={t(item.label)}
-					icon={item.icon}
+					icon={ALIGN_ICONS[item.value]}
 					pressed={paragraph.algn === item.value}
 					disabled={disabled}
 					onClick={() => {
@@ -923,7 +932,7 @@ function ParagraphControls({ target, editor }: { target: TextTarget; editor: Tex
 				label={t("previewPptxTextDirection")}
 				icon={<TextCursorInputIcon />}
 				value={bodyPr.vertical}
-				items={DIRECTIONS.map(item => ({ value: item.value, label: t(item.label) }))}
+				items={offeredChoices(DIRECTIONS, editor.info.format).map(item => ({ value: item.value, label: t(item.label) }))}
 				onPick={vertical => {
 					target.setBodyPr({ vertical })
 				}}
@@ -1020,7 +1029,12 @@ export function TextLinkHost({ editor, editable }: { editor: TextRibbonEditor; e
 }
 
 export function FontGroup({ editor, editable }: { editor: TextRibbonEditor; editable: boolean }) {
-	return <FontControls target={useTextTarget(editor, editable)} />
+	return (
+		<FontControls
+			target={useTextTarget(editor, editable)}
+			format={editor.info.format}
+		/>
+	)
 }
 
 export function ParagraphGroup({ editor, editable }: { editor: TextRibbonEditor; editable: boolean }) {

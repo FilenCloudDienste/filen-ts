@@ -94,10 +94,9 @@ export function replaceSlideText(state: EditorState, range: TextRange, text: str
 		}
 	} else {
 		const selected = state.apply(state.tr.setSelection(TextSelection.create(doc, range.from, range.to)))
-		const endRPr = selected.selection.$from.parent.attrs["endRPr"] as RunProps | null
 
 		tr.setSelection(TextSelection.create(doc, range.from, range.to))
-		tr.replaceSelection(plainTextSlice(text, caretRunProps(selected), endRPr))
+		tr.replaceSelection(plainTextSlice(text, caretRunProps(selected), selected.selection))
 	}
 
 	const from = tr.mapping.map(range.from, -1)

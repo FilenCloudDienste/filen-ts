@@ -21,6 +21,7 @@ import {
 	createShapeSelection,
 	createTextEditing,
 	type TextEditController,
+	type TextEditFormat,
 	type TextEditing
 } from "@filen/office/react/presentation"
 import { OfficeRibbon } from "@/features/office/components/ribbon/officeRibbon"
@@ -86,6 +87,7 @@ interface Mounted {
 function fakeController(
 	run: Partial<RunProps>,
 	paragraph: Partial<ParaProps>,
+	list: TextEditFormat["list"],
 	runs: TextCommand[],
 	bodyPrs: unknown[]
 ): TextEditController {
@@ -96,7 +98,7 @@ function fakeController(
 		shape: { slide: ref, id: 2 },
 		state: state.apply(state.tr.setSelection(new AllSelection(state.doc))),
 		defaults: { paragraph: () => ({}) },
-		format: () => ({ run, paragraph, bodyPr: {} }),
+		format: () => ({ run, paragraph, list, bodyPr: {} }),
 		run: (command: TextCommand) => {
 			runs.push(command)
 
@@ -112,7 +114,7 @@ function fakeController(
 function mount(options: {
 	readonly roles?: readonly SlideLayer["role"][]
 	readonly selected?: readonly number[]
-	readonly body?: { readonly run: Partial<RunProps>; readonly paragraph?: Partial<ParaProps> }
+	readonly body?: { readonly run: Partial<RunProps>; readonly paragraph?: Partial<ParaProps>; readonly list?: TextEditFormat["list"] }
 	readonly editable?: boolean
 	// The editor's link host beside the ribbon, as the editor mounts it.
 	readonly linkHost?: boolean
@@ -124,6 +126,7 @@ function mount(options: {
 	readonly shapePPr?: Readonly<Record<number, ParaProps>>
 	// What the shapes' list styles give level 0 (none: nothing).
 	readonly shapeChain?: ParaProps
+	readonly format?: OpenInfo["format"]
 }): Mounted {
 	const selection = createShapeSelection()
 	const text: TextEditing = createTextEditing()
@@ -165,14 +168,22 @@ function mount(options: {
 	selection.show(ref)
 	selection.set(options.selected ?? [])
 
-	if (options.body !== undefined) text.set(fakeController(options.body.run, options.body.paragraph ?? {}, runs, bodyPrs))
+	if (options.body !== undefined)
+		text.set(fakeController(options.body.run, options.body.paragraph ?? {}, options.body.list, runs, bodyPrs))
 
 	const context = {
 		editable: options.editable ?? true,
 		phone: false,
 		selection: new Set(),
 		t: i18n.t.bind(i18n) as TFunction,
-		editor: { info: INFO, render: renderOf(options.roles ?? ["placeholder", "picture"]), selection, command, session, text }
+		editor: {
+			info: { ...INFO, format: options.format ?? "pptx" },
+			render: renderOf(options.roles ?? ["placeholder", "picture"]),
+			selection,
+			command,
+			session,
+			text
+		}
 	} as unknown as PresentationRibbonContext
 
 	render(
@@ -276,6 +287,67 @@ describe("presentation Home text groups", () => {
 
 		expect(mounted.runs).toHaveLength(6)
 		expect(mounted.ops).toEqual([])
+	})
+
+	it("changes a list's bullet from the menu and turns any bullets off from the button", async () => {
+		const pPr: ParaProps = { bullet: { kind: "char", char: "•" }, marL: 457_200, indent: -457_200 }
+		const mounted = mount({ selected: [2], shapePPr: { 2: pPr } })
+		// The button, then its menu's.
+		const press = (index: number): void => {
+			const button = within(commands()).getAllByRole("button", { name: "Bulleted list" })[index]
+
+			if (button === undefined) throw new Error(`no list button ${String(index)}`)
+
+			fireEvent.click(button)
+		}
+		const sent = (index: number) => (mounted.ops[index] as { readonly body?: TextBody } | undefined)?.body?.paragraphs[0]?.pPr
+
+		press(1)
+		fireEvent.click(await screen.findByRole("menuitem", { name: "Filled square bullets" }))
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(1)
+		})
+		expect(sent(0)).toEqual({ ...pPr, bullet: { kind: "char", char: "▪" }, buFont: { typeface: "Arial" } })
+
+		press(0)
+		await waitFor(() => {
+			expect(mounted.ops).toHaveLength(2)
+		})
+		expect(sent(1)?.bullet).toEqual({ kind: "none" })
+	})
+
+	it("shows a list's button pressed where the paragraphs' bullets differ within its kind", () => {
+		for (const list of ["bullets", "numbering", undefined] as const) {
+			// Different bullets: no single one is shown.
+			mount({ body: { run: {}, paragraph: {}, list } })
+
+			for (const [name, kind] of [
+				["Bulleted list", "bullets"],
+				["Numbered list", "numbering"]
+			] as const)
+				expect(within(commands()).getAllByRole("button", { name })[0]?.getAttribute("aria-pressed")).toBe(String(list === kind))
+
+			cleanup()
+		}
+	})
+
+	it("leaves out of an OpenDocument deck's groups what a save as .odp cannot write", async () => {
+		for (const format of ["pptx", "odp"] as const) {
+			const offered = format === "odp" ? 0 : 1
+
+			for (const [label, held, unheld] of [
+				["Underline style", "Double", "Words only"],
+				["Text direction", "Horizontal", "Stacked"]
+			] as const) {
+				mount({ body: { run: {} }, format })
+				expect(within(commands()).getByRole("button", { name: "Justify" })).toBeTruthy()
+				expect(within(commands()).queryAllByRole("button", { name: "Distributed" })).toHaveLength(offered)
+				fireEvent.click(within(commands()).getByRole("button", { name: label }))
+				expect(await screen.findByRole("menuitemradio", { name: held })).toBeTruthy()
+				expect(screen.queryAllByRole("menuitemradio", { name: unheld })).toHaveLength(offered)
+				cleanup()
+			}
+		}
 	})
 
 	it("sets the box's text direction, anchoring and columns on the open body", async () => {

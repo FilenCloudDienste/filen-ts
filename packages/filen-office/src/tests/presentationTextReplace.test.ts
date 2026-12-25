@@ -78,6 +78,20 @@ describe("replacing a slide body's text", () => {
 		expect(next.doc.textBetween(next.selection.from, next.selection.to)).toBe("One line only")
 	})
 
+	it("keeps the level and alignment on every line when a paragraph's text becomes more lines", () => {
+		const { state, origins, body } = stateOf(bullets())
+		const from = TextSelection.atStart(state.doc).from + (state.doc.firstChild?.nodeSize ?? 0)
+		const tr = replaceSlideText(state, { from, to: from + "Costs flat".length }, "Costs\nflat")
+		const out = paragraphsOf(docToBody(state.apply(tr ?? state.tr).doc, body, origins))
+
+		expect(out.map(({ lvl, algn, runs }) => [lvl, algn, runs.join("")])).toEqual([
+			[0, undefined, "Revenue up 12 %"],
+			[1, "ctr", "Costs"],
+			[1, "ctr", "flat"],
+			[2, undefined, "Hiring\npaused"]
+		])
+	})
+
 	it("replaces part of one paragraph in place", () => {
 		const { state } = stateOf(bullets())
 		const from = 1 + "Revenue ".length

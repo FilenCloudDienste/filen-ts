@@ -3,14 +3,15 @@ import type { EditorState } from "prosemirror-state"
 import {
 	caretRunProps,
 	effectiveRunProps,
+	localRunProps,
 	mapRunProps,
 	type TextCommand,
 	type TextDefaults
 } from "../../../../core/presentation/edit/commands/text"
+import { RUN_KEPT } from "../../../../core/presentation/edit/levelStyle"
 import type { DeckOp } from "../../../../core/presentation/edit/ops"
 import type { RunProps, ShapeRef } from "../../../../core/presentation/model"
 import type { TextSeed } from "../../../../core/presentation/output"
-import { runPropsOf } from "../../../../core/presentation/text/schema"
 import type { CommandResult, PresentationSessionApi } from "../../../../dom/presentation/protocol"
 import type { TextEditController } from "./controller"
 import { formatShapesOp, type TextEditing } from "./editing"
@@ -19,12 +20,9 @@ import { formatShapesOp, type TextEditing } from "./editing"
 // selection (its first character) or of the selected shapes' text (the first run), and the next click on the slide
 // paints it: on a word or a dragged range of an open body, on a placeholder or text box the click opens (the word
 // clicked), or on the whole text of the shapes it selects, one undo step. A double click keeps it on until clicked
-// again or Esc. Hyperlinks and proofing (language, noProof) are the target's own and stay.
+// again or Esc. Hyperlinks and proofing (language, noProof: RUN_KEPT) are the target's own and stay.
 
 export type FormatPainterMode = "off" | "once" | "sticky"
-
-// Run properties the target keeps: what a run links to and how it is proofed is not its look.
-const KEPT = ["hlinkClick", "hlinkMouseOver", "lang", "altLang", "noProof"] as const
 
 // What a property shows when no level sets it: a carried format without it turns the target's shown value back to this.
 const NEUTRAL: { readonly [K in keyof RunProps]?: RunProps[K] } = {
@@ -41,7 +39,7 @@ const NEUTRAL: { readonly [K in keyof RunProps]?: RunProps[K] } = {
 export function carriedRunProps(shown: RunProps): RunProps {
 	const out: Record<string, unknown> = { ...shown }
 
-	for (const key of KEPT) delete out[key]
+	for (const key of RUN_KEPT) delete out[key]
 
 	return out as RunProps
 }
@@ -56,7 +54,7 @@ export function paintedRunProps(carried: RunProps, local: RunProps, shown: RunPr
 		if (!(key in carried) && had[key] !== undefined && had[key] !== value) out[key] = value
 	}
 
-	for (const key of KEPT) if (local[key] !== undefined) out[key] = local[key]
+	for (const key of RUN_KEPT) if (local[key] !== undefined) out[key] = local[key]
 
 	return out as RunProps
 }
@@ -74,9 +72,13 @@ export function copiedRunProps(state: EditorState, defaults: TextDefaults): RunP
 	if (!selection.empty) {
 		state.doc.nodesBetween(selection.from, selection.to, (node, _pos, parent) => {
 			if (shown !== undefined) return false
-			if (!node.isText || parent === null) return true
+			if (parent === null) return true
 
-			shown = effectiveRunProps(runPropsOf(node.marks, parent.attrs["endRPr"] as RunProps | null), parent, defaults)
+			const local = localRunProps(node, parent)
+
+			if (local === undefined) return true
+
+			shown = effectiveRunProps(local, parent, defaults)
 
 			return false
 		})

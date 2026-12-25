@@ -77,6 +77,26 @@ describe("presentation format painter", () => {
 		expect(copiedRunProps(state(1, 9), DEFAULTS)).toEqual({ b: true, sz: 3200, fill: RED, latin: { typeface: "Calibri" } })
 	})
 
+	it("copies the look of a field selected alone", () => {
+		const body: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "Page ", rPr: { b: true } },
+						{ kind: "fld", type: "slidenum", id: "{1}", text: "3", rPr: { i: true, sz: 1200, lang: "en-GB" } }
+					]
+				}
+			]
+		}
+		const { doc } = bodyToDoc(body)
+		const base = EditorState.create({ doc, schema: presentationTextSchema })
+		const selected = base.apply(base.tr.setSelection(TextSelection.create(doc, 6, 7)))
+
+		expect(copiedRunProps(selected, DEFAULTS)).toEqual({ i: true, sz: 1200, latin: { typeface: "Calibri" } })
+	})
+
 	it("paints the look over a selection, keeping the target's link and language", () => {
 		const carried = copiedRunProps(state(1, 3), DEFAULTS)
 		const painted = run(paintRuns(carried, DEFAULTS), state(7, 14))

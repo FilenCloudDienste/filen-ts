@@ -1,5 +1,5 @@
 import { Fragment, Slice, type Node, type ResolvedPos } from "prosemirror-model"
-import { AllSelection, TextSelection, type EditorState, type Transaction } from "prosemirror-state"
+import { AllSelection, TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
 import { ReplaceStep, canJoin } from "prosemirror-transform"
 import { withCaretRunProperties, type MathRun } from "../../math"
 import type { Action, Bullet, Effect, FillProps, LineProps, Paragraph, ParaProps, RunProps, TextBody } from "../../model"
@@ -7,6 +7,7 @@ import type { LevelCarry } from "../../output"
 import { effectsInSchemaOrder } from "../../render/markup"
 import { NO_ORIGIN, RUN_MARK, presentationTextSchema, runPropsOf } from "../../text/schema"
 import { sameDigest } from "../changes"
+import { RUN_KEPT } from "../levelStyle"
 import { presentationHref, xmlSafeText } from "../xmlText"
 import { LEVEL_STEP } from "./outlineText"
 
@@ -98,12 +99,26 @@ function wordAround($pos: ResolvedPos): { readonly from: number; readonly to: nu
 	return { from: $pos.start() + from, to: $pos.start() + to }
 }
 
+// The paragraph the selection starts in: a whole body's (selectAllIn) first.
+function startParagraph(state: EditorState): Node {
+	const { $from } = state.selection
+
+	return $from.depth === 0 ? state.doc.child(0) : $from.parent
+}
+
 // The local rPr at a caret: the stored marks, else the run before it, else the paragraph mark's.
 export function caretRunProps(state: EditorState): RunProps {
-	const $from = state.selection.$from
-	const marks = state.storedMarks ?? $from.marks()
+	const marks = state.storedMarks ?? state.selection.$from.marks()
 
-	return runPropsOf(marks, $from.parent.attrs["endRPr"] as RunProps | null)
+	return runPropsOf(marks, startParagraph(state).attrs["endRPr"] as RunProps | null)
+}
+
+// The local rPr of a run or field of `paragraph`, the nodes whose format shows; undefined for any other (a line
+// break's is not seen).
+export function localRunProps(node: Node, paragraph: Node): RunProps | undefined {
+	if (node.isText) return runPropsOf(node.marks, paragraph.attrs["endRPr"] as RunProps | null)
+
+	return node.type.name === "field" ? (node.attrs["rPr"] as RunProps) : undefined
 }
 
 // Every run in [from, to) mapped through `map` (given its local and shown props, and what any local props would show
@@ -294,12 +309,13 @@ export function selectionRunProps(state: EditorState, defaults: TextDefaults): P
 	const differs = new Set<string>()
 
 	state.doc.nodesBetween(selection.from, selection.to, (node, _pos, parent) => {
-		if (!node.isText || parent === null) return true
+		if (parent === null) return true
 
-		const shown = effectiveRunProps(runPropsOf(node.marks, parent.attrs["endRPr"] as RunProps | null), parent, defaults) as Record<
-			string,
-			unknown
-		>
+		const local = localRunProps(node, parent)
+
+		if (local === undefined) return true
+
+		const shown = effectiveRunProps(local, parent, defaults) as Record<string, unknown>
 
 		if (agreed === undefined) {
 			agreed = { ...shown }
@@ -314,7 +330,7 @@ export function selectionRunProps(state: EditorState, defaults: TextDefaults): P
 		return false
 	})
 
-	if (agreed === undefined) return effectiveRunProps(caretRunProps(state), selection.$from.parent, defaults)
+	if (agreed === undefined) return effectiveRunProps(caretRunProps(state), startParagraph(state), defaults)
 
 	for (const key of differs) delete agreed[key]
 
@@ -367,6 +383,7 @@ export const FONT_SIZES: readonly number[] = [
 	8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 40, 44, 48, 54, 60, 66, 72, 80, 88, 96
 ]
 
+const LARGEST_SIZE = FONT_SIZES.at(-1) as number
 const DEFAULT_SIZE = 1800
 
 // A size one step up or down the list from `points` (past its ends: by 10 points, at least 1).
@@ -376,6 +393,8 @@ export function steppedSize(points: number, direction: 1 | -1): number {
 
 		return next ?? Math.min(4000, Math.floor(points / 10) * 10 + 10)
 	}
+
+	if (points > LARGEST_SIZE + 1e-9) return Math.max(LARGEST_SIZE, Math.ceil(points / 10) * 10 - 10)
 
 	const previous = [...FONT_SIZES].reverse().find(size => size < points - 1e-9)
 
@@ -389,12 +408,19 @@ export function stepFontSize(direction: 1 | -1, defaults: TextDefaults = NO_DEFA
 	}))
 }
 
-// Clear All Formatting: runs keep only their language.
+// Clear All Formatting: runs keep only their language, proofing and links (RUN_KEPT). What is typed next at a caret in
+// no word keeps no link, so typing after a link can leave it.
 export function clearFormatting(defaults: TextDefaults = NO_DEFAULTS): TextCommand {
-	return mapRunProps(defaults, local => ({
-		...(local.lang === undefined ? {} : { lang: local.lang }),
-		...(local.altLang === undefined ? {} : { altLang: local.altLang })
-	}))
+	return (state, dispatch) => {
+		const { empty, $from } = state.selection
+		const bare = empty && wordAround($from) === undefined
+
+		return mapRunProps(defaults, local => {
+			const kept = Object.fromEntries(Object.entries(local).filter(([key]) => RUN_KEPT.has(key as keyof RunProps))) as RunProps
+
+			return bare ? patched(kept, { hlinkClick: null, hlinkMouseOver: null }) : kept
+		})(state, dispatch)
+	}
 }
 
 // What a run, line break or field links to.
@@ -602,33 +628,50 @@ const BULLET_INDENT = 342_900
 export const DEFAULT_BULLET: Bullet = { kind: "char", char: "•" }
 export const DEFAULT_NUMBERING: Bullet = { kind: "autoNum", scheme: "arabicPeriod" }
 
-function sameBulletKind(a: Bullet | undefined, b: Bullet): boolean {
-	if (a === undefined) return false
-	if (a.kind !== b.kind) return false
-	if (a.kind === "autoNum" && b.kind === "autoNum") return a.scheme === b.scheme
+export type ListKind = "bullets" | "numbering"
 
-	return true
+// The kind of list `bullet` makes, whatever its character, picture or numbering scheme; undefined where it makes none.
+function listKindOf(bullet: Bullet | undefined): ListKind | undefined {
+	if (bullet === undefined || bullet.kind === "none") return undefined
+
+	return bullet.kind === "autoNum" ? "numbering" : "bullets"
 }
 
-// Bullets or numbering on the selected paragraphs; the same kind again (or `undefined`) turns them off, as the
-// ribbon's toggles do. A paragraph without an indent of its own gets PowerPoint's hanging indent.
+// The kind of list every selected paragraph shows (its button is pressed and turns it off), their bullets alike or
+// not; undefined where they differ in it or show none.
+export function selectionList(state: EditorState, defaults: TextDefaults): ListKind | undefined {
+	const [first, ...rest] = selectedParagraphs(state).map(({ node }) => listKindOf(effectiveParaProps(node, defaults).bullet))
+
+	return rest.every(kind => kind === first) ? first : undefined
+}
+
+// `bullet` on the selected paragraphs, as a pick from the ribbon's menus sets it. A paragraph without an indent of its
+// own gets PowerPoint's hanging indent; one already numbered in the picked scheme keeps the number it starts at.
+export function pickBullet(bullet: Bullet, defaults: TextDefaults = NO_DEFAULTS, font?: string): TextCommand {
+	return mapParaProps(defaults, (local, effective) => {
+		const { bullet: _old, buFont: _font, ...rest } = local
+		const shown = effective.bullet
+		const same = shown?.kind === "autoNum" && bullet.kind === "autoNum" && shown.scheme === bullet.scheme
+		const next: ParaProps = { ...rest, bullet: same ? shown : bullet, ...(font === undefined ? {} : { buFont: { typeface: font } }) }
+
+		if ((effective.marL ?? 0) === 0 && (effective.indent ?? 0) === 0) return { ...next, marL: BULLET_INDENT, indent: -BULLET_INDENT }
+
+		return next
+	})
+}
+
+// Bullets or numbering toggled on the selected paragraphs, as the ribbon's buttons do: off where every one shows a
+// bullet of that kind already (or for `undefined`), else `bullet` picked.
 export function setBullet(bullet: Bullet | undefined, defaults: TextDefaults = NO_DEFAULTS, font?: string): TextCommand {
 	return (state, dispatch) => {
-		const shown = selectedParagraphs(state).map(({ node }) => effectiveParaProps(node, defaults).bullet)
-		const off = bullet === undefined || shown.every(item => sameBulletKind(item, bullet))
+		if (bullet !== undefined && selectionList(state, defaults) !== listKindOf(bullet))
+			return pickBullet(bullet, defaults, font)(state, dispatch)
 
 		return mapParaProps(defaults, (local, effective) => {
 			const { bullet: _old, buFont: _font, ...rest } = local
 
-			// Off: the hanging indent the bullet hung in goes with it (PowerPoint writes marL="0" indent="0" with buNone).
-			if (off) return { ...rest, bullet: { kind: "none" }, ...((effective.indent ?? 0) < 0 ? { marL: 0, indent: 0 } : {}) }
-
-			const next: ParaProps = { ...rest, bullet: bullet as Bullet, ...(font === undefined ? {} : { buFont: { typeface: font } }) }
-
-			if ((effective.marL ?? 0) === 0 && (effective.indent ?? 0) === 0)
-				return { ...next, marL: BULLET_INDENT, indent: -BULLET_INDENT }
-
-			return next
+			// The hanging indent the bullet hung in goes with it (PowerPoint writes marL="0" indent="0" with buNone).
+			return { ...rest, bullet: { kind: "none" }, ...((effective.indent ?? 0) < 0 ? { marL: 0, indent: 0 } : {}) }
 		})(state, dispatch)
 	}
 }
@@ -938,8 +981,11 @@ export const deleteAtEnd: TextCommand = (state, dispatch) => {
 	return true
 }
 
+// A selection between the text's ends, inside its paragraphs: what replaces it keeps the first one's properties.
 export const selectAllText: TextCommand = (state, dispatch) => {
-	dispatch?.(state.tr.setSelection(new AllSelection(state.doc)))
+	const { doc } = state
+
+	dispatch?.(state.tr.setSelection(TextSelection.between(TextSelection.atStart(doc).$from, TextSelection.atEnd(doc).$to)))
 
 	return true
 }
@@ -981,7 +1027,8 @@ export function moveParagraphs(direction: 1 | -1): TextCommand {
 	}
 }
 
-// A state over a whole body with everything selected: formatting a selected shape that is not being edited.
+// A state over a whole body with everything selected: formatting a selected shape that is not being edited. Never a
+// caret, not even over a body without text: a command that inserts at a caret (setHyperlink) puts nothing in one.
 export function selectAllIn(state: EditorState): EditorState {
 	return state.apply(state.tr.setSelection(new AllSelection(state.doc)))
 }
@@ -1005,9 +1052,27 @@ const PASTE_FLAGS: Readonly<Record<string, RunPatch>> = {
 	S: { strike: "sngStrike" }
 }
 
-export function pastedSlice(body: PastedElement, base: RunProps, endRPr: RunProps | null): Slice {
+// The lines pasted in place of `over`, as paragraphs with the properties of the one it starts in, as Enter gives them;
+// the last of several, which any text after `over` joins, has the properties of that text's paragraph. Null: none.
+function pastedLines(lines: readonly (readonly Node[])[], over: Selection | null): Slice {
+	if (lines.length === 0) return Slice.empty
+
+	const last = lines.length - 1
+	const joined = over !== null && last > 0 && over.$to.parentOffset < over.$to.parent.content.size
+	const paragraphs = lines.map((content, index) => {
+		const from = joined && index === last ? over.$to.parent : over?.$from.parent
+
+		return presentationTextSchema.nodes.paragraph.create(from === undefined ? null : { ...from.attrs, origin: NO_ORIGIN }, content)
+	})
+
+	// One pasted line joins the paragraph it lands in; more split it.
+	return new Slice(Fragment.from(paragraphs), 1, 1)
+}
+
+// `over`: the selection the content replaces (pastedLines).
+export function pastedSlice(body: PastedElement, base: RunProps, over: Selection | null): Slice {
 	const schema = presentationTextSchema
-	const paragraphs: Node[] = []
+	const lines: Node[][] = []
 
 	const inline = (element: PastedElement, rPr: RunProps, out: Node[]): void => {
 		for (let index = 0; index < element.childNodes.length; index++) {
@@ -1032,13 +1097,10 @@ export function pastedSlice(body: PastedElement, base: RunProps, endRPr: RunProp
 		const content: Node[] = []
 
 		inline(block, base, content)
-		paragraphs.push(schema.nodes.paragraph.create({ endRPr }, content))
+		lines.push(content)
 	}
 
-	if (paragraphs.length === 0) return Slice.empty
-
-	// One pasted block joins the paragraph it lands in; more split it.
-	return new Slice(Fragment.from(paragraphs), 1, 1)
+	return pastedLines(lines, over)
 }
 
 // Pasted text as inline nodes: U+000B (the line break PowerPoint and Word put on the clipboard) as a:br, and what XML
@@ -1056,19 +1118,20 @@ function pastedText(text: string, rPr: RunProps, out: Node[]): void {
 	})
 }
 
-// Plain text pasted: lines become paragraphs, with the caret's run properties.
-export function plainTextSlice(text: string, base: RunProps, endRPr: RunProps | null): Slice {
-	const schema = presentationTextSchema
+// Plain text pasted in place of `over`: lines become paragraphs, with the caret's run properties.
+export function plainTextSlice(text: string, base: RunProps, over: Selection | null): Slice {
 	const lines = text.replace(/\r\n?/gu, "\n").split("\n")
-	const paragraphs = lines.map(line => {
-		const content: Node[] = []
 
-		pastedText(line, base, content)
+	return pastedLines(
+		lines.map(line => {
+			const content: Node[] = []
 
-		return schema.nodes.paragraph.create({ endRPr }, content)
-	})
+			pastedText(line, base, content)
 
-	return new Slice(Fragment.from(paragraphs), 1, 1)
+			return content
+		}),
+		over
+	)
 }
 
 // Plain text as a body of its own (speaker notes drafted for a slide): one paragraph per line, no paragraph or run

@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { rgba } from "../core/drawingml/index"
+import { DEFAULT_NUMBERING, selectAllIn, setBullet } from "../core/presentation/edit/commands/text"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { slideRef, type ShapeRef, type TextBody } from "../core/presentation/model"
+import { slideRef, type Bullet, type ShapeRef, type TextBody } from "../core/presentation/model"
 import type { TextSeed } from "../core/presentation/output"
 import { layoutBody } from "../core/presentation/text/body"
 import { resolveBody, type BodyContext } from "../core/presentation/text/resolve"
@@ -386,6 +387,38 @@ describe("presentation text controller format", () => {
 		expect(format.run.sz).toBe(4400)
 		expect(format.run.latin?.typeface).toBe("Calibri")
 		expect(format.paragraph.algn).toBe("ctr")
+	})
+
+	it("shows the kind of list every selected paragraph is in, which its button then turns off", () => {
+		const opened = (...bullets: readonly Bullet[]): TextEditController => {
+			const controller = new TextEditController(
+				slowSession().api,
+				seedOf({
+					bodyPr: {},
+					paragraphs: bullets.map(bullet => ({ pPr: { bullet }, runs: [{ kind: "r", text: "Item", rPr: {} }] }))
+				}),
+				new MeasureCache(new FakeMeasurer()),
+				() => undefined
+			)
+
+			controller.dispatch(controller.state.tr.setSelection(selectAllIn(controller.state).selection))
+
+			return controller
+		}
+		const letters: Bullet = { kind: "autoNum", scheme: "alphaLcPeriod" }
+		const char: Bullet = { kind: "char", char: "▪" }
+		const none: Bullet = { kind: "none" }
+		const controller = opened(DEFAULT_NUMBERING, letters)
+
+		expect(controller.format().paragraph.bullet).toBeUndefined()
+		expect(controller.format().list).toBe("numbering")
+		controller.run(setBullet(DEFAULT_NUMBERING, controller.defaults))
+		expect(controller.body.paragraphs.map(paragraph => paragraph.pPr.bullet)).toEqual([none, none])
+		expect(controller.format().list).toBeUndefined()
+
+		expect(opened(char, { kind: "char", char: "•" }).format().list).toBe("bullets")
+		expect(opened(char, letters).format().list).toBeUndefined()
+		expect(opened(char, none).format().list).toBeUndefined()
 	})
 })
 

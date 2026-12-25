@@ -13,7 +13,7 @@ import { sameDigest } from "./changes"
 // so what it carried from its old level is never read as formatting given to its new one.
 
 // Run properties that are no formatting: the language and proofing of the sample text, and links.
-const RUN_KEPT: ReadonlySet<string> = new Set(["lang", "altLang", "noProof", "hlinkClick", "hlinkMouseOver"])
+export const RUN_KEPT: ReadonlySet<keyof RunProps> = new Set<keyof RunProps>(["lang", "altLang", "noProof", "hlinkClick", "hlinkMouseOver"])
 // The paragraph's level itself, and the level's run defaults (merged from the runs instead).
 const PARAGRAPH_KEPT: ReadonlySet<string> = new Set(["lvl", "defRPr"])
 

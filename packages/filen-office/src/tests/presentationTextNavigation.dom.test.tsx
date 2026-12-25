@@ -168,8 +168,8 @@ describe("Enter on a shape selected as an object", () => {
 		const { editing, root } = await mount({ shape: { slide: SLIDE, id: 2 }, texts: ["Hello", "world"], selectAll: true })
 		const state = editing.active?.state
 
-		expect(state?.selection.from).toBe(0)
-		expect(state?.selection.to).toBe(state?.doc.content.size)
+		expect(state?.selection.from).toBe(1)
+		expect(state?.selection.to).toBe((state?.doc.content.size ?? 0) - 1)
 
 		await act(async () => {
 			root.unmount()
@@ -181,6 +181,22 @@ describe("Enter on a shape selected as an object", () => {
 
 		await act(async () => {
 			typed.root.unmount()
+		})
+	})
+
+	it("reads the format of a body without text, opened so and selected with Ctrl+A", async () => {
+		const { editing, root, sink } = await mount({ shape: { slide: SLIDE, id: 2 }, texts: [""], selectAll: true })
+
+		expect(editing.active?.format().run).toEqual({})
+
+		await act(async () => {
+			key(sink, { key: "a", code: "KeyA", ctrlKey: true })
+		})
+
+		expect(editing.active?.format().run).toEqual({})
+
+		await act(async () => {
+			root.unmount()
 		})
 	})
 

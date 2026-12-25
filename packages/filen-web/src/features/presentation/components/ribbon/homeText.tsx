@@ -1,6 +1,14 @@
 import { AlignLeftIcon, TypeIcon } from "lucide-react"
 import { FontGroup, ParagraphGroup } from "@/features/presentation/components/ribbon/homeTextControls"
-import { ALIGN_COUNT, BUTTON, FONT_PICKER, MENU, SIZE_PICKER, editorOf } from "@/features/presentation/components/ribbon/homeText.logic"
+import {
+	ALIGNS,
+	BUTTON,
+	FONT_PICKER,
+	MENU,
+	SIZE_PICKER,
+	editorOf,
+	offeredChoices
+} from "@/features/presentation/components/ribbon/homeText.logic"
 import type { PresentationGroups } from "@/features/presentation/components/ribbon/tabs"
 
 export { presentationTextLabels } from "@/features/presentation/components/ribbon/homeText.logic"
@@ -32,7 +40,7 @@ export const homeTextGroups: PresentationGroups = context => {
 			id: "paragraph",
 			label: t("previewPptxTextParagraphGroup", { ns: "preview" }),
 			icon: AlignLeftIcon,
-			width: (4 + ALIGN_COUNT + 5) * BUTTON + 6 * MENU,
+			width: (4 + offeredChoices(ALIGNS, editor.info.format).length + 5) * BUTTON + 6 * MENU,
 			priority: 5,
 			content: (
 				<ParagraphGroup

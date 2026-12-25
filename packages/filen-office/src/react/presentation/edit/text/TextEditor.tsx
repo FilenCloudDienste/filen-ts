@@ -631,7 +631,6 @@ export function PresentationTextEditor({
 					const text = data?.getData("text/plain") ?? ""
 					const state = controller.state
 					const base: RunProps = caretRunProps(state)
-					const endRPr = state.selection.$from.parent.attrs["endRPr"] as RunProps | null
 					let slice: Slice = Slice.empty
 
 					if (html !== "") {
@@ -641,11 +640,11 @@ export function PresentationTextEditor({
 						if (safe !== "" && typeof Parser === "function") {
 							const parsed = new (Parser as new () => DOMParser)().parseFromString(`<body>${safe}</body>`, "text/html")
 
-							slice = pastedSlice(parsed.body as unknown as PastedElement, base, endRPr)
+							slice = pastedSlice(parsed.body as unknown as PastedElement, base, state.selection)
 						}
 					}
 
-					if (slice.size === 0 && text !== "") slice = plainTextSlice(text, base, endRPr)
+					if (slice.size === 0 && text !== "") slice = plainTextSlice(text, base, state.selection)
 					if (slice.size === 0) return true
 
 					controller.dispatch(state.tr.replaceSelection(slice).scrollIntoView().setMeta("uiEvent", "paste"))

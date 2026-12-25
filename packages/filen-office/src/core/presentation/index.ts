@@ -378,6 +378,7 @@ export {
 	mapRunProps,
 	patchRunEffects,
 	patchRunLine,
+	pickBullet,
 	plainTextBody,
 	selectionParaProps,
 	selectionParagraphs,

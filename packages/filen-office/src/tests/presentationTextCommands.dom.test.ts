@@ -7,7 +7,10 @@ import {
 	horizontalMove,
 	insertLineBreak,
 	pastedSlice,
+	pickBullet,
+	plainTextSlice,
 	selectAllIn,
+	selectAllText,
 	selectionRunProps,
 	setBullet,
 	setHyperlink,
@@ -17,6 +20,7 @@ import {
 	tabKey,
 	toggleBaseline,
 	toggleRunFlag,
+	toggleStrike,
 	toggleUnderline,
 	DEFAULT_BULLET,
 	DEFAULT_NUMBERING,
@@ -24,7 +28,7 @@ import {
 	type TextCommand,
 	type TextDefaults
 } from "../core/presentation/edit/commands/text"
-import { slideRef, type TextBody } from "../core/presentation/model"
+import { slideRef, type Bullet, type ParaProps, type RunProps, type TextBody } from "../core/presentation/model"
 import { RUN_MARK, bodyToDoc, docToBody, presentationTextSchema } from "../core/presentation/text/schema"
 import { safeClipboardHtml } from "../react/docx/edit/clipboard"
 
@@ -191,6 +195,7 @@ describe("presentation text commands", () => {
 		expect(steppedSize(10.5, -1)).toBe(10)
 		expect(steppedSize(96, 1)).toBe(100)
 		expect(steppedSize(8, -1)).toBe(1)
+		expect([200, 110, 105, 100, 96.5, 96].map(size => steppedSize(size, -1))).toEqual([190, 100, 100, 96, 96, 88])
 
 		const grown = run(stepFontSize(1, BOLD_TITLE), state(BODY, 1, 12))
 
@@ -479,5 +484,201 @@ describe("presentation text commands", () => {
 
 		slice.content.forEach(node => lines.push(node.textContent))
 		expect(lines).toEqual(["line one", "line  two", "", "x y"])
+	})
+
+	it("everything selected formats a body without text, and typing over it keeps the paragraph's and the run's format", () => {
+		const field = { kind: "fld" as const, type: "slidenum", id: "{1}", text: "3", rPr: { sz: 1200 } }
+		const empty: TextBody = { bodyPr: {}, paragraphs: [{ pPr: { algn: "ctr" }, runs: [], endRPr: { sz: 6000 } }] }
+		const number: TextBody = { bodyPr: {}, paragraphs: [{ pPr: {}, runs: [field] }] }
+
+		for (const source of [empty, number])
+			for (const start of [selectAllIn(state(source)), run(selectAllText, state(source))]) {
+				expect(selectionRunProps(start, BOLD_TITLE)).toMatchObject({ b: true, sz: source === empty ? 6000 : 1200 })
+
+				for (const command of [toggleRunFlag("b"), toggleUnderline(), toggleStrike(), toggleBaseline("super")])
+					expect(run(command, start).doc.eq(start.doc)).toBe(false)
+			}
+
+		const title: TextBody = {
+			bodyPr: {},
+			paragraphs: [{ pPr: { algn: "ctr" }, runs: [{ kind: "r", text: "Title", rPr: { sz: 6000, b: true } }], endRPr: { sz: 6000 } }]
+		}
+		const all = run(selectAllText, state(title))
+
+		expect(body(all.apply(all.tr.insertText("X")), title).paragraphs).toMatchObject([
+			{ pPr: { algn: "ctr" }, runs: [{ kind: "r", text: "X", rPr: { sz: 6000, b: true } }], endRPr: { sz: 6000 } }
+		])
+	})
+
+	it("a selected field shows its own format, so a second toggle turns it off", () => {
+		const source = (before: RunProps): TextBody => ({
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "Page ", rPr: before },
+						{ kind: "fld", type: "slidenum", id: "{1}", text: "3", rPr: {} },
+						{ kind: "br", rPr: {} },
+						{ kind: "r", text: "of 9", rPr: before }
+					]
+				}
+			]
+		})
+		const start = state(source({}), 6, 7)
+		const bold = run(toggleRunFlag("b"), start)
+
+		expect(selectionRunProps(bold, BOLD_TITLE).b).toBe(true)
+		expect(selectionRunProps(run(toggleRunFlag("b"), bold), BOLD_TITLE).b).toBe(false)
+
+		// After bold text, a plain field turns bold at the first toggle.
+		const after = state(source({ b: true }), 6, 7)
+
+		expect(selectionRunProps(run(toggleRunFlag("b"), after), BOLD_TITLE).b).toBe(true)
+
+		// A break's format is not seen: it does not make bold text mixed.
+		const all = run(toggleRunFlag("b"), state(source({ b: true }), 1, 12))
+		const plainBreak: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{
+					pPr: {},
+					runs: [
+						{ kind: "r", text: "a", rPr: { b: true } },
+						{ kind: "br", rPr: {} },
+						{ kind: "r", text: "b", rPr: { b: true } }
+					]
+				}
+			]
+		}
+
+		expect(selectionRunProps(all, BOLD_TITLE).b).toBe(true)
+		expect(selectionRunProps(state(plainBreak, 1, 4), { paragraph: () => ({}) }).b).toBe(true)
+	})
+
+	it("clear formatting keeps links, except on what is typed next at a bare caret", () => {
+		const link = { kind: "url" as const, href: "https://filen.io" }
+		const over = { kind: "slide" as const, slide: slideRef(257) }
+		const source: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{ pPr: {}, runs: [{ kind: "r", text: "site", rPr: { lang: "en-GB", b: true, hlinkClick: link, hlinkMouseOver: over } }] }
+			]
+		}
+		const kept = [{ kind: "r", text: "site", rPr: { lang: "en-GB", hlinkClick: link, hlinkMouseOver: over } }]
+
+		// A selection, and a caret in the word.
+		expect(body(run(clearFormatting(), state(source, 1, 5)), source).paragraphs[0]?.runs).toEqual(kept)
+		expect(body(run(clearFormatting(), state(source, 3)), source).paragraphs[0]?.runs).toEqual(kept)
+
+		const end = run(clearFormatting(), state(source, 5))
+
+		expect(body(end.apply(end.tr.insertText("!")), source).paragraphs[0]?.runs[1]).toEqual({
+			kind: "r",
+			text: "!",
+			rPr: { lang: "en-GB" }
+		})
+	})
+
+	it("a picked bullet replaces the shown one with its indent kept, and a numbering picked again keeps its start", () => {
+		const one = (pPr: ParaProps): TextBody => ({ bodyPr: {}, paragraphs: [{ pPr, runs: [{ kind: "r", text: "Item", rPr: {} }] }] })
+		const square: Bullet = { kind: "char", char: "▪" }
+		const indent = { marL: 457_200, indent: -457_200 }
+		const pick = (bullet: Bullet, pPr: ParaProps, defaults?: TextDefaults): ParaProps | undefined => {
+			const source = one(pPr)
+
+			return body(run(pickBullet(bullet, defaults, "Arial"), state(source, 2)), source).paragraphs[0]?.pPr
+		}
+
+		expect(pick(square, { bullet: DEFAULT_BULLET, ...indent })).toEqual({ bullet: square, buFont: { typeface: "Arial" }, ...indent })
+		expect(pick(square, { bullet: square, ...indent })).toMatchObject({ bullet: square })
+		// An inherited bullet: its indent stays inherited.
+		expect(pick(square, {}, { paragraph: () => ({ bullet: DEFAULT_BULLET, ...indent }) })).toEqual({
+			bullet: square,
+			buFont: { typeface: "Arial" }
+		})
+
+		const from3: Bullet = { kind: "autoNum", scheme: "arabicPeriod", startAt: 3 }
+
+		expect(pick(DEFAULT_NUMBERING, { bullet: from3, ...indent })?.bullet).toEqual(from3)
+		expect(pick({ kind: "autoNum", scheme: "romanUcPeriod" }, { bullet: from3, ...indent })?.bullet).toEqual({
+			kind: "autoNum",
+			scheme: "romanUcPeriod"
+		})
+	})
+
+	it("the bullet and numbering toggles turn off any bullet and any numbering", () => {
+		const toggled = (bullets: readonly Bullet[], bullet: Bullet): (Bullet | undefined)[] => {
+			const source: TextBody = {
+				bodyPr: {},
+				paragraphs: bullets.map(each => ({ pPr: { bullet: each }, runs: [{ kind: "r", text: "Item", rPr: {} }] }))
+			}
+
+			return body(run(setBullet(bullet), selectAllIn(state(source))), source).paragraphs.map(each => each.pPr.bullet)
+		}
+		const none: Bullet = { kind: "none" }
+		const roman: Bullet = { kind: "autoNum", scheme: "romanUcPeriod" }
+
+		expect(toggled([roman], DEFAULT_NUMBERING)).toEqual([none])
+		expect(
+			toggled(
+				[
+					{ kind: "blip", part: "/ppt/media/image1.png" },
+					{ kind: "char", char: "▪" }
+				],
+				DEFAULT_BULLET
+			)
+		).toEqual([none, none])
+		expect(toggled([roman, none], DEFAULT_NUMBERING)).toEqual([DEFAULT_NUMBERING, DEFAULT_NUMBERING])
+		expect(toggled([roman], DEFAULT_BULLET)).toEqual([DEFAULT_BULLET])
+	})
+
+	it("pasted lines take the paragraph they go into, the last one that of the text it runs into", () => {
+		const listed: ParaProps = { lvl: 2, algn: "ctr", bullet: DEFAULT_BULLET }
+		const right: ParaProps = { algn: "r", rtl: true }
+		const source: TextBody = {
+			bodyPr: {},
+			paragraphs: [
+				{ pPr: listed, runs: [{ kind: "r", text: "Hello world", rPr: {} }], endRPr: { sz: 2000 } },
+				{ pPr: right, runs: [{ kind: "r", text: "Second", rPr: {} }], endRPr: { sz: 3000 } }
+			]
+		}
+		const paste = (text: string, start: EditorState) => {
+			const next = start.apply(start.tr.replaceSelection(plainTextSlice(text, {}, start.selection)))
+
+			return body(next, source).paragraphs.map(each => [
+				each.runs.map(item => (item.kind === "r" ? item.text : "")).join(""),
+				each.pPr,
+				each.endRPr
+			])
+		}
+		const second = ["Second", right, { sz: 3000 }]
+
+		for (const [caret, text, lines] of [
+			[6, "a\nb\nc", ["Helloa", "b", "c world"]],
+			[1, "a\n", ["a", "Hello world"]],
+			[12, "\na\nb", ["Hello world", "a", "b"]]
+		] as const)
+			expect(paste(text, state(source, caret)), text).toEqual([...lines.map(line => [line, listed, { sz: 2000 }]), second])
+
+		// Across two paragraphs, with text after the selection, then with none.
+		expect(paste("a\nb\nc", state(source, 6, 17))).toEqual([
+			["Helloa", listed, { sz: 2000 }],
+			["b", listed, { sz: 2000 }],
+			["cond", right, { sz: 3000 }]
+		])
+
+		const all = run(selectAllText, state(source))
+
+		expect(paste("a\nb", all)).toEqual([
+			["a", listed, { sz: 2000 }],
+			["b", listed, { sz: 2000 }]
+		])
+
+		const html = new DOMParser().parseFromString("<body><p>a</p><p>b</p></body>", "text/html")
+		const start = state(source, 6)
+		const pasted = start.apply(start.tr.replaceSelection(pastedSlice(html.body as unknown as PastedElement, {}, start.selection)))
+
+		expect(body(pasted, source).paragraphs.map(each => each.pPr)).toEqual([listed, listed, right])
 	})
 })
