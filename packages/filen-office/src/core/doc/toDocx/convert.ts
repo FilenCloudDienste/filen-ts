@@ -2,7 +2,7 @@ import { appendAll } from "../../arrays"
 import type { DocModel, DocBlock, DocPlaceholder, DocRun, DocStoryKind, DocTable, DocTextBox } from "../model"
 import type { DocChar, DocCell, DocPadding, DocRevision, DocRow, DocWidth } from "../props"
 import type { DocFile } from "../read"
-import { anchorBox, isConnector, shapeGeometry } from "../../ppt/officeArt"
+import { anchorBox, groupStretch, isConnector, shapeGeometry, stretched, UNSTRETCHED, type Size, type Stretch } from "../../ppt/officeArt"
 import {
 	anchor,
 	type Box,
@@ -720,7 +720,7 @@ export class StoryWriter {
 		if (shape.children !== undefined) {
 			// Word 2010 writes a .doc's group as a wpg:wgp: its members at their child anchors in its coordinate space.
 			const name = this.name("Group", description)
-			const members = this.members(shape)
+			const members = this.members(shape, groupStretch(UNSTRETCHED, box, spaceOf(shape)))
 
 			return anchor(groupGraphic(width, height, boxOf(spaceOf(shape)), members, transform), width, height, name, placement)
 		}
@@ -733,7 +733,7 @@ export class StoryWriter {
 			return anchor(pictureGraphic(rel, width, height, name, crop(shape), transform), width, height, name, placement)
 		}
 
-		const drawn = this.drawn(shape, false)
+		const drawn = this.drawn(shape, box, false)
 
 		if (drawn === undefined) {
 			conversion.report.note(shape.shapeType === 75 ? "picture" : "shape")
@@ -770,9 +770,11 @@ export class StoryWriter {
 	}
 
 	// What a shape other than a picture or group draws: its geometry with its text box's story or its WordArt text;
-	// undefined for a shape with neither geometry nor text. `member`: the shape is in a group, so its text box shows here.
+	// undefined for a shape with neither geometry nor text. `place`: its box, for the proportions its adjust values are
+	// taken in. `member`: the shape is in a group, so its text box shows here.
 	private drawn(
 		shape: ArtShape,
+		place: Size,
 		member: boolean
 	): { readonly look: ShapeLook; readonly content: string | undefined; readonly kind: string } | undefined {
 		const conversion = this.conversion
@@ -790,11 +792,12 @@ export class StoryWriter {
 		}
 
 		// A picture frame without a picture has nothing to draw.
-		const geometry = shape.shapeType === 75 ? undefined : shapeGeometry([shape.properties], shape.shapeType)
+		const geometry = shape.shapeType === 75 ? undefined : shapeGeometry([shape.properties], shape.shapeType, place)
 
 		if (geometry === undefined && box === undefined) return undefined
 
 		if (geometry !== undefined && geometry.approximations > 0) conversion.report.note("customGeometry", geometry.approximations)
+		if (geometry?.standsIn === true) conversion.report.note("geometry")
 
 		let content: string | undefined
 
@@ -826,8 +829,8 @@ export class StoryWriter {
 	}
 
 	// A group's members (MS-ODRAW §2.2.14 OfficeArtSpgrContainer), back to front, each at its child anchor in the
-	// group's coordinate space; subgroups nest (as deep as the reader reads them).
-	private members(group: ArtShape): string {
+	// group's coordinate space, which `stretch` stretches; subgroups nest (as deep as the reader reads them).
+	private members(group: ArtShape, stretch: Stretch): string {
 		const space = spaceOf(group)
 		let out = ""
 
@@ -838,7 +841,9 @@ export class StoryWriter {
 			const transform = shapeTransform(member)
 
 			if (member.children !== undefined) {
-				out += groupElement(box, boxOf(spaceOf(member)), this.members(member), transform)
+				const inner = spaceOf(member)
+
+				out += groupElement(box, boxOf(inner), this.members(member, groupStretch(stretch, turned, inner)), transform)
 				continue
 			}
 
@@ -850,7 +855,7 @@ export class StoryWriter {
 				continue
 			}
 
-			const drawn = this.drawn(member, true)
+			const drawn = this.drawn(member, stretched(turned, stretch), true)
 
 			if (drawn === undefined) {
 				this.conversion.report.note(member.shapeType === 75 ? "picture" : "shape")

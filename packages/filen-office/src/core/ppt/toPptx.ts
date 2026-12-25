@@ -33,7 +33,6 @@ import {
 	type PptOpenOptions
 } from "./document"
 import {
-	adjustGuides,
 	alphaOf,
 	anchorBox,
 	artColorOf,
@@ -42,6 +41,7 @@ import {
 	emu,
 	EMU_PER_MASTER,
 	flag,
+	groupStretch,
 	hex,
 	i32Value,
 	isConnector,
@@ -51,11 +51,14 @@ import {
 	P,
 	presetOf,
 	shapeGeometry,
+	stretched,
+	UNSTRETCHED,
 	value,
 	type ColorSources,
 	type PptShape,
 	type PropertyChain,
-	type Rect
+	type Rect,
+	type Size
 } from "./officeArt"
 import { PptMedia } from "./media"
 import { PptOle } from "./ole"
@@ -309,7 +312,7 @@ interface PartContext {
 	readonly rels: Rels
 	readonly scheme: readonly number[]
 	readonly kind: "slide" | "layout" | "master" | "notes" | "notesMaster"
-	// 1-based slide number (slides); undefined on masters and layouts.
+	// The slide's place in the deck, 1-based (slides, notes), as the report names it; undefined on masters and layouts.
 	readonly slideNumber: number | undefined
 	// The slide list's text bodies of this slide (OutlineTextRefAtom indices).
 	readonly outline: readonly TextBlock[]
@@ -531,21 +534,18 @@ class Converter {
 
 	// --- Geometry ---
 
-	geometry(shape: PptShape, chain: PropertyChain, context: PartContext): string {
-		const geometry = shapeGeometry(chain, shape.shapeType)
+	geometry(shape: PptShape, chain: PropertyChain, context: PartContext, box: Size | undefined): string {
+		const geometry = shapeGeometry(chain, shape.shapeType, box)
 
-		if (geometry === undefined) return `<a:prstGeom prst="rect"><a:avLst>${adjustGuides(chain, shape.shapeType)}</a:avLst></a:prstGeom>`
+		if (geometry === undefined) return '<a:prstGeom prst="rect"><a:avLst></a:avLst></a:prstGeom>'
 
 		if (geometry.approximations > 0) this.report.note("customGeometry", context.slideNumber, geometry.approximations)
+		if (geometry.standsIn) this.report.note("geometry", context.slideNumber)
 
 		return geometry.xml
 	}
 
 	// --- Text ---
-
-	link(interaction: Interaction, rels: Rels, slide: number | undefined): string {
-		return this.action(interaction, rels, slide, "hlinkClick")
-	}
 
 	action(interaction: Interaction, rels: Rels, slide: number | undefined, element: string): string {
 		switch (interaction.action) {
@@ -579,7 +579,7 @@ class Converter {
 
 				if (target === "") return ""
 
-				return `<a:${element} r:id="${rels.add("hyperlink", target, true)}"/>`
+				return `<a:${element} r:id="${rels.add("hyperlink", interaction.hyperlinkType === 8 ? withLocation(target, location) : target, true)}"/>`
 			}
 			case 7: {
 				// A named show (§2.6.11), by its place in p:custShowLst (the custShow id written below).
@@ -645,7 +645,7 @@ class Converter {
 
 		if (family === type || context.kind === "master" || context.kind === "notesMaster") return "<a:lstStyle/>"
 
-		return `<a:lstStyle>${listStyleXml(type, context.text, context.placeholderRulers.get(type))}</a:lstStyle>`
+		return `<a:lstStyle>${listStyleXml(type, context.text, context.placeholderRulers.get(type), family)}</a:lstStyle>`
 	}
 
 	// --- Shapes ---
@@ -661,8 +661,8 @@ class Converter {
 	}
 
 	// `scale`: EMU per unit of the coordinate space the shape is placed in (master units on a slide, a group's own
-	// units inside it).
-	shapeXml(shape: PptShape, context: PartContext, child: boolean, scale = EMU_PER_MASTER): string {
+	// units inside it), `stretch`: how far the groups around it stretch that space.
+	shapeXml(shape: PptShape, context: PartContext, child: boolean, scale = EMU_PER_MASTER, stretch = UNSTRETCHED): string {
 		const master = shape.properties.get(P.hspMaster)?.value
 		const masterShape = master === undefined ? undefined : context.masterShapes.get(master)
 		const chain: PropertyChain = masterShape === undefined ? [shape.properties] : [shape.properties, masterShape.properties]
@@ -704,7 +704,8 @@ class Converter {
 				box === undefined || group === undefined
 					? ""
 					: `<a:xfrm${xfrmAttributes}>${offExt}<a:chOff x="${String(Math.round(group.left * inner))}" y="${String(Math.round(group.top * inner))}"/><a:chExt cx="${String(Math.max(0, Math.round((group.right - group.left) * inner)))}" cy="${String(Math.max(0, Math.round((group.bottom - group.top) * inner)))}"/></a:xfrm>`
-			const members = shape.children.map(member => this.shapeXml(member, context, true, inner)).join("")
+			const innerStretch = groupStretch(stretch, box, group)
+			const members = shape.children.map(member => this.shapeXml(member, context, true, inner, innerStretch)).join("")
 
 			return `<p:grpSp><p:nvGrpSpPr>${cNvPr}<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${xfrm}</p:grpSpPr>${members}</p:grpSp>`
 		}
@@ -782,7 +783,7 @@ class Converter {
 					: this.fill(chain, context.scheme, context)
 		const line =
 			wordArt !== undefined ? "<a:ln><a:noFill/></a:ln>" : inherits(P.lineStyleBooleans, 3) ? "" : this.line(chain, context.scheme)
-		const spPr = `<p:spPr>${xfrm}${this.geometry(shape, chain, context)}${fill}${line}${this.effects(chain, context.scheme)}</p:spPr>`
+		const spPr = `<p:spPr>${xfrm}${this.geometry(shape, chain, context, box === undefined ? undefined : stretched(box, stretch))}${fill}${line}${this.effects(chain, context.scheme)}</p:spPr>`
 
 		if (connector && block === undefined) {
 			return `<p:cxnSp><p:nvCxnSpPr>${cNvPr}<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>${spPr}</p:cxnSp>`
@@ -1000,6 +1001,16 @@ class Converter {
 
 		return `<p:bg><p:bgPr>${this.fill(chain, scheme, context)}<a:effectLst/></p:bgPr></p:bg>`
 	}
+}
+
+// A web link's target with its location (§2.10.20, the part after "#"), encoded as far as a URL may not hold it. A
+// target that is no web address or names a location of its own is kept.
+function withLocation(target: string, location: string): string {
+	const fragment = location.replace(/^#/u, "")
+
+	if (fragment === "" || target.includes("#") || !/^https?:/iu.test(target)) return target
+
+	return `${target}#${fragment.replace(/[\s\p{Cc}]/gu, encodeURIComponent)}`
 }
 
 // UTF-16 text of a complex property (names, WordArt text), up to its terminator.
@@ -1237,6 +1248,7 @@ class PackageWriter {
 		return { pf: mergePara(...chain.map(entry => entry?.pf), ...ext9), cf: mergeChar(...chain.map(entry => entry?.cf)) }
 	}
 
+	// `slideNumber`: the slide's place in the deck (1-based); its text shows the number the deck gives that place.
 	private textContext(
 		master: PptSlide | undefined,
 		scheme: readonly number[],
@@ -1252,12 +1264,13 @@ class PackageWriter {
 			scheme,
 			style: (type, level) => this.styleOf(master, type, level),
 			explicitColors,
-			slideNumber,
+			slideNumber: slideNumber === undefined ? undefined : slideNumber - 1 + this.document.firstSlideNumber,
 			footer: hf?.footer,
 			header: hf?.header,
 			date: hf?.userDate,
 			fixedDate: hf !== undefined && (hf.flags & HF_USER_DATE) !== 0 && (hf.flags & HF_TODAY_DATE) === 0,
-			link: interaction => converter.link(interaction, rels, slideNumber)
+			...(hf === undefined || (hf.flags & HF_TODAY_DATE) === 0 || hf.formatId > 12 ? {} : { dateFormat: hf.formatId }),
+			link: (interaction, element = "hlinkClick") => converter.action(interaction, rels, slideNumber, element)
 		}
 	}
 
@@ -1269,7 +1282,8 @@ class PackageWriter {
 		explicitColors: boolean,
 		slideNumber: number | undefined,
 		outline: readonly TextBlock[],
-		hf: HeadersFooters | undefined
+		hf: HeadersFooters | undefined,
+		owner = master
 	): PartContext {
 		const masterShapes = new Map<number, PptShape>()
 		const placeholderRulers = new Map<number, Ruler>()
@@ -1284,7 +1298,9 @@ class PackageWriter {
 			}
 		}
 
-		if (master !== undefined) visit(master.drawing.shapes)
+		// A slide on a title master takes that master's shapes, which may take the main master's.
+		if (owner !== undefined) visit(owner.drawing.shapes)
+		if (master !== undefined && master !== owner) visit(master.drawing.shapes)
 
 		return {
 			rels,
@@ -1469,7 +1485,7 @@ class PackageWriter {
 		const firstMaster = this.slides.mainMasters[0]
 		const defaultContext = this.textContext(firstMaster, this.schemeOf(firstMaster), true, undefined, undefined, presentationRels)
 		const defaultTextStyle = `<p:defaultTextStyle>${listStyleXml(TEXT_TYPE.other, defaultContext)}</p:defaultTextStyle>`
-		const firstSlide = document.firstSlideNumber > 1 ? ` firstSlideNum="${String(document.firstSlideNumber)}"` : ""
+		const firstSlide = document.firstSlideNumber !== 1 ? ` firstSlideNum="${String(document.firstSlideNumber)}"` : ""
 		const embeddedFonts = this.embeddedFonts(presentationRels)
 		// A deck with a VBA project is a macro-enabled package (.pptm), the project kept inert as PowerPoint's Save as
 		// .pptm keeps it; one whose storage cannot be read is a plain package that reports it.
@@ -1661,7 +1677,7 @@ class PackageWriter {
 
 		const owner = this.slides.masterById.get(slide.masterIdRef)
 
-		if (owner?.kind === "titleMaster" && this.document.omitTitlePlaceholders) return []
+		if (this.document.omitTitlePlaceholders && (owner?.kind === "titleMaster" || slide.layout === 0)) return []
 
 		const source = owner?.kind === "titleMaster" ? owner : master
 		const wanted = new Set<number>()
@@ -1689,16 +1705,7 @@ class PackageWriter {
 		const masterScheme = this.schemeOf(owner)
 		const ownScheme = scheme.some((rgb, at) => rgb !== masterScheme[at])
 		const hf = slide.headersFooters ?? this.document.slideHF
-		const context = this.context(
-			"slide",
-			rels,
-			scheme,
-			master,
-			ownScheme,
-			number + Math.max(0, this.document.firstSlideNumber - 1),
-			outline,
-			hf
-		)
+		const context = this.context("slide", rels, scheme, master, ownScheme, number, outline, hf, owner)
 
 		if (plan !== undefined) rels.add("slideLayout", `../slideLayouts/${plan.part}`)
 
@@ -1824,7 +1831,11 @@ class PackageWriter {
 			for (const shape of list) {
 				const block = shapeText(shape, outline)
 
-				if (!shapes.has(shape.spid)) shapes.set(shape.spid, { paragraphs: paragraphSpans(block) })
+				if (!shapes.has(shape.spid)) {
+					const held = { paragraphs: paragraphSpans(block), ...(block === undefined ? {} : { text: block.text }) }
+
+					shapes.set(shape.spid, held)
+				}
 
 				// A build plays on a shape of the slide; one inside a group plays with its group (§2.8.1 is per shape on
 				// the slide, and PowerPoint animates a group whole).

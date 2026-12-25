@@ -6,6 +6,8 @@ export type DocNotConvertedKind =
 	| "shape"
 	// A freeform path segment (MS-ODRAW §2.2.54 escape) drawn as straight lines.
 	| "customGeometry"
+	// A shape whose stored adjustment (or path) its preset is drawn without.
+	| "geometry"
 	// WordArt: its text in a text box of the shape's size (not drawn as WordArt).
 	| "wordArt"
 	// The data of an embedded object (only its picture is shown).

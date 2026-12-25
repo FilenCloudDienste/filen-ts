@@ -24,6 +24,8 @@ export type PptLossKind =
 	| "wordArt"
 	// A custom shape path element (an arc or ellipse escape) drawn as straight segments.
 	| "customGeometry"
+	// A shape whose stored adjustment (or path) its preset is drawn without.
+	| "geometry"
 	// A picture whose data could not be read or is in a format the deck cannot show.
 	| "picture"
 	// A slide with a colour scheme of its own shows its master's shapes in the master's colours.

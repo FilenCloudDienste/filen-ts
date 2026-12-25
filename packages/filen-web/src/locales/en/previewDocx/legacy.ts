@@ -19,6 +19,10 @@ export const previewDocxLegacy = {
 	previewDocxLegacyGeometry_one: "{{count}} curved shape outline, drawn with straight lines",
 	/** Docx viewer — as previewDocxLegacyGeometry_one, for several */
 	previewDocxLegacyGeometry_other: "{{count}} curved shape outlines, drawn with straight lines",
+	/** Docx viewer — not-converted list item: drawing shapes whose adjusted outline has no exact match, drawn as the nearest built-in shape */
+	previewDocxLegacyOutlines_one: "{{count}} shape outline, drawn as its nearest",
+	/** Docx viewer — as previewDocxLegacyOutlines_one, for several */
+	previewDocxLegacyOutlines_other: "{{count}} shape outlines, drawn as their nearest",
 	/** Docx viewer — not-converted list item: WordArt (decorative text, e.g. a "DRAFT" watermark) shown as plain text in a box */
 	previewDocxLegacyWordArt_one: "{{count}} WordArt item, shown as plain text",
 	/** Docx viewer — as previewDocxLegacyWordArt_one, for several */

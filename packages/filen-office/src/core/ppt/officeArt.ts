@@ -16,6 +16,7 @@ import {
 } from "../doc/toDocx/officeArt"
 import { unturnedBox } from "../drawingml/unturnedBox"
 import { tooDeep, tooLarge } from "../presentation/refusal"
+import { adjustedPreset, ray } from "./adjust"
 import type { PptFile } from "./document"
 import { i16, i32, RT, u16, u32, type PptRecord } from "./records"
 import { interactionOf, pp9Records, readStyleTextProp9, readTextBlocks, type Interaction, type ParaProps, type TextBlock } from "./text"
@@ -562,39 +563,6 @@ export function isWordArt(shapeType: number): boolean {
 	return (shapeType >= 24 && shapeType <= 31) || (shapeType >= 136 && shapeType <= 175)
 }
 
-// The adjust values (MS-ODRAW §2.3.6.10, shape coordinates of 21600) DrawingML guides take as a fraction of 100000,
-// for the presets whose adjust means the same thing in both.
-const ADJUST_FRACTIONS: ReadonlyMap<number, readonly string[]> = new Map([
-	[2, ["adj"]],
-	[7, ["adj"]],
-	[8, ["adj"]],
-	[9, ["adj"]],
-	[10, ["adj"]],
-	[11, ["adj"]],
-	[21, ["adj"]],
-	[22, ["adj"]],
-	[23, ["adj"]],
-	[65, ["adj"]],
-	[84, ["adj"]],
-	[109, []],
-	[176, []]
-])
-
-export function adjustGuides(chain: PropertyChain, shapeType: number): string {
-	const names = ADJUST_FRACTIONS.get(shapeType)
-	const parts: string[] = []
-
-	names?.forEach((name, index) => {
-		const raw = value(chain, P.adjustValue + index)
-
-		if (raw === undefined) return
-
-		parts.push(`<a:gd name="${name}" fmla="val ${String(Math.round(((raw | 0) * 100000) / 21600))}"/>`)
-	})
-
-	return parts.join("")
-}
-
 // A signed 32-bit property value, 0 when unset.
 export function i32Value(raw: number | undefined): number {
 	return raw === undefined ? 0 : raw | 0
@@ -608,29 +576,156 @@ export function anchorBox(
 	return unturnedBox(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, rotation)
 }
 
+export interface Size {
+	readonly w: number
+	readonly h: number
+}
+
+// How far a group's coordinate space, and those of the groups around it, are stretched where its members are drawn.
+export interface Stretch {
+	readonly x: number
+	readonly y: number
+}
+
+export const UNSTRETCHED: Stretch = { x: 1, y: 1 }
+
+// The stretch of the members of a group placed at `box` (anchorBox) in a space stretched by `outer`; a group without a
+// coordinate space of its own keeps its members in the outer one.
+export function groupStretch(outer: Stretch, box: Size | undefined, space: Rect | undefined): Stretch {
+	if (box === undefined || space === undefined || space.right <= space.left || space.bottom <= space.top) return outer
+
+	return { x: (outer.x * box.w) / (space.right - space.left), y: (outer.y * box.h) / (space.bottom - space.top) }
+}
+
+export function stretched(box: Size, stretch: Stretch): Size {
+	return { w: box.w * stretch.x, h: box.h * stretch.y }
+}
+
 export interface ShapeGeometry {
 	readonly xml: string
 	// Path escapes (MS-ODRAW §2.2.54) drawn as straight lines.
 	readonly approximations: number
+	// The preset is not the shape's outline: it stores an adjustment, or a path, that the preset is drawn without.
+	readonly standsIn: boolean
 }
+
+// msosptNotPrimitive, and the type PowerPoint 2007 and later give a freeform.
+const FREEFORM = 0
+const FREEFORM_2007 = 100
+const TRAPEZOID = 8
+const ARC = 19
 
 // A shape's geometry as DrawingML: a freeform (or a type with no preset) with vertices as a custom geometry, else its
-// preset with the adjust values that carry over; undefined for a type with neither.
-export function shapeGeometry(chain: PropertyChain, shapeType: number): ShapeGeometry | undefined {
+// preset with its adjust values on a box of `box`'s proportions (anchorBox, as the groups around it stretch it);
+// undefined for a type with neither. A 2007 freeform whose path takes guides or arcs, which a custom geometry only
+// approximates here, keeps the preset.
+export function shapeGeometry(chain: PropertyChain, shapeType: number, box?: Size): ShapeGeometry | undefined {
 	const vertices = msoArray(lookup(chain, P.pVertices)?.complex)
 	const preset = presetOf(shapeType)
+	const drawn = shapeType === FREEFORM_2007 && vertices !== undefined && vertices.count > 0
 
-	if (vertices !== undefined && vertices.count > 0 && (shapeType === 0 || preset === undefined)) return customGeometry(chain, vertices)
+	if (vertices !== undefined && vertices.count > 0 && (shapeType === FREEFORM || preset === undefined))
+		return customGeometry(chain, vertices)
+
+	if (drawn && !namesGuides(vertices)) {
+		const custom = customGeometry(chain, vertices)
+
+		if (custom.approximations === 0) return custom
+	}
 
 	if (preset === undefined) return undefined
+	if (shapeType === TRAPEZOID) return trapezoidGeometry(chain)
+	if (shapeType === ARC) return arcGeometry(chain, vertices)
 
-	return { xml: `<a:prstGeom prst="${preset}"><a:avLst>${adjustGuides(chain, shapeType)}</a:avLst></a:prstGeom>`, approximations: 0 }
+	const adjusted = adjustedPreset(
+		preset,
+		shapeType,
+		index => {
+			const raw = value(chain, P.adjustValue + index)
+
+			return raw === undefined ? undefined : raw | 0
+		},
+		box
+	)
+
+	return {
+		xml: `<a:prstGeom prst="${preset}"><a:avLst>${adjusted.guides}</a:avLst></a:prstGeom>`,
+		approximations: 0,
+		standsIn: adjusted.lost || drawn
+	}
 }
 
-function customGeometry(
-	chain: PropertyChain,
-	vertices: { readonly count: number; readonly size: number; readonly data: Uint8Array }
-): ShapeGeometry {
+type Vertices = { readonly count: number; readonly size: number; readonly data: Uint8Array }
+
+// A coordinate that names a guide (0x80000000–0x8000007F).
+function isGuide(coordinate: number): boolean {
+	return coordinate >= -0x80000000 && coordinate <= -0x7fffff81
+}
+
+function namesGuides(vertices: Vertices): boolean {
+	if (vertices.size < 8) return false
+
+	for (let k = 0; k < vertices.count; k++)
+		if (isGuide(i32(vertices.data, k * vertices.size)) || isGuide(i32(vertices.data, k * vertices.size + 4))) return true
+
+	return false
+}
+
+// msosptTrapezoid is wide at the top, its inset a share of the width; DrawingML's is wide at the bottom, and turning
+// that over would turn its text. The text rectangle follows the inset.
+function trapezoidGeometry(chain: PropertyChain): ShapeGeometry {
+	const inset = Math.max(0, Math.min(10800, i32Value(value(chain, P.adjustValue) ?? 5400)))
+	const text = Math.round((inset * 10) / 18) + 1750
+	const guide = (name: string, side: string, at: number): string => `<a:gd name="${name}" fmla="*/ ${side} ${String(at)} 21600"/>`
+	const point = (x: number, y: number): string => `<a:pt x="${String(x)}" y="${String(y)}"/>`
+
+	return {
+		xml: `<a:custGeom><a:avLst/><a:gdLst>${guide("tl", "w", text)}${guide("tt", "h", text)}${guide("tr", "w", 21600 - text)}${guide("tb", "h", 21600 - text)}</a:gdLst><a:ahLst/><a:cxnLst/><a:rect l="tl" t="tt" r="tr" b="tb"/><a:pathLst><a:path w="21600" h="21600"><a:moveTo>${point(0, 0)}</a:moveTo><a:lnTo>${point(21600, 0)}</a:lnTo><a:lnTo>${point(21600 - inset, 21600)}</a:lnTo><a:lnTo>${point(inset, 21600)}</a:lnTo><a:close/></a:path></a:pathLst></a:custGeom>`,
+		approximations: 0,
+		standsIn: false
+	}
+}
+
+// msosptArc: its box holds the drawn sector, DrawingML's the whole ellipse. The first two vertices are the ellipse's
+// corners in the space the box spans, the adjusts its start and end angle (FixedPoint, clockwise).
+function arcGeometry(chain: PropertyChain, vertices: Vertices | undefined): ShapeGeometry {
+	const corner = (index: number): number =>
+		vertices === undefined || vertices.count < 2 || vertices.size < 4
+			? NaN
+			: vertices.size >= 8
+				? i32(vertices.data, 4 * (index % 2) + vertices.size * (index >> 1))
+				: u16(vertices.data, 2 * index)
+	const stored = [0, 1, 2, 3].map(corner)
+	// 16-bit corners are read unsigned, up to 43200: a left or top one past its opposite is a negative one.
+	const corners =
+		(vertices?.size ?? 8) >= 8 ? stored : stored.map((at, index) => (index < 2 && at > (stored[index + 2] ?? at) ? at - 65536 : at))
+	const [l = 0, t = 0, r = 0, b = 0] =
+		(corners[2] ?? 0) > (corners[0] ?? 0) && (corners[3] ?? 0) > (corners[1] ?? 0) && !corners.some(isGuide)
+			? corners
+			: [-21600, 0, 21600, 43200]
+	const left = i32Value(value(chain, P.geoLeft))
+	const top = i32Value(value(chain, P.geoTop))
+	const width = Math.max(1, i32Value(value(chain, P.geoRight) ?? 21600) - left)
+	const height = Math.max(1, i32Value(value(chain, P.geoBottom) ?? 21600) - top)
+	const start = value(chain, P.adjustValue)
+	const from = start === undefined ? -90 * 65536 : start | 0
+	const to = i32Value(value(chain, P.adjustValue + 1))
+	const [rx, ry] = [(r - l) / 2, (b - t) / 2]
+	const startAngle = ray(from, rx, ry)
+	const sweep = (ray(to, rx, ry) - startAngle + 21600000) % 21600000
+	const radians = (from / 65536 / 180) * Math.PI
+	const point = (x: number, y: number): string => `<a:pt x="${String(Math.round(x - left))}" y="${String(Math.round(y - top))}"/>`
+	const arc = `<a:moveTo>${point(l + rx + rx * Math.cos(radians), t + ry + ry * Math.sin(radians))}</a:moveTo><a:arcTo wR="${String(Math.round(rx))}" hR="${String(Math.round(ry))}" stAng="${String(startAngle)}" swAng="${String(sweep)}"/>`
+	const path = `<a:path w="${String(width)}" h="${String(height)}"`
+
+	return {
+		xml: `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst>${path} stroke="false">${arc}<a:lnTo>${point(l + rx, t + ry)}</a:lnTo><a:close/></a:path>${path} fill="none">${arc}</a:path></a:pathLst></a:custGeom>`,
+		approximations: 0,
+		standsIn: false
+	}
+}
+
+function customGeometry(chain: PropertyChain, vertices: Vertices): ShapeGeometry {
 	const left = i32Value(value(chain, P.geoLeft))
 	const top = i32Value(value(chain, P.geoTop))
 	const right = i32Value(value(chain, P.geoRight) ?? 21600)
@@ -644,8 +739,8 @@ function customGeometry(
 		const x = vertices.size >= 8 ? i32(vertices.data, at) : (u16(vertices.data, at) << 16) >> 16
 		const y = vertices.size >= 8 ? i32(vertices.data, at + 4) : (u16(vertices.data, at + 2) << 16) >> 16
 
-		// A coordinate that names a guide (0x80000000–0x8000007F) has no value without the guides: the origin.
-		points.push([x >= -0x80000000 && x <= -0x7fffff81 ? left : x, y >= -0x80000000 && y <= -0x7fffff81 ? top : y])
+		// A guide's name has no value without the guides: the origin.
+		points.push([isGuide(x) ? left : x, isGuide(y) ? top : y])
 	}
 
 	const point = (index: number): string => {
@@ -736,7 +831,8 @@ function customGeometry(
 
 	return {
 		xml: `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/><a:pathLst>${paths.join("")}</a:pathLst></a:custGeom>`,
-		approximations
+		approximations,
+		standsIn: false
 	}
 }
 

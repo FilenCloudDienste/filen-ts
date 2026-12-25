@@ -174,6 +174,16 @@ describe("a Word 97–2003 document in the docx viewer", () => {
 		expect(screen.queryByText(/Save it as \.docx/u)).toBeNull()
 	})
 
+	it("names the shapes drawn as their nearest built-in one", async () => {
+		const { document } = convertedDocument()
+
+		legacyOpen.mockResolvedValue({ kind: "converted", document: { ...document, notConverted: [{ kind: "geometry", count: 2 }] } })
+		render(viewer())
+
+		fireEvent.click(await screen.findByRole("button", { name: "Word 97–2003 document" }))
+		expect(await screen.findByText("2 shape outlines, drawn as their nearest")).toBeTruthy()
+	})
+
 	it("offers Save as from the badge's popover too, where a phone's toolbar has no room for its button", async () => {
 		const { document } = convertedDocument()
 

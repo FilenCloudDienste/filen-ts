@@ -57,6 +57,18 @@ export interface ArtProperty {
 	readonly complex: Uint8Array | undefined
 }
 
+// The IMsoArray properties (§2.2.51) whose length Office may write without the array's 6-byte header: pVertices,
+// pSegmentInfo, pConnectionSites, pAdjustHandles, pGuides, pInscribe, fillShadeColors, lineDashStyle, pWrapPolygonVertices.
+const ARRAY_PROPERTIES: ReadonlySet<number> = new Set([0x0145, 0x0146, 0x0151, 0x0155, 0x0156, 0x0157, 0x0197, 0x01cf, 0x0383])
+
+// Whether `length` is that of the elements alone of the IMsoArray at `at` (nElems, nElemsAlloc, cbElem).
+function leavesHeaderOut(data: Uint8Array, at: number, length: number): boolean {
+	const count = le16(data, at)
+	const size = le16(data, at + 4)
+
+	return length > 0 && le16(data, at + 2) >= count && count * (size === 0xfff0 ? 4 : size) === length
+}
+
 // OfficeArtFOPT / secondary / tertiary (§2.2.9): opid (pid:14 fBid fComplex) + op, then complex data in order.
 export function readProperties(data: Uint8Array, record: ArtRecord, into: Map<number, ArtProperty>): void {
 	const count = record.instance
@@ -72,7 +84,8 @@ export function readProperties(data: Uint8Array, record: ArtRecord, into: Map<nu
 		let complex: Uint8Array | undefined
 
 		if ((opid & 0x8000) !== 0) {
-			const length = Math.min(value, Math.max(0, record.end - complexAt))
+			const header = ARRAY_PROPERTIES.has(pid) && complexAt + 6 <= record.end && leavesHeaderOut(data, complexAt, value) ? 6 : 0
+			const length = Math.min(value + header, Math.max(0, record.end - complexAt))
 
 			complex = data.subarray(complexAt, complexAt + length)
 			complexAt += length

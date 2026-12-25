@@ -13,9 +13,11 @@ export interface FixtureShape {
 	readonly textType?: number
 	// PlaceholderAtom placementId (§2.13.21) and position.
 	readonly placeholder?: { readonly type: number; readonly position: number }
-	// top, left, right, bottom in master units.
+	// top, left, right, bottom in master units, of a group's member in the group's coordinate space.
 	readonly anchor: readonly [number, number, number, number]
 	readonly shapeType?: number
+	// The shape is a group of these members, its coordinate space (FSPGR) from (0, 0) to `space`.
+	readonly group?: { readonly space: readonly [number, number]; readonly members: readonly FixtureShape[] }
 	// OfficeArt properties (pid → value).
 	readonly properties?: readonly (readonly [number, number])[]
 	// Index of the slide list's text body (OutlineTextRefAtom) instead of inline text.
@@ -32,6 +34,8 @@ export interface FixtureShape {
 	readonly oleShape?: boolean
 	// FSP fFlipH.
 	readonly flipH?: boolean
+	// More records of the shape's OfficeArtClientTextbox, after its text (a GenericDateMetaCharAtom).
+	readonly textRecords?: readonly Uint8Array[]
 }
 
 export interface FixtureSlide {
@@ -41,6 +45,10 @@ export interface FixtureSlide {
 	readonly outline?: readonly { readonly type: number; readonly text: string }[]
 	// More records of the SlideContainer (a SlideShowSlideInfoAtom, a SlideProgTagsContainer).
 	readonly records?: readonly Uint8Array[]
+	// SlideAtom geom (SlideLayoutType, §2.13.25), default 1.
+	readonly layout?: number
+	// The slide follows the title master (titleMasterName) instead of the main master.
+	readonly titleMaster?: boolean
 }
 
 export interface FixtureOptions {
@@ -67,6 +75,11 @@ export interface FixtureOptions {
 	readonly drawingDefaults?: readonly (readonly [number, number])[]
 	// A title master of the main master (persist id 99, master id 0x80000001), with this name (CString instance 3).
 	readonly titleMasterName?: string
+	// The title master's shapes (spids from 0x501).
+	readonly titleMasterShapes?: readonly FixtureShape[]
+	// DocumentAtom firstSlideNumber (default 1) and fOmitTitlePlace.
+	readonly firstSlideNumber?: number
+	readonly omitTitlePlaceholders?: boolean
 	// The FontCollectionContainer's records (FontEntityAtoms, FontEmbedDataBlobs), in place of one Arial entry.
 	readonly fontCollection?: readonly Uint8Array[]
 }
@@ -137,8 +150,26 @@ function properties(entries: readonly (readonly [number, number])[]): Uint8Array
 	return record(0xf00b, concat(...entries.map(([pid, value]) => concat(u16(pid), u32(value)))), entries.length, 3)
 }
 
-function shapeContainer(shape: FixtureShape, spid: number): Uint8Array {
+function shapeContainer(shape: FixtureShape, spid: number, member = false): Uint8Array {
 	const [top, left, right, bottom] = shape.anchor
+	const anchor = member
+		? record(0xf00f, concat(u32(left), u32(top), u32(right), u32(bottom)))
+		: record(0xf010, concat(u16(top), u16(left), u16(right), u16(bottom)))
+
+	if (shape.group !== undefined) {
+		const { space, members } = shape.group
+
+		return container(0xf003, [
+			container(0xf004, [
+				record(0xf009, concat(u32(0), u32(0), ...space.map(u32)), 0, 1),
+				record(0xf00a, concat(u32(spid), u32(member ? 0x203 : 0x201)), 0, 2),
+				properties(shape.properties ?? []),
+				anchor
+			]),
+			...members.map((inner, index) => shapeContainer(inner, spid * 0x100 + 1 + index, true))
+		])
+	}
+
 	const children: Uint8Array[] = [
 		record(
 			0xf00a,
@@ -147,7 +178,7 @@ function shapeContainer(shape: FixtureShape, spid: number): Uint8Array {
 			2
 		),
 		properties([...(shape.properties ?? []), ...(shape.picture === true ? ([[0x4104, 1]] as const) : [])]),
-		record(0xf010, concat(u16(top), u16(left), u16(right), u16(bottom)))
+		anchor
 	]
 
 	const client: Uint8Array[] = []
@@ -168,7 +199,8 @@ function shapeContainer(shape: FixtureShape, spid: number): Uint8Array {
 	if (client.length > 0) children.push(container(0xf011, client))
 
 	if (shape.outline !== undefined) children.push(container(0xf00d, [record(0x0f9e, u32(shape.outline))]))
-	else if (shape.text !== undefined) children.push(container(0xf00d, textRecords(shape.textType ?? 4, shape.text, shape.rawStyle)))
+	else if (shape.text !== undefined)
+		children.push(container(0xf00d, [...textRecords(shape.textType ?? 4, shape.text, shape.rawStyle), ...(shape.textRecords ?? [])]))
 
 	return container(0xf004, children)
 }
@@ -214,7 +246,7 @@ function slideRecord(slide: FixtureSlide, spidBase: number): Uint8Array {
 			: []
 
 	return container(0x03ee, [
-		slideAtom(1, 0x80000000, 0x7),
+		slideAtom(slide.layout ?? 1, slide.titleMaster === true ? 0x80000001 : 0x80000000, 0x7),
 		...show,
 		drawing(slide.shapes, spidBase, [
 			[0x0181, 0x08000000],
@@ -301,7 +333,12 @@ export async function buildPpt(options: FixtureOptions): Promise<BuiltPpt> {
 	const documentRecord = container(0x03e8, [
 		record(
 			0x03e9,
-			concat(u32(5760), u32(4320), u32(4320), u32(5760), u32(1), u32(2), u32(0), u32(0), u16(1), u16(0), Uint8Array.of(0, 0, 0, 0)),
+			concat(
+				...[5760, 4320, 4320, 5760, 1, 2, 0, 0].map(u32),
+				u16(options.firstSlideNumber ?? 1),
+				u16(0),
+				Uint8Array.of(0, options.omitTitlePlaceholders === true ? 1 : 0, 0, 0)
+			),
 			0,
 			1
 		),
@@ -363,7 +400,11 @@ export async function buildPpt(options: FixtureOptions): Promise<BuiltPpt> {
 	if (options.titleMasterName !== undefined)
 		objects.set(
 			TITLE_MASTER_PERSIST_ID,
-			container(0x03ee, [slideAtom(0, 0x80000000, 0), record(0x0fba, utf16(options.titleMasterName), 3)])
+			container(0x03ee, [
+				slideAtom(0, 0x80000000, 0),
+				...(options.titleMasterShapes === undefined ? [] : [drawing(options.titleMasterShapes, 0x500, [])]),
+				record(0x0fba, utf16(options.titleMasterName), 3)
+			])
 		)
 
 	for (const [id, bytes] of options.objects ?? []) objects.set(id, bytes)

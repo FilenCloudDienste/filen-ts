@@ -6,6 +6,7 @@ import type { DocBlock, DocModel } from "../core/doc/model"
 import { blocksIn } from "../core/doc/toDocx/convert"
 import { convertDocToDocx, type DocConversionResult } from "../core/doc/toDocx/index"
 import { MEDIA_BUDGET, MediaStore } from "../core/doc/toDocx/media"
+import { readProperties, type ArtProperty } from "../core/doc/toDocx/officeArt"
 import { buildDoc, plc, prl } from "./docFixtures"
 
 // Floating OfficeArt shapes of a Word binary document as DrawingML: groups, preset and freeform geometry, rotation and
@@ -179,6 +180,65 @@ describe("Word binary floating shapes to DrawingML", () => {
 		)
 		expect(freeform.xml).not.toContain("Not converted")
 		expect(freeform.result.notConverted).toEqual([])
+	})
+
+	it("takes adjust values in the proportions of a shape's box, in a group as the group stretches it", async () => {
+		// 2 : 1 on the page: a quarter of the width is half of the shorter side.
+		const { xml, result } = await convert(drawing({ spid: 2000, type: 7 }), 2000, [0, 0, 2880, 1440])
+
+		expect(xml).toContain('<a:prstGeom prst="parallelogram"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom>')
+		expect(result.notConverted).toEqual([])
+
+		const grouped = await convert(
+			drawing({
+				spid: 2000,
+				rect: [0, 0, 1000, 1000],
+				members: [
+					{ spid: 2001, type: 7, childAnchor: [0, 0, 1000, 250] },
+					{
+						spid: 2002,
+						rect: [0, 0, 100, 100],
+						childAnchor: [0, 500, 1000, 1000],
+						members: [{ spid: 2003, type: 7, childAnchor: [0, 0, 100, 25] }]
+					}
+				]
+			}),
+			2000,
+			[0, 0, 2880, 1440]
+		)
+
+		// 4 : 1 in the group, 8 : 1 on the page; the subgroup is twice as wide as tall once more.
+		expect([...grouped.xml.matchAll(/fmla="val (\d+)"/gu)].map(match => match[1])).toEqual(["200000", "400000"])
+
+		// A trapezoid is wide at the top, and not by a flip, which would turn its text.
+		const trapezoid = await convert(drawing({ spid: 2000, type: 8 }), 2000)
+
+		expect(trapezoid.xml).toContain('<a:lnTo><a:pt x="16200" y="21600"/></a:lnTo><a:lnTo><a:pt x="5400" y="21600"/></a:lnTo>')
+		expect(trapezoid.xml).not.toContain("flipV")
+	})
+
+	it("counts a shape drawn without its adjustment", async () => {
+		const { result } = await convert(drawing({ spid: 2000, type: 103, properties: [[0x0147, 16000]] }), 2000)
+
+		expect(result.notConverted).toEqual([{ kind: "geometry", count: 1 }])
+	})
+
+	it("reads vertices whose length leaves out their array's header, and the properties after them", async () => {
+		const vertices = [...u16(3), ...u16(3), ...u16(0xfff0), ...[0, 0, 21600, 0, 0, 21600].flatMap(u16)]
+		const segments = [...u16(5), ...u16(5), ...u16(2), ...[0x4000, 1, 1, 0x6001, 0x8000].flatMap(u16)]
+		const art = record(3, 2, 0xf00b, [
+			...u16(0x0145 | 0x8000),
+			...u32(vertices.length - 6),
+			...u16(0x0146 | 0x8000),
+			...u32(segments.length - 6),
+			...vertices,
+			...segments
+		])
+		const properties = new Map<number, ArtProperty>()
+
+		readProperties(Uint8Array.from(art), { type: 0xf00b, instance: 2, version: 3, start: 8, end: art.length }, properties)
+		expect(properties.get(0x0145)?.complex).toEqual(Uint8Array.from(vertices))
+		expect(properties.get(0x0146)?.complex).toEqual(Uint8Array.from(segments))
 	})
 
 	it("draws a freeform whose segments repeat past its vertices with those vertices only, and keeps its close", async () => {

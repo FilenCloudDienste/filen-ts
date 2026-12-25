@@ -501,3 +501,125 @@ describe("ppt Download as .pptx of a deck with macros", () => {
 		)
 	})
 })
+
+describe("slides, masters and links of a .ppt as .pptx", () => {
+	async function parts(options: Parameters<typeof buildPpt>[0]): Promise<(name: string) => Promise<string>> {
+		const converted = await pptToPptx(bytesSource((await buildPpt(options)).bytes))
+
+		if (converted.kind !== "converted") throw new Error(converted.reason)
+
+		return async name => new TextDecoder().decode(await converted.pptx.read(name))
+	}
+
+	const body = (xml: string): string => /<a:bodyPr [^>]*>/u.exec(xml)?.[0] ?? ""
+
+	it("gives a title slide's placeholder the title master's anchor, insets and wrap", async () => {
+		// The title: anchored middle, no left inset, no wrap; the slide's names it as its master shape (hspMaster).
+		const title = { placeholder: { type: 3, position: 0 }, anchor: [100, 300, 5400, 700] } as const
+		const read = await parts({
+			titleMasterName: "Titles",
+			titleMasterShapes: [
+				{
+					...title,
+					text: "Master title",
+					textType: 6,
+					properties: [
+						[0x0081, 0],
+						[0x0085, 2],
+						[0x0087, 1]
+					]
+				}
+			],
+			slides: [
+				{
+					titleMaster: true,
+					layout: 0,
+					shapes: [
+						{ ...title, placeholder: { type: 15, position: 0 }, text: "Opening", textType: 6, properties: [[0x0301, 0x501]] }
+					]
+				}
+			]
+		})
+		const slide = body(await read("ppt/slides/slide1.xml"))
+
+		expect(slide).toBe(body(await read("ppt/slideLayouts/slideLayout1.xml")))
+		expect(slide).toContain('wrap="none" lIns="0"')
+		expect(slide).toContain('anchor="ctr"')
+	})
+
+	// A slide number placeholder on the master, shown by the deck's HeadersFooters (fHasSlideNumber 0x8, fHasFooter 0x20).
+	const numbered = {
+		masterShapes: [
+			{
+				text: "*",
+				textRecords: [record(0x0fd8, u32(0))],
+				placeholder: { type: 8, position: 4 },
+				anchor: [3900, 4400, 5600, 4200]
+			}
+		],
+		documentRecords: [container(0x0fd9, [record(0x0fda, concat(u16(0), u16(0x28)))], 3)]
+	} as const
+
+	it.each([
+		[0, "0", "1"],
+		[5, "5", "6"]
+	])("numbers the slides of a deck that starts at %i from there", async (firstSlideNumber, first, second) => {
+		const read = await parts({ ...numbered, firstSlideNumber, slides: [{ shapes: [] }, { shapes: [] }] })
+		const field = async (name: string): Promise<string | undefined> =>
+			/<a:fld [^>]*type="slidenum">.*?<a:t>([^<]*)</u.exec(await read(name))?.[1]
+
+		expect(await read("ppt/presentation.xml")).toContain(` firstSlideNum="${first}"`)
+		expect(await field("ppt/slides/slide1.xml")).toBe(first)
+		expect(await field("ppt/slides/slide2.xml")).toBe(second)
+	})
+
+	it("reports a loss by the slide's place, whatever number the slide shows", async () => {
+		const converted = await pptToPptx(
+			bytesSource(
+				(
+					await buildPpt({
+						firstSlideNumber: 0,
+						// A curved arrow turned further than its preset is drawn.
+						slides: [{ shapes: [{ shapeType: 103, anchor: [100, 100, 2000, 600], properties: [[0x0147, 16000]] }] }]
+					})
+				).bytes
+			)
+		)
+
+		expect(converted.kind === "converted" && converted.losses).toEqual([{ kind: "geometry", count: 1, slides: [1] }])
+	})
+
+	it("shows no footer placeholders on a title slide of the main master when the deck leaves them out there", async () => {
+		const slides = [
+			{ shapes: [], layout: 0 },
+			{ shapes: [], layout: 1 }
+		]
+		const omitted = await parts({ ...numbered, omitTitlePlaceholders: true, slides })
+		const shown = await parts({ ...numbered, slides })
+
+		expect(await omitted("ppt/slides/slide1.xml")).not.toContain('type="sldNum"')
+		expect(await omitted("ppt/slides/slide2.xml")).toContain('type="sldNum"')
+		expect(await shown("ppt/slides/slide1.xml")).toContain('type="sldNum"')
+	})
+
+	it.each([
+		["a web page's section", 8, "https://example.org/page", "section", "https://example.org/page#section"],
+		["a location written with its #", 8, "https://example.org/page", "#section", "https://example.org/page#section"],
+		["a location with a space, encoded once", 8, "http://example.org/", "My sec%20tion", "http://example.org/#My%20sec%20tion"],
+		["a target that names a section itself", 8, "https://example.org/page#a", "b", "https://example.org/page#a"],
+		["a target that is no web page", 8, "mailto:a@example.org", "b", "mailto:a@example.org"],
+		["a slide of another presentation", 9, "other.ppt", "256,1,Title", "other.ppt"]
+	])("links to %s", async (_, type, target, location, expected) => {
+		const click = container(0x0ff2, [record(0x0ff3, concat(u32(0), u32(7), Uint8Array.of(4, 0, 0, 0, type, 0, 0, 0)))])
+		const read = await parts({
+			slides: [{ shapes: [{ text: "Link", anchor: [100, 100, 2000, 600], clientData: [click] }] }],
+			documentRecords: [
+				container(0x0409, [
+					container(0x0fd7, [record(0x0fd3, u32(7)), cString(0, "Link"), cString(1, target), cString(3, location)])
+				])
+			]
+		})
+
+		expect(await read("ppt/slides/_rels/slide1.xml.rels")).toContain(`Target="${expected}" TargetMode="External"`)
+	})
+})

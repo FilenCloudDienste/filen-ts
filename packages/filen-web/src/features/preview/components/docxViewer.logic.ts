@@ -140,6 +140,7 @@ export function legacyRefusalKey(refusal: DocxLegacyRefusal): DocxErrorKey {
 export type NotConvertedKey =
 	| "previewDocxLegacyShapes"
 	| "previewDocxLegacyGeometry"
+	| "previewDocxLegacyOutlines"
 	| "previewDocxLegacyWordArt"
 	| "previewDocxLegacyObjects"
 	| "previewDocxLegacyPictures"
@@ -158,6 +159,8 @@ export function notConvertedKey(kind: DocNotConvertedKind): NotConvertedKey {
 			return "previewDocxLegacyShapes"
 		case "customGeometry":
 			return "previewDocxLegacyGeometry"
+		case "geometry":
+			return "previewDocxLegacyOutlines"
 		case "wordArt":
 			return "previewDocxLegacyWordArt"
 		case "embeddedObject":
