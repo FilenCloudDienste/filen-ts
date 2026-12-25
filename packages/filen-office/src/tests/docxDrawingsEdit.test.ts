@@ -3,10 +3,11 @@ import type { Node } from "prosemirror-model"
 import { NodeSelection, TextSelection, type EditorState } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { Item, type DrawingInfo } from "@filen/office/core/docx"
-import { docxSchema, type DocxEditorCommand } from "@filen/office/core/docx/edit"
+import { docxSchema, parseDocxEditorCommand, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { drawingPageBoxes, type PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { parseXml } from "@filen/office/core/xml"
+import type { PageBox } from "../core/docx/objects/hits"
 import { changeDrawing, drawingState, mediaInUse, releaseUnusedMedia, settleMedia } from "../core/docx/objects/edit"
 import { editHeader } from "../core/docx/stories/headers"
 import { MAX_IMAGE_PIXELS, naturalExtent, sniffImage, type DocxImageInfo } from "../core/docx/objects/images"
@@ -129,7 +130,7 @@ function anchoredShape(cx: number, cy: number): string {
 
 const W10 = 'xmlns:w10="urn:schemas-microsoft-com:office:word"'
 
-function docx(body: string, media = true): Uint8Array {
+function docx(body: string, media = true, section = ""): Uint8Array {
 	return buildDocx({
 		document:
 			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ' +
@@ -137,7 +138,7 @@ function docx(body: string, media = true): Uint8Array {
 			'xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
 			'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ' +
 			'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" ' +
-			`${W10} mc:Ignorable="wp14"><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>`,
+			`${W10} mc:Ignorable="wp14"><w:body>${body}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>${section}</w:sectPr></w:body></w:document>`,
 		...(media
 			? {
 					relationships: [{ id: "rIdImg", type: "image", target: "media/a.png" }],
@@ -1256,16 +1257,19 @@ describe("docx drawings on the pages", () => {
 		expect(editor.snapshot().context.drawing).toMatchObject({ cx: 1905000, cy: 914400, x: null, y: 25400 })
 	})
 
-	it("keeps the offsets of a floating shape anchored in sideways text when it is resized", async () => {
+	it("keeps the right and bottom edges of a floating shape anchored in sideways text when it is resized", async () => {
 		const { editor } = await pagedEditor(
 			docx(
 				`<w:p>${anchoredShape(2743200, 457200)}</w:p><w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:textDirection w:val="tbRl"/></w:sectPr></w:pPr></w:p>${p("After")}`
 			)
 		)
 
+		const from = boxOf(editor)
+
 		select(editor)
 		expect(await run(editor, { type: "drawing.resize", cx: 1905000, cy: 914400, keepRight: true, keepBottom: true })).toBe(true)
-		expect(editor.snapshot().context.drawing).toMatchObject({ cx: 1905000, cy: 914400, x: 12700, y: 25400 })
+		expect(editor.snapshot().context.drawing).toMatchObject({ cx: 1905000, cy: 914400 })
+		near(boxOf(editor), { x: from.x + from.width - 200, y: from.y + from.height - 96, width: 200, height: 96 })
 	})
 
 	it("hits a floating drawing turned by any angle where it is drawn, not in the empty corners of its bounds", async () => {
@@ -1493,6 +1497,370 @@ describe("docx drawings on the pages", () => {
 
 		corner.move(bounds.width, 0)
 		expect(corner.end()).toEqual({ type: "drawing.resize", cx: 1905000, cy: 952500 })
+	})
+})
+
+// A square-wrapped floating picture placed by the two axes given, 200 x 100 px.
+function floatingPicture(horizontal: string, vertical: string, xfrm = "<a:xfrm>"): string {
+	return inlinePicture(1905000, 952500)
+		.replace(
+			/<wp:inline [^>]*>/,
+			`<wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251660000" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH ${horizontal}</wp:positionH><wp:positionV ${vertical}</wp:positionV>`
+		)
+		.replace("</wp:inline>", "</wp:anchor>")
+		.replace("<wp:docPr ", '<wp:wrapSquare wrapText="bothSides"/><wp:docPr ')
+		.replace("<a:xfrm>", xfrm)
+}
+
+const aligned = (from: string, align: string): string => `relativeFrom="${from}"><wp:align>${align}</wp:align>`
+const offset = (from: string, px: number): string => `relativeFrom="${from}"><wp:posOffset>${String(px * 9525)}</wp:posOffset>`
+
+// The picture as the second paragraph of the body, or of the second cell of a table.
+function floatingDocument(picture: string, inCell = false, section = ""): Uint8Array {
+	const paragraph = `<w:p>${picture}<w:r><w:t>Beside the picture.</w:t></w:r></w:p>`
+	const cell = (content: string): string => `<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>${content}</w:tc>`
+
+	return docx(
+		p("Before") +
+			(inCell
+				? '<w:tbl><w:tblPr><w:tblW w:w="9000" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>' +
+					`<w:tr>${cell(p("One"))}${cell(p("Two") + paragraph)}</w:tr></w:tbl>`
+				: paragraph) +
+			p("After"),
+		true,
+		section
+	)
+}
+
+// Two pages, the second in a landscape section or the first one's, with the picture in their header.
+function headerDocument(picture: string, landscape: boolean): Uint8Array {
+	const size = (wide: boolean): string => `<w:pgSz w:w="${wide ? "15840" : "12240"}" w:h="${wide ? "12240" : "15840"}"/>`
+	const section = (wide: boolean): string =>
+		`<w:sectPr>${wide ? "" : '<w:headerReference w:type="default" r:id="rIdHeader"/>'}${size(wide)}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
+	const namespaces =
+		'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ' +
+		'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
+		'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"'
+
+	return buildDocx({
+		document: `<w:document ${namespaces}><w:body>${
+			landscape ? `${p("One")}<w:p><w:pPr>${section(false)}</w:pPr></w:p>` : `${p("One")}<w:p><w:r><w:br w:type="page"/></w:r></w:p>`
+		}${p("Two")}${section(landscape)}</w:body></w:document>`,
+		relationships: [{ id: "rIdHeader", type: "header", target: "header1.xml" }],
+		parts: [
+			{
+				name: "word/header1.xml",
+				data: `<w:hdr ${namespaces}><w:p>${picture}<w:r><w:t>Header</w:t></w:r></w:p></w:hdr>`,
+				contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+			},
+			{
+				name: "word/_rels/header1.xml.rels",
+				data: '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/a.png"/></Relationships>'
+			},
+			{ name: "word/media/a.png", data: png(200, 100) }
+		]
+	})
+}
+
+function boxOf(editor: PagedEditor, onPage?: number): PageBox {
+	const pos = drawingPos(editor.state.doc)
+	const found = drawingPageBoxes(editor, [pos], onPage).get(pos)
+
+	if (found === undefined) throw new Error("not laid out")
+
+	return found.box
+}
+
+function near(box: PageBox, to: PageBox): void {
+	for (const key of ["x", "y", "width", "height"] as const) expect(box[key], key).toBeCloseTo(to[key], 1)
+}
+
+type Drag = (drawing: NonNullable<ReturnType<PagedEditor["snapshot"]>["context"]["drawing"]>, box: PageBox) => DrawingDrag | CropDrag
+
+// Drags the picture by (dx, dy) and expects it laid out, and in the file saved, where the drag showed it.
+async function dragged(
+	bytes: Uint8Array,
+	drag: Drag,
+	dx: number,
+	dy: number
+): Promise<{ readonly editor: PagedEditor; readonly before: PageBox; readonly after: Saved }> {
+	const { editor, pkg, context } = await pagedEditor(bytes)
+
+	select(editor)
+
+	const drawing = editor.snapshot().context.drawing
+	const before = boxOf(editor)
+
+	if (drawing === null) throw new Error("no drawing")
+
+	const active = drag(drawing, before)
+	const preview = active.move(dx, dy)
+
+	expect(await run(editor, active.end() as DocxEditorCommand)).toBe(true)
+	near(boxOf(editor), preview)
+
+	const after = await saved(editor, pkg, context)
+
+	await sameLayout(editor, after.bytes)
+
+	return { editor, before, after }
+}
+
+describe("docx drawing drags as laid out", () => {
+	const body: Drag = (drawing, box) => new DrawingDrag(drawing, box, undefined)
+
+	it.each([
+		["centred between the margins", aligned("margin", "center"), offset("paragraph", 0), "margin", "paragraph"],
+		["at the right and bottom margins", aligned("margin", "right"), aligned("margin", "bottom"), "margin", "margin"],
+		["centred on the page, below its paragraph's start", aligned("page", "center"), offset("paragraph", 30), "page", "paragraph"],
+		["at the column's right, over its paragraph", aligned("column", "right"), aligned("paragraph", "bottom"), "column", "paragraph"],
+		["placed by offsets", offset("column", 100), offset("paragraph", 0), "column", "paragraph"]
+	])("moves a picture %s from where it stands", async (_name, horizontal, vertical, relH, relV) => {
+		for (const inCell of [false, true]) {
+			for (const [dx, dy] of [
+				[0, 10],
+				[-10, -5]
+			] as const) {
+				const { after } = await dragged(floatingDocument(floatingPicture(horizontal, vertical), inCell), body, dx, dy)
+
+				expect(after.drawings[0]?.anchor).toMatchObject({
+					horizontal: { relativeFrom: relH, align: undefined },
+					vertical: { relativeFrom: relV, align: undefined }
+				})
+			}
+		}
+	})
+
+	it("moves a turned picture from where it stands", async () => {
+		const picture = floatingPicture(aligned("margin", "center"), aligned("margin", "center"), '<a:xfrm rot="5400000">')
+
+		await dragged(floatingDocument(picture), body, 20, 10)
+	})
+
+	it("moves an aligned picture in a sideways section, or with the text only above and below it, from where it stands", async () => {
+		const picture = floatingPicture(aligned("margin", "center"), aligned("margin", "center"))
+		const alone = floatingPicture(aligned("margin", "right"), aligned("paragraph", "top")).replace(
+			'<wp:wrapSquare wrapText="bothSides"/>',
+			"<wp:wrapTopAndBottom/>"
+		)
+
+		await dragged(floatingDocument(picture, false, '<w:textDirection w:val="tbRl"/>'), body, 20, 10)
+		await dragged(floatingDocument(alone), body, -20, 10)
+		await dragged(floatingDocument(alone, true), body, -20, 10)
+	})
+
+	describe.each(["tbRl", "btLr", "tbLrV"])("in a section of %s text", direction => {
+		const section = `<w:textDirection w:val="${direction}"/>`
+
+		it.each([
+			["placed from its column and paragraph", offset("column", 100), offset("paragraph", 60)],
+			["placed from its column and the page", offset("column", 20), offset("page", 300)],
+			["placed from the margin and its paragraph", offset("margin", 30), offset("paragraph", 20)],
+			["placed from the page", offset("page", 250), offset("page", 300)],
+			["at the column's right, placed from its paragraph", aligned("column", "right"), offset("paragraph", 20)],
+			["placed from its column, centred between the margins", offset("column", 20), aligned("margin", "center")],
+			["centred in its column and paragraph", aligned("column", "center"), aligned("paragraph", "bottom")]
+		])("moves, resizes and crops a picture %s as the drag showed", async (_name, horizontal, vertical) => {
+			// Text wrapping around it would move its paragraph with it.
+			const bytes = floatingDocument(
+				floatingPicture(horizontal, vertical).replace('<wp:wrapSquare wrapText="bothSides"/>', "<wp:wrapNone/>"),
+				false,
+				section
+			)
+
+			await dragged(bytes, body, 20, 10)
+
+			// Resized, an aligned one keeps its alignment.
+			if ((horizontal + vertical).includes("wp:align")) return
+
+			for (const [handle, dx, dy] of [
+				["w", -30, 0],
+				["n", 0, -20],
+				["nw", -30, -15],
+				["ne", 30, -15],
+				["sw", -30, 15],
+				["e", 30, 0],
+				["s", 0, 20]
+			] as const) {
+				await dragged(bytes, (drawing, box) => new DrawingDrag(drawing, box, handle), dx, dy)
+				await dragged(bytes, (drawing, box) => new CropDrag(drawing, box, handle), -dx, -dy)
+			}
+		})
+
+		it("moves a turned picture with a shadow, placed from its column and the page, as the drag showed", async () => {
+			const picture = floatingPicture(offset("column", 20), offset("page", 300), '<a:xfrm rot="5400000">').replace(
+				'<wp:effectExtent l="0" t="0" r="0" b="0"/>',
+				'<wp:effectExtent l="19050" t="0" r="190500" b="95250"/>'
+			)
+
+			await dragged(floatingDocument(picture, false, section), body, 20, 10)
+		})
+
+		it("keeps a picture placed from its column and the page as it is where nothing moves", async () => {
+			const { editor } = await pagedEditor(
+				floatingDocument(floatingPicture(offset("column", 20), offset("page", 300)), false, section)
+			)
+
+			select(editor)
+
+			const { state } = editor
+
+			expect(await run(editor, { type: "drawing.position", x: 20 * 9525, y: 300 * 9525 })).toBe(false)
+			expect(await run(editor, { type: "drawing.resize", cx: 1905000, cy: 952500 })).toBe(false)
+			expect(editor.state.doc).toBe(state.doc)
+		})
+
+		it("keeps a picture following its text where it is placed from it", async () => {
+			const { after } = await dragged(
+				floatingDocument(floatingPicture(offset("column", 100), offset("paragraph", 60)), false, section),
+				(drawing, box) => new DrawingDrag(drawing, box, "nw"),
+				-30,
+				-15
+			)
+
+			expect(after.drawings[0]?.anchor).toMatchObject({
+				horizontal: { relativeFrom: "column" },
+				vertical: { relativeFrom: "paragraph" }
+			})
+		})
+
+		it.each([
+			["placed from its column and paragraph", offset("column", 20), offset("paragraph", 10)],
+			["centred in its cell", aligned("margin", "center"), offset("paragraph", 10)]
+		])("moves a picture in a table cell %s as the drag showed", async (_name, horizontal, vertical) => {
+			await dragged(floatingDocument(floatingPicture(horizontal, vertical), true, section), body, 10, 12)
+		})
+	})
+
+	it("drags a picture placed by its simple position from there", async () => {
+		const bytes = floatingDocument(
+			floatingPicture(offset("column", 100), offset("paragraph", 60))
+				.replace('simplePos="0"', 'simplePos="1"')
+				.replace('<wp:simplePos x="0" y="0"/>', '<wp:simplePos x="2857500" y="1905000"/>')
+		)
+		const { before } = await dragged(bytes, body, 20, 10)
+
+		expect(before).toMatchObject({ x: 300, y: 200 })
+		await dragged(bytes, (drawing, box) => new DrawingDrag(drawing, box, "w"), -50, 0)
+		await dragged(bytes, (drawing, box) => new CropDrag(drawing, box, "nw"), 20, 10)
+	})
+
+	it.each([
+		["centred on its character and line", aligned("character", "center"), aligned("line", "center")],
+		["at the right of its character", aligned("character", "right"), offset("paragraph", 0)]
+	])("moves a picture in front of the text %s from where it stands", async (_name, horizontal, vertical) => {
+		// Text wrapping around it would move its character with it.
+		const picture = floatingPicture(horizontal, vertical).replace('<wp:wrapSquare wrapText="bothSides"/>', "<wp:wrapNone/>")
+
+		await dragged(floatingDocument(picture), body, 12, 9)
+	})
+
+	it.each([
+		["at the right margin, of a portrait and a landscape page", aligned("margin", "right"), true],
+		["at the outside margin", aligned("margin", "outside"), false],
+		["at the inside margin", aligned("margin", "inside"), false],
+		["centred in the column, of a portrait and a landscape page", aligned("column", "center"), true]
+	])("moves a header's picture %s from where it stands on the page it is dragged on", async (_name, horizontal, landscape) => {
+		for (const page of [0, 1]) {
+			const { editor } = await pagedEditor(headerDocument(floatingPicture(horizontal, offset("paragraph", 0)), landscape))
+			const header = editor.edits.model.stories.findIndex(story => story.kind === "header")
+
+			expect(editor.enterStory(header, page)).toBe(true)
+			editor.dispatch(editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, drawingPos(editor.state.doc))))
+
+			const drawing = editor.snapshot().context.drawing
+
+			if (drawing === null) throw new Error("no drawing")
+
+			const drag = body(drawing, boxOf(editor, page))
+			const preview = drag.move(-10, 10)
+
+			expect(await run(editor, drag.end() as DocxEditorCommand)).toBe(true)
+			near(boxOf(editor, page), preview)
+		}
+	})
+
+	it("places an aligned picture where a command naming what it is placed against puts it", async () => {
+		const { editor } = await pagedEditor(floatingDocument(floatingPicture(aligned("margin", "center"), offset("paragraph", 0))))
+
+		select(editor)
+		expect(await run(editor, { type: "drawing.position", x: 952500, y: 0, relH: "page", drawn: true })).toBe(true)
+		expect(boxOf(editor).x).toBeCloseTo(100, 1)
+	})
+
+	it.each([
+		["w", -50, 0],
+		["n", 0, -40],
+		["nw", -50, -20],
+		["ne", 30, -40],
+		["sw", 30, 10],
+		["e", 50, 0],
+		["se", 20, 10]
+	] as const)("keeps the edges a resize or crop by the %s handle holds", async (handle, dx, dy) => {
+		const picture = floatingPicture(offset("column", 100), offset("paragraph", 60))
+
+		for (const xfrm of ["<a:xfrm>", '<a:xfrm rot="10800000">']) {
+			const bytes = floatingDocument(picture.replace("<a:xfrm>", xfrm))
+			const { editor, before } = await dragged(bytes, (drawing, box) => new DrawingDrag(drawing, box, handle), dx, dy)
+
+			// One step undoes the size and the place.
+			expect(await run(editor, { type: "history.undo" })).toBe(true)
+			near(boxOf(editor), before)
+
+			await dragged(bytes, (drawing, box) => new CropDrag(drawing, box, handle), dx / 2, dy / 2)
+		}
+	})
+
+	it("keeps the alignment of a picture resized or cropped", async () => {
+		for (const command of [
+			{ type: "drawing.resize", cx: 952500, cy: 476250, keepRight: true, keepBottom: true },
+			{ type: "drawing.crop", left: 25000, top: 0, right: 0, bottom: 0, keepRight: true, keepBottom: true }
+		] as const) {
+			const { editor, pkg, context } = await pagedEditor(
+				floatingDocument(floatingPicture(aligned("margin", "center"), offset("paragraph", 20)))
+			)
+
+			select(editor)
+			expect(await run(editor, command)).toBe(true)
+			expect((await saved(editor, pkg, context)).drawings[0]?.anchor).toMatchObject({
+				horizontal: { relativeFrom: "margin", align: "center" },
+				vertical: { relativeFrom: "paragraph", offset: 190500 }
+			})
+		}
+
+		const { editor } = await pagedEditor(floatingDocument(floatingPicture(aligned("margin", "center"), offset("paragraph", 20))))
+
+		select(editor)
+
+		const drawing = editor.snapshot().context.drawing
+
+		if (drawing === null) throw new Error("no drawing")
+
+		const drag = new DrawingDrag(drawing, boxOf(editor), "w")
+
+		drag.move(-50, 0)
+		expect(drag.end()).toEqual({ type: "drawing.resize", cx: 2381250, cy: 952500, keepRight: true })
+	})
+
+	it("reads the place of a position and the edges a resize and a crop keep", () => {
+		const resize = { type: "drawing.resize", cx: 1, cy: 1 }
+		const crop = { type: "drawing.crop", left: 1, top: 0, right: 0, bottom: 0 }
+
+		const position = { type: "drawing.position", x: 1, y: 2 }
+
+		expect(parseDocxEditorCommand({ ...position, drawn: true })).toEqual({ ...position, drawn: true })
+		expect(parseDocxEditorCommand({ ...position, drawn: 1 })).toBeUndefined()
+
+		for (const command of [resize, crop]) {
+			expect(parseDocxEditorCommand({ ...command, keepRight: true, keepBottom: false })).toEqual({
+				...command,
+				keepRight: true,
+				keepBottom: false
+			})
+			expect(parseDocxEditorCommand(command)).toEqual(command)
+			expect(parseDocxEditorCommand({ ...command, keepRight: 1 })).toBeUndefined()
+			expect(parseDocxEditorCommand({ ...command, keepBottom: "true" })).toBeUndefined()
+		}
 	})
 })
 

@@ -117,14 +117,15 @@ function keptEdges(drawing: DocxDrawingContext, from: PageBox, to: PageBox): { r
 }
 
 // The move a drag of a floating drawing by (dx, dy) page px ends with: its offsets from what it is placed
-// against, moved as far.
+// against, moved as far (an aligned axis has none: it moves from where it is laid out).
 export function moveCommand(drawing: DocxDrawingContext, dx: number, dy: number): DocxEditorCommand | undefined {
 	if (!drawing.placeable || !drawing.anchored || (dx === 0 && dy === 0)) return undefined
 
 	return {
 		type: "drawing.position",
 		x: Math.round((drawing.x ?? 0) + dx * EMU_PER_PAGE_PX),
-		y: Math.round((drawing.y ?? 0) + dy * EMU_PER_PAGE_PX)
+		y: Math.round((drawing.y ?? 0) + dy * EMU_PER_PAGE_PX),
+		...(drawing.x === null || drawing.y === null ? { drawn: true } : {})
 	}
 }
 

@@ -295,15 +295,19 @@ function drawingHit(editor: PagedEditor, pageIndex: number, x: number, y: number
 
 export const DRAWING_HITS: readonly ObjectHitProvider[] = [{ kind: "drawing", hit: drawingHit }]
 
-// The bounds on the page (turnedBounds) of the floating drawings at `positions` of the story being edited, looked for
-// on the page each anchor is on and the pages beside it; a drawing not laid out is missing. With `onPage` that page
-// alone is looked at (a drawing in a header is on every page showing it), for VML shapes too.
-export function drawingPageBoxes(
-	editor: PagedEditor,
-	positions: readonly number[],
-	onPage?: number
-): Map<number, { readonly page: number; readonly box: PageBox }> {
-	const out = new Map<number, { readonly page: number; readonly box: PageBox }>()
+export interface DrawingPlace {
+	readonly page: number
+	readonly box: PageBox
+	readonly placed: PageBox
+	readonly id: number
+}
+
+// The bounds on the page (turnedBounds) of the floating drawings at `positions` of the story being edited, the boxes
+// they are placed in and their layout objects' ids, looked for on the page each anchor is on and the pages beside it; a
+// drawing not laid out is missing. With `onPage` that page alone is looked at (a drawing in a header is on every page
+// showing it), for VML shapes too.
+export function drawingPageBoxes(editor: PagedEditor, positions: readonly number[], onPage?: number): Map<number, DrawingPlace> {
+	const out = new Map<number, DrawingPlace>()
 	const wanted = new Set(positions)
 	const pages = new Set<number>(onPage === undefined ? [] : [onPage])
 	const story = editor.story
@@ -332,8 +336,11 @@ export function drawingPageBoxes(
 			const pos = part === undefined || item < 0 ? undefined : positionIn(story, part, item)
 			const node = pos === undefined || !wanted.has(pos) || out.has(pos) ? undefined : editor.session.state.doc.nodeAt(pos)
 
-			if (pos !== undefined && node !== undefined && node !== null)
-				out.set(pos, { page: index, box: turnedBounds(box, floatTurn(objects, id, drawingState(editor.session.context, node))) })
+			if (pos === undefined || node === undefined || node === null) continue
+
+			const turn = floatTurn(objects, id, drawingState(editor.session.context, node))
+
+			out.set(pos, { page: index, box: turnedBounds(box, turn), placed: box, id })
 		}
 
 		if (out.size === wanted.size) break

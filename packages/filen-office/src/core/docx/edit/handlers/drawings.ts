@@ -1,6 +1,5 @@
 import type { Node } from "prosemirror-model"
 import { XLSX_CONTENT_TYPE } from "../../../xlsx/charts/rows"
-import { TurnInt, turnsOf } from "../../layout/turns"
 import { CHART_CONTENT_TYPE, newChartParts } from "../../objects/chart"
 import { canGroup, canUngroup, groupDrawings, selectedDrawingPositions, ungroupDrawing } from "../../objects/group"
 import { DIAGRAM_CONTENT_TYPES, namedDrawing, newDiagramParts } from "../../objects/smartart"
@@ -15,6 +14,7 @@ import {
 	drawingState,
 	floatingPosition,
 	isNewDiagram,
+	movedPlace,
 	frameExtent,
 	insertFrame,
 	insertPicture,
@@ -61,6 +61,23 @@ function selected(context: DocumentCommandContext): Selected | undefined {
 	const found = selectedDrawing(session.state)
 
 	return found === undefined ? undefined : { ...found, state: drawingState(context.context, found.node) }
+}
+
+function turnable(found: Selected | undefined): found is Selected {
+	return found?.state.rotatable === true && !found.state.fixed
+}
+
+function movable(found: Selected | undefined): found is Selected {
+	return found?.state.placeable === true && found.state.held !== true && found.state.wrap !== "inline"
+}
+
+// One in the line that its document has no place beside the text for (DrawingState.held) stays there.
+function wrappable(found: Selected | undefined): found is Selected {
+	return found?.state.placeable === true && !(found.state.held === true && found.state.wrap === "inline")
+}
+
+function croppable(found: Selected | undefined): found is Selected {
+	return found?.state.croppable === true && !found.state.fixed
 }
 
 // A SmartArt graphic of gallery layout `layout` holding `outline`, laid out in cx × cy EMUs, its parts registered as
@@ -114,10 +131,10 @@ function relaidDiagram(context: DocxEditContext, found: Selected, changes: Drawi
 	return parts === undefined ? undefined : { ...changes, ...parts }
 }
 
-// The offsets that leave the edges a resize or crop to `extent` keeps where they are drawn: a floating drawing is placed by its
-// extent before its turn (turnedBounds). None for one aligned along an axis, which stays aligned, or anchored in
-// sideways text, where offsets may not run along the page.
-function keptOffsets(
+// Where a resize or crop to `extent` puts a drawing: the edges it keeps stay where they are drawn (one is placed by its
+// extent before its turn: turnedBounds). Only one placed by offsets on both axes goes anywhere: a position is the
+// anchor's as a whole, so one of them set would undo the other axis's alignment.
+function placedAt(
 	context: DocumentCommandContext,
 	{ pos, state }: Selected,
 	extent: { readonly cx: number; readonly cy: number },
@@ -128,22 +145,19 @@ function keptOffsets(
 
 	if (!state.placeable || posX === undefined || posY === undefined) return {}
 
-	const line = context.editor.geometry.locate(context.session.state.doc.resolve(pos).start(), 1)
-	const page = line === undefined ? undefined : context.editor.page(line.page)
-
-	if (
-		line !== undefined &&
-		page !== undefined &&
-		(turnsOf(page.turnCount, page.turnInts, page.text.lineCount, TurnInt.LINE_FROM)?.[line.line] ?? -1) >= 0
+	const was = turnedBounds({ x: 0, y: 0, width: state.cx, height: state.cy }, rot)
+	const now = turnedBounds({ x: 0, y: 0, width: extent.cx, height: extent.cy }, rot)
+	const place = movedPlace(
+		context,
+		pos,
+		state,
+		Math.round(was.x - now.x + (right ? was.width - now.width : 0)),
+		Math.round(was.y - now.y + (bottom ? was.height - now.height : 0)),
+		extent.cx - state.cx,
+		extent.cy - state.cy
 	)
-		return {}
 
-	const was = turnedBounds({ x: posX, y: posY, width: state.cx, height: state.cy }, rot)
-	const now = turnedBounds({ x: posX, y: posY, width: extent.cx, height: extent.cy }, rot)
-	const x = Math.round(posX + was.x - now.x + (right ? was.width - now.width : 0))
-	const y = Math.round(posY + was.y - now.y + (bottom ? was.height - now.height : 0))
-
-	return x === posX && y === posY ? {} : { posX: x, posY: y }
+	return place === undefined || (place.posX === posX && place.posY === posY && place.relH === undefined) ? {} : place
 }
 
 function apply(context: DocumentCommandContext, found: Selected, changes: DrawingChanges): boolean {
@@ -175,10 +189,9 @@ const document: DocumentHandlers = {
 			if (found?.state.resizable !== true) return false
 
 			const extent = resizedExtent(found.state, command.cx, command.cy, command.keepRatio === true)
-
 			const changes = {
 				...extent,
-				...keptOffsets(context, found, extent, command.keepRight === true, command.keepBottom === true)
+				...placedAt(context, found, extent, command.keepRight === true, command.keepBottom === true)
 			}
 
 			if (!isNewDiagram(found.node)) return apply(context, found, changes)
@@ -191,30 +204,39 @@ const document: DocumentHandlers = {
 		}
 	},
 	"drawing.position": {
-		enabled: context => {
-			const state = selected(context)?.state
-
-			return state !== undefined && state.placeable && state.wrap !== "inline"
-		},
+		enabled: context => movable(selected(context)),
 		run: (context, command) => {
 			const found = selected(context)
 
-			if (found === undefined || !found.state.placeable || found.state.wrap === "inline") return false
+			if (!movable(found)) return false
 
-			return apply(context, found, {
-				posX: command.x,
-				posY: command.y,
-				relH: command.relH ?? found.state.relH,
-				relV: command.relV ?? found.state.relV
-			})
+			const { state } = found
+			const { posX, posY } = state
+
+			// Against something else, or an aligned axis from where its reference begins.
+			if (
+				command.relH !== undefined ||
+				command.relV !== undefined ||
+				(command.drawn !== true && (posX === undefined || posY === undefined))
+			)
+				return apply(context, found, {
+					posX: command.x,
+					posY: command.y,
+					relH: command.relH ?? state.relH,
+					relV: command.relV ?? state.relV
+				})
+
+			const place = movedPlace(context, found.pos, state, command.x - (posX ?? 0), command.y - (posY ?? 0))
+
+			return place !== undefined && apply(context, found, { relH: state.relH, relV: state.relV, ...place })
 		}
 	},
 	"drawing.wrap": {
-		enabled: context => selected(context)?.state.placeable === true,
+		enabled: context => wrappable(selected(context)),
 		run: (context, command) => {
 			const found = selected(context)
 
-			if (found?.state.placeable !== true || found.state.wrap === command.mode) return false
+			if (!wrappable(found) || found.state.wrap === command.mode) return false
 			if (command.mode === "inline")
 				return apply(context, found, { wrap: "inline", posX: undefined, posY: undefined, relH: undefined, relV: undefined })
 
@@ -233,19 +255,19 @@ const document: DocumentHandlers = {
 		}
 	},
 	"drawing.rotate": {
-		enabled: context => selected(context)?.state.rotatable === true,
+		enabled: context => turnable(selected(context)),
 		run: (context, command) => {
 			const found = selected(context)
 
-			return found?.state.rotatable === true && apply(context, found, { rot: (found.state.rot + command.by) % 360 })
+			return turnable(found) && apply(context, found, { rot: (found.state.rot + command.by) % 360 })
 		}
 	},
 	"drawing.crop": {
-		enabled: context => selected(context)?.state.croppable === true,
+		enabled: context => croppable(selected(context)),
 		run: (context, command) => {
 			const found = selected(context)
 
-			if (found?.state.croppable !== true) return false
+			if (!croppable(found)) return false
 
 			const crop = { left: command.left, top: command.top, right: command.right, bottom: command.bottom }
 
@@ -257,7 +279,7 @@ const document: DocumentHandlers = {
 				extent !== undefined &&
 				apply(context, found, {
 					...extent,
-					...keptOffsets(context, found, extent, command.keepRight === true, command.keepBottom === true),
+					...placedAt(context, found, extent, command.keepRight === true, command.keepBottom === true),
 					cropLeft: crop.left,
 					cropTop: crop.top,
 					cropRight: crop.right,

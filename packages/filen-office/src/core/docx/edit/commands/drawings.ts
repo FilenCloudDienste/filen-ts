@@ -84,12 +84,16 @@ export type DrawingCommand =
 			readonly keepRight?: boolean
 			readonly keepBottom?: boolean
 	  }
+	// Offsets from relH and relV. With neither given, the drawing stays placed against what it is now and moves on its
+	// page as far as `x` and `y` are from its offsets (section text running sideways measures those another way); with
+	// `drawn` it does so on an axis it is aligned on too, which has no offset: `x` or `y` is how far it moves.
 	| {
 			readonly type: "drawing.position"
 			readonly x: number
 			readonly y: number
 			readonly relH?: DocxRelativeH
 			readonly relV?: DocxRelativeV
+			readonly drawn?: boolean
 	  }
 	| { readonly type: "drawing.wrap"; readonly mode: DocxWrapMode }
 	| { readonly type: "drawing.altText"; readonly text: string }
@@ -273,6 +277,10 @@ function shapeColorArg(value: object, key: string): DocxShapeColor | undefined {
 	return field(value, key) === "none" ? "none" : hexArg(value, key)
 }
 
+function offsetArg(value: object, key: string): number | undefined {
+	return intArg(value, key, -MAX_EMU, MAX_EMU)
+}
+
 export const parseDrawingCommand: DocxCommandParser<DrawingCommand> = (type, value) => {
 	switch (type) {
 		case "image.insert": {
@@ -308,19 +316,22 @@ export const parseDrawingCommand: DocxCommandParser<DrawingCommand> = (type, val
 			}
 		}
 		case "drawing.position": {
-			const x = intArg(value, "x", -MAX_EMU, MAX_EMU)
-			const y = intArg(value, "y", -MAX_EMU, MAX_EMU)
+			const x = offsetArg(value, "x")
+			const y = offsetArg(value, "y")
 			const relH = optional(value, "relH", (holder, key) => choiceArg<DocxRelativeH>(holder, key, RELATIVE_H))
 			const relV = optional(value, "relV", (holder, key) => choiceArg<DocxRelativeV>(holder, key, RELATIVE_V))
 
-			if (x === undefined || y === undefined || !relH.ok || !relV.ok) return undefined
+			const drawn = optional(value, "drawn", boolArg)
+
+			if (x === undefined || y === undefined || !relH.ok || !relV.ok || !drawn.ok) return undefined
 
 			return {
 				type,
 				x,
 				y,
 				...(relH.value === undefined ? {} : { relH: relH.value }),
-				...(relV.value === undefined ? {} : { relV: relV.value })
+				...(relV.value === undefined ? {} : { relV: relV.value }),
+				...(drawn.value === undefined ? {} : { drawn: drawn.value })
 			}
 		}
 		case "drawing.wrap": {

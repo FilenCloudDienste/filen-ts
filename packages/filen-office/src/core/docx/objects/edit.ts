@@ -29,6 +29,8 @@ import { drawingStory } from "../model/story"
 import { bodySectionProps, sectionPropsAt, textColumnWidth } from "../stories/bodySection"
 import { resolveSection } from "../styles/resolve"
 import type { StoryPart } from "../model/index"
+import { Z_ORDER_OFFSET } from "../../odt/frames"
+import { drawingPageBoxes } from "./hits"
 import { EMU_PER_INCH, naturalExtent, sniffImage, type DocxImageInfo, type DocxImageRefusal } from "./images"
 
 // Pictures, shapes, charts and text boxes as objects: what each is as the source has it and as commands
@@ -78,6 +80,12 @@ export interface DrawingState {
 	// editor reads (a crop it cannot read, or one leaving nothing, stays as it is).
 	readonly crop: DocxCrop
 	readonly croppable: boolean
+	// An embedded object of an ODF document (a chart, a formula) shown by its picture, or a group holding one: ODF has no
+	// turn or crop for it, and so no command either.
+	readonly fixed: boolean
+	// A group of an ODF document: the save writes its description, wrapping and place in the stacking order, and has no
+	// form for one placed, sized or turned otherwise.
+	readonly held?: true
 	// Mirrored (a:xfrm flipH / flipV): which side of the page a crop's side shows on.
 	readonly flipH: boolean
 	readonly flipV: boolean
@@ -331,6 +339,24 @@ function locksAspect(part: StoryPart, drawing: DrawingInfo): boolean {
 	return picLocks >= 0 && reader.flag(picLocks, Ns.None, "noChangeAspect")
 }
 
+// Whether a drawing of an ODF document's translation, or a member of it, is locked from turning: an embedded object's
+// picture (frames.ts).
+function objectFixed(context: DocxEditContext, part: StoryPart, drawing: DrawingInfo): boolean {
+	if (context.format !== "odt") return false
+
+	const { document, reader } = part
+	const locked = (node: number): boolean => {
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+			if (document.localName(child) === "picLocks" ? reader.flag(child, Ns.None, "noRot") : locked(child)) return true
+		}
+
+		return false
+	}
+	const top = graphicTop(part, drawing)
+
+	return top >= 0 && locked(top)
+}
+
 function wrapOf(drawing: DrawingInfo): DocxWrapMode {
 	const anchor = drawing.anchor
 
@@ -369,10 +395,10 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 	const xfrm = part === undefined ? -1 : graphicTransform(part, drawing)
 	const sourceRot = part === undefined || xfrm < 0 ? 0 : normalizeDegrees(part.reader.int(xfrm, Ns.None, "rot", 0) / 60000)
 	const anchor = drawing.anchor
-	// Placed by wp:simplePos, on the page: its other offsets do not count.
-	const simple = anchor?.simplePos === true ? anchor : undefined
-	const horizontal = simple === undefined ? anchor?.horizontal : { relativeFrom: "page", align: undefined, offset: simple.simpleX }
-	const vertical = simple === undefined ? anchor?.vertical : { relativeFrom: "page", align: undefined, offset: simple.simpleY }
+	// wp:simplePos places it from the page's corner, whatever its other position says.
+	const simple = anchor?.simplePos === true
+	const horizontal = simple ? { relativeFrom: "page", align: undefined, offset: anchor.simpleX } : anchor?.horizontal
+	const vertical = simple ? { relativeFrom: "page", align: undefined, offset: anchor.simpleY } : anchor?.vertical
 	const fill = part === undefined ? -1 : pictureFill(part, drawing)
 	const crop = fill < 0 || part === undefined ? undefined : cropOf(part, fill)
 	const flipped = (name: string): boolean => part !== undefined && xfrm >= 0 && part.reader.flag(xfrm, Ns.None, name)
@@ -384,6 +410,7 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 		drawing.graphic !== "unknown" &&
 		part !== undefined &&
 		!inFallback(part, drawing.node)
+	const held = context.format === "odt" && kind === "group"
 
 	found = {
 		state: {
@@ -397,13 +424,15 @@ function sourceFacts(context: DocxEditContext, drawing: DrawingInfo): SourceFact
 			relV: RELATIVE_V.has(vertical?.relativeFrom ?? "") ? (vertical?.relativeFrom as DocxRelativeV) : "paragraph",
 			descr: part === undefined || drawing.docPr < 0 ? "" : (part.reader.attr(drawing.docPr, Ns.None, "descr") ?? ""),
 			rot: sourceRot,
-			resizable: known && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0,
-			rotatable: known && xfrm >= 0 && kind !== "chart" && kind !== "diagram" && kind !== "object",
+			resizable: known && !held && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0,
+			rotatable: known && !held && xfrm >= 0 && kind !== "chart" && kind !== "diagram" && kind !== "object",
 			placeable: known && drawing.frame >= 0 && drawing.docPr >= 0,
 			lockAspect: part !== undefined && locksAspect(part, drawing),
 			sourceRot,
 			crop: crop ?? NO_CROP,
 			croppable: known && drawing.frame >= 0 && drawing.width > 0 && drawing.height > 0 && crop !== undefined && sensibleCrop(crop),
+			fixed: part !== undefined && objectFixed(context, part, drawing),
+			...(held ? { held } : {}),
 			flipH: flipped("flipH"),
 			flipV: flipped("flipV"),
 			z: drawing.placement === "anchor" ? anchor?.relativeHeight : undefined,
@@ -443,6 +472,7 @@ const NONE: DrawingState = {
 	sourceRot: 0,
 	crop: NO_CROP,
 	croppable: false,
+	fixed: false,
 	flipH: false,
 	flipV: false,
 	z: undefined,
@@ -637,7 +667,14 @@ export function drawingState(context: DocxEditContext, node: Node): DrawingState
 		base = { ...NONE, kind: "chart", resizable: true, placeable: true }
 	} else if (isNewGroup(node)) {
 		// Resized, its members scale with it; turned, they turn about its middle.
-		base = { ...NONE, kind: "group", resizable: true, rotatable: true, placeable: true }
+		base = {
+			...NONE,
+			kind: "group",
+			resizable: true,
+			rotatable: true,
+			placeable: true,
+			fixed: edit?.group?.some(member => drawingState(context, member).fixed) === true
+		}
 	} else if (isNewWatermark(node)) {
 		// A VML shape, as one read from a file: nothing for drawing commands to change (setting the watermark again
 		// replaces it).
@@ -1148,7 +1185,10 @@ export function insertPicture(
 
 	// An ordinary insertion (not a command's): while changes are tracked it is recorded as one, and what it
 	// replaces is marked deleted.
-	return state.tr.replaceSelectionWith(node, replaced === undefined).scrollIntoView()
+	return context.session.formats
+		.besideLink(state.tr)
+		.replaceSelectionWith(node, replaced === undefined)
+		.scrollIntoView()
 }
 
 // ---- inserting charts and SmartArt graphics -------------------------------------------------------------------
@@ -1217,6 +1257,50 @@ export function floatingPosition(context: DocumentCommandContext, pos: number): 
 		posX: Math.round((box.x - column.left) * EMU_PER_PX),
 		posY: Math.round((box.top - top) * EMU_PER_PX)
 	}
+}
+
+// Where the floating drawing at `pos`, as `state`, is placed once it moves by (dx, dy) on the page it is edited on and
+// grows by (dw, dh) (EMUs): offsets from what it is placed against, so it still follows its margin, cell or paragraph.
+// One placed against the page on an axis where the frame is a section's sideways one goes to its page.
+// Undefined for an aligned one not laid out, or whose place no offsets give.
+export function movedPlace(
+	context: DocumentCommandContext,
+	pos: number,
+	state: DrawingState,
+	dx: number,
+	dy: number,
+	dw = 0,
+	dh = 0
+): DrawingChanges | undefined {
+	if (dx === 0 && dy === 0 && dw === 0 && dh === 0 && state.posX !== undefined && state.posY !== undefined)
+		return { posX: state.posX, posY: state.posY }
+
+	const editor = context.editor
+	// A header's or footer's drawing is on every page showing it, placed for each.
+	const edited = editor.geometry.locate(pos)?.page
+	const found =
+		(edited === undefined ? undefined : drawingPageBoxes(editor, [pos], edited).get(pos)) ?? drawingPageBoxes(editor, [pos]).get(pos)
+	const place = found === undefined ? undefined : editor.page(found.page)?.floatPlaces?.get(found.id)
+
+	if (found !== undefined && place?.onPage === true)
+		return {
+			posX: Math.round(found.placed.x * EMU_PER_PX) + dx,
+			posY: Math.round(found.placed.y * EMU_PER_PX) + dy,
+			relH: "page",
+			relV: "page"
+		}
+
+	const x = state.posX ?? (place === undefined ? undefined : Math.round(place.x * EMU_PER_PX))
+	const y = state.posY ?? (place === undefined ? undefined : Math.round(place.y * EMU_PER_PX))
+
+	if (x === undefined || y === undefined) return undefined
+	if (place === undefined || place.turn === 0) return { posX: x + dx, posY: y + dy }
+
+	// The lines run down the page (90) or up it, and follow each other leftwards, or rightwards.
+	const down = place.turn === 90
+	const rightwards = down === place.mirrored
+
+	return { posX: x + (down ? dy : -dy - dh), posY: y + (rightwards ? dx : -dx - dw) }
 }
 
 // ---- stacking order ------------------------------------------------------------------------------------------
@@ -1324,7 +1408,11 @@ export function orderDrawing(
 	const below = stack[target - 1]
 	const above = stack[target + 1]
 	const changes = new Map<number, number>()
-	const lower = below === undefined ? -1 : below.z
+	// An ODF document's lowest drawing has draw:z-index 0: one below it takes that z order and raises the others, but where
+	// document order puts it below them already.
+	const odf = context.format === "odt"
+	const lowest = odf ? Z_ORDER_OFFSET : 0
+	const lower = below === undefined ? lowest - 1 : below.z
 	const upper = above === undefined ? MAX_Z + 1 : above.z
 
 	if (upper - lower >= 2) {
@@ -1337,6 +1425,7 @@ export function orderDrawing(
 			const item = stack[k] as Stacked
 
 			if (k > target && item.z > previous) break
+			if (odf && target === 0 && k === 1 && item.z === previous && item.pos > self.pos) break
 
 			previous = previous + 1
 			changes.set(k, previous)
