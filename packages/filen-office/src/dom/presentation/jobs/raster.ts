@@ -1,5 +1,5 @@
 import { refused, type SlideRef } from "../../../core/presentation/model"
-import { presentationJobsRealm, registerFaces, slideImage, slideImageName, writeImageZip, type RasterFormat } from "../raster"
+import { faceRegistrar, presentationJobsRealm, slideImage, slideImageName, writeImageZip, type RasterFormat } from "../raster"
 import type { JobContext, JobDefinition } from "./registry"
 
 // PNG or JPEG images of slides at a chosen width: one image as it is, several as a stored zip ("Slide<n>.png" by the
@@ -13,6 +13,7 @@ async function imageOf(
 		readonly widthPx: number
 		readonly quality?: number
 		readonly size: { cx: number; cy: number }
+		readonly registerFaces: () => Promise<void>
 	}
 ): Promise<Uint8Array> {
 	const realm = presentationJobsRealm()
@@ -24,6 +25,8 @@ async function imageOf(
 	const [render] = await session.render([ref])
 
 	if (render === undefined) throw new Error("the slide did not render")
+
+	await options.registerFaces()
 
 	const image = session.image
 	const bytes = await slideImage(render, {
@@ -54,12 +57,11 @@ export const rasterJob: JobDefinition<"raster"> = {
 		if (slides.length === 0) return refused("notFound", "no slides to export")
 		if (!request.zip && slides.length !== 1) return refused("unsupported", "several images go in a zip")
 
-		if (realm.fonts !== undefined) await registerFaces(realm.fonts, (await session.faces?.()) ?? [])
-
 		const options = {
 			format: request.format,
 			widthPx: request.widthPx,
 			size: info.size,
+			registerFaces: faceRegistrar(session, realm.fonts),
 			...(request.quality === undefined ? {} : { quality: request.quality })
 		}
 		const contentType = request.zip ? "application/zip" : request.format === "jpeg" ? "image/jpeg" : "image/png"

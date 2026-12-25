@@ -1,6 +1,6 @@
 import { refused } from "../../../core/presentation/model"
 import { handoutsRtfHead, handoutsRtfSlide, handoutsRtfTail } from "../../../core/presentation/rtfExport"
-import { presentationJobsRealm, registerFaces, slideImage } from "../raster"
+import { faceRegistrar, presentationJobsRealm, slideImage } from "../raster"
 import type { JobDefinition } from "./registry"
 
 // Handouts as a word processor document (RTF): a table row per slide, its number, its picture (a JPEG) and its speaker
@@ -23,8 +23,8 @@ export const handoutsJob: JobDefinition<"handouts"> = {
 		const slides = info.slides.flatMap((slide, index) => (request.includeHidden || !slide.hidden ? [{ ref: slide.ref, index }] : []))
 
 		if (slides.length === 0) return refused("notFound", "no slides to export")
-		if (realm?.fonts !== undefined) await registerFaces(realm.fonts, (await session.faces?.()) ?? [])
 
+		const registerFaces = faceRegistrar(session, realm?.fonts)
 		const image = session.image
 		const read = async (part: string): Promise<Uint8Array | null> => (image === undefined ? null : ((await image(part))?.bytes ?? null))
 		const aspect = info.size.cx > 0 ? info.size.cy / info.size.cx : 0.5625
@@ -44,6 +44,8 @@ export const handoutsJob: JobDefinition<"handouts"> = {
 			const [render] = await session.render([slide.ref])
 
 			if (render === undefined) throw new Error("the slide did not render")
+
+			await registerFaces()
 
 			const picture = await slideImage(render, {
 				canvas,

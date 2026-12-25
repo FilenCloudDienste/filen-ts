@@ -87,7 +87,7 @@ export function declareEmbeddedFonts(session: EngineSession, fonts: FontManager,
 }
 
 // Loads every embedded style of the session's deck (an export draws text the session may not have laid out yet, and
-// its font list is taken before its pages): the faces that decode are registered, the rest refused as each was.
+// its first font list holds them all): the faces that decode are registered, the rest refused as each was.
 export async function loadEmbeddedFaces(session: EngineSession): Promise<void> {
 	const held = sessions.get(session)
 

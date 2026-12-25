@@ -22,14 +22,13 @@ import {
 	type NotesPageExport,
 	type SlideExport
 } from "../../../core/presentation/pages"
-import type { DocxFontFace } from "../../docx/protocol"
 import type { CallContext, CallSignal, EngineSession, JobsCapability } from "../engine"
 import { presentationTransferables, type PortLike } from "../protocol"
 import { convertCapability } from "./convert"
 import { mediaCapability } from "./media"
 import { odpParts } from "./open/odp"
 import { deckPassword } from "./password"
-import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts } from "./view"
+import { readImage, renderNodeFor, renderSlideFor, sessionFaces, viewParts, type SessionFaces } from "./view"
 import { holdSlide } from "./residency"
 import { slideShowTiming, type SlideShowTiming } from "../../../core/presentation/showVideo"
 import { playableTransition } from "../../../core/anim/presets/transitions/catalog"
@@ -304,8 +303,10 @@ async function slideTiming(context: CallContext, ref: SlideRef): Promise<SlideSh
 }
 
 // Faces as sent: their bytes copied (the session's font assets keep their own).
-async function facesOf(session: EngineSession): Promise<DocxFontFace[]> {
-	return (await sessionFaces(session)).map(face => (face.kind === "bytes" ? { ...face, bytes: face.bytes.slice() } : face))
+async function facesOf(session: EngineSession, from: number): Promise<SessionFaces> {
+	const { faces, next } = await sessionFaces(session, from)
+
+	return { faces: faces.map(face => (face.kind === "bytes" ? { ...face, bytes: face.bytes.slice() } : face)), next }
 }
 
 // The key of the protection chosen for the export, else of the deck's own password (undefined without one). A password
@@ -421,7 +422,7 @@ async function answer(context: CallContext, method: JobPortMethod, args: readonl
 		case "deckInfo":
 			return deckInfo(session)
 		case "faces":
-			return facesOf(session)
+			return facesOf(session, typeof args[0] === "number" ? args[0] : 0)
 		case "pdfSecurity":
 			return pdfSecurity(session, protectionArg(args[0]))
 		case "slideTiming":

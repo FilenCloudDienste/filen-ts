@@ -3,9 +3,10 @@ import { ARCHIVAL_PDFA, type PdfBlobLike, type PdfDecodedImage } from "../../../
 import { refused, type SlideRef } from "../../../core/presentation/model"
 import { handoutPage, pageCount, type HandoutsPerPage, type SlideExport } from "../../../core/presentation/pages"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
+import type { DocxFontFace } from "../../docx/protocol"
 import type { SlideLayer } from "../../../core/presentation/output"
 import { PresentationPdf, type PresentationPdfEffects, type PresentationPdfReport } from "../pdf"
-import { presentationJobsRealm, registerFaces, type JobsRealm } from "../raster"
+import { faceRegistrar, presentationJobsRealm, type JobsRealm } from "../raster"
 import type { RealmCanvas } from "../services"
 import { DecodedPictures, rasterizeLayerEffects } from "../thumbs"
 import type { JobDefinition, JobSession } from "./registry"
@@ -127,10 +128,9 @@ export const pdfJob: JobDefinition<"pdf"> = {
 		if ((request.protect || request.protection !== undefined) && securityKey === undefined)
 			return refused("passwordUnsupported", "the deck has no password to protect the PDF with")
 
-		const faces = (await session.faces?.()) ?? []
-
-		if (realm.fonts !== undefined) await registerFaces(realm.fonts, faces)
-
+		// Grown as pages are read: the PDF names a text's faces when it draws it.
+		const faces: DocxFontFace[] = []
+		const registerFaces = faceRegistrar(session, realm.fonts, faces)
 		const image = session.image
 		const canvas = realm.canvas
 		const pictures = canvas === undefined ? undefined : new DecodedPictures()
@@ -183,12 +183,20 @@ export const pdfJob: JobDefinition<"pdf"> = {
 				if (geometry !== undefined) {
 					const master = (await session.handoutMaster?.(page + 1)) ?? undefined
 
+					await registerFaces()
 					await pdf.handoutPage(geometry, renders, master)
 				} else if (request.layout === "notes" && session.notesPage !== undefined) {
 					const slide = renders[0]
 
-					if (slide !== undefined) await pdf.notesPage(await session.notesPage(slide.render.ref), slide)
+					if (slide !== undefined) {
+						const notes = await session.notesPage(slide.render.ref)
+
+						await registerFaces()
+						await pdf.notesPage(notes, slide)
+					}
 				} else {
+					await registerFaces()
+
 					for (const slide of renders) await pdf.slidePage(slide)
 				}
 

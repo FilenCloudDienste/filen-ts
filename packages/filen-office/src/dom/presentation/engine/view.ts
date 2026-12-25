@@ -777,20 +777,33 @@ function editorPrompts(session: EngineSession): PlaceholderPrompts | undefined {
 	return session.deck.gate.length === 0 ? prompts : undefined
 }
 
-export async function sessionFaces(session: EngineSession): Promise<DocxFontFace[]> {
+// The faces registered from index `from` on, and the index to ask from next: an export asks again after each slide it
+// has rendered, as a slide laid out for the first time can register more.
+export interface SessionFaces {
+	readonly faces: readonly DocxFontFace[]
+	readonly next: number
+}
+
+export async function sessionFaces(session: EngineSession, from = 0): Promise<SessionFaces> {
 	const text = stateOf(session).text
 
-	if (text === undefined) return []
+	if (text === undefined) return { faces: [], next: from }
 
-	// An export takes the font list before it lays out its pages: the deck's embedded faces are loaded first.
-	await loadEmbeddedFaces(session)
+	if (from === 0) {
+		// The first list holds every face the deck embeds, loaded now.
+		await loadEmbeddedFaces(session)
 
-	// Faces refused here may be on slides no render reached: logged now, or never.
-	text.logged = logEmbeddedFontFailures(text.fonts.failures(), text.logged)
+		// Faces refused here may be on slides no render reached: logged now, or never.
+		text.logged = logEmbeddedFontFailures(text.fonts.failures(), text.logged)
+	}
 
 	const faces: DocxFontFace[] = []
+	// Cut before any bytes are read: what another render registers meanwhile is in the next list. The index counts the
+	// embedded faces left out for want of their bytes too.
+	const registrations = text.fonts.registrations().slice(from)
+	const next = from + registrations.length
 
-	for (const registration of text.fonts.registrations()) {
+	for (const registration of registrations) {
 		const face = { family: registration.family, weight: registration.weight, italic: registration.italic }
 
 		if (registration.source === "asset")
@@ -803,7 +816,7 @@ export async function sessionFaces(session: EngineSession): Promise<DocxFontFace
 		}
 	}
 
-	return faces
+	return { faces, next }
 }
 
 export async function renderNodeFor(context: CallContext, ref: SlideRef, options?: RenderOptions): Promise<SlideRender> {

@@ -1,10 +1,10 @@
 import type { ByteSink } from "../../../core/opc/index"
 import type { Refused, SlideRef } from "../../../core/presentation/model"
 import type { CallSignal } from "../engine"
+import type { SessionFaces } from "../engine/view"
 import type { ConversionReport, PortLike, PresentationSessionApi } from "../protocol"
 import type { PdfProtection, PdfSecurityKey } from "../../../core/pdfwrite/crypto"
 import type { HandoutMasterExport, JobDeckInfo, NotesPageExport, SlideExport } from "../../../core/presentation/pages"
-import type { DocxFontFace } from "../../docx/protocol"
 import type { DocxPdfExportReport } from "../../docx/pdfClient"
 import { convertJob } from "./convert"
 import { pdfJob } from "./pdf"
@@ -79,7 +79,8 @@ export interface JobSessionExports {
 	notesPage?(slide: SlideRef): Promise<NotesPageExport>
 	handoutMaster?(pageNumber: number): Promise<HandoutMasterExport | null>
 	image?(part: string): ReturnType<PresentationSessionApi["image"]>
-	faces?(): Promise<readonly DocxFontFace[]>
+	// The faces text was laid out in so far, from an index on (all without one), and the index to ask from next.
+	faces?(from?: number): Promise<SessionFaces>
 	// The key of `protection`, else of the deck's own password (undefined without one).
 	pdfSecurity?(protection?: PdfProtection): Promise<PdfSecurityKey | undefined>
 	// What a slide plays in an exported show.

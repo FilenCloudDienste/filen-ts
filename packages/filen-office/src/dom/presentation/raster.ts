@@ -5,6 +5,7 @@ import type { PdfDeflate, PdfImageDecoder } from "../../core/pdfwrite/index"
 import type { PdfFontAssets } from "../../core/pdfwrite/fonts/index"
 import type { SlideRender } from "../../core/presentation/output"
 import type { DocxFontFace } from "../docx/protocol"
+import type { JobSession } from "./jobs/registry"
 import type { RasterCanvas, RealmCanvas } from "./services"
 import { decodeSlidePictures, paintSlideCanvas } from "./thumbs"
 
@@ -62,18 +63,33 @@ export function presentationJobsRealm(): JobsRealm | undefined {
 	return jobsRealm
 }
 
-// Registers the session's faces with `host` (once per alias, weight and style), so the canvas draws the faces the
-// text was laid out in.
-export async function registerFaces(host: FontHost, faces: readonly DocxFontFace[], done: Set<string> = new Set()): Promise<void> {
-	for (const face of faces) {
-		const key = `${face.face.family}|${String(face.face.weight)}|${face.face.italic ? 1 : 0}`
+// Registers the faces the session laid text out in with `host` (once per alias, weight and style), so the canvas draws
+// them, and adds them to `into`. The function returned takes those new since its last call: called after a slide is
+// rendered (which can lay text out in further faces) and before it is painted.
+export function faceRegistrar(session: Pick<JobSession, "faces">, host: FontHost | undefined, into?: DocxFontFace[]): () => Promise<void> {
+	const done = new Set<string>()
+	let from = 0
 
-		if (done.has(key)) continue
+	return async () => {
+		if (host === undefined && into === undefined) return
 
-		done.add(key)
+		const added = await session.faces?.(from)
 
-		if (face.kind === "bytes") await host.addBytes(face.face, face.bytes)
-		else await host.addLocal(face.face, face.name)
+		if (added === undefined) return
+
+		from = added.next
+
+		for (const face of added.faces) {
+			const key = `${face.face.family}|${String(face.face.weight)}|${face.face.italic ? 1 : 0}`
+
+			if (done.has(key)) continue
+
+			done.add(key)
+			into?.push(face)
+
+			if (face.kind === "bytes") await host?.addBytes(face.face, face.bytes)
+			else await host?.addLocal(face.face, face.name)
+		}
 	}
 }
 

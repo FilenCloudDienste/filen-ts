@@ -215,6 +215,21 @@ function recordingRealm(): { readonly canvas: RealmCanvas; readonly made: Record
 	return { canvas, made }
 }
 
+// The shape fills of a deck's first slide that cast a shadow on a canvas: its colour and x offset, where the shape is
+// drawn (px from the left) and whether it is mirrored.
+async function canvasCasts(bytes: Uint8Array): Promise<{ color: string; dx: number; at: number; mirrored: boolean }[]> {
+	const context = await openDeck(bytes)
+	const { render } = await exportSlide(context, context.session.deck.slides[0] ?? (0 as never))
+	const ctx = new RecordingCanvas(960, 540)
+
+	paintSlideCanvas(ctx as never, render, 1, { image: () => undefined })
+
+	return ctx
+		.ops("fill")
+		.filter(call => call.fill === "#4472c4ff" && call.shadow[0] !== "rgba(0, 0, 0, 0)")
+		.map(call => ({ color: call.shadow[0], dx: call.shadow[2], at: call.transform[4] ?? 0, mirrored: (call.transform[3] ?? 1) < 0 }))
+}
+
 async function imagesOn(bytes: Uint8Array, page: number): Promise<number> {
 	const operators = await (await (await openPdf(bytes)).getPage(page)).getOperatorList()
 
@@ -318,6 +333,40 @@ describe("presentation PDF shape effects", () => {
 
 		expect(glow).toBeGreaterThanOrEqual(0)
 		expect(shadow).toBeGreaterThan(glow)
+	})
+
+	it("casts the glow under the drawing's own shadow on the canvas too", async () => {
+		const casts = await canvasCasts(deck(GLOW + SHADOW))
+		const [glow, own] = casts
+
+		expect(casts).toHaveLength(2)
+		// The glow from a copy far off to the left, its shadow offset back by as much; then the shape under its own shadow.
+		expect(glow?.color).toBe("#ffc000ff")
+		expect(glow?.at).toBeLessThan(-1000)
+		expect((glow?.at ?? 0) + (glow?.dx ?? 0)).toBeCloseTo(own?.at ?? Number.NaN, 6)
+		expect(own?.color).toBe("#00000066")
+	})
+
+	it("mirrors a reflected shape with its own shadow on the canvas, as on screen", async () => {
+		const reflection = '<a:reflection stA="50000" endA="0" endPos="60000" dist="0" dir="5400000" sy="-100000"/>'
+		const casts = await canvasCasts(deck(SHADOW + reflection))
+
+		expect(casts.map(cast => [cast.color, cast.mirrored])).toEqual([
+			["#00000066", true],
+			["#00000066", false]
+		])
+	})
+
+	it("casts a group's glow from a member that has a shadow of its own on the canvas", async () => {
+		const member = shape(SHADOW)
+		const casts = await canvasCasts(
+			buildPptx({ sldSz: '<p:sldSz cx="9144000" cy="5143500"/>', slides: [{ shapes: grpSp(10, GLOW, member) }] })
+		)
+		const glow = casts.findIndex(cast => cast.color === "#ffc000ff")
+
+		expect(glow).toBeGreaterThanOrEqual(0)
+		expect(casts[glow]?.at).toBeLessThan(-1000)
+		expect(casts.slice(glow + 1).some(cast => cast.color === "#00000066" && cast.at > 0)).toBe(true)
 	})
 
 	it("draws nothing and counts nothing for effects wholly off the slide", { timeout: 60_000 }, async () => {

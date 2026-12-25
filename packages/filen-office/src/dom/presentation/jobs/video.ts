@@ -4,7 +4,7 @@ import type { ByteSink } from "../../../core/opc/index"
 import { GIF_TRAILER, gifFrame, gifHeader } from "../../../core/presentation/gif"
 import { refused, type SlideRef } from "../../../core/presentation/model"
 import { DEFAULT_SLIDE_MS, MAX_SHOW_MS, MAX_SLIDE_MS, slideFrames, type ShowFrame } from "../../../core/presentation/showVideo"
-import { paintSlideOnto, presentationJobsRealm, registerFaces, type VideoWriter } from "../raster"
+import { faceRegistrar, paintSlideOnto, presentationJobsRealm, type VideoWriter } from "../raster"
 import type { RasterCanvas, RasterImage } from "../services"
 import type { JobContext, JobDefinition } from "./registry"
 
@@ -267,8 +267,7 @@ export const videoJob: JobDefinition<"video"> = {
 		if (first === undefined || second === undefined || composite === undefined || ctx === null)
 			return refused("unsupported", "video job: no canvas of that size")
 
-		if (realm?.fonts !== undefined) await registerFaces(realm.fonts, (await session.faces?.()) ?? [])
-
+		const registerFaces = faceRegistrar(session, realm?.fonts)
 		let bytes = 0
 		const counting: ByteSink = {
 			write: chunk => {
@@ -312,6 +311,9 @@ export const videoJob: JobDefinition<"video"> = {
 				const [render] = await session.render([ref])
 
 				if (render === undefined) throw new Error("the slide did not render")
+
+				await registerFaces()
+
 				if (!(await paintSlideOnto(render, { canvas: incoming, width, height }, { canvas: canvases, size: info.size, read })))
 					throw new Error("the slide could not be drawn")
 
