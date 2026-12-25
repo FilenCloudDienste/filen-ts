@@ -13,7 +13,7 @@ import {
 } from "@filen/office/react/presentation"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { mediaStreams, preparingProgress, showMediaLabels } from "@/features/presentation/hooks/useMediaInsert"
+import { mediaPreparation, mediaStreams, showMediaLabels } from "@/features/presentation/hooks/useMediaInsert"
 
 // Video and audio on the slide in view, in the viewer and the editor: a play control over each medium (the medium
 // itself mounts only once played, over its poster), through the same player the show uses
@@ -37,7 +37,7 @@ function MediaFrame({
 	media,
 	session,
 	actions,
-	progress,
+	preparation,
 	name,
 	scale,
 	controlsHost
@@ -46,7 +46,7 @@ function MediaFrame({
 	media: SlideMediaInfo
 	session: PresentationSessionApi
 	actions: PresentationActionActivator | undefined
-	progress: number | undefined
+	preparation: ReturnType<typeof mediaPreparation>
 	name: string
 	scale: number
 	controlsHost: HTMLElement | null | undefined
@@ -54,7 +54,8 @@ function MediaFrame({
 	const { t } = useTranslation("preview")
 	const boxRef = useRef<HTMLDivElement | null>(null)
 	const handleRef = useRef<ShowMediaHandle | null>(null)
-	const [status, setStatus] = useState<ShowMediaStatus>(media.part === undefined ? "linked" : "idle")
+	// stopped: the preparation ended without the medium; the control stays, a play asks for it again.
+	const [status, setStatus] = useState<ShowMediaStatus | "stopped">(media.part === undefined ? "linked" : "idle")
 	const mountHere = (box: HTMLDivElement): ShowMediaHandle =>
 		showMediaMount(mediaStreams(actions, layer.shape), {
 			// The chip beside the play control tells the preparation.
@@ -73,10 +74,12 @@ function MediaFrame({
 		[]
 	)
 
+	if (status === "preparing" && preparation === "stopped") setStatus("stopped")
+
 	// A preparation that finished: the play the user asked for goes on.
 	useEffect(() => {
-		if (progress === 1 && status === "preparing") handleRef.current?.command({ command: "play" })
-	}, [progress, status])
+		if (preparation === 1 && status === "preparing") handleRef.current?.command({ command: "play" })
+	}, [preparation, status])
 
 	const toggle = (): void => {
 		const box = boxRef.current
@@ -90,10 +93,12 @@ function MediaFrame({
 	const label = playing ? t("previewPptxMediaPauseNamed", { name }) : t("previewPptxMediaPlayNamed", { name })
 	const chip =
 		status === "preparing"
-			? progress === undefined || progress >= 1
+			? typeof preparation !== "number" || preparation >= 1
 				? t("previewPptxMediaPreparingStart")
-				: t("previewPptxMediaPreparing", { percent: Math.floor(progress * 100) })
-			: undefined
+				: t("previewPptxMediaPreparing", { percent: Math.floor(preparation * 100) })
+			: status === "stopped"
+				? t("previewPptxMediaUnavailable")
+				: undefined
 
 	return (
 		<div
@@ -246,7 +251,7 @@ export function PresentationMediaFrames({
 					media={medium}
 					session={session}
 					actions={actions}
-					progress={preparingProgress(notices, medium.part)}
+					preparation={mediaPreparation(notices, medium.part)}
 					scale={scale}
 					controlsHost={controlsHost}
 					name={layer.alt ?? t(medium.kind === "audio" ? "previewPptxInsertAudio" : "previewPptxInsertVideo")}

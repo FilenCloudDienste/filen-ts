@@ -256,6 +256,226 @@ describe("media timing in the show", () => {
 	})
 })
 
+// The element's own loop, as the engines run it: past the end the position is back at 0, with no pause and no ended.
+function wrap(media: FakeMedia, seconds = 0.005): void {
+	media.currentTime = seconds
+}
+
+describe("media timing in the show: a loop at the medium's own end", () => {
+	it("leaves the end to the element's loop, bringing each pass to the trimmed start", async () => {
+		const h = harness({ trim: { startMs: 500, endMs: 0 } }, 2, true)
+
+		await h.media.play()
+
+		// Frames at the very end: seeking there itself would race the engine's end of playback.
+		for (const seconds of [1.99, 1.9999, 2]) {
+			h.media.currentTime = seconds
+			h.frames.step(h.media)
+			h.media.currentTime = Math.min(h.media.currentTime, 2)
+		}
+
+		expect(h.media.currentTime).toBe(2)
+		expect(h.media.paused).toBe(false)
+
+		wrap(h.media)
+		h.driver.tick()
+
+		expect(h.media.currentTime).toBe(0.5)
+		expect(h.ended()).toBe(0)
+		expect(h.frames.waiting).toBe(1)
+	})
+
+	it("leaves an end trimmed by next to nothing to the element's loop too, firing no bookmark in the trimmed part", async () => {
+		const h = harness({ trim: { startMs: 500, endMs: 50 }, bookmarks: [{ name: "trimmed", timeMs: 1980 }] }, 2, true)
+
+		await h.media.play()
+
+		for (const seconds of [1.96, 1.99, 2]) {
+			h.media.currentTime = seconds
+			h.driver.tick()
+			expect(h.media.currentTime).toBe(seconds)
+		}
+
+		wrap(h.media)
+		h.driver.tick()
+
+		expect(h.media.currentTime).toBe(0.5)
+		expect(h.media.paused).toBe(false)
+		expect(h.fired).toEqual([])
+	})
+
+	it.each(["the frame", "the element's seeked"])(
+		"fires the bookmarks on both sides of the wrap once when %s sees it first",
+		async first => {
+			const h = harness(
+				{
+					bookmarks: [
+						{ name: "early", timeMs: 3 },
+						{ name: "middle", timeMs: 1000 },
+						{ name: "late", timeMs: 1995 }
+					]
+				},
+				2,
+				true
+			)
+
+			await h.media.play()
+			h.media.currentTime = 1
+			h.driver.tick()
+			h.media.currentTime = 1.99
+			h.driver.tick()
+			h.fired.length = 0
+
+			wrap(h.media)
+
+			if (first === "the frame") {
+				h.driver.tick()
+				h.media.currentTime = 0.02
+				h.media.emit("seeked")
+			} else {
+				h.media.emit("seeked")
+				h.media.currentTime = 0.02
+				h.driver.tick()
+			}
+
+			h.driver.tick()
+
+			expect(h.fired.map(entry => entry.name)).toEqual(["late", "early"])
+		}
+	)
+
+	it("fires no bookmark at the end for a seek back to the start", async () => {
+		const h = harness({ bookmarks: [{ name: "late", timeMs: 1995 }] }, 2, true)
+
+		await h.media.play()
+		h.media.currentTime = 1.99
+		h.driver.tick()
+		h.driver.seeking()
+		h.media.seek(0)
+		h.driver.tick()
+
+		// On the native bar while paused.
+		h.media.currentTime = 1.99
+		h.driver.tick()
+		h.media.pause()
+		h.media.seek(0)
+
+		expect(h.fired).toEqual([])
+	})
+
+	it("ends a loop whose trim leaves nothing to play instead of seeking on every frame", async () => {
+		const h = harness({ trim: { startMs: 5000, endMs: 0 } }, 2, true)
+
+		await h.media.play()
+
+		for (let k = 0; k < 10; k++) h.frames.step(h.media)
+
+		expect(h.media.paused).toBe(true)
+		expect(h.ended()).toBe(1)
+	})
+})
+
+describe("media timing in the show: the user's volume over a fade", () => {
+	const FADE = { fade: { inMs: 1000, outMs: 1000 } }
+
+	it("keeps a volume set on the element between the fades and fades out from it", async () => {
+		const h = harness(FADE)
+
+		await h.media.play()
+		h.media.currentTime = 5
+		h.frames.step(h.media)
+		h.media.volume = 0.4
+
+		for (let k = 0; k < 5; k++) h.frames.step(h.media)
+
+		expect(h.media.volume).toBeCloseTo(0.4, 5)
+
+		h.media.currentTime = 9.5
+		h.driver.tick()
+
+		expect(h.media.volume).toBeCloseTo(0.2, 5)
+	})
+
+	it("scales a volume set during a fade by the gain it was heard at", async () => {
+		const h = harness(FADE)
+
+		await h.media.play()
+		h.media.currentTime = 0.5
+		h.driver.tick()
+		expect(h.media.volume).toBeCloseTo(0.4, 5)
+
+		h.media.volume = 0.2
+		h.media.currentTime = 5
+		h.driver.tick()
+
+		expect(h.media.volume).toBeCloseTo(0.4, 5)
+	})
+
+	it("takes a volume set in silence as it is", async () => {
+		const h = harness(FADE)
+
+		// Not played yet: the fade in starts from nothing.
+		expect(h.media.volume).toBe(0)
+		h.media.volume = 0.3
+		await h.media.play()
+		h.media.currentTime = 5
+		h.driver.tick()
+
+		expect(h.media.volume).toBeCloseTo(0.3, 5)
+	})
+
+	it("steps the volume under the fade, not the faded one", async () => {
+		const h = harness(FADE)
+
+		await h.media.play()
+		h.media.currentTime = 0.5
+		h.driver.tick()
+		h.driver.volumeBy(-0.4)
+		expect(h.media.volume).toBeCloseTo(0.2, 5)
+
+		h.media.currentTime = 5
+		h.driver.tick()
+		expect(h.media.volume).toBeCloseTo(0.4, 5)
+	})
+
+	it("steps the element's volume without a fade", () => {
+		const h = harness({ bookmarks: [{ name: "a", timeMs: 100 }] })
+
+		h.media.volume = 0.6
+		h.driver.volumeBy(0.1)
+		expect(h.media.volume).toBeCloseTo(0.7, 5)
+	})
+
+	it("reads no user change where the element ignores volume writes", async () => {
+		const media = new FakeMedia(10)
+		let writes: number[] = []
+
+		// iOS: always 1, whatever is written.
+		Object.defineProperty(media, "volume", { get: () => 1, set: (value: number) => writes.push(value) })
+
+		const driver = new MediaTimingDriver(
+			media,
+			FADE,
+			{ bookmark: () => undefined, ended: () => undefined },
+			{
+				loop: false,
+				volume: 0.8,
+				frames: new Frames()
+			}
+		)
+
+		await media.play()
+		media.currentTime = 5
+		driver.tick()
+		writes = []
+		media.currentTime = 9.5
+		driver.tick()
+
+		expect(writes).toHaveLength(1)
+		expect(writes[0]).toBeCloseTo(0.4, 5)
+	})
+})
+
 describe("the lengths the player learnt", () => {
 	it("keeps each medium's length per session in whole milliseconds, ignoring an unknown one", () => {
 		const session = {}

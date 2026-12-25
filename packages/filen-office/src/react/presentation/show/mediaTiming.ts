@@ -3,10 +3,12 @@ import { BookmarkCursor, fadeGain, playWindow, type MediaTiming, type PlayWindow
 
 // A medium's trim, fade and bookmarks applied to its <video>/<audio> while it plays (core/anim/media.ts holds the
 // rules): playback starts at the trimmed start and stops (or loops back) at the trimmed end, the volume follows the
-// fade, and each bookmark reached fires its trigger. The element is sampled once per animation frame while it plays
-// and never otherwise; a frame costs a few comparisons (the bookmark cursor walks only what was passed), so a
-// bookmark fires within the frame its time is reached. A hidden page runs no frames while its media play on: there the
-// element's timeupdate (a few a second) does the frame's work instead, a step behind at most.
+// fade, and each bookmark reached fires its trigger. A loop at the medium's own end is the element's (its loop
+// attribute): a seek made there races the engine's end of playback, and WebKit then ends the element where it went. The
+// element is sampled once per animation frame while it plays and never otherwise; a frame costs a few comparisons (the
+// bookmark cursor walks only what was passed), so a bookmark fires within the frame its time is reached. A hidden page
+// runs no frames while its media play on: there the element's timeupdate (a few a second) does the frame's work instead,
+// a step behind at most.
 
 export interface MediaTimingHooks {
 	// A bookmark reached while playing (its name).
@@ -65,6 +67,18 @@ export interface TimedMedia extends PausableMedia {
 
 // A position within a millisecond of the window's start or end counts as there (float seconds round-trip).
 const END_SLACK_MS = 1
+// An end trimmed by no more than this is the medium's own end to a loop: a seek this close to it races the engine's end of
+// playback all the same.
+const LOOP_TAIL_MS = 100
+// How far from the medium's end the last sample, and from its start the next one, may be for a jump back to be the
+// element's loop (a hidden page samples a few times a second).
+const WRAP_MS = 500
+// A seek landing this little after the last sample is one the samples already followed.
+const FOLLOWED_MS = 100
+// Below this gain the volume heard says nothing of the volume under the fade.
+const MIN_GAIN = 0.1
+// Element volumes this close are the same.
+const VOLUME_SLACK = 0.001
 
 export class MediaTimingDriver {
 	private readonly element: TimedMedia
@@ -72,8 +86,12 @@ export class MediaTimingDriver {
 	private readonly hooks: MediaTimingHooks
 	private readonly frames: FrameSource
 	private readonly loop: boolean
-	// The volume the file asks for (p:cMediaNode vol, 0..1), which the fade scales.
-	private readonly volume: number
+	// The volume the fade scales (0..1): the file's (p:cMediaNode vol), until the user sets another.
+	private volume: number
+	// The gain last applied, and what the element's volume read then: another reading is the user's. Read back, as an
+	// element may ignore the write (iOS).
+	private gain = 1
+	private heard: number
 	private readonly cursor: BookmarkCursor
 	private window: PlayWindow
 	private frame = -1
@@ -82,6 +100,8 @@ export class MediaTimingDriver {
 	private framesAtUpdate = 0
 	// The medium position the last frame saw (ms); bookmarks between it and the next are crossed.
 	private lastMs = -1
+	// A seek asked for outside the driver is in flight: a jump back is that seek, not the element's loop.
+	private sought = false
 	private disposed = false
 	private readonly listeners: (readonly [string, () => void])[] = []
 	private readonly fire = (name: string): void => {
@@ -99,7 +119,8 @@ export class MediaTimingDriver {
 		this.hooks = hooks
 		this.frames = options.frames ?? PAGE_FRAMES
 		this.loop = options.loop
-		this.volume = Math.max(0, Math.min(1, options.volume))
+		this.volume = clampVolume(options.volume)
+		this.heard = element.volume
 		this.cursor = new BookmarkCursor(timing.bookmarks)
 		this.window = playWindow(timing, element.duration * 1000)
 
@@ -110,8 +131,11 @@ export class MediaTimingDriver {
 			this.resumed()
 		})
 		this.listen("seeked", () => {
-			this.lastMs = this.element.currentTime * 1000
-			this.cursor.seek(this.lastMs)
+			const ms = this.element.currentTime * 1000
+
+			if (ms < this.lastMs || ms > this.lastMs + FOLLOWED_MS) this.jumped(ms)
+
+			this.sought = false
 		})
 		this.listen("pause", () => {
 			this.stop()
@@ -135,6 +159,18 @@ export class MediaTimingDriver {
 	// The trimmed part to play.
 	get playWindow(): PlayWindow {
 		return this.window
+	}
+
+	// The element is about to be sought by someone else.
+	seeking(): void {
+		this.sought = true
+	}
+
+	// Steps the volume under the fade.
+	volumeBy(by: number): void {
+		this.takeVolume()
+		this.volume = clampVolume(this.volume + by)
+		this.setVolume(this.volume * this.gain)
 	}
 
 	// Playing starts, or goes on after a pause held for a seek was dropped (no play event: it never stopped).
@@ -166,21 +202,23 @@ export class MediaTimingDriver {
 		const window = this.window
 		let ms = element.currentTime * 1000
 
-		// Before the trimmed start (a seek on the native bar, a play from 0): to the start.
+		if (ms < this.lastMs) this.jumped(ms)
+
+		// Before the trimmed start (a seek on the native bar, a play from 0, the element's loop): to the start.
 		if (ms < window.startMs - END_SLACK_MS) {
 			element.currentTime = window.startMs / 1000
 			ms = window.startMs
-			this.lastMs = ms
 			this.cursor.seek(ms)
 		}
 
-		if (ms < this.lastMs) this.cursor.seek(ms)
-
-		this.cursor.advance(ms, this.fire)
+		this.cursor.advance(Math.min(ms, window.endMs), this.fire)
 		this.lastMs = ms
 
-		if (ms >= window.endMs - END_SLACK_MS) {
-			if (this.loop) {
+		// At its own end a looping medium is left to the element's loop. A window with nothing in it does not loop.
+		const loops = this.loop && window.endMs - window.startMs > END_SLACK_MS
+
+		if (ms >= window.endMs - END_SLACK_MS && !(loops && (this.timing.trim?.endMs ?? 0) <= LOOP_TAIL_MS)) {
+			if (loops) {
 				element.currentTime = window.startMs / 1000
 				this.lastMs = window.startMs
 				this.cursor.seek(window.startMs)
@@ -201,6 +239,20 @@ export class MediaTimingDriver {
 		return true
 	}
 
+	// The position is not where playing on from the last sample would have it: the element's loop (the bookmarks up to
+	// the end were still to come, and those from the start are next) or a seek (none it skipped fires).
+	private jumped(ms: number): void {
+		const { startMs, endMs } = this.window
+		const near = Math.min(WRAP_MS, (endMs - startMs) / 2)
+
+		if (this.loop && !this.sought && !this.element.paused && ms <= near && this.lastMs >= endMs - near) {
+			this.cursor.advance(endMs, this.fire)
+			this.lastMs = startMs
+		} else this.lastMs = ms
+
+		this.cursor.seek(this.lastMs)
+	}
+
 	private listen(type: string, listener: () => void): void {
 		this.element.addEventListener(type, listener)
 		this.listeners.push([type, listener])
@@ -209,6 +261,8 @@ export class MediaTimingDriver {
 	// Playing starts: from the trimmed start when before it, with the bookmarks after the position still to come.
 	private enter(): void {
 		const ms = this.element.currentTime * 1000
+
+		this.sought = false
 
 		if (ms < this.window.startMs - END_SLACK_MS || ms >= this.window.endMs - END_SLACK_MS) {
 			this.element.currentTime = this.window.startMs / 1000
@@ -241,8 +295,30 @@ export class MediaTimingDriver {
 	private applyGain(ms: number): void {
 		if (this.timing.fade === undefined) return
 
-		const volume = this.volume * fadeGain(this.timing, this.window, ms)
-
-		if (Math.abs(this.element.volume - volume) > 0.001) this.element.volume = volume
+		this.takeVolume()
+		this.gain = fadeGain(this.timing, this.window, ms)
+		this.setVolume(this.volume * this.gain)
 	}
+
+	private setVolume(volume: number): void {
+		if (Math.abs(this.element.volume - volume) <= VOLUME_SLACK) return
+
+		this.element.volume = volume
+		this.heard = this.element.volume
+	}
+
+	// A volume the driver did not set (the native bar's slider) is the user's: what the fade scales from now on. Compared
+	// here, not on volumechange, which comes after the next frame may have written over it.
+	private takeVolume(): void {
+		const volume = this.element.volume
+
+		if (Math.abs(volume - this.heard) <= VOLUME_SLACK) return
+
+		this.volume = this.gain < MIN_GAIN ? volume : clampVolume(volume / this.gain)
+		this.heard = volume
+	}
+}
+
+function clampVolume(volume: number): number {
+	return Math.max(0, Math.min(1, volume))
 }

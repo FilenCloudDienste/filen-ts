@@ -8,9 +8,10 @@ import type { ShowMediaControl, ShowMediaEvents, ShowMediaHandle, ShowMediaMount
 // A medium on a slide as a native <video>/<audio> over its layer, for the show and the editor's canvas alike. The
 // layer's bitmap beneath is the poster: the element is transparent until it has a frame, and nothing is fetched until
 // the medium is first played (the stream URL is asked for then, and released with the element). Native controls show
-// while the pointer is over the box. A format the element cannot play goes through the page's remux fallback when it
-// has one (the web's MediaSource path, fed by the same range port), else the box says so. Linked media are never
-// fetched: an http(s) target is offered as a link the page opens through its link policy.
+// while the pointer is over the box, for a sound only on a box with room for them. A format the element cannot play
+// goes through the page's remux fallback when it has one (the web's MediaSource path, fed by the same range port), else
+// the box says so. Linked media are never fetched: an http(s) target is offered as a link the page opens through its
+// link policy.
 
 // The sampled command, and the toggle a togglePause call (PowerPoint's click trigger on a medium) gives.
 export type MediaCommand = NonNullable<LayerState["media"]> | { readonly command: "toggle"; readonly atMs?: number }
@@ -29,8 +30,9 @@ export interface ShowMediaStreams {
 	// Opens a linked medium's web address (the page's link policy decides; never fetched here).
 	openLink?(href: string): void
 	// Calls `listener` with a deflated medium's preparation progress (0..1, the worker's "media" notices) until the
-	// returned unsubscribe; 1 when it can be played.
-	prepared?(media: SlideMediaInfo, listener: (progress: number) => void): () => void
+	// returned unsubscribe; 1 when it can be played. `stopped` is called when the preparation ended without the medium
+	// (a read failed, a damaged entry): asking for the stream again starts another.
+	prepared?(media: SlideMediaInfo, listener: (progress: number) => void, stopped?: () => void): () => void
 }
 
 export interface MediaRemux {
@@ -61,6 +63,12 @@ export interface ShowMediaOptions {
 const WEB_LINK = /^https?:\/\//iu
 // The height of a native media control bar at the element's bottom (every engine's is under it).
 const CONTROL_BAR_PX = 48
+// The least side of a sound's box that shows its bar on hover. Chromium's bar is 54 px high and has no play button under
+// 100 px of width, so on a smaller icon it would lie under the pointer and take the click that pauses the sound.
+const AUDIO_BAR_BOX_PX = 120
+// The least height of a video's box that shows its bar under the press that starts it. Chromium's panel takes presses on
+// the lowest 75 px or so of the picture, on a lower box its middle too: the press that should pause it would be lost.
+const VIDEO_BAR_BOX_PX = 180
 const BOOKMARK_SLACK_MS = 250
 const BOX_STYLE = "position:absolute;inset:0;width:100%;height:100%"
 const VIDEO_STYLE = `${BOX_STYLE};object-fit:contain;background:transparent`
@@ -98,9 +106,17 @@ function noteElement(document: Document, text: string): HTMLElement {
 	return note
 }
 
+// Whether a layer's box has room for its medium's bar under a pointer that presses it to play and pause.
+function fitsBar(layer: SlideLayer, kind: SlideMediaInfo["kind"]): boolean {
+	const { width, height } = layer.drawing
+
+	return kind === "video" ? height >= VIDEO_BAR_BOX_PX : width >= AUDIO_BAR_BOX_PX && height >= AUDIO_BAR_BOX_PX
+}
+
 // One mounted medium.
 class MountedMedia implements ShowMediaHandle {
 	private readonly box: HTMLElement
+	private readonly layer: SlideLayer
 	private readonly media: SlideMediaInfo
 	private readonly session: PresentationSessionApi | undefined
 	private readonly events: ShowMediaEvents
@@ -126,6 +142,11 @@ class MountedMedia implements ShowMediaHandle {
 	// Play Full Screen (a video's fullScrn, the show only), and whether the element is over the slide now.
 	private readonly fullScreen: boolean
 	private filling = false
+	// The pointer is over a box that shows the controls on hover, from before the element is there: its first play is a
+	// press on the box.
+	private hovered = false
+	// Whether the element played on at the press a click may follow.
+	private pressed: boolean | undefined
 
 	constructor(
 		box: HTMLElement,
@@ -137,6 +158,7 @@ class MountedMedia implements ShowMediaHandle {
 		options: ShowMediaOptions
 	) {
 		this.box = box
+		this.layer = layer
 		this.media = media
 		this.session = session
 		this.events = events
@@ -159,7 +181,26 @@ class MountedMedia implements ShowMediaHandle {
 				: undefined
 
 		if (media.part === undefined) this.linked()
-		else this.shown(false)
+		else {
+			this.shown(false)
+
+			if (show && (media.kind === "video" || fitsBar(layer, media.kind))) {
+				box.addEventListener("pointerenter", () => {
+					this.hover(true)
+				})
+				box.addEventListener("pointerleave", () => {
+					this.hover(false)
+				})
+			}
+		}
+	}
+
+	private hover(on: boolean): void {
+		this.hovered = on
+
+		// Over the slide (Play Full Screen) the element's own hover decides: WebKit may report the box's leave after the
+		// element's enter.
+		if (this.element !== undefined && !this.filling) this.element.controls = on
 	}
 
 	// Whether the medium shows (Hide While Not Playing; otherwise always).
@@ -186,6 +227,9 @@ class MountedMedia implements ShowMediaHandle {
 		this.filling = on
 		element.style.cssText = on ? FULL_STYLE : VIDEO_STYLE
 		host.append(element)
+
+		// Back in its box, the box's hover decides again.
+		if (!on) element.controls = this.hovered
 	}
 
 	command(command: MediaCommand): void {
@@ -235,7 +279,8 @@ class MountedMedia implements ShowMediaHandle {
 				element.muted = !element.muted
 				return
 			case "volumeBy":
-				element.volume = Math.max(0, Math.min(1, element.volume + control.by))
+				if (this.timing !== undefined) this.timing.volumeBy(control.by)
+				else element.volume = Math.max(0, Math.min(1, element.volume + control.by))
 				return
 			case "seekBy":
 				this.seekTo(element.currentTime * 1000 + control.ms)
@@ -263,6 +308,8 @@ class MountedMedia implements ShowMediaHandle {
 		const window = this.timing?.playWindow
 		const endMs = window?.endMs ?? (Number.isFinite(element.duration) ? element.duration * 1000 : Number.POSITIVE_INFINITY)
 		const seconds = Math.max(window?.startMs ?? 0, Math.min(ms, endMs)) / 1000
+
+		this.timing?.seeking()
 
 		if (this.remux !== undefined) this.remux.seek(seconds)
 		else element.currentTime = seconds
@@ -399,7 +446,8 @@ class MountedMedia implements ShowMediaHandle {
 		element.addEventListener("loadedmetadata", () => {
 			if (this.media.part !== undefined) noteMediaDuration(session, this.media.part, element.duration)
 		})
-		element.controls = this.options.hoverControls === false
+		// Under the press that starts it only where the next press still pauses it; else once the pointer comes back.
+		element.controls = this.options.hoverControls === false || (this.hovered && fitsBar(this.layer, this.media.kind))
 
 		// The file's playback options (p:cMediaNode vol and mute, the media node's repeat).
 		const playback = this.media.playback
@@ -410,7 +458,9 @@ class MountedMedia implements ShowMediaHandle {
 		element.muted = playback?.mute === true
 		element.setAttribute("playsinline", "")
 
-		// A trim, fade or bookmarks: the driver loops within the trimmed part itself.
+		element.loop = playback?.loop === true
+
+		// A trim, fade or bookmarks: the driver keeps the loop within the trimmed part.
 		if (this.media.timing !== undefined)
 			this.timing = new MediaTimingDriver(
 				element,
@@ -428,25 +478,14 @@ class MountedMedia implements ShowMediaHandle {
 				{ loop: playback?.loop === true, volume }
 			)
 
-		element.loop = playback?.loop === true && this.timing === undefined
-
-		if (this.options.hoverControls !== false) {
-			this.box.addEventListener("pointerenter", () => {
+		// Over the slide (Play Full Screen) it is out of its box, so its own hover shows the bar.
+		if (this.fullScreen) {
+			element.addEventListener("pointerenter", () => {
 				element.controls = true
 			})
-			this.box.addEventListener("pointerleave", () => {
-				element.controls = false
+			element.addEventListener("pointerleave", () => {
+				if (this.filling) element.controls = false
 			})
-
-			// Over the slide (Play Full Screen) it is out of its box, so its own hover shows the bar.
-			if (this.fullScreen) {
-				element.addEventListener("pointerenter", () => {
-					element.controls = true
-				})
-				element.addEventListener("pointerleave", () => {
-					if (this.filling) element.controls = false
-				})
-			}
 		}
 
 		// Presses on it are its own: the stage's click (advance) must not see them. A press on the picture plays or
@@ -454,14 +493,21 @@ class MountedMedia implements ShowMediaHandle {
 		element.addEventListener("click", event => {
 			event.stopPropagation()
 
+			const pressed = this.pressed
+
+			this.pressed = undefined
+
 			if (this.media.kind !== "video") return
 			if (element.controls && (event as MouseEvent).clientY >= element.getBoundingClientRect().bottom - CONTROL_BAR_PX) return
 
 			event.preventDefault()
-			this.click()
+
+			// WebKit's play button in the middle of the picture took the click first: it plays or pauses already.
+			if (pressed === undefined || playsOn(element) === pressed) this.click()
 		})
 		element.addEventListener("pointerdown", event => {
 			event.stopPropagation()
+			this.pressed = playsOn(element)
 		})
 		element.addEventListener("ended", () => {
 			this.wanted = { playing: false }
@@ -516,25 +562,46 @@ class MountedMedia implements ShowMediaHandle {
 		return true
 	}
 
-	// Follows the preparation: its progress on the chip, and the play asked for once it is done.
+	// Follows the preparation: its progress on the chip, and the play asked for once it is done. One that ended without
+	// the medium says so and leaves it to the next play to ask again.
 	private watchPreparation(): void {
 		if (this.preparing !== undefined || this.streams.prepared === undefined) return
 
-		this.preparing = this.streams.prepared(this.media, progress => {
-			if (this.released) return
-
-			if (progress < 1) {
-				const label = this.options.labels.preparingProgress
-
-				this.say(label === undefined ? this.options.labels.preparing : label(Math.floor(progress * 100)))
-
-				return
-			}
-
+		// It may be over before the subscription is returned.
+		let over = false
+		const end = (): void => {
+			over = true
 			this.preparing?.()
 			this.preparing = undefined
-			void this.apply()
-		})
+		}
+		const unsubscribe = this.streams.prepared(
+			this.media,
+			progress => {
+				if (this.released || over) return
+
+				if (progress < 1) {
+					const label = this.options.labels.preparingProgress
+
+					this.say(label === undefined ? this.options.labels.preparing : label(Math.floor(progress * 100)))
+
+					return
+				}
+
+				end()
+				void this.apply()
+			},
+			() => {
+				if (this.released || over) return
+
+				end()
+				this.wanted = { playing: false }
+				this.say(this.options.labels.unavailable)
+				this.status("unavailable")
+			}
+		)
+
+		if (over) unsubscribe()
+		else this.preparing = unsubscribe
 	}
 
 	// A network error on a stream that played: the service worker may have dropped its registration while idle, so
@@ -605,6 +672,8 @@ class MountedMedia implements ShowMediaHandle {
 		if (wanted.atMs !== undefined) {
 			// From the trimmed start: playFrom(t) and a stop's 0 are positions in the part that plays.
 			const seconds = this.timing?.seekSeconds(wanted.atMs) ?? wanted.atMs / 1000
+
+			this.timing?.seeking()
 
 			if (this.remux !== undefined) this.remux.seek(seconds)
 			else element.currentTime = seconds

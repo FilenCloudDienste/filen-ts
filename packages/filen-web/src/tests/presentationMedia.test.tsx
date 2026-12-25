@@ -6,7 +6,14 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import i18n from "i18next"
 import { slideRef, type DeckOp, type SlideMediaInfo } from "@filen/office/core/presentation"
-import type { CommandResult, OpenInfo, PresentationSessionApi, SlideLayer, SlideRender } from "@filen/office/dom/presentation"
+import type {
+	CommandResult,
+	OpenInfo,
+	PresentationNotice,
+	PresentationSessionApi,
+	SlideLayer,
+	SlideRender
+} from "@filen/office/dom/presentation"
 import { createShapeSelection, type PresentationStore } from "@filen/office/react/presentation"
 import { OfficeRibbon } from "@/features/office/components/ribbon/officeRibbon"
 import { PresentationMediaFrames } from "@/features/presentation/components/mediaFrame"
@@ -348,6 +355,45 @@ describe("media frames over the slide", () => {
 		expect(await screen.findByText("Preparing media… 40%")).toBe(screen.getByRole("status"))
 		expect(screen.getByRole("button", { name: "Play Intro clip" })).toBeTruthy()
 	})
+
+	it.each(["stopped", "unplayable"] as const)(
+		"says a preparation that ended without the medium (%s), and Play asks again",
+		async reason => {
+			const media = vi.fn(() => Promise.resolve({ kind: "refused" as const, reason: "preparing" as const }))
+			const part = "/ppt/media/media1.mp4"
+			const frames = (notices: readonly PresentationNotice[]) => (
+				<PresentationMediaFrames
+					render={renderOf([layerOf(4, VIDEO, "Intro clip")])}
+					session={{ media } as unknown as PresentationSessionApi}
+					scale={1}
+					notices={notices}
+				/>
+			)
+			const first: PresentationNotice[] = [
+				{ kind: "media", part, reason: "preparing", progress: 0, build: 1 },
+				{ kind: "media", part, reason: "preparing", progress: 0.4, build: 1 }
+			]
+			const ended: PresentationNotice[] = [...first, { kind: "media", part, reason, build: 1 }]
+			const again: PresentationNotice[] = [...ended, { kind: "media", part, reason: "preparing", progress: 0, build: 2 }]
+			const view = render(frames(first))
+
+			fireEvent.click(screen.getByRole("button", { name: "Play Intro clip" }))
+			expect(await screen.findByText("Preparing media… 40%")).toBeTruthy()
+
+			view.rerender(frames(ended))
+			expect(screen.getByRole("status").textContent).toBe("This media isn't available.")
+			expect(media).toHaveBeenCalledOnce()
+
+			// A build something else started since does not play it.
+			view.rerender(frames([...again, { kind: "media", part, reason: "preparing", progress: 1, build: 2 }]))
+			expect(media).toHaveBeenCalledOnce()
+
+			view.rerender(frames(again))
+			fireEvent.click(screen.getByRole("button", { name: "Play Intro clip" }))
+			expect(await screen.findByText("Preparing media… 0%")).toBeTruthy()
+			expect(media).toHaveBeenCalledTimes(2)
+		}
+	)
 })
 
 function ribbon(groups: PresentationGroups, layers: readonly SlideLayer[] | undefined, selected: readonly number[]): DeckOp[] {
@@ -474,6 +520,40 @@ describe("media streams", () => {
 		off?.()
 
 		expect(listeners.size).toBe(0)
+	})
+
+	it("follows only a medium's latest preparation, telling its end without the medium", () => {
+		const part = "/ppt/media/media1.mp4"
+		const listeners = new Set<() => void>()
+		let notices: PresentationNotice[] = [
+			{ kind: "media", part, reason: "preparing", progress: 1, build: 1 },
+			{ kind: "media", part, reason: "preparing", progress: 0, build: 2 }
+		]
+		const store = {
+			getSnapshot: () => ({ notices }),
+			subscribe: (listener: () => void) => {
+				listeners.add(listener)
+
+				return () => listeners.delete(listener)
+			}
+		} as unknown as PresentationStore
+		const add = (notice: PresentationNotice): void => {
+			notices = [...notices, notice]
+
+			for (const listener of listeners) listener()
+		}
+		const seen: (number | string)[] = []
+
+		mediaStreams(undefined, undefined, store).prepared?.(
+			VIDEO,
+			progress => seen.push(progress),
+			() => seen.push("stopped")
+		)
+		add({ kind: "media", part, reason: "stopped", build: 2 })
+		add({ kind: "media", part, reason: "preparing", progress: 0, build: 3 })
+		add({ kind: "media", part, reason: "unplayable", build: 3 })
+
+		expect(seen).toEqual([0, "stopped", 0, "stopped"])
 	})
 })
 

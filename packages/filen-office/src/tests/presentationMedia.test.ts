@@ -342,6 +342,27 @@ describe("presentation media serving", () => {
 		expect(unplayable(harness.events)).toBe(0)
 	})
 
+	it("tells each deflated video's build apart, from its start to an end without the medium", async () => {
+		const { harness } = await mediaReadsThrough(() => Promise.reject(new Error("offline")))
+		const notices = () =>
+			harness.events.flatMap(event => (event.type === "notice" && event.notice.kind === "media" ? [event.notice] : []))
+
+		await harness.media("/ppt/media/media1.mp4")
+		// Known before the page is told to wait for it.
+		expect(notices()).toMatchObject([{ reason: "preparing", progress: 0 }])
+
+		await harness.runTasks()
+		await harness.media("/ppt/media/media1.mp4")
+		await harness.runTasks()
+
+		const seen = notices()
+
+		expect(seen.map(notice => notice.reason)).toEqual(["preparing", "stopped", "preparing", "stopped"])
+		expect(seen[0]?.build).toBe(seen[1]?.build)
+		expect(seen[2]?.build).toBe(seen[3]?.build)
+		expect(seen[2]?.build).toBeGreaterThan(seen[0]?.build ?? Number.POSITIVE_INFINITY)
+	})
+
 	it("calls a damaged deflated video unplayable once, and starts no build per render while its reads fail", async () => {
 		const damaged = await mediaReadsThrough(async (base, offset, length) => (await base(offset, length)).map(byte => byte ^ 0xff))
 

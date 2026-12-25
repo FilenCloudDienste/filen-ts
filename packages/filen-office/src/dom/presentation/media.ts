@@ -380,7 +380,7 @@ export function indexesOver(
 	return out
 }
 
-// Builds a deflated medium's index in the background lane, sending its progress as "media" notices.
+// Builds a deflated medium's index in the background lane, sending its start, progress and end as "media" notices.
 function startIndex(
 	session: EngineSession,
 	state: MediaState,
@@ -389,14 +389,18 @@ function startIndex(
 	part: string,
 	archive: ArchiveAt
 ): void {
-	const build: IndexBuild = { index: undefined, failed: false, progress: 0, used: ++clock }
+	const id = ++clock
+	const build: IndexBuild = { index: undefined, failed: false, progress: 0, used: id }
 
 	state.builds.set(key, build)
 	state.unbuilt.delete(key)
 
 	const notice = (progress: number): void => {
-		session.emit({ type: "notice", notice: { kind: "media", part, reason: "preparing", progress } })
+		session.emit({ type: "notice", notice: { kind: "media", part, reason: "preparing", progress, build: id } })
 	}
+
+	// Before the refusal that has the page wait for it, so that an earlier build's notices do not answer for this one.
+	notice(0)
 
 	session.schedule("background", async (slicing: Slicing, signal: CallSignal) => {
 		try {
@@ -441,7 +445,7 @@ function startIndex(
 			// A damaged entry (its deflate data, size or CRC-32) is no medium: the notice says it cannot be played.
 			if (!signal.aborted && error instanceof ZipError) {
 				build.failed = true
-				session.emit({ type: "notice", notice: { kind: "media", part, reason: "unplayable" } })
+				session.emit({ type: "notice", notice: { kind: "media", part, reason: "unplayable", build: id } })
 
 				return
 			}
@@ -451,6 +455,7 @@ function startIndex(
 			if (state.builds.get(key) === build) state.builds.delete(key)
 
 			state.unbuilt.add(key)
+			session.emit({ type: "notice", notice: { kind: "media", part, reason: "stopped", build: id } })
 		}
 	})
 }

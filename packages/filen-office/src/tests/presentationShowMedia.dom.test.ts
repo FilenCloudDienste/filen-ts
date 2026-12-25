@@ -69,6 +69,234 @@ describe("show media", () => {
 		play.mockRestore()
 	})
 
+	it.each(["at once", "later"])("leaves the preparation when it ends without the medium (%s), and Play asks again", async when => {
+		let stopped: (() => void) | undefined
+		const subscribed = vi.fn()
+		const unsubscribe = vi.fn()
+		const url = vi.fn(() => Promise.resolve({ kind: "refused" as const, reason: "preparing" as const }))
+		const statuses: string[] = []
+		const streams: ShowMediaStreams = {
+			url,
+			prepared: (_media, _listener, over) => {
+				subscribed()
+				stopped = over
+
+				if (when === "at once") over?.()
+
+				return unsubscribe
+			}
+		}
+		const box = document.createElement("div")
+		const handle = showMediaMount(streams, { labels: LABELS, onStatus: (_shape, status) => statuses.push(status) }).mount(
+			box,
+			LAYER,
+			SESSION,
+			EVENTS
+		)
+
+		handle.command({ command: "play" })
+		await flush()
+
+		if (when === "later") {
+			expect(box.textContent).toBe("Preparing media")
+			stopped?.()
+		}
+
+		await flush()
+
+		expect(box.textContent).toBe("Unavailable")
+		expect(statuses.at(-1)).toBe("unavailable")
+		expect(unsubscribe).toHaveBeenCalledOnce()
+		// Not tried again by itself.
+		expect(url).toHaveBeenCalledOnce()
+
+		handle.click()
+		await flush()
+
+		expect(url).toHaveBeenCalledTimes(2)
+		expect(subscribed).toHaveBeenCalledTimes(2)
+
+		handle.release()
+	})
+
+	it("shows the native controls while the pointer is over the box, also when it was there before the first play", async () => {
+		const streams: ShowMediaStreams = { url: () => Promise.resolve({ kind: "url", url: "blob:media", release: () => undefined }) }
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		const mounted = async (hoverControls: boolean, over: boolean) => {
+			const box = document.createElement("div")
+			const layer = { ...LAYER, drawing: { width: 640, height: 360 } } as unknown as SlideLayer
+			const handle = showMediaMount(streams, { labels: LABELS, hoverControls }).mount(box, layer, SESSION, EVENTS)
+
+			if (over) box.dispatchEvent(new Event("pointerenter"))
+
+			handle.click()
+			await flush()
+
+			return { box, handle, video: box.querySelector("video") as HTMLVideoElement }
+		}
+		const hovered = await mounted(true, true)
+
+		expect(hovered.video.controls).toBe(true)
+		hovered.box.dispatchEvent(new Event("pointerleave"))
+		expect(hovered.video.controls).toBe(false)
+		hovered.box.dispatchEvent(new Event("pointerenter"))
+		expect(hovered.video.controls).toBe(true)
+
+		const away = await mounted(true, false)
+
+		expect(away.video.controls).toBe(false)
+
+		// The editor's canvas: always there.
+		const canvas = await mounted(false, false)
+
+		canvas.box.dispatchEvent(new Event("pointerleave"))
+		expect(canvas.video.controls).toBe(true)
+
+		for (const { handle } of [hovered, away, canvas]) handle.release()
+
+		play.mockRestore()
+	})
+
+	it.each([
+		{ width: 200, height: 112, bar: false },
+		{ width: 600, height: 140, bar: false },
+		{ width: 320, height: 180, bar: true }
+	])(
+		"shows a video's bar under the press that starts it only on a box high enough ($width x $height), else once the pointer is back",
+		async ({ width, height, bar }) => {
+			const streams: ShowMediaStreams = { url: () => Promise.resolve({ kind: "url", url: "blob:media", release: () => undefined }) }
+			const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+			const layer = { ...LAYER, drawing: { width, height } } as unknown as SlideLayer
+			const box = document.createElement("div")
+			const handle = showMediaMount(streams, { labels: LABELS }).mount(box, layer, SESSION, EVENTS)
+
+			box.dispatchEvent(new Event("pointerenter"))
+			handle.click()
+			await flush()
+
+			const video = box.querySelector("video") as HTMLVideoElement
+
+			expect(video.controls).toBe(bar)
+			box.dispatchEvent(new Event("pointerleave"))
+			expect(video.controls).toBe(false)
+			box.dispatchEvent(new Event("pointerenter"))
+			expect(video.controls).toBe(true)
+
+			handle.release()
+			play.mockRestore()
+		}
+	)
+
+	it.each([
+		{ width: 48, height: 48, bar: false },
+		{ width: 96, height: 96, bar: false },
+		{ width: 400, height: 54, bar: false },
+		{ width: 60, height: 300, bar: false },
+		{ width: 200, height: 200, bar: true }
+	])(
+		"shows a sound's bar only on a box with room for it ($width x $height), else a second press pauses it",
+		async ({ width, height, bar }) => {
+			const streams: ShowMediaStreams = { url: () => Promise.resolve({ kind: "url", url: "blob:media", release: () => undefined }) }
+			const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+			const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+			const layer = {
+				...LAYER,
+				media: { kind: "audio", part: "/ppt/media/media1.mp3", contentType: "audio/mpeg" },
+				drawing: { width, height }
+			} as unknown as SlideLayer
+			const box = document.createElement("div")
+			const handle = showMediaMount(streams, { labels: LABELS }).mount(box, layer, SESSION, EVENTS)
+
+			box.dispatchEvent(new Event("pointerenter"))
+			handle.click()
+			await flush()
+
+			const audio = box.querySelector("audio") as HTMLAudioElement
+
+			expect(audio.controls).toBe(bar)
+			box.dispatchEvent(new Event("pointerleave"))
+			box.dispatchEvent(new Event("pointerenter"))
+			expect(audio.controls).toBe(bar)
+
+			// The press reaches the box: an audio element without its bar takes none.
+			Object.defineProperty(audio, "paused", { configurable: true, get: () => false })
+			pause.mockClear()
+			handle.click()
+			await flush()
+
+			expect(pause).toHaveBeenCalledOnce()
+
+			handle.release()
+			play.mockRestore()
+			pause.mockRestore()
+		}
+	)
+
+	it("leaves a click its native control already toggled alone", async () => {
+		const streams: ShowMediaStreams = { url: () => Promise.resolve({ kind: "url", url: "blob:media", release: () => undefined }) }
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined)
+		const box = document.createElement("div")
+		const handle = showMediaMount(streams, { labels: LABELS }).mount(box, LAYER, SESSION, EVENTS)
+
+		handle.command({ command: "play" })
+		await flush()
+
+		const video = box.querySelector("video") as HTMLVideoElement
+		let paused = false
+
+		Object.defineProperty(video, "paused", { configurable: true, get: () => paused })
+		play.mockClear()
+
+		// WebKit's button in the middle of the picture pauses it before the click reaches the element.
+		video.dispatchEvent(new Event("pointerdown"))
+		paused = true
+		video.dispatchEvent(new MouseEvent("click", { bubbles: true, clientY: -1000 }))
+		await flush()
+
+		expect(play).not.toHaveBeenCalled()
+
+		// The next press is judged on its own.
+		video.dispatchEvent(new Event("pointerdown"))
+		video.dispatchEvent(new MouseEvent("click", { bubbles: true, clientY: -1000 }))
+		await flush()
+
+		expect(play).toHaveBeenCalledOnce()
+
+		handle.release()
+		play.mockRestore()
+		pause.mockRestore()
+	})
+
+	it("loops through the element's own loop with a trim, fade or bookmarks too, and steps the volume under a fade", async () => {
+		const streams: ShowMediaStreams = { url: () => Promise.resolve({ kind: "url", url: "blob:media", release: () => undefined }) }
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		const layer = {
+			...LAYER,
+			media: { ...MEDIA, playback: { loop: true }, timing: { fade: { inMs: 1000, outMs: 0 } } }
+		} as unknown as SlideLayer
+		const box = document.createElement("div")
+		const handle = showMediaMount(streams, { labels: LABELS }).mount(box, layer, SESSION, EVENTS)
+
+		handle.command({ command: "play" })
+		await flush()
+
+		const video = box.querySelector("video") as HTMLVideoElement
+
+		expect(video.loop).toBe(true)
+		expect(video.volume).toBe(0)
+
+		// Silent at the fade's start: the step is the volume's under it.
+		handle.control?.({ kind: "volumeBy", by: -0.5 })
+		expect(video.volume).toBe(0)
+		video.currentTime = 5
+		video.dispatchEvent(new Event("play"))
+		expect(video.volume).toBeCloseTo(0.5, 5)
+
+		handle.release()
+		play.mockRestore()
+	})
+
 	it("asks for the stream again once after a network error, resuming where it was", async () => {
 		const urls = ["blob:first", "blob:second"]
 		const released: string[] = []
@@ -580,6 +808,43 @@ describe("show media: hide while not playing and play full screen", () => {
 
 		expect(video?.parentElement).toBe(box)
 		expect(video?.style.background).toBe("transparent")
+
+		handle.release()
+		slide.remove()
+		play.mockRestore()
+	})
+
+	it("keeps the bar of a video over the slide when the pointer's leaving its box is told late", async () => {
+		const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined)
+		const { slide, box, layer } = stage({ fullScreen: true })
+		const handle = showMediaMount(streams, { labels: LABELS, hoverControls: true }).mount(
+			box,
+			{ ...layer, drawing: { width: 640, height: 360 } } as unknown as SlideLayer,
+			SESSION,
+			EVENTS
+		)
+
+		box.dispatchEvent(new Event("pointerenter"))
+		handle.click()
+		await flush()
+
+		const video = box.querySelector("video") as HTMLVideoElement
+
+		video.dispatchEvent(new Event("play"))
+		video.dispatchEvent(new Event("pointerenter"))
+		box.dispatchEvent(new Event("pointerleave"))
+		expect(video.controls).toBe(true)
+
+		video.dispatchEvent(new Event("pointerleave"))
+		expect(video.controls).toBe(false)
+
+		// Paused with the pointer over the slide beside its box: the bar goes with it, and comes with the pointer.
+		video.dispatchEvent(new Event("pointerenter"))
+		video.dispatchEvent(new Event("pause"))
+		expect(video.parentElement).toBe(box)
+		expect(video.controls).toBe(false)
+		box.dispatchEvent(new Event("pointerenter"))
+		expect(video.controls).toBe(true)
 
 		handle.release()
 		slide.remove()

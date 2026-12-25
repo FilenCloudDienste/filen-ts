@@ -149,8 +149,11 @@ export type PresentationNotice =
 	| {
 			readonly kind: "media"
 			readonly part: string
-			readonly reason: "unplayable" | "preparing" | "notMedia" | "tooLarge"
+			// stopped: its preparation ended without judging it (a read failed); the next media() starts another.
+			readonly reason: "unplayable" | "preparing" | "stopped" | "notMedia" | "tooLarge"
 			readonly progress?: number
+			// The preparation it is of: a later one has the higher number.
+			readonly build?: number
 	  }
 	| { readonly kind: "autosaveOff"; readonly reason: "large" | "encrypted" }
 	| { readonly kind: "fontScale"; readonly shape: ShapeRef }
@@ -360,6 +363,9 @@ export interface LayerPlan {
 export interface ShowLayer {
 	readonly shape: number
 	readonly range?: { readonly target: "para" | "char"; readonly range: readonly [number, number] }
+	// What an animated text colour is not put on (the range's picture bullets, the shadow and glow of its shape), drawn
+	// apart under the range's glyphs; a reflection is with what it mirrors.
+	readonly untinted?: true
 	readonly bitmap: BitmapLike
 	// With LayerPlan.atlas: where its pixels are in `bitmap`, a page its other layers share (transferred once; closing
 	// it again is a no-op).
@@ -368,6 +374,8 @@ export interface ShowLayer {
 	readonly y: number
 	readonly width: number
 	readonly height: number
+	// A run of text's glyph box (slide px), without the effects the bounds above make room for.
+	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 }
 
 export type SaveResult =
@@ -505,7 +513,9 @@ export interface PresentationSessionApi {
 	// Agile, an OpenDocument one per entry with AES-256-CBC), or without one (null). The deck reads dirty until a save
 	// writes it, even with no edit. Refused for a deck saved only as a copy (PowerPoint 97–2003) or view-only.
 	setPassword(password: string | null): Promise<SetPasswordResult>
-	// Serves a jobs worker on `port` (exports and conversions read the unsaved session through it).
+	// Serves a jobs worker on `port` (exports and conversions read the unsaved session through it). Answered only once
+	// the port is no longer served (the job has read all it needs), so never awaited before the job runs; rejects when
+	// the deck closes or its worker dies first.
 	jobsPort(port: PortLike): Promise<void>
 	// Streams a fresh package of the session's state to `port`.
 	freshParts(target: "pptx" | "odp", port: PortLike): Promise<ConversionReport>

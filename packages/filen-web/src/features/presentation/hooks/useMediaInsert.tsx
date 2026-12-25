@@ -492,17 +492,28 @@ class MediaRefused extends Error {
 // the MediaSource remux path fed by the same port. Linked media are never fetched: a web address opens through the
 // deck's link activator (its host shown first).
 
-// The share of a deflated medium's preparation the worker last reported for `part` (its "media" notices).
-export function preparingProgress(notices: readonly PresentationNotice[], part: string | undefined): number | undefined {
-	let progress: number | undefined
+// Where the latest preparation of the deflated medium `part` stands, by the worker's "media" notices: its share done, or
+// that it ended without the medium (a read failed, a damaged entry).
+export function mediaPreparation(notices: readonly PresentationNotice[], part: string | undefined): number | "stopped" | undefined {
+	const key = part?.toLowerCase()
+	let latest = 0
+	let preparation: number | "stopped" | undefined
 
 	for (const notice of notices) {
-		if (notice.kind === "media" && notice.reason === "preparing" && notice.part.toLowerCase() === part?.toLowerCase()) {
-			progress = Math.max(progress ?? 0, notice.progress ?? 0)
-		}
+		if (notice.kind !== "media" || notice.part.toLowerCase() !== key) continue
+
+		const { build = 0, progress = 0, reason } = notice
+
+		if (build < latest || (reason !== "preparing" && reason !== "stopped" && reason !== "unplayable")) continue
+		if (build > latest) preparation = undefined
+
+		latest = build
+
+		if (reason !== "preparing") preparation = "stopped"
+		else if (preparation !== "stopped") preparation = Math.max(preparation ?? 0, progress)
 	}
 
-	return progress
+	return preparation
 }
 
 // The page's side of a medium's bytes, shared by the canvas and the show; `shape` opens a linked medium's web address
@@ -558,11 +569,12 @@ export function mediaStreams(
 		...(store === undefined
 			? {}
 			: {
-					prepared(media, listener) {
+					prepared(media, listener, stopped) {
 						const check = (): void => {
-							const progress = preparingProgress(store.getSnapshot().notices, media.part)
+							const preparation = mediaPreparation(store.getSnapshot().notices, media.part)
 
-							if (progress !== undefined) listener(progress)
+							if (preparation === "stopped") stopped?.()
+							else if (preparation !== undefined) listener(preparation)
 						}
 						const off = store.subscribe(check)
 
