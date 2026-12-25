@@ -83,6 +83,21 @@ describe("pptx shapes", () => {
 		])
 	})
 
+	it("reads a table under its Strict URI", async () => {
+		const shapes = await shapesOf(
+			'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+				'<p:xfrm><a:off x="1" y="2"/><a:ext cx="3" cy="4"/></p:xfrm><a:graphic><a:graphicData uri="http://purl.oclc.org/ooxml/drawingml/table">' +
+				'<a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="100"/></a:tblGrid><a:tr h="50"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl>' +
+				"</a:graphicData></a:graphic></p:graphicFrame>"
+		)
+
+		expect(shapes[0]?.lock).toBeUndefined()
+		expect(shapes[0]?.frame).toMatchObject({
+			kind: "table",
+			table: { grid: [100], rows: [{ h: 50, cells: [{ text: { paragraphs: [{ runs: [{ text: "Cell" }] }] } }] }] }
+		})
+	})
+
 	it("reads tables, charts, SmartArt, OLE and unknown frames", async () => {
 		const frame = (id: number, graphic: string, uri: string): string =>
 			`<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${id}" name="F${id}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>` +

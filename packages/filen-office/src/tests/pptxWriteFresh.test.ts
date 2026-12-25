@@ -9,7 +9,7 @@ import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 import type { Deck, ShapeNode } from "../core/presentation/model"
 import type { CorpusManifest } from "../scripts/corpusManifest"
 import { CORPUS_DIR } from "./corpusDir"
-import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { body, buildPptx, para, sp, strictPptx, xfrm } from "./pptxFixtures"
 import { budget } from "./timing"
 import { openDeck, partsOf, shapeOf, slideNode, text } from "./pptxWriteFixtures"
 
@@ -164,6 +164,28 @@ describe("pptx fresh writer", () => {
 		expect(outcome.report.size).toBe(bytes.length)
 		expect(outcome.report.entries).toBe((await partsOf(bytes)).size)
 		expect(outcome.report.crcs.size).toBe(outcome.report.entries)
+	})
+
+	it("writes a Strict deck's table as a Transitional one", async () => {
+		const table =
+			'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Table 3"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+			'<p:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="4000000" cy="370840"/></p:xfrm>' +
+			'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="4000000"/></a:tblGrid>' +
+			'<a:tr h="370840"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+		const opened = await openDeck(strictPptx(buildPptx({ slides: [{ shapes: table }] })))
+
+		expect(opened.deck.gate).toEqual(["strict"])
+		expect(shapeOf(slideNode(opened, 0), 4).frame).toMatchObject({ kind: "table" })
+
+		const out = await fresh(opened.deck, opened.source)
+		const back = await openDeck(out)
+
+		expect([...(await partsOf(out)).values()].some(part => text(part).includes("purl.oclc.org/ooxml"))).toBe(false)
+		expect(back.deck.gate).toEqual([])
+		expect(shapeOf(slideNode(back, 0), 4).frame).toMatchObject({
+			kind: "table",
+			table: { rows: [{ cells: [{ text: { paragraphs: [{ runs: [{ text: "Cell" }] }] } }] }] }
+		})
 	})
 
 	describe("slide ids", () => {
@@ -595,6 +617,28 @@ describe("pptx fresh writer", () => {
 
 			expect(out).toContain('<a:constructor val="50%"/><a:__proto__ val="50%"/>')
 			expect(out).toContain('<a:off constructor="1in" toString="50%" x="914400" y="0"/>')
+		})
+
+		it("names a graphic's content by its Transitional URI, and leaves the same URI elsewhere as it is", () => {
+			const table = "http://purl.oclc.org/ooxml/drawingml/table"
+			const out = transitional(
+				`<p:sld xmlns:p="${STRICT_P}" xmlns:a="${STRICT_A}"><p:cSld name="${table}">` +
+					["drawingml/table", "drawingml/chart", "drawingml/diagram", "drawingml/picture", "presentationml/ole"]
+						.map(name => `<a:graphicData uri="http://purl.oclc.org/ooxml/${name}"/>`)
+						.join("") +
+					`<a:graphicData uri="urn:other"/><a:ext uri="${table}"/></p:cSld></p:sld>`
+			)
+
+			expect([...out.matchAll(/<a:graphicData uri="([^"]*)"/gu)].map(match => match[1])).toEqual([
+				"http://schemas.openxmlformats.org/drawingml/2006/table",
+				"http://schemas.openxmlformats.org/drawingml/2006/chart",
+				"http://schemas.openxmlformats.org/drawingml/2006/diagram",
+				"http://schemas.openxmlformats.org/drawingml/2006/picture",
+				"http://schemas.openxmlformats.org/presentationml/2006/ole",
+				"urn:other"
+			])
+			expect(out).toContain(`<p:cSld name="${table}">`)
+			expect(out).toContain(`<a:ext uri="${table}"/>`)
 		})
 
 		it("strips the percent sign of chart percentages, never scaling them, and keeps number formats", () => {

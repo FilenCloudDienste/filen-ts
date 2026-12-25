@@ -9,6 +9,7 @@ import {
 } from "../../presentation/comments"
 import { PresentationError, type Deck, type SlideRef } from "../../presentation/model"
 import type { OpcPackage, Slicing } from "../../opc/index"
+import { relationshipKind } from "../../docx/index"
 import { XmlError, type XmlDocument } from "../../xml/index"
 import { G, partReader, type PartReader } from "./xml"
 
@@ -311,8 +312,6 @@ function hasFormatting(r: PartReader, rPr: number): boolean {
 	return false
 }
 
-export const LEGACY_COMMENTS_RELATIONSHIP = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
-
 // What reading a slide's comment parts needs of a PresentationML package (the deck's parts).
 export interface CommentSourceParts {
 	readonly opc: OpcPackage
@@ -355,7 +354,7 @@ export async function eachSlideCommentsPart(
 		const modern = relationship.type === MODERN_COMMENTS_RELATIONSHIP
 		const name = relationship.partName
 
-		if ((!modern && relationship.type !== LEGACY_COMMENTS_RELATIONSHIP) || name === undefined || read.has(name) || !opc.has(name))
+		if ((!modern && relationshipKind(relationship.type) !== "comments") || name === undefined || read.has(name) || !opc.has(name))
 			continue
 
 		read.add(name)

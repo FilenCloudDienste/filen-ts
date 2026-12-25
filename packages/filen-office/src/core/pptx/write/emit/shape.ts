@@ -461,13 +461,11 @@ function actionOpen(context: EmitContext, tag: string, action: Action): string |
 		case "internal":
 			return `<${tag} r:id=""${attr("action", `ppaction://hlinkshowjump?jump=${SHOW_JUMPS[action.jump]}`)}`
 		case "slide": {
-			const part = context.slidePart?.(action.slide)
+			// A slide gone from the deck (deleted after what jumps to it was copied, or still named by a locked shape): the
+			// next one, as a delete writes it.
+			if (!context.deck.slides.includes(action.slide)) return actionOpen(context, tag, JUMP_REPLACEMENT)
 
-			// A slide gone from the deck (deleted, still named by an ODP master or a locked shape): written from the model, the
-			// jump goes to the next one, as a delete turns the jumps to it. Not spliced into the deck's own file: the model
-			// would still say otherwise.
-			if (part === undefined && context.slidePart !== undefined && !splicing(context))
-				return actionOpen(context, tag, JUMP_REPLACEMENT)
+			const part = context.slidePart?.(action.slide)
 
 			return part === undefined
 				? undefined
@@ -1028,7 +1026,7 @@ export function shapeElement(context: EmitContext, shape: ShapeNode): EmitResult
 	return failure ?? out.text(endTag(context, source)).markup()
 }
 
-function holdsMath(shape: ShapeNode): boolean {
+export function holdsMath(shape: ShapeNode): boolean {
 	return shape.text?.paragraphs.some(paragraph => paragraph.runs.some(run => run.kind === "math")) === true
 }
 
@@ -1262,7 +1260,7 @@ export function sameShape(a: ShapeNode, b: ShapeNode): boolean {
 // A shape whose source is markup the session re-read (an undo after a save): spliced against that document as it
 // reads (whatever still reads as it was is copied as its bytes; model mode when it does not read), its holes resolved
 // there, and handed on as bytes. `inside`: the shapes the wrapper written holds.
-function rawShape(context: EmitContext, shape: ShapeNode, inside: readonly ShapeNode[]): EmitResult {
+export function rawShape(context: EmitContext, shape: ShapeNode, inside: readonly ShapeNode[]): EmitResult {
 	const name = shape.src?.format === "pptx" ? shape.src.part : ""
 	const document = context.rawDocument?.(name)
 

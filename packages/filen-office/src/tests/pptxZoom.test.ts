@@ -1,16 +1,19 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { openPptx } from "../core/pptx/package"
+import { pasteShapesOp } from "../core/presentation/edit/clip"
+import type { DeckOp } from "../core/presentation/edit/ops"
+import type { Deck, ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
+import { clip } from "../dom/presentation/engine/clip"
+import type { CommandResult } from "../dom/presentation/protocol"
+import { DEFAULT_SHOW_OPTIONS, ShowNavigator, type ShowPosition } from "../react/presentation/show/timeline"
 import { importedSlideParts } from "../core/pptx/write/importSlide"
 import { parseXml } from "../core/xml/index"
 import { isRefused } from "../core/presentation/refusal"
-import type { DeckOp } from "../core/presentation/edit/ops"
-import type { Deck, ShapeNode, SlideNode, SlideRef } from "../core/presentation/model"
 import { review } from "../dom/presentation/engine/review"
-import { DEFAULT_SHOW_OPTIONS, ShowNavigator, type ShowPosition } from "../react/presentation/show/timeline"
 import { presentationActions, type PresentationJump } from "../react/presentation/links"
-import { modelVsFile } from "./modelVsFile"
 import { driveSession } from "./odpWriteDrive"
+import { modelVsFile } from "./modelVsFile"
 import { editHarness } from "./presentationEditFixtures"
 import { buildPptx, type FixtureOptions } from "./pptxFixtures"
 import { partsOf, saveEdits, text } from "./pptxWriteFixtures"
@@ -51,6 +54,14 @@ function picture(id: number, rel: string | undefined, x = 1000000, y = 1000000, 
 		`<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="Zoom ${id}">${link}</p:cNvPr><p:cNvPicPr/><p:nvPr/></p:nvPicPr>` +
 		'<p:blipFill><a:blip r:embed="rId40"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>' +
 		`<p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`
+	)
+}
+
+function group(id: number, members: string): string {
+	return (
+		`<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${id}" name="Zoom ${id}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +
+		'<p:grpSpPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="1000000" y="1000000"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr>' +
+		`${members}</p:grpSp>`
 	)
 }
 
@@ -391,6 +402,213 @@ describe("a zoom moved and resized", () => {
 	})
 })
 
+describe("the members of a summary zoom's Fallback group", () => {
+	const BOX: Xfrm = { x: 1200000, y: 1000000, cx: 1000000, cy: 1000000, rot: 0, flipH: false, flipV: false }
+	const OPS: Readonly<Record<string, (slide: SlideRef) => DeckOp>> = {
+		setProps: slide => ({
+			family: "shape",
+			kind: "setProps",
+			target: { slide, id: 7 },
+			props: { ln: { fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } } }
+		}),
+		setName: slide => ({ family: "shape", kind: "setName", target: { slide, id: 7 }, name: "Renamed" }),
+		setHidden: slide => ({ family: "shape", kind: "setHidden", slide, shapes: [7], hidden: true }),
+		delete: slide => ({ family: "shape", kind: "delete", slide, shapes: [7] }),
+		zOrder: slide => ({ family: "shape", kind: "zOrder", slide, shapes: [7], to: "front" }),
+		setXfrm: slide => ({ family: "shape", kind: "setXfrm", target: { slide, id: 7 }, xfrm: BOX }),
+		setXfrms: slide => ({ family: "shape", kind: "setXfrms", slide, xfrms: [{ id: 7, xfrm: BOX }] }),
+		align: slide => ({ family: "shape", kind: "align", slide, shapes: [7, 8], edge: "left", relativeTo: "selection" }),
+		distribute: slide => ({ family: "shape", kind: "distribute", slide, shapes: [7, 8], axis: "horizontal", relativeTo: "slide" }),
+		group: slide => ({ family: "shape", kind: "group", slide, shapes: [7, 8] }),
+		duplicate: slide => ({ family: "shape", kind: "duplicate", slide, shapes: [7], dx: 0, dy: 0 }),
+		insert: slide => ({
+			family: "shape",
+			kind: "insert",
+			slide,
+			parent: 6,
+			shape: { id: 0, name: "New", hidden: false, kind: "sp", xfrm: BOX }
+		})
+	}
+
+	it("are locked with it", async () => {
+		const { slide } = await open(SUMMARY_ZOOM)
+
+		for (const id of [6, 7, 8]) expect(byId(slide.shapes, id)?.lock).toBe("alternateContent")
+	})
+
+	it.each(Object.keys(OPS))("refuse %s, whose change the zoom's frame could not show", async name => {
+		const h = await editHarness(buildPptx(options(SUMMARY_ZOOM)))
+		const slide = await h.slide(0)
+		const op = OPS[name]
+
+		if (op === undefined) throw new Error(name)
+
+		expect(await h.command(op(slide.ref))).toMatchObject({ ok: false, refusal: "locked" })
+		h.close()
+	})
+
+	it("refuse a move in a group nested in it too", async () => {
+		const h = await editHarness(
+			buildPptx(
+				options(
+					frame(6, PSUZ, "psuz", "<psuz:summaryZm/>") +
+						`<mc:Fallback>${group(6, group(9, picture(7, undefined)))}</mc:Fallback></mc:AlternateContent>`
+				)
+			)
+		)
+		const slide = await h.slide(0)
+
+		for (const id of [7, 9])
+			expect(await h.command({ family: "shape", kind: "setXfrm", target: { slide: slide.ref, id }, xfrm: BOX })).toMatchObject({
+				ok: false,
+				refusal: "locked"
+			})
+
+		h.close()
+	})
+
+	it("are copied out of it as shapes of their own, with the box the slide shows them in", async () => {
+		// The group at twice its members' scale.
+		const zoom = SUMMARY_ZOOM.replace(
+			'<a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff',
+			'<a:off x="0" y="0"/><a:ext cx="4000000" cy="2000000"/><a:chOff'
+		)
+		const d = await driveSession(buildPptx(options(zoom)), "pptx")
+		const [slide, target] = d.session.deck.slides
+
+		if (slide === undefined || target === undefined) throw new Error("no slides")
+
+		const copied = await clip(d.context, { kind: "shapes", slide, shapes: [8] })
+
+		if (!copied.ok || copied.clip.kind !== "shapes") throw new Error(JSON.stringify(copied))
+
+		const paste = pasteShapesOp(copied.clip, { slide: target, boxes: [], sameDeck: true, format: "pptx" })
+
+		if (typeof paste === "string") throw new Error(paste)
+
+		expect((await d.command(paste)).ok).toBe(true)
+
+		const parts = await partsOf((await d.save()).bytes ?? new Uint8Array())
+		const pasted = text(parts.get("ppt/slides/slide2.xml"))
+
+		expect(pasted).toContain('name="Zoom 8"')
+		expect(pasted).toContain('<a:off x="2000000" y="0"/><a:ext cx="2000000" cy="2000000"/>')
+		expect(pasted).not.toContain("AlternateContent")
+		expect(text(parts.get("ppt/slides/slide1.xml"))).toContain(zoom)
+	})
+
+	it("in mc:AlternateContent of their own are not copied out alone", async () => {
+		const h = await editHarness(
+			buildPptx(
+				options(
+					frame(6, PSUZ, "psuz", "<psuz:summaryZm/>") +
+						`<mc:Fallback>${group(6, SLIDE_ZOOM("1") + picture(7, undefined))}</mc:Fallback></mc:AlternateContent>`
+				)
+			)
+		)
+		const slide = (await h.slide(0)).ref
+
+		expect(await clip(h.context, { kind: "shapes", slide, shapes: [4] })).toEqual({ ok: false, refusal: "locked" })
+		expect(await clip(h.context, { kind: "shapes", slide, shapes: [7] })).toMatchObject({ ok: true })
+		h.close()
+	})
+
+	async function slideAfter(shapes: string, run: (slide: SlideRef) => DeckOp): Promise<string> {
+		const h = await editHarness(buildPptx(options(shapes)))
+		const slide = await h.slide(0)
+		const result: CommandResult = await h.command(run(slide.ref))
+
+		if (!result.ok) throw new Error(JSON.stringify(result))
+
+		const markup = text((await partsOf(await saveEdits(h, result.revision))).get("ppt/slides/slide1.xml"))
+
+		h.close()
+
+		return markup
+	}
+
+	it("go with the whole zoom, deleted or sent to the back", async () => {
+		// A member named beside its zoom goes with it.
+		expect(await slideAfter(SUMMARY_ZOOM, slide => ({ family: "shape", kind: "delete", slide, shapes: [6, 7] }))).not.toContain("Zoom")
+
+		const moved = await slideAfter(picture(4, undefined) + SUMMARY_ZOOM, slide => ({
+			family: "shape",
+			kind: "zOrder",
+			slide,
+			shapes: [6],
+			to: "back"
+		}))
+
+		expect(moved.indexOf('name="Zoom 6"')).toBeLessThan(moved.indexOf('name="Zoom 4"'))
+		expect(moved).toContain("<psuz:summaryZm>")
+	})
+
+	it("leave a zoom inside an ordinary group movable and deletable", async () => {
+		const shapes = group(10, SLIDE_ZOOM("1") + picture(11, undefined, 3000000))
+		const moved = await slideAfter(shapes, slide => ({
+			family: "shape",
+			kind: "setXfrm",
+			target: { slide, id: 4 },
+			xfrm: { ...BOX, cx: 2000000 }
+		}))
+
+		expect(moved.match(/<a:off x="1200000" y="1000000"\/><a:ext cx="2000000" cy="1000000"\/>/gu)).toHaveLength(2)
+
+		const deleted = await slideAfter(shapes, slide => ({ family: "shape", kind: "delete", slide, shapes: [4] }))
+
+		expect(deleted).not.toContain("AlternateContent")
+		expect(deleted).toContain('name="Zoom 11"')
+	})
+
+	// A connector in the Fallback group glued to shape 20 of the slide.
+	const CONNECTED =
+		frame(6, PSUZ, "psuz", "<psuz:summaryZm/>") +
+		`<mc:Fallback>${group(
+			6,
+			picture(7, undefined) +
+				'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="9" name="Line 9"/><p:cNvCxnSpPr><a:endCxn id="20" idx="0"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr>' +
+				'<p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom></p:spPr></p:cxnSp>'
+		)}</mc:Fallback></mc:AlternateContent>${picture(20, undefined, 3000000, 2000000)}`
+
+	it.each<[string, (slide: SlideRef) => DeckOp]>([
+		[
+			"moved",
+			slide => ({
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide, id: 20 },
+				xfrm: { x: 5000000, y: 3000000, cx: 2000000, cy: 1000000, rot: 0, flipH: false, flipV: false }
+			})
+		],
+		["deleted", slide => ({ family: "shape", kind: "delete", slide, shapes: [20] })],
+		[
+			"left behind as the group moves",
+			slide => ({
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide, id: 6 },
+				xfrm: {
+					x: 0,
+					y: 0,
+					cx: 2000000,
+					cy: 1000000,
+					rot: 0,
+					flipH: false,
+					flipV: false,
+					chX: 1000000,
+					chY: 1000000,
+					chCx: 2000000,
+					chCy: 1000000
+				}
+			})
+		]
+	])("keep a connector's box and glue as written when the shape it is glued to is %s", async (_name, op) => {
+		const connector = /<p:cxnSp>.*<\/p:cxnSp>/su
+
+		expect(connector.exec(await slideAfter(CONNECTED, op))?.[0]).toBe(connector.exec(CONNECTED)?.[0])
+	})
+})
+
 describe("a zoom on a slide pasted into another deck", () => {
 	// The slide's markup as pasted, its Zooms and jumps naming slides of the deck it was copied from.
 	async function pasted(shapes: string): Promise<string> {
@@ -484,5 +702,37 @@ describe("a zoom's slide deleted by a save, the zoom's slide copied before it la
 			expect(result).toMatchObject({ kind: "written" })
 			expect(await modelVsFile(d, bytes as Uint8Array, "pptx")).toBe("")
 		}
+	})
+})
+
+describe("a slide a summary zoom's picture goes to, deleted", () => {
+	it.each([true, false])("leaves that link on the next slide, and gives it back with an undo (saved before it: %s)", async saved => {
+		const d = await driveSession(buildPptx(options(SUMMARY_ZOOM)), "pptx")
+		const slides = [...d.session.deck.slides] as [SlideRef, SlideRef, SlideRef]
+		// Where the two pictures of the Fallback go.
+		const links = async (): Promise<(string | undefined)[]> => {
+			const { result, bytes } = await d.save()
+
+			expect(result).toMatchObject({ kind: "written" })
+			expect(await modelVsFile(d, bytes as Uint8Array, "pptx")).toBe("")
+
+			const parts = await partsOf(bytes as Uint8Array)
+			const rels = text(parts.get("ppt/slides/_rels/slide1.xml.rels"))
+
+			return [...text(parts.get("ppt/slides/slide1.xml")).matchAll(/<a:hlinkClick r:id="([^"]*)" action="([^"]*)"\/>/gu)].map(
+				([, id, action]) =>
+					id === ""
+						? action
+						: new RegExp(`<Relationship [^>]*Id="${id ?? ""}"[^>]*>`, "u").exec(rels)?.[0].match(/slide\d+\.xml/u)?.[0]
+			)
+		}
+
+		for (const slide of slides) await review(d.context, slide)
+
+		expect(await d.command({ family: "slide", kind: "delete", slides: [slides[2]] })).toMatchObject({ ok: true })
+		if (saved) expect(await links()).toEqual(["slide1.xml", "ppaction://hlinkshowjump?jump=nextslide"])
+		expect(await d.undo()).toMatchObject({ ok: true })
+		expect(await d.command({ family: "slide", kind: "hide", slides: [slides[0]], hidden: true })).toMatchObject({ ok: true })
+		expect(await links()).toEqual(["slide1.xml", expect.stringMatching(/^slide\d+\.xml$/u)])
 	})
 })

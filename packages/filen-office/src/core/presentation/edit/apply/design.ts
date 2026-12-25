@@ -9,6 +9,7 @@ import { visitSources } from "../../../pptx/sourcePath"
 import { readSlidePart } from "../../../pptx/read/slide"
 import { relationshipKind } from "../../../docx/index"
 import { DeckTally } from "../../budget"
+import { backgroundRaw, noteBackgroundRaw } from "../../background"
 import { DEFAULT_CLR_MAP } from "../../theme"
 import { refused, type Background, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type Xfrm } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
@@ -74,8 +75,9 @@ export interface DesignReading {
 	stylesBytes?(): Uint8Array | undefined
 	// ODP: why a size change that moves the content could not write a master page shape of styles.xml moved.
 	masterMoveRefusal?(deck: Deck): Refused | undefined
-	// Pptx: every branch of the mc:AlternateContent a kept shape sits in, as the source has it (undefined: none).
-	keptSource?(shape: ShapeNode): Uint8Array | undefined
+	// Pptx: every branch of the mc:AlternateContent a kept shape sits in, and its element there, as the source has them
+	// (undefined: none).
+	keptSource?(shape: ShapeNode): { readonly branches: Uint8Array; readonly element: Uint8Array } | undefined
 	// Pptx: a theme part's bytes as the session holds it now (undefined: no such theme).
 	themeBytes?(part: string): Uint8Array | undefined
 	// Pptx: a name for a part of another deck's master (a picture it shows), in the directory of `like` and with its
@@ -173,20 +175,6 @@ export function judgesEverySlide(op: DesignOp): boolean {
 	if (op.kind === "setBackground") return op.slides === "all"
 
 	return !(op.kind === "setTheme" && op.slides !== undefined && op.slides.length === 0)
-}
-
-// Backgrounds restored from the source's bytes (an undo back to the file's own p:bg): emit/design.ts writes them.
-const BACKGROUND_RAWS = new WeakMap<Background, Uint8Array>()
-
-export function backgroundRaw(background: Background): Uint8Array | undefined {
-	return BACKGROUND_RAWS.get(background)
-}
-
-// A copy of a background is written from the bytes the background is.
-export function copyBackgroundRaw(from: Background | undefined, to: Background | undefined): void {
-	const raw = from === undefined ? undefined : BACKGROUND_RAWS.get(from)
-
-	if (raw !== undefined && to !== undefined) BACKGROUND_RAWS.set(to, raw)
 }
 
 // ST_SlideLayoutType values (§19.7.15) outside our eleven, to the nearest of them.
@@ -1585,8 +1573,8 @@ function scaleContent(
 	boxes: ReadonlyMap<ShapeNode, { readonly before: Xfrm; readonly after: Xfrm }>,
 	touches: Touch[]
 ): void {
-	// `kept`: the shape in mc:AlternateContent `each` is (or sits in), whose save rewrites the stated values of its text
-	// in every branch: a change to its members' text is a change to it.
+	// `kept`: the outermost shape in mc:AlternateContent `each` is (or sits in), whose save rewrites the stated values of
+	// its text in every branch: a change to its members' text is a change to it.
 	const shape = (node: SlideNode, each: ShapeNode, top: boolean, kept?: ShapeNode, silent?: boolean): void => {
 		const alternate = deck.format === "pptx" && each.lock === "alternateContent" && each.synthetic !== true
 		// An ODP shape kept as written: its text follows through the save's scaled copies of its styles (nothing for the
@@ -1596,7 +1584,7 @@ function scaleContent(
 		// A master's field a slide shows (locked "master") follows its master like the master's own shapes.
 		if (scaler.skips(each.lock !== undefined && each.synthetic !== true && !alternate && !keptOdp)) return
 
-		const owner = alternate ? each : kept
+		const owner = kept ?? (alternate ? each : undefined)
 		let touched = false
 
 		if (each.text !== undefined) {
@@ -1688,34 +1676,36 @@ function holdsText(shape: ShapeNode): boolean {
 // Pptx text that states no value a scale
 // rewrites follows through the styles it inherits; a shape in mc:AlternateContent has its stated values rewritten in
 // every branch by the save, which can when each branch states only values the branch the reader took does (the model
-// says what each becomes); any other kept shape keeps its markup and cannot.
-function textCannotFollow(shape: ShapeNode, format: Deck["format"], context: ApplyContext): boolean {
+// says what each becomes); any other kept shape keeps its markup and cannot. A member of a group in mc:AlternateContent
+// (`inKept`) follows with the group, whose check covers it, unless it sits in one of its own, which the save rewrites
+// by itself.
+function textCannotFollow(shape: ShapeNode, format: Deck["format"], context: ApplyContext, inKept: boolean): boolean {
 	if (!holdsText(shape) || format === "odp") return false
+
+	const alternate = shape.lock === "alternateContent"
+	const kept = alternate ? designReadingOf(context)?.keptSource?.(shape) : undefined
+
+	if (kept !== undefined) return !statesWithin(decodeUtf8(kept.branches), decodeUtf8(kept.element))
+	if (inKept && alternate) return false
 	if (shape.src === undefined) return true
 
 	const own = context.sourceBytes(shape.src)
 
-	if (isRefused(own)) return true
-
-	const markup = decodeUtf8(own)
-
-	if (shape.lock !== "alternateContent") return statedValues(markup).size > 0
-
-	const branches = designReadingOf(context)?.keptSource?.(shape)
-
-	return branches === undefined ? statedValues(markup).size > 0 : !statesWithin(decodeUtf8(branches), markup)
+	return isRefused(own) || statedValues(decodeUtf8(own)).size > 0
 }
 
 // Why a locked shape (or a locked member of a group) would not follow a slide size change: its box cannot be rewritten
 // (`moves`), or a scale would have to resize content written as its source (its text, a table's cells). A pptx group's
 // members follow its transform; an ODP group has none, so each member's own box is rewritten (`membersMove`).
+// `inKept`: it is a member of a pptx group in mc:AlternateContent.
 function keptRefusal(
 	shape: ShapeNode,
 	format: Deck["format"],
 	moves: boolean,
 	scales: boolean,
 	membersMove: boolean,
-	context: ApplyContext
+	context: ApplyContext,
+	inKept = false
 ): Refused | undefined {
 	const name = shape.name || "a shape"
 
@@ -1725,14 +1715,20 @@ function keptRefusal(
 		if (moves && shape.kind === "opaque") return refused("locked", `${name} is kept as written and cannot move with the slide size`)
 		if (moves && moveLock(shape, context) !== undefined)
 			return refused("locked", `${name} is kept as written and cannot move with the slide size`)
-		if (scales && (shape.frame?.kind === "table" || textCannotFollow(shape, format, context)))
+		if (scales && (shape.frame?.kind === "table" || textCannotFollow(shape, format, context, inKept)))
 			return refused("locked", `${name} is kept as written and its text would not scale with the slide size`)
 	}
 
-	if (!(scales || (moves && membersMove)) || !holdsLock(shape)) return undefined
+	// (Written with its group, in every branch: its text scales there, a table does not.)
+	if (inKept && shape.lock === undefined && scales && shape.frame?.kind === "table")
+		return refused("locked", `${name} is kept as written and its text would not scale with the slide size`)
+
+	if (!(scales || (moves && membersMove)) || !(inKept || holdsLock(shape))) return undefined
+
+	const kept = inKept || (format === "pptx" && shape.lock === "alternateContent")
 
 	for (const child of shape.children ?? []) {
-		const inner = keptRefusal(child, format, membersMove, scales, membersMove, context)
+		const inner = keptRefusal(child, format, membersMove, scales, membersMove, context, kept)
 
 		if (inner !== undefined) return inner
 	}
@@ -1981,7 +1977,7 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 
 	for (const node of nodes) {
 		const prior = keep ? undefined : node.background
-		let raw = prior === undefined ? undefined : BACKGROUND_RAWS.get(prior)
+		let raw = prior === undefined ? undefined : backgroundRaw(prior)
 
 		if (raw === undefined && prior?.src !== undefined) {
 			const source = context.sourceBytes(prior.src)
@@ -2011,12 +2007,12 @@ function setBackground(deck: Deck, op: SetBackground, context: ApplyContext): Ap
 		} else if (given === undefined) {
 			delete node.background
 		} else if (raw !== undefined) {
-			// Drawn from its source while that reads, else (a save since rewrote the part) from the model.
+			// Drawn from its source while that reads, else (a save since rewrote the part) from the bytes.
 			const { src, ...own } = given
 			const held = (src !== undefined && context.sourceBytes(src) instanceof Uint8Array ? { ...own, src } : own) as Background
 
 			node.background = held
-			BACKGROUND_RAWS.set(held, raw)
+			noteBackgroundRaw(held, raw)
 		} else {
 			const { src: _src, ...own } = given
 
@@ -2224,12 +2220,19 @@ function applyOdp(deck: Deck, op: DesignOp, context: ApplyContext): ApplyResult<
 	const holds = HOLDS.get(op)
 
 	// An inverse's held pages first: nothing changes before every one reads.
+	const settle: (() => void)[] = []
+
 	if (holds !== undefined && reading !== undefined) {
 		for (const [ref, raw] of holds.pages) {
 			const node = deck.nodes.get(ref)
-			const failed = node?.kind === "slide" ? onHeldPage(deck, node, raw, reading) : undefined
 
-			if (failed !== undefined) return refused("stale", failed)
+			if (node?.kind !== "slide") continue
+
+			const held = onHeldPage(deck, node, raw, reading)
+
+			if (typeof held === "string") return refused("stale", held)
+
+			settle.push(held)
 		}
 	}
 
@@ -2241,6 +2244,8 @@ function applyOdp(deck: Deck, op: DesignOp, context: ApplyContext): ApplyResult<
 	const result = applyOne(deck, op, context)
 
 	if (result.kind !== "applied") return result
+
+	for (const each of settle) each()
 
 	if (holds?.styles !== undefined) {
 		styles.current = holds.styles.state

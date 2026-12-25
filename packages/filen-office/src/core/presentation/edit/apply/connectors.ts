@@ -11,10 +11,12 @@ import type { DeckOp, ShapeOp } from "../ops"
 // moves, resizes, turns or flips a shape moves the glued ends of every connector on it in the same step, and one that
 // deletes a shape leaves the ends that were on it unglued. The inverse puts the connectors back exactly.
 
-// A shape of the slide with the own boxes of the groups it is in, outermost first.
+// A shape of the slide with the own boxes of the groups it is in, outermost first; `held`: it is locked with
+// one in mc:AlternateContent, which is written as its source, its members' boxes with it.
 interface Placed {
 	readonly shape: ShapeNode
 	readonly chain: readonly Xfrm[]
+	readonly held: boolean
 }
 
 // The slide's connectors with a glued end, groups' members included.
@@ -30,15 +32,17 @@ function gluedConnectors(shapes: readonly ShapeNode[], out: ShapeNode[] = []): S
 // The shapes of `ids` with their groups' boxes (the first of an id in document order).
 function placedShapes(shapes: readonly ShapeNode[], ids: ReadonlySet<number>): Map<number, Placed> {
 	const out = new Map<number, Placed>()
-	const walk = (list: readonly ShapeNode[], chain: readonly Xfrm[]): void => {
+	const walk = (list: readonly ShapeNode[], chain: readonly Xfrm[], held: boolean): void => {
 		for (const shape of list) {
 			if (out.size === ids.size) return
-			if (ids.has(shape.id) && !out.has(shape.id)) out.set(shape.id, { shape, chain })
-			if (shape.children !== undefined) walk(shape.children, shape.xfrm === undefined ? chain : [...chain, shape.xfrm])
+			if (ids.has(shape.id) && !out.has(shape.id))
+				out.set(shape.id, { shape, chain, held: held && shape.lock === "alternateContent" })
+			if (shape.children !== undefined)
+				walk(shape.children, shape.xfrm === undefined ? chain : [...chain, shape.xfrm], held || shape.lock === "alternateContent")
 		}
 	}
 
-	walk(shapes, [])
+	walk(shapes, [], false)
 
 	return out
 }
@@ -80,6 +84,12 @@ function watchedIds(connectors: readonly ShapeNode[]): Set<number> {
 	}
 
 	return ids
+}
+
+// A connector in mc:AlternateContent, whose markup but its box is written as it was: its ends stay glued as the file has
+// them.
+function keepsGlue(connector: ShapeNode): boolean {
+	return connector.lock === "alternateContent"
 }
 
 // How far (EMU) an end may shift while its connector's box is rewritten (rounding) and still be where it was.
@@ -131,13 +141,15 @@ export function withGluedEnds<O extends DeckOp>(
 		if (at?.shape !== connector || own === undefined || was === undefined || now === undefined) continue
 
 		if (!sameBox(was, now)) {
-			const loosened = loosenedConnection(
-				connector.connection,
-				endsBefore.get(connector.id) ?? lineEnds(was),
-				reshape ? connectorEnds(connector, now) : lineEnds(now),
-				before,
-				after
-			)
+			const loosened = keepsGlue(connector)
+				? connector.connection
+				: loosenedConnection(
+						connector.connection,
+						endsBefore.get(connector.id) ?? lineEnds(was),
+						reshape ? connectorEnds(connector, now) : lineEnds(now),
+						before,
+						after
+					)
 
 			if (loosened !== connector.connection) {
 				unglued.push({
@@ -154,7 +166,7 @@ export function withGluedEnds<O extends DeckOp>(
 			continue
 		}
 
-		if (connector.locks?.noMove === true || connector.locks?.noResize === true || !movable(connector, context)) continue
+		if (connector.locks?.noMove === true || connector.locks?.noResize === true || at.held || !movable(connector, context)) continue
 
 		const ends = reshape ? connectorEnds(connector, now) : lineEnds(now)
 		let { start, end } = ends
@@ -279,7 +291,7 @@ export function withoutDanglingEnds<O extends ShapeOp>(node: SlideNode, run: () 
 	for (const connector of connectors) {
 		const connection = connector.connection
 
-		if (connection === undefined || !ids.has(connector.id)) continue
+		if (connection === undefined || !ids.has(connector.id) || keepsGlue(connector)) continue
 
 		const start = connection.start !== undefined && ids.has(connection.start.id) ? connection.start : undefined
 		const end = connection.end !== undefined && ids.has(connection.end.id) ? connection.end : undefined

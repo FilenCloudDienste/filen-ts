@@ -88,7 +88,8 @@ const STRICT_URIS: ReadonlyMap<string, string> = new Map(
 	).map(([strict, transitional]) => [`http://purl.oclc.org/ooxml/${strict}`, `http://schemas.openxmlformats.org/${transitional}`])
 )
 
-// Attributes whose value is such a namespace: a:graphicData/@uri, ds:schemaRef/@ds:uri, @minVer of a diagram's parts.
+// Attributes whose value is such a namespace: a:graphicData/@uri, ds:schemaRef/@ds:uri, @minVer of a diagram's parts. (An
+// extension's @uri names the extension.)
 const URI_ATTRIBUTES: ReadonlySet<string> = new Set(["uri", "minVer"])
 
 // Markup-compatibility attributes that list prefixes, or names qualified by one (ECMA-376 Part 3 §7).
@@ -445,7 +446,7 @@ class Copier implements SourceCopier {
 			const local = attribute.name.slice(colon + 1)
 			let value = attribute.value
 
-			if (URI_ATTRIBUTES.has(local)) value = STRICT_URIS.get(value) ?? value
+			if (URI_ATTRIBUTES.has(local) && document.localName(node) !== "ext") value = STRICT_URIS.get(value) ?? value
 
 			if (colon < 0) {
 				if (!keep(attribute.name)) continue

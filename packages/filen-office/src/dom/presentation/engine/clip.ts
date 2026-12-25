@@ -68,7 +68,7 @@ import { isRefused } from "../../../core/presentation/refusal"
 import { sameMarkup } from "../../../core/pptx/sourcePath"
 import { namedRelationshipIds } from "../../../core/pptx/write/carry"
 import { emitFamilyOf, emitPptx } from "../../../core/pptx/write/emit"
-import { URIS, equationAlternate, equationShape, equationWrapper, type EmitContext } from "../../../core/pptx/write/emit/shape"
+import { URIS, equationAlternate, equationShape, equationWrapper, holdsMath, type EmitContext } from "../../../core/pptx/write/emit/shape"
 import type { SourceActions } from "../../../core/pptx/write/emit/text"
 import { carriedPart, RELATIONSHIP_TYPES, releasedMediaBytes } from "../../../core/pptx/write/parts"
 import type { EmitRequest, EmitResult, PartsApi, PptxPartKind } from "../../../core/pptx/write/types"
@@ -875,6 +875,36 @@ function namedShapes(node: SlideNode, ids: readonly number[]): ShapeNode[] | Ref
 	return out
 }
 
+// A shape as a copy takes it: a member of a group in mc:AlternateContent without the group's lock (out of the group it is
+// an element of its own, written from the model), but with the lock of an mc:AlternateContent it sits in itself.
+function memberAlone(context: CallContext, node: SlideNode, shape: ShapeNode): ShapeNode | Refused {
+	if (context.session.deck.format !== "pptx" || shape.lock !== "alternateContent") return shape
+	if ((findShape(node.shapes, shape.id)?.parent ?? 0) === 0) return shape
+
+	const document = sourceDocument(context, shape.src)
+
+	if (document === undefined || isRefused(document)) return document ?? shape
+
+	const r = partReader(document)
+	const alone = (each: ShapeNode): ShapeNode => {
+		const src = each.src?.format === "pptx" ? each.src.node : -1
+		const branch = src < 0 ? -1 : document.parent(src)
+		const own =
+			each.lock !== "alternateContent" ||
+			src < 0 ||
+			r.is(branch, G.MC, "Fallback") ||
+			// A shape in an a14 Choice of equations is not locked by it.
+			(r.is(branch, G.MC, "Choice") && !holdsMath(each))
+		const copy: ShapeNode = { ...each, ...(each.children === undefined ? {} : { children: each.children.map(alone) }) }
+
+		if (!own) delete copy.lock
+
+		return copy
+	}
+
+	return alone(shape)
+}
+
 type ClipReading = SlideSourceReading & Partial<PictureReading>
 
 // The image a lone picture shows (its part), for the clipboard's picture.
@@ -986,12 +1016,20 @@ async function shapeCopyFrom(
 
 	if (node === undefined) return refused("notFound", `slide ${String(slide)}`)
 
-	const chosen = namedShapes(node, ids)
+	const found = namedShapes(node, ids)
 
-	if (isRefused(chosen)) return chosen
-	if (chosen.length === 0) return refused("notFound", "no shapes")
+	if (isRefused(found)) return found
+	if (found.length === 0) return refused("notFound", "no shapes")
 
-	for (const shape of chosen) {
+	const chosen: ShapeNode[] = []
+
+	for (const each of found) {
+		const shape = memberAlone(context, node, each)
+
+		if (isRefused(shape)) return shape
+
+		chosen.push(shape)
+
 		const blocked = uncopyable(shape, deck.format)
 
 		if (blocked !== undefined) return refused(blocked, "this object is not copied")
@@ -1124,6 +1162,14 @@ function slideClip(context: CallContext, refs: readonly SlideRef[], cut: boolean
 	})
 }
 
+function withoutProofLock({ lock, children, ...shape }: ShapeNode): ShapeNode {
+	return {
+		...shape,
+		...(lock === undefined || lock === "proofFailed" ? {} : { lock }),
+		...(children === undefined ? {} : { children: children.map(withoutProofLock) })
+	}
+}
+
 // A Duplicate of shapes owning parts of their own (a chart, a diagram, an embedded object, a medium, ink, markup kept
 // whole): the op with a copy of its shapes carried, as a paste of them would take it, so each copy is given parts of its
 // own. Any other op, or one a copy cannot carry, as it is (its apply refuses what it cannot copy).
@@ -1140,14 +1186,24 @@ export async function duplicateCarried(
 	try {
 		// (Read first: the slide's proof locks a shape its writer cannot keep, whose copy is then carried.)
 		const reading = await read(shapeCopyProbe(op.slide, op.shapes))
-		const node = context.session.deck.nodes.get(op.slide)
-		const owning = op.shapes.some(id => {
-			const shape = findShape(node?.shapes ?? [], id)?.shape
+		const { deck } = context.session
+		const originals = op.shapes.map(id => findShape(deck.nodes.get(op.slide)?.shapes ?? [], id)?.shape)
 
-			return shape !== undefined && duplicateRefusal(shape) !== undefined
-		})
+		if (!originals.some(shape => shape !== undefined && duplicateRefusal(shape) !== undefined)) return op
 
-		if (!owning) return op
+		// ODP shapes whose markup the writer does not write again are copied with it as it is.
+		if (deck.format === "odp") {
+			const shapes: PastedShape[] = []
+
+			for (const shape of originals) {
+				const copied =
+					shape === undefined || duplicateRefusal(withoutProofLock(shape)) !== undefined ? undefined : typedCopy(shape, reading)
+
+				if (copied !== undefined && !isRefused(copied)) shapes.push(copied)
+			}
+
+			if (shapes.length === originals.length) return { ...op, carried: { shapes } }
+		}
 
 		made = await shapeCopyFrom(context, op.slide, op.shapes, reading)
 	} catch (error) {

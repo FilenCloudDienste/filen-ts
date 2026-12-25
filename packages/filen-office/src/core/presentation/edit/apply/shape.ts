@@ -10,7 +10,7 @@ import {
 	withChildSpace
 } from "../../groupSpace"
 import type { TimeNode } from "../../../anim/model"
-import { holdMarkup, holdsEffects, timingTargets, withoutShapes } from "../../../anim/prune"
+import { heldMarkup, holdMarkup, holdsEffects, timingTargets, withoutShapes } from "../../../anim/prune"
 import { matchShapes } from "./match"
 import { sameMarkup, visitSources } from "../../../pptx/sourcePath"
 import { restoreCharts } from "./chart"
@@ -47,7 +47,6 @@ import { heldBytes, type CarriedRelationship, type DeckOp, type DuplicateCarry, 
 import { xmlCarries } from "../xmlText"
 import { isRefused } from "../../refusal"
 import { effectsInSchemaOrder } from "../../render/markup"
-import { landJumps, odpActionRefusal } from "../portable"
 import { checkImage, namesLostImage, registerInsertedImage, reinstateInsertedImage } from "./picture"
 import { scaleCopiedText, withoutStyles } from "./design"
 import { odpEffectsRefusal } from "../../../odp/write/styles"
@@ -167,6 +166,58 @@ function structureLock(shape: ShapeNode): Refused | undefined {
 	return shape.lock === "gate" || shape.lock === "budget" || shape.lock === "master" ? refused("locked", shape.lock) : undefined
 }
 
+// The shapes an op takes out, reorders or puts others beside, else those it moves.
+function rearranged(op: ShapeOp): readonly number[] {
+	switch (op.kind) {
+		case "delete":
+		case "zOrder":
+		case "group":
+		case "duplicate":
+		case "align":
+		case "distribute":
+			return op.shapes
+		case "setXfrm":
+			return [op.target.id]
+		case "setXfrms":
+			return op.xfrms.map(each => each.id)
+		default:
+			return []
+	}
+}
+
+// Whether a group in mc:AlternateContent holds one of `ids`, however deep; for a move, one locked with it. A group among
+// `ids` stands for its members too when it is deleted.
+function inAlternateGroup(shapes: readonly ShapeNode[], ids: ReadonlySet<number>, kind: ShapeOp["kind"], within = false): boolean {
+	const moves = MOVES.has(kind)
+
+	return shapes.some(shape => {
+		const named = ids.has(shape.id)
+
+		if (named && within && (!moves || shape.lock === "alternateContent")) return true
+		if (shape.children === undefined || (named && kind === "delete")) return false
+
+		return inAlternateGroup(shape.children, ids, kind, within || shape.lock === "alternateContent")
+	})
+}
+
+const MOVES: ReadonlySet<ShapeOp["kind"]> = new Set(["setXfrm", "setXfrms", "align", "distribute"])
+
+// A group in mc:AlternateContent is written as its source but for its own box and the edits of a member: it reorders and
+// goes as a whole, its members stay in it as they are. One whose members have no counterpart in the branch shown (a Zoom's
+// frame) moves as a whole too.
+function memberLock(node: SlideNode, op: ShapeOp): Refused | undefined {
+	// (A member put back in its place as it was.)
+	if (REPLACING.has(op)) return undefined
+
+	const ids = rearranged(op)
+	const locked =
+		op.kind === "insert"
+			? op.parent !== undefined && findShape(node.shapes, op.parent)?.shape.lock === "alternateContent"
+			: ids.length > 0 && inAlternateGroup(node.shapes, new Set(ids), op.kind)
+
+	return locked ? refused("locked", "alternateContent") : undefined
+}
+
 function bump(node: SlideNode): void {
 	node.revision++
 }
@@ -226,7 +277,8 @@ function reinsert(slide: SlideRef, shape: ShapeNode, parent: number, index: numb
 
 // The delete an inverse makes to put shapes back as they were (a delete, then an insert of the same ids): it leaves the
 // slide's timing as it is, since the insert after it brings back what the timing animates. Known by the op object:
-// an inverse is the worker's own (the history holds it as made), and an op the page sends is never one of these.
+// an inverse is the worker's own (the history holds it as made), and an op the page sends is never one of these. So are the
+// inserts after it.
 const REPLACING = new WeakSet<object>()
 
 export function replacingDelete(slide: SlideRef, shapes: readonly number[]): DeckOp {
@@ -252,6 +304,8 @@ export function replaceInverse(slide: SlideRef, at: At, context: ApplyContext): 
 	const back = reinsert(slide, at.shape, at.parent, at.index, context)
 
 	if (isRefused(back)) return back
+
+	for (const op of back) REPLACING.add(op)
 
 	return inverseOf([replacingDelete(slide, [at.shape.id]), ...back])
 }
@@ -1855,8 +1909,6 @@ function readCopies(
 
 	for (const { id, image } of carry.images ?? []) reinstateInsertedImage(deck, id, image)
 
-	landJumps(copies, new Set(deck.slides))
-
 	return { copies, raws, relationships }
 }
 
@@ -2004,6 +2056,26 @@ function withoutEffects(
 	const prior = cloneModel(timing)
 	const removedRoots = new Set(roots)
 	let bytes = 0
+	// An effect an edit changed since it was read is no more its element's bytes: what is under it, still as read, holds its
+	// own.
+	const hold = (live: TimeNode, held: TimeNode): void => {
+		const changed = live.ctn.src?.changed === true
+		const source = live.ctn.src === undefined || changed ? undefined : heldBytes(context, live.ctn.src)
+		const raw = source instanceof Uint8Array ? source : (live.ctn.raw ?? new Uint8Array(0))
+
+		holdMarkup(held.ctn, raw)
+		bytes += raw.length
+
+		if (!changed || raw.length > 0) return
+
+		const under = [...held.ctn.children, ...(held.ctn.subTnLst ?? [])]
+
+		for (const [k, child] of [...live.ctn.children, ...(live.ctn.subTnLst ?? [])].entries()) {
+			const copy = under[k]
+
+			if (copy !== undefined) hold(child, copy)
+		}
+	}
 	// `covered`: under a container held whole. Its effects are held by themselves too: an effect an earlier undo puts back
 	// beside them is not in the container's markup.
 	const mark = (live: TimeNode, held: TimeNode, depth: number, removed: boolean, covered: boolean): void => {
@@ -2013,17 +2085,30 @@ function withoutEffects(
 
 		delete held.ctn.raw
 
-		if (gone && !(covered && container)) {
+		// A timing written from bytes held for its whole root goes back as those.
+		if (live === timing.root && !gone && heldMarkup(live.ctn) !== undefined) {
+			hold(live, held)
+
+			return
+		}
+
+		if (gone && !container) {
 			const source = live.ctn.src === undefined ? undefined : heldBytes(context, live.ctn.src)
+
+			if (!removed || source instanceof Uint8Array || live.ctn.raw !== undefined) hold(live, held)
+
+			return
+		}
+
+		if (gone && !covered) {
+			const source = live.ctn.src === undefined || live.ctn.src.changed === true ? undefined : heldBytes(context, live.ctn.src)
 			const raw = source instanceof Uint8Array ? source : live.ctn.raw
 
-			if (raw !== undefined && (!container || live.ctn.src === undefined || holdsJustItsEffects(raw, live, depth, context))) {
+			if (raw !== undefined && (live.ctn.src === undefined || holdsJustItsEffects(raw, live, depth, context))) {
 				holdMarkup(held.ctn, raw)
 				bytes += raw.length
 				under = true
 			} else if (!removed) holdMarkup(held.ctn, new Uint8Array(0))
-
-			if (!container) return
 		}
 
 		live.ctn.children.forEach((child, k) => {
@@ -2035,8 +2120,28 @@ function withoutEffects(
 
 	mark(timing.root, prior.root, 0, false, false)
 
-	if (pruned === undefined) delete node.timing
-	else node.timing = pruned
+	// The build entries that go with them carry theirs too.
+	timing.builds.forEach((build, k) => {
+		const held = prior.builds[k]
+		const source = build.src === undefined || pruned?.builds.includes(build) === true ? undefined : heldBytes(context, build.src)
+
+		if (held === undefined || !(source instanceof Uint8Array)) return
+
+		prior.builds[k] = { ...held, raw: source }
+		bytes += source.length
+	})
+
+	if (pruned === undefined) {
+		// The mc:AlternateContent the whole timing sat in goes with it: its bytes, for the undo to write back. Bytes
+		// already held come first: the element the file has then is of a later state.
+		const alternate =
+			timing.alternateRaw !== undefined || timing.alternate === undefined ? undefined : heldBytes(context, timing.alternate)
+
+		if (alternate instanceof Uint8Array) prior.alternateRaw = alternate
+
+		bytes += prior.alternateRaw?.length ?? 0
+		delete node.timing
+	} else node.timing = pruned
 
 	return { back: { family: "timing", kind: "setTiming", slide: node.ref, timing: prior }, bytes }
 }
@@ -2582,6 +2687,10 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 
 	if (isRefused(node)) return node
 
+	const held = memberLock(node, op)
+
+	if (held !== undefined) return held
+
 	switch (op.kind) {
 		case "insert":
 			return namesLostImage(deck, op.shape) ? refused("notFound", "an image no longer held") : insert(deck, node, op, context)
@@ -2672,14 +2781,6 @@ function applyOne(deck: Deck, op: ShapeOp, context: ApplyContext): ApplyResult<S
 			// A url the reader would not read back as one (a space, a control character) would refuse every save.
 			if (op.action?.kind === "url" && classifyHref(op.action.href).kind !== "url")
 				return refused("malformed", "not a link the deck can carry")
-
-			// An ODP save writes no other action. A click action of kind "refused" is allowed: only an undo sets one, putting
-			// back what the file held.
-			if (deck.format === "odp" && op.action !== undefined && (op.trigger === "hover" || op.action.kind !== "refused")) {
-				const unheld = odpActionRefusal({ [op.trigger]: op.action })
-
-				if (unheld !== undefined) return unheld
-			}
 
 			// One no save writes from the model (a script's, a macro's) is put back with the shape's own markup, where that is
 			// held.

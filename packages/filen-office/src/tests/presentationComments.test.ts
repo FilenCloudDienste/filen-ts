@@ -1,6 +1,9 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { convertPresentation } from "../core/convert/presentation/index"
+import { bytesSource, memorySink, ZipArchive } from "../core/opc/index"
+import { openPptx } from "../core/pptx/package"
 import { odfParagraphs } from "../core/presentation/comments"
 import type { CommentOp } from "../core/presentation/edit/ops"
 import type { SlideRef } from "../core/presentation/model"
@@ -11,7 +14,7 @@ import { CORPUS_DIR } from "./corpusDir"
 import { odpBytes, page } from "./odpFixtures"
 import { entriesOf } from "./odpWriteFixtures"
 import { driveSession } from "./odpWriteDrive"
-import { buildPptx, type FixtureOptions } from "./pptxFixtures"
+import { buildPptx, strictPptx, type FixtureOptions } from "./pptxFixtures"
 import { danglingReferences, partsOf, text } from "./pptxWriteFixtures"
 import { editDeckOptions } from "./presentationEditFixtures"
 
@@ -208,6 +211,44 @@ describe("presentation comments", () => {
 			["Bo Ek", "Answer", "legacy:0:1", "2020-01-02T10:00:00.000"]
 		])
 		expect((await s.command({ family: "comment", kind: "resolve", slide, id: "legacy:0:1", resolved: true })).ok).toBe(false)
+	})
+
+	it("reads the legacy comments of a Strict deck, and a copy of it as .odp holds them", async () => {
+		const bytes = strictPptx(buildPptx(legacyOptions()))
+		const s = await driveSession(bytes, "pptx")
+
+		expect(s.session.deck.gate).toEqual(["strict"])
+		expect(
+			(await review(s.context, s.session.deck.slides[0] as SlideRef)).comments.map(comment => [comment.author, comment.text])
+		).toEqual([
+			["Ann Lee", "First"],
+			["Bo Ek", "Answer"]
+		])
+
+		const opened = await openPptx(bytesSource(bytes))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		const sink = memorySink()
+		const converted = await convertPresentation(
+			opened.deck,
+			{
+				format: "pptx",
+				parts: opened.parts,
+				source: { archive: await ZipArchive.open(bytesSource(bytes)), package: opened.parts.opc }
+			},
+			"odp",
+			sink,
+			{}
+		)
+
+		if ("kind" in converted) throw new Error(converted.reason)
+
+		const content = text((await entriesOf(sink.bytes())).get("content.xml"))
+
+		expect(content.match(/<officeooo:annotation[ >]/gu)).toHaveLength(2)
+		expect(content).toContain("First")
+		expect(content).toContain("Answer")
 	})
 
 	it("a legacy-only deck takes a new comment as legacy: the next index, its author's lastIdx and a thread reply", async () => {

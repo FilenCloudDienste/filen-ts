@@ -1,4 +1,4 @@
-import { strToU8, zipSync } from "fflate"
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 
 // Small PresentationML packages built in memory for the reader tests: one master with title, body and footer
 // placeholders, its layouts, a theme, and the slides a test describes. Every part can be replaced or added.
@@ -254,6 +254,25 @@ export function buildPptx(options: FixtureOptions): Uint8Array {
 			Object.entries(files).map(([path, data]) => [
 				path,
 				[typeof data === "string" ? strToU8(data) : data, { mtime: new Date(2020, 0, 1) }]
+			])
+		)
+	)
+}
+
+// The same package as ISO 29500 Strict: its namespaces, relationship types and graphic URIs under purl.oclc.org.
+export function strictPptx(zip: Uint8Array): Uint8Array {
+	return zipSync(
+		Object.fromEntries(
+			Object.entries(unzipSync(zip)).map(([name, data]) => [
+				name,
+				/\.(?:xml|rels)$/u.test(name) && name !== "[Content_Types].xml"
+					? strToU8(
+							strFromU8(data).replaceAll(
+								/http:\/\/schemas\.openxmlformats\.org\/(officeDocument|drawingml|presentationml)\/2006\//gu,
+								"http://purl.oclc.org/ooxml/$1/"
+							)
+						)
+					: data
 			])
 		)
 	)

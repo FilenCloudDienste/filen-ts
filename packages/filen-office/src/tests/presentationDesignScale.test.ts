@@ -50,6 +50,17 @@ const KNOWN_SHAPE = (body: string): string =>
 	`${body}</p:sp>`
 const KNOWN = (body: string): string =>
 	`<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice xmlns:p14="${P14}" Requires="p14">${KNOWN_SHAPE(body)}</mc:Choice><mc:Fallback>${KNOWN_SHAPE(body)}</mc:Fallback></mc:AlternateContent>`
+const MEMBER = (id: number, rPr = ""): string =>
+	`<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Member ${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="1000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>` +
+	`<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"${rPr}/><a:t>y</a:t></a:r></a:p></p:txBody></p:sp>`
+// A group in both branches.
+const KNOWN_GROUP = (members: string): string => {
+	const group =
+		'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="7" name="Kept"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="2000000" cy="1000000"/><a:chOff x="1000000" y="1000000"/><a:chExt cx="2000000" cy="1000000"/></a:xfrm></p:grpSpPr>' +
+		`${members}</p:grpSp>`
+
+	return `<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice xmlns:p14="${P14}" Requires="p14">${group}</mc:Choice><mc:Fallback>${group}</mc:Fallback></mc:AlternateContent>`
+}
 // The same with text that states no size of its own (it takes its master's, which the change scales).
 const KNOWN_INHERITED_TEXT = KNOWN('<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>y</a:t></a:r></a:p></p:txBody>')
 // The same with text whose fallback states a size its Choice does not: no stated value of the read branch says how
@@ -364,6 +375,55 @@ describe("a scaled slide size change", () => {
 		const back = await partsOf(await saveEdits(h, revisionOf(await h.undo())))
 
 		expect(text(back.get("ppt/slides/slide2.xml"))).toBe(text((await partsOf(bytes)).get("ppt/slides/slide2.xml")))
+		h.close()
+	})
+
+	it("scales a kept group and its members' stated text in both branches, and undo puts them back exactly", async () => {
+		const bytes = await deck(KNOWN_GROUP(MEMBER(8, ' sz="2400"') + MEMBER(9)) + PLAIN)
+		const h = await editHarness(bytes)
+		const saved = await saveEdits(h, revisionOf(await h.command(TO_4X3)))
+		const markup = text((await partsOf(saved)).get("ppt/slides/slide2.xml"))
+		const groups = markup.match(/<p:grpSp>.*?<\/p:grpSp>/gsu) ?? []
+
+		expect(groups).toHaveLength(2)
+
+		for (const group of groups) {
+			expect(group).toContain('<a:off x="750000" y="1607250"/><a:ext cx="1500000" cy="750000"/>')
+			// The members keep their boxes in the group's space.
+			expect(group.match(/<a:off x="1000000" y="1000000"\/>/gu)).toHaveLength(2)
+			expect(numbers(group, /sz="(\d+)"/gu)).toEqual([1800])
+		}
+
+		await rebaseSession(h, bytes, saved)
+
+		const back = await partsOf(await saveEdits(h, revisionOf(await h.undo())))
+
+		expect(text(back.get("ppt/slides/slide2.xml"))).toBe(text((await partsOf(bytes)).get("ppt/slides/slide2.xml")))
+		h.close()
+	})
+
+	it("scales a kept group's member in mc:AlternateContent of its own, or refuses when its other branch could not follow", async () => {
+		const nested = (sz: number): string =>
+			`<mc:AlternateContent><mc:Choice xmlns:p14="${P14}" Requires="p14">${MEMBER(9, ' sz="1600"')}</mc:Choice><mc:Fallback>${MEMBER(9, ` sz="${String(sz)}"`)}</mc:Fallback></mc:AlternateContent>`
+		const even = await editHarness(await deck(KNOWN_GROUP(MEMBER(8, ' sz="2400"') + nested(1600))))
+		const saved = await saveEdits(even, revisionOf(await even.command(TO_4X3)))
+
+		expect(numbers(text((await partsOf(saved)).get("ppt/slides/slide2.xml")), /sz="(\d+)"/gu)).toEqual([
+			1800, 1200, 1200, 1800, 1200, 1200
+		])
+		even.close()
+
+		// The other member states the size too, which says nothing about this one's.
+		const uneven = await editHarness(await deck(KNOWN_GROUP(MEMBER(8, ' sz="2400"') + nested(2400))))
+
+		expect(await uneven.command(TO_4X3)).toMatchObject({ ok: false, refusal: "locked" })
+		uneven.close()
+	})
+
+	it("refuses a change that would scale a table in a kept group", async () => {
+		const h = await editHarness(await deck(KNOWN_GROUP(TABLE)))
+
+		expect(await h.command(TO_4X3)).toMatchObject({ ok: false, refusal: "locked" })
 		h.close()
 	})
 

@@ -86,6 +86,7 @@ const SCHEME_SLOTS: ReadonlySet<string> = new Set([
 const DECORATIVE_EXT = "{C183D7F6-B498-43B3-948B-1728B52AA6E4}"
 
 const GRAPHIC_TABLE = "http://schemas.openxmlformats.org/drawingml/2006/table"
+const GRAPHIC_TABLE_STRICT = "http://purl.oclc.org/ooxml/drawingml/table"
 const GRAPHIC_CHART = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 const GRAPHIC_CHART_STRICT = "http://purl.oclc.org/ooxml/drawingml/chart"
 const GRAPHIC_CHARTEX = "http://schemas.microsoft.com/office/drawing/2014/chartex"
@@ -328,7 +329,10 @@ class ShapeReader {
 		if (++this.count > budget) tooLarge("shapes on a slide", budget)
 	}
 
-	tree(node: number, depth: number, locked: boolean): ShapeNode[] {
+	// `locked`: the shapes sit in an mc:AlternateContent branch; `members`: those of a group of one do too, as the group
+	// itself (a Fallback read for a Choice we do not, a Zoom's frame, is not what PowerPoint shows; a branch that is, is
+	// written by member).
+	tree(node: number, depth: number, locked: boolean, members = locked): ShapeNode[] {
 		const budgets = this.context.tally.budgets
 
 		if (depth > budgets.groupDepth) tooDeep("group nesting", budgets.groupDepth)
@@ -344,7 +348,8 @@ class ShapeReader {
 				const branch = this.branch(child)
 
 				if (branch >= 0) {
-					const shapes = this.tree(branch, depth, !equationChoice(r, branch))
+					const shown = r.is(branch, G.MC, "Choice") || r.child(child, G.MC, "Choice") < 0
+					const shapes = this.tree(branch, depth, locked || !equationChoice(r, branch), members || !shown)
 
 					if (r.is(branch, G.MC, "Fallback")) applyZooms(shapes, zoomObjects(r, child))
 
@@ -366,7 +371,7 @@ class ShapeReader {
 
 			if (group !== G.P && group !== G.P14) continue
 
-			const shape = this.shape(child, local, depth)
+			const shape = this.shape(child, local, depth, members)
 
 			if (shape === undefined) continue
 			if (locked && shape.lock === undefined) shape.lock = "alternateContent"
@@ -407,7 +412,7 @@ class ShapeReader {
 		return charts > 0 ? choice : branch
 	}
 
-	private shape(node: number, local: string, depth: number): ShapeNode | undefined {
+	private shape(node: number, local: string, depth: number, members: boolean): ShapeNode | undefined {
 		const r = this.context.reader
 
 		switch (local) {
@@ -425,7 +430,7 @@ class ShapeReader {
 					r.child(r.child(node, G.P, "grpSpPr"), G.A, "xfrm")
 				)
 
-				shape.children = this.tree(node, depth + 1, false)
+				shape.children = this.tree(node, depth + 1, members)
 
 				return shape
 			}
@@ -551,7 +556,8 @@ class ShapeReader {
 		}
 
 		switch (uri) {
-			case GRAPHIC_TABLE: {
+			case GRAPHIC_TABLE:
+			case GRAPHIC_TABLE_STRICT: {
 				const tbl = r.child(graphicData, G.A, "tbl")
 
 				return tbl < 0 ? { kind: "unknown", src: sourceRef(context, node) } : { kind: "table", table: readTable(context, tbl) }
