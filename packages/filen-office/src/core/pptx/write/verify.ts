@@ -8,6 +8,7 @@ import {
 	type PartBytes,
 	type ZipChanges
 } from "../../opc/index"
+import type { TextBodyProps } from "../../drawingml/index"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS } from "../../presentation/budget"
 import { classifyHyperlink } from "../../presentation/actions"
 import {
@@ -28,7 +29,10 @@ import {
 	type ShapeNode,
 	type SlideNode,
 	type SlideRef,
-	type TableModel
+	type TableCell,
+	type TableModel,
+	type TextBody,
+	type Xfrm
 } from "../../presentation/model"
 import { Namespaces, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import { fillChild, readBlipFill, readEffects, readFill, readLine, type ReadContext } from "../read/drawing"
@@ -55,7 +59,11 @@ type PartOf = (ref: SlideRef) => string | undefined
 // The keys of a slide jump (Action { kind: "slide" }).
 const SLIDE_ACTION_KEYS: ReadonlySet<string> = new Set(["kind", "slide", "zoom", "color"])
 
-// A deep copy without source refs and with slide references as their parts (an Action { kind: "slide" }).
+// A line set to "none", as the a:ln written for it reads back.
+const NO_LINE = { fill: "none" }
+
+// A deep copy without source refs, with slide references as their parts (an Action { kind: "slide" }) and with a line
+// that is "none" as it reads back.
 function clean(value: unknown, partOf: PartOf): unknown {
 	if (value === null || typeof value !== "object") return value
 	if (value instanceof Float64Array) return new Float64Array(value)
@@ -78,7 +86,7 @@ function clean(value: unknown, partOf: PartOf): unknown {
 	for (const [key, item] of Object.entries(record)) {
 		if (key === "src" || item === undefined) continue
 
-		out[key] = clean(item, partOf)
+		out[key] = item === "none" && (key === "ln" || key === "uLn") ? NO_LINE : clean(item, partOf)
 	}
 
 	return out
@@ -94,30 +102,51 @@ function normalFill(fill: unknown): unknown {
 	return rest
 }
 
-// A cell read without a:txBody holds no paragraph; once the cell is written its body holds one empty a:p (CT_TextBody
-// holds at least one), so a body without paragraphs compares as that one. Unchanged when no cell needs it.
+// The scale and line spacing reduction are a:normAutofit's (§21.1.2.1.3: 100% and 0% when left out); with any other
+// autofit nothing is written for them.
+function normalBodyPr(bodyPr: Partial<TextBodyProps>): Partial<TextBodyProps> {
+	const { fontScale, lineSpacingReduction, ...rest } = bodyPr
+
+	return bodyPr.autofit === "normal" ? { ...rest, fontScale: fontScale ?? 1, lineSpacingReduction: lineSpacingReduction ?? 0 } : rest
+}
+
+// A body read without a paragraph (a cell without a:txBody, a shape's that lacks one) holds one empty a:p once written
+// (CT_TextBody holds at least one), so it compares as that one.
 const EMPTY_PARAGRAPHS: Paragraph[] = [{ pPr: {}, runs: [] }]
 
-function normalTable(table: TableModel): TableModel {
-	if (!table.rows.some(row => row.cells.some(cell => cell.text.paragraphs.length === 0))) return table
+function normalText(text: TextBody, props: Partial<TextBodyProps> = {}): TextBody {
+	const paragraphs = text.paragraphs.length === 0 ? EMPTY_PARAGRAPHS : text.paragraphs
+
+	return { ...text, bodyPr: normalBodyPr({ ...text.bodyPr, ...props }), paragraphs }
+}
+
+// (An a:tcPr that says nothing reads as empty properties, the same as none.)
+function normalCell(cell: TableCell): TableCell {
+	const { props, text, ...rest } = cell
 
 	return {
-		...table,
-		rows: table.rows.map(row => ({
-			...row,
-			cells: row.cells.map(cell =>
-				cell.text.paragraphs.length === 0 ? { ...cell, text: { ...cell.text, paragraphs: EMPTY_PARAGRAPHS } } : cell
-			)
-		}))
+		...rest,
+		...(props === undefined || Object.values(props).every(value => value === undefined) ? {} : { props }),
+		text: normalText(text)
 	}
+}
+
+function normalTable(table: TableModel): TableModel {
+	return { ...table, rows: table.rows.map(row => ({ ...row, cells: row.cells.map(normalCell) })) }
+}
+
+// A group without a child space maps its children one to one: its child space is its own box.
+function normalXfrm(shape: ShapeNode): Xfrm | undefined {
+	const xfrm = shape.xfrm
+
+	if (shape.kind !== "grpSp" || xfrm === undefined) return xfrm
+
+	return { ...xfrm, chX: xfrm.chX ?? xfrm.x, chY: xfrm.chY ?? xfrm.y, chCx: xfrm.chCx ?? xfrm.cx, chCy: xfrm.chCy ?? xfrm.cy }
 }
 
 function normalShape(shape: ShapeNode, partOf: PartOf): Record<string, unknown> {
 	const props = shape.props
-	const text =
-		shape.text === undefined
-			? undefined
-			: { ...shape.text, bodyPr: props?.bodyPr === undefined ? shape.text.bodyPr : { ...shape.text.bodyPr, ...props.bodyPr } }
+	const text = shape.text === undefined ? undefined : normalText(shape.text, props?.bodyPr)
 
 	return clean(
 		{
@@ -128,7 +157,7 @@ function normalShape(shape: ShapeNode, partOf: PartOf): Record<string, unknown> 
 			alt: shape.alt,
 			ph: shape.ph,
 			txBox: shape.txBox,
-			xfrm: shape.xfrm,
+			xfrm: normalXfrm(shape),
 			style: shape.style,
 			actions: shape.actions,
 			text,

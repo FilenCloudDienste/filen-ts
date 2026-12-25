@@ -75,6 +75,23 @@ function withChildFields(out: Xfrm, child: Xfrm): Xfrm {
 	return out
 }
 
+// A group's box without a child space (no a:chOff/a:chExt) maps its children one to one (ECMA-376 §20.1.7.5): a new
+// box takes the child space the children were placed in, the old box (or the new one when it had none), so they
+// move and scale with the group.
+export function withChildSpace(xfrm: Xfrm, prior: Xfrm | undefined): Xfrm {
+	if (xfrm.chX !== undefined || xfrm.chY !== undefined || xfrm.chCx !== undefined || xfrm.chCy !== undefined) return { ...xfrm }
+
+	const space = prior ?? xfrm
+
+	return {
+		...xfrm,
+		chX: space.chX ?? space.x,
+		chY: space.chY ?? space.y,
+		chCx: space.chCx ?? space.cx,
+		chCy: space.chCy ?? space.cy
+	}
+}
+
 // A member's box in its group's parent space. A mirrored group mirrors its members: each flips too, and its turn runs
 // the other way. A member group keeps its own child space.
 export function childInParent(group: Xfrm, child: Xfrm): Xfrm {
