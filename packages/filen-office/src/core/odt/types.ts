@@ -45,8 +45,9 @@ export type OdtLossyReason =
 	| "bookmark"
 	// Shapes drawn through their geometry: connectors, measures, groups flattened, unknown preset types.
 	| "shapeApproximated"
-	// Fields with no WordprocessingML equivalent (variables, sequences, conditional text, database fields):
-	// their shown result is kept as text.
+	// Fields with no WordprocessingML equivalent (variables, sequences, conditional text, database fields, the number of
+	// another page than the current one): their shown result is kept as text, but for a page number in a header or footer,
+	// whose one result would repeat on every page: the current page's is shown.
 	| "fieldAsText"
 	// text:section protection, unbalanced columns, or section-level note collection.
 	| "sectionProperties"
@@ -65,7 +66,8 @@ export type OdtLossyReason =
 	| "macros"
 
 export interface OdtOrigin {
-	// The ODF stream the block was read from, and its byte span [start, end) there.
+	// The ODF stream the block was read from, and its byte span [start, end) there: empty for a paragraph the translation
+	// adds after a table, the section's end in it.
 	readonly stream: "content.xml" | "styles.xml"
 	readonly start: number
 	readonly end: number
@@ -124,8 +126,12 @@ export interface OdtTranslation {
 	// The space above and below (twips) of each table of the body that has some, by its index among the body's blocks:
 	// the paragraphs beside it carry it (Translator.spaceTable).
 	readonly tableSpacing?: ReadonlyMap<number, OdtTableSpacing>
+	// The body's blocks, by index, that only end a section after a table: of no element (BodyFlow.closeSection).
+	readonly carriers?: ReadonlySet<number>
 	// The office:name of each named annotation, by the w:id of the comment it became.
 	readonly annotationNames?: ReadonlyMap<string, string>
+	// The text:id of each note that has one, by its kind and the w:id it became ("footnote:1", "endnote:1").
+	readonly noteIds?: ReadonlyMap<string, string>
 }
 
 export interface OdtTableSpacing {

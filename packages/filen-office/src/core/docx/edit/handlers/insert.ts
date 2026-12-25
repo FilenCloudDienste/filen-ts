@@ -1,4 +1,4 @@
-import { Fragment, Slice, type Mark, type Node } from "prosemirror-model"
+import { Fragment, Slice, type Mark, type Node, type ResolvedPos } from "prosemirror-model"
 import { TextSelection, type EditorState, type Transaction } from "prosemirror-state"
 import { closeHistory } from "prosemirror-history"
 import {
@@ -20,6 +20,7 @@ import { NO_SOURCE, docxSchema } from "../schema"
 import { inCell } from "../tables/map"
 import { Ns } from "../../model/namespaces"
 import { openDocumentTranslation } from "../../layout/geometry"
+import { marksBesideLink, openDocumentLinkMarks } from "../linkLook"
 import { holdsOnlyText, linkText, selectedLink, selectionHasLink } from "../snapshot/formats"
 import { emptyParagraph, splitInto } from "../split"
 import { holdsSectionBreak } from "./formatting"
@@ -67,13 +68,16 @@ function breakBefore(context: StoryCommandContext, type: "page" | "column"): Tra
 		return tr.scrollIntoView()
 	}
 
-	const tr = context.state.tr.replaceSelectionWith(nodes.break.create({ type }), true)
+	const tr = context.session.formats.besideLink(context.state.tr).replaceSelectionWith(nodes.break.create({ type }), true)
 
 	return tr.split(tr.selection.from).scrollIntoView()
 }
 
 function lineBreak(context: StoryCommandContext): Transaction | null {
-	return context.state.tr.replaceSelectionWith(nodes.break.create({ type: "textWrapping" }), true).scrollIntoView()
+	return context.session.formats
+		.besideLink(context.state.tr)
+		.replaceSelectionWith(nodes.break.create({ type: "textWrapping" }), true)
+		.scrollIntoView()
 }
 
 // The border Word's AutoFormat gives a "---" paragraph: a single line of 3/4 point, 1 point below the text.
@@ -212,9 +216,10 @@ function headingText(doc: Node, pos: number): string | undefined {
 	return text === "" || !insertableText(text) ? undefined : text
 }
 
-// Content marks after a link without the link and the look it got for being one: what is typed after a link
-// the caret leaves.
-function withoutLink(context: DocxEditContext, marksOf: readonly Mark[]): readonly Mark[] {
+// The marks at the end of a link (`$pos`) without the link and the look it got for being one: what is typed after a
+// link the caret leaves.
+function withoutLink(context: DocxEditContext, $pos: ResolvedPos): readonly Mark[] {
+	const marksOf = marksBesideLink(context, $pos) ?? $pos.marks()
 	// The underline went with a link's colour (see linkFormatting).
 	const colored = marksOf.some(mark => mark.type === marks.color && isLinkFormatting(context, mark))
 
@@ -335,9 +340,7 @@ function setLink(context: StoryCommandContext, command: Cmd<"link.set">): Transa
 	if (selection.empty) {
 		tr.setSelection(TextSelection.create(tr.doc, to))
 		// What is typed next is no part of the link and does not look like one (as in Word).
-		tr.setStoredMarks(
-			existing === undefined ? marks.link.removeFromSet(before) : withoutLink(context.context, tr.doc.resolve(to).marks())
-		)
+		tr.setStoredMarks(existing === undefined ? marks.link.removeFromSet(before) : withoutLink(context.context, tr.doc.resolve(to)))
 	}
 
 	return tr.scrollIntoView()
@@ -353,7 +356,17 @@ function removeLink(context: StoryCommandContext): Transaction | null {
 
 	if (to <= from) return null
 
-	const tr = state.tr.removeMark(from, to, marks.link)
+	const tr = state.tr
+	const linked = runPiecesIn(tr.doc, [{ from, to }])
+	const looks = linked.map(piece => openDocumentLinkMarks(context.context, piece.node.marks))
+
+	for (const type of new Set(looks.flatMap(look => look.map(mark => mark.type))))
+		changeMarks(tr, linked, type, (piece, k) =>
+			looks[k]?.some(mark => mark.type === type) === true ? undefined : type.isInSet(piece.node.marks)
+		)
+
+	tr.removeMark(from, to, marks.link)
+
 	const pieces = runPiecesIn(tr.doc, [{ from, to }])
 	const ofLink = (piece: { readonly node: Node }, type: typeof marks.color): boolean =>
 		piece.node.marks.some(mark => mark.type === type && isLinkFormatting(context.context, mark))

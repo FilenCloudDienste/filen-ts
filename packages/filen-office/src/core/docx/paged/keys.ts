@@ -42,7 +42,11 @@ export function splitParagraph(state: EditorState, formats: FormatResolver): Tra
 		return tr.scrollIntoView()
 	}
 
-	const marks = atEnd ? (empty ? caretMarks(state, formats) : $from.marks()).filter(mark => RUN_FORMATTING.has(mark.type)) : null
+	const marks = atEnd
+		? (empty ? caretMarks(state, formats) : (formats.besideLink(tr).storedMarks ?? $from.marks())).filter(mark =>
+				RUN_FORMATTING.has(mark.type)
+			)
+		: null
 	const next = atEnd ? formats.nextStyle(paragraph) : undefined
 
 	const changed = {
@@ -74,17 +78,22 @@ function holdsNoContent(paragraph: Node, from: number, to: number): boolean {
 	return true
 }
 
-export function lineBreak(state: EditorState): Transaction | null {
+// `formats`: the story's, for the marks the break takes beside a link (FormatResolver.besideLink).
+export function lineBreak(state: EditorState, formats?: FormatResolver): Transaction | null {
 	if (!state.selection.$from.parent.isTextblock) return null
 
-	return state.tr.replaceSelectionWith(docxSchema.nodes.break.create({ type: "textWrapping" }), true).scrollIntoView()
+	const tr = formats?.besideLink(state.tr) ?? state.tr
+
+	return tr.replaceSelectionWith(docxSchema.nodes.break.create({ type: "textWrapping" }), true).scrollIntoView()
 }
 
-// A tab character in place of the selection.
-export function insertTab(state: EditorState): Transaction | null {
+// A tab character in place of the selection (`formats` as lineBreak).
+export function insertTab(state: EditorState, formats?: FormatResolver): Transaction | null {
 	if (!state.selection.$from.parent.isTextblock) return null
 
-	return state.tr.replaceSelectionWith(docxSchema.nodes.tab.create(), true).scrollIntoView()
+	const tr = formats?.besideLink(state.tr) ?? state.tr
+
+	return tr.replaceSelectionWith(docxSchema.nodes.tab.create(), true).scrollIntoView()
 }
 
 // Tab and Shift+Tab in a table (the innermost one holding both ends of the selection): the next (previous)

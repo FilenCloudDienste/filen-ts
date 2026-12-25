@@ -1,3 +1,4 @@
+import { ODF_LINK_COLOR, ODF_LINK_STYLE } from "../docx/layout/geometry"
 import {
 	parseLength,
 	parsePercent,
@@ -5,7 +6,9 @@ import {
 	type OdfStyle,
 	type OdfStyleResolver,
 	type OdfStyleSheet,
-	type StyleScope
+	type StyleScope,
+	oneBreak,
+	settleFontColor
 } from "../odf/index"
 import { dropCapOf, type DropCap } from "./dropCap"
 import { odfHyphenates } from "./hyphenation"
@@ -70,6 +73,72 @@ export interface StyleOptions {
 
 const NO_ATTRIBUTES: Attributes = new Map()
 
+// What the spans and links around text make of it: the character style it names and its direct properties.
+export interface SpanLook {
+	readonly styleId: string | undefined
+	readonly own: Attributes
+	// In a link that names no style: the look without the link's, which text naming a character style goes by.
+	readonly unlinked?: SpanLook
+}
+
+const NO_LOOK: SpanLook = { styleId: undefined, own: NO_ATTRIBUTES }
+
+// The look of a link that names no style where the document has no ODF_LINK_STYLE.
+const LINK_LOOK: Attributes = new Map([
+	["fo:color", `#${ODF_LINK_COLOR}`],
+	["style:text-underline-style", "solid"],
+	["style:text-underline-width", "auto"],
+	["style:text-underline-color", "font-color"]
+])
+
+const LINE_PROPERTY = /^style:text-(underline|overline|line-through)-/u
+const LINE_KIND = /^style:text-(?:underline|overline|line-through)-(?:style|type)$/u
+const FONT_PROPERTY = /^(?:fo|style):font-(?:name|family|family-generic|style-name|pitch|charset)(-asian|-complex)?$/u
+const LANGUAGE_PROPERTY = /^(?:fo|style):(?:language|country|script|rfc-language-tag)(-asian|-complex)?$/u
+
+// The property an attribute gives a part of: a line's style, width and colour, a font's name or family, a language and
+// its country, either form of the text colour.
+function propertyOf(name: string): string {
+	const line = LINE_PROPERTY.exec(name)
+
+	if (line !== null) return line[1] ?? name
+
+	const font = FONT_PROPERTY.exec(name)
+
+	if (font !== null) return `font${font[1] ?? ""}`
+
+	const language = LANGUAGE_PROPERTY.exec(name)
+
+	if (language !== null) return `language${language[1] ?? ""}`
+
+	return name === "style:use-window-font-color" ? "fo:color" : name
+}
+
+// The text properties `over` over those around it.
+export function textOver(around: Attributes, over: Attributes): Attributes {
+	const out = new Map([...around, ...over])
+
+	settleFontColor(out, over)
+
+	return out
+}
+
+// `attributes` without what `over` sets too: a whole property, a line's once `over` says what line it is (a width or a
+// colour alone replaces that alone).
+function without(attributes: Attributes, over: Attributes): Attributes {
+	if (attributes.size === 0 || over.size === 0) return attributes
+
+	const set = new Set<string>()
+
+	for (const name of over.keys()) set.add(LINE_PROPERTY.test(name) && !LINE_KIND.test(name) ? name : propertyOf(name))
+
+	const out = new Map<string, string>()
+
+	for (const [name, value] of attributes) if (!set.has(name) && !set.has(propertyOf(name))) out.set(name, value)
+
+	return out
+}
+
 // Own attributes with their resolved values (a percent of the parent's size becomes a length).
 function ownResolved(own: Attributes | undefined, resolved: Attributes): Attributes {
 	if (own === undefined || own.size === 0) return NO_ATTRIBUTES
@@ -77,6 +146,16 @@ function ownResolved(own: Attributes | undefined, resolved: Attributes): Attribu
 	const out = new Map<string, string>()
 
 	for (const [name, value] of own) out.set(name, resolved.get(name) ?? value)
+
+	return out
+}
+
+// A paragraph style's own attributes with their resolved values: one break (oneBreak), one after it said to be none
+// before it where that of `parent` (its parent's resolved) is a page break before it.
+function ownParagraph(own: Attributes | undefined, resolved: Attributes, parent: Attributes): Map<string, string> {
+	const out = new Map(ownResolved(own === undefined ? undefined : oneBreak(own), resolved))
+
+	if (out.has("fo:break-after") && parent.get("fo:break-before") === "page") out.set("fo:break-before", "auto")
 
 	return out
 }
@@ -135,7 +214,7 @@ export class StyleMapper {
 				styleId: parent === undefined ? undefined : this.paragraphStyleId(parent),
 				reasons: parent === undefined ? NO_REASONS : this.reasons("paragraph", parent),
 				inheritedTabs: this.inheritedTabs(parent),
-				paragraph: ownResolved(own?.attributes, resolvedParagraph),
+				paragraph: ownParagraph(own?.attributes, resolvedParagraph, this.resolvedCommon(parent)),
 				children: own?.children ?? [],
 				text: ownResolved(odf.properties.get("text")?.attributes, resolvedText),
 				ownIndent: own !== undefined && setsIndent(own.attributes),
@@ -169,6 +248,10 @@ export class StyleMapper {
 		return style
 	}
 
+	private resolvedCommon(name: string | undefined): Attributes {
+		return this.resolver.resolve("paragraph", name, "styles").properties("paragraph").attributes
+	}
+
 	// A text style (text:span, text:a) as rStyle plus its direct attributes.
 	text(
 		name: string | undefined,
@@ -190,6 +273,70 @@ export class StyleMapper {
 				this.resolver.resolve("text", name, scope).properties("text").attributes
 			)
 		}
+	}
+
+	// The look of text in a span or link (`inner`, as text() gives it) with those around it: ODF adds up all of them, the
+	// innermost winning, where a run names one character style. It names the innermost; what those around it say beyond
+	// that style is direct.
+	nested(outer: SpanLook | undefined, inner: SpanLook): SpanLook {
+		if (outer === undefined) return inner
+
+		if (inner.styleId === undefined) {
+			const own = inner.own.size === 0 ? outer.own : outer.own.size === 0 ? inner.own : textOver(outer.own, inner.own)
+
+			return {
+				styleId: outer.styleId,
+				own,
+				...(outer.unlinked === undefined ? {} : { unlinked: this.nested(outer.unlinked, inner) })
+			}
+		}
+
+		const around = outer.unlinked ?? outer
+		const named = this.commonText(inner.styleId)
+		const outerNamed =
+			around.styleId === undefined || around.styleId === inner.styleId ? NO_ATTRIBUTES : this.commonText(around.styleId)
+		const kept = new Map([...without(without(outerNamed, around.own), named), ...without(around.own, named)])
+
+		return { styleId: inner.styleId, own: kept.size === 0 ? inner.own : new Map([...without(kept, inner.own), ...inner.own]) }
+	}
+
+	// The look of a link that names no style: the document's own link style's, else LibreOffice's default, beneath what
+	// any span says. As direct properties: its text names no character style.
+	linked(around: SpanLook | undefined): SpanLook {
+		if (around?.styleId !== undefined) return around
+
+		const unlinked = around ?? NO_LOOK
+		const link =
+			this.sheet.commonStyle("text", ODF_LINK_STYLE) === undefined
+				? LINK_LOOK
+				: this.commonText(this.characterStyleId(ODF_LINK_STYLE))
+
+		return { styleId: undefined, own: new Map([...without(link, unlinked.own), ...unlinked.own]), unlinked }
+	}
+
+	private readonly commonTextCache = new Map<string, Attributes>()
+
+	// The text properties a character style of ours gives with the styles it is based on (not the family's defaults,
+	// which every text has).
+	private commonText(styleId: string): Attributes {
+		let found = this.commonTextCache.get(styleId)
+
+		if (found === undefined) {
+			const resolved = this.resolver.resolve("text", styleId.slice(this.characterStyleId("").length), "styles")
+			const attributes = resolved.properties("text").attributes
+			const out = new Map<string, string>()
+
+			for (const style of resolved.chain) {
+				if (style.isDefault) continue
+
+				for (const name of style.properties.get("text")?.attributes.keys() ?? []) out.set(name, attributes.get(name) ?? "")
+			}
+
+			found = out
+			this.commonTextCache.set(styleId, found)
+		}
+
+		return found
 	}
 
 	// rPr for text with `attributes` direct (merged paragraph and span properties), cached by key.
@@ -372,9 +519,14 @@ export class StyleMapper {
 		const resolvedText = resolved.properties("text").attributes
 		const own = style.properties.get("paragraph")
 		const ownIndent = own !== undefined && setsIndent(own.attributes)
+		const paragraph = ownParagraph(own?.attributes, resolvedParagraph, this.resolvedCommon(style.parent))
+
+		// Of both breaks the one after it stands (oneBreak): none before it, whatever style it is based on later.
+		if (own?.attributes.has("fo:break-before") === true && !paragraph.has("fo:break-before")) paragraph.set("fo:break-before", "auto")
+
 		const ownTabs = own?.children.some(child => child.name === "style:tab-stops") === true
 		const pPr = paragraphProperties(
-			ownResolved(own?.attributes, resolvedParagraph),
+			paragraph,
 			own?.children ?? [],
 			resolvedParagraph,
 			{

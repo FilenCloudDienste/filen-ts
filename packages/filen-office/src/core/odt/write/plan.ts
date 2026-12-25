@@ -5,6 +5,7 @@ import { OdfStyleSheet } from "../../odf/styles"
 import { sliceClock } from "../../slicing"
 import { turn, type RtfJob } from "../../rtf/turns"
 import { Namespaces, NodeKind, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, utf8Part, type XmlDocument } from "../../xml/index"
+import { deletedParagraphs } from "../changes"
 import { StyleMapper } from "../styles"
 import type { PictureSize } from "../frames"
 import { configBoolean } from "../translate"
@@ -125,6 +126,8 @@ export interface UnitTree {
 	readonly shift: number
 	// The flow blocks the translator made of it, in order: paragraphs and tables, with their elements.
 	readonly emitters: readonly number[] | undefined
+	// Those elements also where the translator added blocks that have none (a section's carrier).
+	readonly elements: readonly number[]
 	// Why it may not be rewritten (an element a rewrite would lose); undefined when it may.
 	readonly opaque: string | undefined
 	// The same for each block (by emitter), and for the structure around them (a list's attributes...): a block
@@ -139,7 +142,8 @@ export interface UnitTree {
 export interface ChangeRecord {
 	readonly kind: "insertion" | "deletion" | "format" | "other"
 	readonly simple: boolean
-	// A deletion's paragraphs (text:p and text:h): past one, it took the paragraph marks between them.
+	// The paragraphs a deletion holds, as the translation shows them (deletedParagraphs): past one, it took the
+	// paragraph marks between them. One of several changes of its text ("other") too.
 	readonly paragraphs: number
 	// The text:changed-region's span in content.xml.
 	readonly start: number
@@ -625,6 +629,7 @@ export class OdtPlan {
 			node,
 			shift: start - open.length,
 			emitters: emitters.length === unit.origin.count ? emitters : undefined,
+			elements: emitters,
 			opaque,
 			blockOpaque: emitters.length === unit.origin.count ? blockOpaque : undefined,
 			structuralOpaque,
@@ -748,7 +753,7 @@ export class OdtPlan {
 				if (name === "text:change") {
 					const record = this.changeRecords().get(attributeOf(document, namespaces, child, "text:change-id") ?? "")
 
-					if (record?.kind === "deletion" && record.paragraphs > 1) breaks += record.paragraphs - 1
+					if (record !== undefined && record.paragraphs > 1) breaks += record.paragraphs - 1
 				} else walk(child)
 			}
 		}
@@ -762,8 +767,8 @@ export class OdtPlan {
 
 	// The source's tracked-change records by id (text:changed-region in text:tracked-changes, Part 3 §5.5.2), each
 	// with its span in content.xml. Simple: one insertion, deletion or format change whose change info is an author and
-	// a date and, for a deletion, paragraphs holding no change marks, one alone holding content (all a rewrite records
-	// anew).
+	// a date and, for a deletion, paragraphs out of lists holding no change marks, one alone holding content (all a
+	// rewrite records anew).
 	changeRecords(): Map<string, ChangeRecord> {
 		if (this.records !== undefined) return this.records
 
@@ -821,7 +826,8 @@ export class OdtPlan {
 					return attribute.name.startsWith("xmlns") || name === "text:id" || name === "xml:id"
 				})
 			let info = 0
-			let paragraphs = 0
+			const deletion = changes.find(child => named(child) === "text:deletion")
+			const held = deletion === undefined ? undefined : deletedParagraphs(document, named, deletion)
 			// Text to record in a lone paragraph: a deletion of nothing the translation reads would be left out unseen.
 			let shown = false
 
@@ -840,8 +846,6 @@ export class OdtPlan {
 
 					simple = parts.every((part, k) => (part === "dc:creator" || part === "dc:date") && parts.indexOf(part) === k)
 				} else if ((name === "text:p" || name === "text:h") && kind === "deletion") {
-					paragraphs++
-
 					if (!simple) continue
 
 					const raw = decodeUtf8(document.raw(child))
@@ -850,6 +854,8 @@ export class OdtPlan {
 					else if (document.textContent(child).trim() !== "" || /:(?:s|tab|line-break)[\s/>]/u.test(raw)) shown = true
 				} else simple = false
 			}
+
+			const paragraphs = held?.paragraphs.length ?? 0
 
 			records.set(id, {
 				kind,

@@ -365,7 +365,7 @@ function insertCrossReference(editor: PagedEditor, input: CrossReferenceInput): 
 		result: ""
 	})
 	// (The selection maps over the bookmark's markers.)
-	tr.replaceSelectionWith(field, true)
+	session.formats.besideLink(tr).replaceSelectionWith(field, true)
 
 	const pos = tr.selection.from - field.nodeSize
 	const inserted = tr.doc.nodeAt(pos)

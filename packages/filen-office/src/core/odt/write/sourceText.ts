@@ -11,11 +11,15 @@ import { FIELDS_AS_TEXT, PASS_THROUGH_INLINE } from "../translator"
 
 export interface SourceText {
 	readonly text: string
-	// Per UTF-16 unit of `text`: the span style giving it (undefined: none), null where spans nest or a link styles it.
+	// Per UTF-16 unit of `text`: the span style giving it (undefined: none), those of spans in spans joined by SPAN_PATH,
+	// outermost first; null where a link styles it.
 	readonly styles: readonly (string | null | undefined)[]
 	// The edited paragraph is a new one (a split's half): its runs were written anew, naming no source span.
 	readonly fresh?: boolean
 }
+
+// Between the styles of spans in spans.
+export const SPAN_PATH = "\u0000"
 
 // A unit standing for an object (a picture, a note, a comment, a field's result).
 export const OBJECT = "￼"
@@ -107,7 +111,11 @@ export function odfText(document: XmlDocument, namespaces: Namespaces, paragraph
 				case "text:span": {
 					const own = textAttribute(document, namespaces, child, "style-name")
 
-					walk(child, own === undefined ? style : style === undefined ? own : null, counted)
+					walk(
+						child,
+						own === undefined ? style : typeof style === "string" ? `${style}${SPAN_PATH}${own}` : style === null ? null : own,
+						counted
+					)
 					break
 				}
 				case "text:a": {
@@ -252,9 +260,15 @@ export function wmlText(document: XmlDocument, paragraph: number, comments = tru
 export interface TextMapping {
 	readonly styles: readonly (string | null | undefined)[]
 	readonly aligned: Uint8Array
-	// The edited paragraph's runs still name the source spans they came from (w:rsidR): a run naming none is none's.
+	// The edited paragraph's runs still name the source spans they came from (w:rsidR): a run naming none is none's, but
+	// for a character known to be the source's (`known`). False where the text is the source's: formatting part of a run
+	// leaves the name on its first piece alone.
 	readonly origins?: boolean
+	known?(at: number): boolean
 }
+
+// Stretches of one style looked for between two edits, at most.
+const MAX_STRETCHES = 256
 
 export function mapText(source: SourceText, edited: string): TextMapping {
 	const text = source.text
@@ -274,6 +288,9 @@ export function mapText(source: SourceText, edited: string): TextMapping {
 
 	const styles: (string | null | undefined)[] = new Array<string | null | undefined>(length)
 	const aligned = new Uint8Array(length)
+	// The source character each edited one is, past the start and end by a stretch of one style (`known`).
+	const moved = new Map<number, number>()
+	const placeOf = (at: number): number => (at < head ? at : at >= length - tail ? text.length - (length - at) : (moved.get(at) ?? -1))
 
 	for (let k = 0; k < head; k++) {
 		styles[k] = source.styles[k]
@@ -289,7 +306,67 @@ export function mapText(source: SourceText, edited: string): TextMapping {
 
 	for (let k = head; k < length - tail; k++) styles[k] = between
 
-	return { styles, aligned, origins: source.fresh !== true }
+	// The stretch of one style around the source's character `place`, and where the edited text has it: undefined unless
+	// each text has it once.
+	const stretchAt = (place: number): { readonly from: number; readonly to: number; readonly at: number | undefined } => {
+		let from = place
+		let to = place + 1
+
+		while (from > 0 && source.styles[from - 1] === source.styles[place]) from--
+		while (to < text.length && source.styles[to] === source.styles[place]) to++
+
+		const value = text.slice(from, to)
+		const at = edited.indexOf(value)
+		const once = at >= 0 && edited.indexOf(value, at + 1) < 0 && text.indexOf(value) === from && text.indexOf(value, from + 1) < 0
+
+		return { from, to, at: once ? at : undefined }
+	}
+	// One stretch typed or deleted: only characters like those beside it, where it could stand as well, are in doubt.
+	const single = head + tail === Math.min(length, text.length)
+	let doubt = 0
+
+	while (single && doubt < head && edited.charCodeAt(length - 1 - tail - doubt) === text.charCodeAt(text.length - 1 - tail - doubt))
+		doubt++
+
+	// More than one: spans whole between the first and the last.
+	if (!single) {
+		let left = MAX_STRETCHES
+
+		for (let place = head; place < text.length - tail && left > 0;) {
+			const style = source.styles[place]
+
+			if (style === undefined || style === null) {
+				place++
+
+				continue
+			}
+
+			const { from, to, at } = stretchAt(place)
+
+			if (at !== undefined && from >= head && to <= text.length - tail && at >= head && at + to - from <= length - tail)
+				for (let k = 0; k < to - from; k++) {
+					styles[at + k] = style
+					aligned[at + k] = 1
+					moved.set(at + k, from + k)
+				}
+
+			place = to
+			left--
+		}
+	}
+
+	let stretch = { from: 0, to: 0, at: undefined as number | undefined }
+	const known = (at: number): boolean => {
+		const place = placeOf(at)
+
+		if (place < 0) return false
+		if (single && (at < head - doubt || at >= head)) return true
+		if (place < stretch.from || place >= stretch.to) stretch = stretchAt(place)
+
+		return stretch.at === at - (place - stretch.from)
+	}
+
+	return { styles, aligned, origins: source.fresh !== true && edited !== text, known }
 }
 
 // The source paragraph's text when its translation (`translated`, wmlText) reads the same, so characters count alike.

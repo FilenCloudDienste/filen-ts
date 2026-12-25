@@ -316,6 +316,81 @@ describe("ODT writer fidelity", () => {
 		expect(await reasons('style:font-weight-asian="bold"')).toBe(1)
 		expect(await reasons('fo:font-weight="bold" style:font-weight-asian="bold" fo:hyphenate="false"')).toBeUndefined()
 	})
+	describe("formatting the middle of a span keeps its untranslated properties on it and on the text after it", () => {
+		const OVERLINE = 'style:text-overline-style="solid" style:text-overline-width="auto" style:text-overline-color="font-color"'
+		const ASIAN = 'style:font-size-asian="20pt"'
+		const bold = async (e: Editing, from: number, to: number): Promise<void> => {
+			select(e, paragraphAt(e, 0) + 1 + from, paragraphAt(e, 0) + 1 + to)
+			await e.editor.execute({ type: "format.bold" })
+		}
+		// The properties of the span around each piece of text saved.
+		const pieces = async (properties: string, text: string, edit: (e: Editing) => Promise<void>): Promise<[string, string][]> => {
+			const xml = await zipPartText(
+				await save(
+					{
+						automatic: `<style:style style:name="T1" style:family="text"><style:text-properties ${properties}/></style:style>`,
+						body: `<text:p>a ${`<text:span text:style-name="T1">${text}</text:span>`} x</text:p>`
+					},
+					edit
+				)
+			)
+
+			return [...xml.matchAll(/<text:span text:style-name="([^"]*)">([^<]*)<\/text:span>/gu)].map(([, name = "", value = ""]) => [
+				value,
+				new RegExp(`<style:style style:name="${name}"[^>]*><style:text-properties([^>]*)/>`, "u").exec(xml)?.[1] ?? ""
+			])
+		}
+
+		it.each([
+			["an overline", OVERLINE, "overlined words"],
+			["an East Asian size", ASIAN, "漢字かな漢字"]
+		])("%s", async (_name, properties, text) => {
+			const saved = await pieces(properties, text, e => bold(e, 4, 6))
+
+			expect(saved.map(([value]) => value)).toEqual([text.slice(0, 2), text.slice(2, 4), text.slice(4)])
+
+			for (const [value, style] of saved) {
+				expect(style).toContain(properties.split(" ")[0])
+				expect(style.includes("fo:font-weight")).toBe(value === text.slice(2, 4))
+			}
+		})
+
+		it.each([
+			["typed before", async (e: Editing) => typeAt(0, 0, "ZZ")(e), "ov", "er", "lined words"],
+			["typed after it in the span", async (e: Editing) => typeAt(0, 12, "ZZ")(e), "ov", "er", "words"],
+			[
+				"typed before and after",
+				async (e: Editing) => {
+					typeAt(0, 18, "YY")(e)
+					typeAt(0, 0, "ZZ")(e)
+				},
+				"ov",
+				"er",
+				"lined words"
+			],
+			[
+				"deleted after",
+				async (e: Editing) => {
+					const at = paragraphAt(e, 0) + 1
+
+					e.session.dispatch(e.session.state.tr.delete(at + 11, at + 17))
+				},
+				"ov",
+				"er",
+				"lined"
+			]
+		])("with text %s", async (_name, also, first, middle, last) => {
+			const saved = await pieces(OVERLINE, "overlined words", async e => {
+				await bold(e, 4, 6)
+				await also(e)
+			})
+			const overlined = saved.filter(([, style]) => style.includes("overline-style")).map(([value]) => value)
+
+			expect(overlined[0]).toBe(first)
+			expect(overlined[1]).toBe(middle)
+			expect(overlined.join("")).toContain(last)
+		})
+	})
 	it("striking text through in a paragraph whose style states no line's type (LibreOffice's form of none) shows", async () => {
 		const bytes = await save(
 			{

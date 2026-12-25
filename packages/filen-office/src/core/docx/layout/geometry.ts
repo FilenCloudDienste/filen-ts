@@ -92,6 +92,10 @@ export const ODF_LINE_GAP = "line-gap"
 // "<remain> <push> <word>": fo:hyphenation-remain-char-count, fo:hyphenation-push-char-count and
 // loext:hyphenation-word-char-count, which WordprocessingML has no setting for.
 export const ODF_HYPHENATION = "hyphenation-chars"
+// The character style LibreOffice gives a link that names none (a translation's style id is "T_" and its name), and the
+// colour, underlined, such a link has where the document lacks it.
+export const ODF_LINK_STYLE = "Internet_20_link"
+export const ODF_LINK_COLOR = "000080"
 
 function hyphenationChars(settings: DocxSettings): readonly [number, number, number] | undefined {
 	const value = settings.compatSettings.find(setting => setting.name === ODF_HYPHENATION && setting.uri === ODF_STYLE_NS)?.value

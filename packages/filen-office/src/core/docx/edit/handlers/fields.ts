@@ -636,7 +636,7 @@ export function insertField(editor: PagedEditor, instruction: string, extras?: F
 		result: ""
 	})
 	// The field takes the formatting at the caret (its w:lang the language its result is in), as typed text does.
-	const tr = session.state.tr.replaceSelectionWith(field, true)
+	const tr = session.formats.besideLink(session.state.tr).replaceSelectionWith(field, true)
 	const pos = tr.selection.from - field.nodeSize
 	const inserted = tr.doc.nodeAt(pos)
 
@@ -674,7 +674,7 @@ function insertDateText(editor: PagedEditor, format: string): boolean {
 	if (session.readOnly || !inParagraph(session.state)) return false
 
 	const field = nodes.field.create({ src: NO_SOURCE, end: NO_SOURCE, type: "DATE", instruction: ` DATE \\@ "${format}" ` })
-	const probe = session.state.tr.replaceSelectionWith(field, true)
+	const probe = session.formats.besideLink(session.state.tr).replaceSelectionWith(field, true)
 	const pos = probe.selection.from - field.nodeSize
 	const inserted = probe.doc.nodeAt(pos)
 	// Evaluated as inserted: with the caret's formatting, its w:lang the language the date is in.
@@ -683,7 +683,11 @@ function insertDateText(editor: PagedEditor, format: string): boolean {
 			? new FieldEvaluation(pagedFieldHost(editor), session, session.context.identity.now(), probe.doc).result(inserted, pos)
 			: undefined
 
-	return text !== undefined && text !== "" && session.dispatch(session.state.tr.insertText(text).scrollIntoView())
+	return (
+		text !== undefined &&
+		text !== "" &&
+		session.dispatch(session.formats.besideLink(session.state.tr).insertText(text).scrollIntoView())
+	)
 }
 
 // Whether Unlink Fields turns `node` into text: not a field deleted while tracking, nor a legacy check box or

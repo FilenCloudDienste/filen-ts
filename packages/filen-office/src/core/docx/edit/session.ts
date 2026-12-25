@@ -959,12 +959,12 @@ export class DocxEditorSession {
 	}
 
 	// The marks a view gives text typed or composed at the caret of `state` (this session's), where they are not
-	// the caret's own (ProseMirror's choice): a paragraph mark's formatting in a paragraph holding no content.
-	// Undefined elsewhere, so the view leaves typing to the browser.
+	// the caret's own (ProseMirror's choice): a paragraph mark's formatting in a paragraph holding no content, none of a
+	// link's look beside one (FormatResolver.typedMarks). Undefined elsewhere, so the view leaves typing to the browser.
 	typingMarks(state: EditorState): readonly Mark[] | undefined {
 		const selection = state.selection
 
-		return selection.empty && state.storedMarks === null ? this.formats.emptyParagraphMarks(selection.$from) : undefined
+		return selection.empty && state.storedMarks === null ? this.formats.typedMarks(selection.$from) : undefined
 	}
 
 	// Applies a transaction from a view or a command. False when the invariants or the read-only gate

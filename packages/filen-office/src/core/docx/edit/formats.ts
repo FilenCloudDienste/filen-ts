@@ -18,6 +18,7 @@ import { HIGHLIGHT_COLORS } from "../theme/color"
 import type { DocxHighlightColor, DocxShadingFill } from "./commands/formatting"
 import type { DocxEditContext } from "./context"
 import { baseOnlyProps, formattingMarks, runPropsOf, type RunBase } from "./formatting"
+import { marksBesideLink } from "./linkLook"
 import { choiceKind, listLevel, type DocxListLevelDefinition, type ListKind, type ListLevelChoice, type ListStart } from "./listLibrary"
 import { MarkChanges, MarkSetChanges, sameSet } from "./marks"
 import { holdsFormatting } from "../fields/format"
@@ -36,12 +37,12 @@ import {
 
 const NO_MARKS: readonly Mark[] = []
 
-// The marks text typed at the caret takes: the stored marks, else, in a paragraph holding no content, its
-// paragraph mark's (FormatResolver.emptyParagraphMarks), else the caret's.
+// The marks text typed at the caret takes: the stored marks, else those its place gives (FormatResolver.typedMarks),
+// else the caret's.
 export function caretMarks(state: EditorState, formats: FormatResolver): readonly Mark[] {
 	const $from = state.selection.$from
 
-	return state.storedMarks ?? formats.emptyParagraphMarks($from) ?? $from.marks()
+	return state.storedMarks ?? formats.typedMarks($from) ?? $from.marks()
 }
 
 export type { ListKind, ListStart } from "./listLibrary"
@@ -616,9 +617,23 @@ export class FormatResolver {
 		return out
 	}
 
+	// The marks text typed at `$pos` takes where they are not the caret's own: in a paragraph holding no content its
+	// mark's, beside a link those without the link's look.
+	typedMarks($pos: ResolvedPos): readonly Mark[] | undefined {
+		return this.emptyParagraphMarks($pos) ?? marksBesideLink(this.context, $pos)
+	}
+
+	// `tr`, about to insert at its caret: what takes the caret's marks there takes none of the look of a link beside it.
+	besideLink(tr: Transaction): Transaction {
+		const { empty, $from } = tr.selection
+		const own = empty && tr.storedMarks === null ? marksBesideLink(this.context, $from) : undefined
+
+		return own === undefined ? tr : tr.setStoredMarks(own)
+	}
+
 	// The paragraph mark's marks (paragraphMarkMarks) where text typed at `$pos` takes them: in a paragraph
 	// holding no content (zero-width marks at most). Undefined elsewhere or when the mark has none.
-	emptyParagraphMarks($pos: ResolvedPos): readonly Mark[] | undefined {
+	private emptyParagraphMarks($pos: ResolvedPos): readonly Mark[] | undefined {
 		const paragraph = $pos.parent
 
 		if (paragraph.type !== nodes.paragraph) return undefined

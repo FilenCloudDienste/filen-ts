@@ -11,13 +11,15 @@ import {
 	type StyleScope
 } from "../odf/index"
 import { blockXml, MarkupFlow, paragraph, type Block, type Flow, type ParagraphBlock, type RawBlock } from "./flow"
+import { deletedParagraphs } from "./changes"
 import { dropCapSize, withCapSize } from "./dropCap"
 import { Frames } from "./frames"
 import { indexInstruction } from "./indexes"
 import { listIndent, levelGeometry, Lists } from "./lists"
+import { NUMBER_SWITCHES, ofOtherPage, otherPageSwitch } from "./numberFormats"
 import { Pages } from "./pages"
 import { modeRtl, paragraphProperties, runProperties, type Attributes, type PropsSink } from "./props"
-import { StyleMapper } from "./styles"
+import { StyleMapper, textOver, type SpanLook } from "./styles"
 import { translateTable } from "./tables"
 import type { OdtLossyReason, OdtTableSpacing } from "./types"
 import { OdtScanError } from "./scan"
@@ -70,7 +72,7 @@ interface ChangeRecord extends Revision {
 	// between them: the first paragraph's text ends the paragraph the change mark is in, the last's begins the one
 	// after (Part 3 §5.5.8).
 	readonly paragraphs: readonly DeletedParagraph[]
-	// For a deletion: it holds paragraphs only, which `paragraphs` shows whole.
+	// For a deletion: it holds paragraphs and lists of them only, which `paragraphs` shows whole.
 	readonly whole: boolean
 	// For a deletion: a change mark named it already.
 	written: boolean
@@ -192,6 +194,20 @@ const SKIPPED_INLINE: ReadonlySet<string> = new Set([
 	"text:hidden-paragraph",
 	"draw:glue-point"
 ])
+
+// The text base of a paragraph's runs: its style's key, own text properties and font size.
+interface TextBase {
+	readonly styleKey: string
+	readonly text: Attributes
+	readonly fontSize: number
+}
+
+// The spans and links around text: the path of their styles, the look they make together and the w:rsidR naming the
+// source span.
+interface SpanContext extends SpanLook {
+	readonly key: string
+	readonly origin?: string
+}
 
 // Whitespace and run state while a paragraph's content is walked (Part 3 §6.1.2).
 interface InlineState {
@@ -428,6 +444,8 @@ export class Translator implements PropsSink {
 	readonly annotations: { readonly name: string | undefined; readonly parent: string | undefined; readonly resolved: boolean }[] = []
 	noteCount = 0
 	endnoteCount = 0
+	// The text:id of each note that has one, by kind and id (OdtTranslation.noteIds).
+	readonly noteIds = new Map<string, string>()
 	private nextRelationship = 100
 	private nextId = 1
 	// Blocks and spans open (see enter).
@@ -589,11 +607,14 @@ export class Translator implements PropsSink {
 	// it, as ranges of the body end in the body.
 	storyBlocks(container: number, flow: Flow): void {
 		const outer = this.openAnnotations
+		const inIndex = this.inIndex
 
 		this.openAnnotations = new Map()
+		this.inIndex = false
 		this.blocks(container, flow)
 		this.closeOpenAnnotations(flow)
 		this.openAnnotations = outer
+		this.inIndex = inIndex
 	}
 
 	// A header or footer, translated where a page style first takes it, which can be in the middle of a body block: what
@@ -650,7 +671,9 @@ export class Translator implements PropsSink {
 
 	// The index being translated as a TOC field: its code goes before its first entry's content, its end after its
 	// last entry's (entries are siblings, as a table of contents built as paragraphs has them).
-	private indexEntries: { readonly first: number; readonly last: number; readonly instruction: string } | undefined = undefined
+	private indexEntries:
+		| { readonly document: XmlDocument; readonly first: number; readonly last: number; readonly instruction: string }
+		| undefined = undefined
 	// Whether the document holds table-of-contents marks anywhere (text:toc-mark, text:toc-mark-start): settled for the
 	// whole of content.xml before an index of it is translated (translate.ts), as batches each hold only part of it.
 	// Unsettled, an index is kept as the entries it shows, which loses none.
@@ -827,16 +850,26 @@ export class Translator implements PropsSink {
 				const field = this.indexField(node)
 
 				if (field === undefined) this.lossy("index")
-				else this.indexEntries = field
+				else this.indexEntries = { document: this.document, ...field }
+
+				this.inIndex = this.scope === "content"
 
 				for (let child = this.document.firstChildElement(node); child >= 0; child = this.document.nextSiblingElement(child)) {
 					if (this.name(child) === "text:index-body") this.blocks(child, flow, list)
 				}
 
 				this.indexEntries = undefined
+				this.inIndex = false
 				break
 			}
-			case "text:index-title":
+			case "text:index-title": {
+				const inIndex = this.inIndex
+
+				this.inIndex = false
+				this.blocks(node, flow, list)
+				this.inIndex = inIndex
+				break
+			}
 			case "text:index-body":
 				this.blocks(node, flow, list)
 				break
@@ -909,6 +942,10 @@ export class Translator implements PropsSink {
 				}
 		}
 	}
+
+	// Whether what is translated is an entry of an index of the body, not its title, nor a text box or a note in an
+	// entry: what the writer finds between the ends of a TOC field (tocSpans; an index read as none is locked).
+	private inIndex = false
 
 	// Those waiting before it are the next paragraph's, not those of a text box's own.
 	private pageFrame(node: number): void {
@@ -1055,11 +1092,14 @@ export class Translator implements PropsSink {
 		const styleName = attributes.get("text:style-name")
 		const style = this.styles.paragraph(styleName, this.scope)
 		for (const reason of style.reasons) this.lossy(reason)
-		let pageBreak = this.breakAfter
+		let pageBreak = false
 
-		this.breakAfter = false
-
+		// The break the block before asked for, and this one's own for the block after it: the body's alone (no note, text
+		// box or cell takes or leaves one).
 		if (flow.body) {
+			pageBreak = this.breakAfter
+			this.breakAfter = style.resolvedParagraph.get("fo:break-after") === "page"
+
 			const master = this.resolver.inherited("paragraph", styleName, this.scope, "style:master-page-name")
 			const pageNumber = style.resolvedParagraph.get("style:page-number")
 
@@ -1071,7 +1111,6 @@ export class Translator implements PropsSink {
 			}
 		}
 
-		if (style.paragraph.get("fo:break-after") === "page") this.breakAfter = true
 		if (style.paragraph.get("fo:break-before") === "column") this.lossy("sectionProperties")
 
 		// Numbering: the list around the paragraph, else a heading's outline numbering, else its style's list.
@@ -1153,12 +1192,15 @@ export class Translator implements PropsSink {
 		// text:line-number: the count restarts at the paragraph, which no paragraph property holds.
 		if (this.pages.lineNumbers !== "" && Number(style.resolvedParagraph.get("text:line-number") ?? "0") > 0) this.lossy("lineNumbering")
 
-		if (pageBreak)
-			head = `${head.replace(/<w:pageBreakBefore[^>]*\/>/, "")}`.replace(/(<w:widowControl[^>]*\/>)?$/, "<w:pageBreakBefore/>$1")
+		const breaking = (mark: string): string =>
+			head.replace(/<w:pageBreakBefore[^>]*\/>/, "").replace(/(<w:widowControl[^>]*\/>)?$/, `${mark}$1`)
+
+		if (pageBreak) head = breaking("<w:pageBreakBefore/>")
 
 		const outline = heading ? Number(attributes.get("text:outline-level") ?? "0") : 0
-
-		const pPr = `${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${head}${numPr}${props.tail}${outline >= 1 && outline <= 9 ? `<w:outlineLvl w:val="${outline - 1}"/>` : ""}`
+		const pPrOf = (from: string): string =>
+			`${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${from}${numPr}${props.tail}${outline >= 1 && outline <= 9 ? `<w:outlineLvl w:val="${outline - 1}"/>` : ""}`
+		const pPr = pPrOf(head)
 
 		const runs = new Runs(this)
 
@@ -1175,7 +1217,8 @@ export class Translator implements PropsSink {
 
 		if (style.dropCap !== undefined && dropCap === undefined) this.lossy("textEffect")
 
-		const index = this.indexEntries
+		// (Not a paragraph of a header or footer read for the page style an entry starts.)
+		const index = this.indexEntries?.document === this.document ? this.indexEntries : undefined
 
 		if (index?.first === node) runs.addRaw(tocCode(index.instruction))
 		if (dropCap !== undefined && capSize !== undefined) runs.startCap(dropCap.length, capSize.size)
@@ -1195,12 +1238,22 @@ export class Translator implements PropsSink {
 		// Paragraphs a deletion across paragraph marks ended first: the first has this paragraph's properties, each
 		// later one those of the deleted paragraph it begins with.
 		const ended: ParagraphBlock[] = []
-		let ownPPr = cap === undefined ? pPr : pPr.replace("<w:pageBreakBefore/>", "")
+		// The page a drop cap's paragraph starts is its letters' to start, whatever the style both name says.
+		let ownPPr =
+			cap === undefined
+				? pPr
+				: pPrOf(
+						breaking(
+							style.resolvedParagraph.has("fo:break-before") || head.includes("<w:pageBreakBefore")
+								? '<w:pageBreakBefore w:val="0"/>'
+								: ""
+						)
+					)
 		let ownMark = markRPr
 
 		for (const item of runs.ended) {
 			ended.push(paragraph(ownPPr, `${item.mark}${ownMark}`, item.content))
-			// The paragraphs of a list item a deletion took the marks of were the list's (a deletion records no list).
+			// The paragraphs of a list item a deletion took the marks of were the list's, at its level.
 			ownPPr = `${item.next.head}${listNumPr}${item.next.tail}`
 			ownMark = item.next.markRPr
 		}
@@ -1231,7 +1284,7 @@ export class Translator implements PropsSink {
 
 			first.cap = blockXml(
 				paragraph(
-					`${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${pPr.includes("<w:pageBreakBefore/>") ? "<w:pageBreakBefore/>" : ""}<w:framePr w:dropCap="drop" w:lines="${dropCap.lines}" w:hSpace="${twips(dropCap.distance)}" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/><w:spacing${before === undefined ? "" : ` w:before="${before}"`} w:after="0" w:line="${capSize.line}" w:lineRule="exact"/>`,
+					`${style.styleId === undefined ? "" : `<w:pStyle w:val="${esc(style.styleId)}"/>`}${/<w:pageBreakBefore[^>]*\/>/u.exec(head)?.[0] ?? ""}<w:framePr w:dropCap="drop" w:lines="${dropCap.lines}" w:hSpace="${twips(dropCap.distance)}" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/><w:spacing${before === undefined ? "" : ` w:before="${before}"`} w:after="0" w:line="${capSize.line}" w:lineRule="exact"/>`,
 					withCapSize("", capSize.size),
 					cap
 				)
@@ -1347,29 +1400,13 @@ export class Translator implements PropsSink {
 
 	// --- Inline content ---
 
-	private inline(
-		node: number,
-		runs: Runs,
-		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
-		span:
-			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
-			| undefined,
-		state: InlineState
-	): void {
+	private inline(node: number, runs: Runs, base: TextBase, span: SpanContext | undefined, state: InlineState): void {
 		this.enter()
 		this.inlineAt(node, runs, base, span, state)
 		this.leave()
 	}
 
-	private inlineAt(
-		node: number,
-		runs: Runs,
-		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
-		span:
-			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
-			| undefined,
-		state: InlineState
-	): void {
+	private inlineAt(node: number, runs: Runs, base: TextBase, span: SpanContext | undefined, state: InlineState): void {
 		const document = this.document
 		// Built once per span level: every text node, space, tab and break under it has the same properties.
 		let cached: string | undefined
@@ -1379,7 +1416,7 @@ export class Translator implements PropsSink {
 			const merged =
 				span === undefined || span.own.size === 0
 					? base.text
-					: new Map([...base.text, ...StyleMapper.relativeSize(span.own, base.fontSize)])
+					: textOver(base.text, StyleMapper.relativeSize(span.own, base.fontSize))
 
 			cached = this.styles.runProperties(`${base.styleKey}\u0000${span?.key ?? ""}`, span?.styleId, merged, base.fontSize, this)
 
@@ -1412,8 +1449,6 @@ export class Translator implements PropsSink {
 
 					for (const reason of text.reasons) this.lossy(reason)
 
-					const own = span === undefined ? text.own : new Map([...span.own, ...text.own])
-
 					// A span whose style says what its WordprocessingML does not names itself on its runs (w:rsidR, its
 					// offset in content.xml), so a rewrite of the paragraph finds it again whatever the edit did around it.
 					const origin =
@@ -1426,9 +1461,8 @@ export class Translator implements PropsSink {
 						runs,
 						base,
 						{
+							...this.styles.nested(span, text),
 							key: `${span?.key ?? ""}/${styleName ?? ""}`,
-							styleId: text.styleId ?? span?.styleId,
-							own,
 							...(origin === undefined ? {} : { origin })
 						},
 						state
@@ -1455,13 +1489,30 @@ export class Translator implements PropsSink {
 					break
 				case "text:page-number":
 				case "text:page-count": {
-					const instruction = name === "text:page-number" ? "PAGE" : "NUMPAGES"
-					const shown = document.textContent(child).trim() || "1"
+					const attributes = this.attributes(child)
+					const saved = document.textContent(child).trim()
+					// The number of another page, which no field shows.
+					const select = attributes.get("text:select-page")
+					const adjust = attributes.get("text:page-adjust")
+					const other = ofOtherPage(select, adjust)
+
+					state.trimLeading = false
+
+					if (other) this.lossy("fieldAsText")
+
+					// A header's or footer's one saved number would stand on every page: the current page's, marked.
+					if (other && this.scope === "content") {
+						runs.addText(saved, rPr(), span?.origin)
+						break
+					}
+
+					// Without a format of its own a page number has its page style's, as PAGE has its section's.
+					const format = NUMBER_SWITCHES.get(attributes.get("style:num-format") ?? "")
+					const instruction = `${name === "text:page-number" ? "PAGE" : "NUMPAGES"}${format === undefined ? "" : ` \\* ${format}`}${other ? ` ${otherPageSwitch(select, adjust)}` : ""}`
 
 					runs.addRaw(`<w:fldSimple w:instr=" ${instruction} ">`)
-					runs.addRun(`<w:t>${escText(shown)}</w:t>`, rPr())
+					runs.addRun(`<w:t>${escText(saved || "1")}</w:t>`, rPr())
 					runs.addRaw("</w:fldSimple>")
-					state.trimLeading = false
 					break
 				}
 				case "text:note":
@@ -1618,15 +1669,7 @@ export class Translator implements PropsSink {
 		}
 	}
 
-	private hyperlink(
-		node: number,
-		runs: Runs,
-		base: { readonly styleKey: string; readonly text: Attributes; readonly fontSize: number },
-		span:
-			| { readonly key: string; readonly styleId: string | undefined; readonly own: Attributes; readonly origin?: string }
-			| undefined,
-		state: InlineState
-	): void {
+	private hyperlink(node: number, runs: Runs, base: TextBase, span: SpanContext | undefined, state: InlineState): void {
 		const attributes = this.attributes(node)
 		const href = attributes.get("xlink:href") ?? ""
 		const styleName = attributes.get("text:style-name")
@@ -1634,10 +1677,12 @@ export class Translator implements PropsSink {
 
 		for (const reason of text.reasons) this.lossy(reason)
 
-		const inner = {
-			key: `${span?.key ?? ""}/a:${styleName ?? ""}`,
-			styleId: text.styleId ?? span?.styleId,
-			own: span === undefined ? text.own : new Map([...span.own, ...text.own])
+		// An index's links look as its entries do: Word writes a table of contents' leaders and page numbers in links
+		// that name no style.
+		const unstyled = styleName === undefined && href !== "" && !this.inIndex
+		const inner: SpanContext = {
+			...(unstyled ? this.styles.linked(span) : this.styles.nested(span, text)),
+			key: `${span?.key ?? ""}/a${unstyled ? "+" : ""}:${styleName ?? ""}`
 		}
 		let open: string
 
@@ -1694,13 +1739,17 @@ export class Translator implements PropsSink {
 		const label = citation < 0 ? undefined : this.attributes(citation).get("text:label")
 		const id = endnote ? ++this.endnoteCount : ++this.noteCount
 		const tag = endnote ? "endnote" : "footnote"
+		const name = attributes.get("text:id")
+
+		if (name !== undefined) this.noteIds.set(`${tag}:${id}`, name)
+
 		const custom = label !== undefined && label !== ""
 		const style = '<w:vertAlign w:val="superscript"/>'
 		const text = this.deleting ? "w:delText" : "w:t"
 
 		runs.addRun(
 			`<w:${tag}Reference${custom ? ' w:customMarkFollows="1"' : ""} w:id="${id}"/>${custom ? `<${text} xml:space="preserve">${escText(label)}</${text}>` : ""}`,
-			`${rPr}${style}`
+			rPr.includes("<w:vertAlign ") ? rPr.replace(/<w:vertAlign [^>]*>/u, style) : `${rPr}${style}`
 		)
 
 		const flow = new MarkupFlow()
@@ -1759,18 +1808,21 @@ export class Translator implements PropsSink {
 	}
 
 	// A note's or a comment's own text, translated where its anchor is: a tracked change around the anchor holds the
-	// anchor, not that text (a deletion's text is w:delText, a w:del's alone), and one in that text ends there. `part`:
-	// the part it goes into, by its name in word/.
+	// anchor, not that text (a deletion's text is w:delText, a w:del's alone), and one in that text ends there. Its
+	// direction is the page's, not that of the cell or frame its anchor is in. `part`: the part it goes into, by its name
+	// in word/.
 	private apart(part: string, translate: () => void): void {
 		const story = this.storyPart
 		const deleting = this.deleting
 		const insertion = this.insertion
 		const format = this.formatChange
+		const direction = this.direction
 
 		this.storyPart = part
 		this.deleting = false
 		this.insertion = undefined
 		this.formatChange = undefined
+		this.direction = undefined
 
 		try {
 			translate()
@@ -1779,6 +1831,7 @@ export class Translator implements PropsSink {
 			this.deleting = deleting
 			this.insertion = insertion
 			this.formatChange = format
+			this.direction = direction
 		}
 	}
 
@@ -1798,15 +1851,24 @@ export class Translator implements PropsSink {
 
 			if (id === undefined) continue
 
+			let deleted = false
+
 			for (let change = this.document.firstChildElement(region); change >= 0; change = this.document.nextSiblingElement(change)) {
 				const kind = this.name(change)
 
 				if (kind !== "text:insertion" && kind !== "text:deletion" && kind !== "text:format-change") continue
 
+				// Deleted text another author had inserted (LibreOffice's text:deletion, then text:insertion): its one mark
+				// is the deletion's, which holds the text.
+				if (deleted) continue
+
+				deleted = kind === "text:deletion"
+
 				let author = ""
 				let date = ""
-				const paragraphs: DeletedParagraph[] = []
-				let whole = true
+				const held = kind === "text:deletion" ? deletedParagraphs(this.document, child => this.name(child), change) : undefined
+
+				if (held?.whole === false) this.lossy("trackedChange")
 
 				for (let child = this.document.firstChildElement(change); child >= 0; child = this.document.nextSiblingElement(child)) {
 					const name = this.name(child)
@@ -1818,28 +1880,23 @@ export class Translator implements PropsSink {
 							if (infoName === "dc:creator") author = this.document.textContent(info).slice(0, MAX_AUTHOR)
 							else if (infoName === "dc:date") date = wmlDate(this.document.textContent(info))
 						}
-					} else if (name === "text:p" || name === "text:h") {
-						if (kind === "text:deletion") paragraphs.push(this.deletedParagraph(child))
-					} else {
-						this.lossy("trackedChange")
-						whole = false
-					}
+					} else if (held === undefined && name !== "text:p" && name !== "text:h") this.lossy("trackedChange")
 				}
 
 				this.changes.set(id, {
 					kind: kind === "text:insertion" ? "insertion" : kind === "text:deletion" ? "deletion" : "format",
 					author,
 					date,
-					paragraphs,
-					whole,
+					paragraphs: held?.paragraphs.map(paragraph => this.deletedParagraph(paragraph)) ?? [],
+					whole: held?.whole !== false,
 					written: false
 				})
 			}
 		}
 	}
 
-	// A paragraph a deletion holds: its style's paragraph properties (out of any list: the paragraph it stood as
-	// was one in the list the change mark's paragraph is in, or none) and its text.
+	// A paragraph a deletion holds: its style's paragraph properties and its text. One of a list is taken out of it: it
+	// takes the numbering of the paragraph the change mark is in (paragraph()), which the deletion joined it with.
 	private deletedParagraph(node: number): DeletedParagraph {
 		const styleName = this.attributes(node).get("text:style-name")
 		const style = this.styles.paragraph(styleName, this.scope)

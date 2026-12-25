@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { TextSelection } from "prosemirror-state"
 import { bytesSource } from "@filen/office/core/opc"
-import { decodeUtf8 } from "@filen/office/core/xml"
+import { decodeUtf8, encodeUtf8 } from "@filen/office/core/xml"
 import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { splitParagraph } from "../core/docx/paged/index"
 import { translateOdt } from "../core/odt/index"
-import { odtBytes, type OdtParts } from "./odtFixtures"
-import { editOdt, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { writeOdt } from "../core/odt/write/writer"
+import { odtBytes, partText, type OdtParts } from "./odtFixtures"
+import { editOdt, enterStory, odtEditsOf, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 
 // Notes an edit makes in an ODF text document: written as text:note (Part 3 §6.3) holding the note's own text, without
 // the number or mark and the space the editor and the translation begin a note with.
@@ -484,5 +485,51 @@ describe("ODT writer notes", () => {
 
 			expect((await saved(editing)).content).toContain(note("footnote", "old", mark))
 		}
+	})
+})
+
+describe("a note a text:note-ref names", () => {
+	const named = (kind: string, id: string): string => note(kind, `see ${id}`).replace('text:id="n1"', `text:id="${id}"`)
+	const reference = (kind: string, id: string): string =>
+		`<text:note-ref text:note-class="${kind}" text:reference-format="text" text:ref-name="${id}">1</text:note-ref>`
+
+	it.each(["footnote", "endnote"])("keeps its text:id when its text is edited: %s", async kind => {
+		const editing = await open(`<text:p>Alpha${named(kind, "ftn1")} beta</text:p><text:p>As in ${reference(kind, "ftn1")}.</text:p>`)
+
+		enterStory(editing, kind)
+
+		const { state } = editing.editor.session
+
+		expect(editing.editor.session.dispatch(state.tr.insertText("Z", endOfFirst(editing)))).toBe(true)
+
+		const { content, texts } = await saved(editing)
+
+		expect(texts[0]).toContain("see ftn1Z")
+		expect(content.match(/text:id="ftn1"/gu)).toHaveLength(1)
+		expect(content).toMatch(new RegExp(`<text:note text:note-class="${kind}" text:id="ftn1">`, "u"))
+		expect(content).toContain(reference(kind, "ftn1"))
+	})
+
+	it("is the one a further reference to the same note does not name again", async () => {
+		const editing = await open(`<text:p>Alpha${named("footnote", "ftn1")} beta</text:p><text:p>Second</text:p>`)
+
+		enterStory(editing, "footnote")
+		editing.editor.session.dispatch(editing.editor.session.state.tr.insertText("Z", endOfFirst(editing)))
+
+		const edits = await odtEditsOf(editing)
+		const body = partText(editing.source.translation, "word/document.xml")
+		const run = /<w:r\b[^>]*>(?:(?!<\/w:r>).)*<w:footnoteReference\b[^>]*\/>.*?<\/w:r>/u.exec(body)?.[0] ?? ""
+
+		expect(run).not.toBe("")
+
+		const twice = body.replace(/Second(<\/w:t><\/w:r>)/u, `Second$1${run}`)
+		const { bytes } = await writeOdt(editing.source, {
+			...edits,
+			parts: new Map([...edits.parts, ["word/document.xml", encodeUtf8(twice)]])
+		})
+		const content = await zipPartText(bytes)
+
+		expect(content.match(/<text:note /gu)).toHaveLength(2)
+		expect(content.match(/text:id="ftn1"/gu)).toHaveLength(1)
 	})
 })

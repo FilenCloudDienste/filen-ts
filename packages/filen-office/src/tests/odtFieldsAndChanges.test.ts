@@ -1,11 +1,14 @@
+import { TextSelection } from "prosemirror-state"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8 } from "@filen/office/core/xml"
 import { parseFieldCode } from "../core/docx/fields/code"
+import { splitParagraph } from "../core/docx/paged/index"
 import { translateOdt } from "../core/odt/index"
 import { StyleMapper } from "../core/odt/styles"
 import { documentXml, odtBytes, partText, translated } from "./odtFixtures"
-import { editOdt, saveOdt } from "./odtWriteFixtures"
+import { editOdt, enterStory, paragraphAt, saveOdt, zipPartText } from "./odtWriteFixtures"
+import { PNG } from "./rtfWriteFixtures"
 
 // Cross-references, dates, comment ranges, tracked paragraph changes, conditional sections and tab origins as
 // LibreOffice shows them, and as Word reads their WordprocessingML.
@@ -218,6 +221,249 @@ describe("ODT tracked paragraph changes", () => {
 	})
 })
 
+describe("ODT tracked deletions as LibreOffice records them", () => {
+	const info = (author: string): string =>
+		`<office:change-info><dc:creator>${author}</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info>`
+	const changes = (inner: string): string =>
+		`<text:tracked-changes><text:changed-region text:id="d1">${inner}</text:changed-region></text:tracked-changes>`
+	const deletion = (held: string): string => `<text:deletion>${info("Bob")}${held}</text:deletion>`
+	const inserted = `<text:insertion>${info("Ann")}</text:insertion>`
+	const MARK = '<text:change text:change-id="d1"/>'
+	const LIST =
+		'<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."/></text:list-style>'
+	const item = (inner: string): string => `<text:list-item>${inner}</text:list-item>`
+	const listOf = (...items: string[]): string => `<text:list text:style-name="L1">${items.map(item).join("")}</text:list>`
+	// Each paragraph of the body: "#" when numbered, its text, deleted text in braces, and "¶" for a deleted mark.
+	const shown = (xml: string): string[] =>
+		(xml.match(/<w:p>.*?<\/w:p>|<w:p\/>/gu) ?? []).map(paragraph => {
+			const mark = /<w:rPr><w:del [^>]*w:author="Bob"/u.test(/<w:pPr>.*?<\/w:pPr>/u.exec(paragraph)?.[0] ?? "")
+			const runs = [...paragraph.matchAll(/<w:(t|delText)[^>]*>([^<]*)</gu)].map(run =>
+				run[1] === "t" ? run[2] : `{${run[2] ?? ""}}`
+			)
+
+			return `${paragraph.includes("<w:numPr>") ? "#" : ""}${runs.join("")}${mark ? "¶" : ""}`
+		})
+
+	it.each([
+		["in a paragraph", "<text:p>gone </text:p>", `<text:p>kept ${MARK}end</text:p>`, ["kept {gone }end"]],
+		[
+			"across a paragraph mark",
+			"<text:p>one</text:p><text:p>two</text:p>",
+			`<text:p>kept ${MARK}end</text:p>`,
+			["kept {one}¶", "{two}end"]
+		],
+		["between blocks", "<text:p>gone</text:p>", `<text:p>kept</text:p>${MARK}<text:p>end</text:p>`, ["kept", "{gone}¶", "end"]]
+	])("shows the deletion of text another author had inserted: %s", async (_name, held, body, paragraphs) => {
+		const parts = { body: `${changes(`${deletion(held)}${inserted}`)}${body}<text:p>other</text:p>` }
+		const translation = await translated(parts)
+		const editing = await editOdt(odtBytes(parts))
+
+		expect(shown(partText(translation, "word/document.xml"))).toEqual([...paragraphs, "other"])
+
+		const at = editing.session.state.doc.content.size - 2
+
+		editing.session.dispatch(editing.session.state.tr.insertText("X", at))
+
+		// Both changes stay as recorded: a rewrite would record the deletion alone.
+		const content = await zipPartText((await saveOdt(editing)).bytes)
+
+		expect(content).toContain(parts.body.slice(0, parts.body.indexOf("other")))
+		expect(content).toContain("otheXr")
+	})
+
+	const ITEMS = listOf("<text:p>two</text:p>", "<text:p>three</text:p>", "<text:p/>")
+
+	it.each([
+		["whole items", ITEMS, listOf("<text:p>one</text:p>", `<text:p>${MARK}four</text:p>`), ["#one", "#{two}¶", "#{three}¶", "#four"]],
+		["an item's text", listOf("<text:p>two</text:p>"), listOf("<text:p>one</text:p>", `<text:p>${MARK}</text:p>`), ["#one", "#{two}"]],
+		[
+			"from an item into the next",
+			listOf("<text:p>end</text:p>", "<text:p>begin</text:p>"),
+			listOf(`<text:p>one ${MARK}rest</text:p>`),
+			["#one {end}¶", "#{begin}rest"]
+		],
+		[
+			"nested items and headers",
+			`<text:list><text:list-header><text:p>head</text:p></text:list-header>${item(`<text:p>two</text:p><text:list>${item("<text:h>deep</text:h>")}</text:list>`)}</text:list><text:p/>`,
+			listOf(`<text:p>${MARK}four</text:p>`),
+			["#{head}¶", "#{two}¶", "#{deep}¶", "#four"]
+		],
+		["a whole list", `${listOf("<text:p>one</text:p>")}<text:p/>`, `<text:p>${MARK}after</text:p>`, ["{one}¶", "after"]]
+	])("shows the list items a deletion took: %s", async (_name, held, body, paragraphs) => {
+		const parts = { automatic: LIST, body: `${changes(deletion(held))}${body}<text:p>other</text:p>` }
+		const translation = await translated(parts)
+		const editing = await editOdt(odtBytes(parts))
+
+		expect(shown(partText(translation, "word/document.xml"))).toEqual([...paragraphs, "other"])
+		expect(translation.lossy.has("trackedChange")).toBe(false)
+		// A rewrite would record the paragraphs without their list.
+		expect(editing.locked).toBeGreaterThan(0)
+
+		editing.session.dispatch(editing.session.state.tr.insertText("X", editing.session.state.doc.content.size - 2))
+
+		const content = await zipPartText((await saveOdt(editing)).bytes)
+
+		expect(content).toContain(parts.body.slice(0, parts.body.indexOf("other")))
+	})
+
+	it("flags a table a deleted list item holds, showing the rest", async () => {
+		const held = listOf(
+			"<text:p>two</text:p><table:table><table:table-column/><table:table-row><table:table-cell><text:p>cell</text:p></table:table-cell></table:table-row></table:table>",
+			"<text:p/>"
+		)
+		const translation = await translated({
+			automatic: LIST,
+			body: `${changes(deletion(held))}${listOf(`<text:p>${MARK}four</text:p>`)}`
+		})
+
+		expect(shown(partText(translation, "word/document.xml"))).toEqual(["#{two}¶", "#four"])
+		expect(translation.lossy.has("trackedChange")).toBe(true)
+	})
+})
+
+describe("ODT page number fields", () => {
+	const page = (attributes: string, saved: string): string => `<text:page-number${attributes}>${saved}</text:page-number>`
+
+	it("have their own number format, or their page style's without one", async () => {
+		const field = (format: string | undefined): string =>
+			`${page(format === undefined ? "" : ` style:num-format="${format}"`, "1")}<text:page-count${format === undefined ? "" : ` style:num-format="${format}"`}>1</text:page-count>`
+		const translation = await translated({ body: `<text:p>${["i", "I", "a", "A", "1", undefined].map(field).join("")}</text:p>` })
+		const formats = [" \\* roman", " \\* ROMAN", " \\* alphabetic", " \\* ALPHABETIC", " \\* Arabic", ""]
+
+		expect(instructions(partText(translation, "word/document.xml"))).toEqual(
+			formats.flatMap(format => [` PAGE${format} `, ` NUMPAGES${format} `])
+		)
+		expect(translation.lossy.has("fieldAsText")).toBe(false)
+	})
+
+	const OTHERS = [' text:select-page="next"', ' text:select-page="previous"', ' text:select-page="current" text:page-adjust="5"']
+
+	it("of another page than the current one keep the number saved, in the body", async () => {
+		const translation = await translated({
+			body: `<text:p>${OTHERS.map((attributes, k) => `${page(attributes, String(k + 7))} `).join("")}${page(' text:page-adjust="0"', "1")}</text:p>`
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(instructions(xml)).toEqual([" PAGE "])
+		expect(xml).toContain("7 8 9 </w:t>")
+		expect(translation.lossy.get("fieldAsText")).toBe(1)
+	})
+
+	it("keep their number format where their paragraph is written anew", async () => {
+		const field = page(' text:select-page="current" style:num-format="i"', "i")
+		const editing = await editOdt(
+			odtBytes({
+				masters: `<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:footer><text:p>Page ${field}</text:p></style:footer></style:master-page>`,
+				body: "<text:p>x</text:p>"
+			})
+		)
+
+		enterStory(editing, "footer")
+
+		const { session } = editing.editor
+
+		expect(session.dispatch(session.state.tr.insertText("Z", session.state.selection.from))).toBe(true)
+		expect(await zipPartText((await saveOdt(editing)).bytes, "styles.xml")).toContain(`<text:p>ZPage ${field}</text:p>`)
+	})
+
+	it("of another page show the current page's in a footer, whose one saved number would stand on every page", async () => {
+		const translation = await translated({
+			masters: `<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:footer><text:p>${page(' text:select-page="next" style:num-format="i"', "iii")}</text:p></style:footer></style:master-page>`,
+			body: "<text:p>x</text:p>"
+		})
+
+		expect(instructions(partText(translation, "word/footer1.xml"))).toEqual([" PAGE \\* roman \\* MErgeformat "])
+		expect(translation.lossy.get("fieldAsText")).toBe(1)
+	})
+
+	const footerOf = (body: string): string =>
+		`<style:master-page style:name="Standard" style:page-layout-name="pm1"><style:footer>${body}</style:footer></style:master-page>`
+	const OFFSET = page(' text:select-page="current" text:page-adjust="3"', "4")
+	const CURRENT = page(' text:select-page="current"', "1")
+
+	it.each([
+		["an offset", `Page ${OFFSET}`],
+		["the next page's", `Page ${page(' text:select-page="next" style:num-format="i"', "ii")}`],
+		["several, saved as one number", `Page ${OTHERS.map(other => page(other, "2")).join(", ")}`],
+		["one between the current page's", `Page ${CURRENT}, on ${OFFSET}, ${CURRENT}`],
+		[
+			"one in a table",
+			`Page ${CURRENT}</text:p><table:table><table:table-column/><table:table-row><table:table-cell office:value-type="string"><text:p>${OFFSET}</text:p></table:table-cell></table:table-row></table:table><text:p>`
+		]
+	])("of another page stay as they are in a footer written anew: %s", async (_name, inner) => {
+		const editing = await editOdt(odtBytes({ masters: footerOf(`<text:p>${inner}</text:p>`), body: "<text:p>x</text:p>" }))
+
+		enterStory(editing, "footer")
+
+		const { session } = editing.editor
+
+		expect(session.dispatch(session.state.tr.insertText("Z", session.state.selection.from))).toBe(true)
+
+		const styles = await zipPartText((await saveOdt(editing)).bytes, "styles.xml")
+
+		expect(styles.match(/<text:page-number.*?<\/text:page-number>/gu)).toEqual(
+			inner.match(/<text:page-number.*?<\/text:page-number>/gu)
+		)
+	})
+
+	it.each([
+		["the previous page's", 0, ' text:select-page="next"', ' text:select-page="previous"'],
+		["the next page's", 1, ' text:select-page="next"', ' text:select-page="previous"'],
+		["one offset", 0, ' text:select-page="current" text:page-adjust="-1"', ' text:select-page="current" text:page-adjust="1"']
+	])("of another page stay the page they are of where one beside them goes: %s", async (_name, gone, ...others) => {
+		const fields = others.map(other => page(other, "2"))
+		const editing = await editOdt(
+			odtBytes({ masters: footerOf(`<text:p>P ${fields.join(" | ")} e</text:p>`), body: "<text:p>x</text:p>" })
+		)
+
+		enterStory(editing, "footer")
+
+		const { session } = editing.editor
+		const at: { from: number; to: number }[] = []
+
+		session.state.doc.descendants((node, pos) => {
+			if (node.type.name.includes("field")) at.push({ from: pos, to: pos + node.nodeSize })
+
+			return at.length === 0 || at.at(-1)?.from !== pos
+		})
+		expect(at).toHaveLength(2)
+		expect(session.dispatch(session.state.tr.delete(at[gone]?.from ?? 0, at[gone]?.to ?? 0))).toBe(true)
+
+		const styles = await zipPartText((await saveOdt(editing)).bytes, "styles.xml")
+
+		expect(styles.match(/<text:page-number.*?<\/text:page-number>/gu)).toEqual([fields[1 - gone]])
+	})
+
+	it("of another page are the current page's in a copy in the text", async () => {
+		const editing = await editOdt(odtBytes({ masters: footerOf(`<text:p>Page ${OFFSET}</text:p>`), body: "<text:p>x</text:p>" }))
+
+		enterStory(editing, "footer")
+
+		const { content } = editing.editor.session.state.doc.child(0)
+		const { session } = editing
+
+		expect(session.dispatch(session.state.tr.insert(1, content))).toBe(true)
+		expect(await zipPartText((await saveOdt(editing)).bytes)).toMatch(
+			/Page <text:page-number text:select-page="current">\d+<\/text:page-number>x/u
+		)
+	})
+
+	it("of another page stay so in a copy of their paragraph", async () => {
+		const editing = await editOdt(odtBytes({ masters: footerOf(`<text:p>Page ${OFFSET}</text:p>`), body: "<text:p>x</text:p>" }))
+
+		enterStory(editing, "footer")
+
+		const { session } = editing.editor
+		const paragraph = session.state.doc.child(0)
+
+		expect(session.dispatch(session.state.tr.insert(paragraph.nodeSize, paragraph.copy(paragraph.content)))).toBe(true)
+
+		const styles = await zipPartText((await saveOdt(editing)).bytes, "styles.xml")
+
+		expect((styles.match(/<text:page-number[^>]*>/gu) ?? []).map(tag => tag.includes("text:page-adjust"))).toEqual([true, true])
+	})
+})
+
 describe("ODT tracked changes named more often than a document would", () => {
 	const region = (id: string, kind: string, inner: string, author = "Bob"): string =>
 		`<text:changed-region text:id="${id}"><text:${kind}><office:change-info><dc:creator>${author}</dc:creator><dc:date>2024-01-02T00:00:00</dc:date></office:change-info>${inner}</text:${kind}></text:changed-region>`
@@ -316,6 +562,54 @@ describe("ODT conditional sections", () => {
 		expect(xml).not.toContain("hidden")
 		expect(xml).not.toContain("unknown")
 		expect(translation.lossy.get("sectionProperties")).toBe(1)
+	})
+})
+
+describe("ODT paragraphs beside what the edit took away", () => {
+	it("take the bookmarks of a deleted one in a table's cell, and before a table", async () => {
+		const mark = '<text:p><text:bookmark text:name="Here"/>gone</text:p>'
+		const table = (cell: string): string =>
+			`<table:table table:name="T"><table:table-column table:number-columns-repeated="2"/><table:table-row><table:table-cell>${cell}</table:table-cell><table:table-cell><text:p>next</text:p></table:table-cell></table:table-row></table:table>`
+
+		for (const [body, index] of [
+			[`<text:p>a</text:p>${table(`${mark}<text:p>rest</text:p>`)}<text:p>b</text:p>`, 1],
+			[`<text:p>a</text:p>${table(mark)}<text:p>b</text:p>`, 1],
+			[`<text:p>a</text:p>${mark}${table("<text:p>rest</text:p>")}<text:p>b</text:p>`, 1]
+		] as const) {
+			// With the paragraph before it changed too, the table is written with that one.
+			for (const typed of [false, true]) {
+				const e = await editOdt(odtBytes({ body }))
+				const at = paragraphAt(e, index)
+
+				e.session.dispatch(e.session.state.tr.delete(at, at + (e.session.state.doc.nodeAt(at)?.nodeSize ?? 0)))
+				if (typed) e.session.dispatch(e.session.state.tr.insertText("X", 1))
+
+				const content = await zipPartText((await saveOdt(e)).bytes)
+
+				expect(content).not.toContain("gone")
+				expect(content).toMatch(/text:name="Here"\/>/u)
+			}
+		}
+	})
+
+	it("keep a leading space after a picture anchored beside the text", async () => {
+		const picture = (name: string, anchor: string): string =>
+			`<draw:frame draw:name="${name}" text:anchor-type="${anchor}" svg:width="1cm" svg:height="1cm"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+		const e = await editOdt(
+			odtBytes({
+				body: `<text:p>${picture("One", "as-char")}${picture("Two", "paragraph")} after</text:p>`,
+				extra: [{ name: "Pictures/a.png", data: PNG }]
+			})
+		)
+
+		e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, paragraphAt(e, 0) + 2)))
+
+		const split = splitParagraph(e.session.state, e.session.formats)
+
+		if (split === null) throw new Error("no split")
+
+		e.session.dispatch(split)
+		expect(await zipPartText((await saveOdt(e)).bytes)).toMatch(/draw:name="Two".*<\/draw:frame><text:s\/>after/u)
 	})
 })
 
