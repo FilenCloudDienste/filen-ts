@@ -151,12 +151,14 @@ const SANS_NAMES: readonly string[] = [
 	"calibri",
 	"candara",
 	"century gothic",
+	"chicago",
 	"corbel",
 	"dejavu sans",
 	"eras",
 	"franklin gothic",
 	"frutiger",
 	"futura",
+	"geneva",
 	"gill sans",
 	"helvetica",
 	"lato",
@@ -178,7 +180,7 @@ const SANS_NAMES: readonly string[] = [
 ]
 
 // Whole words only: "Roboto Mono" and "Courier 10 Pitch" are monospaced, "Monotype Corsiva" is not.
-const MONOSPACED_NAME = /\b(?:mono(?:spaced?)?|courier)\b/u
+const MONOSPACED_NAME = /\b(?:mono(?:spaced?)?|courier|monaco)\b/u
 
 // The font table's classification (w:pitch, w:family, PANOSE proportion) decides; the name only without it.
 function monospacedFor(lower: string, hints: FontHints): boolean {

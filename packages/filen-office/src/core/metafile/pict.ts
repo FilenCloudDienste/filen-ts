@@ -4,7 +4,7 @@ import { encodePng, passThrough, sniffImage } from "./dib"
 import { Gdi, RegionMode, solidPen, type BrushObject } from "./gdi"
 import { MAX_DECODE_PIXELS, MetafileLimit } from "./limits"
 import { Output } from "./output"
-import { metafileFont } from "./text"
+import { SYMBOL_CHARSET, decodeAnsi, metafileFont } from "./text"
 import type { MetafileFailure } from "./types"
 
 // QuickDraw pictures (Apple, Inside Macintosh: Imaging With QuickDraw, Appendix A "Picture Opcodes"): the PICT
@@ -55,6 +55,22 @@ const OLD_COLORS: ReadonlyMap<number, number> = new Map([
 	[137, 0xff00ff],
 	[69, 0xffff00]
 ])
+
+// The system fonts' ids, for pictures that do not name them; every other id, the application font's (1) among them,
+// is drawn in Geneva.
+const SYSTEM_FONTS: ReadonlyMap<number, string> = new Map([
+	[0, "Chicago"],
+	[2, "New York"],
+	[3, "Geneva"],
+	[4, "Monaco"],
+	[20, "Times"],
+	[21, "Helvetica"],
+	[22, "Courier"],
+	[23, "Symbol"]
+])
+
+// The pen height that marks a PnSize after a QuickTime image as the header of its fallback drawing.
+const FALLBACK_PEN = 0x00ae
 
 // Mac OS Roman text; a byte the table lacks reads as "?".
 function macRoman(bytes: Uint8Array): string {
@@ -122,8 +138,16 @@ class Reader {
 	}
 }
 
-const PATTERN_SOLID = 1
 const PIXEL_SIZES: ReadonlySet<number> = new Set([1, 2, 4, 8, 16, 32])
+
+// A pattern: the share of foreground in its mean colour, or the RGB colour of a pixel pattern, which the foreground
+// and background do not change.
+interface Pattern {
+	readonly cover: number
+	readonly color: number | undefined
+}
+
+const SOLID: Pattern = { cover: 1, color: undefined }
 
 interface Font {
 	readonly id: number
@@ -171,9 +195,9 @@ class Player {
 	private penHeight = 1
 	private foreground = 0x000000
 	private background = 0xffffff
-	private penCover = PATTERN_SOLID
-	private fillCover = PATTERN_SOLID
-	private backCover = 0
+	private penPattern = SOLID
+	private fillPattern = SOLID
+	private backPattern: Pattern = { cover: 0, color: undefined }
 	private ovalWidth = 0
 	private ovalHeight = 0
 	private font: Font = { id: 0, size: 12, face: 0 }
@@ -181,6 +205,8 @@ class Player {
 	private lastRect: [number, number, number, number] = [0, 0, 0, 0]
 	private lastPoly: number[] = []
 	private lastArc: [number, number] = [0, 0]
+	// The rectangle, in picture units, of the QuickTime image the opcode before drew.
+	private quickTimeRect: readonly number[] | undefined
 
 	constructor(gdi: Gdi, out: Output, version: number, frame: readonly number[], sx: number, sy: number) {
 		this.gdi = gdi
@@ -204,6 +230,32 @@ class Player {
 		return [this.x(rect[1] ?? 0), this.y(rect[0] ?? 0), this.x(rect[3] ?? 0), this.y(rect[2] ?? 0)]
 	}
 
+	private patternColor(pattern: Pattern): number {
+		return rgba(pattern.color ?? mix(this.foreground, this.background, pattern.cover))
+	}
+
+	// The box a verb draws a rectangle's shape in, and the width of its pen. A frame lies inside the rectangle, so its
+	// centreline runs half a pen in; one with a pen as wide as the rectangle covers the whole shape and paints it.
+	// Undefined for an empty rectangle (no or a negative width or height), in which nothing is drawn.
+	private shape(verb: number, rect: readonly number[]): Shape | undefined {
+		const [left, top, right, bottom] = this.box(rect)
+		const size = Math.min(right - left, bottom - top)
+
+		if (!(size > 0)) return undefined
+
+		if (verb !== 0) return { verb, left, top, right, bottom, pen: 0 }
+
+		const pen = this.penSize()
+
+		if (pen >= size) return { verb: 1, left, top, right, bottom, pen: 0 }
+
+		return { verb, left: left + pen / 2, top: top + pen / 2, right: right - pen / 2, bottom: bottom - pen / 2, pen }
+	}
+
+	private penSize(): number {
+		return Math.max(this.penWidth * this.sx, this.penHeight * this.sy)
+	}
+
 	// How a verb draws: frame strokes with the pen, paint fills with the pen pattern, erase with the background, fill
 	// with the fill pattern; invert is not drawn.
 	private verb(verb: number): boolean {
@@ -212,11 +264,11 @@ class Player {
 
 		switch (verb) {
 			case 0: {
-				const width = Math.max(this.penWidth * this.sx, this.penHeight * this.sy)
+				const width = this.penSize()
 
 				if (!(width > 0)) return false
 
-				gdi.selectObject(solidPen(0, width, rgba(mix(this.foreground, this.background, this.penCover)), null, false))
+				gdi.selectObject(solidPen(0, width, this.patternColor(this.penPattern), null, false))
 				gdi.selectObject(gdi.brush(1, 0, 0))
 
 				return true
@@ -224,15 +276,10 @@ class Player {
 			case 1:
 			case 2:
 			case 4: {
-				const color =
-					verb === 1
-						? mix(this.foreground, this.background, this.penCover)
-						: verb === 2
-							? mix(this.foreground, this.background, this.backCover)
-							: mix(this.foreground, this.background, this.fillCover)
+				const pattern = verb === 1 ? this.penPattern : verb === 2 ? this.backPattern : this.fillPattern
 
 				gdi.selectObject(none)
-				gdi.selectObject({ kind: "brush", style: 0, color: rgba(color), hatch: 0 } as BrushObject)
+				gdi.selectObject({ kind: "brush", style: 0, color: this.patternColor(pattern), hatch: 0 } as BrushObject)
 
 				return true
 			}
@@ -244,41 +291,49 @@ class Player {
 	}
 
 	private rectangle(verb: number, rect: readonly number[]): void {
-		if (!this.verb(verb)) return
+		const shape = this.shape(verb, rect)
 
-		const [left, top, right, bottom] = this.box(rect)
-		// A frame lies inside the rectangle: its pen hangs below and to the right of the outline.
-		const inset = verb === 0 ? Math.max(this.penWidth * this.sx, this.penHeight * this.sy) / 2 : 0
-
-		this.gdi.rectangle(left + inset, top + inset, right - inset, bottom - inset)
+		if (shape !== undefined && this.verb(shape.verb)) this.gdi.rectangle(shape.left, shape.top, shape.right, shape.bottom)
 	}
 
 	private oval(verb: number, rect: readonly number[]): void {
-		if (!this.verb(verb)) return
+		const shape = this.shape(verb, rect)
 
-		const [left, top, right, bottom] = this.box(rect)
-		const inset = verb === 0 ? Math.max(this.penWidth * this.sx, this.penHeight * this.sy) / 2 : 0
-
-		this.gdi.ellipse(left + inset, top + inset, right - inset, bottom - inset)
+		if (shape !== undefined && this.verb(shape.verb)) this.gdi.ellipse(shape.left, shape.top, shape.right, shape.bottom)
 	}
 
 	private roundRect(verb: number, rect: readonly number[]): void {
-		if (!this.verb(verb)) return
+		const shape = this.shape(verb, rect)
 
-		const [left, top, right, bottom] = this.box(rect)
+		if (shape === undefined || !this.verb(shape.verb)) return
 
-		this.gdi.roundRect(left, top, right, bottom, this.ovalWidth * this.sx, this.ovalHeight * this.sy)
+		const width = Math.max(0, this.ovalWidth * this.sx - shape.pen)
+		const height = Math.max(0, this.ovalHeight * this.sy - shape.pen)
+
+		this.gdi.roundRect(shape.left, shape.top, shape.right, shape.bottom, width, height)
 	}
 
-	// Arcs: angles in degrees clockwise from 12 o'clock; paint and fill draw the wedge.
+	// Arcs: angles in degrees clockwise from 12 o'clock; paint and fill draw the wedge, a full turn or more the oval.
 	private arc(verb: number, rect: readonly number[], start: number, sweep: number): void {
-		if (!this.verb(verb)) return
+		const shape = this.shape(verb, rect)
 
-		const [left, top, right, bottom] = this.box(rect)
+		// The end points alone would not tell no angle from a full turn.
+		if (shape === undefined || sweep === 0) return
+
+		if (Math.abs(sweep) >= 360) {
+			this.oval(verb, rect)
+
+			return
+		}
+
+		const { verb: drawn, left, top, right, bottom } = shape
+
+		if (!this.verb(drawn)) return
+
 		const cx = (left + right) / 2
 		const cy = (top + bottom) / 2
-		const rx = Math.abs(right - left) / 2
-		const ry = Math.abs(bottom - top) / 2
+		const rx = (right - left) / 2
+		const ry = (bottom - top) / 2
 		const at = (degrees: number): [number, number] => {
 			const radians = (degrees * Math.PI) / 180
 
@@ -288,7 +343,7 @@ class Player {
 		const [xe, ye] = at(sweep >= 0 ? start + sweep : start)
 
 		this.gdi.setArcDirection(true)
-		this.gdi.arc(verb === 0 ? "arc" : "pie", left, top, right, bottom, xs, ys, xe, ye)
+		this.gdi.arc(drawn === 0 ? "arc" : "pie", left, top, right, bottom, xs, ys, xe, ye)
 	}
 
 	private polygon(verb: number, points: readonly number[]): void {
@@ -310,7 +365,12 @@ class Player {
 		const count = Math.max(0, Math.floor((size - 10) / 4))
 		const points: number[] = []
 
-		if (!reader.need(count * 4)) return points
+		// The data left of a polygon cut short is not opcodes.
+		if (!reader.need(count * 4)) {
+			reader.skip(count * 4)
+
+			return points
+		}
 
 		for (let k = 0; k < count; k++) {
 			const [h, v] = reader.point()
@@ -335,7 +395,7 @@ class Player {
 	}
 
 	private line(x1: number, y1: number, x2: number, y2: number): void {
-		const width = Math.max(this.penWidth * this.sx, this.penHeight * this.sy)
+		const width = this.penSize()
 
 		this.penX = x2
 		this.penY = y2
@@ -346,43 +406,41 @@ class Player {
 		const ox = (this.penWidth * this.sx) / 2
 		const oy = (this.penHeight * this.sy) / 2
 
-		this.gdi.selectObject(solidPen(0, width, rgba(mix(this.foreground, this.background, this.penCover)), null, false))
+		this.gdi.selectObject(solidPen(0, width, this.patternColor(this.penPattern), null, false))
 		this.gdi.polyline([this.x(x1) + ox, this.y(y1) + oy, this.x(x2) + ox, this.y(y2) + oy], 2)
 	}
 
-	private text(text: string): void {
-		if (text === "") return
+	// Text in the current font: symbol fonts draw their codes as they are, all others Mac Roman characters.
+	private text(bytes: Uint8Array): void {
+		if (bytes.length === 0) return
 
 		const gdi = this.gdi
-		const name = this.fontNames.get(this.font.id) ?? (this.font.id === 0 ? "Chicago" : "Geneva")
+		const name = this.fontNames.get(this.font.id) ?? SYSTEM_FONTS.get(this.font.id) ?? "Geneva"
 		const size = (this.font.size > 0 ? this.font.size : 12) * this.sy
+		const font = metafileFont(
+			-size,
+			0,
+			0,
+			(this.font.face & 1) !== 0 ? 700 : 400,
+			(this.font.face & 2) !== 0,
+			(this.font.face & 4) !== 0,
+			false,
+			0,
+			name
+		)
+		const text = font.symbols === undefined ? macRoman(bytes) : decodeAnsi(bytes, SYMBOL_CHARSET)
 
-		gdi.selectObject({
-			kind: "font",
-			font: metafileFont(
-				-size,
-				0,
-				0,
-				(this.font.face & 1) !== 0 ? 700 : 400,
-				(this.font.face & 2) !== 0,
-				(this.font.face & 4) !== 0,
-				false,
-				0,
-				name
-			)
-		})
+		gdi.selectObject({ kind: "font", font })
 		gdi.setTextColor(rgba(this.foreground))
 		gdi.setBkMode(1)
 		gdi.setTextAlign(24)
 		gdi.text(this.x(this.textX), this.y(this.textY), text, null, 1, 0, null)
 	}
 
-	private readText(reader: Reader): string {
+	private readText(reader: Reader): Uint8Array {
 		const count = reader.u8()
 
-		if (!reader.need(count)) return ""
-
-		const text = macRoman(reader.bytes.sub(reader.at, count))
+		const text = reader.need(count) ? reader.bytes.sub(reader.at, count) : new Uint8Array(0)
 
 		reader.skip(count)
 
@@ -393,19 +451,19 @@ class Player {
 		return ((reader.u16() >> 8) << 16) | ((reader.u16() >> 8) << 8) | (reader.u16() >> 8)
 	}
 
-	private pattern(reader: Reader): number {
+	private pattern(reader: Reader): Pattern {
 		const bits: number[] = []
 
 		for (let k = 0; k < 8; k++) bits.push(reader.u8())
 
-		return coverage(bits)
+		return { cover: coverage(bits), color: undefined }
 	}
 
 	// A pixel pattern (PixPat): type 1 holds a colour pixmap, type 2 a dithered RGB colour; drawn as the colour
 	// (or the old pattern's coverage).
-	private pixPattern(reader: Reader): { cover: number; color: number | undefined } {
+	private pixPattern(reader: Reader): Pattern {
 		const type = reader.u16()
-		const cover = this.pattern(reader)
+		const pattern = this.pattern(reader)
 
 		if (type === 2) return { cover: 1, color: this.color(reader) }
 
@@ -418,7 +476,7 @@ class Player {
 			this.skipRows(reader, pixmap)
 		}
 
-		return { cover, color: undefined }
+		return pattern
 	}
 
 	private pixmapHeader(reader: Reader, direct: boolean): Pixmap | undefined {
@@ -457,6 +515,9 @@ class Player {
 		if (!PIXEL_SIZES.has(pixelSize) || cmpCount < 1 || cmpCount > 4) return undefined
 		if (rowBytes > Math.max(16, Math.ceil((width * pixelSize) / 8) + 3)) return undefined
 
+		// Rows under 8 bytes are never packed.
+		if (rowBytes < 8) packType = 1
+
 		return { rowBytes, width, height, bounds, pixmap: isPixmap, packType, pixelSize, cmpCount, palette: undefined }
 	}
 
@@ -482,33 +543,28 @@ class Player {
 		pixmap.palette = palette
 	}
 
-	// The pixel rows, unpacked: PackBits per row when rowBytes is 8 or more (word-wise for 16-bit pixels).
+	// The pixel rows, unpacked: PackBits per row (word-wise for 16-bit pixels) unless they are raw.
 	private rows(reader: Reader, pixmap: Pixmap): Uint8Array | undefined {
 		const { rowBytes, height } = pixmap
-		const direct32 = pixmap.pixmap && pixmap.pixelSize === 32
-		// Packed 32-bit rows hold their components one after the other (packType 4); packType 2 drops the pad byte.
-		const unpacked =
-			direct32 && pixmap.packType === 4
-				? pixmap.width * pixmap.cmpCount
-				: direct32 && pixmap.packType === 2
-					? pixmap.width * 3
-					: rowBytes
+		const raw = rawSize(pixmap)
+
+		if (raw !== undefined) {
+			if (raw > MAX_DECODE_PIXELS * 4 || !reader.need(raw)) return undefined
+
+			const rows = reader.bytes.sub(reader.at, raw)
+
+			reader.skip(raw)
+
+			return rows
+		}
+
+		// Packed 32-bit rows hold their components one after the other (packType 4).
+		const unpacked = pixmap.pixelSize === 32 && pixmap.packType === 4 ? pixmap.width * pixmap.cmpCount : rowBytes
 		// Packed rows take at least one byte each: a picture too short for its rows is refused before they are allocated.
-		if (rowBytes >= 8 && !reader.need(height)) return undefined
+		if (!reader.need(height)) return undefined
 		if (unpacked * height > MAX_DECODE_PIXELS * 4) return undefined
 
 		const out = new Uint8Array(unpacked * height)
-
-		if (rowBytes < 8 || (direct32 && pixmap.packType === 1) || (direct32 && pixmap.packType === 2)) {
-			const size = (direct32 && pixmap.packType === 2 ? pixmap.width * 3 : rowBytes) * height
-
-			if (!reader.need(size)) return undefined
-
-			out.set(reader.bytes.sub(reader.at, size))
-			reader.skip(size)
-
-			return out
-		}
 
 		for (let row = 0; row < height; row++) {
 			const count = rowBytes > 250 ? reader.u16() : reader.u8()
@@ -552,29 +608,15 @@ class Player {
 		return out
 	}
 
-	// Steps over the pixel rows without unpacking them (a pattern is drawn as its colour); stops at the end of a
-	// picture too short for them, as rows() does.
+	// Steps over the pixel rows without unpacking them; ends a picture too short for them, as rows() does.
 	private skipRows(reader: Reader, pixmap: Pixmap): void {
 		const { rowBytes, height } = pixmap
-		const direct32 = pixmap.pixmap && pixmap.pixelSize === 32
+		const raw = rawSize(pixmap)
 
-		if (rowBytes < 8 || (direct32 && pixmap.packType === 1) || (direct32 && pixmap.packType === 2)) {
-			const size = (direct32 && pixmap.packType === 2 ? pixmap.width * 3 : rowBytes) * height
+		if (raw !== undefined) reader.skip(raw)
+		else for (let row = 0; row < height && reader.need(1); row++) reader.skip(rowBytes > 250 ? reader.u16() : reader.u8())
 
-			if (reader.need(size)) reader.skip(size)
-
-			return
-		}
-
-		if (!reader.need(height)) return
-
-		for (let row = 0; row < height; row++) {
-			const count = rowBytes > 250 ? reader.u16() : reader.u8()
-
-			if (!reader.need(count)) return
-
-			reader.skip(count)
-		}
+		if (!reader.need(0)) throw new MetafileLimit("bitmap rows")
 	}
 
 	// The rows as top-down RGBA.
@@ -642,8 +684,9 @@ class Player {
 		return rgbaOut
 	}
 
-	// BitsRect, BitsRgn, PackBitsRect, PackBitsRgn, DirectBitsRect, DirectBitsRgn.
-	private bits(reader: Reader, direct: boolean, region: boolean): void {
+	// BitsRect, BitsRgn, PackBitsRect, PackBitsRgn, DirectBitsRect, DirectBitsRgn. Stepped over when shown on the
+	// rectangle `covered`.
+	private bits(reader: Reader, direct: boolean, region: boolean, covered?: readonly number[]): void {
 		const pixmap = this.pixmapHeader(reader, direct)
 
 		if (pixmap === undefined) throw new MetafileLimit("bitmap")
@@ -656,6 +699,12 @@ class Player {
 		reader.u16()
 
 		if (region) this.readRegion(reader)
+
+		if (covered !== undefined && target.every((value, k) => value === covered[k])) {
+			this.skipRows(reader, pixmap)
+
+			return
+		}
 
 		// The decode budget is spent before the rows are unpacked; past it playback ends with what was drawn.
 		if (!this.out.spend(pixmap.width * pixmap.height)) throw new MetafileLimit("bitmap pixels")
@@ -785,6 +834,15 @@ class Player {
 		]
 
 		this.out.image(image, placed, sw, sh, this.gdi.dc.clip)
+
+		const [top, left, bottom, right] = source
+
+		this.quickTimeRect = [
+			Math.round(ty + left * b + top * d),
+			Math.round(tx + left * a + top * c),
+			Math.round(ty + right * b + bottom * d),
+			Math.round(tx + right * a + bottom * c)
+		]
 	}
 
 	// Plays the opcodes; false when they ended early.
@@ -810,6 +868,11 @@ class Player {
 	// One opcode; false for one whose data cannot be skipped.
 	private opcode(reader: Reader, op: number): boolean {
 		const gdi = this.gdi
+		// What players without QuickTime show in place of its image comes right after it: a PnSize giving the byte count
+		// of a message's opcodes, or a bitmap on the image's rectangle. Both are stepped over once the image is drawn.
+		const covered = this.quickTimeRect
+
+		this.quickTimeRect = undefined
 
 		switch (op) {
 			case 0x0000:
@@ -829,7 +892,7 @@ class Player {
 				return true
 			}
 			case 0x0002:
-				this.backCover = this.pattern(reader)
+				this.backPattern = this.pattern(reader)
 
 				return true
 			case 0x0003:
@@ -851,17 +914,27 @@ class Player {
 				reader.skip(4)
 
 				return true
-			case 0x0007:
-				this.penHeight = reader.i16()
-				this.penWidth = reader.i16()
+			case 0x0007: {
+				const height = reader.i16()
+				const width = reader.i16()
+
+				if (covered !== undefined && height === FALLBACK_PEN) {
+					reader.skip(width & 0xffff)
+
+					return true
+				}
+
+				this.penHeight = height
+				this.penWidth = width
 
 				return true
+			}
 			case 0x0009:
-				this.penCover = this.pattern(reader)
+				this.penPattern = this.pattern(reader)
 
 				return true
 			case 0x000a:
-				this.fillCover = this.pattern(reader)
+				this.fillPattern = this.pattern(reader)
 
 				return true
 			case 0x000b:
@@ -870,8 +943,9 @@ class Player {
 
 				return true
 			case 0x000c:
-				this.dy += reader.i16()
+				// dh, dv: unlike a point.
 				this.dx += reader.i16()
+				this.dy += reader.i16()
 
 				return true
 			case 0x000d:
@@ -899,11 +973,9 @@ class Player {
 			case 0x0014: {
 				const pattern = this.pixPattern(reader)
 
-				if (op === 0x0013) {
-					this.penCover = pattern.cover
-					if (pattern.color !== undefined) this.foreground = pattern.color
-				} else if (op === 0x0014) this.fillCover = pattern.cover
-				else this.backCover = pattern.cover
+				if (op === 0x0013) this.penPattern = pattern
+				else if (op === 0x0014) this.fillPattern = pattern
+				else this.backPattern = pattern
 
 				return true
 			}
@@ -981,7 +1053,7 @@ class Player {
 				const length = reader.u16()
 				const end = reader.at + length
 				const id = reader.u16()
-				const name = this.readText(reader)
+				const name = macRoman(this.readText(reader))
 
 				this.fontNames.set(id, name)
 				reader.at = end
@@ -1006,7 +1078,7 @@ class Player {
 			case 0x0091:
 			case 0x0098:
 			case 0x0099:
-				this.bits(reader, false, op === 0x0091 || op === 0x0099)
+				this.bits(reader, false, op === 0x0091 || op === 0x0099, covered)
 
 				return true
 			case 0x009a:
@@ -1094,6 +1166,16 @@ class Player {
 	}
 }
 
+// A shape's box in px, the verb it is drawn with and the pen inside its rectangle.
+interface Shape {
+	readonly verb: number
+	readonly left: number
+	readonly top: number
+	readonly right: number
+	readonly bottom: number
+	readonly pen: number
+}
+
 interface Pixmap {
 	readonly rowBytes: number
 	readonly width: number
@@ -1105,6 +1187,15 @@ interface Pixmap {
 	readonly pixelSize: number
 	readonly cmpCount: number
 	palette: Uint32Array | undefined
+}
+
+// The byte count of rows stored without PackBits: narrow ones, direct pixels of packType 1, and 32-bit pixels of
+// packType 2, which drops the pad byte. Undefined for packed rows.
+function rawSize({ rowBytes, width, height, pixelSize, packType }: Pixmap): number | undefined {
+	if (rowBytes < 8 || (pixelSize >= 16 && packType === 1)) return rowBytes * height
+	if (pixelSize === 32 && packType === 2) return width * 3 * height
+
+	return undefined
 }
 
 export function convertPict(bytes: Bytes): PictConversion {

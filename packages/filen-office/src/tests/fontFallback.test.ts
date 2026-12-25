@@ -11,7 +11,9 @@ describe("fallbacks for fonts without a substitute", () => {
 		"Trebuchet MS",
 		"Tw Cen MT",
 		"Verdana",
-		"Arial Narrow"
+		"Arial Narrow",
+		"Geneva",
+		"Chicago"
 	])("draws the unhinted sans family %s in the bundled sans", name => {
 		expect(fallbackFor(name, NO_HINTS, true)).toEqual({ family: "arimo", generic: "sans-serif" })
 	})
@@ -34,7 +36,7 @@ describe("fallbacks for fonts without a substitute", () => {
 		expect(fallbackFor("Monotype Corsiva", NO_HINTS, true).generic).not.toBe("monospace")
 	})
 
-	it.each(["Roboto Mono", "Andale Mono", "DejaVu Sans Mono", "Courier", "Courier 10 Pitch", "Monospace 821", "Monospaced"])(
+	it.each(["Roboto Mono", "Andale Mono", "DejaVu Sans Mono", "Courier", "Courier 10 Pitch", "Monospace 821", "Monospaced", "Monaco"])(
 		"draws the unhinted monospaced family %s in the bundled monospace",
 		name => {
 			expect(fallbackFor(name, NO_HINTS, true)).toEqual({ family: "cousine", generic: "monospace" })
