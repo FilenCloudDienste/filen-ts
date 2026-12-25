@@ -123,6 +123,7 @@ const LOSS_KEYS = {
 	damagedContent: "previewPptxLossDamaged",
 	fill: "previewPptxConvertLossFill",
 	line: "previewPptxConvertLossLine",
+	effect: "previewPptxConvertLossEffect",
 	geometry: "previewPptxConvertLossGeometry",
 	outlineLevel: "previewPptxConvertLossOutlineLevel",
 	text: "previewPptxConvertLossText",

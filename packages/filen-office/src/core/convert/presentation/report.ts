@@ -10,6 +10,9 @@ export type ConversionLossKind =
 	| "fill"
 	// A dash pattern or a compound line the target has no form for.
 	| "line"
+	// A shape's effect the target has no form for (a glow, a reflection, an inner shadow), left out, or a scaled or skewed
+	// shadow written plain.
+	| "effect"
 	// An outline the target has no preset for, drawn as its nearest.
 	| "geometry"
 	// A paragraph's outline level the target holds only on a bulleted paragraph, written without it.

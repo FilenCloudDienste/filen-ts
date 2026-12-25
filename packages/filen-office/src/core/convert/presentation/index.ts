@@ -75,6 +75,7 @@ export function canConvertPresentation(deck: Deck, target: PresentationTarget): 
 // The fresh ODP writer's report by loss kind.
 const FRESH_KINDS: readonly (readonly [RegExp, ConversionLossKind])[] = [
 	[/fill$|^gradient |^pattern /u, "fill"],
+	[/^effect /u, "effect"],
 	[/^(dashed line$|dash pattern$|compound line )/u, "line"],
 	[/^outline level /u, "outlineLevel"],
 	[/^outline /u, "geometry"],

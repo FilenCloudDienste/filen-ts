@@ -27,7 +27,10 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	transition: "transition",
 	"bullet of more than one character": "text",
 	"bullet size in points": "text",
+	"cropped picture fill": "fill",
 	"dashed line": "line",
+	"effect list unread": "effect",
+	"effect of a scaled or skewed shadow": "effect",
 	"gradient fill": "fill",
 	"line-breaking rules": "text",
 	"media frame": "media",
@@ -35,6 +38,7 @@ const LITERALS: Readonly<Record<string, ConversionLossKind>> = {
 	"outline unread": "geometry",
 	"pattern fill": "fill",
 	"picture bullet": "text",
+	"recoloured picture fill": "fill",
 	"run kept as its source": "text",
 	"run kept as its characters: an equation": "text",
 	"spacing in percent of a line": "text",
@@ -59,6 +63,10 @@ const TEMPLATES: Readonly<Record<string, readonly (readonly [string, ConversionL
 		["smartart frame", "smartArt"],
 		["ole frame", "oleObject"],
 		["media frame", "media"]
+	],
+	"effect ${effect.kind}": [
+		["effect glow", "effect"],
+		["effect outerShdw", "effect"]
 	],
 	"compound line ${value.compound}": [["compound line dbl", "line"]],
 	"numbering ${bullet.scheme}": [["numbering hebrew2Minus", "numbering"]],

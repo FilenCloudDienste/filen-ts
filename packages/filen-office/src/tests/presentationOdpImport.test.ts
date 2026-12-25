@@ -204,6 +204,32 @@ describe("ODP pages pasted into another ODP deck", () => {
 		expect((await entriesOf(redone)).get((redonePart ?? "").replace(/^\//u, ""))).toEqual(PNG)
 	})
 
+	it("saves a pasted page whose shape has a gradient with a border", async () => {
+		const deck = odpBytes({
+			...ODP_DECK,
+			automatic: (ODP_DECK.automatic ?? "").replace(
+				'draw:fill="solid" draw:fill-color="#ff0000"',
+				'draw:fill="gradient" draw:fill-gradient-name="Bordered"'
+			),
+			styles: `${ODP_DECK.styles ?? ""}<draw:gradient draw:name="Bordered" draw:style="linear" draw:angle="0deg" draw:border="10%" draw:start-color="#ff0000" draw:end-color="#0000ff" draw:start-intensity="100%" draw:end-intensity="100%"/>`
+		})
+		const from = await driveSession(deck, "odp")
+		const to = await driveSession(odpDeck(), "odp")
+
+		await pasted(to, await copied(from, [from.session.deck.slides[0] as SlideRef]), 0)
+
+		const back = await openOdpDeck(await saved(to))
+
+		expect(shapeNamed(slideAt(back, 1), "Box").props?.fill).toMatchObject({
+			kind: "gradient",
+			stops: [
+				{ pos: 0, color: { kind: "srgb", rgb: "FF0000" } },
+				{ pos: 10_000, color: { kind: "srgb", rgb: "FF0000" } },
+				{ pos: 100_000, color: { kind: "srgb", rgb: "0000FF" } }
+			]
+		})
+	})
+
 	it("hands a cut's pages over as they were cut", async () => {
 		const from = await driveSession(odpDeck(), "odp")
 		const to = await driveSession(odpDeck(), "odp")

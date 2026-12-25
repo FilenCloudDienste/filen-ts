@@ -43,6 +43,7 @@ const KINDS: Readonly<Record<ConversionLossKind, true>> = {
 	damagedContent: true,
 	fill: true,
 	line: true,
+	effect: true,
 	geometry: true,
 	outlineLevel: true,
 	text: true,

@@ -10,7 +10,7 @@ import {
 } from "../../../presentation/edit/apply/picture"
 import type { DeckOp, InsertedImage, PictureAdjust } from "../../../presentation/edit/ops"
 import { isIssuedName } from "../../../presentation/issuedNames"
-import { refused, type Deck, type FillProps, type Refused, type ShapeNode } from "../../../presentation/model"
+import { refused, type Deck, type EdgeFractions, type FillProps, type Refused, type ShapeNode } from "../../../presentation/model"
 import { findShape } from "../../../presentation/edit/changes"
 import { crc32, type Slicing } from "../../../opc/index"
 import { decodeUtf8, escapeAttribute } from "../../../xml/index"
@@ -162,7 +162,8 @@ export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackag
 	if (size !== undefined && size.width > 0 && size.height > 0) noteSourcePictureSize(deck, fill.part, size)
 }
 
-function adjustChanges(changes: StyleChanges, adjust: PictureAdjust): Refused | undefined {
+// A picture's adjustments in its frame's graphic style; those ODF has are written also when one it has not is refused.
+export function pictureAdjustChanges(changes: StyleChanges, adjust: PictureAdjust): Refused | undefined {
 	setProperty(changes, "graphic", "draw:luminance", percent((adjust.brightness ?? 0) / 1000))
 	setProperty(changes, "graphic", "draw:contrast", percent((adjust.contrast ?? 0) / 1000))
 	setProperty(
@@ -186,6 +187,18 @@ function adjustChanges(changes: StyleChanges, adjust: PictureAdjust): Refused | 
 	return undefined
 }
 
+// A picture's crop as fo:clip, in lengths of its own size.
+export function pictureCropChanges(changes: StyleChanges, crop: EdgeFractions, size: PictureSize): void {
+	const length = (fraction: number, whole: number): string => pt((fraction / 100_000) * whole)
+
+	setProperty(
+		changes,
+		"graphic",
+		"fo:clip",
+		`rect(${length(crop.t, size.height)}, ${length(crop.r, size.width)}, ${length(crop.b, size.height)}, ${length(crop.l, size.width)})`
+	)
+}
+
 // The frame's graphic style changes the fill needs: its crop in lengths of the image's own size, and the adjustments.
 // `kept`: the frame shows its source's own image, whose fo:clip stays where the image's size is not known (its crop
 // was never edited: apply refuses that). `held`: the graphic properties the frame's style has.
@@ -201,14 +214,7 @@ function fillChanges(
 	if (crop === undefined) {
 		if (size !== undefined || !kept) setProperty(changes, "graphic", "fo:clip", null)
 	} else if (size !== undefined) {
-		const length = (fraction: number, whole: number): string => pt((fraction / 100_000) * whole)
-
-		setProperty(
-			changes,
-			"graphic",
-			"fo:clip",
-			`rect(${length(crop.t, size.height)}, ${length(crop.r, size.width)}, ${length(crop.b, size.height)}, ${length(crop.l, size.width)})`
-		)
+		pictureCropChanges(changes, crop, size)
 	} else if (!kept) {
 		return refused("unsupported", "cropping a picture whose size is not known")
 	}
@@ -217,7 +223,7 @@ function fillChanges(
 	const adjust = fill.adjust ?? (held === undefined || pictureAdjust(held) === undefined ? undefined : {})
 
 	if (adjust !== undefined) {
-		const failed = adjustChanges(changes, adjust)
+		const failed = pictureAdjustChanges(changes, adjust)
 
 		if (failed !== undefined) return failed
 	}
@@ -336,7 +342,7 @@ export const emitOdpPicture: OdpEmitFamily = {
 				alt: true,
 				name: true,
 				hidden: true,
-				actions: true,
+				actions: context.aspects?.actions === true,
 				ln: context.aspects?.ln === true,
 				effects: context.aspects?.effects === true,
 				...(context.aspects?.pristine === undefined ? {} : { pristine: context.aspects.pristine })

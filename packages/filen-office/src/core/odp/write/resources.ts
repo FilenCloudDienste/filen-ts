@@ -3,7 +3,7 @@ import { MIN_LINE_END_BASE } from "../../drawingml/reader"
 import { encodePng } from "../../metafile/dib"
 import type { ColorModel, FillProps, LineEnd, LineProps } from "../../presentation/model"
 import { escapeAttribute } from "../../xml/index"
-import { alphaOf, cm, hexColor, percent, setProperty, styleChanges, type StyleChanges } from "./styles"
+import { alphaOf, cm, hexColor, percent, setProperty, type StyleChanges } from "./styles"
 import { isRefused } from "../../presentation/refusal"
 
 // The drawing resources a new package's office:styles holds (ODF 1.3 Part 3 §16.40 draw:gradient, §16.42
@@ -94,6 +94,35 @@ function degrees(value: number): string {
 	return `${String(Math.round(normalized * 10) / 10)}deg`
 }
 
+type Stops = Extract<FillProps, { kind: "gradient" }>["stops"]
+
+// Sorted stops that hold the start colour for a share before the blend (a doubled end stop, at each end of an axial one's
+// five: how the reader takes draw:border), without it and the share in 1/100,000; undefined for any others.
+function withoutBorder(stops: Stops, path: boolean): { readonly stops: Stops; readonly border: number } | undefined {
+	const same = (a: Stops[number] | undefined, b: Stops[number] | undefined): boolean =>
+		a !== undefined && b !== undefined && hex(a.color) === hex(b.color) && alphaOf(a.color) === alphaOf(b.color)
+	const [first, second, third, fourth, fifth] = stops
+	const last = stops[stops.length - 1]
+
+	if (first === undefined || second === undefined || third === undefined || first.pos !== 0 || last?.pos !== 100_000) return undefined
+
+	if (stops.length === 3) {
+		if (path) return same(second, third) ? { stops: [first, third], border: 100_000 - second.pos } : undefined
+
+		return same(first, second) ? { stops: [first, third], border: second.pos } : undefined
+	}
+
+	return !path &&
+		stops.length === 5 &&
+		third.pos === 50_000 &&
+		fourth?.pos === 100_000 - second.pos &&
+		same(first, second) &&
+		same(first, fourth) &&
+		same(first, fifth)
+		? { stops: [first, third, last], border: second.pos * 2 }
+		: undefined
+}
+
 // A gradient (§20.1.8.33 a:gradFill) as draw:gradient: two stops as start and end, three mirrored ones (A, B, A at 0,
 // ½, 1) as axial, a circle path as radial from its fill-to centre (the last stop outside, the first at the centre), a
 // rect or shape path as rectangular. ODF has two colours: more stops keep their ends. draw:border is the share of
@@ -104,7 +133,9 @@ function gradientChanges(
 	sink: DrawResourceSink,
 	family: string
 ): void {
-	const stops = [...fill.stops].sort((a, b) => a.pos - b.pos)
+	const sorted = [...fill.stops].sort((a, b) => a.pos - b.pos)
+	const bordered = withoutBorder(sorted, fill.path !== undefined)
+	const stops = bordered?.stops ?? sorted
 	const first = stops[0]
 	const last = stops[stops.length - 1]
 
@@ -123,7 +154,7 @@ function gradientChanges(
 	let style: string
 	let start: ColorModel
 	let end: ColorModel
-	let border = 0
+	let border = bordered?.border ?? 0
 	let geometry: string
 
 	if (fill.path !== undefined) {
@@ -131,7 +162,7 @@ function gradientChanges(
 		start = last.color
 		end = first.color
 		style = fill.path.shape === "circle" ? "radial" : "rectangular"
-		border = 100_000 - last.pos
+		border += 100_000 - last.pos
 
 		if (fill.path.shape === "shape") sink.approximated("gradient along the shape's outline")
 
@@ -150,7 +181,7 @@ function gradientChanges(
 			style = "linear"
 			start = first.color
 			end = last.color
-			border = first.pos
+			border += first.pos
 		}
 
 		// ODF's 0° runs top to bottom and turns counter-clockwise; DrawingML's 0° left to right, clockwise.
@@ -455,20 +486,4 @@ export function resourceLineChanges(changes: StyleChanges, line: LineProps, sink
 		setProperty(changes, family, `draw:marker-${side}-width`, cm(width * END_SIZES[end.w]))
 		setProperty(changes, family, `draw:marker-${side}-center`, marker.center ? "true" : "false")
 	}
-}
-
-// Whether a fill's drawing resource holds it whole: a resource of the file may draw what this writes only nearly.
-export function resourceHolds(fill: FillProps): boolean {
-	let whole = true
-
-	resourceFillChanges(styleChanges(), fill, {
-		named: () => "",
-		picture: () => "",
-		part: part => part,
-		approximated: () => {
-			whole = false
-		}
-	})
-
-	return whole
 }

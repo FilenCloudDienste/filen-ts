@@ -1,8 +1,9 @@
 import type { FreshOdpServices } from "../../odp/write/fresh"
 import { Relationships } from "../../opc/index"
 import type { PptxParts } from "../../pptx/package"
-import { readBlipFill, readEffects, readFill, readLine, readTextBody, readXfrm, sourceRef, type ReadContext } from "../../pptx/read/drawing"
+import { readEffects, readFill, readLine, readTextBody, readXfrm, sourceRef, type ReadContext } from "../../pptx/read/drawing"
 import { styleOf } from "../../pptx/read/slide"
+import { sourcePictureFill } from "../../pptx/write/emit/picture"
 import { G, partReader } from "../../pptx/read/xml"
 import { withHeldRelationships } from "../../pptx/write/carry"
 import { releasedMediaBytes } from "../../pptx/write/parts"
@@ -29,6 +30,7 @@ import {
 	type CustomPath,
 	type ColorModel,
 	type Deck,
+	type EffectList,
 	type FillProps,
 	type FrameRef,
 	type Geometry,
@@ -309,6 +311,21 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 
 		return { ...line, ...(line.fill === undefined ? {} : { fill: placedFill(line.fill, ref.color) }) } as LineProps
 	}
+	const matrixEffects = (
+		matrix: { readonly document: XmlDocument; readonly context: ReadContext },
+		ref: StyleMatrixRef
+	): EffectList | undefined => {
+		const entry = ref.idx === 0 ? -1 : matrixEntry(matrix.document, "effectStyleLst", ref.idx)
+		const list = entry < 0 ? -1 : matrix.context.reader.child(entry, G.A, "effectLst")
+
+		if (list < 0) return undefined
+
+		return {
+			effects: readEffects(matrix.context, list).effects.map(effect =>
+				"color" in effect ? { ...effect, color: placed(effect.color, ref.color) } : effect
+			)
+		}
+	}
 	const contextOf = (part: string): ReadContext | undefined => {
 		const held = contexts.get(part)
 
@@ -353,7 +370,8 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 				case "ln":
 					return readLine(context, src.node)
 				case "effects":
-					return readEffects(context, src.node)
+					// An a:effectDag (§20.1.8.25) is no list of effects.
+					return context.reader.local(src.node) === "effectLst" ? readEffects(context, src.node) : undefined
 				case "geometry": {
 					const reader = context.reader
 
@@ -374,7 +392,7 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 				}
 			}
 		},
-		// p:style's fillRef and lnRef (§20.1.4.2.10, .19) through the theme's style matrix: idx 0 is none.
+		// p:style's fillRef, lnRef and effectRef (§20.1.4.2.10, .19, .8) through the theme's style matrix: idx 0 is none.
 		styleProps(shape, node) {
 			const style = shape.style
 
@@ -386,8 +404,13 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 
 			const fill = matrixFill(matrix, style.fill)
 			const ln = matrixLine(matrix, style.ln)
+			const effects = matrixEffects(matrix, style.effect)
 
-			return { ...(fill === undefined ? {} : { fill }), ...(ln === undefined ? {} : { ln }) }
+			return {
+				...(fill === undefined ? {} : { fill }),
+				...(ln === undefined ? {} : { ln }),
+				...(effects === undefined ? {} : { effects })
+			}
 		},
 		// p:bgRef (§19.3.1.3): idx 1001 on is the theme's bgFillStyleLst, 1–999 its fillStyleLst.
 		backgroundFill(idx, color, node) {
@@ -400,13 +423,10 @@ export function pptxServices(deck: Deck, parts: PptxParts, options: PptxServices
 
 			if (src?.format !== "pptx") return undefined
 
-			const context = contextOf(src.part)
+			const document = documentOf(src.part)
+			const rels = relationships.get(src.part)
 
-			if (context === undefined) return undefined
-
-			const fill = context.reader.child(src.node, G.P, "blipFill")
-
-			return fill < 0 ? undefined : readBlipFill(context, fill)
+			return document === undefined || rels === undefined ? undefined : sourcePictureFill(document, shape, rels, parts.tally)
 		},
 		async picture(part) {
 			if (parts.opc.has(part)) return { bytes: await parts.opc.read(part), mediaType: parts.contentTypes.typeOf(part.slice(1)) ?? "" }

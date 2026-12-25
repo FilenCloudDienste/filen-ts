@@ -126,6 +126,89 @@ describe("fresh ODP drawing resources", () => {
 		expect(report.approximated["gradient of more than two stops"]).toBeUndefined()
 	})
 
+	// The stops the reader gives a gradient with a border (read/fills.ts), the border's share of the start colour first.
+	describe.each([10_000, 25_000, 100_000])("a gradient with a border of %i", border => {
+		const start = { ...RED, mods: [{ name: "alpha", value: 40_000 }] } as const
+		const half = border / 2
+		const linear = { angle: 5_400_000, scaled: false }
+		const center = { l: 50_000, t: 50_000, r: 50_000, b: 50_000 }
+		const outer = [
+			{ pos: 0, color: BLUE },
+			{ pos: 100_000 - border, color: start },
+			{ pos: 100_000, color: start }
+		]
+		const gradients: Readonly<Record<string, Extract<FillProps, { kind: "gradient" }>>> = {
+			linear: {
+				kind: "gradient",
+				stops: [
+					{ pos: 0, color: start },
+					{ pos: border, color: start },
+					{ pos: 100_000, color: BLUE }
+				],
+				linear
+			},
+			axial: {
+				kind: "gradient",
+				stops: [
+					{ pos: 0, color: start },
+					{ pos: half, color: start },
+					{ pos: 50_000, color: BLUE },
+					{ pos: 100_000 - half, color: start },
+					{ pos: 100_000, color: start }
+				],
+				linear
+			},
+			radial: { kind: "gradient", stops: outer, path: { shape: "circle", fillTo: center } },
+			rectangular: { kind: "gradient", stops: outer, path: { shape: "rect", fillTo: center } }
+		}
+
+		it.each(Object.keys(gradients))("is written as draw:border (%s)", async style => {
+			const gradient = gradients[style]
+			const { styles, report } = await convert([rect(68, "Bordered", gradient)])
+
+			expect(report.approximated["gradient of more than two stops"]).toBeUndefined()
+			expect(styles).toMatch(
+				new RegExp(
+					`<draw:gradient [^>]*draw:style="${style}"[^>]*draw:start-color="#ff0000" draw:end-color="#0000ff"[^>]*draw:border="${String(border / 1000)}%"`,
+					"u"
+				)
+			)
+			expect(styles).toMatch(
+				new RegExp(
+					`<draw:opacity [^>]*draw:style="${style}"[^>]*draw:border="${String(border / 1000)}%" draw:start="40%" draw:end="100%"`,
+					"u"
+				)
+			)
+		})
+
+		it.each(Object.keys(gradients))("reads back with its stops (%s)", async style => {
+			const opaque = gradients[style]
+
+			if (opaque === undefined) throw new Error(style)
+
+			const gradient = { ...opaque, stops: opaque.stops.map(({ pos, color }) => ({ pos, color: color === start ? RED : color })) }
+			const { shape } = await convert([rect(69, "Bordered", gradient)])
+
+			expect(shape("Bordered")?.props?.fill).toMatchObject({ kind: "gradient", stops: gradient.stops })
+		})
+	})
+
+	it("names a gradient of three colours as one ODF holds only nearly", async () => {
+		const { report } = await convert([
+			rect(70, "Three", {
+				kind: "gradient",
+				stops: [
+					{ pos: 0, color: RED },
+					{ pos: 30_000, color: { ...RED, mods: [{ name: "alpha", value: 50_000 }] } },
+					{ pos: 100_000, color: BLUE }
+				],
+				linear: { angle: 0, scaled: false }
+			})
+		])
+
+		expect(report.approximated["gradient of more than two stops"]).toBe(1)
+	})
+
 	it("writes a preset pattern as its 8 × 8 tile, repeated", async () => {
 		const { styles, entries, shape } = await convert([rect(63, "Pattern", { kind: "pattern", preset: "dkDnDiag", fg: RED, bg: BLUE })])
 		const href = /<draw:fill-image draw:name="[^"]+" xlink:href="([^"]+)"/u.exec(styles)?.[1] ?? ""

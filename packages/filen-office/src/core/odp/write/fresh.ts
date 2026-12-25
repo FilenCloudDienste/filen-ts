@@ -35,6 +35,7 @@ import {
 	type TableModel,
 	type TextBody
 } from "../../presentation/model"
+import type { PictureFill } from "../../presentation/edit/apply/picture"
 import { notesBody } from "../../presentation/notes"
 import { shapeById } from "../../presentation/shapes"
 import { builtinTableStyle, builtinTableStyleFamily } from "../../presentation/render/tableStyles"
@@ -47,6 +48,7 @@ import { withoutShapes } from "../../anim/prune"
 import { OdpContext } from "../read/context"
 import { openOdp } from "../read/document"
 import { FORMULA_MEDIA_TYPE, formulaContent } from "../../convert/text/odtMath"
+import { MAX_SIZED_PICTURE_BYTES, pictureSize, type PictureSize } from "../../opc/pictureSize"
 import { objectXml } from "./emit/chart"
 import { formulaEquation, formulaMathml, loneEquation } from "./emit/formula"
 import { NEAR_NUMBERINGS, NUMBERING_ALIASES, ODF_NUMBERINGS } from "../read/text"
@@ -67,11 +69,22 @@ import {
 import { odfWritesPreset } from "../../odf/presetShapes"
 import { presetProgram } from "../../drawingml/geometry/evaluate"
 import { odpNamedShapes, withoutDanglingGlue } from "./emit/connector"
+import { pictureAdjustChanges, pictureCropChanges } from "./emit/picture"
 import { pageNames } from "./integrity"
-import { OdpStyles, cm, fillChanges, setProperty, styleChanges, type OdpWriteEnv, type StyleChanges } from "./styles"
+import {
+	OdpStyles,
+	cm,
+	effectChanges,
+	fillChanges,
+	lineChanges,
+	setProperty,
+	styleChanges,
+	type OdpWriteEnv,
+	type StyleChanges
+} from "./styles"
 import { emitOdp, type OdpEmitContext } from "./emit"
 import { odpTransitionPar, odpTransitionStyle, timingRootWith, withTransitionPar } from "./emit/transition"
-import { DrawResources, resourceFillChanges } from "./resources"
+import { DrawResources, resourceFillChanges, resourceLineChanges } from "./resources"
 import { newSettingsAttributes, odfShow, settingsAttributes } from "./emit/presentation"
 import { isRefused } from "../../presentation/refusal"
 
@@ -124,13 +137,16 @@ export interface FreshOdpServices {
 		src: SourceRef,
 		box?: { readonly cx: number; readonly cy: number }
 	): Geometry | FillProps | LineProps | "none" | EffectList | undefined
-	// The fill and line a shape's p:style references give (theme matrix), resolved.
-	styleProps?(shape: ShapeNode, node: SlideNode): { readonly fill?: FillProps | "none"; readonly ln?: LineProps | "none" } | undefined
+	// The fill, line and effects a shape's p:style references give (theme matrix), resolved.
+	styleProps?(
+		shape: ShapeNode,
+		node: SlideNode
+	): { readonly fill?: FillProps | "none"; readonly ln?: LineProps | "none"; readonly effects?: EffectList } | undefined
 	// A chart frame's object (its content.xml), when its source has the chart's part.
 	chart?(frame: ShapeNode, node: SlideNode): { readonly content: Uint8Array; readonly lost: boolean } | undefined
 	// A background a theme's style matrix gives (p:bgRef idx and colour), read as the model's type.
 	backgroundFill?(idx: number, color: ColorModel | undefined, node: SlideNode): FillProps | "none" | undefined
-	// A picture's own fill (p:pic's p:blipFill), read as the model's type.
+	// A picture's own fill (p:pic's p:blipFill) with its adjustments, read as the model's type.
 	pictureFill?(shape: ShapeNode): FillProps | undefined
 	// A picture part's bytes and media type, copied into the package.
 	picture(part: string): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string } | undefined>
@@ -216,6 +232,25 @@ function opaqueCellFill(fill: FillProps | "none" | undefined, report: FreshRepor
 	const mods = all?.filter(mod => mod.name !== "alpha") ?? []
 
 	return { kind: "solid", color: mods.length === 0 ? color : { ...color, mods } } as FillProps
+}
+
+// How far nested groups turn what they hold on the page (60000ths of a degree), and whether they mirror it: its own turn
+// then runs the other way. A mirror by itself is no turn, as a shape's own flip is none.
+interface Turn {
+	readonly rot: number
+	readonly mirrored: boolean
+}
+
+const UNTURNED: Turn = { rot: 0, mirrored: false }
+
+// The turn on the page of a shape or group in `groups`.
+function turned(groups: Turn, xfrm: ShapeNode["xfrm"]): Turn {
+	if (xfrm === undefined) return groups
+
+	return {
+		rot: groups.rot + (groups.mirrored ? -xfrm.rot : xfrm.rot),
+		mirrored: groups.mirrored !== (xfrm.flipH !== xfrm.flipV)
+	}
 }
 
 class Flattener {
@@ -321,6 +356,9 @@ class Flattener {
 
 		const fill = value.fill === undefined ? undefined : this.fill(value.fill, colors)
 
+		// A shape's line without a fill is not drawn. Neither its dash nor its ends are written: they would draw it.
+		if (fill === "none" || (rich && fill === undefined)) return "none"
+
 		if (value.compound !== undefined && value.compound !== "sng") count(this.report.approximated, `compound line ${value.compound}`)
 
 		if (!rich) {
@@ -347,6 +385,37 @@ class Flattener {
 		}
 	}
 
+	// A shape's effects as ODF holds them (§20.299 draw:shadow): the first outer shadow, its colour as sRGB, at the shape's
+	// size, unskewed, its direction the page's; undefined for none. What is left out or changed is counted.
+	effects(value: EffectList | undefined, colors: ColorContext, rotation: number): EffectList | undefined {
+		let shadow: EffectList["effects"][number] | undefined
+
+		for (const effect of value?.effects ?? []) {
+			const color = effect.kind === "outerShdw" && shadow === undefined ? srgb(effect.color, colors) : undefined
+
+			if (effect.kind !== "outerShdw" || color === undefined) {
+				count(this.report.omitted, `effect ${effect.kind}`)
+
+				continue
+			}
+
+			const { sx = 100_000, sy = 100_000, kx = 0, ky = 0, ...plain } = effect
+
+			if (sx !== 100_000 || sy !== 100_000 || kx !== 0 || ky !== 0)
+				count(this.report.approximated, "effect of a scaled or skewed shadow")
+
+			shadow = {
+				...plain,
+				color,
+				dir: effect.rotWithShape === false ? effect.dir : effect.dir + rotation,
+				algn: "tl",
+				rotWithShape: false
+			}
+		}
+
+		return shadow === undefined ? undefined : { effects: [shadow] }
+	}
+
 	// The shapes a group or a laid-out diagram holds: its own, else (a diagram) its source's drawing.
 	members(shape: ShapeNode, node: SlideNode): readonly ShapeNode[] | undefined {
 		if ((shape.children?.length ?? 0) > 0) return shape.children
@@ -357,8 +426,8 @@ class Flattener {
 		return drawn === undefined || drawn.length === 0 ? undefined : drawn
 	}
 
-	// A shape with everything it inherits on it, colours and fonts as values.
-	shape(shape: ShapeNode, node: SlideNode): ShapeNode | undefined {
+	// A shape with everything it inherits on it, colours and fonts as values. `groups`: its groups' turn on the page.
+	shape(shape: ShapeNode, node: SlideNode, groups: Turn): ShapeNode | undefined {
 		if (shape.frame?.kind === "table" && shape.kind === "frame") return this.table(shape, shape.frame.table, node)
 
 		// A diagram laid out (its shapes as children, in the frame's own space) is the group of them.
@@ -374,7 +443,8 @@ class Flattener {
 					xfrm: { ...shape.xfrm, chX: 0, chY: 0, chCx: shape.xfrm.cx, chCy: shape.xfrm.cy },
 					children: [...members]
 				},
-				node
+				node,
+				groups
 			)
 		}
 
@@ -391,7 +461,7 @@ class Flattener {
 
 			const { frame: _frame, ...own } = shape
 
-			return this.shape({ ...own, kind: "pic", props: { ...own.props, fill: { kind: "picture", part: preview } } }, node)
+			return this.shape({ ...own, kind: "pic", props: { ...own.props, fill: { kind: "picture", part: preview } } }, node, groups)
 		}
 
 		if (shape.frame !== undefined && shape.kind === "frame") {
@@ -413,7 +483,25 @@ class Flattener {
 			node
 		)
 		const fill = this.fill((this.group("fill", resolved.fill) as FillProps | "none" | undefined) ?? style?.fill, colors, true)
-		const ln = this.line((this.group("ln", resolved.ln) as LineProps | "none" | undefined) ?? style?.ln, colors, true)
+		const ownLine = this.group("ln", resolved.ln) as LineProps | "none" | undefined
+		// An a:ln takes what it leaves unset from the style's line.
+		const ln = this.line(
+			ownLine === undefined || ownLine === "none" || style?.ln === undefined || style.ln === "none"
+				? (ownLine ?? style?.ln)
+				: { ...style.ln, ...ownLine },
+			colors,
+			true
+		)
+		const ownEffects = this.group("effects", resolved.effects) as EffectList | undefined
+
+		if (ownEffects === undefined && resolved.effects !== undefined) count(this.report.omitted, "effect list unread")
+
+		const listed = resolved.effects === undefined ? style?.effects : ownEffects
+		// A group has no style to hold effects around its members.
+		const effects = shape.kind === "grpSp" ? undefined : this.effects(listed, colors, turned(groups, resolved.xfrm).rot)
+
+		if (shape.kind === "grpSp") for (const effect of listed?.effects ?? []) count(this.report.omitted, `effect ${effect.kind}`)
+
 		const read = this.group("geometry", resolved.geometry, resolved.xfrm) as Geometry | undefined
 
 		// An outline the source has that does not read is a loss, named (written as a rectangle).
@@ -459,6 +547,7 @@ class Flattener {
 				...(geometry === undefined ? {} : { geometry }),
 				fill: fill ?? "none",
 				ln: ln ?? "none",
+				...(effects === undefined ? {} : { effects }),
 				bodyPr: { ...body, vertical }
 			},
 			...(text === undefined ? {} : { text }),
@@ -578,8 +667,12 @@ class Flattener {
 	private geometry(geometry: Geometry | undefined, shape: ShapeNode): Geometry | undefined {
 		if (geometry === undefined) return shape.kind === "sp" ? { kind: "preset", preset: "rect", guides: [] } : undefined
 		if (geometry.kind === "preset" && (geometry.preset === "rect" || geometry.preset === "line")) return { ...geometry, guides: [] }
-		if (geometry.kind === "preset" && shape.kind !== "cxnSp" && odfWritesPreset(geometry.preset, geometry.guides)) return geometry
-		if (geometry.kind === "custom" && shape.kind !== "cxnSp" && geometry.paths.length > 0) return geometry
+
+		// A picture's frame is a rectangle whatever outline cuts it.
+		const outlined = shape.kind !== "cxnSp" && shape.kind !== "pic"
+
+		if (outlined && geometry.kind === "preset" && odfWritesPreset(geometry.preset, geometry.guides)) return geometry
+		if (outlined && geometry.kind === "custom" && geometry.paths.length > 0) return geometry
 		// A connector's outline is its route (draw:connector's svg:d).
 		if (
 			shape.kind === "cxnSp" &&
@@ -653,9 +746,9 @@ class Flattener {
 			if (buSz !== pPr.buSz) count(this.report.approximated, "bullet size in points")
 
 			const { buFont: _buFont, buSz: _buSz, ...rest } = pPr
-			// A paragraph without a bullet inside a list is a list header, whose first line ODF indents as its level's
-			// (§5.3.3; read/text.ts): one with an indent of its own stands outside the list, its margins on it, as
-			// LibreOffice 7.5 writes it (measured: a buNone level-2 paragraph is a text:p with fo:text-indent).
+			// A paragraph without a bullet inside a list is a list header, to whose margin LibreOffice adds its level's: one
+			// with an indent of its own stands outside the list, its margins on it, as LibreOffice 7.5 writes it (measured: a
+			// buNone level-2 paragraph is a text:p with fo:text-indent).
 			const headed = bullet.kind === "none" && level.level > 0 && (rest.indent ?? 0) !== 0
 
 			if (headed) count(this.report.approximated, "outline level of a paragraph without a bullet")
@@ -804,6 +897,9 @@ class Flattener {
 			else count(this.report.omitted, `action ${link.kind}`)
 		}
 
+		// ODF has no mouse-over action on text.
+		if (rPr.hlinkMouseOver !== undefined) count(this.report.omitted, "action hover")
+
 		return out as RunProps
 	}
 }
@@ -951,6 +1047,19 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		extra.push({ name: path, bytes: read.bytes, compress: !/^(png|jpe?g|gif)$/u.test(extension) })
 
 		return path
+	}
+
+	// The own size of a picture written, read once from its header.
+	const pictureSizes = new Map<string, PictureSize | undefined>()
+	const sizeOf = (path: string): PictureSize | undefined => {
+		if (!pictureSizes.has(path)) {
+			const bytes = extra.find(part => part.name === path)?.bytes
+			const size = bytes instanceof Uint8Array && bytes.length <= MAX_SIZED_PICTURE_BYTES ? pictureSize(bytes) : undefined
+
+			pictureSizes.set(path, size !== undefined && size.width > 0 && size.height > 0 ? size : undefined)
+		}
+
+		return pictureSizes.get(path)
 	}
 
 	// Gradients, patterns, picture fills, dashes and line ends: drawing resources of styles.xml's office:styles.
@@ -1105,13 +1214,55 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 		return `<draw:frame${common.attributes}${style}${boxMarkup(box)}>${objectXml(path)}${common.listeners}${common.alt}</draw:frame>`
 	}
 
+	// A picture frame's look: its crop and adjustments, its border and its shadow (both as the flattener leaves them, all
+	// of which the style holds). What ODF cannot hold of the picture is counted and the rest kept.
+	const pictureLook = (changes: StyleChanges, fill: PictureFill, path: string, props: ShapeNode["props"]): void => {
+		const { crop, stretch, adjust } = fill
+		const ln = props?.ln
+
+		fillChanges(changes, "none")
+
+		if (ln === undefined || ln === "none") lineChanges(changes, "none", undefined)
+		else {
+			const { dash: _dash, custDash: _custDash, head: _head, tail: _tail, ...plain } = ln
+
+			lineChanges(changes, plain, undefined)
+			resourceLineChanges(changes, ln, resources)
+		}
+
+		if (props?.effects !== undefined) effectChanges(changes, props.effects)
+
+		// A picture inset in its frame has no form: it fills the frame.
+		let unheld = stretch !== undefined && (stretch.l !== 0 || stretch.t !== 0 || stretch.r !== 0 || stretch.b !== 0)
+
+		if (crop !== undefined && (crop.l !== 0 || crop.t !== 0 || crop.r !== 0 || crop.b !== 0)) {
+			const size = sizeOf(path)
+			// fo:clip has no form for a side past the picture's edge (the picture shrunk inside its frame).
+			const inside = { l: Math.max(0, crop.l), t: Math.max(0, crop.t), r: Math.max(0, crop.r), b: Math.max(0, crop.b) }
+
+			if (size !== undefined) pictureCropChanges(changes, inside, size)
+			if (size === undefined || crop.l < 0 || crop.t < 0 || crop.r < 0 || crop.b < 0) unheld = true
+		}
+
+		if (unheld) count(report.approximated, "cropped picture fill")
+
+		if (adjust !== undefined) {
+			const failed = pictureAdjustChanges(changes, adjust)
+
+			// ODF has no duotone, and one threshold of a bi-level picture.
+			if (failed !== undefined || (adjust.biLevel !== undefined && adjust.biLevel !== 50_000))
+				count(report.approximated, "recoloured picture fill")
+		}
+	}
+
 	// Shapes as markup, flattened; pictures written here (their family is not built for new elements).
 	// `placeholder`: the shape is written as its presentation object (the notes page's notes), not as a plain shape.
 	const shapesMarkup = async (
 		shapes: readonly { readonly shape: ShapeNode; readonly node: SlideNode; readonly placeholder?: boolean }[],
 		styles: OdpStyles,
 		owner: SlideNode,
-		m: Affine = IDENTITY
+		m: Affine = IDENTITY,
+		groups: Turn = UNTURNED
 	): Promise<string | Refused> => {
 		const emit: OdpEmitContext = {
 			deck,
@@ -1143,7 +1294,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 				}
 			}
 
-			const flattened = flattener.shape(shape, node)
+			const flattened = flattener.shape(shape, node, groups)
 
 			if (flattened === undefined) continue
 
@@ -1161,10 +1312,10 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 
 			if (flat.kind === "pic") {
 				const fill = flat.props?.fill
-				const part = fill !== undefined && fill !== "none" && fill.kind === "picture" ? fill.part : undefined
-				const path = part === undefined ? undefined : await picture(part)
+				const shown = fill !== undefined && fill !== "none" && fill.kind === "picture" ? fill : undefined
+				const path = shown?.part === undefined ? undefined : await picture(shown.part)
 
-				if (path === undefined || flat.xfrm === undefined) {
+				if (shown === undefined || path === undefined || flat.xfrm === undefined) {
 					count(report.omitted, "picture")
 
 					continue
@@ -1173,8 +1324,7 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 				const box = canonicalBox(flat, placed(flat.xfrm, m))
 				const changes = styleChanges()
 
-				fillChanges(changes, "none")
-				setProperty(changes, "graphic", "draw:stroke", flat.props?.ln === undefined || flat.props.ln === "none" ? "none" : "solid")
+				pictureLook(changes, shown, path, flat.props)
 
 				const mirror = pictureMirror(box)
 
@@ -1205,7 +1355,8 @@ export async function freshOdp(deck: Deck, services: FreshOdpServices): Promise<
 					(flattener.members(shape, node) ?? []).map(child => ({ shape: child, node })),
 					styles,
 					owner,
-					mapping
+					mapping,
+					turned(groups, flat.xfrm)
 				)
 
 				flattener.groupFills.pop()

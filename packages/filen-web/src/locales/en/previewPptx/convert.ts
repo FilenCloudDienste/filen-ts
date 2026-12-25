@@ -33,6 +33,10 @@ export const previewPptxConvert = {
 	previewPptxConvertLossLine_one: "{{count}} line style, drawn in the nearest form",
 	/** Converted copy — as previewPptxConvertLossLine_one, for several */
 	previewPptxConvertLossLine_other: "{{count}} line styles, drawn in the nearest form",
+	/** Converted copy — kept differently: shape effects (glow, reflection, soft edges, an inner or a scaled shadow) the copy's format has no form for */
+	previewPptxConvertLossEffect_one: "{{count}} shape effect, left out or drawn in the nearest form",
+	/** Converted copy — as previewPptxConvertLossEffect_one, for several */
+	previewPptxConvertLossEffect_other: "{{count}} shape effects, left out or drawn in the nearest form",
 	/** Converted copy — kept differently: shape outlines the copy's format has no preset for */
 	previewPptxConvertLossGeometry_one: "{{count}} shape outline, drawn as its nearest",
 	/** Converted copy — as previewPptxConvertLossGeometry_one, for several */
