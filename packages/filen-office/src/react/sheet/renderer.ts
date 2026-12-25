@@ -11,6 +11,7 @@ import {
 	type GridExtensionParts,
 	type GridRect
 } from "./layers"
+import { followPixelRatio } from "../shared/pixelRatio"
 import type { GridAxis } from "./axis"
 import type { OutlineHit } from "./outline"
 import { EXTRA_COLS, EXTRA_ROWS, structureEditable, type GridAxes, type SheetGridModel } from "./model"
@@ -87,6 +88,41 @@ interface Scroll {
 	// The browser's offsets the virtual ones were last set from, to tell our own scrolling from the user's.
 	domTop: number
 	domLeft: number
+	// The scale of the axes the virtual offsets are pixels of.
+	scale: number
+}
+
+// A point on an axis at any zoom: the index it is in, and how far into it, as a share of its size.
+interface AxisPoint {
+	readonly index: number
+	readonly share: number
+}
+
+// `at`: a scrolled part's offset.
+function pointAt(view: GridView["rows"], at: number): AxisPoint {
+	const position = view.bodyStart + at
+	const index = view.axis.indexAt(position)
+	const size = view.axis.size(index)
+
+	return { index, share: size > 0 ? (position - view.axis.offset(index)) / size : 0 }
+}
+
+function pointOffset(axis: GridAxis, point: AxisPoint): number {
+	return axis.offset(point.index) + point.share * axis.size(point.index)
+}
+
+// The last index an axis needs so `size` pixels from a point on are on it, taken at the default size past its end (0:
+// it has them).
+function reachFor(axis: GridAxis, from: AxisPoint, size: number): number {
+	const missing = pointOffset(axis, from) + size - axis.total
+
+	return missing <= 0 ? 0 : Math.max(from.index, axis.count - 1) + Math.ceil(missing / axis.defaultSize)
+}
+
+// Where the part of the axis that places `index` starts on screen: what ends before it is under the headers or the
+// leading panes.
+function partStart(view: GridView["rows"], index: number): number {
+	return inLead(view, index) ? view.header : view.header + view.frozenSize
 }
 
 function sameSplit(a: SheetSplit | undefined, b: SheetSplit | undefined): boolean {
@@ -110,9 +146,16 @@ const TOUCH_FONT_PX = 16
 const SCROLL_IDLE_MS = 150
 // A step of the copy's moving border.
 const CLIP_STEP_MS = 100
+// How far a scroll offset may be off a device pixel without being moved onto it.
+const PIXEL_SLACK = 0.05
 
 // Safari's trackpad pinch.
 const GESTURES = ["gesturestart", "gesturechange", "gestureend"] as const
+
+// The canvases' pixels per CSS pixel.
+function canvasRatio(): number {
+	return Math.max(1, Math.min(4, globalThis.devicePixelRatio || 1))
+}
 
 // Whether an event comes from an overlay (SheetGrid's children).
 function overOverlay(event: Event): boolean {
@@ -176,7 +219,9 @@ export class GridRenderer {
 	private width = 0
 	private height = 0
 	private pixelRatio = 1
-	private readonly scroll: Scroll = { top: 0, left: 0, leadRow: undefined, leadCol: undefined, domTop: 0, domLeft: 0 }
+	private readonly scroll: Scroll = { top: 0, left: 0, leadRow: undefined, leadCol: undefined, domTop: 0, domLeft: 0, scale: 1 }
+	// The last view of the sheet the offsets are of (`sheet`): the axes and body starts they are measured on.
+	private measured: GridView | null = null
 	// A wheel's pixels over a split's leading pane not yet a whole row or column.
 	private readonly leadRest = { x: 0, y: 0 }
 	// The split window the scroll was last set for (the layout's, never with frozen panes).
@@ -207,10 +252,10 @@ export class GridRenderer {
 	private clipTimer: ReturnType<typeof setInterval> | undefined = undefined
 	private idle: ReturnType<typeof setTimeout> | undefined = undefined
 	private sheet: SheetId | null = null
-	// Each sheet's scroll position when the user left it.
+	// Each sheet's scroll position when the user left it, which holds at any zoom.
 	private readonly scrolls = new Map<
 		SheetId,
-		{ top: number; left: number; leadRow: number | undefined; leadCol: number | undefined; split: SheetSplit | undefined }
+		{ top: AxisPoint; left: AxisPoint; leadRow: number | undefined; leadCol: number | undefined; split: SheetSplit | undefined }
 	>()
 	private view: GridView | null = null
 	private extentWidth = -1
@@ -445,6 +490,11 @@ export class GridRenderer {
 			() => clearTimeout(this.idle),
 			() => this.animateClip(false),
 			() => resize.disconnect(),
+			// The scroller keeps its size on another screen, but its offsets may be off the device pixels there.
+			followPixelRatio(() => {
+				this.schedule()
+				this.waitIdle()
+			}),
 			this.model.onPaint(() => this.schedule())
 		)
 		this.coarse = typeof globalThis.matchMedia === "function" ? globalThis.matchMedia("(any-pointer: coarse)") : null
@@ -592,17 +642,32 @@ export class GridRenderer {
 	}
 
 	// A settled scroll: a pan's browser offsets are set again from the sheet's (they drifted from the scaled mapping
-	// while it moved one to one), and the extent gives back the blank rows and columns the view has left behind.
+	// while it moved one to one), one on part of a pixel (a drag past the edge, another screen's pixels) lands on a whole
+	// one, and the extent gives back the blank rows and columns the view has left behind.
 	private settle(): void {
 		const sheet = this.model.getSnapshot().sheet
-		const view = this.view
+		let view = this.view
 
 		if (view === null) return
 
-		if (this.panning) {
+		const top = this.onPixel(view.rows.scroll)
+		const left = this.onPixel(view.cols.scroll)
+
+		// The browsers' own offsets are on device pixels but for their rounding.
+		if (Math.abs(top - view.rows.scroll) > PIXEL_SLACK || Math.abs(left - view.cols.scroll) > PIXEL_SLACK) {
+			this.panning = false
+			this.scroll.top = top
+			this.scroll.left = left
+			// At a zoom set since the last frame it shows more, which the extent has to keep.
+			view = this.view = this.computeView()
+			this.writeScroll()
+			this.schedule()
+		} else if (this.panning) {
 			this.panning = false
 			this.writeScroll()
 		}
+
+		if (view === null) return
 
 		// No nearer than growIfAtEnd's slack to the end, so the extent does not grow straight back.
 		this.model.shrink(sheet, view.rows.last + GROW_SLACK - EXTRA_ROWS, view.cols.last + GROW_SLACK - EXTRA_COLS)
@@ -617,16 +682,19 @@ export class GridRenderer {
 
 		if (layout === null || axes === null) return
 
-		if (this.sheet !== null)
+		const leaving = this.scrolledPoints()
+
+		if (this.sheet !== null && leaving !== null)
 			this.scrolls.set(this.sheet, {
-				top: this.scroll.top,
-				left: this.scroll.left,
+				top: leaving.rows,
+				left: leaving.cols,
 				leadRow: this.scroll.leadRow,
 				leadCol: this.scroll.leadCol,
 				split: this.splitShown
 			})
 
 		this.sheet = sheet
+		this.scroll.scale = axes.scale
 		this.leadRest.x = 0
 		this.leadRest.y = 0
 
@@ -638,7 +706,7 @@ export class GridRenderer {
 
 		// A split window opens with each pane at its own first cell, unless the user left it as it still is.
 		if (split !== undefined && !sameSplit(kept?.split, split)) {
-			this.startSplit(split, axes)
+			this.startSplit(sheet, split, axes)
 
 			return
 		}
@@ -649,27 +717,34 @@ export class GridRenderer {
 
 		this.scroll.leadRow = split === undefined ? undefined : kept?.leadRow
 		this.scroll.leadCol = split === undefined ? undefined : kept?.leadCol
-		this.scroll.top = kept?.top ?? (pane === null ? 0 : Math.max(0, axes.rows.offset(pane.topRow) - axes.rows.offset(bodyRow)))
-		this.scroll.left = kept?.left ?? (pane === null ? 0 : Math.max(0, axes.cols.offset(pane.leftCol) - axes.cols.offset(bodyCol)))
+
+		const top = kept?.top ?? { index: pane?.topRow ?? 0, share: 0 }
+		const left = kept?.left ?? { index: pane?.leftCol ?? 0, share: 0 }
+		const { rows, cols } = this.makeRoom(sheet, axes, top, left)
+
+		this.scroll.top = this.onPixel(pointOffset(rows, top) - rows.offset(bodyRow))
+		this.scroll.left = this.onPixel(pointOffset(cols, left) - cols.offset(bodyCol))
 		this.view = this.computeView()
 		this.writeScroll()
 	}
 
 	// Each pane of a split window at the split's own first cell: the trailing panes scroll over the whole sheet.
-	private startSplit(split: SheetSplit, axes: GridAxes): void {
+	private startSplit(sheet: SheetId, split: SheetSplit, axes: GridAxes): void {
+		const { rows, cols } = this.makeRoom(sheet, axes, { index: split.topRow, share: 0 }, { index: split.leftCol, share: 0 })
+
 		this.leadRest.x = 0
 		this.leadRest.y = 0
 		this.scroll.leadRow = split.firstRow
 		this.scroll.leadCol = split.firstCol
-		this.scroll.top = axes.rows.offset(split.topRow)
-		this.scroll.left = axes.cols.offset(split.leftCol)
+		this.scroll.top = rows.offset(split.topRow)
+		this.scroll.left = cols.offset(split.leftCol)
 		this.view = this.computeView()
 		this.writeScroll()
 	}
 
 	// The current sheet's split window made, moved or removed: a new split starts its panes at its own first cells;
 	// without one the sheet scrolls on from where the trailing pane was.
-	private splitChanged(layout: SheetLayout, axes: GridAxes): void {
+	private splitChanged(sheet: SheetId, layout: SheetLayout, axes: GridAxes): void {
 		const split = layout.pane === null ? (layout.split ?? undefined) : undefined
 
 		if (sameSplit(split, this.splitShown)) return
@@ -679,7 +754,7 @@ export class GridRenderer {
 		this.leadRest.y = 0
 
 		if (split !== undefined) {
-			this.startSplit(split, axes)
+			this.startSplit(sheet, split, axes)
 
 			return
 		}
@@ -782,7 +857,94 @@ export class GridRenderer {
 
 		if (layout === null || axes === null) return null
 
-		return gridView(axes, layout, this.scroll, this.width, this.height, structureEditable(this.model.getSnapshot()))
+		// The offsets are still those of the sheet shown before, until restoreScroll.
+		const own = sheet === this.sheet
+		const view = gridView(
+			own ? this.rescale(sheet, axes) : axes,
+			layout,
+			this.scroll,
+			this.width,
+			this.height,
+			structureEditable(this.model.getSnapshot())
+		)
+
+		if (own) this.measured = view
+
+		return view
+	}
+
+	// What the scrolled parts start at (null: nothing shown yet).
+	private scrolledPoints(): { readonly rows: AxisPoint; readonly cols: AxisPoint } | null {
+		const view = this.measured
+
+		if (view === null) return null
+
+		const shown = (axis: GridView["rows"], offset: number): number => Math.min(offset, Math.max(0, bodyTotal(axis) - axis.bodyView))
+
+		return { rows: pointAt(view.rows, shown(view.rows, this.scroll.top)), cols: pointAt(view.cols, shown(view.cols, this.scroll.left)) }
+	}
+
+	// Takes the offsets over to `axes` when the zoom changed since they were set: the scrolled parts go on starting at the
+	// same cell. By cell, not by the scales' ratio: the axes round each row's and column's size on its own. Before any
+	// view is made of the offsets, as what moves them (a reveal, a wheel) may come before the next frame. Returns the
+	// sheet's axes, which may have grown.
+	private rescale(sheet: SheetId, axes: GridAxes): GridAxes {
+		if (axes.scale === this.scroll.scale) return axes
+
+		const start = this.scrolledPoints()
+
+		this.scroll.scale = axes.scale
+
+		if (start === null) return axes
+
+		const roomy = this.makeRoom(sheet, axes, start.rows, start.cols)
+		const next = this.computeView()
+
+		if (next === null) return roomy
+
+		this.scroll.top = this.onPixel(pointOffset(roomy.rows, start.rows) - next.rows.bodyStart)
+		this.scroll.left = this.onPixel(pointOffset(roomy.cols, start.cols) - next.cols.bodyStart)
+		this.view = this.computeView()
+
+		if (!this.panning) this.writeScroll()
+		else if (this.view !== null) this.takeOffsets(this.view)
+
+		return roomy
+	}
+
+	// The axes with the extent grown to hold a whole view from `row` and `col` on: an offset is kept within the extent,
+	// which may end before that at a smaller zoom. Again while what it grew by was narrower than the default; settle
+	// gives back what the view does not need.
+	private makeRoom(sheet: SheetId, axes: GridAxes, row: AxisPoint, col: AxisPoint): GridAxes {
+		let roomy = axes
+
+		for (;;) {
+			const toRow = reachFor(roomy.rows, row, this.height)
+			const toCol = reachFor(roomy.cols, col, this.width)
+
+			if (toRow === 0 && toCol === 0) return roomy
+
+			this.model.grow(sheet, toRow, toCol)
+
+			const grown = this.model.axes(sheet) ?? roomy
+
+			// The sheet's last row and column, or only hidden ones past the end.
+			if (grown.rows.total <= roomy.rows.total && grown.cols.total <= roomy.cols.total) return grown
+
+			roomy = grown
+		}
+	}
+
+	// An offset on the nearest device pixel, so the lines and the text drawn from it are sharp, or on the whole CSS pixel
+	// when that is nearer. Every row and column starts on a whole CSS one, which a ratio like 1.25 puts between two device
+	// pixels: an offset at a start stays there, and none ends up in the row or column before.
+	private onPixel(offset: number): number {
+		const ratio = canvasRatio()
+		const at = Math.max(0, offset)
+		const whole = Math.round(at)
+		const device = Math.round(at * ratio) / ratio
+
+		return Math.abs(whole - at) <= Math.abs(device - at) ? whole : device
 	}
 
 	// The extent element sized for the view, then the browser's offsets set from the virtual ones.
@@ -805,6 +967,18 @@ export class GridRenderer {
 			: left
 		this.scroll.domTop = elements.scroller.scrollTop
 		this.scroll.domLeft = this.laidOutLeft(elements.scroller)
+	}
+
+	// The extent element sized for the view under a finger's pan, which takes no offset written: the browser's are taken
+	// as they are then, so what a smaller extent cut from them is no movement of the finger's.
+	private takeOffsets(view: GridView): void {
+		const scroller = this.elements?.scroller
+
+		if (scroller === undefined) return
+
+		this.sizeExtent(view)
+		this.scroll.domTop = withinScroll(scroller.scrollTop, view.rows)
+		this.scroll.domLeft = withinScroll(this.laidOutLeft(scroller), view.cols)
 	}
 
 	// Whether the extent's size changed.
@@ -846,23 +1020,26 @@ export class GridRenderer {
 		if (snapshot.sheet !== this.sheet) this.restoreScroll()
 
 		const layout = this.model.layout(snapshot.sheet)
-		const axes = this.model.axes(snapshot.sheet)
+		const held = this.model.axes(snapshot.sheet)
 
-		if (layout !== null && axes !== null) this.splitChanged(layout, axes)
+		if (layout !== null && held !== null) this.splitChanged(snapshot.sheet, layout, this.rescale(snapshot.sheet, held))
+
 		const theme = this.currentTheme()
-		const pixelRatio = Math.max(1, Math.min(4, globalThis.devicePixelRatio || 1))
+		const pixelRatio = canvasRatio()
 
 		this.resizeCanvases(pixelRatio)
 
-		if (layout === null || axes === null) {
+		const view = this.computeView()
+		// After what may have grown the extent.
+		const axes = this.model.axes(snapshot.sheet)
+
+		if (layout === null || axes === null || view === null) {
 			this.chromeScene = null
 			this.animateClip(false)
 			this.blank()
 
 			return
 		}
-
-		const view = gridView(axes, layout, this.scroll, this.width, this.height, structureEditable(snapshot))
 
 		this.view = view
 
@@ -1019,12 +1196,15 @@ export class GridRenderer {
 
 		this.drawn = null
 
-		for (const canvas of [this.cells, this.chrome]) {
-			if (canvas === null) continue
+		if (this.cells !== null) {
+			this.cells.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0)
+			this.cells.fillStyle = theme.background
+			this.cells.fillRect(0, 0, this.width, this.height)
+		}
 
-			canvas.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0)
-			canvas.fillStyle = canvas === this.cells ? theme.background : "rgba(0,0,0,0)"
-			canvas.fillRect(0, 0, this.width, this.height)
+		if (this.chrome !== null) {
+			this.chrome.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0)
+			this.chrome.clearRect(0, 0, this.width, this.height)
 		}
 	}
 
@@ -1172,9 +1352,8 @@ export class GridRenderer {
 
 		const edge = (axis: GridView["rows"], index: number): number | null => {
 			const at = screenOf(axis, index) + axis.axis.size(index)
-			const start = inLead(axis, index) ? axis.header : axis.header + axis.frozenSize
 
-			return at <= start || at > axis.view ? null : at
+			return at <= partStart(axis, index) || at > axis.view ? null : at
 		}
 		const x = edge(view.cols, range.endCol)
 		const y = edge(view.rows, range.endRow)
@@ -1193,9 +1372,8 @@ export class GridRenderer {
 
 		const edge = (axis: GridView["rows"], index: number): number | null => {
 			const at = screenOf(axis, index)
-			const start = inLead(axis, index) ? axis.header : axis.header + axis.frozenSize
 
-			return at < start || at >= axis.view ? null : at
+			return at < partStart(axis, index) || at >= axis.view ? null : at
 		}
 		const x = edge(view.cols, range.startCol)
 		const y = edge(view.rows, range.startRow)
@@ -1248,7 +1426,8 @@ export class GridRenderer {
 		return this.view === null ? null : this.cellBox(this.view, point)
 	}
 
-	// A cell's (or its merge's) box on screen, or null when it is not on screen.
+	// A cell's (or its merge's) box on screen, or null when it is not on screen (scrolled away, or under the frozen
+	// panes).
 	cellBox(view: GridView, point: GridPoint): { x: number; y: number; width: number; height: number } | null {
 		const layout = this.model.layout(this.model.getSnapshot().sheet)
 		const merge =
@@ -1280,8 +1459,8 @@ export class GridRenderer {
 		if (
 			width <= 0 ||
 			height <= 0 ||
-			x + width <= view.cols.header ||
-			y + height <= view.rows.header ||
+			x + width <= partStart(view.cols, startCol) ||
+			y + height <= partStart(view.rows, startRow) ||
 			x >= view.width ||
 			y >= view.height
 		)
@@ -1487,35 +1666,36 @@ export class GridRenderer {
 	// point over the headers or frozen panes keeps the scrolled part's first row or column. Returns the zoom set.
 	zoomAt(percent: number, clientX: number, clientY: number): number {
 		const next = Math.round(clampZoom(percent))
-		const sheet = this.model.getSnapshot().sheet
-		const before = this.view
-		const from = this.model.axes(sheet)?.scale
-		const local = this.local(clientX, clientY)
 
 		if (next === this.zoomPercent()) return next
 
-		if (before === null || from === undefined || local === null) {
-			this.model.setZoom(next)
-
-			return next
-		}
-
-		const along = this.layoutX(local.x)
-		const x = Math.max(0, along - before.cols.header - before.cols.frozenSize)
-		const y = Math.max(0, local.y - before.rows.header - before.rows.frozenSize)
-		// The point in the scrolled part at 100 %.
-		const sheetX = (before.cols.scroll + x) / from
-		const sheetY = (before.rows.scroll + y) / from
+		const sheet = this.model.getSnapshot().sheet
+		const local = this.local(clientX, clientY)
+		// Its offsets taken over to a zoom set since the last frame. A sheet not drawn yet has none.
+		const before = sheet === this.sheet ? this.computeView() : null
 
 		this.model.setZoom(next)
 
-		const to = this.model.axes(sheet)?.scale ?? from
+		const zoomed = this.model.axes(sheet)
+
+		if (before === null || zoomed === null || local === null) return next
+
+		const along = this.layoutX(local.x)
+		// How far into the scrolled part the point is.
+		const into = (axis: GridView["rows"], at: number): number => Math.max(0, at - axis.header - axis.frozenSize)
+		const col = pointAt(before.cols, before.cols.scroll + into(before.cols, along))
+		const row = pointAt(before.rows, before.rows.scroll + into(before.rows, local.y))
+
+		// Set below for the new zoom, not taken over to it.
+		this.scroll.scale = zoomed.scale
+
+		const axes = this.makeRoom(sheet, zoomed, row, col)
 		const after = this.computeView()
 
 		if (after === null) return next
 
-		this.scroll.left = Math.max(0, sheetX * to - Math.max(0, along - after.cols.header - after.cols.frozenSize))
-		this.scroll.top = Math.max(0, sheetY * to - Math.max(0, local.y - after.rows.header - after.rows.frozenSize))
+		this.scroll.left = this.onPixel(pointOffset(axes.cols, col) - after.cols.bodyStart - into(after.cols, along))
+		this.scroll.top = this.onPixel(pointOffset(axes.rows, row) - after.rows.bodyStart - into(after.rows, local.y))
 		this.view = this.computeView()
 		this.writeScroll()
 		this.schedule()
@@ -1549,20 +1729,6 @@ export class GridRenderer {
 		this.view = this.computeView()
 		this.writeScroll()
 		this.schedule()
-	}
-
-	// Rows a page holds (PageUp, PageDown).
-	pageRows(): number {
-		const view = this.view
-
-		return view === null ? 20 : Math.max(1, view.rows.last - view.rows.first)
-	}
-
-	// Columns a screen holds (Alt+Page Up, Alt+Page Down).
-	pageCols(): number {
-		const view = this.view
-
-		return view === null ? 8 : Math.max(1, view.cols.last - view.cols.first)
 	}
 
 	// A screen position along an axis's edge, for a resize's guide: where `index` ends.

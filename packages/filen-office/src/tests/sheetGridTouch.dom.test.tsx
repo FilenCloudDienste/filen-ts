@@ -537,6 +537,57 @@ describe("SheetGrid zoomed by gesture", () => {
 		expect(handle.renderer.hit(at.clientX, at.clientY, 0)).toMatchObject({ kind: "cell", row, col })
 	})
 
+	it("lands on whole device pixels, and keeps the row far down whose size scales to no whole pixel", async () => {
+		const { scroller, handle, model, paint } = await mount(
+			{},
+			buildFixture({ sheets: [{ name: "One", body: '<sheetFormatPr defaultRowHeight="12.75" customHeight="1"/><sheetData/>' }] })
+		)
+
+		act(() => handle.goTo({ row: 1000, col: 30 }))
+		paint()
+
+		const view = handle.renderer.currentView()
+
+		if (view === null) throw new Error("no view")
+
+		const row = view.rows.first + 6
+		const box = cellCenter(handle, row, view.cols.first + 2)
+		const at = { clientX: box.clientX + 3, clientY: box.clientY + 2 }
+
+		for (const [deltaY, zoom] of [
+			[-100, 115],
+			[100, 100],
+			[100, 85],
+			[100, 70],
+			[-2, 71]
+		] as const) {
+			wheel(scroller, { deltaY, ctrlKey: true, ...at })
+			paint()
+
+			const now = handle.renderer.currentView()
+
+			expect(model.getSnapshot().zoom).toBe(zoom)
+			expect(Number.isInteger(now?.rows.scroll)).toBe(true)
+			expect(Number.isInteger(now?.cols.scroll)).toBe(true)
+			expect(handle.renderer.hit(at.clientX, at.clientY, 0)).toMatchObject({ kind: "cell", row })
+		}
+	})
+
+	it("puts a sheet dragged by parts of a pixel back on whole ones once the scrolling settles", async () => {
+		const { handle, scroller, paint } = await mount()
+
+		act(() => handle.renderer.scrollBy(10.4, 60.4))
+		act(() => {
+			scroller.dispatchEvent(new Event("scroll"))
+		})
+		paint()
+		expect(handle.renderer.currentView()?.rows.scroll).toBeCloseTo(60.4)
+		await wait(250)
+		paint()
+		expect(handle.renderer.currentView()?.rows.scroll).toBe(60)
+		expect(handle.renderer.currentView()?.cols.scroll).toBe(10)
+	})
+
 	it("zooms by two fingers spreading, keeping the browser from panning only during the pinch, and neither finger taps", async () => {
 		const { scroller, model, handle } = await mount()
 		const first = cellCenter(handle, 3, 1)

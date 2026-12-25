@@ -1,40 +1,36 @@
-import { useEffect, useState } from "react"
+import { useSyncExternalStore } from "react"
 
 export function pixelRatio(): number {
 	return typeof window === "undefined" ? 1 : window.devicePixelRatio || 1
 }
 
-// Device pixels per CSS pixel, followed as it changes (a zoom, another screen).
+// Calls `changed` when the device pixel ratio may have changed (a zoom, another screen). Returns the unsubscribe.
+export function followPixelRatio(changed: () => void): () => void {
+	let query: MediaQueryList | null = null
+	// A query for the ratio there is now, asked again at each change; a resize (the browser's zoom resizes the view
+	// in CSS pixels) is looked at too, where a platform tells only that.
+	const ask = (): void => {
+		if (typeof matchMedia !== "function") return
+
+		query?.removeEventListener("change", follow)
+		query = matchMedia(`(resolution: ${String(pixelRatio())}dppx)`)
+		query.addEventListener("change", follow)
+	}
+	const follow = (): void => {
+		ask()
+		changed()
+	}
+
+	ask()
+	window.addEventListener("resize", changed)
+
+	return () => {
+		query?.removeEventListener("change", follow)
+		window.removeEventListener("resize", changed)
+	}
+}
+
+// Device pixels per CSS pixel, followed as it changes.
 export function usePixelRatio(): number {
-	const [ratio, setRatio] = useState(pixelRatio)
-
-	useEffect(() => {
-		let query: MediaQueryList | null = null
-		// A query for the ratio there is now, asked again at each change; a resize (the browser's zoom resizes the view
-		// in CSS pixels) is looked at too, where a platform tells only that.
-		const follow = (): void => {
-			const current = pixelRatio()
-
-			if (typeof matchMedia === "function") {
-				query?.removeEventListener("change", follow)
-				query = matchMedia(`(resolution: ${String(current)}dppx)`)
-				query.addEventListener("change", follow)
-			}
-
-			setRatio(current)
-		}
-		const resized = (): void => {
-			setRatio(pixelRatio())
-		}
-
-		follow()
-		window.addEventListener("resize", resized)
-
-		return () => {
-			query?.removeEventListener("change", follow)
-			window.removeEventListener("resize", resized)
-		}
-	}, [])
-
-	return ratio
+	return useSyncExternalStore(followPixelRatio, pixelRatio, pixelRatio)
 }

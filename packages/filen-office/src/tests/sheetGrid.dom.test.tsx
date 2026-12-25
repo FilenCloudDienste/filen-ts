@@ -673,6 +673,121 @@ describe("SheetGrid", () => {
 		expect(model.getSnapshot().selection.active).toEqual({ row: 500, col: 2 })
 	})
 
+	it("clears the headers and the selection of the sheet left while the next one's layout is on its way", async () => {
+		const { model, session, chrome, cells, paint } = await mount()
+		const second = model.getSnapshot().sheets[1]?.id as number
+
+		vi.spyOn(session, "layout").mockReturnValue(new Promise(() => undefined))
+		act(() => model.setSheet(second))
+		cells.calls = []
+		chrome.calls = []
+		paint()
+
+		expect(chrome.calls).toContainEqual(expect.objectContaining({ op: "clearRect", args: [0, 0, 800, 400] }))
+		expect(cells.calls).toContainEqual(expect.objectContaining({ op: "fillRect", args: [0, 0, 800, 400] }))
+	})
+
+	it("draws at the new device pixel ratio after a move to another screen, and stops following once unmounted", async () => {
+		const queries: { query: string; listeners: Set<() => void> }[] = []
+
+		vi.stubGlobal("devicePixelRatio", 1)
+		vi.stubGlobal("matchMedia", (query: string) => {
+			const listeners = new Set<() => void>()
+
+			queries.push({ query, listeners })
+
+			return {
+				matches: false,
+				addEventListener: (_type: string, listener: () => void) => listeners.add(listener),
+				removeEventListener: (_type: string, listener: () => void) => listeners.delete(listener)
+			}
+		})
+
+		try {
+			const { container, root, handle } = await mount()
+			const canvas = container.querySelector("canvas")
+			const following = (): string[] => queries.filter(entry => entry.listeners.size > 0).map(entry => entry.query)
+			const move = async (ratio: number): Promise<void> => {
+				vi.stubGlobal("devicePixelRatio", ratio)
+				act(() => {
+					for (const listener of queries.flatMap(entry => (entry.query.startsWith("(resolution") ? [...entry.listeners] : [])))
+						listener()
+				})
+				// Drawn at the next frame, never within the change's own event.
+				await act(() => new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+			}
+
+			expect(canvas?.width).toBe(800)
+			await move(2)
+			expect([canvas?.width, canvas?.height]).toEqual([1600, 800])
+			expect(following()).toContain("(resolution: 2dppx)")
+			expect(following()).not.toContain("(resolution: 1dppx)")
+
+			// Half a CSS pixel is a whole device pixel there, and none on the screen it comes back to.
+			act(() => handle.renderer.scrollBy(10.5, 60.5))
+			await move(1)
+			expect(canvas?.width).toBe(800)
+			await act(() => new Promise<void>(resolve => setTimeout(resolve, 200)))
+			await move(1)
+			expect(handle.renderer.currentView()?.rows.scroll).toBe(61)
+			expect(handle.renderer.currentView()?.cols.scroll).toBe(11)
+
+			act(() => root.render(null))
+			expect(following()).toEqual([])
+		} finally {
+			vi.unstubAllGlobals()
+		}
+	})
+
+	it("has no box for a cell scrolled under the frozen panes, and parks its entry", async () => {
+		const { handle, model, container, paint } = await mount(
+			buildFixture({
+				sheets: [
+					{
+						name: "One",
+						body: '<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="5" topLeftCell="C6" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><sheetData/><mergeCells count="1"><mergeCell ref="A5:A7"/></mergeCells>'
+					}
+				]
+			})
+		)
+		const { renderer } = handle
+		const height = renderer.currentView()?.rows.axis.size(0) ?? 0
+		const width = renderer.currentView()?.cols.axis.size(0) ?? 0
+		const editor = (): string => container.querySelector<HTMLElement>(".fo-sheet-editor-box")?.style.transform ?? ""
+
+		act(() => handle.goTo({ row: 8, col: 4 }))
+		act(() => {
+			model.startEditing("x", "enter")
+		})
+		paint()
+		expect(handle.cellRect({ row: 8, col: 4 })).not.toBeNull()
+		expect(editor()).not.toContain("-9999px")
+
+		// Half of the row under the frozen ones: it keeps its box.
+		act(() => renderer.scrollBy(0, height * 3.5))
+		paint()
+		expect(handle.cellRect({ row: 8, col: 4 })).toMatchObject({ y: 20 + height * 4.5, height })
+
+		act(() => renderer.scrollBy(0, height / 2))
+		paint()
+		expect(handle.cellRect({ row: 8, col: 4 })).toBeNull()
+		expect(handle.cellRect({ row: 9, col: 4 })).not.toBeNull()
+		expect(handle.cellRect({ row: 2, col: 4 })).toMatchObject({ y: 20 + height * 2 })
+		// A merge that starts in the frozen rows stays placed by them.
+		act(() => renderer.scrollBy(0, -height * 4))
+		paint()
+		expect(handle.cellRect({ row: 5, col: 0 })).toMatchObject({ y: 20 + height * 4, height: height * 3 })
+		act(() => renderer.scrollBy(0, height * 4))
+		paint()
+		expect(editor()).toContain("-9999px")
+
+		act(() => renderer.scrollBy(width * 3, -height * 4))
+		paint()
+		expect(handle.cellRect({ row: 8, col: 4 })).toBeNull()
+		expect(handle.cellRect({ row: 8, col: 5 })).not.toBeNull()
+		expect(handle.cellRect({ row: 8, col: 1 })).not.toBeNull()
+	})
+
 	it("resizes and autofits into the app's size layer when the file is view-only", async () => {
 		const { scroller, model, session, handle, root } = await mount()
 		const command = vi.spyOn(session, "command")
