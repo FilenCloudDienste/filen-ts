@@ -414,6 +414,99 @@ describe("editing glued ODP connectors", () => {
 	})
 })
 
+describe("glued connectors on new slides", () => {
+	type Drive = Awaited<ReturnType<typeof driveSession>>
+
+	// A slide added at `at` with two boxes and a connector glued to both, their ids the slide's first free ones.
+	async function addGluedSlide(h: Drive, at: number): Promise<void> {
+		const deck = h.session.deck
+		const layout = (await slideOfSession(h)).parent ?? never()
+		const before = new Set(deck.slides)
+
+		expect(await h.command({ family: "slide", kind: "add", at, layout })).toMatchObject({ ok: true })
+
+		const ref = deck.slides.find(each => !before.has(each)) ?? never()
+		const node = deck.nodes.get(ref) ?? never()
+		const placeholders = node.shapes.map(shape => shape.id)
+
+		if (placeholders.length > 0)
+			expect(await h.command({ family: "shape", kind: "delete", slide: ref, shapes: placeholders })).toMatchObject({ ok: true })
+
+		for (const [id, preset] of [
+			[1, "rect"],
+			[2, "rect"],
+			[3, "line"]
+		] as const)
+			expect(await h.command(insertShapeOp({ size: deck.size, format: "odp" }, ref, preset, id))).toMatchObject({ ok: true })
+
+		expect(node.shapes.map(shape => shape.id)).toEqual([1, 2, 3])
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setConnection",
+				target: { slide: ref, id: 3 },
+				connection: { start: { id: 1, idx: 3 }, end: { id: 2, idx: 1 } }
+			})
+		).toMatchObject({ ok: true })
+	}
+
+	// Every element's xml:id in content.xml, and each page's own ones with the ids its glue names.
+	function idsOf(xml: string): { readonly all: string[]; readonly pages: { readonly ids: string[]; readonly glue: string[] }[] } {
+		const values = (markup: string, attribute: string): string[] =>
+			[...markup.matchAll(new RegExp(` ${attribute}="([^"]+)"`, "gu"))].map(match => match[1] ?? "")
+
+		return {
+			all: values(xml, "xml:id"),
+			pages: [...xml.matchAll(/<draw:page [\s\S]*?<\/draw:page>/gu)].map(([markup]) => ({
+				ids: values(markup, "xml:id"),
+				glue: values(markup, "draw:(?:start|end)-shape")
+			}))
+		}
+	}
+
+	async function expectOwnGlue(h: Drive, glued: readonly number[]): Promise<string[]> {
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+
+		const { all, pages } = idsOf(content(saved.bytes ?? never()))
+
+		expect(new Set(all).size).toBe(all.length)
+
+		for (const index of glued) {
+			expect(pages[index]?.glue).toHaveLength(2)
+			expect(pages[index]?.ids).toEqual(expect.arrayContaining(pages[index]?.glue ?? never()))
+		}
+
+		return all
+	}
+
+	it("names the boxes of two new slides apart, each connector glued to its own slide's", async () => {
+		const h = await driveSession(odp())
+
+		await addGluedSlide(h, 1)
+		await addGluedSlide(h, 2)
+		await expectOwnGlue(h, [0, 1, 2])
+	})
+
+	it("names a new slide's boxes apart from ids the deck already has", async () => {
+		const h = await driveSession(
+			odpBytes({
+				body: page(
+					["id1", "id2", "id3"]
+						.map(id => `<draw:rect xml:id="${id}" draw:id="${id}" svg:x="1cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/>`)
+						.join("")
+				)
+			})
+		)
+
+		// Before the source page, so the first of two elements with one id would be the new one.
+		await addGluedSlide(h, 0)
+
+		expect(await expectOwnGlue(h, [0])).toEqual(expect.arrayContaining(["id1", "id2", "id3"]))
+	})
+})
+
 describe("re-routing an elbow", () => {
 	// A route along one vertical line through a middle point, its ends moved apart sideways.
 	const straight: Geometry = {

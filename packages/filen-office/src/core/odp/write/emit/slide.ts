@@ -237,16 +237,22 @@ export function newPage(
 			const target = newId(`id${String(id)}p${String(paragraph)}`)
 			const shape = shapeById(node.shapes, id)
 			const aspects = shape === undefined ? undefined : aspectsOf(shape)
+			const src =
+				shape === undefined
+					? undefined
+					: odpParagraphSource(shape, paragraph, aspects?.pristine, aspects?.text === true && shape.lock === undefined)
+			const own = src?.format === "odp" ? (given.styles as OdpStyles).env.sourceFragment(src)?.attributes(src.node) : undefined
+			const held = (["xml:id", "text:id"] as const).filter(name => own?.has(name))
 
 			paragraphIds.set(odpParagraphKey(id, paragraph), target)
-			if (shape !== undefined)
-				give(odpParagraphSource(shape, paragraph, aspects?.pristine, aspects?.text === true && shape.lock === undefined), [
-					["xml:id", target]
-				])
+			give(
+				src,
+				(held.length === 0 ? ["xml:id"] : held).map(name => [name, target])
+			)
 		}
 	}
 
-	const context: OdpEmitContext = { ...given, targetIds, paragraphIds, givenIds }
+	const context: OdpEmitContext = { ...given, targetIds, paragraphIds, givenIds, ...(newId === undefined ? {} : { newId }) }
 	const styles = context.styles as OdpStyles
 	// A page names a master page (§19.185 draw:master-page-name is required): its layout's, else the deck's first.
 	const master = masterPageName(deck, node, styles) ?? styles.sheet.masterOrder[0]

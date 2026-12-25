@@ -64,6 +64,8 @@ export interface OdpEmitContext {
 	// Those ids and the paragraphs' for source elements copied as they are, by document and node (the page's, and markup an
 	// undo held).
 	readonly givenIds?: GivenIds
+	// An id no element of the document holds, `base` itself when it is free (a new page's: its timing's nodes).
+	readonly newId?: (base: string) => string
 	// Counts what the page is written as only an approximation of (a converted deck's report).
 	readonly approximated?: (what: string) => void
 	// A shape's outline where its props do not hold it (a converted deck's, from its source).
