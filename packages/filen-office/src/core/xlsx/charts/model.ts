@@ -81,7 +81,8 @@ export interface ChartSeriesInfo {
 	readonly order: number
 	// The name as cached (its cell's text) or as written.
 	readonly name: string
-	// The formulas (without "="), null where the series has none (a literal or nothing).
+	// The formulas (without "="), null where the series has none (a literal or nothing). Scatter and bubble series:
+	// `categories` is their x values, `values` their y values.
 	readonly nameRef: string | null
 	readonly categories: string | null
 	readonly values: string | null
@@ -178,6 +179,23 @@ function numberVal(reader: DrawingReader, node: number, local: string): number |
 	return Number.isFinite(value) ? value : null
 }
 
+// The text of an a:p: its runs and fields, a line break for each a:br.
+function paragraphText(reader: DrawingReader, paragraph: number): string {
+	const document = reader.document
+	let text = ""
+
+	for (let child = document.firstChildElement(paragraph); child >= 0; child = document.nextSiblingElement(child)) {
+		if (reader.group(child) !== D.A) continue
+
+		const local = reader.local(child)
+
+		if (local === "br") text += "\n"
+		else if (local === "r" || local === "fld") text += reader.text(reader.child(child, D.A, "t"))
+	}
+
+	return text
+}
+
 // The plain text of a c:tx or c:title: its rich paragraphs joined by line breaks, or the cached text of its strRef.
 export function plainText(reader: DrawingReader, owner: number): string {
 	const tx = reader.child(owner, D.C, "tx")
@@ -186,12 +204,7 @@ export function plainText(reader: DrawingReader, owner: number): string {
 	if (rich >= 0)
 		return reader
 			.children(rich, D.A, "p")
-			.map(p =>
-				reader
-					.children(p, D.A, "r")
-					.map(r => reader.text(reader.child(r, D.A, "t")))
-					.join("")
-			)
+			.map(p => paragraphText(reader, p))
 			.join("\n")
 
 	const strRef = reader.child(tx, D.C, "strRef")
@@ -390,6 +403,14 @@ export function chartRoot(reader: DrawingReader): { space: number; chart: number
 	return { space, chart, plotArea: reader.child(chart, D.C, "plotArea") }
 }
 
+// Whether a chart without a c:title shows its automatic one: only where c:autoTitleDeleted is written as false, and the
+// chart has one series over all its plots.
+export function showsAutomaticTitle(reader: DrawingReader, chart: number, seriesTotal: number): boolean {
+	const deleted = reader.child(chart, D.C, "autoTitleDeleted")
+
+	return seriesTotal === 1 && deleted >= 0 && !reader.bool(deleted, "val", true)
+}
+
 export function plotNodes(reader: DrawingReader, plotArea: number): number[] {
 	const out: number[] = []
 	const document = reader.document
@@ -426,6 +447,7 @@ export function readChartInfo(document: XmlDocument): ChartInfo | null {
 		const grouping = val(reader, node, "grouping")
 		const type = kind.type === "column" && val(reader, node, "barDir") === "bar" ? "bar" : kind.type
 		const filled = plotFilled(reader, node)
+		const points = element === "scatterChart" || element === "bubbleChart"
 
 		return {
 			index,
@@ -449,8 +471,8 @@ export function readChartInfo(document: XmlDocument): ChartInfo | null {
 				order: numberVal(reader, series, "order") ?? 0,
 				name: seriesName(reader, series),
 				nameRef: formulaOf(reader, reader.child(series, D.C, "tx")),
-				categories: formulaOf(reader, reader.child(series, D.C, element === "scatterChart" ? "xVal" : "cat")),
-				values: formulaOf(reader, reader.child(series, D.C, element === "scatterChart" ? "yVal" : "val")),
+				categories: formulaOf(reader, reader.child(series, D.C, points ? "xVal" : "cat")),
+				values: formulaOf(reader, reader.child(series, D.C, points ? "yVal" : "val")),
 				labels: labelsOf(reader, reader.child(series, D.C, "dLbls")),
 				format: seriesFormat(reader, series, filled),
 				trendlines: reader.children(series, D.C, "trendline").map(node => trendlineOf(reader, node)),
@@ -482,7 +504,7 @@ export function readChartInfo(document: XmlDocument): ChartInfo | null {
 	})
 
 	return {
-		title: titleNode < 0 ? null : plainText(reader, titleNode),
+		title: titleNode >= 0 ? plainText(reader, titleNode) : showsAutomaticTitle(reader, chart, seriesIndex) ? "" : null,
 		legend:
 			legendNode < 0 ? null : ((["r", "l", "t", "b", "tr"].includes(legendPosition) ? legendPosition : "r") as ChartLegendPosition),
 		plots,

@@ -337,7 +337,8 @@ function SeriesFields({
 	onRemove: () => void
 }) {
 	const { t } = useTranslation("preview")
-	const scatter = plot.type === "scatter"
+	// Its series read x and y values (a bubble chart's type is "other").
+	const points = plot.type === "scatter" || plot.element === "bubbleChart"
 	const id = `chart-series-${String(series.index)}`
 
 	return (
@@ -392,7 +393,7 @@ function SeriesFields({
 			/>
 			<TextField
 				id={`${id}-values`}
-				label={t(scatter ? "previewSheetChartSeriesY" : "previewSheetChartSeriesValues")}
+				label={t(points ? "previewSheetChartSeriesY" : "previewSheetChartSeriesValues")}
 				value={series.values ?? ""}
 				mono
 				disabled={disabled}
@@ -402,7 +403,7 @@ function SeriesFields({
 			/>
 			<TextField
 				id={`${id}-categories`}
-				label={t(scatter ? "previewSheetChartSeriesX" : "previewSheetChartSeriesCategories")}
+				label={t(points ? "previewSheetChartSeriesX" : "previewSheetChartSeriesCategories")}
 				value={series.categories ?? ""}
 				hint={t("previewSheetChartRangeHint")}
 				mono
@@ -927,8 +928,9 @@ export function ChartPanel(props: ChartPanelProps) {
 	// The control that last had focus: when an edit takes it away (a removed series' buttons), focus goes to the
 	// heading rather than out of the panel.
 	const lastFocused = useRef<HTMLElement | null>(null)
-	// Series removed since the chart was last read: a second click on one, even in the same task, sends nothing.
-	const removed = useRef<{ state: ChartPanelState; readonly ids: Set<number> } | null>(null)
+	// Series removed since the chart was last read: a second click on one, even in the same task, sends nothing. By
+	// place, as series of one chart may share an id; the ones after a removed series have moved up by then.
+	const removed = useRef<{ state: ChartPanelState; readonly indexes: Set<number> } | null>(null)
 
 	useEffect(() => {
 		heading.current?.focus()
@@ -1006,11 +1008,19 @@ export function ChartPanel(props: ChartPanelProps) {
 							lookFixed={state.lookFixed === true}
 							onEdit={onEdit}
 							onRemove={() => {
-								if (removed.current?.state !== state) removed.current = { state, ids: new Set() }
-								if (removed.current.ids.has(entry.idx)) return
+								if (removed.current?.state !== state) removed.current = { state, indexes: new Set() }
+								if (removed.current.indexes.has(entry.index)) return
 
-								removed.current.ids.add(entry.idx)
-								void onEdit({ kind: "series.remove", series: entry.index, id: entry.idx })
+								const { indexes } = removed.current
+								const before = [...indexes].filter(index => index < entry.index).length
+
+								indexes.add(entry.index)
+								void Promise.resolve(onEdit({ kind: "series.remove", series: entry.index - before, id: entry.idx })).then(
+									ok => {
+										// Refused: the series is still there.
+										if (ok === false) indexes.delete(entry.index)
+									}
+								)
 							}}
 						/>
 					))}

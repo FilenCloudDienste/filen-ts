@@ -20,7 +20,7 @@ import { dateAxisLayout, dateSlots } from "./dateAxis"
 import { drawChartex } from "./chartex"
 import { drawDataTable, readDataTable, type DataTable } from "./dataTable"
 import { decodeXstring } from "../../xlsx/model/strings"
-import { chartStyleOf } from "../../xlsx/charts/model"
+import { chartStyleOf, showsAutomaticTitle } from "../../xlsx/charts/model"
 import { formatNumber } from "./format"
 import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type ChartText, type Rect } from "./builder"
 import { emitLabels, type PendingLabel } from "./labels"
@@ -667,11 +667,10 @@ export function convertChart(
 
 	// Title: c:title, or the series name of a single-series chart whose auto title is not deleted.
 	const titleNode = reader.child(chart, D.C, "title")
-	const autoDeleted = reader.child(chart, D.C, "autoTitleDeleted")
 	const allSeries = drawable.flatMap(plot => plot.series)
 	let title: { paragraphs: TextParagraph[]; rotation: number; box: Rect } | undefined
 
-	if (titleNode >= 0 || (autoDeleted >= 0 && !reader.bool(autoDeleted, "val", true) && area.seriesTotal === 1)) {
+	if (titleNode >= 0 || showsAutomaticTitle(reader, chart, area.seriesTotal)) {
 		const defaults = builder.textProps(reader.child(titleNode, D.C, "txPr"), { ...builder.text, size: 18, bold: true })
 		const fallback =
 			allSeries.length === 1

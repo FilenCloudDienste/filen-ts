@@ -382,6 +382,32 @@ describe("chart caches as Excel writes them", () => {
 		session.close()
 	})
 
+	it("follows a defined name with letters outside ASCII, which a series may also be set to", async () => {
+		for (const name of ["Umsätze", "売上", "ยอดขายปี", "Umsa\u0308tze"]) {
+			const { session, sheets } = await openCharts({
+				...chartFixture(barChart([{ ...SOLD, val: `[0]!${name}` }, KEPT])),
+				workbookTail: `<definedNames><definedName name="${name}">Data!$B$2:$B$4</definedName></definedNames>`
+			})
+			const data = sheets[0] ?? 0
+			const first = await session.query("chart.render", request)
+
+			changeOf(await session.command({ type: "cells.set", sheet: data, cells: cells([[1, 1, "99"]]) }))
+			expect((await session.query("chart.render", { ...request, since: first.stamp })).kind).toBe("drawing")
+			expect(partText((await save(session)).bytes, CHART_PART)).toMatch(
+				new RegExp(`\\[0\\]!${name}</c:f><c:numCache>.*?<c:v>99</c:v>`, "u")
+			)
+			changeOf(
+				await session.command({
+					type: "chart.edit",
+					sheet: data,
+					part: CHART_PART,
+					edit: { kind: "series.set", series: 1, id: 1, values: `=${name}` }
+				})
+			)
+			session.close()
+		}
+	})
+
 	it("reads a name's relative references as from A1, and keeps the caches of one that is off the sheet there", async () => {
 		const chart = barChart([{ ...SOLD, val: "[0]!Sales" }])
 		const open = async (sales: string) =>

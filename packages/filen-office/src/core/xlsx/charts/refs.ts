@@ -80,7 +80,8 @@ function rangeOf(area: RefArea): SheetRange {
 	return { startRow, startCol, endRow, endCol }
 }
 
-const NAME = /^(?:(?:'((?:[^']|'')+)'|([^\s!'[\]()]+))!)?([A-Za-z_\\][\w.\\?]*)$/
+// Marks included: names a file holds may be decomposed or of scripts whose vowels are marks.
+const NAME = /^(?:(?:'((?:[^']|'')+)'|([^\s!'[\]()]+))!)?([\p{L}_\\][\p{L}\p{M}\p{N}_.\\?]*)$/u
 
 // The areas `formula` reads, in order; null when it is not a plain reference, union or name of them, or when it
 // takes more than `budget` allows (budget.left is then below 0).

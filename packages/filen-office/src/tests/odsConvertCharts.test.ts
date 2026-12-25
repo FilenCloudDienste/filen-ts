@@ -171,6 +171,17 @@ describe("chart points to ODF", () => {
 	})
 })
 
+describe("chart titles to ODF", () => {
+	it("keeps the line breaks and fields of a title", () => {
+		const title =
+			'<c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r><a:br/><a:fld id="{1}" type="datetime1"><a:t>2025</a:t></a:fld></a:p></c:rich></c:tx></c:title>'
+		const { content } = convert(bars(PLAIN, series(0)).replace("<c:plotArea>", `${title}<c:plotArea>`))
+
+		expect(content).toContain("<chart:title><text:p>Sales<text:line-break/>2025</text:p></chart:title>")
+		expect(readChartInfo(parseXml(encodeUtf8(readBack(content))))?.title).toBe("Sales\n2025")
+	})
+})
+
 describe("pies to ODF", () => {
 	for (const [element, type, chartClass] of [
 		["pieChart", "pie", "chart:circle"],
