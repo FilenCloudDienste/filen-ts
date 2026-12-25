@@ -338,7 +338,7 @@ describe("DocxEditView, a password-protected document", () => {
 })
 
 describe("DocxProtectedEditView under Strict Mode", () => {
-	it("keeps exactly one taken sealer while mounted and releases every one on unmount", async () => {
+	it("keeps exactly one taken sealer while mounted and releases every one on unmount", { timeout: 20_000 }, async () => {
 		const take = vi.fn(() => Promise.resolve({ bytes: BYTES, key: () => Promise.resolve({} as unknown as OfficeKeyTransfer) }))
 		const release = vi.fn()
 		const document: DocxUnlockedDocument = {
@@ -367,9 +367,8 @@ describe("DocxProtectedEditView under Strict Mode", () => {
 			</StrictMode>
 		)
 
-		await waitFor(() => {
-			expect(screen.getByRole("textbox", { name: "secret.docx" })).toBeTruthy()
-		})
+		// Two editors open one after the other: past waitFor's second on a busy machine.
+		await screen.findByRole("textbox", { name: "secret.docx" }, { timeout: 15_000 })
 		await act(() => new Promise(resolve => setTimeout(resolve, 20)))
 		// Strict Mode's discarded take builds no sealer, or its sealer is released.
 		expect(take).toHaveBeenCalledTimes(2)

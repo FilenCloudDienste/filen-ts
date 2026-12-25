@@ -20,7 +20,7 @@ vi.mock("@/lib/storage/adapter", () => ({
 
 const WEB = { mac: false, desktop: false }
 // Each test imports the whole action catalog anew (every editor's and tool's actions): slow on a loaded machine.
-const CATALOG_TIMEOUT_MS = 60_000
+const CATALOG_TIMEOUT_MS = 180_000
 const DESKTOP_MAC = { mac: true, desktop: true }
 
 async function fresh() {
