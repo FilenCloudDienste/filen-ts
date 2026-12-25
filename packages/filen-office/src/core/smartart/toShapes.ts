@@ -8,8 +8,9 @@ import { diagramBackdropNodes, drawingMarkup, markupAttributes } from "./style"
 // PresentationML group of ordinary shapes (ECMA-376 §19.3.1.22 p:grpSp) in the frame's place, its child space the
 // frame's extent, so every shape keeps the box it is drawn in. A shape whose text sits in its own box (dsp:txXfrm) keeps
 // the text when that box lies within the shape's text rectangle (the difference taken into its insets), else the text
-// becomes a text box of its own in that box, turned as it is drawn. Relationship ids (a picture fill's blip) are mapped
-// to the ones the group's markup is pasted with; one that maps to nothing is left out.
+// becomes a text box of its own in that box, turned as it is drawn; a body without text always stays on its shape.
+// Relationship ids (a picture fill's blip) are mapped to the ones the group's markup is pasted with; one that maps to
+// nothing is left out.
 
 const NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 const NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -178,6 +179,18 @@ function bodyMarkup(writer: Writer, reader: DrawingReader, txBody: number, overr
 	return `<p:txBody>${head}${rest.includes("<a:p") ? rest : `${rest}<a:p/>`}</p:txBody>`
 }
 
+// Whether no paragraph holds anything but its properties. Any other child counts as content: a run, break or field, but
+// also an equation or alternate content.
+function isEmptyBody(reader: DrawingReader, txBody: number): boolean {
+	const document = reader.document
+
+	for (const paragraph of reader.children(txBody, D.A, "p"))
+		for (let child = document.firstChildElement(paragraph); child >= 0; child = document.nextSiblingElement(child))
+			if (!reader.is(child, D.A, "pPr") && !reader.is(child, D.A, "endParaRPr")) return false
+
+	return true
+}
+
 function spMarkup(writer: Writer, reader: DrawingReader, sp: number): string {
 	const spPr = reader.child(sp, D.Dsp, "spPr")
 	const style = reader.child(sp, D.Dsp, "style")
@@ -199,6 +212,9 @@ function spMarkup(writer: Writer, reader: DrawingReader, sp: number): string {
 	const insets = insetsWithin(reader, spPr, bodyPr, textBox, shapeBox)
 
 	if (insets !== undefined) return `<p:sp>${nv(own, false)}${spPrXml}${styleXml}${bodyMarkup(writer, reader, txBody, insets)}</p:sp>`
+
+	// A box of its own for no text would only cover the shape.
+	if (isEmptyBody(reader, txBody)) return `<p:sp>${nv(own, false)}${spPrXml}${styleXml}${bodyMarkup(writer, reader, txBody)}</p:sp>`
 
 	// The text drawn in a box of its own: the shape without it, then a text box turned as the text is drawn (the
 	// drawing's txXfrm turns relative to the shape). The shape style's font reference still colours the text; its

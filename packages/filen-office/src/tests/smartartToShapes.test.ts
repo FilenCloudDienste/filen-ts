@@ -104,6 +104,36 @@ describe("Convert to Shapes", () => {
 		)
 	})
 
+	it("keeps a body without content on its shape, whatever box it is drawn in", () => {
+		const convert = (paragraph: string): string =>
+			group(
+				diagramShapesMarkup(
+					drawing(
+						shape({
+							box: box(0, 0, 1_000_000, 500_000, 5_400_000),
+							text: "",
+							txXfrm: txXfrm(0, 600_000, 1_000_000, 300_000, -5_400_000)
+						}).replace(/<a:p>.*<\/a:p>/u, paragraph) + shape({ box: box(0, 0, 100, 100), text: "Next" })
+					),
+					OPTIONS
+				)
+			).xml
+		const empty = '<a:p><a:pPr algn="ctr"/><a:endParaRPr lang="en-US" sz="1400"/></a:p>'
+		const xml = convert(empty)
+
+		expect(xml.match(/<p:sp>/gu)).toHaveLength(2)
+		expect(xml).not.toContain("txBox")
+		expect(xml).toContain(`<a:lstStyle/>${empty}</p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Shape 2"/>`)
+
+		// Content that is no run keeps its own box.
+		for (const content of ["<a:br/>", '<a:fld id="{1}" type="slidenum"/>', "<a14:m/>", "<mc:AlternateContent/>"])
+			expect(
+				convert(
+					`${empty}<a:p xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">${content}</a:p>`
+				).match(/ txBox="1"/gu)
+			).toHaveLength(1)
+	})
+
 	it("maps a picture fill's relationship and leaves out one that maps to nothing", () => {
 		const { xml } = group(
 			diagramShapesMarkup(
