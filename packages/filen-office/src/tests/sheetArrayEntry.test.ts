@@ -218,6 +218,93 @@ describe("sheet session: an array formula entered over a range", () => {
 		session.close()
 	})
 
+	// Excel never holds a block back for another array: the dynamic array it meets shows #SPILL!.
+	it.each([
+		["reaching below it", "=SORT(A1:A5)", ["1", "2", "3", "4", "5"]],
+		["ending within it", "=SORT(A1:A3)", ["1", "3", "5", undefined, undefined]]
+	])("fills a range over part of a dynamic array's spill %s", async (_name, sort, sorted) => {
+		const { session, sheet, texts, saved } = await sheetOf("")
+		const column = ["0,3", "1,3", "2,3", "3,3", "4,3"]
+		const filled = ["0,2", "1,2", "2,2", ...column]
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([
+					[0, 0, "5"],
+					[1, 0, "3"],
+					[2, 0, "1"],
+					[3, 0, "4"],
+					[4, 0, "2"],
+					[0, 3, sort]
+				])
+			})
+		)
+		expect(await texts(column)).toEqual(sorted)
+
+		// D1 spills through D2:D3, which the block C2:D3 takes.
+		changeOf(await session.command(array(sheet, range(1, 2, 2, 3), "=A1:A1*3")))
+
+		const entered = [undefined, "15", "15", "#SPILL!", "15", "15", undefined, undefined]
+		const check = async (): Promise<void> => {
+			expect(await texts(filled)).toEqual(entered)
+
+			const xml = await saved()
+
+			expect(cellXml(xml, "C2")).toContain('<f t="array" ref="C2:D3">A1:A1*3</f><v>15</v>')
+			for (const cell of ["D2", "C3", "D3"]) expect(cellXml(xml, cell)).toContain("<v>15</v>")
+			expect(cellXml(xml, "D1")).toContain('<f t="array" ref="D1">')
+			expect(cellXml(xml, "D1")).toContain("<v>#SPILL!</v>")
+			expect(xml).not.toContain('<c r="D5"><v>')
+		}
+
+		await check()
+		await session.undo()
+		expect(await texts(filled)).toEqual([undefined, undefined, undefined, ...sorted])
+		await session.redo()
+		await check()
+
+		// Cleared, the block leaves the cells to the dynamic array again.
+		changeOf(await session.command({ type: "cells.clear", sheet, ranges: [range(1, 2, 2, 3)], what: "contents" }))
+		expect(await texts(filled)).toEqual([undefined, undefined, undefined, ...sorted])
+		await session.undo()
+		await check()
+		session.close()
+	})
+
+	it("fills a range starting at a dynamic array's own cell, over part of another's spill", async () => {
+		const { session, sheet, texts } = await sheetOf("")
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([
+					[0, 0, "5"],
+					[0, 3, "=SEQUENCE(3)"],
+					[1, 2, "=SEQUENCE(4,1,7)"]
+				])
+			})
+		)
+		expect(await texts(["0,3", "1,3", "2,3", "1,2", "4,2"])).toEqual(["1", "2", "3", "7", "10"])
+
+		changeOf(await session.command(array(sheet, range(1, 2, 2, 3), "=A1:A1*3")))
+		expect(await texts(["0,3", "1,2", "1,3", "2,2", "2,3", "3,2", "4,2"])).toEqual([
+			"#SPILL!",
+			"15",
+			"15",
+			"15",
+			"15",
+			undefined,
+			undefined
+		])
+
+		await session.undo()
+		expect(await texts(["0,3", "1,3", "2,3", "1,2", "4,2"])).toEqual(["1", "2", "3", "7", "10"])
+		session.close()
+	})
+
 	it("enters the array on every sheet of a group", async () => {
 		const { session, info } = await openFixture({
 			sheets: [

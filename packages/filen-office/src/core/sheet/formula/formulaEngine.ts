@@ -146,6 +146,9 @@ export interface EngineCell {
 	// With `restored`: the array spilled over more than its own cell before the edit emptied its results. It takes cells
 	// again before an array that spilled nothing (Spill.emptied).
 	emptied?: true
+	// It fills exactly the cells `spill` covers (a legacy array block, a data table): no dynamic array takes one of them,
+	// the one it meets shows #SPILL!.
+	fixed?: true
 }
 
 export interface EngineSheet {
@@ -264,12 +267,15 @@ interface Spill {
 	unsettled?: { size: SpillSize | null } | undefined
 	// Its results were emptied by the edit it is given again for (EngineCell.emptied), until it calculates.
 	emptied?: true | undefined
+	// It fills a range of its own (EngineCell.fixed).
+	fixed?: true | undefined
 }
 
 // Which of the arrays calculated together (`pending`) wait, their cells wanted by another: of two in each other's way
-// one alone spills, as in Excel. One that wants no more than it spills over already goes first, then one that spills
-// over cells, then one whose results were emptied to be spilled again; among equals the topmost, then the leftmost,
-// whatever the order they calculated in. Each that waits is given with the cells of those before it that it meets.
+// one alone spills, as in Excel. One that fills a range of its own (Spill.fixed) goes first, then one that wants no more
+// than it spills over already, then one that spills over cells, then one whose results were emptied to be spilled again;
+// among equals the topmost, then the leftmost, whatever the order they calculated in. Each that waits is given with the
+// cells of those before it that it meets.
 function spillConflicts(pending: readonly Spill[]): Map<Spill, SpillRange[]> {
 	const waiting = new Map<Spill, SpillRange[]>()
 	const wanted: { readonly entry: Spill; readonly sheet: number; readonly range: SpillRange }[] = []
@@ -305,10 +311,11 @@ function spillConflicts(pending: readonly Spill[]): Map<Spill, SpillRange[]> {
 		open.push(next)
 	}
 
-	const rank = ({ entry: { size, emptied }, range }: (typeof wanted)[number]): number => {
-		if (size.rows * size.cols <= 1) return emptied === true ? 2 : 3
+	const rank = ({ entry: { size, emptied, fixed }, range }: (typeof wanted)[number]): number => {
+		if (fixed === true) return 0
+		if (size.rows * size.cols <= 1) return emptied === true ? 3 : 4
 
-		return range.endRow - range.startRow < size.rows && range.endCol - range.startCol < size.cols ? 0 : 1
+		return range.endRow - range.startRow < size.rows && range.endCol - range.startCol < size.cols ? 1 : 2
 	}
 	const taken: typeof wanted = []
 
@@ -1751,14 +1758,19 @@ export class FormulaEngine {
 
 	// A dynamic-array formula at `address` (engine sheet id) spilling over `size`: its values the cells' as they stand
 	// once the engine has them (snapshotSpills).
-	private ownSpill(address: SimpleCellAddress, size: SpillSize, given: Pick<EngineCell, "unsettled" | "emptied">): void {
+	private ownSpill(
+		address: SimpleCellAddress,
+		size: SpillSize,
+		given: { readonly [flag in "unsettled" | "emptied" | "fixed"]?: true | undefined }
+	): void {
 		this.spills.set(changeKey(address), {
 			address,
 			size,
 			values: [],
 			next: undefined,
 			...(given.unsettled === true && { unsettled: { size: null } }),
-			...(given.emptied === true && { emptied: true as const })
+			emptied: given.emptied,
+			fixed: given.fixed
 		})
 		this.spillsOwned = true
 	}
@@ -1914,7 +1926,8 @@ export class FormulaEngine {
 				address: axis === "rows" ? { ...entry.address, row: shifted } : { ...entry.address, col: shifted },
 				size: axis === "rows" ? { rows: next, cols: entry.size.cols } : { rows: entry.size.rows, cols: next },
 				values,
-				next: undefined
+				next: undefined,
+				fixed: entry.fixed
 			})
 		}
 
@@ -3739,8 +3752,9 @@ export class FormulaEngine {
 			const spill = this.spills.get(changeKey(address))
 
 			if (cell.spill !== undefined && (spill === undefined || cell.restored === true))
-				this.ownSpill(address, cell.spill, cell.emptied === true ? { emptied: true } : {})
-			else if (cell.spill === undefined && spill !== undefined) {
+				this.ownSpill(address, cell.spill, { emptied: cell.emptied, fixed: cell.fixed })
+			else if (cell.spill !== undefined && spill !== undefined) spill.fixed = cell.fixed
+			else if (spill !== undefined) {
 				spill.next = { values: [], blocked: true, removed: true }
 				spill.values = spill.values.map((line, row) =>
 					line.map((value, col) => (given().get(cellKey(cell.row + row, cell.col + col)) === true ? undefined : value))

@@ -78,6 +78,43 @@ describe("sheet session: a data table", () => {
 		session.close()
 	})
 
+	it("fills its cells over part of a dynamic array's spill, which shows #SPILL!", async () => {
+		const { session, sheet, texts } = await open('<row r="1"><c r="A1"><v>4</v></c></row>')
+		const shown = ["1,5", "2,5", "3,5", "4,4", "4,5", "5,4", "5,5"]
+		const table = ["#SPILL!", undefined, undefined, "7", "0", "10", "0"]
+
+		// F2 spills over F2:F5; the table D4:F6 fills E5:F6, F4 its second formula cell.
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([
+					[1, 5, "=SEQUENCE(4)"],
+					[3, 4, "=A1*3+1"],
+					[4, 3, "2"],
+					[5, 3, "3"]
+				])
+			})
+		)
+		expect(await texts(shown)).toEqual(["1", "2", "3", undefined, "4", undefined, undefined])
+
+		changeOf(
+			await session.command({
+				type: "whatIf.dataTable",
+				sheet,
+				range: { startRow: 3, startCol: 3, endRow: 5, endCol: 5 },
+				rowInput: null,
+				colInput: { row: 0, col: 0 }
+			})
+		)
+		expect(await texts(shown)).toEqual(table)
+		await session.undo()
+		expect(await texts(shown)).toEqual(["1", "2", "3", undefined, "4", undefined, undefined])
+		await session.redo()
+		expect(await texts(shown)).toEqual(table)
+		session.close()
+	})
+
 	it("calculates again when a value of the table changes", async () => {
 		const { session, sheet, texts } = await open(COLUMN_TABLE)
 

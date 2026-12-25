@@ -287,7 +287,9 @@ describe("cells.move in a workbook", () => {
 		}
 
 		// The rule's own cells go: those left behind hold nothing.
-		expect(await dragged("A1:A1000", "A1=9", column(0), { row: 0, col: 5 })).toBe("A1=9 A1=9")
+		expect(await dragged("A1:A1000", "A1=9", column(0, 9), { row: 0, col: 5 })).toBe("A1=9 A1=9")
+		// A whole column goes with all of its rules.
+		expect(await dragged("A1:A1000", "A1=9", column(0), { row: 0, col: 5 })).toBe("F1=9 F1=9")
 	})
 
 	it("copies with an insert, shifting the cells there right", async () => {
