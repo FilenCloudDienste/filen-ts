@@ -90,6 +90,23 @@ describe("spAutoFit box", () => {
 		expect(spAutoFitXfrm(base, "vert", box, 150, 1, "b")).toEqual({ ...base, cx: base.cx + grow })
 	})
 
+	it("grows turned text from the side its first line is on, which only a vertical flip changes", () => {
+		const grow = 50 * 9525
+		const rightKept = { x: base.x - grow, cx: base.cx + grow }
+		const leftKept = { x: base.x, cx: base.cx + grow }
+
+		expect(spAutoFitXfrm({ ...base, flipH: true }, "vert", box, 150)).toMatchObject(rightKept)
+		expect(spAutoFitXfrm({ ...base, flipV: true }, "vert", box, 150)).toMatchObject(leftKept)
+		expect(spAutoFitXfrm({ ...base, flipV: true }, "vert270", box, 150)).toMatchObject(rightKept)
+		expect(spAutoFitXfrm(base, "eaVert", box, 150)).toMatchObject(rightKept)
+		expect(spAutoFitXfrm(base, "mongolianVert", box, 150)).toMatchObject(leftKept)
+		expect(spAutoFitXfrm(base, "mongolianVert", box, 150, 1, "b")).toMatchObject(rightKept)
+
+		// Horizontal text turns half round with a vertical flip.
+		expect(spAutoFitXfrm({ ...base, flipH: true }, "horz", box, 150)).toMatchObject({ y: base.y, cy: base.cy + grow })
+		expect(spAutoFitXfrm({ ...base, flipV: true }, "horz", box, 150)).toMatchObject({ y: base.y - grow, cy: base.cy + grow })
+	})
+
 	it("keeps the rotated top edge where it is", () => {
 		const rotated = { ...base, rot: 90 * 60_000 }
 		const next = spAutoFitXfrm(rotated, "horz", box, 200) as Xfrm

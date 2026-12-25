@@ -755,10 +755,10 @@ function geometryOf(
 	left: number,
 	width: number,
 	spacing: ReturnType<typeof lineSpacing>,
-	wrap: boolean
+	wrap: boolean,
+	rtl: boolean
 ): ParagraphGeometry {
 	const pPr: ParaProps = paragraph.pPr
-	const rtl = pPr.rtl === true
 	let alignment = equationAlignment(paragraph) ?? ALIGNMENT[pPr.algn ?? "l"] ?? Alignment.START
 
 	// a:pPr@algn names physical sides; core/text's START is the right edge of a right-to-left paragraph.
@@ -918,6 +918,8 @@ function layoutAt(
 	const fields = options.fields ?? {}
 	const texts: string[] = []
 	const prefixes = new Int32Array(resolved.paragraphs.length)
+	// The style of each paragraph's mark.
+	const marks = new Int32Array(resolved.paragraphs.length)
 	const runStarts = new Int32Array(resolved.paragraphs.length + 1)
 	const runEnds: number[] = []
 	const kept: number[] = []
@@ -948,6 +950,7 @@ function layoutAt(
 
 		const markStyle = session.look(paragraph.endRPr, "latin")
 
+		marks[index] = markStyle
 		builder.reset(markStyle)
 		prefixes[index] = appendBullet(session, builder, paragraph, counters, index)
 
@@ -961,10 +964,12 @@ function layoutAt(
 		texts.push(text.text)
 
 		const lang = first.lang
+		// Upright stacked text has no right-to-left order (CSS Writing Modes 4 §5.1): every column starts at its top.
+		const rtl = paragraph.pPr.rtl === true && !stacked
 		const keepTogether = keptRanges(kept, text.text, session.linkInts, linksFrom, prefixes[index] ?? 0)
 		const breakBefore = linkGroups(groups, session.linkInts, linksFrom)
 		const prepared = layouter.prepare(text, {
-			rtl: paragraph.pPr.rtl === true,
+			rtl,
 			source: index,
 			kinsoku: kinsokuFor(lang),
 			wordWrap: paragraph.pPr.eaLnBrk !== false,
@@ -986,7 +991,7 @@ function layoutAt(
 			// Only a column's first line is placed when it does not fit: later ones move to the next column.
 			const status = layouter.layout(
 				prepared,
-				geometryOf(paragraph, left, columnWidth, spacing, wrap),
+				geometryOf(paragraph, left, columnWidth, spacing, wrap, rtl),
 				out,
 				cursor,
 				y,
@@ -1059,7 +1064,9 @@ function layoutAt(
 				})
 			: undefined
 	const assembled = stacked
-		? stackUpright(out, texts, session, frameWidth, frameHeight, vertical === "wordArtVert", layout => equationObjects(layout, session))
+		? stackUpright(out, texts, marks, session, frameWidth, frameHeight, vertical === "wordArtVert", layout =>
+				equationObjects(layout, session)
+			)
 		: drawn === undefined
 			? assemblePage(laid, texts, session, frameWidth, frameHeight, pageObjects(laid, session))
 			: assemblePage(drawn.layout, drawn.texts, session, frameWidth, frameHeight, pageObjects(drawn.layout, session))

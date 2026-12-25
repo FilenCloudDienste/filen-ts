@@ -207,6 +207,118 @@ describe("presentation text editor layout map", () => {
 		expect(spaces.echo(4, "a")?.caret.x).toBeCloseTo(20, 3)
 	})
 
+	it("has a caret in the right column at every position of stacked text", () => {
+		type Runs = TextBody["paragraphs"][number]["runs"]
+
+		const rPr = { sz: 1200 }
+		const r = (text: string): Runs[number] => ({ kind: "r", text, rPr })
+		const br: Runs[number] = { kind: "br", rPr }
+		const size = 16
+
+		for (const vertical of ["wordArtVert", "wordArtVertRtl"] as const) {
+			const stacked = (...paragraphs: Runs[]): LayoutMap =>
+				mapOf({ bodyPr: { vertical }, paragraphs: paragraphs.map(runs => ({ pPr: {}, runs, endRPr: rPr })) })
+			// Each caret's column (counted from the first one) and its row in it.
+			const places = (map: LayoutMap, positions: readonly number[]): (readonly [number, number])[] => {
+				const pitch = 1.2 * size
+				const first = map.caret(1)?.x ?? Number.NaN
+
+				return positions.map(pos => {
+					const caret = map.caret(pos)
+
+					return [
+						Math.round((((caret?.x ?? Number.NaN) - first) * (vertical === "wordArtVert" ? 1 : -1)) / pitch) + 0,
+						Math.round((caret?.top ?? Number.NaN) / size)
+					]
+				})
+			}
+
+			expect(stacked([]).caret(1)).toMatchObject({ top: 0, height: size })
+
+			// Empty paragraphs in the middle and at the end.
+			const empties = stacked([r("a")], [], [r("b")], [])
+
+			expect(places(empties, [1, 4, 6, 9])).toEqual([
+				[0, 0],
+				[1, 0],
+				[2, 0],
+				[3, 0]
+			])
+			expect(empties.caret(2)?.top).toBe(0)
+			expect(empties.lineMove(4, 1, 0)).toBeGreaterThanOrEqual(6)
+			expect(empties.lineMove(4, -1, 0)).toBeLessThanOrEqual(2)
+
+			for (const pos of [4, 9]) {
+				const caret = empties.caret(pos)
+
+				expect(empties.posAt(caret?.x ?? 0, size / 2)).toBe(pos)
+			}
+
+			// A break ends its column: the caret before it stays by the text, the one after it starts the next.
+			for (const map of [stacked([r("a"), br]), stacked([r("a"), br, r("b")])]) {
+				const [before, after] = [map.caret(2), map.caret(3)]
+				const start = map.caret(1)
+
+				expect((before?.x ?? 0) - (start?.x ?? 0)).toBeCloseTo(size / 2, 3)
+				expect(before?.top).toBe(0)
+				expect(places(map, [3])).toEqual([[1, 0]])
+				expect(after?.height).toBe(size)
+				expect(map.lineEdge(1, "end")).toBe(2)
+			}
+
+			// Breaks alone: a column each.
+			expect(places(stacked([br, br]), [1, 2, 3])).toEqual([
+				[0, 0],
+				[1, 0],
+				[2, 0]
+			])
+
+			// A click beside a character above the break's row goes after that character.
+			const two = stacked([r("ab"), br, r("c")])
+			const top = two.caret(1)
+
+			expect(two.posAt((top?.x ?? 0) + size / 2 + 1, size / 2)).toBe(2)
+		}
+	})
+
+	it("runs the caret down a stacked column through the spaces ending a paragraph and through right-to-left text", () => {
+		type Runs = TextBody["paragraphs"][number]["runs"]
+
+		const size = 16
+		const r = (text: string, sz = 1200): Runs[number] => ({ kind: "r", text, rPr: { sz } })
+		const br: Runs[number] = { kind: "br", rPr: { sz: 1200 } }
+		const next = { pPr: {}, runs: [r("c")] }
+
+		for (const vertical of ["wordArtVert", "wordArtVertRtl"] as const) {
+			const stacked = (runs: Runs, rtl = false): LayoutMap =>
+				mapOf({ bodyPr: { vertical }, paragraphs: [{ pPr: { rtl }, runs, endRPr: { sz: 1200 } }, next] })
+			// The rows of the carets from `from` on, which all stand within a character of the column's centre.
+			const rows = (map: LayoutMap, from: number, to: number): number[] => {
+				const centre = vertical === "wordArtVert" ? 0.6 * size : BOX.width - 0.6 * size
+
+				return Array.from({ length: to - from + 1 }, (_, i) => {
+					const caret = map.caret(from + i)
+
+					expect(Math.abs((caret?.x ?? Number.NaN) - centre)).toBeLessThan(size / 4 + 0.01)
+
+					return Math.round(((caret?.top ?? Number.NaN) / size) * 100) / 100
+				})
+			}
+
+			const spaced = stacked([r("ab   ")])
+
+			expect(rows(spaced, 1, 6)).toEqual([0, 1, 2, 3, 4, 4])
+			expect(spaced.selection(1, 6).every(box => box.width < size / 2 + 0.01)).toBe(true)
+			expect(spaced.lineEdge(5, "end")).toBe(6)
+			expect(rows(stacked([r("   ")]), 1, 4)).toEqual([0, 1, 2, 2])
+
+			// Right to left: from the column's top too, every run after the one before it.
+			expect(rows(stacked([], true), 1, 1)).toEqual([0])
+			expect(rows(stacked([r("\u05d0\u05d1  ")], true), 1, 5)).toEqual([0, 1, 2, 3, 3])
+			expect(rows(stacked([r("\u05d0\u05d1 "), r("12"), r(" \u05d2  "), br], true), 1, 10)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 8])
+		}
+	})
+
 	it("Home from after a trailing space goes to the line's start", () => {
 		const map = mapOf(plain("Agenda "))
 		const end = 1 + "Agenda ".length

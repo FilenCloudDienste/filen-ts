@@ -41,7 +41,10 @@ export const LineFlag = {
 	COLUMN_BREAK: 64,
 	RTL: 128,
 	// The first line of the paragraph.
-	FIRST: 256
+	FIRST: 256,
+	// One of the spaces ending a paragraph of stacked text, a line of its own for the caret alone: it takes no part in
+	// where the text is drawn.
+	HANGING: 512
 } as const
 
 // The line ends in a break.

@@ -198,21 +198,31 @@ function layerPainter(
 	return (extra, text = true, drawing = layer.drawing, silhouettes = false) => {
 		paintDrawingCanvas(ctx, drawing, multiply(base, multiply(extra, layer.matrix)), images, { silhouettes })
 
-		if (text && layer.text !== undefined) {
-			const matrix = multiply(base, multiply(extra, layer.textMatrix ?? layer.matrix))
-
-			if (layer.textClip !== undefined) {
-				ctx.save()
-				clipText(ctx, layer.textClip, matrix)
-			}
-
-			paintTextPageCanvas(ctx, layer.text, matrix)
-			paintPictureBullets(ctx, layer.text, matrix, images)
-			paintEquations(ctx, layer.text, matrix)
-
-			if (layer.textClip !== undefined) ctx.restore()
-		}
+		if (text) paintLayerText(ctx, layer, multiply(base, extra), images)
 	}
+}
+
+// Paints a layer's text alone under `base` (slide px → device px), its picture bullets and equations with it.
+export function paintLayerText(
+	ctx: Canvas2DLike<RasterImage>,
+	layer: EffectsLayer,
+	base: Matrix,
+	images: CanvasPaintContext<RasterImage>
+): void {
+	if (layer.text === undefined) return
+
+	const matrix = multiply(base, layer.textMatrix ?? layer.matrix)
+
+	if (layer.textClip !== undefined) {
+		ctx.save()
+		clipText(ctx, layer.textClip, matrix)
+	}
+
+	paintTextPageCanvas(ctx, layer.text, matrix)
+	paintPictureBullets(ctx, layer.text, matrix, images)
+	paintEquations(ctx, layer.text, matrix)
+
+	if (layer.textClip !== undefined) ctx.restore()
 }
 
 // Intersects the clip with a layer's text clip (SlideLayer.textClip, TextPage px under `matrix`); the caller saves and

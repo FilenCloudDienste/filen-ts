@@ -1,5 +1,8 @@
 import {
+	BREAK_FLAGS,
 	DECORATION_FLOATS,
+	DECORATION_INTS,
+	DecorationKind,
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
 	FRAGMENT_KIND_MASK,
@@ -33,7 +36,8 @@ import { pageOf, type PageObjects } from "./page"
 //   across the column's length) becomes a column, its characters drawn upright one under the other, each advancing
 //   by its em; wordArtVert columns run from the left edge rightwards, wordArtVertRtl ones from the right edge
 //   leftwards. Every character is its own line on the page (the painters place a line's fragments on one baseline),
-//   so selection and find still map to the paragraph text.
+//   so selection and find still map to the paragraph text; a line without characters keeps its column as one empty
+//   line, for the caret.
 
 // How a body's page is turned onto its box: vert, eaVert and mongolianVert lines run top to bottom (90°), vert270
 // bottom to top; horizontal and stacked WordArt text is not turned.
@@ -47,6 +51,8 @@ export function turnOf(vertical: string): 0 | 90 | 270 {
 export function stackUpright(
 	out: TextLayout,
 	texts: readonly string[],
+	// The style of each paragraph's mark, which gives an empty line its height.
+	marks: ArrayLike<number>,
 	session: BodySession,
 	// The horizontal layout's width (the column length, the box's height) and height (the box's width).
 	length: number,
@@ -58,6 +64,13 @@ export function stackUpright(
 	const styles = session.styles
 	const cache = session.env.cache
 	const stacked = new TextLayout()
+	// The decorations over the fragment being stacked.
+	const over: number[] = []
+	// The line's fragments as their text runs: right-to-left ones come in the order they show across a line.
+	const order: number[] = []
+	const byText = (a: number, b: number): number =>
+		(out.fragmentInts[a * FRAGMENT_INTS + FragmentInt.TEXT_START] ?? 0) -
+		(out.fragmentInts[b * FRAGMENT_INTS + FragmentInt.TEXT_START] ?? 0)
 
 	for (let line = 0; line < out.lineCount; line++) {
 		const lf = line * LINE_FLOATS
@@ -71,32 +84,76 @@ export function stackUpright(
 		const center = columnX + height / 2
 		const first = out.lineInts[li + LineInt.FIRST_FRAGMENT] ?? 0
 		const count = out.lineInts[li + LineInt.FRAGMENT_COUNT] ?? 0
+		const lineStart = out.lineInts[li + LineInt.TEXT_START] ?? 0
+		const lineEnd = out.lineInts[li + LineInt.TEXT_END] ?? 0
+		const baseline = out.lineFloats[lf + LineFloat.BASELINE] ?? 0
+		// Only the last of the line's characters ends it.
+		const within = flags & ~(LineFlag.LAST | BREAK_FLAGS)
+		// The line's text without the break ending it, and where the spaces it ends in start: they carry no decoration.
+		const textEnd = (flags & BREAK_FLAGS) === 0 ? lineEnd : lineEnd - 1
+		let hanging = textEnd
 		let y = out.lineFloats[lf + LineFloat.X] ?? 0
+		const mark = marks[source] ?? 0
+		// The stacked line whose text ends last, and where that is.
+		let tail = -1
+		let tailEnd = -1
 
-		for (let k = first; k < first + count; k++) {
+		while (hanging > lineStart && text.charCodeAt(hanging - 1) === 0x20) hanging--
+
+		// Adds text [start, end) as a stacked line `tall` high at y, with the decorations over it.
+		const add = (start: number, end: number, width: number, tall: number, ascent: number, style: number, info: number, aux: number) => {
+			const x = center - width / 2
+			const added = stacked.addLine(y, tall, y + ascent, x, width, start, end, within, source)
+
+			stacked.addFragment(x, width, 0, 0, start, end, style, info, aux)
+
+			if (end > tailEnd) {
+				tail = added
+				tailEnd = end
+			}
+
+			if (start < hanging) {
+				const space = text.charCodeAt(start) === 0x20 && (styles.underlineWords[style] ?? 0) !== 0
+
+				for (const d of over) {
+					const kind = (out.decorationInts[d * DECORATION_INTS] ?? 0) as DecorationKind
+					const key = out.decorationInts[d * DECORATION_INTS + 1] ?? 0
+					const from = out.decorationFloats[d * DECORATION_FLOATS + DecorationFloat.Y] ?? 0
+					const thick = out.decorationFloats[d * DECORATION_FLOATS + DecorationFloat.HEIGHT] ?? 0
+
+					// A highlight fills the cell and no more: the font's extents reach into the characters above and below.
+					if (kind === DecorationKind.HIGHLIGHT) stacked.addDecoration(kind, key, x, y, width, tall)
+					else if (kind !== DecorationKind.UNDERLINE || !space)
+						stacked.addDecoration(kind, key, x, from + y + ascent - baseline, width, thick)
+				}
+			}
+
+			y += tall
+		}
+
+		order.length = 0
+
+		for (let k = first; k < first + count; k++) order.push(k)
+
+		order.sort(byText)
+
+		for (const k of order) {
 			const fi = k * FRAGMENT_INTS
 			const start = out.fragmentInts[fi + FragmentInt.TEXT_START] ?? 0
 			const end = out.fragmentInts[fi + FragmentInt.TEXT_END] ?? 0
 			const style = out.fragmentInts[fi + FragmentInt.STYLE] ?? 0
 			const info = out.fragmentInts[fi + FragmentInt.INFO] ?? 0
 
+			decorationsOver(out, line, k, over)
+
 			if ((info & FRAGMENT_KIND_MASK) !== FragmentKind.TEXT) {
 				const aux = out.fragmentInts[fi + FragmentInt.AUX] ?? -1
 				const math = (info & FRAGMENT_KIND_MASK) === FragmentKind.OBJECT ? session.maths[aux] : undefined
 
-				if (math === undefined) {
-					y += out.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0
-					continue
-				}
-
 				// An equation stays upright in the column, centred across it, as tall as it is.
-				const tall = math.ascent + math.descent
-				const x = center - math.width / 2
-				const last = k === first + count - 1
+				if (math === undefined) y += out.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0
+				else add(start, end, math.width, math.ascent + math.descent, math.ascent, style, info, aux)
 
-				stacked.addLine(y, tall, y + math.ascent, x, math.width, start, end, last ? flags : flags & ~LineFlag.LAST, source)
-				stacked.addFragment(x, math.width, 0, 0, start, end, style, info, aux)
-				y += tall
 				continue
 			}
 
@@ -106,21 +163,66 @@ export function stackUpright(
 
 			for (let at = start; at < end;) {
 				const next = nextCluster(text, at, end)
-				const width = cache.width(fontKey, text, at, next)
-				const last = next >= end && k === first + count - 1
-				const x = center - width / 2
 
-				stacked.addLine(y, em, y + ascent, x, width, at, next, last ? flags : flags & ~LineFlag.LAST, source)
-				stacked.addFragment(x, width, 0, 0, at, next, style, info, 0)
-				y += em
+				add(at, next, cache.width(fontKey, text, at, next), em, ascent, style, info, 0)
 				at = next
 			}
+		}
+
+		// The spaces ending a paragraph are in no fragment (those before a break are): a cell each, for the caret.
+		if (textEnd > Math.max(hanging, tailEnd)) {
+			const style = tail < 0 ? mark : (stacked.fragmentInts[(stacked.fragmentCount - 1) * FRAGMENT_INTS + FragmentInt.STYLE] ?? mark)
+			const width = cache.width(styles.fontKey[style] ?? 0, " ", 0, 1)
+
+			for (let at = Math.max(hanging, tailEnd); at < textEnd; at++) {
+				add(at, at + 1, width, styles.em[style] ?? 0, styles.ascent[style] ?? 0, style, FragmentKind.TEXT, 0)
+				stacked.lineInts[tail * LINE_INTS + LineInt.FLAGS] = within | LineFlag.HANGING
+			}
+		}
+
+		if (tail < 0) {
+			const top = out.lineFloats[lf + LineFloat.X] ?? 0
+
+			stacked.addLine(top, styles.em[mark] ?? 0, top + (styles.ascent[mark] ?? 0), center, 0, lineStart, lineEnd, flags, source)
+		} else {
+			// The break ending the line belongs to its last character's line.
+			stacked.lineInts[tail * LINE_INTS + LineInt.TEXT_END] = lineEnd
+			stacked.lineInts[tail * LINE_INTS + LineInt.FLAGS] =
+				flags | ((stacked.lineInts[tail * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.HANGING)
 		}
 	}
 
 	const tight = stacked.compact()
 
 	return pageOf(tight, texts, session, across, length, objects(tight))
+}
+
+// The decorations of `line` over its fragment `fragment`, one of each kind (a word-only underline has one per word), into
+// `into` (reused).
+function decorationsOver(out: TextLayout, line: number, fragment: number, into: number[]): void {
+	into.length = 0
+
+	const first = out.lineInts[line * LINE_INTS + LineInt.FIRST_DECORATION] ?? 0
+	const end = line + 1 < out.lineCount ? (out.lineInts[(line + 1) * LINE_INTS + LineInt.FIRST_DECORATION] ?? 0) : out.decorationCount
+
+	if (first === end) return
+
+	const left = out.fragmentFloats[fragment * FRAGMENT_FLOATS + FragmentFloat.X] ?? 0
+	const width = out.fragmentFloats[fragment * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0
+	// More than a neighbour's decoration reaches in by rounding.
+	const least = Math.min(0.5, width / 2)
+	let kind = -1
+
+	for (let d = first; d < end; d++) {
+		const x = out.decorationFloats[d * DECORATION_FLOATS + DecorationFloat.X] ?? 0
+		const right = x + (out.decorationFloats[d * DECORATION_FLOATS + DecorationFloat.WIDTH] ?? 0)
+
+		// Decorations come grouped by kind.
+		if (out.decorationInts[d * DECORATION_INTS] === kind || Math.min(right, left + width) - Math.max(x, left) <= least) continue
+
+		kind = out.decorationInts[d * DECORATION_INTS] ?? 0
+		into.push(d)
+	}
 }
 
 // eaVert and mongolianVert: the East Asian clusters of every text fragment become fragments of their own flagged

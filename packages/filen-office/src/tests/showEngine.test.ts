@@ -7,9 +7,12 @@ import { bytesSource } from "../core/opc/index"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { applyOp } from "../core/presentation/edit/apply"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { slideRef, type ShapeNode, type SlideNode } from "../core/presentation/model"
-import type { SlideLayer, SlideRender } from "../core/presentation/output"
+import { slideRef, type Paragraph, type ParaProps, type ShapeNode, type SlideNode } from "../core/presentation/model"
+import type { SlideLayer, SlideRender, TextPage } from "../core/presentation/output"
+import { layoutBody } from "../core/presentation/text/body"
+import { resolveBody } from "../core/presentation/text/resolve"
 import { drawingDataOf as compactDrawing, type DrawingData } from "../core/drawingml/data"
+import { MeasureCache } from "../core/text/index"
 import { SERVICES, type CallContext, type EngineSession } from "../dom/presentation/engine"
 import { openOdpCapability } from "../dom/presentation/engine/open/odp"
 import { openPptxCapability } from "../dom/presentation/engine/open/pptx"
@@ -17,13 +20,15 @@ import {
 	drawingExtent,
 	layerParents,
 	layerScales,
-	paragraphBands,
+	paragraphPages,
 	planRuns,
 	planShowLayers,
 	showCapability,
 	showLayerIndex,
-	STATIC_LAYER
+	STATIC_LAYER,
+	type PlannedLayer
 } from "../dom/presentation/engine/show"
+import { FragmentInt, LINE_FLOATS, LINE_INTS, LineFlag, LineFloat, LineInt } from "../core/text/displayList"
 import type { LayerPlan, ShowLayer } from "../dom/presentation/protocol"
 import { presentationTextServices } from "../dom/presentation/engine/view"
 import { installPresentationRealm, MAX_CANVAS_SIDE, type RasterCanvas, type RasterImage } from "../dom/presentation/services"
@@ -34,10 +39,11 @@ import { odpBytes, page } from "./odpFixtures"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
 import { context as applyContext } from "./showSettingsFixtures"
+import { FakeMeasurer, testFont } from "./textFixtures"
 
 // The worker's side of the show: the layers a slide's timing animates (paragraph ranges split so each target covers
 // whole layers, character targets on the whole shape), how they nest, the slide drawn as z-ordered bitmaps (static
-// runs between animated shapes, paragraph bands, the byte budget), and timegraph(): a source the page compiles to the
+// runs between animated shapes, paragraphs apart, the byte budget), and timegraph(): a source the page compiles to the
 // same graph the worker checked.
 
 const EMU = 9525
@@ -258,41 +264,212 @@ describe("planShowLayers", () => {
 		])
 	})
 
-	it("cuts a body built by paragraph into bands: the drawing and the untargeted paragraphs stay with the shape", () => {
-		const text = fixtureTextPage(["First", "Second", "Third"])
-		const layer = drawn(5, 100, 100, 400, 300, { text })
-		const planned = planShowLayers(
-			renderOf([layer]),
-			nodeOf([{ id: 5, name: "5", hidden: false, kind: "sp" }]),
-			{ shapes: [5], ranges: [[{ target: "para", range: [1, 1] }]], dpr: 1 },
-			SLIDE
-		)
-		const tops = [0, 1, 2].map(line => text.page.lineFloats[line * 5] ?? 0)
+	describe("a body built by paragraph", () => {
+		const typed = (text: string, pPr: ParaProps = {}, sz = 1800): Paragraph => ({
+			pPr,
+			runs: text === "" ? [] : [{ kind: "r", text, rPr: { sz } }]
+		})
+		const laid = (bodyPr: Record<string, unknown>, paragraphs: readonly (string | Paragraph)[], height = 300) =>
+			layoutBody(
+				resolveBody(
+					{ bodyPr, paragraphs: paragraphs.map(value => (typeof value === "string" ? typed(value) : value)) },
+					{ listStyles: [], bodyPr: [], fonts: { color: () => 0xff, typeface: typeface => typeface } }
+				),
+				{ width: 400, height },
+				{ fonts: { resolve: () => testFont() }, cache: new MeasureCache(new FakeMeasurer()) }
+			).page
+		const plan = (text: TextPage, animated: readonly number[]) =>
+			planShowLayers(
+				renderOf([drawn(5, 100, 100, 400, 300, { text })]),
+				nodeOf([{ id: 5, name: "5", hidden: false, kind: "sp" }]),
+				{ shapes: [5], ranges: [animated.map(k => ({ target: "para" as const, range: [k, k] as const }))], dpr: 1 },
+				SLIDE
+			)
+		const number = (text: TextPage, line: number, at: number) => text.page.lineInts[line * LINE_INTS + at] ?? 0
+		const linesIn = (text: TextPage) =>
+			Array.from({ length: text.page.lineCount }, (_, line) => ({
+				source: number(text, line, LineInt.SOURCE),
+				start: number(text, line, LineInt.TEXT_START),
+				paints: number(text, line, LineInt.FRAGMENT_COUNT) > 0 && (number(text, line, LineInt.FLAGS) & LineFlag.HANGING) === 0,
+				box: [...text.page.lineFloats.subarray(line * LINE_FLOATS, (line + 1) * LINE_FLOATS)]
+			}))
+		const painting = (texts: readonly TextPage[]) => texts.flatMap(linesIn).filter(line => line.paints)
+		// Per output layer of the shape, its range and the lines of text it paints.
+		const textIn = (planned: readonly PlannedLayer[]) =>
+			planned
+				.filter(layer => layer.shape === 5)
+				.map(layer => ({
+					range: layer.range?.range[0],
+					bounds: layer.bounds,
+					lines: painting(layer.pieces.flatMap(({ layer: { text }, textOnly }) => (text && textOnly === true ? [text] : [])))
+				}))
 
-		expect(
-			planned.map(entry => [
-				entry.shape,
-				entry.range?.range,
-				entry.pieces.map(piece => [piece.layer.text === undefined, piece.bands])
-			])
-		).toEqual([
-			[STATIC_LAYER, undefined, []],
-			[
-				5,
-				undefined,
+		it("paints the drawing and the untargeted paragraphs with the shape, the others apart", () => {
+			const text = fixtureTextPage(["First", "Second", "Third"])
+			const planned = plan(text, [1])
+
+			expect(
+				planned.map(entry => [
+					entry.shape,
+					entry.range?.range,
+					entry.pieces.map(piece => [
+						piece.textOnly,
+						piece.layer.text === undefined ? undefined : linesIn(piece.layer.text).map(line => line.source)
+					])
+				])
+			).toEqual([
+				[STATIC_LAYER, undefined, []],
 				[
-					[true, undefined],
+					5,
+					undefined,
 					[
-						false,
-						[
-							[-1_000_000, tops[1]],
-							[tops[2], 1_000_000]
-						]
+						[undefined, undefined],
+						[true, [0]],
+						[true, [2]]
 					]
-				]
+				],
+				[5, [1, 1], [[true, [1]]]]
+			])
+			// Cropped to its own line: a quarter of its height, or the reach of the glow, around it.
+			expect(planned[2]?.bounds).toEqual([92, 116, 100 + 6 * 9 + 8, 156])
+		})
+
+		it("makes no layer of a paragraph that paints nothing", () => {
+			for (const vertical of ["horz", "wordArtVert", "wordArtVertRtl"] as const) {
+				for (const blank of ["", " ", "  "]) {
+					const text = laid({ vertical }, [blank, "SALE", blank])
+
+					expect(new Set(linesIn(text).map(line => line.source))).toEqual(new Set([0, 1, 2]))
+					expect(textIn(plan(text, [0, 1, 2])).map(({ range, lines }) => [range, lines.length > 0])).toEqual([
+						[undefined, false],
+						[1, true]
+					])
+				}
+			}
+		})
+
+		it.each([
+			["stacked columns", { vertical: "wordArtVert" }, ["ONE", "TWO", "THREE"], 300],
+			["stacked columns from the right", { vertical: "wordArtVertRtl" }, ["ONE", "TWO", "THREE"], 300],
+			[
+				"stacked text in two text columns, the second below the first",
+				{ vertical: "wordArtVert", columns: 2, columnSpacing: 0 },
+				Array.from({ length: 20 }, () => "AB"),
+				300
 			],
-			[5, [1, 1], [[false, [[tops[1], tops[2]]]]]]
+			[
+				"stacked text whose text columns stand among each other",
+				{ vertical: "wordArtVert", columns: 3, columnSpacing: 0 },
+				[
+					"A",
+					...Array.from({ length: 24 }, (_, k) =>
+						typed(
+							k % 2 === 0 ? "LONGERTHANONECOLUMN" : "AB",
+							k % 3 === 0 ? { spcBef: { pct: 50000 }, spcAft: { pts: 1200 } } : {}
+						)
+					)
+				],
+				300
+			],
+			["text columns", { columns: 2, columnSpacing: 20 }, ["ONE", "TWO", "THREE", "FOUR"], 60],
+			["a paragraph running on into the next text column", { columns: 2 }, ["ONE", "TWO " + "WORD ".repeat(30), "END"], 100],
+			["Mongolian lines, which run from the bottom of the page", { vertical: "mongolianVert" }, ["ONE", "TWO", "THREE"], 300]
+		])("shows each paragraph by itself, whole, in %s", (_name, bodyPr, paragraphs, height) => {
+			const text = laid(bodyPr, paragraphs, height)
+			const [shape, ...layers] = textIn(plan(text, [...paragraphs.keys()]))
+
+			expect(shape?.lines).toEqual([])
+			expect(layers.map(layer => layer.range)).toEqual([...paragraphs.keys()])
+
+			for (const { range, lines } of layers) expect(lines).toEqual(painting([text]).filter(line => line.source === range))
+		})
+
+		it("keeps a paragraph's layer to its own lines", () => {
+			const [, first, second] = textIn(plan(laid({ vertical: "wordArtVert" }, ["ONE", "TWO"]), [0, 1]))
+
+			expect(first?.bounds[2]).toBeLessThan(second?.bounds[2] ?? 0)
+			expect(first?.bounds[0]).toBeLessThan(second?.bounds[0] ?? 0)
+		})
+
+		it("keeps glyphs taller than their exact line spacing in the layer", () => {
+			const text = laid({}, [typed("TALL", { lnSpc: { pts: 400 } }, 4000), "END"])
+			const [, layer] = textIn(plan(text, [0]))
+			const baseline = text.page.lineFloats[LineFloat.BASELINE] ?? 0
+			const ascent = text.styles[text.page.fragmentInts[FragmentInt.STYLE] ?? -1]?.ascent ?? 0
+
+			expect(ascent).toBeGreaterThan(20)
+			expect(layer?.bounds[1]).toBeLessThanOrEqual(100 + baseline - ascent)
+		})
+
+		it("keeps an equation taller than its exact line spacing in the layer", () => {
+			const text = laid({}, [typed("x", { lnSpc: { pts: 400 } }, 1800), "END"])
+			// An object of the first paragraph from 30 above its line to 30 below it.
+			const [, layer] = textIn(
+				plan(
+					{
+						...text,
+						page: {
+							...text.page,
+							objectCount: 1,
+							objectFloats: Float32Array.of(0, -30, 20, 90),
+							objectInts: Int32Array.of(0, 0, 0),
+							objectKinds: Uint8Array.of(64)
+						}
+					},
+					[0]
+				)
+			)
+
+			expect(layer?.bounds[1]).toBeLessThanOrEqual(70)
+			expect(layer?.bounds[3]).toBeGreaterThanOrEqual(160)
+		})
+	})
+
+	it("gives the pages of paragraphs their own decorations and objects, neighbours on one page", () => {
+		const text = fixtureTextPage(["a", "b", "c", "d"])
+		const lineInts = text.page.lineInts.slice()
+
+		// A decoration on each line but the third, an object in each paragraph.
+		for (const [line, first] of [0, 1, 2, 2].entries()) lineInts[line * LINE_INTS + LineInt.FIRST_DECORATION] = first
+
+		const page: TextPage = {
+			...text,
+			page: {
+				...text.page,
+				lineInts,
+				decorationCount: 3,
+				objectCount: 4,
+				objectFloats: Float32Array.from({ length: 16 }, (_, k) => k),
+				objectInts: Int32Array.from([0, 1, 3, 1, 1, 1, 2, 1, 0, 3, 1, 2]),
+				objectKinds: Uint8Array.from([64, 65, 66, 67])
+			}
+		}
+		const pages = (...wanted: readonly number[]) =>
+			paragraphPages(page, paragraph => wanted.includes(paragraph)).map(({ page: data }) => ({
+				tops: Array.from({ length: data.lineCount }, (_, line) => data.lineFloats[line * LINE_FLOATS]),
+				decorations: [data.lineInts[LineInt.FIRST_DECORATION], data.decorationCount],
+				objects: Array.from({ length: data.objectCount }, (_, k) => [
+					data.objectKinds[k],
+					data.objectInts[k * 3],
+					data.objectFloats[k * 4]
+				])
+			}))
+
+		expect(pages(1, 2)).toEqual([
+			{
+				tops: [24, 48],
+				decorations: [1, 2],
+				objects: [
+					[65, 1, 4],
+					[67, 3, 12]
+				]
+			}
 		])
+		expect(pages(0, 3)).toEqual([
+			{ tops: [0], decorations: [0, 1], objects: [[66, 2, 8]] },
+			{ tops: [72], decorations: [2, 3], objects: [[64, 0, 0]] }
+		])
+		expect(pages()).toEqual([])
 	})
 
 	it("keeps what a drawing paints past its frame (a callout's pointer, half a stroke)", () => {
@@ -331,21 +508,6 @@ describe("planShowLayers", () => {
 
 		expect(drawingExtent(layer.drawing)).toEqual([-62, -2, 102, 122])
 		expect(planned[1]?.bounds).toEqual([238, 98, 402, 222])
-	})
-
-	it("merges the bands of neighbouring paragraphs", () => {
-		const tops = new Map([
-			[0, 0],
-			[1, 20],
-			[2, 40],
-			[3, 60]
-		])
-
-		expect(paragraphBands(tops, paragraph => paragraph === 1 || paragraph === 2)).toEqual([[20, 60]])
-		expect(paragraphBands(tops, paragraph => paragraph !== 2)).toEqual([
-			[-1_000_000, 40],
-			[60, 1_000_000]
-		])
 	})
 
 	it("lowers every layer's scale together past the byte budget, and one layer's past the canvas side", () => {
@@ -561,6 +723,41 @@ describe("showCapability", () => {
 			expect(canvases[4]?.width).toBe(144)
 			expect(canvases[4]?.calls.find(call => call.op === "moveTo")?.transform).toEqual([0.75, 0, 0, 0.75, 0, 0])
 			expect(canvases[4]?.calls.find(call => call.op === "moveTo")?.args).toEqual([0, 0])
+		} finally {
+			close()
+		}
+	})
+
+	it("draws a paragraph's equation in the paragraph's own layer", async () => {
+		const math =
+			'<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">' +
+			'<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>7</m:t></m:r></m:oMath></a14:m>'
+		const text = body(`${para("One")}<a:p><a:r><a:t>Two </a:t></a:r>${math}</a:p>${para("Three")}`)
+		const { context, ref, close } = await harness(
+			buildPptx({ slides: [{ shapes: sp(3, "Points", undefined, xfrm(914400, 914400, 4572000, 1828800), text) }] })
+		)
+
+		try {
+			canvases.length = 0
+
+			const layers = await showCapability.layers(context, ref, 480, {
+				shapes: [3],
+				ranges: [[{ target: "para", range: [1, 1] }]],
+				dpr: 1
+			})
+			const drawnText = canvases
+				.map(canvas => canvas.calls.flatMap(call => (call.op === "fillText" ? [String(call.args[0]).trim()] : [])))
+				.filter(texts => texts.length > 0)
+
+			expect(layers.map(layer => [layer.shape, layer.range?.range])).toEqual([
+				[STATIC_LAYER, undefined],
+				[3, undefined],
+				[3, [1, 1]]
+			])
+			expect(drawnText).toEqual([
+				["One", "Three"],
+				["Two", "7"]
+			])
 		} finally {
 			close()
 		}

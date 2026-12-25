@@ -45,6 +45,7 @@ import { playableTransition, transitionOption } from "../../../core/anim/presets
 import { deckWebglTransitions, morphShapes, pptxGeometry } from "../../../core/anim/morphShapes"
 import { pptxParts } from "./open/pptx"
 import { effectiveClrMap, resolveColor, themeOf, toRgba } from "../../../core/presentation/theme"
+import { OBJECT_FLOATS, OBJECT_INTS, ObjectInt } from "../../../core/docx/layout/output"
 import { sliceClock } from "../../../core/slicing"
 import {
 	FRAGMENT_FLOATS,
@@ -62,7 +63,7 @@ import type { CallContext, EngineSession, ShowCapability } from "../engine"
 import type { BitmapLike, LayerPlan, ShowLayer } from "../protocol"
 import { packAtlas } from "../../../core/anim/morph"
 import { MAX_CANVAS_SIDE, presentationRealm, type RasterCanvas } from "../services"
-import { clipText, decodeSlidePictures, paintSlideCanvas } from "../thumbs"
+import { clipText, decodeSlidePictures, paintLayerText, paintSlideCanvas } from "../thumbs"
 import { sessionPictures } from "./thumbs"
 import { readPart, renderSlideFor, viewParts } from "./view"
 
@@ -90,7 +91,7 @@ const MAX_STAGE_WIDTH = 8192
 const REACH = 1
 // Text paints a little outside its lines (overhangs, accents): this share of the line height around them.
 const TEXT_BLEED = 0.25
-// Bands of a paragraph range reach this far sideways and past the first and last line (text px).
+// A run reaching a line's end extends this far past it (text px).
 const BAND_REACH = 1_000_000
 
 type Range = { readonly target: "para" | "char"; readonly range: readonly [number, number] }
@@ -786,10 +787,11 @@ async function timegraph(context: CallContext, ref: SlideRef): Promise<CompiledT
 
 // --- layers ---
 
-// One thing painted into an output layer: a render layer whole, or its text clipped to bands (text px, top..bottom).
+// One thing painted into an output layer: a render layer whole, or its text alone.
 export interface LayerPiece {
 	readonly layer: SlideLayer
-	readonly bands?: readonly (readonly [number, number])[]
+	// Only the layer's text paints (paragraphPages: the paragraphs of this piece).
+	readonly textOnly?: true
 	// A run's lines, each painted alone and clipped to the run's extent across it.
 	readonly clips?: readonly RunClip[]
 }
@@ -820,40 +822,65 @@ function ancestry(shapes: readonly ShapeNode[]): Map<number, number[]> {
 	return out
 }
 
-// Per paragraph of a layer's text page, the top of its first line (text px), in paragraph order.
-export function paragraphTops(layer: SlideLayer): Map<number, number> {
-	const page = layer.text?.page
-	const tops = new Map<number, number>()
+// Lines [from, to) of a text page as a page of their own: their decorations with them, every index as it was.
+function linesOf(text: TextPage, from: number, to: number): TextPage {
+	const data = text.page
 
-	if (page === undefined) return tops
-
-	for (let line = 0; line < page.lineCount; line++) {
-		const source = page.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0
-		const top = page.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
-		const held = tops.get(source)
-
-		if (held === undefined || top < held) tops.set(source, top)
+	return {
+		...text,
+		page: {
+			...data,
+			lineCount: to - from,
+			lineFloats: data.lineFloats.subarray(from * LINE_FLOATS, to * LINE_FLOATS),
+			lineInts: data.lineInts.subarray(from * LINE_INTS, to * LINE_INTS),
+			decorationCount: to < data.lineCount ? (data.lineInts[to * LINE_INTS + LineInt.FIRST_DECORATION] ?? 0) : data.decorationCount
+		}
 	}
-
-	return new Map([...tops].sort((a, b) => a[0] - b[0]))
 }
 
-// The bands of the paragraphs `wanted`: each from its first line's top to the next laid-out paragraph's (the first
-// from far above, the last to far below), touching bands merged.
-export function paragraphBands(tops: ReadonlyMap<number, number>, wanted: (paragraph: number) => boolean): [number, number][] {
-	const entries = [...tops]
-	const out: [number, number][] = []
+// The objects (picture bullets, equations) of a text page that stand in the paragraphs `wanted`.
+function objectsOf(page: TextPage["page"], wanted: (paragraph: number) => boolean): Partial<TextPage["page"]> {
+	if (page.objectCount === 0) return {}
 
-	entries.forEach(([paragraph, top], k) => {
-		if (!wanted(paragraph)) return
+	const kept: number[] = []
 
-		const from = k === 0 ? -BAND_REACH : top
-		const to = k + 1 < entries.length ? (entries[k + 1]?.[1] ?? BAND_REACH) : BAND_REACH
-		const last = out[out.length - 1]
+	for (let k = 0; k < page.objectCount; k++) if (wanted(page.objectInts[k * OBJECT_INTS + ObjectInt.SOURCE] ?? -1)) kept.push(k)
 
-		if (last !== undefined && last[1] === from) last[1] = to
-		else out.push([from, to])
-	})
+	return {
+		objectCount: kept.length,
+		objectFloats: Float32Array.from(kept.flatMap(k => [...page.objectFloats.subarray(k * OBJECT_FLOATS, (k + 1) * OBJECT_FLOATS)])),
+		objectInts: Int32Array.from(kept.flatMap(k => [...page.objectInts.subarray(k * OBJECT_INTS, (k + 1) * OBJECT_INTS)])),
+		objectKinds: Uint8Array.from(kept, k => page.objectKinds[k] ?? 0)
+	}
+}
+
+// The text of the paragraphs `wanted` as pages of their own, one per run of neighbouring ones; none for a run that
+// paints nothing (empty lines, and the spaces ending a paragraph). Each paints whole wherever its lines stand: in
+// several columns, or in the columns of stacked text, which may stand among another paragraph's.
+export function paragraphPages(text: TextPage, wanted: (paragraph: number) => boolean): TextPage[] {
+	const page = text.page
+	const out: TextPage[] = []
+	const sourceOf = (line: number): number => page.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0
+	const paints = (line: number): boolean =>
+		(page.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT] ?? 0) > 0 &&
+		((page.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.HANGING) === 0
+
+	for (let line = 0; line < page.lineCount; line++) {
+		if (!wanted(sourceOf(line))) continue
+
+		const from = line
+		let painted = false
+
+		for (; line < page.lineCount && wanted(sourceOf(line)); line++) painted ||= paints(line)
+
+		if (!painted) continue
+
+		const lines = linesOf(text, from, line)
+		const first = sourceOf(from)
+		const last = sourceOf(line - 1)
+
+		out.push({ ...lines, page: { ...lines.page, ...objectsOf(page, paragraph => paragraph >= first && paragraph <= last) } })
+	}
 
 	return out
 }
@@ -869,41 +896,61 @@ function effectReach(effects: RenderEffects | undefined): number {
 	return reach
 }
 
-function textBounds(layer: SlideLayer, bands: readonly (readonly [number, number])[] | undefined): Box | undefined {
+// What a layer's text paints (slide px): its lines, their glyphs and objects, with the text box unless `linesOnly`, widened by
+// their bleed and effects.
+function textBounds(layer: SlideLayer, linesOnly: boolean): Box | undefined {
 	const text = layer.text
 
 	if (text === undefined) return undefined
 
 	const page = text.page
-	let x0 = 0
-	let y0 = 0
-	let x1 = page.width
-	let y1 = page.height
+	let box: Box | undefined = linesOnly ? undefined : [0, 0, page.width, page.height]
 	let lineHeight = 0
+	let glyphHeight = 0
 
 	for (let line = 0; line < page.lineCount; line++) {
-		const top = page.lineFloats[line * LINE_FLOATS + LineFloat.TOP] ?? 0
-		const height = page.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT] ?? 0
-		const x = page.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0
-		const width = page.lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0
+		const lf = line * LINE_FLOATS
+		const li = line * LINE_INTS
+		const top = page.lineFloats[lf + LineFloat.TOP] ?? 0
+		const height = page.lineFloats[lf + LineFloat.HEIGHT] ?? 0
+		const baseline = page.lineFloats[lf + LineFloat.BASELINE] ?? 0
+		const x = page.lineFloats[lf + LineFloat.X] ?? 0
+		const first = page.lineInts[li + LineInt.FIRST_FRAGMENT] ?? 0
+		const end = first + (page.lineInts[li + LineInt.FRAGMENT_COUNT] ?? 0)
 
-		x0 = Math.min(x0, x)
-		x1 = Math.max(x1, x + width)
-		y0 = Math.min(y0, top)
-		y1 = Math.max(y1, top + height)
+		box = union(box, [x, top, x + (page.lineFloats[lf + LineFloat.WIDTH] ?? 0), top + height])
 		lineHeight = Math.max(lineHeight, height)
+
+		// Glyphs stand out of lines set closer than their size.
+		for (let k = first; k < end; k++) {
+			const left = page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.X] ?? 0
+			const style = text.styles[page.fragmentInts[k * FRAGMENT_INTS + FragmentInt.STYLE] ?? -1]
+			const y = baseline - (style?.shift ?? 0)
+
+			box = union(box, [
+				left,
+				y - (style?.ascent ?? 0),
+				left + (page.fragmentFloats[k * FRAGMENT_FLOATS + FragmentFloat.WIDTH] ?? 0),
+				y + (style?.descent ?? 0)
+			])
+			glyphHeight = Math.max(glyphHeight, (style?.ascent ?? 0) + (style?.descent ?? 0))
+		}
 	}
 
-	let reach = lineHeight * TEXT_BLEED
+	// So do equations.
+	for (let k = 0; k < page.objectCount; k++) {
+		const [x = 0, y = 0, width = 0, height = 0] = page.objectFloats.subarray(k * OBJECT_FLOATS, (k + 1) * OBJECT_FLOATS)
+
+		box = union(box, [x, y, x + width, y + height])
+	}
+
+	if (box === undefined) return undefined
+
+	let reach = Math.max(lineHeight, glyphHeight) * TEXT_BLEED
 
 	for (const effects of text.textEffects) reach = Math.max(reach, effectReach(effects))
 
-	if (bands !== undefined && bands.length > 0) {
-		y0 = Math.max(y0, bands[0]?.[0] ?? y0)
-		y1 = Math.min(y1, bands[bands.length - 1]?.[1] ?? y1)
-	}
-
-	return transformRect(layer.textMatrix ?? layer.matrix, x0 - reach, y0 - reach, x1 + reach, y1 + reach)
+	return transformRect(layer.textMatrix ?? layer.matrix, box[0] - reach, box[1] - reach, box[2] + reach, box[3] + reach)
 }
 
 // What a drawing paints (drawing px): its frame, and every item's extent past it (a callout's pointer, a line's
@@ -970,7 +1017,7 @@ function pieceBounds(piece: LayerPiece): Box | undefined {
 
 	if (piece.clips !== undefined) return clipBounds(layer, piece.clips, true)
 
-	if (piece.bands === undefined) {
+	if (piece.textOnly !== true) {
 		const reach = effectReach(layer.effects)
 		const [dx0, dy0, dx1, dy1] = drawingExtent(layer.drawing)
 		const drawn = transformRect(layer.matrix, dx0, dy0, dx1, dy1)
@@ -988,7 +1035,7 @@ function pieceBounds(piece: LayerPiece): Box | undefined {
 		box = [x0 - reach, y0 - reach, x1 + reach, below + reach]
 	}
 
-	const text = textBounds(layer, piece.bands)
+	const text = textBounds(layer, piece.textOnly === true)
 
 	return text === undefined ? box : union(box, text)
 }
@@ -1074,7 +1121,6 @@ export function planShowLayers(
 			continue
 		}
 
-		const tops = paragraphTops(layer)
 		const paragraphs = ranges.filter(range => range.target === "para")
 		const runs = ranges.filter(range => range.target === "char" && range.range[0] >= 0)
 		const drawingRun = ranges.find(range => range.target === "char" && range.range[0] < 0)
@@ -1095,24 +1141,24 @@ export function planShowLayers(
 
 		const covered = (paragraph: number): boolean =>
 			split.has(paragraph) || paragraphs.some(({ range }) => paragraph >= range[0] && paragraph <= range[1])
-		const { text: _text, ...drawing } = layer
+		const { text, ...drawing } = layer
+		// The text of the paragraphs `wanted`, each run of them a piece.
+		const textOf = (wanted: (paragraph: number) => boolean): LayerPiece[] =>
+			text === undefined ? [] : paragraphPages(text, wanted).map(page => ({ layer: { ...layer, text: page }, textOnly: true }))
 
 		// The drawing under every text layer of its shape.
 		if (drawingRun !== undefined) output(owner, drawingRun).pieces.push({ layer: drawing })
 
 		const whole = output(owner, undefined)
-		const rest = paragraphBands(tops, paragraph => !covered(paragraph))
 
 		if (drawingRun === undefined) whole.pieces.push({ layer: drawing })
-		if (rest.length > 0) whole.pieces.push({ layer, bands: rest })
+
+		whole.pieces.push(...textOf(paragraph => !covered(paragraph)))
 
 		for (const range of paragraphs) {
-			const bands = paragraphBands(
-				tops,
-				paragraph => paragraph >= range.range[0] && paragraph <= range.range[1] && !split.has(paragraph)
-			)
+			const pieces = textOf(paragraph => paragraph >= range.range[0] && paragraph <= range.range[1] && !split.has(paragraph))
 
-			if (bands.length > 0) output(owner, range).pieces.push({ layer, bands })
+			if (pieces.length > 0) output(owner, range).pieces.push(...pieces)
 		}
 
 		if (starts === undefined) continue
@@ -1194,26 +1240,8 @@ function paintLayer(
 			continue
 		}
 
-		if (piece.bands === undefined || text === undefined) {
-			paintSlideCanvas(ctx, { ...render, background: EMPTY, layers: [piece.layer] }, scale, images, origin)
-
-			continue
-		}
-
-		const m = multiply([scale, 0, 0, scale, -origin.x * scale, -origin.y * scale], piece.layer.textMatrix ?? piece.layer.matrix)
-
-		ctx.save()
-		ctx.setTransform(m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 1, m[4] ?? 0, m[5] ?? 0)
-		ctx.beginPath()
-
-		for (const [top, bottom] of piece.bands) ctx.rect(-BAND_REACH, top, 2 * BAND_REACH, bottom - top)
-
-		ctx.clip()
-
-		if (piece.layer.textClip !== undefined) clipText(ctx, piece.layer.textClip, m)
-
-		paintTextPageCanvas(ctx, text, m)
-		ctx.restore()
+		if (piece.textOnly === true) paintLayerText(ctx, piece.layer, [scale, 0, 0, scale, -origin.x * scale, -origin.y * scale], images)
+		else paintSlideCanvas(ctx, { ...render, background: EMPTY, layers: [piece.layer] }, scale, images, origin)
 	}
 }
 
@@ -1229,20 +1257,8 @@ function paintRun(
 
 	for (const [line, x0, x1] of clips) {
 		const lf = line * LINE_FLOATS
-		const li = line * LINE_INTS
 		const top = data.lineFloats[lf + LineFloat.TOP] ?? 0
 		const height = data.lineFloats[lf + LineFloat.HEIGHT] ?? 0
-		const next = line + 1 < data.lineCount ? (data.lineInts[li + LINE_INTS + LineInt.FIRST_DECORATION] ?? 0) : data.decorationCount
-		const page: TextPage = {
-			...text,
-			page: {
-				...data,
-				lineCount: 1,
-				lineFloats: data.lineFloats.subarray(lf, lf + LINE_FLOATS),
-				lineInts: data.lineInts.subarray(li, li + LINE_INTS),
-				decorationCount: next
-			}
-		}
 
 		ctx.save()
 		ctx.setTransform(m[0] ?? 1, m[1] ?? 0, m[2] ?? 0, m[3] ?? 1, m[4] ?? 0, m[5] ?? 0)
@@ -1253,7 +1269,7 @@ function paintRun(
 
 		if (textClip !== undefined) clipText(ctx, textClip, m)
 
-		paintTextPageCanvas(ctx, page, m)
+		paintTextPageCanvas(ctx, linesOf(text, line, line + 1), m)
 		ctx.restore()
 	}
 }

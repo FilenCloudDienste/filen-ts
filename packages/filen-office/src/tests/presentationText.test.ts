@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { rgba } from "../core/drawingml/index"
+import { fitTextWarp, listedStyles } from "../core/drawingml/warp"
 import { forEachDrawingSlotRun, type DrawingSlot } from "../core/fonts/drawingSlots"
 import { PresentationError, type ListStyle, type Paragraph, type RunProps, type TextBody } from "../core/presentation/model"
 import { AUTONUMBER_SCHEMES, AutonumberCounters, autonumberText } from "../core/presentation/text/autonum"
@@ -19,6 +20,9 @@ import {
 	LINE_FLOATS,
 	LINE_INTS,
 	LayoutCursor,
+	LineFlag,
+	LineFloat,
+	LineInt,
 	LineRule,
 	MeasureCache
 } from "../core/text/index"
@@ -392,6 +396,148 @@ describe("presentation text layout", () => {
 
 		expect((leftToRight[0] ?? 0) < (leftToRight[1] ?? 0)).toBe(true)
 		expect((rightToLeft[0] ?? 0) > (rightToLeft[1] ?? 0)).toBe(true)
+	})
+
+	it("keeps an empty line's column in stacked text, one em of the paragraph mark high", () => {
+		const cells = (paragraphs: Paragraph[], vertical: "wordArtVert" | "wordArtVertRtl") => {
+			const page = laidOut(body(paragraphs, { vertical }), { width: 200, height: 200 }).result.page.page
+
+			return Array.from({ length: page.lineCount }, (_, line) => ({
+				source: page.lineInts[line * LINE_INTS + LineInt.SOURCE],
+				text: [page.lineInts[line * LINE_INTS + LineInt.TEXT_START], page.lineInts[line * LINE_INTS + LineInt.TEXT_END]],
+				fragments: page.lineInts[line * LINE_INTS + LineInt.FRAGMENT_COUNT],
+				top: page.lineFloats[line * LINE_FLOATS + LineFloat.TOP],
+				height: page.lineFloats[line * LINE_FLOATS + LineFloat.HEIGHT],
+				x: page.lineFloats[line * LINE_FLOATS + LineFloat.X] ?? 0,
+				width: page.lineFloats[line * LINE_FLOATS + LineFloat.WIDTH] ?? 0
+			}))
+		}
+		const empty: Paragraph = { pPr: {}, runs: [], endRPr: SMALL }
+
+		for (const vertical of ["wordArtVert", "wordArtVertRtl"] as const) {
+			expect(cells([empty], vertical)).toMatchObject([{ source: 0, text: [0, 0], fragments: 0, top: 0, height: 16, width: 0 }])
+
+			const [first, middle, last] = cells([paragraph("a", SMALL), empty, paragraph("b", SMALL)], vertical)
+
+			expect(middle).toMatchObject({ source: 1, text: [0, 0], fragments: 0, top: 0, height: 16, width: 0 })
+			// Halfway between its neighbours' columns.
+			expect(middle?.x).toBeCloseTo(((first?.x ?? 0) + (last?.x ?? 0) + (first?.width ?? 0)) / 2, 3)
+		}
+	})
+
+	it("fits stacked WordArt to its shape without the spaces ending its paragraphs", () => {
+		const fitted = (vertical: "wordArtVert" | "wordArtVertRtl", ...texts: string[]) => {
+			const { page, styles } = laidOut(
+				body(
+					texts.map(text => paragraph(text, SMALL)),
+					{ vertical }
+				),
+				{ width: 100, height: 200 }
+			).result.page
+			const fit = fitTextWarp({ preset: "textPlain", adjust: new Map() }, page, 0, page.lineCount, listedStyles(styles), 100, 200)
+
+			return [0, 3].map(at => fit?.matrix[at]?.toFixed(3))
+		}
+
+		for (const vertical of ["wordArtVert", "wordArtVertRtl"] as const) {
+			const plain = fitted(vertical, "SALE")
+
+			expect(fitted(vertical, "SALE ")).toEqual(plain)
+			expect(fitted(vertical, "SALE  ")).toEqual(plain)
+			expect(fitted(vertical, "SALE", " ")).toEqual(plain)
+			expect(fitted(vertical, " SALE")).not.toEqual(plain)
+		}
+	})
+
+	it("ends only the last character of a stacked line with the line's break, its text included", () => {
+		const text: Paragraph = {
+			pPr: {},
+			runs: [
+				{ kind: "r", text: "ab", rPr: SMALL },
+				{ kind: "br", rPr: SMALL },
+				{ kind: "r", text: "c", rPr: SMALL }
+			]
+		}
+		const page = laidOut(body([text], { vertical: "wordArtVert" }), { width: 200, height: 200 }).result.page.page
+		const ends = Array.from({ length: page.lineCount }, (_, line) => [
+			page.lineInts[line * LINE_INTS + LineInt.TEXT_END],
+			(page.lineInts[line * LINE_INTS + LineInt.FLAGS] ?? 0) & (LineFlag.LAST | LineFlag.LINE_BREAK)
+		])
+
+		expect(ends).toEqual([
+			[1, 0],
+			[3, LineFlag.LINE_BREAK],
+			[4, LineFlag.LAST]
+		])
+	})
+
+	it("underlines, strikes and highlights each character of stacked text in its own cell", () => {
+		const decorated = (paragraphs: Paragraph[], vertical: "wordArtVert" | "wordArtVertRtl") => {
+			const page = laidOut(body(paragraphs, { vertical }), { width: 200, height: 200 }).result.page.page
+
+			return Array.from({ length: page.decorationCount }, (_, d) => {
+				const line = page.decorationInts[d * DECORATION_INTS + 2] ?? 0
+				const text = page.sourceTexts[page.lineInts[line * LINE_INTS + LineInt.SOURCE] ?? 0] ?? ""
+				const start = page.lineInts[line * LINE_INTS + LineInt.TEXT_START] ?? 0
+				const float = (at: number): number => page.lineFloats[line * LINE_FLOATS + at] ?? 0
+				const [x = 0, y = 0, width = 0, height = 0] = page.decorationFloats.subarray(d * DECORATION_FLOATS)
+				const kind = page.decorationInts[d * DECORATION_INTS]
+
+				expect(x).toBeCloseTo(float(LineFloat.X), 3)
+				expect(width).toBeCloseTo(float(LineFloat.WIDTH), 3)
+				expect(d).toBeGreaterThanOrEqual(page.lineInts[line * LINE_INTS + LineInt.FIRST_DECORATION] ?? 0)
+
+				return {
+					text: text[start],
+					kind,
+					key: page.decorationInts[d * DECORATION_INTS + 1],
+					// A highlight against its cell, a line against the baseline.
+					y: y - float(kind === DecorationKind.HIGHLIGHT ? LineFloat.TOP : LineFloat.BASELINE),
+					height
+				}
+			})
+		}
+		const yellow = { kind: "srgb" as const, rgb: "FFFF00" }
+		const marked: RunProps = { ...SMALL, u: "sng", strike: "sngStrike", highlight: yellow }
+
+		for (const vertical of ["wordArtVert", "wordArtVertRtl"] as const) {
+			const runs: Paragraph["runs"] = [
+				{ kind: "r", text: "x", rPr: SMALL },
+				{ kind: "r", text: "ab", rPr: marked },
+				{ kind: "r", text: "y", rPr: SMALL }
+			]
+			const found = decorated([paragraph("z", SMALL), { pPr: {}, runs }], vertical)
+
+			expect(found.map(({ text, kind }) => [text, kind])).toEqual(
+				["a", "b"].flatMap(text => [
+					[text, DecorationKind.HIGHLIGHT],
+					[text, DecorationKind.UNDERLINE],
+					[text, DecorationKind.STRIKE]
+				])
+			)
+			expect(found[0]?.key).toBeGreaterThan(0)
+
+			for (const { kind, y, height } of found) {
+				if (kind === DecorationKind.HIGHLIGHT) expect([y, height]).toEqual([0, 16])
+				else expect(y).toBeCloseTo((kind === DecorationKind.UNDERLINE ? 0.12 : -0.28) * 16, 3)
+			}
+		}
+
+		// Word-only underlines skip the spaces, and none runs on under the spaces before a line break.
+		const words = decorated([paragraph("ab c", { ...SMALL, u: "words" })], "wordArtVert")
+
+		expect(words.map(({ text }) => text)).toEqual(["a", "b", "c"])
+
+		const broken: Paragraph = {
+			pPr: {},
+			runs: [
+				{ kind: "r", text: "a b  ", rPr: { ...SMALL, u: "sng" } },
+				{ kind: "br", rPr: SMALL },
+				{ kind: "r", text: "c", rPr: SMALL }
+			]
+		}
+
+		expect(decorated([broken], "wordArtVert").map(({ text }) => text)).toEqual(["a", " ", "b"])
 	})
 
 	it("turns eaVert Latin text sideways and wraps it across the turned box, as vert does", () => {
