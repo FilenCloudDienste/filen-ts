@@ -1,5 +1,5 @@
 import type { TextParagraph } from "../displayList"
-import type { PaintContext } from "../fill"
+import { fillChild, type PaintContext } from "../fill"
 import type { XmlDocument } from "../../xml/index"
 import { D, drawingReader, type DrawingReader } from "../reader"
 import { plainParagraph, readTextBody, type TextDefaults } from "../text"
@@ -10,13 +10,18 @@ import {
 	estimateWidth,
 	labelBody,
 	unnamedSeries,
+	waterfallNames,
 	type ChartText,
 	type LineDefault,
 	type Rect
 } from "./builder"
+import { centredParagraphs, fitCategoryLabels, proportionalWidth, wrapLabel } from "./axes"
+import { fitTitle } from "./chartTitle"
 import { MAX_POINTS, MAX_SERIES, pointBudget, type PointBudget } from "./data"
 import { decodeXstring } from "../../xlsx/model/strings"
+import { textWidth } from "./faceWidth"
 import { formatNumber } from "./format"
+import { drawLegend, legendSize } from "./legend"
 import { backgroundColor, mutedText, seriesColor, textColor } from "./palette"
 import { computeScale, scaleTicks, type Scale } from "./scale"
 import { appendMarker } from "./series"
@@ -42,6 +47,11 @@ const MAX_LEVELS = 16
 const MAX_TRAILING_POINTS = 4096
 // Categories a waterfall, funnel, column chart or box-and-whisker chart draws: one bar, label and connector each.
 const MAX_DRAWN_CATEGORIES = 4096
+// Branches a treemap's or sunburst's legend lists.
+const MAX_LEGEND_BRANCHES = 64
+// The share of the height a legend above or below the plot takes at most: with many branches the plot keeps the rest,
+// and the entries past the legend's box are left out.
+const LEGEND_SHARE = 0.5
 
 const DRAWN: ReadonlySet<string> = new Set(["waterfall", "funnel", "clusteredColumn", "paretoLine", "boxWhisker", "treemap", "sunburst"])
 
@@ -155,6 +165,9 @@ function readDimension(reader: DrawingReader, data: number, budget: PointBudget)
 					labels[index] = numeric && text.trim() !== "" && Number.isFinite(value) ? formatNumber(value, code, false) : text
 				})
 
+				// A cell without a point is blank.
+				for (let k = 0; k < n; k++) labels[k] ??= ""
+
 				count = Math.max(count, n)
 				levels.push(labels)
 			}
@@ -256,11 +269,17 @@ function readAxes(builder: ChartBuilder, plotArea: number, base: TextDefaults): 
 	})
 }
 
-// The fill of a point: its own cx:dataPt spPr, else its series', else `color`.
-function fillOf(builder: ChartBuilder, point: number, series: number, color: number): number {
-	const own = point < 0 ? -1 : builder.fill(point, undefined)
+// The paint of a point: the fill of its own cx:dataPt spPr (none for a:noFill), else `inherited`.
+function pointFill(builder: ChartBuilder, point: number, inherited: number): number {
+	if (point < 0) return inherited
 
-	return own >= 0 ? own : builder.fill(series, color)
+	const own = builder.fill(point, undefined)
+
+	if (own >= 0) return own
+
+	const child = fillChild(builder.reader, point)
+
+	return child >= 0 && builder.reader.local(child) === "noFill" ? -1 : inherited
 }
 
 function lineOf(builder: ChartBuilder, point: number, series: number, fallback: LineDefault | undefined): number {
@@ -497,6 +516,8 @@ export function squarify(sizes: readonly number[], box: Rect): Rect[] {
 
 interface TreeNode {
 	readonly name: string
+	// Its position among its parent's children in the data.
+	readonly order: number
 	value: number
 	// The point a leaf was read from (its cx:dataPt), else -1.
 	point: number
@@ -504,34 +525,51 @@ interface TreeNode {
 	readonly byName: Map<string, TreeNode>
 }
 
-function node(name: string): TreeNode {
-	return { name, value: 0, point: -1, children: [], byName: new Map() }
+interface Hierarchy {
+	readonly root: TreeNode
+	readonly depth: number
+	// The outermost nodes, in data order.
+	readonly branches: readonly TreeNode[]
+}
+
+function node(name: string, order: number = 0): TreeNode {
+	return { name, order, value: 0, point: -1, children: [], byName: new Map() }
 }
 
 // The category hierarchy of a treemap or sunburst: points with positive values, merged by their path from the
-// outermost level, children sorted largest first.
-function hierarchy(data: Dimension): { root: TreeNode; depth: number } {
+// outermost level, children sorted largest first. A blank level outside a point's innermost name takes the name of the
+// rows above, as Office reads a table that writes each parent on the first row of its group.
+function hierarchy(data: Dimension): Hierarchy {
 	const root = node("")
+	// The last name of each level, blank once a level outside it is named.
+	const names = data.levels.map(() => "")
 	let depth = 0
 	let leaves = 0
 
 	for (let k = 0; k < data.count && leaves < MAX_CELLS; k++) {
 		const value = data.values[k] ?? Number.NaN
+		const innermost = data.levels.findIndex(labels => (labels[k] ?? "") !== "")
+
+		for (let l = data.levels.length - 1; l >= 0; l--) {
+			const name = data.levels[l]?.[k] ?? ""
+
+			if (name !== "") names.fill("", 0, l)[l] = name
+		}
 
 		if (!(value > 0)) continue
 
 		let current = root
 		let level = 0
 
-		for (let l = data.levels.length - 1; l >= 0; l--) {
-			const name = data.levels[l]?.[k] ?? ""
+		for (let l = data.levels.length - 1; innermost >= 0 && l >= innermost; l--) {
+			const name = names[l] ?? ""
 
 			if (name === "") continue
 
 			let next = current.byName.get(name)
 
 			if (next === undefined) {
-				next = node(name)
+				next = node(name, current.children.length)
 				current.byName.set(name, next)
 				current.children.push(next)
 			}
@@ -542,7 +580,7 @@ function hierarchy(data: Dimension): { root: TreeNode; depth: number } {
 		}
 
 		if (current === root) {
-			const leaf = node(String(k + 1))
+			const leaf = node(String(k + 1), root.children.length)
 
 			leaf.value = value
 			root.children.push(leaf)
@@ -562,9 +600,11 @@ function hierarchy(data: Dimension): { root: TreeNode; depth: number } {
 		for (const child of parent.children) sort(child)
 	}
 
+	const branches = root.children.slice()
+
 	sort(root)
 
-	return { root, depth }
+	return { root, depth, branches }
 }
 
 // Drawing -------------------------------------------------------------------------------------------------------------
@@ -607,12 +647,41 @@ function pointLabel(labels: Labels, category: string, value: number, format: str
 interface Cartesian {
 	readonly inner: Rect
 	readonly scale: Scale
+	// Where a value falls, at the plot's edge when beyond the scale.
 	readonly y: (value: number) => number
+	// Whether everything from value `a` to `b` lies beyond the same end of the scale.
+	readonly outside: (a: number, b: number) => boolean
 	readonly band: number
 }
 
 function axisFor(axes: readonly Axis[], category: boolean, skip: number = 0): Axis | undefined {
 	return axes.filter(axis => axis.category === category)[skip]
+}
+
+// Sine and cosine of the angle crowded category labels are turned by.
+const TURN = Math.SQRT1_2
+// The most of the plot area's height category labels take (one line, whatever its height), and of its width the first
+// turned ones reach out to.
+const LABEL_HEIGHT = 0.45
+const TURNED_WIDTH = 0.3
+// Pixels between the plot and its category labels, and around a turned label's text.
+const LABEL_GAP = 2
+const LABEL_PAD = 4
+
+function widthOf(text: string, props: TextDefaults): number {
+	return textWidth(text, props.size, props.font, props.bold)
+}
+
+// `label` cut to `width` px, ending in an ellipsis; nothing when not even one character fits.
+function shortened(label: string, props: TextDefaults, width: number): string {
+	if (widthOf(label, props) <= width + 1e-6) return label
+
+	// No character is narrower than a fifth of an em.
+	const characters = [...label.slice(0, Math.max(0, Math.floor((width * 5) / (props.size * PX_PER_PT))))]
+
+	while (characters.length > 0 && widthOf(`${characters.join("")}…`, props) > width) characters.pop()
+
+	return characters.length === 0 ? "" : `${characters.join("")}…`
 }
 
 // A vertical value axis over category bands: gridlines, value labels at the left (and a percent axis at the right),
@@ -644,28 +713,63 @@ function cartesian(
 		maxIntervals: Math.max(2, Math.min(10, Math.floor(area.h / (lineHeight * 2)))),
 		percent: false
 	})
+	// computeScale rounds each bound to a hundredth of a step.
+	const slack = Math.min(scale.major, scale.max - scale.min) * 0.01
+	const outside = (a: number, b: number): boolean => Math.max(a, b) < scale.min - slack || Math.min(a, b) > scale.max + slack
 	const ticks = scaleTicks(scale)
 	const valueFormat = valueAxis?.format ?? format
 	const tickText = ticks.map(tick => formatNumber(tick, valueFormat, false))
+	const count = Math.max(1, categories.length)
+	const tall = estimateHeight(categoryText.size)
 	let left = 0
 
 	if (showValues) for (const text of tickText) left = Math.max(left, estimateWidth(text, valueText.size) + 6)
 
 	const right = showPercent ? estimateWidth("100%", (percentAxis?.text ?? axisText).size) + 6 : lineHeight / 2
-	const count = Math.max(1, categories.length)
-	const bandGuess = Math.max(1, (area.w - left - right) / count)
-	let lines = 1
+	// The most the typeface sets any name wider than proportionalWidth, by which names are fitted and wrapped.
+	let wider = 0
 
-	for (const name of categories) if (estimateWidth(name, categoryText.size) > bandGuess) lines = 2
+	if (showCategories) {
+		for (const name of categories) {
+			const plain = proportionalWidth(name, categoryText.size)
 
-	const bottom = showCategories ? estimateHeight(categoryText.size, lines) + 4 : 0
+			if (plain > 0) wider = Math.max(wider, widthOf(name, categoryText) / plain)
+		}
+	}
+
+	const fit = showCategories
+		? fitCategoryLabels(categories, categoryText.size, (Math.max(1, (area.w - left - right) / count) * 0.95) / (wider || 1))
+		: { wrap: 0, rotation: 0, lines: 1 }
+	// A turned name takes one line, whatever line breaks its cell holds.
+	const names = fit.rotation === 0 ? categories : categories.map(name => name.replaceAll("\n", " "))
+	let bottom = showCategories ? Math.max(tall, Math.min(area.h * LABEL_HEIGHT, tall * fit.lines)) + 4 : 0
+
+	if (fit.rotation !== 0) {
+		const span = area.w - right
+		let widest = 0
+		let indent = left
+
+		names.forEach((name, index) => {
+			const width = (widthOf(name, categoryText) + LABEL_PAD + tall / 2) * TURN
+			const along = (index + 0.5) / count
+
+			widest = Math.max(widest, width)
+			// The room at the left with which the label, ending at its band's centre, starts at the area's edge.
+			indent = Math.max(indent, (width - span * along) / (1 - along))
+		})
+
+		left = Math.max(left, Math.min(area.w * TURNED_WIDTH, indent))
+		bottom = Math.min(area.h * LABEL_HEIGHT, LABEL_GAP + widest + (tall / 2) * TURN)
+	}
+
 	const inner: Rect = {
 		x: area.x + left,
 		y: area.y + lineHeight / 2,
 		w: Math.max(1, area.w - left - right),
 		h: Math.max(1, area.h - bottom - lineHeight / 2)
 	}
-	const y = (value: number): number => inner.y + inner.h - ((value - scale.min) / (scale.max - scale.min || 1)) * inner.h
+	const y = (value: number): number =>
+		inner.y + inner.h - Math.max(0, Math.min(1, (value - scale.min) / (scale.max - scale.min || 1))) * inner.h
 	const band = inner.w / count
 	const gridColor = mutedText(builder.theme, 0.15)
 
@@ -710,24 +814,59 @@ function cartesian(
 	}
 
 	// The category axis line at zero.
-	const zero = y(Math.max(scale.min, Math.min(scale.max, 0)))
+	const zero = y(0)
 
 	builder.begin()
 	builder.segment(inner.x, zero, inner.x + inner.w, zero)
 	builder.end(-1, builder.plainStroke(mutedText(builder.theme, 0.25), 0.75 * PX_PER_PT), inner, 0, categoryAxis?.node ?? -1)
 
 	if (showCategories) {
-		categories.forEach((name, index) => {
+		const top = inner.y + inner.h + LABEL_GAP
+		const source = categoryAxis?.node ?? -1
+		// Turned labels take their line height over the sine along the axis: those that would overlap are left out.
+		const skip = fit.rotation === 0 ? 1 : Math.max(1, Math.ceil(tall / TURN / Math.max(1e-6, band * 0.95)))
+
+		names.forEach((name, index) => {
+			if (name === "" || index % skip !== 0) return
+
+			if (fit.rotation === 0) {
+				const rows = fit.wrap > 0 ? wrapLabel(name, categoryText.size, fit.wrap) : name.split("\n")
+				const most = Math.max(1, Math.floor((bottom - LABEL_GAP) / tall))
+
+				if (rows.length > most) rows.splice(most - 1, rows.length, `${rows[most - 1] ?? ""}…`)
+
+				builder.label(
+					rows.map(row => plainParagraph(row, categoryText)),
+					{ x: inner.x + index * band, y: top, w: band, h: bottom - LABEL_GAP },
+					labelBody("t"),
+					source
+				)
+
+				return
+			}
+
+			// Laid out level about its own centre and turned, its end at the band's centre.
+			const end = inner.x + (index + 0.5) * band
+			const down = (bottom - LABEL_GAP) / TURN - tall
+			const across = (end - area.x) / TURN - tall / 2
+			const text = shortened(name, categoryText, Math.min(down, across) - LABEL_PAD)
+
+			if (text === "") return
+
+			const length = widthOf(text, categoryText) + LABEL_PAD
+			const cx = end - (length * TURN) / 2
+			const cy = top + ((length + tall) * TURN) / 2
+
 			builder.label(
-				[plainParagraph(name, categoryText)],
-				{ x: inner.x + index * band, y: inner.y + inner.h + 2, w: band, h: bottom - 2 },
-				{ ...labelBody("t"), wrap: lines > 1 },
-				categoryAxis?.node ?? -1
+				[plainParagraph(text, categoryText)],
+				{ x: cx - length / 2, y: cy - tall / 2, w: length, h: tall },
+				labelBody("ctr", fit.rotation),
+				source
 			)
 		})
 	}
 
-	return { inner, scale, y, band }
+	return { inner, scale, y, outside, band }
 }
 
 function barWidth(band: number, axis: Axis | undefined, fallback: number): number {
@@ -788,39 +927,41 @@ function drawWaterfall(frame: Frame, series: Series): void {
 		const top = plot.y(Math.max(start, end))
 		const box: Rect = { x, y: top, w: width, h: Math.max(0.5, plot.y(Math.min(start, end)) - top) }
 		const point = series.points.get(k) ?? -1
-		const fill = point >= 0 && builder.fill(point, undefined) >= 0 ? builder.fill(point, undefined) : (paints[kind] ?? -1)
+		const shown = !plot.outside(start, end)
 
-		builder.begin()
-		builder.rect(box.x, box.y, box.w, box.h)
-		builder.end(fill, point >= 0 ? lineOf(builder, point, series.spPr, undefined) : stroke, box, 0, series.node)
+		if (shown) {
+			builder.begin()
+			builder.rect(box.x, box.y, box.w, box.h)
+			builder.end(
+				pointFill(builder, point, paints[kind] ?? -1),
+				point >= 0 ? lineOf(builder, point, series.spPr, undefined) : stroke,
+				box,
+				0,
+				series.node
+			)
+		}
 
-		if (connectors && k + 1 < count) {
+		if (connectors && k + 1 < count && !plot.outside(end, end)) {
 			builder.begin()
 			builder.segment(x + width, plot.y(end), x + plot.band, plot.y(end))
 			builder.end(-1, connector, box, 0, series.node)
 		}
 
-		if (series.labels !== undefined) {
+		if (shown && series.labels !== undefined) {
 			const v = data.values[k] ?? Number.NaN
 			const text = pointLabel(series.labels, categories[k] ?? "", v, data.format)
 			const height = estimateHeight(series.labels.text.size, text.split("\n").length)
 			const above = end >= start
+			// Kept inside the plot, off the category names, below a bar that ends near its bottom.
+			const y = above ? box.y - height : Math.min(box.y + box.h, plot.inner.y + plot.inner.h - height)
 
-			valueLabel(
-				builder,
-				text,
-				series.labels.text,
-				{ x: x - plot.band / 2, y: above ? box.y - height : box.y + box.h, w: width + plot.band, h: height },
-				above ? "b" : "t"
-			)
+			valueLabel(builder, text, series.labels.text, { x: x - plot.band / 2, y, w: width + plot.band, h: height }, above ? "b" : "t")
 		}
 	}
 
-	frame.legend.push(
-		{ text: "Increase", fill: paints[0] ?? -1, stroke, line: false },
-		{ text: "Decrease", fill: paints[1] ?? -1, stroke, line: false },
-		{ text: "Total", fill: paints[2] ?? -1, stroke, line: false }
-	)
+	waterfallNames(builder.chartText).forEach((text, kind) => {
+		frame.legend.push({ text, fill: paints[kind] ?? -1, stroke, line: false })
+	})
 }
 
 function drawFunnel(frame: Frame, series: Series): void {
@@ -843,7 +984,7 @@ function drawFunnel(frame: Frame, series: Series): void {
 	const inner: Rect = { x: area.x + left, y: area.y, w: Math.max(1, area.w - left), h: area.h }
 	const band = inner.h / Math.max(1, count)
 	const height = barWidth(band, axis, 0.06)
-	const color = seriesColor(builder.theme, 2, series.color, 1)
+	const fill = builder.fill(series.spPr, seriesColor(builder.theme, 2, series.color, 1))
 	const stroke = builder.line(series.spPr, undefined)
 	const middle = inner.x + inner.w / 2
 
@@ -855,7 +996,7 @@ function drawFunnel(frame: Frame, series: Series): void {
 
 		builder.begin()
 		builder.rect(box.x, box.y, box.w, box.h)
-		builder.end(fillOf(builder, point, series.spPr, color), stroke, box, 0, series.node)
+		builder.end(pointFill(builder, point, fill), stroke, box, 0, series.node)
 
 		if (showCategories) {
 			builder.label(
@@ -877,7 +1018,7 @@ function drawFunnel(frame: Frame, series: Series): void {
 		}
 	}
 
-	frame.legend.push({ text: series.name, fill: builder.fill(series.spPr, color), stroke, line: false })
+	frame.legend.push({ text: series.name, fill, stroke, line: false })
 }
 
 function readBinning(reader: DrawingReader, layoutPr: number): Binning | undefined {
@@ -962,15 +1103,14 @@ function drawColumns(frame: Frame, series: Series, pareto: Series | undefined): 
 		pareto === undefined ? undefined : (percentAxis ?? { ...PERCENT_AXIS, text: frame.axisText })
 	)
 	const width = barWidth(plot.band, axisFor(frame.axes, true), binning === undefined ? 0.5 : 0)
-	const color = seriesColor(builder.theme, 2, series.color, 1)
-	const fill = builder.fill(series.spPr, color)
+	const fill = builder.fill(series.spPr, seriesColor(builder.theme, 2, series.color, 1))
 	const stroke = builder.line(
 		series.spPr,
 		binning === undefined ? undefined : { color: backgroundColor(builder.theme), width: 0.75 * PX_PER_PT, round: false }
 	)
 
 	bins.forEach((bin, k) => {
-		if (!Number.isFinite(bin.count)) return
+		if (!Number.isFinite(bin.count) || plot.outside(0, bin.count)) return
 
 		const x = plot.inner.x + k * plot.band + (plot.band - width) / 2
 		const top = plot.y(Math.max(0, bin.count))
@@ -979,7 +1119,7 @@ function drawColumns(frame: Frame, series: Series, pareto: Series | undefined): 
 
 		builder.begin()
 		builder.rect(box.x, box.y, box.w, box.h)
-		builder.end(point >= 0 ? fillOf(builder, point, series.spPr, color) : fill, stroke, box, 0, series.node)
+		builder.end(pointFill(builder, point, fill), stroke, box, 0, series.node)
 
 		if (series.labels !== undefined) {
 			const text = pointLabel({ ...series.labels, category: false }, "", bin.count, format)
@@ -1011,6 +1151,34 @@ function drawColumns(frame: Frame, series: Series, pareto: Series | undefined): 
 
 	builder.end(-1, line, plot.inner, 0, pareto.node)
 	frame.legend.push({ text: pareto.name, fill: -1, stroke: line, line: true })
+}
+
+// The line through `points`, cut where it leaves the scale.
+function appendWithinScale(builder: ChartBuilder, plot: Cartesian, points: readonly { x: number; value: number }[]): void {
+	const { min, max } = plot.scale
+	let drawing = false
+
+	for (let k = 1; k < points.length; k++) {
+		const a = points[k - 1]
+		const b = points[k]
+
+		if (a === undefined || b === undefined || plot.outside(a.value, b.value)) {
+			drawing = false
+
+			continue
+		}
+
+		const rise = b.value - a.value
+		const low = rise === 0 ? 0 : (min - a.value) / rise
+		const high = rise === 0 ? 1 : (max - a.value) / rise
+		const from = Math.max(0, Math.min(1, low, high))
+		const to = Math.max(from, Math.min(1, Math.max(low, high)))
+
+		if (!drawing || from > 0) builder.list.moveTo(a.x + from * (b.x - a.x), plot.y(a.value + from * rise))
+
+		builder.list.lineTo(a.x + to * (b.x - a.x), plot.y(a.value + to * rise))
+		drawing = to === 1
+	}
 }
 
 function drawBoxes(frame: Frame, all: readonly Series[]): void {
@@ -1076,7 +1244,7 @@ function drawBoxes(frame: Frame, all: readonly Series[]): void {
 		const fill = builder.fill(series.spPr, color)
 		const stroke = builder.line(series.spPr, { color: mutedText(builder.theme, 0.65), width: 0.75 * PX_PER_PT, round: false })
 		const outlier = builder.line(series.spPr, { color, width: 0.75 * PX_PER_PT, round: false })
-		const means: { x: number; y: number }[] = []
+		const means: { x: number; value: number }[] = []
 
 		stats[s]?.forEach((box, g) => {
 			if (box === undefined) return
@@ -1089,19 +1257,25 @@ function drawBoxes(frame: Frame, all: readonly Series[]): void {
 			builder.begin()
 			builder.segment(center, plot.y(box.high), center, top)
 			builder.segment(center, plot.y(box.q1), center, plot.y(box.low))
-			builder.segment(center - boxWidth / 4, plot.y(box.high), center + boxWidth / 4, plot.y(box.high))
-			builder.segment(center - boxWidth / 4, plot.y(box.low), center + boxWidth / 4, plot.y(box.low))
+
+			for (const end of [box.high, box.low])
+				if (!plot.outside(end, end)) builder.segment(center - boxWidth / 4, plot.y(end), center + boxWidth / 4, plot.y(end))
+
 			builder.end(-1, whisker, rect, 0, series.node)
 
-			builder.begin()
-			builder.rect(rect.x, rect.y, rect.w, rect.h)
-			builder.end(fill, stroke, rect, 0, series.node)
+			if (!plot.outside(box.q1, box.q3)) {
+				builder.begin()
+				builder.rect(rect.x, rect.y, rect.w, rect.h)
+				builder.end(fill, stroke, rect, 0, series.node)
+			}
 
-			builder.begin()
-			builder.segment(x, plot.y(box.median), x + boxWidth, plot.y(box.median))
-			builder.end(-1, stroke, rect, 0, series.node)
+			if (!plot.outside(box.median, box.median)) {
+				builder.begin()
+				builder.segment(x, plot.y(box.median), x + boxWidth, plot.y(box.median))
+				builder.end(-1, stroke, rect, 0, series.node)
+			}
 
-			if (showMean) {
+			if (showMean && !plot.outside(box.mean, box.mean)) {
 				builder.begin()
 				appendMarker(builder, "x", center, plot.y(box.mean), Math.min(4, boxWidth / 4))
 				builder.end(-1, marker, rect, 0, series.node)
@@ -1110,17 +1284,18 @@ function drawBoxes(frame: Frame, all: readonly Series[]): void {
 			if (showOutliers && box.outliers.length > 0) {
 				builder.begin()
 
-				for (const v of box.outliers) appendMarker(builder, "circle", center, plot.y(v), Math.min(3, boxWidth / 4))
+				for (const v of box.outliers)
+					if (!plot.outside(v, v)) appendMarker(builder, "circle", center, plot.y(v), Math.min(3, boxWidth / 4))
 
 				builder.end(-1, outlier, rect, 0, series.node)
 			}
 
-			means.push({ x: center, y: plot.y(box.mean) })
+			means.push({ x: center, value: box.mean })
 		})
 
 		if (showMeanLine && means.length > 1) {
 			builder.begin()
-			means.forEach((point, k) => (k === 0 ? builder.list.moveTo(point.x, point.y) : builder.list.lineTo(point.x, point.y)))
+			appendWithinScale(builder, plot, means)
 			builder.end(-1, outlier, plot.inner, 0, series.node)
 		}
 
@@ -1132,40 +1307,51 @@ function hierarchyText(series: Series, base: TextDefaults): TextDefaults {
 	return series.labels?.text ?? base
 }
 
-function drawTreemap(frame: Frame, series: Series): void {
+// Legend entries of a treemap's or sunburst's outermost branches, in data order.
+function pushBranchLegend(frame: Frame, series: Series, branches: readonly TreeNode[]): void {
+	const { builder } = frame
+
+	for (const branch of branches.slice(0, MAX_LEGEND_BRANCHES))
+		frame.legend.push({
+			text: branch.name,
+			fill: builder.fill(series.spPr, seriesColor(builder.theme, 2, branch.order, branches.length)),
+			stroke: -1,
+			line: false
+		})
+}
+
+function drawTreemap(frame: Frame, series: Series, { root, branches }: Hierarchy): void {
 	const { builder, area } = frame
 	const reader = builder.reader
-	const { root } = hierarchy(series.data)
 	const parentLayout = reader.attr(reader.child(series.layoutPr, D.Cx, "parentLabelLayout"), "val") ?? "overlapping"
 	const theme = builder.theme
 	const border = builder.plainStroke(backgroundColor(theme), 1)
 	const labels = series.labels
 	const leafText = { ...hierarchyText(series, frame.axisText), color: backgroundColor(theme) }
 	const parentText = { ...leafText, size: leafText.size * 1.4 }
-	const tops = root.children.length
+	const tops = branches.length
 	let cells = 0
 
-	const place = (parent: TreeNode, box: Rect, fill: number, depth: number): void => {
+	// `name` is the box of the branch name drawn over the cells, if any.
+	const place = (parent: TreeNode, box: Rect, fill: number, depth: number, name: Rect | undefined): void => {
 		if (cells++ > MAX_CELLS || box.w < 0.5 || box.h < 0.5) return
 
 		if (parent.children.length === 0) {
 			const point = parent.point < 0 ? -1 : (series.points.get(parent.point) ?? -1)
-			const own = point >= 0 ? builder.fill(point, undefined) : -1
 
 			builder.begin()
 			builder.rect(box.x, box.y, box.w, box.h)
-			builder.end(own >= 0 ? own : fill, border, box, 0, series.node)
+			builder.end(pointFill(builder, point, fill), border, box, 0, series.node)
 
 			if (labels !== undefined) {
 				const text = pointLabel(labels, parent.name, parent.value, series.data.format)
 				const height = estimateHeight(leafText.size, text.split("\n").length)
+				const x = box.x + 3
+				const y = box.y + box.h - height - 3
+				const covered = name !== undefined && x < name.x + name.w && y < name.y + name.h
 
-				if (text !== "" && box.w > 12 && box.h > height + 4)
-					builder.label(
-						[plainParagraph(text, leafText, "l")],
-						{ x: box.x + 3, y: box.y + 3, w: box.w - 6, h: height },
-						labelBody("t")
-					)
+				if (text !== "" && box.w > 12 && box.h > height + 4 && !covered)
+					builder.label([plainParagraph(text, leafText, "l")], { x, y, w: box.w - 6, h: height }, labelBody("b"))
 			}
 
 			return
@@ -1196,38 +1382,34 @@ function drawTreemap(frame: Frame, series: Series): void {
 
 			if (rect === undefined) return
 
-			const childFill = depth === 0 ? builder.fill(series.spPr, seriesColor(theme, 2, index, tops)) : fill
+			if (depth > 0) {
+				place(child, rect, fill, depth + 1, name)
 
-			place(child, rect, childFill, depth + 1)
-
-			if (depth === 0 && child.children.length > 0 && parentLayout === "overlapping" && rect.w > 12 && rect.h > header) {
-				builder.label(
-					[plainParagraph(child.name, parentText, "l")],
-					{ x: rect.x + 3, y: rect.y + 2, w: rect.w - 6, h: header - 4 },
-					labelBody("t")
-				)
+				return
 			}
+
+			const named = child.children.length > 0 && parentLayout === "overlapping" && rect.w > 12 && rect.h > header
+			const label: Rect = { x: rect.x + 3, y: rect.y + 2, w: rect.w - 6, h: header - 4 }
+
+			place(
+				child,
+				rect,
+				builder.fill(series.spPr, seriesColor(theme, 2, child.order, tops)),
+				1,
+				named ? { ...label, w: estimateWidth(child.name, parentText.size) } : undefined
+			)
+
+			if (named) builder.label([plainParagraph(child.name, parentText, "l")], label, labelBody("t"))
 		})
 	}
 
-	place(root, area, builder.fill(series.spPr, seriesColor(theme, 2, 0, 1)), 0)
+	place(root, area, builder.fill(series.spPr, seriesColor(theme, 2, 0, 1)), 0, undefined)
 
-	for (let k = 0; k < Math.min(tops, 64); k++) {
-		const child = root.children[k]
-
-		if (child !== undefined)
-			frame.legend.push({
-				text: child.name,
-				fill: builder.fill(series.spPr, seriesColor(theme, 2, k, tops)),
-				stroke: -1,
-				line: false
-			})
-	}
+	pushBranchLegend(frame, series, branches)
 }
 
-function drawSunburst(frame: Frame, series: Series): void {
+function drawSunburst(frame: Frame, series: Series, { root, depth, branches }: Hierarchy): void {
 	const { builder, area } = frame
-	const { root, depth } = hierarchy(series.data)
 	const theme = builder.theme
 
 	if (!(root.value > 0) || depth === 0) return
@@ -1241,22 +1423,21 @@ function drawSunburst(frame: Frame, series: Series): void {
 	const labels = series.labels
 	const text = { ...hierarchyText(series, frame.axisText), color: backgroundColor(theme) }
 	const lineHeight = estimateHeight(text.size)
-	const tops = root.children.length
+	const tops = branches.length
 	let cells = 0
 
 	const place = (parent: TreeNode, a0: number, a1: number, level: number, fill: number): void => {
 		let start = a0
 
-		parent.children.forEach((child, index) => {
+		parent.children.forEach(child => {
 			if (cells++ > MAX_CELLS) return
 
 			const sweep = ((a1 - a0) * child.value) / (parent.value || 1)
 			const end = start + sweep
 			const inner = hole + ring * level
 			const outer = inner + ring
-			const color = level === 0 ? builder.fill(series.spPr, seriesColor(theme, 2, index, tops)) : fill
+			const color = level === 0 ? builder.fill(series.spPr, seriesColor(theme, 2, child.order, tops)) : fill
 			const point = child.children.length === 0 && child.point >= 0 ? (series.points.get(child.point) ?? -1) : -1
-			const own = point >= 0 ? builder.fill(point, undefined) : -1
 			const box: Rect = { x: cx - outer, y: cy - outer, w: outer * 2, h: outer * 2 }
 			const list = builder.list
 
@@ -1273,7 +1454,7 @@ function drawSunburst(frame: Frame, series: Series): void {
 				}
 
 				list.close()
-				builder.end(own >= 0 ? own : color, border, box, 0, series.node)
+				builder.end(pointFill(builder, point, color), border, box, 0, series.node)
 
 				if (labels !== undefined) {
 					const label = pointLabel(labels, child.name, child.value, series.data.format)
@@ -1304,17 +1485,7 @@ function drawSunburst(frame: Frame, series: Series): void {
 
 	place(root, -Math.PI / 2, (Math.PI * 3) / 2, 0, -1)
 
-	for (let k = 0; k < Math.min(tops, 64); k++) {
-		const child = root.children[k]
-
-		if (child !== undefined)
-			frame.legend.push({
-				text: child.name,
-				fill: builder.fill(series.spPr, seriesColor(theme, 2, k, tops)),
-				stroke: -1,
-				line: false
-			})
-	}
+	pushBranchLegend(frame, series, branches)
 }
 
 // Title and legend ----------------------------------------------------------------------------------------------------
@@ -1324,81 +1495,11 @@ function titleParagraphs(builder: ChartBuilder, title: number, defaults: TextDef
 	const tx = reader.child(title, D.Cx, "tx")
 	const rich = reader.child(tx, D.Cx, "rich")
 
-	if (rich >= 0) return readTextBody(reader, builder.theme, rich, defaults).paragraphs
+	if (rich >= 0) return centredParagraphs(reader, rich, readTextBody(reader, builder.theme, rich, defaults).paragraphs)
 
 	const text = textOf(reader, tx)
 
 	return [plainParagraph(tx < 0 ? builder.chartText.chartTitle : text, defaults)]
-}
-
-function drawLegend(
-	builder: ChartBuilder,
-	node: number,
-	entries: readonly Legend[],
-	text: TextDefaults,
-	box: Rect,
-	horizontal: boolean
-): void {
-	const key = text.size * PX_PER_PT * 0.75
-	const row = Math.max(estimateHeight(text.size), key) + 2
-	let x = box.x + 4
-	let y = box.y + 4
-
-	for (const entry of entries) {
-		const keyWidth = entry.line ? key * 2.5 : key
-		const textWidth = estimateWidth(entry.text, text.size) + 4
-
-		if (horizontal && x > box.x + 4 && x + keyWidth + 4 + textWidth > box.x + box.w) {
-			x = box.x + 4
-			y += row
-		}
-
-		const middle = y + row / 2
-		const keyBox: Rect = { x, y: middle - key / 2, w: keyWidth, h: key }
-
-		builder.begin()
-
-		if (entry.line) builder.segment(x, middle, x + keyWidth, middle)
-		else builder.rect(x, middle - key / 2, key, key)
-
-		builder.end(entry.fill, entry.stroke, keyBox, 0, node)
-		builder.label([plainParagraph(entry.text, text, "l")], { x: x + keyWidth + 4, y, w: textWidth, h: row }, labelBody("ctr"), node)
-
-		if (horizontal) x += keyWidth + 4 + textWidth + 10
-		else y += row
-	}
-}
-
-function legendSize(entries: readonly Legend[], text: TextDefaults, room: Rect, horizontal: boolean): { w: number; h: number } {
-	const key = text.size * PX_PER_PT * 0.75
-	const row = Math.max(estimateHeight(text.size), key) + 2
-	const width = (entry: Legend): number => (entry.line ? key * 2.5 : key) + 4 + estimateWidth(entry.text, text.size) + 4
-
-	if (!horizontal) {
-		let widest = 0
-
-		for (const entry of entries) widest = Math.max(widest, width(entry))
-
-		return { w: Math.min(room.w * 0.5, widest + 8), h: Math.min(room.h, entries.length * row + 8) }
-	}
-
-	let rows = 1
-	let line = 0
-	let widest = 0
-
-	for (const entry of entries) {
-		const w = width(entry) + 10
-
-		if (line > 0 && line + w > room.w - 8) {
-			rows++
-			widest = Math.max(widest, line)
-			line = 0
-		}
-
-		line += w
-	}
-
-	return { w: Math.min(room.w, Math.max(widest, line) + 8), h: Math.min(room.h * 0.5, rows * row + 8) }
 }
 
 function drawn(layout: string): boolean {
@@ -1478,6 +1579,11 @@ export function drawChartex(
 			color: Math.max(0, Math.floor(reader.number(node, "formatIdx", position)))
 		}
 	})
+	const first = series.find(entry => entry.node === primary) ?? series[0]
+
+	if (first === undefined) return { supported: false, plots, unsupported: ["empty"] }
+
+	const tree = hierarchical ? hierarchy(first.data) : undefined
 	// Chart area.
 	const spPr = reader.child(root, D.Cx, "spPr")
 	const frameBox: Rect = { x: 0, y: 0, w: W, h: H }
@@ -1499,11 +1605,11 @@ export function drawChartex(
 	if (titleNode >= 0) {
 		const defaults = builder.textProps(reader.child(titleNode, D.Cx, "txPr"), { ...builder.text, size: 14, color: axisText.color })
 		const paragraphs = titleParagraphs(builder, titleNode, defaults)
-		const height = estimateHeight(defaults.size, Math.max(1, paragraphs.length))
+		const { height, body } = fitTitle(paragraphs, defaults.size, 0, content.w, content.h / 2)
 		const bottom = reader.attr(titleNode, "pos") === "b"
 		const box: Rect = { x: content.x, y: bottom ? content.y + content.h - height : content.y, w: content.w, h: height }
 
-		builder.label(paragraphs, box, labelBody("ctr"), titleNode)
+		builder.label(paragraphs, box, body, titleNode)
 
 		if (!reader.bool(titleNode, "overlay", false))
 			content = {
@@ -1520,7 +1626,16 @@ export function drawChartex(
 	const horizontal = side !== "l" && side !== "r"
 	const legendOverlay = reader.bool(legendNode, "overlay", false)
 	// The legend's room is reserved before the plot is laid out; its entries come from the drawing.
-	const reserve = legendNode < 0 ? { w: 0, h: 0 } : legendSize(legendGuess(series, layout), legendText, content, horizontal)
+	const reserve =
+		legendNode < 0
+			? { w: 0, h: 0 }
+			: legendSize(
+					legendGuess(series, layout, tree?.branches ?? [], builder.chartText),
+					legendText,
+					content,
+					horizontal,
+					LEGEND_SHARE
+				)
 	let area = content
 
 	if (legendNode >= 0 && !legendOverlay) {
@@ -1531,10 +1646,7 @@ export function drawChartex(
 	}
 
 	const frame: Frame = { builder, series, axes: readAxes(builder, plotArea, axisText), area, legend: [], axisText }
-	const first = series.find(entry => entry.node === primary) ?? series[0]
 	const unsupported: string[] = []
-
-	if (first === undefined) return { supported: false, plots, unsupported: ["empty"] }
 
 	switch (layout) {
 		case "waterfall":
@@ -1544,7 +1656,8 @@ export function drawChartex(
 			drawFunnel(frame, first)
 			break
 		case "clusteredColumn": {
-			const index = series.indexOf(first)
+			// ownerIdx counts every cx:series, hidden ones too.
+			const index = nodes.indexOf(first.node)
 			const pareto = series.find(entry => entry.layout === "paretoLine" && (entry.owner === index || entry.owner < 0))
 
 			drawColumns(frame, first, pareto)
@@ -1557,10 +1670,10 @@ export function drawChartex(
 			)
 			break
 		case "treemap":
-			drawTreemap(frame, first)
+			if (tree !== undefined) drawTreemap(frame, first, tree)
 			break
 		case "sunburst":
-			drawSunburst(frame, first)
+			if (tree !== undefined) drawSunburst(frame, first, tree)
 			break
 	}
 
@@ -1573,7 +1686,7 @@ export function drawChartex(
 	}
 
 	if (legendNode >= 0 && frame.legend.length > 0) {
-		const size = legendSize(frame.legend, legendText, content, horizontal)
+		const size = legendSize(frame.legend, legendText, content, horizontal, LEGEND_SHARE)
 		const box: Rect =
 			side === "b"
 				? { x: content.x + (content.w - size.w) / 2, y: content.y + content.h - size.h, ...size }
@@ -1590,20 +1703,12 @@ export function drawChartex(
 }
 
 // The entries a legend will hold, for reserving its room before the plot is drawn.
-function legendGuess(series: readonly Series[], layout: string): Legend[] {
+function legendGuess(series: readonly Series[], layout: string, branches: readonly TreeNode[], chartText: ChartText): Legend[] {
 	const entry = (text: string): Legend => ({ text, fill: -1, stroke: -1, line: false })
 
-	if (layout === "waterfall") return [entry("Increase"), entry("Decrease"), entry("Total")]
+	if (layout === "waterfall") return waterfallNames(chartText).map(entry)
 
-	if (layout === "treemap" || layout === "sunburst") {
-		const data = series[0]?.data
-		const names = new Set<string>()
-		const outer = data?.levels[(data.levels.length || 1) - 1] ?? []
-
-		for (const name of outer) if (name !== "" && names.size < 64) names.add(name)
-
-		return [...names].map(entry)
-	}
+	if (layout === "treemap" || layout === "sunburst") return branches.slice(0, MAX_LEGEND_BRANCHES).map(branch => entry(branch.name))
 
 	return series
 		.filter(item => layout === "boxWhisker" || item.layout !== "boxWhisker" || item === series[0])

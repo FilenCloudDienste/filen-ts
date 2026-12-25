@@ -74,6 +74,82 @@ function texts(list: DrawingList): string[] {
 	return out
 }
 
+interface Label extends Box {
+	readonly text: string
+	readonly rotation: number
+	readonly anchor: string
+	readonly lines: number
+}
+
+// The text bodies drawn, with their boxes.
+function labels(list: DrawingList): Label[] {
+	const out: Label[] = []
+
+	for (let item = 0; item < list.itemCount; item++) {
+		if (list.kind(item) !== ItemKind.TEXT) continue
+
+		const text = list.texts[list.itemInt(item, ItemInt.REF)] as DrawingText
+
+		if (text.kind !== "body") continue
+
+		out.push({
+			text: text.paragraphs.map(p => p.runs.map(r => r.text).join("")).join(" "),
+			rotation: text.body.rotation,
+			anchor: text.body.anchor,
+			lines: text.paragraphs.length,
+			x: list.itemFloat(item, ItemFloat.X),
+			y: list.itemFloat(item, ItemFloat.Y),
+			w: list.itemFloat(item, ItemFloat.WIDTH),
+			h: list.itemFloat(item, ItemFloat.HEIGHT)
+		})
+	}
+
+	return out
+}
+
+// The extent of a label's box as turned about its centre.
+function turned(label: Label): Box {
+	const angle = (label.rotation * Math.PI) / 180
+	const w = Math.abs(Math.cos(angle)) * label.w + Math.abs(Math.sin(angle)) * label.h
+	const h = Math.abs(Math.sin(angle)) * label.w + Math.abs(Math.cos(angle)) * label.h
+
+	return { x: label.x + (label.w - w) / 2, y: label.y + (label.h - h) / 2, w, h }
+}
+
+// The smallest and largest y of every path point after the chart area's.
+function pathRange(list: DrawingList): { top: number; bottom: number } {
+	let top = Infinity
+	let bottom = -Infinity
+
+	for (let k = list.itemInt(1, ItemInt.FIRST_COORD) + 1; k < list.coordCount; k += 2) {
+		top = Math.min(top, list.coords[k] ?? 0)
+		bottom = Math.max(bottom, list.coords[k] ?? 0)
+	}
+
+	return { top, bottom }
+}
+
+// The smallest and largest y of one path's points.
+function pathExtent(list: DrawingList, item: number): { top: number; bottom: number } {
+	const first = list.itemInt(item, ItemInt.FIRST_COORD)
+	const next = item + 1 < list.itemCount ? list.itemInt(item + 1, ItemInt.FIRST_COORD) : list.coordCount
+	const ys = Array.from({ length: (next - first) >> 1 }, (_, k) => list.coords[first + k * 2 + 1] ?? 0)
+
+	return { top: Math.min(...ys), bottom: Math.max(...ys) }
+}
+
+function lastPath(list: DrawingList): number {
+	let item = list.itemCount - 1
+
+	while (list.kind(item) !== ItemKind.PATH) item--
+
+	return item
+}
+
+function overlap(a: Box, b: Box): boolean {
+	return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
 interface Box {
 	readonly x: number
 	readonly y: number
@@ -355,6 +431,481 @@ describe("chartex charts", () => {
 			plots: ["regionMap"],
 			unsupported: ["chartex:regionMap"]
 		})
+	})
+
+	const LEGEND = '<cx:legend pos="t" align="ctr" overlay="0"/>'
+	const NAMES = '<cx:dataLabels pos="inEnd"><cx:visibility categoryName="1"/></cx:dataLabels>'
+
+	// Only the legend's names are drawn.
+	const UNNAMED = '<cx:layoutPr><cx:parentLabelLayout val="none"/></cx:layoutPr>'
+
+	it.each(["treemap", "sunburst"])("draws a %s with a legend when an outer category cell is blank", layout => {
+		const chartData = data(
+			0,
+			[
+				["a1", "a2", "b1"],
+				["", "", "B"]
+			],
+			[1, 2, 3],
+			"size"
+		)
+		const result = convert(chartData, seriesXml(layout, 0, "Sizes", UNNAMED), LEGEND, "")
+
+		expect(result.supported).toBe(true)
+		expect(texts(result.list)).toEqual(["a1", "a2", "B"])
+	})
+
+	it.each(["waterfall", "funnel", "clusteredColumn"])("leaves a blank %s category blank, numbering those without any names", layout => {
+		const blank = texts(convert(data(0, [["A", "", "C"]], [70, 80, 90]), seriesXml(layout, 0, "S"), "", AXES).list)
+		const unnamed = texts(convert(data(0, [["", "", ""]], [70, 80, 90]), seriesXml(layout, 0, "S"), "", AXES).list)
+
+		expect(blank).toEqual(expect.arrayContaining(["A", "C"]))
+		expect(blank).not.toContain("2")
+		expect(unnamed).toEqual(expect.arrayContaining(["1", "2", "3"]))
+	})
+
+	it.each(["treemap", "sunburst"])("reads a blank parent of a %s as the one above it", layout => {
+		// Microsoft's sunburst example: each quarter and month is written on its first row only.
+		const weeks = ["", "Week 1", "Week 2", "Week 3", "Week 4", "", "", "", ""]
+		const months = ["Jan", "Feb", "", "", "", "Mar", "Apr", "May", "Jun"]
+		const quarters = ["1st", "", "", "", "", "", "2nd", "", ""]
+		const values = [3.5, 1.2, 0.8, 0.6, 0.5, 1.7, 1.1, 0.8, 0.3]
+		const sparse = convert(data(0, [weeks, months, quarters], values, "size"), seriesXml(layout, 0, "Sales", NAMES), LEGEND, "")
+		const full = convert(
+			data(
+				0,
+				[
+					weeks,
+					["Jan", "Feb", "Feb", "Feb", "Feb", "Mar", "Apr", "May", "Jun"],
+					["1st", "1st", "1st", "1st", "1st", "1st", "2nd", "2nd", "2nd"]
+				],
+				values,
+				"size"
+			),
+			seriesXml(layout, 0, "Sales", NAMES),
+			LEGEND,
+			""
+		)
+
+		expect(labels(sparse.list)).toEqual(labels(full.list))
+		expect(filled(sparse.list, BLUE)).toEqual(filled(full.list, BLUE))
+		expect(filled(sparse.list, ORANGE)).toEqual(filled(full.list, ORANGE))
+		expect(filled(sparse.list, GRAY)).toEqual([])
+	})
+
+	it("takes a parent from a row without a value, and none from another branch", () => {
+		// A and B are header rows; c has no middle level of its own and must not take A's.
+		const result = convert(
+			data(
+				0,
+				[
+					["", "a", "", "c"],
+					["", "M", "", ""],
+					["A", "", "B", ""]
+				],
+				[0, 1, 0, 1],
+				"size"
+			),
+			seriesXml("sunburst", 0, "S"),
+			LEGEND,
+			""
+		)
+
+		expect(texts(result.list)).toEqual(["A", "B"])
+		// A, M, a and A's key; B, c and B's key.
+		expect(filled(result.list, BLUE)).toHaveLength(4)
+		expect(filled(result.list, ORANGE)).toHaveLength(3)
+	})
+
+	it.each(["treemap", "sunburst"])("keeps a %s clear of a legend that names a row without a parent", layout => {
+		const { list } = convert(
+			data(
+				0,
+				[
+					["A long orphan name", "b", "c"],
+					["", "P", "Q"]
+				],
+				[1, 2, 3],
+				"size"
+			),
+			seriesXml(layout, 0, "Sizes", UNNAMED),
+			'<cx:legend pos="r" align="ctr" overlay="0"/>',
+			""
+		)
+		const names = labels(list)
+		const left = Math.min(...names.map(label => label.x))
+		const cells = [BLUE, ORANGE, GRAY].flatMap(color => filled(list, color).filter(box => box.w > 20))
+
+		expect(names.map(label => label.text)).toEqual(["A long orphan name", "P", "Q"])
+		expect(cells.length).toBeGreaterThan(2)
+		expect(Math.max(...cells.map(box => box.x + box.w))).toBeLessThan(left)
+	})
+
+	it.each(["treemap", "sunburst"])("leaves a %s with many branches about half the chart beside its legend", layout => {
+		const names = Array.from({ length: 64 }, (_, k) => `Category ${k}`)
+		const height = (legend: string): number => {
+			const { list } = convert(
+				data(
+					0,
+					[names],
+					[...names.keys()].map(() => 1),
+					"size"
+				),
+				seriesXml(layout, 0, "S"),
+				legend,
+				""
+			)
+			// The branches come before the legend, each a path of its own.
+			const cells = Array.from({ length: names.length }, (_, k) => k + 1).map(item => pathExtent(list, item))
+
+			return Math.max(...cells.map(cell => cell.bottom)) - Math.min(...cells.map(cell => cell.top))
+		}
+		const alone = height("")
+
+		for (const side of ["t", "b"]) expect(height(`<cx:legend pos="${side}"/>`)).toBeGreaterThan(alone * 0.4)
+	})
+
+	it.each(["treemap", "sunburst"])("colours and lists a %s's branches in data order, whatever their size", layout => {
+		const result = convert(
+			data(
+				0,
+				[
+					["coffee", "tea", "soup", "salad"],
+					["Breakfast", "Breakfast", "Lunch", "Lunch"]
+				],
+				[20, 9, 16, 70],
+				"size"
+			),
+			seriesXml(layout, 0, "Sizes", UNNAMED),
+			LEGEND,
+			""
+		)
+		const largest = (color: number): number => Math.max(...filled(result.list, color).map(box => box.w * box.h))
+
+		expect(texts(result.list)).toEqual(["Breakfast", "Lunch"])
+
+		if (layout === "treemap") expect(largest(ORANGE)).toBeGreaterThan(largest(BLUE))
+
+		// The first key is the first branch's.
+		expect(filled(result.list, BLUE).at(-1)?.x).toBeLessThan(filled(result.list, ORANGE).at(-1)?.x ?? 0)
+	})
+
+	it.each([
+		["waterfall", 3],
+		["funnel", 3],
+		["clusteredColumn", 3],
+		["treemap", 1],
+		["sunburst", 1]
+	])("leaves a point of a %s set to no fill unpainted", (layout, blue) => {
+		const point = (fill: string): number => {
+			const spPr = fill === "" ? "" : `<cx:dataPt idx="0"><cx:spPr>${fill}</cx:spPr></cx:dataPt>`
+
+			return filled(convert(data(0, [["a", "b", "c"]], [3, 2, 1]), seriesXml(layout, 0, "S", spPr), "", AXES).list, BLUE).length
+		}
+
+		expect(point("")).toBe(blue)
+		expect(point("<a:noFill/>")).toBe(blue - 1)
+		expect(point('<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>')).toBe(blue - 1)
+		expect(point('<a:ln w="12700"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>')).toBe(blue)
+		// A fill that cannot be read keeps the series' paint.
+		expect(point("<a:gradFill/>")).toBe(blue)
+	})
+
+	it("keeps leaf names clear of the branch names over them", () => {
+		const leaves = Array.from({ length: 120 }, (_, k) => `leaf ${k}`)
+		const groups = leaves.map((_, k) => (k % 3 === 0 ? `group ${k % 5}` : ""))
+		const branches = leaves.map((_, k) => `Branch number ${Math.floor(k / 24)}`)
+		const values = leaves.map((_, k) => 1 + ((k * 7) % 12))
+		const draw = (layout: string): Label[] =>
+			labels(
+				convert(
+					data(0, [leaves, groups, branches], values, "size"),
+					seriesXml("treemap", 0, "S", `${NAMES}<cx:layoutPr><cx:parentLabelLayout val="${layout}"/></cx:layoutPr>`),
+					"",
+					""
+				).list
+			)
+		const drawn = draw("overlapping")
+		const names = drawn.filter(label => label.text.startsWith("Branch"))
+		const cells = drawn.filter(label => label.text.startsWith("leaf"))
+
+		expect(names).toHaveLength(5)
+		expect(cells.length).toBeGreaterThan(20)
+		expect(cells.every(label => label.anchor === "b")).toBe(true)
+
+		for (const name of names) {
+			const text: Box = { ...name, w: name.text.length * 14 * (96 / 72) * 0.6 }
+
+			// Of its own branch: names may run past a narrow one.
+			for (const cell of cells) if (cell.x >= name.x && cell.x < name.x + name.w) expect(overlap(cell, text)).toBe(false)
+		}
+
+		// Without branch names over them, no leaf name gives way.
+		expect(draw("none").filter(label => label.text.startsWith("leaf")).length).toBeGreaterThan(cells.length)
+	})
+
+	it("draws the cumulative line of a Pareto chart after a hidden pair", () => {
+		const series =
+			seriesXml("clusteredColumn", 0, "First", "", ' hidden="1"') +
+			seriesXml("paretoLine", 0, "First total", "", ' ownerIdx="0" hidden="1"') +
+			seriesXml("clusteredColumn", 0, "Count") +
+			seriesXml("paretoLine", 0, "Cumulative", "", ' ownerIdx="2"')
+		const drawn = texts(convert(data(0, [["B", "A"]], [2, 8]), series).list)
+
+		expect(drawn).toEqual(expect.arrayContaining(["0%", "100%"]))
+		expect(drawn.indexOf("A")).toBeLessThan(drawn.indexOf("B"))
+	})
+
+	const bounded = (bounds: string): string =>
+		`<cx:axis id="0"><cx:catScaling gapWidth="0.5"/><cx:tickLabels/></cx:axis><cx:axis id="1"><cx:valScaling ${bounds}/><cx:tickLabels/></cx:axis>`
+	const VALUES = '<cx:dataLabels pos="outEnd"><cx:visibility value="1"/></cx:dataLabels>'
+
+	it("cuts a waterfall's bars at the value axis bounds", () => {
+		const chartData = data(0, [["Start", "Up", "Down", "Low", "Same", "End"]], [100, 50, -30, -110, 0, 120])
+		const series = seriesXml(
+			"waterfall",
+			0,
+			"Cash",
+			`${VALUES}<cx:layoutPr><cx:subtotals><cx:idx val="5"/></cx:subtotals></cx:layoutPr>`
+		)
+		const { list } = convert(chartData, series, "", bounded('min="90"'))
+		const { top, bottom } = pathRange(list)
+		const [start, up] = filled(list, BLUE)
+
+		expect(top).toBeGreaterThan(0)
+		expect(bottom).toBeLessThan(300)
+		expect((start?.y ?? 0) + (start?.h ?? 0)).toBeCloseTo(bottom, 2)
+		expect((up?.y ?? 0) + (up?.h ?? 0)).toBeCloseTo(start?.y ?? 0, 2)
+		// "Same" stands at 10, below the axis: neither bar nor label. A zero change on the axis keeps its sliver.
+		expect(filled(list, BLUE)).toHaveLength(2)
+		expect(texts(list)).toContain("-110")
+
+		const named = (text: string): Box | undefined => labels(list).find(label => label.text === text)
+
+		// The label of a bar cut at the axis stays off the category names.
+		expect(overlap(named("-110")!, named("Low")!)).toBe(false)
+		expect(texts(list)).not.toContain("0")
+		expect(filled(convert(chartData, series, "", bounded("")).list, BLUE)).toHaveLength(3)
+	})
+
+	it("cuts columns at the value axis bounds and names no value past them", () => {
+		const { list } = convert(
+			data(0, [["A", "B", "C"]], [950, 20, 1200]),
+			seriesXml("clusteredColumn", 0, "S", VALUES),
+			"",
+			bounded('min="900" max="1050" majorUnit="100"')
+		)
+		const { top, bottom } = pathRange(list)
+		const columns = filled(list, BLUE)
+
+		expect(columns).toHaveLength(2)
+		expect(columns[1]?.y).toBeCloseTo(top, 2)
+		expect((columns[1]?.y ?? 0) + (columns[1]?.h ?? 0)).toBeCloseTo(bottom, 2)
+		expect(columns[1]?.h).toBeCloseTo((columns[0]?.h ?? 0) * 3, 1)
+		expect(texts(list)).toEqual(["900", "1000", "A", "B", "C", "950", "1200"])
+	})
+
+	it("cuts boxes at the value axis bounds and leaves out marks past them", () => {
+		const names = [..."XXXXXXXXXYYYYY"]
+		const values = [1, 2, 3, 4, 5, 6, 7, 8, 100, 20, 21, 22, 23, 24]
+		const series = seriesXml(
+			"boxWhisker",
+			0,
+			"S",
+			'<cx:layoutPr><cx:visibility meanLine="1" meanMarker="1" outliers="1"/><cx:statistics quartileMethod="exclusive"/></cx:layoutPr>'
+		)
+		const free = convert(data(0, [names], values), series).list
+		const { list } = convert(data(0, [names], values), series, "", bounded('min="4" max="8"'))
+		const { top, bottom } = pathRange(list)
+		const boxes = filled(list, BLUE)
+
+		// Quartiles 2.5 to 7.5 show from 4; the box over 20 to 24 is past the axis.
+		expect(boxes).toHaveLength(1)
+		expect(boxes[0]?.h).toBeCloseTo((bottom - top) * (3.5 / 4), 1)
+		expect((boxes[0]?.y ?? 0) + (boxes[0]?.h ?? 0)).toBeCloseTo(bottom, 2)
+		expect(filled(free, BLUE)).toHaveLength(2)
+		// The means, 15.1 and 22, are both past it: no marker and no line.
+		expect(list.itemCount).toBeLessThan(free.itemCount)
+	})
+
+	it("cuts the line through the means where it leaves the axis", () => {
+		const names = [..."XXXYYYZZZ"]
+		const values = [1, 2, 3, 11, 12, 13, 1, 2, 3]
+		const { list } = convert(
+			data(0, [names], values),
+			seriesXml("boxWhisker", 0, "S", '<cx:layoutPr><cx:visibility meanLine="1" meanMarker="0"/></cx:layoutPr>'),
+			"",
+			bounded('min="0" max="7"')
+		)
+		// The last path: from the first mean up to halfway, and from halfway down to the last.
+		const points = [...list.coords.subarray(list.itemInt(lastPath(list), ItemInt.FIRST_COORD), list.coordCount)]
+		const [x0 = 0, y0 = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, x3 = 0, y3 = 0] = points
+		const { top, bottom } = pathRange(list)
+
+		expect(points).toHaveLength(8)
+		expect(y0).toBeCloseTo(bottom - ((bottom - top) * 2) / 7, 1)
+		expect(y3).toBeCloseTo(y0, 2)
+		expect([y1, y2]).toEqual([expect.closeTo(top, 2), expect.closeTo(top, 2)])
+		expect(x1).toBeCloseTo(x0 + (x3 - x0) / 4, 1)
+		expect(x2).toBeCloseTo(x3 - (x3 - x0) / 4, 1)
+	})
+
+	// Labels at or below the plot's bottom: the category names.
+	const below = (list: DrawingList): Label[] => labels(list).filter(label => label.anchor === "t" || label.rotation !== 0)
+	const clear = (drawn: readonly Label[]): void => {
+		for (const label of drawn) {
+			const box = turned(label)
+
+			expect(box.x).toBeGreaterThanOrEqual(0)
+			expect(box.y + box.h).toBeLessThanOrEqual(320)
+			expect(label.text).not.toBe("")
+		}
+
+		// Parallel, a line height apart across their direction.
+		for (let k = 1; k < drawn.length; k++) {
+			const a = turned(drawn[k - 1] ?? drawn[0]!)
+			const b = turned(drawn[k] ?? drawn[0]!)
+
+			expect(((b.x + b.w - a.x - a.w) * Math.SQRT1_2) / (drawn[k]?.h ?? 1)).toBeGreaterThan(0.99)
+		}
+	}
+
+	it("turns and thins crowded category labels within the chart", () => {
+		// Sums of uniform values: 28 automatic bins or so, named by long edges.
+		let seed = 1
+		const random = (): number => (seed = (seed * 48271) % 2147483647) / 2147483647
+		const values = Array.from({ length: 2000 }, () => 50 + 10 * (Array.from({ length: 12 }, random).reduce((a, b) => a + b, 0) - 6))
+		const bins = seriesXml("clusteredColumn", 0, "S", "<cx:layoutPr><cx:binning/></cx:layoutPr>")
+		const histogram = convert(data(0, [], values), bins).list
+		const days = Array.from({ length: 40 }, (_, k) => `2026-01-${String(k + 1).padStart(2, "0")}`)
+		const waterfall = convert(
+			data(
+				0,
+				[days],
+				days.map(() => 1)
+			),
+			seriesXml("waterfall", 0, "S")
+		).list
+
+		for (const list of [histogram, waterfall]) {
+			const drawn = below(list)
+
+			expect(drawn.length).toBeGreaterThan(5)
+			expect(drawn.every(label => label.rotation === -45)).toBe(true)
+			clear(drawn)
+			// The plot keeps over half of the chart.
+			expect(pathRange(list).bottom).toBeGreaterThan(160)
+		}
+
+		expect(below(histogram).length).toBeLessThan(filled(histogram, BLUE).length)
+		// Not one name is cut.
+		expect(below(waterfall).every(label => days.includes(label.text))).toBe(true)
+		expect(below(histogram).every(label => label.text.endsWith("]"))).toBe(true)
+	})
+
+	it.each([
+		["a histogram", 1000],
+		["columns", 4000]
+	])("keeps the labels of %s with more bands than pixels apart", (kind, count) => {
+		const values = Array.from({ length: count }, (_, k) => k)
+		const { list } =
+			kind === "columns"
+				? convert(data(0, [values.map(k => `Item ${k}`)], values), seriesXml("clusteredColumn", 0, "S"))
+				: convert(
+						data(0, [], values),
+						seriesXml("clusteredColumn", 0, "S", '<cx:layoutPr><cx:binning><cx:binSize val="1"/></cx:binning></cx:layoutPr>')
+					)
+		const drawn = below(list)
+
+		expect(filled(list, BLUE).length).toBeGreaterThan(900)
+		expect(drawn.length).toBeGreaterThan(5)
+		clear(drawn)
+	})
+
+	it("cuts long category labels short instead of leaving the chart", () => {
+		const names = Array.from({ length: 12 }, (_, k) => `${"Extraordinarily".repeat(6)}${k}`)
+		const drawn = below(
+			convert(
+				data(
+					0,
+					[names],
+					names.map(() => 1)
+				),
+				seriesXml("waterfall", 0, "S")
+			).list
+		)
+
+		expect(drawn).toHaveLength(12)
+		expect(drawn.every(label => label.text.endsWith("…"))).toBe(true)
+		clear(drawn)
+	})
+
+	it("breaks category labels at spaces while their words fit, in as many lines as reserved", () => {
+		const names = ["Beginning balance", "Product sales", "Service fees", "Operating costs", "Ending balance"]
+		const { list } = convert(data(0, [names], [1, 1, 1, 1, 1]), seriesXml("waterfall", 0, "S"))
+		const drawn = below(list)
+
+		expect(drawn.map(label => label.text)).toEqual(names)
+		expect(drawn.map(label => label.lines)).toEqual([2, 1, 1, 2, 2])
+		expect(drawn.every(label => label.rotation === 0 && label.y + label.h <= 320)).toBe(true)
+	})
+
+	it("fits category labels by the width of their typeface", () => {
+		const drawn = (font: string, names: readonly string[]): Label[] =>
+			below(
+				convert(
+					data(
+						0,
+						[names],
+						names.map(() => 1)
+					),
+					seriesXml("waterfall", 0, "S"),
+					"",
+					AXES.replace(
+						"<cx:tickLabels/>",
+						`<cx:tickLabels/><cx:txPr><a:bodyPr/><a:p><a:pPr><a:defRPr sz="1000"><a:latin typeface="${font}"/></a:defRPr></a:pPr></a:p></cx:txPr>`
+					)
+				).list
+			)
+		const names = ["Net income 2024", "Net income 2025", "Net income 2026", "Net income 2027"]
+		const verdana = drawn("Verdana", names)
+
+		// About 117 px wide in bands of about 108 px, against 94 px.
+		expect(verdana.map(label => label.lines)).toEqual([2, 2, 2, 2])
+		expect(verdana.map(label => label.text)).toEqual(names)
+		expect(drawn("Calibri", names).map(label => label.lines)).toEqual([1, 1, 1, 1])
+
+		// Turned names are boxed, and kept inside the chart, by the same width.
+		const crowded = Array.from({ length: 40 }, (_, k) => `Department ${k + 100}`)
+		const wide = drawn("Verdana", crowded)
+
+		expect(wide.every(label => label.rotation === -45 && crowded.includes(label.text))).toBe(true)
+		expect((wide[0]?.w ?? 0) / (drawn("Calibri", crowded)[0]?.w ?? 1)).toBeGreaterThan(1.2)
+		clear(wide)
+	})
+
+	it("writes a crowded category name with a line break in one line when turned", () => {
+		const names = Array.from({ length: 30 }, (_, k) => `Region${k}\n2020`)
+		const values = names.map(() => 1)
+		const { list } = convert(data(0, [names], values), seriesXml("waterfall", 0, "S"))
+		const paragraphs = list.texts.flatMap(text => (text.kind === "body" && text.body.rotation !== 0 ? text.paragraphs : []))
+		const drawn = below(list)
+
+		expect(drawn.length).toBeGreaterThan(5)
+		expect(drawn.every(label => /^Region\d+ 2020$/.test(label.text))).toBe(true)
+		expect(paragraphs.every(paragraph => paragraph.runs.every(run => !run.lineBreak))).toBe(true)
+		clear(drawn)
+	})
+
+	it("cuts a category name of many short lines rather than the plot", () => {
+		const tall = Array.from({ length: 21 }, (_, k) => `L${k}`).join("\n")
+		const { list } = convert(data(0, [[tall, "B", "C"]], [1, 2, 3]), seriesXml("clusteredColumn", 0, "S"))
+		const { top, bottom } = pathRange(list)
+		const name = below(list).find(label => label.text.startsWith("L0"))
+
+		expect(bottom - top).toBeGreaterThan(140)
+		expect(name?.text).toMatch(/^L0 L1 .*…$/)
+		expect((name?.y ?? 0) + (name?.h ?? 0)).toBeLessThanOrEqual(320)
 	})
 
 	it("bins a large histogram within budget", () => {
