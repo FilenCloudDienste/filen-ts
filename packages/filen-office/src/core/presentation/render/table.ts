@@ -12,9 +12,10 @@ import { builtinTableStyle } from "./tableStyles"
 // A table frame (a:tbl, §21.1.3) drawn from the model: the grid, rows grown to their text, merged cells, fills and
 // borders from each cell's own properties (typed edits first, then its a:tcPr), else from the table style
 // (§20.1.4.2.26 a:tblStyle in the tableStyles part) by region, later regions overriding earlier ones: the whole table,
-// banded columns, banded rows, first and last column, first and last row, then the corner cells. A right-to-left table
-// (a:tblPr@rtl, §21.1.3.15) is the same table mirrored: its first grid column on the right, the cells' left and right
-// lines at their start and end; regions stay by grid index, diagonals by corner.
+// banded columns, banded rows, first and last column, first and last row, then the corner cells. Of the two lines two
+// cells give the edge they share, one is drawn (Rank). A right-to-left table (a:tblPr@rtl, §21.1.3.15) is the same table
+// mirrored: its first grid column on the right, the cells' left and right lines at their start and end; regions stay by
+// grid index, diagonals by corner.
 
 // Cell margins default to 0.1in left/right, 0.05in top/bottom (§21.1.3.17).
 const DEFAULT_MAR_LR = 91440
@@ -43,11 +44,35 @@ const EDGES = ["top", "bottom", "left", "right", "tl2br", "bl2tr"] as const
 // A style region's diagonals (a:tcBdr, §20.1.4.2.20): its bottom-left to top-right one is a:tr2bl.
 const STYLE_DIAGONALS: Readonly<Record<Diagonal, string>> = { tl2br: "tl2br", bl2tr: "tr2bl" }
 
-// One region of a table style: its node and the cells it covers (inclusive).
+// What a border line comes from, the higher drawn where two cells share an edge; of equal ones the wider line, then the
+// later cell's.
+const Rank = { WHOLE: 0, BAND: 1, SPECIAL: 2, OWN: 3 } as const
+
+type Rank = (typeof Rank)[keyof typeof Rank]
+
+// One region of a table style: its node, its lines' rank and the cells it covers (inclusive).
 interface Region {
 	readonly node: number
+	readonly rank: Rank
 	readonly rows: readonly [number, number]
 	readonly columns: readonly [number, number]
+}
+
+interface Segment {
+	readonly x1: number
+	readonly y1: number
+	readonly x2: number
+	readonly y2: number
+	readonly stroke: number
+}
+
+// A cell side's line and the grid columns or rows it runs along.
+interface Border extends Omit<Segment, "stroke"> {
+	// -1 once another line took its edge.
+	stroke: number
+	readonly rank: Rank
+	readonly width: number
+	readonly span: number
 }
 
 export interface TableCellBox {
@@ -137,7 +162,7 @@ function regions(reader: DrawingReader, style: number, table: TableModel, rowCou
 	const lastRow = rowCount - 1
 	const lastColumn = columnCount - 1
 	const nodes = new Map<string, number>()
-	const region = (name: string, rows: readonly [number, number], columns: readonly [number, number]): Region | undefined => {
+	const region = (name: string, rank: Rank, rows: readonly [number, number], columns: readonly [number, number]): Region | undefined => {
 		let node = nodes.get(name)
 
 		if (node === undefined) {
@@ -145,7 +170,7 @@ function regions(reader: DrawingReader, style: number, table: TableModel, rowCou
 			nodes.set(name, node)
 		}
 
-		return node >= 0 && rows[0] <= rows[1] && columns[0] <= columns[1] ? { node, rows, columns } : undefined
+		return node >= 0 && rows[0] <= rows[1] && columns[0] <= columns[1] ? { node, rank, rows, columns } : undefined
 	}
 	const bandColumns: (Region | undefined)[] = []
 	const bandRows: (Region | undefined)[] = []
@@ -156,7 +181,7 @@ function regions(reader: DrawingReader, style: number, table: TableModel, rowCou
 		const last = flags.lastCol ? lastColumn - 1 : lastColumn
 
 		for (let column = first; column <= last; column++)
-			bandColumns[column] = region((column - first) % 2 === 0 ? "band1V" : "band2V", [0, lastRow], [column, column])
+			bandColumns[column] = region((column - first) % 2 === 0 ? "band1V" : "band2V", Rank.BAND, [0, lastRow], [column, column])
 	}
 
 	if (flags.bandRow) {
@@ -164,11 +189,11 @@ function regions(reader: DrawingReader, style: number, table: TableModel, rowCou
 		const last = flags.lastRow ? lastRow - 1 : lastRow
 
 		for (let row = first; row <= last; row++)
-			bandRows[row] = region((row - first) % 2 === 0 ? "band1H" : "band2H", [row, row], [0, lastColumn])
+			bandRows[row] = region((row - first) % 2 === 0 ? "band1H" : "band2H", Rank.BAND, [row, row], [0, lastColumn])
 	}
 
 	const add = (on: boolean, name: string, rows: readonly [number, number], columns: readonly [number, number]): void => {
-		const found = on ? region(name, rows, columns) : undefined
+		const found = on ? region(name, Rank.SPECIAL, rows, columns) : undefined
 
 		if (found !== undefined) rest.push(found)
 	}
@@ -182,7 +207,7 @@ function regions(reader: DrawingReader, style: number, table: TableModel, rowCou
 	add(flags.lastRow && flags.firstCol, "swCell", [lastRow, lastRow], [0, 0])
 	add(flags.lastRow && flags.lastCol, "seCell", [lastRow, lastRow], [lastColumn, lastColumn])
 
-	return { whole: region("wholeTbl", [0, lastRow], [0, lastColumn]), bandColumns, bandRows, rest }
+	return { whole: region("wholeTbl", Rank.WHOLE, [0, lastRow], [0, lastColumn]), bandColumns, bandRows, rest }
 }
 
 // The regions a cell's area (rows top..bottom, columns left..right) meets, in drawing order: rectangle intersection.
@@ -446,13 +471,17 @@ export function* renderTableSteps(input: TableRenderInput): Generator<void, Tabl
 	if (background === undefined && style !== undefined && styleContext !== undefined) {
 		const tblBg = style.reader.child(style.node, D.A, "tblBg")
 
-		background = paintOf(styleContext, style.reader, tblBg)
+		background = themeablePaint(styleContext, style.reader, tblBg)
 	}
 
 	if (background !== undefined && background >= 0) rectangle(list, 0, 0, tableWidth, tableHeight, background)
 
 	const cells: TableCellBox[] = []
-	const borders: { x1: number; y1: number; x2: number; y2: number; stroke: number }[] = []
+	const borders: Border[] = []
+	const diagonals: Segment[] = []
+	// By the grid position an edge starts at (row lines by column, column lines by row): 1 + the index of the border there.
+	const rowLines = new Int32Array((rowCount + 1) * columnCount)
+	const columnLines = new Int32Array(rowCount * (columnCount + 1))
 
 	for (const entry of pending) {
 		const start = columnEdges[entry.column] ?? 0
@@ -478,11 +507,7 @@ export function* renderTableSteps(input: TableRenderInput): Generator<void, Tabl
 				if (regionFills.has(region.node)) {
 					paint = regionFills.get(region.node)
 				} else {
-					// EG_ThemeableFillStyle: an a:fill, else an a:fillRef straight under a:tcStyle.
-					const tcStyle = style.reader.child(region.node, D.A, "tcStyle")
-					const holder = style.reader.child(tcStyle, D.A, "fill")
-
-					paint = paintOf(styleContext, style.reader, holder >= 0 ? holder : tcStyle)
+					paint = themeablePaint(styleContext, style.reader, style.reader.child(region.node, D.A, "tcStyle"))
 					regionFills.set(region.node, paint)
 				}
 
@@ -505,6 +530,7 @@ export function* renderTableSteps(input: TableRenderInput): Generator<void, Tabl
 
 		for (const side of EDGES) {
 			let stroke: number | undefined = edited?.borders.get(side)
+			let rank: Rank = Rank.OWN
 
 			if (stroke === undefined && entry.tcPr >= 0 && cellReader !== undefined) {
 				const ln = cellReader.child(entry.tcPr, D.A, CELL_LINES[side])
@@ -532,24 +558,45 @@ export function* renderTableSteps(input: TableRenderInput): Generator<void, Tabl
 						regionBorders.set(key, held)
 					}
 
-					if (held !== -2) stroke = held
+					if (held !== -2) {
+						stroke = held
+						rank = region.rank
+					}
 				}
 			}
 
 			if (stroke === undefined || stroke < 0) continue
 
-			borders.push(
-				side === "top"
-					? { x1: x, y1: y, x2, y2: y, stroke }
-					: side === "bottom"
-						? { x1: x, y1: y2, x2, y2, stroke }
-						: side === "left"
-							? { x1: startX, y1: y, x2: startX, y2, stroke }
-							: side === "right"
-								? { x1: endX, y1: y, x2: endX, y2, stroke }
-								: side === "tl2br"
-									? { x1: x, y1: y, x2, y2, stroke }
-									: { x1: x, y1: y2, x2, y2: y, stroke }
+			if (side === "tl2br" || side === "bl2tr") {
+				diagonals.push(side === "tl2br" ? { x1: x, y1: y, x2, y2, stroke } : { x1: x, y1: y2, x2, y2: y, stroke })
+
+				continue
+			}
+
+			const horizontal = side === "top" || side === "bottom"
+			const starts = horizontal ? rowLines : columnLines
+			const slot = horizontal
+				? (side === "top" ? top : bottom + 1) * columnCount + left
+				: top * (columnCount + 1) + (side === "left" ? left : right + 1)
+			const span = horizontal ? entry.columnSpan : entry.rowSpan
+			const lineWidth = list.strokes[stroke]?.width ?? 0
+			const facing = borders[(starts[slot] ?? 0) - 1]
+
+			// The facing cell's line on the very same edge: only the winner is drawn, so a narrower, dashed, double or
+			// translucent one shows nothing of the other.
+			if (facing?.span === span) {
+				if (facing.rank > rank || (facing.rank === rank && facing.width > lineWidth)) continue
+
+				facing.stroke = -1
+			}
+
+			const edgeX = side === "left" ? startX : endX
+			const edgeY = side === "top" ? y : y2
+
+			starts[slot] = borders.push(
+				horizontal
+					? { x1: x, y1: edgeY, x2, y2: edgeY, stroke, rank, width: lineWidth, span }
+					: { x1: edgeX, y1: y, x2: edgeX, y2, stroke, rank, width: lineWidth, span }
 			)
 		}
 
@@ -575,14 +622,21 @@ export function* renderTableSteps(input: TableRenderInput): Generator<void, Tabl
 		yield
 	}
 
-	// Borders and diagonals over every fill, under the cells' text.
-	for (const border of borders) {
-		const firstCommand = list.commandCount
-		const firstCoord = list.coordCount
+	// Borders and diagonals over every fill, under the cells' text. Edges that meet only in part (beside merged cells) or
+	// cross are all drawn, the winner last.
+	borders.sort((a, b) => a.rank - b.rank || a.width - b.width)
 
-		list.moveTo(border.x1, border.y1)
-		list.lineTo(border.x2, border.y2)
-		list.addItem(ItemKind.PATH, IDENTITY, 0, 0, tableWidth, tableHeight, firstCommand, firstCoord, -1, border.stroke, -1, -1, 0, 0)
+	for (const lines of [borders, diagonals]) {
+		for (const { x1, y1, x2, y2, stroke } of lines) {
+			if (stroke < 0) continue
+
+			const firstCommand = list.commandCount
+			const firstCoord = list.coordCount
+
+			list.moveTo(x1, y1)
+			list.lineTo(x2, y2)
+			list.addItem(ItemKind.PATH, IDENTITY, 0, 0, tableWidth, tableHeight, firstCommand, firstCoord, -1, stroke, -1, -1, 0, 0)
+		}
 	}
 
 	return { list, cells, columnEdges, rowEdges }
@@ -610,11 +664,12 @@ function rectangle(list: DrawingList, x: number, y: number, width: number, heigh
 	list.addItem(ItemKind.PATH, IDENTITY, x, y, width, height, firstCommand, firstCoord, fill, -1, -1, -1, 0, 0)
 }
 
-// A style fill holder (a:fill, a:tblBg): its fill element, else its fill reference into the theme.
-function paintOf(context: PaintContext, reader: DrawingReader, holder: number): number | undefined {
+// A style's fill (EG_ThemeableFillStyle in an a:tcStyle or a:tblBg): its a:fill's, else its reference into the theme.
+function themeablePaint(context: PaintContext, reader: DrawingReader, holder: number): number | undefined {
 	if (holder < 0) return undefined
 
-	const own = readFillElement(context, reader, fillChild(reader, holder))
+	const fill = reader.child(holder, D.A, "fill")
+	const own = readFillElement(context, reader, fillChild(reader, fill >= 0 ? fill : holder))
 
 	if (own !== undefined) return own
 
