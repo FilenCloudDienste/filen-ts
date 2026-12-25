@@ -7,7 +7,7 @@ import { spliceSnapshot } from "../core/pptx/write/splice"
 import { FinalPackage, verifyFinal } from "../core/pptx/write/verify"
 import type { Paragraph, SlideRef, Xfrm } from "../core/presentation/model"
 import { reopened } from "./modelVsFile"
-import { NS, R, buildPptx, body, para, sp, tree } from "./pptxFixtures"
+import { NS, R, buildPptx, body, para, sp, tree, xfrm } from "./pptxFixtures"
 import {
 	Changes,
 	differingParts,
@@ -19,7 +19,8 @@ import {
 	slideNode as slideNodeAt,
 	text
 } from "./pptxWriteFixtures"
-import { editHarness, P14, SECTION_EXT } from "./presentationEditFixtures"
+import { driveSession } from "./odpWriteDrive"
+import { P14, SECTION_EXT, editDeck, editHarness } from "./presentationEditFixtures"
 import { image } from "./presentationObjectsFixtures"
 
 // Referential integrity of the splice writer across slide copies, removals and rebases: what a removal takes is
@@ -163,6 +164,61 @@ describe("pptx writer referential integrity", () => {
 			})
 		})
 
+		it("accepts a link to a slide the package lacks, as the model has it", async () => {
+			const linked = sp(3, "Linked", undefined, xfrm(0, 0, 9, 9), body(para("Gone"))).replace(
+				'name="Linked"/>',
+				'name="Linked"><a:hlinkClick r:id="rId13" action="ppaction://hlinksldjump"/></p:cNvPr>'
+			)
+			const { opened, snapshot } = await snapshotOf(
+				buildPptx({
+					slides: [
+						{ shapes: sp(2, "One", undefined, xfrm(0, 0, 9, 9), body(para("One"))) },
+						{
+							shapes: sp(2, "Two", undefined, xfrm(0, 0, 9, 9), body(para("Two"))) + linked,
+							rels: [["rId13", "slide", "slide9.xml"]]
+						}
+					]
+				})
+			)
+
+			expect(slideNodeAt(opened, 1).shapes[1]?.actions?.click?.kind).not.toBe("slide")
+			expect(await verifyFinal(new FinalPackage(opened.source.package, snapshot.changes), snapshot.expectation)).toBeUndefined()
+		})
+
+		it("refuses a diagram whose data the written slide names by an id it never had", async () => {
+			const diagram =
+				'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="Diagram"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="9" cy="9"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId6" r:lo="rId6" r:qs="rId6" r:cs="rId6"/></a:graphicData></a:graphic></p:graphicFrame>'
+			const { opened, snapshot } = await snapshotOf(
+				buildPptx({
+					slides: [
+						{ shapes: sp(2, "Title 1", 'type="title"', "", body(para("One"))) },
+						{
+							shapes: sp(2, "Title 1", 'type="title"', "", body(para("Two"))) + diagram,
+							rels: [["rId6", "diagramData", "../diagrams/data1.xml"]]
+						}
+					],
+					parts: {
+						"ppt/diagrams/data1.xml": {
+							data: strToU8('<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>')
+						}
+					}
+				})
+			)
+			const name = "ppt/slides/slide2.xml"
+			const written = new FinalPackage(opened.source.package, snapshot.changes)
+			const markup = strFromU8(await written.read(name))
+			const renamed = markup.replace('r:dm="rId6"', 'r:dm="rId99"')
+			const changes: ZipChanges = { ...snapshot.changes, replace: [{ name, bytes: strToU8(renamed) }] }
+
+			expect(renamed).not.toBe(markup)
+			expect(await verifyFinal(written, snapshot.expectation)).toBeUndefined()
+			expect(await verifyFinal(new FinalPackage(opened.source.package, changes), snapshot.expectation)).toMatchObject({
+				kind: "refused",
+				reason: "proofFailed",
+				detail: expect.stringContaining("diagram") as unknown
+			})
+		})
+
 		it("lets through a relationship id the source part already lacked", async () => {
 			const files = unzipSync(pictureDeck())
 
@@ -258,6 +314,45 @@ describe("pptx writer referential integrity", () => {
 			expect(node.shapes[0]?.xfrm).toMatchObject({ x: 5, y: 6 })
 		})
 	}
+
+	it("binds a duplicate's shapes to their own elements when one is deleted from the original in the same save", async () => {
+		const d = await driveSession(editDeck(), "pptx")
+		const deck = d.session.deck
+		const first = deck.slides[0] ?? (0 as SlideRef)
+
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: first })).toMatchObject({ ok: true })
+
+		const copy = deck.slides[1] ?? (0 as SlideRef)
+
+		expect(await d.command({ family: "shape", kind: "delete", slide: first, shapes: [4] })).toMatchObject({ ok: true })
+		expect((await d.save()).result.kind).toBe("written")
+
+		const document = pptxParts(deck)?.document(deck.nodes.get(copy)?.part ?? "")
+
+		for (const shape of deck.nodes.get(copy)?.shapes ?? []) {
+			const src = shape.src
+
+			if (src?.format !== "pptx" || document === undefined) throw new Error("no source")
+
+			expect({ epoch: src.epoch, id: /<p:cNvPr id="(\d+)"/u.exec(text(document.raw(src.node)))?.[1] }).toEqual({
+				epoch: 1,
+				id: String(shape.id)
+			})
+		}
+
+		expect(await d.command({ family: "slide", kind: "hide", slides: [copy], hidden: true })).toMatchObject({ ok: true })
+		expect(await d.command({ family: "shape", kind: "delete", slide: copy, shapes: [4] })).toMatchObject({ ok: true })
+
+		const next = await d.save()
+
+		expect(next.result.kind).toBe("written")
+		expect(deck.nodes.get(copy)?.hidden).toBe(true)
+
+		const saved = text((await partsOf(next.bytes ?? new Uint8Array())).get(deck.nodes.get(copy)?.part.slice(1) ?? ""))
+
+		expect(saved).toMatch(/name="Box C"(?:(?!<\/p:sp>).)*prst="rect"/su)
+		expect(saved).not.toContain('name="Box B"')
+	})
 
 	it("restores a slide deleted by a save with its notes and the picture the save removed", async () => {
 		const h = await editHarness(pictureDeck(), EDIT)

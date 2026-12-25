@@ -119,6 +119,9 @@ const HEAD_BYTES = 64 * 1024
 // over a range source each read is a round trip to the page, so a large deck must not pay them one after another.
 const OPEN_READS_IN_FLIGHT = 16
 
+// How often a part's parse begins: once more for each save that rebased the package while it ran.
+const PARSE_ATTEMPTS = 3
+
 // fn over every item, at most `limit` calls pending at a time; the results in the items' order.
 async function mapInFlight<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
 	const results = new Array<R>(items.length)
@@ -717,7 +720,11 @@ export class PptxParts {
 		if (entry === undefined) throw new OpcError("missingPart", `No part ${part}`)
 		if (entry.uncompressedSize > this.budgets.xmlPartBytes) tooLarge(`XML part ${part}`, this.budgets.xmlPartBytes)
 
+		const generation = this.generation
 		const document = await this.opc.xml(part, slicing ?? this.options.slicing)
+
+		// Read from the package before a rebase, which may have rewritten the part: not the part's document any more.
+		if (this.generation !== generation) return this.xml(part, slicing)
 
 		checkDepth(document, this.budgets.elementDepth)
 		this.documents.set(key, document)
@@ -837,6 +844,27 @@ export class PptxParts {
 	}
 
 	private async parse(ref: SlideRef, kind: SlideKind, part: string, slicing?: Slicing): Promise<SlideNode> {
+		for (let attempt = 0; attempt < PARSE_ATTEMPTS; attempt++) {
+			// The save an earlier attempt crossed removed the part.
+			if (this.byPart.get(partKey(part))?.ref !== ref) throw new PresentationError("notFound", `No node ${String(ref)}`)
+
+			const epoch = this.epoch
+
+			try {
+				const node = await this.parseOnce(ref, kind, part, slicing)
+
+				if (node !== undefined) return node
+			} catch (error) {
+				// Reads on both sides of a save's rebase can fail on their own.
+				if (this.epoch === epoch) throw error
+			}
+		}
+
+		throw new PresentationError("stale", `${part} was rebased while it was read`)
+	}
+
+	// Undefined when a rebase moved the package on during the reads: the node, not yet in deck.nodes, missed it.
+	private async parseOnce(ref: SlideRef, kind: SlideKind, part: string, slicing?: Slicing): Promise<SlideNode | undefined> {
 		const epoch = this.epoch
 		const document = await this.xml(part, slicing)
 		const relationships = await this.opc.relationships(part.slice(1))
@@ -870,8 +898,6 @@ export class PptxParts {
 			throw new SlidePartError(`${part} is a ${read.node.kind}, listed as a ${kind}`)
 		}
 
-		if (read.malformed) addGate(this.deck.gate, "malformed")
-
 		const unlinked: ShapeNode[] = []
 
 		try {
@@ -880,16 +906,17 @@ export class PptxParts {
 			// A read that does not land gives back what it counted.
 			this.tally.release(ref)
 
-			if (this.epoch === epoch) throw error
+			throw error
 		}
 
-		// A save's rebase landed meanwhile: it moved the sources of the nodes the deck held, not of this one, so the part
-		// is read again from the saved file.
+		// No await from here to deck.nodes.set: a rebase finds the node there.
 		if (this.epoch !== epoch) {
 			this.tally.release(ref)
 
-			return await this.parse(ref, kind, part, slicing)
+			return undefined
 		}
+
+		if (read.malformed) addGate(this.deck.gate, "malformed")
 
 		this.reassignedIds += read.reassignedIds
 		this.pairDrawings(read.node, unlinked, relationships)
