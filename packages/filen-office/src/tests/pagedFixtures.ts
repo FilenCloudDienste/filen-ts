@@ -235,7 +235,9 @@ export async function pagedEditor(
 	bytes: Uint8Array,
 	budgetMs = Infinity,
 	// The format the file is saved back as (a document converted from one).
-	format?: "odt" | "rtf"
+	format?: "odt" | "rtf",
+	// Made once this many pages are laid out, the rest following in slices.
+	pages = Infinity
 ): Promise<{ editor: PagedEditor; pkg: DocxPackage; context: DocxEditContext }> {
 	const loaded = await loadDocx(bytes)
 	const opened = await openDocxPackage(bytesSource(bytes))
@@ -252,13 +254,23 @@ export async function pagedEditor(
 	edits.define({ context, styles: await partXml(opened.package, "styles"), numbering: await partXml(opened.package, "numbering") })
 	const layout = layoutDocument(edits.model, loaded.resolver, loaded.fonts, new HmtxMeasurer(), {
 		store: loaded.store,
-		sliceMs: Infinity,
+		sliceMs: pages === Infinity ? Infinity : 0,
 		recordMaps: true,
 		date: LAYOUT_DATE,
 		edits
 	})
 
-	await layout.done
+	await Promise.race([
+		layout.done,
+		new Promise<void>(resolve => {
+			const stop = layout.subscribe(() => {
+				if (layout.pages.length < pages) return
+
+				stop()
+				resolve()
+			})
+		})
+	])
 
 	const editor = new PagedEditor({
 		session: new DocxEditorSession(context),

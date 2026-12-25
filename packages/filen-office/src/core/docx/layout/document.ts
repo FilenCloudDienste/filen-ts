@@ -198,6 +198,8 @@ export class DocumentLayout {
 	readonly anchors: PageAnchor[] = []
 	readonly styles: StyleTable
 	readonly objects: ObjectTable
+	// The time its DATE and TIME fields show (ms, see LayoutOptions.date).
+	readonly date: number
 	readonly renderedBreaks: RenderedBreak[] = []
 	// Tables' geometry as laid out (laid out with edits only).
 	readonly laidTables = new LaidTables()
@@ -219,11 +221,12 @@ export class DocumentLayout {
 	private readonly listeners = new Set<(event: LayoutEvent) => void>()
 	private readonly errorListeners = new Set<(error: unknown) => void>()
 
-	constructor(model: DocxModel, styles: StyleTable, runStyles: RunStyles, objects: ObjectTable) {
+	constructor(model: DocxModel, styles: StyleTable, runStyles: RunStyles, objects: ObjectTable, date: number) {
 		this.model = model
 		this.styles = styles
 		this.runStyles = runStyles
 		this.objects = objects
+		this.date = date
 	}
 
 	get styleInfo(): readonly RunStyleInfo[] {
@@ -5124,14 +5127,14 @@ export function layoutDocument(
 	const decorations = new DecorationTable()
 	const runStyles = new RunStyles(table, fonts, decorations, model.settings.autoHyphenation ? (options.hyphenation ?? null) : null)
 	const objects = new ObjectTable()
-	const layout = new DocumentLayout(model, table, runStyles, objects)
+	const date = new Date(options.date ?? Date.now())
+	const layout = new DocumentLayout(model, table, runStyles, objects, date.getTime())
 	const store = options.store ?? new PropsStore()
 	const tuning = { ...DEFAULT_TUNING, ...options.tuning }
 	let view = options.view ?? RevisionView.Final
 	let marks = options.marks
 	let codes: FieldCodes | undefined
 	let showHidden = options.showHidden ?? false
-	const date = new Date(options.date ?? Date.now())
 	const engineOf = (): Engine => {
 		const engine = new Engine({
 			model,
@@ -5167,11 +5170,13 @@ export function layoutDocument(
 	layout.attachRelayer((first, last) =>
 		last >= paginator.progress
 			? undefined
-			: new Paginator(engineOf(), new DocumentLayout(model, table, runStyles, objects), undefined, maxPages, paginator).relayFrom(
-					paginator,
-					first,
-					last
-				)
+			: new Paginator(
+					engineOf(),
+					new DocumentLayout(model, table, runStyles, objects, layout.date),
+					undefined,
+					maxPages,
+					paginator
+				).relayFrom(paginator, first, last)
 	)
 	layout.attachPageColor(() => documentPageColor(model, resolver, options.edits))
 	const slice = options.sliceMs ?? 8

@@ -7,7 +7,7 @@ import { saveDocx } from "@filen/office/core/docx/write"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import type { KeyLike } from "../core/docx/paged/keys"
 import { commandForKey } from "./docxKeyHelpers"
-import { buildDocx, p } from "./docxSynthetic"
+import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
 const nodes = docxSchema.nodes
@@ -21,8 +21,8 @@ function key(init: Partial<KeyLike> & { key: string; code: string }): KeyLike {
 	return { ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...init }
 }
 
-async function open(body: string): Promise<Awaited<ReturnType<typeof pagedEditor>>> {
-	const opened = await pagedEditor(buildDocx({ body }))
+async function open(source: string | SyntheticDocx): Promise<Awaited<ReturnType<typeof pagedEditor>>> {
+	const opened = await pagedEditor(buildDocx(typeof source === "string" ? { body: source } : source))
 
 	opened.context.identity.now = () => Date.UTC(2026, 9, 12, 14, 5, 9)
 	await settleAll(opened.editor)
@@ -61,9 +61,9 @@ async function documentXml(opened: Awaited<ReturnType<typeof pagedEditor>>): Pro
 	return decoder.decode(await pkg.read("word/document.xml"))
 }
 
-function complex(instruction: string, result: string, rPr = ""): string {
+function complex(instruction: string, result: string, rPr = "", lock = ""): string {
 	return (
-		`<w:r>${rPr}<w:fldChar w:fldCharType="begin"/></w:r><w:r>${rPr}<w:instrText xml:space="preserve">${instruction}</w:instrText></w:r>` +
+		`<w:r>${rPr}<w:fldChar w:fldCharType="begin"${lock}/></w:r><w:r>${rPr}<w:instrText xml:space="preserve">${instruction}</w:instrText></w:r>` +
 		`<w:r>${rPr}<w:fldChar w:fldCharType="separate"/></w:r><w:r>${rPr}<w:t>${result}</w:t></w:r><w:r>${rPr}<w:fldChar w:fldCharType="end"/></w:r>`
 	)
 }
@@ -86,18 +86,19 @@ describe("Unlink Fields (Ctrl+Shift+F9)", () => {
 		expect(editor.canExecute("field.unlink")).toBe(true)
 		expect(editor.execute({ type: "field.unlink" })).toBe(true)
 		expect(fieldCount(editor.session.state.doc)).toBe(0)
-		expect(text(editor)).toBe("Page 4")
+		// What the page shows, not the number the file holds.
+		expect(text(editor)).toBe("Page 1")
 
-		const four = editor.session.state.doc.nodeAt(6)
+		const number = editor.session.state.doc.nodeAt(6)
 
-		expect(four?.text).toBe("4")
-		expect(docxSchema.marks.bold.isInSet(four?.marks ?? [])).toBeDefined()
+		expect(number?.text).toBe("1")
+		expect(docxSchema.marks.bold.isInSet(number?.marks ?? [])).toBeDefined()
 
 		const xml = await documentXml(opened)
 
 		expect(xml).not.toContain("fldChar")
 		expect(xml).not.toContain("instrText")
-		expect(xml).toMatch(/<w:r><w:rPr><w:b\/><\/w:rPr><w:t>4<\/w:t><\/w:r>/)
+		expect(xml).toMatch(/<w:r><w:rPr><w:b\/><\/w:rPr><w:t>1<\/w:t><\/w:r>/)
 
 		expect(await editor.execute({ type: "history.undo" })).toBe(true)
 		expect(editor.session.state.doc.eq(before)).toBe(true)
@@ -131,7 +132,7 @@ describe("Unlink Fields (Ctrl+Shift+F9)", () => {
 		const shown: string[] = []
 
 		paragraph.forEach(child => shown.push(child.isText ? (child.text ?? "") : `${child.type.name}:${child.attrs["kind"] as string}`))
-		expect(shown).toEqual(["marker:bookmarkStart", "marker:bookmarkEnd", "7"])
+		expect(shown).toEqual(["marker:bookmarkStart", "marker:bookmarkEnd", "1"])
 	})
 
 	it("is off with no field at the caret", async () => {
@@ -154,7 +155,113 @@ describe("Unlink Fields (Ctrl+Shift+F9)", () => {
 		const xml = await documentXml(opened)
 
 		expect(xml).toMatch(/<w:del\b[^>]*w:author="Ann Lee"[^>]*>.*fldChar.*<\/w:del>/)
-		expect(xml).toMatch(/<w:ins\b[^>]*w:author="Ann Lee"[^>]*><w:r><w:t>4<\/w:t><\/w:r><\/w:ins>/)
+		expect(xml).toMatch(/<w:ins\b[^>]*w:author="Ann Lee"[^>]*><w:r><w:t>1<\/w:t><\/w:r><\/w:ins>/)
+	})
+
+	const run = (value: string): string => `<w:r><w:t xml:space="preserve">${value}</w:t></w:r>`
+	const pageBreak = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+	const shown = (editor: PagedEditor): string[] =>
+		Array.from({ length: editor.pageCount }, (_, page) => (editor.page(page)?.sourceTexts ?? []).join(""))
+
+	it("keeps the page numbers and dates the pages show", async () => {
+		const LOCK = ' w:fldLock="true"'
+		const date = ' DATE \\@ "yyyy-MM-dd" '
+		const opened = await open(
+			`<w:p>${run("On ")}${complex(date, "2020-01-02")}${run(" at ")}${complex(' TIME \\@ "HH:mm" ', "09:41")}</w:p>` +
+				`<w:p>${run("Locked ")}${complex(date, "2019-05-05", "", LOCK)}` +
+				`<w:fldSimple w:instr=' DATE \\@ "yyyy-MM-dd" '${LOCK}>${run("2018-03-04")}</w:fldSimple></w:p>` +
+				pageBreak +
+				`<w:p>${run("Page ")}${complex(" PAGE ", "1", "", LOCK)}${run(" of ")}${complex(" NUMPAGES \\* CardText ", "nine")}${run(", ")}${complex(" SECTIONPAGES ", "9")}</w:p>`
+		)
+		const editor = opened.editor
+		const before = shown(editor)
+
+		expect(text(editor)).toContain("[F]")
+		expect(before).toHaveLength(2)
+
+		select(editor, 1, editor.session.state.doc.content.size - 1)
+		expect(editor.execute({ type: "field.unlink" })).toBe(true)
+		expect(fieldCount(editor.session.state.doc)).toBe(0)
+		// The date the layout shows, not the one now; a locked date stays, a locked page number does not.
+		expect(text(editor).split("\n").filter(Boolean)).toEqual([
+			"On 2026-01-01 at 00:00",
+			"Locked 2019-05-052018-03-04",
+			"Page 2 of two, 2"
+		])
+		await settleAll(editor)
+		expect(shown(editor)).toEqual(before)
+	})
+
+	it("keeps the page number a header shows on the page it is edited on", async () => {
+		const opened = await open({
+			body: `${p("One")}${pageBreak}${p("Two")}<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>`,
+			headers: { rIdH: `<w:p>${run("Page ")}${complex(" PAGE ", "7")}</w:p>` }
+		})
+		const editor = opened.editor
+		const header = editor.edits.model.stories.find(story => story.kind === "header")
+
+		expect(editor.enterStory(header?.index ?? -1, 1)).toBe(true)
+		select(editor, 6)
+		expect(editor.execute({ type: "field.unlink" })).toBe(true)
+		expect(text(editor)).toBe("Page 2")
+	})
+
+	it("keeps the stored text of a style reference, which the body shows", async () => {
+		const opened = await open(`${p("Heading")}<w:p>${complex(' STYLEREF "Normal" ', "Stored")}</w:p>`)
+		const editor = opened.editor
+		const before = shown(editor)
+
+		select(editor, 1, editor.session.state.doc.content.size - 1)
+		expect(editor.execute({ type: "field.unlink" })).toBe(true)
+		expect(text(editor)).toBe("Heading\nStored")
+		await settleAll(editor)
+		expect(shown(editor)).toEqual(before)
+	})
+
+	it("keeps the stored page counts until the pages are counted", async () => {
+		const body =
+			`<w:p>${run("Total ")}${complex(" NUMPAGES ", "77")}${run(", ")}${complex(" SECTIONPAGES ", "66")}${run(", ")}${complex(" PAGE ", "5")}</w:p>` +
+			pageBreak.repeat(40)
+
+		for (const suspended of [false, true]) {
+			const { editor } = await pagedEditor(buildDocx({ body }), Infinity, undefined, 2)
+			const first = (): string => editor.session.state.doc.firstChild?.textContent ?? ""
+
+			expect(editor.pageCount).toBeLessThan(20)
+			expect(editor.complete).toBe(false)
+
+			if (suspended) editor.suspend()
+
+			select(editor, 1, 20)
+			expect(editor.execute({ type: "field.unlink" })).toBe(true)
+			expect(first()).toBe(suspended ? "Total 77, 66, 5" : "Total 77, 66, 1")
+
+			if (suspended) editor.resume()
+
+			// Laid out to the end once, the counts the pages show hold while an edit lays them out again.
+			expect(await editor.execute({ type: "history.undo" })).toBe(true)
+			await settleAll(editor)
+			expect(editor.complete).toBe(true)
+			editor.layout.beginEdit(0, undefined)
+			expect(editor.layout.final).toBe(false)
+			select(editor, 1, 20)
+			expect(editor.execute({ type: "field.unlink" })).toBe(true)
+			expect(first()).toBe("Total 41, 41, 1")
+			await settleAll(editor)
+		}
+	})
+
+	it("keeps the stored results, which another surface shows, while paged layout is suspended", async () => {
+		const opened = await open(`<w:p>${run("Page ")}${complex(" PAGE ", "4")}</w:p>`)
+		const editor = opened.editor
+
+		select(editor, 1)
+		editor.suspend()
+		editor.session.dispatch(editor.session.state.tr.insertText("x"))
+		select(editor, 7)
+		expect(editor.execute({ type: "field.unlink" })).toBe(true)
+		expect(text(editor)).toBe("xPage 4")
+		editor.resume()
 	})
 })
 

@@ -18,6 +18,7 @@ import {
 	addTocBookmarks,
 	buildToc,
 	mayHoldToc,
+	renumberToc,
 	takenElsewhere,
 	tocAt,
 	tocInserted,
@@ -26,9 +27,12 @@ import {
 	tocInstruction,
 	tocOptions,
 	tocRegions,
+	type TocEntry,
+	type TocOptions,
 	type TocRegion
 } from "../../fields/toc"
-import { shownFieldText } from "../../layout/fields"
+import { FieldKind, fieldInfo, shownFieldText } from "../../layout/fields"
+import { Item } from "../../model/index"
 import type { PagedEditor } from "../../paged/editor"
 import { isDeleted, revisionStamp, type RevisionStamp } from "../../review/track"
 import { AttrChanges } from "../attrs"
@@ -224,11 +228,15 @@ function fieldChanges(host: FieldHost, session: DocxEditorSession, from: number,
 			return false
 		})
 
-	// Many fields read many pages (a table of contents, an index, page references): a run at a time, none kept.
-	if (host.pages?.read === undefined) walk()
-	else host.pages.read(walk)
+	readPages(host, walk)
 
 	return changes
+}
+
+// What `fn` returns, reading many pages (the fields of a table of contents or an index, list numbers): a run at a
+// time, none kept.
+function readPages<T>(host: FieldHost, fn: () => T): T {
+	return host.pages?.read === undefined ? fn() : host.pages.read(fn)
 }
 
 export function applyChanges(session: DocxEditorSession, changes: AttrChanges, joined: Joined | undefined): Joined | undefined {
@@ -241,10 +249,10 @@ export function applyChanges(session: DocxEditorSession, changes: AttrChanges, j
 	return dispatchJoined(session, markCommand(tr), joined)
 }
 
-// The page number a heading is on, as shown.
+// The page number the heading holding `pos` is on, as shown.
 function headingPage(host: FieldHost, session: DocxEditorSession, pos: number): string {
 	const pages = host.pages
-	const index = pages?.pageAt(session, pos + 1)
+	const index = pages?.pageAt(session, pos)
 
 	return (index === undefined ? undefined : pages?.page(index))?.numberText ?? ""
 }
@@ -266,8 +274,14 @@ function insertionPoint(tr: Transaction): number | undefined {
 }
 
 // The page numbers of the table at `pos` (or the first after it: a table rebuilt while tracking follows the
-// old one, deleted), once layout caught up with it.
-async function refreshToc(editor: PagedEditor, session: DocxEditorSession, pos: number, joined: Joined): Promise<Joined> {
+// old one, deleted), once layout caught up with it; with `listed`, its entries' list numbers too.
+async function refreshToc(
+	editor: PagedEditor,
+	session: DocxEditorSession,
+	pos: number,
+	joined: Joined,
+	listed?: { readonly options: TocOptions; readonly entries: readonly TocEntry[] }
+): Promise<Joined> {
 	await editor.whenSettled()
 
 	const region = tocRegions(session).find(candidate => pos < candidate.to)
@@ -275,7 +289,42 @@ async function refreshToc(editor: PagedEditor, session: DocxEditorSession, pos: 
 
 	if (region === undefined || session.readOnly || stamp === null) return joined
 
-	return applyChanges(session, fieldChanges(pagedFieldHost(editor), session, region.from, region.to, stamp), joined) ?? joined
+	const host = pagedFieldHost(editor)
+	const tr = session.state.tr
+
+	fieldChanges(host, session, region.from, region.to, stamp).step(tr)
+
+	if (listed !== undefined)
+		renumberToc(
+			tr,
+			region,
+			listed.entries,
+			readPages(host, () => tocEntries(host, session, listed.options, region.from, region.to))
+		)
+
+	return tr.docChanged ? (dispatchJoined(session, markCommand(tr), joined) ?? joined) : joined
+}
+
+// Whether what is selected (or the caret's paragraph) may count in a list, so that removing or splitting it gives others
+// other numbers.
+function selectionCounts(session: DocxEditorSession): boolean {
+	const { doc, selection } = session.state
+	let counts = false
+
+	for (const { $from, $to } of selection.ranges)
+		doc.nodesBetween($from.pos, $to.pos, node => {
+			if (node.type === nodes.locked_block) counts = true
+			else if (node.type === nodes.paragraph) {
+				const direct = node.attrs["numId"] as number | null
+
+				// A list made in this session has a negative id its formatting does not know yet.
+				counts ||= (direct ?? 0) < 0 || (session.formats.paragraph(node).props.numbering?.numId ?? 0) > 0
+			}
+
+			return !counts && node.type !== nodes.paragraph
+		})
+
+	return counts
 }
 
 // A table of contents with `instruction` in place of `region` (else at the selection), its entries' page
@@ -307,10 +356,11 @@ async function placeToc(
 	}
 
 	const host = pagedFieldHost(editor)
-	const entries = tocEntries(host, session, options, region?.from ?? -1, region?.to ?? -1)
 	const tr = session.state.tr
-	let at: number | undefined = region?.from
+	let at = region?.from
 
+	// A table inserted replaces the selection and may split a paragraph: its entries are the headings then around it.
+	// With the text removed recorded as deleted (tracking), the document reads the same.
 	if (region === undefined) {
 		if (!tr.selection.empty) tr.deleteSelection()
 
@@ -319,6 +369,7 @@ async function placeToc(
 
 	if (at === undefined) return undefined
 
+	const entries = tocEntries(host, session, options, region?.from ?? -1, region?.to ?? -1, region === undefined ? tr : undefined)
 	const build = buildToc({
 		session,
 		host,
@@ -330,12 +381,14 @@ async function placeToc(
 		markers: tracked ? NO_MARKERS : (region?.markers ?? NO_MARKERS),
 		sectPr: tracked ? NO_SOURCE : (region?.sectPr ?? NO_SOURCE),
 		taken: takenElsewhere(host.sessions, session),
-		page: entry => headingPage(host, session, entry.pos),
+		page: entry => headingPage(host, session, entry.from),
 		head: range?.head,
 		tail: range?.tail
 	})
 
 	const steps = tr.steps.length
+	// The entries' numbers are those drawn before the insertion: headings it removed or split count otherwise then.
+	const renumber = steps > 0 && entries.some(entry => entry.number !== "") && selectionCounts(session)
 
 	if (range === undefined) tr.insert(at, build.paragraphs)
 	else {
@@ -367,7 +420,7 @@ async function placeToc(
 	if (first === undefined) return undefined
 	if (region === undefined) tocInserted(session)
 
-	return refreshToc(editor, session, tr.mapping.slice(steps).map(at, -1), first)
+	return refreshToc(editor, session, tr.mapping.slice(steps).map(at, -1), first, renumber ? { options, entries } : undefined)
 }
 
 // What the fields of `session`'s document read besides the story (fieldNeeds), for the whole document.
@@ -617,9 +670,47 @@ function fieldsToUnlink(state: EditorState): { node: Node; pos: number }[] {
 	return out
 }
 
-// A field's shown result as inline content with the field's marks: tabs and line breaks as their nodes.
-function resultContent(node: Node): Node[] {
-	const text = shownFieldText(node.attrs["result"] as string, node.attrs["instruction"] as string)
+// The kinds of fields the pages show with a value of their own that an update computes too.
+const LIVE_KINDS: ReadonlySet<FieldKind> = new Set<FieldKind>([
+	FieldKind.PAGE,
+	FieldKind.NUMPAGES,
+	FieldKind.SECTIONPAGES,
+	FieldKind.DATE,
+	FieldKind.TIME
+])
+
+// Whether the pages show a value of their own for field `node` of the story edited, not its stored result (a locked
+// date's), and it is known: a page count once they reached the document's end.
+function live(editor: PagedEditor, node: Node): boolean {
+	const part = editor.session.story.part
+	const src = node.attrs["src"] as number
+	// The begin character is the first item of the field's first run.
+	const begin = src === NO_SOURCE ? -1 : part.kinds[src] === Item.FieldSimple ? src : src + 1
+	const kind = fieldInfo(node.attrs["instruction"] as string, part, begin).kind
+
+	return LIVE_KINDS.has(kind) && (editor.complete || (kind !== FieldKind.NUMPAGES && kind !== FieldKind.SECTIONPAGES))
+}
+
+// What is shown for each of `fields`: on the pages a live one's value, its stored result where they have not laid it
+// out or, for a page count, not reached the document's end yet; while paged layout is suspended the stored result, as
+// the surface shown then.
+function shownResults(editor: PagedEditor, fields: readonly { readonly node: Node; readonly pos: number }[]): string[] {
+	const session = editor.session
+	const stored = (node: Node): string => node.attrs["result"] as string
+
+	if (editor.suspended) return fields.map(({ node }) => stored(node))
+
+	const host = pagedFieldHost(editor)
+	const evaluation = new FieldEvaluation(host, session, editor.layout.date)
+
+	return readPages(host, () =>
+		fields.map(({ node, pos }) => (live(editor, node) ? evaluation.result(node, pos) : undefined) ?? stored(node))
+	)
+}
+
+// A field showing `result` as inline content with the field's marks: tabs and line breaks as their nodes.
+function resultContent(node: Node, result: string): Node[] {
+	const text = shownFieldText(result, node.attrs["instruction"] as string)
 	const out: Node[] = []
 	let start = 0
 
@@ -637,19 +728,21 @@ function resultContent(node: Node): Node[] {
 	return out
 }
 
-// Unlink Fields (Ctrl+Shift+F9): each field replaced by its result as text with the field's formatting, as the
-// user's edit (while tracking, the field deleted and its result inserted).
-function unlinkFields(session: DocxEditorSession): boolean {
+// Unlink Fields (Ctrl+Shift+F9): each field replaced by the result it shows as text with the field's formatting, as
+// the user's edit (while tracking, the field deleted and its result inserted).
+function unlinkFields(editor: PagedEditor): boolean {
+	const session = editor.session
 	const targets = fieldsToUnlink(session.state)
 
 	if (targets.length === 0) return false
 
+	const results = shownResults(editor, targets)
 	const tr = session.state.tr
 
 	for (let k = targets.length - 1; k >= 0; k--) {
 		const { node, pos } = targets[k] as { node: Node; pos: number }
 
-		tr.replaceWith(pos, pos + node.nodeSize, resultContent(node))
+		tr.replaceWith(pos, pos + node.nodeSize, resultContent(node, results[k] as string))
 	}
 
 	return session.dispatch(tr.scrollIntoView())
@@ -706,7 +799,7 @@ const document: DocumentHandlers = {
 
 			return caret !== undefined && unlinkable(caret.node)
 		},
-		run: context => unlinkFields(context.session)
+		run: context => unlinkFields(context.editor)
 	},
 	"toc.insert": {
 		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
@@ -718,7 +811,7 @@ const document: DocumentHandlers = {
 	},
 	// Word's default index: a heading per letter. Its entries are the body's: inserted there alone.
 	"index.insert": {
-		enabled: context => insertable(context) && context.session === context.editor.body.session,
+		enabled: context => insertable(context) && !context.editor.suspended && context.session === context.editor.body.session,
 		run: context => insertIndex(context.editor)
 	},
 	"toc.update": {

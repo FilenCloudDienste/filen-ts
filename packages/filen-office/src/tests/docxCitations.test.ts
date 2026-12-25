@@ -19,7 +19,7 @@ import {
 	type DocxSource
 } from "../core/docx/fields/bibliography"
 import { parseFieldCode } from "../core/docx/fields/code"
-import { mergeFieldCode, parseRecipients } from "../core/docx/fields/merge"
+import { insertableMergeField, mergeFieldCode, parseRecipients } from "../core/docx/fields/merge"
 import { updated } from "../core/docx/edit/handlers/fields"
 import { markInternal } from "../core/docx/edit/invariants/index"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
@@ -628,6 +628,72 @@ describe("mail merge", () => {
 
 		expect(header === undefined ? undefined : fields(header.state.doc)).toEqual([{ code: "MERGEFIELD City", result: "London" }])
 		expect(header?.isDirty()).toBe(false)
+	})
+
+	it("previews the merge fields of text boxes not entered, in the body, a header and another box", async () => {
+		const field = complexField("MERGEFIELD City", "«City»")
+		const content = (inner: string): string => `<w:txbxContent>${inner}</w:txbxContent>`
+		const shape = (id: number, inner: string): string =>
+			'<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+			'<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>' +
+			`<wp:extent cx="2743200" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapSquare wrapText="bothSides"/><wp:docPr id="${String(id)}" name="Text Box"/><wp:cNvGraphicFramePr/>` +
+			'<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/>' +
+			'<wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2743200" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>' +
+			`<wps:txbx>${content(inner)}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>`
+		const box = (id: number, inner: string): string =>
+			`<w:r><mc:AlternateContent><mc:Choice Requires="wps">${shape(id, inner)}</mc:Choice><mc:Fallback><w:pict><v:shape id="tb${String(id)}" type="#_x0000_t202" style="position:absolute;width:216pt;height:36pt">` +
+			`<v:textbox>${content(inner)}</v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>`
+		const opened = await open({
+			body:
+				`<w:p>${box(7, `<w:p>${field}</w:p>`)}${box(8, p("No field"))}${field}</w:p>` +
+				'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>',
+			headers: { rIdH: `<w:p>${box(9, `<w:p>${field}</w:p>`)}</w:p>` }
+		})
+		const editor = opened.editor
+		const shown = (): Record<string, string[]> => {
+			const out: Record<string, string[]> = {}
+
+			for (const session of editor.sessions) {
+				const { kind, index } = session.story.story
+
+				out[`${kind} ${String(index)}`] = fields(session.state.doc).map(({ result }) => result)
+			}
+
+			return out
+		}
+		const stories = opened.context.model.stories
+		const boxes = stories.filter(story => story.kind === "textbox")
+		const name = (story: { readonly kind: string; readonly index: number } | undefined): string =>
+			`${story?.kind ?? ""} ${String(story?.index ?? -1)}`
+		const all = (result: string): Record<string, string[]> => ({
+			[name(stories.find(story => story.kind === "body"))]: [result],
+			// Its box's session is made with its own.
+			[name(stories.find(story => story.kind === "header"))]: [],
+			[name(boxes[0])]: [result],
+			[name(boxes[2])]: [result]
+		})
+
+		expect(boxes).toHaveLength(3)
+		expect(editor.execute({ type: "merge.recipients", text: "City\nLondon" })).toBe(true)
+		expect(editor.execute({ type: "merge.preview", record: 0 })).toBe(true)
+		expect(shown()).toEqual(all("London"))
+		expect(editor.sessions.some(session => session.isDirty())).toBe(false)
+
+		await settleAll(editor)
+		expect(editor.page(0)?.sourceTexts.filter(value => value.includes("City"))).toEqual([])
+
+		const bytes = await save(opened)
+
+		expect(await read(bytes, "word/document.xml")).not.toContain("London")
+
+		expect(editor.execute({ type: "merge.preview", record: -1 })).toBe(true)
+		expect(shown()).toEqual(all("«City»"))
+	})
+
+	it("takes a merge field name with combining marks, but not one starting with one", () => {
+		for (const name of ["ชื่อ", "पहला नाम"]) expect(insertableMergeField(name, undefined), name).toBe(true)
+
+		expect(insertableMergeField("\u0301name", undefined)).toBe(false)
 	})
 
 	it("inserts merge fields for headings outside Word's own names", async () => {

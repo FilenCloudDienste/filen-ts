@@ -339,22 +339,50 @@ describe("field updates while paged layout is suspended", () => {
 			'<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>' +
 			'<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>'
 		const { editor } = await pagedEditor(buildDocx({ body: toc + page + p("Plain") }))
-		const UPDATES = ["field.update", "field.updateAll", "toc.insert", "toc.update"] as const
+		const UPDATES = ["field.update", "field.updateAll", "toc.insert", "toc.insertFigures", "toc.update", "index.insert"] as const
 		const enabled = (): Record<string, boolean> =>
 			Object.fromEntries(UPDATES.map(type => [type, editor.snapshot().enabled[type]] as const))
 
 		caret(editor, at(editor, "Page") + 5)
-		expect(enabled()).toEqual({ "field.update": true, "field.updateAll": true, "toc.insert": true, "toc.update": true })
+		expect(enabled()).toEqual({
+			"field.update": true,
+			"field.updateAll": true,
+			"toc.insert": true,
+			"toc.insertFigures": true,
+			"toc.update": true,
+			"index.insert": true
+		})
 
 		editor.suspend()
-		expect(enabled()).toEqual({ "field.update": false, "field.updateAll": false, "toc.insert": false, "toc.update": false })
+		expect(enabled()).toEqual({
+			"field.update": false,
+			"field.updateAll": false,
+			"toc.insert": false,
+			"toc.insertFigures": false,
+			"toc.update": false,
+			"index.insert": false
+		})
 		// Refused, not left waiting for a layout that does not come.
 		expect(await run(editor, { type: "field.updateAll" })).toBe(false)
+
+		const before = editor.session.state.doc
+
+		editor.session.dispatch(editor.session.state.tr.insertText("x"))
+		expect(editor.execute({ type: "index.insert" })).toBe(false)
+		expect(await run(editor, { type: "history.undo" })).toBe(true)
+		expect(editor.session.state.doc.eq(before)).toBe(true)
 		// Inserting a field computes its result from the pages as they are: still offered.
 		expect(editor.snapshot().enabled["insert.pageNumber"]).toBe(true)
 
 		editor.resume()
-		expect(enabled()).toEqual({ "field.update": true, "field.updateAll": true, "toc.insert": true, "toc.update": true })
+		expect(enabled()).toEqual({
+			"field.update": true,
+			"field.updateAll": true,
+			"toc.insert": true,
+			"toc.insertFigures": true,
+			"toc.update": true,
+			"index.insert": true
+		})
 		editor.dispose()
 	})
 })

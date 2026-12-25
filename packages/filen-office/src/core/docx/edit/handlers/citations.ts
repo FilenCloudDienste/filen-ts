@@ -86,7 +86,7 @@ async function insertBibliography(editor: PagedEditor): Promise<boolean> {
 	return editor.session === session && (await insertField(editor, BIBLIOGRAPHY_FIELD_CODE, { sources }))
 }
 
-// The top-level stories of the source holding merge fields (their sessions made for a preview), by document.
+// The stories of the source, text boxes too, holding merge fields (their sessions made for a preview), by document.
 const mergeStoriesOf = new WeakMap<DocxModel, readonly number[]>()
 
 function mergeStories(model: DocxModel): readonly number[] {
@@ -94,11 +94,11 @@ function mergeStories(model: DocxModel): readonly number[] {
 
 	if (found !== undefined) return found
 
-	// Each part's top-level stories by their first item (stories of a part do not overlap).
+	// Each part's stories by their first item: they do not overlap, but for a text box, within the story holding it.
 	const byPart = new Map<number, Story[]>()
 
 	for (const story of model.stories) {
-		if (story.parent >= 0 || story.item < 0 || model.parts[story.part] === undefined) continue
+		if (story.item < 0 || model.parts[story.part] === undefined) continue
 
 		let list = byPart.get(story.part)
 
@@ -119,8 +119,6 @@ function mergeStories(model: DocxModel): readonly number[] {
 
 		stories.sort((a, b) => a.item - b.item)
 
-		const ends = stories.map(story => part.end(story.item))
-
 		for (let field = 0; field < part.fields.count; field++) {
 			const begin = part.fields.begin[field] ?? -1
 			// The last story starting at or before `begin`.
@@ -137,9 +135,12 @@ function mergeStories(model: DocxModel): readonly number[] {
 				} else high = middle - 1
 			}
 
-			const story = stories[at]
+			let story = stories[at]
 
-			if (story === undefined || marked.has(story.index) || begin >= (ends[at] ?? -1)) continue
+			// After a text box that ended: in the story holding it, or further out.
+			while (story !== undefined && begin >= part.end(story.item)) story = model.stories[story.parent]
+
+			if (story === undefined || marked.has(story.index)) continue
 			if (part.fieldType(field) === "MERGEFIELD") marked.add(story.index)
 		}
 	}

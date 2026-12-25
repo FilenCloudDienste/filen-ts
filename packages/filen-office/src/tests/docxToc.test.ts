@@ -1,6 +1,6 @@
 import type { Node as ProseMirrorNode } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { bytesSource, OpcPackage } from "@filen/office/core/opc"
 import { docxSchema, type DocxEditContext, type DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
@@ -9,8 +9,9 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { sessionBookmarks } from "../core/docx/fields/bookmarks"
 import { parseFieldCode } from "../core/docx/fields/evaluate"
 import { tocOptions, tocRegions } from "../core/docx/fields/toc"
+import { PagedGeometry } from "../core/docx/paged/geometry"
 import { isDeleted, markable } from "../core/docx/review/track"
-import { STYLES_PART } from "./docxEditFixtures"
+import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, savedDigest, pageDigest, settleAll } from "./pagedFixtures"
 
@@ -206,6 +207,305 @@ describe("tables of contents", () => {
 		expect(regions[0]?.updatable).toBe(true)
 		expect(reopened.editor.session.state.doc.nodeAt((regions[0]?.from ?? 0) + 1)?.attrs["src"]).toBeGreaterThan(0)
 		expect(pageDigest(reopened.editor.layout)).toEqual(await savedDigest(bytes))
+	})
+
+	describe("inserted over a selection", () => {
+		const LIST = [
+			p("Start of text"),
+			heading(1, "Alpha one"),
+			p("Text one."),
+			heading(2, "Beta two"),
+			heading(1, "Gamma three"),
+			p("Text three.")
+		].join("")
+
+		async function insertOver(
+			opened: Opened,
+			from: string,
+			to: string,
+			command: DocxEditorCommand = { type: "toc.insert", levels: 3, hyperlinks: true }
+		): Promise<{ readonly listed: string[]; readonly bookmarks: number; readonly update: () => Promise<string[]> }> {
+			const { editor } = opened
+			const session = editor.session
+			const before = session.state.doc
+			const start = find(before, from)
+			const end = to === "" ? start : find(before, to) + to.length
+			const table = (): string[] => {
+				const region = tocRegions(session).at(-1)
+
+				// Without the end's own paragraph (a table of one entry).
+				return entries(session.state.doc, region?.from ?? 0, region?.to ?? 0)
+					.map(line => line.replace(/\t\[.*$/, ""))
+					.filter(Boolean)
+			}
+			const styles = (): unknown[] => {
+				const region = tocRegions(session).at(-1)
+				const out: unknown[] = []
+
+				session.state.doc.nodesBetween(region?.from ?? 0, region?.to ?? 0, node => {
+					if (node.type === nodes.paragraph) out.push(node.attrs["styleId"])
+				})
+
+				return out
+			}
+
+			session.dispatch(session.state.tr.setSelection(TextSelection.create(before, start, end)))
+			expect(await editor.execute(command)).toBe(true)
+			await settleAll(editor)
+
+			const listed = table()
+			const levels = styles()
+			const after = session.state.doc
+			const bookmarks = sessionBookmarks(session).list.filter(bookmark => bookmark.name.startsWith("_Toc")).length
+
+			// One undo step.
+			expect(await editor.execute({ type: "history.undo" })).toBe(true)
+			expect(session.state.doc.eq(before)).toBe(true)
+			expect(await editor.execute({ type: "history.redo" })).toBe(true)
+			expect(session.state.doc.eq(after)).toBe(true)
+
+			return {
+				listed,
+				bookmarks,
+				// The table's entries once updated, at the levels they were listed at.
+				update: async () => {
+					// Not tracked: the old table goes.
+					opened.context.review.tracking = false
+					expect(await editor.execute({ type: "toc.update", pagesOnly: false })).toBe(true)
+					await settleAll(editor)
+					expect(styles()).toEqual(levels)
+
+					return table()
+				}
+			}
+		}
+
+		it("leaves out a heading selected whole", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "Alpha one", "Alpha one")
+
+			expect(listed).toEqual(["Beta two", "Gamma three"])
+			expect(bookmarks).toBe(2)
+			expect(await update()).toEqual(listed)
+		})
+
+		it("lists what is left of a heading selected in part", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "Alpha ", "Alpha ")
+
+			expect(listed).toEqual(["one", "Beta two", "Gamma three"])
+			expect(bookmarks).toBe(3)
+			expect(await update()).toEqual(listed)
+		})
+
+		it("lists what is left before and after a selection within headings", async () => {
+			for (const [from, to, left] of [
+				["one", "Gamma ", ["Alpha", "three"]],
+				["pha", "pha", ["Al", "one", "Beta two", "Gamma three"]]
+			] as const) {
+				const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), from, to)
+
+				expect(listed).toEqual(left)
+				expect(bookmarks).toBe(left.length)
+				expect(await update()).toEqual(listed)
+			}
+		})
+
+		it("lists both halves of a heading the table splits", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "one", "")
+
+			expect(listed).toEqual(["Alpha", "one", "Beta two", "Gamma three"])
+			expect(bookmarks).toBe(4)
+			expect(await update()).toEqual(listed)
+		})
+
+		it("lists two headings joined by the deletion once, at the level left", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "Alpha one", "Gamma ")
+
+			expect(listed).toEqual(["three"])
+			expect(bookmarks).toBe(1)
+			expect(await update()).toEqual(listed)
+		})
+
+		it("lists no heading whose rest joins a paragraph of text", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "of text", "Alpha ")
+
+			expect(listed).toEqual(["Beta two", "Gamma three"])
+			expect(bookmarks).toBe(2)
+			expect(await update()).toEqual(listed)
+		})
+
+		it("lists the heading left of a selection from a paragraph's start into it", async () => {
+			const { listed, bookmarks, update } = await insertOver(await open(spec(LIST)), "Start of text", "Alpha ")
+
+			expect(await update()).toEqual(listed)
+			expect(bookmarks).toBe(listed.length)
+		})
+
+		it("gives a heading a bookmark for one that starts in the text removed", async () => {
+			const marked =
+				'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">Old </w:t></w:r><w:bookmarkStart w:id="5" w:name="_Toc111"/>' +
+				'<w:r><w:t xml:space="preserve">and </w:t></w:r><w:r><w:t>new</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p>'
+			const opened = await open(spec(marked + p("Text.")))
+			const { listed } = await insertOver(opened, "Old ", "and ")
+			const doc = opened.editor.session.state.doc
+			const codes: string[] = []
+
+			doc.descendants(node => {
+				if (node.type === nodes.field) codes.push(node.attrs["instruction"] as string)
+			})
+			expect(listed).toEqual(["new"])
+			expect(codes).toHaveLength(1)
+			expect(codes[0]).not.toContain("_Toc111")
+			expect(sessionBookmarks(opened.editor.session).byName.has(codes[0]?.trim().split(" ")[1]?.toLowerCase() ?? "")).toBe(true)
+		})
+
+		it("leaves out a caption whose number is removed", async () => {
+			const caption = (text: string): string =>
+				`<w:p><w:r><w:t xml:space="preserve">Figure </w:t></w:r><w:fldSimple w:instr=" SEQ Figure \\* ARABIC "><w:r><w:t>1</w:t></w:r></w:fldSimple><w:r><w:t xml:space="preserve"> ${text}</w:t></w:r></w:p>`
+			const { listed } = await insertOver(await open(spec(caption("Cat") + p("Text.") + caption("Dog"))), "Figure ", " Cat", {
+				type: "toc.insertFigures",
+				label: "Figure",
+				hyperlinks: true
+			})
+			const part = await insertOver(await open(spec(caption("Cat") + p("Text.") + caption("Dog"))), "Figure ", " C", {
+				type: "toc.insertFigures",
+				label: "Figure",
+				hyperlinks: true
+			})
+
+			expect(listed).toEqual(["Figure 1 Dog"])
+			expect(part.listed).toEqual(["Figure 1 Dog"])
+		})
+
+		it("lists each heading without its text recorded deleted while tracking", async () => {
+			const opened = await open(spec(LIST))
+
+			opened.context.identity.author = "Ann Lee"
+			opened.context.review.tracking = true
+
+			expect((await insertOver(opened, "Alpha one", "Alpha one")).listed).toEqual(["Beta two", "Gamma three"])
+
+			const joined = await open(spec(LIST))
+
+			for (const [from, to, left] of [
+				["pha", "pha", ["Al", "one", "Beta two", "Gamma three"]],
+				["one", "", ["Alpha", "one", "Beta two", "Gamma three"]],
+				["Start of text", "Alpha ", ["one", "Beta two", "Gamma three"]]
+			] as const) {
+				const split = await open(spec(LIST))
+
+				split.context.identity.author = "Ann Lee"
+				split.context.review.tracking = true
+
+				const { listed, bookmarks, update } = await insertOver(split, from, to)
+
+				expect(listed).toEqual(left)
+				expect(bookmarks).toBe(left.length)
+				expect(await update()).toEqual(listed)
+			}
+
+			joined.context.identity.author = "Ann Lee"
+			joined.context.review.tracking = true
+
+			expect((await insertOver(joined, "one", "Gamma ")).listed).toEqual(["Alpha", "three"])
+
+			const doc = joined.editor.session.state.doc
+
+			// Each entry's bookmark starts at its own heading, not before the table.
+			expect(sessionBookmarks(joined.editor.session).list.map(({ from }) => doc.textBetween(from, doc.resolve(from).end()))).toEqual([
+				"Alpha one",
+				"three"
+			])
+		})
+
+		it("lists what is left between paragraphs of different styles as the first one's style has it, tracked or not", async () => {
+			for (const [from, to, left] of [
+				["one", "Beta ", ["Alpha", "two", "Gamma three"]],
+				["two", "Gamma ", ["Alpha one", "Beta", "three"]],
+				["Beta two", "Gamma ", ["Alpha one", "three"]],
+				["three", "Text three", ["Alpha one", "Beta two", "Gamma", "."]],
+				["of text", "Alpha ", ["Beta two", "Gamma three"]]
+			] as const)
+				for (const tracking of [false, true]) {
+					const opened = await open(spec(LIST))
+
+					opened.context.identity.author = "Ann Lee"
+					opened.context.review.tracking = tracking
+
+					const { listed, bookmarks, update } = await insertOver(opened, from, to)
+
+					expect(listed, `${from} to ${to}, ${tracking ? "tracked" : "not tracked"}`).toEqual(left)
+					expect(bookmarks).toBe(left.length)
+					expect(await update()).toEqual(listed)
+				}
+		})
+
+		it("lists the numbers the headings have with the table in place", async () => {
+			const level = (ilvl: number, text: string): string =>
+				`<w:lvl w:ilvl="${String(ilvl)}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="${text}"/></w:lvl>`
+			const numbered = (id: number, name: string, ilvl: number): string =>
+				`<w:style w:type="paragraph" w:styleId="Heading${String(id)}"><w:name w:val="${name}"/><w:pPr><w:numPr><w:ilvl w:val="${String(ilvl)}"/><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="${String(ilvl)}"/></w:pPr></w:style>`
+			const source = (body: string): SyntheticDocx => ({
+				body,
+				parts: [
+					STYLES_PART(numbered(1, "heading 1", 0) + numbered(2, "heading 2", 1)),
+					NUMBERING_PART(
+						`<w:abstractNum w:abstractNumId="0">${level(0, "%1.")}${level(1, "%1.%2")}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>`
+					)
+				],
+				relationships: [
+					{ id: "rIdS", type: "styles", target: "styles.xml" },
+					{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+				]
+			})
+
+			for (const [from, to, left, tracked = left] of [
+				["one", "", ["1.\tAlpha", "2.\tone", "2.1\tBeta two", "3.\tGamma three"]],
+				["one", "Beta ", ["1.\tAlpha", "2.\ttwo", "3.\tGamma three"]],
+				// Tracked, the rest of the heading is drawn on the line of the paragraph deleted, without a number.
+				["Start of text", "Alpha ", ["1.\tone", "1.1\tBeta two", "2.\tGamma three"], ["one", "1.1\tBeta two", "1.\tGamma three"]],
+				// The heading stays, empty, and counts.
+				["Alpha one", "Alpha one", ["1.1\tBeta two", "2.\tGamma three"]]
+			] as const)
+				for (const tracking of [false, true]) {
+					const opened = await open(source(LIST))
+
+					opened.context.identity.author = "Ann Lee"
+					opened.context.review.tracking = tracking
+
+					const { listed, update } = await insertOver(opened, from, to)
+
+					expect(listed, `${from} to ${to}, ${tracking ? "tracked" : "not tracked"}`).toEqual(tracking ? tracked : left)
+					expect(await update()).toEqual(listed)
+				}
+
+			// Read again once the table is in place only where the insertion can change them: splitting unnumbered text none.
+			const count = vi.spyOn(PagedGeometry.prototype, "markerText")
+
+			for (const [at, reads] of [
+				["Text one", 3],
+				["one", 8]
+			] as const) {
+				const opened = await open(source(LIST))
+				const { editor } = opened
+
+				caretAt(editor, find(editor.session.state.doc, at) + 2)
+				count.mockClear()
+				expect(await editor.execute({ type: "toc.insert", levels: 3, hyperlinks: true })).toBe(true)
+				await settleAll(editor)
+				expect(count.mock.calls.length, at).toBe(reads)
+			}
+
+			count.mockRestore()
+
+			const cell = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="9000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${LIST}</w:tc></w:tr></w:tbl>${p("End")}`
+
+			expect((await insertOver(await open(source(cell)), "one", "")).listed).toEqual([
+				"1.\tAlpha",
+				"2.\tone",
+				"2.1\tBeta two",
+				"3.\tGamma three"
+			])
+		})
 	})
 
 	it("undoes an insertion with its page numbers in one step", async () => {

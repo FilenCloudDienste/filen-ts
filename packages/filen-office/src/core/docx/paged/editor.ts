@@ -187,6 +187,7 @@ export class PagedEditor {
 	private flushQueued = false
 	private flushing = false
 	private finalSeen = false
+	private completeValue: boolean
 	private disposed = false
 	private readonly unsubscribe: (() => void)[] = []
 	// Which side of a line wrap the caret is drawn on, and the x vertical motion keeps.
@@ -273,6 +274,7 @@ export class PagedEditor {
 		// Features changing other stories with an edit (controls bound to one node) get their sessions here.
 		this.unsubscribe.push(hostStories(init.session.context, story => this.storySession(story)))
 		this.finalSeen = init.layout.final
+		this.completeValue = init.layout.final
 		this.trackingSeen = this.writtenTracking()
 		this.protectionSeen = init.session.context.protectionChange
 		this.unsubscribe.push(init.layout.subscribe(event => this.onLayout(event)))
@@ -790,6 +792,12 @@ export class PagedEditor {
 
 	get pageCount(): number {
 		return this.shown.length
+	}
+
+	// Whether the pages shown have been laid out to the document's end once: pageCount is the document's from then
+	// on (while an edit is laid out, the one before it), not that of the first pages.
+	get complete(): boolean {
+		return this.completeValue
 	}
 
 	// Whether layout has caught up with every edit.
@@ -1921,7 +1929,10 @@ export class PagedEditor {
 		// Pages laid out away from the view are evicted once indexed (before they go out), those in view laid out again.
 		if (changed.length > 0) this.keepResident(changed)
 
-		if (layout.final) this.refreshStale(this.visible.first, this.visible.last, changed)
+		if (layout.final) {
+			this.completeValue = true
+			this.refreshStale(this.visible.first, this.visible.last, changed)
+		}
 
 		for (const index of this.swapped) if (index < this.shown.length && !changed.includes(index)) changed.push(index)
 

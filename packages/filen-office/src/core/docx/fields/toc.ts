@@ -606,18 +606,28 @@ export function tocAt(session: DocxEditorSession): TocRegion | undefined {
 
 export interface TocEntry {
 	readonly level: number
-	// The heading's list number as drawn ("1.2\t"), and its text.
+	// The heading's list number as the pages draw it now ("1.2\t"; see renumberToc), and its text.
 	readonly number: string
 	readonly text: string
-	// The heading paragraph and the bookmark an entry links to (one an update adds when it has none).
-	readonly pos: number
-	readonly node: Node
+	// Where the heading's content starts and ends in the session's document, and the bookmark an entry links to
+	// (one an update adds when it has none).
+	readonly from: number
+	readonly to: number
 	readonly bookmark: DocxBookmark | undefined
 }
 
-// The headings a table with `options` lists, outside [skipFrom, skipTo) (the table itself).
-export function tocEntries(host: FieldHost, session: DocxEditorSession, options: TocOptions, skipFrom: number, skipTo: number): TocEntry[] {
-	const doc = session.state.doc
+// The headings a table with `options` lists, outside [skipFrom, skipTo) (the table itself); with `around`, as they
+// read once those steps have made room for it: what it replaces removed, the paragraph it splits in its halves.
+export function tocEntries(
+	host: FieldHost,
+	session: DocxEditorSession,
+	options: TocOptions,
+	skipFrom: number,
+	skipTo: number,
+	around?: Transaction
+): TocEntry[] {
+	const doc = around?.doc ?? session.state.doc
+	const back = around?.mapping.invert()
 	const context = session.context
 	const levelOf = outlineLevels(session)
 	const formats = session.formats
@@ -699,9 +709,12 @@ export function tocEntries(host: FieldHost, session: DocxEditorSession, options:
 
 		if (text === "") return false
 
-		const number = caption === undefined ? (host.pages?.markerAt(session, pos + 1) ?? "") : ""
+		const start = pos + 1
+		const end = pos + node.nodeSize - 1
+		const from = back?.map(start, -1) ?? start
+		const number = caption === undefined ? (host.pages?.markerAt(session, from) ?? "") : ""
 
-		entries.push({ level, number, text, pos, node, bookmark: tocBookmarks.get(pos) })
+		entries.push({ level, number, text, from, to: back?.map(end, 1) ?? end, bookmark: tocBookmarks.get(pos) })
 
 		return false
 	})
@@ -795,6 +808,19 @@ export interface TocBuildInput {
 	readonly tail?: "whole" | "open" | undefined
 }
 
+// `value` as inline content: its text with `text`, its tabs and line breaks with `rest`.
+function textContent(value: string, text: readonly Mark[], rest: readonly Mark[]): Node[] {
+	const out: Node[] = []
+
+	for (const piece of value.split(/(\t|\n)/)) {
+		if (piece === "\t") out.push(nodes.tab.create(null, null, rest))
+		else if (piece === "\n") out.push(nodes.break.create(null, null, rest))
+		else if (piece !== "") out.push(docxSchema.text(piece, text))
+	}
+
+	return out
+}
+
 export function buildToc(input: TocBuildInput): TocBuild {
 	const { session, instruction, entries } = input
 	const context = session.context
@@ -824,21 +850,13 @@ export function buildToc(input: TocBuildInput): TocBuild {
 		const textMarks: readonly Mark[] =
 			hyperlinkStyle === undefined ? link : marks.char_style.create({ styleId: hyperlinkStyle }).addToSet(link)
 		const content: Node[] = []
-		const text = (value: string, with_: readonly Mark[]): void => {
-			for (const piece of value.split(/(\t|\n)/)) {
-				if (piece === "\t") content.push(nodes.tab.create(null, null, link))
-				else if (piece === "\n") content.push(nodes.break.create(null, null, link))
-				else if (piece !== "") content.push(docxSchema.text(piece, with_))
-			}
-		}
 
-		text(entry.number, textMarks)
-		text(entry.text, textMarks)
+		content.push(...textContent(entry.number, textMarks, link), ...textContent(entry.text, textMarks, link))
 
 		const numbered = options.omit === undefined || entry.level < options.omit[0] || entry.level > options.omit[1]
 
 		if (numbered) {
-			if (options.separator !== undefined) text(options.separator, page)
+			if (options.separator !== undefined) content.push(...textContent(options.separator, page, link))
 			else content.push(nodes.tab.create(null, null, page))
 
 			content.push(
@@ -938,14 +956,65 @@ function entryParagraph(
 	return nodes.paragraph.create(attrs, content)
 }
 
-// Puts the bookmarks of `build` around their headings' text (`tr` maps positions of the document the
-// entries were collected from).
+// Puts the bookmarks of `build` around their headings' text (`tr`: a transaction of the session's document), what it
+// put at their ends outside.
 export function addTocBookmarks(tr: Transaction, build: TocBuild): void {
-	for (const { entry, name, id } of [...build.bookmarks].sort((a, b) => b.entry.pos - a.entry.pos)) {
-		const from = tr.mapping.map(entry.pos + 1, -1)
-		const to = tr.mapping.map(entry.pos + entry.node.nodeSize - 1, 1)
+	for (const { entry, name, id } of [...build.bookmarks].sort((a, b) => b.entry.from - a.entry.from)) {
+		const from = tr.mapping.map(entry.from, 1)
+		const to = tr.mapping.map(entry.to, -1)
 
 		insertBookmark(tr, from, to, id, name)
+	}
+}
+
+// Gives the entries of `region`, a table built from `entries`, the list numbers of `now`: the same headings once laid
+// out with the table in place. Leaves the entries alone when the headings are others by then, and one that no longer
+// starts with its number.
+export function renumberToc(tr: Transaction, region: TocRegion, entries: readonly TocEntry[], now: readonly TocEntry[]): void {
+	if (now.length !== entries.length) return
+
+	const starts: number[] = []
+
+	tr.doc.nodesBetween(region.from, region.to, (node, pos) => {
+		if (node.type !== nodes.paragraph) return true
+
+		starts.push(pos + 1)
+
+		return false
+	})
+
+	for (let k = entries.length - 1; k >= 0; k--) {
+		const before = entries[k]?.number ?? ""
+		const number = now[k]?.number ?? ""
+		const start = starts[k]
+
+		if (start === undefined || before === number) continue
+
+		const paragraph = tr.doc.resolve(start).parent
+		let offset = 0
+		let first: Node | undefined
+
+		// The first entry's paragraph starts with the table's code.
+		for (let index = 0; index < paragraph.childCount && first === undefined; index++) {
+			const child = paragraph.child(index)
+
+			if (child.type === nodes.field_char || !shows(child)) offset += child.nodeSize
+			else first = child
+		}
+
+		if (
+			first === undefined ||
+			paragraph.textBetween(offset, Math.min(offset + before.length, paragraph.content.size), null, leaf =>
+				leaf.type === nodes.tab ? "\t" : leaf.type === nodes.break ? "\n" : "\ufffc"
+			) !== before
+		)
+			continue
+
+		tr.replaceWith(
+			start + offset,
+			start + offset + before.length,
+			textContent(number, first.marks, marks.char_style.removeFromSet(first.marks))
+		)
 	}
 }
 
