@@ -132,6 +132,22 @@ export function straddles(range: SheetRange, shift: AxisShift): boolean {
 	return !inBand(range, shift) && meetsMoved(range, shift)
 }
 
+// Where the cells of a range are after the edit, a range only partly in the band cut at the band's edges.
+export function shiftRangeCells(range: SheetRange, shift: AxisShift): SheetRange[] {
+	const { band } = shift
+
+	if (band === undefined || !straddles(range, shift)) return [shiftRange(range, shift)].filter(part => part !== null)
+
+	const [start, end] = shift.axis === "rows" ? (["startCol", "endCol"] as const) : (["startRow", "endRow"] as const)
+	const inside = shiftRange({ ...range, [start]: Math.max(range[start], band.start), [end]: Math.min(range[end], band.end) }, shift)
+
+	return [
+		...(range[start] < band.start ? [{ ...range, [end]: band.start - 1 }] : []),
+		...(inside === null ? [] : [inside]),
+		...(range[end] > band.end ? [{ ...range, [start]: band.end + 1 }] : [])
+	]
+}
+
 // The cells the edit deletes (null for an insert): a run of whole rows or columns, or the band's part of it.
 export function deletedCells(shift: AxisShift): SheetRange | null {
 	if (shift.type !== "delete") return null

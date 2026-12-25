@@ -7,6 +7,7 @@ import {
 	CellKind,
 	type XlsxDefinedName,
 	type XlsxFormula,
+	type XlsxFormulaTable,
 	type XlsxSheetEntry,
 	type XlsxSheetModel,
 	type XlsxSheetView,
@@ -838,7 +839,7 @@ function planSheet(
 	if (plan.changes.length > 0) {
 		formulaPlans.set(entry.id, plan)
 
-		if (!folded) steps.push(formulaStep(workbook, model, plan.changes, plan.cells))
+		if (!folded) steps.push(formulaStep(workbook, model, plan.changes, plan.cells, shift === null ? [] : [shift]))
 	}
 
 	if (shift !== null) {
@@ -937,12 +938,43 @@ function shiftDimension(markup: string, job: RefJob): string {
 	return markup.slice(0, ref.index) + ref[0].replace(ref[1] ?? "", text) + markup.slice(ref.index + ref[0].length)
 }
 
-// Formula records written, the rows of `cells` (rows, cols) with them.
+// The ranges the formulas a resize added (XlsxFormulaTable.resize) had before a formulaStep was last applied, and before it
+// was last reverted, by id: a range the moves cut does not grow back with the opposite moves.
+export interface ResizedRefs {
+	readonly before: Map<number, SheetRange | null>
+	readonly after: Map<number, SheetRange | null>
+}
+
+export function resizedRefs(): ResizedRefs {
+	return { before: new Map(), after: new Map() }
+}
+
+// The formulas resizes added for one, one after the other, without those `changed` names and what was added for them.
+export function* resizedFrom(
+	table: XlsxFormulaTable,
+	id: number,
+	changed: { readonly has: (id: number) => boolean }
+): Generator<number, void> {
+	const waiting = [...table.resizesOf(id)]
+
+	for (let resized = waiting.pop(); resized !== undefined; resized = waiting.pop()) {
+		if (changed.has(resized)) continue
+
+		yield resized
+
+		waiting.push(...table.resizesOf(resized))
+	}
+}
+
+// Formula records written, the rows of `cells` (rows, cols) with them. `shifts`: the moves of the sheet's cells they are
+// of, one after the other. `resizes`: kept from one apply or revert to the next.
 export function formulaStep(
 	workbook: XlsxWorkbookModel,
 	model: XlsxSheetModel,
 	changes: readonly FormulaChange[],
-	cells: readonly number[]
+	cells: readonly number[],
+	shifts: readonly AxisShift[],
+	resizes = resizedRefs()
 ): Step {
 	const table = model.store.formulas
 	const store = model.store as SheetStore
@@ -960,23 +992,57 @@ export function formulaStep(
 		workbook.changes.sheetRows(model.id)
 	}
 
-	const set = (id: number, formula: XlsxFormula | string): void => {
+	// Made only for a formula given another size: one made for every edit would stay with its undo step.
+	let changed: ReadonlySet<number> | undefined
+	const write = (id: number, formula: XlsxFormula | string): void => {
 		if (typeof formula !== "string") table.set(id, formula)
 		else if (table instanceof FormulaTable) table.setText(id, formula)
 		else table.set(id, { ...table.formula(id), text: formula })
 	}
+	// A dynamic array given another size since the edit or its undo: the formulas its cell may hold by then change as the one
+	// it was does. Their range is the one they had on this side of the edit (`known`); one added since has none there, and
+	// its range goes as the cells move. `left`: takes the ranges they have on the other side.
+	const set = (
+		id: number,
+		formula: XlsxFormula | string,
+		moves: readonly AxisShift[],
+		known: ReadonlyMap<number, SheetRange | null>,
+		left: Map<number, SheetRange | null>
+	): void => {
+		write(id, formula)
+
+		if (table.resizesOf(id).length === 0) return
+
+		changed ??= new Set(changes.map(change => change.id))
+
+		for (const resized of resizedFrom(table, id, changed)) {
+			if (typeof formula === "string") {
+				write(resized, formula)
+
+				continue
+			}
+
+			const now = table.ref(resized)
+			const ref = known.get(resized) ?? moves.reduce<SheetRange | null>((range, move) => range && shiftRange(range, move), now)
+
+			left.set(resized, now)
+			write(resized, { ...formula, ref: ref ?? formula.ref })
+		}
+	}
 
 	return {
 		apply: () => {
-			for (const change of changes) set(change.id, change.after)
+			for (const change of changes) set(change.id, change.after, shifts, resizes.after, resizes.before)
 
 			mark()
 		},
 		revert: () => {
+			const back = shifts.map((shift): AxisShift => ({ ...shift, type: shift.type === "insert" ? "delete" : "insert" })).reverse()
+
 			for (let k = changes.length - 1; k >= 0; k--) {
 				const change = changes[k] as FormulaChange
 
-				set(change.id, change.before)
+				set(change.id, change.before, back, resizes.before, resizes.after)
 			}
 		}
 	}

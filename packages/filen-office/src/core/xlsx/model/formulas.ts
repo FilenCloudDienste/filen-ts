@@ -19,6 +19,8 @@ export class FormulaTable implements XlsxFormulaTable {
 	private readonly masters = new Map<number, number>()
 	// A master's own cell from its ref's top-left, by id, where it is not that cell (XlsxFormula.masterOffset).
 	private readonly offsets = new Map<number, { readonly row: number; readonly col: number }>()
+	// The formulas added in place of one with another ref (resize), by its id.
+	private readonly resizes = new Map<number, number[]>()
 	private chars = 0
 	// Whether a formula's text holds a bracket outside strings, by id (0 not yet judged, 1 no, 2 yes): kept from the
 	// first ask, so structure edits do not scan every text again.
@@ -124,6 +126,20 @@ export class FormulaTable implements XlsxFormulaTable {
 		this.write(id, formula)
 
 		return id
+	}
+
+	resize(id: number, ref: SheetRange): number {
+		const resized = this.add({ ...this.formula(id), ref })
+		const known = this.resizes.get(id)
+
+		if (known === undefined) this.resizes.set(id, [resized])
+		else known.push(resized)
+
+		return resized
+	}
+
+	resizesOf(id: number): readonly number[] {
+		return this.resizes.get(id) ?? []
 	}
 
 	set(id: number, formula: XlsxFormula): void {

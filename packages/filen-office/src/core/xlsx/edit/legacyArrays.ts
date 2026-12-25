@@ -53,6 +53,63 @@ export function arrayRefs(model: XlsxSheetModel): SheetRange[] {
 	})
 }
 
+// Ranges halved over and over, by first row and by first column in turn, with the area each part spans.
+interface RangePart extends SheetRange {
+	// Of a part not halved any more.
+	readonly ranges: readonly SheetRange[]
+	readonly halves: readonly RangePart[]
+}
+
+// Ranges a part holds at most without being halved.
+const PART_RANGES = 8
+
+function rangePart(ranges: readonly SheetRange[], byRow: boolean): RangePart {
+	const area = { startRow: Infinity, startCol: Infinity, endRow: -1, endCol: -1 }
+
+	for (const range of ranges) {
+		area.startRow = Math.min(area.startRow, range.startRow)
+		area.startCol = Math.min(area.startCol, range.startCol)
+		area.endRow = Math.max(area.endRow, range.endRow)
+		area.endCol = Math.max(area.endCol, range.endCol)
+	}
+
+	if (ranges.length <= PART_RANGES) return { ...area, ranges, halves: [] }
+
+	const sorted = [...ranges].sort(byRow ? (a, b) => a.startRow - b.startRow : (a, b) => a.startCol - b.startCol)
+	const middle = sorted.length >>> 1
+
+	return { ...area, ranges: [], halves: [rangePart(sorted.slice(0, middle), !byRow), rangePart(sorted.slice(middle), !byRow)] }
+}
+
+function holdsCell(range: SheetRange, row: number, col: number): boolean {
+	return row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol
+}
+
+// Finds the range holding a cell, of several the one starting furthest down, then right. Of ranges that do not overlap,
+// however they lie on the sheet, only the few near the cell are looked at.
+export function rangeFinder(ranges: readonly SheetRange[]): (row: number, col: number) => SheetRange | null {
+	const whole = rangePart(ranges, true)
+
+	const find = (part: RangePart, row: number, col: number, found: SheetRange | null): SheetRange | null => {
+		if (!holdsCell(part, row, col)) return found
+
+		for (const range of part.ranges)
+			if (
+				holdsCell(range, row, col) &&
+				(found === null ||
+					range.startRow > found.startRow ||
+					(range.startRow === found.startRow && range.startCol > found.startCol))
+			)
+				found = range
+
+		for (const half of part.halves) found = find(half, row, col, found)
+
+		return found
+	}
+
+	return (row, col) => find(whole, row, col, null)
+}
+
 // The live legacy arrays over more than one cell whose range meets `range`: their first cell still holds them.
 export function legacyArraysIn(model: XlsxSheetModel, range: SheetRange): LegacyArray[] {
 	const store = model.store as SheetStore

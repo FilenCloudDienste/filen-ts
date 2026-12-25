@@ -245,6 +245,10 @@ export interface XlsxFormulaTable {
 	// A shared child's text as its own cell would hold it: the master's moved to the child.
 	expanded(id: number, row: number, col: number): string
 	add(formula: XlsxFormula): number
+	// Adds a dynamic array's formula again, spilling over another range.
+	resize(id: number, ref: SheetRange): number
+	// The formulas `resize` added for one.
+	resizesOf(id: number): readonly number[]
 	set(id: number, formula: XlsxFormula): void
 }
 

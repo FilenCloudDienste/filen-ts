@@ -1,6 +1,7 @@
 import type { SheetId, SheetRange } from "../../sheet/protocol"
 import type { FormulaChange } from "../refs/cells"
-import { formulaStep, type RefPlan } from "../refs/plan"
+import type { AxisShift } from "../refs/axis"
+import { formulaStep, resizedFrom, resizedRefs, type RefPlan, type ResizedRefs } from "../refs/plan"
 import type { SheetStore } from "../model/store"
 import { ENTRY_BYTES, CellLog, type CellState } from "./history"
 import type { XlsxDocument } from "./document"
@@ -46,6 +47,16 @@ export class SpanFold {
 	removedArray = false
 	readonly cutCellNames = new Set<string>()
 	private readonly sheets = new Map<SheetId, Map<number, FoldedFormula>>()
+	// The moves whose formula changes are kept here.
+	private readonly shifts: AxisShift[] = []
+	private readonly moved: SheetId
+	// The ranges formulaStep keeps between undo and redo, by sheet.
+	private readonly resizes = new Map<SheetId, ResizedRefs>()
+
+	// `sheet`: the one whose rows or columns move.
+	constructor(sheet: SheetId) {
+		this.moved = sheet
+	}
 	// Of the ids recalculating gave a cell in place of its own, by sheet: the one it had.
 	private readonly replaced = new Map<SheetId, Map<number, number>>()
 
@@ -79,8 +90,11 @@ export class SpanFold {
 
 	// Applies the formula changes a folded plan left out and keeps them, a deletion's shared children among `lost`. The
 	// bytes kept besides.
-	formulas(document: XlsxDocument, plans: RefPlan["foldedFormulas"], deletion: boolean): number {
+	formulas(document: XlsxDocument, plans: RefPlan["foldedFormulas"], shift: AxisShift): number {
+		const deletion = shift.type === "delete"
 		let bytes = 0
+
+		this.shifts.push(shift)
 
 		for (const [sheet, { changes, cells, children }] of plans) {
 			const model = document.model(sheet)
@@ -88,7 +102,14 @@ export class SpanFold {
 
 			if (model === null || store === undefined) continue
 
-			formulaStep(document.workbook, model, changes, cells).apply()
+			const resizes = resizedRefs()
+
+			formulaStep(document.workbook, model, changes, cells, sheet === this.moved ? [shift] : [], resizes).apply()
+
+			// As they were before the first of the moves.
+			const { before } = this.resizesOf(sheet)
+
+			for (const [id, ref] of resizes.before) if (!before.has(id)) before.set(id, ref)
 
 			for (const change of changes) {
 				const formula = this.formula(sheet, change.id)
@@ -143,8 +164,10 @@ export class SpanFold {
 			if (before.formula < 0 || before.formula !== after.formula) {
 				const first = this.take(sheet, before.formula) ?? before
 
-				left.touch(sheet, log.rows[i] ?? 0, log.cols[i] ?? 0, () => first, true)
+				left.touch(sheet, log.rows[i] ?? 0, log.cols[i] ?? 0, () => first, log.direct[i] === true)
 				left.after.push(after)
+
+				if (log.spilled.has(i)) left.spilled.add(left.size - 1)
 
 				continue
 			}
@@ -171,12 +194,25 @@ export class SpanFold {
 		return before
 	}
 
+	private shiftsOf(sheet: SheetId): readonly AxisShift[] {
+		return sheet === this.moved ? this.shifts : []
+	}
+
+	private resizesOf(sheet: SheetId): ResizedRefs {
+		const known = this.resizes.get(sheet) ?? resizedRefs()
+
+		this.resizes.set(sheet, known)
+
+		return known
+	}
+
 	// The formulas' records as they were before the first folded move.
 	revertFormulas(document: XlsxDocument): void {
 		for (const [sheet, formulas] of this.sheets) {
 			const model = document.model(sheet)
 
-			if (model !== null) formulaStep(document.workbook, model, changesOf(formulas), []).revert()
+			if (model !== null)
+				formulaStep(document.workbook, model, changesOf(formulas), [], this.shiftsOf(sheet), this.resizesOf(sheet)).revert()
 		}
 	}
 
@@ -186,7 +222,8 @@ export class SpanFold {
 			const model = document.model(sheet)
 			const cells = this.cells(document, sheet).flatMap(({ row, col, formula }) => (formula.change === null ? [] : [row, col]))
 
-			if (model !== null) formulaStep(document.workbook, model, changesOf(formulas), cells).apply()
+			if (model !== null)
+				formulaStep(document.workbook, model, changesOf(formulas), cells, this.shiftsOf(sheet), this.resizesOf(sheet)).apply()
 		}
 	}
 
@@ -212,13 +249,21 @@ export class SpanFold {
 		return [...this.sheets.keys()].map(sheet => [sheet, this.cells(document, sheet).filter(cell => cell.formula.lost)])
 	}
 
-	// The cells of a sheet whose formula is folded, row by row.
+	// The cells of a sheet whose formula is folded, row by row; with those of an array that Calculate Now gave another size
+	// since.
 	private cells(document: XlsxDocument, sheet: SheetId): FoldedCell[] {
-		const formulas = this.sheets.get(sheet)
+		const store = document.store(sheet)
+		const folded = this.sheets.get(sheet)
 		const cells: FoldedCell[] = []
 
-		for (const block of document.store(sheet)?.blocks ?? []) {
-			if (block.formulas === null || formulas === undefined) continue
+		if (store === null || folded === undefined) return cells
+
+		const formulas = new Map(folded)
+
+		for (const [id, formula] of folded) for (const resized of resizedFrom(store.formulas, id, folded)) formulas.set(resized, formula)
+
+		for (const block of store.blocks) {
+			if (block.formulas === null) continue
 
 			for (let i = 0; i < block.rowCount; i++)
 				for (let k = block.rowStarts[i] ?? 0; k < (block.rowStarts[i + 1] ?? 0); k++) {

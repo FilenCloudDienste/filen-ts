@@ -260,7 +260,10 @@ export function installCircles(licenseKey: string): void {
 		prototype.recomputeVertex = function (vertex, changes) {
 			if (host !== null) outside(vertex)
 
-			return recomputeVertex.call(this, vertex, changes) || nameMoved(vertex)
+			const changed = recomputeVertex.call(this, vertex, changes)
+
+			// With another value too: what it gives is then what its readers are calculated with.
+			return nameMoved(vertex) || changed
 		}
 
 		prototype.processVertexOnCycle = function (vertex, changes) {

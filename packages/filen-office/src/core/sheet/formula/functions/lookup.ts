@@ -178,6 +178,15 @@ function tableArguments(args: PluginAst[], state: PluginState): PluginAst[] {
 	return wrapped
 }
 
+// A lookup_value as a lookup searches it: a blank cell is 0.
+function blankAsZero(value: PluginScalar): PluginScalar {
+	return value === EmptyValue ? 0 : value
+}
+
+function searchedValue(value: PluginScalar): Lookup | null {
+	return lookupValue(blankAsZero(value))
+}
+
 // VLOOKUP or HLOOKUP over any table_array: a range, an array constant or a computed array (CHOOSE({1,2},B:B,A:A),
 // FILTER, SORT, VSTACK), as Excel and LibreOffice take it (support.microsoft.com "VLOOKUP function"). The engine's own
 // gave #VALUE! for anything but a range, though its search reads an array as well; a range still searches as the
@@ -198,7 +207,7 @@ function tableLookup(name: "VLOOKUP" | "HLOOKUP"): TableLookup {
 				if (index > size) return refError()
 
 				const search = sorted ? SORTED : UNSORTED
-				const value = key === EmptyValue ? 0 : key
+				const value = blankAsZero(key)
 
 				return across ? this.doHlookup(value, table, index - 1, search) : this.doVlookup(value, table, index - 1, search)
 			}
@@ -324,7 +333,7 @@ export class LookupFunctions extends SheetFunctionPlugin {
 			state,
 			this.metadata("LOOKUP"),
 			(value: PluginScalar, where: SimpleRangeValue, result?: SimpleRangeValue) => {
-				const key = lookupValue(value)
+				const key = searchedValue(value)
 
 				if (key === null) return naError()
 
@@ -380,7 +389,7 @@ export class LookupFunctions extends SheetFunctionPlugin {
 			state,
 			this.metadata("XMATCH"),
 			(value: PluginScalar, where: SimpleRangeValue, matchMode: number, searchMode: number) => {
-				const key = lookupValue(value)
+				const key = searchedValue(value)
 				const values = vectorIn(where, this.dependencyGraph)
 
 				if (values === null) return valueError()
