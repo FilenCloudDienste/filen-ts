@@ -4,7 +4,7 @@ import { TextSelection } from "prosemirror-state"
 import { decodeUtf8, parseXml } from "../core/xml/index"
 import { Meaning } from "../core/odt/write/meaning"
 import { odtBytes } from "./odtFixtures"
-import { editOdt, saveOdt, type OdtEditing } from "./odtWriteFixtures"
+import { editOdt, paragraphAt, saveOdt, type OdtEditing } from "./odtWriteFixtures"
 import { paragraphs } from "./rtfWriteFixtures"
 
 // Paragraphs holding tracked changes (ODF 1.3 Part 3 §5.5: text:change-start/-end around an insertion, text:change
@@ -287,6 +287,62 @@ describe("an ODT paragraph with a formatting change or a deletion across paragra
 	})
 
 	it.each([
+		["the first paragraph", 'On<text:bookmark text:name="b"/>e two', "three four", 'On<text:bookmark text:name="b"/>e @<text:s/>four'],
+		[
+			"the first paragraph's start",
+			'<text:bookmark text:name="b"/>One two',
+			"three four",
+			'<text:bookmark text:name="b"/>One @<text:s/>four'
+		],
+		["the second paragraph", "One two", 'three fo<text:bookmark text:name="b"/>ur', 'One @<text:s/>fo<text:bookmark text:name="b"/>ur'],
+		[
+			"the second paragraph's end",
+			"One two",
+			'three four<text:bookmark text:name="b"/>',
+			'One @<text:s/>four<text:bookmark text:name="b"/>'
+		],
+		[
+			"the first paragraph, as a reference mark",
+			'On<text:reference-mark text:name="b"/>e two',
+			"three four",
+			'On<text:reference-mark text:name="b"/>e @<text:s/>four'
+		]
+	])("saves a tracked deletion across a paragraph mark with a point bookmark in %s", async (_, one, two, expected) => {
+		const editing = await editOdt(odtBytes({ body: `<text:p>${one}</text:p><text:p>${two}</text:p><text:p>Last</text:p>` }))
+		const { doc } = editing.session.state
+		const find = (text: string): number => {
+			let found = -1
+
+			doc.descendants((node, pos) => {
+				const at = node.isText ? (node.text ?? "").indexOf(text) : -1
+
+				if (found < 0 && at >= 0) found = pos + at
+			})
+
+			return found
+		}
+
+		editing.opened.context.identity.author = "Ann"
+		editing.opened.context.review.tracking = true
+		editing.session.dispatch(editing.session.state.tr.delete(find("two"), find("three") + 5))
+
+		const saved = (await saveOdt(editing)).bytes
+		const xml = await content(saved)
+
+		expect(officeText(xml).replace(/<text:change text:change-id="[^"]+"\/>/gu, "@")).toContain(
+			`<text:p>${expected}</text:p><text:p>Last</text:p>`
+		)
+		expect(xml).toContain("<text:p>two</text:p><text:p>three</text:p></text:deletion>")
+		expect((await editOdt(saved)).locked).toBe(0)
+	})
+
+	it("opens a deletion across paragraph marks beside a point bookmark editable", async () => {
+		const body = ACROSS.replace("Hello ", 'He<text:bookmark text:name="b"/>llo ')
+
+		expect((await editOdt(odtBytes({ body }))).locked).toBe(0)
+	})
+
+	it.each([
 		[
 			"review.acceptAll",
 			"<text:list-item><text:p>Hello bar</text:p></text:list-item><text:list-item><text:p>Two</text:p></text:list-item>"
@@ -411,6 +467,39 @@ describe("an ODT paragraph a deletion across paragraph marks split, its paragrap
 	})
 })
 
+describe("a tracked deletion across paragraphs with drop caps", () => {
+	it.each([
+		["before them", 'fo:break-before="page"'],
+		["after them", 'fo:break-after="page"'],
+		["nowhere", ""]
+	])("keeps the letters it took, the paragraphs starting a page %s", async (_, breaks) => {
+		const styles = `<style:style style:name="Standard" style:family="paragraph"/><style:style style:name="Cap" style:family="paragraph" style:parent-style-name="Standard"><style:paragraph-properties ${breaks}><style:drop-cap style:lines="2" style:length="1"/></style:paragraph-properties></style:style>`
+		const cap = (text: string): string => `<text:p text:style-name="Cap">${text}</text:p>`
+		const editing = await editOdt(
+			odtBytes({ styles, body: `<text:p>First words</text:p>${cap("Drop one")}${cap("Down two")}<text:p>Last</text:p>` })
+		)
+		// First words, D, rop one, D, own two, Last.
+		editing.opened.context.review.tracking = true
+		editing.session.dispatch(editing.session.state.tr.delete(paragraphAt(editing, 0) + 7, paragraphAt(editing, 4) + 4))
+
+		const { bytes } = await saveOdt(editing)
+
+		expect(await content(bytes)).toMatch(
+			/<text:p[^>]*>words<\/text:p><text:p text:style-name="Cap">Drop one<\/text:p><text:p text:style-name="[^"]*">Down<\/text:p><\/text:deletion>/u
+		)
+
+		const again = await editOdt(bytes)
+
+		expect(await again.editor.execute({ type: "review.rejectAll" })).toBe(true)
+		expect(paragraphs(again.session.state.doc).map(({ node }) => node.textContent)).toEqual([
+			"First words",
+			"Drop one",
+			"Down two",
+			"Last"
+		])
+	})
+})
+
 const SECTION = `<text:tracked-changes><text:changed-region xml:id="d1" text:id="d1"><text:deletion>${info("Bob")}<text:p>world</text:p><text:p>Foo</text:p></text:deletion></text:changed-region></text:tracked-changes><text:section text:name="S1"><text:p>Hello <text:change text:change-id="d1"/>bar</text:p><text:p>Other</text:p></text:section><text:p>Last</text:p>`
 
 describe("a section holding a paragraph a deletion across paragraph marks split", () => {
@@ -486,6 +575,68 @@ describe("a section holding a paragraph a deletion across paragraph marks split"
 		)
 
 		expect(editing.locked).toBeGreaterThan(0)
+	})
+})
+
+describe("text deleted in a link while changes are tracked", () => {
+	const LINK_STYLES =
+		'<style:default-style style:family="paragraph"><style:text-properties fo:font-size="12pt"/></style:default-style><style:style style:name="Standard" style:family="paragraph"/>' +
+		'<style:style style:name="Internet_20_link" style:family="text"><style:text-properties fo:color="#0000ee" style:text-underline-style="solid"/></style:style>' +
+		'<style:style style:name="Strong" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>'
+	const NAMED = ' text:style-name="Internet_20_link"'
+	const link = (inner: string, style = ""): string => `<text:a xlink:type="simple" xlink:href="https://e.com/"${style}>${inner}</text:a>`
+	const strong = '<text:span text:style-name="Strong">linked</text:span>'
+
+	it.each([
+		["without a style", link("linked")],
+		["with the link style", link("linked", NAMED)],
+		["with a character style in it", link(strong)],
+		["with the link style and a character style in it", link(strong, NAMED)]
+	])("is saved and reads back, the link %s", async (_name, markup) => {
+		// "after linked x": all of the link, some of it, across either end, the whole paragraph.
+		for (const [from, to] of [
+			[6, 12],
+			[8, 10],
+			[9, 14],
+			[3, 8],
+			[0, 14]
+		] as const) {
+			for (const text of ["", "QQ"]) {
+				const editing = await editOdt(
+					odtBytes({ styles: LINK_STYLES, body: `<text:p>after ${markup} x</text:p><text:p>End</text:p>` })
+				)
+
+				expect(editing.locked).toBe(0)
+				editing.opened.context.review.tracking = true
+
+				const { session } = editing
+				const at = first(editing) + 1
+
+				session.dispatch(session.state.tr.insertText(text, at + from, at + to))
+
+				const again = await editOdt((await saveOdt(editing)).bytes)
+
+				expect(again.locked).toBe(0)
+				expect(again.session.state.doc.textContent).toBe(session.state.doc.textContent)
+			}
+		}
+	})
+
+	it.each([
+		["as saved beside the link's style", '<text:span text:style-name="T1">nk</text:span>'],
+		["in the link's style", '<text:span text:style-name="Internet_20_link">nk</text:span>']
+	])("recorded %s keeps its paragraph editable", async (_name, record) => {
+		const editing = await editOdt(
+			odtBytes({
+				styles: LINK_STYLES,
+				automatic: '<style:style style:name="T1" style:family="text" style:parent-style-name="Internet_20_link"/>',
+				body: `<text:tracked-changes><text:changed-region xml:id="c1" text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator><dc:date>2026-12-24T21:17:00</dc:date></office:change-info><text:p>${record}</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>after ${link('li<text:change text:change-id="c1"/>ed', NAMED)} x</text:p>`
+			})
+		)
+
+		expect(editing.locked).toBe(0)
+		editing.session.dispatch(editing.session.state.tr.insertText("Z", first(editing) + 1))
+		await saveOdt(editing)
 	})
 })
 

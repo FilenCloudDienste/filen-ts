@@ -156,6 +156,12 @@ function emptyElement(name: string): string {
 	return `<w:${name}(?: [^\\s="]+="[^"]*")*\\/>`
 }
 
+// A lowered cell a cell above spans over: what it holds is not written.
+const CONTINUED_CELL = /<w:vMerge(?! w:val="restart")/u
+const PARAGRAPH_END = "</w:p>"
+// A bookmark's start still waiting for its paragraph.
+const WAITING = Number.POSITIVE_INFINITY
+
 const PAGE_BREAK_BEFORE = new RegExp(emptyElement("pageBreakBefore"), "u")
 // What precedes pageBreakBefore in CT_PPr order.
 const BREAK_BEFORE_HEAD = new RegExp(
@@ -163,7 +169,7 @@ const BREAK_BEFORE_HEAD = new RegExp(
 	"u"
 )
 const COMMENT_MARKS: ReadonlySet<string> = new Set(["commentRangeStart", "commentRangeEnd"])
-const LOWERED_COMMENT_MARK = /<w:commentRange(Start|End) w:id="([^"]*)"\/>/gu
+const LOWERED_MARK = /<w:(bookmark|commentRange)(?:Start|End)((?: [^\s="]+="[^"]*")*)\/>/gu
 const OUTLINE_LEVEL = new RegExp(emptyElement("outlineLvl"), "u")
 const INDENT = new RegExp(emptyElement("ind"), "u")
 const INDENT_SIDES: Readonly<Record<string, string>> = { start: "left", end: "right" }
@@ -174,13 +180,12 @@ function startTag(name: string, empty: boolean): string {
 	return `<${name}(?: [^\\s="]+="[^"]*")*${empty ? "\\/" : ""}>`
 }
 
-// Markup the emitter writes only the text of (`content`, put in an element by `wrap`), with the comment ranges begun in
-// it begun before it and those ended in it ended after it.
+// Markup the emitter writes only the text of (`content`, put in an element by `wrap`), with the bookmarks and comment
+// ranges begun in it begun before it and those ended in it ended after it.
 function textOnly(content: string, wrap: (content: string) => string): string {
-	if (!content.includes("<w:commentRange")) return wrap(content)
-
 	const marks = new Map<string, { readonly first: string; last: string }>()
-	const text = content.replace(LOWERED_COMMENT_MARK, (_, mark: string, id: string) => {
+	const text = content.replace(LOWERED_MARK, (mark: string, kind: string, attributes: string) => {
+		const id = `${kind} ${/ w:id="([^"]*)"/u.exec(attributes)?.[1] ?? ""}`
 		const known = marks.get(id)
 
 		if (known === undefined) marks.set(id, { first: mark, last: mark })
@@ -192,9 +197,9 @@ function textOnly(content: string, wrap: (content: string) => string): string {
 	let after = ""
 
 	// One ended and begun again in it goes on.
-	for (const [id, { first, last }] of marks) {
-		if (first === "Start") before += `<w:commentRangeStart w:id="${id}"/>`
-		if (last === "End") after += `<w:commentRangeEnd w:id="${id}"/>`
+	for (const { first, last } of marks.values()) {
+		if (/^<w:[a-zA-Z]+Start/u.test(first)) before += first
+		if (/^<w:[a-zA-Z]+End/u.test(last)) after += last
 	}
 
 	return `${before}${wrap(text)}${after}`
@@ -293,6 +298,15 @@ const CELL_PROPERTIES = new Set([
 ])
 const CELL_SIDES = new Set(["top", "left", "bottom", "right", "start", "end"])
 
+export function isBookmark(local: string): boolean {
+	return local === "bookmarkStart" || local === "bookmarkEnd"
+}
+
+// A bookmark's or a comment range's start or end, which may stand between blocks, rows and cells too.
+export function isMark(local: string): boolean {
+	return isBookmark(local) || COMMENT_MARKS.has(local)
+}
+
 function prefixOf(name: string): string {
 	const colon = name.indexOf(":")
 
@@ -387,6 +401,21 @@ export class Lowering {
 	// Comments an annotation is written for, and those whose range is written up to here.
 	private readonly startedComments = new Set<string>()
 	private readonly openComments = new Set<string>()
+	// Bookmarks started in the story and not ended yet: the paragraph each start is in, or WAITING.
+	private readonly openBookmarks = new Map<string, number>()
+	// The names of the story's bookmarks, by id: an end's start may be in blocks lowered before it.
+	readonly bookmarkNames = new Map<string, string>()
+	// Bookmark and comment range marks after a table's row, before its next one, by row.
+	private readonly rowMarks = new Map<number, number[]>()
+	// Bookmark marks between blocks (ODF has them in paragraphs only, Part 3 §6.2.1) on their way into a paragraph:
+	// those the next one starts with, and the ends the last one takes.
+	private waitingMarks = ""
+	private waitingStarts: string[] = []
+	private trailingEnds = ""
+	// The last paragraph lowered before the last table.
+	private beforeTable = 0
+	// The table being lowered a few rows at a time, its last row, and the last paragraph lowered before it.
+	private streamed = { table: -1, lastRow: -1, before: 0 }
 	private readonly fonts = { face: (family: string) => family }
 
 	private readonly memos = new Map<string, ByteKeyMap<Memo>>()
@@ -414,8 +443,6 @@ export class Lowering {
 	private pendingComments = new Map<string, readonly CommentMark[]>()
 	// Lowering a cell that continues a vertical merge: the emitter writes nothing of it.
 	private covered = false
-	// The marks after a table's row, by it.
-	private readonly rowComments = new Map<number, number[]>()
 	// Tables of contents among the body's top-level blocks (collected while lowerBlocks runs), and the paragraphs
 	// (ParagraphOut.id) one started or ended in.
 	private tocEvents: TocEvent[] | undefined
@@ -515,7 +542,12 @@ export class Lowering {
 		this.startStory()
 		this.startedComments.clear()
 		this.openComments.clear()
-		this.rowComments.clear()
+		this.openBookmarks.clear()
+		this.bookmarkNames.clear()
+		this.rowMarks.clear()
+		this.waitingMarks = ""
+		this.waitingStarts = []
+		this.trailingEnds = ""
 		this.pendingBreak = undefined
 		this.tocStart = undefined
 		this.tocEnd = undefined
@@ -625,9 +657,12 @@ export class Lowering {
 			this.tocEvents = undefined
 		}
 
+		this.settleEnds(blocks)
+
 		if (last) {
 			this.endComments(blocks)
 			appendAll(blocks, this.flushBreak())
+			this.closeMarks(blocks)
 		}
 
 		return { xml: `<w:document ${LOWERED_NAMESPACES}><w:body>${blocks.join("")}</w:body></w:document>`, firsts, tocs }
@@ -652,6 +687,7 @@ export class Lowering {
 			for (let node = document.firstChildElement(document.documentElement()); node >= 0; node = document.nextSiblingElement(node))
 				this.block(node, blocks, () => this.lossy.add("sectionLayout"))
 
+			this.closeMarks(blocks)
 			this.endComments(blocks)
 		} finally {
 			this.inNotes = false
@@ -694,6 +730,8 @@ export class Lowering {
 			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
 				this.block(child, blocks, () => undefined)
 
+			this.closeMarks(blocks)
+			this.openBookmarks.clear()
 			this.endComments(blocks)
 			out += `<w:${item}${this.attributes(node)}>${blocks.join("")}</w:${item}>`
 			comments?.add(document.attribute(node, "w:id") ?? "")
@@ -718,6 +756,8 @@ export class Lowering {
 		const document = this.document
 		const local = document.localName(node)
 
+		if (!isMark(local)) this.settleEnds(out)
+
 		if (document.prefix(node) !== "w") {
 			if (document.localName(node) === "AlternateContent") {
 				const branch = this.alternate(node)
@@ -737,13 +777,17 @@ export class Lowering {
 			case "p":
 				this.paragraph(node, out, sectionEnd)
 				break
-			case "tbl":
+			case "tbl": {
+				const before = this.paragraphs
+
 				// A table cannot start a page here: an empty paragraph does, before it.
 				if (this.pendingBreak !== undefined) out.push(`<w:p><w:pPr>${this.breakBefore("", this.pendingBreak)}</w:pPr></w:p>`)
 
 				this.pendingBreak = undefined
 				out.push(this.table(node))
+				this.beforeTable = before
 				break
+			}
 			case "sdt": {
 				this.lossy.add("contentControl")
 
@@ -759,10 +803,6 @@ export class Lowering {
 				for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
 					if (document.localName(child) !== "customXmlPr") this.block(child, out, sectionEnd)
 
-				break
-			case "bookmarkStart":
-			case "bookmarkEnd":
-				out.push(this.clean(node))
 				break
 			case "ins":
 			case "del":
@@ -787,9 +827,11 @@ export class Lowering {
 			case "proofErr":
 			case "permEnd":
 				break
+			case "bookmarkStart":
+			case "bookmarkEnd":
 			case "commentRangeStart":
 			case "commentRangeEnd":
-				this.commentMark(node)
+				this.mark(node, out)
 				break
 			default:
 				if (document.textContent(node).trim() !== "") {
@@ -797,6 +839,102 @@ export class Lowering {
 					out.push(`<w:p><w:r><w:t xml:space="preserve">${escapeText(document.textContent(node))}</w:t></w:r></w:p>`)
 				}
 		}
+	}
+
+	// A mark (isMark) between blocks, rows or cells, `out` those before it.
+	private mark(node: number, out: readonly string[]): void {
+		if (isBookmark(this.document.localName(node))) this.blockMark(node, out)
+		else this.commentMark(node)
+	}
+
+	// A bookmark's start or end between blocks (rows, cells), `out` those before it. A start goes to the start of the
+	// next paragraph, an end to the end of the paragraph before it: a table's last one only when the bookmark starts in
+	// that table (LibreOffice drops one that starts outside the table it ends in). Without such a paragraph, or while
+	// its start waits, an end goes to the next paragraph too. An end with no start before it marks nothing.
+	private blockMark(node: number, out: readonly string[]): void {
+		const id = this.document.attribute(node, "w:id") ?? ""
+		const markup = this.clean(node)
+
+		if (this.tableDepth === 0) this.spend(markup.length)
+
+		if (this.document.localName(node) === "bookmarkStart") {
+			this.openBookmarks.set(id, WAITING)
+			this.bookmarkNames.set(id, this.document.attribute(node, "w:name") ?? "")
+			this.waitingStarts.push(id)
+			this.waitingMarks += markup
+
+			return
+		}
+
+		const start = this.openBookmarks.get(id)
+
+		if (start === undefined) return
+
+		this.openBookmarks.delete(id)
+
+		const before = this.covered ? undefined : out.findLast(block => block !== "")
+
+		if (start === WAITING || before === undefined || (before.endsWith("</w:tbl>") && start <= this.beforeTable))
+			this.waitingMarks += markup
+		else this.trailingEnds += markup
+	}
+
+	// The marks waiting for the paragraph being lowered.
+	private takeMarks(): string {
+		if (this.waitingMarks === "" || this.covered) return ""
+
+		const marks = this.waitingMarks
+
+		for (const id of this.waitingStarts) if (this.openBookmarks.get(id) === WAITING) this.openBookmarks.set(id, this.paragraphs)
+
+		this.waitingMarks = ""
+		this.waitingStarts = []
+
+		return marks
+	}
+
+	// The ends collected after the last of `out`, put into its last paragraph that is written.
+	private settleEnds(out: string[]): void {
+		if (this.trailingEnds === "") return
+
+		const ends = this.trailingEnds
+
+		this.trailingEnds = ""
+
+		for (let k = out.length - 1; k >= 0; k--) {
+			const block = out[k] ?? ""
+
+			for (let at = block.lastIndexOf(PARAGRAPH_END); at >= 0;) {
+				const cell = continuedAround(block, at)
+
+				if (cell < 0) {
+					out[k] = `${block.slice(0, at)}${ends}${block.slice(at)}`
+
+					return
+				}
+
+				at = cell === 0 ? -1 : block.lastIndexOf(PARAGRAPH_END, cell - 1)
+			}
+		}
+
+		this.waitingMarks = ends + this.waitingMarks
+	}
+
+	// The end of a story, cell, note or text box: no paragraph follows for the marks still waiting. The last one takes
+	// them; after a table, an empty one (which Word has there anyway).
+	private closeMarks(out: string[]): void {
+		this.settleEnds(out)
+		this.endWith(this.takeMarks(), out)
+	}
+
+	// `marks` at the end of the last of `out`, in a paragraph of their own after a table.
+	private endWith(marks: string, out: string[]): void {
+		if (marks === "") return
+
+		const last = out.at(-1) ?? ""
+
+		if (last.endsWith(PARAGRAPH_END)) out[out.length - 1] = `${last.slice(0, -PARAGRAPH_END.length)}${marks}${PARAGRAPH_END}`
+		else out.push(`<w:p>${marks}${PARAGRAPH_END}`)
 	}
 
 	// Whether the document holds a comment: the emitter refuses a mark of one it does not hold.
@@ -823,8 +961,7 @@ export class Lowering {
 		else this.commentMarks(id, marks, state)
 	}
 
-	// Comment ranges a story ends after its last paragraph end in it: in one of their own after a table. Each of `blocks`
-	// is one block.
+	// Comment ranges a story ends after its last paragraph end in it: in one of their own after a table.
 	private endComments(blocks: string[]): void {
 		const state = { out: "" }
 
@@ -832,15 +969,9 @@ export class Lowering {
 
 		this.pendingComments.clear()
 
-		if (state.out === "") return
+		if (state.out !== "") this.spend(state.out.length)
 
-		const at = blocks.findLastIndex(block => !block.startsWith("<w:bookmark"))
-		const block = blocks[at] ?? ""
-
-		this.spend(state.out.length)
-
-		if (block.startsWith("<w:p>")) blocks[at] = `${block.slice(0, -"</w:p>".length)}${state.out}</w:p>`
-		else blocks.push(`<w:p>${state.out}</w:p>`)
+		this.endWith(state.out, blocks)
 	}
 
 	private commentMarks(id: string, marks: readonly CommentMark[], state: { out: string }): void {
@@ -878,6 +1009,8 @@ export class Lowering {
 		const sectPr = pPr < 0 ? -1 : this.child(pPr, "sectPr")
 		const state: ParagraphOut = { out: "", depth: 0, splits: [], after: [], id: ++this.paragraphs, scope: ++this.scopes }
 		const first = out.length
+
+		state.out = this.takeMarks()
 
 		if (this.boxColor !== undefined) {
 			const styleId = document.attribute(this.child(pPr, "pStyle"), "w:val")
@@ -1348,6 +1481,19 @@ export class Lowering {
 				case "bookmarkStart":
 				case "bookmarkEnd":
 					if (this.suppressed()) break
+
+					// In a cell that is not written: for the next paragraph that is.
+					if (this.covered) {
+						this.blockMark(node, [])
+						break
+					}
+
+					if (local === "bookmarkStart") {
+						const id = document.attribute(node, "w:id") ?? ""
+
+						this.bookmarkNames.set(id, document.attribute(node, "w:name") ?? "")
+						this.openBookmarks.set(id, state.id)
+					} else this.openBookmarks.delete(document.attribute(node, "w:id") ?? "")
 
 					state.out += this.clean(node)
 					break
@@ -2538,6 +2684,7 @@ export class Lowering {
 			for (let child = document.firstChildElement(content); child >= 0; child = document.nextSiblingElement(child))
 				this.block(child, blocks, () => undefined)
 
+			this.closeMarks(blocks)
 			this.endComments(blocks)
 		} finally {
 			this.fields = saved
@@ -2597,21 +2744,19 @@ export class Lowering {
 
 				if (this.styles.conditionalTables.has(document.attribute(this.child(child, "tblStyle"), "w:val") ?? ""))
 					this.lossy.add("tableStyle")
-			} else if (local === "tr") rows.push(child)
-			else if (local === "sdt" || local === "customXml" || COMMENT_MARKS.has(local)) {
+			} else if (local === "tr" || local === "sdt" || local === "customXml" || isMark(local))
 				for (const item of this.wrapped(child, "tr", true)) {
 					const row = rows.at(-1)
 
 					if (document.localName(item) === "tr") rows.push(item)
-					else if (row === undefined) this.commentMark(item)
+					else if (row === undefined) this.mark(item, [])
 					else {
-						const marks = this.rowComments.get(row)
+						const marks = this.rowMarks.get(row)
 
-						if (marks === undefined) this.rowComments.set(row, [item])
+						if (marks === undefined) this.rowMarks.set(row, [item])
 						else marks.push(item)
 					}
 				}
-			}
 		}
 
 		this.tableWidth = 0
@@ -2645,6 +2790,8 @@ export class Lowering {
 		try {
 			const parts = this.tableParts(node)
 
+			this.streamed = { table: node, lastRow: parts.rows.at(-1) ?? -1, before: this.paragraphs }
+
 			return { before, head: parts.head, rows: parts.rows, width: this.tableWidth }
 		} finally {
 			this.tableDepth--
@@ -2660,11 +2807,25 @@ export class Lowering {
 		this.tableWidth = width
 
 		try {
-			let out = ""
+			const { table, lastRow, before } = this.streamed
+			const out = rows.map(row => this.row(row))
 
-			for (const row of rows) out += this.row(row)
+			// The ends after the table of bookmarks that start in it: into its last row, while it can still take them.
+			if (rows.at(-1) === lastRow)
+				for (
+					let at = this.document.nextSiblingElement(table);
+					at >= 0 && isMark(this.document.localName(at));
+					at = this.document.nextSiblingElement(at)
+				)
+					if (
+						this.document.localName(at) === "bookmarkEnd" &&
+						(this.openBookmarks.get(this.document.attribute(at, "w:id") ?? "") ?? 0) > before
+					)
+						this.blockMark(at, out)
 
-			return out
+			this.settleEnds(out)
+
+			return out.join("")
 		} finally {
 			this.tableDepth--
 			this.tableWidth = 0
@@ -2760,12 +2921,12 @@ export class Lowering {
 		return total
 	}
 
-	// Rows (cells) a row-level (cell-level) content control or custom XML element holds, at any depth; the element
-	// itself when it is one. `marks`: comment range marks among them too.
+	// Rows (cells) a row-level (cell-level) content control or custom XML element holds, at any depth, and with `marks`
+	// the marks (isMark) among them; the element itself when it is one.
 	private wrapped(node: number, local: string, marks = false): number[] {
 		const name = node < 0 ? "" : this.document.localName(node)
 
-		if (name === local || (marks && COMMENT_MARKS.has(name))) return [node]
+		if (name === local || (marks && isMark(name))) return [node]
 		if (name === "permStart") this.lossy.add("documentProtection")
 		if (name === "sdt") {
 			this.lossy.add("contentControl")
@@ -2810,7 +2971,7 @@ export class Lowering {
 		this.addCells(Math.max(0, this.columns(node) - this.tableWidth))
 
 		let properties = ""
-		let cells = ""
+		const cells: string[] = []
 		let before = 0
 		let after = 0
 
@@ -2829,20 +2990,28 @@ export class Lowering {
 				}
 			} else
 				for (const item of this.wrapped(child, "tc", true)) {
-					if (document.localName(item) === "tc") cells += this.cell(item)
-					else this.commentMark(item)
+					if (document.localName(item) !== "tc") {
+						this.mark(item, cells)
+
+						continue
+					}
+
+					this.settleEnds(cells)
+					cells.push(this.cell(item))
 				}
 		}
 
-		for (const mark of this.rowComments.get(node) ?? []) this.commentMark(mark)
+		for (const mark of this.rowMarks.get(node) ?? []) this.mark(mark, cells)
+
+		this.settleEnds(cells)
 
 		// Grid columns a row skips (w:gridBefore, w:gridAfter): empty cells without borders spanning them.
 		const empty = (span: number): string =>
 			span <= 0
 				? ""
-				: `<w:tc><w:tcPr>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ""}<w:tcBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc>`
+				: `<w:tc><w:tcPr>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ""}<w:tcBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/></w:tcBorders></w:tcPr><w:p>${PARAGRAPH_END}</w:tc>`
 
-		const markup = `<w:tr>${properties === "" ? "" : `<w:trPr>${properties}</w:trPr>`}${empty(before)}${cells}${empty(after)}</w:tr>`
+		const markup = `<w:tr>${properties === "" ? "" : `<w:trPr>${properties}</w:trPr>`}${empty(before)}${cells.join("")}${empty(after)}</w:tr>`
 
 		if (this.tableDepth === 1) this.spend(markup.length)
 
@@ -2874,10 +3043,11 @@ export class Lowering {
 			else this.block(child, blocks, () => this.lossy.add("sectionLayout"))
 		}
 
+		this.closeMarks(blocks)
 		this.pendingBreak = pending
 		this.covered = covered
 
-		if (!blocks.some(block => block.startsWith("<w:p>") || block.startsWith("<w:p "))) blocks.push("<w:p/>")
+		if (!blocks.some(block => block.startsWith("<w:p>") || block.startsWith("<w:p "))) blocks.push(`<w:p>${PARAGRAPH_END}`)
 
 		return `<w:tc>${properties === "" ? "" : `<w:tcPr>${properties}</w:tcPr>`}${blocks.join("")}</w:tc>`
 	}
@@ -3275,4 +3445,25 @@ function readAll(document: XmlDocument, container: number): Props {
 // An xsd:boolean attribute that is on.
 function isTrue(value: string | undefined): boolean {
 	return value === "1" || value === "true"
+}
+
+// The outermost cell around `at` in `block` that another cell spans over, which is not written; -1 for none.
+function continuedAround(block: string, at: number): number {
+	let found = -1
+	let closed = 0
+
+	for (let end = at, cell = 0; end > 0 && cell >= 0; end = cell) {
+		cell = block.lastIndexOf("<w:tc>", end - 1)
+
+		if (cell < 0) break
+
+		const within = block.slice(cell, end)
+
+		closed += within.split("</w:tc>").length - 1
+
+		if (closed > 0) closed--
+		else if (CONTINUED_CELL.test(within)) found = cell
+	}
+
+	return found
 }

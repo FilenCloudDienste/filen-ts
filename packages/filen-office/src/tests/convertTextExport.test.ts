@@ -387,3 +387,280 @@ describe("convertText docx → txt, html, rtf", () => {
 		).toMatchObject({ ok: false, refusal: { reason: "aborted" } })
 	})
 })
+
+// A part of the .odt a .docx converts to, and what the conversion lost.
+async function odtOf(
+	source: SyntheticDocx,
+	part = "content.xml"
+): Promise<{ xml: string; features: readonly { kind: string; count: number }[] }> {
+	const { bytes, features } = await exported(source, "odt")
+	const archive = await ZipArchive.open(bytesSource(bytes))
+	const entry = archive.get(part)
+
+	if (entry === undefined) throw new Error(`no ${part}`)
+
+	return { xml: decodeUtf8(await archive.read(entry)), features }
+}
+
+describe("convertText docx → odt: bookmarks marked between blocks", () => {
+	const start = (id: number, name: string): string => `<w:bookmarkStart w:id="${String(id)}" w:name="${name}"/>`
+	const end = (id: number): string => `<w:bookmarkEnd w:id="${String(id)}"/>`
+	const cell = (inner: string, properties = ""): string => `<w:tc><w:tcPr>${properties}</w:tcPr>${inner}</w:tc>`
+	const table = (rows: string): string => `<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`
+	const row = (a: string, b: string): string => `<w:tr>${cell(a)}${cell(b)}</w:tr>`
+	const grid = table(row(p("A"), p("B")))
+	const control = (inner: string): string => `<w:sdt><w:sdtContent>${inner}</w:sdtContent></w:sdt>`
+	// Past the columns the emitter writes: written plain.
+	const wide = (inner: string): string =>
+		`<w:tbl><w:tblGrid>${'<w:gridCol w:w="100"/>'.repeat(70)}</w:tblGrid><w:tr>${cell(inner)}${cell(p("w")).repeat(69)}</w:tr></w:tbl>`
+	// The text with its bookmark marks: [A a bookmark's start, A] its end, [A] a point; | ends a paragraph.
+	const marked = (xml: string): string =>
+		xml
+			.replace(/^[\s\S]*?<office:text>/u, "")
+			.replace(/<text:bookmark-start text:name="([^"]*)"\/>/gu, "[$1")
+			.replace(/<text:bookmark-end text:name="([^"]*)"\/>/gu, "$1]")
+			.replace(/<text:bookmark text:name="([^"]*)"\/>/gu, "[$1]")
+			.replace(/<\/text:[ph]>|<text:[ph](?: [^>]*)?\/>/gu, "|")
+			.replace(/<[^>]*>/gu, "")
+
+	it.each([
+		["an end after a paragraph", `<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p>${end(1)}${p("two")}`, "[XoneX]|two|"],
+		["both around a paragraph", `${p("one")}${start(1, "X")}${p("two")}${end(1)}${p("three")}`, "one|[XtwoX]|three|"],
+		[
+			"ranges over several paragraphs, one within the other",
+			`${start(1, "X")}${start(2, "Y")}${p("one")}${end(2)}${p("two")}${end(1)}${p("three")}`,
+			"[X[YoneY]|twoX]|three|"
+		],
+		["a point between paragraphs", `${p("one")}${start(1, "X")}${end(1)}${p("two")}`, "one|[X]two|"],
+		["a point after the last paragraph", `${p("one")}${start(1, "X")}${end(1)}<w:sectPr/>`, "one[X]|"],
+		["an end first", `${start(1, "X")}${end(1)}${p("one")}`, "[X]one|"],
+		["an end with no start", `${p("one")}${end(7)}${p("two")}`, "one|two|"],
+		["an end before its start", `${end(1)}${p("one")}${start(1, "X")}${p("two")}${end(1)}`, "one|[XtwoX]|"],
+		["both around a table", `${p("one")}${start(1, "X")}${grid}${end(1)}${p("two")}`, "one|[XA|BX]|two|"],
+		["a start in a paragraph, its end after a table", `<w:p>${start(1, "X")}</w:p>${grid}${end(1)}${p("two")}`, "[X|A|B|X]two|"],
+		["an end after a table nothing follows", `<w:p>${start(1, "X")}</w:p>${grid}${end(1)}`, "[X|A|B|X]|"],
+		["an end before a table", `<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p>${end(1)}${grid}${p("two")}`, "[XoneX]|A|B|two|"],
+		["both in a cell", table(row(`${start(1, "X")}${p("A")}${end(1)}`, p("B"))) + p("two"), "[XAX]|B|two|"],
+		[
+			"an end between cells and one between rows",
+			table(
+				`<w:tr>${cell(`<w:p>${start(1, "X")}<w:r><w:t>A</w:t></w:r></w:p>`)}${end(1)}${start(2, "Y")}${cell(p("B"))}</w:tr>${end(2)}${row(p("C"), p("D"))}`
+			) + p("two"),
+			"[XAX]|[YBY]|C|D|two|"
+		],
+		[
+			"both around a table ending in a cell another spans over",
+			start(1, "X") +
+				table(
+					`<w:tr>${cell(p("A"))}${cell(p("B"), '<w:vMerge w:val="restart"/>')}</w:tr><w:tr>${cell(p("C"))}${cell("<w:p/>", "<w:vMerge/>")}</w:tr>`
+				) +
+				end(1) +
+				p("two"),
+			"[XA|B|CX]|two|"
+		],
+		[
+			"an end in a cell another spans over",
+			table(
+				`<w:tr>${cell(p("A"), '<w:vMerge w:val="restart"/>')}${cell(p("B"))}</w:tr><w:tr>${cell(`${start(1, "X")}<w:p/>${end(1)}`, "<w:vMerge/>")}${cell(p("C"))}</w:tr>`
+			) + p("two"),
+			"A|B|[X]C|two|"
+		],
+		[
+			"an end in a paragraph of a cell another spans over",
+			table(
+				`<w:tr>${cell(`<w:p>${start(1, "X")}<w:r><w:t>A</w:t></w:r></w:p>`, '<w:vMerge w:val="restart"/>')}</w:tr><w:tr>${cell(`<w:p>${end(1)}</w:p>`, "<w:vMerge/>")}</w:tr>`
+			) + p("two"),
+			"[XA|X]two|"
+		],
+		[
+			"a start in a paragraph of a cell another spans over",
+			table(
+				`<w:tr>${cell(p("A"), '<w:vMerge w:val="restart"/>')}</w:tr><w:tr>${cell(`<w:p>${start(1, "X")}${start(2, "Y")}${end(2)}</w:p>`, "<w:vMerge/>")}</w:tr>`
+			) + `<w:p><w:r><w:t>two</w:t></w:r>${end(1)}</w:p>`,
+			"A|[X[Y]twoX]|"
+		],
+		[
+			"an end after a table ending in such a cell, which holds a table",
+			`<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p>` +
+				start(2, "Y") +
+				table(
+					`<w:tr>${cell(p("A"), '<w:vMerge w:val="restart"/>')}</w:tr><w:tr>${cell(`${table(`<w:tr>${cell(p("in"))}</w:tr>`)}<w:p/>`, "<w:vMerge/>")}</w:tr>`
+				) +
+				end(2) +
+				end(1) +
+				p("two"),
+			"[Xone|[YAY]|X]two|"
+		],
+		[
+			"an end after a paragraph whose text box ends in such a cell",
+			`<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r><w:r><w:pict><v:shape><v:textbox><w:txbxContent>${table(
+				`<w:tr>${cell(p("A"), '<w:vMerge w:val="restart"/>')}</w:tr><w:tr>${cell("<w:p/>", "<w:vMerge/>")}</w:tr>`
+			)}</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>${p("two")}${end(1)}`,
+			"[Xone|A|twoX]|"
+		],
+		[
+			"an end in a content control",
+			`<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p><w:sdt><w:sdtContent>${end(1)}${p("two")}</w:sdtContent></w:sdt>`,
+			"[XoneX]|two|"
+		],
+		[
+			"an end after a row in a content control",
+			`${table(`${control(row(`<w:p>${start(1, "X")}<w:r><w:t>A</w:t></w:r></w:p>`, p("B")))}${end(1)}${row(p("C"), p("D"))}`)}${p("two")}`,
+			"[XA|BX]|C|D|two|"
+		],
+		[
+			"an end in a content control before its row",
+			`${table(`${row(`<w:p>${start(1, "X")}<w:r><w:t>A</w:t></w:r></w:p>`, p("B"))}${control(`${end(1)}${row(p("C"), p("D"))}`)}`)}${p("two")}`,
+			"[XA|BX]|C|D|two|"
+		],
+		[
+			"marks around the rows of content controls",
+			`${table(`${control(`${start(1, "X")}${row(p("A"), p("B"))}`)}${end(1)}${start(2, "Y")}${control(`${row(p("C"), p("D"))}${end(2)}`)}`)}${p("two")}`,
+			"[XA|BX]|[YC|DY]|two|"
+		],
+		[
+			"marks around the cells of content controls",
+			`${table(`<w:tr>${control(`${start(1, "X")}${cell(p("A"))}${end(1)}${start(2, "Y")}`)}${control(`${cell(p("B"))}${end(2)}`)}</w:tr>`)}${p("two")}`,
+			"[XAX]|[YBY]|two|"
+		],
+		[
+			"an end after a drop cap",
+			`<w:p><w:pPr><w:framePr w:dropCap="drop" w:lines="2" w:wrap="around" w:vAnchor="text" w:hAnchor="text"/></w:pPr>${start(1, "X")}<w:r><w:t>O</w:t></w:r></w:p>${end(1)}${p("nce")}`,
+			"[XOX]|nce|"
+		],
+		[
+			"an end after a paragraph whose last break starts a page",
+			`<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r><w:r><w:br w:type="page"/></w:r></w:p>${end(1)}${p("two")}`,
+			"[XoneX]|two|"
+		],
+		[
+			"a start before a table written plain",
+			`${p("one")}${start(1, "X")}${wide(p("A"))}${p("two")}${end(1)}${p("three")}`,
+			`one|[XA|${"w|".repeat(69)}twoX]|three|`
+		],
+		[
+			"an end in a table written plain, beside spaces and a deletion",
+			`<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p>${wide(
+				`<w:p><w:r><w:t xml:space="preserve">A </w:t></w:r>${end(1)}<w:r><w:t xml:space="preserve"> B</w:t></w:r><w:del w:id="9" w:author="Ann">${start(2, "Y")}<w:r><w:delText>gone</w:delText></w:r></w:del>${end(2)}</w:p>`
+			)}${p("two")}`,
+			`[Xone|A X]B[YY]|${"w|".repeat(69)}two|`
+		]
+	])("writes %s", async (_, body, expected) => {
+		expect(marked((await odtOf(spec(body))).xml)).toBe(expected)
+	})
+
+	it("writes both marks wherever a bookmark's blocks are divided to be written", async () => {
+		const filler = p("f").repeat(63)
+		const long = table(row(p("A"), p("B")).repeat(300))
+		const one = `<w:p>${start(1, "X")}<w:r><w:t>one</w:t></w:r></w:p>${end(1)}`
+
+		expect(marked((await odtOf(spec(filler + one))).xml)).toBe(`${"f|".repeat(63)}[XoneX]|`)
+		expect(marked((await odtOf(spec(`${filler}${start(1, "X")}${p("one")}${end(1)}`))).xml)).toBe(`${"f|".repeat(63)}[XoneX]|`)
+		expect(marked((await odtOf(spec(`${start(1, "X")}${long}${end(1)}${p("two")}`))).xml)).toBe(`[X${"A|B|".repeat(299)}A|BX]|two|`)
+		expect(marked((await odtOf(spec(`<w:p>${start(1, "X")}</w:p>${long}${end(1)}${p("two")}`))).xml)).toBe(
+			`[X|${"A|B|".repeat(300)}X]two|`
+		)
+		expect(marked((await odtOf(spec(`${start(1, "X")}${p("f").repeat(100)}${end(1)}${p("two")}`))).xml)).toBe(
+			`[X${"f|".repeat(99)}fX]|two|`
+		)
+
+		const starting = long.replace(p("A"), `<w:p>${start(1, "X")}<w:r><w:t>A</w:t></w:r></w:p>`)
+
+		expect(marked((await odtOf(spec(`${starting}${start(2, "Y")}${end(1)}${p("two")}${end(2)}`))).xml)).toBe(
+			`[X${"A|B|".repeat(299)}A|BX]|[YtwoY]|`
+		)
+		expect(marked((await odtOf(spec(`${start(1, "X")}${wide(p("A"))}${p("f").repeat(100)}${end(1)}${p("two")}`))).xml)).toBe(
+			`[XA|${"w|".repeat(69)}${"f|".repeat(99)}fX]|two|`
+		)
+		expect(
+			marked((await odtOf(spec(`<w:p>${start(1, "X")}</w:p>${p("f").repeat(100)}${wide(`${p("A")}${end(1)}`)}${p("two")}`))).xml)
+		).toBe(`[X|${"f|".repeat(100)}AX]|${"w|".repeat(69)}two|`)
+	})
+
+	it.each([
+		["the paragraph", "", p("two")],
+		["the paragraph written apart", p("f").repeat(62), p("two")],
+		["the long table", "", table(row(p("A"), p("B")).repeat(300)) + p("two")]
+	])("starts a section's page style at %s after a bookmark's start", async (_, before, after) => {
+		const portrait = '<w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr>'
+		const landscape = '<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>'
+		const { xml } = await odtOf(spec(`${before}<w:p>${portrait}</w:p>${start(1, "X")}${after}${end(1)}${landscape}`))
+
+		expect(xml.match(/style:master-page-name="[^"]+"/gu)).toHaveLength(2)
+	})
+
+	it("writes ends between a note's and a header's blocks", async () => {
+		const inner = `<w:p>${start(8, "X")}<w:r><w:t>one</w:t></w:r></w:p>${end(8)}${p("two")}`
+		const body =
+			'<w:p><w:r><w:footnoteReference w:id="2"/></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>'
+		const source = spec(body, { footnotes: `<w:footnote w:id="2">${inner}</w:footnote>`, headers: { rIdH: inner } })
+
+		expect(marked((await odtOf(source)).xml)).toContain("[XoneX]|two|")
+		expect(marked((await odtOf(source, "styles.xml")).xml)).toContain("[XoneX]|two|")
+	})
+
+	it("puts the ends after one paragraph into it at once", { timeout: 20_000 }, async () => {
+		const count = 20_000
+		const starts = Array.from({ length: count }, (_, k) => start(k, `B${String(k)}`)).join("")
+		const ends = Array.from({ length: count }, (_, k) => end(k)).join("")
+		const { xml } = await odtOf(spec(`<w:p>${starts}<w:r><w:t>${"x".repeat(100_000)}</w:t></w:r></w:p>${ends}${p("two")}`))
+
+		expect(xml.match(/<text:bookmark-end /gu)).toHaveLength(count)
+	})
+})
+
+describe("convertText docx → odt: lists beside a block that is written plain", () => {
+	const override = (id: number, value: number): string =>
+		`<w:num w:numId="${String(id)}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="${String(value)}"/></w:lvlOverride></w:num>`
+	const numbering = NUMBERING.replace("</w:numbering>", `${override(2, 5)}${override(3, 1)}</w:numbering>`)
+	const item = (id: number, text: string): string =>
+		`<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="${String(id)}"/></w:numPr></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`
+	// Past the columns the emitter writes.
+	const wide = `<w:tbl><w:tblGrid>${'<w:gridCol w:w="100"/>'.repeat(70)}</w:tblGrid><w:tr>${`<w:tc>${p("w")}</w:tc>`.repeat(70)}</w:tr></w:tbl>`
+	const source = (body: string): SyntheticDocx =>
+		spec(body, {
+			parts: [
+				{ name: "word/styles.xml", contentType: `${WML}.styles+xml`, data: STYLES },
+				{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }
+			],
+			relationships: [
+				{ id: "rIdS", type: "styles", target: "styles.xml" },
+				{ id: "rIdN", type: "numbering", target: "numbering.xml" }
+			]
+		})
+	const list = (xml: string, text: string): string =>
+		new RegExp(`<text:list(?: [^>]*)?><text:list-item[^>]*><text:p[^>]*>${text}<`, "u").exec(xml)?.[0] ?? ""
+
+	it("keeps a list's start value", async () => {
+		const { xml, features } = await odtOf(source(`${item(2, "five")}${item(2, "six")}${p("x")}${item(1, "one")}${wide}${p("y")}`))
+
+		expect(list(xml, "five")).toContain('<text:list-item text:start-value="5">')
+		expect(list(xml, "five")).not.toContain("text:continue")
+		expect(features).toEqual([{ kind: "blockFormat", count: 1 }])
+	})
+
+	it("restarts a list after an earlier one, and continues an earlier one", async () => {
+		const { xml, features } = await odtOf(
+			source(`${item(1, "a")}${p("f").repeat(70)}${item(3, "b")}${wide}${p("x")}${item(1, "c")}${wide}${p("y")}`)
+		)
+
+		expect(list(xml, "b")).toContain('<text:list-item text:start-value="1">')
+		expect(list(xml, "b")).not.toContain("text:continue")
+
+		const id = /xml:id="([^"]+)"/u.exec(list(xml, "a"))?.[1] ?? "none"
+
+		expect(list(xml, "c")).toContain(` text:continue-list="${id}"`)
+		expect(features).toEqual([{ kind: "blockFormat", count: 2 }])
+	})
+
+	it("keeps the start value of a list first met in a refused row of a long table", async () => {
+		const row = (cell: string): string => `<w:tr><w:tc>${cell}</w:tc></w:tr>`
+		// Past the rows written at once.
+		const long = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>${row(p("r")).repeat(299)}${row(`${item(2, "cell")}${wide}${p("z")}`)}${row(p("r"))}</w:tbl>`
+		const { xml, features } = await odtOf(source(`${p("x")}${long}${item(2, "five")}${p("y")}`))
+
+		expect(list(xml, "five")).toContain('<text:list-item text:start-value="5">')
+		expect(list(xml, "five")).not.toContain("text:continue")
+		expect(features).toEqual([{ kind: "blockFormat", count: 1 }])
+	})
+})

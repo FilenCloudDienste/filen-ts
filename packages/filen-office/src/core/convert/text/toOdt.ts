@@ -38,7 +38,17 @@ import { StyleChains } from "../../odt/write/meaning"
 import { COLUMN_SEPARATOR } from "../../odt/write/writer"
 import { RtfAborted, jobOf, turn, type RtfJob, type RtfTurns } from "../../rtf/turns"
 import { decodeUtf8, encodeUtf8, escapeAttribute, escapeText, parseXml, type XmlDocument } from "../../xml/index"
-import { LOWERED_NAMESPACES, LoweredIds, Lowering, MAX_TABLE_COLUMNS, type PartLinks, type Theme, type TocEvent } from "./lower"
+import {
+	isBookmark,
+	isMark,
+	LOWERED_NAMESPACES,
+	LoweredIds,
+	Lowering,
+	MAX_TABLE_COLUMNS,
+	type PartLinks,
+	type Theme,
+	type TocEvent
+} from "./lower"
 import { graphicAttributes, OdtDrawings, SHAPE_STYLE_NAME, type DrawingHost } from "./odtDrawings"
 import { FORMULA_MEDIA_TYPE, formulaContent, replacementPath } from "./odtMath"
 import { dataStyleMarkup, ODF_TOC_END, odfFieldMarkup, odfToc, odfTocStart, type OdfFieldSink } from "./odtFields"
@@ -347,6 +357,8 @@ interface StreamInputs {
 	readonly styles: { readonly paragraph: ReadonlyMap<string, string>; readonly character: ReadonlyMap<string, string> }
 	readonly lists: ConvertedLists
 	readonly masterOf: ReadonlyMap<number, string>
+	// The names of the bookmarks started so far in the story being written, by id.
+	readonly bookmarks: ReadonlyMap<string, string>
 	// The body run being written.
 	readonly body: { readonly document: XmlDocument | undefined }
 }
@@ -356,6 +368,12 @@ interface PageMargins {
 	readonly height: number
 	readonly top: number
 	readonly bottom: number
+}
+
+// The page style a block starts.
+interface PageStart {
+	readonly name: string
+	readonly page: PageMargins
 }
 
 // A lowered document being written, and the pages its nodes are on: each from its first node on, in document order.
@@ -598,7 +616,8 @@ class Converter {
 		const notesConfiguration = this.notesConfiguration(settings, sections)
 		const masterOf = new Map<number, string>()
 		const run: PlacedDocument = { document: undefined, pages: [] }
-		const content = this.stream("content", { sheet, mapper, chains, styles, lists, masterOf, body: run })
+		const bookmarks = lowering.bookmarkNames
+		const content = this.stream("content", { sheet, mapper, chains, styles, lists, masterOf, bookmarks, body: run })
 		const stylesStream = this.stream("styles", {
 			sheet,
 			mapper,
@@ -606,6 +625,7 @@ class Converter {
 			styles,
 			lists,
 			masterOf: new Map(),
+			bookmarks,
 			body: { document: undefined }
 		})
 
@@ -646,6 +666,8 @@ class Converter {
 			inSection = wanted
 		}
 
+		// The page style that starts at the next block written: the section's blocks so far lowered to nothing.
+		let start: PageStart | undefined
 		// The marks after the last block that can hold a paragraph: written with it, whose paragraph takes a comment's end.
 		let trailing = body.blocks.length
 
@@ -659,9 +681,10 @@ class Converter {
 			const table = body.blocks[from] ?? -1
 
 			if (this.streamed(source, table)) {
-				const start = masters.starts.get(from)
+				const starting = masters.starts.get(from) ?? start
 
-				page = start?.page ?? page
+				start = undefined
+				page = starting?.page ?? page
 				run.pages = page === undefined ? [] : [{ from: 0, page }]
 				this.closeToc(written)
 
@@ -669,7 +692,7 @@ class Converter {
 					content,
 					lowering,
 					table,
-					start?.name,
+					starting?.name,
 					from + 1 >= body.blocks.length,
 					run,
 					masterOf
@@ -686,9 +709,10 @@ class Converter {
 
 			let to = from + 1
 
+			// Marks after a run's last paragraph go into it.
 			while (
 				to < body.blocks.length &&
-				(to - from < RUN || to >= trailing) &&
+				(to - from < RUN || to >= trailing || (isMark(source.localName(body.blocks[to] ?? -1)) && !masters.starts.has(to))) &&
 				!this.streamed(source, body.blocks[to] ?? -1) &&
 				!formSections.has(to)
 			)
@@ -704,19 +728,16 @@ class Converter {
 
 			masterOf.clear()
 			lowered.firsts.forEach((first, k) => {
-				const start = masters.starts.get(from + k)
+				start = masters.starts.get(from + k) ?? start
 
-				if (start === undefined) return
+				const node = nodes[first]
 
-				// A block that lowered to nothing: the page style starts with the next one that did.
-				const at = first >= 0 ? first : lowered.firsts.slice(k + 1).find(next => next >= 0)
-				const node = at === undefined ? undefined : nodes[at]
-
-				if (node === undefined || masterOf.has(node)) return
+				if (start === undefined || node === undefined) return
 
 				masterOf.set(node, start.name)
 				page = start.page
 				pages.push({ from: node, page })
+				start = undefined
 			})
 			run.document = document
 			run.pages = pages
@@ -1123,7 +1144,7 @@ class Converter {
 					bookmarkNames.set(document, names)
 				}
 
-				return names.get(id)
+				return names.get(id) ?? inputs.bookmarks.get(id)
 			}
 		}
 		const stream: Stream = { registry, listIds, context, emitter: new OdfEmitter(context) }
@@ -1290,7 +1311,7 @@ class Converter {
 
 					try {
 						// Charged as it was written.
-						const row = write()
+						const row = content.emitter.attempt(write)
 
 						for (const slot of row.slots) slots.push({ at: held.length + slot.at, id: slot.id })
 
@@ -1402,7 +1423,7 @@ class Converter {
 		const spent = this.spent
 
 		try {
-			return stream.emitter.blocks(document, nodes)
+			return stream.emitter.attempt(() => stream.emitter.blocks(document, nodes))
 		} catch (error) {
 			if (!(error instanceof OdtWriteRefusal)) throw error
 
@@ -1419,7 +1440,7 @@ class Converter {
 			const spentBefore = this.spent
 
 			try {
-				out += stream.emitter.blocks(document, [node])
+				out += stream.emitter.attempt(() => stream.emitter.blocks(document, [node]))
 			} catch (error) {
 				if (!(error instanceof OdtWriteRefusal)) throw error
 
@@ -1438,7 +1459,7 @@ class Converter {
 		return out
 	}
 
-	// A block with its text and paragraph style only (a table: its rows and cells), its notes with it.
+	// A block with its text, bookmarks and paragraph style only (a table: its rows and cells), its notes with it.
 	private plainBlock(stream: Stream, document: XmlDocument, node: number): string {
 		const local = document.localName(node)
 
@@ -1525,6 +1546,19 @@ class Converter {
 
 			spaces = 0
 		}
+		const mark = (item: number): void => {
+			const start = document.localName(item) === "bookmarkStart"
+			const name = start
+				? (document.attribute(item, "w:name") ?? "")
+				: stream.context.bookmarkName(document, document.attribute(item, "w:id") ?? "")
+
+			if (name === undefined) return
+
+			flushSpaces()
+			out += `<text:bookmark-${start ? "start" : "end"} text:name="${escapeAttribute(name)}"/>`
+			// A space after the mark collapses into one before it.
+			leading = true
+		}
 		const walk = (at: number): void => {
 			for (let item = document.firstChildElement(at); item >= 0; item = document.nextSiblingElement(item)) {
 				const local = document.localName(item)
@@ -1532,7 +1566,14 @@ class Converter {
 				switch (local) {
 					case "pPr":
 					case "rPr":
+						break
 					case "del":
+						for (const at of children(document, item)) if (isBookmark(document.localName(at))) mark(at)
+
+						break
+					case "bookmarkStart":
+					case "bookmarkEnd":
+						mark(item)
 						break
 					case "t":
 						for (const character of document.textContent(item)) {
@@ -2084,12 +2125,12 @@ class Converter {
 		readonly layouts: string
 		readonly pages: readonly MasterPage[]
 		// The page style each block starting one starts.
-		readonly starts: ReadonlyMap<number, { readonly name: string; readonly page: PageMargins }>
+		readonly starts: ReadonlyMap<number, PageStart>
 	} {
 		const { evenAndOddHeaders: evenAndOdd, mirrorMargins, gutterAtTop } = this.pkg.settings
 		const layouts = new Map<string, string>()
 		const pages = new Map<string, MasterPage>()
-		const starts = new Map<number, { readonly name: string; readonly page: PageMargins }>()
+		const starts = new Map<number, PageStart>()
 		const inherited = new Map<string, string>()
 		let layoutMarkup = ""
 		let previous: string | undefined
