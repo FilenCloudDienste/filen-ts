@@ -1,5 +1,6 @@
 import { Unzlib } from "fflate"
 import type { DrawingImage, DrawingText, GradientStops, Paint, Rgba, TextRun } from "../drawingml/displayList"
+import { lumTransfer } from "../drawingml/lum"
 import { decodeDib, encodePng, parseDib, type PixelBudget } from "./dib"
 import { Bytes } from "./bytes"
 import { MAX_DECODE_PIXELS } from "./limits"
@@ -26,8 +27,7 @@ export function pictureEffect(image: DrawingImage): ColorEffect | undefined {
 
 	if (change === null && !gray && brightness === 0 && contrast === 0) return undefined
 
-	const slope = (1 + contrast) / (1 - contrast)
-	const intercept = 0.5 - 0.5 * slope + brightness
+	const [slope, intercept] = lumTransfer(brightness, contrast)
 
 	return color => {
 		let rgba = color >>> 0

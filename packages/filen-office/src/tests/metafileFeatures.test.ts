@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { recolorPixels } from "../core/drawingml/paintShared"
 import { rampColor, shadeRaster } from "../core/drawingml/shade"
 import {
 	DrawingList,
@@ -13,7 +14,7 @@ import {
 	type ShadeRamp
 } from "../core/drawingml/displayList"
 import { encodePng, passThrough } from "../core/metafile/dib"
-import { effectImage } from "../core/metafile/effects"
+import { effectImage, pictureEffect } from "../core/metafile/effects"
 import { expandMetafiles } from "../core/metafile/index"
 import { combineRects, normalizeRects } from "../core/metafile/region"
 import {
@@ -829,6 +830,30 @@ describe("picture effects on converted metafiles", () => {
 
 		expect(out.paints[out.itemInt(0, ItemInt.FILL)]).toEqual({ kind: "solid", color: 0xff000000 })
 		expect(text).toBeUndefined()
+	})
+
+	it("applies brightness and contrast as the renderer does to bitmaps, Office's Washout included", () => {
+		const washout = pictureEffect(metafileImage({ brightness: 0.7, contrast: -0.7 }))
+
+		// Pale, not white.
+		expect(washout?.(0x000000ff)).toBe(0xd9d9d9ff)
+		expect(washout?.(0xffffff80)).toBe(0xffffff80)
+
+		for (const [brightness, contrast] of [
+			[0.7, -0.7],
+			[-0.3, 0.2],
+			[0.1, -0.5],
+			[0, 1]
+		] as const) {
+			const image = metafileImage({ brightness, contrast })
+			const pixels = Uint8ClampedArray.of(1, 82, 148, 255)
+
+			recolorPixels(pixels, image)
+
+			const color = pictureEffect(image)?.(0x015294ff) ?? 0
+
+			expect([color >>> 24, (color >>> 16) & 255, (color >>> 8) & 255, color & 255]).toEqual(Array.from(pixels))
+		}
 	})
 })
 

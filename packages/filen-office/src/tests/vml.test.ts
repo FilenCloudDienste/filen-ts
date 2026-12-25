@@ -7,8 +7,10 @@ import {
 	ItemKind,
 	PathCommand,
 	rgba,
-	type DrawingList
+	type DrawingList,
+	type Inset
 } from "../core/drawingml/displayList"
+import { lumTransfer } from "../core/drawingml/lum"
 import type { ImageResolver } from "../core/drawingml/picture"
 import { convertVml, emitVmlPath, evaluateFormulas, parseLength, parseVmlColor, tokenizePath, type VmlConversion } from "../core/vml/index"
 import { MAX_PATH_COMMANDS } from "../core/vml/path"
@@ -75,6 +77,14 @@ function fillOf(list: DrawingList, item: number): unknown {
 	const index = list.itemInt(item, ItemInt.FILL)
 
 	return index < 0 ? undefined : list.paints[index]
+}
+
+// The gradient of a red rectangle filled with v:fill `attributes`, its stops as [offset, colour] pairs.
+function gradient(attributes: string): { angle?: number; focus?: Inset; stops: (readonly [number, number])[] } {
+	const { list } = convert(`<v:rect style="width:10px;height:10px" fillcolor="red"><v:fill ${attributes}/></v:rect>`)
+	const paint = fillOf(list, 0) as { angle?: number; focus?: Inset; stops: { offsets: Float32Array; colors: Uint32Array } }
+
+	return { ...paint, stops: Array.from(paint.stops.offsets, (offset, stop) => [offset, paint.stops.colors[stop] ?? 0] as const) }
 }
 
 describe("VML shapes", () => {
@@ -210,6 +220,27 @@ describe("VML shapes", () => {
 		expect(list.itemFloat(0, ItemFloat.WIDTH)).toBeCloseTo(50 * PT)
 	})
 
+	it("reads a picture's gain and blacklevel as contrast and brightness, Word's Washout included", () => {
+		const levels = (attributes: string): { brightness: number; contrast: number } => {
+			const image = convert(`<v:shape style="width:10px;height:10px" stroked="f"><v:imagedata r:id="rId7" ${attributes}/></v:shape>`)
+				.list.images[0]
+
+			if (image === undefined) throw new Error("No picture")
+
+			return { brightness: image.brightness, contrast: image.contrast }
+		}
+		const washout = levels('gain="19661f" blacklevel="22938f"')
+		const [slope, intercept] = lumTransfer(washout.brightness, washout.contrast)
+
+		expect(slope).toBeCloseTo(0.3)
+		expect(intercept).toBeCloseTo(0.85)
+		// blacklevel runs from -0.5 to 0.5.
+		expect(levels('blacklevel="6554f"')).toEqual({ brightness: 0.2, contrast: 0 })
+		expect(levels('blacklevel="-.5"')).toEqual({ brightness: -1, contrast: 0 })
+		expect(levels('blacklevel="1"')).toEqual({ brightness: 1, contrast: 0 })
+		expect(levels('gain="2"')).toEqual({ brightness: 0, contrast: 0.5 })
+	})
+
 	it("keeps unresolvable pictures as placeholders", () => {
 		const { list } = convert('<v:shape style="width:10px;height:10px" stroked="f"><v:imagedata o:relid="rId99"/></v:shape>')
 
@@ -225,8 +256,12 @@ describe("VML shapes", () => {
 		expect(fill.kind).toBe("linear")
 		expect(fill.angle).toBe(270)
 		expect(Array.from(fill.stops.offsets)).toEqual([0, 1])
-		// focus 100%: color2 first, the fill colour at the end.
-		expect(Array.from(fill.stops.colors)).toEqual([rgba("FFFFFF", 0.5), rgba("000000", 0.5)])
+		// focus 100%: color2 first, the fill colour at the end; opacity is the fill colour's alone.
+		expect(Array.from(fill.stops.colors)).toEqual([rgba("FFFFFF", 1), rgba("000000", 0.5)])
+		expect(gradient('type="gradient" color2="blue" opacity=".5" o:opacity2=".25"').stops).toEqual([
+			[0, rgba("FF0000", 0.5)],
+			[1, rgba("0000FF", 0.25)]
+		])
 	})
 
 	it("recolours pattern fills with the fill colour and color2, tiled as an 8x8 mask", () => {
@@ -306,15 +341,135 @@ describe("VML shapes", () => {
 		expect(cap('<v:stroke endcap="bogus"/>')).toBe("flat")
 	})
 
-	it("reads an axial gradient from a 50% focus and colour stops", () => {
-		const { list } = convert(
-			'<v:rect style="width:10px;height:10px" fillcolor="red"><v:fill type="gradient" color2="blue" focus="50%"/></v:rect>'
-		)
-		const fill = fillOf(list, 0) as { stops: { offsets: Float32Array; colors: Uint32Array } }
+	it("places the fill colour and color2 by the gradient's focus", () => {
+		const red = rgba("FF0000")
+		const blue = rgba("0000FF")
+		const stops = (focus: string): (readonly [number, number])[] => gradient(`type="gradient" color2="blue" focus="${focus}"`).stops
 
-		expect(Array.from(fill.stops.offsets)).toEqual([0, 0.5, 0.5, 1])
-		expect(fill.stops.colors[0]).toBe(rgba("0000FF"))
-		expect(fill.stops.colors[1]).toBe(rgba("FF0000"))
+		expect(stops("0")).toEqual([
+			[0, red],
+			[1, blue]
+		])
+		expect(stops("50%")).toEqual([
+			[0, red],
+			[0.5, blue],
+			[0.5, blue],
+			[1, red]
+		])
+		expect(stops("-50%")).toEqual([
+			[0, blue],
+			[0.5, red],
+			[0.5, red],
+			[1, blue]
+		])
+		expect(stops("25%")).toEqual([
+			[0, red],
+			[0.75, blue],
+			[0.75, blue],
+			[1, red]
+		])
+		expect(stops("-25%")).toEqual([
+			[0, blue],
+			[0.25, red],
+			[0.25, red],
+			[1, blue]
+		])
+
+		for (const reversed of ["100%", "-100%"]) {
+			expect(stops(reversed)).toEqual([
+				[0, blue],
+				[1, red]
+			])
+		}
+	})
+
+	it("keeps the order of colour stops that share an offset when the gradient runs backwards", () => {
+		const [red, lime, blue] = [rgba("FF0000"), rgba("00FF00"), rgba("0000FF")]
+		const stops = (focus: string): (readonly [number, number])[] =>
+			gradient(`type="gradient" color2="blue" colors="0 red;.5 red;.5 lime;1 blue" focus="${focus}"`).stops
+
+		expect(stops("100%")).toEqual([
+			[0, blue],
+			[0.5, lime],
+			[0.5, red],
+			[1, red]
+		])
+		expect(stops("50%")).toEqual([
+			[0, red],
+			[0.25, red],
+			[0.25, lime],
+			[0.5, blue],
+			[0.5, blue],
+			[0.75, lime],
+			[0.75, red],
+			[1, red]
+		])
+	})
+
+	it("swaps a linear gradient's colours for a negative angle", () => {
+		const turned = (attributes: string): { angle: number; stops: (readonly [number, number])[] } => {
+			const { angle, stops } = gradient(`type="gradient" color2="blue" opacity=".5" ${attributes}`)
+
+			return { angle: ((angle ?? 0) + 180) % 360, stops: stops.map(([at, color]) => [1 - at, color] as const).reverse() }
+		}
+
+		// The same picture, its line written in the opposite direction.
+		for (const [negative, positive] of [
+			['angle="-45" focus="-50%"', 'angle="135" focus="50%"'],
+			['angle="-45" focus="-25%"', 'angle="135" focus="25%"'],
+			['angle="-90" focus="100%"', 'angle="90" focus="100%"'],
+			['angle="-90"', 'angle="90"']
+		] as const) {
+			expect(gradient(`type="gradient" color2="blue" opacity=".5" ${negative}`)).toMatchObject(turned(positive))
+		}
+
+		expect(gradient('type="gradient" color2="blue" angle="-45" focus="-50%"').stops[0]).toEqual([0, rgba("FF0000")])
+		// A radial gradient has no angle.
+		expect(gradient('type="gradientRadial" color2="blue" angle="-45"').stops).toEqual(
+			gradient('type="gradientRadial" color2="blue"').stops
+		)
+	})
+
+	it("draws color2 at a radial gradient's focus and the fill colour outside, reversed by a 100% focus", () => {
+		const radial = (attributes: string): (readonly [number, number])[] =>
+			gradient(`type="gradientRadial" color2="blue" ${attributes}`).stops
+
+		expect(radial("")).toEqual([
+			[0, rgba("0000FF")],
+			[1, rgba("FF0000")]
+		])
+		expect(radial('opacity="0" focus="100%"')).toEqual([
+			[0, rgba("FF0000", 0)],
+			[1, rgba("0000FF")]
+		])
+		expect(radial('colors="0 red;.25 lime;1 blue" focus="100%"')).toEqual([
+			[0, rgba("FF0000")],
+			[0.25, rgba("00FF00")],
+			[1, rgba("0000FF")]
+		])
+		expect(radial('colors="0 red;.25 lime;1 blue"')).toEqual([
+			[0, rgba("0000FF")],
+			[0.75, rgba("00FF00")],
+			[1, rgba("FF0000")]
+		])
+	})
+
+	it("reads a radial gradient's focus position and size in every notation of a fraction", () => {
+		const focus = (attributes: string): number[] => {
+			const inset = gradient(`type="gradientRadial" color2="blue" ${attributes}`).focus
+
+			if (inset === undefined) throw new Error("No focus")
+
+			return [inset.left, inset.top, inset.right, inset.bottom].map(value => Math.round(value * 1000) / 1000)
+		}
+
+		expect(focus('focusposition="25%,25%" focussize="25%,25%"')).toEqual([0.25, 0.25, 0.5, 0.5])
+		expect(focus('focusposition="13107f,13107f"')).toEqual([0.2, 0.2, 0.8, 0.8])
+		expect(focus('focusposition=".5,.5"')).toEqual([0.5, 0.5, 0.5, 0.5])
+		expect(focus('focusposition=",1"')).toEqual([0, 1, 1, 0])
+		expect(focus('focusposition="1"')).toEqual([1, 0, 0, 1])
+		expect(focus('focusposition="" focussize=""')).toEqual([0, 0, 1, 1])
+		expect(focus("")).toEqual([0, 0, 1, 1])
 	})
 
 	it("draws WordArt text paths as text, not as their guide path", () => {

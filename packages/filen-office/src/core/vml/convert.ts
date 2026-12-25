@@ -597,26 +597,27 @@ class VmlWalker {
 
 		if (type === "gradient" || type === "gradientradial") {
 			const color2 = parseVmlColor(props.childAttr("fill", "color2"), theme, base) ?? WHITE
-			const opacity2 = this.opacity(
-				props.childAttrNs("fill", D.O, "opacity2") ?? props.childAttr("fill", "opacity2") ?? props.childAttr("fill", "opacity")
-			)
+			const opacity2 = this.opacity(props.childAttrNs("fill", D.O, "opacity2") ?? props.childAttr("fill", "opacity2"))
 			const focus = parseFractionValue(props.childAttr("fill", "focus"), 0)
-			const stops = gradientStops(props.childAttr("fill", "colors"), base, opacity, color2, opacity2, focus, theme)
+			const ramp = gradientRamp(props.childAttr("fill", "colors"), base, opacity, color2, opacity2, theme)
 
 			if (type === "gradient") {
 				const angle = parseAngleValue(props.childAttr("fill", "angle"), 0)
+				// A negative angle also swaps the colours.
+				const stops = gradientStops(focusStops(angle < 0 ? reversedStops(ramp) : ramp, focus))
 
 				// VML angles turn counter-clockwise, DrawingML's clockwise; VML 0 is DrawingML 270.
 				return list.paint({ kind: "linear", stops, angle: (((270 - angle) % 360) + 360) % 360, scaled: false })
 			}
 
-			const [fx = 0, fy = 0] = parseNumbers(props.childAttr("fill", "focusposition"), [0, 0]).map(value => clamp01(value))
-			const [fw = 0, fh = 0] = parseNumbers(props.childAttr("fill", "focussize"), [0, 0]).map(value => clamp01(value))
+			const [fx = 0, fy = 0] = fractions(props.childAttr("fill", "focusposition"))
+			const [fw = 0, fh = 0] = fractions(props.childAttr("fill", "focussize"))
 
 			return list.paint({
 				kind: "path",
 				shape: "rect",
-				stops,
+				// A path's first stop fills the focus rectangle, where VML ends the gradient.
+				stops: gradientStops(reversedStops(focusStops(ramp, focus))),
 				focus: { left: fx, top: fy, right: clamp01(1 - fx - fw), bottom: clamp01(1 - fy - fh) }
 			})
 		}
@@ -753,7 +754,7 @@ class VmlWalker {
 		}
 		const gain = parseFractionValue(reader.attr(imageData, "gain"), 1)
 		const blackLevel = parseFractionValue(reader.attr(imageData, "blacklevel"), 0)
-		// gain scales contrast around the midpoint; blacklevel lifts everything (Word's "washout").
+		// gain scales contrast around the midpoint; blacklevel, -0.5..0.5, lifts everything (Word's "washout").
 		const contrast = gain <= 0 ? -1 : gain < 1 ? gain - 1 : 1 - 1 / gain
 		const index = this.imageIndex(
 			id,
@@ -761,8 +762,8 @@ class VmlWalker {
 			1,
 			isTrue(reader.attr(imageData, "grayscale"), false),
 			isTrue(reader.attr(imageData, "bilevel"), false) ? 0.5 : -1,
-			Math.max(-1, Math.min(1, blackLevel)),
-			Math.max(-1, Math.min(1, contrast))
+			lumLevel(2 * blackLevel),
+			lumLevel(contrast)
 		)
 		const list = this.list
 
@@ -1032,18 +1033,27 @@ function linePoints(props: ShapeProps, local: string): (readonly [number, number
 	return out
 }
 
-// Gradient stops for a VML gradient: `colors` (or color -> color2) placed around the focus. The fill
-// colour sits at the focus (a fraction of the gradient's length), color2 at the far end(s); a negative
-// focus swaps the two.
-function gradientStops(
+// "x,y" fractions within 0..1, empty members 0.
+function fractions(text: string | undefined): number[] {
+	return (text ?? "").split(",").map(part => clamp01(parseFractionValue(part, 0)))
+}
+
+// An a:lum level, -1..1 in thousandths: 1/65536 fractions only come near the values written as percentages.
+function lumLevel(value: number): number {
+	return Math.max(-1, Math.min(1, Math.round(value * 1000) / 1000))
+}
+
+type GradientStop = readonly [offset: number, color: Rgba]
+
+// The colours of a VML gradient from the fill colour (0) to color2 (1), or its `colors` list.
+function gradientRamp(
 	colors: string | undefined,
 	color: string,
 	opacity: number,
 	color2: string,
 	opacity2: number,
-	focus: number,
 	theme: DrawingTheme | undefined
-): GradientStops {
+): GradientStop[] {
 	const base: [number, string][] = []
 
 	for (const entry of (colors ?? "").split(";")) {
@@ -1064,24 +1074,33 @@ function gradientStops(
 
 	base.sort((a, b) => a[0] - b[0])
 
-	const stops: [number, Rgba][] = []
-	const swap = focus < 0
+	return base.map(([t, hex]) => [t, rgba(hex, opacity + (opacity2 - opacity) * t)])
+}
+
+function reversedStops(stops: readonly GradientStop[]): GradientStop[] {
+	return stops.map(([t, color]): GradientStop => [1 - t, color]).reverse()
+}
+
+// The ramp placed by the gradient's focus p: at 0 as it is and at 100% or -100% backwards. Between, a positive
+// focus has the ramp's start at both ends and its end at 1 - p, a negative one its end at both ends and its start at p.
+function focusStops(ramp: readonly GradientStop[], focus: number): readonly GradientStop[] {
 	const p = clamp01(Math.abs(focus))
-	const at = (t: number, hex: string): Rgba => rgba(hex, opacity + (opacity2 - opacity) * t)
 
-	for (const [t0, hex] of base) {
-		const t = swap ? 1 - t0 : t0
+	if (p <= 0) return ramp
 
-		if (p <= 0) stops.push([t, at(t0, hex)])
-		else if (p >= 1) stops.push([1 - t, at(t0, hex)])
-		else {
-			stops.push([p * (1 - t), at(t0, hex)])
-			stops.push([p + (1 - p) * t, at(t0, hex)])
-		}
-	}
+	const backwards = reversedStops(ramp)
 
-	stops.sort((a, b) => a[0] - b[0])
+	if (p >= 1) return backwards
 
+	const [first, second, middle] = focus > 0 ? [ramp, backwards, 1 - p] : [backwards, ramp, p]
+
+	return [
+		...first.map(([t, color]): GradientStop => [middle * t, color]),
+		...second.map(([t, color]): GradientStop => [middle + (1 - middle) * t, color])
+	]
+}
+
+function gradientStops(stops: readonly GradientStop[]): GradientStops {
 	return { offsets: Float32Array.from(stops, stop => stop[0]), colors: Uint32Array.from(stops, stop => stop[1]) }
 }
 
