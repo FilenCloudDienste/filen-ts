@@ -46,6 +46,7 @@ import { equalBytes, sameBytes } from "./bytes"
 import { canonicalElement, canonicalFragment } from "./canonical"
 import { DOCX_CHECKS, checkDone, checkPart, type CheckInput, type DocxCheck, type DocxFact } from "./checks/index"
 import { DocxVerifyError, type VerifyFailure } from "./failure"
+import { firstItemAt } from "./items"
 import { isInsertionPoint } from "./newStory"
 import { writtenJustification } from "./paragraph"
 
@@ -1626,21 +1627,6 @@ async function sourceParagraphsSliced(
 
 // Source items looked at between looks at the clock.
 const ITEM_STEP = 16384
-
-// The first item starting at or after byte `from`.
-function firstItemAt(part: StoryPart, from: number): number {
-	let low = 0
-	let high = part.count
-
-	while (low < high) {
-		const middle = (low + high) >> 1
-
-		if (part.start(middle) < from) low = middle + 1
-		else high = middle
-	}
-
-	return low
-}
 
 // Pushes the paragraphs from item `first` on that start before byte `to`, looking at up to `limit` items: the
 // item to go on from, or -1 when done.

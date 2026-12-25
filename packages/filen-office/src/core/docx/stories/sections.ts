@@ -1756,18 +1756,35 @@ export function registerSectionStory(context: DocxEditContext, story: Story): vo
 export function sectionStoryReferenced(made: object, docs: readonly Node[]): boolean {
 	const known = SECTION_STORIES.get(made)
 
-	if (known === undefined) return false
+	return known !== undefined && sectionStories(known.context, docs).has(known.index)
+}
 
-	const model = known.context.model
-	const body = model.body
-	const part = body === undefined ? undefined : model.parts[body.part]
+// The header and footer stories the sections of the body (`docs`, as written) refer to, whether a page shows them or not:
+// the ones a fresh open of the save reads.
+export function sectionStories(context: DocxEditContext, docs: readonly Node[]): ReadonlySet<number> {
+	const { body, parts, sections } = context.model
+	const part = body === undefined ? undefined : parts[body.part]
 	const doc = docs.find(candidate => candidate.attrs["story"] === body?.index)
+	const out = new Set<number>()
 
-	if (part === undefined || doc === undefined) return false
+	if (part === undefined || doc === undefined) return out
 
-	return sectionStates(model.sections, doc, part).some(state =>
-		[state.headers, state.footers].some(set => set.default === known.index || set.first === known.index || set.even === known.index)
-	)
+	const add = ({ headers, footers }: Pick<Section, "headers" | "footers">): void => {
+		for (const set of [headers, footers]) for (const story of [set.default, set.first, set.even]) if (story >= 0) out.add(story)
+	}
+
+	for (const state of sectionStates(sections, doc, part)) {
+		add(state)
+
+		// A locked block's bytes can hold more breaks than the one it ends its section with.
+		if (state.node?.type !== nodes.locked_block) continue
+
+		const src = state.node.attrs["src"] as number
+
+		for (const section of sections) if (section.item >= src && section.item < part.end(src)) add(section)
+	}
+
+	return out
 }
 
 // ---- tracked changes of section properties ----------------------------------------------------------------------

@@ -305,6 +305,28 @@ describe("docx text box editing", () => {
 		await sameLayout(editor, again)
 	})
 
+	it("saves an edited text box inside a field's result, whose text is not the box's", async () => {
+		const run = (content: string): string => `<w:r>${content}</w:r>`
+		const { editor, pkg } = await pagedEditor(
+			docx(
+				`<w:p>${run('<w:fldChar w:fldCharType="begin"/>')}${run("<w:instrText> REF x </w:instrText>")}${run('<w:fldChar w:fldCharType="separate"/>')}` +
+					`${run("<w:t>Result</w:t>")}${textbox("Inside the box")}${run('<w:fldChar w:fldCharType="end"/>')}</w:p>`
+			)
+		)
+
+		expect(editor.state.doc.child(0).firstChild?.attrs["result"]).toBe("Result")
+		enterBox(editor)
+		editor.dispatch(editor.state.tr.insertText("New: ", 1))
+
+		const bytes = await save(editor, pkg)
+
+		expect(boxes(await documentXml(bytes)).map(box => box.replace(/<[^>]*>/g, ""))).toEqual([
+			"New: Inside the box",
+			"New: Inside the box"
+		])
+		await sameLayout(editor, bytes)
+	})
+
 	it("edits a text box in a header written with its header", async () => {
 		const bytes = docx(p("Body"), `<w:p>${textbox("Header box")}<w:r><w:t>Header</w:t></w:r></w:p>`)
 		const { editor, pkg } = await pagedEditor(bytes)

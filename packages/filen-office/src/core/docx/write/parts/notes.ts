@@ -1,12 +1,14 @@
 import type { Node } from "prosemirror-model"
 import type { StoryDoc } from "../../edit/build"
 import type { DocxEditContext } from "../../edit/context"
-import { NO_SOURCE, docxSchema } from "../../edit/schema"
+import { nodeHidden } from "../../edit/hidden"
+import { NO_SOURCE, docxSchema, type DrawingOverrides } from "../../edit/schema"
 import type { DocxEditorSession } from "../../edit/session"
-import { Item, type StoryPart } from "../../model/index"
+import { Item, RevisionView, type StoryPart } from "../../model/index"
 import type { SliceClock } from "../../../opc/index"
 import { NodeKind, decodeUtf8, encodeUtf8, parseXml, type XmlDocument } from "../../../xml/index"
 import { partReader } from "../../model/reader"
+import { firstItemAt } from "../items"
 import { W_NAMESPACE } from "../source"
 import { DocxWriteError } from "../values"
 import type { PartContributor, SaveParts, WrittenStories } from "./index"
@@ -218,16 +220,57 @@ function* referenceSteps(part: StoryPart): Generator<void, References> {
 }
 
 // What a story document holds of note references: those its note_ref nodes make ("kind:id"), and the source
-// ranges written as their bytes (atoms, locked blocks), which keep whatever reference is inside them.
+// ranges written as their bytes (atoms, locked blocks), which keep whatever reference is inside them. What a tracked
+// change hides in a view is not held in it; Markup, the save's, holds everything.
 interface HeldReferences {
 	readonly ids: ReadonlySet<string>
-	readonly ranges: readonly number[]
+	readonly ranges: HeldRanges
 }
 
-const HELD = new WeakMap<Node, HeldReferences>()
+// Ranges of items by their start, `RANGE` numbers each: start, end and the furthest end of it and those before it.
+type HeldRanges = Int32Array
+const RANGE = 3
 
-function heldBy(doc: Node, part: StoryPart): HeldReferences {
-	const steps = heldSteps(doc, part)
+// `pairs`: start and end of each range, in any order.
+function heldRanges(pairs: readonly number[]): HeldRanges {
+	const count = pairs.length / 2
+	const start = (k: number): number => pairs[k * 2] ?? 0
+	const order = new Uint32Array(count).map((_, k) => k).sort((a, b) => start(a) - start(b))
+	const out = new Int32Array(count * RANGE)
+	let reach = 0
+
+	order.forEach((pair, k) => {
+		const end = pairs[pair * 2 + 1] ?? 0
+
+		reach = Math.max(reach, end)
+		out[k * RANGE] = start(pair)
+		out[k * RANGE + 1] = end
+		out[k * RANGE + 2] = reach
+	})
+
+	return out
+}
+
+// The number of ranges starting at or before `item`.
+function rangesUpTo(ranges: HeldRanges, item: number): number {
+	let low = 0
+	let high = ranges.length / RANGE
+
+	while (low < high) {
+		const middle = (low + high) >> 1
+
+		if ((ranges[middle * RANGE] ?? 0) <= item) low = middle + 1
+		else high = middle
+	}
+
+	return low
+}
+
+// Per view.
+const HELD: readonly WeakMap<Node, HeldReferences>[] = [new WeakMap(), new WeakMap(), new WeakMap()]
+
+export function heldBy(doc: Node, part: StoryPart, view: RevisionView): HeldReferences {
+	const steps = heldSteps(doc, part, view)
 
 	for (;;) {
 		const step = steps.next()
@@ -236,12 +279,32 @@ function heldBy(doc: Node, part: StoryPart): HeldReferences {
 	}
 }
 
+// The source ranges a drawing the editor made still writes: those of its group's members, or the element taken out of a
+// source group (objects/group.ts).
+function heldByDrawing(drawing: Node, part: StoryPart, ranges: number[]): void {
+	const overrides = drawing.attrs["overrides"] as DrawingOverrides | null
+
+	for (const member of overrides?.group ?? []) {
+		const own = member.attrs["src"] as number
+
+		if (own === NO_SOURCE) heldByDrawing(member, part, ranges)
+		else ranges.push(own, part.end(own))
+	}
+
+	if (overrides?.member === undefined || overrides.part !== part.index) return
+
+	const { document } = part
+
+	ranges.push(firstItemAt(part, document.start(overrides.member)), firstItemAt(part, document.end(overrides.member)))
+}
+
 // Nodes looked at between looks at the clock.
 const HELD_STEP = 2048
 
 // heldBy a step at a time (a long document's body is long to walk).
-function* heldSteps(doc: Node, part: StoryPart): Generator<void, HeldReferences> {
-	const known = HELD.get(doc)
+export function* heldSteps(doc: Node, part: StoryPart, view: RevisionView): Generator<void, HeldReferences> {
+	const cache = HELD[view] as WeakMap<Node, HeldReferences>
+	const known = cache.get(doc)
 
 	if (known !== undefined) return known
 
@@ -256,6 +319,8 @@ function* heldSteps(doc: Node, part: StoryPart): Generator<void, HeldReferences>
 		for (let k = 0; k < parent.childCount; k++) {
 			const node = parent.child(k)
 
+			if (nodeHidden(node, view)) continue
+
 			if (node.type === nodes.note_ref) {
 				ids.add(`${String(node.attrs["kind"])}:${String(node.attrs["id"])}`)
 
@@ -265,20 +330,22 @@ function* heldSteps(doc: Node, part: StoryPart): Generator<void, HeldReferences>
 			const own: unknown = node.attrs["src"]
 
 			if ((node.isAtom || node.type === nodes.locked_block) && typeof own === "number" && own !== NO_SOURCE) {
-				ranges.push(own, part.end(own))
+				// A complex field's bytes go to its end run.
+				ranges.push(own, part.end(node.type === nodes.field ? (node.attrs["end"] as number) : own))
 
 				continue
 			}
 
-			if (!node.isLeaf) stack.push(node)
+			if (node.type === nodes.drawing) heldByDrawing(node, part, ranges)
+			else if (!node.isLeaf) stack.push(node)
 		}
 
 		if (++seen % HELD_STEP === 0) yield
 	}
 
-	const held = { ids, ranges }
+	const held = { ids, ranges: heldRanges(ranges) }
 
-	HELD.set(doc, held)
+	cache.set(doc, held)
 
 	return held
 }
@@ -308,24 +375,78 @@ export async function readNoteReferences(
 
 		if (story.kind === "footnote" || story.kind === "endnote" || story.kind === "comment" || story.item < 0) continue
 
-		await drive(heldSteps(docs[k] ?? session.state.doc, session.story.part))
+		await drive(heldSteps(docs[k] ?? session.state.doc, session.story.part, RevisionView.Markup))
 	}
 }
 
-function holds(held: HeldReferences, items: readonly number[]): boolean {
+// Whether the source ranges a story document holds of `part` keep one of `items`, shown in `view`.
+export function holds(part: StoryPart, held: HeldReferences, items: readonly number[], view: RevisionView): boolean {
 	for (const item of items) {
-		for (let k = 0; k < held.ranges.length; k += 2) if (item >= (held.ranges[k] ?? 0) && item < (held.ranges[k + 1] ?? 0)) return true
+		for (let k = (rangesUpTo(held.ranges, item) - 1) * RANGE; k >= 0 && (held.ranges[k + 2] ?? 0) > item; k -= RANGE) {
+			const from = held.ranges[k] ?? 0
+
+			if (item >= (held.ranges[k + 1] ?? 0)) continue
+
+			let at = item
+
+			// The changes around the range are the document's (heldBy).
+			while (at >= from && !part.hidden(at, view)) at = part.parent(at)
+
+			if (at < from) return true
+		}
 	}
 
 	return false
 }
 
+// Which of `sessions` (by index) `view` still shows a story of: a text box's goes with its drawing.
+export function heldSessions(
+	sessions: readonly DocxEditorSession[],
+	docs: readonly Node[],
+	view: RevisionView
+): (index: number) => boolean {
+	const known = new Map<number, boolean>()
+	const held = (index: number): boolean => {
+		const session = sessions[index]
+		const story = session?.story.story
+
+		if (session === undefined || story?.kind !== "textbox" || story.item < 0) return true
+
+		const cached = known.get(index)
+
+		if (cached !== undefined) return cached
+
+		// Not in itself, however its drawings nest.
+		known.set(index, false)
+
+		const part = session.story.part
+		const open = sessions.some(other => other.story.story.index === story.parent && other.story.part === part)
+		const found = open
+			? sessions.some(
+					(other, k) =>
+						k !== index &&
+						other.story.part === part &&
+						holds(part, heldBy(docs[k] ?? other.state.doc, part, view), [story.item], view) &&
+						held(k)
+				)
+			: !part.hiddenByAncestor(story.item, view)
+
+		known.set(index, found)
+
+		return found
+	}
+
+	return held
+}
+
 // Source notes the edits took every reference of (in the stories the save writes), by part: the save cuts them
-// out. A reference a paste or an undo put back, anywhere the save writes, keeps its note.
+// out. A reference a paste or an undo put back, anywhere the save writes, keeps its note. In another `view` than the
+// save's, a reference a tracked change hides there is none.
 export function orphanedNotes(
 	context: DocxEditContext,
 	sessions: readonly DocxEditorSession[],
-	docs: readonly Node[]
+	docs: readonly Node[],
+	view: RevisionView = RevisionView.Markup
 ): Map<StoryPart, number[]> {
 	const out = new Map<StoryPart, number[]>()
 	const model = context.model
@@ -334,11 +455,12 @@ export function orphanedNotes(
 
 	// The stories that may hold references, written, by part.
 	const written = new Map<number, { doc: Node; part: StoryPart }[]>()
+	const held = heldSessions(sessions, docs, view)
 
 	sessions.forEach((session, k) => {
 		const story = session.story.story
 
-		if (story.kind === "footnote" || story.kind === "endnote" || story.kind === "comment" || story.item < 0) return
+		if (story.kind === "footnote" || story.kind === "endnote" || story.kind === "comment" || story.item < 0 || !held(k)) return
 
 		const list = written.get(story.part) ?? []
 
@@ -347,7 +469,7 @@ export function orphanedNotes(
 	})
 
 	const referencedAnywhere = (key: string): boolean => {
-		for (const list of written.values()) for (const entry of list) if (heldBy(entry.doc, entry.part).ids.has(key)) return true
+		for (const list of written.values()) for (const entry of list) if (heldBy(entry.doc, entry.part, view).ids.has(key)) return true
 
 		return false
 	}
@@ -357,7 +479,7 @@ export function orphanedNotes(
 			if (story.noteType !== "normal" || story.item < 0) continue
 
 			// A reference a written story's own nodes make keeps the note: asked first, as it is one lookup per
-			// story, where the search below scans every held range.
+			// story.
 			if (referencedAnywhere(`${kind}:${id}`)) continue
 
 			let found = false
@@ -374,7 +496,11 @@ export function orphanedNotes(
 				// bytes it copies.
 				const entries = written.get(index)
 
-				if (entries === undefined || entries.some(entry => holds(heldBy(entry.doc, entry.part), items))) {
+				if (
+					entries === undefined
+						? items.some(item => !part.hiddenByAncestor(item, view))
+						: entries.some(entry => holds(entry.part, heldBy(entry.doc, entry.part, view), items, view))
+				) {
 					referenced = true
 
 					break

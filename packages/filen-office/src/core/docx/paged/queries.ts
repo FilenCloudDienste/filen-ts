@@ -1,20 +1,26 @@
-import type { MarkType, Node } from "prosemirror-model"
+import type { Node } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
+import { SliceClock, runSliced } from "../../slicing"
 import { LINE_INTS, LineFlag, LineInt } from "../../text/index"
 import { NO_SOURCE, docxSchema, type DocxEditorSession } from "../edit/index"
+import { hiddenTypes, nodeHidden } from "../edit/hidden"
 import { Item, RevisionView, type Story, type StoryPart } from "../model/index"
 import { shownFieldText } from "../layout/fields"
 import { Region, SOURCE_INTS, SourceInt, type PageDisplayList } from "../layout/index"
 import { Ns } from "../model/namespaces"
+import { sectionStories } from "../stories/sections"
 import { MAX_STYLE_DEPTH, canonicalStyleName, headingLevelOfName } from "../styles/styles"
+import { heldBy, heldSessions, heldSteps, holds, orphanedNotes } from "../write/parts/notes"
 import type { PagedEditor } from "./editor"
+import type { OverlayRecord } from "./edits"
+
+export { hiddenTypes }
 
 // Questions an app asks about the whole document now and then (a word count, the headings to navigate by):
 // computed on demand, never per keystroke. A count is kept per document state (and per block, so counting
 // again after an edit reads only the blocks it changed); the outline per document state.
 
 const nodes = docxSchema.nodes
-const marks = docxSchema.marks
 
 export interface DocxTextCount {
 	readonly words: number
@@ -134,8 +140,9 @@ class Counter {
 	}
 }
 
-export function hiddenTypes(view: RevisionView): readonly MarkType[] {
-	return view === RevisionView.Original ? [marks.insertion, marks.move_to] : [marks.deletion, marks.move_from]
+// The view whose text counts in `view`: Markup shows deletions but does not count them.
+function countedView(view: RevisionView): RevisionView {
+	return view === RevisionView.Markup ? RevisionView.Final : view
 }
 
 // The text inline node `node` shows ("" for none; a line break is no character either).
@@ -169,8 +176,11 @@ function countInline(counter: Counter, node: Node): void {
 	else counter.text(inlineText(node))
 }
 
-// The paragraphs inside source item `item` (a block, or a story's container) as the file has them.
+// The paragraphs inside source item `item` (a block, or a story's container) as the file has them; wrappers, rows and
+// cells a tracked change hides in `view` (a countedView) are left out whole, as layout leaves them out.
 function countItem(counter: Counter, part: StoryPart, item: number, view: RevisionView): void {
+	if (part.hidden(item, view)) return
+
 	const end = part.end(item)
 	const paragraph = (at: number): void => {
 		for (const line of part.paragraphText(at, view).split("\n")) {
@@ -188,17 +198,24 @@ function countItem(counter: Counter, part: StoryPart, item: number, view: Revisi
 	}
 
 	for (let at = item + 1; at < end; at++) {
-		if (part.kinds[at] !== Item.Paragraph) continue
+		if (part.kinds[at] !== Item.Paragraph) {
+			if (part.hidden(at, view)) at = part.end(at) - 1
+
+			continue
+		}
 
 		paragraph(at)
 		at = part.end(at) - 1
 	}
 }
 
-function countBlock(counter: Counter, part: StoryPart, node: Node, view: RevisionView, hidden: readonly MarkType[]): void {
+// `view` is a countedView, here and in countRangeOf.
+function countBlock(counter: Counter, part: StoryPart, node: Node, view: RevisionView): void {
+	if (nodeHidden(node, view)) return
+
 	if (node.type === nodes.paragraph) {
 		node.forEach(child => {
-			if (!hidden.some(type => type.isInSet(child.marks) !== undefined)) countInline(counter, child)
+			if (!nodeHidden(child, view)) countInline(counter, child)
 		})
 		counter.endParagraph()
 
@@ -214,7 +231,7 @@ function countBlock(counter: Counter, part: StoryPart, node: Node, view: Revisio
 		return
 	}
 
-	node.forEach(child => countBlock(counter, part, child, view, hidden))
+	node.forEach(child => countBlock(counter, part, child, view))
 }
 
 // Counts per top-level block and view, kept while the block is (blocks an edit did not touch keep theirs).
@@ -228,7 +245,7 @@ function blockCount(part: StoryPart, node: Node, view: RevisionView): DocxTextCo
 	if (count === undefined) {
 		const counter = new Counter()
 
-		countBlock(counter, part, node, view, hiddenTypes(view))
+		countBlock(counter, part, node, countedView(view))
 		count = counter.result()
 		cache.set(node, count)
 	}
@@ -277,7 +294,7 @@ function countModelStory(story: Story, editor: PagedEditor, view: RevisionView):
 	if (count === undefined) {
 		const counter = new Counter()
 
-		if (story.item >= 0) countItem(counter, editor.edits.model.partOf(story), story.item, view)
+		if (story.item >= 0) countItem(counter, editor.edits.model.partOf(story), story.item, countedView(view))
 
 		count = counter.result()
 		cache.set(story, count)
@@ -287,6 +304,96 @@ function countModelStory(story: Story, editor: PagedEditor, view: RevisionView):
 }
 
 const NOTE_KINDS = new Set(["footnote", "endnote", "textbox"])
+
+function drawingsOf(block: Node | null): Node[] {
+	const out: Node[] = []
+
+	block?.descendants(node => {
+		if (node.type === nodes.drawing) out.push(node)
+	})
+
+	return out
+}
+
+// Whether text box `item` of a block laid out from an overlay part is in a drawing the editor made: the block as read
+// from that part has its drawings in the document's order.
+function inNewDrawing(record: OverlayRecord, item: number): boolean {
+	const at = drawingsOf(record.story.shadowOf(record)).findIndex(node => {
+		const src = node.attrs["src"] as number
+
+		return src <= item && item < record.part.end(src)
+	})
+
+	return at >= 0 && drawingsOf(record.node)[at]?.attrs["src"] === NO_SOURCE
+}
+
+// Whether a story is shown in `view` (a countedView) as the documents are now: a note while a reference to it is, a text
+// box while its drawing and the story holding it are, a header or footer while a section refers to it. What the documents
+// hold is what the save goes by (write/parts/notes.ts, stories/sections.ts); every other story is shown.
+async function shownStories(
+	editor: PagedEditor,
+	view: RevisionView,
+	clock: SliceClock | undefined
+): Promise<(story: Story | undefined) => boolean> {
+	const { edits, sessions } = editor
+	const model = edits.model
+	const docs = sessions.map(session => session.state.doc)
+	const owners = new Map(sessions.map((session, k) => [session.story.story, docs[k] ?? session.state.doc]))
+
+	// Every note reference shown ("kind:id").
+	const references = new Set<string>()
+	const held = heldSessions(sessions, docs, view)
+
+	for (const [k, session] of sessions.entries()) {
+		const { ids } = await runSliced(heldSteps(docs[k] ?? session.state.doc, session.story.part, view), clock)
+
+		if (ids.size > 0 && held(k)) for (const key of ids) references.add(key)
+	}
+
+	const orphans = new Map(
+		[...orphanedNotes(editor.body.session.context, sessions, docs, view)].map(([part, items]) => [part, new Set(items)])
+	)
+	const headers = sectionStories(editor.body.session.context, docs)
+	const shown = (story: Story | undefined): boolean => {
+		const part = story === undefined ? undefined : model.parts[story.part]
+
+		if (story === undefined || part === undefined) return false
+
+		if (story.kind === "footnote" || story.kind === "endnote")
+			return edits.addedStory(story.index)
+				? references.has(`${story.kind}:${story.id ?? ""}`)
+				: orphans.get(part)?.has(story.item) !== true
+
+		if (story.kind === "header" || story.kind === "footer") return headers.has(story.index)
+		if (story.kind !== "textbox") return true
+
+		const parent = model.stories[story.parent]
+
+		// One of an overlay part: that part holds the block as the document has it now.
+		if (story.index >= edits.storyCount && !edits.addedStory(story.index)) {
+			if (part.hiddenByAncestor(story.item, view)) return false
+			if (parent?.kind === "textbox") return shown(parent)
+
+			const record = edits.recordAt(story.part, story.item)
+			const owner = record?.story.story.story
+
+			if (record === undefined || owner === undefined) return false
+			// A block of a copied header or note has the copy's own text boxes too, which are stories themselves.
+			if (owner.item >= 0 && edits.addedStory(owner.index) && !inNewDrawing(record, story.item)) return false
+
+			return shown(owner)
+		}
+
+		const doc = parent === undefined ? undefined : owners.get(parent)
+
+		return (
+			(doc === undefined ? !part.hiddenByAncestor(story.item, view) : holds(part, heldBy(doc, part, view), [story.item], view)) &&
+			shown(parent)
+		)
+	}
+
+	return shown
+}
 
 // Word's word count of the body (and, with the option, of text boxes, footnotes and endnotes), in the
 // revision view the editor shows. Stories open in the editor count as edited; the others as the file has them.
@@ -306,6 +413,8 @@ export async function docxWordCount(
 
 		for (const session of editor.sessions) open.set(session.story.story, session)
 
+		let shown: ((story: Story) => boolean) | undefined
+
 		for (const story of edits.model.stories) {
 			if (story === undefined || !NOTE_KINDS.has(story.kind) || (story.noteType !== undefined && story.noteType !== "normal"))
 				continue
@@ -313,6 +422,10 @@ export async function docxWordCount(
 			// Stories of overlay parts lay out edited blocks of the document's own (counted there), except text
 			// boxes no source story stands for.
 			if (story.index >= edits.storyCount && !edits.addedStory(story.index) && !edits.overlayTextbox(story.index)) continue
+
+			shown ??= await shownStories(editor, countedView(view), slicing === undefined ? undefined : new SliceClock(slicing))
+
+			if (!shown(story)) continue
 
 			const session = open.get(story)
 
@@ -323,22 +436,13 @@ export async function docxWordCount(
 	return { ...counter.result(), pages: editor.pageCount, lines: docxLineCount(editor, options) }
 }
 
-function countRangeOf(
-	counter: Counter,
-	part: StoryPart,
-	node: Node,
-	pos: number,
-	from: number,
-	to: number,
-	view: RevisionView,
-	hidden: readonly MarkType[]
-): void {
+function countRangeOf(counter: Counter, part: StoryPart, node: Node, pos: number, from: number, to: number, view: RevisionView): void {
 	const end = pos + node.nodeSize
 
-	if (end <= from || pos >= to) return
+	if (end <= from || pos >= to || nodeHidden(node, view)) return
 
 	if (pos >= from && end <= to) {
-		countBlock(counter, part, node, view, hidden)
+		countBlock(counter, part, node, view)
 
 		return
 	}
@@ -348,7 +452,7 @@ function countRangeOf(
 			const start = pos + 1 + offset
 			const stop = start + child.nodeSize
 
-			if (stop <= from || start >= to || hidden.some(type => type.isInSet(child.marks) !== undefined)) return
+			if (stop <= from || start >= to || nodeHidden(child, view)) return
 
 			if (child.isText) counter.text((child.text ?? "").slice(Math.max(from, start) - start, Math.min(to, stop) - start))
 			else countInline(counter, child)
@@ -360,12 +464,12 @@ function countRangeOf(
 
 	// An atom reached in part is counted whole.
 	if (node.type === nodes.locked_block) {
-		countBlock(counter, part, node, view, hidden)
+		countBlock(counter, part, node, view)
 
 		return
 	}
 
-	node.forEach((child, offset) => countRangeOf(counter, part, child, pos + 1 + offset, from, to, view, hidden))
+	node.forEach((child, offset) => countRangeOf(counter, part, child, pos + 1 + offset, from, to, view))
 }
 
 // The words, characters and paragraphs between positions `from` and `to` of a session's document as `view`
@@ -374,7 +478,6 @@ export function countRange(session: DocxEditorSession, from: number, to: number,
 	const counter = new Counter()
 	const doc = session.state.doc
 	const part = session.story.part
-	const hidden = hiddenTypes(view)
 
 	if (from >= to) return counter.result()
 
@@ -384,7 +487,7 @@ export function countRange(session: DocxEditorSession, from: number, to: number,
 		if (end <= from || offset >= to) return
 
 		if (offset >= from && end <= to) counter.add(blockCount(part, child, view))
-		else countRangeOf(counter, part, child, offset, from, to, view, hidden)
+		else countRangeOf(counter, part, child, offset, from, to, countedView(view))
 	})
 
 	return counter.result()
@@ -511,7 +614,11 @@ export function docxRangeLayout(
 		if (page === undefined) continue
 
 		const first = index === start.page ? start.line : 0
-		const last = index === end.page ? end.line : page.text.lineCount - 1
+		let last = index === end.page ? end.line : page.text.lineCount - 1
+
+		// The end's row goes on past a float: it counts at its last segment.
+		while (last + 1 < page.text.lineCount && ((page.text.lineInts[last * LINE_INTS + LineInt.FLAGS] ?? 0) & LineFlag.CONTINUES) !== 0)
+			last++
 
 		for (let line = first; line <= last; line++) if (lineRegion(page, line) === Region.BODY) lines++
 	}

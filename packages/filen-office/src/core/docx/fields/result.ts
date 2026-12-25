@@ -4,10 +4,11 @@ import { Ns } from "../model/namespaces"
 import { rewritableSourceAt } from "./evaluate"
 
 // The cached result of a source field as the editor reads it: what follows the separator (a simple field's
-// content), nested field codes and the annotations of rubies left out. A result Word updated while tracking
-// changes holds the old result in w:del and the new one in w:ins (each update recorded as a deletion and an
-// insertion); read as the result after them and the field's tracked update: the result before them and who
-// updated it. Read the same by the builder and the writer, so a result no command changed is told apart.
+// content), nested field codes, the annotations of rubies and text boxes (stories of their own) left out. A
+// result Word updated while tracking changes holds the old result in w:del and the new one in w:ins (each update
+// recorded as a deletion and an insertion); read as the result after them and the field's tracked update: the
+// result before them and who updated it. Read the same by the builder and the writer, so a result no command
+// changed is told apart.
 
 // A tracked update of a field's result: the result before it, who updated it and when, and the change's id
 // (w:id of its deletion, else insertion). Tracked changes inside a field's code are read as one too, resolved
@@ -113,6 +114,7 @@ export function storedResult(part: StoryPart, first: number, last: number, simpl
 				break
 			}
 			case Item.RubyText:
+			case Item.Textbox:
 				item = part.end(item) - 1
 
 				break

@@ -5,6 +5,7 @@ import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { saveDocx } from "@filen/office/core/docx/write"
 import { THUMBNAIL_RELATIONSHIP } from "@filen/office/core/opc"
+import { drawingsSelection, type DrawingsSelection } from "../core/docx/objects/group"
 import { orphanedNotes } from "../core/docx/write/parts/notes"
 import { buildDocx, p, type ExtraPart, type ExtraRelationship } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
@@ -405,6 +406,57 @@ describe("docx save drops a note whose every reference went", () => {
 		expect(text(saved, "word/document.xml")).toContain('<w:footnoteReference w:id="1"/>')
 		expect(text(saved, "word/footnotes.xml")).toContain("note 1<")
 		expect(text(saved, "word/footnotes.xml")).not.toContain("note 2<")
+		editor.dispose()
+	})
+
+	it("keeps a note whose only reference sits in a field's result", async () => {
+		const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+		const opened = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p>${char("begin")}<w:r><w:instrText> REF x </w:instrText></w:r>${char("separate")}` +
+					`<w:r><w:t>result</w:t></w:r>${reference(1)}${char("end")}<w:r><w:t>after</w:t></w:r></w:p>` +
+					SECTION(""),
+				footnotes: note(1)
+			})
+		)
+		const { editor } = opened
+		const session = editor.session
+
+		expect(session.state.doc.child(0).child(0).type.name).toBe("field")
+		session.dispatch(session.state.tr.insertText("More ", 1))
+
+		const saved = await save(opened)
+
+		expect(text(saved, "word/document.xml")).toContain('<w:footnoteReference w:id="1"/>')
+		expect(text(saved, "word/footnotes.xml")).toContain("note 1<")
+		editor.dispose()
+	})
+
+	it("keeps a note whose only reference sits in a text box of a drawing that was grouped", async () => {
+		const box = (id: number, x: number, content: string): string =>
+			'<w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251659264" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">' +
+			`<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>${String(x)}</wp:posOffset></wp:positionH>` +
+			'<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="914400" cy="457200"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/>' +
+			`<wp:docPr id="${String(id)}" name="Box"/><wp:cNvGraphicFramePr/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr txBox="1"/>` +
+			'<wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr>' +
+			`<wps:txbx><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r>${content}</w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>`
+		const opened = await pagedEditor(
+			buildDocx({
+				body: `<w:p>${box(3, 0, reference(1))}${box(4, 1828800, "")}<w:r><w:t>Text</w:t></w:r></w:p>${SECTION("")}`,
+				footnotes: note(1)
+			})
+		)
+		const { editor } = opened
+
+		await settleAll(editor)
+		editor.dispatch(editor.state.tr.setSelection(drawingsSelection(editor.state.doc, [1, 2]) as DrawingsSelection))
+		expect(await run(editor, { type: "drawing.group" })).toBe(true)
+
+		const saved = await save(opened)
+
+		expect(text(saved, "word/document.xml")).toContain('<w:footnoteReference w:id="1"/>')
+		expect(text(saved, "word/footnotes.xml")).toContain("note 1<")
 		editor.dispose()
 	})
 })
