@@ -2,25 +2,30 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import type {
-	SheetCommand,
-	SheetCommandResult,
-	SheetRefusal,
-	SheetSessionApi,
-	SheetValidationAlert,
-	SheetValidationRule
+import {
+	CF_NO_FORMAT,
+	type SheetCfRuleSpec,
+	type SheetCommand,
+	type SheetCommandResult,
+	type SheetRange,
+	type SheetRefusal,
+	type SheetSessionApi,
+	type SheetValidationAlert,
+	type SheetValidationRule
 } from "@filen/office/core/sheet"
 import type { SheetGridHandle, SheetGridModel, SheetGridState } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import { common } from "@/locales/en/common"
 import { preview } from "@/locales/en/preview"
+import type { CfMenuAction } from "@/features/spreadsheet/data/cf.logic"
 import { ValidationDialog } from "@/features/spreadsheet/data/dvDialog"
 import { NEW_RULE, validationComplete, validationFields, validationRefusalKey } from "@/features/spreadsheet/data/dvDialog.logic"
 import { ALERT_BUTTONS, useValidationAlert, type ValidationVerdict } from "@/features/spreadsheet/data/dvAlert"
 import { checkEntry, useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
 
 // The Data validation dialog (Excel's fields per kind, the rule sent, a refusal shown), the alert an invalid entry
-// shows with Excel's buttons per style, and an entry checked before it is written.
+// shows with Excel's buttons per style, an entry checked before it is written, and the cell the conditional formatting
+// rules are for.
 
 afterEach(() => {
 	cleanup()
@@ -205,10 +210,28 @@ describe("the Data validation dialog while it closes", () => {
 	})
 })
 
-function ConditionalHarness({ model, session }: { model: SheetGridModel; session: SheetSessionApi }) {
+const DUPLICATES: SheetCfRuleSpec = { kind: "duplicates", unique: false, format: CF_NO_FORMAT }
+const CF_ACTIONS: readonly CfMenuAction[] = [
+	{ kind: "apply", rule: DUPLICATES },
+	{ kind: "quick", quick: "duplicates" },
+	{ kind: "manage" }
+]
+
+function ConditionalHarness({
+	model,
+	session,
+	merge = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+}: {
+	model: SheetGridModel
+	session: SheetSessionApi
+	// Selected from its last cell up to its first.
+	merge?: SheetRange
+}) {
 	const grid = {
 		sheet: 1,
-		selection: { active: { row: 0, col: 0 }, ranges: [{ top: 0, left: 0, bottom: 0, right: 0 }] },
+		layout: {},
+		model: { merges: () => [merge] },
+		selection: { active: { row: merge.endRow, col: merge.endCol }, ranges: [merge] },
 		editing: null
 	} as unknown as SheetGridState
 	const extension = useSheetConditional({
@@ -231,6 +254,17 @@ function ConditionalHarness({ model, session }: { model: SheetGridModel; session
 			>
 				open
 			</button>
+			{CF_ACTIONS.map(action => (
+				<button
+					key={action.kind}
+					type="button"
+					onClick={() => {
+						extension.ribbon?.conditionalFormat?.(action)
+					}}
+				>
+					{action.kind}
+				</button>
+			))}
 			{extension.dialogs}
 		</>
 	)
@@ -265,6 +299,82 @@ describe("the Data validation dialog in the sheet", () => {
 
 		expect(command).toHaveBeenCalledWith(expect.objectContaining({ type: "validation.set", rule: null }))
 		expect(onRefusal).toHaveBeenCalledWith(refusal)
+	})
+
+	it("reads and writes for a merge's first cell when the active cell is one it covers", async () => {
+		const merge = { startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+		const held: SheetValidationRule = { ...NEW_RULE, type: "list", value1: "Yes,No" }
+		const command = vi.fn(() => Promise.resolve({ ok: true } as SheetCommandResult))
+		const query = vi.fn((_name: string, cell: { readonly row: number }) => Promise.resolve(cell.row === 0 ? held : null))
+
+		render(
+			<ConditionalHarness
+				model={{ kind: "xlsx", intent: () => Promise.resolve(), command } as unknown as SheetGridModel}
+				session={{ query } as unknown as SheetSessionApi}
+				merge={merge}
+			/>
+		)
+
+		const open = async (): Promise<void> => {
+			await act(async () => {
+				fireEvent.click(screen.getByText("open"))
+				await Promise.resolve()
+			})
+		}
+		const at = { row: 0, col: 0 }
+
+		await open()
+		expect(query).toHaveBeenLastCalledWith("validation.rule", { sheet: 1, ...at })
+		expect(screen.getByLabelText<HTMLInputElement>(preview.previewSheetValidationSource).value).toBe("Yes,No")
+
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: preview.previewSheetValidationOk }))
+			await Promise.resolve()
+		})
+		expect(command).toHaveBeenLastCalledWith({ type: "validation.set", sheet: 1, ranges: [merge], rule: held, at }, false)
+
+		await open()
+		await act(async () => {
+			fireEvent.click(screen.getByRole("button", { name: preview.previewSheetValidationClearAll }))
+			await Promise.resolve()
+		})
+		expect(command).toHaveBeenLastCalledWith({ type: "validation.set", sheet: 1, ranges: [merge], rule: null, at })
+	})
+})
+
+describe("the conditional formatting rules in the sheet", () => {
+	it("are read and written for a merge's first cell when the active cell is one it covers", async () => {
+		const merge = { startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+		const command = vi.fn((_command: SheetCommand) => Promise.resolve({ ok: true } as SheetCommandResult))
+		const query = vi.fn((_name: string, _params: unknown) => Promise.resolve({ rules: [], themeColors: [] }))
+		const at = { row: 0, col: 0 }
+		const press = async (name: string): Promise<void> => {
+			await act(async () => {
+				fireEvent.click(screen.getByText(name))
+				await Promise.resolve()
+			})
+		}
+
+		render(
+			<ConditionalHarness
+				model={{ kind: "xlsx", intent: () => Promise.resolve(), command } as unknown as SheetGridModel}
+				session={{ query } as unknown as SheetSessionApi}
+				merge={merge}
+			/>
+		)
+
+		await press("apply")
+		expect(command.mock.lastCall?.[0]).toEqual({ type: "conditionalFormat.add", sheet: 1, ranges: [merge], rule: DUPLICATES, at })
+
+		await press("quick")
+		await press(preview.previewSheetCfOk)
+		expect(command).toHaveBeenCalledTimes(2)
+		expect(command.mock.lastCall?.[0]).toMatchObject({ type: "conditionalFormat.add", at })
+
+		await press("manage")
+		expect(query).toHaveBeenCalledWith("conditionalFormat.rules", { sheet: 1, at })
+		await press(preview.previewSheetCfOk)
+		expect(command.mock.lastCall?.[0]).toEqual({ type: "conditionalFormat.manage", sheet: 1, rules: [], at })
 	})
 })
 

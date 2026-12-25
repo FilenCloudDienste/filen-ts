@@ -547,7 +547,18 @@ function paintIcon(canvas: GridCanvas, cell: GridDecoration, scene: GridPaintSce
 				? box.y + (box.height - 1 - size) / 2
 				: box.y + box.height - 2 - size
 
-	drawIcon(canvas, shape, box.x + INSET * scene.scale, y, size)
+	const x = box.x + INSET * scene.scale
+
+	if (!scene.rightToLeft) {
+		drawIcon(canvas, shape, x, y, size)
+
+		return
+	}
+
+	// The cell is mirrored in a right-to-left sheet, its icon is not (as its text): drawn in the screen's own transform
+	// at its mirrored place. The caller restores the state after each mark.
+	canvas.setTransform(scene.pixelRatio, 0, 0, scene.pixelRatio, 0, 0)
+	drawIcon(canvas, shape, scene.view.width - x - size, y, size)
 }
 
 export const CF_BAR_DECORATOR: SheetCellDecorator = { id: "cfBars", mask: CellFlag.CF_BAR, phase: "under", paint: paintBar }

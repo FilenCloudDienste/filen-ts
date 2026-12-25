@@ -2,11 +2,12 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { useState } from "react"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
-import type { SheetCommand, SheetLayout, SheetSessionApi } from "@filen/office/core/sheet"
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react"
+import type { SheetCommand, SheetLayout, SheetRange, SheetSessionApi } from "@filen/office/core/sheet"
 import type { SheetGridHandle, SheetGridState } from "@filen/office/react/sheet"
 import "@/lib/i18n"
 import { preview } from "@/locales/en/preview"
+import { useSheetConditional } from "@/features/spreadsheet/data/cfExtension"
 import { ValidationOverlay } from "@/features/spreadsheet/data/dvOverlay"
 import { LIST_ROW, LIST_ROWS } from "@/features/spreadsheet/data/dvOverlay.logic"
 
@@ -31,10 +32,11 @@ const LAYOUT = {
 	}
 } as unknown as SheetLayout
 
-function grid(row: number, col: number, editing = false): SheetGridState {
+function grid(row: number, col: number, editing = false, merges: readonly SheetRange[] = []): SheetGridState {
 	return {
 		sheet: 3,
 		layout: LAYOUT,
+		model: { merges: () => merges },
 		selection: {
 			active: { row, col },
 			anchor: { row, col },
@@ -52,6 +54,7 @@ const focus = vi.fn()
 const HANDLE = {
 	cellRect: () => ({ x: 10, y: 20, width: 64, height: 20 }),
 	onFrame: () => () => undefined,
+	renderer: { currentView: () => ({ width: 800, height: 400 }) },
 	focus
 } as unknown as SheetGridHandle
 
@@ -112,6 +115,54 @@ describe("data validation over the grid", () => {
 			type: "cells.set",
 			sheet: 3,
 			cells: { rows: Uint32Array.of(2), cols: Uint16Array.of(0), inputs: ["1234"] }
+		})
+	})
+
+	it("lists and writes for a merge's first cell when the active cell is one it covers", async () => {
+		const covered = (row: number, col: number): SheetGridState =>
+			grid(row, col, false, [
+				{ startRow: 2, startCol: 0, endRow: 4, endCol: 0 },
+				{ startRow: 20, startCol: 5, endRow: 21, endCol: 6 }
+			])
+
+		// Alt+Down there opens the list of the cell it is drawn for.
+		for (const [state, key] of [
+			[covered(4, 0), "3:2:0"],
+			[covered(21, 6), "column:3:20:5"]
+		] as const) {
+			const { result } = renderHook(() =>
+				useSheetConditional({
+					grid: state,
+					model: state.model,
+					gridRef: { current: null },
+					session: {} as unknown as SheetSessionApi,
+					canEdit: true,
+					text: false,
+					run: () => undefined
+				})
+			)
+
+			act(() => {
+				expect(result.current.shortcut?.("openDropdown")).toBe(true)
+			})
+			expect(result.current.overlay).toMatchObject({ props: { openList: key } })
+		}
+
+		const { run, query } = show(covered(4, 0), true, "3:2:0")
+
+		await act(async () => {
+			await Promise.resolve()
+		})
+
+		expect(query).toHaveBeenCalledWith("validation.list", { sheet: 3, row: 2, col: 0 })
+		expect(screen.getByRole("option", { name: "No" }).getAttribute("aria-selected")).toBe("true")
+
+		fireEvent.click(screen.getByRole("option", { name: "Yes" }))
+
+		expect(run).toHaveBeenCalledWith({
+			type: "cells.set",
+			sheet: 3,
+			cells: { rows: Uint32Array.of(2), cols: Uint16Array.of(0), inputs: ["Yes"] }
 		})
 	})
 
@@ -376,5 +427,20 @@ describe("data validation over the grid", () => {
 
 		// Ending where the list's button starts, the list opening from there.
 		expect(screen.getByRole("note").style.transform).toBe("translate(74px, 44px)")
+	})
+
+	it("shows the message above a cell on the grid's bottom edge, kept off its right edge like the list's button", () => {
+		const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+			return this.getAttribute("role") === "note" ? 256 : 20
+		})
+		const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(30)
+		const cellRect = vi.spyOn(HANDLE, "cellRect").mockReturnValue({ x: 736, y: 380, width: 64, height: 20 })
+
+		show(grid(2, 0))
+
+		expect(screen.getByRole("note").style.transform).toBe("translate(544px, 346px)")
+		expect(screen.getByRole("button", { name: preview.previewSheetValidationOpenList }).style.transform).toBe("translate(780px, 380px)")
+
+		for (const spy of [width, height, cellRect]) spy.mockRestore()
 	})
 })

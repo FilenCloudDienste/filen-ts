@@ -30,7 +30,7 @@ import { useValidationAlert, type ValidationVerdict } from "@/features/spreadshe
 import { NEW_RULE } from "@/features/spreadsheet/data/dvDialog.logic"
 import { ValidationDialog } from "@/features/spreadsheet/data/dvDialog"
 import { ValidationOverlay } from "@/features/spreadsheet/data/dvOverlay"
-import { columnListKey, columnListShown, listCellKey, listShown } from "@/features/spreadsheet/data/dvOverlay.logic"
+import { activeCell, columnListKey, columnListShown, listCellKey, listShown } from "@/features/spreadsheet/data/dvOverlay.logic"
 import { circlesLayer } from "@/features/spreadsheet/data/dvCircles"
 import { CF_STYLES, editorStart, type CfMenuAction, type CfQuick } from "@/features/spreadsheet/data/cf.logic"
 import { CfManageDialog, CfQuickDialog, CfRuleDialog } from "@/features/spreadsheet/data/cfDialogs"
@@ -169,8 +169,9 @@ export function useSheetConditional({
 		entry: entry => (checking ? checkEntry(session, entry, alerts.ask) : "commit")
 	}
 
+	// The dialog reads and writes for the cell the drop-down is for: it shows the rule the grid does.
 	function openDialog(): void {
-		const { row, col } = selection.active
+		const { row, col } = activeCell(grid)
 
 		session.query("validation.rule", { sheet, row, col }).then(
 			found => {
@@ -185,7 +186,7 @@ export function useSheetConditional({
 		void model.intent()
 
 		const result = await model.command(
-			{ type: "validation.set", sheet, ranges: selection.ranges, rule: next, at: selection.active },
+			{ type: "validation.set", sheet, ranges: selection.ranges, rule: next, at: activeCell(grid) },
 			false
 		)
 
@@ -195,7 +196,7 @@ export function useSheetConditional({
 	// The dialog closes on Clear all, so a refusal toasts through the model's handler.
 	function clear(): void {
 		void model.intent()
-		void model.command({ type: "validation.set", sheet, ranges: selection.ranges, rule: null, at: selection.active })
+		void model.command({ type: "validation.set", sheet, ranges: selection.ranges, rule: null, at: activeCell(grid) })
 	}
 
 	// The workbook's theme colours for the rule dialogs' pickers, asked once.
@@ -215,7 +216,7 @@ export function useSheetConditional({
 		void model.intent()
 
 		const result = await model.command(
-			{ type: "conditionalFormat.add", sheet, ranges: selection.ranges, rule, at: selection.active },
+			{ type: "conditionalFormat.add", sheet, ranges: selection.ranges, rule, at: activeCell(grid) },
 			false
 		)
 
@@ -244,7 +245,7 @@ export function useSheetConditional({
 					sheet,
 					ranges: selection.ranges,
 					rule: action.rule,
-					at: selection.active
+					at: activeCell(grid)
 				})
 				break
 			case "newRule":
@@ -256,7 +257,7 @@ export function useSheetConditional({
 				void model.command({ type: "conditionalFormat.clear", sheet, ranges: action.sheet ? null : selection.ranges })
 				break
 			case "manage": {
-				const at = selection.active
+				const at = activeCell(grid)
 
 				loadTheme()
 				// Rules that do not read are not offered for editing (the manager would write them away).
@@ -279,7 +280,7 @@ export function useSheetConditional({
 	function shortcut(key: SheetShortcut): boolean {
 		if (key !== "openDropdown") return false
 
-		const { row, col } = selection.active
+		const { row, col } = activeCell(grid)
 
 		if (!text && listShown(grid, canEdit)) setOpenList(listCellKey(sheet, row, col))
 		else if (columnListShown(grid, canEdit)) setOpenList(columnListKey(sheet, row, col))

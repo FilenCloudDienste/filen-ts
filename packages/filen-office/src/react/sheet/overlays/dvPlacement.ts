@@ -5,7 +5,7 @@ import type { GridRect } from "../layers"
 import type { SheetGridHandle } from "../SheetGrid"
 
 // Data validation over the grid: which of a sheet's validations (its layout's "validations") a cell has, and where the
-// overlays that show it go: the list's button against the cell's trailing edge, the input message under the cell.
+// overlays that show it go: the list's button against the cell's trailing edge, the input message under or over the cell.
 
 export type SheetValidationEntry = SheetValidationLayout["entries"][number]
 
@@ -27,31 +27,48 @@ export function validationEntry(layout: SheetLayout | null, row: number, col: nu
 
 export type ValidationPlacement = "button" | "message" | "messageBesideList"
 
-// The list button's least width (its size in the app).
+// The list button's width (its size in the app).
 const BUTTON_WIDTH = 20
+// Space between the message and its cell.
+const MESSAGE_GAP = 4
 
-// Where an overlay goes for a cell's box (as shown): the button beside the cell's trailing edge (its left in a
-// right-to-left sheet), as tall as the cell; the message below the cell, from its middle. While the list is open
-// (it opens from the button's left edge, rightwards) the message ends where the button starts, so both show.
+interface OverlaySize {
+	readonly width: number
+	readonly height: number
+}
+
+// A start of at least 0 that keeps `size` within `limit` where it fits.
+function within(start: number, size: number, limit: number): number {
+	return Math.max(0, Math.min(start, limit - size))
+}
+
+// Below the cell; above it when it only fits there; where it fits neither way, the side with more room.
+function messageTop(rect: GridRect, height: number, limit: number): number {
+	const below = rect.y + rect.height + MESSAGE_GAP
+	const end = rect.y - MESSAGE_GAP
+	const above = below + height > limit && (end >= height || end > limit - below)
+
+	return within(above ? end - height : below, height, limit)
+}
+
+// Where an overlay of `size` goes for a cell's box (as shown) inside `bounds` (the grid's area on screen): the button
+// beside the cell's trailing edge (its left in a right-to-left sheet), as tall as the cell, over the cell where the grid
+// ends there; the message below the cell (above it at the grid's bottom), from its middle. While the list is open (it
+// opens from the button's left edge, rightwards) the message ends where the button starts, so both show.
 export function placeOverlay(
 	rect: GridRect,
 	placement: ValidationPlacement,
 	rightToLeft: boolean,
-	size: number
+	size: OverlaySize,
+	bounds: OverlaySize
 ): { left: number; top: number; height?: number } {
-	const height = Math.max(12, rect.height - 1)
+	const buttonLeft = (width: number): number => within(rightToLeft ? rect.x - width : rect.x + rect.width, width, bounds.width)
 
-	if (placement === "button") return { left: rightToLeft ? rect.x - Math.max(size, height) : rect.x + rect.width, top: rect.y, height }
+	if (placement === "button") return { left: buttonLeft(size.width), top: rect.y, height: Math.max(12, rect.height - 1) }
 
-	const top = rect.y + rect.height + 4
+	const left = placement === "messageBesideList" ? buttonLeft(BUTTON_WIDTH) - size.width : rightToLeft ? rect.x : rect.x + rect.width / 2
 
-	if (placement === "messageBesideList") {
-		const button = rightToLeft ? rect.x - Math.max(BUTTON_WIDTH, height) : rect.x + rect.width
-
-		return { left: Math.max(0, button - size), top }
-	}
-
-	return { left: rightToLeft ? rect.x : rect.x + rect.width / 2, top }
+	return { left: within(left, size.width, bounds.width), top: messageTop(rect, size.height, bounds.height) }
 }
 
 // A ref for an element kept on a cell as the grid scrolls and zooms (SheetGridHandle.onFrame), hidden while the
@@ -77,14 +94,17 @@ export function useCellPlacement<T extends HTMLElement>(
 			if (node === null) return
 
 			const rect = grid.cellRect({ row, col })
+			// The scroller's client area: an overlay in it is clear of the scrollbars.
+			const view = grid.renderer.currentView()
 
-			if (rect === null) {
+			if (rect === null || view === null) {
 				node.style.visibility = "hidden"
 
 				return
 			}
 
-			const at = placeOverlay(rect, placement, rightToLeft, node.offsetWidth)
+			// Sizes are read before any style is written: this runs on every frame.
+			const at = placeOverlay(rect, placement, rightToLeft, { width: node.offsetWidth, height: node.offsetHeight }, view)
 
 			node.style.visibility = "visible"
 			node.style.transform = `translate(${String(Math.round(at.left))}px, ${String(Math.round(at.top))}px)`

@@ -4,6 +4,7 @@ import { CfBarFlag, ICON_SETS, iconSetIndex } from "../core/sheet/cf/layers"
 import { CF_BAR_DECORATOR, CF_ICON_DECORATOR, iconShape } from "../react/sheet/overlays/cf"
 import { placeOverlay, validationEntry } from "../react/sheet/overlays/dvPlacement"
 import type { GridDecoration, GridPaintScene } from "../react/sheet/layers"
+import { SvgCanvas } from "../react/sheet/print/svgCanvas"
 import type { GridTile } from "../react/sheet/tiles"
 import { RecordingCanvas } from "./sheetGridCanvas"
 
@@ -170,6 +171,33 @@ describe("conditional formatting drawn", () => {
 		expect(arc?.args.slice(0, 2)).toEqual([20, 31])
 		expect(canvas.calls.find(call => call.op === "fill")?.fill).toBe("#3e9b4f")
 	})
+
+	it("draws an icon the right way round at the cell's right in a right-to-left sheet", () => {
+		const icon = (name: (typeof ICON_SETS)[number], index: number): GridTile =>
+			tile({ cfIcons: { entries: Uint16Array.of(0), sets: Uint8Array.of(iconSetIndex(name)), icons: Uint8Array.of(index) } })
+		const drawn = (grid: GridTile, x: number, rightToLeft: boolean): string => {
+			const canvas = new SvgCanvas("p", () => 0)
+			const marked = cell(grid)
+
+			if (rightToLeft) canvas.setTransform(-2, 0, 0, 2, 400, 0)
+			else canvas.setTransform(2, 0, 0, 2, 0, 0)
+
+			CF_ICON_DECORATOR.paint(canvas, { ...marked, box: { ...marked.box, x } }, {
+				...SCENE,
+				pixelRatio: 2,
+				rightToLeft,
+				view: { width: 200, height: 100 }
+			} as unknown as GridPaintScene)
+
+			return canvas.markup()
+		}
+
+		// 16 px wide and 2 px into a cell laid out from 10: from 172 of the 200 px on screen, as in a cell from 170.
+		for (const grid of [icon("3Symbols2", 2), icon("3Arrows", 1), icon("4Rating", 1), icon("5Quarters", 1)]) {
+			expect(drawn(grid, 10, true)).toContain("<")
+			expect(drawn(grid, 10, true)).toBe(drawn(grid, 170, false))
+		}
+	})
 })
 
 describe("data validation's overlays", () => {
@@ -196,13 +224,49 @@ describe("data validation's overlays", () => {
 	it("puts the list's button beside the cell's trailing edge and the message under it", () => {
 		const rect = { x: 100, y: 40, width: 64, height: 20 }
 
-		expect(placeOverlay(rect, "button", false, 20)).toEqual({ left: 164, top: 40, height: 19 })
-		expect(placeOverlay(rect, "button", true, 20)).toEqual({ left: 80, top: 40, height: 19 })
-		expect(placeOverlay(rect, "message", false, 0)).toEqual({ left: 132, top: 64 })
+		const bounds = { width: 800, height: 400 }
+		const button = { width: 20, height: 19 }
+		const message = { width: 50, height: 30 }
+
+		expect(placeOverlay(rect, "button", false, button, bounds)).toEqual({ left: 164, top: 40, height: 19 })
+		expect(placeOverlay(rect, "button", true, button, bounds)).toEqual({ left: 80, top: 40, height: 19 })
+		expect(placeOverlay({ ...rect, height: 60 }, "button", true, button, bounds)).toEqual({ left: 80, top: 40, height: 59 })
+		expect(placeOverlay(rect, "message", false, message, bounds)).toEqual({ left: 132, top: 64 })
 		// While the list is open (it opens from the button's left edge, rightwards): the message ends where the
 		// button starts, beside the list.
-		expect(placeOverlay(rect, "messageBesideList", false, 50)).toEqual({ left: 114, top: 64 })
-		expect(placeOverlay(rect, "messageBesideList", true, 50)).toEqual({ left: 30, top: 64 })
-		expect(placeOverlay({ ...rect, x: 4 }, "messageBesideList", false, 200)).toEqual({ left: 0, top: 64 })
+		expect(placeOverlay(rect, "messageBesideList", false, message, bounds)).toEqual({ left: 114, top: 64 })
+		expect(placeOverlay(rect, "messageBesideList", true, message, bounds)).toEqual({ left: 30, top: 64 })
+		expect(placeOverlay({ ...rect, x: 4 }, "messageBesideList", false, { ...message, width: 200 }, bounds)).toEqual({
+			left: 0,
+			top: 64
+		})
+	})
+
+	it("keeps them inside the grid for a cell at its edges", () => {
+		const bounds = { width: 800, height: 400 }
+		const button = { width: 20, height: 19 }
+		const message = { width: 256, height: 50 }
+		const corner = { x: 736, y: 380, width: 64, height: 20 }
+
+		// The bottom right: over the cell's trailing edge, and above the cell.
+		expect(placeOverlay(corner, "button", false, button, bounds)).toEqual({ left: 780, top: 380, height: 19 })
+		expect(placeOverlay(corner, "message", false, message, bounds)).toEqual({ left: 544, top: 326 })
+		expect(placeOverlay(corner, "messageBesideList", false, message, bounds)).toEqual({ left: 524, top: 326 })
+		expect(placeOverlay(corner, "message", true, message, bounds)).toEqual({ left: 544, top: 326 })
+		// The left edge of a right-to-left sheet.
+		expect(placeOverlay({ ...corner, x: 0 }, "button", true, button, bounds)).toEqual({ left: 0, top: 380, height: 19 })
+		expect(placeOverlay({ ...corner, x: 0 }, "messageBesideList", true, message, bounds)).toEqual({ left: 0, top: 326 })
+		// Just fits below; then one pixel short.
+		expect(placeOverlay({ ...corner, y: 326 }, "message", false, message, bounds).top).toBe(350)
+		expect(placeOverlay({ ...corner, y: 327 }, "message", false, message, bounds).top).toBe(273)
+	})
+
+	it("puts the message on the side with more room, its start on show, where the grid is too small for it", () => {
+		const bounds = { width: 200, height: 100 }
+		const message = { width: 256, height: 60 }
+
+		expect(placeOverlay({ x: 80, y: 25, width: 64, height: 20 }, "message", false, message, bounds)).toEqual({ left: 0, top: 40 })
+		expect(placeOverlay({ x: 80, y: 55, width: 64, height: 20 }, "message", false, message, bounds)).toEqual({ left: 0, top: 0 })
+		expect(placeOverlay({ x: 80, y: 25, width: 64, height: 20 }, "message", false, { ...message, height: 120 }, bounds).top).toBe(0)
 	})
 })

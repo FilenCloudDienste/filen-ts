@@ -11,6 +11,7 @@ import {
 } from "@filen/office/react/sheet"
 import {
 	LIST_ROW,
+	activeCell,
 	columnListKey,
 	columnListShown,
 	listCellKey,
@@ -51,7 +52,7 @@ export function ValidationOverlay({
 	openList: string | null
 	onOpenList: (cell: string | null) => void
 }) {
-	const { row, col } = grid.selection.active
+	const { row, col } = activeCell(grid)
 	const entry = validationEntry(grid.layout, row, col)
 	const rightToLeft = grid.layout?.rightToLeft ?? false
 	const messageShown = entry !== null && entry.prompt !== null && grid.editing === null
@@ -127,7 +128,7 @@ function ValidationList({
 	const { t } = useTranslation("preview")
 	const listRef = useRef<HTMLDivElement>(null)
 	const { sheet } = grid
-	const { row, col } = grid.selection.active
+	const { row, col } = activeCell(grid)
 
 	const ref = useCellPlacement<HTMLButtonElement>(gridRef, { row, col }, "button", rightToLeft)
 
