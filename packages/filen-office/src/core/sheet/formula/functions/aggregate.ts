@@ -32,7 +32,8 @@ import {
 	type PluginValue,
 	type RawEvaluation
 } from "./plugin"
-import { areaReference } from "./indirect"
+import { areaReference, makesReference, referencesOf, type ReferenceArray } from "./indirect"
+import { MAX_ARRAY_CELLS } from "../../refs/formulaRefs"
 import { CHOOSING } from "./reference"
 import { kth, mode, percentileExclusive, percentileInclusive, sampleVariance, populationVariance } from "./statistics"
 
@@ -71,6 +72,13 @@ interface Totals {
 	error: CellError | null
 	// Every number, for the functions that need them all (LISTED, RANKED); null for the others.
 	readonly numbers: number[] | null
+}
+
+// An argument as calculated: a value, a reference's cells with the reference, or an array of references (each read on its
+// own); `address`: of the one cell the argument is.
+interface Operand {
+	readonly value: PluginValue | ReferenceArray
+	readonly address?: SimpleCellAddress
 }
 
 // What a call leaves out of its references.
@@ -192,6 +200,19 @@ function percentile(sorted: readonly number[], k: number | CellError, per: 1 | 4
 	return inclusive ? percentileInclusive(sorted, k) : percentileExclusive(sorted, k)
 }
 
+function isReferenceArray(value: PluginValue | ReferenceArray): value is ReferenceArray {
+	return Array.isArray(value)
+}
+
+// The value an operand has at a row and column of the results: one row (column) of references the same along it.
+function referenceAt(value: PluginValue | ReferenceArray, row: number, col: number): PluginValue {
+	if (!isReferenceArray(value)) return value
+
+	const line = value.length === 1 ? value[0] : value[row]
+
+	return (line?.length === 1 ? line[0] : line?.[col]) ?? naError()
+}
+
 export class AggregateFunctions extends SheetFunctionPlugin {
 	static override implementedFunctions: ImplementedFunctions = {
 		SUBTOTAL: {
@@ -281,29 +302,29 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		return areaReference(this.referenceArea(node, state), height, width, this.dependencyGraph)
 	}
 
-	private *cells(ast: PluginAst, state: PluginState): Generator<Cell> {
+	private operand(ast: PluginAst, state: PluginState): Operand {
 		const node = unwrap(ast)
-		const value = this.referred(node, state)
 
-		if (value instanceof SimpleRangeValue) {
-			if (value.range === undefined) {
-				for (const row of value.data) for (const item of row) yield { value: item }
+		if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && "reference" in node)
+			return { value: this.referred(node, state), address: node.reference.toSimpleCellAddress(state.formulaAddress) }
 
-				return
-			}
+		return { value: makesReference(node) ? referencesOf(node, () => this.referred(node, state)) : this.referred(node, state) }
+	}
 
-			for (const [item, address] of value.entriesFromTopLeftCorner(value.range.start)) yield { value: item, address }
-
-			return
-		}
-
-		if (node.type === ("CELL_REFERENCE" as PluginAst["type"]) && "reference" in node) {
-			yield { value, address: node.reference.toSimpleCellAddress(state.formulaAddress) }
+	private *cells(value: PluginValue, address: SimpleCellAddress | undefined): Generator<Cell> {
+		if (!(value instanceof SimpleRangeValue)) {
+			yield address === undefined ? { value } : { value, address }
 
 			return
 		}
 
-		yield { value }
+		if (value.range === undefined) {
+			for (const row of value.data) for (const item of row) yield { value: item }
+
+			return
+		}
+
+		for (const [item, at] of value.entriesFromTopLeftCorner(value.range.start)) yield { value: item, address: at }
 	}
 
 	// Adds a cell to `totals`, unless `skips` leaves it out.
@@ -332,17 +353,12 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		else if (address === undefined && typeof value === "boolean") addNumber(totals, value ? 1 : 0)
 	}
 
-	// What `refs` give the function `type`.
-	private totals(type: number, refs: readonly PluginAst[], state: PluginState, skips: Skips): Totals {
-		const added = RUNNING.has(type)
-		const [ref] = refs
-		const running = added && refs.length === 1 && ref !== undefined ? this.running(unwrap(ref), state, skips) : null
+	// What `operands` give the function `type`; of an array of references the one at (`row`, `col`), #N/A past its end.
+	private totals(type: number, operands: readonly Operand[], row: number, col: number, skips: Skips): Totals {
+		const totals = noTotals(!RUNNING.has(type))
 
-		if (running !== null) return running
-
-		const totals = noTotals(!added)
-
-		for (const each of refs) for (const cell of this.cells(each, state)) this.add(totals, cell.value, cell.address, skips)
+		for (const { value, address } of operands)
+			for (const cell of this.cells(referenceAt(value, row, col), address)) this.add(totals, cell.value, cell.address, skips)
 
 		return totals
 	}
@@ -393,18 +409,43 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 		return running.totals
 	}
 
-	private calculate(type: number, refs: readonly PluginAst[], state: PluginState, skips: Skips): number | CellError {
-		const totals = this.totals(type, refs, state, skips)
-
+	// What the function `type` gives for its totals.
+	private resultOf(type: number, totals: Totals): number | CellError {
 		if (totals.error !== null && !COUNTING.has(type)) return totals.error
 
 		return RUNNING.get(type)?.(totals) ?? LISTED.get(type)?.(totals.numbers ?? []) ?? valueError()
 	}
 
+	// The function `type` of `refs`: an array of its results where one of them is an array of references
+	// (SUBTOTAL(109,OFFSET(A2,ROW(A2:A9)-ROW(A2),0)), each row's own total).
+	private calculate(type: number, refs: readonly PluginAst[], state: PluginState, skips: Skips): number | CellError | SimpleRangeValue {
+		const [ref] = refs
+		const running = RUNNING.has(type) && refs.length === 1 && ref !== undefined ? this.running(unwrap(ref), state, skips) : null
+
+		if (running !== null) return this.resultOf(type, running)
+
+		const operands = refs.map(each => this.operand(each, state))
+		const arrays = operands.flatMap(({ value }) => (isReferenceArray(value) ? [value] : []))
+		const at = (row: number, col: number) => this.resultOf(type, this.totals(type, operands, row, col, skips))
+
+		if (arrays.length === 0) return at(0, 0)
+
+		const rows = Math.max(...arrays.map(array => array.length))
+		const cols = Math.max(...arrays.map(array => array[0]?.length ?? 0))
+
+		if (rows * cols > MAX_ARRAY_CELLS) return unmodeledError()
+
+		return SimpleRangeValue.onlyValues(Array.from({ length: rows }, (_, row) => Array.from({ length: cols }, (_, col) => at(row, col))))
+	}
+
 	// The functions of an array and k: a value for each k of an array of them, in its shape. A cell holding the call
 	// alone takes one k: the first of an array, the one in its row or column of a range.
 	private ranked(call: PluginCall, type: number, array: PluginAst, k: PluginAst, state: PluginState, skips: Skips): PluginValue {
-		const totals = this.totals(type, [array], state, skips)
+		const operand = this.operand(array, state)
+
+		if (isReferenceArray(operand.value)) return unmodeledError()
+
+		const totals = this.totals(type, [operand], 0, 0, skips)
 		const sorted = totals.error === null ? ascending(totals.numbers ?? []) : []
 		const at = (value: PluginScalar): number | CellError => totals.error ?? RANKED.get(type)?.(sorted, kArgument(value)) ?? valueError()
 		const one = givesCell(call, state)
@@ -465,7 +506,10 @@ export class AggregateFunctions extends SheetFunctionPlugin {
 			return this.ranked(ast, index, array, k, state, skips)
 		}
 
-		return this.calculate(index, refs, state, skips)
+		const result = this.calculate(index, refs, state, skips)
+
+		// Its arguments are read as arrays in an ordinary formula too, whose cell takes the first of the results.
+		return result instanceof SimpleRangeValue && givesCell(ast, state) ? (result.data[0]?.[0] ?? EmptyValue) : result
 	}
 
 	// COUNTBLANK(range): empty cells, and cells whose formula gives "" (support.microsoft.com "COUNTBLANK function").

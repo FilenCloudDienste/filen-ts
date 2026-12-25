@@ -102,6 +102,33 @@ const BODY =
 	"</sheetData>"
 
 describe("CELL", () => {
+	it("follows a function giving a reference to its cell", async () => {
+		const { session, sheet } = await open(BODY)
+
+		expect(
+			await results(session, sheet, [
+				'=CELL("address",INDEX(A1:B3,2,2))',
+				'=CELL("address",INDEX(A:A,MATCH(45000,A:A,0)))',
+				'=CELL("row",INDEX(A1:B3,2,2))',
+				'=CELL("address",XLOOKUP(-3,A1:A3,B1:B3))',
+				'=CELL("address",IF(TRUE,B2,B3))',
+				'=CELL("contents",INDEX(A1:B3,1,1))',
+				'=CELL("address",SUM(A1:A3))'
+			])
+		).toEqual(["$B$2", "$A$3", "2", "$B$2", "$B$2", "1.5", "#VALUE!"])
+		session.close()
+	})
+
+	it("finds no circle for a formula being typed, which stands in no cell", async () => {
+		const { session, sheet } = await open(BODY)
+
+		expect(await session.query("formulaPreview", { sheet, formula: '=CELL("contents",A1)*2' })).toMatchObject({
+			value: 3,
+			error: false
+		})
+		session.close()
+	})
+
 	it("gives a cell's place, value and kind", async () => {
 		const { session, sheet } = await open(BODY)
 

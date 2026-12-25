@@ -6,6 +6,7 @@ import { REFERENCE_FUNCTIONS } from "./misc"
 import {
 	hugeBlockSize,
 	nameExpression,
+	noteArray,
 	rawNumber,
 	unmodeledError,
 	wholeTail,
@@ -778,11 +779,21 @@ function positions(run: Method, rows: boolean): Method {
 
 		if (count <= 1) return run.call(this, ast, state)
 
-		const first = (rows ? range.start.row : range.start.col) + 1
-		const numbers = Array.from({ length: count }, (_, index) => first + index)
-
-		return SimpleRangeValue.onlyValues(rows ? numbers.map(number => [number]) : [numbers])
+		return lineNumbers(rows ? range.start.row : range.start.col, count, rows)
 	}
+}
+
+// The numbers of `count` rows from `start` (0-based) one below the other, or of columns beside each other: ROW or COLUMN
+// lifted over the reference's cells, by which a formula typed over them is found to be a dynamic array (plugin.ts
+// trackLifts). Not calculated past `limit`.
+export function lineNumbers(start: number, count: number, rows: boolean, limit = Infinity): SimpleRangeValue | CellError {
+	noteArray()
+
+	if (count > limit) return unmodeledError()
+
+	const numbers = Array.from({ length: count }, (_, index) => start + 1 + index)
+
+	return SimpleRangeValue.onlyValues(rows ? numbers.map(number => [number]) : [numbers])
 }
 
 // Functions giving an array (the engine's first value of it in an ordinary formula): not calculated over a whole

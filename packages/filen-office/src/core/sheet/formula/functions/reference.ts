@@ -10,11 +10,13 @@ import {
 	type SimpleCellAddress
 } from "hyperformula"
 import { INDEX_REFERENCE_FUNCTION, INTERSECT_FUNCTION } from "../../functions/engineNames"
-import { cellRange, recordRead, recordSheetReader, sheetPosition, shownFormulaAt } from "./indirect"
+import { lineNumbers } from "./blankTails"
+import { cellRange, makesReference, placeOnly, recordRead, recordSheetReader, sheetPosition, shownFormulaAt } from "./indirect"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
 import { columnName } from "../../refs/cellRef"
-import { sheetNameNeedsQuotes } from "../../refs/formulaRefs"
+import { MAX_ARRAY_CELLS, sheetNameNeedsQuotes } from "../../refs/formulaRefs"
 import {
+	madeArray,
 	naError,
 	nameExpression,
 	referenceArea,
@@ -54,6 +56,26 @@ const INDEX_REFERENCE: FunctionMetadata = {
 	parameters: [{ argumentType: FunctionArgumentType.ANY }, ...INDEX_NUMBERS]
 }
 const INDEX_REFERENCE_NUMBERS: FunctionMetadata = { method: "indexReference", parameters: INDEX_NUMBERS }
+
+const POSITIONS: ReadonlySet<string> = new Set(["ROW", "COLUMN"])
+
+// The ROW or COLUMN call whose first number alone is wanted (firstNumber).
+let first: PluginAst | null = null
+
+// Runs work calculating the ROW or COLUMN call `call` for the number of its reference's first row (column), not lifted
+// over the rest: a formula typed so is no dynamic array for it (blankTails.ts lineNumbers). What its reference is made
+// from is calculated as ever, arrays among it.
+function firstNumber<T>(call: PluginAst, work: () => T): T {
+	const previous = first
+
+	first = call
+
+	try {
+		return work()
+	} finally {
+		first = previous
+	}
+}
 
 // References as Excel reads them where the engine differs.
 export class ReferenceFunctions extends SheetFunctionPlugin {
@@ -153,7 +175,10 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 
 		if (arg === undefined) return naError()
 
-		const value = this.evaluateAst(arg, state)
+		const call = unwrap(arg)
+		const value = POSITIONS.has((call as unknown as PluginCall).procedureName)
+			? firstNumber(call, () => this.evaluateAst(arg, state))
+			: this.evaluateAst(arg, state)
 
 		if (!(value instanceof SimpleRangeValue)) return value
 
@@ -342,22 +367,40 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 // what the reference holds is no dependency of theirs).
 const REFERENCE_READERS = ["ROW", "COLUMN", "ROWS", "COLUMNS", "ISFORMULA", "ISREF", "FORMULATEXT", "SHEET", "SHEETS", "CELL"] as const
 
+// Those reading the cell itself, or its sheet.
+const CELL_READERS: ReadonlySet<string> = new Set(["ISFORMULA", "FORMULATEXT", "SHEET", "SHEETS"])
+
 type ReaderMethod = (this: NameHost, ast: PluginCall, state: PluginState) => unknown
 
 const REFERENCES: ReadonlySet<string> = new Set(["CELL_REFERENCE", "CELL_RANGE", "COLUMN_RANGE", "ROW_RANGE"])
 
+// Joins the formula calculated with `state` to the defined name's vertex whose expression it reads in the name's place, so
+// that it is calculated again as the name is; false for a formula calculated in no cell.
+export function joinToName(host: NameHost, vertex: object, state: PluginState): boolean {
+	const graph = host.dependencyGraph.graph
+	const formula = state.formulaVertex
+
+	if (formula === undefined || !graph.hasNode(vertex) || !graph.hasNode(formula)) return false
+
+	graph.addEdge(vertex, formula)
+
+	return true
+}
+
 // The functions giving one of their arguments, a reference followed to its syntax: their value is read only as far as
 // the sheet's cells reach (formula/wholeRanges.ts), down to a single cell's value.
 export const CHOOSING: ReadonlySet<string> = new Set(["IF", "IFS", "CHOOSE", "SWITCH", "XLOOKUP"])
+// LET gives what its result name is bound to the same way.
+const FOLLOWED: ReadonlySet<string> = new Set([...CHOOSING, "LET"])
 
-// ROWS or COLUMNS of a function's result: a reference's as Excel counts them (IF(TRUE,A:A) has the grid's every row, as
-// A:A written alone), an array's own, an error as it is, 1 for one value.
+// ROWS or COLUMNS of a function's result or a LET or LAMBDA name: a reference's as Excel counts them (IF(TRUE,A:A) has
+// the grid's every row, as A:A written alone), an array's own, an error as it is, 1 for one value.
 function sizeOf(host: object, call: PluginAst, state: PluginState, counted: "rows" | "cols"): number | CellError {
 	const seen: { value?: PluginValue } = {}
 	let value: PluginValue | undefined
 
-	if (CHOOSING.has((call as unknown as PluginCall).procedureName)) {
-		const area = referenceArea(host, call, state, seen)
+	if (makesReference(call) || FOLLOWED.has((call as unknown as PluginCall).procedureName)) {
+		const area = placeOnly(call, () => referenceArea(host, call, state, seen))
 
 		if (area instanceof CellError) return area
 		if (area !== null) return counted === "rows" ? area.endRow - area.startRow + 1 : area.endCol - area.startCol + 1
@@ -365,11 +408,41 @@ function sizeOf(host: object, call: PluginAst, state: PluginState, counted: "row
 		value = seen.value
 	}
 
-	value ??= (host as { evaluateAst(ast: PluginAst, state: PluginState): PluginValue }).evaluateAst(call, state)
+	// A name's unwrapped: evaluateAst gives the value of an empty whole column, read as its one cell, no longer the
+	// reference.
+	value ??=
+		call.type === ("NAMED_EXPRESSION" as PluginAst["type"])
+			? (host as { readonly interpreter: RawEvaluation }).interpreter.evaluateAstWithoutPostprocessing(call, state)
+			: (host as { evaluateAst(ast: PluginAst, state: PluginState): PluginValue }).evaluateAst(call, state)
 
 	if (value instanceof SimpleRangeValue) return counted === "rows" ? heightOf(value) : widthOf(value)
 
 	return value instanceof CellError ? value : 1
+}
+
+// ROW or COLUMN of the reference a function's result or a LET or LAMBDA name is: its first row's (column's) number, all
+// of them where arrays are evaluated (`all`); an error as it is, #VALUE! for a function's result that is no reference. Undefined
+// where the engine's own answers: for a name that is none, and all the rows of one (blankTails.ts positions).
+function numbersOf(
+	host: object,
+	ast: PluginAst,
+	state: PluginState,
+	rows: boolean,
+	all: boolean
+): number | SimpleRangeValue | CellError | undefined {
+	const area = placeOnly(ast, () => referenceArea(host, ast, state))
+	const named = ast.type === ("NAMED_EXPRESSION" as PluginAst["type"])
+
+	if (area === null || area instanceof CellError) return named ? undefined : (area ?? valueError())
+
+	const start = rows ? area.startRow : area.startCol
+	const count = (rows ? area.endRow : area.endCol) - start + 1
+
+	if (!all || count === 1) return start + 1
+	if (named) return undefined
+	if (!madeArray()) return valueError()
+
+	return lineNumbers(start, count, rows, MAX_ARRAY_CELLS)
 }
 
 let readersInstalled = false
@@ -381,7 +454,8 @@ let readersInstalled = false
 // (OFFSET(…,COUNTA(A:A))) is calculated in place, and the formula joined to the name, so that it is calculated again
 // when what the expression reads changes, as the expression written in it would be (its calls' inputs are its
 // dependencies). Once, after the app's own functions are registered.
-export function installNamedReferenceArguments(): void {
+// `follow`: reads the cell the name gives, by which what reads it follows the name to another cell (lambda.ts nameMoved).
+export function installNamedReferenceArguments(follow: (plugin: object, vertex: object) => void): void {
 	if (readersInstalled) return
 
 	readersInstalled = true
@@ -398,6 +472,7 @@ export function installNamedReferenceArguments(): void {
 		if (run === undefined) continue
 
 		prototype[method] = function (ast, state) {
+			const all = state.arraysFlag && (ast as unknown as PluginAst) !== first
 			let args: PluginAst[] | null = null
 
 			ast.args.forEach((arg, index) => {
@@ -408,12 +483,7 @@ export function installNamedReferenceArguments(): void {
 
 				if (named === null) return
 
-				if (!REFERENCES.has(named.expression.type)) {
-					const graph = this.dependencyGraph.graph
-					const formula = this.dependencyGraph.addressMapping.getCell(state.formulaAddress)
-
-					if (formula !== undefined && graph.hasNode(named.vertex) && graph.hasNode(formula)) graph.addEdge(named.vertex, formula)
-				}
+				if (!REFERENCES.has(named.expression.type) && joinToName(this, named.vertex, state)) follow(this, named.vertex)
 
 				args ??= [...ast.args]
 				args[index] = named.expression
@@ -422,11 +492,62 @@ export function installNamedReferenceArguments(): void {
 			const read = args === null ? ast : { ...ast, args }
 			const counted = name === "ROWS" ? "rows" : name === "COLUMNS" ? "cols" : undefined
 			const given = read.args.length === 1 ? unwrap(read.args[0] as PluginAst) : undefined
+			const called = given?.type === ("FUNCTION_CALL" as PluginAst["type"])
+			const followed = called || given?.type === ("NAMED_EXPRESSION" as PluginAst["type"])
 
-			if (counted !== undefined && given?.type === ("FUNCTION_CALL" as PluginAst["type"])) return sizeOf(this, given, state, counted)
+			if (given !== undefined && followed && counted !== undefined) return sizeOf(this, given, state, counted)
 
-			return run.call(this, read, state)
+			if (given !== undefined && followed && (name === "ROW" || name === "COLUMN")) {
+				const numbers = numbersOf(this, given, state, name === "ROW", all)
+
+				if (numbers !== undefined) return numbers
+			}
+
+			// The cell a LET or LAMBDA name or a function's result refers to, as it would be written in its place. The reference
+			// is no dependency: ISFORMULA's cell is a read, as FORMULATEXT's, so a formula typed there calculates it again.
+			if (given !== undefined && CELL_READERS.has(name) && (followed || name === "ISFORMULA")) {
+				const area = placeOnly(given, () => referenceArea(this, given, state))
+
+				if (area !== null && !(area instanceof CellError)) {
+					const address = { sheet: area.sheet, row: area.startRow, col: area.startCol }
+
+					if (name === "ISFORMULA") recordRead(state.formulaAddress, { ...area, endRow: area.startRow, endCol: area.startCol })
+
+					const cell = { type: "CELL_REFERENCE", reference: { toSimpleCellAddress: () => address } } as unknown as PluginAst
+
+					return run.call(this, { ...ast, args: [cell] }, state)
+				}
+			}
+
+			return given !== undefined && name === "ISREF"
+				? placeOnly(given, () => run.call(this, read, state))
+				: run.call(this, read, all === state.arraysFlag ? state : { ...state, arraysFlag: all })
 		}
+	}
+}
+
+let firstNumbersInstalled = false
+
+// Makes MIN of a ROW or COLUMN call alone read the first of its numbers, the least of them: a formula numbering its rows
+// (ROW()-MIN(ROW(A2:A9))+1) is no dynamic array for it. Once, over the wraps above.
+export function installFirstNumbers(): void {
+	if (firstNumbersInstalled) return
+
+	firstNumbersInstalled = true
+
+	const plugin = HyperFormula.getFunctionPlugin("MIN")
+	const method = plugin?.implementedFunctions["MIN"]?.method
+	const prototype = plugin?.prototype as unknown as Record<string, ReaderMethod | undefined> | undefined
+	const run = method === undefined ? undefined : prototype?.[method]
+
+	if (prototype === undefined || method === undefined || run === undefined) return
+
+	prototype[method] = function (ast, state) {
+		const call = ast.args.length === 1 ? unwrap(ast.args[0] as PluginAst) : undefined
+
+		return call !== undefined && POSITIONS.has((call as unknown as PluginCall).procedureName)
+			? firstNumber(call, () => run.call(this, ast, state))
+			: run.call(this, ast, state)
 	}
 }
 

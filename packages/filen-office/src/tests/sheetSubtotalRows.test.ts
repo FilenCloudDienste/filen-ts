@@ -140,6 +140,67 @@ describe("SUBTOTAL over hidden rows", () => {
 		expect(await shown(session, 6, 1)).toBe("25")
 		session.close()
 	})
+
+	// Excel's formulas for the rows shown that match: a SUBTOTAL of each row's own cell.
+	it("leaves them out row by row where OFFSET or INDIRECT gives each row's cell", async () => {
+		const formulas = [
+			{ f: 'SUMPRODUCT(SUBTOTAL(103,OFFSET(B2,ROW(B2:B6)-ROW(B2),0))*(A2:A6="x")*B2:B6)', v: 9 },
+			{ f: 'SUMPRODUCT(SUBTOTAL(3,OFFSET(B2,ROW(B2:B6)-MIN(ROW(B2:B6)),0,1)),--(A2:A6="y"))', v: 2 },
+			{ f: "SUMPRODUCT(SUBTOTAL(109,OFFSET(B2,ROW(B2:B6)-ROW(B2),0)))", v: 15 },
+			{ f: 'SUMPRODUCT(SUBTOTAL(103,INDIRECT("B"&ROW(B2:B6)))*B2:B6)', v: 15 },
+			{ f: "SUMPRODUCT(AGGREGATE(9,5,OFFSET(B2,ROW(B2:B6)-ROW(B2),0)))", v: 15 },
+			// One cell.
+			{ f: "SUBTOTAL(103,OFFSET(B2,B2,0))", v: 1 },
+			{ f: "_xlfn.LET(_xlpm.r,B3:B3,SUBTOTAL(103,_xlpm.r))", v: 1 }
+		]
+		const { session } = await openKeys({
+			sheets: [{ name: "S", body: sheetBody([["Kind", "Count"], ["x", 1], ["y", 2], ["x", 3], ["y", 4], ["x", 5], [], formulas]) }]
+		})
+		const all = async () => Promise.all(formulas.map((_, col) => shown(session, 7, col)))
+		const before = ["9", "2", "15", "15", "15", "1", "1"]
+
+		await session.intent()
+		expect(await all()).toEqual(before)
+
+		ok(
+			await session.command({
+				type: "axis.hide",
+				sheet: 0,
+				axis: "rows",
+				spans: [
+					{ start: 2, end: 2 },
+					{ start: 4, end: 4 }
+				],
+				hidden: true
+			})
+		)
+		// Function 3 counts what is hidden by hand.
+		expect(await all()).toEqual(["9", "2", "9", "9", "9", "0", "0"])
+		ok(await session.undo())
+		expect(await all()).toEqual(before)
+
+		ok(
+			await session.command({
+				type: "filter.toggle",
+				sheet: 0,
+				range: { startRow: 0, startCol: 0, endRow: 5, endCol: 1 },
+				active: { row: 0, col: 0 }
+			})
+		)
+		ok(
+			await session.command({
+				type: "filter.column",
+				sheet: 0,
+				row: 0,
+				col: 0,
+				criteria: { kind: "values", values: ["y"], blank: false, dates: [] }
+			})
+		)
+		expect(await all()).toEqual(["0", "2", "6", "6", "6", "1", "1"])
+		ok(await session.undo())
+		expect(await all()).toEqual(before)
+		session.close()
+	})
 })
 
 describe("Subtotal over many groups", () => {

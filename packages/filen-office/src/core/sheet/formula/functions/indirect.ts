@@ -1,5 +1,6 @@
 import {
 	CellError,
+	EmptyValue,
 	ErrorType,
 	FunctionArgumentType,
 	HyperFormula,
@@ -11,16 +12,22 @@ import {
 	type SimpleCellAddress
 } from "hyperformula"
 import { rangeAddresses } from "../../../ods/formula/toXlsx"
-import { OFFSET_FUNCTION, RANGE_FUNCTION } from "../../functions/engineNames"
+import { INDEX_REFERENCE_FUNCTION, OFFSET_FUNCTION, RANGE_FUNCTION } from "../../functions/engineNames"
 import type { CellFacts } from "./info"
 import { MAX_COLUMNS, MAX_ROWS } from "../../model/model"
-import { singleReference } from "../../refs/formulaRefs"
+import { MAX_ARRAY_CELLS, singleReference } from "../../refs/formulaRefs"
 import {
+	childrenOf,
 	MAX_RANGE_CELLS,
+	naError,
 	refError,
 	SheetFunctionPlugin,
+	many,
+	madeArray,
 	unmodeledError,
+	unwrap,
 	valueError,
+	wholeTail,
 	type PluginAst,
 	type PluginCall,
 	type PluginRange,
@@ -47,6 +54,9 @@ export interface IndirectHost {
 	// The reference text a defined name stands for, the scope of the engine sheet `own` first, and the sheet it is read
 	// on; undefined for no such name.
 	name(name: string, own: number): { readonly text: string; readonly sheet: number } | undefined
+	// The A1 reference text of a table (its data) or a structured reference (Sales[Amount]) read in the cell `formula`,
+	// and the engine sheet it is read on; undefined for no such table, null where it cannot be told now.
+	table?: (text: string, formula: SimpleCellAddress) => { readonly text: string; readonly sheet: number } | null | undefined
 	// The cell `formula` reads `read` (each calculation reports all it reads, the first read replacing the last
 	// calculation's); null as it starts calculating, so one that reads nothing (a sheet or name not there) is known
 	// too, and calculated again when the sheets change.
@@ -167,6 +177,150 @@ export function recalcManual(): boolean {
 // The engine's range of a block, or null before installIndirect.
 export function cellRange(read: IndirectRead): PluginRange | null {
 	return classes === null ? null : classes.cells(read.sheet, read.startRow, read.startCol, read.endRow, read.endCol)
+}
+
+// The calls whose reference's place alone is wanted (placeOnly).
+let placed: ReadonlySet<PluginAst> = new Set()
+
+// Runs work reading the reference `ast` gives for its place alone (ROW, ROWS, ISREF), not for what its cells hold: the
+// INDIRECT, OFFSET and range operator calls it is read from record no cells as read, and find no circle in the formula's
+// own cell. What they calculate their reference from is read as ever.
+export function placeOnly<T>(ast: PluginAst, work: () => T): T {
+	const previous = placed
+	const calls = new Set<PluginAst>()
+
+	placedCalls(ast, calls)
+	placed = calls
+
+	try {
+		return work()
+	} finally {
+		placed = previous
+	}
+}
+
+const CALL = "FUNCTION_CALL" as PluginAst["type"]
+
+// The functions here giving a reference made as they calculate.
+const MADE_REFERENCES: ReadonlySet<string> = new Set(["INDIRECT", OFFSET_FUNCTION, RANGE_FUNCTION])
+
+// Whether `ast` calls INDIRECT, OFFSET or the range operator, as calculated here.
+export function makesReference(ast: PluginAst): boolean {
+	return ast.type === CALL && MADE_REFERENCES.has((ast as unknown as PluginCall).procedureName)
+}
+
+// The bound name an argument is (upper case), or null.
+export function nameOf(ast: PluginAst | undefined): string | null {
+	const node = ast === undefined ? undefined : unwrap(ast)
+
+	return node?.type === ("NAMED_EXPRESSION" as PluginAst["type"]) && "expressionName" in node ? node.expressionName.toUpperCase() : null
+}
+
+// The functions reading a reference for its place alone.
+const PLACE_READERS: ReadonlySet<string> = new Set(["ROW", "COLUMN", "ROWS", "COLUMNS", "ISREF"])
+
+const placeNames = new WeakMap<PluginAst, boolean>()
+
+// Whether what LET binds its name at `index` to is a call of MADE_REFERENCES read for its place alone, wherever the name
+// stands: told from the syntax, once for each.
+export function boundForPlace(args: readonly PluginAst[], index: number): boolean {
+	const value = args[index + 1]
+
+	if (value === undefined || !makesReference(unwrap(value))) return false
+
+	let known = placeNames.get(value)
+
+	if (known === undefined) {
+		const name = nameOf(args[index])
+		const stack = args.slice(index + 2)
+
+		known = true
+
+		for (let node = stack.pop(); node !== undefined && known; node = stack.pop()) {
+			const call = node as unknown as PluginCall
+
+			if (nameOf(node) === name) known = false
+			else if (!(PLACE_READERS.has(call.procedureName) && call.args.length === 1 && nameOf(call.args[0]) === name))
+				stack.push(...childrenOf(node))
+		}
+
+		placeNames.set(value, known)
+	}
+
+	return known
+}
+
+// The calls of MADE_REFERENCES the reference of `ast` is read from, through the functions giving one of their arguments
+// (plugin.ts referenceArea).
+function placedCalls(ast: PluginAst | undefined, into: Set<PluginAst>): void {
+	const node = ast === undefined ? undefined : unwrap(ast)
+
+	if (node?.type !== CALL) return
+
+	const { args, procedureName } = node as unknown as PluginCall
+
+	if (MADE_REFERENCES.has(procedureName)) into.add(node)
+
+	switch (procedureName) {
+		case OFFSET_FUNCTION:
+			placedCalls(args[0], into)
+			break
+		case RANGE_FUNCTION:
+			for (const arg of args) placedCalls(arg, into)
+			break
+		// Read by its value but where it is such a call itself.
+		case "INDEX":
+		case INDEX_REFERENCE_FUNCTION:
+			if (args[0] !== undefined && makesReference(unwrap(args[0]))) placedCalls(args[0], into)
+			break
+		case "IF":
+		case "CHOOSE":
+			for (const arg of args.slice(1)) placedCalls(arg, into)
+			break
+		case "IFS":
+			args.forEach((arg, index) => index % 2 === 1 && placedCalls(arg, into))
+			break
+		case "SWITCH":
+			args.forEach((arg, index) => index > 0 && (index % 2 === 0 || index === args.length - 1) && placedCalls(arg, into))
+			break
+		case "XLOOKUP":
+			placedCalls(args[2], into)
+			placedCalls(args[3], into)
+			break
+		// Its result, a name it gives followed to what that is bound to.
+		case "LET": {
+			let at = args.length - 1
+
+			for (let index = at - 2; index >= 0; index -= 2)
+				if (nameOf(args[at]) !== null && nameOf(args[at]) === nameOf(args[index])) at = index + 1
+
+			placedCalls(args[at], into)
+			break
+		}
+	}
+}
+
+// The references an array of shifts or texts gives, a row and column of them for each of the array's.
+export type ReferenceArray = readonly (readonly PluginValue[])[]
+
+// The call whose references are taken one by one (referencesOf), and those it gave.
+let taking: { readonly call: PluginAst; given: ReferenceArray | null } | null = null
+
+// What `work`, calculating the call `call`, gives: where that is an OFFSET or INDIRECT given an array of shifts or texts,
+// the reference each gives. Anywhere else such a call is not calculated (unmodeledError).
+export function referencesOf(call: PluginAst, work: () => PluginValue): PluginValue | ReferenceArray {
+	const previous = taking
+	const own: { readonly call: PluginAst; given: ReferenceArray | null } = { call, given: null }
+
+	taking = own
+
+	try {
+		const value = work()
+
+		return own.given ?? value
+	} finally {
+		taking = previous
+	}
 }
 
 // The cells of an area (plugin.ts referenceArea) as a reference, a single one's too; null for an area of another size, an
@@ -385,25 +539,33 @@ function calcA1Block(text: string): Block | null {
 	return part === undefined || part === "#REF!" ? null : a1Block(part)
 }
 
-// OFFSET's rows, cols, height and width, read after its reference. An array of them gives an array of references, which
-// keeps the file's result (plugin.ts isArrayOfArrays).
+// OFFSET's rows, cols, height and width, read after its reference.
 const SHIFTS: FunctionArgument[] = [
 	{ argumentType: FunctionArgumentType.NUMBER },
 	{ argumentType: FunctionArgumentType.NUMBER },
 	{ argumentType: FunctionArgumentType.NUMBER, optionalArg: true },
 	{ argumentType: FunctionArgumentType.NUMBER, optionalArg: true }
 ]
-const OFFSET_SHIFTS: FunctionMetadata = {
-	method: "offset",
-	parameters: SHIFTS,
-	isDependentOnSheetStructureChange: true
-}
+const OFFSET_SHIFTS: FunctionMetadata = { method: "offset", parameters: SHIFTS }
 
 // A defined name as INDIRECT reads one: letters, digits, "_", "\" and ".", starting with a letter, "_" or "\".
 const NAME = /^(?:(?:'(?:[^']|'')+'|[^!'"]+)!)?[A-Za-z_\\À-￿][\w.\\À-￿]*$/
 
 // The most times a defined name may lead to another name.
 const MAX_NAMES = 16
+
+// The value of an argument for a row and column of the arrays given with it: an array of one row (column) the same along
+// it, #N/A past a shorter one's end.
+function elementOf(value: PluginValue, row: number, col: number): PluginValue {
+	if (!(value instanceof SimpleRangeValue)) return value
+
+	const height = value.height()
+	const width = value.width()
+
+	if ((height > 1 && row >= height) || (width > 1 && col >= width)) return naError()
+
+	return value.data[height === 1 ? 0 : row]?.[width === 1 ? 0 : col] ?? EmptyValue
+}
 
 // Whether a block of cells covers more than one range of a formula may (its every address, inclusive).
 function tooMany(block: {
@@ -413,6 +575,42 @@ function tooMany(block: {
 	readonly endCol: number
 }): boolean {
 	return (block.endRow - block.startRow + 1) * (block.endCol - block.startCol + 1) > MAX_RANGE_CELLS
+}
+
+// The block two blocks cover where they are its parts and nothing is missing: one beside the other over the same rows
+// (columns), or overlapping there. Null otherwise.
+function joined(a: IndirectRead, b: IndirectRead): IndirectRead | null {
+	if (a.sheet !== b.sheet) return null
+
+	const sameRows = a.startRow === b.startRow && a.endRow === b.endRow && a.startCol <= b.endCol + 1 && b.startCol <= a.endCol + 1
+	const sameCols = a.startCol === b.startCol && a.endCol === b.endCol && a.startRow <= b.endRow + 1 && b.startRow <= a.endRow + 1
+
+	if (!sameRows && !sameCols) return null
+
+	return {
+		sheet: a.sheet,
+		startRow: Math.min(a.startRow, b.startRow),
+		startCol: Math.min(a.startCol, b.startCol),
+		endRow: Math.max(a.endRow, b.endRow),
+		endCol: Math.max(a.endCol, b.endCol)
+	}
+}
+
+// Adds a read to `reads`, joined with the last of them where the two are one block: a row of cells so grows into a line,
+// and the lines into their block.
+function join(reads: IndirectRead[], read: IndirectRead): void {
+	let block = read
+
+	for (let last = reads.at(-1); last !== undefined; last = reads.at(-1)) {
+		const both = joined(last, block)
+
+		if (both === null) break
+
+		block = both
+		reads.pop()
+	}
+
+	reads.push(block)
 }
 
 // Moved cells keep neither what these read nor that they read it (IndirectHost.read): each is calculated again at every
@@ -425,9 +623,10 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 			isDependentOnSheetStructureChange: true
 		},
 		[OFFSET_FUNCTION]: {
-			...OFFSET_SHIFTS,
+			method: "offset",
 			parameters: [{ argumentType: FunctionArgumentType.ANY }, ...SHIFTS],
-			vectorizationForbidden: true
+			vectorizationForbidden: true,
+			isDependentOnSheetStructureChange: true
 		},
 		[RANGE_FUNCTION]: {
 			method: "range",
@@ -437,32 +636,107 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 		}
 	}
 
+	// What `one` gives for the arguments, each calculated once. For an array of more than one value among them where arrays
+	// are evaluated: `one` for each of its values where the reference of each is taken (referencesOf), else not calculated
+	// (the engine lifts no function giving a reference). As the engine's runFunction otherwise.
+	private references(
+		ast: PluginCall,
+		args: PluginAst[],
+		state: PluginState,
+		metadata: FunctionMetadata,
+		one: Parameters<FunctionPlugin["runFunction"]>[3]
+	): PluginValue {
+		const parameters = metadata.parameters ?? []
+		const given = this.evaluateArguments(args, state, metadata)
+		const values = given.map(([value]) => value)
+		const empty = given.map(([, , isEmpty]) => isEmpty)
+		const required = values.map(() => false)
+
+		if (!this.isNumberOfArgumentValuesValid(parameters, values.length)) return naError()
+		if (metadata === OFFSET_SHIFTS && state.arraysFlag && values.some(many) && !madeArray()) return valueError()
+
+		const [rows, cols] = state.arraysFlag ? this.calculateSizeOfVectorizedResultArray(values, parameters) : [1, 1]
+		const calculate = (from: PluginValue[]) =>
+			this.calculateSingleCellOfResultArray(state, from, parameters, required, empty, one, undefined) as PluginValue
+
+		if (rows === 1 && cols === 1) return calculate(values)
+
+		const taker = taking
+
+		// A whole column's empty rest is not read (wholeRanges.ts): its shifts and texts are not known here.
+		if (
+			taker === null ||
+			taker.call !== (ast as unknown as PluginAst) ||
+			rows * cols > MAX_ARRAY_CELLS ||
+			values.some(value => value instanceof SimpleRangeValue && wholeTail(value) > 0)
+		)
+			return unmodeledError()
+
+		const references: PluginValue[][] = []
+		const reads: IndirectRead[] = []
+		let cells = 0
+
+		// What adjoining references read is recorded as one block: a formula over 5,000 rows would record as many.
+		readsInto(
+			(_, read) => join(reads, read),
+			() => {
+				for (let row = 0; row < rows && cells <= MAX_RANGE_CELLS; row++) {
+					const line: PluginValue[] = []
+
+					for (let col = 0; col < cols && cells <= MAX_RANGE_CELLS; col++) {
+						const reference = calculate(values.map(value => elementOf(value, row, col)))
+
+						if (reference instanceof SimpleRangeValue) cells += reference.width() * reference.height()
+
+						line.push(reference)
+					}
+
+					references.push(line)
+				}
+			}
+		)
+
+		for (const read of reads) recordRead(state.formulaAddress, read)
+
+		if (cells > MAX_RANGE_CELLS) return unmodeledError()
+
+		taker.given = references
+
+		return EmptyValue
+	}
+
+	// Whether the formula's own cell is among the cells of `area`: a circle, as Excel finds it. A formula calculated in no
+	// cell (one being typed, asked whether it gives an array) has none.
+	private holdsOwn(area: IndirectRead, state: PluginState): boolean {
+		const { sheet, row, col } = state.formulaAddress
+
+		return (
+			state.formulaVertex !== undefined &&
+			area.sheet === sheet &&
+			row >= area.startRow &&
+			row <= area.endRow &&
+			col >= area.startCol &&
+			col <= area.endCol
+		)
+	}
+
 	// The cells of `area` as a reference: #REF! off the grid, a circle where the formula's own cell is among them. What
-	// it reads is recorded, the engine not linking the formula to it.
-	private reach(area: IndirectRead, state: PluginState): PluginValue {
-		const formula = state.formulaAddress
+	// it reads is recorded, the engine not linking the formula to it. `place`: its place alone is wanted (placeOnly).
+	private reach(area: IndirectRead, state: PluginState, place: boolean): PluginValue {
 		const made = classes
 
 		if (made === null || area.startRow < 0 || area.startCol < 0 || area.endRow >= MAX_ROWS || area.endCol >= MAX_COLUMNS)
 			return refError()
 
-		if (
-			area.sheet === formula.sheet &&
-			formula.row >= area.startRow &&
-			formula.row <= area.endRow &&
-			formula.col >= area.startCol &&
-			formula.col <= area.endCol
-		)
-			return new CellError(ErrorType.CYCLE)
+		if (!place && this.holdsOwn(area, state)) return new CellError(ErrorType.CYCLE)
 
 		const columns = area.startRow === 0 && area.endRow === MAX_ROWS - 1
 		const rows = area.startCol === 0 && area.endCol === MAX_COLUMNS - 1
 
 		// A block of cells is read address by address, the sheet's empty ones too: one past what a literal range may
 		// cover keeps the file's result (formulaEngine.ts unreadable). Whole columns and rows end with the sheet.
-		if (columns === rows && tooMany(area)) return unmodeledError()
-
-		host?.read(formula, area)
+		if (!place && columns === rows && tooMany(area)) return unmodeledError()
+		if (!place) host?.read(state.formulaAddress, area)
 
 		const range =
 			columns && !rows
@@ -476,8 +750,9 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 
 	// OFFSET(reference, rows, cols, [height], [width]) (support.microsoft.com "OFFSET function") where the engine cannot
 	// resolve it as it parses: rows and cols moved by (a fraction cut off, an empty one 0), height and width the
-	// reference's own where omitted or empty. A result off the grid or with no height or width is #REF!, a reference
-	// that is none #VALUE!.
+	// reference's own where omitted or empty, negative ones reaching up and left of the moved cell (as Excel reads them,
+	// though its page asks for positive ones). A result off the grid or a height or width of 0 is #REF!, a reference that
+	// is none #VALUE!.
 	offset(ast: PluginCall, state: PluginState): unknown {
 		const [base, ...rest] = ast.args
 
@@ -490,18 +765,31 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 		if (area instanceof CellError) return area
 		if (area === null) return valueError()
 
+		const place = placed.has(ast as unknown as PluginAst)
 		const empty = (at: number) => rest[at]?.type === ("EMPTY" as PluginAst["type"])
 
-		return this.runFunction(rest, state, OFFSET_SHIFTS, (rows: number, cols: number, height?: number, width?: number) => {
+		return this.references(ast, rest, state, OFFSET_SHIFTS, (rows: number, cols: number, height?: number, width?: number) => {
 			const tall = height === undefined || empty(2) ? area.endRow - area.startRow + 1 : Math.trunc(height)
 			const wide = width === undefined || empty(3) ? area.endCol - area.startCol + 1 : Math.trunc(width)
 
-			if (tall < 1 || wide < 1) return refError()
+			if (tall === 0 || wide === 0) return refError()
 
-			const startRow = area.startRow + Math.trunc(rows)
-			const startCol = area.startCol + Math.trunc(cols)
+			const row = area.startRow + Math.trunc(rows)
+			const col = area.startCol + Math.trunc(cols)
+			const endRow = row + tall - Math.sign(tall)
+			const endCol = col + wide - Math.sign(wide)
 
-			return this.reach({ sheet: area.sheet, startRow, startCol, endRow: startRow + tall - 1, endCol: startCol + wide - 1 }, state)
+			return this.reach(
+				{
+					sheet: area.sheet,
+					startRow: Math.min(row, endRow),
+					startCol: Math.min(col, endCol),
+					endRow: Math.max(row, endRow),
+					endCol: Math.max(col, endCol)
+				},
+				state,
+				place
+			)
 		})
 	}
 
@@ -531,7 +819,8 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 				endRow: Math.max(a.endRow, b.endRow),
 				endCol: Math.max(a.endCol, b.endCol)
 			},
-			state
+			state,
+			placed.has(ast as unknown as PluginAst)
 		)
 	}
 
@@ -541,84 +830,92 @@ export class IndirectFunctions extends SheetFunctionPlugin {
 	}
 
 	indirect(ast: PluginCall, state: PluginState): unknown {
-		return this.runFunction(ast.args, state, this.metadata("INDIRECT"), (text: string, a1: boolean) => {
-			const reading = host
+		host?.read(state.formulaAddress, null)
 
-			if (reading === null) return refError()
+		const place = placed.has(ast as unknown as PluginAst)
 
-			const formula = state.formulaAddress
+		return this.references(ast, ast.args, state, this.metadata("INDIRECT"), (text: string, a1: boolean) =>
+			this.named(text, a1, state, place)
+		)
+	}
 
-			reading.read(formula, null)
+	// The reference `text` names, in A1 style or (a1 false) R1C1; `place` as reach's.
+	private named(text: string, a1: boolean, state: PluginState, place: boolean): PluginValue {
+		const reading = host
 
-			let block: Block | null = null
-			let own = formula.sheet
-			let pending = text.trim()
+		if (reading === null) return refError()
 
-			for (let hops = 0; hops <= MAX_NAMES && block === null; hops++) {
-				block = a1 ? a1Block(pending) : r1c1Block(pending, formula.row, formula.col)
+		const formula = state.formulaAddress
+		let block: Block | null = null
+		let own = formula.sheet
+		let pending = text.trim()
 
-				if (block !== null || !NAME.test(pending)) break
+		for (let hops = 0; hops <= MAX_NAMES && block === null; hops++) {
+			block = a1 ? a1Block(pending) : r1c1Block(pending, formula.row, formula.col)
 
-				const bang = pending.lastIndexOf("!")
-				const scope = bang < 0 ? own : this.sheetId(pending.slice(0, bang).replace(/^'|'$/g, "").replaceAll("''", "'"))
+			if (block !== null || !NAME.test(pending)) break
 
-				if (scope === undefined) return refError()
+			const bang = pending.lastIndexOf("!")
+			const scope = bang < 0 ? own : this.sheetId(pending.slice(0, bang).replace(/^'|'$/g, "").replaceAll("''", "'"))
 
-				const bare = bang < 0 ? pending : pending.slice(bang + 1)
-				const named = reading.name(bare, scope)
+			if (scope === undefined) return refError()
 
-				if (named === undefined) {
-					if (reading.withheld(bare)) return unmodeledError()
+			const bare = bang < 0 ? pending : pending.slice(bang + 1)
+			const named = reading.name(bare, scope)
 
-					break
-				}
+			if (named === undefined) {
+				if (reading.withheld(bare)) return unmodeledError()
 
-				// A name's own text is A1 style, whatever INDIRECT was asked for.
-				a1 = true
-				own = named.sheet
-				pending = named.text.trim()
+				break
 			}
 
-			if (block === null && a1 && reading.calcA1()) block = calcA1Block(pending)
-			if (block === null) return refError()
+			// A name's own text is A1 style, whatever INDIRECT was asked for.
+			a1 = true
+			own = named.sheet
+			pending = named.text.trim()
+		}
 
-			const sheet = block.sheet === null ? own : this.sheetId(block.sheet)
+		if (block === null && a1 && reading.calcA1()) block = calcA1Block(pending)
 
-			if (sheet === undefined) return refError()
+		if (block === null) {
+			const table = reading.table?.(pending, formula)
 
-			const made = classes
+			if (table === undefined) return refError()
 
-			if (made === null) return refError()
-			const read: IndirectRead = {
-				sheet,
-				startRow: block.kind === "cols" ? 0 : block.startRow,
-				startCol: block.kind === "rows" ? 0 : block.startCol,
-				endRow: block.kind === "cols" ? MAX_ROWS : block.endRow,
-				endCol: block.kind === "rows" ? MAX_COLUMNS : block.endCol
-			}
+			block = table === null ? null : a1Block(table.text)
 
-			// The formula's own cell among what it reads: a circle, as Excel finds it.
-			if (
-				sheet === formula.sheet &&
-				formula.row >= read.startRow &&
-				formula.row <= read.endRow &&
-				formula.col >= read.startCol &&
-				formula.col <= read.endCol
-			)
-				return new CellError(ErrorType.CYCLE)
+			if (table === null || block === null) return unmodeledError()
 
+			own = table.sheet
+		}
+
+		const sheet = block.sheet === null ? own : this.sheetId(block.sheet)
+		const made = classes
+
+		if (sheet === undefined || made === null) return refError()
+
+		const read: IndirectRead = {
+			sheet,
+			startRow: block.kind === "cols" ? 0 : block.startRow,
+			startCol: block.kind === "rows" ? 0 : block.startCol,
+			endRow: block.kind === "cols" ? MAX_ROWS : block.endRow,
+			endCol: block.kind === "rows" ? MAX_COLUMNS : block.endCol
+		}
+
+		if (!place) {
+			if (this.holdsOwn(read, state)) return new CellError(ErrorType.CYCLE)
 			if (block.kind === "cell" && tooMany(block)) return unmodeledError()
 
 			reading.read(formula, read)
+		}
 
-			const range =
-				block.kind === "cols"
-					? made.cols(sheet, block.startCol, block.endCol)
-					: block.kind === "rows"
-						? made.rows(sheet, block.startRow, block.endRow)
-						: made.cells(sheet, block.startRow, block.startCol, block.endRow, block.endCol)
+		const range =
+			block.kind === "cols"
+				? made.cols(sheet, block.startCol, block.endCol)
+				: block.kind === "rows"
+					? made.rows(sheet, block.startRow, block.endRow)
+					: made.cells(sheet, block.startRow, block.startCol, block.endRow, block.endCol)
 
-			return SimpleRangeValue.onlyRange(range, this.dependencyGraph)
-		})
+		return SimpleRangeValue.onlyRange(range, this.dependencyGraph)
 	}
 }

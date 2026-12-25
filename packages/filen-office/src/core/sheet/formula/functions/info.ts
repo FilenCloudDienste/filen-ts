@@ -19,8 +19,7 @@ import {
 	valueError,
 	type PluginAst,
 	type PluginCall,
-	type PluginState,
-	type RawEvaluation
+	type PluginState
 } from "./plugin"
 
 // CELL and INFO (support.microsoft.com "CELL function", "INFO function"), answered from the workbook: a cell's
@@ -193,10 +192,13 @@ export class InfoFunctions extends SheetFunctionPlugin {
 
 		if (address instanceof CellError) return address
 
+		// (A formula calculated in no cell has none.)
 		const own =
-			address.sheet === state.formulaAddress.sheet &&
-			address.row === state.formulaAddress.row &&
-			address.col === state.formulaAddress.col
+			referenceArg === undefined ||
+			(state.formulaVertex !== undefined &&
+				address.sheet === state.formulaAddress.sheet &&
+				address.row === state.formulaAddress.row &&
+				address.col === state.formulaAddress.col)
 
 		switch (kind.toLowerCase()) {
 			case "address":
@@ -269,7 +271,8 @@ export class InfoFunctions extends SheetFunctionPlugin {
 		})
 	}
 
-	// The top-left cell of a reference argument: a cell's or block's read from its syntax, any other evaluated.
+	// The top-left cell of a reference argument: a cell's or block's read from its syntax, any other followed
+	// (referenceArea).
 	private addressOf(ast: PluginAst, state: PluginState): SimpleCellAddress | CellError {
 		const node = unwrap(ast) as PluginAst & {
 			reference?: { toSimpleCellAddress(base: SimpleCellAddress): SimpleCellAddress }
@@ -286,13 +289,12 @@ export class InfoFunctions extends SheetFunctionPlugin {
 
 			address = { sheet: start.sheet, row: Math.min(start.row, end.row), col: Math.min(start.col, end.col) }
 		} else {
-			// Unwrapped: evaluateAst gives a one-cell reference's value, no longer the reference.
-			const value = (this.interpreter as unknown as RawEvaluation).evaluateAstWithoutPostprocessing(node, state)
+			const area = this.referenceArea(node, state)
 
-			if (value instanceof CellError) return value
-			if (!(value instanceof SimpleRangeValue) || value.range === undefined) return valueError()
+			if (area instanceof CellError) return area
+			if (area === null) return valueError()
 
-			address = value.range.start
+			address = { sheet: area.sheet, row: area.startRow, col: area.startCol }
 		}
 
 		return address.row < 0 || address.col < 0 ? refError() : address
