@@ -1,7 +1,9 @@
-import { turn, type MorphBox, type MorphPath, type MorphVector } from "../../../../core/anim/morph"
-import { DrawingList, PATH_COMMAND_COORDS, PathCommand, type Rgba } from "../../../../core/drawingml/displayList"
+import { turn, type MorphBox, type MorphLine, type MorphPath, type MorphVector } from "../../../../core/anim/morph"
+import { miterReach } from "../../../../core/drawingml/canvasEffects"
+import { DrawingList, measurePath, PATH_COMMAND_COORDS, PathCommand, type Rgba } from "../../../../core/drawingml/displayList"
 import { emitPaths, evaluateGuides } from "../../../../core/drawingml/geometry/evaluate"
 import { parseProgram, PathFill, type GeometryProgram } from "../../../../core/drawingml/geometry/program"
+import { clamp } from "../../../../core/drawingml/paintShared"
 import type { Affine } from "./device"
 
 // A matched pair of plain shapes whose outlines morph: the same preset with its adjust values, size and paint
@@ -63,6 +65,9 @@ function samePaths(a: readonly MorphPath[], b: readonly MorphPath[]): boolean {
 export function vectorPlan(from: MorphVector, to: MorphVector): VectorPlan | undefined {
 	const a = from.geometry
 	const b = to.geometry
+
+	// Corners do not turn from square to round.
+	if (from.line !== undefined && to.line !== undefined && from.line.join !== to.line.join) return undefined
 
 	if (a.kind === "preset" && b.kind === "preset") {
 		const program = a.program === b.program ? programOf(a.program) : undefined
@@ -186,9 +191,121 @@ export function vectorBox(from: MorphBox, to: MorphBox, t: number): { readonly w
 	return { w, h, place: [a, b, c, d, cx - (a * w) / 2 - (c * h) / 2, cy - (b * w) / 2 - (d * h) / 2] }
 }
 
-// Draws the outline at `t` into `slot` of a 2D context (device px; `scale` device px per slide px), with a margin for
-// the line, clipped to the slot; the local rectangle (slide px) it covers and its size in px are returned, undefined
-// when it does not fit the slot or a path is shaded (the bitmaps mix instead).
+// The line drawn at `t`: colour and width interpolated, its corners and ends those of the nearer side that has one.
+function lineAt(from: MorphVector, to: MorphVector, t: number): (Omit<MorphLine, "color"> & { readonly color: string }) | undefined {
+	const near = t < 0.5 ? (from.line ?? to.line) : (to.line ?? from.line)
+	const color = mixColor(from.line?.color, to.line?.color, t)
+
+	if (near === undefined || color === undefined) return undefined
+
+	return {
+		color,
+		width: lerp(from.line?.width ?? near.width, to.line?.width ?? near.width, t),
+		join: near.join,
+		cap: near.cap,
+		miterLimit: clamp(near.miterLimit, 1, 100, 8)
+	}
+}
+
+interface Extent {
+	readonly x: number
+	readonly y: number
+	readonly w: number
+	readonly h: number
+}
+
+// Kept around an outline (slide px) for its antialiased edge.
+const EDGE = 2
+
+// What a frame's outline paints (local slide px): the box and everything its paths reach past it (a callout's
+// pointer), each widened by its line, mitred corners and square ends included.
+function outlineExtent(
+	paths: readonly VectorPath[],
+	line: Omit<MorphLine, "color"> | undefined,
+	size: { readonly w: number; readonly h: number }
+): Extent {
+	const half = line === undefined ? 0 : line.width / 2
+	let x0 = -half
+	let y0 = -half
+	let x1 = size.w + half
+	let y1 = size.h + half
+
+	for (const { commands, coords, stroke } of paths) {
+		const miter = stroke && line?.join === "miter" ? miterReach(commands, coords, 0, commands.length, 0, line.miterLimit) : 1
+		const reach = stroke ? half * Math.max(miter, line?.cap === "square" ? Math.SQRT2 : 1) : 0
+
+		measurePath(commands, coords, 0, commands.length, 0, (x, y) => {
+			x0 = Math.min(x0, x - reach)
+			y0 = Math.min(y0, y - reach)
+			x1 = Math.max(x1, x + reach)
+			y1 = Math.max(y1, y + reach)
+		})
+	}
+
+	return { x: x0 - EDGE, y: y0 - EDGE, w: x1 - x0 + 2 * EDGE, h: y1 - y0 + 2 * EDGE }
+}
+
+const EXTENT_STEPS = 8
+
+// The largest width and height (slide px) a pair's outline takes between its ends, for the slot it is drawn in, and the
+// largest area of one frame of it: over the steps measured, and an eighth of how far they rise above a steady change from
+// end to end, for what it may reach between two of them.
+export function largestOutline(
+	plan: VectorPlan,
+	from: MorphVector,
+	to: MorphVector,
+	fromBox: MorphBox,
+	toBox: MorphBox
+): { readonly w: number; readonly h: number; readonly area: number } {
+	const widths: number[] = []
+	const heights: number[] = []
+	const areas: number[] = []
+
+	for (let step = 0; step <= EXTENT_STEPS; step++) {
+		const t = step / EXTENT_STEPS
+		const size = { w: lerp(fromBox.w, toBox.w, t), h: lerp(fromBox.h, toBox.h, t) }
+		const paths = framePaths(plan, size, t).filter(path => path !== undefined)
+		const { w, h } = outlineExtent(paths, lineAt(from, to, t), size)
+
+		widths.push(w)
+		heights.push(h)
+		areas.push(w * h)
+	}
+
+	const largest = (values: readonly number[]): number => {
+		const first = values[0] ?? 0
+		const last = values.at(-1) ?? first
+
+		return Math.max(...values) + Math.max(...values.map((value, step) => value - lerp(first, last, step / EXTENT_STEPS))) / 8
+	}
+
+	return { w: largest(widths), h: largest(heights), area: largest(areas) }
+}
+
+// The part of an outline's extent along one axis (`at` and `size`, slide px) that fits `room`. Past it what mitred
+// corners reach beyond the outline without them (`bodyAt`, `bodySize`) is cut first: that reach jumps where a corner's
+// angle passes the miter limit, which the steps of largestOutline can miss.
+function fitSpan(at: number, size: number, bodyAt: number, bodySize: number, room: number): { readonly at: number; readonly size: number } {
+	const over = size - room
+
+	if (over <= 0) return { at, size }
+
+	const miter = size - bodySize
+	const cut = Math.min(over, miter)
+
+	return { at: at + (miter > 0 ? ((bodyAt - at) * cut) / miter : 0) + (over - cut) / 2, size: room }
+}
+
+function fitExtent(full: Extent, body: Extent, room: { readonly w: number; readonly h: number }): Extent {
+	const across = fitSpan(full.x, full.w, body.x, body.w, room.w)
+	const down = fitSpan(full.y, full.h, body.y, body.h, room.h)
+
+	return { x: across.at, y: down.at, w: across.size, h: down.size }
+}
+
+// Draws the outline at `t` into `slot` of a 2D context (device px; `scale` device px per slide px), painted as its
+// bitmap is (core/drawingml/canvas.ts), clipped to the slot; the local rectangle (slide px) it covers and its size in
+// px are returned, undefined when it is not finite or a path is shaded (the bitmaps mix instead).
 export function drawVectorAt(
 	ctx: CanvasRenderingContext2D,
 	slot: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
@@ -200,22 +317,28 @@ export function drawVectorAt(
 	scale: number
 ):
 	| {
-			readonly covers: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }
+			readonly covers: Extent
 			readonly w: number
 			readonly h: number
 	  }
 	| undefined {
-	const covers = vectorCovers(from, to, size, t)
-	const width = lineWidth(from, to, t)
-	const margin = -covers.x
-	const pixelsW = Math.max(1, Math.ceil((size.w + 2 * margin) * scale))
-	const pixelsH = Math.max(1, Math.ceil((size.h + 2 * margin) * scale))
+	const drawn = framePaths(plan, size, t)
+	const paths = drawn.filter(path => path !== undefined)
 
-	if (pixelsW > slot.w || pixelsH > slot.h) return undefined
+	if (paths.length < drawn.length) return undefined
 
-	const paths = framePaths(plan, size, t)
+	const line = lineAt(from, to, t)
+	const full = outlineExtent(paths, line, size)
 
-	if (paths.some(path => path === undefined)) return undefined
+	if (!Number.isFinite(full.x + full.y + full.w + full.h)) return undefined
+
+	const room = { w: slot.w / scale, h: slot.h / scale }
+	const covers =
+		full.w <= room.w && full.h <= room.h
+			? full
+			: fitExtent(full, outlineExtent(paths, line === undefined ? undefined : { ...line, join: "bevel" }, size), room)
+	const pixelsW = Math.min(slot.w, Math.max(1, Math.ceil(covers.w * scale)))
+	const pixelsH = Math.min(slot.h, Math.max(1, Math.ceil(covers.h * scale)))
 
 	ctx.save()
 	ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -223,25 +346,24 @@ export function drawVectorAt(
 	ctx.beginPath()
 	ctx.rect(slot.x, slot.y, slot.w, slot.h)
 	ctx.clip()
-	ctx.setTransform(scale, 0, 0, scale, slot.x + margin * scale, slot.y + margin * scale)
+	ctx.setTransform(scale, 0, 0, scale, slot.x - covers.x * scale, slot.y - covers.y * scale)
 
 	const fill = mixColor(from.fill, to.fill, t)
-	const line = mixColor(from.line?.color, to.line?.color, t)
 
 	for (const path of paths) {
-		if (path === undefined) continue
-
 		trace(ctx, path)
 
 		if (path.fill && fill !== undefined) {
 			ctx.fillStyle = fill
-			ctx.fill()
+			ctx.fill("evenodd")
 		}
 
-		if (path.stroke && line !== undefined && width > 0) {
-			ctx.strokeStyle = line
-			ctx.lineWidth = width
-			ctx.lineJoin = "round"
+		if (path.stroke && line !== undefined && line.width > 0) {
+			ctx.strokeStyle = line.color
+			ctx.lineWidth = line.width
+			ctx.lineJoin = line.join
+			ctx.lineCap = line.cap === "flat" ? "butt" : line.cap
+			ctx.miterLimit = line.miterLimit
 			ctx.stroke()
 		}
 	}
@@ -249,20 +371,4 @@ export function drawVectorAt(
 	ctx.restore()
 
 	return { covers, w: pixelsW, h: pixelsH }
-}
-
-function lineWidth(from: MorphVector, to: MorphVector, t: number): number {
-	return lerp(from.line?.width ?? to.line?.width ?? 0, to.line?.width ?? from.line?.width ?? 0, t)
-}
-
-// The local rectangle (slide px) drawVectorAt covers at `t`: the shape's box with a margin for its line.
-function vectorCovers(
-	from: MorphVector,
-	to: MorphVector,
-	size: { readonly w: number; readonly h: number },
-	t: number
-): { readonly x: number; readonly y: number; readonly w: number; readonly h: number } {
-	const margin = lineWidth(from, to, t) / 2 + 2
-
-	return { x: -margin, y: -margin, w: size.w + 2 * margin, h: size.h + 2 * margin }
 }

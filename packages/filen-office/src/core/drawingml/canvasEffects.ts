@@ -332,8 +332,14 @@ function overlaps(a: EffectsBox, b: EffectsBox): boolean {
 
 // How far a mitred outline's corners reach, in half widths: 1 / sin(θ / 2) of the sharpest angle θ whose miter is within
 // `limit` (a sharper one is bevelled); 1 for none.
-function miterReach(data: DrawingData, first: number, count: number, firstCoord: number, limit: number): number {
-	const { commands, coords } = data
+export function miterReach(
+	commands: Uint8Array,
+	coords: Float32Array,
+	first: number,
+	count: number,
+	firstCoord: number,
+	limit: number
+): number {
 	let at = firstCoord
 	let reach = 1
 	// The subpath's start and first direction, the pen, and the direction it arrived in.
@@ -454,7 +460,8 @@ function itemReach(data: DrawingData, item: number): EffectsBox | null | undefin
 	const join =
 		stroke?.join === "miter" && kind === ItemKind.PATH
 			? miterReach(
-					data,
+					data.commands,
+					data.coords,
 					index(ints[i + ItemInt.FIRST_COMMAND]),
 					index(ints[i + ItemInt.COMMAND_COUNT]),
 					index(ints[i + ItemInt.FIRST_COORD]),

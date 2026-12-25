@@ -42,22 +42,29 @@ function hidden(element: HTMLElement): boolean {
 	return element.style.display === "none" || element.style.visibility === "hidden"
 }
 
+// An element's own opacity as the player set it (NaN for a value that is no number).
+export function opacityOf(element: HTMLElement): number {
+	return element.style.opacity === "" ? 1 : Number.parseFloat(element.style.opacity)
+}
+
 function collect(host: Element, place: Affine, alpha: number, out: Draw[]): boolean {
 	for (const child of host.children) {
 		if (!(child instanceof HTMLElement) || hidden(child)) continue
 
 		const classes = child.classList
+		const opacity = opacityOf(child)
 
 		if (child instanceof HTMLCanvasElement) {
 			if (!classes.contains("fo-show-bitmap") && !classes.contains("fo-show-tint")) continue
-			if (child.width === 0 || child.height === 0) continue
+			if (child.width === 0 || child.height === 0 || opacity <= 0) continue
+			if (!Number.isFinite(opacity)) return false
 
 			const style = child.style
 
 			out.push({
 				canvas: child,
 				place: multiply(place, [px(style.width), 0, 0, px(style.height), px(style.left), px(style.top)]),
-				alpha
+				alpha: alpha * Math.min(1, opacity)
 			})
 
 			continue
@@ -80,7 +87,6 @@ function collect(host: Element, place: Affine, alpha: number, out: Draw[]): bool
 
 		if (clip !== "" && clip !== "none") return false
 
-		const opacity = child.style.opacity === "" ? 1 : Number.parseFloat(child.style.opacity)
 		const transform = transformOf(child)
 
 		if (transform === undefined || !Number.isFinite(opacity)) return false

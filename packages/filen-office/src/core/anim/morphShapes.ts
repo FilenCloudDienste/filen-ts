@@ -3,7 +3,15 @@ import type { DrawingData } from "../drawingml/data"
 import { PRESET_GEOMETRY } from "../drawingml/geometry/presets.generated"
 import type { SlideLayer, SlideRender } from "../presentation/output"
 import type { FrameRef, Geometry, ShapeNode, SlideNode, SlideRef } from "../presentation/model"
-import { MORPH_MAX_SHAPES, MORPH_MAX_TEXT, WEBGL_TRANSITION_KINDS, type MorphGeometry, type MorphShape, type MorphVector } from "./morph"
+import {
+	MORPH_MAX_SHAPES,
+	MORPH_MAX_TEXT,
+	WEBGL_TRANSITION_KINDS,
+	type MorphGeometry,
+	type MorphLine,
+	type MorphShape,
+	type MorphVector
+} from "./morph"
 import { paragraphText } from "./runs"
 import type { PptxParts } from "../pptx/package"
 import { G, partReader } from "../pptx/read/xml"
@@ -102,14 +110,14 @@ function bodyText(shape: ShapeNode): string | undefined {
 
 // A plain shape's look for morphing its outline: every path filled with one solid colour or none and stroked with
 // one solid line or none, nothing else drawn (no picture, shadow, effect, arrowhead, clip or fill shade).
-function plainLook(layer: SlideLayer): { fill?: Rgba; line?: { color: Rgba; width: number }; paths: number[] } | undefined {
+function plainLook(layer: SlideLayer): { fill?: Rgba; line?: MorphLine; paths: number[] } | undefined {
 	const drawing = layer.drawing
 
 	if (layer.effects !== undefined && layer.effects.length > 0) return undefined
 	if (drawing.itemClips !== undefined && drawing.itemClips.some(clip => clip >= 0)) return undefined
 
 	let fill: Rgba | undefined
-	let line: { color: Rgba; width: number } | undefined
+	let line: MorphLine | undefined
 	const paths: number[] = []
 
 	for (let item = 0; item < drawing.itemCount; item++) {
@@ -141,12 +149,24 @@ function plainLook(layer: SlideLayer): { fill?: Rgba; line?: { color: Rgba; widt
 				paint?.kind !== "solid" ||
 				stroke.dash !== "solid" ||
 				stroke.customDash !== null ||
-				stroke.compound !== "sng"
+				stroke.compound !== "sng" ||
+				stroke.inset
 			)
 				return undefined
-			if (line !== undefined && (line.color !== paint.color || line.width !== stroke.width)) return undefined
 
-			line = { color: paint.color, width: stroke.width }
+			const { width, join, cap, miterLimit } = stroke
+
+			if (
+				line !== undefined &&
+				(line.color !== paint.color ||
+					line.width !== width ||
+					line.join !== join ||
+					line.cap !== cap ||
+					line.miterLimit !== miterLimit)
+			)
+				return undefined
+
+			line = { color: paint.color, width, join, cap, miterLimit }
 		}
 
 		paths.push(item)

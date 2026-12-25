@@ -1,16 +1,16 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest"
 import type { Transition } from "../core/anim/model"
-import { planMorph, type MorphShape } from "../core/anim/morph"
+import { ATLAS_PAGE_PX, packAtlas, planMorph, type MorphShape, type MorphVector } from "../core/anim/morph"
 import { morphShapes } from "../core/anim/morphShapes"
 import { drawingDataOf } from "../core/drawingml/data"
-import { boxMatrix, DrawingList, ItemKind } from "../core/drawingml/displayList"
+import { boxMatrix, DrawingList, ItemKind, measurePath } from "../core/drawingml/displayList"
 import { slideRef } from "../core/presentation/model"
 import type { SlideLayer } from "../core/presentation/output"
 import { composeSlide, slideDraws } from "../react/presentation/show/webgl/compose"
 import { GlDevice, type GlTexture } from "../react/presentation/show/webgl/device"
 import { warmWebgl, webglTransitions } from "../react/presentation/show/webgl/index"
-import { framePaths, vectorBox, vectorPlan } from "../react/presentation/show/webgl/vector"
+import { drawVectorAt, framePaths, vectorBox, vectorPlan } from "../react/presentation/show/webgl/vector"
 import { PRESET_GEOMETRY } from "../core/drawingml/geometry/presets.generated"
 import {
 	capVectors,
@@ -20,9 +20,14 @@ import {
 	outlineSlots,
 	morphPixelRatio,
 	MORPH_LAYER_BYTES,
+	prepareMorph,
+	releaseMorph,
 	shownObjects,
+	startMorph,
 	VECTOR_FRAME_SHAPES,
-	type MorphData
+	type MorphData,
+	type MorphElement,
+	type Piece
 } from "../react/presentation/show/webgl/morph"
 import { budget, cpuMs } from "./timing"
 import { particleScale, particleShape, PARTICLE_KINDS } from "../react/presentation/show/webgl/particles"
@@ -212,6 +217,20 @@ describe("what of the stage a particle transition draws", () => {
 		expect(draws[1]?.alpha).toBe(0.5)
 	})
 
+	it("draws a bitmap at its own opacity and leaves out one at none (a hidden medium's poster)", () => {
+		const box = document.createElement("div")
+		const shown = layer(0, "opacity:0.5")
+		const poster = bitmap(0, 0, 10, 10)
+		const faded = bitmap(20, 0, 10, 10)
+
+		poster.style.opacity = "0"
+		faded.style.opacity = "0.5"
+		shown.append(poster, faded)
+		box.append(shown)
+
+		expect(slideDraws(box)?.map(draw => [draw.canvas, draw.alpha])).toEqual([[faded, 0.25]])
+	})
+
 	it("declines a slide whose visible layer is clipped, shown as DOM, or painted without layers", () => {
 		const clipped = document.createElement("div")
 		const clip = layer(0, "clip-path:inset(0 50% 0 0)")
@@ -328,6 +347,30 @@ describe("what of the stage morph draws", () => {
 		expect(shownObjects(box, { source: source([3, 4]), shapes: [shapeOf(2, "A", 0), shapeOf(3, "B", 0), shapeOf(4, "C", 0)] })).toEqual(
 			[true, false, true]
 		)
+	})
+
+	it("leaves out a medium whose poster is hidden, on a layer of its own or not", () => {
+		const box = document.createElement("div")
+		const own = layer(0)
+		const canvas = (shape: number, opacity: string): HTMLCanvasElement => {
+			const made = bitmap(0, 0, 10, 10)
+
+			made.dataset["foShowShape"] = String(shape)
+			made.style.opacity = opacity
+
+			return made
+		}
+
+		own.append(canvas(3, "0"))
+		// Shape 5 shows in one of its bitmaps; shape 6 has none.
+		box.append(own, canvas(4, "0"), canvas(5, "0"), canvas(5, ""), canvas(7, "0.5"))
+
+		expect(
+			shownObjects(box, {
+				source: source([3]),
+				shapes: [3, 4, 5, 6, 7].map(id => shapeOf(id, String(id), 0))
+			})
+		).toEqual([false, false, true, true, true])
 	})
 
 	it("declines a slide with an object half built (a paragraph still hidden)", () => {
@@ -529,6 +572,320 @@ describe("starting morph on a slide of many like objects", () => {
 	}
 })
 
+describe("a word whose effects reach further on one slide", () => {
+	it("moves by its glyph box, not by the bounds of its bitmap", () => {
+		const page: GlTexture = { texture: {} as WebGLTexture, width: 1, height: 1 }
+		const shape: MorphShape = {
+			id: 2,
+			name: "Title",
+			type: "sp",
+			x: 0,
+			y: 0,
+			w: 480,
+			h: 192,
+			rot: 0,
+			flipH: false,
+			flipV: false,
+			outline: "",
+			text: "Word"
+		}
+		const side = (y: number, h: number) => ({
+			shapes: [shape],
+			pages: [page],
+			statics: [],
+			objects: [[]],
+			tokens: [{ shape: 0, start: 0, end: 3, text: "Word" }],
+			tokenPieces: [{ page, u0: 0, v0: 0, u1: 1, v1: 1, x: 90, y, w: 60, h, frame: { x: 96, y: 100, width: 48, height: 29 } }]
+		})
+		const data = { from: side(91, 394), to: side(91, 59), plan: planMorph([shape], [shape]), bytes: 0 } as unknown as MorphData
+		const [word] = morphElements(data, [true], [true]).filter(element => element.tie > 0)
+
+		expect([word?.a, word?.b].map(pieces => pieces?.length)).toEqual([1, 1])
+		expect(word?.fromBox).toEqual({ x: 96, y: 100, w: 48, h: 29, rot: 0, flipH: false, flipV: false })
+		expect(word?.toBox).toEqual(word?.fromBox)
+	})
+})
+
+describe("mixing a pair's bitmaps", () => {
+	const texture: GlTexture = { texture: {} as WebGLTexture, width: 1, height: 1 }
+	const box = { x: 0, y: 0, w: 10, h: 10, rot: 0, flipH: false, flipV: false }
+	const piece = (drawing: boolean): Piece => ({
+		page: texture,
+		u0: 0,
+		v0: 0,
+		u1: 1,
+		v1: 1,
+		x: 0,
+		y: 0,
+		w: 10,
+		h: 10,
+		...(drawing ? { drawing } : {})
+	})
+	// The weights of the instances a frame halfway writes for one pair, outgoing and incoming.
+	const weights = (a: readonly Piece[], b: readonly Piece[]): number[][] => {
+		const gl = new Proxy(
+			{},
+			{ get: (_target, name: string) => (/^[A-Z_0-9]+$/u.test(name) ? 0 : () => (name === "getError" ? 0 : {})) }
+		)
+		const device = {
+			gl,
+			canvas: { width: 10, height: 10 },
+			program: () => ({ program: {}, uniform: () => null })
+		} as unknown as GlDevice
+		const buffers = morphBuffers(device, 8)
+
+		if (buffers === undefined) throw new Error("no buffers")
+
+		const element: MorphElement = {
+			a,
+			b,
+			fromBox: box,
+			toBox: box,
+			fromRank: 0,
+			toRank: 0,
+			fromCount: 1,
+			toCount: 1,
+			tie: 0
+		}
+		const side = { statics: [] }
+
+		drawMorph(device, { from: side, to: side } as unknown as MorphData, [element], { w: 10, h: 10 }, 0.5, buffers)
+
+		return Array.from({ length: 8 }, (_, k) => [...buffers.data.subarray(k * 26 + 24, k * 26 + 26)]).filter(
+			([wa, wb]) => wa !== 0 || wb !== 0
+		)
+	}
+
+	it("keeps a solid shape with text solid: its drawings mix as one quad, its texts as another", () => {
+		expect(weights([piece(true), piece(false)], [piece(true), piece(false)])).toEqual([
+			[0.5, 0.5],
+			[0.5, 0.5]
+		])
+	})
+
+	it("mixes a drawing with a whole object's bitmap and fades only the text left over", () => {
+		expect(weights([piece(true), piece(false)], [piece(false)])).toEqual([
+			[0.5, 0.5],
+			[0.5, 0]
+		])
+		expect(weights([piece(true)], [piece(true), piece(false)])).toEqual([
+			[0.5, 0.5],
+			[0, 0.5]
+		])
+	})
+
+	it("mixes one bitmap a side as one quad whatever they draw", () => {
+		expect(weights([piece(true)], [piece(false)])).toEqual([[0.5, 0.5]])
+	})
+})
+
+describe("what a prepared morph holds", () => {
+	const MB = 1024 * 1024
+	const slide = { w: 960, h: 540 }
+	const canvasOf = (context: unknown): HTMLCanvasElement =>
+		({ width: 0, height: 0, style: {}, remove: () => undefined, getContext: () => context }) as unknown as HTMLCanvasElement
+
+	// A solid panel (by default over half the slide) on both slides, on a stage at pixel ratio 2 (by default 1920 px
+	// wide); `canvas2d` false: no canvas gets a context past the one that uploads the layers.
+	async function prepared(
+		canvas2d: boolean,
+		widthPx = 1920,
+		panel: { readonly w: number; readonly h: number } = { w: 460, h: 500 }
+	): Promise<{
+		data: MorphData
+		run: (budgetBytes: number, hidden?: boolean) => { width: number | undefined; canvases: number }
+		live: () => number
+		release: () => void
+	}> {
+		vi.stubGlobal("WebGL2RenderingContext", function WebGL2RenderingContext() {})
+
+		const canvases: HTMLCanvasElement[] = []
+		const context2d = new Proxy({}, { get: () => () => undefined, set: () => true })
+		const owner = {
+			createElement: () => {
+				const made = canvasOf(canvas2d || canvases.length === 0 ? context2d : null)
+
+				canvases.push(made)
+
+				return made
+			}
+		} as unknown as Document
+		let textures = 0
+		const target = (width: number, height: number): GlTexture => {
+			textures += width * height * 4
+
+			return { texture: {}, width, height } as GlTexture
+		}
+		const stage = canvasOf(null)
+		const sizes: number[] = []
+		const device = {
+			gl: new Proxy({}, { get: (_target, name: string) => (/^[A-Z_0-9]+$/u.test(name) ? 0 : () => (name === "getError" ? 0 : {})) }),
+			canvas: stage,
+			lost: false,
+			maxSide: 16384,
+			target,
+			upload: (_source: unknown, width: number, height: number) => target(width, height),
+			uploadInto: () => true,
+			free: (texture: GlTexture | undefined) => {
+				textures -= texture === undefined ? 0 : texture.width * texture.height * 4
+			},
+			resize: (width: number) => sizes.push(width),
+			program: () => ({ program: {}, uniform: () => null })
+		} as unknown as GlDevice
+		const source = (x: number) =>
+			({
+				slideSize: { cx: slide.w * 9525, cy: slide.h * 9525 },
+				morph: [
+					{
+						...shapeOf(2, "Panel", x),
+						y: 20,
+						...panel,
+						vector: {
+							geometry: { kind: "preset", program: PRESET_GEOMETRY["roundRect"] ?? "", adjust: [["adj", 5000]] },
+							fill: 0x336699ff
+						}
+					}
+				],
+				layers: { shapes: [] }
+			}) as never
+		const session = {
+			layers: (_ref: unknown, widthPx: number, plan: { dpr: number }) => {
+				const scale = (widthPx * plan.dpr) / slide.w
+				const layers = [slide, { w: panel.w + 4, h: panel.h + 4 }].map(size => ({
+					w: Math.ceil(size.w * scale),
+					h: Math.ceil(size.h * scale)
+				}))
+				const packed = packAtlas(layers, ATLAS_PAGE_PX)
+				const pages = packed.pages.map(page => ({ width: page.w, height: page.h, close: () => undefined }))
+
+				return Promise.resolve(
+					layers.map((size, k) => ({
+						shape: k === 0 ? -1 : 2,
+						bitmap: pages[packed.slots[k]?.page ?? 0],
+						atlas: { x: 0, y: 0, ...packed.slots[k], width: size.w, height: size.h },
+						x: 0,
+						y: 0,
+						width: size.w / scale,
+						height: size.h / scale
+					}))
+				)
+			}
+		}
+		const data = await prepareMorph(
+			{
+				transition: transition("morph", "morph"),
+				session: session as never,
+				outgoing: slideRef(256),
+				outgoingSource: source(20),
+				incoming: slideRef(257),
+				incomingSource: source(480),
+				widthPx,
+				dpr: 2,
+				signal: { aborted: false }
+			},
+			device,
+			owner
+		)
+
+		if (data === undefined) throw new Error("not prepared")
+
+		return {
+			data,
+			release: () => {
+				releaseMorph(device, data)
+			},
+			live: () => textures + canvases.reduce((bytes, canvas) => bytes + canvas.width * canvas.height * 4, 0),
+			// The width a run draws at and the canvases it makes; `hidden`: the panel is not on stage at the start.
+			run: (budgetBytes, hidden = false) => {
+				const made = canvases.length
+				const poster = document.createElement("canvas")
+
+				poster.dataset["foShowShape"] = "2"
+				poster.style.opacity = hidden ? "0" : ""
+
+				const box = { querySelectorAll: () => [poster] } as unknown as HTMLElement
+				const run = startMorph(
+					{
+						document: owner,
+						host: { appendChild: () => undefined } as unknown as HTMLElement,
+						outgoing: box,
+						incoming: box,
+						transition: transition("morph", "morph"),
+						slide,
+						pixelRatio: (widthPx * 2) / slide.w,
+						budgetBytes,
+						outgoingSlide: slideRef(256),
+						incomingSlide: slideRef(257)
+					},
+					device,
+					data
+				)
+				const width = run === undefined ? undefined : sizes.at(-1)
+
+				const drawn = { width, canvases: canvases.length - made }
+
+				run?.finish()
+
+				return drawn
+			}
+		}
+	}
+
+	it("counts the outline texture and its canvas with the slides' pages, all let go by a release", async () => {
+		const { data, live, release } = await prepared(true)
+		const outline = data.gpu?.outline
+
+		if (outline === undefined) throw new Error("no outline")
+
+		const pages = [...data.from.pages, ...data.to.pages].reduce((bytes, page) => bytes + page.width * page.height * 4, 0)
+
+		expect(data.gpu?.outlines).toBeDefined()
+		expect(data.bytes).toBe(pages + 2 * outline.width * outline.height * 4)
+		expect(data.bytes).toBe(live())
+
+		release()
+
+		expect(live()).toBe(0)
+	})
+
+	it("counts the outline texture alone where no canvas is held", async () => {
+		const { data, live } = await prepared(false)
+
+		expect(data.gpu?.outline).toBeDefined()
+		expect(data.gpu?.outlines).toBeUndefined()
+		expect(data.bytes).toBe(live())
+	})
+
+	it("draws at the stage's resolution with two such slides held: the outlines a run reuses are not taken off its budget", async () => {
+		const { data, run } = await prepared(true)
+		// Each slide's bitmap on the stage and its preparation.
+		const held = 2 * (3840 * 2160 * 4 + data.bytes)
+
+		expect(run(256 * MB - held)).toEqual({ width: 3840, canvases: 0 })
+	})
+
+	it("draws no blurrier for the outlines held where a run cannot reuse them", async () => {
+		const cases = [
+			// The buffer the budget leaves is below the prepared outlines' pixel ratio, or an object is hidden at the start.
+			{ widthPx: 2560, panel: { w: 300, h: 300 }, hidden: false },
+			{ widthPx: 3008, panel: { w: 300, h: 285 }, hidden: false },
+			{ widthPx: 2560, panel: { w: 300, h: 300 }, hidden: true }
+		]
+
+		for (const { widthPx, panel, hidden } of cases) {
+			const { data, run } = await prepared(true, widthPx, panel)
+			const stages = 2 * widthPx * 2 * Math.round((widthPx * 2 * slide.h) / slide.w) * 4
+			const pages = [...data.from.pages, ...data.to.pages].reduce((bytes, page) => bytes + page.width * page.height * 4, 0)
+			// The width a double-buffered canvas may have in what the slides alone leave.
+			const width = Math.sqrt(((256 * MB - stages - pages) / 8) * (slide.w / slide.h))
+
+			expect(data.bytes).toBeGreaterThan(pages)
+			expect(width).toBeLessThan(widthPx * 2 * 0.9)
+			expect(run(256 * MB - stages - data.bytes, hidden).width).toBeGreaterThanOrEqual(Math.floor(width) - 1)
+		}
+	})
+})
+
 describe("morph's layer bytes", () => {
 	const slide = { w: 960, h: 540 }
 
@@ -601,6 +958,284 @@ describe("morphing outlines", () => {
 		expect(vectorPlan(preset("rect"), custom([0, 0, 1, 0, 1, 1]))).toBeUndefined()
 		// A shaded path (a cube's darker sides) keeps its bitmap.
 		expect(vectorPlan(preset("cube"), preset("cube"))).toBeUndefined()
+	})
+
+	// A 2D context that records what an outline is painted with.
+	function recorder(): { context: CanvasRenderingContext2D; log: unknown[][] } {
+		const log: unknown[][] = []
+		const context = new Proxy(
+			{},
+			{
+				get:
+					(_target, name: string) =>
+					(...args: unknown[]) => {
+						log.push([name, ...args])
+					},
+				set: (_target, name: string, value: unknown) => {
+					log.push([name, value])
+
+					return true
+				}
+			}
+		) as CanvasRenderingContext2D
+
+		return { context, log }
+	}
+
+	const at = (w: number, h: number) => ({ x: 0, y: 0, w, h, rot: 0, flipH: false, flipV: false })
+
+	const line = (style: Partial<NonNullable<MorphVector["line"]>> = {}): NonNullable<MorphVector["line"]> => ({
+		color: 0x000000ff,
+		width: 20,
+		join: "miter",
+		cap: "flat",
+		miterLimit: 8,
+		...style
+	})
+
+	// Frames over the whole run of a pair's outline at `scale`, drawn into the slot the run gives it.
+	function frames(
+		from: MorphVector,
+		to: MorphVector,
+		fromBox: ReturnType<typeof at>,
+		toBox: ReturnType<typeof at>,
+		scale: number,
+		steps = 100
+	) {
+		const element: MorphElement = {
+			a: [],
+			b: [],
+			fromBox,
+			toBox,
+			fromRank: 0,
+			toRank: 0,
+			fromCount: 1,
+			toCount: 1,
+			tie: 0,
+			outline: { from, to }
+		}
+		const outlines = outlineSlots(capVectors([element], scale), scale, 16384)
+		const drawn = outlines.elements[0]
+		const slot = drawn === undefined ? undefined : outlines.slots.get(drawn)
+		const plan = drawn?.vector?.plan
+
+		if (slot === undefined || plan === undefined) throw new Error("not redrawn")
+
+		return {
+			slot,
+			frames: Array.from({ length: steps + 1 }, (_, k) => {
+				const t = k / steps
+				const size = vectorBox(fromBox, toBox, t)
+				const bounds = { x0: 0, y0: 0, x1: size.w, y1: size.h }
+
+				for (const path of framePaths(plan, size, t)) {
+					if (path === undefined) throw new Error("shaded")
+
+					measurePath(path.commands, path.coords, 0, path.commands.length, 0, (x, y) => {
+						bounds.x0 = Math.min(bounds.x0, x)
+						bounds.y0 = Math.min(bounds.y0, y)
+						bounds.x1 = Math.max(bounds.x1, x)
+						bounds.y1 = Math.max(bounds.y1, y)
+					})
+				}
+
+				const { context, log } = recorder()
+				const shown = drawVectorAt(context, slot, plan, from, to, size, t, scale)
+
+				if (shown === undefined) throw new Error(`no outline at ${String(t)}`)
+
+				return { bounds, covers: shown.covers, shown, log }
+			})
+		}
+	}
+
+	it("holds a callout's pointer, wherever it goes between the ends, in what it covers and in its slot", () => {
+		const callout = (x: number, y: number): MorphVector => ({
+			geometry: {
+				kind: "preset",
+				program: PRESET_GEOMETRY["wedgeRoundRectCallout"] ?? "",
+				adjust: [
+					["adj1", x],
+					["adj2", y],
+					["adj3", 16667]
+				]
+			},
+			fill: 0xff0000ff
+		})
+		const cases = [
+			// Not moving; the pointer dragged out; out furthest between the ends, as the box grows while it draws in.
+			[callout(-20833, 62500), callout(-20833, 62500), at(200, 150), at(200, 150)],
+			[callout(-100000, 120000), callout(150000, -90000), at(200, 150), at(300, 100)],
+			[callout(-400000, 0), callout(0, 0), at(20, 100), at(400, 100)]
+		] as const
+
+		for (const [from, to, fromBox, toBox] of cases) {
+			for (const { bounds, covers } of frames(from, to, fromBox, toBox, 2).frames) {
+				expect(covers.x).toBeLessThanOrEqual(bounds.x0)
+				expect(covers.y).toBeLessThanOrEqual(bounds.y0)
+				expect(covers.x + covers.w).toBeGreaterThanOrEqual(bounds.x1)
+				expect(covers.y + covers.h).toBeGreaterThanOrEqual(bounds.y1)
+			}
+		}
+	})
+
+	it("redraws every frame of a mitred outline whose corners sharpen past the miter limit and back, its body whole", () => {
+		const mitred = (name: string, width: number, adjust: readonly (readonly [string, number])[] = []): MorphVector => ({
+			geometry: { kind: "preset", program: PRESET_GEOMETRY[name] ?? "", adjust },
+			fill: 0xff0000ff,
+			line: line({ width })
+		})
+		const callout = (x: number, y: number): MorphVector =>
+			mitred("wedgeRectCallout", 3, [
+				["adj1", x],
+				["adj2", y]
+			])
+		const cases = [
+			[mitred("triangle", 1.33), mitred("triangle", 1.33), at(40, 300), at(300, 300)],
+			[mitred("star10", 6), mitred("star10", 6), at(293, 113), at(56, 250)],
+			[callout(-3845, -71430), callout(18359, 88453), at(200, 120), at(200, 120)]
+		] as const
+
+		for (const [from, to, fromBox, toBox] of cases) {
+			const half = (from.line?.width ?? 0) / 2
+			const { slot, frames: all } = frames(from, to, fromBox, toBox, 2, 400)
+
+			for (const { bounds, shown } of all) {
+				const { covers } = shown
+
+				expect(covers.x).toBeLessThanOrEqual(bounds.x0 - half)
+				expect(covers.y).toBeLessThanOrEqual(bounds.y0 - half)
+				expect(covers.x + covers.w).toBeGreaterThanOrEqual(bounds.x1 + half)
+				expect(covers.y + covers.h).toBeGreaterThanOrEqual(bounds.y1 + half)
+				expect(shown.w).toBeLessThanOrEqual(slot.w)
+				expect(shown.h).toBeLessThanOrEqual(slot.h)
+			}
+		}
+	})
+
+	it("takes no more than its box and a margin for an outline inside it, its curves' control points aside", () => {
+		for (const name of ["rect", "ellipse", "wave", "flowChartDocument"]) {
+			const shape: MorphVector = { ...preset(name), fill: 0xff0000ff }
+			const { slot, frames: all } = frames(shape, shape, at(200, 150), at(200, 150), 2)
+
+			expect([slot.w, slot.h]).toEqual([409, 309])
+			expect(all[50]?.covers.x).toBeCloseTo(-2, 3)
+			expect(all[50]?.covers.w).toBeCloseTo(204, 3)
+			expect(all[50]?.covers.h).toBeCloseTo(154, 3)
+		}
+	})
+
+	it("sizes the slot of a growing or shrinking outline by its larger end, so a large one is still redrawn", () => {
+		const card: MorphVector = { ...preset("roundRect"), fill: 0xff0000ff }
+		const small = at(200, 150)
+		const large = at(460, 500)
+
+		for (const [fromBox, toBox] of [
+			[small, large],
+			[large, small]
+		] as const) {
+			const { slot } = frames(card, card, fromBox, toBox, 4, 1)
+
+			// The larger end with its margin, and a px for rounding.
+			expect(slot.w).toBeLessThanOrEqual((large.w + 4) * 4 + 2)
+			expect(slot.h).toBeLessThanOrEqual((large.h + 4) * 4 + 2)
+		}
+	})
+
+	it("redraws an outline turning from tall to wide by the px a frame of it takes, not its height by its width", () => {
+		const bar: MorphVector = { ...preset("roundRect"), fill: 0xff0000ff, line: line({ width: 2, join: "round" }) }
+		const tall = at(250, 680)
+		const wide = at(1200, 150)
+
+		for (const [fromBox, toBox] of [
+			[tall, wide],
+			[wide, tall]
+		] as const) {
+			const { slot } = frames(bar, bar, fromBox, toBox, 3, 1)
+
+			expect(slot.w).toBeGreaterThanOrEqual(wide.w * 3)
+			expect(slot.h).toBeGreaterThanOrEqual(tall.h * 3)
+		}
+
+		// Past the limit between its ends alone.
+		expect(() => frames(bar, bar, at(100, 1400), at(1400, 100), 3, 1)).toThrow("not redrawn")
+	})
+
+	it("counts what an outline paints past its box in the device px a frame may redraw", () => {
+		const far = {
+			geometry: {
+				kind: "preset" as const,
+				program: PRESET_GEOMETRY["wedgeRectCallout"] ?? "",
+				adjust: [["adj1", 50000] as const, ["adj2", 900000] as const]
+			},
+			fill: 0xff0000ff
+		}
+		const pair = { a: [], b: [], fromBox: at(600, 300), toBox: at(600, 300), fromRank: 0, toRank: 0, fromCount: 1, toCount: 1, tie: 0 }
+
+		expect(capVectors([{ ...pair, outline: { from: far, to: far } }], 2)[0]?.vector).toBeUndefined()
+		expect(capVectors([{ ...pair, outline: { from: preset("rect"), to: preset("rect") } }], 2)[0]?.vector).toBeDefined()
+	})
+
+	it("mixes bitmaps for an outline wider than a texture may be, and still redraws the others", () => {
+		const pair = (w: number, h: number): MorphElement => ({
+			a: [],
+			b: [],
+			fromBox: at(w, h),
+			toBox: at(w, h),
+			fromRank: 0,
+			toRank: 0,
+			fromCount: 1,
+			toCount: 1,
+			tie: 0,
+			outline: { from: preset("rect"), to: preset("rect") }
+		})
+		const outlines = outlineSlots(capVectors([pair(3000, 200), pair(50, 50)], 1), 1, 2048)
+
+		expect(outlines.elements.map(element => element.vector !== undefined)).toEqual([false, true])
+		expect(outlines.size?.w).toBeLessThan(2048)
+	})
+
+	it("paints an outline as its bitmap is: even-odd fill and the line's own join, cap and miter limit", () => {
+		const shape: MorphVector = { ...custom([0, 0, 1, 0, 1, 1]), fill: 0xff0000ff, line: line({ cap: "square", miterLimit: 5 }) }
+		const log = frames(shape, shape, at(100, 100), at(100, 100), 1).frames[50]?.log ?? []
+
+		expect(log).toContainEqual(["fill", "evenodd"])
+		expect(log).toContainEqual(["lineJoin", "miter"])
+		expect(log).toContainEqual(["lineCap", "square"])
+		expect(log).toContainEqual(["miterLimit", 5])
+
+		// A side without a line fades the other's in.
+		const { line: _line, ...bare } = shape
+		const fading = frames(bare, shape, at(100, 100), at(100, 100), 1).frames[20]?.log ?? []
+
+		expect(fading).toContainEqual(["lineJoin", "miter"])
+	})
+
+	it("holds a mitred corner's tip without the whole miter limit around every line", () => {
+		// A 60° tip at the top: its miter reaches the line's width up.
+		const triangle: MorphVector = { ...custom([0.5, 0, 1, 1, 0, 1]), line: line() }
+		const tip = frames(triangle, triangle, at(100, 86.6), at(100, 86.6), 1).frames[50]?.covers
+
+		expect(tip?.y).toBeLessThanOrEqual(-19.9)
+		expect(tip?.y).toBeGreaterThan(-24)
+
+		const square: MorphVector = { ...preset("rect"), line: line() }
+		const corner = frames(square, square, at(100, 100), at(100, 100), 1).frames[50]?.covers
+
+		expect(corner?.x).toBeLessThanOrEqual(-10)
+		expect(corner?.x).toBeGreaterThan(-18)
+
+		const round: MorphVector = { ...preset("rect"), line: line({ join: "round" }) }
+
+		expect(frames(round, round, at(100, 100), at(100, 100), 1).frames[50]?.covers.x).toBe(-12)
+	})
+
+	it("mixes bitmaps where the two lines join differently", () => {
+		const mitred: MorphVector = { ...preset("rect"), line: line() }
+
+		expect(vectorPlan(mitred, { ...preset("rect"), line: line({ join: "round" }) })).toBeUndefined()
+		expect(vectorPlan(mitred, { ...preset("rect"), line: line({ cap: "round", miterLimit: 4 }) })).toBeDefined()
+		expect(vectorPlan(mitred, preset("rect"))).toBeDefined()
 	})
 
 	it("places the interpolated box: centre, size, rotation", () => {

@@ -19,9 +19,10 @@ import {
 import type { TimegraphSource, Transition } from "../../../../core/anim/model"
 import type { SlideRef } from "../../../../core/presentation/model"
 import type { LayerPlan, ShowLayer } from "../../../../dom/presentation/protocol"
+import { opacityOf } from "./compose"
 import { hasWebgl2, invert, mat3, multiply, type Affine, type GlDevice, type GlTexture } from "./device"
 import { pixels } from "./particles"
-import { drawVectorAt, vectorBox, vectorPlan, type VectorPlan } from "./vector"
+import { drawVectorAt, largestOutline, vectorBox, vectorPlan, type VectorPlan } from "./vector"
 import type { ShowTransitionContext, ShowTransitionRequest, ShowTransitionRun } from "./types"
 
 // Morph on the stage (core/anim/morph.ts matches and places): both slides' objects as their own layer bitmaps from
@@ -78,6 +79,8 @@ export interface Piece {
 	readonly h: number
 	// It draws its object's shape without text (what a redrawn outline replaces).
 	readonly drawing?: boolean
+	// A word's or character's own box, without what its effects reach.
+	readonly frame?: ShowLayer["frame"]
 }
 
 export interface MorphSide {
@@ -113,6 +116,7 @@ export interface MorphData {
 			readonly context: CanvasRenderingContext2D
 		}
 	}
+	// What a release lets go: the slides' pages, and the outline texture and canvas.
 	readonly bytes: number
 }
 
@@ -253,7 +257,8 @@ async function sideOf(
 			y: layer.y,
 			w: layer.width,
 			h: layer.height,
-			...(drawing ? { drawing } : {})
+			...(drawing ? { drawing } : {}),
+			...(layer.frame === undefined ? {} : { frame: layer.frame })
 		}
 
 		if (shape === undefined) side.statics.push(piece)
@@ -268,7 +273,7 @@ async function sideOf(
 }
 
 function sideBytes(side: MorphSide): number {
-	return side.pages.reduce((bytes, page) => bytes + page.width * page.height * 4, 0)
+	return side.pages.reduce((bytes, page) => bytes + textureBytes(page), 0)
 }
 
 // Draws the layers both slides need, before the run.
@@ -353,7 +358,8 @@ export async function prepareMorph(request: ShowTransitionRequest, device: GlDev
 
 	if (buffers === undefined) return whole
 
-	if (context === null || bound === undefined || outline === undefined) return { ...whole, gpu: { buffers, outline } }
+	if (context === null || bound === undefined || outline === undefined)
+		return { ...whole, gpu: { buffers, outline }, bytes: whole.bytes + outlineBytes({ outline }) }
 
 	canvas.width = bound.w
 	canvas.height = bound.h
@@ -368,7 +374,16 @@ export async function prepareMorph(request: ShowTransitionRequest, device: GlDev
 		{ canvas, context, texture: outline, scale, slots: slots.slots }
 	)
 
-	return { ...whole, gpu }
+	return { ...whole, gpu, bytes: whole.bytes + outlineBytes(gpu) }
+}
+
+function textureBytes(texture: GlTexture | undefined): number {
+	return texture === undefined ? 0 : texture.width * texture.height * 4
+}
+
+// The bytes of the prepared outline texture, and of the canvas of its size where one is held.
+function outlineBytes(gpu: Pick<NonNullable<MorphData["gpu"]>, "outline" | "outlines"> | undefined): number {
+	return (gpu?.outlines === undefined ? 1 : 2) * textureBytes(gpu?.outline)
 }
 
 // The most instances a frame of a run between these sides writes: each piece at most twice (a redrawn shape's also
@@ -406,6 +421,7 @@ export function releaseMorph(device: GlDevice, data: MorphData): void {
 
 // Per object of a side, whether it shows on the stage box (the outgoing slide's end state, the incoming one's first
 // state); undefined when an object shows only in part (a paragraph or word build half done), which morph cannot draw.
+// One whose bitmaps are all transparent (a medium that hides while it does not play) does not show.
 export function shownObjects(box: HTMLElement, side: Pick<MorphSide, "source" | "shapes">): boolean[] | undefined {
 	const layers = side.source.layers
 	const shown = side.shapes.map(() => true)
@@ -421,10 +437,20 @@ export function shownObjects(box: HTMLElement, side: Pick<MorphSide, "source" | 
 		return true
 	}
 
-	// Each layer's element, the first in document order, from one walk of the box.
+	// Each layer's element, the first in document order, and per object whether a bitmap of its own shows, from one walk
+	// of the box.
 	const elements = new Map<string, Element>()
+	const bitmaps = new Map<number, boolean>()
 
-	for (const element of box.querySelectorAll("[data-fo-show-layer]")) {
+	for (const element of box.querySelectorAll("[data-fo-show-layer], canvas.fo-show-bitmap[data-fo-show-shape]")) {
+		if (element instanceof HTMLCanvasElement) {
+			const shape = index.get(Number(element.dataset["foShowShape"]))
+
+			if (shape !== undefined) bitmaps.set(shape, bitmaps.get(shape) === true || !(opacityOf(element) <= 0))
+
+			continue
+		}
+
 		const key = element.getAttribute("data-fo-show-layer") ?? ""
 
 		if (!elements.has(key)) elements.set(key, element)
@@ -447,6 +473,8 @@ export function shownObjects(box: HTMLElement, side: Pick<MorphSide, "source" | 
 		if ((whole.get(shape) ?? true) && seen.some(part => !part)) return undefined
 	}
 
+	for (const [shape, seen] of bitmaps) if (!seen) shown[shape] = false
+
 	return shown
 }
 
@@ -465,7 +493,13 @@ export interface MorphElement {
 	// Order among elements of equal rank (a word above its object).
 	readonly tie: number
 	// Plain shapes whose outline is redrawn between the ends.
-	readonly vector?: { readonly plan: VectorPlan; readonly from: MorphVector; readonly to: MorphVector }
+	readonly vector?: {
+		readonly plan: VectorPlan
+		readonly from: MorphVector
+		readonly to: MorphVector
+		// The most it paints at any point between the ends (slide px).
+		readonly most: { readonly w: number; readonly h: number }
+	}
 	// Plain shapes on both ends whose outline capVectors may choose to redraw.
 	readonly outline?: { readonly from: MorphVector; readonly to: MorphVector }
 }
@@ -474,8 +508,11 @@ function boxOf(shape: MorphShape): MorphBox {
 	return { x: shape.x, y: shape.y, w: shape.w, h: shape.h, rot: shape.rot, flipH: shape.flipH, flipV: shape.flipV }
 }
 
-function pieceBox(piece: Piece): MorphBox {
-	return { x: piece.x, y: piece.y, w: piece.w, h: piece.h, rot: 0, flipH: false, flipV: false }
+// The box a word or character moves by: its frame, so effects that reach further on one slide do not stretch it.
+function pieceBox({ x, y, w, h, frame }: Piece): MorphBox {
+	const { x: left, y: top, width, height } = frame ?? { x, y, width: w, height: h }
+
+	return { x: left, y: top, w: width, h: height, rot: 0, flipH: false, flipV: false }
 }
 
 // The elements a run draws: matched objects, the others, then the words or characters of the objects on stage.
@@ -574,19 +611,23 @@ export function startMorph(context: ShowTransitionContext, device: GlDevice, dat
 	if (shownFrom === undefined || shownTo === undefined) return undefined
 
 	const area = context.slide.w * context.slide.h
-	let scale = Math.min(context.pixelRatio, device.maxSide / Math.max(context.slide.w, context.slide.h, 1))
+	const whole = data.whole !== undefined && shownFrom.every(Boolean) && shownTo.every(Boolean) ? data.whole : undefined
+	const ready = whole === undefined ? undefined : data.gpu?.outlines
+	// The prepared outlines count in what the show holds (what is let go first), not against the resolution a run draws
+	// at: their bytes are added back to the budget.
+	const scale = Math.min(
+		context.pixelRatio,
+		device.maxSide / Math.max(context.slide.w, context.slide.h, 1),
+		Math.sqrt((context.budgetBytes + outlineBytes(data.gpu)) / (area * BUFFER_BYTES_PER_PX))
+	)
 
-	if (area * scale * scale * BUFFER_BYTES_PER_PX > context.budgetBytes)
-		scale = Math.sqrt(context.budgetBytes / (area * BUFFER_BYTES_PER_PX))
 	if (!(scale >= context.pixelRatio * MIN_RESOLUTION)) return undefined
 
-	const whole = data.whole !== undefined && shownFrom.every(Boolean) && shownTo.every(Boolean) ? data.whole : undefined
 	const width = Math.max(1, pixels(context.slide.w * scale))
 	const height = Math.max(1, pixels(context.slide.h * scale))
 	const vectorScale = width / context.slide.w
-	const ready = data.gpu?.outlines
-	// The prepared outlines when every object is on stage and their slots hold this run's pixel ratio.
-	const reuse = whole !== undefined && ready !== undefined && vectorScale <= ready.scale && vectorScale >= ready.scale * 0.9
+	// The prepared outlines are drawn on when every object is on stage and their slots hold this run's pixel ratio.
+	const reuse = ready !== undefined && vectorScale <= ready.scale && vectorScale >= ready.scale * 0.9
 	const outlines = reuse
 		? ready.slots
 		: outlineSlots(capVectors(whole ?? morphElements(data, shownFrom, shownTo), scale), vectorScale, device.maxSide)
@@ -601,11 +642,11 @@ export function startMorph(context: ShowTransitionContext, device: GlDevice, dat
 			: device.target(vectorSize.w, vectorSize.h)
 	const texture = vectorSize === undefined ? undefined : (own ?? held)
 	const ownCanvas = reuse ? undefined : context.document.createElement("canvas")
-	const vectorCanvas = ready !== undefined && reuse ? ready.canvas : ownCanvas
+	const vectorCanvas = reuse ? ready.canvas : ownCanvas
 	const vectorContext =
 		texture === undefined || vectorSize === undefined || vectorCanvas === undefined
 			? null
-			: reuse && ready !== undefined
+			: reuse
 				? ready.context
 				: vectorCanvas.getContext("2d")
 
@@ -621,7 +662,7 @@ export function startMorph(context: ShowTransitionContext, device: GlDevice, dat
 					canvas: vectorCanvas,
 					context: vectorContext,
 					texture,
-					scale: reuse && ready !== undefined ? ready.scale : vectorScale,
+					scale: reuse ? ready.scale : vectorScale,
 					slots: outlines.slots
 				}
 	const made = data.gpu === undefined ? morphBuffers(device, instanceCapacity(data)) : undefined
@@ -679,34 +720,42 @@ export function capVectors(elements: readonly MorphElement[], scale: number): Mo
 	const order = elements
 		.flatMap((element, k) => (element.outline === undefined ? [] : [{ k, size: area(element) }]))
 		.sort((x, y) => y.size - x.size || x.k - y.k)
-	const plans = new Map<number, VectorPlan>()
+	const vectors = new Map<number, NonNullable<MorphElement["vector"]>>()
 	let total = 0
 
 	for (const { k, size } of order) {
-		const outline = elements[k]?.outline
+		const element = elements[k]
+		const outline = element?.outline
 
-		if (plans.size >= VECTOR_FRAME_SHAPES) break
-		if (outline === undefined || total + size > VECTOR_FRAME_PX) continue
+		if (vectors.size >= VECTOR_FRAME_SHAPES) break
+		if (element === undefined || outline === undefined || total + size > VECTOR_FRAME_PX) continue
 
-		const plan = vectorPlan(outline.from, outline.to)
+		const { from, to } = outline
+		const plan = vectorPlan(from, to)
 
 		if (plan === undefined) continue
 
-		total += size
-		plans.set(k, plan)
+		// What it paints past its box counts too.
+		const most = largestOutline(plan, from, to, element.fromBox, element.toBox)
+		const drawn = most.area * scale * scale
+
+		if (!(total + drawn <= VECTOR_FRAME_PX)) continue
+
+		total += drawn
+		vectors.set(k, { plan, from, to, most })
 	}
 
 	return elements.map((element, k) => {
-		const { outline, ...rest } = element
-		const plan = plans.get(k)
+		const { outline: _outline, ...rest } = element
+		const vector = vectors.get(k)
 
-		return plan === undefined || outline === undefined ? rest : { ...rest, vector: { plan, from: outline.from, to: outline.to } }
+		return vector === undefined ? rest : { ...rest, vector }
 	})
 }
 
-// Where each redrawn outline of a run is drawn in the outline canvas: its largest canvas (its box at the larger
-// end, with the margin for the wider line; vector.ts drawVectorAt) packed into one page of at most `side` px. Outlines
-// that do not fit the page mix their bitmaps instead.
+// Where each redrawn outline of a run is drawn in the outline canvas: the most it paints at any point (vector.ts
+// largestOutline), packed into one page of at most `side` px. Outlines that do not fit the page mix their bitmaps
+// instead.
 export interface OutlineSlots {
 	readonly elements: MorphElement[]
 	readonly slots: ReadonlyMap<MorphElement, { readonly x: number; readonly y: number; readonly w: number; readonly h: number }>
@@ -715,16 +764,11 @@ export interface OutlineSlots {
 
 export function outlineSlots(elements: readonly MorphElement[], scale: number, side: number): OutlineSlots {
 	const sizes = elements.map(element => {
-		const vector = element.vector
+		const most = element.vector?.most
+		const w = most === undefined ? 0 : Math.ceil(most.w * scale) + 1
+		const h = most === undefined ? 0 : Math.ceil(most.h * scale) + 1
 
-		if (vector === undefined) return { w: 0, h: 0 }
-
-		const margin = Math.max(vector.from.line?.width ?? 0, vector.to.line?.width ?? 0) / 2 + 2
-
-		return {
-			w: Math.ceil((Math.max(element.fromBox.w, element.toBox.w) + 2 * margin) * scale) + 1,
-			h: Math.ceil((Math.max(element.fromBox.h, element.toBox.h) + 2 * margin) * scale) + 1
-		}
+		return w <= side && h <= side ? { w, h } : { w: 0, h: 0 }
 	})
 	const packed = packAtlas(sizes, Math.min(side, ATLAS_PAGE_PX * 2))
 	const slots = new Map<MorphElement, { x: number; y: number; w: number; h: number }>()
@@ -987,17 +1031,10 @@ export function drawMorph(
 			outline !== undefined ? pieces.filter(piece => piece.drawing !== true) : pieces
 		const pa = own(element.a)
 		const pb = own(element.b)
-		const [a] = pa
-		const [b] = pb
 
-		if (pa.length === 1 && pb.length === 1) {
-			draw(a, placeA, 1 - t, b, placeB, t)
-
-			continue
-		}
-
-		for (const piece of pa) draw(piece, placeA, 1 - t, undefined, identity, 0)
-		for (const piece of pb) draw(undefined, identity, 0, piece, placeB, t)
+		// Each side's body (its drawing, or the whole object where it is not split) as one quad, then their texts: two
+		// quads faded one over the other let what is behind an opaque shape through. A piece without a counterpart fades.
+		for (let k = 0; k < Math.max(pa.length, pb.length); k++) draw(pa[k], placeA, 1 - t, pb[k], placeB, t)
 	}
 
 	if (outlines > 0 && vectors !== undefined)

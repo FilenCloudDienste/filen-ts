@@ -21,8 +21,8 @@ import {
 import { deckWebglTransitions, morphShapes, morphVector, TransitionKindScanner } from "../core/anim/morphShapes"
 import type { PptxParts } from "../core/pptx/package"
 import { PRESET_GEOMETRY } from "../core/drawingml/geometry/presets.generated"
-import { DrawingList, ItemKind } from "../core/drawingml/displayList"
-import { drawingDataOf } from "../core/drawingml/data"
+import { DrawingList, ItemInt, ItemKind } from "../core/drawingml/displayList"
+import { drawingDataOf, type DrawingData } from "../core/drawingml/data"
 import type { SlideLayer, SlideRender } from "../core/presentation/output"
 import { slideRef, type ShapeNode } from "../core/presentation/model"
 import { budget, cpuMs } from "./timing"
@@ -531,8 +531,38 @@ describe("morph outlines", () => {
 		expect(vector).toEqual({
 			geometry: { kind: "preset", program: PRESET_GEOMETRY["roundRect"], adjust: [["adj", 30000]] },
 			fill: 0xff0000ff,
-			line: { color: 0x000000ff, width: 2 }
+			line: { color: 0x000000ff, width: 2, join: "miter", cap: "flat", miterLimit: 8 }
 		})
+	})
+
+	it("leaves a line drawn inside its shape, or lines that join differently, to the bitmap", () => {
+		const paints: DrawingData["paints"] = [
+			{ kind: "solid", color: 1 },
+			{ kind: "solid", color: 2 }
+		]
+		const twice = (strokes: DrawingData["strokes"]): SlideLayer => {
+			const layer = plain(paints, 0, 0, strokes)
+			const { itemInts, itemFloats } = layer.drawing
+			const second = Int32Array.from(itemInts)
+
+			second[ItemInt.STROKE] = strokes.length - 1
+
+			return {
+				...layer,
+				drawing: {
+					...layer.drawing,
+					itemCount: 2,
+					itemInts: Int32Array.from([...itemInts, ...second]),
+					itemFloats: Float32Array.from([...itemFloats, ...itemFloats])
+				}
+			}
+		}
+
+		expect(morphVector({ ...node }, twice([line]), undefined)).toBeDefined()
+		expect(morphVector({ ...node }, twice([line, { ...line, join: "round" }]), undefined)).toBeUndefined()
+		expect(morphVector({ ...node }, twice([line, { ...line, cap: "square" }]), undefined)).toBeUndefined()
+		expect(morphVector({ ...node }, twice([line, { ...line, miterLimit: 2 }]), undefined)).toBeUndefined()
+		expect(morphVector({ ...node }, plain(paints, 0, 0, [{ ...line, inset: true }]), undefined)).toBeUndefined()
 	})
 
 	it("keeps the drawn paths, in fractions of the box, when the model has no geometry of its own", () => {

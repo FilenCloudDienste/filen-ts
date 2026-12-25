@@ -1,4 +1,4 @@
-import type { Rgba } from "../drawingml/displayList"
+import type { Rgba, Stroke } from "../drawingml/displayList"
 import type { Transition } from "./model"
 import { paragraphElements } from "./runs"
 
@@ -57,8 +57,12 @@ export interface MorphPath {
 export interface MorphVector {
 	readonly geometry: MorphGeometry
 	readonly fill?: Rgba
-	// Its line: colour and width (px).
-	readonly line?: { readonly color: Rgba; readonly width: number }
+	readonly line?: MorphLine
+}
+
+// A plain shape's line: its colour, width (px) and how its corners and ends are drawn.
+export interface MorphLine extends Pick<Stroke, "width" | "join" | "cap" | "miterLimit"> {
+	readonly color: Rgba
 }
 
 export type MorphOption = "byObject" | "byWord" | "byChar"
