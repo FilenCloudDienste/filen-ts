@@ -21,6 +21,15 @@ import { MAX_SPAN_DEPTH, spaceCount } from "./text"
 export const ANNOTATION = "officeooo:annotation"
 const ANNOTATIONS: ReadonlySet<string> = new Set([ANNOTATION, "office:annotation"])
 
+// What an annotation says of its author and date beside dc:creator and dc:date: the initials as ODF 1.3 names them and
+// as LibreOffice writes them before it.
+const AUTHOR_NOTES: ReadonlySet<string> = new Set([
+	"meta:creator-initials",
+	"loext:sender-initials",
+	"text:sender-initials",
+	"meta:date-string"
+])
+
 const EMU_PER_POINT = 12_700
 
 let issued = 0
@@ -142,7 +151,7 @@ export function readAnnotations(fragment: Fragment, page: number, room = MAX_SLI
 				if (!line.plain) plain = false
 
 				add(line.text)
-			} else if (name !== "meta:creator-initials" && name !== "meta:date-string") {
+			} else if (!AUTHOR_NOTES.has(name)) {
 				plain = false
 
 				if (name === "text:list") add(document.textContent(part))

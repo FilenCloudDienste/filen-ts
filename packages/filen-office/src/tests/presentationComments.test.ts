@@ -3,6 +3,8 @@ import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import type { CommentOp } from "../core/presentation/edit/ops"
 import type { SlideRef } from "../core/presentation/model"
+import { blankOdp } from "../core/templates/odp"
+import { assertWellFormed, parseXml } from "../core/xml/index"
 import { review } from "../dom/presentation/engine/review"
 import { CORPUS_DIR } from "./corpusDir"
 import { odpBytes, page } from "./odpFixtures"
@@ -129,6 +131,35 @@ async function sameParts(a: Uint8Array, b: Uint8Array | undefined): Promise<void
 	expect([...after.keys()].sort()).toEqual([...before.keys()].sort())
 
 	for (const [name, data] of before) expect(text(after.get(name)), name).toBe(text(data))
+}
+
+// An ODP deck reopened, the text of its first comment edited, saved: the annotation as written, content.xml being
+// well-formed, and the comments a reopen reads.
+async function odpCommentEdited(
+	source: Uint8Array,
+	edited: string
+): Promise<{ readonly annotation: string; readonly comments: readonly { readonly author: string; readonly text: string }[] }> {
+	const s = await driveSession(source, "odp")
+	const slide = s.session.deck.slides[0] as SlideRef
+	const [comment] = (await review(s.context, slide)).comments
+
+	expect(comment?.editable).toBe(true)
+	expect(await s.command({ family: "comment", kind: "edit", slide, id: comment?.id ?? "", text: edited })).toMatchObject({ ok: true })
+
+	const { result, bytes } = await s.save()
+
+	expect(result.kind).toBe("written")
+
+	const content = (await entriesOf(bytes ?? new Uint8Array())).get("content.xml") ?? new Uint8Array()
+
+	assertWellFormed(parseXml(content))
+
+	const back = await driveSession(bytes ?? new Uint8Array(), "odp")
+
+	return {
+		annotation: /<officeooo:annotation[ >].*?<\/officeooo:annotation>/su.exec(text(content))?.[0] ?? "",
+		comments: (await review(back.context, back.session.deck.slides[0] as SlideRef)).comments
+	}
 }
 
 describe("presentation comments", () => {
@@ -486,6 +517,46 @@ describe("presentation comments", () => {
 		expect(text((await entriesOf(undone.bytes ?? new Uint8Array())).get("content.xml"))).toBe(
 			text((await entriesOf(original)).get("content.xml"))
 		)
+	})
+
+	it("an ODP comment added to a new deck is edited after a reopen: its own declarations are written once", async () => {
+		const s = await driveSession(await blankOdp({ locale: "en" }), "odp")
+
+		expect((await s.command(add(s.session.deck.slides[0] as SlideRef, "odf:new", "First"))).ok).toBe(true)
+
+		const added = (await s.save()).bytes ?? new Uint8Array()
+
+		// The new deck's root binds neither prefix, so the annotation does.
+		expect(text((await entriesOf(added)).get("content.xml"))).toMatch(/<officeooo:annotation xmlns:officeooo="[^"]+" xmlns:dc="[^"]+"/u)
+
+		const { annotation, comments } = await odpCommentEdited(added, "Second")
+
+		expect((annotation.match(/xmlns:[\w-]+/gu) ?? []).sort()).toEqual(["xmlns:dc", "xmlns:officeooo"])
+		expect(comments.map(comment => [comment.author, comment.text])).toEqual([["Cy Doe", "Second"]])
+	})
+
+	it("edits an ODP comment that declares only the prefix its page lacks", async () => {
+		const start = '<officeooo:annotation xmlns:dc="http://purl.org/dc/elements/1.1/" svg:x="20cm" svg:y="5cm">'
+		const { annotation, comments } = await odpCommentEdited(
+			odpBytes({ body: page(`${start}<dc:creator>Dee Fox</dc:creator><text:p>Old note</text:p></officeooo:annotation>`) }),
+			"New note"
+		)
+
+		expect(annotation).toBe(`${start}<dc:creator>Dee Fox</dc:creator><text:p>New note</text:p></officeooo:annotation>`)
+		expect(comments.map(comment => [comment.author, comment.text])).toEqual([["Dee Fox", "New note"]])
+	})
+
+	it.each(["loext", "text", "meta"])("an ODP comment with %s: initials is edited as text and keeps them", async prefix => {
+		const initials = prefix === "meta" ? "meta:creator-initials" : `${prefix}:sender-initials`
+		const head =
+			'<officeooo:annotation xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" svg:x="20cm" svg:y="5cm">' +
+			`<dc:creator>Ann Lee</dc:creator><${initials}>AL</${initials}><dc:date>2021-05-01T12:00:00</dc:date>`
+		const { annotation } = await odpCommentEdited(
+			odpBytes({ body: page(`${head}<text:p>Old note</text:p></officeooo:annotation>`) }),
+			"New note"
+		)
+
+		expect(annotation).toBe(`${head}<text:p>New note</text:p></officeooo:annotation>`)
 	})
 
 	const TIKA = join(CORPUS_DIR, "pptx", "tika__testComment.pptx")

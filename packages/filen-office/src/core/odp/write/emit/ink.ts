@@ -13,7 +13,19 @@ import { escapeAttribute } from "../../../xml/index"
 import { odpTargetId, odpTargetIds } from "../../../anim/odf"
 import type { OdpEmitContext, OdpEmitFamily } from "../emit"
 import { attributeMarkup, effectChanges, fillChanges, lineChanges, styleChanges, type StyleChanges } from "../styles"
-import { IDENTITY, boxMarkup, compose, emitOdpShape, groupAffine, newElementCommon, placed, type Affine } from "./shape"
+import {
+	IDENTITY,
+	boxMarkup,
+	compose,
+	emitOdpShape,
+	fillsOpenStroke,
+	groupAffine,
+	hasOpenFigure,
+	newElementCommon,
+	placed,
+	setDecorative,
+	type Affine
+} from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 
 // The ink family's ODF markup (ODF 1.3 Part 3 §10.3.7 draw:path): a freeform a session made, kept ink's strokes
@@ -40,19 +52,6 @@ function ancestry(shapes: readonly ShapeNode[], id: number, into: ShapeNode[]): 
 	}
 
 	return undefined
-}
-
-// Whether a path holds a figure without a close.
-export function hasOpenFigure(path: CustomPath): boolean {
-	let open = false
-
-	for (const command of path.commands) {
-		if (command === PATH_MOVE && open) return true
-
-		open = command !== PATH_MOVE && command !== PATH_CLOSE
-	}
-
-	return open
 }
 
 function mappingOf(shapes: readonly ShapeNode[], shape: ShapeNode): Affine | Refused {
@@ -114,6 +113,9 @@ function pathData(path: CustomPath, w: number, h: number): string | Refused {
 // The graphic style of the freeform's fill, line and shadow (only what it sets; the rest inherits the default).
 function styleOf(shape: ShapeNode, context: OdpEmitContext): string | Refused {
 	const changes: StyleChanges = styleChanges()
+
+	setDecorative(changes, shape)
+
 	const props = shape.props
 	const failed =
 		(props?.fill === undefined ? undefined : fillChanges(changes, props.fill)) ??
@@ -180,8 +182,9 @@ function pathElement(
 
 	if (isRefused(style)) return style
 
-	// A shape the slide's timing animates is named by its target id (core/anim/odf.ts odpTargetId).
-	const common = newElementCommon(shape, context.styles, timing.has(shape.id) ? odpTargetId(shape) : undefined)
+	// A shape the slide's timing animates is named by the id its effects target (the save's, unique in the document).
+	const target = timing.has(shape.id) ? (context.targetIds?.get(shape.id) ?? odpTargetId(shape)) : undefined
+	const common = newElementCommon(shape, context.styles, target)
 
 	if (isRefused(common.listeners)) return common.listeners
 
@@ -202,6 +205,13 @@ export const emitOdpInk: OdpEmitFamily = {
 		// A freeform the source holds, or a shape that is not one: patched or written by the shape family.
 		if (shape.src !== undefined || shape.kind !== "sp" || shape.props?.geometry?.kind !== "custom")
 			return emitOdpShape.emit(request, context)
+
+		if (fillsOpenStroke(shape) && shape.xfrm !== undefined) {
+			const m = mappingOf(request.slide.shapes, shape)
+			const { ink: _ink, ...plain } = shape
+
+			return isRefused(m) ? m : emitOdpShape.emit({ ...request, shape: { ...plain, xfrm: placed(shape.xfrm, m) } }, context)
+		}
 
 		return pathElement(shape, request.slide.shapes, context, odpTargetIds(request.slide.timing))
 	}

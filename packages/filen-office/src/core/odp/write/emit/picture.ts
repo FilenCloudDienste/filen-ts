@@ -19,7 +19,7 @@ import type { OdpPackageView } from "../../read/document"
 import type { Fragment } from "../../read/context"
 import type { OdpEmitContext, OdpEmitFamily, OdpStylesApi } from "../emit"
 import { OdpStyles, declared, hexColor, percent, pt, setProperty, styleChanges, type StyleChanges } from "../styles"
-import { IDENTITY, OdpShapeWriter, boxMarkup, canonicalBox, familyFragment, newElementCommon, pictureMirror } from "./shape"
+import { IDENTITY, OdpShapeWriter, boxMarkup, canonicalBox, familyFragment, newElementCommon, pictureMirror, setDecorative } from "./shape"
 import { isRefused } from "../../../presentation/refusal"
 import { sameBytes } from "../../../docx/write/bytes"
 
@@ -132,16 +132,23 @@ function entryPath(part: string): string {
 }
 
 // Before a crop of a source picture applies: its image's own size from the entry's header, which the crop's fo:clip
-// is written in (the engine awaits this; apply refuses the crop when the size stays unknown).
-export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackageView, slicing?: Slicing): Promise<void> {
+// is written in (the engine awaits this; apply refuses the crop when the size stays unknown). `known`: the size a page
+// read a picture with, which the removal of a crop the file has needs too.
+export async function prepareOdpPictureOp(
+	deck: Deck,
+	op: DeckOp,
+	opc: OdpPackageView,
+	slicing?: Slicing,
+	known?: (part: string) => PictureSize | undefined
+): Promise<void> {
 	// A crop with its box (Fill, an aspect ratio, a crop handle) comes as one step.
 	if (op.family === "batch") {
-		for (const each of op.ops) await prepareOdpPictureOp(deck, each, opc, slicing)
+		for (const each of op.ops) await prepareOdpPictureOp(deck, each, opc, slicing, known)
 
 		return
 	}
 
-	if (op.family !== "picture" || op.kind !== "crop" || op.crop === undefined) return
+	if (op.family !== "picture" || op.kind !== "crop") return
 
 	const node = deck.nodes.get(op.target.slide)
 	const shape = node === undefined ? undefined : findShape(node.shapes, op.target.id)?.shape
@@ -149,12 +156,16 @@ export async function prepareOdpPictureOp(deck: Deck, op: DeckOp, opc: OdpPackag
 
 	if (fill?.part === undefined || fill.inserted !== undefined || sourcePictureSize(deck, fill.part) !== undefined) return
 
-	const name = entryPath(fill.part)
-	const entry = opc.entry(name)
+	let size = known?.(fill.part)
 
-	if (entry === undefined || entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES) return
+	if (size === undefined) {
+		const name = entryPath(fill.part)
+		const entry = op.crop === undefined ? undefined : opc.entry(name)
 
-	const size = pictureSize(await opc.read(name, slicing))
+		if (entry === undefined || entry.uncompressedSize > MAX_SIZED_PICTURE_BYTES) return
+
+		size = pictureSize(await opc.read(name, slicing))
+	}
 
 	if (size !== undefined && size.width > 0 && size.height > 0) noteSourcePictureSize(deck, fill.part, size)
 }
@@ -244,6 +255,8 @@ function newPicture(context: OdpEmitContext, styles: OdpStyles, shape: ShapeNode
 
 	if (mirror !== undefined) setProperty(changes, "graphic", "style:mirror", mirror)
 
+	setDecorative(changes, shape)
+
 	const style = styles.derived("graphic", undefined, changes)
 	const common = newElementCommon(shape, styles)
 
@@ -294,15 +307,18 @@ export const emitOdpPicture: OdpEmitFamily = {
 
 		if (isRefused(changes)) return changes
 
-		// The crop and adjustments go into the style the shape writer derives for the frame (with its mirror).
-		const pieces = writer.element(shape, IDENTITY, { xfrm: true, alt: true, name: true, hidden: true, actions: true }, true, changes)
+		// The crop and adjustments go into the style the shape writer derives for the frame (with its mirror, border and
+		// shadow).
+		const aspects = { xfrm: true, alt: true, name: true, hidden: true, actions: true, ...context.look }
+		const pieces = writer.element(shape, IDENTITY, aspects, true, changes)
 
 		if (isRefused(pieces)) return pieces
 
 		const out: EmitPiece[] = []
 
 		// Spans of the source frame are written as their text: the shape writer nests this markup in the frame it
-		// patches, which takes markup only (a picture frame's children are small).
+		// patches, which takes markup only (a picture frame's children are small). An inserted image takes the place of
+		// every image the frame offers (LibreOffice writes an SVG with a PNG beside it, and shows the one it ranks best).
 		for (const piece of pieces) {
 			if (typeof piece === "object" && !(piece instanceof Uint8Array) && piece.hole === source.image) {
 				out.push(
@@ -311,6 +327,8 @@ export const emitOdpPicture: OdpEmitFamily = {
 						: decodeUtf8(fragment.document.raw(source.image))
 				)
 			} else if (typeof piece === "object" && !(piece instanceof Uint8Array)) {
+				if (image.inserted && fragment.name(piece.hole) === "draw:image") continue
+
 				out.push(decodeUtf8(fragment.document.raw(piece.hole)))
 			} else if (piece instanceof Uint8Array) {
 				out.push(decodeUtf8(piece))

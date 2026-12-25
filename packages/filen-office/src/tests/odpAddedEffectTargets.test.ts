@@ -3,11 +3,13 @@ import { join } from "node:path"
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { effectPreset } from "../core/anim/presets/effects/index"
+import { ungroupOps } from "../core/presentation/edit/commands/group"
 import { insertPictureOp, insertTableOp } from "../core/presentation/edit/commands/insert"
 import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
 import type { SlideRef } from "../core/presentation/model"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { CORPUS_DIR } from "./corpusDir"
+import { odpBytes, page } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
 import { image } from "./presentationObjectsFixtures"
 
@@ -159,4 +161,92 @@ describe("an effect added to an ODP deck in the session", () => {
 				expect((result.targets as { rows: unknown[] }).rows).toContain((result.targets as { shape: number }).shape)
 			}
 		)
+
+	// One pen stroke kept on every slide, ungrouped and faded in, then saved and reopened.
+	async function inkFaded(
+		body: string
+	): Promise<{ readonly saved: string; readonly reopened: readonly (readonly [unknown, unknown])[] }> {
+		const d = await driveSession(odpBytes({ body }), "odp")
+
+		await odpParts(d.session.deck)?.parseAll()
+
+		const deck = d.session.deck
+		const names: (string | undefined)[] = []
+
+		for (const slide of deck.slides) {
+			const strokes = [
+				{
+					points: new Float64Array([1_000_000, 5_000_000, 2_000_000, 5_500_000, 3_000_000, 5_000_000]),
+					width: 12_700,
+					color: { kind: "srgb", rgb: "FF0000" } as const,
+					highlighter: false
+				}
+			]
+
+			expect((await d.command({ family: "ink", kind: "add", slide, strokes, name: "Ink" })).ok).toBe(true)
+
+			const group = deck.nodes.get(slide)?.shapes.at(-1)
+
+			for (const op of ungroupOps(slide, [{ id: group?.id as number, role: "group" }])) expect((await d.command(op)).ok).toBe(true)
+
+			const stroke = deck.nodes.get(slide)?.shapes.at(-1)
+
+			expect(stroke).toMatchObject({ kind: "sp", ink: true })
+			names.push(stroke?.name)
+
+			const op = addEffectsOp(slide, [], [{ id: stroke?.id as number }], {
+				preset: effectPreset("entr", 10) as never,
+				aspect: 16 / 9
+			})
+
+			expect((await d.command(op as never)).ok).toBe(true)
+		}
+
+		const out = await d.save()
+
+		expect(out.result).toEqual(expect.objectContaining({ kind: "written" }))
+
+		const again = await driveSession(out.bytes as Uint8Array, "odp")
+
+		await odpParts(again.session.deck)?.parseAll()
+
+		return {
+			saved: content(out.bytes as Uint8Array),
+			reopened: again.session.deck.slides.map((ref, k) => {
+				const node = again.session.deck.nodes.get(ref)
+				const rows = slideEffects(node?.timing)
+
+				return [
+					rows.kind === "effects" ? rows.rows.map(row => row.shape) : rows.kind,
+					node?.shapes.filter(shape => shape.name === names[k]).map(shape => shape.id)
+				]
+			})
+		}
+	}
+
+	const frame = (attributes = ""): string =>
+		`<draw:frame${attributes} svg:x="2cm" svg:y="1cm" svg:width="4cm" svg:height="3cm"><draw:text-box><text:p>Hi</text:p></draw:text-box></draw:frame>`
+
+	for (const [title, body] of [
+		["one stroke of the same shape id on each of two slides", page(frame()) + page(frame())],
+		[
+			"a stroke whose id the file already uses",
+			page(Array.from({ length: 12 }, (_, k) => frame(` xml:id="id${String(k + 10)}" draw:id="id${String(k + 10)}"`)).join(""))
+		]
+	] as const)
+		it(`on ${title}: the ids are unique, the targets exist and each effect reopens on its stroke`, async () => {
+			const { saved, reopened } = await inkFaded(body)
+			const defined = elementIds(saved)
+			const targets = [...saved.matchAll(/smil:targetElement="([^"]*)"/gu)].map(match => match[1] ?? "")
+
+			expect(new Set(defined).size).toBe(defined.length)
+			// The id made from the shape's own was taken: the save gave it another.
+			expect(targets.some(target => /^id\d+_2$/u.test(target))).toBe(true)
+			expect(targets.filter(target => !defined.includes(target))).toEqual([])
+
+			for (const [rows, strokes] of reopened) {
+				expect(strokes).toHaveLength(1)
+				expect(rows).toEqual(strokes)
+			}
+		})
 })

@@ -30,7 +30,8 @@ function cm(emu: number): string {
 	return `${String(Math.round((emu / EMU_PER_CM) * 1000) / 1000)}cm`
 }
 
-function bindings(scope: ReadonlyMap<string, string>): string {
+// The declarations the markup needs beyond `scope`, never of a prefix the start tag declares itself (`own`).
+function bindings(scope: ReadonlyMap<string, string>, own?: ReadonlySet<string>): string {
 	let out = ""
 
 	for (const [prefix, uri] of [
@@ -39,11 +40,14 @@ function bindings(scope: ReadonlyMap<string, string>): string {
 		["text", OdfNs.text],
 		["svg", OdfNs.svg]
 	] as const) {
-		if (scope.get(prefix) !== uri) out += ` xmlns:${prefix}="${uri}"`
+		if (scope.get(prefix) !== uri && own?.has(`xmlns:${prefix}`) !== true) out += ` xmlns:${prefix}="${uri}"`
 	}
 
 	return out
 }
+
+// What a changed annotation keeps beside its text, by local name.
+const AUTHOR_LINES: ReadonlySet<string> = new Set(["creator", "date", "creator-initials", "sender-initials", "date-string"])
 
 // An annotation the session made or changed.
 function annotationMarkup(entry: CommentEntry, held: SlideComments, scope: ReadonlyMap<string, string>): string {
@@ -51,17 +55,20 @@ function annotationMarkup(entry: CommentEntry, held: SlideComments, scope: Reado
 
 	if (entry.source !== undefined) {
 		const { document, node } = parseInScope(entry.source, held.scope)
+		const names = new Set<string>()
 		let head = `<${document.name(node)}`
 
-		for (const attribute of document.attributes(node)) head += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
+		for (const attribute of document.attributes(node)) {
+			names.add(attribute.name)
+			head += ` ${attribute.name}="${escapeAttribute(attribute.value)}"`
+		}
 
-		let out = `${head}${bindings(scope)}>`
+		let out = `${head}${bindings(scope, names)}>`
 
 		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
 			const local = document.localName(child)
 
-			if (local === "creator" || local === "date" || local === "creator-initials" || local === "date-string")
-				out += decodeUtf8(document.raw(child))
+			if (AUTHOR_LINES.has(local)) out += decodeUtf8(document.raw(child))
 		}
 
 		return `${out}${text}</${document.name(node)}>`
