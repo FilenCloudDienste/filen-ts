@@ -224,6 +224,23 @@ describe("field codes and pictures", () => {
 		).toEqual(["4-one", "4-One", "4-I"])
 	})
 
+	it("draws a page field's \\# picture with the document's decimal symbol, as an update writes it", async () => {
+		for (const [symbol, picture] of [
+			[",", "#.##0"],
+			[".", "#,##0"]
+		] as const) {
+			const { editor } = await open({
+				body: `<w:p>${complex(` PAGE \\# "${picture}" `, "?")}</w:p><w:sectPr><w:pgNumType w:start="1234"/></w:sectPr>`,
+				settings: `<w:decimalSymbol w:val="${symbol}"/>`
+			})
+			const number = symbol === "," ? "1.234" : "1,234"
+
+			expect(pageLines(editor.layout, 0).map(line => line.text)).toEqual([number])
+			expect(await editor.execute({ type: "field.update" })).toBe(true)
+			expect(editor.session.state.doc.firstChild?.firstChild?.attrs["result"]).toBe(number)
+		}
+	})
+
 	it("formats dates with \\@ pictures (§17.16.4.1)", () => {
 		const date = new Date(2026, 9, 2, 14, 5, 9)
 
@@ -1424,8 +1441,8 @@ describe("bookmarks", () => {
 
 		expect(answers).toEqual([
 			{ name: "Inside", rename: true, delete: true },
-			{ name: "Across", rename: true, delete: false },
-			{ name: "Outside", rename: false, delete: false },
+			{ name: "Across", rename: true, delete: true },
+			{ name: "Outside", rename: false, delete: true },
 			{ name: "Endless", rename: false, delete: true },
 			{ name: "Negative", rename: false, delete: true },
 			{ name: "Large", rename: false, delete: true }

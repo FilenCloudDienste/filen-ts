@@ -115,6 +115,34 @@ describe("RTF comments", () => {
 		expect((await parts(written.bytes)).body).toContain("New Second ")
 	})
 
+	it.each([
+		["around the comment", 3, 20, ""],
+		["from the text before into it", 3, 12, "ented"],
+		["from inside it past its end", 12, 22, "commFilen"]
+	])("keeps a comment out of a link made %s", async (_name, from, to, replaced) => {
+		for (const text of [undefined, "Filen"])
+			for (const tracking of [false, true]) {
+				const editing = await editRtf(COMMENTED)
+				const { session, editor, opened } = editing
+				const at = (paragraphs(session.state.doc)[1]?.pos ?? 0) + 1
+
+				opened.context.review.tracking = tracking
+				session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at + from, at + to)))
+				expect(
+					await editor.execute({ type: "link.set", target: "https://filen.io/", ...(text === undefined ? {} : { text }) })
+				).toBe(true)
+
+				const { bytes } = await saveRtf(editing)
+				const read = await parts(bytes)
+
+				expect(comments(read).comments).toEqual(comments(await parts(COMMENTED)).comments)
+				if (text === undefined || !tracking)
+					expect([text, tracking, comments(read).ranges]).toEqual([text, tracking, [text === undefined ? "commented" : replaced]])
+				expect(strFromU8(bytes, true)).toContain('HYPERLINK "https://filen.io/"')
+				expect((await editRtf(bytes)).locked).toBe(0)
+			}
+	})
+
 	it("refuses a reply and a resolved comment, which an annotation cannot hold", async () => {
 		for (const command of ["reply", "resolve"] as const) {
 			const editing = await editRtf(COMMENTED)

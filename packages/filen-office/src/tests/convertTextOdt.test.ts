@@ -697,6 +697,31 @@ describe("convertText docx → odt: tracked changes, notes, protection and links
 		}
 	})
 
+	it("puts a list item's text where its paragraph does when that clears its level's tab stop", async () => {
+		const numbering =
+			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:pPr><w:tabs><w:tab w:val="num" w:pos="1440"/></w:tabs><w:ind w:left="1440" w:hanging="720"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>'
+		const item = (indent: string): string =>
+			p(
+				"Item",
+				`<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr><w:tabs><w:tab w:val="clear" w:pos="1440"/></w:tabs><w:ind ${indent}/>`
+			)
+		const bytes = buildDocx({
+			body: item('w:left="0" w:firstLine="0"') + item('w:left="2160" w:hanging="1440"'),
+			parts: [{ name: "word/numbering.xml", contentType: `${WML}.numbering+xml`, data: numbering }],
+			relationships: [{ id: "rIdN", type: "numbering", target: "numbering.xml" }]
+		})
+		const result = await convertText(bytes, "docx", "odt")
+
+		if (!result.ok) throw new Error(result.refusal.message)
+
+		const [docx, odt] = [await layOut(bytes), (await odtLayout(result.bytes)).layout].map(layout =>
+			pageLines(layout, 0).map(line => [Math.round(line.x), Math.round(line.width)])
+		)
+
+		expect(odt).toHaveLength(2)
+		expect(odt).toEqual(docx)
+	})
+
 	it("writes a letter level whose label shows no number with an empty style:num-format and no letter sync", async () => {
 		const numbering =
 			'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="Note:"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>'

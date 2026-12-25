@@ -453,7 +453,7 @@ export function convertLists(document: XmlDocument | undefined, fonts: FontFaces
 				// for: in decimal alone.
 				lossy.add("listFormat")
 				written =
-					levelStyle(document, level, fonts, "text:list-level-style", "1") ??
+					levelStyle(document, level, fonts, "text:list-level-style", { fallback: "1" }) ??
 					`<text:list-level-style-number text:level="${String(ilvl + 1)}" style:num-format="1"${ilvl > 0 ? "" : ' style:num-suffix="."'}><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab"/></style:list-level-properties></text:list-level-style-number>`
 			}
 

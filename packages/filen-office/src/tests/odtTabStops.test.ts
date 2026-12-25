@@ -596,19 +596,22 @@ describe("ODT writer: indents of a list paragraph whose level places its label f
 		expect(await save(settings, common, automatic, false, { type: "paragraph.indent", start: 720 })).toContain('<w:ind w:left="720"')
 	})
 
+	// An item takes the place of the list or level it moves to: the new list's own, the level's beside the style's margin.
 	it.each(cases)("stay under another style, in another list and at another level: %s", async (_name, settings, common, automatic) => {
 		const left = common === "Tabbed" ? 720 : 1008
 
-		for (const [later, command] of [
-			[false, { type: "style.apply", styleId: "Wide" }],
-			[true, { type: "style.apply", styleId: "Wide" }],
-			[false, { type: "style.modify", styleId: common, definition: { basedOn: "Wide" } }],
-			[true, { type: "style.modify", styleId: common, definition: { basedOn: "Wide" } }],
-			[false, { type: "list.bullet" }],
-			[true, { type: "list.bullet" }],
-			[false, { type: "list.indent" }]
+		for (const [later, command, expected] of [
+			[false, { type: "style.apply", styleId: "Wide" }, left],
+			[true, { type: "style.apply", styleId: "Wide" }, left],
+			[false, { type: "style.modify", styleId: common, definition: { basedOn: "Wide" } }, left],
+			[true, { type: "style.modify", styleId: common, definition: { basedOn: "Wide" } }, left],
+			[false, { type: "list.bullet" }, undefined],
+			[true, { type: "list.bullet" }, left],
+			[false, { type: "list.indent" }, left + 440]
 		] as const)
-			expect(await save(settings, common, automatic, later, command)).toContain(`<w:ind w:left="${String(left)}"`)
+			expect(/<w:ind w:left="(\d+)"/u.exec(await save(settings, common, automatic, later, command))?.[1]).toBe(
+				expected === undefined ? undefined : String(expected)
+			)
 	})
 })
 
