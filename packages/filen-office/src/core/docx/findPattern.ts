@@ -2,9 +2,10 @@
 // with, so the two cannot drift apart. The query is compared in NFC and read as one of three syntaxes:
 // - literal: as typed, apart from Word's special characters (^p paragraph mark, ^t tab, ^l line break, ^m page
 //   break, ^n column break, ^? any character, ^# any digit, ^$ any letter, ^w white space, ^f / ^e note
-//   references, ^g a graphic, ^s, ^~, ^-, ^+, ^=, ^^, ^nnn and ^unnnn character codes);
+//   references, ^g a graphic, ^s, ^~, ^-, ^+, ^=, ^^, ^nnn and ^unnnn character codes; a caret before anything
+//   else, a code of no character text can hold included, is itself);
 // - wildcards: Word's "Use wildcards" (? * @ < > [a-z] [!a-z] {n,m} ( ) and \ to escape), the special
-//   characters too, always matching case (as Word's do);
+//   characters too (in a set, those that stand for one character), always matching case (as Word's do);
 // - regex: an ECMAScript regular expression (LibreOffice's "Regular expressions"): \t a tab, \n a line break,
 //   \u2029 a paragraph mark; ".", classes and \S, \W, \D, \p{...}, \P{...} never match an inline object.
 // A whole word (Word's "Find whole words only", literal only) has no letter, mark, digit or underscore next to
@@ -67,6 +68,22 @@ const CODE_CHARS: ReadonlyMap<number, string> = new Map([
 	[30, FindChar.noBreakHyphen],
 	[31, FindChar.softHyphen]
 ])
+const STAND_INS: ReadonlySet<string> = new Set(CODE_CHARS.values())
+
+// The character of a code point, as its stand-in where it has one; undefined where document text can hold none.
+function codeChar(value: number): string | undefined {
+	const standIn = CODE_CHARS.get(value)
+
+	if (standIn !== undefined) return standIn
+	if ((value < 0x20 && value !== 10) || (value >= 0xd800 && value <= 0xdfff) || value === 0xfffe || value === 0xffff) return undefined
+
+	return String.fromCodePoint(value)
+}
+
+// The code point of a Windows-1252 code (at most 0xff).
+function ansiCodePoint(code: number): number {
+	return code >= 0x80 && code < 0xa0 ? (CP1252_HIGH[code - 0x80] ?? code) : code
+}
 
 // Word's special characters standing for one character, in a find and a replacement alike.
 const CARET_CHARS: Readonly<Record<string, string>> = {
@@ -97,6 +114,20 @@ const CARET_FIND: Readonly<Record<string, string>> = {
 // ^unnnn a Unicode code point; ^0nnn and ^nnn (at most three digits) a Windows-1252 code, as Word reads them.
 const CODE = /^(?:u(\d{1,6})|(0\d{3})|(\d{1,3}))/
 
+interface NumericCode {
+	readonly value: number
+	// Whether it is a Windows-1252 code, not a code point.
+	readonly ansi: boolean
+	readonly length: number
+}
+
+// The numeric code at `at` (just past a caret), whether or not it names a character.
+function numericCode(text: string, at: number): NumericCode | undefined {
+	const code = CODE.exec(text.slice(at, at + 7))
+
+	return code === null ? undefined : { value: Number(code[1] ?? code[2] ?? code[3]), ansi: code[1] === undefined, length: code[0].length }
+}
+
 // The special character at `at` (just past a caret): the character it stands for, or the pattern source a find
 // takes for it (`find`), and its length past the caret; undefined when none starts there (the caret is literal).
 function caret(
@@ -104,23 +135,13 @@ function caret(
 	at: number,
 	find: boolean
 ): { readonly char?: string; readonly source?: string; readonly length: number } | undefined {
-	const code = CODE.exec(text.slice(at, at + 7))
+	const code = numericCode(text, at)
 
-	if (code !== null) {
-		let value: number
+	if (code !== undefined) {
+		const { value, ansi, length } = code
+		const char = value > (ansi ? 0xff : 0x10ffff) ? undefined : codeChar(ansi ? ansiCodePoint(value) : value)
 
-		if (code[1] !== undefined) {
-			value = Number(code[1])
-
-			if (value > 0x10ffff) return undefined
-		} else {
-			value = Number(code[2] ?? code[3])
-
-			if (value > 0xff) return undefined
-			if (value >= 0x80 && value < 0xa0) value = CP1252_HIGH[value - 0x80] ?? value
-		}
-
-		return { char: CODE_CHARS.get(value) ?? String.fromCodePoint(value), length: code[0].length }
+		return char === undefined ? undefined : { char, length }
 	}
 
 	const key = text.charAt(at)
@@ -263,18 +284,9 @@ function wildcardSource(query: string): Built | null {
 
 				if (negated) body = body.slice(1)
 
-				let set = ""
+				const set = setSource(body)
 
-				for (let k = 0; k < body.length; k++) {
-					const member = body.charAt(k)
-
-					set +=
-						member === "-" && k > 0 && k < body.length - 1
-							? "-"
-							: member === "\\" || member === "]" || member === "[" || member === "^" || member === "-"
-								? `\\${member}`
-								: member
-				}
+				if (set === null) return null
 
 				source += negated ? `[^${set}\\u2029\\uDFF0-\\uDFFF]` : `[${set}]`
 				spans ||= !negated && setHoldsParagraph(set)
@@ -318,6 +330,132 @@ function wildcardSource(query: string): Built | null {
 	}
 
 	return { source, spans, start: "", end: "" }
+}
+
+function setChar(char: string): string {
+	return char === "-" ? "\\-" : charSource(char)
+}
+
+// A wildcard set's members as the source of a class; null when a range in it has no order or the set no character.
+function setSource(body: string): string | null {
+	let set = ""
+
+	for (let at = 0; at < body.length;) {
+		const range = setRange(body, at)
+
+		if (range === null) return null
+
+		if (range !== undefined) {
+			set += range.source
+			at += range.length
+
+			continue
+		}
+
+		const special = body.charAt(at) === "^" ? caret(body, at + 1, false) : undefined
+		const char = special?.char ?? String.fromCodePoint(body.codePointAt(at) ?? 0)
+
+		set += setChar(char)
+		at += special === undefined ? char.length : special.length + 1
+	}
+
+	return set === "" && body !== "" ? null : set
+}
+
+// An end of a range in a wildcard set, and its length in the query.
+interface RangeEnd {
+	// Its code point; undefined where that is not its place among the characters (^p, a mapped Windows-1252 code).
+	readonly code: number | undefined
+	// The Windows-1252 code it was given as.
+	readonly ansi?: number
+	// Whether it is a special character, and whether it is a ^nnn that names no character (literal elsewhere).
+	readonly special: boolean
+	readonly refused: boolean
+	readonly length: number
+}
+
+function rangeEnd(body: string, at: number): RangeEnd {
+	const special = body.charAt(at) === "^" ? caret(body, at + 1, false) : undefined
+	const numeric = body.charAt(at) === "^" ? numericCode(body, at + 1) : undefined
+
+	if (numeric !== undefined) {
+		const { value, ansi } = numeric
+		const length = numeric.length + 1
+
+		if (!ansi) return { code: value, special: true, refused: false, length }
+
+		const placed = value <= 0xff && ansiCodePoint(value) === value
+
+		return { code: placed ? value : undefined, ansi: value, special: true, refused: special === undefined, length }
+	}
+
+	const char = special?.char ?? String.fromCodePoint(body.codePointAt(at) ?? 0)
+
+	return {
+		code: special !== undefined && STAND_INS.has(char) ? undefined : char.codePointAt(0),
+		special: special !== undefined,
+		refused: false,
+		length: special === undefined ? char.length : special.length + 1
+	}
+}
+
+// The range at `at` in a wildcard set; undefined when none starts there, null when its ends have no order. A code
+// that names no character still bounds one, except a ^nnn against a plain character: "[^0-9]" is a caret and the
+// digits.
+function setRange(body: string, at: number): { readonly source: string; readonly length: number } | null | undefined {
+	const from = rangeEnd(body, at)
+	const dash = at + from.length
+
+	if (body.charAt(dash) !== "-" || dash === body.length - 1) return undefined
+
+	let to = rangeEnd(body, dash + 1)
+
+	if (from.refused && !to.special) return undefined
+	if (to.refused && !from.special) to = { code: 0x5e, special: false, refused: false, length: 1 }
+
+	const length = from.length + 1 + to.length
+
+	// Between two ^nnn the range is of Windows-1252 codes.
+	if (from.ansi !== undefined && to.ansi !== undefined) {
+		if (from.ansi > to.ansi || to.ansi > 0xff) return null
+
+		let source = ""
+
+		for (let code = from.ansi; code <= to.ansi; code++) source += setChar(codeChar(ansiCodePoint(code)) ?? "")
+
+		return { source, length }
+	}
+
+	if (from.code === undefined || to.code === undefined || from.code > to.code) return null
+
+	return { source: codePointRange(from.code, to.code, from.special || to.special), length }
+}
+
+// The code points a range can take in: no paragraph mark (code 13 is one, its stand-in is not) or inline object.
+const RANGED: readonly (readonly [first: number, last: number])[] = [
+	[9, 14],
+	[0x20, 0x2028],
+	[0x202a, 0xd7ff],
+	[0xe000, 0xfffd],
+	[0x10000, 0x10ffff]
+]
+
+// A range of code points as class source, with the stand-ins of the codes in it when given by code (`coded`).
+function codePointRange(from: number, to: number, coded: boolean): string {
+	let source = ""
+
+	for (const [first, last] of RANGED) {
+		const low = Math.max(from, first)
+		const high = Math.min(to, last)
+
+		if (low <= high) source += `\\u{${low.toString(16)}}-\\u{${high.toString(16)}}`
+	}
+
+	if (coded) {
+		for (const [code, char] of CODE_CHARS) if (code >= from && code <= to) source += setChar(char)
+	}
+
+	return source
 }
 
 // Whether a wildcard set ([...]) takes in a paragraph mark.

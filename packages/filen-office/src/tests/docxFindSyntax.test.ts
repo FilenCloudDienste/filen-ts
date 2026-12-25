@@ -84,6 +84,37 @@ describe("findPattern syntaxes", () => {
 		expect(findPattern("^999")?.test("^999")).toBe(true)
 	})
 
+	it("leaves a caret before a code of no character text can hold as typed", () => {
+		for (const syntax of ["literal", "wildcards"] as const) {
+			for (const query of ["x^2", "10^6", "^0", "^8", "^15", "^29", "^u2", "^u55296", "^u57328", "^u65535"]) {
+				expect(findPattern(query, { syntax })?.exec(`a ${query} b`)?.[0], query).toBe(query)
+				expect(replacementPieces(query, syntax), query).toEqual([query])
+			}
+
+			expect(findPattern("^u57328", { syntax })?.test(FindChar.footnote)).toBe(false)
+
+			const held: readonly [query: string, char: string][] = [
+				["^9", FindChar.tab],
+				["^10", "\n"],
+				["^11", FindChar.lineBreak],
+				["^12", FindChar.pageBreak],
+				["^13", FindChar.paragraph],
+				["^14", FindChar.columnBreak],
+				["^30", FindChar.noBreakHyphen],
+				["^31", FindChar.softHyphen],
+				["^32", " "],
+				["^065", "A"],
+				["^0151", "\u2014"],
+				["^u128512", "\u{1F600}"]
+			]
+
+			for (const [query, char] of held) {
+				expect(findPattern(query, { syntax })?.exec(`(${char})`)?.[0], query).toBe(char)
+				expect(replacementPieces(query, syntax), query).toEqual([char])
+			}
+		}
+	})
+
 	it("checks whole words against what an edge's special character stands for", () => {
 		expect(findPattern("foo^t", { wholeWord: true })?.test("foo\tbar")).toBe(true)
 		expect(findPattern("end^p", { wholeWord: true })?.test(`end${FindChar.paragraph}Next`)).toBe(true)
@@ -124,6 +155,108 @@ describe("findPattern syntaxes", () => {
 		expect(findPattern("[a", { syntax: "wildcards" })).toBeNull()
 		expect(findPattern("(a", { syntax: "wildcards" })).toBeNull()
 		expect(findPattern("a{x}", { syntax: "wildcards" })).toBeNull()
+	})
+
+	it("reads special characters in a wildcard set", () => {
+		const pattern = (query: string): RegExp => {
+			const made = findPattern(query, { syntax: "wildcards" })
+
+			if (made === null) throw new Error(`invalid: ${query}`)
+
+			return made
+		}
+		const all = (query: string, text: string): string[] => [...text.matchAll(pattern(query))].map(match => match[0])
+		const mark = FindChar.paragraph
+
+		expect(all("[^t ]{2,}", "a better\t \tone")).toEqual(["\t \t"])
+		expect(all("[!^13]@", `a13b${mark}c`)).toEqual(["a13b", "c"])
+		expect(all("[!^t]@", "at\tb")).toEqual(["at", "b"])
+		expect(all("[^13]", `13^${mark}`)).toEqual([mark])
+		expect(all("[^p^l]", `pl${mark}\n`)).toEqual([mark, "\n"])
+		expect(findSpansParagraphs(pattern("[^13]"))).toBe(true)
+		expect(findSpansParagraphs(pattern("[^p]"))).toBe(true)
+		expect(findSpansParagraphs(pattern("[!^13]"))).toBe(false)
+		expect(findSpansParagraphs(pattern("[^t ]"))).toBe(false)
+
+		// Members a set of the pattern would read as its own syntax.
+		expect(all("[^92^93^45]", "a\\]-^92z")).toEqual(["\\", "]", "-"])
+		expect(all("[a^45z]", "a-mz")).toEqual(["a", "-", "z"])
+		expect(all("[^91^94]", "a[^b")).toEqual(["[", "^"])
+
+		// A caret that starts none is itself, as are the codes only a find outside a set has.
+		expect(all("[a^]", "b^a")).toEqual(["^", "a"])
+		expect(all("[^^]", "b^")).toEqual(["^"])
+		expect(all("[^0-9]", "a ^07")).toEqual(["^", "0", "7"])
+		expect(all("[^a-c]", "xb^")).toEqual(["b", "^"])
+		expect(all("[^#^w]", "1 #w^")).toEqual(["#", "w", "^"])
+	})
+
+	it("reads a wildcard set's ranges between character codes by code", () => {
+		const all = (query: string, text: string): string[] | null => {
+			const pattern = findPattern(query, { syntax: "wildcards" })
+
+			return pattern === null ? null : [...text.matchAll(pattern)].map(match => match[0])
+		}
+		const mark = FindChar.paragraph
+
+		expect(all("[^65-^90]", "aBZ-5")).toEqual(["B", "Z"])
+		expect(all("[^65-Z]", "aBZ-5")).toEqual(["B", "Z"])
+		expect(all("[a-^122_]", "Az_-")).toEqual(["z", "_"])
+		expect(all("[^43-^45]", "+,-.")).toEqual(["+", ",", "-"])
+		expect(all("[^u8211-^u8212]", "-\u2013\u2014")).toEqual(["\u2013", "\u2014"])
+		expect(all("[^9-^13]", `az 9\t\n\f${mark}`)).toEqual(["\t", "\n", "\f", mark])
+		expect(all("[!^9-^13]@", `az 9\tb${mark}`)).toEqual(["az 9", "b"])
+		expect(all("[^0128-^0151]", "a\u20AC\u2014\u0100")).toEqual(["\u20AC", "\u2014"])
+		expect(findSpansParagraphs(findPattern("[^9-^13]", { syntax: "wildcards" }) as RegExp)).toBe(true)
+
+		// An end whose code is not its character's place in the pattern has no range with anything else.
+		const invalid = ["[^t-^p]", "[a-^13]", "[^t-z]", "[^1-^t]", "[a-^0151]", "[^90-^65]", "[^u90-^u65]", "[^1-^300]"]
+
+		for (const query of invalid) expect(all(query, "a"), query).toBeNull()
+	})
+
+	it("reads a wildcard set's ranges that end in a code of no character", () => {
+		const all = (query: string, text: string): string | null => {
+			const pattern = findPattern(query, { syntax: "wildcards" })
+
+			return pattern === null ? null : [...text.matchAll(pattern)].map(match => match[0]).join("")
+		}
+		const mark = FindChar.paragraph
+		const ascii = "A 019 (x), z.\tTt^~-\n\f"
+		const text = `${ascii}\u00E9\u4E00${FindChar.graphic}${mark}\u{1F600}`
+
+		for (const query of ["[!^1-^127]", "[!^0-^127]", "[!^001-^0127]", "[!^u1-^u127]", "[!^u0-^127]", "[!^1-^u127]"]) {
+			expect(all(query, text), query).toBe("\u00E9\u4E00\u{1F600}")
+		}
+
+		for (const query of ["[^1-^127]", "[^0-^127]", "[^u1-^u127]"]) expect(all(query, text), query).toBe(`${ascii}${mark}`)
+		for (const query of ["[!^1-^255]", "[!^000-^255]"]) expect(all(query, `${text}\u20AC`), query).toBe("\u4E00\u{1F600}")
+
+		expect(all("[^u128-^u65535]", text)).toBe("\u00E9\u4E00")
+		expect(all("[^u128-^u131071]", text)).toBe("\u00E9\u4E00\u{1F600}")
+		expect(all("[\u0080-^u65535]", text)).toBe("\u00E9\u4E00")
+		expect(findSpansParagraphs(findPattern("[^u128-^u65535]", { syntax: "wildcards" }) as RegExp)).toBe(false)
+		expect(findSpansParagraphs(findPattern("[^u1-^u127]", { syntax: "wildcards" }) as RegExp)).toBe(true)
+		expect(all("[^1-^31]", `a 1^\t${mark}\n${FindChar.softHyphen}`)).toBe(`\t${mark}\n${FindChar.softHyphen}`)
+		expect(all("[^u9-^u13]", `a 9\t${mark}`)).toBe(`\t${mark}`)
+		expect(all("[^1-^8^65]", "1^8A")).toBe("A")
+
+		// A set of nothing text can hold is none.
+		for (const query of ["[^2-^8]", "[!^2-^8]", "[^u15-^u29]"]) expect(all(query, "a"), query).toBeNull()
+
+		// Against a plain character the caret is one.
+		expect(all("[^1-9]", "^0 19-")).toBe("^19")
+		expect(all("[+-^0-9]", "+5^a")).toBe("+5^")
+	})
+
+	it("keeps a wildcard set's ranges off inline objects", () => {
+		for (const query of ["a[ -\uFF5E]b", "a[^u32-^u65374]b"]) {
+			const pattern = (): RegExp | null => findPattern(query, { syntax: "wildcards" })
+
+			expect(pattern()?.test("a\u4E00b"), query).toBe(true)
+			expect(pattern()?.test(`a${FindChar.other}b`), query).toBe(false)
+			expect(pattern()?.test(`a${FindChar.footnote}b`), query).toBe(false)
+		}
 	})
 
 	it("reads a regular expression and refuses an invalid one", () => {
@@ -384,6 +517,39 @@ describe("replace with special characters", () => {
 
 		session.dispatch(replacing(replaceAll(session.state, "\\n", "\\t", { syntax: "regex" })).tr)
 		expect(nodeText(session.state.doc.child(0))).toBe("a \t b")
+	})
+
+	it("inserts a caret and a digit that make no character as typed", async () => {
+		const session = await sessionOf({ body: p("5 m2, 6 m2 end") + p("CO2") })
+		const result = replacing(replaceAll(session.state, "m2", "m^2"))
+
+		expect(result.count).toBe(2)
+		expect(session.dispatch(result.tr)).toBe(true)
+		expect(session.dispatch(replacing(replaceAll(session.state, "CO2", "CO^2")).tr)).toBe(true)
+		expect(paragraphs(session.state.doc)).toEqual(["5 m^2, 6 m^2 end", "CO^2"])
+		expect(covered(session.state.doc, "m^2")).toEqual(["m^2", "m^2"])
+	})
+
+	it("replaces what a wildcard set's special characters stand for", async () => {
+		const spaced = `<w:p>${run("A better ")}${TAB}${run(" letter")}</w:p>`
+		const session = await sessionOf({ body: spaced + p("Send the report ") + p("end") })
+		const syntax = "wildcards"
+
+		session.dispatch(replacing(replaceAll(session.state, "[^t ]{2,}", " ", { syntax })).tr)
+		expect(paragraphs(session.state.doc)).toEqual(["A better letter", "Send the report ", "end"])
+
+		session.dispatch(replacing(replaceAll(session.state, "([ ^t]{1,})(^013)", "\\2", { syntax })).tr)
+		expect(paragraphs(session.state.doc)).toEqual(["A better letter", "Send the report", "end"])
+
+		session.dispatch(replacing(replaceAll(session.state, "[^13^t]", "+", { syntax })).tr)
+		expect(paragraphs(session.state.doc)).toEqual(["A better letter+Send the report+end"])
+	})
+
+	it("strips the characters outside a range of codes and nothing else", async () => {
+		const session = await sessionOf({ body: p("Hello, world 10.5 (a) - caf\u00E9 \u4E00^") + p("end") })
+
+		session.dispatch(replacing(replaceAll(session.state, "[!^1-^127]", "", { syntax: "wildcards" })).tr)
+		expect(paragraphs(session.state.doc)).toEqual(["Hello, world 10.5 (a) - caf ^", "end"])
 	})
 
 	it("puts groups back in the order a replacement gives, keeping their formatting", async () => {
