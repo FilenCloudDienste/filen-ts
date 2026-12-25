@@ -2,6 +2,7 @@ import { closeHistory } from "prosemirror-history"
 import type { Node } from "prosemirror-model"
 import type { Transaction } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
+import { pageDesignSupported } from "../edit/formatSupport"
 import type { DocxEditorSession } from "../edit/session"
 import type { DocxWatermark, DocxWatermarkLayout } from "../edit/commands/sections"
 import { markCommand, markInternal } from "../edit/invariants/index"
@@ -21,7 +22,6 @@ import {
 	bodySectionsOf,
 	editSections,
 	evenAndOddHeaders,
-	pageDesignSupported,
 	sectionProps,
 	type DocxHeaderType,
 	type HeaderReferenceEdits,

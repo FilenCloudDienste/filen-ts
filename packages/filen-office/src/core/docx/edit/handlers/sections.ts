@@ -9,9 +9,10 @@ import {
 	toggleLink,
 	toggleTitlePage
 } from "../../stories/headers"
-import { canBreak, deleteSectionBreak, insertSectionBreak, pageDesignSupported, pageSetup, setPageColor } from "../../stories/sections"
+import { canBreak, deleteSectionBreak, insertSectionBreak, pageSetup, setPageColor } from "../../stories/sections"
 import { applyWatermark } from "../../stories/watermark"
 import { settleMedia } from "../../objects/edit"
+import { pageDesignSupported, pageSetupSupport, sectionChangeHeld } from "../formatSupport"
 import type { DocumentCommandContext, DocumentHandlers, FeatureHandlers } from "../registry"
 
 // Section breaks, page setup, headers and footers (document commands: they change the body's section
@@ -37,11 +38,16 @@ const document: DocumentHandlers = {
 	},
 	"section.deleteBreak": {
 		// Exact at run time (the break of the caret's section): here, whether there is a break at all.
-		enabled: context => writable(context) && context.editor.edits.model.sections.length > 1,
+		enabled: context => writable(context) && sectionChangeHeld(context.context) && context.editor.edits.model.sections.length > 1,
 		run: context => deleteSectionBreak(bound(context).editor)
 	},
 	"page.setup": {
-		enabled: writable,
+		// Mirror margins are the document's, no change of its sections.
+		enabled: context => {
+			const support = pageSetupSupport(context.context)
+
+			return writable(context) && (support.page || support.mirrorMargins)
+		},
 		run: (context, command) => pageSetup(bound(context).editor, command)
 	},
 	"page.color": {
@@ -58,11 +64,11 @@ const document: DocumentHandlers = {
 		}
 	},
 	"header.edit": {
-		enabled: context => canEditHeader(bound(context).editor),
+		enabled: context => canEditHeader(bound(context).editor, "header"),
 		run: context => editHeader(bound(context).editor, "header")
 	},
 	"footer.edit": {
-		enabled: context => canEditHeader(bound(context).editor),
+		enabled: context => canEditHeader(bound(context).editor, "footer"),
 		run: context => editHeader(bound(context).editor, "footer")
 	},
 	"header.differentFirst": {

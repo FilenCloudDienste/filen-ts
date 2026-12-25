@@ -21,11 +21,20 @@ import {
 	type DocxOrientation,
 	type DocxPageAlignment,
 	type DocxPageBorders,
-	type DocxPageNumberFormat
+	type DocxPageNumberFormat,
+	type DocxSectionBreak
 } from "../edit/commands/sections"
+import {
+	formatHoldsCommand,
+	pageDesignSupported,
+	pageSetupSupport,
+	sectionBreaksHeld,
+	type DocxPageSetupSupport
+} from "../edit/formatSupport"
+import type { DocxEditorCommand } from "../edit/commands"
 import { docxSchema } from "../edit/schema"
 import { NoteNumbering } from "../layout/notes"
-import { bodySectionsOf, caretSection, docSectionChanges, mirrorMargins, pageDesignSupported, sectionProps } from "../stories/sections"
+import { LINE_NUMBER_DISTANCE, bodySectionsOf, caretSection, docSectionChanges, mirrorMargins, sectionProps } from "../stories/sections"
 import { resolveSection } from "../styles/index"
 import type { BorderProps, PageBorders, SectionProps } from "../props/index"
 import { nodeHidden } from "../edit/hidden"
@@ -141,14 +150,31 @@ export { currentWatermark, type DocxCurrentWatermark } from "../stories/watermar
 // Unequal columns scaled to a changed text width, as page.setup scales a section's own.
 export { scaledColumnWidths } from "../stories/sections"
 
-// Whether `editor`'s document keeps a page colour, page borders, vertical alignment, unequal columns and a watermark
-// (not one saved back as an OpenDocument text).
+// Whether `editor`'s document keeps a page colour, page borders and a watermark (not one saved back as an OpenDocument text
+// or RTF).
 export function pageDesignSupportedOf(editor: PagedEditor): boolean {
 	return pageDesignSupported(editor.body.session.context)
 }
+
+// Which of the rest of Page Setup `editor`'s document keeps: page.setup refuses to change the others.
+// `tracking`: whether changes are tracked (from a snapshot, where what it says is kept); left out, as they are now.
+export function pageSetupSupportOf(editor: PagedEditor, tracking?: boolean): DocxPageSetupSupport {
+	return pageSetupSupport(editor.body.session.context, tracking)
+}
+
+// Whether `editor`'s document holds what `command` makes with its arguments: execute refuses it where not, though its
+// type is enabled (insert.date as a field, a crossref.insert showing another thing than the page).
+export function commandHeldOf(editor: PagedEditor, command: DocxEditorCommand): boolean {
+	return formatHoldsCommand(editor.body.session.context, command)
+}
+
+// The section breaks `editor`'s document holds (insert.sectionBreak refuses any other).
+export function sectionBreaksOf(editor: PagedEditor): readonly DocxSectionBreak[] {
+	return sectionBreaksHeld(editor.body.session.context)
+}
+
 const NOTE_NUMBER_FORMATS: ReadonlySet<string> = new Set(DOCX_NOTE_NUMBER_FORMATS)
-// Word's line numbers' distance from the text when the file gives none ("Auto": a quarter inch, as layout takes it).
-export const LINE_NUMBER_DISTANCE = 360
+export { LINE_NUMBER_DISTANCE }
 
 // The properties of the caret's section as edited (from the markup a save writes).
 export function caretSectionProps(editor: PagedEditor): SectionProps {

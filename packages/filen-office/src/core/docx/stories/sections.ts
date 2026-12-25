@@ -2,14 +2,15 @@ import type { Node } from "prosemirror-model"
 import { TextSelection, type Transaction } from "prosemirror-state"
 import { decodeUtf8, encodeUtf8, escapeAttribute, parseXml, type XmlDocument } from "../../xml/index"
 import type { DocxNoteOptions } from "../edit/commands/notes"
-import type { DocxColumnWidth, DocxPageSetup } from "../edit/commands/sections"
+import type { DocxColumnWidth, DocxPageSetup, DocxSectionBreak } from "../edit/commands/sections"
 import type { DocxEditContext } from "../edit/context"
+import { pageDesignSupported, pageSetupSupport, sectionBreaksHeld, sectionChangeHeld } from "../edit/formatSupport"
 import { markInternal } from "../edit/invariants/index"
 import { NO_MARKERS, NO_SOURCE, docxSchema } from "../edit/schema"
 import { NO_HEADERS, inheritHeaders } from "../model/document"
 import { Ns } from "../model/namespaces"
 import { Item, RevisionFlag, partReader, type HeaderFooterSet, type Section, type Story, type StoryPart } from "../model/index"
-import type { ColumnsProps, NotePositionProps, PageMargins, SectionProps } from "../props/index"
+import type { ColumnsProps, LineNumbering, NotePositionProps, PageMargins, PageNumbering, SectionProps } from "../props/index"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "../paged/editor"
 import { joinWithNext, resolveChanges, sourceSectionLinks, storyReviewIndex } from "../review/accept"
@@ -1156,7 +1157,7 @@ function allSections(states: readonly SectionState[]): number[] {
 export function canBreak(editor: PagedEditor): boolean {
 	const session = editor.session
 
-	if (session !== editor.body.session || session.readOnly) return false
+	if (session !== editor.body.session || session.readOnly || !sectionChangeHeld(session.context)) return false
 
 	const { $from, $to } = session.state.selection
 
@@ -1174,7 +1175,22 @@ export function canBreak(editor: PagedEditor): boolean {
 
 	if (before !== undefined && after !== undefined && before.eq(after)) return false
 
-	return session.formats.paragraph($from.parent).props.frame === undefined
+	return session.formats.paragraph($from.parent).props.frame === undefined && splitsPage(editor)
+}
+
+// Whether the document's format holds the caret's section split in two: an ODF text:section, or the text after it up
+// to the next page style, starts on the page before it, which its first half would then do as a page style of its own.
+function splitsPage(editor: PagedEditor): boolean {
+	const { session, part, states } = bodySectionsOf(editor)
+
+	if (session.context.format !== "odt") return true
+
+	return !continues(session.context, part, states[caretSection(editor)])
+}
+
+// Whether a section starts on the page of the one before it.
+function continues(context: DocxEditContext, part: StoryPart, state: SectionState | undefined): boolean {
+	return state !== undefined && state.index > 0 && resolveSection(sectionProps(context, part, state)).type === "continuous"
 }
 
 // A section break of `kind` at the caret, or right before the text selected, which stays ("inserted immediately
@@ -1183,8 +1199,8 @@ export function canBreak(editor: PagedEditor): boolean {
 // after it starts with `kind`, shows the same headers and footers (linked to the new one) and continues the
 // page numbers. While tracking, Word's record: the first half's paragraph mark (holding the new w:sectPr) is
 // inserted, and what the section after it changed is a property change of that section, one change with it.
-export function insertSectionBreak(editor: PagedEditor, kind: string): boolean {
-	if (!canBreak(editor)) return false
+export function insertSectionBreak(editor: PagedEditor, kind: DocxSectionBreak): boolean {
+	if (!canBreak(editor) || !sectionBreaksHeld(editor.body.session.context).includes(kind)) return false
 
 	const { session, part, states } = bodySectionsOf(editor)
 	const context = session.context
@@ -1268,9 +1284,9 @@ export function insertSectionBreak(editor: PagedEditor, kind: string): boolean {
 
 // Whether the caret's section ends with a break the command can remove (while tracking, one not deleted yet).
 export function canDeleteBreak(editor: PagedEditor): boolean {
-	const { session, states } = bodySectionsOf(editor)
+	const { session, part, states } = bodySectionsOf(editor)
 
-	if (session.readOnly) return false
+	if (session.readOnly || !sectionChangeHeld(session.context)) return false
 
 	const index = caretSection(editor)
 	const node = states[index]?.node
@@ -1278,8 +1294,31 @@ export function canDeleteBreak(editor: PagedEditor): boolean {
 	return (
 		index < states.length - 1 &&
 		node?.type === nodes.paragraph &&
+		joinsPages(session.context, part, states, index) &&
 		!(session.context.review.tracking && ((node.attrs["revision"] as number) & RevisionFlag.Deleted) !== 0)
 	)
+}
+
+// Whether the document's format holds section `index` joined with the one after it: an ODF text:section, on the page
+// beside its other text, keeps the paragraphs it has.
+function joinsPages(context: DocxEditContext, part: StoryPart, states: readonly SectionState[], index: number): boolean {
+	return (
+		context.format !== "odt" ||
+		([states[index], states[index + 1]].every(state => !continues(context, part, state)) &&
+			!opensInColumns(context, part, states, index + 1))
+	)
+}
+
+function columnCount(context: DocxEditContext, part: StoryPart, state: SectionState | undefined): number | undefined {
+	return state === undefined ? undefined : resolveSection(sectionProps(context, part, state)).columns.count
+}
+
+// Whether a section that starts a page of an OpenDocument text is one of its text:sections: the text after it, on the
+// same page, is in one column, as the page is.
+function opensInColumns(context: DocxEditContext, part: StoryPart, states: readonly SectionState[], index: number): boolean {
+	const next = states[index + 1]
+
+	return continues(context, part, next) && columnCount(context, part, next) === 1 && columnCount(context, part, states[index]) !== 1
 }
 
 // Whether Delete at the caret deletes the caret's section break: an empty selection at the end of the body
@@ -1427,6 +1466,9 @@ function twips(value: number | undefined, fallback: number): number {
 	return Math.round(value ?? fallback)
 }
 
+// What a page.setup command has that changes no section.
+const DOCUMENT_SETUP: ReadonlySet<string> = new Set(["type", "scope", "mirrorMargins"])
+
 // Page setup of the caret's section (or every section): what `setup` names changes, the rest stays. Turning the
 // page turns its margins with it, as Word's Page Setup does (and Microsoft's Open XML sample "Change the print
 // orientation of a word processing document": 90 degrees to landscape, back to portrait); unequal columns keep
@@ -1437,16 +1479,64 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 	const context = editor.body.session.context
 	const part = editor.body.session.story.part
 
-	// An OpenDocument text saved back keeps none of these (core/convert/text): refused rather than dropped.
-	if (!pageDesignSupported(context) && !withoutPageDesign(setup)) return false
+	const support = pageSetupSupport(context)
 
-	const indices = setup.scope === "document" ? allSections(states) : [caretSection(editor)]
+	// While the sections cannot change, mirror margins (the document's) alone do.
+	if (!support.page && Object.entries(setup).some(([key, value]) => value !== undefined && !DOCUMENT_SETUP.has(key))) return false
+	// Saved back in another format, what its writer keeps none of is refused rather than dropped.
+	if (!pageDesignSupported(context) && setup.pageBorders !== undefined) return false
+	if (!support.unequalColumns && setup.columns?.widths !== undefined) return false
+	if (!support.verticalAlignment && setup.verticalAlignment !== undefined) return false
+	if (
+		!support.mirrorMargins &&
+		setup.mirrorMargins !== undefined &&
+		setup.mirrorMargins !== mirrorMargins(context, editor.body.session.state.doc)
+	)
+		return false
+
+	const caret = caretSection(editor)
+	const pages = context.format === "odt" ? sharedPages(context, part, states) : undefined
+	const indices =
+		setup.scope === "document"
+			? allSections(states)
+			: allSections(states).filter(k => k === caret || (pages !== undefined && pages[k] === pages[caret]))
+	// The columns asked for the caret's section alone go to all of its text:section.
+	const columned = setup.columns === undefined || setup.scope === "document" ? [caret] : columnedWith(context, part, states, caret)
+	// Whether section `k` shares its page with another.
+	const shares = (k: number): boolean => pages !== undefined && pages.filter(page => page === pages[k]).length > 1
+
+	// A page is set up whole: not where a section on it ends in a locked block.
+	if (
+		pages !== undefined &&
+		(setup.size !== undefined || setup.orientation !== undefined || setup.margins !== undefined) &&
+		indices.some(k => {
+			const state = states[k]
+
+			return state !== undefined && !editableSection(state) && shares(k)
+		})
+	)
+		return false
 
 	return editSections(
 		editor,
-		indices,
+		allSections(states).filter(k => indices.includes(k) || columned.includes(k)),
 		(state, edit) => {
+			const own: DocxPageSetup = indices.includes(state.index) ? setup : setup.columns === undefined ? {} : { columns: setup.columns }
 			const current = resolveSection(sectionProps(context, part, state))
+			let columns = own.columns
+
+			// On a page sections share, the caret's takes the columns, or for the whole document the page's own section.
+			if (columns !== undefined && shares(state.index)) {
+				const page = pages?.[state.index] ?? 0
+
+				if (
+					(own.scope === "document" ? state.index !== page : !columned.includes(state.index)) ||
+					sameColumns(columns, current.columns)
+				)
+					columns = undefined
+				else if (own.scope === "document" || !ownColumns(context, part, states, state.index, page, columns.count)) return null
+			}
+
 			const was = current.margins
 			let margins: Required<PageMargins> = {
 				top: twips(was.top, 1440),
@@ -1460,16 +1550,16 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 			let next: SectionEdit = edit
 			let marginsChanged = false
 
-			if (setup.size !== undefined || setup.orientation !== undefined) {
-				let width = setup.size?.width ?? current.pageWidth
-				let height = setup.size?.height ?? current.pageHeight
+			if (own.size !== undefined || own.orientation !== undefined) {
+				let width = own.size?.width ?? current.pageWidth
+				let height = own.size?.height ?? current.pageHeight
 				const wasLandscape = current.pageWidth > current.pageHeight
-				const landscape = setup.orientation === undefined ? width > height : setup.orientation === "landscape"
+				const landscape = own.orientation === undefined ? width > height : own.orientation === "landscape"
 
 				// w:orient does not turn the page: its width and height do (ECMA-376 17.6.13).
 				if (landscape !== width > height) [width, height] = [height, width]
 
-				if (setup.orientation !== undefined && landscape !== wasLandscape) {
+				if (own.orientation !== undefined && landscape !== wasLandscape) {
 					const { top, right, bottom, left } = margins
 
 					margins = landscape
@@ -1481,8 +1571,8 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 				next = { ...next, pageSize: { width: Math.round(width), height: Math.round(height), landscape } }
 			}
 
-			if (setup.margins !== undefined) {
-				const given = setup.margins
+			if (own.margins !== undefined) {
+				const given = own.margins
 
 				margins = {
 					top: given.top ?? margins.top,
@@ -1496,17 +1586,29 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 				marginsChanged = true
 			}
 
+			// An ODF page's margin is where its header starts (Part 3 §17.5): never past the text.
+			if (marginsChanged && context.format === "odt") {
+				if ((margins.top < 0 && refersToAny(state.effectiveHeaders)) || (margins.bottom < 0 && refersToAny(state.effectiveFooters)))
+					return null
+
+				margins = {
+					...margins,
+					header: Math.min(margins.header, Math.max(0, margins.top)),
+					footer: Math.min(margins.footer, Math.max(0, margins.bottom))
+				}
+			}
+
 			if (marginsChanged) next = { ...next, pageMargins: margins }
 
-			if (setup.columns !== undefined) {
-				const widths = setup.columns.widths
+			if (columns !== undefined) {
+				const widths = columns.widths
 
 				next = {
 					...next,
 					columns: {
-						count: setup.columns.count,
-						space: setup.columns.space ?? twips(current.columns.space, 720),
-						separator: setup.columns.separator ?? current.columns.separator,
+						count: columns.count,
+						space: columns.space ?? twips(current.columns.space, 720),
+						separator: columns.separator ?? current.columns.separator,
 						...(widths === undefined ? {} : { widths: widths.map(column => ({ width: column.width, space: column.space })) })
 					}
 				}
@@ -1526,11 +1628,11 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 					}
 			}
 
-			if (setup.verticalAlignment !== undefined && setup.verticalAlignment !== current.vAlign)
-				next = { ...next, vAlign: setup.verticalAlignment }
+			if (own.verticalAlignment !== undefined && own.verticalAlignment !== current.vAlign)
+				next = { ...next, vAlign: own.verticalAlignment }
 
-			if (setup.pageBorders !== undefined) {
-				const borders = setup.pageBorders
+			if (own.pageBorders !== undefined) {
+				const borders = own.pageBorders
 				const zOrder = current.pageBorders?.zOrder
 
 				next = {
@@ -1554,20 +1656,24 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 				}
 			}
 
-			if (setup.pageNumbers !== undefined) {
-				const numbering = current.pageNumbering
+			const numbering = current.pageNumbering
+
+			if (own.pageNumbers !== undefined && (support.pageNumbers || changesPageNumbers(own.pageNumbers, numbering))) {
+				if (!support.pageNumbers) return null
 
 				next = {
 					...next,
 					pageNumbering: {
-						format: setup.pageNumbers.format ?? numbering.format ?? null,
-						start: setup.pageNumbers.start === undefined ? (numbering.start ?? null) : setup.pageNumbers.start
+						format: own.pageNumbers.format ?? numbering.format ?? null,
+						start: own.pageNumbers.start === undefined ? (numbering.start ?? null) : own.pageNumbers.start
 					}
 				}
 			}
 
-			if (setup.lineNumbers !== undefined) {
-				const lines = setup.lineNumbers
+			const lines = own.lineNumbers
+
+			if (lines !== undefined && (support.lineNumbers || !sameLineNumbers(lines, current.lineNumbering))) {
+				if (!support.lineNumbers) return null
 
 				next = {
 					...next,
@@ -1600,16 +1706,84 @@ export function pageSetup(editor: PagedEditor, setup: DocxPageSetup): boolean {
 	)
 }
 
-// Whether `setup` asks for none of the page design (unequal columns, page borders, vertical alignment), which an
-// OpenDocument text saved back does not keep (core/convert/text reports them lost).
-function withoutPageDesign(setup: DocxPageSetup): boolean {
-	return setup.columns?.widths === undefined && setup.pageBorders === undefined && setup.verticalAlignment === undefined
+// The section whose page each section is on: one that starts on the page before it shows that page's setup (an ODF
+// text:section and the text after it, Part 3 §5.4), any other its own.
+function sharedPages(context: DocxEditContext, part: StoryPart, states: readonly SectionState[]): readonly number[] {
+	let page = 0
+
+	return states.map(state => {
+		if (!continues(context, part, state)) page = state.index
+
+		return page
+	})
 }
 
-// Whether the page design commands (page colour, borders, vertical alignment, unequal columns, watermark) are kept by
-// the document's format.
-export function pageDesignSupported(context: DocxEditContext): boolean {
-	return context.format !== "odt"
+// The sections that take columns with section `index`: a text:section of an OpenDocument text has them for all the parts
+// breaks made in it split it into (known by the text after it, on the last one's page).
+function columnedWith(context: DocxEditContext, part: StoryPart, states: readonly SectionState[], index: number): readonly number[] {
+	const state = states[index]
+
+	if (context.format !== "odt" || state === undefined) return [index]
+
+	const { base } = editOf(state)
+	const parts = states.filter(other => editOf(other).base === base).map(other => other.index)
+
+	return opensInColumns(context, part, states, parts[parts.length - 1] ?? index) ? parts : [index]
+}
+
+// Whether section `index` of a page others share may have `count` columns: an ODF text:section has some of its own,
+// the page's are those of all the text on it.
+function ownColumns(
+	context: DocxEditContext,
+	part: StoryPart,
+	states: readonly SectionState[],
+	index: number,
+	page: number,
+	count: number
+): boolean {
+	const now = columnCount(context, part, states[index])
+	const pageColumns = opensInColumns(context, part, states, page) ? 1 : columnCount(context, part, states[page])
+
+	return count > 1 && now !== 1 && now !== pageColumns
+}
+
+// Whether `given` asks for the columns a section has (one column has nothing beside its count).
+function sameColumns(given: NonNullable<DocxPageSetup["columns"]>, own: ColumnsProps): boolean {
+	return (
+		own.equalWidth !== false &&
+		given.widths === undefined &&
+		given.count === own.count &&
+		(given.count === 1 || ((given.space ?? own.space) === own.space && (given.separator ?? own.separator) === own.separator))
+	)
+}
+
+function refersToAny(set: HeaderFooterSet): boolean {
+	return HEADER_TYPES.some(type => set[type] >= 0)
+}
+
+// Whether `given` asks for page numbers other than a section's own.
+function changesPageNumbers(given: NonNullable<DocxPageSetup["pageNumbers"]>, own: PageNumbering): boolean {
+	return (
+		(given.start !== undefined && given.start !== (own.start ?? null)) ||
+		(given.format !== undefined && given.format !== (own.format ?? "decimal"))
+	)
+}
+
+// Word's line numbers' distance from the text when the file gives none ("Auto": a quarter inch, as layout takes it).
+export const LINE_NUMBER_DISTANCE = 360
+
+// Whether `given` is a section's line numbering as it is (`own`: w:countBy 0 shows none, and page.setup numbers from 1).
+function sameLineNumbers(given: NonNullable<DocxPageSetup["lineNumbers"]> | null, own: LineNumbering | undefined): boolean {
+	const numbered = own !== undefined && own.countBy !== 0
+
+	if (given === null || !numbered) return given === null && !numbered
+
+	return (
+		given.countBy === (own.countBy ?? 1) &&
+		(given.start ?? 1) === Math.max(1, own.start ?? 1) &&
+		(given.distance ?? LINE_NUMBER_DISTANCE) === (own.distance ?? LINE_NUMBER_DISTANCE) &&
+		(given.restart ?? "newPage") === (own.restart ?? "newPage")
+	)
 }
 
 // The page colour as edited: six hex digits, "" for none (the source's as shown).

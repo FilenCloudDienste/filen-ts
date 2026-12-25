@@ -12,7 +12,7 @@ import {
 	SquareCheckIcon,
 	TableIcon
 } from "lucide-react"
-import { DOCX_SHAPE_GALLERY, type DocxShapeGalleryGroup } from "@filen/office/core/docx/edit"
+import { DOCX_SHAPE_GALLERY, type DocxSectionBreak, type DocxShapeGalleryGroup } from "@filen/office/core/docx/edit"
 import { INSERT_CHART_TYPES } from "@filen/office/core/presentation"
 import { SMARTART_LAYOUTS, type SmartArtCategory } from "@filen/office/core/smartart"
 import { docxSmartArtPreview } from "@filen/office/react/docx"
@@ -161,15 +161,24 @@ export function TableMenu(props: DocxCommandProps) {
 	)
 }
 
-// Breaks ▾ (Insert and Layout): page, column and line breaks, then each kind of section break.
-export function DocxBreaksMenu(props: DocxCommandProps) {
+// Breaks ▾ (Insert and Layout): page, column and line breaks, then each kind of section break, those the document's
+// format does not hold (`sectionBreaks`) off.
+export function DocxBreaksMenu({
+	sectionBreaks,
+	...props
+}: DocxCommandProps & { sectionBreaks?: readonly DocxSectionBreak[] | undefined }) {
 	const { t } = useTranslation("preview")
 	const label = (key: PreviewKey): string => t(key)
 	const entries = [
 		...commandEntry(props, "insert.pageBreak", label),
 		...commandEntry(props, "insert.columnBreak", label),
 		...commandEntry(props, "insert.lineBreak", label),
-		...variantEntries(props, "insert.sectionBreak", label)
+		...variantEntries(props, "insert.sectionBreak", label).map(entry => ({
+			...entry,
+			disabled:
+				entry.disabled === true ||
+				(entry.command?.type === "insert.sectionBreak" && sectionBreaks?.includes(entry.command.kind) === false)
+		}))
 	]
 
 	if (entries.length === 0) {

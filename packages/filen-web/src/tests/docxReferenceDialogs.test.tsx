@@ -19,6 +19,7 @@ const targets = vi.hoisted(() => ({
 	bookmarks: []
 }))
 const refusal = vi.hoisted(() => ({ value: undefined as "body" | "self" | undefined }))
+const opendocument = vi.hoisted(() => ({ value: false }))
 const bodyWalks = vi.hoisted(() => ({ count: 0 }))
 
 vi.mock("@filen/office/core/docx/paged", () => ({
@@ -28,7 +29,9 @@ vi.mock("@filen/office/core/docx/paged", () => ({
 		return targets
 	},
 	docxBookmarks: () => [{ name: "Total" }, { name: "bookmark=id.30j0zll" }, { name: "Two words" }],
-	docxCaptionLabels: () => targets.labels
+	docxCaptionLabels: () => targets.labels,
+	commandHeldOf: (_editor: unknown, command: { show: string; hyperlink: boolean; position: boolean }) =>
+		!opendocument.value || (command.show === "page" && command.hyperlink && !command.position)
 }))
 // A native select in place of the popup one (jsdom has no layout for it to open in).
 vi.mock("@/features/preview/components/docxFields", async importOriginal => ({
@@ -69,6 +72,7 @@ afterAll(() => {
 afterEach(() => {
 	cleanup()
 	refusal.value = undefined
+	opendocument.value = false
 	bodyWalks.count = 0
 })
 
@@ -135,6 +139,26 @@ describe("References dialogs", () => {
 			show: "page",
 			hyperlink: true,
 			position: true
+		})
+	})
+
+	it("offers the page number alone, as a link, where the document holds no other reference", () => {
+		const run = vi.fn(() => true)
+
+		opendocument.value = true
+		render(createElement(DocxCrossReferenceDialog, { editor, enabled: () => true, run, close: () => undefined }))
+		expect(screen.getAllByRole("option").map(option => option.getAttribute("value"))).not.toContain("text")
+		expect(screen.queryByRole("switch", { name: "previewDocxRefHyperlink" })).toBeNull()
+		expect(screen.queryByRole("switch", { name: "previewDocxRefIncludePosition" })).toBeNull()
+
+		fireEvent.click(screen.getByRole("button", { name: "1 Methods" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "1 Methods" })))
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "paragraph", pos: 0 },
+			show: "page",
+			hyperlink: true,
+			position: false
 		})
 	})
 

@@ -11,6 +11,7 @@ import {
 	type DocxEditorCommandType
 } from "@filen/office/core/docx/edit"
 import {
+	commandHeldOf,
 	docxBookmarks,
 	docxCaptionLabels,
 	docxReferenceTargets,
@@ -312,6 +313,21 @@ function bookmarksOnly(editor: PagedEditor): DocxReferenceTargets {
 	return { headings: [], numbered: [], captions: [], labels: [], notes: [], bookmarks: docxBookmarks(editor) }
 }
 
+function shownValue(show: ReferenceShow): DocxCrossReferenceShow {
+	return show.startsWith("caption-") ? "text" : (show as DocxCrossReferenceShow)
+}
+
+// Whether the document's format holds a reference showing `show`, whatever it refers to.
+function referenceHeld(editor: PagedEditor, show: ReferenceShow, hyperlink: boolean, position: boolean): boolean {
+	return commandHeldOf(editor, {
+		type: "crossref.insert",
+		target: { kind: "paragraph", pos: 0 },
+		show: shownValue(show),
+		hyperlink,
+		position
+	})
+}
+
 export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxReferenceDialogProps) {
 	const { t } = useTranslation("preview")
 	const [inBody] = useState(() => editor.session === editor.body.session)
@@ -321,7 +337,10 @@ export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxRe
 		return { ...found, bookmarks: usableBookmarks(found.bookmarks) }
 	})
 	const [kind, setKind] = useState<ReferenceKind>(inBody ? "heading" : "bookmark")
-	const [show, setShow] = useState<ReferenceShow>(showsOf(kind)[0] ?? "text")
+	// Those the document's format holds: an OpenDocument text a page number alone, as a link.
+	const heldShows = (of: ReferenceKind): readonly ReferenceShow[] =>
+		showsOf(of).filter(value => referenceHeld(editor, value, true, false))
+	const [show, setShow] = useState<ReferenceShow>(heldShows(kind)[0] ?? "text")
 	const [selected, setSelected] = useState(-1)
 	const [hyperlink, setHyperlink] = useState(true)
 	const [position, setPosition] = useState(false)
@@ -330,8 +349,9 @@ export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxRe
 	const part: DocxCaptionPart = show.startsWith("caption-") ? (show.slice("caption-".length) as DocxCaptionPart) : "whole"
 	const items = itemsOf(targets, kind, part)
 	const item = items[selected]
-	const showValue: DocxCrossReferenceShow = show.startsWith("caption-") ? "text" : (show as DocxCrossReferenceShow)
-	const offersPosition = showValue !== "position"
+	const showValue = shownValue(show)
+	const offersPosition = showValue !== "position" && referenceHeld(editor, show, true, true)
+	const offersPlain = referenceHeld(editor, show, false, false)
 	const command =
 		item === undefined
 			? undefined
@@ -378,14 +398,14 @@ export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxRe
 				items={kinds}
 				onChange={next => {
 					setKind(next)
-					setShow(showsOf(next)[0] ?? "text")
+					setShow(heldShows(next)[0] ?? "text")
 					setSelected(-1)
 				}}
 			/>
 			<DocxChoiceField
 				label={t("previewDocxRefShow")}
 				value={show}
-				items={showsOf(kind).map(value => ({ value, label: t(SHOW_LABELS[value]) }))}
+				items={heldShows(kind).map(value => ({ value, label: t(SHOW_LABELS[value]) }))}
 				onChange={setShow}
 			/>
 			{items.length === 0 ? (
@@ -406,14 +426,16 @@ export function DocxCrossReferenceDialog({ editor, enabled, run, close }: DocxRe
 					{t("previewDocxRefSelf")}
 				</p>
 			) : null}
-			<Field orientation="horizontal">
-				<FieldLabel htmlFor={linkId}>{t("previewDocxRefHyperlink")}</FieldLabel>
-				<Switch
-					id={linkId}
-					checked={hyperlink}
-					onCheckedChange={setHyperlink}
-				/>
-			</Field>
+			{offersPlain ? (
+				<Field orientation="horizontal">
+					<FieldLabel htmlFor={linkId}>{t("previewDocxRefHyperlink")}</FieldLabel>
+					<Switch
+						id={linkId}
+						checked={hyperlink}
+						onCheckedChange={setHyperlink}
+					/>
+				</Field>
+			) : null}
 			{offersPosition ? (
 				<Field orientation="horizontal">
 					<FieldLabel htmlFor={positionId}>{t("previewDocxRefIncludePosition")}</FieldLabel>

@@ -25,7 +25,8 @@ import {
 } from "../edit/index"
 import { writesUnholdableText } from "../edit/commands/base"
 import type { DocxEditContext } from "../edit/context"
-import { commandAllowed } from "../edit/protection"
+import { formatHoldsCommand, headerPartHeld } from "../edit/formatSupport"
+import { commandAllowed, intoOpenRange, openRangeStart } from "../edit/protection"
 import { DISPLAY_ONLY } from "../edit/session"
 import { withTableGeometry } from "../edit/tables/laid"
 import { docStyleChanges } from "../edit/styleChanges"
@@ -282,6 +283,14 @@ export class PagedEditor {
 	}
 
 	private edited(session: DocxEditorSession): EditedStory {
+		// The caret a story opens with, before the marker of an open range its first paragraph starts with.
+		if (!session.readOnly) {
+			const { doc, selection } = session.state
+			const inside = intoOpenRange(session, doc, selection)
+
+			if (inside !== selection) session.dispatch(session.state.tr.setSelection(inside))
+		}
+
 		const edits = new StoryEdits(this.edits, session.story, session.state.doc, session.context)
 		const region = STORY_REGIONS[session.story.story.kind]
 		const index = new PageIndex(edits, region ?? Region.TEXTBOX)
@@ -456,13 +465,28 @@ export class PagedEditor {
 		this.searchList = undefined
 	}
 
+	// Whether a story shown on the pages is one to enter: one that opens read-only for a reason of its own (more than the
+	// body's `own`: a text box until its fallback is written) is not, nor a header or footer the format keeps no text of.
+	private enterable(story: number, own: number): boolean {
+		const context = this.body.session.context
+		const target = this.edits.model.stories[story]
+
+		if (target === undefined || !ordinaryNote(target)) return false
+
+		const part = this.edits.model.parts[target.part]
+
+		return (
+			readOnlyReasons(context, target, false, part).length === own &&
+			((target.kind !== "header" && target.kind !== "footer") || headerPartHeld(context, part))
+		)
+	}
+
 	private searchOrderNow(): readonly number[] {
 		const cached = this.searchOrder
 
 		if (cached?.pages === this.pagesVersion && cached.headers === this.headersHidden) return cached.stories
 
-		const context = this.body.session.context
-		const own = readOnlyReasons(context, this.body.session.story.story, false).length
+		const own = readOnlyReasons(this.body.session.context, this.body.session.story.story, false).length
 		const seen = new Set<number>()
 		const stories: number[] = []
 
@@ -475,11 +499,9 @@ export class PagedEditor {
 				seen.add(box.story)
 
 				// Headers and footers are not shown in Mobile view; stories storyAt passes over are not entered.
-				const target = this.edits.model.stories[box.story]
 				const shown = !this.headersHidden || (box.region !== Region.HEADER && box.region !== Region.FOOTER)
 
-				if (shown && target !== undefined && ordinaryNote(target) && readOnlyReasons(context, target, false).length === own)
-					stories.push(box.story)
+				if (shown && this.enterable(box.story, own)) stories.push(box.story)
 			}
 		}
 
@@ -497,7 +519,7 @@ export class PagedEditor {
 
 		if (target === undefined) return undefined
 
-		const doc = (this.searchBuilder ??= new DocxDocBuilder(this.body.session.context, "eager")).build(target)
+		const doc = this.builtBy((this.searchBuilder ??= new DocxDocBuilder(this.body.session.context, "eager")), target)
 
 		this.searchBuilt.set(story, doc)
 
@@ -534,7 +556,9 @@ export class PagedEditor {
 		}
 
 		// A document Find built for it is its session's (built alike: positions found in it hold).
-		const built = this.searchBuilt.get(story)
+		const built =
+			this.searchBuilt.get(story) ??
+			(this.edits.addedStory(story) ? this.builtBy(new DocxDocBuilder(this.body.session.context), target) : undefined)
 
 		this.searchBuilt.delete(story)
 
@@ -545,6 +569,14 @@ export class PagedEditor {
 				...(built === undefined ? {} : { built })
 			})
 		)
+	}
+
+	// The document of `story`: a text box of a header, footer or note the editor copied is in a part only the derived
+	// model has.
+	private builtBy(builder: DocxDocBuilder, story: Story): StoryDoc {
+		const model = this.edits.model
+
+		return this.edits.addedStory(story.index) ? builder.build(story, model.partOf(story), model.drawings) : builder.build(story)
 	}
 
 	// Adds a story of `kind` (a new note, comment, header or footer) with one empty paragraph and returns its
@@ -692,8 +724,7 @@ export class PagedEditor {
 
 	// The story other than the body whose area on page `page` holds point (x, y), or -1: a text box, a note,
 	// a header or a footer, found by the lines each laid out there (from the pages' sources); a header or
-	// footer also takes the margin above or below the body's lines, as in Word. Stories that would open
-	// read-only for a reason of their own (a text box until its fallback is written) are passed over.
+	// footer also takes the margin above or below the body's lines, as in Word. Stories not to enter are passed over.
 	storyAt(page: number, x: number, y: number): number {
 		const list = this.page(page)
 
@@ -701,17 +732,11 @@ export class PagedEditor {
 
 		const regions = regionsOf(list)
 		const band = regions.band
-		const context = this.body.session.context
-		const own = readOnlyReasons(context, this.body.session.story.story, false).length
-		const enterable = (story: number): boolean => {
-			const target = this.edits.model.stories[story]
-
-			return target !== undefined && ordinaryNote(target) && readOnlyReasons(context, target, false).length === own
-		}
+		const own = readOnlyReasons(this.body.session.context, this.body.session.story.story, false).length
 
 		for (const region of REGION_ORDER) {
 			for (const box of regions.boxes) {
-				if (box.region !== region || !enterable(box.story)) continue
+				if (box.region !== region || !this.enterable(box.story, own)) continue
 
 				// Headers and footers span the page; text boxes and notes are where their column of lines is.
 				const inside =
@@ -1019,7 +1044,13 @@ export class PagedEditor {
 
 			return done
 		}
-		if (info.write && (this.body.session.readOnly || !commandAllowed(this.session, command.type))) return false
+		if (
+			info.write &&
+			(this.body.session.readOnly ||
+				!commandAllowed(this.session, command.type) ||
+				!formatHoldsCommand(this.body.session.context, command))
+		)
+			return false
 
 		const handler = documentHandler(command.type)
 		const context = this.commandContext()
@@ -2101,8 +2132,8 @@ export class PagedEditor {
 	}
 
 	selectWord(pos: number): boolean {
-		const range = this.geometry.wordRange(pos)
 		const state = this.session.state
+		const range = this.geometry.wordRange(openRangeStart(this.session, state.doc, pos))
 
 		return this.apply(state.tr.setSelection(textSelection(state.doc, range.from, range.to)), -1, undefined)
 	}
@@ -2187,7 +2218,12 @@ export class PagedEditor {
 		const state = this.session.state
 		const anchor = extend ? state.selection.anchor : hit.pos
 
-		return this.apply(state.tr.setSelection(textSelection(state.doc, anchor, hit.pos)), hit.affinity, keepGoal ? this.goal : undefined)
+		return this.apply(
+			state.tr.setSelection(textSelection(state.doc, anchor, hit.pos)),
+			hit.affinity,
+			keepGoal ? this.goal : undefined,
+			true
+		)
 	}
 
 	// The x vertical motion keeps (the caret's own when none was kept).
@@ -2198,11 +2234,14 @@ export class PagedEditor {
 		return caret?.turn !== undefined ? caret.x : (this.goal ?? caret?.x)
 	}
 
-	private apply(tr: Transaction, affinity: Affinity, goal: number | undefined): boolean {
+	// `stepping`: arrow keys may leave an open range by the place before its marker (edit/invariants/openRanges.ts);
+	// anything else that puts the selection there goes into the range.
+	private apply(tr: Transaction, affinity: Affinity, goal: number | undefined, stepping = false): boolean {
 		this.keepMotion = true
 
 		try {
-			const applied = this.session.dispatch(tr.scrollIntoView())
+			const selection = stepping ? tr.selection : intoOpenRange(this.session, tr.doc, tr.selection)
+			const applied = this.session.dispatch((selection === tr.selection ? tr : tr.setSelection(selection)).scrollIntoView())
 
 			if (applied) {
 				this.affinityValue = affinity

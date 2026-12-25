@@ -53,7 +53,7 @@ afterEach(() => {
 
 function controls(mode: DocxProtectionMode, found?: DocxDocumentProtection, onGoToClosed = vi.fn()) {
 	const set = vi.fn((_setting: DocxProtectionSetting | undefined) => undefined)
-	const value: DocxProtectionControls = { mode, canStart: true, read: () => found, set }
+	const value: DocxProtectionControls = { mode, formatting: found?.formatting === true, canStart: true, read: () => found, set }
 	const ribbon = renderRibbon({ protection: value, onGoToClosed })
 
 	fireEvent.click(screen.getByRole("tab", { name: "Review" }))
@@ -104,6 +104,23 @@ describe("Review > Protect", () => {
 
 		expect(await screen.findByText(t("previewDocxUnprotectBody"))).toBeTruthy()
 		expect(guarded).not.toHaveBeenCalled()
+	})
+
+	it("stops a protection that limits formatting alone with its password, starting no other over it", async () => {
+		const set = controls("none", { edit: "none", formatting: true, password: HASH })
+
+		expect(screen.queryByRole("button", { name: t("previewDocxRestrictEditing") })).toBeNull()
+		expect(screen.getByRole<HTMLButtonElement>("button", { name: t("previewDocxLockTracking") }).disabled).toBe(true)
+		fireEvent.click(screen.getByRole("button", { name: t("previewDocxStopProtection") }))
+
+		const field = await screen.findByLabelText(t("previewDocxUnprotectPassword"))
+
+		expect(set).not.toHaveBeenCalled()
+		fireEvent.change(field, { target: { value: "pw" } })
+		fireEvent.click(screen.getByRole("button", { name: t("previewDocxUnprotectAction") }))
+		await waitFor(() => {
+			expect(set).toHaveBeenCalledWith(undefined)
+		})
 	})
 })
 
@@ -262,7 +279,7 @@ describe("Review > Protect's dialogs", () => {
 		set.ribbon.rerender(
 			<DocxEditToolbar
 				{...set.ribbon.props}
-				protection={{ mode: "none", canStart: true, read: () => undefined, set: later }}
+				protection={{ mode: "none", formatting: false, canStart: true, read: () => undefined, set: later }}
 			/>
 		)
 		hashing.finish()

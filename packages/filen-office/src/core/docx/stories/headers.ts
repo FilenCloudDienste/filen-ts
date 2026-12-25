@@ -1,6 +1,7 @@
 import { Fragment } from "prosemirror-model"
 import { TextSelection } from "prosemirror-state"
 import type { DocxEditContext } from "../edit/context"
+import { addsHeaderParts, headerPartHeld } from "../edit/formatSupport"
 import { builtInStyleId } from "../edit/formats"
 import { markInternal } from "../edit/invariants/index"
 import { docxSchema } from "../edit/schema"
@@ -146,8 +147,24 @@ function writable(editor: PagedEditor): boolean {
 	return !editor.body.session.readOnly && editor.pageCount > 0 && editor.headersShown && !editor.suspended
 }
 
-export function canEditHeader(editor: PagedEditor): boolean {
-	return writable(editor)
+// Whether the caret's page has a header (footer) to edit, or one can be made for it.
+export function canEditHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean {
+	return writable(editor) && (addsHeaderParts(editor.body.session.context) || showsStory(editor, kind))
+}
+
+// Whether the caret's page shows a header (footer).
+function showsStory(editor: PagedEditor, kind: DocxHeaderKind): boolean {
+	const shown = shownType(editor, caretPage(editor))
+	const section = shown === undefined ? undefined : editor.edits.model.sections[shown.section]
+
+	return shown !== undefined && section !== undefined && editable(editor, setOf(section, kind, true)[shown.type])
+}
+
+// Whether header or footer `story` (negative: none) is one to edit: the document's format keeps what is typed in it.
+function editable(editor: PagedEditor, story: number): boolean {
+	const { stories, parts } = editor.edits.model
+
+	return story >= 0 && headerPartHeld(editor.body.session.context, parts[stories[story]?.part ?? -1])
 }
 
 type AddStory = (kind: DocxHeaderKind, id?: string, template?: StoryTemplate) => DocxEditorSession | undefined
@@ -155,8 +172,10 @@ type AddStory = (kind: DocxHeaderKind, id?: string, template?: StoryTemplate) =>
 // A new header or footer story, outside the undo history (the section edit referring to it is what undoes):
 // a copy of story `copy` (the one an unlinked section showed; undefined where one cannot be made whole: nothing is
 // dropped), else one empty paragraph of the Header or Footer style (added for section `section` when the document
-// lacks it: its tabs are that section's).
+// lacks it: its tabs are that section's). Undefined where the document's format adds none.
 export function newStory(editor: PagedEditor, kind: DocxHeaderKind, section: number, copy?: number): number | undefined {
+	if (!addsHeaderParts(editor.body.session.context)) return undefined
+
 	const copied = copy === undefined ? undefined : copyOf(editor, copy)
 
 	if (copy !== undefined && copied === undefined) return undefined
@@ -281,7 +300,7 @@ function withReference(
 // goes to the first section of the run of sections showing none of the type, so all of them show it (they are
 // linked), as Word does.
 export function editHeader(editor: PagedEditor, kind: DocxHeaderKind, page: number = caretPage(editor)): boolean {
-	if (!canEditHeader(editor)) return false
+	if (!writable(editor)) return false
 
 	const shown = shownType(editor, page)
 
@@ -294,7 +313,7 @@ export function editHeader(editor: PagedEditor, kind: DocxHeaderKind, page: numb
 
 	const effective = setOf(state, kind, true)[shown.type]
 
-	if (effective >= 0) return enter(editor, effective, page)
+	if (effective >= 0) return editable(editor, effective) && enter(editor, effective, page)
 
 	let first = shown.section
 
@@ -355,7 +374,7 @@ export function toggleLink(editor: PagedEditor): boolean {
 		const showing = now === undefined ? -1 : setOf(now, kind, true)[shown.type]
 
 		if (!linked) return false
-		if (showing >= 0) return enter(editor, showing, page)
+		if (editable(editor, showing)) return enter(editor, showing, page)
 
 		editor.exitStory()
 
@@ -379,12 +398,7 @@ export function toggleLink(editor: PagedEditor): boolean {
 
 // Whether the caret's page shows a header (footer) to remove.
 export function canRemove(editor: PagedEditor, kind: DocxHeaderKind): boolean {
-	if (!writable(editor)) return false
-
-	const shown = shownType(editor, caretPage(editor))
-	const section = shown === undefined ? undefined : editor.edits.model.sections[shown.section]
-
-	return shown !== undefined && section !== undefined && setOf(section, kind, true)[shown.type] >= 0
+	return writable(editor) && showsStory(editor, kind)
 }
 
 // Removes the header (footer) the caret's page shows: every section referring to it loses the reference, so the
@@ -443,9 +457,9 @@ export function removeHeader(editor: PagedEditor, kind: DocxHeaderKind): boolean
 }
 
 // After a switch that changes which header and footer a page shows: the one the page edited on shows now is
-// entered (made where it has none, as Word shows it ready to type in).
+// entered (made where it has none, as Word shows it ready to type in), the body where none can be made.
 function reenter(editor: PagedEditor, kind: DocxHeaderKind | undefined, page: number, done: boolean): boolean {
-	if (done && kind !== undefined) editHeader(editor, kind, page)
+	if (done && kind !== undefined && !editHeader(editor, kind, page)) editor.exitStory()
 
 	return done
 }

@@ -46,6 +46,7 @@ import {
 	type DocxEditorCommandInfo,
 	type DocxEditorSnapshot,
 	type DocxFontChoice,
+	type DocxSectionBreak,
 	type LockReason
 } from "@filen/office/core/docx/edit"
 import type { DocxStyleEntry } from "@filen/office/core/docx/paged"
@@ -88,7 +89,7 @@ import { DocxBordersMenu, DocxParagraphShadingButton } from "@/features/preview/
 import { DocxPageColorButton } from "@/features/preview/components/docxPageDesign"
 import { docxInsertGroups, docxReferencesGroups, docxReviewGroups, docxTableGroups } from "@/features/preview/components/docxRibbonGroups"
 import { DocxProtectDialogs, type DocxProtectRequest, type DocxProtectionControls } from "@/features/preview/components/docxRestrictEditing"
-import type { DocxTableBorderTools } from "@/features/preview/components/docxTableMenu"
+import type { DocxTableBorderTools, DocxTableTabProps } from "@/features/preview/components/docxTableMenu"
 import { reflowCommands } from "@/features/preview/components/docxReflow.logic"
 import {
 	DOCX_ZOOM_FITS,
@@ -221,6 +222,10 @@ export interface DocxEditToolbarProps {
 	review?: ReviewView | undefined
 	// Restrict Editing, Stop Protection and Lock Tracking (undefined: not offered).
 	protection?: DocxProtectionControls | undefined
+	// The section breaks the document's format holds (undefined: every kind).
+	sectionBreaks?: readonly DocxSectionBreak[] | undefined
+	// Whether it holds what a command makes (undefined: everything), for the Table tab's choices.
+	commandHeld?: DocxTableTabProps["commandHeld"]
 	zoom: number
 	// Zoom follows the width of the view.
 	zoomFit: boolean
@@ -1101,7 +1106,12 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 					width: 96,
 					priority: 2,
 					single: true,
-					content: <DocxBreaksMenu {...slotProps(BREAKS)} />
+					content: (
+						<DocxBreaksMenu
+							{...slotProps(BREAKS)}
+							sectionBreaks={props.sectionBreaks}
+						/>
+					)
 				},
 				{
 					id: "paragraph",
@@ -1323,7 +1333,12 @@ export function DocxEditToolbar(props: DocxEditToolbarProps) {
 			break
 		}
 		case "table":
-			groups.push(...docxTableGroups({ ...slotProps(TABLE_SLOT), theme: props.theme, borders: props.tableBorders }, t))
+			groups.push(
+				...docxTableGroups(
+					{ ...slotProps(TABLE_SLOT), theme: props.theme, borders: props.tableBorders, commandHeld: props.commandHeld },
+					t
+				)
+			)
 			break
 		case "picture":
 			groups.push({

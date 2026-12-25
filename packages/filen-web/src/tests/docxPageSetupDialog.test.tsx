@@ -2,19 +2,26 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
-import type { DocxCurrentPageSetup, PagedEditor } from "@filen/office/core/docx/paged"
+import type { DocxCurrentPageSetup, PagedEditor, pageSetupSupportOf } from "@filen/office/core/docx/paged"
 import "@/lib/i18n"
 
 // Page setup as one dialog: prefilled lengths kept to the twip whatever two fields show, negative top and
 // bottom margins, Custom staying chosen, "Whole document" applying the section's setup everywhere, and a
 // refusal keeping the dialog open with why.
 
-const setup = vi.hoisted(() => ({ current: undefined as DocxCurrentPageSetup | undefined, design: true }))
+type Support = ReturnType<typeof pageSetupSupportOf>
+
+const setup = vi.hoisted(() => ({
+	current: undefined as DocxCurrentPageSetup | undefined,
+	design: true,
+	support: undefined as Support | undefined
+}))
 
 vi.mock("@filen/office/core/docx/paged", async () => ({
 	...(await vi.importActual<typeof import("@filen/office/core/docx/paged")>("@filen/office/core/docx/paged")),
 	currentPageSetup: () => setup.current,
-	pageDesignSupportedOf: () => setup.design
+	pageDesignSupportedOf: () => setup.design,
+	pageSetupSupportOf: () => setup.support
 }))
 
 const { DocxPageSetupDialog } = await import("@/features/preview/components/docxPageSetupDialog")
@@ -32,9 +39,35 @@ const LETTER: DocxCurrentPageSetup = {
 	lineNumbers: null
 }
 
-function renderDialog(applies = true, current = LETTER, design = true) {
+const WORD: Support = {
+	page: true,
+	verticalAlignment: true,
+	mirrorMargins: true,
+	pageNumbers: true,
+	lineNumbers: true,
+	unequalColumns: true
+}
+const ODT: Support = {
+	page: true,
+	verticalAlignment: false,
+	mirrorMargins: true,
+	pageNumbers: false,
+	lineNumbers: false,
+	unequalColumns: false
+}
+const RTF: Support = {
+	page: true,
+	verticalAlignment: true,
+	mirrorMargins: false,
+	pageNumbers: true,
+	lineNumbers: true,
+	unequalColumns: true
+}
+
+function renderDialog(applies = true, current = LETTER, support = WORD) {
 	setup.current = current
-	setup.design = design
+	setup.design = support === WORD
+	setup.support = support
 
 	const execute = vi.fn(() => applies)
 	const onInputDone = vi.fn()
@@ -166,7 +199,7 @@ describe("DocxPageSetupDialog", () => {
 				]
 			}
 		}
-		const { execute } = renderDialog(true, left, false)
+		const { execute } = renderDialog(true, left, ODT)
 
 		fireEvent.click(screen.getByRole("combobox", { name: "Columns" }))
 		expect(await screen.findByRole("option", { name: "Left" })).toBeTruthy()
@@ -238,5 +271,64 @@ describe("DocxPageSetupDialog", () => {
 		expect(execute).toHaveBeenCalledTimes(1)
 		expect(onInputDone).not.toHaveBeenCalled()
 		expect(screen.getByRole("alert").textContent).toBe("These settings can't be saved in this document. Try other values.")
+	})
+
+	it("gives every section Right columns in a document saved as RTF, which keeps no page borders", async () => {
+		const { execute } = renderDialog(true, LETTER, RTF)
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Columns" }))
+		choose(await screen.findByRole("option", { name: "Right" }))
+		fireEvent.click(screen.getByRole("combobox", { name: "Apply to" }))
+		choose(await screen.findByRole("option", { name: "Whole document" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute.mock.lastCall).toMatchObject([{ columns: { count: 2, widths: [{}, {}] }, verticalAlignment: "top" }])
+		expect(execute.mock.lastCall).not.toMatchObject([{ pageBorders: expect.anything() as unknown }])
+	})
+
+	it("offers a document saved as RTF only what it keeps, the vertical alignment for every section", async () => {
+		const { execute } = renderDialog(true, LETTER, RTF)
+
+		expect(screen.queryByRole("switch", { name: "Mirror margins" })).toBeNull()
+		expect(screen.getByRole("combobox", { name: "Line numbers" })).toBeTruthy()
+		expect(screen.queryByRole("combobox", { name: "Page borders" })).toBeNull()
+		expect(screen.getByRole("combobox", { name: "Vertical alignment" })).toBeTruthy()
+		expect(screen.getByRole("textbox", { name: "Start page numbers at" })).toBeTruthy()
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Margins" }))
+		expect(await screen.findByRole("option", { name: "Normal" })).toBeTruthy()
+		expect(screen.queryByRole("option", { name: "Mirrored" })).toBeNull()
+		fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" })
+
+		fireEvent.click(screen.getByRole("combobox", { name: "Apply to" }))
+		choose(await screen.findByRole("option", { name: "Whole document" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenCalledWith({
+			type: "page.setup",
+			size: { width: 12_240, height: 15_840 },
+			orientation: "portrait",
+			margins: { top: 1440, bottom: 1440, left: 1441, right: 1440 },
+			columns: { count: 1 },
+			verticalAlignment: "top",
+			lineNumbers: null,
+			scope: "document"
+		})
+	})
+
+	it("offers mirror margins alone while the page cannot change", () => {
+		const { execute } = renderDialog(true, LETTER, { ...ODT, page: false })
+
+		expect(screen.queryAllByRole("combobox")).toEqual([])
+		expect(screen.queryAllByRole("textbox")).toEqual([])
+		fireEvent.click(screen.getByRole("switch", { name: "Mirror margins" }))
+		fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+		expect(execute).toHaveBeenCalledWith({ type: "page.setup", mirrorMargins: true, scope: "section" })
+	})
+
+	it("offers an OpenDocument text no line numbers, page numbering or vertical alignment", () => {
+		renderDialog(true, LETTER, ODT)
+		expect(screen.queryByRole("combobox", { name: "Line numbers" })).toBeNull()
+		expect(screen.getByRole("switch", { name: "Mirror margins" })).toBeTruthy()
+		expect(screen.queryByRole("textbox", { name: "Start page numbers at" })).toBeNull()
+		expect(screen.queryByRole("combobox", { name: "Vertical alignment" })).toBeNull()
 	})
 })

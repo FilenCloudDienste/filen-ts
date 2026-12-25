@@ -16,7 +16,9 @@ import { PAGE_MIN_TWIPS } from "../../styles/resolve"
 
 // Headers and footers, section breaks and page setup.
 
-export type DocxSectionBreak = "nextPage" | "continuous" | "evenPage" | "oddPage"
+export const DOCX_SECTION_BREAKS = ["nextPage", "continuous", "evenPage", "oddPage"] as const
+
+export type DocxSectionBreak = (typeof DOCX_SECTION_BREAKS)[number]
 export type DocxOrientation = "portrait" | "landscape"
 // ST_NumberFormat values Word offers for page numbers.
 export const DOCX_PAGE_NUMBER_FORMATS = ["decimal", "upperRoman", "lowerRoman", "upperLetter", "lowerLetter", "numberInDash"] as const
@@ -201,7 +203,7 @@ export const SECTION_COMMANDS: readonly DocxCommandInfo<SectionCommand["type"]>[
 	{ type: "page.watermark", labelKey: "docx.page.watermark", icon: "watermark", group: "section", input: "watermark", ...document }
 ]
 
-const BREAKS = new Set<string>(["nextPage", "continuous", "evenPage", "oddPage"])
+const BREAKS = new Set<string>(DOCX_SECTION_BREAKS)
 const ORIENTATIONS = new Set<string>(["portrait", "landscape"])
 const FORMATS = new Set<string>(DOCX_PAGE_NUMBER_FORMATS)
 const LINE_RESTARTS = new Set<string>(["newPage", "newSection", "continuous"])

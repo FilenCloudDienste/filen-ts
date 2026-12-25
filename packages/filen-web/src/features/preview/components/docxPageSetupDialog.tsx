@@ -9,7 +9,13 @@ import {
 	type DocxPageAlignment,
 	type DocxPageNumberFormat
 } from "@filen/office/core/docx/edit"
-import { currentPageSetup, pageDesignSupportedOf, type DocxCurrentPageSetup, type PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	currentPageSetup,
+	pageDesignSupportedOf,
+	pageSetupSupportOf,
+	type DocxCurrentPageSetup,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import {
 	MARGIN_PRESETS,
 	PAGE_BORDER_STYLES,
@@ -44,7 +50,8 @@ import type { PreviewKey } from "@/lib/i18n"
 // sits between the top and bottom margins, a box of page borders, where page numbers start and how they are
 // written, line numbers, and whether it applies to the caret's section or the whole document. Prefilled from
 // the caret's section as edited (currentPageSetup); only what changes is sent (everything for the whole
-// document). A refusal keeps the dialog open and says so.
+// document). A refusal keeps the dialog open and says so. While changes are tracked in an OpenDocument text, which
+// records none of a page, only mirror margins are offered.
 
 const FORMAT_LABELS: Readonly<Record<DocxPageNumberFormat, PreviewKey>> = {
 	decimal: "previewDocxNumberDecimal",
@@ -84,6 +91,8 @@ const SIGNED: ReadonlySet<LengthKey> = new Set(["top", "bottom"])
 // What the dialog holds: the choices, and the lengths as typed (in `unit`).
 interface Draft {
 	readonly current: DocxCurrentPageSetup
+	// What of the rest the document keeps, and whether its page can change now (tracking changes in an ODF text).
+	readonly support: ReturnType<typeof pageSetupSupportOf>
 	readonly lengths: Readonly<Record<LengthKey, string>>
 	// The twips each field's length was shown from, while its text is still that: rounding to the unit never
 	// reads as a change.
@@ -121,10 +130,11 @@ function withLengths(draft: Draft, values: Readonly<Partial<Record<LengthKey, nu
 	return { ...draft, lengths, exact }
 }
 
-function draftOf(current: DocxCurrentPageSetup, unit: DocxLengthUnit): Draft {
+function draftOf(current: DocxCurrentPageSetup, support: Draft["support"], unit: DocxLengthUnit): Draft {
 	const form = pageSetupForm(current)
 	const empty: Draft = {
 		current,
+		support,
 		lengths: { width: "", height: "", top: "", bottom: "", left: "", right: "" },
 		exact: {},
 		orientation: form.orientation,
@@ -236,7 +246,7 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 	} = useInputForm(
 		inputRequest,
 		asked => asked.type === "page.setup",
-		() => draftOf(currentPageSetup(editor), unit)
+		() => draftOf(currentPageSetup(editor), pageSetupSupportOf(editor), unit)
 	)
 
 	if (request === null || draft === null) {
@@ -264,15 +274,19 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 				draft.mirrored,
 				orientation === "landscape"
 			)
-	// Page borders, vertical alignment and unequal columns where the document keeps them; elsewhere the section's own
-	// Left or Right columns alone are offered (kept as they are).
+	// Page borders where the document keeps them; the rest is asked one by one. Without unequal columns the section's own
+	// Left or Right ones alone are offered (kept as they are).
 	const design = pageDesignSupportedOf(editor)
-	const command: DocxEditorCommand | null = form === null ? null : pageSetupCommand(draft.current, form, design)
-	const opened = design ? undefined : pageSetupForm(draft.current).columnLayout
+	const { support } = draft
+	const command: DocxEditorCommand | null = form === null ? null : pageSetupCommand(draft.current, form, design, support)
+	const marginPresets = MARGIN_PRESETS.filter(preset => support.mirrorMargins || (preset.mirrored === true) === draft.mirrored)
+	// Where line numbers cannot be set, they stay as they are.
+	const lineNumbers = LINE_NUMBERS.filter(({ value }) => support.lineNumbers || value === (draft.current.lineNumbers?.restart ?? "none"))
+	const opened = support.unequalColumns ? undefined : pageSetupForm(draft.current).columnLayout
 	const columns = [
 		...[1, 2, 3, ...(draft.columns > 3 ? [draft.columns] : [])].map(count => ({ value: String(count), label: String(count) })),
 		...(["left", "right"] as const).flatMap(layout =>
-			design || opened === layout
+			support.unequalColumns || opened === layout
 				? [{ value: layout, label: t(layout === "left" ? "previewDocxColumnsLeft" : "previewDocxColumnsRight") }]
 				: []
 		),
@@ -318,296 +332,314 @@ export function DocxPageSetupDialog({ editor, readOnly, enabled, inputRequest, o
 			}}
 		>
 			<FieldGroup className="grid grid-cols-2 gap-4">
-				<DocxChoiceField
-					label={t("previewDocxPaperSize")}
-					value={paper}
-					items={[
-						...PAPER_SIZES.map(size => ({ value: size.id, label: t(size.label) })),
-						{ value: CUSTOM, label: t("previewDocxCustom") }
-					]}
-					onChange={id => {
-						const size = PAPER_SIZES.find(entry => entry.id === id)
-
-						if (size === undefined) {
-							set({ customPaper: true })
-
-							return
-						}
-
-						const landscape = orientation === "landscape"
-
-						update(previous => ({
-							...withLengths(
-								previous,
-								{ width: landscape ? size.height : size.width, height: landscape ? size.width : size.height },
-								unit
-							),
-							// The shape typed before stays the page's once the preset's lengths show.
-							orientation,
-							customPaper: false
-						}))
-					}}
-				/>
-				<DocxChoiceField
-					label={t("previewDocxOrientation")}
-					value={orientation}
-					items={[
-						{ value: "portrait", label: t("previewDocxPortrait") },
-						{ value: "landscape", label: t("previewDocxLandscape") }
-					]}
-					onChange={chosen => {
-						if (chosen === orientation) {
-							return
-						}
-
-						// The page and its margins turn, as Word's dialog turns them.
-						update(previous => {
-							const turnedPage: Draft = {
-								...previous,
-								orientation: chosen,
-								lengths: { ...previous.lengths, width: previous.lengths.height, height: previous.lengths.width },
-								exact: {
-									...previous.exact,
-									...(previous.exact.height === undefined ? {} : { width: previous.exact.height }),
-									...(previous.exact.width === undefined ? {} : { height: previous.exact.width })
-								}
-							}
-							const turned = turnedMargins(
-								{
-									top: lengthOf(previous, "top", unit),
-									bottom: lengthOf(previous, "bottom", unit),
-									left: lengthOf(previous, "left", unit),
-									right: lengthOf(previous, "right", unit)
-								},
-								chosen === "landscape"
-							)
-
-							return Object.values(turned).some(Number.isNaN) ? turnedPage : withLengths(turnedPage, turned, unit)
-						})
-					}}
-				/>
-				<Length
-					id="docx-page-width"
-					label={t("previewDocxPaperWidth", { unit })}
-					value={draft.lengths.width}
-					onChange={text => {
-						setLength("width", text)
-					}}
-				/>
-				<Length
-					id="docx-page-height"
-					label={t("previewDocxPaperHeight", { unit })}
-					value={draft.lengths.height}
-					onChange={text => {
-						setLength("height", text)
-					}}
-				/>
-				<div className="col-span-2">
-					<DocxChoiceField
-						label={t("previewDocxMargins")}
-						value={margins}
-						items={[
-							...MARGIN_PRESETS.map(preset => ({ value: preset.id, label: t(preset.label) })),
-							{ value: CUSTOM, label: t("previewDocxCustom") }
-						]}
-						onChange={id => {
-							const preset = MARGIN_PRESETS.find(entry => entry.id === id)
-
-							if (preset === undefined) {
-								set({ customMargins: true })
-
-								return
-							}
-
-							const turned = orientation === "landscape" ? turnedMargins(preset.margins, true) : preset.margins
-
-							// Word's gallery sets mirror margins with its Mirrored preset and clears them with the others.
-							update(previous => ({
-								...withLengths(previous, turned, unit),
-								customMargins: false,
-								mirrored: preset.mirrored === true
-							}))
-						}}
-					/>
-				</div>
-				{(["top", "bottom", "left", "right"] as const).map(key => (
-					<Length
-						key={key}
-						id={`docx-margin-${key}`}
-						label={t(
-							key === "top"
-								? "previewDocxMarginTop"
-								: key === "bottom"
-									? "previewDocxMarginBottom"
-									: key === "left"
-										? draft.mirrored
-											? "previewDocxMarginInside"
-											: "previewDocxMarginLeft"
-										: draft.mirrored
-											? "previewDocxMarginOutside"
-											: "previewDocxMarginRight",
-							{ unit }
-						)}
-						value={draft.lengths[key]}
-						onChange={text => {
-							setLength(key, text)
-						}}
-					/>
-				))}
-				<Field
-					orientation="horizontal"
-					className="col-span-2"
-				>
-					<Switch
-						id="docx-page-mirror"
-						checked={draft.mirrored}
-						onCheckedChange={mirrored => {
-							set({ mirrored })
-						}}
-					/>
-					<FieldLabel htmlFor="docx-page-mirror">{t("previewDocxMirrorMargins")}</FieldLabel>
-				</Field>
-				<DocxChoiceField
-					label={t("previewDocxColumns")}
-					value={columnValue}
-					items={columns}
-					onChange={value => {
-						if (value === "left" || value === "right") {
-							set({ columns: 2, columnLayout: value })
-						} else if (value !== CUSTOM) {
-							set({ columns: Number(value), columnLayout: "equal" })
-						}
-					}}
-				/>
-				<DocxChoiceField
-					label={t("previewDocxLineNumbers")}
-					value={draft.lineNumbers ?? "none"}
-					items={LINE_NUMBERS.map(option => ({ value: option.value, label: t(option.label) }))}
-					onChange={value => {
-						set({ lineNumbers: value === "none" ? null : value })
-					}}
-				/>
-				{design ? (
+				{support.page ? (
 					<>
 						<DocxChoiceField
-							label={t("previewDocxPageAlign")}
-							value={draft.verticalAlignment}
-							items={DOCX_PAGE_ALIGNMENTS.map(alignment => ({ value: alignment, label: t(ALIGNMENT_LABELS[alignment]) }))}
-							onChange={verticalAlignment => {
-								set({ verticalAlignment })
+							label={t("previewDocxPaperSize")}
+							value={paper}
+							items={[
+								...PAPER_SIZES.map(size => ({ value: size.id, label: t(size.label) })),
+								{ value: CUSTOM, label: t("previewDocxCustom") }
+							]}
+							onChange={id => {
+								const size = PAPER_SIZES.find(entry => entry.id === id)
+
+								if (size === undefined) {
+									set({ customPaper: true })
+
+									return
+								}
+
+								const landscape = orientation === "landscape"
+
+								update(previous => ({
+									...withLengths(
+										previous,
+										{ width: landscape ? size.height : size.width, height: landscape ? size.width : size.height },
+										unit
+									),
+									// The shape typed before stays the page's once the preset's lengths show.
+									orientation,
+									customPaper: false
+								}))
 							}}
 						/>
 						<DocxChoiceField
-							label={t("previewDocxPageBorders")}
-							value={draft.border === null ? NO_BORDER : draft.border === "custom" ? CUSTOM : BOX}
+							label={t("previewDocxOrientation")}
+							value={orientation}
 							items={[
-								{ value: NO_BORDER, label: t("previewDocxPageBordersNone") },
-								{ value: BOX, label: t("previewDocxPageBordersBox") },
-								...(draft.border === "custom" ? [{ value: CUSTOM, label: t("previewDocxCustom") }] : [])
+								{ value: "portrait", label: t("previewDocxPortrait") },
+								{ value: "landscape", label: t("previewDocxLandscape") }
 							]}
+							onChange={chosen => {
+								if (chosen === orientation) {
+									return
+								}
+
+								// The page and its margins turn, as Word's dialog turns them.
+								update(previous => {
+									const turnedPage: Draft = {
+										...previous,
+										orientation: chosen,
+										lengths: { ...previous.lengths, width: previous.lengths.height, height: previous.lengths.width },
+										exact: {
+											...previous.exact,
+											...(previous.exact.height === undefined ? {} : { width: previous.exact.height }),
+											...(previous.exact.width === undefined ? {} : { height: previous.exact.width })
+										}
+									}
+									const turned = turnedMargins(
+										{
+											top: lengthOf(previous, "top", unit),
+											bottom: lengthOf(previous, "bottom", unit),
+											left: lengthOf(previous, "left", unit),
+											right: lengthOf(previous, "right", unit)
+										},
+										chosen === "landscape"
+									)
+
+									return Object.values(turned).some(Number.isNaN) ? turnedPage : withLengths(turnedPage, turned, unit)
+								})
+							}}
+						/>
+						<Length
+							id="docx-page-width"
+							label={t("previewDocxPaperWidth", { unit })}
+							value={draft.lengths.width}
+							onChange={text => {
+								setLength("width", text)
+							}}
+						/>
+						<Length
+							id="docx-page-height"
+							label={t("previewDocxPaperHeight", { unit })}
+							value={draft.lengths.height}
+							onChange={text => {
+								setLength("height", text)
+							}}
+						/>
+						<div className="col-span-2">
+							<DocxChoiceField
+								label={t("previewDocxMargins")}
+								value={margins}
+								items={[
+									...marginPresets.map(preset => ({ value: preset.id, label: t(preset.label) })),
+									{ value: CUSTOM, label: t("previewDocxCustom") }
+								]}
+								onChange={id => {
+									const preset = MARGIN_PRESETS.find(entry => entry.id === id)
+
+									if (preset === undefined) {
+										set({ customMargins: true })
+
+										return
+									}
+
+									const turned = orientation === "landscape" ? turnedMargins(preset.margins, true) : preset.margins
+
+									// Word's gallery sets mirror margins with its Mirrored preset and clears them with the others.
+									update(previous => ({
+										...withLengths(previous, turned, unit),
+										customMargins: false,
+										mirrored: preset.mirrored === true
+									}))
+								}}
+							/>
+						</div>
+						{(["top", "bottom", "left", "right"] as const).map(key => (
+							<Length
+								key={key}
+								id={`docx-margin-${key}`}
+								label={t(
+									key === "top"
+										? "previewDocxMarginTop"
+										: key === "bottom"
+											? "previewDocxMarginBottom"
+											: key === "left"
+												? draft.mirrored
+													? "previewDocxMarginInside"
+													: "previewDocxMarginLeft"
+												: draft.mirrored
+													? "previewDocxMarginOutside"
+													: "previewDocxMarginRight",
+									{ unit }
+								)}
+								value={draft.lengths[key]}
+								onChange={text => {
+									setLength(key, text)
+								}}
+							/>
+						))}
+					</>
+				) : null}
+				{support.mirrorMargins ? (
+					<Field
+						orientation="horizontal"
+						className="col-span-2"
+					>
+						<Switch
+							id="docx-page-mirror"
+							checked={draft.mirrored}
+							onCheckedChange={mirrored => {
+								set({ mirrored })
+							}}
+						/>
+						<FieldLabel htmlFor="docx-page-mirror">{t("previewDocxMirrorMargins")}</FieldLabel>
+					</Field>
+				) : null}
+				{support.page ? (
+					<>
+						<DocxChoiceField
+							label={t("previewDocxColumns")}
+							value={columnValue}
+							items={columns}
 							onChange={value => {
-								if (value === NO_BORDER) {
-									set({ border: null })
-								} else if (value === BOX) {
-									set({ border: box ?? DEFAULT_BOX })
+								if (value === "left" || value === "right") {
+									set({ columns: 2, columnLayout: value })
+								} else if (value !== CUSTOM) {
+									set({ columns: Number(value), columnLayout: "equal" })
 								}
 							}}
 						/>
-						{box === null ? null : (
-							<div className="col-span-2 grid grid-cols-3 gap-4">
+						{lineNumbers.length > 1 ? (
+							<DocxChoiceField
+								label={t("previewDocxLineNumbers")}
+								value={draft.lineNumbers ?? "none"}
+								items={lineNumbers.map(option => ({ value: option.value, label: t(option.label) }))}
+								onChange={value => {
+									set({ lineNumbers: value === "none" ? null : value })
+								}}
+							/>
+						) : null}
+						{support.verticalAlignment ? (
+							<DocxChoiceField
+								label={t("previewDocxPageAlign")}
+								value={draft.verticalAlignment}
+								items={DOCX_PAGE_ALIGNMENTS.map(alignment => ({ value: alignment, label: t(ALIGNMENT_LABELS[alignment]) }))}
+								onChange={verticalAlignment => {
+									set({ verticalAlignment })
+								}}
+							/>
+						) : null}
+						{design ? (
+							<>
 								<DocxChoiceField
-									label={t("previewDocxTableBorderStyle")}
-									value={box.style}
+									label={t("previewDocxPageBorders")}
+									value={draft.border === null ? NO_BORDER : draft.border === "custom" ? CUSTOM : BOX}
 									items={[
-										...PAGE_BORDER_STYLES.map(entry => ({ value: entry.style, label: t(entry.label) })),
-										...(PAGE_BORDER_STYLES.some(entry => entry.style === box.style)
-											? []
-											: [{ value: box.style, label: t("previewDocxCustom") }])
+										{ value: NO_BORDER, label: t("previewDocxPageBordersNone") },
+										{ value: BOX, label: t("previewDocxPageBordersBox") },
+										...(draft.border === "custom" ? [{ value: CUSTOM, label: t("previewDocxCustom") }] : [])
 									]}
-									onChange={style => {
-										setBox({ style })
+									onChange={value => {
+										if (value === NO_BORDER) {
+											set({ border: null })
+										} else if (value === BOX) {
+											set({ border: box ?? DEFAULT_BOX })
+										}
 									}}
 								/>
+								{box === null ? null : (
+									<div className="col-span-2 grid grid-cols-3 gap-4">
+										<DocxChoiceField
+											label={t("previewDocxTableBorderStyle")}
+											value={box.style}
+											items={[
+												...PAGE_BORDER_STYLES.map(entry => ({ value: entry.style, label: t(entry.label) })),
+												...(PAGE_BORDER_STYLES.some(entry => entry.style === box.style)
+													? []
+													: [{ value: box.style, label: t("previewDocxCustom") }])
+											]}
+											onChange={style => {
+												setBox({ style })
+											}}
+										/>
+										<DocxChoiceField
+											label={t("previewDocxTableBorderWidth")}
+											value={String(box.size)}
+											items={[...new Set([...PAGE_BORDER_WIDTHS, box.size])]
+												.sort((a, b) => a - b)
+												.map(size => ({
+													value: String(size),
+													label: t("previewDocxTableBorderPoints", { points: size / 8 })
+												}))}
+											onChange={size => {
+												setBox({ size: Number(size) })
+											}}
+										/>
+										<DocxChoiceField
+											label={t("previewDocxTableBorderColor")}
+											value={box.color}
+											items={[
+												{ value: "auto", label: t("previewDocxTableBorderColorAuto") },
+												...STANDARD_SWATCHES.map(swatch => ({ value: swatch.rgb, label: t(swatch.label.name) })),
+												...(box.color === "auto" || STANDARD_SWATCHES.some(swatch => swatch.rgb === box.color)
+													? []
+													: [{ value: box.color, label: `#${box.color}` }])
+											]}
+											onChange={color => {
+												setBox({ color })
+											}}
+										/>
+									</div>
+								)}
+							</>
+						) : null}
+						{support.pageNumbers ? (
+							<>
+								<Field
+									orientation="horizontal"
+									className="col-span-2"
+								>
+									<Switch
+										id="docx-page-continue"
+										checked={draft.continued}
+										onCheckedChange={continued => {
+											set({ continued })
+										}}
+									/>
+									<FieldLabel htmlFor="docx-page-continue">{t("previewDocxPageNumberContinue")}</FieldLabel>
+								</Field>
+								<Field>
+									<FieldLabel htmlFor="docx-page-start">{t("previewDocxPageNumberStart")}</FieldLabel>
+									<Input
+										id="docx-page-start"
+										inputMode="numeric"
+										disabled={draft.continued}
+										value={draft.start}
+										onChange={event => {
+											set({ start: event.target.value })
+										}}
+									/>
+								</Field>
 								<DocxChoiceField
-									label={t("previewDocxTableBorderWidth")}
-									value={String(box.size)}
-									items={[...new Set([...PAGE_BORDER_WIDTHS, box.size])]
-										.sort((a, b) => a - b)
-										.map(size => ({
-											value: String(size),
-											label: t("previewDocxTableBorderPoints", { points: size / 8 })
-										}))}
-									onChange={size => {
-										setBox({ size: Number(size) })
-									}}
-								/>
-								<DocxChoiceField
-									label={t("previewDocxTableBorderColor")}
-									value={box.color}
+									label={t("previewDocxPageNumberFormat")}
+									value={draft.format ?? NO_FORMAT}
 									items={[
-										{ value: "auto", label: t("previewDocxTableBorderColorAuto") },
-										...STANDARD_SWATCHES.map(swatch => ({ value: swatch.rgb, label: t(swatch.label.name) })),
-										...(box.color === "auto" || STANDARD_SWATCHES.some(swatch => swatch.rgb === box.color)
-											? []
-											: [{ value: box.color, label: `#${box.color}` }])
+										...DOCX_PAGE_NUMBER_FORMATS.map(format => ({ value: format, label: t(FORMAT_LABELS[format]) })),
+										...(draft.format === null ? [{ value: NO_FORMAT, label: t("previewDocxNumberOther") }] : [])
 									]}
-									onChange={color => {
-										setBox({ color })
+									onChange={format => {
+										set({ format: DOCX_PAGE_NUMBER_FORMATS.find(entry => entry === format) ?? null })
 									}}
 								/>
-							</div>
-						)}
+							</>
+						) : null}
+						<div className="col-span-2">
+							<DocxChoiceField
+								label={t("previewDocxApplyTo")}
+								value={draft.scope}
+								items={[
+									{ value: "section", label: t("previewDocxApplySection") },
+									{ value: "document", label: t("previewDocxApplyDocument") }
+								]}
+								onChange={scope => {
+									set({ scope })
+								}}
+							/>
+						</div>
 					</>
 				) : null}
-				<Field
-					orientation="horizontal"
-					className="col-span-2"
-				>
-					<Switch
-						id="docx-page-continue"
-						checked={draft.continued}
-						onCheckedChange={continued => {
-							set({ continued })
-						}}
-					/>
-					<FieldLabel htmlFor="docx-page-continue">{t("previewDocxPageNumberContinue")}</FieldLabel>
-				</Field>
-				<Field>
-					<FieldLabel htmlFor="docx-page-start">{t("previewDocxPageNumberStart")}</FieldLabel>
-					<Input
-						id="docx-page-start"
-						inputMode="numeric"
-						disabled={draft.continued}
-						value={draft.start}
-						onChange={event => {
-							set({ start: event.target.value })
-						}}
-					/>
-				</Field>
-				<DocxChoiceField
-					label={t("previewDocxPageNumberFormat")}
-					value={draft.format ?? NO_FORMAT}
-					items={[
-						...DOCX_PAGE_NUMBER_FORMATS.map(format => ({ value: format, label: t(FORMAT_LABELS[format]) })),
-						...(draft.format === null ? [{ value: NO_FORMAT, label: t("previewDocxNumberOther") }] : [])
-					]}
-					onChange={format => {
-						set({ format: DOCX_PAGE_NUMBER_FORMATS.find(entry => entry === format) ?? null })
-					}}
-				/>
-				<div className="col-span-2">
-					<DocxChoiceField
-						label={t("previewDocxApplyTo")}
-						value={draft.scope}
-						items={[
-							{ value: "section", label: t("previewDocxApplySection") },
-							{ value: "document", label: t("previewDocxApplyDocument") }
-						]}
-						onChange={scope => {
-							set({ scope })
-						}}
-					/>
-				</div>
 				{form === null ? <FieldError className="col-span-2">{t("previewDocxPageSetupInvalid")}</FieldError> : null}
 				{draft.refused ? (
 					<FieldError

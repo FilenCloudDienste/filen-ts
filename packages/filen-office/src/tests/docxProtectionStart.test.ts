@@ -212,6 +212,30 @@ describe("stopping document protection in place", () => {
 		)
 	})
 
+	it("asks for the password of a protection that limits formatting alone, and lifts it", async () => {
+		const hash = `w:cryptProviderType="rsaAES" w:cryptAlgorithmClass="hash" w:cryptAlgorithmType="typeAny" w:cryptAlgorithmSid="14" w:cryptSpinCount="100000" w:hash="${HASH.hash}" w:salt="${HASH.salt}"`
+
+		for (const edit of ["", 'w:edit="none" ']) {
+			const { pkg, context, session } = await editing(`<w:documentProtection ${edit}w:formatting="1" w:enforcement="1" ${hash}/>`)
+
+			expect(protectionOf(context)).toBe(NO_PROTECTION)
+			expect(commandAllowed(session, "format.bold")).toBe(false)
+			expect(documentProtectionOf(context)).toEqual({ edit: "none", formatting: true, password: documentProtectionHashRead(HASH) })
+
+			setDocumentProtection(context, [session], undefined)
+
+			expect(documentProtectionOf(context)).toBeUndefined()
+			expect(commandAllowed(session, "format.bold")).toBe(true)
+
+			const { settings } = await saved(pkg, context, session)
+
+			expect(settings).toContain(`<w:documentProtection ${edit}w:formatting="1" w:enforcement="0"/>`)
+		}
+
+		// Neither editing nor formatting limited: nothing to stop.
+		expect(documentProtectionOf((await editing('<w:documentProtection w:edit="none" w:enforcement="1"/>')).context)).toBeUndefined()
+	})
+
 	it("leaves an unprotected file as it was when protection set in the session stops", async () => {
 		const { pkg, context, session } = await editing("")
 

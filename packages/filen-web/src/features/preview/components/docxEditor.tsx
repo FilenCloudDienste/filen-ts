@@ -6,6 +6,7 @@ import {
 	STORY_FIND_LIMIT,
 	docxFontList,
 	documentProtectionOf,
+	formattingRestricted,
 	findInStories,
 	isWriteCommand,
 	loadedSources,
@@ -29,7 +30,16 @@ import {
 	type StorySearch,
 	writeProtectionOf
 } from "@filen/office/core/docx/edit"
-import { docxKeyFor, docxLinkAt, tableCellEdgeOf, type DocxLinkAt, type PagedEditor } from "@filen/office/core/docx/paged"
+import {
+	commandHeldOf,
+	docxKeyFor,
+	docxLinkAt,
+	pageSetupSupportOf,
+	sectionBreaksOf,
+	tableCellEdgeOf,
+	type DocxLinkAt,
+	type PagedEditor
+} from "@filen/office/core/docx/paged"
 import type { SpellingIssue, SpellingMark } from "@filen/office/core/docx/spelling"
 import { DocxSpelling } from "@filen/office/core/docx/spelling"
 import { DocxSaveError } from "@filen/office/core/docx/write"
@@ -341,6 +351,10 @@ function inReview(target: EventTarget | null): boolean {
 
 function noProtection(): DocxProtectionControls["mode"] {
 	return "none"
+}
+
+function noFormattingLimit(): boolean {
+	return false
 }
 
 function noSpelling(): readonly SpellingMark[] {
@@ -1684,8 +1698,8 @@ export function DocxEditView({
 
 	// Review > Protect. Protection that allows edits starts and stops in place (the change is an edit, saved as one);
 	// one keeping the document view-only stops by opening it again unlocked (nothing was edited). Lock Tracking
-	// records edits under the author's name, asked first. A document saved back as an OpenDocument text has no
-	// protection to start (protectionAvailable).
+	// records edits under the author's name, asked first. A document saved back as an OpenDocument text or
+	// RTF has no protection to start (protectionAvailable).
 	const editContext = editor?.body.session.context
 	// Changed in place on the context: read as an outside value, so the controls follow.
 	const protectionMode = useSyncExternalStore(
@@ -1695,11 +1709,17 @@ export function DocxEditView({
 			: () => (editContext.gate.includes("protected") ? "readOnly" : protectionOf(editContext).mode),
 		noProtection
 	)
+	const formattingLimited = useSyncExternalStore(
+		editor === undefined ? subscribeNothing : listener => editor.subscribeSession(listener),
+		editContext === undefined ? noFormattingLimit : () => formattingRestricted(editContext),
+		noFormattingLimit
+	)
 	const protectionControls: DocxProtectionControls | undefined =
 		editor === undefined || editContext === undefined || !writable || writeProtection !== undefined || !protectionAvailable(editContext)
 			? undefined
 			: {
 					mode: protectionMode,
+					formatting: formattingLimited,
 					canStart: !readOnly && toolbarSnapshot?.readOnly !== true,
 					read: () => documentProtectionOf(editContext),
 					set: setting => {
@@ -2441,6 +2461,8 @@ export function DocxEditView({
 				onMarkupChange={changeMarkup}
 				review={editor === undefined ? undefined : reviewView(editor)}
 				protection={protectionControls}
+				sectionBreaks={editor === undefined ? undefined : sectionBreaksOf(editor)}
+				commandHeld={editor === undefined ? undefined : command => commandHeldOf(editor, command)}
 				zoom={zoom}
 				zoomFit={zoomMode === "fit"}
 				onZoom={change => {
@@ -2521,7 +2543,11 @@ export function DocxEditView({
 					enabled={{
 						indent: !readOnly && toolbarSnapshot?.enabled["paragraph.indent"] === true,
 						tabs: !readOnly && toolbarSnapshot?.enabled["paragraph.tabs"] === true,
-						margins: !readOnly && toolbarSnapshot?.enabled["page.setup"] === true
+						margins:
+							!readOnly &&
+							editor !== undefined &&
+							toolbarSnapshot?.enabled["page.setup"] === true &&
+							pageSetupSupportOf(editor, review?.tracking === true).page
 					}}
 					zoom={zoom}
 					execute={execute}

@@ -1,5 +1,5 @@
 import type { Node } from "prosemirror-model"
-import type { EditorState, Transaction } from "prosemirror-state"
+import { TextSelection, type EditorState, type Selection, type Transaction } from "prosemirror-state"
 import {
 	AddNodeMarkStep,
 	AttrStep,
@@ -20,7 +20,8 @@ import { RebuildStep } from "./invariants/core"
 import type { DocxEditorCommandType } from "./commands"
 import { canonicalStyleName } from "../styles/styles"
 import type { DocxEditContext } from "./context"
-import { docxSchema, NO_SOURCE, REVISION_MARKS, type MarkerKind, type MarkerList } from "./schema"
+import { formatHolds } from "./formatSupport"
+import { docxSchema, NO_SOURCE, REVISION_MARKS, ZERO_WIDTH_ATOMS, type MarkerKind, type MarkerList } from "./schema"
 import { endsSection, sectionNode } from "../stories/sections"
 import { rowGrid } from "./tables/map"
 import type { DocxEditorSession } from "./session"
@@ -126,8 +127,7 @@ export function protectionOf(context: DocxEditContext): DocxProtection {
 // turns tracking on; stopped, tracking stays as it is for the user to turn off, as in Word. The track switch is the
 // user's from then on (saved), and the save writes the protection (write/parts/settings.ts): a change of it is an
 // edit (DocxEditorSession dirty).
-// False when not done: the document is saved back as an OpenDocument text, which has no form for it
-// (protectionAvailable).
+// False when not done: the document is saved back in a format without a form for it (protectionAvailable).
 export function setDocumentProtection(
 	context: DocxEditContext,
 	sessions: readonly DocxEditorSession[],
@@ -154,9 +154,9 @@ export function setDocumentProtection(
 }
 
 // Whether Restrict Editing may start or stop protection (setDocumentProtection): not in a document saved back as an
-// OpenDocument text (its writer has no form for w:documentProtection).
+// OpenDocument text or RTF (their writers have no form for w:documentProtection, and their readers give none to stop).
 export function protectionAvailable(context: DocxEditContext): boolean {
-	return context.format !== "odt"
+	return context.format === undefined
 }
 
 // w:writeProtection (ECMA-376 Part 1 §17.15.1.93): Word's "password to modify" and "read-only recommended".
@@ -183,10 +183,10 @@ export function writeProtectionOf(context: DocxEditContext): DocxWriteProtection
 	}
 }
 
-// Enforced w:documentProtection the user can stop (Review > Restrict Editing > Stop Protection): its w:edit and
-// w:formatting, and the password to check first ("unsupported": one that cannot be checked here, so it stays;
-// undefined: none, it stops at once). Undefined when nothing is enforced, the session was opened with it stopped,
-// or it was stopped since.
+// Enforced w:documentProtection the user can stop (Review > Restrict Editing > Stop Protection): its w:edit ("none"
+// for one that limits formatting alone) and w:formatting, and the password to check first ("unsupported": one that
+// cannot be checked here, so it stays; undefined: none, it stops at once). Undefined when nothing is enforced, the
+// session was opened with it stopped, or it was stopped since.
 export interface DocxDocumentProtection {
 	readonly edit: string
 	readonly formatting: boolean
@@ -196,12 +196,16 @@ export interface DocxDocumentProtection {
 export function documentProtectionOf(context: DocxEditContext): DocxDocumentProtection | undefined {
 	const protection = enforcedProtection(context)
 
-	if (protection === undefined || protection.edit === undefined || protection.edit === "none") return undefined
+	if (protection === undefined) return undefined
+
+	const edit = protection.edit ?? "none"
+
+	if (edit === "none" && !protection.formatting) return undefined
 
 	const set = protection.set?.password
 
 	return {
-		edit: protection.edit,
+		edit,
 		formatting: protection.formatting,
 		password:
 			set !== undefined
@@ -243,9 +247,10 @@ const COMMENTING = new Set<DocxEditorCommandType>([
 ])
 // Refused under enforced tracked-changes protection: the track switch, accepting or rejecting changes, style
 // definitions, which change the document's formatting with no revision recorded, the page colour (w:background has
-// no revision record), the watermark (header shapes made and removed with no revision recorded) and the table
-// edits that no revision records (rows sorted, cells merged or split). With tracking merely on (no protection),
-// they run untracked, as anyone may switch tracking off.
+// no revision record), the watermark (header shapes made and removed with no revision recorded), headers and footers
+// removed, linked to the previous section's or split into odd and even ones (which a section refers to is never
+// recorded) and the table edits that no revision records (rows sorted, cells merged or split). With tracking merely
+// on (no protection), they run untracked, as anyone may switch tracking off.
 const NOT_WHILE_TRACKED = new Set<DocxEditorCommandType>([
 	"review.track",
 	"review.accept",
@@ -256,14 +261,18 @@ const NOT_WHILE_TRACKED = new Set<DocxEditorCommandType>([
 	"style.modify",
 	"page.color",
 	"page.watermark",
+	"header.remove",
+	"footer.remove",
+	"header.linkToPrevious",
+	"header.differentOddEven",
 	"table.sort",
 	"table.cells.merge",
 	"table.cell.split"
 ])
 
-// Commands that apply direct formatting: to text and paragraphs, tables and pictures.
+// Commands that apply direct formatting: to text and paragraphs (moved, they keep theirs), tables and pictures.
 const DIRECT_FORMATTING =
-	/^(?:format|font|color|align|paragraph|list)\.|^table\.(?:align|cell\.shading|cell\.border|cell\.vAlign|cell\.textDirection|column\.width|distributeColumns|borders|row\.height|row\.allowBreak|cellMargins|cell\.margins|distributeRows|autoFit|styleOption)$|^drawing\.(?:resize|position|wrap|rotate|crop)$/
+	/^(?:(?:format|font|color|align|list)\.|paragraph\.(?!move$))|^table\.(?:align|cell\.shading|cell\.border|cell\.vAlign|cell\.textDirection|column\.width|distributeColumns|borders|row\.height|row\.allowBreak|cellMargins|cell\.margins|distributeRows|autoFit|styleOption)$|^drawing\.(?:resize|position|wrap|rotate|crop)$/
 
 // Commands whose effect is not limited to the selection (the document's changes, fields, notes, sections, headers
 // and footers, page setup): refused under protection that limits edits to ranges or controls, whatever the
@@ -349,9 +358,12 @@ export function lockedStyleViolation(tr: Transaction, context: DocxEditContext):
 	return undefined
 }
 
-// Whether write command `type` may run on `session` (the story being edited) under the document's protection.
-// Other story commands than the mode's own run only where the selection lies in a range open to everyone.
+// Whether write command `type` may run on `session` (the story being edited): its result is one the document's
+// format holds (formatSupport.ts), and its protection allows it. Other story commands than the mode's own run only
+// where the selection lies in a range open to everyone.
 export function commandAllowed(session: DocxEditorSession, type: DocxEditorCommandType): boolean {
+	if (!formatHolds(session.context, type)) return false
+
 	const protection = protectionOf(session.context)
 
 	// Direct formatting under enforced formatting restrictions (w:formatting): Word applies only styles then.
@@ -458,6 +470,53 @@ export function permissionRanges(session: DocxEditorSession): PermissionRanges {
 	} else if (found.forms !== (protectionOf(session.context).mode === "forms")) found.build(session)
 
 	return found
+}
+
+// `pos` of the session's document `doc`, or the start of the open range that only nodes without width part it from in
+// its paragraph: a range starts behind its marker, and the place before it, where a press or Home puts the caret,
+// looks the same and is protected.
+export function openRangeStart(session: DocxEditorSession, doc: Node, pos: number, to = pos): number {
+	const mode = protectionOf(session.context).mode
+
+	if (mode === "none" || mode === "trackedChanges") return pos
+
+	const index = permissionRanges(session)
+	const ranges = index.of(doc)
+
+	if (ranges.length === 0 || index.covers(doc, pos, to, ranges)) return pos
+
+	const $pos = doc.resolve(pos)
+	const paragraph = $pos.parent
+
+	if (!paragraph.isTextblock || $pos.textOffset > 0) return pos
+
+	// Typing at a content control's edge goes into the control.
+	const control = mode === "forms" ? controlAround(session.story.part, doc, pos, to) : undefined
+
+	if (control !== undefined && typeable(control.info) === undefined) return pos
+
+	let at = pos
+
+	for (let k = $pos.index(); k < paragraph.childCount && ZERO_WIDTH_ATOMS.has(paragraph.child(k).type); k++) {
+		at += paragraph.child(k).nodeSize
+
+		for (let r = 0; r < ranges.length; r += 2) if (ranges[r] === at && Math.max(at, to) <= (ranges[r + 1] ?? -1)) return at
+	}
+
+	return pos
+}
+
+// `selection` of the session's document `doc` starting inside the open range it looks to start at (openRangeStart).
+export function intoOpenRange(session: DocxEditorSession, doc: Node, selection: Selection): Selection {
+	if (!(selection instanceof TextSelection)) return selection
+
+	const from = openRangeStart(session, doc, selection.from, selection.to)
+
+	if (from === selection.from) return selection
+
+	const to = Math.max(from, selection.to)
+
+	return selection.anchor <= selection.head ? TextSelection.create(doc, from, to) : TextSelection.create(doc, to, from)
 }
 
 // Whether a read-only document has ranges open to everyone (Word lets those be edited, ECMA-376 Part 1

@@ -299,6 +299,49 @@ describe("document protection: commands", () => {
 		open.editor.dispose()
 	})
 
+	it("refuses to remove, link or split headers and footers under tracked-changes protection, which no revision records", async () => {
+		const section = (id: string): string =>
+			`<w:sectPr><w:headerReference w:type="default" r:id="${id}"/><w:footerReference w:type="default" r:id="rIdF"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>`
+		const spec = {
+			body: p("First section") + `<w:p><w:pPr>${section("rIdH")}</w:pPr></w:p>` + p("Second section") + section("rIdOwn"),
+			headers: { rIdH: p("Shared header"), rIdOwn: p("Own header") },
+			footers: { rIdF: p("Footer") }
+		}
+		const commands = ["header.remove", "footer.remove", "header.linkToPrevious", "header.differentOddEven"] as const
+		// The caret in the second section's own header.
+		const inHeader = async (settings: string) => {
+			const { editor } = await pagedEditor(buildDocx({ ...spec, settings }))
+
+			select(editor.body.session, find(editor.body.session, "Second"))
+			expect(await editor.execute({ type: "header.edit" })).toBe(true)
+			expect(editor.session.state.doc.textContent).toBe("Own header")
+
+			return editor
+		}
+		const editor = await inHeader(protection("trackedChanges"))
+
+		for (const type of commands) {
+			expect(commandAllowed(editor.session, type)).toBe(false)
+			expect(editor.snapshot().enabled[type]).toBe(false)
+			expect(await editor.execute({ type })).toBe(false)
+		}
+
+		expect(editor.session.state.doc.textContent).toBe("Own header")
+		// Typing there is recorded.
+		editor.body.session.context.identity.author = "Ann Lee"
+		expect(editor.snapshot().enabled["header.edit"]).toBe(true)
+		expect(editor.dispatch(editor.state.tr.insertText("New ", 1))).toBe(true)
+		editor.dispose()
+
+		for (const type of commands) {
+			const open = await inHeader("")
+
+			expect(open.snapshot().enabled[type]).toBe(true)
+			expect(await open.execute({ type })).toBe(true)
+			open.dispose()
+		}
+	})
+
 	it("routes document commands through the mode: comments in comments mode, none in forms mode", async () => {
 		for (const [edit, allowed] of [
 			["comments", true],
@@ -415,6 +458,22 @@ describe("document protection: edge cases", () => {
 		expect(commandAllowed(session, "format.bold")).toBe(false)
 		expect(commandAllowed(session, "align.center")).toBe(false)
 		expect(commandAllowed(session, "style.set")).toBe(true)
+	})
+
+	it("moves paragraphs under enforced formatting restrictions, which formats nothing", async () => {
+		const { session } = await open({
+			body: p("One") + p("Two"),
+			settings: '<w:documentProtection w:formatting="1" w:enforcement="1"/>'
+		})
+
+		select(session, find(session, "Two"))
+
+		for (const type of ["paragraph.indent", "paragraph.spacing", "list.bullet"] as const)
+			expect(commandAllowed(session, type)).toBe(false)
+
+		expect(session.snapshot().enabled["paragraph.move"]).toBe(true)
+		expect(session.execute({ type: "paragraph.move", direction: -1 })).toBe(true)
+		expect(session.state.doc.textBetween(0, session.state.doc.content.size, "|")).toBe("Two|One")
 	})
 
 	it("edits only the ranges a read-only document opens to everyone", async () => {
@@ -605,5 +664,145 @@ describe("document protection: tracking forced on", () => {
 
 		expect(decoder.decode(saved["word/document.xml"])).toContain("<w:ins ")
 		expect(decoder.decode(saved["word/settings.xml"])).not.toContain("trackRevisions")
+	})
+})
+
+// Word writes w:permStart inside the paragraph, before the range's first run: the place before the marker shows
+// where the range starts, and is outside it.
+describe("document protection: the start of an open range", () => {
+	const START = '<w:permStart w:id="3" w:edGrp="everyone"/>'
+	const END = '<w:permEnd w:id="3"/>'
+	const run = (text: string): string => `<w:r><w:t xml:space="preserve">${text}</w:t></w:r>`
+
+	async function paged(body: string, mode: string) {
+		const opened = await pagedEditor(buildDocx({ body: p("Fixed") + body, settings: protection(mode) }))
+		const { editor } = opened
+		const documentXml = async (): Promise<string> => {
+			const { bytes } = await saveDocx({ pkg: opened.pkg, context: opened.context, sessions: editor.sessions })
+
+			return decoder.decode(unzipSync(bytes as Uint8Array)["word/document.xml"])
+		}
+		// The caret where a press beside position `pos` puts it.
+		const press = (pos: number): void => {
+			const caret = editor.geometry.locate(pos, 1)
+			const hit = caret === undefined ? undefined : editor.hitTest(caret.page, caret.x, caret.top + caret.height / 2)
+
+			if (hit === undefined) throw new Error("nothing there")
+
+			editor.select(hit)
+		}
+
+		return { editor, session: editor.body.session, documentXml, press }
+	}
+
+	for (const mode of ["readOnly", "forms", "comments"]) {
+		it(`takes what is typed at an empty range after a label (${mode})`, async () => {
+			const { editor, session, documentXml, press } = await paged(`<w:p>${run("Name: ")}${START}${END}</w:p>`, mode)
+
+			press(find(session, "Name: ") + 6)
+			expect(editor.dispatch(session.state.tr.insertText("Ann"))).toBe(true)
+			// Typing goes on there.
+			expect(editor.dispatch(session.state.tr.insertText(" Lee"))).toBe(true)
+			expect(await documentXml()).toMatch(/<w:permStart w:id="3"[^>]*\/>(?:(?!<w:permEnd).)*Ann Lee.*<w:permEnd w:id="3"\/>/u)
+
+			// Text of the label's own stays protected.
+			press(find(session, "Name: ") + 3)
+			expect(editor.dispatch(session.state.tr.insertText("x"))).toBe(false)
+			editor.dispose()
+		})
+
+		it(`replaces and formats a range selected from Home to End (${mode})`, async () => {
+			const { editor, session, documentXml } = await paged(PERMITTED('w:edGrp="everyone"'), mode)
+
+			select(session, find(session, "Open") + 3)
+			editor.moveLineBoundary(-1, false)
+			editor.moveLineBoundary(1, true)
+			expect(editor.snapshot().enabled["format.bold"]).toBe(true)
+			expect(await editor.execute({ type: "format.bold" })).toBe(true)
+			expect(session.state.doc.nodeAt(find(session, "Open"))?.marks.some(mark => mark.type.name === "bold")).toBe(true)
+			expect(editor.dispatch(session.state.tr.insertText("New words"))).toBe(true)
+			expect(session.state.doc.child(1).textContent).toBe("New words")
+			expect(await documentXml()).toMatch(/<w:permStart w:id="3"[^>]*\/>(?:(?!<w:permEnd).)*New words.*<w:permEnd w:id="3"\/>/u)
+			editor.dispose()
+		})
+	}
+
+	it("selects the range's first word and its whole paragraph inside it", async () => {
+		const { editor, session, press } = await paged(PERMITTED('w:edGrp="everyone"'), "readOnly")
+		const at = find(session, "Open")
+
+		press(at)
+		expect(session.state.selection.from).toBe(at)
+		editor.selectWord(at - 1)
+		expect(session.state.selection).toMatchObject({ from: at, to: at + 4 })
+		editor.selectParagraph(at)
+		expect(session.state.selection.from).toBe(at)
+		expect(editor.snapshot().enabled["format.bold"]).toBe(true)
+		editor.dispose()
+	})
+
+	it("fills an empty paragraph whose range ends in the next one, and an empty cell", async () => {
+		const cell = `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p>${START}${END}</w:p></w:tc></w:tr></w:tbl>`
+
+		for (const body of [`<w:p>${START}</w:p><w:p>${END}${run("Locked")}</w:p>`, cell + p("After")]) {
+			const { editor, session, press } = await paged(body, "readOnly")
+			let at = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (at < 0 && node.type === docxSchema.nodes.marker) at = pos
+
+				return at < 0
+			})
+			press(at)
+			expect(editor.dispatch(session.state.tr.insertText("Filled"))).toBe(true)
+			editor.dispose()
+		}
+	})
+
+	it("opens with the caret in a range the document starts with", async () => {
+		for (const mode of ["readOnly", "forms", "comments"]) {
+			const { editor } = await pagedEditor(
+				buildDocx({ body: PERMITTED('w:edGrp="everyone"') + p("Fixed"), settings: protection(mode) })
+			)
+			const { session } = editor.body
+
+			expect(session.state.selection.from).toBe(find(session, "Open"))
+			expect(session.isDirty()).toBe(false)
+			expect(editor.dispatch(session.state.tr.insertText("Now "))).toBe(true)
+			expect(session.state.doc.child(0).textContent).toContain("Now ")
+			editor.dispose()
+		}
+	})
+
+	it("takes a view's own caret there, and lets the arrow keys leave the range", async () => {
+		const { session } = await open({
+			body: p("Fixed") + `<w:p>${run("Name: ")}${START}${run("Ann")}${END}</w:p>`,
+			settings: protection("readOnly")
+		})
+		const inside = find(session, "Ann")
+
+		select(session, inside - 1)
+		expect(session.state.selection.from).toBe(inside)
+		// Back over the marker: there, then on into the label.
+		select(session, inside - 1)
+		expect(session.state.selection.from).toBe(inside - 1)
+		select(session, inside - 2)
+		expect(session.state.selection.from).toBe(inside - 2)
+		// A press in the range the caret is in stays in it.
+		select(session, inside)
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, inside - 1)).setMeta("pointer", true))
+		expect(session.state.selection.from).toBe(inside)
+		// A range selected with content before the marker is left as it is.
+		select(session, 2, inside - 1)
+		expect(session.state.selection).toMatchObject({ from: 2, to: inside - 1 })
+	})
+
+	it("leaves the caret before the marker in a document without such protection", async () => {
+		for (const settings of ["", protection("trackedChanges")]) {
+			const { session } = await open({ body: PERMITTED('w:edGrp="everyone"'), settings })
+
+			select(session, 1)
+			expect(session.state.selection.from).toBe(1)
+		}
 	})
 })

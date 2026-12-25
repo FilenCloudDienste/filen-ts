@@ -19,6 +19,8 @@ import { log } from "@/lib/log"
 export interface DocxProtectionControls {
 	// What applies now ("readOnly" too for a document it keeps view-only).
 	readonly mode: DocxProtectionMode
+	// Formatting is limited to the document's styles: a protection too, where it is the only limit (mode "none").
+	readonly formatting: boolean
 	// Whether protection can be started (the document is open for editing).
 	readonly canStart: boolean
 	// The protection to stop and its password, read when asked (it parses the settings part).
@@ -58,7 +60,7 @@ export function DocxProtectButtons({
 	onRequest: (request: DocxProtectRequest) => void
 }) {
 	const { t } = useTranslation("preview")
-	const protectedNow = controls.mode !== "none"
+	const protectedNow = controls.mode !== "none" || controls.formatting
 
 	const stop = (): void => {
 		const found = controls.read()
