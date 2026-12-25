@@ -1,13 +1,12 @@
 import {
 	SHEET_MAX_COLS,
 	SHEET_MAX_ROWS,
-	tileColOf,
-	tileRowOf,
 	type SheetAxisLayout,
 	type SheetId,
 	type SheetLayout,
 	type SheetRange
 } from "../../../core/sheet/protocol"
+import { grayRgba } from "../../../core/drawingml/pdf"
 import { columnName } from "../../../core/sheet/refs/cellRef"
 import {
 	parseHeaderFooter,
@@ -58,6 +57,10 @@ export const PRINT_THEME: SheetGridTheme = {
 const PRINTED_DECORATORS: readonly SheetCellDecorator[] = [SPARKLINE_DECORATOR, CF_BAR_DECORATOR, CF_ICON_DECORATOR]
 // The headings' band at 100 %: column letters a default row high, row numbers as wide as pagination made them.
 const HEADING_FONT_PX = 11
+// Where a header or footer line's baseline stands, in ems of its largest text: below the line's top edge in a header,
+// above its bottom edge in a footer.
+export const BAND_ASCENT = 0.8
+export const BAND_DESCENT = 0.2
 
 export interface PrintedSheet {
 	readonly sheet: SheetId
@@ -143,31 +146,6 @@ export function printSheet(
 	)
 
 	return { sheet, name, layout, rowSizes, setup, pagination, rows, cols }
-}
-
-// The tiles a page draws: tile row and column pairs.
-export function pageTiles(page: PrintPage): number[] {
-	const out: number[] = []
-	const rowSpans: SheetPrintSpan[] = page.titleRows === null ? [page.rows] : [page.titleRows, page.rows]
-	const colSpans: SheetPrintSpan[] = page.titleCols === null ? [page.cols] : [page.titleCols, page.cols]
-	const seen = new Set<number>()
-
-	for (const rows of rowSpans) {
-		for (const cols of colSpans) {
-			for (let tileRow = tileRowOf(rows.first); tileRow <= tileRowOf(rows.last); tileRow++) {
-				for (let tileCol = tileColOf(cols.first); tileCol <= tileColOf(cols.last); tileCol++) {
-					const key = tileRow * 1024 + tileCol
-
-					if (seen.has(key)) continue
-
-					seen.add(key)
-					out.push(tileRow, tileCol)
-				}
-			}
-		}
-	}
-
-	return out
 }
 
 function axisView(axis: GridAxis, header: number, titles: SheetPrintSpan | null, span: SheetPrintSpan): AxisView {
@@ -274,23 +252,24 @@ function number(value: number): string {
 	return String(Math.round(value * 100) / 100)
 }
 
-function tspan(text: string, style: HeaderFooterStyle, base: string, size: number, scale: number): string {
-	if (text === "") return ""
+// The size a run is drawn at (points): raised and lowered text is smaller than the size it is set in.
+function drawnPoints(style: HeaderFooterStyle, scale: number): number {
+	return (style.size ?? DEFAULT_POINTS) * scale * (style.script === null ? 1 : 0.65)
+}
 
-	const points = (style.size ?? size) * scale
+function tspan(text: string, style: HeaderFooterStyle, base: string, scale: number, gray: boolean): string {
 	const decorations = [style.underline !== null ? "underline" : "", style.strike ? "line-through" : ""].filter(part => part !== "")
 	const attributes =
-		` font-family="${escapeSvgText(fontFamily(style.font ?? undefined, base))}" font-size="${number(points * (style.script === null ? 1 : 0.65))}"` +
+		` font-family="${escapeSvgText(fontFamily(style.font ?? undefined, base))}" font-size="${number(drawnPoints(style, scale))}"` +
 		(style.bold ? ' font-weight="bold"' : "") +
 		(style.italic ? ' font-style="italic"' : "") +
 		(decorations.length === 0 ? "" : ` text-decoration="${decorations.join(" ")}"`) +
 		(style.script === "superscript" ? ' baseline-shift="super"' : style.script === "subscript" ? ' baseline-shift="sub"' : "") +
-		(style.color === null ? "" : ` fill="${rgb(style.color)}"`)
+		(style.color === null ? "" : ` fill="${rgb(gray ? grayRgba(((style.color & 0xffffff) * 256 + 255) >>> 0) >>> 8 : style.color)}"`)
 
 	return `<tspan${attributes}>${escapeSvgText(text)}</tspan>`
 }
 
-// One band (a header or a footer) of three sections, each line of each section a text element.
 // A header or footer picture as drawn in a band: its markup at its own size (points) from its top left.
 export interface BandPicture {
 	readonly markup: string
@@ -353,6 +332,23 @@ export interface BandSection<P> {
 	}[]
 }
 
+// A line's height (points): 1.2 times its largest text. A blank line is as high as the text its line break is set in.
+function bandLineHeight(line: readonly HeaderFooterRun[]): number {
+	let largest = 0
+	let blank = DEFAULT_POINTS
+	let picture = false
+
+	for (const run of line) {
+		const size = run.style.size ?? DEFAULT_POINTS
+
+		if (run.kind === "field" && run.field === "picture") picture = true
+		else if (run.kind === "text" && run.text === "") blank = size
+		else largest = Math.max(largest, size)
+	}
+
+	return (largest > 0 ? largest : picture ? DEFAULT_POINTS : blank) * 1.2
+}
+
 export function bandLayout<P extends { readonly width: number; readonly height: number }>(
 	sections: HeaderFooterSections,
 	values: HeaderFooterValues,
@@ -370,7 +366,7 @@ export function bandLayout<P extends { readonly width: number; readonly height: 
 	]
 
 	for (const [section, x, anchor] of place) {
-		// Lines split at line breaks the text holds.
+		// Lines split at line breaks the text holds; a blank line keeps empty runs for its size.
 		const lines: HeaderFooterRun[][] = [[]]
 
 		for (const run of sections[section]) {
@@ -382,14 +378,15 @@ export function bandLayout<P extends { readonly width: number; readonly height: 
 
 			run.text.split(/\r?\n/).forEach((part, k) => {
 				if (k > 0) lines.push([])
-				if (part !== "") lines[lines.length - 1]?.push({ ...run, text: part })
+
+				lines[lines.length - 1]?.push({ ...run, text: part })
 			})
 		}
 
-		const lineHeight = DEFAULT_POINTS * 1.2 * scale
 		const ordered = header ? lines : [...lines].reverse()
 		// A picture (&G) stands at the band's edge, the section's text after it: below in a header, above in a footer.
 		const picture = sections[section].some(run => run.kind === "field" && run.field === "picture") ? pictures[section] : undefined
+		// How far from the band's edge the next line starts.
 		let shift = 0
 		let placed: BandSection<P>["picture"] = null
 
@@ -408,7 +405,7 @@ export function bandLayout<P extends { readonly width: number; readonly height: 
 
 		const shown: { y: number; pieces: { text: string; style: HeaderFooterStyle }[] }[] = []
 
-		ordered.forEach((line, k) => {
+		for (const line of ordered) {
 			const pieces: { text: string; style: HeaderFooterStyle }[] = []
 
 			for (const run of line) {
@@ -421,8 +418,10 @@ export function bandLayout<P extends { readonly width: number; readonly height: 
 
 			const kept = pieces.filter(piece => piece.text !== "")
 
-			if (kept.length > 0) shown.push({ y: header ? at + shift + k * lineHeight : at - shift - k * lineHeight, pieces: kept })
-		})
+			if (kept.length > 0) shown.push({ y: header ? at + shift : at - shift, pieces: kept })
+
+			shift += bandLineHeight(line) * scale
+		}
 
 		out.push({ x, anchor, picture: placed, lines: shown })
 	}
@@ -430,6 +429,8 @@ export function bandLayout<P extends { readonly width: number; readonly height: 
 	return out
 }
 
+// One band (a header or a footer) of three sections, each line of each section a text element. `gray` is the filter
+// that turns its pictures grey (its text is written grey, and stays text), null when the page prints in colour.
 function band(
 	sections: HeaderFooterSections,
 	values: HeaderFooterValues,
@@ -438,7 +439,8 @@ function band(
 	header: boolean,
 	font: string,
 	scale: number,
-	pictures: BandPictures
+	pictures: BandPictures,
+	gray: string | null
 ): string {
 	let out = ""
 
@@ -446,14 +448,15 @@ function band(
 		const placed = section.picture
 
 		if (placed !== null)
-			out += `<g transform="translate(${number(placed.left)} ${number(placed.top)}) scale(${String(placed.scale)})">${placed.picture.markup}</g>`
+			out += `<g transform="translate(${number(placed.left)} ${number(placed.top)}) scale(${String(placed.scale)})"${gray === null ? "" : ` filter="url(#${gray})"`}>${placed.picture.markup}</g>`
 
 		for (const line of section.lines) {
-			const content = line.pieces.map(piece => tspan(piece.text, piece.style, font, DEFAULT_POINTS, scale)).join("")
+			const content = line.pieces.map(piece => tspan(piece.text, piece.style, font, scale, gray !== null)).join("")
+			const tallest = Math.max(...line.pieces.map(piece => drawnPoints(piece.style, scale)))
+			// An alphabetic baseline of our own: an edge baseline is taken from each size apart, and differs by engine.
+			const y = header ? line.y + tallest * BAND_ASCENT : line.y - tallest * BAND_DESCENT
 
-			out +=
-				`<text x="${number(section.x)}" y="${number(line.y)}" text-anchor="${section.anchor}" dominant-baseline="${header ? "text-before-edge" : "text-after-edge"}">` +
-				`${content}</text>`
+			out += `<text x="${number(section.x)}" y="${number(y)}" text-anchor="${section.anchor}">${content}</text>`
 		}
 	}
 
@@ -532,8 +535,8 @@ export function placedPage(options: Omit<PrintPageOptions, "measure">, view: Gri
 	return framePage(options, content)
 }
 
-// A page: its content clipped to the area inside the margins (grey when the sheet prints in black and white), and the
-// header and footer.
+// A page: its content clipped to the area inside the margins, and the header and footer, all grey when the sheet
+// prints in black and white.
 export function framePage(
 	options: Pick<PrintPageOptions, "model" | "printed" | "id" | "number" | "pages" | "values" | "first" | "theme" | "pictures">,
 	content: string
@@ -550,15 +553,18 @@ export function framePage(
 	const across = { left: margins.left * 72, right: paper.width - margins.right * 72 }
 	const clip = `${options.id}-area`
 	const gray = `${options.id}-gray`
+	const bandGray = setup.blackAndWhite ? gray : null
 	const pictures = options.pictures ?? { header: {}, footer: {} }
 
 	return (
 		`<svg xmlns="http://www.w3.org/2000/svg" xml:space="preserve" width="${number(paper.width)}pt" height="${number(paper.height)}pt" ` +
 		`viewBox="0 0 ${number(paper.width)} ${number(paper.height)}" style="white-space:pre" font-family="${escapeSvgText(family)}">` +
 		`<clipPath id="${clip}"><rect x="${number(area.x)}" y="${number(area.y)}" width="${number(area.width)}" height="${number(area.height)}"/></clipPath>` +
-		(setup.blackAndWhite ? `<filter id="${gray}"><feColorMatrix type="saturate" values="0"/></filter>` : "") +
+		(setup.blackAndWhite
+			? `<filter id="${gray}" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/></filter>`
+			: "") +
 		`<g clip-path="url(#${clip})"${setup.blackAndWhite ? ` filter="url(#${gray})"` : ""}>${content}</g>` +
-		band(parseHeaderFooter(texts.header), values, across, margins.header * 72, true, family, textScale, pictures.header) +
+		band(parseHeaderFooter(texts.header), values, across, margins.header * 72, true, family, textScale, pictures.header, bandGray) +
 		band(
 			parseHeaderFooter(texts.footer),
 			values,
@@ -567,7 +573,8 @@ export function framePage(
 			false,
 			family,
 			textScale,
-			pictures.footer
+			pictures.footer,
+			bandGray
 		) +
 		"</svg>"
 	)

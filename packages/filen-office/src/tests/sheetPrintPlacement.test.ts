@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest"
+import { parseHeaderFooter } from "../core/sheet/print/headerFooter"
 import { DEFAULT_PAGE_SETUP, type SheetHeaderFooter, type SheetPageSetup } from "../core/sheet/print/setup"
 import { AxisFlag, type SheetAxisLayout, type SheetLayout } from "../core/sheet/protocol"
 import type { SheetDrawingObject } from "../core/xlsx/drawings/feature"
+import { SheetGridModel } from "../react/sheet/model"
 import { overPlacement } from "../react/sheet/print/printLayout"
-import { bandPictureSlot, bandVariant, pagePlacement, pageView, printSheet } from "../react/sheet/print/printPage"
+import {
+	bandLayout,
+	bandPictureSlot,
+	bandVariant,
+	framePage,
+	pagePlacement,
+	pageView,
+	printSheet,
+	type BandPicture
+} from "../react/sheet/print/printPage"
 import { printRanges } from "../react/sheet/print/printRanges"
+import { openFixture } from "./sheetSessionFixtures"
 
 // The placement and band rules the SVG print and the PDF export share: where objects and notes go on a page and its
 // clip, which header and footer a page prints, where a page's content stands on the paper.
@@ -153,6 +165,137 @@ describe("a page's header and footer", () => {
 		expect(bandPictureSlot("RH", "FIRST")).toBeNull()
 		expect(bandPictureSlot("LHFIRST", "")).toBeNull()
 		expect(bandPictureSlot("XH", "")).toBeNull()
+	})
+})
+
+const VALUES = { page: 1, pages: 1, date: "", time: "", file: "Book", sheet: "Data", path: "" }
+
+// Each line's text and its distance from the band's edge (points): down in a header, up in a footer.
+function steps(text: string, header: boolean, scale: number = 1, picture?: BandPicture): [string, number][] {
+	const at = header ? 20 : 700
+	const sections = bandLayout(
+		parseHeaderFooter(text),
+		VALUES,
+		{ left: 0, right: 500 },
+		at,
+		header,
+		scale,
+		picture === undefined ? {} : { center: picture }
+	)
+
+	return (sections[1]?.lines ?? []).map(line => [
+		line.pieces.map(piece => piece.text).join(""),
+		Math.round(Math.abs(line.y - at) * 100) / 100
+	])
+}
+
+describe("the lines of a header or footer", () => {
+	it("steps default text by 13.2 points, times the sheet's scale", () => {
+		expect(steps("&CA\nB\n\nC", true)).toEqual([
+			["A", 0],
+			["B", 13.2],
+			["C", 39.6]
+		])
+		expect(steps("&CA\nB", false, 0.5)).toEqual([
+			["B", 0],
+			["A", 6.6]
+		])
+	})
+
+	it("steps each line by its own largest text", () => {
+		expect(steps("&C&20Company\n&20Report\n&10small &24&A\n&8end", true)).toEqual([
+			["Company", 0],
+			["Report", 24],
+			["small Data", 48],
+			["end", 76.8]
+		])
+		expect(steps("&C&24Title\n&11Subtitle\n&30Last", false)).toEqual([
+			["Last", 0],
+			["Subtitle", 36],
+			["Title", 49.2]
+		])
+	})
+
+	it("counts raised and lowered text by the size it is set in", () => {
+		expect(steps("&C&X&20up\n&Xplain", true)).toEqual([
+			["up", 0],
+			["plain", 24]
+		])
+	})
+
+	it("keeps a blank line as high as the text that breaks it", () => {
+		expect(steps("&C&20A\n\nB", true)).toEqual([
+			["A", 0],
+			["B", 48]
+		])
+		expect(steps("&C&20A\n\nB", false)).toEqual([
+			["B", 0],
+			["A", 48]
+		])
+		expect(steps("&C&20A\n&10\nB", true)).toEqual([
+			["A", 0],
+			["B", 36]
+		])
+	})
+
+	it("keeps the default height for a line of a picture alone", () => {
+		expect(steps("&C&24&G\n&24Title", true, 1, { markup: "", width: 40, height: 30 })).toEqual([["Title", 43.2]])
+	})
+})
+
+// A page's markup with the header and footer texts given, its cells `<rect/>`.
+async function framed(texts: { header: string; footer: string }, blackAndWhite: boolean, picture?: BandPicture): Promise<string> {
+	const { session, info } = await openFixture({ sheets: [{ name: "Data", body: "<sheetData/>" }] })
+	const setup = { ...DEFAULT_PAGE_SETUP, blackAndWhite, headerFooter: { ...BANDS, odd: texts } }
+
+	return framePage(
+		{
+			model: new SheetGridModel({ source: session, edit: session, info }),
+			printed: printed(false, setup),
+			id: "p",
+			number: 1,
+			pages: 1,
+			values: VALUES,
+			first: true,
+			...(picture !== undefined && { pictures: { header: { center: picture }, footer: {} } })
+		},
+		"<rect/>"
+	)
+}
+
+describe("the markup of a header or footer", () => {
+	it("stands a line's texts of every size on one baseline, by its largest", async () => {
+		const page = await framed({ header: "&C&20Big &8small", footer: "&C&20Big &8small" }, false)
+		const { margins } = DEFAULT_PAGE_SETUP
+		const paper = printed(false).pagination.paper
+		const texts = [...page.matchAll(/<text x="[^"]*" y="([^"]*)"[^>]*>/g)]
+
+		expect(texts.map(match => Number(match[1]))).toEqual([
+			expect.closeTo(margins.header * 72 + 16, 1),
+			expect.closeTo(paper.height - margins.footer * 72 - 4, 1)
+		])
+		expect(page).not.toContain("dominant-baseline")
+		expect(page.match(/font-size="8"/g)).toHaveLength(2)
+	})
+
+	it("prints a coloured header, footer and picture grey in black and white, the text without a filter", async () => {
+		const texts = { header: "&C&G&KFF0000Draft", footer: "&C&K00FF00end" }
+		const picture = { markup: "<image/>", width: 40, height: 30 }
+		const gray = await framed(texts, true, picture)
+
+		expect(gray).toMatch(/<g transform="[^"]*" filter="url\(#p-gray\)"><image\/><\/g><text/)
+		expect(gray).toContain('fill="#363636">Draft<')
+		expect(gray).toContain('fill="#b6b6b6">end<')
+		expect(gray).not.toMatch(/#ff0000|#00ff00/)
+		// A filter works in linear light unless told otherwise: the picture's grey would be lighter than the text's.
+		expect(gray).toContain('<filter id="p-gray" color-interpolation-filters="sRGB">')
+
+		const plain = await framed(texts, false, picture)
+
+		expect(plain).toMatch(/<g transform="[^"]*"><image\/><\/g><text/)
+		expect(plain).toContain('fill="#ff0000">Draft<')
+		expect(plain).toContain('fill="#00ff00">end<')
+		expect(plain).not.toContain("filter")
 	})
 })
 
