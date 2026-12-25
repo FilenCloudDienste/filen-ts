@@ -2,6 +2,7 @@ import { hasMacros, type MacroFacts } from "../macros/types"
 import type { Slicing } from "../slicing"
 import { DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT } from "./model/model"
 import {
+	CellFlag,
 	SHEET_GROUP_COMMANDS,
 	SHEET_MAX_COLS,
 	SHEET_MAX_ROWS,
@@ -96,6 +97,8 @@ export interface SheetSessionDocument {
 	readyAll(first: SheetId, slicing: Slicing | undefined, onReady: (sheet: SheetId) => void, signal?: SheetAbortSignal): Promise<void>
 	layout(sheet: SheetId): Omit<SheetLayout, "version" | "extensions">
 	fillTile(sheet: SheetId, tileRow: number, tileCol: number, sink: SheetEntrySink): void
+	// Whether sheet protection keeps a cell from being edited; a text file has none.
+	locked?(sheet: SheetId, row: number, col: number): boolean
 	cellDetail(cell: SheetCell): Omit<SheetCellDetail, "details">
 	protects(sheet: SheetId, action: SheetProtectedAction): SheetRefusal | null
 	workbookProtection(): SheetWorkbookProtection | null
@@ -258,13 +261,15 @@ class TileBuilder implements SheetTileBuilder, SheetEntrySink {
 	private readonly repeats = { entries: [] as number[], offsets: [] as number[], chars: [] as string[] }
 	private readonly ownRuns = { entries: [] as number[], starts: [] as number[], styles: [] as number[] }
 	private readonly layers = new Map<SheetTileLayerName, unknown>()
+	private readonly locked: (row: number, col: number) => boolean
 	private ordered = true
 
-	constructor(sheet: SheetId, tileRow: number, tileCol: number, table: RenderStyleTable) {
+	constructor(sheet: SheetId, tileRow: number, tileCol: number, table: RenderStyleTable, locked: (row: number, col: number) => boolean) {
 		this.sheet = sheet
 		this.firstRow = tileRow * TILE_ROWS
 		this.firstCol = tileCol * TILE_COLS
 		this.table = table
+		this.locked = locked
 	}
 
 	get count(): number {
@@ -331,7 +336,9 @@ class TileBuilder implements SheetTileBuilder, SheetEntrySink {
 	}
 
 	entry(row: number, col: number): number {
-		return this.find(row, col) >= 0 ? this.find(row, col) : this.add(row, col, "", null, 0, 0)
+		const found = this.find(row, col)
+
+		return found >= 0 ? found : this.add(row, col, "", null, 0, this.locked(row, col) ? CellFlag.LOCKED : 0)
 	}
 
 	style(entry: number): number {
@@ -845,6 +852,8 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	private lastCall = 0
 	// Calls in the queue, the one running included.
 	private queued = 0
+	// The last call of the queue, where it is a command a later one may replace that has not started.
+	private replaceable: { command: SheetCommand; readonly answer: Promise<SheetCommandResult> } | null = null
 	private readonly yielding: SheetReadContext<D>["yielding"]
 	private readonly legacyMacroFacts: MacroFacts | undefined
 	private readonly legacyLosses: SheetSessionOptions["legacyLosses"]
@@ -1006,6 +1015,7 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 		this.pending++
 		this.queued++
 		this.lastCall = Date.now()
+		this.replaceable = null
 
 		const run = this.chain.then(async () => {
 			if (this.closed) throw new SheetSessionClosedError("The session is closed")
@@ -1170,7 +1180,13 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	}
 
 	private buildTile(sheet: SheetId, tileRow: number, tileCol: number): SheetTile {
-		const builder = new TileBuilder(sheet, tileRow, tileCol, this.styles)
+		const builder = new TileBuilder(
+			sheet,
+			tileRow,
+			tileCol,
+			this.styles,
+			(row, col) => this.document.locked?.(sheet, row, col) === true
+		)
 
 		this.document.fillTile(sheet, tileRow, tileCol, builder)
 
@@ -1456,7 +1472,36 @@ export class SheetSession<D extends SheetSessionDocument> implements SheetSessio
 	}
 
 	command(command: SheetCommand): Promise<SheetCommandResult> {
-		return this.enqueue(() => this.run(command))
+		const handler = this.registry.command(command.type)
+
+		if (handler?.replaces === undefined) return this.enqueue(() => this.run(command))
+
+		const queued = this.replaceable
+
+		if (queued !== null && queued.command.type === command.type && handler.replaces(this.document, queued.command, command)) {
+			queued.command = command
+
+			// The change went with the first answer, its buffers with it.
+			return queued.answer.then(result => (result.ok ? { ok: true, change: this.change(new ChangeCollector()) } : result))
+		}
+
+		const answer: Promise<SheetCommandResult> = this.enqueue(async () => {
+			// Those sent while the last call ran reach a worker only between turns: taken in until none replaces it.
+			for (let last: SheetCommand | null = null; this.replaceable === own && last !== own.command;) {
+				last = own.command
+				await this.yielding?.slicing.pause()
+			}
+
+			if (this.closed) throw new SheetSessionClosedError("The session is closed")
+			if (this.replaceable === own) this.replaceable = null
+
+			return this.run(own.command)
+		})
+		const own = { command, answer }
+
+		this.replaceable = own
+
+		return answer
 	}
 
 	private refused(refusal: SheetRefusal): Extract<SheetCommandResult, { ok: false }> {

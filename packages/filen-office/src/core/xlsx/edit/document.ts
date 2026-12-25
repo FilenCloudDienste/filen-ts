@@ -1031,9 +1031,19 @@ export class XlsxDocument {
 	// --- Protection ---
 
 	protection(sheet: SheetId): SheetProtectionState | null {
-		const protection = this.model(sheet)?.protection ?? null
+		return this.protectionState(this.model(sheet))
+	}
 
-		return protection === null ? null : { hasPassword: hasHash(protection.hash), allows: protection.allows }
+	private protectionState(model: XlsxSheetModel | null): SheetProtectionState | null {
+		const protection = model?.protection ?? null
+
+		if (protection === null) return null
+
+		return {
+			hasPassword: hasHash(protection.hash),
+			allows: protection.allows,
+			...(!this.styles.locked(0) && { defaultUnlocked: true })
+		}
 	}
 
 	workbookProtection(): SheetWorkbookProtection | null {
@@ -1099,9 +1109,10 @@ export class XlsxDocument {
 		}
 	}
 
-	// Whether a cell cannot be edited: its sheet is protected and its format locks it (§18.8.33).
+	// Whether a cell cannot be edited: its sheet is protected and its format locks it (§18.8.33). Of a sheet still being
+	// parsed its preview says so, as its tiles do.
 	locked(sheet: SheetId, row: number, col: number): boolean {
-		const model = this.model(sheet)
+		const model = this.model(sheet) ?? this.previews.get(sheet)?.model ?? null
 
 		if (model === null || model.protection === null) return false
 
@@ -1736,7 +1747,7 @@ export class XlsxDocument {
 			headings: view.headings,
 			rightToLeft: view.rightToLeft,
 			// The model shown (a preview's while the sheet is parsed), as its tiles flag locked cells.
-			protection: model.protection === null ? null : { hasPassword: hasHash(model.protection.hash), allows: model.protection.allows },
+			protection: this.protectionState(model),
 			...(model.summaryAbove === true && { summaryAbove: true }),
 			...(model.summaryLeft === true && { summaryLeft: true })
 		}
@@ -1754,6 +1765,7 @@ export class XlsxDocument {
 	private axesOf(model: XlsxSheetModel, lastRow = SHEET_MAX_ROWS): Pick<SheetLayout, "rows" | "cols"> {
 		const store = model.store as SheetStore
 		const format = model.format
+		const protectedSheet = model.protection !== null
 		const defaultRow = rowHeightToPx(format.defaultRowHeight)
 		const rowIndices: number[] = []
 		const rowSizes: number[] = []
@@ -1801,6 +1813,7 @@ export class XlsxDocument {
 					flags |= AxisFlag.STYLED
 
 					if (this.styles.numFmt(block.rowStyles[i] ?? 0).isText) flags |= AxisFlag.TEXT_FORMAT
+					if (protectedSheet && !this.styles.locked(block.rowStyles[i] ?? 0)) flags |= AxisFlag.UNLOCKED
 				}
 
 				if (flags === 0 && size === defaultRow) continue
@@ -1865,6 +1878,7 @@ export class XlsxDocument {
 				flags |= AxisFlag.STYLED
 
 				if (this.styles.numFmt(range.style).isText) flags |= AxisFlag.TEXT_FORMAT
+				if (protectedSheet && !this.styles.locked(range.style)) flags |= AxisFlag.UNLOCKED
 			}
 
 			if (flags === 0 && size === defaultCol) continue

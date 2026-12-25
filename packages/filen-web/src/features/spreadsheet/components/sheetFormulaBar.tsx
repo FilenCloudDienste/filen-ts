@@ -151,7 +151,7 @@ function NameBox({
 			target?.kind === "name" &&
 			target.sheet === null &&
 			!text &&
-			model.canEdit() &&
+			model.canChange() &&
 			definesName(target.name, sheet, known)
 		) {
 			const name = sheets.find(entry => entry.id === sheet)?.name ?? ""

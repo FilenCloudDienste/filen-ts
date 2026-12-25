@@ -4,9 +4,9 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useEffect } from "react"
 import { toast } from "sonner"
-import { gridView, type SheetGridHandle, type SheetGridModel, type SheetGridState } from "@filen/office/react/sheet"
+import { gridView, type SheetGridHandle, type SheetGridModel, type SheetGridState, type SheetKeyBindings } from "@filen/office/react/sheet"
 import { anchorBox, type SheetBox, type SheetDrawingObject } from "@filen/office/react/sheet/drawings"
-import type { SheetLayout } from "@filen/office/core/sheet"
+import type { SheetLayout, SheetRefusal } from "@filen/office/core/sheet"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { requestImage } from "@/features/spreadsheet/objects/insertRequests"
@@ -106,11 +106,13 @@ function Objects({
 	grid,
 	handle,
 	canEdit,
+	bindings,
 	onExtension
 }: {
 	grid: SheetGridState
 	handle: SheetGridHandle
 	canEdit: boolean
+	bindings: SheetKeyBindings | undefined
 	onExtension: (extension: SheetBodyExtension) => void
 }) {
 	const options = {
@@ -119,7 +121,8 @@ function Objects({
 		handle: { session: grid.model.session } as unknown as SheetHandle,
 		canEdit,
 		text: false,
-		ods: false
+		ods: false,
+		bindings
 	}
 	const extension = useSheetObjects(options)
 	const controls = useSheetFormControls(options)
@@ -160,6 +163,7 @@ async function mount(
 		// `width` and `height` in px (the picture's own 1 px without them).
 		pictures?: readonly { readonly row: number; readonly alt: string; readonly width?: number; readonly height?: number }[]
 		canEdit?: boolean
+		bindings?: SheetKeyBindings
 		// The sheet's layout as the view sees it (a right-to-left sheet, a locked object).
 		layout?: (layout: SheetLayout) => SheetLayout
 	} = {}
@@ -227,6 +231,7 @@ async function mount(
 					grid={grid}
 					handle={handle}
 					canEdit={options.canEdit ?? true}
+					bindings={options.bindings}
 					onExtension={extension => {
 						latest = extension
 					}}
@@ -816,6 +821,287 @@ describe("sheet objects and form controls together", () => {
 			selectObject(model, null)
 		})
 		expect(isSelected(control)).toBe(true)
+	})
+})
+
+describe("operated form controls", () => {
+	type Kind = "spinner" | "checkBox" | "optionButton"
+
+	// A sheet with a control of each of `kinds` (key: its place), the commands operating them and what was refused.
+	async function mountControls(kinds: readonly Kind[], bindings: SheetKeyBindings = {}) {
+		const { model } = await mount({ viewed: true, pictures: [], bindings })
+
+		for (const [k, kind] of kinds.entries()) {
+			const inserted = await act(() =>
+				model.command({
+					type: "formControl.insert",
+					sheet: 0,
+					kind,
+					from: { row: 1 + 4 * k, col: 1, rowOff: 0, colOff: 0 },
+					text: `Control ${String(k)}`
+				})
+			)
+
+			expect(inserted.ok).toBe(true)
+		}
+
+		const refused: SheetRefusal[] = []
+
+		model.setRefusalHandler(refusal => {
+			refused.push(refusal)
+		})
+
+		await waitFor(() => {
+			expect(document.querySelectorAll("[data-control-key]")).toHaveLength(kinds.length)
+		})
+
+		const command = vi.spyOn(model, "command")
+
+		return {
+			model,
+			refused,
+			sent: () => command.mock.calls.flatMap(([sent]) => (sent.type === "formControl.set" ? [[sent.key, sent.value]] : [])),
+			command
+		}
+	}
+
+	function part(key: number, selector: string): HTMLElement {
+		const found = document.querySelector<HTMLElement>(`[data-control-key="${String(key)}"] ${selector}`)
+
+		if (found === null) throw new Error(`no ${selector} in control ${String(key)}`)
+
+		return found
+	}
+
+	const spun = (): string | null => part(0, '[role="spinbutton"]').getAttribute("aria-valuenow")
+	const checked = (key: number): string | null => part(key, "[aria-checked]").getAttribute("aria-checked")
+	const up = (): void => {
+		fireEvent.click(part(0, '[role="spinbutton"] > div'))
+	}
+
+	// Every command sent, those sent meanwhile included, answered and its values read.
+	async function answered(model: SheetGridModel): Promise<void> {
+		await act(async () => {
+			await model.answered()
+			await model.session.query("formControl.values", { sheet: 0 })
+		})
+	}
+
+	// The states a save asked for now holds, read from the file it writes.
+	async function savedStates(model: SheetGridModel): Promise<number[]> {
+		const saved = await act(async () => {
+			await model.entriesSent()
+
+			return sessionOf(model).save()
+		})
+
+		if (!saved.ok) throw new Error("not saved")
+
+		const reopened = await openGrid(saved.bytes, "xlsx")
+
+		await reopened.session.layout(0)
+
+		return stateOf(reopened)
+	}
+
+	async function stateOf(model: SheetGridModel): Promise<number[]> {
+		return ((await model.session.query("formControl.values", { sheet: 0 }))?.values ?? []).map(value => value.value)
+	}
+
+	async function spinnerAt(value: number) {
+		const mounted = await mountControls(["spinner"])
+		const stamp = mounted.model.layout(0)?.extensions?.formControls?.controls[0]?.stamp ?? ""
+
+		await act(() => mounted.model.command({ type: "formControl.set", sheet: 0, key: 0, stamp, value }))
+		await waitFor(() => {
+			expect(spun()).toBe(String(value))
+		})
+		mounted.command.mockClear()
+
+		return mounted
+	}
+
+	it("undoes with the key set for it while a control has the focus", async () => {
+		const { model } = await mountControls(["checkBox"], { undo: "alt+backspace" })
+		const undo = vi.spyOn(model, "undo")
+		const box = part(0, "[aria-checked]")
+
+		fireEvent.keyDown(box, { key: "z", code: "KeyZ", ctrlKey: true })
+		expect(undo).not.toHaveBeenCalled()
+		fireEvent.keyDown(box, { key: "Backspace", code: "Backspace", altKey: true })
+		expect(undo).toHaveBeenCalledOnce()
+		await answered(model)
+	})
+
+	it("counts each of several quick clicks on a spin button", async () => {
+		const { model, refused, sent } = await spinnerAt(5)
+
+		up()
+		expect(spun()).toBe("6")
+		up()
+		up()
+		expect(spun()).toBe("8")
+
+		await answered(model)
+
+		expect(await stateOf(model)).toEqual([8])
+		expect(spun()).toBe("8")
+		expect(refused).toEqual([])
+		expect(sent()).toEqual([
+			[0, 6],
+			[0, 7],
+			[0, 8]
+		])
+	})
+
+	it("shows the file's value again once a click was read, so an undo shows", async () => {
+		const { model } = await spinnerAt(5)
+
+		up()
+		await answered(model)
+		await act(() => model.undo())
+		await waitFor(() => {
+			expect(spun()).toBe("5")
+		})
+	})
+
+	it("undoes several quick clicks made before the first was answered as one step, which can be redone", async () => {
+		const { model, refused } = await spinnerAt(5)
+
+		up()
+		up()
+		up()
+		await act(() => model.undo())
+
+		expect(await stateOf(model)).toEqual([5])
+		await waitFor(() => {
+			expect(spun()).toBe("5")
+		})
+		expect(model.getSnapshot().state.canRedo).toBe(true)
+
+		await act(() => model.redo())
+		expect(await stateOf(model)).toEqual([8])
+		expect(refused).toEqual([])
+	})
+
+	it("keeps what is typed into the linked cell after quick clicks", async () => {
+		const { model } = await spinnerAt(5)
+		const stamp = model.layout(0)?.extensions?.formControls?.controls[0]?.stamp ?? ""
+
+		await act(() => model.command({ type: "formControl.format", sheet: 0, key: 0, stamp, format: { link: "$D$1" } }))
+		await act(() =>
+			model.command({
+				type: "cells.set",
+				sheet: 0,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(3), inputs: ["5"] }
+			})
+		)
+		await waitFor(() => {
+			expect(spun()).toBe("5")
+		})
+
+		up()
+		up()
+		await act(() =>
+			model.command({
+				type: "cells.set",
+				sheet: 0,
+				cells: { rows: Uint32Array.of(0), cols: Uint16Array.of(3), inputs: ["100"] }
+			})
+		)
+
+		expect(await stateOf(model)).toEqual([100])
+		await waitFor(() => {
+			expect(spun()).toBe("100")
+		})
+	})
+
+	it("saves every click made before the save was asked for", async () => {
+		const { model } = await spinnerAt(5)
+
+		up()
+		up()
+		up()
+
+		expect(await savedStates(model)).toEqual([8])
+	})
+
+	it("saves each of several controls pressed before the save was asked for", async () => {
+		const { model } = await mountControls(["checkBox", "checkBox", "checkBox"])
+
+		for (const key of [0, 1, 2]) fireEvent.click(part(key, "[aria-checked]"))
+
+		expect(await savedStates(model)).toEqual([1, 1, 1])
+	})
+
+	it("goes back to the file's value when a click is refused, saying so once", async () => {
+		const { model, sent, command, refused } = await spinnerAt(5)
+
+		command.mockResolvedValue({
+			ok: false,
+			refusal: { reason: "protectedSheet", detail: "cells" },
+			state: model.getSnapshot().state
+		})
+		up()
+		up()
+		expect(spun()).toBe("7")
+
+		await waitFor(() => {
+			expect(spun()).toBe("5")
+		})
+		expect(sent()).toEqual([
+			[0, 6],
+			[0, 7]
+		])
+		expect(refused).toEqual([{ reason: "protectedSheet", detail: "cells" }])
+
+		command.mockRestore()
+		up()
+		expect(spun()).toBe("6")
+	})
+
+	it("toggles an unlinked check box twice without a refusal", async () => {
+		const { model, refused } = await mountControls(["checkBox"])
+
+		fireEvent.click(part(0, "[aria-checked]"))
+		expect(checked(0)).toBe("true")
+		fireEvent.click(part(0, "[aria-checked]"))
+		expect(checked(0)).toBe("false")
+
+		await answered(model)
+
+		expect(await stateOf(model)).toEqual([0])
+		expect(checked(0)).toBe("false")
+		expect(refused).toEqual([])
+	})
+
+	it("shows one option button of a group chosen while quick presses are on their way", async () => {
+		const { model, refused } = await mountControls(["optionButton", "optionButton", "optionButton"])
+
+		for (const key of [0, 1, 2]) {
+			fireEvent.click(part(key, "[aria-checked]"))
+			expect([checked(0), checked(1), checked(2)]).toEqual([0, 1, 2].map(other => String(other === key)))
+		}
+
+		await answered(model)
+
+		expect(await stateOf(model)).toEqual([0, 0, 1])
+		expect([checked(0), checked(1), checked(2)]).toEqual(["false", "false", "true"])
+		expect(refused).toEqual([])
+	})
+
+	it("operates no other control when one listed before those pressed is deleted meanwhile", async () => {
+		const { model, refused } = await mountControls(["checkBox", "checkBox", "checkBox"])
+		const stamp = model.layout(0)?.extensions?.formControls?.controls[0]?.stamp ?? ""
+
+		void model.command({ type: "formControl.delete", sheet: 0, key: 0, stamp })
+		fireEvent.click(part(2, "[aria-checked]"))
+		fireEvent.click(part(1, "[aria-checked]"))
+		await answered(model)
+
+		expect(await stateOf(model)).toEqual([0, 0])
+		expect([checked(0), checked(1)]).toEqual(["false", "false"])
+		expect(refused).toEqual([])
 	})
 })
 

@@ -147,7 +147,8 @@ export const CellFlag = {
 	REPEAT: 1 << 6,
 	// A result this app does not calculate: the file's cached value is shown (and kept on save).
 	CACHED: 1 << 7,
-	// Under sheet protection: the cell cannot be edited, or its formula is not shown (input is -1).
+	// Under sheet protection: the cell cannot be edited, or its formula is not shown (input is -1). A cell without an
+	// entry takes its lock from its row, column or the default format (AxisFlag.UNLOCKED, defaultUnlocked).
 	LOCKED: 1 << 8,
 	FORMULA_HIDDEN: 1 << 9,
 	NOTE: 1 << 10,
@@ -372,7 +373,9 @@ export const AxisFlag = {
 	// Has a style of its own (a row: customFormat).
 	STYLED: 1 << 6,
 	// Its style's number format is Text ("@").
-	TEXT_FORMAT: 1 << 7
+	TEXT_FORMAT: 1 << 7,
+	// The sheet is protected and its style does not lock cells (a STYLED one without it does).
+	UNLOCKED: 1 << 8
 } as const
 
 // Rows (columns) grouped and their detail shown or hidden (the "axis.outline" command), as Excel's Group, Ungroup and
@@ -426,6 +429,8 @@ export interface SheetSelectionState {
 export interface SheetProtectionState {
 	readonly hasPassword: boolean
 	readonly allows: ReadonlySet<SheetProtectedAction>
+	// The default format, which cells without one of their own, their row's or their column's show, does not lock.
+	readonly defaultUnlocked?: boolean
 }
 
 export type SheetProtectedAction =
@@ -901,10 +906,18 @@ export interface SheetQueryMap {
 		result: SheetRange
 	}
 	// The cells autofit measures for one column or row: the `limit` longest texts with their render styles (the
-	// renderer measures them; the core has no fonts), and where each is: its row (a column's sample) or its column
-	// (a row's sample, so a wrapped text is measured at its column's width).
+	// renderer measures them; the core has no fonts), a column's as conditional number formats show them, and where each
+	// is: its row (a column's sample) or its column (a row's sample, so a wrapped text is measured at its column's width).
+	// `fitted`: how many indices the same autofit measures (1 when absent). Those that have such formats share the time
+	// they are calculated in; cells past it are sampled with their own texts.
 	fitSample: {
-		request: { readonly sheet: SheetId; readonly axis: SheetAxis; readonly index: number; readonly limit: number }
+		request: {
+			readonly sheet: SheetId
+			readonly axis: SheetAxis
+			readonly index: number
+			readonly limit: number
+			readonly fitted?: number
+		}
 		result: {
 			readonly texts: readonly string[]
 			readonly styles: Uint32Array

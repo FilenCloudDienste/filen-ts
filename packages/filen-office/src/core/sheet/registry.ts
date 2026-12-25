@@ -131,6 +131,9 @@ export interface SheetCommandHandler<D, T extends SheetCommandType> {
 	// Whether it could run on `target` (commandState): cheap, as menus ask often. Null when it could.
 	check?(context: SheetReadContext<D>, target: SheetTarget): SheetRefusal | null
 	run(context: SheetCommandContext<D>, command: SheetCommandOf<T>): SheetHandled | Promise<SheetHandled>
+	// Whether `next` alone comes to the same as `queued` and then `next`: `queued` has not started and nothing was sent
+	// between them, so `next` runs in its place, as one step (a held key, faster than its results are calculated).
+	replaces?(document: D, queued: SheetCommandOf<T>, next: SheetCommandOf<T>): boolean
 }
 
 export interface SheetQueryHandler<D, Q extends SheetQueryName> {
@@ -146,7 +149,7 @@ export interface SheetTileBuilder {
 	readonly count: number
 	// The entry of a cell, or -1.
 	find(row: number, col: number): number
-	// The entry of a cell, added empty when it has none (a note on a blank cell).
+	// The entry of a cell, added empty when it has none (a note on a blank cell), with the lock the cell has.
 	entry(row: number, col: number): number
 	style(entry: number): number
 	text(entry: number): string | null

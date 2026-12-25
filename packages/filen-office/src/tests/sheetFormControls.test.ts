@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest"
 import type { SheetFormControl } from "../core/sheet/index"
-import type { SheetSessionApi } from "../core/sheet/protocol"
+import type { SheetCommandResult, SheetSessionApi } from "../core/sheet/protocol"
 import { CONTROL_SHAPE_TYPE } from "../core/xlsx/controls/markup"
 import { readControlPart, readVmlControls, vmlAnchor } from "../core/xlsx/controls/read"
 import { encodeUtf8, parseXml } from "../core/xml/index"
-import { buildFixture as buildFixtureBytes, firstTile, savedBytes, SML, tileTexts } from "./sheetSessionFixtures"
+import { buildFixture as buildFixtureBytes, cells, firstTile, savedBytes, SML, tileTexts, workerPair } from "./sheetSessionFixtures"
 import { VML_HEAD, changeOf, entries, noteShape, openAnnotated, refusalOf, settle } from "./sheetNotesFixtures"
 import { MC, R, TYPES, relationship } from "./xlsxRefsFixtures"
 import { XDR, wsDr } from "./sheetDrawingsFixtures"
@@ -356,6 +356,160 @@ describe("form controls: operating", () => {
 		expect(refusalOf(await session.command({ type: "formControl.set", sheet, key: box.key, stamp: "0:0", value: 1 }))).toBe(
 			"unsupported"
 		)
+		session.close()
+	})
+})
+
+describe("form controls: several edits sent at once", () => {
+	const answers = async (sent: readonly Promise<SheetCommandResult>[]): Promise<boolean[]> =>
+		(await Promise.all(sent)).map(answer => answer.ok)
+
+	it("operates an unlinked control again, as it was listed before the first time", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const { key, stamp } = byText(await listed(session, sheet), "Free")
+		const set = (value: number) => session.command({ type: "formControl.set", sheet, key, stamp, value })
+
+		expect(await answers([set(0), set(1), set(0), set(2)])).toEqual([true, true, true, true])
+		expect((await values(session, sheet)).get(key)?.value).toBe(2)
+		expect(byText(await listed(session, sheet), "Free").stamp).toBe(stamp)
+		session.close()
+	})
+
+	it("operates an unlinked control that has a properties part again", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const box = byText(await listed(session, sheet), "Done")
+
+		changeOf(await session.command({ type: "formControl.format", sheet, key: box.key, stamp: box.stamp, format: { link: "" } }))
+
+		const { key, stamp, link } = byText(await listed(session, sheet), "Done")
+		const set = (value: number) => session.command({ type: "formControl.set", sheet, key, stamp, value })
+
+		expect(link).toBeNull()
+		expect(await answers([set(0), set(2), set(0), set(1)])).toEqual([true, true, true, true])
+		expect((await values(session, sheet)).get(key)?.value).toBe(1)
+		expect(entries(await savedBytes(session))["xl/ctrlProps/ctrlProp1.xml"]).toContain('checked="Checked"')
+		session.close()
+	})
+
+	it("chooses one button of an unlinked group after the other", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const linked = byText(await listed(session, sheet), "One")
+
+		changeOf(await session.command({ type: "formControl.format", sheet, key: linked.key, stamp: linked.stamp, format: { link: "" } }))
+
+		const choose = (text: string) => {
+			const { key, stamp } = byText(controls, text)
+
+			return session.command({ type: "formControl.set", sheet, key, stamp, value: 1 })
+		}
+		let controls = await listed(session, sheet)
+
+		changeOf(await choose("One"))
+		controls = await listed(session, sheet)
+
+		expect(await answers([choose("Two"), choose("One")])).toEqual([true, true])
+
+		const shown = await values(session, sheet)
+
+		expect([shown.get(byText(controls, "One").key)?.value, shown.get(byText(controls, "Two").key)?.value]).toEqual([1, 0])
+		session.close()
+	})
+
+	// Undoes every step, telling how many there were.
+	async function undoAll(session: SheetSessionApi): Promise<number> {
+		for (let steps = 0; ; steps++) if (!changeOf(await session.undo()).state.canUndo) return steps + 1
+	}
+
+	it("runs a control's values sent faster than they are calculated as few steps, ending at the last", async () => {
+		const { host, close } = workerPair()
+		const opened = await host.open(buildBytes(FORMS).slice(), { kind: "xlsx" }, () => undefined)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind)
+
+		const { session } = opened
+
+		await firstTile(session, 0)
+
+		const { key, stamp } = byKind(await listed(session, 0), "spinner")
+		const set = (value: number) => session.command({ type: "formControl.set", sheet: 0, key, stamp, value })
+		const results = await Promise.all(Array.from({ length: 30 }, (_, k) => set(k % 2 === 0 ? 4 : 9)))
+
+		const versions = results.map(result => changeOf(result).state.version)
+
+		expect(versions).toEqual(versions.toSorted((a, b) => a - b))
+		// What the step changed comes with its first answer only.
+		expect(results.filter(result => changeOf(result).patches.length > 0)).toHaveLength(new Set(versions).size)
+		expect((await values(session, 0)).get(key)?.value).toBe(9)
+		expect(tileTexts(await firstTile(session, 0)).get("0,4")).toBe("9")
+		expect(await undoAll(session)).toBeLessThan(5)
+		expect((await values(session, 0)).get(key)?.value).toBe(7)
+		close()
+	})
+
+	it("keeps an edit, an undo and another control's value sent between two values in their place", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const controls = await listed(session, sheet)
+		const spin = byKind(controls, "spinner")
+		const drop = byKind(controls, "dropDown")
+		const set = ({ key, stamp }: SheetFormControl, value: number) =>
+			session.command({ type: "formControl.set", sheet, key, stamp, value })
+		const enter = (input: string) => session.command({ type: "cells.set", sheet, cells: cells([[0, 4, input]]) })
+
+		expect(await answers([set(spin, 1), set(spin, 2), enter("5"), session.undo(), set(spin, 3), set(spin, 4)])).toEqual(
+			Array.from({ length: 6 }, () => true)
+		)
+		expect((await values(session, sheet)).get(spin.key)?.value).toBe(4)
+		changeOf(await session.undo())
+		expect((await values(session, sheet)).get(spin.key)?.value).toBe(2)
+
+		expect(await answers([set(spin, 1), set(drop, 3), set(spin, 6), enter("5"), set(drop, 1)])).toEqual(
+			Array.from({ length: 5 }, () => true)
+		)
+
+		const shown = await values(session, sheet)
+
+		expect([shown.get(spin.key)?.value, shown.get(drop.key)?.value]).toEqual([5, 1])
+		session.close()
+	})
+
+	it("clears an option group whose button was chosen just before", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const { key, stamp } = byText(await listed(session, sheet), "One")
+		const set = (value: number) => session.command({ type: "formControl.set", sheet, key, stamp, value })
+
+		// F1 holds 2: the other button is chosen.
+		expect(await answers([set(1), set(0)])).toEqual([true, true])
+		expect(tileTexts(await firstTile(session, sheet)).get("0,5")).toBe("0")
+		session.close()
+	})
+
+	it("formats and deletes a control just operated, and refuses one formatted since it was listed", async () => {
+		const { session, sheets } = await open()
+		const sheet = sheets[0] ?? 0
+		const { key, stamp } = byText(await listed(session, sheet), "Free")
+
+		expect(
+			await answers([
+				session.command({ type: "formControl.set", sheet, key, stamp, value: 0 }),
+				session.command({ type: "formControl.format", sheet, key, stamp, format: { text: "Other" } }),
+				session.command({ type: "formControl.set", sheet, key, stamp, value: 1 }),
+				session.command({ type: "formControl.delete", sheet, key, stamp })
+			])
+		).toEqual([true, true, false, false])
+
+		const other = byText(await listed(session, sheet), "Other")
+
+		expect(
+			await answers([
+				session.command({ type: "formControl.set", sheet, key, stamp: other.stamp, value: 1 }),
+				session.command({ type: "formControl.delete", sheet, key, stamp: other.stamp })
+			])
+		).toEqual([true, true])
 		session.close()
 	})
 })

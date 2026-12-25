@@ -93,7 +93,7 @@ async function mount(canEdit: boolean): Promise<{ model: SheetGridModel; probe: 
 	)
 
 	sessionOf(model).configure({ author: "Ann" })
-	expect((await sessionOf(model).command({ type: "note.set", sheet: 0, row: 1, col: 1, text: "Ann:\nfirst note" })).ok).toBe(true)
+	expect((await model.command({ type: "note.set", sheet: 0, row: 1, col: 1, text: "Ann:\nfirst note" })).ok).toBe(true)
 
 	const probe: Probe = { shortcut: null, pointer: null }
 	const focus = vi.fn()

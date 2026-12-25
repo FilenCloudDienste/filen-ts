@@ -8,12 +8,13 @@ import type {
 	SheetFormControlKind,
 	SheetFormControlValues
 } from "@filen/office/core/sheet"
-import type { SheetCellPointer, SheetGridExtension, SheetGridHandle, SheetGridState } from "@filen/office/react/sheet"
+import type { SheetCellPointer, SheetGridExtension, SheetGridHandle, SheetGridState, SheetKeyBindings } from "@filen/office/react/sheet"
 import { SheetFormControls } from "@filen/office/react/sheet/drawings"
 import { ContextMenuItem } from "@/components/ui/context-menu"
 import type { SheetBodyExtension } from "@/features/spreadsheet/components/sheetExtension"
 import type { SheetHandle } from "@/features/spreadsheet/hooks/useSheetSession"
 import { FormControlDialog } from "@/features/spreadsheet/objects/formControlDialog"
+import { pressControl, useShownValues } from "@/features/spreadsheet/objects/formControlPresses"
 import { registerFormControlInsert } from "@/features/spreadsheet/objects/formControlRequests"
 import { FORM_CONTROL_KEYS, FORM_CONTROL_NAME_KEYS, opensFormatOnInsert } from "@/features/spreadsheet/objects/formControls.logic"
 import { objectsEditable } from "@/features/spreadsheet/objects/objects.logic"
@@ -21,8 +22,9 @@ import { selectControl, useControlSelection } from "@/features/spreadsheet/objec
 
 // Form controls over the grid (check boxes, option buttons, drop-downs, list boxes, spin buttons, scroll bars, buttons,
 // group boxes, labels): drawn and operated (a linked cell takes the state), their state read again whenever the
-// session changes; selected by a secondary press or Ctrl/Cmd with a press, then moved, resized, formatted (Format
-// Control) and deleted from the grid's menu; inserted at the active cell from the Insert ribbon. Buttons run nothing.
+// session changes (a press shows at once); selected by a secondary press or Ctrl/Cmd with a press, then moved, resized,
+// formatted (Format Control) and deleted from the grid's menu; inserted at the active cell from the Insert ribbon.
+// Buttons run nothing.
 
 export interface SheetFormControlsOptions {
 	grid: SheetGridState
@@ -33,6 +35,8 @@ export interface SheetFormControlsOptions {
 	text: boolean
 	// An OpenDocument spreadsheet: controls are not added to it.
 	ods: boolean
+	// The grid's shortcut keys: undo and redo act on them with a control focused too.
+	bindings?: SheetKeyBindings | undefined
 	// While the workbook's macros may run: a button carrying a macro was activated.
 	onMacroPress?: ((control: SheetFormControl, element: HTMLElement) => void) | undefined
 }
@@ -50,6 +54,7 @@ export function useSheetFormControls({
 	canEdit,
 	text,
 	ods,
+	bindings,
 	onMacroPress
 }: SheetFormControlsOptions): SheetBodyExtension {
 	const { t } = useTranslation(["preview", "common"])
@@ -85,7 +90,12 @@ export function useSheetFormControls({
 		}
 	}, [session, sheet, version, controls])
 
-	const values = new Map((shown?.sheet === sheet ? (shown.values?.values ?? []) : []).map(value => [value.key, value]))
+	const values = useShownValues(
+		model,
+		sheet,
+		controls?.controls ?? [],
+		shown?.sheet === sheet ? { version: shown.version, values: shown.values?.values ?? [] } : null
+	)
 
 	const run = async (command: SheetCommand): Promise<boolean> => {
 		void model.intent()
@@ -150,7 +160,7 @@ export function useSheetFormControls({
 		}
 
 		// A value goes through the control, as a click would: a linked cell takes it.
-		if (value !== null) await run({ type: "formControl.set", sheet, key: current.key, stamp: current.stamp, value })
+		if (value !== null) await pressControl(model, sheet, current, value)
 	}
 
 	const gridExtension: SheetGridExtension = {
@@ -177,9 +187,10 @@ export function useSheetFormControls({
 					usable={canEdit && !text}
 					editable={editable}
 					selected={selected}
+					{...(bindings === undefined ? {} : { bindings })}
 					{...(onMacroPress === undefined ? {} : { onMacroPress })}
 					onChange={(control, value) => {
-						void run({ type: "formControl.set", sheet, key: control.key, stamp: control.stamp, value })
+						void pressControl(model, sheet, control, value)
 					}}
 					onSelect={control => {
 						selectControl(model, control === null ? null : { sheet, key: control.key })

@@ -354,6 +354,21 @@ describe("the name box", () => {
 		})
 	})
 
+	it("defines a name for cells a protected sheet locks", async () => {
+		await openBook({ name: "Data", rows: [["one"], ["two"]], protection: { sheet: true } })
+		await goTo("A2")
+		enter("Total")
+		await waitFor(() => {
+			expect(document.activeElement).not.toBe(nameBox())
+		})
+		await goTo("A1")
+		enter("Total")
+		await waitFor(() => {
+			expect(nameBox().value).toBe("A2")
+			expect(bar().value).toBe("two")
+		})
+	})
+
 	it("defines no name in a text file: an unknown name is refused as one", async () => {
 		const error = vi.spyOn(toast, "error").mockImplementation(() => "")
 

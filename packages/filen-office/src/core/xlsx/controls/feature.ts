@@ -63,7 +63,8 @@ export type { SheetFormControlKind } from "./read"
 declare module "../../sheet/protocol" {
 	interface SheetCommandMap {
 		// A control operated: a check box's state (0, 1, 2 mixed), an option button chosen (any value), a list's or
-		// drop-down's item (1-based, 0 none), a spin button's or scroll bar's value. `stamp` names it as listed.
+		// drop-down's item (1-based, 0 none), a spin button's or scroll bar's value. `stamp` names it as
+		// listed, whatever its state is by now.
 		"formControl.set": { readonly sheet: SheetId; readonly key: number; readonly stamp: string; readonly value: number }
 		// A control of `kind` at `from`, of Excel's default size, showing `text` (a kind that shows text).
 		"formControl.insert": {
@@ -201,6 +202,38 @@ function hash(bytes: Uint8Array, seed: number): number {
 	for (const byte of bytes) value = Math.imul(value ^ byte, 0x01000193)
 
 	return value >>> 0
+}
+
+// What holds a control's state: children of its shape's x:ClientData, attributes of its properties part (statePatches).
+const STATE_ELEMENTS: ReadonlySet<string> = new Set(["Checked", "Sel", "Val"])
+const STATE_ATTRIBUTES: ReadonlySet<string> = new Set(["checked", "sel", "val"])
+
+// What a control is now but for its state, for a caller that names it by its place in z-order: FNV-1a of its shape's
+// markup and its properties part. Operating it leaves the stamp, so what is asked for before that was answered holds.
+function stampOf(document: XmlDocument, control: VmlControl, part: Control["part"]): string {
+	let value = 0x811c9dc5
+	let from = document.start(control.shape)
+
+	for (let child = document.firstChildElement(control.clientData); child >= 0; child = document.nextSiblingElement(child)) {
+		if (!STATE_ELEMENTS.has(document.localName(child))) continue
+
+		value = hash(document.bytes.subarray(from, document.start(child)), value)
+		from = document.end(child)
+	}
+
+	value = hash(document.bytes.subarray(from, document.end(control.shape)), value)
+
+	if (part !== null) {
+		const { root } = part.record
+
+		for (const attribute of part.document.attributes(root))
+			if (!STATE_ATTRIBUTES.has(attribute.name)) value = hash(encodeUtf8(`${attribute.name}="${attribute.value}"`), value)
+
+		for (let child = part.document.firstChildElement(root); child >= 0; child = part.document.nextSiblingElement(child))
+			value = hash(part.document.raw(child), value)
+	}
+
+	return `${String(control.key)}:${value.toString(16)}`
 }
 
 function sectionNames(workbook: XlsxWorkbookModel, model: XlsxSheetModel): string[] {
@@ -420,16 +453,12 @@ class ControlStore {
 				}
 			}
 
-			let stamp = hash(vml.document.raw(record.shape), 0x811c9dc5)
-
-			if (part !== null) stamp = hash(part.document.bytes, stamp)
-
 			return {
 				vml: record,
 				kind: record.kind,
 				properties: part === null ? record.properties : { ...record.properties, ...part.record.properties },
 				part,
-				stamp: `${String(record.key)}:${stamp.toString(16)}`,
+				stamp: stampOf(vml.document, record, part),
 				group: record.kind === "optionButton" ? groupOf(record, boxes) : -1
 			}
 		})
@@ -1640,7 +1669,15 @@ export const formControlsFeature = defineSheetFeature<XlsxDocument>({
 	commands: {
 		"formControl.set": {
 			info: { write: true },
-			run: (context, command) => setControl(context, command.sheet, command.key, command.stamp, command.value)
+			run: (context, command) => setControl(context, command.sheet, command.key, command.stamp, command.value),
+			// An option button cleared right after it was chosen clears its group; cleared alone, it may change nothing.
+			replaces: (document, queued, next) =>
+				queued.sheet === next.sheet &&
+				queued.key === next.key &&
+				queued.stamp === next.stamp &&
+				(next.value !== 0 ||
+					queued.value === 0 ||
+					controlStore(document.workbook).controls(next.sheet)?.list[next.key]?.kind !== "optionButton")
 		},
 		"formControl.insert": {
 			info: { write: true, protection: "objects" },

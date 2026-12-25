@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { StyleRunsBuilder } from "../core/ods/read/runs"
+import { axisEntryAt } from "../core/sheet/axisRuns"
+import { AxisFlag, type SheetAxisLayout, type SheetLayout } from "../core/sheet/protocol"
 import type { SheetSession } from "../core/sheet/session"
 import type { XlsxDocument } from "../core/xlsx/edit/document"
 import { holdsLockedCell } from "../core/xlsx/edit/lockedCells"
@@ -284,6 +286,60 @@ describe("sheet session: rows and columns deleted on a protected sheet that allo
 
 		expect(found).toBeGreaterThan(200)
 		expect(found).toBeLessThan(2200)
+	})
+})
+
+describe("sheet session: the lock of rows, columns and the default format in the layout", () => {
+	const flagsAt = (axis: SheetAxisLayout | undefined, index: number): number =>
+		axis === undefined ? 0 : (axis.flags[axisEntryAt(axis, index)] ?? 0)
+	const styles = (unlockedDefault: boolean): string => {
+		const unlocked = '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyProtection="1"><protection locked="0"/></xf>'
+		const locked = '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+
+		return (
+			'<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>' +
+			'<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
+			'<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+			'<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+			`<cellXfs count="3">${unlockedDefault ? unlocked : locked}${locked.replace('numFmtId="0"', 'numFmtId="14"')}${unlocked}</cellXfs>`
+		)
+	}
+	// Column B and row 3 unlocked, row 5 locked.
+	const BODY =
+		'<cols><col min="2" max="2" style="2"/></cols>' +
+		'<sheetData><row r="3" s="2" customFormat="1"/><row r="5" s="1" customFormat="1"/></sheetData>'
+
+	it("marks unlocked rows and columns while the sheet is protected only", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: BODY }], styles: styles(false) })
+		const sheet = info.sheets[0]!.id
+		const marks = (layout: Partial<SheetLayout>): boolean[] =>
+			[flagsAt(layout.cols, 1), flagsAt(layout.rows, 2), flagsAt(layout.rows, 4)].map(flags => (flags & AxisFlag.UNLOCKED) !== 0)
+
+		expect(marks(info.activeLayout)).toEqual([false, false, false])
+
+		const protectedChange = changeOf(
+			await session.command({ type: "sheet.protect", sheet, allows: ["selectUnlockedCells", "formatCells"] })
+		)
+		const layout = protectedChange.layouts[0]!.layout
+
+		expect(marks(layout)).toEqual([true, true, false])
+		expect(flagsAt(layout.rows, 4) & AxisFlag.STYLED).not.toBe(0)
+		expect(layout.protection).not.toHaveProperty("defaultUnlocked")
+
+		const unprotected = changeOf(await session.command({ type: "sheet.unprotect", sheet }))
+
+		expect(marks(unprotected.layouts[0]!.layout)).toEqual([false, false, false])
+		session.close()
+	})
+
+	it("says when the default format is unlocked", async () => {
+		const { session, info } = await openFixture({
+			sheets: [{ name: "One", body: `${BODY}<sheetProtection sheet="1"/>` }],
+			styles: styles(true)
+		})
+
+		expect(info.activeLayout.protection?.defaultUnlocked).toBe(true)
+		session.close()
 	})
 })
 
