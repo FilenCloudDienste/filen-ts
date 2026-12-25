@@ -49,6 +49,7 @@ export {
 	clusterCount,
 	clusterStart,
 	lineHeightFor,
+	naturalWidth,
 	nextCluster,
 	type Hyphenator,
 	type ParagraphGeometry,

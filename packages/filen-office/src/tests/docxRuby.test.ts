@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { Item, Region, type DocumentLayout } from "@filen/office/core/docx"
 import { docxSpokenParagraphs } from "../core/docx/paged/speech"
 import { countSession, docxOutline } from "../core/docx/paged/queries"
-import { FRAGMENT_FLOATS, FRAGMENT_INTS, LINE_FLOATS, LINE_INTS, LineInt } from "../core/text/index"
+import { FRAGMENT_FLOATS, FRAGMENT_INTS, FragmentFlag, FragmentInt, LINE_FLOATS, LINE_INTS, LineInt } from "../core/text/index"
 import { STYLES_PART, bodyOf, structureProblems } from "./docxEditFixtures"
 import { buildDocx, modelOf, p } from "./docxSynthetic"
 import { layOut } from "./layoutFixtures"
@@ -205,6 +205,40 @@ describe("docx ruby (phonetic guides)", () => {
 			expect(guide.x + guide.width / 2).toBeCloseTo(base.x + base.width / 2, 3)
 			expect(owner.baseline - guide.baseline).toBeCloseTo(12, 3)
 		}
+	})
+
+	it("measures and draws an annotation and a base in capitals as such", async () => {
+		const guideOf = async (guide: string, caps: string): Promise<{ width: number; info: number; baseWidth: number }> => {
+			const content = ruby("base", guide).replaceAll("<w:t>", `<w:rPr>${caps}<w:sz w:val="10"/></w:rPr><w:t>`)
+			const layout = await layOut(
+				buildDocx({ body: `<w:p>${content.replace('<w:rPr><w:sz w:val="10"/></w:rPr>', "")}</w:p>${SECTION}` })
+			)
+			const text = layout.pages[0]?.text
+			const lines = linesOf(layout)
+			const at = lines.findIndex(line => line.region === Region.GENERATED)
+			const first = text?.lineInts[at * LINE_INTS + LineInt.FIRST_FRAGMENT] ?? 0
+
+			return {
+				width: lines[at]?.width ?? 0,
+				info: text?.fragmentInts[first * FRAGMENT_INTS + FragmentInt.INFO] ?? 0,
+				baseWidth: fragmentOf(
+					lines.find(line => line.region === Region.BODY),
+					"base"
+				).width
+			}
+		}
+		const plain = await guideOf("ABCDEFGHI", "")
+		const caps = await guideOf("abcdefghi", "<w:caps/>")
+		const small = await guideOf("abcdefghi", "<w:smallCaps/>")
+
+		expect(plain.info & (FragmentFlag.CAPS | FragmentFlag.SMALL_CAPS)).toBe(0)
+		expect(caps.width).toBeCloseTo(plain.width, 3)
+		expect(caps.info & FragmentFlag.CAPS).not.toBe(0)
+		expect(small.width).toBeLessThan(plain.width)
+		expect(small.info & FragmentFlag.SMALL_CAPS).not.toBe(0)
+		// The base spreads to exactly the annotation's width.
+		expect(caps.baseWidth).toBeCloseTo(caps.width, 1)
+		expect(small.baseWidth).toBeCloseTo(small.width, 1)
 	})
 
 	it("keeps a ruby's base on one line", async () => {

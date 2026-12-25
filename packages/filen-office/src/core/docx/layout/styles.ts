@@ -508,8 +508,8 @@ export class RunStyles {
 		return id
 	}
 
-	// `style` squeezed to `scale` of its width (below 1) or spread by `spacing` px after each character: text fitted
-	// into a width (w:fitText).
+	// `style` squeezed to `scale` of its width (below 1), its own letter spacing included, or spread by `spacing` px
+	// after each character: text fitted into a width (w:fitText).
 	fitted(style: number, scale: number, spacing: number): number {
 		if (scale === 1 && spacing === 0) return style
 
@@ -622,6 +622,10 @@ export class RunStyles {
 			return
 		}
 
+		// Slots sharing a style make one stretch: a combining mark is measured with its letter.
+		let from = 0
+		let stretch = -1
+
 		forEachSlotRun(
 			text,
 			{
@@ -631,8 +635,18 @@ export class RunStyles {
 				// Only the eastAsia hint consults it.
 				chineseFontCharset: run.fonts.hint === "eastAsia" && this.chineseFont(run.fonts.eastAsia)
 			},
-			(start, end, slot) => out(start, end, this.onGrid(this.style(run, slot, revision), run, slot === "eastAsia"))
+			(start, _end, slot) => {
+				const style = this.onGrid(this.style(run, slot, revision), run, slot === "eastAsia")
+
+				if (style === stretch) return
+				if (stretch >= 0) out(from, start, stretch)
+
+				from = start
+				stretch = style
+			}
 		)
+
+		if (stretch >= 0) out(from, text.length, stretch)
 	}
 
 	private chineseFont(family: string): boolean {

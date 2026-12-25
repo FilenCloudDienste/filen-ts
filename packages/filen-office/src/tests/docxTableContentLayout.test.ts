@@ -82,6 +82,24 @@ describe("autofit columns sized by content", () => {
 		expect(kept.some(entry => entry.text.trim() === LONG)).toBe(true)
 	})
 
+	it.each(["<w:caps/>", "<w:smallCaps/>"])("gives a column of capitals (%s) the width they are drawn at", async rPr => {
+		const word = "Stra\u00dfeninternational"
+		const lines = await linesOf(
+			table(`<w:tr>${cell(p("international", rPr))}${cell(p(word, rPr))}${cell(p(LONG))}</w:tr>`, 3) + p("after")
+		)
+
+		expect(line(lines, "international").width).toBeGreaterThan(line(await linesOf(p("international")), "international").width)
+		expect(lines.map(entry => entry.text.trim())).toContain(word)
+	})
+
+	it("counts the letter spacing of a column's text by grapheme cluster", async () => {
+		const spacing = '<w:spacing w:val="40"/>'
+		const start = async (text: string): Promise<number> =>
+			line(await linesOf(table(`<w:tr>${cell(p(text, spacing))}${cell(p(LONG))}</w:tr>`, 2) + p("after")), LONG).x
+
+		expect(await start("e\u0301".repeat(4))).toBeCloseTo(await start("\u00e9".repeat(4)), 1)
+	})
+
 	it("measures text that breaks without spaces by where its lines break", async () => {
 		const chinese = "本项目旨在为用户提供安全可靠的端到端加密云存储服务，并持续改进性能与易用性。".repeat(8)
 		const url = `https://example.com/${"documents/reports/2024/".repeat(8)}?id=1`
@@ -306,6 +324,72 @@ describe("cell marks and fitted text", () => {
 		expect(fitted[0]?.width).toBeCloseTo(96, 0)
 		expect(fitted[1]?.width).toBeLessThan(40)
 		expect(line(lines, "A much longer label").width).toBeCloseTo(48, 0)
+	})
+
+	it.each(["<w:caps/>", "<w:smallCaps/>"])("fits capitals (%s) by the width they are drawn at", async rPr => {
+		const lines = await linesOf(
+			p("Stra\u00dfe", `${rPr}<w:fitText w:val="1440" w:id="1"/>`) +
+				p("A much longer label", `${rPr}<w:fitText w:val="720" w:id="2"/>`) +
+				fixed(`<w:tr>${tc(p("Fit", rPr), "<w:tcFitText/>")}${tc(p("x"))}</w:tr>`)
+		)
+
+		expect(line(lines, "Stra\u00dfe").width).toBeCloseTo(96, 1)
+		expect(line(lines, "A much longer label").width).toBeCloseTo(48, 1)
+		expect(line(lines, "Fit").width).toBeCloseTo(192, 1)
+	})
+
+	it.each(["", "<w:caps/>"])("fits text with letter spacing of its own (%s)", async rPr => {
+		const spaced = `${rPr}<w:spacing w:val="40"/>`
+		const lines = await linesOf(
+			p("Name", `${spaced}<w:fitText w:val="1440" w:id="1"/>`) +
+				p("A much longer label", `${spaced}<w:fitText w:val="720" w:id="2"/>`) +
+				p("condensed label", `${rPr}<w:spacing w:val="-10"/><w:fitText w:val="720" w:id="3"/>`)
+		)
+
+		expect(line(lines, "Name").width).toBeCloseTo(96, 1)
+		expect(line(lines, "A much longer label").width).toBeCloseTo(48, 1)
+		expect(line(lines, "condensed label").width).toBeCloseTo(48, 1)
+	})
+
+	// Letter spacing goes by grapheme cluster: surrogate pairs, combining marks.
+	it.each(["\u{20bb7}\u91ce\u5bb6\u{20bb7}", "e\u0301".repeat(4), "\u0e17\u0e35\u0e48\u0e19\u0e35\u0e48"])(
+		"fits characters of several code units (%s)",
+		async text => {
+			const lines = await linesOf(
+				p(text, '<w:fitText w:val="2880" w:id="1"/>') + p(text, '<w:spacing w:val="40"/><w:fitText w:val="300" w:id="2"/>')
+			)
+			const widths = lines.filter(entry => entry.text.trim() === text).map(entry => entry.width)
+
+			expect(widths[0]).toBeCloseTo(192, 1)
+			expect(widths[1]).toBeCloseTo(20, 1)
+		}
+	)
+
+	it("leaves the text of a text box out of the text it is anchored in when fitting", async () => {
+		const note = "a note of its own that is much longer than the text beside it"
+		const story = `<w:txbxContent><w:p><w:r><w:t>${note}</w:t></w:r></w:p></w:txbxContent>`
+		const drawing =
+			'<w:drawing><wp:anchor behindDoc="0" allowOverlap="1" layoutInCell="1" relativeHeight="1" simplePos="0" locked="0"><wp:simplePos x="0" y="0"/>' +
+			'<wp:positionH relativeFrom="page"><wp:posOffset>952500</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>4762500</wp:posOffset></wp:positionV>' +
+			'<wp:extent cx="1905000" cy="952500"/><wp:wrapNone/><wp:docPr id="3" name="t"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape">' +
+			`<wps:wsp><wps:txbx>${story}</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>`
+		const vml = `<w:pict><v:shape id="s" style="position:absolute;width:150pt;height:75pt"><v:textbox>${story}</v:textbox></v:shape></w:pict>`
+		const boxes = [
+			drawing,
+			vml,
+			`<mc:AlternateContent><mc:Choice Requires="wps">${drawing}</mc:Choice><mc:Fallback>${vml}</mc:Fallback></mc:AlternateContent>`
+		]
+		const fit = '<w:rPr><w:fitText w:val="1440" w:id="1"/></w:rPr>'
+
+		for (const box of boxes) {
+			const lines = await linesOf(
+				fixed(`<w:tr>${tc(`<w:p><w:r>${box}<w:t>Total</w:t></w:r></w:p>`, "<w:tcFitText/>")}${tc(p("x"))}</w:tr>`) +
+					`<w:p><w:r>${fit}${box}</w:r><w:r>${fit}<w:t>Name</w:t></w:r></w:p>`
+			)
+
+			expect(line(lines, "Total").width).toBeCloseTo(192, 1)
+			expect(line(lines, "Name").width).toBeCloseTo(96, 1)
+		}
 	})
 
 	it("squeezes a run's own character spacing with its text", async () => {

@@ -899,6 +899,25 @@ describe("lists, fields and hidden text", () => {
 		expect((all[2]?.x ?? 0) + 0).toBeLessThan(120)
 	})
 
+	it("aligns a right-aligned marker in capitals by the width it is drawn at", async () => {
+		const starts = async (rPr: string, text: string): Promise<number | undefined> => {
+			const [part] = NUMBERING.parts
+			const level = `<w:lvlText w:val="${text}"/><w:lvlJc w:val="right"/><w:pPr><w:ind w:left="2880" w:hanging="360"/></w:pPr><w:rPr>${rPr}</w:rPr>`
+			const data = `${part?.data.split("<w:abstractNum ")[0] ?? ""}<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>${level}</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`
+			const result = await layout({
+				body: p("text", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'),
+				relationships: NUMBERING.relationships,
+				parts: NUMBERING.parts.map(entry => ({ ...entry, data }))
+			})
+
+			return body(result, 0)[0]?.x
+		}
+		const capitals = await starts("", "SECTION %1")
+
+		expect(await starts("<w:caps/>", "section %1")).toBeCloseTo(capitals ?? 0, 3)
+		expect(await starts("<w:smallCaps/>", "section %1")).toBeGreaterThan(capitals ?? 0)
+	})
+
 	it("shows field results, hides field codes and hidden text", async () => {
 		const result = await layout({
 			body:
@@ -909,6 +928,87 @@ describe("lists, fields and hidden text", () => {
 		})
 
 		expect(texts(body(result, 0))).toEqual(["see result page 1"])
+	})
+
+	describe("computed fields of hidden runs", () => {
+		const HIDDEN = "<w:rPr><w:vanish/></w:rPr>"
+		const run = (content: string, rPr = ""): string => `<w:r>${rPr}${content}</w:r>`
+		const char = (type: string, rPr: string, data = ""): string => run(`<w:fldChar w:fldCharType="${type}">${data}</w:fldChar>`, rPr)
+		// A complex field, its field characters and code formatted `rPr`, its stored result's run `resultPr`.
+		const complex = (code: string, rPr: string, result?: string, resultPr = rPr, data = ""): string =>
+			char("begin", rPr, data) +
+			run(`<w:instrText xml:space="preserve"> ${code} </w:instrText>`, rPr) +
+			(result === undefined ? "" : char("separate", rPr) + (result === "" ? "" : run(`<w:t>${result}</w:t>`, resultPr))) +
+			char("end", rPr)
+		const CHECKBOX = '<w:ffData><w:name w:val="F"/><w:enabled/><w:checkBox><w:sizeAuto/><w:default w:val="0"/></w:checkBox></w:ffData>'
+		const between = (content: string): string => `<w:p>${run("<w:t>[</w:t>")}${content}${run("<w:t>]</w:t>")}</w:p>`
+		const shown = async (content: string, showHidden: boolean): Promise<string> =>
+			texts(body(await layout({ body: between(content) }, { showHidden, date: Date.UTC(2026, 4, 1) }), 0)).join("|")
+
+		it.each([
+			["a page number", complex("PAGE", HIDDEN, "7"), "1"],
+			["a page count", complex("NUMPAGES", HIDDEN, "7"), "1"],
+			["a date", complex('DATE \\@ "yyyy"', HIDDEN, "1999"), "2026"],
+			["a field without a stored result", complex("PAGE", HIDDEN, ""), "1"],
+			["a field without a separator", complex("PAGE", HIDDEN), "1"],
+			[
+				"a result in its separator's run",
+				char("begin", HIDDEN) +
+					run("<w:instrText>PAGE</w:instrText>", HIDDEN) +
+					run('<w:fldChar w:fldCharType="separate"/><w:t>7</w:t><w:fldChar w:fldCharType="end"/>', HIDDEN),
+				"1"
+			],
+			["a simple field", `<w:fldSimple w:instr=" NUMPAGES ">${run("<w:t>7</w:t>", HIDDEN)}</w:fldSimple>`, "1"],
+			["a legacy check box", complex("FORMCHECKBOX", HIDDEN, "", HIDDEN, CHECKBOX), "\ufffc"],
+			["a legacy check box without a separator", complex("FORMCHECKBOX", HIDDEN, undefined, HIDDEN, CHECKBOX), "\ufffc"]
+		])("hides %s unless hidden text is shown", async (_, content, value) => {
+			expect(await shown(content, false)).toBe("[]")
+			expect(await shown(content, true)).toBe(`[${value}]`)
+		})
+
+		it("goes by the stored result's run, not by the field characters around it", async () => {
+			expect(await shown(complex("PAGE", HIDDEN, "7", ""), false)).toBe("[1]")
+			expect(await shown(complex("PAGE", "", "7", HIDDEN), false)).toBe("[]")
+			expect(await shown(complex("PAGE", "", "7", HIDDEN), true)).toBe("[1]")
+		})
+
+		it("takes the result's run of the view's revision", async () => {
+			const tracked =
+				char("begin", "") +
+				run("<w:instrText>PAGE</w:instrText>") +
+				char("separate", "") +
+				`<w:del w:id="1" w:author="A">${run("<w:delText>6</w:delText>", HIDDEN)}</w:del><w:ins w:id="2" w:author="A">${run("<w:t>7</w:t>")}</w:ins>` +
+				char("end", "")
+
+			expect(await shown(tracked, false)).toBe("[1]")
+		})
+
+		it.each([
+			["complex", complex("PAGE", HIDDEN, "7"), "{ PAGE }"],
+			["simple", `<w:fldSimple w:instr=" NUMPAGES ">${run("<w:t>7</w:t>", HIDDEN)}</w:fldSimple>`, "{ NUMPAGES }"],
+			["simple reference", `<w:fldSimple w:instr=" REF a ">${run("<w:t>7</w:t>", HIDDEN)}</w:fldSimple>`, "{ REF a }"]
+		])("hides the code of a hidden %s field unless hidden text is shown", async (_, content, code) => {
+			const { editor } = await pagedEditor(buildDocx({ body: between(content) + SECTION }))
+			const shownText = (): string => texts(body(editor.layout, 0)).join("|")
+
+			editor.setFieldCodes(true)
+
+			expect(shownText()).toBe("[]")
+			expect(editor.layout.setShowHidden(true)).toBe(0)
+
+			editor.layout.advance(Infinity)
+
+			expect(shownText()).toBe(`[${code}]`)
+		})
+
+		it("lays a hidden simple field out again when hidden text is shown", async () => {
+			const { editor } = await pagedEditor(
+				buildDocx({ body: between(`<w:fldSimple w:instr=" NUMPAGES ">${run("<w:t>7</w:t>", HIDDEN)}</w:fldSimple>`) + SECTION })
+			)
+
+			expect(texts(body(editor.layout, 0))).toEqual(["[]"])
+			expect(editor.layout.setShowHidden(true)).toBe(0)
+		})
 	})
 
 	it("draws symbol-font characters as the Unicode characters they show when the font is missing", async () => {

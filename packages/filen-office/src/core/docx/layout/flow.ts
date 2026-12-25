@@ -1,7 +1,9 @@
 import {
+	Caps,
 	FRAGMENT_FLOATS,
 	FRAGMENT_INTS,
 	FRAGMENT_KIND_MASK,
+	FragmentFlag,
 	FragmentKind,
 	HitTester,
 	LINE_FLOATS,
@@ -20,7 +22,8 @@ import {
 	kinsokuLists,
 	kinsokuOf,
 	type Exclusions,
-	type PrepareOptions
+	type PrepareOptions,
+	type StyleTable
 } from "../../text/index"
 import { fitTextWarp } from "../../drawingml/warp"
 import type { DocxModel } from "../model/document"
@@ -2426,7 +2429,7 @@ export class BlockFlow {
 				const a = hitTester.xAtOffset(text, line, built.text, ruby.start)
 				const b = hitTester.xAtOffset(text, line, built.text, Math.min(ruby.end, to))
 
-				rubyLine(page, ruby, Math.min(a, b), Math.max(a, b), baseline - ruby.raise)
+				rubyLine(page, this.engine.styles.table, ruby, Math.min(a, b), Math.max(a, b), baseline - ruby.raise)
 			}
 		}
 	}
@@ -3602,7 +3605,7 @@ export function entersBlocks(kind: number, view: RevisionView): boolean {
 
 // One ruby annotation as a line over its base text [left, right) (px), on `baseline`: w:rubyAlign places it, the
 // distributed alignments spreading its characters over a wider base.
-function rubyLine(page: PageOutput, ruby: RubyAnnotation, left: number, right: number, baseline: number): void {
+function rubyLine(page: PageOutput, styles: StyleTable, ruby: RubyAnnotation, left: number, right: number, baseline: number): void {
 	const text = page.text
 	// Letter spacing applies per grapheme cluster, as the text engine spaces them.
 	const characters = clusterCount(ruby.text, 0, ruby.text.length)
@@ -3641,7 +3644,11 @@ function rubyLine(page: PageOutput, ruby: RubyAnnotation, left: number, right: n
 		const pieceEnd = pieces[k + 1] ?? 0
 		const width = (pieces[k + 3] ?? 0) + spacing * (clusterCount(ruby.text, pieceStart, pieceEnd) - (k + 4 >= pieces.length ? 1 : 0))
 
-		text.addFragment(x, width, 0, spacing, pieceStart, pieceEnd, pieces[k + 2] ?? 0, FragmentKind.TEXT, 0)
+		const style = pieces[k + 2] ?? 0
+		const caps = styles.caps[style] ?? Caps.NONE
+		const flags = caps === Caps.CAPS ? FragmentFlag.CAPS : caps === Caps.SMALL_CAPS ? FragmentFlag.SMALL_CAPS : 0
+
+		text.addFragment(x, width, 0, spacing, pieceStart, pieceEnd, style, FragmentKind.TEXT | flags, 0)
 		x += width
 	}
 }

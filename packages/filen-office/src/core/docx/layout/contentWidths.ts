@@ -1,4 +1,4 @@
-import { BREAK_NONE, BreakFinder, kinsokuLists, kinsokuOf, type StyleTable } from "../../text/index"
+import { BREAK_NONE, BreakFinder, clusterCount, kinsokuLists, kinsokuOf, naturalWidth, type StyleTable } from "../../text/index"
 import { Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
 import type { StoryPart } from "../model/part"
@@ -320,16 +320,16 @@ function textWidths(
 	wordWrap: boolean,
 	lang: string | undefined
 ): ContentWidths {
-	const font = table.fontKey[style] ?? 0
-	const cache = table.cache
 	const scale = table.scaleX[style] ?? 1
 	const spacing = table.letterSpacing[style] ?? 0
 	const em = (table.em[style] ?? 0) * scale
 	const whole = KEPT_EMS * em
 	const measure = (from: number, to: number): number => {
-		const raw = cache.width(font, text, from, to)
+		const raw = naturalWidth(table, style, text, from, to)
 
-		return Number.isFinite(raw) ? (raw + spacing * (to - from)) * scale : 0
+		if (!Number.isFinite(raw)) return 0
+
+		return (spacing === 0 ? raw : raw + spacing * clusterCount(text, from, to)) * scale
 	}
 	const tab = twips(TAB)
 	let min = 0

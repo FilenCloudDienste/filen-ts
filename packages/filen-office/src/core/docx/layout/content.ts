@@ -1,4 +1,4 @@
-import { BreakKind, ParagraphBuilder, TabAlignment, TabLeader, clusterCount, type StyleTable } from "../../text/index"
+import { BreakKind, ParagraphBuilder, TabAlignment, TabLeader, clusterCount, naturalWidth, type StyleTable } from "../../text/index"
 import type { DocxModel } from "../model/document"
 import { BreakClear, BreakType, FieldCharType, Item, RevisionView } from "../model/kinds"
 import { Ns } from "../model/namespaces"
@@ -669,7 +669,7 @@ export class ContentBuilder {
 				const drawn = services.styles.drawn(style, text.slice(from, to))
 
 				builder.append(drawn, style)
-				this.out.markerWidth += this.width(style, drawn, 0, drawn.length)
+				this.out.markerWidth += this.width(style, drawn)
 			})
 		}
 
@@ -684,13 +684,20 @@ export class ContentBuilder {
 		this.out.empty = builder.length === start && marker.suffix === "nothing"
 	}
 
-	private width(style: number, text: string, from: number, to: number): number {
-		const table = this.table
+	private width(style: number, text: string): number {
+		return this.spaced(style, naturalWidth(this.table, style, text, 0, text.length), text)
+	}
 
-		return (
-			(table.cache.width(table.fontKey[style] ?? 0, text, from, to) + (table.letterSpacing[style] ?? 0) * (to - from)) *
-			(table.scaleX[style] ?? 1)
-		)
+	// The width of an equation's text: its letters are drawn as they are, in capitals or not.
+	private equationWidth(style: number, text: string): number {
+		return this.spaced(style, this.table.cache.width(this.table.fontKey[style] ?? 0, text, 0, text.length), text)
+	}
+
+	// Letter spacing applies per grapheme cluster, as the text engine spaces them.
+	private spaced(style: number, natural: number, text: string): number {
+		const spacing = this.table.letterSpacing[style] ?? 0
+
+		return (spacing === 0 ? natural : natural + spacing * clusterCount(text, 0, text.length)) * (this.table.scaleX[style] ?? 1)
 	}
 
 	private paragraph(part: StoryPart, paragraph: number, format: ParagraphFormat): void {
@@ -806,12 +813,9 @@ export class ContentBuilder {
 				case Item.FieldSimple: {
 					const instruction = part.fieldInstruction(part.aux[item] ?? -1, view)
 					const info = this.pageInfo(fieldInfo(instruction, part, item))
+					const code = this.codes !== undefined && this.codeShown(part, item)
 
-					if (this.codes !== undefined && this.codeShown(part, item)) {
-						if (this.hidden === 0) this.text(`{${instruction}}`, run, revision)
-
-						next = part.end(item)
-					} else if (info.kind === FieldKind.OTHER || info.kind === FieldKind.CHECKBOX || info.kind === FieldKind.DROPDOWN) {
+					if (!code && (info.kind === FieldKind.OTHER || info.kind === FieldKind.CHECKBOX || info.kind === FieldKind.DROPDOWN)) {
 						const display = this.fieldModes.length === 0 && simpleEnd < 0 ? macroButtonText(instruction) : undefined
 
 						if (display !== undefined && !runHidden) {
@@ -831,7 +835,10 @@ export class ContentBuilder {
 								? run
 								: resolver.run(format, store.runLook(part.document, part.runs.rPr[part.aux[firstRun] ?? -1] ?? -1))
 
-						this.computedField(info.kind, this.computedValue(info, instruction, fieldRun), fieldRun, revision)
+						if (this.runHidden(fieldRun)) break
+
+						if (code) this.text(`{${instruction}}`, fieldRun, revision)
+						else this.computedField(info.kind, this.computedValue(info, instruction, fieldRun), fieldRun, revision)
 					}
 
 					break
@@ -1045,15 +1052,22 @@ export class ContentBuilder {
 
 			if (!(run.vanish || run.specVanish) || this.showHidden) {
 				for (let child = item + 1; child < runEnd; child++) {
-					if (part.kinds[child] !== Item.Text) continue
+					const childKind = part.kinds[child]
+
+					if (childKind === Item.Drawing || childKind === Item.VmlPicture || childKind === Item.EmbeddedObject) {
+						child = part.end(child) - 1
+
+						continue
+					}
+					if (childKind !== Item.Text) continue
 
 					const text = this.textOf(part, child)
 
 					styles.forEachStyle(text, run, TrackedLook.NONE, (start, stop, style) => {
 						const drawn = styles.drawn(style, text.slice(start, stop))
 
-						natural += this.width(style, drawn, 0, drawn.length)
-						characters += drawn.length
+						natural += this.width(style, drawn)
+						characters += clusterCount(drawn, 0, drawn.length)
 					})
 				}
 			}
@@ -1193,7 +1207,8 @@ export class ContentBuilder {
 			} else {
 				modes[depth - 1] = FIELD_REPLACED
 
-				if (this.hidden === 1) this.computedField(kind, this.fieldValues[depth - 1] ?? NO_VALUE, run, revision)
+				if (this.hidden === 1 && !this.resultHidden(part, item, view, runHidden))
+					this.computedField(kind, this.fieldValues[depth - 1] ?? NO_VALUE, run, revision)
 			}
 
 			return
@@ -1227,8 +1242,42 @@ export class ContentBuilder {
 			if (display !== undefined && mode === FIELD_CODE && this.hidden === 0 && !runHidden) this.text(display, run, revision)
 
 			// A computed field without a stored result still shows its value.
-			if (mode === FIELD_CODE && kind !== FieldKind.OTHER && this.hidden === 0) this.computedField(kind, value, run, revision)
+			if (mode === FIELD_CODE && kind !== FieldKind.OTHER && this.hidden === 0 && !runHidden)
+				this.computedField(kind, value, run, revision)
 		}
+	}
+
+	// Whether the value of the computed field separated at `separator` is hidden text: as its stored result, which it
+	// stands for, begins (its first run in the view), or as the separator's run is without one.
+	private resultHidden(part: StoryPart, separator: number, view: RevisionView, separatorHidden: boolean): boolean {
+		const format = this.format
+
+		if (this.showHidden || format === undefined) return false
+
+		const services = this.services
+		const end = part.fields.end[part.fieldOf(separator)] ?? -1
+		const runEnd = part.end(part.parent(separator))
+
+		if (separator + 1 < Math.min(runEnd, end)) return separatorHidden
+
+		for (let item = runEnd; item < end; item++) {
+			const kind = part.kinds[item]
+
+			if (kind === Item.Paragraph) break
+			if (part.hidden(item, view)) {
+				item = part.end(item) - 1
+
+				continue
+			}
+			// An empty run, or the one the field's end is alone in, holds no result.
+			if (kind !== Item.Run || item + 1 === part.end(item) || item + 1 === end) continue
+
+			const run = services.resolver.run(format, services.store.runLook(part.document, part.runs.rPr[part.aux[item] ?? -1] ?? -1))
+
+			return run.vanish || run.specVanish
+		}
+
+		return separatorHidden
 	}
 
 	// What a legacy check box or drop-down list shows, in its begin run's formatting (a check box at its own
@@ -1329,7 +1378,11 @@ export class ContentBuilder {
 			const language = format === undefined ? undefined : run.lang.latin
 			const text = pageNumberText(page.page, format ?? page.pageFormat, page.chapter, language)
 
-			this.text(code === undefined ? text : codedNumber(page.page, code, text), run, revision)
+			this.text(
+				code === undefined ? text : codedNumber(page.page, code, text, this.services.model.settings.decimalSymbol),
+				run,
+				revision
+			)
 			this.out.pageFields.push(start, this.builder.length)
 			this.out.pageLanguages.push(language)
 
@@ -1341,7 +1394,7 @@ export class ContentBuilder {
 		const total = kind === FieldKind.NUMPAGES ? page.numPages : page.sectionPages
 		const text = numberText(total, format, run.lang.latin)
 
-		this.text(code === undefined ? text : codedNumber(total, code, text), run, revision)
+		this.text(code === undefined ? text : codedNumber(total, code, text, this.services.model.settings.decimalSymbol), run, revision)
 	}
 
 	private noteReference(part: StoryPart, item: number, endnote: boolean, run: ResolvedRunProps, revision: TrackedLook): void {
@@ -1401,7 +1454,7 @@ export class ContentBuilder {
 			part,
 			item,
 			size,
-			text => this.width(style, text, 0, text.length),
+			text => this.equationWidth(style, text),
 			services.styles.hasMissing,
 			services.view,
 			services.marks
@@ -1506,7 +1559,7 @@ export class ContentBuilder {
 
 		styles.forEachStyle(annotation, guideRun, revision, (from, to, style) => {
 			const drawn = styles.drawn(style, annotation.slice(from, to))
-			const pieceWidth = this.width(style, drawn, 0, drawn.length)
+			const pieceWidth = this.width(style, drawn)
 
 			pieces.push(drawnText.length, drawnText.length + drawn.length, style, pieceWidth)
 			drawnText += drawn
@@ -1528,7 +1581,7 @@ export class ContentBuilder {
 				const drawn = styles.drawn(style, text.slice(from, to))
 
 				baseStyles.push(style)
-				baseWidth += this.width(style, drawn, 0, drawn.length)
+				baseWidth += this.width(style, drawn)
 				baseAscent = Math.max(baseAscent, table.ascent[style] ?? 0)
 				characters += clusterCount(drawn, 0, drawn.length)
 			})

@@ -1,5 +1,5 @@
 import { BIDI_REMOVED, BidiResolver, hasRightToLeft, reorder } from "./bidi"
-import { isLower, isMark, isTrail } from "./caseRuns"
+import { caseRuns, isLower, isMark, isTrail } from "./caseRuns"
 import { EAST_ASIAN_FLAG, LINE_BREAK_CLASS_MASK, LineBreakClass, PICTOGRAPHIC_FLAG } from "./classes"
 import { DecorationKind, FRAGMENT_LEVEL_SHIFT, FragmentFlag, FragmentKind, LineFlag, type TextLayout } from "./displayList"
 import { ClearSide, type Exclusions } from "./exclusions"
@@ -2457,6 +2457,32 @@ function requestUpper(cache: StyleTable["cache"], font: number, text: string, st
 	const upper = text.slice(start, end).toUpperCase()
 
 	return cache.request(font, upper, 0, upper.length)
+}
+
+// The width of text[start, end) in a style without letter spacing or scale, capitals (Caps) measured as the layouter
+// does. Cached: for text measured whole before it is laid out.
+export function naturalWidth(styles: StyleTable, style: number, text: string, start: number, end: number): number {
+	const cache = styles.cache
+	const font = styles.fontKey[style] ?? 0
+	const caps = styles.caps[style] ?? Caps.NONE
+
+	if (caps === Caps.NONE) return cache.width(font, text, start, end)
+
+	if (caps === Caps.CAPS) {
+		const upper = text.slice(start, end).toUpperCase()
+
+		return cache.width(font, upper, 0, upper.length)
+	}
+
+	let width = 0
+
+	for (const { from, to, lower } of caseRuns(text, start, end)) {
+		const upper = text.slice(from, to).toUpperCase()
+
+		width += cache.width(lower ? (styles.smallFontKey[style] ?? 0) : font, upper, 0, upper.length)
+	}
+
+	return width
 }
 
 function widthUpper(styles: StyleTable, font: number, text: string, start: number, end: number): number {
