@@ -8,8 +8,10 @@ import { childElements, intAttribute, intValue, parseBoolean, readBorder, readDx
 // styles.xml (ECMA-376 Part 1 §18.8.39 styleSheet), every record kind in file order; extLst is left to the
 // part's bytes, which the writer keeps.
 export function readStyles(document: XmlDocument | null, part: string, limits: XlsxLimits): StyleTable {
+	const codelessNumFmts = new Set<number>()
 	const source: { -readonly [K in keyof StyleSource]: StyleSource[K] } = {
 		numFmts: new Map(),
+		codelessNumFmts,
 		fonts: [],
 		fills: [],
 		borders: [],
@@ -49,7 +51,8 @@ export function readStyles(document: XmlDocument | null, part: string, limits: X
 					const id = intAttribute(document, node, "numFmtId", -1)
 					const code = document.attribute(node, "formatCode")
 
-					if (id >= 0 && code !== undefined && !source.numFmts.has(id)) source.numFmts.set(id, code)
+					if (code === undefined) codelessNumFmts.add(id)
+					else if (id >= 0 && !source.numFmts.has(id)) source.numFmts.set(id, code)
 				})
 				break
 			case "fonts":

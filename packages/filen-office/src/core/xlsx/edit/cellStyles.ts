@@ -11,7 +11,7 @@ import {
 import { defineSheetFeature, type SheetChangeSink, type SheetEditStep, type SheetHandled } from "../../sheet/registry"
 import { SheetStyles } from "../../sheet/style/resolve"
 import type { Slicing } from "../../slicing"
-import { recordKey, type StyleTable } from "../model/styles"
+import { IMPLIED_STYLE_XF, recordKey, type StyleTable } from "../model/styles"
 import type { SheetStore } from "../model/store"
 import {
 	XF_APPLY_PARTS,
@@ -24,7 +24,7 @@ import {
 	type XlsxXf
 } from "../model/types"
 import { XlsxReadError } from "../read/errors"
-import { IMPLIED_STYLE_XF, IMPLIED_XF } from "../write/styles"
+import { IMPLIED_XF } from "../write/styles"
 import type { XlsxDocument } from "./document"
 import { visibleSelection } from "./filter"
 import { appendXf, formatPlan, StyleLimitError, type FormatPlanEntry } from "./format"
@@ -338,7 +338,7 @@ function buildList(document: XlsxDocument): Pick<Built, "entries" | "unlisted"> 
 
 	for (const builtin of BUILTIN_CELL_STYLES) {
 		const defined = definedBuiltin(styles, builtin)
-		const xf = defined === undefined ? undefined : styles.cellStyleXfs[defined.xfId]
+		const xf = defined === undefined ? undefined : styles.styleXf(defined.xfId)
 
 		if (defined !== undefined && xf !== undefined) {
 			listed.add(defined)
@@ -368,7 +368,7 @@ function buildList(document: XlsxDocument): Pick<Built, "entries" | "unlisted"> 
 	}
 
 	for (const style of styles.cellStyles) {
-		const xf = styles.cellStyleXfs[style.xfId]
+		const xf = styles.styleXf(style.xfId)
 
 		if (listed.has(style)) continue
 
@@ -431,10 +431,44 @@ function combine(steps: readonly SheetEditStep[]): SheetEditStep {
 	}
 }
 
-// A style record appended, a refusal past the workbook's limit.
-function appendStyleXf(document: XlsxDocument, xf: XlsxXf): number {
+// The record a built-in style of the workbook would have, its fonts, fills, borders and number format appended:
+// undefined for another style.
+function builtinXf(document: XlsxDocument, style: XlsxCellStyle | undefined): XlsxXf | undefined {
+	if (style === undefined) return undefined
+	if (style.builtinId === 0) return IMPLIED_STYLE_XF
+
+	const builtin =
+		style.builtinId === undefined
+			? findBuiltin(style.name)
+			: BUILTIN_CELL_STYLES.find(candidate => candidate.builtinId === style.builtinId)
+
+	return builtin === undefined ? undefined : appendedBuiltin(document, builtin)
+}
+
+// A built-in style's record, applying what differs from Normal's.
+function appendedBuiltin(document: XlsxDocument, builtin: BuiltinStyle): XlsxXf {
+	const styles = document.workbook.styles
+	const xf = builtinRecords(document, builtin, {
+		font: font => styles.appendFont(font),
+		fill: fill => styles.appendFill(fill),
+		border: border => styles.appendBorder(border),
+		numFmt: code => styles.numFmtId(code)
+	})
+
+	return { ...xf, flags: differingParts(styles, xf, normalOf(styles).xf) }
+}
+
+// A style record appended (`named`: at the index the source names it by), a refusal past the workbook's limit.
+function appendStyleXf(document: XlsxDocument, xf: XlsxXf, named?: number): number {
+	const styles = document.workbook.styles
+
 	try {
-		const index = document.workbook.styles.appendStyleXf(xf)
+		const index = styles.appendStyleXf(xf, named, xfId =>
+			builtinXf(
+				document,
+				styles.cellStyles.find(style => style.xfId === xfId)
+			)
+		)
 
 		document.workbook.changes.stylesAppended()
 
@@ -460,29 +494,17 @@ function repairStyle(document: XlsxDocument, index: number): number {
 	const styles = document.workbook.styles
 	const style = styles.cellStyles[index]
 
-	if (style === undefined || styles.cellStyleXfs[style.xfId] !== undefined) return index
+	if (style === undefined || styles.styleXf(style.xfId) !== undefined) return index
 
 	withNormal(document)
 
-	if (styles.cellStyleXfs[style.xfId] !== undefined) return index
+	if (styles.styleXf(style.xfId) !== undefined) return index
 
-	const builtin =
-		style.builtinId === undefined
-			? findBuiltin(style.name)
-			: BUILTIN_CELL_STYLES.find(candidate => candidate.builtinId === style.builtinId)
+	const xf = builtinXf(document, style)
 
-	if (style.builtinId !== 0 && builtin === undefined) return -1
+	if (xf === undefined) return -1
 
-	const xf =
-		builtin === undefined
-			? IMPLIED_STYLE_XF
-			: builtinRecords(document, builtin, {
-					font: font => styles.appendFont(font),
-					fill: fill => styles.appendFill(fill),
-					border: border => styles.appendBorder(border),
-					numFmt: code => styles.numFmtId(code)
-				})
-	const xfId = appendStyleXf(document, builtin === undefined ? xf : { ...xf, flags: differingParts(styles, xf, normalOf(styles).xf) })
+	const xfId = appendStyleXf(document, xf, style.xfId)
 
 	styles.cellStyles = styles.cellStyles.map((candidate, k) => (k === index ? { ...candidate, xfId } : candidate))
 
@@ -508,13 +530,7 @@ function ensureStyle(document: XlsxDocument, name: string): number {
 
 	withNormal(document)
 
-	const xf = builtinRecords(document, builtin, {
-		font: font => styles.appendFont(font),
-		fill: fill => styles.appendFill(fill),
-		border: border => styles.appendBorder(border),
-		numFmt: code => styles.numFmtId(code)
-	})
-	const xfId = appendStyleXf(document, { ...xf, flags: differingParts(styles, xf, normalOf(styles).xf) })
+	const xfId = appendStyleXf(document, appendedBuiltin(document, builtin))
 
 	styles.cellStyles = [...styles.cellStyles, { name: builtin.name, xfId, builtinId: builtin.builtinId }]
 

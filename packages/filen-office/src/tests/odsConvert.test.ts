@@ -1445,6 +1445,51 @@ describe("ods to xlsx", () => {
 		}
 	)
 
+	it("keeps each cell's own fill and border, and none on a cell without either", async () => {
+		const looks: readonly (readonly [string, string])[] = [
+			["yellow", 'fo:background-color="#ffff00"'],
+			["red", 'fo:background-color="#ff0000"'],
+			["black", 'fo:border="1pt solid #000000"'],
+			["green", 'fo:border="1pt solid #00ff00"']
+		]
+		const automatic = looks
+			.map(
+				([name, properties]) =>
+					`<style:style style:name="${name}" style:family="table-cell"><style:table-cell-properties ${properties}/></style:style>`
+			)
+			.join("")
+		const cell = (style: string): string => `<table:table-cell${style} office:value-type="string"><text:p>x</text:p></table:table-cell>`
+		const row = `<table:table-row>${cell("")}${looks.map(([name]) => cell(` table:style-name="${name}"`)).join("")}</table:table-row>`
+		const { workbook } = await readXlsx(
+			converted(await convertSheet(odsBytes({ automatic, body: table("S", row) }), "ods", "xlsx")).bytes
+		)
+		const { fills, borders, cellXfs } = workbook.styles
+		const store = model(workbook, 0).store as SheetStore
+		const shown = [0, 1, 2, 3, 4].map(col => {
+			const xf = cellXfs[store.style(store.locate(0, col))]
+			const fill = fills[xf?.fillId ?? -1]
+			const border = borders[xf?.borderId ?? -1]
+
+			return [
+				fill?.kind === "pattern" ? (fill.fg?.argb ?? fill.pattern) : fill,
+				border === undefined ? border : (border.top?.color?.argb ?? null)
+			]
+		})
+
+		expect(shown).toEqual([
+			["none", null],
+			[0xffffff00, null],
+			[0xffff0000, null],
+			["none", 0xff000000],
+			["none", 0xff00ff00]
+		])
+		expect(fills.slice(0, 2)).toEqual([
+			{ kind: "pattern", pattern: "none" },
+			{ kind: "pattern", pattern: "gray125" }
+		])
+		expect(borders[0]?.top?.style).toBeUndefined()
+	})
+
 	it("marks a default row height the source's rows set as set (customHeight), so it survives a reimport", async () => {
 		const automatic =
 			'<style:style style:name="ro30" style:family="table-row"><style:table-row-properties style:row-height="30pt" style:use-optimal-row-height="false"/></style:style>' +
@@ -1509,7 +1554,11 @@ describe("ods to xlsx", () => {
 			const back = await readXlsx(result.bytes)
 			const red = back.workbook.styles.cellXfs[back.workbook.sheets[0]?.model?.cols[0]?.style ?? 0]
 
-			expect(back.workbook.styles.fills[red?.fillId ?? 0]?.kind).not.toBe("none")
+			expect(back.workbook.styles.fills[red?.fillId ?? 0]).toMatchObject({
+				kind: "pattern",
+				pattern: "solid",
+				fg: { argb: 0xffff0000 }
+			})
 		}
 	)
 

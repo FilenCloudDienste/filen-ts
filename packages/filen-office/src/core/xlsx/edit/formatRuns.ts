@@ -116,8 +116,9 @@ export class RunPatcher {
 		let next = this.done.get(key)
 
 		if (next === undefined) {
-			const old = styles.fonts[from] ?? {}
-			const cell = styles.fonts[to] ?? {}
+			// A font the workbook lacks shows as the first one, which a format made from it names.
+			const old = styles.fonts[from] ?? styles.fonts[0] ?? {}
+			const cell = styles.fonts[to] ?? styles.fonts[0] ?? {}
 			const parts = PARTS.filter(part => this.given.has(part[0]) || differs(old, cell, part))
 			const runs = sharedStrings.runs(index) ?? []
 			const patched = runs.map(run => this.run(run, cell, parts))

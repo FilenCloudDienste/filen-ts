@@ -123,10 +123,13 @@ function withoutIdleApply(document: XlsxDocument, xf: XlsxXf): XlsxXf {
 }
 
 // A cell format's index: an equal one the workbook holds, else one appended. `copy`: a record of its own even where
-// the file holds an equal one. Throws StyleLimitError past the workbook's limit.
+// the file holds an equal one. A record it names that the workbook lacks is the default's. Throws StyleLimitError past
+// the workbook's limit.
 export function appendXf(document: XlsxDocument, xf: XlsxXf, copy = false): number {
 	try {
-		const index = document.workbook.styles.appendXf(copy ? xf : withoutIdleApply(document, xf), copy)
+		const styles = document.workbook.styles
+		const resolved = styles.resolvedXf(xf)
+		const index = styles.appendXf(copy ? resolved : withoutIdleApply(document, resolved), copy)
 
 		document.workbook.changes.stylesAppended()
 
@@ -206,7 +209,8 @@ export function patchXf(document: XlsxDocument, index: number, patch: SheetForma
 // number format `numFmt` when the format has none of its own (General): what typing a value implies.
 export function typedXf(document: XlsxDocument, index: number, quoted: boolean, numFmt: string | undefined): number {
 	const styles = document.workbook.styles
-	const xf = styles.cellXfs[index]
+	const own = styles.cellXfs[index]
+	const xf = own === undefined ? undefined : styles.resolvedXf(own)
 	const general = (xf?.numFmtId ?? 0) === 0
 	const prefixed = (xf?.flags ?? 0) & XfApply.QUOTE_PREFIX
 

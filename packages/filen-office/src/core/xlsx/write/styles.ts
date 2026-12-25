@@ -1,14 +1,7 @@
 import type { SliceClock } from "../../slicing"
 import { decodeCharacterData, decodeUtf8, encodeUtf8 } from "../../xml/index"
-import {
-	XF_APPLY_PARTS,
-	type XlsxBorder,
-	type XlsxCellStyle,
-	type XlsxFill,
-	type XlsxFont,
-	type XlsxStyleTable,
-	type XlsxXf
-} from "../model/types"
+import { IMPLIED_STYLE_XF } from "../model/styles"
+import { type XlsxBorder, type XlsxCellStyle, type XlsxFill, type XlsxFont, type XlsxStyleTable, type XlsxXf } from "../model/types"
 import { Scanner } from "../read/scan"
 import { ByteBuilder, eachChild, findAttribute, qualify, rootTag, scanTag, spliceTag, type ScannedTag } from "./markup"
 import { STYLESHEET } from "./order.generated"
@@ -127,15 +120,26 @@ export function stylesGrow(styles: XlsxStyleTable, extent: StylesExtent): boolea
 	)
 }
 
-// `numFmts`: the custom number format ids the source part holds.
-function containers(styles: XlsxStyleTable, extent: StylesExtent, prefix: string, numFmts: ReadonlySet<number>): Container[] {
-	const counts = styles.sourceCounts
+type RecordCounts = XlsxStyleTable["sourceCounts"]
+
+const NO_RECORDS: RecordCounts = { numFmts: 0, fonts: 0, fills: 0, borders: 0, cellStyleXfs: 0, cellXfs: 0, dxfs: 0 }
+
+// `counts`: the records the source part holds, `numFmts` its custom number format ids.
+function containers(
+	styles: XlsxStyleTable,
+	extent: StylesExtent,
+	counts: RecordCounts,
+	prefix: string,
+	numFmts: ReadonlySet<number>
+): Container[] {
+	// The cell style record every cell format names: written with the first format added where the workbook has none.
+	const implied = extent.cellStyleXfs === 0 && extent.cellXfs > counts.cellXfs
 	const custom = [...styles.numFmts].filter(([id]) => !numFmts.has(id) && extent.numFmts.has(id)).sort((a, b) => a[0] - b[0])
 	const appended = <T>(list: readonly T[], from: number, to: number, markup: (record: T) => string): string[] =>
 		list.slice(from, to).map(markup)
 
 	return [
-		{ name: "numFmts", total: numFmts.size + custom.length, appended: custom.map(([id, code]) => numFmtMarkup(id, code, prefix)) },
+		{ name: "numFmts", total: counts.numFmts + custom.length, appended: custom.map(([id, code]) => numFmtMarkup(id, code, prefix)) },
 		{
 			name: "fonts",
 			total: extent.fonts,
@@ -153,8 +157,10 @@ function containers(styles: XlsxStyleTable, extent: StylesExtent, prefix: string
 		},
 		{
 			name: "cellStyleXfs",
-			total: extent.cellStyleXfs,
-			appended: appended(styles.cellStyleXfs, counts.cellStyleXfs, extent.cellStyleXfs, xf => styleXfMarkup(xf, prefix))
+			total: implied ? 1 : extent.cellStyleXfs,
+			appended: implied
+				? [styleXfMarkup(IMPLIED_STYLE_XF, prefix)]
+				: appended(styles.cellStyleXfs, counts.cellStyleXfs, extent.cellStyleXfs, xf => styleXfMarkup(xf, prefix))
 		},
 		{
 			name: "cellXfs",
@@ -168,7 +174,7 @@ function containers(styles: XlsxStyleTable, extent: StylesExtent, prefix: string
 // A whole styles part from the model (a workbook that had none).
 function newStyles(styles: XlsxStyleTable, extent: StylesExtent, main: string): Uint8Array {
 	let markup = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<styleSheet xmlns="${main}">`
-	const all = containers(styles, extent, "", new Set())
+	const all = containers(styles, extent, NO_RECORDS, "", new Set())
 	const write = (name: string, records: readonly string[]): void => {
 		if (records.length > 0) markup += `<${name} count="${records.length}">${records.join("")}</${name}>`
 	}
@@ -234,11 +240,14 @@ export async function writeStyles(
 				if (tag !== undefined) children.push({ name: localName(source, tag), start, end })
 			})
 	const numFmts = new Set<number>()
+	let numFmtRecords = 0
 	const numFmtsChild = children.find(child => child.name === "numFmts")
 	const numFmtsTag = numFmtsChild === undefined ? undefined : scanTag(source, numFmtsChild.start)
 
 	if (numFmtsChild !== undefined && numFmtsTag !== undefined && !numFmtsTag.selfClosing) {
 		await eachChild(scanner, numFmtsChild.start, numFmtsTag.end, clock, start => {
+			numFmtRecords++
+
 			const tag = scanTag(source, start)
 			const at = tag === undefined ? -1 : findAttribute(source, tag, "numFmtId")
 
@@ -254,7 +263,7 @@ export async function writeStyles(
 	const cellStylesAt = STYLESHEET.indexOf("cellStyles")
 	let cellStylesPending = cellStylesChanged(styles)
 
-	for (const container of containers(styles, extent, prefix, numFmts)) {
+	for (const container of containers(styles, extent, { ...styles.sourceCounts, numFmts: numFmtRecords }, prefix, numFmts)) {
 		if (cellStylesPending && STYLESHEET.indexOf(container.name) > cellStylesAt) {
 			cellStylesPending = false
 			await cellStylesEdits(styles, source, scanner, children, prefix, rootClose, clock, edits)
@@ -433,8 +442,6 @@ export const IMPLIED_FILLS: readonly XlsxFill[] = [
 ]
 export const IMPLIED_BORDER: XlsxBorder = {}
 export const IMPLIED_XF: XlsxXf = { numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: 0, flags: 0 }
-// Normal's record (cellStyleXfs) where the stylesheet has none: every part included.
-export const IMPLIED_STYLE_XF: XlsxXf = { numFmtId: 0, fontId: 0, fillId: 0, borderId: 0, xfId: -1, flags: XF_APPLY_PARTS }
 
 // A workbook without styles.xml has an empty table, where an edit's first record would take index 0, the
 // format of every unformatted cell. Seeded at open, the defaults are appended records: a save writes them
