@@ -16,6 +16,7 @@ import {
 	type XlsxSheetStrings
 } from "../model/types"
 import { parseNumber } from "../read/scan"
+import { CarriedRows } from "./carriedRows"
 import { XlsxWriteError } from "./failure"
 import {
 	ByteBuilder,
@@ -785,7 +786,7 @@ interface RowContext {
 	// A formula was added, changed or removed in a rewritten row.
 	formulas: boolean
 	// Source rows decoded for the cells pastes carried, by part and span start; other sheets' parts the save read.
-	readonly carriedRows: Map<string, DecodedRow>
+	readonly carriedRows: CarriedRows<DecodedRow>
 	readonly carriedParts: ReadonlyMap<string, CarriedPart>
 }
 
@@ -820,23 +821,20 @@ export function namespacesCompatible(own: Uint8Array, other: Uint8Array): boolea
 	return true
 }
 
-// The source cell a carried origin names, decoded from its row's element (once per row and save).
+// The source cell a carried origin names, for a cell of row `target`, decoded from its row's element.
 // From a part whose namespaces differ, only its unprefixed attributes (vm, ph) go: nothing else would read alike.
-function carriedSourceCell(context: RowContext, cell: XlsxSourceCell | undefined): { cell: DecodedCell; bytes: Uint8Array } | undefined {
+function carriedSourceCell(
+	context: RowContext,
+	cell: XlsxSourceCell | undefined,
+	target: number
+): { cell: DecodedCell; bytes: Uint8Array } | undefined {
 	const own = cell?.part === context.sheet.part
 	const other = cell === undefined || own ? undefined : context.carriedParts.get(cell.part)
 	const bytes = own ? context.bytes : other?.bytes
 
 	if (cell === undefined || bytes === undefined || bytes === null || cell.spanEnd > bytes.length) return undefined
 
-	const key = `${cell.part}\n${cell.spanStart}`
-	let row = context.carriedRows.get(key)
-
-	if (row === undefined) {
-		row = decodeRow(bytes, cell.spanStart, cell.spanEnd)
-		context.carriedRows.set(key, row)
-	}
-
+	const row = context.carriedRows.read(`${cell.part}\n${cell.spanStart}`, target, () => decodeRow(bytes, cell.spanStart, cell.spanEnd))
 	const decoded = row.cells[cell.ordinal - 1]
 
 	if (decoded === undefined) return undefined
@@ -918,7 +916,7 @@ function writeRow(out: ByteBuilder, context: RowContext, block: XlsxRowBlock, in
 		const origin = bytes === null ? 0 : blockOrigin(block, index, slot)
 		const match = origin > 0 && origin <= sourceCells.length && used[origin - 1] === 0 ? origin - 1 : -1
 		// A paste of a source cell from elsewhere (CARRIED): that cell, decoded from its own row.
-		const carried = origin >= CARRIED ? carriedSourceCell(context, store.carriedCell(origin)) : undefined
+		const carried = origin >= CARRIED ? carriedSourceCell(context, store.carriedCell(origin), row) : undefined
 		const cell = match >= 0 ? sourceCells[match] : carried?.cell
 		const cellBytes = carried?.bytes ?? bytes
 
@@ -1055,7 +1053,8 @@ function leafEnd(bytes: Uint8Array, tag: ScannedTag): number {
 	return close < 0 || bytes[close + 1] !== 47 ? -1 : bytes.indexOf(62, close) + 1
 }
 
-// Raw bytes [from, to) are exactly `text` escaped (ASCII fast path; anything else is decoded and compared).
+// Raw bytes [from, to) are read as exactly `text` (ASCII fast path; anything else, and a carriage return, which is
+// read as a line feed unless escaped, is decoded and compared).
 function sameText(bytes: Uint8Array, from: number, to: number, text: string): boolean {
 	if (to - from === text.length) {
 		let ascii = true
@@ -1063,7 +1062,7 @@ function sameText(bytes: Uint8Array, from: number, to: number, text: string): bo
 		for (let i = 0; i < text.length; i++) {
 			const code = text.charCodeAt(i)
 
-			if (code >= 128 || code === 38 || code === 60 || code === 62) {
+			if (code >= 128 || code === 13 || code === 38 || code === 60 || code === 62) {
 				ascii = false
 
 				break
@@ -1348,6 +1347,10 @@ function quickRow(
 		} else if (type === "b") {
 			if (kind !== CellKind.BOOLEAN || (readBoolean(decodeUtf8(bytes, valueFrom, valueTo).trim(), false) ? 1 : 0) !== stored)
 				return false
+		} else if (type === "str" || type === "e") {
+			// An error's text is stored trimmed: one with spaces around it is written anew.
+			if (kind !== (type === "e" ? CellKind.ERROR : CellKind.FORMULA_STRING)) return false
+			if (!sameText(bytes, valueFrom, valueTo, store.strings.text(stored))) return false
 		} else {
 			return false
 		}
@@ -1530,7 +1533,7 @@ export function* writeSheetDataSteps(
 	carriedParts: ReadonlyMap<string, CarriedPart> = new Map()
 ): Generator<void, { readonly rows: WrittenRow[]; readonly formulasChanged: boolean }> {
 	const n = names(prefix)
-	const context: RowContext = { n, bytes, sheet, formulas: false, carriedRows: new Map(), carriedParts }
+	const context: RowContext = { n, bytes, sheet, formulas: false, carriedRows: new CarriedRows(), carriedParts }
 	const rows: WrittenRow[] = []
 	const built = new ByteBuilder()
 	let pending: { block: number; index: number; from: number; to: number; renumbered: boolean; spliced: boolean }[] = []

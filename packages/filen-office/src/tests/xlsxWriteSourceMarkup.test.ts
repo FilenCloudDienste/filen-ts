@@ -5,7 +5,8 @@ import type { SheetCommandResult } from "../core/sheet/protocol"
 import { openXlsx } from "../core/xlsx/read/index"
 import { SML, cells, firstTile, openFixture, savedBytes } from "./sheetSessionFixtures"
 import { CellKind } from "../core/xlsx/model/types"
-import { saveXlsx } from "../core/xlsx/write/save"
+import { planRefEdit } from "../core/xlsx/refs/index"
+import { saveXlsx, writeXlsx } from "../core/xlsx/write/save"
 import { buildFixture, changedEntries, equalBytes, openWorkbook, parts } from "./xlsxWriteFixtures"
 
 // What a cell holds beyond the model (value metadata, phonetic flags, rich runs, a formula's own attributes) stays
@@ -301,6 +302,82 @@ describe("a column insert or delete", () => {
 		)
 
 		expect(sheet).toContain('<row r="1"><c r="A1"><v>1.50</v></c>  <c r="B1"><v>3.0</v></c></row>')
+	})
+})
+
+describe("a row with formula results that are text or errors", () => {
+	const inserted = async (cells: string): Promise<{ spliced: boolean | undefined; sheet: string }> => {
+		const fixture = { sheets: [{ name: "One", body: `<sheetData><row r="1"><c r="A1"><v>1</v></c>${cells}</row></sheetData>` }] }
+		const workbook = await openWorkbook(buildFixture(fixture))
+
+		await workbook.load(0)
+
+		const planned = await planRefEdit(workbook, { kind: "axis", sheet: 0, shift: { type: "insert", axis: "cols", at: 0, count: 1 } })
+
+		if (!planned.ok) throw new Error(JSON.stringify(planned.refusal))
+
+		planned.plan.apply()
+
+		const draft = await writeXlsx({ opc: workbook.opc, workbook })
+		const result = await saveXlsx({ opc: workbook.opc, workbook })
+
+		if (!result.ok) throw new Error(`${result.reason}: ${result.message}`)
+
+		return { spliced: draft.sheets[0]?.rows?.[0]?.spliced, sheet: parts(result.bytes!)["xl/worksheets/sheet1.xml"] ?? "" }
+	}
+
+	it.each([
+		["a text", 't="str"', "<v>yes</v>"],
+		["an escaped text", 't="str"', "<v>a &amp; b &lt; c</v>"],
+		["a non-ASCII text", 't="str"', "<v>\u00fcber \u65e5\u672c \ud83d\ude00</v>"],
+		["an empty text", 't="str"', "<v/>"],
+		["an error", 't="e"', "<v>#DIV/0!</v>"]
+	])("is spliced by a column insert with %s", async (_, type, value) => {
+		const { spliced, sheet } = await inserted(`<c r="B1" ${type}><f>A1&amp;""</f>${value}</c>`)
+
+		expect(spliced).toBe(true)
+		expect(sheet).toContain(`<row r="1"><c r="B1"><v>1</v></c><c r="C1" ${type}><f>B1&amp;""</f>${value}</c></row>`)
+	})
+
+	it("is written anew when an error has spaces around it, which the reader takes off", async () => {
+		const { spliced, sheet } = await inserted('<c r="B1" t="e"><f>A1/0</f><v> #DIV/0! </v></c>')
+
+		expect(spliced).toBe(false)
+		expect(sheet).toContain('<c r="C1" t="e"><f>B1/0</f><v>#DIV/0!</v></c>')
+	})
+
+	it.each([
+		["a carriage return", "CHAR(13)", "\r", "&#13;"],
+		["a carriage return and line feed", "CHAR(13)&amp;CHAR(10)", "\r\n", "&#13;\n"]
+	])("is written anew when a recalculated result holds %s its source has unescaped", async (_, formula, raw, written) => {
+		const f = `<f>IF(A1&gt;3,"x"&amp;${formula}&amp;"y","")</f>`
+		const sheet = await sheetAfter(
+			`<sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1" t="str">${f}<v>x${raw}y</v></c></row></sheetData>`,
+			async (session, one) => {
+				ok(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "1"]]) }))
+				ok(await session.command({ type: "cells.set", sheet: one, cells: cells([[0, 0, "5"]]) }))
+			}
+		)
+
+		expect(sheet).toContain(`<c r="B1" t="str">${f}<v>x${written}y</v></c>`)
+	})
+
+	it("is written anew when the result changed", async () => {
+		const workbook = await openWorkbook(
+			buildFixture({
+				sheets: [{ name: "One", body: '<sheetData><row r="1"><c r="A1" t="str"><f>"a"</f><v>a</v></c></row></sheetData>' }]
+			})
+		)
+		const { store } = await workbook.load(0)
+
+		store.setCell(0, 0, CellKind.FORMULA_STRING, store.strings.intern("b"), 0, 0)
+		workbook.changes.sheetRows(0)
+
+		const draft = await writeXlsx({ opc: workbook.opc, workbook })
+		const row = draft.sheets[0]?.rows?.[0]
+
+		expect(row?.spliced).toBe(false)
+		expect(new TextDecoder().decode(row?.bytes)).toContain('<f>"a"</f><v>b</v>')
 	})
 })
 
