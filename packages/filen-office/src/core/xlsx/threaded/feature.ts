@@ -39,7 +39,7 @@ declare module "../../sheet/protocol" {
 export interface SheetThreadComment {
 	readonly id: string
 	readonly author: string
-	// As the file holds it (xsd:dateTime, Excel's local time, no zone).
+	// xsd:dateTime; a time the file holds without a zone is UTC and ends in Z here.
 	readonly date: string
 	readonly text: string
 	// The session's author wrote it: it may be edited.
@@ -106,6 +106,11 @@ async function ready(document: XlsxDocument, sheet: SheetId, slicing: Slicing | 
 	return { ranges }
 }
 
+// dT is UTC but mostly written without a zone, which Date reads as local time.
+function zonedTime(dT: string): string {
+	return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(dT) ? `${dT}Z` : dT
+}
+
 async function threadAt(document: XlsxDocument, sheet: SheetId, row: number, col: number): Promise<SheetThread | null> {
 	if (document.entry(sheet)?.kind !== "worksheet") return null
 
@@ -131,7 +136,7 @@ async function threadAt(document: XlsxDocument, sheet: SheetId, row: number, col
 			return {
 				id: comment.id,
 				author: name,
-				date: comment.date,
+				date: zonedTime(comment.date),
 				text: comment.text,
 				own: author !== undefined && author !== "" && name === author,
 				mentions: comment.mentions

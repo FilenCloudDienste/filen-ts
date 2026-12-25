@@ -864,7 +864,7 @@ describe("sheet session: paste special comments", () => {
 	it("pastes a thread under new ids, replacing the note of the cell it lands on", async () => {
 		const { session, sheets } = await openAnnotated(NOTES, {
 			author: "Jan",
-			clock: () => new Date(2026, 9, 20, 8, 5, 3, 470).getTime()
+			clock: () => Date.UTC(2026, 9, 20, 8, 5, 3, 470)
 		})
 		const sheet = sheets[0] ?? 0
 
@@ -876,8 +876,8 @@ describe("sheet session: paste special comments", () => {
 		const pasted = await session.query("thread.get", { sheet, row: 1, col: 1 })
 
 		expect(pasted?.comments.map(comment => [comment.author, comment.date, comment.text])).toEqual([
-			["Jan", "2026-10-20T08:05:03.47", "hello"],
-			["Jan", "2026-10-20T08:05:03.47", "a reply"]
+			["Jan", "2026-10-20T08:05:03.47Z", "hello"],
+			["Jan", "2026-10-20T08:05:03.47Z", "a reply"]
 		])
 		expect(pasted?.comments[0]?.id).not.toBe(original?.comments[0]?.id)
 		// B2's note gave way to the thread's placeholder.
@@ -888,6 +888,10 @@ describe("sheet session: paste special comments", () => {
 
 		expect(comments).not.toContain("first note")
 		expect(comments).toContain(`tc=${pasted?.comments[0]?.id ?? ""}`)
+		// The times are copied as the file writes them, without a zone.
+		expect(files["xl/threadedComments/threadedComment1.xml"]?.match(/dT="[^"]*"/g)).toEqual(
+			Array(4).fill('dT="2026-10-20T08:05:03.47"')
+		)
 		session.close()
 	})
 

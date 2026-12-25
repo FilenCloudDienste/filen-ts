@@ -45,13 +45,13 @@ function pad(value: number, width = 2): string {
 	return String(value).padStart(width, "0")
 }
 
-// xsd:dateTime as Excel writes dT: local time to hundredths, no zone.
+// xsd:dateTime as Excel writes dT ([MS-XLSX] CT_ThreadedComment): UTC to hundredths, no zone.
 export function commentTime(ms: number): string {
 	const date = new Date(ms)
 
 	return (
-		`${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T` +
-		`${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(Math.floor(date.getMilliseconds() / 10))}`
+		`${pad(date.getUTCFullYear(), 4)}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}T` +
+		`${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}.${pad(Math.floor(date.getUTCMilliseconds() / 10))}`
 	)
 }
 
@@ -221,21 +221,27 @@ export async function addThreadComment(
 	if (thread === undefined && note !== undefined && (note.thread === null || current?.comments.has(note.thread) !== true))
 		return { refused: { reason: "unsupported", detail: "note" } }
 
+	const existing = store.parts(sheet).threaded
+
+	// The sheet names a part that is not there: refused before the author's person is written.
+	if (existing !== null && current === null) return { refused: { reason: "notesUnavailable", detail: "threaded comments" } }
+
 	const writes = new AnnotationWrites(workbook)
 	const personId = personFor(document, author, writes)
 
 	if (personId === null) return { refused: { reason: "notesUnavailable", detail: "persons" } }
 
-	let name = store.parts(sheet).threaded
-	let part: ThreadedPart | null = current
+	let name: string
+	let part: ThreadedPart
 
-	if (name === null) {
+	if (existing === null || current === null) {
 		name = freePartName(workbook, n => `${partFolder(workbook)}threadedComments/threadedComment${String(n)}.xml`)
 		writes.addRelationship(target.part, { type: THREADED_RELATIONSHIP, target: relativeTarget(target.part, name) })
 		part = readThreaded(parseXml(emptyThreaded(namespacesOf(workbook.strict).main)))
+	} else {
+		name = existing
+		part = current
 	}
-
-	if (part === null) return { refused: { reason: "notesUnavailable", detail: "threaded comments" } }
 
 	const id = newGuid()
 	const rootId = thread?.root.id ?? id

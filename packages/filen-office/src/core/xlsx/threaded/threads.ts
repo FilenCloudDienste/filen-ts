@@ -15,7 +15,7 @@ export interface ThreadComment {
 	readonly id: string
 	readonly parentId: string | null
 	readonly personId: string
-	// dT as written (xsd:dateTime, Excel's local time).
+	// dT as written (xsd:dateTime, UTC, mostly without a zone).
 	readonly date: string
 	readonly text: string
 	readonly done: boolean

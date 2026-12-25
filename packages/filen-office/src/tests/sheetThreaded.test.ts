@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { CellFlag } from "../core/sheet/protocol"
 import { commentTime } from "../core/xlsx/threaded/edit"
 import { placeholderText } from "../core/xlsx/threaded/threads"
@@ -80,8 +80,8 @@ describe("threaded comments", () => {
 		expect(await session.query("note.get", { sheet, row: 1, col: 0 })).toBeNull()
 		expect(await session.query("thread.get", { sheet, row: 1, col: 0 })).toEqual({
 			comments: [
-				{ id: ROOT, author: "Ann", date: "2026-03-24T09:25:49.80", text: "a comment on A2", own: false, mentions: false },
-				{ id: REPLY, author: "Jan", date: "2026-04-07T14:14:05.49", text: "A reply", own: true, mentions: false }
+				{ id: ROOT, author: "Ann", date: "2026-03-24T09:25:49.80Z", text: "a comment on A2", own: false, mentions: false },
+				{ id: REPLY, author: "Jan", date: "2026-04-07T14:14:05.49Z", text: "A reply", own: true, mentions: false }
 			],
 			done: false
 		})
@@ -91,7 +91,7 @@ describe("threaded comments", () => {
 	it("replies under the author's person, keeping the placeholder note to the thread", async () => {
 		const { session, sheets } = await openAnnotated(THREADED, {
 			author: "Jan",
-			clock: () => new Date(2026, 9, 20, 8, 5, 3, 470).getTime()
+			clock: () => Date.UTC(2026, 9, 20, 8, 5, 3, 470)
 		})
 		const sheet = sheets[0] ?? 0
 
@@ -213,8 +213,53 @@ describe("threaded comments", () => {
 		session.close()
 	})
 
-	it("writes the time as Excel does: local, to hundredths", () => {
-		expect(commentTime(new Date(2026, 0, 2, 3, 4, 5, 69).getTime())).toBe("2026-01-02T03:04:05.06")
+	it.each(["Asia/Tokyo", "America/New_York"])("writes the time as Excel does: UTC, to hundredths, no zone (in %s)", zone => {
+		vi.stubEnv("TZ", zone)
+
+		expect(new Date(2026, 0, 2).getTimezoneOffset()).not.toBe(0)
+		expect(commentTime(Date.UTC(2026, 0, 2, 3, 4, 5, 69))).toBe("2026-01-02T03:04:05.06")
+	})
+
+	it("hands a time without a zone out as UTC, and any other value as the file holds it", async () => {
+		const dates = [
+			["2026-03-04T23:30:00.00", "2026-03-04T23:30:00.00Z"],
+			["2026-03-04T23:30:00", "2026-03-04T23:30:00Z"],
+			["2026-03-04T23:30:00Z", "2026-03-04T23:30:00Z"],
+			["2026-03-04T23:30:00+09:00", "2026-03-04T23:30:00+09:00"],
+			["2026-03-04T23:30:00-05:00", "2026-03-04T23:30:00-05:00"],
+			["2026-03-04", "2026-03-04"],
+			["yesterday", "yesterday"],
+			["", ""]
+		] as const
+		const { session, sheets } = await openAnnotated(
+			buildFixture({
+				sheets: [
+					{
+						name: "One",
+						body: "<sheetData/>",
+						rels: '<Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>'
+					}
+				],
+				parts: {
+					"xl/threadedComments/threadedComment1.xml": {
+						text: `<ThreadedComments xmlns="${TC}">${dates
+							.map(
+								([date], index) =>
+									`<threadedComment ref="A${String(index + 1)}" dT="${date}" personId="${ANN}" id="{0000000${String(index)}-2222-4333-8444-555555555555}"><text>x</text></threadedComment>`
+							)
+							.join("")}</ThreadedComments>`,
+						type: TYPES.threaded
+					}
+				}
+			})
+		)
+		const sheet = sheets[0] ?? 0
+		const read: (string | undefined)[] = []
+
+		for (const row of dates.keys()) read.push((await session.query("thread.get", { sheet, row, col: 0 }))?.comments[0]?.date)
+
+		expect(read).toEqual(dates.map(([, date]) => date))
+		session.close()
 	})
 
 	it("refuses thread edits when the threaded comments part does not read", async () => {
@@ -239,6 +284,34 @@ describe("threaded comments", () => {
 		expect(events).toContainEqual(expect.objectContaining({ type: "featureUnavailable", feature: "threads" }))
 		expect(refusalOf(await session.command({ type: "thread.add", sheet, row: 0, col: 0, text: "x" }))).toBe("notesUnavailable")
 		expect(await savedBytes(session)).toEqual(damaged)
+		session.close()
+	})
+
+	it("adds no person for a comment refused because the threaded comments part is missing", async () => {
+		const { session, sheets } = await openAnnotated(
+			buildFixture({
+				sheets: [
+					{
+						name: "One",
+						body: "<sheetData/>",
+						rels: '<Relationship Id="rId3" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>'
+					}
+				]
+			}),
+			{ author: "Zoë" }
+		)
+		const sheet = sheets[0] ?? 0
+
+		expect(refusalOf(await session.command({ type: "thread.add", sheet, row: 0, col: 0, text: "x" }))).toBe("notesUnavailable")
+		// An unrelated edit: without one the source is saved as it is.
+		changeOf(await session.command({ type: "note.set", sheet, row: 3, col: 3, text: "a note" }))
+
+		const files = entries(await savedBytes(session))
+
+		expect(files["xl/comments1.xml"]).toContain("a note")
+		expect(Object.keys(files).filter(name => name.includes("person"))).toEqual([])
+		expect(files["xl/_rels/workbook.xml.rels"]).not.toContain("relationships/person")
+		expect(files["[Content_Types].xml"]).not.toContain("person")
 		session.close()
 	})
 
