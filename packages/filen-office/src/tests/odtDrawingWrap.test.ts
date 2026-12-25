@@ -84,6 +84,83 @@ describe("an as-char draw:g", () => {
 	})
 })
 
+describe("a floating draw:g", () => {
+	const style = (name: string, properties: string): string =>
+		`<style:style style:family="graphic" style:name="${name}"><style:graphic-properties ${properties}/></style:style>`
+	const BEHIND =
+		'style:wrap="run-through" style:run-through="background" style:horizontal-rel="page" style:horizontal-pos="from-left" style:vertical-rel="page" style:vertical-pos="from-top" fo:margin-left="1pt"'
+	const parts = (group: string, members: string, attributes = 'text:anchor-type="paragraph" draw:z-index="5"'): OdtParts => ({
+		automatic:
+			style("g", group) +
+			style("m", 'draw:fill="solid" draw:fill-color="#112233" draw:stroke="none" style:run-through="foreground" style:wrap="none"'),
+		body: `<text:p>Line 0<draw:g draw:style-name="g" ${attributes}>${members}</draw:g></text:p>${[1, 2, 3, 4, 5, 6, 7, 8].map(index => `<text:p>Line ${index}</text:p>`).join("")}`
+	})
+	const rect = (x: string, y: string, content = ""): string =>
+		`<draw:rect draw:style-name="m" svg:x="${x}" svg:y="${y}" svg:width="2cm" svg:height="1cm">${content}</draw:rect>`
+	const anchors = async (from: OdtParts): Promise<string[]> =>
+		partText(await translated(from), "word/document.xml").match(/<wp:anchor .*?<\/wp:anchor>/gsu) ?? []
+
+	it.each([
+		["its members", rect("3cm", "4cm") + rect("7cm", "4cm")],
+		["a nested group's", `<draw:g>${rect("3cm", "4cm")}<draw:g draw:style-name="m">${rect("7cm", "4cm")}</draw:g></draw:g>`]
+	])("places and wraps %s by the group's style, layer and anchor", async (_, members) => {
+		const drawn = await anchors(parts(BEHIND, members))
+
+		expect(drawn).toHaveLength(2)
+
+		for (const [k, anchor] of drawn.entries()) {
+			expect(anchor).toMatch(/^<wp:anchor [^>]*distL="12700"[^>]* relativeHeight="7" behindDoc="1"/u)
+			expect(anchor).toContain(`<wp:positionH relativeFrom="page"><wp:posOffset>${k === 0 ? "1080000" : "2520000"}</wp:posOffset>`)
+			expect(anchor).toContain('<wp:positionV relativeFrom="page"><wp:posOffset>1440000</wp:posOffset>')
+			expect(anchor).toContain("<wp:wrapNone/>")
+			expect(anchor).toContain('<a:srgbClr val="112233"/>')
+		}
+
+		const all = await lines(parts(BEHIND, members))
+		const tops = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(index => top(all, `Line ${index}`))
+
+		expect(tops.slice(1).map((value, k) => value - (tops[k] ?? 0))).toEqual(
+			Array.from({ length: 8 }, () => expect.closeTo((tops[1] ?? 0) - (tops[0] ?? 0), 1))
+		)
+	})
+
+	it("leaves a drawing in a member's text to its own anchor", async () => {
+		const inner =
+			'<text:p><draw:rect draw:style-name="m" text:anchor-type="paragraph" svg:x="1cm" svg:y="0cm" svg:width="1cm" svg:height="1cm"/></text:p>'
+		const document = partText(await translated(parts(BEHIND, rect("3cm", "4cm", inner))), "word/document.xml")
+		const text = /<w:txbxContent>(.*?)<\/w:txbxContent>/su.exec(document)?.[1] ?? ""
+
+		expect(text).toContain('relativeHeight="2" behindDoc="0"')
+		expect(text).toContain('<wp:positionH relativeFrom="column"><wp:posOffset>360000</wp:posOffset>')
+		expect(text).toContain("<wp:wrapTopAndBottom/>")
+	})
+
+	it("aligns the group's bounds, not each member", async () => {
+		const right = BEHIND.replace('style:horizontal-pos="from-left"', 'style:horizontal-pos="right"')
+		const drawn = await anchors(parts(right, rect("3cm", "4cm") + rect("7cm", "6cm")))
+
+		expect(drawn).toHaveLength(1)
+		expect(drawn[0]).toContain('<wp:positionH relativeFrom="page"><wp:align>right</wp:align>')
+		expect(drawn[0]).toContain('<wp:positionV relativeFrom="page"><wp:posOffset>1440000</wp:posOffset>')
+		expect(drawn[0]).toContain('<wp:extent cx="2160000" cy="1080000"/>')
+		expect(drawn[0]?.match(/<wps:wsp>/gu)).toHaveLength(2)
+	})
+
+	it("keeps an aligned group among the page's blocks a drawing for each member, where they are written", async () => {
+		const right = BEHIND.replace('style:horizontal-pos="from-left"', 'style:horizontal-pos="right"')
+		const members = rect("3cm", "4cm") + rect("7cm", "6cm")
+		const drawn = await anchors({
+			...parts(right, ""),
+			body: `<draw:g draw:style-name="g" text:anchor-type="page" text:anchor-page-number="1">${members}</draw:g><text:p>Text</text:p>`
+		})
+
+		expect(drawn.map(anchor => /<wp:positionH relativeFrom="page"><wp:posOffset>(\d+)</u.exec(anchor)?.[1])).toEqual([
+			"1080000",
+			"2520000"
+		])
+	})
+})
+
 describe("a line of as-char objects", () => {
 	const line = (content: string, height = "0.5in"): OdtParts => ({
 		automatic: '<style:style style:family="graphic" style:name="g"><style:graphic-properties/></style:style>',

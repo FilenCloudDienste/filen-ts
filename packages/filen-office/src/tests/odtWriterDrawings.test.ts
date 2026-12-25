@@ -11,7 +11,17 @@ import { blipEffects } from "../core/odt/write/drawings"
 import { releasedPictures } from "../core/odt/write/pictures"
 import { OdtWriteRefusal, proveOdtWritten, writeOdt } from "../core/odt/write/writer"
 import { exifJpeg, odtBytes, type OdtParts } from "./odtFixtures"
-import { editOdt, firstText, odtEditsOf, odtSource, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import {
+	editOdt,
+	enterStory,
+	firstText,
+	odtEditsOf,
+	odtSource,
+	paragraphAt,
+	saveOdt,
+	zipPartText,
+	type OdtEditing
+} from "./odtWriteFixtures"
 import { PNG, paragraphs } from "./rtfWriteFixtures"
 import { RtfAborted, jobOf } from "../core/rtf/turns"
 
@@ -20,6 +30,15 @@ import { RtfAborted, jobOf } from "../core/rtf/turns"
 // (style:mirror) and placed or wrapped as floating frames; each read back as the edit has it.
 
 const BODY = "<text:p>One two</text:p><text:p>Three</text:p>"
+const GROUP =
+	'<draw:g draw:style-name="g" text:anchor-type="paragraph"><draw:rect svg:x="1cm" svg:y="1cm" svg:width="1cm" svg:height="1cm"/><draw:rect svg:x="3cm" svg:y="1cm" svg:width="1cm" svg:height="1cm"/></draw:g>'
+const TEXT_BOX = (text: string): string =>
+	`<draw:frame svg:width="2cm" svg:height="1cm"><draw:text-box><text:p>${text}</text:p></draw:text-box></draw:frame>`
+const ALIGNED_GROUP: OdtParts = {
+	automatic:
+		'<style:style style:name="g" style:family="graphic"><style:graphic-properties style:wrap="run-through" style:horizontal-pos="right" style:horizontal-rel="page"/></style:style>',
+	body: `<text:p>One ${GROUP} two</text:p><text:p>Three</text:p>`
+}
 
 async function editing(parts: OdtParts = { body: BODY }): Promise<OdtEditing> {
 	const opened = await editOdt(odtBytes(parts))
@@ -283,6 +302,121 @@ describe("ODT writer: new and changed drawings", () => {
 		expect(content).toContain('style:mirror="horizontal"')
 		expect(content).toContain('svg:width="56.692913pt"')
 		expect(document).toMatch(/<a:xfrm flipH="1">/u)
+	})
+
+	// LibreOffice draws fo:border round a picture whose style has a parent, draw:stroke round one whose style has none.
+	it.each([
+		["resized", { type: "drawing.resize", cx: 720_000, cy: 720_000 }],
+		["moved", { type: "drawing.position", x: 254_000, y: 127_000 }],
+		["cropped", { type: "drawing.crop", left: 50000, top: 25000, right: 0, bottom: 0 }]
+	] as const)("keeps the border of a %s picture", async (_, command) => {
+		const opened = await editing(sourcePicture('fo:border="2pt solid #ff0000" style:wrap="none"', true))
+
+		selectDrawing(opened)
+		await run(opened, command)
+
+		const { content, document } = await saved(opened)
+		const frame = /<draw:frame draw:style-name="(\w+)"/u.exec(content)?.[1] ?? ""
+
+		expect(frame).not.toBe("fr1")
+		expect(graphicStyle(content, frame)).toContain(
+			'draw:stroke="solid" svg:stroke-color="#ff0000" svg:stroke-width="2pt" draw:fill="none" fo:border="2pt solid #ff0000"'
+		)
+		expect(document.match(/<a:ln\b.*?<\/a:ln>/gu)).toEqual([
+			'<a:ln w="25400"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:ln>'
+		])
+	})
+
+	it("saves a resized picture whose stroke has line ends", async () => {
+		const opened = await editing(
+			sourcePicture(
+				'draw:stroke="solid" svg:stroke-width="1pt" svg:stroke-color="#00ff00" draw:marker-start="Arrow" style:wrap="none"'
+			)
+		)
+
+		selectDrawing(opened)
+		await run(opened, { type: "drawing.resize", cx: 720_000, cy: 720_000 })
+		expect((await saved(opened)).document.match(/<a:ln\b.*?<\/a:ln>/gu)).toEqual([
+			'<a:ln w="12700"><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></a:ln>'
+		])
+	})
+
+	it.each(["dynamic", "biggest"])("saves a page setup beside a group of %s wrap", async wrap => {
+		const group = GROUP.replace('svg:x="1cm"', 'svg:x="8cm"').replace('svg:x="3cm"', 'svg:x="9.5cm"')
+		const opened = await editOdt(
+			odtBytes({
+				automatic: `<style:style style:name="g" style:family="graphic"><style:graphic-properties style:wrap="${wrap}" style:horizontal-rel="paragraph"/></style:style>`,
+				body: `<text:p>One ${group} two</text:p><text:p>Three</text:p>`
+			})
+		)
+
+		await run(opened, { type: "page.setup", orientation: "landscape" })
+		expect(await zipPartText((await saveOdt(opened)).bytes)).toContain(group)
+	})
+
+	it.each([
+		["two text boxes", TEXT_BOX("aa") + TEXT_BOX("bb"), 1],
+		[
+			"a text box after a shape that can hold text",
+			`<draw:rect svg:width="1cm" svg:height="1cm"><text:p/></draw:rect>${TEXT_BOX("bb")}`,
+			1
+		],
+		[
+			"a shape's text",
+			'<draw:g><draw:rect svg:width="1cm" svg:height="1cm"><text:p>bb</text:p></draw:rect></draw:g><draw:rect svg:width="1cm" svg:height="1cm"/>',
+			0
+		],
+		["one text box", `${TEXT_BOX("bb")}<draw:rect svg:width="1cm" svg:height="1cm"/>`, 0]
+	])("saves text typed in an aligned group: %s", async (_, members, nth) => {
+		const group = GROUP.replace(/<draw:rect.*<\/draw:g>/u, `${members}</draw:g>`)
+		const opened = await editOdt(odtBytes({ ...ALIGNED_GROUP, body: `<text:p>One ${group} two</text:p><text:p>Three</text:p>` }))
+		const { editor } = opened
+
+		enterStory(opened, "textbox", nth)
+		editor.dispatch(editor.state.tr.insertText("Z", firstText(editor.state.doc) + 1))
+		expect(await zipPartText((await saveOdt(opened)).bytes)).toContain("<text:p>bZb</text:p>")
+	})
+
+	it("offers no text in the empty shapes of a group read as one drawing, and saves the text beside it", async () => {
+		const empty = '<draw:rect svg:width="1cm" svg:height="1cm"><text:p/></draw:rect>'
+
+		for (const group of [
+			GROUP.replace(/<draw:rect.*<\/draw:g>/u, `${empty}${empty.replace("<text:p/>", "<text:p><text:span/></text:p>")}</draw:g>`),
+			`<draw:g text:anchor-type="as-char">${empty}${empty}</draw:g>`
+		]) {
+			const opened = await editOdt(odtBytes({ ...ALIGNED_GROUP, body: `<text:p>One ${group} two</text:p><text:p>Three</text:p>` }))
+
+			expect(opened.editor.edits.model.stories.filter(story => story?.kind === "textbox")).toEqual([])
+			opened.session.dispatch(opened.session.state.tr.insertText("Z", firstText(opened.session.state.doc)))
+			expect(await zipPartText((await saveOdt(opened)).bytes)).toContain(group)
+		}
+	})
+
+	// Read as one group drawing, which the writer has no form for: refused rather than written as something else.
+	it.each([
+		["moved", { type: "drawing.position", x: 254_000, y: 127_000 }],
+		["resized", { type: "drawing.resize", cx: 720_000, cy: 720_000 }],
+		["described", { type: "drawing.altText", text: "Logo" }]
+	] as const)("refuses an aligned group that is %s", async (_, command) => {
+		const opened = await editOdt(odtBytes(ALIGNED_GROUP))
+
+		selectDrawing(opened)
+		await run(opened, command)
+		await expect(saveOdt(opened)).rejects.toThrow("a new or changed chart, group or diagram")
+	})
+
+	it.each([
+		[
+			"a shape whose outline does not evaluate",
+			'<draw:custom-shape text:anchor-type="paragraph" svg:width="2cm" svg:height="1cm"><text:p>inside</text:p><draw:enhanced-geometry svg:viewBox="0 0 100 100" draw:enhanced-path="M 0 ?f0 L 100 100 N"><draw:equation draw:name="f0" draw:formula="(1"/></draw:enhanced-geometry></draw:custom-shape>'
+		],
+		["an aligned group", GROUP]
+	])("keeps %s when the text beside it is edited", async (_, drawing) => {
+		const opened = await editOdt(odtBytes({ ...ALIGNED_GROUP, body: `<text:p>One ${drawing} two</text:p><text:p>Three</text:p>` }))
+		const block = firstText(opened.session.state.doc)
+
+		opened.session.dispatch(opened.session.state.tr.insertText("Z", block))
+		expect(await zipPartText((await saveOdt(opened)).bytes)).toContain(drawing)
 	})
 
 	it("crops a camera JPEG the source holds, its size read past its EXIF segment", async () => {

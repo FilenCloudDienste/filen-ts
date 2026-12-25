@@ -26,8 +26,8 @@ const HIGHLIGHTER_ALPHA = 50_000
 const RGB = /^[0-9A-Fa-f]{6}$/u
 
 // A stroke's outline in slide EMU: its bbox and its points relative to it, rounded (the writers write whole EMU and
-// gate 2 compares the model with what the file reads back). The path fills "norm" as ODF reads an svg:d path back;
-// the shape's own fill is none.
+// gate 2 compares the model with what the file reads back). The path fills "norm", DrawingML's default; the
+// shape's own fill is none.
 interface Freeform {
 	readonly x: number
 	readonly y: number

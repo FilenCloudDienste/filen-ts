@@ -611,6 +611,10 @@ function strokeProperties(outline: Outline | "none", host: OdfDrawingHost): (rea
 	]
 }
 
+function borderOf(outline: Outline): string {
+	return `${points(outline.width)} solid ${color(outline)}`
+}
+
 // Whether a line end's marker sits centred on the line's end (a diamond, an oval) rather than ending there.
 function centred(type: string): boolean {
 	return type === "diamond" || type === "oval"
@@ -681,7 +685,11 @@ function picture(document: XmlDocument, holder: Holder, data: number, desc: Desc
 	if (outline === undefined) refuse("a picture's outline of no plain colour")
 	if (effects.others.length > 0) refuse("a picture's colour effects")
 
+	// Both the stroke and the border: LibreOffice draws the stroke round a picture whose style has no parent, as this
+	// one, and the border round any other.
 	properties.push(...strokeProperties(outline, host), ["draw:fill", "none"])
+
+	if (outline !== "none") properties.push(["fo:border", borderOf(outline)])
 
 	// draw:image-opacity (ODF 1.3 Part 3): the picture's alpha modulation, as a percentage.
 	if (effects.alpha < 100_000) properties.push(["draw:image-opacity", `${effects.alpha / 1000}%`])
@@ -740,7 +748,7 @@ function shape(document: XmlDocument, holder: Holder, data: number, desc: Descri
 		const frame = frameOf(document, holder, holder.cx, holder.cy, turn.rot, host.page)
 		const properties: (readonly [string, string | undefined])[] = [
 			...fillProperties(fill),
-			["fo:border", outline === "none" ? "none" : `${points(outline.width)} solid ${color(outline)}`],
+			["fo:border", outline === "none" ? "none" : borderOf(outline)],
 			...textProperties(body),
 			...frame.properties
 		]

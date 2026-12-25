@@ -1,6 +1,6 @@
 import { maxOf, minOf } from "../arrays"
 import { parseLength, parsePercent, type OdfProperties } from "../odf/index"
-import { customGeometry, enhancedPath, Evaluator, GeometryError, pointsPath, svgPath, type SubPath } from "./geometry"
+import { customGeometry, drawingPath, enhancedOutline, GeometryError, pointsPath, viewBoxOf, type SubPath, type ViewBox } from "./geometry"
 import type { Translator } from "./translator"
 import { cornerRadiusGuides, presetOfOdfType, type PresetGuide } from "../odf/presetShapes"
 import { color } from "./props"
@@ -43,7 +43,10 @@ interface Placement {
 	readonly width: number
 	readonly height: number
 	readonly autoHeight: boolean
+	readonly styleName: string | undefined
 	readonly graphic: OdfProperties
+	// The graphic properties that anchor it and wrap text around it: its own, or its floating group's.
+	readonly placing: ReadonlyMap<string, string>
 	readonly name: string
 	readonly description: string
 	readonly zIndex: number
@@ -226,7 +229,10 @@ export class Frames {
 	private readonly mediaParts = new Map<string, string>()
 	// While a group is translated as its members (not as-char): the binding of the nearest enclosing one that has one.
 	private groupBinding: string | undefined
-	// While an as-char group is translated: its members' placements and graphics, for one group drawing.
+	// While a floating group is translated as its members: the attributes and graphic properties of the outermost
+	// anchored one, which place its members and wrap text around them (a member states none of that for itself).
+	private placing: { readonly attributes: ReadonlyMap<string, string>; readonly properties: ReadonlyMap<string, string> } | undefined
+	// While a group is translated as one drawing: its members' placements and graphics, for one group drawing.
 	private members: { readonly placement: Placement; readonly graphic: string }[] | undefined
 	// The push buttons of the office:forms translated so far, by id: content.xml comes in batches, and its forms (at
 	// the start of office:text) are only in the first, while the controls drawing them may be in any later one.
@@ -251,8 +257,36 @@ export class Frames {
 					return this.control(node, context)
 				case "draw:g":
 				case "draw:a": {
+					const placing = this.placing
+
 					if (name === "draw:g" && this.members === undefined) {
-						if (translator.attributes(node).get("text:anchor-type") === "as-char") return this.group(node)
+						const attributes = translator.attributes(node)
+
+						if (attributes.get("text:anchor-type") === "as-char") return this.apart(() => this.group(node))
+
+						if (placing === undefined || (!placing.attributes.has("text:anchor-type") && attributes.has("text:anchor-type"))) {
+							let properties = this.graphicOf(attributes).attributes
+
+							// An aligned group is placed by its bounds: as one drawing, which the writer keeps as the source has it but
+							// refuses changed. One among the page's blocks (the writer counts a drawing for each member) or one whose
+							// text could not be saved stays its members, at the positions they state.
+							if (isAligned(properties)) {
+								if (context === "paragraph" && this.savesText(node)) return this.apart(() => this.group(node))
+
+								properties = new Map([
+									...properties,
+									["style:horizontal-pos", "from-left"],
+									["style:vertical-pos", "from-top"]
+								])
+							}
+
+							// The side optimal wrapping takes follows the page's width, and where that changes the writer states the
+							// side shown for a source element of one drawing only: members leave both sides to the text.
+							if (OPTIMAL_WRAP.has(properties.get("style:wrap") ?? ""))
+								properties = new Map([...properties, ["style:wrap", "parallel"]])
+
+							this.placing = { attributes, properties }
+						}
 
 						translator.lossy("shapeApproximated")
 					}
@@ -279,6 +313,7 @@ export class Frames {
 
 					translator.leave()
 					this.groupBinding = outer
+					this.placing = placing
 
 					return out
 				}
@@ -296,11 +331,75 @@ export class Frames {
 		}
 	}
 
+	// `work` as drawings of their own: what an enclosing group's members take from it does not reach them.
+	private apart(work: () => string): string {
+		const { members, placing } = this
+
+		this.members = undefined
+		this.placing = undefined
+
+		try {
+			return work()
+		} finally {
+			this.members = members
+			this.placing = placing
+		}
+	}
+
+	// Whether text typed in group `node`, read as one drawing, can be saved: the writer writes only the text of a text box
+	// that no other member's text is beside. A group whose members are shapes with empty text counts as one without text:
+	// those then have none to type in (shape).
+	private savesText(node: number): boolean {
+		const translator = this.translator
+		const document = translator.document
+		const stack = [node]
+		let boxes = 0
+		let shapes = 0
+		let filled = false
+
+		for (let at = stack.pop(); at !== undefined; at = stack.pop()) {
+			for (let child = document.firstChildElement(at); child >= 0; child = document.nextSiblingElement(child)) {
+				const name = translator.name(child)
+
+				if (name === "draw:text-box") {
+					boxes++
+				} else if (name === "text:p" || name === "text:h" || name === "text:list") {
+					shapes++
+					filled ||= !this.blank(child)
+				} else if (name.startsWith("draw:")) {
+					stack.push(child)
+				}
+			}
+		}
+
+		return boxes === 0 ? !filled : boxes === 1 && shapes === 0
+	}
+
+	// Whether element `node` of a shape's text holds neither text nor a drawing.
+	private blank(node: number): boolean {
+		const { document } = this.translator
+
+		if (document.textContent(node).trim() !== "") return false
+
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child))
+			if (this.translator.name(child).startsWith("draw:") || !this.blank(child)) return false
+
+		return true
+	}
+
+	private graphicOf(attributes: ReadonlyMap<string, string>): OdfProperties {
+		const translator = this.translator
+
+		return translator.resolver.resolve("graphic", attributes.get("draw:style-name"), translator.scope).properties("graphic")
+	}
+
 	// `contentMinHeight`: a text box's fo:min-height, which an auto-height frame grows to.
 	private placement(node: number, attributes: Map<string, string>, context: "paragraph" | "page", contentMinHeight?: number): Placement {
 		const translator = this.translator
-		const graphic = translator.resolver.resolve("graphic", attributes.get("draw:style-name"), translator.scope).properties("graphic")
-		const anchorType = attributes.get("text:anchor-type") ?? (context === "page" ? "page" : "paragraph")
+		const graphic = this.graphicOf(attributes)
+		const anchor = this.placing?.attributes ?? attributes
+		const placing = this.placing?.properties ?? graphic.attributes
+		const anchorType = anchor.get("text:anchor-type") ?? (context === "page" ? "page" : "paragraph")
 		const height = parseLength(attributes.get("svg:height"))
 		const minHeight = parseLength(attributes.get("fo:min-height"))
 		const transform = attributes.get("draw:transform")
@@ -339,9 +438,9 @@ export class Frames {
 
 		if (anchorType === "frame") translator.lossy("frameAnchor")
 		// Kept on its anchor's page (the translation's flow-with-text setting), not inside the page's text area.
-		if (anchorType !== "as-char" && anchorType !== "page" && graphic.attributes.get("style:flow-with-text") === "true")
+		if (anchorType !== "as-char" && anchorType !== "page" && placing.get("style:flow-with-text") === "true")
 			translator.lossy("frameAnchor")
-		if (anchorType === "page" && Number(attributes.get("text:anchor-page-number") ?? "1") > 1) translator.lossy("frameAnchor")
+		if (anchorType === "page" && Number(anchor.get("text:anchor-page-number") ?? "1") > 1) translator.lossy("frameAnchor")
 
 		let description = ""
 
@@ -365,10 +464,12 @@ export class Frames {
 			width,
 			height: boxHeight,
 			autoHeight: height === undefined,
+			styleName: attributes.get("draw:style-name"),
 			graphic,
+			placing,
 			name: attributes.get("draw:name") ?? "",
 			description,
-			zIndex: Number(attributes.get("draw:z-index") ?? "0") || 0,
+			zIndex: Number(anchor.get("draw:z-index") ?? "0") || 0,
 			rotation,
 			flipV,
 			...(macro === "" ? {} : { macro }),
@@ -477,8 +578,8 @@ export class Frames {
 		)
 	}
 
-	// An as-char group (Part 3 §10.3.15 draw:g) as one character: an inline WordprocessingML group (wpg:wgp) of its
-	// members, as large as their bounds; a nested group's members join it.
+	// A group (Part 3 §10.3.15 draw:g) as one drawing: a WordprocessingML group (wpg:wgp) of its members, as large as
+	// their bounds, inline (as-char) or floating; a nested group's members join it.
 	private group(node: number): string {
 		const translator = this.translator
 		const members: { readonly placement: Placement; readonly graphic: string }[] = []
@@ -542,7 +643,7 @@ export class Frames {
 		const docPrAttributes = `id="${id}" name="${esc(placement.name || `Frame ${id}`)}"${placement.description === "" ? "" : ` descr="${esc(placement.description)}"`}`
 		const link = bindingLink(placement)
 		const docPr = link === "" ? `<wp:docPr ${docPrAttributes}/>` : `<wp:docPr ${docPrAttributes}>${link}</wp:docPr>`
-		const properties = placement.graphic.attributes
+		const properties = placement.placing
 		const margin = (side: string): number =>
 			Math.max(0, emu((parseLength(properties.get(`fo:margin-${side}`)) ?? 0) + (placement.reach ?? 0)))
 
@@ -560,7 +661,7 @@ export class Frames {
 	}
 
 	private horizontal(placement: Placement): string {
-		const properties = placement.graphic.attributes
+		const properties = placement.placing
 		const relation = properties.get("style:horizontal-rel") ?? (placement.anchorType === "page" ? "page" : "paragraph")
 		const position = properties.get("style:horizontal-pos") ?? "from-left"
 		const from =
@@ -586,7 +687,7 @@ export class Frames {
 	}
 
 	private vertical(placement: Placement): string {
-		const properties = placement.graphic.attributes
+		const properties = placement.placing
 		const relation = properties.get("style:vertical-rel") ?? (placement.anchorType === "page" ? "page" : "paragraph")
 		const position = properties.get("style:vertical-pos") ?? "from-top"
 		const from =
@@ -608,7 +709,7 @@ export class Frames {
 		if (mode === "none") return "<wp:wrapTopAndBottom/>"
 		if (mode === "run-through") return "<wp:wrapNone/>"
 
-		const optimal = mode === "dynamic" || mode === "biggest"
+		const optimal = OPTIMAL_WRAP.has(mode)
 		let left = mode === "parallel" || optimal || mode === "left"
 		let right = mode === "parallel" || optimal || mode === "right"
 		const gaps = optimal ? this.gaps(placement) : undefined
@@ -623,7 +724,7 @@ export class Frames {
 		if (!left && !right) return "<wp:wrapTopAndBottom/>"
 
 		const side = left && right ? "bothSides" : left ? "left" : "right"
-		const tag = placement.graphic.attributes.get("style:wrap-contour") === "true" ? "wrapTight" : "wrapSquare"
+		const tag = placement.placing.get("style:wrap-contour") === "true" ? "wrapTight" : "wrapSquare"
 
 		return tag === "wrapTight"
 			? `<wp:wrapTight wrapText="${side}"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>`
@@ -632,7 +733,7 @@ export class Frames {
 
 	// Room left and right of the frame in the column, when its horizontal position is known statically.
 	private gaps(placement: Placement): { readonly left: number; readonly right: number } | undefined {
-		const properties = placement.graphic.attributes
+		const properties = placement.placing
 		const relation = properties.get("style:horizontal-rel") ?? (placement.anchorType === "page" ? "page" : "paragraph")
 		const position = properties.get("style:horizontal-pos") ?? "from-left"
 		const width = this.translator.width
@@ -792,7 +893,7 @@ export class Frames {
 
 		const id = translator.id()
 
-		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}${crop ?? ""}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.line(placement.graphic)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
+		return `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${id}" name="${esc(placement.name || `Image ${id}`)}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rId}"${alpha === "" ? "/>" : `>${alpha}</a:blip>`}${crop ?? ""}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm${rot}${flipH}${flipV}><a:off x="0" y="0"/><a:ext cx="${emu(placement.width)}" cy="${emu(placement.height)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${this.pictureLine(placement)}</pic:spPr></pic:pic></a:graphicData></a:graphic>`
 	}
 
 	// A wps:wsp: geometry, fill and line from the graphic style, text from `textNode`'s blocks.
@@ -824,7 +925,7 @@ export class Frames {
 					? "<a:ln><a:noFill/></a:ln>"
 					: frame
 						? this.frameLine(placement.graphic)
-						: this.line(placement.graphic)
+						: this.line(placement.graphic, "solid")
 		const padding = (side: string): number => emu(parseLength(properties.get(`fo:padding-${side}`)) ?? 0)
 		// A button's label, centred.
 		let text =
@@ -842,17 +943,7 @@ export class Frames {
 					(parseLength(properties.get("fo:padding-right")) ?? 0)
 			)
 			// Drawings in a group member's text are that text's, not the group's.
-			const members = this.members
-
-			this.members = undefined
-
-			let markup: string
-
-			try {
-				markup = translator.story(textNode, inner, properties.get("style:writing-mode"))
-			} finally {
-				this.members = members
-			}
+			const markup = this.apart(() => translator.story(textNode, inner, properties.get("style:writing-mode")))
 
 			text = `<wps:txbx><w:txbxContent>${markup}</w:txbxContent></wps:txbx>`
 		}
@@ -932,10 +1023,29 @@ export class Frames {
 		return fillXml(fill, () => picture)
 	}
 
-	// A drawing shape's outline (draw:stroke, svg:stroke-*).
-	private line(graphic: OdfProperties): string {
+	// A picture's outline: its border, which LibreOffice draws round it, unless a style nearer than the border's draws a
+	// stroke instead (a picture written with a stroke alone).
+	private pictureLine(placement: Placement): string {
+		this.checkBorder(placement.graphic)
+
+		const chain = this.translator.resolver.resolve("graphic", placement.styleName, this.translator.scope).chain
+
+		for (let k = chain.length - 1; k >= 0; k--) {
+			const own = chain[k]?.properties.get("graphic")?.attributes
+
+			if (own?.has("fo:border-top") === true) return this.borderLine(placement.graphic)
+			if ((own?.get("draw:stroke") ?? "none") !== "none") break
+		}
+
+		// Line ends are a shape's: a picture's outline has none.
+		return this.line(placement.graphic, undefined, false)
+	}
+
+	// A drawing's outline (draw:stroke, svg:stroke-*). `unset`: what an absent draw:stroke means: LibreOffice draws a
+	// shape's then and leaves it unwritten, a picture has none.
+	private line(graphic: OdfProperties, unset?: "solid", ends = true): string {
 		const properties = graphic.attributes
-		const stroke = properties.get("draw:stroke")
+		const stroke = properties.get("draw:stroke") ?? unset
 
 		if (stroke === "none" || stroke === undefined) return stroke === "none" ? "<a:ln><a:noFill/></a:ln>" : ""
 
@@ -945,20 +1055,32 @@ export class Frames {
 		const end = (tag: "headEnd" | "tailEnd", name: string | undefined): string =>
 			name === undefined || name === "" ? "" : `<a:${tag} type="${markerType(name)}"/>`
 
-		return `<a:ln w="${Math.max(3175, emu(width))}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>${dash}${end("headEnd", properties.get("draw:marker-start"))}${end("tailEnd", properties.get("draw:marker-end"))}</a:ln>`
+		return `<a:ln w="${Math.max(3175, emu(width))}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill>${dash}${ends ? end("headEnd", properties.get("draw:marker-start")) + end("tailEnd", properties.get("draw:marker-end")) : ""}</a:ln>`
 	}
 
-	// A text frame's border (fo:border); drawn as the shape outline when all sides agree.
+	// A frame's border as the shape's outline.
 	private frameLine(graphic: OdfProperties): string {
-		const value = graphic.attributes.get("fo:border-top")
+		this.checkBorder(graphic)
 
-		if (value === undefined || value === "none") return "<a:ln><a:noFill/></a:ln>"
+		return this.borderLine(graphic)
+	}
 
-		const parts = value.trim().split(/\s+/)
-		const width = parts.map(part => parseLength(part)).find(item => item !== undefined) ?? 0.75
-		const hex = color(parts.find(part => part.startsWith("#"))) ?? "000000"
+	// Flags a border one solid outline does not show as it is: sides that differ, or another style.
+	private checkBorder(graphic: OdfProperties): void {
+		const sides = ["top", "right", "bottom", "left"].map(side => borderSide(graphic.attributes.get(`fo:border-${side}`)))
+		const [first] = sides
 
-		return `<a:ln w="${emu(width)}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill></a:ln>`
+		if (sides.some(side => side?.width !== first?.width || side?.hex !== first?.hex || side?.solid === false))
+			this.translator.lossy("shapeApproximated")
+	}
+
+	// fo:border, by its top side.
+	private borderLine(graphic: OdfProperties): string {
+		const side = borderSide(graphic.attributes.get("fo:border-top"))
+
+		return side === undefined
+			? "<a:ln><a:noFill/></a:ln>"
+			: `<a:ln w="${emu(side.width)}"><a:solidFill><a:srgbClr val="${side.hex}"/></a:solidFill></a:ln>`
 	}
 
 	private shape(node: number, name: string, context: "paragraph" | "page"): string {
@@ -968,11 +1090,23 @@ export class Frames {
 		let placement = this.placement(node, attributes, context)
 		let geometry = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
 		let paths: SubPath[] | undefined
-		let viewBox = viewBoxOf(attributes.get("svg:viewBox"), placement)
+		let viewBox: ViewBox = viewBoxOf(attributes.get("svg:viewBox"), placement.width, placement.height)
 		let mirrorX = false
 		let mirrorY = false
 		let textPath = false
 		let flips: { readonly h: boolean; readonly v: boolean } | undefined
+		// An outline that does not evaluate (undefined) leaves the shape its box, with its text.
+		const outlined = <T>(read: () => T): T | undefined => {
+			try {
+				return read()
+			} catch (error) {
+				if (!(error instanceof GeometryError)) throw error
+
+				translator.lossy("shapeApproximated")
+
+				return undefined
+			}
+		}
 
 		switch (name) {
 			case "draw:custom-shape": {
@@ -985,7 +1119,7 @@ export class Frames {
 				if (enhanced < 0) break
 
 				const geometryAttributes = translator.attributes(enhanced)
-				const path = geometryAttributes.get("draw:enhanced-path")
+				const path = geometryAttributes.get("draw:enhanced-path") ?? geometryAttributes.get("drawooo:enhanced-path")
 
 				// Fontwork: the path is what the text follows, not a drawn outline. The text shows plainly.
 				if (geometryAttributes.get("draw:text-path") === "true") {
@@ -995,7 +1129,6 @@ export class Frames {
 					break
 				}
 
-				viewBox = viewBoxOf(geometryAttributes.get("svg:viewBox"), placement)
 				mirrorX = geometryAttributes.get("draw:mirror-horizontal") === "true"
 				mirrorY = geometryAttributes.get("draw:mirror-vertical") === "true"
 
@@ -1024,23 +1157,11 @@ export class Frames {
 						if (equationName !== undefined && formula !== undefined) equations.set(equationName, formula)
 					}
 
-					const modifiers = (geometryAttributes.get("draw:modifiers") ?? "")
-						.trim()
-						.split(/\s+/)
-						.filter(item => item !== "")
-						.map(item => Number(item) || 0)
-					const evaluator = new Evaluator({
-						left: viewBox.left,
-						top: viewBox.top,
-						width: viewBox.width,
-						height: viewBox.height,
-						logWidth: placement.width * (2540 / 72),
-						logHeight: placement.height * (2540 / 72),
-						modifiers,
-						equations
-					})
+					const { width, height } = placement
+					const outline = outlined(() => enhancedOutline(geometryAttributes, equations, width, height))
 
-					paths = enhancedPath(path, evaluator)
+					if (outline === undefined) flips = { h: mirrorX, v: mirrorY }
+					else ({ paths, viewBox } = outline)
 				} else {
 					// The outline the type draws (§19.145), as the DrawingML preset it is, mirrored as the shape says.
 					const preset = named ?? presetOfOdfType(type, typeModifiers, placement.width, placement.height)
@@ -1098,10 +1219,10 @@ export class Frames {
 			}
 			case "draw:polyline":
 			case "draw:polygon":
-				paths = pointsPath(attributes.get("draw:points") ?? "", name === "draw:polygon")
+				paths = outlined(() => pointsPath(attributes.get("draw:points") ?? "", name === "draw:polygon"))
 				break
 			case "draw:path":
-				paths = svgPath(attributes.get("svg:d") ?? "")
+				paths = outlined(() => drawingPath(attributes.get("svg:d") ?? ""))
 				break
 			default:
 				translator.lossy("shapeApproximated")
@@ -1112,15 +1233,20 @@ export class Frames {
 		if (mirrorX !== mirrorY && placement.rotation !== 0) placement = { ...placement, rotation: 360 - placement.rotation }
 
 		// Text inside the shape (text:p, text:list children).
-		const hasText = (() => {
-			for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
-				const childName = translator.name(child)
+		let hasText = false
+		let filled = false
 
-				if (childName === "text:p" || childName === "text:h" || childName === "text:list") return true
-			}
+		for (let child = document.firstChildElement(node); child >= 0; child = document.nextSiblingElement(child)) {
+			const childName = translator.name(child)
 
-			return false
-		})()
+			if (childName !== "text:p" && childName !== "text:h" && childName !== "text:list") continue
+
+			hasText = true
+			filled ||= !this.blank(child)
+		}
+
+		// What is typed in a shape of a group read as one drawing cannot be saved (savesText): an empty one offers no text.
+		const textNode = hasText && (filled || this.members === undefined) ? node : -1
 
 		if (paths !== undefined) {
 			// LibreOffice wraps text around what a shape draws, its path and stroke, not its frame (measured): an
@@ -1135,16 +1261,34 @@ export class Frames {
 				viewBox = drawn.viewBox
 			}
 
-			const stroke = placement.graphic.attributes.get("draw:stroke")
-
-			if (stroke !== undefined && stroke !== "none" && placement.anchorType !== "as-char")
+			if (placement.graphic.attributes.get("draw:stroke") !== "none" && placement.anchorType !== "as-char")
 				placement = { ...placement, reach: (parseLength(placement.graphic.attributes.get("svg:stroke-width")) ?? 0) / 2 }
 
 			geometry = customGeometry({ ...viewBox, paths }, mirrorX, mirrorY)
 		}
 
-		return this.drawing(placement, this.shapeGraphic(placement, geometry, hasText ? node : -1, false, textPath ? "text" : "own", flips))
+		return this.drawing(placement, this.shapeGraphic(placement, geometry, textNode, false, textPath ? "text" : "own", flips))
 	}
+}
+
+const OPTIMAL_WRAP: ReadonlySet<string> = new Set(["dynamic", "biggest"])
+
+const ALIGNED: ReadonlySet<string> = new Set(["left", "right", "center", "inside", "outside", "top", "middle", "bottom"])
+
+// A border side "width style color" (fo:border, Part 3 §20.183) as a line; undefined for one that draws nothing.
+function borderSide(value = "none"): { readonly width: number; readonly hex: string; readonly solid: boolean } | undefined {
+	const parts = value.trim().split(/\s+/)
+	const width = parts.map(part => parseLength(part)).find(item => item !== undefined) ?? 0.75
+
+	// Word writes a width beside a style of "none".
+	if (width <= 0 || parts.some(part => part === "none" || part === "hidden")) return undefined
+
+	return { width, hex: color(parts.find(part => part.startsWith("#"))) ?? "000000", solid: parts.includes("solid") }
+}
+
+// Whether style:horizontal-pos or style:vertical-pos aligns to the reference area (not at svg:x, svg:y).
+function isAligned(properties: ReadonlyMap<string, string>): boolean {
+	return ALIGNED.has(properties.get("style:horizontal-pos") ?? "") || ALIGNED.has(properties.get("style:vertical-pos") ?? "")
 }
 
 // A line end (draw:marker-start/-end, Part 3 §20.164) as the DrawingML arrowhead (§20.1.10.33 ST_LineEndType) its
@@ -1225,14 +1369,14 @@ function srcRect(clip: string | undefined, size: PictureSize | undefined): strin
 // they draw nothing.
 function drawnBounds(
 	paths: readonly SubPath[],
-	viewBox: { left: number; top: number; width: number; height: number },
+	viewBox: ViewBox,
 	placement: Placement,
 	mirrorX: boolean,
 	mirrorY: boolean
 ):
 	| {
 			readonly placement: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-			readonly viewBox: { left: number; top: number; width: number; height: number }
+			readonly viewBox: ViewBox
 	  }
 	| undefined {
 	let left = Infinity
@@ -1309,19 +1453,6 @@ function presetGeometry(preset: string, guides: readonly PresetGuide[]): string 
 	const avLst = guides.map(guide => `<a:gd name="${esc(guide.name)}" fmla="${esc(guide.formula)}"/>`).join("")
 
 	return `<a:prstGeom prst="${esc(preset)}"><a:avLst>${avLst}</a:avLst></a:prstGeom>`
-}
-
-function viewBoxOf(value: string | undefined, placement: Placement): { left: number; top: number; width: number; height: number } {
-	const numbers = (value ?? "")
-		.trim()
-		.split(/[\s,]+/)
-		.map(Number)
-
-	if (numbers.length === 4 && numbers.every(Number.isFinite) && (numbers[2] ?? 0) > 0 && (numbers[3] ?? 0) > 0) {
-		return { left: numbers[0] ?? 0, top: numbers[1] ?? 0, width: numbers[2] ?? 1, height: numbers[3] ?? 1 }
-	}
-
-	return { left: 0, top: 0, width: Math.max(placement.width, 1e-6), height: Math.max(placement.height, 1e-6) }
 }
 
 // A package-internal href ("./Pictures/a.png", "Pictures/a.png") as a stream path; undefined for external links.

@@ -22,12 +22,15 @@ export interface SubPath {
 	stroke: boolean
 }
 
-export interface Geometry {
-	// The coordinate space the paths are in (svg:viewBox).
+// A coordinate space (svg:viewBox).
+export interface ViewBox {
 	readonly left: number
 	readonly top: number
 	readonly width: number
 	readonly height: number
+}
+
+export interface Geometry extends ViewBox {
 	readonly paths: readonly SubPath[]
 }
 
@@ -39,8 +42,9 @@ export class GeometryError extends Error {
 	}
 }
 
-// Formulas referring to each other: how deep an evaluation may go before it is a cycle.
-const MAX_DEPTH = 64
+// How deep one evaluation may go, formulas referring to each other and their expressions counted together (a cycle is
+// found sooner): far past any real chain (three levels a link), far short of the call stack.
+const MAX_DEPTH = 1024
 // Segments one shape may produce (hostile repeats are cut there).
 const MAX_SEGMENTS = 100_000
 
@@ -264,12 +268,15 @@ export class Evaluator {
 
 			this.active.add(equation)
 
-			const value = this.evaluate(expression, depth + 1)
+			try {
+				const value = this.evaluate(expression, depth + 1)
 
-			this.active.delete(equation)
-			this.values.set(equation, value)
+				this.values.set(equation, value)
 
-			return value
+				return value
+			} finally {
+				this.active.delete(equation)
+			}
 		}
 
 		switch (name) {
@@ -445,14 +452,16 @@ class PathBuilder {
 	}
 
 	// An elliptical arc around (cx, cy) with radii (rx, ry) from angle `start` sweeping `sweep` (radians, in
-	// screen coordinates: positive turns from +x towards +y), joined to the current point by a line (`line`)
-	// or starting a new subpath.
-	arc(cx: number, cy: number, rx: number, ry: number, start: number, sweep: number, join: "line" | "move"): void {
-		const x0 = cx + rx * Math.cos(start)
-		const y0 = cy + ry * Math.sin(start)
+	// screen coordinates: positive turns from +x towards +y), joined to the current point by a line (`line`),
+	// starting a new subpath (`move`) or starting at the current point (`none`).
+	arc(cx: number, cy: number, rx: number, ry: number, start: number, sweep: number, join: "line" | "move" | "none"): void {
+		if (join !== "none") {
+			const x0 = cx + rx * Math.cos(start)
+			const y0 = cy + ry * Math.sin(start)
 
-		if (join === "move" || this.current === undefined) this.move(x0, y0)
-		else this.line(x0, y0)
+			if (join === "move" || this.current === undefined) this.move(x0, y0)
+			else this.line(x0, y0)
+		}
 
 		const steps = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-9))
 		const delta = sweep / steps
@@ -478,6 +487,24 @@ class PathBuilder {
 		}
 	}
 
+	// DrawingML's a:arcTo (ECMA-376 Part 1 §20.1.9.4): an arc from the current point, which lies at `start` on an ellipse
+	// of radii (rx, ry), sweeping `swing` (degrees, positive clockwise on screen).
+	arcTo(rx: number, ry: number, start: number, swing: number): void {
+		if (swing === 0 || (rx === 0 && ry === 0)) return
+
+		const from = ellipseAngle(start, rx, ry)
+		let sweep = Math.sign(swing) * 2 * Math.PI
+
+		if (Math.abs(swing) < 360) {
+			sweep = ellipseAngle(start + swing, rx, ry) - from
+
+			// With unequal radii each end is an angle within (-π, π]: at most one turn is missing.
+			if (sweep * swing < 0) sweep += Math.sign(swing) * 2 * Math.PI
+		}
+
+		this.arc(this.x - rx * Math.cos(from), this.y - ry * Math.sin(from), rx, ry, from, sweep, "none")
+	}
+
 	// A quarter ellipse to (x, y), its first tangent horizontal (x) or vertical (y).
 	quadrant(x: number, y: number, horizontal: boolean): void {
 		const x0 = this.x
@@ -491,6 +518,14 @@ class PathBuilder {
 // The screen angle (radians) of a point on the ellipse bounded by (x1, y1)–(x2, y2), seen from its centre.
 function angleOf(cx: number, cy: number, rx: number, ry: number, x: number, y: number): number {
 	return Math.atan2((y - cy) / (ry || 1), (x - cx) / (rx || 1))
+}
+
+// The ray angle `degrees` (clockwise on screen, from +x) as the parametric angle (radians) of the point where the ray
+// meets the ellipse of radii (rx, ry).
+function ellipseAngle(degrees: number, rx: number, ry: number): number {
+	const angle = (degrees * Math.PI) / 180
+
+	return rx === ry || rx <= 0 || ry <= 0 ? angle : Math.atan2(rx * Math.sin(angle), ry * Math.cos(angle))
 }
 
 // draw:enhanced-path parameters are split on whitespace (and commas some writers use).
@@ -519,6 +554,8 @@ const COMMAND_ARGUMENTS: Readonly<Record<string, number>> = {
 	K: 0,
 	T: 6,
 	U: 6,
+	// LibreOffice's arcs in drawooo:enhanced-path.
+	G: 4,
 	A: 8,
 	B: 8,
 	W: 8,
@@ -528,11 +565,50 @@ const COMMAND_ARGUMENTS: Readonly<Record<string, number>> = {
 	Q: 4
 }
 
-export function enhancedPath(path: string, evaluator: Evaluator): SubPath[] {
+interface Scale {
+	readonly x: number
+	readonly y: number
+}
+
+function scaled(segment: Segment, { x, y }: Scale): Segment {
+	switch (segment.kind) {
+		case "Z":
+			return segment
+		case "C":
+			return {
+				kind: "C",
+				x1: segment.x1 * x,
+				y1: segment.y1 * y,
+				x2: segment.x2 * x,
+				y2: segment.y2 * y,
+				x: segment.x * x,
+				y: segment.y * y
+			}
+		default:
+			return { kind: segment.kind, x: segment.x * x, y: segment.y * y }
+	}
+}
+
+// `scales`: what each sub-path (N ends one, an empty one counted) is scaled by once evaluated; undefined, unscaled.
+export function enhancedPath(path: string, evaluator: Evaluator, scales: readonly (Scale | undefined)[] = []): SubPath[] {
 	const builder = new PathBuilder()
 	const parameters = splitParameters(path)
 	let at = 0
 	let command = ""
+	let ended = 0
+	let done = 0
+
+	const end = (): void => {
+		const scale = scales[ended++]
+
+		for (; done < builder.paths.length; done++) {
+			const segments = builder.paths[done]?.segments ?? []
+
+			if (scale !== undefined) for (const [k, segment] of segments.entries()) segments[k] = scaled(segment, scale)
+		}
+
+		builder.end()
+	}
 
 	const next = (): number => {
 		const parameter = parameters[at++]
@@ -551,7 +627,7 @@ export function enhancedPath(path: string, evaluator: Evaluator): SubPath[] {
 
 			if (COMMAND_ARGUMENTS[command] === 0) {
 				if (command === "Z") builder.close()
-				else if (command === "N") builder.end()
+				else if (command === "N") end()
 				else if (command === "F") builder.noFill()
 				else if (command === "S") builder.noStroke()
 			}
@@ -583,21 +659,33 @@ export function enhancedPath(path: string, evaluator: Evaluator): SubPath[] {
 			}
 			case "T":
 			case "U": {
-				// Centre, radii, start and end angle in degrees, counter-clockwise on screen (y down).
+				// Centre, radii, start and end angle in degrees, swept clockwise on screen (y down). LibreOffice's mso-*
+				// types, whose angles are fixed-point swings the other way, are not read as such.
 				const cx = next()
 				const cy = next()
 				const rx = next()
 				const ry = next()
 				const start = next()
-				let end = next()
+				let stop = next()
 
-				if (end <= start) end += 360 * Math.ceil((start - end) / 360 + 1e-9) || 360
+				if (stop <= start) stop += 360 * Math.ceil((start - stop) / 360 + 1e-9) || 360
 
-				const sweep = Math.min(360, end - start)
+				const from = ellipseAngle(start, rx, ry)
+				let sweep = 2 * Math.PI
 
-				builder.arc(cx, cy, rx, ry, (-start * Math.PI) / 180, (-sweep * Math.PI) / 180, command === "T" ? "line" : "move")
+				if (stop - start < 360) {
+					sweep = ellipseAngle(stop, rx, ry) - from
+
+					// Not a turn at a time: `stop` may round to many turns before a large `start`.
+					if (sweep <= 0) sweep = (sweep % (2 * Math.PI)) + 2 * Math.PI
+				}
+
+				builder.arc(cx, cy, rx, ry, from, sweep, command === "T" ? "line" : "move")
 				break
 			}
+			case "G":
+				builder.arcTo(Math.abs(next()), Math.abs(next()), next(), next())
+				break
 			case "A":
 			case "B":
 			case "W":
@@ -642,7 +730,73 @@ export function enhancedPath(path: string, evaluator: Evaluator): SubPath[] {
 		}
 	}
 
+	end()
+
 	return builder.paths
+}
+
+const HMM_PER_PT = 2540 / 72
+
+function numbersOf(value: string | undefined): number[] {
+	return (value ?? "")
+		.split(/[\s,]+/u)
+		.filter(item => item !== "")
+		.map(Number)
+}
+
+// svg:viewBox, or the space `width` x `height` when it is absent, malformed or empty.
+export function viewBoxOf(value: string | undefined, width: number, height: number): ViewBox {
+	const [left = Number.NaN, top = Number.NaN, w = Number.NaN, h = Number.NaN, ...rest] = numbersOf(value)
+
+	return rest.length === 0 && Number.isFinite(left) && Number.isFinite(top) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
+		? { left, top, width: w, height: h }
+		: { left: 0, top: 0, width: Math.max(width, 1e-6), height: Math.max(height, 1e-6) }
+}
+
+// The outline a draw:enhanced-geometry (its attributes and draw:equation formulas by name) draws on a shape of `width`
+// x `height` points, with the view box its paths and text areas are in. An absent svg:viewBox is 0 0 21600 21600
+// (§19.570). LibreOffice writes "0 0 0 0" for shapes whose formulas work in the shape's own logical size (1/100 mm), as
+// its ooxml-* shapes do; their paths' numbers then count in the size drawooo:sub-view-size gives each sub-path (a "w h"
+// pair each), where it gives one. drawooo:enhanced-path is the path with what draw:enhanced-path has no command for.
+export function enhancedOutline(
+	attributes: ReadonlyMap<string, string>,
+	equations: ReadonlyMap<string, string>,
+	width: number,
+	height: number
+): { readonly paths: SubPath[]; readonly viewBox: ViewBox; readonly evaluator: Evaluator } {
+	const written = attributes.get("svg:viewBox") ?? "0 0 21600 21600"
+	const logWidth = width * HMM_PER_PT
+	const logHeight = height * HMM_PER_PT
+	const viewBox = viewBoxOf(written, logWidth, logHeight)
+	const evaluator = new Evaluator({
+		...viewBox,
+		logWidth,
+		logHeight,
+		modifiers: numbersOf(attributes.get("draw:modifiers")).map(item => item || 0),
+		equations
+	})
+	const [, , writtenWidth, writtenHeight] = numbersOf(written)
+	const scales: Scale[] = []
+
+	if (writtenWidth === 0 && writtenHeight === 0) {
+		const sizes = numbersOf(attributes.get("drawooo:sub-view-size"))
+		const scale = (extent: number, size: number | undefined): number => (size !== undefined && size > 0 ? extent / size : 1)
+
+		for (let k = 0; k < sizes.length; k += 2) scales.push({ x: scale(viewBox.width, sizes[k]), y: scale(viewBox.height, sizes[k + 1]) })
+	}
+
+	const path = attributes.get("draw:enhanced-path")
+	const extended = attributes.get("drawooo:enhanced-path")
+
+	if (extended !== undefined) {
+		try {
+			return { paths: enhancedPath(extended, evaluator, scales), viewBox, evaluator }
+		} catch (error) {
+			if (path === undefined || !(error instanceof GeometryError)) throw error
+		}
+	}
+
+	return { paths: enhancedPath(path ?? "", evaluator, scales), viewBox, evaluator }
 }
 
 // svg:d path data (SVG 1.1 §8.3), absolute or relative, arcs included.
@@ -763,6 +917,28 @@ export function svgPath(data: string): SubPath[] {
 	}
 
 	return builder.paths
+}
+
+// A draw:path's outline (its svg:d), filled only when every figure ends in a close: LibreOffice leaves a path holding
+// an open one unfilled, that figure's ends meeting or not.
+export function drawingPath(data: string): SubPath[] {
+	const paths = svgPath(data)
+
+	if (paths.some(path => hasOpenFigure(path.segments))) for (const path of paths) path.fill = false
+
+	return paths
+}
+
+function hasOpenFigure(segments: readonly Segment[]): boolean {
+	let open = false
+
+	for (const { kind } of segments) {
+		if (kind === "M" && open) return true
+
+		open = kind === "L" || kind === "C"
+	}
+
+	return open
 }
 
 // SVG 1.1 Appendix F.6.5: endpoint to centre parameterization. A rotated ellipse is drawn unrotated (rare in ODF).

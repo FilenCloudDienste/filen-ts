@@ -22,6 +22,8 @@ import { odfCustomCommands } from "../../odf/presetShapes"
 import { bulletSize, jumpIndex, paragraphNumbers } from "./emit/text"
 import { IDENTITY, canonicalBox, compose, groupAffine, lineEnds, placed, type Affine } from "./emit/shape"
 import { connectorRoute, isStraightConnector } from "./emit/connector"
+import { hasOpenFigure } from "./emit/ink"
+import { equationCharacters } from "../../presentation/math"
 import { isRefused } from "../../presentation/refusal"
 
 // What a written page means, compared with what the session holds (proof gate 2 for ODP: the touched pages of the
@@ -179,6 +181,9 @@ function runsOf(runs: readonly Run[]): unknown[] {
 			out.push({ kind: "fld", type: run.type, ...(computed ? {} : { text: run.text }), rPr: landing(run.rPr) })
 		} else if (run.kind === "br") {
 			out.push({ kind: "br" })
+		} else if (run.kind === "math") {
+			// Its MathML may read back set out differently (an equation array as a matrix).
+			out.push({ kind: "opaque", text: equationCharacters(run.text) })
 		} else {
 			out.push({ kind: "opaque", text: run.text })
 		}
@@ -354,7 +359,7 @@ function shapeDiffers(expected: ShapeNode, read: ShapeNode, m: Affine, readM: Af
 		}
 		if (
 			group === "geometry"
-				? !sameGeometry(want as Geometry, read.props?.geometry)
+				? !sameGeometry(want as Geometry, read.props?.geometry, expected.ink === true)
 				: !same(want, inherited(group, want, read.props?.[group]))
 		)
 			return group
@@ -416,8 +421,9 @@ function inherited(group: string, want: unknown, got: unknown): unknown {
 }
 
 // An outline compared as ODF draws it: a custom one's paths are evaluated for the shape's box (its formulas may use
-// the box's size), so their commands compare, not their coordinates.
-function sameGeometry(want: Geometry, got: Geometry | undefined): boolean {
+// the box's size), so their commands compare, not their coordinates. An open stroke of kept ink (`ink`) holds its path
+// filled, which its draw:path never reads back as: not compared.
+function sameGeometry(want: Geometry, got: Geometry | undefined, ink: boolean): boolean {
 	if (got === undefined) return false
 	if (want.kind !== "custom" || got.kind !== "custom") return same(want, got)
 	if (want.paths.length !== got.paths.length) return false
@@ -429,7 +435,7 @@ function sameGeometry(want: Geometry, got: Geometry | undefined): boolean {
 
 		return (
 			other !== undefined &&
-			written.filled === (other.fill !== "none") &&
+			(written.filled === (other.fill !== "none") || (ink && hasOpenFigure(path))) &&
 			path.stroke === other.stroke &&
 			same(written.commands, Array.from(other.commands))
 		)

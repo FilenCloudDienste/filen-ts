@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { customGeometry, enhancedPath, Evaluator, GeometryError, parseFormula, svgPath } from "../core/odt/geometry"
+import { customGeometry, enhancedPath, Evaluator, GeometryError, parseFormula, svgPath, type SubPath } from "../core/odt/geometry"
 import { transformMatrix } from "../core/odf/transform"
 import { xfrmOf } from "../core/odp/read/shapes"
 import { documentXml, partText, translated } from "./odtFixtures"
@@ -168,6 +168,58 @@ describe("enhanced geometry", () => {
 		const [quadrant] = enhancedPath("M 0 0 X 10 10 Y 20 0", evaluator({}))
 
 		expect(quadrant?.segments.map(segment => segment.kind)).toEqual(["M", "C", "C"])
+	})
+
+	// Where a path's pen goes: its moves, lines and curve ends, rounded.
+	const pen = (path: SubPath | undefined): string[] =>
+		(path?.segments ?? []).map(segment =>
+			segment.kind === "Z" ? "Z" : `${segment.kind} ${String(Math.round(segment.x))} ${String(Math.round(segment.y))}`
+		)
+
+	// As LibreOffice draws them: 0 at the right, 90 at the bottom.
+	it.each([
+		["U 50 50 50 50 0 90 N", ["M 100 50", "C 50 100"]],
+		["U 50 50 50 50 180 360 N", ["M 0 50", "C 50 0", "C 100 50"]],
+		["M 50 50 T 50 50 50 50 90 0 Z N", ["M 50 50", "L 50 100", "C 0 50", "C 50 0", "C 100 50", "Z"]]
+	])("sweeps the angles of T and U clockwise on screen: %s", (path, expected) => {
+		expect(pen(enhancedPath(path, evaluator({}))[0])).toEqual(expected)
+	})
+
+	it("ends an arc of unequal radii where the ray at its angle meets the ellipse", () => {
+		const last = enhancedPath("U 0 0 50 20 0 45 N", evaluator({}))[0]?.segments.at(-1)
+
+		if (last?.kind !== "C") throw new Error("no curve")
+
+		expect(last.x).toBeCloseTo(last.y, 6)
+		expect((last.x / 50) ** 2 + (last.y / 20) ** 2).toBeCloseTo(1, 6)
+	})
+
+	// Angles so large that a turn added to them rounds away.
+	it.each(["U 50 50 50 50 0 -4.903455603126624e+48 N", "U 50 50 50 50 9e30 0 N", "M 0 50 G 50 50 9e30 -90 N"])(
+		"ends for angles no arc has: %s",
+		path => {
+			expect(enhancedPath(path, evaluator({}))[0]?.segments.length).toBeLessThan(8)
+		}
+	)
+
+	it("draws G's arc from the current point, its angles DrawingML's", () => {
+		expect(pen(enhancedPath("M 0 45 G 90 45 180 180 L 180 90 N", evaluator({}))[0])).toEqual([
+			"M 0 45",
+			"C 90 0",
+			"C 180 45",
+			"L 180 90"
+		])
+		expect(pen(enhancedPath("M 0 45 G 90 45 180 -90 N", evaluator({}))[0])).toEqual(["M 0 45", "C 90 90"])
+	})
+
+	it("evaluates a long chain of formulas, and refuses one without end", () => {
+		const chain = (links: number): Record<string, string> => ({
+			f0: "width",
+			...Object.fromEntries(Array.from({ length: links }, (_, k) => [`f${String(k + 1)}`, `?f${String(k)} +1-0`]))
+		})
+
+		expect(evaluator(chain(70)).value("?f70")).toBe(170)
+		expect(() => evaluator(chain(5000)).value("?f5000")).toThrow(GeometryError)
 	})
 
 	it("reads SVG path data, relative commands and arcs included", () => {
@@ -345,5 +397,182 @@ describe("a frame or shape's draw:fill", () => {
 		expect(xml).toContain('<a:srgbClr val="445566"/>')
 		expect(xml).toContain('<a:gs pos="0"><a:srgbClr val="FF0000"><a:alpha val="50000"/></a:srgbClr></a:gs>')
 		expect(xml).not.toContain("NaN")
+	})
+})
+
+// A custom shape 5 x 2.5 cm with an enhanced geometry as LibreOffice writes it for a DrawingML freeform.
+function freeform(attributes: string, content = ""): string {
+	return `<text:p><draw:custom-shape text:anchor-type="paragraph" svg:width="5cm" svg:height="2.5cm">${content}<draw:enhanced-geometry xmlns:drawooo="http://openoffice.org/2010/draw" draw:type="ooxml-non-primitive" ${attributes}/></draw:custom-shape></text:p>`
+}
+
+// The points of each a:path as shares of its box.
+function shares(xml: string): [number, number][][] {
+	return [...xml.matchAll(/<a:path w="(\d+)" h="(\d+)"[^>]*>(.*?)<\/a:path>/gu)].map(([, w, h, commands]) =>
+		[...(commands ?? "").matchAll(/<a:pt x="(-?\d+)" y="(-?\d+)"\/>/gu)].map(([, x, y]) => [
+			Math.round((Number(x) / Number(w)) * 100) / 100,
+			Math.round((Number(y) / Number(h)) * 100) / 100
+		])
+	)
+}
+
+describe("a freeform in an empty view box", () => {
+	it("scales each sub-path from its own drawooo:sub-view-size, an unsized one from the shape's 1/100 mm", async () => {
+		const one = await documentXml({
+			body: freeform(
+				'svg:viewBox="0 0 0 0" drawooo:sub-view-size="1800000 900000" draw:enhanced-path="M 0 450000 C 0 0 1800000 0 1800000 450000 L 900000 900000 Z N"'
+			)
+		})
+
+		expect(shares(one)).toEqual([
+			[
+				[0, 0.5],
+				[0, 0],
+				[1, 0],
+				[1, 0.5],
+				[0.5, 1]
+			]
+		])
+
+		const several = await documentXml({
+			body: freeform(
+				'svg:viewBox="0 0 0 0" drawooo:sub-view-size="1000 1000 7 7 100 100 0 0" draw:enhanced-path="M 0 0 L 1000 1000 N N M 0 0 L 100 100 N M 0 0 L 5000 2500 N M 0 0 L 2500 2500 N"'
+			)
+		})
+
+		expect(shares(several).map(points => points[1])).toEqual([
+			[1, 1],
+			[1, 1],
+			[1, 1],
+			[0.5, 1]
+		])
+	})
+
+	it("draws the arc only drawooo:enhanced-path holds, and draw:enhanced-path where that one does not read", async () => {
+		const paths = (extended: string): string =>
+			`svg:viewBox="0 0 0 0" drawooo:sub-view-size="1800000 900000" draw:enhanced-path="M 0 0 L 1800000 900000 N" drawooo:enhanced-path="${extended}"`
+
+		expect(shares(await documentXml({ body: freeform(paths("M 0 450000 G 900000 450000 180 180 N")) }))[0]).toHaveLength(7)
+		expect(shares(await documentXml({ body: freeform(paths("M 0 450000 L 5 ?")) }))).toEqual([
+			[
+				[0, 0],
+				[1, 1]
+			]
+		])
+	})
+})
+
+describe("a shape whose outline does not evaluate", () => {
+	const rect = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+
+	it("keeps its box and its text", async () => {
+		const translation = await translated({
+			body: freeform(
+				'svg:viewBox="0 0 100 100" draw:mirror-horizontal="true" draw:enhanced-path="M 0 ?f0 L 1 1 N"',
+				"<text:p>kept</text:p>"
+			).replace(
+				/<draw:enhanced-geometry([^>]*)\/>/u,
+				'<draw:enhanced-geometry$1><draw:equation draw:name="f0" draw:formula="-sin(90*(pi/180)*5000+5000"/></draw:enhanced-geometry>'
+			)
+		})
+		const xml = partText(translation, "word/document.xml")
+
+		expect(xml).toContain("kept")
+		expect(xml).toContain(rect)
+		expect(xml).toContain('<a:xfrm flipH="1">')
+		expect(translation.origins[0]?.lossy).toContain("shapeApproximated")
+	})
+
+	it("is its box for path data that ends early too", async () => {
+		expect(
+			await documentXml({
+				body: '<text:p><draw:path text:anchor-type="paragraph" svg:width="4cm" svg:height="2cm" svg:viewBox="0 0 10 10" svg:d="M0 0L5"/></text:p>'
+			})
+		).toContain(rect)
+	})
+})
+
+describe("a shape's or picture's outline", () => {
+	const style = (properties: string): string =>
+		`<style:style style:name="g" style:family="graphic" style:parent-style-name="P"><style:graphic-properties ${properties}/></style:style>`
+	const DEFAULT =
+		'<style:default-style style:family="graphic"><style:graphic-properties svg:stroke-color="#3465a4"/></style:default-style>'
+	const place = 'draw:style-name="g" text:anchor-type="paragraph"'
+	const line = `<text:p><draw:line ${place} svg:x1="0cm" svg:y1="0cm" svg:x2="4cm" svg:y2="1cm"/></text:p>`
+	const picture = `<text:p><draw:frame ${place} svg:width="4cm" svg:height="2cm"><draw:image xlink:href="Pictures/a.png"/></draw:frame></text:p>`
+	const textBox = `<text:p><draw:frame ${place} svg:width="4cm" svg:height="2cm"><draw:text-box><text:p>box</text:p></draw:text-box></draw:frame></text:p>`
+	const outline = async (body: string, properties: string, styles = DEFAULT): Promise<string | undefined> =>
+		/<a:ln\b.*?<\/a:ln>/u.exec(
+			await documentXml({ styles, automatic: style(properties), body, extra: [{ name: "Pictures/a.png", data: png(4, 2) }] })
+		)?.[0]
+	const NONE = "<a:ln><a:noFill/></a:ln>"
+	const ln = (w: number, hex: string): string => `<a:ln w="${String(w)}"><a:solidFill><a:srgbClr val="${hex}"/></a:solidFill></a:ln>`
+
+	it("draws a shape's line where its style leaves draw:stroke out, and no picture's", async () => {
+		expect(await outline(line, 'draw:fill="none"')).toBe(ln(3175, "3465A4"))
+		expect(await outline(line, 'draw:stroke="none"')).toBe(NONE)
+		expect(await outline(picture, 'draw:fill="none"')).toBeUndefined()
+	})
+
+	it("wraps text around a stroke its style leaves out", async () => {
+		expect(await documentXml({ automatic: style('svg:stroke-width="2pt"'), body: line })).toContain('distT="12700"')
+	})
+
+	it("draws a picture's border", async () => {
+		const red = 'fo:border="2pt solid #ff0000"'
+		const blue =
+			'<style:default-style style:family="graphic"><style:graphic-properties draw:stroke="solid" svg:stroke-color="#0000ff" svg:stroke-width="1pt"/></style:default-style>'
+		const bordered = `<style:style style:name="P" style:family="graphic"><style:graphic-properties ${red}/></style:style>`
+
+		expect(await outline(picture, red)).toBe(ln(25_400, "FF0000"))
+		expect(await outline(picture, `${red} draw:stroke="none"`)).toBe(ln(25_400, "FF0000"))
+		expect(await outline(picture, 'draw:stroke="none"', bordered)).toBe(ln(25_400, "FF0000"))
+		// An inherited stroke is not the picture's own, its border is.
+		expect(await outline(picture, red, blue)).toBe(ln(25_400, "FF0000"))
+		expect(await outline(picture, 'fo:border="0.01042in none"', blue)).toBe(NONE)
+		// A stroke alone, as pictures were written before.
+		expect(await outline(picture, 'draw:stroke="solid" svg:stroke-color="#00ff00" svg:stroke-width="1pt"')).toBe(ln(12_700, "00FF00"))
+		expect(await outline(picture, 'draw:stroke="solid" svg:stroke-color="#00ff00" svg:stroke-width="1pt"', bordered)).toBe(
+			ln(12_700, "00FF00")
+		)
+	})
+
+	it.each(["0.01042in none", "1pt hidden #000000", "0pt solid #000000"])("draws no border of %s", async border => {
+		expect(await outline(textBox, `fo:border="${border}"`)).toBe(NONE)
+		expect(await outline(picture, `fo:border="${border}"`)).toBe(NONE)
+	})
+
+	it.each([
+		['fo:border-bottom="2pt solid #ff0000"', true],
+		['fo:border="1pt solid #ff0000" fo:border-left="none"', true],
+		['fo:border="3pt double #ff0000"', true],
+		['fo:border="2pt solid #ff0000"', false],
+		['fo:border="0.01042in none"', false]
+	])("flags a border it cannot draw as it is: %s", async (graphic, flagged) => {
+		for (const drawing of [picture, textBox]) {
+			const translation = await translated({
+				styles: DEFAULT,
+				automatic: style(graphic),
+				body: drawing,
+				extra: [{ name: "Pictures/a.png", data: png(4, 2) }]
+			})
+
+			expect(translation.origins[0]?.lossy.includes("shapeApproximated")).toBe(flagged)
+		}
+	})
+})
+
+describe("a draw:path", () => {
+	it.each([
+		["an open figure", "M0 0c1000 3000 2000 3000 3000 0", false],
+		["ends that meet without a close", "M0 0L3000 0L3000 3000L0 0", false],
+		["one open figure of two", "M0 0L3000 0L3000 3000ZM0 0L10 10", false],
+		["closed figures", "M0 0L3000 0L3000 3000ZM0 0L10 0L10 10Z", true]
+	])("is filled only when every figure closes: %s", async (_, d, filled) => {
+		const xml = await documentXml({
+			body: `<text:p><draw:path text:anchor-type="paragraph" svg:width="3cm" svg:height="3cm" svg:viewBox="0 0 3000 3000" svg:d="${d}"/></text:p>`
+		})
+
+		expect(xml).toContain("<a:path ")
+		expect(!xml.includes('fill="none"')).toBe(filled)
 	})
 })

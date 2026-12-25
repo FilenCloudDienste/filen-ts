@@ -129,6 +129,59 @@ describe("ODP reader shape geometry", () => {
 		expect(radius(...(vertices[1] ?? [0, 0])) / radius(...(vertices[0] ?? [0, 0]))).toBeCloseTo(0.5, 6)
 	})
 
+	it("scales a freeform in an empty view box from each sub-path's drawooo:sub-view-size, its text area from the shape's own size", async () => {
+		const [shape] = await shapesOf(
+			'<draw:custom-shape svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry xmlns:drawooo="http://openoffice.org/2010/draw" draw:type="ooxml-non-primitive" ' +
+				'svg:viewBox="0 0 0 0" drawooo:sub-view-size="1800000 900000 100 100" draw:text-areas="0 0 ?f0 ?f1" ' +
+				'draw:enhanced-path="M 0 0 L 1800000 900000 N M 0 0 L 100 100 N" drawooo:enhanced-path="M 0 450000 G 900000 450000 180 180 N M 0 0 L 100 100 N">' +
+				'<draw:equation draw:name="f0" draw:formula="logwidth"/><draw:equation draw:name="f1" draw:formula="logheight"/></draw:enhanced-geometry></draw:custom-shape>'
+		)
+		const geometry = shape?.props?.geometry
+
+		if (geometry?.kind !== "custom") throw new Error("no outline")
+
+		const [arc, line] = geometry.paths
+		const ends = points(arc).map(([x, y]) => [Math.round(x) + 0, Math.round(y) + 0])
+
+		expect([ends[0], ends[3], ends[6]]).toEqual([
+			[0, 25_000],
+			[50_000, 0],
+			[100_000, 25_000]
+		])
+		expect(points(line)[1]?.map(Math.round)).toEqual([100_000, 50_000])
+		expect(geometry.textRect).toEqual({ l: "0", t: "0", r: String(4 * EMU_PER_CM), b: String(2 * EMU_PER_CM) })
+	})
+
+	it("counts in 21600 units where a custom shape names no view box", async () => {
+		const [shape] = await shapesOf(
+			'<draw:custom-shape svg:width="4cm" svg:height="2cm"><draw:enhanced-geometry draw:enhanced-path="M 0 0 L 21600 10800 N"/></draw:custom-shape>'
+		)
+		const geometry = shape?.props?.geometry
+
+		expect(geometry?.kind === "custom" ? points(geometry.paths[0])[1] : undefined).toEqual([100_000, 50_000])
+	})
+
+	it("fills a draw:path only when every figure of it closes", async () => {
+		const path = (d: string): string => `<draw:path svg:width="3cm" svg:height="3cm" svg:viewBox="0 0 3000 3000" svg:d="${d}"/>`
+		const shapes = await shapesOf(
+			[
+				"M0 0c1000 3000 2000 3000 3000 0",
+				"M0 0L3000 0L3000 3000L0 0",
+				"M0 0L3000 0L3000 3000ZM0 0L10 10",
+				"M0 0L3000 0L3000 3000ZM0 0L10 0L10 10Z"
+			]
+				.map(path)
+				.join("")
+		)
+
+		expect(shapes.map(shape => (shape.props?.geometry?.kind === "custom" ? shape.props.geometry.paths[0]?.fill : undefined))).toEqual([
+			"none",
+			"none",
+			"none",
+			"norm"
+		])
+	})
+
 	it("jumps to a page whose name the href percent-encodes, from a listener and from a draw:a", async () => {
 		const rect = '<draw:rect svg:width="1cm" svg:height="1cm"/>'
 		const listener = (href: string): string =>

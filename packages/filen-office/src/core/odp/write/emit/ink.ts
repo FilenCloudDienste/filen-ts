@@ -20,9 +20,9 @@ import { isRefused } from "../../../presentation/refusal"
 // among them, written whole as a draw:path whose svg:d runs through the outline's points in a view box of the
 // shape's own extent (EMU), placed where its groups' mapping puts it (a draw:g has no box of its own), with an
 // automatic graphic style for its fill and line (§20.137 draw:fill, §20.164 draw:stroke, svg:stroke-*).
-// What the reader would read back otherwise (it reads svg:d as one filled, stroked path of moves, lines, cubics and
-// closes) is refused with its reason, never written as something else. A freeform the source holds is the shape
-// family's, which patches its element.
+// What the reader would read back otherwise (it reads svg:d as one stroked path of moves, lines, cubics and closes,
+// filled when every figure closes) is refused with its reason, never written as something else. A freeform the source
+// holds is the shape family's, which patches its element.
 
 // The groups `id` sits in, outermost first; undefined when the tree does not hold it.
 function ancestry(shapes: readonly ShapeNode[], id: number, into: ShapeNode[]): ShapeNode[] | undefined {
@@ -40,6 +40,19 @@ function ancestry(shapes: readonly ShapeNode[], id: number, into: ShapeNode[]): 
 	}
 
 	return undefined
+}
+
+// Whether a path holds a figure without a close.
+export function hasOpenFigure(path: CustomPath): boolean {
+	let open = false
+
+	for (const command of path.commands) {
+		if (command === PATH_MOVE && open) return true
+
+		open = command !== PATH_MOVE && command !== PATH_CLOSE
+	}
+
+	return open
 }
 
 function mappingOf(shapes: readonly ShapeNode[], shape: ShapeNode): Affine | Refused {
@@ -140,11 +153,13 @@ function pathElement(
 	if (shape.text?.paragraphs.some(paragraph => paragraph.runs.length > 0) === true)
 		return refused("unsupported", "text in a new freeform")
 
-	// svg:d is read back as one path (every move continues it), filled and stroked.
+	// svg:d is read back as one path (every move continues it), stroked, and filled unless a figure of it is open: an
+	// open stroke's path is written alike whether it fills or not.
 	const path = geometry.paths[0]
 
 	if (path === undefined || geometry.paths.length > 1) return refused("unsupported", "a freeform of other than one path")
-	if (path.fill !== "norm" || !path.stroke) return refused("unsupported", "a freeform path ODF reads back filled and stroked")
+	if (!path.stroke || (path.fill !== "norm" && !(path.fill === "none" && hasOpenFigure(path))))
+		return refused("unsupported", "a freeform path ODF reads back filled and stroked")
 
 	const m = mappingOf(slideShapes, shape)
 

@@ -7,9 +7,10 @@ import type { PartsApi, PptxEmitContext } from "../core/pptx/write/types"
 import { applyOp, opTouches, type ApplyContext } from "../core/presentation/edit/apply"
 import type { InkOp, InkStroke } from "../core/presentation/edit/ops"
 import { nextShapeId } from "../core/presentation/ids"
-import { PATH_LINE, PATH_MOVE, slideRef, type Deck, type ShapeNode, type SlideNode } from "../core/presentation/model"
+import { PATH_CLOSE, PATH_LINE, PATH_MOVE, slideRef, type Deck, type ShapeNode, type SlideNode } from "../core/presentation/model"
 import { CORPUS_DIR } from "./corpusDir"
 import { fixtureDeck, FIXTURE_FIRST_SLIDE } from "./fixtures/presentation/deck"
+import { odpBytes, page } from "./odpFixtures"
 import { odpParts } from "../dom/presentation/engine/open/odp"
 import { pptxParts } from "../dom/presentation/engine/open/pptx"
 import { driveSession } from "./odpWriteDrive"
@@ -358,13 +359,85 @@ describe("writing kept ink", () => {
 				props: { ...pen.props, geometry: { ...geometry, paths: [{ ...geometry.paths[0]!, commands: new Uint8Array([0, 4, 1]) }] } }
 			},
 			{ ...pen, props: { ...pen.props, geometry: { ...geometry, paths: [geometry.paths[0]!, geometry.paths[0]!] } } },
-			{ ...pen, props: { ...pen.props, geometry: { ...geometry, paths: [{ ...geometry.paths[0]!, fill: "none" }] } } },
+			// A closed outline reads back filled.
+			{
+				...pen,
+				props: {
+					...pen.props,
+					geometry: {
+						...geometry,
+						paths: [
+							{ ...geometry.paths[0]!, commands: new Uint8Array([PATH_MOVE, PATH_LINE, PATH_LINE, PATH_CLOSE]), fill: "none" }
+						]
+					}
+				}
+			},
 			{ ...pen, props: { ...pen.props, ln: { w: 100, fill: { kind: "solid", color: { kind: "scheme", slot: "accent1" } } } } },
 			{ ...pen, xfrm: { ...pen.xfrm!, flipH: true } }
 		]
 
 		for (const shape of variants)
 			expect(emitOdp("ink", { slide: slideOf(deck), shape, touch }, odpContext(deck, []))).toMatchObject({ kind: "refused" })
+	})
+})
+
+describe("saving kept ink in an ODP", () => {
+	const STROKES = [stroke([1_000_000, 1_000_000, 2_000_000, 1_500_000, 3_000_000, 1_200_000]), stroke([2_500_000, 2_500_000], true)]
+
+	it("writes each stroke as a draw:path, reads it back unfilled, and edits and saves it again", { timeout: 60_000 }, async () => {
+		const h = await driveSession(odpBytes({ body: page('<draw:rect svg:width="1cm" svg:height="1cm"/>') }), "odp")
+		const ref = h.session.deck.slides[0]!
+		const ink = async (): Promise<ShapeNode> => {
+			const group = groupNamed((await odpParts(h.session.deck)?.slide(ref))?.shapes ?? [], "Ink annotations")
+
+			if (group === undefined) throw new Error("no ink")
+
+			return group
+		}
+
+		await odpParts(h.session.deck)?.slide(ref)
+		expect(await h.command(inkOp(STROKES, ref))).toMatchObject({ ok: true })
+
+		const saved = await h.save()
+
+		expect(saved.result.kind).toBe("written")
+		expect(text((await entriesOf(saved.bytes!)).get("content.xml")).match(/<draw:path /gu)).toHaveLength(2)
+
+		const back = await driveSession(saved.bytes!, "odp")
+		const read = groupNamed((await odpParts(back.session.deck)?.slide(back.session.deck.slides[0]!))?.shapes ?? [], "Ink annotations")
+
+		expect(
+			read?.children?.map(child => (child.props?.geometry?.kind === "custom" ? child.props.geometry.paths[0]?.fill : undefined))
+		).toEqual(["none", "none"])
+		expect((await h.save()).result.kind).toBe("unchanged")
+
+		// The strokes the session still holds as it made them, beside an edit of one and of another shape.
+		const pen = (await ink()).children?.[0]
+
+		expect(
+			await h.command({ family: "shape", kind: "setAlt", target: { slide: ref, id: pen!.id }, alt: { descr: "Edited" } })
+		).toMatchObject({ ok: true })
+		expect((await h.save()).result.kind).toBe("written")
+	})
+
+	it("saves a stroke given a fill", { timeout: 60_000 }, async () => {
+		const h = await driveSession(odpBytes({ body: page('<draw:rect svg:width="1cm" svg:height="1cm"/>') }), "odp")
+		const ref = h.session.deck.slides[0]!
+		const slide = await odpParts(h.session.deck)?.slide(ref)
+
+		expect(await h.command(inkOp(STROKES, ref))).toMatchObject({ ok: true })
+
+		const pen = groupNamed(slide?.shapes ?? [], "Ink annotations")?.children?.[0]
+
+		expect(
+			await h.command({
+				family: "shape",
+				kind: "setProps",
+				target: { slide: ref, id: pen!.id },
+				props: { fill: { kind: "solid", color: { kind: "srgb", rgb: "00FF00" } } }
+			})
+		).toMatchObject({ ok: true })
+		expect((await h.save()).result.kind).toBe("written")
 	})
 })
 

@@ -9,7 +9,17 @@ import {
 	type OdfProperties,
 	type StyleScope
 } from "../../odf/index"
-import { Evaluator, GeometryError, enhancedPath, pointsPath, svgPath, type SubPath } from "../../odt/geometry"
+import {
+	GeometryError,
+	drawingPath,
+	enhancedOutline,
+	pointsPath,
+	svgPath,
+	viewBoxOf,
+	type Evaluator,
+	type SubPath,
+	type ViewBox
+} from "../../odt/geometry"
 import type { PictureAdjust } from "../../presentation/edit/ops"
 import { tooDeep, tooLarge } from "../../presentation/refusal"
 import {
@@ -152,27 +162,8 @@ function boxOf(attributes: ReadonlyMap<string, string>): Box {
 	}
 }
 
-function viewBoxOf(
-	value: string | undefined,
-	fallback: { readonly w: number; readonly h: number }
-): { left: number; top: number; width: number; height: number } {
-	const numbers = (value ?? "")
-		.trim()
-		.split(/[\s,]+/u)
-		.map(Number)
-
-	if (numbers.length === 4 && numbers.every(Number.isFinite) && (numbers[2] ?? 0) > 0 && (numbers[3] ?? 0) > 0)
-		return { left: numbers[0] ?? 0, top: numbers[1] ?? 0, width: numbers[2] ?? 1, height: numbers[3] ?? 1 }
-
-	return { left: 0, top: 0, width: Math.max(fallback.w, 1e-6), height: Math.max(fallback.h, 1e-6) }
-}
-
 // Evaluated sub-paths in a view box as the model's custom paths (integer path spaces of at most 100,000).
-function customPaths(
-	context: OdpContext,
-	paths: readonly SubPath[],
-	viewBox: { left: number; top: number; width: number; height: number }
-): CustomPath[] {
+function customPaths(context: OdpContext, paths: readonly SubPath[], viewBox: ViewBox): CustomPath[] {
 	const scale = 100_000 / Math.max(viewBox.width, viewBox.height, 1e-9)
 	const w = Math.max(1, Math.round(viewBox.width * scale))
 	const h = Math.max(1, Math.round(viewBox.height * scale))
@@ -228,13 +219,6 @@ function customPaths(
 	}
 
 	return out
-}
-
-interface ViewBox {
-	left: number
-	top: number
-	width: number
-	height: number
 }
 
 // The bounds of sub-paths' points (control points too) united with a rectangle.
@@ -1159,7 +1143,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 				const geometryAttributes = fragment.attributes(enhanced)
 				const mirrorX = geometryAttributes.get("draw:mirror-horizontal") === "true"
 				const mirrorY = geometryAttributes.get("draw:mirror-vertical") === "true"
-				const path = geometryAttributes.get("draw:enhanced-path")
+				const path = geometryAttributes.get("draw:enhanced-path") ?? geometryAttributes.get("drawooo:enhanced-path")
 				const type = geometryAttributes.get("draw:type") ?? ""
 				const modifiers = (geometryAttributes.get("draw:modifiers") ?? "")
 					.trim()
@@ -1178,10 +1162,6 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 					break
 				}
 
-				// An absent view box is 0 0 21600 21600 (§19.570); LibreOffice writes "0 0 0 0" for shapes whose formulas
-				// work in the shape's own logical size (1/100 mm), as its ooxml-* shapes do.
-				const written = geometryAttributes.get("svg:viewBox")
-				const viewBox = viewBoxOf(written ?? "0 0 21600 21600", { w: box.w * (2540 / 72), h: box.h * (2540 / 72) })
 				const equations = new Map<string, string>()
 
 				for (let child = document.firstChildElement(enhanced); child >= 0; child = document.nextSiblingElement(child)) {
@@ -1194,17 +1174,7 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 					if (equationName !== undefined && formula !== undefined) equations.set(equationName, formula)
 				}
 
-				const evaluator = new Evaluator({
-					left: viewBox.left,
-					top: viewBox.top,
-					width: viewBox.width,
-					height: viewBox.height,
-					logWidth: box.w * (2540 / 72),
-					logHeight: box.h * (2540 / 72),
-					modifiers,
-					equations
-				})
-				const paths = enhancedPath(path, evaluator)
+				const { paths, viewBox, evaluator } = enhancedOutline(geometryAttributes, equations, box.w, box.h)
 				const textRect = textAreaOf(geometryAttributes.get("draw:text-areas"), evaluator, viewBox, box)
 
 				// The outline as drawn unmirrored, its mirrors the box's flips (as a DrawingML shape holds them), so a flip
@@ -1294,13 +1264,11 @@ function readShape(context: OdpContext, scope: ShapeScope, node: number, depth: 
 			case "draw:polyline":
 			case "draw:polygon":
 			case "draw:path": {
-				const viewBox = viewBoxOf(attributes.get("svg:viewBox"), box)
+				const viewBox = viewBoxOf(attributes.get("svg:viewBox"), box.w, box.h)
 				const paths =
 					name === "draw:path"
-						? svgPath(attributes.get("svg:d") ?? "")
+						? drawingPath(attributes.get("svg:d") ?? "")
 						: pointsPath(attributes.get("draw:points") ?? "", name === "draw:polygon")
-
-				if (name === "draw:polyline") for (const path of paths) path.fill = false
 
 				geometry = { kind: "custom", guides: [], paths: customPaths(context, paths, viewBox) }
 				break
@@ -1376,7 +1344,7 @@ function clipOf(value: string | undefined): [number, number, number, number] | u
 function textAreaOf(
 	areas: string | undefined,
 	evaluator: Evaluator,
-	viewBox: { left: number; top: number; width: number; height: number },
+	viewBox: ViewBox,
 	box: Box
 ): { l: string; t: string; r: string; b: string } | undefined {
 	if (areas === undefined) return undefined
