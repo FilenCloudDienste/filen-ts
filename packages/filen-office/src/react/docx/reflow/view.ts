@@ -712,6 +712,7 @@ class ShownStory {
 	}
 
 	redraw(): void {
+		this.counters.invalidate(-1)
 		this.decorations = this.decorate()
 		this.view.updateState(this.view.state)
 	}
@@ -1894,7 +1895,7 @@ export class ReflowView implements ReflowNodeHost {
 
 		if (comments.length > 0) {
 			rules.push(
-				`${comments.map(comment => `${any} .fo-docx-reflow-comment${comment}`).join(",\n")} {\n\tbackground: none;\n\tcursor: auto;\n}\n`,
+				`${comments.map(comment => `${any} .fo-docx-reflow-comment${comment}`).join(",\n")} {\n\t--fo-reflow-comment: transparent;\n\tcursor: auto;\n}\n`,
 				`${comments.map(comment => `${any} .fo-docx-reflow-comment-ref${comment}`).join(",\n")} {\n\tdisplay: none;\n}\n`
 			)
 		}

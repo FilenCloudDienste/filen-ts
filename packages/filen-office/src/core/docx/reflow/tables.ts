@@ -48,6 +48,8 @@ interface Slot {
 	// The columns it spans, 0 for a cell the view hides.
 	readonly span: number
 	readonly continued: boolean
+	// The view hides it: the cells beside, above and below it are drawn as if it were not there.
+	readonly hidden: boolean
 }
 
 // Per part, by item and revision view (item * VIEWS + view); for rows edits gave a table, per their list.
@@ -118,9 +120,9 @@ function metEdge(side: string, border: ResolvedBorder | undefined): string {
 	return border?.style === "nil" ? `border-${side}: hidden` : edge(side, border)
 }
 
-// The cell among `slots` over the same columns as `slot`.
+// The cell shown among `slots` over the same columns as `slot`.
 function aligned(slots: readonly Slot[] | undefined, slot: Slot): Slot | undefined {
-	return slots?.find(candidate => candidate.column === slot.column && candidate.span === slot.span)
+	return slots?.find(candidate => !candidate.hidden && candidate.column === slot.column && candidate.span === slot.span)
 }
 
 // The look of the table at `item` of `part` (`columns` grid columns) in revision view `view`, kept per part,
@@ -195,7 +197,8 @@ export function tableLook(
 					format,
 					column,
 					span: shows ? span : 0,
-					continued: format.props.vMerge === "continue"
+					continued: format.props.vMerge === "continue",
+					hidden: !shows
 				}
 
 				if (shows) column += span
@@ -230,6 +233,9 @@ export function tableLook(
 		const last = after === undefined
 		const next = after === undefined ? undefined : infos[after]
 		const previous = infos[previousShown[index] ?? -1]
+		const lastSlot = info.slots.findLastIndex(slot => !slot.hidden)
+		// The cell shown before each.
+		let beside: Slot | undefined
 
 		return info.slots.map((slot, k) => {
 			const props = slot.format.props
@@ -258,8 +264,10 @@ export function tableLook(
 				)
 			else out.push(metEdge("bottom", bottomEdge(borders, tableBorders, false, undefined)))
 
-			out.push(edge("inline-start", startEdge(borders, tableBorders, info.slots[k - 1]?.format.props.borders, k === 0)))
-			out.push(edge("inline-end", k === info.slots.length - 1 ? endEdge(borders, tableBorders) : undefined))
+			out.push(edge("inline-start", startEdge(borders, tableBorders, beside?.format.props.borders, beside === undefined)))
+			out.push(edge("inline-end", k === lastSlot ? endEdge(borders, tableBorders) : undefined))
+
+			if (!slot.hidden) beside = slot
 
 			const fill = shadingCss(cellFill(props.shading, tableShading))
 

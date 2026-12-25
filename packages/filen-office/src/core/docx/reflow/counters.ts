@@ -3,7 +3,7 @@ import { docxSchema, type DocxEditorSession } from "../edit/index"
 import { drawnPictureBullet, listMarkerText, markVanishes } from "../layout/content"
 import { numberText } from "../layout/fields"
 import { NoteNumbering, type NoteNumberingSnapshot } from "../layout/notes"
-import { revisionHidden } from "../model/kinds"
+import { RevisionView, revisionHidden } from "../model/kinds"
 import {
 	NumberingCounters,
 	sameCounts,
@@ -13,6 +13,7 @@ import {
 	type PictureBullet
 } from "../numbering/index"
 import type { PagedEditor } from "../paged/index"
+import { hiddenTypes } from "../paged/queries"
 import { symbolTable, symbolText } from "../../fonts/index"
 import type { NotePositionProps } from "../props/index"
 import { endsSection, finalSectionEnd, sectionEndOf, sectionProps } from "../stories/sections"
@@ -22,9 +23,11 @@ import { endsSection, finalSectionEnd, sectionEndOf, sectionProps } from "../sto
 // costs the blocks since the nearest checkpoint, and an edit counts again only what follows it.
 //
 // As layout counts them: a paragraph whose mark the revision view hides (or w:vanish hides) joins the next one,
-// and the joined paragraphs are one paragraph with the first one's marker (layout/content.ts build); a marker
-// whose run is hidden counts but is not shown; notes are numbered by their section's note properties,
-// restarting where those say (layout/notes.ts NoteNumbering).
+// through the edges of content controls but not past the end of a section, and the joined paragraphs are one
+// paragraph with the first one's marker (layout/content.ts build); a marker whose run is hidden counts but is not
+// shown; what a row or cell the revision view hides holds, and a note reference it (or w:vanish) hides, does not
+// count; notes are numbered by their section's note properties, restarting where those say (layout/notes.ts
+// NoteNumbering). Formatting marks show hidden text (w:vanish).
 
 const nodes = docxSchema.nodes
 // The counting state is kept every this many top-level blocks.
@@ -200,6 +203,8 @@ export class StoryCounters {
 		const counters = this.countersFor(session)
 		const notes = this.notes
 		const view = this.editor.view
+		const showHidden = this.editor.formattingMarks
+		const hiddenMarks = view === RevisionView.Markup ? [] : hiddenTypes(view)
 		const body = session.story.story.kind === "body"
 		let k = this.checkpoints.length - 1
 
@@ -220,14 +225,21 @@ export class StoryCounters {
 
 		const formats = session.formats
 		const resolver = session.context.resolver
-		// Counts a paragraph (unless it joins the one before, whose marker the joined ones share); true when its
-		// own mark is hidden (it joins the next).
+		// Whether the revision view hides a paragraph's mark, a row or a cell.
+		const hides = (node: Node): boolean => {
+			const revision = node.attrs["revision"]
+
+			return typeof revision === "number" && revisionHidden(revision, view)
+		}
+		// Whether a paragraph joins the next one: its mark is hidden, and it ends no section.
+		const joinsNext = (paragraph: Node, format: ReturnType<typeof formats.paragraph>): boolean =>
+			(hides(paragraph) || markVanishes(resolver.paragraphMark(format), showHidden)) &&
+			!(body && endsSection(session.story.part, paragraph))
+		// Counts a paragraph (unless it joins the one before, whose marker the joined ones share); true when it
+		// joins the next.
 		const visit = (paragraph: Node, pos: number, shown: boolean, joined: boolean): boolean => {
 			const direct = paragraph.attrs["numId"]
 			const format = formats.paragraph(paragraph)
-			const revision = paragraph.attrs["revision"]
-			const hidden =
-				revisionHidden(typeof revision === "number" ? revision : 0, view) || markVanishes(resolver.paragraphMark(format), false)
 
 			if (!joined && typeof direct === "number" && direct < 0) {
 				// A list a command made: counted with the definitions the pages lay out with (those a save writes).
@@ -256,7 +268,7 @@ export class StoryCounters {
 						counted !== undefined &&
 						(text.length > 0 || counted.suffix !== "nothing") &&
 						run !== undefined &&
-						!run.vanish
+						(!run.vanish || showHidden)
 					)
 						marker(pos + 1, text, paragraph, counted.suffix, counted.value, drawnPictureBullet(counted))
 				}
@@ -264,6 +276,8 @@ export class StoryCounters {
 
 			paragraph.forEach((child, at) => {
 				if (child.type !== nodes.note_ref || child.attrs["custom"] === true) return
+				if (hiddenMarks.some(type => type.isInSet(child.marks) !== undefined)) return
+				if (markVanishes(formats.resolvedRun(format, child.marks), showHidden)) return
 
 				const endnote = child.attrs["kind"] === "endnote"
 				const state = notes.snapshot()
@@ -274,21 +288,36 @@ export class StoryCounters {
 				if (shown) note(pos + 1 + at, numberText(value, endnote ? state.endnotes.format : state.footnotes.format))
 			})
 
-			return hidden
+			return joinsNext(paragraph, format)
 		}
-		// The blocks inside a block that hold anything counted, in order.
-		const walk = (parent: Node, pos: number, shown: boolean): void => {
-			let joined = false
+		// The blocks inside a block that hold anything counted, in order. Paragraphs join through the edges of content
+		// controls: `joins` tells whether the one before `parent` joins its first; true when its last one joins the next.
+		const walk = (parent: Node, pos: number, shown: boolean, joins = false): boolean => {
+			let joined = joins
 
 			parent.forEach((child, at) => {
 				if (child.isTextblock) {
 					joined = visit(child, pos + 1 + at, shown, joined)
+				} else if (child.type === nodes.sdt) {
+					joined = control(child, pos + 1 + at, shown, joined)
 				} else {
 					joined = false
 
-					if (!child.isLeaf && !continued(child) && this.counts(session, child)) walk(child, pos + 1 + at, shown)
+					if (!child.isLeaf && !continued(child) && !hides(child) && this.counts(session, child)) walk(child, pos + 1 + at, shown)
 				}
 			})
+
+			return joined
+		}
+		// A content control as `walk`: of one holding nothing counted, only the paragraph at its end is read.
+		const control = (node: Node, pos: number, shown: boolean, joins: boolean): boolean => {
+			if (this.counts(session, node)) return walk(node, pos, shown, joins)
+
+			let last: Node | null = node
+
+			while (last?.type === nodes.sdt) last = last.lastChild
+
+			return last?.isTextblock === true && joinsNext(last, formats.paragraph(last))
 		}
 		const state = (): RowState => ({ lists: counters?.snapshot(), notes: notes.snapshot() })
 		const restore = (to: RowState): void => {
@@ -356,7 +385,7 @@ export class StoryCounters {
 
 				rows.push(row)
 
-				if (!row.isLeaf && this.counts(session, row)) walk(row, at, asked(at, at + row.nodeSize))
+				if (!row.isLeaf && !hides(row) && this.counts(session, row)) walk(row, at, asked(at, at + row.nodeSize))
 
 				// A row changed: the numbers may differ from here on.
 				if (last?.rows[r] !== row) same = false
@@ -379,6 +408,8 @@ export class StoryCounters {
 
 			if (block.isTextblock) {
 				joined = visit(block, start, shown, joined)
+			} else if (block.type === nodes.sdt) {
+				joined = control(block, start, shown, joined)
 			} else {
 				joined = false
 

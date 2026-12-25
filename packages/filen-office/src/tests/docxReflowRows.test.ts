@@ -229,3 +229,74 @@ describe("a table whose rows' cells do not line up in Mobile view", () => {
 		])
 	})
 })
+
+describe("the outer borders of a table whose first or last cells the view hides, in Mobile view", () => {
+	const CHANGE = 'w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"'
+	const line = (name: string, size: number): string => `<w:${name} w:val="single" w:sz="${size}" w:color="FF0000"/>`
+	const BOX = line("top", 8) + line("left", 8) + line("bottom", 8) + line("right", 8)
+	const GRID = BOX + line("insideH", 4) + line("insideV", 4)
+
+	// The declarations of each cell of the rows, those of the cells at `hidden` left out.
+	async function looks(
+		borders: string,
+		rows: readonly (readonly string[])[],
+		view: RevisionView,
+		hidden: readonly number[] = []
+	): Promise<(readonly string[])[]> {
+		const columns = '<w:gridCol w:w="2000"/>'.repeat(3)
+		const body = `<w:tbl><w:tblPr><w:tblBorders>${borders}</w:tblBorders></w:tblPr><w:tblGrid>${columns}</w:tblGrid>${rows.map(cells => `<w:tr>${cells.join("")}</w:tr>`).join("")}</w:tbl><w:p/>`
+		const loaded = await loadDocx(buildDocx({ body }))
+		const part = loaded.model.parts[loaded.model.body?.part ?? -1]
+
+		if (part === undefined) throw new Error("no body")
+
+		const look = tableLook(part, part.kinds.indexOf(Item.Table), 3, loaded.resolver, loaded.store, view)
+
+		// An entry per cell of the document, hidden or not.
+		expect(look.cells.map(cells => cells.length)).toEqual(rows.map(cells => cells.length))
+		expect(look.items.map(items => items.length)).toEqual(rows.map(cells => cells.length))
+
+		return look.cells.map(cells => cells.filter((_, k) => !hidden.includes(k)))
+	}
+
+	for (const [name, view, change] of [
+		["Final", RevisionView.Final, `<w:cellDel ${CHANGE}/>`],
+		["Original", RevisionView.Original, `<w:cellIns ${CHANGE}/>`]
+	] as const)
+		for (const [kind, borders] of [
+			["a box", BOX],
+			["a grid", GRID]
+		] as const)
+			it(`draws ${kind} in the ${name} view as the table without those cells`, async () => {
+				// The second row's cells have borders of their own, so where each edge is taken from shows.
+				const plain = (r: number): string[] => [
+					cell(`a${r}`, r === 1 ? `<w:tcBorders>${line("top", 24)}${line("right", 18)}</w:tcBorders>` : ""),
+					cell(`b${r}`, r === 1 ? `<w:tcBorders>${line("top", 36)}</w:tcBorders>` : "")
+				]
+				const gone = cell("gone", `<w:tcBorders>${line("top", 48)}${line("right", 48)}</w:tcBorders>${change}`)
+				const rows = [plain(0), plain(1)]
+				const expected = await looks(borders, rows, view)
+
+				for (const at of [0, 1, 2]) {
+					const changed = rows.map(cells => cells.toSpliced(at, 0, gone))
+
+					expect(await looks(borders, changed, view, [at])).toEqual(expected)
+				}
+			})
+
+	it("reads a row the view shows no cell of", async () => {
+		const gone = cell("gone", `<w:cellDel ${CHANGE}/>`)
+
+		expect(
+			await looks(
+				GRID,
+				[
+					[cell("a"), cell("b")],
+					[gone, gone],
+					[cell("c"), cell("d")]
+				],
+				RevisionView.Final
+			)
+		).toHaveLength(3)
+	})
+})

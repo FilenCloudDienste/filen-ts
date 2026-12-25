@@ -1,5 +1,5 @@
 import { TextSelection } from "prosemirror-state"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
 	docxListMarkerSample,
 	parseDocxEditorCommand,
@@ -8,6 +8,7 @@ import {
 } from "@filen/office/core/docx/edit"
 import { listValueAtCaret, type PagedEditor } from "@filen/office/core/docx/paged"
 import { listLevel } from "../core/docx/edit/listLibrary"
+import { RevisionView } from "../core/docx/model/kinds"
 import { readRtf } from "../core/rtf/index"
 import { StoryCounters } from "../core/docx/reflow/counters"
 import { Names } from "../core/docx/write/markup"
@@ -38,6 +39,12 @@ const NUMBERING = NUMBERING_PART(
 		'<w:num w:numId="4"><w:abstractNumId w:val="3"/></w:num>' +
 		'<w:num w:numId="5"><w:abstractNumId w:val="2"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1."/></w:lvl></w:lvlOverride></w:num>' +
 		'<w:num w:numId="6"><w:abstractNumId w:val="4"/></w:num>'
+)
+
+const HIDDEN_MARKER_NUMBERING = NUMBERING_PART(
+	'<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>' +
+		'<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:vanish/></w:rPr></w:lvl></w:abstractNum>' +
+		'<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="7"><w:abstractNumId w:val="2"/></w:num>'
 )
 
 const PARTS = {
@@ -472,6 +479,245 @@ describe("docx defined list formats", () => {
 		expect(listValueAtCaret(editor)).toBeUndefined()
 		caretIn(session, 6)
 		expect(listValueAtCaret(editor)).toBe(2)
+	})
+})
+
+describe("numbers in the reflowed view of what the pages do not show", () => {
+	const CHANGE = 'w:id="9" w:author="A" w:date="2024-01-01T00:00:00Z"'
+	const tracked = (kind: "del" | "ins", content: string): string => `<w:${kind} ${CHANGE}>${content}</w:${kind}>`
+	const cell = (content: string, tcPr = ""): string => `<w:tc>${tcPr === "" ? "" : `<w:tcPr>${tcPr}</w:tcPr>`}${content}</w:tc>`
+	const row = (cells: string, change?: "del" | "ins"): string =>
+		`<w:tr>${change === undefined ? "" : `<w:trPr><w:${change} ${CHANGE}/></w:trPr>`}${cells}</w:tr>`
+	const table = (rows: readonly string[]): string =>
+		`<w:tbl><w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>${rows.join("")}</w:tbl>`
+	const control = (content: string): string => `<w:sdt><w:sdtPr><w:richText/></w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+	const LIST = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>'
+	const reference = (id: number, rPr = ""): string =>
+		`<w:r>${rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`}<w:footnoteReference w:id="${String(id)}"/></w:r>`
+	const FOOTNOTES = [1, 2, 3, 4, 5].map(id => `<w:footnote w:id="${String(id)}">${p(`Note ${String(id)}`)}</w:footnote>`).join("")
+
+	// Each paragraph's list marker and each note reference's number, on the pages and as counted (those of the
+	// top-level blocks from `from` on).
+	function numbers(editor: PagedEditor, counters: StoryCounters, from = 0): { pages: string[]; reflow: string[] } {
+		const session = editor.body.session
+		const doc = session.state.doc
+		const counted = new Map<number, string>()
+		const pages: string[] = []
+		const reflow: string[] = []
+
+		counters.count(
+			session,
+			doc,
+			from,
+			doc.childCount,
+			index => editor.body.edits.starts[index] ?? doc.content.size,
+			(pos, text) => counted.set(pos, text),
+			(pos, text) => counted.set(pos, text)
+		)
+
+		doc.descendants((node, pos) => {
+			const name = node.type.name
+
+			if (name !== "paragraph" && name !== "note_ref") return
+
+			const at = name === "paragraph" ? pos + 1 : pos
+
+			pages.push(name === "paragraph" ? editor.geometry.markerText(at).replace(/\t$/u, "") : editor.geometry.atomText(at))
+			reflow.push(counted.get(at) ?? "")
+		})
+
+		return { pages, reflow }
+	}
+
+	for (const extra of [0, 80])
+		it(`passes over the rows and cells the view hides, in a table of ${String(extra + 5)} rows`, async () => {
+			const { editor } = await pagedEditor(
+				buildDocx({
+					body:
+						item(2, "Before") +
+						table([
+							row(cell(item(2, "Kept")) + cell(p(""))),
+							row(cell(item(2, "Deleted")) + cell(p("")), "del"),
+							row(cell(item(2, "Inserted")) + cell(p("")), "ins"),
+							row(
+								cell(item(2, "Cell deleted"), `<w:cellDel ${CHANGE}/>`) +
+									cell(item(2, "Cell inserted"), `<w:cellIns ${CHANGE}/>`)
+							),
+							...Array.from({ length: extra }, (_, k) => row(cell(item(2, `Row ${String(k)}`)) + cell(p("")))),
+							row(cell(item(2, "Last")) + cell(p("")))
+						]) +
+						item(2, "After"),
+					...PARTS
+				})
+			)
+			const session = editor.body.session
+			const counters = new StoryCounters(editor, session)
+
+			for (const [view, last] of [
+				[RevisionView.Markup, 8],
+				[RevisionView.Final, 6],
+				[RevisionView.Original, 6]
+			] as const) {
+				editor.setView(view)
+				await settleAll(editor)
+				counters.invalidate(-1)
+
+				const { pages, reflow } = numbers(editor, counters)
+
+				expect(reflow).toEqual(pages)
+				expect(reflow.at(-1)).toBe(`${String(last + extra)}.`)
+				// From after the table: a long one is passed over from the state kept after its rows.
+				expect(numbers(editor, counters, session.state.doc.childCount - 1).reflow.at(-1)).toBe(`${String(last + extra)}.`)
+				caretIn(session, 2)
+				expect(listValueAtCaret(editor)).toBe(last + extra)
+			}
+		})
+
+	it("passes over note references the view hides, and hidden ones unless hidden text is shown", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:r><w:t>Text</w:t></w:r>${reference(1)}${tracked("del", reference(2))}${tracked("ins", reference(3))}` +
+					`${reference(4, "<w:vanish/>")}${reference(5)}</w:p>`,
+				footnotes: FOOTNOTES
+			})
+		)
+		const counters = new StoryCounters(editor, editor.body.session)
+		const check = async (expected: readonly string[]): Promise<void> => {
+			await settleAll(editor)
+			counters.invalidate(-1)
+
+			const { pages, reflow } = numbers(editor, counters)
+
+			expect(reflow).toEqual(pages)
+			expect(reflow.slice(1)).toEqual(expected)
+		}
+
+		editor.setView(RevisionView.Markup)
+		await check(["1", "2", "3", "", "4"])
+		editor.setView(RevisionView.Final)
+		await check(["1", "", "2", "", "3"])
+		editor.setView(RevisionView.Original)
+		await check(["1", "2", "", "", "3"])
+		editor.setFormattingMarks(true)
+		await check(["1", "2", "", "3", "4"])
+	})
+
+	it("joins no paragraphs across a section break", async () => {
+		const deleted = `<w:rPr><w:del ${CHANGE}/></w:rPr>`
+		const vanished = "<w:rPr><w:vanish/></w:rPr>"
+		const next = item(2, "Next") + item(2, "Last")
+
+		for (const [body, expected] of [
+			[p("End", `${LIST}${deleted}<w:sectPr/>`) + next, ["1.", "2.", "3."]],
+			// The break at the end of a control (of nested ones), its paragraph numbered or not.
+			[control(p("End", `${LIST}${deleted}<w:sectPr/>`)) + next, ["1.", "2.", "3."]],
+			[control(p("End", `${deleted}<w:sectPr/>`)) + next, ["", "1.", "2."]],
+			[control(p("End", `${vanished}<w:sectPr/>`)) + next, ["", "1.", "2."]],
+			[control(p("Cover") + control(p("End", `${deleted}<w:sectPr/>`))) + next, ["", "", "1.", "2."]],
+			// The break inside a control.
+			[control(p("End", `${LIST}${deleted}<w:sectPr/>`) + item(2, "Inside")) + next, ["1.", "2.", "3.", "4."]]
+		] as const) {
+			const { editor } = await pagedEditor(buildDocx({ body, ...PARTS }))
+
+			editor.setView(RevisionView.Final)
+			await settleAll(editor)
+
+			const { pages, reflow } = numbers(editor, new StoryCounters(editor, editor.body.session))
+
+			expect(reflow).toEqual(pages)
+			expect(reflow).toEqual(expected)
+		}
+	})
+
+	it("reads of a control that holds no number only its last paragraph", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: control(Array.from({ length: 50 }, (_, k) => p(`Paragraph ${String(k)}`)).join("")) + item(2, "After"),
+				...PARTS
+			})
+		)
+		const session = editor.body.session
+		const counters = new StoryCounters(editor, session)
+
+		numbers(editor, counters)
+
+		const read = vi.spyOn(session.formats, "paragraph")
+
+		expect(numbers(editor, counters).reflow.at(-1)).toBe("1.")
+		expect(read.mock.calls.length).toBeLessThan(5)
+		read.mockRestore()
+	})
+
+	it("joins paragraphs across the edges of content controls, and not across a table", async () => {
+		const deleted = `<w:rPr><w:del ${CHANGE}/></w:rPr>`
+		const inserted = `<w:rPr><w:ins ${CHANGE}/></w:rPr>`
+		const vanished = "<w:rPr><w:vanish/></w:rPr>"
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: [deleted, inserted, vanished]
+					.map(
+						mark =>
+							// Into a control, out of one, out of one that holds no number, and through nested ones.
+							p("Before", LIST + mark) +
+							control(p("Inside", LIST) + p("Last inside", LIST + mark)) +
+							p("After", LIST) +
+							control(p("Plain", mark)) +
+							p("After plain", LIST) +
+							control(control(p("Nested", LIST + mark)) + control(p("Beside", mark))) +
+							p("After nested", LIST) +
+							p("Before the table", LIST + mark) +
+							table([row(cell(p("In the cell", LIST + mark) + control(p("In its control", LIST))) + cell(p("")))]) +
+							p("After the table", LIST)
+					)
+					.join(""),
+				...PARTS
+			})
+		)
+		const counters = new StoryCounters(editor, editor.body.session)
+
+		for (const [view, last] of [
+			[RevisionView.Markup, 28],
+			[RevisionView.Final, 23],
+			[RevisionView.Original, 23]
+		] as const) {
+			editor.setView(view)
+			await settleAll(editor)
+			counters.invalidate(-1)
+
+			const { pages, reflow } = numbers(editor, counters)
+
+			expect(reflow).toEqual(pages)
+			expect(reflow.at(-1)).toBe(`${String(last)}.`)
+		}
+	})
+
+	it("numbers a paragraph whose mark is hidden on its own, and shows a hidden marker, while hidden text is shown", async () => {
+		const hiddenMark = "<w:rPr><w:vanish/></w:rPr>"
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					`<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>${hiddenMark}</w:pPr><w:r><w:t>One</w:t></w:r></w:p>` +
+					item(2, "Two") +
+					item(7, "Marker hidden") +
+					item(2, "Three"),
+				parts: [STYLES, HIDDEN_MARKER_NUMBERING],
+				relationships: PARTS.relationships
+			})
+		)
+
+		await settleAll(editor)
+
+		const hidden = markers(editor)
+
+		expect(hidden.reflow).toEqual(hidden.pages)
+		editor.setFormattingMarks(true)
+		await settleAll(editor)
+
+		const shown = markers(editor)
+
+		expect(shown.reflow).toEqual(shown.pages)
+		expect(shown.reflow).toEqual(["1.", "2.", "1.", "3."])
 	})
 })
 
