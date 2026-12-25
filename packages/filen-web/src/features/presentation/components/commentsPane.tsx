@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react"
 import { useTranslation } from "react-i18next"
-import type { CommentView, DeckOp, SlideReview } from "@filen/office/core/presentation"
+import { xmlSafeText, type CommentView, type DeckOp, type SlideReview } from "@filen/office/core/presentation"
 import { CommentThreads, type CommentThreadActions, type CommentThreadLabels } from "@/features/office/components/commentThreads"
 import type { CommentThread } from "@/features/office/components/commentThreads.logic"
 import { useOfficeSettings } from "@/features/office/lib/officeSettings"
@@ -33,9 +33,10 @@ function threadsOf(review: SlideReview | undefined): CommentThread<CommentView>[
 }
 
 // A comment's text as the deck takes it: U+000B, the soft line break PowerPoint and Word put on the clipboard, is a
-// line break (every comment form writes a line as its own paragraph and reads a DrawingML <a:br/> back as one).
+// line break (every comment form writes a line as its own paragraph and reads a DrawingML <a:br/> back as one), and
+// what XML cannot hold is left out.
 function commentText(text: string): string {
-	return text.replaceAll("\u000b", "\n")
+	return xmlSafeText(text.replaceAll("\u000b", "\n"))
 }
 
 export function PresentationCommentsPane({

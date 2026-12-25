@@ -567,6 +567,37 @@ describe("presentation review", () => {
 		})
 	})
 
+	it("posts pasted text without what the deck cannot hold", async () => {
+		const { editor, ops } = editorWith({ slide: ref, format: "modern", comments: [], can: { reply: true, resolve: true } })
+
+		act(() => {
+			slideReview.setOpen(true)
+		})
+		render(
+			<PresentationCommentsPane
+				editor={editor}
+				editable
+				phone={false}
+			/>
+		)
+		expect(await screen.findByText("This slide has no comments.")).toBeTruthy()
+		act(() => {
+			slideReview.compose(true)
+		})
+		fireEvent.change(await screen.findByRole("textbox", { name: "Add a comment" }), {
+			target: { value: "one\u000btwo \u{1f600} cut\ud83d" }
+		})
+		fireEvent.click(screen.getByRole("button", { name: "Post" }))
+
+		await waitFor(() => {
+			expect(ops).toHaveLength(1)
+		})
+
+		const op = ops[0]
+
+		expect(op?.family === "comment" && op.kind === "add" ? op.comment.text : undefined).toBe("one\ntwo \u{1f600} cut")
+	})
+
 	it("thread rows of one author have names of their own: date, opening words, replies and resolved", async () => {
 		const { editor } = editorWith({
 			slide: ref,

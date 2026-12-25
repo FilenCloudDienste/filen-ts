@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { contrastRatio, duplicateTitles } from "../core/presentation/accessibility"
 import { slideRef } from "../core/presentation/model"
 import { deckAccessibility } from "../dom/presentation/engine/accessibility"
-import { body, buildPptx, para, sp, tree, xfrm } from "./pptxFixtures"
+import { body, buildPptx, para, sp, THEME, tree, xfrm } from "./pptxFixtures"
 import { editHarness } from "./presentationEditFixtures"
 
 // Check Accessibility: objects without alternative text, slides without a title or with another slide's title,
@@ -120,6 +120,61 @@ describe("Check Accessibility", () => {
 			Array.from({ length: 12 }, (_, at) => ["lowContrast", 3 + at])
 		)
 		harness.close()
+	})
+
+	it("measures linked text in the theme's link colour it is drawn in, unless the link keeps the run's", async () => {
+		// The theme's hlink is 0563C1.
+		const solid = (color: string) => `<a:solidFill><a:srgbClr val="${color}"/></a:solidFill>`
+		const stop = (at: number, color: string) => `<a:gs pos="${String(at)}"><a:srgbClr val="${color}"/></a:gs>`
+		const gradient = `<a:gradFill><a:gsLst>${stop(0, "FFFFFF")}${stop(100_000, "EEEEEE")}</a:gsLst></a:gradFill>`
+		const url = '<a:hlinkClick r:id="rId50"/>'
+		const recoloured =
+			'<a:hlinkClick r:id="rId50"><a:extLst><a:ext uri="{A12FA001-AC4F-418D-AE19-62706E023703}"><ahyp:hlinkClr xmlns:ahyp="http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor" val="tx"/></a:ext></a:extLst></a:hlinkClick>'
+		const box = (id: number, behind: string, fill: string, link: string): string =>
+			sp(
+				id,
+				`TextBox ${String(id)}`,
+				undefined,
+				`${xfrm(100, id * 400, 1000, 300)}${RECT}${solid(behind)}`,
+				body(`<a:p><a:r><a:rPr lang="en-GB" sz="1600">${fill}${link}</a:rPr><a:t>Some words</a:t></a:r></a:p>`)
+			)
+		const deck = {
+			...slide(
+				title(2, "Only") +
+					box(3, "0563C1", solid("FFFFFF"), url) +
+					box(4, "FFFFFF", solid("EEEEEE"), url) +
+					box(5, "0563C1", solid("FFFFFF"), recoloured) +
+					box(6, "FFFFFF", solid("EEEEEE"), recoloured) +
+					box(7, "0563C1", gradient, '<a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=nextslide"/>') +
+					box(8, "0563C1", "<a:noFill/>", url) +
+					box(9, "0563C1", solid("FFFFFF"), '<a:hlinkClick r:id="" action="ppaction://media"/>') +
+					box(10, "0563C1", solid("FFFFFF"), '<a:hlinkClick r:id="" action="ppaction://program"/>')
+			),
+			rels: [["rId50", "hyperlink", "https://filen.io/", "External"] as const]
+		}
+		const harness = await editHarness(buildPptx({ slides: [deck] }))
+		const report = await deckAccessibility(harness.context)
+
+		expect(report.issues.map(issue => [issue.kind, issue.object?.id, issue.ratio])).toEqual([
+			["lowContrast", 3, 1],
+			["lowContrast", 6, 1.16],
+			["lowContrast", 7, 1]
+		])
+		harness.close()
+
+		// A theme without a link colour draws the link in the run's own.
+		const plain = await editHarness(
+			buildPptx({
+				slides: [deck],
+				parts: { "ppt/theme/theme1.xml": { data: THEME.replace(/<a:hlink>.*<\/a:hlink>/u, "") } }
+			})
+		)
+
+		expect((await deckAccessibility(plain.context)).issues.map(issue => [issue.object?.id, issue.ratio])).toEqual([
+			[4, 1.16],
+			[6, 1.16]
+		])
+		plain.close()
 	})
 
 	it("stops once aborted", async () => {

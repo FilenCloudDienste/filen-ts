@@ -2,6 +2,7 @@ import { appendAll } from "../arrays"
 import { escapeText } from "../xml/index"
 import { tooLarge } from "./refusal"
 import type { CommentModel } from "./edit/ops"
+import { xmlCarries } from "./edit/xmlText"
 import { PresentationError, type Author, type CommentRef, type Deck, type ShapeRef, type SlideNode, type SlideRef } from "./model"
 
 // The comments of a deck as the session holds them: per slide, its comments and replies in thread order (a root, then
@@ -24,7 +25,8 @@ export type CommentFormat = "legacy" | "modern" | "odf"
 export interface CommentEntry {
 	readonly id: string
 	readonly format: CommentFormat
-	// The thread's root (a reply's parent).
+	// The comment a reply answers, as the file names it: its thread's root, or in a legacy part another reply
+	// (threadRoots finds the root).
 	readonly parent?: string
 	// An Author id of the deck (pptx), the author's name (odf).
 	readonly author: string
@@ -64,6 +66,7 @@ export interface CommentView {
 	readonly id: string
 	// Its thread's form: only a modern thread resolves.
 	readonly format: CommentFormat
+	// Its thread's root; absent for a root.
 	readonly parent?: string
 	readonly author: string
 	readonly authorId: string
@@ -306,30 +309,59 @@ export function commentsValue(deck: Deck, node: SlideNode): unknown {
 	}))
 }
 
-// The roots and their replies, each root followed by its replies (entries out of thread order are put in it).
-export function threadOrder(entries: readonly CommentEntry[]): CommentEntry[] {
-	const roots: CommentEntry[] = []
-	const replies = new Map<string, CommentEntry[]>()
-	const ids = new Set(entries.map(entry => entry.id))
+// Each entry's thread root: the last one up its chain of parents, itself when it answers none the slide has. Parents
+// that name each other or themselves have no last one: the first entry in document order that leads to them is the
+// root. Of entries with one id a parent names the first, one that is no reply before one that is.
+export function threadRoots(entries: readonly CommentEntry[]): ReadonlyMap<CommentEntry, CommentEntry> {
+	const byId = new Map<string, CommentEntry>()
 
 	for (const entry of entries) {
-		if (entry.parent === undefined || !ids.has(entry.parent)) {
-			roots.push(entry)
-			continue
+		const held = byId.get(entry.id)
+
+		if (held === undefined || (held.parent !== undefined && entry.parent === undefined)) byId.set(entry.id, entry)
+	}
+
+	const roots = new Map<CommentEntry, CommentEntry>()
+
+	for (const entry of entries) {
+		const chain = new Set<CommentEntry>()
+		let at = entry
+		let root = roots.get(at)
+
+		while (root === undefined) {
+			chain.add(at)
+
+			const parent = at.parent === undefined ? undefined : byId.get(at.parent)
+
+			if (parent === undefined) root = at
+			else if (chain.has(parent)) root = entry
+			else {
+				at = parent
+				root = roots.get(at)
+			}
 		}
 
-		const list = replies.get(entry.parent)
+		for (const each of chain) roots.set(each, root)
+	}
 
-		if (list === undefined) replies.set(entry.parent, [entry])
-		else list.push(entry)
+	return roots
+}
+
+// The threads one after the other, each root followed by its replies (entries out of thread order are put in it),
+// every entry once.
+export function threadOrder(entries: readonly CommentEntry[], roots = threadRoots(entries)): CommentEntry[] {
+	const threads = new Map<CommentEntry, CommentEntry[]>()
+
+	for (const entry of entries) if (roots.get(entry) === entry) threads.set(entry, [entry])
+	for (const entry of entries) {
+		const root = roots.get(entry)
+
+		if (root !== undefined && root !== entry) threads.get(root)?.push(entry)
 	}
 
 	const out: CommentEntry[] = []
 
-	for (const root of roots) {
-		out.push(root)
-		appendAll(out, replies.get(root.id) ?? [])
-	}
+	for (const thread of threads.values()) appendAll(out, thread)
 
 	return out
 }
@@ -381,7 +413,10 @@ export function authorOf(deck: Deck, entry: CommentEntry): Author | undefined {
 export function commentViews(deck: Deck, comments: SlideComments | undefined): CommentView[] {
 	if (comments === undefined) return []
 
-	return threadOrder(comments.entries).map(entry => {
+	const roots = threadRoots(comments.entries)
+
+	return threadOrder(comments.entries, roots).map(entry => {
+		const root = roots.get(entry)
 		const author = authorOf(deck, entry)
 		const name = entry.format === "odf" ? entry.author : (author?.name ?? "")
 		const initials = author?.initials
@@ -389,7 +424,7 @@ export function commentViews(deck: Deck, comments: SlideComments | undefined): C
 		return {
 			id: entry.id,
 			format: entry.format,
-			...(entry.parent === undefined ? {} : { parent: entry.parent }),
+			...(root === undefined || root === entry ? {} : { parent: root.id }),
 			author: name,
 			authorId: entry.author,
 			...(initials === undefined || initials === "" ? {} : { initials }),
@@ -422,14 +457,17 @@ export function odfParagraphs(text: string): string {
 		.join("")
 }
 
-// Runs of spaces and tabs as ODF writes them (text:s, text:tab): a run of spaces collapses otherwise (ODF 1.3 §6.1.2).
+// Runs of spaces and tabs as ODF writes them (text:s, text:tab): a reader collapses a run of literal spaces and drops
+// the one at either end of the paragraph (ODF 1.3 §6.1.2).
 function odfLine(line: string): string {
 	let out = ""
 	let spaces = 0
-	const flush = (): void => {
+	const flush = (end: boolean): void => {
 		if (spaces === 0) return
 
-		out += spaces === 1 ? " " : ` <text:s text:c="${String(spaces - 1)}"/>`
+		if (end || out === "") out += `<text:s text:c="${String(spaces)}"/>`
+		else out += spaces === 1 ? " " : ` <text:s text:c="${String(spaces - 1)}"/>`
+
 		spaces = 0
 	}
 
@@ -439,27 +477,20 @@ function odfLine(line: string): string {
 			continue
 		}
 
-		flush()
+		flush(false)
 		out += char === "\t" ? "<text:tab/>" : escapeText(char)
 	}
 
-	flush()
+	flush(true)
 
 	return out
 }
 
-// Characters XML 1.0 cannot hold (§2.2), and a text past the bound: such text never enters the model.
+// A text past the bound, and characters XML 1.0 cannot hold (§2.2): such text never enters the model.
 export function commentTextProblem(text: string): string | undefined {
 	if (text.length > MAX_COMMENT_CHARACTERS) return "comment text"
 
-	for (let index = 0; index < text.length; index++) {
-		const code = text.charCodeAt(index)
-
-		if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0xfffe || code === 0xffff)
-			return "a character XML cannot hold"
-	}
-
-	return undefined
+	return xmlCarries(text) ? undefined : "a character XML cannot hold"
 }
 
 // A dateTime as the comment formats write it: UTC with milliseconds (xsd:dateTime).

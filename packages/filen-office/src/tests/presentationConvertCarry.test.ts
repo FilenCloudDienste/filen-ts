@@ -265,6 +265,44 @@ describe("a .pptx converted to .odp", () => {
 			expect(countOf(losses, kind)).toBeGreaterThan(0)
 		})
 
+	it("carries a legacy reply to a reply", { timeout: 60_000 }, async () => {
+		const cm = (idx: number, content: string, parent?: number): string =>
+			`<p:cm authorId="0" dt="2024-03-01T09:00:00.000" idx="${String(idx)}"><p:pos x="80" y="160"/><p:text>${content}</p:text>` +
+			(parent === undefined
+				? ""
+				: `<p:extLst><p:ext uri="{C676402C-5697-4E1C-873F-D02D1690AC5C}"><p15:threadingInfo xmlns:p15="http://schemas.microsoft.com/office/powerpoint/2012/main" timeZoneBias="0"><p15:parentCm authorId="0" idx="${String(parent)}"/></p15:threadingInfo></p:ext></p:extLst>`) +
+			"</p:cm>"
+		const { out, losses } = await pptxToOdp(
+			buildPptx({
+				slides: [
+					{
+						shapes: sp(2, "T", undefined, "", body(para("One"))),
+						rels: [["rIdC", "comments", "../comments/comment1.xml"]]
+					}
+				],
+				presentationRels: [["rId81", "commentAuthors", "commentAuthors.xml"]],
+				parts: {
+					"ppt/comments/comment1.xml": {
+						type: "application/vnd.openxmlformats-officedocument.presentationml.comments+xml",
+						data: `<p:cmLst ${P}>${cm(1, "First")}${cm(2, "Answer", 1)}${cm(3, "Nested", 2)}</p:cmLst>`
+					},
+					"ppt/commentAuthors.xml": {
+						type: "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml",
+						data: `<p:cmAuthorLst ${P}><p:cmAuthor id="0" name="Ann" initials="A" lastIdx="3" clrIdx="0"/></p:cmAuthorLst>`
+					}
+				}
+			})
+		)
+		const content = (await entryText(out, "content.xml")) ?? ""
+
+		expect([...content.matchAll(/<\/dc:date>.*?<text:p>([^<]*)<\/text:p><\/officeooo:annotation>/gu)].map(match => match[1])).toEqual([
+			"First",
+			"Answer",
+			"Nested"
+		])
+		expect(countOf(losses, "commentReply")).toBe(2)
+	})
+
 	it.skipIf(!existsSync(join(CORPUS_DIR, "pptx/poi__45545_Comment.pptx")))(
 		"keeps every comment of a corpus deck (corpus)",
 		{ timeout: 120_000 },

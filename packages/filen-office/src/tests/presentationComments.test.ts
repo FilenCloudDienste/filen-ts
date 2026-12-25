@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
+import { odfParagraphs } from "../core/presentation/comments"
 import type { CommentOp } from "../core/presentation/edit/ops"
 import type { SlideRef } from "../core/presentation/model"
 import { blankOdp } from "../core/templates/odp"
@@ -58,6 +59,38 @@ function legacyOptions(): FixtureOptions {
 			}
 		}
 	}
+}
+
+// A legacy comment of Ann Lee (0) or Bo Ek (1), answering the comment `parent` names.
+function legacyComment(authorId: number, idx: number, content: string, parent?: readonly [number, number]): string {
+	return (
+		`<p:cm authorId="${String(authorId)}" dt="2020-01-01T10:00:00.000" idx="${String(idx)}"><p:pos x="10" y="20"/><p:text>${content}</p:text>` +
+		(parent === undefined
+			? ""
+			: `<p:extLst><p:ext uri="{C676402C-5697-4E1C-873F-D02D1690AC5C}"><p15:threadingInfo xmlns:p15="http://schemas.microsoft.com/office/powerpoint/2012/main" timeZoneBias="0"><p15:parentCm authorId="${String(parent[0])}" idx="${String(parent[1])}"/></p15:threadingInfo></p:ext></p:extLst>`) +
+		"</p:cm>"
+	)
+}
+
+async function legacySession(comments: readonly string[]) {
+	const options = legacyOptions()
+	const s = await driveSession(
+		buildPptx({
+			...options,
+			parts: {
+				...options.parts,
+				"ppt/comments/comment1.xml": {
+					type: "application/vnd.openxmlformats-officedocument.presentationml.comments+xml",
+					data: `${XML}<p:cmLst ${P}>${comments.join("")}</p:cmLst>`
+				}
+			}
+		}),
+		"pptx"
+	)
+	const slide = s.session.deck.slides[0] as SlideRef
+	const threads = async () => (await review(s.context, slide)).comments.map(comment => [comment.text, comment.parent ?? null])
+
+	return { s, slide, threads }
 }
 
 function modernComment(id: string, text: string, extra = "", attributes = ""): string {
@@ -447,6 +480,166 @@ describe("presentation comments", () => {
 			})
 		).toMatchObject({ ok: false, refusal: "notFound" })
 		expect((await s.save()).result.kind).toBe("unchanged")
+	})
+
+	const FIRST = legacyComment(0, 1, "First")
+	const ANSWER = legacyComment(1, 1, "Answer", [0, 1])
+	const NESTED = legacyComment(0, 2, "Nested", [1, 1])
+	const OTHER = legacyComment(0, 3, "Other")
+
+	it("a legacy reply to a reply is listed in its thread and kept by an add and by a reply", async () => {
+		for (const parent of [undefined, "legacy:0:1", "legacy:0:2"]) {
+			const { s, slide, threads } = await legacySession([FIRST, ANSWER, NESTED, OTHER])
+
+			expect(await threads()).toEqual([
+				["First", null],
+				["Answer", "legacy:0:1"],
+				["Nested", "legacy:0:1"],
+				["Other", null]
+			])
+
+			const comment = { id: "", author: "", text: "New one", created: "2026-10-28T08:00:00.000Z" }
+
+			expect(
+				(
+					await s.command(
+						parent === undefined
+							? { family: "comment", kind: "add", slide, comment, authorName: "Ann Lee" }
+							: { family: "comment", kind: "reply", slide, parent, comment, authorName: "Ann Lee" }
+					)
+				).ok
+			).toBe(true)
+
+			const written = text((await partsAfter((await s.save()).bytes)).get("ppt/comments/comment1.xml"))
+			const added = '<p:cm authorId="0" dt="2026-10-28T08:00:00.000Z" idx="4">'
+
+			if (parent === undefined) expect(written).toContain(`${FIRST}${ANSWER}${NESTED}${OTHER}${added}`)
+			else {
+				// A reply to any comment of the thread answers its root.
+				expect(written).toContain(`${FIRST}${ANSWER}${NESTED}${added}`)
+				expect(written.slice(written.indexOf(added))).toContain('<p15:parentCm authorId="0" idx="1"/>')
+				expect(written).toContain(OTHER)
+			}
+		}
+	})
+
+	it("deletes a legacy thread with the replies to its replies, and a middle reply alone", async () => {
+		const whole = await legacySession([FIRST, ANSWER, NESTED, OTHER])
+
+		await whole.threads()
+		await whole.s.command({ family: "comment", kind: "delete", slide: whole.slide, id: "legacy:0:1" })
+		expect(await whole.threads()).toEqual([["Other", null]])
+		expect(text((await partsAfter((await whole.s.save()).bytes)).get("ppt/comments/comment1.xml"))).toContain(`<p:cmLst ${P}>${OTHER}<`)
+
+		const middle = await legacySession([FIRST, ANSWER, NESTED, OTHER])
+
+		await middle.threads()
+		await middle.s.command({ family: "comment", kind: "delete", slide: middle.slide, id: "legacy:1:1" })
+		expect(await middle.threads()).toEqual([
+			["First", null],
+			["Nested", null],
+			["Other", null]
+		])
+		expect(
+			(
+				await middle.s.command({
+					family: "comment",
+					kind: "reply",
+					slide: middle.slide,
+					parent: "legacy:0:2",
+					comment: { id: "", author: "", text: "Still here", created: "2026-10-28T08:00:00.000Z" },
+					authorName: "Ann Lee"
+				})
+			).ok
+		).toBe(true)
+		expect((await middle.s.save()).result.kind).toBe("written")
+	})
+
+	it("lists every legacy comment once when parents name themselves, each other or a repeated id", async () => {
+		const self = await legacySession([legacyComment(0, 1, "Self", [0, 1]), legacyComment(1, 1, "To self", [0, 1])])
+
+		expect(await self.threads()).toEqual([
+			["Self", null],
+			["To self", "legacy:0:1"]
+		])
+
+		const cycle = await legacySession([
+			OTHER,
+			legacyComment(0, 1, "One", [1, 1]),
+			legacyComment(1, 1, "Two", [0, 1]),
+			legacyComment(1, 2, "To two", [1, 1])
+		])
+
+		expect(await cycle.threads()).toEqual([
+			["Other", null],
+			["One", null],
+			["Two", "legacy:0:1"],
+			["To two", "legacy:0:1"]
+		])
+		await cycle.s.command({ family: "comment", kind: "delete", slide: cycle.slide, id: "legacy:0:1" })
+		expect(await cycle.threads()).toEqual([["Other", null]])
+
+		const repeated = await legacySession([FIRST, legacyComment(0, 1, "Same id"), ANSWER, NESTED])
+
+		expect(await repeated.threads()).toEqual([
+			["First", null],
+			["Answer", "legacy:0:1"],
+			["Nested", "legacy:0:1"],
+			["Same id", null]
+		])
+	})
+
+	it("refuses text with half a surrogate pair, and saves a whole one", async () => {
+		for (const options of [modernOptions(modernComment(ROOT, "Root")), legacyOptions()]) {
+			const s = await driveSession(buildPptx(options), "pptx")
+			const slide = s.session.deck.slides[0] as SlideRef
+			const root = (await review(s.context, slide)).comments[0]?.id ?? ""
+
+			for (const broken of ["cut \ud83d here", "cut \ude00", "\ude00\ud83d"]) {
+				expect(await s.command(add(slide, SECOND, broken))).toMatchObject({ ok: false, refusal: "malformed" })
+				expect(await s.command({ family: "comment", kind: "edit", slide, id: root, text: broken })).toMatchObject({
+					ok: false,
+					refusal: "malformed"
+				})
+				expect(
+					await s.command({
+						family: "comment",
+						kind: "reply",
+						slide,
+						parent: root,
+						comment: { id: SECOND, author: AUTHOR_NEW, text: broken, created: "" },
+						authorName: "Cy Doe"
+					})
+				).toMatchObject({
+					ok: false,
+					refusal: "malformed"
+				})
+			}
+
+			expect((await s.command(add(slide, SECOND, "whole \u{1f600} pair"))).ok).toBe(true)
+			expect((await s.save()).result.kind).toBe("written")
+		}
+	})
+
+	it("writes the spaces at either end of an annotation's line as text:s, which no reader strips", async () => {
+		expect(odfParagraphs(" one\n  - two \nin  ner\n   \n\n\t tab ")).toBe(
+			'<text:p><text:s text:c="1"/>one</text:p><text:p><text:s text:c="2"/>- two<text:s text:c="1"/></text:p>' +
+				'<text:p>in <text:s text:c="1"/>ner</text:p><text:p><text:s text:c="3"/></text:p><text:p/>' +
+				'<text:p><text:tab/> tab<text:s text:c="1"/></text:p>'
+		)
+
+		const s = await driveSession(odpBytes({ body: page("") }), "odp")
+		const slide = s.session.deck.slides[0] as SlideRef
+		const content = "- a\n  - b \n tail"
+
+		await review(s.context, slide)
+		expect((await s.command(add(slide, "odf:new", content))).ok).toBe(true)
+
+		const back = await driveSession((await s.save()).bytes ?? new Uint8Array(), "odp")
+
+		expect((await review(back.context, back.session.deck.slides[0] as SlideRef)).comments.map(comment => comment.text)).toEqual([
+			content
+		])
 	})
 
 	it("an ODP page's annotations: read, added and replied to as officeooo:annotation, and given back on an undo after the save", async () => {

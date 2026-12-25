@@ -79,6 +79,8 @@ describe("action classification", () => {
 		expect(classifyAction({ action: "ppaction://noaction" }, context)).toBeUndefined()
 		expect(classifyAction({}, context)).toBeUndefined()
 		expect(classifyAction({ action: "ppaction://hlinkshowjump?jump=sideways" }, context)).toBeUndefined()
+		expect(classifyAction({ action: "ppaction://hlinkshowjump?jump=constructor" }, context)).toBeUndefined()
+		expect(classifyAction({ action: "ppaction://hlinkshowjump?jump=__proto__" }, context)).toBeUndefined()
 	})
 
 	it("refuses programs, macros, OLE verbs, files, other presentations and unknown verbs", () => {

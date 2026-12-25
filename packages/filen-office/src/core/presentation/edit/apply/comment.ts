@@ -9,6 +9,7 @@ import {
 	setSlideComments,
 	slideComments,
 	threadOrder,
+	threadRoots,
 	type CommentEntry,
 	type CommentFormat,
 	type SlideComments
@@ -127,7 +128,7 @@ function nextLegacyIdx(deck: Deck, authorId: number): number {
 function rootOf(entries: readonly CommentEntry[], id: string): CommentEntry | undefined {
 	const entry = entries.find(each => each.id === id)
 
-	return entry?.parent === undefined ? entry : entries.find(each => each.id === entry.parent)
+	return entry === undefined ? undefined : threadRoots(entries).get(entry)
 }
 
 function inverseBytes(entries: readonly CommentEntry[]): number {
@@ -286,16 +287,15 @@ export const applyComment: ApplyFamily<CommentOp> = {
 
 				if (entry === undefined) return refused("notFound", `comment ${op.id}`)
 
-				const gone = new Set([entry.id])
-
-				if (entry.parent === undefined) for (const each of held.entries) if (each.parent === entry.id) gone.add(each.id)
+				const roots = threadRoots(held.entries)
+				const whole = roots.get(entry) === entry
 
 				return replace(
 					deck,
 					op,
 					node,
 					held,
-					held.entries.filter(each => !gone.has(each.id))
+					held.entries.filter(each => (whole ? roots.get(each) : each) !== entry)
 				)
 			}
 		}

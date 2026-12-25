@@ -34,6 +34,7 @@ import {
 	type TextStyle
 } from "../../text/index"
 import { DECORATION_FLOATS, DecorationFloat, FRAGMENT_KIND_MASK, FragmentKind } from "../../text/displayList"
+import { inLinkColor } from "../actions"
 import { PresentationError, type Action, type ParaProps, type RunProps } from "../model"
 import type { RenderEffects, TextMath, TextPage } from "../output"
 import { AutonumberCounters, autonumberText } from "./autonum"
@@ -394,7 +395,7 @@ class Session {
 		const letterSpacing = ((props.spc ?? 0) / 100) * PT_PX
 		const linked = this.options.hyperlinks !== false && props.hlinkClick !== undefined && linkTarget(props.hlinkClick) !== undefined
 		// A recoloured hyperlink (color "tx") keeps the run's own colour; the underline below applies either way.
-		const hlink = linked && props.hlinkClick?.color !== "tx" ? colorOf({ kind: "scheme", slot: "hlink" }) : undefined
+		const hlink = linked && inLinkColor(props.hlinkClick) ? colorOf({ kind: "scheme", slot: "hlink" }) : undefined
 		const fill =
 			colorOverride !== undefined
 				? { kind: "color" as const, color: colorOverride }

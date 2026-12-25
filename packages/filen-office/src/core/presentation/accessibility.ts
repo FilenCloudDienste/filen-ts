@@ -1,4 +1,5 @@
 import type { XmlDocument } from "../xml/index"
+import { inLinkColor } from "./actions"
 import { resolveBackground, themeFillStyle } from "./background"
 import { outlineTitleShape } from "./edit/commands/outlineText"
 import { inheritedShapes, resolveShape, type ResolvedShape, type SourceDocuments } from "./inherit"
@@ -67,6 +68,7 @@ const LARGE_BOLD_SIZE = 1400
 const DEFAULT_SIZE = 1800
 const WHITE = "FFFFFF"
 const DEFAULT_TEXT: FillProps = { kind: "solid", color: { kind: "scheme", slot: "tx1" } }
+const LINK_TEXT: ColorModel = { kind: "scheme", slot: "hlink" }
 
 // What the check reads of the package for contrast: its parsed parts (the resolver finds a shape's source fill in
 // them), a source fill element read (undefined when it cannot tell, a picture fill or a group fill), and a theme by
@@ -358,9 +360,11 @@ function textContrast(scene: ContrastScene, position: number): { readonly ratio:
 
 			const fill = run.rPr.fill ?? DEFAULT_TEXT
 
-			if (fill === "none" || fill.kind !== "solid") continue
+			if (fill === "none") continue
 
-			const hex = opaque(fill.color, context)
+			// As the text is drawn: a link in the theme's link colour, whatever fill the run has.
+			const link = inLinkColor(run.rPr.hlinkClick) ? resolveColor(LINK_TEXT, context)?.hex : undefined
+			const hex = link ?? (fill.kind === "solid" ? opaque(fill.color, context) : undefined)
 
 			if (hex === undefined) continue
 

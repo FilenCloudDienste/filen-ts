@@ -1,5 +1,6 @@
 import { basicTriggerTarget } from "../macros/basic/odf"
 import { isMacroIdentifier } from "../macros/lang/lexer"
+import { own } from "../tables"
 import type { Action, SlideRef } from "./model"
 
 // Classification of PresentationML hyperlink actions (a:hlinkClick / a:hlinkHover on shapes and runs, ECMA-376
@@ -112,7 +113,7 @@ export function classifyAction(input: ActionInput, context: ActionContext): Acti
 			return slide === undefined ? undefined : { kind: "slide", slide }
 		}
 		case "hlinkshowjump": {
-			const jump = SHOW_JUMPS[(query(lower).get("jump") ?? "").toLowerCase()]
+			const jump = own(SHOW_JUMPS, (query(lower).get("jump") ?? "").toLowerCase())
 
 			return jump === undefined ? undefined : { kind: "internal", jump }
 		}
@@ -136,6 +137,13 @@ export function classifyAction(input: ActionInput, context: ActionContext): Acti
 		default:
 			return { kind: "refused", what: "scheme", raw: verb }
 	}
+}
+
+// Whether a run with this click action is drawn in the theme's link colour (hlink) rather than its own fill: a link
+// that goes somewhere, unless recoloured (color "tx"). Playing the shape's media navigates nowhere, and a refused
+// action is no link.
+export function inLinkColor(action: Action | undefined): boolean {
+	return action !== undefined && action.kind !== "media" && action.kind !== "refused" && action.color !== "tx"
 }
 
 // What a macro action (ppaction://macro?name=Proc or name=Module.Proc) may start. The action itself stays refused
