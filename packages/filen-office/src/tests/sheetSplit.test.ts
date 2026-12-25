@@ -1,6 +1,7 @@
 import { strFromU8, unzipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
+import { convertSheet } from "../core/ods/convert/index"
 import { openOds } from "../core/ods/open"
 import { openTextSession } from "../core/sheet/text"
 import { encodeUtf8 } from "../core/xml/index"
@@ -105,6 +106,67 @@ describe("view.split on a workbook", () => {
 		session.close()
 	})
 
+	it("saves a split placed at a zoom whose cells are no whole pixels at 100 %", async () => {
+		// Column B and row 4 of default cells as drawn: 58 and 54 pixels at 90 %, 70 and 66 at 110 %.
+		for (const [x, y, twips] of [
+			[58 / 0.9, 54 / 0.9, 'xSplit="967" ySplit="900"'],
+			[70 / 1.1, 66 / 1.1, 'xSplit="955" ySplit="900"']
+		] as const) {
+			const { session, info, bytes } = await openFixture({
+				sheets: [{ name: "One", body: '<sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetData/>' }]
+			})
+			const command = { type: "view.split", sheet: info.sheets[0]!.id, x, y, topRow: 3, leftCol: 1 } as const
+
+			changeOf(await session.command(command))
+			expect(parts(await savedBytes(session))[SHEET]).toContain(`<pane ${twips} topLeftCell="B4"`)
+
+			const same = await session.command(command)
+
+			expect(same.ok ? same.change.layouts : null).toEqual([])
+
+			changeOf(await session.undo())
+			expect(parts(await savedBytes(session))[SHEET]).toBe(parts(bytes)[SHEET])
+
+			// Less than half a twip is no split.
+			const none = await session.command({ ...command, x: 0.01, y: 0.01 })
+
+			expect(none.ok ? none.change.layouts : null).toEqual([])
+			session.close()
+		}
+	})
+
+	it("converts to OpenDocument with a split between two pixels", async () => {
+		for (const [pane, split] of [
+			['xSplit="967" ySplit="900" topLeftCell="B4"', { x: 64, y: 60, topLeftRow: 3, topLeftCol: 1 }],
+			['xSplit="967" ySplit="7" topLeftCell="B4"', { x: 64, y: 0, topLeftCol: 1 }],
+			['ySplit="7" topLeftCell="A4"', undefined]
+		] as const) {
+			const { session, bytes } = await openFixture({
+				sheets: [
+					{
+						name: "One",
+						body: `<sheetViews><sheetView workbookViewId="0"><pane ${pane}/></sheetView></sheetViews><sheetData/>`
+					}
+				]
+			})
+
+			session.close()
+
+			const result = await convertSheet(bytes, "xlsx", "ods")
+
+			if (!result.ok) throw new Error(`${result.reason}: ${result.message}`)
+
+			const back = await openOds(bytesSource(result.bytes))
+
+			if (!back.ok) throw new Error(back.message)
+
+			const read = back.workbook.sheets[0]?.model?.view.split
+
+			if (split === undefined) expect(read).toBeUndefined()
+			else expect(read).toMatchObject(split)
+		}
+	})
+
 	it("refuses a split past the sheet or of no number", async () => {
 		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
 		const sheet = info.sheets[0]!.id
@@ -160,6 +222,37 @@ describe("view.split on an OpenDocument spreadsheet", () => {
 		await document.readyAllSheets()
 
 		expect(document.model(0)?.view.split).toEqual({ x: 120, y: 0, topLeftRow: 0, topLeftCol: 4 })
+		opened.session.close()
+	})
+
+	it("saves a split placed at a zoom whose cells are no whole pixels at 100 %", async () => {
+		const opened = await inThreadSheetHost().open(
+			odsBytes({ body: table("S", "", "<table:table-column/><table:table-row><table:table-cell/></table:table-row>") }),
+			{ kind: "ods", slicing: IMMEDIATE, settings: { author: "Test" } },
+			() => undefined
+		)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind === "failed" ? opened.message : opened.kind)
+
+		await opened.session.intent()
+
+		const command = { type: "view.split", sheet: opened.info.sheets[0]!.id, x: 70 / 1.1, y: 54 / 0.9, topRow: 3, leftCol: 1 } as const
+
+		changeOf(await opened.session.command(command))
+
+		const same = await opened.session.command(command)
+
+		expect(same.ok ? same.change.layouts : null).toEqual([])
+
+		const saved = await opened.session.save()
+
+		if (!saved.ok) throw new Error(saved.message)
+
+		const back = await openOds(bytesSource(saved.bytes))
+
+		if (!back.ok) throw new Error(back.message)
+
+		expect(back.workbook.sheets[0]?.model?.view.split).toEqual({ x: 64, y: 60, topLeftRow: 3, topLeftCol: 1 })
 		opened.session.close()
 	})
 })

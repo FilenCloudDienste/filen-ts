@@ -22,6 +22,7 @@ import {
 	type RefJob
 } from "./markup"
 import { leavesWorkbook, placeOf } from "../hyperlinks/target"
+import { activePane, paneExists, readSelection } from "../write/sections"
 import { parseRef } from "./sqref"
 
 // The worksheet's own sections (children of <worksheet>, ECMA-376 Part 1 §18.3.1.99) that refer to cells, each
@@ -294,6 +295,32 @@ function breaks(edited: Edited, root: number, job: RefJob, rowBreaks: boolean): 
 
 // --- Views ---
 
+// A view whose frozen rows or columns are all deleted keeps the panes left, as Excel writes only those: the active pane
+// is one of them, with the selection that was active, and other selections of a pane that is gone (or that it replaces)
+// go. `splits`: the frozen rows and columns left.
+function dropPanes(edited: Edited, view: number, pane: number, splits: { readonly rows: number; readonly cols: number }): void {
+	const { document, editor } = edited
+	const paneOf = (selection: number): string => document.attribute(selection, "pane") ?? "topLeft"
+	const was = document.attribute(pane, "activePane") ?? "topLeft"
+	const active = paneExists(was, splits) ? was : activePane(splits)
+	const kept = readSelection(document, view)
+	const moved = kept >= 0 && (active !== was || !paneExists(paneOf(kept), splits))
+
+	if (active !== was) editor.setAttribute(pane, "activePane", active)
+
+	if (moved) {
+		if (active === "topLeft") editor.removeAttribute(kept, "pane")
+		else editor.setAttribute(kept, "pane", active)
+	}
+
+	for (const child of childElements(document, view)) {
+		const local = document.localName(child)
+
+		if (child === kept || (local !== "selection" && local !== "pivotSelection")) continue
+		if (!paneExists(paneOf(child), splits) || (moved && paneOf(child) === active)) editor.remove(child)
+	}
+}
+
 // A view's cells (its top-left, the panes' top-left cells, the selections) and frozen splits after the edit (the
 // sheet's views and the custom views alike). A view cell that was deleted goes to the first row (column) after the
 // deletion, as the selection does; a pane whose frozen rows and columns are all deleted goes.
@@ -304,14 +331,14 @@ function selectionAndPane(edited: Edited, view: number, job: RefJob, construct: 
 	// Cells shifted in a band leave the views as they are.
 	if (shift === null || shift.band !== undefined) return
 
-	const moveCell = (node: number, name: string): string | null => {
+	const moveCell = (node: number, name: string, move = viewIndex): string | null => {
 		const text = document.attribute(node, name)
 		const range = text === undefined ? null : parseRef(text)
 
 		if (text === undefined || range === null) return null
 
 		const rows = shift.axis === "rows"
-		const index = viewIndex(rows ? range.startRow : range.startCol, shift)
+		const index = move(rows ? range.startRow : range.startCol, shift)
 		const next = rows ? cellName(index, range.startCol) : cellName(range.startRow, index)
 
 		if (next !== text.replaceAll("$", "")) {
@@ -352,16 +379,20 @@ function selectionAndPane(edited: Edited, view: number, job: RefJob, construct: 
 					if (next !== split) {
 						job.touch(construct)
 
-						if (next === 0 && Math.floor(Number(document.attribute(child, other) ?? "0")) === 0) {
-							editor.remove(child)
-							gone = true
-						} else {
-							editor.setAttribute(child, name, String(next))
+						if (next === 0) {
+							const left = Math.floor(Number(document.attribute(child, other) ?? "0"))
+
+							dropPanes(edited, view, child, shift.axis === "rows" ? { rows: 0, cols: left } : { rows: left, cols: 0 })
+							gone = left === 0
 						}
+
+						if (gone) editor.remove(child)
+						else if (next === 0) editor.removeAttribute(child, name)
+						else editor.setAttribute(child, name, String(next))
 					}
 				}
 
-				if (!gone) moveCell(child, "topLeftCell")
+				if (!gone) moveCell(child, "topLeftCell", shiftViewStart)
 				break
 			}
 			case "selection": {

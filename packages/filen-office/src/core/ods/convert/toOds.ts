@@ -8,6 +8,7 @@ import { isoSerial, type DateBase } from "../../sheet/numfmt/date"
 import { decodeCharacterData, decodeUtf8, encodeUtf8, escapeAttribute, escapeText } from "../../xml/index"
 import { encodeXstring, XlsxDocument } from "../../xlsx/edit/document"
 import { paragraphRuns } from "../../xlsx/edit/formatRuns"
+import { withoutSplit } from "../../xlsx/edit/freeze"
 import { decodeXstring, SheetStrings } from "../../xlsx/model/strings"
 import { openXlsx } from "../../xlsx/package/open"
 import { XlsxReadError } from "../../xlsx/read/errors"
@@ -1839,6 +1840,13 @@ export async function xlsxToOds(source: Uint8Array, options: SheetConvertOptions
 					topLeftRow: frozen.rows === 0 ? view.topRow : frozen.topLeftRow
 				}
 			}
+
+		// A split window's position is in whole pixels there; one that comes to none is no split.
+		if (view.split !== undefined) {
+			const split = { ...view.split, x: Math.round(view.split.x), y: Math.round(view.split.y) }
+
+			prep.model.view = split.x > 0 || split.y > 0 ? { ...prep.model.view, split } : withoutSplit(prep.model.view)
+		}
 
 		// A password's salted, spun hash is not one OpenDocument holds (it keeps a plain digest), nor what a protected
 		// sheet allows beyond LibreOffice's attributes (loext:table-protection).

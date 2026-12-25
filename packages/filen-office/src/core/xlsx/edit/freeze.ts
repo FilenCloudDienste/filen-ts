@@ -1,6 +1,7 @@
 import { SHEET_MAX_COLS, SHEET_MAX_ROWS, type SheetId } from "../../sheet/protocol"
 import { defineSheetFeature, type SheetHandled } from "../../sheet/registry"
 import type { XlsxSheetView } from "../model/types"
+import { TWIPS_PER_PIXEL } from "../read/worksheet"
 import type { XlsxDocument } from "./document"
 import { requestedSplit, type SplitRequest } from "../../sheet/split"
 import { setSheetView } from "./structure-view"
@@ -97,7 +98,7 @@ export function freezePanes(
 	}
 }
 
-function withoutSplit(view: XlsxSheetView): XlsxSheetView {
+export function withoutSplit(view: XlsxSheetView): XlsxSheetView {
 	if (view.split === undefined) return view
 
 	const { split: _split, ...rest } = view
@@ -107,7 +108,8 @@ function withoutSplit(view: XlsxSheetView): XlsxSheetView {
 
 // A split window (§18.3.1.66 pane, state "split"): panes that scroll on their own, divided `x` and `y` pixels (at
 // 100 %) from the cells' top left. The top-left pane starts at the view's first cell, the bottom-right at the pane's
-// topLeftCell. A split replaces frozen panes, as in Excel and Calc.
+// topLeftCell. A split replaces frozen panes, as in Excel and Calc. The position is held as the file states it: in whole
+// twips, or in whole pixels in an OpenDocument spreadsheet's settings.xml.
 
 // "view.split" is declared with the text sessions' own handler (core/sheet/text.ts).
 
@@ -122,7 +124,9 @@ export function splitPanes(
 	if (model === null || document.entry(sheet)?.kind !== "worksheet") return { refused: { reason: "unsupported", detail: "sheet" } }
 
 	const before = model.view
-	const split = requestedSplit(request, before.topRow, before.leftCol)
+	const perPixel = document.workbook.format === "ods" ? 1 : TWIPS_PER_PIXEL
+	const stated = (pixels: number): number => Math.round(pixels * perPixel) / perPixel
+	const split = requestedSplit({ ...request, x: stated(request.x), y: stated(request.y) }, before.topRow, before.leftCol)
 
 	if (split === "refused") return { refused: { reason: "tooLarge" } }
 

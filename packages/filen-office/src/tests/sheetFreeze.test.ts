@@ -193,6 +193,64 @@ describe("sheet session: frozen panes", () => {
 		session.close()
 	})
 
+	it("unfreezes as the last frozen row is deleted, keeping the active cell, and freezes again on undo", async () => {
+		const { session, info } = await openFixture({
+			sheets: [
+				{
+					name: "One",
+					body: '<sheetViews><sheetView workbookViewId="0"><selection activeCell="A5" sqref="A5"/></sheetView></sheetViews><sheetData/>'
+				}
+			]
+		})
+		const sheet = info.sheets[0]!.id
+		const text = async (): Promise<string> => parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+		changeOf(await session.command({ type: "view.freeze", sheet, rows: 1, cols: 0 }))
+
+		const frozen = await text()
+
+		changeOf(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 }))
+
+		expect((await session.layout(sheet)).pane).toBeNull()
+		expect(await text()).toContain('<sheetView workbookViewId="0"><selection activeCell="A4" sqref="A4"/></sheetView>')
+
+		changeOf(await session.undo())
+		expect(await text()).toBe(frozen)
+		session.close()
+	})
+
+	it("moves with inserted and deleted rows on a sheet whose source has no views, and on one added", async () => {
+		const { session, info } = await openFixture({ sheets: [{ name: "One", body: "<sheetData/>" }] })
+		const one = info.sheets[0]!.id
+		const added = changeOf(await session.command({ type: "sheet.add" })).sheets!.find(({ id }) => id !== one)!.id
+
+		for (const [sheet, part] of [
+			[one, "xl/worksheets/sheet1.xml"],
+			[added, "xl/worksheets/sheet2.xml"]
+		] as const) {
+			const text = async (): Promise<string> => parts(await savedBytes(session))[part] ?? ""
+
+			changeOf(await session.command({ type: "view.freeze", sheet, rows: 1, cols: 0 }))
+
+			const frozen = await text()
+
+			changeOf(await session.command({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 }))
+			expect(await text()).toContain('<pane ySplit="2" topLeftCell="A3"')
+			expect((await session.layout(sheet)).pane?.rows).toBe(2)
+
+			changeOf(await session.command({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 2 }))
+			expect(await text()).not.toContain("<pane")
+			expect((await session.layout(sheet)).pane).toBeNull()
+
+			changeOf(await session.undo())
+			changeOf(await session.undo())
+			expect(await text()).toBe(frozen)
+			expect((await session.layout(sheet)).pane?.rows).toBe(1)
+		}
+
+		session.close()
+	})
+
 	it("freezes from the first row and column a scrolled view shows, as Excel and Calc do", async () => {
 		// Scrolled to C300, frozen at D305: rows 300-304 and column C stay in view, not rows 1-304 (which would fill
 		// the window and leave nothing to scroll).

@@ -107,6 +107,19 @@ describe("the row an ODS sheet is scrolled to", () => {
 		})
 	}
 
+	it("shows rows inserted at the scrolling pane's first, frozen or split", async () => {
+		const insert =
+			(at: number) =>
+			([sheet = 0]: readonly SheetId[]): SheetCommand[] => [{ type: "axis.insert", sheet, axis: "rows", at, count: 2 }]
+		const frozen = file(["S"], entry("S", { VerticalSplitMode: 2, VerticalSplitPosition: 1, PositionTop: 0, PositionBottom: 1 }))
+		const split = file(["S"], entry("S", { VerticalSplitMode: 1, VerticalSplitPosition: 90, PositionTop: 0, PositionBottom: 8 }))
+
+		expect((await views(await edited(frozen, insert(1))))["S"]?.frozen).toMatchObject({ rows: 1, topLeftRow: 1 })
+		expect((await views(await edited(frozen, insert(0))))["S"]?.frozen).toMatchObject({ rows: 3, topLeftRow: 3 })
+		expect((await views(await edited(split, insert(8))))["S"]?.split).toMatchObject({ y: 90, topLeftRow: 8 })
+		expect((await views(await edited(split, insert(7))))["S"]?.split).toMatchObject({ y: 90, topLeftRow: 10 })
+	})
+
 	it("stays the top pane's with rows frozen", async () => {
 		const source = file(["S"], entry("S", { VerticalSplitMode: 2, VerticalSplitPosition: 12, PositionTop: 10, PositionBottom: 100 }))
 		const bytes = await edited(source, hideGrid)

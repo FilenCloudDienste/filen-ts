@@ -55,6 +55,17 @@ describe("sheet views", () => {
 		)
 	})
 
+	it("move a split pane the file places between two twips", async () => {
+		const pane =
+			'<pane ySplit="2250.4" topLeftCell="A31" activePane="bottomLeft"/><selection pane="bottomLeft" activeCell="A31" sqref="A31"/>'
+		const { text } = await edit(sheet(`<sheetView workbookViewId="0">${pane}</sheetView>`), view => ({
+			...view,
+			...(view.split !== undefined && { split: { ...view.split, topLeftRow: 31 } })
+		}))
+
+		expect(views(text)).toContain('<pane ySplit="2250" topLeftCell="A32"')
+	})
+
 	it("move a frozen split in place, keeping every selection", async () => {
 		const { text } = await edit(sheet(FROZEN), view => ({ ...view, frozen: { rows: 3, cols: 1, topLeftRow: 3, topLeftCol: 1 } }))
 

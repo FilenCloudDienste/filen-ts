@@ -368,6 +368,106 @@ describe("worksheet constructs", () => {
 		expect(renamed.sheet).toContain('<dataRef ref="A2:A5" sheet="Data 2"/>')
 	})
 
+	describe("views' panes", () => {
+		const viewsOf = async (view: string, edit: RefEdit): Promise<string> => {
+			const { sheet } = await edited(
+				sheetBody(`<sheetViews><sheetView workbookViewId="0">${view}</sheetView></sheetViews>${DATA}`),
+				edit,
+				["sheetView"]
+			)
+
+			return /<sheetView workbookViewId="0">(.*)<\/sheetView>/s.exec(sheet)?.[1] ?? ""
+		}
+		const pane = (attributes: string): string => `<pane ${attributes} state="frozen"/>`
+		const ROW = pane('ySplit="1" topLeftCell="A2" activePane="bottomLeft"')
+		const COL = pane('xSplit="1" topLeftCell="B1" activePane="topRight"')
+		const BOTH = pane('xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight"')
+		const BOTH_SELECTIONS =
+			'<selection pane="topRight"/><selection pane="bottomLeft"/><selection pane="bottomRight" activeCell="C5" sqref="C5:D6"/>'
+
+		it("shows rows and columns inserted at a scrolling pane's first cell", async () => {
+			expect(await viewsOf(`${ROW}<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>`, rows("insert", 1, 3))).toBe(
+				`${ROW}<selection pane="bottomLeft" activeCell="A5" sqref="A5"/>`
+			)
+			expect(await viewsOf(`${COL}<selection pane="topRight" activeCell="B1" sqref="B1"/>`, cols("insert", 1))).toBe(
+				`${COL}<selection pane="topRight" activeCell="C1" sqref="C1"/>`
+			)
+			// In the frozen rows, or above the pane's first: moved.
+			expect(await viewsOf(`${ROW}<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>`, rows("insert", 0))).toContain(
+				'<pane ySplit="2" topLeftCell="A3"'
+			)
+			expect(
+				await viewsOf(
+					'<pane ySplit="1500" topLeftCell="A9" activePane="bottomLeft"/><selection activeCell="A9"/>',
+					rows("insert", 8)
+				)
+			).toContain('<pane ySplit="1500" topLeftCell="A9"')
+			expect(
+				await viewsOf(
+					'<pane ySplit="1500" topLeftCell="A9" activePane="bottomLeft"/><selection activeCell="A9"/>',
+					rows("insert", 7)
+				)
+			).toContain('<pane ySplit="1500" topLeftCell="A10"')
+		})
+
+		it("keeps the active selection of a pane whose frozen rows or columns are deleted", async () => {
+			expect(await viewsOf(`${ROW}<selection pane="bottomLeft" activeCell="A5" sqref="A5:B6"/>`, rows("delete", 0))).toBe(
+				'<selection activeCell="A4" sqref="A4:B5"/>'
+			)
+			expect(await viewsOf(`${COL}<selection pane="topRight" activeCell="C1" sqref="C1"/>`, cols("delete", 0))).toBe(
+				'<selection activeCell="B1" sqref="B1"/>'
+			)
+			// The top-left pane's own selection gives way to it.
+			expect(
+				await viewsOf(
+					`${ROW}<selection activeCell="A1" sqref="A1"/><selection pane="bottomLeft" activeCell="A5" sqref="A5"/>`,
+					rows("delete", 0)
+				)
+			).toBe('<selection activeCell="A4" sqref="A4"/>')
+			// An active pane without a selection: the one the reader takes, the first.
+			expect(
+				await viewsOf(
+					`${pane('ySplit="1" topLeftCell="A2"')}<selection pane="bottomLeft" activeCell="A5" sqref="A5"/>`,
+					rows("delete", 0)
+				)
+			).toBe('<selection activeCell="A4" sqref="A4"/>')
+		})
+
+		it("leaves only the panes of the split that is left", async () => {
+			expect(await viewsOf(BOTH + BOTH_SELECTIONS, rows("delete", 0))).toBe(
+				`${COL}<selection pane="topRight" activeCell="C4" sqref="C4:D5"/>`
+			)
+			expect(await viewsOf(BOTH + BOTH_SELECTIONS, cols("delete", 0))).toBe(
+				`${ROW}<selection pane="bottomLeft" activeCell="B5" sqref="B5:C6"/>`
+			)
+			// An active pane that stays keeps its selection.
+			expect(
+				await viewsOf(
+					`${BOTH.replace("bottomRight", "topRight")}<selection activeCell="A1" sqref="A1"/><selection pane="topRight" activeCell="C1" sqref="C1"/><selection pane="bottomRight" activeCell="C5" sqref="C5"/>`,
+					rows("delete", 0)
+				)
+			).toBe(`${COL}<selection activeCell="A1" sqref="A1"/><selection pane="topRight" activeCell="C1" sqref="C1"/>`)
+		})
+
+		it("does the same in custom views, and leaves panes no split of which goes as written", async () => {
+			const custom = (view: string): Fixture =>
+				sheetBody(`${DATA}<customSheetViews><customSheetView guid="{1}">${view}</customSheetView></customSheetViews>`)
+
+			expect((await edited(custom(BOTH + BOTH_SELECTIONS), rows("delete", 0), ["customSheetViews"])).sheet).toContain(
+				`<customSheetView guid="{1}">${COL}<selection pane="topRight" activeCell="C4" sqref="C4:D5"/></customSheetView>`
+			)
+			expect(
+				(await edited(custom(`${ROW}<selection pane="bottomLeft" activeCell="A2" sqref="A2"/>`), rows("insert", 1))).sheet
+			).toContain(`${ROW}<selection pane="bottomLeft" activeCell="A3" sqref="A3"/>`)
+
+			const two = pane('ySplit="2" topLeftCell="A3" activePane="bottomRight"')
+
+			expect(await viewsOf(`${two}<selection pane="topRight" activeCell="A5" sqref="A5"/>`, rows("delete", 0))).toBe(
+				`${two.replace('ySplit="2" topLeftCell="A3"', 'ySplit="1" topLeftCell="A2"')}<selection pane="topRight" activeCell="A4" sqref="A4"/>`
+			)
+		})
+	})
+
 	it("moves controls' anchors and linked cells", async () => {
 		const xdr = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
 		const body =

@@ -83,15 +83,15 @@ export function shiftSplit(split: number, shift: AxisShift, first = 0): number {
 	return split - deleted(first, first + split, shift)
 }
 
-// The view's first row (column) after the edit: an index, not a cell, so rows inserted at it show there (and join a
-// frozen block it starts); rows inserted or deleted before it move it.
+// The first row (column) of the view, or of its scrolling pane, after the edit: an index, not a cell, so rows inserted
+// at it show there (and join a frozen block the view starts with); rows inserted or deleted before it move it.
 export function shiftViewStart(first: number, shift: AxisShift): number {
 	if (shift.type === "insert") return shift.at < first ? Math.min(first + shift.count, axisLimit(shift.axis) - 1) : first
 
 	return first - deleted(0, first, shift)
 }
 
-// A view index (active cell, top-left cell) after the edit: a deleted one goes to the first index after the run.
+// A view's cell (the active one) after the edit: a deleted one goes to the first index after the run.
 export function viewIndex(index: number, shift: AxisShift): number {
 	const next = shiftIndex(index, shift)
 
@@ -120,8 +120,8 @@ export function shiftView(view: XlsxSheetView, shift: AxisShift): XlsxSheetView 
 		const next = {
 			rows: rows ? shiftSplit(frozen.rows, shift, view.topRow) : frozen.rows,
 			cols: rows ? frozen.cols : shiftSplit(frozen.cols, shift, view.leftCol),
-			topLeftRow: rows ? viewIndex(frozen.topLeftRow, shift) : frozen.topLeftRow,
-			topLeftCol: rows ? frozen.topLeftCol : viewIndex(frozen.topLeftCol, shift)
+			topLeftRow: rows ? shiftViewStart(frozen.topLeftRow, shift) : frozen.topLeftRow,
+			topLeftCol: rows ? frozen.topLeftCol : shiftViewStart(frozen.topLeftCol, shift)
 		}
 
 		// The bottom-right pane starts at or after the split.
@@ -143,8 +143,8 @@ export function shiftView(view: XlsxSheetView, shift: AxisShift): XlsxSheetView 
 	let split = view.split
 
 	if (split !== undefined) {
-		const topLeftRow = rows ? viewIndex(split.topLeftRow, shift) : split.topLeftRow
-		const topLeftCol = rows ? split.topLeftCol : viewIndex(split.topLeftCol, shift)
+		const topLeftRow = rows ? shiftViewStart(split.topLeftRow, shift) : split.topLeftRow
+		const topLeftCol = rows ? split.topLeftCol : shiftViewStart(split.topLeftCol, shift)
 
 		if (topLeftRow !== split.topLeftRow || topLeftCol !== split.topLeftCol) split = { ...split, topLeftRow, topLeftCol }
 	}

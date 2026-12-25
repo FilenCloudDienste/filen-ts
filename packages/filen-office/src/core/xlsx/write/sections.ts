@@ -595,12 +595,15 @@ function paneSpec(view: XlsxSheetView): PaneSpec | null {
 	return rows > 0 || cols > 0 ? { state: "split", rows, cols, topLeftRow: split.topLeftRow, topLeftCol: split.topLeftCol } : null
 }
 
-function activePane(frozen: Pick<PaneSpec, "rows" | "cols">): string {
-	return frozen.rows > 0 && frozen.cols > 0 ? "bottomRight" : frozen.rows > 0 ? "bottomLeft" : "topRight"
+// The pane that scrolls on every split axis: the top-left one without a split.
+export function activePane(frozen: Pick<PaneSpec, "rows" | "cols">): string {
+	if (frozen.rows > 0) return frozen.cols > 0 ? "bottomRight" : "bottomLeft"
+
+	return frozen.cols > 0 ? "topRight" : "topLeft"
 }
 
 // The panes a split has: an active pane must be one of them.
-function paneExists(name: string, frozen: Pick<PaneSpec, "rows" | "cols">): boolean {
+export function paneExists(name: string, frozen: Pick<PaneSpec, "rows" | "cols">): boolean {
 	if (name === "topLeft") return true
 	if (name === "bottomRight") return frozen.rows > 0 && frozen.cols > 0
 	if (name === "bottomLeft") return frozen.rows > 0
@@ -631,10 +634,13 @@ function sameFrozen(a: Frozen, b: Frozen): boolean {
 	return a.rows === b.rows && a.cols === b.cols && a.topLeftRow === b.topLeftRow && a.topLeftCol === b.topLeftCol
 }
 
+// Positions compare in whole twips, as they are written.
 function sameSplit(a: XlsxSheetView["split"], b: XlsxSheetView["split"]): boolean {
 	if (a === undefined || b === undefined) return a === b
 
-	return a.x === b.x && a.y === b.y && a.topLeftRow === b.topLeftRow && a.topLeftCol === b.topLeftCol
+	const twips = (pixels: number): number => Math.round(pixels * TWIPS_PER_PIXEL)
+
+	return twips(a.x) === twips(b.x) && twips(a.y) === twips(b.y) && a.topLeftRow === b.topLeftRow && a.topLeftCol === b.topLeftCol
 }
 
 // A view's split window as written: frozen panes win over one.
@@ -799,7 +805,7 @@ function splicePanes(document: XmlDocument, node: number, editor: XmlEditor, vie
 }
 
 // The selection element the reader takes for the first view's model (the active pane's, else the first).
-function readSelection(document: XmlDocument, node: number): number {
+export function readSelection(document: XmlDocument, node: number): number {
 	const pane = childElement(document, node, "pane")
 	const active = pane < 0 ? undefined : (document.attribute(pane, "activePane") ?? "topLeft")
 	let found = -1
