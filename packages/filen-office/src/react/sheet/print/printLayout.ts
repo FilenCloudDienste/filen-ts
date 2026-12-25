@@ -107,7 +107,7 @@ export interface PrintJob {
 // Cells with content a printed page may hold (those inside it: its rows and columns, and the title rows and columns
 // repeated on it). A page past it is refused, nothing of it drawn: a bound against a file made to print one page for
 // ever, which no print of a real sheet reaches. The fullest page a named paper size gives is E (34 by 44 in, the
-// largest of pageSetup's paperSize, ECMA-376 Part 1 §18.3.1.63) at the least scale (10 %) with default rows (15 pt)
+// largest of pageSetup's paperSize, sheet/print/paper.ts) at the least scale (10 %) with default rows (15 pt)
 // and columns (48 pt): 2,112 rows by 510 columns, 1,077,120 cells. This is twice that.
 // Large pages are drawn in slices (printSlices.ts), so what a page holds costs time and output, not working memory.
 export const MAX_PAGE_CELLS = 2_097_152

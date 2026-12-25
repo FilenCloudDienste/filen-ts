@@ -132,6 +132,8 @@ export const previewSheetDataTools = {
 	previewSheetTableHeaderRow: "Header row",
 	/** Grid menu — style option: the table shows a total row */
 	previewSheetTableTotalRow: "Total row",
+	/** Label written into the sheet in the first cell of a table's new total row */
+	previewSheetTableTotalLabel: "Total",
 	/** Grid menu — style option: alternate rows are shaded */
 	previewSheetTableBandedRows: "Banded rows",
 	/** Grid menu — style option: alternate columns are shaded */

@@ -1,4 +1,5 @@
 import { parseHeaderFooter, type HeaderFooterRun, type HeaderFooterStyle } from "../../sheet/print/headerFooter"
+import { orientedPaper } from "../../sheet/print/paginate"
 import { paperSizeKnown } from "../../sheet/print/paper"
 import { readPageSetup, readTitles, type SheetPageSetup } from "../../sheet/print/setup"
 import { escapeAttribute } from "../../xml/index"
@@ -96,9 +97,8 @@ export class PageStyles {
 	private layout(setup: SheetPageSetup, paperGiven: boolean, header: boolean, footer: boolean): string {
 		const margins = setup.margins
 		const landscape = setup.orientation === "landscape"
-		const { width, height } = setup.paper
 		// The paper as the file names it; a sheet without pageSetup prints on the reader's own.
-		const paper = paperGiven ? (landscape ? [height, width] : [width, height]) : null
+		const paper = paperGiven ? orientedPaper(setup) : null
 		const print = ["objects", "charts", "drawings", "zero-values"]
 
 		if (setup.cellComments !== "none") print.push("annotations")
@@ -125,8 +125,8 @@ export class PageStyles {
 				["fo:margin-bottom", "0in"]
 			])}/>`
 		const properties = attributes([
-			["fo:page-width", paper === null ? undefined : points(paper[0] ?? 0)],
-			["fo:page-height", paper === null ? undefined : points(paper[1] ?? 0)],
+			["fo:page-width", paper === null ? undefined : points(paper.width)],
+			["fo:page-height", paper === null ? undefined : points(paper.height)],
 			["style:print-orientation", landscape ? "landscape" : "portrait"],
 			["fo:margin-top", inches(header ? margins.header : margins.top)],
 			["fo:margin-bottom", inches(footer ? margins.footer : margins.bottom)],

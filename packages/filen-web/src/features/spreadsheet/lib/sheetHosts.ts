@@ -14,6 +14,7 @@ import { sheetLocaleOf } from "@/features/spreadsheet/formulaBar/sheetLocale"
 import { loadedRegionalLanguage } from "@/features/office/lib/regionalFormat"
 import { recoverIfNewerBuild } from "@/lib/appUpdate"
 import { officeChartText } from "@/features/office/lib/chartText"
+import { sheetText } from "@/features/spreadsheet/lib/sheetText"
 import { isTextSheetKind } from "@/features/spreadsheet/lib/sheetKind"
 
 // Defined beside the other kind predicates so worker-free modules can use it; kept here for the modules that open a sheet.
@@ -189,12 +190,19 @@ export async function openSheet(
 	onEvent: (event: SheetEvent) => void
 ): Promise<SheetOpenResult> {
 	if (!isTextSheetKind(options.kind)) {
-		// Its charts name what the file leaves unnamed in the app's language.
+		const { settings } = options
+
+		// Its charts name what the file leaves unnamed in the app's language, and new tables are labelled in it.
 		return openWorkbook(
 			bytes,
-			options.settings?.chartText === undefined
-				? { ...options, settings: { ...options.settings, chartText: officeChartText() } }
-				: options,
+			{
+				...options,
+				settings: {
+					...settings,
+					chartText: settings?.chartText ?? officeChartText(),
+					sheetText: settings?.sheetText ?? sheetText()
+				}
+			},
 			onEvent
 		)
 	}

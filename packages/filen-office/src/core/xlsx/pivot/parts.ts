@@ -3,6 +3,7 @@ import { SHEET_MAX_COLS, type SheetRange } from "../../sheet/protocol"
 import { columnName } from "../../sheet/refs/cellRef"
 import {
 	PIVOT_FUNCTIONS,
+	PIVOT_TEXT_EN,
 	compareItems,
 	itemKey,
 	pivotTable,
@@ -489,7 +490,7 @@ export function readPivotDefinition(
 	const rowHeaderCaption = textAttr(document, root, "rowHeaderCaption")
 	const colHeaderCaption = textAttr(document, root, "colHeaderCaption")
 	const captions: PivotCaptions = {
-		values: textAttr(document, root, "dataCaption") ?? "Values",
+		values: textAttr(document, root, "dataCaption") ?? PIVOT_TEXT_EN.values,
 		...(grandTotalCaption !== undefined && { grandTotal: grandTotalCaption }),
 		...(rowHeaderCaption !== undefined && { rowHeader: rowHeaderCaption }),
 		...(colHeaderCaption !== undefined && { colHeader: colHeaderCaption }),
@@ -787,7 +788,7 @@ export function readPivotDefinition(
 		dataFormats,
 		styleInfo: rawOf(document, childByLocal(document, root, "pivotTableStyleInfo")),
 		extLst: rawOf(document, childByLocal(document, root, "extLst")),
-		dataCaption: textAttr(document, root, "dataCaption") ?? "Values",
+		dataCaption: textAttr(document, root, "dataCaption") ?? PIVOT_TEXT_EN.values,
 		attributes: { other, form },
 		rewriteRefusal,
 		refreshRefusal,
@@ -1042,6 +1043,19 @@ export function locationMarkup(location: PivotLocation): string {
 const DEFAULT_STYLE =
 	'<pivotTableStyleInfo name="PivotStyleLight16" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>'
 
+// A new table's own captions, those that differ from what a table without them shows (dataCaption is always written).
+function captionAttributes(captions: PivotCaptions | undefined): string {
+	const own: readonly (readonly [string, string | undefined, string])[] = [
+		["grandTotalCaption", captions?.grandTotal, PIVOT_TEXT_EN.grandTotal],
+		["rowHeaderCaption", captions?.rowHeader, PIVOT_TEXT_EN.rowLabels],
+		["colHeaderCaption", captions?.colHeader, PIVOT_TEXT_EN.columnLabels]
+	]
+
+	return own
+		.map(([name, caption, shown]) => (caption === undefined || caption === shown ? "" : ` ${name}="${xstringAttribute(caption)}"`))
+		.join("")
+}
+
 // A pivot table part for `layout` over a cache of `fields` (each field's items as the cache lists them).
 export function tablePart(options: {
 	readonly strict: boolean
@@ -1115,7 +1129,8 @@ export function tablePart(options: {
 	const tableForm = kept?.form ?? (layout.compact ? ' outline="1" outlineData="1"' : ' compact="0" compactData="0"')
 	const settings =
 		kept === null
-			? ' applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" multipleFieldFilters="0"'
+			? ' applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" multipleFieldFilters="0"' +
+				captionAttributes(layout.captions)
 			: kept.other
 
 	return encodeUtf8(

@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from "vitest"
 import { builtInTableStyle, tableExpansion, type SheetTableLayout } from "../core/sheet/tables"
 import { columnReference } from "../core/xlsx/edit/tables"
-import type { SheetCommand, SheetCommandResult, SheetOpened, SheetRange, SheetRenderStyle, SheetStyleAppend } from "../core/sheet/protocol"
+import { PIVOT_TEXT_EN } from "../core/sheet/pivot/compute"
+import type {
+	SheetCommand,
+	SheetCommandResult,
+	SheetOpened,
+	SheetSessionApi,
+	SheetRange,
+	SheetRenderStyle,
+	SheetStyleAppend
+} from "../core/sheet/protocol"
 import { applyTint } from "../core/sheet/style/color"
 import { SheetGridModel } from "../react/sheet/model"
 import { cells, firstTile, openFixture, savedBytes, tileEntry, tileTexts } from "./sheetSessionFixtures"
@@ -245,6 +254,32 @@ describe("table.totals", () => {
 		expect(await savedTable(opened)).not.toContain("totals")
 		expect((await texts(opened)).get("4,0")).toBeUndefined()
 		opened.session.close()
+	})
+
+	it("labels a first totals row in the app's language, and keeps the label the table remembers", async () => {
+		const settings = { sheetText: { pivot: PIVOT_TEXT_EN, tableTotal: "Ergebnis" } }
+		const show = async (session: SheetSessionApi, sheet: number, shown: boolean): Promise<void> => {
+			ok(await session.command({ type: "table.totals", sheet, row: 1, col: 0, show: shown }))
+		}
+		const first = await openFixture(fixture(), { settings })
+		const sheet = first.info.sheets[0]?.id ?? 0
+
+		await first.session.intent()
+		await show(first.session, sheet, true)
+		expect((await texts(first)).get("4,0")).toBe("Ergebnis")
+		await show(first.session, sheet, false)
+
+		const saved = await savedBytes(first.session)
+
+		first.session.close()
+		expect(parts(saved)["xl/tables/table1.xml"]).toContain('totalsRowLabel="Ergebnis"')
+
+		const again = await openFixture(saved)
+
+		await again.session.intent()
+		await show(again.session, sheet, true)
+		expect((await texts(again)).get("4,0")).toBe("Ergebnis")
+		again.session.close()
 	})
 
 	it("shifts the cells below down when the row is not free; a single column takes no label", async () => {

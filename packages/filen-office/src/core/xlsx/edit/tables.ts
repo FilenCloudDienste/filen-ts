@@ -19,7 +19,7 @@ import { XmlEditor, XmlError, decodeUtf8, encodeUtf8, escapeAttribute, parseXml,
 import { resolveStructured, type SheetTable } from "../../ods/convert/structured"
 import { AnnotationWrites, DECLARATION, freePartName, partFolder } from "../comments/parts"
 import type { SheetStore } from "../model/store"
-import { decodeXstring, xstringAttribute } from "../model/strings"
+import { decodeXstring, encodeXstring, xstringAttribute } from "../model/strings"
 import { CellKind, FormulaKind, type XlsxSheetModel } from "../model/types"
 import { RefRefused } from "../refs/catalogue"
 import { childByLocal, childElements, editMarkup } from "../refs/markup"
@@ -982,8 +982,10 @@ export function tableTotals(
 			const end = nodes[last]
 
 			if (last > 0 && first !== undefined) {
-				editor.setAttribute(first, "totalsRowLabel", "Total")
-				totals[0] = { fn: "none", label: "Total", formula: undefined }
+				const label = encodeXstring(document.settings.sheetText?.tableTotal ?? "Total")
+
+				editor.setAttribute(first, "totalsRowLabel", label)
+				totals[0] = { fn: "none", label, formula: undefined }
 			}
 
 			if (end !== undefined) {

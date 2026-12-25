@@ -87,6 +87,12 @@ export const previewSheetPivot = {
 	previewSheetPivotFnStdDevp: "StdDevp",
 	previewSheetPivotFnVar: "Var",
 	previewSheetPivotFnVarp: "Varp",
+	/** Label a new PivotTable writes into the sheet above its row items */
+	previewSheetPivotRowLabels: "Row Labels",
+	/** Label a new PivotTable writes into the sheet above its column items */
+	previewSheetPivotColumnLabels: "Column Labels",
+	/** Heading a PivotTable writes into the sheet above a value field, as "Sum of Sales"; {{function}} is the summary function's name (Sum, Count, Average…), {{field}} the name of the summarized column */
+	previewSheetPivotDataField: "{{function}} of {{field}}",
 	/** Toast — a PivotTable edit refused for what it holds */
 	previewSheetPivotUnsupported: "This PivotTable uses features that can't be changed here.",
 	/** Toast — the PivotTable would cover cells in use */

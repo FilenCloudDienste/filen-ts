@@ -28,24 +28,39 @@ export const PIVOT_FUNCTIONS: readonly PivotFunction[] = [
 	"varp"
 ]
 
-// The caption Excel gives a data field ("Sum of Sales").
-const FUNCTION_CAPTIONS: Readonly<Record<PivotFunction, string>> = {
-	sum: "Sum",
-	count: "Count",
-	average: "Average",
-	max: "Max",
-	min: "Min",
-	product: "Product",
-	countNums: "Count",
-	stdDev: "StdDev",
-	stdDevp: "StdDevp",
-	var: "Var",
-	varp: "Varp"
+// The words of a new table and of the data fields added to one.
+export interface PivotText {
+	readonly rowLabels: string
+	readonly columnLabels: string
+	readonly grandTotal: string
+	readonly values: string
+	// A data field's name, "{function}" and "{field}" filled in.
+	readonly dataField: string
+	readonly functions: Readonly<Record<PivotFunction, string>>
 }
 
-export const PIVOT_ROW_LABELS = "Row Labels"
-export const PIVOT_COLUMN_LABELS = "Column Labels"
-export const PIVOT_GRAND_TOTAL = "Grand Total"
+// Excel's in English: also what a table without captions of its own shows.
+export const PIVOT_TEXT_EN: PivotText = {
+	rowLabels: "Row Labels",
+	columnLabels: "Column Labels",
+	grandTotal: "Grand Total",
+	values: "Values",
+	dataField: "{function} of {field}",
+	functions: {
+		sum: "Sum",
+		count: "Count",
+		average: "Average",
+		max: "Max",
+		min: "Min",
+		product: "Product",
+		countNums: "Count",
+		stdDev: "StdDev",
+		stdDevp: "StdDevp",
+		var: "Var",
+		varp: "Varp"
+	}
+}
+
 export const PIVOT_BLANK = "(blank)"
 export const PIVOT_ALL = "(All)"
 export const PIVOT_MULTIPLE = "(Multiple Items)"
@@ -259,8 +274,8 @@ export interface PivotLayout {
 
 // A caption for a data field that nothing in `taken` has ("Sum of Sales", then "Sum of Sales2"): the layout's other data
 // fields and the source's field names, as Excel refuses a data field named as a field.
-export function dataFieldName(fn: PivotFunction, fieldName: string, taken: ReadonlySet<string>): string {
-	const base = `${FUNCTION_CAPTIONS[fn]} of ${fieldName}`
+export function dataFieldName(fn: PivotFunction, fieldName: string, taken: ReadonlySet<string>, text: PivotText = PIVOT_TEXT_EN): string {
+	const base = text.dataField.replace(/\{(function|field)\}/g, (_, part) => (part === "function" ? text.functions[fn] : fieldName))
 	let name = base
 
 	for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base}${String(n)}`
@@ -471,13 +486,25 @@ function shownValue(result: PivotOutValue | null, data: PivotDataField, captions
 }
 
 // The item of `field` a GETPIVOTDATA argument names: a number names the number item equal to it (a date its serial),
-// a logical value the logical item, text the item shown as that text, case aside ("(blank)" the blank item); -1 for
-// none.
+// a logical value the logical item, text the item shown as that text, case aside ("(blank)" the blank item), or else
+// the one shown as that text without outer spaces, or with outer spaces of its own; -1 for none.
 export function pivotItemOf(field: PivotField, value: number | string | boolean): number {
 	if (typeof value === "string") {
-		const text = value.trim().toLowerCase()
+		const asked = value.toLowerCase()
+		const text = asked.trim()
+		let bare = -1
+		let spaced = -1
 
-		return field.items.findIndex(item => item.label.toLowerCase() === text)
+		for (let index = 0; index < field.items.length; index++) {
+			const label = field.items[index]?.label.toLowerCase() ?? ""
+
+			if (label === asked) return index
+			if (text === "") continue
+			if (label === text) bare = bare < 0 ? index : bare
+			else if (spaced < 0 && label.trim() === text) spaced = index
+		}
+
+		return bare < 0 ? spaced : bare
 	}
 
 	if (typeof value === "boolean") return field.items.findIndex(item => item.kind === "boolean" && item.number === (value ? 1 : 0))
@@ -895,12 +922,28 @@ function pivotAggregates(
 	return accs
 }
 
+// The captions of the first row, over the column labels, from the first data column on: a column each, however few the
+// columns are. `names`: the source's fields.
+export function columnCaptions(layout: PivotLayout, names: readonly string[]): string[] {
+	const fields = layout.cols.filter(field => names[field] !== undefined)
+
+	if (fields.length === 0) return []
+	if (layout.compact) return [layout.captions?.colHeader ?? PIVOT_TEXT_EN.columnLabels]
+
+	const captions = fields.map(field => layout.fieldCaptions?.get(field) ?? names[field] ?? "")
+
+	if (layout.values.filter(value => names[value.field] !== undefined).length > 1)
+		captions.push(layout.captions?.values ?? PIVOT_TEXT_EN.values)
+
+	return captions
+}
+
 // What the layout shows of `table`; null when it is larger than a sheet or than one edit writes.
 export function computePivot(table: PivotTable, layout: PivotLayout): PivotOutput | null {
 	const { fields } = table
 	const captions: PivotCaptions = layout.captions ?? {}
 	const fieldName = (field: number): string => layout.fieldCaptions?.get(field) ?? fields[field]?.name ?? ""
-	const grandTotal = captions.grandTotal ?? PIVOT_GRAND_TOTAL
+	const grandTotal = captions.grandTotal ?? PIVOT_TEXT_EN.grandTotal
 	const rowFields = layout.rows.filter(field => fields[field] !== undefined)
 	const colFields = layout.cols.filter(field => fields[field] !== undefined)
 	const values = layout.values.filter(value => fields[value.field] !== undefined)
@@ -1005,7 +1048,11 @@ export function computePivot(table: PivotTable, layout: PivotLayout): PivotOutpu
 	const firstDataRow = C > 0 ? 1 + levels : 1
 	const firstDataCol = R > 0 ? (layout.compact ? 1 : R) : C > 0 ? 1 : 0
 	const outRows = firstDataRow + rowEntries.length
-	const outCols = Math.max(firstDataCol + colEntries.length, firstDataCol === 0 ? 1 : firstDataCol)
+	const headings = columnCaptions(
+		layout,
+		fields.map(field => field.name)
+	)
+	const outCols = Math.max(firstDataCol + Math.max(colEntries.length, headings.length), 1)
 
 	if (outRows > SHEET_MAX_ROWS || outCols > SHEET_MAX_COLS || outRows * outCols > SHEET_MAX_EDIT_CELLS) return null
 
@@ -1029,14 +1076,9 @@ export function computePivot(table: PivotTable, layout: PivotLayout): PivotOutpu
 	if (C > 0) {
 		if (V === 1) text(0, 0, valueName(0), true)
 
-		if (layout.compact) text(0, firstDataCol, captions.colHeader ?? PIVOT_COLUMN_LABELS, true)
-		else {
-			colFields.forEach((field, k) => {
-				text(0, firstDataCol + k, fieldName(field), true)
-			})
-
-			if (V > 1) text(0, firstDataCol + C, captions.values ?? "Values", true)
-		}
+		headings.forEach((heading, k) => {
+			text(0, firstDataCol + k, heading, true)
+		})
 
 		const started: number[] = []
 
@@ -1080,7 +1122,7 @@ export function computePivot(table: PivotTable, layout: PivotLayout): PivotOutpu
 
 	// The row labels' heading.
 	if (R > 0) {
-		if (layout.compact) text(firstDataRow - 1, 0, captions.rowHeader ?? PIVOT_ROW_LABELS, true)
+		if (layout.compact) text(firstDataRow - 1, 0, captions.rowHeader ?? PIVOT_TEXT_EN.rowLabels, true)
 		else
 			rowFields.forEach((field, k) => {
 				text(firstDataRow - 1, k, fieldName(field), true)

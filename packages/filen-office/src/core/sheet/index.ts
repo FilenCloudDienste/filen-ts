@@ -305,7 +305,7 @@ export {
 	shownDefinedName,
 	type DefinedNameProblem
 } from "./definedNames"
-export { PIVOT_FUNCTIONS, type PivotFunction } from "./pivot/compute"
+export { PIVOT_FUNCTIONS, type PivotFunction, type PivotText } from "./pivot/compute"
 export {
 	PIVOT_LIST_ITEMS,
 	type SheetPivotArea,

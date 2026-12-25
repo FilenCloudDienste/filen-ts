@@ -4,6 +4,7 @@ import type { SheetLossyFeature } from "../ods/convert/report"
 import type { ByteSource } from "../opc/io"
 import type { Slicing } from "../slicing"
 import type { NumFmtLocale } from "./numfmt/locale"
+import type { PivotText } from "./pivot/compute"
 
 // The spreadsheet engine as a renderer and an app call it, whether it runs in a worker (web) or on the calling
 // thread (mobile, under Hermes). Every message is plain data: numbers, strings, plain objects and typed arrays.
@@ -1189,6 +1190,8 @@ export interface SheetLocale {
 	// Between function arguments as typed ("," or ";").
 	readonly argument: string
 	readonly dateOrder: "mdy" | "dmy" | "ymd"
+	// The locale groups an integer's digits by three, then by two (12,34,567).
+	readonly indianGrouping?: true
 	// The currency symbols text reads as a number with ("$4.00"+1, "5 €"*1). Without them, "$" where "." is the
 	// decimal point.
 	readonly currencies?: readonly string[]
@@ -1197,6 +1200,13 @@ export interface SheetLocale {
 	// date typed in the locale's order takes built-in 14 (22 with h:mm after it). Without it, en-US's with `decimal`
 	// and `group`. Codes in files are never changed.
 	readonly numFmt?: NumFmtLocale
+}
+
+// The words tables write into cells. They are stored in the file with the table, which keeps them from then on.
+export interface SheetText {
+	readonly pivot: PivotText
+	// The label of a table's total row.
+	readonly tableTotal: string
 }
 
 export interface SheetSessionSettings {
@@ -1208,6 +1218,8 @@ export interface SheetSessionSettings {
 	// What charts show where the file names nothing (unnamed series, automatic titles), in the app's language;
 	// English without it.
 	readonly chartText?: ChartText
+	// What a new pivot table and a table's first total row are labelled with, in the app's language; English without it.
+	readonly sheetText?: SheetText
 	// The user's custom lists (Excel's Edit Custom Lists, Calc's Sort Lists), each its items in order: the fill
 	// handle and the Series dialog's AutoFill step through them as through the day and month names.
 	readonly fillLists?: readonly (readonly string[])[]
@@ -1322,9 +1334,9 @@ export interface SheetOpenOptions {
 	readonly editSigned?: boolean
 	// The in-thread host's slices (a worker host slices on its own).
 	readonly slicing?: Slicing
-	// A worker host's macrotask turns, where `slicing` is absent: work that ends once another call is queued (its
-	// caller asks again) and the formula engine's build (tiles are answered meanwhile) yield at them, as requests reach
-	// a worker only between turns.
+	// A worker host's macrotask turns, where `slicing` is absent: the background load, the formula engine's build (tiles
+	// are answered meanwhile) and work that ends once another call is queued (its caller asks again) yield at them, as
+	// requests reach a worker only between turns.
 	readonly turns?: Slicing
 	readonly signal?: SheetAbortSignal
 }

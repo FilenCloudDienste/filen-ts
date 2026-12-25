@@ -1,15 +1,19 @@
 import { partKey } from "../../opc/partNames"
 import {
 	PIVOT_FUNCTIONS,
+	PIVOT_TEXT_EN,
+	columnCaptions,
 	computePivot,
 	dataFieldName,
 	pivotTableBytes,
 	sortedItems,
+	type PivotCaptions,
 	type PivotDataField,
 	type PivotLayout,
 	type PivotOutCell,
 	type PivotOutput,
-	type PivotTable
+	type PivotTable,
+	type PivotText
 } from "../../sheet/pivot/compute"
 import type { PivotSnapshot } from "../../sheet/formula/functions/pivotData"
 import {
@@ -283,7 +287,13 @@ function sourceText(source: Pick<Source, "sheetName" | "ref" | "name">): string 
 // --- Layouts ---
 
 // The layout a command asks for, made sound: fields that exist, each in one area, captions unique.
-function layoutOf(asked: SheetPivotLayout, table: PivotTable, compact: boolean, base: PivotLayout | null): PivotLayout {
+function layoutOf(
+	asked: SheetPivotLayout,
+	table: PivotTable,
+	compact: boolean,
+	base: Partial<PivotLayout>,
+	text: PivotText | undefined
+): PivotLayout {
 	const count = table.fields.length
 	const used = new Set<number>()
 	const take = (fields: readonly number[]): number[] =>
@@ -309,7 +319,7 @@ function layoutOf(asked: SheetPivotLayout, table: PivotTable, compact: boolean, 
 		const name =
 			wanted !== undefined && wanted.trim() !== "" && !taken.has(wanted.toLowerCase())
 				? wanted
-				: dataFieldName(value.fn, table.fields[value.field]?.name ?? "", taken)
+				: dataFieldName(value.fn, table.fields[value.field]?.name ?? "", taken, text)
 
 		taken.add(name.toLowerCase())
 		values.push({ field: value.field, fn: value.fn, name })
@@ -326,11 +336,11 @@ function layoutOf(asked: SheetPivotLayout, table: PivotTable, compact: boolean, 
 		filters,
 		hidden,
 		compact: asked.compact ?? compact,
-		rowGrandTotals: base?.rowGrandTotals ?? true,
-		colGrandTotals: base?.colGrandTotals ?? true,
-		noSubtotals: new Set([...(base?.noSubtotals ?? [])].filter(field => field < count)),
-		...(base?.captions !== undefined && { captions: base.captions }),
-		...(base?.fieldCaptions !== undefined && {
+		rowGrandTotals: base.rowGrandTotals ?? true,
+		colGrandTotals: base.colGrandTotals ?? true,
+		noSubtotals: new Set([...(base.noSubtotals ?? [])].filter(field => field < count)),
+		...(base.captions !== undefined && { captions: base.captions }),
+		...(base.fieldCaptions !== undefined && {
 			fieldCaptions: new Map([...base.fieldCaptions].filter(([field]) => field < count))
 		})
 	}
@@ -490,6 +500,34 @@ function overlaps(a: SheetRange, b: SheetRange): boolean {
 
 function inside(range: SheetRange, row: number, col: number): boolean {
 	return row >= range.startRow && row <= range.endRow && col >= range.startCol && col <= range.endCol
+}
+
+// The cells right of a stored area that hold the table's own captions: an area stored only as wide as the table's columns
+// leaves out the captions over them that are more. In any case, as a refresh writes the source's header and the cache keeps
+// the name it had. A cell holding anything else there is not the table's.
+async function captionsBeside(document: XlsxDocument, sheet: SheetId, definition: PivotDefinition): Promise<SheetRange[]> {
+	const { ref, firstDataCol } = definition.location
+	const captions = columnCaptions(definition.layout, definition.fieldNames)
+	const beside: SheetRange[] = []
+
+	if (firstDataCol + captions.length <= ref.endCol - ref.startCol + 1) return beside
+
+	const model = await document.ready(sheet)
+	const row = ref.startRow
+
+	captions.forEach((caption, index) => {
+		const col = ref.startCol + firstDataCol + index
+
+		if (col <= ref.endCol || col >= SHEET_MAX_COLS) return
+
+		const { kind, value, formula } = document.state(sheet, row, col)
+		const typed = formula < 0 && (kind === CellKind.SHARED_STRING || kind === CellKind.INLINE_STRING)
+
+		if (typed && fieldKey(document.stringOf(model, kind, value)) === fieldKey(caption))
+			beside.push({ startRow: row, startCol: col, endRow: row, endCol: col })
+	})
+
+	return beside
 }
 
 // Writes the table's cells at `location` over what `previous` covered (cleared where the new table leaves it): the
@@ -806,7 +844,18 @@ async function createPivot(
 
 	if ("reason" in source) return refused(source)
 
-	const layout = layoutOf(command.layout ?? { rows: [], cols: [], filters: [], values: [], hidden: [] }, source.table, true, null)
+	const text = document.settings.sheetText?.pivot
+	const captions: PivotCaptions | undefined =
+		text === undefined
+			? undefined
+			: { grandTotal: text.grandTotal, rowHeader: text.rowLabels, colHeader: text.columnLabels, values: text.values }
+	const layout = layoutOf(
+		command.layout ?? { rows: [], cols: [], filters: [], values: [], hidden: [] },
+		source.table,
+		true,
+		captions === undefined ? {} : { captions },
+		text
+	)
 	const output = computePivot(source.table, layout)
 
 	if (output === null) return refused({ reason: "tooLarge", detail: "pivot" })
@@ -955,7 +1004,7 @@ async function createPivot(
 				fields,
 				layout,
 				dataFormats: [],
-				dataCaption: "Values",
+				dataCaption: captions?.values ?? PIVOT_TEXT_EN.values,
 				styleInfo: null,
 				extLst: null,
 				attributes: null
@@ -1176,7 +1225,13 @@ async function updatePivot(
 	const places = ownPlaces.map(field => toNow[field] ?? -1)
 	const filteredHidden = fieldFilter?.hidden ?? null
 	const base = rewrite
-		? layoutOf(placedLayout(command.layout, toNow), source.table, definition.layout.compact, placedBase(definition.layout, places))
+		? layoutOf(
+				placedLayout(command.layout, toNow),
+				source.table,
+				definition.layout.compact,
+				placedBase(definition.layout, places),
+				document.settings.sheetText?.pivot
+			)
 		: filteredHidden === null
 			? definition.layout
 			: {
@@ -1281,7 +1336,9 @@ async function updatePivot(
 	// An empty table wrote nothing in its placeholder but its report filters: what is there now is not the table's.
 	const old = definition.layout
 	const wasEmpty = old.rows.length === 0 && old.cols.length === 0 && old.values.length === 0
-	const previous = wasEmpty ? filterRanges(definition.location) : covered(definition.location)
+	const previous = wasEmpty
+		? filterRanges(definition.location)
+		: [...covered(definition.location), ...(await captionsBeside(document, sheet, definition))]
 	const location = bodyLocation({ row: definition.location.ref.startRow, col: definition.location.ref.startCol }, output)
 
 	if (location === null) return refused({ reason: "tooLarge", detail: "pivot" })

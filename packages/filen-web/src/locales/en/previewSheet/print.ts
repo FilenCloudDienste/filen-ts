@@ -36,8 +36,8 @@ export const previewSheetPrint = {
 	previewSheetPrintPaperA3: "A3 (297 × 420 mm)",
 	/** Print dialog — paper size: A5, 148 × 210 mm */
 	previewSheetPrintPaperA5: "A5 (148 × 210 mm)",
-	/** Print dialog — paper size: B5, 176 × 250 mm */
-	previewSheetPrintPaperB5: "B5 (176 × 250 mm)",
+	/** Print dialog — paper size: B5 of the Japanese standard (JIS B5, not ISO B5), 182 × 257 mm */
+	previewSheetPrintPaperB5: "B5 (JIS) 182 × 257 mm",
 	/** Print dialog — paper size the file names that is not in the list above; {{size}} is its number in the file */
 	previewSheetPrintPaperOther: "Paper size {{size}}",
 	/** Print dialog — label of the orientation choice */

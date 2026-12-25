@@ -1,5 +1,9 @@
-// Paper sizes in points (1/72 in), portrait: width then height. ST_PaperSize as ECMA-376 Part 1 §18.3.1.63 lists it
-// for pageSetup's paperSize (values 48 and 49 are not defined there). A size the table lacks prints on Letter, the
+// Paper sizes in points (1/72 in), portrait: width then height; the rotated sizes, wider than tall, as they lie. What
+// pageSetup's paperSize numbers mean to Office, [MS-OI29500] §2.1.638 (h), which are Windows' DMPAPER numbers
+// (learn.microsoft.com "Paper Sizes", LOCALE_IPAPERSIZE), and not those of ECMA-376 Part 1 §18.3.1.63 where the two
+// differ (12, 13, 43, 50, 51, 54, 56 and everything above 68). Where the two Microsoft lists differ, Windows': 12,
+// B4 (JIS), is 257 x 364 mm (250 x 354 in [MS-OI29500], whose own rotated form of it, 79, is 364 x 257). 48 and 49 are
+// reserved; 71-74, 84-87, 91, 92 and 106-108 have no size in either list. A size the table lacks prints on Letter, the
 // attribute's default.
 
 const INCH = 72
@@ -25,8 +29,8 @@ const SIZES: ReadonlyMap<number, readonly [number, number]> = new Map([
 	[9, mm(210, 297)],
 	[10, mm(210, 297)],
 	[11, mm(148, 210)],
-	[12, mm(250, 353)],
-	[13, mm(176, 250)],
+	[12, mm(257, 364)],
+	[13, mm(182, 257)],
 	[14, inches(8.5, 13)],
 	[15, mm(215, 275)],
 	[16, inches(10, 14)],
@@ -56,18 +60,18 @@ const SIZES: ReadonlyMap<number, readonly [number, number]> = new Map([
 	[40, inches(8.5, 12)],
 	[41, inches(8.5, 13)],
 	[42, mm(250, 353)],
-	[43, mm(200, 148)],
+	[43, mm(100, 148)],
 	[44, inches(9, 11)],
 	[45, inches(10, 11)],
 	[46, inches(15, 11)],
 	[47, mm(220, 220)],
-	[50, inches(9.275, 12)],
-	[51, inches(9.275, 15)],
+	[50, inches(9.5, 12)],
+	[51, inches(9.5, 15)],
 	[52, inches(11.69, 18)],
 	[53, mm(236, 322)],
-	[54, inches(8.275, 11)],
+	[54, inches(8.5, 11)],
 	[55, mm(210, 297)],
-	[56, inches(9.275, 12)],
+	[56, inches(9.5, 12)],
 	[57, mm(227, 356)],
 	[58, mm(305, 487)],
 	[59, inches(8.5, 12.69)],
@@ -79,7 +83,44 @@ const SIZES: ReadonlyMap<number, readonly [number, number]> = new Map([
 	[65, mm(201, 276)],
 	[66, mm(420, 594)],
 	[67, mm(297, 420)],
-	[68, mm(322, 445)]
+	[68, mm(322, 445)],
+	[69, mm(200, 148)],
+	[70, mm(105, 148)],
+	[75, inches(11, 8.5)],
+	[76, mm(420, 297)],
+	[77, mm(297, 210)],
+	[78, mm(210, 148)],
+	[79, mm(364, 257)],
+	[80, mm(257, 182)],
+	[81, mm(148, 100)],
+	[82, mm(148, 200)],
+	[83, mm(148, 105)],
+	[88, mm(128, 182)],
+	[89, mm(182, 128)],
+	[90, inches(12, 11)],
+	[93, mm(146, 215)],
+	[94, mm(97, 151)],
+	[95, mm(97, 151)],
+	[96, mm(102, 165)],
+	[97, mm(102, 176)],
+	[98, mm(125, 176)],
+	[99, mm(110, 208)],
+	[100, mm(110, 220)],
+	[101, mm(120, 230)],
+	[102, mm(160, 230)],
+	[103, mm(120, 309)],
+	[104, mm(229, 324)],
+	[105, mm(324, 458)],
+	[109, mm(165, 102)],
+	[110, mm(176, 102)],
+	[111, mm(176, 125)],
+	[112, mm(208, 110)],
+	[113, mm(220, 110)],
+	[114, mm(230, 120)],
+	[115, mm(230, 160)],
+	[116, mm(309, 120)],
+	[117, mm(324, 229)],
+	[118, mm(458, 324)]
 ])
 
 export const LETTER = 1

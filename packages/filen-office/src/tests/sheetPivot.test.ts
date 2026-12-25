@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { unzipSync, zipSync } from "fflate"
-import type { SheetSessionApi } from "../core/sheet/protocol"
+import { PIVOT_TEXT_EN } from "../core/sheet/pivot/compute"
+import type { SheetSessionApi, SheetText } from "../core/sheet/protocol"
 import type { SheetPivotLayout } from "../core/xlsx/pivot/protocol"
 import { decodeUtf8, encodeUtf8 } from "../core/xml/index"
 import { odsBytes, table as odsTable } from "./odsFixtures"
@@ -42,6 +43,55 @@ const DATA_BODY =
 const DATA: Fixture = { sheets: [{ name: "Data", body: DATA_BODY }] }
 const SOURCE = { startRow: 0, startCol: 0, endRow: 5, endCol: 2 }
 const BY_REGION = { rows: [0], cols: [], filters: [], values: [{ field: 2, fn: "sum" as const }], hidden: [] }
+
+const PIVOT_PART = "xl/pivotTables/pivotTable1.xml"
+// Region by Year and Quarter in tabular form, and the same with items hidden that no record is left without.
+const QUARTERS = { startRow: 0, startCol: 0, endRow: 2, endCol: 3 }
+const CROSSED: SheetPivotLayout = {
+	rows: [0],
+	cols: [1, 2],
+	filters: [],
+	values: [{ field: 3, fn: "sum" }],
+	hidden: [],
+	compact: false
+}
+const NO_RECORD: SheetPivotLayout = {
+	...CROSSED,
+	hidden: [
+		{ field: 0, keys: ["seast"] },
+		{ field: 1, keys: ["n2025"] }
+	]
+}
+
+const GERMAN: SheetText = {
+	pivot: {
+		rowLabels: "Zeilenbeschriftungen",
+		columnLabels: "Spaltenbeschriftungen",
+		grandTotal: "Gesamtergebnis",
+		values: "Werte",
+		dataField: "{function} von {field}",
+		functions: { ...PIVOT_TEXT_EN.functions, sum: "Summe", count: "Anzahl" }
+	},
+	tableTotal: "Ergebnis"
+}
+
+async function quarters(): Promise<{ readonly session: SheetSessionApi; readonly sheet: number }> {
+	const { session, info } = await openFixture({
+		sheets: [
+			{
+				name: "Data",
+				body:
+					"<sheetData>" +
+					`<row r="1">${inline("A1", "Region")}${inline("B1", "Year")}${inline("C1", "Quarter")}${inline("D1", "Sales")}</row>` +
+					`<row r="2">${inline("A2", "East")}<c r="B2"><v>2024</v></c>${inline("C2", "Q1")}<c r="D2"><v>1</v></c></row>` +
+					`<row r="3">${inline("A3", "West")}<c r="B3"><v>2025</v></c>${inline("C3", "Q2")}<c r="D3"><v>2</v></c></row>` +
+					"</sheetData>"
+			}
+		]
+	})
+
+	return { session, sheet: info.sheets[0]?.id ?? 0 }
+}
 
 async function texts(session: SheetSessionApi, sheet: number): Promise<Map<string, string>> {
 	const { tiles } = await session.tiles(sheet, Uint32Array.of(0, 0))
@@ -506,6 +556,41 @@ describe("pivot tables", () => {
 		session.close()
 	})
 
+	it("answers GETPIVOTDATA for each of the table's own labels, those with outer spaces too", async () => {
+		const { session, info } = await openFixture(DATA)
+		const sheet = info.sheets[0]?.id ?? 0
+		const regions = ["East ", "West", "West ", "West", "East "]
+
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells(regions.map((region, index) => [index + 1, 0, region] as const))
+			})
+		)
+		changeOf(
+			await session.command({ type: "pivot.create", sheet, range: SOURCE, target: { sheet, row: 0, col: 5 }, layout: BY_REGION })
+		)
+		changeOf(
+			await session.command({
+				type: "cells.set",
+				sheet,
+				cells: cells([1, 2, 3].map(row => [row, 7, `=GETPIVOTDATA("Sales",$F$1,"Region",F${String(row + 1)})`] as const))
+			})
+		)
+
+		const shown = await texts(session, sheet)
+
+		expect([1, 2, 3].map(row => [shown.get(`${String(row)},5`), shown.get(`${String(row)},6`), shown.get(`${String(row)},7`)])).toEqual(
+			[
+				["East ", "13", "13"],
+				["West", "27", "27"],
+				["West ", "5", "5"]
+			]
+		)
+		session.close()
+	})
+
 	it("reads a refreshed-on-load table's source for GETPIVOTDATA only while its range is as the file has it", async () => {
 		const first = await openFixture({
 			sheets: [
@@ -811,6 +896,186 @@ describe("pivot tables", () => {
 		).toBe("pivotOverlap")
 		changeOf(await session.command({ type: "cells.set", sheet: data, cells: cells([[0, 1, ""]]) }))
 		expect(refusalOf(await session.command({ type: "pivot.create", sheet: data, range: SOURCE, target: null }))).toBe("pivotSource")
+		session.close()
+	})
+
+	it("covers the captions over fewer columns than they are: filtered to no record and back, beside a user's cell", async () => {
+		const { session, sheet } = await quarters()
+		const update = (layout: SheetPivotLayout) => session.command({ type: "pivot.update", sheet, part: PIVOT_PART, layout })
+
+		changeOf(
+			await session.command({ type: "pivot.create", sheet, range: QUARTERS, target: { sheet, row: 0, col: 5 }, layout: CROSSED })
+		)
+		changeOf(await update(NO_RECORD))
+		expect((await session.layout(sheet)).extensions?.pivots?.[0]?.range).toEqual({ startRow: 0, startCol: 5, endRow: 3, endCol: 7 })
+		expect((await texts(session, sheet)).get("0,7")).toBe("Quarter")
+		changeOf(await update(CROSSED))
+
+		// Narrow again, with a cell of the user's where a wider table's caption would go.
+		changeOf(await update({ ...CROSSED, cols: [] }))
+		expect((await texts(session, sheet)).get("0,7")).toBeUndefined()
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 7, "MINE"]]) }))
+		expect(refusalOf(await update(NO_RECORD))).toBe("pivotOverlap")
+		expect((await texts(session, sheet)).get("0,7")).toBe("MINE")
+		session.close()
+	})
+
+	it("takes back the captions a narrower stored location left beside the table, and only those", async () => {
+		const first = await quarters()
+
+		changeOf(
+			await first.session.command({
+				type: "pivot.create",
+				sheet: first.sheet,
+				range: QUARTERS,
+				target: { sheet: first.sheet, row: 0, col: 5 },
+				layout: NO_RECORD
+			})
+		)
+
+		// The location as wide as the columns only, the last caption outside it.
+		const files: Record<string, Uint8Array> = unzipSync(await savedBytes(first.session))
+
+		first.session.close()
+		expect(text(files, PIVOT_PART)).toContain('ref="F1:H4"')
+		files[PIVOT_PART] = encodeUtf8(text(files, PIVOT_PART).replace('ref="F1:H4"', 'ref="F1:G4"'))
+
+		const stored = zipSync(files)
+		const reopened = async () => {
+			const { session, info } = await openFixture(stored)
+			const sheet = info.sheets[0]?.id ?? 0
+
+			await settle()
+
+			return {
+				session,
+				sheet,
+				update: (layout: SheetPivotLayout) => session.command({ type: "pivot.update", sheet, part: PIVOT_PART, layout })
+			}
+		}
+		const wide = await reopened()
+
+		changeOf(await wide.session.command({ type: "pivot.refresh", sheet: wide.sheet, part: PIVOT_PART }))
+		await wide.session.undo()
+		changeOf(await wide.update(CROSSED))
+		wide.session.close()
+
+		// A layout without the caption clears it; undone, it is back.
+		const narrow = await reopened()
+
+		changeOf(await narrow.update({ ...CROSSED, cols: [] }))
+		expect((await texts(narrow.session, narrow.sheet)).get("0,7")).toBeUndefined()
+		await narrow.session.undo()
+		expect((await texts(narrow.session, narrow.sheet)).get("0,7")).toBe("Quarter")
+		narrow.session.close()
+
+		// Another text there is the user's.
+		const mine = await reopened()
+
+		changeOf(await mine.session.command({ type: "cells.set", sheet: mine.sheet, cells: cells([[0, 7, "MINE"]]) }))
+		expect(refusalOf(await mine.update(CROSSED))).toBe("pivotOverlap")
+		changeOf(await mine.update({ ...CROSSED, cols: [] }))
+		expect((await texts(mine.session, mine.sheet)).get("0,7")).toBe("MINE")
+		mine.session.close()
+	})
+
+	it("knows a caption beside a narrower stored location when the source's header changed case since", async () => {
+		const { session, sheet } = await quarters()
+
+		changeOf(
+			await session.command({ type: "pivot.create", sheet, range: QUARTERS, target: { sheet, row: 0, col: 5 }, layout: NO_RECORD })
+		)
+		// A refresh writes the header as it is now; the table's cache keeps the name it was made with.
+		changeOf(await session.command({ type: "cells.set", sheet, cells: cells([[0, 2, "QUARTER"]]) }))
+		changeOf(await session.command({ type: "pivot.refresh", sheet, part: PIVOT_PART }))
+		expect((await texts(session, sheet)).get("0,7")).toBe("QUARTER")
+
+		const files: Record<string, Uint8Array> = unzipSync(await savedBytes(session))
+
+		session.close()
+		expect(text(files, PIVOT_PART)).toContain('ref="F1:H4"')
+		files[PIVOT_PART] = encodeUtf8(text(files, PIVOT_PART).replace('ref="F1:H4"', 'ref="F1:G4"'))
+
+		const reopened = await openFixture(zipSync(files))
+		const first = reopened.info.sheets[0]?.id ?? 0
+
+		await settle()
+		changeOf(await reopened.session.command({ type: "pivot.update", sheet: first, part: PIVOT_PART, layout: CROSSED }))
+		reopened.session.close()
+	})
+
+	it("labels a new table in the app's language, written as its own captions and kept when it is laid out again", async () => {
+		const { session, info } = await openFixture(DATA, { settings: { sheetText: GERMAN } })
+		const sheet = info.sheets[0]?.id ?? 0
+		const crossed = { ...BY_REGION, cols: [1] }
+
+		changeOf(await session.command({ type: "pivot.create", sheet, range: SOURCE, target: { sheet, row: 0, col: 5 }, layout: crossed }))
+
+		let shown = await texts(session, sheet)
+
+		expect([shown.get("0,5"), shown.get("0,6"), shown.get("1,5"), shown.get("1,8"), shown.get("4,5")]).toEqual([
+			"Summe von Sales",
+			"Spaltenbeschriftungen",
+			"Zeilenbeschriftungen",
+			"Gesamtergebnis",
+			"Gesamtergebnis"
+		])
+
+		// A value added later, and the values' caption of the tabular form.
+		changeOf(
+			await session.command({
+				type: "pivot.update",
+				sheet,
+				part: PIVOT_PART,
+				layout: {
+					...crossed,
+					values: [
+						{ field: 2, fn: "sum", name: "Summe von Sales" },
+						{ field: 2, fn: "count" }
+					],
+					compact: false
+				}
+			})
+		)
+		shown = await texts(session, sheet)
+		expect([shown.get("0,7"), shown.get("2,7"), shown.get("5,5")]).toEqual(["Werte", "Anzahl von Sales", "Gesamtergebnis"])
+
+		const files = unzipSync(await savedBytes(session))
+		const written = text(files, PIVOT_PART)
+
+		for (const caption of [
+			'dataCaption="Werte"',
+			'grandTotalCaption="Gesamtergebnis"',
+			'rowHeaderCaption="Zeilenbeschriftungen"',
+			'colHeaderCaption="Spaltenbeschriftungen"'
+		])
+			expect(written.split(caption)).toHaveLength(2)
+
+		valid(files, [PIVOT_PART])
+		session.close()
+
+		// Opened by an app in English, it keeps them.
+		const again = await openFixture(zipSync(files))
+
+		await settle()
+		changeOf(await again.session.command({ type: "pivot.update", sheet, part: PIVOT_PART, layout: { ...BY_REGION, compact: true } }))
+		shown = await texts(again.session, sheet)
+		expect([shown.get("0,5"), shown.get("0,6"), shown.get("3,5")]).toEqual(["Zeilenbeschriftungen", "Sum of Sales", "Gesamtergebnis"])
+		again.session.close()
+	})
+
+	it("writes no captions where the app's are the ones a table shows without", async () => {
+		const { session, info } = await openFixture(DATA, { settings: { sheetText: { pivot: PIVOT_TEXT_EN, tableTotal: "Total" } } })
+		const sheet = info.sheets[0]?.id ?? 0
+
+		changeOf(
+			await session.command({ type: "pivot.create", sheet, range: SOURCE, target: { sheet, row: 0, col: 5 }, layout: BY_REGION })
+		)
+
+		const written = text(unzipSync(await savedBytes(session)), PIVOT_PART)
+
+		expect(written).toContain('dataCaption="Values"')
+		expect(written).not.toMatch(/grandTotalCaption|HeaderCaption/)
 		session.close()
 	})
 

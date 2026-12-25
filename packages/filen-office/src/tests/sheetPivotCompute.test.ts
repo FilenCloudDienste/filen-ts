@@ -7,6 +7,7 @@ import {
 	pivotTable,
 	pivotTableBytes,
 	pivotValue,
+	PIVOT_TEXT_EN,
 	type PivotCell,
 	type PivotLayout,
 	type PivotOutput,
@@ -258,6 +259,49 @@ describe("pivot calculation", () => {
 		expect(dataFieldName("countNums", "Sales", new Set())).toBe("Count of Sales")
 	})
 
+	it("names data fields as the app's text says, the names filled in as they are", () => {
+		const text = { ...PIVOT_TEXT_EN, dataField: "{function} von {field}", functions: { ...PIVOT_TEXT_EN.functions, sum: "Summe" } }
+
+		expect(dataFieldName("sum", "Umsatz", new Set(), text)).toBe("Summe von Umsatz")
+		expect(dataFieldName("sum", "Umsatz", new Set(["summe von umsatz"]), text)).toBe("Summe von Umsatz2")
+		expect(dataFieldName("sum", "$& {function}", new Set(), text)).toBe("Summe von $& {function}")
+	})
+
+	it("counts the captions over the columns in its size when they are more than the columns", () => {
+		const table = source([
+			["Region", "Year", "Quarter", "Sales"],
+			["East", 2024, "Q1", 1],
+			["West", 2025, "Q2", 2]
+		])
+		const sum = { field: 3, fn: "sum" as const, name: "Sum" }
+		const count = { field: 3, fn: "count" as const, name: "Count" }
+		const bare = { rowGrandTotals: false, colGrandTotals: false, noSubtotals: new Set([0, 1, 2]) }
+		const oneItem = new Map([[1, new Set(["n2025"])]])
+		const none = new Map([
+			[0, new Set(["seast"])],
+			[1, new Set(["n2025"])]
+		])
+		const tabular = { rows: [0], cols: [1, 2], values: [sum], compact: false }
+		const cases: readonly (readonly [string, Partial<PivotLayout>, number])[] = [
+			["one item, no totals", { ...tabular, ...bare, hidden: oneItem }, 3],
+			["no record", { ...tabular, hidden: none }, 3],
+			["no record, several values", { ...tabular, values: [sum, count], hidden: none }, 4],
+			["no record, no row field", { ...tabular, rows: [], filters: [0], hidden: none }, 3],
+			["compact, no record or grand total", { ...tabular, ...bare, compact: true, hidden: none }, 2],
+			["compact, no record", { ...tabular, compact: true, hidden: none }, 2],
+			["as wide as its columns", tabular, 6],
+			["no column field", { rows: [0], values: [sum], compact: false }, 2],
+			["no column field or value", { rows: [0], compact: true }, 1]
+		]
+
+		for (const [name, shape, cols] of cases) {
+			const output = computePivot(table, layout(shape))
+			const outside = output.cells.filter(entry => entry.row >= output.rows || entry.col >= output.cols)
+
+			expect([name, output.cols, outside]).toEqual([name, cols, []])
+		}
+	})
+
 	it("handles many records in one pass", () => {
 		const records = 200_000
 		const table = pivotTable(["G", "V"], records, (record, field) => (field === 0 ? cell(`g${String(record % 50)}`) : cell(record % 7)))
@@ -414,6 +458,19 @@ describe("pivot calculation", () => {
 		expect(
 			pivotValue(SALES, layout({ rows: [0], values: [{ field: 2, fn: "average", name: "Average" }] }), 0, [{ field: 0, item: east }])
 		).toEqual(number(6))
+	})
+
+	it("names an item with outer spaces by its own text first, then by its text without them", () => {
+		const table = source([["Region"], ["East "], ["West"], ["West "], [" "]])
+		const region = table.fields[0]
+
+		if (region === undefined) throw new Error("fields")
+
+		const item = (text: string): string | undefined => region.items[pivotItemOf(region, text)]?.label
+
+		expect(["East ", "EAST ", "East", " east"].map(item)).toEqual(["East ", "East ", "East ", "East "])
+		expect(["West", "West ", "west ", " West "].map(item)).toEqual(["West", "West ", "West ", "West"])
+		expect([" ", "", "  ", "North "].map(item)).toEqual([" ", undefined, undefined, undefined])
 	})
 
 	it("answers every GETPIVOTDATA of a layout from one aggregation, each data field apart", () => {
