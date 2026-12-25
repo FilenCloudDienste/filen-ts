@@ -4,10 +4,12 @@ import { paintedEffectRuns } from "../core/drawingml/canvasEffects"
 import { drawingDataOf } from "../core/drawingml/data"
 import { DrawingList, IDENTITY, ItemKind, rgba, type ElementEffects } from "../core/drawingml/index"
 import { installPresentationRealm, type RealmCanvas } from "../dom/presentation/services"
-import { openPdf } from "./docxPdfFixtures"
-import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { openPdf, paintOrder as pagePaintOrder, pdfAssets } from "./docxPdfFixtures"
+import { COLOR_MAP, NS, body, buildPptx, para, sp, tree, xfrm } from "./pptxFixtures"
 import { RecordingCanvas } from "./presentationCanvasRecorder"
-import { deckPdf, exportSlide, installTestRealm, openDeck } from "./presentationExportFixtures"
+import { deckPdf, exportSlide, installTestRealm, jobSession, openDeck } from "./presentationExportFixtures"
+import { pdfJob } from "../dom/presentation/jobs/pdf"
+import { installJobsRealm } from "../dom/presentation/raster"
 import { paintSlideCanvas } from "../dom/presentation/thumbs"
 
 // Shape effects in the PDF: the outer ones (the shadow the drawing carries, glow, reflection) drawn under the shape from
@@ -89,6 +91,61 @@ function textGroupDeck(outer: boolean): Uint8Array {
 		: grpSp(10, "", textBox(11, 120, "D9D9D9") + grpSp(13, GLOW, textBox(14, 250, "C00000") + textBox(15, 380, "00B050")))
 
 	return buildPptx({ sldSz: '<p:sldSz cx="9144000" cy="5143500"/>', slides: [{ shapes }] })
+}
+
+// An empty slide under a handout or notes master that holds a glowing group of text boxes.
+function masterGroupDeck(kind: "handout" | "notes"): Uint8Array {
+	const part = `ppt/${kind}Masters/${kind}Master1.xml`
+	const group = grpSp(10, GLOW, textBox(11, 120, "C00000") + textBox(12, 300, "00B050"))
+
+	return buildPptx({
+		slides: [{ shapes: "" }],
+		presentationRels: [["rId4", `${kind}Master`, `${kind}Masters/${kind}Master1.xml`]],
+		presentation: `<p:${kind}MasterIdLst><p:${kind}MasterId r:id="rId4"/></p:${kind}MasterIdLst>`,
+		parts: {
+			[part]: {
+				data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:${kind}Master ${NS}>${tree(group)}<p:clrMap ${COLOR_MAP}/></p:${kind}Master>`,
+				type: `application/vnd.openxmlformats-officedocument.presentationml.${kind}Master+xml`
+			},
+			[part.replace("Masters/", "Masters/_rels/").concat(".rels")]: {
+				data: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>'
+			}
+		}
+	})
+}
+
+// The deck's notes pages as a PDF.
+async function notesPdf(bytes: Uint8Array, canvas: RealmCanvas): Promise<Uint8Array> {
+	const reader = jobSession(await openDeck(bytes))
+	const chunks: Uint8Array[] = []
+
+	installJobsRealm({ assets: pdfAssets, lang: "en-GB", canvas })
+
+	try {
+		const outcome = await pdfJob.run(
+			{ layout: "notes", includeHidden: true, protect: false, deterministic: true },
+			{
+				session: reader.session,
+				output: {
+					write: chunk => {
+						chunks.push(chunk)
+
+						return Promise.resolve()
+					},
+					close: () => Promise.resolve()
+				},
+				signal: { aborted: false, onAbort: () => undefined },
+				progress: () => undefined
+			}
+		)
+
+		expect(outcome.kind).toBe("done")
+	} finally {
+		reader.close()
+		installJobsRealm(undefined)
+	}
+
+	return new Uint8Array(Buffer.concat(chunks))
 }
 
 // A one-cell table (a graphic frame a group holds is drawn on layers of its own).
@@ -300,6 +357,20 @@ describe("presentation PDF shape effects", () => {
 		expect(paths(0, image)).toBeGreaterThanOrEqual(1)
 		expect(paths(image, operators.fnArray.length)).toBe(1)
 		expect(outcome.pdf?.refused ?? []).toEqual([])
+	})
+
+	it.each(["handout", "notes"] as const)("draws a %s master's glowing group once, over its glow", { timeout: 60_000 }, async kind => {
+		const { canvas } = recordingRealm()
+		const deckBytes = masterGroupDeck(kind)
+		const bytes =
+			kind === "notes"
+				? await notesPdf(deckBytes, canvas)
+				: (await deckPdf(await openDeck(deckBytes), { layout: "handouts", perPage: 1, canvas })).bytes
+		const marks = (await pagePaintOrder(await openPdf(bytes), 1)).filter(
+			mark => mark === "image" || mark === "fill #c00000" || mark === "fill #00b050"
+		)
+
+		expect(marks).toEqual(["image", "fill #c00000", "fill #00b050"])
 	})
 
 	it("draws nothing and counts nothing for a shape without effects", { timeout: 60_000 }, async () => {

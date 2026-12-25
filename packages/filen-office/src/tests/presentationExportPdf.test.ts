@@ -37,6 +37,25 @@ const LINKED =
 	'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId11"/></a:rPr><a:t>Run me</a:t></a:r></a:p>' +
 	'<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="rId12" action="ppaction://hlinksldjump"/></a:rPr><a:t>See appendix</a:t></a:r></a:p>'
 
+// A link per relative jump (ECMA-376 Part 1 §21.1.2.3.5, ppaction://hlinkshowjump).
+const JUMPS = ["nextslide", "previousslide", "firstslide", "lastslide"]
+	.map(
+		jump =>
+			`<a:p><a:r><a:rPr lang="en-GB"><a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=${jump}"/></a:rPr><a:t>${jump}</a:t></a:r></a:p>`
+	)
+	.join("")
+
+// A one-cell table.
+function table(paragraphs: string): string {
+	return (
+		'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="7" name="Table 6"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>' +
+		`<p:xfrm><a:off x="${String(100 * EMU)}" y="${String(150 * EMU)}"/><a:ext cx="${String(400 * EMU)}" cy="${String(200 * EMU)}"/></p:xfrm>` +
+		'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">' +
+		`<a:tbl><a:tblGrid><a:gridCol w="${String(400 * EMU)}"/></a:tblGrid><a:tr h="${String(200 * EMU)}"><a:tc>` +
+		`<a:txBody><a:bodyPr/>${paragraphs}</a:txBody><a:tcPr/></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`
+	)
+}
+
 // Four slides and a handout master with a header and date hf turns off, a footer, a page number, a body placeholder (no
 // handout page prints one) and a plain shape.
 function handoutDeck(): Uint8Array {
@@ -102,6 +121,85 @@ function deck(): Uint8Array {
 		],
 		parts: { "ppt/media/image1.jpeg": { data: PIXEL, type: "image/jpeg" } }
 	})
+}
+
+// A deck with an SVG picture (no raster fallback) on each slide, its blip's children and crop as given; with `fill`
+// (a:fillRect's sides), the picture fills a rectangle of the same box, `upright` one turned by 45 degrees that its fill does not turn with.
+function svgDeck(
+	slides: readonly { readonly effects?: string; readonly crop?: string; readonly fill?: string; readonly upright?: boolean }[]
+): Uint8Array {
+	const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><rect width="20" height="20" fill="#ff0000"/></svg>'
+
+	return buildPptx({
+		sldSz: '<p:sldSz cx="9144000" cy="5143500"/>',
+		slides: slides.map(({ effects = "", crop = "", fill, upright = false }) => {
+			const blip = `<a:blip r:embed="rId9">${effects}</a:blip>${crop === "" ? "" : `<a:srcRect ${crop}/>`}`
+
+			return {
+				shapes:
+					fill === undefined
+						? pic(5, "A red square", "rId9").replace('<a:blip r:embed="rId9"/>', blip)
+						: sp(
+								5,
+								"A red square",
+								undefined,
+								`${xfrm(100 * EMU, 100 * EMU, 200 * EMU, 150 * EMU).replace("<a:xfrm>", `<a:xfrm rot="${upright ? "2700000" : "0"}">`)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
+									`<a:blipFill${upright ? ' rotWithShape="0"' : ""}>${blip}<a:stretch><a:fillRect ${fill}/></a:stretch></a:blipFill>`
+							),
+				rels: [["rId9", "image", "../media/image1.svg"]]
+			}
+		}),
+		parts: { "ppt/media/image1.svg": { data: new TextEncoder().encode(svg), type: "image/svg+xml" } }
+	})
+}
+
+// A realm canvas whose SVG rasters are opaque red, recording the side asked for each.
+function redSvgRealm(): { readonly canvas: RealmCanvas; readonly asked: number[] } {
+	const asked: number[] = []
+	const canvas: RealmCanvas = {
+		canvas: (width, height) =>
+			({
+				width,
+				height,
+				close: () => undefined,
+				getContext: () => ({
+					drawImage: () => undefined,
+					getImageData: (_x: number, _y: number, w: number, h: number) => {
+						const data = new Uint8ClampedArray(w * h * 4)
+
+						for (let at = 0; at < data.length; at += 4) data.set([255, 0, 0, 255], at)
+
+						return { width: w, height: h, data }
+					}
+				}),
+				transferToImageBitmap: () => ({ width, height, close: () => undefined })
+			}) as never,
+		svg: (_bytes, side) => {
+			asked.push(side)
+
+			return Promise.resolve({ width: side, height: side, close: () => undefined })
+		},
+		decode: () => Promise.resolve(undefined),
+		copy: () => Promise.resolve(undefined),
+		fontsReady: () => Promise.resolve()
+	}
+
+	return { canvas, asked }
+}
+
+// The first pixel (r, g, b) of the picture a page draws.
+async function picturePixel(document: pdfjs.PDFDocumentProxy, number: number): Promise<number[]> {
+	const page = await document.getPage(number)
+	const { fnArray, argsArray } = await page.getOperatorList()
+	const name = (argsArray[fnArray.indexOf(pdfjs.OPS.paintImageXObject)] as [string])[0]
+	const image = await new Promise<{ readonly data: ArrayLike<number> }>(resolve => {
+		// A picture several pages draw is held for the document.
+		const objects = name.startsWith("g_") ? page.commonObjs : page.objs
+
+		objects.get(name, resolve)
+	})
+
+	return Array.from(image.data).slice(0, 3)
 }
 
 async function annotations(pdf: pdfjs.PDFDocumentProxy, page: number): Promise<{ url?: string; dest?: unknown }[]> {
@@ -181,6 +279,27 @@ describe("presentation PDF export", () => {
 		expect((await annotations(pdf, 2)).filter(link => link.dest !== undefined)).toHaveLength(0)
 	})
 
+	it("links next, previous, first and last slide jumps in a table cell as in a text box", { timeout: 60_000 }, async () => {
+		const plain = { shapes: TITLE }
+		const context = await openDeck(
+			buildPptx({ slides: [plain, plain, { shapes: bodyShape(JUMPS) }, { shapes: table(JUMPS) }, plain, plain] })
+		)
+		const { bytes, outcome } = await deckPdf(context)
+		const pdf = await openPdf(bytes)
+		const targets = async (page: number): Promise<number[]> =>
+			await Promise.all(
+				(await annotations(pdf, page)).map(async ({ dest }) => {
+					const target = (typeof dest === "string" ? await pdf.getDestination(dest) : (dest as unknown[]))?.[0]
+
+					return (await pdf.getPageIndex(target as { num: number; gen: number })) + 1
+				})
+			)
+
+		expect(await targets(3)).toEqual([4, 2, 1, 6])
+		expect(await targets(4)).toEqual([5, 3, 1, 6])
+		expect(outcome.pdf?.refused).toEqual([])
+	})
+
 	it("draws a picture bullet's picture", { timeout: 60_000 }, async () => {
 		const bullet =
 			'<a:p><a:pPr marL="342900" indent="-342900"><a:buBlip><a:blip r:embed="rId9"/></a:buBlip></a:pPr><a:r><a:rPr lang="en-GB" sz="2400"/><a:t>Pictured</a:t></a:r></a:p>'
@@ -256,6 +375,67 @@ describe("presentation PDF export", () => {
 		expect(operators.fnArray.filter(fn => fn === pdfjs.OPS.paintImageXObject)).toHaveLength(1)
 		expect(new TextDecoder("latin1").decode(pdfBytes)).toContain("/Width 512")
 		expect(outcome.pdf?.refused ?? []).toEqual([])
+	})
+
+	it("rasterises a cropped SVG picture at the size its whole picture lands at", { timeout: 60_000 }, async () => {
+		const crops: readonly (readonly [crop: string, side: number])[] = [
+			// A fifth of 200 px × 150 px left: 1000 px × 750 px whole.
+			['l="40000" t="40000" r="40000" b="40000"', 2048],
+			// Cut on its shorter side alone: 200 px × 1500 px whole.
+			['t="45000" b="45000"', 3072],
+			// Padded, not cut: 100 px × 75 px whole.
+			['l="-50000" t="-50000" r="-50000" b="-50000"', 256]
+		]
+
+		for (const [crop, side] of crops) {
+			const { canvas, asked } = redSvgRealm()
+
+			await deckPdf(await openDeck(svgDeck([{ crop }])), { canvas })
+
+			expect(asked).toEqual([side])
+		}
+	})
+
+	it("rasterises an SVG picture fill at the size its fill rectangle lands at", { timeout: 60_000 }, async () => {
+		const fills: readonly (readonly [fill: string, crop: string, side: number])[] = [
+			["", "", 512],
+			// Two boxes past each side: 1000 px × 750 px.
+			['l="-200000" t="-200000" r="-200000" b="-200000"', "", 2048],
+			// The left half of the box, a quarter of the picture's width shown there: 400 px × 150 px whole.
+			['r="50000"', 'l="75000"', 896],
+			// Nothing of the box left to fill.
+			['l="60000" r="60000"', "", 0]
+		]
+
+		for (const [fill, crop, side] of fills) {
+			const { canvas, asked } = redSvgRealm()
+
+			await deckPdf(await openDeck(svgDeck([{ fill, crop }])), { canvas })
+
+			expect(asked).toEqual(side === 0 ? [] : [side])
+
+			asked.length = 0
+			await deckPdf(await openDeck(svgDeck([{ fill, crop, upright: true }])), { canvas })
+
+			expect(asked).toEqual(side === 0 ? [] : [side])
+		}
+	})
+
+	it("recolours an SVG picture as the slide shows it, the same part plain elsewhere", { timeout: 60_000 }, async () => {
+		const { canvas, asked } = redSvgRealm()
+		const deckBytes = svgDeck([{}, { effects: "<a:grayscl/>" }, {}, { effects: "<a:grayscl/>" }])
+		const { bytes, outcome } = await deckPdf(await openDeck(deckBytes), { canvas })
+		const pdf = await openPdf(bytes)
+		const [red = 0, green, blue] = await picturePixel(pdf, 2)
+
+		expect(await picturePixel(pdf, 1)).toEqual([255, 0, 0])
+		expect(await picturePixel(pdf, 3)).toEqual([255, 0, 0])
+		expect(red).toBeLessThan(255)
+		expect([green, blue]).toEqual([red, red])
+		expect(await picturePixel(pdf, 4)).toEqual([red, red, red])
+		// One raster per colouring, however many slides draw it.
+		expect(asked).toEqual([512, 512])
+		expect(outcome.pdf?.refused).toEqual([])
 	})
 
 	it("lays handouts out in their grid: ceil(N / k) pages", { timeout: 60_000 }, async () => {

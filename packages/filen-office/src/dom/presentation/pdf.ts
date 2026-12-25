@@ -1,5 +1,6 @@
 import { elementEffectCounts, elementEffectSplits, type ItemRange } from "../../core/drawingml/canvasEffects"
 import { paintDrawingPdf, pictureKey, pictureSource } from "../../core/drawingml/pdf"
+import { insetOf, matrixOf, recolorPixels, recolors } from "../../core/drawingml/paintShared"
 import {
 	ITEM_FLOATS,
 	ITEM_INTS,
@@ -246,7 +247,7 @@ export class PresentationPdf {
 				readonly key: string
 		  }
 		| undefined
-	// SVG pictures by part: the largest raster made so far (its side in pixels) and its image.
+	// SVG pictures by pictureKey: the largest raster made so far (its side in pixels) and its image.
 	private readonly svgs = new Map<string, { readonly side: number; readonly image: Promise<PdfImage | undefined> }>()
 	// The page px the drawing being painted puts each SVG part at, on its longer side.
 	private readonly svgNeeds = new Map<string, number>()
@@ -496,13 +497,17 @@ export class PresentationPdf {
 
 			if (layer.table !== undefined) {
 				await this.effects(page, layer, placement, render.background)
-				await this.table(page, layer, tables.get(`${String(layer.shape.slide)}:${String(layer.shape.id)}`) ?? [], placement)
+				await this.table(
+					page,
+					layer,
+					tables.get(`${String(layer.shape.slide)}:${String(layer.shape.id)}`) ?? [],
+					placement,
+					render.ref
+				)
 				continue
 			}
 
-			if (layer.effectsOnly === true) await this.effects(page, layer, placement, render.background)
-			else await this.layer(page, layer, slide.kinds[k] ?? "content", placement, slide)
-
+			await this.layer(page, layer, slide.kinds[k] ?? "content", placement, slide)
 			await this.writer.yieldIfDue()
 		}
 
@@ -512,6 +517,13 @@ export class PresentationPdf {
 	}
 
 	private async layer(page: PdfPage, layer: SlideLayer, kind: ExportLayerKind, placement: Matrix, slide: SlideExport): Promise<void> {
+		// Its items are drawn by the layers after it.
+		if (layer.effectsOnly === true) {
+			await this.effects(page, layer, placement, slide.render.background)
+
+			return
+		}
+
 		const matrix = multiply(placement, layer.matrix)
 		const text = layer.text
 		const alt = layer.alt?.trim() ?? ""
@@ -735,7 +747,7 @@ export class PresentationPdf {
 
 	// A table frame: its fills and borders (the base layer's drawing) as artifacts, then a Table element, a row per
 	// row and a cell per merged area (TH in a header row), each cell's text inside.
-	private async table(page: PdfPage, base: SlideLayer, cells: readonly SlideLayer[], placement: Matrix): Promise<void> {
+	private async table(page: PdfPage, base: SlideLayer, cells: readonly SlideLayer[], placement: Matrix, from: SlideRef): Promise<void> {
 		const matrix = multiply(placement, base.matrix)
 		const structure = base.table
 
@@ -788,7 +800,7 @@ export class PresentationPdf {
 						layer.text,
 						multiply(placement, layer.textMatrix ?? layer.matrix),
 						this.rolesOf(layer.text, "body"),
-						undefined,
+						from,
 						layer.textClip
 					)
 			}
@@ -863,7 +875,7 @@ export class PresentationPdf {
 
 	// A text page's link table as the painter writes it: allowed URLs, jumps to slides of the export; any other link
 	// an empty anchor (the painter writes none).
-	private links(links: readonly DocxLinkTarget[], from: SlideRef | undefined): DocxPdfLinkTarget[] {
+	private links(links: readonly DocxLinkTarget[], from: SlideRef): DocxPdfLinkTarget[] {
 		return links.map((link): DocxPdfLinkTarget => {
 			if (link.kind === "external")
 				return ALLOWED_SCHEMES.test(link.href) ? { kind: "external", href: link.href } : { kind: "internal", anchor: "" }
@@ -876,7 +888,7 @@ export class PresentationPdf {
 				return { kind: "internal", anchor: this.targets.index.has(ref) ? `slide:${String(ref)}` : "" }
 			}
 
-			if (anchor.startsWith("jump:") && from !== undefined) {
+			if (anchor.startsWith("jump:")) {
 				const ref = this.jump(anchor.slice(5) as Extract<Action, { kind: "internal" }>["jump"], from)
 
 				return { kind: "internal", anchor: ref === undefined ? "" : `slide:${String(ref)}` }
@@ -900,7 +912,7 @@ export class PresentationPdf {
 	}
 
 	// Where `drawing` under `matrix` draws its SVG pictures (page px on the longer side), so each is rasterised at the
-	// size it lands at: pictures, and picture fills over their shapes' boxes.
+	// size it lands at, the part a crop hides included: pictures, and picture fills where they are stretched or tiled to.
 	private measureSvgs(drawing: DrawingData, matrix: Matrix): void {
 		this.svgNeeds.clear()
 
@@ -914,31 +926,55 @@ export class PresentationPdf {
 			const f = item * ITEM_FLOATS
 			const kind = ints[i + ItemInt.KIND]
 			let ref = -1
+			let width = Math.abs(floats[f + ItemFloat.WIDTH] ?? 0)
+			let height = Math.abs(floats[f + ItemFloat.HEIGHT] ?? 0)
+			let plane: Matrix | undefined
 
 			if (kind === ItemKind.IMAGE) {
 				ref = ints[i + ItemInt.REF] ?? -1
 			} else if (kind === ItemKind.PATH) {
 				const paint = drawing.paints[ints[i + ItemInt.FILL] ?? -1]
 
-				if (paint?.kind === "image") ref = paint.image
+				if (paint?.kind === "image") {
+					const tile = paint.tile
+
+					ref = paint.image
+
+					if (Array.isArray(tile?.matrix)) plane = matrixOf(tile.matrix)
+
+					if (tile?.width !== undefined) {
+						// An explicit tile's own size, whatever the box.
+						width = tile.width
+						height = tile.height ?? 0
+					} else {
+						const [left, top, right, bottom] = insetOf(paint.stretch, -10, 10)
+
+						width *= 1 - left - right
+						height *= 1 - top - bottom
+					}
+				}
 			}
 
 			const image = drawing.images[ref]
 
 			if (image?.format !== "svg" || image.partName === undefined) continue
 
-			const m = multiply(matrix, [
+			const [left, top, right, bottom] = insetOf(image.crop, -10, 1)
+			const cropWidth = 1 - left - right
+			const cropHeight = 1 - top - bottom
+
+			if (!(width > 0 && height > 0 && cropWidth > 0.0001 && cropHeight > 0.0001)) continue
+
+			const own: Matrix = [
 				floats[f + ItemFloat.A] ?? 1,
 				floats[f + ItemFloat.B] ?? 0,
 				floats[f + ItemFloat.C] ?? 0,
 				floats[f + ItemFloat.D] ?? 1,
 				0,
 				0
-			])
-			const side = Math.max(
-				Math.abs(floats[f + ItemFloat.WIDTH] ?? 0) * Math.hypot(m[0], m[1]),
-				Math.abs(floats[f + ItemFloat.HEIGHT] ?? 0) * Math.hypot(m[2], m[3])
-			)
+			]
+			const m = multiply(matrix, plane === undefined ? own : multiply(own, plane))
+			const side = Math.max((width * Math.hypot(m[0], m[1])) / cropWidth, (height * Math.hypot(m[2], m[3])) / cropHeight)
 
 			if (Number.isFinite(side)) this.svgNeeds.set(image.partName, Math.max(this.svgNeeds.get(image.partName) ?? 0, side))
 		}
@@ -949,7 +985,7 @@ export class PresentationPdf {
 	// when the drawing did not say.
 	private async image(image: DrawingImage, size: PlacedSize | undefined, side?: number): Promise<PdfImage | undefined> {
 		if (image.format === "svg" && image.partName !== undefined && this.sources.svg !== undefined)
-			return await this.svgImage(image.partName, side ?? this.svgNeeds.get(image.partName) ?? 0)
+			return await this.svgImage(image, image.partName, side ?? this.svgNeeds.get(image.partName) ?? 0)
 
 		if (image.handling === "placeholder" || image.handling === "metafile" || image.format === "svg") {
 			if (image.partName !== undefined || image.bytes !== undefined) this.refuse("picture")
@@ -1002,11 +1038,13 @@ export class PresentationPdf {
 		return data === null ? undefined : await this.write(pictureSource(image, data, part, size), key)
 	}
 
-	// An SVG picture rasterised for the page: once per part, again only where it lands larger than before.
-	private svgImage(part: string, landed: number): Promise<PdfImage | undefined> {
+	// An SVG picture rasterised for the page, recoloured as the screen draws it: once per part and recolouring, again only
+	// where it lands larger than before.
+	private svgImage(source: DrawingImage, part: string, landed: number): Promise<PdfImage | undefined> {
 		const wanted = Math.max(1, landed) * SVG_PIXELS_PER_PX
 		const side = Math.min(MAX_SVG_SIDE, Math.ceil(wanted / SVG_SIDE_STEP) * SVG_SIDE_STEP)
-		const held = this.svgs.get(part)
+		const key = pictureKey(source, part)
+		const held = this.svgs.get(key)
 
 		if (held !== undefined && held.side >= side) return held.image
 
@@ -1020,8 +1058,14 @@ export class PresentationPdf {
 				return undefined
 			}
 
+			if (recolors(source)) {
+				const { rgba } = pixels
+
+				recolorPixels(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.length), source)
+			}
+
 			try {
-				return await this.writer.pixels({ ...pixels, key: `svg:${part}@${String(side)}`, interpolate: true })
+				return await this.writer.pixels({ ...pixels, key: `svg:${key}@${String(side)}`, interpolate: true })
 			} catch (error) {
 				if (!(error instanceof PdfWriteError)) throw error
 
@@ -1031,7 +1075,7 @@ export class PresentationPdf {
 			}
 		})()
 
-		this.svgs.set(part, { side, image })
+		this.svgs.set(key, { side, image })
 
 		return image
 	}
@@ -1137,7 +1181,7 @@ export class PresentationPdf {
 		return { source: { kind: "bundled", family: genericFamily(generic), weight, italic }, fitted: false }
 	}
 
-	private prepare(text: TextPage, roles: readonly DocxPdfRole[], from: SlideRef | undefined): PreparedText {
+	private prepare(text: TextPage, roles: readonly DocxPdfRole[], from: SlideRef): PreparedText {
 		const styles: DocxPdfStyle[] = []
 		const requests: PdfFontFaceRequest[] = []
 
@@ -1206,7 +1250,7 @@ export class PresentationPdf {
 		text: TextPage,
 		matrix: Matrix,
 		roles: readonly DocxPdfRole[],
-		from: SlideRef | undefined,
+		from: SlideRef,
 		// SlideLayer.textClip: TextPage px under `matrix`.
 		clip?: SlideLayer["textClip"]
 	): Promise<void> {
