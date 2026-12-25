@@ -16,6 +16,8 @@ const HEIGHT = 900
 const STRIDE = WIDTH * 3
 const PICTURE_BYTES = STRIDE * HEIGHT
 const MB = 1024 * 1024
+// The budget and what the engine takes beside it (about 38), well below all the bitmaps (above 45 without the rest).
+const HELD_MB = 42
 
 // An EMF holding one 24-bit bitmap, light grey.
 const METAFILE = emf()
@@ -94,7 +96,7 @@ describe("a viewer's prepared objects", () => {
 
 			expect(Reflect.get(engine, "model")).toBeUndefined()
 			expect(ids).toHaveLength(count)
-			expect(held / MB).toBeLessThan(38)
+			expect(held / MB).toBeLessThan(HELD_MB)
 
 			const reference = await opened(bytes, true)
 			const same = async (id: number): Promise<boolean> => {
@@ -111,7 +113,7 @@ describe("a viewer's prepared objects", () => {
 			for (const id of ids) await engine.objects([id])
 
 			reference.engine.close()
-			expect(((await liveHeap()) - before) / MB).toBeLessThan(38)
+			expect(((await liveHeap()) - before) / MB).toBeLessThan(HELD_MB)
 			engine.close()
 			expect(await engine.objects([ids[0] ?? -1])).toEqual([])
 		},
