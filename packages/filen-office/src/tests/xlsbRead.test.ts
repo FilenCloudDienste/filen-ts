@@ -489,6 +489,32 @@ describe("an .xlsb read into an .xlsx", () => {
 		expect(parts(xlsx)["xl/worksheets/sheet1.xml"]).toContain('<c r="A1"><v>3</v></c>')
 	})
 
+	it("writes a negative first page number as the schema's unsigned one", async () => {
+		const sheet = [
+			...rec(129),
+			...rec(145),
+			...rec(146),
+			...rec(478, [
+				...u32(9),
+				...u32(100),
+				...u32(600),
+				...u32(600),
+				...u32(1),
+				...u32(-1),
+				...u32(1),
+				...u32(1),
+				...u16(0x80),
+				...wide("")
+			]),
+			...rec(130)
+		]
+		const { xlsx } = await xlsbToXlsx(
+			xlsbPackage({ workbook: [...rec(131), ...bundle("S", "rId1"), ...rec(132)], sheets: [{ bytes: sheet }] })
+		)
+
+		expect(parts(xlsx)["xl/worksheets/sheet1.xml"]).toContain('firstPageNumber="4294967295" useFirstPageNumber="1"')
+	})
+
 	it("keeps a split window: a BrtPane without fFrozen, its position in twips", async () => {
 		const paned = async (pane: readonly number[]): Promise<string> => {
 			const view = [

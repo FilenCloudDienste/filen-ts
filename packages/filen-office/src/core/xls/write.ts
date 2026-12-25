@@ -452,7 +452,8 @@ function sheetPart(
 
 		if (setup.paperSize !== undefined && setup.paperSize > 0) attributes += ` paperSize="${String(setup.paperSize)}"`
 		if (setup.scale !== undefined && setup.scale >= 10 && setup.scale <= 400) attributes += ` scale="${String(setup.scale)}"`
-		if (setup.firstPage !== undefined) attributes += ` firstPageNumber="${String(setup.firstPage)}" useFirstPageNumber="1"`
+		// The attribute is unsigned: a negative number wraps, as Excel writes it.
+		if (setup.firstPage !== undefined) attributes += ` firstPageNumber="${String(setup.firstPage >>> 0)}" useFirstPageNumber="1"`
 		if (sheet.fitToPage) attributes += ` fitToWidth="${String(setup.fitWidth)}" fitToHeight="${String(setup.fitHeight)}"`
 		if (setup.orientation !== undefined) attributes += ` orientation="${setup.orientation}"`
 		if (attributes !== "") tail += `<pageSetup${attributes}/>`

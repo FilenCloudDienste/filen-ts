@@ -56,7 +56,7 @@ export interface SheetPageSetup {
 	readonly fitToWidth: number
 	readonly fitToHeight: number
 	readonly pageOrder: "downThenOver" | "overThenDown"
-	// The first page's number, or null for automatic (1).
+	// The first page's number (it may be 0 or negative), or null for automatic (1).
 	readonly firstPageNumber: number | null
 	readonly blackAndWhite: boolean
 	readonly draft: boolean
@@ -152,6 +152,14 @@ function unsigned(value: string | undefined, fallback: number): number {
 	if (value === undefined || !/^\s*[0-9]+\s*$/.test(value)) return fallback
 
 	return Number(value)
+}
+
+// Excel writes a negative first page number as the unsigned 32-bit value that wraps to it ([MS-OI29500], Part 1
+// §18.3.1.63 note e: 4294967295 is -1).
+function firstPage(value: string | undefined): number {
+	const read = unsigned(value, 1)
+
+	return read >= 2 ** 31 ? read - 2 ** 32 : read
 }
 
 function double(value: string | undefined, fallback: number): number {
@@ -258,12 +266,13 @@ export function readPageSetup(markup: SheetPrintMarkup, names: SheetPrintNames, 
 		paperSize,
 		paper: custom ? { width, height } : paperPoints(paperSizeKnown(paperSize) ? paperSize : LETTER),
 		customPaper: custom,
-		scale: Math.min(400, Math.max(10, scale)),
+		// Excel reads 0 as the automatic setting ([MS-OI29500], Part 1 §18.3.1.63 note a).
+		scale: scale === 0 ? 100 : Math.min(400, Math.max(10, scale)),
 		fitToPage: fitToPage ?? readFitToPage(markup.sheetPr),
 		fitToWidth: unsigned(attribute("fitToWidth"), 1),
 		fitToHeight: unsigned(attribute("fitToHeight"), 1),
 		pageOrder: oneOf(attribute("pageOrder"), ["downThenOver", "overThenDown"], "downThenOver"),
-		firstPageNumber: bool(attribute("useFirstPageNumber"), false) ? unsigned(attribute("firstPageNumber"), 1) : null,
+		firstPageNumber: bool(attribute("useFirstPageNumber"), false) ? firstPage(attribute("firstPageNumber")) : null,
 		blackAndWhite: bool(attribute("blackAndWhite"), false),
 		draft: bool(attribute("draft"), false),
 		errors: oneOf(attribute("errors"), ["displayed", "blank", "dash", "NA"], "displayed"),

@@ -252,6 +252,85 @@ describe("an ODS session", () => {
 		session.close()
 	})
 
+	it("prints the bordered blanks it holds as runs, not the formats of whole rows, whole columns and backgrounds", async () => {
+		const automatic =
+			'<style:style style:name="line" style:family="table-cell"><style:table-cell-properties fo:border="0.5pt solid #000000"/></style:style>' +
+			'<style:style style:name="under" style:family="table-cell"><style:table-cell-properties fo:border-bottom="0.5pt solid #000000"/></style:style>' +
+			'<style:style style:name="fill" style:family="table-cell"><style:table-cell-properties fo:background-color="#ffcc00"/></style:style>'
+		const text = '<table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell>'
+		const blank = (style: string, count: number): string =>
+			`<table:table-cell table:style-name="${style}" table:number-columns-repeated="${count}"/>`
+		const gap = (count: number): string => `<table:table-cell table:number-columns-repeated="${count}"/>`
+		const row = (cells: string, repeat = 1): string =>
+			`<table:table-row table:number-rows-repeated="${repeat}">${cells}</table:table-row>`
+		const used = async (rows: string) => {
+			const { session, sheet } = await open({ automatic, body: table("S", rows) })
+
+			return { session, sheet, used: (await session.query("print.settings", { sheet }))?.used }
+		}
+		const range = (endRow: number, endCol: number) => ({ startRow: 0, startCol: 0, endRow, endCol })
+		const head = row(text)
+
+		expect((await used(head + row(blank("line", 4), 10))).used).toEqual(range(10, 3))
+		// A span too long for store cells.
+		expect((await used(row(text + blank("line", 20)))).used).toEqual(range(0, 20))
+		// Nothing but blanks.
+		expect((await used(row(gap(1)) + row(gap(1) + blank("line", 2), 3))).used).toEqual(range(3, 2))
+		// To the end of this grid or of an older application's, on either axis.
+		expect((await used(row(text + blank("line", 16_383)))).used).toEqual(range(0, 0))
+		expect((await used(row(text + blank("line", 1023)))).used).toEqual(range(0, 0))
+		expect((await used(head + row(blank("line", 1024), 5))).used).toEqual(range(0, 0))
+		expect((await used(head + row(blank("line", 2), 1_048_575))).used).toEqual(range(0, 0))
+		expect((await used(head + row(blank("line", 2), 65_535))).used).toEqual(range(0, 0))
+		// The same in two formats side by side; a table's edge in a format of its own.
+		expect((await used(head + row(blank("under", 20) + blank("line", 16_364), 2))).used).toEqual(range(0, 0))
+		expect((await used(head + row(blank("under", 20) + blank("line", 1), 2))).used).toEqual(range(2, 20))
+		// Longer than any form.
+		expect((await used(head + row(blank("line", 2), 1_048_000) + row(gap(1)))).used).toEqual(range(0, 0))
+		expect((await used(row(text + blank("line", 400)))).used).toEqual(range(0, 0))
+		// The same where other columns' formats cut them into pieces.
+		expect((await used(head + row(blank("line", 4) + blank("fill", 1), 499) + row(blank("line", 4), 1_048_076))).used).toEqual(
+			range(0, 0)
+		)
+		expect(
+			(
+				await used(
+					head +
+						row(blank("line", 4) + blank("fill", 1), 900) +
+						row(blank("line", 4) + blank("fill", 2), 900) +
+						row(blank("line", 4), 10) +
+						row(gap(1))
+				)
+			).used
+		).toEqual(range(0, 0))
+		// Of a table on whole bordered columns, the columns that end; a form cut the same way prints whole.
+		expect((await used(head + row(blank("line", 5), 20) + row(blank("line", 4), 1_048_555))).used).toEqual(range(20, 4))
+		expect(
+			(await used(head + row(blank("line", 4) + blank("fill", 1), 5) + row(blank("line", 2), 5) + row(blank("line", 6), 5))).used
+		).toEqual(range(15, 5))
+		// A whole bordered row between the rows of a form.
+		expect((await used(head + row(blank("line", 4), 5) + row(blank("line", 16_384), 2) + row(blank("line", 4), 5))).used).toEqual(
+			range(12, 3)
+		)
+		// A background.
+		expect((await used(head + row(blank("fill", 4), 10))).used).toEqual(range(0, 0))
+
+		// Cells whose lines were cleared hide the run below them.
+		const cleared = await used(head + row(blank("line", 2), 3))
+
+		expect(cleared.used).toEqual(range(3, 1))
+
+		const answer = await cleared.session.command({
+			type: "cells.clear",
+			sheet: cleared.sheet,
+			ranges: [{ startRow: 2, startCol: 0, endRow: 3, endCol: 1 }],
+			what: "formats"
+		})
+
+		expect(answer.ok).toBe(true)
+		expect((await cleared.session.query("print.settings", { sheet: cleared.sheet }))?.used).toEqual(range(1, 1))
+	})
+
 	it("lays out a protected sheet with what it allows", async () => {
 		const { session, sheet } = await open({
 			body: table(

@@ -772,6 +772,36 @@ describe("an .xls's array formulas, data tables and what it leaves out", () => {
 		expect(lossy).toEqual([{ kind: "filter", count: 1, sheets: ["S"] }])
 	})
 
+	it("keeps a negative first page number, written as the schema's unsigned one", async () => {
+		// SETUP: paper, scale, iPageStart, fit to 1 by 1, grbit with fPortrait and fUsePage.
+		const setup = (first: number): Uint8Array =>
+			record(0x00a1, [
+				...u16(9),
+				...u16(100),
+				...u16(first & 0xffff),
+				...u16(1),
+				...u16(1),
+				...u16(0x82),
+				...u32(0),
+				...f64(0.5),
+				...f64(0.5),
+				...u16(1)
+			])
+		const { xlsx } = await xlsToXlsx(
+			await xlsFile(
+				xlsWorkbookStream([
+					{ name: "A", records: [xlsNumber(0, 0, 1), setup(-1)] },
+					{ name: "B", records: [xlsNumber(0, 0, 1), setup(7)] }
+				])
+			)
+		)
+		const { session } = await openFixture(xlsx)
+
+		expect(parts(xlsx)["xl/worksheets/sheet1.xml"]).toContain('firstPageNumber="4294967295" useFirstPageNumber="1"')
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup.firstPageNumber).toBe(-1)
+		expect((await session.query("print.settings", { sheet: 1 }))?.setup.firstPageNumber).toBe(7)
+	})
+
 	it("leaves a sheet that does not start where its BOUNDSHEET says empty and reads the others", async () => {
 		const stream = xlsWorkbookStream([
 			{ name: "Good", records: [xlsNumber(0, 0, 1)] },

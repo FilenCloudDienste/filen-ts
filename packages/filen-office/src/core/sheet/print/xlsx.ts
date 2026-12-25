@@ -64,7 +64,7 @@ export interface SheetPrintPatch {
 
 export interface SheetPrintSetupResult {
 	readonly setup: SheetPageSetup
-	// What prints without a print area: the cells with a value or a formula, or whose format draws a fill or a border;
+	// What prints without a print area: the cells with a value or a formula, or whose format draws (printedRange);
 	// null when nothing does.
 	readonly used: SheetRange | null
 	// A chartsheet's chart, printed on a page of its own (no cells).
@@ -183,7 +183,10 @@ async function chartsheetSettings(document: XlsxDocument, sheet: SheetId, part: 
 	return { setup, used: null, chart }
 }
 
-// Whether each cell format draws on paper: a fill, or a border line.
+const DRAWS_FILL = 1
+const DRAWS_LINES = 2
+
+// What each cell format draws on paper: border lines (with a fill or not), a fill alone, or nothing (0).
 function drawingFormats(document: XlsxDocument): Uint8Array {
 	const styles = document.workbook.styles
 	const out = new Uint8Array(styles.cellXfs.length)
@@ -196,14 +199,113 @@ function drawingFormats(document: XlsxDocument): Uint8Array {
 			border !== undefined &&
 			[border.left, border.right, border.top, border.bottom, border.diagonal].some(edge => edge?.style !== undefined)
 
-		out[index] = fills || lines ? 1 : 0
+		out[index] = lines ? DRAWS_LINES : fills ? DRAWS_FILL : 0
 	})
 
 	return out
 }
 
+// A run of formatted empty cells taller or wider than this is a formatted area, not blanks to fill in.
+const MAX_PRINTED_RUN_ROWS = 1000
+const MAX_PRINTED_RUN_COLS = 100
+
+// Columns whose bordered blanks go on from row `top` down to the row under way, and the first and last of those rows
+// where their run is not too wide to print (-1: none).
+interface BorderedColumns {
+	readonly startCol: number
+	readonly endCol: number
+	readonly top: number
+	readonly first: number
+	readonly last: number
+}
+
+// The runs of formatted empty cells whose border lines print. Left out: formats of whole rows and columns, which end
+// with the grid (this one's, or the 65,536 by 1,024 one of older applications), and large formatted areas. The width
+// is that of neighbours in a row together, the height that of a column over all its runs: another column's format cuts
+// them all.
+function forEachBorderedRun(model: XlsxSheetModel, draws: Uint8Array, visit: (run: SheetRange) => void): void {
+	let open: BorderedColumns[] = []
+	let bottom = -1
+	let spans: { startCol: number; endCol: number }[] = []
+	let startRow = -1
+	let endRow = -1
+
+	const close = (run: BorderedColumns, startCol: number, endCol: number): void => {
+		if (run.first < 0 || bottom === SHEET_MAX_ROWS - 1 || bottom === 65_535 || bottom - run.top >= MAX_PRINTED_RUN_ROWS) return
+
+		visit({ startRow: run.first, startCol, endRow: run.last, endCol })
+	}
+	// Takes the spans of the rows under way into the open runs, and closes the runs they do not go on with.
+	const endRows = (): void => {
+		if (startRow !== bottom + 1) {
+			for (const run of open) close(run, run.startCol, run.endCol)
+
+			open = []
+		}
+
+		const cuts = [...new Set([...open, ...spans].flatMap(({ startCol, endCol }) => [startCol, endCol + 1]))].sort((a, b) => a - b)
+		const next: BorderedColumns[] = []
+		let k = 0
+		let j = 0
+
+		for (let c = 0; c + 1 < cuts.length; c++) {
+			const startCol = cuts[c] ?? 0
+			const endCol = (cuts[c + 1] ?? 0) - 1
+
+			while ((open[k]?.endCol ?? SHEET_MAX_COLS) < startCol) k++
+			while ((spans[j]?.endCol ?? SHEET_MAX_COLS) < startCol) j++
+
+			const above = open[k]
+			const run = above !== undefined && above.startCol <= startCol ? above : undefined
+			const span = spans[j]
+
+			if (span === undefined || span.startCol > startCol) {
+				if (run !== undefined) close(run, startCol, endCol)
+
+				continue
+			}
+
+			const prints = span.endCol !== SHEET_MAX_COLS - 1 && span.endCol !== 1023 && span.endCol - span.startCol < MAX_PRINTED_RUN_COLS
+			const first = run?.first ?? -1
+
+			next.push({
+				startCol,
+				endCol,
+				top: run?.top ?? startRow,
+				first: first < 0 && prints ? startRow : first,
+				last: prints ? endRow : (run?.last ?? -1)
+			})
+		}
+
+		open = next
+		bottom = endRow
+		spans = []
+	}
+
+	model.styleRuns?.forEach(
+		{ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 },
+		(fromRow, startCol, toRow, endCol, xf) => {
+			if (draws[xf] !== DRAWS_LINES) return
+			if (spans.length > 0 && fromRow !== startRow) endRows()
+
+			startRow = fromRow
+			endRow = toRow
+
+			const last = spans[spans.length - 1]
+
+			if (last !== undefined && last.endCol + 1 === startCol) last.endCol = endCol
+			else spans.push({ startCol, endCol })
+		}
+	)
+
+	if (spans.length > 0) endRows()
+	for (const run of open) close(run, run.startCol, run.endCol)
+}
+
 // The used range a print takes: the cells that show something on paper. Rows and columns of a format alone (a styled
-// row, a whole formatted column) print only where a cell holds something, as Excel's own print area does.
+// row, a whole formatted column) print only where a cell holds something, as Excel's own print area does. Of the empty
+// cells kept as runs beside the store, those with border lines print; a fill alone there is most often a page's
+// background.
 export function printedRange(document: XlsxDocument, model: XlsxSheetModel): SheetRange | null {
 	const store = model.store as SheetStore
 	const draws = drawingFormats(document)
@@ -219,7 +321,8 @@ export function printedRange(document: XlsxDocument, model: XlsxSheetModel): She
 			let shows = false
 
 			for (let k = from; k < to; k++) {
-				if (block.kinds[k] === CellKind.EMPTY && (block.formulas?.[k] ?? -1) < 0 && draws[block.styles[k] ?? 0] !== 1) continue
+				if (block.kinds[k] === CellKind.EMPTY && (block.formulas?.[k] ?? -1) < 0 && (draws[block.styles[k] ?? 0] ?? 0) === 0)
+					continue
 
 				const col = block.cols[k] ?? 0
 
@@ -237,6 +340,28 @@ export function printedRange(document: XlsxDocument, model: XlsxSheetModel): She
 			endRow = row
 		}
 	}
+
+	const holdsAll = (top: number, left: number, bottom: number, right: number): boolean => {
+		for (let row = top; row <= bottom; row++) for (let col = left; col <= right; col++) if (store.locate(row, col) < 0) return false
+
+		return true
+	}
+
+	forEachBorderedRun(model, draws, run => {
+		// A store cell hides the run under it: only what is left of the run past the range so far extends it.
+		let lastRow = run.endRow
+		let lastCol = run.endCol
+
+		while (lastRow >= run.startRow && lastRow > endRow && holdsAll(lastRow, run.startCol, lastRow, run.endCol)) lastRow--
+		while (lastCol >= run.startCol && lastCol > endCol && holdsAll(run.startRow, lastCol, run.endRow, lastCol)) lastCol--
+
+		if (lastRow < run.startRow || lastCol < run.startCol) return
+
+		startRow = startRow < 0 ? run.startRow : Math.min(startRow, run.startRow)
+		startCol = Math.min(startCol, run.startCol)
+		endRow = Math.max(endRow, lastRow)
+		endCol = Math.max(endCol, lastCol)
+	})
 
 	// Merged cells print whole.
 	const merges = model.merges
@@ -337,16 +462,22 @@ function validPatch(patch: SheetPrintPatch): boolean {
 	)
 		return false
 
-	const headerFooter = patch.headerFooter
-
-	if (headerFooter !== undefined && !HEADER_FOOTER_PARTS.every(([, page, side]) => headerFooter[page][side].length <= MAX_HEADER_FOOTER))
-		return false
 	if (!validBreaks(patch.rowBreaks, SHEET_MAX_ROWS) || !validBreaks(patch.colBreaks, SHEET_MAX_COLS)) return false
 	if (!validSpan(patch.titleRows, SHEET_MAX_ROWS) || !validSpan(patch.titleCols, SHEET_MAX_COLS)) return false
 
 	const area = patch.printArea
 
 	return area === undefined || area === null || (area.length > 0 && area.length <= MAX_PRINT_RANGES && area.every(validRange))
+}
+
+// Texts the file already holds pass whatever their length: a change of one text sends all six.
+function validHeaderFooter(value: SheetHeaderFooter | undefined, current: SheetHeaderFooter): boolean {
+	return (
+		value === undefined ||
+		HEADER_FOOTER_PARTS.every(
+			([, page, side]) => value[page][side].length <= MAX_HEADER_FOOTER || value[page][side] === current[page][side]
+		)
+	)
 }
 
 function sameHeaderFooter(a: SheetHeaderFooter, b: SheetHeaderFooter): boolean {
@@ -610,6 +741,9 @@ export async function setPrintSetup(
 	if (prefix === null) return { refused: { reason: "unsupported", detail: "print" } }
 
 	const current = sheetPageSetup(document, model)
+
+	if (!validHeaderFooter(patch.headerFooter, current.headerFooter)) return { refused: { reason: "tooLarge", detail: "print" } }
+
 	const sections = setPrintSections(document, model, prefix, current, patch, changes)
 
 	if (sections !== null && "refused" in sections) return sections

@@ -1,4 +1,4 @@
-import { BiffCursor, biffRecords, f64, rkNumber, u16, u32, u8, type BiffRecord, type BiffRichString, type BiffRun } from "./biff"
+import { BiffCursor, biffRecords, f64, i16, rkNumber, u16, u32, u8, type BiffRecord, type BiffRichString, type BiffRun } from "./biff"
 import { decompileFormula } from "./formula"
 import type { SheetLossyReport } from "../ods/convert/report"
 import { XlsxReadError } from "../xlsx/read/errors"
@@ -946,7 +946,7 @@ export function readSheet(stream: Uint8Array, bound: XlsBoundSheet, state: XlsRe
 					paperSize: valid ? u16(data, 0) : undefined,
 					scale: valid ? u16(data, 2) : undefined,
 					orientation: !valid || (flags & 0x40) !== 0 ? undefined : (flags & 0x02) !== 0 ? "portrait" : "landscape",
-					firstPage: (flags & 0x80) !== 0 ? u16(data, 4) : undefined,
+					firstPage: (flags & 0x80) !== 0 ? i16(data, 4) : undefined,
 					fitWidth: u16(data, 6),
 					fitHeight: u16(data, 8),
 					headerMargin: f64(data, 16),

@@ -133,16 +133,23 @@ interface Laid {
 	readonly cols: SheetPrintSpan[]
 }
 
+// The row numbers' width on every page (0 without headings): one for all ranges, as wide as the largest row number.
+function rowNumbersWidth(sheet: PrintSheet): number {
+	if (!sheet.setup.headings) return 0
+
+	return headingWidth(sheet.ranges.reduce((last, range) => Math.max(last, range.endRow), 0))
+}
+
 function layOut(
 	sheet: PrintSheet,
 	range: SheetRange,
 	scale: number,
 	area: { width: number; height: number },
+	heading: number,
 	manual: boolean,
 	limit: number
 ): Laid {
 	const { setup, rows, cols } = sheet
-	const heading = setup.headings ? headingWidth(range.endRow) : 0
 	const headingTop = setup.headings ? HEADING_HEIGHT : 0
 	const titleRows = setup.titleRows
 	const titleCols = setup.titleCols
@@ -191,10 +198,17 @@ export function chartPagination(setup: SheetPageSetup): SheetPagination {
 }
 
 // Whether every range fits `wide` by `tall` pages at `percent` (0: any number on that axis).
-function fits(sheet: PrintSheet, percent: number, area: { width: number; height: number }, wide: number, tall: number): boolean {
+function fits(
+	sheet: PrintSheet,
+	percent: number,
+	area: { width: number; height: number },
+	heading: number,
+	wide: number,
+	tall: number
+): boolean {
 	for (const range of sheet.ranges) {
 		// One band past the limit is enough to know it does not fit.
-		const laid = layOut(sheet, range, percent / 100, area, false, Math.max(wide, tall) + 1)
+		const laid = layOut(sheet, range, percent / 100, area, heading, false, Math.max(wide, tall) + 1)
 
 		if (wide > 0 && laid.cols.length > wide) return false
 		if (tall > 0 && laid.rows.length > tall) return false
@@ -211,7 +225,10 @@ export function fitScale(sheet: PrintSheet): number {
 	const tall = setup.fitToHeight
 
 	if (wide === 0 && tall === 0) return 100
-	if (fits(sheet, 100, area, wide, tall)) return 100
+
+	const heading = rowNumbersWidth(sheet)
+
+	if (fits(sheet, 100, area, heading, wide, tall)) return 100
 
 	let low = 10
 	let high = 100
@@ -220,7 +237,7 @@ export function fitScale(sheet: PrintSheet): number {
 	while (low < high) {
 		const middle = Math.ceil((low + high) / 2)
 
-		if (fits(sheet, middle, area, wide, tall)) low = middle
+		if (fits(sheet, middle, area, heading, wide, tall)) low = middle
 		else high = middle - 1
 	}
 
@@ -234,14 +251,14 @@ export function paginate(sheet: PrintSheet, maxPages: number = MAX_PRINT_PAGES):
 	const percent = setup.fitToPage ? fitScale(sheet) : setup.scale
 	const scale = percent / 100
 	const cap = Math.max(0, Math.min(MAX_PRINT_PAGES, Math.floor(maxPages)))
+	const heading = rowNumbersWidth(sheet)
 	const pages: PrintPage[] = []
-	let lastRow = 0
 	let more = false
 
 	sheet.ranges.forEach((range, index) => {
 		if (pages.length >= cap) {
 			if (!more) {
-				const probe = layOut(sheet, range, scale, area, !setup.fitToPage, 1)
+				const probe = layOut(sheet, range, scale, area, heading, !setup.fitToPage, 1)
 
 				more = probe.rows.length > 0 && probe.cols.length > 0
 			}
@@ -250,7 +267,7 @@ export function paginate(sheet: PrintSheet, maxPages: number = MAX_PRINT_PAGES):
 		}
 
 		// One band past what is left tells whether more would follow.
-		const laid = layOut(sheet, range, scale, area, !setup.fitToPage, cap - pages.length + 1)
+		const laid = layOut(sheet, range, scale, area, heading, !setup.fitToPage, cap - pages.length + 1)
 		const page = (rows: SheetPrintSpan, cols: SheetPrintSpan): void => {
 			if (pages.length >= cap) {
 				more = true
@@ -266,8 +283,6 @@ export function paginate(sheet: PrintSheet, maxPages: number = MAX_PRINT_PAGES):
 			})
 		}
 
-		lastRow = Math.max(lastRow, range.endRow)
-
 		if (setup.pageOrder === "overThenDown") {
 			for (const rows of laid.rows) for (const cols of laid.cols) page(rows, cols)
 		} else {
@@ -279,7 +294,7 @@ export function paginate(sheet: PrintSheet, maxPages: number = MAX_PRINT_PAGES):
 		scale,
 		paper,
 		area,
-		headingWidth: setup.headings ? headingWidth(lastRow) : 0,
+		headingWidth: heading,
 		headingHeight: setup.headings ? HEADING_HEIGHT : 0,
 		pages,
 		more

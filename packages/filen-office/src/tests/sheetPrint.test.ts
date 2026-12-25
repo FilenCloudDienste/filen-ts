@@ -101,6 +101,21 @@ describe("page setup", () => {
 		})
 	})
 
+	it("reads scale 0 as automatic and holds any other to 10 to 400 percent", () => {
+		const scale = (value: number): number => setupOf({ pageSetup: `<pageSetup scale="${value}"/>` }).scale
+
+		expect([0, 1, 9, 10, 400, 500].map(scale)).toEqual([100, 10, 10, 10, 400, 400])
+	})
+
+	it("reads a first page number wrapped to 32 bits as negative", () => {
+		const first = (value: number): number | null =>
+			setupOf({ pageSetup: `<pageSetup useFirstPageNumber="1" firstPageNumber="${value}"/>` }).firstPageNumber
+
+		expect([0, 32_767, 4_294_967_295, 4_294_934_531].map(first)).toEqual([0, 32_767, -1, -32_765])
+		// Only this attribute wraps.
+		expect(setupOf({ pageSetup: '<pageSetup fitToHeight="4294967295"/>' }).fitToHeight).toBe(4_294_967_295)
+	})
+
 	it("prefers custom paper to paperSize", () => {
 		const setup = setupOf({ pageSetup: '<pageSetup paperSize="9" paperWidth="100mm" paperHeight="5in"/>' })
 
@@ -251,6 +266,46 @@ describe("pagination", () => {
 	it("never fits larger than 100 % nor smaller than 10 %", () => {
 		expect(fitScale(sheet({ fitToPage: true }, axis(10, 15), axis(10, 48), 3, 3))).toBe(100)
 		expect(fitScale(sheet({ fitToPage: true }, axis(1_000_000, 15), axis(10, 48), 999_999, 3))).toBe(10)
+	})
+
+	it("leaves room for the row numbers it draws, as wide as the last of all ranges' rows needs", () => {
+		const printed = (setup: Partial<SheetPageSetup>, rows: PrintAxis, cols: PrintAxis): PrintSheet => ({
+			setup: { ...BARE, headings: true, ...setup },
+			rows,
+			cols,
+			ranges: [
+				{ startRow: 0, startCol: 0, endRow: 19, endCol: 39 },
+				{ startRow: 1_000_000, startCol: 0, endRow: 1_000_010, endCol: 3 }
+			]
+		})
+		const rows = axis(1_048_576, 15)
+
+		for (const setup of [
+			{},
+			{ titleCols: { first: 0, last: 0 } },
+			{ fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+			{ fitToPage: true, fitToWidth: 2, fitToHeight: 0, titleCols: { first: 0, last: 0 } }
+		]) {
+			for (let size = 20; size <= 60; size++) {
+				const cols = axis(100, size)
+
+				for (const cap of [undefined, 1]) {
+					const laid = paginate(printed(setup, rows, cols), cap)
+
+					expect(laid.headingWidth).toBe(49)
+
+					for (const page of laid.pages) {
+						const titles = page.titleCols === null ? 0 : page.titleCols.last - page.titleCols.first + 1
+						const width = (titles + page.cols.last - page.cols.first + 1) * size
+
+						expect((laid.headingWidth + width) * laid.scale).toBeLessThanOrEqual(laid.area.width + 1e-6)
+					}
+				}
+			}
+		}
+
+		// Without headings the ranges' rows do not matter: 30 columns of 20.4 points fill the page.
+		expect(paginate(printed({ headings: false }, rows, axis(100, 20.4))).pages[0]?.cols).toEqual({ first: 0, last: 29 })
 	})
 
 	it("turns the paper for landscape and keeps the margins and headings off the content", () => {
@@ -582,6 +637,42 @@ describe("print settings in a session", () => {
 		]) {
 			expect((await session.command({ type: "print.setup", sheet: 0, patch })).ok).toBe(false)
 		}
+	})
+
+	it("keeps texts of the file longer than Excel's limit when another one changes, and refuses new ones", async () => {
+		const long = "&C" + "x".repeat(300)
+		const { session } = await open({
+			sheets: [
+				{
+					name: "S",
+					body: `<sheetData/><headerFooter><oddHeader>&amp;CA</oddHeader><oddFooter>${long.replace("&", "&amp;")}</oddFooter><firstHeader>${long.replace("&", "&amp;")}</firstHeader></headerFooter>`
+				}
+			]
+		})
+		const held = (await session.query("print.settings", { sheet: 0 }))?.setup.headerFooter ?? DEFAULT_PAGE_SETUP.headerFooter
+
+		expect(held).toMatchObject({ odd: { header: "&CA", footer: long }, first: { header: long } })
+
+		const headerFooter = { ...held, odd: { ...held.odd, header: "&CB" } }
+
+		changeOf(await session.command({ type: "print.setup", sheet: 0, patch: { headerFooter, orientation: "landscape" } }))
+
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup).toMatchObject({ headerFooter, orientation: "landscape" })
+
+		for (const odd of [
+			{ header: long, footer: long },
+			{ header: "&CB", footer: `${long}x` }
+		]) {
+			const answer = await session.command({
+				type: "print.setup",
+				sheet: 0,
+				patch: { headerFooter: { ...headerFooter, odd }, orientation: "portrait" }
+			})
+
+			expect(answer).toMatchObject({ ok: false, refusal: { reason: "tooLarge", detail: "print" } })
+		}
+
+		expect((await session.query("print.settings", { sheet: 0 }))?.setup).toMatchObject({ headerFooter, orientation: "landscape" })
 	})
 
 	it("keeps the written settings through a structure edit and its undo, with the manual breaks moved", async () => {
