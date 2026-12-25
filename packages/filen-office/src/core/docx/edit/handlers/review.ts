@@ -1,9 +1,13 @@
+import type { Node } from "prosemirror-model"
 import { Selection, TextSelection } from "prosemirror-state"
-import { storyHasTrackedEquations } from "../../math/edit"
+import { partHasTrackedEquations } from "../../math/edit"
 import type { PagedEditor } from "../../paged/editor"
 import { reviewEntryFilter } from "../../review/stamps"
+import { equationTracked } from "../../layout/objects"
+import { sourceControl } from "../../forms/controls"
 import { allRevisionMarks, revisionShown } from "../../layout/styles"
-import { RevisionView } from "../../model/index"
+import { Item, RevisionView, SdtLevel, type DocxModel, type Story, type StoryPart } from "../../model/index"
+import { drawingEdit } from "../../objects/edit"
 import {
 	movedChange,
 	rememberMovedChange,
@@ -17,11 +21,16 @@ import { compareTransaction, documentReadsAs } from "../../review/compare"
 import { ReviewKind, anonymousChangeId, blockRevisionsOf, type ReviewEntry } from "../../review/index"
 import { trackTransaction } from "../../review/track"
 import type { DocxMarkupView } from "../commands/review"
+import type { DocxEditContext } from "../context"
+import { readOnlyReasons } from "../readOnly"
 import type { DocumentCommandContext, DocumentCommandHandler, DocxTransactionTransformer, FeatureHandlers } from "../registry"
+import { docxSchema } from "../schema"
 import type { DocxEditorSession } from "../session"
 
 // Tracked changes: recording (the transformer), the track switch, accept and reject (at the selection, by id,
 // all), moving between changes, and the markup view.
+
+const nodes = docxSchema.nodes
 
 const VIEWS: Readonly<Record<DocxMarkupView, RevisionView>> = {
 	all: RevisionView.Markup,
@@ -39,40 +48,22 @@ function refresh(editor: PagedEditor): void {
 	for (const session of editor.sessions) session.invalidate()
 }
 
-// The stories of a model (by index) whose source has tracked changes (inside its equations too): read once per
-// model.
-const changedStoriesOf = new WeakMap<object, readonly number[]>()
+// The stories (by index) of a part whose source has tracked changes (inside its equations too), not counting those of
+// the text boxes in them: read once per part.
+const changedStoriesOf = new WeakMap<StoryPart, readonly number[]>()
 
-function changedStories(editor: PagedEditor): readonly number[] {
-	const model = editor.body.session.context.model
-	let found = changedStoriesOf.get(model)
+function changedStoriesIn(model: DocxModel, part: StoryPart): readonly number[] {
+	let found = changedStoriesOf.get(part)
 
 	if (found !== undefined) return found
 
 	const out = new Set<number>()
+	// The innermost story around a change: a text box, not the story holding it.
+	const add = (item: number): void => {
+		for (let at = item; at >= 0; at = part.parent(at)) {
+			const story = model.storyOf(part, at)
 
-	for (const story of model.stories) {
-		const part = model.parts[story.part]
-
-		if (part === undefined || story.parent >= 0 || story.item < 0) continue
-
-		// Tracked changes inside its equations (one item each, in no revision table).
-		if (storyHasTrackedEquations(part, story.item)) {
-			out.add(story.index)
-
-			continue
-		}
-
-		if (part.revisions.count === 0) continue
-
-		const document = part.document
-		const start = document.start(part.node(story.item))
-		const end = document.end(part.node(story.item))
-
-		for (let k = 0; k < part.revisions.count; k++) {
-			const at = document.start(part.revisions.node[k] ?? -1)
-
-			if (at >= start && at < end) {
+			if (story !== undefined) {
 				out.add(story.index)
 
 				break
@@ -80,34 +71,202 @@ function changedStories(editor: PagedEditor): readonly number[] {
 		}
 	}
 
+	for (const item of part.revisions.item) add(item)
+
+	// Tracked changes inside an equation are in no revision table.
+	if (partHasTrackedEquations(part)) {
+		part.kinds.forEach((kind, item) => {
+			if ((kind === Item.Math || kind === Item.MathParagraph) && equationTracked(part, item)) add(item)
+		})
+	}
+
 	found = [...out]
-	changedStoriesOf.set(model, found)
+	changedStoriesOf.set(part, found)
 
 	return found
 }
 
-// Whether the document has changes: a session's index counts its story (resolved ones are gone), the source
-// counts stories no session indexes.
-function hasChanges(editor: PagedEditor): boolean {
+// The stories whose source has tracked changes: the document's, and those of the copies of headers, footers and
+// notes the editor added.
+function changedStories(editor: PagedEditor): readonly number[] {
+	const context = editor.body.session.context
+	const model = editor.edits.model
+	const out: number[] = []
+
+	for (const part of context.model.parts) if (part !== undefined) out.push(...changedStoriesIn(model, part))
+
+	for (const story of context.newStories.keys()) {
+		// Without a source, every change is the session's.
+		const part = story.item < 0 ? undefined : model.parts[story.part]
+
+		if (part !== undefined) out.push(...changedStoriesIn(model, part))
+	}
+
+	return out
+}
+
+// How a story's document holds a text box: not at all (its drawing was deleted), or in a locked block (view-only).
+type Held = "gone" | "locked" | "held"
+
+// Per text box, how each node of the document holding it holds it: an edit shares the nodes it leaves as they are,
+// so only those it changed are looked through again.
+const heldIn = new WeakMap<Story, WeakMap<Node, Held>>()
+
+// Whether a node without content (an atom or locked block, kept as its source) holds item `item` of `part`.
+function keeps(node: Node, part: StoryPart, item: number): boolean {
+	const src = node.attrs["src"] as number | undefined
+
+	if (src === undefined) return false
+	// A field ends at a run of its own.
+	if (src >= 0) return item >= src && item < part.end(node.type === nodes.field ? (node.attrs["end"] as number) : src)
+
+	const edit = node.type === nodes.drawing ? drawingEdit(node) : null
+
+	if (edit?.group !== undefined) return edit.group.some(member => keeps(member, part, item))
+	if (edit?.member === undefined || edit.part !== part.index) return false
+
+	const document = part.document
+	const at = document.start(part.node(item))
+
+	return at >= document.start(edit.member) && at < document.end(edit.member)
+}
+
+function holding(node: Node, part: StoryPart, item: number, known: WeakMap<Node, Held>): Held {
+	if (node.isLeaf) return !keeps(node, part, item) ? "gone" : node.type === nodes.locked_block ? "locked" : "held"
+
+	let held = known.get(node)
+
+	if (held === undefined) {
+		held = "gone"
+
+		for (let k = 0; k < node.childCount && held === "gone"; k++) held = holding(node.child(k), part, item, known)
+
+		known.set(node, held)
+	}
+
+	return held
+}
+
+// Whether a text box's source stands in a content control around blocks whose content is locked (its document then holds it in a locked
+// block): read once per box.
+const lockedSource = new WeakMap<Story, boolean>()
+
+function sourceLocked(part: StoryPart, box: Story, holder: Story | undefined): boolean {
+	let found = lockedSource.get(box)
+
+	if (found === undefined) {
+		found = false
+
+		for (let at = part.parent(box.item); at >= 0 && at !== holder?.item && !found; at = part.parent(at)) {
+			if (part.kinds[at] !== Item.Sdt || part.sdtLevel(part.aux[at] ?? -1) === SdtLevel.Run) continue
+
+			const { lock } = sourceControl(part, at)
+
+			found = lock === "contentLocked" || lock === "sdtContentLocked"
+		}
+
+		lockedSource.set(box, found)
+	}
+
+	return found
+}
+
+// How the documents of the stories around text box `box` hold it as they stand (one without a session: as its
+// source does, but for blocks locked for another reason than a content control, which only its document knows).
+function heldNow(editor: PagedEditor, box: Story): Held {
+	const model = editor.edits.model
+	const part = model.parts[box.part]
+	let out: Held = "held"
+	let at: Story | undefined = box
+
+	if (part === undefined) return "gone"
+
+	while (at?.kind === "textbox") {
+		const holder: number = at.parent
+		const session = editor.sessions.find(entry => entry.story.story.index === holder)
+
+		if (session !== undefined) {
+			let known = heldIn.get(at)
+
+			if (known === undefined) {
+				known = new WeakMap()
+				heldIn.set(at, known)
+			}
+
+			const held = holding(session.state.doc, part, at.item, known)
+
+			if (held === "gone") return held
+			if (held === "locked") out = held
+		} else if (sourceLocked(part, at, model.stories[holder])) out = "locked"
+
+		at = model.stories[holder]
+	}
+
+	return out
+}
+
+// Whether the changes a session indexes are still in the document: those of a deleted text box are not.
+function standing(editor: PagedEditor, session: DocxEditorSession): boolean {
+	const story = session.story.story
+
+	return story.kind !== "textbox" || heldNow(editor, story) !== "gone"
+}
+
+// Whether a text box opens view-only whatever its holder's document is (its branches decide): read once per box.
+const viewOnly = new WeakMap<Story, boolean>()
+
+function opensViewOnly(context: DocxEditContext, box: Story, part: StoryPart | undefined): boolean {
+	let found = viewOnly.get(box)
+
+	if (found === undefined) {
+		found = readOnlyReasons(context, box, false, part).length > context.gate.length
+		viewOnly.set(box, found)
+	}
+
+	return found
+}
+
+// Whether the changes in the source of a story without a session are still in the document (`editable`: and may be
+// resolved): a text box may be deleted or view-only.
+function sourceChangesCount(editor: PagedEditor, index: number, editable: boolean): boolean {
+	const context = editor.body.session.context
+	const model = editor.edits.model
+	const story = model.stories[index]
+
+	if (story?.kind !== "textbox") return story !== undefined
+	// Known without the holder's document, which is another one after each edit.
+	if (editable && opensViewOnly(context, story, model.parts[story.part])) return false
+
+	const held = heldNow(editor, story)
+
+	return held !== "gone" && !(editable && held === "locked")
+}
+
+// Whether the document has changes (`editable`: in stories that may be edited): a session's index counts its story
+// (resolved ones are gone), the source counts stories no session indexes.
+function hasChanges(editor: PagedEditor, editable: boolean): boolean {
 	const indexed = new Set<number>()
 
 	for (const session of editor.sessions) {
-		if (!reviewIndexWanted(session)) continue
-		if (storyReviewIndex(session).revisionCount > 0) return true
+		if (!editable || !session.readOnly) {
+			if (!reviewIndexWanted(session)) continue
+			if (storyReviewIndex(session).revisionCount > 0 && standing(editor, session)) return true
+		}
 
 		indexed.add(session.story.story.index)
 	}
 
-	return changedStories(editor).some(index => !indexed.has(index))
+	return changedStories(editor).some(index => !indexed.has(index) && sourceChangesCount(editor, index, editable))
 }
 
-// Every editable session with changes: those the editor has, and the stories whose source has changes.
+// Every editable session whose changes are in the document: those the editor has, and the stories whose source has
+// changes.
 function sessionsWithChanges(editor: PagedEditor): DocxEditorSession[] {
-	const out = editor.sessions.filter(session => !session.readOnly)
-	const opened = new Set(out.map(session => session.story.story.index))
+	const out = editor.sessions.filter(session => !session.readOnly && standing(editor, session))
+	const opened = new Set(editor.sessions.map(session => session.story.story.index))
 
 	for (const index of changedStories(editor)) {
-		if (opened.has(index)) continue
+		if (opened.has(index) || !sourceChangesCount(editor, index, true)) continue
 
 		const session = editor.storySession(index)
 
@@ -216,8 +375,15 @@ const resolveOne = <T extends "review.accept" | "review.reject">(accept: boolean
 })
 
 const resolveAll = <T extends "review.acceptAll" | "review.rejectAll">(accept: boolean): DocumentCommandHandler<T> => ({
-	enabled: context => hasChanges(context.editor),
-	run: context => resolve(sessionsWithChanges(context.editor), { all: true }, accept, shownChanges(context.editor, true))
+	enabled: context => hasChanges(context.editor, true),
+	run(context) {
+		const editor = context.editor
+		const sessions = sessionsWithChanges(editor)
+		const shown = shownChanges(editor, true)
+
+		// One undo step, however many stories it changes.
+		return editor.groupHistory(() => resolve(sessions, { all: true }, accept, shown))
+	}
 })
 
 interface Change {
@@ -238,11 +404,13 @@ function rankOf(editor: PagedEditor, session: DocxEditorSession): number {
 function navigableSessions(editor: PagedEditor): DocxEditorSession[] {
 	const body = editor.body.session
 	const sessions = editor.sessions
-	const out = sessions.filter(session => session === body || editor.storyOnPages(session.story.story.index) !== undefined)
+	const out = sessions.filter(
+		session => session === body || (standing(editor, session) && editor.storyOnPages(session.story.story.index) !== undefined)
+	)
 	const opened = new Set(sessions.map(session => session.story.story.index))
 
 	for (const index of changedStories(editor)) {
-		if (opened.has(index)) continue
+		if (opened.has(index) || !sourceChangesCount(editor, index, false)) continue
 
 		const story = editor.storyOnPages(index)
 
@@ -362,7 +530,7 @@ function step(
 }
 
 const move = <T extends "review.next" | "review.prev">(forward: boolean): DocumentCommandHandler<T> => ({
-	enabled: context => hasChanges(context.editor),
+	enabled: context => hasChanges(context.editor, false),
 	run: context => step(context, forward)
 })
 

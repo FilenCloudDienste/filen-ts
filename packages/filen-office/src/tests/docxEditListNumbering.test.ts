@@ -744,6 +744,55 @@ describe("docx list commands on the pages and in the reflowed view", () => {
 		expect(shown.reflow).toEqual(shown.pages)
 	})
 
+	it("restarts at 1 a list whose level starts at another number", async () => {
+		const body = item(6, "One") + item(6, "Two") + item(6, "Three")
+
+		for (const [index, expected] of [
+			[0, ["1.", "2.", "3."]],
+			[1, ["3.", "1.", "2."]]
+		] as const) {
+			const { editor } = await pagedEditor(buildDocx({ body, ...PARTS }))
+
+			await settleAll(editor)
+			expect(markers(editor).pages).toEqual(["3.", "4.", "5."])
+			caretIn(editor.body.session, index)
+			expect(await editor.execute({ type: "list.restart" })).toBe(true)
+			await settleAll(editor)
+
+			const shown = markers(editor)
+
+			expect(shown.pages).toEqual(expected)
+			expect(shown.reflow).toEqual(shown.pages)
+			editor.dispose()
+		}
+	})
+
+	it("restarts at 1 a list made from a typed number", async () => {
+		for (const [index, expected] of [
+			[0, ["1.", "2."]],
+			[1, ["3.", "1."]]
+		] as const) {
+			const { editor } = await pagedEditor(buildDocx({ body: p(""), ...PARTS }))
+			const session = editor.body.session
+
+			await settleAll(editor)
+			caretIn(session, 0)
+			for (const char of "3. One") session.dispatch(session.state.tr.insertText(char))
+			session.dispatch(session.state.tr.split(session.state.selection.from))
+			await settleAll(editor)
+			expect(markers(editor).pages).toEqual(["3.", "4."])
+			caretIn(session, index)
+			expect(await editor.execute({ type: "list.restart" })).toBe(true)
+			await settleAll(editor)
+
+			const shown = markers(editor)
+
+			expect(shown.pages).toEqual(expected)
+			expect(shown.reflow).toEqual(shown.pages)
+			editor.dispose()
+		}
+	})
+
 	it("counts a level restarted in a document's list on with the list's other levels", async () => {
 		const { editor } = await pagedEditor(buildDocx({ body: OUTLINE, ...PARTS }))
 

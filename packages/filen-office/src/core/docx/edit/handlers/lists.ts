@@ -3,7 +3,7 @@ import type { EditorState, Transaction } from "prosemirror-state"
 import { AttrChanges } from "../attrs"
 import type { ListCommand } from "../commands/lists"
 import { selectedParagraphs, type FormatResolver, type NewList } from "../formats"
-import { definedKind, libraryKind, listLevel, multilevelLibrary, LIST_LEVELS, type ListKind, type ListLevelChoice } from "../listLibrary"
+import { definedKind, libraryKind, multilevelLibrary, LIST_LEVELS, type ListKind, type ListLevelChoice } from "../listLibrary"
 import { pictureRefusal, settleMedia } from "../../objects/edit"
 import type { FeatureHandlers, StoryCommandContext } from "../registry"
 import { docxSchema } from "../schema"
@@ -56,7 +56,8 @@ function moveList(session: DocxEditorSession, state: EditorState, from: number, 
 	eachParagraph(state, from, (node, pos) => {
 		const list = session.formats.listOf(node)
 
-		if (list?.numId === numId) changes.set(node, pos, { numId: target, ilvl: list.ilvl })
+		if (list?.numId === numId)
+			changes.set(node, pos, { numId: target, ilvl: list.ilvl, ...session.movedIndent(node, target, list.ilvl) })
 	})
 
 	if (changes.empty) return null
@@ -66,22 +67,6 @@ function moveList(session: DocxEditorSession, state: EditorState, from: number, 
 	changes.step(tr)
 
 	return tr
-}
-
-// The first number of level `ilvl` of list `numId`, as its definition gives it.
-function levelStart(context: StoryCommandContext, numId: number, ilvl: number): number {
-	if (numId > 0) return context.context.numbering?.level(numId, ilvl)?.level.start ?? 1
-
-	const lists = context.session.formats.newLists
-	const list = lists.get(numId)
-
-	if (list === undefined) return 1
-	const own = list.levels?.find(choice => choice.level === ilvl)
-
-	if (own !== undefined) return own.id === "defined" ? own.definition.start : 1
-	if (list.basedOn !== null && list.basedOn > 0) return context.context.numbering?.level(list.basedOn, ilvl)?.level.start ?? 1
-
-	return listLevel((list.basedOn === null ? undefined : lists.get(list.basedOn)) ?? list, ilvl).start
 }
 
 // A list made from list `numId`: an instance of the same definition (it counts on with the lists on it, as
@@ -108,7 +93,7 @@ function restart(context: StoryCommandContext, command: Cmd<"list.restart">): Tr
 	if (item === undefined) return null
 
 	const session = context.session
-	const start = { level: item.ilvl, value: command.value ?? levelStart(context, item.numId, item.ilvl) }
+	const start = { level: item.ilvl, value: command.value ?? 1 }
 
 	return moveList(session, context.state, item.pos, item.numId, session.createList(derivedList(session, item.numId, { start })))
 }
@@ -275,7 +260,9 @@ function applyFormat(context: StoryCommandContext, format: ListFormat): Transact
 		const list = lists[index]
 
 		if (list !== undefined) {
-			changes.set(at.node, at.pos, { numId: target(list.numId), ilvl: list.ilvl })
+			const numId = target(list.numId)
+
+			changes.set(at.node, at.pos, { numId, ilvl: list.ilvl, ...session.movedIndent(at.node, numId, list.ilvl) })
 		} else {
 			const ilvl = multilevel ? (outlineLevel(session, at.node) ?? 0) : 0
 
@@ -291,7 +278,8 @@ function applyFormat(context: StoryCommandContext, format: ListFormat): Transact
 			const list = session.formats.listOf(node)
 			const to = list === undefined ? undefined : targets.get(list.numId)
 
-			if (list !== undefined && to !== undefined) changes.set(node, pos, { numId: to, ilvl: list.ilvl })
+			if (list !== undefined && to !== undefined)
+				changes.set(node, pos, { numId: to, ilvl: list.ilvl, ...session.movedIndent(node, to, list.ilvl) })
 		})
 	}
 

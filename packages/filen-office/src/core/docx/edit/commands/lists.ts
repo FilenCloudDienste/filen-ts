@@ -73,7 +73,7 @@ export type ListCommand =
 	| { readonly type: "list.library"; readonly format: DocxListLibrary }
 	// One level (applied at the selection's level, %1 standing for its number), or LIST_LEVELS of them.
 	| { readonly type: "list.define"; readonly levels: readonly DocxListLevelDefinition[] }
-	// `value`: the item's number (Set Numbering Value); without it the level's start (Restart at 1).
+	// `value`: the item's number (Set Numbering Value); 1 without it (Restart at 1).
 	| { readonly type: "list.restart"; readonly value?: number }
 	| { readonly type: "list.continue" }
 

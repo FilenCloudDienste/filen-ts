@@ -8,6 +8,7 @@ import { joinBytes } from "@filen/office/core/opc"
 import { parseXml } from "@filen/office/core/xml"
 import { textboxChecks } from "../core/docx/write/checks/textbox"
 import { textboxCopies } from "../core/docx/write/nested"
+import { drawingsSelection } from "../core/docx/objects/group"
 import { openBytes } from "./docxEditFixtures"
 import { pngHeader } from "./fuzz/ops/drawings"
 import { buildDocx, p } from "./docxSynthetic"
@@ -54,11 +55,12 @@ const NS =
 	'xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w10="urn:schemas-microsoft-com:office:word" ' +
 	'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"'
 
-function docx(body: string, header?: string): Uint8Array {
-	const sectPr = `<w:sectPr>${header === undefined ? "" : '<w:headerReference w:type="default" r:id="rIdH"/>'}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
+// `first`: sections before the last one, which then refers to no header of its own.
+function docx(body: string, header?: string, first?: string): Uint8Array {
+	const sectPr = `<w:sectPr>${header === undefined || first !== undefined ? "" : '<w:headerReference w:type="default" r:id="rIdH"/>'}<w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
 
 	return buildDocx({
-		document: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${body}${sectPr}</w:body></w:document>`,
+		document: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ${NS}><w:body>${first ?? ""}${body}${sectPr}</w:body></w:document>`,
 		...(header === undefined
 			? {}
 			: {
@@ -583,5 +585,260 @@ describe("docx text box checks", () => {
 				await check?.part?.(input, { name: part.name, part, document: parseXml(without), skeleton: false })
 			})()
 		).rejects.toBeInstanceOf(DocxVerifyError)
+	})
+})
+
+describe("docx tracked changes in text boxes not entered", () => {
+	const change = (id: number, text: string): string =>
+		`<w:ins w:id="${String(id)}" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:t>${text}</w:t></w:r></w:ins>`
+	// A paragraph holding a text box whose text ends in an insertion.
+	const changed = (id: number, options: Parameters<typeof textbox>[1] = {}): string =>
+		`<w:p>${textbox(`Box </w:t></w:r>${change(id, "boxed")}<w:r><w:t>.`, options)}<w:r><w:t>Holder</w:t></w:r></w:p>`
+	const NEXT_BOX =
+		'<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="9" name="Next"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr/><wps:linkedTxbx id="1" seq="1"/><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+	const FAR = `${p("Intro")}<w:p><w:r><w:br w:type="page"/></w:r></w:p>`
+
+	async function reviewed(body: string, header?: string): Promise<Awaited<ReturnType<typeof pagedEditor>>> {
+		const opened = await pagedEditor(docx(body, header))
+
+		opened.context.identity.author = "Ann"
+		await settleAll(opened.editor)
+
+		return opened
+	}
+
+	const enabled = (editor: PagedEditor): boolean[] =>
+		(["review.acceptAll", "review.rejectAll", "review.next"] as const).map(type => editor.canExecute(type))
+
+	// The top-level blocks from `from` up to `to` deleted.
+	function deleteBlocks(editor: PagedEditor, from: number, to: number): void {
+		const { doc, tr } = editor.body.session.state
+		const at = (index: number): number => doc.children.slice(0, index).reduce((sum, n) => sum + n.nodeSize, 0)
+
+		editor.dispatch(tr.delete(at(from), at(to)))
+	}
+
+	for (const accept of [true, false]) {
+		const type = accept ? "review.acceptAll" : "review.rejectAll"
+
+		for (const inBody of [true, false]) {
+			it(`${accept ? "accepts" : "rejects"} them all, with changes ${inBody ? "in the body too" : "in no other story"}, as one undo step`, async () => {
+				const { editor, pkg } = await reviewed(
+					(inBody ? `<w:p>${change(10, "added")}<w:r><w:t>Body</w:t></w:r></w:p>` : "") + FAR + changed(11)
+				)
+
+				expect(enabled(editor)).toEqual([true, true, true])
+				expect(await editor.execute({ type })).toBe(true)
+				await settleAll(editor)
+				expect(enabled(editor)).toEqual([false, false, false])
+
+				const xml = await documentXml(await save(editor, pkg))
+
+				expect(xml).not.toContain("<w:ins ")
+				expect(boxes(xml)).toHaveLength(2)
+				for (const box of boxes(xml)) expect(box.includes("boxed")).toBe(accept)
+				expect(xml.includes("added")).toBe(inBody && accept)
+
+				expect(await editor.execute({ type: "history.undo" })).toBe(true)
+				expect(editor.canExecute("history.undo")).toBe(false)
+				expect((await documentXml(await save(editor, pkg))).match(/<w:ins /g)).toHaveLength(inBody ? 3 : 2)
+				editor.dispose()
+			})
+		}
+	}
+
+	it("moves to them", async () => {
+		const { editor } = await reviewed(FAR + changed(11))
+
+		expect(editor.execute({ type: "review.next" })).toBe(true)
+		expect(editor.activeStory).toBe(textboxStory(editor))
+		expect(editor.state.doc.textBetween(editor.state.selection.from, editor.state.selection.to)).toBe("boxed")
+		editor.dispose()
+	})
+
+	it("resolves them in a header's text box", async () => {
+		const { editor } = await reviewed(p("Body"), changed(11))
+
+		expect(enabled(editor)).toEqual([true, true, true])
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+		expect(editor.storySession(textboxStory(editor))?.snapshot().review.revisionCount).toBe(0)
+		await settleAll(editor)
+		expect(enabled(editor)).toEqual([false, false, false])
+		editor.dispose()
+	})
+
+	for (const opened of [false, true]) {
+		it(`counts a text box ${opened ? "with" : "without"} a session only while the document holds it`, async () => {
+			const { editor } = await reviewed(p("One") + changed(11) + p("Two"))
+
+			if (opened) expect(editor.storySession(textboxStory(editor))?.readOnly).toBe(false)
+
+			deleteBlocks(editor, 1, 2)
+			expect(enabled(editor)).toEqual([false, false, false])
+			expect(await editor.execute({ type: "review.next" })).toBe(false)
+			expect(editor.activeStory).toBe(editor.body.session.story.story.index)
+			// Typing elsewhere does not bring it back; undoing the deletion does.
+			editor.dispatch(editor.state.tr.insertText("x", 1))
+			expect(enabled(editor)).toEqual([false, false, false])
+			expect(editor.execute({ type: "history.undo" })).toBe(true)
+			expect(editor.execute({ type: "history.undo" })).toBe(true)
+			expect(enabled(editor)).toEqual([true, true, true])
+			editor.dispatch(editor.state.tr.insertText("x", 1))
+			expect(enabled(editor)).toEqual([true, true, true])
+			expect(editor.sessions).toHaveLength(opened ? 2 : 1)
+			editor.dispose()
+		})
+	}
+
+	it("leaves a deleted text box with a session out of a move and of accept all", async () => {
+		const { editor } = await reviewed(`<w:p>${change(10, "added")}<w:r><w:t>Body</w:t></w:r></w:p>${changed(11)}${p("Two")}`)
+		const box = editor.storySession(textboxStory(editor))
+		const body = editor.activeStory
+
+		deleteBlocks(editor, 1, 2)
+
+		for (let k = 0; k < 2; k++) {
+			expect(editor.execute({ type: "review.next" })).toBe(true)
+			expect(editor.activeStory).toBe(body)
+		}
+
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+		expect(enabled(editor)).toEqual([false, false, false])
+		expect(box?.snapshot().review.revisionCount).toBe(1)
+		editor.dispose()
+	})
+
+	it("counts a text box in a table and in a field's result", async () => {
+		const table = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${changed(11)}</w:tc></w:tr></w:tbl>`
+		const char = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+		const field = `<w:p>${char("begin")}<w:r><w:instrText>QUOTE x</w:instrText></w:r>${char("separate")}${changed(11).slice(5, -6)}${char("end")}</w:p>`
+
+		for (const body of [table, field]) {
+			const { editor } = await reviewed(body + p("After"))
+
+			expect(enabled(editor)).toEqual([true, true, true])
+			deleteBlocks(editor, 0, 1)
+			expect(enabled(editor)).toEqual([false, false, false])
+			editor.dispose()
+		}
+	})
+
+	it("counts a text box put into a group and taken out of one", async () => {
+		const drawings = (editor: PagedEditor): number[] => {
+			const out: number[] = []
+
+			editor.state.doc.descendants((node, pos) => {
+				if (node.type === nodes.drawing) out.push(pos)
+			})
+
+			return out
+		}
+		const command = async (editor: PagedEditor, type: "drawing.group" | "drawing.ungroup"): Promise<void> => {
+			const selection = drawingsSelection(editor.state.doc, drawings(editor))
+
+			if (selection === undefined) throw new Error("no drawings")
+
+			editor.dispatch(editor.state.tr.setSelection(selection))
+			expect(await editor.execute({ type })).toBe(true)
+			await settleAll(editor)
+			// Counted without a session of its own.
+			expect(enabled(editor)).toEqual([true, true, true])
+			expect(editor.sessions).toHaveLength(1)
+		}
+		const accepted = async (opened: Awaited<ReturnType<typeof reviewed>>): Promise<void> => {
+			expect(await opened.editor.execute({ type: "review.acceptAll" })).toBe(true)
+
+			const xml = await documentXml(await save(opened.editor, opened.pkg))
+
+			expect(xml).not.toContain("<w:ins ")
+			expect(xml.match(/boxed/g)).toHaveLength(2)
+			opened.editor.dispose()
+		}
+		const body = changed(11, { fallback: false }) + changed(12, { fallback: false })
+		const made = await reviewed(body)
+
+		await command(made.editor, "drawing.group")
+
+		const source = await pagedEditor(await save(made.editor, made.pkg))
+
+		await accepted(made)
+		source.context.identity.author = "Ann"
+		await settleAll(source.editor)
+		await command(source.editor, "drawing.ungroup")
+		expect(drawings(source.editor)).toHaveLength(2)
+		await accepted(source)
+	})
+
+	it("resolves them in the text box of a header copied while unlinking it", async () => {
+		const reference = '<w:headerReference w:type="default" r:id="rIdH"/>'
+		const shared = docx(
+			p("Second"),
+			changed(11),
+			`<w:p><w:pPr><w:sectPr>${reference}</w:sectPr></w:pPr><w:r><w:t>First</w:t></w:r></w:p>`
+		)
+		const { editor, pkg, context } = await pagedEditor(shared)
+
+		context.identity.author = "Ann"
+		await settleAll(editor)
+		editor.dispatch(editor.state.tr.setSelection(TextSelection.atEnd(editor.state.doc)))
+		expect(await editor.execute({ type: "header.edit" })).toBe(true)
+		expect(await editor.execute({ type: "header.linkToPrevious" })).toBe(true)
+		await settleAll(editor)
+		expect(editor.edits.model.stories.filter(story => story?.kind === "textbox")).toHaveLength(2)
+		expect(enabled(editor)).toEqual([true, true, true])
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(true)
+		expect(enabled(editor)).toEqual([false, false, false])
+
+		const saved = await save(editor, pkg)
+
+		for (const name of ["word/header1.xml", "word/header2.xml"]) {
+			const xml = await documentXml(saved, name)
+
+			expect(xml).not.toContain("<w:ins ")
+			expect(xml.match(/boxed/g)).toHaveLength(2)
+		}
+
+		editor.dispose()
+	})
+
+	it("counts them for their text box, not for the header holding it", async () => {
+		const own = p("Own").replace("</w:p>", `${change(12, "header")}</w:p>`)
+
+		for (const inHeader of [false, true]) {
+			const { editor } = await reviewed(p("Body"), changed(11, { linkedId: "1" }) + NEXT_BOX + (inHeader ? own : ""))
+
+			// The text box is view-only.
+			expect(enabled(editor)).toEqual([inHeader, inHeader, true])
+			expect(await editor.execute({ type: "review.acceptAll" })).toBe(inHeader)
+			expect(enabled(editor)).toEqual([false, false, true])
+			editor.dispose()
+		}
+	})
+
+	it("leaves view-only text boxes to next and previous", async () => {
+		const linked = changed(11, { linkedId: "1" }) + NEXT_BOX
+		const locked = `<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${changed(11)}</w:sdtContent></w:sdt>${p("After")}`
+
+		for (const body of [linked, locked]) {
+			const { editor } = await reviewed(body)
+
+			expect(enabled(editor)).toEqual([false, false, true])
+			expect(await editor.execute({ type: "review.acceptAll" })).toBe(false)
+			expect(editor.execute({ type: "review.next" })).toBe(true)
+			expect(editor.activeStory).toBe(textboxStory(editor))
+			expect(editor.session.readOnly).toBe(true)
+			editor.exitStory()
+			// Entered or not.
+			expect(enabled(editor)).toEqual([false, false, true])
+			editor.dispose()
+		}
+
+		// In a header no session has been made for.
+		const { editor } = await pagedEditor(docx(p("Body"), locked))
+
+		expect(editor.sessions).toHaveLength(1)
+		expect(enabled(editor)).toEqual([false, false, true])
+		expect(await editor.execute({ type: "review.acceptAll" })).toBe(false)
+		editor.dispose()
 	})
 })

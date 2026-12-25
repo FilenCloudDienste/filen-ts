@@ -1790,6 +1790,38 @@ describe("docx tracked changes: recording details", () => {
 		editor.dispose()
 	})
 
+	it("undoes and redoes accept all and reject all in one step across the body, a header and a footer", async () => {
+		const changed = (id: number, text: string): string =>
+			pr(`${run("Kept ")}<w:ins w:id="${String(id)}" w:author="Bob" w:date="2026-01-01T00:00:00Z">${run(text)}</w:ins>`)
+		const section =
+			'<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/><w:footerReference w:type="default" r:id="rIdF"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>'
+
+		for (const type of ["review.acceptAll", "review.rejectAll"] as const) {
+			const { editor, context } = await pagedEditor(
+				buildDocx({
+					body: changed(10, "body") + section,
+					headers: { rIdH: changed(20, "head") },
+					footers: { rIdF: changed(30, "foot") }
+				})
+			)
+			const counts = (): number[] => editor.sessions.map(session => storyReviewIndex(session).revisionCount)
+
+			setIdentity(context, "Ann")
+			await settleAll(editor)
+			expect(await editor.execute({ type })).toBe(true)
+			await settleAll(editor)
+			expect(counts(), type).toEqual([0, 0, 0])
+			expect(editor.execute({ type: "history.undo" })).toBe(true)
+			expect(counts(), type).toEqual([1, 1, 1])
+			expect(editor.session).toBe(editor.body.session)
+			expect(editor.canExecute("history.undo")).toBe(false)
+			expect(editor.execute({ type: "history.redo" })).toBe(true)
+			expect(counts(), type).toEqual([0, 0, 0])
+			expect(editor.canExecute("history.redo")).toBe(false)
+			editor.dispose()
+		}
+	})
+
 	it("marks what a composition typed after it ended (ProseMirror applies the last of it later)", async () => {
 		const { editor, context } = await pagedEditor(buildDocx({ body: p("one") }))
 
