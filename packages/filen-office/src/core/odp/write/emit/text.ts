@@ -15,7 +15,16 @@ import {
 } from "../../../presentation/model"
 import { AutonumberCounters } from "../../../presentation/text/autonum"
 import { Namespaces, NodeKind, encodeUtf8, escapeAttribute, escapeText, parseXml } from "../../../xml/index"
-import { NEAR_NUMBERINGS, NUMBERING_ALIASES, ODF_NUMBERINGS, embeddedListStyle, levelProps, paraPropsOf, runPropsOf } from "../../read/text"
+import {
+	NEAR_NUMBERINGS,
+	NUMBERING_ALIASES,
+	ODF_NUMBERINGS,
+	embeddedListStyle,
+	levelProps,
+	paraPropsOf,
+	readDateField,
+	styledRunProps
+} from "../../read/text"
 import type { Fragment } from "../../read/context"
 import { packagePart } from "../../read/fills"
 import type { OdpEmitFamily } from "../emit"
@@ -33,7 +42,7 @@ import { odpScaledTextChanges } from "./design"
 //   - levels and bullets become text:list nesting under a list style made from the paragraphs' bullets (§16.30–§16.34),
 //     each level checked by the reader's own level mapping; an outline object's paragraphs whose bullets the model
 //     leaves to inheritance stay in an unstyled list;
-//   - hyperlinks are text:a; fields are the ODF fields the reader reads.
+//   - hyperlinks are text:a; fields are the ODF fields the reader reads, a date or time in its data style (../dateFields.ts).
 
 // The text family: a shape's body as paragraph markup (the shape family places it in its element).
 export const emitOdpText: OdpEmitFamily = {
@@ -345,7 +354,7 @@ function paragraphStyle(
 			own.tabs === undefined &&
 			read.tabs === undefined &&
 			same(read, want) &&
-			same(runPropsOf(scope.styles.env.context, style.text), base)
+			same(styledRunProps(scope.styles.env.context, style.text), base)
 		)
 			return source
 	}
@@ -370,7 +379,7 @@ function sourceNode(scope: TextWriteScope, paragraph: Paragraph): number {
 	const src = paragraph.src
 	const fragment = scope.fragment
 
-	if (src?.format !== "odp" || fragment === undefined || src.fragment !== fragment.offset || src.epoch !== fragment.epoch) return -1
+	if (fragment?.holds(src) !== true || src === undefined) return -1
 	if (src.node <= 0 || src.node >= fragment.document.count) return -1
 
 	return src.node
@@ -417,7 +426,7 @@ function reusedSpanStyle(scope: TextWriteScope, candidates: readonly string[], o
 	const context = scope.styles.env.context
 
 	for (const name of candidates) {
-		const read = runPropsOf(context, context.ownStyle("text", name, scope.styles.scope).text)
+		const read = styledRunProps(context, context.ownStyle("text", name, scope.styles.scope).text)
 
 		if (same(ownRun({ ...base, ...read }, base), own)) return name
 	}
@@ -425,10 +434,59 @@ function reusedSpanStyle(scope: TextWriteScope, candidates: readonly string[], o
 	return undefined
 }
 
+// The data styles of a source paragraph's variable date and time fields by the type each reads as, in order (undefined:
+// a field without one).
+function sourceDateStyles(scope: TextWriteScope, paragraph: Paragraph): ReadonlyMap<string, readonly (string | undefined)[]> {
+	const out = new Map<string, (string | undefined)[]>()
+	const node = sourceNode(scope, paragraph)
+	const fragment = scope.fragment
+
+	if (node < 0 || fragment === undefined) return out
+
+	const document = fragment.document
+	const end = document.end(node)
+
+	for (let at = node + 1; at < document.count && document.start(at) < end; at++) {
+		if (document.kind(at) !== NodeKind.Element) continue
+
+		const name = fragment.name(at)
+
+		if (name !== "text:date" && name !== "text:time") continue
+
+		const attributes = fragment.attributes(at)
+
+		if (attributes.get("text:fixed") === "true") continue
+
+		const style = attributes.get("style:data-style-name")
+		const type = readDateField(scope.styles.env.context, scope.styles.scope, name, style)
+		const styles = out.get(type)
+
+		if (styles === undefined) out.set(type, [style])
+		else styles.push(style)
+	}
+
+	return out
+}
+
 function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps): string | Refused {
 	const cursor: Cursor = { space: true, out: "" }
 	const runs = paragraph.runs
 	const spans = sourceSpanStyles(scope, paragraph)
+	// The source's date and time formats, and how many fields of each type are written.
+	let formats: ReadonlyMap<string, readonly (string | undefined)[]> | undefined
+	const fields = new Map<string, number>()
+	// The data style a date or time field is written with: that of the source's field of its type at its place (the last
+	// one's past them), a new one where the source has none.
+	const dateStyle = (type: string): string | undefined => {
+		formats ??= sourceDateStyles(scope, paragraph)
+
+		const styles = formats.get(type)
+		const at = fields.get(type) ?? 0
+
+		fields.set(type, at + 1)
+
+		return styles === undefined ? scope.styles.dataStyle(type) : styles[Math.min(at, styles.length - 1)]
+	}
 	let lastText = -1
 
 	for (let k = runs.length - 1; k >= 0 && lastText < 0; k--) if (runs[k]?.kind !== "br") lastText = k
@@ -485,7 +543,9 @@ function writeRuns(scope: TextWriteScope, paragraph: Paragraph, base: RunProps):
 				if (element === undefined) return refused("unsupported", `field ${run.type}`)
 				if (UNWRITABLE.test(run.text)) return refused("unsupported", "a character text cannot hold")
 
-				cursor.out += `<${element}>${escapeText(run.text)}</${element}>`
+				const format = element === "text:date" || element === "text:time" ? dateStyle(run.type) : undefined
+
+				cursor.out += `<${element}${format === undefined ? "" : ` style:data-style-name="${escapeAttribute(format)}"`}>${escapeText(run.text)}</${element}>`
 				cursor.space = false
 				break
 			}
@@ -871,7 +931,7 @@ function sourceIds(scope: TextWriteScope, paragraph: Paragraph): string {
 	const src = paragraph.src
 	const fragment = scope.fragment
 
-	if (src?.format !== "odp" || fragment === undefined || src.fragment !== fragment.offset || src.epoch !== fragment.epoch) return ""
+	if (fragment?.holds(src) !== true || src === undefined) return ""
 	if (src.node <= 0 || src.node >= fragment.document.count) return ""
 
 	const attributes = fragment.attributes(src.node)

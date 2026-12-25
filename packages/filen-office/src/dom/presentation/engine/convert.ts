@@ -161,7 +161,6 @@ export const convertCapability: ConvertCapability = {
 				`${deck.format} to ${target}`
 			)
 
-		const input = conversionSource(session)
 		const seal = sealerOf(session, context.slicing)
 		const relayout = deck.format === "odp" ? undefined : relayoutOf(session)
 		const writer = savePortWriter(port as SavePortEnd)
@@ -172,8 +171,9 @@ export const convertCapability: ConvertCapability = {
 		writer.announce()
 
 		try {
+			// Its source is read in the turn: a save's commit before it replaces an ODP deck's parts.
 			const converted = await deckTurn(deck, () =>
-				convertPresentation(deck, input, target, writer, {
+				convertPresentation(deck, conversionSource(session), target, writer, {
 					slicing: context.slicing,
 					...(seal === undefined ? {} : { seal }),
 					...(target === "odp" && relayout !== undefined ? { relayout } : {}),

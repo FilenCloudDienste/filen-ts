@@ -25,9 +25,11 @@ import {
 	type Xfrm
 } from "../../presentation/model"
 import { decodeUtf8, escapeAttribute, escapeText, type Namespaces, type XmlDocument } from "../../xml/index"
+import { dateFieldStyle } from "../dateFields"
 import type { Fragment, OdpContext } from "../read/context"
 import type { OdpParts } from "../read/document"
 import { EMU_PER_PT } from "../read/fills"
+import { isAutomaticFill } from "../read/text"
 import type { OdpEmitContext, OdpStylesApi } from "./emit"
 import type { DrawResourceSink } from "./resources"
 import type { DeckOpFamily } from "../../presentation/edit/ops"
@@ -456,12 +458,15 @@ export function runAttributes(rPr: RunProps): Map<string, string> | Refused {
 	if (rPr.fill !== undefined) {
 		if (rPr.fill === "none" || rPr.fill.kind !== "solid") return refused("unsupported", "a text fill that is not one colour")
 
-		const color = hexColor(rPr.fill.color)
+		if (isAutomaticFill(rPr.fill)) out.set("style:use-window-font-color", "true")
+		else {
+			const color = hexColor(rPr.fill.color)
 
-		if (isRefused(color)) return color
-		if (alphaOf(rPr.fill.color) !== 100_000) return refused("unsupported", "transparent text")
+			if (isRefused(color)) return color
+			if (alphaOf(rPr.fill.color) !== 100_000) return refused("unsupported", "transparent text")
 
-		out.set("fo:color", color)
+			out.set("fo:color", color)
+		}
 	}
 
 	if (rPr.highlight !== undefined) {
@@ -716,7 +721,8 @@ const PREFIXES: Readonly<Record<string, string>> = {
 	"drawing-page": "dp",
 	table: "ta",
 	"table-cell": "ce",
-	list: "L"
+	list: "L",
+	data: "N"
 }
 
 // What the emitters read beside the model: the reader's context (styles, list styles), the source fragment a document
@@ -734,6 +740,8 @@ export interface OdpWriteEnv {
 	// The family that writes a request's element (pptx/write/emit.ts emitFamilyOf).
 	familyOf(request: EmitRequest): DeckOpFamily
 	pageName(ref: SlideRef): string | undefined
+	// Whether the file saved has an entry at `path` itself (context.hasPart: or the session holds one it let go of).
+	inFile(path: string): boolean
 	// The boxes of presentation objects a save marked user-transformed (OdpWriteSource.placeholderBoxes), when the
 	// writer edits a source.
 	readonly placeholderBoxes?: Map<string, Xfrm>
@@ -825,6 +833,11 @@ export function styleDeclarations(scope: ReadonlyMap<string, string>): string {
 	return out
 }
 
+// A data style's markup without its name and namespace declarations.
+function dataStyleForm(markup: string): string {
+	return markup.replace(/^<[^>]*>/u, tag => tag.replace(/\s(?:style:name|xmlns:[\w.-]+)="[^"]*"/gu, ""))
+}
+
 // An entry the written pages added (a picture, a medium), with how it is stored.
 export interface OdpAddedEntry {
 	readonly path: string
@@ -846,6 +859,9 @@ export class OdpStyles implements OdpStylesApi {
 	// Where a writer of new office:styles puts drawing resources (gradients, markers…, resources.ts); a save of a
 	// source has none, and refuses what needs one.
 	resources: DrawResourceSink | undefined = undefined
+
+	// The data styles the stream has or a save retired, by what they say (dataStyleForm).
+	private readonly dataStyles = new Map<string, string>()
 
 	// The declarations every new style element carries (the prefixes the stream's root does not bind as written).
 	private readonly declarations: string
@@ -903,6 +919,17 @@ export class OdpStyles implements OdpStylesApi {
 		this.registry.existing = family => byFamily.get(family) ?? empty
 	}
 
+	// Date and time styles by name (retired ones first), reused as reuseRetired's.
+	reuseDataStyles(styles: ReadonlyMap<string, string>): void {
+		for (const [name, markup] of styles) {
+			if (!/^<number:(?:date|time)-style\s/u.test(markup)) continue
+
+			const form = dataStyleForm(markup)
+
+			if (!this.dataStyles.has(form)) this.dataStyles.set(form, name)
+		}
+	}
+
 	automatic(family: Parameters<OdpStylesApi["automatic"]>[0], properties: string): string {
 		return this.registry.style(family, PREFIXES[family] ?? "S", "", properties)
 	}
@@ -923,15 +950,16 @@ export class OdpStyles implements OdpStylesApi {
 		return this.entries
 	}
 
-	// Whether the package written holds an entry at `path`: the source's, or one this save added.
+	// Whether the package written holds an entry at `path`: the source's, one this save added, or one a save let go of
+	// that the session holds (added back once the content names it).
 	hasEntry(path: string): boolean {
 		return this.entries.some(entry => entry.path === path) || this.env.context.hasPart(path)
 	}
 
 	// A source entry's bytes replaced whole (a chart object's content.xml written again); false, changing nothing, when
-	// the package has no such entry.
+	// the file has no such entry.
 	replaceEntry(path: string, content: PartBytes): boolean {
-		if (!this.env.context.hasPart(path)) return false
+		if (!this.env.inFile(path)) return false
 
 		const at = this.replacedEntries.findIndex(entry => entry.path === path)
 
@@ -982,6 +1010,22 @@ export class OdpStyles implements OdpStylesApi {
 			`list\u0000${levels}`,
 			PREFIXES["list"] ?? "L",
 			name => `<text:list-style${this.declarations} style:name="${escapeAttribute(name)}">${levels}</text:list-style>`
+		)
+	}
+
+	// The data style (§16.29) a date or time field of `type` shows its value by; undefined for a type without one.
+	dataStyle(type: string): string | undefined {
+		const make = dateFieldStyle(type)
+
+		if (make === undefined) return undefined
+
+		const known = this.dataStyles.get(dataStyleForm(make("")))
+
+		if (known !== undefined) return known
+
+		// Its own prefix declared on it: few streams' roots that name no data style bind one.
+		return this.registry.element(`data\u0000${type}`, PREFIXES["data"] ?? "N", name =>
+			make(name).replace(" ", `${this.declarations} xmlns:number="${OdfNs.number}" `)
 		)
 	}
 

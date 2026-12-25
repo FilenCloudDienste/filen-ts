@@ -15,10 +15,11 @@ import {
 import { forEachShape } from "../../presentation/shapes"
 import { Namespaces, decodeUtf8, encodeUtf8, parseXml } from "../../xml/index"
 import { concatBytes } from "../../xml/bytes"
+import { transformCalls } from "../../odf/transform"
 import { Fragment, OdpContext } from "../read/context"
 import { readShapeElements, type ShapeScope } from "../read/shapes"
 import { BOXED, LINES } from "./emit/box"
-import { IDENTITY, OdpShapeWriter, type Aspects } from "./emit/shape"
+import { IDENTITY, MIRRORED_BY_TRANSFORM, OdpShapeWriter, type Aspects } from "./emit/shape"
 import { slideDiffers } from "./meaning"
 import { pageNames } from "./integrity"
 import type { OdpWriteSource } from "./source"
@@ -31,8 +32,12 @@ import { isRefused } from "../../presentation/refusal"
 // its bytes kept, moved only when its box alone writes back (isBoxWritable). A locked shape's content is never
 // rewritten. Fill, line, shadow and text-area edits are checked by gate 2 when they are made.
 
+// A draw:transform scale that only mirrors.
+const MIRROR = /^\s*-?1(?:[\s,]+-?1)?\s*$/u
+
 // Whether a shape's own draw:transform (§19.229) is one the box writes back: none, or turns and moves only (a scale or
-// skew the reader folds into the box would be lost by a rewrite). A group's members are its box.
+// skew the reader folds into the box would be lost by a rewrite), with a mirror where the element holds one so. A
+// group's members are its box.
 function boxProves(fragment: Fragment, shape: ShapeNode): boolean {
 	const src = shape.src
 
@@ -43,9 +48,11 @@ function boxProves(fragment: Fragment, shape: ShapeNode): boolean {
 
 	if (transform === undefined) return true
 
-	for (const name of transformNames(transform)) if (name !== "rotate" && name !== "translate") return false
+	const mirrors =
+		MIRRORED_BY_TRANSFORM.has(fragment.name(src.node)) &&
+		transformCalls(transform).every(({ name, args }) => name.toLowerCase() !== "scale" || MIRROR.test(args))
 
-	return true
+	return transformNames(transform).every(name => name === "rotate" || name === "translate" || (mirrors && name === "scale"))
 }
 
 // The names of draw:transform's functions, lower case, as /([a-zA-Z]+)\s*\(/g finds them; a name starts where a run of
@@ -73,7 +80,7 @@ export function isBoxWritable(shape: ShapeNode, fragmentOf: (src: SourceRef) => 
 
 	if (!boxProves(fragment, shape)) return false
 
-	return name === "draw:custom-shape" || (shape.xfrm?.flipH !== true && shape.xfrm?.flipV !== true)
+	return name === "draw:custom-shape" || MIRRORED_BY_TRANSFORM.has(name) || (shape.xfrm?.flipH !== true && shape.xfrm?.flipV !== true)
 }
 
 const PROVED: Aspects = { xfrm: true, text: true, alt: true, name: true, hidden: true }
@@ -157,6 +164,7 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 			fragmentOf: document => fragments.get(document),
 			sourceFragment: ref => source.fragmentOf(ref),
 			pageName: ref => names.get(ref),
+			inFile: path => parts.opc.entry(path) !== undefined,
 			dispatch: emitOdp,
 			familyOf: emitFamilyOf
 		},
@@ -193,6 +201,7 @@ export function proveOdpSlide(input: OdpProofInput): ProofTally {
 		const read = readBack(
 			parts,
 			fragment,
+			slide.kind,
 			styles,
 			attempts.map(attempt => attempt.bytes),
 			pages
@@ -259,6 +268,7 @@ function rootOpen(content: Uint8Array): Uint8Array {
 function readBack(
 	parts: OdpWriteSource["parts"],
 	fragment: Fragment,
+	kind: SlideNode["kind"],
 	styles: OdpStyles,
 	elements: readonly Uint8Array[],
 	pages: ReadonlyMap<string, SlideRef>
@@ -334,7 +344,8 @@ function readBack(
 	const masterName = fragment.attributes(page).get("draw:master-page-name") ?? parts.sheet.masterOrder[0]
 	const scope: ShapeScope = {
 		fragment: read,
-		text: {},
+		// As the page's reading: with the fields the page declares (its notes have none).
+		text: kind === "slide" ? { fields: parts.pageTextFields(read, container) } : {},
 		masterBoxes: new Map(),
 		nextId: () => ++next,
 		images: new Set(),
@@ -344,5 +355,9 @@ function readBack(
 		...(masterName === undefined ? {} : { masterName })
 	}
 
-	return nodes.map(node => readShapeElements(context, scope, [node])[0]).filter(shape => shape !== undefined)
+	const shapes = nodes.map(node => readShapeElements(context, scope, [node])[0]).filter(shape => shape !== undefined)
+
+	parts.showUndrawn(shapes)
+
+	return shapes
 }

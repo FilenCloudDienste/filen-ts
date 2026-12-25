@@ -18,6 +18,8 @@ const RELATIVE_TO_PARENT: ReadonlySet<string> = new Set([
 	"fo:margin-bottom"
 ])
 
+const AUTOMATIC_COLOR = "style:use-window-font-color"
+
 export interface ResolvedOdfStyle {
 	// The family's default style first, then the ancestors, then the style itself; missing links left out.
 	readonly chain: readonly OdfStyle[]
@@ -29,6 +31,14 @@ export interface ResolvedOdfStyle {
 
 function formatPoints(points: number): string {
 	return `${Math.round(points * 10000) / 10000}pt`
+}
+
+// fo:color and style:use-window-font-color are one property (LibreOffice's CharColor) in two spellings: the one `own`
+// sets takes away the other its parents set. `attributes`: the parents' with the own ones over them.
+export function settleFontColor(attributes: Map<string, string>, own: ReadonlyMap<string, string>): void {
+	if (own.get(AUTOMATIC_COLOR) === "true") {
+		if (!own.has("fo:color")) attributes.delete("fo:color")
+	} else if (own.has("fo:color") && !own.has(AUTOMATIC_COLOR)) attributes.delete(AUTOMATIC_COLOR)
 }
 
 function merge(base: OdfProperties, own: OdfProperties): OdfProperties {
@@ -51,6 +61,8 @@ function merge(base: OdfProperties, own: OdfProperties): OdfProperties {
 
 		attributes.set(name, value)
 	}
+
+	settleFontColor(attributes, own.attributes)
 
 	// A child element (tab stops, columns, background image) replaces the inherited one whole.
 	let children: readonly OdfElement[] = base.children

@@ -2,7 +2,7 @@ import { chartOf, translateChart } from "../../ods/charts/read"
 import { NO_PROPERTIES, OdfPackage, OdfStyleSheet, parseLength, type OdfMasterPage, type OdfProperties } from "../../odf/index"
 import { readContentPrologueSliced, readContentPrologue } from "../../odf/prologue"
 import { PRESENTATION_ZIP_LIMITS } from "../../opc/mediaPolicy"
-import { Relationships, ZipError, partKey, type ByteSource, type Slicing, type ZipEntry } from "../../opc/index"
+import { Relationships, ZipError, crc32, partKey, type ByteSource, type Slicing, type ZipEntry } from "../../opc/index"
 import { entryHead, entryPictureSize, type PictureSize } from "../../opc/pictureSize"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../../presentation/budget"
 import { SlideRefs } from "../../presentation/ids"
@@ -24,6 +24,7 @@ import {
 import { tooLarge } from "../../presentation/refusal"
 import { Namespaces, NodeKind, XmlError, decodeUtf8, encodeUtf8, parseXml, parseXmlSliced, type XmlDocument } from "../../xml/index"
 import { refreshChartCaches } from "../../xlsx/charts/cache"
+import type { ObjectEntry } from "../../presentation/edit/apply/chart"
 import { editedTable, withLocalTable } from "../localTable"
 import { Fragment, OdpContext, type TableTemplate } from "./context"
 import { FORMULA_MEDIA_TYPE } from "../../convert/text/odtMath"
@@ -32,7 +33,7 @@ import { EMU_PER_PT, fillOf, packagePart } from "./fills"
 import { odfEmbeddedFonts } from "./fonts"
 import { pageFragment, pageHead, scanPages, ScanError, type ContentPages, type PageSpan } from "./scan"
 import { CLASS_TYPES, readShapeElements, readShapes, type ShapeScope } from "./shapes"
-import { levelStyle, listStyleOf } from "./text"
+import { levelStyle, listStyleOf, readDateField, type DateTimeDeclaration } from "./text"
 import { readOdpTiming } from "../../anim/odf"
 import { readTransition } from "./transitions"
 import { isPageTransitionPar, pageTransitionSound } from "../../anim/presets/transitions/odf"
@@ -198,6 +199,47 @@ export interface OdpPackageView {
 
 const NO_RELATIONSHIPS = new Relationships([])
 
+// What the renderer reads beside some nodes' shapes (ShapeScope's queues), and the nodes those shapes are of.
+interface PendingMedia extends Pick<ShapeScope, "images" | "charts" | "clips"> {
+	readonly nodes: SlideNode[]
+}
+
+// A clipped picture's crop as fractions of its size: the picture's pixels at its own resolution (PNG pHYs, JFIF, BMP),
+// else 96 per inch, as LibreOffice sizes a picture that states none. A picture whose size is not known reads uncropped.
+export function cropShape(entry: ShapeScope["clips"][number], size: PictureSize | undefined): void {
+	const fill = entry.shape.props?.fill
+
+	if (size === undefined || size.width <= 0 || size.height <= 0 || fill === undefined || fill === "none" || fill.kind !== "picture")
+		return
+
+	const [top, right, bottom, left] = entry.clip
+	const fraction = (value: number, whole: number): number => Math.round(Math.min(1, Math.max(-1, value / whole)) * 100_000)
+
+	entry.shape.props = {
+		...entry.shape.props,
+		fill: {
+			...fill,
+			crop: {
+				l: fraction(left, size.width),
+				t: fraction(top, size.height),
+				r: fraction(right, size.width),
+				b: fraction(bottom, size.height)
+			}
+		}
+	}
+}
+
+function pendingMedia(): PendingMedia {
+	return { images: new Set(), charts: new Set(), clips: [], nodes: [] }
+}
+
+// An entry of the package a save let go of that the session holds for an undo.
+export interface HeldEntry {
+	readonly name: string
+	readonly bytes: Uint8Array
+	readonly mediaType: string
+}
+
 // A deck's parts: the package, the scanned content, the style sheet, and the lazy parse of pages and their notes.
 // Core functions on the deck are synchronous and need the nodes they touch present: callers `await parts.slide(ref)`.
 export class OdpParts {
@@ -216,37 +258,76 @@ export class OdpParts {
 	// Charts drawn without some of what their object holds (a trend line, a secondary axis, combined plots).
 	approximatedCharts = 0
 	deck!: Deck
-	// The reading of the saved file that replaced this one (a save's rebase). A caller may hold this one across the
-	// save: a page not read yet is read there, so no page comes from the replaced file, and what the renderer reads
-	// beside such a page is found there.
-	successor: OdpParts | undefined
 	private readonly entries = new Map<string, ZipEntry>()
 	private readonly types = new Map<string, string>()
 	// Pictures' own sizes by part (pictureSizeOf), undefined for one whose header states none.
 	private readonly sizes = new Map<string, PictureSize | undefined>()
 	private readonly documents = new Map<string, XmlDocument>()
+	// Chart objects the translation cannot draw, by object path: every frame of one reads as an object's (showUndrawn).
+	private readonly undrawn = new Set<string>()
 	// Formula objects' equations by object (null: not one), read before the first page naming them is read.
 	private readonly formulas = new Map<string, FormulaMath | null>()
 	// Whether the manifest names a formula object at all (most decks have none: their pages are not searched for any).
-	private readonly holdsFormulas: boolean
+	readonly holdsFormulas: boolean
 	private readonly pending = new Map<SlideRef, Promise<SlideNode>>()
 	private readonly spans = new Map<SlideRef, PageSpan>()
 	private readonly heads = new Map<SlideRef, PageHead>()
 	private readonly masters = new Map<string, MasterInfo>()
 	private readonly layoutOf = new Map<string, SlideRef>()
-	private readonly decls = new Map<string, Map<string, { readonly text: string; readonly fixed: boolean }>>()
+	private readonly decls = new Map<string, Map<string, DateTimeDeclaration & { readonly text: string }>>()
 	private readonly slicing: Slicing | undefined
 	private readonly refs = new SlideRefs()
 	// The pages by name, as links ("#page3") name them: the context's table, filled by build() and openOdp.
 	private readonly pageNames: Map<string, SlideRef>
 	// Refs a reading must never hand out: those of the deck it took over (adopt).
 	private taken: ReadonlySet<SlideRef> | undefined
+	// The masters' media (build() reads their shapes, synchronously), until readMasterMedia reads it.
+	private masterMedia: PendingMedia[] = []
+	// The reading of the saved file a rebase replaced this one with (supersededBy).
+	private successor: OdpParts | undefined
 
 	// Entries a save let go of that the session still holds (an undo put their shape back): read as the package's.
 	private held: ((part: string) => { readonly bytes: Uint8Array; readonly mediaType: string } | undefined) | undefined
+	private heldObject: ((path: string) => readonly HeldEntry[]) | undefined
 
-	holdMedia(lookup: (part: string) => { readonly bytes: Uint8Array; readonly mediaType: string } | undefined): void {
+	// `object`: the entries held in an object's folder.
+	holdMedia(
+		lookup: (part: string) => { readonly bytes: Uint8Array; readonly mediaType: string } | undefined,
+		object: (path: string) => readonly HeldEntry[]
+	): void {
 		this.held = lookup
+		this.heldObject = object
+	}
+
+	heldEntries(path: string): readonly HeldEntry[] {
+		return this.heldObject?.(path) ?? []
+	}
+
+	// The entries in an object's folder: the package's, else those the session holds of it.
+	objectEntries(path: string): readonly ObjectEntry[] {
+		const folder = `${partKey(path)}/`
+		const nameIn = (name: string): string => name.slice(folder.length)
+		const out = [...this.entries].flatMap(([key, entry]) =>
+			key.startsWith(folder)
+				? [
+						{
+							name: nameIn(entry.name),
+							size: entry.uncompressedSize,
+							mediaType: this.context.mediaType(entry.name) ?? "",
+							read: (slicing?: Slicing) => this.opc.read(entry.name, slicing)
+						}
+					]
+				: []
+		)
+
+		return out.length > 0
+			? out
+			: this.heldEntries(path).map(({ name, bytes, mediaType }) => ({
+					name: nameIn(name),
+					size: bytes.length,
+					mediaType,
+					read: () => Promise.resolve(bytes)
+				}))
 	}
 
 	constructor(
@@ -302,7 +383,8 @@ export class OdpParts {
 		this.contentTypes = {
 			typeOf: name => {
 				const key = partKey(name)
-				const held = this.sniffed(key)
+				// For a page the reading that replaced this one read (slide()), what that one sniffed.
+				const held = this.types.get(key) ?? this.successor?.contentTypes.typeOf(name)
 
 				if (held !== undefined) return held
 
@@ -321,40 +403,54 @@ export class OdpParts {
 				: new Fragment(stylesDocument, stylesNamespaces, "styles.xml", -1, "styles", this.epoch)
 	}
 
-	// Parsed XML the renderer reads outside the deck's nodes: the charts translated from embedded chart objects.
+	// Parsed XML the renderer reads outside the deck's nodes: the charts translated from embedded chart objects (for a
+	// page the reading that replaced this one read, that one's).
 	document(part: string): XmlDocument | undefined {
 		return this.documents.get(partKey(part)) ?? this.successor?.document(part)
 	}
 
-	// The type a picture's bytes gave it.
-	private sniffed(key: string): string | undefined {
-		return this.types.get(key) ?? this.successor?.sniffed(key)
+	// A chart object a save wrote a version of the session into reads as that version.
+	adoptChart(path: string, document: XmlDocument): void {
+		this.documents.set(partKey(`${path}/chart.xml`), document)
 	}
 
 	// A rebase's reading keeps the charts `from` translated whose object the saved file holds unchanged (same content.xml
 	// by CRC-32 and size): the pages the session parsed before the save are not read again, and their frames name them.
-	carryCharts(from: OdpParts): void {
+	// Those of an object the save let go of too, and its equations: an undo puts the frame naming it back.
+	carryObjects(from: OdpParts): void {
+		this.heldObject ??= from.heldObject
+		// No edit changes such an object, and no other is ever given its name.
+		for (const key of from.undrawn) this.undrawn.add(key)
+		for (const [key, formula] of from.formulas) this.formulas.set(key, formula)
+		// The sizes of its pictures: held markup is read with them (a shape put back, its picture gone from this file).
+		for (const [key, size] of from.sizes) if (size !== undefined && !this.sizes.has(key)) this.sizes.set(key, size)
+
 		// The translations by their object's content (CRC and size): a copy the save made of an object (a duplicated
 		// page's chart, emit/chart.ts copyObject) reads as its source did.
 		const byContent = new Map<string, XmlDocument>()
-		const contentKey = (entry: ZipEntry): string => `${String(entry.crc32)}:${String(entry.uncompressedSize)}`
+		const contentKey = (entry: Pick<ZipEntry, "crc32" | "uncompressedSize">): string =>
+			`${String(entry.crc32)}:${String(entry.uncompressedSize)}`
+		const added = [...this.entries.keys()].some(name => name.endsWith("/content.xml") && !from.entries.has(name))
 
 		for (const [key, document] of from.documents) {
 			if (!key.endsWith("/chart.xml")) continue
 
-			const content = `${key.slice(0, key.length - "/chart.xml".length)}/content.xml`
+			const object = key.slice(0, key.length - "/chart.xml".length)
+			const content = `${object}/content.xml`
 			const before = from.entries.get(content)
 			const after = this.entries.get(content)
 
 			if (before !== undefined) byContent.set(contentKey(before), document)
+			else if (added) {
+				// An object the session holds since a save let go of it may be what one of these is a copy of.
+				const held = from.heldEntries(object).find(entry => partKey(entry.name) === content)
+
+				if (held !== undefined)
+					byContent.set(contentKey({ crc32: crc32(held.bytes), uncompressedSize: held.bytes.length }), document)
+			}
+
 			if (this.documents.has(key)) continue
-			if (
-				before !== undefined &&
-				after !== undefined &&
-				before.crc32 === after.crc32 &&
-				before.uncompressedSize === after.uncompressedSize
-			)
-				this.documents.set(key, document)
+			if (before === undefined || after === undefined || contentKey(before) === contentKey(after)) this.documents.set(key, document)
 		}
 
 		if (byContent.size === 0) return
@@ -377,6 +473,12 @@ export class OdpParts {
 		return undefined
 	}
 
+	// A rebase put the deck onto `next`: a page asked of this reading from now on, or still being read by it, is read by
+	// that one (a caller may hold this one across the commit). A page read from here would name the old file.
+	supersededBy(next: OdpParts): void {
+		this.successor = next
+	}
+
 	// A node, parsed when it is a page not read yet (with its notes).
 	slide(ref: SlideRef, slicing?: Slicing): Promise<SlideNode> {
 		const held = this.deck.nodes.get(ref)
@@ -387,14 +489,7 @@ export class OdpParts {
 		let pending = this.pending.get(ref)
 
 		if (pending === undefined) {
-			pending = this.parsePage(ref, slicing ?? this.slicing)
-				.catch((error: unknown) => {
-					// Replaced meanwhile, whatever ended the parse: the page is read from the saved file.
-					if (this.successor !== undefined) return this.successor.slide(ref, slicing)
-
-					throw error
-				})
-				.finally(() => this.pending.delete(ref))
+			pending = this.parsePage(ref, slicing ?? this.slicing).finally(() => this.pending.delete(ref))
 			this.pending.set(ref, pending)
 		}
 
@@ -406,6 +501,21 @@ export class OdpParts {
 	}
 
 	private async parsePage(ref: SlideRef, slicing: Slicing | undefined): Promise<SlideNode> {
+		let node: SlideNode | undefined
+
+		try {
+			node = await this.parseOwnPage(ref, slicing)
+		} catch (error) {
+			// A read of the file the rebase replaced fails: its successor reads the page from the saved one.
+			if (this.successor === undefined) throw error
+		}
+
+		return node ?? this.slide(ref, slicing)
+	}
+
+	// The page read from this reading's file and published; undefined, leaving nothing behind, when a rebase replaced the
+	// reading meanwhile.
+	private async parseOwnPage(ref: SlideRef, slicing: Slicing | undefined): Promise<SlideNode | undefined> {
 		const span = this.spans.get(ref)
 		const head = this.heads.get(ref)
 
@@ -429,16 +539,15 @@ export class OdpParts {
 			"content",
 			this.epoch
 		)
-		const images = new Set<string>()
-		const charts = new Set<string>()
-		const clips: ShapeScope["clips"] = []
+		const media = pendingMedia()
 		let read: { readonly node: SlideNode; readonly unread: number }
 
 		await this.readFormulas(fragment, slicing)
-		this.assertCurrent()
+
+		if (this.successor !== undefined) return undefined
 
 		try {
-			read = this.tally.count(ref, () => this.readPage(ref, fragment, head, images, charts, clips))
+			read = this.tally.count(ref, () => this.readPage(ref, fragment, head, media))
 		} catch (error) {
 			// Markup the parse let through and a value read later refuses (a character reference to NUL).
 			if (error instanceof XmlError) throw new PresentationError("malformed", `Page ${head.name}: ${error.message}`)
@@ -447,21 +556,29 @@ export class OdpParts {
 		}
 
 		const node = read.node
+		const notes = node.notes === undefined ? undefined : this.deck.nodes.get(node.notes)
+		const drop = (): void => {
+			this.tally.release(ref)
+			// Its notes page, never another's published under the ref since.
+			if (notes !== undefined && this.deck.nodes.get(notes.ref) === notes) this.deck.nodes.delete(notes.ref)
+		}
 
 		// What the renderer reads beside the page: the charts, and the types of pictures the manifest leaves open. The
 		// page is published (deck.nodes) only once they are in: until then every caller waits on this parse, and one
 		// that fails leaves nothing half read behind (the next slide() reads the page again).
 		try {
-			for (const path of charts) await this.translateChart(path, node, slicing)
-			for (const part of images) await this.sniffImage(part)
-			for (const clip of clips) await this.cropPicture(clip)
-
-			this.assertCurrent()
+			await this.readMedia(media, slicing)
 		} catch (error) {
-			this.tally.release(ref)
-			if (node.notes !== undefined) this.deck.nodes.delete(node.notes)
+			drop()
 
 			throw error
+		}
+
+		// Nothing is awaited between this and the page's publishing: a rebase only moves the pages it finds.
+		if (this.successor !== undefined) {
+			drop()
+
+			return undefined
 		}
 
 		this.unread += read.unread
@@ -470,14 +587,22 @@ export class OdpParts {
 		return node
 	}
 
-	// Ends a parse a save's rebase overtook: its sources name the replaced file, and its notes page's ref may be one the
-	// new reading gives out.
-	private assertCurrent(): void {
-		if (this.successor !== undefined) throw new PresentationError("stale", "the deck was rebased onto its saved file")
+	private async readMedia(media: PendingMedia, slicing: Slicing | undefined): Promise<void> {
+		for (const path of media.charts) await this.translateChart(path, media.nodes, slicing)
+		for (const part of media.images) await this.sniffImage(part)
+		for (const clip of media.clips) await this.cropPicture(clip)
+	}
+
+	// The masters' media, read after build() and before the deck is given out. A rebase (`adopting`) keeps the session's
+	// own master nodes, read already, and the charts translated for them (carryObjects): only pictures' types are read.
+	async readMasterMedia(slicing: Slicing | undefined, adopting: boolean): Promise<void> {
+		for (const media of this.masterMedia) await this.readMedia(adopting ? { ...pendingMedia(), images: media.images } : media, slicing)
+
+		this.masterMedia = []
 	}
 
 	// The formula objects a page's frames name, read as equations before the page is (a reading is synchronous).
-	private async readFormulas(fragment: Fragment, slicing: Slicing | undefined): Promise<void> {
+	async readFormulas(fragment: Fragment, slicing?: Slicing): Promise<void> {
 		if (!this.holdsFormulas) return
 
 		const document = fragment.document
@@ -575,9 +700,7 @@ export class OdpParts {
 		ref: SlideRef,
 		fragment: Fragment,
 		head: PageHead,
-		images: Set<string>,
-		charts: Set<string>,
-		clips: ShapeScope["clips"]
+		media: PendingMedia
 	): { readonly node: SlideNode; readonly unread: number } {
 		const document = fragment.document
 		const page = document.firstChildElement(document.documentElement())
@@ -592,9 +715,9 @@ export class OdpParts {
 			text: { fields },
 			masterBoxes: master?.boxes ?? new Map(),
 			nextId: () => ++next,
-			images,
-			charts,
-			clips,
+			images: media.images,
+			charts: media.charts,
+			clips: media.clips,
 			unread: 0,
 			...(master === undefined ? {} : { masterName: master.name })
 		}
@@ -610,7 +733,7 @@ export class OdpParts {
 		for (let child = page < 0 ? -1 : document.firstChildElement(page); child >= 0; child = document.nextSiblingElement(child)) {
 			const name = fragment.name(child)
 
-			if (name === "presentation:notes") notes = this.readNotes(fragment, child, master)
+			if (name === "presentation:notes") notes = this.readNotes(fragment, child, master, media)
 			else if (name === "officeooo:annotation" || name === "office:annotation")
 				comments.push({ id: `odf-${String(fragment.offset)}-${String(child)}`, part: "content.xml", kind: "odf" })
 			else if (name === "anim:par") {
@@ -640,6 +763,8 @@ export class OdpParts {
 			comments,
 			revision: 0
 		}
+
+		media.nodes.push(node)
 
 		return { node, unread: scope.unread }
 	}
@@ -739,12 +864,13 @@ export class OdpParts {
 	private nextRef(): SlideRef {
 		let ref = this.refs.next()
 
+		// Nor one the deck has: a page's notes, published by the reading a rebase is replacing.
 		while (this.taken?.has(ref) === true || this.deck.nodes.has(ref)) ref = this.refs.next()
 
 		return ref
 	}
 
-	private readNotes(fragment: Fragment, element: number, master: MasterInfo | undefined): SlideRef {
+	private readNotes(fragment: Fragment, element: number, master: MasterInfo | undefined, media: PendingMedia): SlideRef {
 		const ref = this.nextRef()
 		let next = 1
 		const scope: ShapeScope = {
@@ -752,15 +878,14 @@ export class OdpParts {
 			text: {},
 			masterBoxes: master?.notesBoxes ?? new Map(),
 			nextId: () => ++next,
-			images: new Set(),
-			charts: new Set(),
-			clips: [],
+			images: media.images,
+			charts: media.charts,
+			clips: media.clips,
 			unread: 0,
 			...(master === undefined ? {} : { masterName: master.name })
 		}
 		const shapes = readShapes(this.context, scope, element)
-
-		this.deck.nodes.set(ref, {
+		const node: SlideNode = {
 			ref,
 			kind: "notes",
 			part: `/content.xml#${String(ref)}`,
@@ -771,17 +896,25 @@ export class OdpParts {
 			shapes,
 			comments: [],
 			revision: 0
-		})
+		}
+
+		media.nodes.push(node)
+		this.deck.nodes.set(ref, node)
 
 		return ref
 	}
 
-	private decl(kind: string, name: string | undefined): { readonly text: string; readonly fixed: boolean } | undefined {
+	private decl(kind: string, name: string | undefined): (DateTimeDeclaration & { readonly text: string }) | undefined {
 		return name === undefined ? undefined : this.decls.get(kind)?.get(name)
 	}
 
+	// The field texts a page in any fragment declares by its start tag.
+	pageTextFields(fragment: Fragment, page: number): NonNullable<ShapeScope["text"]["fields"]> {
+		return this.declFields(headerFooterOf(fragment.attributes(page), new Map()))
+	}
+
 	// The field texts a page's declarations give (a name with no declaration: empty, the date-time current).
-	private declFields(settings: OdpHeaderFooter | undefined): NonNullable<ShapeScope["text"]["fields"]> {
+	declFields(settings: OdpHeaderFooter | undefined): NonNullable<ShapeScope["text"]["fields"]> {
 		const use = settings?.use
 
 		return {
@@ -867,12 +1000,12 @@ export class OdpParts {
 		return name === undefined ? NO_PROPERTIES : context.resolver.resolve("drawing-page", name, scope).properties("drawing-page")
 	}
 
-	private async translateChart(path: string, node: SlideNode, slicing: Slicing | undefined): Promise<void> {
+	private async translateChart(path: string, nodes: readonly SlideNode[], slicing: Slicing | undefined): Promise<void> {
 		const target = partKey(`${path}/chart.xml`)
 
 		if (this.documents.has(target)) return
 
-		const entry = this.entries.get(partKey(`${path}/content.xml`))
+		const entry = this.undrawn.has(partKey(path)) ? undefined : this.entries.get(partKey(`${path}/content.xml`))
 		let translated: XmlDocument | undefined
 
 		if (entry !== undefined && entry.uncompressedSize <= MAX_OBJECT_BYTES) {
@@ -908,38 +1041,34 @@ export class OdpParts {
 		}
 
 		// A chart the translation cannot draw shows its replacement picture, as an object would.
-		replaceChart(node.shapes, `${path}/chart.xml`, path)
+		this.undrawn.add(partKey(path))
+
+		for (const node of nodes) this.showUndrawn(node.shapes)
 	}
 
-	// A clipped picture's crop as fractions of its size: the picture's pixels at its own resolution (PNG pHYs, JFIF,
-	// BMP), else 96 per inch, as LibreOffice sizes a picture that states none.
+	// Whether an object is a chart the translation cannot draw.
+	isUndrawn(path: string): boolean {
+		return this.undrawn.has(partKey(path))
+	}
+
+	// The frames of charts that cannot be drawn made the object frames they are read as: shapes read without their
+	// charts (markup an undo holds) are then as the page's reading has them.
+	showUndrawn(shapes: readonly ShapeNode[]): void {
+		if (this.undrawn.size === 0) return
+
+		for (const shape of shapes) {
+			const path = shape.frame?.kind === "chart" ? /^(.+)\/chart\.xml$/u.exec(shape.frame.part)?.[1] : undefined
+
+			if (path !== undefined && this.isUndrawn(path)) shape.frame = { kind: "ole", progId: CHART_TYPE, part: path }
+			if (shape.children !== undefined) this.showUndrawn(shape.children)
+		}
+	}
+
+	// A clipped picture's crop, once its size is read.
 	private async cropPicture(entry: ShapeScope["clips"][number]): Promise<void> {
-		const isPicture = (props: typeof entry.shape.props): boolean =>
-			props?.fill !== undefined && props.fill !== "none" && props.fill.kind === "picture"
-
-		if (!isPicture(entry.shape.props)) return
-
-		const size = await this.pictureSizeOf(entry.part)
 		const fill = entry.shape.props?.fill
 
-		if (size === undefined || size.width <= 0 || size.height <= 0 || fill === undefined || fill === "none" || fill.kind !== "picture")
-			return
-
-		const [top, right, bottom, left] = entry.clip
-		const fraction = (value: number, whole: number): number => Math.round(Math.min(1, Math.max(-1, value / whole)) * 100_000)
-
-		entry.shape.props = {
-			...entry.shape.props,
-			fill: {
-				...fill,
-				crop: {
-					l: fraction(left, size.width),
-					t: fraction(top, size.height),
-					r: fraction(right, size.width),
-					b: fraction(bottom, size.height)
-				}
-			}
-		}
+		if (fill !== undefined && fill !== "none" && fill.kind === "picture") cropShape(entry, await this.pictureSizeOf(entry.part))
 	}
 
 	private async sniffImage(part: string): Promise<void> {
@@ -955,6 +1084,11 @@ export class OdpParts {
 		const type = await entryHead(this.odf.archive, entry, bytes => (bytes.length >= 256 ? sniff(bytes) : "more"), sniff)
 
 		if (type !== undefined) this.types.set(key, type)
+	}
+
+	// A picture's own size as a page naming it was read with (this file's, or one a save made this file from).
+	knownPictureSize(part: string): PictureSize | undefined {
+		return this.sizes.get(partKey(part))
 	}
 
 	// A picture's own size from its entry's header, read once per part (the header only: the entry is streamed until
@@ -1216,6 +1350,7 @@ export class OdpParts {
 	private readMaster(nodes: Map<SlideRef, SlideNode>, page: OdfMasterPage, info: MasterInfo, notesElement: number): void {
 		const { ref, name, boxes, footers, notesMaster, notesBoxes } = info
 		const stylesFragment = this.stylesFragment
+		const media = pendingMedia()
 		let next = 1
 		const scope: ShapeScope | undefined =
 			stylesFragment === undefined
@@ -1225,9 +1360,9 @@ export class OdpParts {
 						text: {},
 						masterBoxes: new Map(),
 						nextId: () => ++next,
-						images: new Set(),
-						charts: new Set(),
-						clips: [],
+						images: media.images,
+						charts: media.charts,
+						clips: media.clips,
 						unread: 0,
 						masterName: name
 					}
@@ -1261,7 +1396,7 @@ export class OdpParts {
 					notesBoxes.set(presentationClass, shape.xfrm)
 			}
 
-			nodes.set(notesMaster, {
+			const notesNode: SlideNode = {
 				ref: notesMaster,
 				kind: "notesMaster",
 				part: "/styles.xml",
@@ -1272,10 +1407,13 @@ export class OdpParts {
 				shapes: notesShapes,
 				comments: [],
 				revision: 0
-			})
+			}
+
+			media.nodes.push(notesNode)
+			nodes.set(notesMaster, notesNode)
 		}
 
-		nodes.set(ref, {
+		const node: SlideNode = {
 			ref,
 			kind: "master",
 			part: "/styles.xml",
@@ -1287,7 +1425,11 @@ export class OdpParts {
 			shapes,
 			comments: [],
 			revision: 0
-		})
+		}
+
+		media.nodes.push(node)
+		nodes.set(ref, node)
+		this.masterMedia.push(media)
 		this.unread += scope?.unread ?? 0
 	}
 
@@ -1450,9 +1592,15 @@ export class OdpParts {
 						this.decls.set(kind, table)
 					}
 
+					const fixed = kind !== "date-time" || attributes.get("presentation:source") !== "current-date"
+
 					table.set(declName, {
 						text: document.textContent(child),
-						fixed: kind !== "date-time" || attributes.get("presentation:source") !== "current-date"
+						fixed,
+						// Its data style is content.xml's, wherever the master's field showing it is.
+						...(fixed
+							? {}
+							: { type: readDateField(this.context, "content", "text:date", attributes.get("style:data-style-name")) })
 					})
 				} else if (name === "office:body" || name === "office:presentation") {
 					walk(child, depth + 1)
@@ -1583,13 +1731,6 @@ function transitionFilter(fragment: Fragment, root: number): ReadonlyMap<string,
 	return search(root, 0)
 }
 
-function replaceChart(shapes: ShapeNode[], part: string, object: string): void {
-	for (const shape of shapes) {
-		if (shape.frame?.kind === "chart" && shape.frame.part === part) shape.frame = { kind: "ole", progId: CHART_TYPE, part: object }
-		if (shape.children !== undefined) replaceChart(shape.children, part, object)
-	}
-}
-
 // table:table-template elements of styles.xml (§9.4): role → cell style.
 function tableTemplates(fragment: Fragment | undefined): Map<string, TableTemplate> {
 	const out = new Map<string, TableTemplate>()
@@ -1698,6 +1839,7 @@ export async function openOdp(source: ByteSource, options: OdpOpenOptions = {}):
 		)
 		await parts.readFillImageSizes()
 		parts.build(odf.facts.template, odf.facts.signed, odf.facts.macros)
+		await parts.readMasterMedia(slicing, options.adopt !== undefined)
 
 		// A rebase names the pages by the deck's refs: build()'s names are the reading's own.
 		if (options.adopt !== undefined) {

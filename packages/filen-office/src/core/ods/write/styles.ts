@@ -156,7 +156,8 @@ interface TextLook {
 	// A run's only.
 	readonly outline?: boolean
 	readonly shadow?: boolean
-	// 0xRRGGBB, or for a run the automatic colour in a cell with another.
+	// 0xRRGGBB, or the automatic colour where another would show: a run's in a cell with one, a cell style's over a
+	// default style with one.
 	readonly color?: number | "auto"
 }
 
@@ -240,9 +241,10 @@ function cellStyleParts(styles: SheetStyles, xf: number, face: (family: string) 
 	const render: SheetRenderStyle = {
 		...own,
 		...(own.font === undefined && base.font !== undefined && { font: base.font }),
-		...(own.size === undefined && base.size !== undefined && { size: base.size }),
-		...(own.color === undefined && base.color !== undefined && { color: base.color })
+		...(own.size === undefined && base.size !== undefined && { size: base.size })
 	}
+	// A font without a colour is automatic: said where the default cell style, the written style's parent, has one.
+	const look: TextLook = { ...renderLook(render), ...(own.color === undefined && base.color !== undefined && { color: "auto" }) }
 	const protection = styles.protection(xf)
 	const locked = protection?.locked !== false
 	const hidden = protection?.hidden === true
@@ -299,11 +301,7 @@ function cellStyleParts(styles: SheetStyles, xf: number, face: (family: string) 
 		["fo:margin-left", render.indent === undefined ? undefined : points(indentPoints(render.indent))]
 	]
 
-	return [
-		["style:table-cell-properties", cell],
-		["style:paragraph-properties", paragraph],
-		textProperties(renderLook(render), true, face)
-	]
+	return [["style:table-cell-properties", cell], ["style:paragraph-properties", paragraph], textProperties(look, true, face)]
 }
 
 // A cell style's properties for format `xf` as markup (a document's default cell style).

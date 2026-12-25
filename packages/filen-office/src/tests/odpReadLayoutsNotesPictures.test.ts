@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
 import { openOdp } from "../core/odp/read/document"
+import { rebaseOdpDeck } from "../core/odp/write/rebase"
 import { odpLayoutType } from "../core/odp/read/layoutType"
 import { DEFAULT_PRESENTATION_BUDGETS } from "../core/presentation/budget"
 import { designLayouts } from "../core/presentation/edit/apply/design"
 import { newSlideLayout } from "../core/presentation/edit/commands/slide"
-import type { Deck } from "../core/presentation/model"
+import type { Deck, SlideNode, SlideRef } from "../core/presentation/model"
 import { blankOdp } from "../core/templates/odp"
-import { DEFAULT_MASTER, DEFAULT_STYLES_AUTOMATIC, openOdpFixture, page, slideOf } from "./odpFixtures"
+import { DEFAULT_MASTER, DEFAULT_STYLES_AUTOMATIC, odpBytes, openOdpFixture, page, slideOf, type OdpFixture } from "./odpFixtures"
 
 // What the ODP reader offers beyond the pages: every presentation page layout on every master, typed as
 // ST_SlideLayoutType (ECMA-376 §19.7.15) for New Slide; the notes page's own size (its presentation:notes'
@@ -206,5 +207,87 @@ describe("ODP picture sizes for crops", () => {
 
 		expect((await slideOf(opened, 0)).shapes[0]?.props?.fill).toEqual({ kind: "picture", part: "/Pictures/c.jpg", crop })
 		expect((await slideOf(opened, 1)).shapes[0]?.props?.fill).toEqual({ kind: "picture", part: "/Pictures/d.bmp", crop })
+	})
+})
+
+describe("ODP master and notes media", () => {
+	const PNG = concat([
+		new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+		pngChunk("IHDR", [...u32(100), ...u32(50), 8, 6, 0, 0, 0])
+	])
+	const CLIPPED =
+		'<style:style style:name="g1" style:family="graphic"><style:graphic-properties fo:clip="rect(0pt, 15pt, 7.5pt, 7.5pt)"/></style:style>'
+	const chart = (plot: string): Uint8Array =>
+		new TextEncoder().encode(
+			`<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:chart>${plot}</office:chart></office:body></office:document-content>`
+		)
+	const DRAWN = chart(
+		'<chart:chart chart:class="chart:bar"><chart:plot-area><chart:series chart:values-cell-range-address="local-table.$A$1:.$A$2"/></chart:plot-area><table:table table:name="local-table"><table:table-rows><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row></table:table-rows></table:table></chart:chart>'
+	)
+	// A clipped picture without a media type, a chart, and an object that is no chart Impress could draw.
+	const MEDIA =
+		'<draw:frame draw:style-name="g1" svg:width="4cm" svg:height="2cm"><draw:image xlink:href="Pictures/a"/></draw:frame>' +
+		'<draw:frame svg:width="8cm" svg:height="6cm"><draw:object xlink:href="./Object 1"/></draw:frame>' +
+		'<draw:frame svg:width="8cm" svg:height="6cm"><draw:object xlink:href="./Object 2"/></draw:frame>'
+	const NOTES = `<presentation:notes>${MEDIA}</presentation:notes>`
+	const DECK: OdpFixture = {
+		extra: [
+			{ name: "Pictures/a", data: PNG },
+			{ name: "Object 1/content.xml", data: DRAWN, mediaType: "text/xml" },
+			{ name: "Object 2/content.xml", data: chart(""), mediaType: "text/xml" }
+		],
+		manifestEntries: ["Object 1", "Object 2"]
+			.map(
+				name =>
+					`<manifest:file-entry manifest:full-path="${name}/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>`
+			)
+			.join(""),
+		automatic: CLIPPED,
+		stylesAutomatic: DEFAULT_STYLES_AUTOMATIC + CLIPPED,
+		masters: DEFAULT_MASTER.replace("</style:master-page>", `${MEDIA}${NOTES}</style:master-page>`),
+		body: page(MEDIA + NOTES)
+	}
+	const shown = (node: SlideNode | undefined): unknown[] =>
+		(node?.shapes ?? []).flatMap((shape): unknown[] =>
+			shape.kind === "pic" ? [shape.props?.fill] : shape.frame === undefined ? [] : [shape.frame]
+		)
+
+	it("is read as a page's: crops, charts, and an object that cannot be drawn", async () => {
+		const opened = await openOdpFixture(DECK)
+		const { deck, parts } = opened
+		const master = deck.nodes.get(deck.masters[0] as SlideRef)
+
+		// Before any page is read.
+		expect(parts.document("/Object 1/chart.xml")).toBeDefined()
+		expect(parts.contentTypes.typeOf("/Pictures/a")).toBe("image/png")
+
+		const slide = await slideOf(opened, 0)
+		const want = [
+			{ kind: "picture", part: "/Pictures/a", crop: { l: 10_000, t: 0, r: 20_000, b: 20_000 } },
+			{ kind: "chart", part: "/Object 1/chart.xml", workbook: { part: "/Object 1/content.xml", kind: "odfTable" } },
+			{ kind: "ole", progId: "application/vnd.oasis.opendocument.chart", part: "/Object 2" }
+		]
+
+		expect(shown(slide)).toEqual(want)
+		expect(shown(master)).toEqual(want)
+		expect(shown(deck.nodes.get(deck.notesMaster as SlideRef))).toEqual(want)
+		expect(shown(deck.nodes.get(slide.notes as SlideRef))).toEqual(want)
+	})
+
+	it("stays read when a save moves the deck onto its file, no chart translated again", async () => {
+		const opened = await openOdpFixture(DECK)
+		const master = opened.deck.nodes.get(opened.deck.masters[0] as SlideRef)
+		const before = shown(master)
+		const translated = opened.parts.document("/Object 1/chart.xml")
+
+		await slideOf(opened, 0)
+
+		const parts = await rebaseOdpDeck(opened.deck, opened.parts, bytesSource(odpBytes(DECK)))
+
+		if ("kind" in parts) throw new Error(parts.reason)
+
+		expect(shown(opened.deck.nodes.get(opened.deck.masters[0] as SlideRef))).toEqual(before)
+		expect(parts.document("/Object 1/chart.xml")).toBe(translated)
+		expect(parts.contentTypes.typeOf("/Pictures/a")).toBe("image/png")
 	})
 })

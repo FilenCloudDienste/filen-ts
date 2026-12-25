@@ -28,7 +28,7 @@ export {
 export { readStyleSheet, type LoadedStyles } from "./load"
 export { locateBody, readContentPrologue, type ContentPrologue } from "./prologue"
 export { readUntilBody } from "./stream"
-export { OdfStyleResolver, type ResolvedOdfStyle } from "./resolve"
+export { OdfStyleResolver, settleFontColor, type ResolvedOdfStyle } from "./resolve"
 export {
 	NO_PROPERTIES,
 	OdfStyleSheet,

@@ -38,8 +38,8 @@ function lookKey(styles: SheetStyles, xf: number): string {
 	const protection = styles.protection(xf)
 	const base = styles.renderStyle(0)
 	const own = styles.renderStyle(xf)
-	// A font of no name, size or colour has the base font's.
-	const render = { ...own, font: own.font ?? base.font, size: own.size ?? base.size, color: own.color ?? base.color }
+	// A font of no name or size has the base font's; one of no colour is automatic.
+	const render = { ...own, font: own.font ?? base.font, size: own.size ?? base.size }
 
 	return JSON.stringify([
 		Object.keys(render)

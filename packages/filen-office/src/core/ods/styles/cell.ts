@@ -298,7 +298,8 @@ export class OdsCellStyles {
 		const underline = text.attributes.get("style:text-underline-style")
 		const slant = text.attributes.get("fo:font-style")
 		const shadow = text.attributes.get("fo:text-shadow")
-		const color = span ? spanColor(style) : argb(text.attributes.get("fo:color"))
+		const automatic = text.attributes.get("style:use-window-font-color") === "true"
+		const color = span ? spanColor(style) : automatic ? undefined : argb(text.attributes.get("fo:color"))
 		const font: { -readonly [K in keyof XlsxFont]: XlsxFont[K] } = {
 			name: family?.replace(/^['"]|['"]$/g, "") ?? DEFAULT_FONT,
 			size: size ?? DEFAULT_SIZE

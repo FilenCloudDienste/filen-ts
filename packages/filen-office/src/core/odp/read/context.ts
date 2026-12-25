@@ -5,6 +5,7 @@ import {
 	elementName,
 	parseLength,
 	parsePercent,
+	settleFontColor,
 	type OdfProperties,
 	type OdfStyleSheet,
 	type StyleScope
@@ -70,6 +71,11 @@ export class Fragment {
 	src(node: number): SourceRef {
 		return { format: "odp", part: this.part, fragment: this.offset, node, epoch: this.epoch }
 	}
+
+	// Whether a ref names an element of this document (held markup has no offset: its part tells it apart).
+	holds(src: SourceRef | undefined): src is SourceRef & { readonly format: "odp" } {
+		return src?.format === "odp" && src.part === this.part && src.fragment === this.offset && src.epoch === this.epoch
+	}
 }
 
 const FONT_INDEPENDENT = "style:font-independent-line-spacing"
@@ -100,6 +106,8 @@ export function overlay(base: OdfProperties, own: OdfProperties): OdfProperties 
 
 		attributes.set(name, value)
 	}
+
+	settleFontColor(attributes, own.attributes)
 
 	const replaced = new Set(own.children.map(child => child.name))
 

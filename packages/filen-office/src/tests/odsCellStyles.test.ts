@@ -504,3 +504,66 @@ describe("repeated content", () => {
 		expect(await align(await saved(libre, restyle({ bold: true })))).toBe("fill")
 	})
 })
+
+describe("the automatic text colour", () => {
+	it("is no colour in a cell, over its parent's colour or beside one of its own", async () => {
+		const style = (name: string, parent: string, properties: string): string =>
+			`<style:style style:name="${name}" style:family="table-cell" style:parent-style-name="${parent}"><style:text-properties ${properties}/></style:style>`
+		const workbook = await odsWorkbook(
+			odsBytes({
+				automatic:
+					style("auto", "Good", 'style:use-window-font-color="true"') +
+					style("own", "Default", 'fo:color="#006600" style:use-window-font-color="true"') +
+					style("red", "Default", 'fo:color="#ff0000"'),
+				styles: `<style:style style:name="Default" style:family="table-cell"/>${style("Good", "Default", 'fo:color="#006600"')}`,
+				body: table(
+					"S",
+					["auto", "own", "red"]
+						.map(
+							name =>
+								`<table:table-row><table:table-cell table:style-name="${name}" office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row>`
+						)
+						.join("")
+				)
+			})
+		)
+		const store = workbook.sheets[0]?.model?.store as SheetStore
+		const { styles } = new XlsxDocument(workbook, new RenderStyleTable(), { kind: "ods" })
+
+		expect([0, 1, 2].map(row => styles.renderStyle(store.style(store.locate(row, 0))).color)).toEqual([undefined, undefined, 0xff0000])
+	})
+
+	it("stays automatic when the cell is formatted otherwise, over a default style with a colour", async () => {
+		const style = (name: string, parent: string, properties: string): string =>
+			`<style:style style:name="${name}" style:family="table-cell"${parent}><style:text-properties ${properties}/></style:style>`
+		const NAMES = ["auto", "autoGood", "plain"]
+		const bytes = odsBytes({
+			automatic:
+				style("auto", ' style:parent-style-name="Default"', 'style:use-window-font-color="true"') +
+				style("autoGood", ' style:parent-style-name="Good"', 'style:use-window-font-color="true"') +
+				style("plain", ' style:parent-style-name="Default"', 'fo:font-style="italic"'),
+			styles: style("Default", "", 'fo:color="#0000ff"') + style("Good", ' style:parent-style-name="Default"', 'fo:color="#006600"'),
+			body: table(
+				"S",
+				NAMES.map(
+					name =>
+						`<table:table-row><table:table-cell table:style-name="${name}" office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row>`
+				).join("")
+			)
+		})
+		const colors = async (of: Uint8Array): Promise<(number | undefined)[]> => {
+			const workbook = await odsWorkbook(of)
+			const store = workbook.sheets[0]?.model?.store as SheetStore
+			const { styles } = new XlsxDocument(workbook, new RenderStyleTable(), { kind: "ods" })
+
+			return NAMES.map((_, row) => styles.renderStyle(store.style(store.locate(row, 0))).color)
+		}
+		const bold = await saved(bytes, restyle({ bold: true }, NAMES.length - 1))
+
+		expect(await colors(bytes)).toEqual([undefined, undefined, 0x0000ff])
+		expect(await colors(bold)).toEqual([undefined, undefined, 0x0000ff])
+		expect([...odsContent(bold).matchAll(/fo:font-weight="bold"/g)]).toHaveLength(2)
+		// A colour taken off a cell, over the default style's.
+		expect(await colors(await saved(bytes, restyle({ color: null }, NAMES.length - 1)))).toEqual([undefined, undefined, undefined])
+	})
+})

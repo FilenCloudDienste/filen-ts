@@ -136,6 +136,31 @@ describe("ODF style sheet", () => {
 		expect(resolved.properties("paragraph").children.map(child => child.name)).toEqual(["style:tab-stops"])
 	})
 
+	it("takes a text colour and the automatic one as one property: the nearest style's, the automatic one of both", () => {
+		const styles = parseXml(
+			text(
+				`<office:document-styles ${NS}><office:styles>` +
+					'<style:default-style style:family="paragraph"><style:text-properties style:use-window-font-color="true" fo:font-size="12pt"/></style:default-style>' +
+					'<style:style style:name="Red" style:family="paragraph"><style:text-properties fo:color="#ff0000"/></style:style>' +
+					'<style:style style:name="Auto" style:family="paragraph" style:parent-style-name="Red"><style:text-properties style:use-window-font-color="true"/></style:style>' +
+					'<style:style style:name="Blue" style:family="paragraph" style:parent-style-name="Auto"><style:text-properties fo:color="#0000ff" style:use-window-font-color="false"/></style:style>' +
+					'<style:style style:name="Bold" style:family="paragraph" style:parent-style-name="Red"><style:text-properties fo:font-weight="bold"/></style:style>' +
+					"</office:styles></office:document-styles>"
+			)
+		)
+		const resolver = new OdfStyleResolver(new OdfStyleSheet(styles, undefined))
+		const colorOf = (name: string): readonly (string | undefined)[] => {
+			const resolved = resolver.resolve("paragraph", name, "styles")
+
+			return [resolved.get("text", "fo:color"), resolved.get("text", "style:use-window-font-color")]
+		}
+
+		expect(colorOf("Red")).toEqual(["#ff0000", undefined])
+		expect(colorOf("Auto")).toEqual([undefined, "true"])
+		expect(colorOf("Blue")).toEqual(["#0000ff", "false"])
+		expect(colorOf("Bold")).toEqual(["#ff0000", undefined])
+	})
+
 	it("looks a name up among the referring stream's automatic styles before the common ones", () => {
 		const resolver = new OdfStyleResolver(sheet())
 		const body = resolver.resolve("paragraph", "MP1", "content")

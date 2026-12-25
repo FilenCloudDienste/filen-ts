@@ -136,6 +136,37 @@ describe("odp text nesting", () => {
 	})
 })
 
+describe("odp tables of repeated cells", () => {
+	// `rows` rows of one cell of `paragraphs` empty paragraphs repeated `repeat` times.
+	const deck = (rows: number, repeat: number, paragraphs: number): Uint8Array =>
+		odpBytes({
+			body: page(
+				`<draw:frame svg:width="8cm" svg:height="6cm"><table:table><table:table-column table:number-columns-repeated="${String(repeat)}"/>${`<table:table-row><table:table-cell table:number-columns-repeated="${String(repeat)}">${"<text:p/>".repeat(paragraphs)}</table:table-cell></table:table-row>`.repeat(rows)}</table:table></draw:frame>`
+			)
+		})
+
+	it("refuses empty paragraphs repeated past the slide's runs, quickly", async () => {
+		const opened = await openOdp(bytesSource(deck(100, 1000, 1000)))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		const start = cpuMs()
+
+		await expect(slideOf(opened, 0)).rejects.toMatchObject({ reason: "tooLarge" })
+		expect(cpuMs() - start).toBeLessThan(budget(8000))
+	})
+
+	it("reads a table of repeated empty cells", async () => {
+		const opened = await openOdp(bytesSource(deck(100, 100, 1)))
+
+		if (opened.kind !== "opened") throw new Error(opened.reason)
+
+		const frame = (await slideOf(opened, 0)).shapes[0]?.frame
+
+		expect(frame?.kind === "table" && frame.table.rows.map(row => row.cells.length)).toEqual(Array.from({ length: 100 }, () => 100))
+	})
+})
+
 describe("odp font-independent line spacing", () => {
 	const OFF = '<style:paragraph-properties style:font-independent-line-spacing="false"/>'
 

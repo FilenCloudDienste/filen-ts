@@ -1,12 +1,33 @@
 import type { TextAlign, TextUnderline } from "../../drawingml/index"
-import { parseLength, parsePercent, type OdfElement, type OdfListLevel, type OdfListStyle, type OdfProperties } from "../../odf/index"
+import {
+	parseLength,
+	parsePercent,
+	type OdfElement,
+	type OdfListLevel,
+	type OdfListStyle,
+	type OdfProperties,
+	type StyleScope
+} from "../../odf/index"
 import { classifyHref } from "../../presentation/actions"
 import { tooDeep, tooLarge } from "../../presentation/refusal"
-import type { Action, Bullet, FontRef, ListStyle, Paragraph, ParaProps, Run, RunProps, SlideRef, TextBody } from "../../presentation/model"
+import type {
+	Action,
+	Bullet,
+	FillProps,
+	FontRef,
+	ListStyle,
+	Paragraph,
+	ParaProps,
+	Run,
+	RunProps,
+	SlideRef,
+	TextBody
+} from "../../presentation/model"
 import { own } from "../../tables"
 import { NodeKind } from "../../xml/index"
 import { EMU_PER_PT, packagePart, srgb } from "./fills"
 import type { Fragment, OdpContext } from "./context"
+import { dateFieldType } from "../dateFields"
 
 // Text of shapes (ODF 1.3 Part 3 §5 paragraphs, §5.3 lists, §6 paragraph content, §7 fields) as the model's text
 // bodies. The shape's own styles (its graphic and presentation styles over the graphic default style) give every
@@ -139,6 +160,25 @@ export function runPropsOf(context: OdpContext, properties: OdfProperties | unde
 	}
 
 	return out
+}
+
+// The text colour of a paragraph or span style that sets style:use-window-font-color: the default text's (tx1), written
+// out for a colour of the shape's own not to show through it.
+const AUTOMATIC_FILL: Extract<FillProps, { kind: "solid" }> = Object.freeze({
+	kind: "solid",
+	color: Object.freeze({ kind: "scheme", slot: "tx1" })
+})
+
+export function isAutomaticFill(fill: Extract<FillProps, { kind: "solid" }>): boolean {
+	return fill.color.kind === "scheme" && fill.color.slot === "tx1" && fill.color.mods === undefined
+}
+
+// A paragraph's or span's own style:text-properties as a:rPr (runPropsOf reads a shape's chain, where the automatic
+// colour is no colour).
+export function styledRunProps(context: OdpContext, properties: OdfProperties | undefined): RunProps {
+	const out = runPropsOf(context, properties)
+
+	return properties?.attributes.get("style:use-window-font-color") === "true" ? { ...out, fill: AUTOMATIC_FILL } : out
 }
 
 // style:paragraph-properties (§17.6) as a:pPr (without bullets).
@@ -431,6 +471,23 @@ export function listStyleOf(levels: readonly ParaProps[]): ListStyle {
 	return { levels: Array.from({ length: 9 }, (_, at) => levels[Math.min(at, levels.length - 1)]) }
 }
 
+// A presentation:date-time-decl (§10.9) as its field shows it: the text it keeps, or the current date as `type`.
+export interface DateTimeDeclaration {
+	readonly text?: string
+	readonly fixed: boolean
+	readonly type?: string
+}
+
+// The field type of a text:date or text:time whose data style is named `style`.
+export function readDateField(
+	context: OdpContext,
+	scope: StyleScope,
+	element: "text:date" | "text:time",
+	style: string | undefined
+): string {
+	return dateFieldType(element, style === undefined ? undefined : context.sheet.dataStyle(style, scope))
+}
+
 // What a text body is read with: the fragment, the list style the shape's style carries, the action a hyperlink
 // names, and the substitutions of presentation fields (§7.9 presentation:header/footer/date-time) on this slide.
 export interface TextScope {
@@ -441,7 +498,7 @@ export interface TextScope {
 	readonly fields?: {
 		readonly header?: string
 		readonly footer?: string
-		readonly dateTime?: { readonly text?: string; readonly fixed: boolean }
+		readonly dateTime?: DateTimeDeclaration
 	}
 }
 
@@ -572,7 +629,7 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 			case "text:span": {
 				const style = fragment.attributes(child).get("text:style-name")
 				const properties = style === undefined ? undefined : context.ownProperties("text", style, fragment.scope, "text")
-				const own = runPropsOf(context, properties)
+				const own = styledRunProps(context, properties)
 				const asian = cursor.asian
 
 				cursor.asian = asianSizeOf(properties) ?? asian
@@ -616,7 +673,8 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 			case "text:date":
 			case "text:time":
 			case "presentation:date-time": {
-				const fixedField = fragment.attributes(child).get("text:fixed") === "true"
+				const attributes = fragment.attributes(child)
+				const fixedField = attributes.get("text:fixed") === "true"
 				const declared = name === "presentation:date-time" ? scope.fields?.dateTime : undefined
 
 				if (declared !== undefined && declared.fixed) pushRun(cursor, { kind: "r", text: declared.text ?? "", rPr })
@@ -624,7 +682,10 @@ function readRuns(context: OdpContext, scope: TextScope, node: number, rPr: RunP
 				else
 					pushRun(cursor, {
 						kind: "fld",
-						type: name === "text:time" ? "datetime10" : "datetime1",
+						type:
+							name === "presentation:date-time"
+								? (declared?.type ?? "datetime1")
+								: readDateField(context, fragment.scope, name, attributes.get("style:data-style-name")),
 						id: context.fieldId(),
 						text: document.textContent(child),
 						rPr
@@ -760,7 +821,7 @@ export function readTextBody(
 		const styleName = attributes.get("text:style-name")
 		const style = styleName === undefined ? undefined : context.ownStyle("paragraph", styleName, fragment.scope)
 		const pPr = paraPropsOf(style?.paragraph)
-		const rPr = runPropsOf(context, style?.text)
+		const rPr = styledRunProps(context, style?.text)
 
 		if (list !== undefined) {
 			const level = Math.min(9, list.level)
@@ -832,7 +893,8 @@ export function readTextBody(
 			cursor.characters--
 		}
 
-		context.countRuns(cursor.runs.length, cursor.characters)
+		// A paragraph without runs costs one: a table cell's repeat multiplies them.
+		context.countRuns(Math.max(1, cursor.runs.length), cursor.characters)
 
 		if (cursor.runs.length > context.budgets.runsPerBody) tooLarge("runs in a text body", context.budgets.runsPerBody)
 
