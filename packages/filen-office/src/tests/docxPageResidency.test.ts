@@ -566,6 +566,36 @@ describe("lookups by position over evicted pages", () => {
 		expect(residents(editor, 0, RESIDENT_MARGIN).outside).toEqual([])
 	})
 
+	it("read the notes' marks a run of pages at a time", async () => {
+		const COUNT = 60
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: Array.from(
+					{ length: COUNT },
+					(_, k) =>
+						`<w:p><w:pPr>${k === 0 ? "" : "<w:pageBreakBefore/>"}</w:pPr><w:r><w:t>Text</w:t></w:r><w:r><w:endnoteReference w:id="${String(k + 1)}"/></w:r></w:p>`
+				).join(""),
+				endnotes: Array.from({ length: COUNT }, (_, k) => `<w:endnote w:id="${String(k + 1)}">${p("Note")}</w:endnote>`).join(""),
+				settings: '<w:endnotePr><w:numFmt w:val="upperLetter"/></w:endnotePr>'
+			})
+		)
+
+		await settleAll(editor)
+		editor.setVisible(0, 0)
+		await Promise.resolve()
+
+		const restore = vi.spyOn(editor.layout, "restore")
+		const peek = vi.spyOn(editor.layout, "peekRange")
+		const labels = docxReferenceTargets(editor).notes.map(note => note.label)
+
+		expect(labels).toHaveLength(COUNT)
+		expect([labels[0], labels[25], labels[26]]).toEqual(["A", "Z", "AA"])
+		expect(restore).not.toHaveBeenCalled()
+		expect(peek.mock.calls.length).toBeGreaterThan(0)
+		expect(peek.mock.calls.length).toBeLessThanOrEqual(Math.ceil(editor.pageCount / 16) + 1)
+		expect(residents(editor, 0, RESIDENT_MARGIN).outside).toEqual([])
+	})
+
 	it("find a position late in a paragraph of many pages without laying out the pages before it", async () => {
 		const LINES = 1500
 		const { editor } = await pagedEditor(

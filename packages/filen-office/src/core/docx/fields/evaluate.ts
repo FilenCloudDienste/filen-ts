@@ -1,5 +1,6 @@
 import { appendAll, spliceAll } from "../../arrays"
 import type { Mark, MarkType, Node } from "prosemirror-model"
+import { nodeHidden } from "../edit/hidden"
 import { NO_SOURCE, docxSchema } from "../edit/schema"
 import type { DocxEditorSession } from "../edit/session"
 import type { PagedEditor } from "../paged/editor"
@@ -40,8 +41,10 @@ import { mergeFieldResult } from "./merge"
 import type { FieldUpdate } from "./result"
 import type { XmlDocument } from "../../xml/index"
 import { tableMap } from "../edit/tables/map"
+import { markVanishes } from "../layout/content"
 import { NoteNumbering } from "../layout/notes"
 import { partReader } from "../model/reader"
+import { EMPTY_PARAGRAPH } from "../props/parse"
 
 // Field codes and what updating a field computes (ECMA-376 Part 1 §17.16): the instruction parsed into its
 // type, arguments and switches (§17.16.1), the general formatting switches \* (§17.16.4.3), numeric pictures
@@ -117,6 +120,9 @@ export interface FieldHost {
 	readonly counts?: FieldCounts
 	// The bibliography sources, where read (CITATION and BIBLIOGRAPHY keep their results without).
 	readonly sources?: BibliographySources
+	// The mark the view shows for the note reference at `pos` of the body, undefined for none: what a NOTEREF being
+	// inserted, which has no result to keep, shows of a note not numbered here (see noteReference).
+	noteMark?(pos: number): string | undefined
 }
 
 // ---- headings --------------------------------------------------------------------------------------------
@@ -997,7 +1003,7 @@ export class FieldEvaluation {
 
 	// NOTEREF (§17.16.5.40): the mark of the footnote or endnote reference the bookmark holds, \p with "above" or
 	// "below". Numbers that restart per section or page, or that a section formats its own way, are layout's:
-	// those results stay, as does a reference with a custom mark.
+	// those results stay, as does a reference with a custom mark (a host with noteMark gives the mark shown).
 	private noteReference(code: FieldCode, pos: number): string | undefined {
 		const bookmark = this.bookmark(code.args[0])
 
@@ -1011,23 +1017,23 @@ export class FieldEvaluation {
 		let at = -1
 
 		doc.nodesBetween(Math.max(0, bookmark.from), Math.min(bookmark.to, doc.content.size), (node, nodePos) => {
-			if (at >= 0) return false
+			if (at >= 0 || nodeHidden(node, RevisionView.Final)) return false
 			if (node.type === nodes.note_ref) at = nodePos
 
 			return !node.isLeaf
 		})
 
-		const mark = at < 0 ? undefined : this.noteMarks()?.get(at)
+		const mark = at < 0 ? undefined : (this.noteMarks()?.get(at) ?? this.host.noteMark?.(at))
 
-		if (mark === undefined) return undefined
+		if (mark === undefined || mark === "") return undefined
 
 		const text = hasSwitch(code, "p") ? `${mark} ${this.relative(bookmark, pos)}` : mark
 
 		return caseFormat(text, code)
 	}
 
-	// The marks of the body's note references in order, numbered as the document's settings say; null when a
-	// section restarts or formats them otherwise.
+	// The marks of the body's note references in order (deleted ones and hidden text left out, whatever the view),
+	// numbered as the document's settings say; null when a section restarts or formats them otherwise.
 	private noteMarks(): ReadonlyMap<number, string> | null {
 		if (this.notes !== undefined) return this.notes
 
@@ -1069,8 +1075,15 @@ export class FieldEvaluation {
 			return numberText(setting.start + (counts[kind] = (counts[kind] ?? 0) + 1) - 1, setting.format)
 		}
 
-		this.docOf(body).descendants((node, nodePos) => {
+		const { store, resolver } = context
+		const formats = body.formats
+
+		this.docOf(body).descendants((node, nodePos, parent) => {
+			if (nodeHidden(node, RevisionView.Final)) return false
+
 			if (node.type === nodes.note_ref) {
+				if (parent !== null && markVanishes(formats.resolvedRun(formats.paragraph(parent), node.marks), false)) return false
+
 				const src = node.attrs["src"] as number
 
 				if (node.attrs["custom"] !== true && !(src !== NO_SOURCE && customMark(src)))
@@ -1083,13 +1096,30 @@ export class FieldEvaluation {
 			if (node.type === nodes.locked_block) {
 				const first = node.attrs["src"] as number
 
-				if (first >= 0 && first < part.count)
+				if (first >= 0 && first < part.count) {
+					let format = resolver.paragraph(EMPTY_PARAGRAPH)
+
 					for (let item = first; item < part.end(first); item++) {
 						const kind = part.kinds[item]
+						const row = part.aux[item] ?? -1
+
+						if (kind === Item.Paragraph)
+							format = resolver.paragraph(store.paragraphLook(part.document, part.paragraphs.pPr[row] ?? -1))
+
+						if (
+							part.hidden(item, RevisionView.Final) ||
+							(kind === Item.Run &&
+								markVanishes(resolver.run(format, store.runLook(part.document, part.runs.rPr[row] ?? -1)), false))
+						) {
+							item = part.end(item) - 1
+
+							continue
+						}
 
 						if ((kind === Item.FootnoteReference || kind === Item.EndnoteReference) && !customMark(item))
 							next(kind === Item.EndnoteReference)
 					}
+				}
 
 				return false
 			}

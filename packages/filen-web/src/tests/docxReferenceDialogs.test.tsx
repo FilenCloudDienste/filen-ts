@@ -12,7 +12,10 @@ const targets = vi.hoisted(() => ({
 	numbered: [],
 	captions: [{ pos: 20, label: "Figure", text: "Figure 1: Results", numberEnd: 30 }],
 	labels: ["Figure", "Table", "Equation"],
-	notes: [],
+	notes: [
+		{ pos: 40, kind: "footnote", label: "†" },
+		{ pos: 50, kind: "endnote", label: "i" }
+	],
 	bookmarks: []
 }))
 const refusal = vi.hoisted(() => ({ value: undefined as "body" | "self" | undefined }))
@@ -97,6 +100,24 @@ describe("References dialogs", () => {
 			position: false
 		})
 		expect(close).toHaveBeenCalled()
+	})
+
+	it("offers notes by the marks the page shows", () => {
+		const run = vi.fn(() => true)
+
+		render(createElement(DocxCrossReferenceDialog, { editor, enabled: () => true, run, close: () => undefined }))
+		fireEvent.change(screen.getByRole("combobox", { name: "previewDocxRefKind" }), { target: { value: "footnote" } })
+		expect(screen.getByRole("button", { name: "†" })).toBeTruthy()
+		fireEvent.change(screen.getByRole("combobox", { name: "previewDocxRefKind" }), { target: { value: "endnote" } })
+		fireEvent.click(screen.getByRole("button", { name: "i" }))
+		fireEvent.submit(formOf(screen.getByRole("button", { name: "i" })))
+		expect(run).toHaveBeenCalledWith({
+			type: "crossref.insert",
+			target: { kind: "note", pos: 50 },
+			show: "note",
+			hyperlink: true,
+			position: false
+		})
 	})
 
 	it("offers above/below for a page number", () => {

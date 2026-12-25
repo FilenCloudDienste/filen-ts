@@ -3,6 +3,7 @@ import type { PagedEditor } from "@filen/office/core/docx/paged"
 import { FIELD_CATALOGUE } from "../core/docx/edit/commands/fields"
 import { parseDocxEditorCommand } from "../core/docx/edit/commands"
 import { evaluateFormula, formulaText, textNumber, type FormulaScope } from "../core/docx/fields/formula"
+import { RevisionView } from "../core/docx/model/index"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor } from "./pagedFixtures"
 
@@ -88,7 +89,7 @@ function results(editor: PagedEditor): string[] {
 	return out
 }
 
-async function updated(spec: SyntheticDocx, prepare?: (editor: PagedEditor) => void): Promise<string[]> {
+async function updated(spec: SyntheticDocx, prepare?: (editor: PagedEditor) => unknown): Promise<string[]> {
 	const { editor } = await pagedEditor(buildDocx(spec))
 
 	try {
@@ -347,6 +348,29 @@ describe("field updates", () => {
 		})
 
 		expect(out).toEqual(["ii", "Error! Bookmark not defined."])
+	})
+
+	it("numbers NOTEREF without the note references tracked changes delete", async () => {
+		const ref = (id: number): string => `<w:r><w:footnoteReference w:id="${String(id)}"/></w:r>`
+		const change = (name: string, id: number, content: string): string =>
+			`<w:${name} w:id="${String(id)}" w:author="A" w:date="2024-01-01T00:00:00Z">${content}</w:${name}>`
+		const marked = (id: number, name: string, content: string): string =>
+			`<w:bookmarkStart w:id="${String(id)}" w:name="${name}"/>${content}<w:bookmarkEnd w:id="${String(id)}"/>`
+		const spec: SyntheticDocx = {
+			body:
+				p(text("First") + marked(5, "_RefGone", change("del", 20, ref(2))) + change("moveFrom", 21, ref(3))) +
+				p(text("Second") + change("ins", 22, ref(4))) +
+				// Kept as its bytes.
+				`<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${p(change("del", 24, ref(7)) + ref(8))}</w:sdtContent></w:sdt>` +
+				p(text("Third") + marked(6, "_RefLive", change("del", 23, ref(5)) + ref(6))) +
+				p(field("NOTEREF _RefLive \\h", "9") + field("NOTEREF _RefGone \\h", "8")) +
+				SECTION,
+			footnotes: [2, 3, 4, 5, 6, 7, 8].map(id => `<w:footnote w:id="${String(id)}"><w:p/></w:footnote>`).join("")
+		}
+
+		// The same whatever view the document is shown in.
+		for (const view of [RevisionView.Final, RevisionView.Markup, RevisionView.Original])
+			expect(await updated(spec, editor => editor.setView(view))).toEqual(["3", "8"])
 	})
 
 	it("offers every computed field in the Insert Field catalogue, a formula by its expression", () => {

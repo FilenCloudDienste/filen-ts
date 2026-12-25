@@ -10,6 +10,8 @@ import { sessionBookmarks } from "../core/docx/fields/bookmarks"
 import { parseFieldCode } from "../core/docx/fields/code"
 import { SELF_REFERENCE } from "../core/docx/fields/evaluate"
 import { indexResult, NO_INDEX_ENTRIES } from "../core/docx/fields/indexes"
+import { RevisionView } from "../core/docx/model/index"
+import { NUMBERING_PART, STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, p, type SyntheticDocx } from "./docxSynthetic"
 import { pagedEditor, settleAll } from "./pagedFixtures"
 
@@ -331,7 +333,7 @@ describe("insert cross-reference", () => {
 		const targets = docxReferenceTargets(editor)
 
 		expect(targets.bookmarks.map(bookmark => bookmark.name)).toEqual(["Total"])
-		expect(targets.notes.map(note => [note.kind, note.index])).toEqual([["footnote", 1]])
+		expect(targets.notes.map(note => [note.kind, note.label])).toEqual([["footnote", "1"]])
 
 		select(editor, session.state.doc.content.size - 1)
 		expect(
@@ -387,6 +389,341 @@ describe("insert cross-reference", () => {
 				position: false
 			})
 		).toBe(false)
+	})
+})
+
+describe("cross-reference targets", () => {
+	const level = (ilvl: number, format: string, text: string): string =>
+		`<w:lvl w:ilvl="${String(ilvl)}"><w:start w:val="1"/><w:numFmt w:val="${format}"/><w:lvlText w:val="${text}"/></w:lvl>`
+	const style = (id: string, numPr: string): string =>
+		`<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/><w:pPr><w:numPr>${numPr}</w:numPr></w:pPr></w:style>`
+	const styled = (text: string, id: string, pPr = ""): string => p(text, `<w:pStyle w:val="${id}"/>${pPr}`)
+	const listed = (text: string, numId: number): string =>
+		p(text, `<w:numPr><w:ilvl w:val="0"/><w:numId w:val="${String(numId)}"/></w:numPr>`)
+
+	it("lists the paragraphs numbered by their style, themselves or a list made here, not bullets or headings", async () => {
+		const opened = await open({
+			body:
+				styled("Styled", "Clause") +
+				listed("Direct", 1) +
+				listed("Bullet", 2) +
+				styled("Styled bullet", "Dotted") +
+				styled("Off", "Clause", '<w:numPr><w:numId w:val="0"/></w:numPr>') +
+				styled("Article", "Article") +
+				styled("Heading", "Clause", '<w:outlineLvl w:val="0"/>') +
+				p("Fresh") +
+				p("Plain"),
+			parts: [
+				STYLES_PART(
+					'<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+						style("Clause", '<w:numId w:val="1"/>') +
+						style("Dotted", '<w:numId w:val="2"/>') +
+						style("Article", '<w:ilvl w:val="1"/><w:numId w:val="3"/>')
+				),
+				NUMBERING_PART(
+					`<w:abstractNum w:abstractNumId="0">${level(0, "decimal", "%1.")}</w:abstractNum>` +
+						`<w:abstractNum w:abstractNumId="1">${level(0, "bullet", "•")}</w:abstractNum>` +
+						`<w:abstractNum w:abstractNumId="2">${level(0, "decimal", "%1")}${level(1, "upperRoman", "Article %2")}</w:abstractNum>` +
+						[1, 2, 3].map(id => `<w:num w:numId="${String(id)}"><w:abstractNumId w:val="${String(id - 1)}"/></w:num>`).join("")
+				)
+			],
+			relationships: [
+				{ id: "rIdStyles", type: "styles", target: "styles.xml" },
+				{ id: "rIdNumbering", type: "numbering", target: "numbering.xml" }
+			]
+		})
+		const editor = opened.editor
+		const numbered = (): string[][] => docxReferenceTargets(editor).numbered.map(entry => [entry.number, entry.text])
+
+		expect(numbered()).toEqual([
+			["1", "Styled"],
+			["2", "Direct"],
+			["Article I", "Article"]
+		])
+		expect(docxReferenceTargets(editor).headings.map(entry => [entry.number, entry.text])).toEqual([["3", "Heading"]])
+
+		// A list made here is in; a paragraph taken out of its style's list (numId 0) is out.
+		select(editor, find(editor.session.state.doc, "Fresh") + 1)
+		expect(editor.execute({ type: "list.numbered" })).toBe(true)
+		select(editor, find(editor.session.state.doc, "Styled") + 1)
+		expect(editor.execute({ type: "list.numbered" })).toBe(true)
+		await settleAll(editor)
+		expect(numbered().map(entry => entry[1])).toEqual(["Direct", "Article", "Fresh"])
+	})
+
+	const reference = (kind: "footnote" | "endnote", id: number, custom = ""): string =>
+		`<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:${kind}Reference${custom === "" ? "" : ' w:customMarkFollows="1"'} w:id="${String(id)}"/>${custom}</w:r>`
+	const changed = (name: "ins" | "del" | "moveFrom", content: string): string =>
+		`<w:${name} w:id="90" w:author="A" w:date="2024-01-01T00:00:00Z">${content}</w:${name}>`
+	const noted = (text: string, content: string): string => `<w:p><w:r><w:t>${text}</w:t></w:r>${content}</w:p>`
+	const notes = (kind: "footnote" | "endnote", count: number): string =>
+		`<w:${kind} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:${kind}><w:${kind} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:${kind}>` +
+		Array.from({ length: count }, (_, k) => `<w:${kind} w:id="${String(k + 1)}">${p(`Note ${String(k + 1)}`)}</w:${kind}>`).join("")
+	const labels = (editor: PagedEditor): string[] => docxReferenceTargets(editor).notes.map(note => note.label)
+	// What a cross-reference to each note listed shows, inserted at the document's end.
+	const inserted = (editor: PagedEditor, position = false): (string | undefined)[] =>
+		docxReferenceTargets(editor).notes.map(note => {
+			select(editor, editor.session.state.doc.content.size - 1)
+			expect(
+				editor.execute({
+					type: "crossref.insert",
+					target: { kind: "note", pos: note.pos },
+					show: "note",
+					hyperlink: true,
+					position
+				})
+			).toBe(true)
+
+			let result: string | undefined
+
+			editor.session.state.doc.descendants(node => {
+				if (node.type === nodes.field) result = node.attrs["result"] as string
+			})
+			expect(editor.execute({ type: "history.undo" })).toBe(true)
+
+			return result
+		})
+
+	for (const change of ["del", "moveFrom"] as const)
+		it(`leaves out a note reference in a tracked ${change} and labels the others as the view numbers them`, async () => {
+			const { editor } = await open({
+				body: noted("One", changed(change, reference("footnote", 1))) + noted("Two", reference("footnote", 2)) + p("See "),
+				footnotes: notes("footnote", 2)
+			})
+
+			expect(editor.view).toBe(RevisionView.Final)
+			expect(labels(editor)).toEqual(["1"])
+			expect(inserted(editor)).toEqual(["1"])
+
+			for (const view of [RevisionView.Markup, RevisionView.Original]) {
+				editor.setView(view)
+				await settleAll(editor)
+				expect(labels(editor)).toEqual(["2"])
+			}
+		})
+
+	const row = (cell: string, trPr = ""): string =>
+		`<w:tr>${trPr === "" ? "" : `<w:trPr>${trPr}</w:trPr>`}<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${cell}</w:tc></w:tr>`
+	const table = (...rows: string[]): string => `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>${rows.join("")}</w:tbl>`
+	const rowChange = (name: "ins" | "del"): string => `<w:${name} w:id="91" w:author="A" w:date="2024-01-01T00:00:00Z"/>`
+
+	it("leaves out a note in a table row a tracked change deletes, by its row alone", async () => {
+		const { editor } = await open({
+			body:
+				table(row(noted("Gone", reference("footnote", 1)), rowChange("del")), row(noted("Kept", reference("footnote", 2)))) +
+				noted("Body", reference("footnote", 3)) +
+				p("See "),
+			footnotes: notes("footnote", 3)
+		})
+
+		expect(labels(editor)).toEqual(["1", "2"])
+		expect(inserted(editor)).toEqual(["1", "2"])
+
+		// Drawn there, the deleted row's note takes a number.
+		for (const view of [RevisionView.Markup, RevisionView.Original]) {
+			editor.setView(view)
+			await settleAll(editor)
+			expect(labels(editor)).toEqual(["2", "3"])
+			expect(inserted(editor)).toEqual(["1", "2"])
+		}
+	})
+
+	it("leaves out a note in a table row deleted here with changes tracked", async () => {
+		const { editor } = await open({
+			body: table(row(noted("Gone", reference("footnote", 1))), row(p("Kept"))) + noted("Body", reference("footnote", 2)) + p("See "),
+			footnotes: notes("footnote", 2)
+		})
+
+		editor.session.context.identity.author = "A"
+		editor.session.context.review.tracking = true
+		select(editor, find(editor.session.state.doc, "Gone") + 1)
+		expect(editor.execute({ type: "table.row.delete" })).toBe(true)
+		editor.session.context.review.tracking = false
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["1"])
+		expect(inserted(editor)).toEqual(["1"])
+		editor.setView(RevisionView.Markup)
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["2"])
+	})
+
+	it("leaves out a note in an inserted table row where the view hides the row", async () => {
+		const { editor } = await open({
+			body:
+				table(row(noted("New", reference("footnote", 1)), rowChange("ins")), row(p("Kept"))) +
+				noted("Body", reference("footnote", 2)),
+			footnotes: notes("footnote", 2)
+		})
+
+		expect(labels(editor)).toEqual(["1", "2"])
+		editor.setView(RevisionView.Original)
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["1"])
+	})
+
+	it("leaves out an inserted note reference where the view hides it", async () => {
+		const { editor } = await open({
+			body: noted("One", changed("ins", reference("footnote", 1))) + noted("Two", reference("footnote", 2)) + p("See "),
+			footnotes: notes("footnote", 2)
+		})
+
+		expect(labels(editor)).toEqual(["1", "2"])
+		editor.setView(RevisionView.Original)
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["1"])
+	})
+
+	it("labels a custom mark with itself, numbering the other notes without it", async () => {
+		const { editor } = await open({
+			body:
+				noted("One", `${reference("footnote", 1, "<w:t>†</w:t>")}<w:r><w:t>after</w:t></w:r>`) +
+				noted("Two", reference("footnote", 2)) +
+				noted("Three", reference("footnote", 3, '<w:sym w:font="Times New Roman" w:char="2021"/>')) +
+				noted("Four", reference("footnote", 4, " ")) +
+				noted("Five", reference("footnote", 5)) +
+				p("See "),
+			footnotes: notes("footnote", 5)
+		})
+
+		expect(labels(editor)).toEqual(["†", "1", "‡", "*", "2"])
+		expect(inserted(editor)).toEqual(["†", "1", "‡", "*", "2"])
+
+		// A bookmark a reference leaves around the note does not hide its mark.
+		select(editor, editor.session.state.doc.content.size - 1)
+		expect(
+			editor.execute({
+				type: "crossref.insert",
+				target: { kind: "note", pos: docxReferenceTargets(editor).notes[0]?.pos ?? -1 },
+				show: "page",
+				hyperlink: true,
+				position: false
+			})
+		).toBe(true)
+		await settleAll(editor)
+		expect(labels(editor)[0]).toBe("†")
+	})
+
+	it("labels notes with the number drawn: its format, start and restarts", async () => {
+		const { editor } = await open({
+			body:
+				noted("One", reference("endnote", 1) + reference("footnote", 1)) +
+				p("Break", "<w:sectPr/>") +
+				noted("Two", reference("endnote", 2) + reference("footnote", 2)) +
+				p("See "),
+			footnotes: notes("footnote", 2),
+			endnotes: notes("endnote", 2),
+			settings: '<w:footnotePr><w:numStart w:val="5"/><w:numRestart w:val="eachSect"/></w:footnotePr>'
+		})
+
+		expect(docxReferenceTargets(editor).notes.map(note => [note.kind, note.label])).toEqual([
+			["endnote", "i"],
+			["footnote", "5"],
+			["endnote", "ii"],
+			["footnote", "5"]
+		])
+		// Numbers the pages alone tell: the field starts with the one drawn.
+		expect(inserted(editor)).toEqual(["i", "5", "ii", "5"])
+		expect(inserted(editor, true)).toEqual(["i above", "5 above", "ii above", "5 above"])
+	})
+
+	it("labels a note numbered with no text by its place among all of its kind", async () => {
+		const { editor } = await open({
+			body:
+				noted("One", reference("footnote", 1) + reference("footnote", 2)) +
+				p("Break", "<w:sectPr/>") +
+				noted("Two", reference("footnote", 3)) +
+				p("Break", '<w:sectPr><w:footnotePr><w:numFmt w:val="none"/></w:footnotePr></w:sectPr>') +
+				p("End"),
+			footnotes: notes("footnote", 3)
+		})
+
+		expect(labels(editor)).toEqual(["1", "2", "3"])
+	})
+
+	it("labels notes restarting on each page as the pages draw them, else counted on, as the view without pages shows them", async () => {
+		const { editor } = await open({
+			body:
+				noted("One", reference("footnote", 1)) +
+				`<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Two</w:t></w:r>${reference("footnote", 2)}</w:p>` +
+				p("See "),
+			footnotes: notes("footnote", 2),
+			settings: '<w:footnotePr><w:numRestart w:val="eachPage"/></w:footnotePr>'
+		})
+
+		expect(labels(editor)).toEqual(["1", "1"])
+		expect(inserted(editor)).toEqual(["1", "1"])
+		editor.suspend()
+		expect(labels(editor)).toEqual(["1", "2"])
+	})
+
+	it("leaves out a note reference in hidden text, which takes no number unless formatting marks show it", async () => {
+		const hidden = (id: number): string => `<w:r><w:rPr><w:vanish/></w:rPr><w:footnoteReference w:id="${String(id)}"/></w:r>`
+		const { editor } = await open({
+			body:
+				noted("One", hidden(1) + reference("footnote", 2)) +
+				noted("Two", '<w:r><w:rPr><w:vanish/></w:rPr><w:footnoteReference w:customMarkFollows="1" w:id="3"/><w:t>*</w:t></w:r>') +
+				// Kept as its bytes.
+				`<w:sdt><w:sdtPr><w:lock w:val="contentLocked"/></w:sdtPr><w:sdtContent>${noted("Three", hidden(4) + reference("footnote", 5))}</w:sdtContent></w:sdt>` +
+				noted("Four", reference("footnote", 6)) +
+				p("See "),
+			footnotes: notes("footnote", 6)
+		})
+
+		expect(labels(editor)).toEqual(["1", "3"])
+		expect(inserted(editor)).toEqual(["1", "3"])
+		editor.setFormattingMarks(true)
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["1", "2", "*", "5"])
+	})
+
+	it("labels notes and lists by the document while the pages are suspended", async () => {
+		const { editor } = await open({
+			body:
+				p("First", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>') +
+				noted("One", reference("footnote", 1)) +
+				p("Break", "<w:sectPr/>") +
+				noted("Two", reference("footnote", 2, '<w:sym w:font="Times New Roman" w:char="2021"/>')) +
+				noted("Three", reference("footnote", 3)) +
+				noted("Four", reference("endnote", 1)) +
+				p("See "),
+			footnotes: notes("footnote", 3),
+			endnotes: notes("endnote", 1),
+			settings: '<w:footnotePr><w:numRestart w:val="eachSect"/></w:footnotePr>',
+			parts: [
+				NUMBERING_PART(
+					`<w:abstractNum w:abstractNumId="0">${level(0, "decimal", "%1.")}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>`
+				)
+			],
+			relationships: [{ id: "rIdNumbering", type: "numbering", target: "numbering.xml" }]
+		})
+		const numbered = (): string[][] => docxReferenceTargets(editor).numbered.map(entry => [entry.number, entry.text])
+
+		editor.suspend()
+		expect(labels(editor)).toEqual(["1", "‡", "1", "i"])
+
+		// The pages are as before these edits.
+		for (const text of ["One", "Two", "Three", "Four"])
+			editor.session.dispatch(editor.session.state.tr.insertText("Hello ", find(editor.session.state.doc, text)))
+
+		expect(labels(editor)).toEqual(["1", "‡", "1", "i"])
+		expect(inserted(editor)).toEqual(["1", "‡", "1", "i"])
+
+		select(editor, find(editor.session.state.doc, "Hello One"))
+		expect(editor.execute({ type: "note.insertFootnote" })).toBe(true)
+		editor.exitStory()
+		select(editor, find(editor.session.state.doc, "First"))
+		editor.session.dispatch(editor.session.state.tr.split(editor.session.state.selection.from))
+		editor.session.dispatch(editor.session.state.tr.insertText("Zeroth", editor.session.state.selection.from - 2))
+		expect(labels(editor)).toEqual(["1", "2", "‡", "1", "i"])
+		expect(inserted(editor)).toEqual(["1", "2", "‡", "1", "i"])
+		expect(numbered()).toEqual([
+			["1", "Zeroth"],
+			["2", "First"]
+		])
+
+		editor.resume()
+		await settleAll(editor)
+		expect(labels(editor)).toEqual(["1", "2", "‡", "1", "i"])
 	})
 })
 

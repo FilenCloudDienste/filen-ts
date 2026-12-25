@@ -294,7 +294,7 @@ function itemsOf(targets: DocxReferenceTargets, kind: ReferenceKind, part: DocxC
 		case "endnote":
 			return targets.notes
 				.filter(note => note.kind === kind)
-				.map(note => ({ label: String(note.index), target: { kind: "note", pos: note.pos } }))
+				.map(note => ({ label: note.label, target: { kind: "note", pos: note.pos } }))
 		default: {
 			const label = kind.slice("caption:".length).toLowerCase()
 

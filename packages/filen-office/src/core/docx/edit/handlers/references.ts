@@ -373,8 +373,10 @@ function insertCrossReference(editor: PagedEditor, input: CrossReferenceInput): 
 	if (inserted?.type !== nodes.field) return false
 
 	// The layout is the document's before `tr`: page lookups map back through it.
-	const host = mappedHost(pagedFieldHost(editor), session, tr.mapping.invert())
-	const result = new FieldEvaluation(host, session, session.context.identity.now(), tr.doc).result(inserted, pos)
+	const back = tr.mapping.invert()
+	const host = mappedHost(pagedFieldHost(editor), session, back)
+	const noteMark = (at: number): string | undefined => editor.noteMark(session === body ? back.map(at, 1) : at)
+	const result = new FieldEvaluation({ ...host, noteMark }, session, session.context.identity.now(), tr.doc).result(inserted, pos)
 
 	if (result !== undefined && result !== "") tr.setNodeAttribute(pos, "result", result)
 

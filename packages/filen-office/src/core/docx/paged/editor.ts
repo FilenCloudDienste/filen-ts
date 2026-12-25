@@ -54,6 +54,7 @@ import { DocumentHistory } from "./history"
 import { hitObject, type ObjectHit, type ObjectHitKind } from "./objects"
 import { PageIndex } from "./pages"
 import { countSession, type DocxTextCount } from "./queries"
+import { shownNumbers } from "./shownNumbers"
 
 // Paged editing of a document, headless: an editing session whose document the layout follows edit by
 // edit (only the pages that change are laid out again: the ones in view within the edit's task, the rest in
@@ -822,6 +823,11 @@ export class PagedEditor {
 	// The body's words and characters in the revision view shown (kept per document state).
 	bodyCount(): Promise<DocxTextCount> {
 		return countSession(this.body.session, this.edits.view)
+	}
+
+	// The mark the view shows for the body's note reference at `pos`, undefined for none.
+	noteMark(pos: number): string | undefined {
+		return shownNumbers(this).note(pos)
 	}
 
 	// Pages [first, last] with what they show, for a reader that keeps none of them: evicted ones are laid out again

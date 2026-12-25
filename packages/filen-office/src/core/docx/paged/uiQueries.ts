@@ -1,6 +1,6 @@
 import { sessionBookmarks, type BookmarkIndex, type DocxBookmark } from "../fields/bookmarks"
 import { captionLabels, captionsOf, type DocxCaption } from "../fields/captions"
-import { datePicture, pagedFieldHost, rangeText } from "../fields/evaluate"
+import { datePicture, rangeText } from "../fields/evaluate"
 import {
 	DOCX_NOTE_NUMBER_FORMATS,
 	DOCX_NOTE_POSITIONS,
@@ -28,8 +28,12 @@ import { NoteNumbering } from "../layout/notes"
 import { bodySectionsOf, caretSection, docSectionChanges, mirrorMargins, pageDesignSupported, sectionProps } from "../stories/sections"
 import { resolveSection } from "../styles/index"
 import type { BorderProps, PageBorders, SectionProps } from "../props/index"
+import { nodeHidden } from "../edit/hidden"
+import { RevisionView } from "../model/index"
+import { isDeleted } from "../review/track"
 import type { PagedEditor } from "./editor"
 import { docxOutline } from "./queries"
+import { shownNumbers } from "./shownNumbers"
 
 // What an app's dialogs show before they change something: the caret's section's page setup and note numbering
 // (what page.setup and note.options would change, edits included), the bookmarks a link can go to, and a date
@@ -318,12 +322,12 @@ export interface DocxReferenceNote {
 	// The note reference's position in the body's document.
 	readonly pos: number
 	readonly kind: DocxNoteKind
-	// Its place among the notes of its kind, from 1.
-	readonly index: number
+	// Its mark as shown ("2", "ii", "*"); for one numbered with no text, its place among the notes of its kind, from 1.
+	readonly label: string
 }
 
 // What Insert Cross-reference offers: the body's headings, numbered paragraphs (headings left out), captions by
-// label, note references, and the bookmarks of docxBookmarks.
+// label, the note references the view shows (hidden and deleted ones left out), and the bookmarks of docxBookmarks.
 export interface DocxReferenceTargets {
 	readonly headings: readonly DocxReferenceParagraph[]
 	readonly numbered: readonly DocxReferenceParagraph[]
@@ -347,29 +351,41 @@ export function docxCaptionLabels(editor: PagedEditor): readonly string[] {
 export function docxReferenceTargets(editor: PagedEditor): DocxReferenceTargets {
 	const session = editor.body.session
 	const doc = session.state.doc
-	const host = pagedFieldHost(editor)
-	const marker = (pos: number): string => (host.pages?.markerAt(session, pos + 1) ?? "").replace(/[\s.]+$/u, "")
+	const shown = shownNumbers(editor)
+	const marker = (pos: number): string => shown.marker(pos).replace(/[\s.]+$/u, "")
 	const headingAt = new Set(docxOutline(editor).entries.map(entry => entry.pos))
 	const headings: DocxReferenceParagraph[] = []
 	const numbered: DocxReferenceParagraph[] = []
 	const notes: DocxReferenceNote[] = []
 	const counts = { footnote: 0, endnote: 0 }
+	// Where the last table row or cell a tracked change deletes ends.
+	let deletedTo = 0
 	const walk = (): void =>
 		doc.descendants((node, pos) => {
+			if (nodeHidden(node, editor.view)) return false
+
 			if (node.type === nodes.note_ref) {
 				const kind = node.attrs["kind"] === "endnote" ? "endnote" : "footnote"
+				// One deleted takes a number where the view draws it, but no reference.
+				const mark = pos < deletedTo || isDeleted(node) ? undefined : shown.note(pos)
 
-				counts[kind]++
-				notes.push(Object.freeze({ pos, kind, index: counts[kind] }))
+				if (mark !== undefined) {
+					counts[kind]++
+					notes.push(Object.freeze({ pos, kind, label: mark || String(counts[kind]) }))
+				}
 
 				return false
 			}
 
-			if (node.type !== nodes.paragraph) return node.type !== nodes.locked_block && !node.isLeaf
+			if (node.type !== nodes.paragraph) {
+				if (nodeHidden(node, RevisionView.Final)) deletedTo = Math.max(deletedTo, pos + node.nodeSize)
+
+				return node.type !== nodes.locked_block && !node.isLeaf
+			}
 
 			const heading = headingAt.has(pos)
 
-			if (heading || node.attrs["numId"] !== null) {
+			if (heading || session.formats.listOf(node)?.kind === "numbered") {
 				const text = rangeText(doc, pos + 1, pos + node.nodeSize - 1)
 					.replace(/\s+/g, " ")
 					.trim()
@@ -382,9 +398,8 @@ export function docxReferenceTargets(editor: PagedEditor): DocxReferenceTargets 
 			return true
 		})
 
-	// The markers of every heading and numbered paragraph: the pages a run at a time, none kept laid out.
-	if (host.pages?.read === undefined) walk()
-	else host.pages.read(walk)
+	// The markers of every heading and numbered paragraph, the notes' marks: the pages a run at a time, none kept laid out.
+	editor.body.geometry.read(walk)
 
 	return {
 		headings,
