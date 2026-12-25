@@ -93,4 +93,39 @@ describe("finding a shape again after it moved out of or into a group", () => {
 
 		expect(resolvePath(after, structuralPath(before, find(before, "sp", 13)))).toBeUndefined()
 	})
+
+	it("finds a shape inside an mc:AlternateContent, each branch's, where the wrapper was grouped, reordered or a sibling is gone", () => {
+		const before = slide(shape(11) + alternate(shape(12)) + alternate(shape(13)))
+
+		for (const after of [
+			slide(shape(11) + group(20, alternate(shape(12)) + alternate(shape(13)))),
+			slide(group(20, shape(11) + alternate(shape(13))) + alternate(shape(12))),
+			slide(alternate(shape(13)) + shape(11) + alternate(shape(12))),
+			slide(alternate(shape(13)))
+		])
+			for (const nth of [0, 1]) {
+				const from = find(before, "sp", 13, nth)
+				const to = find(after, "sp", 13, nth)
+
+				expect(to).toBeGreaterThan(0)
+				expect(resolvePath(after, structuralPath(before, from))).toBe(to)
+				expect(resolvePath(after, structuralPath(before, child(before, from, "spPr")))).toBe(child(after, to, "spPr"))
+			}
+
+		expect(resolvePath(slide(shape(11) + alternate(shape(12))), structuralPath(before, find(before, "sp", 13)))).toBeUndefined()
+	})
+
+	it("keeps an mc:AlternateContent around time nodes at its position", () => {
+		const timed = (id: number): XmlDocument =>
+			parseXml(
+				encoder.encode(
+					`<p:sld ${NS}>${tree(shape(12))}${alternate(`<p:timing><p:tnLst><p:par><p:cTn id="${String(id)}"/></p:par></p:tnLst></p:timing>`)}</p:sld>`
+				)
+			)
+		const wrapper = (document: XmlDocument): number => child(document, document.documentElement(), "AlternateContent")
+		const before = timed(1)
+		const after = timed(2)
+
+		expect(resolvePath(after, structuralPath(before, wrapper(before)))).toBe(wrapper(after))
+	})
 })

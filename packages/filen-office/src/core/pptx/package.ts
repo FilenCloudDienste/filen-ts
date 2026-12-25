@@ -16,6 +16,7 @@ import {
 } from "../opc/index"
 import { DeckTally, DEFAULT_PRESENTATION_BUDGETS, type PresentationBudgets } from "../presentation/budget"
 import { classifyHyperlink } from "../presentation/actions"
+import { isRawPart } from "../presentation/edit/ops"
 import { addGate, gateReasons } from "../presentation/gate"
 import { MAX_SLIDE_ID, MIN_SLIDE_ID, nextSlideId, SlideRefs } from "../presentation/ids"
 import {
@@ -336,10 +337,10 @@ function relsSource(name: string): string | undefined {
 	return `${match[1] ?? ""}${match[2] ?? ""}`
 }
 
-// A slide, notes or layout part a save added, bound to its node (prepareRebase).
+// A slide, notes, layout or master part a save added, bound to its node (prepareRebase).
 export interface RebasedPart {
 	readonly ref: SlideRef
-	readonly kind: "slide" | "notes" | "layout" | "master"
+	readonly kind: "slide" | "notes" | "layout" | "master" | "notesMaster"
 	readonly part: string
 	readonly document: XmlDocument | undefined
 	// The charts the part relates, by relationship id (a duplicated slide's own copies of its source's charts).
@@ -419,8 +420,9 @@ export class PptxParts {
 		this.notices = notices
 	}
 
-	// A document the session holds under a name of its own ("raw:N": source markup an inverse held, read back after a
-	// rebase made the old refs stale), so document(name) resolves such a src like a part's. rebase() keeps it.
+	// A document the session holds under a name of its own ("raw:…": source markup an inverse held, read back after a
+	// rebase made the old refs stale, or markup the file saved lacks), so document(name) resolves such a src like a
+	// part's. rebase() keeps it.
 	adopt(name: string, document: XmlDocument): void {
 		this.documents.set(partKey(name), document)
 	}
@@ -491,7 +493,7 @@ export class PptxParts {
 	}
 
 	// Slide, notes, listed layout and master nodes whose part the index does not know and `opc` has (new in a save: a
-	// design's master among them).
+	// design's master and the notes master of the first notes among them).
 	private unindexed(opc: OpcPackage): SlideNode[] {
 		const out: SlideNode[] = []
 
@@ -500,7 +502,8 @@ export class PptxParts {
 				node.kind === "slide" ||
 				node.kind === "notes" ||
 				(node.kind === "layout" && this.deck.layouts.includes(node.ref)) ||
-				(node.kind === "master" && this.deck.masters.includes(node.ref))
+				(node.kind === "master" && this.deck.masters.includes(node.ref)) ||
+				(node.kind === "notesMaster" && this.deck.notesMaster === node.ref)
 
 			if (kind && !this.byPart.has(partKey(node.part)) && opc.has(node.part)) out.push(node)
 		}
@@ -544,7 +547,7 @@ export class PptxParts {
 			}))
 
 		// Refs into the markup an added part was written from (its source slide's, or held markup) move into the part,
-		// while the documents they index are still held.
+		// while the documents they index are still held. Those already stale stay so.
 		for (const part of added) {
 			const node = this.deck.nodes.get(part.ref)
 			const own = node?.src?.format === "pptx" ? node.src.part : undefined
@@ -554,22 +557,27 @@ export class PptxParts {
 			const to = part.document
 			const from = (src: SourceRef): XmlDocument | undefined =>
 				(src.epoch === epoch ? fresh.get(partKey(src.part)) : undefined) ?? this.documents.get(partKey(src.part))
-			// By document: a shape the save took off the part this one was copied from still names that part's document
-			// before the save, where the same index is another element.
-			const memos = new Map<XmlDocument | undefined, Map<number, number | undefined>>()
+			// By epoch, then node: the two epochs' documents differ.
+			const memo = new Map<number, Map<number, number | undefined>>()
 
 			visitSources(node, src => {
 				if (src.format !== "pptx" || partKey(src.part) !== partKey(own)) return src
+				if (src.epoch < epoch - 1 && !isRawPart(src.part)) return src
 
-				const document = from(src)
-				const memo = memos.get(document) ?? new Map<number, number | undefined>()
+				let nodes = memo.get(src.epoch)
 
-				memos.set(document, memo)
+				if (nodes === undefined) {
+					nodes = new Map()
+					memo.set(src.epoch, nodes)
+				}
 
-				if (!memo.has(src.node))
-					memo.set(src.node, document === undefined ? undefined : resolvePath(to, structuralPath(document, src.node)))
+				if (!nodes.has(src.node)) {
+					const document = from(src)
 
-				const mapped = memo.get(src.node)
+					nodes.set(src.node, document === undefined ? undefined : resolvePath(to, structuralPath(document, src.node)))
+				}
+
+				const mapped = nodes.get(src.node)
 
 				return mapped === undefined ? src : { format: "pptx", part: part.part, node: mapped, epoch }
 			})
@@ -589,7 +597,11 @@ export class PptxParts {
 
 		for (const [key, listed] of this.byPart) {
 			if (
-				(listed.kind !== "slide" && listed.kind !== "notes" && listed.kind !== "layout" && listed.kind !== "master") ||
+				(listed.kind !== "slide" &&
+					listed.kind !== "notes" &&
+					listed.kind !== "layout" &&
+					listed.kind !== "master" &&
+					listed.kind !== "notesMaster") ||
 				opc.has(listed.part)
 			)
 				continue
@@ -780,6 +792,12 @@ export class PptxParts {
 		})
 	}
 
+	// A node the session holds bound to a part the package has for it and no other node.
+	bind(ref: SlideRef, kind: "layout" | "master", part: string): void {
+		this.byPart.set(partKey(part), { ref, kind, part })
+		this.slideParts.set(ref, part)
+	}
+
 	private list(kind: SlideKind, part: string, id?: number): SlideRef {
 		const key = partKey(part)
 		const held = this.byPart.get(key)
@@ -832,7 +850,7 @@ export class PptxParts {
 				part,
 				document,
 				relationships,
-				epoch: this.epoch,
+				epoch,
 				tally: this.tally,
 				media: {
 					contentType: name => this.contentTypes.typeOf(name.slice(1)),
@@ -854,7 +872,6 @@ export class PptxParts {
 
 		if (read.malformed) addGate(this.deck.gate, "malformed")
 
-		this.reassignedIds += read.reassignedIds
 		const unlinked: ShapeNode[] = []
 
 		try {
@@ -874,7 +891,8 @@ export class PptxParts {
 			return await this.parse(ref, kind, part, slicing)
 		}
 
-		this.pairDrawings(unlinked, relationships)
+		this.reassignedIds += read.reassignedIds
+		this.pairDrawings(read.node, unlinked, relationships)
 		this.deck.nodes.set(ref, read.node)
 
 		if (read.notesPart !== undefined && this.opc.has(read.notesPart)) {
@@ -955,15 +973,21 @@ export class PptxParts {
 
 	// Diagrams whose data part names no drawing (writers that leave dsp:dataModelExt out): when the slide has exactly
 	// as many drawing relationships left as such diagrams, they pair in document order, as PowerPoint writes them.
-	private pairDrawings(unlinked: readonly ShapeNode[], relationships: Relationships): void {
+	private pairDrawings(read: SlideNode, unlinked: readonly ShapeNode[], relationships: Relationships): void {
 		if (unlinked.length === 0) return
 
 		const used = new Set<string>()
-
-		for (const node of this.deck.nodes.values()) {
-			for (const shape of node.shapes)
+		const use = (shapes: readonly ShapeNode[]): void => {
+			for (const shape of shapes) {
 				if (shape.frame?.kind === "smartart" && shape.frame.drawing !== undefined) used.add(partKey(shape.frame.drawing))
+				if (shape.children !== undefined) use(shape.children)
+			}
 		}
+
+		for (const node of this.deck.nodes.values()) use(node.shapes)
+
+		// The slide being read is not among the deck's yet.
+		use(read.shapes)
 
 		const drawings = relatedParts(relationships, "diagramDrawing").filter(part => !used.has(partKey(part)) && this.opc.has(part))
 

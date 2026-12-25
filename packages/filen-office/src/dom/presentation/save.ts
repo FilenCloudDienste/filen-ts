@@ -23,6 +23,7 @@ import {
 	type SourceRef
 } from "../../core/presentation/model"
 import { resolvePath, structuralPath, visitSources } from "../../core/pptx/sourcePath"
+import { isRawPart } from "../../core/presentation/edit/ops"
 import type { OdpSaveSource } from "../../core/odp/write/splice"
 import { IN_MEMORY_LIMIT } from "../../core/pptx/write/save"
 import { sealInto } from "../../core/pptx/write/seal"
@@ -35,7 +36,6 @@ import { commitInsertedWrites, insertedWrites, type InsertedWrites } from "./med
 import { authoredEntries, commitAuthoredEntries, prunePlan } from "./prune"
 import { noteSnapshotFrames } from "../../core/presentation/edit/apply/smartart"
 import type { DeckHistory } from "../../core/presentation/edit/history"
-import { isRawPart } from "../../core/presentation/edit/ops"
 import { holdDeckParts, releasedDeckParts } from "../../core/pptx/write/parts"
 import {
 	clearTimer,
@@ -1307,17 +1307,40 @@ function closeUnused(session: EngineSession, options: { readonly port: PortLike;
 	else source.close()
 }
 
+// The element of the document written each element of the one it was written from is (sourcePath.ts), as they are asked
+// for: by the document written, by the element's number.
+export type MovedNodes = Map<XmlDocument, Map<number, number | undefined>>
+
+export function movedNode(
+	resolved: MovedNodes,
+	{ from, to }: { readonly from: XmlDocument; readonly to: XmlDocument },
+	node: number
+): number | undefined {
+	let nodes = resolved.get(to)
+
+	if (nodes === undefined) {
+		nodes = new Map()
+		resolved.set(to, nodes)
+	}
+
+	if (!nodes.has(node)) nodes.set(node, resolvePath(to, structuralPath(from, node)))
+
+	return nodes.get(node)
+}
+
 // Every pptx SourceRef of the model moves to `epoch`; refs into a part the save rewrote are rebound into its new
 // document by structure (a shape by its cNvPr id, every other element by its name and position among same-named
-// siblings), and stay on their old epoch (refused as stale where read) when the new document has no such element. A ref
-// already stale stays so: its node is one of an older document. `rewritten` is keyed by partKey.
+// siblings), and stay on their old epoch (refused as stale where read) when the new document has no such element. So
+// do refs already stale: their node index is of an older document. Refs into markup the session holds ("raw:N") are
+// not of any epoch and follow.
+// `rewritten` is keyed by partKey. `resolved`: elements found already (movedNode), kept for the caller.
 export function rebindSources(
 	deck: Deck,
 	epoch: number,
 	rewritten: ReadonlyMap<string, { readonly from: XmlDocument; readonly to: XmlDocument }>,
-	gone: ReadonlySet<string> = new Set()
+	gone: ReadonlySet<string> = new Set(),
+	resolved: MovedNodes = new Map()
 ): void {
-	const memo = new Map<string, Map<number, number | undefined>>()
 	const remap = (src: SourceRef): SourceRef => {
 		if (src.format !== "pptx" || (src.epoch !== epoch - 1 && !isRawPart(src.part))) return src
 
@@ -1326,19 +1349,7 @@ export function rebindSources(
 		// A part the file written does not have: its sources stay stale (they name nothing of that file).
 		if (documents === undefined) return gone.has(partKey(src.part)) ? src : { ...src, epoch }
 
-		let nodes = memo.get(src.part)
-
-		if (nodes === undefined) {
-			nodes = new Map()
-			memo.set(src.part, nodes)
-		}
-
-		let node = nodes.get(src.node)
-
-		if (!nodes.has(src.node)) {
-			node = resolvePath(documents.to, structuralPath(documents.from, src.node))
-			nodes.set(src.node, node)
-		}
+		const node = movedNode(resolved, documents, src.node)
 
 		return node === undefined ? src : { ...src, node, epoch }
 	}

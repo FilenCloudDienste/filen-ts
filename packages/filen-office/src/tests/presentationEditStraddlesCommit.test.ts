@@ -2,6 +2,7 @@ import { MessageChannel } from "node:worker_threads"
 import { describe, expect, it } from "vitest"
 import type { CommandResult } from "../dom/presentation/protocol"
 import type { ShapeNode, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
+import { restoredParts, type DeckOp } from "../core/presentation/edit/ops"
 import { sessionEdits } from "../dom/presentation/engine/edit"
 import { review } from "../dom/presentation/engine/review"
 import { SAVE_DEPENDENCIES } from "../dom/presentation/engine/save"
@@ -9,11 +10,15 @@ import { commitSavedSession, saveSession } from "../dom/presentation/save"
 import { savePortAnnounced, type SavePortEnd } from "@filen/shared/savePort"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp, xfrm } from "./pptxFixtures"
+import { pptxParts } from "../dom/presentation/engine/open/pptx"
+import type { PptxParts } from "../core/pptx/package"
+import { decodeUtf8, type XmlDocument } from "../core/xml/index"
 import { editDeckOptions } from "./presentationEditFixtures"
+import { entries, objects } from "./presentationPartFixtures"
 
 // An op whose turn began before a save's upload landed and whose reads of the file wait on the save's hold: they resume
 // after the commit against the file the save made, where the parts the save rewrote are not the ones read before.
-// Refused, that attempt changed nothing; the op runs once more against the file as it is now, and stays.
+// Everything the op needs is read again from the file as it is now, then it applies.
 
 type Drive = Awaited<ReturnType<typeof driveSession>>
 
@@ -105,6 +110,41 @@ describe("an op read across a save's commit", () => {
 			expect((await driveSession(next.bytes as Uint8Array, "pptx")).session.deck.slides.length).toBe(2)
 			expect((await d.save()).result.kind).toBe("unchanged")
 		})
+})
+
+describe("a new copy of a slide deleted as the save that writes it lands", () => {
+	it("pptx: the delete holds the parts the file has for it, not the original's", async () => {
+		const d = await driveSession(objects(), "pptx")
+		const first = d.session.deck.slides[0] as SlideRef
+
+		await review(d.context, first)
+		expect(await d.command({ family: "slide", kind: "duplicate", slide: first })).toMatchObject({ ok: true })
+
+		const copy = d.session.deck.slides[1] as SlideRef
+		const release = d.drive.hold()
+		const landed = d.begin().then(async begun => {
+			await begun.commit()
+
+			return begun
+		})
+
+		while (d.drive.received === 0) await new Promise(resolve => setTimeout(resolve, 1))
+
+		// The delete's reads wait for the commit.
+		setTimeout(release, 50)
+		expect(await d.command({ family: "slide", kind: "delete", slides: [copy] })).toMatchObject({ ok: true })
+
+		const files = await entries((await landed).bytes as Uint8Array)
+		const held = (sessionEdits(d.session).history.peekUndo()?.inverse.ops ?? []).flatMap(restoredParts)
+		const own = [...files].filter(
+			([name]) =>
+				/^ppt\/(?:charts|diagrams)\/[^/]+$/u.test(name) &&
+				decodeUtf8(files.get("ppt/slides/_rels/slide3.xml.rels") ?? new Uint8Array(0)).includes(name.slice("ppt/".length))
+		)
+
+		expect(own.length).toBe(6)
+		for (const [name, bytes] of own) expect(held.find(part => part.name === `/${name}`)?.bytes, name).toEqual(bytes)
+	})
 })
 
 // A slide deleted while a save writes (the file it makes still has it), then restored by an undo after the commit:
@@ -347,5 +387,153 @@ describe("a slide restored while the save that writes its delete is in flight", 
 
 		await review(back.context, back.session.deck.slides[0] as SlideRef)
 		expect((back.session.deck.nodes.get(back.session.deck.slides[0] as SlideRef) as SlideNode).shapes).toHaveLength(shapes)
+	})
+})
+
+// A slide opened while a save lands: what its read awaited (the parts its frames link) resumes on the file the save made,
+// so its sources are that file's, not of the one it began on.
+describe("a shape whose edit is undone while the save of it uploads", () => {
+	it("pptx: takes line and effect edits again after further saves", async () => {
+		const line: DeckOp = {
+			family: "shape",
+			kind: "patchLine",
+			target: { slide: 0 as SlideRef, id: 2 },
+			line: { w: 25_400, fill: { kind: "solid", color: { kind: "srgb", rgb: "FF0000" } } }
+		}
+		const shadow: DeckOp = {
+			family: "shape",
+			kind: "patchEffects",
+			target: { slide: 0 as SlideRef, id: 2 },
+			kinds: ["outerShdw"],
+			effects: [{ kind: "outerShdw", blurRad: 0, dist: 36_000, dir: 2_700_000, color: { kind: "srgb", rgb: "000000" } }]
+		}
+
+		for (const op of [line, shadow]) {
+			const d = await driveSession(
+				buildPptx({
+					slides: [{ shapes: sp(2, "TextBox 1", undefined, xfrm(100_000, 100_000, 3_000_000, 500_000), body(para("Text"))) }]
+				}),
+				"pptx"
+			)
+			const slide = d.session.deck.slides[0] as SlideRef
+
+			await review(d.context, slide)
+			expect(await d.command({ ...op, target: { slide, id: 2 } })).toMatchObject({ ok: true })
+
+			const release = d.drive.hold()
+			const saving = d.begin()
+
+			while (d.drive.received === 0) await new Promise(resolve => setTimeout(resolve, 1))
+
+			expect(await d.undo()).toMatchObject({ ok: true })
+			release()
+			await (await saving).commit()
+
+			expect((await d.save()).result.kind).toBe("written")
+			expect(await d.redo()).toMatchObject({ ok: true })
+			expect((await d.save()).result.kind).toBe("written")
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(await d.redo(), op.kind).toMatchObject({ ok: true })
+			expect(await d.undo()).toMatchObject({ ok: true })
+			expect(await d.command({ ...op, target: { slide, id: 2 } })).toMatchObject({ ok: true })
+			expect((await d.save()).result.kind).toBe("unchanged")
+		}
+	})
+})
+
+describe("a slide read across a save's commit", () => {
+	it("pptx: its sources are the saved file's, and an edit of it is written", async () => {
+		const chart = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+		const d = await driveSession(
+			buildPptx({
+				slides: [
+					{ shapes: sp(2, "TextBox 1", undefined, xfrm(100_000, 100_000, 3_000_000, 500_000), body(para("First"))) },
+					{
+						shapes:
+							sp(2, "TextBox 1", undefined, xfrm(100_000, 100_000, 3_000_000, 500_000), body(para("Second"))) +
+							`<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="3" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></p:xfrm><a:graphic><a:graphicData uri="${chart}"><c:chart xmlns:c="${chart}" r:id="rId5"/></a:graphicData></a:graphic></p:graphicFrame>`,
+						rels: [["rId5", "chart", "../charts/chart1.xml"]]
+					}
+				],
+				parts: {
+					"ppt/charts/chart1.xml": {
+						data: `<c:chartSpace xmlns:c="${chart}"><c:chart><c:plotArea/></c:chart></c:chartSpace>`,
+						type: "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+					}
+				}
+			}),
+			"pptx"
+		)
+		const [first, second] = d.session.deck.slides as [SlideRef, SlideRef]
+		const parts = pptxParts(d.session.deck) as PptxParts
+
+		await nudge(d, first)
+
+		const opc = parts.opc
+		const relationships = opc.relationships.bind(opc)
+		const asked = Promise.withResolvers<void>()
+		const landed = Promise.withResolvers<void>()
+
+		// The slide's own read of its chart's relationships, held until the save landed.
+		opc.relationships = async name => {
+			if (name === "ppt/charts/chart1.xml") {
+				opc.relationships = relationships
+				asked.resolve()
+				await landed.promise
+			}
+
+			return relationships(name)
+		}
+
+		const reading = parts.slide(second)
+
+		await asked.promise
+		await d.save()
+		landed.resolve()
+
+		const node = await reading
+
+		expect(parts.epoch).toBe(1)
+		expect(node.src?.epoch).toBe(1)
+		expect(node.shapes.map(shape => shape.src?.epoch)).toEqual([1, 1])
+
+		await nudge(d, second)
+		expect((await d.save()).result.kind).toBe("written")
+	})
+
+	it("pptx: a commit that replaces the slide's own part while its relationships are read", async () => {
+		const box = (id: number): string =>
+			sp(id, `Box ${String(id)}`, undefined, xfrm(100_000, id * 500_000, 3_000_000, 400_000), body(para(String(id))))
+		const opened = async (shapes: string) => {
+			const { session } = await driveSession(buildPptx({ slides: [{ shapes: box(2) }, { shapes }] }), "pptx")
+
+			return { deck: session.deck, parts: pptxParts(session.deck) as PptxParts }
+		}
+		const name = "/ppt/slides/slide2.xml"
+		const { deck, parts } = await opened(box(2) + box(3))
+		const saved = (await opened(box(3))).parts.opc
+		const opc = parts.opc
+		const relationships = opc.relationships.bind(opc)
+		const asked = Promise.withResolvers<void>()
+		const landed = Promise.withResolvers<void>()
+
+		opc.relationships = async part => {
+			asked.resolve()
+			await landed.promise
+
+			return relationships(part)
+		}
+
+		const reading = parts.slide(deck.slides[1] as SlideRef)
+
+		await asked.promise
+		parts.rebase(saved, await saved.contentTypes(), 1, new Map([[name, await saved.xml(name.slice(1))]]))
+		landed.resolve()
+
+		const node = await reading
+		const document = parts.document(name) as XmlDocument
+
+		expect(node.shapes.map(shape => [shape.id, shape.src?.epoch])).toEqual([[3, 1]])
+		expect(decodeUtf8(document.raw(node.shapes[0]?.src?.node ?? 0))).toContain('<p:cNvPr id="3"')
 	})
 })
