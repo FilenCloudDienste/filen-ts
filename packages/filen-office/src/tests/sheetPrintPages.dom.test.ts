@@ -12,6 +12,7 @@ import { KEPT, SOLD, barChart, chartFixture } from "./sheetChartFixtures"
 import { DRAWINGS, PICTURE, PNG, TEXT_BOX, bitmapEmf, withMedia, wsDr } from "./sheetDrawingsFixtures"
 import { NOTES, VML_HEAD } from "./sheetNotesFixtures"
 import { buildFixture, openFixture } from "./sheetSessionFixtures"
+import { pivotBook } from "./sheetSlicerFixtures"
 import { TYPES, relationship } from "./xlsxRefsFixtures"
 
 // Text measures 6 points per character, whatever the font.
@@ -287,6 +288,81 @@ const ERRORS = buildFixture({
 	styles: STYLED
 })
 
+describe("merged blocks and running text across pages", () => {
+	it("draws a block's fill and text on every page it reaches, wherever its first cell is", async () => {
+		const bytes = buildFixture({
+			sheets: [
+				{
+					name: "S",
+					body: '<sheetData><row r="10"><c r="A10" s="1" t="inlineStr"><is><t>Category</t></is></c></row><row r="100"><c r="B100"><v>1</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A10:A100"/></mergeCells>'
+				}
+			],
+			styles: STYLED
+		})
+		const printedPages = await pages(bytes, {})
+
+		expect(printedPages).toHaveLength(3)
+
+		for (const page of printedPages) {
+			expect(page).toContain('fill="#00ff00"')
+			expect(page).toContain(">Category</text>")
+		}
+	})
+
+	it("draws text running on from the last column of the tile before the page", async () => {
+		const bytes = buildFixture({
+			sheets: [
+				{
+					name: "S",
+					body: '<sheetData><row r="1"><c r="AF1" t="inlineStr"><is><t>a long text running on across the break</t></is></c><c r="AN1"><v>1</v></c></row></sheetData>'
+				}
+			]
+		})
+		const shown = (await pages(bytes, { colBreaks: [32] })).filter(page =>
+			page.includes(">a long text running on across the break</text>")
+		)
+
+		expect(shown).toHaveLength(2)
+	})
+
+	it("prints a filtered sheet from the tiles of its shown rows alone", async () => {
+		const count = 6_000
+		const shown = [1, 2_500, count]
+		let body = ""
+
+		for (let row = 1; row <= count; row++)
+			body += `<row r="${String(row)}"${shown.includes(row) ? "" : ' hidden="1"'}><c r="A${String(row)}"><v>${String(row)}</v></c></row>`
+
+		const { session, info } = await openFixture(buildFixture({ sheets: [{ name: "S", body: `<sheetData>${body}</sheetData>` }] }))
+		const asked: number[] = []
+		const source = new Proxy(session, {
+			get: (target, property) => {
+				const value: unknown = Reflect.get(target, property)
+
+				if (property === "tiles")
+					return (sheet: number, coordinates: Uint32Array) => {
+						for (let k = 0; k < coordinates.length; k += 2) asked.push(coordinates[k] ?? 0)
+
+						return target.tiles(sheet, coordinates)
+					}
+
+				return typeof value === "function" ? value.bind(target) : value
+			}
+		})
+		const model = new SheetGridModel({ source, edit: session, info })
+		const used = { startRow: 0, startCol: 0, endRow: count - 1, endCol: 0 }
+		const job = await layOutPrint(model, [{ sheet: 0, name: "S", setup: DEFAULT_PAGE_SETUP, ranges: [used], used }], MEASURE)
+
+		expect(pageCount(job)).toBe(1)
+
+		const page = (await renderPrintPage({ job, values: VALUES, id: "f" }, 0)) ?? ""
+
+		for (const row of shown) expect(page).toContain(`>${String(row)}</text>`)
+		expect(asked).toEqual([0, 39, 93])
+		job.dispose()
+	})
+})
+
 describe("what a sheet's print settings change on paper", () => {
 	it("prints error values as shown, blank, as dashes or as #N/A", async () => {
 		expect((await pages(ERRORS, {}))[0]).toContain(">#DIV/0!</text>")
@@ -532,6 +608,70 @@ describe("what a sheet's print settings change on paper", () => {
 		expect(job.failed.size).toBe(0)
 	})
 
+	it("prints a sheet of objects alone, and no page of an empty one", async () => {
+		const alone = (body: string): Uint8Array =>
+			withMedia(buildFixture({ ...DRAWINGS, sheets: [{ ...(DRAWINGS.sheets[0] as (typeof DRAWINGS.sheets)[0]), body }] }), {
+				"xl/media/image1.png": PNG
+			})
+		const printedPages = await pages(alone('<sheetData/><drawing r:id="rId1"/>'), {})
+
+		expect(printedPages.length).toBeGreaterThan(0)
+		expect(printedPages.join("")).toContain("<image")
+		expect(await pages(alone('<sheetData/><drawing r:id="rId1"/>'), { draft: true })).toEqual([])
+		expect(await pages(buildFixture({ sheets: [{ name: "S", body: "<sheetData/>" }] }), {})).toEqual([])
+	})
+
+	it("prints as many rows as an object of its own size covers at the heights the file stores", async () => {
+		// 756 px of a picture over rows the grid shows higher (13.2 pt: 17.6 px as 18) or lower than they print.
+		for (const height of [13.2, 15.6, 14.4, 15]) {
+			const picture =
+				"<xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>" +
+				`<xdr:ext cx="952500" cy="${String(756 * 9525)}"/><xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="Box"/><xdr:cNvSpPr/></xdr:nvSpPr>` +
+				'<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>'
+			const model = await openModel(
+				buildFixture({
+					sheets: [
+						{
+							name: "S",
+							body: `<sheetFormatPr defaultRowHeight="${String(height)}"/><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rId1"/>`,
+							rels: relationship("rId1", "drawing", "../drawings/drawing1.xml")
+						}
+					],
+					parts: { "xl/drawings/drawing1.xml": { text: wsDr(picture), type: TYPES.drawing } }
+				})
+			)
+			const used = { startRow: 0, startCol: 0, endRow: 0, endCol: 0 }
+			const job = await layOutPrint(model, [{ sheet: 0, name: "S", setup: DEFAULT_PAGE_SETUP, ranges: [used], used }], MEASURE)
+			const sheet = job.sheets[0]
+			const last = sheet?.pagination.pages.at(-1)?.rows.last ?? 0
+			const bottom = (sheet?.rows.offset(1) ?? 0) + 756
+
+			expect(sheet?.objects).toHaveLength(1)
+			expect(sheet?.rows.offset(last + 1)).toBeGreaterThanOrEqual(bottom)
+			expect(sheet?.rows.offset(last)).toBeLessThan(bottom)
+			job.dispose()
+		}
+	})
+
+	it("prints a timeline's quarters and months in the words it is given", async () => {
+		const labels: PrintLabels = {
+			cell: "{cell}",
+			note: "{note}",
+			chart: "",
+			picture: "",
+			chartSheet: "{name}",
+			quarter: "T{quarter}",
+			language: "fr"
+		}
+		const quarters = (await pages(pivotBook(1), { fitToPage: true, fitToWidth: 1, fitToHeight: 1 }, labels)).join("")
+		const months = (await pages(pivotBook(2), { fitToPage: true, fitToWidth: 1, fitToHeight: 1 }, labels)).join("")
+
+		expect(quarters).toContain(">T1</text>")
+		expect(quarters).not.toContain(">Q1</text>")
+		expect(months).toContain(">janv.</text>")
+		expect((await pages(pivotBook(1), { fitToPage: true, fitToWidth: 1, fitToHeight: 1 })).join("")).toContain(">Q1</text>")
+	})
+
 	it("prints a chart drawn from its cells at its frame's size", async () => {
 		const page = (await pages(buildFixture(chartFixture(barChart([SOLD, KEPT], { title: "Fruit sold" }))), {}))[0] ?? ""
 
@@ -674,6 +814,19 @@ describe("a page with many cells", () => {
 		// Each block's anchor (A2, A32, ...) drawn once, its covered cells' values not at all.
 		for (let k = 0; k < 30; k++) expect(page.split(`>${String((k * 30 + 2) * 1000)}</text>`)).toHaveLength(2)
 		expect(page).not.toContain(`>${String(3 * 1000)}</text>`)
+		job.dispose()
+	}, 120_000)
+
+	it("draws a block whose first cell is above the page in the slice it shows in, once", async () => {
+		const model = await openModel(dense(1_200, 120, '<mergeCells count="1"><mergeCell ref="A5:B300"/></mergeCells>'))
+		const range = { startRow: 200, startCol: 0, endRow: 1_199, endCol: 119 }
+		const job = await layOutPrint(model, [{ sheet: 0, name: "Data", setup: BIG, ranges: [range], used: range }], MEASURE)
+
+		expect(pageCount(job)).toBe(1)
+
+		const page = (await renderPrintPage({ job, values: VALUES, id: "above" }, 0)) ?? ""
+
+		expect(page.split(">5000</text>")).toHaveLength(2)
 		job.dispose()
 	}, 120_000)
 

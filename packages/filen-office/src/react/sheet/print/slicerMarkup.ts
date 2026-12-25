@@ -1,30 +1,63 @@
 import type { SheetSlicer, SheetTimeline } from "../../../core/xlsx/slicers/feature"
 import { TIMELINE_PERIOD_WIDTH, periodLabel, periodSelected, timelinePeriods, type TimelineText } from "../../../core/xlsx/slicers/periods"
+import { labelText, type PrintLabels } from "./printLayout"
 import { escapeSvgText } from "./svgCanvas"
 
-// A slicer and a timeline as a printed page draws them (SVG at their box's size, px at 100 %): what the view shows,
-// without its buttons. A slicer's caption and its items in its columns, selected ones filled; a timeline's caption,
-// its selection's periods marked on its scale.
+// A slicer and a timeline as a printed page draws them (at their box's size, px at 100 %): what the view shows, without
+// its buttons. A slicer's caption and its items in its columns, selected ones filled; a timeline's caption, its
+// selection's periods marked on its scale. Laid out as plain marks, which the SVG print writes as markup
+// (controlMarkup) and the PDF export draws.
 
-const FONT = "11pt Calibri, Carlito, sans-serif"
+type Measure = (font: string, text: string) => number
+
+export type ControlMark =
+	| {
+			readonly kind: "rect"
+			readonly x: number
+			readonly y: number
+			readonly width: number
+			readonly height: number
+			readonly radius: number
+			// 0xRRGGBB; the stroke is 1 px wide.
+			readonly fill: number
+			readonly stroke: number | null
+	  }
+	| {
+			readonly kind: "text"
+			readonly text: string
+			// On the baseline: the text's start, or its middle.
+			readonly x: number
+			readonly y: number
+			readonly anchor: "start" | "middle"
+			readonly bold: boolean
+			readonly color: number
+			// Of the font's size.
+			readonly scale: number
+	  }
+
+export const CONTROL_FONT = "11pt Calibri, Carlito, sans-serif"
+export const CONTROL_CAPTION_FONT = `bold ${CONTROL_FONT}`
+const FONT_POINTS = 11
 const PAD = 7
 const HEADER = 24
+const WHITE = 0xffffff
+const BLACK = 0x000000
 
 function hex(color: number): string {
 	return `#${color.toString(16).padStart(6, "0")}`
 }
 
 // The colour a quarter of the way from white (a light style's selected item).
-function tint(color: number): string {
+function tint(color: number): number {
 	const channel = (shift: number): number => Math.round(255 + (((color >> shift) & 0xff) - 255) * 0.25)
 
-	return hex((channel(16) << 16) | (channel(8) << 8) | channel(0))
+	return (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 // The text cut to fit `width` (with an ellipsis): the longest prefix that fits, found by halving (a file's label can
 // be any length).
-function fitted(text: string, width: number, measure: (font: string, text: string) => number): string {
-	if (measure(FONT, text) <= width) return text
+function fitted(text: string, width: number, measure: Measure, font: string = CONTROL_FONT): string {
+	if (measure(font, text) <= width) return text
 
 	// The first n code units, one fewer when the nth is a high surrogate (never half a pair).
 	const head = (n: number): string => {
@@ -38,7 +71,7 @@ function fitted(text: string, width: number, measure: (font: string, text: strin
 	while (low < high) {
 		const mid = Math.ceil((low + high) / 2)
 
-		if (measure(FONT, `${head(mid)}…`) <= width) low = mid
+		if (measure(font, `${head(mid)}…`) <= width) low = mid
 		else high = mid - 1
 	}
 
@@ -47,34 +80,45 @@ function fitted(text: string, width: number, measure: (font: string, text: strin
 	return kept === "" ? "" : `${kept}…`
 }
 
-function textAt(x: number, y: number, text: string, fill: string, extra = ""): string {
-	return `<text x="${String(x)}" y="${String(y)}" fill="${fill}"${extra}>${escapeSvgText(text)}</text>`
+function textMark(x: number, y: number, text: string, color: number, look: Partial<ControlMark & { kind: "text" }> = {}): ControlMark {
+	return { kind: "text", text, x, y, anchor: "start", bold: false, color, scale: 1, ...look }
 }
 
-function frame(
-	width: number,
-	height: number,
-	caption: string,
-	color: number,
-	dark: boolean,
-	measure: (font: string, text: string) => number
-): string {
-	const header = dark ? `<rect x="0" y="0" width="${String(width)}" height="${String(HEADER)}" fill="${hex(color)}"/>` : ""
+// `caption`: null without a header.
+function frame(width: number, height: number, caption: string | null, color: number, dark: boolean, measure: Measure): ControlMark[] {
+	const out: ControlMark[] = [
+		{
+			kind: "rect",
+			x: 0.5,
+			y: 0.5,
+			width: Math.max(0, width - 1),
+			height: Math.max(0, height - 1),
+			radius: 0,
+			fill: WHITE,
+			stroke: 0xc8c8c8
+		}
+	]
 
-	return (
-		`<rect x="0.5" y="0.5" width="${String(Math.max(0, width - 1))}" height="${String(Math.max(0, height - 1))}" fill="#ffffff" stroke="#c8c8c8"/>` +
-		header +
-		textAt(PAD, 17, fitted(caption, width - 2 * PAD, measure), dark ? "#ffffff" : "#000000", ' font-weight="bold"')
+	if (caption === null) return out
+	if (dark) out.push({ kind: "rect", x: 0, y: 0, width, height: HEADER, radius: 0, fill: color, stroke: null })
+
+	out.push(
+		textMark(PAD, 17, fitted(caption, width - 2 * PAD, measure, CONTROL_CAPTION_FONT), dark ? WHITE : BLACK, {
+			bold: true
+		})
 	)
+
+	return out
 }
 
-export function slicerMarkup(slicer: SheetSlicer, width: number, height: number, measure: (font: string, text: string) => number): string {
+export function slicerMarks(slicer: SheetSlicer, width: number, height: number, measure: Measure): ControlMark[] {
 	const columns = Math.max(1, slicer.columns)
 	const gap = 4
 	const button = Math.max(12, slicer.buttonHeight / 9525)
 	const cell = (width - 2 * PAD - (columns - 1) * gap) / columns
-	const color = hex(slicer.look.color)
-	let out = frame(width, height, slicer.showCaption ? slicer.caption : "", slicer.look.color, slicer.look.dark, measure)
+	const { color, dark } = slicer.look
+	// Without its caption a slicer keeps its header, as the view does.
+	const out = frame(width, height, slicer.showCaption ? slicer.caption : "", color, dark, measure)
 
 	for (const [k, item] of slicer.items.entries()) {
 		const x = PAD + (k % columns) * (cell + gap)
@@ -82,48 +126,126 @@ export function slicerMarkup(slicer: SheetSlicer, width: number, height: number,
 
 		if (y + button > height - 2) break
 
-		const fill = item.selected ? (slicer.look.dark ? color : tint(slicer.look.color)) : "#ffffff"
-		const ink = !item.data ? "#a6a6a6" : item.selected && slicer.look.dark ? "#ffffff" : "#000000"
-
-		out +=
-			`<rect x="${String(x)}" y="${String(y)}" width="${String(cell)}" height="${String(button)}" rx="2" fill="${fill}" stroke="${item.selected ? color : "#d9d9d9"}"/>` +
-			textAt(x + cell / 2, y + button / 2 + 5, fitted(item.label, cell - 8, measure), ink, ' text-anchor="middle"')
+		out.push(
+			{
+				kind: "rect",
+				x,
+				y,
+				width: cell,
+				height: button,
+				radius: 2,
+				fill: item.selected ? (dark ? color : tint(color)) : WHITE,
+				stroke: item.selected ? color : 0xd9d9d9
+			},
+			textMark(
+				x + cell / 2,
+				y + button / 2 + 5,
+				fitted(item.label, cell - 8, measure),
+				!item.data ? 0xa6a6a6 : item.selected && dark ? WHITE : BLACK,
+				{ anchor: "middle" }
+			)
+		)
 	}
 
-	return `<g style="font:${FONT}">${out}</g>`
+	return out
 }
 
-export function timelineMarkup(
+// The month and quarter names a print's timelines show, built once per print (its sheets share their labels).
+const timelineTexts = new WeakMap<PrintLabels, TimelineText>()
+
+function timelineText(labels: PrintLabels): TimelineText {
+	let text = timelineTexts.get(labels)
+
+	if (text === undefined) {
+		const months = new Intl.DateTimeFormat(labels.language, { month: "short", timeZone: "UTC" })
+
+		text = {
+			month: month => months.format(Date.UTC(2000, month, 1)),
+			quarter: quarter => labelText(labels.quarter ?? "Q{quarter}", "quarter", String(quarter + 1))
+		}
+		timelineTexts.set(labels, text)
+	}
+
+	return text
+}
+
+export function timelineMarks(
 	timeline: SheetTimeline,
 	width: number,
 	height: number,
-	text: TimelineText,
-	measure: (font: string, text: string) => number
-): string {
-	let out = frame(width, height, timeline.showHeader ? timeline.caption : "", timeline.look.color, timeline.look.dark, measure)
-	const bounds = timeline.bounds
+	labels: PrintLabels,
+	measure: Measure
+): ControlMark[] {
+	const { bounds, level, selection } = timeline
+	const { color, dark } = timeline.look
+	// The view heads a timeline without dates whatever its options say.
+	const header = timeline.showHeader || bounds === null
+	const out = frame(width, height, header ? timeline.caption : null, color, dark, measure)
 
-	if (bounds !== null) {
-		const periods = timelinePeriods(bounds, timeline.level, timeline.date1904)
-		const cell = TIMELINE_PERIOD_WIDTH[timeline.level]
-		// The selection's first period at the start, else the first.
-		const first = Math.max(
-			0,
-			periods.findIndex(period => periodSelected(period, timeline.selection))
+	if (bounds === null) return out
+
+	const text = timelineText(labels)
+	const periods = timelinePeriods(bounds, level, timeline.date1904)
+	const cell = TIMELINE_PERIOD_WIDTH[level]
+	// The selection's first period at the start, else the first.
+	const first = Math.max(
+		0,
+		periods.findIndex(period => periodSelected(period, selection))
+	)
+	const top = (header ? HEADER : 0) + 22
+
+	for (let k = first; k < periods.length; k++) {
+		const period = periods[k]
+		const x = PAD + (k - first) * cell
+
+		if (period === undefined || x + cell > width - PAD) break
+
+		const label = periodLabel(period, level, text)
+
+		out.push(
+			// Drawn smaller where it does not fit its cell: cut, a label may lose the number it ends in.
+			textMark(x + cell / 2, top, label, 0x595959, {
+				anchor: "middle",
+				scale: Math.min(1, (cell - 2) / Math.max(1, measure(CONTROL_FONT, label)))
+			}),
+			{
+				kind: "rect",
+				x: x + 1,
+				y: top + 6,
+				width: cell - 2,
+				height: 14,
+				radius: 0,
+				fill: periodSelected(period, selection) ? color : 0xd9d9d9,
+				stroke: null
+			}
 		)
-		const top = HEADER + 22
-
-		for (let k = first; k < periods.length; k++) {
-			const period = periods[k]
-			const x = PAD + (k - first) * cell
-
-			if (period === undefined || x + cell > width - PAD) break
-
-			out +=
-				textAt(x + cell / 2, top, periodLabel(period, timeline.level, text), "#595959", ' text-anchor="middle"') +
-				`<rect x="${String(x + 1)}" y="${String(top + 6)}" width="${String(cell - 2)}" height="14" fill="${periodSelected(period, timeline.selection) ? hex(timeline.look.color) : "#d9d9d9"}"/>`
-		}
 	}
 
-	return `<g style="font:${FONT}">${out}</g>`
+	return out
+}
+
+function markMarkup(mark: ControlMark): string {
+	if (mark.kind === "rect")
+		return (
+			`<rect x="${String(mark.x)}" y="${String(mark.y)}" width="${String(mark.width)}" height="${String(mark.height)}"` +
+			`${mark.radius === 0 ? "" : ` rx="${String(mark.radius)}"`} fill="${hex(mark.fill)}"${mark.stroke === null ? "" : ` stroke="${hex(mark.stroke)}"`}/>`
+		)
+
+	return (
+		`<text x="${String(mark.x)}" y="${String(mark.y)}" fill="${hex(mark.color)}"${mark.bold ? ' font-weight="bold"' : ""}` +
+		`${mark.scale === 1 ? "" : ` font-size="${String(Math.floor(FONT_POINTS * mark.scale * 100) / 100)}pt"`}` +
+		`${mark.anchor === "middle" ? ' text-anchor="middle"' : ""}>${escapeSvgText(mark.text)}</text>`
+	)
+}
+
+export function controlMarkup(marks: readonly ControlMark[]): string {
+	return `<g style="font:${CONTROL_FONT}">${marks.map(markMarkup).join("")}</g>`
+}
+
+export function slicerMarkup(slicer: SheetSlicer, width: number, height: number, measure: Measure): string {
+	return controlMarkup(slicerMarks(slicer, width, height, measure))
+}
+
+export function timelineMarkup(timeline: SheetTimeline, width: number, height: number, labels: PrintLabels, measure: Measure): string {
+	return controlMarkup(timelineMarks(timeline, width, height, labels, measure))
 }

@@ -207,3 +207,25 @@ describe("right-to-left pieces of drawing text in PDF", () => {
 		expect((await shown(drawing([run("שלום "), run("abc", { bold: true })], { rtl: true }))).levels.get("abc")).toBe(0)
 	})
 })
+
+describe("drawing text whose parts need different faces in PDF", () => {
+	it("slants and thickens only the parts whose face lacks the style, spacing included", async () => {
+		const { texts } = await shown(drawing([run("✓ Done", { bold: true, italic: true, font: "Calibri", spacing: 3 })]))
+		const [mark, word] = texts
+
+		expect(texts).toHaveLength(2)
+		expect(mark?.options).toMatchObject({ render: "fillStroke", transform: [1, 0, -0.21, 1] })
+		expect(word?.options.render).toBeUndefined()
+		expect(word?.options.transform).toBeUndefined()
+		expect(word?.options.x).toBeCloseTo((mark?.options.x ?? 0) + (mark?.width ?? 0), 3)
+	})
+
+	it("keeps an outline on every part, in place of the synthetic bold", async () => {
+		const { texts } = await shown(drawing([run("✓ Done", { bold: true, font: "Calibri", outline: { width: 1, color: 0xff0000ff } })]))
+
+		expect(texts).toHaveLength(2)
+
+		for (const { options } of texts)
+			expect(options).toMatchObject({ render: "fillStroke", strokeColor: 0xff0000ff, strokeWidth: PX / SIZE })
+	})
+})

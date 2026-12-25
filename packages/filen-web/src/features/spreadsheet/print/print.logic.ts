@@ -144,15 +144,17 @@ export function patchOf(setup: SheetPageSetup, form: PrintForm): SheetPrintPatch
 	return Object.keys(patch).length === 0 ? null : patch
 }
 
-// The words a print adds (the notes list, a PDF's alternative texts) in the app's language, as the print's templates
-// take them ("{cell}", "{note}", "{name}" filled in by the print).
+// The words a print adds (the notes list, a timeline's quarters and months, a PDF's alternative texts) in the app's
+// language, as the print's templates take them ("{cell}", "{note}", "{name}", "{quarter}" filled in by the print).
 export function printLabels(): NonNullable<PrintSheetRequest["labels"]> {
 	return {
 		cell: i18n.t("preview:previewSheetPrintNoteCell", { cell: "{cell}" }),
 		note: i18n.t("preview:previewSheetPrintNoteText", { note: "{note}" }),
 		chart: i18n.t("preview:previewSheetPrintChartAlt"),
 		picture: i18n.t("preview:previewSheetPrintPictureAlt"),
-		chartSheet: i18n.t("preview:previewSheetPrintChartSheetAlt", { name: "{name}" })
+		chartSheet: i18n.t("preview:previewSheetPrintChartSheetAlt", { name: "{name}" }),
+		quarter: i18n.t("preview:previewSheetTimelineQuarter", { quarter: "{quarter}" }),
+		language: i18n.language
 	}
 }
 

@@ -15,7 +15,6 @@ export {
 export { renderPrintPage, type PrintRenderOptions } from "./printJob"
 export {
 	framePage,
-	pageTiles,
 	pageView,
 	PRINT_THEME,
 	printPageSvg,

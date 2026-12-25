@@ -1,4 +1,5 @@
 import type { Matrix } from "../../../core/pdfwrite/content"
+import { FAUX_ITALIC, fauxStroke, runGroups } from "../../../core/pdfwrite/fonts/faux"
 import type { PdfFontFaceRequest, PdfFontSet, PdfShapedText } from "../../../core/pdfwrite/fonts/fontSet"
 import type { PdfPage } from "../../../core/pdfwrite/page"
 import { grayRgba } from "../../../core/drawingml/pdf"
@@ -188,8 +189,6 @@ const BASELINE_SHIFT: Readonly<Record<GridCanvas["textBaseline"], number>> = {
 
 // Bands a gradient fill is drawn as.
 const GRADIENT_BANDS = 32
-// Synthetic italic: the slant of a face drawn in place of an italic one.
-const FAUX_ITALIC = 0.21
 
 // A cell's text kept for its structure element: shaped, placed (page px) and clipped as it was drawn.
 interface KeptText {
@@ -201,7 +200,7 @@ interface KeptText {
 // Text shaped once per page: a page measures its text, then draws it. Entries are let go together at clear() (after
 // each page) or past `limit` (shaping recorded the glyphs' use when they were made, so nothing is lost).
 export class PdfShapeCache {
-	private readonly entries = new Map<string, PdfShapedText>()
+	private readonly entries = new Map<string, { readonly shaped: PdfShapedText; covered: boolean | undefined }>()
 
 	readonly fonts: PdfFontSet
 	private readonly limit: number
@@ -217,10 +216,10 @@ export class PdfShapeCache {
 
 	// The text shaped (bidi resolved within it), or null while a face it needs loads (the load joins `loads`).
 	get(text: string, request: PdfFontFaceRequest, loads: Promise<void>[]): PdfShapedText | null {
-		const key = `${request.family}\u0000${request.bold ? "b" : ""}${request.italic ? "i" : ""}\u0000${text}`
+		const key = this.key(text, request)
 		const known = this.entries.get(key)
 
-		if (known !== undefined) return known
+		if (known !== undefined) return known.shaped
 
 		const pending = this.fonts.prepare(text, 0, text.length, request)
 
@@ -234,9 +233,22 @@ export class PdfShapeCache {
 
 		if (this.entries.size >= this.limit) this.entries.clear()
 
-		this.entries.set(key, shaped)
+		this.entries.set(key, { shaped, covered: undefined })
 
 		return shaped
+	}
+
+	// Whether a text shaped here needs no fallback, nor any part of it drawn on its own (PdfFontSet.covers).
+	covered(text: string, request: PdfFontFaceRequest): boolean {
+		const entry = this.entries.get(this.key(text, request))
+
+		if (entry === undefined) return this.fonts.covers(text, request)
+
+		return (entry.covered ??= this.fonts.covers(text, request))
+	}
+
+	private key(text: string, request: PdfFontFaceRequest): string {
+		return `${request.family}\u0000${request.bold ? "b" : ""}${request.italic ? "i" : ""}\u0000${text}`
 	}
 }
 
@@ -709,32 +721,33 @@ export class PdfCanvas implements GridCanvas {
 		const dy = BASELINE_SHIFT[this.state.textBaseline] * font.px
 		const m = this.matrix()
 		const [px, py] = this.point(x + dx, y + dy)
-		const faux = shaped.runs[0]
-		const slant = faux?.fauxItalic === true ? FAUX_ITALIC : 0
-		const options: KeptText["options"] = {
-			x: px,
-			y: py,
-			size: font.px,
-			color,
-			text,
-			transform: [m[0], m[1], m[2] - slant * m[0], m[3] - slant * m[1]],
-			...(faux?.fauxBold === true && { render: "fillStroke", strokeWidth: font.px / 30 })
-		}
+		let kept: KeptText[] | undefined
 
 		if (this.options.tagged && this.content !== null) {
-			let list = this.kept.get(this.content)
+			kept = this.kept.get(this.content)
 
-			if (list === undefined) {
-				list = []
-				this.kept.set(this.content, list)
+			if (kept === undefined) {
+				kept = []
+				this.kept.set(this.content, kept)
 			}
-
-			list.push({ runs: shaped.runs, options, clip: this.state.clip })
-
-			return
 		}
 
-		this.prepareFor()?.text(shaped.runs, options)
+		for (const { runs, offset, fauxBold, fauxItalic } of runGroups(shaped.runs)) {
+			const along = (offset * font.px) / 1000
+			const slant = fauxItalic ? FAUX_ITALIC : 0
+			const options: KeptText["options"] = {
+				x: px + along * m[0],
+				y: py + along * m[1],
+				size: font.px,
+				color,
+				text,
+				transform: [m[0], m[1], m[2] - slant * m[0], m[3] - slant * m[1]],
+				...(fauxBold && { render: "fillStroke", strokeWidth: fauxStroke(font.px) })
+			}
+
+			if (kept === undefined) this.prepareFor()?.text(runs, options)
+			else kept.push({ runs, options, clip: this.state.clip })
+		}
 	}
 
 	// The cells whose text is kept, by key.

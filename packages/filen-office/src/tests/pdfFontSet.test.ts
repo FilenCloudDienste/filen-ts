@@ -229,6 +229,21 @@ describe("PDF font set", () => {
 		})
 	}
 
+	it("tells the texts a request's own face has every character of", async () => {
+		const fonts = new PdfFontSet({ assets })
+
+		await fonts.prepare("ab✓", 0, 3, CALIBRI)
+
+		expect(fonts.covers("Caf\u00e9 1,234.50 €", CALIBRI)).toBe(true)
+		// The mark is drawn with its letter, but not by this face on its own (a stacked text's character).
+		expect(fonts.covers("e\u0301", CALIBRI)).toBe(false)
+		expect(fonts.covers("ab✓", CALIBRI)).toBe(false)
+		expect(fonts.covers("コン", CALIBRI)).toBe(false)
+		// No face has it: drawn as .notdef in the request's own, it is not covered either.
+		expect(fonts.covers("\u{10ffff}", CALIBRI)).toBe(false)
+		fonts.close()
+	})
+
 	it("embeds every font as a Type0 subset with a six-letter tag, widths and a ToUnicode CMap", async () => {
 		const fonts = new PdfFontSet({ assets })
 

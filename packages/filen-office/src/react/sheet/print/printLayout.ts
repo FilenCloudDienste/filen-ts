@@ -38,6 +38,10 @@ export interface PrintLabels {
 	readonly chart: string
 	readonly picture: string
 	readonly chartSheet: string
+	// A timeline's quarters ("{quarter}" is one's number, "Q{quarter}" without a template), and the language (BCP 47) its
+	// months are named in (the realm's own without one). Plain data: a request travels to a worker.
+	readonly quarter?: string
+	readonly language?: string
 }
 
 export const PRINT_LABELS: PrintLabels = {
@@ -49,7 +53,7 @@ export const PRINT_LABELS: PrintLabels = {
 }
 
 // A label's template with its `field` filled in.
-export function labelText(template: string, field: "cell" | "note" | "name", value: string): string {
+export function labelText(template: string, field: "cell" | "note" | "name" | "quarter", value: string): string {
 	return template.replace(`{${field}}`, () => value)
 }
 
@@ -337,7 +341,10 @@ export async function layOutPrint(
 		const objects = printedObjects(layout, setup)
 		const notes = xlsx && setup.cellComments !== "none" ? await model.session.query("print.notes", { sheet: request.sheet }) : []
 		const shownNotes = printedNotes(notes, setup)
-		const ranges = printRanges(request.ranges, request.used, objects, shownNotes, layout)
+		// Nothing to cut into pages without them.
+		const cut = request.ranges.length > 0 || objects.length > 0 || shownNotes.length > 0
+		const exact = xlsx && cut ? await model.session.query("print.rows", { sheet: request.sheet }) : null
+		const ranges = printRanges(request.ranges, request.used, objects, shownNotes, layout, exact ?? layout.rows)
 		const headerImages =
 			xlsx && !setup.draft && picturesUsed(setup) ? await model.session.query("print.headerImages", { sheet: request.sheet }) : []
 		const notesAtEnd = setup.cellComments === "atEnd" ? notes : []
@@ -350,7 +357,6 @@ export async function layOutPrint(
 			break
 		}
 
-		const exact = xlsx ? await model.session.query("print.rows", { sheet: request.sheet }) : null
 		const printed = printSheet(request.sheet, request.name, layout, setup, ranges, Number.isFinite(left) ? left : undefined, exact)
 
 		left -= printed.pagination.pages.length

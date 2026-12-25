@@ -1,3 +1,4 @@
+import { appendAll } from "../../../core/arrays"
 import { elementEffectCounts, elementEffectSplits, type ItemRange } from "../../../core/drawingml/canvasEffects"
 import { grayPixels, grayRgba, paintDrawingPdf, pictureSource } from "../../../core/drawingml/pdf"
 import { recolors } from "../../../core/drawingml/paintShared"
@@ -5,9 +6,10 @@ import type { DrawingImage } from "../../../core/drawingml/displayList"
 import type { Matrix } from "../../../core/pdfwrite/content"
 import type { PdfDeflate } from "../../../core/pdfwrite/deflate"
 import type { PdfFontAssets } from "../../../core/pdfwrite/fonts/assets"
+import { FAUX_ITALIC, fauxStroke, runGroups } from "../../../core/pdfwrite/fonts/faux"
 import { PdfFontSet, type PdfFontFaceRequest, type PdfShapedText } from "../../../core/pdfwrite/fonts/fontSet"
 import type { PdfImageData, PdfImageDecoder } from "../../../core/pdfwrite/images"
-import type { PdfImage, PdfPage } from "../../../core/pdfwrite/page"
+import type { PdfImage, PdfLinkTarget, PdfPage } from "../../../core/pdfwrite/page"
 import { pdfProtectionRefusal, type PdfProtection } from "../../../core/pdfwrite/crypto"
 import type { PdfAConformance } from "../../../core/pdfwrite/metadata"
 import { pageRangeIndices, type PageRange } from "../../../core/pdfedit/pageRanges"
@@ -33,6 +35,7 @@ import {
 	type SheetAbortSignal,
 	type SheetFileKind,
 	type SheetId,
+	type SheetRange,
 	type SheetRenderStyle,
 	type SheetSessionApi,
 	type SheetSummary,
@@ -54,11 +57,12 @@ import {
 // The query names these modules declare (print.tiles, link.get): types only, nothing of theirs runs from here.
 import type {} from "../../../core/sheet/session"
 import type {} from "../../../core/xlsx/hyperlinks/feature"
+import type {} from "../../../core/xlsx/slicers/feature"
 import { printedBox, type SheetBox } from "../drawings/geometry"
 import { SheetGridModel } from "../model"
 import { DEFAULT_POINTS, runStyle, textFont } from "../paint/text"
-import { entryInput, entryRuns, entryText } from "../tiles"
-import type { AxisView, GridView } from "../view"
+import { entryInput, entryRepeat, entryRuns, entryText } from "../tiles"
+import { inLead, screenOf, tileSpans, type AxisView, type GridView } from "../view"
 import { PdfCanvas, PdfShapeCache, canvasFont, canvasText } from "./pdfCanvas"
 import {
 	LIST_FONT_PT,
@@ -85,19 +89,32 @@ import {
 	type PrintSheetRequest
 } from "./printLayout"
 import {
+	BAND_ASCENT,
+	BAND_DESCENT,
 	POINTS_PER_PX,
 	PRINT_THEME,
 	bandLayout,
 	bandPictureSlot,
 	bandVariant,
 	pagePlacement,
-	pageTiles,
 	pageView,
 	paintPrintedCells,
 	type BandSide
 } from "./printPage"
-import { planSlices, slicePage, SliceTiles, sliceView, smallPage, surveyPage, type PageSurvey } from "./printSlices"
+import {
+	meetsRows,
+	pageMerges,
+	pageRequests,
+	planSlices,
+	shownOffsets,
+	slicePage,
+	SliceTiles,
+	sliceView,
+	surveyPage,
+	type PageSurvey
+} from "./printSlices"
 import { noteBox } from "./printRanges"
+import { CONTROL_CAPTION_FONT, CONTROL_FONT, slicerMarks, timelineMarks, type ControlMark } from "./slicerMarkup"
 
 // A print as a PDF, made where the session runs (the sheet worker): the pages the print dialog would print, cut by the
 // same pagination and drawn by the grid's own painters onto PdfCanvas, the sheet's objects and charts from their
@@ -186,9 +203,6 @@ const PX_PER_POINT = 4 / 3
 
 // What the headings show: column letters and row numbers.
 const HEADING_TEXT = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-// The em box faces without metrics of their own are placed by (as SVG's text-before-edge and text-after-edge).
-const ASCENT = 0.8
-const DESCENT = 0.2
 const NOTE_FILL = 0xffffe1ff
 const BLACK = 0x000000ff
 
@@ -260,12 +274,17 @@ function titlesFirst(titles: { readonly first: number; readonly last: number } |
 	return (a, b) => (within(titles, a) ? 0 : 1) - (within(titles, b) ? 0 : 1) || a - b
 }
 
+// What an object prints as: a display list, or a slicer's or timeline's marks.
+type DrawnObject =
+	| { readonly kind: "drawing"; readonly drawing: SheetDrawingData }
+	| { readonly kind: "control"; readonly marks: readonly ControlMark[] }
+
 class SheetPdfExport {
 	private readonly fonts: PdfFontSet
 	private readonly shapes: PdfShapeCache
 	private readonly styles: SheetRenderStyle[] = [{}]
 	private grayStyles: SheetRenderStyle[] | null = null
-	private readonly drawn = new Map<string, Promise<SheetDrawingData | null>>()
+	private readonly drawn = new Map<string, Promise<DrawnObject | null>>()
 	// Pictures the effects rasters draw, decoded once for the export; absent without the realm's canvases.
 	private readonly pictures: DecodedPictures | undefined
 	// A picture part's bytes, held from the first page that draws it until the last (mediaUntil): the writer shares its
@@ -569,6 +588,7 @@ class SheetPdfExport {
 		return [...answer.tiles]
 	}
 
+	// A model of `tiles`, as printed (printedTile).
 	private pageModel(sheet: PrintJobSheet, tiles: readonly SheetTile[]): SheetGridModel {
 		let styles = this.styles
 
@@ -593,9 +613,12 @@ class SheetPdfExport {
 			}
 		})
 
+		// Done with the session: it holds all it draws, and the active cell's tile, read while the page waits for its
+		// faces, would land over the one as printed.
+		model.dispose()
 		model.setShowFormulas(this.request.showFormulas)
 
-		for (const tile of tiles) model.tiles.put(printedTile(tile, sheet.setup.errors))
+		for (const tile of tiles) model.tiles.put(tile)
 
 		return model
 	}
@@ -603,15 +626,20 @@ class SheetPdfExport {
 	private async cells(sheet: PrintJobSheet, printPage: PrintPage, page: PdfPage, index: number): Promise<void> {
 		const view = pageView(sheet, printPage)
 		const base = this.placement(sheet, view)
-		const coordinates = pageTiles(printPage)
+		const merges = pageMerges(view, sheet.layout.merges)
+		const requests = pageRequests(view, merges)
 
-		if (smallPage(coordinates)) {
-			const tiles = await this.tiles(sheet.sheet, Uint32Array.from(coordinates))
+		if (requests !== null) {
+			const tiles: SheetTile[] = []
 
-			this.aborted()
-			await this.slice(sheet, printPage, view, base, tiles, page, null)
+			for (const coordinates of requests) {
+				appendAll(tiles, await this.tiles(sheet.sheet, Uint32Array.from(coordinates)))
+				this.aborted()
+			}
+
+			await this.slice(sheet, printPage, view, base, tiles, merges, page, null)
 		} else {
-			await this.slices(sheet, printPage, base, page, index)
+			await this.slices(sheet, printPage, view, merges, base, page, index)
 		}
 
 		this.aborted()
@@ -619,15 +647,23 @@ class SheetPdfExport {
 	}
 
 	// A large page's cells, slice by slice (printSlices.ts), in one table.
-	private async slices(sheet: PrintJobSheet, printPage: PrintPage, base: Matrix, page: PdfPage, index: number): Promise<void> {
+	private async slices(
+		sheet: PrintJobSheet,
+		printPage: PrintPage,
+		whole: GridView,
+		merges: readonly SheetRange[],
+		base: Matrix,
+		page: PdfPage,
+		index: number
+	): Promise<void> {
 		const fetch = (coordinates: Uint32Array): Promise<SheetTile[]> => this.tiles(sheet.sheet, coordinates)
 		// Edits the session runs during a turn reach the slices after it, as they reach the pages after a page.
 		const between = (): Promise<void> => this.turn()
-		const survey: PageSurvey | null = await surveyPage(printPage, fetch, MAX_PAGE_CELLS, between)
+		const survey: PageSurvey | null = await surveyPage(whole, merges, fetch, MAX_PAGE_CELLS, between)
 
 		if (survey === null) throw new PrintPageTooLarge(index + 1)
 
-		const tiles = new SliceTiles(printPage, fetch, between)
+		const tiles = new SliceTiles(whole, merges, fetch, between)
 		const table: SlicedTable = { node: null, columns: [...survey.columns].sort(titlesFirst(printPage.titleCols)) }
 
 		for (const [k, span] of planSlices(printPage, survey, sheet.layout.merges, PDF_SLICE_CELLS).entries()) {
@@ -637,120 +673,159 @@ class SheetPdfExport {
 			const { view, top } = sliceView(sheet, printPage, slice, k === 0)
 			const placed: Matrix = [base[0], base[1], base[2], base[3], base[4], base[5] + base[3] * top]
 
-			await this.slice(sheet, slice, view, placed, await tiles.take(slice), page, table)
-			tiles.drop(slice)
+			await this.slice(sheet, slice, view, placed, await tiles.take(view), merges, page, table)
+			tiles.drop(view)
 		}
 
 		if (table.node !== null) (this.writer as PdfWriter).close(table.node)
 	}
 
-	// Cells drawn from `tiles` in `view` (a page's, or a slice's of it) placed by `base`, and their table (its rows
-	// added to `sliced` for a slice).
+	// Cells drawn from the tiles `fetched` in `view` (a page's, or a slice's of it) placed by `base`, and their table (its
+	// rows added to `sliced` for a slice). `merges`: the merged blocks reaching into the page (pageMerges).
 	private async slice(
 		sheet: PrintJobSheet,
 		printPage: PrintPage,
 		view: GridView,
 		base: Matrix,
-		tiles: readonly SheetTile[],
+		fetched: readonly SheetTile[],
+		merges: readonly SheetRange[],
 		page: PdfPage,
 		sliced: SlicedTable | null
 	): Promise<void> {
+		// What is prepared is what is painted: an error printed as blank lets the text behind it run on.
+		const tiles = fetched.map(tile => printedTile(tile, sheet.setup.errors))
 		const model = this.pageModel(sheet, tiles)
 		const gray = sheet.setup.blackAndWhite
 
-		try {
-			// The faces the page's text needs, loaded before it is drawn: its cells' texts (each in its look and its
-			// rich runs' looks) and the headings, shaped up front. When that loaded nothing (the usual page, its faces
-			// already in) the page draws at once; otherwise it is measured until every face its text needs is in
-			// (each pass loads what the last one found), then drawn: drawing never meets a face still loading.
-			for (let pass = 0, loaded = await this.prepareTexts(model, tiles, printPage, sheet.layout.merges); loaded; pass++) {
-				const probe = new PdfCanvas({ page: null, shapes: this.shapes, base, gray, tagged: true })
+		// The faces the page's text needs, loaded before it is drawn: its cells' texts (each in its look and its
+		// rich runs' looks) and the headings, shaped up front. When that loaded nothing and every text is in its own
+		// face (the usual page) the page draws at once; otherwise it is measured until every face its text needs is
+		// in (each pass loads what the last one found), then drawn: drawing never meets a face still loading.
+		for (let pass = 0, measure = await this.prepareTexts(model, tiles, view, merges); measure; pass++) {
+			const probe = new PdfCanvas({ page: null, shapes: this.shapes, base, gray, tagged: true })
 
-				paintPrintedCells(probe, model, sheet, printPage, PRINT_THEME, undefined, view)
+			paintPrintedCells(probe, model, sheet, printPage, PRINT_THEME, undefined, view)
 
-				if (probe.loads.length === 0) break
-				if (pass === 8) throw new Error("The fonts a page needs did not load")
+			if (probe.loads.length === 0) break
+			if (pass === 8) throw new Error("The fonts a page needs did not load")
 
-				await Promise.all(probe.loads)
-				this.aborted()
-			}
-
-			await this.turn()
-
-			const canvas = new PdfCanvas({ page, shapes: this.shapes, base, gray, tagged: true })
-
-			paintPrintedCells(
-				canvas,
-				model,
-				sheet,
-				printPage,
-				PRINT_THEME,
-				(row, col) => {
-					canvas.content = row < 0 ? null : cellKey(row, col)
-				},
-				view
-			)
-			canvas.flush()
+			await Promise.all(probe.loads)
 			this.aborted()
-			await this.table(sheet, printPage, tiles, view, base, page, canvas, sliced)
-		} finally {
-			model.dispose()
 		}
+
+		await this.turn()
+
+		const canvas = new PdfCanvas({ page, shapes: this.shapes, base, gray, tagged: true })
+
+		paintPrintedCells(
+			canvas,
+			model,
+			sheet,
+			printPage,
+			PRINT_THEME,
+			(row, col) => {
+				canvas.content = row < 0 ? null : cellKey(row, col)
+			},
+			view
+		)
+		canvas.flush()
+		this.aborted()
+		await this.table(sheet, printPage, tiles, merges, view, base, page, canvas, sliced)
 	}
 
-	// Shapes every text the page's tiles show in the looks it is drawn in (a cell's, its rich runs') and the headings'
-	// letters and digits, loading what they need. True when something had to load.
+	// Shapes every text the page shows in the looks it is drawn in (a cell's, its rich runs') and the headings' letters
+	// and digits, loading what they need. True when the page has to be measured before it is drawn: something had to
+	// load, or a text needs a fallback, as a part of it drawn on its own (a wrapped line, a stacked character) may take
+	// another than the whole text does.
 	private async prepareTexts(
 		model: SheetGridModel,
 		tiles: readonly SheetTile[],
-		printPage: PrintPage,
-		merges: Uint32Array
+		view: GridView,
+		merges: readonly SheetRange[]
 	): Promise<boolean> {
 		const loads: Promise<void>[] = []
 		const base = model.style(0)
-		const request = (style: SheetRenderStyle): PdfFontFaceRequest => canvasFont(textFont(style, base, PRINT_THEME.font, 1).css).request
+		const { showFormulas } = this.request
+		let fallbacks = false
+		const prepare = (raw: string, style: SheetRenderStyle): void => {
+			if (raw === "") return
+
+			const text = canvasText(raw)
+			const { request } = canvasFont(textFont(style, base, PRINT_THEME.font, 1).css)
+
+			this.shapes.get(text, request, loads)
+			fallbacks ||= !this.shapes.covered(text, request)
+		}
+		// As the grid's painter shows a cell: a formula as typed when formulas show, anything else as its text.
+		const formula = (tile: SheetTile, entry: number): boolean => showFormulas && ((tile.flags[entry] ?? 0) & CellFlag.FORMULA) !== 0
+		const shown = (tile: SheetTile, entry: number): string => (formula(tile, entry) ? entryInput(tile, entry) : entryText(tile, entry))
+		const cell = (tile: SheetTile, entry: number): void => {
+			const text = shown(tile, entry)
+			const style = model.style(tile.styles[entry] ?? 0)
+
+			prepare(text, style)
+
+			if (formula(tile, entry)) return
+
+			const flags = tile.flags[entry] ?? 0
+			const runs = (flags & CellFlag.RICH) === 0 ? null : entryRuns(tile, entry)
+			const repeat = (flags & CellFlag.REPEAT) === 0 ? null : entryRepeat(tile, entry)
+
+			for (let k = 1; runs !== null && k < runs.length; k += 2) prepare(text, runStyle(style, model.style(runs[k] ?? 0)))
+
+			if (repeat !== null) prepare(repeat.char, style)
+		}
 
 		this.shapes.get(HEADING_TEXT, canvasFont(`11px ${PRINT_THEME.font}`).request, loads)
 
-		const anchors = new Set<number>()
+		// The first cells of the merged blocks drawn, wherever they are.
+		const firsts = new Set<number>()
 
-		for (let k = 0; k + 3 < merges.length; k += 4) {
-			const first = merges[k] ?? 0
-			const last = merges[k + 2] ?? 0
+		for (const merge of merges) if (meetsRows(view, merge)) firsts.add(cellKey(merge.startRow, merge.startCol))
 
-			for (const span of [printPage.rows, printPage.titleRows])
-				if (span !== null && first < span.first && last >= span.first) anchors.add(first)
-		}
+		// Beside the page's columns only the nearest cell with text can run on into them, on each side of each pane.
+		const panes = tileSpans(view.cols, 0)
+		const beside = new Map<number, { readonly col: number; readonly tile: SheetTile; readonly entry: number }>()
 
 		for (const tile of tiles) {
+			const firstRow = tile.tileRow * TILE_ROWS
+			const firstCol = tile.tileCol * TILE_COLS
+			const rowShown = shownOffsets(view.rows, firstRow, TILE_ROWS)
+			const colShown = shownOffsets(view.cols, firstCol, TILE_COLS)
+
 			for (let entry = 0; entry < tile.count; entry++) {
 				const position = tile.positions[entry] ?? 0
-				const row = tile.tileRow * TILE_ROWS + tilePositionRow(position)
+				const row = tilePositionRow(position)
+				const col = tilePositionCol(position)
+				const first = firsts.size > 0 && firsts.has(cellKey(firstRow + row, firstCol + col))
 
-				// The page's own rows (a tile reaches past them), every column of them (a text running on from a cell
-				// beside the page is drawn on it), and the first rows of merged cells reaching into the page.
-				if (!within(printPage.rows, row) && !within(printPage.titleRows, row) && !anchors.has(row)) continue
+				if ((rowShown[row] !== true && !first) || shown(tile, entry) === "") continue
 
-				const text = this.request.showFormulas ? entryInput(tile, entry) : entryText(tile, entry)
+				if (first || colShown[col] === true) {
+					cell(tile, entry)
+					continue
+				}
 
-				if (text === "") continue
+				const at = firstCol + col
 
-				const style = model.style(tile.styles[entry] ?? 0)
+				if (view.cols.axis.hidden(at)) continue
 
-				this.shapes.get(canvasText(text), request(style), loads)
+				for (const [k, [from, to]] of panes.entries()) {
+					if (at >= from && at <= to) continue
 
-				const runs = ((tile.flags[entry] ?? 0) & CellFlag.RICH) === 0 ? null : entryRuns(tile, entry)
+					const key = (firstRow + row) * 4 + 2 * k + (at < from ? 0 : 1)
+					const known = beside.get(key)
 
-				for (let k = 1; runs !== null && k < runs.length; k += 2)
-					this.shapes.get(canvasText(text), request(runStyle(style, model.style(runs[k] ?? 0))), loads)
+					if (known === undefined || (at < from ? at > known.col : at < known.col)) beside.set(key, { col: at, tile, entry })
+				}
 			}
 		}
 
-		if (loads.length === 0) return false
+		for (const { tile, entry } of beside.values()) cell(tile, entry)
 
-		await Promise.all(loads)
+		if (loads.length > 0) await Promise.all(loads)
 
-		return true
+		return loads.length > 0 || fallbacks
 	}
 
 	// --- Structure: the page's cells as a table ---
@@ -762,6 +837,7 @@ class SheetPdfExport {
 		sheet: PrintJobSheet,
 		printPage: PrintPage,
 		tiles: readonly SheetTile[],
+		merges: readonly SheetRange[],
 		view: GridView,
 		base: Matrix,
 		page: PdfPage,
@@ -786,6 +862,16 @@ class SheetPdfExport {
 				)
 			}
 		}
+
+		// The merged blocks with a link.
+		const blocks = new Map<number, SheetRange>()
+
+		if (linked.size > 0)
+			for (const merge of merges) {
+				const key = cellKey(merge.startRow, merge.startCol)
+
+				if (linked.has(key)) blocks.set(key, merge)
+			}
 
 		const headerRows = new Map<number, { readonly first: number; readonly last: number }[]>()
 
@@ -847,12 +933,17 @@ class SheetPdfExport {
 				)
 				const key = cellKey(row, col)
 
-				if (linked.has(key)) {
-					const link = writer.open("Link")
+				const box = linked.has(key)
+					? linkBox(sheet, view, base, blocks.get(key) ?? { startRow: row, startCol: col, endRow: row, endCol: col })
+					: null
+				const link = box === null ? null : await this.link(sheet, row, col)
 
-					canvas.drawCell(key, link)
-					await this.link(sheet, row, col, view, base, page, link)
-					writer.close(link)
+				if (box !== null && link !== null) {
+					const node = writer.open("Link")
+
+					canvas.drawCell(key, node)
+					page.link(box, link.target, { node, contents: link.contents })
+					writer.close(node)
 				} else {
 					canvas.drawCell(key, cell)
 				}
@@ -871,53 +962,18 @@ class SheetPdfExport {
 		if (sliced === null) writer.close(table)
 	}
 
-	// A cell's box on the page (px), from the page's view.
-	private cellBox(sheet: PrintJobSheet, view: GridView, base: Matrix, row: number, col: number): [number, number, number, number] {
-		const at = (axis: AxisView, index: number): number =>
-			index >= axis.frozenFirst && index < axis.frozenEnd
-				? axis.header + axis.axis.offset(index) - axis.axis.offset(axis.frozenFirst)
-				: axis.header + axis.frozenSize + axis.axis.offset(index) - axis.axis.offset(axis.first)
-		const width = view.cols.axis.size(col)
-		let x = at(view.cols, col)
-
-		if (sheet.layout.rightToLeft) x = view.width - x - width
-
-		const y = at(view.rows, row)
-		const height = view.rows.axis.size(row)
-
-		return [base[0] * x + base[4], base[3] * y + base[5], base[0] * width, base[3] * height]
-	}
-
-	// The link annotation of a hyperlinked cell: a URL through the shared link policy, a place in the workbook as the
-	// page that prints it (nothing when no page does).
-	private async link(
-		sheet: PrintJobSheet,
-		row: number,
-		col: number,
-		view: GridView,
-		base: Matrix,
-		page: PdfPage,
-		node: number
-	): Promise<void> {
+	// Where a hyperlinked cell's link goes: a URL (page.link applies the shared link policy), or a place in the workbook
+	// as the page that prints it. Null when no page does.
+	private async link(sheet: PrintJobSheet, row: number, col: number): Promise<{ target: PdfLinkTarget; contents: string } | null> {
 		const link = await this.session.query("link.get", { sheet: sheet.sheet, row, col }).catch(() => null)
 
-		if (link === null) return
-
-		const box = this.cellBox(sheet, view, base, row, col)
-
-		if (link.url !== null) {
-			page.link(box, { uri: link.url }, { node, contents: link.tooltip ?? link.url })
-
-			return
-		}
+		if (link === null) return null
+		if (link.url !== null) return { target: { uri: link.url }, contents: link.tooltip ?? link.url }
 
 		const place = link.place
+		const page = place === null ? null : this.pageOf(place.sheet, place.range.startRow, place.range.startCol)
 
-		if (place === null) return
-
-		const target = this.pageOf(place.sheet, place.range.startRow, place.range.startCol)
-
-		if (target !== null) page.link(box, { page: target }, { node, contents: link.tooltip ?? link.location ?? "" })
+		return page === null ? null : { target: { page }, contents: link.tooltip ?? link.location ?? "" }
 	}
 
 	private job: PrintJob | null = null
@@ -975,9 +1031,9 @@ class SheetPdfExport {
 			if (box === null || !meets(box)) continue
 
 			const key = objectKey(sheet, object)
-			const data = await this.objectData(sheet, object, box, key)
+			const drawn = await this.objectData(sheet, object, box, key)
 
-			if (data === null || !(data.width > 0 && data.height > 0)) continue
+			if (drawn === null || (drawn.kind === "drawing" && !(drawn.drawing.width > 0 && drawn.drawing.height > 0))) continue
 
 			const at = place(box)
 			const alt = object.alt !== "" ? object.alt : object.name
@@ -986,15 +1042,24 @@ class SheetPdfExport {
 				bbox: [base[0] * at.x + base[4], base[3] * at.y + base[5], base[0] * at.width, base[3] * at.height]
 			})
 
-			await this.placedDrawing(
-				page,
-				data,
-				[at.width / data.width, 0, 0, at.height / data.height, at.x, at.y],
-				{ view: clip, scale: scaleOf(base), artifact: true },
-				gray,
-				this.lastPageOf(sheet, key, box, axes, index),
-				node
-			)
+			if (drawn.kind === "control") {
+				page.beginContent(node)
+				await this.control(drawn.marks, at, page, gray)
+				page.endContent()
+			} else {
+				const data = drawn.drawing
+
+				await this.placedDrawing(
+					page,
+					data,
+					[at.width / data.width, 0, 0, at.height / data.height, at.x, at.y],
+					{ view: clip, scale: scaleOf(base), artifact: true },
+					gray,
+					this.lastPageOf(sheet, key, box, axes, index),
+					node
+				)
+			}
+
 			writer.close(node)
 		}
 
@@ -1005,6 +1070,69 @@ class SheetPdfExport {
 		}
 
 		page.restoreState()
+	}
+
+	// A slicer's or timeline's marks, its box at `at`.
+	private async control(marks: readonly ControlMark[], at: SheetBox, page: PdfPage, gray: boolean): Promise<void> {
+		const colorOf = (rgb: number): number => this.color((rgb * 256 + 255) >>> 0, gray)
+
+		for (const mark of marks) {
+			if (mark.kind === "rect") {
+				const box = { x: at.x + mark.x, y: at.y + mark.y, width: mark.width, height: mark.height }
+
+				roundedRect(page.fillColor(colorOf(mark.fill)), box, mark.radius).fill()
+
+				if (mark.stroke !== null) roundedRect(page.strokeColor(colorOf(mark.stroke)).lineWidth(1), box, mark.radius).stroke()
+
+				continue
+			}
+
+			const { px, request } = canvasFont(mark.bold ? CONTROL_CAPTION_FONT : CONTROL_FONT)
+			const size = px * mark.scale
+			const before = mark.anchor === "middle" ? (await this.width(mark.text, request, size)) / 2 : 0
+
+			await this.text(page, mark.text, request, at.x + mark.x - before, at.y + mark.y, size, colorOf(mark.color))
+		}
+	}
+
+	// What `lay` makes with the export's own measure, its texts' faces loaded: laid out again until none is missing.
+	private async laidOut<T>(lay: (measure: (font: string, text: string) => number) => T): Promise<T> {
+		for (let pass = 0; pass <= 8; pass++) {
+			const canvas = new PdfCanvas({ page: null, shapes: this.shapes, base: [1, 0, 0, 1, 0, 0], gray: false, tagged: false })
+			const laid = lay((font, text) => {
+				canvas.font = font
+
+				return canvas.measureText(text).width
+			})
+
+			if (canvas.loads.length === 0) return laid
+
+			await Promise.all(canvas.loads)
+			this.aborted()
+		}
+
+		throw new Error("The fonts a text needs did not load")
+	}
+
+	// A slicer or timeline as its state shows it (slicer.get, timeline.get), or null when the session has none.
+	private async controlMarks(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox): Promise<readonly ControlMark[] | null> {
+		if (object.control === undefined) return null
+
+		const request = { sheet: sheet.sheet, name: object.control }
+
+		if (object.kind === "slicer") {
+			const slicer = await this.session.query("slicer.get", request)
+
+			return slicer === null ? null : await this.laidOut(measure => slicerMarks(slicer, box.width, box.height, measure))
+		}
+
+		if (object.kind !== "timeline") return null
+
+		const timeline = await this.session.query("timeline.get", request)
+
+		return timeline === null
+			? null
+			: await this.laidOut(measure => timelineMarks(timeline, box.width, box.height, sheet.labels, measure))
 	}
 
 	// A drawing placed by `matrix` (px of the space the page is drawing in, `effects.scale` page px each), in the marked
@@ -1153,14 +1281,18 @@ class SheetPdfExport {
 		return until
 	}
 
-	// An object's display list, once per export: a chart through chart.render at the object's size, a picture or shape
-	// through drawing.render.
-	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox, key: string): Promise<SheetDrawingData | null> {
+	// What an object prints as, once per export: a slicer or timeline from its state, a chart through chart.render at the
+	// object's size, a picture or shape (and a slicer or timeline without a state) through drawing.render.
+	private objectData(sheet: PrintJobSheet, object: SheetDrawingObject, box: SheetBox, key: string): Promise<DrawnObject | null> {
 		let made = this.drawn.get(key)
 
 		if (made === undefined) {
-			made = (async () => {
+			made = (async (): Promise<DrawnObject | null> => {
 				try {
+					const marks = await this.controlMarks(sheet, object, box)
+
+					if (marks !== null) return { kind: "control", marks }
+
 					if (object.chartPart !== undefined) {
 						const chart = await this.session.query("chart.render", {
 							part: object.chartPart,
@@ -1168,7 +1300,7 @@ class SheetPdfExport {
 							height: Math.max(1, Math.round(box.height)) * 9525
 						})
 
-						return chart.kind === "drawing" ? chart.drawing : null
+						return chart.kind === "drawing" ? { kind: "drawing", drawing: chart.drawing } : null
 					}
 
 					const rendered = await this.session.query("drawing.render", {
@@ -1180,7 +1312,7 @@ class SheetPdfExport {
 					if (rendered?.kind !== "drawing") return null
 					if (rendered.approximated !== undefined) this.approximatedObjects++
 
-					return rendered.drawing
+					return { kind: "drawing", drawing: rendered.drawing }
 				} catch (error) {
 					return this.objectFailed(error, key)
 				}
@@ -1300,19 +1432,16 @@ class SheetPdfExport {
 
 		const shaped = await this.shaped(text, request)
 
-		if (shaped.runs.length > 0) {
-			const faux = shaped.runs[0]
-
-			page.text(shaped.runs, {
-				x,
+		for (const { runs, offset, fauxBold, fauxItalic } of runGroups(shaped.runs))
+			page.text(runs, {
+				x: x + (offset * px) / 1000,
 				y,
 				size: px,
 				color,
 				text,
-				...(faux?.fauxItalic === true && { transform: [1, 0, -0.21, 1] }),
-				...(faux?.fauxBold === true && { render: "fillStroke", strokeWidth: px / 30 })
+				...(fauxItalic && { transform: [1, 0, -FAUX_ITALIC, 1] }),
+				...(fauxBold && { render: "fillStroke", strokeWidth: fauxStroke(px) })
 			})
-		}
 
 		return (shaped.width * px) / 1000
 	}
@@ -1456,7 +1585,7 @@ class SheetPdfExport {
 
 					const x = section.x / POINTS_PER_PX - (section.anchor === "middle" ? width / 2 : section.anchor === "end" ? width : 0)
 					const edge = line.y / POINTS_PER_PX
-					const baseline = header ? edge + tallest * ASCENT : edge - tallest * DESCENT
+					const baseline = header ? edge + tallest * BAND_ASCENT : edge - tallest * BAND_DESCENT
 					let pen = x
 
 					for (const piece of pieces) {
@@ -1574,6 +1703,54 @@ class SheetPdfExport {
 
 		if (picture !== undefined) page.drawImage(picture, x, y, width, height)
 	}
+}
+
+// A box's path, its corners `radius` round (a quarter circle's control points, 0.5523 of the radius from its ends).
+function roundedRect(page: PdfPage, box: SheetBox, radius: number): PdfPage {
+	const { x, y, width, height } = box
+
+	if (radius === 0) return page.rect(x, y, width, height)
+
+	const right = x + width
+	const bottom = y + height
+	const k = radius * (1 - 0.5523)
+
+	return page
+		.moveTo(x + radius, y)
+		.lineTo(right - radius, y)
+		.curveTo(right - k, y, right, y + k, right, y + radius)
+		.lineTo(right, bottom - radius)
+		.curveTo(right, bottom - k, right - k, bottom, right - radius, bottom)
+		.lineTo(x + radius, bottom)
+		.curveTo(x + k, bottom, x, bottom - k, x, bottom - radius)
+		.lineTo(x, y + radius)
+		.curveTo(x, y + k, x + k, y, x + radius, y)
+		.closePath()
+}
+
+// What a view shows of the cells `first` to `last` of one axis: null when nothing. Placed as the painter places them,
+// all from the leading pane's origin when the first is before its end, and clipped to the panes they reach.
+function shownSpan(view: AxisView, first: number, last: number): { readonly start: number; readonly size: number } | null {
+	const { axis } = view
+	const lead = inLead(view, first)
+	const body = view.header + view.frozenSize
+	const at = screenOf(view, first)
+	const start = Math.max(lead ? view.header : body, at)
+	const size = Math.min(lead && last < view.first ? body : view.view, at + axis.offset(last + 1) - axis.offset(first)) - start
+
+	return size > 0 ? { start, size } : null
+}
+
+// A hyperlinked cell's box on the page (px), its whole merged block's: what shows of it in the view.
+function linkBox(sheet: PrintJobSheet, view: GridView, base: Matrix, cells: SheetRange): [number, number, number, number] | null {
+	const across = shownSpan(view.cols, cells.startCol, cells.endCol)
+	const down = shownSpan(view.rows, cells.startRow, cells.endRow)
+
+	if (across === null || down === null) return null
+
+	const x = sheet.layout.rightToLeft ? view.width - across.start - across.size : across.start
+
+	return [base[0] * x + base[4], base[3] * down.start + base[5], base[0] * across.size, base[3] * down.size]
 }
 
 // The page px per px of a placement: its larger scale.

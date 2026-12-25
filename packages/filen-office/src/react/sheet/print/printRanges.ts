@@ -31,8 +31,8 @@ export function wholeAxes(layout: SheetLayout, rows: SheetAxisLayout = layout.ro
 	return { rows: whole(rows, SHEET_MAX_ROWS), cols: whole(layout.cols, SHEET_MAX_COLS), scale: 1 }
 }
 
-export // Where a note shown all the time stands: its legacy drawing's anchor (columns and rows, offsets in px).
-function noteBox(note: SheetPrintNote, axes: { rows: GridAxis; cols: GridAxis }): SheetBox {
+// Where a note shown all the time stands: its legacy drawing's anchor (columns and rows, offsets in px).
+export function noteBox(note: SheetPrintNote, axes: { rows: GridAxis; cols: GridAxis }): SheetBox {
 	const { rows, cols } = axes
 	const anchor = note.anchor
 
@@ -55,22 +55,27 @@ export function printedNotes(notes: readonly SheetPrintNote[], setup: SheetPageS
 	return setup.cellComments === "asDisplayed" ? notes.filter(note => note.shown) : []
 }
 
+// How far a box may reach into a row (px) without taking it: under the 1/12 px that rows are sized to.
+const ROW_EDGE = 1 / 24
+
 // The used range grown over the sheet's objects and shown notes (Excel prints them past the last cell with content).
+// `rows`: the sizes the pages are cut by, when they are not the layout's (wholeAxes).
 export function withObjects(
 	used: SheetRange | null,
 	objects: readonly SheetDrawingObject[],
 	notes: readonly SheetPrintNote[],
-	layout: SheetLayout
+	layout: SheetLayout,
+	rows: SheetAxisLayout = layout.rows
 ): SheetRange | null {
 	if (objects.length === 0 && notes.length === 0) return used
 
-	const axes = wholeAxes(layout)
+	const axes = wholeAxes(layout, rows)
 	let out = used
 
 	for (const box of [...objects.map(object => printedBox(object, axes)), ...notes.map(note => noteBox(note, axes))]) {
 		if (box === null) continue
 
-		const endRow = axes.rows.indexAt(Math.max(0, box.y + box.height - 1))
+		const endRow = axes.rows.indexAt(Math.max(0, box.y + box.height - ROW_EDGE))
 		const endCol = axes.cols.indexAt(Math.max(0, box.x + box.width - 1))
 
 		out =
@@ -94,16 +99,18 @@ function sameRange(a: SheetRange | undefined, b: SheetRange | null): boolean {
 }
 
 // What prints of a sheet: the requested ranges, the used range grown over the objects and shown notes when the request
-// is the used range (a print area or a selection prints as it is), clamped where they reach the grid's end.
+// is the used range, or nothing on a sheet without one (a print area or a selection prints as it is), clamped where they
+// reach the grid's end. `rows` as withObjects.
 export function printRanges(
 	ranges: readonly SheetRange[],
 	used: SheetRange | null,
 	objects: readonly SheetDrawingObject[],
 	notes: readonly SheetPrintNote[],
-	layout: SheetLayout
+	layout: SheetLayout,
+	rows: SheetAxisLayout = layout.rows
 ): SheetRange[] {
-	const grown = withObjects(used, objects, notes, layout)
-	const grows = ranges.length === 1 && sameRange(ranges[0], used)
+	const grown = withObjects(used, objects, notes, layout, rows)
+	const grows = used === null ? ranges.length === 0 : ranges.length === 1 && sameRange(ranges[0], used)
 
 	return clampRanges(grows && grown !== null ? [grown] : ranges, grown)
 }

@@ -1,5 +1,6 @@
 import { ByteWriter } from "../pdfwrite/bytes"
 import { ContentBuilder, type Matrix } from "../pdfwrite/content"
+import { FAUX_ITALIC, fauxStroke, runGroups } from "../pdfwrite/fonts/faux"
 import type { PdfFontFaceRequest, PdfFontSet, PdfShapedText } from "../pdfwrite/fonts/fontSet"
 import { smallCapsPieces, type CapsPiece } from "../pdfwrite/fonts/smallCaps"
 import type { PdfGradient } from "../pdfwrite/shading"
@@ -123,8 +124,6 @@ export function pictureSource(
 
 const MAX_ITEMS = 200_000
 const MAX_RUNS = 50_000
-// Synthetic italic: the slant of a face drawn in place of an italic one.
-const FAUX_ITALIC = 0.21
 
 // The grey of a colour as SVG's saturate(0) gives it (Filter Effects 1 §feColorMatrix).
 export function grayRgba(color: number): number {
@@ -875,26 +874,24 @@ class DrawingPainter {
 		let natural = 0
 
 		for (const piece of pieces) {
-			const { runs } = piece.shaped
-			const faux = runs[0]
 			const pieceSize = size * piece.scale
 
-			if (runs.length > 0)
+			for (const { runs, offset, glyphs, fauxBold, fauxItalic } of runGroups(piece.shaped.runs))
 				page.text(runs, {
-					x: x + natural,
+					x: x + natural + (offset * pieceSize) / 1000 + glyphs * letter,
 					y,
 					size: pieceSize,
 					color: fill,
 					text: piece.text,
 					...(letter !== 0 && { letterSpacing: letter }),
-					...(faux?.fauxItalic === true && { transform: [1, 0, -FAUX_ITALIC, 1] }),
+					...(fauxItalic && { transform: [1, 0, -FAUX_ITALIC, 1] }),
 					...(stroked
 						? {
 								render: filled ? "fillStroke" : "stroke",
 								strokeColor: stroke,
 								strokeWidth: Math.max(0.1, (clamp(outline.width, 0, 100, 0.75) * size) / clamp(run.size, 1, 1000, 11))
 							}
-						: faux?.fauxBold === true && { render: "fillStroke", strokeWidth: pieceSize / 30 })
+						: fauxBold && { render: "fillStroke", strokeWidth: fauxStroke(pieceSize) })
 				})
 
 			natural += pieceWidth(piece, size, letter)

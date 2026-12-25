@@ -1,6 +1,14 @@
 import { BidiResolver, type BidiDirection } from "../text/bidi"
 import { BREAK_ALLOWED, BREAK_MANDATORY, BreakFinder } from "../text/lineBreak"
-import { PdfFontSet, type PdfFontAssets, type PdfFontFaceRequest, type PdfShapedText } from "../pdfwrite/fonts"
+import {
+	FAUX_ITALIC,
+	PdfFontSet,
+	fauxStroke,
+	runGroups,
+	type PdfFontAssets,
+	type PdfFontFaceRequest,
+	type PdfShapedText
+} from "../pdfwrite/fonts"
 import type { PdfPage } from "../pdfwrite/page"
 import { PdfWriter, type PdfAbortSignal, type PdfOutput } from "../pdfwrite/writer"
 import type { PdfFontMatch } from "./fontMatch"
@@ -62,7 +70,6 @@ export interface TextOverlay {
 
 // pdfwrite pages are in CSS px (96 per inch, y down); PDF points are 3/4 px.
 export const PX_PER_PT = 4 / 3
-const FAUX_ITALIC = 0.21
 
 export interface TextLine {
 	readonly start: number
@@ -175,22 +182,23 @@ export function drawShapedLine(
 		readonly color: number
 	}
 ): void {
-	if (shaped.runs.length === 0) return
-
 	const [dx, dy] = line.direction
 	const size = line.size * PX_PER_PT
-	const first = shaped.runs[0]
-	const shear = first?.fauxItalic === true ? FAUX_ITALIC : 0
 
-	page.text(shaped.runs, {
-		x: line.origin[0] * PX_PER_PT,
-		y: line.origin[1] * PX_PER_PT,
-		size,
-		color: line.color,
-		text,
-		...(dx !== 1 || shear !== 0 ? { transform: [dx, dy, -shear * dx - dy, dx - shear * dy] as const } : {}),
-		...(first?.fauxBold === true ? { render: "fillStroke" as const, strokeWidth: size / 30 } : {})
-	})
+	for (const { runs, offset, fauxBold, fauxItalic } of runGroups(shaped.runs)) {
+		const along = (offset * size) / 1000
+		const shear = fauxItalic ? FAUX_ITALIC : 0
+
+		page.text(runs, {
+			x: line.origin[0] * PX_PER_PT + along * dx,
+			y: line.origin[1] * PX_PER_PT + along * dy,
+			size,
+			color: line.color,
+			text,
+			...(dx !== 1 || shear !== 0 ? { transform: [dx, dy, -shear * dx - dy, dx - shear * dy] as const } : {}),
+			...(fauxBold ? { render: "fillStroke" as const, strokeWidth: fauxStroke(size) } : {})
+		})
+	}
 }
 
 // The writer's output as one buffer (an overlay is small: written in memory).

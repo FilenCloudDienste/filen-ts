@@ -200,7 +200,9 @@ export function inLead(view: AxisView, index: number): boolean {
 	return !view.split || (index >= view.frozenFirst && (index < view.first || index > view.last))
 }
 
-function placed(view: AxisView, index: number, lead: boolean): number {
+// Where `index` starts in the leading part's coordinates (`lead`) or the scrolled one's, also past what that part shows:
+// a neighbour whose text runs on into the part is placed by it.
+export function placed(view: AxisView, index: number, lead: boolean): number {
 	return lead
 		? view.header + view.axis.offset(index) - view.axis.offset(view.frozenFirst)
 		: view.header + view.frozenSize + view.axis.offset(index) - view.bodyStart - view.scroll
@@ -354,16 +356,8 @@ export function spanTiles(
 	colSpans: readonly [number, number][],
 	merges: readonly SheetRange[]
 ): number[] {
-	const tileRows = new Set<number>()
-	const tileCols = new Set<number>()
-
-	for (const [first, last] of rowSpans) for (const tile of shownTiles(view.rows.axis, first, last, TILE_ROWS)) tileRows.add(tile)
-	for (const [first, last] of colSpans) {
-		for (const tile of shownTiles(view.cols.axis, first, last, TILE_COLS)) tileCols.add(tile)
-
-		hiddenRunTiles(view.cols.axis, first, last, tileCols)
-	}
-
+	const tileRows = spanTileRows(view.rows.axis, rowSpans)
+	const tileCols = spanTileCols(view.cols.axis, colSpans)
 	const coordinates: number[] = []
 
 	for (const tileRow of tileRows) for (const tileCol of tileCols) coordinates.push(tileRow, tileCol)
@@ -378,6 +372,28 @@ export function spanTiles(
 			coordinates.push(Math.floor(merge.startRow / TILE_ROWS), Math.floor(merge.startCol / TILE_COLS))
 
 	return coordinates
+}
+
+// The tile rows holding a shown row of the spans.
+export function spanTileRows(axis: GridAxis, spans: readonly [number, number][]): ReadonlySet<number> {
+	const tiles = new Set<number>()
+
+	for (const [first, last] of spans) for (const tile of shownTiles(axis, first, last, TILE_ROWS)) tiles.add(tile)
+
+	return tiles
+}
+
+// The tile columns holding a shown column of the spans, and the hidden ones whose content stops running text.
+export function spanTileCols(axis: GridAxis, spans: readonly [number, number][]): ReadonlySet<number> {
+	const tiles = new Set<number>()
+
+	for (const [first, last] of spans) {
+		for (const tile of shownTiles(axis, first, last, TILE_COLS)) tiles.add(tile)
+
+		hiddenRunTiles(axis, first, last, tiles)
+	}
+
+	return tiles
 }
 
 // Text runs on across a hidden run of columns, stopping at hidden content, for up to CARRY_COLUMNS columns from
@@ -410,7 +426,7 @@ function addTiles(tiles: Set<number>, first: number, last: number): void {
 }
 
 // Whether a shown index of `first..last` lies inside one of the spans.
-function shownIn(axis: GridAxis, spans: readonly (readonly [number, number])[], first: number, last: number): boolean {
+export function shownIn(axis: GridAxis, spans: readonly (readonly [number, number])[], first: number, last: number): boolean {
 	return spans.some(([from, to]) => {
 		if (first > to || last < from) return false
 

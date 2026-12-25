@@ -198,16 +198,17 @@ describe.skipIf(UNO === undefined || corpusFiles().length === 0)("printed pages 
 
 					const layout = await opened.session.layout(summary.id)
 					const ranges: readonly SheetRange[] = settings.setup.printArea ?? (settings.used === null ? [] : [settings.used])
+					// The rows at the heights the file stores, as the print dialog lays them out.
+					const exact = await opened.session.query("print.rows", { sheet: summary.id })
 					// Objects grow the used range as the print dialog's pages do.
 					const clamped = printRanges(
 						ranges,
 						settings.used,
 						layout.extensions?.drawings?.objects.filter(object => !object.hidden) ?? [],
 						[],
-						layout
+						layout,
+						exact ?? layout.rows
 					)
-					// The rows at the heights the file stores, as the print dialog lays them out.
-					const exact = await opened.session.query("print.rows", { sheet: summary.id })
 					const printed =
 						clamped.length === 0
 							? null

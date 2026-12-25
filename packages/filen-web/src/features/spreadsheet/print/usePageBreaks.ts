@@ -30,7 +30,8 @@ async function readInputs({ session, sheet, layout }: PageBreakRequest): Promise
 		used,
 		printedObjects(layout, setup),
 		printedNotes(notes, setup),
-		layout
+		layout,
+		rows ?? layout.rows
 	)
 
 	return { layout, setup, ranges, rows: rows ?? layout.rows }

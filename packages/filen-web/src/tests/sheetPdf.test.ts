@@ -10,7 +10,10 @@ const downloads = vi.hoisted(() => [] as { name: string; blob: Blob }[])
 
 vi.mock("sonner", () => ({ toast }))
 vi.mock("@/lib/i18n", () => ({
-	i18n: { t: (key: string, values?: Record<string, unknown>) => (values === undefined ? key : `${key} ${JSON.stringify(values)}`) }
+	i18n: {
+		language: "fr",
+		t: (key: string, values?: Record<string, unknown>) => (values === undefined ? key : `${key} ${JSON.stringify(values)}`)
+	}
 }))
 vi.mock("@/lib/log", () => ({ log: { warn: vi.fn(), error: vi.fn() } }))
 vi.mock("@/lib/downloadBlob", () => ({
@@ -218,6 +221,14 @@ describe("a spreadsheet's PDF download", () => {
 		await downloadSheetPdf(session(job), REQUEST, "a.xlsx", "secret")
 
 		expect(job.mock.calls[0]?.[1]).toEqual({ request: REQUEST, password: "secret" })
+	})
+
+	it("prints a timeline's quarters and months in the app's words, as plain data for the worker", () => {
+		const active = { sheet: { id: 0, name: "One", state: "visible" } as never, setup: DEFAULT_PAGE_SETUP, used: null }
+		const labels = printRequests(formOf(DEFAULT_PAGE_SETUP), active, [active], [])?.[0]?.labels
+
+		expect(labels).toMatchObject({ quarter: 'preview:previewSheetTimelineQuarter {"quarter":"{quarter}"}', language: "fr" })
+		expect(structuredClone(labels)).toEqual(labels)
 	})
 
 	it("prints a chartsheet as its chart, whatever the scope", () => {

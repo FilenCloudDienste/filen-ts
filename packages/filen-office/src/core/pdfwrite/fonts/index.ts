@@ -1,4 +1,5 @@
 export { decodeFace, PdfFontAssetError, type PdfByteReader, type PdfByteStream, type PdfFontAssets } from "./assets"
+export { FAUX_ITALIC, fauxStroke, runGroups, type PdfRunGroup } from "./faux"
 export { FALLBACK_FAMILIES, PDF_FACES, type FallbackFamily, type PdfFaceFile } from "./faces.generated"
 export {
 	PdfFontLoadError,

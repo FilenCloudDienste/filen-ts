@@ -187,6 +187,26 @@ export class PdfFontSet {
 		})
 	}
 
+	// Whether the request's own face, once loaded, has every character of `text`: no part of such a text needs a fallback,
+	// whatever is around it (a part's fallback is not always the one the whole text takes).
+	covers(text: string, request: PdfFontFaceRequest): boolean {
+		this.live()
+
+		const { primary } = this.resolve(request)
+		const one = new Uint32Array(1)
+
+		for (let i = 0; i < text.length; i++) {
+			const cp = codePointAt(text, i, text.length)
+
+			one[0] = cp
+
+			if (cp > 0xffff) i++
+			if (!covers(primary, one)) return false
+		}
+
+		return true
+	}
+
 	shape(text: string, start: number, end: number, request: PdfFontFaceRequest, options: PdfShapeOptions): PdfShapedText {
 		this.live()
 

@@ -1,4 +1,11 @@
-import { type SheetAbortSignal, type SheetLayout, type SheetRenderStyle, type SheetTile } from "../../../core/sheet/protocol"
+import { appendAll } from "../../../core/arrays"
+import {
+	type SheetAbortSignal,
+	type SheetLayout,
+	type SheetRange,
+	type SheetRenderStyle,
+	type SheetTile
+} from "../../../core/sheet/protocol"
 // The query names these modules declare (print.tiles): types only, nothing of theirs runs from here.
 import type {} from "../../../core/sheet/session"
 import type { HeaderFooterValues } from "../../../core/sheet/print/headerFooter"
@@ -39,18 +46,16 @@ import {
 	bandVariant,
 	framePage,
 	paintPrintedCells,
-	pageTiles,
 	pageView,
 	placedPage,
 	PRINT_THEME,
 	printPageSvg,
 	type BandPictures
 } from "./printPage"
-import { planSlices, slicePage, SliceTiles, sliceView, smallPage, surveyPage, type TileFetch } from "./printSlices"
+import { pageMerges, pageRequests, planSlices, slicePage, SliceTiles, sliceView, surveyPage, type TileFetch } from "./printSlices"
 import { noteBox } from "./printRanges"
 import { escapeSvgText, SvgCanvas, xmlChars } from "./svgCanvas"
 import { slicerMarkup, timelineMarkup } from "./slicerMarkup"
-import type { TimelineText } from "../../../core/xlsx/slicers/periods"
 
 // A print as a list of pages over the grid model's session: each sheet cut into pages (and the pages listing its
 // notes, when it prints them at the end), then each page drawn as SVG once the tiles it shows are held, with the
@@ -103,6 +108,8 @@ function pageModel(live: SheetGridModel, sheet: PrintJobSheet, tiles: readonly S
 		}
 	})
 
+	// Done with the session: it holds all it draws, and showing formulas would read the active cell's tile.
+	model.dispose()
 	model.setShowFormulas(snapshot.showFormulas)
 
 	for (const tile of tiles) model.tiles.put(printedTile(tile, sheet.setup.errors))
@@ -156,13 +163,6 @@ async function drawingMarkup(job: PrintJob, drawing: SheetDrawingData, width: nu
 	return xmlChars(new XMLSerializer().serializeToString(svg))
 }
 
-// A printed timeline's month and quarter names.
-const MONTHS = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" })
-const TIMELINE_TEXT: TimelineText = {
-	month: month => MONTHS.format(Date.UTC(2000, month, 1)),
-	quarter: quarter => `Q${String(quarter + 1)}`
-}
-
 // An object drawn once per print: a slicer or timeline from its state (slicer.get, timeline.get), a chart through the
 // charts feature (chart.render, laid out at the object's size), a picture or shape through the drawings feature
 // (drawing.render). Null when it does not draw; a failure is also
@@ -185,7 +185,7 @@ function objectMarkup(job: PrintJob, sheet: PrintJobSheet, object: SheetDrawingO
 									.then(timeline =>
 										timeline === null
 											? null
-											: timelineMarkup(timeline, box.width, box.height, TIMELINE_TEXT, job.measure)
+											: timelineMarkup(timeline, box.width, box.height, sheet.labels, job.measure)
 									)
 
 					if (markup !== null) return markup
@@ -388,7 +388,14 @@ const knownStyles = new WeakMap<PrintJob, number>()
 
 // A large page's cells drawn slice by slice (printSlices.ts): tiles through print.tiles, which holds nothing for the
 // grid; the styles they bring are applied to the grid model.
-async function slicedCells(options: PrintRenderOptions, sheet: PrintJobSheet, page: PrintPage, index: number, id: string): Promise<string> {
+async function slicedCells(
+	options: PrintRenderOptions,
+	sheet: PrintJobSheet,
+	page: PrintPage,
+	merges: readonly SheetRange[],
+	index: number,
+	id: string
+): Promise<string> {
 	const { job } = options
 	const model = job.model
 	const aborted = (): void => {
@@ -410,11 +417,12 @@ async function slicedCells(options: PrintRenderOptions, sheet: PrintJobSheet, pa
 
 		return answer.tiles
 	}
-	const survey = await surveyPage(page, fetch, MAX_PAGE_CELLS, between)
+	const whole = pageView(sheet, page)
+	const survey = await surveyPage(whole, merges, fetch, MAX_PAGE_CELLS, between)
 
 	if (survey === null) throw new PrintPageTooLarge(index + 1)
 
-	const tiles = new SliceTiles(page, fetch, between)
+	const tiles = new SliceTiles(whole, merges, fetch, between)
 	let markup = ""
 
 	for (const [k, span] of planSlices(page, survey, sheet.layout.merges, SVG_SLICE_CELLS).entries()) {
@@ -422,13 +430,12 @@ async function slicedCells(options: PrintRenderOptions, sheet: PrintJobSheet, pa
 
 		const slice = slicePage(page, span, k === 0)
 		const { view, top } = sliceView(sheet, page, slice, k === 0)
-		const held = await tiles.take(slice)
+		const held = await tiles.take(view)
 		const sliceModel = pageModel(model, sheet, held)
 		const canvas = new SvgCanvas(`${id}-${String(k)}-`, job.measure)
 
 		paintPrintedCells(canvas, sliceModel, sheet, slice, options.theme ?? PRINT_THEME, undefined, view)
-		sliceModel.dispose()
-		tiles.drop(slice)
+		tiles.drop(view)
 		markup += top === 0 ? canvas.markup() : `<g transform="translate(0 ${String(top)})">${canvas.markup()}</g>`
 	}
 
@@ -464,20 +471,23 @@ export async function renderPrintPage(options: PrintRenderOptions, index: number
 		return framePage({ ...common, model: job.model }, found.notes === null ? "" : notesPageMarkup(found.sheet, found.notes))
 
 	const over = await overMarkup(job, found.sheet, found.page, id)
-	const coordinates = pageTiles(found.page)
+	const view = pageView(found.sheet, found.page)
+	const merges = pageMerges(view, found.sheet.layout.merges)
+	const requests = pageRequests(view, merges)
 
-	if (!smallPage(coordinates)) {
-		const cells = await slicedCells(options, found.sheet, found.page, index, id)
+	if (requests === null) {
+		const cells = await slicedCells(options, found.sheet, found.page, merges, index, id)
 
-		return placedPage({ ...common, model: job.model, page: found.page, over }, pageView(found.sheet, found.page), cells)
+		return placedPage({ ...common, model: job.model, page: found.page, over }, view, cells)
 	}
 
-	const tiles = await job.model.load(found.sheet.sheet, coordinates)
-	// Drawn in the turn the tiles landed: no frame of the grid evicts them first.
+	const tiles: SheetTile[] = []
+
+	for (const coordinates of requests) appendAll(tiles, await job.model.load(found.sheet.sheet, coordinates))
+
 	const model = pageModel(job.model, found.sheet, tiles)
 	const svg = printPageSvg({ ...common, model, page: found.page, measure: job.measure, over })
 
-	model.dispose()
 	// The grid trims its cache to what it shows on its next frame.
 	job.model.repaint()
 

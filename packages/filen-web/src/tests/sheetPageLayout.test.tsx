@@ -708,6 +708,26 @@ describe("page break preview", () => {
 		})
 	})
 
+	it("reaches over an object as far as the print does, by the rows' heights in the file", async () => {
+		// 13.2 pt rows, shown as 18 px and printed at 17.6: 756 px of a picture end in a later row on paper.
+		const model = await openGrid(await rowsBook(2, "13.2"), "xlsx")
+		const session = sessionOf(model)
+		const layout = await session.layout(0)
+		const anchor = { mode: "oneCell", from: { row: 1, col: 1, rowOff: 0, colOff: 0 }, cx: 952_500, cy: 756 * 9525 }
+		const object = { key: 1, kind: "shape", hidden: false, name: "", alt: "", stamp: "1", anchor }
+		const held = { ...layout, extensions: { ...layout.extensions, drawings: { objects: [object] } } } as unknown as typeof layout
+		const view = renderHook(() => usePageBreaks(model, 0, held, 0, true))
+
+		await waitFor(() => {
+			expect(view.result.current).not.toBeNull()
+		})
+
+		const last = view.result.current?.edges.filter(edge => edge.axis === "rows" && edge.after).at(-1)
+
+		// 17.6 + 756 px over 17.6 px rows.
+		expect(last?.index).toBe(43)
+	})
+
 	it("draws none on a chartsheet", async () => {
 		const model = await openGrid(await rowsBook(120, "15"), "xlsx")
 		const query = vi.spyOn(model.session, "query")
