@@ -884,6 +884,55 @@ describe("an ODS save of a block of linked cells", () => {
 	})
 })
 
+describe("an ODS save of a link on a cell showing no text", () => {
+	const url = "https://example.com/"
+	const LINKED = `<table:table-row><table:table-cell office:value-type="float" office:value="5"><text:p><text:a xlink:href="${url}" xlink:type="simple">5</text:a></text:p></table:table-cell></table:table-row>`
+
+	it("keeps the value, the format and the link of a number its date format shows nothing for", async () => {
+		for (const numFmt of ["yyyy-mm-dd", "[$-407]mmm-yy"])
+			for (const input of ["-9999999", "99999999"]) {
+				const { session, sheet } = await open({ body: table("One", LINKED) })
+				const ranges = [{ startRow: 0, startCol: 0, endRow: 0, endCol: 0 }]
+
+				expect((await session.command(set(sheet, 0, 0, input))).ok).toBe(true)
+				expect((await session.command({ type: "format.apply", sheet, ranges, patch: { numFmt } })).ok).toBe(true)
+
+				const back = await open(await saved(session))
+				const cell = { sheet: back.sheet, row: 0, col: 0 }
+
+				expect((await back.session.query("cell", cell))?.input).toBe((await session.query("cell", { ...cell, sheet }))?.input)
+				expect((await back.session.query("cell", cell))?.numFmt).toBe(numFmt)
+				expect((await back.session.query("link.get", cell))?.url).toBe(url)
+				// General again: the number itself.
+				expect(
+					(await back.session.command({ type: "format.apply", sheet: back.sheet, ranges, patch: { numFmt: "General" } })).ok
+				).toBe(true)
+				expect(await rows(await saved(back.session))).toEqual([[input]])
+				back.session.close()
+				session.close()
+			}
+	})
+
+	it("keeps the link of text of white space alone and of a formula's empty text", async () => {
+		for (const [input, shown] of [
+			["'  ", "  "],
+			['=""', ""]
+		] as const) {
+			const { session, sheet } = await open({ body: table("One", LINKED) })
+
+			expect((await session.command(set(sheet, 0, 0, input))).ok).toBe(true)
+
+			const written = await saved(session)
+			const back = await open(written)
+
+			expect((await back.session.query("link.get", { sheet: back.sheet, row: 0, col: 0 }))?.url).toBe(url)
+			expect((await rows(written))[0]?.[0] ?? "").toBe(shown)
+			back.session.close()
+			session.close()
+		}
+	})
+})
+
 describe("an ODS save of an edit inside a repeated run of empty rows", () => {
 	const style = (name: string, height: string): string =>
 		`<style:style style:name="${name}" style:family="table-row"><style:table-row-properties style:row-height="${height}" style:use-optimal-row-height="true"/></style:style>`

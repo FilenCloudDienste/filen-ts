@@ -339,7 +339,7 @@ function spanGate(document: XlsxDocument, source: OdsSource, writer: ContentWrit
 			features.links === null &&
 			// A sheet with no validation, before or now (columns moving still give it a plan, empty).
 			(features.validations === null ||
-				(features.validations.rows.size === 0 && features.validations.fresh.length === 0 && table.validationNames.size === 0))
+				(features.validations.spans.length === 0 && features.validations.fresh.length === 0 && table.validationNames.size === 0))
 		)
 	})
 }

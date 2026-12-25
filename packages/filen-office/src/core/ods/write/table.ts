@@ -720,13 +720,23 @@ export class TableWriter {
 		return sortedIn(this.featureRowsSorted, from, to)
 	}
 
-	// Whether spanRows holds every row of features: the save's proof of the rows written alone sees each change.
+	// Whether spanRows holds every row of features (its rows and spans): the save's proof of the rows written alone sees
+	// each change.
 	get featuresSpanned(): boolean {
 		let held = 0
 
 		for (const { target, count } of this.spanRows ?? []) held += this.featureRowsIn(target, target + count).length
 
-		return held === this.features.rows.size
+		if (held !== this.features.rows.size) return false
+
+		const spans = this.features.spans
+		let left = spans.reduce((rows, span) => rows + span.last - span.first + 1, 0)
+
+		for (const { target, count } of left === 0 ? [] : (this.spanRows ?? []))
+			for (let k = spanFrom(spans, target); k < spans.length && (spans[k]?.first ?? 0) < target + count; k++)
+				left -= Math.min(target + count - 1, spans[k]?.last ?? 0) - Math.max(target, spans[k]?.first ?? 0) + 1
+
+		return left === 0
 	}
 
 	private sourceProps(tag: Uint8Array, outline: number): SourceRowProps {
@@ -811,7 +821,7 @@ export class TableWriter {
 
 	// Whether a row of the source's is written again although no edit marked it.
 	private writtenAgain(row: number): boolean {
-		return row >= this.movedFrom || rowInSpans(this.restyled, row)
+		return row >= this.movedFrom || rowInSpans(this.restyled, row) || rowInSpans(this.features.spans, row)
 	}
 
 	// Whether a cell of format `xf` names its style, in a row whose cells take `rowXf` without one (-1: their column's).
@@ -901,15 +911,17 @@ export class TableWriter {
 
 			if (this.movedFrom > target && this.movedFrom < stop) special.add(this.movedFrom)
 
-			const restyled = this.restyled
+			let again = this.columnsMoved || stop > this.movedFrom
 
-			for (let k = spanFrom(restyled, target); k < restyled.length && (restyled[k]?.first ?? 0) < stop; k++) {
-				special.add(Math.max(target, restyled[k]?.first ?? 0))
-				if ((restyled[k]?.last ?? 0) + 1 < stop) special.add((restyled[k]?.last ?? 0) + 1)
-			}
+			for (const spans of [this.restyled, this.features.spans])
+				for (let k = spanFrom(spans, target); k < spans.length && (spans[k]?.first ?? 0) < stop; k++) {
+					again = true
+					special.add(Math.max(target, spans[k]?.first ?? 0))
+					if ((spans[k]?.last ?? 0) + 1 < stop) special.add((spans[k]?.last ?? 0) + 1)
+				}
 
-			// Rows alike only between where formats of empty cells and merges change.
-			if (this.columnsMoved || stop > this.movedFrom || (restyled[spanFrom(restyled, target)]?.first ?? stop) < stop) {
+			// Rows alike only between where formats of empty cells, merges and validations change.
+			if (again) {
 				this.model.styleRuns?.forEach(
 					{ startRow: target, startCol: 0, endRow: stop - 1, endCol: SHEET_MAX_COLS - 1 },
 					(startRow, _c, endRow) => {
@@ -918,11 +930,7 @@ export class TableWriter {
 					}
 				)
 
-				for (const merge of this.view.mergesBetween(target, stop)) {
-					const last = Math.min(merge.endRow + 1, stop - 1)
-
-					for (let row = Math.max(merge.startRow, target); row <= last; row++) special.add(row)
-				}
+				for (const row of sortedIn(this.coverBreaks(), target, stop)) special.add(row)
 			}
 
 			for (const runRow of this.view.runsIn(target, stop)) {
@@ -965,7 +973,7 @@ export class TableWriter {
 					this.columnsMoved ||
 					next >= this.movedFrom ||
 					respanned.includes(next) ||
-					(stored && rowInSpans(restyled, next))
+					(stored && this.writtenAgain(next))
 				) {
 					add({ kind: "rewrite", target: next, count: 1 })
 					row = next + 1
@@ -1193,7 +1201,7 @@ export class TableWriter {
 
 		// Rows regrouped: the groups go between the decisions' rows.
 		if (!this.columnsMoved || this.regroup || features.notes !== null || features.links !== null) return false
-		if (validations !== null && (validations.rows.size > 0 || validations.fresh.length > 0)) return false
+		if (validations !== null && (validations.spans.length > 0 || validations.fresh.length > 0)) return false
 
 		for (const decision of decisions) {
 			if (decision.kind !== "rewrite") continue
@@ -1448,8 +1456,10 @@ export class TableWriter {
 
 		for (let k = 0; k + 3 < quads.length; k += 4) last = Math.max(last, quads[k + 2] ?? 0)
 
-		// Rows a note, a link or a validation is on.
+		// Rows a note, a link, a merge or a validation changed on.
 		for (const row of this.features.rows) last = Math.max(last, row)
+
+		last = Math.max(last, this.features.spans.at(-1)?.last ?? -1)
 
 		// A new table's validations, whose rows none of the above names, its page breaks and print titles.
 		if (this.source === null) {
@@ -1474,19 +1484,16 @@ export class TableWriter {
 		const merges = this.view.mergesIn(from)
 		// Rows only covered by the same merges (none starting on them) are alike: their covered cells.
 		const inside = merges.every(merge => merge.startRow < from)
-		const lastInside = merges.reduce((last, merge) => Math.min(last, merge.endRow), SHEET_MAX_ROWS - 1)
-		// A new table's rows alike but for their validations' names hold the same ones up to the next break.
-		const validations = this.source === null ? this.features.validations : null
-		const featured = (row: number): boolean =>
-			validations === null ? this.featureColsOf(row).length > 0 || this.features.rows.has(row) : this.noteOrLink(row)
 
 		// A row starting a page stands alone: every row of a repeated one would.
 		const breaks = this.fresh.rowBreaks
 
-		if (cells.length === 0 && inside && !featured(from) && this.view.rowStyle(from) < 0 && breaks?.has(from) !== true) {
+		if (cells.length === 0 && inside && !this.noteOrLink(from) && this.view.rowStyle(from) < 0 && breaks?.has(from) !== true) {
 			// Empty rows alike: up to the next row with anything of its own, those of one run of formatted cells to its end.
 			let next = from + 1
-			const store = this.view.nextStoreRow(from + 1, styledTo < 0 ? to : Math.min(to, styledTo + 1))
+			const covers = this.coverBreaks()
+			const until = Math.min(to, styledTo < 0 ? to : styledTo + 1, covers[firstFrom(covers, from + 1)] ?? to)
+			const store = this.view.nextStoreRow(from + 1, until)
 
 			while (next < store) {
 				const other = this.view.rowProps(next)
@@ -1495,10 +1502,7 @@ export class TableWriter {
 					(styledTo < 0 && (runs?.lastAlike(next) ?? -1) >= 0) ||
 					other.flags !== props.flags ||
 					!sameHeight(other.heightPt, props.heightPt) ||
-					next > lastInside ||
-					(this.mergeBreaks().has(next) && !sameMerges(this.view.mergesIn(next), merges)) ||
-					featured(next) ||
-					validations?.breaks.has(next) === true ||
+					this.noteOrLink(next) ||
 					breaks?.has(next) === true
 				)
 					break
@@ -1542,20 +1546,29 @@ export class TableWriter {
 	// Columns of a row with a note or a link an edit changed, by row.
 	private featureCols: Map<number, number[]> | null = null
 
-	// Rows where the merges a row is in may change: each merge's first row and the row after its last.
-	private mergeBreaksSet: Set<number> | null = null
+	private coverBreakRows: Uint32Array | null = null
 
-	private mergeBreaks(): ReadonlySet<number> {
-		if (this.mergeBreaksSet === null) {
+	// Rows where the merges or the validations a row is in may change, ascending: each merge's first row (its anchor's)
+	// and the next, the row after its last, and the validations' breaks.
+	private coverBreaks(): Uint32Array {
+		if (this.coverBreakRows === null) {
 			const quads = this.model.merges
-			const breaks = new Set<number>()
+			const validations = this.features.validations?.breaks ?? new Set<number>()
+			const rows = new Uint32Array((quads.length / 4) * 3 + validations.size)
+			let at = 0
 
-			for (let k = 0; k + 3 < quads.length; k += 4) breaks.add(quads[k] ?? 0).add((quads[k + 2] ?? 0) + 1)
+			for (let k = 0; k + 3 < quads.length; k += 4) {
+				rows[at++] = quads[k] ?? 0
+				rows[at++] = (quads[k] ?? 0) + 1
+				rows[at++] = (quads[k + 2] ?? 0) + 1
+			}
 
-			this.mergeBreaksSet = breaks
+			for (const row of validations) rows[at++] = row
+
+			this.coverBreakRows = rows.sort()
 		}
 
-		return this.mergeBreaksSet
+		return this.coverBreakRows
 	}
 
 	// Whether a note or a link is on the row.
@@ -2206,10 +2219,6 @@ function closeLength(element: Uint8Array): number {
 	return element.length - k
 }
 
-function sameMerges(a: readonly { readonly startRow: number; readonly startCol: number }[], b: typeof a): boolean {
-	return a.length === b.length && a.every((merge, k) => merge.startRow === b[k]?.startRow && merge.startCol === b[k]?.startCol)
-}
-
 function sameHeight(a: number, b: number): boolean {
 	return a === b || (Number.isNaN(a) && Number.isNaN(b))
 }
@@ -2355,10 +2364,8 @@ function sourceFormulaOf(row: Uint8Array, cell: SourceCell, model: CellValue, re
 	return tagAttribute(row.subarray(cell.start, cell.openEnd), "table:formula")
 }
 
-// Those of ascending `rows` in [from, to), found by binary search.
-function sortedIn(rows: readonly number[], from: number, to: number): number[] {
-	if (rows.length === 0 || to <= from) return []
-
+// The index of the first of ascending `rows` at `from` or after (their count for none).
+function firstFrom(rows: ArrayLike<number>, from: number): number {
 	let low = 0
 	let high = rows.length
 
@@ -2369,9 +2376,14 @@ function sortedIn(rows: readonly number[], from: number, to: number): number[] {
 		else high = mid
 	}
 
+	return low
+}
+
+// Those of ascending `rows` in [from, to), found by binary search.
+function sortedIn(rows: ArrayLike<number>, from: number, to: number): number[] {
 	const out: number[] = []
 
-	for (let k = low; k < rows.length && (rows[k] ?? 0) < to; k++) out.push(rows[k] ?? 0)
+	for (let k = firstFrom(rows, from); k < rows.length && (rows[k] ?? 0) < to; k++) out.push(rows[k] ?? 0)
 
 	return out
 }

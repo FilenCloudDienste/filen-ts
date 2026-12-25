@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "../core/opc/index"
 import { openOds } from "../core/ods/open"
-import { SHEET_MAX_ROWS } from "../core/sheet/protocol"
+import type { SheetValidationRule } from "../core/sheet/dv/xlsx"
+import { SHEET_MAX_ROWS, type SheetCommand } from "../core/sheet/protocol"
 import type { SheetStore } from "../core/xlsx/model/store"
 import { RowFlag } from "../core/xlsx/model/types"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { createGridAxis } from "../react/sheet/axis"
-import { odsBytes, table } from "./odsFixtures"
+import { rowsOf } from "../core/ods/write/table"
+import { odsBytes, odsContent, table } from "./odsFixtures"
 import { IMMEDIATE } from "./sheetSessionFixtures"
 import { budget, cpuMs } from "./timing"
 
@@ -171,4 +173,175 @@ describe("an ODS file's repeats", () => {
 		expect(result.ok).toBe(true)
 		if (result.ok) expect(result.issues.some(issue => issue.kind === "link")).toBe(true)
 	}, 60_000)
+})
+
+// Rules and merges over whole columns change a million rows without cells: each stretch of them alike is one row
+// element, or the file would hold more cells than a workbook opens with.
+describe("an ODS save of rules and merges over formatted empty rows", () => {
+	const LAST = SHEET_MAX_ROWS - 1
+	const FORMAT =
+		'<style:style style:name="s0" style:family="table-cell" style:parent-style-name="Default"><style:table-cell-properties fo:background-color="#ff0000"/></style:style>'
+	const HEAD = Array.from(
+		{ length: 5 },
+		(_, row) =>
+			`<table:table-row><table:table-cell office:value-type="float" office:value="${String(row)}"><text:p>${String(row)}</text:p></table:table-cell><table:table-cell table:style-name="s0" table:number-columns-repeated="16383"/></table:table-row>`
+	).join("")
+	const COLUMN = '<table:table-column table:number-columns-repeated="16384"/>'
+	const FORMATTED_COLUMN = '<table:table-column table:default-cell-style-name="s0" table:number-columns-repeated="16384"/>'
+	const empty = (attributes: string): string =>
+		`<table:table-row table:number-rows-repeated="${String(SHEET_MAX_ROWS - 5)}"><table:table-cell${attributes} table:number-columns-repeated="16384"/></table:table-row>`
+	const SHEETS = [
+		["formatted rows", table("S", HEAD + empty(' table:style-name="s0"'), COLUMN)],
+		["formatted columns", table("S", HEAD + empty(""), FORMATTED_COLUMN)],
+		["formatted columns past the last row", table("S", HEAD, FORMATTED_COLUMN)]
+	] as const
+	const rule = (value2: string): SheetValidationRule => ({
+		type: "whole",
+		operator: "between",
+		value1: "1",
+		value2,
+		allowBlank: true,
+		inCellDropdown: true,
+		showInputMessage: false,
+		promptTitle: "",
+		prompt: "",
+		showErrorMessage: true,
+		errorStyle: "stop",
+		errorTitle: "",
+		error: ""
+	})
+	const range = (startCol: number, startRow = 0, endRow = LAST, endCol = startCol) => ({ startRow, startCol, endRow, endCol })
+	const set = (sheet: number, ranges: ReturnType<typeof range>[], value2: string | null): SheetCommand => ({
+		type: "validation.set",
+		sheet,
+		ranges,
+		rule: value2 === null ? null : rule(value2)
+	})
+
+	async function open(bytes: Uint8Array) {
+		const opened = await inThreadSheetHost().open(bytes, { kind: "ods", slicing: IMMEDIATE }, () => undefined)
+
+		if (opened.kind !== "opened") throw new Error(opened.kind === "failed" ? opened.message : opened.kind)
+
+		await opened.session.intent()
+
+		return { session: opened.session, sheet: opened.info.sheets[0]?.id ?? 0 }
+	}
+
+	// The sheet edited, saved and opened again with the default limits; its row elements few.
+	async function edited(bytes: Uint8Array, edits: (sheet: number) => readonly SheetCommand[]) {
+		const { session, sheet } = await open(bytes)
+
+		for (const edit of edits(sheet)) expect(await session.command(edit)).toMatchObject({ ok: true })
+
+		const saved = await session.save()
+
+		session.close()
+
+		if (!saved.ok) throw new Error(`${saved.reason}: ${saved.message}`)
+
+		const content = odsContent(saved.bytes)
+
+		expect(content.split("<table:table-row").length).toBeLessThan(20)
+		expect([...content.matchAll(/<table:table-row\b[^>]*>/g)].reduce((rows, [tag]) => rows + rowsOf(tag), 0)).toBe(SHEET_MAX_ROWS)
+
+		return { ...(await open(saved.bytes)), bytes: saved.bytes }
+	}
+
+	type Opened = Awaited<ReturnType<typeof edited>>
+
+	const limits = async ({ session, sheet }: Opened, cells: readonly (readonly [number, number])[]) => {
+		const out: (string | undefined)[] = []
+
+		for (const [row, col] of cells) out.push((await session.query("validation.rule", { sheet, row, col }))?.value2)
+
+		return out
+	}
+	const fills = async ({ session, sheet }: Opened) => {
+		const out: unknown[] = []
+
+		for (const [row, col] of [
+			[2, 7],
+			[600_000, 7],
+			[LAST, 9]
+		] as const)
+			out.push((await session.query("cell", { sheet, row, col }))?.fill)
+
+		return out
+	}
+
+	for (const [name, body] of SHEETS) {
+		const source = odsBytes({ automatic: FORMAT, body })
+
+		it(`sets a rule on a whole column over ${name}, and removes it again`, async () => {
+			const before = await open(source)
+			const ruled = await edited(source, sheet => [set(sheet, [range(7)], "100")])
+
+			expect(
+				await limits(ruled, [
+					[0, 7],
+					[5, 7],
+					[LAST, 7],
+					[LAST, 6],
+					[LAST, 8]
+				])
+			).toEqual(["100", "100", "100", undefined, undefined])
+
+			const plain = await edited(ruled.bytes, sheet => [set(sheet, [range(7)], null)])
+
+			expect(
+				await limits(plain, [
+					[0, 7],
+					[LAST, 7]
+				])
+			).toEqual([undefined, undefined])
+			expect(await fills(ruled)).toEqual(await fills({ ...before, bytes: source }))
+			expect(await fills(plain)).toEqual(await fills({ ...before, bytes: source }))
+			before.session.close()
+			ruled.session.close()
+			plain.session.close()
+		}, 60_000)
+
+		it(`sets rules on parts of columns over ${name}`, async () => {
+			const ruled = await edited(source, sheet => [
+				set(sheet, [range(7, 100, 500_000)], "100"),
+				set(sheet, [range(8, 1_000)], "200"),
+				set(sheet, [range(7, 2_000, 3_000)], null)
+			])
+
+			expect(
+				await limits(ruled, [
+					[99, 7],
+					[100, 7],
+					[999, 8],
+					[1_000, 8],
+					[1_999, 7],
+					[2_000, 7],
+					[3_000, 7],
+					[3_001, 7],
+					[500_000, 7],
+					[500_001, 7],
+					[LAST, 8]
+				])
+			).toEqual([undefined, "100", undefined, "200", "100", undefined, undefined, "100", "100", undefined, "200"])
+			ruled.session.close()
+		}, 60_000)
+
+		it(`merges two tall columns over ${name}, with a rule beside it`, async () => {
+			const merged = await edited(source, sheet => [
+				{ type: "merge.cells", sheet, ranges: [range(7, 0, 60_000, 8)], mode: "merge" },
+				set(sheet, [range(9, 50)], "100")
+			])
+
+			expect([...(await merged.session.layout(merged.sheet)).merges]).toEqual([0, 7, 60_000, 8])
+			expect(
+				await limits(merged, [
+					[49, 9],
+					[50, 9],
+					[LAST, 9]
+				])
+			).toEqual([undefined, "100", "100"])
+			merged.session.close()
+		}, 60_000)
+	}
 })

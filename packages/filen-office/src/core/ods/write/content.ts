@@ -409,6 +409,14 @@ export class ContentWriter implements StreamHandler {
 			const rows = new Set<number>([...view.marked, ...(this.plan.features?.get(entry.id)?.rows ?? [])])
 			const added = source === null ? this.plan.newTables?.get(entry.id) : undefined
 
+			// Rows a merge or a validation changed on: those held, and one of each run without cells.
+			for (const span of this.plan.features?.get(entry.id)?.spans ?? []) {
+				rows.add(span.first)
+
+				for (const row of view.storeRowsIn(span.first, span.last + 1)) rows.add(row)
+				for (const run of view.runsIn(span.first, span.last + 1)) rows.add(Math.max(run.first, span.first))
+			}
+
 			// A new table's page breaks: their rows, and their columns' styles.
 			for (const row of added?.rowBreaks ?? []) rows.add(row)
 			for (const col of added?.colBreaks ?? [])

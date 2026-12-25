@@ -1,4 +1,5 @@
 import type { SheetRange } from "../../sheet/protocol"
+import type { RowSpan } from "../../sheet/visibleRows"
 import { unwritableText } from "../../sheet/numfmt/edit"
 import { ruleFormulaAt } from "../../sheet/refs/formulaRefs"
 import { anchorOf } from "../../xlsx/edit/dv"
@@ -24,7 +25,8 @@ export interface SheetValidations {
 	name(row: number, col: number): string | undefined
 	// Where names change along a row: its rules' first columns and the columns after their last.
 	bounds(row: number): readonly number[]
-	readonly rows: ReadonlySet<number>
+	// The rows where names differ from the source's (ascending, apart), alike between two breaks.
+	readonly spans: readonly RowSpan[]
 	// Rows where the rules along a row change (each rule's first row and the row after its last), and the last row a
 	// rule is on (-1 for none).
 	readonly breaks: ReadonlySet<number>
@@ -525,7 +527,7 @@ export function* sheetValidationsSteps(
 	}
 
 	const cover = new RowCover(named)
-	const rows = new Set<number>()
+	const spans: { readonly first: number; last: number }[] = []
 	const breaks = new Set<number>()
 	let lastRow = -1
 
@@ -536,7 +538,7 @@ export function* sheetValidationsSteps(
 
 	// A new table's rows are all written: none differs from a source.
 	if (table !== null) {
-		// Between two bounds of either set the rows are covered alike: compared once per stretch, its rows taken whole.
+		// Between two bounds of either set the rows are covered alike: compared once per stretch, a span per stretch.
 		const edges = new Set<number>()
 
 		for (const rect of [...named, ...before]) edges.add(rect.range.startRow).add(rect.range.endRow + 1)
@@ -549,17 +551,21 @@ export function* sheetValidationsSteps(
 			if (k % RULES_PER_STEP === RULES_PER_STEP - 1) yield
 
 			const from = sorted[k] ?? 0
+			const last = (sorted[k + 1] ?? 0) - 1
 
 			if (now.cells(from) === was.cells(from)) continue
 
-			for (let row = from; row < (sorted[k + 1] ?? from); row++) rows.add(row)
+			const previous = spans[spans.length - 1]
+
+			if (previous !== undefined && previous.last + 1 === from) previous.last = last
+			else spans.push({ first: from, last })
 		}
 	}
 
 	return {
 		name: (row, col) => cover.name(row, col),
 		bounds: row => cover.bounds(row),
-		rows,
+		spans,
 		breaks,
 		lastRow,
 		fresh

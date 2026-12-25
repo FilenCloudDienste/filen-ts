@@ -492,9 +492,10 @@ export function cellMarkup(cell: CellValue, parts: CellParts): string {
 			break
 	}
 
-	// A link on a cell without text: on an empty paragraph (the reader takes a cell's first text:a, §6.1.8).
-	if (body === "" && parts.link !== undefined)
-		body = `<text:p><text:a xlink:href="${escapeAttribute(parts.link)}" xlink:type="simple"/></text:p>`
+	// A link no text took (a cell without any, or showing none): empty, at the end of the last paragraph (the reader
+	// takes a cell's first text:a, §6.1.8).
+	if (parts.link !== undefined && !body.includes("<text:a "))
+		body = `${body === "" ? "<text:p>" : body.slice(0, -"</text:p>".length)}<text:a xlink:href="${escapeAttribute(parts.link)}" xlink:type="simple"/></text:p>`
 
 	const content = (parts.note ?? "") + body + parts.kept
 

@@ -9,6 +9,7 @@ import { CellKind, type XlsxSection, type XlsxSheetModel, type XlsxWorkbookModel
 import type { SheetStore } from "../../xlsx/model/store"
 import { RangeIndex } from "../../sheet/cf/ranges"
 import { SHEET_MAX_ROWS, type SheetId, type SheetRange } from "../../sheet/protocol"
+import type { RowSpan } from "../../sheet/visibleRows"
 import { decodeUtf8, encodeUtf8, escapeText, NodeKind, parseXml, type XmlDocument } from "../../xml/index"
 import type { OdsSource, OdsTableSource } from "../source"
 import { SourceAxis } from "./axis"
@@ -47,8 +48,11 @@ export interface SheetFeatures {
 	readonly validations: SheetValidations | null
 	// Cells whose shapes a drawing edit changed, by target "row,col" (drawings/write.ts).
 	readonly shapes?: ReadonlyMap<string, CellShapeEdit>
-	// Target rows a change of these is on.
+	// Target rows a change of the notes, links or shapes is on.
 	readonly rows: ReadonlySet<number>
+	// Target rows a merge or a validation changed on (ascending, apart), which a whole column's makes a million: alike
+	// but where a merge or a validation starts or ends (TableWriter.coverBreaks).
+	readonly spans: readonly RowSpan[]
 }
 
 // A cell's shapes as an edit left them: elements it holds as written each replaced ("" removes it), and elements
@@ -58,7 +62,7 @@ export interface CellShapeEdit {
 	readonly add: string
 }
 
-export const NO_FEATURES: SheetFeatures = { notes: null, links: null, validations: null, rows: new Set() }
+export const NO_FEATURES: SheetFeatures = { notes: null, links: null, validations: null, rows: new Set(), spans: [] }
 
 function key(row: number, col: number): string {
 	return `${row},${col}`
@@ -426,6 +430,20 @@ function differing<T>(a: ReadonlyMap<string, T>, b: ReadonlyMap<string, T>, same
 	for (const cell of b.keys()) if (!a.has(cell)) into.add(Number(cell.split(",")[0]))
 }
 
+// Spans in any order as ascending ones apart.
+function apart(spans: RowSpan[]): RowSpan[] {
+	const out: { readonly first: number; last: number }[] = []
+
+	for (const { first, last } of spans.sort((a, b) => a.first - b.first)) {
+		const previous = out[out.length - 1]
+
+		if (previous !== undefined && first <= previous.last + 1) previous.last = Math.max(previous.last, last)
+		else out.push({ first, last })
+	}
+
+	return out
+}
+
 // A sheet's notes as the save has them, by cell.
 export async function currentNotes(workbook: XlsxWorkbookModel, source: OdsSource, model: XlsxSheetModel): Promise<Map<string, NoteState>> {
 	const comments = relationshipsOf(workbook, model).find(relationship => relationship.type === COMMENTS_TYPE)
@@ -481,6 +499,7 @@ export async function sheetFeatures(
 	const rowAxis = model instanceof OdsSheet ? model.rowAxis : SourceAxis.identity(0)
 	const colAxis = model instanceof OdsSheet ? model.colAxis : SourceAxis.identity(0)
 	const rows = new Set<number>()
+	const spans: RowSpan[] = []
 	const relationships = relationshipsOf(workbook, model)
 	let notes: Map<string, NoteState> | null = null
 	let links: SheetLinks | null = null
@@ -540,8 +559,8 @@ export async function sheetFeatures(
 
 	// Merges: the rows of each one that differs from the source's (its anchor's spans, its covered cells).
 	if (table === null || model.merges !== table.merges) {
-		const quads = (merges: Uint32Array, map: (row: number, col: number) => [number, number] | null): Map<string, readonly number[]> => {
-			const out = new Map<string, readonly number[]>()
+		const quads = (merges: Uint32Array, map: (row: number, col: number) => [number, number] | null): Map<string, RowSpan> => {
+			const out = new Map<string, RowSpan>()
 
 			for (let k = 0; k + 3 < merges.length; k += 4) {
 				const start = map(merges[k] ?? 0, merges[k + 1] ?? 0)
@@ -549,7 +568,7 @@ export async function sheetFeatures(
 
 				if (start === null || end === null) continue
 
-				out.set(`${start[0]},${start[1]},${end[0]},${end[1]}`, [start[0], end[0]])
+				out.set(`${start[0]},${start[1]},${end[0]},${end[1]}`, { first: start[0], last: end[0] })
 			}
 
 			return out
@@ -557,19 +576,16 @@ export async function sheetFeatures(
 		const now = quads(model.merges, (row, col) => [row, col])
 		const before =
 			table === null
-				? new Map<string, readonly number[]>()
+				? new Map<string, RowSpan>()
 				: quads(table.merges, (row, col) => {
 						const r = rowAxis.target(row)
 						const c = colAxis.target(col)
 
 						return r < 0 || c < 0 ? null : [r, c]
 					})
-		const mark = (span: readonly number[]): void => {
-			for (let row = span[0] ?? 0; row <= (span[1] ?? -1); row++) rows.add(row)
-		}
 
-		for (const [key, span] of now) if (!before.has(key)) mark(span)
-		for (const [key, span] of before) if (!now.has(key)) mark(span)
+		for (const [key, span] of now) if (!before.has(key)) spans.push(span)
+		for (const [key, span] of before) if (!now.has(key)) spans.push(span)
 	}
 
 	const validations = await runSliced(
@@ -577,9 +593,9 @@ export async function sheetFeatures(
 		clock
 	)
 
-	for (const row of validations?.rows ?? []) rows.add(row)
+	for (const span of validations?.spans ?? []) spans.push(span)
 
-	return { notes, links, validations, rows }
+	return { notes, links, validations, rows, spans: apart(spans) }
 }
 
 // A sheet's validations as the save has them, as rectangles naming their rules.
