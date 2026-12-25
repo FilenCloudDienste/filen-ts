@@ -776,6 +776,163 @@ describe("ReflowView", () => {
 		expect(presses).toHaveLength(1)
 	})
 
+	// Text at 10 px a character and 20 px a line, each paragraph on its own line: nothing is laid out in happy-dom.
+	// Returns how often the press measured text.
+	function pressText(shown: string, at = 0, past = 0): number {
+		const scrolled = [...scroller.querySelectorAll("p.fo-docx-reflow-p")]
+		const rects = (text: globalThis.Node): DOMRect[] => {
+			const line = text.parentElement?.closest("p") ?? null
+
+			if (line === null) return []
+
+			const before = document.createRange()
+
+			before.setStart(line, 0)
+			before.setEnd(text, 0)
+
+			return [new DOMRect(before.toString().length * 10, scrolled.indexOf(line) * 20, (text.textContent ?? "").length * 10, 20)]
+		}
+		const spy = vi.spyOn(Range.prototype, "getClientRects").mockImplementation(function (this: Range) {
+			return rects(this.startContainer) as unknown as DOMRectList
+		})
+		const texts = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT)
+		let found: globalThis.Node | undefined
+
+		for (let text = texts.nextNode(), left = at; text !== null; text = texts.nextNode())
+			if (text.textContent === shown && left-- === 0) found = text
+
+		const box = found === undefined ? undefined : rects(found)[0]
+
+		const parent = found?.parentElement ?? null
+
+		if (parent === null || box === undefined) throw new Error(`no "${shown}"`)
+
+		// Beside the text the press is on its paragraph.
+		const target = past > 0 ? parent.closest("p") : parent
+		const init = { bubbles: true, cancelable: true, button: 0, pointerType: "mouse", clientY: box.top + 10 }
+
+		target?.dispatchEvent(new PointerEvent("pointerdown", { ...init, clientX: past > 0 ? box.right + past : box.left + 2 }))
+
+		const measured = spy.mock.calls.length
+
+		spy.mockRestore()
+
+		return measured
+	}
+
+	const formSdt = (id: number, properties: string, content: string): string =>
+		`<w:sdt><w:sdtPr><w:id w:val="${String(id)}"/>${properties}</w:sdtPr><w:sdtContent>${content}</w:sdtContent></w:sdt>`
+	const formRun = (text: string): string => `<w:r><w:t>${text}</w:t></w:r>`
+	const FORM_CHECKBOX = '<w14:checkbox><w14:checked w14:val="0"/></w14:checkbox>'
+	const FORM_DATE = '<w:date><w:dateFormat w:val="yyyy"/><w:lid w:val="en-GB"/></w:date>'
+
+	const LEGACY =
+		'<w:r><w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="List"/><w:enabled/><w:ddList><w:listEntry w:val="Old"/></w:ddList></w:ffData></w:fldChar></w:r>' +
+		'<w:r><w:instrText xml:space="preserve"> FORMDROPDOWN </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>' +
+		'<w:r><w:t>Old</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>'
+
+	it("hits the content control pressed where controls touch", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:p>${formSdt(1, FORM_CHECKBOX, formRun("\u2610"))}${formSdt(2, FORM_CHECKBOX, formRun("\u2610"))}${formSdt(3, FORM_DATE, formRun("2026"))}${LEGACY}</w:p>`
+			})
+		)
+		const hits: DocxObjectPress["hit"][] = []
+
+		open(editor, {
+			interactions: {
+				control: press => {
+					hits.push(press.hit)
+
+					return true
+				}
+			}
+		})
+
+		pressText("\u2610", 0)
+		pressText("\u2610", 1)
+		pressText("2026")
+		pressText("Old")
+		expect(hits).toEqual([
+			{ kind: "control", story: 0, pos: 1, part: "checkbox" },
+			{ kind: "control", story: 0, pos: 2, end: 3, part: "checkbox" },
+			{ kind: "control", story: 0, pos: 3, end: 7, part: "date" },
+			{ kind: "control", story: 0, pos: 7, atom: true, part: "list" }
+		])
+	})
+
+	it("hits a checkbox a rich text control starts with at its glyph only, not at the label", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({ body: `<w:p>${formSdt(1, "", formSdt(2, FORM_CHECKBOX, formRun("\u2610")) + formRun("agree"))}</w:p>` })
+		)
+		const hits: DocxObjectPress["hit"][] = []
+
+		open(editor, {
+			interactions: {
+				control: press => {
+					hits.push(press.hit)
+
+					return true
+				}
+			}
+		})
+
+		pressText("agree")
+		expect(hits).toEqual([])
+		pressText("\u2610")
+		expect(hits).toEqual([{ kind: "control", story: 0, pos: 1, part: "checkbox" }])
+	})
+
+	it("hits a content control around its paragraph at its text, not beside it or at its list number", async () => {
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body:
+					p("Before") +
+					formSdt(1, FORM_CHECKBOX, `<w:p>${formRun("\u2610")}</w:p>`) +
+					formSdt(2, FORM_DATE, `<w:p>${formRun("2026")}${formSdt(3, "<w:text/>", formRun("text"))}</w:p>`) +
+					formSdt(4, FORM_DATE, formSdt(5, "", `<w:p>${formRun("rich")}</w:p>`) + p("behind"))
+			})
+		)
+		const hits: DocxObjectPress["hit"][] = []
+
+		open(editor, {
+			interactions: {
+				control: press => {
+					hits.push(press.hit)
+
+					return true
+				}
+			}
+		})
+
+		const box = paragraphPos(editor, 1) + 2
+
+		pressText("\u2610", 0, 30)
+		pressText("Before")
+		expect(hits).toEqual([])
+		pressText("\u2610")
+		expect(hits).toEqual([{ kind: "control", story: 0, pos: box, part: "checkbox" }])
+		expect(editor.body.session.state.doc.resolve(box).parent.isTextblock).toBe(true)
+		pressText("2026")
+		expect(hits[1]).toEqual({ kind: "control", story: 0, pos: paragraphPos(editor, 2) + 2, part: "date" })
+		// Form commands act on the control inside.
+		pressText("text")
+		// A control no press acts on is not measured.
+		expect(pressText("rich")).toBe(0)
+		pressText("behind")
+		expect(hits).toHaveLength(2)
+
+		act(() => {
+			editor.select({ pos: box, affinity: 1, page: 0, line: 0, atom: false })
+			void editor.execute({ type: "list.numbered" })
+		})
+
+		pressText("1.")
+		expect(hits).toHaveLength(2)
+		pressText("\u2610")
+		expect(hits).toHaveLength(3)
+	})
+
 	it("shows tracked changes per revision view and comments as highlights that open their thread", async () => {
 		const { editor } = await pagedEditor(
 			buildDocx({

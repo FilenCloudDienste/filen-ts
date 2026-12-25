@@ -1,10 +1,11 @@
-import type { Node } from "prosemirror-model"
+import type { Mark, Node } from "prosemirror-model"
 import { EditorState, TextSelection, type Selection as EditorSelection, type Transaction } from "prosemirror-state"
 import { Mapping, StepMap } from "prosemirror-transform"
 import { DecorationSet, EditorView } from "prosemirror-view"
-import { DocxDocBuilder, FormatResolver, isWriteCommand, type DocxEditorSession } from "../../../core/docx/edit/index"
+import { DocxDocBuilder, FormatResolver, docxSchema, isWriteCommand, type DocxEditorSession } from "../../../core/docx/edit/index"
 import type { Story } from "../../../core/docx/model/story"
-import { inlineControlAround, legacyFieldOf, type ControlInfo } from "../../../core/docx/forms/controls"
+import { blockControlAround, controlAround, controlKey, inlineControlAround, legacyFieldOf } from "../../../core/docx/forms/controls"
+import { controlPress } from "../../../core/docx/forms/hits"
 import { RevisionView } from "../../../core/docx/model/kinds"
 import { equationView } from "../../../core/docx/layout/objects"
 import { ALL_REVISION_MARKS, commentShown, modelAuthors, sameRevisionMarks, type RevisionMarks } from "../../../core/docx/layout/styles"
@@ -116,6 +117,7 @@ interface Target {
 	readonly kind: ObjectHitKind
 	readonly session: ReflowSource
 	readonly getPos: () => number | undefined
+	readonly mark: Mark | undefined
 }
 
 interface Press {
@@ -125,12 +127,22 @@ interface Press {
 	readonly time: number
 }
 
-function controlPart(info: ControlInfo): string | undefined {
-	if (info.checkbox !== null) return "checkbox"
-	if (info.type === "dropDownList" || info.type === "comboBox") return "list"
-	if (info.date !== null) return "date"
+// Whether a point on screen is on text `element` shows (its content's: not a list number drawn before it).
+function onText(element: Element, clientX: number, clientY: number): boolean {
+	const document = element.ownerDocument
+	const texts = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+	const range = document.createRange()
 
-	return undefined
+	for (let text = texts.nextNode(); text !== null; text = texts.nextNode()) {
+		if ((text.parentElement?.closest(".ProseMirror-widget") ?? null) !== null) continue
+
+		range.selectNodeContents(text)
+
+		for (const rect of range.getClientRects())
+			if (clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom) return true
+	}
+
+	return false
 }
 
 // The positions an edit replaced, as one step map from `before` to `after` (for decorations kept through a
@@ -1126,8 +1138,8 @@ export class ReflowView implements ReflowNodeHost {
 		this.stories.set(mount, story)
 	}
 
-	target(element: HTMLElement, kind: ObjectHitKind, session: ReflowSource, getPos: () => number | undefined): void {
-		this.targets.set(element, { kind, session, getPos })
+	target(element: HTMLElement, kind: ObjectHitKind, session: ReflowSource, getPos: () => number | undefined, mark?: Mark): void {
+		this.targets.set(element, { kind, session, getPos, mark })
 	}
 
 	// Editing moves to the story of the view that took focus or input.
@@ -1678,6 +1690,8 @@ export class ReflowView implements ReflowNodeHost {
 	// What a press at `target` hits: an object's element, a commented range, a content control.
 	private hitAt(target: EventTarget | null, clientX: number, clientY: number): ObjectHit | undefined {
 		let element = target instanceof Element ? target : null
+		// The innermost control around the paragraph pressed was asked: form commands act on no outer one.
+		let block = false
 
 		while (element !== null && element !== this.scroller) {
 			const comment = element instanceof HTMLElement ? element.dataset["foComment"] : undefined
@@ -1699,7 +1713,14 @@ export class ReflowView implements ReflowNodeHost {
 			if (found !== undefined) {
 				const pos = found.getPos()
 
-				return pos === undefined ? undefined : this.objectHit(found, pos)
+				if (pos === undefined) return undefined
+				if (found.session.state.doc.nodeAt(pos)?.type !== docxSchema.nodes.sdt) return this.objectHit(found, pos)
+
+				const hit = block ? undefined : this.blockControlHit(found, pos)
+
+				if (hit !== undefined && onText(element, clientX, clientY)) return hit
+
+				block = true
 			}
 
 			element = element.parentElement
@@ -1719,22 +1740,49 @@ export class ReflowView implements ReflowNodeHost {
 			const field = node === null ? undefined : legacyFieldOf(session.story.part, node)
 
 			if (field !== undefined && field.type !== "FORMTEXT")
-				return { kind: "control", story, pos, part: field.type === "FORMCHECKBOX" ? "checkbox" : "list" }
+				return {
+					kind: "control",
+					story,
+					pos,
+					// A caret there is in the content control ending there.
+					...(inlineControlAround(session.story.part, doc, pos, pos) === undefined ? {} : { atom: true as const }),
+					part: field.type === "FORMCHECKBOX" ? "checkbox" : "list"
+				}
 
 			return { kind: "field", story, pos }
 		}
 
 		if (found.kind === "control") {
-			const around = inlineControlAround(session.story.part, doc, pos, pos)
-			const part = around === undefined ? undefined : controlPart(around.info)
+			const part = session.story.part
+			// The control at `pos` starts there: not one ending there. The caret goes to its start.
+			const around = inlineControlAround(part, doc, pos, pos + 1)
 
-			return around === undefined || part === undefined ? undefined : { kind: "control", story, pos: around.from, part }
+			// Pressed on its own text after a control it starts with.
+			if (around === undefined || (found.mark !== undefined && controlKey(around.holder) !== controlKey(found.mark))) return undefined
+
+			const press = controlPress(part, doc, around, around.from)
+
+			return press === undefined ? undefined : { kind: "control", story, ...press }
 		}
 
 		// A note's reference shows the note itself here: a press on it is a press on the text.
 		if (found.kind === "noteRef") return undefined
 
 		return { kind: found.kind, story, pos }
+	}
+
+	// The control around paragraphs whose node is at `pos`.
+	private blockControlHit(found: Target, pos: number): ObjectHit | undefined {
+		const session = found.session
+		const part = session.story.part
+		const doc = session.state.doc
+		const around = blockControlAround(part, doc, pos + 1, pos + 1)
+		const press = around === undefined ? undefined : controlPress(part, doc, around, pos + 1)
+
+		// A control in this one where the caret goes would take the commands.
+		return press === undefined || controlAround(part, doc, press.pos, press.pos)?.pos !== around?.pos
+			? undefined
+			: { kind: "control", story: session.story.story.index, ...press }
 	}
 
 	// Calls the app's handler for the object at a press; true when it took it.

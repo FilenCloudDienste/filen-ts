@@ -47,8 +47,9 @@ export interface ReflowNodeHost {
 	// `refresh` is called when the faces the document's fonts draw with, the revision view or the reading labels
 	// change; the returned function stops that.
 	live(refresh: () => void): () => void
-	// A press on `element` hits an object of `kind` at the position `getPos` gives (in `session`'s story).
-	target(element: HTMLElement, kind: ObjectHitKind, session: ReflowSource, getPos: () => number | undefined): void
+	// A press on `element` hits an object of `kind` at the position `getPos` gives (in `session`'s story): the control
+	// of `mark`, if given, others may start at the same place.
+	target(element: HTMLElement, kind: ObjectHitKind, session: ReflowSource, getPos: () => number | undefined, mark?: Mark): void
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
@@ -250,8 +251,10 @@ export function reflowNodeViews(host: ReflowNodeHost, session: ReflowSource): Re
 				}
 			}
 		},
-		sdt: () => {
+		sdt: (_node, _view, getPos) => {
 			const dom = element("div", "fo-docx-reflow-sdt")
+
+			host.target(dom, "control", session, getPos)
 
 			return { dom, contentDOM: dom }
 		},
@@ -588,16 +591,22 @@ export function reflowMarkViews(host: ReflowNodeHost, session: ReflowSource): Re
 	views["deletion"] = revision("del", "fo-docx-reflow-del")
 	views["move_from"] = revision("del", "fo-docx-reflow-del fo-docx-reflow-moved")
 	views["link"] = () => ({ dom: element("span", "fo-docx-reflow-link") })
-	views["content_control"] = (_mark, view: EditorView) => {
+	views["content_control"] = (mark: Mark, view: EditorView) => {
 		const dom = element("span", "fo-docx-reflow-control")
 
-		host.target(dom, "control", session, () => {
-			try {
-				return view.posAtDOM(dom, 0)
-			} catch {
-				return undefined
-			}
-		})
+		host.target(
+			dom,
+			"control",
+			session,
+			() => {
+				try {
+					return view.posAtDOM(dom, 0)
+				} catch {
+					return undefined
+				}
+			},
+			mark
+		)
 
 		return { dom }
 	}

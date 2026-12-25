@@ -45,11 +45,55 @@ export interface DocxObjectControlProps extends DocxInputChannelProps {
 // cannot change says why. Insert ▸ Form control ▸ Dropdown list asks here for the new list's items.
 
 // Puts the caret in the pressed control (the form commands act on the selection's): at the press on the pages,
-// at the control in the reflowed view (a press there has no page).
+// at the control in the reflowed view (a press there has no page). Selects the control where a caret could be in
+// one touching it.
 function placeCaret(editor: PagedEditor, press: DocxObjectPress): void {
-	const hit = press.page >= 0 ? editor.hitTest(press.page, press.x, press.y) : undefined
+	const { pos, end, atom } = press.hit
+	const at = { pos, affinity: 1, page: Math.max(0, press.page), line: 0, atom: atom === true } as const
 
-	editor.select(hit ?? { pos: press.hit.pos, affinity: 1, page: Math.max(0, press.page), line: 0, atom: false })
+	if (end !== undefined) {
+		editor.selectRange(pos, { ...at, pos: end })
+	} else {
+		editor.select((atom !== true && press.page >= 0 ? editor.hitTest(press.page, press.x, press.y) : undefined) ?? at)
+	}
+}
+
+// A press whose control may be selected, and whether a command changed the control since.
+interface HeldPress {
+	readonly press: DocxObjectPress
+	readonly changed: boolean
+}
+
+// A control selected for a press that is over gets a caret again (typing would replace it), unless something else was
+// selected since: where the press was, or at the control's start once its content changed.
+function releaseControl(editor: PagedEditor, { press, changed }: HeldPress): void {
+	const { hit, page, x, y } = press
+
+	if (hit.end === undefined && hit.atom !== true) {
+		return
+	}
+
+	const at = editor.selection()
+
+	if (!at.empty && at.from === hit.pos && editor.activeStory === hit.story) {
+		editor.select(
+			(!changed && hit.atom !== true && page >= 0 ? editor.hitTest(page, x, y) : undefined) ?? {
+				pos: hit.pos,
+				affinity: 1,
+				page: Math.max(0, page),
+				line: 0,
+				atom: false
+			}
+		)
+	}
+}
+
+// Selects the start of the pressed control again: a tracked replacement leaves the caret after the control, where one
+// touching it would be the selection's.
+function keepControl(editor: PagedEditor, { hit, page }: DocxObjectPress): void {
+	if (hit.end !== undefined) {
+		editor.selectRange(hit.pos, { pos: hit.pos + 1, affinity: 1, page: Math.max(0, page), line: 0, atom: false })
+	}
 }
 
 const TODAY_ISO_LENGTH = 10
@@ -72,9 +116,17 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 	// What the press's effect uses as it is now (it runs once per press).
 	const latest = useLatestRef({ readOnly, execute, onPressDone })
 	const listRef = useRef<HTMLDivElement | null>(null)
+	// The press whose control may be selected until it is over.
+	const held = useRef<HeldPress | null>(null)
 
 	// A press puts the caret in its control; a checkbox that can change is ticked at once.
 	useEffect(() => {
+		if (held.current !== null) {
+			releaseControl(editor, held.current)
+		}
+
+		held.current = press === null ? null : { press, changed: false }
+
 		if (press === null) {
 			return
 		}
@@ -89,6 +141,9 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 
 		if (press.hit.part === "checkbox" && !now.readOnly && at.context.control?.locked === null && at.enabled["control.check"]) {
 			now.execute({ type: "control.check" })
+			// It waits for the author's name, as in `change`.
+			held.current = at.review.authorNeeded ? null : { press, changed: true }
+
 			now.onPressDone()
 		}
 	}, [press, editor, latest])
@@ -104,8 +159,21 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 		setClosed(press)
 		onPressDone()
 	}
-	const run = (command: DocxEditorCommand): void => {
+	const change = (command: DocxEditorCommand): void => {
 		execute(command)
+
+		// A command waiting for the author's name runs on what is selected then.
+		if (press === null || editor.snapshot().review.authorNeeded) {
+			held.current = null
+
+			return
+		}
+
+		held.current = { press, changed: true }
+		keepControl(editor, press)
+	}
+	const run = (command: DocxEditorCommand): void => {
+		change(command)
 		close()
 	}
 	const itemsEditable = why === null && control?.kind === "control" && enabled?.["control.items"] === true
@@ -179,7 +247,7 @@ export function DocxFormControls({ editor, snapshot, readOnly, execute, press, o
 								<ItemsEditor
 									items={control.items}
 									onChange={items => {
-										execute({ type: "control.items", items })
+										change({ type: "control.items", items })
 									}}
 								/>
 							) : (

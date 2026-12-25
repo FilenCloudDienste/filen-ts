@@ -71,9 +71,9 @@ function snapshot(at: DocxControlContext | null): DocxEditorSnapshot {
 	}
 }
 
-function press(part: string): DocxObjectPress {
+function press(part: string, hit: Partial<DocxObjectPress["hit"]> = {}): DocxObjectPress {
 	return {
-		hit: { kind: "control", story: 0, pos: 5, part },
+		hit: { kind: "control", story: 0, pos: 5, part, ...hit },
 		page: 0,
 		x: 100,
 		y: 100,
@@ -89,22 +89,34 @@ function press(part: string): DocxObjectPress {
 function renderControls(options: {
 	at: DocxControlContext | null
 	part?: string
+	hit?: Partial<DocxObjectPress["hit"]>
 	readOnly?: boolean
+	authorNeeded?: boolean
 	inputRequest?: { type: "control.insert"; detail: string; nonce: number }
 }) {
 	const execute = vi.fn()
 	const onPressDone = vi.fn()
 	const onInputDone = vi.fn()
-	const state = snapshot(options.at)
+	const at = snapshot(options.at)
+	const state = { ...at, review: { ...at.review, authorNeeded: options.authorNeeded ?? false } }
+	// What is selected, as the document has it.
+	let selection = { from: 1, empty: true, node: false }
 	const editor = {
+		activeStory: 0,
 		hitTest: vi.fn(() => ({ pos: 6, affinity: 1, page: 0, line: 0, atom: false })),
-		select: vi.fn(),
+		select: vi.fn(({ pos, atom }: { pos: number; atom: boolean }) => {
+			selection = { from: pos, empty: !atom, node: atom }
+		}),
+		selectRange: vi.fn((from: number, to: { pos: number }) => {
+			selection = { from, empty: to.pos === from, node: false }
+		}),
+		selection: () => selection,
 		snapshot: () => state
 	}
 	// No container: the popover is placed at the press in the window, nothing measured while rendering.
 	const container = null
-
-	render(
+	const pressed = options.part === undefined ? null : press(options.part, options.hit)
+	const ui = (now: DocxObjectPress | null) => (
 		<DocxFormControls
 			editor={editor as unknown as PagedEditor}
 			snapshot={state}
@@ -113,15 +125,25 @@ function renderControls(options: {
 			zoom={1}
 			readOnly={options.readOnly ?? false}
 			execute={execute}
-			press={options.part === undefined ? null : press(options.part)}
+			press={now}
 			onPressDone={onPressDone}
 			inputRequest={options.inputRequest ?? null}
 			requestInput={vi.fn()}
 			onInputDone={onInputDone}
 		/>
 	)
+	const { rerender } = render(ui(pressed))
 
-	return { execute, onPressDone, onInputDone, editor }
+	return {
+		execute,
+		onPressDone,
+		onInputDone,
+		editor,
+		// The press over, as the editor has it after onPressDone, or on another object.
+		end: (next: DocxObjectPress | null = null) => {
+			rerender(ui(next))
+		}
+	}
 }
 
 afterEach(() => {
@@ -143,6 +165,144 @@ describe("DocxFormControls", () => {
 		expect(editor.select).toHaveBeenCalledTimes(1)
 		expect(onPressDone).toHaveBeenCalledTimes(1)
 		expect(screen.queryByRole("dialog")).toBeNull()
+	})
+
+	it("selects the checkbox a caret would not be in, and leaves a caret once it is ticked", async () => {
+		const { execute, editor, end } = renderControls({
+			at: control({ type: "checkbox", items: [], checked: false }),
+			part: "checkbox",
+			hit: { end: 6 }
+		})
+
+		await waitFor(() => {
+			expect(execute).toHaveBeenCalledExactlyOnceWith({ type: "control.check" })
+		})
+		end()
+		expect(editor.selectRange).toHaveBeenCalledExactlyOnceWith(5, expect.objectContaining({ pos: 6, atom: false }))
+		expect(editor.select).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pos: 5, atom: false }))
+		expect(editor.selectRange.mock.invocationCallOrder[0]).toBeLessThan(execute.mock.invocationCallOrder[0] ?? 0)
+		expect(editor.select.mock.invocationCallOrder[0]).toBeGreaterThan(execute.mock.invocationCallOrder[0] ?? 0)
+	})
+
+	it("selects a legacy checkbox as a node, never as text", async () => {
+		const { execute, editor, end } = renderControls({
+			at: control({ kind: "field", type: "checkbox", items: [], checked: false }),
+			part: "checkbox",
+			hit: { atom: true }
+		})
+
+		await waitFor(() => {
+			expect(execute).toHaveBeenCalledExactlyOnceWith({ type: "control.check" })
+		})
+		end()
+		expect(editor.selectRange).not.toHaveBeenCalled()
+		expect(editor.select.mock.calls).toEqual([
+			[expect.objectContaining({ pos: 5, atom: true })],
+			[expect.objectContaining({ pos: 5, atom: false })]
+		])
+	})
+
+	it("keeps a list control selected while its items are offered, and leaves a caret once one is chosen", async () => {
+		const { editor, execute, onPressDone, end } = renderControls({ at: control(), part: "list", hit: { end: 10 } })
+
+		expect(await screen.findAllByRole("option")).toHaveLength(2)
+		expect(editor.selectRange).toHaveBeenCalledExactlyOnceWith(5, expect.objectContaining({ pos: 10 }))
+		expect(editor.select).not.toHaveBeenCalled()
+
+		fireEvent.click(screen.getByRole("option", { name: "Green" }))
+		expect(execute).toHaveBeenCalledExactlyOnceWith({ type: "control.choose", value: "g" })
+		expect(onPressDone).toHaveBeenCalledTimes(1)
+		end()
+		expect(editor.select).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pos: 5, atom: false }))
+		expect(editor.select.mock.invocationCallOrder[0]).toBeGreaterThan(execute.mock.invocationCallOrder[0] ?? 0)
+	})
+
+	it("leaves a caret in a date control once its date is set, or its popover dismissed", async () => {
+		const date = { at: control({ type: "date", items: [], value: null, date: "2026-01-01" }), part: "date", hit: { end: 15 } }
+		const set = renderControls(date)
+
+		fireEvent.click(await screen.findByRole("button", { name: "Set date" }))
+		expect(set.execute).toHaveBeenCalledExactlyOnceWith({ type: "control.date", iso: "2026-01-01" })
+		set.end()
+		expect(set.editor.selection()).toEqual({ from: 5, empty: true, node: false })
+		cleanup()
+
+		const dismissed = renderControls(date)
+
+		fireEvent.keyDown(await screen.findByLabelText("Date"), { key: "Escape" })
+		await waitFor(() => {
+			expect(dismissed.onPressDone).toHaveBeenCalled()
+		})
+		dismissed.end()
+		// Nothing changed: where the press was.
+		expect(dismissed.editor.selection()).toEqual({ from: 6, empty: true, node: false })
+	})
+
+	it("keeps the pressed list while its entries are edited, wherever the edit leaves the caret", async () => {
+		const { editor, execute, end } = renderControls({ at: control(), part: "list", hit: { end: 10 } })
+
+		// As a tracked replacement does: after the control, where one touching it is the selection's.
+		execute.mockImplementation(() => {
+			editor.select({ pos: 12, atom: false })
+		})
+		fireEvent.click(await screen.findByRole("button", { name: "Edit items" }))
+		fireEvent.click(screen.getByRole("button", { name: "Remove Red" }))
+		expect(editor.selection()).toEqual({ from: 5, empty: false, node: false })
+		end()
+		expect(editor.selection()).toEqual({ from: 5, empty: true, node: false })
+	})
+
+	it("leaves the caret where a press elsewhere put it", async () => {
+		const { editor, end } = renderControls({ at: control(), part: "list", hit: { end: 10 } })
+
+		await screen.findAllByRole("option")
+		editor.select({ pos: 30, atom: false })
+		end()
+		expect(editor.selection().from).toBe(30)
+	})
+
+	// The command runs once the name is given, on what is selected then.
+	it("keeps the control selected for a command that asks for the author's name first", async () => {
+		const list = renderControls({ at: control(), part: "list", hit: { end: 10 }, authorNeeded: true })
+
+		fireEvent.click(await screen.findByRole("option", { name: "Green" }))
+		list.end()
+		expect(list.editor.selection()).toEqual({ from: 5, empty: false, node: false })
+		cleanup()
+
+		const box = renderControls({
+			at: control({ type: "checkbox", items: [], checked: false }),
+			part: "checkbox",
+			hit: { end: 6 },
+			authorNeeded: true
+		})
+
+		await waitFor(() => {
+			expect(box.execute).toHaveBeenCalledExactlyOnceWith({ type: "control.check" })
+		})
+		box.end()
+		expect(box.editor.selection()).toEqual({ from: 5, empty: false, node: false })
+	})
+
+	it("keeps a list control selected for a change of its entries that asks for the author's name first", async () => {
+		const asked = renderControls({ at: control(), part: "list", hit: { end: 10 }, authorNeeded: true })
+
+		fireEvent.click(await screen.findByRole("button", { name: "Edit items" }))
+		fireEvent.click(screen.getByRole("button", { name: "Remove Red" }))
+		expect(asked.execute).toHaveBeenCalledExactlyOnceWith({ type: "control.items", items: [{ text: "Green", value: "g" }] })
+		asked.end()
+		expect(asked.editor.selection()).toEqual({ from: 5, empty: false, node: false })
+		cleanup()
+
+		// The name given while the popover is open: a command after it leaves a caret again.
+		const named = renderControls({ at: control(), part: "list", hit: { end: 10 }, authorNeeded: true })
+
+		fireEvent.click(await screen.findByRole("button", { name: "Edit items" }))
+		fireEvent.click(screen.getByRole("button", { name: "Remove Red" }))
+		Object.assign(named.editor.snapshot().review, { authorNeeded: false })
+		fireEvent.click(screen.getByRole("option", { name: "Green" }))
+		named.end()
+		expect(named.editor.selection()).toEqual({ from: 5, empty: true, node: false })
 	})
 
 	it("tells why a locked checkbox does not change", async () => {

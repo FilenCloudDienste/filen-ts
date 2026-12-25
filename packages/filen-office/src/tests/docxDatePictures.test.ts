@@ -4,7 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { docxSchema, parseDocxEditorCommand } from "@filen/office/core/docx/edit"
 import { datePictures, intlDatePicture, numericDatePicture } from "../core/docx/fields/datePictures"
 import { datePicture } from "../core/docx/fields/evaluate"
-import { dateLocale, dayPeriodName, formatControlDate, languageIdentifier, languageTag, lcidTag } from "../core/docx/forms/dates"
+import {
+	dateLocale,
+	dayPeriodName,
+	formatControlDate,
+	languageIdentifier,
+	languageTag,
+	lcidTag,
+	parseControlDate
+} from "../core/docx/forms/dates"
 import { lcidCode } from "../core/rtf/props"
 import { STYLES_PART } from "./docxEditFixtures"
 import { buildDocx, type SyntheticDocx } from "./docxSynthetic"
@@ -145,6 +153,18 @@ describe("era items in a field's picture", () => {
 		expect(result).toBe("令和8年")
 	})
 
+	it("count the first year of an era as 1", () => {
+		const control = (iso: string, picture: string): string => formatControlDate(iso, picture, "ja-JP", "japan")
+
+		expect(control("2019-05-01", "ggge'年'M'月'd'日'")).toBe("令和1年5月1日")
+		expect(control("1989-01-08", "ggge'年'M'月'd'日'")).toBe("平成1年1月8日")
+		expect(control("2019-04-30", "ggge'年'")).toBe("平成31年")
+		expect(control("2020-01-01", "ggge'年'")).toBe("令和2年")
+		expect(control("2019-05-01", "gggee'年'")).toBe("令和01年")
+		expect(control("2019-06-01", "gee.MM.dd")).toBe("R01.06.01")
+		expect(datePicture(new Date(Date.UTC(2019, 5, 1, 12)), "ggge'年'M'月' ee", "en-US", undefined, "ja-JP")).toBe("令和1年6月 01")
+	})
+
 	it("stay a date control's calendar's", () => {
 		expect(formatControlDate("2026-10-15", "ggge'年'", "ja-JP", "japan")).toBe("令和8年")
 		expect(formatControlDate("2026-10-15", "BBBB", "th-TH", "thai")).toBe("2569")
@@ -172,6 +192,46 @@ describe("calendars", () => {
 		expect(datePicture(day, "MMMM", "ja-JP")).toBe("3月")
 		// The genitive of a Slavic month stays.
 		expect(datePicture(day, "d MMMM", "ru-RU")).toBe("4 марта")
+	})
+
+	it("names the short months of Bulgarian and Lithuanian, whose short dates have numbers", () => {
+		for (const language of ["bg-BG", "lt-LT", "0402", "0427"]) {
+			const alone = new Set<string>()
+
+			for (let month = 1; month <= 12; month++) {
+				const iso = `2026-${String(month).padStart(2, "0")}-05`
+				const shown = formatControlDate(iso, "d MMM yyyy", language)
+				const name = formatControlDate(iso, "MMM", language)
+
+				expect(shown, `${language} ${iso}`).toBe(`5 ${name} 2026`)
+				expect(name, `${language} ${iso}`).toMatch(/^\p{L}+\.?$/u)
+				expect(datePicture(new Date(`${iso}T12:00:00Z`), "d MMM yyyy", language)).toBe(shown)
+				expect(parseControlDate(shown, "d MMM yyyy", language), shown).toBe(iso)
+				// The month as a number, written there before.
+				expect(parseControlDate(`5 ${iso.slice(5, 7)} 2026`, "d MMM yyyy", language)).toBe(iso)
+				expect(parseControlDate(formatControlDate(iso, "d MMMM yyyy", language), "d MMMM yyyy", language)).toBe(iso)
+				alone.add(name)
+			}
+
+			expect(alone.size, language).toBe(12)
+		}
+
+		expect(formatControlDate("2026-09-05", "d MMM yyyy", "bg-BG")).toBe("5 сеп 2026")
+		expect(formatControlDate("2026-09-05", "d MMM yyyy", "lt-LT")).toBe("5 rugs. 2026")
+		expect(parseControlDate("5 13 2026", "d MMM yyyy", "bg-BG")).toBeNull()
+		// Another language's short month was never a number.
+		expect(parseControlDate("5 03 2026", "d MMM yyyy", "de-DE")).toBeNull()
+	})
+
+	it("reads back month names that start with a digit", () => {
+		for (const language of ["ja-JP", "zh-CN", "zh-TW", "ko-KR", "mn-MN"])
+			for (const picture of ["d MMMM yyyy", "d MMM yyyy", "yyyy年MMMd日", "yyyy. MMMM d"])
+				for (let month = 1; month <= 12; month++) {
+					const iso = `2026-${String(month).padStart(2, "0")}-05`
+					const shown = formatControlDate(iso, picture, language)
+
+					expect(parseControlDate(shown, picture, language), `${language} ${shown}`).toBe(iso)
+				}
 	})
 
 	it("reads a Windows language identifier (ST_Lang in hex) as its language", () => {

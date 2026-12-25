@@ -596,7 +596,16 @@ function tagOf(locale: string, calendar: string): string {
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+// Where Intl writes the short Gregorian month as a number: CLDR's abbreviated names, by language.
+const SHORT_MONTHS: Readonly<Record<string, readonly string[]>> = {
+	bg: ["яну", "фев", "март", "апр", "май", "юни", "юли", "авг", "сеп", "окт", "ное", "дек"],
+	lt: ["saus.", "vas.", "kov.", "bal.", "geg.", "birž.", "liep.", "rugp.", "rugs.", "spal.", "lapkr.", "gruod."]
+}
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+function shortMonths(locale: string): readonly string[] | undefined {
+	return SHORT_MONTHS[(locale.split("-")[0] ?? "").toLowerCase()]
+}
 
 // A month name as a date shows it (`dated`: next to a day, the genitive form Slavic languages use), or a weekday's,
 // of `date` (its UTC fields) in `calendar`. English names are Word's own (three letters short: "Sep", not "Sept").
@@ -622,7 +631,12 @@ function name(date: Date, locale: string, calendar: string, field: "month" | "we
 
 	const options: Intl.DateTimeFormatOptions = field === "month" ? { month: style } : { weekday: style }
 
-	return format(tagOf(locale, calendar), options).format(date)
+	const shown = format(tagOf(locale, calendar), options).format(date)
+
+	if (field === "month" && style === "short" && calendar === "gregory" && !/\p{L}/u.test(shown))
+		return shortMonths(locale)?.[date.getUTCMonth()] ?? name(date, locale, calendar, field, "long", dated)
+
+	return shown
 }
 
 // Whether a date picture shows the day of the month (d, dd): month names then take a date's form.
@@ -662,7 +676,9 @@ export function dayPeriodName(hours: number, locale: string | null | undefined =
 // The era of a date in a calendar (its name, short name) and the year within it.
 function eraOf(date: Date, locale: string, calendar: string, style: "long" | "narrow"): { name: string; year: number } {
 	const parts = format(tagOf(locale, calendar), { era: style, year: "numeric" }).formatToParts(date)
-	const year = Number.parseInt((parts.find(part => part.type === "year")?.value ?? "").replace(/[^\d]/g, ""), 10)
+	const shown = parts.find(part => part.type === "year")?.value ?? ""
+	// Japanese writes an era's first year as 元.
+	const year = shown === "元" ? 1 : Number.parseInt(shown.replace(/[^\d]/g, ""), 10)
 
 	return { name: parts.find(part => part.type === "era")?.value ?? "", year: Number.isFinite(year) ? year : date.getUTCFullYear() }
 }
@@ -865,6 +881,8 @@ export function parseControlDate(text: string, picture: string | null, lid: stri
 
 	const locale = dateLocale(lid)
 	const months = names(locale, "month")
+	// Earlier versions wrote a short month without a name of Intl's as its number.
+	const numbered = shortMonths(locale) === undefined ? "" : "|\\d{2}"
 	const groups: ("day" | "month" | "monthName" | "year2" | "year")[] = []
 	let pattern = ""
 	let fields = 0
@@ -909,7 +927,7 @@ export function parseControlDate(text: string, picture: string | null, lid: stri
 					pattern += `(${[...months]
 						.sort((a, b) => b.length - a.length)
 						.map(entry => entry.replace(ESCAPE, "\\$&"))
-						.join("|")})`
+						.join("|")}${numbered})`
 					groups.push("monthName")
 				}
 				break
@@ -942,6 +960,7 @@ export function parseControlDate(text: string, picture: string | null, lid: stri
 		else if (group === "month") month = Number(value)
 		else if (group === "year") year = Number(value)
 		else if (group === "year2") year = Number(value) + (Number(value) < 30 ? 2000 : 1900)
+		else if (/^\d+$/.test(value)) month = Number(value)
 		else {
 			const found = months.findIndex(entry => entry.toLocaleLowerCase(locale) === value.toLocaleLowerCase(locale))
 

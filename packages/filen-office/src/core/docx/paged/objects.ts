@@ -27,6 +27,11 @@ export interface ObjectHit {
 	// The story (index) and position of the object in that story's editing document.
 	readonly story: number
 	readonly pos: number
+	// Given for a control where a caret at the press (`pos` in the reflowed view) or at the control's end would be in
+	// another one touching it: the end of its content, for a selection from `pos`, or `atom`, for a legacy form field
+	// selected as a node.
+	readonly end?: number
+	readonly atom?: true
 	// The object's box on the page (page coordinates), for selection frames and handles.
 	readonly box?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
 	// A part of the object (a resize handle, a checkbox glyph, the grid column a table border ends: "column:2", a
