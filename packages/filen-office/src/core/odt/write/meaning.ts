@@ -2,9 +2,9 @@ import { NodeKind, type XmlDocument } from "../../xml/index"
 import { levelNumberFormat } from "../../docx/numbering/numbering"
 import { capBefore, isAttachedCap, isLoneCap } from "../dropCap"
 import { shownLabel } from "../lists"
-import { NO_REGION } from "../pages"
-import { effectiveTable, tableProperties } from "./tables"
-import { blipEffects, drawingLook } from "./drawings"
+import { NO_REGION } from "../emptyRegion"
+import { effectiveTable, looksAs, tableProperties, type EffectiveCell } from "./tables"
+import { blipEffects, drawingLook, pictureOutline } from "./drawings"
 
 // What a translated block of WordprocessingML means, as a string two blocks share exactly when the reader shows them
 // alike: paragraph and run properties as they take effect (docDefaults, the style chain and direct formatting
@@ -63,7 +63,11 @@ const NEUTRAL = new Set([
 	'<em val="none">',
 	'<textAlignment val="auto">'
 ])
-// Attributes merged one by one down the style chain (the rest of a property is replaced whole).
+// A paragraph's border side drawing no line, apart from its neighbours' or holding the text off: no border there, as in
+// a table (tables.ts), whether named or not.
+const NO_LINE = /^(?=.* val="(?:nil|none)")(?!.* (?:frame|shadow)="1")(?!.* space="(?!0")[^"]*")/u
+const BORDER_SIDE = /<([a-zA-Z]+)[^>]*>/gu
+// Attributes merged one by one down the style chain (the rest of a property is replaced whole, borders side by side).
 const MERGED = new Set(["ind", "spacing", "rFonts", "lang"])
 // Attributes that never carry meaning: revision sessions, Word 2010+ ids, theme references (a translation has no
 // theme: the faces and colours beside them, or inherited, are what shows), hints.
@@ -160,13 +164,24 @@ function mergeNumbering(below: PropertyValue, over: PropertyValue): PropertyValu
 	return { attributes: over.attributes, children: `${kept("ilvl")}${over.children}${kept("numId")}` }
 }
 
-// A property over what the properties below give.
+// A paragraph's border sides over those the properties below give.
+function mergeBorders(below: PropertyValue, over: PropertyValue): PropertyValue {
+	const sides = new Map<string, string>()
+
+	for (const [side, name] of `${below.children}${over.children}`.matchAll(BORDER_SIDE))
+		sides.set(name === "start" ? "left" : name === "end" ? "right" : (name ?? ""), side)
+
+	return { attributes: over.attributes, children: [...sides.values()].join("") }
+}
+
+// A property over what the properties below give, as the docx stack merges them (docx/styles/merge.ts).
 function mergeProperty(props: Props, local: string, value: PropertyValue): void {
 	const known = props.get(local)
 
 	if (known !== undefined && MERGED.has(local) && value.children === "")
 		props.set(local, { attributes: new Map([...known.attributes, ...value.attributes]), children: "" })
 	else if (known !== undefined && local === "numPr") props.set(local, mergeNumbering(known, value))
+	else if (known !== undefined && local === "pBdr") props.set(local, mergeBorders(known, value))
 	else props.set(local, known !== undefined && local === "tabs" ? mergeTabs(known, value) : value)
 }
 
@@ -279,7 +294,10 @@ export function readProps(document: XmlDocument, container: number, into: Props,
 		}
 
 		for (let inner = document.firstChildElement(child); inner >= 0; inner = document.nextSiblingElement(inner)) {
-			children += canonicalElement(document, inner)
+			const text = canonicalElement(document, inner)
+
+			// An automatic border colour shows as black, as in a table (tables.ts).
+			children += local === "pBdr" ? text.replace(' color="auto"', ' color="000000"') : text
 		}
 
 		if (TOGGLES.has(local)) {
@@ -350,6 +368,14 @@ function propsText(props: Props): string {
 		if (local === "shd" && value.attributes.get("fill") === "auto" && value.attributes.get("val") === "clear") continue
 		if (local === "rFonts" && value.attributes.size === 0) continue
 		if (local === "ind" && [...value.attributes.values()].every(item => item === "0")) continue
+		if (local === "pBdr") {
+			const lines = [...value.children.matchAll(BORDER_SIDE)].map(([side]) => side).filter(side => !NO_LINE.test(side))
+
+			if (lines.length > 0) out.push(`<pBdr>${lines.sort().join("")}`)
+
+			continue
+		}
+
 		if (local === "tabs") {
 			const stops = shownTabs(props)
 
@@ -360,6 +386,12 @@ function propsText(props: Props): string {
 
 		// A row height of 0 sets none.
 		if (local === "trHeight" && Number(value.attributes.get("val") ?? "0") === 0) continue
+		// At least the height is what one says without a rule too.
+		if (local === "trHeight" && value.attributes.get("hRule") !== "exact") {
+			out.push(`<trHeight val="${value.attributes.get("val") ?? ""}">`)
+
+			continue
+		}
 
 		// A side of 0 is no indent, absent or given.
 		if (local === "ind" || local === "spacing") {
@@ -794,8 +826,13 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 			// Header and footer distances place a header or footer: without one they show nothing.
 			// Columns of unequal widths: ODF states them only as shares of the width there is (Part 3 §19.514
 			// style:rel-width), so their widths follow the page; their count is what they mean.
-			if (local === "cols" && document.attribute(child, "w:equalWidth") === "0") {
+			const columns = local === "cols" ? (document.attribute(child, "w:num") ?? "1") : undefined
+
+			if (columns !== undefined && document.attribute(child, "w:equalWidth") === "0") {
 				out.push(`<cols equalWidth="0" num="${document.attribute(child, "w:num") ?? ""}">`)
+			} else if (columns === "1") {
+				// One column is none, whatever stands between columns.
+				continue
 			} else if (local === "pgMar") {
 				let margins = form
 
@@ -815,24 +852,59 @@ function sectionText(document: XmlDocument, node: number, parts: MeaningParts, i
 
 		// Under it, even pages a section names no header or footer for show an empty one.
 		if (parts.evenAndOdd === true) {
-			for (const kind of ["headerReference", "footerReference"]) {
-				if (!inherited.has(`${kind}:even`) && (inherited.has(`${kind}:default`) || inherited.has(`${kind}:first`)))
-					out.push(`${kind}:even:${BLANK_STORY}`)
-			}
+			if (headed && !inherited.has("headerReference:even")) out.push(`headerReference:even:${BLANK_STORY}`)
+			if (footed && !inherited.has("footerReference:even")) out.push(`footerReference:even:${BLANK_STORY}`)
 		}
 	}
 
 	return out.sort().join("")
 }
 
-// A merged cell's properties but for the merge itself.
-function mergedLook(props: Props): string {
+// A merged cell's properties but for the merge itself; `across`: nor the columns it spans.
+function mergedLook(props: Props, across = true): string {
 	const look: Props = new Map(props)
 
 	look.delete("vMerge")
-	look.delete("gridSpan")
+
+	if (across) look.delete("gridSpan")
 
 	return propsText(look)
+}
+
+// Whether a cell holds one paragraph alone, with nothing in it.
+function holdsNothing(document: XmlDocument, cell: number): boolean {
+	const paragraph = childNamed(document, cell, "p")
+
+	if (paragraph < 0) return false
+
+	for (let child = document.firstChildElement(cell); child >= 0; child = document.nextSiblingElement(child))
+		if (child !== paragraph && document.localName(child) !== "tcPr") return false
+
+	const pPr = childNamed(document, paragraph, "pPr")
+
+	for (let child = document.firstChildElement(paragraph); child >= 0; child = document.nextSiblingElement(child))
+		if (child !== pPr) return false
+
+	return pPr < 0 || (childNamed(document, pPr, "sectPr") < 0 && childNamed(document, pPr, "numPr") < 0)
+}
+
+// What reading a story's blocks in order carries on: the headers and footers sections take from the ones before
+// (sectionText), and whether the last block ended a section.
+interface SectionReading {
+	readonly inherited: Map<string, string>
+	ended: boolean
+}
+
+// Whether the section block `node` is in starts on the page of the one before it.
+function continuesPage(document: XmlDocument, node: number): boolean {
+	for (let next = node; next >= 0; next = document.nextSiblingElement(next)) {
+		const local = document.localName(next)
+		const section = local === "sectPr" ? next : local === "p" ? sectionOf(document, next) : -1
+
+		if (section >= 0) return document.attribute(childNamed(document, section, "type"), "w:val") === "continuous"
+	}
+
+	return false
 }
 
 // The meanings of a story's blocks, with what numbering and notes they refer to resolved.
@@ -891,10 +963,10 @@ export class Meaning {
 		const blocks: string[] = []
 		const sections: string[] = []
 
-		const inherited = new Map<string, string>()
+		const reading: SectionReading = { inherited: new Map(), ended: false }
 
 		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
-			this.bodyBlock(document, child, blocks, sections, inherited)
+			this.bodyBlock(document, child, blocks, sections, reading)
 		}
 
 		return { blocks, sections }
@@ -911,17 +983,17 @@ export class Meaning {
 		const blocks: string[] = []
 		const sections: string[] = []
 
-		const inherited = new Map<string, string>()
+		const reading: SectionReading = { inherited: new Map(), ended: false }
 
 		for (let child = document.firstChildElement(container); child >= 0; child = document.nextSiblingElement(child)) {
 			await turn()
-			this.bodyBlock(document, child, blocks, sections, inherited)
+			this.bodyBlock(document, child, blocks, sections, reading)
 		}
 
 		return { blocks, sections }
 	}
 
-	private bodyBlock(document: XmlDocument, child: number, blocks: string[], sections: string[], inherited: Map<string, string>): void {
+	private bodyBlock(document: XmlDocument, child: number, blocks: string[], sections: string[], reading: SectionReading): void {
 		const local = document.localName(child)
 		const compact = this.parts.compact ?? ((text: string) => text)
 
@@ -930,14 +1002,17 @@ export class Meaning {
 			if (isAttachedCap(document, child)) return
 
 			const cap = capBefore(document, child)
-			const meaning = this.paragraph(document, child)
+			const meaning = this.paragraph(document, child, reading.ended && !continuesPage(document, child))
 
 			// One holding no text (its letters deleted) shows nothing.
 			blocks.push(compact(cap < 0 || descendant(document, cap, "t") < 0 ? meaning : `${this.cap(document, cap)}\u2029${meaning}`))
 
 			const section = sectionOf(document, child)
 
-			if (section >= 0) sections.push(compact(`${blocks.length - 1}§${sectionText(document, section, this.parts, inherited)}`))
+			reading.ended = section >= 0
+
+			if (section >= 0)
+				sections.push(compact(`${blocks.length - 1}§${sectionText(document, section, this.parts, reading.inherited)}`))
 		} else if (local === "tbl") {
 			const tables = this.storyDepth === 0 ? this.parts.tables : undefined
 			const cells = { frame: "", paragraphs: [] as string[] }
@@ -947,8 +1022,9 @@ export class Meaning {
 			blocks.push(compact(this.table(document, child)))
 			this.cells = undefined
 			cells.frame = compact(cells.frame)
+			reading.ended = false
 		} else if (local === "sectPr") {
-			sections.push(compact(`-1§${sectionText(document, child, this.parts, inherited)}`))
+			sections.push(compact(`-1§${sectionText(document, child, this.parts, reading.inherited)}`))
 		} else if (local === "bookmarkStart") {
 			const name = document.attribute(child, "w:name") ?? ""
 
@@ -989,7 +1065,7 @@ export class Meaning {
 		}
 	}
 
-	paragraph(document: XmlDocument, paragraph: number): string {
+	paragraph(document: XmlDocument, paragraph: number, opensPage = false): string {
 		const direct: Props = new Map()
 		const mark: Props = new Map()
 		let styleId: string | undefined
@@ -1008,6 +1084,10 @@ export class Meaning {
 
 			readProps(document, child, direct, PARAGRAPH_SKIPPED)
 		}
+
+		// On a new page already: a page break before it breaks nothing.
+		if (opensPage && !["0", "false", "off"].includes(direct.get("pageBreakBefore")?.attributes.get("val") ?? "true"))
+			direct.delete("pageBreakBefore")
 
 		// A drop cap paragraph apart from any text shows as a plain paragraph: its frame, line spacing and letters'
 		// size are the drop cap's.
@@ -1471,23 +1551,39 @@ export class Meaning {
 			`T${tableProperties(effective)}${this.chains.conditional(effective.tblPr.get("tblStyle")?.attributes.get("val")) ? " conditional" : ""}`
 		)
 
-		// The look of the cell each column's vertical merge starts at.
-		const merged = new Map<number, string>()
+		// The cell each column's vertical merge starts at.
+		const merged = new Map<number, EffectiveCell>()
 
-		for (const row of effective.rows) {
+		for (const [index, row] of effective.rows.entries()) {
 			add(`|R${propsText(row.trPr)}`)
 
 			for (const cell of row.cells) {
-				const props = cell.props.get("vMerge") === undefined ? undefined : mergedLook(cell.props)
+				const merge = cell.props.get("vMerge")
 
-				if (props !== undefined && cell.props.get("vMerge")?.attributes.get("val") !== "restart") {
-					// A cell the one above goes on in looks as that one does, as ODF has it (table:covered-table-cell), whether it
-					// repeats its look or states none of its own.
-					add(`Cmerged${cell.span}${cell.plain || props === merged.get(cell.column) ? "" : props}`)
+				if (merge !== undefined && merge.attributes.get("val") !== "restart") {
+					// A cell the one above goes on in looks as that one does, as ODF has it (table:covered-table-cell), unless it
+					// states otherwise.
+					const first = merged.get(cell.column)
+
+					add(
+						`Cmerged${cell.span}${cell.stated.size === 0 || (first !== undefined && looksAs(cell, first)) ? "" : mergedLook(cell.props)}`
+					)
 				} else {
-					add(`C${propsText(cell.props)}`)
+					// (A merge that has lost its other rows is none.)
+					const below = effective.rows[index + 1]?.cells.find(item => item.column === cell.column)?.props.get("vMerge")
+					const alone = merge !== undefined && (below === undefined || below.attributes.get("val") === "restart")
 
-					if (props !== undefined) merged.set(cell.column, props)
+					add(`C${alone ? mergedLook(cell.props, false) : propsText(cell.props)}`)
+
+					if (merge !== undefined) merged.set(cell.column, cell)
+				}
+
+				// Nor does the empty paragraph such a cell holds show anything, whatever its style.
+				if (merge !== undefined && merge.attributes.get("val") !== "restart" && holdsNothing(document, cell.node)) {
+					out += "{}"
+					this.cells?.paragraphs.push((this.parts.compact ?? String)(""))
+
+					continue
 				}
 
 				for (let inner = document.firstChildElement(cell.node); inner >= 0; inner = document.nextSiblingElement(inner)) {
@@ -1858,6 +1954,9 @@ export function descendant(document: XmlDocument, node: number, local: string): 
 	return -1
 }
 
+// pictureOutline of none.
+const NO_OUTLINE = JSON.stringify("none")
+
 // An inline picture as what it shows: its size, its picture (by the entry it reads), crop, alternative text and what
 // its shape properties add to place and plain geometry.
 function inlinePicture(document: XmlDocument, drawing: number, target: (id: string) => string): string | undefined {
@@ -1881,10 +1980,10 @@ function inlinePicture(document: XmlDocument, drawing: number, target: (id: stri
 				if ((document.attribute(child, name) ?? "0") !== "0") shape.push(`${name}=${document.attribute(child, name) ?? ""}`)
 			}
 		} else if (!(local === "prstGeom" && document.attribute(child, "prst") === "rect")) {
-			const element = canonicalElement(document, child)
+			const element = (local === "ln" ? pictureOutline(document, spPr) : undefined) ?? canonicalElement(document, child)
 
 			// No outline or fill reads as none stated.
-			if (element !== "<ln><noFill>" && element !== "<noFill>") shape.push(element)
+			if (element !== NO_OUTLINE && element !== "<noFill>") shape.push(element)
 		}
 	}
 

@@ -172,6 +172,28 @@ describe("table cell margins", () => {
 	})
 })
 
+describe("a picture inserted in a cell of a table whose grid gives no widths", () => {
+	it("fits the cell's own preferred width", async () => {
+		const cell = (text: string): string => `<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr>${p(text)}</w:tc>`
+		const { editor } = await pagedEditor(
+			buildDocx({
+				body: `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>${cell("c0")}${cell("c1")}</w:tr></w:tbl>${p("After")}`
+			})
+		)
+
+		caretIn(editor, "c0")
+		expect(await run(editor, { type: "image.insert", media: editor.addMedia(png(4000, 4000)) as number })).toBe(true)
+
+		const widths: unknown[] = []
+
+		editor.state.doc.descendants(node => {
+			if (node.type === nodes.drawing) widths.push(drawingState(editor.session.context, node).cx)
+		})
+		expect(widths).toEqual([(4000 - 230) * EMU_PER_TWIP])
+		editor.dispose()
+	})
+})
+
 describe("cell margins in layout", () => {
 	const padded = (margins: string): string =>
 		p("Before") +

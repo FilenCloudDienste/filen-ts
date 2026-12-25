@@ -20,8 +20,8 @@ async function content(bytes: Uint8Array): Promise<string> {
 	return decodeUtf8(await archive.read(found))
 }
 
-function first(editing: OdtEditing): number {
-	const paragraph = paragraphs(editing.session.state.doc)[0]
+function first(editing: OdtEditing, inTables = false): number {
+	const paragraph = paragraphs(editing.session.state.doc, inTables)[0]
 
 	if (paragraph === undefined) throw new Error("no paragraph")
 
@@ -53,6 +53,26 @@ describe("an ODT paragraph with tracked changes", () => {
 		expect(reopened.session.state.doc.textContent).toContain("One new two three")
 	})
 
+	it("saves the deletion of a paragraph's mark alone, the paragraph after it as it was", async () => {
+		const editing = await editOdt(odtBytes({ body: "<text:p>One</text:p><text:p>Two</text:p><text:p>Last</text:p>" }))
+
+		editing.opened.context.identity.author = "Ann"
+		editing.opened.context.review.tracking = true
+		expect(editing.session.dispatch(editing.session.state.tr.join(first(editing) + 5))).toBe(true)
+
+		const { bytes } = await saveOdt(editing)
+
+		for (const [type, texts] of [
+			["review.acceptAll", ["OneTwo", "Last"]],
+			["review.rejectAll", ["One", "Two", "Last"]]
+		] as const) {
+			const reopened = await editOdt(bytes)
+
+			expect(await reopened.editor.execute({ type })).toBe(true)
+			expect(paragraphs(reopened.session.state.doc).map(({ node }) => node.textContent)).toEqual(texts)
+		}
+	})
+
 	it("saves again after an edit beside its changes, recording each change once", async () => {
 		const saved = await tracked(odtBytes({ body: "<text:p>One two three</text:p><text:p>Last</text:p>" }))
 		const editing = await editOdt(saved)
@@ -71,6 +91,25 @@ describe("an ODT paragraph with tracked changes", () => {
 			/<text:deletion><office:change-info><dc:creator>Ann<\/dc:creator><dc:date>[^<]+<\/dc:date><\/office:change-info><text:p>three<\/text:p><\/text:deletion>/u
 		)
 		expect((await editOdt(again)).locked).toBe(0)
+	})
+
+	it("records the switch before a paragraph written ahead of the body's first table", async () => {
+		const cell = "<table:table-cell><text:p>Cell</text:p></table:table-cell>"
+		const editing = await editOdt(
+			odtBytes({
+				body: `<table:table table:name="T"><table:table-column/><table:table-row>${cell}</table:table-row></table:table><text:p>Last</text:p>`
+			})
+		)
+
+		const { session } = editing
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, first(editing, true) + 1)))
+		expect(await editing.editor.execute({ type: "table.split" })).toBe(true)
+		editing.opened.context.review.tracking = true
+
+		expect(await content((await saveOdt(editing)).bytes)).toMatch(
+			/<office:text><text:tracked-changes text:track-changes="true"><\/text:tracked-changes><text:p[^>]*\/><table:table /u
+		)
 	})
 
 	it("records a new change where text:tracked-changes runs past 4 MiB", { timeout: 60_000 }, async () => {

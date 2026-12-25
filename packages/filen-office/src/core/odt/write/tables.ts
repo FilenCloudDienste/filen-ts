@@ -13,8 +13,9 @@ export interface EffectiveCell {
 	readonly span: number
 	// tcPr as it takes effect: tcBorders and tcMar complete, tcW left out (the grid says it).
 	readonly props: Props
-	// Whether it looks as a cell stating nothing but its place does here.
-	readonly plain: boolean
+	// What it states otherwise than the table gives a cell here: its properties' names, "side" before a border's and
+	// "margin" before a margin's side.
+	readonly stated: ReadonlySet<string>
 }
 
 export interface EffectiveRow {
@@ -84,8 +85,12 @@ function marginWidth(margin: Map<string, string> | undefined): string {
 	return margin === undefined || (margin.get("type") ?? "dxa") !== "dxa" ? "0" : (margin.get("w") ?? "0")
 }
 
-function sameSide(a: Map<string, string> | undefined, b: Map<string, string> | undefined): boolean {
+function sameSide(a: ReadonlyMap<string, string> | undefined, b: ReadonlyMap<string, string> | undefined): boolean {
 	return a?.size === b?.size && [...(a ?? [])].every(([name, value]) => b?.get(name) === value)
+}
+
+function unfilled(shading: ReadonlyMap<string, string> | undefined): boolean {
+	return shading !== undefined && ["clear", "nil"].includes(shading.get("val") ?? "clear") && (shading.get("fill") ?? "auto") === "auto"
 }
 
 // `place`: where the rows `table` holds are among the table's own (a table written in pieces): the first's index
@@ -117,7 +122,7 @@ export function effectiveTable(
 		if (document.localName(child) === "tr") rowNodes.push(child)
 	}
 
-	const shared = new ByteKeyMap<{ readonly props: Props; readonly span: number; readonly plain: boolean }>(1 << 16)
+	const shared = new ByteKeyMap<{ readonly props: Props; readonly span: number; readonly stated: ReadonlySet<string> }>(1 << 16)
 	const rows: EffectiveRow[] = rowNodes.map((row, rowIndex) => {
 		const trPr: Props = new Map()
 		const trPrNode = childNamed(document, row, "trPr")
@@ -139,7 +144,7 @@ export function effectiveTable(
 			const known = shared.get(raw, salt)
 
 			if (known !== undefined) {
-				cells.push({ node: cell, column, span: known.span, props: known.props, plain: known.plain })
+				cells.push({ node: cell, column, span: known.span, props: known.props, stated: known.stated })
 				column += known.span
 
 				continue
@@ -152,7 +157,7 @@ export function effectiveTable(
 			const span = gridSpan(props)
 			const own = sides(props.get("tcBorders"))
 			const borders = new Map<string, Map<string, string>>()
-			let plain = true
+			const stated = new Set<string>()
 			const edge = {
 				top: first ? "top" : "insideH",
 				bottom: last ? "bottom" : "insideH",
@@ -163,7 +168,7 @@ export function effectiveTable(
 			for (const side of SIDES) {
 				const shown = border(own.get(side) ?? tableBorders.get(edge[side]))
 
-				if (own.has(side)) plain &&= sameSide(shown, border(tableBorders.get(edge[side])))
+				if (own.has(side) && !sameSide(shown, border(tableBorders.get(edge[side])))) stated.add(`side ${side}`)
 				if (shown !== undefined) borders.set(side, shown)
 			}
 
@@ -173,7 +178,7 @@ export function effectiveTable(
 			for (const side of SIDES) {
 				const width = marginWidth(ownMargins.get(side) ?? tableMargins.get(side))
 
-				if (ownMargins.has(side)) plain &&= width === marginWidth(tableMargins.get(side))
+				if (ownMargins.has(side) && width !== marginWidth(tableMargins.get(side))) stated.add(`margin ${side}`)
 
 				margins.set(side, new Map([["w", width]]))
 			}
@@ -182,13 +187,17 @@ export function effectiveTable(
 			props.delete("tcBorders")
 			props.delete("tcMar")
 
-			for (const name of props.keys()) plain &&= name === "gridSpan" || name === "vMerge"
+			// No fill, and what stands at the top, as a cell that says nothing of either has it.
+			if (props.get("vAlign")?.attributes.get("val") === "top") props.delete("vAlign")
+			if (unfilled(props.get("shd")?.attributes)) props.delete("shd")
+
+			for (const name of props.keys()) if (name !== "gridSpan" && name !== "vMerge") stated.add(name)
 
 			if (borders.size > 0) props.set("tcBorders", { attributes: new Map(), children: sideMarkup(borders) })
 
 			props.set("tcMar", { attributes: new Map(), children: sideMarkup(margins) })
-			shared.set(raw, { props, span, plain }, salt)
-			cells.push({ node: cell, column, span, props, plain })
+			shared.set(raw, { props, span, stated }, salt)
+			cells.push({ node: cell, column, span, props, stated })
 			column += span
 		}
 
@@ -196,6 +205,26 @@ export function effectiveTable(
 	})
 
 	return { tblPr, grid, rows }
+}
+
+// Whether what a cell states is so in `first`, the cell whose vertical merge it goes on with: ODF gives a merged cell
+// one look (table:covered-table-cell has none).
+export function looksAs(cell: EffectiveCell, first: EffectiveCell): boolean {
+	if (cell.stated.size === 0) return true
+
+	const partsOf = ({ props }: EffectiveCell) => ({ side: sides(props.get("tcBorders")), margin: sides(props.get("tcMar")) })
+	const own = partsOf(cell)
+	const whole = partsOf(first)
+
+	return [...cell.stated].every(name => {
+		const [kind, side] = name.split(" ")
+
+		if (side !== undefined && (kind === "side" || kind === "margin")) return sameSide(own[kind].get(side), whole[kind].get(side))
+
+		const [a, b] = [cell.props.get(name), first.props.get(name)]
+
+		return a !== undefined && b !== undefined && a.children === b.children && sameSide(a.attributes, b.attributes)
+	})
 }
 
 // A cell's w:gridSpan, clamped to Word's 63 columns a table holds ([MS-DOC] TDefTableOperand.NumberOfColumns), which

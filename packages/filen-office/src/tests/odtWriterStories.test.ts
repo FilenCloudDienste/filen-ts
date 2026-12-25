@@ -299,7 +299,8 @@ describe("a page style without a header after one with it", () => {
 						'<style:style style:name="P3" style:family="paragraph"><style:paragraph-properties fo:break-before="page"/></style:style>',
 					body: '<text:p text:style-name="P1">One</text:p><text:p text:style-name="P3">Two</text:p><text:p text:style-name="P2">Last</text:p>'
 				}
-			)
+			),
+			{ format: "docx" }
 		)
 
 		caretIn(e, 1)

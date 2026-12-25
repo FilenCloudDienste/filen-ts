@@ -67,6 +67,9 @@ const DEFAULTS = new Map<string, ReadonlySet<string>>([
 	["gridCol", new Set(['w:w="0"', 'w:w="1"'])]
 ])
 
+// Canonical forms that say what the element's absence does.
+const SAYS_NOTHING = new Set(["<rFonts>", '<type w:val="nextPage">', "<titlePg off>", "<pgNumType>"])
+
 // What the ids of a part name: relationship targets (media by their bytes), styles by their names.
 export interface DigestContext {
 	target(relationshipId: string): string
@@ -178,8 +181,8 @@ export function canonical(document: XmlDocument, node: number): string {
 			const form = canonical(document, child)
 
 			// An element left with nothing (w:rFonts naming theme fonts only) says nothing; nor does one column's
-			// spacing (w:space is the gap between columns, ECMA-376 Part 1 §17.6.4).
-			if (form !== "<rFonts>" && !singleColumn(document, child)) children.push(form)
+			// spacing (w:space is the gap between columns, ECMA-376 Part 1 §17.6.4) or a section's stated default.
+			if (!SAYS_NOTHING.has(form) && !singleColumn(document, child)) children.push(form)
 		} else if (kind === NodeKind.Text || kind === NodeKind.CData) text += document.text(child)
 	}
 

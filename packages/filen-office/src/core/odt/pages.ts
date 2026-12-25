@@ -7,12 +7,13 @@ import {
 	type OdfProperties,
 	type OdfStyleSheet
 } from "../odf/index"
+import { EMPTY_REGION, spacerParagraph } from "./emptyRegion"
 import { blockXml, MarkupFlow, paragraph, type Block, type Flow } from "./flow"
 import { NUMBER_FORMATS } from "./numberFormats"
 import { border, color, layoutRtl } from "./props"
 import type { Translator } from "./translator"
 import type { OdtLossyReason, OdtOrigin } from "./types"
-import { decodeUtf8, encodeUtf8, type XmlDocument } from "../xml/index"
+import { encodeUtf8 } from "../xml/index"
 import { PART_NAMESPACES, PartWriter, twips, XML_DECLARATION } from "./wml"
 
 // Master pages as sections. A paragraph or table whose style names a master page starts a new page in that
@@ -32,7 +33,7 @@ interface SectionState {
 }
 
 // The master page the document's first section is on unless a block names one.
-function firstMasterName(sheet: OdfStyleSheet): string {
+export function firstMasterName(sheet: OdfStyleSheet): string {
 	return sheet.masterPages.has("Standard") ? "Standard" : (sheet.masterOrder[0] ?? "Standard")
 }
 
@@ -236,19 +237,6 @@ function columnsOf(columns: OdfElement | undefined, width: number): Columns {
 		each,
 		spaces: weights.reduce((sum, _, k) => sum + indent(k, "start") + indent(k, "end"), 0)
 	}
-}
-
-// An empty header or footer (Pages.emptyRegion): it shows nothing and takes no room.
-const EMPTY_REGION = blockXml(spacerParagraph(0))
-
-// What one reads as in the proof of a save: the same as none.
-export const NO_REGION = "none"
-
-// Whether a header or footer part is one.
-export function isEmptyRegion(document: XmlDocument): boolean {
-	const root = document.documentElement()
-
-	return decodeUtf8(document.bytes.subarray(document.contentStart(root), document.contentEnd(root))) === EMPTY_REGION
 }
 
 function geometryKey(layout: OdfPageLayout | undefined): string {
@@ -752,13 +740,4 @@ export class Pages {
 
 		return id
 	}
-}
-
-// A paragraph exactly `points` tall: the spacing between a header (footer) and the body.
-function spacerParagraph(points: number): Block {
-	return paragraph(
-		`<w:spacing w:before="0" w:after="0" w:line="${Math.max(1, twips(points))}" w:lineRule="exact"/>`,
-		'<w:sz w:val="2"/>',
-		""
-	)
 }

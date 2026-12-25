@@ -1,6 +1,7 @@
 import { capBefore, isAttachedCap } from "../dropCap"
 import { esc } from "../wml"
 import type { XmlDocument } from "../../xml/index"
+import { childNamed } from "./meaning"
 import { attributeNamed, canonicalAttribute, type UnitTree } from "./plan"
 import { wmlText } from "./sourceText"
 
@@ -33,15 +34,16 @@ export function holdsValue(tree: UnitTree, cell: number): boolean {
 	})
 }
 
-// A cell written anew that keeps its source cell's value and protection.
+// The source cell of a cell written anew.
 export interface CellSource {
-	// The attributes as markup (" office:value-type=...").
-	readonly attributes: string
+	// The value and protection it keeps, as markup (" office:value-type=..."): undefined for a cell of text.
+	readonly attributes: string | undefined
 	readonly style: string | undefined
-	// The number format its style names (style:data-style-name).
+	// The number format its style names (style:data-style-name), for a value kept.
 	readonly dataStyle: string | undefined
-	// Its look as the source had it (OdfEmitter.row's key): the same one keeps the style.
-	readonly look: string
+	// Its translation: the w:tc and its document.
+	readonly document: XmlDocument
+	readonly cell: number
 }
 
 // `formula`: the table:formula to write for the source's (undefined: none).
@@ -204,4 +206,34 @@ export function likeness(a: string, b: string): number {
 // The table:name of a source table.
 export function tableName(tree: UnitTree, table: number): string | undefined {
 	return attributeNamed(tree, table, "table:name")
+}
+
+// The cells of a table row.
+export function cellsOf(document: XmlDocument, row: number): number[] {
+	const out: number[] = []
+
+	for (let child = document.firstChildElement(row); child >= 0; child = document.nextSiblingElement(child)) {
+		if (document.localName(child) === "tc") out.push(child)
+	}
+
+	return out
+}
+
+// The grid column each of a row's cells starts in.
+export function cellColumns(document: XmlDocument, cells: readonly number[]): number[] {
+	let column = 0
+
+	return cells.map(tc => {
+		const start = column
+		const tcPr = childNamed(document, tc, "tcPr")
+
+		column += tcPr < 0 ? 1 : Number(document.attribute(childNamed(document, tcPr, "gridSpan"), "w:val") ?? "1") || 1
+
+		return start
+	})
+}
+
+// Whether a cell's text (cellText) has any characters.
+export function showsText(text: string): boolean {
+	return text.replaceAll("\u0000", "").replaceAll("\n", "") !== ""
 }

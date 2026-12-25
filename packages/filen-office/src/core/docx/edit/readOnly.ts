@@ -42,14 +42,19 @@ export function textboxHolderLocked(holder: Node, part: StoryPart, story: Story)
 }
 
 // Why a session of `story` is read-only, in order: the document's gate reasons, the host's mode, the story's
-// own. Empty when it may be edited.
-export function readOnlyReasons(context: DocxEditContext, story: Story, host: boolean): readonly DocxReadOnlyReason[] {
+// own. Empty when it may be edited. `part`: the story's part where the document's model does not have it (a copy
+// the editor added).
+export function readOnlyReasons(
+	context: DocxEditContext,
+	story: Story,
+	host: boolean,
+	part: StoryPart | undefined = context.model.parts[story.part]
+): readonly DocxReadOnlyReason[] {
 	const out: DocxReadOnlyReason[] = [...context.gate]
 
 	if (host) out.push("host")
 
 	if (story.kind === "textbox") {
-		const part = context.model.parts[story.part]
 		const copies = part === undefined ? "textboxFallback" : textboxCopies(part, part.node(story.item))
 
 		if (typeof copies === "string") out.push(copies)

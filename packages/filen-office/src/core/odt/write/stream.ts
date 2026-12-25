@@ -17,9 +17,12 @@ export interface Replacement {
 	segment?: number
 }
 
-// Sorts replacements as they are applied: by where they start, an insertion before what is replaced from there on.
+// Sorts replacements as they are applied: by where they start, an insertion before what is replaced from there on, and
+// what goes before the body before what starts it.
 export function inOrder(replacements: Replacement[]): readonly Replacement[] {
-	replacements.sort((a, b) => a.start - b.start || a.end - a.start - (b.end - b.start))
+	const inBody = ({ segment }: Replacement): number => (segment === -1 ? 0 : 1)
+
+	replacements.sort((a, b) => a.start - b.start || a.end - a.start - (b.end - b.start) || inBody(a) - inBody(b))
 
 	let at = 0
 

@@ -164,7 +164,8 @@ describe("a formula object in a text document", () => {
 	})
 
 	it("refuses a changed equation, which ODF holds only as a formula object of its own", async () => {
-		const editing = await editOdt(odtBytes(parts(`<text:p>Sum ${FRAME("as-char")} here</text:p>`)))
+		// The editor offers it in a WordprocessingML document alone.
+		const editing = await editOdt(odtBytes(parts(`<text:p>Sum ${FRAME("as-char")} here</text:p>`)), { format: "docx" })
 		let pos = -1
 
 		editing.session.state.doc.descendants((node, at) => {

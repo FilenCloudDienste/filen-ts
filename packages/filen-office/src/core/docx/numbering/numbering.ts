@@ -48,6 +48,13 @@ export interface AbstractNumbering {
 	readonly node: number
 }
 
+// The levels (a bit each, by ilvl) of a definition translated from an ODF list style whose indents count from the
+// paragraph's own margin (text:list-level-position-and-space-mode label-width-and-position, ODF 1.3 Part 3 §20.431),
+// which no w:lvl says: in its template code (w:tmpl), which means nothing to a layout.
+export function levelsFromMargin(template: string | undefined): number {
+	return template === undefined ? 0 : parseInt(template, 16) || 0
+}
+
 export interface LevelOverride {
 	readonly start: number | undefined
 	readonly level: NumberingLevel | undefined

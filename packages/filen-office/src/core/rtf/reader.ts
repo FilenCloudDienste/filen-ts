@@ -722,7 +722,7 @@ class Reader {
 	private undrawn = 0
 	// Per open \object group, whether its \result has been read.
 	private readonly objectResults: boolean[] = []
-	// Where the last table group or kept source range ends (see touchGroups).
+	// Where the last table group, row definition or kept source range ends (see touchGroups).
 	private groupFloor = -1
 	private readonly unsupported = new Set<number>()
 	private truncatedBinary = false
@@ -764,6 +764,7 @@ class Reader {
 	private widowControl = false
 	private readonly tableGroups: Partial<Record<RtfTableName, SourceRange>> = {}
 	private readonly revisionWords: SourceRange[] = []
+	private readonly landscapeWords: SourceRange[] = []
 	// The source of the last picture placed in a story (a \\shppict wrapper and a \\nonshppict after it join it).
 	private lastPicture: { start: number; end: number } | undefined = undefined
 	// Where the last nested cell or row (\\nestcell, \\nestrow) ended in its story, and that story: what a
@@ -1368,7 +1369,8 @@ class Reader {
 				listIds: this.doc.lists.map(list => list.id),
 				overrides: this.doc.overrides.map(override => override.ls),
 				authors: this.doc.authors(),
-				revisions: this.revisionWords
+				revisions: this.revisionWords,
+				landscape: this.landscapeWords
 			},
 			checkpoints: this.checkpointTables()
 		}
@@ -1763,7 +1765,7 @@ class Reader {
 
 	// A paragraph's first content inside groups opened since the story's last block starts at the outermost one's
 	// brace: the paragraph's source then holds them whole, and writing it leaves no emptied group behind. Groups
-	// holding a table or what the reader kept in the source only (groupFloor) stay outside it.
+	// holding a table, a row's definition or what the reader kept in the source only (groupFloor) stay outside it.
 	private touchGroups(story: Story): void {
 		let frame = this.frame
 		let at = -1
@@ -3597,6 +3599,7 @@ class Reader {
 				this.section.gutter = param
 				return true
 			case "landscape":
+				this.landscapeWords.push({ start: this.tokens.start, end: this.tokens.end })
 				this.sectionDefaults.landscape = true
 				this.section.landscape = true
 				return true
@@ -4218,6 +4221,7 @@ class Reader {
 				this.cell = newCell()
 				// In \\oldtprops: the old definition starts afresh, the row's stays the one defined.
 				if (this.frame.old !== undefined) return true
+				if (!this.frame.nestProps) this.groupFloor = Math.max(this.groupFloor, this.tokens.end)
 				this.rows.set(this.frame.nestProps ? Math.max(2, this.frame.para.depth()) : 1, this.row)
 				return true
 			}
@@ -4746,14 +4750,14 @@ class Reader {
 
 		const props = para.xml(this.doc, list => this.doc.numId(list))
 		let rPr = this.runXml(mark, para)
-		// The paragraph mark inserted or deleted: \\revised or \\deleted in force at \\par, the mark's own w:ins or
-		// w:del (ECMA-376 Part 1 §17.13.5.16, §17.13.5.14), first in its properties.
-		const revision = this.revision(mark)
+		// The paragraph mark inserted, deleted or both: \\revised and \\deleted in force at \\par, the mark's own w:ins
+		// and w:del (ECMA-376 Part 1 §17.13.5.16, §17.13.5.14), first in its properties.
+		if (mark.inserted || mark.deleted) {
+			const inserted = mark.inserted ? this.doc.change("ins", mark.insertAuthor, mark.insertDate) : ""
+			const deleted = mark.deleted ? this.doc.change("del", mark.deleteAuthor, mark.deleteDate) : ""
+			const tags = [inserted, deleted].map(tag => tag.replace(/>$/u, "/>")).join("")
 
-		if (revision !== "") {
-			const tag = revision.replace(/>$/u, "/>").replace(/^<w:(ins|del)/u, open => `${open} w:id="${this.doc.nextId()}"`)
-
-			rPr = rPr === "" ? `<w:rPr>${tag}</w:rPr>` : rPr.replace("<w:rPr>", () => `<w:rPr>${tag}`)
+			rPr = rPr === "" ? `<w:rPr>${tags}</w:rPr>` : rPr.replace("<w:rPr>", () => `<w:rPr>${tags}`)
 		}
 
 		const old = para.old

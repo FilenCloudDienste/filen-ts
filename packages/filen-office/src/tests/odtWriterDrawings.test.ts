@@ -40,8 +40,8 @@ const ALIGNED_GROUP: OdtParts = {
 	body: `<text:p>One ${GROUP} two</text:p><text:p>Three</text:p>`
 }
 
-async function editing(parts: OdtParts = { body: BODY }): Promise<OdtEditing> {
-	const opened = await editOdt(odtBytes(parts))
+async function editing(parts: OdtParts = { body: BODY }, format: "docx" | "odt" = "odt"): Promise<OdtEditing> {
+	const opened = await editOdt(odtBytes(parts), { format })
 	const first = paragraphs(opened.session.state.doc)[0]
 
 	if (first === undefined) throw new Error("no paragraph")
@@ -341,6 +341,22 @@ describe("ODT writer: new and changed drawings", () => {
 		])
 	})
 
+	it.each<[string, DocxEditorCommand, RegExp]>([
+		["the colour", { type: "drawing.outline", color: "FF0000" }, /fo:border="0.75pt solid #FF0000"/iu],
+		["the width", { type: "drawing.outline", width: 6350 }, /draw:stroke="none"/u],
+		["a width of nothing", { type: "drawing.outline", width: 0 }, /draw:stroke="none"/u],
+		["both", { type: "drawing.outline", color: "FF0000", width: 25_400 }, /fo:border="2pt solid #FF0000"/iu]
+	])("saves %s set of an inline picture's outline that is none of a width, as Word writes it", async (_name, command, written) => {
+		const opened = await editing(sourcePicture('fo:border="0.01042in none"'))
+
+		selectDrawing(opened)
+		await run(opened, command)
+
+		const { content } = await saved(opened)
+
+		expect(content).toMatch(written)
+	})
+
 	it.each(["dynamic", "biggest"])("saves a page setup beside a group of %s wrap", async wrap => {
 		const group = GROUP.replace('svg:x="1cm"', 'svg:x="8cm"').replace('svg:x="3cm"', 'svg:x="9.5cm"')
 		const opened = await editOdt(
@@ -516,7 +532,8 @@ describe("ODT writer: new and changed drawings", () => {
 	})
 
 	it("still refuses a drawing ODF's frames and shapes do not hold", async () => {
-		const opened = await editing()
+		// The editor offers it in a WordprocessingML document alone.
+		const opened = await editing({ body: BODY }, "docx")
 
 		await run(opened, {
 			type: "chart.insert",

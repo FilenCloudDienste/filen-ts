@@ -28,8 +28,6 @@ const UNOPENED: Readonly<Record<string, string>> = {
 // The files whose scripted edits the writer refuses, with the refusal's reason: every other file that opens must save
 // them, and these must be refused for this reason.
 const REFUSED: Readonly<Record<string, string>> = {
-	// Two page columns set up where a section of its own follows (ODF page columns hold every section on the page).
-	"govuk__8_Energy_20_5_2026v2.odt": "sections",
 	// A list continuing another in an ODF 1.1 document, which has no text:continue-list.
 	"tika__testNPEOpenDocument.odt": "list"
 }

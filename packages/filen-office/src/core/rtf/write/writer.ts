@@ -22,7 +22,7 @@ import {
 import { commonHead, commonTail, endsBookmark, equalBytes, includes, namesRelationship } from "./bytes"
 import { blockDigest, blockDigests, blockDigestsExcept, canonical, digestedBlocks, type DigestContext } from "./digest"
 import { encodeText } from "./encode"
-import { carriedWords, openGroups, openGroupsSteps, replaceable } from "./groups"
+import { carriedWords, CONTENT_WORDS, isOldRow, openGroups, openGroupsSteps, replaceable } from "./groups"
 import {
 	charWords,
 	paraWords,
@@ -255,6 +255,12 @@ function annotationTag(bytes: Uint8Array, group: SourceRange): string {
 	return ""
 }
 
+function holdsBrace(bytes: Uint8Array, from: number, to: number): boolean {
+	for (let at = from; at < to; at++) if (bytes[at] === 0x7b || bytes[at] === 0x7d) return true
+
+	return false
+}
+
 // What ends a source paragraph: the name of the word in [term, end) ("" at the end of a story).
 function termOf(bytes: Uint8Array, paragraph: SourceParagraph): string {
 	if (paragraph.term < 0 || paragraph.term >= paragraph.end) return ""
@@ -268,7 +274,8 @@ function termOf(bytes: Uint8Array, paragraph: SourceParagraph): string {
 	return "?"
 }
 
-type ParagraphTerm = string | Uint8Array | ((out: RtfOut) => void)
+// How a written paragraph ends; with a section break, what goes before the paragraph and its end.
+type ParagraphTerm = string | Uint8Array | { readonly before: (out: RtfOut) => void; readonly end: (out: RtfOut) => void }
 
 interface Skeleton {
 	readonly closes: number
@@ -321,8 +328,11 @@ function commonPairs(aKeys: readonly string[], bKeys: readonly string[], same: (
 	return pairs
 }
 
-// What a block of the edited container is written as.
-type Op = { readonly kind: "keep"; readonly source: SourceBlock } | { readonly kind: "write"; readonly source: SourceBlock | undefined }
+// What a block of the edited container is written as (`at`: where one of no source block goes in the source).
+type Op =
+	| { readonly kind: "keep"; readonly source: SourceBlock }
+	| { readonly kind: "write"; readonly source: SourceBlock }
+	| { readonly kind: "write"; readonly source: undefined; readonly at: number }
 
 interface ContainerState {
 	readonly container: RtfContainer
@@ -331,10 +341,12 @@ interface ContainerState {
 	readonly originalBlocks: number[]
 	readonly editedBlocks: number[]
 	// The body's last section properties as edited, where they changed (-1 when they did not).
-	readonly lastSection: number
+	lastSection: number
 	readonly editedSection: number
 	// Per edited block: kept or written (filled by each run).
 	ops: Op[]
+	// The edited paragraphs written with the words of the section they end (newSectionTerm).
+	breaks: Set<number>
 	// commonPairs' keys per block, found on the first run (a source block that cannot be kept is UNKEPT).
 	keys?: { readonly original: readonly string[]; readonly edited: readonly string[] } | undefined
 }
@@ -383,6 +395,9 @@ class RtfWriter {
 	private readonly parts: ReadonlyMap<string, XmlDocument>
 	private readonly originals: ReadonlyMap<string, XmlDocument>
 	private readonly prove: boolean
+
+	// The document's \landscape is taken out (portraitDefault).
+	private portraitWritten = false
 
 	// The track-changes switch as edited (word/settings.xml w:trackRevisions), where it changed.
 	private readonly tracking: boolean | undefined
@@ -454,7 +469,8 @@ class RtfWriter {
 				editedBlocks: editedBlocks.blocks,
 				lastSection,
 				editedSection: editedBlocks.section,
-				ops: []
+				ops: [],
+				breaks: new Set()
 			})
 		}
 
@@ -585,6 +601,7 @@ class RtfWriter {
 
 		this.planForTables = plan
 		this.lastPlan = plan
+		this.portraitDefault(plan)
 
 		for (const [id, state] of this.states) {
 			yield* this.planOnce(id, state, plan, due)
@@ -597,6 +614,31 @@ class RtfWriter {
 		const bytes = yield* plan.finish(due)
 
 		return { bytes, written: plan.written }
+	}
+
+	// \landscape turns every section (RTF 1.9.1, "Document Formatting Properties"), and a section has no word to turn
+	// back: with one portrait now it goes, and those that stay landscape say so themselves (\lndscpsxn: the last here, a
+	// kept break as it reads back otherwise).
+	private portraitDefault(plan: Plan): void {
+		const words = this.source.read.facts.landscape
+		const body = [...this.states.values()].find(state => state.container.kind === "body")
+
+		if (this.prove || words.length === 0 || body === undefined) return
+
+		const { edited, editedBlocks, editedSection } = body
+		const landscape = (sectPr: number): boolean => edited.attribute(childNamed(edited, sectPr, "pgSz"), "w:orient") === "landscape"
+		const breaks = editedBlocks.filter(block => hasSection(edited, block))
+
+		if (
+			breaks.every(block => landscape(childNamed(edited, childNamed(edited, block, "pPr"), "sectPr"))) &&
+			(editedSection < 0 || landscape(editedSection))
+		)
+			return
+
+		for (const word of words) plan.splice(word.start, word.end, () => undefined)
+
+		body.lastSection = editedSection
+		this.portraitWritten = true
 	}
 
 	// ---- per container
@@ -659,15 +701,20 @@ class RtfWriter {
 						}
 					)
 		const ops: Op[] = []
+
+		state.breaks = new Set()
+
 		let i = 0
 		let j = 0
 		// Where the next written block goes: after the last block handled (or before the container's first).
-		let at = firstFrom(blocks) ?? container.end
+		let at = this.storyStart(container)
+		// The source paragraph right before it whose section break, as it is, goes with one written in after it.
+		let unbroken = -1
 
 		const handle = (until: number, untilEdited: number): void => {
 			// Source blocks [i, until) without a partner, edited blocks [j, untilEdited) to write: paired in order.
 			while (i < until || j < untilEdited) {
-				let source = i < until ? blocks[i] : undefined
+				let source = i < until && unbroken < 0 ? blocks[i] : undefined
 				let node = j < untilEdited ? editedBlocks[j] : undefined
 
 				// A paragraph and a table are not one block edited: the source's goes first, the edit's then comes
@@ -677,11 +724,14 @@ class RtfWriter {
 					else source = undefined
 				}
 
+				// A new table before or in place of the source's, not that one edited.
+				if (source?.kind === "tbl" && node !== undefined && isNewTable(edited, node)) source = undefined
+
 				if (source !== undefined && node !== undefined) {
 					const mark = plan.splices.length
 
 					try {
-						this.replace(id, state, plan, source, i, node, j)
+						this.replace(id, state, plan, source, i, node, j, at)
 					} catch (error) {
 						// Gate 1: the block is locked and kept as it was.
 						if (!this.prove || !(error instanceof RtfWriteRefusal)) throw error
@@ -692,17 +742,23 @@ class RtfWriter {
 
 					ops.push({ kind: "write", source })
 					at = endOf(source, at)
+					unbroken = this.passesBreak(state, i, j, untilEdited, forced) ? i : -1
 					i++
 					j++
 				} else if (source !== undefined) {
 					this.remove(plan, source)
 					at = endOf(source, at)
+					unbroken = -1
 					i++
 				} else if (node !== undefined) {
-					const index = j
+					// (That break is in the groups and before the words the source's was.)
+					if (unbroken < 0 && (i > 0 || j > 0)) at = this.pastWords(at, blocks[i], container.end)
 
-					this.insert(id, state, plan, at, node, index)
-					ops.push({ kind: "write", source: undefined })
+					this.insert(id, state, plan, at, node, j, unbroken)
+
+					if (hasSection(edited, node)) unbroken = -1
+
+					ops.push({ kind: "write", source: undefined, at })
 					j++
 				}
 			}
@@ -717,6 +773,7 @@ class RtfWriter {
 				ops.push({ kind: "keep", source })
 				reterm(source, pj)
 				at = endOf(source, at)
+				unbroken = -1
 			}
 
 			i = pi + 1
@@ -736,13 +793,64 @@ class RtfWriter {
 		handle(originalBlocks.length, editedBlocks.length)
 		state.ops = ops
 
+		if (container.kind === "body" && (state.breaks.size > 0 || (this.edits?.removed?.length ?? 0) > 0)) this.dropHeaders(plan, state)
+
 		// The last section's words changed: again, in full, at the end of the body (where the reader reads them).
 		if (state.lastSection >= 0)
 			plan.splice(container.end, container.end, out => this.writeSection(plan, edited, state.lastSection, out))
 	}
 
-	// Source block `index` of the container replaced by edited block `node` (index j).
-	private replace(id: string, state: ContainerState, plan: Plan, source: SourceBlock, index: number, node: number, j: number): void {
+	// Takes out the header and footer groups of the source that stand in a section not naming them any more: a break
+	// deleted after them, or a new one before the text that started their section (whose words have copies). A group whose
+	// section names a later one in its place (a copy written before the section's own) goes with that one.
+	private dropHeaders(plan: Plan, state: ContainerState): void {
+		const { container: body, original, originalBlocks, edited, editedBlocks } = state
+		const ids = new Map([...(this.relationships.get(BODY_PART) ?? [])].map(([id, { target }]) => [`word/${target}`, id]))
+		const section = (document: XmlDocument, block: number): number => childNamed(document, childNamed(document, block, "pPr"), "sectPr")
+		const last = childNamed(original, original.parent(originalBlocks[0] ?? -1), "sectPr")
+
+		for (const container of this.source.read.containers) {
+			const { group, part } = container
+
+			if (!isHeader(container) || group === undefined) continue
+
+			const own = ids.get(part)
+			const removed = own === undefined && this.edits?.removed?.includes(part) === true
+			// The section it stood in, and the header or footer that one names for its pages: this one, or one after it (none
+			// for the even pages' of a document without them, which stay as they are).
+			const i = body.blocks.findIndex(block => block.end >= group.end)
+			const from = i < 0 ? undefined : originalBlocks.slice(i).find(node => hasSection(original, node))
+			const was = from === undefined ? last : section(original, from)
+			const id =
+				own !== undefined && headerIds(original, was).includes(own) ? own : headerFor(original, was, this.source.bytes, group.start)
+
+			if (!removed && id === undefined) continue
+
+			const j = state.ops.findIndex(op => (op.source === undefined ? op.at : op.source.end) >= group.end)
+			const end = j < 0 ? undefined : editedBlocks.slice(j).find(node => hasSection(edited, node))
+			const sectPr = end === undefined ? state.editedSection : section(edited, end)
+
+			const op = state.ops[j]
+			// Right before the section's words written anew, with a copy of each header it names (not inside the paragraph
+			// written there, which goes whole).
+			const copied = state.breaks.has(j) && (op?.source === undefined || (op.source.kind === "p" && op.source.start >= group.end))
+
+			if (removed || copied || !headerIds(edited, sectPr).includes(id ?? "")) plan.splice(group.start, group.end, () => undefined)
+		}
+	}
+
+	// Source block `index` of the container replaced by edited block `node` (index j); `at`: where what is written before
+	// it went.
+	private replace(
+		id: string,
+		state: ContainerState,
+		plan: Plan,
+		source: SourceBlock,
+		index: number,
+		node: number,
+		j: number,
+		at: number
+	): void {
 		const edited = state.edited
 		const local = edited.localName(node)
 
@@ -776,7 +884,7 @@ class RtfWriter {
 		}
 
 		if (source.kind === "tbl" && local === "tbl") {
-			this.table(id, state, plan, source, index, node, j)
+			this.table(id, state, plan, source, index, node, j, at)
 
 			return
 		}
@@ -786,11 +894,89 @@ class RtfWriter {
 		this.insert(id, state, plan, endOf(source, source.from), node, j)
 	}
 
-	private insert(id: string, state: ContainerState, plan: Plan, at: number, node: number, j: number): void {
+	// Where a block written in at `at`, before source block `next` (none: before `end`), goes: past the braces that close
+	// groups there with no more than state words, the words of the section that follows and its headers before them, but
+	// not past a table row's definition (a row written after it would take its place).
+	private pastWords(at: number, next: SourceBlock | undefined, end: number): number {
+		const limit =
+			next === undefined || next.from < 0 ? end : next.kind === "p" ? next.start : (firstParagraph(next)?.start ?? next.from)
+		const tokens = new RtfTokenizer(this.source.bytes.subarray(0, limit), at)
+		let past = at
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
+			if (kind === Token.GroupEnd) past = tokens.end
+			else if (kind === Token.GroupStart) {
+				if (tokens.next() !== Token.Word || !HEADER_GROUP.test(tokens.name)) break
+
+				tokens.skipGroup()
+			} else if (kind !== Token.Word || tokens.name === "trowd" || CONTENT_WORDS.has(tokens.name)) break
+		}
+
+		return past
+	}
+
+	// Where a block written in before the container's first goes: before the definition of the row it starts with, if any,
+	// which one written after it would take the place of.
+	private storyStart(container: RtfContainer): number {
+		const first = container.blocks.find(block => block.from >= 0)
+
+		const row = first?.kind === "tbl" ? first.rows[0] : undefined
+
+		return row === undefined ? (first?.from ?? container.end) : this.rowStart(row, 1)
+	}
+
+	// The start of the story whose first block's `from` this is: that block starts at its first content.
+	private storyOf(from: number): number | undefined {
+		const container = this.source.read.containers.find(({ blocks }) => firstFrom(blocks) === from)
+
+		return container === undefined ? undefined : (container.group?.start ?? 0)
+	}
+
+	// The words before a row from `from` up to `to`, where its content starts: the row definitions (\\trowd to the last
+	// \\cellxN or \\tr... word, or the group of the row's old definition) and the nested tables' levels (\\itapN), in
+	// order. Those of the group open at both places, and of each opened between them and still open.
+	private rowWords(from: number, to: number): { definitions: SourceRange[]; levels: SourceRange[] } {
+		const tokens = new RtfTokenizer(this.source.bytes.subarray(0, to), from < to ? from : (this.storyOf(from) ?? from))
+		const none = (): { definitions: { start: number; end: number }[]; levels: SourceRange[] } => ({ definitions: [], levels: [] })
+		const groups = [none()]
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
+			const words = groups.at(-1)
+
+			if (kind === Token.GroupStart) groups.push(none())
+			else if (kind === Token.GroupEnd) {
+				groups.pop()
+
+				// One open before `from`.
+				if (groups.length === 0) groups.push(none())
+			} else if (kind === Token.Symbol && groups.length > 1 && isOldRow(this.source.bytes, tokens.start)) {
+				const end = tokens.skipGroup()
+
+				groups.pop()
+
+				const definition = groups.at(-1)?.definitions.at(-1)
+
+				if (definition !== undefined) definition.end = end
+			} else if (kind === Token.Word) {
+				const definition = words?.definitions.at(-1)
+
+				if (tokens.name === "trowd") words?.definitions.push({ start: tokens.start, end: tokens.end })
+				else if (/^(?:cellx|tr)/u.test(tokens.name) && definition !== undefined) definition.end = tokens.end
+				else if (tokens.name === "itap" && tokens.param > 1) words?.levels.push({ start: tokens.start, end: tokens.end })
+			}
+		}
+
+		return { definitions: groups.flatMap(group => group.definitions), levels: groups.flatMap(group => group.levels) }
+	}
+
+	// `broken`: the source block ending at `at` whose section break went (-1: none).
+	private insert(id: string, state: ContainerState, plan: Plan, at: number, node: number, j: number, broken = -1): void {
 		const edited = state.edited
 
 		if (edited.localName(node) === "p") {
-			const term = hasSection(edited, node) ? this.newSectionTerm(state, plan, node, j) : "par"
+			const term = !hasSection(edited, node)
+				? "par"
+				: (this.sameBreak(state, state.container.blocks[broken], broken, node) ?? this.newSectionTerm(state, plan, node, j))
 
 			plan.splice(at, at, out => this.paragraph(id, j, plan, edited, node, 0, term, out))
 		} else {
@@ -798,9 +984,9 @@ class RtfWriter {
 		}
 	}
 
-	// The source of a block the edit removed: its content goes, what came before it (properties, destinations)
-	// stays for what follows.
-	private remove(plan: Plan, source: SourceBlock): void {
+	// The source of a block the edit removed, a table at nesting `depth`: its content goes, what came before it
+	// (properties, destinations) stays for what follows.
+	private remove(plan: Plan, source: SourceBlock, depth = 1): void {
 		if (source.kind === "p") {
 			if (source.from < 0) return
 
@@ -819,9 +1005,54 @@ class RtfWriter {
 		}
 
 		const first = firstParagraph(source)
-		const keepTo = first === undefined ? source.from : first.start
 
-		this.drop(plan, keepTo, source.end)
+		this.drop(plan, first?.start ?? source.from, source.end)
+
+		if (first !== undefined)
+			this.dropWords(plan, source.from, first.start, source.end, depth <= 1 && !this.definitionRelied(source.end))
+	}
+
+	// Whether a table cell or row after `at` comes before a row definition of its own: it has the one in force there, set
+	// past paragraphs and sections too, until the next \\trowd.
+	private definitionRelied(at: number): boolean {
+		const tokens = new RtfTokenizer(this.source.bytes, at)
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
+			if (kind !== Token.Word) continue
+			if (tokens.name === "trowd") return false
+			if (tokens.name === "cell" || tokens.name === "row") return true
+		}
+
+		return false
+	}
+
+	// Takes out the words before a removed row or table, whose content was [start, end), that would put what follows in a
+	// table no \\row or \\nestrow ends (LibreOffice drops it, or joins it to the next table): its level and those of the
+	// tables nested first in it, where nothing after it relies on them, and its `definition`.
+	private dropWords(plan: Plan, from: number, start: number, end: number, definition: boolean): void {
+		const words = this.rowWords(from, start)
+		const drop = [...(definition ? words.definitions : []), ...(this.levelStated(end) ? words.levels : [])]
+
+		for (const word of drop) this.drop(plan, word.start, word.end)
+	}
+
+	// Whether the paragraph after `at` says which level it is of (\\pard, \\itapN).
+	private levelStated(at: number): boolean {
+		const tokens = new RtfTokenizer(this.source.bytes, at)
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
+			if (kind === Token.GroupStart || kind === Token.GroupEnd) continue
+			// A destination (a bookmark's).
+			if (kind === Token.Symbol && tokens.symbol === 0x2a) {
+				tokens.skipGroup()
+
+				continue
+			}
+			if (kind !== Token.Word || CONTENT_WORDS.has(tokens.name)) return false
+			if (tokens.name === "pard" || tokens.name === "itap") return true
+		}
+
+		return true
 	}
 
 	// Removes source [from, to) (a table's, a row's), closing and opening the groups it did around what follows.
@@ -829,6 +1060,13 @@ class RtfWriter {
 		if (to <= from) return
 
 		this.checkPreserved(from, to, true)
+
+		// Words alone: the groups around them, read from the last checkpoint for each range of a long table, do not matter.
+		if (!holdsBrace(this.source.bytes, from, to)) {
+			plan.splice(from, to, () => undefined)
+
+			return
+		}
 
 		const skeleton = this.skeleton(from, to)
 
@@ -920,29 +1158,67 @@ class RtfWriter {
 	}
 
 	private termFor(state: ContainerState, source: SourceParagraph, index: number, node: number, j: number, plan: Plan): ParagraphTerm {
-		const term = termOf(this.source.bytes, source)
-
 		if (!hasSection(state.edited, node)) return "par"
 
-		if (term === "sect") {
-			const original = state.originalBlocks[index] ?? -1
-
-			// The same break: its \sect as it was (the section's words are before it in the source).
-			if (sectionOf(state.original, original) === sectionOf(state.edited, node))
-				return this.source.bytes.subarray(source.term, source.end)
-
-			// Changed: written as a new break would be (the section that follows may take what it does not set from it).
-		}
-
-		return this.newSectionTerm(state, plan, node, j)
+		// Changed: written as a new break would be (the section that follows may take what it does not set from it).
+		return this.sameBreak(state, source, index, node) ?? this.newSectionTerm(state, plan, node, j)
 	}
 
-	// A break the source has not, or one whose section changed: the section's words and \sect, then the words of the
-	// section that goes on after it in full (the rest of a section it split, defined where that one starts; or one that
-	// takes from the section before what it does not set itself).
+	// Whether the section break of source block `index`, which edited block `j` ends without, is that of the first block
+	// after it with one, before edited block `until` and written with the source's own words (not in `forced`).
+	private passesBreak(state: ContainerState, index: number, j: number, until: number, forced: ReadonlySet<number> | undefined): boolean {
+		const { edited, editedBlocks, original, originalBlocks, container } = state
+
+		if (!hasSection(original, originalBlocks[index] ?? -1) || hasSection(edited, editedBlocks[j] ?? -1)) return false
+
+		for (let k = j + 1; k < until; k++) {
+			const node = editedBlocks[k] ?? -1
+
+			if (hasSection(edited, node))
+				return forced?.has(k) !== true && this.sameBreak(state, container.blocks[index], index, node) !== undefined
+		}
+
+		return false
+	}
+
+	// The \sect of source block `index`, where an edited paragraph ends the section it did: as it was (the section's words
+	// are before it in the source, but for those the document's gave it, or those written in the paragraph itself, which
+	// goes).
+	private sameBreak(state: ContainerState, source: SourceBlock | undefined, index: number, node: number): Uint8Array | undefined {
+		if (
+			source?.kind !== "p" ||
+			source.from < 0 ||
+			termOf(this.source.bytes, source) !== "sect" ||
+			this.portraitWritten ||
+			this.holdsSection(source) ||
+			sectionOf(state.original, state.originalBlocks[index] ?? -1) !== sectionOf(state.edited, node)
+		)
+			return undefined
+
+		return this.source.bytes.subarray(source.term, source.end)
+	}
+
+	// Whether the paragraph's own content holds its section's words or a header or footer, as earlier versions wrote them.
+	private holdsSection(source: SourceParagraph): boolean {
+		const inside = (at: number): boolean => at >= source.start && at < source.term
+
+		if (this.source.read.containers.some(entry => isHeader(entry) && inside(entry.group?.start ?? -1))) return true
+		const tokens = new RtfTokenizer(this.source.bytes.subarray(0, source.term), source.start)
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next())
+			if (kind === Token.Word && tokens.name === "sectd") return true
+
+		return false
+	}
+
+	// A break the source has not, or one whose section changed: the section's words before the paragraph it ends, \sect,
+	// then the words of the section that goes on after it in full (the rest of a section it split, defined where that one
+	// starts; or one that takes from the section before what it does not set itself).
 	private newSectionTerm(state: ContainerState, plan: Plan, node: number, j: number): ParagraphTerm {
 		const edited = state.edited
 		let next = state.editedSection
+
+		state.breaks.add(j)
 
 		for (let k = j + 1; k < state.editedBlocks.length; k++) {
 			const block = state.editedBlocks[k] ?? -1
@@ -957,10 +1233,14 @@ class RtfWriter {
 
 		const following = next
 
-		return out => {
-			this.writeSection(plan, edited, childNamed(edited, childNamed(edited, node, "pPr"), "sectPr"), out)
-			out.word("sect")
-			this.writeSection(plan, edited, following, out)
+		return {
+			before: out => {
+				this.writeSection(plan, edited, childNamed(edited, childNamed(edited, node, "pPr"), "sectPr"), out)
+			},
+			end: out => {
+				out.word("sect")
+				this.writeSection(plan, edited, following, out)
+			}
 		}
 	}
 
@@ -976,13 +1256,15 @@ class RtfWriter {
 
 			if (group === undefined) throw new RtfWriteRefusal("section", `a new ${reference.footer ? "footer" : "header"}`)
 
-			// The story's group after its destination word, under the word for this reference's type.
+			// The story's group after its destination word, under the word for this reference's type: in the default state,
+			// not that of the text it is written amid.
 			const tokens = new RtfTokenizer(this.source.bytes.subarray(0, group.end), group.start + 1)
 
 			tokens.next()
 			out.rtf("{").word(
 				`${reference.footer ? "footer" : "header"}${reference.type === "first" ? "f" : reference.type === "even" ? "l" : ""}`
 			)
+			out.word("pard").word("plain")
 			plan.copy(tokens.end, group.end, out)
 		}
 	}
@@ -1006,8 +1288,12 @@ class RtfWriter {
 		const sub = this.prove ? new RtfOut() : out
 
 		try {
+			const section = typeof term === "object" && "before" in term ? term : undefined
+
 			sub.rtf("}".repeat(skeleton.closes))
-			writeParagraph(document, node, { depth, term }, plan, sub)
+			// Outside the paragraph's group: writing the paragraph anew keeps them.
+			section?.before(sub)
+			writeParagraph(document, node, { depth, term: section?.end ?? (term as string | Uint8Array) }, plan, sub)
 			if (source === undefined) sub.rtf("{".repeat(skeleton.opens))
 			else this.reopen(source, skeleton, sub)
 		} catch (error) {
@@ -1035,15 +1321,25 @@ class RtfWriter {
 
 	// A changed table: rows compared, kept rows copied, rows with the same definitions edited cell by cell, other
 	// rows written whole.
-	private table(id: string, state: ContainerState, plan: Plan, source: SourceTable, index: number, node: number, j: number): void {
+	private table(
+		id: string,
+		state: ContainerState,
+		plan: Plan,
+		source: SourceTable,
+		index: number,
+		node: number,
+		j: number,
+		at: number
+	): void {
 		const originalTable = state.originalBlocks[index] ?? -1
 
-		this.tableRows(id, j, plan, source, state.original, originalTable, state.edited, node, 1)
+		this.tableRows(id, j, plan, source, state.original, originalTable, state.edited, node, 1, at)
 	}
 
 	// The rows of a changed table at nesting `depth` (1: the top level), as table() says. A nested table's rows
 	// (\\itapN paragraphs, \\nestcell, and their definitions in {\\*\\nesttableprops ... \\nestrow}: RTF 1.9.1,
 	// "Tables") are kept, edited and written alike; their source ranges reach past the destination ending them.
+	// `before`: where blocks written before the table went, which its new first rows follow.
 	private tableRows(
 		id: string,
 		j: number,
@@ -1053,7 +1349,8 @@ class RtfWriter {
 		originalTable: number,
 		edited: XmlDocument,
 		node: number,
-		depth: number
+		depth: number,
+		before = -1
 	): void {
 		const originalRows = rowsOf(original, originalTable)
 		const editedRows = rowsOf(edited, node)
@@ -1064,7 +1361,10 @@ class RtfWriter {
 			canonicalChild(original, originalTable, "tblGrid") !== canonicalChild(edited, node, "tblGrid")
 		) {
 			// The table's own properties are every row's in RTF: all rows are written.
-			for (const row of source.rows) this.removeRow(plan, row, depth)
+			const all = new Set(source.rows)
+			const definition = depth <= 1 ? this.definitionAfter(source.rows, all) : undefined
+
+			this.removeRows(plan, source.rows, all, depth, definition !== undefined)
 
 			// An indent is the text's: the rows' left edge moves with the leading margin (and the grid before the first).
 			const base =
@@ -1078,6 +1378,7 @@ class RtfWriter {
 			)
 
 			plan.splice(source.end, source.end, out => this.newTable(plan, edited, node, out, base, depth, words))
+			this.restate(plan, source.end, definition)
 
 			return
 		}
@@ -1095,9 +1396,10 @@ class RtfWriter {
 						editedRows.map(row => blockKey(edited, row)),
 						(a, b) => source.rows[a] !== undefined && sameBytes(original, originalRows[a] ?? -1, edited, editedRows[b] ?? -1)
 					)
+		const removed = new Set<SourceRow>()
 		let a = 0
 		let b = 0
-		let at = source.rows[0]?.from ?? source.from
+		let at = Math.max(before, source.rows[0] === undefined ? source.from : this.rowStart(source.rows[0], depth))
 		const handle = (untilA: number, untilB: number): void => {
 			while (a < untilA || b < untilB) {
 				const row = a < untilA ? source.rows[a] : undefined
@@ -1126,7 +1428,7 @@ class RtfWriter {
 					a++
 					b++
 				} else if (row !== undefined) {
-					this.removeRow(plan, row, depth)
+					removed.add(row)
 					at = row.end
 					a++
 				} else if (editedRow !== undefined) {
@@ -1148,6 +1450,44 @@ class RtfWriter {
 		}
 
 		handle(originalRows.length, editedRows.length)
+
+		const definition = depth <= 1 ? this.definitionAfter(source.rows, removed) : undefined
+
+		this.removeRows(plan, source.rows, removed, depth, definition !== undefined)
+		this.restate(plan, source.end, definition)
+	}
+
+	// The row definition in force after a table whose last row goes, where a later table relies on it: rows written in its
+	// place bring definitions of their own.
+	private definitionAfter(rows: readonly SourceRow[], removed: ReadonlySet<SourceRow>): SourceRange | undefined {
+		const last = rows.at(-1)
+
+		if (last === undefined || !removed.has(last) || !this.definitionRelied(last.end)) return undefined
+
+		for (let k = rows.length - 1; k >= 0; k--) {
+			const row = rows[k]
+			const definition = row === undefined ? undefined : this.rowWords(row.from, row.end).definitions.at(-1)
+
+			if (definition !== undefined) return definition
+		}
+
+		return undefined
+	}
+
+	private restate(plan: Plan, at: number, definition: SourceRange | undefined): void {
+		if (definition === undefined) return
+
+		plan.splice(at, at, out => out.bytes(this.source.bytes.subarray(definition.start, definition.end)))
+	}
+
+	// Where the first of a cell's blocks starts.
+	private cellStart(blocks: readonly SourceBlock[], depth: number): number | undefined {
+		for (const block of blocks) {
+			if (block.kind === "p" && block.from >= 0) return block.start
+			if (block.kind === "tbl") return block.rows[0] === undefined ? undefined : this.rowStart(block.rows[0], depth + 1)
+		}
+
+		return undefined
 	}
 
 	// The left edge new rows of a source table are written from (tableLeft); a nested table's \\trleftN are inside its
@@ -1159,16 +1499,73 @@ class RtfWriter {
 		return undefined
 	}
 
-	private removeRow(plan: Plan, row: SourceRow, depth: number): void {
-		if (!row.closed) throw new RtfWriteRefusal("table", "a row without its \\row")
-		// Its definition holds words the translation does not: written again, the row would lose them.
-		if (row.unread !== "") throw new RtfWriteRefusal("word", `a table row's ${row.unread}`)
+	// Takes out the `removed` ones of a table's rows. The definition of a top-level one stays where the next row kept, in
+	// this table or a later one, has none of its own: the last one in force there. `restated`: for a later table it is
+	// written after the rows (restate).
+	private removeRows(plan: Plan, rows: readonly SourceRow[], removed: ReadonlySet<SourceRow>, depth: number, restated: boolean): void {
+		let next: SourceRow | undefined
+		// Whether what is kept after the rows taken out so far still relies on a definition before it.
+		let relied: boolean | undefined
 
+		for (let k = removed.size === 0 ? -1 : rows.length - 1; k >= 0; k--) {
+			const row = rows[k]
+
+			if (row === undefined) continue
+			if (!removed.has(row)) {
+				next = row
+				relied = undefined
+
+				continue
+			}
+
+			if (!row.closed) throw new RtfWriteRefusal("table", "a row without its \\row")
+			// Its definition holds words the translation does not: written again, the row would lose them.
+			if (row.unread !== "") throw new RtfWriteRefusal("word", `a table row's ${row.unread}`)
+
+			const first = firstParagraphOfRow(row)
+			const after = next === undefined ? undefined : firstParagraphOfRow(next)
+
+			if (depth <= 1 && relied === undefined)
+				relied =
+					next === undefined
+						? !restated && this.definitionRelied(row.end)
+						: after !== undefined && this.rowWords(next.from, after.start).definitions.length === 0
+
+			this.drop(plan, first?.start ?? row.from, row.end)
+
+			if (first === undefined) continue
+
+			this.dropWords(plan, row.from, first.start, row.end, depth <= 1 && relied !== true)
+
+			// That one is kept: those before it are not in force there.
+			if (relied === true && this.rowWords(row.from, first.start).definitions.length > 0) relied = false
+		}
+	}
+
+	// Where a row begins: a nested one at its paragraph properties. What may come before them, the end of the block
+	// before it, a section's words and the definition of the row around it, is not its own. A story's first row at its
+	// definition, where it has one there.
+	private rowStart(row: SourceRow, depth: number): number {
 		const first = firstParagraphOfRow(row)
 
-		// A nested row goes with the paragraph properties before it (its \\itapN): left alone, they would put the
-		// paragraph after them in a nested table no \\nestrow ends (LibreOffice 7.5 then drops that paragraph).
-		this.drop(plan, first === undefined || depth >= 2 ? row.from : first.start, row.end)
+		if (first === undefined) return row.from
+		if (depth <= 1 && row.from < first.start) return row.from
+		if (depth <= 1) {
+			const definition = this.rowWords(row.from, first.start).definitions.at(-1)
+
+			return definition?.start ?? this.cellStart(row.cells.find(blocks => blocks.length > 0) ?? [], 1) ?? row.from
+		}
+
+		const from = row.from < first.start ? row.from : (this.storyOf(row.from) ?? row.from)
+		const tokens = new RtfTokenizer(this.source.bytes.subarray(0, first.start), from)
+		let own = -1
+
+		for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
+			if (kind === Token.GroupEnd || (kind === Token.Word && /^(?:trowd|cellx|sectd)$/u.test(tokens.name))) own = -1
+			else if (kind === Token.Word && tokens.name === "pard" && own < 0) own = tokens.start
+		}
+
+		return own < 0 ? first.start : own
 	}
 
 	// A row whose definitions stayed: its cells' paragraphs compared and written like a container's.
@@ -1240,11 +1637,12 @@ class RtfWriter {
 			let x = 0
 			let y = 0
 			// Inside the row (after its definitions): where the cell's first paragraph's content starts.
-			let at = firstStart(sources) ?? row.from
+			let at = this.cellStart(sources, depth) ?? row.from
 			const handle = (untilX: number, untilY: number): void => {
 				while (x < untilX || y < untilY) {
-					const source = x < untilX ? sources[x] : undefined
 					const node = y < untilY ? editedBlocks[y] : undefined
+					const next = x < untilX ? sources[x] : undefined
+					const source = next?.kind === "tbl" && node !== undefined && isNewTable(edited, node) ? undefined : next
 					const term = y === last ? (depth >= 2 ? "nestcell" : "cell") : "par"
 
 					// A nested table that changed: its rows compared like the table's own.
@@ -1273,7 +1671,7 @@ class RtfWriter {
 						if (unread !== "") throw new RtfWriteRefusal("word", `a nested table row's ${unread}`)
 
 						if (source !== undefined) {
-							this.remove(plan, source)
+							this.remove(plan, source, depth + 1)
 							at = endOf(source, at)
 							x++
 						} else if (node !== undefined) {
@@ -2676,6 +3074,19 @@ function sectionOf(document: XmlDocument, paragraph: number): string {
 	return sectPr < 0 ? "" : canonical(document, sectPr)
 }
 
+// Whether an edited table is none of the source's: every translated table states its default cell margins, and an indent
+// or an alignment (story.ts), and an edit takes neither out. False for a paragraph.
+function isNewTable(document: XmlDocument, block: number): boolean {
+	if (document.localName(block) !== "tbl") return false
+
+	const tblPr = childNamed(document, block, "tblPr")
+
+	return (
+		childNamed(document, tblPr, "tblCellMar") < 0 ||
+		(childNamed(document, tblPr, "tblInd") < 0 && childNamed(document, tblPr, "jc") < 0)
+	)
+}
+
 function rowsOf(document: XmlDocument, table: number): number[] {
 	const out: number[] = []
 
@@ -2793,13 +3204,42 @@ function tableUnread(table: SourceTable): string {
 	return ""
 }
 
-function firstStart(blocks: readonly SourceBlock[]): number | undefined {
-	for (const block of blocks) {
-		if (block.kind === "p" && block.from >= 0) return block.start
-		if (block.kind === "tbl") return firstParagraph(block)?.start
+// The relationship ids of the headers and footers a w:sectPr names.
+function headerIds(document: XmlDocument, sectPr: number): string[] {
+	const out: string[] = []
+
+	for (let child = sectPr < 0 ? -1 : document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child)) {
+		const local = document.localName(child)
+
+		if (local === "headerReference" || local === "footerReference") out.push(document.attribute(child, "r:id") ?? "")
 	}
 
+	return out
+}
+
+// The words a header's or footer's group starts with.
+const HEADER_GROUP = /^(header|footer)([lrf]?)$/u
+
+// The relationship id of the header or footer a w:sectPr names for the pages the source's group at `at` is one of.
+function headerFor(document: XmlDocument, sectPr: number, bytes: Uint8Array, at: number): string | undefined {
+	const tokens = new RtfTokenizer(bytes, at + 1)
+	const [, kind = "", pages = ""] = tokens.next() === Token.Word ? (HEADER_GROUP.exec(tokens.name) ?? []) : []
+	const type = pages === "f" ? "first" : pages === "l" ? "even" : "default"
+
+	for (let child = sectPr < 0 ? -1 : document.firstChildElement(sectPr); child >= 0; child = document.nextSiblingElement(child))
+		if (document.localName(child) === `${kind}Reference` && (document.attribute(child, "w:type") ?? "default") === type)
+			return document.attribute(child, "r:id")
+
 	return undefined
+}
+
+function isHeader(container: RtfContainer): boolean {
+	return container.kind === "header" || container.kind === "footer"
+}
+
+// Whether `name` is story part `part` or its relationships.
+function storyOrRels(part: string, name: string): boolean {
+	return name === part || name === `word/_rels/${part.slice("word/".length)}.rels`
 }
 
 function firstFrom(blocks: readonly SourceBlock[]): number | undefined {
@@ -2886,9 +3326,11 @@ async function partsOf(
 		else throw new RtfWriteRefusal("part", `the edit changed ${name}`)
 	}
 
-	// A picture's part goes with its last drawing.
+	// A picture's part goes with its last drawing, a header's or footer's with the last section naming it
+	// (RtfWriter.dropHeaders).
 	for (const name of edits.removed ?? []) {
-		if (!MEDIA_PART.test(name)) throw new RtfWriteRefusal("part", `the edit removed ${name}`)
+		if (!MEDIA_PART.test(name) && !source.read.containers.some(entry => isHeader(entry) && storyOrRels(entry.part, name)))
+			throw new RtfWriteRefusal("part", `the edit removed ${name}`)
 	}
 
 	for (const container of source.read.containers) {

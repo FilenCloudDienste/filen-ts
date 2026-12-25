@@ -1,6 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
-import { TextSelection } from "prosemirror-state"
+import { TextSelection, type Transaction } from "prosemirror-state"
 import { ZipArchive, bytesSource } from "@filen/office/core/opc"
 import { decodeUtf8, encodeUtf8 } from "@filen/office/core/xml"
 import { proveOdtWritten, writeOdt } from "../core/odt/write/writer"
@@ -563,6 +563,56 @@ describe("ODT writer fidelity", () => {
 
 		expect((await proveOdtWritten(e.source, edits, written)).whole).toBe("done")
 		expect((await proveOdtWritten(e.source, edits, unlisted)).whole).toContain("manifest")
+	})
+	describe("a paragraph with a double border whose lines another one has the other way round", () => {
+		const RULED =
+			'<style:style style:name="Other" style:family="table-cell"><style:table-cell-properties fo:border="2.6pt double #ff0000" style:border-line-width="0.0069in 0.0138in 0.0154in"/></style:style><style:style style:name="Ruled" style:family="paragraph"><style:paragraph-properties fo:border="2.6pt double #ff0000" style:border-line-width="0.0154in 0.0138in 0.0069in"/></style:style>'
+		const TABLE =
+			'<table:table table:name="T"><table:table-column/><table:table-row><table:table-cell><text:p>Cell</text:p></table:table-cell></table:table-row></table:table>'
+		// The line widths of each paragraph of the saved body, as its style states them.
+		const lines = async (bytes: Uint8Array): Promise<string[]> => {
+			const content = await zipPartText(bytes)
+			const styles = new Map(
+				[...content.matchAll(/<style:style style:name="([^"]+)" style:family="paragraph".*?<\/style:style>/gsu)].map(match => [
+					match[1],
+					/border-line-width(?:-top)?="([^"]*)"/u.exec(match[0])?.[1] ?? ""
+				])
+			)
+
+			return [...content.replace(/<table:table .*?<\/table:table>/gsu, "").matchAll(/<text:p(?: text:style-name="([^"]*)")?/gu)].map(
+				match => styles.get(match[1] ?? "") ?? ""
+			)
+		}
+		const WIDTHS = "0.0154in 0.0138in 0.0069in"
+
+		it("a table inserted at its start, after another one, gives the paragraph between them its border", async () => {
+			const bytes = await save({ automatic: RULED, body: `${TABLE}<text:p text:style-name="Ruled">Ruled</text:p>` }, async e => {
+				select(e, paragraphAt(e, 0, { intoTables: false }) + 1)
+				expect(await e.editor.execute({ type: "table.insert", rows: 2, cols: 2 })).toBe(true)
+			})
+
+			expect(await lines(bytes)).toEqual([WIDTHS, WIDTHS])
+			expect(await zipPartText(bytes)).toContain('<text:p text:style-name="Ruled">Ruled</text:p>')
+			expect((await editOdt(bytes)).locked).toBe(0)
+		})
+
+		it.each([
+			["Enter at its start", 0, false],
+			["Enter at its end", 5, false],
+			["a page break in it", 2, true]
+		])("%s gives the new paragraph its border", async (_name, offset, page) => {
+			const bytes = await save(
+				{ automatic: RULED, body: '<text:p>One</text:p><text:p text:style-name="Ruled">Ruled</text:p>' },
+				async e => {
+					select(e, paragraphAt(e, 1) + 1 + offset)
+
+					if (page) expect(await e.editor.execute({ type: "insert.pageBreak" })).toBe(true)
+					else e.session.dispatch(splitParagraph(e.session.state, e.session.formats) as Transaction)
+				}
+			)
+
+			expect(await lines(bytes)).toEqual(["", WIDTHS, WIDTHS])
+		})
 	})
 	it("the span proof checks styles.xml was copied rather than assuming it", async () => {
 		const e = await editOdt(odtBytes({ styles: STYLES, body: "<text:p>One para</text:p><text:p>Two para</text:p>" }))

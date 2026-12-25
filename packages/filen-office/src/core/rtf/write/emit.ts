@@ -1423,7 +1423,8 @@ export interface SourceTableWords {
 // indent less its leading cell margin. Each cell's right edge comes from the grid (its w:gridSpan columns). A cell
 // spanning columns is one cell whose \cellxN is the span's right edge, as Word and LibreOffice write it, where other
 // rows of the table have a cell edge at each column inside the span (a reader's grid is every row's edges); else it is
-// \clmgf and one \clmrg cell per further column, so readers keep the grid.
+// \clmgf and one \clmrg cell per further column, so readers keep the grid. A nested row's definitions state its \itapN,
+// as \nestrow ends a row of the level in force.
 export interface RowWriter {
 	// Writes a cell's blocks (its paragraphs, nested tables) at `depth`, the last paragraph ending the cell.
 	cell(tc: number, depth: number, out: RtfOut): void
@@ -1499,10 +1500,12 @@ export function writeRow(
 	if (depth <= 1) {
 		out.word("row")
 	} else {
+		out.rtf("{").word("pard").word("plain").word("intbl").word("itap", depth)
 		out.rtf("{\\*").word("nesttableprops")
 		definitions(out)
 		out.word("nestrow").rtf("}")
 		nonNested(out)
+		out.rtf("}")
 	}
 }
 

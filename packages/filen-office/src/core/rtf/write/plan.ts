@@ -36,12 +36,16 @@ export function key(part: string, id: string): string {
 interface Splice {
 	readonly start: number
 	readonly end: number
+	readonly rank: number
 	readonly order: number
 	readonly write: (out: RtfOut) => void
 	applied: boolean
 	// Being written now: a copy it makes of its own range is of the source.
 	writing: boolean
 }
+
+// Of splices at one place: the header's tables, the document's properties, then the story, which names what they hold.
+const RANK = { table: 0, property: 1, story: 2 }
 
 // The header's tables in the order the specification puts them.
 const HEADER_TABLES: readonly RtfTableName[] = ["fonttbl", "colortbl", "stylesheet", "listtable", "listoverridetable", "revtbl", "info"]
@@ -136,8 +140,8 @@ export class Plan implements EmitContext {
 		this.lists = new Map(facts.overrides.map(ls => [ls, ls]))
 	}
 
-	splice(start: number, end: number, write: (out: RtfOut) => void): void {
-		this.splices.push({ start, end, order: this.order++, write, applied: false, writing: false })
+	splice(start: number, end: number, write: (out: RtfOut) => void, rank = RANK.story): void {
+		this.splices.push({ start, end, rank, order: this.order++, write, applied: false, writing: false })
 	}
 
 	// ---- EmitContext
@@ -287,7 +291,7 @@ export class Plan implements EmitContext {
 	// again with the entries in place. Steps at `due`: a long file is written in slices.
 	*finish(due: (() => boolean) | undefined): Generator<void, Uint8Array> {
 		const sort = (): void => {
-			this.splices.sort((a, b) => a.start - b.start || a.end - b.end || a.order - b.order)
+			this.splices.sort((a, b) => a.start - b.start || a.end - b.end || a.rank - b.rank || a.order - b.order)
 		}
 		const size = this.source.bytes.length
 
@@ -436,7 +440,7 @@ export class Plan implements EmitContext {
 			const at = group === undefined ? this.after(name, anchor) : group.end - 1
 			const written = group === undefined ? table.wrap.replace("$", () => table.entries) : table.entries
 
-			this.splice(at, at, out => out.rtf(written))
+			this.splice(at, at, out => out.rtf(written), RANK.table)
 		}
 	}
 
@@ -448,7 +452,7 @@ export class Plan implements EmitContext {
 		if (on && words.length === 0) {
 			const at = this.after("info", this.headerAnchor())
 
-			this.splice(at, at, out => out.word("revisions"))
+			this.splice(at, at, out => out.word("revisions"), RANK.property)
 		}
 
 		if (!on) for (const word of words) this.splice(word.start, word.end, () => undefined)

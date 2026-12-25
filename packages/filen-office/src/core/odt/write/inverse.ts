@@ -1,3 +1,5 @@
+import type { OdfStyle, OdfStyleSheet } from "../../odf/index"
+import { borderReading } from "../props"
 import { mergeTabs, SHARED, shows, type PropertyValue, type Props } from "./meaning"
 
 // WordprocessingML run and paragraph properties as the ODF attributes the translator reads them from (props.ts, in
@@ -29,7 +31,6 @@ const UNDERLINES: Readonly<
 
 const BORDER_STYLES: Readonly<Record<string, string>> = {
 	single: "solid",
-	double: "double",
 	dotted: "dotted",
 	dashed: "dashed",
 	threeDEngrave: "groove",
@@ -280,7 +281,73 @@ function neutralRun(local: string, fonts: FontFaces, fontSize: number): [string,
 	}
 }
 
-function border(value: PropertyValue | undefined): { border: string; padding: string | undefined } | undefined {
+// Where a border written anew may be stated already.
+export interface StatedBorders {
+	// The source's styles, for a double line (undefined: none has one).
+	readonly sheet: OdfStyleSheet | undefined
+	// The paragraph or table-cell properties of what has the borders, as the source gives them.
+	readonly own?: ReadonlyMap<string, string> | undefined
+	// The nearest double line that reads as `reading` on a side of a table's cell.
+	readonly near?: ((side: string, reading: string) => StatedLine | undefined) | undefined
+}
+
+export interface StatedLine {
+	readonly border: string
+	readonly lineWidths: string | undefined
+	// borderReading
+	readonly reading: string
+}
+
+export function statedLine(attributes: ReadonlyMap<string, string> | undefined, side: string): StatedLine | undefined {
+	const border = attributes?.get(`fo:border-${side}`)
+	const lineWidths = attributes?.get(`style:border-line-width-${side}`)
+	const reading = border === undefined ? undefined : borderReading(border, lineWidths)
+
+	return border === undefined || reading === undefined ? undefined : { border, lineWidths, reading }
+}
+
+const doubleLines = new WeakMap<OdfStyleSheet, ReadonlyMap<string, StatedLine | null>>()
+
+// The double lines the source's paragraphs and cells have, as it states them, by what they read as: the translation
+// holds their whole width alone, not that of each line and of the gap. Null: several read the same.
+function doubleLinesOf(sheet: OdfStyleSheet): ReadonlyMap<string, StatedLine | null> {
+	const known = doubleLines.get(sheet)
+
+	if (known !== undefined) return known
+
+	const out = new Map<string, StatedLine | null>()
+	const read = (style: OdfStyle | undefined, family: string): void => {
+		const attributes = style?.properties.get(family)?.attributes
+
+		for (const side of attributes === undefined ? [] : SIDES) {
+			const line = statedLine(attributes, side)
+
+			if (line?.reading.startsWith("double ") !== true) continue
+
+			const other = out.get(line.reading)
+
+			if (other === undefined) out.set(line.reading, line)
+			else if (other?.border !== line.border || other.lineWidths !== line.lineWidths) out.set(line.reading, null)
+		}
+	}
+
+	for (const family of ["table-cell", "paragraph"]) {
+		for (const scope of ["content", "styles"] as const)
+			for (const name of sheet.automaticNames(family, scope)) read(sheet.style(family, name, scope), family)
+
+		for (const style of sheet.commonStyles(family)) read(style, family)
+	}
+
+	doubleLines.set(sheet, out)
+
+	return out
+}
+
+function border(
+	value: PropertyValue | undefined,
+	side: string,
+	stated: StatedBorders
+): { border: string; padding: string | undefined; lineWidths?: string | undefined } | undefined {
 	if (value === undefined) return undefined
 
 	const kind = value.attributes.get("val") ?? "single"
@@ -296,20 +363,33 @@ function border(value: PropertyValue | undefined): { border: string; padding: st
 
 	const style = BORDER_STYLES[kind]
 	const size = Number(value.attributes.get("sz") ?? "4")
+	const color = value.attributes.get("color")
+	const space = value.attributes.get("space")
+	const padding = space === undefined ? undefined : `${space}pt`
+
+	const reading = `${kind} ${String(size)} ${color === undefined || color === "auto" ? "000000" : color.toLowerCase()}`
+	const own = statedLine(stated.own, side)
+	// The side's line as it is, else a double one as the nearest of its table's or the source's others are.
+	const line =
+		own?.reading === reading
+			? own
+			: kind === "double" && stated.sheet !== undefined
+				? (stated.near?.(side, reading) ?? doubleLinesOf(stated.sheet).get(reading))
+				: undefined
+
+	if (line) return { border: line.border, lineWidths: line.lineWidths, padding }
 
 	if (style === undefined || !Number.isFinite(size)) return undefined
 
-	const color = value.attributes.get("color")
-	const space = value.attributes.get("space")
-
 	return {
 		border: `${round(size / 8)}pt ${style} ${color === undefined || color === "auto" ? "#000000" : (hex(color) ?? "#000000")}`,
-		padding: space === undefined ? undefined : `${space}pt`
+		padding
 	}
 }
 
-// Borders of a paragraph or cell (pBdr, tcBorders children): fo:border-* (and fo:padding-* for a paragraph's).
-export function borderAttributes(children: string, withPadding: boolean): [string, string][] | undefined {
+// Borders of a paragraph or cell (pBdr, tcBorders children): fo:border-* (and fo:padding-* for a paragraph's). A double
+// line only as the source states one.
+export function borderAttributes(children: string, withPadding: boolean, stated: StatedBorders): [string, string][] | undefined {
 	const out: [string, string][] = []
 
 	for (const side of ["top", "left", "bottom", "right"] as const) {
@@ -325,12 +405,13 @@ export function borderAttributes(children: string, withPadding: boolean): [strin
 		for (const pair of (match[1] ?? "").matchAll(/ ([a-zA-Z:]+)="([^"]*)"/gu))
 			attributes.set(pair[1] ?? "", JSON.parse(`"${pair[2] ?? ""}"`) as string)
 
-		const found = border({ attributes, children: "" })
+		const found = border({ attributes, children: "" }, side, stated)
 
 		if (found === undefined) return undefined
-		if (found.border.includes("double")) return undefined
 
 		out.push([`fo:border-${side}`, found.border])
+
+		if (found.lineWidths !== undefined) out.push([`style:border-line-width-${side}`, found.lineWidths])
 
 		if (withPadding && found.padding !== undefined) out.push([`fo:padding-${side}`, found.padding])
 	}
@@ -374,7 +455,7 @@ export interface ParagraphAttributes {
 export function paragraphAttributes(
 	local: string,
 	value: PropertyValue,
-	context: { readonly tabsRelativeToIndent: boolean; readonly marginLeft: number }
+	context: { readonly tabsRelativeToIndent: boolean; readonly marginLeft: number; readonly stated?: StatedBorders | undefined }
 ): ParagraphAttributes | undefined {
 	const attributes = value.attributes
 	const val = attributes.get("val")
@@ -400,7 +481,7 @@ export function paragraphAttributes(
 				]
 			}
 		case "pBdr": {
-			const borders = borderAttributes(value.children, true)
+			const borders = borderAttributes(value.children, true, context.stated ?? { sheet: undefined })
 
 			return borders === undefined ? undefined : { attributes: borders }
 		}

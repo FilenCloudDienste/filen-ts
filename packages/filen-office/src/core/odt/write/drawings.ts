@@ -203,6 +203,20 @@ function outlineOf(document: XmlDocument, spPr: number, style: number): Outline 
 	}
 }
 
+// An outline as the read-back proof compares it.
+function outlineLook(value: Outline | "none" | undefined): unknown {
+	return value === "none" || value === undefined
+		? (value ?? "?")
+		: [value.color, value.alpha, value.width, value.dash ?? "", value.head ?? "", value.tail ?? ""]
+}
+
+// What a picture's outline shows; undefined for one of no plain colour.
+export function pictureOutline(document: XmlDocument, spPr: number): string | undefined {
+	const outline = outlineOf(document, spPr, -1)
+
+	return outline === undefined ? undefined : JSON.stringify(outlineLook(outline))
+}
+
 interface Holder {
 	readonly node: number
 	readonly inline: boolean
@@ -416,10 +430,6 @@ export function drawingLook(
 					place.v.relative,
 					place.v.offset ?? place.v.align
 				]
-	const outline = (value: Outline | "none" | undefined): unknown =>
-		value === "none" || value === undefined
-			? (value ?? "?")
-			: [value.color, value.alpha, value.width, value.dash ?? "", value.head ?? "", value.tail ?? ""]
 	let graphic: unknown
 
 	if (uri === PICTURE_URI) {
@@ -436,7 +446,7 @@ export function drawingLook(
 			[effects.alpha, effects.others],
 			[crop.l, crop.t, crop.r, crop.b],
 			[turn.rot, turn.flipH, turn.flipV],
-			outline(outlineOf(document, spPr, -1))
+			outlineLook(outlineOf(document, spPr, -1))
 		]
 	} else if (uri === SHAPE_URI) {
 		const wsp = descendantElement(document, data, "wsp")
@@ -455,7 +465,7 @@ export function drawingLook(
 			guidesOf(document, geometry).map(guide => `${guide.name}=${guide.formula}`),
 			[turn.rot, turn.flipH, turn.flipV],
 			fill === "none" || fill === undefined ? (fill ?? "?") : [fill.color, fill.alpha],
-			outline(outlineOf(document, spPr, style)),
+			outlineLook(outlineOf(document, spPr, style)),
 			content < 0 ? null : [story(content), body.insets, body.anchor, body.autoFit]
 		]
 	} else return undefined

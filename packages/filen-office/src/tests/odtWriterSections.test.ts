@@ -8,7 +8,7 @@ import { translateOdt } from "../core/odt/index"
 import { writeOdt } from "../core/odt/write/writer"
 import { paragraphAttributes } from "../core/odt/write/inverse"
 import { documentXml, odtBytes, type OdtParts } from "./odtFixtures"
-import { editOdt, odtEditsOf, paragraphAt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
+import { editOdt, odtEditsOf, paragraphAt, saveOdt, zipPartText, type OdtEditing } from "./odtWriteFixtures"
 
 // Saves of page styles, section breaks and lists the writer once refused or wrote wrongly, each read back by the
 // writer's proof (a save that reads otherwise than its edit is refused).
@@ -387,6 +387,191 @@ describe("ODT writer: page styles and sections", () => {
 			expect(styles).toContain('fo:margin-left="54pt"')
 			expect(styles).not.toContain("<style:columns")
 			expect(content).toContain('<text:section text:name="S" text:style-name="Sect1">')
+		})
+	})
+
+	describe("a columned section that opens its page", () => {
+		const OPENING: OdtParts = {
+			styles: STYLES,
+			stylesAutomatic: LAYOUT("pm1", "2cm"),
+			masters:
+				'<style:master-page style:name="Standard" style:page-layout-name="pm1"/><style:master-page style:name="Rest" style:page-layout-name="pm1"/>',
+			automatic:
+				'<style:style style:name="Sect1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="18pt"/></style:section-properties></style:style>' +
+				'<style:style style:name="P1" style:family="paragraph" style:master-page-name="Rest"/>',
+			body: '<text:p>Zero</text:p><text:p>More</text:p><text:section text:name="S" text:style-name="Sect1"><text:p text:style-name="P1">In one</text:p><text:p>In two</text:p></text:section><text:p>After</text:p>'
+		}
+		const split =
+			(index: number): Edit =>
+			e => {
+				const at = paragraphAt(e, index) + 3
+
+				e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, at)))
+
+				const tr = splitParagraph(e.session.state, e.session.formats)
+
+				if (tr === null) throw new Error("no split")
+
+				e.session.dispatch(tr)
+			}
+
+		it.each([
+			["its page turned", [caret(2, { type: "page.setup", orientation: "landscape" } as DocxEditorCommand), split(2)]],
+			[
+				"its page turned, a section break before it",
+				[
+					caret(2, { type: "page.setup", orientation: "landscape" } as DocxEditorCommand),
+					split(2),
+					caret(1, { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand)
+				]
+			]
+		])("keeps every paragraph when one is split: %s", async (_name, edits) => {
+			const { content } = await save(OPENING, ...edits)
+			const inside = /<text:section .*?<\/text:section>/su.exec(content)?.[0] ?? ""
+
+			expect(inside.match(/<text:p[ >]/gu)).toHaveLength(3)
+			expect(inside).toContain("In two")
+			expect(inside).not.toContain("After")
+		})
+
+		it("is not joined with the pages before it, whose text would go into its columns", async () => {
+			const e = await editOdt(odtBytes(OPENING))
+
+			e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, paragraphAt(e, 1) + 1)))
+			expect(await e.editor.execute({ type: "section.deleteBreak" })).toBe(false)
+		})
+	})
+
+	describe("a columned section keeps its content in its element", () => {
+		const columned = (body: string): OdtParts => ({
+			styles: STYLES,
+			stylesAutomatic: LAYOUT("pm1", "2cm"),
+			masters:
+				'<style:master-page style:name="Standard" style:page-layout-name="pm1"/><style:master-page style:name="Rest" style:page-layout-name="pm1"/>',
+			automatic:
+				'<style:style style:name="Sect1" style:family="section"><style:section-properties><style:columns fo:column-count="2" fo:column-gap="18pt"/></style:section-properties></style:style>' +
+				'<style:style style:name="P1" style:family="paragraph" style:master-page-name="Rest"/>',
+			body
+		})
+		const section = (style = ""): string =>
+			`<text:section text:name="S" text:style-name="Sect1"><text:p${style}>In one</text:p><text:p>In two</text:p></text:section><text:p>After</text:p><text:p>End</text:p>`
+		// The document starts with it, it opens a later page, or it is on a page with text before it.
+		const FIRST = columned(section())
+		const LATER = columned(`<text:p>First</text:p><text:p>Second</text:p>${section(' text:style-name="P1"')}`)
+		const AMONG = columned(`<text:p>First</text:p><text:p>Second</text:p><text:p>Third</text:p>${section()}`)
+		const inside = async (parts: OdtParts, edits: readonly Edit[]): Promise<string> => {
+			const { content } = await save(parts, ...edits)
+
+			return (/<text:section .*?<\/text:section>/su.exec(content)?.[0] ?? "").replace(/ text:style-name="[^"]*"|<text:s\/>/gu, "")
+		}
+		// Runs `command` in the paragraph starting with `text`, `offset` in; whether it must run.
+		const run =
+			(text: string, command: DocxEditorCommand, offset: number, runs: boolean): Edit =>
+			async e => {
+				let pos = -1
+
+				e.session.state.doc.descendants((node, at) => {
+					if (pos < 0 && node.isTextblock && node.textContent.startsWith(text)) pos = at
+
+					return pos < 0
+				})
+				expect(pos).toBeGreaterThanOrEqual(0)
+				e.session.dispatch(e.session.state.tr.setSelection(TextSelection.create(e.session.state.doc, pos + 1 + offset)))
+				expect(await e.editor.execute(command)).toBe(runs)
+			}
+		const at = (text: string, command: DocxEditorCommand): Edit => run(text, command, 2, true)
+		const startOf = (text: string, command: DocxEditorCommand, runs: boolean): Edit => run(text, command, 0, runs)
+		const type =
+			(text: string): Edit =>
+			e => {
+				let pos = -1
+
+				e.session.state.doc.descendants((node, at) => {
+					if (node.text?.startsWith(text) === true) pos = at
+				})
+				e.session.dispatch(e.session.state.tr.insertText("New ", pos))
+			}
+		const MARGINS = { type: "page.setup", margins: { left: 1080 } } as DocxEditorCommand
+		const TABLE = { type: "table.insert", rows: 2, cols: 2 } as DocxEditorCommand
+		const NEXT_PAGE = { type: "insert.sectionBreak", kind: "nextPage" } as DocxEditorCommand
+
+		it("a table made in it, its page set up or its text edited in the same save", async () => {
+			for (const [name, parts, edits] of [
+				["page before", AMONG, [at("First", MARGINS), at("In one", TABLE)]],
+				["page after", AMONG, [at("In one", TABLE), at("First", MARGINS)]],
+				["page from it", FIRST, [at("In two", MARGINS), at("In one", TABLE)]],
+				["text", AMONG, [at("In one", TABLE), type("In two")]]
+			] as const) {
+				const markup = await inside(parts, edits)
+
+				expect([name, markup.match(/<table:table /gu)?.length]).toEqual([name, 1])
+				expect(markup.indexOf("In one")).toBeLessThan(markup.indexOf("<table:table "))
+				expect(markup.indexOf("In two")).toBeGreaterThan(markup.indexOf("</table:table>"))
+				expect(markup).not.toContain("After")
+			}
+		})
+
+		it("its columns, set for all the parts breaks in it make of it", async () => {
+			const columns = (count: number, more = {}): DocxEditorCommand =>
+				({ type: "page.setup", columns: { count, space: 720 }, ...more }) as DocxEditorCommand
+
+			for (const parts of [FIRST, LATER])
+				for (const [broken, first, later] of [
+					["In one", "In", " one"],
+					["In two", "In one", " two"]
+				] as const)
+					for (const text of [first, later])
+						for (const count of [2, 3]) {
+							const e = await editOdt(odtBytes(parts))
+
+							for (const edit of [at(broken, NEXT_PAGE), startOf(text, columns(count), true), type("After")]) await edit(e)
+
+							const { bytes } = await saveOdt(e)
+							const content = await zipPartText(bytes)
+
+							expect(content).toContain(`fo:column-count="${String(count)}" fo:column-gap="36pt"`)
+							expect(/<text:section .*?<\/text:section>/su.exec(content)?.[0].match(/<text:p[ >]/gu)).toHaveLength(3)
+							expect((await editOdt(bytes)).locked).toBe(0)
+						}
+
+			// One column would take in the text after it, on its page.
+			for (const text of ["In one", " two"])
+				expect((await inside(FIRST, [at("In two", NEXT_PAGE), startOf(text, columns(1), false)])).match(/<text:p>/gu)).toHaveLength(
+					3
+				)
+
+			// The margins asked for with them stay the caret's page's.
+			const { content, styles } = await save(
+				FIRST,
+				at("In two", NEXT_PAGE),
+				startOf("In one", columns(3, { margins: { left: 1080 } }), true)
+			)
+
+			expect(styles.match(/fo:margin-left="54pt"/gu)).toHaveLength(1)
+			expect(styles).toContain('fo:margin-left="2cm"')
+			expect(content).toContain('fo:column-count="3"')
+		})
+
+		it("breaks made in it, the text around it edited in the same save", async () => {
+			const split = "<text:p>In</text:p><text:p>one</text:p><text:p>In two</text:p>"
+
+			for (const [name, parts, edits, texts] of [
+				["first", FIRST, [at("In one", NEXT_PAGE), type("After")], split],
+				[
+					"first, its last paragraph",
+					FIRST,
+					[at("In two", NEXT_PAGE), type("After")],
+					"<text:p>In one</text:p><text:p>In</text:p><text:p>two</text:p>"
+				],
+				["later", LATER, [at("In one", NEXT_PAGE), type("After"), type("Second")], split],
+				["later, one before it too", LATER, [at("In one", NEXT_PAGE), at("First", NEXT_PAGE), type("After")], split]
+			] as const) {
+				const markup = await inside(parts, edits)
+
+				expect([name, markup.match(/<text:p>/gu)?.length]).toEqual([name, 3])
+				expect(markup).toContain(texts)
+				expect(markup).not.toContain("After")
+			}
 		})
 	})
 

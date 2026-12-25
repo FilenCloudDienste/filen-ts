@@ -10,6 +10,7 @@ import type { Opened } from "./docxEditFixtures"
 import { runEditScript } from "./docxWriteFixtures"
 import { scriptOps } from "./fuzz/ops/index"
 import { sameBytes } from "../core/docx/write/bytes"
+import { changedBindings } from "../core/docx/forms/binding"
 import { corePropertiesPart } from "../core/opc/coreProperties"
 
 // The licensed real-world corpus is kept out of the repository (pnpm run corpus:fetch); this sweep runs only where it exists.
@@ -145,9 +146,16 @@ describe.skipIf(!existsSync(CORPUS))("docx writer over the real-world corpus", (
 				}
 				// Every save that changes the document stamps the core properties, as Word does.
 				const core = await corePropertiesPart(opened.pkg.opc)
+				// The nodes of bound controls an edit gave another value (a field's result put in one).
+				const bound = script.sessions.some(({ story, state }) => changedBindings(story.part, story.doc, state.doc).size > 0)
 				const unexpected = result.changedParts.filter(
 					part =>
-						!allowed.has(part) && part !== opened.pkg.mainPart && part !== core && !part.endsWith(".rels") && !declared(part)
+						!allowed.has(part) &&
+						part !== opened.pkg.mainPart &&
+						part !== core &&
+						!part.endsWith(".rels") &&
+						!(bound && part.startsWith("customXml/item")) &&
+						!declared(part)
 				)
 
 				if (unexpected.length > 0) failures.push(`${name}: unexpected changed parts ${unexpected.join(", ")}`)

@@ -93,6 +93,8 @@ export interface DocxTableTabProps extends DocxToolbarSlotProps {
 	theme: readonly (readonly DocxSwatch[])[]
 	// The pen and the Border Painter, kept by the editor (a pen of the tab's own without it, and no painter).
 	borders?: DocxTableBorderTools | undefined
+	// Whether the document's format holds what a command makes; what it does not is off (undefined: everything).
+	commandHeld?: ((command: DocxEditorCommand) => boolean) | undefined
 }
 
 // The pen the Borders menu and the Border Painter draw with (Word's Line Style, Line Weight and Pen Color), and the
@@ -225,7 +227,7 @@ function ChoiceMenu<T extends string>({
 	icon: ReactNode
 	value: string
 	disabled: boolean
-	options: readonly { value: T; label: string }[]
+	options: readonly { value: T; label: string; disabled?: boolean }[]
 	onChoose: (value: T) => void
 }) {
 	const focus = useCommandMenuFocus()
@@ -253,6 +255,7 @@ function ChoiceMenu<T extends string>({
 						<DropdownMenuRadioItem
 							key={option.value}
 							value={option.value}
+							disabled={option.disabled === true}
 							closeOnClick
 						>
 							{option.label}
@@ -536,7 +539,12 @@ function PenControls(props: DocxTableTabProps & { pen: DocxCellBorder; onPen: (p
 				icon={<LineSquiggleIcon />}
 				value={pen.style}
 				disabled={disabled}
-				options={PEN_STYLES.map(option => ({ value: option.value, label: t(option.label) }))}
+				options={PEN_STYLES.map(option => ({
+					value: option.value,
+					label: t(option.label),
+					disabled:
+						props.commandHeld?.({ type: "table.borders", preset: "all", border: { ...pen, style: option.value } }) === false
+				}))}
 				onChoose={style => {
 					onPen({ ...pen, style })
 				}}
@@ -610,7 +618,7 @@ function StyleOptionsMenu(props: DocxToolbarSlotProps & { table: DocxTableContex
 }
 
 // Cell size: AutoFit ▾ and the Table Properties dialog.
-export function TableCellSize(props: DocxToolbarSlotProps) {
+export function TableCellSize(props: DocxTableTabProps) {
 	const { t } = useTranslation("preview")
 	const table = props.snapshot?.context.table ?? null
 	const autoFit = labelOf(props, "table.autoFit")
@@ -624,7 +632,11 @@ export function TableCellSize(props: DocxToolbarSlotProps) {
 					icon={<ArrowLeftRightIcon />}
 					value={table.autoFit ?? ""}
 					disabled={off(props, "table.autoFit")}
-					options={AUTO_FITS.map(option => ({ value: option.value, label: t(option.label) }))}
+					options={AUTO_FITS.map(option => ({
+						value: option.value,
+						label: t(option.label),
+						disabled: props.commandHeld?.({ type: "table.autoFit", mode: option.value }) === false
+					}))}
 					onChoose={mode => {
 						props.execute({ type: "table.autoFit", mode })
 					}}
@@ -645,7 +657,7 @@ export function TableCellSize(props: DocxToolbarSlotProps) {
 }
 
 // Alignment: the table's, the selected cells'.
-export function TableAlignment(props: DocxToolbarSlotProps) {
+export function TableAlignment(props: DocxTableTabProps) {
 	const { t } = useTranslation("preview")
 	const table = props.snapshot?.context.table ?? null
 	const align = labelOf(props, "table.align")
@@ -684,7 +696,11 @@ export function TableAlignment(props: DocxToolbarSlotProps) {
 					icon={<TextIcon />}
 					value={table.textDirection === "mixed" ? "" : table.textDirection}
 					disabled={off(props, "table.cell.textDirection")}
-					options={TEXT_DIRECTIONS.map(option => ({ value: option.value, label: t(option.label) }))}
+					options={TEXT_DIRECTIONS.map(option => ({
+						value: option.value,
+						label: t(option.label),
+						disabled: props.commandHeld?.({ type: "table.cell.textDirection", direction: option.value }) === false
+					}))}
 					onChoose={value => {
 						props.execute({ type: "table.cell.textDirection", direction: value })
 					}}

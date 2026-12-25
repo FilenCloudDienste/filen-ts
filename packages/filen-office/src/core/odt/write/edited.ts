@@ -316,6 +316,9 @@ export interface WriteMode {
 	// The numbered lists in the cells of an edited table are written anew, edited or not, and no kept list's start tag is
 	// changed: for a save that did not read back otherwise.
 	readonly plainLists: boolean
+	// The page style every section starts at named anew, whatever break of the source each of its own was: for a save
+	// that did not go through pairing them.
+	readonly eachSection: boolean
 }
 
 export interface WriteResult {
@@ -368,6 +371,8 @@ export class EditedDocument {
 	// Translated blocks that started a section the edit joined to the one before (its break removed): the edited block
 	// written from one starts no page style for it (OdtWrite.unstart); whether it restarted the page numbering.
 	readonly unstarted = new Map<number, boolean>()
+	// Whether the edit's sections are other than the source's: more, fewer, elsewhere or set up anew.
+	repaged = false
 	// The meaning of the edited body (verify's, kept across writes).
 	expected: { blocks: string[]; sections: string[] } | undefined
 	// The edit switched tracking changes on (or off); undefined when it left it.

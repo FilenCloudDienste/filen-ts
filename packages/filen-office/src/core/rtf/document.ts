@@ -196,6 +196,8 @@ export interface RtfFacts {
 	readonly authors: readonly string[]
 	// Each \\revisions word (track changes on).
 	readonly revisions: readonly SourceRange[]
+	// Each \\landscape word (what every section is by default).
+	readonly landscape: readonly SourceRange[]
 }
 
 export type RtfContainerKind = "body" | "header" | "footer" | "footnote" | "endnote" | "comment"

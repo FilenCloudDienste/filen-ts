@@ -86,11 +86,20 @@ export function levelGeometry(level: OdfListLevel | undefined): LevelGeometry {
 	}
 }
 
-// A list paragraph's indents where its own do not win: absolute left and first-line offset.
+// Points rounded to a twip.
+function wholeTwips(points: number): number {
+	return twips(points) / 20
+}
+
+// A list paragraph's indents where its own do not win: absolute left and first-line offset. The offsets from its margin
+// are rounded as the level's own w:ind is, so that the left indent is the sum of both in twips.
 export function listIndent(geometry: LevelGeometry, paragraphLeft: number): { readonly left: number; readonly firstLine: number } {
 	if (geometry.mode === "label-alignment") return { left: geometry.marginLeft, firstLine: geometry.textIndent }
 
-	return { left: paragraphLeft + geometry.spaceBefore + geometry.minLabelWidth, firstLine: -geometry.minLabelWidth }
+	return {
+		left: wholeTwips(paragraphLeft) + wholeTwips(geometry.spaceBefore + geometry.minLabelWidth),
+		firstLine: -wholeTwips(geometry.minLabelWidth)
+	}
 }
 
 const ALL_LEVELS = 0x1ff
@@ -275,7 +284,8 @@ export class Lists {
 	}
 
 	private abstractXml(list: OdfListStyle, id: number, scope: StyleScope, sink: PropsSink): string {
-		let out = `<w:abstractNum w:abstractNumId="${id}"><w:multiLevelType w:val="multilevel"/>`
+		let levels = ""
+		let fromMargin = 0
 		const starts: number[] = []
 
 		for (const level of list.levels.keys()) if (level > 9) sink.lossy("listLevel")
@@ -284,12 +294,17 @@ export class Lists {
 			const style = list.levels.get(level)
 
 			starts.push(levelStart(style))
-			out += this.levelXml(style, level, list.levels, scope, sink)
+			levels += this.levelXml(style, level, list.levels, scope, sink)
+
+			if (levelGeometry(style).mode === "label-width-and-position") fromMargin |= 1 << (level - 1)
 		}
 
 		this.starts[id] = starts
 
-		return `${out}</w:abstractNum>`
+		// Read back by levelsFromMargin (docx/numbering).
+		const template = fromMargin === 0 ? "" : `<w:tmpl w:val="${fromMargin.toString(16).toUpperCase().padStart(8, "0")}"/>`
+
+		return `<w:abstractNum w:abstractNumId="${id}"><w:multiLevelType w:val="multilevel"/>${template}${levels}</w:abstractNum>`
 	}
 
 	private levelXml(

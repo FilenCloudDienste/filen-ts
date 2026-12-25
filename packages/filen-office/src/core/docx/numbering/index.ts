@@ -3,6 +3,7 @@ export { englishCardinal, englishOrdinal, formatNumber } from "./formats"
 export {
 	MAX_LEVEL,
 	Numbering,
+	levelsFromMargin,
 	parseNumbering,
 	type AbstractNumbering,
 	type EffectiveLevel,

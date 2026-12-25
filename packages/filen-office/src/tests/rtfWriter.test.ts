@@ -1,6 +1,8 @@
 import { strFromU8, strToU8, unzipSync } from "fflate"
+import type { Node } from "prosemirror-model"
 import { NodeSelection, TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
+import type { DocxEditorCommand } from "@filen/office/core/docx/edit"
 import { readRtf } from "../core/rtf/index"
 import { encodeText } from "../core/rtf/write/encode"
 import { openRtfSource, proveRtf, writeRtf, type RtfSource } from "../core/rtf/write/writer"
@@ -82,6 +84,48 @@ describe("RTF writer", () => {
 			"New First paragraph here\nSecond bold paragraph\nThird one in red\nFourth paragraph text\nA1 cell\nB1 cell\nFifth café paragraph"
 		)
 	})
+
+	// The header's tables the file lacks and a block before its first are written at the same place.
+	it.each([
+		[{ type: "list.bullet" }, "<w:numPr>"],
+		[{ type: "list.numbered" }, "<w:numPr>"],
+		[{ type: "style.set", style: "heading1" }, "<w:pStyle "],
+		[{ type: "color.text", color: { kind: "rgb", value: "00B050" } }, 'w:val="00B050"'],
+		[{ type: "comment.add", text: "Remark" }, "<w:commentReference "]
+	] as unknown as readonly (readonly [DocxEditorCommand, string])[])(
+		"writes missing header tables before a block written in before the table a document starts with: %j",
+		async (command, want) => {
+			const row = (a: string, b: string): string => `\\trowd\\cellx3000\\cellx6000\\pard\\intbl ${a}\\cell ${b}\\cell\\row `
+			const bytes = latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${row("A1", "B1")}${row("A2", "B2")}\\pard After\\par}`)
+
+			for (const first of [{ type: "table.split" }, { type: "table.toText", separator: "tab" }] as DocxEditorCommand[]) {
+				const editing = await editRtf(bytes)
+				const { session } = editing
+				const at = (): number => {
+					let first = -1
+
+					session.state.doc.descendants((node, pos) => {
+						if (first < 0 && node.type.name === "paragraph") first = pos + 1
+					})
+
+					return first
+				}
+				const select = (length: number): boolean =>
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at(), at() + length)))
+
+				select(0)
+				expect(await editing.editor.execute(first)).toBe(true)
+				if (first.type === "table.split") session.dispatch(session.state.tr.insertText("New", at()))
+				select(2)
+				expect(await editing.editor.execute(command)).toBe(true)
+
+				const reread = await bodyXml((await saveRtf(editing)).bytes)
+
+				expect(reread).toContain(want)
+				expect(text(reread)).toBe(first.type === "table.split" ? "New\nA1\nB1\nA2\nB2\nAfter" : "A1B1\nA2B2\nAfter")
+			}
+		}
+	)
 
 	it("keeps a cell ending in a nested table byte for byte when another cell of its row is edited", async () => {
 		const nested = "\\pard\\intbl\\itap2 N1\\nestcell{\\*\\nesttableprops\\trowd\\cellx2000\\nestrow}"
@@ -210,6 +254,36 @@ describe("RTF writer", () => {
 		expect(text(xml).split("\n").slice(0, 3)).toEqual(["New ", "First paragraph here", "Second bold paragraph"])
 	})
 
+	it("writes the tracked deletion of a paragraph break the author has just added over its insertion", async () => {
+		const editing = await editRtf(DOC)
+		const { session, opened } = editing
+		const [first] = paragraphs(session.state.doc)
+
+		if (first === undefined) throw new Error("no paragraph")
+
+		opened.context.review.tracking = true
+		expect(session.dispatch(session.state.tr.split(first.pos + 6))).toBe(true)
+		// "st", the break and " p".
+		expect(session.dispatch(session.state.tr.delete(first.pos + 4, first.pos + 10))).toBe(true)
+
+		const { bytes } = await saveRtf(editing)
+		const xml = await bodyXml(bytes)
+
+		expect(strFromU8(bytes, true)).toMatch(/\\revised\\revauth\d+\\revdttm\d+\\deleted\\revauthdel\d+\\revdttmdel\d+/u)
+		expect(xml).toMatch(/<w:rPr><w:ins w:id="\d+" w:author="Filen" [^>]*\/><w:del w:id="\d+" w:author="Filen" [^>]*\/>/u)
+
+		// Accepted or rejected, the two are one paragraph again.
+		for (const type of ["review.acceptAll", "review.rejectAll"] as const) {
+			const back = await editRtf(bytes)
+
+			expect(await back.editor.execute({ type })).toBe(true)
+			expect(paragraphs(back.session.state.doc)[0]?.node.textContent).toBe(
+				type === "review.acceptAll" ? "Firaragraph here" : "First paragraph here"
+			)
+			await expect(saveRtf(back)).resolves.toBeDefined()
+		}
+	})
+
 	it("writes tracked formatting, paragraph, cell and page changes as old properties that read back as the changes", async () => {
 		const editing = await editRtf(DOC)
 		const session = editing.session
@@ -294,7 +368,7 @@ describe("RTF writer", () => {
 	})
 
 	it("refuses a tracked row insertion: RTF 1.9.1 tracks rows only by \\trauthN and \\trdateN", async () => {
-		const editing = await editRtf(DOC)
+		const editing = await editRtf(DOC, { format: "docx" })
 		const session = editing.session
 		const cell = paragraphs(session.state.doc, true)[0]
 
@@ -724,9 +798,10 @@ describe("RTF writer: headers and footers", () => {
 
 	for (const kind of ["header", "footer"] as const) {
 		it(`writes an edited ${kind} in every copy of it a changed page setup and a new section need`, async () => {
-			for (const command of [
-				{ type: "page.setup", margins: { left: 1080 } },
-				{ type: "insert.sectionBreak", kind: "nextPage" }
+			// Before the section's first text, the break takes the source's group over: the second section shows the first's.
+			for (const [command, copies] of [
+				[{ type: "page.setup", margins: { left: 1080 } }, 2],
+				[{ type: "insert.sectionBreak", kind: "nextPage" }, 1]
 			] as const) {
 				const editing = await typed(kind)
 
@@ -734,8 +809,8 @@ describe("RTF writer: headers and footers", () => {
 
 				const out = strFromU8((await saveRtf(editing)).bytes, true)
 
-				expect(out.split(`{\\${kind}`), command.type).toHaveLength(3)
-				expect(out.match(/New letterhead/gu), command.type).toHaveLength(2)
+				expect(out.split(`{\\${kind}`), command.type).toHaveLength(copies + 1)
+				expect(out.match(/New letterhead/gu), command.type).toHaveLength(copies)
 				expect(out, command.type).not.toContain("Old letterhead")
 			}
 		})
@@ -814,5 +889,481 @@ describe("RTF writer: tables a header lacks", () => {
 			expect(places).toEqual([...places].sort((a, b) => a - b))
 			for (const table of tables) expect(out.split(table), table).toHaveLength(2)
 		}
+	})
+})
+
+describe("RTF writer: before a table", () => {
+	// The paragraph before the table ends its group, as Word writes it, or none.
+	const rows = ["1", "2"].map(row => `\\trowd\\cellx3000\\cellx6000\\pard\\plain\\intbl A${row}\\cell B${row}\\cell\\row\n`).join("")
+	const nested = "\\pard\\plain\\intbl\\itap2 N1\\nestcell N2\\nestcell{\\*\\nesttableprops\\trowd\\cellx1000\\cellx2000\\nestrow}"
+	const document = (before: string): Uint8Array =>
+		latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\pard\\plain First\\par ${before}\\pard\\plain After\\par}`)
+	const DOCUMENTS = {
+		grouped: document(`\\pard\\plain {\\insrsid1 Before\\par }${rows}`),
+		bold: document(`{\\b Before\\par }${rows}`),
+		plain: document(`\\pard\\plain Before\\par ${rows}`),
+		// The first row's definition inside the group, and around it.
+		defined: document(`{\\b Before\\par \\trowd\\cellx3000\\cellx6000}\\pard\\plain\\intbl A1\\cell B1\\cell\\row ${rows}`),
+		section: document(`{\\b Before\\sect }\\sectd\\sbknone${rows}`),
+		nested: document(`\\trowd\\cellx6000\\pard\\plain\\intbl {\\b Before\\par }${nested}\\pard\\plain\\intbl Below\\cell\\row `)
+	}
+	const shape = (doc: Node): string[] => {
+		const out: string[] = []
+
+		doc.descendants(node => {
+			if (node.type.name === "table_row") out.push(`row of ${node.childCount}`)
+			else if (node.type.name === "paragraph") out.push(node.textContent)
+		})
+
+		return out
+	}
+	type Step = "enter" | "line" | "above" | "split" | "typed"
+	const SEQUENCES: readonly (readonly Step[])[] = [
+		["above"],
+		["enter", "above"],
+		["above", "enter"],
+		["enter", "typed", "above", "typed"],
+		["above", "split"],
+		["split", "above"],
+		["line", "above"],
+		["above", "line"],
+		["enter", "line", "above", "above", "split"]
+	]
+
+	for (const [name, bytes] of Object.entries(DOCUMENTS)) {
+		it(`writes new paragraphs and new first rows in their order (${name})`, async () => {
+			for (const steps of SEQUENCES) {
+				const editing = await editRtf(bytes)
+				const { session, editor } = editing
+				const place = (word: string): number => {
+					const found = paragraphs(session.state.doc, name === "nested" || word !== "Before")
+
+					return found.find(({ node }) => node.textContent.startsWith(word))?.pos ?? -1
+				}
+				const select = (pos: number): boolean =>
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, pos)))
+				const cell = (): number => {
+					let at = -1
+
+					session.state.doc.descendants((node, pos) => {
+						if (node.isText && node.text === (name === "nested" ? "N1" : "A1")) at = pos
+
+						return at < 0
+					})
+
+					return at
+				}
+
+				for (const step of steps) {
+					const what = `${steps.join()}: ${step}`
+
+					if (step === "typed") expect(session.dispatch(session.state.tr.insertText("typed")), what).toBe(true)
+					else if (step === "enter")
+						expect(session.dispatch(session.state.tr.split(place("Before") + 1 + "Before".length)), what).toBe(true)
+					else {
+						select(step === "line" ? place("Before") + 1 : cell())
+						expect(
+							await editor.execute(
+								step === "line"
+									? { type: "insert.horizontalLine" }
+									: { type: step === "above" ? "table.row.insertAbove" : "table.split" }
+							),
+							what
+						).toBe(true)
+					}
+				}
+
+				const written = text(await bodyXml((await saveRtf(editing)).bytes))
+				const shown: string[] = []
+
+				session.state.doc.descendants(node => {
+					if (node.type.name === "paragraph") shown.push(node.textContent)
+				})
+
+				expect(written, steps.join()).toBe(shown.join("\n"))
+			}
+		})
+	}
+
+	it("moves a section break to the end of its split last paragraph without writing the section again", async () => {
+		const section = "\\sectd\\sbkpage\\margl1000{\\footer \\pard\\plain Foot\\par}"
+
+		for (const last of ["Ends\\sect ", "\\sect ", "{\\b Ends\\sect }", "{\\b \\sect }"])
+			for (const line of [true, false]) {
+				const editing = await editRtf(
+					latin1(
+						`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${section}\\pard\\plain One\\par ${last}\\sectd\\margl2000\\pard\\plain Two\\par}`
+					)
+				)
+				const { session, editor } = editing
+				const at = session.state.doc.child(0).nodeSize + session.state.doc.child(1).nodeSize - 1
+
+				if (line) {
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+					expect(await editor.execute({ type: "insert.horizontalLine" })).toBe(true)
+				} else expect(session.dispatch(session.state.tr.split(at))).toBe(true)
+
+				const { bytes } = await saveRtf(editing)
+				const broken = (await editRtf(bytes)).session.state.doc
+
+				expect(strFromU8(bytes, true).match(/\\sectd/gu)).toHaveLength(2)
+				expect(Array.from({ length: broken.childCount }, (_unused, k) => broken.child(k).attrs["sectPr"] !== -1)).toEqual(
+					Array.from({ length: broken.childCount }, (_unused, k) => k === broken.childCount - 2)
+				)
+			}
+	})
+
+	it("leaves the section after such a break as it is when its first paragraph is edited too", async () => {
+		const header = "{\\header \\pard\\plain Letterhead\\par}"
+		const bytes = latin1(
+			`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\sectd\\margl1000${header}\\pard\\plain One\\par \\pard\\plain Ends\\sect \\sectd\\sbkpage\\margl2000\\pard\\plain Two\\par \\pard\\plain Three\\par}`
+		)
+
+		for (const line of [true, false])
+			for (const edit of ["type", "bold", "split", "delete"]) {
+				const editing = await editRtf(bytes)
+				const { session, editor } = editing
+				const find = (word: string): number =>
+					paragraphs(session.state.doc).find(({ node }) => node.textContent.startsWith(word))?.pos ?? -1
+				const select = (from: number, to = from): boolean =>
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, from, to)))
+				const what = `${line ? "line" : "split"}, ${edit}`
+
+				if (line) {
+					select(find("Ends") + 1 + "Ends".length)
+					expect(await editor.execute({ type: "insert.horizontalLine" }), what).toBe(true)
+				} else expect(session.dispatch(session.state.tr.split(find("Ends") + 3)), what).toBe(true)
+
+				const two = find("Two")
+
+				if (edit === "bold") {
+					select(two + 1, two + 4)
+					expect(await editor.execute({ type: "format.bold" }), what).toBe(true)
+				} else {
+					const tr = session.state.tr
+
+					if (edit === "type") tr.insertText("typed", two + 1)
+					else if (edit === "split") tr.split(two + 2)
+					else tr.delete(two, two + 5)
+
+					expect(session.dispatch(tr), what).toBe(true)
+				}
+
+				const written = (await saveRtf(editing)).bytes
+				const rtf = strFromU8(written, true)
+
+				expect(rtf.match(/\\sectd/gu), what).toHaveLength(2)
+				expect(rtf.split(header), what).toHaveLength(2)
+				expect(text(await bodyXml(written)), what).toBe(
+					Array.from({ length: session.state.doc.childCount }, (_unused, k) => session.state.doc.child(k).textContent).join("\n")
+				)
+			}
+	})
+
+	it("writes a table inserted before an edited one, or in the place of a deleted one, as one of its own", async () => {
+		for (const [name, bytes] of Object.entries(DOCUMENTS)) {
+			// (The nested table is its cell's only one: a table put before it is one more there.)
+			const cell = name === "nested" ? "N1" : "A1"
+			const edits = {
+				row: { type: "table.row.insertBelow" },
+				shade: { type: "table.cell.shading", fill: "FFFF00" },
+				align: { type: "table.align", align: "center" },
+				delete: { type: "table.delete" }
+			} as const
+
+			for (const edit of ["type", "row", "shade", "align", "delete"] as const)
+				for (const first of [true, false]) {
+					const editing = await editRtf(bytes)
+					const { session, editor } = editing
+					const what = `${name}: ${edit}, ${first ? "before" : "after"} the insertion`
+					const find = (word: string): number => {
+						let at = -1
+
+						session.state.doc.descendants((node, pos) => {
+							if (at < 0 && node.isText && node.text === word) at = pos
+
+							return at < 0
+						})
+
+						return at
+					}
+					const select = (pos: number): boolean =>
+						session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, pos)))
+					const insert = async (): Promise<void> => {
+						select(find("Before") + "Before".length)
+						expect(await editor.execute({ type: "table.insert", rows: 1, cols: 3 }), what).toBe(true)
+					}
+
+					if (!first) await insert()
+
+					select(find(cell))
+
+					if (edit === "type") expect(session.dispatch(session.state.tr.insertText("typed")), what).toBe(true)
+					else expect(await editor.execute(edits[edit]), what).toBe(true)
+
+					if (first) await insert()
+
+					const saved = await editRtf((await saveRtf(editing)).bytes)
+
+					expect(saved.locked, what).toBe(0)
+					expect(shape(saved.session.state.doc), what).toEqual(shape(session.state.doc))
+				}
+		}
+	})
+
+	it("writes a table inserted before the document's first block, a table, as one of its own", async () => {
+		const defined = "\\trowd\\cellx3000\\cellx6000"
+		const cells = (row: number): string => `\\pard\\plain\\intbl A${row}\\cell B${row}\\cell`
+
+		for (const table of [
+			// The rows' definitions before their cells, around them and after them.
+			`${defined}${cells(1)}\\row ${defined}${cells(2)}\\row `,
+			`${defined}${cells(1)}${defined}\\row ${defined}${cells(2)}${defined}\\row `,
+			`${cells(1)}${defined}\\row ${cells(2)}${defined}\\row `,
+			`{${defined}${cells(1)}\\row }{${defined}${cells(2)}\\row }`
+		])
+			for (const section of ["", `\\sectd\\margl1000{\\header ${defined}${cells(3)}\\row \\pard\\plain Head\\par}`])
+				for (const typed of [true, false]) {
+					const editing = await editRtf(
+						latin1(`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}${section}${table}\\pard\\plain After\\par}`)
+					)
+					const { session, editor } = editing
+					const at = (word: string): number => {
+						let found = -1
+
+						session.state.doc.descendants((node, pos) => {
+							if (node.isText && node.text === word) found = pos
+						})
+
+						return found
+					}
+
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at("A1"))))
+					expect(await editor.execute({ type: "table.split" })).toBe(true)
+					session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, 1)))
+					expect(await editor.execute({ type: "table.insert", rows: 1, cols: 3 })).toBe(true)
+					if (typed) expect(session.dispatch(session.state.tr.insertText("typed", at("A2")))).toBe(true)
+
+					const saved = await editRtf((await saveRtf(editing)).bytes)
+
+					expect(saved.locked, section + table).toBe(0)
+					expect(shape(saved.session.state.doc), section + table).toEqual(shape(session.state.doc))
+				}
+	})
+
+	it("writes them in a header too", async () => {
+		const editing = await editRtf(
+			latin1(
+				`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}\\sectd{\\header \\pard\\plain {\\b Before\\par }${rows}\\pard\\plain End\\par}\\pard\\plain Body\\par}`
+			)
+		)
+
+		expect(await editing.editor.execute({ type: "header.edit" })).toBe(true)
+
+		const session = editing.editor.session
+		const at = (word: string): number => {
+			let found = -1
+
+			session.state.doc.descendants((node, pos) => {
+				if (node.isText && node.text === word) found = pos
+			})
+
+			return found
+		}
+
+		expect(session.dispatch(session.state.tr.split(at("Before") + "Before".length))).toBe(true)
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at("A1"))))
+		expect(await editing.editor.execute({ type: "table.row.insertAbove" })).toBe(true)
+
+		const { bytes } = await saveRtf(editing)
+
+		expect((await editRtf(bytes)).locked).toBe(0)
+	})
+})
+
+describe("RTF rows with tracked property changes", () => {
+	const paragraph = (text: string): string => `\\pard\\plain ${text}\\par `
+	const old = "{\\*\\oldtprops\\trowd\\trgaph108\\trleft0\\cellx3000\\cellx6000\\trauth1\\trdate132959489}"
+	const cells = (...texts: readonly string[]): string => `\\pard\\plain\\intbl ${texts.map(text => `${text}\\cell`).join(" ")}`
+	// Rows defined before their cells, and before and after them.
+	const forms: readonly (readonly [string, (definition: string, content: string) => string])[] = [
+		["before the cells", (definition, content) => `${definition}${content}\\row\n`],
+		["before and after the cells", (definition, content) => `${definition}${content}\\pard\\plain\\intbl {${definition}\\row }\n`]
+	]
+	const file = (body: string): Uint8Array =>
+		latin1(
+			`{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}{\\*\\revtbl {Unknown;}{Ann;}}${paragraph("Before")}${body}${paragraph("After")}}`
+		)
+	const select = ({ session }: RtfEditing, text: string): void => {
+		let at = -1
+
+		session.state.doc.descendants((node, pos) => {
+			if (node.isTextblock && node.textContent === text) at = pos + 1
+		})
+
+		if (at < 0) throw new Error(`no ${text}`)
+
+		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, at)))
+	}
+	const rowsOf = ({ session }: RtfEditing): string[][] => {
+		const out: string[][] = []
+
+		session.state.doc.descendants(node => {
+			if (node.type.name === "table_row") out.push(node.children.map(cell => cell.textContent))
+		})
+
+		return out
+	}
+	const two = [
+		["B1", "B2"],
+		["C1", "C2"]
+	]
+
+	describe.each(forms)("defined %s", (_name, row) => {
+		const title = row("\\trowd\\trgaph108\\trleft0\\cellx6000", cells("Title"))
+		const changed = row(`\\trowd\\trgaph108\\trrh600\\trleft0\\cellx3000\\cellx6000${old}`, cells("B1", "B2"))
+		const last = row("\\trowd\\trgaph108\\trleft0\\cellx3000\\cellx6000", cells("C1", "C2"))
+
+		it.each<[string, DocxEditorCommand, string[][]]>([
+			["accepted", { type: "review.acceptAll" }, [["Title"], ...two]],
+			["rejected", { type: "review.rejectAll" }, [["Title"], ...two]],
+			["shaded", { type: "table.cell.shading", fill: "FFFF00" }, [["Title"], ...two]],
+			["deleted", { type: "table.row.delete" }, [["Title"], ["C1", "C2"]]],
+			["without a column", { type: "table.column.delete" }, [["Title"], ["B2"], ["C2"]]]
+		])("save %s below a row of another shape", async (name, command, rows) => {
+			const editing = await editRtf(file(title + changed + last))
+
+			expect(editing.locked).toBe(0)
+			select(editing, "B1")
+			expect(await editing.editor.execute(command)).toBe(true)
+
+			const { bytes } = await saveRtf(editing)
+			const back = await editRtf(bytes)
+
+			expect(back.locked).toBe(0)
+			expect(rowsOf(back)).toEqual(rows)
+			// The old definition stays with a change that does, and goes with its row's.
+			expect(strFromU8(bytes, true).includes("\\oldtprops")).toBe(name === "shaded" || name === "without a column")
+		})
+	})
+
+	it("keep what a table after them relies on when they go", async () => {
+		const editing = await editRtf(
+			file(
+				`\\trowd\\trgaph108\\trrh600\\trleft0\\cellx3000\\cellx6000${old}${cells("B1", "B2")}\\row ${paragraph("Between")}${cells("C1", "C2")}\\row `
+			)
+		)
+
+		expect(editing.locked).toBe(0)
+		select(editing, "B1")
+		expect(await editing.editor.execute({ type: "table.row.delete" })).toBe(true)
+
+		const { bytes } = await saveRtf(editing)
+
+		expect(rowsOf(await editRtf(bytes))).toEqual([["C1", "C2"]])
+		expect(await bodyXml(bytes)).toContain('w:author="Ann"')
+	})
+
+	// RTF 1.9.1 gives the changes of a row one author and one date.
+	describe("made at different times", () => {
+		const line = { style: "single", size: 8, color: "0000FF" } as const
+		const all: DocxEditorCommand = { type: "table.borders", preset: "all", border: line }
+		const shade: DocxEditorCommand = { type: "table.cell.shading", fill: "FFFF00" }
+		const row = (...texts: readonly string[]): string => `\\trowd\\trgaph108\\trleft0\\cellx3000\\cellx6000${cells(...texts)}\\row\n`
+		const plain = row("A1", "A2") + row("B1", "B2") + row("C1", "C2")
+
+		it.each<[string, readonly (readonly [string, DocxEditorCommand])[]]>([
+			[
+				"a cell shaded, then given borders",
+				[
+					["B1", shade],
+					["B1", all]
+				]
+			],
+			[
+				"a cell shaded, then given borders outside",
+				[
+					["B1", shade],
+					["B1", { type: "table.borders", preset: "outside", border: line }]
+				]
+			],
+			[
+				"a cell given borders, then the one above shaded",
+				[
+					["B1", all],
+					["A2", shade]
+				]
+			],
+			[
+				"a cell given borders, then its row and the one above a height",
+				[
+					["B1", all],
+					["B1", { type: "table.row.height", twips: 600, rule: "atLeast" }],
+					["A1", { type: "table.row.height", twips: 600, rule: "atLeast" }]
+				]
+			],
+			[
+				"a table aligned, then a cell given borders",
+				[
+					["B1", { type: "table.align", align: "center" }],
+					["B1", all]
+				]
+			]
+		])("save: %s", async (_name, steps) => {
+			const editing = await editRtf(file(plain))
+			let now = Date.UTC(2026, 0, 1, 10, 0)
+
+			Object.assign(editing.opened.context.identity, { now: () => now })
+			editing.opened.context.review.tracking = true
+
+			for (const [text, command] of steps) {
+				select(editing, text)
+				expect(await editing.editor.execute(command)).toBe(true)
+				now += 600_000
+			}
+
+			const back = await editRtf((await saveRtf(editing)).bytes)
+
+			expect(back.locked).toBe(0)
+			expect(await back.editor.execute({ type: "review.rejectAll" })).toBe(true)
+			expect((await bodyXml((await saveRtf(back)).bytes)).replaceAll(/<w:tcW [^>]*>/gu, "")).not.toMatch(
+				/tcBorders|w:shd|w:trHeight|w:jc/u
+			)
+		})
+
+		it.each([
+			["below a row", "\\trrh600\\trleft0\\cellx3000\\cellx6000", "A1", "B1"],
+			["in a cell", "\\trleft0\\clvertalc\\cellx3000\\cellx6000", "B1", "A1"]
+		])("save a cell's borders %s another author changed", async (_name, words, first, second) => {
+			const changed = `\\trowd\\trgaph108${words}${old}${cells(first, first.replace("1", "2"))}\\row\n`
+			const plainRow = row(second, second.replace("1", "2"))
+			const editing = await editRtf(file(first === "A1" ? changed + plainRow : plainRow + changed))
+
+			editing.opened.context.review.tracking = true
+			select(editing, "B1")
+			expect(await editing.editor.execute(all)).toBe(true)
+
+			const back = await editRtf((await saveRtf(editing)).bytes)
+
+			expect(back.locked).toBe(0)
+			expect(rowsOf(back)).toEqual([
+				["A1", "A2"],
+				["B1", "B2"]
+			])
+		})
+
+		it("keep each time in a DOCX", async () => {
+			const editing = await editRtf(file(plain), { format: "docx" })
+			let now = Date.UTC(2026, 0, 1, 10, 0)
+
+			Object.assign(editing.opened.context.identity, { now: () => now })
+			editing.opened.context.review.tracking = true
+			select(editing, "B1")
+			expect(await editing.editor.execute(shade)).toBe(true)
+			now += 600_000
+			select(editing, "B2")
+			expect(await editing.editor.execute(shade)).toBe(true)
+			await expect(saveRtf(editing)).rejects.toThrow(/different times/u)
+		})
 	})
 })

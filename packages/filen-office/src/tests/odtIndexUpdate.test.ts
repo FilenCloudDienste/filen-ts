@@ -136,6 +136,72 @@ describe("ODT tables of contents", () => {
 		expect(unpaged.origins[0]?.lossy).toEqual([])
 	})
 
+	it("gives numbered entries a stop the file holds with the others, whatever stops their style has", async () => {
+		const RIGHT = '<style:tab-stop style:position="17cm" style:type="right" style:leader-style="dotted" style:leader-text="."/>'
+		const LEFT = '<style:tab-stop style:position="0.776cm"/>'
+		const numbering = (prefix: string): string =>
+			`<text:outline-style style:name="Outline"><text:outline-level-style text:level="1" style:num-format="1" style:num-prefix="${prefix}"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="listtab" text:list-tab-stop-position="0.762cm" fo:text-indent="-0.762cm" fo:margin-left="0.762cm"/></style:list-level-properties></text:outline-level-style></text:outline-style>`
+		const styles = (stops: string, prefix: string, indent = ""): string =>
+			STYLES.replace(
+				/(style:name="Contents_20_1"[^>]*>)<style:paragraph-properties>.*?<\/style:paragraph-properties>/u,
+				`$1<style:paragraph-properties${indent}><style:tab-stops>${stops}</style:tab-stops></style:paragraph-properties>`
+			) + numbering(prefix)
+		const heading = (text: string, numbered: boolean): string =>
+			`<text:h text:style-name="Heading_20_1" text:outline-level="1"${numbered ? "" : ' text:is-list-header="true"'}>${text}</text:h>`
+		const own = `<style:style style:name="P1" style:family="paragraph" style:parent-style-name="Contents_20_1"><style:paragraph-properties><style:tab-stops>${LEFT}${RIGHT}</style:tab-stops></style:paragraph-properties></style:style>`
+		const old = (style: string): string =>
+			`<text:p text:style-name="${style}"><text:a xlink:type="simple" xlink:href="#Old|outline">1<text:tab/>Old<text:tab/>1</text:a></text:p>`
+		const stops = (editing: OdtEditing, index: number): string[] => {
+			const node = editing.session.state.doc.nodeAt(paragraphAt(editing, index))
+
+			if (node === null) throw new Error("no entry")
+
+			return editing.session.formats.paragraph(node).props.tabs.map(stop => `${stop.alignment}:${String(stop.position)}`)
+		}
+
+		for (const prefix of ["", "Chapter "])
+			for (const [styled, indent, entries] of [
+				[RIGHT, "", "Contents_20_1"],
+				[LEFT + RIGHT, "", "Contents_20_1"],
+				[RIGHT, "", "P1"],
+				[RIGHT, ' fo:margin-left="0.8cm" fo:text-indent="-0.8cm"', "Contents_20_1"]
+			] as const)
+				for (const numbered of [
+					[true, true],
+					[true, false],
+					[false, false]
+				]) {
+					const label = JSON.stringify([prefix, styled === RIGHT, indent, entries, numbered])
+					const editing = await editOdt(
+						odtBytes({
+							styles: styles(styled, prefix, indent),
+							automatic: own,
+							body:
+								toc(old(entries)) +
+								numbered.map((has, k) => heading(["Intro", "FAQ"][k] ?? "", has)).join("") +
+								"<text:p>Text.</text:p>"
+						})
+					)
+
+					await update(editing)
+
+					const { bytes } = await writeOdt(editing.source, await odtEditsOf(editing))
+					const back = await editOdt(bytes)
+
+					for (const index of [1, 2]) {
+						expect(stops(back, index), label).toEqual(stops(editing, index))
+						// (The page number's, from the indent on.)
+						expect(stops(back, index), label).toContain(`end:${String(indent === "" ? 9638 : 10091)}`)
+					}
+
+					// The list of an entry's own style is all there is to another reader.
+					const content = await zipPartText(bytes)
+
+					for (const [, list] of content.matchAll(/<style:tab-stops>(.*?)<\/style:tab-stops>/gu))
+						expect(list, label).toContain('style:type="right"')
+				}
+	})
+
 	for (const [what, body] of [
 		[
 			"a chapter's table of contents",
@@ -240,7 +306,7 @@ describe("ODT tables of contents", () => {
 	})
 
 	it("refuses to save a table of contents inserted anew, which has no index element to go into", async () => {
-		const editing = await editOdt(odtBytes({ styles: STYLES, body: HEADINGS }))
+		const editing = await editOdt(odtBytes({ styles: STYLES, body: HEADINGS }), { format: "docx" })
 		const session = editing.session
 
 		session.dispatch(session.state.tr.setSelection(TextSelection.create(session.state.doc, paragraphAt(editing, 1) + 1)))

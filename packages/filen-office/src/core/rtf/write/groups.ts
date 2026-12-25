@@ -1,6 +1,7 @@
 import type { Checkpoint } from "../checkpoint"
 import { isDestinationWord } from "../reader"
 import { RtfTokenizer, Token } from "../tokenizer"
+import { encodeUtf8 } from "../../xml/index"
 
 // Where a source paragraph sits in the RTF groups around it: what RTF written in its place closes, opens and carries.
 
@@ -72,7 +73,7 @@ export function* openGroupsSteps(
 // and leave groups it opened open; RTF written in its place closes and opens as many. A destination (a field, a
 // note) or the document's group closed or left open refuses: what follows would land in it.
 // Words that put content in the story (text, breaks, notes, fields' marks), not state: never carried.
-const CONTENT_WORDS = new Set([
+export const CONTENT_WORDS: ReadonlySet<string> = new Set([
 	"par",
 	"sect",
 	"cell",
@@ -110,6 +111,13 @@ const CONTENT_WORDS = new Set([
 	"bin"
 ])
 
+const OLD_ROW = encodeUtf8("\\*\\oldtprops")
+
+// Whether a group whose first token starts at `at` holds the definition a tracked row had.
+export function isOldRow(bytes: Uint8Array, at: number): boolean {
+	return OLD_ROW.every((byte, k) => bytes[at + k] === byte)
+}
+
 // The state words of a paragraph's source [start, end) that are still in force where it ends, by group level: the
 // level it ends in or below (after the last group it closed there), then each group it opened and left open. Written
 // after RTF put in its place, each in its group, so what follows starts in the state it did (a writer may leave a
@@ -118,11 +126,13 @@ export function carriedWords(bytes: Uint8Array, start: number, end: number): Uin
 	const tokens = new RtfTokenizer(bytes.subarray(0, end), start)
 	const levels: Uint8Array[][] = [[]]
 	let pendingDestination = false
+	let group = start
 
 	for (let kind = tokens.next(); kind !== Token.End; kind = tokens.next()) {
 		if (kind === Token.GroupStart) {
 			levels.push([])
 			pendingDestination = true
+			group = tokens.start
 
 			continue
 		}
@@ -142,10 +152,14 @@ export function carriedWords(bytes: Uint8Array, start: number, end: number): Uin
 
 		pendingDestination = false
 
-		// A destination's group: none of it is the story's state.
+		// A destination's group: none of it is the story's state, but the definition a tracked row had, which is the row's.
 		if (first && ((kind === Token.Symbol && tokens.symbol === 0x2a) || (kind === Token.Word && isDestinationWord(tokens.name)))) {
-			tokens.skipGroup()
+			const defines = isOldRow(bytes, tokens.start)
+			const groupEnd = tokens.skipGroup()
+
 			levels.pop()
+
+			if (defines) levels.at(-1)?.push(bytes.subarray(group, groupEnd))
 
 			continue
 		}

@@ -523,6 +523,8 @@ export function planNested(stories: readonly StoryDoc[], ids?: NestedIds): Neste
 
 				for (const splice of textbox.splices) {
 					if (splice.to <= from || splice.from >= to) continue
+					// All of the range is inside the box (a picture or marker taken out of it): its source bytes are its own.
+					if (splice.from < from && splice.to > to) continue
 					if (splice.from < from || splice.to > to)
 						throw new DocxWriteError("unsupported", `A rewritten text box of ${part.name} is copied in part`)
 

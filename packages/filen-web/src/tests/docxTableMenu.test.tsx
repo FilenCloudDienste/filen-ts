@@ -97,7 +97,12 @@ function snapshot(table: DocxTableContext | null, enabled: Partial<DocxEditorSna
 }
 
 // The Table tab's groups, as the ribbon places them.
-function renderGroups(state: DocxEditorSnapshot, readOnly = false, theme: DocxTableTabProps["theme"] = []) {
+function renderGroups(
+	state: DocxEditorSnapshot,
+	readOnly = false,
+	theme: DocxTableTabProps["theme"] = [],
+	commandHeld?: DocxTableTabProps["commandHeld"]
+) {
 	const execute = vi.fn()
 	const props = {
 		commands: slotCommands("table"),
@@ -107,6 +112,7 @@ function renderGroups(state: DocxEditorSnapshot, readOnly = false, theme: DocxTa
 		execute,
 		surface: "pages" as const,
 		theme,
+		commandHeld,
 		inputRequest: null,
 		requestInput: vi.fn(),
 		onInputDone: vi.fn()
@@ -241,6 +247,31 @@ describe("the Table tab's borders, style options, AutoFit and text direction", (
 		expect(execute).toHaveBeenLastCalledWith({ type: "table.cell.textDirection", direction: "btLr" })
 		fireEvent.click(screen.getByRole("button", { name: "Properties…" }))
 		expect(requestInput).toHaveBeenLastCalledWith("table.row.height")
+	})
+})
+
+describe("the Table tab's choices", () => {
+	it("are off where the document's format does not hold them", async () => {
+		renderGroups(snapshot(TABLE), false, [], command =>
+			command.type === "table.borders"
+				? command.border?.style !== "double"
+				: command.type === "table.autoFit"
+					? command.mode !== "contents"
+					: !(command.type === "table.cell.textDirection" && command.direction === "btLr")
+		)
+
+		for (const [menu, off, on] of [
+			["Text direction", "Rotate text up", "Rotate text down"],
+			["AutoFit", "AutoFit contents", "AutoFit window"],
+			["Border style", "Double", "Dotted"]
+		] as const) {
+			fireEvent.click(screen.getByRole("button", { name: menu }))
+			expect((await screen.findByRole("menuitemradio", { name: off })).getAttribute("aria-disabled")).toBe("true")
+			fireEvent.click(screen.getByRole("menuitemradio", { name: on }))
+			await waitFor(() => {
+				expect(screen.queryByRole("menu")).toBeNull()
+			})
+		}
 	})
 })
 

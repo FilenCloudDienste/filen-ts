@@ -436,6 +436,13 @@ function borderLine(value: string, lineWidths: string | undefined): BorderLine |
 	return { style: value_, size: Math.max(2, Math.min(96, eighths(total))), color: hex }
 }
 
+// What a border reads as: its line's style, size and colour (undefined: none).
+export function borderReading(value: string, lineWidths: string | undefined): string | undefined {
+	const line = borderLine(value, lineWidths)
+
+	return line === undefined ? undefined : `${line.style} ${String(line.size)} ${line.color.toLowerCase()}`
+}
+
 // w:space in points to the twip. ST_PointMeasure holds whole points (ECMA-376 Part 1 §17.18.68); the translation
 // keeps the fraction for this engine's layout, and a converted .docx rounds it.
 function space(points: number): number {

@@ -1,8 +1,17 @@
 import { encodeUtf8, parseXml, type XmlDocument } from "../../xml/index"
-import { OdfNs, type OdfElement, type OdfStyle, type OdfStyleSheet, type StyleScope } from "../../odf/index"
-import { runProperties, type Attributes } from "../props"
+import {
+	OdfNs,
+	OdfStyleResolver,
+	parseLength,
+	type OdfElement,
+	type OdfProperties,
+	type OdfStyle,
+	type OdfStyleSheet,
+	type StyleScope
+} from "../../odf/index"
+import { borderReading, color, runProperties, type Attributes } from "../props"
 import { StyleMapper } from "../styles"
-import { esc, escText } from "../wml"
+import { esc, escText, twips } from "../wml"
 import {
 	borderAttributes,
 	effectiveTabs,
@@ -15,7 +24,9 @@ import {
 	tabStopsMarkup,
 	twipsPoints,
 	type FontFaces,
-	type ParagraphAttributes
+	type ParagraphAttributes,
+	type StatedBorders,
+	type StatedLine
 } from "./inverse"
 import {
 	PARAGRAPH_SKIPPED,
@@ -402,6 +413,7 @@ export interface ParagraphSource {
 	readonly mark: string
 	// Its translation is numbered (it sits in a list).
 	readonly listed: boolean
+	// Its translation's w:numPr, which pPr leaves out.
 	readonly numPr: PropertyValue | undefined
 }
 
@@ -582,8 +594,12 @@ export interface EmitContext {
 	// A new or changed drawing (a picture, a shape, a text box) as a frame or a custom shape (drawings.ts), `text`
 	// writing a text box's blocks; refuses what ODF cannot show as it does.
 	picture(document: XmlDocument, drawing: number, text: (blocks: readonly number[]) => string): string
-	// What a table cell written anew keeps of its source cell, and a table's name in the source.
+	// The source cell of a table cell written anew, the style of a cell of text for its style, and a table's name in the
+	// source.
 	cellSource?(document: XmlDocument, cell: number): CellSource | undefined
+	// The double line nearest to a cell's side in its source table that reads as `reading` (borderReading).
+	lineNear?(document: XmlDocument, cell: number, side: string, reading: string): StatedLine | undefined
+	textCellStyle?(style: string | undefined): string | undefined
 	tableName?(document: XmlDocument, table: number): string | undefined
 	// For a drawing a frame anchored to the page shows, which stands before the paragraph's element and not in it:
 	// whether it stays as the source has it, and what takes its markup where not (undefined: any other drawing).
@@ -592,8 +608,10 @@ export interface EmitContext {
 	// The master page a paragraph starts (a section break before it): its name, "" for none; undefined when the
 	// paragraph's own says.
 	masterOf(document: XmlDocument, paragraph: number): string | undefined
-	// Whether a paragraph style, or one it comes from, names a master page.
-	readonly namesMaster?: (style: string | undefined) => boolean
+	// The master page a paragraph style, or one it comes from, names ("" for none).
+	readonly masterNamed?: (style: string | undefined) => string
+	// The page number a paragraph style, or one it comes from, restarts the numbering at ("auto" for none).
+	readonly pageNumberNamed?: (style: string | undefined) => string
 	// The page number it restarts the numbering at with it, "auto" for none; undefined when its own says.
 	pageNumberOf?: (document: XmlDocument, paragraph: number) => string | undefined
 	// The indents a w:num's level gives (its definition's w:lvl pPr), and the value it restarts the level at
@@ -655,6 +673,8 @@ export interface EmitContext {
 	bookmarkName(document: XmlDocument, id: string): string | undefined
 	// A table the source has (as it was, or with rows changed), by the edited w:tbl.
 	table?: ((document: XmlDocument, table: number) => string | undefined) | undefined
+	// The double line that reads as `reading` on a side of a source paragraph where the body is written.
+	paragraphLineNear?: ((side: string, reading: string) => StatedLine | undefined) | undefined
 	// The space tables beside a paragraph of the body add to its own when read (tableSpacing.ts).
 	tableSpacing?: ((document: XmlDocument, paragraph: number) => SpacingShift | undefined) | undefined
 }
@@ -955,6 +975,7 @@ export function writtenForm(style: OdfStyle): { readonly attributes: string; rea
 
 export class OdfEmitter {
 	private readonly context: EmitContext
+	private readonly resolver: OdfStyleResolver
 	// The span styles a written run may take: those the region's source paragraphs use.
 	readonly spanNames = new Set<string>()
 	private readonly styling = new Map<string, ParagraphStyling>()
@@ -962,6 +983,7 @@ export class OdfEmitter {
 
 	constructor(context: EmitContext) {
 		this.context = context
+		this.resolver = new OdfStyleResolver(context.sheet)
 	}
 
 	// A property with no ODF form. A tracked formatting change is one: text:format-change records that formatting
@@ -1250,16 +1272,19 @@ export class OdfEmitter {
 		const sourceStyle = source?.styleName === undefined ? undefined : context.sheet.style("paragraph", source.styleName, context.scope)
 		const capNode = capBefore(document, node)
 		const styleId = direct.get("pStyle")?.attributes.get("val")
+		const sourceMaster = sourceStyle?.attributes.get("style:master-page-name")
+		// One its source had from a common style, or none, stays so whatever its common style now names.
+		const kept = source === undefined ? "" : (context.masterNamed?.(source.styleName) ?? "")
+		const named = context.masterNamed?.(this.commonStyle(styleId)) ?? ""
 		const master =
 			(capNode >= 0 ? context.masterOf(document, capNode) : undefined) ??
 			context.masterOf(document, node) ??
-			(sourceStyle?.attributes.get("style:master-page-name") || undefined) ??
-			// A new paragraph starts no page style, though its common style names one.
-			(source === undefined &&
-			context.namesMaster?.(styleId === undefined ? context.mapper.defaultParagraphStyle : context.paragraphStyle(styleId)) === true
-				? ""
-				: undefined)
-		const pageNumber = (capNode >= 0 ? context.pageNumberOf?.(document, capNode) : undefined) ?? context.pageNumberOf?.(document, node)
+			(sourceMaster || undefined) ??
+			(sourceMaster === undefined && named !== kept ? kept : undefined)
+		const pageNumber =
+			(capNode >= 0 ? context.pageNumberOf?.(document, capNode) : undefined) ??
+			context.pageNumberOf?.(document, node) ??
+			((master ?? named) === "" ? undefined : this.keptPageNumber(source, styleId))
 		// A paragraph whose style's tab stops would show elsewhere (they count from another indent) takes a style of
 		// its own that keeps them in place. With tab stops of its own, a source paragraph with the same ones, counted
 		// from the same indent (tabsMoved), shows them there already.
@@ -1278,10 +1303,7 @@ export class OdfEmitter {
 		const cap = capNode
 		const dropCap = cap >= 0 ? this.dropCapOf(document, cap, node) : undefined
 		const shown = (styleName: string | undefined): DropCap | undefined => context.mapper.paragraph(styleName, context.scope).dropCap
-		const takes =
-			found?.styleName ??
-			source?.styleName ??
-			(styleId === undefined ? context.mapper.defaultParagraphStyle : context.paragraphStyle(styleId))
+		const takes = found?.styleName ?? source?.styleName ?? this.commonStyle(styleId)
 		let override: string | undefined
 
 		if (dropCap !== undefined) {
@@ -1316,9 +1338,11 @@ export class OdfEmitter {
 			// Indents of its own are written with the list level's they are over.
 			const under = direct.has("ind") ? this.levelOf(direct) : undefined
 			const indentsFrom = under === undefined ? "" : `\u0000${sortedAttributes(under.attributes)}`
+			// Those its list level gives are left out of the style.
+			const fromLevel = this.levelGives(direct) ? "\u0000level" : ""
 			const cacheKey =
 				source === undefined && master === undefined
-					? `${pPrKey}\u0000${markKey}\u0000${override ?? ""}${tabsFrom}${indentsFrom}`
+					? `${pPrKey}\u0000${markKey}\u0000${override ?? ""}${tabsFrom}${indentsFrom}${fromLevel}`
 					: undefined
 			let made = cacheKey === undefined ? undefined : this.paragraphStyles.get(cacheKey)
 
@@ -1568,6 +1592,25 @@ export class OdfEmitter {
 		)
 	}
 
+	// Whether a list paragraph's own indents are those its label-width-and-position level gives it (the level's offsets
+	// from its style's margin), as the translator writes them. Left out of its style: LibreOffice adds a paragraph's own
+	// margin to the level's.
+	private levelGives(direct: Props, chains: StyleChains = this.context.chains): boolean {
+		const ind = direct.get("ind")
+		const geometry = ind === undefined ? undefined : this.marginLevel(direct)
+
+		if (ind === undefined || geometry === undefined) return false
+
+		const { left, firstLine } = listIndent(geometry, this.styleLeft(direct.get("pStyle")?.attributes.get("val"), chains))
+		const side = (name: string): number => Number(ind.attributes.get(name) ?? "0")
+
+		return (
+			side("left") === twips(left) &&
+			side("firstLine") === (twips(firstLine) || 0) &&
+			[...ind.attributes.keys()].every(name => name === "left" || name === "firstLine")
+		)
+	}
+
 	// Whether the style's tab stops would show elsewhere for the paragraph: they count from its indent
 	// (TabsRelativeToIndent), and it counts from another than the style stating them.
 	private tabsMove(direct: Props): boolean {
@@ -1580,11 +1623,18 @@ export class OdfEmitter {
 	}
 
 	// Where tab stops count from (TabsRelativeToIndent), in points: the left indent written with any indent of the
-	// paragraph's own (indentOf), else a label-alignment list level's, else its style's (as the translator reads them back).
-	private tabMargin(direct: Props, styleId: string | undefined, chains: StyleChains = this.context.chains): number {
+	// paragraph's own (indentOf; `indented`: whether one is, not one its list level gives), else a label-alignment list
+	// level's, else its style's (as the translator reads them back).
+	private tabMargin(
+		direct: Props,
+		styleId: string | undefined,
+		chains: StyleChains = this.context.chains,
+		indented = !this.levelGives(direct, chains)
+	): number {
 		const own = direct.get("ind")
 
-		if (own !== undefined) return Number(this.indentOf(styleId, direct, own, chains).attributes.get("left") ?? "0") / 20 || 0
+		if (own !== undefined && indented)
+			return Number(this.indentOf(styleId, direct, own, chains).attributes.get("left") ?? "0") / 20 || 0
 
 		const chain = chains.paragraph(styleId).pPr
 		const numPr = direct.get("numPr") ?? chain.get("numPr")
@@ -1667,6 +1717,22 @@ export class OdfEmitter {
 		return styling
 	}
 
+	// The page number a paragraph starting a page style says itself: its source's, where its common style gives another.
+	private keptPageNumber(source: ParagraphSource | undefined, styleId: string | undefined): string | undefined {
+		const numberOf = this.context.pageNumberNamed
+
+		if (numberOf === undefined) return undefined
+
+		const kept = source === undefined ? "auto" : numberOf(source.styleName)
+
+		return numberOf(this.commonStyle(styleId)) === kept ? undefined : kept
+	}
+
+	// The common style of a paragraph with w:pStyle `styleId`.
+	private commonStyle(styleId: string | undefined): string | undefined {
+		return styleId === undefined ? this.context.mapper.defaultParagraphStyle : this.context.paragraphStyle(styleId)
+	}
+
 	// A new automatic paragraph style for these properties: the source paragraph's style patched where its
 	// properties changed, else written out from them.
 	private paragraphStyle(
@@ -1679,7 +1745,7 @@ export class OdfEmitter {
 	): { name: string; styling: ParagraphStyling } {
 		const context = this.context
 		const styleId = direct.get("pStyle")?.attributes.get("val")
-		const parent = styleId === undefined ? context.mapper.defaultParagraphStyle : context.paragraphStyle(styleId)
+		const parent = this.commonStyle(styleId)
 
 		if (styleId !== undefined && parent === undefined) this.refuse("styles", `the paragraph style ${styleId}`)
 
@@ -1688,29 +1754,33 @@ export class OdfEmitter {
 		const paragraph = new Map<string, string>(automatic?.properties.get("paragraph")?.attributes ?? [])
 		let tabs: string | undefined
 		const chain = context.chains.paragraph(styleId).pPr
+		const borders = (): StatedBorders => ({
+			sheet: context.sheet,
+			own: this.resolver.resolve("paragraph", source?.styleName ?? parent, context.scope).properties("paragraph").attributes,
+			near: context.paragraphLineNear
+		})
 		const written = (local: string, now: PropertyValue): ParagraphAttributes => {
 			const value =
 				local === "ind" ? this.indentOf(styleId, direct, now) : local === "tabs" ? effectiveTabs(chain.get("tabs"), now) : now
 
 			return (
-				paragraphAttributes(local, value, { tabsRelativeToIndent: context.tabsRelativeToIndent, marginLeft }) ??
-				this.refuseProperty("paragraph", local)
+				paragraphAttributes(local, value, {
+					tabsRelativeToIndent: context.tabsRelativeToIndent,
+					marginLeft,
+					stated: local === "pBdr" ? borders() : undefined
+				}) ?? this.refuseProperty("paragraph", local)
 			)
 		}
 		const sourceDirect = source === undefined ? new Map<string, PropertyValue>() : this.sourceProps(source.pPr)
-		// Indents the source paragraph has of its list, not of its style, are not written: its tab stops count from what is.
 		const ind = direct.get("ind")
 		const wasInd = sourceDirect.get("ind")
 		const indentsMoved = source !== undefined && this.indentsMoved(direct, source)
-		const fromItsList =
-			automatic !== undefined &&
-			!indentsMoved &&
-			ind !== undefined &&
-			wasInd !== undefined &&
-			sameValue(ind, wasInd) &&
-			this.labelFromMargin(direct) &&
-			!context.mapper.paragraph(source?.styleName, context.scope).ownIndent
-		const marginLeft = this.tabMargin(fromItsList ? new Map([...direct].filter(([local]) => local !== "ind")) : direct, styleId)
+		// Indents its list gives the paragraph, not its style, are not written: its tab stops count from what is.
+		const fromLevel =
+			automatic !== undefined && !indentsMoved && ind !== undefined && wasInd !== undefined && sameValue(ind, wasInd)
+				? this.labelFromMargin(direct) && !context.mapper.paragraph(source?.styleName, context.scope).ownIndent
+				: this.levelGives(direct)
+		const marginLeft = this.tabMargin(direct, styleId, context.chains, !fromLevel)
 		const changed = new Set<string>()
 		// Paragraph properties that are the style's text properties in ODF (hyphenation): undefined to remove.
 		const paragraphText = new Map<string, string | undefined>()
@@ -1736,7 +1806,7 @@ export class OdfEmitter {
 			for (const name of paragraphSources(local)) paragraph.delete(name)
 			for (const name of paragraphTextSources(local)) paragraphText.set(name, undefined)
 
-			if (now === undefined) continue
+			if (now === undefined || (local === "ind" && fromLevel)) continue
 
 			const stated = written(local, now)
 
@@ -1750,6 +1820,7 @@ export class OdfEmitter {
 			// A new style: every property written out.
 			for (const [local, now] of direct) {
 				if (changed.has(local) || local === "pStyle" || local === "numPr" || local === "outlineLvl") continue
+				if (local === "ind" && fromLevel) continue
 
 				const stated = written(local, now)
 
@@ -1845,7 +1916,7 @@ export class OdfEmitter {
 		if (parent !== undefined) attributes.set("style:parent-style-name", parent)
 
 		// None: said so where a style it comes from names one.
-		if (master === "" && context.namesMaster?.(parent) !== true) attributes.delete("style:master-page-name")
+		if (master === "" && (context.masterNamed?.(parent) ?? "") === "") attributes.delete("style:master-page-name")
 		else if (master !== undefined) attributes.set("style:master-page-name", master)
 
 		if (pageNumber !== undefined) paragraph.set("style:page-number", pageNumber)
@@ -3353,9 +3424,16 @@ export class OdfEmitter {
 				next++
 			}
 
-			out += this.cellMarkup(document, cell.node, this.cellStyle(cell.props), cell.span, 1, at => {
-				if (slot !== undefined) slots.push({ at: out.length + at, id: slot })
-			})
+			out += this.cellMarkup(
+				document,
+				cell.node,
+				this.cellStyle(document, cell.node, cell.props, this.context.cellSource?.(document, cell.node)),
+				cell.span,
+				1,
+				at => {
+					if (slot !== undefined) slots.push({ at: out.length + at, id: slot })
+				}
+			)
 		}
 
 		out += "</table:table-row>"
@@ -3446,9 +3524,9 @@ export class OdfEmitter {
 				}
 			}
 
-			const dataStyle = this.context.cellSource?.(document, cell.node)?.dataStyle
+			const style = this.cellStyle(document, cell.node, cell.props, this.context.cellSource?.(document, cell.node))
 
-			out += this.cellMarkup(document, cell.node, this.cellStyle(cell.props, dataStyle), cell.span, rows)
+			out += this.cellMarkup(document, cell.node, style, cell.span, rows)
 		}
 
 		return `${out}</table:table-row>`
@@ -3477,26 +3555,58 @@ export class OdfEmitter {
 		return ` table:style-name="${esc(name)}"`
 	}
 
-	// A cell style giving what a cell shows: its borders, padding, shading, vertical alignment and writing direction.
-	// Cell styles by the effective cell properties (effectiveTable shares one Props among the cells that show alike).
-	private readonly cellStyles = new WeakMap<Props, string>()
+	// Cell styles by the effective cell properties (effectiveTable shares one Props among the cells that show alike) and
+	// what they take from the source cell.
+	private readonly cellStyles = new WeakMap<Props, Map<string, string>>()
 
-	// `dataStyle`: the number format of the value the cell holds.
-	cellStyle(props: Props, dataStyle?: string): string {
-		if (dataStyle !== undefined) return this.newCellStyle(props, dataStyle)
+	// A cell style giving what a cell shows: its borders, padding, shading, vertical alignment and writing direction, and
+	// what else its source cell's style has.
+	private cellStyle(document: XmlDocument, cell: number, props: Props, source: CellSource | undefined): string {
+		// (A double line may be as those near the cell are.)
+		const place = props.get("tcBorders")?.children.includes('val="double"') === true ? String(cell) : ""
+		const key =
+			source === undefined
+				? place
+				: `${place}\u0000${source.style ?? ""}\u0000${source.dataStyle ?? ""}\u0000${source.attributes === undefined ? "" : "v"}\u0000${this.filled(props, source) ? "f" : ""}`
+		let styles = this.cellStyles.get(props)
 
-		let name = this.cellStyles.get(props)
+		if (styles === undefined) this.cellStyles.set(props, (styles = new Map()))
+
+		let name = styles.get(key)
 
 		if (name === undefined) {
-			name = this.newCellStyle(props)
-			this.cellStyles.set(props, name)
+			name = this.newCellStyle(document, cell, props, source)
+			styles.set(key, name)
 		}
 
 		return name
 	}
 
-	private newCellStyle(props: Props, dataStyle?: string): string {
+	// The source style of a cell that stays as it looked.
+	private keptCellStyle(source: CellSource): string {
+		return (source.attributes === undefined ? this.context.textCellStyle?.(source.style) : source.style) ?? ""
+	}
+
+	private sourceCell(source: CellSource): OdfProperties | undefined {
+		return source.style === undefined
+			? undefined
+			: this.resolver.resolve("table-cell", source.style, this.context.scope).properties("table-cell")
+	}
+
+	// Whether a cell with a background image has another fill now, which the image would cover.
+	private filled(props: Props, source: CellSource): boolean {
+		return (
+			this.sourceCell(source)?.children.some(item => item.name === "style:background-image") === true &&
+			props.get("shd")?.attributes.get("fill") !==
+				propsOf(source.document, child(source.document, source.cell, "tcPr"))
+					.get("shd")
+					?.attributes.get("fill")
+		)
+	}
+
+	private newCellStyle(document: XmlDocument, cell: number, props: Props, source: CellSource | undefined): string {
 		const attributes = new Map<string, string>()
+		const own = source === undefined ? undefined : this.sourceCell(source)
 
 		for (const [local, value] of props) {
 			switch (local) {
@@ -3507,7 +3617,11 @@ export class OdfEmitter {
 				case "hideMark":
 					break
 				case "tcBorders": {
-					const borders = borderAttributes(value.children, false)
+					const borders = borderAttributes(value.children, false, {
+						sheet: this.context.sheet,
+						own: own?.attributes,
+						near: (side, reading) => this.context.lineNear?.(document, cell, side, reading)
+					})
 
 					if (borders === undefined) this.refuse("table", "a cell border ODF has no form for")
 
@@ -3552,11 +3666,35 @@ export class OdfEmitter {
 			}
 		}
 
+		const dataStyle = source?.dataStyle === undefined ? "" : ` style:data-style-name="${esc(source.dataStyle)}"`
+
+		if (source === undefined || own === undefined)
+			return this.context.registry.style(
+				"table-cell",
+				"TableCell",
+				dataStyle,
+				propertiesMarkup("table-cell", { attributes, children: [] })
+			)
+
+		const filled = this.filled(props, source)
+		const now = patchedCell(own.attributes, attributes)
+
+		if (!filled && now.size === own.attributes.size && [...now].every(([name, value]) => own.attributes.get(name) === value))
+			return this.keptCellStyle(source)
+
+		const resolved = this.resolver.resolve("table-cell", source.style, this.context.scope)
+
 		return this.context.registry.style(
 			"table-cell",
 			"TableCell",
-			dataStyle === undefined ? "" : ` style:data-style-name="${esc(dataStyle)}"`,
-			attributes.size === 0 ? "" : `<style:table-cell-properties${sortedAttributes(attributes)}/>`
+			dataStyle,
+			[
+				propertiesMarkup("table-cell", {
+					attributes: now,
+					children: own.children.filter(item => !filled || item.name !== "style:background-image")
+				}),
+				...["paragraph", "text"].map(kind => propertiesMarkup(kind, resolved.properties(kind)))
+			].join("")
 		)
 	}
 
@@ -3587,16 +3725,49 @@ export class OdfEmitter {
 		return this.context.cellSource?.(document, cell)?.attributes ?? ' office:value-type="string"'
 	}
 
-	// A table row written anew: cells by their properties (`cellStyle`), spans as covered cells.
+	private allFilled(document: XmlDocument, row: number): boolean {
+		for (let cell = document.firstChildElement(row); cell >= 0; cell = document.nextSiblingElement(cell)) {
+			if (document.localName(cell) !== "tc") continue
+
+			const props = propsOf(document, child(document, cell, "tcPr"))
+			const merge = props.get("vMerge")
+
+			if ((merge === undefined || merge.attributes.get("val") === "restart") && fillOf(props) === undefined) return false
+		}
+
+		return true
+	}
+
+	// The background a row's style gives it, which its cells without one of their own show.
+	rowBackground(style: string | undefined): string | undefined {
+		return style === undefined || style === ""
+			? undefined
+			: color(
+					this.resolver
+						.resolve("table-row", style, this.context.scope)
+						.properties("table-row")
+						.attributes.get("fo:background-color")
+				)
+	}
+
+	// A table row written anew: cells by their properties (`cellStyle`), spans as covered cells. `styles`: the source's, a
+	// cell's by its look (`cellLook`), its row's background and its column.
 	row(
 		document: XmlDocument,
 		row: number,
-		styles: { row: (trPr: string) => string | undefined; cell: (tcPr: string) => string | undefined; columns: number },
+		styles: {
+			row: (trPr: string) => string | undefined
+			cell: (look: string, background: string | undefined, column: number) => string | undefined
+		},
 		below: (column: number) => number
 	): string {
 		const trPr = child(document, row, "trPr")
 		const trKey = trPr < 0 ? "" : canonicalElement(document, trPr)
-		const rowStyle = styles.row(trKey)
+		const found = styles.row(trKey)
+		const behind = this.rowBackground(found)
+		// A row's background shows in each cell without one: not in a row of which one shows none.
+		const rowStyle = behind !== undefined && !this.allFilled(document, row) ? undefined : found
+		const background = rowStyle === undefined ? undefined : behind
 		const rowAttribute =
 			rowStyle !== undefined
 				? rowStyle === ""
@@ -3622,21 +3793,22 @@ export class OdfEmitter {
 			props.delete("vMerge")
 			props.delete("tcW")
 
-			const look = propsKey(props)
-			const source = this.context.cellSource?.(document, cell)
-			const style =
-				source === undefined
-					? (styles.cell(look) ?? this.cellStyle(props))
-					: source.look === look
-						? (source.style ?? "")
-						: this.cellStyle(props, source.dataStyle)
-
 			if (merge !== undefined && merge.attributes.get("val") !== "restart") {
 				out += "<table:covered-table-cell/>".repeat(span)
 				column += span
 
 				continue
 			}
+
+			const look = propsKey(props)
+			const source = this.context.cellSource?.(document, cell)
+			const style =
+				source === undefined
+					? (styles.cell(look, background, column) ?? this.cellStyle(document, cell, props, undefined))
+					: cellLook(source.document, source.cell) === look &&
+						  (color(this.sourceCell(source)?.attributes.get("fo:background-color")) ?? background) === fillOf(props)
+						? this.keptCellStyle(source)
+						: this.cellStyle(document, cell, props, source)
 
 			const rows = merge === undefined ? 1 : below(column)
 			const blocks: number[] = []
@@ -3652,6 +3824,70 @@ export class OdfEmitter {
 
 		return `${out}</table:table-row>`
 	}
+}
+
+// The colour a cell is filled with (undefined: none).
+function fillOf(props: Props): string | undefined {
+	const fill = props.get("shd")?.attributes.get("fill")
+
+	return fill === "auto" ? undefined : fill?.toUpperCase()
+}
+
+// How a cell looks, as a source's cell styles are found by: its properties but for its spans and width.
+export function cellLook(document: XmlDocument, tc: number): string {
+	const props = propsOf(document, child(document, tc, "tcPr"))
+
+	props.delete("gridSpan")
+	props.delete("vMerge")
+	props.delete("tcW")
+
+	return propsKey(props)
+}
+
+// A source cell's properties (`own`, shorthands by side) with what the translation reads otherwise than `shown`, a
+// cell's properties written out, as `shown` has it: the rest stays as stated.
+function patchedCell(own: ReadonlyMap<string, string>, shown: ReadonlyMap<string, string>): Map<string, string> {
+	const out = new Map(own)
+	const set = (name: string, value: string | undefined): void => {
+		if (value === undefined) out.delete(name)
+		else out.set(name, value)
+	}
+
+	for (const side of ["top", "left", "bottom", "right"]) {
+		const [line, widths, padding] = [`fo:border-${side}`, `style:border-line-width-${side}`, `fo:padding-${side}`]
+		const was = own.get(line)
+		const now = shown.get(line) ?? "none"
+
+		if (now !== "none" || (was !== undefined && borderReading(was, own.get(widths)) !== undefined)) {
+			set(line, now)
+			set(widths, shown.get(widths))
+		}
+
+		if (twips(parseLength(own.get(padding)) ?? 0) !== twips(parseLength(shown.get(padding)) ?? 0))
+			set(padding, shown.get(padding) ?? "0pt")
+	}
+
+	const background = shown.get("fo:background-color")
+	const align = (value: string | undefined): string => (value === "middle" || value === "bottom" ? value : "top")
+	const vertical = align(shown.get("style:vertical-align"))
+	const turned = shown.get("style:writing-mode")
+
+	if (color(own.get("fo:background-color")) !== color(background)) set("fo:background-color", background)
+	if (align(own.get("style:vertical-align")) !== vertical) set("style:vertical-align", vertical)
+	if ((own.get("style:writing-mode") === "tb-rl") !== (turned === "tb-rl")) set("style:writing-mode", turned)
+
+	return out
+}
+
+// The style:*-properties element of a style ("" where it says nothing), without what is in no namespace the writer
+// declares.
+export function propertiesMarkup(kind: string, { attributes, children }: OdfProperties): string {
+	const stated = new Map([...attributes].filter(([name]) => !name.startsWith("{")))
+	const inner = children.map(item => elementMarkup(item) ?? "").join("")
+
+	return stated.size === 0 && inner === ""
+		? ""
+		: `<style:${kind}-properties${sortedAttributes(stated)}${inner === "" ? "/>" : `>${inner}</style:${kind}-properties>`}`
 }
 
 export function withoutNumbering(props: Props): Props {

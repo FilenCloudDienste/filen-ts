@@ -192,6 +192,34 @@ describe("ODT writer on many blocks", () => {
 		expect(saveMs).toBeLessThan(budget(3000))
 	})
 
+	it("puts a column in a long table with double lines about as fast as in one with single lines", { timeout: 240_000 }, async () => {
+		const saving = async (border: string): Promise<number> => {
+			const cells = '<table:table-cell table:style-name="Lined"><text:p>Cell</text:p></table:table-cell>'.repeat(4)
+			const editing = await editOdt(
+				odtBytes({
+					body: `<table:table table:name="T"><table:table-column table:number-columns-repeated="4"/>${`<table:table-row>${cells}</table:table-row>`.repeat(ROWS)}</table:table><text:p>After</text:p>`,
+					automatic: `<style:style style:name="Lined" style:family="table-cell"><style:table-cell-properties ${border}/></style:style>`
+				}),
+				{ prove: false }
+			)
+
+			expect(await editing.editor.execute({ type: "table.column.insertRight" })).toBe(true)
+
+			const started = cpuMs()
+			const content = await contentOf((await saveOdt(editing)).bytes)
+			const spent = cpuMs() - started
+
+			expect(content.match(/<table:table-cell/gu)).toHaveLength(ROWS * 5)
+
+			return spent
+		}
+		const single = await saving('fo:border="0.5pt solid #000000"')
+		const double = await saving('fo:border="2.6pt double #ff0000" style:border-line-width="0.0069in 0.0138in 0.0154in"')
+
+		console.log(`single ${single.toFixed(0)} ms, double ${double.toFixed(0)} ms`)
+		expect(double).toBeLessThan(single * 2)
+	})
+
 	it("puts thousands of paragraphs in a list without walking the blocks before each", { timeout: 120_000 }, async () => {
 		const editing = await editOdt(odtBytes({ body: "<text:p>Paragraph</text:p>".repeat(LISTED) }), { prove: false })
 		const doc = editing.session.state.doc

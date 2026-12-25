@@ -511,14 +511,14 @@ describe("ODT writer", () => {
 		)
 	})
 
-	it("writes a section's new columns to a section style of its own, and refuses setting up its page", async () => {
+	it("writes a section's new columns to a section style of its own, and sets up its page with the text around it", async () => {
 		const bytes = odtBytes({
 			automatic:
 				'<style:style style:name="Sect1" style:family="section"><style:section-properties fo:background-color="transparent"><style:columns fo:column-count="2" fo:column-gap="18pt"/></style:section-properties></style:style>',
 			body: '<text:p>Before</text:p><text:section text:name="S" text:style-name="Sect1"><text:p>In one</text:p><text:p>In two</text:p></text:section><text:p>After</text:p>'
 		})
-		const columns = async (): Promise<Awaited<ReturnType<typeof editOdt>>> => {
-			const editing = await editOdt(bytes)
+		const columns = async (format: "docx" | "odt" = "odt"): Promise<Awaited<ReturnType<typeof editOdt>>> => {
+			const editing = await editOdt(bytes, { format })
 			const inside = paragraphs(editing.session.state.doc)[1]
 
 			if (inside === undefined) throw new Error("no paragraph")
@@ -544,7 +544,13 @@ describe("ODT writer", () => {
 		const page = await columns()
 
 		expect(await page.editor.execute({ type: "page.setup", orientation: "landscape" } as DocxEditorCommand)).toBe(true)
-		await expect(saveOdt(page)).rejects.toThrow(OdtWriteRefusal)
+		expect(await entry((await saveOdt(page)).bytes, "styles.xml")).toContain('style:print-orientation="landscape"')
+
+		// Alone, as a WordprocessingML section's: a text:section has no page of its own.
+		const alone = await columns("docx")
+
+		expect(await alone.editor.execute({ type: "page.setup", orientation: "landscape" } as DocxEditorCommand)).toBe(true)
+		await expect(saveOdt(alone)).rejects.toThrow(OdtWriteRefusal)
 	})
 
 	it("writes a section break as the next paragraph starting a copy of its master page, and removes one", async () => {

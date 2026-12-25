@@ -214,6 +214,8 @@ export interface Region {
 	readonly to: number
 	// Where an insertion goes when the region has no units of its own.
 	readonly at: number
+	// The kept units before and after it.
+	readonly beside?: readonly (Unit | undefined)[]
 }
 
 export interface Segment {
