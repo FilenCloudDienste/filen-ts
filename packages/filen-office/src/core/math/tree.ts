@@ -52,6 +52,20 @@ export const MathFrame = {
 } as const
 
 export const MATH_FRAME_ALL = 255
+// A box: the four sides.
+export const MATH_FRAME_BOX = MathFrame.TOP | MathFrame.BOTTOM | MathFrame.LEFT | MathFrame.RIGHT
+
+// MathFrame bits as menclose notations (MathML 2 §3.3.9).
+export const MATH_FRAME_NOTATIONS: readonly (readonly [number, string])[] = [
+	[MathFrame.TOP, "top"],
+	[MathFrame.BOTTOM, "bottom"],
+	[MathFrame.LEFT, "left"],
+	[MathFrame.RIGHT, "right"],
+	[MathFrame.STRIKE_HORIZONTAL, "horizontalstrike"],
+	[MathFrame.STRIKE_VERTICAL, "verticalstrike"],
+	[MathFrame.STRIKE_UP, "updiagonalstrike"],
+	[MathFrame.STRIKE_DOWN, "downdiagonalstrike"]
+]
 
 // Horizontal alignment of a display equation (m:oMathParaPr/m:jc); "centerGroup" centres the group of
 // equations as a block and aligns them inside it. Not a MathML attribute: the renderer positions the

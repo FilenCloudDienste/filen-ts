@@ -1,5 +1,6 @@
 import { writeOmml, type OmmlContent, type OmmlNode, type OmmlScript, type OmmlStyle } from "./ommlWriter"
 import { Namespaces, NodeKind, type XmlDocument } from "../xml/index"
+import { MATH_FRAME_BOX, MATH_FRAME_NOTATIONS, type MathColumnAlign } from "./tree"
 
 // A formula object's MathML (ODF 1.3 Part 3 §16: "Object N/content.xml" holding a MathML 2 math element, as
 // LibreOffice Math writes it) read as Office Math, the form slide equations are held in: tokens as runs, the
@@ -11,8 +12,17 @@ import { Namespaces, NodeKind, type XmlDocument } from "../xml/index"
 const MATHML = "http://www.w3.org/1998/Math/MathML"
 const MAX_DEPTH = 64
 const MAX_ELEMENTS = 20_000
+// Objects a row nests that its markup does not (operators in a chain, items of fences): the rest reads flat, so a
+// long row stays well below the nesting an equation is written at (MAX_OMML_NESTING).
+const MAX_ROW_NESTING = 8
 
 const NARY: ReadonlySet<string> = new Set([..."∑∏∐∫∬∭∮∯∰∱∲∳⋀⋁⋂⋃⨀⨁⨂⨄⨆⨌"])
+// Fences by character, where the operator dictionary (MathML 2 appendix F) and not the markup says fence.
+const FENCES = /^[\p{Ps}\p{Pe}\p{Pi}\p{Pf}|‖∣∥⦀⎰⎱⌜⌝⌞⌟↑↓↕⇑⇓⇕/\\]$/u
+// Those that are also operators between two terms: where one states no form, it is no fence's other end.
+const INFIX_FENCES: ReadonlySet<string> = new Set([..."↑↓↕⇑⇓⇕/\\"])
+const SCRIPTED: ReadonlySet<string> = new Set(["msub", "msup", "msubsup", "munder", "mover", "munderover"])
+const NO_PAIRS: ReadonlyMap<number, number> = new Map()
 const FUNCTION_APPLICATION = "⁡"
 
 // An Office Math operator, fence or separator character (m:chr, m:begChr, m:endChr, m:sepChr) is one character
@@ -54,10 +64,32 @@ export interface FormulaContent {
 	readonly size?: number
 }
 
+type OmmlNary = Extract<OmmlNode, { kind: "nary" }>
+
+// A no-break space at either end of text stands for a space, which MathML trims there (core/math/omml.ts writes it).
+function edgeSpaces(text: string): string {
+	let from = 0
+	let to = text.length
+
+	while (from < to && text.charCodeAt(from) === 0xa0) from++
+	while (to > from && text.charCodeAt(to - 1) === 0xa0) to--
+
+	return " ".repeat(from) + text.slice(from, to) + " ".repeat(text.length - to)
+}
+
+// An alignment list (mtr's and mtable's columnalign); a value no column takes is undefined.
+function alignments(list: string | undefined): readonly (MathColumnAlign | undefined)[] {
+	const values = list?.split(/[ \t\r\n]+/u).filter(value => value !== "") ?? []
+
+	return values.map(value => (value === "left" || value === "center" || value === "right" ? value : undefined))
+}
+
 class Limit extends Error {}
 
 class Reader {
 	private elements = 0
+	// Objects nested by rows alone around what is being read (MAX_ROW_NESTING).
+	private nested = 0
 	private readonly document: XmlDocument
 	private readonly namespaces: Namespaces
 
@@ -88,7 +120,11 @@ class Reader {
 	}
 
 	private token(node: number): string {
-		return this.document.textContent(node).replace(/\s+/gu, " ").trim()
+		// XML white space only: a no-break space is text (MathML 2 §2.4.6).
+		return this.document
+			.textContent(node)
+			.replace(/[ \t\r\n]+/gu, " ")
+			.replace(/^ | $/gu, "")
 	}
 
 	// One child as content (an argument of a schema).
@@ -96,44 +132,113 @@ class Reader {
 		return node === undefined ? [] : this.node(node, variant, depth)
 	}
 
-	// A row of elements; an n-ary takes the element after it as its body, a function name the one after its
-	// application operator.
+	// A row of elements; an n-ary takes what follows it as its body (operators in a row nest), a function name the
+	// element after its application operator, a pair of stretching fences what is between them.
 	row(nodes: readonly number[], variant: string | undefined, depth: number): OmmlContent {
+		const pairs = nodes.length > 1 && this.nested < MAX_ROW_NESTING ? this.pairs(nodes) : undefined
+		const lone = pairs === undefined ? undefined : this.lone(nodes, pairs, variant, depth)
+
+		if (lone !== undefined) return [lone]
+
 		const out: OmmlNode[] = []
 
 		for (let k = 0; k < nodes.length; k++) {
-			const node = nodes[k] as number
-			const nary = this.nary(node, variant, depth)
+			const item = this.item(nodes, k, pairs ?? NO_PAIRS, variant, depth)
 
-			if (nary !== undefined) {
-				const body = nodes[k + 1]
-
-				if (body !== undefined) k++
-
-				out.push({ ...nary, base: this.argument(body, variant, depth) })
-
-				continue
-			}
-
-			const next = nodes[k + 1]
-
-			if (next !== undefined && this.local(next) === "mo" && this.token(next) === FUNCTION_APPLICATION) {
-				const argument = nodes[k + 2]
-
-				out.push({ kind: "function", name: this.node(node, variant, depth), base: this.argument(argument, variant, depth) })
-				k += argument === undefined ? 1 : 2
-
-				continue
-			}
-
-			for (const item of this.node(node, variant, depth)) out.push(item)
+			for (const node of item.content) out.push(node)
+			k = item.last
 		}
 
 		return out
 	}
 
+	// What starts at `k` of a row, and its last element: the operators there around their operand.
+	private item(
+		nodes: readonly number[],
+		k: number,
+		pairs: ReadonlyMap<number, number>,
+		variant: string | undefined,
+		depth: number
+	): { readonly content: OmmlContent; readonly last: number } {
+		const operators: OmmlNary[] = []
+		let at = k
+
+		while (at < nodes.length && (operators.length === 0 || this.nested + operators.length <= MAX_ROW_NESTING)) {
+			const nary = this.nary(nodes[at] as number, variant, depth)
+
+			if (nary === undefined) break
+
+			operators.push(nary)
+			at++
+		}
+
+		let content: OmmlContent = []
+		let last = at
+
+		if (at < nodes.length) {
+			const around = Math.max(0, operators.length - 1)
+
+			this.nested += around
+
+			const operand = this.operand(nodes, at, pairs, variant, depth)
+
+			this.nested -= around
+			content = operand.content
+			last = operand.last
+		}
+
+		for (const operator of operators.reverse()) content = [{ ...operator, base: content }]
+
+		return { content, last }
+	}
+
+	// What stands at `k` of a row, and its last element: a function with its argument (operators and functions in it
+	// nest), a fenced pair, an element.
+	private operand(
+		nodes: readonly number[],
+		k: number,
+		pairs: ReadonlyMap<number, number>,
+		variant: string | undefined,
+		depth: number
+	): { readonly content: OmmlContent; readonly last: number } {
+		const next = nodes[k + 1]
+
+		if (next !== undefined && this.local(next) === "mo" && this.token(next) === FUNCTION_APPLICATION) {
+			const name = this.node(nodes[k] as number, variant, depth)
+			let argument: { readonly content: OmmlContent; readonly last: number } = { content: [], last: k + 1 }
+
+			if (k + 2 < nodes.length && this.nested < MAX_ROW_NESTING) {
+				this.nested++
+				argument = this.item(nodes, k + 2, pairs, variant, depth)
+				this.nested--
+			} else if (k + 2 < nodes.length) argument = this.group(nodes, k + 2, pairs, variant, depth)
+
+			return { content: [{ kind: "function", name, base: argument.content }], last: argument.last }
+		}
+
+		return this.group(nodes, k, pairs, variant, depth)
+	}
+
+	private group(
+		nodes: readonly number[],
+		k: number,
+		pairs: ReadonlyMap<number, number>,
+		variant: string | undefined,
+		depth: number
+	): { readonly content: OmmlContent; readonly last: number } {
+		const last = pairs.get(k)
+
+		if (last !== undefined && last > k && this.stretches(nodes[k] as number) && this.stretches(nodes[last] as number)) {
+			const delimiter = this.delimiter(nodes, pairs, k, last, variant, depth)
+
+			if (delimiter !== undefined) return { content: [delimiter], last }
+		}
+
+		return { content: this.node(nodes[k] as number, variant, depth), last: k }
+	}
+
 	// An operator with limits (or none) that is an n-ary: its operator and limits, its body still to come.
-	private nary(node: number, variant: string | undefined, depth: number): Extract<OmmlNode, { kind: "nary" }> | undefined {
+	private nary(node: number, variant: string | undefined, depth: number): OmmlNary | undefined {
 		const local = this.local(node)
 		const operator = (at: number | undefined): string | undefined => {
 			if (at === undefined || this.local(at) !== "mo") return undefined
@@ -176,7 +281,7 @@ class Reader {
 
 	private run(text: string, variant: string | undefined, kind: "mi" | "mn" | "mo" | "mtext" | "ms"): OmmlContent {
 		if (text === "") return []
-		if (kind === "mtext" || kind === "ms") return [{ kind: "run", text: kind === "ms" ? `"${text}"` : text, normal: true }]
+		if (kind === "mtext" || kind === "ms") return [{ kind: "run", text: kind === "ms" ? `"${text}"` : edgeSpaces(text), normal: true }]
 
 		const look = variant === undefined ? undefined : VARIANTS[variant]
 		const letters = /\p{L}/u.test(text)
@@ -194,45 +299,199 @@ class Reader {
 		]
 	}
 
-	// A row fenced by operators (a delimiter): its fences, separators and items.
+	// An empty operator that states a fence's form is the side of a pair that has none (\right.).
+	private fence(node: number): boolean {
+		if (this.local(node) !== "mo" || this.attribute(node, "separator") === "true") return false
+		if (this.attribute(node, "fence") === "true") return true
+
+		const text = this.token(node)
+		const form = this.attribute(node, "form")
+
+		return text === "" ? form === "prefix" || form === "postfix" : FENCES.test(text)
+	}
+
+	// A fence whose partner the row does not show: one that states no form, or the base of a script.
+	private open(node: number): boolean {
+		const scripted = SCRIPTED.has(this.local(node) ?? "")
+		const fence = scripted ? this.children(node)[0] : node
+
+		if (fence === undefined || !this.fence(fence)) return false
+
+		return this.attribute(fence, "form") === undefined ? !INFIX_FENCES.has(this.token(fence)) : scripted
+	}
+
+	private stretches(node: number): boolean {
+		return this.attribute(node, "stretchy") !== "false"
+	}
+
+	// The fences of a row that state their form, matched by depth: each one's index to its partner's.
+	private pairs(nodes: readonly number[]): ReadonlyMap<number, number> {
+		const open: number[] = []
+		let pairs: Map<number, number> | undefined
+
+		for (const [k, node] of nodes.entries()) {
+			const form = this.attribute(node, "form")
+
+			if ((form !== "prefix" && form !== "postfix") || !this.fence(node)) continue
+
+			if (form === "prefix") {
+				open.push(k)
+				continue
+			}
+
+			const from = open.pop()
+
+			if (from !== undefined) (pairs ??= new Map()).set(from, k).set(k, from)
+		}
+
+		return pairs ?? NO_PAIRS
+	}
+
+	// A row fenced by operators at both its ends (a delimiter), not by fences of two pairs.
 	private fenced(parts: readonly number[], variant: string | undefined, depth: number): OmmlNode | undefined {
-		const first = parts[0]
-		const last = parts[parts.length - 1]
-		const fence = (at: number | undefined, form: string): boolean =>
-			at !== undefined &&
-			this.local(at) === "mo" &&
-			(this.attribute(at, "fence") === "true" || this.attribute(at, "form") === form) &&
-			this.attribute(at, "separator") !== "true" &&
-			isChar(this.token(at))
+		const last = parts.length - 1
+		const fence = (at: number, form: string): boolean => {
+			const node = parts[at] as number
 
-		if (parts.length < 2 || !fence(first, "prefix") || !fence(last, "postfix")) return undefined
+			return this.fence(node) && (this.attribute(node, "fence") === "true" || this.attribute(node, "form") === form)
+		}
 
-		const items: OmmlContent[] = []
+		if (last < 1 || !fence(0, "prefix") || !fence(last, "postfix")) return undefined
+
+		const pairs = this.pairs(parts)
+
+		return (pairs.get(0) ?? last) === last && (pairs.get(last) ?? 0) === 0
+			? this.delimiter(parts, pairs, 0, last, variant, depth)
+			: undefined
+	}
+
+	// A row with a stretching fence at one end only (\left\{ ... \right.); not where another fence states no form or
+	// carries a script, as it may be the other end.
+	private lone(
+		nodes: readonly number[],
+		pairs: ReadonlyMap<number, number>,
+		variant: string | undefined,
+		depth: number
+	): OmmlNode | undefined {
+		const last = nodes.length - 1
+		const alone = (at: number, form: string): boolean => {
+			const node = nodes[at] as number
+
+			return (
+				this.attribute(node, "form") === form &&
+				!pairs.has(at) &&
+				this.stretches(node) &&
+				this.fence(node) &&
+				this.token(node) !== ""
+			)
+		}
+		const left = alone(0, "prefix")
+
+		if (!left && !alone(last, "postfix")) return undefined
+		if (nodes.some(node => this.open(node))) return undefined
+
+		return left ? this.delimiter(nodes, pairs, 0, nodes.length, variant, depth) : this.delimiter(nodes, pairs, -1, last, variant, depth)
+	}
+
+	// The delimiter of the fences at `first` and `last` (either outside the row: none on that side), its items split at
+	// the separators between them that are like the first (it has one separator character, another one is part of its
+	// item); undefined when a fence or a separator is several characters, which have no delimiter
+	// form (the row is read as it is written).
+	private delimiter(
+		nodes: readonly number[],
+		pairs: ReadonlyMap<number, number>,
+		first: number,
+		last: number,
+		variant: string | undefined,
+		depth: number
+	): OmmlNode | undefined {
+		const character = (at: number): string => {
+			const node = nodes[at]
+
+			return node === undefined ? "" : this.token(node)
+		}
+		const open = character(first)
+		const close = character(last)
+
+		if (!isChar(open) || !isChar(close)) return undefined
+
+		const cuts: number[] = []
 		let separator: string | undefined
-		let item: number[] = []
 
-		for (const part of parts.slice(1, -1)) {
-			if (this.local(part) === "mo" && this.attribute(part, "separator") === "true") {
-				// A separator of several characters has no delimiter form: the row is read as it is written.
-				if (!isChar(this.token(part))) return undefined
+		for (let k = first + 1; k < last; k++) {
+			const partner = pairs.get(k)
 
-				separator ??= this.token(part)
-				items.push(this.row(item, variant, depth))
-				item = []
-			} else {
-				item.push(part)
+			if (partner !== undefined && partner > k) {
+				k = partner
+			} else if (this.local(nodes[k] as number) === "mo" && this.attribute(nodes[k] as number, "separator") === "true") {
+				const text = character(k)
+
+				if (!isChar(text)) return undefined
+
+				if (text === (separator ??= text)) cuts.push(k)
 			}
 		}
 
-		items.push(this.row(item, variant, depth))
+		const items: OmmlContent[] = []
+		let from = first + 1
+
+		this.nested++
+
+		for (const cut of [...cuts, last]) {
+			items.push(this.row(nodes.slice(from, cut), variant, depth))
+			from = cut + 1
+		}
+
+		this.nested--
+
+		return { kind: "delimiter", open, close, ...(separator === undefined ? {} : { separator }), items }
+	}
+
+	// A table; a column is aligned as the first of its cells that states it is (its own, its row's or the table's).
+	private table(node: number, variant: string | undefined, depth: number): OmmlNode {
+		const all = alignments(this.attribute(node, "columnalign"))
+		const columns: (MathColumnAlign | undefined)[] = []
+		const rows: OmmlContent[][] = []
+
+		for (const row of this.children(node)) {
+			const local = this.local(row)
+
+			if (local !== "mtr" && local !== "mlabeledtr") continue
+
+			const own = alignments(this.attribute(row, "columnalign"))
+			const cells = this.children(row).filter(cell => this.local(cell) === "mtd")
+
+			// A labelled row's first cell is its label.
+			rows.push(
+				(local === "mlabeledtr" ? cells.slice(1) : cells).map((cell, k) => {
+					columns[k] ??=
+						alignments(this.attribute(cell, "columnalign"))[0] ??
+						own[Math.min(k, own.length - 1)] ??
+						all[Math.min(k, all.length - 1)]
+
+					return this.row(this.children(cell), variant, depth)
+				})
+			)
+		}
 
 		return {
-			kind: "delimiter",
-			open: this.token(first as number),
-			close: this.token(last as number),
-			...(separator === undefined ? {} : { separator }),
-			items
+			kind: "matrix",
+			rows,
+			...(columns.some(align => align === "left" || align === "right") ? { columns: columns.map(align => align ?? "center") } : {})
 		}
+	}
+
+	// An enclosure (menclose) as the lines its notation names; a full box for a notation with none of them.
+	private enclosed(node: number, base: OmmlContent): OmmlNode {
+		let frame = 0
+
+		for (const name of (this.attribute(node, "notation") ?? "").split(/[ \t\r\n]+/u)) {
+			if (name === "box") frame |= MATH_FRAME_BOX
+
+			for (const [bit, notation] of MATH_FRAME_NOTATIONS) if (name === notation) frame |= bit
+		}
+
+		return { kind: "borderBox", base, ...(frame === 0 || frame === MATH_FRAME_BOX ? {} : { frame }) }
 	}
 
 	private scriptOver(
@@ -300,23 +559,28 @@ class Reader {
 				const close = this.attribute(node, "close") ?? ")"
 				const items = this.children(node).map(child => this.node(child, variant, next))
 
-				if (isChar(open) && isChar(close))
-					return [
-						{
-							kind: "delimiter",
-							open,
-							close,
-							...(separators[0] === undefined ? { separator: "" } : { separator: separators[0] }),
-							items
-						}
-					]
+				const between = (k: number): string => separators[Math.min(k - 1, separators.length - 1)] ?? ""
+
+				if (isChar(open) && isChar(close)) {
+					const separator = between(1)
+					const split: OmmlNode[][] = []
+
+					// A separator unlike the first is part of its item, as in a fenced row.
+					for (const [k, content] of items.entries()) {
+						const item = k === 0 || between(k) === separator ? undefined : split.at(-1)
+
+						if (item === undefined) split.push([...content])
+						else item.push(...this.run(between(k), variant, "mo"), ...content)
+					}
+
+					return [{ kind: "delimiter", open, close, separator, items: split }]
+				}
 
 				// Fences of several characters have no delimiter form: written out as operators around the items.
 				const out: OmmlNode[] = [...this.run(open, variant, "mo")]
 
 				for (const [k, content] of items.entries()) {
-					if (k > 0)
-						for (const item of this.run(separators[Math.min(k - 1, separators.length - 1)] ?? "", variant, "mo")) out.push(item)
+					if (k > 0) for (const item of this.run(between(k), variant, "mo")) out.push(item)
 
 					for (const item of content) out.push(item)
 				}
@@ -394,22 +658,9 @@ class Reader {
 				return [{ kind: "script", pre: true, base: post, sub: script(parts[split + 1]) ?? [], sup: script(parts[split + 2]) ?? [] }]
 			}
 			case "mtable":
-				return [
-					{
-						kind: "matrix",
-						rows: this.children(node)
-							.filter(row => this.local(row) === "mtr" || this.local(row) === "mlabeledtr")
-							.map(row => {
-								const cells = this.children(row).filter(cell => this.local(cell) === "mtd")
-
-								return (this.local(row) === "mlabeledtr" ? cells.slice(1) : cells).map(cell =>
-									this.row(this.children(cell), variant, next)
-								)
-							})
-					}
-				]
+				return [this.table(node, variant, next)]
 			case "menclose":
-				return [{ kind: "borderBox", base: this.row(this.children(node), variant, next) }]
+				return [this.enclosed(node, this.row(this.children(node), variant, next))]
 			default:
 				// mphantom, maligngroup, malignmark, mglyph and what MathML 2 does not have: nothing drawn.
 				return []

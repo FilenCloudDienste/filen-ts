@@ -1,4 +1,5 @@
 import { escapeAttribute, escapeText } from "../xml/index"
+import { MATH_FRAME_BOX, MathFrame, type MathColumnAlign } from "./tree"
 
 // Office Math (ECMA-376 Part 1 §22.1) as plain data, and its XML: what the LaTeX reader builds and an equation
 // the editor makes is written as. Elements carry the m: prefix the story root declares; nothing is written
@@ -54,8 +55,12 @@ export type OmmlNode =
 			readonly separator?: string
 			readonly items: readonly OmmlContent[]
 	  }
-	// m:m, rows of cells.
-	| { readonly kind: "matrix"; readonly rows: readonly (readonly OmmlContent[])[] }
+	// m:m, rows of cells; `columns` the alignment of each column where one is not centred.
+	| {
+			readonly kind: "matrix"
+			readonly rows: readonly (readonly OmmlContent[])[]
+			readonly columns?: readonly MathColumnAlign[]
+	  }
 	// m:eqArr (LaTeX's cases inside a delimiter).
 	| { readonly kind: "eqArray"; readonly rows: readonly OmmlContent[] }
 	// m:acc.
@@ -66,8 +71,8 @@ export type OmmlNode =
 	| { readonly kind: "groupChar"; readonly character: string; readonly position: "top" | "bot"; readonly base: OmmlContent }
 	// m:func.
 	| { readonly kind: "function"; readonly name: OmmlContent; readonly base: OmmlContent }
-	// m:borderBox, a box all round (Word's \rect).
-	| { readonly kind: "borderBox"; readonly base: OmmlContent }
+	// m:borderBox; `frame` its MathFrame bits, a box all round (Word's \rect) without.
+	| { readonly kind: "borderBox"; readonly base: OmmlContent; readonly frame?: number }
 	// m:limLow or m:limUpp.
 	| { readonly kind: "limit"; readonly position: "lower" | "upper"; readonly base: OmmlContent; readonly limit: OmmlContent }
 	// At the top of a display equation: the next equation of its m:oMathPara (a line of its own). Nowhere else.
@@ -86,6 +91,23 @@ export const MAX_OMML_NESTING = 32
 export const MAX_OMML_DEPTH = 200
 
 export const OMML_NAMESPACE = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+// Columns readers take from one m:mc (core/math/omml.ts).
+const MAX_COLUMN_COUNT = 64
+
+// m:borderBoxPr's children in their order: a side the frame leaves out is hidden, then its strikes.
+const BORDER_HIDES = [
+	[MathFrame.TOP, "hideTop"],
+	[MathFrame.BOTTOM, "hideBot"],
+	[MathFrame.LEFT, "hideLeft"],
+	[MathFrame.RIGHT, "hideRight"]
+] as const
+const BORDER_STRIKES = [
+	[MathFrame.STRIKE_HORIZONTAL, "strikeH"],
+	[MathFrame.STRIKE_VERTICAL, "strikeV"],
+	[MathFrame.STRIKE_UP, "strikeBLTR"],
+	[MathFrame.STRIKE_DOWN, "strikeTLBR"]
+] as const
 
 class Writer {
 	out = ""
@@ -219,7 +241,22 @@ class Writer {
 			case "matrix": {
 				const columns = Math.max(1, ...node.rows.map(cells => cells.length))
 
-				this.out += `<m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val="${String(columns)}"/><m:mcJc m:val="center"/></m:mcPr></m:mc></m:mcs></m:mPr>`
+				this.out += "<m:m><m:mPr><m:mcs>"
+
+				if (node.columns === undefined) this.matrixColumns(columns, "center")
+				else {
+					for (let from = 0; from < columns;) {
+						const align = node.columns[from] ?? "center"
+						let to = from + 1
+
+						while (to < columns && to - from < MAX_COLUMN_COUNT && (node.columns[to] ?? "center") === align) to++
+
+						this.matrixColumns(to - from, align)
+						from = to
+					}
+				}
+
+				this.out += "</m:mcs></m:mPr>"
 
 				for (const cells of node.rows.length === 0 ? [[]] : node.rows) {
 					this.out += "<m:mr>"
@@ -265,6 +302,12 @@ class Writer {
 				return
 			case "borderBox":
 				this.out += "<m:borderBox>"
+				this.properties("borderBoxPr", () => {
+					const frame = node.frame ?? MATH_FRAME_BOX
+
+					for (const [bit, hide] of BORDER_HIDES) if ((frame & bit) === 0) this.empty(hide, "1")
+					for (const [bit, strike] of BORDER_STRIKES) if ((frame & bit) !== 0) this.empty(strike, "1")
+				})
 				this.argument("e", node.base)
 				this.out += "</m:borderBox>"
 				return
@@ -284,6 +327,10 @@ class Writer {
 				return
 			}
 		}
+	}
+
+	private matrixColumns(count: number, align: MathColumnAlign): void {
+		this.out += `<m:mc><m:mcPr><m:count m:val="${String(count)}"/><m:mcJc m:val="${align}"/></m:mcPr></m:mc>`
 	}
 
 	script(node: Extract<OmmlNode, { kind: "script" }>): void {

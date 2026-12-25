@@ -188,4 +188,15 @@ describe("MathML content", () => {
 
 		expect(`<m:oMathPara>${writeOmml(read.content, { display: false })}</m:oMathPara>`).toBe(mathmlFormula(document)?.omml)
 	})
+	it("keeps the spaces around its text", () => {
+		const read = mathmlContent(
+			parseXml(
+				encoder.encode(
+					'<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mi>x</mi><mtext>\u00a0if\u00a0</mtext><mi>y</mi></mrow></math>'
+				)
+			)
+		)
+
+		expect(read?.content[1]).toEqual({ kind: "run", text: " if ", normal: true })
+	})
 })

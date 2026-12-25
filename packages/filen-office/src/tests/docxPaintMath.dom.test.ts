@@ -144,6 +144,41 @@ describe("paintMath", () => {
 		expect(styleOf(rows[2])).toEqual({})
 	})
 
+	it("aligns table cells by style too, for engines that ignore columnalign", () => {
+		const math = paintMath(
+			{
+				tag: "math",
+				children: [
+					{
+						tag: "mtable",
+						children: [
+							{
+								tag: "mtr",
+								children: [
+									{ tag: "mtd", attributes: { columnalign: "right" }, children: [{ tag: "mi", children: ["a"] }] },
+									{ tag: "mtd", attributes: { columnalign: "left" }, children: [{ tag: "mi", children: ["b"] }] },
+									{ tag: "mtd", attributes: { columnalign: "center" }, children: [{ tag: "mi", children: ["c"] }] },
+									{ tag: "mtd", children: [{ tag: "mi", children: ["d"] }] }
+								]
+							}
+						]
+					}
+				]
+			},
+			document
+		)
+		const cells = Array.from(math.querySelectorAll("mtd"))
+
+		expect(cells.map(cell => cell.getAttribute("columnalign"))).toEqual(["right", "left", "center", null])
+		// Centred cells keep the engine's own style: a plain text-align: center moves the cell's block to the left in Chromium.
+		expect(cells.map(cell => styleOf(cell))).toEqual([
+			{ textAlign: "right", justifyItems: "end" },
+			{ textAlign: "left", justifyItems: "start" },
+			{},
+			{}
+		])
+	})
+
 	it("aligns table cells by text-align too", () => {
 		const cell = (columnalign?: "left" | "right"): MathElement => ({
 			tag: "mtd",

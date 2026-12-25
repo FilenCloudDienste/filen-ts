@@ -172,6 +172,18 @@ describe("DOCX → ODT Office Math", () => {
 		expect(lossy.find(feature => feature.kind === "math")).toBeUndefined()
 	})
 
+	it("keeps a struck term struck, not boxed, when read back", async () => {
+		const struck =
+			'<m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/><m:hideBot m:val="1"/><m:hideLeft m:val="1"/><m:hideRight m:val="1"/>' +
+			`<m:strikeTLBR m:val="1"/></m:borderBoxPr><m:e>${run("x")}</m:e></m:borderBox>`
+		const { files, translation } = await converted(`<w:p><m:oMath>${struck}</m:oMath></w:p>`)
+
+		expect(formula(files, "Object 1")).toContain('<menclose notation="downdiagonalstrike">')
+		expect(decodeUtf8(translation.parts.get("word/document.xml") as Uint8Array)).toContain(
+			struck.slice(0, struck.indexOf("</m:borderBoxPr>"))
+		)
+	})
+
 	it("draws the replacement in the runs' colours, and all of what a phantom leaves outside its box", async () => {
 		const colored = '<w:rPr><w:color w:val="ff0000"/></w:rPr>'
 		const { files } = await converted(

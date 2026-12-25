@@ -3,6 +3,8 @@ export { MathRevision, ommlToMathTree, ommlToMathTreeChecked, type LimitLocation
 export { TokenKind, tokenize, type Token, type TokenizeOptions } from "./tokens"
 export {
 	MATH_FRAME_ALL,
+	MATH_FRAME_BOX,
+	MATH_FRAME_NOTATIONS,
 	MATH_TAGS,
 	MAX_MATH_DEPTH,
 	MathFrame,

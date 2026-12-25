@@ -90,11 +90,15 @@ function applyFrame(element: MathMLElement, frame: number): void {
 	style.padding = "0.15em"
 }
 
-// The columnalign attribute is not in MathML Core: engines that leave it out (Chromium) align a cell by its CSS.
+// Chromium ignores columnalign and places a cell's math as a block: by justify-items once text-align replaces its own
+// centring. A centred cell therefore keeps the engine's style.
 function applyColumnAlign(element: MathMLElement, align: MathColumnAlign): void {
 	const style: CSSStyleDeclaration | undefined = element.style
 
-	if (style !== undefined) style.textAlign = align
+	if (align === "center" || style === undefined) return
+
+	style.textAlign = align
+	style.justifyItems = align === "left" ? "start" : "end"
 }
 
 function applyAttributes(element: MathMLElement, attributes: MathAttributes): void {

@@ -179,6 +179,38 @@ describe("math layout: border box", () => {
 	})
 })
 
+describe("math layout: tables", () => {
+	it("aligns the cells of a column as the column states", () => {
+		const table = layout(
+			'<m:m><m:mPr><m:mcs><m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="left"/></m:mcPr></m:mc>' +
+				'<m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="right"/></m:mcPr></m:mc><m:mc><m:mcPr><m:count m:val="1"/><m:mcJc m:val="center"/></m:mcPr></m:mc></m:mcs></m:mPr>' +
+				`<m:mr>${`<m:e>${r("a")}</m:e>`.repeat(3)}</m:mr><m:mr>${`<m:e>${r("bbbbb")}</m:e>`.repeat(3)}</m:mr></m:m>`
+		)
+		const extents = (glyph: string): (readonly [number, number])[] => {
+			const columns: [number, number][] = []
+
+			for (const item of texts(table.items)) {
+				if (item.kind !== "text" || !item.text.startsWith(glyph)) continue
+
+				const last = columns[columns.length - 1]
+
+				// Letters of one cell follow each other without a gap.
+				if (last !== undefined && Math.abs(last[1] - item.x) < 0.001) last[1] = item.x + item.width
+				else columns.push([item.x, item.x + item.width])
+			}
+
+			return columns
+		}
+		const [narrow, wide] = [extents("a"), extents("b")]
+
+		expect(narrow).toHaveLength(3)
+		expect(wide).toHaveLength(3)
+		expect(narrow[0]?.[0]).toBeCloseTo(wide[0]?.[0] ?? Number.NaN)
+		expect(narrow[1]?.[1]).toBeCloseTo(wide[1]?.[1] ?? Number.NaN)
+		expect((narrow[2]?.[0] ?? 0) + (narrow[2]?.[1] ?? 0)).toBeCloseTo((wide[2]?.[0] ?? 0) + (wide[2]?.[1] ?? 0))
+	})
+})
+
 describe("math layout: colours", () => {
 	const red = (value: string): string => `<m:r><w:rPr><w:color w:val="ff0000"/></w:rPr><m:t>${value}</m:t></m:r>`
 

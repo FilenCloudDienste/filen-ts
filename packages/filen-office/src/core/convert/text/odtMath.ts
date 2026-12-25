@@ -1,5 +1,5 @@
 import { mathInk, mathLayout } from "../../docx/layout/math"
-import { MathFrame, isTokenTag, type MathAttributes, type MathElement } from "../../math/index"
+import { MATH_FRAME_NOTATIONS, isTokenTag, type MathAttributes, type MathElement } from "../../math/index"
 import { escapeAttribute, escapeText } from "../../xml/index"
 
 // Office Math as an ODF formula object (ODF 1.3 Part 3 §16: a MathML 2.0 document of its own, "Object N/content.xml",
@@ -15,18 +15,6 @@ const EMU_PER_POINT = 12_700
 const AVERAGE_ADVANCE = 0.55
 // Word's body text size, for an equation whose runs state none.
 const DEFAULT_SIZE = 11
-
-// menclose notations (MathML 2 §3.3.9) by m:borderBox flag.
-const NOTATIONS: readonly (readonly [number, string])[] = [
-	[MathFrame.TOP, "top"],
-	[MathFrame.BOTTOM, "bottom"],
-	[MathFrame.LEFT, "left"],
-	[MathFrame.RIGHT, "right"],
-	[MathFrame.STRIKE_HORIZONTAL, "horizontalstrike"],
-	[MathFrame.STRIKE_VERTICAL, "verticalstrike"],
-	[MathFrame.STRIKE_UP, "updiagonalstrike"],
-	[MathFrame.STRIKE_DOWN, "downdiagonalstrike"]
-]
 
 function em(value: number): string {
 	return `${String(Math.round(value * 1000) / 1000)}em`
@@ -86,7 +74,7 @@ function elementMarkup(node: MathElement): string {
 
 	if (frame === 0) return markup
 
-	const notation = NOTATIONS.filter(([bit]) => (frame & bit) !== 0)
+	const notation = MATH_FRAME_NOTATIONS.filter(([bit]) => (frame & bit) !== 0)
 		.map(([, name]) => name)
 		.join(" ")
 

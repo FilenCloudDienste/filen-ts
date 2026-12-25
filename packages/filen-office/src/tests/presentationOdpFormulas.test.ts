@@ -1,16 +1,29 @@
 import { describe, expect, it } from "vitest"
 import { bytesSource } from "@filen/office/core/opc"
+import { MATH_FRAME_NOTATIONS } from "../core/math/index"
 import { mathmlFormula } from "../core/math/mathml"
 import { formulaMathml } from "../core/odp/write/emit/formula"
 import { freshOdp, type FreshOdp } from "../core/odp/write/fresh"
+import { flattenOdp, unflattenOdp } from "../core/odp/flat"
 import { openOdp } from "../core/odp/read/document"
 import { openPptx } from "../core/pptx/package"
+import { insertChartOp, sampleChartCells } from "../core/presentation/edit/commands/chart"
 import { insertEquationOp } from "../core/presentation/edit/commands/insert"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import { bodyEquation, equationCharacters, equationText, latexEquation, withEquation, type MathRun } from "../core/presentation/math"
+import {
+	bodyEquation,
+	equationCharacters,
+	equationText,
+	latexEquation,
+	ommlLatex,
+	ommlMathTree,
+	withEquation,
+	type MathRun
+} from "../core/presentation/math"
 import type { Deck, ShapeNode, SlideRef, TextBody } from "../core/presentation/model"
 import { zipParts } from "../core/templates/zip"
 import { encodeUtf8, parseXml } from "../core/xml/index"
+import { odpParts } from "../dom/presentation/engine/open/odp"
 import { review } from "../dom/presentation/engine/review"
 import { odpBytes, openOdpFixture, page, slideOf } from "./odpFixtures"
 import { driveSession } from "./odpWriteDrive"
@@ -79,6 +92,10 @@ function equation(latex: string, replacing?: MathRun): MathRun {
 
 function mathml(markup: string): string | undefined {
 	return mathmlFormula(parseXml(encodeUtf8(markup)))?.omml
+}
+
+function latexOf(omml: string): string {
+	return ommlLatex(omml).latex
 }
 
 async function savedContent(bytes: Uint8Array | undefined): Promise<{ readonly content: string; readonly parts: Map<string, Uint8Array> }> {
@@ -158,7 +175,19 @@ describe("MathML formulas as equations", () => {
 	})
 
 	it("writes an equation's MathML that reads back as the same equation", () => {
-		for (const latex of ["x=\\frac{1}{2}", "\\sum_{i=1}^{n} i^2", "\\sqrt[3]{a+b}", "\\left(a,b\\right)", "\\sin x", "\\hat{v}"]) {
+		for (const latex of [
+			"x=\\frac{1}{2}",
+			"\\sum_{i=1}^{n} i^2",
+			"\\sum_i\\sum_j a",
+			"\\sqrt[3]{a+b}",
+			"\\left(a,b\\right)",
+			"\\left.a\\right|",
+			"\\left\\{\\frac{a}{b}\\right.",
+			"\\begin{matrix}\\left(\\frac{a}{b}\\right)&c\\end{matrix}",
+			"\\sin x",
+			"\\hat{v}",
+			"x\\text{ if }y>0"
+		]) {
 			const run = equation(latex)
 			const written = formulaMathml(run) as string
 			const read = mathml(written) as string
@@ -167,6 +196,193 @@ describe("MathML formulas as equations", () => {
 			// Written again from what it reads as: the same object.
 			expect(formulaMathml({ ...run, omml: read })).toBe(written)
 		}
+	})
+
+	it("gives text its edge spaces back, its no-break spaces inside kept", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+
+		expect(read("<mi>x</mi><mtext>\u00a0\u00a0if\u00a0so\u00a0</mtext><mi>y</mi>")).toContain(
+			'<m:t xml:space="preserve">  if\u00a0so </m:t>'
+		)
+		// Spaces and line breaks of the markup are none of the text.
+		expect(read("<mtext>\n\t if \r\n so </mtext>")).toContain("<m:t>if so</m:t>")
+		expect(latexOf(mathml(formulaMathml(equation("x\\text{ if }y>0")) as string) as string)).toBe("x\\text{ if }y>0")
+	})
+
+	it("nests large operators that follow each other in one row", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+		const sum = (index: string): string => `<munder><mo>∑</mo><mi>${index}</mi></munder>`
+
+		expect(read(`${sum("i")}${sum("j")}<mi>a</mi><mo>+</mo><mi>b</mi>`)).toBe(
+			read(`${sum("i")}<mrow>${sum("j")}<mi>a</mi></mrow><mo>+</mo><mi>b</mi>`)
+		)
+		expect(latexOf(read(`${sum("i")}${sum("j")}${sum("k")}<mi>a</mi>`))).toBe("\\sum\\limits_i{\\sum\\limits_j{\\sum\\limits_k a}}")
+		expect(read("<mo>∫</mo><mo>∫</mo><mi>f</mi>").match(/<m:nary>/gu)).toHaveLength(2)
+		expect(read("<mo>∫</mo><mo>∫</mo>")).toMatch(/<m:nary>(?:(?!<\/m:nary>).)*<m:nary>.*<m:e\/><\/m:nary><\/m:e><\/m:nary>/u)
+		// The operand is a fenced pair or a function as a whole.
+		expect(read('<mo>∑</mo><mo form="prefix">(</mo><mi>a</mi><mo form="postfix">)</mo><mi>b</mi>')).toMatch(
+			/<m:nary>.*<m:e><m:d><m:e>.*<\/m:e><\/m:d><\/m:e><\/m:nary><m:r><m:t>b<\/m:t><\/m:r>/u
+		)
+		expect(read("<mo>∑</mo><mi>sin</mi><mo>\u2061</mo><mi>x</mi>")).toMatch(/<m:nary>.*<m:e><m:func>.*<\/m:func><\/m:e><\/m:nary>/u)
+		// So is the argument of a function, itself with operators and functions.
+		const argument = `<mi>ln</mi><mo>\u2061</mo>${sum("i")}<mi>a</mi><mo>+</mo><mi>b</mi>`
+
+		expect(latexOf(read(argument))).toBe("\\ln{\\sum\\limits_i a}+b")
+		expect(latexOf(read(`${sum("j")}${argument}`))).toBe("\\sum\\limits_j{\\ln{\\sum\\limits_i a}}+b")
+		expect(latexOf(read("<mi>ln</mi><mo>\u2061</mo><mi>sin</mi><mo>\u2061</mo><mi>x</mi>"))).toBe("\\ln{\\sin x}")
+	})
+
+	it("reads rows of more operators or fences than an equation nests", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+		const operators = read(`${"<mo>∫</mo>".repeat(5000)}<mi>f</mi>`)
+		const functions = read(`${"<mi>ln</mi><mo>\u2061</mo><mo>∫</mo>".repeat(5000)}<mi>f</mi>`)
+		const fences = read(`${'<mo form="prefix">(</mo>'.repeat(5000)}<mi>f</mi>${'<mo form="postfix">)</mo>'.repeat(5000)}`)
+
+		expect(operators.match(/∫/gu)).toHaveLength(5000)
+		expect(operators).toContain("<m:t>f</m:t>")
+		expect(functions.match(/∫/gu)).toHaveLength(5000)
+		expect(functions).toContain("<m:t>f</m:t>")
+		expect(fences).toContain("<m:t>f</m:t>")
+		expect(fences.match(/<m:t>\(<\/m:t>/gu)?.length ?? 0).toBeGreaterThan(4900)
+	})
+
+	it("pairs fences by depth, one delimiter each", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+		const open = '<mo fence="true" form="prefix">(</mo>'
+		const close = '<mo fence="true" form="postfix">)</mo>'
+		const comma = '<mo separator="true">,</mo>'
+		const half = "<mfrac><mn>1</mn><mn>2</mn></mfrac>"
+
+		expect(read(`${open}<mi>x</mi>${close}${open}${half}${close}`)).toBe(
+			read(`<mrow>${open}<mi>x</mi>${close}</mrow><mrow>${open}${half}${close}</mrow>`)
+		)
+		// A separator splits its own pair only.
+		expect(read(`${open}<mi>f</mi>${open}<mi>a</mi>${comma}<mi>b</mi>${close}${comma}<mi>c</mi>${close}`)).toBe(
+			read(`${open}<mrow><mi>f</mi><mrow>${open}<mi>a</mi>${comma}<mi>b</mi>${close}</mrow></mrow>${comma}<mi>c</mi>${close}`)
+		)
+		// A sign in front is no fence.
+		expect(read(`${open}<mo form="prefix">−</mo><mi>x</mi>${close}`).match(/<m:d>/gu)).toHaveLength(1)
+		// Pairs that do not stretch are characters of their row.
+		expect(
+			read('<mi>f</mi><mo form="prefix" stretchy="false">(</mo><mi>x</mi><mo form="postfix" stretchy="false">)</mo>')
+		).not.toContain("<m:d>")
+		expect(read('<mo fence="true">|</mo><mi>a</mi><mo fence="true">|</mo>')).toContain(
+			'<m:d><m:dPr><m:begChr m:val="|"/><m:endChr m:val="|"/></m:dPr>'
+		)
+	})
+
+	it("keeps every separator of a fenced row, splitting it at those like the first", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}">${inner}</math>`) ?? ""
+		const separator = (character: string): string => `<mo separator="true">${character}</mo>`
+		const inner = `<mi>x</mi>${separator(";")}<mi>a</mi>${separator(",")}<mi>b</mi>${separator(";")}<mi>c</mi>`
+		const pair = `<mo form="prefix">(</mo>${inner}<mo form="postfix">)</mo>`
+
+		expect(latexOf(read(`<mi>f</mi>${pair}`))).toBe("f\\left(x;a,b;c\\right)")
+		expect(latexOf(read(`<mrow>${pair}</mrow>`))).toBe("\\left(x;a,b;c\\right)")
+		expect(latexOf(read(`<mo form="prefix">{</mo>${inner}`))).toBe("\\left\\{x;a,b;c\\right.")
+		// A list of separators, its last one repeating.
+		expect(latexOf(read('<mfenced separators="; , ;"><mi>x</mi><mi>a</mi><mi>b</mi><mi>c</mi></mfenced>'))).toBe(
+			"\\left(x;a,b;c\\right)"
+		)
+		expect(latexOf(read('<mfenced separators=";,"><mi>x</mi><mi>a</mi><mi>b</mi><mi>c</mi></mfenced>'))).toBe("\\left(x;a,b,c\\right)")
+		expect(read(`<mfenced>${"<mi>x</mi>".repeat(3)}</mfenced>`).match(/<m:e>/gu)).toHaveLength(3)
+	})
+
+	it("reads a fence on one side as a delimiter without the other", () => {
+		const read = (inner: string): string => mathml(`<math xmlns="${MATHML}"><mrow>${inner}</mrow></math>`) ?? ""
+		const run = equation("f=\\begin{cases}1&x \\\\ 0&y\\end{cases}")
+		const cases = mathml(formulaMathml(run) as string) as string
+
+		expect(cases).toMatch(/<m:d><m:dPr><m:begChr m:val="\{"\/><m:endChr m:val=""\/><\/m:dPr><m:e><m:m>.*<\/m:m><\/m:e><\/m:d>/u)
+		expect(equationText(cases)).toBe(run.text)
+
+		// Without a fence attribute, as the operator dictionary has it.
+		expect(read('<mo stretchy="true" form="prefix">{</mo><mfrac><mi>a</mi><mi>b</mi></mfrac>')).toContain('<m:begChr m:val="{"/>')
+
+		// The side without a fence as an empty operator that states only its form.
+		const fences = (inner: string): string[] =>
+			[...read(inner).matchAll(/<m:(?:beg|end)Chr m:val="([^"]*)"\/>/gu)].map(match => match[1] ?? "")
+		const quotient = "<mi>a</mi><mo>/</mo><mi>b</mi>"
+
+		expect(fences(`<mo stretchy="true" form="prefix">{</mo>${quotient}<mo stretchy="true" form="postfix"></mo>`)).toEqual(["{", ""])
+		expect(fences(`<mo form="prefix"/>${quotient}<mo form="postfix">|</mo>`)).toEqual(["", "|"])
+		expect(fences(`<mi>f</mi><mo>=</mo><mo form="prefix">{</mo>${quotient}<mo form="postfix"/>`)).toEqual(["{", ""])
+		// An operator that is no fence's partner.
+		expect(fences(`<mo form="prefix">{</mo>${quotient}`)).toEqual(["{", ""])
+		expect(fences('<mi>a</mi><mo>→</mo><mi>b</mi><mo form="postfix">|</mo>')).toEqual(["", "|"])
+
+		for (const inner of [
+			`<mo form="prefix"/>${quotient}`,
+			'<mo form="prefix" stretchy="false">[</mo><mn>0</mn>',
+			'<mo form="prefix">−</mo><mi>x</mi>',
+			"<mo>(</mo><mi>x</mi>",
+			// The other fence is there, its form not stated.
+			'<mo fence="true" form="prefix">(</mo><mi>x</mi><mo fence="true">)</mo><mi>y</mi>',
+			// The other fence is the base of a script.
+			'<mo fence="true" form="prefix">(</mo><mi>x</mi><msup><mo fence="true" form="postfix">)</mo><mn>2</mn></msup><mo>+</mo><mi>y</mi>',
+			'<msub><mo fence="true" form="prefix">|</mo><mi>i</mi></msub><mi>x</mi><mo fence="true" form="postfix">|</mo>',
+			'<mo fence="true" form="prefix">{{</mo><mi>x</mi>',
+			'<mo fence="true" form="prefix">{</mo><mi>x</mi><mo separator="true">;;</mo><mi>y</mi>'
+		])
+			expect(read(inner)).not.toContain("<m:d>")
+	})
+
+	it("keeps the alignment of a table's columns", () => {
+		const read = (table: string): string => mathml(`<math xmlns="${MATHML}">${table}</math>`) ?? ""
+		const columns = (table: string): string[] =>
+			[...read(table).matchAll(/<m:count m:val="(\d+)"\/><m:mcJc m:val="(\w+)"\/>/gu)].map(
+				match => `${match[1] ?? ""} ${match[2] ?? ""}`
+			)
+		const row = (...cells: string[]): string => `<mtr>${cells.map(cell => `<mtd${cell}><mi>a</mi></mtd>`).join("")}</mtr>`
+		const left = ' columnalign="left"'
+		const right = ' columnalign="right"'
+
+		expect(columns(`<mtable>${row("", "")}</mtable>`)).toEqual(["2 center"])
+		expect(columns(`<mtable>${row(right, left, left)}</mtable>`)).toEqual(["1 right", "2 left"])
+		// The first cell of the column that states one; a row's and a table's list, the last value repeating.
+		expect(columns(`<mtable>${row("", "")}${row("", left)}${row("", right)}</mtable>`)).toEqual(["1 center", "1 left"])
+		expect(columns(`<mtable columnalign="left"><mtr columnalign="right center"><mtd/><mtd/><mtd${left}/></mtr></mtable>`)).toEqual([
+			"1 right",
+			"1 center",
+			"1 left"
+		])
+		expect(columns(`<mtable columnalign=" right  left ">${row("", "", "")}</mtable>`)).toEqual(["1 right", "2 left"])
+		expect(columns(`<mtable columnalign="decimalpoint">${row("")}</mtable>`)).toEqual(["1 center"])
+		// A label is no column.
+		expect(columns('<mtable columnalign="right left"><mlabeledtr><mtd><mn>1</mn></mtd><mtd/><mtd/></mlabeledtr></mtable>')).toEqual([
+			"1 right",
+			"1 left"
+		])
+		// A count goes to 64.
+		expect(columns(`<mtable columnalign="left">${row(...Array.from({ length: 70 }, () => ""))}</mtable>`)).toEqual([
+			"64 left",
+			"6 left"
+		])
+
+		const cases = formulaMathml(equation("\\begin{cases}1&x \\\\ 0&yy\\end{cases}")) as string
+
+		expect(formulaMathml({ ...equation("x"), omml: mathml(cases) as string })).toBe(cases)
+	})
+
+	it("reads an enclosure's lines and strikes", () => {
+		const read = (notation: string): string => mathml(`<math xmlns="${MATHML}"><menclose${notation}><mi>x</mi></menclose></math>`) ?? ""
+		const box = "<m:borderBox><m:e><m:r><m:t>x</m:t></m:r></m:e></m:borderBox>"
+		const frame = (notation: string): number | undefined => {
+			const enclosed = ommlMathTree(read(` notation="${notation}"`))?.children[0]
+
+			return typeof enclosed === "object" ? enclosed.attributes?.frame : undefined
+		}
+
+		for (const [bit, notation] of MATH_FRAME_NOTATIONS) expect(frame(notation)).toBe(bit)
+
+		expect(frame("box updiagonalstrike")).toBe(15 | 64)
+		expect(frame(" left\n downdiagonalstrike ")).toBe(4 | 128)
+		expect(read(' notation="left horizontalstrike"')).toContain(
+			'<m:borderBoxPr><m:hideTop m:val="1"/><m:hideBot m:val="1"/><m:hideRight m:val="1"/><m:strikeH m:val="1"/></m:borderBoxPr>'
+		)
+
+		for (const notation of ["", ' notation=""', ' notation="box"', ' notation="longdiv"', ' notation="top right bottom left"'])
+			expect(read(notation)).toContain(box)
 	})
 
 	it("reads lines split at alignment points back as the same characters, set out as a matrix's cells", () => {
@@ -328,6 +544,166 @@ describe("odp formula objects", () => {
 		expect(equationOf(formulaShape((await slideOf(reopened, 0)).shapes)).text).toBe("√(2)")
 	})
 
+	it("saves an equation with spaces around its text", async () => {
+		const d = await driveSession(deckBytes(""), "odp")
+		const slide = d.session.deck.slides[0] as SlideRef
+		const run = equation("x\\text{ if }y>0")
+
+		expect(await d.command(insertEquationOp(d.session.deck, slide, 0, run))).toMatchObject({ ok: true })
+
+		const saved = await d.save()
+
+		expect(saved.result.kind).toBe("written")
+
+		const reopened = await openOdp(bytesSource(saved.bytes as Uint8Array))
+
+		if (reopened.kind !== "opened") throw new Error(reopened.reason)
+
+		const read = equationOf(formulaShape((await slideOf(reopened, 0)).shapes))
+
+		expect(read.text).toBe(run.text)
+		expect(latexOf(read.omml)).toBe("x\\text{ if }y>0")
+	})
+
+	it("saves on and on after a save moved, deleted or put back what stands around an equation, packaged and flat", async () => {
+		const box = (name: string, y: number): string =>
+			`<draw:frame draw:name="${name}" svg:x="2cm" svg:y="${String(y)}cm" svg:width="6cm" svg:height="2cm"><draw:text-box><text:p>${name}</text:p></draw:text-box></draw:frame>`
+		const sized = FORMULA.replace("<mrow><mi>x", '<mstyle mathsize="20pt"><mrow><mi>x').replace(
+			"</mrow><annotation",
+			"</mrow></mstyle><annotation"
+		)
+		const formula = FRAME.replace(/<draw:image[^>]*\/>/u, "")
+		const packaged = odpBytes({
+			body: page(`${box("A", 0)}${formula}${box("B", 6)}`),
+			extra: [{ name: "Object 1/content.xml", data: encodeUtf8(sized), mediaType: "text/xml" }],
+			manifestEntries: `<manifest:file-entry manifest:full-path="Object 1/" manifest:media-type="${FORMULA_TYPE}"/>`
+		})
+
+		for (const flat of [false, true]) {
+			const start = async () => {
+				const d = await driveSession(flat ? await flattenOdp(packaged) : packaged)
+				const slide = d.session.deck.slides[0] as SlideRef
+				const shapes = async (): Promise<readonly ShapeNode[]> => (await odpParts(d.session.deck)?.slide(slide))?.shapes ?? []
+				const ids = new Map((await shapes()).map(shape => [shape.name, shape.id]))
+				const id = (name: string): number => ids.get(name) ?? 0
+				const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+				// The names of the saved file's shapes, the equation read as one.
+				const save = async (): Promise<readonly string[]> => {
+					const { result, bytes } = await d.save()
+
+					expect(result).toMatchObject({ kind: "written" })
+
+					const opened = await openOdp(bytesSource(flat ? await unflattenOdp(bytes as Uint8Array) : (bytes as Uint8Array)))
+
+					if (opened.kind !== "opened") throw new Error(opened.reason)
+
+					const saved = (await slideOf(opened, 0)).shapes
+
+					for (const shape of saved) if (shape.name === "Formula") expect(equationOf(shape).text).toBe("x=(1)/(2)+√(y)")
+
+					return saved.filter(shape => shape.hidden !== true).map(shape => shape.name)
+				}
+
+				return { d, slide, id, run, save }
+			}
+
+			const deleted = await start()
+
+			await deleted.run({ family: "shape", kind: "delete", slide: deleted.slide, shapes: [deleted.id("A")] })
+			expect(await deleted.save()).toEqual(["Formula", "B"])
+			await deleted.run({ family: "shape", kind: "setHidden", slide: deleted.slide, shapes: [deleted.id("B")], hidden: true })
+			expect(await deleted.save()).toEqual(["Formula"])
+			await deleted.d.undo()
+			await deleted.d.undo()
+			expect(await deleted.save()).toEqual(["A", "Formula", "B"])
+
+			const moved = await start()
+
+			await moved.run({ family: "shape", kind: "zOrder", slide: moved.slide, shapes: [moved.id("Formula")], to: "front" })
+			expect(await moved.save()).toEqual(["A", "B", "Formula"])
+			await moved.run({ family: "shape", kind: "setHidden", slide: moved.slide, shapes: [moved.id("A")], hidden: true })
+			expect(await moved.save()).toEqual(["B", "Formula"])
+
+			for (const shared of [false, true]) {
+				const back = await start()
+
+				// A copy of the page names the same object: it stays in the package.
+				if (shared) await back.run({ family: "slide", kind: "duplicate", slide: back.slide })
+
+				await back.run({ family: "shape", kind: "delete", slide: back.slide, shapes: [back.id("Formula")] })
+				expect(await back.save()).toEqual(["A", "B"])
+				await back.d.undo()
+				expect(await back.save()).toEqual(["A", "Formula", "B"])
+				await back.run({ family: "shape", kind: "setHidden", slide: back.slide, shapes: [back.id("A")], hidden: true })
+				expect(await back.save()).toEqual(["Formula", "B"])
+			}
+
+			const whole = await start()
+
+			await whole.run({ family: "slide", kind: "duplicate", slide: whole.slide })
+			await whole.save()
+			await whole.run({ family: "slide", kind: "delete", slides: [whole.slide] })
+			await whole.save()
+			await whole.d.undo()
+			expect(await whole.save()).toEqual(["A", "Formula", "B"])
+
+			// An equation of the session's own, behind a chart.
+			const own = await start()
+			const cells = sampleChartCells({ categories: ["A", "B"], series: ["North"] })
+
+			await own.run(insertChartOp(own.d.session.deck, own.slide, 0, "column", cells))
+			await own.run(insertEquationOp(own.d.session.deck, own.slide, 0, equation("\\sqrt{2}")))
+
+			const added = own.d.session.deck.nodes.get(own.slide)?.shapes.at(-1)?.id ?? 0
+
+			await own.run({ family: "shape", kind: "zOrder", slide: own.slide, shapes: [added], to: "back" })
+			expect(await own.save()).toHaveLength(5)
+			await own.run({ family: "shape", kind: "setHidden", slide: own.slide, shapes: [own.id("A")], hidden: true })
+			expect(await own.save()).toHaveLength(4)
+		}
+	})
+
+	it("saves an equation flipped, alone or with its group, as a formula that holds the turn", async () => {
+		for (const grouped of [false, true])
+			for (const flip of ["flipH", "flipV"] as const) {
+				const d = await driveSession(
+					odpBytes({
+						body: page(
+							'<draw:rect draw:name="R" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"/>' +
+								'<draw:rect draw:name="S" svg:x="1cm" svg:y="4cm" svg:width="4cm" svg:height="2cm"/>'
+						)
+					})
+				)
+				const slide = d.session.deck.slides[0] as SlideRef
+				const run = async (op: DeckOp): Promise<void> => expect(await d.command(op)).toMatchObject({ ok: true })
+				const top = (): ShapeNode => d.session.deck.nodes.get(slide)?.shapes.at(-1) as ShapeNode
+
+				await odpParts(d.session.deck)?.slide(slide)
+				await run(insertEquationOp(d.session.deck, slide, 0, equation("\\sqrt{2}")))
+				if (grouped) await run({ family: "shape", kind: "group", slide, shapes: [shapeAt(d.session.deck, slide, 1), top().id] })
+
+				const xfrm = top().xfrm as NonNullable<ShapeNode["xfrm"]>
+
+				await run({ family: "shape", kind: "setXfrm", target: { slide, id: top().id }, xfrm: { ...xfrm, [flip]: true } })
+
+				const { result, bytes } = await d.save()
+
+				expect(result).toMatchObject({ kind: "written" })
+
+				const opened = await openOdp(bytesSource(bytes as Uint8Array))
+
+				if (opened.kind !== "opened") throw new Error(opened.reason)
+
+				const last = (await slideOf(opened, 0)).shapes.at(-1) as ShapeNode
+				const saved = grouped ? (last.children?.at(-1) as ShapeNode) : last
+
+				expect(equationOf(saved).text).toBe("√(2)")
+				expect(saved.xfrm?.rot).toBe(flip === "flipV" ? 10_800_000 : 0)
+				await run({ family: "shape", kind: "setHidden", slide, shapes: [top().id], hidden: true })
+				expect((await d.save()).result).toMatchObject({ kind: "written" })
+			}
+	})
+
 	it("saves inserted equations of lines split at alignment points", async () => {
 		for (const latex of [
 			"|x|=\\begin{cases}x&x\\ge 0\\\\-x&x<0\\end{cases}",
@@ -338,6 +714,33 @@ describe("odp formula objects", () => {
 
 			expect(await d.command(op)).toMatchObject({ ok: true })
 			expect((await d.save()).result.kind).toBe("written")
+		}
+	})
+
+	it("saves inserted equations with accents and bars, each still shown over its base", async () => {
+		for (const [latex, characters] of [
+			["\\bar{x}+1", "x‾+1"],
+			["\\overline{xy}", "xy‾"],
+			["\\underline{x}", "x_"],
+			["\\hat{x}\\tilde{y}\\vec{z}", "x^y~z→"],
+			["\\dot{x}\\ddot{y}\\dddot{z}", "x˙y¨z\u20db"],
+			["\\check{x}\\breve{y}\\acute{z}\\grave{v}\\mathring{w}", "xˇy˘z´v`w˚"],
+			["\\overbrace{x}\\underbrace{y}", "x⏞y⏟"]
+		] as const) {
+			const d = await driveSession(deckBytes(""), "odp")
+			const op = insertEquationOp(d.session.deck, d.session.deck.slides[0] as SlideRef, 0, equation(latex))
+
+			expect(await d.command(op)).toMatchObject({ ok: true })
+
+			const saved = await d.save()
+
+			expect(saved.result.kind, latex).toBe("written")
+
+			const back = await driveSession(saved.bytes as Uint8Array, "odp")
+			const slide = back.session.deck.slides[0] as SlideRef
+
+			await review(back.context, slide)
+			expect(equationOf(formulaShape(back.session.deck.nodes.get(slide)?.shapes ?? [])).text).toBe(characters)
 		}
 	})
 
@@ -352,6 +755,16 @@ describe("odp formula objects", () => {
 		expect(fresh.report.approximated["run kept as its characters: an equation"]).toBeUndefined()
 	})
 
+	it("keeps the decorative mark of a converted equation text box", async () => {
+		const fresh = await convertedEquationBox("", DECORATIVE)
+		const content = new TextDecoder().decode(fresh.parts.find(part => part.name === "content.xml")?.bytes as Uint8Array)
+		const style = /<draw:frame[^>]*draw:name="TextBox 39"[^>]*draw:style-name="([^"]*)"[^>]*><draw:object/u.exec(content)?.[1]
+
+		expect(content).toMatch(
+			new RegExp(`<style:style[^>]* style:name="${style ?? "none"}"[^>]*><style:graphic-properties[^>]* loext:decorative="true"`, "u")
+		)
+	})
+
 	it("converts a flipped PowerPoint equation text box into its text, a formula frame holding no flip", async () => {
 		const fresh = await convertedEquationBox(' flipH="1"')
 		const content = new TextDecoder().decode(fresh.parts.find(part => part.name === "content.xml")?.bytes as Uint8Array)
@@ -363,14 +776,21 @@ describe("odp formula objects", () => {
 	})
 })
 
-// A PowerPoint text box holding the equation "x" alone (`xfrm` its a:xfrm attributes), converted to ODP.
-async function convertedEquationBox(xfrm: string): Promise<FreshOdp> {
+const shapeAt = (deck: Deck, slide: SlideRef, at: number): number => deck.nodes.get(slide)?.shapes[at]?.id ?? 0
+
+const DECORATIVE =
+	'<a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}"><adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2017/decorative" val="1"/></a:ext></a:extLst>'
+
+// A PowerPoint text box holding the equation "x" alone (`xfrm` its a:xfrm attributes, `inside` its p:cNvPr's content),
+// converted to ODP.
+async function convertedEquationBox(xfrm: string, inside = ""): Promise<FreshOdp> {
 	const MATH = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 	const A14 = "http://schemas.microsoft.com/office/drawing/2010/main"
 	const MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+	const cNvPr = `<p:cNvPr id="40" name="TextBox 39"${inside === "" ? "/>" : `>${inside}</p:cNvPr>`}`
 	const shape =
 		`<mc:AlternateContent xmlns:mc="${MC}"><mc:Choice xmlns:a14="${A14}" Requires="a14">` +
-		'<p:sp><p:nvSpPr><p:cNvPr id="40" name="TextBox 39"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>' +
+		`<p:sp><p:nvSpPr>${cNvPr}<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>` +
 		`<p:spPr><a:xfrm${xfrm}><a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="800000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>` +
 		`<p:txBody><a:bodyPr wrap="none"><a:spAutoFit/></a:bodyPr><a:lstStyle/><a:p><a14:m><m:oMathPara xmlns:m="${MATH}"><m:oMath>` +
 		'<m:r><a:rPr lang="en-US" sz="2400" i="1"/><m:t>x</m:t></m:r></m:oMath></m:oMathPara></a14:m></a:p></p:txBody></p:sp></mc:Choice>' +
