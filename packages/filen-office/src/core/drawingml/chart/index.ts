@@ -1,29 +1,32 @@
 import type { XmlDocument } from "../../xml/index"
-import type { DrawingList, TextParagraph } from "../displayList"
+import type { DrawingList, TextBodyProps, TextParagraph } from "../displayList"
 import type { PaintContext } from "../fill"
 import { D, EMU_PER_PX, drawingReader, type DrawingReader } from "../reader"
-import { plainParagraph, readTextBody, type TextDefaults } from "../text"
+import { plainParagraph, type TextDefaults } from "../text"
 import {
 	autoRotateLabels,
 	axisExtent,
+	axisSides,
 	axisState,
 	crossingPosition,
 	drawAxisLabels,
 	drawAxisLine,
 	drawGridlines,
+	labelParagraphs,
 	setSpan,
 	tickLabels,
 	type AxisState
 } from "./axes"
-import { chartDate1904, type ErrorBarData } from "./data"
+import { cachedText, chartDate1904 } from "./data"
 import { dateAxisLayout, dateSlots } from "./dateAxis"
 import { drawChartex } from "./chartex"
 import { drawDataTable, readDataTable, type DataTable } from "./dataTable"
-import { decodeXstring } from "../../xlsx/model/strings"
 import { chartStyleOf, showsAutomaticTitle } from "../../xlsx/charts/model"
 import { formatNumber } from "./format"
-import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, labelBody, type ChartText, type Rect } from "./builder"
+import { CHART_TEXT_EN, ChartBuilder, PX_PER_PT, estimateHeight, estimateWidth, type ChartText, type Rect } from "./builder"
+import { fitTitle, placedTitleX } from "./chartTitle"
 import { emitLabels, type PendingLabel } from "./labels"
+import { drawLegend, legendColumnOverflows, legendSize, type LegendEntry } from "./legend"
 import { readPlotArea, type Plot } from "./model"
 import { drawOfPie } from "./ofPie"
 import { barDepth, depthInset } from "./view3d"
@@ -40,12 +43,23 @@ import {
 	errorSpans,
 	plotCategories,
 	surfaceTruncated,
-	type Blanks,
 	type PlotFrame,
 	type SurfaceBand
 } from "./plots"
-import { computeScale, scaleTicks } from "./scale"
-import { appendMarker, pointFill, seriesName, seriesStyles, type MarkerStyle, type SeriesStyle } from "./series"
+import { computeScale, scaleBandEdges, scaleFraction, scaleTicks } from "./scale"
+import { pointFill, seriesName, seriesStyles, type SeriesStyle } from "./series"
+import {
+	emptyRange,
+	plotBlanks,
+	radarPoints,
+	rangeBlanks,
+	widenErrorBars,
+	widenRange,
+	widenSeries,
+	widenStacked,
+	type Blanks,
+	type ValueRange
+} from "./valueRange"
 
 // Legend entries of a per-point (varyColors) legend.
 const MAX_LEGEND_ENTRIES = 512
@@ -112,23 +126,35 @@ function manualLayout(reader: DrawingReader, owner: number): Manual | undefined 
 	}
 }
 
-interface LegendEntry {
-	readonly text: string
-	readonly fill: number
-	readonly stroke: number
-	readonly line: boolean
-	readonly marker: MarkerStyle | undefined
+// Whether a legend beside the plot lists a plot's series last to first, as Office does where the plot draws them from
+// the bottom up: stacks, and clustered horizontal bars.
+function drawnUpward(plot: Plot, category: AxisState | undefined): boolean {
+	const stacked = plot.grouping === "stacked" || plot.grouping === "percentStacked"
+
+	if (plot.kind === "area") return stacked
+	if (plot.kind !== "bar") return false
+
+	return plot.horizontal ? plot.grouping === "clustered" && category?.axis.reversed !== true : stacked
 }
 
+// The legend's entries without the `deleted` ones (c:legendEntry c:idx, counted in series order); `beside` the plot, in
+// the order their series are drawn.
 function legendEntries(
 	builder: ChartBuilder,
 	plots: readonly Plot[],
 	styles: ReadonlyMap<number, SeriesStyle>,
 	categories: ReadonlyMap<Plot, string[]>,
-	bands: ReadonlyMap<Plot, readonly SurfaceBand[]>
+	bands: ReadonlyMap<Plot, readonly SurfaceBand[]>,
+	deleted: ReadonlySet<number>,
+	beside: boolean,
+	plotAxes: ReadonlyMap<Plot, { category: AxisState | undefined }>
 ): LegendEntry[] {
 	const out: LegendEntry[] = []
+	let index = 0
 	let position = 0
+	const add = (entry: LegendEntry): void => {
+		if (!deleted.has(index++)) out.push(entry)
+	}
 
 	for (const plot of plots) {
 		const plotBands = bands.get(plot)
@@ -136,7 +162,7 @@ function legendEntries(
 		// A surface's legend names its value bands.
 		if (plotBands !== undefined) {
 			for (const band of plotBands)
-				out.push({ text: band.label, fill: band.fill, stroke: band.stroke, line: band.fill < 0, marker: undefined })
+				add({ text: band.label, fill: band.fill, stroke: band.stroke, line: band.fill < 0, marker: undefined })
 
 			position += plot.series.length
 
@@ -152,7 +178,7 @@ function legendEntries(
 
 			// One entry per point, up to what a legend can show.
 			for (let k = 0; k < Math.min(MAX_LEGEND_ENTRIES, Math.max(names.length, first.values.count)); k++) {
-				out.push({
+				add({
 					text: names[k] ?? String(k + 1),
 					fill: pointFill(builder, firstStyle, k),
 					stroke: firstStyle.stroke,
@@ -166,11 +192,13 @@ function legendEntries(
 			continue
 		}
 
+		const start = out.length
+
 		for (const series of plot.series) {
 			const style = styles.get(series.node)
 
 			if (style !== undefined) {
-				out.push({
+				add({
 					text: seriesName(series, position, builder.chartText),
 					fill: lineKind ? -1 : style.fill,
 					stroke: style.stroke,
@@ -181,14 +209,23 @@ function legendEntries(
 
 			position++
 		}
+
+		if (beside && drawnUpward(plot, plotAxes.get(plot)?.category)) out.push(...out.splice(start).reverse())
 	}
 
 	return out
 }
 
-interface LegendLayout {
-	readonly box: Rect
-	readonly side: string
+// How far (px) a horizontal value axis's label reaches left and right of its tick: turned, it ends or starts there.
+function labelReach(state: AxisState, label: string): [number, number] {
+	const width = estimateWidth(label, state.text.size)
+	const radians = (state.rotation * Math.PI) / 180
+	const thick = (Math.abs(Math.sin(radians)) * estimateHeight(state.text.size)) / 2
+	const along = Math.abs(Math.cos(radians)) * width
+
+	if (state.rotation === 0) return [width / 2, width / 2]
+
+	return state.rotation < 0 ? [along + thick, thick] : [thick, along + thick]
 }
 
 function titleParagraphs(
@@ -202,55 +239,12 @@ function titleParagraphs(
 	const rich = reader.child(tx, D.C, "rich")
 
 	if (rich >= 0) {
-		const body = readTextBody(reader, builder.theme, rich, defaults)
+		const text = labelParagraphs(builder, title, defaults, fallback)
 
-		return { paragraphs: body.paragraphs, rotation: builder.textRotation(rich) ?? 0 }
+		return { paragraphs: text.paragraphs, rotation: text.rotation ?? 0 }
 	}
 
-	const cached = reader.child(reader.child(reader.child(tx, D.C, "strRef"), D.C, "strCache"), D.C, "pt")
-	const text = cached >= 0 ? decodeXstring(reader.text(reader.child(cached, D.C, "v"))) : fallback
-
-	return { paragraphs: [plainParagraph(text, defaults)], rotation: 0 }
-}
-
-function paragraphsHeight(paragraphs: readonly TextParagraph[], fallbackSize: number): number {
-	let height = 0
-
-	for (const paragraph of paragraphs) {
-		let size = paragraph.runs.length === 0 ? paragraph.endSize : 0
-		let lines = 1
-
-		for (const run of paragraph.runs) {
-			size = Math.max(size, run.size)
-
-			if (run.lineBreak) lines++
-		}
-
-		height += estimateHeight(size || fallbackSize, lines)
-	}
-
-	return height
-}
-
-function paragraphsWidth(paragraphs: readonly TextParagraph[]): number {
-	let widest = 0
-
-	for (const paragraph of paragraphs) {
-		let line = 0
-
-		for (const run of paragraph.runs) {
-			if (run.lineBreak) {
-				widest = Math.max(widest, line)
-				line = 0
-			} else {
-				line += estimateWidth(run.text, run.size)
-			}
-		}
-
-		widest = Math.max(widest, line)
-	}
-
-	return widest
+	return { paragraphs: [plainParagraph(cachedText(reader, tx) ?? fallback, defaults)], rotation: 0 }
 }
 
 // Converts one chart part. `width`/`height` are the frame extent in EMU. `matrix` places the chart in a list that is
@@ -338,9 +332,18 @@ export function convertChart(
 	)
 
 	// Series styles, colours continuing across plots by c:idx.
-	let seriesTotal = 0
+	let seriesCount = 0
+	let highestIndex = 0
 
-	for (const plot of drawable) seriesTotal += plot.series.length
+	for (const plot of drawable) {
+		seriesCount += plot.series.length
+
+		for (const series of plot.series) highestIndex = Math.max(highestIndex, series.index)
+	}
+
+	// c:idx keeps its gaps after deleted series, so the shades run to the highest one (bounded, or a single huge
+	// index would darken every other series). A lone series keeps the middle shade.
+	const seriesTotal = seriesCount <= 1 ? seriesCount : Math.max(seriesCount, Math.min(255, highestIndex) + 1)
 
 	const styles = new Map<number, SeriesStyle>()
 
@@ -349,7 +352,7 @@ export function convertChart(
 	// Axes used by the plots, oriented by the plot that uses them.
 	const states = new Map<number, AxisState>()
 	const radial = new Set<number>()
-	const ranges = new Map<number, { min: number; max: number; percent: boolean }>()
+	const ranges = new Map<number, ValueRange>()
 	const plotAxes = new Map<Plot, { category: AxisState | undefined; value: AxisState | undefined }>()
 	// Axes a plot uses but does not draw (a surface's value axis: its bands show the values), and surfaces' series axes.
 	const unplotted = new Set<number>()
@@ -378,26 +381,12 @@ export function convertChart(
 
 		return existing
 	}
-	const widen = (id: number, value: number, percent: boolean): void => {
-		if (!Number.isFinite(value)) return
+	const rangeOf = (id: number): ValueRange => {
+		const range = ranges.get(id) ?? emptyRange()
 
-		const range = ranges.get(id) ?? { min: Infinity, max: -Infinity, percent: false }
-
-		range.min = Math.min(range.min, value)
-		range.max = Math.max(range.max, value)
-		range.percent ||= percent
 		ranges.set(id, range)
-	}
-	// Automatic axis bounds take in the error bars' ends, as Office scales them.
-	const widenErrorBars = (bars: ErrorBarData, data: ArrayLike<number> | null, count: number, id: number): void => {
-		const spans = errorSpans(bars, data, count)
 
-		for (let k = 0; k < count; k++) {
-			const v = data?.[k] ?? Number.NaN
-
-			widen(id, v + (spans[k * 2] ?? Number.NaN), false)
-			widen(id, v + (spans[k * 2 + 1] ?? Number.NaN), false)
-		}
+		return range
 	}
 	const categories = new Map<Plot, string[]>()
 
@@ -417,12 +406,12 @@ export function convertChart(
 			if (category === undefined || value === undefined) continue
 
 			const names = plotCategories(plot, date1904, category.axis.format)
+			const range = rangeOf(value.axis.id)
 			let count = names.length
 
 			for (const series of plot.series) {
 				count = Math.max(count, series.values.count)
-
-				for (let k = 0; k < series.values.count; k++) widen(value.axis.id, series.values.numbers?.[k] ?? Number.NaN, false)
+				widenSeries(range, series, plotBlanks(plot, blanks))
 			}
 
 			// Seen from above: categories across, series up the side, points on the grid lines.
@@ -489,14 +478,20 @@ export function convertChart(
 
 		for (const series of plot.series) count = Math.max(count, series.values.count)
 
+		const range = rangeOf(value.axis.id)
+		const shown = rangeBlanks(plot, blanks, value.axis.logBase)
+
+		// Automatic axis bounds take in the error bars' ends, as Office scales them.
 		if (xy) {
 			for (const series of plot.series) {
 				const xs = series.categories.numbers
 
-				for (let k = 0; k < series.values.count; k++) {
-					widen(value.axis.id, series.values.numbers?.[k] ?? Number.NaN, false)
+				widenSeries(range, series, shown, xs)
 
-					if (category.axis.kind === "val") widen(category.axis.id, xs === null ? k + 1 : (xs[k] ?? Number.NaN), false)
+				if (category.axis.kind === "val") {
+					const along = rangeOf(category.axis.id)
+
+					for (let k = 0; k < series.values.count; k++) widenRange(along, xs === null ? k + 1 : (xs[k] ?? Number.NaN))
 				}
 
 				for (const bars of series.errorBars) {
@@ -505,39 +500,22 @@ export function convertChart(
 					const data = bars.direction === "x" ? xs : series.values.numbers
 					const count = bars.direction === "x" ? (xs?.length ?? 0) : series.values.count
 
-					widenErrorBars(bars, data, count, bars.direction === "x" ? category.axis.id : value.axis.id)
+					widenErrorBars(bars.direction === "x" ? rangeOf(category.axis.id) : range, errorSpans(bars, data, count), data, count)
 				}
 			}
 		} else if (stacked) {
-			const positive = new Float64Array(count)
-			const negative = new Float64Array(count)
-			const totals = new Float64Array(count)
-
-			for (const series of plot.series) {
-				for (let k = 0; k < series.values.count; k++) {
-					const v = series.values.numbers?.[k] ?? Number.NaN
-
-					if (!Number.isFinite(v)) continue
-
-					totals[k] = (totals[k] ?? 0) + Math.abs(v)
-
-					if (v >= 0) positive[k] = (positive[k] ?? 0) + v
-					else negative[k] = (negative[k] ?? 0) + v
-				}
-			}
-
-			for (let k = 0; k < count; k++) {
-				const total = (totals[k] ?? 0) || 1
-
-				widen(value.axis.id, percent ? (positive[k] ?? 0) / total : (positive[k] ?? 0), percent)
-				widen(value.axis.id, percent ? (negative[k] ?? 0) / total : (negative[k] ?? 0), percent)
-			}
+			widenStacked(range, plot, count)
 		} else {
+			// On a date axis only the points with a date are drawn.
+			const dates = category.axis.kind === "date" && plot.kind !== "radar" ? dateCategories(plot)?.numbers : undefined
+
 			for (const series of plot.series) {
-				for (let k = 0; k < series.values.count; k++) widen(value.axis.id, series.values.numbers?.[k] ?? Number.NaN, false)
+				const { numbers, count } = series.values
+
+				widenSeries(range, series, shown, dates)
+
 				for (const bars of series.errorBars)
-					if (bars.direction === "y" || plot.horizontal)
-						widenErrorBars(bars, series.values.numbers, series.values.count, value.axis.id)
+					if (bars.direction === "y" || plot.horizontal) widenErrorBars(range, errorSpans(bars, numbers, count), numbers, count)
 			}
 		}
 
@@ -608,11 +586,22 @@ export function convertChart(
 		}
 	}
 
+	// Radars that draw blanks as zero go on at zero over the spokes past a series' values, once every plot has added its
+	// spokes.
+	for (const [plot, { category, value }] of plotAxes) {
+		if (plot.kind !== "radar" || category === undefined || value === undefined) continue
+
+		const shown = rangeBlanks(plot, blanks, value.axis.logBase)
+
+		if (plot.series.some(series => radarPoints(series, category.count, shown) > series.values.count))
+			widenRange(rangeOf(value.axis.id), 0)
+	}
+
 	// Value scales from the data ranges and an estimate of the axis length.
 	for (const [id, axisStateValue] of states) {
 		if (axisStateValue.axis.kind !== "val") continue
 
-		const range = ranges.get(id) ?? { min: 0, max: 1, percent: false }
+		const range = ranges.get(id) ?? emptyRange()
 		const length = axisStateValue.horizontal ? W * 0.7 : H * 0.6
 		const spacing = axisStateValue.horizontal ? 72 : estimateHeight(axisStateValue.text.size) * 2
 
@@ -624,7 +613,8 @@ export function convertChart(
 			major: axisStateValue.axis.major,
 			logBase: axisStateValue.axis.logBase,
 			maxIntervals: Math.max(2, Math.min(10, Math.floor(length / spacing))),
-			percent: range.percent
+			percent: range.percent,
+			dataPositiveMin: range.positiveMin
 		})
 	}
 
@@ -637,14 +627,14 @@ export function convertChart(
 		if (scale === undefined) continue
 
 		const value = plotAxes.get(plot)?.value
-		const ticks = scaleTicks(scale)
+		const edges = scaleBandEdges(scale)
 		const list: SurfaceBand[] = []
-		const count = Math.max(0, ticks.length - 1)
+		const count = edges.length - 1
 		const unit = value?.axis.displayUnit ?? 1
 
 		for (let k = 0; k < count; k++) {
-			const low = ticks[k] ?? 0
-			const high = ticks[k + 1] ?? 0
+			const low = edges[k] ?? 0
+			const high = edges[k + 1] ?? 0
 			const color = seriesColor(builder.theme, builder.style, k, count)
 			const spPr = plot.bandFormats.get(k) ?? -1
 			const format = value?.format ?? "General"
@@ -668,7 +658,7 @@ export function convertChart(
 	// Title: c:title, or the series name of a single-series chart whose auto title is not deleted.
 	const titleNode = reader.child(chart, D.C, "title")
 	const allSeries = drawable.flatMap(plot => plot.series)
-	let title: { paragraphs: TextParagraph[]; rotation: number; box: Rect } | undefined
+	let title: { paragraphs: TextParagraph[]; box: Rect; body: TextBodyProps } | undefined
 
 	if (titleNode >= 0 || showsAutomaticTitle(reader, chart, area.seriesTotal)) {
 		const defaults = builder.textProps(reader.child(titleNode, D.C, "txPr"), { ...builder.text, size: 18, bold: true })
@@ -677,25 +667,31 @@ export function convertChart(
 				? seriesName(allSeries[0] as (typeof allSeries)[number], 0, builder.chartText)
 				: builder.chartText.chartTitle
 		const text = titleParagraphs(builder, titleNode, defaults, fallback)
-		const titleHeight = paragraphsHeight(text.paragraphs, defaults.size)
-		const titleWidth = Math.min(content.w, paragraphsWidth(text.paragraphs) + 8)
+		const fit = fitTitle(text.paragraphs, defaults.size, text.rotation, content.w, content.h / 2)
 		const manual = manualLayout(reader, titleNode)
-		const box: Rect =
-			manual?.x !== undefined && manual.y !== undefined
-				? { x: manual.x * W, y: manual.y * H, w: titleWidth, h: titleHeight }
-				: { x: content.x + (content.w - titleWidth) / 2, y: content.y, w: titleWidth, h: titleHeight }
 
-		title = { ...text, box }
+		if (manual?.x !== undefined && manual.y !== undefined) {
+			title = {
+				// Office's box fits the text, which so starts at its x; the box here is an estimate.
+				paragraphs: fit.lines === 1 ? text.paragraphs.map(paragraph => ({ ...paragraph, align: "l" as const })) : text.paragraphs,
+				box: { x: placedTitleX(fit, manual.x * W, W), y: manual.y * H, w: fit.width, h: fit.height },
+				body: fit.body
+			}
+		} else {
+			const x = content.x + (content.w - fit.width) / 2
+
+			title = { paragraphs: text.paragraphs, box: { x, y: content.y, w: fit.width, h: fit.height }, body: fit.body }
+		}
 
 		const overlay = reader.bool(reader.child(titleNode, D.C, "overlay"), "val", false)
 
 		if (!overlay && manual === undefined)
-			content = { x: content.x, y: content.y + titleHeight + pad, w: content.w, h: Math.max(1, content.h - titleHeight - pad) }
+			content = { x: content.x, y: content.y + fit.height + pad, w: content.w, h: Math.max(1, content.h - fit.height - pad) }
 	}
 
 	// Legend.
 	const legendNode = reader.child(chart, D.C, "legend")
-	let legend: { entries: LegendEntry[]; layout: LegendLayout; text: TextDefaults; key: number; row: number } | undefined
+	let legend: { entries: LegendEntry[]; text: TextDefaults; box: Rect; across: boolean; placed: boolean } | undefined
 
 	if (legendNode >= 0) {
 		const deleted = new Set<number>()
@@ -705,55 +701,27 @@ export function convertChart(
 				deleted.add(reader.number(reader.child(entry, D.C, "idx"), "val", -1))
 		}
 
-		const entries = legendEntries(builder, drawable, styles, categories, bands).filter((_, index) => !deleted.has(index))
 		const text = builder.textProps(reader.child(legendNode, D.C, "txPr"))
-		const key = text.size * PX_PER_PT * 0.75
-		const row = Math.max(estimateHeight(text.size), key) + 2
 		const sideValue = reader.attr(reader.child(legendNode, D.C, "legendPos"), "val") ?? "r"
 		const side = sideValue === "l" || sideValue === "t" || sideValue === "b" || sideValue === "tr" ? sideValue : "r"
-		const keyWidth = (entry: LegendEntry): number => (entry.line ? key * 2.5 : key)
-		const entryWidth = (entry: LegendEntry): number => keyWidth(entry) + 4 + estimateWidth(entry.text, text.size)
-		let boxWidth: number
-		let boxHeight: number
-
-		if (side === "t" || side === "b") {
-			let rows = 1
-			let line = 0
-			let widest = 0
-
-			for (const entry of entries) {
-				const w = entryWidth(entry) + 10
-
-				if (line > 0 && line + w > content.w) {
-					rows++
-					widest = Math.max(widest, line)
-					line = 0
-				}
-
-				line += w
-			}
-
-			boxWidth = Math.min(content.w, Math.max(widest, line) + 8)
-			boxHeight = rows * row + 8
-		} else {
-			let widest = 0
-
-			for (const entry of entries) widest = Math.max(widest, entryWidth(entry))
-
-			boxWidth = Math.min(content.w * 0.5, widest + 12)
-			boxHeight = Math.min(content.h, entries.length * row + 8)
-		}
-
+		const horizontal = side === "t" || side === "b"
+		const entries = legendEntries(builder, drawable, styles, categories, bands, deleted, !horizontal, plotAxes)
+		const { w: boxWidth, h: boxHeight } = legendSize(entries, text, content, horizontal)
 		const manual = manualLayout(reader, legendNode)
+		const placed = manual?.x !== undefined && manual.y !== undefined
+		let across = horizontal
 		let box: Rect
 
 		if (manual?.x !== undefined && manual.y !== undefined) {
+			// Without a size of its own, the legend's is an estimate: kept inside the chart.
 			box = {
-				x: manual.x * W,
-				y: manual.y * H,
+				x: manual.w === undefined ? Math.min(manual.x * W, Math.max(0, W - boxWidth)) : manual.x * W,
+				y: manual.h === undefined ? Math.min(manual.y * H, Math.max(0, H - boxHeight)) : manual.y * H,
 				w: manual.w === undefined ? boxWidth : manual.w * W,
 				h: manual.h === undefined ? boxHeight : manual.h * H
 			}
+			// A legend beside the plot made too low for a column flows across its box.
+			across ||= manual.w !== undefined && manual.h !== undefined && legendColumnOverflows(entries, text, box.h)
 		} else if (side === "t") {
 			box = { x: content.x + (content.w - boxWidth) / 2, y: content.y, w: boxWidth, h: boxHeight }
 		} else if (side === "b") {
@@ -795,7 +763,7 @@ export function convertChart(
 			}
 		}
 
-		if (entries.length > 0) legend = { entries, layout: { box, side }, text, key, row }
+		if (entries.length > 0) legend = { entries, text, box, across, placed }
 	}
 
 	// Data table: under the first horizontal category axis of a bar, line or area plot, for the plots on that axis.
@@ -837,6 +805,23 @@ export function convertChart(
 		}
 	}
 
+	for (const axisStateValue of states.values()) {
+		axisStateValue.crossed = states.get(axisStateValue.axis.crossAxis)
+		axisStateValue.titleRoom = (axisStateValue.horizontal ? H : W) / 3
+
+		const at = manualLayout(reader, axisStateValue.axis.title)
+
+		if (at?.edge === true && at.x !== undefined && at.y !== undefined) axisStateValue.titleAt = { x: at.x * W, y: at.y * H }
+	}
+
+	// A surface's axes meet at its lower left corner, whatever they cross (its value axis is not drawn).
+	for (const [plot, rows] of surfaceRows) {
+		const category = plotAxes.get(plot)?.category
+
+		if (category !== undefined) category.crossed = undefined
+		if (rows !== undefined) rows.crossed = undefined
+	}
+
 	// Plot area: manual layout, else what is left after the axes' labels.
 	const plotAreaNode = area.node
 	const manualPlot = manualLayout(reader, plotAreaNode)
@@ -861,20 +846,35 @@ export function convertChart(
 			if (axisStateValue.horizontal) autoRotateLabels(axisStateValue, Math.max(1, outer.w - reserve.l - reserve.r))
 
 			const extent = axisExtent(builder, axisStateValue)
-			const side = axisStateValue.horizontal
-				? axisStateValue.axis.side === "t" && axisStateValue.table === 0
-					? "t"
-					: "b"
-				: axisStateValue.axis.side === "r"
-					? "r"
-					: "l"
+			const side = axisSides(axisStateValue).labels
 
 			reserve[side] = Math.max(reserve[side], extent)
 		}
 
 		if (table !== undefined) reserve.l = Math.max(reserve.l, table.labelWidth)
 
-		// Half a label of room at the ends of horizontal value axes, whose end labels centre on the edge.
+		// Room for the labels at the ends of horizontal value axes, which reach past their ticks, where the chart's edge
+		// is nearer than they reach.
+		for (const [, axisStateValue] of cartesianStates) {
+			const { axis, scale } = axisStateValue
+
+			if (!axisStateValue.horizontal || !axisStateValue.used || axis.deleted) continue
+			if (scale === undefined || axis.labelPosition === "none" || axisStateValue.table > 0) continue
+
+			const labels = tickLabels(axisStateValue, builder.date1904)
+			const length = Math.max(0, outer.w - reserve.l - reserve.r)
+			const most = outer.w / 4
+
+			for (const [k, value] of scaleTicks(scale).entries()) {
+				const [left, right] = labelReach(axisStateValue, labels[k] ?? "")
+				const fraction = scaleFraction(scale, value)
+				const at = (axis.reversed ? 1 - fraction : fraction) * length
+
+				reserve.l = Math.max(reserve.l, Math.min(most, left - at - outer.x))
+				reserve.r = Math.max(reserve.r, Math.min(most, right - (length - at) - (W - outer.x - outer.w)))
+			}
+		}
+
 		inner = {
 			x: outer.x + reserve.l,
 			y: outer.y + reserve.t,
@@ -896,18 +896,10 @@ export function convertChart(
 	for (const axisStateValue of states.values()) setSpan(axisStateValue, inner)
 
 	for (const axisStateValue of states.values()) {
-		const cross = states.get(axisStateValue.axis.crossAxis)
+		const cross = axisStateValue.crossed
 
 		axisStateValue.line =
 			cross === undefined ? (axisStateValue.horizontal ? inner.y + inner.h : inner.x) : crossingPosition(cross, axisStateValue.axis)
-	}
-
-	// A surface's axes meet at its lower left corner (its value axis is not drawn to cross them).
-	for (const [plot, rows] of surfaceRows) {
-		const category = plotAxes.get(plot)?.category
-
-		if (category !== undefined) category.line = inner.y + inner.h
-		if (rows !== undefined) rows.line = inner.x
 	}
 
 	// Plot area fill.
@@ -937,10 +929,11 @@ export function convertChart(
 			plot,
 			styles,
 			inner,
+			manualInner: innerTarget,
 			categoryAxis: axes.category,
 			valueAxis: axes.value,
 			labels: pending,
-			blanks,
+			blanks: plotBlanks(plot, blanks),
 			categories: categories.get(plot) ?? [],
 			slots: slots.get(plot),
 			depth: plot.view3D === undefined ? undefined : depth
@@ -983,70 +976,24 @@ export function convertChart(
 
 	if (table !== undefined && tableAxis !== undefined) drawDataTable(builder, table, tableAxis, inner.x, inner.y + inner.h, inner.w)
 
-	emitLabels(builder, pending)
+	emitLabels(builder, pending, W, H)
 
-	if (legend !== undefined) drawLegend(builder, legendNode, legend)
-	if (title !== undefined) builder.label(title.paragraphs, title.box, labelBody("t", title.rotation), titleNode)
+	if (legend !== undefined) {
+		const { entries, text, box, across, placed } = legend
+		const spPr = reader.child(legendNode, D.C, "spPr")
+
+		if (spPr >= 0) {
+			builder.begin()
+			builder.rect(box.x, box.y, box.w, box.h)
+			builder.end(builder.fill(spPr, undefined), builder.line(spPr, undefined), box, 0, legendNode)
+		}
+
+		drawLegend(builder, legendNode, entries, text, box, across, placed ? H : undefined)
+	}
+
+	if (title !== undefined) builder.label(title.paragraphs, title.box, title.body, titleNode)
 
 	const truncated = drawable.some(surfaceTruncated) ? ["surfaceCells"] : []
 
 	return { list: target, supported: true, plots: area.found, unsupported: [...area.unsupported, ...truncated] }
-}
-
-function drawLegend(
-	builder: ChartBuilder,
-	node: number,
-	legend: { entries: LegendEntry[]; layout: LegendLayout; text: TextDefaults; key: number; row: number }
-): void {
-	const { box, side } = legend.layout
-	const spPr = builder.reader.child(node, D.C, "spPr")
-
-	if (spPr >= 0) {
-		builder.begin()
-		builder.rect(box.x, box.y, box.w, box.h)
-		builder.end(builder.fill(spPr, undefined), builder.line(spPr, undefined), box, 0, node)
-	}
-
-	const horizontal = side === "t" || side === "b"
-	const key = legend.key
-	const row = legend.row
-	let x = box.x + 4
-	let y = box.y + 4
-
-	for (const entry of legend.entries) {
-		const keyWidth = entry.line ? key * 2.5 : key
-		const textWidth = estimateWidth(entry.text, legend.text.size) + 4
-
-		if (horizontal && x > box.x + 4 && x + keyWidth + 4 + textWidth > box.x + box.w) {
-			x = box.x + 4
-			y += row
-		}
-
-		const middle = y + row / 2
-
-		builder.begin()
-
-		if (entry.line) builder.segment(x, middle, x + keyWidth, middle)
-		else builder.rect(x, middle - key / 2, key, key)
-
-		builder.end(entry.fill, entry.stroke, { x, y: middle - key / 2, w: keyWidth, h: key }, 0, node)
-
-		if (entry.marker !== undefined) {
-			builder.begin()
-			appendMarker(builder, entry.marker.symbol, x + keyWidth / 2, middle, Math.min(entry.marker.radius, key / 2))
-			builder.end(entry.marker.fill, entry.marker.stroke, { x, y: middle - key / 2, w: keyWidth, h: key }, 0, node)
-		}
-
-		const textBox: Rect = {
-			x: x + keyWidth + 4,
-			y,
-			w: horizontal ? textWidth : Math.max(textWidth, box.x + box.w - (x + keyWidth + 4)),
-			h: row
-		}
-
-		builder.label([plainParagraph(entry.text, legend.text, "l")], textBox, labelBody("ctr"), node)
-
-		if (horizontal) x += keyWidth + 4 + textWidth + 10
-		else y += row
-	}
 }
