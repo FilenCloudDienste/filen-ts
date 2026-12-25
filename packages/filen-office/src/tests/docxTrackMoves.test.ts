@@ -4,7 +4,7 @@ import { TextSelection } from "prosemirror-state"
 import { describe, expect, it } from "vitest"
 import { DocxEditorSession, docxSchema } from "@filen/office/core/docx/edit"
 import { saveDocx } from "@filen/office/core/docx/write"
-import { resolveChanges, storyReviewIndex, type ReviewScope } from "../core/docx/review/accept"
+import { RESOLVE_BULK, resolveChanges, storyReviewIndex, type ReviewScope } from "../core/docx/review/accept"
 import { ReviewKind, revisionMarkId } from "../core/docx/review/index"
 import { minuteDate } from "../core/docx/review/track"
 import { openBytes, openSpec, type Opened } from "./docxEditFixtures"
@@ -412,18 +412,28 @@ describe("docx tracked moves", () => {
 		}
 
 		for (const [body, text, accepted, rejected] of [
-			[one, "last", ["Mid", "last"], ["last", "Mid", ""]],
+			[one, "last", ["Mid", "last"], ["last", "Mid"]],
+			// (The other move's range ends right before the last paragraph: it stays, empty and its mark skipped.)
 			[two, "last", ["Mid", "other", "Mid2", "other", "last"], ["last", "Mid", "other", "Mid2", "other", ""]],
 			[two, "other", ["last", "Mid", "Mid2", "other", "last"], ["last", "Mid", "other", "Mid2", "last"]]
 		] as const) {
-			// (Rejecting leaves the last paragraph, empty and its mark skipped, as Reject All does.)
-			if (body === one)
-				for (const accept of [true, false]) {
-					const { session } = await tracked({ body })
+			for (const accept of [true, false]) {
+				const { session } = await tracked({ body })
+				const { tr, skipped } = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
 
-					session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
-					expect(texts(session.state.doc)).toEqual(accept ? accepted : rejected)
-				}
+				session.dispatch(tr as never)
+				expect(texts(session.state.doc)).toEqual(
+					body === one
+						? accept
+							? accepted
+							: rejected
+						: accept
+							? ["Mid", "Mid2", "other", "last"]
+							: ["last", "Mid", "other", "Mid2"]
+				)
+				expect(skipped).toBe(0)
+				expect(storyReviewIndex(session).entries()).toHaveLength(0)
+			}
 
 			const count = scopes((await tracked({ body })).session, text).length
 
@@ -438,10 +448,152 @@ describe("docx tracked moves", () => {
 
 					session.dispatch(tr as never)
 					expect(texts(session.state.doc), name).toEqual(accept ? accepted : rejected)
-					expect(skipped, name).toBe(!accept && text === "last" ? 1 : 0)
+					expect(skipped, name).toBe(!accept && body === two && text === "last" ? 1 : 0)
 					expect(storyReviewIndex(session).entries().length, name).toBe((body === one ? 0 : 4) + skipped)
 				}
 		}
+	})
+
+	it("takes the side of a move that goes away whole where it is the last paragraph", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const side = (kind: "From" | "To", id: number, inside = "", end = ""): string =>
+			`<w:p><w:pPr><w:rPr><w:move${kind} w:id="${String(id)}" ${stamp}/></w:rPr></w:pPr>` +
+			`<w:move${kind}RangeStart w:id="${String(id + 1)}" w:name="move1" ${stamp}/>` +
+			`<w:move${kind} w:id="${String(id + 2)}" ${stamp}><w:r><w:t>moved</w:t></w:r></w:move${kind}>${inside}` +
+			`<w:move${kind}RangeEnd w:id="${String(id + 1)}"/>${end}</w:p>`
+		// Enough changes for one rebuild of the blocks they touch.
+		const many = Array.from(
+			{ length: RESOLVE_BULK },
+			(_, k) => `<w:p><w:ins w:id="${String(100 + k)}" ${stamp}><w:r><w:t>x</w:t></w:r></w:ins></w:p>`
+		).join("")
+		const bookmark = '<w:bookmarkStart w:id="90" w:name="here"/><w:bookmarkEnd w:id="90"/>'
+
+		for (const padding of ["", many])
+			for (const accept of [true, false]) {
+				const last = accept ? "From" : "To"
+				const body = side(accept ? "To" : "From", 10) + p("Mid") + padding
+				const end = (doc: Node): string[] => shown(doc).slice(padding === "" ? 0 : 2 + RESOLVE_BULK)
+				const kept = padding === "" ? ["moved", "Mid"] : []
+				const doc = await tracked({ body: body + side(last, 20) })
+				const session = doc.session
+				const before = session.state.doc
+				const all = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+				expect(all.skipped).toBe(0)
+				session.dispatch(all.tr as never)
+				expect(end(session.state.doc)).toEqual(kept)
+				expect(storyReviewIndex(session).entries()).toHaveLength(0)
+
+				const reopened = new DocxEditorSession((await openBytes((await save(doc, session)).bytes)).context)
+
+				expect(end(reopened.state.doc)).toEqual(kept)
+				expect(storyReviewIndex(reopened).entries()).toHaveLength(0)
+				expect(session.execute({ type: "history.undo" })).toBe(true)
+				expect(session.state.doc.eq(before)).toBe(true)
+
+				// A bookmark in it outlives the move, and the paragraph with it.
+				const marked = (await tracked({ body: body + side(last, 20, "", bookmark) })).session
+				const outcome = resolveChanges(marked, storyReviewIndex(marked), { all: true }, accept)
+
+				expect(outcome.skipped).toBe(1)
+				marked.dispatch(outcome.tr as never)
+				expect(end(marked.state.doc)).toEqual([...kept, "|bookmarkStart||bookmarkEnd|"])
+			}
+
+		// The move alone, by its id or a selection in it: another change in the paragraph keeps it, its mark still
+		// tracked, and goes with it the next time.
+		for (const accept of [true, false]) {
+			const other = accept
+				? `<w:del w:id="91" ${stamp}><w:r><w:delText>new</w:delText></w:r></w:del>`
+				: `<w:ins w:id="91" ${stamp}><w:r><w:t>new</w:t></w:r></w:ins>`
+			const body = side(accept ? "To" : "From", 10) + p("Mid") + side(accept ? "From" : "To", 20, other)
+
+			for (const selected of [true, false]) {
+				const { session } = await tracked({ body })
+				const id = moveId(session, "moved")
+				const at = accept ? find(session, "new") - "moved".length : copyOf(session, "moved")
+				const scope: ReviewScope = selected ? { from: at, to: at + "moved".length } : { id }
+				const { tr, skipped } = resolveChanges(session, storyReviewIndex(session), scope, accept)
+
+				expect(skipped).toBe(1)
+				session.dispatch(tr as never)
+				expect(shown(session.state.doc)).toEqual(["moved", "Mid", accept ? "[-new-]" : "[+new+]"])
+				expect(storyReviewIndex(session).entries()).toHaveLength(2)
+
+				session.dispatch(resolveChanges(session, storyReviewIndex(session), { all: true }, accept).tr as never)
+				expect(shown(session.state.doc)).toEqual(["moved", "Mid"])
+				expect(storyReviewIndex(session).entries()).toHaveLength(0)
+			}
+		}
+	})
+
+	it("keeps the mark of a paragraph only another move's range marker holds at the end", async () => {
+		const stamp = 'w:author="Bob" w:date="2026-01-01T00:00:00Z"'
+		const range = (kind: "From" | "To", id: number, name: string, content: (end: string) => string, inside: boolean): string => {
+			const end = `<w:move${kind}RangeEnd w:id="${String(id)}"/>`
+
+			return `<w:move${kind}RangeStart w:id="${String(id)}" w:name="${name}" ${stamp}/>${content(inside ? end : "")}${inside ? "" : end}`
+		}
+		const para = (kind: "From" | "To", id: number, text: string, start = ""): string =>
+			`<w:p><w:pPr><w:rPr><w:move${kind} w:id="${String(id)}" ${stamp}/></w:rPr></w:pPr>${start}` +
+			`<w:move${kind} w:id="${String(id + 1)}" ${stamp}><w:r><w:t>${text}</w:t></w:r></w:move${kind}></w:p>`
+		const many = Array.from(
+			{ length: RESOLVE_BULK },
+			(_, k) => `<w:p><w:r><w:t>y</w:t></w:r><w:ins w:id="${String(100 + k)}" ${stamp}><w:r><w:t>x</w:t></w:r></w:ins></w:p>`
+		).join("")
+		const texts = (doc: Node): string[] => {
+			const out: string[] = []
+
+			doc.descendants(node => {
+				if (node.isTextblock && !node.textContent.startsWith("y")) out.push(node.textContent)
+			})
+
+			return out
+		}
+
+		// The other move's range ends before the first of the last two paragraphs or inside it, by one step an
+		// operation or one rebuild.
+		for (const inside of [false, true])
+			for (const bulk of [false, true])
+				for (const accept of [true, false]) {
+					const [stays, goes] = accept ? (["To", "From"] as const) : (["From", "To"] as const)
+					const body =
+						range(stays, 10, "other", () => para(stays, 11, "other"), false) +
+						range(stays, 20, "moved", () => para(stays, 21, "one") + para(stays, 23, "two"), false) +
+						p("Mid") +
+						(bulk ? many : "") +
+						(inside
+							? range(goes, 30, "other", end => para(goes, 31, "other") + para(goes, 41, "one", end), true) +
+								para(goes, 43, "two")
+							: range(goes, 30, "other", () => para(goes, 31, "other"), false) +
+								range(goes, 40, "moved", () => para(goes, 41, "one") + para(goes, 43, "two"), false))
+					const { session } = await tracked({ body })
+					const ids = new Set<string>()
+
+					session.state.doc.descendants(node => {
+						if (node.type === docxSchema.nodes.paragraph && ["one", "two"].includes(node.textContent))
+							ids.add(`#${String(node.attrs["src"])}`)
+
+						for (const mark of node.marks)
+							if (node.isText && ["one", "two", "x"].includes(node.text ?? "") && "author" in mark.attrs)
+								ids.add(revisionMarkId(mark))
+					})
+
+					const { tr, skipped } = resolveChanges(session, storyReviewIndex(session), { ids }, accept)
+					const name = `${String(inside)} ${String(bulk)} ${String(accept)}`
+
+					session.dispatch(tr as never)
+					expect(texts(session.state.doc), name).toEqual(["other", "one", "two", "Mid", "other", ""])
+					expect(skipped, name).toBe(1)
+					expect(session.state.doc.lastChild?.attrs["revision"], name).not.toBe(0)
+
+					const last = resolveChanges(session, storyReviewIndex(session), { all: true }, accept)
+
+					session.dispatch(last.tr as never)
+					expect(last.skipped, name).toBe(0)
+					expect(texts(session.state.doc), name).toEqual(["other", "one", "two", "Mid"])
+					expect(storyReviewIndex(session).entries(), name).toHaveLength(0)
+				}
 	})
 
 	it("leaves no markers of a range inside a resolved one", async () => {
