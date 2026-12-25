@@ -1,10 +1,11 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate"
 import { describe, expect, it } from "vitest"
 import { importSlidesOp } from "../core/presentation/edit/clip"
-import type { ImportedDesign, ImportedSlide } from "../core/presentation/edit/ops"
+import type { DeckOp, ImportedDesign, ImportedSlide } from "../core/presentation/edit/ops"
 import type { SlideNode, SlideRef } from "../core/presentation/model"
 import { clip, clipSlides } from "../dom/presentation/engine/clip"
 import { viewCapability } from "../dom/presentation/engine/view"
+import { modelVsFile } from "./modelVsFile"
 import { driveSession } from "./odpWriteDrive"
 import { body, buildPptx, para, sp } from "./pptxFixtures"
 import { danglingReferences, openDeck } from "./pptxWriteFixtures"
@@ -97,7 +98,7 @@ async function copied(
 }
 
 async function pasted(to: Drive, made: Awaited<ReturnType<typeof copied>>, after: number): Promise<void> {
-	const op = importSlidesOp(made.slides, to.session.deck.slides, after, made.designs)
+	const op = importSlidesOp(made.slides, to.session.deck.slides, after, made.designs.length === 0 ? undefined : made.designs)
 
 	if (typeof op === "string") throw new Error(op)
 
@@ -290,9 +291,243 @@ describe("presentation clipboard: slides with their source formatting", () => {
 		expect(uniqueIds(again)).toBe(true)
 	})
 
+	// A save adds the pasted master; a second paste of the same slide takes it, so what is changed on it is a change of a
+	// part the package has.
+	const BOX = { x: 4242, y: 4343, cx: 100_000, cy: 100_000, rot: 0, flipH: false, flipV: false }
+	const EDITS: readonly (readonly [string, (to: Drive, master: SlideRef) => DeckOp, RegExp | string])[] = [
+		[
+			"the master",
+			(to, master) => ({
+				family: "shape",
+				kind: "setXfrm",
+				target: { slide: master, id: to.session.deck.nodes.get(master)?.shapes.find(shape => shape.name === "Logo")?.id ?? -1 },
+				xfrm: BOX
+			}),
+			/^ppt\/slideMasters\/slideMaster2\.xml$/u
+		],
+		[
+			"one of its layouts",
+			(to, master) => {
+				const layout = to.session.deck.layouts.map(ref => to.session.deck.nodes.get(ref)).find(node => node?.parent === master)
+
+				return {
+					family: "shape",
+					kind: "setXfrm",
+					target: { slide: layout?.ref as SlideRef, id: layout?.shapes[0]?.id ?? -1 },
+					xfrm: BOX
+				}
+			},
+			/^ppt\/slideLayouts\/slideLayout\d+\.xml$/u
+		],
+		["its layout list", (_, master) => ({ family: "slide", kind: "addLayout", master, name: "Added" }), "Added"],
+		[
+			"the deck's own master's layout list",
+			to => ({ family: "slide", kind: "addLayout", master: to.session.deck.masters[0] as SlideRef, name: "Added" }),
+			"Added"
+		]
+	]
+
+	for (const [name, edit, where] of EDITS)
+		for (const first of [false, true])
+			it(`writes a change of ${name} made ${first ? "before" : "after"} a second paste of a saved master, undone and redone`, async () => {
+				const from = await driveSession(source(), "pptx")
+				const to = await driveSession(destination(), "pptx")
+				const [, second] = from.session.deck.slides as [SlideRef, SlideRef]
+
+				await viewCapability.render(from.context, [second])
+
+				const made = await copied(from, [second])
+
+				await pasted(to, made, 0)
+				await saved(to)
+
+				const master = to.session.deck.masters[1] as SlideRef
+				const holds = async (): Promise<boolean> => {
+					const bytes = await saved(to)
+					const files = unzipSync(bytes)
+
+					expect(await danglingReferences(bytes)).toEqual([])
+
+					const back = await openDeck(bytes)
+
+					expect(back.deck.slides).toHaveLength(to.session.deck.slides.length)
+					expect(back.deck.masters).toHaveLength(2)
+
+					return typeof where === "string"
+						? back.deck.layouts.some(ref => back.deck.nodes.get(ref)?.name === where)
+						: named(bytes, where).some(part => strFromU8(files[part] as Uint8Array).includes('<a:off x="4242" y="4343"/>'))
+				}
+				const change = async (): Promise<void> => {
+					expect(await to.command(edit(to, master))).toMatchObject({ ok: true })
+				}
+
+				if (first) await change()
+
+				await pasted(to, made, 1)
+
+				if (!first) await change()
+
+				expect(to.session.deck.masters).toHaveLength(2)
+				expect(await holds()).toBe(true)
+				expect(await to.undo()).toMatchObject({ ok: true })
+				expect(await holds()).toBe(first)
+				expect(await to.undo()).toMatchObject({ ok: true })
+				expect(await holds()).toBe(false)
+				expect(await to.redo()).toMatchObject({ ok: true })
+				expect(await to.redo()).toMatchObject({ ok: true })
+				expect(await holds()).toBe(true)
+			})
+
+	for (const [name, on] of [
+		["the pasted master", (_, master) => master],
+		[
+			"one of its layouts",
+			(to, master) => {
+				const deck = to.session.deck
+
+				return deck.layouts.find(ref => deck.nodes.get(ref)?.parent === master) as SlideRef
+			}
+		]
+	] as readonly (readonly [string, (to: Drive, master: SlideRef) => SlideRef])[])
+		for (const first of [false, true])
+			it(`saves after a redo of a paste undone past a placeholder deleted from ${name}, ${first ? "saved" : "unsaved"} before`, async () => {
+				const from = await driveSession(source(), "pptx")
+				const to = await driveSession(destination(), "pptx")
+				const [, second] = from.session.deck.slides as [SlideRef, SlideRef]
+
+				await viewCapability.render(from.context, [second])
+				await pasted(to, await copied(from, [second]), 0)
+
+				if (first) await saved(to)
+
+				const deck = to.session.deck
+				const slide = on(to, deck.masters[1] as SlideRef)
+				const names = (): (string | undefined)[] => deck.nodes.get(slide)?.shapes.map(shape => shape.name) ?? []
+				const all = names()
+				// The file the save makes has the node's shapes as the model does.
+				const holds = async (shapes: readonly (string | undefined)[]): Promise<void> => {
+					const bytes = await saved(to)
+					const back = await openDeck(bytes)
+					const at = (of: typeof deck): readonly SlideRef[] => [...of.masters, ...of.layouts]
+					const written = back.deck.nodes.get(at(back.deck)[at(deck).indexOf(slide)] as SlideRef)
+
+					expect(names()).toEqual(shapes)
+					expect(written?.shapes.map(shape => shape.name)).toEqual(shapes)
+					expect(await danglingReferences(bytes)).toEqual([])
+				}
+
+				expect(
+					await to.command({ family: "shape", kind: "delete", slide, shapes: [deck.nodes.get(slide)?.shapes[0]?.id ?? -1] })
+				).toMatchObject({ ok: true })
+				await holds(all.slice(1))
+				expect(await to.undo()).toMatchObject({ ok: true })
+				expect(await to.undo()).toMatchObject({ ok: true })
+				expect(await to.redo()).toMatchObject({ ok: true })
+				await holds(all)
+				expect(await to.redo()).toMatchObject({ ok: true })
+				await holds(all.slice(1))
+
+				// With the master's removal saved in between, it is held again from the pasted parts.
+				expect(await to.undo()).toMatchObject({ ok: true })
+				expect(await to.undo()).toMatchObject({ ok: true })
+				await saved(to)
+				expect(await to.redo()).toMatchObject({ ok: true })
+				expect(await to.redo()).toMatchObject({ ok: true })
+				await holds(all.slice(1))
+			})
+
+	it("writes the copy of a pasted master's layout deleted before any save, with the picture only that layout shows", async () => {
+		const files = unzipSync(source())
+		const named = Object.keys(files).filter(name => /^ppt\/slideLayouts\/[^/]+\.xml$/u.test(name))
+
+		for (const name of named) {
+			const rels = name.replace("slideLayouts/", "slideLayouts/_rels/") + ".rels"
+			const image = name.replace(/^.*\/slideLayout(\d+)\.xml$/u, "layout$1.png")
+
+			files[name] = strToU8(strFromU8(files[name] as Uint8Array).replace("</p:spTree>", `${LOGO}</p:spTree>`))
+			files[rels] = strToU8(
+				strFromU8(files[rels] as Uint8Array).replace(
+					"</Relationships>",
+					`<Relationship Id="rId50" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${image}"/></Relationships>`
+				)
+			)
+			files[`ppt/media/${image}`] = PNG
+		}
+
+		const from = await driveSession(zipSync(files), "pptx")
+		const to = await driveSession(destination(), "pptx")
+		const [, second] = from.session.deck.slides as [SlideRef, SlideRef]
+
+		await viewCapability.render(from.context, [second])
+		await pasted(to, await copied(from, [second]), 0)
+
+		const deck = to.session.deck
+		const used = new Set(deck.slides.map(ref => deck.nodes.get(ref)?.parent))
+		const layout = deck.layouts.find(ref => deck.nodes.get(ref)?.parent === deck.masters[1] && !used.has(ref)) as SlideRef
+
+		expect(await to.command({ family: "slide", kind: "duplicateLayout", layout, name: "Copy" })).toMatchObject({ ok: true })
+		expect(await to.command({ family: "slide", kind: "deleteLayout", layout })).toMatchObject({ ok: true })
+
+		const bytes = await saved(to)
+		const back = await openDeck(bytes)
+		const copy = back.deck.layouts.map(ref => back.deck.nodes.get(ref)).find(node => node?.name === "Copy")
+
+		expect(await danglingReferences(bytes)).toEqual([])
+		expect(back.deck.layouts).toHaveLength(3)
+		expect(copy?.shapes.at(-1)?.name).toBe("Logo")
+		// The pictures of the master, of the layout the slide is on and of the copy.
+		expect(Object.keys(unzipSync(bytes)).filter(name => name.startsWith("ppt/media/"))).toHaveLength(3)
+	})
+
 	it("refuses a paste whose slide's master the designs lack", () => {
 		const slide: ImportedSlide = { parts: [], layout: {} }
 
 		expect(importSlidesOp([slide], [], 0, [])).toBe("notFound")
 	})
+
+	for (const keep of [true, false])
+		it(`writes the edits of a slide a redo pasted again after a save${keep ? "" : ", on the deck's own master"}`, async () => {
+			const from = await driveSession(source(), "pptx")
+			const [, second] = from.session.deck.slides as [SlideRef, SlideRef]
+
+			await viewCapability.render(from.context, [second])
+
+			for (const edited of ["after the redo", "before the undo"]) {
+				const to = await driveSession(destination(), "pptx")
+				const plain = await clipSlides(from.context, [second], false)
+
+				if (!plain.ok) throw new Error(`clipSlides: ${plain.refusal}`)
+
+				const made = keep ? await copied(from, [second]) : { slides: plain.slides, designs: [] }
+				const deck = to.session.deck
+				const rename = (name: string): Promise<{ readonly ok: boolean }> =>
+					to.command({ family: "shape", kind: "setName", target: { slide: deck.slides[1] as SlideRef, id: 2 }, name })
+				const holds = async (name: string): Promise<void> => {
+					const { result, bytes } = await to.save()
+
+					expect(result, edited).toMatchObject({ kind: "written" })
+					expect(await modelVsFile(to, bytes as Uint8Array, "pptx")).toBe("")
+					expect(await danglingReferences(bytes as Uint8Array)).toEqual([])
+					expect(named(bytes as Uint8Array, /^ppt\/slides\/[^/]+\.xml$/u)).toHaveLength(2)
+					expect(deck.nodes.get(deck.slides[1] as SlideRef)?.shapes[0]?.name, edited).toBe(name)
+				}
+
+				await pasted(to, made, 0)
+
+				if (edited === "before the undo") expect((await rename("Edited")).ok).toBe(true)
+
+				await saved(to)
+
+				for (let step = 0; step < (edited === "before the undo" ? 2 : 1); step++) expect((await to.undo()).ok).toBe(true)
+
+				expect((await to.redo()).ok).toBe(true)
+
+				if (edited === "before the undo") await holds("Title 1")
+
+				expect((await rename("Again")).ok).toBe(true)
+				await holds("Again")
+				expect((await rename("Once more")).ok).toBe(true)
+				await holds("Once more")
+			}
+		})
 })

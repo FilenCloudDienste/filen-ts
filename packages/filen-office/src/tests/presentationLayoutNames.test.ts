@@ -72,7 +72,7 @@ describe("layout names in the user's language", () => {
 		expect(named.filter(name => name === "Titelfolie")).toHaveLength(1)
 		expect(named.filter(name => name === "Title Slide")).toHaveLength(1)
 
-		// A size change makes the saved gallery master's layouts again (emit/design.ts rewriteGallery).
+		// A size change moves the saved gallery layouts' boxes and keeps their names.
 		await rebaseSession(h, bytes, first)
 
 		const resized = await saveEdits(

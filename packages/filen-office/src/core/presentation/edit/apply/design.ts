@@ -3,9 +3,12 @@ import { parseThemeName, themeName } from "../../../templates/themes/model"
 import { odpLayoutType } from "../../../odp/read/layoutType"
 import { odpGalleryMaster } from "../../../templates/themes/odp"
 import { LAYOUT_TYPES, designSet, type FilenLayoutType, type LayoutNames } from "../../../templates/themes/pptx"
-import { encodeUtf8 } from "../../../xml/index"
+import { encodeUtf8, parseXml } from "../../../xml/index"
 import { XML_DECLARATION, relationshipsPartBytes, type PendingRelationship } from "../../../pptx/write/parts"
+import { visitSources } from "../../../pptx/sourcePath"
+import { readSlidePart } from "../../../pptx/read/slide"
 import { relationshipKind } from "../../../docx/index"
+import { DeckTally } from "../../budget"
 import { DEFAULT_CLR_MAP } from "../../theme"
 import { refused, type Background, type Deck, type Refused, type ShapeNode, type SlideNode, type SlideRef, type Xfrm } from "../../model"
 import type { ApplyContext, ApplyFamily, ApplyResult, Touch } from "../apply"
@@ -26,9 +29,11 @@ import { onHeldPage, pageMarkup, sourceReading } from "./heldPage"
 import { namesLostImage, registerInsertedImage } from "./picture"
 import { heldFooters, restoreFooters, showMasterFooters, type HeldFooters } from "./masterFooters"
 import { moveLock } from "./shape"
+import { withChildSpace } from "../../groupSpace"
 import { isRefused } from "../../refusal"
 import { decodeUtf8 } from "../../../xml/utf8"
-import { crc32, parseRelationships, partKey } from "../../../opc/index"
+import { Relationships, crc32, parseRelationships, partKey } from "../../../opc/index"
+import { sameDigest } from "../changes"
 import { customTheme, customisedTheme, customThemes, setCustomTheme, validColorScheme, validFontScheme } from "../themeScheme"
 
 // The design family: the deck's theme (a Filen gallery theme, or a master the file has), its colour variant, the
@@ -39,8 +44,9 @@ import { customTheme, customisedTheme, customThemes, setCustomTheme, validColorS
 // type. A slide's own markup is not touched: only its relationship to its layout changes, and its placeholders
 // inherit by type and idx. A master the file had when it was opened is kept when no slide uses it any more (it stays
 // one of the file's own themes); a gallery master this session added is dropped from the deck once unused, since it
-// can be made again byte for byte. A variant is the same theme in another colour variant, applied the same way. In
-// ODP a theme is a master page: the file's own are applied by reassigning the pages' master.
+// can be made again byte for byte, unless the Slide Master view changed it, its layouts or their list: then it stays
+// as the file's own do. A variant is the same theme in another colour variant, applied the same way. In ODP a theme is
+// a master page: the file's own are applied by reassigning the pages' master.
 //
 // The session holds what a gallery theme generates under its part names (DesignReading, the engine's half), so the
 // renderer and the writer resolve the new nodes like package parts; the save writes them (pptx emit/design.ts).
@@ -285,11 +291,149 @@ export function masterOfSlide(deck: Deck, slide: SlideNode): SlideRef | undefine
 	return layout?.kind === "master" ? layout.ref : layout?.parent
 }
 
-// The last revision of each gallery node the deck dropped: one made again continues from it (render memo keys).
-const DROPPED = new WeakMap<Deck, Map<SlideRef, number>>()
+// The last revision of each gallery node the deck dropped and of its theme: one made again continues from them (render
+// memo keys).
+const DROPPED = new WeakMap<Deck, Map<SlideRef, { readonly node: number; readonly theme: number | undefined }>>()
+
+// The nodes of a master the deck dropped (the master first): where a save wrote edits since undone, their sources are not
+// the places the master's parts, held again, have them at. A step back puts them back as they were while the package
+// they read from is the deck's (until a save writes it without them).
+const KEPT = new WeakMap<Deck, Map<SlideRef, readonly SlideNode[]>>()
+
+function keepNodes(deck: Deck, refs: readonly SlideRef[]): void {
+	const nodes = refs.flatMap(ref => deck.nodes.get(ref) ?? [])
+	const [master] = nodes
+
+	if (master === undefined || nodes.length !== refs.length) return
+
+	let kept = KEPT.get(deck)
+
+	if (kept === undefined) {
+		kept = new Map()
+		KEPT.set(deck, kept)
+	}
+
+	kept.set(master.ref, nodes)
+}
+
+// Puts a dropped master's kept nodes back into the deck's table; false when there are none, or a save since moved the
+// deck's base.
+function putBackNodes(deck: Deck, master: SlideRef): boolean {
+	const nodes = KEPT.get(deck)?.get(master)
+
+	KEPT.get(deck)?.delete(master)
+
+	if (nodes === undefined || nodes[0]?.src?.epoch !== baseEpoch(deck)) return false
+
+	for (const node of nodes) {
+		if (node.theme !== undefined) node.theme.revision = nextThemeRevision(deck, node.ref)
+
+		node.revision = nextRevision(deck, node.ref)
+		deck.nodes.set(node.ref, node)
+	}
+
+	return true
+}
+
+// The parts a pptx gallery design generates at a slide size.
+function galleryParts(design: GalleryDesign, size: Deck["size"]): ReturnType<typeof designSet> | undefined {
+	const theme = filenTheme(design.themeId)
+
+	// Ids are the writer's to choose (unique in the package it writes); these are placeholders.
+	return theme === undefined
+		? undefined
+		: designSet(
+				theme,
+				design.variant,
+				size,
+				{ theme: zipOf(design.names.theme), master: zipOf(design.names.master), layouts: design.names.layouts.map(zipOf) },
+				2_147_483_648,
+				design.layoutNames
+			)
+}
+
+// A pptx gallery design's master and layouts as it generates them at a slide size, read apart from the session.
+function generatedNodes(design: GalleryDesign, size: Deck["size"]): ReadonlyMap<SlideRef, SlideNode> {
+	const set = galleryParts(design, size)
+	const out = new Map<SlideRef, SlideNode>()
+	const read = (ref: SlideRef | undefined, part: string | undefined, markup: string): void => {
+		if (ref === undefined || part === undefined) return
+
+		const { node } = readSlidePart({
+			ref,
+			part,
+			document: parseXml(encodeUtf8(XML_DECLARATION + markup)),
+			relationships: new Relationships([]),
+			epoch: 0,
+			tally: new DeckTally(),
+			media: { contentType: () => undefined, size: () => undefined },
+			refOf: () => undefined,
+			themeOf: () => undefined,
+			action: () => undefined
+		})
+
+		out.set(ref, node)
+	}
+
+	if (set !== undefined) {
+		read(design.master, design.names.master, set.master.markup)
+		set.layouts.forEach((layout, index) => read(design.layouts[index], design.names.layouts[index], layout.markup))
+	}
+
+	return out
+}
+
+// Whether a gallery node's content is what its design generates (nothing edited on it, or every edit undone).
+function asGenerated(node: SlideNode, generated: SlideNode | undefined): boolean {
+	const content = ({ ref: _ref, part: _part, parent: _parent, theme: _theme, ...own }: SlideNode): unknown => own
+
+	return generated !== undefined && sameDigest(content(node), content(generated))
+}
+
+// Whether a gallery node and its shapes read from its own part, at the places the generated markup has them at (one an
+// undo brought back after a save reads from held markup, or from where that save put it).
+function sameSources(node: SlideNode, generated: SlideNode | undefined): boolean {
+	const places = (of: SlideNode | undefined): string[] => {
+		const out = [of?.part ?? "", of?.src?.format === "pptx" ? of.src.part : ""]
+		const shapes: string[] = []
+
+		visitSources(of?.shapes, src => {
+			shapes.push(`${src.part} ${String(src.node)}`)
+
+			return src
+		})
+
+		return [...out, ...shapes.sort()]
+	}
+
+	return sameDigest(places(node), places(generated))
+}
+
+// Whether a gallery master and its layouts are as their design generates them: none of them edited, added or deleted.
+// `sources`: whether they also read from where the generated parts have them, so parts held again serve them as they are.
+function reproduced(deck: Deck, design: GalleryDesign): { readonly sources: boolean } | undefined {
+	const own = new Set(design.layouts)
+
+	if (deck.layouts.some(ref => !own.has(ref) && deck.nodes.get(ref)?.parent === design.master)) return undefined
+
+	const generated = generatedNodes(design, deck.size)
+	let sources = true
+
+	for (const ref of [design.master, ...design.layouts]) {
+		const node = deck.nodes.get(ref)
+		const made = generated.get(ref)
+
+		if (node === undefined || !asGenerated(node, made)) return undefined
+
+		sources &&= sameSources(node, made)
+	}
+
+	return { sources }
+}
 
 // Masters this session made that no slide uses any more leave the deck with their layouts (an undo makes them again,
-// byte for byte, from their GalleryDesign).
+// byte for byte, from their GalleryDesign, or puts their nodes back); one the Slide Master view changed stays, or whose
+// list of layouts it did.
 function dropUnusedGallery(deck: Deck): void {
 	const gallery = GALLERY.get(deck)
 
@@ -306,6 +450,13 @@ function dropUnusedGallery(deck: Deck): void {
 
 	for (const [ref, design] of gallery) {
 		if (used.has(ref) || !deck.masters.includes(ref)) continue
+
+		if (deck.format === "pptx") {
+			const made = reproduced(deck, design)
+
+			if (made === undefined) continue
+			if (!made.sources) keepNodes(deck, [design.master, ...design.layouts])
+		}
 
 		const layouts = new Set(design.layouts)
 
@@ -336,15 +487,17 @@ function dropNodes(deck: Deck, refs: readonly SlideRef[]): void {
 
 		if (node === undefined) continue
 
-		revisions.set(ref, node.revision)
+		revisions.set(ref, { node: node.revision, theme: node.theme?.revision ?? revisions.get(ref)?.theme })
 		deck.nodes.delete(ref)
 	}
 }
 
 function nextRevision(deck: Deck, ref: SlideRef): number {
-	const held = deck.nodes.get(ref)?.revision ?? DROPPED.get(deck)?.get(ref)
+	return (deck.nodes.get(ref)?.revision ?? DROPPED.get(deck)?.get(ref)?.node ?? -1) + 1
+}
 
-	return held === undefined ? 0 : held + 1
+function nextThemeRevision(deck: Deck, ref: SlideRef): number {
+	return (deck.nodes.get(ref)?.theme?.revision ?? DROPPED.get(deck)?.get(ref)?.theme ?? -1) + 1
 }
 
 function slideTouch(slide: SlideRef, dirt: Extract<Touch, { kind: "slide" }>["dirt"]): Touch {
@@ -376,21 +529,13 @@ function themeTouches(before: DesignState, after: DesignState): Touch[] {
 
 // The parts of a gallery design made at the deck's size and held; with `again`, onto its existing nodes.
 function holdGallery(deck: Deck, design: GalleryDesign, reading: DesignReading, again: boolean): Refused | undefined {
-	const theme = filenTheme(design.themeId)
-
-	if (theme === undefined) return refused("unsupported", `theme ${design.themeId}`)
 	if (deck.format === "odp") return holdOdpGallery(deck, design, reading, again)
+	if (again && putBackNodes(deck, design.master)) return undefined
 
-	const zip = (name: string): string => (name.startsWith("/") ? name.slice(1) : name)
-	// Ids are the writer's to choose (unique in the package it writes); the held markup's are placeholders.
-	const set = designSet(
-		theme,
-		design.variant,
-		deck.size,
-		{ theme: zip(design.names.theme), master: zip(design.names.master), layouts: design.names.layouts.map(zip) },
-		2_147_483_648,
-		design.layoutNames
-	)
+	const set = galleryParts(design, deck.size)
+
+	if (set === undefined) return refused("unsupported", `theme ${design.themeId}`)
+
 	// A theme part whose schemes the user set is held with them; held as a save writes it (the base a scheme edit
 	// starts from).
 	const themeHeld = reading.holdDesign({
@@ -402,7 +547,7 @@ function holdGallery(deck: Deck, design: GalleryDesign, reading: DesignReading, 
 	if (isRefused(themeHeld)) return themeHeld
 
 	const masterRevision = again ? nextRevision(deck, design.master) : 0
-	const themeRevision = (deck.nodes.get(design.master)?.theme?.revision ?? -1) + 1
+	const themeRevision = nextThemeRevision(deck, design.master)
 	// Held as a save adds them (the declaration first), so the nodes' source refs name the written parts' elements.
 	const master = reading.holdDesign(
 		{
@@ -675,9 +820,10 @@ export function importDesigns(deck: Deck, op: ImportOp, context: ApplyContext): 
 	}
 }
 
-// The touches of an import's designs as applied (its masters and layouts, read by the slide family).
+// The touches of the designs an import as applied added (their masters and layouts, read by the slide family); one the
+// deck held already came back without parts, and is untouched.
 export function importDesignTouches(op: ImportOp): Touch[] {
-	const refs = op.designRefs ?? []
+	const refs = (op.designRefs ?? []).filter((_, k) => (op.designs?.[k]?.parts.length ?? 0) > 0)
 
 	return refs.length === 0 ? [] : [{ kind: "presentation", what: "themes" }, ...refs.flat().map(ref => slideTouch(ref, { kind: "node" }))]
 }
@@ -743,6 +889,29 @@ function holdForeign(
 	const master = parts[0] as RawPart
 	const masterRef = given?.[0] ?? context.newSlideRef()
 	const layoutRefs = design.layouts.map((_, index) => given?.[index + 1] ?? context.newSlideRef())
+	const register = (): { readonly held: ForeignDesign; readonly design: ImportedDesign } => {
+		const held: ForeignDesign = { master: masterRef, layouts: layoutRefs, parts, digest }
+		let registry = FOREIGN.get(deck)
+
+		if (registry === undefined) {
+			registry = new Map()
+			FOREIGN.set(deck, registry)
+		}
+
+		registry.set(masterRef, held)
+
+		return {
+			held,
+			design: {
+				master: design.master,
+				parts,
+				layouts: design.layouts.map(layout => ({ ref: layout.ref, part: partOf(partKey(layout.part))?.name ?? layout.part }))
+			}
+		}
+	}
+
+	if (given !== undefined && putBackNodes(deck, masterRef)) return register()
+
 	const themeHeld = reading.holdDesign({ name: theme.name, kind: "theme", bytes: customTheme(deck, theme.name)?.bytes ?? theme.bytes })
 
 	if (isRefused(themeHeld)) return themeHeld
@@ -764,7 +933,7 @@ function holdForeign(
 
 	if (masterNode === undefined || isRefused(masterNode)) return masterNode ?? refused("failed", "the pasted master was not read")
 
-	masterNode.theme = { part: theme.name, revision: (deck.nodes.get(masterRef)?.theme?.revision ?? -1) + 1 }
+	masterNode.theme = { part: theme.name, revision: nextThemeRevision(deck, masterRef) }
 	masterNode.revision = nextRevision(deck, masterRef)
 
 	const layoutNodes: SlideNode[] = []
@@ -788,28 +957,12 @@ function holdForeign(
 
 	for (const node of layoutNodes) deck.nodes.set(node.ref, node)
 
-	const held: ForeignDesign = { master: masterRef, layouts: layoutRefs, parts, digest }
-	let registry = FOREIGN.get(deck)
-
-	if (registry === undefined) {
-		registry = new Map()
-		FOREIGN.set(deck, registry)
-	}
-
-	registry.set(masterRef, held)
-
-	return {
-		held,
-		design: {
-			master: design.master,
-			parts,
-			layouts: design.layouts.map(layout => ({ ref: layout.ref, part: partOf(partKey(layout.part))?.name ?? layout.part }))
-		}
-	}
+	return register()
 }
 
-// A held master of another deck out of the deck's table (its last revisions kept): a redo holds it again.
+// A held master of another deck out of the deck's table (its nodes and last revisions kept): a redo puts it back.
 function forgetForeign(deck: Deck, design: ForeignDesign): void {
+	keepNodes(deck, [design.master, ...design.layouts])
 	dropNodes(deck, [design.master, ...design.layouts])
 	FOREIGN.get(deck)?.delete(design.master)
 }
@@ -831,7 +984,13 @@ function restore(deck: Deck, state: DesignState, reading: DesignReading | undefi
 	deck.masters = [...state.masters]
 	deck.layouts = [...state.layouts]
 
-	for (const design of GALLERY.get(deck)?.values() ?? []) if (!deck.masters.includes(design.master)) forgetGallery(deck, design)
+	for (const design of GALLERY.get(deck)?.values() ?? []) {
+		if (deck.masters.includes(design.master) || !deck.nodes.has(design.master)) continue
+		if (deck.format === "pptx" && reproduced(deck, design)?.sources !== true) keepNodes(deck, [design.master, ...design.layouts])
+
+		forgetGallery(deck, design)
+	}
+
 	for (const design of [...(FOREIGN.get(deck)?.values() ?? [])]) if (!deck.masters.includes(design.master)) forgetForeign(deck, design)
 
 	for (const [slide, parent] of state.parents) {
@@ -1226,15 +1385,29 @@ function scaledXfrm(xfrm: Xfrm, s: number, dx: number, dy: number): Xfrm {
 const MIN_SIZE = 914_400
 const MAX_SIZE = 51_206_400
 
-// The content a scaled change replaced, by the size op of its inverse: what the undo puts back (designScale.ts), and
-// the change's scale.
-const RESTORE = new WeakMap<DesignOp, { readonly values: unknown[]; readonly scale: number }>()
+// The content a scaled change replaced, by the size op of its inverse: what the undo puts back (designScale.ts) on
+// which nodes, in the order they were scaled, and the change's scale.
+interface ScaledContent {
+	readonly nodes: readonly SlideRef[]
+	readonly values: unknown[]
+	readonly scale: number
+}
+
+const RESTORE = new WeakMap<DesignOp, ScaledContent>()
 
 // The text scale the deck's content took since its base file was read (by the base's epoch): ODP writes it into the
 // font sizes of styles.xml, which the model does not hold.
 const TEXT_SCALES = new WeakMap<Deck, { readonly epoch: number; readonly scale: number }>()
 
+// The epoch of the reading an ODP deck was last moved onto: its masters cannot say it while all were made since (a
+// gallery's) or styles.xml has none.
+const EPOCHS = new WeakMap<Deck, number>()
+
 function baseEpoch(deck: Deck): number {
+	const noted = EPOCHS.get(deck)
+
+	if (noted !== undefined) return noted
+
 	for (const ref of deck.masters) {
 		const epoch = deck.nodes.get(ref)?.src?.epoch
 
@@ -1250,8 +1423,56 @@ export function textScaleOf(deck: Deck): number {
 	return held !== undefined && held.epoch === baseEpoch(deck) ? held.scale : 1
 }
 
+// The text scale the deck's content took since the session opened it, whatever was saved meanwhile.
+const CONTENT_SCALES = new WeakMap<Deck, number>()
+
+export function contentScaleOf(deck: Deck): number {
+	return CONTENT_SCALES.get(deck) ?? 1
+}
+
+// Changes that cancel out leave the scale at 1 exactly.
+export function whole(scale: number): number {
+	return Math.abs(scale - 1) < 1e-9 ? 1 : scale
+}
+
 function scaleText(deck: Deck, factor: number): void {
-	TEXT_SCALES.set(deck, { epoch: baseEpoch(deck), scale: textScaleOf(deck) * factor })
+	TEXT_SCALES.set(deck, { epoch: baseEpoch(deck), scale: whole(textScaleOf(deck) * factor) })
+	CONTENT_SCALES.set(deck, whole(contentScaleOf(deck) * factor))
+}
+
+// Shapes copied while the deck's text was at `copied`, put on an ODP page now: their text (and their members') takes the
+// scale the deck's took since, as the styles their markup names do when the save writes them. `read`: the shapes as
+// markup held through a save reads now; one kept as written is written from it, scaled since the base file.
+export function scaleCopiedText(deck: Deck, shapes: readonly ShapeNode[], copied: number, read: readonly ShapeNode[] = []): void {
+	const factor = contentScaleOf(deck) / copied
+
+	if (whole(factor) === 1) return
+
+	const typed = new ContentScaler(factor)
+	const kept = new ContentScaler(textScaleOf(deck))
+	const held = new Map<number, ShapeNode>()
+	const see = (each: ShapeNode): void => {
+		if (each.src !== undefined) held.set(each.src.node, each)
+
+		each.children?.forEach(see)
+	}
+	const scale = (each: ShapeNode, locked: boolean): void => {
+		// A master's field a slide shows is its master's (scaleContent).
+		if (each.lock === "master" && each.synthetic !== true) return
+
+		const own = locked || (each.lock !== undefined && each.synthetic !== true)
+		const source = own && each.src !== undefined ? held.get(each.src.node) : undefined
+		const { text, frame } = source ?? each
+		const scaler = source === undefined ? typed : kept
+
+		if (text !== undefined) each.text = scaler.body(text)
+		if (frame?.kind === "table") each.frame = { kind: "table", table: scaler.table(frame.table, false) }
+
+		for (const child of each.children ?? []) scale(child, own)
+	}
+
+	read.forEach(see)
+	for (const each of shapes) scale(each, false)
 }
 
 // A size change's mapping of the page: x · scale + dx, y · scale + dy (EMU).
@@ -1303,9 +1524,20 @@ function countMove(deck: Deck, step: number, by: PageMapping): void {
 	BOX_MOVES.set(deck, { epoch, moves: prior.moves + step, mapping })
 }
 
-// The nodes whose content a size change scales: every master, layout and slide but a gallery master and its own
-// layouts (made again at the new size); a layout the Slide Master view put on such a master is scaled as any other.
-function scaledNodes(deck: Deck, gallery: ReadonlyMap<SlideRef, GalleryDesign> | undefined): SlideNode[] | Refused {
+// The gallery design that made a node (its master, or one of its own layouts); a layout the Slide Master view put on
+// such a master is as any other.
+function designOf(deck: Deck, node: SlideNode): GalleryDesign | undefined {
+	const gallery = GALLERY.get(deck)
+
+	if (node.kind === "master") return gallery?.get(node.ref)
+
+	const design = node.kind === "layout" && node.parent !== undefined ? gallery?.get(node.parent) : undefined
+
+	return design?.layouts.includes(node.ref) === true ? design : undefined
+}
+
+// The deck's masters, layouts and slides, in order.
+function deckNodes(deck: Deck): SlideNode[] | Refused {
 	const out: SlideNode[] = []
 
 	for (const ref of [...deck.masters, ...deck.layouts, ...deck.slides]) {
@@ -1313,15 +1545,32 @@ function scaledNodes(deck: Deck, gallery: ReadonlyMap<SlideRef, GalleryDesign> |
 
 		if (node === undefined) return refused("notFound", `slide ${String(ref)} is not parsed`)
 
-		const design =
-			node.kind === "master"
-				? gallery?.get(node.ref)
-				: node.kind === "layout" && node.parent !== undefined
-					? gallery?.get(node.parent)
-					: undefined
-		const made = design !== undefined && (node.kind === "master" || design.layouts.includes(node.ref))
+		out.push(node)
+	}
 
-		if (!made) out.push(node)
+	return out
+}
+
+// The gallery nodes of a pptx deck that are as their designs generate them, each with what its design generates at
+// `size`: a size change gives them those boxes (all that a size changes there). One the Slide Master view edited is
+// scaled as any other node.
+function resizedGallery(deck: Deck, size: Deck["size"]): Map<SlideNode, SlideNode> {
+	const out = new Map<SlideNode, SlideNode>()
+
+	if (deck.format !== "pptx") return out
+
+	for (const design of GALLERY.get(deck)?.values() ?? []) {
+		if (!deck.masters.includes(design.master)) continue
+
+		const from = generatedNodes(design, deck.size)
+		const to = generatedNodes(design, size)
+
+		for (const ref of [design.master, ...design.layouts.filter(layout => deck.layouts.includes(layout))]) {
+			const node = deck.nodes.get(ref)
+			const next = to.get(ref)
+
+			if (node !== undefined && next !== undefined && asGenerated(node, from.get(ref))) out.set(node, next)
+		}
 	}
 
 	return out
@@ -1345,7 +1594,7 @@ function scaleContent(
 		const keptOdp = deck.format === "odp" && each.lock !== undefined && each.lock !== "master" && each.synthetic !== true
 
 		// A master's field a slide shows (locked "master") follows its master like the master's own shapes.
-		if (each.lock !== undefined && each.synthetic !== true && !alternate && !keptOdp) return
+		if (scaler.skips(each.lock !== undefined && each.synthetic !== true && !alternate && !keptOdp)) return
 
 		const owner = alternate ? each : kept
 		let touched = false
@@ -1398,20 +1647,23 @@ function scaleContent(
 	}
 }
 
-// What a scaled size change will touch, before it applies (the engine reads each key's state before the op): every
-// box it moves, every text and table it scales, the masters' text styles and the deck's default text style.
+// What a size change will touch, before it applies (the engine reads each key's state before the op): every box it
+// moves, and scaled, every text and table it scales, the masters' text styles and the deck's default text style. A
+// pptx gallery's nodes are read whether or not they were edited; ODP makes them again.
 export function predictedSizeTouches(deck: Deck, op: DeckOp): Touch[] {
-	if (op.family !== "design" || op.kind !== "setSize" || op.scale === "none") return []
+	if (op.family !== "design" || op.kind !== "setSize") return []
 
-	const nodes = scaledNodes(deck, GALLERY.get(deck))
+	const scales = op.scale !== "none"
+	const all = deckNodes(deck)
 
-	if (isRefused(nodes)) return []
+	if (isRefused(all)) return []
 
-	const out: Touch[] = deck.format === "pptx" ? [{ kind: "presentation", what: "defaults" }] : []
+	const nodes = all.filter(node => (designOf(deck, node) === undefined ? scales : deck.format === "pptx"))
+	const out: Touch[] = scales && deck.format === "pptx" ? [{ kind: "presentation", what: "defaults" }] : []
 	const shape = (node: SlideNode, each: ShapeNode, top: boolean): void => {
 		if (top && each.xfrm !== undefined && node.synthetic !== true)
 			out.push({ kind: "shape", slide: node.ref, shape: each.id, dirt: { kind: "xfrm" } })
-		if (each.lock !== undefined) return
+		if (!scales || each.lock !== undefined) return
 		if (each.frame?.kind === "table") out.push({ kind: "shape", slide: node.ref, shape: each.id, dirt: { kind: "node" } })
 		else if (each.text !== undefined) out.push({ kind: "shape", slide: node.ref, shape: each.id, dirt: { kind: "text" } })
 
@@ -1419,7 +1671,7 @@ export function predictedSizeTouches(deck: Deck, op: DeckOp): Touch[] {
 	}
 
 	for (const node of nodes) {
-		if (node.txStyles !== undefined) out.push(slideTouch(node.ref, { kind: "node" }))
+		if (scales && node.txStyles !== undefined) out.push(slideTouch(node.ref, { kind: "node" }))
 
 		for (const each of node.shapes) shape(node, each, true)
 	}
@@ -1507,11 +1759,14 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 	const gallery = GALLERY.get(deck)
 	const reading = designReadingOf(context)
 	const restoring = RESTORE.get(op)
-	let recorded: { readonly values: unknown[]; readonly scale: number } | undefined
+	let recorded: ScaledContent | undefined
 	let moved: PageMapping | undefined
 
 	if (gallery !== undefined && [...gallery.keys()].some(ref => deck.masters.includes(ref)) && reading === undefined)
 		return refused("notImplemented", "design parts in this session")
+
+	// An undo puts every box back itself (its inverse's own ops).
+	const resized = restoring === undefined ? resizedGallery(deck, { cx, cy }) : new Map<SlideNode, SlideNode>()
 
 	if (op.scale !== "none") {
 		const unparsed = allParsed(deck)
@@ -1523,9 +1778,11 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 		const s = op.scale === "ensureFit" ? Math.min(cx / from.cx, cy / from.cy) : Math.max(cx / from.cx, cy / from.cy)
 		const dx = (cx - from.cx * s) / 2
 		const dy = (cy - from.cy * s) / 2
-		const nodes = scaledNodes(deck, gallery)
+		const all = deckNodes(deck)
 
-		if (isRefused(nodes)) return nodes
+		if (isRefused(all)) return all
+
+		const nodes = all.filter(node => !resized.has(node) && (deck.format === "pptx" || designOf(deck, node) === undefined))
 
 		// A locked shape is written as its source: it follows the change when only its box moves and scales (its box
 		// rewritten, as a move of it is), else the change is refused naming it, never leaving it behind.
@@ -1556,7 +1813,10 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 				if (shape.xfrm === undefined) continue
 
 				scaled.push({ node, shape, xfrm: shape.xfrm })
-				shape.xfrm = scaledXfrm(shape.xfrm, s, dx, dy)
+
+				const next = scaledXfrm(shape.xfrm, s, dx, dy)
+
+				shape.xfrm = shape.kind === "grpSp" ? withChildSpace(next, shape.xfrm) : next
 				boxes.set(shape, { before: scaled[scaled.length - 1]?.xfrm ?? shape.xfrm, after: shape.xfrm })
 				touches.push({ kind: "shape", slide: node.ref, shape: shape.id, dirt: { kind: "xfrm" } })
 				node.revision++
@@ -1573,18 +1833,13 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 
 			scaleContent(deck, nodes, scaler, boxes, touches)
 			scaleText(deck, s)
-			recorded = { values: scaler.values, scale: s }
-		}
-
-		// The inverse puts every xfrm back exactly (scaling back would round).
-		for (const { node, shape, xfrm } of scaled) {
-			if (shape.synthetic !== true)
-				inverse.push({ family: "shape", kind: "setXfrm", target: { slide: node.ref, id: shape.id }, xfrm })
+			recorded = { nodes: nodes.map(node => node.ref), values: scaler.values, scale: s }
 		}
 	} else {
-		const nodes = restoring === undefined ? [] : scaledNodes(deck, gallery)
+		const refs = restoring?.nodes ?? []
+		const nodes = refs.flatMap(ref => deck.nodes.get(ref) ?? [])
 
-		if (isRefused(nodes)) return nodes
+		if (nodes.length !== refs.length) return refused("notFound", "a node the size change scaled")
 
 		// First: the walk below visits the shapes in the order it recorded their values in.
 		for (const [ref, held] of footersBack ?? []) {
@@ -1596,11 +1851,39 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 			node.revision++
 		}
 
-		if (restoring !== undefined) {
+		if (restoring !== undefined && restoring.scale !== 1) {
 			scaleContent(deck, nodes, new ContentScaler(undefined, restoring.values), new Map(), touches)
 			scaleText(deck, 1 / restoring.scale)
 		}
 	}
+
+	// Gallery nodes as generated follow the size.
+	for (const [node, next] of resized) {
+		node.shapes.forEach((shape, index) => {
+			const xfrm = next.shapes[index]?.xfrm
+
+			if (shape.xfrm === undefined || xfrm === undefined) return
+
+			scaled.push({ node, shape, xfrm: shape.xfrm })
+			shape.xfrm = xfrm
+			touches.push({ kind: "shape", slide: node.ref, shape: shape.id, dirt: { kind: "xfrm" } })
+		})
+		node.revision++
+	}
+
+	// The inverse puts every xfrm back exactly (scaling back would round); FOOTERS_BACK a master's fields a slide shows.
+	const priors = new Map<SlideRef, { readonly id: number; readonly xfrm: Xfrm }[]>()
+
+	for (const { node, shape, xfrm } of scaled) {
+		if (shape.synthetic === true) continue
+
+		const boxes = priors.get(node.ref)
+
+		if (boxes === undefined) priors.set(node.ref, [{ id: shape.id, xfrm }])
+		else boxes.push({ id: shape.id, xfrm })
+	}
+
+	for (const [slide, xfrms] of priors) inverse.push({ family: "shape", kind: "setXfrms", slide, xfrms, exact: true })
 
 	const undone = MOVES_BACK.get(op)
 
@@ -1609,8 +1892,8 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 	deck.size = { cx, cy, ...(op.type === undefined ? {} : { type: op.type }) }
 	deck.revision++
 
-	// Gallery masters follow the size: their parts made again.
-	for (const design of gallery?.values() ?? []) {
+	// ODP: gallery masters follow the size, their pages made again.
+	for (const design of deck.format === "odp" ? (gallery?.values() ?? []) : []) {
 		if (!deck.masters.includes(design.master) || reading === undefined) continue
 
 		const refusal = holdGallery(deck, design, reading, true)
@@ -1641,7 +1924,7 @@ function setSize(deck: Deck, op: SetSize, context: ApplyContext): ApplyResult<Se
 		scale: "none"
 	}
 
-	if (recorded !== undefined) RESTORE.set(back, recorded)
+	RESTORE.set(back, recorded ?? { nodes: [], values: [], scale: 1 })
 	if (moved !== undefined) MOVES_BACK.set(back, moved)
 	if (footers.size > 0) FOOTERS_BACK.set(back, footers)
 
@@ -1840,6 +2123,69 @@ function stylesState(deck: Deck): StylesState {
 	STYLES.set(deck, state)
 
 	return state
+}
+
+// Whether an ODP deck's styles.xml is not the base file's any more (a change no save has written yet).
+export function stylesChangedSinceBase(deck: Deck): boolean {
+	const state = deck.format === "odp" ? stylesState(deck) : undefined
+
+	return state !== undefined && state.current !== state.base
+}
+
+// What the size changes in effect made of the deck since its base file was read, as a save's snapshot finds it.
+export interface SizeState {
+	readonly epoch: number
+	readonly scale: number
+	readonly moves: number
+	readonly mapping: PageMapping
+	readonly styles: object
+}
+
+export function sizeStateOf(deck: Deck): SizeState {
+	const moved = BOX_MOVES.get(deck)
+	const epoch = baseEpoch(deck)
+
+	return {
+		epoch,
+		scale: textScaleOf(deck),
+		moves: moved?.epoch === epoch ? moved.moves : 0,
+		mapping: pageMappingSinceBase(deck),
+		styles: stylesState(deck).current
+	}
+}
+
+// Whether a size change that moved or scaled the content as the snapshot `saved` found the deck was taken back since
+// (while the save uploaded).
+export function sizeTakenBack(deck: Deck, saved: SizeState): boolean {
+	const moved = BOX_MOVES.get(deck)
+
+	return saved.moves !== 0 && moved?.epoch === saved.epoch && moved.moves < saved.moves
+}
+
+// The deck moved onto the reading at `epoch`, the file a save made of `saved` (none: not known): what a size change did
+// or undid since that snapshot (while the save uploaded) is all that is in effect against it.
+export function rebaseSizeState(deck: Deck, saved: SizeState | undefined, epoch: number): void {
+	EPOCHS.set(deck, epoch)
+
+	if (saved === undefined) return
+
+	const text = TEXT_SCALES.get(deck)
+	const moved = BOX_MOVES.get(deck)
+	const styles = STYLES.get(deck)
+
+	if (text?.epoch === saved.epoch) TEXT_SCALES.set(deck, { epoch, scale: whole(text.scale / saved.scale) })
+
+	if (moved?.epoch === saved.epoch) {
+		const scale = whole(moved.mapping.scale / saved.mapping.scale)
+
+		BOX_MOVES.set(deck, {
+			epoch,
+			moves: moved.moves - saved.moves,
+			mapping: { scale, dx: moved.mapping.dx - saved.mapping.dx * scale, dy: moved.mapping.dy - saved.mapping.dy * scale }
+		})
+	}
+
+	if (styles?.epoch === saved.epoch) STYLES.set(deck, { epoch, base: saved.styles, current: styles.current })
 }
 
 // The styles.xml bytes the save writes for an ODP deck an undo put back in a state the file had before a save since.

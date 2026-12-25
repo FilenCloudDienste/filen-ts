@@ -237,6 +237,47 @@ describe("Colors and Fonts on a pptx deck", () => {
 		h.close()
 	})
 
+	it("draws a gallery theme's custom colours after the theme leaves the deck and an undo or redo brings it back", async () => {
+		const h = await editHarness(await designDeck(["title", "obj"]))
+		const deck = h.session.deck
+		const slide = deck.slides[1]
+		const theme = (id: string): DeckOp => ({
+			family: "design",
+			kind: "setTheme",
+			theme: { kind: "gallery", id, variant: 0 },
+			slides: [...deck.slides]
+		})
+		const colored = (lt1: string): DeckOp =>
+			themeColorsOp(deck.masters[1] as SlideRef, { ...COLORS, name: lt1, colors: { ...COLORS.colors, lt1 } })
+
+		if (slide === undefined) throw new Error("no slide")
+
+		// Rendered at every step, as the page shows it: a drawn theme is kept by its revision.
+		const drawn = async (step: Promise<unknown>): Promise<unknown> => {
+			await step
+
+			return (await viewCapability.render(h.context, [slide]))[0]?.background.paints
+		}
+		const paint = (color: number): unknown => [{ kind: "solid", color }]
+
+		expect(await drawn(run(h, theme("slate")))).toEqual(paint(0xffffffff))
+		expect(await drawn(run(h, colored("FFEEDD")))).toEqual(paint(0xffeeddff))
+		await drawn(run(h, theme("ember")))
+		expect(await drawn(h.undo())).toEqual(paint(0xffeeddff))
+		expect(await drawn(run(h, colored("00FF00")))).toEqual(paint(0x00ff00ff))
+		expect(await drawn(run(h, { family: "design", kind: "setVariant", master: deck.masters[1] as SlideRef, variant: 3 }))).not.toEqual(
+			paint(0x00ff00ff)
+		)
+		expect(await drawn(h.undo())).toEqual(paint(0x00ff00ff))
+
+		// Back before the theme, and on it again with other colours.
+		for (let step = 0; step < 3; step++) await drawn(h.undo())
+
+		expect(await drawn(h.redo())).toEqual(paint(0xffffffff))
+		expect(await drawn(run(h, colored("0000FF")))).toEqual(paint(0x0000ffff))
+		h.close()
+	})
+
 	it("refuses colours that are no six hex digits", async () => {
 		const h = await editHarness(await designDeck(["title"]))
 		const result = await h.command(themeColorsOp(masterOf(h), { ...COLORS, colors: { ...COLORS.colors, accent1: "red" } }))

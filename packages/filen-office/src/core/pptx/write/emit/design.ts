@@ -9,6 +9,7 @@ import {
 } from "../../../presentation/edit/apply/design"
 import { customTheme, customThemes } from "../../../presentation/edit/themeScheme"
 import type { DeckChanges } from "../../../presentation/edit/apply"
+import type { RawPart } from "../../../presentation/edit/ops"
 import { refused, type Background, type Deck, type Refused, type SlideNode, type SlideRef } from "../../../presentation/model"
 import { isRefused } from "../../../presentation/refusal"
 import { colorXml, fillXml } from "../../../presentation/render/markup"
@@ -185,18 +186,6 @@ export async function spliceDesign(input: DesignSpliceInput): Promise<Refused | 
 		const refusal = writeSize(input, document)
 
 		if (refusal !== undefined) return refusal
-
-		// The gallery masters the package has, made again at the new size.
-		for (const master of masters) {
-			const design = gallery.get(master.ref)
-			const at = base.find(entry => partKey(entry.part) === partKey(zipName(master.part)))
-
-			if (design === undefined || at === undefined) continue
-
-			const rewritten = await rewriteGallery(input, design, at)
-
-			if (rewritten !== undefined) return rewritten
-		}
 	}
 
 	if (added.length === 0 && removed.length === 0) return undefined
@@ -396,14 +385,26 @@ async function addGallery(input: DesignSpliceInput, design: GalleryDesign, maste
 
 	masterRelationships.add(THEME_RELATIONSHIP, names.theme, false, `rId${String(layouts.length + 1)}`)
 
-	// The gallery's own first: a layout added as a copy of one copies it as written here.
-	for (const { name, type } of own.values()) {
+	const addOwn = async (name: string, type: FilenLayoutType): Promise<void> => {
 		writer.add(name, PART_CONTENT_TYPES.slideLayout, encodeUtf8(XML_DECLARATION + layoutXml(type, deck.size, design.layoutNames)))
 		;(await writer.loadRelationships(name)).add(SLIDE_MASTER_RELATIONSHIP, names.master, false, "rId1")
 	}
 
+	// The gallery's own first: a layout added as a copy of one copies it as written here.
+	for (const { name, type } of own.values()) await addOwn(name, type)
+
+	const addSource = async (name: string): Promise<boolean> => {
+		const type = LAYOUT_TYPES[design.names.layouts.findIndex(each => partKey(zipName(each)) === partKey(name))]
+
+		if (type === undefined) return false
+
+		await addOwn(name, type)
+
+		return true
+	}
+
 	for (const [index, node] of layouts.entries()) {
-		const name = own.get(node.ref)?.name ?? (await addedLayout(input, node, names.master))
+		const name = own.get(node.ref)?.name ?? (await addedLayout(input, node, names.master, addSource))
 
 		if (isRefused(name)) return name
 
@@ -430,16 +431,32 @@ function ownLayouts(
 	return own
 }
 
-// A layout the Slide Master view put on a master this step adds, written by the splice.
-async function addedLayout(input: DesignSpliceInput, node: SlideNode, masterName: string): Promise<string | Refused> {
-	if (input.addLayout === undefined) return refused("failed", `The new layout ${node.part} has no writer`)
+// A layout the Slide Master view put on a master this step adds, written by the splice. A copy of a layout since deleted
+// from that master is made from the part `addSource` adds for it (false: none of the master's), in the package only
+// while it is copied.
+async function addedLayout(
+	input: DesignSpliceInput,
+	node: SlideNode,
+	masterName: string,
+	addSource: (name: string) => Promise<boolean>
+): Promise<string | Refused> {
+	const { writer, addLayout } = input
 
-	return input.addLayout(node, masterName)
+	if (addLayout === undefined) return refused("failed", `The new layout ${node.part} has no writer`)
+
+	const source = node.src?.format === "pptx" ? zipName(node.src.part) : undefined
+	const lent = source !== undefined && !writer.opc.has(source) && !writer.isAdded(source) && (await addSource(source))
+	const name = await addLayout(node, masterName)
+
+	if (lent) writer.remove(source)
+
+	return name
 }
 
 // A master of another deck a paste held (its parts under this deck's names, the master first): every part added with
-// its relationships but a layout the model took off it (and what only such layouts reach), a layout the Slide Master
-// view put on it written from the model, the master's layout list in the model's order with ids from `masterId` on.
+// its relationships but a layout the model took off it (and what only such layouts reach, unless a copy of one is on the
+// master), a layout the Slide Master view put on it written from the model, the master's layout list in the model's order
+// with ids from `masterId` on.
 async function addForeign(input: DesignSpliceInput, design: ForeignDesign, masterId: number): Promise<Refused | undefined> {
 	const { writer, deck } = input
 	const [master] = design.parts
@@ -482,7 +499,18 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 	const left = new Set<string>()
 
 	if (dropped.size > 0) {
-		const reached = reach([partKey(masterName)], dropped)
+		const copied = layouts.flatMap(node => {
+			const source = node.src?.format === "pptx" ? partKey(zipName(node.src.part)) : ""
+
+			return dropped.has(source) ? (relationshipsOf.get(source) ?? []) : []
+		})
+		const reached = reach(
+			[
+				partKey(masterName),
+				...copied.flatMap(({ external, partName }) => (external || partName === undefined ? [] : [partKey(partName)]))
+			],
+			dropped
+		)
 
 		for (const key of reach([...dropped], new Set())) if (!reached.has(key)) left.add(key)
 	}
@@ -499,7 +527,7 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 		else if (!writer.claim(name)) return refused("failed", `The design part ${name} is taken`)
 	}
 
-	for (const part of parts) {
+	const addPart = async (part: RawPart): Promise<void> => {
 		const name = zipName(part.name)
 		const bytes = customTheme(deck, part.name)?.bytes ?? part.bytes
 		const relationships = await writer.loadRelationships(name)
@@ -522,6 +550,17 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 			else relationships.add(relationship.type, target, relationship.external, relationship.id)
 		}
 	}
+	const addSource = async (name: string): Promise<boolean> => {
+		const part = dropped.has(partKey(name)) ? design.parts.find(each => partKey(zipName(each.name)) === partKey(name)) : undefined
+
+		if (part === undefined) return false
+
+		await addPart(part)
+
+		return true
+	}
+
+	for (const part of parts) await addPart(part)
 
 	// The master's layout list: an entry of a layout the model keeps as written (its id from `masterId` on), one for a
 	// layout the Slide Master view added to it.
@@ -563,7 +602,7 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 			continue
 		}
 
-		const name = await addedLayout(input, node, masterName)
+		const name = await addedLayout(input, node, masterName, addSource)
 
 		if (isRefused(name)) return name
 
@@ -580,35 +619,6 @@ async function addForeign(input: DesignSpliceInput, design: ForeignDesign, maste
 		editor.replace(list, `<${q("sldLayoutIdLst")}>${entries.join("")}</${q("sldLayoutIdLst")}>`)
 		writer.replace(masterName, editor.serialize())
 	}
-
-	return undefined
-}
-
-// A gallery master the package has, made again at the deck's size under the ids and relationships its list has as
-// this save writes it (a layout the Slide Master view added or took off since among them). The gallery's own layouts
-// the model keeps are made again; one the view added is the model's, written by the splice.
-async function rewriteGallery(input: DesignSpliceInput, design: GalleryDesign, at: BaseMaster): Promise<Refused | undefined> {
-	const { writer, deck } = input
-	const theme = filenTheme(design.themeId)
-
-	if (theme === undefined) return refused("unsupported", `theme ${design.themeId}`)
-
-	const written = parseXml(encodeUtf8(await writer.writtenText(at.part)))
-	const r = partReader(written)
-	const entries = r.children(r.child(written.documentElement(), G.P, "sldLayoutIdLst"), G.P, "sldLayoutId")
-	const layoutRefs = entries.map(entry => ({ id: r.int(entry, "id") ?? 0, rId: r.rel(entry, "id") ?? "" }))
-	const rewrite = async (name: string, markup: string): Promise<void> => {
-		// Through the part's editor (its other edits in this save made over): the root as the gallery wrote it.
-		const document = await writer.loadDocument(name)
-
-		writer.editor(name).setContent(document.documentElement(), markup.slice(markup.indexOf(">") + 1, markup.lastIndexOf("</")))
-	}
-
-	await rewrite(at.part, masterXml(theme, design.variant, deck.size, layoutRefs))
-	writer.replace(zipName(design.names.theme), galleryThemeBytes(deck, design, theme))
-
-	for (const { name, type } of ownLayouts(design, layoutsOf(deck, design.master)).values())
-		if (writer.exists(name) && !writer.isAdded(name)) await rewrite(name, layoutXml(type, deck.size, design.layoutNames))
 
 	return undefined
 }

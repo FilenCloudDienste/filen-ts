@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest"
 import { openPptx } from "../core/pptx/package"
 import { bytesSource } from "../core/opc/index"
 import type { DeckOp } from "../core/presentation/edit/ops"
-import type { Background, SlideNode, Xfrm } from "../core/presentation/model"
+import type { Background, SlideNode, SlideRef, Xfrm } from "../core/presentation/model"
+import { customPathPreset, linePath, motionBehaviors, writeEditablePath } from "../core/anim/motionEdit"
+import { addEffectsOp, slideEffects } from "../core/presentation/edit/commands/timing"
+import { odpParts } from "../dom/presentation/engine/open/odp"
+import { authoringHarness } from "./animAuthoringFixtures"
+import { odpBytes, page } from "./odpFixtures"
+import { buildPptx, sp, xfrm } from "./pptxFixtures"
 import { editHarness, type EditHarness } from "./presentationEditFixtures"
 import { danglingReferences, partsOf, rebaseSession, saveEdits, text } from "./pptxWriteFixtures"
 import { designDeck, designOdp } from "./presentationDesignFixtures"
@@ -610,5 +616,105 @@ describe("the file's own theme on an ODP deck", () => {
 			cx: 9_144_000,
 			cy: 6_858_000
 		})
+	})
+})
+
+// A connector glued to two boxes, behind both, between them or in front of both.
+describe("a scaled slide size taken back", () => {
+	const TO_4X3: DeckOp = { family: "design", kind: "setSize", cx: 9_144_000, cy: 6_858_000, scale: "ensureFit" }
+	const E = 914_400
+	const RECT = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+	const PPTX = {
+		a: sp(2, "A", undefined, xfrm(E, E, E, E) + RECT),
+		b: sp(3, "B", undefined, xfrm(4 * E, 3 * E, E, E) + RECT),
+		c:
+			'<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="4" name="C"/><p:cNvCxnSpPr><a:stCxn id="2" idx="3"/><a:endCxn id="3" idx="1"/></p:cNvCxnSpPr>' +
+			`<p:nvPr/></p:nvCxnSpPr><p:spPr>${xfrm(2 * E, 1.5 * E, 2 * E, 2 * E)}<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom></p:spPr></p:cxnSp>`
+	}
+	const rect = (name: string, x: string, y: string): string =>
+		`<draw:rect draw:name="${name}" xml:id="${name}" draw:id="${name}" svg:x="${x}" svg:y="${y}" svg:width="2cm" svg:height="2cm"/>`
+	const ODP = {
+		a: rect("A", "1cm", "1cm"),
+		b: rect("B", "8cm", "5cm"),
+		c:
+			'<draw:connector draw:name="C" draw:type="standard" draw:start-shape="A" draw:start-glue-point="1" draw:end-shape="B" draw:end-glue-point="3" ' +
+			'svg:x1="3cm" svg:y1="2cm" svg:x2="8cm" svg:y2="6cm" svg:d="M3000 2000h2500v4000h2500" svg:viewBox="0 0 5001 4001"><text:p/></draw:connector>'
+	}
+
+	for (const format of ["pptx", "odp"] as const)
+		for (const order of ["cab", "acb", "abc"])
+			it(`keeps the glue of a connector (${format}, ${order}), which then follows its box`, async () => {
+				const of = format === "pptx" ? PPTX : ODP
+				const shapes = [...order].map(key => of[key as keyof typeof of]).join("")
+				const d = await driveSession(
+					format === "pptx" ? buildPptx({ slides: [{ shapes }] }) : odpBytes({ body: page(shapes) }),
+					format
+				)
+				const deck = d.session.deck
+				const slide = deck.slides[0] as SlideRef
+				const [node] = await (format === "pptx" ? pptxParts(deck) : odpParts(deck))!.parseAll().then(() => [deck.nodes.get(slide)])
+				const state = (): unknown =>
+					structuredClone(
+						node?.shapes.map(({ name, connection, props, xfrm: box }) => ({ name, connection, geometry: props?.geometry, box }))
+					)
+				const before = state()
+
+				expect(await d.command(TO_4X3)).toMatchObject({ ok: true })
+
+				const sized = state()
+
+				for (let round = 0; round < 2; round++) {
+					expect(await d.undo()).toMatchObject({ ok: true, dirty: false })
+					expect(state()).toEqual(before)
+					expect(await d.redo()).toMatchObject({ ok: true })
+					expect(state()).toEqual(sized)
+				}
+
+				await d.undo()
+
+				const b = node?.shapes.find(shape => shape.name === "B")
+				const line = (): Xfrm | undefined => node?.shapes.find(shape => shape.name === "C")?.xfrm
+				const width = line()?.cx ?? 0
+
+				expect(
+					await d.command({
+						family: "shape",
+						kind: "setXfrm",
+						target: { slide, id: b?.id ?? 0 },
+						xfrm: { ...(b?.xfrm as Xfrm), x: (b?.xfrm?.x ?? 0) + 720_000 }
+					})
+				).toMatchObject({ ok: true })
+				expect(line()?.cx).toBe(width + 720_000)
+			})
+
+	it("leaves a locked motion path where it is", async () => {
+		const h = await authoringHarness()
+		const slide = h.session.deck.slides[0] as SlideRef
+		const motion = async () => motionBehaviors((await h.slide(0)).timing).at(-1)
+		const preset = customPathPreset(writeEditablePath(linePath({ x: 0, y: 0 }, { x: 0.2, y: 0 })))
+
+		const effects = slideEffects((await h.slide(0)).timing)
+
+		if (effects.kind === "unsupported") throw new Error(effects.detail)
+
+		const added = addEffectsOp(slide, effects.rows, [{ id: 4 }], { preset, aspect: 16 / 9 })
+
+		if (added === undefined) throw new Error("no effect")
+
+		await run(h, added)
+
+		const made = await motion()
+
+		if (made?.path === undefined) throw new Error("no path")
+
+		await run(h, { family: "motionPath", kind: "setPath", slide, node: made.node, path: made.path, pathEditMode: "fixed" })
+
+		const locked = await motion()
+
+		await run(h, TO_4X3)
+		expect(await motion()).toEqual(locked)
+		expect(await h.undo()).toMatchObject({ ok: true })
+		expect(await motion()).toEqual(locked)
+		h.close()
 	})
 })
