@@ -174,8 +174,11 @@ function presetGeometry(geometry: Geometry | undefined): MorphGeometry | undefin
 	return { kind: "preset", program: PRESET_GEOMETRY[geometry.preset] ?? "", adjust }
 }
 
-// The paths a drawing draws, in fractions of its frame.
-function drawnGeometry(drawing: DrawingData, items: readonly number[]): MorphGeometry {
+// The paths a layer's drawing draws, in fractions of its frame and before the shape's flips, which the drawing's item
+// matrices hold (its rotation is in the layer's matrix).
+function drawnGeometry({ drawing, box }: SlideLayer, items: readonly number[]): MorphGeometry {
+	const flipH = box?.xfrm.flipH === true
+	const flipV = box?.xfrm.flipV === true
 	const sx = drawing.width > 0 ? 1 / drawing.width : 0
 	const sy = drawing.height > 0 ? 1 / drawing.height : 0
 
@@ -195,8 +198,10 @@ function drawnGeometry(drawing: DrawingData, items: readonly number[]): MorphGeo
 				for (let n = 0; n < (PATH_COMMAND_COORDS[command] ?? 0); n += 2) {
 					const x = drawing.coords[coord + n] ?? 0
 					const y = drawing.coords[coord + n + 1] ?? 0
+					const drawnX = (a * x + c * y + e) * sx
+					const drawnY = (b * x + d * y + ff) * sy
 
-					coords.push((a * x + c * y + e) * sx, (b * x + d * y + ff) * sy)
+					coords.push(flipH ? 1 - drawnX : drawnX, flipV ? 1 - drawnY : drawnY)
 				}
 
 				coord += PATH_COMMAND_COORDS[command] ?? 0
@@ -213,7 +218,7 @@ function drawnGeometry(drawing: DrawingData, items: readonly number[]): MorphGeo
 }
 
 // A plain shape's vector look: its preset with adjust values where the model knows them (`geometry`), else its
-// paths as drawn.
+// drawn paths.
 export function morphVector(shape: ShapeNode, layer: SlideLayer, geometry: Geometry | undefined): MorphVector | undefined {
 	if (shape.kind !== "sp" || layer.shape.id !== shape.id) return undefined
 
@@ -222,7 +227,7 @@ export function morphVector(shape: ShapeNode, layer: SlideLayer, geometry: Geome
 	if (look === undefined) return undefined
 
 	return {
-		geometry: presetGeometry(geometry) ?? drawnGeometry(layer.drawing, look.paths),
+		geometry: presetGeometry(geometry) ?? drawnGeometry(layer, look.paths),
 		...(look.fill === undefined ? {} : { fill: look.fill }),
 		...(look.line === undefined ? {} : { line: look.line })
 	}

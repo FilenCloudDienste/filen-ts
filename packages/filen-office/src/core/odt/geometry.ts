@@ -812,9 +812,13 @@ export function svgPath(data: string): SubPath[] {
 	const number = (): number => {
 		const token = tokens[at++]
 
-		if (token === undefined || /[A-Za-z]/.test(token)) throw new GeometryError("Path data ends inside a command")
+		if (token === undefined || /^[A-Za-z]$/.test(token)) throw new GeometryError("Path data ends inside a command")
 
-		return Number(token)
+		const value = Number(token)
+
+		if (!Number.isFinite(value)) throw new GeometryError("Path data holds a number out of range")
+
+		return value
 	}
 
 	while (at < tokens.length) {

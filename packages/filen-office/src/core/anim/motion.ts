@@ -53,17 +53,17 @@ export function parseMotionPath(path: string, aspect: number, maxSegments: numbe
 		ys.push(py)
 	}
 	const number = (): number | undefined => {
-		if (token === undefined || /[A-Za-z]/u.test(token)) return undefined
+		if (token === undefined || /^[A-Za-z]$/u.test(token)) return undefined
 
 		const value = Number(token)
 
 		token = next()
 
-		return value
+		return Number.isFinite(value) ? value : undefined
 	}
 
 	while (token !== undefined) {
-		if (/[A-Za-z]/u.test(token)) {
+		if (/^[A-Za-z]$/u.test(token)) {
 			command = token
 			token = next()
 

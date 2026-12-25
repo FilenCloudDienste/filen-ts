@@ -222,6 +222,16 @@ describe("enhanced geometry", () => {
 		expect(() => evaluator(chain(5000)).value("?f5000")).toThrow(GeometryError)
 	})
 
+	it("reads svg:d coordinates in exponent form", () => {
+		expect(svgPath("M 0 1E-5 L 100 -2.5e-6 Z")[0]?.segments).toEqual([
+			{ kind: "M", x: 0, y: 1e-5 },
+			{ kind: "L", x: 100, y: -2.5e-6 },
+			{ kind: "Z" }
+		])
+		expect(() => svgPath("M 0 0 L 1e999 0")).toThrow(GeometryError)
+		expect(() => svgPath("M 0 0 L 100 Z")).toThrow(GeometryError)
+	})
+
 	it("reads SVG path data, relative commands and arcs included", () => {
 		const [path] = svgPath("m 10 10 h 10 v 10 a 5 5 0 0 1 -10 0 z")
 

@@ -2,7 +2,11 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Transition } from "../core/anim/model"
 import { planMorph, type MorphShape } from "../core/anim/morph"
+import { morphShapes } from "../core/anim/morphShapes"
+import { drawingDataOf } from "../core/drawingml/data"
+import { boxMatrix, DrawingList, ItemKind } from "../core/drawingml/displayList"
 import { slideRef } from "../core/presentation/model"
+import type { SlideLayer } from "../core/presentation/output"
 import { composeSlide, slideDraws } from "../react/presentation/show/webgl/compose"
 import { GlDevice, type GlTexture } from "../react/presentation/show/webgl/device"
 import { warmWebgl, webglTransitions } from "../react/presentation/show/webgl/index"
@@ -611,6 +615,136 @@ describe("morphing outlines", () => {
 		// The local centre lands on the incoming box's centre.
 		expect(a * 100 + c * 50 + e).toBeCloseTo(300, 6)
 		expect(b * 100 + d * 50 + f).toBeCloseTo(150, 6)
+	})
+
+	describe("draws a flipped freeform's outline where its bitmap is", () => {
+		const ref = slideRef(300)
+		const node = { id: 2, name: "Freeform 1", hidden: false, kind: "sp" } as const
+
+		interface Placed {
+			readonly x: number
+			readonly y: number
+			readonly rot: number
+			readonly flipH: boolean
+			readonly flipV: boolean
+		}
+
+		const upright: Placed = { x: 10, y: 20, rot: 0, flipH: false, flipV: false }
+
+		// As rendered: the layer matrix holds the place and the rotation, the drawing's item matrix the flips.
+		function freeform(place: Placed): SlideLayer {
+			const list = new DrawingList()
+
+			list.width = 100
+			list.height = 50
+			list.moveTo(0, 0)
+			list.lineTo(25, 50)
+			list.lineTo(0, 30)
+			list.close()
+			list.addItem(ItemKind.PATH, boxMatrix(0, 0, 100, 50, 0, place.flipH, place.flipV), 0, 0, 100, 50, 0, 0, 0, -1, -1, -1, 0, 0)
+
+			return {
+				shape: { slide: ref, id: 2 },
+				drawing: { ...drawingDataOf(list), paints: [{ kind: "solid", color: 0xff0000ff }] },
+				matrix: boxMatrix(place.x, place.y, 100, 50, place.rot, false, false),
+				role: "shape",
+				box: {
+					id: 2,
+					xfrm: {
+						x: place.x * 9525,
+						y: place.y * 9525,
+						cx: 952500,
+						cy: 476250,
+						rot: place.rot * 60000,
+						flipH: place.flipH,
+						flipV: place.flipV
+					}
+				}
+			}
+		}
+
+		function transformed(m: readonly number[], coords: ArrayLike<number>): number[] {
+			const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = m
+			const out: number[] = []
+
+			for (let n = 0; n < coords.length; n += 2) {
+				const x = coords[n] ?? 0
+				const y = coords[n + 1] ?? 0
+
+				out.push(a * x + c * y + e, b * x + d * y + f)
+			}
+
+			return out
+		}
+
+		function bitmapPoints(layer: SlideLayer): number[] {
+			return transformed(layer.matrix, transformed([...layer.drawing.itemFloats.subarray(0, 6)], layer.drawing.coords))
+		}
+
+		function outlinePoints(from: Placed, to: Placed, t: number): number[] {
+			const describe = (place: Placed): MorphShape | undefined =>
+				morphShapes([node], {
+					ref,
+					index: 0,
+					revision: 1,
+					hidden: false,
+					background: freeform(upright).drawing,
+					layers: [freeform(place)],
+					notesText: "",
+					animated: false
+				})?.[0]
+			const a = describe(from)
+			const b = describe(to)
+
+			if (a?.vector === undefined || b?.vector === undefined) throw new Error("not a plain shape")
+
+			const plan = vectorPlan(a.vector, b.vector)
+
+			if (plan?.kind !== "custom") throw new Error("no outline to morph")
+
+			const box = vectorBox(a, b, t)
+
+			return transformed(box.place, framePaths(plan, box, t)[0]?.coords ?? [])
+		}
+
+		function expectPoints(actual: readonly number[], expected: readonly number[]): void {
+			expect(actual).toHaveLength(expected.length)
+
+			for (const [k, value] of expected.entries()) expect(actual[k]).toBeCloseTo(value, 3)
+		}
+
+		const moved = { x: 300, y: 200 }
+		const cases: Record<string, readonly [Placed, Placed]> = {
+			"not flipped": [upright, { ...upright, ...moved }],
+			"flipped horizontally": [
+				{ ...upright, flipH: true },
+				{ ...upright, ...moved, flipH: true }
+			],
+			"flipped vertically": [
+				{ ...upright, flipV: true },
+				{ ...upright, ...moved, flipV: true }
+			],
+			"flipped both ways": [
+				{ ...upright, flipH: true, flipV: true },
+				{ ...upright, ...moved, flipH: true, flipV: true }
+			],
+			"rotated and flipped": [
+				{ ...upright, rot: 30, flipH: true },
+				{ ...upright, ...moved, rot: 75, flipV: true }
+			],
+			"flipped on the outgoing slide only": [
+				{ ...upright, flipH: true },
+				{ ...upright, ...moved }
+			],
+			"flipped on the incoming slide only": [upright, { ...upright, ...moved, flipV: true }]
+		}
+
+		for (const [label, [from, to]] of Object.entries(cases)) {
+			it(label, () => {
+				expectPoints(outlinePoints(from, to, 0), bitmapPoints(freeform(from)))
+				expectPoints(outlinePoints(from, to, 1), bitmapPoints(freeform(to)))
+			})
+		}
 	})
 })
 

@@ -50,6 +50,30 @@ function at(path: string, progress: number): [number, number] {
 }
 
 describe("motion path attribute", () => {
+	it("plays coordinates in exponent form", () => {
+		const expectAt = (path: string, progress: number, x: number, y: number): void => {
+			const [px, py] = at(path, progress)
+
+			expect(px).toBeCloseTo(x, 4)
+			expect(py).toBeCloseTo(y, 4)
+		}
+
+		// As PowerPoint writes a preset path that starts next to the shape's own place.
+		expectAt("M -3.54167E-6 -4.81481E-6 L 0.39037 -0.00069 ", 0, 0, 0)
+		expectAt("M -3.54167E-6 -4.81481E-6 L 0.39037 -0.00069 ", 0.5, 0.195183, -0.000347)
+		expectAt("M 0 0 L 0.25 3.7037E-7 E", 0.5, 0.125, 0)
+		expectAt("M 0 0 L 0.25 3.7037e-7 L 0.25 0.5 E", 1, 0.25, 0.5)
+		expect(parseMotionPath("M 0 0 C 0.1 0 0.2 1E-5 0.3 0.3 E", 1, 100).lengths).toHaveLength(CURVE_STEPS + 1)
+		expectAt("M 0 0 C 0.1 0 0.2 1E-5 0.3 0.3 E", 1, 0.3, 0.3)
+	})
+
+	it("ends the played path at a number out of range", () => {
+		const path = parseMotionPath("M 0 0 L 0.25 0 L 1E999 0 L 0.5 0 E", 1, 100)
+
+		expect([...path.points]).toEqual([0, 0, 0.25, 0])
+		expect(path.total).toBe(0.25)
+	})
+
 	it("reads absolute and relative lines and curves into anchors and segments", () => {
 		const path = ok(readEditablePath("M 0 0 L 0.25 0 c 0 0.1 0.1 0.1 0.1 0 E"))
 

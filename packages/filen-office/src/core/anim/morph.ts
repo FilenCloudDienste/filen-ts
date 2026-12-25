@@ -42,7 +42,7 @@ export interface MorphShape {
 }
 
 // A shape's geometry for morphing it: a preset's program (core/drawingml/geometry, encoded) with the shape's adjust
-// values, or custom paths as drawn (coordinates in fractions of the shape's box).
+// values, or custom paths (coordinates in fractions of the shape's box). Both are before the shape's flips.
 export type MorphGeometry =
 	| { readonly kind: "preset"; readonly program: string; readonly adjust: readonly (readonly [string, number])[] }
 	| { readonly kind: "custom"; readonly paths: readonly MorphPath[] }
