@@ -178,6 +178,9 @@ export async function rebaseOdpDeck(
 
 	if (saved !== undefined) releaseSnapshotOrders(deck, saved)
 
+	// A page the previous reading is still parsing, or is asked for from now on, is read from the saved file.
+	parts.successor = opened.parts
+
 	return opened.parts
 
 	// Whether a page of the source and one of the saved file parse alone (pageFragment) to the same document: the same

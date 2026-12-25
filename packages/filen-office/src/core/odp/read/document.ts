@@ -216,6 +216,10 @@ export class OdpParts {
 	// Charts drawn without some of what their object holds (a trend line, a secondary axis, combined plots).
 	approximatedCharts = 0
 	deck!: Deck
+	// The reading of the saved file that replaced this one (a save's rebase). A caller may hold this one across the
+	// save: a page not read yet is read there, so no page comes from the replaced file, and what the renderer reads
+	// beside such a page is found there.
+	successor: OdpParts | undefined
 	private readonly entries = new Map<string, ZipEntry>()
 	private readonly types = new Map<string, string>()
 	// Pictures' own sizes by part (pictureSizeOf), undefined for one whose header states none.
@@ -298,7 +302,7 @@ export class OdpParts {
 		this.contentTypes = {
 			typeOf: name => {
 				const key = partKey(name)
-				const held = this.types.get(key)
+				const held = this.sniffed(key)
 
 				if (held !== undefined) return held
 
@@ -319,7 +323,12 @@ export class OdpParts {
 
 	// Parsed XML the renderer reads outside the deck's nodes: the charts translated from embedded chart objects.
 	document(part: string): XmlDocument | undefined {
-		return this.documents.get(partKey(part))
+		return this.documents.get(partKey(part)) ?? this.successor?.document(part)
+	}
+
+	// The type a picture's bytes gave it.
+	private sniffed(key: string): string | undefined {
+		return this.types.get(key) ?? this.successor?.sniffed(key)
 	}
 
 	// A rebase's reading keeps the charts `from` translated whose object the saved file holds unchanged (same content.xml
@@ -373,11 +382,19 @@ export class OdpParts {
 		const held = this.deck.nodes.get(ref)
 
 		if (held !== undefined) return Promise.resolve(held)
+		if (this.successor !== undefined) return this.successor.slide(ref, slicing)
 
 		let pending = this.pending.get(ref)
 
 		if (pending === undefined) {
-			pending = this.parsePage(ref, slicing ?? this.slicing).finally(() => this.pending.delete(ref))
+			pending = this.parsePage(ref, slicing ?? this.slicing)
+				.catch((error: unknown) => {
+					// Replaced meanwhile, whatever ended the parse: the page is read from the saved file.
+					if (this.successor !== undefined) return this.successor.slide(ref, slicing)
+
+					throw error
+				})
+				.finally(() => this.pending.delete(ref))
 			this.pending.set(ref, pending)
 		}
 
@@ -418,6 +435,7 @@ export class OdpParts {
 		let read: { readonly node: SlideNode; readonly unread: number }
 
 		await this.readFormulas(fragment, slicing)
+		this.assertCurrent()
 
 		try {
 			read = this.tally.count(ref, () => this.readPage(ref, fragment, head, images, charts, clips))
@@ -437,6 +455,8 @@ export class OdpParts {
 			for (const path of charts) await this.translateChart(path, node, slicing)
 			for (const part of images) await this.sniffImage(part)
 			for (const clip of clips) await this.cropPicture(clip)
+
+			this.assertCurrent()
 		} catch (error) {
 			this.tally.release(ref)
 			if (node.notes !== undefined) this.deck.nodes.delete(node.notes)
@@ -448,6 +468,12 @@ export class OdpParts {
 		this.deck.nodes.set(ref, node)
 
 		return node
+	}
+
+	// Ends a parse a save's rebase overtook: its sources name the replaced file, and its notes page's ref may be one the
+	// new reading gives out.
+	private assertCurrent(): void {
+		if (this.successor !== undefined) throw new PresentationError("stale", "the deck was rebased onto its saved file")
 	}
 
 	// The formula objects a page's frames name, read as equations before the page is (a reading is synchronous).
@@ -713,7 +739,7 @@ export class OdpParts {
 	private nextRef(): SlideRef {
 		let ref = this.refs.next()
 
-		while (this.taken?.has(ref) === true) ref = this.refs.next()
+		while (this.taken?.has(ref) === true || this.deck.nodes.has(ref)) ref = this.refs.next()
 
 		return ref
 	}

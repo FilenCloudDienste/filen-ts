@@ -802,6 +802,7 @@ export class PptxParts {
 	}
 
 	private async parse(ref: SlideRef, kind: SlideKind, part: string, slicing?: Slicing): Promise<SlideNode> {
+		const epoch = this.epoch
 		const document = await this.xml(part, slicing)
 		const relationships = await this.opc.relationships(part.slice(1))
 		const themeParts = relatedParts(relationships, "theme")
@@ -845,7 +846,15 @@ export class PptxParts {
 			// A read that does not land gives back what it counted.
 			this.tally.release(ref)
 
-			throw error
+			if (this.epoch === epoch) throw error
+		}
+
+		// A save's rebase landed meanwhile: it moved the sources of the nodes the deck held, not of this one, so the part
+		// is read again from the saved file.
+		if (this.epoch !== epoch) {
+			this.tally.release(ref)
+
+			return await this.parse(ref, kind, part, slicing)
 		}
 
 		this.pairDrawings(unlinked, relationships)
