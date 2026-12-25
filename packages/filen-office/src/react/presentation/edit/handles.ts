@@ -27,7 +27,7 @@ import type { SlideRender } from "../../../core/presentation/output"
 import type { ConnectionEnd, EdgeFractions, PresetGeometry, SlideGuide, SlideRef, Xfrm } from "../../../core/presentation/model"
 import { boxPoint as ownPoint, draggedEnd, routeEnds, sitePoint } from "../../../core/presentation/connectors"
 import { SnapTargets, type Guide, type SnapGrid, type Spacing } from "./guides"
-import { boundsOf, clickTarget, unionBounds, type Bounds, type ClickTarget } from "./selection"
+import { boundsOf, clickTarget, unionBounds, unturned, type Bounds, type ClickTarget } from "./selection"
 
 // One pointer drag on the selection, headless: moving it (copying it with Ctrl), resizing it by a handle of one of
 // its shapes (the rest follow by the same proportions), turning it by that shape's rotate handle, dragging one end of
@@ -145,7 +145,63 @@ export function cropHandles(shape: PlacedShape, emuPerScreenPx: number): readonl
 	return canResize(shape) ? shownHandles(shape.xfrm, emuPerScreenPx) : []
 }
 
-// The handle of a selected shape under a slide point (front shapes first); `grab` and `offset` in EMU. `cropping`:
+// The nearest of `points` within `grab` of a slide point, the last one first; its index.
+function nearestPoint(points: readonly Point[], point: Point, grab: number): number | undefined {
+	let best: number | undefined
+	let nearest = grab
+
+	for (let index = points.length - 1; index >= 0; index--) {
+		const target = points[index] as Point
+		const distance = Math.hypot(target.x - point.x, target.y - point.y)
+
+		if (distance < nearest || (best === undefined && distance === nearest)) {
+			nearest = distance
+			best = index
+		}
+	}
+
+	return best
+}
+
+// The nearest of a box's handles within `grab` of a slide point. A press inside the box reaches a handle over a quarter
+// of the side at most: the middle half of a short side is the box's own. A side too short for handles in its middle
+// leaves its whole length to the corners at the ends of the longer one.
+function nearestHandle(
+	xfrm: Xfrm,
+	handles: readonly DrawingHandle[],
+	point: Point,
+	grab: number
+): { readonly handle: DrawingHandle; readonly distance: number } | undefined {
+	const at = unturned(xfrm, point.x, point.y)
+	const inside = Math.abs(at.dx) <= xfrm.cx / 2 && Math.abs(at.dy) <= xfrm.cy / 2
+	const reachX = inside ? Math.min(grab, xfrm.cx / 4) : grab
+	const reachY = inside ? Math.min(grab, xfrm.cy / 4) : grab
+	const cornerReachX = xfrm.cy > xfrm.cx && !handles.includes("n") ? grab : reachX
+	const cornerReachY = xfrm.cx > xfrm.cy && !handles.includes("e") ? grab : reachY
+	let best: DrawingHandle | undefined
+	let nearest = grab
+
+	for (const handle of handles) {
+		const [fx, fy] = HANDLE_PLACES[handle]
+		const dx = Math.abs(at.dx - (fx - 0.5) * xfrm.cx)
+		const dy = Math.abs(at.dy - (fy - 0.5) * xfrm.cy)
+
+		if (fx !== 0.5 && dx > (fy === 0.5 ? reachX : cornerReachX)) continue
+		if (fy !== 0.5 && dy > (fx === 0.5 ? reachY : cornerReachY)) continue
+
+		const distance = Math.hypot(dx, dy)
+
+		if (distance < nearest || (best === undefined && distance === nearest)) {
+			nearest = distance
+			best = handle
+		}
+	}
+
+	return best === undefined ? undefined : { handle: best, distance: nearest }
+}
+
+// The handle of a selected shape under a slide point: front shapes first, then the shape's adjust handles, its line
+// ends, its rotate and box handles, the nearest of each. `grab` and `offset` in EMU. `cropping`:
 // the picture whose crop handles show in place of its others.
 export function handleAt(
 	shapes: readonly PlacedShape[],
@@ -155,36 +211,38 @@ export function handleAt(
 	emuPerScreenPx: number,
 	cropping?: number
 ): HandleHit | undefined {
-	const near = (target: Point): boolean => Math.hypot(target.x - point.x, target.y - point.y) <= grab
-
 	for (let k = shapes.length - 1; k >= 0; k--) {
 		const shape = shapes[k] as PlacedShape
 
 		if (shape.id === cropping) {
-			for (const handle of cropHandles(shape, emuPerScreenPx))
-				if (near(handlePoint(shape.xfrm, handle))) return { kind: "crop", id: shape.id, handle }
+			const crop = nearestHandle(shape.xfrm, cropHandles(shape, emuPerScreenPx), point, grab)
+
+			if (crop !== undefined) return { kind: "crop", id: shape.id, handle: crop.handle }
 
 			continue
 		}
 
 		// Adjust handles over the box's (PowerPoint draws them on top), the last one first.
-		const adjusts = adjustPoints(shape)
+		const adjust = nearestPoint(adjustPoints(shape), point, grab)
 
-		for (let index = adjusts.length - 1; index >= 0; index--)
-			if (near(adjusts[index] as Point)) return { kind: "adjust", id: shape.id, index }
+		if (adjust !== undefined) return { kind: "adjust", id: shape.id, index: adjust }
 
 		if (hasEndHandles(shape)) {
 			const ends = endsOf(shape)
+			const end = nearestPoint([ends.start, ends.end], point, grab)
 
-			if (near(ends.end)) return { kind: "end", id: shape.id, end: "end" }
-			if (near(ends.start)) return { kind: "end", id: shape.id, end: "start" }
+			if (end !== undefined) return { kind: "end", id: shape.id, end: end === 0 ? "start" : "end" }
 		}
 
-		if (hasRotateHandle(shape) && near(rotatePoint(shape.xfrm, offset))) return { kind: "rotate", id: shape.id }
+		const resize = nearestHandle(shape.xfrm, boxHandles(shape, emuPerScreenPx), point, grab)
 
-		for (const handle of boxHandles(shape, emuPerScreenPx)) {
-			if (near(handlePoint(shape.xfrm, handle))) return { kind: "resize", id: shape.id, handle }
+		if (hasRotateHandle(shape)) {
+			const knob = rotatePoint(shape.xfrm, offset)
+
+			if (Math.hypot(knob.x - point.x, knob.y - point.y) <= (resize?.distance ?? grab)) return { kind: "rotate", id: shape.id }
 		}
+
+		if (resize !== undefined) return { kind: "resize", id: shape.id, handle: resize.handle }
 	}
 
 	return undefined

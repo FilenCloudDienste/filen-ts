@@ -181,6 +181,17 @@ describe("adjusting a shape's outline", () => {
 		expect(drag.end()).toEqual(adjustOp(slide, 7, roundRect(40000)))
 	})
 
+	it("takes the nearest of adjust handles that lie close together, over the box's own", () => {
+		const shape: PlacedShape = { id: 7, xfrm: box(0, 0, 40, 40), adjust: { kind: "preset", preset: "rightArrow", guides: [] } }
+		const points = adjustPoints(shape)
+
+		expect(points).toHaveLength(2)
+
+		points.forEach((point, index) => {
+			expect(handleAt([shape], point, 60, 100, 1)).toEqual({ kind: "adjust", id: 7, index })
+		})
+	})
+
 	it("shows no handles the file locks, and ends in no op when the drag changes nothing", () => {
 		const slide = { id: "s" } as unknown as SlideRef
 		const shape: PlacedShape = { id: 7, xfrm: box(0, 0, 1000, 500), adjust: roundRect() }

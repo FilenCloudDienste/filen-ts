@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, type PointerEvent as ReactPointerEvent } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { EMU_PER_PX } from "../core/drawingml/reader"
 import type { DeckOp } from "../core/presentation/edit/ops"
@@ -84,6 +85,175 @@ describe("drawing guides under a shape layer", () => {
 		})
 
 		expect(onGuidesChange).toHaveBeenCalledWith([{ axis: "x", at: 200 * EMU_PER_PX }])
+	})
+
+	describe("dropped", () => {
+		const X100: SlideGuide = { axis: "x", at: 100 * EMU_PER_PX }
+		const X300: SlideGuide = { axis: "x", at: 300 * EMU_PER_PX }
+		const Y200: SlideGuide = { axis: "y", at: 200 * EMU_PER_PX }
+		const x = (at: number): SlideGuide => ({ axis: "x", at: at * EMU_PER_PX })
+		let answers: { readonly resolve: (ok: boolean) => void; readonly reject: (error: unknown) => void }[]
+		let sent: (readonly SlideGuide[])[]
+
+		const show = (guides: readonly SlideGuide[]): void => {
+			act(() => {
+				root.render(
+					<SlideViewAids
+						size={SIZE}
+						scale={1}
+						grid={{ cx: 20 * EMU_PER_PX, cy: 20 * EMU_PER_PX, snap: true }}
+						guides={guides}
+						onGuidesChange={next => {
+							sent.push(next)
+
+							return new Promise<boolean>((resolve, reject) => {
+								answers.push({ resolve, reject })
+							})
+						}}
+						labels={LABELS}
+					/>
+				)
+			})
+		}
+		const strips = (): HTMLElement[] => [...container.querySelectorAll<HTMLElement>("[data-fo-guide]")]
+		// Where each guide shows, slide px.
+		const places = (): number[] =>
+			strips().map(strip => Number.parseFloat(strip.dataset["foGuide"] === "x" ? strip.style.left : strip.style.top) + 3.5)
+		const fire = (strip: HTMLElement | undefined, type: string, at: number): void => {
+			act(() => {
+				strip?.dispatchEvent(pointer(type, at))
+			})
+		}
+		const drag = (index: number, from: number, to: number): void => {
+			const strip = strips()[index]
+
+			fire(strip, "pointerdown", from)
+			fire(strip, "pointermove", to)
+			fire(strip, "pointerup", to)
+		}
+		const answer = async (index: number, ok: boolean): Promise<void> => {
+			await act(async () => {
+				answers[index]?.resolve(ok)
+				await Promise.resolve()
+			})
+		}
+
+		beforeEach(() => {
+			answers = []
+			sent = []
+		})
+
+		it("stay where they were dropped until the change is answered, and go on from there", async () => {
+			show([X100, X300])
+			drag(0, 100, 200)
+			expect(places()).toEqual([200, 300])
+			expect(strips().map(strip => strip.style.transform)).toEqual(["", ""])
+			expect(guideCursor(container, press(200, 50))).toBe("col-resize")
+			expect(guideCursor(container, press(100, 50))).toBe("")
+
+			// A second drag before the first answer keeps the first move.
+			drag(1, 300, 400)
+			expect(sent).toEqual([
+				[x(200), x(300)],
+				[x(200), x(400)]
+			])
+			expect(places()).toEqual([200, 400])
+
+			// The first answer arrives: the second guide stays.
+			show([x(200), x(300)])
+			await answer(0, true)
+			expect(places()).toEqual([200, 400])
+
+			show([x(200), x(400)])
+			await answer(1, true)
+			expect(places()).toEqual([200, 400])
+
+			// Nothing on its way: an undo shows.
+			show([x(200), x(300)])
+			expect(places()).toEqual([200, 300])
+		})
+
+		it("go back when the change is refused or fails", async () => {
+			show([X100])
+			drag(0, 100, 200)
+			await answer(0, false)
+			expect(places()).toEqual([100])
+
+			drag(0, 100, 250)
+			expect(places()).toEqual([250])
+			await act(async () => {
+				answers[1]?.reject(new Error("gone"))
+				await Promise.resolve()
+			})
+			expect(places()).toEqual([100])
+		})
+
+		it("stay hidden when they are hidden meanwhile", () => {
+			show([X100])
+			drag(0, 100, 200)
+			show([])
+			expect(places()).toEqual([])
+			show([X100])
+			expect(places()).toEqual([200])
+		})
+
+		it("a guide dragged while a refused removal puts another back moves itself only", async () => {
+			show([X100, X300])
+			drag(0, 100, -50)
+			expect(sent).toEqual([[X300]])
+			expect(places()).toEqual([300])
+
+			const strip = strips()[0]
+
+			fire(strip, "pointerdown", 300)
+			fire(strip, "pointermove", 350)
+			await answer(0, false)
+			expect(places()).toEqual([100, 300])
+			fire(strip, "pointermove", 400)
+			fire(strip, "pointerup", 400)
+			expect(sent[1]).toEqual([X100, x(400)])
+		})
+
+		it("draws the grid and the guides dark and light, one after the other, to show on any slide", () => {
+			show([X100, Y200])
+
+			const patterns = container.querySelectorAll("pattern")
+			const [dark, light, ...rest] = container.querySelectorAll("pattern path")
+
+			expect(patterns).toHaveLength(1)
+			expect(rest).toEqual([])
+			expect(dark?.getAttribute("stroke")).toMatch(/^var\(--fo-grid, rgb\(0 0 0/u)
+			expect(light?.getAttribute("stroke")).toMatch(/rgb\(255 255 255/u)
+			expect(light?.getAttribute("d")).toBe(dark?.getAttribute("d"))
+			expect(light?.getAttribute("stroke-dasharray")).toBe(dark?.getAttribute("stroke-dasharray"))
+			expect(light?.getAttribute("stroke-dashoffset")).toBe("2")
+			expect(strips()).toHaveLength(2)
+
+			// As written: the test DOM parses no gradient.
+			const markup = renderToStaticMarkup(
+				<SlideViewAids
+					size={SIZE}
+					scale={1}
+					guides={[X100, Y200]}
+					labels={LABELS}
+				/>
+			)
+
+			for (const direction of ["bottom", "right"])
+				expect(markup).toMatch(
+					new RegExp(
+						`repeating-linear-gradient\\(to ${direction}, var\\(--fo-drawing-guide, rgb\\(0 0 0[^)]*\\)\\) 0 3px, var\\([^,]+, rgb\\(255 255 255[^)]*\\)\\) 3px 6px\\)`,
+						"u"
+					)
+				)
+
+			// Forced colours would drop the gradients.
+			expect(markup.match(/repeating-linear-gradient[^"]*;forced-color-adjust:none/gu)).toHaveLength(2)
+
+			// A border gives the line its thickness: zoomed out a box of 1px may round to no device px, a border never.
+			expect(markup).toMatch(/top:0;bottom:0;border-left:1px solid transparent;background-origin:border-box;/u)
+			expect(markup).toMatch(/left:0;right:0;border-top:1px solid transparent;background-origin:border-box;/u)
+		})
 	})
 
 	it("offer no press while they cannot move", () => {

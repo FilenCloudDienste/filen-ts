@@ -51,9 +51,7 @@ export function PresentationViewAidsLayer({
 			guides={shown.guides}
 			{...(savesAids(editor)
 				? {
-						onGuidesChange: (guides: readonly SlideGuide[]) => {
-							void editor.run(viewAidsOp({ ...aids, guides }))
-						}
+						onGuidesChange: (guides: readonly SlideGuide[]) => editor.run(viewAidsOp({ ...aids, guides }))
 					}
 				: {})}
 			labels={{

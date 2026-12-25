@@ -83,6 +83,33 @@ describe("presentation line hit testing", () => {
 		expect(onLine(at, [0, 0, 1000, 0, Number.NaN, Number.NaN, 3000, 0, 4000, 0], 2000, 0, 10)).toBe(false)
 	})
 
+	it("a leg outside the connector's box is hit where it shows", () => {
+		const at = box(0, 0, 4000, 3000)
+		// Out past the right edge and back, and out past the left edge.
+		const right = [0, 0, 6000, 0, 6000, 3000, 4000, 3000]
+		const left = [0, 0, -2000, 0, -2000, 3000, 4000, 3000]
+
+		expect(onLine(at, right, 6000, 1500, 50)).toBe(true)
+		expect(onLine(at, right, 5000, 3000, 50)).toBe(true)
+		expect(onLine(at, right, 5000, 1500, 50)).toBe(false)
+		expect(onLine(at, right, 6100, 1500, 50)).toBe(false)
+		expect(onLine(at, left, -2000, 1500, 50)).toBe(true)
+		expect(onLine(at, left, -1000, 1500, 50)).toBe(false)
+
+		// Flipped, the leg past the right edge shows past the left one.
+		const flipped = box(0, 0, 4000, 3000, 0, true)
+
+		expect(onLine(flipped, right, -2000, 1500, 50)).toBe(true)
+		expect(onLine(flipped, right, 6000, 1500, 50)).toBe(false)
+		// Turned a quarter clockwise about its centre (2000, 1500), it shows below the box.
+		expect(onLine(box(0, 0, 4000, 3000, 90 * DEG), right, 2000, 5500, 50)).toBe(true)
+
+		const shapes = slideShapes(renderOf([layer(3, box(5000, 1000, 3000, 1000)), layer(4, at, { path: right })]))
+
+		expect(shapeAt(shapes, { x: 6000, y: 1500 }, 50)?.id).toBe(4)
+		expect(shapeAt(shapes, { x: 6500, y: 1500 }, 50)?.id).toBe(3)
+	})
+
 	it("the render carries an elbow's and a curve's stroke on its box, a straight connector's none", async () => {
 		const connector = (id: number, prst: string, adj = ""): string =>
 			`<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${String(id)}" name="C${String(id)}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>` +

@@ -400,7 +400,7 @@ export function unionBounds(items: readonly Bounds[]): Bounds | undefined {
 }
 
 // Slide point (px, py) in the box's own frame, relative to its centre: turned back by rot.
-function unturned(xfrm: Xfrm, px: number, py: number): { dx: number; dy: number } {
+export function unturned(xfrm: Xfrm, px: number, py: number): { dx: number; dy: number } {
 	const dx = px - (xfrm.x + xfrm.cx / 2)
 	const dy = py - (xfrm.y + xfrm.cy / 2)
 
@@ -434,15 +434,13 @@ function segmentDistance2(x: number, y: number, ax: number, ay: number, bx: numb
 
 // Whether slide point (px, py) lies within `slack` EMU of a line's stroke as it shows: the segment from the box's
 // top-left to its bottom-right corner, or `path` (x y pairs in the box's EMU before its flips and turn, a NaN pair
-// between subpaths), mirrored by the flips and turned with the box (PowerPoint hits a line only near its stroke).
+// between subpaths; a connector's legs may lie outside its box), mirrored by the flips and turned with the box
+// (PowerPoint hits a line only near its stroke).
 export function onLine(xfrm: Xfrm, path: readonly number[] | undefined, px: number, py: number, slack: number): boolean {
 	const turned = unturned(xfrm, px, py)
 	// Into the unflipped box, origin at its top-left corner.
 	const x = (xfrm.flipH ? -turned.dx : turned.dx) + xfrm.cx / 2
 	const y = (xfrm.flipV ? -turned.dy : turned.dy) + xfrm.cy / 2
-
-	if (x < -slack || y < -slack || x > xfrm.cx + slack || y > xfrm.cy + slack) return false
-
 	const slack2 = slack * slack
 
 	if (path === undefined) return segmentDistance2(x, y, 0, 0, xfrm.cx, xfrm.cy) <= slack2

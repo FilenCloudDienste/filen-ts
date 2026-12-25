@@ -33,8 +33,14 @@ afterEach(() => {
 })
 
 describe("presentation canvas guides under the selection layer", () => {
-	it("sit beside it in one overlay element and take a press that hits no shape", () => {
-		const run = vi.fn((_op: unknown) => Promise.resolve(undefined))
+	it("sit beside it in one overlay element and take a press that hits no shape", async () => {
+		let answer: (ok: boolean) => void = () => undefined
+		const run = vi.fn(
+			(_op: unknown) =>
+				new Promise<boolean>(resolve => {
+					answer = resolve
+				})
+		)
 		const info = { size: SIZE, format: "pptx", editable: true, guides: GUIDES } as unknown as OpenInfo
 		const editor = { editable: true, document: { info }, run } as unknown as PresentationEditor
 		const ribbon = {
@@ -88,5 +94,15 @@ describe("presentation canvas guides under the selection layer", () => {
 		fire(strip, "pointerup", 201)
 		expect(run).toHaveBeenCalledTimes(1)
 		expect(run.mock.calls[0]?.[0]).toMatchObject({ kind: "setViewAids", aids: { guides: [{ axis: "x", at: 200 * EMU_PER_PX }] } })
+
+		// Drawn where it was dropped until the change is answered.
+		const left = (): string | undefined => overlay.querySelector<HTMLElement>("[data-fo-guide]")?.style.left
+
+		expect(left()).toBe("196.5px")
+		await act(async () => {
+			answer(false)
+			await Promise.resolve()
+		})
+		expect(left()).toBe("96.5px")
 	})
 })

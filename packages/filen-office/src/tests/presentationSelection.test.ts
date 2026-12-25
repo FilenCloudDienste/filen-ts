@@ -14,6 +14,7 @@ import {
 	previewMatrix,
 	rotatePoint
 } from "../react/presentation/edit/handles"
+import { HANDLE_PLACES } from "../core/docx/objects/hits"
 import { cycleTarget, objectKeyAction, type KeyLike, type ObjectKeyBindings } from "../react/presentation/edit/keyboard"
 import { APPLE_TEXT_BINDINGS, DEFAULT_TEXT_BINDINGS, textKeyCommand } from "../react/presentation/edit/text/keys"
 import {
@@ -316,6 +317,108 @@ describe("presentation drag", () => {
 		expect(handleCursor(xfrm, "e")).toBe("ew-resize")
 		expect(handleCursor(box(0, 0, 10, 10, 90 * DEG), "e")).toBe("ns-resize")
 		expect(handleCursor(box(0, 0, 10, 10, 30 * DEG), "e")).toBe("nwse-resize")
+	})
+
+	describe("handles closer together than the reach of a press", () => {
+		const MOUSE = 8
+		const TOUCH = 16
+		const OFFSET = 24
+		// Screen px as slide units. The handle taken `dx`, `dy` from the box's centre along its own axes.
+		const taken = (xfrm: Xfrm, dx: number, dy: number, grab: number, cropping?: number): string | undefined => {
+			const point = boxPoint(xfrm, 0.5 + dx / xfrm.cx, 0.5 + dy / xfrm.cy)
+			const hit = handleAt([{ id: 3, xfrm }], point, grab, OFFSET, 1, cropping)
+
+			return hit?.kind === "resize" || hit?.kind === "crop" ? hit.handle : hit?.kind
+		}
+
+		it("go to the nearest one: every handle drawn is taken at its own centre", () => {
+			for (const rot of [0, 30 * DEG, 90 * DEG])
+				for (const cy of [16, 20, 28, 40])
+					for (const grab of [MOUSE, TOUCH])
+						for (const cropping of [undefined, 3])
+							for (const [handle, [fx, fy]] of Object.entries(HANDLE_PLACES))
+								expect(taken(box(100, 300, 200, cy, rot), (fx - 0.5) * 200, (fy - 0.5) * cy, grab, cropping)).toBe(handle)
+
+			// A mouse 3 px above the right-middle handle.
+			expect(taken(box(100, 300, 200, 20), 100, -3, MOUSE)).toBe("e")
+		})
+
+		it("leave the middle of a low or narrow box to the box, turned or not", () => {
+			for (const rot of [0, 30 * DEG, 90 * DEG])
+				for (const side of [16, 20, 28, 32, 33, 36, 48])
+					for (const cropping of [undefined, 3]) {
+						expect(taken(box(100, 300, 200, side, rot), 0, 0, TOUCH, cropping)).toBeUndefined()
+						expect(taken(box(100, 300, side, 200, rot), 0, 0, TOUCH, cropping)).toBeUndefined()
+						expect(taken(box(100, 300, side, side, rot), 0, 0, TOUCH, cropping)).toBeUndefined()
+					}
+
+			expect(taken(box(100, 300, 200, 16), 0, 0, MOUSE)).toBeUndefined()
+		})
+
+		it("leave at least the middle half of a side to the box, whatever its length", () => {
+			for (const grab of [MOUSE, TOUCH])
+				for (const side of [16, 31, 32, 33, 36, 40, 63, 64, 65, 100])
+					for (const cropping of [undefined, 3])
+						for (const off of [-0.24, 0.24]) {
+							expect(taken(box(100, 300, 200, side), 0, off * side, grab, cropping)).toBeUndefined()
+							expect(taken(box(100, 300, side, 200), off * side, 0, grab, cropping)).toBeUndefined()
+						}
+		})
+
+		it("of a box too low or narrow for side handles take its whole ends, and leave the rest to it", () => {
+			for (const rot of [0, 30 * DEG, 90 * DEG])
+				for (const side of [1, 3, 6, 10, 15])
+					for (const cropping of [undefined, 3]) {
+						const low = box(100, 300, 200, side, rot)
+						const narrow = box(100, 300, side, 200, rot)
+
+						for (const off of [-0.4, 0, 0.4]) {
+							expect(taken(low, 98, off * side, MOUSE, cropping)).toMatch(/^[ns]e$/u)
+							expect(taken(low, -98, off * side, MOUSE, cropping)).toMatch(/^[ns]w$/u)
+							expect(taken(narrow, off * side, 98, MOUSE, cropping)).toMatch(/^s[ew]$/u)
+							expect(taken(narrow, off * side, -98, MOUSE, cropping)).toMatch(/^n[ew]$/u)
+						}
+
+						for (const grab of [MOUSE, TOUCH])
+							for (const along of [-50, 0, 50]) {
+								expect(taken(low, along, 0, grab, cropping)).toBeUndefined()
+								expect(taken(narrow, 0, along, grab, cropping)).toBeUndefined()
+							}
+					}
+
+			// Corners only: the longer side's ends.
+			expect(taken(box(100, 300, 15, 3), 6, 0, MOUSE)).toMatch(/^[ns]e$/u)
+			expect(taken(box(100, 300, 15, 3), 0, 0, TOUCH)).toBeUndefined()
+			expect(taken(box(100, 300, 10, 10), 0, 0, TOUCH)).toBeUndefined()
+		})
+
+		it("keep their reach along a long side, outside the box and on a box high enough", () => {
+			const low = box(100, 300, 200, 20)
+
+			expect(taken(low, 86, 0, TOUCH)).toBe("e")
+			expect(taken(low, -86, 0, TOUCH)).toBe("w")
+			expect(taken(low, 0, -20, TOUCH)).toBe("n")
+			expect(taken(low, 0, 24, TOUCH)).toBe("s")
+			expect(taken(low, 114, 0, TOUCH)).toBe("e")
+			expect(taken(box(100, 300, 200, 100), 0, -35, TOUCH)).toBe("n")
+			expect(taken(box(100, 300, 200, 100), 0, -33, TOUCH)).toBeUndefined()
+		})
+
+		it("share the space between the rotate knob and the top handle by distance", () => {
+			const xfrm = box(100, 300, 200, 100)
+
+			expect(taken(xfrm, 0, -74, TOUCH)).toBe("rotate")
+			expect(taken(xfrm, 0, -63, TOUCH)).toBe("rotate")
+			expect(taken(xfrm, 0, -61, TOUCH)).toBe("n")
+			expect(taken(xfrm, 0, -61, TOUCH, 3)).toBe("n")
+		})
+
+		it("on a short line go to the nearer end", () => {
+			const line = [{ id: 3, xfrm: box(100, 300, 10, 0), line: true as const }]
+
+			expect(handleAt(line, { x: 100, y: 300 }, TOUCH, OFFSET, 1)).toEqual({ kind: "end", id: 3, end: "start" })
+			expect(handleAt(line, { x: 110, y: 300 }, TOUCH, OFFSET, 1)).toEqual({ kind: "end", id: 3, end: "end" })
+		})
 	})
 
 	it("the preview matrix carries every corner of the old box onto the new one", () => {
