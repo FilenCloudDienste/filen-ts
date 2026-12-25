@@ -17,6 +17,7 @@ import {
 	type EffectList,
 	type FillProps,
 	type LineProps,
+	type Paragraph,
 	type ParaProps,
 	type Refused,
 	type RunProps,
@@ -505,6 +506,17 @@ export function runAttributes(rPr: RunProps): Map<string, string> | Refused {
 	}
 
 	return out
+}
+
+// The paragraph's base run properties: its end-of-paragraph ones when every run has each of them (the reader reads
+// each run as the paragraph's properties with its span's over them: a span can change a property, never take one
+// away), else none.
+export function baseRunProps(paragraph: Paragraph): RunProps {
+	const end = paragraph.endRPr ?? {}
+	const keys = Object.keys(end).filter(key => key !== "hlinkClick")
+	const covers = (rPr: RunProps): boolean => keys.every(key => (rPr as Record<string, unknown>)[key] !== undefined)
+
+	return paragraph.runs.every(run => run.kind === "opaque" || covers(run.rPr)) ? end : {}
 }
 
 const ALIGNS: Readonly<Record<string, string>> = { l: "start", ctr: "center", r: "end", just: "justify" }

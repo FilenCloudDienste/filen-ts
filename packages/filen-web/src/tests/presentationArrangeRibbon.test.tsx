@@ -429,6 +429,47 @@ describe("presentation Arrange tab", () => {
 		])
 	})
 
+	it("offers an ODP deck the decorative mark in its alt text", async () => {
+		mount(["picture", "shape"], [2], {}, { info: { ...INFO, format: "odp" } })
+		fireEvent.click(within(commands()).getByRole("button", { name: "Alt text…" }))
+
+		const dialog = await screen.findByRole("dialog", { name: "Alt text" })
+
+		expect(within(dialog).getByRole("textbox", { name: "Description" })).toBeDefined()
+		expect(within(dialog).queryByRole("switch")).not.toBeNull()
+	})
+
+	it("offers an ODP deck only the click actions it can hold", async () => {
+		const offered = async (format: OpenInfo["format"]): Promise<{ readonly when: boolean; readonly actions: readonly string[] }> => {
+			mount(["media"], [2], {}, { info: { ...DECK, format } })
+			fireEvent.click(within(commands()).getByRole("button", { name: "Action…" }))
+
+			const dialog = await screen.findByRole("dialog", { name: "Action" })
+
+			fireEvent.click(within(dialog).getByRole("combobox", { name: "Action" }))
+
+			const options = await screen.findAllByRole("option")
+			const out = {
+				when: within(dialog).queryByRole("combobox", { name: "When", hidden: true }) !== null,
+				actions: options.map(option => option.textContent)
+			}
+
+			cleanup()
+
+			return out
+		}
+		const pptx = await offered("pptx")
+		const odp = await offered("odp")
+
+		expect(pptx.when).toBe(true)
+		expect(odp.when).toBe(false)
+		expect(pptx.actions.filter(label => !odp.actions.includes(label))).toEqual([
+			i18n.t("previewPptxActionCustomShow", { ns: "preview" }),
+			i18n.t("previewPptxActionPlayMedia", { ns: "preview" })
+		])
+		expect(odp.actions.every(label => pptx.actions.includes(label))).toBe(true)
+	})
+
 	it.each(["pptx", "odp"] as const)("offers what a file of the deck's format can hold (%s)", async format => {
 		mount(["media"], [2], {}, { info: { ...DECK, format } as unknown as OpenInfo })
 		fireEvent.click(within(commands()).getByRole("button", { name: "Action…" }))

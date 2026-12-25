@@ -1,11 +1,10 @@
 import type { TimeNode, TimingTree, Transition } from "../../anim/model"
 import { odpTargetIds } from "../../anim/odf"
-import { odpWritesAction } from "../../odp/write/emit/shape"
-import { odpWritesLink } from "../../odp/write/emit/text"
-import { refused, type Action, type Refused, type ShapeNode, type SlideNode, type SlideRef, type TextBody } from "../model"
+import { refused, type Action, type Refused, type ShapeNode, type SlideNode, type SlideRef, type TableModel, type TextBody } from "../model"
 import { isRefused } from "../refusal"
 import { cloneModel } from "./changes"
 import { JUMP_REPLACEMENT } from "./integrity"
+import { odpActionsRefusal, odpCellFillRefusal, odpLinkRefusal } from "./odpRefusal"
 import type { CarriedImage, PortableSlide } from "./ops"
 
 // A page of an ODP deck as another ODP deck takes it (ops.ts PortableSlide): its model with every source reference
@@ -13,8 +12,8 @@ import type { CarriedImage, PortableSlide } from "./ops"
 // did not model) goes as its text; a master's header and footer shown on the page are left out (the page taking it
 // shows its own neighbour's). Its animations go with it on the shape ids it keeps; a jump to a slide names its deck's
 // slide until the deck taking it names its own (withDeckIds). What the deck taking it cannot write from the model (a
-// sound of the source package, an action ODF has no form for, an animation of a shape the page leaves out) refuses
-// the page.
+// sound of the source package, an action or a table cell's fill ODF has no form for, an animation of a shape the page
+// leaves out) refuses the page.
 
 // The deepest the model is walked: the readers' element, group and timing budgets keep a page's nodes far shallower.
 const MAX_DEPTH = 1024
@@ -65,30 +64,21 @@ export function portablePictures(value: unknown): PortablePicture[] {
 	return [...out.values()]
 }
 
-// Why a shape's actions are not written to an ODP deck from the model: ODF runs an action on a click alone, and has no
-// form for some.
-export function odpActionRefusal({ click, hover }: { readonly click?: Action; readonly hover?: Action }): Refused | undefined {
-	if (hover !== undefined) return refused("unsupported", "a hover action")
-	if (click !== undefined && !odpWritesAction(click)) return refused("unsupported", `a ${click.kind} action`)
-
-	return undefined
-}
-
-// Why an action a page holds as `name` (a shape's `actions`, a run's link) is not written from the model, else
-// undefined.
-function actionRefusal(name: string, value: unknown): Refused | undefined {
+// Why what a page holds as `name` (a shape's `actions`, a run's link, a frame's table) is not written from the model,
+// else undefined.
+function heldRefusal(name: string, value: unknown): Refused | undefined {
 	if (typeof value !== "object" || value === null) return undefined
 
-	if (name === "actions") return odpActionRefusal(value as { readonly click?: Action; readonly hover?: Action })
-	if (name === "hlinkClick" && !odpWritesLink(value as Action))
-		return refused("unsupported", `a text link of kind ${(value as Action).kind}`)
+	if (name === "actions") return odpActionsRefusal(value as { readonly click?: Action; readonly hover?: Action })
 
-	return undefined
+	if (name === "table") return odpCellFillRefusal(value as TableModel)
+
+	return name === "hlinkClick" ? odpLinkRefusal(value as Action) : undefined
 }
 
 // A copy of `value` without the fields `dropped` names (its source references), each picture fill naming the carried
-// image `ids` gives its picture. Refused for a picture without one, an action the deck taking it cannot write, or a
-// model past MAX_DEPTH. Typed arrays are shared: the copy crosses to the page by structured clone.
+// image `ids` gives its picture. Refused for a picture without one, an action or a table cell's fill the deck taking it
+// cannot write, or a model past MAX_DEPTH. Typed arrays are shared: the copy crosses to the page by structured clone.
 function detached<T>(
 	value: T,
 	ids: ReadonlyMap<string, number>,
@@ -109,7 +99,7 @@ function detached<T>(
 		for (const [name, each] of Object.entries(item)) {
 			if (dropped.has(name)) continue
 
-			refusal ??= actionRefusal(name, each)
+			refusal ??= heldRefusal(name, each)
 			out[name] = walk(each, depth + 1)
 		}
 
@@ -258,20 +248,6 @@ function jumpTo(action: Extract<Action, { kind: "slide" }>, slide: SlideRef | un
 	if (slide !== undefined) return { ...action, slide }
 
 	return { ...JUMP_REPLACEMENT, ...(action.color === undefined ? {} : { color: action.color }) }
-}
-
-// The jumps in `value` (copied shapes) to a slide that is not `listed` any more changed to the next slide, in place.
-export function landJumps(value: unknown, listed: ReadonlySet<SlideRef>): void {
-	if (typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return
-
-	const fields = value as Record<string, unknown>
-
-	for (const [name, each] of Object.entries(fields)) {
-		const action = ACTION_FIELDS.has(name) ? (each as Action | undefined) : undefined
-
-		if (action?.kind !== "slide") landJumps(each, listed)
-		else if (!listed.has(action.slide)) fields[name] = jumpTo(action, undefined)
-	}
 }
 
 // A copy of `value` (a portable slide's shapes, background or timing, a pasted slide's notes: the model a deck holds,
