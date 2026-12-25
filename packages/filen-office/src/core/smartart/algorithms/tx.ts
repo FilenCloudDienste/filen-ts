@@ -2,14 +2,17 @@ import { evaluateGuides, presetProgram, textRect } from "../../drawingml/index"
 import { EMU_PER_PX } from "../../drawingml/reader"
 import { adjustGuideValue } from "../adjust"
 import { matchesType } from "../constraints"
-import { pointText } from "../data"
+import { pointText, type DataPoint } from "../data"
 import type { LayoutContext, LayoutNode } from "../interp"
 import { measureText } from "../measure"
+import { averageEms, unbreakablePieces } from "../pieces"
 import { childFontPt } from "../textDefaults"
 import { sizeOf } from "./shared"
 
 const EMU_PER_PT = 12700
 const FIT_STEPS = 24
+// The size text is drawn at where nothing sets one.
+const DEFAULT_PT = 18
 
 // The text algorithm (L.4.15.6.1.1 tx): the node's own text set inside its box less its margins. The
 // font size starts at the primFontSz constraint (secFontSz for the children's text) and the
@@ -30,7 +33,8 @@ export function txLayout(node: LayoutNode, context: LayoutContext): void {
 	if (start === undefined || text.trim() === "") return
 
 	// A custom text size (custT) is the user's: the text keeps the sizes its runs carry, and margins set from the font
-	// size follow the first run's (the Pie deck's 0.1 × primFontSz insets are 12700 EMU at its 10 pt runs).
+	// size follow the first run's (the Pie deck's 0.1 × primFontSz insets are 12700 EMU at its 10 pt runs), as do those
+	// no constraint gives (bProcess3's are 0.56 of the run size).
 	if (node.text.some(point => point.props.custT === true)) {
 		node.fontPt = undefined
 
@@ -43,6 +47,8 @@ export function txLayout(node: LayoutNode, context: LayoutContext): void {
 				if (value !== undefined) node.values.set(name, (value * custom) / start)
 			}
 		}
+
+		for (const name of MARGINS) if (!node.values.has(name)) node.values.set(name, DEFAULT_MARGIN * (custom ?? DEFAULT_PT) * EMU_PER_PT)
 
 		return
 	}
@@ -81,7 +87,7 @@ export function txLayout(node: LayoutNode, context: LayoutContext): void {
 	const rich =
 		measurer.measureText === undefined ? undefined : measureText(node.text, node.vars.get("bulletEnabled") === "1", node.textBase)
 	const secondary = node.values.get("secFontSz")
-	const longest = longestWords(text)
+	const longest = longestWords(node.text)
 	const fits = (pt: number): boolean => {
 		const width = Math.max(0, inset.w - margin("lMarg", pt) - margin("rMarg", pt))
 		const height = Math.max(0, inset.h - margin("tMarg", pt) - margin("bMarg", pt))
@@ -157,13 +163,27 @@ export function textHeight(node: LayoutNode, width: number, context: LayoutConte
 // A width no word reaches: a word measured on one line.
 const ONE_LINE = 1e10
 
-// The few longest words of a text, by characters (the widest of them is among them for any sane face).
-function longestWords(text: string): string[] {
-	const words = [...new Set(text.split(/\s+/u).filter(word => word !== ""))]
+// The few longest words of the points' text (the pieces lines cannot break: unbreakablePieces), by their estimated width
+// (the widest of them is among them for any sane face).
+function longestWords(points: readonly DataPoint[]): string[] {
+	const words = new Map<string, number>()
 
-	words.sort((a, b) => b.length - a.length)
+	for (const point of points) {
+		point.paragraphs.forEach((text, i) => {
+			const pieces = unbreakablePieces(text, point.rich?.[i]?.runs[0]?.lang)
 
-	return words.slice(0, 3)
+			for (let k = 0; k < pieces.length; k += 2) {
+				const word = text.slice(pieces[k], pieces[k + 1])
+
+				if (!words.has(word)) words.set(word, averageEms(word))
+			}
+		})
+	}
+
+	return [...words]
+		.sort((a, b) => b[1] - a[1])
+		.slice(0, 3)
+		.map(([word]) => word)
 }
 
 const MARGINS = ["lMarg", "rMarg", "tMarg", "bMarg"]

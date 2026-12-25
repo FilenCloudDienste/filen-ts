@@ -1,4 +1,4 @@
-import type { DataPoint, SmartArtBudgets } from "./data"
+import { charge, type DataPoint, type SmartArtBudgets, type Work } from "./data"
 import type { LayoutNode } from "./interp"
 import type { Constraint } from "./layoutDef"
 
@@ -84,12 +84,30 @@ function matchName(node: LayoutNode, name: string, ptType: string): boolean {
 	return (name === "" || node.name === name) && matchesType(node.point, ptType)
 }
 
+// Lists kept by a name and a type, two maps deep: both come from the file, and one joined key would be copied and
+// hashed again for every question, however long the name.
+type Index<T> = Map<string, Map<string, T>>
+
+function byName<T>(index: Index<T>, name: string): Map<string, T> {
+	let byType = index.get(name)
+
+	if (byType === undefined) {
+		byType = new Map()
+		index.set(name, byType)
+	}
+
+	return byType
+}
+
 // The layout nodes a constraint or rule of `owner` names (§21.4.7.43 ST_ConstraintRelationship): itself, its
 // children or its descendants in document order, filtered by layout node name and point type. A layout node tree
 // does not change once expanded, so each owner's answers are kept: constraints are resolved per layout node and a
 // root's des constraints would otherwise walk the whole tree for every node below it. The list is shared; callers
 // never change it.
-const TARGETS = new WeakMap<LayoutNode, Map<string, readonly LayoutNode[]>>()
+const TARGETS = {
+	ch: new WeakMap<LayoutNode, Index<readonly LayoutNode[]>>(),
+	des: new WeakMap<LayoutNode, Index<readonly LayoutNode[]>>()
+}
 // The same answers as sets, for membership tests (a cap is asked of every node a rule's owner may target).
 const TARGET_SETS = new WeakMap<readonly LayoutNode[], ReadonlySet<LayoutNode>>()
 
@@ -111,15 +129,15 @@ export function isTarget(owner: LayoutNode, rel: "self" | "ch" | "des", name: st
 export function targets(owner: LayoutNode, rel: "self" | "ch" | "des", name: string, ptType: string): readonly LayoutNode[] {
 	if (rel === "self") return name === "" || owner.name === name ? [owner] : []
 
-	let byKey = TARGETS.get(owner)
+	let index = TARGETS[rel].get(owner)
 
-	if (byKey === undefined) {
-		byKey = new Map()
-		TARGETS.set(owner, byKey)
+	if (index === undefined) {
+		index = new Map()
+		TARGETS[rel].set(owner, index)
 	}
 
-	const key = `${rel}\u0000${name}\u0000${ptType}`
-	const known = byKey.get(key)
+	const byType = byName(index, name)
+	const known = byType.get(ptType)
 
 	if (known !== undefined) return known
 
@@ -140,7 +158,7 @@ export function targets(owner: LayoutNode, rel: "self" | "ch" | "des", name: str
 		}
 	}
 
-	byKey.set(key, out)
+	byType.set(ptType, out)
 
 	return out
 }
@@ -301,49 +319,98 @@ function namedCap(owner: LayoutNode, name: string, type: string, value: number):
 // How deep a reference to a layout node that does not exist follows the owner's own constraints.
 const MAX_VIRTUAL_DEPTH = 8
 
-function covers(written: Constraint["for"], asked: Constraint["for"]): boolean {
-	return written === asked || (written === "des" && asked === "ch")
+// Each owner's constraints that set a value on its children, and on its descendants, by the name and type they set, in
+// list order: a layout node's constraints do not change once expanded, and a reference to a missing name asks for a few
+// of them at a time. One on the descendants also sets the children's.
+interface Setters {
+	readonly ch: Index<Constraint[]>
+	readonly des: Index<Constraint[]>
+}
+
+const SETTERS = new WeakMap<LayoutNode, Setters>()
+
+function settersOf(owner: LayoutNode): Setters {
+	let setters = SETTERS.get(owner)
+
+	if (setters !== undefined) return setters
+
+	setters = { ch: new Map(), des: new Map() }
+	SETTERS.set(owner, setters)
+
+	for (const constraint of owner.constraints) {
+		if (constraint.for === "self" || constraint.op === "gte" || constraint.op === "lte") continue
+
+		for (const index of constraint.for === "des" ? [setters.ch, setters.des] : [setters.ch]) {
+			const byType = byName(index, constraint.forName)
+			const list = byType.get(constraint.type)
+
+			if (list === undefined) byType.set(constraint.type, [constraint])
+			else list.push(constraint)
+		}
+	}
+
+	return setters
 }
 
 // The value `owner`'s own constraints give layout nodes named `name` (for `rel`) of `type`, for a reference to such
 // a node when the data has none: the constraint list is a table of named values, so hierarchy4's sibling spaces
 // still read the top level's spacing (half of it per level down) when the top level has a single node and so no
-// space of its own. Undefined when no constraint of the owner sets it.
+// space of its own. Undefined when no constraint of the owner sets it. `known` holds the answers of one top-level
+// call by the constraints that give them, undefined while a value is being worked out: values that refer to each other
+// end there, and one that many constraints refer to is worked out once. Node values and caps change between calls, so
+// it never outlives one. `work` bounds what all calls of a layout read together: an ancestor's constraints ask again
+// for every node below it.
 export function virtualValue(
 	owner: LayoutNode,
 	rel: Constraint["for"],
 	name: string,
 	type: string,
 	box: { readonly w: number; readonly h: number },
-	depth = 0
+	work: Work,
+	depth = 0,
+	known = new Map<readonly Constraint[], number | undefined>()
 ): number | undefined {
 	if (depth > MAX_VIRTUAL_DEPTH || rel === "self" || name === "") return undefined
 
-	for (const constraint of owner.constraints) {
-		if (constraint.type !== type || constraint.forName !== name || !covers(constraint.for, rel)) continue
-		if (constraint.op === "gte" || constraint.op === "lte") continue
+	const setters = settersOf(owner)[rel].get(name)?.get(type)
+
+	if (setters === undefined) return undefined
+	if (known.has(setters)) return known.get(setters)
+
+	known.set(setters, undefined)
+
+	for (const constraint of setters) {
+		charge(work, 1)
 
 		if (constraint.refType === "none" || constraint.refType === "unknown") {
 			if (constraint.val === 0 && SIZE_TYPES.has(constraint.type)) continue
 
 			const value = literal(constraint.type, constraint.val)
 
-			if (Number.isFinite(value)) return namedCap(owner, name, type, value)
+			if (!Number.isFinite(value)) continue
 
-			continue
+			const capped = namedCap(owner, name, type, value)
+
+			known.set(setters, capped)
+
+			return capped
 		}
 
 		const ref = targets(owner, constraint.refFor, constraint.refForName, constraint.refPtType)[0]
 		const raw =
 			ref === undefined
-				? virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box, depth + 1)
+				? virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box, work, depth + 1, known)
 				: valueOf(ref, constraint.refType, ref === owner ? box : undefined)
 
 		if (raw === undefined) continue
 
 		const value = convert(raw, constraint.refType, constraint.type) * constraint.fact
 
-		if (Number.isFinite(value)) return value
+		if (!Number.isFinite(value)) continue
+
+		known.set(setters, value)
+
+		return value
 	}
 
 	return undefined
@@ -355,7 +422,8 @@ function applyConstraint(
 	constraint: Constraint,
 	box: { w: number; h: number },
 	only: LayoutNode | undefined,
-	clamp: boolean
+	clamp: boolean,
+	work: Work
 ): boolean {
 	// An ancestor's des constraint resolved for one child: the child is its descendant, so only its name and type
 	// decide.
@@ -382,7 +450,7 @@ function applyConstraint(
 		const ref = targets(owner, constraint.refFor, constraint.refForName, constraint.refPtType)[0]
 
 		if (ref === undefined) {
-			const virtual = virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box)
+			const virtual = virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box, work)
 
 			if (virtual === undefined) return true
 
@@ -392,7 +460,7 @@ function applyConstraint(
 			// they answer (under the rules' caps), as the node will be given it again (list1's child text is so many of
 			// its parent text's font sizes high while a rule lowers that size).
 			const deep = ref !== owner && ref.parent !== owner
-			const virtual = deep ? virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box) : undefined
+			const virtual = deep ? virtualValue(owner, constraint.refFor, constraint.refForName, constraint.refType, box, work) : undefined
 			const raw = virtual ?? valueOf(ref, constraint.refType, ref === owner ? box : undefined)
 
 			if (raw === undefined) return false
@@ -415,8 +483,9 @@ interface Pending {
 	readonly only?: LayoutNode
 }
 
-// Resolves the constraints that size and place `node`'s children as if `node` were w × h EMU.
-export function resolveChildren(node: LayoutNode, w: number, h: number, budgets: SmartArtBudgets): void {
+// Resolves the constraints that size and place `node`'s children as if `node` were w × h EMU; `references` counts what
+// references to missing nodes read over the whole layout.
+export function resolveChildren(node: LayoutNode, w: number, h: number, budgets: SmartArtBudgets, references: Work): void {
 	for (const child of node.children) {
 		child.values.clear()
 		child.lower.clear()
@@ -451,7 +520,7 @@ export function resolveChildren(node: LayoutNode, w: number, h: number, budgets:
 		for (const item of pending) {
 			const box = item.owner === node ? { w, h } : item.owner.box
 
-			if (!applyConstraint(item.owner, item.constraint, box, item.only, pass === 0)) deferred.push(item)
+			if (!applyConstraint(item.owner, item.constraint, box, item.only, pass === 0, references)) deferred.push(item)
 		}
 
 		if (deferred.length === pending.length) break

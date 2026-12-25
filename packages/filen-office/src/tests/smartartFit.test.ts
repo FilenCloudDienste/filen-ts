@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { boxes, data, layout, MM, NO_MARGINS, round, run } from "./smartartFixtures"
+import { AVERAGE_MEASURER } from "../core/smartart/relayout"
+import { adapterMeasurer, boxes, data, layout, MM, NO_MARGINS, round, run } from "./smartartFixtures"
 
 // Constraint scopes, nested lines and font fitting over small layout definitions written for these tests
 // (ECMA-376 §21.4.2.8 constr, §21.4.2.24 rule, L.4.15.6.1.1 lin and tx).
@@ -210,6 +211,107 @@ describe("SmartArt font fitting", () => {
 		// "Quarterly" fits at 25 pt, "Go" alone would take 65; "Up" would too, but may not exceed them.
 		expect(sizes("a")).toEqual([25, 25])
 		expect(sizes("b")).toEqual([25])
+	})
+})
+
+describe("SmartArt font fitting of East Asian text", () => {
+	const PT = 12700
+	const TITLE = "本季度各地区的销售业绩与去年同期相比有了非常明显的增长并超过了预期"
+	const box = (margins = NO_MARGINS) =>
+		layout(`<dgm:alg type="sp"/><dgm:constrLst><dgm:constr type="w" for="ch" forName="t" val="40"/>
+			<dgm:constr type="h" for="ch" forName="t" val="100"/><dgm:constr type="primFontSz" for="ch" forName="t" val="65"/></dgm:constrLst>
+			<dgm:layoutNode name="t"><dgm:alg type="tx"/>${margins}<dgm:shape type="rect"/><dgm:presOf axis="ch" ptType="node" cnt="1"/>
+			<dgm:ruleLst><dgm:rule type="primFontSz" val="5"/></dgm:ruleLst></dgm:layoutNode>`)
+
+	it("wraps text without spaces where lines can break instead of fitting it on one line", async () => {
+		const shape = run(data([{ id: "n", text: TITLE }]), box(), 100 * MM, 100 * MM, {}, await adapterMeasurer([TITLE])).shapes[0]
+
+		// One line of 33 characters in 40 mm would take less than 8 pt.
+		expect(shape?.fontPt).toBeGreaterThan(20)
+		expect(shape?.node.overflow).toBe(false)
+	})
+
+	it("fits it without a text adapter at an em per character", () => {
+		const shape = run(data([{ id: "n", text: TITLE }]), box(), 100 * MM, 100 * MM, {}, AVERAGE_MEASURER).shapes[0]
+		const pt = shape?.fontPt ?? 0
+		const lines = (size: number) => Math.ceil(TITLE.length / Math.floor((40 * MM) / (size * PT)))
+
+		expect(lines(pt) * pt * PT * 1.2).toBeLessThanOrEqual(100 * MM)
+		expect(lines(pt + 0.5) * (pt + 0.5) * PT * 1.2).toBeGreaterThan(100 * MM)
+		expect(shape?.node.overflow).toBe(false)
+	})
+
+	it("finds the widest piece of mixed text by its width, not its length", () => {
+		// Kinsoku keeps the closing marks with their character: six ems, wider than the nine letters beside them.
+		const text = "Quarterly Following Beginning 「值」。」！"
+		const pt = run(data([{ id: "n", text }]), box(), 100 * MM, 100 * MM, {}, AVERAGE_MEASURER).shapes[0]?.fontPt ?? 0
+
+		expect(pt).toBe(Math.floor(((40 * MM) / (6 * PT)) * 2) / 2)
+	})
+
+	it("does not count ideographic spaces as part of the word before them", async () => {
+		const fitted = async (text: string) =>
+			run(data([{ id: "n", text }]), box(), 100 * MM, 100 * MM, {}, await adapterMeasurer([text])).shapes[0]?.fontPt ?? 0
+		const padded = `項目${"　".repeat(10)}内容`
+
+		// Ten spaces and their character in one 40 mm line would take less than 11 pt.
+		expect(await fitted(padded)).toBeGreaterThan(20)
+		// The average advances count each of them as an em of the line, and a run of other spaces as one.
+		expect(AVERAGE_MEASURER.measure("項目    内容", 10, 4.5 * 10 * PT).height).toBe(AVERAGE_MEASURER.measure("項", 10, 100 * MM).height)
+		expect(AVERAGE_MEASURER.measure("項目　　内容", 10, 6 * 10 * PT).height).toBe(AVERAGE_MEASURER.measure("項", 10, 100 * MM).height)
+		expect(AVERAGE_MEASURER.measure("項目　　内容", 10, 5.5 * 10 * PT).height).toBe(
+			AVERAGE_MEASURER.measure("項\n目", 10, 100 * MM).height
+		)
+	})
+
+	it("keeps the marks of the text's language with the character before them", () => {
+		const fitted = (lang: string) => {
+			const source = data([{ id: "n", text: "中‖‖‖‖" }]).replace("<a:r><a:t>", `<a:r><a:rPr lang="${lang}"/><a:t>`)
+
+			return run(source, box(), 100 * MM, 100 * MM, {}, AVERAGE_MEASURER).shapes[0]?.fontPt
+		}
+
+		// One piece of three ems by the Chinese lists, else the marks alone: two ems and the space after them.
+		expect(fitted("zh-CN")).toBe(Math.floor(((40 * MM) / (3 * PT)) * 2) / 2)
+		expect(fitted("en-US")).toBe(Math.floor(((40 * MM) / (2.5 * PT)) * 2) / 2)
+	})
+
+	it("keeps hyphenated words of other text whole", () => {
+		const pt = run(data([{ id: "n", text: "well-to-do" }]), box(), 100 * MM, 100 * MM, {}, AVERAGE_MEASURER).shapes[0]?.fontPt ?? 0
+
+		// Ten half-em characters and the space after them.
+		expect(pt).toBe(Math.floor(((40 * MM) / (5.5 * PT)) * 2) / 2)
+		// An emoji beside the word changes nothing.
+		expect(run(data([{ id: "n", text: "✅ well-to-do" }]), box(), 100 * MM, 100 * MM, {}, AVERAGE_MEASURER).shapes[0]?.fontPt).toBe(pt)
+	})
+})
+
+describe("SmartArt margins of text with its own size", () => {
+	const insets = (constraints: string, rPr: string) => {
+		const xml = layout(`<dgm:alg type="sp"/><dgm:constrLst><dgm:constr type="w" for="ch" forName="t" val="40"/>
+			<dgm:constr type="h" for="ch" forName="t" val="100"/><dgm:constr type="primFontSz" for="ch" forName="t" val="65"/></dgm:constrLst>
+			<dgm:layoutNode name="t"><dgm:alg type="tx"/><dgm:constrLst>${constraints}</dgm:constrLst><dgm:shape type="rect"/>
+			<dgm:presOf axis="ch" ptType="node" cnt="1"/></dgm:layoutNode>`)
+		const source = data([{ id: "n", text: "Go", prSet: 'custT="1"' }]).replace("<a:r><a:t>", `<a:r>${rPr}<a:t>`)
+		const shape = run(source, xml, 100 * MM, 100 * MM).shapes[0]
+
+		expect(shape?.fontPt).toBeUndefined()
+
+		return ["lMarg", "tMarg", "rMarg", "bMarg"].map(name => Math.round(shape?.node.values.get(name) ?? Number.NaN))
+	}
+
+	it("gives a side no constraint sets 0.56 of the size its first run carries", () => {
+		expect(insets("", '<a:rPr sz="1600"/>')).toEqual([113792, 113792, 113792, 113792])
+	})
+
+	it("keeps a margin set to 0 and scales one set from the font size", () => {
+		expect(
+			insets('<dgm:constr type="lMarg"/><dgm:constr type="rMarg" refType="primFontSz" fact="0.1"/>', '<a:rPr sz="1600"/>')
+		).toEqual([0, 113792, 0.1 * 16 * 12700, 113792])
+	})
+
+	it("takes the default text size where no run carries one", () => {
+		expect(insets("", "")).toEqual([128016, 128016, 128016, 128016])
 	})
 })
 

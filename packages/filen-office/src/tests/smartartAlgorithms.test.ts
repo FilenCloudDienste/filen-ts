@@ -7,6 +7,8 @@ import { presetProgram } from "../core/drawingml/geometry/evaluate"
 import { adjustGuideValue } from "../core/smartart/adjust"
 import { connectorRoute, MIN_CONNECTOR_EXTENT } from "../core/smartart/algorithms/conn"
 import type { Box, DiagramLayout } from "../core/smartart/interp"
+import { SMARTART_LAYOUTS } from "../core/smartart/gallery/index"
+import { smartArtLayoutDef } from "../core/smartart/gallery/defs"
 import { MM, boxes, data, layout, round, run } from "./smartartFixtures"
 
 // The cycle, pyramid, hierarchy and connector algorithms and the composite and linear fitting rules, on layout
@@ -76,6 +78,108 @@ describe("SmartArt cycle", () => {
 		const result = run(data(FOUR), ring('<dgm:param type="rotPath" val="alongPath"/>'), 300 * MM, 300 * MM)
 
 		expect(shapeOf(result, "node").map(s => s.rot)).toEqual([0, 90, 180, 270])
+	})
+
+	// Oblong nodes along the path, 40 mm from the centre.
+	const oblong = (params: string, shape: string): string =>
+		layout(`<dgm:alg type="cycle"><dgm:param type="rotPath" val="alongPath"/>${params}</dgm:alg><dgm:constrLst><dgm:constr type="diam" val="80"/>
+			<dgm:constr type="w" for="ch" forName="node" val="20"/><dgm:constr type="h" for="ch" forName="node" val="10"/></dgm:constrLst>
+			<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="node"><dgm:alg type="tx"/>${shape}<dgm:presOf axis="self"/></dgm:layoutNode></dgm:forEach>`)
+
+	it.each([
+		["clockwise", 360, [0, 90, 180, 270]],
+		["counter-clockwise", -360, [0, -90, -180, -270]]
+	])("keeps the sides of an oblong node at every quarter of a %s turn", (_name, span, turns) => {
+		const xml = oblong(`<dgm:param type="spanAng" val="${String(span)}"/>`, '<dgm:shape type="rect"/>')
+		const shapes = shapeOf(run(data(FOUR), xml, 300 * MM, 300 * MM), "node")
+		const middle = { x: 150 * MM, y: 150 * MM }
+
+		expect(shapes.map(s => s.rot)).toEqual(turns)
+
+		for (const shape of shapes) {
+			expect(round({ ...shape.box, x: 0, y: 0 })).toEqual({ x: 0, y: 0, w: 20 * MM, h: 10 * MM })
+			expect(Math.hypot(centre(shape.box).x - middle.x, centre(shape.box).y - middle.y)).toBeCloseTo(40 * MM, -1)
+		}
+	})
+
+	it.each([
+		["text without a geometry", "<dgm:shape/>", "", [20, 10]],
+		["a line without a height", '<dgm:shape type="line"/>', "", [20, 0]],
+		["a shape scaled to no height", '<dgm:shape type="rect"/>', 'custScaleY="0"', [20, 0]]
+	])("keeps the sides of %s at every quarter of a turn", (name, shape, prSet, sides) => {
+		const pres = FOUR.map(({ id }) => ({ id: `p${id}`, prSet: `presName="node" presAssocID="${id}" ${prSet}` }))
+		const xml = oblong("", shape)
+		const flat = name.includes("line") ? xml.replace('forName="node" val="10"', 'forName="node" refType="w" fact="0"') : xml
+		const shapes = shapeOf(run(data(FOUR, pres), flat, 300 * MM, 300 * MM), "node")
+
+		expect(shapes.map(s => s.rot)).toEqual([0, 90, 180, 270])
+		expect(shapes.map(s => [Math.round(s.box.w / MM), Math.round(s.box.h / MM)])).toEqual(FOUR.map(() => sides))
+	})
+
+	it("scales and offsets an oblong node by its own sides at every angle", () => {
+		const place = (prSet: string): Box[] => {
+			const pres = FOUR.map(({ id }) => ({ id: `p${id}`, prSet: `presName="node" presAssocID="${id}" ${prSet}` }))
+
+			return shapeOf(run(data(FOUR, pres), oblong("", '<dgm:shape type="rect"/>'), 300 * MM, 300 * MM), "node").map(s => s.box)
+		}
+		const plain = place("").map(centre)
+		const scaled = place('custScaleX="200000" custScaleY="150000"')
+		const moved = place('custScaleX="200000" custLinFactNeighborX="50000" custLinFactNeighborY="50000"').map(centre)
+
+		for (const box of scaled) expect(round({ ...box, x: 0, y: 0 })).toEqual({ x: 0, y: 0, w: 40 * MM, h: 15 * MM })
+
+		expect(scaled.map(centre).map(at => [Math.round(at.x), Math.round(at.y)])).toEqual(
+			plain.map(at => [Math.round(at.x), Math.round(at.y)])
+		)
+		// Half of the unscaled 20 × 10 mm.
+		expect(moved.map((at, i) => [at.x - (plain[i]?.x ?? 0), at.y - (plain[i]?.y ?? 0)].map(Math.round))).toEqual(
+			FOUR.map(() => [10 * MM, 5 * MM])
+		)
+	})
+
+	it("keeps the footprint box of a node its definition turns a quarter itself", () => {
+		const shapes = shapeOf(run(data(FOUR.slice(0, 1)), oblong("", '<dgm:shape type="rect" rot="90"/>'), 300 * MM, 300 * MM), "node")
+
+		// 20 × 10 mm is the turned footprint: the shape itself is 10 × 20 mm.
+		expect(shapes.map(s => s.rot)).toEqual([90])
+		expect(shapes.map(s => round({ ...s.box, x: 0, y: 0 }))).toEqual([{ x: 0, y: 0, w: 10 * MM, h: 20 * MM }])
+	})
+
+	it("leaves the box of a hidden node turned along the path as laid out", () => {
+		const nodes = run(data(FOUR), oblong("", '<dgm:shape type="rect" hideGeom="1"/>'), 300 * MM, 300 * MM).root.children
+
+		expect(nodes.map(node => [Math.round(node.box.w / MM), Math.round(node.box.h / MM)])).toEqual(FOUR.map(() => [20, 10]))
+	})
+
+	it.each([
+		["", { w: 20, h: 10 }],
+		// Fitted to twice as wide as high, whatever the angle.
+		['<dgm:param type="ar" val="2"/>', { w: 20, h: 10 }]
+	])("lays the children of an oblong node out in its own sides at every quarter of a turn %s", (params, sides) => {
+		const xml =
+			layout(`<dgm:alg type="cycle"><dgm:param type="rotPath" val="alongPath"/></dgm:alg><dgm:constrLst><dgm:constr type="diam" val="80"/>
+			<dgm:constr type="w" for="ch" forName="node" val="20"/><dgm:constr type="h" for="ch" forName="node" val="10"/></dgm:constrLst>
+			<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="node"><dgm:alg type="composite">${params}</dgm:alg><dgm:shape type="rect"/><dgm:presOf/>
+			<dgm:constrLst><dgm:constr type="w" for="ch" forName="inner" refType="w"/><dgm:constr type="h" for="ch" forName="inner" refType="h"/></dgm:constrLst>
+			<dgm:layoutNode name="inner"><dgm:alg type="tx"/><dgm:shape type="rect"/><dgm:presOf axis="self"/></dgm:layoutNode></dgm:layoutNode></dgm:forEach>`)
+		const result = run(data(FOUR), xml, 300 * MM, 300 * MM)
+		const outer = shapeOf(result, "node")
+		const inner = shapeOf(result, "inner")
+		const at = (box: Box): number[] => [Math.round(centre(box).x), Math.round(centre(box).y)]
+
+		expect(outer.map(s => s.rot)).toEqual([0, 90, 180, 270])
+		expect(outer.map(s => [Math.round(s.box.w), Math.round(s.box.h)])).toEqual(FOUR.map(() => [sides.w * MM, sides.h * MM]))
+		expect(inner.map(s => at(s.box))).toEqual(outer.map(s => at(s.box)))
+	})
+
+	it("draws the four stages of the gallery's segmented cycle the same size, evenly round the centre", () => {
+		const entry = SMARTART_LAYOUTS.find(e => e.uniqueId.endsWith(":cycle-segmented"))
+		const segments = shapeOf(run(data(FOUR), smartArtLayoutDef(entry?.uniqueId ?? "") ?? "", 125 * MM, 125 * MM), "segment")
+		const first = round((segments[0] as DiagramLayout["shapes"][number]).box)
+
+		expect(segments.map(s => s.rot)).toEqual([0, 90, 180, 270])
+		expect(first.h / first.w).toBeCloseTo(0.8, 4)
+		expect(segments.map(s => [Math.round(s.box.w), Math.round(s.box.h)])).toEqual(segments.map(() => [first.w, first.h]))
 	})
 
 	it("closes a cycle: the last node's sibling transition, kept by hideLastTrans 0, joins it to the first", () => {

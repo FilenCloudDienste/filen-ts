@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { emitDiagram } from "../core/smartart/emit"
 import { measureText, type MeasureText, type TextMeasurer } from "../core/smartart/measure"
+import { hasEastAsian, unbreakablePieces } from "../core/smartart/pieces"
 import { BULLET_HANG, LINE_PCT, SPACE_AFTER_CHILD_PCT, SPACE_AFTER_NODE_PCT, childFontPt, textLevel } from "../core/smartart/textDefaults"
 import { adapterMeasurer, data, layout, measurer as plainMeasurer, MM, model, NO_MARGINS, run } from "./smartartFixtures"
 
@@ -114,6 +115,91 @@ describe("SmartArt font fit and words", () => {
 
 		expect(measurer.measure("Children", font, 1e10).width).toBeLessThanOrEqual(20 * MM)
 		expect(measurer.measure("Children", font + 0.5, 1e10).width).toBeGreaterThan(20 * MM)
+	})
+})
+
+describe("SmartArt unbreakable pieces", () => {
+	const pieces = (text: string, lang?: string) => {
+		const ranges = unbreakablePieces(text, lang)
+
+		return Array.from({ length: ranges.length / 2 }, (_, k) => text.slice(ranges[2 * k], ranges[2 * k + 1]))
+	}
+
+	it("splits East Asian text where the slide's lines break, without the spaces that end a line", () => {
+		expect(pieces("会議、終了。 Plan B\n次")).toEqual(["会", "議、", "終", "了。", "Plan", "B", "次"])
+		expect(pieces("한국어 문장 하나")).toEqual(["한국어", "문장", "하나"])
+		expect(pieces("𠀋𠀋")).toEqual(["𠀋", "𠀋"])
+		// No line breaks before an ideographic space, but it is no part of the word before it either.
+		expect(pieces("　　項目　　　内容　")).toEqual(["項", "目", "内", "容"])
+	})
+
+	it("keeps the characters its language's lists hold together", () => {
+		expect(pieces("中‖文")).toEqual(["中", "‖", "文"])
+		expect(pieces("中‖文", "zh-CN")).toEqual(["中‖", "文"])
+	})
+
+	it("splits other text at its spaces only", () => {
+		expect(pieces(" self-service  and/or\tthis ")).toEqual(["self-service", "and/or", "this"])
+		expect(pieces("ภาษาไทย")).toEqual(["ภาษาไทย"])
+		expect(pieces("")).toEqual([])
+		// Emoji are wide, but do not make a text East Asian.
+		expect(pieces("✅ Cross-functional 👍🏻 🇩🇪")).toEqual(["✅", "Cross-functional", "👍🏻", "🇩🇪"])
+		expect(pieces("well-to-do　　plan")).toEqual(["well-to-do", "plan"])
+		expect(pieces("✅ 会议")).toEqual(["✅", "会", "议"])
+		expect([hasEastAsian("It’s 5 €…"), hasEastAsian("a字"), hasEastAsian("𠀋")]).toEqual([false, true, true])
+	})
+
+	it("measures the widest piece across runs, one that runs share counting whole", async () => {
+		const title = "本季度各地区的销售业绩与去年同期相比有了明显增长"
+		const source = (inner: string) => {
+			const point = model(data([{ id: "n", text: "X" }]).replace("<a:r><a:t>X</a:t></a:r>", inner)).points.get("n")
+
+			if (point === undefined) throw new Error("fixture")
+
+			return measureText([point], false)
+		}
+		const runs = (first: string, second: string) =>
+			source(`<a:r><a:t>${first}</a:t></a:r><a:r><a:rPr b="1"/><a:t>${second}</a:t></a:r>`)
+		const measurer = await adapterMeasurer([title, "Quarterly"], true)
+		const width = (text: MeasureText, box: number) => measurer.measureText?.(text, 20, 20, box).width ?? 0
+
+		expect(width(runs(title.slice(0, 9), title.slice(9)), 30 * MM)).toBeLessThanOrEqual(30 * MM)
+		expect(measurer.measure(title, 20, 30 * MM).width).toBeLessThanOrEqual(30 * MM)
+		// A word half regular and half bold beside a Chinese character is one piece.
+		expect(width(runs("值Quar", "terly"), 5 * MM)).toBeCloseTo(width(runs("Quar", "terly"), 1000 * MM), -3)
+	})
+
+	it("breaks lines by the lists of the text's language, as the drawing does", async () => {
+		const point = (text: string, attributes: string) => {
+			const found = model(data([{ id: "n", text }]).replace("<a:r><a:t>", `<a:r><a:rPr ${attributes}/><a:t>`)).points.get("n")
+
+			if (found === undefined) throw new Error("fixture")
+
+			return found
+		}
+
+		expect(point("中", 'lang="zh-CN" altLang="en-US"').rich?.[0]?.runs[0]).toEqual({ text: "中", lang: "zh-CN", altLang: "en-US" })
+		expect(point("中", 'lang="en-US" altLang="zh-CN"').rich).toBeUndefined()
+
+		const measurer = await adapterMeasurer(["文中‖"])
+		const measure = (text: string, lang: string, box: number) => {
+			const size = measurer.measureText?.(measureText([point(text, `lang="${lang}"`)], false), 20, 20, box)
+
+			if (size === undefined) throw new Error("fixture")
+
+			return size
+		}
+		const pair = measurer.measure("文中", 20, 1e10).width
+		const mark = measurer.measure("文中‖", 20, 1e10).width - pair
+
+		expect(mark).toBeGreaterThan(2 * PT)
+		// The Chinese lists keep the mark with the character before it, however narrow the box.
+		expect(measure("中‖", "zh-CN", PT).width).toBeCloseTo(measure("中‖", "en-US", PT).width + mark, -2)
+		// 文 | 中‖ | 文 against 文中 | ‖文.
+		expect(measure("文中‖文", "zh-CN", pair + mark / 2).height).toBeCloseTo(
+			measure("文中‖文", "en-US", pair + mark / 2).height * 1.5,
+			-2
+		)
 	})
 })
 

@@ -109,6 +109,108 @@ describe("SmartArt expansion work", () => {
 	})
 })
 
+describe("SmartArt constraints on names no layout node has", () => {
+	const refers = (name: string, to: string, extra = ""): string =>
+		`<dgm:constr type="w" for="ch" forName="${name}" refType="w" refFor="ch" refForName="${to}" ${extra}/>`
+	// The one existing child, x, reads the missing name `first`.
+	const child = (constraints: string, first: string): string =>
+		layout(
+			`<dgm:alg type="composite"/><dgm:constrLst>${constraints}${refers("x", first)}<dgm:constr type="h" for="ch" forName="x" val="10"/></dgm:constrLst>
+			<dgm:forEach axis="ch" ptType="node"><dgm:layoutNode name="x"><dgm:alg type="sp"/><dgm:shape type="rect"/></dgm:layoutNode></dgm:forEach>`
+		)
+	const lay = (xml: string): number => {
+		const start = cpuMs()
+		const result = run(data([{ id: "a", text: "A" }]), xml, 100 * MM, 100 * MM)
+
+		expect(cpuMs() - start).toBeLessThan(budget(200))
+
+		return Math.round((result.shapes[0]?.box.w ?? 0) / MM)
+	}
+	const layers = (count: number, extra = ""): string =>
+		Array.from({ length: 8 }, (_, i) => refers(`l${String(i)}`, `l${String(i + 1)}`, extra).repeat(count)).join("")
+
+	it.each([
+		["a value that refers to itself", refers("l0", "l0").repeat(7)],
+		["two values that refer to each other", (refers("l0", "l1") + refers("l1", "l0")).repeat(7)],
+		["layers of values that end at one nothing sets", layers(7)],
+		[
+			"layers of values an infinite factor keeps unusable",
+			layers(7, 'fact="INF"') + '<dgm:constr type="w" for="ch" forName="l8" val="1"/>'
+		]
+	])("resolves %s in bounded work and leaves the size open", (_name, constraints) => {
+		expect(lay(child(constraints, "l0"))).toBe(100)
+	})
+
+	it("resolves dozens of circular constraints, and the literal after them, in bounded work", () => {
+		const literal = '<dgm:constr type="w" for="ch" forName="l0" val="40"/>'
+
+		expect(lay(child(refers("l0", "l0").repeat(30), "l0"))).toBe(100)
+		expect(lay(child(refers("l0", "l0", 'fact="0.5"').repeat(30) + literal, "l0"))).toBe(40)
+		expect(lay(child((refers("l0", "l1") + refers("l1", "l0")).repeat(30) + literal, "l0"))).toBe(40)
+	})
+
+	it("resolves hundreds of references to a name with hundreds of alternatives in bounded work", () => {
+		const names = Array.from({ length: 800 }, (_, i) => String(i))
+		const wide = names.map(i => refers("l0", `b${i}`)).join("") + names.map(i => refers(`b${i}`, `c${i}`)).join("")
+		const xml = child(wide + refers("x", "l0").repeat(names.length), "l0")
+		const start = cpuMs()
+		const result = run(data([{ id: "a", text: "A" }]), xml, 100 * MM, 100 * MM)
+
+		expect(cpuMs() - start).toBeLessThan(budget(1500))
+		expect(result.shapes[0]?.box.w).toBe(100 * MM)
+	})
+
+	// The root's constraints on its descendants are resolved for every x under the middle node: "count" of them give x
+	// the width of a missing name that "count" others give the width of `to`.
+	const wideDescendants = (count: number, to: string, suffix = ""): string => {
+		const refersDown = (name: string, ref: string): string =>
+			`<dgm:constr type="w" for="des" forName="${name}" refType="w" refFor="des" refForName="${ref}"/>`
+
+		return layout(
+			`<dgm:alg type="composite"/><dgm:constrLst>${refersDown(`l0${suffix}`, `${to}${suffix}`).repeat(count)}${refersDown("x", `l0${suffix}`).repeat(count)}</dgm:constrLst>
+			<dgm:layoutNode name="mid"><dgm:alg type="composite"/><dgm:forEach axis="ch" ptType="node">
+			<dgm:layoutNode name="x"><dgm:alg type="sp"/><dgm:shape type="rect"/></dgm:layoutNode></dgm:forEach></dgm:layoutNode>`
+		)
+	}
+	const children = (count: number): string => data(Array.from({ length: count }, (_, i) => ({ id: `n${String(i)}` })))
+
+	it.each([
+		["short names", ""],
+		["names thousands of characters long", "q".repeat(4000)]
+	])("refuses descendants constraints that ask for a wide missing name for hundreds of nodes (%s)", (_name, suffix) => {
+		const xml = wideDescendants(400, "zz", suffix)
+		const points = children(400)
+		const start = cpuMs()
+		let refused: unknown
+
+		try {
+			run(points, xml, 100 * MM, 100 * MM)
+		} catch (error) {
+			refused = error
+		}
+
+		expect(cpuMs() - start).toBeLessThan(budget(2500))
+		expect(refused).toBeInstanceOf(SmartArtError)
+		expect((refused as SmartArtError).reason).toBe("tooLarge")
+	})
+
+	it("still lays out descendants constraints that ask for a missing name for hundreds of nodes", () => {
+		const widths = run(children(400), wideDescendants(10, "mid"), 100 * MM, 100 * MM).shapes.map(shape => shape.box.w)
+
+		expect(widths).toEqual(Array.from({ length: 400 }, () => 100 * MM))
+	})
+
+	it("answers a children reference and a descendants reference to one name separately", () => {
+		// Only a des constraint reaches a descendants reference; a ch one does not answer it.
+		const mixed =
+			'<dgm:constr type="w" for="ch" forName="l0" refType="w" refFor="des" refForName="l1"/>' +
+			refers("l0", "l1") +
+			'<dgm:constr type="w" for="ch" forName="l1" val="30"/>'
+
+		expect(lay(child(mixed, "l0"))).toBe(30)
+	})
+})
+
 describe("SmartArt non-finite numbers", () => {
 	it.each(["INF", "NaN"])("writes no rotation for a layout shape whose rot is %s", rot => {
 		const result = run(

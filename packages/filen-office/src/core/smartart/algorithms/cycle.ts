@@ -1,6 +1,6 @@
 import type { Box, LayoutContext, LayoutNode } from "../interp"
 import { isConnector } from "./conn"
-import { originalShape, ownValue, param, reshape, sizeOf } from "./shared"
+import { isDrawn, isQuarterTurn, originalShape, ownValue, param, reshape, sizeOf } from "./shared"
 
 // The cycle algorithm (ECMA-376 L.4.15.6.1.1 cycle): the children around a circle, or an arc of it, at equal
 // angles. stAng is where the first one goes (degrees clockwise from the top), spanAng how far the others reach: a
@@ -34,6 +34,14 @@ function reach(w: number, h: number, ux: number, uy: number, round: boolean): nu
 	if (round) return Math.hypot((w / 2) * ux, (h / 2) * uy)
 
 	return (Math.abs(ux) * w) / 2 + (Math.abs(uy) * h) / 2
+}
+
+// Whether the path alone turned `child`'s drawn shape by a quarter: its box is then the turned footprint, from which
+// turnedBox restores the sides, or, where the node has children to lay out in it, keeps the shape's own sides
+// (`unturned`). The box of a shape its definition turns a quarter is a footprint already, and a node that draws nothing
+// itself keeps its box.
+function turnedByPath(child: LayoutNode): boolean {
+	return isDrawn(child) && isQuarterTurn(child.shape?.rot ?? 0) && !isQuarterTurn(originalShape(child)?.rot ?? 0)
 }
 
 export function cycleLayout(node: LayoutNode, _context: LayoutContext): void {
@@ -134,9 +142,15 @@ export function cycleLayout(node: LayoutNode, _context: LayoutContext): void {
 	for (const p of placed) {
 		const w = p.w * scale
 		const h = p.h * scale
-		const placedBox: Box = { x: ox + p.cx * scale - w / 2, y: oy + p.cy * scale - h / 2, w, h }
+		const turned = along && p.child !== centre && turnedByPath(p.child)
+		const footprint = turned && p.child.children.length === 0
+		const bw = footprint ? h : w
+		const bh = footprint ? w : h
+		const placedBox: Box = { x: ox + p.cx * scale - bw / 2, y: oy + p.cy * scale - bh / 2, w: bw, h: bh }
 
 		p.child.box = placedBox
+		p.child.footprint = footprint
+		p.child.unturned = turned && !footprint
 
 		// The scaled size is the child's from now on: its own children's constraints on it read this one.
 		if (scale !== 1) {

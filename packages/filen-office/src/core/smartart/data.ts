@@ -1,5 +1,6 @@
 import { D, drawingReader, type DrawingReader } from "../drawingml/reader"
 import type { Spacing } from "../presentation/model"
+import { kinsokuLists } from "../text/index"
 import type { XmlDocument } from "../xml/index"
 
 // The diagram data model (ECMA-376 §21.4.3): points joined by parOf connections into a tree under the doc
@@ -16,6 +17,8 @@ export interface SmartArtBudgets {
 	readonly maxRuleSteps: number
 	// Expansion steps (bodies applied, points an iteration or a test visits), whether or not they make layout nodes.
 	readonly maxExpansionWork?: number
+	// Constraints read while references to layout nodes the data has none of are followed, over the whole layout.
+	readonly maxReferenceWork?: number
 }
 
 export const DEFAULT_SMARTART_BUDGETS: SmartArtBudgets = {
@@ -24,7 +27,8 @@ export const DEFAULT_SMARTART_BUDGETS: SmartArtBudgets = {
 	maxForEachDepth: 32,
 	maxConstraintPasses: 64,
 	maxRuleSteps: 200,
-	maxExpansionWork: 2_000_000
+	maxExpansionWork: 2_000_000,
+	maxReferenceWork: 4_000_000
 }
 
 export type SmartArtRefusal = "tooLarge" | "tooDeep" | "malformed"
@@ -37,6 +41,21 @@ export class SmartArtError extends Error {
 		this.name = "SmartArtError"
 		this.reason = reason
 	}
+}
+
+// Work counted against one of the budgets over a whole layout.
+export interface Work {
+	done: number
+	readonly limit: number
+	readonly kind: string
+}
+
+export function charge(work: Work | undefined, amount: number): void {
+	if (work === undefined) return
+
+	work.done += amount
+
+	if (work.done > work.limit) throw new SmartArtError("tooLarge", `too much ${work.kind} work`)
 }
 
 // The prSet attributes layout reads (§21.4.3.4); custom sizes and offsets are the user's own edits.
@@ -55,8 +74,8 @@ export interface PresProps {
 	readonly vars?: ReadonlyMap<string, string> | undefined
 }
 
-// What text measurement needs of a run beyond its characters (§21.1.2.3.9 rPr): its weight, slant and face, and
-// its own size (kept by custom text only).
+// What text measurement needs of a run beyond its characters (§21.1.2.3.9 rPr): its weight, slant and face,
+// its own size (kept by custom text only), and its languages where lines of its language break by kinsoku lists.
 export interface RichRun {
 	readonly text: string
 	readonly b?: boolean | undefined
@@ -64,6 +83,8 @@ export interface RichRun {
 	// Hundredths of a point.
 	readonly sz?: number | undefined
 	readonly latin?: string | undefined
+	readonly lang?: string | undefined
+	readonly altLang?: string | undefined
 }
 
 // A paragraph's runs and the spacing its own pPr sets (a:lnSpc/spcBef/spcAft as ParaProps carry them: spcPct in
@@ -153,20 +174,25 @@ function richRun(reader: DrawingReader, rPr: number, text: string): RichRun {
 	const has = (name: string): boolean => reader.attr(rPr, name) !== undefined
 	const sz = reader.number(rPr, "sz", Number.NaN)
 	const latin = reader.attr(reader.child(rPr, D.A, "latin"), "typeface")
+	const lang = reader.attr(rPr, "lang")
+	const altLang = reader.attr(rPr, "altLang")
 
 	return {
 		text,
 		...(has("b") ? { b: reader.bool(rPr, "b", false) } : {}),
 		...(has("i") ? { i: reader.bool(rPr, "i", false) } : {}),
 		...(Number.isFinite(sz) && sz > 0 ? { sz } : {}),
-		...(latin === undefined || latin === "" ? {} : { latin })
+		...(latin === undefined || latin === "" ? {} : { latin }),
+		...(kinsokuLists(lang, false) === null ? {} : { lang, ...(altLang === undefined ? {} : { altLang }) })
 	}
 }
 
 function styled(paragraph: RichParagraph): boolean {
 	if (paragraph.lnSpc !== undefined || paragraph.spcBef !== undefined || paragraph.spcAft !== undefined) return true
 
-	return paragraph.runs.some(run => run.b !== undefined || run.i !== undefined || run.sz !== undefined || run.latin !== undefined)
+	return paragraph.runs.some(
+		run => run.b !== undefined || run.i !== undefined || run.sz !== undefined || run.latin !== undefined || run.lang !== undefined
+	)
 }
 
 // dgm:t's paragraphs as text, and with their properties when any is set.

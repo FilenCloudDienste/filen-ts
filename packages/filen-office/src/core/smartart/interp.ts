@@ -1,8 +1,8 @@
 import { rerouteConnectors } from "./algorithms/conn"
 import { layoutAlgorithm } from "./algorithms/index"
-import { customScale, turnedBox } from "./algorithms/shared"
+import { customScale, isDrawn, turnedBox } from "./algorithms/shared"
 import { FONT_TYPES, matchesType, resolveChildren, type Cap } from "./constraints"
-import { DEFAULT_SMARTART_BUDGETS, SmartArtError, type DataModel, type DataPoint, type SmartArtBudgets } from "./data"
+import { charge, DEFAULT_SMARTART_BUDGETS, SmartArtError, type DataModel, type DataPoint, type SmartArtBudgets, type Work } from "./data"
 import type { Algorithm, Atom, Body, Constraint, IfDef, IteratorStep, LayoutDefinition, LayoutNodeDef, Rule, ShapeDef } from "./layoutDef"
 import type { TextMeasurer } from "./measure"
 import { equalizeFonts, relax, resetCaps } from "./rules"
@@ -56,6 +56,12 @@ export interface LayoutNode {
 	// Whether the parent's algorithm laid the custom scale out itself (a snake flows the scaled sizes), rather than
 	// scaling about the centre afterwards.
 	scaledInPlace: boolean
+	// Whether `box` is the footprint of a quarter turn the parent's algorithm chose (a cycle along its path), its sides
+	// swapped: the user's custom scale and offsets count along the node's own sides.
+	footprint: boolean
+	// Whether `box` holds the shape's own sides although that algorithm turned it a quarter: its children are laid out
+	// in them.
+	unturned: boolean
 }
 
 export interface LaidShape {
@@ -122,21 +128,6 @@ function descendants(point: DataPoint, out: DataPoint[]): void {
 
 		for (let i = at.children.length - 1; i >= 0; i--) stack.push(at.children[i] as DataPoint)
 	}
-}
-
-// Expansion work charged against one budget (SmartArtBudgets.maxExpansionWork): every body applied and every point
-// an iteration or a test visits, so nested root/des iterations that make no layout nodes stay bounded.
-export interface ExpansionWork {
-	done: number
-	readonly limit: number
-}
-
-function charge(work: ExpansionWork | undefined, amount: number): void {
-	if (work === undefined) return
-
-	work.done += amount
-
-	if (work.done > work.limit) throw new SmartArtError("tooLarge", "too much expansion work")
 }
 
 function axisPoints(model: DataModel, point: DataPoint, axis: string): DataPoint[] {
@@ -227,7 +218,7 @@ function isLastTrans(point: DataPoint): boolean {
 	return true
 }
 
-function selectStep(model: DataModel, point: DataPoint, step: IteratorStep, work?: ExpansionWork): DataPoint[] {
+function selectStep(model: DataModel, point: DataPoint, step: IteratorStep, work?: Work): DataPoint[] {
 	const axis = axisPoints(model, point, step.axis)
 
 	charge(work, axis.length + 1)
@@ -246,7 +237,7 @@ function selectStep(model: DataModel, point: DataPoint, step: IteratorStep, work
 	return out
 }
 
-export function selectPoints(model: DataModel, point: DataPoint, steps: readonly IteratorStep[], work?: ExpansionWork): DataPoint[] {
+export function selectPoints(model: DataModel, point: DataPoint, steps: readonly IteratorStep[], work?: Work): DataPoint[] {
 	let current: DataPoint[] = [point]
 
 	for (const step of steps) {
@@ -263,7 +254,7 @@ export function selectPoints(model: DataModel, point: DataPoint, steps: readonly
 // The depth a presOf's text levels count from: the points its last step walks the descendants of ("des",
 // "desOrSelf"), so chart3's "ch desOrSelf" shows the child at level 0 and bList2's "des" the descendants at level 1;
 // any other walk counts from the node's own point.
-function textBase(model: DataModel, point: DataPoint, steps: readonly IteratorStep[], work?: ExpansionWork): number {
+function textBase(model: DataModel, point: DataPoint, steps: readonly IteratorStep[], work?: Work): number {
 	const last = steps[steps.length - 1]
 
 	if (steps.length < 2 || (last?.axis !== "des" && last?.axis !== "desOrSelf")) return point.depth
@@ -340,7 +331,7 @@ function compare(op: string, left: number | string, right: string): boolean {
 
 class Expander {
 	private count = 0
-	readonly work: ExpansionWork
+	readonly work: Work
 	// cnt and maxDepth answers per test and point: a test inside an iteration asks the same question again.
 	private readonly answers = new WeakMap<IfDef, Map<DataPoint, number>>()
 
@@ -354,7 +345,11 @@ class Expander {
 		this.def = def
 		this.budgets = budgets
 		this.presByKey = presByKey
-		this.work = { done: 0, limit: budgets.maxExpansionWork ?? DEFAULT_SMARTART_BUDGETS.maxExpansionWork ?? 2_000_000 }
+		this.work = {
+			done: 0,
+			limit: budgets.maxExpansionWork ?? DEFAULT_SMARTART_BUDGETS.maxExpansionWork ?? 2_000_000,
+			kind: "expansion"
+		}
 	}
 
 	private order: Map<DataPoint, number> | undefined
@@ -443,7 +438,9 @@ class Expander {
 			overflow: false,
 			caps: new Map(),
 			base: undefined,
-			scaledInPlace: false
+			scaledInPlace: false,
+			footprint: false,
+			unturned: false
 		}
 
 		if (def.vars !== undefined) for (const [k, v] of def.vars) node.vars.set(k, v)
@@ -572,7 +569,9 @@ function place(node: LayoutNode, context: LayoutContext): void {
 function scaleAboutCentre(node: LayoutNode): void {
 	if (node.scaledInPlace) return
 
-	const { x, y } = customScale(node)
+	const scale = customScale(node)
+	const x = node.footprint ? scale.y : scale.x
+	const y = node.footprint ? scale.x : scale.y
 
 	if (x === 1 && y === 1) return
 
@@ -596,6 +595,8 @@ function contentOf(node: LayoutNode, w: number, h: number, context: LayoutContex
 	for (const child of node.children) {
 		child.base = undefined
 		child.scaledInPlace = false
+		child.footprint = false
+		child.unturned = false
 	}
 
 	place(node, context)
@@ -636,6 +637,8 @@ function layoutOnce(node: LayoutNode, context: LayoutContext): boolean {
 	for (const child of node.children) {
 		child.base = undefined
 		child.scaledInPlace = false
+		child.footprint = false
+		child.unturned = false
 	}
 
 	place(node, context)
@@ -764,8 +767,8 @@ function applyOffsets(root: LayoutNode, frame: Box): void {
 
 		const box = node.box
 		const base = node.base ?? box
-		let x = box.x + ((props.custLinFactNeighborX ?? 0) / 100000) * base.w
-		let y = box.y + ((props.custLinFactNeighborY ?? 0) / 100000) * base.h
+		let x = box.x + ((props.custLinFactNeighborX ?? 0) / 100000) * (node.footprint ? base.h : base.w)
+		let y = box.y + ((props.custLinFactNeighborY ?? 0) / 100000) * (node.footprint ? base.w : base.h)
 
 		if (box.w <= x1 - x0) x = Math.min(Math.max(x, x0), x1 - box.w)
 		if (box.h <= y1 - y0) y = Math.min(Math.max(y, y0), y1 - box.h)
@@ -783,13 +786,12 @@ function applyOffsets(root: LayoutNode, frame: Box): void {
 const PRESENTED = new WeakSet<LayoutNode>()
 
 function collect(node: LayoutNode, out: LaidShape[]): void {
-	const shape = node.shape
-	const visible = shape !== undefined && shape.type !== "none" && shape.type !== "conn" && !shape.hideGeom
-
-	if (visible || (shape?.hideGeom !== true && node.text.length > 0 && node.alg.type === "tx")) {
+	if (isDrawn(node)) {
+		const shape = node.shape
 		const rot = shape?.rot ?? 0
 		// A turned shape fills its layout box with its turned footprint.
-		const drawn = node.box.w > 0 && node.box.h > 0 ? turnedBox(node, node.box, rot) : { ...node.box }
+		const turn = node.footprint || (!node.unturned && node.box.w > 0 && node.box.h > 0)
+		const drawn = turn ? turnedBox(node, node.box, rot) : { ...node.box }
 
 		out.push({
 			name: node.name,
@@ -861,10 +863,15 @@ export function layoutDiagram(
 	const expander = new Expander(data, layoutDef, budgets, presByKey)
 	const root = expander.node(layoutDef.root, data.root, undefined, { pos: 1, count: 1 })
 	const frame: Box = { x: box.x, y: box.y, w: Math.max(0, box.w), h: Math.max(0, box.h) }
+	const references: Work = {
+		done: 0,
+		limit: budgets.maxReferenceWork ?? DEFAULT_SMARTART_BUDGETS.maxReferenceWork ?? 4_000_000,
+		kind: "reference"
+	}
 	const context: LayoutContext = {
 		measurer: text,
 		budgets,
-		constrain: (node, w, h) => resolveChildren(node, w, h, budgets),
+		constrain: (node, w, h) => resolveChildren(node, w, h, budgets, references),
 		content: (node, w, h) => contentOf(node, w, h, context),
 		ruleSteps: 0,
 		placements: 0,

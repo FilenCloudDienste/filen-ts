@@ -5,6 +5,7 @@ import type { ResolvedBody, TextFonts } from "../presentation/text/resolve"
 import type { FontRequest } from "../fonts/index"
 import { LINE_FLOATS, LineFloat, type TextLayout } from "../text/index"
 import type { DataPoint, RichRun } from "./data"
+import { unbreakablePieces } from "./pieces"
 import { BULLET_HANG, LINE_PCT, SPACE_AFTER_CHILD_PCT, SPACE_AFTER_NODE_PCT, textLevel } from "./textDefaults"
 
 // Text measurement for the tx algorithm. The layout engine sizes text only to choose font sizes and to know when a
@@ -83,6 +84,12 @@ function spacingKey(spacing: Spacing | undefined): string {
 	return spacing === undefined ? "" : "pct" in spacing ? `%${spacing.pct}` : `p${spacing.pts}`
 }
 
+function runKey(run: RichRun): string {
+	const lang = run.lang === undefined ? "" : `\u0004${run.lang}\u0004${run.altLang ?? ""}`
+
+	return `\u0002${run.b === true ? "B" : ""}${run.i === true ? "I" : ""}${run.latin ?? ""}${lang}\u0003${run.text}`
+}
+
 // A key for paragraphs that changes with every property measurement reads.
 function measureKey(paragraphs: readonly MeasureParagraph[]): string {
 	let key = ""
@@ -90,7 +97,7 @@ function measureKey(paragraphs: readonly MeasureParagraph[]): string {
 	for (const p of paragraphs) {
 		key += `\u0001${p.level}${p.bullet ? "b" : ""}${spacingKey(p.lnSpc)};${spacingKey(p.spcBef)};${spacingKey(p.spcAft)}`
 
-		for (const run of p.runs) key += `\u0002${run.b === true ? "B" : ""}${run.i === true ? "I" : ""}${run.latin ?? ""}\u0003${run.text}`
+		for (const run of p.runs) key += runKey(run)
 	}
 
 	return key
@@ -138,6 +145,8 @@ function richRunProps(run: RichRun, fontPt: number, base: RunProps): RunProps {
 		...base,
 		...(run.b === undefined ? {} : { b: run.b }),
 		...(run.i === undefined ? {} : { i: run.i }),
+		...(run.lang === undefined ? {} : { lang: run.lang }),
+		...(run.altLang === undefined ? {} : { altLang: run.altLang }),
 		sz: Math.round(fontPt * 100)
 	}
 }
@@ -176,32 +185,49 @@ function richBody(text: MeasureText, fontPt: number, childPt: number, wrap: bool
 	}
 }
 
-// Each word of `text` as a paragraph of its own (its runs' pieces kept), unwrapped, for the widest word per level.
+// Each different piece of `text` no line breaks inside (unbreakablePieces, which may span runs) as a paragraph of its
+// own, unwrapped, for the widest one per level.
 function wordsBody(text: MeasureText, level0: boolean, fontPt: number, fonts: TextFonts, rPr: RunProps): ResolvedBody {
 	const paragraphs: ResolvedBody["paragraphs"][number][] = []
+	const seen = new Set<string>()
 
 	for (const paragraph of text.paragraphs) {
 		if ((paragraph.level === 0) !== level0) continue
 
-		let word: RichRun[] = []
-		const flush = (): void => {
-			if (word.length > 0) paragraphs.push(richParagraph({ ...paragraph, bullet: false, level: 0 }, word, fontPt, rPr))
+		const runs = paragraph.runs
+		const pieces = unbreakablePieces(runs.map(run => run.text).join(""), runs[0]?.lang)
+		// The run a piece starts in, and where it starts in the paragraph.
+		let first = 0
+		let from = 0
 
-			word = []
-		}
+		for (let k = 0; k < pieces.length; k += 2) {
+			const start = pieces[k] ?? 0
+			const end = pieces[k + 1] ?? 0
+			const word: RichRun[] = []
+			let key = ""
 
-		for (const run of paragraph.runs) {
-			const pieces = run.text.split(/(\s+)/u)
-
-			for (const piece of pieces) {
-				if (piece === "") continue
-
-				if (/^\s+$/u.test(piece)) flush()
-				else word.push({ ...run, text: piece })
+			for (let run = runs[first]; run !== undefined && from + run.text.length <= start; run = runs[first]) {
+				from += run.text.length
+				first++
 			}
-		}
 
-		flush()
+			for (let r = first, at = from; r < runs.length && at < end; r++) {
+				const run = runs[r] as RichRun
+				const slice = { ...run, text: run.text.slice(Math.max(0, start - at), end - at) }
+
+				at += run.text.length
+
+				if (slice.text === "") continue
+
+				word.push(slice)
+				key += runKey(slice)
+			}
+
+			if (seen.has(key)) continue
+
+			seen.add(key)
+			paragraphs.push(richParagraph({ ...paragraph, bullet: false, level: 0 }, word, fontPt, rPr))
+		}
 	}
 
 	return {
@@ -250,8 +276,12 @@ export function textAdapterMeasurer(env: TextEnvironment, fonts: TextFonts, opti
 
 		if (width === undefined) {
 			// One word per paragraph, unwrapped: the widest line is the widest word.
-			const list = text.split(/\s+/u).filter(word => word !== "")
-			const laid = layoutBody(body(list.join("\n"), REFERENCE_PT, false, fonts, rPr), { width: 1e7, height: 1e7 }, env).layout
+			const pieces = unbreakablePieces(text)
+			const list = new Set<string>()
+
+			for (let k = 0; k < pieces.length; k += 2) list.add(text.slice(pieces[k], pieces[k + 1]))
+
+			const laid = layoutBody(body([...list].join("\n"), REFERENCE_PT, false, fonts, rPr), { width: 1e7, height: 1e7 }, env).layout
 
 			width = widestLine(laid, 0)
 

@@ -4,6 +4,7 @@ import { parseDataModel, type DataModel, type DataPoint } from "./data"
 import { emitDiagram, type EmittedDiagram } from "./emit"
 import { layoutDiagram, type TextMeasurer } from "./interp"
 import { parseLayoutDef } from "./layoutDef"
+import { averageEms, hasEastAsian, unbreakablePieces } from "./pieces"
 
 // A diagram laid out from its data and definitions in a frame and emitted as the drawing an Office application
 // caches (dsp:drawing, MS-ODRAWXML §2.4). Throws SmartArtError past the SmartArt budgets or on malformed parts.
@@ -12,17 +13,21 @@ import { parseLayoutDef } from "./layoutDef"
 export const AVERAGE_MEASURER: TextMeasurer = {
 	measure(text, fontPt, width) {
 		const em = fontPt * 12700
-		const advance = em * 0.5
 		let lines = 0
 		let widest = 0
 
 		for (const paragraph of text.split("\n")) {
+			const pieces = unbreakablePieces(paragraph)
+			const eastAsian = hasEastAsian(paragraph)
 			let line = 0
 
 			lines++
 
-			for (const word of paragraph.split(/\s+/u)) {
-				const w = (word.length + 1) * advance
+			for (let k = 0; k < pieces.length; k += 2) {
+				const end = pieces[k + 1] ?? 0
+				// One space's advance after every word, but in East Asian text only where it has spaces, an em for each wide one.
+				const space = eastAsian ? averageEms(paragraph.slice(end, pieces[k + 2] ?? end).replace(/ +/gu, " ")) : 0.5
+				const w = (averageEms(paragraph.slice(pieces[k], end)) + space) * em
 
 				if (line > 0 && line + w > width) {
 					lines++

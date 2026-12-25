@@ -49,19 +49,33 @@ export function reshape(node: LayoutNode, change: Partial<ShapeDef>): void {
 	}
 }
 
+// Whether a layout node makes a shape in the drawing: its geometry, or its text alone where it has none.
+export function isDrawn(node: LayoutNode): boolean {
+	const shape = node.shape
+
+	if (shape?.hideGeom === true) return false
+
+	return (shape !== undefined && shape.type !== "none" && shape.type !== "conn") || (node.text.length > 0 && node.alg.type === "tx")
+}
+
+// Whether a turn of `rot` degrees is an odd number of quarter turns, so that it swaps a shape's sides.
+export function isQuarterTurn(rot: number): boolean {
+	return Math.abs(Math.cos((rot * Math.PI) / 180)) < 1e-9
+}
+
 // The unturned box (what xfrm holds) of a shape turned `rot` degrees that fills its layout box with its turned
 // footprint, about the same centre. A quarter turn swaps the sides (an algorithm that turns a shape a quarter turn
 // gives it its footprint for that). A turn the layout definition gives the shape (§21.4.2.29 shape rot) is drawn
 // inside its box: the sides whose turned footprint is the box (gear1's gear3, turned -15°, is box / (cos 15° +
 // sin 15°) in PowerPoint's cache); where none is (near 45° on an oblong box), the box scaled until its footprint
-// fits. A turn an algorithm chose (connectors, cycle's alongPath) already has its unturned box.
+// fits. Any other turn an algorithm chose (connectors, cycle's alongPath) already has its unturned box.
 export function turnedBox(node: LayoutNode, box: Box, rot: number): Box {
 	const radians = (rot * Math.PI) / 180
 	const c = Math.abs(Math.cos(radians))
 	const s = Math.abs(Math.sin(radians))
 
 	if (s < 1e-9) return { ...box }
-	if (c < 1e-9) return { x: box.x + (box.w - box.h) / 2, y: box.y + (box.h - box.w) / 2, w: box.h, h: box.w }
+	if (isQuarterTurn(rot)) return { x: box.x + (box.w - box.h) / 2, y: box.y + (box.h - box.w) / 2, w: box.h, h: box.w }
 	if (originalShape(node)?.rot !== rot) return { ...box }
 
 	const det = c * c - s * s
