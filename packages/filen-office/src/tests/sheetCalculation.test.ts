@@ -2,10 +2,13 @@ import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine } from "../core/sheet/formula/formulaEngine"
 import { numFmt } from "../core/sheet/numfmt/format"
 import { displayedNumber } from "../core/sheet/numfmt/index"
-import type { SheetCommand, SheetCommandResult, SheetDocState, SheetEvent } from "../core/sheet/protocol"
+import type { SheetCommand, SheetCommandResult, SheetDocState, SheetEvent, SheetRange } from "../core/sheet/protocol"
+import { XlsxDocument } from "../core/xlsx/edit/document"
+import type { SpillMarks } from "../core/xlsx/edit/history"
 import { inThreadSheetHost } from "../dom/sheet/host"
 import { odsBytes, table } from "./odsFixtures"
 import { cells, changeOf, firstTile, IMMEDIATE, openFixture, savedBytes, tileTexts } from "./sheetSessionFixtures"
+import { budget, cpuMs } from "./timing"
 import { parts, STYLES } from "./xlsxWriteFixtures"
 
 // When a workbook calculates (calcPr calcMode): manual calculation holds back what an edit does not write itself until
@@ -1043,6 +1046,1189 @@ describe("an undo under manual calculation", () => {
 		expect(await shown()).toEqual([undefined, undefined, undefined, undefined, "0"])
 		expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "").not.toContain('r="A2"')
 		session.close()
+	})
+
+	describe("of a value over what an array spilled", () => {
+		const SPILL = ["1", "2", "3"]
+		const BLOCKED = ["#SPILL!", "9", undefined]
+
+		const cellTyped = (sheet: number, row: number, col: number, input: string): SheetCommand => ({
+			type: "cells.set",
+			sheet,
+			cells: cells([[row, col, input]])
+		})
+
+		async function spilled(formula = "=SEQUENCE(3)", mode = "manual", body = "<sheetData/>") {
+			const { session, info } = await openFixture({
+				sheets: [{ name: "One", body }],
+				workbookTail: `<calcPr calcId="191029" calcMode="${mode}" calcOnSave="0"/>`
+			})
+			const sheet = info.sheets[0]?.id ?? 0
+			const run = async (command: SheetCommand): Promise<void> => {
+				changeOf(await session.command(command))
+			}
+			const type = (...typed: [number, number, string][]): Promise<void> => run({ type: "cells.set", sheet, cells: cells(typed) })
+			const calculate = (): Promise<void> => run({ type: "calc.now" })
+			const undo = async (): Promise<void> => {
+				changeOf(await session.undo())
+			}
+			const redo = async (): Promise<void> => {
+				changeOf(await session.redo())
+			}
+			const shown = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, sheet))
+
+				return ["0,0", "1,0", "2,0"].map(key => texts.get(key) || undefined)
+			}
+			const saved = async (): Promise<string[]> => {
+				const xml = parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? ""
+
+				return Array.from(xml.matchAll(/<c r="(A\d)"[^>]*>.*?<v>/g), match => match[1] ?? "")
+			}
+
+			await type([0, 0, formula])
+
+			return { session, sheet, run, type, calculate, undo, redo, shown, saved }
+		}
+
+		it("puts the value back as the array's, spilled again by Calculate Now", async () => {
+			const { session, type, calculate, undo, redo, shown, saved } = await spilled()
+
+			await type([1, 0, "9"])
+			await undo()
+			expect(await shown()).toEqual(SPILL)
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+
+			await redo()
+			await calculate()
+			expect(await shown()).toEqual(BLOCKED)
+			await undo()
+			// The array waits for Calculate Now, the cell in its way empty again.
+			expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+			expect(await saved()).toEqual(["A1"])
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+
+			await redo()
+			expect(await shown()).toEqual(["1", "9", "3"])
+			await undo()
+			expect(await shown()).toEqual(SPILL)
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			expect(await saved()).toEqual(["A1", "A2", "A3"])
+			session.close()
+		})
+
+		describe("put back with nothing calculated in between", () => {
+			const range = (startRow: number, endRow: number) => ({ startRow, startCol: 0, endRow, endCol: 0 })
+
+			it("shows what it did, the rows of the array moved apart before", async () => {
+				const { session, sheet, run, type, calculate, undo, shown, saved } = await spilled("=SEQUENCE(3)*D1")
+
+				await type([0, 3, "2"])
+				await calculate()
+				expect(await shown()).toEqual(["2", "4", "6"])
+				await run({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 })
+				expect(await shown()).toEqual(["2", undefined, "4"])
+				await type([2, 0, "x"])
+				await undo()
+				expect(await shown()).toEqual(["2", undefined, "4"])
+				await undo()
+				expect(await shown()).toEqual(["2", "4", "6"])
+				expect(await saved()).toEqual(["A1", "A2", "A3"])
+				await calculate()
+				expect(await shown()).toEqual(["2", "4", "6"])
+				session.close()
+			})
+
+			it("shows what it did, the array it reads edited before", async () => {
+				for (const typed of ["", "9"]) {
+					const { session, type, calculate, undo, shown } = await spilled("=B1#*D1")
+
+					await type([0, 1, "=SEQUENCE(3)"], [0, 3, "2"])
+					await calculate()
+					await type([0, 1, "=SEQUENCE(3)+10"])
+					await type([1, 0, typed])
+					await undo()
+					expect(await shown()).toEqual(["2", "4", "6"])
+					await calculate()
+					expect(await shown()).toEqual(["22", "24", "26"])
+					session.close()
+				}
+			})
+
+			it("comes back with an array put back after it", async () => {
+				const { session, sheet, run, type, undo, shown, saved } = await spilled("=SEQUENCE(3)*2", "autoNoTable")
+
+				expect(await shown()).toEqual(["2", "4", "6"])
+				await type([1, 0, "4"])
+				await run({ type: "cells.clear", sheet, ranges: [range(0, 0)], what: "contents" })
+				await undo()
+				await undo()
+				expect(await shown()).toEqual(["2", "4", "6"])
+				expect(await saved()).toEqual(["A1", "A2", "A3"])
+				session.close()
+			})
+
+			it("values cut out of an array and pasted over it are the user's", async () => {
+				const pasted = async () => {
+					const opened = await spilled()
+					const { session, sheet, run, calculate } = opened
+
+					await calculate()
+
+					const copied = await session.query("copy", { sheet, range: range(1, 2), cut: true })
+
+					if (!("clip" in copied) || copied.clip === undefined) throw new Error("nothing copied")
+
+					await run({ type: "clipboard.paste", sheet, at: { row: 0, col: 0 }, text: copied.text, clip: copied.clip })
+					expect((await opened.shown()).slice(0, 2)).toEqual(["2", "3"])
+
+					return opened
+				}
+				const read = await pasted()
+
+				await read.type([5, 0, "=SUM(A1:A3)"])
+				expect(tileTexts(await firstTile(read.session, read.sheet)).get("5,0")).toBe("5")
+				await read.calculate()
+				expect(tileTexts(await firstTile(read.session, read.sheet)).get("5,0")).toBe("5")
+				read.session.close()
+
+				for (const edit of [
+					(o: Awaited<ReturnType<typeof pasted>>) => o.type([1, 0, "x"]),
+					(o: Awaited<ReturnType<typeof pasted>>) =>
+						o.run({ type: "cells.clear", sheet: o.sheet, ranges: [range(1, 1)], what: "contents" }),
+					(o: Awaited<ReturnType<typeof pasted>>) => o.run({ type: "axis.delete", sheet: o.sheet, axis: "rows", at: 9, count: 1 })
+				]) {
+					const opened = await pasted()
+
+					await edit(opened)
+					await opened.undo()
+					await opened.calculate()
+					expect((await opened.shown()).slice(0, 2)).toEqual(["2", "3"])
+					opened.session.close()
+				}
+			})
+		})
+
+		it("keeps a value typed before it, one the array spilled there too", async () => {
+			for (const first of ["7", "2"]) {
+				const { session, type, calculate, undo, shown } = await spilled()
+
+				await type([1, 0, first])
+				await type([1, 0, "9"])
+				await calculate()
+				expect(await shown()).toEqual(BLOCKED)
+				await undo()
+				expect((await shown())[1]).toBe(first)
+				await undo()
+				expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				session.close()
+			}
+		})
+
+		it("keeps a value typed again by a redo, one the array spilled there too", async () => {
+			const { session, type, calculate, undo, redo, shown } = await spilled()
+
+			await type([1, 0, "2"])
+			await calculate()
+			await undo()
+			await calculate()
+			await redo()
+			await type([1, 0, "9"])
+			await calculate()
+			await undo()
+			expect(await shown()).toEqual(["#SPILL!", "2", undefined])
+			session.close()
+		})
+
+		it("keeps a value typed before a row went in above, and one an array spilled again calculated over", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled()
+
+			await type([1, 0, "7"])
+			await run({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 })
+			await type([2, 0, "9"])
+			await calculate()
+			await undo()
+			expect((await shown())[2]).toBe("7")
+			await undo()
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+
+			await type([1, 0, "7"])
+			await type([1, 0, "2"])
+			await calculate()
+			await undo()
+			await type([1, 0, "9"])
+			await calculate()
+			await undo()
+			expect((await shown())[1]).toBe("7")
+			session.close()
+		})
+
+		it.each<[string, (sheet: number) => SheetCommand]>([
+			[
+				"cleared",
+				sheet => ({ type: "cells.clear", sheet, ranges: [{ startRow: 1, startCol: 0, endRow: 2, endCol: 0 }], what: "contents" })
+			],
+			["pasted", sheet => ({ type: "clipboard.paste", sheet, at: { row: 1, col: 0 }, text: "9\t8\n7\t6" })],
+			[
+				"filled and typed in many cells",
+				sheet => ({ type: "cells.set", sheet, cells: cells(Array.from({ length: 200 }, (_, row) => [row + 1, 0, "9"])) })
+			],
+			[
+				"the array's own cell among them",
+				sheet => ({ type: "cells.clear", sheet, ranges: [{ startRow: 0, startCol: 0, endRow: 2, endCol: 0 }], what: "all" })
+			]
+		])("puts back what it held, calculated in between or not: %s", async (_case, command) => {
+			for (const between of [false, true]) {
+				const { session, sheet, run, calculate, undo, redo, shown } = await spilled()
+
+				for (let round = 0; round < 2; round++) {
+					if (round === 0) await run(command(sheet))
+					else await redo()
+
+					if (between) await calculate()
+
+					await undo()
+
+					if (!between) expect(await shown()).toEqual(SPILL)
+
+					await calculate()
+					expect(await shown()).toEqual(SPILL)
+				}
+
+				session.close()
+			}
+		})
+
+		it("puts back a cell cut out of the array and pasted into it", async () => {
+			const { session, sheet, run, calculate, undo, shown } = await spilled()
+			const range = { startRow: 1, startCol: 0, endRow: 1, endCol: 0 }
+			const copied = await session.query("copy", { sheet, range, cut: true })
+
+			if ("refused" in copied) throw new Error("copy refused")
+
+			await run({ type: "clipboard.paste", sheet, at: { row: 2, col: 0 }, text: copied.text, clip: copied.clip })
+			await calculate()
+			expect(await shown()).toEqual(["#SPILL!", undefined, "2"])
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("spills what the array gives by then, its inputs changed since", async () => {
+			const { session, type, calculate, undo, redo, shown } = await spilled("=SEQUENCE(3)*D1")
+
+			await type([0, 3, "1"])
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			await type([0, 3, "2"])
+			await type([1, 0, "9"])
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(["2", "4", "6"])
+			await redo()
+			await undo()
+			expect(await shown()).toEqual(["2", "4", "6"])
+			await calculate()
+			expect(await shown()).toEqual(["2", "4", "6"])
+			session.close()
+		})
+
+		it("puts back what cells merged over it held, calculated in between or not", async () => {
+			for (const range of [
+				{ startRow: 1, startCol: 0, endRow: 2, endCol: 0 },
+				{ startRow: 2, startCol: 0, endRow: 3, endCol: 0 },
+				{ startRow: 2, startCol: 0, endRow: 2, endCol: 1 }
+			])
+				for (const mode of ["merge", "center"] as const)
+					for (const between of [false, true]) {
+						const { session, sheet, run, calculate, undo, redo, shown, saved } = await spilled()
+
+						await run({ type: "merge.cells", sheet, ranges: [range], mode, discard: true })
+
+						for (let round = 0; round < 2; round++) {
+							if (round > 0) await redo()
+
+							if (between) {
+								await calculate()
+								expect((await shown())[0]).toBe("#SPILL!")
+							}
+
+							await undo()
+
+							if (between) expect(await saved()).toEqual(["A1"])
+							else expect(await shown()).toEqual(SPILL)
+
+							await calculate()
+							expect(await shown()).toEqual(SPILL)
+						}
+
+						session.close()
+					}
+		})
+
+		it("spills no further over cells merged again by an undo", async () => {
+			const { session, sheet, run, calculate, undo, redo, shown } = await spilled("7")
+			const range = { startRow: 1, startCol: 0, endRow: 1, endCol: 1 }
+
+			await run({ type: "merge.cells", sheet, ranges: [range], mode: "merge", discard: true })
+			await run({ type: "cells.set", sheet, cells: cells([[0, 0, "=SEQUENCE(3)"]]) })
+			expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+			await run({ type: "merge.unmerge", sheet, ranges: [range] })
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+			await redo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("puts back a format given to what the array spilled, not its value", async () => {
+			for (const patch of [{ bold: true }, { numFmt: "0.00" }]) {
+				const { session, sheet, run, type, calculate, undo, redo, shown, saved } = await spilled()
+
+				await run({ type: "format.apply", sheet, ranges: [{ startRow: 1, startCol: 0, endRow: 1, endCol: 0 }], patch })
+				await type([1, 0, "9"])
+				await calculate()
+				await undo()
+				expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+				await undo()
+				expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+				expect(await saved()).toEqual(["A1"])
+				await redo()
+				expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+				await calculate()
+				await undo()
+				expect(await shown()).toEqual(SPILL)
+				// What the array spilled there is still no value of the cell's own.
+				await type([1, 0, "9"])
+				await calculate()
+				await undo()
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				session.close()
+			}
+		})
+
+		const COLUMN = { startRow: 0, startCol: 0, endRow: 2, endCol: 0 }
+		const contents = (sheet: number, startRow: number, endRow: number): SheetCommand => ({
+			type: "cells.clear",
+			sheet,
+			ranges: [{ ...COLUMN, startRow, endRow }],
+			what: "contents"
+		})
+
+		it("keeps what the cells show by then as it takes a format back", async () => {
+			for (const patch of [{ bold: true }, { numFmt: "0" }])
+				for (const [formula, inputs, startRow, now] of [
+					["=SEQUENCE(D1)", ["2", "3"], 2, ["1", "2", "3"]],
+					["=SEQUENCE(D1)", ["2", "3"], 0, ["1", "2", "3"]],
+					["=SEQUENCE(D1)", ["3", "2"], 0, ["1", "2", undefined]],
+					["=SEQUENCE(3)*D1", ["1", "2"], 0, ["2", "4", "6"]],
+					["=D1*2", ["1", "2"], 0, ["4", undefined, undefined]]
+				] as const) {
+					const { session, sheet, run, type, calculate, undo, redo, shown, saved } = await spilled(formula)
+					const cellsSaved = now.flatMap((value, row) => (value === undefined ? [] : [`A${String(row + 1)}`]))
+
+					await type([0, 3, inputs[0]])
+					await calculate()
+					await type([0, 3, inputs[1]])
+					await run({ type: "format.apply", sheet, ranges: [{ ...COLUMN, startRow }], patch })
+					await calculate()
+
+					for (const step of [undo, redo, undo]) {
+						await step()
+						expect(await shown()).toEqual(now)
+						await calculate()
+						expect(await shown()).toEqual(now)
+						expect(await saved()).toEqual(cellsSaved)
+					}
+
+					session.close()
+				}
+		})
+
+		it("keeps what a cell shows by then as it takes back the merge it starts", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled("=D1*2")
+
+			await type([0, 3, "1"])
+			await calculate()
+			await type([0, 3, "2"])
+			await run({ type: "merge.cells", sheet, ranges: [{ ...COLUMN, endRow: 0, endCol: 1 }], mode: "center", discard: true })
+			await calculate()
+			await undo()
+			expect(await shown()).toEqual(["4", undefined, undefined])
+			session.close()
+		})
+
+		it.each<[string, (sheet: number) => SheetCommand, (sheet: number) => SheetCommand, string[]]>([
+			[
+				"a shorter one given, a value typed",
+				sheet => ({ type: "cells.set", sheet, cells: cells([[0, 0, "=SEQUENCE(2)"]]) }),
+				sheet => ({ type: "cells.set", sheet, cells: cells([[2, 0, "9"]]) }),
+				["1", "2"]
+			],
+			[
+				"a shorter one given, the cell cleared",
+				sheet => ({ type: "cells.set", sheet, cells: cells([[0, 0, "=SEQUENCE(2)"]]) }),
+				sheet => contents(sheet, 2, 2),
+				["1", "2"]
+			],
+			[
+				"a value typed over its formula, the rest cleared",
+				sheet => ({ type: "cells.set", sheet, cells: cells([[0, 0, "5"]]) }),
+				sheet => contents(sheet, 1, 2),
+				["5"]
+			],
+			[
+				"its formula cleared, a value typed",
+				sheet => contents(sheet, 0, 0),
+				sheet => ({ type: "cells.set", sheet, cells: cells([[1, 0, "9"]]) }),
+				[]
+			]
+		])("puts back what an array left there, for Calculate Now to clear: %s", async (_case, leave, over, rest) => {
+			const settled = [0, 1, 2].map(row => rest[row])
+
+			for (const between of [false, true]) {
+				const { session, sheet, run, calculate, undo, redo, shown, saved } = await spilled()
+
+				await run(leave(sheet))
+
+				const left = await shown()
+
+				await run(over(sheet))
+
+				if (between) await calculate()
+
+				await undo()
+				expect(await shown()).toEqual(between ? settled : left)
+				await redo()
+				await undo()
+				await calculate()
+				expect(await shown()).toEqual(settled)
+				expect(await saved()).toEqual(rest.map((_, row) => `A${String(row + 1)}`))
+				await undo()
+
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				session.close()
+			}
+		})
+
+		it("puts back every step of an array gone from its cell, nothing calculated in between", async () => {
+			const { session, sheet, run, type, undo, redo, calculate, shown } = await spilled()
+
+			await type([0, 0, "5"])
+			await run(contents(sheet, 1, 2))
+			await undo()
+			await undo()
+			expect(await shown()).toEqual(SPILL)
+			await redo()
+			expect(await shown()).toEqual(["5", "2", "3"])
+			await redo()
+			expect(await shown()).toEqual(["5", undefined, undefined])
+			await undo()
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("keeps a value typed where an array left one, the same value too", async () => {
+			for (const value of ["3", "7"]) {
+				const { session, type, calculate, undo, shown } = await spilled()
+
+				await type([0, 0, "=SEQUENCE(2)"])
+				await type([2, 0, value])
+				await type([2, 0, "9"])
+				await undo()
+				await calculate()
+				expect(await shown()).toEqual(["1", "2", value])
+				session.close()
+			}
+		})
+
+		it.each<[string, (sheet: number) => SheetCommand]>([
+			["cleared with the array", sheet => contents(sheet, 0, 2)],
+			["the array cleared", sheet => contents(sheet, 0, 0)],
+			["a shorter array given", sheet => ({ type: "cells.set", sheet, cells: cells([[0, 0, "=SEQUENCE(2)"]]) })],
+			["the array given again", sheet => ({ type: "cells.set", sheet, cells: cells([[0, 0, "=SEQUENCE(3)"]]) })],
+			["its row deleted", sheet => ({ type: "axis.delete", sheet, axis: "rows", at: 2, count: 1 })],
+			["the array's row deleted", sheet => ({ type: "axis.delete", sheet, axis: "rows", at: 0, count: 1 })],
+			["a row inserted", sheet => ({ type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 })]
+		])("keeps a value typed over what the array spilled, in its way again: %s", async (name, command) => {
+			// The same value as spilled there is told apart where the edit wrote over it too.
+			for (const value of name === "cleared with the array" ? ["x", "3"] : ["x"])
+				for (const between of [false, true]) {
+					const { session, sheet, run, type, calculate, undo, redo, shown } = await spilled()
+
+					await type([2, 0, value])
+					await run(command(sheet))
+
+					if (between) await calculate()
+
+					await undo()
+					await redo()
+					await undo()
+					expect((await shown())[2]).toBe(value)
+					await calculate()
+					expect(await shown()).toEqual(["#SPILL!", undefined, value])
+					await undo()
+					await calculate()
+					expect(await shown()).toEqual(SPILL)
+					session.close()
+				}
+		})
+
+		it("clears what an array left when the edit undone after Calculate Now moved it", async () => {
+			for (const type of ["axis.delete", "axis.insert"] as const)
+				for (const at of [0, 1, 3]) {
+					const { session, sheet, run, calculate, undo, shown } = await spilled()
+
+					await run({ type: "cells.set", sheet, cells: cells([[0, 0, "5"]]) })
+					await run({ type, sheet, axis: "rows", at, count: 1 } as SheetCommand)
+					await calculate()
+					await undo()
+					await calculate()
+					expect(await shown()).toEqual(["5", undefined, undefined])
+					await undo()
+					await calculate()
+					expect(await shown()).toEqual(SPILL)
+					session.close()
+				}
+		})
+
+		it("clears what an array left with an engine built again since", async () => {
+			const { session, run, type, calculate, shown } = await spilled()
+
+			await type([0, 0, "5"])
+			// A LAMBDA's name is no change the engine takes in place.
+			await run({ type: "names.define", name: "Twice", scope: null, formula: "LAMBDA(x,x*2)" })
+			await type([0, 3, "=SUM(A1:A3)"])
+			await calculate()
+			expect(await shown()).toEqual(["5", undefined, undefined])
+			session.close()
+		})
+
+		it("puts the value back as the array's after cells moved beside it", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled()
+			const range = { startRow: 3, startCol: 1, endRow: 4, endCol: 1 }
+
+			await run({ type: "cells.shift", sheet, range, edit: "delete", axis: "rows" })
+			expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toContain('ref="A1:A3"')
+			await type([1, 0, "9"])
+			await calculate()
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("clears what a merge's first cell shows of the array once a row above it went", async () => {
+			const { session, sheet, run, type, calculate, shown } = await spilled()
+
+			await run({ type: "merge.cells", sheet, ranges: [{ ...COLUMN, startRow: 2, endRow: 5 }], mode: "merge", discard: true })
+			await type([1, 0, "9"])
+			await run({ type: "axis.delete", sheet, axis: "rows", at: 1, count: 1 })
+			await calculate()
+			expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+			session.close()
+		})
+
+		it("knows a cell for the array's again once a formula given again spilled over it", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled()
+
+			await type([2, 0, "x"])
+			await run(contents(sheet, 2, 2))
+			await type([0, 0, "=SEQUENCE(3)*1"])
+			expect(await shown()).toEqual(SPILL)
+			await type([2, 0, "9"])
+			await calculate()
+			await undo()
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it.each<[string, (sheet: number) => SheetCommand]>([
+			[
+				"cells inserted",
+				sheet => ({ type: "cells.shift", sheet, range: { ...COLUMN, startRow: 2, endRow: 2 }, edit: "insert", axis: "rows" })
+			],
+			["a row inserted", sheet => ({ type: "axis.insert", sheet, axis: "rows", at: 2, count: 1 })],
+			["a row inserted below", sheet => ({ type: "axis.insert", sheet, axis: "rows", at: 3, count: 1 })],
+			["a row deleted", sheet => ({ type: "axis.delete", sheet, axis: "rows", at: 4, count: 1 })]
+		])("spills again over cells cleared before a step taken back: %s", async (_case, command) => {
+			for (const between of [false, true]) {
+				const { session, sheet, run, calculate, undo, shown, saved } = await spilled()
+
+				await run(contents(sheet, 1, 2))
+				await run(command(sheet))
+
+				if (between) await calculate()
+
+				await undo()
+
+				if (!between) expect(await shown()).toEqual(["1", undefined, undefined])
+
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				expect(await saved()).toEqual(["A1", "A2", "A3"])
+				session.close()
+			}
+		})
+
+		it("clears what an array left once cells inserted above moved it, and again after a redo", async () => {
+			const { session, sheet, run, calculate, undo, redo, shown } = await spilled()
+			const shift: SheetCommand = { type: "cells.shift", sheet, range: { ...COLUMN, endRow: 0 }, edit: "insert", axis: "rows" }
+
+			await run(contents(sheet, 0, 0))
+			expect(await shown()).toEqual([undefined, "2", "3"])
+			await run(shift)
+
+			for (const step of [calculate, undo, calculate, redo]) await step()
+
+			expect(await shown()).toEqual([undefined, undefined, "2"])
+			await calculate()
+			expect([...tileTexts(await firstTile(session, sheet)).values()].filter(text => text !== "")).toEqual([])
+			session.close()
+		})
+
+		it("spills again over cells deleted by a redo that were cleared before", async () => {
+			const { session, sheet, run, calculate, undo, redo, shown } = await spilled()
+			const range = { ...COLUMN, startRow: 1 }
+
+			await run(contents(sheet, 1, 2))
+			await run({ type: "cells.shift", sheet, range, edit: "delete", axis: "rows" })
+			await undo()
+			await redo()
+			expect(await shown()).toEqual(SPILL)
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			await run({ type: "cells.shift", sheet, range, edit: "insert", axis: "rows" })
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			expect([...tileTexts(await firstTile(session, sheet)).values()].filter(text => text !== "")).toEqual(SPILL)
+			session.close()
+		})
+
+		it("keeps a value from before an array spilled there, both taken back", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled("7")
+
+			await run(contents(sheet, 0, 0))
+			await type([0, 0, "=SEQUENCE(3)"])
+			await calculate()
+			await undo()
+			await undo()
+			expect(await shown()).toEqual(["7", undefined, undefined])
+			await calculate()
+			expect(await shown()).toEqual(["7", undefined, undefined])
+			session.close()
+		})
+
+		it("clears what an array left that cells deleted took and an undo put back", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled()
+
+			await type([0, 0, "5"])
+			await run({ type: "cells.shift", sheet, range: { ...COLUMN, startRow: 2 }, edit: "delete", axis: "rows" })
+			await undo()
+			expect(await shown()).toEqual(["5", "2", "3"])
+			await calculate()
+			expect(await shown()).toEqual(["5", undefined, undefined])
+			session.close()
+		})
+
+		it.each<[string, (sheet: number) => SheetCommand[], string[]]>([
+			[
+				"down",
+				sheet => [
+					cellTyped(sheet, 1, 0, "x"),
+					{ type: "cells.shift", sheet, range: { startRow: 1, startCol: 1, endRow: 2, endCol: 1 }, edit: "insert", axis: "rows" }
+				],
+				["x"]
+			],
+			[
+				"right",
+				sheet => [
+					contents(sheet, 0, 1),
+					{ type: "cells.shift", sheet, range: { startRow: 2, startCol: 0, endRow: 3, endCol: 0 }, edit: "insert", axis: "cols" }
+				],
+				[]
+			]
+		])("clears what an array left where cells inserted move a part of it %s", async (_case, commands, left) => {
+			const { session, sheet, run, type, calculate, undo, redo } = await spilled("1")
+			const all = async (): Promise<string[]> => [...tileTexts(await firstTile(session, sheet)).values()].filter(text => text !== "")
+
+			await type([0, 0, ""])
+			await type([1, 0, "=SEQUENCE(2,2)"])
+			await calculate()
+
+			for (const command of commands(sheet)) await run(command)
+
+			await undo()
+			await redo()
+			await calculate()
+			expect(await all()).toEqual(left)
+			session.close()
+		})
+
+		it("clears what a blocked array still showed where cells inserted or deleted cut through it", async () => {
+			for (const [edit, range, shows] of [
+				["insert", { ...COLUMN, startRow: 1, endRow: 3 }, [...SPILL, "8"]],
+				["delete", { ...COLUMN, endRow: 0 }, ["8"]]
+			] as const) {
+				const { session, sheet, run, type, calculate, undo, redo } = await spilled()
+
+				await type([2, 0, "=4*2"])
+				await run({ type: "cells.shift", sheet, range, edit, axis: "rows" })
+				await undo()
+				await redo()
+				await calculate()
+				expect([...tileTexts(await firstTile(session, sheet)).values()].filter(text => text !== "")).toEqual(shows)
+				session.close()
+			}
+		})
+
+		it("shows again what an array spilled where a formula typed there is taken back", async () => {
+			const cases: ((sheet: number) => SheetCommand[])[] = [
+				sheet => [cellTyped(sheet, 1, 0, "=5*2")],
+				sheet => [cellTyped(sheet, 1, 0, "7"), cellTyped(sheet, 4, 4, "=SUM(A1:A3)")],
+				sheet => [cellTyped(sheet, 1, 0, "7"), { type: "axis.insert", sheet, axis: "rows", at: 1, count: 1 }]
+			]
+
+			for (const commands of cases)
+				for (const rebuilt of [false, true]) {
+					const { session, sheet, run, calculate, undo, shown, saved } = await spilled()
+
+					for (const command of commands(sheet)) await run(command)
+					for (let step = commands(sheet).length; step > 0; step--) await undo()
+
+					expect(await shown()).toEqual(SPILL)
+
+					// The engine is built again.
+					if (rebuilt) await run({ type: "names.define", name: "Twice", scope: null, formula: "LAMBDA(x,x*2)" })
+
+					await calculate()
+					expect(await shown()).toEqual(SPILL)
+					expect(await saved()).toEqual(["A1", "A2", "A3"])
+					session.close()
+				}
+		})
+
+		it("spills what the array gives by then over what a formula taken back left shown", async () => {
+			const { session, type, calculate, undo, shown } = await spilled("=SEQUENCE(D1+1)")
+
+			await type([0, 3, "2"])
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			await type([1, 0, "=5*2"])
+			await undo()
+			await type([0, 3, "0"])
+			expect(await shown()).toEqual(SPILL)
+			await calculate()
+			expect(await shown()).toEqual(["1", undefined, undefined])
+			await type([0, 3, "2"])
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("takes back what an edit made of the formula of an array spilling over other cells since", async () => {
+			const { session, sheet, run, type, calculate, undo, redo } = await spilled("=SEQUENCE(D1+1)")
+			const formula = async (): Promise<string | undefined> =>
+				/<f [^>]*>[^<]*<\/f>/.exec(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "")?.[0]
+
+			await type([0, 3, "2"])
+			await run({ type: "axis.insert", sheet, axis: "rows", at: 0, count: 1 })
+			await calculate()
+			expect(await formula()).toContain('ref="A2:A4">_xlfn.SEQUENCE(D2+1)<')
+			await undo()
+			expect(await formula()).toContain('ref="A1:A3">_xlfn.SEQUENCE(D1+1)<')
+			await redo()
+			expect(await formula()).toContain('ref="A2:A4">_xlfn.SEQUENCE(D2+1)<')
+			await undo()
+			await type([0, 3, "1"])
+			await calculate()
+			expect(await formula()).toContain('ref="A1:A2">_xlfn.SEQUENCE(D1+1)<')
+			session.close()
+		})
+
+		const INSERT = { type: "axis.insert", count: 1 } as const
+
+		// Taking a row or column out cuts a range it ends in, and putting it in again does not make the range grow back.
+		it.each<[string, (sheet: number) => SheetCommand, string]>([
+			["a column in it", sheet => ({ ...INSERT, sheet, axis: "cols", at: 1 }), "A1:B3"],
+			["rows in it", sheet => ({ ...INSERT, sheet, axis: "rows", at: 1, count: 2 }), "A1:B3"],
+			["a row before its last", sheet => ({ ...INSERT, sheet, axis: "rows", at: 2 }), "A1:B3"],
+			[
+				"rows in it and past it",
+				sheet => ({ type: "axis.insert", sheet, axis: "rows", spans: [2, 5, 8].map(at => ({ at, count: 2 })) }),
+				"A1:B3"
+			],
+			[
+				"cells in it",
+				sheet => ({
+					type: "cells.shift",
+					sheet,
+					range: { startRow: 1, startCol: 0, endRow: 2, endCol: 1 },
+					edit: "insert",
+					axis: "rows"
+				}),
+				"A1:B3"
+			]
+		])("saves an array over what it spills with %s inserted, undone and redone", async (_case, insert, ref) => {
+			for (const mode of ["auto", "autoNoTable", "manual"]) {
+				const { session, sheet, run, calculate, undo, redo } = await spilled("=SEQUENCE(3,2)", mode)
+				const range = async (): Promise<string | undefined> =>
+					/<f [^>]*ref="([^"]*)"/.exec(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"] ?? "")?.[1]
+
+				await run(insert(sheet))
+				await calculate()
+				expect(await range()).toBe(ref)
+
+				for (let round = 0; round < 2; round++) {
+					await undo()
+					await redo()
+					await calculate()
+					expect(await range()).toBe(ref)
+				}
+
+				await undo()
+				await calculate()
+				expect(await range()).toBe("A1:B3")
+				session.close()
+			}
+		})
+
+		it("calculates an array again that read a row several deletions took, calculated in between and taken back", async () => {
+			const { session, info } = await openFixture({
+				sheets: [
+					{ name: "One", body: '<sheetData><row r="1"><c r="D1"><v>2</v></c></row></sheetData>' },
+					{ name: "Two", body: "<sheetData/>" }
+				],
+				workbookTail: '<calcPr calcId="191029" calcMode="manual" calcOnSave="0"/>'
+			})
+			const [one = 0, two = 0] = info.sheets.map(({ id }) => id)
+			const column = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, two))
+
+				return ["0,0", "1,0", "2,0"].map(key => texts.get(key) || undefined)
+			}
+			const calculate = () => session.command({ type: "calc.now" })
+			const undo = () => session.undo()
+			const redo = () => session.redo()
+
+			changeOf(await session.command({ type: "cells.set", sheet: two, cells: cells([[0, 0, "=SEQUENCE(One!D1+1)"]]) }))
+			changeOf(await session.command({ type: "axis.delete", sheet: one, axis: "rows", spans: [0, 2].map(at => ({ at, count: 1 })) }))
+			changeOf(await calculate())
+			expect(await column()).toEqual(["#REF!", undefined, undefined])
+
+			for (const step of [undo, calculate]) changeOf(await step())
+
+			expect(await column()).toEqual(SPILL)
+
+			for (const step of [redo, calculate, undo, calculate]) changeOf(await step())
+
+			expect(await column()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("saves an array over what it spills where rows inserted twice were taken back, calculated in between", async () => {
+			const { session, sheet, run, calculate, undo, shown } = await spilled()
+			const insert = (...spans: [number, number][]): Promise<void> =>
+				run({ type: "axis.insert", sheet, axis: "rows", spans: spans.map(([at, count]) => ({ at, count })) })
+
+			await calculate()
+			await insert([2, 2], [5, 2], [9, 2])
+			await insert([0, 1], [3, 2])
+
+			for (const step of [calculate, undo, undo, calculate]) await step()
+
+			expect(await shown()).toEqual(SPILL)
+			expect(parts(await savedBytes(session))["xl/worksheets/sheet1.xml"]).toContain('ref="A1:A3"')
+			session.close()
+		})
+
+		it("spills again where rows inserted at several places through an array were redone, its cells cleared and put back", async () => {
+			for (const mode of ["auto", "autoNoTable", "manual"]) {
+				const { session, sheet, run, type, calculate, undo, redo, shown } = await spilled("=SEQUENCE(D1+1)", mode)
+
+				await type([0, 3, "2"])
+				await calculate()
+				await run({ type: "axis.insert", sheet, axis: "rows", spans: [2, 6, 9].map(at => ({ at, count: 2 })) })
+				await undo()
+				await redo()
+				await calculate()
+				await run(contents(sheet, 0, 2))
+				await undo()
+				await run({ ...INSERT, sheet, axis: "cols", at: 1 })
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				session.close()
+			}
+		})
+
+		// How many cells written over arrays the undo steps of `edit` keep.
+		const marksKept = async (edit: () => Promise<void>): Promise<number> => {
+			const spy = vi.spyOn(XlsxDocument.prototype, "spillMarks")
+
+			await edit()
+
+			const kept = spy.mock.results.reduce((sum, { value }) => {
+				const { written, shown, left } = value as SpillMarks
+
+				return sum + [...written, ...shown, ...left].length
+			}, 0)
+
+			spy.mockRestore()
+
+			return kept
+		}
+		const typedRows = Array.from({ length: 2000 }, (_, n): [number, number, string] => [n, 0, String(n + 5)])
+		const deletedRows = Array.from({ length: 200 }, (_, n) => ({ at: 2 + n * 4, count: 1 }))
+
+		it("keeps nothing of values typed where no array spilled as rows move", async () => {
+			for (const mode of ["manual", "autoNoTable"]) {
+				const { session, sheet, run, type, undo, redo } = await spilled("1", mode)
+
+				await type(...typedRows)
+				await undo()
+				await redo()
+				expect(
+					await marksKept(async () => {
+						await run({ type: "axis.delete", sheet, axis: "rows", spans: deletedRows })
+						await run({ ...INSERT, sheet, axis: "rows", at: 5 })
+					})
+				).toBe(0)
+				session.close()
+			}
+		})
+
+		it("keeps values typed over an array once for the rows one command moves", async () => {
+			const { session, sheet, run, type, calculate, undo, redo, shown } = await spilled("=SEQUENCE(2000)")
+
+			await calculate()
+			await type(...typedRows.slice(1))
+			await undo()
+			await redo()
+			expect(await marksKept(() => run({ type: "axis.delete", sheet, axis: "rows", spans: deletedRows }))).toBeLessThan(2 * 2000)
+
+			for (const step of [undo, undo, calculate]) await step()
+
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		it("puts back what an array spilled once rows inserted through it and past it are taken back", async () => {
+			const insert = { type: "axis.insert", axis: "rows" } as const
+			const together = [{ spans: [1, 2].map(at => ({ at, count: 1 })) }]
+
+			for (const inserted of [
+				[
+					{ at: 2, count: 1 },
+					{ at: 3, count: 1 }
+				],
+				together
+			]) {
+				const { session, sheet, run, type, calculate, undo, redo, shown, saved } = await spilled("=SEQUENCE(D1+1)")
+
+				await type([0, 3, "2"])
+				await calculate()
+
+				for (const edit of inserted) await run({ ...insert, ...edit, sheet })
+
+				await calculate()
+
+				for (const step of [undo, redo, undo]) for (const _ of inserted) await step()
+
+				await type([1, 0, "9"])
+
+				for (const step of [calculate, undo, calculate]) await step()
+
+				expect(await shown()).toEqual(SPILL)
+				expect(await saved()).toEqual(["A1", "A2", "A3"])
+				session.close()
+			}
+		})
+
+		it("keeps a value put back where an array spilled since, cells moved with it", async () => {
+			const { session, sheet, run, type, calculate, undo } = await spilled()
+
+			await type([2, 0, "x"])
+			await calculate()
+			await run(contents(sheet, 1, 2))
+			await calculate()
+			await undo()
+			await run({ type: "cells.shift", sheet, range: { ...COLUMN, endRow: 1 }, edit: "insert", axis: "rows" })
+			await calculate()
+
+			const texts = tileTexts(await firstTile(session, sheet))
+
+			expect(["2,0", "3,0", "4,0"].map(key => texts.get(key) || undefined)).toEqual(["#SPILL!", undefined, "x"])
+			session.close()
+		})
+
+		it("spills again where a row inserted through an array is taken back, calculated at every step", async () => {
+			const { session, sheet, run, calculate, undo, redo, shown, saved } = await spilled()
+
+			await calculate()
+			await run({ type: "axis.insert", sheet, axis: "rows", at: 2, count: 1 })
+
+			for (const step of [calculate, undo, calculate, redo]) await step()
+
+			await run(contents(sheet, 3, 3))
+
+			for (const step of [calculate, undo, undo, calculate]) await step()
+
+			expect(await shown()).toEqual(SPILL)
+			expect(await saved()).toEqual(["A1", "A2", "A3"])
+			session.close()
+		})
+
+		it("spills over what an array put back spilled, another array typed there in between", async () => {
+			const { session, sheet, run, type, calculate, undo, shown } = await spilled()
+
+			await type([0, 0, "=SEQUENCE(4)+10"])
+			await type([3, 0, "9"])
+			await calculate()
+			await type([2, 0, "=SEQUENCE(4)+10"])
+			await run(contents(sheet, 3, 4))
+			await calculate()
+
+			for (let step = 0; step < 4; step++) await undo()
+
+			await calculate()
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
+
+		const many = (count: number, at: (n: number) => [number, number], formula: string): [number, number, string][] =>
+			Array.from({ length: count }, (_, n) => [...at(n), formula])
+
+		// Each cell looked up among every array of the sheet takes many times as long as where nothing waits. `areas`: cleared
+		// and put back one after another.
+		it.each<[string, [number, number, string][], SheetRange[], string[]]>([
+			[
+				"below each other, a tall one beside them",
+				[[0, 4, "=SEQUENCE(4000)"], ...many(4000, n => [n, 0], "=SEQUENCE(1,3)")],
+				[
+					{ startRow: 0, startCol: 0, endRow: 3999, endCol: 3 },
+					{ startRow: 0, startCol: 0, endRow: 3999, endCol: 0 }
+				],
+				["1", "1", "1"]
+			],
+			[
+				"side by side",
+				many(2000, n => [0, n], "=SEQUENCE(100)"),
+				[
+					{ startRow: 0, startCol: 0, endRow: 99, endCol: 1999 },
+					{ startRow: 0, startCol: 0, endRow: 0, endCol: 1999 }
+				],
+				SPILL
+			],
+			[
+				"side by side, each from another row",
+				many(2000, n => [(n * 7919) % 400, n], "=SEQUENCE(100)"),
+				[{ startRow: 0, startCol: 0, endRow: 499, endCol: 1999 }],
+				SPILL
+			]
+		])(
+			"clears and puts back thousands of arrays in time proportional to them: %s",
+			async (_case, arrays, areas, first) => {
+				const time = async (mode: string): Promise<number> => {
+					const { session, sheet, run, type, calculate, undo, redo, shown } = await spilled("1", mode)
+
+					await type(...arrays)
+
+					const started = cpuMs()
+
+					for (const area of areas) {
+						await run({ type: "cells.clear", sheet, ranges: [area], what: "contents" })
+						await undo()
+						await redo()
+						await undo()
+					}
+
+					const taken = cpuMs() - started
+
+					await calculate()
+					expect(await shown()).toEqual(first)
+					session.close()
+
+					return taken
+				}
+				const plain = await time("auto")
+
+				expect(await time("manual")).toBeLessThan(3 * plain)
+			},
+			budget(120_000)
+		)
+
+		it("undoing rows inserted at several places leaves a data table's results as they were", async () => {
+			const { session, sheet, run, calculate, undo } = await spilled(
+				"=SEQUENCE(3)",
+				"autoNoTable",
+				'<sheetData><row r="1"><c r="H1"><f>I1*2</f><v>2</v></c><c r="I1"><v>1</v></c></row>' +
+					'<row r="2"><c r="G2"><v>6</v></c><c r="H2"><f t="dataTable" ref="H2:H3" dt2D="0" dtr="0" r1="I1"/><v>12</v></c></row>' +
+					'<row r="3"><c r="G3"><v>7</v></c><c r="H3"><v>14</v></c></row></sheetData>'
+			)
+			const table = async (): Promise<(string | undefined)[]> => {
+				const texts = tileTexts(await firstTile(session, sheet))
+
+				return ["1,7", "2,7"].map(key => texts.get(key))
+			}
+
+			expect(await table()).toEqual(["12", "14"])
+			await run({ type: "axis.insert", sheet, axis: "rows", spans: [1, 4, 6].map(at => ({ at, count: 1 })) })
+			await run({ type: "axis.delete", sheet, axis: "cols", at: 0, count: 2 })
+			await calculate()
+			await undo()
+			await undo()
+			await calculate()
+			expect(await table()).toEqual(["12", "14"])
+			session.close()
+		})
+
+		it("puts it back at once where the workbook calculates by itself", async () => {
+			for (const mode of ["auto", "autoNoTable"]) {
+				const { session, type, calculate, undo, redo, shown } = await spilled("=SEQUENCE(3)", mode)
+
+				await type([1, 0, "9"])
+				expect(await shown()).toEqual(BLOCKED)
+				await calculate()
+				await undo()
+				expect(await shown()).toEqual(SPILL)
+				await redo()
+				expect(await shown()).toEqual(BLOCKED)
+				await undo()
+				await calculate()
+				expect(await shown()).toEqual(SPILL)
+				session.close()
+			}
+		})
+
+		it("spills again over cells merged again by a redo and unmerged, where the workbook calculates by itself", async () => {
+			const { session, sheet, run, undo, redo, shown } = await spilled("=SEQUENCE(3)", "auto")
+			const ranges = [{ ...COLUMN, startRow: 1, endRow: 3 }]
+
+			await run({ type: "merge.cells", sheet, ranges, mode: "merge", discard: true })
+			await undo()
+			await redo()
+			expect(await shown()).toEqual(["#SPILL!", undefined, undefined])
+			await run({ type: "merge.unmerge", sheet, ranges })
+			expect(await shown()).toEqual(SPILL)
+			session.close()
+		})
 	})
 
 	it.each([

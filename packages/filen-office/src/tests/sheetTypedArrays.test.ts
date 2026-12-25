@@ -34,6 +34,12 @@ const ORDINARY: readonly (readonly [string, string])[] = [
 	["=LET(n,2,SUM(OFFSET(A2,0,0,n)))", "30"],
 	["=LAMBDA(d,SUM(d))(A2:A5)", "100"],
 	["=LAMBDA(d,SUMPRODUCT(ROW(d)*d))(Data)", "400"],
+	["=SUM(OFFSET(A2,0,0,COUNTA(A2:A5)))", "100"],
+	["=SUMPRODUCT(OFFSET(A2,0,0,COUNTA(A2:A5))*2)", "200"],
+	["=SUM(Filled)", "100"],
+	["=SUM(A2:INDEX(A2:A5,COUNTA(A2:A5)))", "100"],
+	["=OFFSET(A2,1,0)*2", "40"],
+	['=INDIRECT("A"&ROW(A3))*2', "40"],
 	["=ROW(OFFSET(A2,1,0))", "3"],
 	["=ROW(A5)-ROW(A2)", "3"],
 	["=MIN(ROW(A2:A5))", "2"],
@@ -210,7 +216,12 @@ function ok(result: SheetCommandResult): void {
 }
 
 // The formulas typed three columns apart in row 2 of a sheet with two tables: the value and storage of each as saved.
-async function stored(formulas: readonly string[]): Promise<(readonly [string, string | undefined, "array" | "ordinary"])[]> {
+// `blank`: over A2:B5 left empty, filled in once the formulas stand; `row`: 0-based, the row they are typed in.
+async function stored(
+	formulas: readonly string[],
+	blank: false | "all" | "last" = false,
+	row = 1
+): Promise<(readonly [string, string | undefined, "array" | "ordinary"])[]> {
 	const { session }: { session: SheetSessionApi } = await openKeys({
 		sheets: [
 			{
@@ -225,7 +236,7 @@ async function stored(formulas: readonly string[]): Promise<(readonly [string, s
 			}
 		],
 		workbookTail:
-			'<definedNames><definedName name="Data">S!$A$2:$A$5</definedName><definedName name="Ix">INDEX(S!$A$2:$B$5,0,2)</definedName><definedName name="RelM">S!$A2:$A5</definedName><definedName name="Top">S!$A$2</definedName><definedName name="Weights">{0.1;0.2;0.3;0.4}</definedName></definedNames>'
+			'<definedNames><definedName name="Data">S!$A$2:$A$5</definedName><definedName name="Filled">OFFSET(S!$A$2,0,0,COUNTA(S!$A$2:$A$5))</definedName><definedName name="Ix">INDEX(S!$A$2:$B$5,0,2)</definedName><definedName name="RelM">S!$A2:$A5</definedName><definedName name="Top">S!$A$2</definedName><definedName name="Weights">{0.1;0.2;0.3;0.4}</definedName></definedNames>'
 	})
 
 	await session.intent()
@@ -236,15 +247,26 @@ async function stored(formulas: readonly string[]): Promise<(readonly [string, s
 	])
 		ok(await session.command({ type: "table.create", sheet: 0, range, header: true }))
 
+	const DATA: readonly [number, number, string][] = [10, 20, 30, 40].flatMap((value, index): [number, number, string][] => [
+		[index + 1, 0, String(value)],
+		[index + 1, 1, String(index + 1)]
+	])
+	const later = blank === false ? [] : DATA.filter(([at]) => blank === "all" || at > 1)
+
+	if (later.length > 0)
+		ok(await session.command({ type: "cells.set", sheet: 0, cells: cells(later.map(([line, col]) => [line, col, ""])) }))
+
 	const at = (index: number): number => 20 + index * 3
 
 	ok(
 		await session.command({
 			type: "cells.set",
 			sheet: 0,
-			cells: cells(formulas.map((formula, index): [number, number, string] => [1, at(index), formula]))
+			cells: cells(formulas.map((formula, index): [number, number, string] => [row, at(index), formula]))
 		})
 	)
+
+	if (later.length > 0) ok(await session.command({ type: "cells.set", sheet: 0, cells: cells(later) }))
 
 	const saved = await session.save()
 
@@ -255,7 +277,7 @@ async function stored(formulas: readonly string[]): Promise<(readonly [string, s
 	const xml = strFromU8(unzipSync(saved.bytes)["xl/worksheets/sheet1.xml"] as Uint8Array)
 
 	return formulas.map((formula, index) => {
-		const cell = new RegExp(`<c r="${columnName(at(index))}2"[^>]*>.*?</c>`).exec(xml)?.[0] ?? ""
+		const cell = new RegExp(`<c r="${columnName(at(index))}${String(row + 1)}"[^>]*>.*?</c>`).exec(xml)?.[0] ?? ""
 
 		return [formula, /<v>(.*?)<\/v>/.exec(cell)?.[1], cell.includes('t="array"') ? "array" : "ordinary"]
 	})
@@ -286,5 +308,85 @@ describe("a typed formula", () => {
 		expect(drawn.map(([, , storage]) => storage)).toEqual(["ordinary", "ordinary", "array"])
 		expect(Math.floor(Number(drawn[0]?.[1]))).toBe(2)
 		expect(Math.floor(Number(drawn[2]?.[1]))).toBe(5)
+	})
+
+	const BLANK_FIRST: readonly (readonly [string, string])[] = [
+		["=SUM(OFFSET(A2,0,0,4)*2)", "200"],
+		['=SUM(INDIRECT("A2:A5")*2)', "200"],
+		['=SUM(2*INDIRECT("Data"))', "200"],
+		["=SUM(-OFFSET(A2,0,0,4))", "-100"],
+		["=SUM(OFFSET(A2,0,0,4)*OFFSET(B2,0,0,4))", "300"],
+		["=SUM(LEN(OFFSET(A2,0,0,4)))", "8"],
+		["=SUM(INDEX(A2:B5,0,1)*2)", "200"],
+		["=LET(d,OFFSET(A2,0,0,4),SUM(d*2))", "200"],
+		['=IFERROR(SUM(INDIRECT("Data")*1),0)', "100"],
+		["=SUM(SUBTOTAL(9,OFFSET(A2,ROW(A2:A4)-2,0)))", "60"],
+		["=SUM(SUBTOTAL(9,OFFSET(A2,ROW(A2:A4)-2,0)))+SUM({1})", "61"],
+		// As many cells as are filled in: none or one while they are blank.
+		["=SUM(OFFSET(A2,0,0,COUNTA(A2:A5))*2)", "200"],
+		["=SUM(OFFSET(A2,0,0,MAX(1,COUNTA(A2:A5)))*2)", "200"],
+		["=IFERROR(SUM(OFFSET(A2,0,0,COUNTA(A2:A5))*2),0)", "200"],
+		["=SUM(OFFSET(A2,0,0,COUNTA(A2:A5))*OFFSET(B2,0,0,COUNTA(B2:B5)))", "300"],
+		["=SUM(2*OFFSET(A2,0,0,1,COUNTA(A2:B2)))", "22"],
+		["=LET(n,COUNTA(A2:A5),SUM(OFFSET(A2,0,0,n)*2))", "200"],
+		['=SUM(INDIRECT("A2:A"&COUNTA(A2:A5)+1)*2)', "200"],
+		["=SUM(A2:INDEX(A2:A5,COUNTA(A2:A5))*2)", "200"],
+		["=SUM(Filled*2)", "200"]
+	]
+
+	it.each([
+		["blank cells", "all"],
+		["cells filled in the formula's own row alone", "last"]
+	] as const)("is a dynamic array by what it calculates over %s, not by the values it gives there", async (_case, blank) => {
+		expect(
+			await stored(
+				BLANK_FIRST.map(([formula]) => formula),
+				blank
+			)
+		).toEqual(BLANK_FIRST.map(([formula, value]) => [formula, value, "array"]))
+	})
+
+	it("is a dynamic array over blank cells in a row the range does not cross too", async () => {
+		expect(
+			await stored(
+				BLANK_FIRST.map(([formula]) => formula),
+				"all",
+				8
+			)
+		).toEqual(BLANK_FIRST.map(([formula, value]) => [formula, value, "array"]))
+	})
+
+	it("is an ordinary formula over blank cells where an ordinary one reads as many", async () => {
+		const read = ORDINARY.filter(([formula]) =>
+			[
+				"=SUM(OFFSET(A2,0,0,4))",
+				"=OFFSET(A2,1,0)",
+				"=SUM(OFFSET(A2,0,0,COUNTA(A2:A5)))",
+				"=SUMPRODUCT(OFFSET(A2,0,0,COUNTA(A2:A5))*2)",
+				"=SUM(Filled)",
+				"=SUM(A2:INDEX(A2:A5,COUNTA(A2:A5)))",
+				"=OFFSET(A2,1,0)*2",
+				'=INDIRECT("A"&ROW(A3))*2',
+				"=SUMPRODUCT(ABS(OFFSET(A2,0,0,4)))",
+				'=SUM(INDIRECT("A2:A5"))',
+				'=SUMPRODUCT((INDIRECT("Data")>10)*INDIRECT("B2:B5"))',
+				"=INDEX(A2:A5,3)",
+				"=LET(d,A2:A5,SUMPRODUCT(ROW(d)*d))",
+				"=SUMPRODUCT(--(ROW(A2:A5)<=3),A2:A5)",
+				"=AGGREGATE(9,6,A2:A5)",
+				'=SUMPRODUCT((INDIRECT("A"&2):INDIRECT("A"&5)>20)*1)',
+				"=SUM((ROW(A2:A5)=ROW())*1)",
+				"=SUM(SUBTOTAL(9,OFFSET(A2,{0;1;2},0)))",
+				"=LET(w,Weights,a,OFFSET(A2,0,0,4),SUMPRODUCT(w*a))"
+			].includes(formula)
+		)
+
+		expect(read).toHaveLength(19)
+		expect(
+			await stored(
+				read.map(([formula]) => formula),
+				"all"
+			)
+		).toEqual(read.map(([formula, value]) => [formula, value, "ordinary"]))
 	})
 })

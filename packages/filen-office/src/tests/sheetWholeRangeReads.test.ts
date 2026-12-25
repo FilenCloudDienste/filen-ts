@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest"
+import type { HyperFormula } from "hyperformula"
+import { describe, expect, it, vi } from "vitest"
 import { FormulaEngine, type EngineCell, type EngineName, type EngineSheet } from "../core/sheet/formula/index"
 import { engineCellFormula, storedFormula } from "../core/sheet/refs/formulaRefs"
 import { liveHeapNow } from "./liveHeap"
@@ -284,6 +285,111 @@ describe("whole columns and rows spanning the grid", () => {
 
 			engine.set(0, [{ row: 200, col: 0, content: 201 }])
 			expect(inner()).toBe(before)
+		} finally {
+			engine.destroy()
+		}
+	})
+})
+
+describe("whole columns and rows after rows or columns go", () => {
+	const READS = ["=INDEX(#,4)", '=MATCH("Two",#,0)', '=XMATCH("Two",#)', "=INDEX(#,1)"] as const
+
+	// "One", "Two", "Three" and 2 past an empty first cell, down column A or across row 1, and another line for the readers.
+	it.each([
+		["rows", "A:A", 0],
+		["rows", "A:A", 1],
+		["cols", "1:1", 0],
+		["cols", "1:1", 1]
+	] as const)("read the cells where they moved: an empty line of %s deleted, %s read from sheet %i", (axis, range, own) => {
+		const at = (line: number, across: number): [number, number] => (axis === "rows" ? [line, across] : [across, line])
+		const filled = ["One", "Two", "Three", 2].map((typed, index): [number, number, Typed] => [...at(index + 1, 0), typed])
+		// Below (beside) the cells read, on the sheet itself or the next one.
+		const readers = READS.map((formula, index): [number, number, Typed] => [
+			...at(9, 2 + index),
+			formula.replace("#", own === 0 ? range : `S!${range}`)
+		])
+		const { engine } = build([sheetOf("S", [...filled, ...(own === 0 ? readers : [])]), sheetOf("T", own === 1 ? readers : [])])
+		const read = (line: number): unknown[] => READS.map((_, index) => value(engine, own, ...at(line, 2 + index)))
+
+		try {
+			expect(read(9)).toEqual(["Three", 3, 3, 0])
+
+			const changes = engine.remove(0, axis, 0, 1)
+			const moved = own === 0 ? 8 : 9
+
+			expect(read(moved)).toEqual([2, 2, 2, "One"])
+			expect(changes.filter(({ sheet }) => sheet === own)).toHaveLength(READS.length)
+
+			// Put back, and an empty line among cells typed since deleted.
+			engine.insert(0, axis, 1, 1)
+			expect(read(9)).toEqual(["Three", 3, 3, "One"])
+			engine.set(0, [{ row: at(1, 1)[0], col: at(1, 1)[1], content: "x" }])
+			engine.remove(0, axis, 1, 1)
+			expect(read(moved)).toEqual([2, 2, 2, "One"])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	// 1, nothing, 3 and 8 along S's first four columns (rows). One reader each, as a second one of the same range may have it
+	// calculated again for both.
+	it.each([
+		["cols", 1, "=VLOOKUP(1,S!A:D,3,FALSE)", 3, 8],
+		["cols", 1, "=VLOOKUP(1,S!A:C,3,FALSE)", 3, "#REF!"],
+		["cols", 1, "=VLOOKUP(1,S!A:D,2,FALSE)", 0, 3],
+		["cols", 1, "=INDEX(S!A:C,1,2)", 0, 3],
+		["cols", 1, "=SUM(INDEX(S!A:D,0,2))", 0, 3],
+		["cols", 1, "=INDEX(S!B:D,1,1)", 0, 3],
+		["cols", 1, "=SUM(S!B:B)", 0, "#REF!"],
+		["rows", 1, "=HLOOKUP(1,S!1:4,3,FALSE)", 3, 8],
+		["rows", 1, "=HLOOKUP(1,S!1:3,3,FALSE)", 3, "#REF!"],
+		["rows", 1, "=INDEX(S!1:3,2,1)", 0, 3]
+	] as const)("lose the lines deleted across them, an empty one too: %s at %i of %s", (axis, at, formula, before, after) => {
+		const line = [1, null, 3, 8].flatMap((typed, index): [number, number, Typed][] =>
+			typed === null ? [] : [axis === "cols" ? [0, index, typed] : [index, 0, typed]]
+		)
+		const { engine } = build([sheetOf("S", line), sheetOf("T", [[0, 0, formula]])])
+
+		try {
+			expect(value(engine, 1, 0, 0) ?? 0).toBe(before)
+			engine.remove(0, axis, at, 1)
+			expect(value(engine, 1, 0, 0)).toBe(after)
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("read the range they became where another formula reads that one already", () => {
+		const { engine } = build([
+			sheetOf("S", [
+				[0, 0, 1],
+				[0, 2, 3]
+			]),
+			sheetOf("T", [
+				[0, 0, "=SUM(S!A:B)"],
+				[0, 1, "=IFERROR(VLOOKUP(1,S!A:C,3,FALSE),0)"]
+			])
+		])
+
+		try {
+			expect(value(engine, 1, 0, 1)).toBe(3)
+			engine.remove(0, "cols", 1, 1)
+			expect([value(engine, 1, 0, 0), value(engine, 1, 0, 1)]).toEqual([1, 0])
+		} finally {
+			engine.destroy()
+		}
+	})
+
+	it("are not calculated again where nothing they hold lies past what was deleted", () => {
+		const { engine } = build([sheetOf("S", [...column(3), [0, 2, "=SUM(A:A)"], [20, 4, 1]])])
+		const again = vi.spyOn((engine as unknown as { readonly engine: HyperFormula }).engine.dependencyGraph.graph, "markNodeAsDirty")
+
+		try {
+			engine.remove(0, "rows", 10, 2)
+			expect(again).not.toHaveBeenCalled()
+			expect(value(engine, 0, 0, 2)).toBe(6)
+			engine.remove(0, "rows", 1, 1)
+			expect(value(engine, 0, 0, 2)).toBe(4)
 		} finally {
 			engine.destroy()
 		}

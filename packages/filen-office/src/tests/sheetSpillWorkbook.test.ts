@@ -573,6 +573,21 @@ describe("dynamic arrays in a workbook", () => {
 		session.close()
 	})
 
+	it.each([
+		["cleared", ""],
+		["replaced by a constant", "7"],
+		["replaced by an ordinary formula", "=5"]
+	])("give what reads their spill range #REF! once their formula is %s", async (_case, input) => {
+		const { session, sheet } = await open(workbook("<sheetData/>"))
+
+		await set(session, sheet, "A1", "=SEQUENCE(3)")
+		await set(session, sheet, "D1", "=SUM(A1#)")
+		expect(await texts(session, sheet, ["D1"])).toEqual(["6"])
+		await set(session, sheet, "A1", input)
+		expect(await texts(session, sheet, ["A2", "D1"])).toEqual(["", "#REF!"])
+		session.close()
+	})
+
 	it("call a LAMBDA a defined name holds, recursively too, and a function named in a LAMBDA's place", async () => {
 		// "LAMBDA function": a LAMBDA named in the Name Manager is called by its name; one may call itself.
 		const names =

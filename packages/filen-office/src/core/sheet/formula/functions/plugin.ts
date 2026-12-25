@@ -1058,26 +1058,30 @@ export function guardFunctionPlugins(): void {
 
 // What work tracked (trackLifts) calculated over an array. `functions`: calls of the engine's functions lifted over one (a
 // range or array where each takes one value, giving an array of its results: Excel's dynamic arrays, the engine's
-// vectorization). `arrayOnly`: those, operators, and ROW and COLUMN calls numbering more than one row or column, but for
-// those within a function that reads arrays in an ordinary formula too (SUMPRODUCT, LOOKUP). `made`: the arrays among them
-// that a function made of no range (madeArray).
+// vectorization). `arrays`: those, operators, and ROW and COLUMN calls numbering more than one row or column.
+// `arrayOnly`: of those, the ones not within a function that reads arrays in an ordinary formula too (SUMPRODUCT, LOOKUP);
+// `blank`: whether one of them was given a blank cell among its array's. `made`: the arrays a function made of no range
+// (madeArray).
 interface Lifts {
 	functions: number
+	arrays: number
 	arrayOnly: number
+	blank: boolean
 	made: number
 }
 
 // `within`: how many calls are being calculated that read arrays in an ordinary formula too, but for the ARRAYFORMULA the
 // formula tracked is.
-let lifting: { readonly lifts: Lifts; readonly made: boolean; within: number } | null = null
+// `references`: whether the call last sized gives a result for each value of an array.
+let lifting: { readonly lifts: Lifts; readonly made: boolean; within: number; references: boolean } | null = null
 
 // Runs work calculating a formula (ARRAYFORMULA(...)), telling what it calculated over an array; without `made`,
 // madeArray's arrays are errors to it.
 export function trackLifts<T>(work: () => T, made = true): { readonly value: T; readonly lifts: Readonly<Lifts> } {
 	const previous = lifting
-	const lifts: Lifts = { functions: 0, arrayOnly: 0, made: 0 }
+	const lifts: Lifts = { functions: 0, arrays: 0, arrayOnly: 0, blank: false, made: 0 }
 
-	lifting = { lifts, made, within: -1 }
+	lifting = { lifts, made, within: -1, references: false }
 
 	try {
 		return { value: work(), lifts }
@@ -1086,9 +1090,23 @@ export function trackLifts<T>(work: () => T, made = true): { readonly value: T; 
 	}
 }
 
-// Counts a call or operator calculated over an array.
-export function noteArray(): void {
-	if (lifting !== null && lifting.within <= 0) lifting.lifts.arrayOnly++
+// Counts a call or operator calculated over an array: over those of more than one cell among `values`.
+export function noteArray(...values: readonly unknown[]): void {
+	if (lifting === null) return
+
+	lifting.lifts.arrays++
+
+	if (lifting.within > 0) return
+
+	lifting.lifts.arrayOnly++
+	noteBlanks(values.filter(many))
+}
+
+// Notes a blank cell among the ranges and arrays `values`.
+function noteBlanks(values: readonly unknown[]): void {
+	if (lifting === null || lifting.within > 0 || lifting.lifts.blank) return
+
+	lifting.lifts.blank = values.some(value => value instanceof SimpleRangeValue && value.data.some(row => row.includes(EmptyValue)))
 }
 
 // Counts an array made of no range the formula names: the numbers of ROW(INDIRECT("1:8")), OFFSET's references for an
@@ -1141,17 +1159,39 @@ export function installLiftTracking(licenseKey: string): void {
 	liftsInstalled = true
 
 	const prototype = FunctionPlugin.prototype as unknown as {
-		calculateSizeOfVectorizedResultArray: (...args: unknown[]) => [number, number]
+		calculateSizeOfVectorizedResultArray(values: readonly unknown[], parameters: readonly unknown[]): [number, number]
+		isRangePassedAsAScalarArgument(value: unknown, parameter: unknown): boolean
 	}
 	const size = prototype.calculateSizeOfVectorizedResultArray
 
-	prototype.calculateSizeOfVectorizedResultArray = function (this: unknown, ...args: unknown[]) {
-		const result = size.apply(this, args)
+	prototype.calculateSizeOfVectorizedResultArray = function (values, parameters) {
+		const result = size.call(this, values, parameters)
 
-		if (lifting !== null && (result[0] > 1 || result[1] > 1)) {
-			lifting.lifts.functions++
-			noteArray()
+		if (lifting !== null) {
+			lifting.references = result[0] > 1 || result[1] > 1
+
+			if (lifting.references) {
+				lifting.lifts.functions++
+				noteArray(...values.filter((value, index) => this.isRangePassedAsAScalarArgument(value, parameters[index])))
+			}
 		}
+
+		return result
+	}
+
+	// OFFSET and INDIRECT (one plugin's) lifted give a reference for each value: what reads its cells is calculated over them.
+	const references = HyperFormula.getFunctionPlugin("INDIRECT")?.prototype as unknown as
+		| { calculateSingleCellOfResultArray: PluginMethod }
+		| undefined
+
+	if (references === undefined) throw new Error("No INDIRECT")
+
+	const calculate = references.calculateSingleCellOfResultArray
+
+	references.calculateSingleCellOfResultArray = function (...args) {
+		const result = calculate.apply(this, args)
+
+		if (lifting?.references === true) noteBlanks([result])
 
 		return result
 	}
@@ -1196,13 +1236,13 @@ export function installLiftTracking(licenseKey: string): void {
 
 		operators.unaryRangeWrapper = function (op, arg, state) {
 			if (!state.arraysFlag) return unary.call(this, op, ownCell(arg, state), state)
-			if (many(arg)) noteArray()
+			if (many(arg)) noteArray(arg)
 
 			return unary.call(this, op, arg, state)
 		}
 		operators.binaryRangeWrapper = function (op, left, right, state) {
 			if (!state.arraysFlag) return binary.call(this, op, ownCell(left, state), ownCell(right, state), state)
-			if (many(left) || many(right)) noteArray()
+			if (many(left) || many(right)) noteArray(left, right)
 
 			return binary.call(this, op, ...operands(left, right), state)
 		}

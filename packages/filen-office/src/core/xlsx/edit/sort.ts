@@ -38,7 +38,7 @@ import { parseRef, parseSqref, sectionSqrefs } from "../refs/sqref"
 import { addFormulaCopy, singleDynamicArray, unshare } from "./cells"
 import { reportLogged } from "./format"
 import type { XlsxDocument } from "./document"
-import { CellLog, StoreSnapshot, cellKeyOf, rowState, type ShownResult } from "./history"
+import { CellLog, NO_SPILL_MARKS, StoreSnapshot, cellKeyOf, rowState, type ShownResult } from "./history"
 import {
 	cellColor as cellColorOf,
 	cellLooksOf,
@@ -728,6 +728,7 @@ export async function reorderLines(
 	const before = new StoreSnapshot(store, true)
 	const calculations = document.calculations
 	const shownBefore = new Map(document.shownResults.get(sheet) ?? [])
+	const marks = document.spillMarks(sheet)
 	if (moves.length > 0) {
 		// A shared formula a moved cell belongs to becomes formulas of their own first (its master or a child moving
 		// would leave the others reading a master that is not there).
@@ -770,6 +771,8 @@ export async function reorderLines(
 		document.workbook.changes.sheetRows(sheet)
 
 		if (formulas) document.workbook.changes.formulasChanged()
+
+		document.restoreSpillMarks(sheet, { ...NO_SPILL_MARKS, written: marks.written })
 	}
 
 	const after = new StoreSnapshot(store, true)
@@ -886,7 +889,13 @@ export async function reorderLines(
 	report(changes)
 
 	let bytes =
-		(stateEdit?.bytes ?? 0) + before.bytes + after.bytes + results.bytes + (annotations?.bytes ?? 0) + mergesAfter.byteLength * 2
+		(stateEdit?.bytes ?? 0) +
+		before.bytes +
+		after.bytes +
+		marks.bytes +
+		results.bytes +
+		(annotations?.bytes ?? 0) +
+		mergesAfter.byteLength * 2
 
 	// The blocks the sort replaced stay with the step (its undo gives them back).
 	for (let k = 0; k < moves.length; k += 2) bytes += ((rows ? area.endCol - area.startCol : area.endRow - area.startRow) + 1) * 24
@@ -897,6 +906,7 @@ export async function reorderLines(
 			if (moves.length > 0) {
 				before.restore(store)
 				setShown(shownBefore)
+				document.restoreSpillMarks(sheet, marks)
 				document.workbook.changes.sheetRows(sheet)
 			}
 
@@ -924,6 +934,7 @@ export async function reorderLines(
 			if (moves.length > 0) {
 				after.restore(store)
 				setShown(shownAfter)
+				document.restoreSpillMarks(sheet, { ...NO_SPILL_MARKS, written: marks.written })
 				document.workbook.changes.sheetRows(sheet)
 			}
 

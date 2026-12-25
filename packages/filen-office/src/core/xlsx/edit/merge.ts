@@ -221,6 +221,7 @@ export async function mergeCells(
 	}
 
 	const log = new CellLog()
+	const held = document.statesBefore(sheet)
 	const centred = mode === "center" ? new XfPatcher(document, { align: "center" }) : null
 	// Written to the store in batches, so a block is rebuilt once per batch rather than once per cell it gains. Merges
 	// do not overlap: no cell is named twice, and none read before its write is pending.
@@ -262,7 +263,10 @@ export async function mergeCells(
 						unshare(document, sheet, row, col, log)
 					}
 
-					log.touch(sheet, row, col, () => document.state(sheet, row, col), !upperLeft)
+					log.touch(sheet, row, col, () => held(row, col, !upperLeft), !upperLeft)
+
+					if (upperLeft) log.formatted.add(log.indexOf(sheet, row, col))
+
 					pending.push({ row, col, state: next })
 
 					if (pending.length >= CELLS_PER_BATCH) flush()
@@ -306,11 +310,16 @@ export async function mergeCells(
 		bytes: cells.bytes + (before.byteLength + after.byteLength),
 		undo: async sink => {
 			setMerges(before, sink)
+
+			const settle = document.spillsRestored(sheet)
+
 			await cells.undo(sink)
+			settle()
 		},
 		redo: async sink => {
 			await cells.redo(sink)
 			setMerges(after, sink)
+			document.spillsRestored(sheet)()
 		}
 	}
 }
@@ -347,8 +356,14 @@ export async function unmergeCells(
 
 	document.spillsChanged(sheet, log, changes)
 
-	if (log.size === 0)
-		return { bytes: before.byteLength + after.byteLength, undo: sink => set(before, sink), redo: sink => set(after, sink) }
+	if (log.size === 0) {
+		const replay = (value: Uint32Array, sink: SheetChangeSink): void => {
+			set(value, sink)
+			document.spillsRestored(sheet)()
+		}
+
+		return { bytes: before.byteLength + after.byteLength, undo: sink => replay(before, sink), redo: sink => replay(after, sink) }
+	}
 
 	log.seal((s, r, c) => document.state(s, r, c))
 	reportLogged(log, changes, "content")
@@ -360,10 +375,15 @@ export async function unmergeCells(
 		undo: async sink => {
 			await cells.undo(sink)
 			set(before, sink)
+			document.spillsRestored(sheet)()
 		},
 		redo: async sink => {
 			set(after, sink)
+
+			const settle = document.spillsRestored(sheet)
+
 			await cells.redo(sink)
+			settle()
 		}
 	}
 }

@@ -31,7 +31,7 @@ import { StyleLimitError, appendXf, reportLogged, restoreEngineCells, restoringE
 import { holdsLockedCell } from "./lockedCells"
 import { documentHeadings } from "./structure-view"
 import type { FormulaEngine, RecalculatedCell } from "../../sheet/formula/index"
-import { CellLog, rowState, type CellState, type ShownResult } from "./history"
+import { CellLog, NO_SPILL_MARKS, rowState, type CellState, type ShownResult } from "./history"
 import { SpanFold } from "./spanFold"
 
 // Rows and columns inserted or deleted, and sheets added and renamed. Every construct that refers to cells moves
@@ -135,7 +135,7 @@ export function moveSpans(
 	changes: SheetChangeSink,
 	slicing?: Slicing
 ): Promise<SheetHandled> {
-	const fold = new SpanFold()
+	const fold = new SpanFold(sheet)
 
 	return moveAxisSpans(spans, changes, ({ at, count }) => moveAxis(document, sheet, axis, type, at, count, changes, slicing, fold))
 }
@@ -150,7 +150,7 @@ export async function moveAxis(
 	count: number,
 	changes: SheetChangeSink,
 	slicing?: Slicing,
-	fold = new SpanFold()
+	fold = new SpanFold(sheet)
 ): Promise<SheetHandled> {
 	const target = document.entry(sheet)
 	const limit = axis === "rows" ? SHEET_MAX_ROWS : SHEET_MAX_COLS
@@ -205,6 +205,10 @@ export async function moveAxis(
 	const range = linesOf(axis, at, count)
 	// What the moves before this one recalculated in cells it takes: only the results shown need putting back.
 	const gone = new CellLog()
+	// Of a move after the first, only those of the cells it takes, which moving the rest back does not give: undone, the
+	// command has the first's in the end.
+	const marks = place === 0 ? document.spillMarks(sheet) : type === "delete" ? document.spillMarks(sheet, range) : NO_SPILL_MARKS
+	const arrays: SheetRange[] = []
 
 	fold.ranges.push(range)
 
@@ -226,6 +230,8 @@ export async function moveAxis(
 			const kind = store.formulas.kind(formula)
 
 			if (kind === FormulaKind.ARRAY || kind === FormulaKind.DATA_TABLE) fold.removedArray = true
+			if (kind === FormulaKind.ARRAY && document.spillsAt(store, slot, row, col))
+				arrays.push({ ...(store.formulas.ref(formula) ?? range) })
 		})
 
 	let post = new CellLog()
@@ -242,6 +248,9 @@ export async function moveAxis(
 	const forward = (): void => {
 		apply()
 		document.nameCellsMoved()
+
+		for (const ref of arrays) document.leaveArray(sheet, ref)
+
 		deletedShown = document.shiftShown(sheet, edit)
 		document.structureChanged()
 	}
@@ -303,12 +312,12 @@ export async function moveAxis(
 	}
 	const clock = clockOf()
 
-	let bytes = planned.plan.bytes + (fold.removed.length - taken) * 16 + gone.bytes
+	let bytes = planned.plan.bytes + (fold.removed.length - taken) * 16 + gone.bytes + marks.bytes
 
 	await turn(clock)
 	forward()
 
-	if (place > 0) bytes += fold.formulas(document, planned.plan.foldedFormulas, type === "delete")
+	if (place > 0) bytes += fold.formulas(document, planned.plan.foldedFormulas, edit)
 
 	// The names of one cell the deletion cut (upper case): undone, the formulas reading them are given again, the
 	// engine having left them #REF! where it spelled the cell.
@@ -362,6 +371,10 @@ export async function moveAxis(
 			document.nameCellsMoved()
 			document.shiftShown(sheet, inverse)
 			document.restoreShown(sheet, deletedShown)
+
+			if (place === 0) document.restoreSpillMarks(sheet, marks)
+			else document.addSpillMarks(sheet, marks)
+
 			await document.restoreLogSliced(gone, "before", clock)
 			document.structureChanged()
 			await document.loadTables()
@@ -427,8 +440,9 @@ export async function moveAxis(
 				if (place === 0) {
 					document.positionalCellsMoved(sheet, null, sink)
 
-					// Undoing a deletion puts the sheet's cells back as they were.
-					if (type === "delete") document.snapshotRestored(sheet, calculations)
+					// Undoing a deletion puts the sheet's cells back as they were. The formulas of several moves were put back together,
+					// after the engine told what some of the moves gave them.
+					if (type === "delete" || fold.moves > 1) document.snapshotRestored(sheet, calculations, type === "delete")
 				}
 			}
 
@@ -456,6 +470,8 @@ export async function moveAxis(
 
 			document.restoredResults(results)
 
+			// (As undone.)
+			if (last && place > 0) document.snapshotRestored(sheet, calculations, false)
 			if (last) document.positionalCellsMoved(sheet, null, sink)
 
 			report(sink)

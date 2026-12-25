@@ -126,6 +126,171 @@ describe("sheet session: formulas moved with rows", () => {
 	})
 })
 
+describe("sheet session: results once rows or columns moved", () => {
+	const DATA = '<definedNames><definedName name="Data">S!$B$2:$B$6</definedName></definedNames>'
+	const COLUMN = [
+		[null, "v"],
+		[null, 1],
+		[null, 2],
+		[null, 3],
+		[null, 4],
+		[null, 5]
+	]
+
+	it("are saved as the formulas give them: a whole row and column read past an empty line deleted", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{ name: "S", body: sheetBody([[], [null, "One", "Two", "Three", 2], [null, "Two"], [null, "Three"], [null, 2]]) },
+				{ name: "T", body: sheetBody([[1]]) }
+			]
+		})
+		const typed: [number, number, string][] = [
+			[0, 0, "=INDEX(S!2:2,4)"],
+			[0, 1, '=MATCH("Two",S!2:2,0)'],
+			[0, 2, "=INDEX(S!B:B,5)"],
+			[0, 3, '=MATCH("Two",S!B:B,0)']
+		]
+		const results = async (): Promise<string[]> =>
+			Array.from(
+				(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"] ?? "").matchAll(/<\/f><v>([^<]*)<\/v>/g),
+				([, v]) => v ?? ""
+			)
+
+		changeOf(await session.command({ type: "cells.set", sheet: 1, cells: cells(typed) }))
+		expect(await results()).toEqual(["Three", "3", "2", "3"])
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "cols", at: 0, count: 1 }))
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 0, count: 1 }))
+		expect(await results()).toEqual(["2", "2", "0", "2"])
+		changeOf(await session.undo())
+		changeOf(await session.undo())
+		expect(await results()).toEqual(["Three", "3", "2", "3"])
+		session.close()
+	})
+
+	it.each([
+		["cols", "=VLOOKUP(1,S!A:D,3,FALSE)", "3", "8"],
+		["cols", "=VLOOKUP(1,S!A:C,3,FALSE)", "3", "#REF!"],
+		["cols", "=SUM(INDEX(S!A:D,0,2))", "0", "3"],
+		["rows", "=HLOOKUP(1,S!1:4,3,FALSE)", "3", "8"],
+		["rows", "=INDEX(S!1:3,2,1)", "0", "3"]
+	] as const)("are saved as the formulas give them: an empty line of %s deleted across %s", async (axis, formula, before, after) => {
+		const { session } = await openKeys({
+			sheets: [
+				{ name: "S", body: sheetBody(axis === "cols" ? [[1, null, 3, 8]] : [[1], [], [3], [8]]) },
+				{ name: "T", body: sheetBody([[1]]) }
+			]
+		})
+		const result = async (): Promise<string | undefined> =>
+			/<\/f><v>([^<]*)<\/v>/.exec(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"] ?? "")?.[1]
+
+		changeOf(await session.command({ type: "cells.set", sheet: 1, cells: cells([[0, 0, formula]]) }))
+		expect(await result()).toBe(before)
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis, at: 1, count: 1 }))
+		expect(await result()).toBe(after)
+		changeOf(await session.undo())
+		expect(await result()).toBe(before)
+		session.close()
+	})
+
+	it.each([
+		["typed", "=@S!B2:B6"],
+		["typed over a defined name", "=@Data"],
+		["in the file", "=S!B2:B6"]
+	])("follow the one cell of another sheet's range that a formula reads beside it: %s", async (how, formula) => {
+		const { session } = await openKeys({
+			sheets: [
+				{ name: "S", body: sheetBody(COLUMN) },
+				{ name: "T", body: sheetBody([[1], [], [], [how === "in the file" ? formula : null]]) }
+			],
+			workbookTail: DATA
+		})
+		const shown = async (row: number): Promise<string | undefined> => tileTexts(await firstTile(session, 1)).get(`${String(row)},0`)
+
+		await session.intent()
+
+		if (how !== "in the file") changeOf(await session.command({ type: "cells.set", sheet: 1, cells: cells([[3, 0, formula]]) }))
+
+		changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(3)).toBe("2")
+		changeOf(await session.undo())
+		expect(await shown(3)).toBe("3")
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(3)).toBe("4")
+		changeOf(await session.command({ type: "axis.insert", sheet: 1, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(4)).toBe("5")
+		session.close()
+	})
+
+	it("follow the one cell beside each formula that a defined name reads", async () => {
+		const { session } = await openKeys({
+			sheets: [
+				{ name: "S", body: sheetBody(COLUMN) },
+				{ name: "T", body: sheetBody([[1], [], ["=At"], ["=At+1"], ["=Twice"]]) }
+			],
+			workbookTail:
+				'<definedNames><definedName name="At">_xlfn.SINGLE(S!$B$2:$B$6)</definedName><definedName name="Twice">At*2</definedName></definedNames>'
+		})
+		const shown = async (from: number): Promise<(string | undefined)[]> => {
+			const texts = tileTexts(await firstTile(session, 1))
+
+			return [0, 1, 2].map(row => texts.get(`${String(from + row)},0`))
+		}
+
+		await session.intent()
+		changeOf(await session.command({ type: "cells.set", sheet: 1, cells: cells([[2, 1, "=At"]]) }))
+		expect(tileTexts(await firstTile(session, 1)).get("2,1")).toBe("2")
+		changeOf(await session.command({ type: "axis.insert", sheet: 0, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(2)).toEqual(["1", "3", "6"])
+		changeOf(await session.undo())
+		expect(await shown(2)).toEqual(["2", "4", "8"])
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(2)).toEqual(["3", "5", "10"])
+		changeOf(await session.command({ type: "axis.delete", sheet: 1, axis: "rows", at: 0, count: 1 }))
+		expect(await shown(1)).toEqual(["2", "4", "8"])
+		session.close()
+	})
+
+	it.each(["typed", "in the file"])("are stored after a line holding a formula reading the cell beside it went: %s", async how => {
+		const { session } = await openKeys({
+			sheets: [
+				{ name: "S", body: sheetBody(COLUMN) },
+				{ name: "T", body: sheetBody([["=SUM(S!B2:B6)"], [], [null, null, null, how === "typed" ? null : "=S!B2:B6"]]) }
+			]
+		})
+		const total = async (): Promise<string | undefined> => tileTexts(await firstTile(session, 1)).get("0,0")
+
+		await session.intent()
+		changeOf(await session.command({ type: "cells.set", sheet: 1, cells: cells([[2, how === "typed" ? 3 : 5, "=@S!B2:B6"]]) }))
+		changeOf(await session.command({ type: "axis.delete", sheet: 1, axis: "cols", at: 3, count: 1 }))
+		changeOf(await session.command({ type: "axis.delete", sheet: 0, axis: "rows", at: 2, count: 1 }))
+		expect(await total()).toBe("13")
+		expect(parts(await savedBytes(session))["xl/worksheets/sheet2.xml"]).toContain("<f>SUM(S!B2:B5)</f><v>13</v>")
+		changeOf(await session.undo())
+		changeOf(await session.undo())
+		expect(await total()).toBe("15")
+		session.close()
+	})
+
+	it("follow a defined name's rows deleted and inserted one after another", async () => {
+		const { session } = await openKeys({ sheets: [{ name: "S", body: sheetBody(COLUMN) }], workbookTail: DATA })
+		const steps = [
+			[{ type: "axis.delete", sheet: 0, axis: "rows", at: 1, count: 1 }, "14"],
+			[{ type: "axis.delete", sheet: 0, axis: "rows", at: 2, count: 2 }, "7"],
+			[{ type: "axis.insert", sheet: 0, axis: "rows", at: 1, count: 2 }, "7"],
+			[{ type: "axis.delete", sheet: 0, axis: "rows", at: 3, count: 1 }, "5"]
+		] as const
+
+		changeOf(await session.command({ type: "cells.set", sheet: 0, cells: cells([[0, 5, '=SUMIF(Data,">0")']]) }))
+
+		for (const [command, total] of steps) {
+			changeOf(await session.command(command))
+			expect(tileTexts(await firstTile(session, 0)).get("0,5")).toBe(total)
+		}
+
+		session.close()
+	})
+})
+
 describe("sheet session: what refers to the edited sheet moves with its rows", () => {
 	it("moves a table's calculated formula on another sheet that reads the edited sheet", async () => {
 		const { result, session } = await insertRow(tableFixture("One!$A$5*2"))

@@ -430,12 +430,18 @@ export async function restoreEngineCells(
 	// What an array put back spilled past the cells it is put back over (its input changed since, left for Calculate
 	// Now): cleared, or it stays as a value in the array's way.
 	const past: { row: number; col: number }[] = []
+	// What an array put back, a value of the cells' own in its way, shows until Calculate Now: the engine is to clear it.
+	const shown: { row: number; col: number }[] = []
 	const restored = (cell: { row: number; col: number }): EngineCell => {
 		const own = document.engineCell(model, cell.row, cell.col)
 
 		if (own.spill === undefined) return own
 
 		for (const at of engine.spilledPast(index, cell.row, cell.col, own.spill)) past.push(at)
+
+		if (own.own !== undefined)
+			for (let row = 0; row < own.spill.rows; row++)
+				for (let col = 0; col < own.spill.cols; col++) shown.push({ row: cell.row + row, col: cell.col + col })
 
 		return { ...own, restored: true }
 	}
@@ -449,10 +455,16 @@ export async function restoreEngineCells(
 
 	await give(cells.length, (start, end) => cells.slice(start, end).map(restored))
 
-	if (past.length === 0) return
+	if (past.length === 0 && shown.length === 0) return
+
+	const given = new Set(cells.map(cell => cellKeyOf(cell.row, cell.col)))
+	const beside = shown.filter(cell => !given.has(cellKeyOf(cell.row, cell.col)))
+
+	await give(beside.length, (start, end) => beside.slice(start, end).map(cell => document.engineCell(model, cell.row, cell.col)))
+
+	for (const cell of beside) given.add(cellKeyOf(cell.row, cell.col))
 
 	// Those of `past` not among the cells put back, cleared.
-	const given = new Set(cells.map(cell => cellKeyOf(cell.row, cell.col)))
 	const clearing = past.filter(cell => !given.has(cellKeyOf(cell.row, cell.col))).map(cell => ({ ...cell, content: null }))
 
 	for (const cell of clearing) cleared.add(clearedKey(index, cell.row, cell.col))
@@ -489,13 +501,12 @@ function areaOf({ range, lines }: FormatPlanEntry): number {
 
 // Puts every logged cell of a format edit back as `which` side has it, through one batch (see planSteps): such an
 // edit changed styles only (and rich text's fonts), so the cells' texts, formulas and shown results are the same on
-// both sides.
-function restoreStyles(store: SheetStore, log: CellLog, which: "before" | "after"): void {
-	const states = which === "before" ? log.before : log.after
+// both sides, and stay as they are (XlsxDocument.formatRestored).
+function restoreStyles(document: XlsxDocument, store: SheetStore, log: CellLog, which: "before" | "after"): void {
 	const cells: CellWrite[] = []
 
 	for (let i = 0; i < log.size; i++) {
-		const state = states[i]
+		const state = document.formatRestored(log, which, i)
 
 		if (state === undefined) continue
 
@@ -694,7 +705,7 @@ function* planSteps(
 	}
 	const undoAll = (): void => {
 		pending.length = 0
-		restoreStyles(store, log, "before")
+		restoreStyles(document, store, log, "before")
 		document.workbook.changes.sheetRows(sheet)
 		restoreAxisChange(document, axes, "before", UNSEEN)
 	}
@@ -882,8 +893,8 @@ function* planSteps(
 	}
 	const replay = (which: "before" | "after", sink: SheetChangeSink): void => {
 		// What was recalculated is logged too: results, on any sheet, which only the document's own writer puts back.
-		if (reformatted.length > 0) document.restoreLog(log, which)
-		else restoreStyles(store, log, which)
+		if (reformatted.length > 0) document.restoreLog(log, which, true)
+		else restoreStyles(document, store, log, which)
 
 		document.workbook.changes.sheetRows(sheet)
 		restoreAxisChange(document, axes, which, sink)

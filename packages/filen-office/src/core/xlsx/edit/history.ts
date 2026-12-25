@@ -1,4 +1,4 @@
-import { SHEET_MAX_COLS, type SheetId } from "../../sheet/protocol"
+import { SHEET_MAX_COLS, type SheetId, type SheetRange } from "../../sheet/protocol"
 import type { RowBlock, SheetStore } from "../model/store"
 import { CellKind, ROW_MARKS, SLOT_BLOCK, type XlsxSheetStore } from "../model/types"
 
@@ -17,6 +17,12 @@ export interface CellState {
 	readonly shown: ShownResult | undefined
 	// The source cell it is (XlsxSheetStore.origin), for putting it back as it was.
 	readonly origin?: number
+	// A value a dynamic array spilled there, not the cell's own (XlsxDocument.statesBefore): how often the document had
+	// calculated by then (XlsxDocument.calculations).
+	readonly spilled?: number
+	// For a dynamic array's cell: the cells of its range holding values of their own (cellKeyOf). For one holding such a
+	// value: itself.
+	readonly own?: readonly number[]
 }
 
 // A formula's result the session shows without storing it in the cell (the file keeps no result for it), or the
@@ -33,6 +39,11 @@ export interface ShownResult {
 }
 
 export const ABSENT: CellState = { present: false, kind: CellKind.EMPTY, value: 0, style: 0, formula: -1, shown: undefined }
+
+// A cell without content, its format kept.
+export function emptyState(style: number): CellState {
+	return style === 0 ? ABSENT : { present: true, kind: CellKind.EMPTY, value: 0, style, formula: -1, shown: undefined }
+}
 
 // A cell's key in a sheet: exact as a double for any cell of the grid.
 export function cellKeyOf(row: number, col: number): number {
@@ -78,6 +89,10 @@ export class CellLog {
 	readonly direct: boolean[] = []
 	readonly before: CellState[] = []
 	readonly after: CellState[] = []
+	// Those a dynamic array spilled into after the edit wrote them, by index.
+	readonly spilled = new Set<number>()
+	// Those of an edit writing other cells that it gave a format alone, by index.
+	readonly formatted = new Set<number>()
 
 	get size(): number {
 		return this.rows.length
@@ -217,3 +232,13 @@ export class StoreSnapshot {
 		store.version++
 	}
 }
+
+// XlsxDocument.spillMarks: an undo step may hold them for thousands of cells, `bytes` in all.
+export interface SpillMarks {
+	readonly written: Float64Array
+	readonly left: readonly SheetRange[]
+	readonly shown: Float64Array
+	readonly bytes: number
+}
+
+export const NO_SPILL_MARKS: SpillMarks = { written: new Float64Array(0), left: [], shown: new Float64Array(0), bytes: 0 }

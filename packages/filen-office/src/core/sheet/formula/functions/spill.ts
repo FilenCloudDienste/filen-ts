@@ -264,7 +264,7 @@ export function sameError(spilled: CellError, held: CellError): boolean {
 
 // Whether a value the cell holds is the one spilled there (a number as the engine rounds it may differ in its last
 // bits from the array's).
-function sameValue(spilled: PluginScalar, held: PluginScalar): boolean {
+export function sameValue(spilled: PluginScalar, held: PluginScalar): boolean {
 	if (spilled === held) return true
 
 	const a = typeof spilled === "object" && spilled !== null && "val" in spilled ? spilled.val : spilled

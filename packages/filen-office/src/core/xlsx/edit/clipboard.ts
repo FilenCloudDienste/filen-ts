@@ -788,10 +788,14 @@ function applyCut(document: XlsxDocument, cut: XlsxClip, plan: CutPlan, log: Cel
 
 	for (const repoint of plan.repoints) if (repoint.master) unshare(document, repoint.sheet, repoint.row, repoint.col, log)
 
-	for (const { row, col } of plan.cells) {
-		log.touch(cut.sheet, row, col, () => document.state(cut.sheet, row, col), true)
-		document.write(cut.sheet, row, col, ABSENT)
-	}
+	const before = document.statesBefore(cut.sheet)
+
+	for (const { row, col } of plan.cells) log.touch(cut.sheet, row, col, () => before(row, col), true)
+
+	document.writeCells(
+		cut.sheet,
+		plan.cells.map(({ row, col }) => ({ row, col, state: ABSENT }))
+	)
 
 	for (const repoint of plan.repoints) {
 		const model = document.model(repoint.sheet)

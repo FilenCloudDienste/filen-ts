@@ -396,7 +396,9 @@ export class WholeRanges {
 		return [...ids]
 	}
 
-	private localEnd(graph: Graph, sheet: number, columns: boolean): number {
+	// One past the last cell of the sheet's columns (rows) that its whole-column (`columns`) or whole-row references cover;
+	// 0 without any.
+	localEnd(graph: Graph, sheet: number, columns: boolean): number {
 		const state = this.state(graph, sheet)
 		const axis = columns ? state.columns : state.rows
 

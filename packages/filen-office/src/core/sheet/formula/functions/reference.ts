@@ -77,6 +77,49 @@ function firstNumber<T>(call: PluginAst, work: () => T): T {
 	}
 }
 
+// A formula's vertex in the engine's graph, its address read with its lazily moved syntax.
+export type FormulaVertex = NonNullable<PluginState["formulaVertex"]>
+
+interface Crossings {
+	// Each formula with the range's sheet (the engine's id), null for ranges of several.
+	readonly formulas: Map<FormulaVertex, number | null>
+	// How many were held after those the engine let go of were last dropped.
+	kept: number
+}
+
+// By engine (its dependency graph), the formulas reading one cell of a range of another sheet by their own row or column
+// (INTERSECT_FUNCTION): rows or columns moved on either sheet put them beside another cell, which the engine does not
+// see. On one sheet the formula, the range and the cell move together.
+const crossings = new WeakMap<object, Crossings>()
+
+function recordCrossing(graph: NameHost["dependencyGraph"], vertex: FormulaVertex, sheet: number): void {
+	let known = crossings.get(graph)
+
+	if (known === undefined) {
+		known = { formulas: new Map(), kept: 512 }
+		crossings.set(graph, known)
+	}
+
+	const { formulas } = known
+	const before = formulas.get(vertex)
+
+	if (before === sheet || before === null) return
+
+	formulas.set(vertex, before === undefined ? sheet : null)
+
+	if (formulas.size <= 2 * known.kept) return
+
+	for (const held of formulas.keys()) if (!graph.graph.hasNode(held)) formulas.delete(held)
+
+	known.kept = Math.max(512, formulas.size)
+}
+
+// The formulas an engine holds that read one cell of a range of another sheet by their own row or column, with the
+// range's sheet (null: ranges of several).
+export function crossingFormulas(graph: object): ReadonlyMap<FormulaVertex, number | null> {
+	return crossings.get(graph)?.formulas ?? new Map()
+}
+
 // References as Excel reads them where the engine differs.
 export class ReferenceFunctions extends SheetFunctionPlugin {
 	static override implementedFunctions: ImplementedFunctions = {
@@ -186,7 +229,11 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 
 		if (range === undefined) return value.data[0]?.[0] ?? valueError()
 
-		const { row, col } = state.formulaAddress
+		const { sheet, row, col } = state.formulaAddress
+
+		if (range.sheet !== sheet && sheet >= 0 && state.formulaVertex !== undefined)
+			recordCrossing(this.dependencyGraph as unknown as NameHost["dependencyGraph"], state.formulaVertex, range.sheet)
+
 		const height = heightOf(value)
 		const width = widthOf(value)
 		const rowOffset = height === 1 ? 0 : row - range.start.row
@@ -195,9 +242,7 @@ export class ReferenceFunctions extends SheetFunctionPlugin {
 		if (rowOffset < 0 || rowOffset >= height || colOffset < 0 || colOffset >= width) return valueError()
 
 		// The one cell, read alone: the range's values are not gathered (a whole column is a million).
-		const cell = this.cellOf(range, rowOffset, colOffset)
-
-		return cell === EmptyValue ? 0 : cell
+		return this.cellOf(range, rowOffset, colOffset)
 	}
 
 	// The value of the cell `row` and `col` into a reference, which the engine has calculated by now (the formula

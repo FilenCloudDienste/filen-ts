@@ -1584,23 +1584,22 @@ export async function writeLogged(
 ): Promise<SheetEditStep> {
 	const clock = slicing === undefined ? undefined : sliceClock(slicing)
 	const store = (document.model(sheet)?.store ?? null) as SheetStore | null
+	const before = document.statesBefore(sheet)
 	const writes: { row: number; col: number; state: CellState }[] = []
 
 	for (let i = 0; i < states.length; i++) {
 		const row = rows[i] ?? 0
 		const col = cols[i] ?? 0
-		const before = document.state(sheet, row, col)
+		const { formula } = document.state(sheet, row, col)
 
 		// A master written as it is still stands for its children.
-		if (
-			store !== null &&
-			before.formula >= 0 &&
-			states[i]?.formula !== before.formula &&
-			store.formulas.kind(before.formula) === FormulaKind.SHARED_MASTER
-		)
+		if (store !== null && formula >= 0 && states[i]?.formula !== formula && store.formulas.kind(formula) === FormulaKind.SHARED_MASTER)
 			unshare(document, sheet, row, col, log)
 
-		log.touch(sheet, row, col, () => document.state(sheet, row, col), true)
+		// (Read also for a cell the log holds already, one a cut emptied and pastes over: it is written over all the same.)
+		const held = before(row, col)
+
+		log.touch(sheet, row, col, () => held, true)
 		writes.push({ row, col, state: states[i] as CellState })
 
 		if ((i & SLICE_MASK) === SLICE_MASK) await due(clock)

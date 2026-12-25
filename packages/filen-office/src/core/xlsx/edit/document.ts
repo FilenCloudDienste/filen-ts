@@ -139,15 +139,17 @@ import { KeptSizes, type SizedStep } from "../drawings/keepSizes"
 import { readEntry } from "./cells"
 import type { ChangeLog } from "../model/changes"
 import { encodeXstring } from "../model/strings"
+import { shiftRangeCells } from "../refs/axis"
 import { RefRefused } from "../refs/catalogue"
+import { intersects } from "../refs/moveRefs"
 import { refState } from "../refs/state"
 import { loadPivotRecords, pivotSnapshotAt } from "../pivot/directory"
 import { CALLS_PIVOT } from "../../sheet/formula/functions/pivotData"
 import { tableName, tablePart } from "../refs/tables"
 import { resolveStructured, tableColumnNames, type SheetTable } from "../../ods/convert/structured"
 import { ENGINE_SLICE } from "./format"
-import { ABSENT, cellKeyOf, cellState, type CellLog, type CellState, type ShownResult } from "./history"
-import { arrayRefs, legacyArrayAt, legacyArraysIn, type LegacyArray } from "./legacyArrays"
+import { ABSENT, cellKeyOf, cellState, emptyState, type CellLog, type CellState, type ShownResult, type SpillMarks } from "./history"
+import { arrayRefs, legacyArrayAt, legacyArraysIn, rangeFinder, type LegacyArray } from "./legacyArrays"
 import { namedRanges, type NamedRanges } from "./nameRanges"
 import {
 	dynamicArrayCm,
@@ -242,6 +244,20 @@ const VIEW_WORK_PER_CELL = 8
 // Formulas (and rows of an area) it reads between yields to a slice clock.
 const VIEW_READ_PART = 512
 
+// What a range among SpillMarks takes.
+const LEFT_RANGE_BYTES = 64
+
+// XlsxDocument.leftBehind: the ranges, each once (rangeKey), and what finds the one holding a cell (rangeFinder), made
+// when next asked.
+interface LeftBehind {
+	readonly ranges: Map<string, SheetRange>
+	find: ReturnType<typeof rangeFinder> | null
+}
+
+function keysWithin(keys: ReadonlySet<number> | undefined, range: SheetRange | undefined): Float64Array {
+	return Float64Array.from(range === undefined ? (keys ?? []) : [...(keys ?? [])].filter(key => holdsKey(range, key)))
+}
+
 // What a cell shows, filled in by `show` (one scratch object: tiles show thousands of cells).
 interface Shown {
 	text: string
@@ -268,6 +284,8 @@ const REBUILD_BLOCKS = 256
 // Shown legacy formulas kept by stored text (shownFormulaText).
 const LEGACY_SHOWN = 4096
 
+// A defined name reading a range's one cell in the row or column of the formula using it.
+const SINGLE_CALL = /_xlfn\.SINGLE\s*\(/i
 // The functions a file stores for operators (@, A1#, a LAMBDA called in place), known to every workbook.
 const KNOWN_OPERATORS = /^_xlfn\.(?:SINGLE|ANCHORARRAY|LAMBDA|LET)$/i
 
@@ -917,6 +935,22 @@ export class XlsxDocument {
 
 			this.pendingCalc.set(sheet, shifted)
 		}
+
+		for (const marks of [this.writtenOver, this.shownSpills]) {
+			const keys = marks.get(sheet)
+
+			if (keys !== undefined) marks.set(sheet, new Set([...keys].map(key => shiftedKey(key, edit)).filter(key => key >= 0)))
+		}
+
+		const left = this.leftBehind.get(sheet)
+
+		if (left !== undefined)
+			this.setLeft(
+				sheet,
+				[...left.ranges.values()].flatMap(range => shiftRangeCells(range, edit))
+			)
+
+		this.filling.delete(sheet)
 
 		const calculated = this.calculatedCells.get(sheet)
 
@@ -1965,6 +1999,287 @@ export class XlsxDocument {
 		return model === null ? ABSENT : cellState(model.store, row, col, this.shownResults.get(sheet)?.get(cellKeyOf(row, col)))
 	}
 
+	// Reads what cells an edit is about to write hold (state), telling what a dynamic array spilled there (CellState.spilled)
+	// from a value of the cell's own (CellState.own). Only where results wait for Calculate Now: anywhere else the edit's log
+	// has what became of the array, and its undo puts that back with the cell. `over`: the edit writes a value there, not a
+	// format alone.
+	statesBefore(sheet: SheetId): (row: number, col: number, over?: boolean) => CellState {
+		const engine = this.engine
+		const index = this.engineIndex(sheet)
+		const store = (this.model(sheet)?.store as SheetStore | undefined) ?? null
+
+		if (!this.holdsResults || store === null) return (row, col) => this.state(sheet, row, col)
+
+		const anchorOf = this.fillingCells(sheet)
+		const written = this.writtenOver.get(sheet) ?? new Set<number>()
+
+		this.writtenOver.set(sheet, written)
+
+		return (row, col, over = true) => {
+			const state = this.state(sheet, row, col)
+
+			if (this.spillsAt(store, store.locate(row, col), row, col)) {
+				const own = this.ownWithin(sheet, store.formulas.ref(state.formula))
+
+				return own.length === 0 ? state : { ...state, own }
+			}
+
+			const anchor = anchorOf(row, col)
+			const covered = anchor !== null && this.spillsAt(store, store.locate(anchor.row, anchor.col), anchor.row, anchor.col)
+			const key = cellKeyOf(row, col)
+
+			if (!covered && !this.inLeft(sheet, row, col)) return state
+
+			const own = written.has(key)
+
+			if (over) written.add(key)
+			if (state.kind === CellKind.EMPTY || state.formula >= 0) return state
+			if (own) return { ...state, own: [key] }
+
+			return covered && engine?.keepsSpilled(index, anchor, row, col) !== true ? state : { ...state, spilled: this.calculations }
+		}
+	}
+
+	// The cells written over what a dynamic array spills there that Calculate Now has yet to calculate, by sheet
+	// (cellKeyOf): what they hold is their own, though it be the value spilled there.
+	private readonly writtenOver = new Map<SheetId, Set<number>>()
+	// Under manual calculation, the ranges of the dynamic arrays gone from their cells or given again since Calculate Now,
+	// by sheet: a cell of one not written since still shows what was spilled there (showsLeft).
+	private readonly leftBehind = new Map<SheetId, LeftBehind>()
+	// Under manual calculation, the cells an undo put back showing what an array spilled there before, which it does not
+	// until it calculates again, by sheet (cellKeyOf): the engine that has it blocked is given them empty (showsLeft).
+	private readonly shownSpills = new Map<SheetId, Set<number>>()
+
+	// The cells of an array's range that hold what was written over what it spills there (writtenOver).
+	private ownWithin(sheet: SheetId, range: SheetRange | null): number[] {
+		const written = this.writtenOver.get(sheet)
+
+		if (written === undefined || range === null) return []
+
+		const own: number[] = []
+		const add = (key: number): void => {
+			if (
+				key !== cellKeyOf(range.startRow, range.startCol) &&
+				holdsContent(this.state(sheet, Math.floor(key / SHEET_MAX_COLS), key % SHEET_MAX_COLS))
+			)
+				own.push(key)
+		}
+
+		// The fewer of the two.
+		if ((range.endRow - range.startRow + 1) * (range.endCol - range.startCol + 1) > written.size) {
+			for (const key of written) if (holdsKey(range, key)) add(key)
+
+			return own
+		}
+
+		for (let row = range.startRow; row <= range.endRow; row++)
+			for (let key = cellKeyOf(row, range.startCol); key <= cellKeyOf(row, range.endCol); key++) if (written.has(key)) add(key)
+
+		return own
+	}
+
+	private setLeft(sheet: SheetId, ranges: readonly SheetRange[]): void {
+		if (ranges.length === 0) this.leftBehind.delete(sheet)
+		else this.leftBehind.set(sheet, { ranges: new Map(ranges.map(range => [rangeKey(range), range])), find: null })
+	}
+
+	private inLeft(sheet: SheetId, row: number, col: number): boolean {
+		const left = this.leftBehind.get(sheet)
+
+		return left !== undefined && (left.find ??= rangeFinder([...left.ranges.values()]))(row, col) !== null
+	}
+
+	// Whether a cell no array fills shows what one spilled there (leftBehind).
+	private leftAt(sheet: SheetId, row: number, col: number): boolean {
+		return this.inLeft(sheet, row, col) && this.showsSpilled(sheet, row, col)
+	}
+
+	// Whether a cell was written over what an array spilled there (writtenOver).
+	writtenAt(sheet: SheetId, row: number, col: number): boolean {
+		return this.writtenOver.get(sheet)?.has(cellKeyOf(row, col)) === true
+	}
+
+	// Whether a cell holds a value not written over what an array spilled.
+	private showsSpilled(sheet: SheetId, row: number, col: number): boolean {
+		if (this.writtenAt(sheet, row, col)) return false
+
+		const { kind, formula } = this.state(sheet, row, col)
+
+		return kind !== CellKind.EMPTY && formula < 0
+	}
+
+	// Whether a cell shows until Calculate Now what no array spills there any more, or does not yet again (shownSpills).
+	private showsLeft(sheet: SheetId, row: number, col: number): boolean {
+		return this.shownSpills.get(sheet)?.has(cellKeyOf(row, col)) === true
+			? this.showsSpilled(sheet, row, col)
+			: this.leftAt(sheet, row, col) && this.fillingCells(sheet)(row, col) === null
+	}
+
+	// Notes a dynamic array about to go from its cell, or be given again there, under manual calculation (leftBehind).
+	leaveArray(sheet: SheetId, ref: SheetRange | null): void {
+		if (!this.manualCalc || ref === null || (ref.endRow === ref.startRow && ref.endCol === ref.startCol)) return
+
+		const left = this.leftBehind.get(sheet) ?? { ranges: new Map<string, SheetRange>(), find: null }
+		const key = rangeKey(ref)
+
+		this.leftBehind.set(sheet, left)
+
+		if (!left.ranges.has(key)) {
+			left.ranges.set(key, { ...ref })
+			left.find = null
+		}
+
+		// What its own cell holds next is no value it spilled.
+		this.writtenOver.set(sheet, (this.writtenOver.get(sheet) ?? new Set()).add(cellKeyOf(ref.startRow, ref.startCol)))
+	}
+
+	// What dynamic arrays spilled and was written over there or left behind, for a sheet whose cells an undo puts back as
+	// they are now (restoreSpillMarks). `within`: of these cells alone.
+	spillMarks(sheet: SheetId, within?: SheetRange): SpillMarks {
+		const written = keysWithin(this.writtenOver.get(sheet), within)
+		const shown = keysWithin(this.shownSpills.get(sheet), within)
+		const all = [...(this.leftBehind.get(sheet)?.ranges.values() ?? [])]
+		const left = within === undefined ? all : all.filter(range => intersects(range, within))
+
+		return { written, left, shown, bytes: written.byteLength + shown.byteLength + left.length * LEFT_RANGE_BYTES }
+	}
+
+	restoreSpillMarks(sheet: SheetId, { written, left, shown }: SpillMarks): void {
+		this.writtenOver.set(sheet, new Set(written))
+
+		if (shown.length === 0) this.shownSpills.delete(sheet)
+		else this.shownSpills.set(sheet, new Set(shown))
+
+		this.setLeft(sheet, left)
+	}
+
+	// Of cells put back among others, whose marks stay as they are.
+	addSpillMarks(sheet: SheetId, { written, left, shown }: SpillMarks): void {
+		for (const [marks, keys] of [
+			[this.writtenOver, written],
+			[this.shownSpills, shown]
+		] as const) {
+			if (keys.length === 0) continue
+
+			const known = marks.get(sheet) ?? new Set()
+
+			for (const key of keys) known.add(key)
+
+			marks.set(sheet, known)
+		}
+
+		if (left.length > 0) this.setLeft(sheet, [...(this.leftBehind.get(sheet)?.ranges.values() ?? []), ...left])
+	}
+
+	// After a log's cells were put back: a value an array had spilled into one (CellState.spilled) is no value of the cell's
+	// where Calculate Now has the array spill over it no more, or spill something else there. It is empty again then, for
+	// the array to spill over, or holds what that spills there now. One an array gone from its cell left behind, or one the
+	// array does not spill again before it calculates, waits for Calculate Now.
+	private settleSpilled(log: CellLog, which: "before" | "after"): void {
+		const anchors = new Map<SheetId, ReturnType<XlsxDocument["fillingCells"]>>()
+		const anchorAt = (sheet: SheetId, row: number, col: number): ReturnType<ReturnType<XlsxDocument["fillingCells"]>> => {
+			const anchorOf = anchors.get(sheet) ?? this.fillingCells(sheet)
+
+			anchors.set(sheet, anchorOf)
+
+			return anchorOf(row, col)
+		}
+		const settled = new Map<SheetId, { row: number; col: number; state: CellState }[]>()
+		const engine = this.engine
+
+		if (which === "before")
+			log.before.forEach(({ own }, index) => {
+				if (own === undefined) return
+
+				const sheet = log.sheets[index] ?? 0
+				const written = this.writtenOver.get(sheet) ?? new Set<number>()
+
+				for (const key of own) written.add(key)
+
+				this.writtenOver.set(sheet, written)
+			})
+
+		log.before.forEach((state, index) => {
+			const sheet = log.sheets[index] ?? 0
+			const row = log.rows[index] ?? 0
+			const col = log.cols[index] ?? 0
+
+			if (which === "after") {
+				const after = log.after[index]
+
+				if (
+					this.holdsResults &&
+					log.direct[index] === true &&
+					!log.spilled.has(index) &&
+					after !== undefined &&
+					holdsContent(after) &&
+					// (As statesBefore: anywhere else there is nothing it is told from.)
+					(anchorAt(sheet, row, col) !== null || this.inLeft(sheet, row, col))
+				)
+					this.writtenOver.set(sheet, (this.writtenOver.get(sheet) ?? new Set()).add(cellKeyOf(row, col)))
+
+				return
+			}
+
+			const spilled = state.spilled !== undefined
+
+			if (!spilled && (!this.holdsResults || log.direct[index] !== true || state.kind === CellKind.EMPTY || state.formula >= 0))
+				return
+
+			const anchor = anchorAt(sheet, row, col)
+			const model = this.model(sheet)
+			const beside = (cell: { readonly row: number; readonly col: number }): ReturnType<FormulaEngine["spilledBeside"]> =>
+				model === null || engine === null
+					? null
+					: engine.spilledBeside(this.engineIndex(sheet), cell, row, col, this.engineCell(model, row, col).content)
+			// With the array's own cell put back too, what the array spilled then is put back with it.
+			const together = anchor !== null && log.indexOf(sheet, anchor.row, anchor.col) >= 0
+
+			if (!spilled) {
+				// A value of the cell's own from before an array spilled there, one since gone or one there now, is none of that
+				// array's.
+				if (anchor === null ? this.inLeft(sheet, row, col) : !together && beside(anchor) !== null)
+					this.writtenOver.set(sheet, (this.writtenOver.get(sheet) ?? new Set()).add(cellKeyOf(row, col)))
+
+				return
+			}
+
+			this.writtenOver.get(sheet)?.delete(cellKeyOf(row, col))
+
+			if (model === null || (anchor === null && this.leftAt(sheet, row, col))) return
+			if (anchor !== null && (engine === null || together)) return
+
+			const now = anchor === null ? undefined : beside(anchor)
+
+			if (now === null) return
+
+			// Nothing calculated since: the cell shows what it did, the engine given it empty, and what the array spills there
+			// now waits for Calculate Now.
+			if (state.spilled === this.calculations && anchor !== null) {
+				if (this.manualCalc) {
+					this.shownSpills.set(sheet, (this.shownSpills.get(sheet) ?? new Set()).add(cellKeyOf(row, col)))
+					this.holdBack(sheet, cellKeyOf(row, col), { sheet: 0, row, col, ...(now ?? { value: null }), spilled: true })
+				}
+
+				return
+			}
+
+			if (now === undefined && anchor !== null && this.manualCalc) {
+				this.shownSpills.set(sheet, (this.shownSpills.get(sheet) ?? new Set()).add(cellKeyOf(row, col)))
+				this.holdBack(sheet, cellKeyOf(row, col), { sheet: 0, row, col, value: null, spilled: true })
+
+				return
+			}
+
+			const cells = settled.get(sheet) ?? []
+
+			settled.set(sheet, cells)
+			cells.push({ row, col, state: now === undefined ? emptyState(state.style) : this.spilledState(model, now, state.style) })
+		})
+
+		for (const [sheet, cells] of settled) this.writeCells(sheet, cells)
+	}
+
 	// Writes a cell, keeping the shared strings' reference count and the change log in step. `restore`: the cell is
 	// put back as it was (an undo or redo), so it stays though it holds nothing and is again the source cell it was.
 	write(sheet: SheetId, row: number, col: number, state: CellState, restore = false): void {
@@ -2047,7 +2362,17 @@ export class XlsxDocument {
 		const formula = state.present ? state.formula : -1
 		const delta = (oldKind === CellKind.SHARED_STRING ? -1 : 0) + (kind === CellKind.SHARED_STRING ? 1 : 0)
 
-		if (oldFormula !== formula) this.alone.get(sheet)?.delete(cellKeyOf(row, col))
+		if (oldFormula !== formula) {
+			this.alone.get(sheet)?.delete(cellKeyOf(row, col))
+
+			if (!this.storingResults && this.spillsAt(store, slot, row, col)) this.leaveArray(sheet, store.formulas.ref(oldFormula))
+		}
+
+		// (settleSpilled marks it again where a redo fills it.)
+		if (kind === CellKind.EMPTY && formula < 0) this.writtenOver.get(sheet)?.delete(cellKeyOf(row, col))
+		// (A format given alone leaves what it shows.)
+		if (slot < 0 || oldFormula !== formula || oldKind !== kind || store.value(slot) !== state.value)
+			this.shownSpills.get(sheet)?.delete(cellKeyOf(row, col))
 
 		const results = this.shownResults.get(sheet)
 
@@ -2118,22 +2443,43 @@ export class XlsxDocument {
 
 	// Writes back every cell of a log as it was before (undo) or after (redo) the edit, a sheet's cells at once
 	// (writeCells): a log names each cell once, so the order CellLog.restore keeps does not matter here.
-	restoreLog(log: CellLog, which: "before" | "after"): void {
-		for (const [sheet, cells] of this.logCells(log, which)) this.writeCells(sheet, cells, true)
+	// `formats`: the edit gave formats alone (formatRestored), as it did to the cells of CellLog.formatted.
+	restoreLog(log: CellLog, which: "before" | "after", formats = false): void {
+		for (const [sheet, cells] of this.logCells(log, which, formats)) this.writeCells(sheet, cells, true)
 	}
 
 	// restoreLog in slices (writeCellsSliced).
 	async restoreLogSliced(log: CellLog, which: "before" | "after", clock: SliceClock | undefined): Promise<void> {
 		for (const [sheet, cells] of this.logCells(log, which)) await this.writeCellsSliced(sheet, cells, true, clock)
+
+		this.settleSpilled(log, which)
+	}
+
+	// What a logged cell given a format alone is to hold as `which` side of the edit has it: what it held, or what it has
+	// come to hold since (Calculate Now stores results no log has), in the format it had.
+	formatRestored(log: CellLog, which: "before" | "after", index: number): CellState | undefined {
+		const [state, other] = which === "before" ? [log.before[index], log.after[index]] : [log.after[index], log.before[index]]
+
+		if (state === undefined || other === undefined) return state
+
+		const now = this.state(log.sheets[index] ?? 0, log.rows[index] ?? 0, log.cols[index] ?? 0)
+
+		if (sameContent(now, other)) return state
+
+		return now.kind === CellKind.EMPTY && now.formula < 0 ? emptyState(state.style) : { ...now, style: state.style, origin: -1 }
 	}
 
 	// A log's cells as they were before or after its edit, by sheet.
-	private logCells(log: CellLog, which: "before" | "after"): Map<SheetId, { row: number; col: number; state: CellState }[]> {
+	private logCells(
+		log: CellLog,
+		which: "before" | "after",
+		formats = false
+	): Map<SheetId, { row: number; col: number; state: CellState }[]> {
 		const states = which === "before" ? log.before : log.after
 		const bySheet = new Map<SheetId, { row: number; col: number; state: CellState }[]>()
 
 		for (let i = 0; i < log.size; i++) {
-			const state = states[i]
+			const state = formats || log.formatted.has(i) ? this.formatRestored(log, which, i) : states[i]
 			const sheet = log.sheets[i] ?? 0
 
 			if (state === undefined) continue
@@ -3130,7 +3476,8 @@ export class XlsxDocument {
 		const formula = store.formula(slot)
 
 		if (formula < 0) {
-			const content = this.storedResult(model, kind, value) ?? null
+			// Shown until Calculate Now alone.
+			const content = this.showsLeft(model.id, row, col) ? null : (this.storedResult(model, kind, value) ?? null)
 
 			return { row, col, content: typeof content === "number" ? this.displayedValue(store.style(slot), content) : content }
 		}
@@ -3166,12 +3513,15 @@ export class XlsxDocument {
 				)
 					return this.held(model, row, col, stored ?? NAME_ERROR, spill)
 
+				const own = dynamic ? this.ownWithin(model.id, ref) : []
+
 				return {
 					row,
 					col,
 					content,
 					spill,
 					...(stored !== undefined && { fallback: stored }),
+					...(own.length > 0 && { own: own.map(key => ({ row: Math.floor(key / SHEET_MAX_COLS), col: key % SHEET_MAX_COLS })) }),
 					...(!dynamic && { fixed: true as const }),
 					...(array.cellMetadata === ODS_UNSETTLED_CM && { unsettled: true as const })
 				}
@@ -3255,9 +3605,10 @@ export class XlsxDocument {
 	}
 
 	// The defined names among `named` spelled in place in each formula reading them, by positionalKey: those holding a
-	// relative reference, read against the formula's own cell, or a 3-D one, whose sheets the engine is given one by one
-	// (it takes neither in a name), those reading one of them, and any other of their names (one name's definitions are
-	// all spelled in place, or all given to the engine). A name holding a LAMBDA is called, never spelled.
+	// relative reference or reading a range's one cell beside the formula (_xlfn.SINGLE), read against the formula's own
+	// cell, or a 3-D one, whose sheets the engine is given one by one (it takes none of them in a name), those reading one
+	// of them, and any other of their names (one name's definitions are all spelled in place, or all given to the engine).
+	// A name holding a LAMBDA is called, never spelled.
 	private static positionalNames(named: readonly XlsxDefinedName[], lambdas: ReadonlySet<string>): Map<string, XlsxDefinedName> {
 		const positional = new Map<string, XlsxDefinedName>()
 		const reading = new Set<string>()
@@ -3265,7 +3616,11 @@ export class XlsxDocument {
 		for (const entry of named) {
 			const upper = entry.name.toUpperCase()
 
-			if (!lambdas.has(upper) && (holdsRelativeReference(entry.formula) || holdsSheetSpan(entry.formula))) reading.add(upper)
+			if (
+				!lambdas.has(upper) &&
+				(holdsRelativeReference(entry.formula) || holdsSheetSpan(entry.formula) || SINGLE_CALL.test(entry.formula))
+			)
+				reading.add(upper)
 		}
 
 		if (reading.size === 0) return positional
@@ -4258,7 +4613,11 @@ export class XlsxDocument {
 		cell: (row: number, col: number, content: RawCellContent) => void
 	): Generator<void, void> {
 		const store = model.store as SheetStore
+		const left = this.leftBehind.has(model.id)
 		let read = 0
+
+		// An engine built takes what an array's range holds for what it spilled, as in a file.
+		this.shownSpills.delete(model.id)
 
 		for (const block of keep?.size === 0 ? [] : store.blocks) {
 			for (let i = 0; i < block.rowCount; i++) {
@@ -4272,6 +4631,12 @@ export class XlsxDocument {
 					const col = block.cols[k] ?? 0
 
 					if (keep !== undefined && !keep.has(cellKeyOf(row, col))) continue
+
+					if (left && this.showsLeft(model.id, row, col)) {
+						this.holdBack(model.id, cellKeyOf(row, col), { sheet: 0, row, col, value: null, spilled: true })
+
+						continue
+					}
 
 					const kind = (block.kinds[k] ?? CellKind.EMPTY) as CellKind
 					const value = block.values[k] ?? 0
@@ -4917,6 +5282,19 @@ export class XlsxDocument {
 			)
 	}
 
+	// spillsChanged for cells an undo or redo merged or unmerged, before it puts back the cells of its log: that has every
+	// result, but where some may wait for Calculate Now (restoredResults, once those cells are back).
+	spillsRestored(sheet: SheetId): () => void {
+		const engine = this.engine
+		const index = this.engineIndex(sheet)
+
+		if (engine === null || index < 0) return () => undefined
+
+		const results = this.guarded(() => engine.spillsChanged(index))
+
+		return () => this.restoredResults(results)
+	}
+
 	// The rows of an edit hidden or shown again by its undo or redo: the engine calculates SUBTOTAL and AGGREGATE again
 	// (giving what it gave then), and the results the edit stored come back from its log. An edit made with no engine
 	// logged none: what the engine now gives is stored.
@@ -5310,34 +5688,26 @@ export class XlsxDocument {
 	// engine.
 	fillingCells(sheet: SheetId): (row: number, col: number) => { readonly row: number; readonly col: number } | null {
 		const model = this.model(sheet)
-		const ranges = model === null ? [] : arrayRefs(model).sort((a, b) => a.startRow - b.startRow)
-		// By range: the last row any range up to it reaches.
-		const reach: number[] = []
 
-		for (const range of ranges) reach.push(Math.max(range.endRow, reach.at(-1) ?? -1))
+		if (model === null) return () => null
+
+		const store = model.store as SheetStore
+		const known = this.filling.get(sheet)
+		const find = known?.store === store && known.version === store.version ? known.find : rangeFinder(arrayRefs(model))
+
+		this.filling.set(sheet, { store, version: store.version, find })
 
 		return (row, col) => {
-			let low = 0
-			let high = ranges.length
+			const range = find(row, col)
 
-			while (low < high) {
-				const middle = (low + high) >> 1
-
-				if ((ranges[middle]?.startRow ?? 0) <= row) low = middle + 1
-				else high = middle
-			}
-
-			for (let at = low - 1; at >= 0 && (reach[at] ?? -1) >= row; at--) {
-				const range = ranges[at]
-
-				if (range === undefined || row > range.endRow || col < range.startCol || col > range.endCol) continue
-
-				return row === range.startRow && col === range.startCol ? null : { row: range.startRow, col: range.startCol }
-			}
-
-			return null
+			return range === null || (row === range.startRow && col === range.startCol)
+				? null
+				: { row: range.startRow, col: range.startCol }
 		}
 	}
+
+	// What finds the ranges of a sheet's arrays and data tables (fillingCells), by its store's version.
+	private readonly filling = new Map<SheetId, { store: SheetStore; version: number; find: ReturnType<typeof rangeFinder> }>()
 
 	// What value edits left waiting for manual calculation, calculated before the engine goes (the next one is built
 	// from the cells, calculated) and held back for Calculate Now. An engine that fails to leaves them as they show.
@@ -5378,19 +5748,32 @@ export class XlsxDocument {
 		if (!this.holdsResults) return
 
 		const differ: RecalculatedCell[] = []
+		const missing = new Map<SheetId, RecalculatedCell[]>()
 
-		for (const result of results) {
-			const sheet = this.engineSheets[result.sheet]
+		for (const given of results) {
+			const sheet = this.engineSheets[given.sheet]
 
-			if (sheet === undefined || result.stale === true) continue
+			if (sheet === undefined || given.stale === true) continue
 
+			const result = this.clearingLeft(sheet, given)
 			const key = cellKeyOf(result.row, result.col)
 
 			// Shown already: what an edit since taken back left is no result of the cell any more.
-			if (this.showsRestored(sheet, result)) this.pendingCalc.get(sheet)?.delete(key)
-			else if (this.manualCalc) this.holdBack(sheet, key, result)
+			if (this.showsRestored(sheet, result)) {
+				this.pendingCalc.get(sheet)?.delete(key)
+
+				// An array's cell may show its value beside cells it is to spill over, cleared before.
+				if (this.manualCalc && result.spill !== undefined) {
+					const cells = missing.get(sheet) ?? []
+
+					missing.set(sheet, cells)
+					this.spillsMissing(sheet, { ...result, spill: result.spill }, cells)
+				}
+			} else if (this.manualCalc) this.holdBack(sheet, key, result)
 			else differ.push(result)
 		}
+
+		for (const [sheet, cells] of missing) for (const cell of cells) this.holdBack(sheet, cellKeyOf(cell.row, cell.col), cell)
 
 		if (differ.length > 0) this.withoutTables(differ, () => false)
 	}
@@ -5400,19 +5783,36 @@ export class XlsxDocument {
 
 	// Where results may wait for Calculate Now, after an undo or redo put a sheet's cells back as they were
 	// (StoreSnapshot): what it stored since (its count then: `calculations`) went with the cells it was in, and the engine,
-	// which calculated it already, reports none of it. What the cells do not show waits again.
-	snapshotRestored(sheet: SheetId, calculations: number): void {
+	// which calculated it already, reports none of it. What the cells do not show waits again; a data table's cells do only
+	// with `tables` (the engine may have no result of one whose cells an earlier edit took from it).
+	snapshotRestored(sheet: SheetId, calculations: number, tables = true): void {
 		const engine = this.engine
 		const store = this.model(sheet)?.store as SheetStore | undefined
 		const index = this.engineIndex(sheet)
 
-		if (!this.holdsResults || calculations === this.calculations || engine === null || store === undefined || index < 0) return
+		if (!this.holdsResults || engine === null || store === undefined || index < 0) return
 
-		const spills = new Map(engine.spillsOf(index).map(({ row, col, size }) => [cellKeyOf(row, col), size]))
 		const results: RecalculatedCell[] = []
 
+		// What arrays gone from their cells left there is to clear, calculated since or not.
+		for (const range of this.leftBehind.get(sheet)?.ranges.values() ?? [])
+			store.forEachCell(range, (row, col) => {
+				if (this.showsLeft(sheet, row, col))
+					results.push({ sheet: index, row, col, ...engine.result(index, row, col), spilled: true })
+			})
+
+		if (calculations === this.calculations) {
+			this.restoredResults(results)
+
+			return
+		}
+
+		const spills = new Map(engine.spillsOf(index).map(({ row, col, size }) => [cellKeyOf(row, col), size]))
+
 		store.forEachCell({ startRow: 0, startCol: 0, endRow: SHEET_MAX_ROWS - 1, endCol: SHEET_MAX_COLS - 1 }, (row, col, slot) => {
-			if (store.formula(slot) < 0) return
+			const formula = store.formula(slot)
+
+			if (formula < 0 || (!tables && store.formulas.kind(formula) === FormulaKind.DATA_TABLE)) return
 
 			const spill = spills.get(cellKeyOf(row, col))
 			const result = { sheet: index, row, col, ...engine.result(index, row, col) }
@@ -5465,6 +5865,11 @@ export class XlsxDocument {
 		)
 	}
 
+	// The engine's result for a cell showing what an array gone from its cell left there (leftBehind): one to clear.
+	private clearingLeft(sheet: SheetId, result: RecalculatedCell): RecalculatedCell {
+		return result.spilled !== true && this.showsLeft(sheet, result.row, result.col) ? { ...result, spilled: true } : result
+	}
+
 	// A result left for Calculate Now.
 	private holdBack(sheet: SheetId, key: number, result: RecalculatedCell): void {
 		let cells = this.pendingCalc.get(sheet)
@@ -5474,7 +5879,7 @@ export class XlsxDocument {
 			this.pendingCalc.set(sheet, cells)
 		}
 
-		cells.set(key, result)
+		cells.set(key, this.clearingLeft(sheet, result))
 	}
 
 	// Calculate Now (F9; `sheet`: Calculate Sheet, Shift+F9): what manual calculation held back stored, read from the
@@ -5493,6 +5898,10 @@ export class XlsxDocument {
 
 		this.calculations++
 
+		for (const marks of [this.writtenOver, this.leftBehind, this.shownSpills])
+			if (sheet === undefined) marks.clear()
+			else marks.delete(sheet)
+
 		const calculating = this.calculatingNow
 
 		const results: RecalculatedCell[] = []
@@ -5509,7 +5918,11 @@ export class XlsxDocument {
 					// What the engine gives now replaces the value held back with its error flag.
 					const { value: _value, error: _error, ...rest } = result
 
-					results.push({ ...rest, sheet: index, row, col, ...engine.result(index, row, col) })
+					const now = { ...rest, sheet: index, row, col, ...engine.result(index, row, col) }
+
+					results.push(now)
+
+					if (now.spill !== undefined) this.spillsMissing(id, { ...now, spill: now.spill }, results, cells)
 				}
 			}
 
@@ -5530,6 +5943,38 @@ export class XlsxDocument {
 			this.calculatingNow = calculating
 			this.recordingCalculated = recording
 		}
+	}
+
+	// Adds what the cells of a dynamic array at `row`, `col`, spilling over `size` now, do not show and no result is held back
+	// for (`waiting`): of what it spilled and an undo put back or took away, the engine reports what changes in it alone. Past
+	// `size`, only cells the engine holds empty.
+	private spillsMissing(
+		sheet: SheetId,
+		{ row, col, spill, ...at }: RecalculatedCell & { readonly spill: SpillSize },
+		results: RecalculatedCell[],
+		waiting?: ReadonlyMap<number, RecalculatedCell>
+	): void {
+		const engine = this.engine
+		const store = this.model(sheet)?.store as SheetStore | undefined
+		const ref = store?.formulas.ref(store.formula(store.locate(row, col))) ?? null
+
+		if (engine === null || store === undefined || ref === null) return
+
+		const inside = (r: number, c: number): boolean => r < row + spill.rows && c < col + spill.cols
+		const check = (r: number, c: number): void => {
+			if ((r === row && c === col) || waiting?.get(cellKeyOf(r, c))?.spilled === true) return
+
+			const result = { sheet: at.sheet, row: r, col: c, ...engine.result(at.sheet, r, c), spilled: true as const }
+
+			if ((inside(r, c) || result.value === null) && !this.showsRestored(sheet, result)) results.push(result)
+		}
+
+		for (let r = row; r < row + spill.rows; r++) for (let c = col; c < col + spill.cols; c++) check(r, c)
+
+		// Of its range past that, the cells there are.
+		store.forEachCell(ref, (r, c) => {
+			if (!inside(r, c)) check(r, c)
+		})
 	}
 
 	// Under manual calculation with calcPr calcOnSave (Excel's default, §18.2.2), what waits is calculated before a save,
@@ -5881,7 +6326,7 @@ export class XlsxDocument {
 	}
 
 	// Whether the cell's formula is a dynamic array of its own cell.
-	private spillsAt(store: SheetStore, slot: number, row: number, col: number): boolean {
+	spillsAt(store: SheetStore, slot: number, row: number, col: number): boolean {
 		const id = store.formula(slot)
 
 		if (id < 0 || store.formulas.kind(id) !== FormulaKind.ARRAY) return false
@@ -5906,19 +6351,23 @@ export class XlsxDocument {
 		size: SpillSize,
 		log: CellLog | null
 	): void {
-		const formula = store.formulas.formula(store.formula(slot))
-		const ref = formula.ref
+		const ref = store.formulas.ref(store.formula(slot))
 
 		if (ref !== null && ref.endRow - ref.startRow + 1 === size.rows && ref.endCol - ref.startCol + 1 === size.cols) return
 
 		const state = this.state(sheet, row, col)
-		const resized = store.formulas.add({
-			...formula,
-			ref: { startRow: row, startCol: col, endRow: row + size.rows - 1, endCol: col + size.cols - 1 }
+		const resized = store.formulas.resize(store.formula(slot), {
+			startRow: row,
+			startCol: col,
+			endRow: row + size.rows - 1,
+			endCol: col + size.cols - 1
 		})
 
 		log?.touch(sheet, row, col, () => state, false)
 		this.write(sheet, row, col, { ...state, formula: resized })
+
+		// What it spills no longer waits for Calculate Now, where the edit is not its own.
+		if (!this.calculatingNow) this.leaveArray(sheet, ref)
 	}
 
 	// A value a dynamic array spills into a cell of its own (or, null, takes back from it): a value, the cell's format
@@ -5931,36 +6380,41 @@ export class XlsxDocument {
 		changes: SheetChangeSink,
 		writes: { row: number; col: number; state: CellState }[]
 	): void {
-		const { row, col, value } = result
+		const { row, col } = result
 		const state = this.state(sheet, row, col)
 
 		// A formula of the user's own is never written over (the engine reports none).
 		if (state.present && state.formula >= 0) return
 
-		const style = state.present ? state.style : 0
-		let next: CellState
+		log?.touch(sheet, row, col, () => state, false)
 
-		if (value === null)
-			next = style === 0 ? ABSENT : { present: true, kind: CellKind.EMPTY, value: 0, style, formula: -1, shown: undefined }
-		else if (typeof value === "number") next = { present: true, kind: CellKind.NUMBER, value, style, formula: -1, shown: undefined }
-		else if (typeof value === "boolean")
-			next = { present: true, kind: CellKind.BOOLEAN, value: value ? 1 : 0, style, formula: -1, shown: undefined }
-		else if (result.error === true)
-			next = { present: true, kind: CellKind.ERROR, value: model.store.strings.intern(value), style, formula: -1, shown: undefined }
-		else {
-			const strings = this.workbook.sharedStrings
-			const encoded = encodeXstring(value)
-			const found = strings.find(encoded)
-			const index = found >= 0 ? found : strings.append(encoded)
+		if (this.holdsResults) {
+			if (log?.isDirect(sheet, row, col) === true) log.spilled.add(log.indexOf(sheet, row, col))
 
-			if (found < 0) this.workbook.changes.sharedStringsAppended()
-
-			next = { present: true, kind: CellKind.SHARED_STRING, value: index, style, formula: -1, shown: undefined }
+			this.writtenOver.get(sheet)?.delete(cellKeyOf(row, col))
 		}
 
-		log?.touch(sheet, row, col, () => state, false)
-		writes.push({ row, col, state: next })
+		writes.push({ row, col, state: this.spilledState(model, result, state.present ? state.style : 0) })
 		changes.content(sheet, { startRow: row, startCol: col, endRow: row, endCol: col })
+	}
+
+	// A cell holding a value a dynamic array spilled into it, in a format of its own.
+	private spilledState(model: XlsxSheetModel, { value, error }: Pick<RecalculatedCell, "value" | "error">, style: number): CellState {
+		if (value === null) return emptyState(style)
+		if (typeof value === "number") return { present: true, kind: CellKind.NUMBER, value, style, formula: -1, shown: undefined }
+		if (typeof value === "boolean")
+			return { present: true, kind: CellKind.BOOLEAN, value: value ? 1 : 0, style, formula: -1, shown: undefined }
+		if (error === true)
+			return { present: true, kind: CellKind.ERROR, value: model.store.strings.intern(value), style, formula: -1, shown: undefined }
+
+		const strings = this.workbook.sharedStrings
+		const encoded = encodeXstring(value)
+		const found = strings.find(encoded)
+		const index = found >= 0 ? found : strings.append(encoded)
+
+		if (found < 0) this.workbook.changes.sharedStringsAppended()
+
+		return { present: true, kind: CellKind.SHARED_STRING, value: index, style, formula: -1, shown: undefined }
 	}
 
 	// --- Saving ---
@@ -6420,6 +6874,27 @@ function shiftedKey(key: number, edit: AxisEdit & { readonly band?: CellBand }):
 	const next = edit.type === "insert" ? index + edit.count : index - edit.count
 
 	return edit.axis === "rows" ? cellKeyOf(next, col) : cellKeyOf(row, next)
+}
+
+function rangeKey({ startRow, startCol, endRow, endCol }: SheetRange): string {
+	return `${String(cellKeyOf(startRow, startCol))}:${String(cellKeyOf(endRow, endCol))}`
+}
+
+function holdsKey({ startRow, startCol, endRow, endCol }: SheetRange, key: number): boolean {
+	const row = Math.floor(key / SHEET_MAX_COLS)
+	const col = key % SHEET_MAX_COLS
+
+	return row >= startRow && row <= endRow && col >= startCol && col <= endCol
+}
+
+function holdsContent({ kind, formula }: CellState): boolean {
+	return kind !== CellKind.EMPTY || formula >= 0
+}
+
+// Whether two states of a cell differ in nothing but the format (and the result shown of a formula the file keeps none
+// for).
+function sameContent(a: CellState, b: CellState): boolean {
+	return a.kind === b.kind && a.value === b.value && a.formula === b.formula
 }
 
 // A defined name's key among XlsxDocument's positional names: its sheet (none for a workbook name) and upper-case name.

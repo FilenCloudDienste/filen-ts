@@ -3,7 +3,7 @@ import { formulaTranslator, rewriteFormula, sameSheet, type FormulaRef } from ".
 import type { SheetRange } from "../../sheet/protocol"
 import { cellName } from "../../sheet/refs/cellRef"
 import { CellKind, FormulaKind, type XlsxFormula, type XlsxFormulaTable, type XlsxSheetModel } from "../model/types"
-import { axisLimit, inBand, shiftCell, shiftRange, splits, straddles, type AxisShift } from "./axis"
+import { axisLimit, inBand, meetsMoved, shiftCell, shiftRange, splits, straddles, type AxisShift } from "./axis"
 import { refuse, type RefConstruct } from "./catalogue"
 import { FormulaShift } from "./formulas"
 import { parseRef } from "./sqref"
@@ -223,7 +223,7 @@ export class SheetFormulas {
 	// legacy array formula's. It moves with its cell, growing or shrinking where the edit runs through it; cut apart, it
 	// is its cell alone until it spills again.
 	private spillRange(range: SheetRange | null, at: { row: number; col: number }): SheetRange | null {
-		if (range === null || this.shift === null) return range
+		if (range === null || this.shift === null || !meetsMoved(range, this.shift)) return range
 
 		const shifted = inBand(range, this.shift) ? shiftRange(range, this.shift) : null
 
